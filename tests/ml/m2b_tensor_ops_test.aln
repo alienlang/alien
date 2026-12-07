@@ -1,17 +1,17 @@
-;;; tests/ml/m2b_tensor_ops_test.aln -- M2b hard-gate test suite for exp.ml.{shape,tensor,ops,exec_rt}
+;;; tests/ml/m2b_tensor_ops_test.aln -- M2b hard-gate test suite for ml.{shape,tensor,ops,exec_rt}
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m2b_tensor_ops_test.aln --run main
 
-(import exp.sjson :as sjson)
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.shape :as shx)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.graph :as gr)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import sjson :as sjson)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.shape :as shx)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.graph :as gr)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and comparison helpers
@@ -434,7 +434,7 @@
 
 ;; Verifies the scalar contracts and separately checks full-module extraction before CLI pruning.
 (def test-shape-verification! () -> bool (!io !fs-ro !exec)
-  (let* ((path "lib/exp/ml/shape.aln")
+  (let* ((path "lib/ml/shape.aln")
          (r-nat (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--verify-native" "--file" path) ""))
          (direct (sh/exec-cmd (list "build/alien-lean" "--file" path) ""))
          (lean-src (at direct 1))

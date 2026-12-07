@@ -1,6 +1,6 @@
 /-
   AlienDbSafety.lean
-  Kernel-checked Lean 4 safety proofs for AlienDB (lib/exp/db/).
+  Kernel-checked Lean 4 safety proofs for AlienDB (lib/db/).
 
   Proves core database invariants in sections 1-13 and 16-38 (306 sealed public theorems in this
   file, plus 10 `--verify` contract proofs = 316 total, 0 `sorry`) using only Lean 4
@@ -151,7 +151,7 @@
     * Section 3 proves First-Committer-Wins Snapshot Isolation (SI); Section 9 proves
       abstract SSI serializability, predicate-lock phantom detection, and sticky-flag GC
       soundness over an abstract history model (imperative map/HAMT implementation details
-      in lib/exp/db/ssi.aln are checked via tests/db/ssi_test.aln).
+      in lib/db/ssi.aln are checked via tests/db/ssi_test.aln).
     * Relational rewrites cover pure total predicates without ORDER BY / LIMIT / float NaN.
 -/
 
@@ -1376,7 +1376,7 @@ noncomputable def ssiPotential (H : List SsiTxnRec) (t : SsiTxnRec) : Nat :=
   else
     2 * t.commitVer
 
-/-- Prunable predicate matching lib/exp/db/ssi.aln `gc-prunable-p`. -/
+/-- Prunable predicate matching lib/db/ssi.aln `gc-prunable-p`. -/
 def ssiGcPrunable (minActiveSnap : Nat) (t : SsiTxnRec) : Bool :=
   t.committed && decide (t.commitVer ≤ minActiveSnap)
 
@@ -1922,7 +1922,7 @@ theorem bstar_shift_right_lookup_exact (L R : List (Nat × Nat)) (m oldSep : Nat
 /-! ## 11. PITR WAL-Prefix Monotonicity & Recovery Soundness (`pitr.aln`) -/
 
 /-- Abstract committed multi-op APWR WAL transaction record with contiguous LSN range `[startLsn, endLsn]`
-    and commit timestamp, matching `PitrTxnRecord` in `lib/exp/db/pitr.aln`. -/
+    and commit timestamp, matching `PitrTxnRecord` in `lib/db/pitr.aln`. -/
 structure PitrTxn where
   startLsn : Nat
   endLsn : Nat
@@ -3215,7 +3215,7 @@ theorem auto_rebalance_respects_bounds (p : RebalPolicy) :
 
 /-! ## 20. Composite Index (`cidx.aln`) Order-Preserving Encoding & Range Soundness -/
 
-/-- Value types encoded by `exp.db.cidx` (`NULL < BOOL < INT < REAL < TEXT < BYTES`). -/
+/-- Value types encoded by `db.cidx` (`NULL < BOOL < INT < REAL < TEXT < BYTES`). -/
 inductive CidxVal where
   | cNull
   | cBool (b : Bool)
@@ -3240,7 +3240,7 @@ def CidxIntBias : Int := 1152921504606846976
 /-- 60-bit unsigned range `16^15 = 2^60` for 15-hex-digit fixed-width integer payloads. -/
 def CidxIntHexCap : Nat := 1152921504606846976
 
-/-- Sign-split integer key encoding matching `cidx-enc-one` in `lib/exp/db/cidx.aln`:
+/-- Sign-split integer key encoding matching `cidx-enc-one` in `lib/db/cidx.aln`:
     negatives emit prefix `"20"` (`[2, 0]`) + `(n + 2^60)` in 15 big-endian hex digits;
     non-negatives emit prefix `"21"` (`[2, 1]`) + `n` in 15 big-endian hex digits. -/
 def cidxEncIntKey (n : Int) : List Nat :=
@@ -3251,7 +3251,7 @@ def cidxEncIntKey (n : Int) : List Nat :=
 def cidxEncIntPayload (n : Int) : Nat :=
   if n < 0 then (n + CidxIntBias).toNat else n.toNat
 
-/-- Single-byte NUL-free escaping matching `escape-text` in `lib/exp/db/cidx.aln`:
+/-- Single-byte NUL-free escaping matching `escape-text` in `lib/db/cidx.aln`:
     `0x00 -> 0x02 0x01`, `0x01 -> 0x02 0x02`, `0x02 -> 0x02 0x03`, `b >= 3 -> b`. -/
 def cidxEscByte : Nat → List Nat
   | 0 => [2, 1]
@@ -4126,13 +4126,13 @@ structure AdbwHeader where
   hdrCrcOk : Bool
   deriving DecidableEq, Repr
 
-/-- Validate an ADBW v1 file header matching `wal-header-decode` in `lib/exp/db/wal.aln`. -/
+/-- Validate an ADBW v1 file header matching `wal-header-decode` in `lib/db/wal.aln`. -/
 def adbwHeaderValid (h : AdbwHeader) (expEpoch : Nat) : Bool :=
   h.magic == ADBW_MAGIC && h.version == 1 && h.epoch == expEpoch && h.hdrCrcOk
 
 /-- One ADBF-framed record in an ADBW v1 WAL segment: frame magic (`"ADBF"`), transaction id,
     payload transaction batch (single txn or concatenated group-commit batch), and two-stage
-    header + payload CRC32C validity predicates matching `lib/exp/db/wal.aln`. -/
+    header + payload CRC32C validity predicates matching `lib/db/wal.aln`. -/
 structure AdbwFrame (Txn : Type) where
   magic : Nat
   txId : Nat
@@ -4340,7 +4340,7 @@ theorem gc_transfer_wal_crash_conserves_balance (bal : List Nat)
 
 /-! ## 23. 4 KiB Fixed-Slot APG1 Leaf & Variable-Schema Heap+Index Invariants (`pager.aln`) -/
 
-/-- Exact APG1 4 KiB page geometry constants matching `lib/exp/db/pager.aln`. -/
+/-- Exact APG1 4 KiB page geometry constants matching `lib/db/pager.aln`. -/
 def APG1_PAGE_BYTES : Nat := 4096
 def APG1_HDR_BYTES : Nat := 64
 def APG1_SLOT_BYTES : Nat := 16
@@ -4352,7 +4352,7 @@ def Apg1Sorted : List (Nat × Nat) → Prop
   | [_] => True
   | a :: b :: rest => a.1 < b.1 ∧ Apg1Sorted (b :: rest)
 
-/-- 4 KiB APG1 fixed-slot leaf page matching `lib/exp/db/pager.aln`:
+/-- 4 KiB APG1 fixed-slot leaf page matching `lib/db/pager.aln`:
     64-byte header (`w0..w7`) + 252 fixed 16-byte `(key, val)` slots with live entries
     occupying contiguous slots `[firstSlot, firstSlot + entries.length)`. -/
 structure Apg1LeafPage where
@@ -4369,7 +4369,7 @@ def apg1FreeStart (p : Apg1LeafPage) : Nat :=
 def apg1FreeEnd (_p : Apg1LeafPage) : Nat :=
   APG1_PAGE_BYTES
 
-/-- Exact `w4` header word for `(n, start)` matching `layout-word` in `lib/exp/db/pager_wb.aln`:
+/-- Exact `w4` header word for `(n, start)` matching `layout-word` in `lib/db/pager_wb.aln`:
     `(64 + (start + n) * 16) + 4096 * 2^16 + start * 2^32`. -/
 def apg1LayoutWord (n start : Nat) : Nat :=
   (APG1_HDR_BYTES + (start + n) * APG1_SLOT_BYTES) + APG1_PAGE_BYTES * 65536 + start * 4294967296
@@ -4378,7 +4378,7 @@ def apg1LayoutWord (n start : Nat) : Nat :=
 def apg1PackW4 (p : Apg1LeafPage) : Nat :=
   apg1FreeStart p + apg1FreeEnd p * 65536 + p.firstSlot * 4294967296
 
-/-- Exact `layout-ok-p` predicate from `lib/exp/db/pager_wb.aln` on raw decoded `(n, w4)` words. -/
+/-- Exact `layout-ok-p` predicate from `lib/db/pager_wb.aln` on raw decoded `(n, w4)` words. -/
 def apg1LayoutOk (n w4 : Nat) : Bool :=
   let start := (w4 / 4294967296) % 65536
   decide (n ≤ APG1_MAX_SLOTS ∧ w4 < 1099511627776 ∧ start + n ≤ APG1_MAX_SLOTS ∧
@@ -4835,7 +4835,7 @@ def execAlnrTxns (tbl : Table) : List AlnrTxn → Option Table
     | none => none
     | some tbl' => execAlnrTxns tbl' rest
 
-/-- Mirrors `stage-group` in `lib/exp/db/acr_alnr_srv.aln`: stages transactions in FIFO order
+/-- Mirrors `stage-group` in `lib/db/acr_alnr_srv.aln`: stages transactions in FIFO order
     without mutating the published snapshot; aborts the group on the first validation error. -/
 def alnrStageGroup (snap : Table) (txns : List AlnrTxn)
     (recs : List (Table × AlnrTxn)) : Option (Table × List (Table × AlnrTxn)) :=
@@ -4856,7 +4856,7 @@ inductive AlnrWriteRc where
   | written (bytes : Nat)
   deriving DecidableEq, Repr
 
-/-- Coordinator state matching `CommitState` in `lib/exp/db/acr_alnr_srv.aln`. -/
+/-- Coordinator state matching `CommitState` in `lib/db/acr_alnr_srv.aln`. -/
 structure AlnrCommitState where
   snap : Table
   fenced : Bool
@@ -4866,7 +4866,7 @@ structure AlnrCommitState where
   txns : Nat
   batches : Nat
 
-/-- Mirrors `commit-bodies` in `lib/exp/db/acr_alnr_srv.aln`. -/
+/-- Mirrors `commit-bodies` in `lib/db/acr_alnr_srv.aln`. -/
 def alnrCommitBodies (s : AlnrCommitState) (bs : List AlnrTxn)
     (writeGroup : List (Table × AlnrTxn) → Bool → AlnrWriteRc) : AlnrCommitState × Nat :=
   if s.fenced then
@@ -4990,10 +4990,10 @@ theorem alnr_fenced_rejects_all_subsequent_writes (s : AlnrCommitState) (bs : Li
     alnrCommitBodies s bs wg = (s, 4) := by
   simp [alnrCommitBodies, hf]
 
-/-- `alnr-frame-limit` in `lib/exp/db/acr_alnr_srv.aln` (1 MiB). -/
+/-- `alnr-frame-limit` in `lib/db/acr_alnr_srv.aln` (1 MiB). -/
 def alnrFrameLimit : Nat := 1048576
 
-/-- Mirrors `pipe-reply` in `lib/exp/db/acr_alnr_srv.aln`: reserves 6 bytes for every remaining
+/-- Mirrors `pipe-reply` in `lib/db/acr_alnr_srv.aln`: reserves 6 bytes for every remaining
     entry and degrades any oversized sub-reply to status `5` with empty body. -/
 def alnrPipeReplySize (curSize bodyLen left : Nat) : Nat × Nat :=
   let fits := curSize + 7 + bodyLen + left * 6 ≤ alnrFrameLimit
@@ -5052,7 +5052,7 @@ inductive WalSyncMode where
   deriving DecidableEq, Repr
 
 /-- Shared lifecycle token slot table modeling `fd-mmap-ro` / `fd-munmap` / `fd-mmap-len`
-    generation-tagged slot fencing in `lib/exp/db/wal.aln`. -/
+    generation-tagged slot fencing in `lib/db/wal.aln`. -/
 structure WalTokSlot where
   alive : Bool
   gen : Nat
@@ -5065,7 +5065,7 @@ structure WalToken where
   gen : Nat
   deriving DecidableEq, Repr
 
-/-- Mirrors `WalWriter` in `lib/exp/db/wal.aln`. -/
+/-- Mirrors `WalWriter` in `lib/db/wal.aln`. -/
 structure WalWriterSt where
   fd : Nat
   fileOff : Nat
@@ -5077,11 +5077,11 @@ structure WalWriterSt where
   syncedOff : Nat
   deriving DecidableEq, Repr
 
-/-- Mirrors `wal-writer-alive-p` in `lib/exp/db/wal.aln`. -/
+/-- Mirrors `wal-writer-alive-p` in `lib/db/wal.aln`. -/
 def walWriterAlive (tt : WalTokTable) (w : WalWriterSt) : Bool :=
   !w.fenced && (tt w.tok.slot).alive && (tt w.tok.slot).gen == w.tok.gen
 
-/-- Mirrors `wal-writer-close-fd-once` in `lib/exp/db/wal.aln`: atomically claims the shared
+/-- Mirrors `wal-writer-close-fd-once` in `lib/db/wal.aln`: atomically claims the shared
     token (marking slot dead and bumping generation) and returns `true` iff this call performed
     the unique `fd-close`. -/
 def walWriterCloseFdOnce (tt : WalTokTable) (w : WalWriterSt) : WalTokTable × Bool :=
@@ -5095,7 +5095,7 @@ def walWriterCloseFdOnce (tt : WalTokTable) (w : WalWriterSt) : WalTokTable × B
 def walTokReuseSlot (tt : WalTokTable) (slot : Nat) : WalTokTable :=
   fun s => if s == slot then { alive := true, gen := (tt s).gen } else tt s
 
-/-- Mirrors `wal-writer-append-checked` (success path) in `lib/exp/db/wal.aln`. -/
+/-- Mirrors `wal-writer-append-checked` (success path) in `lib/db/wal.aln`. -/
 def walWriterAppend (tt : WalTokTable) (w : WalWriterSt) (frameLen : Nat)
     (syncOverride : Bool) : Option WalWriterSt :=
   if !walWriterAlive tt w then none
@@ -5110,7 +5110,7 @@ def walWriterAppend (tt : WalTokTable) (w : WalWriterSt) (frameLen : Nat)
     else
       some { w with bufLen := nextLen }
 
-/-- Mirrors `wal-writer-flush-checked` (success path) in `lib/exp/db/wal.aln`. -/
+/-- Mirrors `wal-writer-flush-checked` (success path) in `lib/db/wal.aln`. -/
 def walWriterFlush (tt : WalTokTable) (w : WalWriterSt) (doSync : Bool) : Option WalWriterSt :=
   if !walWriterAlive tt w then none
   else
@@ -5220,7 +5220,7 @@ theorem wal_writer_offset_monotone (tt : WalTokTable) (w w' : WalWriterSt)
       simp only
       omega
 
-/-- Balanced `OrdTree` modeling `build-ord-pk-range` in `lib/exp/db/store.aln`. -/
+/-- Balanced `OrdTree` modeling `build-ord-pk-range` in `lib/db/store.aln`. -/
 inductive BulkOrdTree where
   | empty
   | node (h : Nat) (sz : Nat) (key : Int) (l r : BulkOrdTree)
@@ -5238,7 +5238,7 @@ def bulkOrdInorder : BulkOrdTree → List Int
   | .empty => []
   | .node _ _ k l r => bulkOrdInorder l ++ [k] ++ bulkOrdInorder r
 
-/-- Mirrors `build-ord-pk-range` in `lib/exp/db/store.aln`: splits sorted slice at `mid = n / 2`
+/-- Mirrors `build-ord-pk-range` in `lib/db/store.aln`: splits sorted slice at `mid = n / 2`
     in O(N) with zero rotations. -/
 def buildOrdPkRange (pks : List Int) : BulkOrdTree :=
   match hlen : pks.length with
@@ -5435,7 +5435,7 @@ theorem bulk_put_rows_rejects_dup_and_preserves_meta (s : BulkSnap) (rows : List
 
 /-! ## 26. Multi-Process Distributed ALNR 2PC Recovery & Quorum Safety (`acr_dist_alnr*.aln`) -/
 
-/-- Mirrors `dist-alnr-txstatus` return values in `lib/exp/db/acr_dist_alnr.aln`:
+/-- Mirrors `dist-alnr-txstatus` return values in `lib/db/acr_dist_alnr.aln`:
     0 committed, 1 still prepared, 2 unknown (aborted), -1 unavailable. -/
 inductive DanTxStatus where
   | committed
@@ -5459,7 +5459,7 @@ inductive DanResolveOut where
   | inDoubt
   deriving DecidableEq, Repr
 
-/-- Exact model of `resolve` in `lib/exp/db/acr_dist_alnr.aln`. -/
+/-- Exact model of `resolve` in `lib/db/acr_dist_alnr.aln`. -/
 def danResolve (st : DanTxStatus) (primKnown : Bool) (abReply : DanAbortReply) : DanResolveOut :=
   match st with
   | .committed => .commit
@@ -5531,7 +5531,7 @@ theorem dan_quorum_strict_majority_intersection (rf : Nat) (q1 q2 : Nat → Bool
   have hle := countTrue_sum_le rf q1 q2 hdisj
   omega
 
-/-- Mirrors `quorum-p` and `do-write` (`PlanReply` branch) in `lib/exp/db/acr_dist_alnr_node.aln`. -/
+/-- Mirrors `quorum-p` and `do-write` (`PlanReply` branch) in `lib/db/acr_dist_alnr_node.aln`. -/
 def danQuorumP (attachedFols rf : Nat) : Bool :=
   2 * (1 + attachedFols) > rf
 
@@ -5595,7 +5595,7 @@ theorem dan_move_conserves_balance_sum (src dst : List (Nat × Int)) (lo hi : Na
   have hpart := filter_sum_partition src (fun p => lo ≤ p.1 && p.1 ≤ hi)
   omega
 
-/-- Mirrors `dist-alnr-hybrid` -> `aq/aql-rrf ... k` in `lib/exp/db/acr_dist_alnr.aln`:
+/-- Mirrors `dist-alnr-hybrid` -> `aq/aql-rrf ... k` in `lib/db/acr_dist_alnr.aln`:
     `none` models a shard failure (fails closed), `some []` models zero hits on one modality.
     When both modalities succeed, RRF fuses both candidate lists and returns the top-`k` prefix;
     when lexical hits are empty (`fh = []`), strictly decreasing reciprocal rank `1/(60+i)`
@@ -5627,7 +5627,7 @@ theorem dan_hybrid_empty_fts_preserves_vec_hits (vs : List Nat) (k : Nat)
 
 /-! ## 27. Cost-Based AQL Optimizer Plan Equivalence (`aql_opt.aln`) -/
 
-/-- Predicate AST matching `AqlPred` handled by `bounds` in `lib/exp/db/aql_opt.aln`. -/
+/-- Predicate AST matching `AqlPred` handled by `bounds` in `lib/db/aql_opt.aln`. -/
 inductive OptPred where
   | trueP
   | eqP (col : Nat) (v : Int)
@@ -5668,7 +5668,7 @@ def optSingleBound : OptPred → Option OptBound
   | .leP c x => some { col := c, lo := none, hi := some x }
   | _ => none
 
-/-- Mirrors `bounds` in `lib/exp/db/aql_opt.aln`: descends ONLY into top-level `andP`,
+/-- Mirrors `bounds` in `lib/db/aql_opt.aln`: descends ONLY into top-level `andP`,
     never `orP` or `notP`. -/
 def optExtractBounds (p : OptPred) (acc : List OptBound) : List OptBound :=
   match p with
@@ -5755,7 +5755,7 @@ theorem opt_access_residual_filter_exact {α : Type} (rows : List α) (idxCond p
     | false =>
       cases hi : idxCond r <;> simp [List.filter, hi, hp, ih]
 
-/-- Mirrors `pk-aligned` in `lib/exp/db/aql_opt.aln`. -/
+/-- Mirrors `pk-aligned` in `lib/db/aql_opt.aln`. -/
 def optPkAligned (rows : List (Int × (Nat → Int))) (pkCol : Nat) : Bool :=
   rows.all (fun r => r.2 pkCol == r.1)
 
@@ -5787,7 +5787,7 @@ def optNlJoin {α β : Type} (ls : List α) (rs : List β) (lk : α → Int) (rk
     List (α × β) :=
   ls.flatMap (fun l => (rs.filter (fun r => lk l == rk r)).map (fun r => (l, r)))
 
-/-- Mirrors `join-rows` `swap = true` arm in `lib/exp/db/aql_opt.aln`: swaps build/probe
+/-- Mirrors `join-rows` `swap = true` arm in `lib/db/aql_opt.aln`: swaps build/probe
     sides and projects `(r, l) ↦ (l, r)` to restore `FROM` column order. -/
 def optSwapJoin {α β : Type} (ls : List α) (rs : List β) (lk : α → Int) (rk : β → Int) :
     List (α × β) :=
@@ -5840,7 +5840,7 @@ private theorem mem_takeWhile_imp {α : Type} {p : α → Bool} {xs : List α} {
       · exact ha
       · exact ih hmem
 
-/-- Sorted merge join matching `merge-sorted` in `lib/exp/db/aql_opt.aln`. -/
+/-- Sorted merge join matching `merge-sorted` in `lib/db/aql_opt.aln`. -/
 def optMergeSorted {α β : Type} (ls : List α) (rs : List β) (lk : α → Int) (rk : β → Int) :
     List (α × β) :=
   match ls, rs with
@@ -6091,13 +6091,13 @@ theorem opt_histogram_bucket_count_conservation (xs : List Int) (depth : Nat)
 
 /-! ## 28. O(1) CoW DB Branching, 3-Way Merge & Reactive Stream Delta Soundness (`branch.aln` & `acr_aql_stream.aln`) -/
 
-/-- Revision entry matching `Revision` in `lib/exp/db/branch.aln`. -/
+/-- Revision entry matching `Revision` in `lib/db/branch.aln`. -/
 structure BranchRev where
   lsn : Nat
   ts : Nat
   snap : Table
 
-/-- Persistent branch handle matching `Branch` in `lib/exp/db/branch.aln`. -/
+/-- Persistent branch handle matching `Branch` in `lib/db/branch.aln`. -/
 structure DbBranch where
   name : String
   headLsn : Nat
@@ -6105,11 +6105,11 @@ structure DbBranch where
   headSnap : Table
   history : List BranchRev  -- stored in strictly ascending LSN order
 
-/-- Mirrors `branch-fork` in `lib/exp/db/branch.aln`: O(1) persistent sharing of head and history. -/
+/-- Mirrors `branch-fork` in `lib/db/branch.aln`: O(1) persistent sharing of head and history. -/
 def dbBranchFork (parent : DbBranch) (newName : String) : DbBranch :=
   { parent with name := newName }
 
-/-- Mirrors `branch-commit` in `lib/exp/db/branch.aln`: enforces strictly increasing LSN and
+/-- Mirrors `branch-commit` in `lib/db/branch.aln`: enforces strictly increasing LSN and
     non-decreasing timestamp. -/
 def dbBranchCommit (b : DbBranch) (snap : Table) (lsn ts : Nat) : Option DbBranch :=
   if lsn ≤ b.headLsn || ts < b.headTs then none
@@ -6120,7 +6120,7 @@ def dbBranchCommit (b : DbBranch) (snap : Table) (lsn ts : Nat) : Option DbBranc
            headSnap := snap
            history := b.history ++ [{ lsn := lsn, ts := ts, snap := snap }] }
 
-/-- Mirrors `branch-revision-as-of` in `lib/exp/db/branch.aln`: returns the latest revision
+/-- Mirrors `branch-revision-as-of` in `lib/db/branch.aln`: returns the latest revision
     with `r.lsn ≤ queryLsn`, or `none` if all revisions are newer. -/
 def dbBranchAsOf : List BranchRev → Nat → Option BranchRev
   | [], _ => none
@@ -6252,7 +6252,7 @@ theorem branch_as_of_exact (h : List BranchRev) (q : Nat) (hsort : branchHistory
         · omega
         · have := hs.1 r' hmem; omega
 
-/-- Per-key 3-way merge rule matching `check-change` + `apply-changes` in `lib/exp/db/branch.aln`:
+/-- Per-key 3-way merge rule matching `check-change` + `apply-changes` in `lib/db/branch.aln`:
     returns `none` on write-write conflict, or `some mergedRow`. -/
 def dbBranchMergeKey (base ours theirs : Option Row) : Option (Option Row) :=
   if base == theirs then some ours
@@ -6311,7 +6311,7 @@ theorem branch_merge_conflict_zero_partial_mutation (base ours theirs : Table)
   simp [dbBranchMerge, hany]
 
 /-- Reactive stream helpers matching `member-row`, `contribution`, and `delta` in
-    `lib/exp/db/acr_aql_stream.aln`. -/
+    `lib/db/acr_aql_stream.aln`. -/
 def streamTblSet (tbl : Table) (k : Nat) (v : Option Row) : Table :=
   fun j => if j == k then v else tbl j
 
@@ -6442,7 +6442,7 @@ theorem stream_sum_delta_conservation (p : Row → Bool) (val : Row → Int) (ks
       omega
 
 /-- Mirrors `State` (`subs` active session list + current `lsn`) and serialized `owner-loop`
-    mailbox messages in `lib/exp/db/acr_aql_stream.aln`. -/
+    mailbox messages in `lib/db/acr_aql_stream.aln`. -/
 structure StreamSrvSt where
   lsn : Nat
   subs : List Nat
@@ -6546,7 +6546,7 @@ theorem stream_unsubscribe_lsn_barrier (s : StreamSrvSt) (sid : Nat)
     Section 29. Fast KV WAL Durability, Fencing & Torn-Tail Recovery (`wal_fast.aln`)
     ========================================================================== -/
 
-/-- Durability policy matching `WalFastMode` in `lib/exp/db/wal_fast.aln`. -/
+/-- Durability policy matching `WalFastMode` in `lib/db/wal_fast.aln`. -/
 inductive WalFastMode where
   | fastUnbuffered
   | fastBuffered
@@ -6927,7 +6927,7 @@ inductive JVal where
   | jObj (kvs : List (String × JVal))
   deriving Repr
 
-/-- Canonical scalar equality matching `scalar-node-eq?` in `lib/exp/db/jsonb_gin.aln`. -/
+/-- Canonical scalar equality matching `scalar-node-eq?` in `lib/db/jsonb_gin.aln`. -/
 def jScalarEq : JVal → JVal → Bool
   | .jNull, .jNull => true
   | .jBool a, .jBool b => a == b
@@ -6981,7 +6981,7 @@ private theorem jValSize_mem_kvs {k : String} {v : JVal} {kvs : List (String × 
       · cases heq; omega
       · have := ih h'; omega
 
-/- Recursive structural containment matching `node-contains?` in `lib/exp/db/jsonb.aln`. -/
+/- Recursive structural containment matching `node-contains?` in `lib/db/jsonb.aln`. -/
 mutual
   def jNodeContains : JVal → JVal → Bool
     | .jObj dKvs, .jObj nKvs => jObjAllContains dKvs nKvs
@@ -7005,7 +7005,7 @@ def jIsScalar : JVal → Bool
   | .jArr _ | .jObj _ => false
   | _ => true
 
-/-- Top-level PostgreSQL `@>` containment matching `jsonb-contains?` in `lib/exp/db/jsonb.aln`:
+/-- Top-level PostgreSQL `@>` containment matching `jsonb-contains?` in `lib/db/jsonb.aln`:
     top-level array also contains a top-level scalar equal to one of its elements. -/
 def jContains (doc needle : JVal) : Bool :=
   match doc with
@@ -7764,7 +7764,7 @@ theorem pipe_sync_error_fail_stop (p : PipeState) (seq : Nat) (rc : Int) (hrc : 
 
 /-- Table-2 staged intent predicate (`not (null (txn-intents snap txid))`) and Table-4 2PC decision
     map (`decision snap txid`) matching `plan-prepare` / `plan-commit-la` / `plan-abort` in
-    `lib/exp/db/acr_dist_alnr_node.aln`:
+    `lib/db/acr_dist_alnr_node.aln`:
     `some true` = committed (1), `some false` = abort tombstone (0), `none` = undecided (-1). -/
 abbrev IntentTab := Nat → Bool
 abbrev DecTab := Nat → Option Bool
@@ -7968,7 +7968,7 @@ theorem tls_read_msg_none_closes_exactly_once (ev : TlsReadEvent)
                 `dw_live_bridge.aln` Incremental HTAP Parity
     ========================================================================== -/
 
-/-- Scoped memory item metadata matching `MemItem` in `lib/exp/db/ai_memory.aln`. -/
+/-- Scoped memory item metadata matching `MemItem` in `lib/db/ai_memory.aln`. -/
 structure MemItemM where
   pk : Nat
   ns : String
@@ -8107,7 +8107,7 @@ theorem ai_mem_commit_episode_conflict_no_partial_mutation (base parent ep : Mem
   refine ⟨_, ?_, hmem⟩
   simp [hne]
 
-/-- Signed 512-PK partition function matching `(fxshr pk 9)` in `lib/exp/db/dw_live_bridge.aln`:
+/-- Signed 512-PK partition function matching `(fxshr pk 9)` in `lib/db/dw_live_bridge.aln`:
     floor division by 512 (`Int.ediv pk 512`), with partition bounds `[key * 512, key * 512 + 511]`. -/
 def dwPart (pk : Int) : Int := pk / 512
 
@@ -8120,7 +8120,7 @@ theorem dw_partition_cover_and_disjoint (pk1 pk2 : Int) :
   simp only [dwPart]
   omega
 
-/-- Snapshot header metadata checked by `validate-next` in `lib/exp/db/dw_live_bridge.aln`. -/
+/-- Snapshot header metadata checked by `validate-next` in `lib/db/dw_live_bridge.aln`. -/
 structure DwSnapMeta where
   uuid : String
   lsn : Nat
@@ -8219,7 +8219,7 @@ theorem import_allowlist_transitive_closure (g : ImpGraph) (allowed : String →
   | direct h => exact hclosed _ ha _ h
   | step h1 _ ih => exact ih (hclosed _ ha _ h1)
 
-/-- 33.2 Heavy optional modules (`exp.dw.*`, `acr_raft`, `exp.db.ai_memory`, etc.) outside
+/-- 33.2 Heavy optional modules (`dw.*`, `acr_raft`, `db.ai_memory`, etc.) outside
     a closed core allowlist are unreachable in ANY number of hops from any core/lite module. -/
 theorem import_disallowed_heavy_unreachable (g : ImpGraph) (allowed : String → Prop)
     (hclosed : allowlistClosed g allowed) (core heavy : String)
@@ -8235,7 +8235,7 @@ theorem import_acr_net_isolated_from_embedded (g : ImpGraph) (allowedNonServer :
     ¬ ImpReach g m "acr_net" :=
   import_disallowed_heavy_unreachable g allowedNonServer hclosed m "acr_net" hm hnoNet
 
-/-- Shared Wasm row cap (`max-rows = 200000`) from `lib/exp/db/embed_wasm_accounts.aln`. -/
+/-- Shared Wasm row cap (`max-rows = 200000`) from `lib/db/embed_wasm_accounts.aln`. -/
 def wasmMaxRows : Nat := 200000
 
 /-- Staged account row `(pk, bal, code)`. -/
@@ -8307,7 +8307,7 @@ theorem wasm_rollback_leaves_snap_identical (snap : WasmSnap) (buf : WasmStageBu
     wasmRollback snap buf = snap ∧ ∀ k, wasmRollback snap buf k = snap k := by
   exact ⟨rfl, fun _ => rfl⟩
 
-/-- Exact `row-span?` and `stage-row` validation from `lib/exp/db/embed_wasm_host_rows.aln`. -/
+/-- Exact `row-span?` and `stage-row` validation from `lib/db/embed_wasm_host_rows.aln`. -/
 def wasmRowSpanOk (ptr endOff : Int) : Bool :=
   ptr > 0 && ptr ≤ 4294967296 - endOff && ptr % 8 == 0
 
@@ -8332,10 +8332,10 @@ theorem wasm_stage_row_non_overlapping_24b (ptr idx1 idx2 : Int) (hne : idx1 ≠
 /-! ==========================================================================
     SECTION 34: Pager Write-Buffer, No-WAL Crash Barrier, Mmap Error Fencing
                 & 16 MiB Pool Budget
-    (`lib/exp/db/pager.aln`, `pager_wb.aln`, `pager_mmap.aln`)
+    (`lib/db/pager.aln`, `pager_wb.aln`, `pager_mmap.aln`)
     ========================================================================== -/
 
-/-- State of an `exp.db.pager` handle with bounded write buffer (`pager-open-wb`)
+/-- State of an `db.pager` handle with bounded write buffer (`pager-open-wb`)
     and optional read-only mmap (`pager-mmap-open`). -/
 structure W13WbPager where
   tree    : Int → Option Int
@@ -8373,7 +8373,7 @@ def w13WbRangeSum (s : W13WbPager) : List Int → Int
   | [] => 0
   | k :: ks => (match w13WbGet s k with | some v => v | none => 0) + w13WbRangeSum s ks
 
-/-- Exact 1:1 model of `pager-mmap-get` in `lib/exp/db/pager_mmap.aln`:
+/-- Exact 1:1 model of `pager-mmap-get` in `lib/db/pager_mmap.aln`:
     when `err ≠ 0` it skips `pager-wb-probe` and `mapped-p`, returning `none`
     so buffered rows are never leaked after an I/O error. -/
 def w13PagerMmapGet (s : W13WbPager) (k : Int) : Option Int :=
@@ -8384,7 +8384,7 @@ def w13PagerMmapGet (s : W13WbPager) (k : Int) : Option Int :=
     | none => s.tree k
   else s.tree k
 
-/-- State of a `pager-nowal` checkpoint group (`nowal-group` in `lib/exp/db/pager.aln`). -/
+/-- State of a `pager-nowal` checkpoint group (`nowal-group` in `lib/db/pager.aln`). -/
 structure W13NowalState where
   diskCkpt     : Int → Option Int
   walCommitted : Option (Int → Option Int)
@@ -8405,10 +8405,10 @@ def w13NowalRecover (s : W13NowalState) : Int → Option Int :=
   | some m => m
   | none   => s.diskCkpt
 
-/-- Exact write-buffer word count `8 + 4 * s` (`stage-words` in `lib/exp/db/pager_gap.aln`). -/
+/-- Exact write-buffer word count `8 + 4 * s` (`stage-words` in `lib/db/pager_gap.aln`). -/
 def w13StageWords (s : Nat) : Nat := 8 + 4 * s
 
-/-- Exact `stage-fit` from `lib/exp/db/pager_wb.aln`: halve `s` until `8 + 4 * s ≤ (cap / 8) * 512`
+/-- Exact `stage-fit` from `lib/db/pager_wb.aln`: halve `s` until `8 + 4 * s ≤ (cap / 8) * 512`
     or `s ≤ 16`. -/
 def w13StageFit (cap : Nat) : Nat → Nat
   | s =>
@@ -8417,11 +8417,11 @@ def w13StageFit (cap : Nat) : Nat → Nat
 termination_by s => s
 decreasing_by omega
 
-/-- Exact `stage-size` from `lib/exp/db/pager_wb.aln`: 0 below 64 frames, else `stage-fit cap s0`. -/
+/-- Exact `stage-size` from `lib/db/pager_wb.aln`: 0 below 64 frames, else `stage-fit cap s0`. -/
 def w13StageSize (cap s0 : Nat) : Nat :=
   if cap < 64 then 0 else w13StageFit cap s0
 
-/-- Exact borrowed frame count `wbk` from `pager-open-wb` (`lib/exp/db/pager.aln`):
+/-- Exact borrowed frame count `wbk` from `pager-open-wb` (`lib/db/pager.aln`):
     0 when `stage-size = 0`, else `(stage-words s + 511) / 512`. -/
 def w13StageFrames (cap s0 : Nat) : Nat :=
   let s := w13StageSize cap s0
@@ -8534,7 +8534,7 @@ theorem w13_pager_wb_pool_budget (cap s0 : Nat) (_hcap : 8 ≤ cap) :
 
 /-! ==========================================================================
     SECTION 35: Portable Wasm WAL Codec & Accounts Fast-Path Fallback
-    (`lib/exp/db/embed_wasm_wal.aln`, `lib/exp/db/embed_wasm_accounts.aln`)
+    (`lib/db/embed_wasm_wal.aln`, `lib/db/embed_wasm_accounts.aln`)
     ========================================================================== -/
 
 /-- Maximum u60 LSN (`DB-U60-MAX = 2^60 - 1`). -/
@@ -8575,7 +8575,7 @@ def w13ApplyWasmFrames (snap : Int → Option Int) : List W13WasmWalFrame → (I
   | [] => snap
   | f :: rest => w13ApplyWasmFrames (w13ApplyWasmOps snap f.ops) rest
 
-/-- Exact 1:1 model of `replay-frames` in `lib/exp/db/embed_wasm_wal.aln`:
+/-- Exact 1:1 model of `replay-frames` in `lib/db/embed_wasm_wal.aln`:
     header CRC fail -> Err; max-LSN or non-consecutive LSN -> Err;
     incomplete final frame -> Ok prefix; complete payload CRC fail -> Err. -/
 def w13WasmReplayFrames (snap : Int → Option Int) (lastLsn : Nat) :
@@ -8681,7 +8681,7 @@ theorem w13_wasm_wal_checkpoint_tail_equiv (base : Int → Option Int) (baseLsn 
     simpa [flsn, Nat.add_assoc, Nat.add_comm, Nat.add_left_comm] using h1
 
 /-- Accounts table snapshot with primary index and secondary `idx_code` index
-    (`lib/exp/db/embed_wasm_accounts.aln`). -/
+    (`lib/db/embed_wasm_accounts.aln`). -/
 structure W13AccSnap where
   rows    : Int → Option (Int × Int) -- pk -> (code, balance)
   pkIdx   : Int → Bool               -- pk membership
@@ -8813,7 +8813,7 @@ theorem w13_wasm_acc_update_balance_same_code_reuses_indexes (s : W13AccSnap)
 /-! ==========================================================================
     SECTION 36: Async `direct-items` Fast-Path Guard, Rolling Membership
                 & Snapshot-Chunk Rejoin
-    (`lib/exp/db/acr_dist_alnr_node.aln`, `lib/exp/db/acr_dist_alnr.aln`)
+    (`lib/db/acr_dist_alnr_node.aln`, `lib/db/acr_dist_alnr.aln`)
     ========================================================================== -/
 
 /-- Pipelined request item for the async `direct-items` fast path. -/
@@ -8832,12 +8832,12 @@ structure W13DirectNodeSt where
   localFastCommits : Nat
   replicatedWrites : Nat
 
-/-- Exact 1:1 model of `keep-fols` in `lib/exp/db/acr_dist_alnr_node.aln`:
+/-- Exact 1:1 model of `keep-fols` in `lib/db/acr_dist_alnr_node.aln`:
     retains only attached followers whose port is in `ports` (never attaches new followers). -/
 def w13KeepFols (fs ports : List Nat) : List Nat :=
   fs.filter (fun p => ports.contains p)
 
-/-- Exact 1:1 model of `direct-items` in `lib/exp/db/acr_dist_alnr_node.aln`:
+/-- Exact 1:1 model of `direct-items` in `lib/db/acr_dist_alnr_node.aln`:
     - `opRole` runs via `run-items` -> `do-role`: sets `isPrimary` and attaches followers `fs`
       when primary (or detaches all followers when demoted).
     - `opAddReplica` commits via `group-flush` -> `refresh-members`: updates durable `members`
@@ -9082,10 +9082,10 @@ theorem w13_snap_half_installed_non_promotable (s : W13SnapInstallSt) (chunk : L
 
 /-! ==========================================================================
     SECTION 37: Distributed AQL Scatter-Gather Pushdown Merge Soundness
-    (`lib/exp/db/acr_dist_aql_alnr.aln`, `lib/exp/db/acr_dist_aql_push.aln`)
+    (`lib/db/acr_dist_aql_alnr.aln`, `lib/db/acr_dist_aql_push.aln`)
     ========================================================================== -/
 
-/-- Exact `lo < 0` clamp from `scan-states` in `lib/exp/db/acr_dist_aql_alnr.aln`. -/
+/-- Exact `lo < 0` clamp from `scan-states` in `lib/db/acr_dist_aql_alnr.aln`. -/
 def w13ClampLo (lo : Int) : Int := if lo < 0 then 0 else lo
 
 /-- 37.1 Negative `lo` clamp equivalence: for any non-negative KV primary key `pk ≥ 0`,
@@ -9173,7 +9173,7 @@ theorem w13_aql_scan_filter_union_equiv (p : (Int × Int) → Bool)
           simp only [List.filter_cons, hpx, ↓reduceIte] at h1
           exact congrArg (y :: ·) h1
 
-/-- Mergeable partial aggregate (`DaqPart` in `lib/exp/db/acr_dist_aql_push.aln`). -/
+/-- Mergeable partial aggregate (`DaqPart` in `lib/db/acr_dist_aql_push.aln`). -/
 structure W13DaqPart where
   rows  : Nat
   count : Nat
@@ -9204,7 +9204,7 @@ def w13DaqPartStep (p : W13DaqPart) : Option Int → W13DaqPart
       minV  := w13OptMin p.minV (some v)
       maxV  := w13OptMax p.maxV (some v) }
 
-/-- Exact 1:1 model of `daq-part-merge` in `lib/exp/db/acr_dist_aql_push.aln`. -/
+/-- Exact 1:1 model of `daq-part-merge` in `lib/db/acr_dist_aql_push.aln`. -/
 def w13DaqPartMerge (a b : W13DaqPart) : W13DaqPart :=
   { rows  := a.rows + b.rows
     count := a.count + b.count
@@ -9351,7 +9351,7 @@ theorem w13_aql_topk_cardinality {α : Type} (le : α → α → Bool) (k : Nat)
   rw [w13_aql_topk_two_way_merge_exact, List.length_take, w13_merge_by_length]
 
 /-- Integer-scaled reciprocal rank score `S / (rrfK + rank)` approximating `1.0 / (rrfK + rank)`
-    from `aql-rrf` (`lib/exp/db/aql.aln`, called by `dist-aql-rrf` in `acr_dist_aql_alnr.aln`). -/
+    from `aql-rrf` (`lib/db/aql.aln`, called by `dist-aql-rrf` in `acr_dist_aql_alnr.aln`). -/
 def w13RrfScaled (S rrfK rank : Nat) : Nat :=
   S / (rrfK + rank)
 
@@ -9414,7 +9414,7 @@ theorem w13_aql_rrf_tie_break_strict_total_order :
 
 /-! ==========================================================================
     SECTION 38: Live Zero-ETL HTAP Delta Table
-    (`lib/exp/db/dw_htap_delta.aln`)
+    (`lib/db/dw_htap_delta.aln`)
     ========================================================================== -/
 
 /-- OLTP mutation op targeting the watched table in `htap-delta-apply-batch`. -/

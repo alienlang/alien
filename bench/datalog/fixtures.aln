@@ -2,7 +2,7 @@
 ;;; bench/datalog/fixtures.aln -- Deterministic EDB fixture generator for the 6-language
 ;;; Stratified Semi-Naive Datalog benchmark (tc ~120k, andersen ~100k, sg+unreachable ~82k).
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Deterministic 31-bit LCG step.
 (def- rng ((s i64)) -> i64

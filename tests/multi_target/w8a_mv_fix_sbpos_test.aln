@@ -15,8 +15,8 @@
 ;;;   4. `alien-ir-verify --file` passes 100% on the resulting AIR for all fixtures.
 ;;; Usage: ./tests/multi_target/w8a_mv_fix_sbpos_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Multi-value fast-path + cold-tailcall helper where every return slot is proven fix across both exits.
 (def- w8a-mv-fix-src () -> str

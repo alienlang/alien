@@ -1,6 +1,6 @@
 ;;; bench/ml/bench_qwen3_vl.aln -- End-to-End Qwen3-VL-8B-Instruct Multimodal QA & Benchmark (Wave 5)
 ;;;
-;;; Runs real Qwen3-VL-8B-Instruct on CUDA via lib/exp/ml/qwen3_vl_serve.aln:
+;;; Runs real Qwen3-VL-8B-Instruct on CUDA via lib/ml/qwen3_vl_serve.aln:
 ;;;   --mode qa    Encodes all 5 real RGB test images from cases.json, saves ViT + DeepStack
 ;;;                outputs and teacher-forced multimodal logits to safetensors for PyTorch
 ;;;                parity verification, and generates greedy visual reasoning answers.
@@ -8,14 +8,14 @@
 ;;;                Multimodal TTFT (448x448, 768x512), Decode tok/s (B=1, 8, 32 at S=512),
 ;;;                and Peak VRAM (GiB).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_paged_attn :as pa)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.qwen3_vl_serve :as vlm)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_paged_attn :as pa)
+(import ml.llama3_serve :as l3)
+(import ml.qwen3_vl_serve :as vlm)
 
 ;; Unwraps (ok . v) or raises with context.
 (def must (name res)

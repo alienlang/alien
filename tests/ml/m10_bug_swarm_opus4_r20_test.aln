@@ -31,10 +31,10 @@
 ;;;    offsets = [2147483640, 4] and to -2147483645 on a valid offsets = [0, 2147483647]; the
 ;;;    unguarded span of row_offs = [5, 4] underflowed to 2^64-1 and admitted index -2.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers

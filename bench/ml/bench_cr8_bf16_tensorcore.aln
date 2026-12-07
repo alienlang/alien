@@ -18,14 +18,14 @@
 ;;;      (graph replays per measurement, default 20), ALIEN_BENCH_PARTS (comma list of tbe, hstu, gemm, ln, stack;
 ;;;      default all), ALIEN_BENCH_OUT (optional JSON results path).
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_ln_warp :as lw)
-(import exp.ml.fuse_rt_util :as fru)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_ln_warp :as lw)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (pass bool)) -> bool

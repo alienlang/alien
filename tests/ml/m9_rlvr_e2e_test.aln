@@ -1,7 +1,7 @@
 ;;; tests/ml/m9_rlvr_e2e_test.aln -- M9-E RLVR & Inference Benchmark E2E Acceptance Suite.
 ;;;
 ;;; Exercises all 8 M9-E acceptance gates (strict, zero skips):
-;;;   1. Train-serve LoRA parity: live InferEngine with published exp.ml.lora adapter
+;;;   1. Train-serve LoRA parity: live InferEngine with published ml.lora adapter
 ;;;      matches pure llama-forward(lora-apply-params(...)) token-for-token and diverges
 ;;;      from the unadapted base model.
 ;;;   2. Closed-loop online RLVR / GRPO + differentiable Schulman k3 KL (fixed Philox seed):
@@ -29,21 +29,21 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_rlvr_e2e_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as optim)
-(import exp.ml.lora :as lora)
-(import exp.ml.quant :as qnt)
-(import exp.ml.hf_llama :as llama)
-(import exp.ml.sampling :as samp)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.infer_engine :as eng)
+(import str :as strx)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.lora :as lora)
+(import ml.quant :as qnt)
+(import ml.hf_llama :as llama)
+(import ml.sampling :as samp)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and list helpers
@@ -400,7 +400,7 @@
         (reverse (cons tok acc))
         (pure-llama-greedy llama-cfg params (append seq (list tok)) eos-id (fx- rem 1) (cons tok acc))))))
 
-;; Gate 1: verifies live InferEngine with published exp.ml.lora adapter matches pure llama-forward.
+;; Gate 1: verifies live InferEngine with published ml.lora adapter matches pure llama-forward.
 (def- test-lora-train-serve-parity! ((sess rt/RtSession)) -> bool (!io !fs !net !try)
   (let* ((cfg (make-rlvr-cfg))
          (llama-cfg (make-rlvr-llama-cfg))
@@ -825,7 +825,7 @@
          (abs-src (form-text demo "(def- abs-f64 "))
          (fmt-src (form-text demo ";; Formats f64 to 3 decimal places"))
          (path (sh/path-join tmpdir "fmt3.aln"))
-         (_w (write-file path (cat "(import exp.ml.num :as num)\n" abs-src "\n\n" fmt-src "\n\n"
+         (_w (write-file path (cat "(import ml.num :as num)\n" abs-src "\n\n" fmt-src "\n\n"
                                    "(def main () -> str (string-join (list (format-f64-3 9.2e18) (format-f64-3 1.0e19)"
                                    " (format-f64-3 -1.0e19) (format-f64-3 1.0e300) (format-f64-3 1.5) (format-f64-3 -2.25)"
                                    " (format-f64-3 -0.0004) (format-f64-3 (num/f64-nan))) \"|\"))\n")))

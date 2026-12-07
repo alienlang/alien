@@ -1,15 +1,15 @@
 ;;; build/alien --acr -O2 --lib-dir lib --file tests/db/fullstack_tier25_raft2pc_test.aln --run main
 (import result :as res)
-(import exp.sh :as sh)
+(import sh :as sh)
 (import acr_net :as net)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.db.tier25_auto :as t25)
-(import exp.db.acr_2pc :as pc)
-(import exp.db.acr_raft_tcp :as raft)
-(import exp.db.acr_raft_2pc :as ha)
-(import exp.testkit :as tk)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.tier25_auto :as t25)
+(import db.acr_2pc :as pc)
+(import db.acr_raft_tcp :as raft)
+(import db.acr_raft_2pc :as ha)
+(import testkit :as tk)
 
 ;; Fail the current scratch case with its original storage error.
 (def- (db-ok a) ((r (res/Result a dbt/DbErr))) -> a

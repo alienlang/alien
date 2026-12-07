@@ -1,4 +1,4 @@
-;;; tests/crypto/crypto_safe_suite.aln -- Positive suite for exp.crypto_safe (misuse-resistant crypto)
+;;; tests/crypto/crypto_safe_suite.aln -- Positive suite for crypto_safe (misuse-resistant crypto)
 ;;;
 ;;;   build/alien --strict-types --caps none --lib-dir lib [-O1|-O2] [--gc-size 65536] \
 ;;;     --file tests/crypto/crypto_safe_suite.aln --run main
@@ -12,10 +12,10 @@
 ;;; entries of the OpenSSL differential tests/crypto/diff_gcm_siv_openssl.py. Compile-time rejection tests live in
 ;;; tests/crypto/crypto_safe_static_test.aln.
 
-(import exp.crypto_safe :as cs)
-(import exp.crypto :as c)
-(import exp.crypto_mlkem :as kem)
-(import exp.crypto_hpke :as hp)
+(import crypto_safe :as cs)
+(import crypto :as c)
+(import crypto_mlkem :as kem)
+(import crypto_hpke :as hp)
 (import result :as res)
 
 ;; Tally of checks executed and failure messages (newest first).

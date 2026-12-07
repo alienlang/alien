@@ -81,11 +81,11 @@
              (js-path (cat tdir "/verify.js"))
              (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "none"
                                  "--strict-types" "-O2" "--lib-dir" "lib"
-                                 "--file" "lib/exp/dw/embed_lite_wasm.aln"
+                                 "--file" "lib/dw/embed_lite_wasm.aln"
                                  "--out-obj" wasm-path) ""))
              (ba (sys-exec (list "./build/alien" "--target" "aarch64-linux" "--lib" "--caps" "none"
                                  "--strict-types" "-O2" "--lib-dir" "lib"
-                                 "--file" "lib/exp/dw/embed_lite_wasm.aln"
+                                 "--file" "lib/dw/embed_lite_wasm.aln"
                                  "--out-obj" a64-obj "--emit-header" a64-hdr) "")))
         (if (or (not (fx= (at bc 0) 0)) (not (fx= (at ba 0) 0)))
           (let ((_rm (sys-exec (list "rm" "-rf" "--" tdir) "")))

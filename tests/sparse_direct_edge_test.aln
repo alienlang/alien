@@ -1,0 +1,358 @@
+;;; tests/sparse_direct_edge_test.aln -- Hostile inputs, wide-int BigInt boundaries,
+;;; pre-allocation fill-bomb rejection & 52,000-trial deterministic fuzzing (--caps none --strict-types).
+;;; Zero exception capability (`--caps none`) proves 0 raises statically and dynamically.
+
+(import result :as r)
+(import sparse :as sp)
+(import sparse_core :as sc)
+(import sparse_amd :as amd)
+(import sparse_direct :as sd)
+(import sparse_eigen :as se)
+
+;; Deterministic 32-bit LCG step for portable hostile trial generation.
+(def- lcg ((x i64)) -> i64
+  (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))
+
+;; Positive infinity and quiet NaN values for hostile numeric inputs.
+(def- pos-inf () -> f64 (f64/ 1.0 0.0))
+
+;; Quiet NaN for hostile numeric inputs.
+(def- q-nan () -> f64 (f64/ 0.0 0.0))
+
+;; Verifies every element of every vector in a (vec f64-vec) is finite.
+(def- vecs-all-finite-p ((vs (vec f64-vec)) (i i64) (k i64)) -> bool
+  (cond
+    ((fx>= i k) t)
+    ((not (amd/sparse-vec-finite-p (vec-ref vs i))) nil)
+    (t (vecs-all-finite-p vs (fx+ i 1) k))))
+
+;; Verifies an Err result, returning t on Err and nil on unexpected Ok.
+(def- (is-err-p a) ((res (r/Result a str))) -> bool
+  (match res ((r/Err _e) t) (_ nil)))
+
+;; Verifies every Ok f64-vec payload is strictly finite (no NaN or Inf ever escapes in Ok).
+(def- ok-vec-finite-p ((res (r/Result f64-vec str))) -> bool
+  (match res ((r/Err _e) t) ((r/Ok v) (amd/sparse-vec-finite-p v))))
+
+;; Verifies every Ok SparseEigResult payload has finite values, finite residuals, and finite eigenvectors.
+(def- ok-eig-finite-p ((res (r/Result se/SparseEigResult str))) -> bool
+  (match res
+    ((r/Err _e) t)
+    ((r/Ok er)
+     (and (amd/sparse-vec-finite-p (se/sparseeigresult-values er))
+          (amd/sparse-vec-finite-p (se/sparseeigresult-residuals er))
+          (vecs-all-finite-p (se/sparseeigresult-vectors er) 0 (len (se/sparseeigresult-vectors er)))))))
+
+;; Verifies every Ok SparseSvdResult payload has finite singular values, residuals, and singular vectors.
+(def- ok-svd-finite-p ((res (r/Result se/SparseSvdResult str))) -> bool
+  (match res
+    ((r/Err _e) t)
+    ((r/Ok sv)
+     (and (amd/sparse-vec-finite-p (se/sparsesvdresult-s sv))
+          (amd/sparse-vec-finite-p (se/sparsesvdresult-residuals sv))
+          (vecs-all-finite-p (se/sparsesvdresult-u sv) 0 (len (se/sparsesvdresult-u sv)))
+          (vecs-all-finite-p (se/sparsesvdresult-v sv) 0 (len (se/sparsesvdresult-v sv)))))))
+
+;; Builds a small valid 4x4 SPD tridiagonal matrix for probing invalid options and wide integers.
+(def- small-spd4 () -> sp/CsrMatrix
+  (match (sp/csr-poisson-2d 2 2)
+    ((r/Ok a) a)
+    ((r/Err _e) (sp/make-csrmatrix 0 0 (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))))
+
+;; Builds a small valid 4x3 rectangular matrix for probing svds and non-square rejections.
+(def- small-rect43 () -> sp/CsrMatrix
+  (match (sp/csr-from-dense 4 3 (f64-vec-from-list (list 1.0 0.0 2.0 0.0 3.0 0.0 4.0 0.0 5.0 0.0 6.0 1.0)))
+    ((r/Ok a) a)
+    ((r/Err _e) (sp/make-csrmatrix 0 0 (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))))
+
+;; Exercises EVERY widened public `int` field and scalar parameter with wide 64-bit / BigInt values.
+(def- check-wide-one ((a4 sp/CsrMatrix) (r43 sp/CsrMatrix) (w int)) -> bool
+  (let* ((dlim (amd/sparse-direct-default-limits))
+         (dopt (se/eigen-default-opts))
+         (emp-p (i32-vec-make 0 0))
+         (emp-c (sc/make-cscmatrix 0 0 (i32-vec-make 1 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+         (b4 (f64-vec-make 4 1.0))
+         (bad-l1 (amd/make-sparsedirectlimits w 100 100 100))
+         (bad-l2 (amd/make-sparsedirectlimits 100 w 100 100))
+         (bad-l3 (amd/make-sparsedirectlimits 100 100 w 100))
+         (bad-l4 (amd/make-sparsedirectlimits 100 100 100 w))
+         (bad-cf (sd/make-sparsecholfactor w emp-p emp-p emp-c w 'amd))
+         (bad-df (sd/make-sparseldltfactor w emp-p emp-p emp-c (f64-vec-make 0 0.0) w 'amd))
+         (bad-lf (sd/make-sparselufactor w emp-p emp-p emp-p emp-c emp-c w w 'amd))
+         (bad-o1 (se/make-eigenopts w 10 1.0e-8 1))
+         (bad-o2 (se/make-eigenopts 0 w 1.0e-8 1))
+         (bad-o3 (se/make-eigenopts 0 10 1.0e-8 w)))
+    (and (not (amd/sparse-direct-limits-valid-p bad-l1))
+         (not (amd/sparse-direct-limits-valid-p bad-l2))
+         (not (amd/sparse-direct-limits-valid-p bad-l3))
+         (not (amd/sparse-direct-limits-valid-p bad-l4))
+         (not (amd/sparse-perm-valid-p emp-p w))
+         (is-err-p (amd/sparse-amd-limits a4 bad-l1))
+         (is-err-p (amd/sparse-rcm-limits a4 bad-l2))
+         (is-err-p (amd/sparse-chol-counts-limits a4 bad-l3))
+         (is-err-p (sd/sparse-chol-factor-opts a4 'amd bad-l4))
+         (is-err-p (sd/sparse-lu-factor-opts a4 'amd 1.0 bad-l3))
+         (is-err-p (sd/sparse-chol-solve bad-cf b4))
+         (is-err-p (sd/sparse-ldlt-solve bad-df b4))
+         (is-err-p (sd/sparse-lu-solve bad-lf b4))
+         (is-err-p (se/sparse-eigsh a4 w 'la))
+         (is-err-p (se/sparse-eigsh-opts a4 1 'la 0.0 bad-o1 dlim))
+         (is-err-p (se/sparse-eigsh-opts a4 1 'la 0.0 bad-o2 dlim))
+         (is-err-p (se/sparse-eigsh-opts a4 1 'la 0.0 bad-o3 dlim))
+         (is-err-p (se/sparse-eigsh-shift-invert a4 w 1.0 dopt dlim))
+         (is-err-p (se/sparse-svds r43 w))
+         (is-err-p (se/sparse-svds-opts r43 1 bad-o1 dlim))
+         (is-err-p (se/sparse-svds-opts r43 1 bad-o2 dlim))
+         (is-err-p (se/sparse-svds-opts r43 1 bad-o3 dlim)))))
+
+;; Sweeps wide 64-bit and multi-limb BigInt boundaries across all widened public APIs.
+(def- check-all-wides ((a4 sp/CsrMatrix) (r43 sp/CsrMatrix) (ws (list int))) -> bool
+  (if (null ws)
+    t
+    (and (check-wide-one a4 r43 (car ws)) (check-all-wides a4 r43 (cdr ws)))))
+
+;; Verifies oversized fill is rejected BEFORE allocating L/U/Krylov buffers (100x100 natural nnz = 1,000,000+ vs cap 2000).
+(def- check-fill-bombs () -> bool
+  (match (sp/csr-poisson-2d 60 60)
+    ((r/Err _e) nil)
+    ((r/Ok a60)
+     (let ((tight (amd/make-sparsedirectlimits 10000 100000 2000 100000000))
+           (tight-w (amd/make-sparsedirectlimits 10000 100000 33554432 5000))
+           (opts (se/eigen-default-opts)))
+       (and (is-err-p (amd/sparse-chol-counts-limits a60 tight))
+            (is-err-p (amd/sparse-chol-nnz-limits a60 tight))
+            (is-err-p (sd/sparse-chol-factor-opts a60 'none tight))
+            (is-err-p (sd/sparse-chol-factor-opts a60 'amd tight))
+            (is-err-p (sd/sparse-chol-factor-opts a60 'none tight-w))
+            (is-err-p (sd/sparse-ldlt-factor-opts a60 'none tight))
+            (is-err-p (sd/sparse-lu-factor-opts a60 'none 1.0 tight))
+            (is-err-p (sd/sparse-lu-factor-opts a60 'amd 1.0 tight))
+            (is-err-p (se/sparse-eigsh-opts a60 4 'la 0.0 opts tight))
+            (is-err-p (se/sparse-svds-opts a60 4 opts tight)))))))
+
+;; Exercises crafted invalid matrices, corrupt factors, NaN/Inf, non-square, singular, non-SPD, and bad k/ncv/tol.
+(def- check-crafted ((a4 sp/CsrMatrix) (r43 sp/CsrMatrix)) -> bool
+  (let* ((dlim (amd/sparse-direct-default-limits))
+         (dopt (se/eigen-default-opts))
+         (nan (q-nan))
+         (inf (pos-inf))
+         (nan-mat (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 1))
+                                     (f64-vec-from-list (list nan 1.0))))
+         (inf-mat (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 1))
+                                     (f64-vec-from-list (list inf 1.0))))
+         (bad-csr (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 2 1)) (i32-vec-from-list '(0 1))
+                                     (f64-vec-from-list (list 1.0 1.0))))
+         (z4 (sp/make-csrmatrix 4 4 (i32-vec-make 5 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0)))
+         (indef2 (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 2 4)) (i32-vec-from-list '(0 1 0 1))
+                                    (f64-vec-from-list (list 1.0 2.0 2.0 1.0))))
+         (asym2 (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 2 4)) (i32-vec-from-list '(0 1 0 1))
+                                   (f64-vec-from-list (list 3.0 1.0 0.0 3.0))))
+         (bad-et (i32-vec-from-list '(0 1)))
+         (b-nan (f64-vec-from-list (list 1.0 nan 1.0 1.0)))
+         (b-inf (f64-vec-from-list (list 1.0 inf 1.0 1.0)))
+         (b-short (f64-vec-make 2 1.0))
+         (bad-csc (sc/make-cscmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(1 0))
+                                     (f64-vec-from-list (list 1.0 1.0))))
+         (bad-cf (sd/make-sparsecholfactor 2 (i32-vec-from-list '(0 1)) (i32-vec-from-list '(0 1)) bad-csc 2 'none))
+         (bad-lf (sd/make-sparselufactor 2 (i32-vec-from-list '(0 1)) (i32-vec-from-list '(0 1))
+                                         (i32-vec-from-list '(0 1)) bad-csc bad-csc 2 2 'none)))
+    (and
+      ;; Non-square rejections
+      (is-err-p (amd/sparse-amd r43))
+      (is-err-p (amd/sparse-rcm r43))
+      (is-err-p (amd/sparse-etree r43))
+      (is-err-p (amd/sparse-chol-counts r43))
+      (is-err-p (sd/sparse-chol-factor r43))
+      (is-err-p (sd/sparse-ldlt-factor r43))
+      (is-err-p (sd/sparse-lu-factor r43))
+      (is-err-p (se/sparse-eigsh r43 1 'la))
+      ;; NaN, Inf, corrupt CSR & etree rejections
+      (is-err-p (amd/sparse-amd nan-mat))
+      (is-err-p (amd/sparse-amd inf-mat))
+      (is-err-p (amd/sparse-amd bad-csr))
+      (is-err-p (amd/sparse-etree-postorder bad-et))
+      (is-err-p (sd/sparse-chol-factor nan-mat))
+      (is-err-p (sd/sparse-lu-factor inf-mat))
+      (is-err-p (se/sparse-eigsh nan-mat 1 'la))
+      (is-err-p (se/sparse-svds inf-mat 1))
+      ;; Non-SPD / indefinite / non-symmetric / singular rejections
+      (is-err-p (sd/sparse-chol-factor indef2))
+      (is-err-p (sd/sparse-chol-factor asym2))
+      (is-err-p (sd/sparse-ldlt-factor asym2))
+      (is-err-p (sd/sparse-chol-factor z4))
+      (is-err-p (sd/sparse-ldlt-factor z4))
+      (is-err-p (sd/sparse-lu-factor z4))
+      (is-err-p (se/sparse-eigsh asym2 1 'la))
+      ;; Corrupt factors & bad RHS / options
+      (is-err-p (sd/sparse-chol-solve bad-cf (f64-vec-make 2 1.0)))
+      (is-err-p (sd/sparse-lu-solve bad-lf (f64-vec-make 2 1.0)))
+      (match (sd/sparse-chol-factor a4)
+        ((r/Err _e) nil)
+        ((r/Ok fac)
+         (and (is-err-p (sd/sparse-chol-solve fac b-nan))
+              (is-err-p (sd/sparse-chol-solve fac b-inf))
+              (is-err-p (sd/sparse-chol-solve fac b-short)))))
+      (is-err-p (sd/sparse-chol-factor-opts a4 'bogus dlim))
+      (is-err-p (sd/sparse-lu-factor-opts a4 'amd 0.0 dlim))
+      (is-err-p (sd/sparse-lu-factor-opts a4 'amd 1.5 dlim))
+      (is-err-p (sd/sparse-lu-factor-opts a4 'amd nan dlim))
+      ;; eigsh / svds invalid k, ncv, which, sigma, tol
+      (is-err-p (se/sparse-eigsh a4 0 'la))
+      (is-err-p (se/sparse-eigsh a4 -3 'la))
+      (is-err-p (se/sparse-eigsh a4 4 'la))
+      (is-err-p (se/sparse-eigsh a4 5 'la))
+      (is-err-p (se/sparse-eigsh a4 1 'bogus))
+      (is-err-p (se/sparse-eigsh a4 1 'si))
+      (is-err-p (se/sparse-eigsh-opts a4 1 'la nan dopt dlim))
+      (is-err-p (se/sparse-eigsh-opts a4 1 'la inf dopt dlim))
+      (is-err-p (se/sparse-eigsh-opts a4 2 'la 0.0 (se/make-eigenopts 2 10 1.0e-8 1) dlim))
+      (is-err-p (se/sparse-eigsh-opts a4 2 'la 0.0 (se/make-eigenopts 5 10 1.0e-8 1) dlim))
+      (is-err-p (se/sparse-eigsh-opts a4 1 'la 0.0 (se/make-eigenopts 0 10 -1.0 1) dlim))
+      (is-err-p (se/sparse-eigsh-opts a4 1 'la 0.0 (se/make-eigenopts 0 10 nan 1) dlim))
+      (is-err-p (se/sparse-svds r43 0))
+      (is-err-p (se/sparse-svds r43 -1))
+      (is-err-p (se/sparse-svds r43 3))
+      (is-err-p (se/sparse-svds r43 4))
+      (is-err-p (se/sparse-svds-opts r43 2 (se/make-eigenopts 2 10 1.0e-8 1) dlim)))))
+
+;; Constructs one small mutated/hostile matrix from seed s (may be corrupt, non-square, NaN, Inf, singular, or valid).
+(def- fuzz-mat ((s i64)) -> sp/CsrMatrix
+  (let* ((s1 (lcg s)) (s2 (lcg s1)) (s3 (lcg s2))
+         (kind (fxmod (fxshr s1 8) 8))
+         (nr (fxmod (fxshr s2 8) 5))
+         (nc (if (fx< kind 5) nr (fxmod (fxshr s3 8) 5))))
+    (cond
+      ((fx= kind 0)
+       ;; Corrupt indptr length or non-monotone
+       (sp/make-csrmatrix nr nc (i32-vec-from-list (list 0 (fxmod s3 5) 0))
+                          (i32-vec-from-list '(0)) (f64-vec-from-list (list 1.0))))
+      ((fx= kind 1)
+       ;; NaN or Inf data lane
+       (let ((bad (if (fx= (fxand s3 1) 0) (q-nan) (pos-inf)))
+             (n (fx+ 2 (fxmod nr 3))))
+         (sp/make-csrmatrix n n (i32-vec-make (fx+ n 1) 0) (i32-vec-make 0 0) (f64-vec-make 0 0.0))))
+      ((fx= kind 2)
+       ;; Explicit NaN/Inf on diagonal of valid CSR
+       (let ((bad (if (fx= (fxand s3 1) 0) (q-nan) (pos-inf))))
+         (sp/make-csrmatrix 2 2 (i32-vec-from-list '(0 1 2)) (i32-vec-from-list '(0 1))
+                            (f64-vec-from-list (list bad 2.0)))))
+      ((fx= kind 3)
+       ;; Singular or indefinite 3x3
+       (let ((d0 (f64- (f64 (fxmod (fxshr s3 10) 5)) 2.0))
+             (o1 (f64- (f64 (fxmod (fxshr s3 14) 5)) 2.0)))
+         (sp/make-csrmatrix 3 3 (i32-vec-from-list '(0 2 4 5)) (i32-vec-from-list '(0 1 0 1 2))
+                            (f64-vec-from-list (list d0 o1 o1 d0 0.0)))))
+      ((fx= kind 4)
+       ;; Valid small symmetric or unsymmetric 4x4 (possibly singular or indefinite or SPD)
+       (let ((v0 (f64- (f64 (fxmod (fxshr s2 12) 9)) 3.0))
+             (v1 (f64- (f64 (fxmod (fxshr s3 12) 7)) 3.0))
+             (v2 (f64- (f64 (fxmod (fxshr s1 14) 7)) 3.0)))
+         (sp/make-csrmatrix 4 4 (i32-vec-from-list '(0 2 4 6 8)) (i32-vec-from-list '(0 1 0 1 2 3 2 3))
+                            (f64-vec-from-list (list v0 v1 v2 v0 v0 v1 v1 v0)))))
+      ((fx= kind 5)
+       ;; Valid 3x4 or 4x3 rectangular
+       (let ((v0 (f64- (f64 (fxmod (fxshr s3 8) 9)) 4.0)))
+         (sp/make-csrmatrix 3 4 (i32-vec-from-list '(0 2 3 4)) (i32-vec-from-list '(0 2 1 3))
+                            (f64-vec-from-list (list v0 1.0 -2.0 3.0)))))
+      ((fx= kind 6)
+       ;; Out-of-bounds column index
+       (sp/make-csrmatrix 3 3 (i32-vec-from-list '(0 1 2 3)) (i32-vec-from-list '(0 99 2))
+                          (f64-vec-from-list (list 2.0 1.0 2.0))))
+      (t
+       ;; Duplicate/unsorted columns
+       (sp/make-csrmatrix 3 3 (i32-vec-from-list '(0 2 3 4)) (i32-vec-from-list '(2 1 1 2))
+                          (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))))))
+
+;; Runs one hostile fuzz trial exercising AMD, RCM, etree, counts, Cholesky, LDL^T, LU, eigsh, and svds.
+(def- fuzz-one ((s i64)) -> bool
+  (let* ((a (fuzz-mat s))
+         (s1 (lcg s))
+         (s2 (lcg s1))
+         (op (fxmod (fxshr s1 8) 12))
+         (ord (case (fxmod (fxshr s2 8) 4) ((0) 'amd) ((1) 'rcm) ((2) 'none) (else 'bad)))
+         (which (case (fxmod (fxshr s2 10) 5) ((0) 'la) ((1) 'sa) ((2) 'lm) ((3) 'si) (else 'bad)))
+         (lim
+           (cond
+             ((fx= (fxand s2 7) 0) (amd/make-sparsedirectlimits -1 10 10 10))
+             ((fx= (fxand s2 7) 1) (amd/make-sparsedirectlimits 100 100 2 10))
+             (t (amd/make-sparsedirectlimits 100 1000 1000 100000))))
+         (k-val (fx- (fxmod (fxshr s2 14) 6) 1))
+         (opts (se/make-eigenopts (fxmod (fxshr s1 16) 6) 20
+                                  (if (fx= (fxand s1 15) 0) (q-nan) 1.0e-8) (fxmod s2 997)))
+         (b (f64-vec-make (fxmod (fxshr s2 20) 6) (if (fx= (fxand s1 31) 0) (q-nan) 1.0))))
+    (case op
+      ((0) (match (amd/sparse-amd-limits a lim) ((r/Err _e) t) ((r/Ok p) (amd/sparse-perm-valid-p p (i32-vec-len p)))))
+      ((1) (match (amd/sparse-rcm-limits a lim) ((r/Err _e) t) ((r/Ok p) (amd/sparse-perm-valid-p p (i32-vec-len p)))))
+      ((2) (match (amd/sparse-etree-limits a lim) ((r/Err _e) t) ((r/Ok et) (match (amd/sparse-etree-postorder et) ((r/Err _e) t) ((r/Ok _p) t)))))
+      ((3) (match (amd/sparse-chol-counts-limits a lim) ((r/Err _e) t) ((r/Ok _cc) t)))
+      ((4) (match (sd/sparse-chol-factor-opts a ord lim) ((r/Err _e) t) ((r/Ok fac) (ok-vec-finite-p (sd/sparse-chol-solve fac b)))))
+      ((5) (match (sd/sparse-ldlt-factor-opts a ord lim) ((r/Err _e) t) ((r/Ok fac) (ok-vec-finite-p (sd/sparse-ldlt-solve fac b)))))
+      ((6) (let ((pt (case (fxand s1 3) ((0) 1.0) ((1) 0.1) ((2) 0.0) (else (q-nan)))))
+             (match (sd/sparse-lu-factor-opts a ord pt lim) ((r/Err _e) t) ((r/Ok fac) (ok-vec-finite-p (sd/sparse-lu-solve fac b))))))
+      ((7) (ok-eig-finite-p (se/sparse-eigsh-opts a k-val which (if (fx= (fxand s1 7) 0) (pos-inf) 0.5) opts lim)))
+      ((8) (ok-svd-finite-p (se/sparse-svds-opts a k-val opts lim)))
+      ((9) (match (amd/sparse-permute-sym a (i32-vec-from-list '(1 0 3 2))) ((r/Err _e) t) ((r/Ok _m) t)))
+      ((10) (ok-vec-finite-p (amd/sparse-permute-vec (i32-vec-from-list '(0 2 1 0)) b)))
+      (else (match (amd/sparse-is-symmetric-p a) ((r/Err _e) t) ((r/Ok _b) t))))))
+
+;; Runs n deterministic hostile fuzz trials, returning SPARSE_DIRECT_EDGE_OK on 100% pass.
+(def- fuzz-loop ((rem i64) (s i64)) -> str
+  (if (fx<= rem 0)
+    "SPARSE_DIRECT_EDGE_OK trials=52000"
+    (let ((s1 (lcg s)))
+      (if (fuzz-one s1)
+        (fuzz-loop (fx- rem 1) s1)
+        (cat "SPARSE_DIRECT_EDGE_FAIL seed=" (str s1))))))
+
+;; Lists m references to v.
+(def- copies ((v f64-vec) (m i64) (acc (list f64-vec))) -> (list f64-vec)
+  (if (fx<= m 0) acc (copies v (fx- m 1) (cons v acc))))
+
+;; True iff every column k < m of xs equals s1 byte for byte.
+(def- cols-equal? ((xs (vec f64-vec)) (s1 f64-vec) (k i64) (m i64)) -> bool
+  (cond
+    ((fx>= k m) t)
+    ((equal (bytes-from-tvec (vec-ref xs k) 0 (f64-vec-len s1)) (bytes-from-tvec s1 0 (f64-vec-len s1)))
+     (cols-equal? xs s1 (fx+ k 1) m))
+    (t nil)))
+
+;; Solves m copies of b through the batched multi-RHS path and compares every column with the single solve s1.
+(def- multi-matches? ((fac sd/SparseCholFactor) (b f64-vec) (s1 f64-vec) (m i64)) -> bool
+  (match (sd/sparse-chol-solve-multi fac (apply vec (copies b m nil)))
+    ((r/Err _) nil)
+    ((r/Ok xs) (and (fx= (len xs) m) (cols-equal? xs s1 0 m)))))
+
+;; Review regression: caller-built factors may repeat a row index inside a column (rows 1, 1 below the diagonal of
+;; column 0, both as a leading pair and after a distinct row); the batched solve must apply them as sequential
+;; updates exactly like the single-RHS solve, for 2 and 3 right-hand sides.
+(def- check-dup-rows () -> bool
+  (let* ((perm2 (i32-vec-from-list (list 0 1)))
+         (f2 (sd/make-sparsecholfactor 2 perm2 perm2
+               (sc/make-cscmatrix 2 2 (i32-vec-from-list (list 0 3 4)) (i32-vec-from-list (list 0 1 1 1))
+                 (f64-vec-from-list (list 1.0 2.0 3.0 1.0))) 4 'none))
+         (b2 (f64-vec-from-list (list 1.0 10.0)))
+         (perm3 (i32-vec-from-list (list 0 1 2)))
+         (f3 (sd/make-sparsecholfactor 3 perm3 perm3
+               (sc/make-cscmatrix 3 3 (i32-vec-from-list (list 0 4 6 7)) (i32-vec-from-list (list 0 2 1 1 1 2 2))
+                 (f64-vec-from-list (list 1.0 0.5 2.0 3.0 1.0 0.25 1.0))) 7 'none))
+         (b3 (f64-vec-from-list (list 1.0 10.0 -3.0))))
+    (and (match (sd/sparse-chol-solve f2 b2)
+           ((r/Err _) nil)
+           ((r/Ok s1) (and (multi-matches? f2 b2 s1 2) (multi-matches? f2 b2 s1 3))))
+         (match (sd/sparse-chol-solve f3 b3)
+           ((r/Err _) nil)
+           ((r/Ok s1) (and (multi-matches? f3 b3 s1 2) (multi-matches? f3 b3 s1 3)))))))
+
+;; Entry point: runs wide-int sweep, fill-bomb pre-alloc rejections, crafted suite, duplicate-row factors, and
+;; 52,000 fuzz trials.
+(def main () -> str
+  (let ((a4 (small-spd4))
+        (r43 (small-rect43))
+        (wides '(1152921504606846976 4611686018427387904 -9223372036854775808
+                 1267650600228229401496703205376 -1267650600228229401496703205376)))
+    (cond
+      ((not (check-all-wides a4 r43 wides)) "SPARSE_DIRECT_EDGE_FAIL wide-ints")
+      ((not (check-fill-bombs)) "SPARSE_DIRECT_EDGE_FAIL fill-bombs")
+      ((not (check-crafted a4 r43)) "SPARSE_DIRECT_EDGE_FAIL crafted")
+      ((not (check-dup-rows)) "SPARSE_DIRECT_EDGE_FAIL dup-rows")
+      (t (fuzz-loop 52000 13379)))))

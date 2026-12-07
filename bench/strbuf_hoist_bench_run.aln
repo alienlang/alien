@@ -5,10 +5,10 @@
 ;;; on the checksum, and prints per arm the median kernel milliseconds, the --gc-stats ALLOC_BYTES and, when `perf` is
 ;;; installed, the median user-mode instruction count of the whole run.
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.bench :as bench)
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import bench :as bench)
 
 ;; One timed sample: kernel nanoseconds, checksum, ALLOC_BYTES and user-mode instructions (-1 when not measured).
 (type Sample (list int))

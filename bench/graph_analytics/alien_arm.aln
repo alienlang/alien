@@ -1,7 +1,7 @@
 ;;; Native graph benchmark entrypoints. Graph construction happens outside the timed kernels.
 (import result :as r)
-(import exp.graph_comm :as g)
-(import exp.graph_cent :as c)
+(import graph_comm :as g)
+(import graph_cent :as c)
 
 ;; Fails the workload rather than benchmarking an error path.
 (def- (ok a) ((v (r/Result a str))) -> a

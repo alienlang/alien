@@ -1,4 +1,4 @@
-;;; bench/rope_crdt/workload.aln -- Alien arm of the exp.rope / exp.crdt_rga head-to-head benchmark
+;;; bench/rope_crdt/workload.aln -- Alien arm of the rope / crdt_rga head-to-head benchmark
 ;;; Usage: <bin> --call rope-main | --call rga-main  (built with --lib-dir lib -O2 by bench/rope_crdt/run.aln)
 ;;;
 ;;; rope: builds a ~1 MiB UTF-8 document (xorshift32 word stream with 2-4 byte code points, LF and CRLF), then runs
@@ -9,8 +9,8 @@
 ;;; converge. Both print "ms=<kernel ms> sha256=<final text digest> ..." for the cross-language parity check.
 
 (import result :as r)
-(import exp.rope :as rp)
-(import exp.crdt_rga :as rga)
+(import rope :as rp)
+(import crdt_rga :as rga)
 
 ;; Next xorshift32 state.
 (def- xs ((x i64)) -> i64

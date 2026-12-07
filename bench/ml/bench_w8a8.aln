@@ -4,11 +4,11 @@
 ;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_w8a8.aln --run main -- \
 ;;;       [--mode all|gemm|prefill|decode] [--ckpt /tmp/llama3_1_8b_ckpt] [--json OUT.json]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.w8a8_serve :as w8)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.w8a8_serve :as w8)
 
 ;; Unwraps (ok . v) or raises a labelled error.
 (def must (name res)

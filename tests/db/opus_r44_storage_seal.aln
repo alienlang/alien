@@ -1,4 +1,4 @@
-;;; tests/db/opus_r44_storage_seal.aln -- Opus-4 round 44 regressions for lib/exp/db/storage.aln and wal.aln, sealing
+;;; tests/db/opus_r44_storage_seal.aln -- Opus-4 round 44 regressions for lib/db/storage.aln and wal.aln, sealing
 ;;; reports/opus4-rev-r43.md on the r42 storage port. Run with (every mode must print OPUS_R44_STORAGE_SEAL_OK):
 ;;;   build/alien --lib-dir lib [-O1|-O2|--gc-size 65536|--target aarch64-linux] --file tests/db/opus_r44_storage_seal.aln --run main
 ;;; 1. CRIT-1: sys-rename reports a failed rename as nil, which safe-rename discarded, so a checkpoint whose MANIFEST
@@ -16,11 +16,11 @@
 ;;; trace, or this binary is not x86-64 (under qemu-user strace would trace the emulator).
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.db.storage :as stor)
-(import exp.sh :as sh)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.storage :as stor)
+(import sh :as sh)
 
 ;; One transaction body as the storage commit entrypoints take it.
 (type R44Body (fn (st/DbTxn) (res/Result (pair st/DbTxn bool) dbt/DbErr)))

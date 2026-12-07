@@ -1,0 +1,219 @@
+;;; lib/dw/gpu_ml_bridge.aln -- Zero-Copy GPU VRAM AlienDW OLAP -> Alien-ML Training Bridge
+;;; Effects: !io !fs !fs-ro !net !try.
+;;; Connects AlienDW's statically-verified GPU OLAP engine (`dw.gpu_exec`) directly to Alien-ML's
+;;; CUDA VRAM runtime (`ml.runtime`) with ZERO GPU->CPU->GPU host bounce:
+;;;   1. `dw-gpu-ml-open` / `dw-gpu-ml-close`: JIT-loads the 2 verified Wave 7C PTX kernels
+;;;      (`dw_gpu_feature_pack_f32` & `dw_gpu_linear_sgd_grad_f32`, `:checked t`) onto `DwGpuCtx`
+;;;   2. `dw-gpu-olap-pack-vram`: filters + normalizes + compacts columnar OLAP columns directly into
+;;;      contiguous `[K, 4]` f32 tensor + `[K]` f32 label handles strictly inside GPU HBM2e
+;;;   3. `dw-gpu-ml-sgd-train-vram`: executes multi-epoch SGD directly on the VRAM feature batch
+;;;      without transferring a single feature row back to host RAM!
+
+(module dw.gpu_ml_bridge
+  (export
+    DwGpuMlCtx
+    DwGpuMlBatch dwgpumlbatch-hx dwgpumlbatch-hy dwgpumlbatch-nrows dwgpumlbatch-dim
+    dw-gpu-ml-open dw-gpu-ml-close
+    dw-gpu-olap-pack-vram dw-gpu-free-ml-batch
+    dw-gpu-ml-sgd-step-vram dw-gpu-ml-sgd-train-vram
+    dw-gpu-ml-mlp-step-vram dw-gpu-ml-mlp-train-vram)
+
+  (import result :as res)
+  (import ml.gpu_ir :as ir)
+  (import ml.runtime :as rt)
+  (import dw.schema :as s)
+  (import dw.gpu_kernels :as gk)
+  (import dw.gpu_exec :as ge)
+
+  (struct DwGpuMlCtx
+    (gctx ge/DwGpuCtx)
+    (k-pack i64)
+    (k-sgd i64)
+    (k-mlp i64))
+
+  ;; Opaque handle to a GPU-resident dense [nrows, dim] f32 feature matrix & [nrows] f32 label vector.
+  (struct DwGpuMlBatch
+    (hx i64)
+    (hy i64)
+    (nrows i64)
+    (dim i64))
+
+  (def- load-ptx-k ((sess rt/RtSession) (kres (res/Result ir/GirKernel s/DwErr)) (name str))
+                   -> (res/Result i64 s/DwErr) (!io !fs !fs-ro !net !try)
+    (match kres
+      ((res/Err e) (res/Err e))
+      ((res/Ok gir)
+       (let ((lr (rt/rt-kernel-load sess gir)))
+         (if (eq (car lr) 'ok)
+           (res/Ok (int (cdr lr)))
+           (res/Err (s/DwErrIo (cat "gpu_ml_bridge PTX load failed (" name "): " (str (cdr lr))))))))))
+
+  ;; Load the 3 statically-verified OLAP->ML PTX kernels (FeaturePack, LinearSGD, 2-Layer ReLU MLP) onto DwGpuCtx.
+  (def dw-gpu-ml-open ((gctx ge/DwGpuCtx)) -> (res/Result DwGpuMlCtx s/DwErr) (!io !fs !fs-ro !net !try)
+    (let ((sess (ge/dwgpuctx-sess gctx)))
+      (match (load-ptx-k sess (gk/dw-gpu-feature-pack-f32-kernel) "dw_gpu_feature_pack_f32")
+        ((res/Err e) (res/Err e))
+        ((res/Ok kp)
+         (match (load-ptx-k sess (gk/dw-gpu-linear-sgd-grad-f32-kernel) "dw_gpu_linear_sgd_grad_f32")
+           ((res/Err e) (res/Err e))
+           ((res/Ok ks)
+            (match (load-ptx-k sess (gk/dw-gpu-mlp-fwd-bwd-f32-kernel) "dw_gpu_mlp_fwd_bwd_f32")
+              ((res/Err e) (res/Err e))
+              ((res/Ok km) (res/Ok (make-dwgpumlctx gctx kp ks km))))))))))
+
+  (def dw-gpu-ml-close ((mctx DwGpuMlCtx)) -> (res/Result bool s/DwErr) (!io !net !try)
+    (ge/dw-gpu-sync (dwgpumlctx-gctx mctx)))
+
+  ;; Fused OLAP filter + normalize + dense [K, 4] f32 feature packing strictly inside GPU HBM2e (0 host copies!).
+  (def dw-gpu-olap-pack-vram ((mctx DwGpuMlCtx) (sd ge/DwGpuCol) (qty ge/DwGpuCol)
+                              (ep ge/DwGpuCol) (disc ge/DwGpuCol) (n i64)
+                              (d-lo i64) (d-hi i64) (q-hi i64) (max-rows i64))
+                             -> (res/Result DwGpuMlBatch s/DwErr) (!io !fs-ro !net !try)
+    (let* ((gctx (dwgpumlctx-gctx mctx)) (sess (ge/dwgpuctx-sess gctx)))
+      (cond
+        ((or (fx<= n 0) (fx> n 2147483647) (fx<= max-rows 0) (fx> max-rows 60000000))
+         (res/Err (s/DwErrInvalidArg "dw-gpu-olap-pack-vram: invalid n or max-rows")))
+        ((or (fx< (ge/dwgpucol-nrows sd) n) (fx< (ge/dwgpucol-nrows qty) n)
+             (fx< (ge/dwgpucol-nrows ep) n) (fx< (ge/dwgpucol-nrows disc) n))
+         (res/Err (s/DwErrInvalidArg "dw-gpu-olap-pack-vram: column nrows < n")))
+        (t
+         (let ((rx (rt/rt-fill sess 'f32 (fx* max-rows 4) 0.0)))
+           (if (eq (car rx) 'err)
+             (res/Err (s/DwErrIo "alloc VRAM feature matrix failed"))
+             (let ((hx (int (cdr rx))) (ry (rt/rt-fill sess 'f32 max-rows 0.0)))
+               (if (eq (car ry) 'err)
+                 (progn (rt/rt-free sess hx) (res/Err (s/DwErrIo "alloc VRAM label vec failed")))
+                 (let ((hy (int (cdr ry))) (rc (rt/rt-fill sess 'i32 1 0)))
+                   (if (eq (car rc) 'err)
+                     (progn (rt/rt-free sess hy) (rt/rt-free sess hx) (res/Err (s/DwErrIo "alloc VRAM cnt failed")))
+                     (let* ((hc (int (cdr rc)))
+                            (lr (rt/rt-kernel-launch sess (dwgpumlctx-k-pack mctx)
+                                  (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                                  (list (list 'r 'i32 (ge/dwgpucol-handle sd))
+                                        (list 'r 'i32 (ge/dwgpucol-handle qty))
+                                        (list 'r 'f64 (ge/dwgpucol-handle ep))
+                                        (list 'r 'f64 (ge/dwgpucol-handle disc))
+                                        (list 'w 'f32 hx) (list 'w 'f32 hy) (list 'w 'i32 hc)
+                                        (list 's 'i64 n) (list 's 'i32 d-lo) (list 's 'i32 d-hi)
+                                        (list 's 'i32 q-hi) (list 's 'i32 max-rows))))
+                            (sr (if (eq (car lr) 'err) (res/Err (s/DwErrIo (str (cdr lr)))) (ge/dw-gpu-sync gctx)))
+                            (dc (match sr ((res/Err e) (res/Err e))
+                                          ((res/Ok _)
+                                           (let ((d0 (rt/rt-download-i32 sess hc)))
+                                             (if (eq (car d0) 'ok) (res/Ok (i32-vec-ref (cdr d0) 0))
+                                               (res/Err (s/DwErrIo "download compacted count failed")))))))
+                            (_fc (rt/rt-free sess hc)))
+                       (match dc
+                         ((res/Err e) (progn (rt/rt-free sess hy) (rt/rt-free sess hx) (res/Err e)))
+                         ((res/Ok raw-cnt)
+                          (if (fx< raw-cnt 0)
+                            (progn (rt/rt-free sess hy) (rt/rt-free sess hx)
+                                   (res/Err (s/DwErrOverflow "dw-gpu-olap-pack-vram: negative compacted count")))
+                            (let ((kept (if (fx> raw-cnt max-rows) max-rows raw-cnt)))
+                              (res/Ok (make-dwgpumlbatch hx hy kept 4)))))))))))))))))
+
+  ;; Free GPU VRAM buffers owned by a DwGpuMlBatch.
+  (def dw-gpu-free-ml-batch ((mctx DwGpuMlCtx) (b DwGpuMlBatch)) -> (res/Result bool s/DwErr) (!io !net !try)
+    (let* ((gctx (dwgpumlctx-gctx mctx)) (sess (ge/dwgpuctx-sess gctx))
+           (_sy (ge/dw-gpu-sync gctx))
+           (_f1 (rt/rt-free sess (dwgpumlbatch-hy b)))
+           (_f2 (rt/rt-free sess (dwgpumlbatch-hx b))))
+      (res/Ok t)))
+
+  ;; Run 1 live SGD epoch directly on GPU-resident DwGpuMlBatch (0 feature rows leave HBM2e!).
+  ;; Returns (updated-weights: f32-vec . mse-loss: f64).
+  (def dw-gpu-ml-sgd-step-vram ((mctx DwGpuMlCtx) (b DwGpuMlBatch) (w f32-vec) (lr-rate f64))
+                               -> (res/Result (pair f32-vec f64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (let* ((gctx (dwgpumlctx-gctx mctx)) (sess (ge/dwgpuctx-sess gctx)) (nr (dwgpumlbatch-nrows b)))
+      (if (or (fx<= nr 0) (not (fx= (f32-vec-len w) 4)))
+        (res/Err (s/DwErrInvalidArg "dw-gpu-ml-sgd-step-vram: invalid batch or weight dim"))
+        (let ((rw (rt/rt-upload-f32 sess w)))
+          (if (eq (car rw) 'err) (res/Err (s/DwErrIo "upload w failed"))
+            (let ((hw (int (cdr rw))) (rg (rt/rt-fill sess 'f32 5 0.0)))
+              (if (eq (car rg) 'err) (progn (rt/rt-free sess hw) (res/Err (s/DwErrIo "alloc grad failed")))
+                (let* ((hg (int (cdr rg)))
+                       (kl (rt/rt-kernel-launch sess (dwgpumlctx-k-sgd mctx)
+                             (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                             (list (list 'r 'f32 (dwgpumlbatch-hx b))
+                                   (list 'r 'f32 (dwgpumlbatch-hy b))
+                                   (list 'r 'f32 hw) (list 'w 'f32 hg) (list 's 'i64 nr))))
+                       (res0 (if (eq (car kl) 'err)
+                               (res/Err (s/DwErrIo (cat "sgd launch failed: " (str (cdr kl)))))
+                               (match (ge/dw-gpu-sync gctx)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok _)
+                                  (let ((dg (rt/rt-download-f32 sess hg)))
+                                    (if (eq (car dg) 'err) (res/Err (s/DwErrIo "download grad failed"))
+                                      (let* ((gv (cdr dg)) (inv-n (f64/ 1.0 (f64 nr))) (step (f64* lr-rate (f64* 2.0 inv-n)))
+                                             (w0 (f64- (f32-vec-ref w 0) (f64* step (f32-vec-ref gv 0))))
+                                             (w1 (f64- (f32-vec-ref w 1) (f64* step (f32-vec-ref gv 1))))
+                                             (w2 (f64- (f32-vec-ref w 2) (f64* step (f32-vec-ref gv 2))))
+                                             (w3 (f64- (f32-vec-ref w 3) (f64* step (f32-vec-ref gv 3))))
+                                             (mse (f64* (f32-vec-ref gv 4) inv-n))
+                                             (nw (f32-vec-from-list (list w0 w1 w2 w3))))
+                                        (res/Ok (cons nw mse)))))))))
+                       (_f1 (rt/rt-free sess hg))
+                       (_f2 (rt/rt-free sess hw)))
+                  res0))))))))
+
+  ;; Run `epochs` consecutive SGD steps directly on GPU-resident DwGpuMlBatch (zero CPU feature copy!).
+  (def dw-gpu-ml-sgd-train-vram ((mctx DwGpuMlCtx) (b DwGpuMlBatch) (w f32-vec) (lr-rate f64) (epochs i64))
+                                -> (res/Result (pair f32-vec f64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (if (fx<= epochs 0)
+      (res/Ok (cons w 0.0))
+      (match (dw-gpu-ml-sgd-step-vram mctx b w lr-rate)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (if (fx= epochs 1)
+           (res/Ok pr)
+           (dw-gpu-ml-sgd-train-vram mctx b (car pr) lr-rate (fx- epochs 1)))))))
+
+  (def- update-f32-params ((p f32-vec) (gv f32-vec) (step f64) (i i64) (n i64) (out !f32-vec)) -> f32-vec
+    (if (fx>= i n) out
+      (update-f32-params p gv step (fx+ i 1) n
+                         (f32-vec-set out i (f64- (f32-vec-ref p i) (f64* step (f32-vec-ref gv i)))))))
+
+  ;; Run 1 live 2-Layer ReLU MLP (4 -> 4 -> 1, 25 params) forward + backprop SGD epoch DIRECTLY in GPU VRAM!
+  ;; Zero feature rows ever leave HBM2e; returns (updated-params[25] . mse-loss).
+  (def dw-gpu-ml-mlp-step-vram ((mctx DwGpuMlCtx) (b DwGpuMlBatch) (params f32-vec) (lr-rate f64))
+                               -> (res/Result (pair f32-vec f64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (let* ((gctx (dwgpumlctx-gctx mctx)) (sess (ge/dwgpuctx-sess gctx)) (nr (dwgpumlbatch-nrows b)))
+      (if (or (fx<= nr 0) (not (fx= (f32-vec-len params) 25)))
+        (res/Err (s/DwErrInvalidArg "dw-gpu-ml-mlp-step-vram: invalid batch or param count (expected 25)"))
+        (let ((rp (rt/rt-upload-f32 sess params)))
+          (if (eq (car rp) 'err) (res/Err (s/DwErrIo "upload mlp params failed"))
+            (let ((hp (int (cdr rp))) (rg (rt/rt-fill sess 'f32 26 0.0)))
+              (if (eq (car rg) 'err) (progn (rt/rt-free sess hp) (res/Err (s/DwErrIo "alloc mlp grad failed")))
+                (let* ((hg (int (cdr rg)))
+                       (kl (rt/rt-kernel-launch sess (dwgpumlctx-k-mlp mctx)
+                             (list (ge/dwgpuctx-grid-blocks gctx)) (list (gk/DW-GPU-BLOCK-SIZE)) t
+                             (list (list 'r 'f32 (dwgpumlbatch-hx b))
+                                   (list 'r 'f32 (dwgpumlbatch-hy b))
+                                   (list 'r 'f32 hp) (list 'w 'f32 hg) (list 's 'i64 nr))))
+                       (res0 (if (eq (car kl) 'err)
+                               (res/Err (s/DwErrIo (cat "mlp launch failed: " (str (cdr kl)))))
+                               (match (ge/dw-gpu-sync gctx)
+                                 ((res/Err e) (res/Err e))
+                                 ((res/Ok _)
+                                  (let ((dg (rt/rt-download-f32 sess hg)))
+                                    (if (eq (car dg) 'err) (res/Err (s/DwErrIo "download mlp grad failed"))
+                                      (let* ((gv (cdr dg)) (inv-n (f64/ 1.0 (f64 nr)))
+                                             (step (f64* lr-rate (f64* 2.0 inv-n)))
+                                             (np (update-f32-params params gv step 0 25 (f32-vec-make 25 0.0)))
+                                             (mse (f64* (f32-vec-ref gv 25) inv-n)))
+                                        (res/Ok (cons np mse)))))))))
+                       (_f1 (rt/rt-free sess hg))
+                       (_f2 (rt/rt-free sess hp)))
+                  res0))))))))
+
+  ;; Run `epochs` consecutive 2-Layer ReLU MLP epochs DIRECTLY on GPU VRAM OLAP features (ZERO PCIe bounce!).
+  (def dw-gpu-ml-mlp-train-vram ((mctx DwGpuMlCtx) (b DwGpuMlBatch) (params f32-vec) (lr-rate f64) (epochs i64))
+                                -> (res/Result (pair f32-vec f64) s/DwErr) (!io !fs !fs-ro !net !try)
+    (if (fx<= epochs 0)
+      (res/Ok (cons params 0.0))
+      (match (dw-gpu-ml-mlp-step-vram mctx b params lr-rate)
+        ((res/Err e) (res/Err e))
+        ((res/Ok pr)
+         (if (fx= epochs 1)
+           (res/Ok pr)
+           (dw-gpu-ml-mlp-train-vram mctx b (car pr) lr-rate (fx- epochs 1))))))))

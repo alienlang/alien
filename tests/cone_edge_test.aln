@@ -1,0 +1,90 @@
+;;; Deterministic malformed and wide-integer conic inputs. A raise aborts the pure test.
+(import result :as r)
+(import cone :as c)
+(import cone_linalg :as k)
+
+;; Converts an unexpected acceptance into a failing test exit.
+(def- caught ((b bool) (tag str)) -> bool
+  (if b t (error (cat "cone edge accepted: " tag))))
+
+;; Creates the smallest well-shaped nontrivial inequality problem.
+(def- problem ((n int) (m int) (p f64-vec) (q f64-vec) (spec c/ConeSpec)) -> c/ConeProblem
+  (c/make-coneproblem n m p q (f64-vec-make 1 1.0) (f64-vec-make 1 1.0) spec))
+
+;; Schedules different magnitudes without converting huge integers to fixnums.
+(def- wide ((pick i64)) -> int
+  (case (fxmod pick 6)
+    ((0) 1152921504606846976)
+    ((1) 4611686018427387904)
+    ((2) -9223372036854775808)
+    ((3) 1000000000000000000000000000000)
+    ((4) 1152921504606846975)
+    (else -1152921504606846976)))
+
+;; Inserts a non-finite value without executing any arithmetic on it.
+(def- nonfinite ((i i64)) -> f64
+  (case (fxmod i 3)
+    ((0) (bits->f64 9221120237041090560))
+    ((1) (bits->f64 9218868437227405312))
+    (else (bits->f64 18442240474082181120))))
+
+;; Rejects a deterministic mix of malformed controls, dimensions and matrix buffers.
+(def- one ((mode i64) (i i64) (good c/ConeProblem) (lim c/ConeLimits)) -> bool
+  (let* ((w (wide i)) (p (c/coneproblem-p good)) (q (c/coneproblem-q good)) (sc (c/coneproblem-cones good))
+         (bad (nonfinite i)) (tol 1.0e-9))
+    (case mode
+      ((0) (r/err-p (c/cone-solve good lim w tol)))
+      ((1) (r/err-p (c/cone-solve good (c/make-conelimits w 100 50) 50 tol)))
+      ((2) (r/err-p (c/cone-solve good (c/make-conelimits 10 w 50) 50 tol)))
+      ((3) (r/err-p (c/cone-solve good (c/make-conelimits 10 100 w) 50 tol)))
+      ((4) (r/err-p (c/cone-solve (problem w 1 p q sc) lim 50 tol)))
+      ((5) (r/err-p (c/cone-solve (problem 1 w p q sc) lim 50 tol)))
+      ((6) (r/err-p (c/cone-solve (problem 1 1 p q (c/make-conespec w 1 (vec))) lim 50 tol)))
+      ((7) (r/err-p (c/cone-solve (problem 1 1 p q (c/make-conespec 0 w (vec))) lim 50 tol)))
+      ((8) (r/err-p (c/cone-solve (problem 1 1 p q (c/make-conespec 0 0 (vec w))) lim 50 tol)))
+      ((9) (r/err-p (c/cone-solve (problem 1 1 p q (c/make-conespec 0 1 (vec 2))) lim 50 tol)))
+      ((10) (r/err-p (c/cone-solve (problem 1 1 p q (c/make-conespec 0 0 (vec 1))) lim 50 tol)))
+      ((11) (r/err-p (c/cone-solve (problem 1 1 (f64-vec-make 1 (f64 (fx- 0 (fx+ i 1)))) q sc) lim 50 tol)))
+      ((12) (r/err-p (c/cone-solve (problem 1 1 (f64-vec-make 1 bad) q sc) lim 50 tol)))
+      ((13) (r/err-p (c/cone-solve (problem 1 1 p (f64-vec-make 1 bad) sc) lim 50 tol)))
+      ((14) (r/err-p (c/cone-solve (c/make-coneproblem 1 1 p q (f64-vec-make 1 bad) (c/coneproblem-b good) sc) lim 50 tol)))
+      ((15) (r/err-p (c/cone-solve (c/make-coneproblem 1 1 p q (c/coneproblem-a good) (f64-vec-make 1 bad) sc) lim 50 tol)))
+      ((16) (r/err-p (c/cone-solve good lim 50 bad)))
+      ((17) (r/err-p (c/cone-solve good lim (fx- 0 i) tol)))
+      ((18) (r/err-p (c/cone-solve good lim 50 (f64- 0.0 (f64 i)))))
+      ((19) (r/err-p (c/cone-solve good (c/make-conelimits 1 1 50) 50 tol)))
+      ((20) (r/err-p (c/cone-solve good (c/make-conelimits 5792 33554433 50) 50 tol)))
+      ((21) (r/err-p (c/cone-min-enclosing-ball p w 1 lim)))
+      ((22) (r/err-p (c/cone-min-enclosing-ball p 1 w lim)))
+      ((23) (r/err-p (c/cone-markowitz-portfolio q p w 1.0 lim)))
+      ((24) (r/err-p (c/cone-markowitz-portfolio q p 1 bad lim)))
+      ((25) (r/err-p (c/cone-lasso-socp p q w 1.0 lim)))
+      ((26) (r/err-p (c/cone-lasso-socp p q 1 bad lim)))
+      ((27) (r/err-p (c/cone-solve (problem 1 1 (f64-vec-make 0 0.0) q sc) lim 50 tol)))
+      ((28) (r/err-p (k/cone-ldl-factor p w 0)))
+      ((29) (r/err-p (k/cone-ldl-factor p 1 w)))
+      ((30) (r/err-p (k/cone-nt-scale (f64-vec-make 1 bad) q)))
+      (else (r/err-p (k/cone-step-to-boundary q (f64-vec-make 1 bad)))))))
+
+;; Exercises every rejection family repeatedly across wide values and NaN payload classes.
+(def- fuzz ((good c/ConeProblem) (lim c/ConeLimits) (i i64) (remain i64)) -> bool
+  (if (fx= remain 0) t
+    (let ((s (fxand (fxxor (fx* i 1103515245) (fxshr i 4)) 2147483647)))
+      (and (caught (one (fxand s 31) i good lim) (str (fxand s 31))) (fuzz good lim (fx+ i 1) (fx- remain 1))))))
+
+;; Rejects empty input, asymmetric Hessians and positive-diagonal indefinite Hessians.
+(def- fixed-rejections ((lim c/ConeLimits)) -> bool
+  (let* ((e (f64-vec-make 0 0.0)) (sc (c/make-conespec 0 0 (vec))) (q (f64-vec-make 2 0.0))
+         (p1 (f64-vec-from-list (list 1.0 0.25 0.5 1.0))) (p2 (f64-vec-from-list (list 1.0 2.0 2.0 1.0)))
+         (p3 (f64-vec-from-list (list 1.0 0.75 0.75 0.75 1.0 -0.75 0.75 -0.75 1.0))))
+    (and (caught (r/err-p (c/cone-solve (c/make-coneproblem 0 0 e e e e sc) lim 50 1.0e-9)) "empty problem")
+         (caught (r/err-p (c/cone-solve (c/make-coneproblem 2 0 p1 q e e sc) lim 50 1.0e-9)) "asymmetric")
+         (caught (r/err-p (c/cone-solve (c/make-coneproblem 2 0 p2 q e e sc) lim 50 1.0e-9)) "indefinite 2x2")
+         (caught (r/err-p (k/cone-validate-hessian p3 3)) "indefinite 3x3"))))
+
+;; A clean process confirms that no malformed case escaped the Result boundary by raising.
+(def main () -> str
+  (let* ((lim (c/cone-default-limits))
+         (good (problem 1 1 (f64-vec-make 1 1.0) (f64-vec-make 1 -2.0) (c/make-conespec 0 1 (vec))))
+         (_f (fixed-rejections lim)) (_g (fuzz good lim 0 51200)))
+    "CONE_EDGE_OK 51200_FUZZ_TRIALS 0_RAISES ALL_TESTS_PASSED"))

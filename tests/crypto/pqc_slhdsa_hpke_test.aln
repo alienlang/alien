@@ -1,13 +1,13 @@
-;;; tests/crypto/pqc_slhdsa_hpke_test.aln -- Pure regression suite for exp.crypto_slhdsa (FIPS 205) and
-;;; exp.crypto_hpke (RFC 9180 + PQC X-Wing / MLKEM768-X25519 0x647A).
+;;; tests/crypto/pqc_slhdsa_hpke_test.aln -- Pure regression suite for crypto_slhdsa (FIPS 205) and
+;;; crypto_hpke (RFC 9180 + PQC X-Wing / MLKEM768-X25519 0x647A).
 ;;;
 ;;; Runs with `--strict-types --caps none` at -O1, -O2, GC64K and on aarch64-linux (qemu-aarch64):
 ;;;   build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/crypto/pqc_slhdsa_hpke_test.aln --run main
 ;;; `rpc` is the pure request handler driven by tests/crypto/diff_slhdsa_openssl.py for live OpenSSL 3.5.9 interop.
 
-(import exp.crypto :as c)
-(import exp.crypto_slhdsa :as slh)
-(import exp.crypto_hpke :as hpke)
+(import crypto :as c)
+(import crypto_slhdsa :as slh)
+(import crypto_hpke :as hpke)
 (import result :as res)
 
 ;; ---------------------------------------------------------------------------

@@ -1,4 +1,4 @@
-;;; tests/crypto/aes_ct_test.aln -- KAT, differential & timing suite for the bitsliced exp.crypto_aes_ct cipher
+;;; tests/crypto/aes_ct_test.aln -- KAT, differential & timing suite for the bitsliced crypto_aes_ct cipher
 ;;;
 ;;;   build/alien --strict-types --lib-dir lib [-O1|-O2] [--target aarch64-linux] \
 ;;;     --file tests/crypto/aes_ct_test.aln --bin /tmp/aes_ct_test
@@ -10,8 +10,8 @@
 ;;; AES-128/AES-256 blocks and inc32 counter mode against a byte-oriented table-driven FIPS 197 reference.
 ;;; It returns "AES_CT_TEST PASS n=<checks>" or the failure list.
 
-(import exp.crypto_aes_ct :as aes)
-(import exp.crypto :as c)
+(import crypto_aes_ct :as aes)
+(import crypto :as c)
 (import result :as res)
 
 ;; AES-128-GCM seal mirroring acr_tls aes128-gcm-encrypt (kept local so the suite stays --caps none).

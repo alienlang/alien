@@ -6,7 +6,7 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.web.data :as wdata)
+(import web.data :as wdata)
 
 ;; Assert condition ok or abort with a descriptive label.
 (def- chk ((label str) (ok bool)) -> bool

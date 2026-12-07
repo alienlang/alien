@@ -12,13 +12,13 @@
 ;;;
 ;;; Requires 4 CUDA GPUs. Prints [SKIP] and exits 0 on fewer GPUs.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_flash_attn :as fa)
-(import exp.ml.math_pure :as mp)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_flash_attn :as fa)
+(import ml.math_pure :as mp)
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- must ((label str) (res (pair sym any))) -> any

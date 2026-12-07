@@ -1,0 +1,62 @@
+;;; Guard Base64 small-to-medium latency (64 B..32 KiB) against per-call table rebuild regressions.
+(import crypto :as cr)
+(import result :as r)
+
+;; Repeat s k times by doubling to build deterministic test payloads.
+(def- rep ((s str) (k i64)) -> str
+  (cond ((fx<= k 0) "")
+        ((fx= k 1) s)
+        ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+        (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Run Base64 encode iters times and accumulate encoded lengths.
+(def- run-enc ((raw str) (iters i64) (acc i64)) -> i64
+  (if (fx= iters 0) acc (run-enc raw (fx- iters 1) (fx+ acc (len (cr/base64-encode raw))))))
+
+;; Run Base64 decode iters times and accumulate decoded lengths, returning -1 on error.
+(def- run-dec ((enc str) (iters i64) (acc i64)) -> i64
+  (if (fx= iters 0) acc
+    (match (cr/base64-decode enc)
+      ((r/Ok d) (run-dec enc (fx- iters 1) (fx+ acc (len d))))
+      ((r/Err _) -1))))
+
+;; Take the fastest of left samples to reduce scheduling noise; returns -1 on wrong length/roundtrip.
+(def- best-roundtrip ((raw str) (iters i64) (left i64) (fastest i64)) -> i64 !io
+  (if (fx= left 0) fastest
+    (let* ((enc (cr/base64-encode raw))
+           (t0 (sys-time-ns))
+           (el (run-enc raw iters 0))
+           (dl (run-dec enc iters 0))
+           (ns (fx- (sys-time-ns) t0))
+           (want-e (fx* (len enc) iters))
+           (want-d (fx* (len raw) iters)))
+      (if (and (fx= el want-e) (fx= dl want-d) (equal (cr/base64-decode enc) (r/Ok raw)))
+        (best-roundtrip raw iters (fx- left 1) (if (fx< ns fastest) ns fastest))
+        -1))))
+
+;; Check one size class against a generous upper bound that fails if per-call LUT construction returns.
+(def- check-sz ((sz i64) (iters i64) (cap-ns i64)) -> str !io
+  (let* ((raw (rep "AbCdEfGh" (fx/ sz 8)))
+         (ns (best-roundtrip raw iters 3 1000000000)))
+    (if (or (fx< ns 0) (fx>= ns cap-ns))
+      (cat "FAIL: base64 sz=" (str sz) " iters=" (str iters) " ns=" (str ns) " cap=" (str cap-ns))
+      (cat (str sz) "B=" (str (fx/ ns 1000)) "us"))))
+
+;; Enforce fast small-to-medium Base64 encode+decode across 64 B..32 KiB.
+(def main () -> str !io
+  (let* ((c64 (check-sz 64 4000 50000000))
+         (c256 (check-sz 256 2000 50000000))
+         (c512 (check-sz 512 2000 50000000))
+         (c1k (check-sz 1024 1000 50000000))
+         (c4k (check-sz 4096 500 50000000))
+         (c8k (check-sz 8192 500 100000000))
+         (c32k (check-sz 32768 100 100000000)))
+    (cond
+      ((string-eq-at c64 0 "FAIL:") c64)
+      ((string-eq-at c256 0 "FAIL:") c256)
+      ((string-eq-at c512 0 "FAIL:") c512)
+      ((string-eq-at c1k 0 "FAIL:") c1k)
+      ((string-eq-at c4k 0 "FAIL:") c4k)
+      ((string-eq-at c8k 0 "FAIL:") c8k)
+      ((string-eq-at c32k 0 "FAIL:") c32k)
+      (t (cat "CRYPTO_SCALE_OK " c64 " " c256 " " c512 " " c1k " " c4k " " c8k " " c32k)))))

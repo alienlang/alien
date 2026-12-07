@@ -1,14 +1,14 @@
-;;; tests/dw/dw_r78_gpu_plan_route_test.aln -- BugSwarm Sol-1 R78: exp.dw.gpu_plan compiles and routes plans.
-;;; On origin/main 12a31addc, lib/exp/dw/gpu_plan.aln (the Wave 8C GPU AQL router and the Wave 8C/9C kernel drivers)
-;;; called `s/DwErrBounds`, which exp.dw.schema neither defines nor exports, so every program importing the module
-;;; failed to compile: "Module error: symbol dwerrbounds is not exported by module exp.dw.schema". No gate imported
-;;; it (tests/dw/run_dw_tests.aln calls exp.dw.gpu_kernels directly), so both GPU benches broke unnoticed. This file
+;;; tests/dw/dw_r78_gpu_plan_route_test.aln -- BugSwarm Sol-1 R78: dw.gpu_plan compiles and routes plans.
+;;; On origin/main 12a31addc, lib/dw/gpu_plan.aln (the Wave 8C GPU AQL router and the Wave 8C/9C kernel drivers)
+;;; called `s/DwErrBounds`, which dw.schema neither defines nor exports, so every program importing the module
+;;; failed to compile: "Module error: symbol dwerrbounds is not exported by module dw.schema". No gate imported
+;;; it (tests/dw/run_dw_tests.aln calls dw.gpu_kernels directly), so both GPU benches broke unnoticed. This file
 ;;; builds only when the module compiles; it then checks the pure route classifier the module re-exports.
 ;;; Run: build/alien -O1 --lib-dir lib --file tests/dw/dw_r78_gpu_plan_route_test.aln --run main
 
-(import exp.dw.plan :as p)
-(import exp.dw.aql :as aql)
-(import exp.dw.gpu_plan :as gp)
+(import dw.plan :as p)
+(import dw.aql :as aql)
+(import dw.gpu_plan :as gp)
 
 ;; Returns 0 when ok, else prints the failing case and returns 1.
 (def- check ((name str) (ok bool)) -> i64 !io

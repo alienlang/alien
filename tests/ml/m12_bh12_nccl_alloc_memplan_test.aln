@@ -2,8 +2,8 @@
 ;;; Fault-injects NCCL P2P recovery, the CUDA device pool, stream release and the paged
 ;;; attention workspace without a CUDA device, NCCL or a driver installation.
 
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Runs a compiler or test case with a bounded runtime and preserves failure diagnostics.
 (def- checked! ((timer str) (seconds str) (args (list str))) -> bool !exec

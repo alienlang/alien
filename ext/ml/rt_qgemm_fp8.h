@@ -75,7 +75,7 @@ static bool rt_fp8_cuda_load(RtState *st, const char *ptx, bool native) {
     return true;
 }
 
-/* Probe experimental native FP8 once per context, only by opt-in.
+/* Probe opt-in native FP8 once per context, only by opt-in.
  * An older driver that cannot JIT the newer PTX uses the portable kernel. */
 static bool rt_fp8_cuda_ready(RtState *st, char *ec, char *eb, size_t ez) {
     if (st->cu.fp8_mod) return true;

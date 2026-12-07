@@ -18,13 +18,13 @@
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_infer_qgemm_r16_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.quant :as qnt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.quant :as qnt)
 
 ;; ---------------------------------------------------------------------------
 ;; Pure helpers and assertions

@@ -1,5 +1,5 @@
 /-
-  Field25519Proofs: GF(2^255 - 19) arithmetic of `lib/exp/crypto_field25519.aln` and the X25519 base-point path
+  Field25519Proofs: GF(2^255 - 19) arithmetic of `lib/crypto_field25519.aln` and the X25519 base-point path
   of `lib/acr_tls.aln` (`x25519-base`), modelled line for line. Init-only Lean 4 (no Mathlib, no Lake).
 
   What is proved:

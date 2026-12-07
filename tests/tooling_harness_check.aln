@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Regression coverage for build and developer CLI failures, using only private fixtures.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Preserve both diagnostics when a command returns an unexpected result.
 (def- tr-expect (r rc fragment label) !io
@@ -72,8 +72,8 @@
                       "test -n \"$mods\"; for m in $mods; do mkdir -p \"${m%/*}\"; : > \"$m\"; done"
                       "env -u MAKEFLAGS -u MFLAGS make -n 'COMPILER=compiler path/compiler' build/alien-run > plan"
                       "grep -F '\"compiler path/compiler\" --call' plan"
-                      "mkdir -p lib/exp; for f in str cli sh testkit; do : > lib/exp/$f.aln; done"
-                      "for f in xa_cli xa_self_test xa_eval_ext xa_air_eval xa_opt xa_lean xa_verify xa_render xa_fuzz xa_ir_verify xa_fmt xa_run_tests xa_run_tests_exp; do : > tools/$f.aln; done"
+                      "mkdir -p lib; for f in str cli sh testkit; do : > lib/$f.aln; done"
+                      "for f in xa_cli xa_self_test xa_eval_ext xa_air_eval xa_opt xa_lean xa_verify xa_render xa_fuzz xa_ir_verify xa_fmt xa_run_tests xa_run_tests_lib; do : > tools/$f.aln; done"
                       "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=0 all render-src > plan"
                       "test \"$(grep -c '/tools/scripts/render-src.aln' plan)\" = 1"
                       "env -u MAKEFLAGS -u MFLAGS make -n NO_RENDER=1 all > plan"
@@ -138,13 +138,13 @@
                       ;; make templates: repeat runs and stale or other-branch generated regions hit the cache, a
                       ;; hand-written edit misses, and a malformed marker bypasses it for good, so no partial key can
                       ;; restore stale shards over a later hand edit.
-                      "  tw=\"$d/tmpl_ws\"; tc=\"$d/tmpl_cache\"; mkdir -p \"$tw/src\" \"$tw/tests\" \"$tw/tools\" \"$tw/lib/exp\" \"$tw/build\""
+                      "  tw=\"$d/tmpl_ws\"; tc=\"$d/tmpl_cache\"; mkdir -p \"$tw/src\" \"$tw/tests\" \"$tw/tools\" \"$tw/lib\" \"$tw/build\""
                       "  cp \"$root/Makefile\" \"$tw/Makefile\""
                       "  mods=$(sed -n 's/^COMPILER_MODULES := \\$(addprefix src\\/xa_,\\(.*\\))$/\\1/p' \"$tw/Makefile\"); test -n \"$mods\""
                       "  for m in $mods; do printf ';; stub %s\\n' \"$m\" > \"$tw/src/xa_$m\"; done"
                       "  shard() { printf ';; hand %s%s\\n;; BEGIN GENERATED AIR-M4B RUNTIME %s\\n(def xa-air-m4b-tmpl-text-%s () \"%s\")\\n;; END GENERATED AIR-M4B RUNTIME %s\\n;; tail %s\\n' \"$1\" \"$3\" \"$1\" \"$1\" \"$2\" \"$1\" \"$1\" > \"$tw/src/xa_air_rt_x64_tmpl_$1.aln\"; }"
                       "  for s in core num data sys sb par pal; do shard \"$s\" old \"\"; done"
-                      "  for f in str cli sh testkit; do : > \"$tw/lib/exp/$f.aln\"; done"
+                      "  for f in str cli sh testkit; do : > \"$tw/lib/$f.aln\"; done"
                       "  : > \"$tw/tools/xa_run.aln\"; : > \"$tw/tests/air_m4b_gen_templates.aln\""
                       "  sed -n 's/^[A-Z0-9_]*_MODULES := \\$(addprefix \\(tools\\/[^,]*\\),\\([^)]*\\))\\(.*\\)$/\\1|\\2|\\3/p' \"$tw/Makefile\" | while IFS='|' read -r pfx items tail; do"
                       "    [ -n \"$pfx\" ] || continue"

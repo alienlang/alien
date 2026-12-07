@@ -11,13 +11,13 @@
 ;;; (B must match A within 1e-6 relative; both use the reference's mean order). ALIEN_ML_RT_BIN may select a
 ;;; daemon; otherwise the source-fingerprinted cached build is used.
 
-(import exp.ml.cuda_ln_warp :as lw)
-(import exp.ml.fuse_rt_util :as fru)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.cuda_ln_warp :as lw)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
 
 ;; Unwraps runtime results at the benchmark's failure boundary.
 (def- must ((label str) (r any)) -> any

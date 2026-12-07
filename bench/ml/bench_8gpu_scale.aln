@@ -15,15 +15,15 @@
 ;;;   build/alien --lib-dir lib --file bench/ml/bench_8gpu_scale.aln --bin /tmp/bench_8gpu_scale
 ;;;   /tmp/bench_8gpu_scale --call main -- [--rt build/alien-ml-rt --suite all|moe|llm|ring|dlrm]
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_flash_attn :as fa)
-(import exp.ml.cuda_streams :as cs)
-(import exp.ml.llm_pretrain_4gpu :as pt)
-(import exp.ml.ring_attn_8gpu :as ra)
-(import exp.ml.fsdp2_8gpu :as f2)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_flash_attn :as fa)
+(import ml.cuda_streams :as cs)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.ring_attn_8gpu :as ra)
+(import ml.fsdp2_8gpu :as f2)
+(import ml.recsys_sharded_4gpu :as rs4)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

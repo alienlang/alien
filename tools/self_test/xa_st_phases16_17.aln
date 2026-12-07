@@ -866,7 +866,7 @@
                (list "p16a_rej_lam" "(def f () (lambda ((v !vec)) (at v 0)))\n" nil (list "not supported in lambda/bind") "Phase16A-rej-lambda-uniq")))
                (xat-check-p16a-mac cli-bin comp td))))))))
 
-;; Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the exp.flac_frame shape), a loop over
+;; Return the Phase 17A macro fixture: a module macro builds, from quoted lists (the flac_frame shape), a loop over
 ;; the module's hand-written `-> !i64-vec` helper; resolved at its expansion site, the helper updates in place.
 (def xat-p16a-mac-src ()
   (string-join

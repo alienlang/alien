@@ -58,7 +58,7 @@ Median of 3 pinned interleaved rounds (same 192-vCPU AMD EPYC Genoa host):
 
 ## Optimization Trajectory (AlienBrowser 720p Full-Fidelity Paint)
 
-1. Initial immutable `exp.raster` path-flattening per command: `10,860,000 us` (`0.09 FPS`)
+1. Initial immutable `raster` path-flattening per command: `10,860,000 us` (`0.09 FPS`)
 2. In-place affine `!u8-vec` pixel loops: `5,980 us` (`167 FPS`, 1,816x faster)
 3. Exponential-doubling `u8-vec-copy-str` memcpy scanline spans + 64 KiB bulk clears: `1,095 us` (`913 FPS`)
 4. Single-pass `!i64-vec` tile hashing + rounded-rect span reuse + swapchain reuse (V2): `608 us` (`1,645 FPS`)

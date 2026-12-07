@@ -1,4 +1,4 @@
-;;; tests/ml/m13_bp_bug15_recsys_test.aln -- BP-Bug15 regression: exp.ml.cuda_ln_warp under whole-program `!dyn` isolation.
+;;; tests/ml/m13_bp_bug15_recsys_test.aln -- BP-Bug15 regression: ml.cuda_ln_warp under whole-program `!dyn` isolation.
 ;;;
 ;;; Run from the repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_bp_bug15_recsys_test.aln --run main
@@ -7,13 +7,13 @@
 ;;; the replay-map shape of tests/ml/gpu_numerics_fuzz_test.aln), every non-`!dyn` dynamic closure call in every
 ;;; linked module must be provably pure. CR6-W1's warp LayerNorm generator called plain `(fn ...)` parameters,
 ;;; forwarded them through other generators and passed closures returned by helper calls, which that proof cannot
-;;; follow, so any program importing exp.ml.fuse_rt with an effectful callback (gpu_numerics_fuzz_test.aln among
-;;; them) failed to compile with "exp.ml.cuda_ln_warp/strips-from: dynamic closure call requires !dyn". Pre-fix
+;;; follow, so any program importing ml.fuse_rt with an effectful callback (gpu_numerics_fuzz_test.aln among
+;;; them) failed to compile with "ml.cuda_ln_warp/strips-from: dynamic closure call requires !dyn". Pre-fix
 ;;; this file fails to compile the same way. The generators are now effect-polymorphic (`!e`) and the helpers are
 ;;; first-order, so the module stays pure without `!dyn`. Every kernel AST must still verify and keep its exact
 ;;; printed length (the pre-fix generator's output).
 
-(import exp.ml.cuda_ln_warp :as lw)
+(import ml.cuda_ln_warp :as lw)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool

@@ -5,7 +5,7 @@
 ;;;      - Tab 0 (`alpha.alien.dev`, CAP_STORAGE): writes KV `"user"="yariv"`, bookmarks, history.
 ;;;      - Tab 1 (`beta.alien.dev`, CAP_STORAGE): confirms `alpha` KV is strictly invisible (`nil`), writes own KV.
 ;;;      - Tab 2 (`gamma.alien.dev`, Tier-0 `caps none`): confirms `EvStorageSet` denied with `ERR_CAP_STORAGE`.
-;;;   2. Persists full `ALST1` CRC-32 `StorageSnapshot` to real `exp.os_vfs` at `/browser/profile.alst`
+;;;   2. Persists full `ALST1` CRC-32 `StorageSnapshot` to real `os_vfs` at `/browser/profile.alst`
 ;;;      (verifying `/etc/passwd` & `/browser/../escape` are blocked fail-closed), reloads into a brand-new
 ;;;      `BrowserShell`, and verifies KV + bookmarks + omnibox history survive 100% intact!
 ;;;   3. Exercises A11y keyboard `Tab`, O(N) `Find-in-Page`, zero-cap `Reader Mode`, and chrome+viewport PNG render.
@@ -13,14 +13,14 @@
 ;;;      verifying `drain_count` bumped, Tab 1 reset to opaque/all-none, while Tabs 0 & 2 remain 100% intact!
 
 (import result :as res)
-(import exp.os_vfs :as vfs)
-(import exp.browser.verify_sec :as vs)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_url :as u)
-(import exp.browser.sec_validate :as sv)
-(import exp.browser.storage :as bstor)
-(import exp.browser.os_browser :as ob)
-(import exp.browser.browser_shell :as sh)
+(import os_vfs :as vfs)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.sec_validate :as sv)
+(import browser.storage :as bstor)
+(import browser.os_browser :as ob)
+(import browser.browser_shell :as sh)
 
 (def- (unw a) ((r (res/Result a str))) -> a
   (match r ((res/Ok v) v) ((res/Err e) (error e))))

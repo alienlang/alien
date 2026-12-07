@@ -13,13 +13,13 @@
 ;;;            16 / 32 mixed, alpha 16 / r): throughput, decode TPOT, and the per-layer LoRA kernel cost of one engine step.
 ;;; Prints one table per mode and BENCH_SERVE_V2_JSON <json>.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.llama3_scheduler :as sv)
-(import exp.ml.llama3_lora_serve :as lr)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_scheduler :as sv)
+(import ml.llama3_lora_serve :as lr)
 
 ;; Unwraps (ok . v) or raises.
 (def must (name res)

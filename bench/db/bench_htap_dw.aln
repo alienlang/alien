@@ -5,12 +5,12 @@
 ;;;   (b) Live --acr -O2 HTAP: concurrent OLTP writer (2,000 txns + CDC) and OLAP reader (20 rollups)
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as dbst)
-(import exp.dw.schema :as dws)
-(import exp.dw.column :as dwc)
-(import exp.dw.db_bridge :as dwb)
-(import exp.db.dw_bridge :as br)
+(import db.types :as dbt)
+(import db.store :as dbst)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.db_bridge :as dwb)
+(import db.dw_bridge :as br)
 
 ;; Format elapsed nanoseconds as milliseconds with 2 decimal places.
 (def- fmt-ms ((ns i64)) -> str

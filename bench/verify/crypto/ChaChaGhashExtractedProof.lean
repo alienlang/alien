@@ -2,8 +2,8 @@ import ChaChaGhashExtracted
 import ChaChaGhashAesProofs
 
 /-
-  Proofs over the alien-lean extraction of the live quarter-round macro in lib/exp/crypto.aln and the
-  software GHASH arithmetic in lib/exp/crypto_hpke.aln. The ChaCha20 proof covers every u32 input,
+  Proofs over the alien-lean extraction of the live quarter-round macro in lib/crypto.aln and the
+  software GHASH arithmetic in lib/crypto_hpke.aln. The ChaCha20 proof covers every u32 input,
   including the 61-bit fixnum bounds and both inverse laws. The 20-round composition uses the RFC
   round schedule from ChaChaGhashAesProofs; block I/O and round scheduling are not extracted.
 

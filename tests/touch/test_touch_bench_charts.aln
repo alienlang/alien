@@ -3,7 +3,7 @@
 ;;; zero chart drift against bench/touch/head_to_head_report.json, and clean
 ;;; formal_verification_lean4 schema (no stale duplicate verified_theorems key).
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 (def- parse-dec10 ((txt str) (i i64) (n i64) (acc i64) (seen-dot bool)) -> i64
   (if (>= i n)

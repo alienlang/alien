@@ -1,0 +1,60 @@
+;;; CUDA QLoRA and multi-tenant LoRA projections into caller-owned buffers.
+;;; All matrices are row-major. Load the CUDA module and allocate buffers before
+;;; capture, then keep every referenced handle live until the graph is freed.
+
+(module ml.cuda_lora
+  (import ml.runtime :as rt)
+  (export lora-warmup! qlora-warmup! qlora-linear-fwd! qlora-linear-bwd! lora-sgmv-shrink! lora-sgmv-expand!)
+
+  ;; Sends a command and accepts only the acknowledgement with the matching request id.
+  (def- lora-rpc! ((sess rt/RtSession) (args (list str))) -> (pair sym any) (!io !net !try)
+    (let* ((id (str (fx+ 1 (fxmod (fxand (sys-time-ns) 1073741823) 999999999))))
+           (reply (rt/rt-raw-rpc sess (cat "V1 " id " " (string-join args " ")))))
+      (cond
+        ((eq (car reply) 'err) reply)
+        ((equal (cdr reply) (cat "OK " id)) (cons 'ok ""))
+        (t (cons 'err (cdr reply))))))
+
+  ;; Loads the built-in LoRA kernels before capture.
+  (def lora-warmup! ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (lora-rpc! sess (list "LORA_WARMUP")))
+
+  ;; Reserves session scratch before capturing Tensor Core QLoRA projections.
+  (def qlora-warmup! ((sess rt/RtSession) (scratch-bytes i64)) -> (pair sym any) (!io !net !try)
+    (lora-rpc! sess (list "LORA_WARMUP" (str scratch-bytes))))
+
+  ;; Projects X[M,K] through S18 packed W4[N,K] and A[R,K], B[N,R].
+  ;; H[M,R] is FP32 scratch. Y[M,N] has X's dtype. Alpha is the effective multiplier.
+  ;; The Tensor Core path rounds decoded weights and the base result to X's dtype.
+  (def qlora-linear-fwd! ((sess rt/RtSession) (x i64) (packed i64) (scales i64) (zeros i64)
+                          (a i64) (b i64) (h i64) (y i64) (m i64) (n i64) (k i64)
+                          (group i64) (rank i64) (alpha f64)) -> (pair sym any) (!io !net !try)
+    (lora-rpc! sess (list "QLORA_LINEAR_FWD" (str x) (str packed) (str scales) (str zeros)
+                          (str a) (str b) (str h) (str y) (str m) (str n) (str k)
+                          (str group) (str rank) (str alpha))))
+
+  ;; Overwrites DX[M,K], FP32 DA[R,K] and FP32 DB[N,R]. DX has X's dtype.
+  ;; The packed weights stay frozen. H and G are distinct FP32 scratch buffers [M,R].
+  (def qlora-linear-bwd! ((sess rt/RtSession) (x i64) (dy i64) (packed i64) (scales i64) (zeros i64)
+                          (a i64) (b i64) (h i64) (g i64) (dx i64) (da i64) (db i64)
+                          (m i64) (n i64) (k i64) (group i64) (rank i64) (alpha f64))
+    -> (pair sym any) (!io !net !try)
+    (lora-rpc! sess (list "QLORA_LINEAR_BWD" (str x) (str dy) (str packed) (str scales) (str zeros)
+                          (str a) (str b) (str h) (str g) (str dx) (str da) (str db)
+                          (str m) (str n) (str k) (str group) (str rank) (str alpha))))
+
+  ;; Gathers one A[R,K] per request from A_POOL[adapters,R,K] into FP32 H[batch,R].
+  ;; IDS is an i32 vector; out-of-range IDs such as -1 yield a zero row.
+  (def lora-sgmv-shrink! ((sess rt/RtSession) (x i64) (a-pool i64) (ids i64) (h i64)
+                         (batch i64) (adapters i64) (k i64) (rank i64))
+    -> (pair sym any) (!io !net !try)
+    (lora-rpc! sess (list "LORA_SGMV_SHRINK" (str x) (str a-pool) (str ids) (str h)
+                          (str batch) (str adapters) (str k) (str rank))))
+
+  ;; Gathers B[N,R] for each request, writing Y = BASE + ALPHA * H @ B^T.
+  ;; BASE may alias Y or use 0 for zeros. Out-of-range IDs copy BASE to Y.
+  (def lora-sgmv-expand! ((sess rt/RtSession) (h i64) (b-pool i64) (ids i64) (base i64) (y i64)
+                         (batch i64) (adapters i64) (n i64) (rank i64) (alpha f64))
+    -> (pair sym any) (!io !net !try)
+    (lora-rpc! sess (list "LORA_SGMV_EXPAND" (str h) (str b-pool) (str ids) (str base) (str y)
+                          (str batch) (str adapters) (str n) (str rank) (str alpha)))))

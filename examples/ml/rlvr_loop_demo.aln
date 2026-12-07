@@ -11,19 +11,19 @@
 ;;;   build/alien-run examples/ml/rlvr_loop_demo.aln
 ;;;   build/alien -O1 --lib-dir lib --file examples/ml/rlvr_loop_demo.aln --run xa-cli-main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as optim)
-(import exp.ml.lora :as lora)
-(import exp.ml.hf_llama :as llama)
-(import exp.ml.sampling :as samp)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.infer_engine :as eng)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.lora :as lora)
+(import ml.hf_llama :as llama)
+(import ml.sampling :as samp)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and list helpers

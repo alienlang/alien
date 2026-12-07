@@ -144,7 +144,7 @@ export const WAREHOUSE_PRESETS = {
 /** Interactive OLTP AlienQL (AQL) presets for AlienDB (SQL execution removed; export via sql_render). */
 export const DB_PRESETS = {
   summary: [
-    ";; AlienDB OLTP AlienQL (AQL): Posts & Total Likes by World (exp.db.aql + ADBW v1 WAL)",
+    ";; AlienDB OLTP AlienQL (AQL): Posts & Total Likes by World (db.aql + ADBW v1 WAL)",
     "(query :from posts",
     "       :group (world)",
     "       :select ((as (count *) posts)",
@@ -152,7 +152,7 @@ export const DB_PRESETS = {
     "       :order ((desc total_likes)))",
   ].join("\n"),
   top_posts: [
-    ";; Interactive AlienDB AlienQL (AQL) Console (ACID MVCC + exp.db.aql + sql_render export)",
+    ";; Interactive AlienDB AlienQL (AQL) Console (ACID MVCC + db.aql + sql_render export)",
     ";; Press Ctrl/Cmd+Enter to run! Try (tables), (query ...), (render-sql :postgres ...), (insert ...), (update ...), (delete ...).",
     "(query :from posts",
     "       :select (id world author likes caption)",

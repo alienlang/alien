@@ -59,7 +59,7 @@ def rpc_error(rid, code, message):
 
 
 def rpc_one(frame):
-    """exp.jsonrpc frame validation for the fixture's shapes, then the method handler."""
+    """jsonrpc frame validation for the fixture's shapes, then the method handler."""
     if not isinstance(frame, dict):
         return rpc_error(None, -32600, "JSON-RPC frame must be a JSON object")
     has_id = "id" in frame

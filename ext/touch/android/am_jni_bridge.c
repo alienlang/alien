@@ -1,5 +1,5 @@
 /*
- * ext/touch/android/am_jni_bridge.c -- Full EXP-TOUCH §5.2 bounded JNI bridge
+ * ext/touch/android/am_jni_bridge.c -- Full TOUCH §5.2 bounded JNI bridge
  * for AlienTouch Android Host.
  *
  * Exposes all 12 core JNI methods to JVM/ART:
@@ -511,7 +511,7 @@ static jbyteArray copy_out_bytes(JNIEnv *env, const uint8_t *src, uint32_t len, 
 }
 
 /*
- * Universal staged-response materializer & rollback guard (EXP-TOUCH §5.2).
+ * Universal staged-response materializer & rollback guard (TOUCH §5.2).
  * If ANY JNI allocation, copy, or envelope-construction failure occurs while
  * returning a staged MEASURE_PENDING or PATCH_PENDING token, unconditionally
  * aborts the staged token in core BEFORE throwing the Java exception so no
@@ -903,7 +903,7 @@ Java_com_alien_touch_AlienJniBridge_nativeHotReload(JNIEnv *env, jclass cls,
         return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
     }
 
-    /* Wave 3 dev-reload boundary (EXP-TOUCH-WAVE3 §A.2): legacy reload rejects Wave 3 instances. */
+    /* Wave 3 dev-reload boundary (TOUCH-WAVE3 §A.2): legacy reload rejects Wave 3 instances. */
     if (am_app_profile(app) == AM_PROFILE_WAVE3_V1) {
         jbyteArray res = finish_staged_response(
             env, app, AM_ERR_INVALID, NULL, NULL, outMeta, outReceipts);

@@ -143,7 +143,7 @@ function buildAlienWasm(tmpDir, profile, caps, gcSize) {
     [
       '--target', 'wasm32', '--caps', caps, '--strict-types', '-O2',
       ...(gcSize ? ['--gc-size', gcSize] : []),
-      '--lib-dir', 'lib', '--file', `lib/exp/db/${profile}.aln`,
+      '--lib-dir', 'lib', '--file', `lib/db/${profile}.aln`,
       '--out-obj', outPath,
     ],
     { stdio: 'pipe' }

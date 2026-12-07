@@ -1,11 +1,11 @@
 ;;; examples/ml/guide/guide_05_distributed.aln -- 2-rank DDP, ZeRO-1, 1D Tensor Parallel & deadlock safety
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.tensor :as ten)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.dist :as dist)
+(import str :as strx)
+(import sh :as sh)
+(import ml.tensor :as ten)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.dist :as dist)
 
 ;; Unwraps an (ok . val) pair or fails with a contextual error.
 (def unwrap (label res)

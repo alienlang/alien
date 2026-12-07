@@ -12,13 +12,13 @@
 ;;;   --mode bench-dpo  --ckpt-dir DIR [--tp 4] [--dp 2] [--pairs-loc 2] [--seq 128]
 ;;;                     [--warmup 1] [--steps 3] [--port 29970] [--out-csv FILE]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_qlora :as ql)
-(import exp.ml.llama3_70b_qlora :as ql70)
-(import exp.ml.llama3_70b_rl :as rl70)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_qlora :as ql)
+(import ml.llama3_70b_qlora :as ql70)
+(import ml.llama3_70b_rl :as rl70)
 
 ;; Median of per-step timings (-1.0 when no step ran, since s/median-f64 returns (? f64)).
 (def- med-ms ((xs (list f64))) -> f64

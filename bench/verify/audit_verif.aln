@@ -5,10 +5,10 @@
 
 (module audit_verif
   (import macros)
-  (import exp.str :as s)
-  (import exp.sjson :as j)
-  (import exp.cli :as cli)
-  (import exp.sh :as sh)
+  (import str :as s)
+  (import sjson :as j)
+  (import cli :as cli)
+  (import sh :as sh)
   (export audit-alien-lisp audit-python audit-node audit-c audit-rust audit-go audit-erlang
           count-lean-theorem-hypotheses-text count-nonblank-lean-loc-text
           audit-main)

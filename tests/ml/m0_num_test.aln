@@ -1,12 +1,12 @@
-;;; tests/ml/m0_num_test.aln -- Comprehensive M0 hard-gate test suite for exp.ml.{num,bin_codec,math_pure,philox}
+;;; tests/ml/m0_num_test.aln -- Comprehensive M0 hard-gate test suite for ml.{num,bin_codec,math_pure,philox}
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m0_num_test.aln --run main
 
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.philox :as ph)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.philox :as ph)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers
@@ -54,7 +54,7 @@
 (def json-bits-to-f64 (v)
   (bc/bits-to-f64 (cons (at v 0) (at v 1))))
 
-;; Round a single f64 through a 1-element f32-vec directly (bypassing exp.ml.num).
+;; Round a single f64 through a 1-element f32-vec directly (bypassing ml.num).
 (def raw-f32-vec-round (x)
   (f32-vec-ref (f32-vec-set (f32-vec-make 1 0.0) 0 x) 0))
 
@@ -113,10 +113,10 @@
     (assert-eq "probe fx* 2^30 * 2^30 wrap" -1152921504606846976 wrap-2p60)))
 
 ;; ---------------------------------------------------------------------------
-;; 2. exp.ml.num: f64 helpers, exact u32/i32/u64/i64, and 120-bit hash
+;; 2. ml.num: f64 helpers, exact u32/i32/u64/i64, and 120-bit hash
 ;; ---------------------------------------------------------------------------
 
-;; Verify all f64 classification, rounding, signbit, min/max, and comparison helpers in exp.ml.num.
+;; Verify all f64 classification, rounding, signbit, min/max, and comparison helpers in ml.num.
 (def test-num-f64-helpers ()
   (let ((pinf (num/f64-inf))
         (ninf (num/f64-ninf))
@@ -180,7 +180,7 @@
     (assert-true "f64-ne 1.0 2.0" (num/f64-ne 1.0 2.0))
     (assert-true "f64-ne nan nan" (num/f64-ne nanv nanv))))
 
-;; Verify exact u32 and i32 arithmetic operations in exp.ml.num.
+;; Verify exact u32 and i32 arithmetic operations in ml.num.
 (def test-num-u32-i32 ()
   ;; u32 mask, add, sub
   (assert-eq "u32-mask -1" 4294967295 (num/u32-mask -1))
@@ -225,7 +225,7 @@
   (assert-eq "i32-abs min wrap" -2147483648 (num/i32-abs -2147483648))
   (assert-eq "i32-abs -42" 42 (num/i32-abs -42)))
 
-;; Verify exact u64 and i64 2x32-bit limb arithmetic in exp.ml.num.
+;; Verify exact u64 and i64 2x32-bit limb arithmetic in ml.num.
 (def test-num-u64-i64 ()
   (let* ((z (num/u64-make 0 0))
          (one (num/u64-make 1 0))
@@ -516,7 +516,7 @@
     (check-f64-vec-rt-loop fv64 fv64-rt 0 8)))
 
 ;; ---------------------------------------------------------------------------
-;; 5. High-precision 60-digit libm fixtures + special cases (exp.ml.math_pure)
+;; 5. High-precision 60-digit libm fixtures + special cases (ml.math_pure)
 ;; ---------------------------------------------------------------------------
 
 ;; Evaluate a unary math_pure function by name symbol.
@@ -573,7 +573,7 @@
     (assert-true (cat key " non-empty") (fx> (len cases) 0))
     (check-unary-golden-loop fn-sym key cases 0 (len cases) max-f64-ulp)))
 
-;; Verify special-value semantics (+-0.0, +-inf, NaN, overflow/underflow) and activations in exp.ml.math_pure.
+;; Verify special-value semantics (+-0.0, +-inf, NaN, overflow/underflow) and activations in ml.math_pure.
 (def test-math-pure-specials ()
   (let ((pinf (num/f64-inf))
         (ninf (num/f64-ninf))
@@ -664,7 +664,7 @@
     (assert-true "gelu-tanh(1) close to gelu-exact(1)"
                  (f64< (num/f64-abs (f64- (mp/gelu-tanh 1.0) (mp/gelu-exact 1.0))) 1.0e-3))))
 
-;; Run all 60-digit golden libm checks and special-case tests for exp.ml.math_pure.
+;; Run all 60-digit golden libm checks and special-case tests for ml.math_pure.
 (def test-math-pure-golden (golden)
   (check-unary-table golden 'exp2 "exp2" 2)
   (check-unary-table golden 'exp "exp" 2)
@@ -851,18 +851,18 @@
       (let ((golden (cdr dec)))
         (print "M0-1: live compiler probes...")
         (test-live-probes)
-        (print "M0-2: exp.ml.num f64/u32/i32/u64/i64/hash120...")
+        (print "M0-2: ml.num f64/u32/i32/u64/i64/hash120...")
         (test-num-f64-helpers)
         (test-num-u32-i32)
         (test-num-u64-i64)
         (test-hash120)
-        (print "M0-3: exp.ml.bin_codec 25 C fmaf torture cases...")
+        (print "M0-3: ml.bin_codec 25 C fmaf torture cases...")
         (test-fma-golden golden)
-        (print "M0-4: exp.ml.bin_codec exhaustive 65,536 f16 + 65,536 bf16 + corners + LE pack/unpack...")
+        (print "M0-4: ml.bin_codec exhaustive 65,536 f16 + 65,536 bf16 + corners + LE pack/unpack...")
         (test-bin-codec-exhaustive)
-        (print "M0-5: exp.ml.math_pure 60-digit libm fixtures + special cases...")
+        (print "M0-5: ml.math_pure 60-digit libm fixtures + special cases...")
         (test-math-pure-golden golden)
-        (print "M0-6: exp.ml.philox Random123 vectors + uniform/normal f32-vec...")
+        (print "M0-6: ml.philox Random123 vectors + uniform/normal f32-vec...")
         (test-philox golden)
         (print "M0-7: adversarial audit regression checks...")
         (test-audit-regressions)

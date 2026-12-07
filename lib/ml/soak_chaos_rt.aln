@@ -1,0 +1,904 @@
+;;; lib/ml/soak_chaos_rt.aln -- Live daemon orchestration for CR4 closed-loop E2E pipeline,
+;;; production soak gate, and chaos fault-injection suite.
+;;;
+;;; Imperative shell pairing ml.soak_chaos (pure core) with ml.runtime, ml.recsys_serve,
+;;; ml.data, ml.safetensors, and ml.pt_import. Zero !dyn, bounded timeouts on all
+;;; child/actor waits, and verified zero-orphan daemon reaping.
+
+(module ml.soak_chaos_rt
+  (import str :as s)
+  (import sh :as sh)
+  (import ml.philox :as ph)
+  (import ml.num :as num)
+  (import ml.tensor :as ten)
+  (import ml.optim :as opt)
+  (import ml.recsys :as rec)
+  (import ml.data :as mdata)
+  (import ml.pt_import :as pt)
+  (import ml.safetensors :as st)
+  (import ml.runtime :as rt)
+  (import ml.recsys_serve :as rs)
+  (import ml.soak_chaos :as sc)
+  (export LiveModel livemodel-version livemodel-plan-cache
+          resolve-rt-bin! daemon-pid pid-alive-p!
+          stop-and-verify-reaped! verify-no-orphan-pids!
+          load-live-bundle! eval-live-batch! free-live-model!
+          sample-soak-metrics! run-closed-loop-e2e! run-soak-gate! run-chaos-suite!)
+
+  ;; Daemon-resident fused DLRM serving model with bucketed PLAN_RUN cache (zero !dyn).
+  (struct LiveModel
+    (version i64)
+    (cfg rec/DlrmCfg)
+    (dense-ks (list str))
+    (resident-hs (list i64))
+    (plan-cache (map i64 i64)))
+
+  ;; Unwraps (ok . val) or raises an error prefixed with label.
+  (def- must-ok ((label str) (r (pair sym any))) -> any
+    (if (and (pairp r) (eq (car r) 'ok))
+      (cdr r)
+      (error (cat "soak_chaos_rt (" label "): " (format-sexp r)))))
+
+  ;; Converts elapsed nanoseconds to non-negative microseconds.
+  (def- ns->us ((ns i64)) -> i64
+    (if (fx<= ns 0) 0 (fx/ ns 1000)))
+
+  ;; Resolves alien-ml-rt via ALIEN_ML_RT_BIN when set, else builds/fetches the fresh cached daemon.
+  (def resolve-rt-bin! () -> str (!io !fs !fs-ro !exec !try)
+    (let ((env-bin (sh/getenv "ALIEN_ML_RT_BIN")))
+      (if (and (stringp env-bin) (fx> (len env-bin) 0))
+        (if (sh/file-p env-bin)
+          env-bin
+          (error (cat "ALIEN_ML_RT_BIN not found: " env-bin)))
+        (str (must-ok "rt-build-daemon" (rt/rt-build-daemon "." nil))))))
+
+  ;; Extracts and validates the daemon PID (> 1) from an RtSession's session directory path.
+  (def daemon-pid ((sess rt/RtSession)) -> i64
+    (let ((pid (sc/parse-daemon-pid-from-dir (rt/rtsession-dir sess))))
+      (if (fx> pid 1)
+        pid
+        (error (cat "soak_chaos_rt: invalid daemon PID from session dir: " (rt/rtsession-dir sess))))))
+
+  ;; Returns t iff /proc/<pid> currently exists on Linux.
+  (def pid-alive-p! ((pid i64)) -> bool (!fs-ro !try)
+    (and (fx> pid 1) (sh/dir-p (cat "/proc/" (str pid)))))
+
+  ;; Verifies pid > 1 is a direct child of this process (and matches rt-bin cmdline when given).
+  (def- verify-owned-daemon-pid! ((pid i64) (rt-bin (? str))) -> bool (!fs-ro !try)
+    (if (fx<= pid 1)
+      (error (cat "soak_chaos_rt: refusing to signal invalid PID: " (str pid)))
+      (let* ((self-r (xa-try (lambda () (read-file "/proc/self/stat"))))
+             (child-r (xa-try (lambda () (read-file (cat "/proc/" (str pid) "/stat")))))
+             (my-pid (if (eq (at self-r 0) 'ok) (sc/parse-proc-stat-pid (str (at self-r 1))) -1))
+             (ppid (if (eq (at child-r 0) 'ok) (sc/parse-proc-stat-ppid (str (at child-r 1))) -1)))
+        (cond
+          ((or (fx<= my-pid 1) (not (fx= ppid my-pid)))
+           (error (cat "soak_chaos_rt: refusing to signal PID " (str pid)
+                       " (ppid=" (str ppid) " != self=" (str my-pid) ")")))
+          ((and (stringp rt-bin) (fx> (len rt-bin) 0))
+           (let* ((cmd-r (xa-try (lambda () (read-file (cat "/proc/" (str pid) "/cmdline")))))
+                  (cmd (if (eq (at cmd-r 0) 'ok) (str (at cmd-r 1)) ""))
+                  (bn (sh/basename rt-bin)))
+             (if (or (s/contains cmd rt-bin) (s/contains cmd bn))
+               t
+               (error (cat "soak_chaos_rt: PID " (str pid) " cmdline does not match " bn)))))
+          (t t)))))
+
+  ;; Safely sends SIGKILL to a verified owned child daemon PID (never passes <= 1 to kill).
+  (def- safe-sigkill-daemon! ((pid i64) (rt-bin (? str))) -> (vec any) (!fs-ro !exec !try)
+    (verify-owned-daemon-pid! pid rt-bin)
+    (sh/exec-timeout 5 nil (list "kill" "-9" (str pid)) ""))
+
+  ;; Polls until pid exits or retries expire; returns t once /proc/<pid> disappears.
+  (def- wait-pid-gone! ((pid i64) (tries i64)) -> bool (!fs-ro !exec !try)
+    (cond
+      ((not (pid-alive-p! pid)) t)
+      ((fx<= tries 0) nil)
+      (t
+       (sh/exec-timeout 2 nil (list "sleep" "0.02") "")
+       (wait-pid-gone! pid (fx- tries 1)))))
+
+  ;; Stops an RtSession with a bounded 3s wait before verified SIGKILL fallback, asserting clean reap.
+  (def stop-and-verify-reaped! ((sess rt/RtSession)) -> bool (!io !fs-ro !net !exec !actors !try)
+    (let* ((pid (daemon-pid sess))
+           (me (self))
+           (_sp (spawn (lambda ()
+                         (let ((r (xa-try (lambda () (rt/rt-stop sess)))))
+                           (send me (cons 'stop-done r))
+                           0))
+                       nil))
+           (wr (recv-timeout 3000)))
+      (if (and (pairp wr) (eq (car wr) 'ok))
+        (if (wait-pid-gone! pid 50)
+          t
+          (error (cat "soak_chaos_rt: daemon PID still alive after rt-stop: " (str pid))))
+        (progn
+          (if (pid-alive-p! pid) (safe-sigkill-daemon! pid nil) nil)
+          (recv-timeout 3000)
+          (if (wait-pid-gone! pid 50)
+            t
+            (error (cat "soak_chaos_rt: orphan daemon PID still alive after SIGKILL: " (str pid))))))))
+
+  ;; Verifies that every tracked daemon PID is valid (> 1) and has exited (zero orphan daemons).
+  (def verify-no-orphan-pids! ((pids (list i64))) -> bool (!fs-ro !try)
+    (if (null pids)
+      t
+      (let ((p (car pids)))
+        (cond
+          ((fx<= p 1) (error (cat "soak_chaos_rt: invalid PID in orphan check: " (str p))))
+          ((pid-alive-p! p) (error (cat "soak_chaos_rt: orphan daemon PID detected: " (str p))))
+          (t (verify-no-orphan-pids! (cdr pids)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Direct zero-!dyn Serving v2 Fused DLRM Loader, Plan Cache & Executor
+  ;; ---------------------------------------------------------------------------
+
+  ;; Releases a list of daemon tensor handles (best-effort).
+  (def- free-handles! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+    (if (null hs)
+      t
+      (progn (rt/rt-free sess (car hs)) (free-handles! sess (cdr hs)))))
+
+  ;; Releases every cached plan ID, failing on non-OK PLAN_FREE or if PLAN_INFO still finds the plan.
+  (def- free-plans-checked! ((sess rt/RtSession) (pc (map i64 i64)) (ks (list i64))
+                            (freed i64)) -> (pair sym any) (!io !net !try)
+    (if (null ks)
+      (cons 'ok freed)
+      (let* ((pid (get pc (car ks)))
+             (rf (rt/rt-plan-free sess pid)))
+        (if (eq (car rf) 'err)
+          (cons 'err (cat "PLAN_FREE failed for plan " (str pid) ": " (str (cdr rf))))
+          (let ((ri (rt/rt-plan-info sess pid)))
+            (if (not (eq (car ri) 'err))
+              (cons 'err (cat "PLAN_INFO still succeeded after PLAN_FREE for plan " (str pid)))
+              (free-plans-checked! sess pc (cdr ks) (fx+ freed 1))))))))
+
+  ;; Verifies via daemon PLAN_INFO that every cached plan ID in pc is currently live on sess.
+  (def- verify-live-plans-exist! ((sess rt/RtSession) (pc (map i64 i64)) (ks (list i64))
+                                  (cnt i64)) -> (pair sym any) (!io !net !try)
+    (if (null ks)
+      (cons 'ok cnt)
+      (let* ((pid (get pc (car ks)))
+             (ri (rt/rt-plan-info sess pid)))
+        (if (eq (car ri) 'err)
+          (cons 'err (cat "PLAN_INFO failed for live plan " (str pid) ": " (str (cdr ri))))
+          (verify-live-plans-exist! sess pc (cdr ks) (fx+ cnt 1))))))
+
+  ;; Concatenates raw f32 bytes for all sparse embedding tables in config order.
+  (def- concat-sparse-bytes ((names (list str)) (raw-map (map str str)) (acc (list str))) -> str
+    (if (null names)
+      (bytes-concat (reverse acc))
+      (concat-sparse-bytes (cdr names) raw-map (cons (get raw-map (cat "sparse." (car names))) acc))))
+
+  ;; Uploads dense parameter tensors in dense-ks order, freeing earlier handles on failure.
+  (def- upload-dense-loop! ((sess rt/RtSession) (ks (list str)) (raw-map (map str str))
+                            (acc (list i64))) -> (pair sym any) (!io !fs !net !try)
+    (if (null ks)
+      (cons 'ok (reverse acc))
+      (let* ((raw (get raw-map (cat "dense." (car ks))))
+             (r (rt/rt-upload-bytes sess "f32" (fx/ (len raw) 4) raw)))
+        (if (eq (car r) 'err)
+          (progn (free-handles! sess acc) r)
+          (upload-dense-loop! sess (cdr ks) raw-map (cons (cdr r) acc))))))
+
+  ;; Compiles a bucketed fused DLRM plan if not cached, returning (ok . (plan-id . mdl')).
+  (def- get-or-compile-plan! ((sess rt/RtSession) (mdl LiveModel) (bucket i64))
+    -> (pair sym any) (!io !fs !net !try)
+    (let ((pc (livemodel-plan-cache mdl)))
+      (if (has pc bucket)
+        (cons 'ok (cons (get pc bucket) mdl))
+        (let* ((spec (rs/compile-dlrm-tbe-plan-spec (livemodel-cfg mdl) (livemodel-dense-ks mdl) bucket))
+               (rc (rt/rt-plan-create sess (nth 0 spec) (list (nth 1 spec)) (nth 2 spec))))
+          (if (eq (car rc) 'err)
+            rc
+            (let* ((pid (cdr rc))
+                   (m2 (make-livemodel (livemodel-version mdl) (livemodel-cfg mdl)
+                                       (livemodel-dense-ks mdl) (livemodel-resident-hs mdl)
+                                       (put pc bucket pid))))
+              (cons 'ok (cons pid m2))))))))
+
+  ;; Loads, SHA-256 verifies, validates, and uploads a fused DLRM bundle onto sess (zero !dyn).
+  (def load-live-bundle! ((sess rt/RtSession) (bundle-dir str))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (let* ((mr (xa-try (lambda () (read-file (sh/path-join bundle-dir "manifest.json")))))
+           (wr (xa-try (lambda () (read-file (sh/path-join bundle-dir "weights.safetensors"))))))
+      (cond
+        ((not (eq (at mr 0) 'ok)) (cons 'err (cat "load-live-bundle: manifest read failed: " (str (at mr 1)))))
+        ((not (eq (at wr 0) 'ok)) (cons 'err (cat "load-live-bundle: weights read failed: " (str (at wr 1)))))
+        (t
+         (let ((dec (rs/decode-infer-bundle-raw (str (at mr 1)) (str (at wr 1)))))
+           (if (eq (car dec) 'err)
+             dec
+             (let* ((info (cdr dec))
+                    (ver (nth 0 info))
+                    (cfg (nth 1 info))
+                    (dense-ks (nth 2 info))
+                    (raw-map (nth 4 info))
+                    (tbe-w-bytes (concat-sparse-bytes (rec/dlrmcfg-table-names cfg) raw-map nil))
+                    (row-offs (rs/table-row-offsets (rec/dlrmcfg-table-sizes cfg)))
+                    (ro-bytes (rs/pack-i64-list-bytes row-offs))
+                    (rw (rt/rt-upload-bytes sess "f32" (fx/ (len tbe-w-bytes) 4) tbe-w-bytes)))
+               (if (eq (car rw) 'err)
+                 rw
+                 (let ((rr (rt/rt-upload-bytes sess "i64" (len row-offs) ro-bytes)))
+                   (if (eq (car rr) 'err)
+                     (progn (rt/rt-free sess (cdr rw)) rr)
+                     (let ((rd (upload-dense-loop! sess dense-ks raw-map nil)))
+                       (if (eq (car rd) 'err)
+                         (progn (rt/rt-free sess (cdr rw)) (rt/rt-free sess (cdr rr)) rd)
+                         (let* ((res-hs (cons (cdr rw) (cons (cdr rr) (cdr rd))))
+                                (m0 (make-livemodel ver cfg dense-ks res-hs (map)))
+                                (rp (get-or-compile-plan! sess m0 1)))
+                           (if (eq (car rp) 'err)
+                             (progn (free-handles! sess res-hs) rp)
+                             (cons 'ok (cdr (cdr rp)))))))))))))))))
+
+  ;; Takes the first n f64 values from xs.
+  (def- take-f64 ((xs (list f64)) (n i64) (acc (list f64))) -> (list f64)
+    (if (or (fx<= n 0) (null xs)) (reverse acc) (take-f64 (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+  ;; Evaluates a validated batch of PredictRequests via precompiled fused TBE PLAN_RUN.
+  (def eval-live-batch! ((sess rt/RtSession) (mdl LiveModel) (reqs (list rs/PredictRequest))
+                         (max-batch i64)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((cfg (livemodel-cfg mdl))
+           (nd (rec/dlrmcfg-num-dense-features cfg))
+           (nt (len (rec/dlrmcfg-table-names cfg)))
+           (pk (rs/pack-tbe-request-batch reqs nd nt max-batch))
+           (b (rs/tbepackedbatch-batch-size pk))
+           (bucket (rs/tbepackedbatch-bucket pk))
+           (rd (rt/rt-upload-bytes sess "f32" (fx* bucket nd) (rs/tbepackedbatch-dense-bytes pk))))
+      (if (eq (car rd) 'err)
+        rd
+        (let ((ri (rt/rt-upload-bytes sess "i64" (rs/tbepackedbatch-idx-count pk)
+                                      (rs/tbepackedbatch-idx-bytes pk))))
+          (if (eq (car ri) 'err)
+            (progn (rt/rt-free sess (cdr rd)) ri)
+            (let ((ro (rt/rt-upload-bytes sess "i64" (rs/tbepackedbatch-off-count pk)
+                                          (rs/tbepackedbatch-off-bytes pk))))
+              (if (eq (car ro) 'err)
+                (progn (rt/rt-free sess (cdr rd)) (rt/rt-free sess (cdr ri)) ro)
+                (let* ((req-hs (list (cdr rd) (cdr ri) (cdr ro)))
+                       (had-plan (has (livemodel-plan-cache mdl) bucket))
+                       (rp (get-or-compile-plan! sess mdl bucket)))
+                  (if (eq (car rp) 'err)
+                    (progn (free-handles! sess req-hs) rp)
+                    (let* ((pid (car (cdr rp)))
+                           (mdl2 (cdr (cdr rp)))
+                           (ins (append req-hs (livemodel-resident-hs mdl2)))
+                           (rx (rt/rt-plan-run sess pid ins req-hs)))
+                      (if (eq (car rx) 'err)
+                        (progn
+                          (free-handles! sess req-hs)
+                          (if (not had-plan) (rt/rt-plan-free sess pid) nil)
+                          rx)
+                        (let* ((out-h (car (cdr rx)))
+                               (dl (rt/rt-download-bytes sess out-h)))
+                          (rt/rt-free sess out-h)
+                          (if (eq (car dl) 'err)
+                            (progn
+                              (if (not had-plan) (rt/rt-plan-free sess pid) nil)
+                              dl)
+                            (cons 'ok (list (take-f64 (rs/unpack-f32-prefix (cdr dl) bucket) b nil)
+                                            mdl2)))))))))))))))
+
+  ;; Releases all cached plans (verifying PLAN_FREE OK + PLAN_INFO ERR) and resident handles of mdl.
+  (def free-live-model! ((sess rt/RtSession) (mdl LiveModel)) -> (pair sym any) (!io !net !try)
+    (let* ((pc (livemodel-plan-cache mdl))
+           (rp (free-plans-checked! sess pc (map-keys pc) 0)))
+      (free-handles! sess (livemodel-resident-hs mdl))
+      rp))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Process & daemon resource sampling
+  ;; ---------------------------------------------------------------------------
+
+  ;; Reads (pair rss-kb fd-count) for pid from /proc/<pid> (-1 when unavailable).
+  (def- read-proc-metrics! ((pid i64)) -> (pair i64 i64) (!fs-ro !try)
+    (if (fx<= pid 1)
+      (cons -1 -1)
+      (let* ((sr (xa-try (lambda () (read-file (cat "/proc/" (str pid) "/status")))))
+             (rss (if (eq (at sr 0) 'ok) (sc/parse-proc-status-rss-kb (str (at sr 1))) -1))
+             (fr (xa-try (lambda () (sys-readdir (cat "/proc/" (str pid) "/fd")))))
+             (fds (if (eq (at fr 0) 'ok) (len (at fr 1)) -1)))
+        (cons rss fds))))
+
+  ;; Parses a non-negative integer field from an rt-info map, defaulting to 0.
+  (def- info-int ((m (map str str)) (k str)) -> i64
+    (let ((v (s/parse-int-strict (map-get-or m k "0"))))
+      (if (and (numberp v) (fx>= v 0)) v 0)))
+
+  ;; Captures a SoakSample combining daemon rt-info, daemon-verified PLAN_INFO count, and /proc RSS/FD.
+  (def sample-soak-metrics! ((sess rt/RtSession) (mdl (? LiveModel)) (cycle i64)
+                             (eval-us i64)) -> sc/SoakSample (!io !fs-ro !net !try)
+    (let* ((info (must-ok "rt-info" (rt/rt-info sess)))
+           (pm (read-proc-metrics! (daemon-pid sess)))
+           (nplans (if (null mdl)
+                     0
+                     (let ((pc (livemodel-plan-cache mdl)))
+                       (int (must-ok "verify-live-plans"
+                                     (verify-live-plans-exist! sess pc (map-keys pc) 0)))))))
+      (sc/make-soaksample cycle (car pm) (cdr pm)
+                          (info-int info "active_handles")
+                          (info-int info "active_blobs")
+                          nplans
+                          (info-int info "active_bytes")
+                          eval-us)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Closed-Loop E2E RecSys Pipeline
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs n-burst serving evaluations on mdl, returning (list last-logits mdl' latencies-us).
+  (def- run-eval-burst-loop! ((sess rt/RtSession) (mdl LiveModel)
+                              (req rs/PredictRequest) (max-batch i64) (rem i64)
+                              (lats (list i64)) (last-out (list f64))) -> (list any) (!io !fs !net !try)
+    (if (fx<= rem 0)
+      (list last-out mdl (reverse lats))
+      (let* ((t0 (sys-time-ns))
+             (ev (must-ok "eval-live-batch!" (eval-live-batch! sess mdl (list req) max-batch)))
+             (dt (ns->us (fx- (sys-time-ns) t0))))
+        (run-eval-burst-loop! sess (nth 1 ev) req max-batch (fx- rem 1) (cons dt lats) (nth 0 ev)))))
+
+  ;; Verifies an ALNDATA1 columnar shard round-trip plus synthetic Parquet envelope/plan checks.
+  (def- run-ingest-stage! ((cfg rec/DlrmCfg) (batch sc/SyntheticBatch) (tmpdir str))
+    -> bool (!fs !fs-ro !try)
+    (if (not (sc/synthetic-parquet-envelope-ok-p))
+      (error "soak_chaos_rt: synthetic Parquet envelope/plan verification failed")
+      (let* ((shard-path (sh/path-join tmpdir "train_batch.alndata"))
+             (dcols (put (put (map) "dense" (sc/syntheticbatch-dense-x batch))
+                         "label" (sc/syntheticbatch-labels batch)))
+             (_wr (must-ok "alndata-write-shard"
+                           (mdata/alndata-write-shard shard-path (sc/syntheticbatch-num-rows batch)
+                                                      dcols (sc/syntheticbatch-csr-bags batch))))
+             (shard (must-ok "alndata-open" (mdata/alndata-open shard-path)))
+             (rd-dense (must-ok "alndata-read-dense"
+                                (mdata/alndata-read-dense-batch shard "dense" 0
+                                                                (sc/syntheticbatch-num-rows batch))))
+             (t0-name (car (rec/dlrmcfg-table-names cfg)))
+             (rd-bag (must-ok "alndata-read-jagged"
+                              (mdata/alndata-read-jagged-batch shard t0-name 0
+                                                               (sc/syntheticbatch-num-rows batch))))
+             (diff (sc/max-abs-diff (ten/tensor-to-list (sc/syntheticbatch-dense-x batch))
+                                    (ten/tensor-to-list rd-dense))))
+        (cond
+          ((f64> diff 1e-6) (error (cat "soak_chaos_rt: ALNDATA1 dense mismatch: " (f64->str diff))))
+          ((not (fx= (rec/csrbag-batch-size rd-bag) (sc/syntheticbatch-num-rows batch)))
+           (error "soak_chaos_rt: ALNDATA1 jagged row count mismatch"))
+          (t t)))))
+
+  ;; Verifies a saved .safetensors bundle via load-infer-bundle (SHA-256), pt_import, and safetensors codec.
+  (def- verify-checkpoint-bundle! ((bundle-dir str))
+    -> (map str ten/Tensor) (!fs-ro !try)
+    (let* ((loaded (must-ok "load-infer-bundle" (mdata/load-infer-bundle bundle-dir)))
+           (flat-w (cdr loaded))
+           (st-path (sh/path-join bundle-dir "weights.safetensors"))
+           (pt-ckpt (must-ok "pt-read-checkpoint" (pt/read-checkpoint! st-path)))
+           (probe-bytes (str (must-ok "st-encode-raw"
+                                      (st/st-encode-raw (list (list "probe" "F32" '(2)
+                                                                    (cat (bytes-u32 0) (bytes-u32 1065353216))))))))
+           (probe-dec (pt/parse-safetensors probe-bytes)))
+      (cond
+        ((not (fx= (len (map-keys (pt/ptcheckpoint-tensors pt-ckpt))) (len (map-keys flat-w))))
+         (error "soak_chaos_rt: pt_import tensor count mismatch"))
+        ((eq (car probe-dec) 'err)
+         (error (cat "soak_chaos_rt: safetensors encode/parse probe failed: " (str (cdr probe-dec)))))
+        (t flat-w))))
+
+  ;; Executes all closed-loop E2E pipeline stages and returns
+  ;; (list timings v1-dir v2-dir v1-logits v2-logits eval-batch v1-params v1-opt).
+  (def run-closed-loop-e2e! ((sess rt/RtSession) (cfg rec/DlrmCfg) (tmpdir str)
+                             (num-rows i64) (train-steps i64) (n-burst i64))
+    -> (list any) (!io !fs !fs-ro !net !try)
+    (let* ((t-all0 (sys-time-ns))
+           (t-ing0 (sys-time-ns))
+           (train-batch (sc/make-synthetic-batch cfg 101 num-rows))
+           (eval-batch (sc/make-synthetic-batch cfg 202 (if (fx> num-rows 8) 8 num-rows)))
+           (_ing (run-ingest-stage! cfg train-batch tmpdir))
+           (ingest-us (ns->us (fx- (sys-time-ns) t-ing0)))
+           ;; Stage 2: DLRM + TBE + HSTU training steps
+           (t-tr0 (sys-time-ns))
+           (p0 (rec/init-dlrm cfg (ph/rng-key 42 0)))
+           (opt0 (sc/init-dlrm-opt-state p0))
+           (tr1 (sc/train-dlrm-steps cfg p0 opt0 train-batch train-steps 0.05))
+           (p1 (nth 0 tr1))
+           (opt1 (nth 1 tr1))
+           (tbe-r (sc/train-tbe-step cfg p1 train-batch 0.05))
+           (_tbe-chk (let ((d (f64- (nth 0 tbe-r) (nth 1 tbe-r))))
+                       (cond
+                         ((f64> (if (f64< d 0.0) (f64- 0.0 d) d) 1e-4)
+                          (error "soak_chaos_rt: TBE vs CSR loss parity exceeded 1e-4"))
+                         ((not (num/f64-finite-p (nth 2 tbe-r)))
+                          (error "soak_chaos_rt: TBE post-step loss is non-finite"))
+                         (t t))))
+           (hcfg (sc/default-hstu-cfg))
+           (hp0 (rec/init-hstu-stack hcfg (ph/rng-key 99 0) "hstu" (map)))
+           (hxy (sc/make-synthetic-hstu-input hcfg 7 2 4))
+           (htr (sc/train-hstu-step hcfg hp0 (car hxy) (cdr hxy) 0.01))
+           (_hstu-chk (if (not (f64< (nth 2 htr) (nth 1 htr)))
+                        (error "soak_chaos_rt: HSTU training loss did not decrease") t))
+           (train-us (ns->us (fx- (sys-time-ns) t-tr0)))
+           ;; Stage 3: .safetensors export + SHA-256 verify + bit-exact weights checkpoint resume
+           (t-sv0 (sys-time-ns))
+           (v1-dir (sh/path-join tmpdir "bundle_v1"))
+           (cfg-map (rs/dlrm-cfg-to-config-map cfg))
+           (_sv1 (must-ok "save-v1" (mdata/save-infer-bundle v1-dir "DLRM" 1 cfg-map (rec/flatten-param-tree p1))))
+           (ckpt-save-us (ns->us (fx- (sys-time-ns) t-sv0)))
+           (t-vf0 (sys-time-ns))
+           (v1-flat (verify-checkpoint-bundle! v1-dir))
+           (p1-resumed (rec/unflatten-param-tree v1-flat))
+           (tr2-mem (sc/train-dlrm-steps cfg p1 opt1 train-batch 2 0.05))
+           (tr2-res (sc/train-dlrm-steps cfg p1-resumed opt1 train-batch 2 0.05))
+           (_bit-chk (if (not (sc/params-bit-exact-p (rec/flatten-param-tree (nth 0 tr2-mem))
+                                                     (rec/flatten-param-tree (nth 0 tr2-res))))
+                       (error "soak_chaos_rt: resumed weights diverged from bit-exact in-memory weights") t))
+           (p2 (nth 0 tr2-mem))
+           (v2-dir (sh/path-join tmpdir "bundle_v2"))
+           (_sv2 (must-ok "save-v2" (mdata/save-infer-bundle v2-dir "DLRM" 2 cfg-map (rec/flatten-param-tree p2))))
+           (ckpt-verify-us (ns->us (fx- (sys-time-ns) t-vf0)))
+           ;; Stage 4: Serving v2 load, inference parity, and atomic hot-reload v1 -> v2
+           (v1-ref (sc/eval-dlrm-logits cfg p1 eval-batch))
+           (v2-ref (sc/eval-dlrm-logits cfg p2 eval-batch))
+           (req (rs/make-predictrequest (sc/syntheticbatch-items eval-batch) "e2e"))
+           (t-rl0 (sys-time-ns))
+           (m1 (must-ok "load-v1" (load-live-bundle! sess v1-dir)))
+           (ev1 (must-ok "eval-v1" (eval-live-batch! sess m1 (list req) 16)))
+           (_par1 (let ((d (sc/max-abs-diff v1-ref (nth 0 ev1))))
+                    (if (f64> d 1e-4)
+                      (error (cat "soak_chaos_rt: v1 serving parity diff=" (f64->str d))) t)))
+           (m2-staged (must-ok "load-v2" (load-live-bundle! sess v2-dir)))
+           (_free1 (must-ok "free-v1" (free-live-model! sess (nth 1 ev1))))
+           (reload-us (ns->us (fx- (sys-time-ns) t-rl0)))
+           (t-inf0 (sys-time-ns))
+           (burst (run-eval-burst-loop! sess m2-staged req 16 n-burst nil nil))
+           (infer-us (ns->us (fx- (sys-time-ns) t-inf0)))
+           (_par2 (let ((d (sc/max-abs-diff v2-ref (nth 0 burst))))
+                    (if (f64> d 1e-4)
+                      (error (cat "soak_chaos_rt: v2 serving parity diff=" (f64->str d))) t)))
+           (_chg (if (f64< (sc/max-abs-diff v1-ref (nth 0 burst)) 1e-7)
+                   (error "soak_chaos_rt: v2 predictions unexpectedly identical to v1") t))
+           (_free2 (must-ok "free-v2" (free-live-model! sess (nth 1 burst))))
+           (total-us (ns->us (fx- (sys-time-ns) t-all0)))
+           (stats (sc/compute-latency-stats (nth 2 burst) infer-us))
+           (timings (sc/make-pipelinetimings ingest-us train-us ckpt-save-us ckpt-verify-us
+                                             reload-us infer-us total-us stats)))
+      (list timings v1-dir v2-dir v1-ref v2-ref eval-batch p1 opt1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Production Soak Gate (bounded RSS / FD / handle / blob / plan-cache loop)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Runs repeated train + safetensors save + hot-reload + multi-bucket inference cycles,
+  ;; tracking total plans created and explicitly verified-freed via PLAN_FREE + PLAN_INFO.
+  (def- soak-cycles-loop! ((sess rt/RtSession) (cfg rec/DlrmCfg)
+                           (params (map str (map str ten/Tensor)))
+                           (opt-st (pair rec/AdagradState opt/AdamState))
+                           (batch sc/SyntheticBatch) (mdl LiveModel)
+                           (tmpdir str) (cycle i64) (max-cycles i64)
+                           (plans-created i64) (plans-freed i64)
+                           (acc (list sc/SoakSample))) -> (list any)
+                           (!io !fs !fs-ro !net !try)
+    (if (fx> cycle max-cycles)
+      (list mdl (reverse acc) plans-created plans-freed)
+      (let* ((tr (sc/train-dlrm-steps cfg params opt-st batch 1 0.02))
+             (next-p (nth 0 tr))
+             (next-opt (nth 1 tr))
+             (bdir (sh/path-join tmpdir (cat "soak_v" (str cycle))))
+             (_sv (must-ok "soak-save"
+                           (mdata/save-infer-bundle bdir "DLRM" (fx+ cycle 10)
+                                                    (rs/dlrm-cfg-to-config-map cfg)
+                                                    (rec/flatten-param-tree next-p))))
+             (t0 (sys-time-ns))
+             (m-new (must-ok "soak-reload" (load-live-bundle! sess bdir)))
+             (n-freed (int (must-ok "soak-free-old" (free-live-model! sess mdl))))
+             (items (sc/syntheticbatch-items batch))
+             (req1 (rs/make-predictrequest (list (car items)) "s1"))
+             (req-all (rs/make-predictrequest items "sa"))
+             (ev1 (must-ok "soak-eval1" (eval-live-batch! sess m-new (list req1) 16)))
+             (ev2 (must-ok "soak-eval2" (eval-live-batch! sess (nth 1 ev1) (list req-all) 16)))
+             (eval-us (ns->us (fx- (sys-time-ns) t0)))
+             (m-cur (nth 1 ev2))
+             (n-new (len (map-keys (livemodel-plan-cache m-cur))))
+             (samp (sample-soak-metrics! sess m-cur cycle eval-us)))
+        (soak-cycles-loop! sess cfg next-p next-opt batch m-cur tmpdir
+                           (fx+ cycle 1) max-cycles
+                           (fx+ plans-created n-new) (fx+ plans-freed n-freed)
+                           (cons samp acc)))))
+
+  ;; Executes the bounded-RSS/FD/handle/blob/plan soak gate, returning (ok . summary) or (err . msg).
+  (def run-soak-gate! ((sess rt/RtSession) (cfg rec/DlrmCfg)
+                       (params (map str (map str ten/Tensor)))
+                       (opt-st (pair rec/AdagradState opt/AdamState))
+                       (batch sc/SyntheticBatch) (v1-dir str) (tmpdir str)
+                       (cycles i64) (budget sc/SoakBudget)) -> (pair sym str) (!io !fs !fs-ro !net !try)
+    (let* ((m0 (must-ok "soak-init-load" (load-live-bundle! sess v1-dir)))
+           (items (sc/syntheticbatch-items batch))
+           (req1 (rs/make-predictrequest (list (car items)) "b1"))
+           (req-all (rs/make-predictrequest items "ba"))
+           (w1 (must-ok "soak-warm1" (eval-live-batch! sess m0 (list req1) 16)))
+           (w2 (must-ok "soak-warm2" (eval-live-batch! sess (nth 1 w1) (list req-all) 16)))
+           (m-warm (nth 1 w2))
+           (p-init (len (map-keys (livemodel-plan-cache m-warm))))
+           (base (sample-soak-metrics! sess m-warm 0 0))
+           (res (soak-cycles-loop! sess cfg params opt-st batch m-warm tmpdir 1 cycles p-init 0 nil))
+           (f-last (int (must-ok "soak-free-final" (free-live-model! sess (nth 0 res)))))
+           (tot-created (int (nth 2 res)))
+           (tot-freed (fx+ (int (nth 3 res)) f-last))
+           (after (sample-soak-metrics! sess nil (fx+ cycles 1) 0)))
+      (cond
+        ((not (fx= (sc/soaksample-active-handles after) 0))
+         (cons 'err (cat "soak teardown leaked handles: " (str (sc/soaksample-active-handles after)))))
+        ((not (fx= (sc/soaksample-active-blobs after) 0))
+         (cons 'err (cat "soak teardown leaked blobs: " (str (sc/soaksample-active-blobs after)))))
+        ((not (fx= tot-created tot-freed))
+         (cons 'err (cat "soak plan balance mismatch: created=" (str tot-created) " freed=" (str tot-freed))))
+        (t
+         (let ((br (sc/check-soak-bounds base (nth 1 res) budget)))
+           (if (eq (car br) 'ok)
+             (cons 'ok (cat (cdr br) " plans_verified=" (str tot-freed) "/" (str tot-created)))
+             br))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Chaos Fault-Injection Suite (5 scenarios with bounded timeouts & clean reaping)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Writes a corrupted copy of v1-dir, optionally re-signing manifest SHA-256 to reach parser checks.
+  (def- write-corrupt-bundle! ((src-dir str) (dst-dir str) (bad-bytes str)
+                               (resign-sha bool)) -> str (!fs !fs-ro !try)
+    (let* ((_mk (sh/mkdir-p dst-dir))
+           (m-raw (read-file (sh/path-join src-dir "manifest.json")))
+           (m-out (if resign-sha (sc/resign-manifest-sha256 m-raw bad-bytes) m-raw)))
+      (write-file (sh/path-join dst-dir "manifest.json") m-out)
+      (bytes-write-file bad-bytes (sh/path-join dst-dir "weights.safetensors") 420)
+      dst-dir))
+
+  ;; Chaos 1: Corrupted .safetensors hot-reload across 3 distinct failure stages + atomic rollback.
+  (def- chaos1-corrupt-reload! ((sess rt/RtSession) (v1-dir str) (v1-ref (list f64))
+                                (req rs/PredictRequest) (tmpdir str))
+    -> sc/ChaosOutcome (!io !fs !fs-ro !net !try)
+    (let* ((m1 (must-ok "c1-load-v1" (load-live-bundle! sess v1-dir)))
+           (raw (read-file (sh/path-join v1-dir "weights.safetensors")))
+           ;; (a) SHA-256 mismatch (flipped byte with original manifest)
+           (d-flip (write-corrupt-bundle! v1-dir (sh/path-join tmpdir "bad_flip")
+                                          (sc/corrupt-safetensors-flip-byte raw) nil))
+           ;; (b) Truncated safetensors with matching SHA-256 (reaches parser truncation check)
+           (d-trunc (write-corrupt-bundle! v1-dir (sh/path-join tmpdir "bad_trunc")
+                                           (sc/corrupt-safetensors-truncate raw) t))
+           ;; (c) Malformed JSON header with matching SHA-256 (reaches header validation)
+           (d-hdr (write-corrupt-bundle! v1-dir (sh/path-join tmpdir "bad_hdr")
+                                         (sc/corrupt-safetensors-bad-header) t))
+           (base-info (must-ok "c1-info0" (rt/rt-info sess)))
+           (h0 (info-int base-info "active_handles"))
+           (b0 (info-int base-info "active_blobs"))
+           (r-flip (load-live-bundle! sess d-flip))
+           (r-trunc (load-live-bundle! sess d-trunc))
+           (r-hdr (load-live-bundle! sess d-hdr))
+           (after-info (must-ok "c1-info1" (rt/rt-info sess)))
+           (h1 (info-int after-info "active_handles"))
+           (b1 (info-int after-info "active_blobs"))
+           (ev (must-ok "c1-eval-v1" (eval-live-batch! sess m1 (list req) 16)))
+           (diff (sc/max-abs-diff v1-ref (nth 0 ev)))
+           (_fr (must-ok "c1-free" (free-live-model! sess (nth 1 ev))))
+           (e-flip (and (eq (car r-flip) 'err) (s/contains (str (cdr r-flip)) "SHA-256 mismatch")))
+           (e-trunc (and (eq (car r-trunc) 'err)
+                         (s/contains (str (cdr r-trunc)) "safetensors:")
+                         (not (s/contains (str (cdr r-trunc)) "SHA-256"))))
+           (e-hdr (and (eq (car r-hdr) 'err) (s/contains (str (cdr r-hdr)) "invalid header JSON")))
+           (ok (and e-flip e-trunc e-hdr (fx= h0 h1) (fx= b0 b1) (not (f64> diff 1e-4)))))
+      (sc/make-chaosoutcome "corrupt_safetensors_rollback" ok
+                            (cat "3/3 distinct stages rejected (sha/trunc/hdr), handle_delta="
+                                 (str (fx- h1 h0)) ", blob_delta=" (str (fx- b1 b0))
+                                 ", v1_diff=" (f64->str diff)))))
+
+  ;; Returns t iff r is (err . msg) and msg contains needle.
+  (def- err-contains-p ((r (pair sym any)) (needle str)) -> bool
+    (and (eq (car r) 'err) (s/contains (str (cdr r)) needle)))
+
+  ;; Chaos 2: Valid AREC binary + JSON NaN/Inf/f32-overflow isolation without poisoning valid requests.
+  (def- chaos2-nonfinite-isolation! ((sess rt/RtSession) (cfg rec/DlrmCfg) (v1-dir str)
+                                     (v1-ref (list f64)) (req rs/PredictRequest))
+    -> sc/ChaosOutcome (!io !fs !fs-ro !net !try)
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (nt (len (rec/dlrmcfg-table-names cfg)))
+           (ts (rec/dlrmcfg-table-sizes cfg))
+           (m1 (must-ok "c2-load-v1" (load-live-bundle! sess v1-dir)))
+           ;; Positive controls: finite AREC binary frame and finite JSON must both succeed
+           (b-ok (rs/scan-predict-binary (sc/make-nonfinite-predict-binary nd nt 'finite) nd nt 32 ts))
+           (j-ok (rs/parse-predict-request-opts (sc/make-nonfinite-predict-json cfg 'finite) nd nt 32 ts))
+           ;; Binary AREC frames carrying real IEEE-754 NaN, +Inf, -Inf (must hit non-finite guard)
+           (b-nan (rs/scan-predict-binary (sc/make-nonfinite-predict-binary nd nt 'nan) nd nt 32 ts))
+           (b-pinf (rs/scan-predict-binary (sc/make-nonfinite-predict-binary nd nt 'pos-inf) nd nt 32 ts))
+           (b-ninf (rs/scan-predict-binary (sc/make-nonfinite-predict-binary nd nt 'neg-inf) nd nt 32 ts))
+           ;; JSON valid f64 values overflowing f32 (1e39/-1e39) + JSON NaN/f64-overflow
+           (j-ovp (rs/parse-predict-request-opts (sc/make-nonfinite-predict-json cfg 'f32-pos-overflow) nd nt 32 ts))
+           (j-ovn (rs/parse-predict-request-opts (sc/make-nonfinite-predict-json cfg 'f32-neg-overflow) nd nt 32 ts))
+           (j-nan (rs/parse-predict-request-opts (sc/make-nonfinite-predict-json cfg 'nan) nd nt 32 ts))
+           (j-pinf (rs/parse-predict-request-opts (sc/make-nonfinite-predict-json cfg 'pos-inf) nd nt 32 ts))
+           (j-ninf (rs/parse-predict-request-opts (sc/make-nonfinite-predict-json cfg 'neg-inf) nd nt 32 ts))
+           (ev (must-ok "c2-eval-after" (eval-live-batch! sess m1 (list req) 16)))
+           (diff (sc/max-abs-diff v1-ref (nth 0 ev)))
+           (_fr (must-ok "c2-free" (free-live-model! sess (nth 1 ev))))
+           (ok (and (eq (car b-ok) 'ok) (fx= (cdr b-ok) 1) (eq (car j-ok) 'ok)
+                    (err-contains-p b-nan "non-finite f32 value in dense block")
+                    (err-contains-p b-pinf "non-finite f32 value in dense block")
+                    (err-contains-p b-ninf "non-finite f32 value in dense block")
+                    (err-contains-p j-ovp "overflows finite f32 range")
+                    (err-contains-p j-ovn "overflows finite f32 range")
+                    (err-contains-p j-nan "invalid JSON")
+                    (err-contains-p j-pinf "overflows f64 range")
+                    (err-contains-p j-ninf "overflows f64 range")
+                    (not (f64> diff 1e-4)))))
+      (sc/make-chaosoutcome "nonfinite_input_isolation" ok
+                            (cat "2/2 finite controls ok + 8/8 AREC/JSON non-finite rejected, post-fault diff="
+                                 (f64->str diff)))))
+
+  ;; Checks that every malformed payload in xs is rejected by both JSON and binary parsers.
+  (def- check-malformed-loop ((xs (list (pair str str))) (nd i64) (nt i64) (ts (list i64))
+                              (rejected i64)) -> i64
+    (if (null xs)
+      rejected
+      (let* ((body (cdr (car xs)))
+             (rj (rs/parse-predict-request-opts body nd nt 32 ts))
+             (rb (rs/scan-predict-binary body nd nt 32 ts)))
+        (check-malformed-loop (cdr xs) nd nt ts
+                              (if (and (eq (car rj) 'err) (eq (car rb) 'err))
+                                (fx+ rejected 1)
+                                rejected)))))
+
+  ;; Chaos 3: Oversized and malformed payload rejection without OOM or daemon crash.
+  (def- chaos3-oversized-malformed! ((sess rt/RtSession) (cfg rec/DlrmCfg))
+    -> sc/ChaosOutcome (!io !net !try)
+    (let* ((nd (rec/dlrmcfg-num-dense-features cfg))
+           (nt (len (rec/dlrmcfg-table-names cfg)))
+           (ts (rec/dlrmcfg-table-sizes cfg))
+           (over-json (sc/make-oversized-predict-json cfg 128))
+           (r-over (rs/parse-predict-request-opts over-json nd nt 32 ts))
+           (malfs (sc/make-malformed-predict-payloads))
+           (rej (check-malformed-loop malfs nd nt ts 0))
+           (ping (rt/rt-ping sess))
+           (ok (and (eq (car r-over) 'err) (fx= rej (len malfs)) (eq (car ping) 'ok))))
+      (sc/make-chaosoutcome "oversized_malformed_rejection" ok
+                            (cat "oversized rejected + " (str rej) "/" (str (len malfs))
+                                 " malformed rejected, daemon PING=PONG"))))
+
+  ;; Runs the pre-kill eval + verified SIGKILL + post-kill prompt-failure check on s-old.
+  (def- c4-kill-phase! ((s-old rt/RtSession) (pid-old i64) (rt-bin str)
+                        (v1-dir str) (req rs/PredictRequest))
+    -> (list any) (!io !fs !fs-ro !net !exec !try)
+    (let* ((m-old (must-ok "c4-load-old" (load-live-bundle! s-old v1-dir)))
+           (ev-pre (must-ok "c4-eval-pre" (eval-live-batch! s-old m-old (list req) 16)))
+           (kr (safe-sigkill-daemon! pid-old rt-bin))
+           (_sl (sh/exec-timeout 2 nil (list "sleep" "0.05") ""))
+           (ev-dead (eval-live-batch! s-old (nth 1 ev-pre) (list req) 16)))
+      (list (nth 0 ev-pre) (at kr 0) (eq (car ev-dead) 'err))))
+
+  ;; Chaos 4: Sudden daemon SIGKILL crash + prompt failure + restart + exact recovery (guaranteed reap).
+  (def- chaos4-sigkill-recovery! ((rt-bin str) (v1-dir str) (v1-ref (list f64))
+                                  (req rs/PredictRequest))
+    -> (pair sc/ChaosOutcome (list i64)) (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((s-old (must-ok "c4-start-old" (rt/rt-start rt-bin "cpu")))
+           (pid-old (daemon-pid s-old))
+           (tr1 (xa-try (lambda () (c4-kill-phase! s-old pid-old rt-bin v1-dir req))))
+           (_reap-old (stop-and-verify-reaped! s-old)))
+      (if (not (eq (at tr1 0) 'ok))
+        (error (cat "chaos4 phase1 failed: " (str (at tr1 1))))
+        (let* ((p1 (at tr1 1))
+               (pre-out (nth 0 p1))
+               (kill-rc (int (nth 1 p1)))
+               (dead-err (nth 2 p1))
+               (s-new (must-ok "c4-start-new" (rt/rt-start rt-bin "cpu")))
+               (pid-new (daemon-pid s-new))
+               (tr2 (xa-try
+                      (lambda ()
+                        (let* ((m-new (must-ok "c4-load-new" (load-live-bundle! s-new v1-dir)))
+                               (ev-post (must-ok "c4-eval-post" (eval-live-batch! s-new m-new (list req) 16)))
+                               (_fr (must-ok "c4-free-new" (free-live-model! s-new (nth 1 ev-post)))))
+                          (nth 0 ev-post)))))
+               (_reap-new (stop-and-verify-reaped! s-new)))
+          (if (not (eq (at tr2 0) 'ok))
+            (error (cat "chaos4 phase2 failed: " (str (at tr2 1))))
+            (let* ((post-out (at tr2 1))
+                   (diff-pre (sc/max-abs-diff pre-out post-out))
+                   (diff-ref (sc/max-abs-diff v1-ref post-out))
+                   (ok (and (fx= kill-rc 0) dead-err (not (fx= pid-old pid-new))
+                            (not (f64> diff-pre 1e-6)) (not (f64> diff-ref 1e-4)))))
+              (cons (sc/make-chaosoutcome "sigkill_crash_recovery" ok
+                                          (cat "killed pid=" (str pid-old) " -> restarted pid=" (str pid-new)
+                                               ", recovery_diff=" (f64->str diff-pre)))
+                    (list pid-old pid-new))))))))
+
+  ;; Serves one infer request on w1/mdl and replies to reply-pid, returning updated LiveModel.
+  (def- c5-serve-one! ((w1 rt/RtSession) (mdl LiveModel) (req rs/PredictRequest)
+                       (reply any)) -> LiveModel (!io !fs !net !actors !try)
+    (let* ((t0 (sys-time-ns))
+           (ev (eval-live-batch! w1 mdl (list req) 16))
+           (dt (ns->us (fx- (sys-time-ns) t0))))
+      (if (eq (car ev) 'err)
+        (progn (send reply (list 'infer-err (str (cdr ev)) dt)) mdl)
+        (let* ((out (nth 0 (cdr ev)))
+               (m2 (nth 1 (cdr ev))))
+          (send reply (list 'infer-ok (livemodel-version m2) out dt))
+          m2))))
+
+  ;; Drains queued in-flight infer reply-pids on the newly swapped LiveModel.
+  (def- c5-drain-pending! ((w1 rt/RtSession) (mdl LiveModel) (req rs/PredictRequest)
+                           (pending (list any))) -> LiveModel (!io !fs !net !actors !try)
+    (if (null pending)
+      mdl
+      (let ((m2 (c5-serve-one! w1 mdl req (car pending))))
+        (c5-drain-pending! w1 m2 req (cdr pending)))))
+
+  ;; Buffers concurrent in-flight infer requests until the live 'reload command arrives from main,
+  ;; swaps v1 -> v2 on w1, frees v1, and drains the buffered requests on v2.
+  (def- c5-wait-reload! ((w1 rt/RtSession) (mdl LiveModel) (req rs/PredictRequest)
+                         (v2-dir str) (pending (list any)))
+    -> (pair bool LiveModel) (!io !fs !fs-ro !net !actors !try)
+    (let ((raw (recv-timeout 15000)))
+      (if (not (and (pairp raw) (eq (car raw) 'ok)))
+        (cons nil mdl)
+        (let* ((msg (cdr raw))
+               (tag (car msg))
+               (reply (cadr msg)))
+          (cond
+            ((eq tag 'infer)
+             (c5-wait-reload! w1 mdl req v2-dir (cons reply pending)))
+            ((eq tag 'reload)
+             (let ((rm2 (load-live-bundle! w1 v2-dir)))
+               (if (eq (car rm2) 'err)
+                 (progn (send reply (list 'reload-err (str (cdr rm2)))) (cons nil mdl))
+                 (let* ((rf (free-live-model! w1 mdl))
+                        (_rp (if (eq (car rf) 'err)
+                               (send reply (list 'reload-err (str (cdr rf))))
+                               (send reply (list 'reload-ok))))
+                        (m-after (c5-drain-pending! w1 (cdr rm2) req (reverse pending))))
+                   (cons (eq (car rf) 'ok) m-after)))))
+            (t (c5-wait-reload! w1 mdl req v2-dir pending)))))))
+
+  ;; Serving actor loop for Chaos 5: serves concurrent infer requests on w1 and performs live v1->v2 swap.
+  (def- c5-server-loop! ((w1 rt/RtSession) (mdl LiveModel) (req rs/PredictRequest)
+                        (v2-dir str) (main-pid any) (v1-served i64) (swap-at i64) (swapped bool))
+    -> i64 (!io !fs !fs-ro !net !actors !try)
+    (let ((raw (recv-timeout 15000)))
+      (if (not (and (pairp raw) (eq (car raw) 'ok)))
+        (progn (free-live-model! w1 mdl) 1)
+        (let* ((msg (cdr raw))
+               (tag (car msg))
+               (reply (cadr msg)))
+          (cond
+            ((eq tag 'infer)
+             (let* ((m2 (c5-serve-one! w1 mdl req reply))
+                    (nv1 (if (fx= (livemodel-version m2) 1) (fx+ v1-served 1) v1-served)))
+               (if (and (not swapped) (fx>= nv1 swap-at))
+                 (progn
+                   (send main-pid 'v1-served)
+                   (let ((sw (c5-wait-reload! w1 m2 req v2-dir nil)))
+                     (c5-server-loop! w1 (cdr sw) req v2-dir main-pid nv1 swap-at t)))
+                 (c5-server-loop! w1 m2 req v2-dir main-pid nv1 swap-at swapped))))
+            ((eq tag 'stop)
+             (let* ((rf (free-live-model! w1 mdl))
+                    (ri (rt/rt-info w1))
+                    (h (if (eq (car ri) 'ok) (info-int (cdr ri) "active_handles") -1))
+                    (b (if (eq (car ri) 'ok) (info-int (cdr ri) "active_blobs") -1)))
+               (send reply (list 'stop-ok (eq (car rf) 'ok) h b))
+               0))
+            (t (c5-server-loop! w1 mdl req v2-dir main-pid v1-served swap-at swapped)))))))
+
+  ;; Client worker actor loop for Chaos 5: fires rem requests at srv-pid, validating v1 or v2 parity.
+  (def- c5-client-loop! ((srv-pid any) (v1-ref (list f64)) (v2-ref (list f64)) (rem i64)
+                        (v1-cnt i64) (v2-cnt i64) (bad i64) (lats (list i64)))
+    -> (list any) (!actors !try)
+    (if (fx<= rem 0)
+      (list v1-cnt v2-cnt bad (reverse lats))
+      (progn
+        (send srv-pid (list 'infer (self)))
+        (let ((raw (recv-timeout 15000)))
+          (if (not (and (pairp raw) (eq (car raw) 'ok)))
+            (c5-client-loop! srv-pid v1-ref v2-ref (fx- rem 1) v1-cnt v2-cnt (fx+ bad 1) lats)
+            (let ((msg (cdr raw)))
+              (if (not (eq (car msg) 'infer-ok))
+                (c5-client-loop! srv-pid v1-ref v2-ref (fx- rem 1) v1-cnt v2-cnt (fx+ bad 1) lats)
+                (let* ((ver (int (nth 1 msg)))
+                       (out (nth 2 msg))
+                       (dt (int (nth 3 msg)))
+                       (ok-v1 (and (fx= ver 1) (not (f64> (sc/max-abs-diff v1-ref out) 1e-4))))
+                       (ok-v2 (and (fx= ver 2) (not (f64> (sc/max-abs-diff v2-ref out) 1e-4)))))
+                  (c5-client-loop! srv-pid v1-ref v2-ref (fx- rem 1)
+                                   (if ok-v1 (fx+ v1-cnt 1) v1-cnt)
+                                   (if ok-v2 (fx+ v2-cnt 1) v2-cnt)
+                                   (if (or ok-v1 ok-v2) bad (fx+ bad 1))
+                                   (cons dt lats))))))))))
+
+  ;; Collects rem completion messages (reload-ok/err + 2 client-done) in any order with bounded timeout.
+  (def- c5-collect-loop! ((rem i64) (rel-ok bool) (v1-tot i64) (v2-tot i64)
+                          (bad-tot i64) (lats (list i64))) -> (list any) (!actors !try)
+    (if (fx<= rem 0)
+      (list rel-ok v1-tot v2-tot bad-tot lats)
+      (let ((raw (recv-timeout 15000)))
+        (if (not (and (pairp raw) (eq (car raw) 'ok)))
+          (list nil v1-tot v2-tot (fx+ bad-tot 1) lats)
+          (let ((msg (cdr raw)))
+            (cond
+              ((eq (car msg) 'reload-ok)
+               (c5-collect-loop! (fx- rem 1) t v1-tot v2-tot bad-tot lats))
+              ((eq (car msg) 'reload-err)
+               (c5-collect-loop! (fx- rem 1) nil v1-tot v2-tot (fx+ bad-tot 1) lats))
+              ((eq (car msg) 'client-done)
+               (let ((r (cdr msg)))
+                 (c5-collect-loop! (fx- rem 1) rel-ok
+                                   (fx+ v1-tot (int (nth 0 r)))
+                                   (fx+ v2-tot (int (nth 1 r)))
+                                   (fx+ bad-tot (int (nth 2 r)))
+                                   (append (nth 3 r) lats))))
+              (t (c5-collect-loop! rem rel-ok v1-tot v2-tot bad-tot lats))))))))
+
+  ;; Spawns a Chaos 5 client worker actor that runs n-reqs against srv-pid and reports to main-pid.
+  (def- c5-spawn-client! ((srv-pid any) (main-pid any) (v1-ref (list f64))
+                          (v2-ref (list f64)) (n-reqs i64)) -> any (!actors !try)
+    (spawn (lambda ()
+             (let ((r (c5-client-loop! srv-pid v1-ref v2-ref n-reqs 0 0 0 nil)))
+               (send main-pid (cons 'client-done r))
+               0))
+           nil))
+
+  ;; Chaos 5: Concurrent multi-worker serving burst hitting the SAME daemon during live v1->v2 swap.
+  (def- chaos5-concurrent-burst-reload! ((rt-bin str) (cfg rec/DlrmCfg) (v1-dir str) (v2-dir str)
+                                         (v1-ref (list f64)) (v2-ref (list f64))
+                                         (req rs/PredictRequest) (n-per-worker i64))
+    -> (pair sc/ChaosOutcome (list i64)) (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((w1 (must-ok "c5-w1" (rt/rt-start rt-bin "cpu")))
+           (pid1 (daemon-pid w1))
+           (tr (xa-try
+                 (lambda ()
+                   (let* ((m1-v1 (must-ok "c5-m1-v1" (load-live-bundle! w1 v1-dir)))
+                          (me (self))
+                          (t0 (sys-time-ns))
+                          (swap-at (if (fx> n-per-worker 1) n-per-worker 1))
+                          (srv (spawn (lambda () (c5-server-loop! w1 m1-v1 req v2-dir me 0 swap-at nil)) nil))
+                          (_c0 (c5-spawn-client! srv me v1-ref v2-ref n-per-worker))
+                          (_c1 (c5-spawn-client! srv me v1-ref v2-ref n-per-worker))
+                          ;; Wait until at least one v1 request is served mid-burst, then trigger live swap
+                          (v1-sig (recv-timeout 15000))
+                          (_rl (send srv (list 'reload me)))
+                          (col (c5-collect-loop! 3 nil 0 0 0 nil))
+                          (_st (send srv (list 'stop me)))
+                          (st-raw (recv-timeout 15000))
+                          (wall-us (ns->us (fx- (sys-time-ns) t0)))
+                          (st-ok (and (pairp st-raw) (eq (car st-raw) 'ok)
+                                      (eq (car (cdr st-raw)) 'stop-ok)
+                                      (nth 1 (cdr st-raw))
+                                      (fx= (int (nth 2 (cdr st-raw))) 0)
+                                      (fx= (int (nth 3 (cdr st-raw))) 0)))
+                          (rel-ok (nth 0 col))
+                          (v1-cnt (int (nth 1 col)))
+                          (v2-cnt (int (nth 2 col)))
+                          (bad-cnt (int (nth 3 col)))
+                          (stats (sc/compute-latency-stats (nth 4 col) wall-us))
+                          (ok (and (pairp v1-sig) (eq (car v1-sig) 'ok) rel-ok st-ok
+                                   (fx= bad-cnt 0) (fx> v1-cnt 0) (fx> v2-cnt 0)
+                                   (fx= (fx+ v1-cnt v2-cnt) (fx* 2 n-per-worker)))))
+                     (list ok
+                           (cat "n=" (str (fx+ v1-cnt v2-cnt))
+                                " v1=" (str v1-cnt) " v2=" (str v2-cnt)
+                                " bad=" (str bad-cnt)
+                                " p50=" (str (sc/latencystats-p50-us stats)) "us"
+                                " p95=" (str (sc/latencystats-p95-us stats)) "us"
+                                " p99=" (str (sc/latencystats-p99-us stats)) "us"))))))
+           (_rp1 (stop-and-verify-reaped! w1)))
+      (if (eq (at tr 0) 'ok)
+        (let ((r (at tr 1)))
+          (cons (sc/make-chaosoutcome "concurrent_burst_hot_reload" (nth 0 r) (str (nth 1 r)))
+                (list pid1)))
+        (error (cat "chaos5 failed: " (str (at tr 1)))))))
+
+  ;; Runs all 5 chaos fault-injection scenarios and returns (pair outcomes spawned-pids).
+  (def run-chaos-suite! ((sess rt/RtSession) (rt-bin str) (cfg rec/DlrmCfg)
+                         (v1-dir str) (v2-dir str) (v1-ref (list f64)) (v2-ref (list f64))
+                         (eval-batch sc/SyntheticBatch) (tmpdir str) (burst-n i64))
+    -> (pair (list sc/ChaosOutcome) (list i64)) (!io !fs !fs-ro !net !exec !actors !try)
+    (let* ((req (rs/make-predictrequest (sc/syntheticbatch-items eval-batch) "chaos"))
+           (c1 (chaos1-corrupt-reload! sess v1-dir v1-ref req tmpdir))
+           (c2 (chaos2-nonfinite-isolation! sess cfg v1-dir v1-ref req))
+           (c3 (chaos3-oversized-malformed! sess cfg))
+           (c4r (chaos4-sigkill-recovery! rt-bin v1-dir v1-ref req))
+           (c5r (chaos5-concurrent-burst-reload! rt-bin cfg v1-dir v2-dir v1-ref v2-ref req burst-n)))
+      (cons (list c1 c2 c3 (car c4r) (car c5r))
+            (append (cdr c4r) (cdr c5r))))))

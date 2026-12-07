@@ -11,9 +11,9 @@
 ;;; x86-64 -O1 (reference), x86-64 -O2, aarch64 and aarch64 -O2, each run at the default heap and again under
 ;;; --gc-size 65536 (AArch64 via qemu-aarch64 when present, else skipped).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.cli :as cli)
+(import str :as s)
+(import sh :as sh)
+(import cli :as cli)
 
 ;;; ============================================================================
 ;;; 1. Deterministic PRNG

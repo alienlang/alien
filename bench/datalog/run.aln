@@ -6,12 +6,12 @@
 ;;;   andersen  5-Rule Mutually Recursive Andersen Points-To Analysis (~100,000 derived facts)
 ;;;   sg        Stratified Same-Generation (3-way join) + Reachability + Negation (unreachable, sg_unreach)
 ;;;
-;;; Arms: Alien -O2 (exp.datalog), C -O3 -march=native (ASan+UBSan+LSan verified), Rust -O, Go, Node V8, Python 3.
+;;; Arms: Alien -O2 (datalog), C -O3 -march=native (ASan+UBSan+LSan verified), Rust -O, Go, Node V8, Python 3.
 ;;; Pinned to one core with taskset in rotated interleaved rounds; uptime recorded before and after.
 ;;; Usage: ./bench/datalog/run.aln [--rounds N] [--reps K] [--cpu C] [--work DIR]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; One language arm specification.
 (struct Arm

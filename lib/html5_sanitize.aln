@@ -1,0 +1,352 @@
+;;; Defense-in-depth allowlist HTML sanitizer over the html5 arena DOM: parses untrusted markup as a body
+;;; fragment, drops dangerous containers with their content (script, style, iframe, object, embed, svg, math,
+;;; template, noscript and friends), unwraps other disallowed elements, keeps only allowlisted attributes, strips
+;;; every on* handler and checks URL attributes against an allowlist of schemes after the WHATWG URL parser's
+;;; whitespace and control-character stripping. Output is re-escaped, so entity-obfuscated input stays inert.
+(module html5_sanitize
+  (export SanitizeOpts sanitize-default-opts sanitize-opts sanitize-opts-with-verify sanitize-opts-with-limits html-sanitize
+    html-sanitize-opts html-sanitize-doc html-url-safe?)
+  (import result :as res)
+  (import html5_tags :as tg)
+  (import html5_dom :as d)
+  (import html5 :as h)
+
+  ;; Allowed element names, global attribute names and URL schemes, whether comments survive, whether the output is
+  ;; re-parsed and re-sanitized to prove it is a fixpoint, and the parser limits.
+  (struct SanitizeOpts (tags (map str bool)) (attrs (map str bool)) (schemes (map str bool)) (comments bool)
+    (verify bool) (limits h/HtmlLimits))
+
+  ;; Builds a membership map from strings, lowercased.
+  (def- set-of ((xs (list str)) (acc (map str bool))) -> (map str bool)
+    (if (null xs) acc (set-of (cdr xs) (put acc (bytes-ascii-downcase (car xs)) t))))
+
+  ;; Default allowed elements: text-level, grouping, list, table and media-free structural elements.
+  (def- default-tags () -> (list str)
+    '("a" "abbr" "acronym" "address" "article" "aside" "b" "bdi" "bdo" "big" "blockquote" "br" "caption" "center"
+      "cite" "code" "col" "colgroup" "data" "dd" "del" "details" "dfn" "div" "dl" "dt" "em" "figcaption" "figure"
+      "footer" "h1" "h2" "h3" "h4" "h5" "h6" "header" "hgroup" "hr" "i" "img" "ins" "kbd" "li" "main" "mark" "nav" "ol"
+      "p" "picture" "pre" "q" "rp" "rt" "ruby" "s" "samp" "section" "small" "span" "strike" "strong" "sub" "summary"
+      "sup" "table" "tbody" "td" "tfoot" "th" "thead" "time" "tr" "tt" "u" "ul" "var" "wbr"))
+
+  ;; Default allowed attributes (no event handlers, no style, no name/target).
+  (def- default-attrs () -> (list str)
+    '("abbr" "align" "alt" "cite" "class" "colspan" "datetime" "dir" "headers" "height" "href" "hreflang" "id" "lang"
+      "rel" "reversed" "rowspan" "scope" "span" "src" "start" "title" "type" "valign" "value" "width"))
+
+  ;; Builds options from element, attribute and scheme name lists, with fixpoint verification on; svg, math and the
+  ;; dangerous containers stay forbidden whatever the lists say, and on* attributes are always dropped.
+  (def sanitize-opts ((tags (list str)) (attrs (list str)) (schemes (list str)) (comments bool)) -> SanitizeOpts
+    (make-sanitizeopts (set-of tags (make-map)) (set-of attrs (make-map)) (set-of schemes (make-map)) comments t
+      (h/html-default-limits)))
+
+  ;; Returns opts with output fixpoint verification switched on or off.
+  (def sanitize-opts-with-verify ((o SanitizeOpts) (v bool)) -> SanitizeOpts
+    (make-sanitizeopts (sanitizeopts-tags o) (sanitizeopts-attrs o) (sanitizeopts-schemes o) (sanitizeopts-comments o) v
+      (sanitizeopts-limits o)))
+
+  ;; Returns opts with different parser and output limits.
+  (def sanitize-opts-with-limits ((o SanitizeOpts) (lim h/HtmlLimits)) -> SanitizeOpts
+    (make-sanitizeopts (sanitizeopts-tags o) (sanitizeopts-attrs o) (sanitizeopts-schemes o) (sanitizeopts-comments o)
+      (sanitizeopts-verify o) lim))
+
+  ;; Default options: the default allowlists, schemes http, https and mailto, comments dropped, verification on.
+  (def sanitize-default-opts () -> SanitizeOpts
+    (sanitize-opts (default-tags) (default-attrs) (list "http" "https" "mailto") nil))
+
+  ;; True for elements dropped together with their content: raw-text and plugin containers, frames, templates,
+  ;; foreign roots, document metadata and form controls whose text is not inert.
+  (def- forbid-content? ((t0 i64)) -> bool
+    (tg/tag-case t0
+      ((script style iframe frame frameset object embed applet noscript noembed noframes template svg math xmp
+        plaintext title textarea select head base link meta param)
+       t)
+      (else nil)))
+
+  ;; True when byte b ends a URL scheme candidate: anything outside ASCII letters, digits, `+`, `-`, `.`.
+  (def- scheme-char? ((b i64)) -> bool
+    (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 48) (fx<= b 57))
+        (fx= b 43) (fx= b 45) (fx= b 46)))
+
+  ;; True for ASCII tab, LF and CR, which the WHATWG URL parser removes anywhere in a URL.
+  (def- tab-lf? ((b i64)) -> bool
+    (or (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Skips leading C0 controls and spaces from i (tab, LF and CR included).
+  (def- lead ((v str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (fx<= (byte v i) 32)) (lead v (fx+ i 1) n) i))
+
+  ;; Collects the scheme candidate from i (skipping tab/LF/CR) into sb, returning the builder; the caller checks
+  ;; the stop byte with scheme-stop.
+  (def- scheme-run ((v str) (i i64) (n i64) (sb !strbuf)) -> !strbuf
+    (cond ((fx>= i n) sb)
+          ((tab-lf? (byte v i)) (scheme-run v (fx+ i 1) n sb))
+          ((scheme-char? (byte v i)) (scheme-run v (fx+ i 1) n (strbuf-push-byte! sb (byte v i))))
+          (t sb)))
+
+  ;; Returns the first byte after the scheme candidate from i (skipping tab/LF/CR), or -1 at the end.
+  (def- scheme-stop ((v str) (i i64) (n i64)) -> i64
+    (cond ((fx>= i n) -1)
+          ((or (tab-lf? (byte v i)) (scheme-char? (byte v i))) (scheme-stop v (fx+ i 1) n))
+          (t (byte v i))))
+
+  ;; True when the URL in v[a..b) is safe: after the URL parser's tab/LF/CR removal and leading C0/space stripping,
+  ;; it has no scheme (a relative URL) or its ASCII-lowercased scheme is in schemes.
+  (def- url-safe-range? ((v str) (a i64) (b i64) (schemes (map str bool))) -> bool
+    (let ((i (lead v a b)))
+      (cond
+        ((or (fx>= i b) (not (or (and (fx>= (byte v i) 97) (fx<= (byte v i) 122)) (and (fx>= (byte v i) 65) (fx<= (byte v i) 90)))))
+         t)
+        ((not (fx= (scheme-stop v i b) 58)) t)
+        (t
+         (has schemes (bytes-ascii-downcase (strbuf-to-str (scheme-run v i b (strbuf-new 16)))))))))
+
+  ;; True when a URL attribute value is safe (see url-safe-range?).
+  (def html-url-safe? ((url str) (schemes (map str bool))) -> bool
+    (url-safe-range? url 0 (len url) schemes))
+
+  ;; True for attributes whose value is a URL.
+  (def- url-attr? ((x str) (a i64) (b i64)) -> bool
+    (url-name-in? x a b (list "href" "src" "cite" "action" "formaction" "background" "poster" "longdesc" "lowsrc" "data"
+                              "codebase" "xlink:href" "ping" "manifest" "dynsrc")))
+
+  ;; True when attribute x[a..b) with value v[va..vb) passes the URL checks: every token of a URL list attribute
+  ;; (srcset, imagesrcset, ping), the whole value of a single-URL attribute, and anything else unconditionally.
+  (def- attr-url-ok? ((z San) (x str) (a i64) (b i64) (v str) (va i64) (vb i64)) -> bool
+    (let ((sch (sanitizeopts-schemes (san-o z))))
+      (cond ((url-name-in? x a b (list "srcset" "imagesrcset" "ping")) (urls-safe? v va vb sch))
+            ((url-attr? x a b) (url-safe-range? v va vb sch))
+            (t t))))
+
+  ;; True when every token of v[i..b) split at ASCII whitespace and commas passes url-safe-range?: a conservative
+  ;; reading of srcset candidates (URL plus descriptor) and ping URL lists, since every URL starts a token.
+  (def- urls-safe? ((v str) (i i64) (b i64) (sch (map str bool))) -> bool
+    (let ((a (sep-skip v i b)))
+      (or (fx>= a b)
+          (let ((e (sep-end v a b)))
+            (and (url-safe-range? v a e sch) (urls-safe? v e b sch))))))
+
+  ;; True for the separators of URL lists: ASCII whitespace and comma.
+  (def- url-sep? ((c i64)) -> bool
+    (or (fx= c 32) (fx= c 9) (fx= c 10) (fx= c 12) (fx= c 13) (fx= c 44)))
+
+  ;; Skips URL-list separators from i.
+  (def- sep-skip ((v str) (i i64) (b i64)) -> i64
+    (if (and (fx< i b) (url-sep? (byte v i))) (sep-skip v (fx+ i 1) b) i))
+
+  ;; Ends a URL-list token at the next separator.
+  (def- sep-end ((v str) (i i64) (b i64)) -> i64
+    (if (or (fx>= i b) (url-sep? (byte v i))) i (sep-end v (fx+ i 1) b)))
+
+  ;; True when x[a..b) equals one of names (length first, no allocation).
+  (def- url-name-in? ((x str) (a i64) (b i64) (names (list str))) -> bool
+    (and (not (null names))
+         (or (and (fx= (fx- b a) (len (car names))) (string-eq-at x a (car names))) (url-name-in? x a b (cdr names)))))
+
+  ;; Per-call sanitizer state: the frozen arena and strings, the options, the allowed attribute names as a list and
+  ;; the element class of every known tag id (0 drop with content, 1 keep, 2 unwrap).
+  (struct San (m i64-vec) (s str) (strs (pvec str)) (o SanitizeOpts) (attrs (list str)) (cls i64-vec))
+
+  ;; Fills the per-known-tag class table.
+  (def- fill-cls ((o SanitizeOpts) (id i64) (n i64) (v !i64-vec)) -> !i64-vec
+    (if (fx>= id n) v
+      (fill-cls o (fx+ id 1) n
+        (i64-vec-set v id (cond ((forbid-content? id) 0) ((has (sanitizeopts-tags o) (tg/html-tag-name id)) 1) (t 2))))))
+
+  ;; Classifies element e: 0 drop with content, 1 keep, 2 unwrap (keep children only).
+  (def- classify ((z San) (e i64)) -> i64
+    (let* ((m (san-m z)) (t0 (d/nd-tag m e)) (cv (san-cls z)))
+      (cond ((not (fx= (d/nd-ns m e) 0)) 0)
+            ((fx< t0 (i64-vec-len cv)) (i64-vec-ref cv t0))
+            ((fx>= t0 (tg/tag-unknown-base))
+             (let ((k (fx- t0 (tg/tag-unknown-base))) (st (san-strs z)))
+               (if (and (fx< k (pvec-len st)) (has (sanitizeopts-tags (san-o z)) (pvec-ref st k))) 1 2)))
+            (t 2))))
+
+  ;; Returns the name of tag id t0 for output.
+  (def- tag-name ((z San) (t0 i64)) -> str
+    (if (fx< t0 (tg/tag-unknown-base)) (tg/html-tag-name t0)
+      (let ((k (fx- t0 (tg/tag-unknown-base))) (st (san-strs z))) (if (fx< k (pvec-len st)) (pvec-ref st k) ""))))
+
+  ;; True when comment data can be re-serialized without changing where the comment ends.
+  (def- comment-safe? ((v str)) -> bool
+    (and (fx< (string-find v "--" 0) 0) (not (string-eq-at v 0 ">")) (not (string-eq-at v 0 "-"))
+         (not (and (fx> (len v) 0) (fx= (byte v (fx- (len v) 1)) 45)))))
+
+  ;; Returns the string behind a reference source (-1 is the document source).
+  (defmacro src-of (z src)
+    (list 'if (list 'fx< src 0) (list 'san-s z) (list 'pvec-ref (list 'san-strs z) src)))
+
+  ;; Returns the entity for byte b in attribute (attr? true) or text context, or "" when b is copied verbatim; CR is
+  ;; written as &#13; because the tokenizer would turn a literal CR into LF.
+  (def- esc-of ((b i64) (attr? bool)) -> str
+    (cond ((fx= b 38) "&amp;") ((fx= b 60) "&lt;") ((fx= b 62) "&gt;") ((and attr? (fx= b 34)) "&quot;") ((fx= b 13) "&#13;")
+          (t "")))
+
+  ;; True when byte b needs escaping in attribute (attr? true) or text context, or starts U+00A0 (C2 A0).
+  (def- esc-byte? ((b i64) (attr? bool)) -> bool
+    (or (fx= b 38) (fx= b 60) (fx= b 62) (fx= b 194) (fx= b 13) (and attr? (fx= b 34))))
+
+  ;; Finds the next byte of v[i..n) needing escape treatment, or n.
+  (def- esc-end ((v str) (i i64) (n i64) (attr? bool)) -> i64
+    (if (or (fx>= i n) (esc-byte? (byte v i) attr?)) i (esc-end v (fx+ i 1) n attr?)))
+
+  ;; Appends v[i..n) escaped for a double-quoted attribute value (& " < >) or text (& < >), plus U+00A0 as &nbsp;,
+  ;; copying unescaped runs as slices and stopping past the 64 MiB output ceiling.
+  (def- push-esc ((sb !strbuf) (v str) (i i64) (n i64) (attr? bool)) -> !strbuf
+    (if (or (fx>= i n) (fx> (strbuf-len sb) 67108864)) sb
+      (let* ((j (esc-end v i n attr?))
+             ((sb1 !strbuf) (if (fx> j i) (strbuf-push-slice! sb v i j) sb)))
+        (if (fx>= j n) sb1
+          (let* ((b (byte v j)) (e (esc-of b attr?)))
+            (cond
+              ((fx> (len e) 0) (push-esc (strbuf-push-str! sb1 e) v (fx+ j 1) n attr?))
+              ((and (fx< (fx+ j 1) n) (fx= (byte v (fx+ j 1)) 160)) (push-esc (strbuf-push-str! sb1 "&nbsp;") v (fx+ j 2) n attr?))
+              (t (push-esc (strbuf-push-byte! sb1 b) v (fx+ j 1) n attr?))))))))
+
+  ;; Appends the surviving attributes of the c records at r: not on*, allowlisted, and URL values with a safe scheme.
+  (def- push-attrs ((sb !strbuf) (z San) (r i64) (c i64)) -> !strbuf
+    (if (fx<= c 0) sb
+      (let* ((m (san-m z)) (nx (src-of z (i64-vec-ref m r))) (na (i64-vec-ref m (fx+ r 1))) (nb (i64-vec-ref m (fx+ r 2)))
+             (vx (src-of z (i64-vec-ref m (fx+ r 3)))) (va (i64-vec-ref m (fx+ r 4))) (vb (i64-vec-ref m (fx+ r 5)))
+             (keep (and (not (and (fx>= (fx- nb na) 2) (fx= (fxor (byte nx na) 32) 111) (fx= (fxor (byte nx (fx+ na 1)) 32) 110)))
+                        (url-name-in? nx na nb (san-attrs z))
+                        (attr-url-ok? z nx na nb vx va vb))))
+        (if (not keep) (push-attrs sb z (fx+ r 6) (fx- c 1))
+          (let (((sb1 !strbuf) (strbuf-push-str! (strbuf-push-slice! (strbuf-push-byte! sb 32) nx na nb) "=\"")))
+            (push-attrs (strbuf-push-byte! (push-esc sb1 vx va vb t) 34) z (fx+ r 6) (fx- c 1)))))))
+
+  ;; Appends text pieces from p escaped for text.
+  (def- push-pieces ((sb !strbuf) (z San) (p i64)) -> !strbuf
+    (if (fx< p 0) sb
+      (let ((m (san-m z)))
+        (push-pieces (push-esc sb (src-of z (i64-vec-ref m p)) (i64-vec-ref m (fx+ p 1)) (i64-vec-ref m (fx+ p 2)) nil)
+                     z (i64-vec-ref m (fx+ p 3))))))
+
+  ;; True when kept element n is a pre or listing whose first emitted content (looking through dropped nodes and
+  ;; into unwrapped elements) is text starting with LF: the parser drops one leading LF after those start tags, so
+  ;; the sanitizer re-emits it to keep its output a fixpoint.
+  (def- lead-lf? ((z San) (n i64)) -> bool
+    (let* ((m (san-m z)) (t0 (d/nd-tag m n)))
+      (and (or (fx= t0 (tg/tag pre)) (fx= t0 (tg/tag listing))) (fx= (first-out z n (d/nd-get m n first)) 1))))
+
+  ;; Classifies the first output produced from cur onward in preorder below stop: 0 nothing, 1 text starting with LF,
+  ;; 2 anything else (a kept tag, a kept comment or other text). Iterative, so deep trees cannot exhaust the stack.
+  (def- first-out ((z San) (stop i64) (cur i64)) -> i64
+    (if (fx< cur 0) 0
+      (let* ((m (san-m z)) (k (d/nd-kind m cur)))
+        (cond
+          ((fx= k 1)
+           (let ((cls (classify z cur)) (f (d/nd-get m cur first)))
+             (cond ((fx= cls 1) 2)
+                   ((and (fx= cls 2) (fx>= f 0)) (first-out z stop f))
+                   (t (first-out z stop (after m stop cur))))))
+          ((fx= k 2)
+           (let ((r (text-lead z (d/nd-get m cur x)))) (if (fx= r 0) (first-out z stop (after m stop cur)) r)))
+          ((and (fx= k 3) (sanitizeopts-comments (san-o z))
+                (comment-safe? (d/ref-str (san-s z) (san-strs z) (d/nd-get m cur x) (d/nd-get m cur y) (d/nd-get m cur z))))
+           2)
+          (t (first-out z stop (after m stop cur)))))))
+
+  ;; Next node in preorder after node's subtree, staying below stop, or -1.
+  (def- after ((m i64-vec) (stop i64) (node i64)) -> i64
+    (let ((nx (d/nd-get m node next)) (p (d/nd-get m node parent)))
+      (cond ((fx>= nx 0) nx) ((or (fx< p 0) (fx= p stop)) -1) (t (after m stop p)))))
+
+  ;; Classifies the text pieces from p: 0 when all are empty, 1 when the first byte is LF, else 2.
+  (def- text-lead ((z San) (p i64)) -> i64
+    (if (fx< p 0) 0
+      (let* ((m (san-m z)) (a (i64-vec-ref m (fx+ p 1))) (b (i64-vec-ref m (fx+ p 2))))
+        (cond ((fx>= a b) (text-lead z (i64-vec-ref m (fx+ p 3))))
+              ((fx= (byte (src-of z (i64-vec-ref m p)) a) 10) 1)
+              (t 2)))))
+
+  ;; Appends the opening output of node n: a kept start tag with its surviving attributes, escaped text, or a safe
+  ;; comment (when comments are kept).
+  (def- open-node ((sb !strbuf) (z San) (n i64) (cls i64)) -> !strbuf
+    (let* ((m (san-m z)) (k (d/nd-kind m n)))
+      (cond
+        ((fx= k 1)
+         (if (fx= cls 1)
+           (let (((sb1 !strbuf) (strbuf-push-byte! (push-attrs (strbuf-push-str! (strbuf-push-byte! sb 60) (tag-name z (d/nd-tag m n))) z
+                                                    (d/nd-get m n y) (d/nd-get m n x)) 62)))
+             (if (lead-lf? z n) (strbuf-push-byte! sb1 10) sb1))
+           sb))
+        ((fx= k 2) (push-pieces sb z (d/nd-get m n x)))
+        ((and (fx= k 3) (sanitizeopts-comments (san-o z)))
+         (let ((v (d/ref-str (san-s z) (san-strs z) (d/nd-get m n x) (d/nd-get m n y) (d/nd-get m n z))))
+           (if (comment-safe? v) (strbuf-push-str! (strbuf-push-str! (strbuf-push-str! sb "<!--") v) "-->") sb)))
+        (t sb))))
+
+  ;; True when element e is an HTML void element.
+  (def- void? ((m i64-vec) (e i64)) -> bool
+    (fx= (fxand (tg/html-tag-props (d/nd-tag m e)) (tg/pbit void)) (tg/pbit void)))
+
+  ;; Appends the end tag of a kept non-void element.
+  (def- close-node ((sb !strbuf) (z San) (n i64)) -> !strbuf
+    (let ((m (san-m z)))
+      (if (and (fx= (d/nd-kind m n) 1) (fx= (classify z n) 1) (not (void? m n)))
+        (strbuf-push-byte! (strbuf-push-str! (strbuf-push-str! sb "</") (tag-name z (d/nd-tag m n))) 62)
+        sb)))
+
+  ;; Walks the subtree below stop from cur, skipping dropped subtrees, until the output passes cap bytes.
+  (def- walk ((sb !strbuf) (z San) (stop i64) (cur i64) (cap i64)) -> !strbuf
+    (if (or (fx< cur 0) (fx> (strbuf-len sb) cap)) sb
+      (let* ((m (san-m z)) (k (d/nd-kind m cur))
+             (cls (if (fx= k 1) (classify z cur) 1))
+             ((sb1 !strbuf) (if (fx= cls 0) sb (open-node sb z cur cls)))
+             (f (d/nd-get m cur first)))
+        (if (and (fx= k 1) (not (fx= cls 0)) (fx>= f 0) (not (void? m cur)))
+          (walk sb1 z stop f cap)
+          (up (if (fx= cls 0) sb1 (close-node sb1 z cur)) z stop cur cap)))))
+
+  ;; Closes finished elements upward until a following sibling exists.
+  (def- up ((sb !strbuf) (z San) (stop i64) (node i64) (cap i64)) -> !strbuf
+    (let* ((m (san-m z)) (nx (d/nd-get m node next)))
+      (if (fx>= nx 0) (walk sb z stop nx cap)
+        (let ((p (d/nd-get m node parent)))
+          (if (or (fx< p 0) (fx= p stop)) sb (up (close-node sb z p) z stop p cap))))))
+
+  ;; Sanitizes the children of a parsed document or fragment into markup, iterating to a fixpoint when the options
+  ;; ask for verification (see html-sanitize-opts).
+  (def html-sanitize-doc ((doc h/HtmlDoc) (o SanitizeOpts)) -> (res/Result str str)
+    (match (sanitize-doc-once doc o)
+      ((res/Err e) (res/Err e))
+      ((res/Ok out) (if (sanitizeopts-verify o) (converge out o 4) (res/Ok out)))))
+
+  ;; One sanitizing pass over a parsed document or fragment.
+  (def- sanitize-doc-once ((doc h/HtmlDoc) (o SanitizeOpts)) -> (res/Result str str)
+    (let* ((m (h/html-doc-mem doc)) (root (h/html-document doc))
+           (cap (h/htmllimits-output (sanitizeopts-limits o)))
+           (z (make-san m (h/html-doc-src doc) (h/html-doc-strs doc) o (map-keys (sanitizeopts-attrs o))
+                        (fill-cls o 0 (tg/tag-count) (i64-vec-make (tg/tag-count) 2))))
+           ((sb !strbuf) (walk (strbuf-new (fx+ (len (h/html-doc-src doc)) 1024)) z root (d/nd-get m root first) cap)))
+      (if (fx> (strbuf-len sb) cap) (res/Err "html5: sanitized output exceeds max-output bytes")
+        (res/Ok (strbuf-to-str sb)))))
+
+  ;; Sanitizes markup once.
+  (def- sanitize-once ((src str) (o SanitizeOpts)) -> (res/Result str str)
+    (match (h/html-parse-fragment-opts src "body" (sanitizeopts-limits o))
+      ((res/Err e) (res/Err e))
+      ((res/Ok doc) (sanitize-doc-once doc o))))
+
+  ;; Re-sanitizes out until it is a fixpoint, at most k more rounds.
+  (def- converge ((out str) (o SanitizeOpts) (k i64)) -> (res/Result str str)
+    (match (sanitize-once out o)
+      ((res/Err e) (res/Err e))
+      ((res/Ok again)
+       (cond ((equal again out) (res/Ok out))
+             ((fx<= k 0) (res/Err "html5: sanitizer output did not reach a fixpoint"))
+             (t (converge again o (fx- k 1)))))))
+
+  ;; Sanitizes untrusted markup parsed as a body fragment. With verify, the output is re-parsed and re-sanitized
+  ;; until it reproduces itself (unwrapping a disallowed element can leave nesting a re-parse restructures, so a
+  ;; few rounds may be needed); the result is then a proven fixpoint, and inputs that do not converge within four
+  ;; rounds fail closed with Err.
+  (def html-sanitize-opts ((src str) (o SanitizeOpts)) -> (res/Result str str)
+    (match (sanitize-once src o)
+      ((res/Err e) (res/Err e))
+      ((res/Ok out) (if (sanitizeopts-verify o) (converge out o 4) (res/Ok out)))))
+
+  ;; Sanitizes untrusted markup with the default options.
+  (def (html-sanitize a) ((src a)) -> (res/Result str str)
+    (if (stringp src) (html-sanitize-opts (str src) (sanitize-default-opts)) (res/Err "html5: input must be a string"))))

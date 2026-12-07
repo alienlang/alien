@@ -7,8 +7,8 @@
 ;;; renames stay unique, and --name values that shadow wrapper types or the nonexistent --opt-level O0 are rejected.
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/multi_target/android_aar_r76_regress_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Record one check into (pass fail skip) counters and print PASS or FAIL.
 (def r76-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io

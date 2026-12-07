@@ -4,9 +4,9 @@
   (export build-responsive-svgs svg-to-dark wrap-panel-svg emit-pair stack-panel-pair
           resp-est-w resp-wrap-lines resp-wrap-card resp-emit-header resp-emit-badge
           resp-emit-bar-row resp-emit-verbal-row)
-  (import exp.str :as s)
-  (import exp.sjson :as j)
-  (import exp.sh :as sh)
+  (import str :as s)
+  (import sjson :as j)
+  (import sh :as sh)
   (import bench_docs_common)
   (import bench_docs_svg :as bsvg)
   (import bench_docs_stack_svg :as bstack)

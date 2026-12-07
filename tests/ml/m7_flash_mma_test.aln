@@ -2,21 +2,21 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m7_flash_mma_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.ptx_emit :as pe)
-(import exp.ml.ptx_interp :as pi)
-(import exp.ml.cpu_emit :as ce)
-(import exp.ml.runtime :as rt)
-(import exp.ml.flash_attn :as fa)
-(import exp.ml.kernels :as kern)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
+(import ml.cpu_emit :as ce)
+(import ml.runtime :as rt)
+(import ml.flash_attn :as fa)
+(import ml.kernels :as kern)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and collection helpers

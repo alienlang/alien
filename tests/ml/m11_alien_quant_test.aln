@@ -12,17 +12,17 @@
 ;;;   6. Optional live real-checkpoint verification via `--ckpt-dir /path/to/llama3_1_8b`.
 ;;;   7. Zero leaked GPU slots at exit.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_cublaslt :as lt)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.safetensors :as st)
-(import exp.ml.sparse24 :as sp)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.w8a8_serve :as w8)
-(import exp.ml.alien_quant :as aq)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.cuda_xform_ops :as xf)
+(import ml.safetensors :as st)
+(import ml.sparse24 :as sp)
+(import ml.llama3_serve :as l3)
+(import ml.w8a8_serve :as w8)
+(import ml.alien_quant :as aq)
 
 ;; Unwraps (ok . v) or fails the test with a clear message.
 (def must ((name str) (res (pair sym any))) -> any

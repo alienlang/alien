@@ -11,11 +11,11 @@
 ;;;   build/alien --lib-dir lib --file bench/ml/w6/bench_allreduce_8gpu.aln --out-elf /tmp/ar8
 ;;;   /tmp/ar8 --call main -- [--world 8] [--sizes 4,1024,...] [--colls 64] [--rep 10] [--rounds 3]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.dist_4gpu :as d4)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.dist_4gpu :as d4)
 
 ;; Unwraps an (ok . v) reply or raises with the phase name.
 (def- must ((what str) (answer (pair sym any))) -> any

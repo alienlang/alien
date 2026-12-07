@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/raster/run.aln -- Head-to-head pinned, interleaved benchmark for exp.raster, exp.svg, and exp.ttf
+;;; bench/raster/run.aln -- Head-to-head pinned, interleaved benchmark for raster, svg, and ttf
 ;;; Workload 1: 1024x1024 complex vector scene (500 4-cubic-Bezier shapes, solid/linear/radial gradients,
 ;;;             anti-aliased strokes, Porter-Duff compositing) across Alien -O2, C -O3, Go, Node.js,
 ;;;             Python/NumPy, and Python Pillow (ImageDraw, [SKIP] if PIL is absent), verifying exact SHA-256.
@@ -7,8 +7,8 @@
 ;;;             and without system TrueType font (/usr/share/fonts/dejavu-sans-fonts/DejaVuSans.ttf).
 ;;; Usage: ./bench/raster/run.aln [--reps N] [--cpu K] [--gc-size BYTES]
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; One timed sample: wall ms, inner kernel ms, CPU ms (user+sys), peak RSS KiB, exit code, and SHA-256.
 (struct Sample

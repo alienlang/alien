@@ -17,12 +17,12 @@
 ;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_alien_quant.aln --out-elf /tmp/bench_aq
 ;;;   /tmp/bench_aq --call main -- --ckpt /tmp/llama3_1_8b_ckpt --calib /tmp/aq_calib.txt --eval /tmp/aq_eval.txt
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.w8a8_serve :as w8)
-(import exp.ml.alien_quant :as aq)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.w8a8_serve :as w8)
+(import ml.alien_quant :as aq)
 
 ;; Unwraps (ok . v) or aborts with a labelled error.
 (def must ((name str) (res (pair sym any))) -> any

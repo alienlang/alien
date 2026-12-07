@@ -4,7 +4,7 @@
 /* -------------------------------------------------------------------------
  * DeepSeek-V3 / R1 serving kernels (Wave 6): Multi-head Latent Attention over a compressed latent KV cache, the
  * "noaux_tc" sigmoid-grouped MoE router, vocab-parallel greedy argmax and the GPU repack of compressed-tensors
- * pack-quantized W4A16 experts into the Q3 MoE W4T layout (lib/exp/ml/deepseek_r1_tp8.aln drives them).
+ * pack-quantized W4A16 experts into the Q3 MoE W4T layout (lib/ml/deepseek_r1_tp8.aln drives them).
  *
  * MLA (kv_lora_rank 512, qk_rope_head_dim 64, qk_nope_head_dim 128, v_head_dim 128): the cache holds one 576-wide
  * bf16 row per token, [RMSNorm(c_kv) (512) | RoPE(k_pe) (64)], shared by every head (14x smaller than materialized

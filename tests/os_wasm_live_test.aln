@@ -5,7 +5,7 @@
 ;;; `alien_wasm_reset()` survival, crash reclaim of held/staged frames plus the 64-line audit ring under forced GC,
 ;;; and 60,000+ forced GC collections under `alien_wasm_gc_stress`.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Locate a usable `node` executable on PATH, or return nil when absent.
 (def- find-node () -> (? str) !exec

@@ -1,9 +1,9 @@
 ;;; bench/x509/alien_arm.aln -- Pure Alien -O2 arm for the X.509 CA-bundle parse & 1,000-chain verify benchmark
 
 (import result :as r)
-(import exp.x509 :as x509)
-(import exp.x509_ext :as xext)
-(import exp.x509_verify :as xverify)
+(import x509 :as x509)
+(import x509_ext :as xext)
+(import x509_verify :as xverify)
 
 ;; Parse a non-negative ASCII decimal timestamp string into an i64.
 (def- parse-dec ((s str) (i i64) (n i64) (acc i64)) -> i64

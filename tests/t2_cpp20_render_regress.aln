@@ -3,8 +3,8 @@
 ;;; C-H1..C-H9, C-M1..C-M4, O(N) deep-accessor rendering, and strict `-Wall -Wextra -Werror`
 ;;; compilation across both `g++` and `clang++`.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Print a named pass/fail line while propagating the boolean verdict.
 (def- cr-report ((ok bool) (name str)) -> bool !io
@@ -202,7 +202,7 @@
   (let* ((render (sh/abs-path "build/alien-render"))
          (gpp (cr-find-cxx "g++"))
          (clangpp (cr-find-cxx "clang++"))
-         (repo-files (list "lib/result.aln" "lib/exp/str.aln" "lib/acr_net.aln"
+         (repo-files (list "lib/result.aln" "lib/str.aln" "lib/acr_net.aln"
                            "tests/regress/opus_r6_datasys_gc_pairs.aln" "examples/hello_pure.aln"
                            "examples/multicore_actors.aln" "examples/tcp_actors.aln" "bench/mini_alien.aln")))
     (if (not (sh/exec-p render))

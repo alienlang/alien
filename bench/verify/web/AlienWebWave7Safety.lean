@@ -66,13 +66,13 @@ def codingRank : Coding → Nat
   | .deflate => 1
   | .identity => 0
 
-/-- Method-qualified route key (`RouteKey` in `exp.web.http_cond`). -/
+/-- Method-qualified route key (`RouteKey` in `web.http_cond`). -/
 structure RouteKey where
   method : Tok
   pattern : Tok
   deriving DecidableEq
 
-/-- One classified route binding (`CompressRoute` in `exp.web.compress_core`). -/
+/-- One classified route binding (`CompressRoute` in `web.compress_core`). -/
 structure CompressRoute where
   prefixTok : Tok
   policy : Policy
@@ -86,7 +86,7 @@ structure CompressRouteSet where
   sessionRoutes : List RouteKey
   deriving DecidableEq
 
-/-- Segment-boundary path prefix match (`exp.web.http_cond/path-prefix-match-p`):
+/-- Segment-boundary path prefix match (`web.http_cond/path-prefix-match-p`):
     `/` matches any path starting with `/`; otherwise `path == pfx` or `path` starts with `pfx ++ ['/']`. -/
 def pathPrefixMatch (pfx path : Tok) : Bool :=
   if pfx == ['/'] then
@@ -650,7 +650,7 @@ inductive CondOutcome where
 /-- Safe-method test for `condEval`. -/
 def isSafeMeth (m : Meth) : Bool := m == .mGet || m == .headWithBody || m == .headBodyless
 
-/-- RFC 9110 §13.2.2 conditional evaluator (`exp.web.http_cond/cond-eval`). -/
+/-- RFC 9110 §13.2.2 conditional evaluator (`web.http_cond/cond-eval`). -/
 def condEval (m : Meth) (ifMatch ifNoneMatch : IfList) (st : CondState) : CondOutcome :=
   let imOk :=
     match ifMatch with
@@ -1281,7 +1281,7 @@ theorem conditional_outcome_never_encoded (inp : SelectInput)
       simp only [hkt] at hcond ⊢
       exact applyCondOutcome_cond_no_encoding inp (some t) _ none 0 0 false hne304 hne412 hcond
 
-/-! ### Bounded request body decoding (`exp.web.compress_req`, §3.6) -/
+/-! ### Bounded request body decoding (`web.compress_req`, §3.6) -/
 
 /-- Validated request-decoding configuration. -/
 structure ReqDecodeCfg where
@@ -6094,7 +6094,7 @@ theorem malformed_inm_unsafe_400 (st : CondState) :
     condEval .other .absent .malformed st = .badRequest := by
   unfold condEval; rfl
 
-/-- Unsafe-method conditional write planner (`exp.web.http_cond/cond-write-plan`, §4.2). -/
+/-- Unsafe-method conditional write planner (`web.http_cond/cond-write-plan`, §4.2). -/
 inductive CondObserved where
   | absent
   | row (ver : Nat) (tag : Option Etag)

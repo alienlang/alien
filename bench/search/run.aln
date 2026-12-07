@@ -2,16 +2,16 @@
 ;;; bench/search/run.aln -- Head-to-head cross-language BM25 and HNSW Vector ANN benchmark suite.
 ;;;
 ;;; BM25 (50,000 documents, 1,000 multi-term queries):
-;;;   Alien -O2 (exp.bm25 Block-Max WAND) vs C SQLite3 FTS5 (bm25()), Rust -O3, Go, Python.
+;;;   Alien -O2 (bm25 Block-Max WAND) vs C SQLite3 FTS5 (bm25()), Rust -O3, Go, Python.
 ;;; HNSW Vector ANN (20,000 x 128d f32 vectors, M=16, ef_c=128, ef_s=64, 1,000 queries):
-;;;   Alien -O2 (exp.hnsw 1-core + 8-core pmap-vec) vs C -O3 HNSW, Rust -O3 HNSW, Go HNSW, NumPy exact.
+;;;   Alien -O2 (hnsw 1-core + 8-core pmap-vec) vs C -O3 HNSW, Rust -O3 HNSW, Go HNSW, NumPy exact.
 ;;;
 ;;; Verifies exact BM25 top-k checksum parity and HNSW Recall@10 >= 0.97 across every arm before timing,
 ;;; runs >= 7 interleaved pinned (taskset) rounds, and records host load before and after.
 ;;; Usage: ./bench/search/run.aln [data-dir [rounds [core1 [cores8]]]]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Extracts value of key=... from a RESULT line, or "" if absent.
 (def- field-of ((line str) (key str)) -> str
@@ -201,7 +201,7 @@
                  (progn (print "[SKIP] Python BM25: python3 not found") nil)
                  t)))
     (append
-      (if a-ok (list (make-arm "Alien -O2 (exp.bm25)" c1 (list a-bin "--call" "main" "--" "run" dir) nil)) nil)
+      (if a-ok (list (make-arm "Alien -O2 (bm25)" c1 (list a-bin "--call" "main" "--" "run" dir) nil)) nil)
       (append
         (if c-ok (list (make-arm "C SQLite3 FTS5" c1 (list c-bin dir) nil)) nil)
         (append
@@ -294,7 +294,7 @@
             (progn (print-err "Error: verification failed before timing") 1)
             (let* ((bres (run-interleaved barms taskset 0 rounds (map)))
                    (hres (run-interleaved harms taskset 0 rounds (map)))
-                   (ab-q (median-field (map-get-or bres "Alien -O2 (exp.bm25)" nil) "query_ms"))
+                   (ab-q (median-field (map-get-or bres "Alien -O2 (bm25)" nil) "query_ms"))
                    (ah-q (median-field (map-get-or hres "Alien -O2 (1-core)" nil) "query_ms")))
               (print "")
               (print "=== BM25 (50,000 docs, 1,000 multi-term queries, top-10, median of interleaved rounds) ===")

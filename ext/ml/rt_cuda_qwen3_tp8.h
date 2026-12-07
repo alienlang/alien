@@ -2,7 +2,7 @@
 #define ALIEN_ML_RT_CUDA_QWEN3_TP8_H
 
 /* -------------------------------------------------------------------------
- * Wave 6: expert-parallel (EP) helper for the Qwen3-MoE TP x EP engine (lib/exp/ml/qwen3_tp8.aln).
+ * Wave 6: expert-parallel (EP) helper for the Qwen3-MoE TP x EP engine (lib/ml/qwen3_tp8.aln).
  *
  * Every rank routes every token over all E experts (the router and its input are replicated, so the top-K IDs and
  * weights are bit-identical on every rank) but holds only experts [e0, e0 + El). Q3_EP_LOCALIZE rewrites the global

@@ -4,8 +4,8 @@
 ;;; mismatch byte position, frameless LEB128/ZigZag codecs under qemu-aarch64 (-O1/-O2/-O2 GC64K), Android ELF64
 ;;; and Darwin Mach-O --lib object layouts, and SDK-free Vulkan ML Android C99 compilation.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Record a pass/fail/skip check result into state tuple (pass fail skip).
 (def- mt-record ((st any) (tag str) (label str)) -> any !io

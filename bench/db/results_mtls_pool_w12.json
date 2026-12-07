@@ -1,7 +1,7 @@
 {
   "track": "W12-3",
-  "benchmark": "Opt-in keep-alive mTLS ALNR client pool (exp.db.acr_alnr_client) vs fresh-handshake mTLS vs plaintext TCP",
-  "method": "separate ALNR v1 server process (100000 accounts, TRANSFER opcode 7 or OP_PIPELINE of 16 TRANSFERs), median of 3 trials per arm; keep-alive pools open and authenticate (TLS 1.3 + pinned Ed25519 server key + per-peer PSK proof) once per client before the timed run; fresh_handshake_mtls runs exp.db.acr_mtls/mtls-call (new TCP + TLS 1.3 handshake + PSK proof) per transfer; every trial verified (every transfer acknowledged with status 0, server history row count equals all acknowledged transfers)",
+  "benchmark": "Opt-in keep-alive mTLS ALNR client pool (db.acr_alnr_client) vs fresh-handshake mTLS vs plaintext TCP",
+  "method": "separate ALNR v1 server process (100000 accounts, TRANSFER opcode 7 or OP_PIPELINE of 16 TRANSFERs), median of 3 trials per arm; keep-alive pools open and authenticate (TLS 1.3 + pinned Ed25519 server key + per-peer PSK proof) once per client before the timed run; fresh_handshake_mtls runs db.acr_mtls/mtls-call (new TCP + TLS 1.3 handshake + PSK proof) per transfer; every trial verified (every transfer acknowledged with status 0, server history row count equals all acknowledged transfers)",
   "baseline_w10_fresh_handshake_mtls_tps": {"fsync_1c": 466.9, "async_1c": 666.4},
   "server_history_rows": 568200,
   "host_cpus": 192,

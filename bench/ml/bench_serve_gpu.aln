@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/ml/bench_serve_gpu.aln -- Interleaved A100 benchmark of GPU RecSys Serving v3 (lib/exp/ml/serve_gpu.aln)
+;;; bench/ml/bench_serve_gpu.aln -- Interleaved A100 benchmark of GPU RecSys Serving v3 (lib/ml/serve_gpu.aln)
 ;;; against PyTorch CUDA eager and torch.compile (mode="reduce-overhead").
 ;;;
 ;;; Workloads (identical bundles and requests, written once by bench/ml/bench_serve_gpu_ref_pt.py):
@@ -34,12 +34,12 @@
 ;;; same-group grandchild lives on, and a same-group helper with an exited leader and a live thread, both with the
 ;;; parent alive and after parent death). Timed rounds are ABBA counterbalanced and keep every round's times.
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_gpu :as sg)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.runtime :as rt)
+(import ml.recsys_serve :as rs)
+(import ml.serve_gpu :as sg)
 
 ;; Unwraps (ok . v) or raises with a label.
 (def- must ((name str) (res any)) -> any
@@ -524,7 +524,7 @@
 (def- build-server! ((tmp str)) -> str (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmp "sg_main.aln"))
          (bin (sh/path-join tmp "sg_srv"))
-         (_w (write-file src (cat "(import exp.ml.serve_gpu :as sg)\n;; Server entry.\n"
+         (_w (write-file src (cat "(import ml.serve_gpu :as sg)\n;; Server entry.\n"
                                   "(def xa-cli-main () -> i64 (!io !fs !fs-ro !net !exec !actors !try) (sg/sg-cli-main (sys-argv)))\n")))
          (r (sh/exec-cmd (list "build/alien" "--acr" "-O2" "--lib-dir" "lib" "--file" src "--bin" bin) "")))
     (if (fx= 0 (at r 0)) bin (error (cat "server build failed: " (at r 1) (at r 2))))))

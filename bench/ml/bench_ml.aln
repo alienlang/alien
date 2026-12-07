@@ -1,24 +1,24 @@
-;;; bench/ml/bench_ml.aln -- Reproducible Alien-ML (exp.ml) benchmark harness
+;;; bench/ml/bench_ml.aln -- Reproducible Alien-ML (ml) benchmark harness
 ;;;
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_ml.aln --out-elf /tmp/bench_ml_bin
 ;;;   /tmp/bench_ml_bin --call main -- --backend cpu --iters 5 --warmup 2 --json /tmp/alien_ml.json
 
-(import exp.str :as strx)
-(import exp.bench :as bench)
-(import exp.sjson :as sjson)
-(import exp.ml.philox :as ph)
-(import exp.ml.shape :as shx)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.hf_gpt2 :as gpt2)
-(import exp.ml.fuse :as fu)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
+(import str :as strx)
+(import bench :as bench)
+(import sjson :as sjson)
+(import ml.philox :as ph)
+(import ml.shape :as shx)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.fuse :as fu)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
 
 ;; ---------------------------------------------------------------------------
 ;; Generic assertions, CLI parsing, and map/list utilities

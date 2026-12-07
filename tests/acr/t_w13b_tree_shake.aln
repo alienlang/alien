@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; Compile real ACR fixtures with symbols, then check optional runtime reachability and behavior.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Run a gate with a bounded timeout and keep its diagnostics on failure.
 (def- run-ok ((argv (list str)) env) -> str (!fs-ro !exec)

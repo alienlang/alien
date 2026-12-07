@@ -3,7 +3,7 @@ package com.alien.touch;
 /**
  * Low-level JNI binding to ext/touch/android/am_jni_bridge.c (libalien_touch_jni.so).
  *
- * Exposes all 12 EXP-TOUCH §5.2 JNI entrypoints:
+ * Exposes all 12 TOUCH §5.2 JNI entrypoints:
  *   nativeCreate, nativeLoadBytecode, nativeRegisterAot, nativeHotReload (dev only),
  *   nativeStep, nativeProvideMeasures, nativeEmitRecoveryReset, nativeCommit,
  *   nativeReadEffects, nativeAckEffects, nativeAbort, nativeDestroy.
@@ -215,7 +215,7 @@ public final class AlienJniBridge {
     /** Widget slab (<1 MiB, ALIEN-UI-DESIGN §3.1) for embedded widgets/cards. */
     public static final int SLAB_TIER_WIDGET  = 3;
 
-    /* 12 core EXP-TOUCH §5.2 JNI methods */
+    /* 12 core TOUCH §5.2 JNI methods */
     public static native long    nativeCreate(int hostPolicyMask);
     /** feat-compact-slab: create with an explicit slab tier (see SLAB_TIER_*).
      * Unknown tier values fall back to SLAB_TIER_MAX. */

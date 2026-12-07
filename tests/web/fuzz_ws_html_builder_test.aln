@@ -4,13 +4,13 @@
 (import result :as res)
 (import acr_net :as net)
 (import acr_ws_wire :as wire)
-(import exp.web.ws :as ws)
-(import exp.web.sse :as sse)
-(import exp.web.html :as html)
-(import exp.web.dev_host :as dev)
-(import exp.web.rpc_net :as rnet)
-(import exp.web.rpc_dsl :as rpc)
-(import exp.web.types :as wt)
+(import web.ws :as ws)
+(import web.sse :as sse)
+(import web.html :as html)
+(import web.dev_host :as dev)
+(import web.rpc_net :as rnet)
+(import web.rpc_dsl :as rpc)
+(import web.types :as wt)
 
 ;; Fail immediately with the property that did not hold.
 (def- check ((ok bool) (label str)) -> bool

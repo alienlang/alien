@@ -13,12 +13,12 @@
 ;;;
 ;;; Prints M11_LLAMA3_QLORA_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.llama3_qlora :as ql)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_qlora :as ql)
 
 ;; Raises a labelled error when a result pair is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any

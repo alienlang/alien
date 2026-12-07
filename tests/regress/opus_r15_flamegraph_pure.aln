@@ -1,7 +1,7 @@
 ;; regress: modes=o1,noa64
-;;; lib/exp/prof.aln (pure profiler core) across every execution mode. The regress runner compiles cases without
-;;; --lib-dir, so this case drives tests/exp_prof_test.aln itself: x86-64 -O1 and -O2 (each also on a 64 KiB heap) with
-;;; --caps none --strict-types, alien-eval on the amalgamated lib/result.aln + lib/exp/prof*.aln + test source, and
+;;; lib/prof.aln (pure profiler core) across every execution mode. The regress runner compiles cases without
+;;; --lib-dir, so this case drives tests/prof_test.aln itself: x86-64 -O1 and -O2 (each also on a 64 KiB heap) with
+;;; --caps none --strict-types, alien-eval on the amalgamated lib/result.aln + lib/prof*.aln + test source, and
 ;;; AArch64 -O1/-O2 (and 64 KiB heap) under qemu-aarch64 when it is installed ([SKIP] on stderr otherwise). Every
 ;;; mode must also print the same render digest (SHA-256 of all SVG, table and JSON output) as -O1.
 
@@ -32,7 +32,7 @@
 
 ;; Common strict, capability-free compile flags for the suite.
 (def- r15-flags () -> (list str)
-  (list "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/exp_prof_test.aln"))
+  (list "--caps" "none" "--strict-types" "--lib-dir" "lib" "--file" "tests/prof_test.aln"))
 
 ;; Runs the suite through the alien CLI with extra flags (optimization tier, heap size).
 (def- r15-cli ((root str) (extra (list str)) (label str)) -> str !exec
@@ -54,9 +54,9 @@
     (r15-same ref (r15-expect-pass (r15-run (list qemu bin "--gc-size" "65536" "--call" "main")) (cat "a64 " tier " GC64K"))
       (cat "a64 " tier " GC64K"))))
 
-;; Source of exp.prof with its internal helper modules first (alien-eval resolves only modules in the same file).
+;; Source of prof with its internal helper modules first (alien-eval resolves only modules in the same file).
 (def- r15-prof-src ((root str)) -> str !fs-ro
-  (let ((d (cat root "/lib/exp/")))
+  (let ((d (cat root "/lib/")))
     (cat (read-file (cat d "prof_text.aln")) "\n" (read-file (cat d "prof_xml.aln")) "\n" (read-file (cat d "prof_elf.aln")) "\n"
          (read-file (cat d "prof.aln")))))
 
@@ -74,7 +74,7 @@
                    (r15-same ref (r15-cli root (list "-O2" "--gc-size" "65536") "-O2 GC64K") "-O2 GC64K")
                    (let ((amalg (cat work "/amalg.aln")))
                      (write-file amalg (cat (read-file (cat root "/lib/result.aln")) "\n" (r15-prof-src root)
-                                            "\n" (read-file (cat root "/tests/exp_prof_test.aln"))))
+                                            "\n" (read-file (cat root "/tests/prof_test.aln"))))
                      (r15-same ref (r15-expect-pass (r15-run (list (cat root "/build/alien-eval") "--eval-file" amalg "--call" "main")) "eval")
                        "eval"))
                    (let ((qemu (r15-qemu)))

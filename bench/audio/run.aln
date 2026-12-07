@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/audio/run.aln -- Head-to-head lossless audio benchmark: Alien exp.flac / exp.flac_enc against libFLAC
+;;; bench/audio/run.aln -- Head-to-head lossless audio benchmark: Alien flac / flac_enc against libFLAC
 ;;; (the reference `flac` CLI) and libsndfile (Python soundfile) on a synthetic 44.1 kHz 16-bit stereo track.
 ;;; Usage: ./bench/audio/run.aln [--seconds 60] [--reps 5] [--rounds 3] [--threads 16] [--cpu 2] [--out-json PATH]
 ;;; Reference tools come from $ALIEN_FLAC_BIN (else flac on PATH) and $ALIEN_PYTHON_BIN (else /usr/bin/python3, else
@@ -9,8 +9,8 @@
 ;;; Alien and soundfile timings cover the codec on in-memory bytes (minimum of --reps runs per round, median over
 ;;; rounds); flac CLI timings are whole-process wall times (file to file, MD5 checked on decode).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Command-line options.
 (struct Opts (seconds i64) (reps i64) (rounds i64) (threads i64) (cpu i64) (out str))
@@ -57,15 +57,15 @@
           "    d, r = sf.read(sys.argv[2], dtype='int16'); print('BENCH 0 0 %s' % sha(d))")
     (bytes-byte 10)))
 
-;; Repository root: the directory holding lib/exp/flac.aln above this script or the working directory.
+;; Repository root: the directory holding lib/flac.aln above this script or the working directory.
 (def- repo-root () -> str (!fs-ro !exec)
   (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
     (find-up (if (stringp sp) (sh/dirname (sh/abs-path sp)) (sh/cwd)))))
 
-;; Walks up to the directory containing lib/exp/flac.aln (falls back to ".").
+;; Walks up to the directory containing lib/flac.aln (falls back to ".").
 (def- find-up ((d (? str))) -> str !fs-ro
   (cond ((or (null d) (equal d "")) ".")
-        ((sh/file-p (sh/path-join d "lib/exp/flac.aln")) d)
+        ((sh/file-p (sh/path-join d "lib/flac.aln")) d)
         ((equal (sh/dirname d) d) ".")
         (t (find-up (sh/dirname d)))))
 

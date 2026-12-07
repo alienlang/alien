@@ -9,10 +9,10 @@
 ;;;     LD_LIBRARY_PATH=/tmp/cuda_libs ./build/alien-run --lib-dir lib \
 ;;;     bench/ml/bench_recsys_quant_overarch.aln
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_quant_overarch :as rq)
+(import str :as strx)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.recsys_quant_overarch :as rq)
 
 ;; Formats f64 to 3 decimal places.
 (def- fmt3 ((x f64)) -> str

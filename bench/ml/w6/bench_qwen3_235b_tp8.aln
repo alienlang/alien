@@ -16,12 +16,12 @@
 ;;;   build/alien --lib-dir lib --file bench/ml/w6/bench_qwen3_235b_tp8.aln --out-elf /tmp/b235
 ;;;   /tmp/b235 --call main -- --mode gen --weights /abs/ckpt --spec spec.json --out out.json
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.dist_4gpu :as d4)
-(import exp.ml.qwen3_tp8 :as q8)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.qwen3_tp8 :as q8)
 
 ;; Unwraps an (ok . v) reply or raises with the phase name.
 (def- must ((what str) (answer (pair sym any))) -> any

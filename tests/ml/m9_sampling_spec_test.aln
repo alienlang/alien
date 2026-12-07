@@ -4,10 +4,10 @@
 ;;;   build/alien -O2 --caps none --lib-dir lib --file tests/ml/m9_sampling_spec_test.aln --run main
 ;;;   build/alien -O1 --gc-size 65536 --caps none --lib-dir lib --file tests/ml/m9_sampling_spec_test.aln --run main
 
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.sampling :as samp)
-(import exp.ml.spec_decode :as spec)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.sampling :as samp)
+(import ml.spec_decode :as spec)
 
 ;; ---------------------------------------------------------------------------
 ;; Pure test assertions and helpers
@@ -283,7 +283,7 @@
           (reverse acc2)
           (gen-json-loop gs2 cfg vocab-size seed (fx+ step 1) max-toks eos-id acc2))))))
 
-;; Run count random-seeded JSON generations and assert every single one decodes cleanly with exp.sjson/decode.
+;; Run count random-seeded JSON generations and assert every single one decodes cleanly with sjson/decode.
 (def run-json-trials-loop ((gs0 samp/GrammarState) (vocab (vec str)) (eos-id i64)
                            (trial i64) (total i64) (max-toks i64)) -> bool
   (if (fx>= trial total)
@@ -374,7 +374,7 @@
       (assert-eq "duplicate key \":  masked out" nil (list-nth m-dup 1))
       ;; Extending the key with "b" (id=23) -> "ab" must still be allowed!
       (assert-eq "extending key to ab allowed" t (list-nth m-dup 23)))
-    ;; 50/50 random-seeded generations with rich budget (max_toks = 28) all decode cleanly via exp.sjson/decode!
+    ;; 50/50 random-seeded generations with rich budget (max_toks = 28) all decode cleanly via sjson/decode!
     (run-json-trials-loop gs0 vocab-vec eos-id 0 50 28)))
 
 ;; Verify trie terminals, token-spanning escapes, exact semantic budgets, and strict decoder compatibility.

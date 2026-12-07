@@ -1,10 +1,10 @@
 ;;; Pure negotiation, validator and conditional middleware conformance (RFC 9110).
 (import result :as res)
-(import exp.compress_bytes :as b)
-(import exp.web.types :as wt)
-(import exp.web.http_cond :as hc)
-(import exp.web.conditional :as cnd)
-(import exp.web.compress_core :as cc)
+(import compress_bytes :as b)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.conditional :as cnd)
+(import web.compress_core :as cc)
 
 ;; Give each failure a byte-level or semantic assertion label.
 (def- chk ((label str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " label))))

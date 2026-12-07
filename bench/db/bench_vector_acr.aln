@@ -14,9 +14,9 @@
 ;;;         (or --call main-acr-clustered)
 ;;;   (c) --call main / --call main-clustered runs both pools plus sharded builds and BQ1/PQ8 in one run.
 
-(import exp.db.vector :as vec)
-(import exp.db.vector_quant :as vq)
-(import exp.db.vector_acr :as va)
+(import db.vector :as vec)
+(import db.vector_quant :as vq)
+(import db.vector_acr :as va)
 
 ;; LCG step matching the C++ benchmark.
 (def- lcg-next ((state i64)) -> i64

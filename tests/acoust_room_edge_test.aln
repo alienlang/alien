@@ -1,0 +1,111 @@
+;;; Deterministic hostile-input campaign. No exception catches mask a library raise.
+(import result :as r)
+(import acoust_room :as room)
+(import acoust_duct :as duct)
+(import acoust_array :as ar)
+
+;; Pack fixed test fixtures without generic collection coercions.
+(defmacro fvec (&rest xs) `(f64-vec-from-list (list ,@xs)))
+;; An unexpected error in a valid trial aborts the campaign.
+(def- (ok a) ((x (r/Result a str))) -> a (match x ((r/Ok y) y) ((r/Err why) (error why))))
+;; Range validation must not invoke fixnum operations on boxed wide integers.
+(def- wide ((i i64)) -> int
+  (case (fxand i 7)
+    ((0) 1152921504606846976) ((1) 4611686018427387904) ((2) -9223372036854775808) ((3) 9223372036854775807)
+    ((4) -4611686018427387904) ((5) 33554433) ((6) -2) (else 100000000000000000000000000000000000000)))
+;; Cycle through all nonfinite input classes.
+(def- bad ((i i64)) -> f64
+  (case (fxmod i 3) ((0) (f64/ 0.0 0.0)) ((1) (f64/ 1.0 0.0)) (else (f64/ -1.0 0.0))))
+;; Malformed reader values include correctly tagged vectors with invalid slot counts and payload representations.
+(def- forged-policy ((i i64)) -> str
+  (case (fxand i 7)
+    ((0) "#(__struct_acoust_room/acoustlimits 4611686018427387904 12)")
+    ((1) "#(__struct_acoust_room/acoustlimits 1000 -9223372036854775808)")
+    ((2) "#(__struct_acoust_room/acoustlimits 8)")
+    ((3) "#(__struct_acoust_room/acoustlimits 8 12 3)")
+    ((4) "#(__struct_acoust_room/acoustlimits \"1000\" 12)")
+    ((5) "#(__struct_acoust_room/acoustlimits 33554433 12)")
+    ((6) "#(__struct_acoust_room/acoustlimits 1000 97)")
+    (else "#(__struct_acoust_room/acoustlimits 1000 12.0)")))
+;; Reject both malformed boxed segments and an imitation of the raw packed f64 transfer record.
+(def- forged-duct ((i i64) (lim room/AcoustLimits)) -> bool
+  (if (fx= (fxand i 1) 0)
+    (let ((d (car (parse-lisp "#(__struct_acoust_duct/ductsegment cylinder 1.0 0.0 0.0 0.0)"))))
+      (r/err-p (duct/acoust-duct-tmm (vec d) 100.0 1.0 343.0 lim)))
+    (let ((d (car (parse-lisp "#(__struct_acoust_duct/transfer #(__struct_acoust_duct/row 1.0 0.0 0.0 0.0) #(__struct_acoust_duct/row 0.0 0.0 1.0 0.0) 1.0)"))))
+      (and (r/err-p (duct/acoust-transfer-values d)) (r/err-p (duct/acoust-transmission-loss d 1.0 1.0))))))
+;; Every lane of a successful numerical result must be finite.
+(def- finite-lanes? ((x f64-vec) (i i64)) -> bool
+  (or (fx= i (len x)) (let ((y (f64-vec-ref x i))) (and (f64= (f64- y y) 0.0) (finite-lanes? x (fx+ i 1))))))
+;; Verify all present optional metrics, not just the EDC shape.
+(def- finite-options? ((x (vec (r/Option f64))) (i i64)) -> bool
+  (or (fx= i (len x))
+    (and (match (at x i) ((r/None) t) ((r/Some y) (f64= (f64- y y) 0.0))) (finite-options? x (fx+ i 1)))))
+;; Exercise ordinary and extreme finite signals interleaved with rejected cases.
+(def- valid ((i i64) (z room/Room) (mic f64-vec) (src f64-vec) (lim room/AcoustLimits) (s duct/DuctSegment)) -> bool
+  (case (fxand i 3)
+    ((0) (finite-lanes? (ok (room/acoust-ism-rir z src mic 1000.0 343.0 96 (fxmod i 3) 0.1 lim)) 0))
+    ((1) (let* ((a (if (fx= (fxand i 4) 0) 1e250 1e-250))
+                (y (ok (room/acoust-metrics (fvec 1e280 a 0.0 a) 1000.0 1 1 0.0 lim))))
+           (and (finite-lanes? (car y) 0) (finite-options? (cdr y) 0))))
+    ((2) (let ((x (ok (duct/acoust-duct-tmm (vec s) (f64 (fxmod i 600)) 1.0 343.0 lim))))
+           (finite-lanes? (ok (duct/acoust-transfer-values x)) 0)))
+    (else (finite-lanes? (ok (ar/acoust-mvdr-weights (fvec 2.0 0.0 0.0 3.0) (f64-vec-make 4 0.0)
+                              (fvec 0.2 0.3 0.7 0.4) 0.1 lim)) 0))))
+;; Each rejection probes a specific boundary, rather than depending on an unrelated invalid parameter.
+(def- room-reject ((k i64) (i i64) (z room/Room) (src f64-vec) (mic f64-vec) (lim room/AcoustLimits)) -> bool
+  (let ((n (wide i)) (x (bad i)))
+    (case k
+      ((1) (r/err-p (room/acoust-limits n 8)))
+      ((2) (r/err-p (room/acoust-limits 8 n)))
+      ((3) (r/err-p (room/acoust-ism-rir z src mic 10.0 343.0 n 0 1.0 lim)))
+      ((4) (r/err-p (room/acoust-ism-rir z src mic 10.0 343.0 32 n 1.0 lim)))
+      ((5) (r/err-p (room/acoust-ism-rir z src mic 10.0 343.0 32 1 1.0 (car (parse-lisp (forged-policy i))))))
+      ((6) (r/err-p (room/acoust-ism-rir z (fvec 0.0 1.0 1.0) mic 10.0 343.0 32 1 1.0 lim)))
+      ((7) (r/err-p (room/acoust-ism-rir z (fvec 8.0 1.0 1.0) mic 10.0 343.0 32 1 1.0 lim)))
+      ((8) (r/err-p (room/acoust-ism-rir z (fvec 1.0 1.0 1.0) src 10.0 343.0 32 1 1.0 lim)))
+      ((9) (r/err-p (room/acoust-ism-rir z src mic 0.0 343.0 32 1 1.0 lim)))
+      ((10) (r/err-p (room/acoust-ism-rir z src mic 10.0 -1.0 32 1 1.0 lim)))
+      ((11) (r/err-p (room/acoust-ism-rir z src mic 10.0 343.0 32 1 x lim)))
+      ((12) (r/err-p (room/acoust-room (fvec 3.0 4.0 5.0) (f64-vec-make 6 (if (fx= (fxand i 1) 0) -1.0001 x)))))
+      ((13) (r/err-p (room/acoust-metrics (f64-vec-make 32 0.0) 1000.0 0 0 0.0 lim)))
+      ((14) (r/err-p (room/acoust-metrics (fvec 1.0 x) 1000.0 0 0 0.0 lim)))
+      ((15) (r/err-p (room/acoust-metrics (fvec 1.0 0.0) 1000.0 n 0 0.0 lim)))
+      (else (r/err-p (room/acoust-rt60 (car (parse-lisp "#(__struct_acoust_room/room #(8.0 6.0 4.0) 0)")) 343.0 'sabine))))))
+;; Exercise passive models, complex singularities, physically impossible geometry and incompatible FFT bounds.
+(def- other-reject ((k i64) (i i64) (lim room/AcoustLimits) (s duct/DuctSegment)) -> bool
+  (let ((n (wide i)) (x (bad i)) (sig (fvec 1.0 0.5 -0.3 0.0)))
+    (case k
+      ((17) (r/err-p (duct/acoust-cylinder 0.0 1.0 0.0)))
+      ((18) (r/err-p (duct/acoust-cylinder 1.0 0.0 0.0)))
+      ((19) (forged-duct i lim))
+      ((20) (r/err-p (duct/acoust-duct-tmm (vec s) x 1.0 343.0 lim)))
+      ((21) (r/err-p (duct/acoust-pipe-mode 'closed-open n 1.0 343.0)))
+      ((22) (r/err-p (ar/acoust-gcc-phat sig sig 1 n 'linear lim)))
+      ((23) (r/err-p (ar/acoust-gcc-phat sig sig n 1 'linear lim)))
+      ((24) (r/err-p (ar/acoust-gcc-phat (fvec 1.0 x 0.0 0.0) sig 1 1 'linear lim)))
+      ((25) (r/err-p (ar/acoust-tdoa-locate (f64-vec-make 9 0.0) (f64-vec-make 2 0.0) 343.0 (fvec) lim)))
+      ((26) (r/err-p (ar/acoust-tdoa-locate (fvec 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0 0.0 1.0 1.0 0.0)
+                                            (fvec 0.0 0.0 0.0) 343.0 (fvec) lim)))
+      ((27) (r/err-p (ar/acoust-mvdr-weights (fvec 1.0 1.0 1.0 1.0) (fvec 0.0 0.0 0.0 0.0) sig 0.0 lim)))
+      ((28) (r/err-p (ar/acoust-music-doa (fvec 1.0 0.0 0.0 1.0) (fvec 0.0 0.0 0.0 0.0)
+                                          (fvec 0.0 0.0 0.0 0.1 0.0 0.0) (fvec 0.0 1.0 0.0) n 1000.0 343.0 lim)))
+      ((29) (r/err-p (ar/acoust-music-doa (fvec 1.0 0.0 0.0 1.0) (fvec 0.0 0.0 0.0 0.0)
+                                          (fvec 0.0 0.0 0.0 0.1 0.0 0.0) (fvec 0.0 1.0 0.0) 1 1000.0 343.0 lim)))
+      ((30) (r/err-p (ar/acoust-srp-phat (vec sig sig) (fvec 0.0 0.0 0.0 0.1 0.0 0.0) (fvec 0.0 x 0.0) 1000.0 343.0 lim)))
+      (else (r/err-p (duct/acoust-radiation 0.1 x 1.0 343.0))))))
+;; Alternate 32 cases and independently vary the shape and payload bits on subsequent rounds.
+(def- campaign ((i i64) (z room/Room) (src f64-vec) (mic f64-vec) (lim room/AcoustLimits) (s duct/DuctSegment)) -> bool
+  (if (fx= i 51200) t
+    (let* ((k (fxand i 31)) (j (fx/ i 32))
+           (pass (cond ((fx= k 0) (valid j z mic src lim s))
+                       ((fx< k 17) (room-reject k j z src mic lim))
+                       (t (other-reject k j lim s)))))
+      (if pass (campaign (fx+ i 1) z src mic lim s) (error (cat "edge trial unexpectedly succeeded or nonfinite: " (str i)))))))
+;; The marker is emitted only after all checks have succeeded under the current heap configuration.
+(def main () -> str
+  (let ((lim (room/acoust-default-limits))
+        (z (ok (room/acoust-room (fvec 6.0 5.0 4.0) (f64-vec-make 6 0.65))))
+        (s (ok (duct/acoust-cylinder 0.1 1.0 0.0))))
+    (if (campaign 0 z (fvec 1.0 1.0 1.0) (fvec 2.0 1.0 1.0) lim s)
+      "ACOUST_EDGE_OK trials=51200 accepted=1600 rejected=49600 raises=0 nonfinite_ok=0 ALL_TESTS_PASSED" "unreachable")))

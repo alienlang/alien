@@ -15,14 +15,14 @@
 ;;;   3. CUDA Graph capture & multi-step growing-context replay (crossing block boundary 14 -> 22).
 ;;;   4. Validation error paths and zero leaked runtime handles / graphs.
 
-(import exp.str :as s)
-(import exp.sjson :as json)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_paged_attn :as pa)
-(import exp.ml.cuda_kv_quant :as kvq)
-(import exp.ml.cuda_streams :as stream)
+(import str :as s)
+(import sjson :as json)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_paged_attn :as pa)
+(import ml.cuda_kv_quant :as kvq)
+(import ml.cuda_streams :as stream)
 
 ;; Unwrap an (ok . val) pair or raise a labelled failure.
 (def must (name res)

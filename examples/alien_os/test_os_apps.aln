@@ -1,16 +1,16 @@
 #!/usr/bin/env alien-run
 ;;; examples/alien_os/test_os_apps.aln -- SDK app tests across all three drivers
-;;; Runs app-cat, app-pipe and app-monitor (written only against exp.os) on the AlienOS Layer-1 demo
+;;; Runs app-cat, app-pipe and app-monitor (written only against os) on the AlienOS Layer-1 demo
 ;;; driver (through the shell), on the reference microkernel, and on the host adapter over a scoped
 ;;; temp dir; checks demo-driver authority, isolation and snapshot validity (docs/ALIEN-OS-API.md).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.os :as os)
-(import exp.os_sys :as y)
-(import exp.os_ref :as r)
-(import exp.os_ref_life :as l)
-(import exp.os_host :as h)
+(import str :as s)
+(import sh :as sh)
+(import os :as os)
+(import os_sys :as y)
+(import os_ref :as r)
+(import os_ref_life :as l)
+(import os_host :as h)
 (import os_kernel :as k)
 (import os_shell :as shell)
 (import os_snapshot :as snap)
@@ -161,7 +161,7 @@
   (let ((dir (sh/mktemp-dir "alien-os-apps")))
     (check (not (null dir)) "mktemp")
     (check (sh/mkdir-p (cat dir "/etc")) "mkdir etc")
-    (write-file (cat dir "/etc/motd") "host motd via exp.os_host")
+    (write-file (cat dir "/etc/motd") "host motd via os_host")
     (let ((c (h/os-host-run dir (apps/os-app-cat) nil 35)) (p (h/os-host-run dir (apps/os-app-pipe) (list "host-msg") 1))
           (m (h/os-host-run dir (apps/os-app-monitor) (list "2") 1)))
       (sh/rm-rf dir)
@@ -169,11 +169,11 @@
       (check (and (fx= (at p 0) 0) (has-p (at p 1) "host-msg")) (cat "host app-pipe: " (str (at p 3))))
       (check (fx= (at m 0) 0) (cat "host app-monitor: " (str (at m 3)))))))
 
-;; The apps module imports only the Tier 1 API and exp.str.
+;; The apps module imports only the Tier 1 API and str.
 (def- test-app-imports () -> bool (!fs-ro !exec)
   (let* ((script (sh/getenv-or "ALIEN_SCRIPT_PATH" "")) (dir (if (equal script "") "examples/alien_os" (sh/dirname script)))
          (src (read-file (cat dir "/os_apps.aln"))))
-    (check (and (has-p src "(import exp.os :as os)") (has-p src "(import exp.str :as s)")) "apps import exp.os and exp.str")
+    (check (and (has-p src "(import os :as os)") (has-p src "(import str :as s)")) "apps import os and str")
     (check (fx= (count-imports src 0 0) 2) "apps import nothing else")))
 
 ;; Count `(import ` occurrences.

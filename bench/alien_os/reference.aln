@@ -1,6 +1,6 @@
 ;;; Native wrapper around the SDK reference workload.
 (import ref_workload :as ref)
-(import exp.str :as s)
+(import str :as s)
 (export xa-cli-main)
 
 ;; Warm a fresh small batch, then measure the common workload in-process.

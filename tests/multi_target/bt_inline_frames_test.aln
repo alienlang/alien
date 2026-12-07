@@ -11,8 +11,8 @@
 ;;;      frame and never prints a wrong function name.
 ;;; Usage: ./tests/multi_target/bt_inline_frames_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Program raising an error three non-tail calls below `bt-outer`, plus a tailcall-only fast path.
 (def- bt-source () -> str

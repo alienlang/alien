@@ -1,5 +1,5 @@
 ;;; tests/ml/m10_serve_recsys_e2e_test.aln -- Full live HTTP E2E test for production ACR
-;;; RecSys serving server (examples/ml/serve_recsys.aln) and pure core (lib/exp/ml/recsys_serve.aln).
+;;; RecSys serving server (examples/ml/serve_recsys.aln) and pure core (lib/ml/recsys_serve.aln).
 ;;;
 ;;; Verifies:
 ;;;   1. Real --caps none --no-shake execution probe + pure codec/coalescer/telemetry/adversarial tests
@@ -22,14 +22,14 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_serve_recsys_e2e_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.tensor :as ten)
-(import exp.ml.recsys :as rec)
-(import exp.ml.data :as mdata)
-(import exp.ml.recsys_serve :as rs)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.math_pure :as mp)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import ml.data :as mdata)
+(import ml.recsys_serve :as rs)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion & numeric helpers
@@ -77,7 +77,7 @@
   (bytes-concat
     (list
       "(import acr_http :as http)\n"
-      "(import exp.str :as strx)\n"
+      "(import str :as strx)\n"
       "(def- spawn-fanout ((port i64) (bodies (list str)) (idx i64) (parent pid)) -> i64 (!io !actors)\n"
       "  (if (null bodies)\n"
       "    idx\n"
@@ -386,16 +386,16 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; Gate 1: Pure --caps none probe + unit & adversarial tests of lib/exp/ml/recsys_serve.aln
+;; Gate 1: Pure --caps none probe + unit & adversarial tests of lib/ml/recsys_serve.aln
 ;; ---------------------------------------------------------------------------
 
-;; Verifies real --caps none --no-shake execution of lib/exp/ml/recsys_serve.aln and tests pure codec/coalescer/telemetry.
+;; Verifies real --caps none --no-shake execution of lib/ml/recsys_serve.aln and tests pure codec/coalescer/telemetry.
 (def- test-pure-core! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((probe-src (sh/path-join tmpdir "caps_none_probe.aln"))
          (probe-bin (sh/path-join tmpdir "caps_none_probe_bin")))
     ;; Use xa-cli-main + --no-shake so every exported function in recsys_serve is checked under --caps none and actually runs.
     (write-file probe-src
-      (cat "(import exp.ml.recsys_serve :as rs)\n"
+      (cat "(import ml.recsys_serve :as rs)\n"
            "(def xa-cli-main () -> i64\n"
            "  (let ((t0 (rs/telemetry-init 1))\n"
            "        (b (rs/bucket-batch-size 576460752303423489 0)))\n"

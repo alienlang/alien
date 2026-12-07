@@ -11,13 +11,13 @@
 ;;;
 ;;; Prints M11_PD_DISAGG_70B_PASS on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.dist_4gpu :as d4)
-(import exp.ml.llama3_70b_tp4 :as l3)
-(import exp.ml.pd_disagg_70b :as pd)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.dist_4gpu :as d4)
+(import ml.llama3_70b_tp4 :as l3)
+(import ml.pd_disagg_70b :as pd)
 
 ;; Unwraps (ok . v) or raises with context label.
 (def- must ((what str) (r (pair sym any))) -> any !try

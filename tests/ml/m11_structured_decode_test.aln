@@ -13,14 +13,14 @@
 ;;;      adversarial temp=1.2, top_p=0.95; asserts 100% strict JSON + DFA validity and 0 leaks.
 ;;; Prints M11_STRUCTURED_DECODE_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sjson :as j)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.llama3_scheduler :as sv)
-(import exp.ml.structured_decode :as sd)
+(import str :as s)
+(import sjson :as j)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_scheduler :as sv)
+(import ml.structured_decode :as sd)
 
 ;; Unwraps an (ok . v) result or raises a labelled failure.
 (def must (name res)

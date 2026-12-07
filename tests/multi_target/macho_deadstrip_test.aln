@@ -3,7 +3,7 @@
 ;;; Verifies Mach-O header flags, N_ALT_ENTRY discipline, zero cross-atom unrelocated branches,
 ;;; valid relocation tables, and (on live macOS) actual clang -Wl,-dead_strip linking.
 
-(import exp.str :as s)
+(import str :as s)
 
 ;; Read a little-endian unsigned 16-bit integer from byte string bs at offset off.
 (def- md-u16 ((bs str) (off i64)) -> i64

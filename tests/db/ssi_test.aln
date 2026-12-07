@@ -4,9 +4,9 @@
 ;;; 50-seed brute-force serializability verification, and bounded-memory SIREAD GC.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.ssi :as ssi)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.ssi :as ssi)
 
 ;; Print one line to stdout.
 (def- say ((s str)) -> bool !io

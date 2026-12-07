@@ -15,12 +15,12 @@
 ;;;       Loads real 80L Llama-3.3-70B-Instruct once per topology and benchmarks training throughput
 ;;;       (wall ms/step, GPU ms/step, global tok/s, peak slot GiB/GPU, total VRAM GiB/GPU) across seqs.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_qlora :as ql)
-(import exp.ml.llama3_70b_qlora :as ql70)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_qlora :as ql)
+(import ml.llama3_70b_qlora :as ql70)
 
 ;; Raises a labelled error when a result pair is not (ok . val).
 (def- must ((label str) (r (pair sym any))) -> any

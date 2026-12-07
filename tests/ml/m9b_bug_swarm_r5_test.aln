@@ -14,16 +14,16 @@
 ;;;         and alndata-write-shard refuses columns its own reader would reject
 ;;;   R5-7: rowwise-adagrad-step still updates an empty (0, D) embedding table (fused ops need V > 0)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.recsys :as rec)
-(import exp.ml.data :as mdata)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.recsys :as rec)
+(import ml.data :as mdata)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers

@@ -30,13 +30,13 @@
 ;;; Times are end-to-end wall times, including host gathering and RPCs. The
 ;;; benchmark never builds the daemon.
 
-(import exp.bench :as bench)
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_streams :as cs)
-(import exp.ml.hybrid_tbe :as ht)
-(import exp.ml.hybrid_tbe_rt :as hrt)
+(import bench :as bench)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_streams :as cs)
+(import ml.hybrid_tbe :as ht)
+(import ml.hybrid_tbe_rt :as hrt)
 
 ;; Asserts res is (ok . val) and returns val, raising an error otherwise.
 (def assert-ok (name res)

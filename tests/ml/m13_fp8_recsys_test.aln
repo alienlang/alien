@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; OCP E4M3FN codec, four-architecture spill checks, and FP8 RecSys execution.
 ;;; Set ALIEN_ML_FP8_GPU=1 inside your exclusive GPU allocation for live CUDA and graph replay.
-;;; Also set ALIEN_ML_FP8_NATIVE=1 to exercise experimental tensor cores on sm_89+.
-(import exp.ml.runtime :as rt)
-(import exp.ml.fp8 :as fp)
-(import exp.ml.plan_opt_rt :as po)
-(import exp.ml.num :as num)
-(import exp.sh :as sh)
-(import exp.str :as s)
+;;; Also set ALIEN_ML_FP8_NATIVE=1 to exercise opt-in tensor cores on sm_89+.
+(import ml.runtime :as rt)
+(import ml.fp8 :as fp)
+(import ml.plan_opt_rt :as po)
+(import ml.num :as num)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the gate with its specific assertion label.
 (def- check ((ok bool) (label str)) -> bool
@@ -386,7 +386,7 @@
     (cond
       ((or (null cap) (fx< cap 89)) (print (cat "[SKIP] native FP8 CUDA: sm_89+ required, found " arch)))
       ((not (equal (sh/getenv-or "ALIEN_ML_FP8_NATIVE" "0") "1"))
-       (print "[SKIP] native FP8 CUDA: set ALIEN_ML_FP8_NATIVE=1 to certify experimental tensor cores"))
+       (print "[SKIP] native FP8 CUDA: set ALIEN_ML_FP8_NATIVE=1 to certify opt-in tensor cores"))
       (t (native-suite (launcher dir bin 'mma) 'mma 'disabled)
        (native-suite (launcher dir bin 'lt) 'lt (native-lt-policy))))
     t))

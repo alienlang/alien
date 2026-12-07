@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; Imports generic state dictionaries and measures parity on the live CPU serving plan.
-(import exp.ml.pt_import :as pt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.serve_quant :as sq)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.num :as num)
-(import exp.sjson :as json)
-(import exp.sh :as sh)
-(import exp.str :as sx)
+(import ml.pt_import :as pt)
+(import ml.runtime :as rt)
+(import ml.serve_quant :as sq)
+(import ml.recsys_serve :as rs)
+(import ml.num :as num)
+(import sjson :as json)
+(import sh :as sh)
+(import str :as sx)
 
 ;; Describes the data contract for reference logits and shape-independent architecture hints.
 (def- usage () -> str

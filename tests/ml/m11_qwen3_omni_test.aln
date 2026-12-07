@@ -15,16 +15,16 @@
 ;;;      vs PyTorch BF16, real-model graph == eager, and the 5 live omni-modal answers.
 ;;; Prints M11_QWEN3_OMNI_ALL_TESTS_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.qwen3_omni_enc :as oe)
-(import exp.ml.qwen3_omni_serve :as om)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
+(import ml.qwen3_omni_enc :as oe)
+(import ml.qwen3_omni_serve :as om)
 
 ;; ---------------------------------------------------------------------------
 ;; Helpers

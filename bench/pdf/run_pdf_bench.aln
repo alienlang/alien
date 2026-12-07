@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/pdf/run_pdf_bench.aln -- Head-to-head benchmark of exp.pdf against Python fpdf2 (writing) and pypdf (reading):
+;;; bench/pdf/run_pdf_bench.aln -- Head-to-head benchmark of pdf against Python fpdf2 (writing) and pypdf (reading):
 ;;; a deterministic 200-page report (headings with bookmarks, wrapped paragraphs, bordered zebra tables, bar and line
 ;;; charts, FlateDecode) is written by bench/pdf/pdf_report.aln (Alien -O2) and bench/pdf/pdf_report.py (fpdf2), and the
 ;;; text of both reports is extracted by each reader. Arms run one process at a time, interleaved with a rotating start,
@@ -9,8 +9,8 @@
 ;;;   The Alien arms run with a 4 MiB GC nursery by default (--gc-size; the runtime default is 32 MiB, which a run
 ;;;   allocating hundreds of MB touches completely, so peak RSS then sits near 35 MiB).
 ;;;   Python comes from ALIEN_PYTHON_BIN (else python3 on PATH) and needs fpdf2 and pypdf importable (PYTHONPATH).
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; One timed sample: wall ms, CPU ms (user + system), peak RSS KiB, exit status and the program's stdout.
 (struct Sample (wall f64) (cpu f64) (rss i64) (rc i64) (out str))
@@ -133,7 +133,7 @@
          (up0 (first-line "/proc/loadavg")) (res (rounds arms cpu 0 reps (map))) (up1 (first-line "/proc/loadavg"))
          (m (lambda ((k str)) -> (vec f64) (medians (get-or res k nil)))))
     (if (not (fx= (at build 0) 0)) (progn (print (cat "build failed: " (at build 2))) 1)
-      (let ((lines (list (cat "exp.pdf vs fpdf2/pypdf, " pages " pages, " (str reps) " interleaved rounds, cpu " (if (fx>= cpu 0) (str cpu) "unpinned") ", Alien --gc-size " gc ", " (cpu-model))
+      (let ((lines (list (cat "pdf vs fpdf2/pypdf, " pages " pages, " (str reps) " interleaved rounds, cpu " (if (fx>= cpu 0) (str cpu) "unpinned") ", Alien --gc-size " gc ", " (cpu-model))
                          (cat "loadavg before: " up0 "  after: " up1)
                          "| task | Alien wall / CPU ms / RSS MiB | Python wall / CPU ms / RSS MiB | Python | Alien advantage |"
                          "|---|---|---|---|---|"

@@ -4,9 +4,9 @@
 ;;; column projection pushdown, and batched parallel io_uring byte-range reads!
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.aql :as aql)
-(import exp.dw.parquet_scan :as pqs)
+(import dw.schema :as s)
+(import dw.aql :as aql)
+(import dw.parquet_scan :as pqs)
 
 (def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)
   (cond ((null xs) (list x)) ((f64< x (car xs)) (cons x xs)) (t (cons (car xs) (ins-f64 x (cdr xs))))))

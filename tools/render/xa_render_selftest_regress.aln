@@ -215,15 +215,15 @@
                    ";; First module doc.\n"
                    "(module mod_a\n"
                    "  (import result)\n"
-                   "  (import exp.str :as s)\n"
-                   "  (import exp.path :only (join))\n"
+                   "  (import str :as s)\n"
+                   "  (import path :only (join))\n"
                    "  ;; Child doc after imports.\n"
                    "  (def fa ((x str)) -> str (join (s/trim x) \"a\")))\n"
                    ";; Second module doc.\n"
                    "(module mod_b\n"
-                   "  (import exp.str :as s)\n"
+                   "  (import str :as s)\n"
                    "  (module inner_b\n"
-                   "    (import exp.json :as j)\n"
+                   "    (import json :as j)\n"
                    "    (def fb ((x str)) -> str (j/encode (s/trim x)))))\n"))
          (src-rs-let (cat
                        "(def fa ((g (fn (i64) i64))) -> (fn (i64) i64)\n"
@@ -274,14 +274,14 @@
                                                   "/// Top-level addition macro.\n// macro\npub fn add_mac(a: Val, b: Val) -> Val"
                                                   "    /// Captures thunk error.\n    // macro\n    pub fn try_it(thunk: Val) -> Val"
                                                   "    // macro\n    pub fn when_mac(c: Val, body: Val) -> Val")))
-                                         (imp-s-pos (string-find ts-out "import * as s from \"./exp/str\";" 0))
+                                         (imp-s-pos (string-find ts-out "import * as s from \"./str\";" 0))
                                          (imp-s-dup (if (fx< imp-s-pos 0) -1
-                                                      (string-find ts-out "import * as s from \"./exp/str\";" (fx+ imp-s-pos 1))))
+                                                      (string-find ts-out "import * as s from \"./str\";" (fx+ imp-s-pos 1))))
                                          (ns-a-pos (string-find ts-out "/** First module doc. */\nexport namespace mod_a" 0))
-                                         (imp-j-pos (string-find ts-out "import * as j from \"./exp/json\";" 0))
+                                         (imp-j-pos (string-find ts-out "import * as j from \"./json\";" 0))
                                          (ns-b-pos (string-find ts-out "/** Second module doc. */\nexport namespace mod_b" 0))
                                          (n24-chk
-                                           (and (fx>= imp-s-pos 0) (fx< imp-s-dup 0) (fx>= ns-a-pos 0) (fx< imp-s-pos ns-a-pos) (fx>= imp-j-pos 0) (fx>= ns-b-pos 0) (fx< imp-j-pos ns-b-pos) (xar-st-m-chk ts-out (:has "import * as result from \"./result\";" "import { join } from \"./exp/path\";" "  /** Child doc after imports. */\n  export function fa(") (:no "  import "))))
+                                           (and (fx>= imp-s-pos 0) (fx< imp-s-dup 0) (fx>= ns-a-pos 0) (fx< imp-s-pos ns-a-pos) (fx>= imp-j-pos 0) (fx>= ns-b-pos 0) (fx< imp-j-pos ns-b-pos) (xar-st-m-chk ts-out (:has "import * as result from \"./result\";" "import { join } from \"./path\";" "  /** Child doc after imports. */\n  export function fa(") (:no "  import "))))
                                          (n25-chk
                                            (xar-st-m-chk let-rs (:has "let h = g;" "let k = h;" "let h = (|x: i64| -> i64 {" "let ys: Vec<Box<dyn Fn(i64) -> i64>> = xs;" "let q: (Box<dyn Fn(i64) -> i64>, i64) = p;") (:no "let h: impl Fn" "let k: impl Fn")))
                                          (ok (and py-ok js-ok mts-ok ts-ok mrs-ok lrs-ok n23-chk n24-chk n25-chk)))
@@ -851,9 +851,9 @@
 ;; Verify extra review regressions: TS overlapping `:only` & inline-vs-external alias collision,
 ;; Go `ret-typed` 2-arg `if` + return-position generic ADT, and Python top-level annotated `let`.
 (def xar-st-neon-adv-extra (td) (!io !fs !exec !try)
-  (let* ((s-ts-only (cat "(module m1 (import exp.path :only (join dir)) (def f () (join (dir \"a\") \"b\")))\n"
-                         "(module m2 (import exp.path :only (join base)) (def g () (join (base \"a\") \"c\")))\n"
-                         "(import exp.path :only (join))\n"
+  (let* ((s-ts-only (cat "(module m1 (import path :only (join dir)) (def f () (join (dir \"a\") \"b\")))\n"
+                         "(module m2 (import path :only (join base)) (def g () (join (base \"a\") \"c\")))\n"
+                         "(import path :only (join))\n"
                          "(def main () (join \"x\" \"y\"))\n"))
          (s-ts-inex (cat "(module a.b (export f) (def f () 1))\n"
                          "(import a.b :as s)\n"
@@ -887,7 +887,7 @@
               (xar-safe-unlink f-t2)
               (xar-safe-unlink f-go)
               (let* ((okp (xar-st-run-py td "py top annotated let" p-py "print(x)" "7"))
-                     (txt-ok (and (xar-st-m-chk t1-ts (:has "import { join, dir } from \"./exp/path\";" "import { base } from \"./exp/path\";") (:no "import { join } from")) (xar-has-all t2-ts "import s = a.b;" "import * as s_2 from \"./ext/foo\";" "s_2.h()" "s.f()") (xar-st-m-chk g-go (:has "panic(\"non-exhaustive\")" "return GBoxVariant[int64]{V: n}" "return GEmpty[int64]{}") (:no "return nil")) (xar-str-contains-p p-py "from __future__ import annotations")))
+                     (txt-ok (and (xar-st-m-chk t1-ts (:has "import { join, dir } from \"./path\";" "import { base } from \"./path\";") (:no "import { join } from")) (xar-has-all t2-ts "import s = a.b;" "import * as s_2 from \"./ext/foo\";" "s_2.h()" "s.f()") (xar-st-m-chk g-go (:has "panic(\"non-exhaustive\")" "return GBoxVariant[int64]{V: n}" "return GEmpty[int64]{}") (:no "return nil")) (xar-str-contains-p p-py "from __future__ import annotations")))
                      (all-ok (and okt1 okt2 okg okp txt-ok)))
                 (values all-ok
                   (if all-ok ""
@@ -896,7 +896,7 @@
 
 ;; Verify flat statement-level and expression-position rendering for `os-let`, `os-try`, `let-result`, and `let-some`.
 (def- xar-st-monadic-macros (td) (!io !fs !exec !try)
-  (let* ((s-motd (cat "(import exp.os :as os)\n"
+  (let* ((s-motd (cat "(import os :as os)\n"
                       "(import macros :as mac)\n"
                       "(import result :as r)\n"
                       "(def read-motd ((ctx os/AppCtx)) -> os/OsProg\n"

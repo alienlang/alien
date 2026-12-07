@@ -1,11 +1,11 @@
 ;;; W4b, 2,000 updates over 2,000 prefilled accounts. Median of five interleaved rounds.
 ;;; LEVELDB_PREFIX=<LevelDB 1.23 prefix> build/alien -O2 --strict-types --lib-dir lib --file bench/db/bench_wal_w11.aln --run main
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.wal :as wal)
-(import exp.db.wal_fast :as fast)
-(import exp.db.storage :as stor)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.wal :as wal)
+(import db.wal_fast :as fast)
+(import db.storage :as stor)
 
 ;; Create a unique temporary directory under /tmp via mktemp -d.
 (def- mk-tmp-dir ((tag str)) -> str (!exec)

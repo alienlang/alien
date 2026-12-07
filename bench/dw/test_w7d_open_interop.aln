@@ -1,8 +1,8 @@
 ;;; bench/dw/test_w7d_open_interop.aln -- Wave 7D Cross-Engine Parquet/Arrow/Iceberg Interop Driver (Pure AQL!)
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.aql :as aql)
-(import exp.dw.aql_session :as ss)
+(import dw.schema :as s)
+(import dw.aql :as aql)
+(import dw.aql_session :as ss)
 
 (def- must ((sess ss/DwAqlSession) (form str)) -> (pair ss/DwAqlSession aql/DwAqlResult) (!io !fs !fs-ro !actors !try)
   (match (ss/dw-aql-session-exec sess form)

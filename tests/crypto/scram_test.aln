@@ -1,8 +1,8 @@
 ;;; tests/crypto/scram_test.aln -- RFC 5802 / RFC 7677 SCRAM-SHA-256 test suite (--strict-types --caps none)
 
 (import result :as res)
-(import exp.crypto :as crypto)
-(import exp.crypto_scram :as scram)
+(import crypto :as crypto)
+(import crypto_scram :as scram)
 
 (def- check ((label str) (cond bool)) -> bool
   (if cond t (error (cat "FAIL scram_test: " label))))

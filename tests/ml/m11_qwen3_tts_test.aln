@@ -9,12 +9,12 @@
 ;;;              talker / code-predictor / codec-decoder parity vs PyTorch 2.17 (--python <torch python>),
 ;;;              graph == eager on the real model, and live synthesis of 3 speakers to --out-dir.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.qwen3_tts_serve :as q)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_graph :as cg)
+(import ml.qwen3_tts_serve :as q)
 
 ;; Asserts cond-ok, printing PASS or raising on failure.
 (def check! ((name str) (cond-ok bool)) -> bool !io

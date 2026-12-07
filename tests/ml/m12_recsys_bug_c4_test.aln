@@ -6,20 +6,20 @@
 ;;; empty RecordBatches, and loadgen_recsys CLI / seed hardening).
 ;;; ALIEN_M12_RT_BIN overrides the alien-ml-rt daemon (e.g. ASan+UBSan or TSan build).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.dyn_emb :as de)
-(import exp.ml.dyn_emb_rt :as dert)
-(import exp.ml.parquet :as pq)
-(import exp.ml.parquet_rt :as pqrt)
-(import exp.ml.trainer_core :as tc)
-(import exp.ml.trainer :as tr)
-(import exp.ml.serve_pool :as sp)
+(import sh :as sh)
+(import str :as s)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.dyn_emb :as de)
+(import ml.dyn_emb_rt :as dert)
+(import ml.parquet :as pq)
+(import ml.parquet_rt :as pqrt)
+(import ml.trainer_core :as tc)
+(import ml.trainer :as tr)
+(import ml.serve_pool :as sp)
 
 ;; Fails with both values when expected and actual differ.
 (def- same ((where str) (expected any) (actual any)) -> bool

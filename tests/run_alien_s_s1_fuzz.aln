@@ -5,8 +5,8 @@
 ;;; x86-64 and AArch64, builds tests/alien_s_s1_fuzz_ref.c with gcc -O2 and clang -fsanitize=address,undefined,
 ;;; and requires byte-identical stdout plus exit code (0, or 99 for a trap) on every deterministic case line.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty ((name str) (fallback str)) -> str !exec

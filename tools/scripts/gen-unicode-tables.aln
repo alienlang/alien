@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/gen-unicode-tables.aln -- Generates the exp.unicode data modules and trimmed conformance files
+;;; tools/scripts/gen-unicode-tables.aln -- Generates the unicode data modules and trimmed conformance files
 ;;;
 ;;; Usage:
 ;;;   tools/scripts/gen-unicode-tables.aln --ucd <dir> [--root <repo>] [--check]
@@ -14,14 +14,14 @@
 ;;;   done
 ;;; Every input must match the SHA-256 pinned in ucd-inputs below, so the output is reproducible byte for byte.
 ;;;
-;;; Writes lib/exp/unicode_data_{norm,case,seg,prop}.aln (compact base-91 string tables, see exp.unicode) and the
+;;; Writes lib/unicode_data_{norm,case,seg,prop}.aln (compact base-91 string tables, see unicode) and the
 ;;; comment-free conformance files tests/data/unicode/*.txt. --check regenerates in memory and exits 1 when any
 ;;; output differs from the file on disk. The UCD is (c) Unicode, Inc., used under the Unicode License v3, whose
 ;;; verbatim text is tests/data/unicode/LICENSE (pinned below and checked on every run, from
 ;;; https://www.unicode.org/license.txt); the raw UCD files are not committed.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; ---------------------------------------------------------------------------
 ;; Pinned inputs
@@ -636,7 +636,7 @@
                            (list (parse-cps (field row 1)) (parse-cps (field row 3)) (parse-cps (field row 2))))
                       acc)))))
 
-;; The conditional SpecialCasing.txt entries exp.unicode implements in code: Final_Sigma and the tr/az rules.
+;; The conditional SpecialCasing.txt entries unicode implements in code: Final_Sigma and the tr/az rules.
 (def- expected-conditional () -> (list str)
   (list "03A3|03C2|03A3|03A3|Final_Sigma" "0130|0069|0130|0130|tr" "0130|0069|0130|0130|az"
         "0307||0307|0307|tr After_I" "0307||0307|0307|az After_I" "0049|0131|0049|0049|tr Not_Before_Dot"
@@ -749,7 +749,7 @@
                    (if spec (push-full sp (full-of cp-props cp)) sp))))))
 
 ;; Reads the case inputs, checking the conditional SpecialCasing.txt and Turkic CaseFolding.txt rules that
-;; exp.unicode hard-codes.
+;; unicode hard-codes.
 (def- parse-case ((ud Ud) (m (map str str))) -> Cprops
   (let* ((sc (data-rows (get m "SpecialCasing.txt")))
          (cf (data-rows (get m "CaseFolding.txt")))
@@ -1088,7 +1088,7 @@
                                 (cat "    " (read-expr (cat "(" nm "-tbl)") "k" w) ")")
                                 "")))))
 
-;; Source of lib/exp/unicode_data_norm.aln.
+;; Source of lib/unicode_data_norm.aln.
 (def- emit-norm ((ud Ud) (np Nprops)) -> str
   (let* ((comps (comp-pairs (ud-dec ud) (nprops-fce np)))
          (nc (nclass-loop np 0 (i64-vec-make (ncp) 0) (map) nil 0))
@@ -1100,9 +1100,9 @@
     (render-module
       (concat-lines
         (list
-          (header "lib/exp/unicode_data_norm.aln"
-                  "Internal to exp.unicode: UAX #15 normalization classes, decompositions and primary composites.")
-          (list "(module exp.unicode_data_norm"
+          (header "lib/unicode_data_norm.aln"
+                  "Internal to unicode: UAX #15 normalization classes, decompositions and primary composites.")
+          (list "(module unicode_data_norm"
                 "  (export norm-class norm-info norm-qbits norm-qbits-idx norm-qbits-leaf nfc-clean-w2 nfc-clean-w3 nfc-clean-w4 nfc-clean-t2"
                 "          nfc-clean-i3 nfc-clean-l3 nfd-clean-w2 nfd-clean-w3 nfd-clean-w4 nfd-clean-t2 nfd-clean-i3 nfd-clean-l3"
                 "          starter-w2 starter-w3 starter-w4 starter-t2 starter-i3 starter-l3 nfd-fast nfd-utf8 nfd-lv nfd-t"
@@ -1166,7 +1166,7 @@
         "  (def comp-composite ((o i64) (i i64)) -> i64"
         "    (d3 (aux-data) (fx+ (fx+ (pairs-at o) (fx* 6 i)) 3)))"))
 
-;; Source of lib/exp/unicode_data_case.aln.
+;; Source of lib/unicode_data_case.aln.
 ;; Two-byte mapping table of full lowercasing (sel 0), uppercasing (1) or folding (3): at 2 * ((c6 << 5) | b5) the
 ;; UTF-8 of the single two-byte code point that the two-byte code point (b5 << 6) | c6 maps to, else "##" (no
 ;; mapping of that shape; U+03A3 when lowercasing, whose mapping depends on context).
@@ -1186,9 +1186,9 @@
     (render-module
       (concat-lines
         (list
-          (header "lib/exp/unicode_data_case.aln"
-                  "Internal to exp.unicode: simple and full case mappings, case folding and casing flags.")
-          (list "(module exp.unicode_data_case"
+          (header "lib/unicode_data_case.aln"
+                  "Internal to unicode: simple and full case mappings, case folding and casing flags.")
+          (list "(module unicode_data_case"
                 "  (export case-rec case-flags case-lower-delta case-upper-delta case-title-delta case-fold-delta"
                 "          case-special special-len special-cp case-qbits case-qbits-idx case-qbits-leaf fold-same-w2"
                 "          fold-same-w3 fold-same-w4 fold-same-t2 fold-same-i3 fold-same-l3 lower-same-w2 lower-same-w3"
@@ -1268,16 +1268,16 @@
         "  (def special-cp ((o i64) (kind i64) (i i64)) -> i64"
         "    (d3 (special-data) (fx+ (fx+ o 4) (fx* 3 (fx+ (before o kind 0) i)))))"))
 
-;; Source of lib/exp/unicode_data_seg.aln.
+;; Source of lib/unicode_data_seg.aln.
 (def- emit-seg ((sp Sprops)) -> str
   (let* ((sc (sclass-loop sp 0 (i64-vec-make (ncp) 0) (map) nil 0))
          (keys (classes-keys sc)))
     (render-module
       (concat-lines
         (list
-          (header "lib/exp/unicode_data_seg.aln"
-                  "Internal to exp.unicode: UAX #29 Grapheme_Cluster_Break, Word_Break and Sentence_Break classes.")
-          (list "(module exp.unicode_data_seg"
+          (header "lib/unicode_data_seg.aln"
+                  "Internal to unicode: UAX #29 Grapheme_Cluster_Break, Word_Break and Sentence_Break classes.")
+          (list "(module unicode_data_seg"
                 "  (export seg-class seg-gcb seg-wb seg-sb seg-x seg-qbits seg-qbits-idx seg-qbits-leaf g-plain-w2 g-plain-w3 g-plain-w4"
                 "          g-plain-t2 g-plain-i3 g-plain-l3 seg-ascii)"
                 "")
@@ -1302,16 +1302,16 @@
           (table-defs "seg-x" "Extended_Pictographic (bit 0) + 2 * Indic_Conjunct_Break (None Consonant Extend Linker)."
                       (key-field keys 8192 8 nil) 1))))))
 
-;; Source of lib/exp/unicode_data_prop.aln.
+;; Source of lib/unicode_data_prop.aln.
 (def- emit-prop ((pp Pprops)) -> str
   (let* ((mc (misc-classes (pprops-misc pp) (pprops-eaw pp) 0 (i64-vec-make (ncp) 0) (map) nil 0))
          (keys (classes-keys mc)))
     (render-module
       (concat-lines
         (list
-          (header "lib/exp/unicode_data_prop.aln"
-                  "Internal to exp.unicode: General_Category, Script, East_Asian_Width, widths and flag properties.")
-          (list "(module exp.unicode_data_prop"
+          (header "lib/unicode_data_prop.aln"
+                  "Internal to unicode: General_Category, Script, East_Asian_Width, widths and flag properties.")
+          (list "(module unicode_data_prop"
                 "  (export gc-of gc-abbrev gc-long-name script-of script-code script-long-name misc-of misc-eaw"
                 "          misc-width misc-flags eaw-abbrev)"
                 "")
@@ -1369,10 +1369,10 @@
   (let* ((ud (parse-ud (get m "UnicodeData.txt")))
          (np (parse-nprops ud (get m "DerivedNormalizationProps.txt")))
          (sp (parse-seg m)))
-    (list (cons "lib/exp/unicode_data_norm.aln" (emit-norm ud np))
-          (cons "lib/exp/unicode_data_case.aln" (emit-case (parse-case ud m)))
-          (cons "lib/exp/unicode_data_seg.aln" (emit-seg sp))
-          (cons "lib/exp/unicode_data_prop.aln" (emit-prop (parse-props ud sp m)))
+    (list (cons "lib/unicode_data_norm.aln" (emit-norm ud np))
+          (cons "lib/unicode_data_case.aln" (emit-case (parse-case ud m)))
+          (cons "lib/unicode_data_seg.aln" (emit-seg sp))
+          (cons "lib/unicode_data_prop.aln" (emit-prop (parse-props ud sp m)))
           (cons "tests/data/unicode/NormalizationTest.txt" (trimmed m "NormalizationTest.txt" "NormalizationTest"))
           (cons "tests/data/unicode/GraphemeBreakTest.txt"
                 (trimmed m "auxiliary/GraphemeBreakTest.txt" "GraphemeBreakTest"))

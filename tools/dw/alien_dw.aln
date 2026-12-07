@@ -6,9 +6,9 @@
 ;;;   alien-dw --call main             (interactive AlienQL REPL: .tables, .quit, AQL forms)
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.aql :as aql)
-(import exp.dw.aql_session :as ss)
+(import dw.schema :as s)
+(import dw.aql :as aql)
+(import dw.aql_session :as ss)
 
 ;; Split multiple top-level parenthesized AQL forms from a script string.
 (def- split-aql-forms ((src str) (i i64) (n i64) (depth i64) (start i64) (in-str bool) (acc (list str))) -> (list str)

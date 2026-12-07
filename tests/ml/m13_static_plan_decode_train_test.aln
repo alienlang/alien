@@ -3,19 +3,19 @@
 ;;; Repeat with ALIEN_ML_THREADS=8. ALIEN_M13_RT_BIN selects a prebuilt daemon;
 ;;; ALIEN_M13_NO_PERF=1 suppresses timings for sanitizers.
 
-(import exp.sh :as sh)
-(import exp.ml.autograd :as ag)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.hf_llama :as llama)
-(import exp.ml.infer_engine :as eng)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.plan_opt_rt :as pr)
-(import exp.ml.runtime :as rt)
-(import exp.ml.static_plan :as sp)
-(import exp.ml.tensor :as ten)
+(import sh :as sh)
+(import ml.autograd :as ag)
+(import ml.bin_codec :as bc)
+(import ml.exec_rt :as xrt)
+(import ml.hf_llama :as llama)
+(import ml.infer_engine :as eng)
+(import ml.infer_model :as mdl)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.plan_opt_rt :as pr)
+(import ml.runtime :as rt)
+(import ml.static_plan :as sp)
+(import ml.tensor :as ten)
 
 ;; Unwraps a daemon/application result and preserves the failing stage in the diagnostic.
 (def- ok! ((label str) (r (pair sym any))) -> any

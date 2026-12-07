@@ -3,8 +3,8 @@
 ;;; Run from the checkout root: build/alien-run --lib-dir lib tests/acr/build.aln
 ;;; Optional argument: the compiler executable (default: build/alien-compiler).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Run one checked subprocess and preserve its evidence without crediting failures.
 (def acr-expect (argv code output) (!io !exec)

@@ -5,23 +5,23 @@
 ;;;   ALIEN_ML_RT_BIN : override alien_ml_rt binary (e.g. ASan+UBSan build)
 ;;;   PTXAS_BIN       : override ptxas binary for real NVIDIA sm_80/sm_90 0-spill check
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.recsys :as rec)
-(import exp.ml.flash_hstu :as fh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as ex)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.ptx_emit :as pe)
-(import exp.ml.ptx_interp :as pi)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.recsys :as rec)
+(import ml.flash_hstu :as fh)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as ex)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and numeric helpers
@@ -135,15 +135,15 @@
     (fetch-list-loop! sess outs nil)))
 
 ;; ---------------------------------------------------------------------------
-;; 1. Purity gate (--caps none) on lib/exp/ml/flash_hstu.aln
+;; 1. Purity gate (--caps none) on lib/ml/flash_hstu.aln
 ;; ---------------------------------------------------------------------------
 
-;; Compiles and runs a probe importing exp.ml.flash_hstu under --caps none.
+;; Compiles and runs a probe importing ml.flash_hstu under --caps none.
 (def test-caps-none-purity! (tmpdir) (!io !fs !exec)
   (let* ((src-path (sh/path-join tmpdir "probe_flash_hstu_caps.aln"))
          (bin-path (sh/path-join tmpdir "probe_flash_hstu_caps"))
-         (code (cat "(import exp.ml.flash_hstu :as fh)\n"
-                    "(import exp.ml.tensor :as ten)\n"
+         (code (cat "(import ml.flash_hstu :as fh)\n"
+                    "(import ml.tensor :as ten)\n"
                     "(def xa-cli-main ()\n"
                     "  (let* ((q (ten/tensor-from-f32-list '(2 1 4) '(0.1 0.2 0.3 0.4 -0.1 0.2 -0.3 0.4)))\n"
                     "         (offs (ten/tensor-from-i64-list '(2) '(0 2)))\n"
@@ -156,7 +156,7 @@
          (_ok1 (assert-eq "caps-none build rc" 0 (at r-bld 0)))
          (r-run (sh/exec-cmd (list bin-path) ""))
          (_ok2 (assert-eq "caps-none run rc" 0 (at r-run 0))))
-    (print "  [OK] M10-1: lib/exp/ml/flash_hstu.aln verified 100% pure under --caps none")
+    (print "  [OK] M10-1: lib/ml/flash_hstu.aln verified 100% pure under --caps none")
     t))
 
 ;; ---------------------------------------------------------------------------

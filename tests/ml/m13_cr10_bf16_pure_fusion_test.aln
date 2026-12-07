@@ -15,17 +15,17 @@
 ;;;   * all 6 full-model cells (DLRM, MTML packed+unpacked, Session x infer+train) via ml-plan-compile! with
 ;;;     ALIEN_ML_PLAN_CGRAPH=1 within 3e-2 (infer/loss) and 1e-1 (grads) of FP32 golden, zero leaked handles.
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.recsys :as rec)
-(import exp.ml.exec_rt :as xr)
-(import exp.ml.bf16_lower :as bl)
-(import exp.ml.cuda_fuse_lower :as fz)
-(import exp.ml.ptx_emit :as pe)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.recsys :as rec)
+(import ml.exec_rt :as xr)
+(import ml.bf16_lower :as bl)
+(import ml.cuda_fuse_lower :as fz)
+(import ml.ptx_emit :as pe)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the test suite with a descriptive label.
 (def- check ((label str) (pass bool)) -> bool

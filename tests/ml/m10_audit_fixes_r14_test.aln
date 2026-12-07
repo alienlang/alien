@@ -13,24 +13,24 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_audit_fixes_r14_test.aln --call main --bin /tmp/r14 && /tmp/r14
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.mixed_precision :as mprec)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.data :as mdata)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.trainer_core :as tc)
-(import exp.ml.trainer :as tr)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.mixed_precision :as mprec)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.recsys_serve :as rs)
+(import ml.data :as mdata)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.trainer_core :as tc)
+(import ml.trainer :as tr)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion & numeric helpers
@@ -118,7 +118,7 @@
   (bytes-concat
     (list
       "(import acr_http :as http)\n"
-      "(import exp.str :as strx)\n"
+      "(import str :as strx)\n"
       "(def- spawn-fanout ((port i64) (bodies (list str)) (idx i64) (parent pid)) -> i64 (!io !actors)\n"
       "  (if (null bodies)\n"
       "    idx\n"
@@ -1595,7 +1595,7 @@
 ;; Gate R14-7: Ranking metrics tie-invariance, NDCG exp2 overflow & InfoNCE -inf guards
 ;; ---------------------------------------------------------------------------
 
-;; Verifies MEDIUM #9 in lib/exp/ml/recsys_models.aln.
+;; Verifies MEDIUM #9 in lib/ml/recsys_models.aln.
 (def- test-r14-7-metrics-and-infonce! () -> bool (!io !try)
   ;; 1. Constant scores across all 4 input permutations -> identical, never 1.0!
   (let ((s-const '(0.5 0.5 0.5 0.5))

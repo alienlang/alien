@@ -2,7 +2,7 @@
 ;;; bench/h2_ws/fixtures.aln -- Deterministic inputs for the HTTP/2 frame and WebSocket workloads
 ;;; Usage: ./bench/h2_ws/fixtures.aln DIR   (writes DIR/h2frames.bin and DIR/ws.bin; the HPACK workload needs no file)
 ;;;
-;;; h2frames.bin is a client-to-server stream of exactly 100,000 frames written directly (independent of exp.http2):
+;;; h2frames.bin is a client-to-server stream of exactly 100,000 frames written directly (independent of http2):
 ;;; 60% DATA on 100 odd streams (16..527 payload octets, 10% padded), 15% HEADERS (opaque 20..83-octet blocks, 30%
 ;;; with priority fields, 10% padded), 10% WINDOW_UPDATE, 7% PING, 4% PRIORITY, 2% SETTINGS, 1% RST_STREAM and 1% of
 ;;; an unknown frame type. ws.bin is 64 MiB of xorshift bytes.

@@ -1,10 +1,10 @@
 ;;; tests/db/w12_lite_import_gate_test.aln -- Wave 12-0 Zero-Bloat Import-Graph Gate & Lite Profiles E2E Test
-;;; 1. Parses ALL (import ...) forms across lib/exp/db/*.aln, computes transitive closure, and
+;;; 1. Parses ALL (import ...) forms across lib/db/*.aln, computes transitive closure, and
 ;;;    FAILS CLOSED via a strict allowlist if any core/lite module transitively imports any non-core
-;;;    or external module (e.g. exp.dw.*, acr_raft, exp.db.{vector*,fts*,jsonb*,graph*,aql_multi,...}).
+;;;    or external module (e.g. dw.*, acr_raft, db.{vector*,fts*,jsonb*,graph*,aql_multi,...}).
 ;;; 2. Runs in-memory unit regressions verifying 2-hop transitive and external-module leak rejection.
-;;; 3. Compiles and tests lib/exp/db/embed_lite_wasm.aln end-to-end on Node.js and Bun (when present).
-;;; 4. Compiles and tests lib/exp/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux
+;;; 3. Compiles and tests lib/db/embed_lite_wasm.aln end-to-end on Node.js and Bun (when present).
+;;; 4. Compiles and tests lib/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux
 ;;;    (ELF64 header check + QEMU execution when aarch64-linux-gnu-gcc and qemu-aarch64 are present).
 ;;; Run with: ALIEN_MACRO_CACHE=... build/alien --strict-types -O2 --lib-dir lib \
 ;;;             --file tests/db/w12_lite_import_gate_test.aln --run main
@@ -105,13 +105,13 @@
        (split-lines-loop s (fx+ i 1) (fx+ i 1) n next-acc)))
     (t (split-lines-loop s start (fx+ i 1) n acc))))
 
-;; Convert a path like "lib/exp/db/aql.aln" into its full module name "exp.db.aql".
+;; Convert a path like "lib/db/aql.aln" into its full module name "db.aql".
 (def- path->mod-name ((path str)) -> str
-  (let* ((p1 (if (starts-with-p path "lib/exp/db/") (sub path 11 (len path)) path))
+  (let* ((p1 (if (starts-with-p path "lib/db/") (sub path 11 (len path)) path))
          (p2 (if (ends-with-p p1 ".aln") (sub p1 0 (fx- (len p1) 4)) p1)))
-    (cat "exp.db." p2)))
+    (cat "db." p2)))
 
-;; Build adjacency map (full mod-name -> ALL direct (import ...) targets) across all lib/exp/db/*.aln files.
+;; Build adjacency map (full mod-name -> ALL direct (import ...) targets) across all lib/db/*.aln files.
 (def- build-graph-loop ((paths (list str)) (g (map str (list str)))) -> (map str (list str)) (!fs-ro)
   (if (null paths)
     g
@@ -130,7 +130,7 @@
         (enqueue-unseen (cdr xs) seen q)
         (enqueue-unseen (cdr xs) (put seen x t) (cons x q))))))
 
-;; BFS transitive closure of reachable exp.db.* modules starting from root (excluding root itself).
+;; BFS transitive closure of reachable db.* modules starting from root (excluding root itself).
 (def- bfs-reachable ((g (map str (list str))) (q (list str)) (seen (map str bool)) (acc (list str))) -> (list str)
   (if (null q)
     (reverse acc)
@@ -148,11 +148,11 @@
 
 ;; Full module names of the core/lite modules allowed inside the zero-bloat core.
 (def- core-lite-modules () -> (list str)
-  (list "exp.db.types" "exp.db.btree" "exp.db.cidx" "exp.db.store" "exp.db.dense"
-        "exp.db.dsl" "exp.db.ssi" "exp.db.wal" "exp.db.storage" "exp.db.pager"
-        "exp.db.pager_wb" "exp.db.pager_gap" "exp.db.pager_inline" "exp.db.pager_mmap" "exp.db.pager_schema" "exp.db.wal_fast" "exp.db.aql" "exp.db.aql_opt"
-        "exp.db.pitr" "exp.db.embed_c" "exp.db.embed_reactive"
-        "exp.db.embed_wasm_accounts" "exp.db.embed_lite_wasm" "exp.db.embed_lite_c" "exp.db.acr_alnr_srv"))
+  (list "db.types" "db.btree" "db.cidx" "db.store" "db.dense"
+        "db.dsl" "db.ssi" "db.wal" "db.storage" "db.pager"
+        "db.pager_wb" "db.pager_gap" "db.pager_inline" "db.pager_mmap" "db.pager_schema" "db.wal_fast" "db.aql" "db.aql_opt"
+        "db.pitr" "db.embed_c" "db.embed_reactive"
+        "db.embed_wasm_accounts" "db.embed_lite_wasm" "db.embed_lite_c" "db.acr_alnr_srv"))
 
 ;; True when string list xs contains target.
 (def- list-contains-p ((xs (list str)) (target str)) -> bool
@@ -162,13 +162,13 @@
     (t (list-contains-p (cdr xs) target))))
 
 ;; Strict fail-closed allowlist for any transitive import m of core/lite module root.
-;; Permits only result, std/*, math, acr_net (for exp.db.acr_alnr_srv only), and the core modules.
+;; Permits only result, std/*, math, acr_net (for db.acr_alnr_srv only), and the core modules.
 (def- allowed-import-p ((root str) (m str) (cores (list str))) -> bool
   (or (equal m "result")
       (starts-with-p m "std/")
       (starts-with-p m "std.")
       (equal m "math")
-      (and (equal root "exp.db.acr_alnr_srv") (equal m "acr_net"))
+      (and (equal root "db.acr_alnr_srv") (equal m "acr_net"))
       (list-contains-p cores m)))
 
 ;; Collect all non-allowlisted modules present in reachable list xs for root.
@@ -186,24 +186,24 @@
 
 ;; In-memory unit regressions ensuring the strict allowlist rejects transitive and external leaks.
 (def- test-gate-unit-regressions ((all-cores (list str))) -> i64 !io
-  (let* ((g1 (put (put (map) "exp.db.aql" (list "exp.db.store"))
-                  "exp.db.store" (list "exp.db.vector_quant")))
-         (v1 (find-violations "exp.db.aql" (transitive-imports g1 "exp.db.aql") all-cores nil))
-         (ok1 (list-contains-p v1 "exp.db.vector_quant"))
-         (g2 (put (put (map) "exp.db.pitr" (list "exp.db.wal"))
-                  "exp.db.wal" (list "exp.dw.db_bridge")))
-         (v2 (find-violations "exp.db.pitr" (transitive-imports g2 "exp.db.pitr") all-cores nil))
-         (ok2 (list-contains-p v2 "exp.dw.db_bridge"))
-         (g3 (put (map) "exp.db.acr_alnr_srv" (list "acr_net" "acr_raft")))
-         (v3 (find-violations "exp.db.acr_alnr_srv" (transitive-imports g3 "exp.db.acr_alnr_srv") all-cores nil))
+  (let* ((g1 (put (put (map) "db.aql" (list "db.store"))
+                  "db.store" (list "db.vector_quant")))
+         (v1 (find-violations "db.aql" (transitive-imports g1 "db.aql") all-cores nil))
+         (ok1 (list-contains-p v1 "db.vector_quant"))
+         (g2 (put (put (map) "db.pitr" (list "db.wal"))
+                  "db.wal" (list "dw.db_bridge")))
+         (v2 (find-violations "db.pitr" (transitive-imports g2 "db.pitr") all-cores nil))
+         (ok2 (list-contains-p v2 "dw.db_bridge"))
+         (g3 (put (map) "db.acr_alnr_srv" (list "acr_net" "acr_raft")))
+         (v3 (find-violations "db.acr_alnr_srv" (transitive-imports g3 "db.acr_alnr_srv") all-cores nil))
          (ok3 (and (list-contains-p v3 "acr_raft") (not (list-contains-p v3 "acr_net"))))
-         (g4 (put (map) "exp.db.embed_lite_c" (list "result" "acr_net")))
-         (v4 (find-violations "exp.db.embed_lite_c" (transitive-imports g4 "exp.db.embed_lite_c") all-cores nil))
+         (g4 (put (map) "db.embed_lite_c" (list "result" "acr_net")))
+         (v4 (find-violations "db.embed_lite_c" (transitive-imports g4 "db.embed_lite_c") all-cores nil))
          (ok4 (list-contains-p v4 "acr_net"))
          (_ (print (cat (if ok1 "  [PASS] " "  [FAIL] ")
-                        "unit-regression: rejects 2-hop transitive exp.db.vector_quant leak")))
+                        "unit-regression: rejects 2-hop transitive db.vector_quant leak")))
          (_ (print (cat (if ok2 "  [PASS] " "  [FAIL] ")
-                        "unit-regression: rejects external exp.dw.db_bridge leak")))
+                        "unit-regression: rejects external dw.db_bridge leak")))
          (_ (print (cat (if ok3 "  [PASS] " "  [FAIL] ")
                         "unit-regression: rejects external acr_raft leak (permits acr_net for acr_alnr_srv)")))
          (_ (print (cat (if ok4 "  [PASS] " "  [FAIL] ")
@@ -217,7 +217,7 @@
     (let ((c (car cores)))
       (if (not (has g c))
         (progn
-          (print (cat "  [FAIL] core/lite module missing from lib/exp/db/: " c))
+          (print (cat "  [FAIL] core/lite module missing from lib/db/: " c))
           (check-core-modules g (cdr cores) all-cores (fx+ fails 1)))
         (let* ((reach (transitive-imports g c))
                (bad (find-violations c reach all-cores nil)))
@@ -370,12 +370,12 @@
         ((ws-byte-p b) (parse-dec-loop s (fx+ i 1) n acc))
         (t acc)))))
 
-;; Compile and verify lib/exp/db/embed_lite_wasm.aln on Node.js and Bun, returning 0 on success.
+;; Compile and verify lib/db/embed_lite_wasm.aln on Node.js and Bun, returning 0 on success.
 (def- test-embed-lite-wasm ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wasm-path (cat tmp "/embed_lite_wasm.wasm"))
          (js-path (cat tmp "/verify_lite_wasm.js"))
          (b (sys-exec (list "build/alien" "--target" "wasm32" "--caps" "none" "--strict-types" "-O2"
-                            "--lib" "--lib-dir" "lib" "--file" "lib/exp/db/embed_lite_wasm.aln"
+                            "--lib" "--lib-dir" "lib" "--file" "lib/db/embed_lite_wasm.aln"
                             "--out-obj" wasm-path) "")))
     (if (not (fx= (at b 0) 0))
       (progn (print (cat "  [FAIL] compile embed_lite_wasm.aln: " (at b 2))) 1)
@@ -415,7 +415,7 @@
          (fx= (byte bs 16) 1)
          (fx= (byte bs 18) 183))))
 
-;; Compile and verify lib/exp/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux, returning fail count.
+;; Compile and verify lib/db/embed_lite_c.aln on x86-64 (C11 harness) and aarch64-linux, returning fail count.
 (def- test-embed-lite-c ((tmp str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((obj-x64 (cat tmp "/embed_lite_c_x64.o"))
          (obj-arm (cat tmp "/embed_lite_c_arm64.o"))
@@ -423,9 +423,9 @@
          (bin-x64 (cat tmp "/harness_lite_c_x64"))
          (bin-arm (cat tmp "/harness_lite_c_arm64"))
          (bx (sys-exec (list "build/alien" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/embed_lite_c.aln" "--out-obj" obj-x64) ""))
+                             "--file" "lib/db/embed_lite_c.aln" "--out-obj" obj-x64) ""))
          (ba (sys-exec (list "build/alien" "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/embed_lite_c.aln" "--out-obj" obj-arm) "")))
+                             "--file" "lib/db/embed_lite_c.aln" "--out-obj" obj-arm) "")))
     (cond
       ((not (fx= (at bx 0) 0))
        (progn (print (cat "  [FAIL] compile embed_lite_c x86-64: " (at bx 2))) 1))
@@ -467,13 +467,13 @@
 
 ;; Entry point: run unit regressions, strict allowlist import-graph gate, and E2E lite Wasm & C-ABI checks.
 (def main () -> i64 (!io !fs !fs-ro !exec)
-  (let* ((ls-r (sys-exec (list "sh" "-c" "ls lib/exp/db/*.aln") ""))
+  (let* ((ls-r (sys-exec (list "sh" "-c" "ls lib/db/*.aln") ""))
          (paths (split-lines-loop (at ls-r 1) 0 0 (len (at ls-r 1)) nil))
          (g (build-graph-loop paths (map)))
          (cores (core-lite-modules))
          (_ (print "=== Wave 12-0 Import-Graph Gate Unit Regressions ==="))
          (f-unit (test-gate-unit-regressions cores))
-         (_ (print (cat "=== Wave 12-0 Strict Allowlist Import-Graph Gate (" (str (len paths)) " modules in lib/exp/db/) ===")))
+         (_ (print (cat "=== Wave 12-0 Strict Allowlist Import-Graph Gate (" (str (len paths)) " modules in lib/db/) ===")))
          (f-gate (check-core-modules g cores cores 0))
          (mk (sys-exec (list "mktemp" "-d" "/tmp/w12_lite_gate.XXXXXX") ""))
          (tmp (rtrim (at mk 1)))

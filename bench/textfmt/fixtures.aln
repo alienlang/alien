@@ -1,8 +1,8 @@
 #!/usr/bin/env alien-run
 ;;; bench/textfmt/fixtures.aln -- Deterministic 1.5-1.8 MiB fixture generator for YAML, TOML, XML, and Markdown
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Left-pads non-negative integer n with zeros to width 4.
 (def- pad4 ((n i64)) -> str

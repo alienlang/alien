@@ -1,11 +1,11 @@
 ;;; tests/dw/dw_r54_regress_test.aln -- Round-54 AlienDW regressions (AlienQL binder, LEFT JOIN rewrite,
 ;;; numeric comparison, zone-map pruning, checked arithmetic). Pure: runs with --strict-types --caps none.
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.plan :as p)
-(import exp.dw.exec_scan :as es)
-(import exp.dw.aql :as aql)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.exec_scan :as es)
+(import dw.aql :as aql)
 
 (def- row-str ((r (pvec s/DwVal)) (i i64) (acc str)) -> str
   (if (fx>= i (pvec-len r)) acc

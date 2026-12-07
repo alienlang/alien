@@ -1,7 +1,7 @@
 #!/usr/bin/env alien-run
 ;;; tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln -- BugSwarm R67 (Opus Rev-2) lifecycle and FFI-wrapper
 ;;; regressions for the in-process Alien-ML runtime (libalien_ml_rt.so, ext/ml/alien_ml_rt_lib.c) and its
-;;; extern-c client (lib/exp/ml/runtime_ffi.aln).
+;;; extern-c client (lib/ml/runtime_ffi.aln).
 ;;;
 ;;; Run from the repo root:
 ;;;   build/alien-run --lib-dir lib tests/ml/m13_bug_swarm_opus_rev2_r67_test.aln
@@ -30,8 +30,8 @@
 ;;; Environment (optional): ALIEN_ML_SAN_CC names the sanitizer compiler (else clang and gcc are
 ;;; probed). Missing tools print "[SKIP] <check>: <tool> not found" and are listed in the summary.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -110,7 +110,7 @@
 ;; byte-faithfully). Every probe must come back as (ok . v) / (err . msg) without raising.
 (def- driver-forms () -> (list any)
   '(
-    (import exp.ml.runtime_ffi :as rf)
+    (import ml.runtime_ffi :as rf)
 
     ;; Reports whether the thunk returned (err . msg) rather than raising or succeeding.
     (def- returns-err! ((label str) (f (fn () any (!ffi)))) -> bool (!io !ffi !try)

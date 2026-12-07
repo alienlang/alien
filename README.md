@@ -86,7 +86,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   </a>
 </p>
 
-- **Replaces:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/EXP-TOUCH.md) · [Examples](examples/touch/README.md))
+- **Replaces:** SwiftUI, Android SDK/Compose, React Native ([Details, code & live GIF](#4-mobile-alientouch) · [Guide](docs/TOUCH.md) · [Examples](examples/touch/README.md))
 - **Highlights:**
   - **0.17 ms** iOS / **0.33 ms** Android frames (**49x** / **25x** under the **8.33 ms** 120 Hz budget).
   - **108x** faster iOS & **234x** faster Android live edits with preserved state.
@@ -309,7 +309,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/exp/db/`, 67 modules, 44,136 LOC)** scales from a zero-runtime embedded library (**99.1 KiB** gzip lite `wasm32` with zero JS glue, under a 100 KiB cap, or a **205.8 KiB** gzip arm64 lite C-ABI object) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership and HA Raft.
+**AlienDB (`lib/db/`, 67 modules, 44,136 LOC)** scales from a zero-runtime embedded library (**99.1 KiB** gzip lite `wasm32` with zero JS glue, under a 100 KiB cap, or a **205.8 KiB** gzip arm64 lite C-ABI object) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Machine-checked safety & crash resilience:**
@@ -330,8 +330,8 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
 **Alien** (pure `--caps none` typed schema, SIMD query, and verified transaction):
 
 ```lisp
-(import exp.db.dsl :as dsl)
-(import exp.db.sql_render :as sr)
+(import db.dsl :as dsl)
+(import db.sql_render :as sr)
 
 ;; Typed table: emits struct Account, schema, row codec, and index metadata.
 (dsl/deftable Account
@@ -432,9 +432,9 @@ $$;
 
 </details>
 
-**Deep links:** [60-Second Quickstart](docs/ALIEN-DB-GUIDE.md#1-60-second-quickstart) · [Schema & Query DSL](docs/ALIEN-DB-GUIDE.md#3-schema--query-dsl-expdbdsl) ·
-[MVCC & Durability](docs/ALIEN-DB-GUIDE.md#5-durability-tiers-wal-checkpoints--crash-recovery-expdbstorage-expdbwal) ·
-[Distributed Raft](docs/ALIEN-DB-GUIDE.md#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-expdbacr_shard-expdbacr_raft_tcp) ·
+**Deep links:** [60-Second Quickstart](docs/ALIEN-DB-GUIDE.md#1-60-second-quickstart) · [Schema & Query DSL](docs/ALIEN-DB-GUIDE.md#3-schema--query-dsl-dbdsl) ·
+[MVCC & Durability](docs/ALIEN-DB-GUIDE.md#5-durability-tiers-wal-checkpoints--crash-recovery-dbstorage-dbwal) ·
+[Distributed Raft](docs/ALIEN-DB-GUIDE.md#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-dbacr_shard-dbacr_raft_tcp) ·
 [AlienQL Engine](docs/ALIEN-DB-GUIDE.md#8-alienql-aql-query-engine-distributed-aql--sql-rendering) · [Embedded Mobile C-ABI](docs/ALIEN-DB-GUIDE.md#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux) ·
 [Full DB Benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)
 
@@ -450,14 +450,14 @@ $$;
 
 ## 3. Web (AlienWeb)
 
-**AlienWeb (`lib/exp/web/`)** is a zero-C, green-actor web stack combining HTTP/1.1, native TLS 1.3 + HTTP/2/3, typed binary RPC (`ALNR` v1 + `wasm32`), live CDC views, and XSS-immune `SafeHtml`.
+**AlienWeb (`lib/web/`)** is a zero-C, green-actor web stack combining HTTP/1.1, native TLS 1.3 + HTTP/2/3, typed binary RPC (`ALNR` v1 + `wasm32`), live CDC views, and XSS-immune `SafeHtml`.
 
 - **Injection-proof & verified:**
   - Closed `SafeHtml` tree (zero raw-HTML escape hatch, URL allowlists) covering escaping, smuggling, TLS 1.3, RPC, CDC, and auth.
   - **582 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [transport/webhook/mailer proofs](bench/verify/web/AlienWebWave6Safety.lean) + **235** in [compression/cache/rate-limit/OpenAPI proofs](bench/verify/web/AlienWebWave7Safety.lean)).
 - **Full-stack with AlienDB & [AlienMVC](docs/ALIEN-MVC-GUIDE.md):**
   - Direct in-process MVCC reader leases, native TLS 1.3 + HTTP/2/3, SSE/WebSocket live views, and `wasm32` browser RPC.
-  - **41** compile-time AlienMVC modules (`exp.mvc`) with **143** public Lean proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean)).
+  - **41** compile-time AlienMVC modules (`mvc`) with **143** public Lean proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean)).
   - Cuts the matched full-stack board app to **211 LOC** (**2.4x-2.5x** smaller than Go/Raw; verified via `make test-web` and `make test-mvc`).
 
 **Start here:** **[Alien App Builder Guide](docs/ALIEN-APP-BUILDER-GUIDE.md)** · **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md)** · **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md)** · **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md)** · **[4-Platform AlienPic MVC Sample](examples/alienpic/mvc/README.md)**
@@ -466,9 +466,9 @@ $$;
 
 ```lisp
 (import result :as res)
-(import exp.web.types :as web)
-(import exp.web.router :as route)
-(import exp.web.html :as html)
+(import web.types :as web)
+(import web.router :as route)
+(import web.html :as html)
 
 ;; Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
 (def greet-page ((name str)) -> web/WebResp
@@ -494,9 +494,9 @@ $$;
 ```python
 # [Alien pure view (python) | 3 fns, 0 structs | 0 effectful]
 import result as res
-import exp.web.types as web
-import exp.web.router as route
-import exp.web.html as html
+import web.types as web
+import web.router as route
+import web.html as html
 
 # Renders an XSS-safe HTML greeting (all dynamic text is escaped by construction).
 def greet_page(name: str) -> web.Webresp:
@@ -551,21 +551,21 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 
 ## 4. Mobile (AlienTouch)
 
-**AlienTouch (`lib/exp/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
+**AlienTouch (`lib/touch/`, `ext/touch/`)** is a cross-platform native UI engine compiling one pure, statically checked Alien app to native iOS UIKit, Android Views, and Web/PWA with sub-millisecond frames and instant stateful hot reload.
 
 - **One codebase across 3 platforms:**
   - Targets native iOS UIKit (`arm64-apple-ios17.0`), Android Views (`aarch64-linux-android29`), and Web/PWA (`wasm32`).
   - Drives every platform through one contiguous binary patch buffer (`AMBP v1`) per frame.
 - **Compact, deterministic & safe:**
   - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
-  - Fuel-bounded `AMBC v1` bytecode for instant stateful hot reload (zero W^X JIT), plus C11 and [Direct ARM64 AOT](docs/EXP-TOUCH-WAVE3.md).
+  - Fuel-bounded `AMBC v1` bytecode for instant stateful hot reload (zero W^X JIT), plus C11 and [Direct ARM64 AOT](docs/TOUCH-WAVE3.md).
 
-**Start here:** **[AlienTouch Guide & Architecture](docs/EXP-TOUCH.md)** · **[Examples & CLI](examples/touch/README.md)**
+**Start here:** **[AlienTouch Guide & Architecture](docs/TOUCH.md)** · **[Examples & CLI](examples/touch/README.md)**
 
 **Alien** ([`examples/touch/counter.aln`](examples/touch/counter.aln), verbatim):
 
 ```lisp
-;;; Run through exp.touch's checked frontend, not the general Alien CLI.
+;;; Run through touch's checked frontend, not the general Alien CLI.
 (struct State (count i64))
 
 ;; Start the counter at zero on a fresh app instance.
@@ -593,7 +593,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
 // Generated by alien-render --lang swift
 // [Alien pure view (swift) | 3 fns, 1 structs | 0 effectful]
 
-/// Run through exp.touch's checked frontend, not the general Alien CLI.
+/// Run through touch's checked frontend, not the general Alien CLI.
 struct State {
     let count: Int64
 }
@@ -626,7 +626,7 @@ func view(_ s: State) -> Any? {
 // Generated by alien-render --lang kotlin
 // [Alien pure view (kotlin) | 3 fns, 1 structs | 0 effectful]
 
-// Run through exp.touch's checked frontend, not the general Alien CLI.
+// Run through touch's checked frontend, not the general Alien CLI.
 data class State(val count: Long)
 
 // Start the counter at zero on a fresh app instance.
@@ -669,7 +669,7 @@ fun view(s: State): Any? {
 
 ![AlienPic vs Native iOS & Android: Combined 1:1 Real-Time Capture](docs/assets/touch-iteration-combined.gif)
 
-**Deep links:** [Architecture & Protocols](docs/EXP-TOUCH.md) · [Direct ARM64 AOT](docs/EXP-TOUCH-WAVE3.md) · [Examples & `touch_cli.aln`](examples/touch/README.md) · [AlienPic 10K-Photo App](examples/alienpic/README.md) · [Mobile Benchmarks](bench/touch/)
+**Deep links:** [Architecture & Protocols](docs/TOUCH.md) · [Direct ARM64 AOT](docs/TOUCH-WAVE3.md) · [Examples & `touch_cli.aln`](examples/touch/README.md) · [AlienPic 10K-Photo App](examples/alienpic/README.md) · [Mobile Benchmarks](bench/touch/)
 
 ---
 
@@ -683,7 +683,7 @@ fun view(s: State): Any? {
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/exp/ml/`, 190 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 190 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Pure models to PTX, Metal & Vulkan:**
   - `nn`, higher-order `autograd`, GPT-2/Llama-3/Qwen, LoRA/QLoRA, `.safetensors`, DDP/FSDP/TP4, and Metal/Vulkan compute.
@@ -697,9 +697,9 @@ fun view(s: State): Any? {
 **Alien** (pure `--caps none` model block & reverse-mode AD from [`examples/ml/guide/guide_02_autograd.aln`](examples/ml/guide/guide_02_autograd.aln)):
 
 ```lisp
-(import exp.ml.ops :as F)
-(import exp.ml.nn :as nn)
-(import exp.ml.autograd :as ag)
+(import ml.ops :as F)
+(import ml.nn :as nn)
+(import ml.autograd :as ag)
 
 ;; Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
 (def block-loss (params x target)
@@ -719,11 +719,11 @@ fun view(s: State): Any? {
 ```python
 # [Alien pure view (python) | 2 fns, 0 structs | 0 effectful]
 
-import exp.ml.ops as f
+import ml.ops as f
 
-import exp.ml.nn as nn
+import ml.nn as nn
 
-import exp.ml.autograd as ag
+import ml.autograd as ag
 
 # Pure forward pass: RMSNorm -> SwiGLU -> residual -> MSE loss (immutable PyTrees).
 def block_loss(params, x, target):
@@ -780,7 +780,7 @@ def loss_and_grads(params, x, target):
 
 ## 6. Data Warehouse (AlienDW)
 
-**AlienDW (`lib/exp/dw/`, 47 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **22 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
+**AlienDW (`lib/dw/`, 47 modules)** is an **AlienQL (`AQL`)-only** columnar lakehouse (`ALNDW1`/`ALNDWC1`) with staged & vectorized queries, disk-spilling external operators, and **22 statically-verified Alien PTX/CUDA GPU OLAP & ML kernels**.
 It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, Arrow/Iceberg v2, live AlienDB HTAP delta-stripes, and zero-copy 8xA100 GPU VRAM feature-store handoff into Alien-ML DDP.
 
 - **Verified optimizer & lakehouse:**
@@ -797,8 +797,8 @@ It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, A
 **Alien** (pure `-O2 --strict-types --caps none` staged table & grouped aggregation from [`docs/ALIEN-DW-GUIDE.md`](docs/ALIEN-DW-GUIDE.md#2-quick-example-typed-table-staged-aggregation--alienql-on-one-table)):
 
 ```lisp
-(import exp.dw.schema :as s)
-(import exp.dw.query_dsl :as dsl)
+(import dw.schema :as s)
+(import dw.query_dsl :as dsl)
 
 ;; Compile-time typed columnar table + staged grouped aggregation (-O2 packed loops, 0 SQL parse).
 (dsl/deftable sales-schema "sales"
@@ -810,7 +810,7 @@ It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, A
 (dsl/defquery-direct-group rev-by-region sales-schema 1 2 4)
 ```
 
-**Dynamic AlienQL (`AQL`)** (executed bit-for-bit identically on the same `sales` `DwTable` via `exp.dw.aql/dw-aql-query`):
+**Dynamic AlienQL (`AQL`)** (executed bit-for-bit identically on the same `sales` `DwTable` via `dw.aql/dw-aql-query`):
 
 ```lisp
 (query :from sales
@@ -819,7 +819,7 @@ It integrates natively with zero-C direct-on-disk `io_uring` Parquet pushdown, A
        :order ((asc region)))
 ```
 
-**Rendered SQL export** (strictly for external export via `exp.dw.sql_render/dw-render-query`):
+**Rendered SQL export** (strictly for external export via `dw.sql_render/dw-render-query`):
 
 ```sql
 SELECT region, COUNT(*) AS cnt, SUM(amount) AS total
@@ -859,7 +859,7 @@ ORDER BY region ASC;
 
 ## 7. Operating System (AlienOS)
 
-**AlienOS (`lib/exp/os*.aln`, 9 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
+**AlienOS (`lib/os*.aln`, 9 modules)** is an early-stage, three-layer capability microkernel and SDK aiming to become the world's fastest, most secure operating system: freestanding **Layer-0** `Alien-S`, **Layer-1** hardware MMU/IOMMU domains, and **Layer-2** MIR-verified SIPs under `--strict-unpriv`.
 
 - **Zero ambient authority & portable Wasm32 kernel:**
   - Apps compile under `--caps none` with explicit typed capabilities (`DirCap`, `FileCap`, linear IPC frames).
@@ -873,7 +873,7 @@ ORDER BY region ASC;
 **Alien** (pure `--caps none` capability-injected app: attenuates `root` to read-only, prints `etc/motd`, and verifies the kernel rejects writes):
 
 ```lisp
-(import exp.os :as os)
+(import os :as os)
 
 ;; Pure capability-injected AlienOS app (--caps none, zero ambient authority).
 (def read-motd ((ctx os/AppCtx)) -> os/OsProg
@@ -953,8 +953,8 @@ pub fn read_motd(ctx: os::Appctx) -> os::Osprog {
 
 ## 8. Browser (AlienBrowser)
 
-**AlienBrowser (`lib/exp/browser/`)** is an early-stage, pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser platform aiming to become the world's fastest, most secure browser.
-It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (`touch_bridge.aln`), and zero-server `wasm32-web` embedding, with **39** core browser modules compiling under `--caps none` (**38** under `--caps none --strict-types`, plus `os_browser.aln` over `exp.os_ref`) with zero `!dyn` closures and zero ambient authority.
+**AlienBrowser (`lib/browser/`)** is an early-stage, pure-Alien, capability-isolated web and **AML (Alien Markup Language)** browser platform aiming to become the world's fastest, most secure browser.
+It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (`touch_bridge.aln`), and zero-server `wasm32-web` embedding, with **39** core browser modules compiling under `--caps none` (**38** under `--caps none --strict-types`, plus `os_browser.aln` over `os_ref`) with zero `!dyn` closures and zero ambient authority.
 
 - **Multi-Tab Shell, Partitioned Storage & `AMLP1` Live Patches:**
   - **Multi-tab shell (`browser_shell.aln`):** Pure 8-slot AlienOS pool with monotonic generation counters (`DRAIN_SLOT` on close/crash/cross-origin nav).
@@ -965,9 +965,9 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI (
   - **Dual document tiers:** S-expression `.aml`, fused `.amlb` v2 (`5.7 KB` raw), and fail-closed HTML5 + CSS4 (`flex-wrap`, `sticky`, `@media`, safe forms).
   - **Unicode 16.0.0 text (`text_engine.aln`):** UAX #14 line breaking, UAX #29 grapheme caret/word selection, and UAX #9 BiDi runs.
   - **Compiled Legacy JS (`js_compile.aln`, `js_vm.aln`):** Fuel-metered `JBC` with `OP-LOOP-ADD1` loop fusion, bounded Arrays, and `CAP_STORAGE` `localStorage`.
-  - **Zero-overdraw paint & net:** Band compositor (`paint_band.aln`), culled `DisplayList` + `TileGrid`, live H2/H3 QUIC/WS, and `exp.web.aml` dual-serve.
+  - **Zero-overdraw paint & net:** Band compositor (`paint_band.aln`), culled `DisplayList` + `TileGrid`, live H2/H3 QUIC/WS, and `web.aml` dual-serve.
 - **Formally Verified & Fuzz-Hardened:**
-  - **167 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **155** in [`verify_sec_theorems.lean`](lib/exp/browser/verify_sec_theorems.lean)).
+  - **167 public Lean 4.36.0 `0 sorry` theorems** (**12** extracted from `verify_sec.aln` + **155** in [`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean)).
   - **247** security assertions, **2,000,000** fuzz trials, **20-page** offline corpus, and **14** E2E gates across H2/H3/WS, Shell/VFS, MVC, and AlienTouch.
   - Ships **15-export** Full and **1.04 MB (`410 KB` gz)** Slim `wasm32-web` profiles ([`examples/alien_browser/`](examples/alien_browser/README.md)).
 
@@ -1007,7 +1007,7 @@ Dual-serve `.amlb` / `.aml` / safe HTML5 from one **AlienWeb** or **AlienMVC** h
 </p>
 
 **Deep links:** [AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md) · [Architecture Spec](docs/ALIEN-BROWSER-DESIGN.md) · [AML vs Legacy & 5-Engine Benchmarks](bench/browser/README.md) ·
-[Interactive Wasm32 & AlienMVC Demos](examples/alien_browser/README.md) · [Lean 4 Security Proofs](lib/exp/browser/verify_sec_theorems.lean)
+[Interactive Wasm32 & AlienMVC Demos](examples/alien_browser/README.md) · [Lean 4 Security Proofs](lib/browser/verify_sec_theorems.lean)
 
 ---
 
@@ -1032,24 +1032,24 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
 **Core Language**
 - **[Language Intro](docs/language-intro.md):** Walkthroughs, execution/checking continuum, AIR overview, and full Quickstart.
 - **[Language Guide](docs/language-guide.md):** Syntax, static typing, ADTs, traits, records, affine `!T`, arenas, macros, and best practices.
-- **[API & Builtins Reference](docs/api-reference.md):** Canonical builtins, stdlib helpers, collections, SIMD vectors, actors, and `lib/exp/`.
+- **[API & Builtins Reference](docs/api-reference.md):** Canonical builtins, stdlib helpers, collections, SIMD vectors, actors, and `lib/`.
 - **[CLI & Tooling](docs/cli-and-tooling.md):** CLI flags, warm daemon, `.xao` linker, 9-language `alien-render`, `alien-fmt`, LSP, flamegraph, and property tester.
 - **[Concurrency & ACR](docs/concurrency-guide.md):** Pure fork-join (`par-let`, `pmap`, `pfold`), OS-thread actors, and `--acr` green actors ([ACR Reference](docs/ACR.md)).
 
 **Stack Pillars**
-- **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md):** Embedded & distributed AlienQL database (`lib/exp/db/`), MVCC/SI, WAL, Raft, mobile `--lib`, and benchmarks.
+- **[AlienDB User Guide](docs/ALIEN-DB-GUIDE.md):** Embedded & distributed AlienQL database (`lib/db/`), MVCC/SI, WAL, Raft, mobile `--lib`, and benchmarks.
 - **[AlienWeb User Guide](docs/ALIEN-WEB-GUIDE.md):** Native HTTP/1.1, TLS 1.3 + HTTP/2, `ALNR` v1 RPC, `SafeHtml`, WebSockets/SSE, `wasm32` RPC, and live CDC.
-- **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/exp/mvc/`, 41 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
-- **[AlienTouch Guide](docs/EXP-TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/exp/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
-- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/exp/browser/`, 40 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, and 167 Lean proofs.
+- **[AlienMVC User Guide](docs/ALIEN-MVC-GUIDE.md):** Compile-time MVC (`lib/mvc/`, 41 modules) across Web, AlienTouch, Desktop, and AlienOS (143 Lean proofs).
+- **[AlienTouch Guide](docs/TOUCH.md):** Native iOS UIKit, Android View, and Web/PWA UI (`lib/touch/`), `AMBC v1` hot reload, AOT, and [`AlienPic`](examples/alienpic/README.md).
+- **[AlienBrowser User Guide](docs/ALIEN-BROWSER-GUIDE.md):** Capability-isolated AML & Legacy browser (`lib/browser/`, 40 modules; [Design](docs/ALIEN-BROWSER-DESIGN.md)), multi-tab shell, and 167 Lean proofs.
 - **[Alien-ML User Guide](docs/ML-GUIDE.md):** Pure `nn`/`autograd`, direct PTX 7.x & `deftile` GPU kernels, DDP/FSDP/TP training, quantized serving, and 352 proofs.
-- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/exp/dw/`, 47 modules), `io_uring` Parquet, `AlienDW-Lite` Wasm, 22 PTX kernels, 112 Lean proofs.
+- **[AlienDW User Guide](docs/ALIEN-DW-GUIDE.md):** AlienQL lakehouse (`lib/dw/`, 47 modules), `io_uring` Parquet, `AlienDW-Lite` Wasm, 22 PTX kernels, 112 Lean proofs.
 - **[AlienOS App API & SDK](docs/ALIEN-OS-API.md):** Capability OS SDK (`--caps none`), [KVM boot](docs/ALIEN-OS-BOOT.md), [SMP + VirtIO-Net](docs/ALIEN-OS-SMP-NET.md), [199 Lean proofs](docs/ALIEN-OS-FORMAL.md), [Design](docs/ALIEN-OS-DESIGN.md).
 
 **Verification, Security & Internals**
 - **[Verified Privacy Guide](docs/ALIEN-PRIVACY-GUIDE.md):** Progressive L0-L4 privacy policies, durable erasure, consent withdrawal, and extracted Lean 4 certificates.
 - **[Verification & Security](docs/verification-and-security.md):** Plain-English formal verification, caught bugs, `--verify-native`, Lean 4 extraction, capabilities, and sandboxes.
-- **[Cryptography](docs/CRYPTOGRAPHY.md):** Zero-dependency `exp.crypto` (ML-KEM-768, ML-DSA-65, TLS 1.3, X.509) and misuse-resistant [`exp.crypto_safe`](docs/CRYPTOGRAPHY.md#misuse-resistant-by-construction-expcrypto_safe).
+- **[Cryptography](docs/CRYPTOGRAPHY.md):** Zero-dependency `crypto` (ML-KEM-768, ML-DSA-65, TLS 1.3, X.509) and misuse-resistant [`crypto_safe`](docs/CRYPTOGRAPHY.md#misuse-resistant-by-construction-crypto_safe).
   - Verified with Lean 4 proofs, OpenSSL differential checks, and CT-taint analysis; not yet externally audited or FIPS 140-3 validated ([Audit Scope](docs/CRYPTO-AUDIT-SCOPE.md)).
 - **[Multi-Target & C-ABI](docs/MULTI-TARGET.md):** All 10 native & Wasm targets (`ELF64`, `Mach-O 64`, `COFF64`, `.wasm`/WASI), FFI v2, C99 headers, XCFrameworks, and AARs.
 - **[Benchmarks & Charts](docs/benchmarks.md):** Auto-updated 7-language, 6-language concurrency, Alien-ML, stack, verification, token, and binary-footprint benchmarks.
@@ -1066,7 +1066,7 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
   - Also holds [`tools/scripts/`](tools/scripts/), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
-  - [`lib/exp/`](lib/exp/README.md) (`1,220+` `.aln` modules): [`db/`](lib/exp/db/), [`web/`](lib/exp/web/), [`mvc/`](lib/exp/mvc/), [`touch/`](lib/exp/touch/), [`ml/`](lib/exp/ml/), [`dw/`](lib/exp/dw/), [`browser/`](lib/exp/browser/).
+  - [`lib/`](lib/README.md) (`1,220+` `.aln` modules): [`db/`](lib/db/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`dw/`](lib/dw/), [`browser/`](lib/browser/).
 - [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/touch/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 9 AlienTouch, AlienWeb, and AlienOS (`examples/alien_os/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).

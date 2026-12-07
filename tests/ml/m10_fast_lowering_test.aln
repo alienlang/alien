@@ -1,13 +1,13 @@
 ;;; Portable graph compatibility and CPU lowering regression for the ML eager path.
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as opt)
-(import exp.ml.graph :as gr)
-(import exp.ml.hf_gpt2 :as gpt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.graph :as gr)
+(import ml.hf_gpt2 :as gpt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; Fails at the first violated lowering invariant.
 (def- check ((label str) (ok bool)) -> bool

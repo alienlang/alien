@@ -13,14 +13,14 @@
 ;;;   build/alien-run -O2 examples/ml/two_stage_retrieval.aln
 ;;;   build/alien -O2 --lib-dir lib --file examples/ml/two_stage_retrieval.aln --run xa-cli-main
 
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.philox :as ph)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.runtime :as rt)
-(import exp.ml.ann :as ann)
-(import exp.ml.ann_rt :as art)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.philox :as ph)
+(import ml.recsys_models :as rm)
+(import ml.runtime :as rt)
+(import ml.ann :as ann)
+(import ml.ann_rt :as art)
 
 ;; Number of latent topics shared by users and items.
 (def- n-topics () -> i64 16)

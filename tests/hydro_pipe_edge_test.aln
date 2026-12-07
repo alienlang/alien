@@ -1,0 +1,79 @@
+;;; Deterministic valid and hostile hydrology inputs. Unexpected raises fail the process.
+(import result :as r)
+(import hydro_pipe :as p)
+(import hydro_well :as w)
+(import hydro_porous :as s)
+
+;; Extract only valid setup results.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err e) (error e))))
+
+;; Accepted numeric probes must actually be finite.
+(def- finite ((v (r/Result f64 str))) -> bool
+  (match v ((r/Err _) nil) ((r/Ok x) (f64= (f64- x x) 0.0))))
+
+;; Fixed-size fixture vectors for one trial.
+(defmacro fv (x) `(f64-vec-from-list (list ,@x)))
+
+;; Cover exact integers around and well beyond the native fixnum representation.
+(def- wide ((i i64)) -> int
+  (case (fxand i 3)
+    ((0) 1152921504606846976) ((1) 4611686018427387904) ((2) -9223372036854775808) (else 18446744073709551616)))
+
+;; Vary physical rejections and values coming from the untyped reader.
+(def- trial ((i i64) (seed i64) (limit p/HydroLimits) (pipe p/HydroPipe) (soil s/HydroSoil)) -> bool
+  (let* ((n (f64 (fx+ 1 (fxmod seed 10000)))) (big (wide (fxshr i 5))) (nan (f64/ 0.0 0.0)) (inf (f64/ 1.0 0.0))
+         (d (fv (0.0 0.0))) (head (fv (50.0 45.0))) (fixed (i32-vec-from-list (list 1 0)))
+         (body (w/hydro-unbounded)) (history (fv (1.0 2.0 0.004 0.0))) (pressure (fv (-0.5 -0.75))))
+    (case (fxand i 31)
+      ((0) (finite (p/hydro-colebrook (f64+ 4000.0 n) 0.0005)))
+      ((1) (finite (w/hydro-theis-w (f64* n 1e-5))))
+      ((2) (finite (w/hydro-well-drawdown history 0.0 0.0 n 0.02 0.001 0.0 body limit)))
+      ((3) (finite (p/hydro-pipe-headloss pipe (f64/ n 1e6) 1e-6)))
+      ((4) (r/err-p (p/hydro-pipe big 1 'darcy 100.0 0.2 0.0 nil)))
+      ((5) (r/err-p (p/hydro-pipe 0 big 'hazen 100.0 0.2 130.0 nil)))
+      ((6) (r/err-p (p/hydro-limits big 10 10)))
+      ((7) (r/err-p (p/hydro-pipe 0 0 'darcy 100.0 0.2 0.0 nil)))
+      ((8) (r/err-p (p/hydro-pipe 0 1 'darcy 100.0 0.0 0.0 nil)))
+      ((9) (r/err-p (p/hydro-pipe 0 1 'hazen (f64- 0.0 n) 0.2 130.0 nil)))
+      ((10) (r/err-p (p/hydro-colebrook 0.0 0.0)))
+      ((11) (r/err-p (p/hydro-colebrook inf 0.0)))
+      ((12) (r/err-p (p/hydro-pipe-headloss pipe nan 1e-6)))
+      ((13) (r/err-p (p/hydro-gga-solve (vec pipe) d head (i32-vec-make 2 0) 1e-6 1e-12 limit)))
+      ((14) (r/err-p (p/hydro-gga-solve (vec-make 0 pipe) d head fixed 1e-6 1e-12 limit)))
+      ((15) (r/err-p (p/hydro-gga-solve (vec pipe) d head fixed 1e-6 1e-12 (ok (p/hydro-limits 32 1 10)))))
+      ((16) (r/err-p (p/hydro-pipe-headloss
+                      (car (parse-lisp (cat "#(__struct_hydro_pipe/hydropipe " (str big) " 1 darcy 100.0 0.1 0.0 nil)")))
+                      0.01 1e-6)))
+      ((17) (r/err-p (p/hydro-gga-solve (vec (car (parse-lisp "#(__struct_hydro_pipe/hydropipe 0 1 darcy 20.0 x 0.0 nil)")))
+                      d head fixed 1e-6 1e-12 limit)))
+      ((18) (r/err-p (w/hydro-theis-w (f64- 0.0 n))))
+      ((19) (r/err-p (w/hydro-hantush-w 0.0 0.0)))
+      ((20) (r/err-p (w/hydro-well-drawdown history 0.0 0.0 n 0.0 0.001 0.0 body limit)))
+      ((21) (r/err-p (w/hydro-well-drawdown history 0.0 0.0 n 0.02 0.0 0.0 body limit)))
+      ((22) (r/err-p (w/hydro-well-drawdown history 0.0 0.0 n 0.02 0.001 0.0
+                      (car (parse-lisp "#(__struct_hydro_well/hydroboundary stream 0.0 0.0 1.0 forged)")) limit)))
+      ((23) (r/err-p (s/hydro-soil 0.08 0.4 2.0 1.0 0.001)))
+      ((24) (r/err-p (s/hydro-soil 0.4 0.3 2.0 1.8 0.001)))
+      ((25) (r/err-p (s/hydro-vg-mualem soil (f64- 0.0 inf))))
+      ((26) (r/err-p (s/hydro-vg-mualem (car (parse-lisp "#(__struct_hydro_porous/hydrosoil 0.08 0.4 2.0 1.8 0.001)")) -1.0)))
+      ((27) (r/err-p (s/hydro-richards-1d pressure soil 0.25 1.0 'flux 0.0 'flux 0.0 1e-12
+                      (ok (p/hydro-limits 1024 1 10)))))
+      ((28) (r/err-p (s/hydro-richards-1d pressure soil 0.25 1.0 'flux 0.0 'flux 0.0 1e-12
+                      (car (parse-lisp "#(__struct_hydro_pipe/hydrolimits 33554433 500 100)")))))
+      ((29) (r/err-p (s/hydro-buckley-leverett 1.0 0.7 0.2 0.1 (f64- 0.0 n))))
+      ((30) (r/err-p (w/hydro-aquifer-fit (fv (20.0 60.0 0.0 0.0 20.0 60.0 0.0 0.0)) 0.04 0.002 limit)))
+      (else (r/err-p (s/hydro-richards-1d pressure soil 0.25 1.0 'flux 0.0 'flux 0.0 1e-12
+                      (car (parse-lisp (cat "#(__struct_hydro_pipe/hydrolimits 40 " (str big) " 10)")))))))))
+
+;; A reproducible 31-bit generator safely fits all fixnum intermediates.
+(def- campaign ((i i64) (seed i64) (lim p/HydroLimits) (pipe p/HydroPipe) (soil s/HydroSoil)) -> i64
+  (if (or (fx= i 51200) (not (trial i seed lim pipe soil))) i
+    (campaign (fx+ i 1) (fxand 2147483647 (fx+ 12345 (fx* 1103515245 seed))) lim pipe soil)))
+
+;; The marker proves all accepted values were finite and all malformed trials returned Err.
+(def main () -> str
+  (let* ((lim (p/hydro-default-limits)) (pipe (ok (p/hydro-pipe 0 1 'darcy 100.0 0.2 0.0 nil)))
+         (soil (ok (s/hydro-soil 0.08 0.4 2.0 1.8 0.001))) (n (campaign 0 48271 lim pipe soil)))
+    (if (fx= n 51200) "HYDRO_EDGE_OK trials=51200 finite-ok=6400 rejected=44800 raises=0 nonfinite-ok=0"
+      (error (cat "hydro edge trial failed: " (str n))))))

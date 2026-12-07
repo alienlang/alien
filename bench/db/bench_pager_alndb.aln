@@ -1,4 +1,4 @@
-;;; bench/db/bench_pager_alndb.aln -- exp.db.pager larger-than-pool OLTP benchmark (pairs with bench_pager_oss.cpp)
+;;; bench/db/bench_pager_alndb.aln -- db.pager larger-than-pool OLTP benchmark (pairs with bench_pager_oss.cpp)
 ;;; Compile with: build/alien -O2 --lib-dir lib --file bench/db/bench_pager_alndb.aln --run main
 ;;; 1,000,000 (i64 key, i64 value) rows loaded in a scattered key order through a fixed 4,096-frame (16 MiB) buffer
 ;;; pool, so the leaf level outgrows the pool and every phase evicts. Phases (same keys, orders and checksums as the
@@ -15,7 +15,7 @@
 ;;; same 4,096-frame pool, so the memory budget stays 16 MiB): every put is still WAL-logged as it is made and durable
 ;;; at its commit, reads see every put, and the load and update phases each end, inside their timings, with the buffer
 ;;; applied to the tree and a commit.
-;;; A further scattered run opens the pager with exp.db.pager_mmap (pager-mmap-open: pager.db mapped read-only, the
+;;; A further scattered run opens the pager with db.pager_mmap (pager-mmap-open: pager.db mapped read-only, the
 ;;; same 16 MiB pool for writes): batch load, a checkpoint that remaps the grown file (timed on its own), then gets and
 ;;; scans through pager-mmap-get / pager-mmap-scan (the LMDB-style read path) and the same update batches.
 ;;; Reported separately on a second fresh database (never substituted for the scattered load above): bulk, the same
@@ -28,8 +28,8 @@
 ;;; (--args '(5000000)' for 5,000,000 rows, 5.5x the pool: about 100 s, dominated by kernel writeback of the ~3M
 ;;; dirty-page evictions).
 
-(import exp.db.pager :as pg)
-(import exp.db.pager_mmap :as mm)
+(import db.pager :as pg)
+(import db.pager_mmap :as mm)
 
 ;; Buffer-pool frames: 4,096 x 4 KiB = 16 MiB.
 (def- pool-frames () -> i64 4096)

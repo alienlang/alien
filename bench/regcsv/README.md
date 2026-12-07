@@ -1,6 +1,6 @@
 # Regex, CSV, Template & Datetime Cross-Language Benchmarks
 
-Reproducible Alien-first cross-language benchmark suite comparing pure `--caps none --strict-types` Alien libraries (`exp.regex`, `exp.csv`, `exp.template`, `exp.datetime`) against C (`gcc -O3`), Rust (`rustc -O`), Go stdlib, Node 24 V8, and Python 3.
+Reproducible Alien-first cross-language benchmark suite comparing pure `--caps none --strict-types` Alien libraries (`regex`, `csv`, `template`, `datetime`) against C (`gcc -O3`), Rust (`rustc -O`), Go stdlib, Node 24 V8, and Python 3.
 
 ## Quickstart
 
@@ -33,7 +33,7 @@ Options:
 
 Every non-Alien arm uses only stock host compilers/runtimes with zero external package downloads or Cargo crates:
 
-- **Alien (`driver.aln`)**: Pure `--caps none --strict-types` libraries (`exp.regex`, `exp.csv`, `exp.template`, `exp.datetime`) compiled with `alien -O2`.
+- **Alien (`driver.aln`)**: Pure `--caps none --strict-types` libraries (`regex`, `csv`, `template`, `datetime`) compiled with `alien -O2`.
 - **C (`baseline.c`, `gcc -O3`)**: glibc POSIX ERE `regcomp`/`regexec` for regex, hand-written RFC 4180 CSV parser/serializer, and hand-written Hinnant civil-calendar RFC 3339 datetime codec. No `template` arm (skipped).
 - **Rust (`baseline.rs`, `rustc -O`)**: Standard-library-only custom Thompson NFA + lazy DFA regex engine (not the external `regex` crate), hand-written RFC 4180 CSV parser/serializer, and hand-written Hinnant RFC 3339 datetime codec. No `template` arm (skipped).
 - **Go (`baseline.go`, `go build`)**: Go standard library `regexp`, `encoding/csv`, `text/template`, and `time`.

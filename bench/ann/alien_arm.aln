@@ -7,7 +7,7 @@
 ;;;   <bin> --call main -- exact8c <dir>
 
 (import result :as res)
-(import exp.ann :as ann)
+(import ann :as ann)
 
 ;; Unwraps Ok or aborts with context.
 (def- (must-ok a) ((tag str) (r (res/Result a str))) -> a

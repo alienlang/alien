@@ -17,17 +17,17 @@
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr8_bf16_tensorcore_test.aln --bin /tmp/t
 ;;; then /tmp/t --call main (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one).
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.cuda_ln_warp :as lw)
-(import exp.ml.cuda_fuse_recsys :as cr)
-(import exp.ml.fuse_rt_util :as fru)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.ptx_emit :as ptx)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.math_pure :as mp)
+(import ml.cuda_ln_warp :as lw)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.ptx_emit :as ptx)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (pass bool)) -> bool

@@ -7,11 +7,11 @@
 ;;;   --mode bench --ckpt DIR --batches 1,4,8,16,32,64 --contexts 512,2048,8192 --kv bf16,fp8 --steps 32 --warmup 6
 ;;;       Benchmarks real 64-layer 32B CUDA-Graph decode throughput, TTFT, TPOT, HBM BW & VRAM.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.awq_gptq_serve :as awq)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.awq_gptq_serve :as awq)
 
 ;; Unwraps (ok . v) or raises.
 (def must (name res)

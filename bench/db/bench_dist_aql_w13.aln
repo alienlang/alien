@@ -11,10 +11,10 @@
 ;;; the opt-in mTLS front end. Results go to bench/db/results_dist_aql_w13.json. Argument: quick (1 run, no file).
 (import result :as res)
 (import acr_net :as net)
-(import exp.db.types :as dbt)
-(import exp.db.aql :as aq)
-(import exp.db.acr_dist_alnr :as da)
-(import exp.db.acr_dist_aql_alnr :as daq)
+(import db.types :as dbt)
+(import db.aql :as aq)
+(import db.acr_dist_alnr :as da)
+(import db.acr_dist_aql_alnr :as daq)
 
 ;; Rows loaded per configuration.
 (def- NROW () -> i64 40000)
@@ -236,7 +236,7 @@
 
 ;; Results document.
 (def- json ((cs (list Cfg)) (cpus str)) -> str !fs-ro
-  (cat "{\n  \"track\": \"W13-3\",\n  \"benchmark\": \"Multi-shard distributed AlienQL over live ALNR TCP shard processes (exp.db.acr_dist_aql_alnr)\",\n"
+  (cat "{\n  \"track\": \"W13-3\",\n  \"benchmark\": \"Multi-shard distributed AlienQL over live ALNR TCP shard processes (db.acr_dist_aql_alnr)\",\n"
     "  \"method\": \"" (str (NROW)) " KV rows (id, val, ver) range-partitioned over N independent shard processes; " (str (CLIENTS))
     " concurrent query sessions x " (str (QUERIES)) " queries per run, median of 3 runs; latency percentiles over every query; "
     "filtered_scan = val < -4950 OR val > 4956 over all rows merged in pk order; group_by = floor(val / 1000) COUNT/SUM/MIN/MAX "

@@ -1,4 +1,4 @@
-/* bench/rope_crdt/workload.c -- C arm of the exp.rope / exp.crdt_rga benchmark (same algorithms as Alien).
+/* bench/rope_crdt/workload.c -- C arm of the rope / crdt_rga benchmark (same algorithms as Alien).
  * Usage: workload rope | rga   (prints "ms=<kernel ms> sha256=<digest> ..." like the Alien arm)
  * The persistent rope uses reference counting (old versions stay valid while referenced) and frees every node and
  * buffer before exit, so the arm is clean under ASan, UBSan and LSan. */

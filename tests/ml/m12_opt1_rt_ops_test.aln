@@ -4,7 +4,7 @@
 ;;; Usage: build/alien-run -O2 tests/ml/m12_opt1_rt_ops_test.aln SCALAR_DAEMON NATIVE_DAEMON
 ;;; Repeat with ALIEN_ML_THREADS=1 and 8, and ALIEN_ML_QGEMM_IMPL=avx2 and avx512.
 
-(import exp.ml.runtime :as rt)
+(import ml.runtime :as rt)
 
 ;; Unwraps an RPC result or reports the failing operation.
 (def- ok! ((label str) (r (pair sym any))) -> any

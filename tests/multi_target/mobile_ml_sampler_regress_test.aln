@@ -14,7 +14,7 @@
 ;;; -fsanitize=address,undefined ($ALIEN_CLANG_BIN, then clang, then cc), it runs again under ASan, UBSan and LSan.
 ;;; Run from the repository root: ./tests/multi_target/mobile_ml_sampler_regress_test.aln
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Records one check into the (pass fail skip) tally and prints PASS or FAIL.
 (def- ms-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io

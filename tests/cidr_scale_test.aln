@@ -1,0 +1,47 @@
+;;; Time 100,000 pre-parsed, mixed-family lookups in a 1,026-route table.
+(import cidr :as c)
+(import result :as r)
+
+;; Construct two route families with branch bits in different limbs.
+(def- build-table ((i i64) (trie (c/LpmTrie i64))) -> (c/LpmTrie i64)
+  (if (fx= i 512) trie
+    (let* ((a (r/ok-val (c/ipv4 (fx+ 167772160 (fxshl i 15)))))
+           (b (r/ok-val (c/ipv6 536939960 0 0 (fxshl i 16))))
+           (v4 (r/ok-val (c/cidr-make a 17))) (v6 (r/ok-val (c/cidr-make b 112))))
+      (build-table (fx+ i 1) (c/lpm-insert (c/lpm-insert trie v4 i) v6 (fx+ i 512))))))
+
+;; Precompute hit and fallback cases so parsing and allocation are outside the clock.
+(def- queries ((i i64) (xs (list (pair c/IpAddr i64)))) -> (list (pair c/IpAddr i64))
+  (if (fx= i 512) xs
+    (let* ((a (r/ok-val (c/ipv4 (fx+ 167772451 (fxshl i 15)))))
+           (b (r/ok-val (c/ipv6 536939960 0 0 (fx+ (fxshl i 16) 291))))
+           (x (r/ok-val (c/ipv4 (fx+ 184549376 (fxshl i 15)))))
+           (y (r/ok-val (c/ipv6 536939960 0 1 (fxshl i 16)))))
+      (queries (fx+ i 1) (cons (cons a i) (cons (cons b (fx+ i 512)) (cons (cons x -1) (cons (cons y -2) xs))))))))
+
+;; Cycle through the fixture, checking every lookup's payload and counting repeats.
+(def- check-queries ((table (c/LpmTrie i64)) (base (list (pair c/IpAddr i64)))
+                     (xs (list (pair c/IpAddr i64))) (left i64)) -> bool
+  (cond
+    ((fx= left 0) t)
+    ((null xs) (check-queries table base base left))
+    (t (let ((q (car xs)))
+         (match (c/lpm-lookup table (car q))
+           ((r/Some v) (and (fx= v (cdr q)) (check-queries table base (cdr xs) (fx- left 1))))
+           ((r/None) nil))))))
+
+;; Use the best correct run to reduce sensitivity to host scheduling.
+(def- measure ((table (c/LpmTrie i64)) (qs (list (pair c/IpAddr i64))) (samples i64) (best i64)) -> i64 !io
+  (if (fx= samples 0) best
+    (let* ((start (sys-time-ns)) (ok (check-queries table qs qs 100000)) (ns (fx- (sys-time-ns) start)))
+      (if (and ok (fx> ns 0)) (measure table qs (fx- samples 1) (if (fx< ns best) ns best)) -1))))
+
+;; Enforce the native throughput budget without granting I/O to the routing core.
+(def main () -> str !io
+  (let* ((v4 (r/ok-val (c/cidr-parse-strict "0.0.0.0/0"))) (v6 (r/ok-val (c/cidr-parse-strict "::/0")))
+         (table (build-table 0 (c/lpm-insert (c/lpm-insert (c/lpm-empty) v4 -1) v6 -2)))
+         (qs (queries 0 nil))
+         (ns (if (fx= (c/lpm-size table) 1026) (measure table qs 5 1000000000) -1)))
+    (if (and (fx> ns 0) (fx< ns 30000000))
+      (cat "CIDR_LPM_SCALE_OK 100000 lookups, 1026 routes, " (str ns) " ns")
+      (cat "FAIL: 100000 LPM lookups ns=" (str ns)))))

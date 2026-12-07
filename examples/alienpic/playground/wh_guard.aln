@@ -14,10 +14,10 @@
     guard-aql-sexp guard-dw-plan)
 
   (import result :as res)
-  (import exp.dw.schema :as dws)
-  (import exp.dw.column :as dwc)
-  (import exp.dw.plan :as dwp)
-  (import exp.dw.aql :as aql)
+  (import dw.schema :as dws)
+  (import dw.column :as dwc)
+  (import dw.plan :as dwp)
+  (import dw.aql :as aql)
   (import wh_schema :as whs)
 
   ;; Hard AlienQL text length cap (16 KiB).

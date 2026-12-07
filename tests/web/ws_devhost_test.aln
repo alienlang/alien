@@ -4,11 +4,11 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.crypto :as crypto)
-(import exp.web.types :as wt)
-(import exp.web.ws :as ws)
-(import exp.web.sse :as sse)
-(import exp.web.dev_host :as dhost)
+(import crypto :as crypto)
+(import web.types :as wt)
+(import web.ws :as ws)
+(import web.sse :as sse)
+(import web.dev_host :as dhost)
 
 ;; Assert ok or abort with a diagnostic label.
 (def- chk ((label str) (ok bool)) -> bool

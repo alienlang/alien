@@ -8,11 +8,11 @@
 ;;; RTF (audio s / wall s), TTFA, codec-decoder latency per 5 s of audio, peak VRAM, and batched
 ;;; throughput for --batches (default "1,4,8").
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.qwen3_tts_serve :as q)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.qwen3_tts_serve :as q)
 
 ;; Value of "--flag val" in args, or defv.
 (def arg-opt ((args (list str)) (flag str) (defv str)) -> str

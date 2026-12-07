@@ -1,0 +1,399 @@
+;;; tests/dsp_oracle_test.aln -- Live scipy.signal / numpy (+ librosa, pyloudnorm) differential oracle for dsp
+;;; Usage: [ALIEN_PYTHON_BIN=...] build/alien -O2 --lib-dir lib --file tests/dsp_oracle_test.aln --run main
+;;;
+;;; Computes Butterworth SOS designs (orders 1..16), sosfilt/sosfiltfilt/sosfilt_zi, RBJ biquads, BS.1770
+;;; K-weighting, firwin/kaiserord, lfilter FIR filtering, direct and overlap-add convolution (full/same/valid),
+;;; polyphase resampling (scipy defaults and the high-quality prototype), mel filterbanks, mel spectrograms,
+;;; power_to_db, MFCCs, YIN pitch and integrated loudness in pure Alien, writes exact little-endian IEEE-754 dumps
+;;; and checks every output against scipy.signal/numpy (librosa and pyloudnorm when installed). Prints
+;;; ORACLE_MAX_ERR lines and DSP_ORACLE_OK; [SKIP] and DSP_ORACLE_SKIP only when Python with scipy is absent.
+
+(import result :as res)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import sh :as sh)
+(import str :as s)
+(import dsp :as dsp)
+(import dsp_core :as dc)
+
+;; Unwraps an Ok vector.
+(def- okv ((x (res/Result f64-vec str)) (tag str)) -> f64-vec
+  (match x ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" tag "): " e)))))
+
+;; Unwraps an Ok scalar.
+(def- okf ((x (res/Result f64 str)) (tag str)) -> f64
+  (match x ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" tag "): " e)))))
+
+;; Unwraps an Ok cascade.
+(def- oks ((x (res/Result dsp/Sos str)) (tag str)) -> dsp/Sos
+  (match x ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" tag "): " e)))))
+
+;; Unwraps Ok frames.
+(def- okm ((x (res/Result dsp/DspFrames str)) (tag str)) -> dsp/DspFrames
+  (match x ((res/Ok v) v) ((res/Err e) (error (cat "oracle FAIL (" tag "): " e)))))
+
+;; Deterministic LCG vector matching Python's gen_vec(n, seed) bit for bit.
+(def- gen-loop ((dst !f64-vec) (i i64) (n i64) (seed i64)) -> !f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0)))
+      (gen-loop (f64-vec-set dst i v) (fx+ i 1) n s1))))
+
+;; Length-n LCG vector from seed.
+(def- gen ((n i64) (seed i64)) -> f64-vec (gen-loop (f64-vec-make n 0.0) 0 n seed))
+
+;; Writes v as little-endian doubles to dir/name.
+(def- wr ((dir str) (name str) (v f64-vec)) -> bool !fs
+  (write-file (sh/path-join dir name) (bc/u8-vec-to-bytes (bc/pack-f64-vec-le v))))
+
+;; Concatenates vectors into one.
+(def- cat-vecs ((vs (list f64-vec)) (acc (list f64))) -> f64-vec
+  (if (null vs) (f64-vec-from-list (reverse acc)) (cat-vecs (cdr vs) (push-all (car vs) 0 acc))))
+
+;; Conses every lane of v onto acc (reversed order, undone by cat-vecs).
+(def- push-all ((v f64-vec) (i i64) (acc (list f64))) -> (list f64)
+  (if (fx>= i (f64-vec-len v)) acc (push-all v (fx+ i 1) (cons (f64-vec-ref v i) acc))))
+
+;; Butterworth coefficients for orders 1..16, lowpass and highpass, at 100/1000/5000/20000 Hz (48 kHz), in the
+;; Python loop order.
+(def- butter-all ((order i64) (acc (list f64-vec))) -> f64-vec
+  (if (fx> order 16)
+    (cat-vecs (reverse acc) nil)
+    (butter-all (fx+ order 1) (butter-order order (list 100.0 1000.0 5000.0 20000.0) acc))))
+
+;; Both kinds at every cutoff for one order.
+(def- butter-order ((order i64) (fcs (list f64)) (acc (list f64-vec))) -> (list f64-vec)
+  (if (null fcs)
+    acc
+    (butter-order order (cdr fcs)
+                  (cons (dsp/dsp-sos-coefs (oks (dsp/dsp-butter-sos order (car fcs) 48000.0 'highpass) "bh"))
+                        (cons (dsp/dsp-sos-coefs (oks (dsp/dsp-butter-sos order (car fcs) 48000.0 'lowpass) "bl")) acc)))))
+
+;; The eight cookbook biquads at 48 kHz in the Python order.
+(def- biquads () -> f64-vec
+  (cat-vecs (list (okv (dsp/dsp-biquad-coeffs 'lowpass 48000.0 1000.0 0.7071 0.0) "q1")
+                  (okv (dsp/dsp-biquad-coeffs 'highpass 48000.0 250.0 1.3 0.0) "q2")
+                  (okv (dsp/dsp-biquad-coeffs 'bandpass 48000.0 3000.0 4.0 0.0) "q3")
+                  (okv (dsp/dsp-biquad-coeffs 'notch 48000.0 60.0 30.0 0.0) "q4")
+                  (okv (dsp/dsp-biquad-coeffs 'allpass 48000.0 5000.0 0.5 0.0) "q5")
+                  (okv (dsp/dsp-biquad-coeffs 'peaking 48000.0 1500.0 1.0 6.0) "q6")
+                  (okv (dsp/dsp-biquad-coeffs 'lowshelf 48000.0 200.0 0.7071 -9.0) "q7")
+                  (okv (dsp/dsp-biquad-coeffs 'highshelf 48000.0 8000.0 0.7071 4.5) "q8"))
+            nil))
+
+;; firwin configurations in the Python order.
+(def- firwins () -> f64-vec
+  (cat-vecs (list (okv (dsp/dsp-firwin 129 (list 4000.0) 48000.0 'hamming 0.0 t) "f1")
+                  (okv (dsp/dsp-firwin 64 (list 4000.0) 48000.0 'hann 0.0 t) "f2")
+                  (okv (dsp/dsp-firwin 101 (list 3000.0 9000.0) 48000.0 'blackman 0.0 nil) "f3")
+                  (okv (dsp/dsp-firwin 81 (list 6000.0) 48000.0 'kaiser 8.6 nil) "f4")
+                  (okv (dsp/dsp-firwin 151 (list 2000.0 5000.0) 48000.0 'kaiser 5.0 t) "f5")
+                  (okv (dsp/dsp-firwin 33 (list 9000.0) 48000.0 'boxcar 0.0 t) "f6")
+                  (okv (dsp/dsp-firwin-kaiser 255 (list 1000.0) 48000.0 400.0 t) "f7"))
+            nil))
+
+;; kaiserord results [numtaps beta ...] for three specifications.
+(def- kaiserords () -> f64-vec
+  (f64-vec-from-list (ko-list (list (cons 80.0 1000.0) (cons 40.0 3000.0) (cons 120.0 250.0)) nil)))
+
+;; Flattens kaiserord pairs.
+(def- ko-list ((specs (list (pair f64 f64))) (acc (list f64))) -> (list f64)
+  (if (null specs)
+    (reverse acc)
+    (match (dsp/dsp-kaiserord (car (car specs)) (cdr (car specs)) 48000.0)
+      ((res/Ok p) (ko-list (cdr specs) (cons (cdr p) (cons (f64 (car p)) acc))))
+      ((res/Err e) (error e)))))
+
+;; Harmonic tone sum_h (1/h) sin(2 pi h f i / sr + h).
+(def- tone-at ((i i64) (f f64) (sr f64) (h i64) (nh i64) (acc f64)) -> f64
+  (if (fx> h nh)
+    acc
+    (tone-at i f sr (fx+ h 1) nh
+             (f64+ acc (f64* (f64/ 1.0 (f64 h)) (mp/sin (f64+ (f64/ (f64* (f64* (dc/dsp-two-pi) (f64* (f64 h) f)) (f64 i)) sr) (f64 h))))))))
+
+;; n samples of the harmonic tone.
+(def- tone-loop ((dst !f64-vec) (i i64) (n i64) (f f64) (sr f64) (nh i64)) -> !f64-vec
+  (if (fx>= i n) dst (tone-loop (f64-vec-set dst i (tone-at i f sr 1 nh 0.0)) (fx+ i 1) n f sr nh)))
+
+;; YIN estimates for (f, sr, harmonics) triples in the Python order.
+(def- yins ((cases (list (pair f64 (pair f64 i64)))) (acc (list f64))) -> f64-vec
+  (if (null cases)
+    (f64-vec-from-list (reverse acc))
+    (let* ((c (car cases)) (f (car c)) (sr (car (cdr c))) (nh (cdr (cdr c))))
+      (yins (cdr cases) (cons (okf (dsp/dsp-yin-pitch (tone-loop (f64-vec-make 4096 0.0) 0 4096 f sr nh) sr 60.0 2000.0 0.1) "yin") acc)))))
+
+;; Every (f, sr, nh) YIN case.
+(def- yin-cases () -> (list (pair f64 (pair f64 i64)))
+  (append (yc (list 110.0 146.83 220.0 261.63 440.0 659.25 880.0 1000.0 1318.5 1661.22 1760.0) 48000.0 nil)
+          (yc (list 110.0 220.0 440.0 880.0 1760.0) 44100.0 nil)))
+
+;; Pure (1) and harmonic (6) cases for each frequency.
+(def- yc ((fs (list f64)) (sr f64) (acc (list (pair f64 (pair f64 i64))))) -> (list (pair f64 (pair f64 i64)))
+  (if (null fs) (reverse acc) (yc (cdr fs) sr (cons (cons (car fs) (cons sr 6)) (cons (cons (car fs) (cons sr 1)) acc)))))
+
+;; Writes the filter, convolution and resampling dumps.
+(def- dump-filters ((td str)) -> bool !fs
+  (let* ((x (gen 6000 101))
+         (s8 (oks (dsp/dsp-butter-sos 8 1000.0 48000.0 'lowpass) "s8"))
+         (s16 (oks (dsp/dsp-butter-sos 16 5000.0 48000.0 'highpass) "s16"))
+         (s5 (oks (dsp/dsp-butter-sos 5 300.0 2000.0 'lowpass) "s5"))
+         (h (okv (dsp/dsp-firwin 129 (list 4000.0) 48000.0 'hamming 0.0 t) "h"))
+         (kw (match (dsp/dsp-k-weighting 48000.0) ((res/Ok k) (dsp/dsp-sos-coefs k)) ((res/Err e) (error e)))))
+    (and (wr td "butter.bin" (butter-all 1 nil))
+         (wr td "sosfilt8.bin" (okv (dsp/dsp-sos-filter s8 x) "sf8"))
+         (wr td "sosfilt16.bin" (okv (dsp/dsp-sos-filter s16 x) "sf16"))
+         (wr td "filtfilt8.bin" (okv (dsp/dsp-sos-filtfilt s8 x) "ff8"))
+         (wr td "filtfilt5.bin" (okv (dsp/dsp-sos-filtfilt s5 x) "ff5"))
+         (wr td "zi8.bin" (dsp/dsp-sos-zi s8))
+         (wr td "biquads.bin" (biquads))
+         (wr td "kweight48.bin" kw)
+         (wr td "firwin.bin" (firwins))
+         (wr td "kaiserord.bin" (kaiserords))
+         (wr td "lfilter.bin" (okv (dsp/dsp-fir-filter h x) "fir")))))
+
+;; Writes convolution and resampling dumps.
+(def- dump-conv-resample ((td str)) -> bool !fs
+  (let* ((a (gen 20000 11)) (b (gen 3001 12))
+         (big (gen 200000 13)) (ir (f64-vec-scale (gen 16384 14) 0.01))
+         (x44 (gen 44100 15))
+         (s1k (okv (dsp/dsp-osc-sine 1000.0 44100.0 44100 0.0) "s1k")))
+    (and (wr td "conv_full.bin" (okv (dsp/dsp-fft-convolve a b) "cf"))
+         (wr td "conv_direct.bin" (okv (dsp/dsp-convolve-direct a b) "cd"))
+         (wr td "conv_same.bin" (okv (dsp/dsp-fft-convolve-mode a b 'same) "cs"))
+         (wr td "conv_valid.bin" (okv (dsp/dsp-fft-convolve-mode a b 'valid) "cv"))
+         (wr td "conv_big.bin" (okv (dsp/dsp-fft-convolve big ir) "cb"))
+         (wr td "rs_160_147.bin" (okv (dsp/dsp-resample-poly-scipy x44 160 147) "r1"))
+         (wr td "rs_147_160.bin" (okv (dsp/dsp-resample-poly-scipy x44 147 160) "r2"))
+         (wr td "rs_3_1.bin" (okv (dsp/dsp-resample-poly-scipy x44 3 1) "r3"))
+         (wr td "rs_1_3.bin" (okv (dsp/dsp-resample-poly-scipy x44 1 3) "r4"))
+         (wr td "rshq_160_147.bin" (okv (dsp/dsp-resample-poly x44 160 147) "r5"))
+         (wr td "rshq_3_1.bin" (okv (dsp/dsp-resample-poly x44 3 1) "r6"))
+         (wr td "rshq_sine.bin" (okv (dsp/dsp-resample-poly s1k 160 147) "r7")))))
+
+;; Writes spectral, pitch and loudness dumps.
+(def- dump-spectral ((td str)) -> bool !fs
+  (let* ((y (gen 22050 16))
+         (fb (okm (dsp/dsp-mel-filterbank 22050.0 2048 128 0.0 11025.0 nil t) "fb"))
+         (fbh (okm (dsp/dsp-mel-filterbank 16000.0 400 26 20.0 8000.0 t nil) "fbh"))
+         (st (okm (dsp/dsp-stft-power y 2048 512) "st"))
+         (mel (okm (dsp/dsp-mel-spectrogram y 22050.0 2048 512 128 0.0 11025.0 nil) "mel"))
+         (db (okm (dsp/dsp-power-to-db mel 1.0 1.0e-10 80.0) "db"))
+         (mf (okm (dsp/dsp-mfcc y 22050.0 20 2048 512 128) "mfcc"))
+         (ln (f64-vec-scale (gen 96000 17) 0.3))
+         (s997 (okv (dsp/dsp-osc-sine 997.0 48000.0 144000 0.0) "s997")))
+    (and (wr td "melfb.bin" (dsp/dsp-frames-data fb))
+         (wr td "melfb_htk.bin" (dsp/dsp-frames-data fbh))
+         (wr td "stft_power.bin" (dsp/dsp-frames-data st))
+         (wr td "mel.bin" (dsp/dsp-frames-data mel))
+         (wr td "mel_db.bin" (dsp/dsp-frames-data db))
+         (wr td "mfcc.bin" (dsp/dsp-frames-data mf))
+         (wr td "yin.bin" (yins (yin-cases) nil))
+         (wr td "lufs.bin" (f64-vec-from-list (list (okf (dsp/dsp-lufs ln 48000.0) "l1") (okf (dsp/dsp-lufs ln 44100.0) "l2")
+                                                    (okf (dsp/dsp-lufs s997 48000.0) "l3")))))))
+
+;; Embedded verifier (part 1: shared helpers, IIR, FIR and convolution checks against scipy.signal and numpy).
+(def- oracle-py-part1 () -> str
+  "import os, sys, importlib
+import numpy as np
+import scipy.signal as ss
+D = sys.argv[1]
+def gen(n, seed):
+    out = np.empty(n, dtype=np.float64)
+    s = seed
+    for i in range(n):
+        s = (s * 1103515245 + 12345) & 0x7fffffff
+        out[i] = (s % 20000) / 10000.0 - 1.0
+    return out
+def rd(name):
+    return np.fromfile(os.path.join(D, name), dtype='<f8')
+max_errs = {}
+def chk(cat, got, ref, tol, label, rel=True):
+    got = np.asarray(got, dtype=np.float64).ravel(); ref = np.asarray(ref, dtype=np.float64).ravel()
+    if got.shape != ref.shape:
+        raise AssertionError(label + ': shape ' + str(got.shape) + ' vs ' + str(ref.shape))
+    den = max(float(np.max(np.abs(ref))), 1e-300) if rel else 1.0
+    err = float(np.max(np.abs(got - ref))) / den if got.size else 0.0
+    max_errs[cat] = max(max_errs.get(cat, 0.0), err)
+    if not np.isfinite(err) or err > tol:
+        raise AssertionError(label + ': err=' + repr(err) + ' > tol=' + repr(tol))
+x = gen(6000, 101)
+refs = []
+for order in range(1, 17):
+    for fc in (100.0, 1000.0, 5000.0, 20000.0):
+        refs.append(ss.butter(order, fc, btype='lowpass', fs=48000.0, output='sos').ravel())
+        refs.append(ss.butter(order, fc, btype='highpass', fs=48000.0, output='sos').ravel())
+bref = np.concatenate(refs)
+bgot = rd('butter.bin')
+chk('butter_sos', bgot, bref, 1e-13, 'butter orders 1..16', rel=False)
+print('ORACLE_EXACT butter_sos=' + str(int(np.sum(bgot == bref))) + '/' + str(bref.size))
+s8 = ss.butter(8, 1000.0, fs=48000.0, output='sos'); s16 = ss.butter(16, 5000.0, btype='highpass', fs=48000.0, output='sos')
+s5 = ss.butter(5, 300.0, fs=2000.0, output='sos')
+chk('sosfilt', rd('sosfilt8.bin'), ss.sosfilt(s8, x), 1e-12, 'sosfilt 8')
+chk('sosfilt', rd('sosfilt16.bin'), ss.sosfilt(s16, x), 1e-12, 'sosfilt 16')
+chk('sosfiltfilt', rd('filtfilt8.bin'), ss.sosfiltfilt(s8, x), 1e-12, 'sosfiltfilt 8')
+chk('sosfiltfilt', rd('filtfilt5.bin'), ss.sosfiltfilt(s5, x), 1e-12, 'sosfiltfilt 5')
+chk('sosfilt_zi', rd('zi8.bin'), ss.sosfilt_zi(s8), 1e-13, 'sosfilt_zi 8')
+print('ORACLE_EXACT sosfilt8=' + str(int(np.sum(rd('sosfilt8.bin') == ss.sosfilt(s8, x)))) + '/6000')
+def rbj(kind, fs, f0, q, g):
+    A = 10 ** (g / 40.0); w0 = 2 * np.pi * f0 / fs; c = np.cos(w0); al = np.sin(w0) / (2 * q); sa = 2 * np.sqrt(A) * al
+    if kind == 'lowpass': b = [(1 - c) / 2, 1 - c, (1 - c) / 2]; a = [1 + al, -2 * c, 1 - al]
+    elif kind == 'highpass': b = [(1 + c) / 2, -(1 + c), (1 + c) / 2]; a = [1 + al, -2 * c, 1 - al]
+    elif kind == 'bandpass': b = [al, 0.0, -al]; a = [1 + al, -2 * c, 1 - al]
+    elif kind == 'notch': b = [1.0, -2 * c, 1.0]; a = [1 + al, -2 * c, 1 - al]
+    elif kind == 'allpass': b = [1 - al, -2 * c, 1 + al]; a = [1 + al, -2 * c, 1 - al]
+    elif kind == 'peaking': b = [1 + al * A, -2 * c, 1 - al * A]; a = [1 + al / A, -2 * c, 1 - al / A]
+    elif kind == 'lowshelf':
+        b = [A * ((A + 1) - (A - 1) * c + sa), 2 * A * ((A - 1) - (A + 1) * c), A * ((A + 1) - (A - 1) * c - sa)]
+        a = [(A + 1) + (A - 1) * c + sa, -2 * ((A - 1) + (A + 1) * c), (A + 1) + (A - 1) * c - sa]
+    else:
+        b = [A * ((A + 1) + (A - 1) * c + sa), -2 * A * ((A - 1) + (A + 1) * c), A * ((A + 1) + (A - 1) * c - sa)]
+        a = [(A + 1) - (A - 1) * c + sa, 2 * ((A - 1) - (A + 1) * c), (A + 1) - (A - 1) * c - sa]
+    return np.array(b + a) / a[0]
+bq = [('lowpass', 1000.0, 0.7071, 0.0), ('highpass', 250.0, 1.3, 0.0), ('bandpass', 3000.0, 4.0, 0.0), ('notch', 60.0, 30.0, 0.0),
+      ('allpass', 5000.0, 0.5, 0.0), ('peaking', 1500.0, 1.0, 6.0), ('lowshelf', 200.0, 0.7071, -9.0), ('highshelf', 8000.0, 0.7071, 4.5)]
+chk('rbj_biquads', rd('biquads.bin'), np.concatenate([rbj(k, 48000.0, f, q, g) for (k, f, q, g) in bq]), 1e-13, 'RBJ cookbook biquads')
+itu = np.array([1.53512485958697, -2.69169618940638, 1.19839281085285, 1.0, -1.69065929318241, 0.73248077421585,
+                1.0, -2.0, 1.0, 1.0, -1.99004745483398, 0.99007225036621])
+chk('k_weighting_itu', rd('kweight48.bin'), itu, 1e-9, 'BS.1770 K-weighting at 48 kHz vs ITU table', rel=False)
+fw = [ss.firwin(129, 4000.0, window='hamming', fs=48000.0), ss.firwin(64, 4000.0, window='hann', fs=48000.0),
+      ss.firwin(101, [3000.0, 9000.0], window='blackman', pass_zero=False, fs=48000.0),
+      ss.firwin(81, 6000.0, window=('kaiser', 8.6), pass_zero=False, fs=48000.0),
+      ss.firwin(151, [2000.0, 5000.0], window=('kaiser', 5.0), pass_zero=True, fs=48000.0),
+      ss.firwin(33, 9000.0, window='boxcar', fs=48000.0), ss.firwin(255, 1000.0, width=400.0, fs=48000.0)]
+chk('firwin', rd('firwin.bin'), np.concatenate(fw), 1e-14, 'firwin windows and bands', rel=False)
+ko = []
+for (r, w) in ((80.0, 1000.0), (40.0, 3000.0), (120.0, 250.0)):
+    nt, beta = ss.kaiserord(r, w / 24000.0); ko += [float(nt), beta]
+chk('kaiserord', rd('kaiserord.bin'), ko, 1e-12, 'kaiserord')
+h = ss.firwin(129, 4000.0, fs=48000.0)
+chk('lfilter_fir', rd('lfilter.bin'), ss.lfilter(h, [1.0], x), 1e-13, 'FIR vs lfilter')
+a = gen(20000, 11); b = gen(3001, 12)
+full = np.convolve(a, b)
+chk('fft_convolve', rd('conv_full.bin'), full, 1e-12, 'overlap-add vs np.convolve (direct)')
+chk('fft_convolve', rd('conv_full.bin'), ss.oaconvolve(a, b), 1e-12, 'overlap-add vs scipy oaconvolve')
+chk('direct_convolve', rd('conv_direct.bin'), full, 1e-13, 'direct convolution vs np.convolve')
+chk('fft_convolve', rd('conv_same.bin'), ss.oaconvolve(a, b, mode='same'), 1e-12, 'same mode')
+chk('fft_convolve', rd('conv_valid.bin'), ss.oaconvolve(a, b, mode='valid'), 1e-12, 'valid mode')
+big = gen(200000, 13); ir = gen(16384, 14) * 0.01
+chk('fft_convolve_16k_ir', rd('conv_big.bin'), np.convolve(big, ir), 1e-12, '16,384-tap IR vs direct np.convolve')
+")
+
+;; Embedded verifier (part 2: resampling, mel, MFCC, YIN and loudness).
+(def- oracle-py-part2 () -> str
+  "x44 = gen(44100, 15)
+for (u, d) in ((160, 147), (147, 160), (3, 1), (1, 3)):
+    chk('resample_poly_scipy', rd('rs_' + str(u) + '_' + str(d) + '.bin'), ss.resample_poly(x44, u, d), 1e-12, 'resample_poly ' + str(u) + '/' + str(d))
+for (u, d) in ((160, 147), (3, 1)):
+    mr = max(u, d)
+    hq = ss.firwin(2 * 32 * mr + 1, 1.0 / mr, window=('kaiser', 14.0))
+    chk('resample_poly_hq', rd('rshq_' + str(u) + '_' + str(d) + '.bin'), ss.resample_poly(x44, u, d, window=hq), 1e-12, 'HQ resample ' + str(u) + '/' + str(d))
+y = rd('rshq_sine.bin'); m = np.arange(y.size); ref = np.sin(2 * np.pi * 1000.0 * m / 48000.0); sl = slice(4000, y.size - 4000)
+snr = 10 * np.log10(np.sum(ref[sl] ** 2) / np.sum((y[sl] - ref[sl]) ** 2))
+print('ORACLE_SNR_DB resample_44k1_48k_1kHz=' + format(snr, '.2f'))
+if not snr > 90.0:
+    raise AssertionError('44.1k -> 48k purity ' + repr(snr) + ' dB <= 90 dB')
+yy = gen(22050, 16)
+def hz_mel(f, htk):
+    f = np.asanyarray(f, dtype=np.float64)
+    if htk: return 2595.0 * np.log10(1.0 + f / 700.0)
+    mels = f / (200.0 / 3); lt = f >= 1000.0
+    return np.where(lt, 15.0 + np.log(np.maximum(f, 1e-300) / 1000.0) / (np.log(6.4) / 27.0), mels)
+def mel_hz(m, htk):
+    m = np.asanyarray(m, dtype=np.float64)
+    if htk: return 700.0 * (10.0 ** (m / 2595.0) - 1.0)
+    return np.where(m >= 15.0, 1000.0 * np.exp((np.log(6.4) / 27.0) * (m - 15.0)), (200.0 / 3) * m)
+def melfb(sr, n_fft, n_mels, fmin, fmax, htk, slaney):
+    fft = np.fft.rfftfreq(n=n_fft, d=1.0 / sr)
+    mf = mel_hz(np.linspace(hz_mel(fmin, htk), hz_mel(fmax, htk), n_mels + 2), htk)
+    fd = np.diff(mf); ramps = np.subtract.outer(mf, fft); w = np.zeros((n_mels, fft.size))
+    for i in range(n_mels):
+        w[i] = np.maximum(0, np.minimum(-ramps[i] / fd[i], ramps[i + 2] / fd[i + 1]))
+    if slaney: w *= (2.0 / (mf[2:n_mels + 2] - mf[:n_mels]))[:, None]
+    return w
+fb = melfb(22050.0, 2048, 128, 0.0, 11025.0, False, True)
+chk('mel_filterbank', rd('melfb.bin'), fb, 1e-12, 'Slaney mel filterbank (numpy)')
+chk('mel_filterbank', rd('melfb_htk.bin'), melfb(16000.0, 400, 26, 20.0, 8000.0, True, False), 1e-12, 'HTK mel filterbank (numpy)')
+pad = np.pad(yy, 1024); nfr = 1 + (pad.size - 2048) // 512
+win = 0.5 + 0.5 * np.cos(np.linspace(-np.pi, np.pi, 2049)[:2048])
+frames = np.stack([pad[f * 512:f * 512 + 2048] * win for f in range(nfr)])
+S = np.abs(np.fft.rfft(frames, axis=1)) ** 2
+chk('stft_power', rd('stft_power.bin'), S, 1e-12, 'centered STFT power (numpy.fft)')
+M = S @ fb.T
+chk('mel_spectrogram', rd('mel.bin'), M, 1e-12, 'mel spectrogram (numpy)')
+db = 10.0 * np.log10(np.maximum(1e-10, M)); db = np.maximum(db, db.max() - 80.0)
+chk('power_to_db', rd('mel_db.bin'), db, 1e-12, 'power_to_db')
+import scipy.fft as sf
+chk('mfcc', rd('mfcc.bin'), sf.dct(db, type=2, norm='ortho', axis=1)[:, :20], 1e-12, 'MFCC (scipy.fft.dct ortho)')
+try:
+    lr = importlib.import_module('librosa')
+    lfb = lr.filters.mel(sr=22050, n_fft=2048, n_mels=128, fmin=0.0, fmax=11025.0, htk=False, norm='slaney', dtype=np.float64)
+    chk('librosa_mel', rd('melfb.bin'), lfb, 1e-12, 'librosa.filters.mel')
+    LS = np.abs(lr.stft(yy, n_fft=2048, hop_length=512, center=True, pad_mode='constant', dtype=np.complex128)) ** 2
+    LM = lr.feature.melspectrogram(S=LS, sr=22050, n_fft=2048, n_mels=128, fmin=0.0, fmax=11025.0, htk=False, norm='slaney', dtype=np.float64)
+    chk('librosa_mel', rd('mel.bin'), LM.T, 1e-12, 'librosa.feature.melspectrogram')
+    LF = lr.feature.mfcc(S=lr.power_to_db(LM, ref=1.0, amin=1e-10, top_db=80.0), n_mfcc=20, dct_type=2, norm='ortho')
+    chk('librosa_mfcc', rd('mfcc.bin'), LF.T, 1e-12, 'librosa.feature.mfcc')
+except ImportError:
+    print('[SKIP] exp_dsp oracle librosa mel/MFCC parity: librosa not installed')
+cases = []
+for f in (110.0, 146.83, 220.0, 261.63, 440.0, 659.25, 880.0, 1000.0, 1318.5, 1661.22, 1760.0):
+    cases += [(f, 48000.0, 1), (f, 48000.0, 6)]
+for f in (110.0, 220.0, 440.0, 880.0, 1760.0):
+    cases += [(f, 44100.0, 1), (f, 44100.0, 6)]
+est = rd('yin.bin'); yerr = max(abs(e - c[0]) for e, c in zip(est, cases))
+max_errs['yin_abs_hz'] = yerr
+if not yerr < 0.1:
+    raise AssertionError('YIN error ' + repr(yerr) + ' Hz >= 0.1 Hz')
+lu = rd('lufs.bin')
+max_errs['lufs_sine_vs_minus3.01'] = abs(lu[2] + 3.01)
+if abs(lu[2] + 3.01) > 0.02:
+    raise AssertionError('0 dBFS 997 Hz sine loudness ' + repr(lu[2]))
+try:
+    pl = importlib.import_module('pyloudnorm')
+    ln = gen(96000, 17) * 0.3
+    chk('lufs_pyloudnorm', lu[0:2], [pl.Meter(48000, filter_class='DeMan').integrated_loudness(ln),
+                                    pl.Meter(44100, filter_class='DeMan').integrated_loudness(ln)], 1e-9, 'LUFS vs pyloudnorm DeMan', rel=False)
+except ImportError:
+    print('[SKIP] exp_dsp oracle pyloudnorm LUFS parity: pyloudnorm not installed')
+for k in sorted(max_errs):
+    print('ORACLE_MAX_ERR ' + k + '=' + format(max_errs[k], '.3e'))
+print('SCIPY_ORACLE_PASS')
+")
+
+;; Returns the first candidate interpreter that imports numpy and scipy.signal, else nil.
+(def- probe-python ((cands (list str))) -> (? str) (!fs-ro !exec)
+  (if (null cands)
+    nil
+    (let ((p (car cands)))
+      (if (and (fx> (len p) 0) (sh/exec-p p) (fx= (at (sh/exec-cmd (list p "-c" "import numpy, scipy.signal") "") 0) 0))
+        p
+        (probe-python (cdr cands))))))
+
+;; Python with numpy + scipy: ALIEN_PYTHON_BIN first, then python3 on PATH, then /usr/bin/python3.
+(def- find-python () -> (? str) (!fs-ro !exec)
+  (let* ((env-py (sh/getenv "ALIEN_PYTHON_BIN")) (path-py (sh/which "python3")))
+    (probe-python (append (if (and (stringp env-py) (fx> (len env-py) 0)) (list env-py) nil)
+                          (append (if (and (stringp path-py) (fx> (len path-py) 0)) (list path-py) nil) (list "/usr/bin/python3"))))))
+
+;; Runs the live scipy.signal oracle, or prints [SKIP] when no Python with numpy + scipy exists.
+(def main () -> str (!io !fs !exec)
+  (let ((py (find-python)))
+    (if (null py)
+      (progn (print "[SKIP] exp_dsp scipy.signal oracle: python3 with numpy and scipy not found") "DSP_ORACLE_SKIP")
+      (let ((td (sh/mktemp-dir "dsp_oracle")))
+        (if (null td)
+          (error "exp_dsp_oracle: failed to create temp dir")
+          (let* ((_1 (dump-filters td))
+                 (_2 (dump-conv-resample td))
+                 (_3 (dump-spectral td))
+                 (script (sh/path-join td "verify.py"))
+                 (_w (write-file script (cat (oracle-py-part1) (oracle-py-part2))))
+                 (env (list (cons "OPENBLAS_NUM_THREADS" "1") (cons "OMP_NUM_THREADS" "1") (cons "MKL_NUM_THREADS" "1")
+                            (cons "NUMBA_CACHE_DIR" td)))
+                 (r (sh/exec-in-dir td env (list py script td) ""))
+                 (out (cat (at r 1) (at r 2)))
+                 (_rm (sh/rm-rf td)))
+            (if (and (fx= (at r 0) 0) (s/contains out "SCIPY_ORACLE_PASS"))
+              (progn (print (s/rstrip-nl out)) "DSP_ORACLE_OK")
+              (error (cat "exp_dsp_oracle FAILED (rc=" (str (at r 0)) "):\n" out)))))))))

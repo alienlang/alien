@@ -7,12 +7,12 @@
 ;;;   GPTOSS_TOKENS_OUT=/tmp/gpt_oss_gen_ids.txt       (generate mode)
 ;;;   GPTOSS_MAX_NEW=384                               (generate mode)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.gpt_oss_serve :as go)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.cuda_xform_ops :as xf)
+(import ml.gpt_oss_serve :as go)
 
 (def must (name res)
   (if (and (pairp res) (eq (car res) 'ok))

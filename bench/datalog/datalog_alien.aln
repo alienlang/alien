@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; bench/datalog/datalog_alien.aln -- Alien -O2 benchmark arm calling the real general-purpose
-;;; exp.datalog stratified semi-naive fixpoint engine.
+;;; datalog stratified semi-naive fixpoint engine.
 ;;; Usage: datalog_alien <tc|andersen|sg> <dir> <reps> [verify_out]
 
 (import result :as r)
 (import macros)
-(import exp.str :as s)
-(import exp.datalog :as dl)
-(import exp.datalog_ast :as ast)
+(import str :as s)
+(import datalog :as dl)
+(import datalog_ast :as ast)
 
 ;; Parses a non-negative integer from s[i..end).
 (def- parse-u ((src str) (i i64) (end i64) (acc i64)) -> i64

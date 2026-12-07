@@ -19,7 +19,7 @@
         confidentiality/integrity counters: NOT YET IMPLEMENTED in shipped `lib/acr_quic*.aln`
         (which currently uses a raw-Ed25519 handshake).
   - Sections 4-6: [Hand-Modeled Implementation-Aligned Parser/Padding Spec] aligned with
-    `lib/exp/asn1.aln` (`read-length`, `integer-ok?`) and `lib/exp/crypto.aln` /
+    `lib/asn1.aln` (`read-length`, `integer-ok?`) and `lib/crypto.aln` /
     `lib/acr_tls_crypto.aln` (`rsa-pkcs1-sha256-verify-impl`, `rsa-pss-sha256-verify-impl`).
 
   What is proved:
@@ -54,7 +54,7 @@
      - Strict `(space, keyPhase, pn)` and `(space, pn)` uniqueness, and explicit exclusion of
        Initial space from confidentiality and peer-authentication claims.
   4-6. [Implementation-Aligned] ASN.1 DER Canonicality & RSA Padding Strictness:
-     - DER length canonicality (general X.690 `1 <= k <= 126` AND `lib/exp/asn1.aln` `read-length`
+     - DER length canonicality (general X.690 `1 <= k <= 126` AND `lib/asn1.aln` `read-length`
        `1 <= k <= 4` subset): short form `< 128`, long form `>= 128` with no leading zero byte,
        rejection of indefinite `0x80` and non-minimal encodings, and uniqueness.
      - DER INTEGER minimal two's-complement canonicality: rejects empty, redundant `0x00`, and
@@ -1436,7 +1436,7 @@ def derLenDecode : List Nat -> Option Nat
       some (beVal rest)
     else none
 
-/-- Implementation-exact DER length decoder matching `lib/exp/asn1.aln` (`read-length`):
+/-- Implementation-exact DER length decoder matching `lib/asn1.aln` (`read-length`):
     restricts long-form length octets to `1 <= k <= 4` (`129 <= hdr <= 132`). -/
 def derLenDecodeU32 : List Nat -> Option Nat
   | [] => none
@@ -1548,7 +1548,7 @@ theorem derLen_canonical_unique (bs1 bs2 : List Nat) (n : Nat)
       · contradiction
     · contradiction
 
-/-- Canonicality / uniqueness for `lib/exp/asn1.aln`'s `k <= 4` DER length decoder. -/
+/-- Canonicality / uniqueness for `lib/asn1.aln`'s `k <= 4` DER length decoder. -/
 theorem derLenDecodeU32_canonical_unique (bs1 bs2 : List Nat) (n : Nat)
     (h1 : derLenDecodeU32 bs1 = some n) (h2 : derLenDecodeU32 bs2 = some n) :
     bs1 = bs2 :=
@@ -1558,7 +1558,7 @@ theorem derLenDecodeU32_canonical_unique (bs1 bs2 : List Nat) (n : Nat)
 -- Section 5: ASN.1 DER INTEGER Minimal Two's-Complement Canonicality
 -- ============================================================================
 
-/-- DER INTEGER validity predicate matching X.690 Section 8.3 and `lib/exp/asn1.aln` (`integer-ok?`). -/
+/-- DER INTEGER validity predicate matching X.690 Section 8.3 and `lib/asn1.aln` (`integer-ok?`). -/
 def derIntValid (bs : List Nat) : Prop :=
   bs ≠ [] /\
   (forall b, b ∈ bs -> b < 256) /\

@@ -62,8 +62,8 @@ Alien compiles pure S-expression ASTs through one portable SSA compiler (**AIR**
 - **Self-Hosted, Zero-Dependency & Deterministic (`0 libc`, 15 Native Tools)**:
   - The entire 184-module compiler (`164` core + `20` opt-in ACR), all 15 native tools, and Alien-native dev tooling (LSP, flamegraph profiler, shrinking property tester, fuzzer, formatter, warm daemon) run with zero external runtime dependencies.
   - Every build certifies a **Stage-2 == Stage-3 fixed point**: the compiler compiles itself twice and both outputs are byte-identical ([what this means](#quickstart)).
-- **Full Stack on One Language (`exp.*`, `0` Core Bytes Added)**:
-  - Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](ALIEN-DB-GUIDE.md)), web servers and RPC ([AlienWeb](ALIEN-WEB-GUIDE.md)), native iOS/Android UI ([AlienTouch](EXP-TOUCH.md)), full-stack ML ([Alien-ML](ML-GUIDE.md)), and columnar analytics ([AlienDW](ALIEN-DW-GUIDE.md)).
+- **Full Stack on One Language (`*`, `0` Core Bytes Added)**:
+  - Opt-in modules extend Alien to embedded/distributed databases ([AlienDB](ALIEN-DB-GUIDE.md)), web servers and RPC ([AlienWeb](ALIEN-WEB-GUIDE.md)), native iOS/Android UI ([AlienTouch](TOUCH.md)), full-stack ML ([Alien-ML](ML-GUIDE.md)), and columnar analytics ([AlienDW](ALIEN-DW-GUIDE.md)).
   - Adds zero bytes to core Alien binaries that do not import them.
 
 ---
@@ -665,7 +665,7 @@ build/alien --acr -O2 --lib-dir lib --acr-workers 4 --file tcp_echo.aln --run ma
 ## Where to Go Next
 
 - **[Language Guide](language-guide.md)**: Full syntax, type system, ADTs, traits, macros, affine `!T`, arenas, 3-layer error handling, and [Coding Best Practices](language-guide.md#coding-best-practices).
-- **[API & Builtins Reference](api-reference.md)**: Complete reference for builtins, collections, SIMD vectors, syscalls, `lib/macros.aln`, `lib/result.aln`, and `lib/exp/`.
+- **[API & Builtins Reference](api-reference.md)**: Complete reference for builtins, collections, SIMD vectors, syscalls, `lib/macros.aln`, `lib/result.aln`, and `lib/`.
 - **[CLI & Tooling](cli-and-tooling.md)**: Every `alien` flag, warm compile daemon, incremental `.xao` builds, `--render`, LSP, flamegraph profiler, and property tester.
 - **[Concurrency Guide](concurrency-guide.md)** & **[ACR Runtime Reference](ACR.md)**: Fork-join parallelism, stock OS-thread actors, and `--acr` M:N green actors.
 - **[Multi-Target & C-ABI Guide](MULTI-TARGET.md)**: All 10 targets, C-ABI FFI, Apple XCFramework and Android AAR embedding.

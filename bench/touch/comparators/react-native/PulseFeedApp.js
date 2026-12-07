@@ -1,6 +1,6 @@
 // bench/touch/comparators/react-native/PulseFeedApp.js
 //
-// Standalone React Native `pulse_feed` comparator for the docs/EXP-TOUCH.md
+// Standalone React Native `pulse_feed` comparator for the docs/TOUCH.md
 // §9 matched device benchmark (iPhone + Pixel 120 Hz). Uses the stock React
 // Native FlatList API over the same 10,000-row virtualized feed + header +
 // filter Switch + search TextInput + row-tap bump counter.

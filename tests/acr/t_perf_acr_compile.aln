@@ -1,7 +1,7 @@
 ;;; tests/acr/t_perf_acr_compile.aln -- ACR compile-speed, tree-shaking, CFG soundness, and delegation test
 ;;; Run: build/alien-run --lib-dir lib tests/acr/t_perf_acr_compile.aln (make test-acr runs it after run-acr-tests.aln)
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Abort with a descriptive error if ok is falsy.
 (def- assert-ok ((label str) ok)
@@ -67,7 +67,7 @@
     (assert-ok (cat label " data starts past the code pages") (fx>= data-va (fx+ code-va (fx* (fx/ (fx+ code-sz 65535) 65536) 65536))))
     (assert-ok (cat label " file ends with the data segment") (fx= (len img) (fx+ data-off data-sz)))))
 
-;; Locates qemu-aarch64: $QEMU_AARCH64 when it names a safe executable (exp.sh/safe-exe-p), else exp.sh/which (the
+;; Locates qemu-aarch64: $QEMU_AARCH64 when it names a safe executable (sh/safe-exe-p), else sh/which (the
 ;; system directories, then PATH entries such as ~/bin); "" when none is found.
 (def- find-qemu-a64 () -> str (!fs-ro !exec)
   (let* ((env (sh/getenv-or "QEMU_AARCH64" ""))

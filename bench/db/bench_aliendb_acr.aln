@@ -2,8 +2,8 @@
 ;;; Compile with: build/alien --acr -O2 --lib-dir lib --file bench/db/bench_aliendb_acr.aln --run main
 ;;; Measures partitioned PK lookups and writes across 1..32 shards, verifying exact checksums.
 
-(import exp.db.types)
-(import exp.db.dsl :as dsl)
+(import db.types)
+(import db.dsl :as dsl)
 
 (dsl/deftable ShAcct
   (:id 1)

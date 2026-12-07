@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Auto-generate mobile-friendly (640px) docs/assets/alienweb-protocols.svg from bench/web/results_protocols.json.
 ;;; Usage: ./bench/web/render_svg.aln [--check] [results_protocols.json] [out.svg]
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.str :as text)
+(import sh :as sh)
+(import sjson :as sj)
+(import str :as text)
 
 ;; Escape special XML characters in dynamic text nodes.
 (def- xml-esc-loop ((s str) (i i64) (n i64) (acc str)) -> str

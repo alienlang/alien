@@ -1,0 +1,137 @@
+;;; tests/peg_r76_regress_test.aln -- Round-76 peg regressions: UTF-8-safe clipped quotes, the clipped rule
+;;; name of a missing '<-' diagnostic, and max-steps reported when a literal's step charge overruns the budget.
+;;;
+;;; Every case runs under xa-try, so a raise is reported as a failure instead of aborting the suite.
+;;; Usage: build/alien -O2 --strict-types --caps try --lib-dir lib --file tests/peg_r76_regress_test.aln --run main
+
+(import result :as r)
+(import peg :as peg)
+
+;; Builds n copies of byte b without per-byte allocation.
+(def- fill ((b i64) (n i64)) -> str
+  (bytes-from-tvec (u8-vec-make n b) 0 n))
+
+;; Writes the bytes of unit (cycled) into lanes i.. of v.
+(def- cycle-into ((unit (vec i64)) (i i64) (v !u8-vec)) -> u8-vec
+  (if (fx= i (u8-vec-len v)) v (cycle-into unit (fx+ i 1) (u8-vec-set v i (vec-ref unit (fxmod i (vec-len unit)))))))
+
+;; prefix followed by k copies of the UTF-8 sequence unit.
+(def- utf8-run ((prefix str) (unit (vec i64)) (k i64)) -> str
+  (let ((n (fx* k (vec-len unit))))
+    (cat prefix (bytes-from-tvec (cycle-into unit 0 (u8-vec-make n 0)) 0 n))))
+
+;; Number of continuation bytes a UTF-8 lead byte b announces, or -1 for a byte that cannot start a sequence.
+(def- utf8-tail ((b i64)) -> i64
+  (cond ((fx< b 128) 0) ((fx< b 194) -1) ((fx< b 224) 1) ((fx< b 240) 2) ((fx< b 245) 3) (t -1)))
+
+;; True when s[i..) is well-formed UTF-8 (each lead byte followed by its continuation bytes).
+(def- utf8-valid? ((s str) (i i64)) -> bool
+  (if (fx>= i (len s)) t
+    (let ((k (utf8-tail (byte s i))))
+      (and (fx>= k 0) (fx<= (fx+ i k) (fx- (len s) 1)) (utf8-cont? s (fx+ i 1) k) (utf8-valid? s (fx+ i (fx+ k 1)))))))
+
+;; True when the k bytes from i are continuation bytes (10xxxxxx).
+(def- utf8-cont? ((s str) (i i64) (k i64)) -> bool
+  (or (fx= k 0) (and (fx= (fxand (byte s i) 192) 128) (utf8-cont? s (fx+ i 1) (fx- k 1)))))
+
+;; True when thunk f returns t without raising.
+(def- safe? ((f (fn () bool))) -> bool (!try)
+  (let ((tr (xa-try f)))
+    (and (eq (vec-ref tr 0) 'ok) (equal (vec-ref tr 1) t))))
+
+;; True when the clipped quote q... inside message e keeps exactly keep bytes of q and e is valid UTF-8 and short.
+(def- clipped? ((e str) (q str) (keep i64)) -> bool
+  (let ((i (string-find e (cat (sub q 0 keep) "...") 0)))
+    (and (fx>= i 0) (utf8-valid? e 0) (fx<= (len e) 1024))))
+
+;; True when a compile result is an Err whose message clips q to keep bytes.
+(def- compile-clip? ((res (r/Result peg/PegGrammar str)) (q str) (keep i64)) -> bool
+  (match res ((r/Ok _) nil) ((r/Err e) (clipped? e q keep))))
+
+;; True when a parse result is an Err whose formatted message clips q to keep bytes.
+(def- parse-clip? ((res (r/Result peg/PegNode peg/PegError)) (q str) (keep i64)) -> bool
+  (match res ((r/Ok _) nil) ((r/Err e) (clipped? (peg/peg-format-error e) q keep))))
+
+;; Every caller-quoting diagnostic for name q, each clipped to keep bytes.
+(def- all-quotes? ((q str) (keep i64)) -> bool
+  (let ((co (peg/default-compile-opts)) (po (peg/pegparseopts-with-start-rule (peg/default-parse-opts) q)))
+    (and (compile-clip? (peg/peg-compile-rules (list (peg/p-rule q (peg/p-lit "a"))) co) q keep)
+         (compile-clip? (peg/peg-compile-rules (list (peg/p-rule "S" (peg/p-ref q))) co) q keep)
+         (compile-clip? (peg/peg-compile-rules (list (peg/p-rule "S" (peg/p-cap q (peg/p-lit "a")))) co) q keep)
+         (compile-clip? (peg/peg-compile-rules (list (peg/p-rule "S" (peg/p-lit "a"))) (peg/pegcompileopts-with-start-rule co q))
+           q keep)
+         (match (peg/peg-compile "S <- 'a'")
+           ((r/Ok g) (parse-clip? (peg/peg-parse-opts g "a" po) q keep))
+           (_ nil)))))
+
+;; L1: clipping at byte 256 split a code point: 86 3-byte euro signs (258 bytes) left a lone 0xE2 lead byte before
+;; "...". The cut now backs off to the code point start (255 bytes) for 2-, 3- and 4-byte sequences on every quoting
+;; path, keeps a boundary cut at 256 bytes, and still clips ASCII names at exactly 256 bytes.
+(def- utf8-clip? () -> bool
+  (and (all-quotes? (utf8-run "" (vec 226 130 172) 86) 255)
+       (all-quotes? (utf8-run "a" (vec 240 159 152 128) 64) 253)
+       (all-quotes? (utf8-run "" (vec 195 169) 129) 256)
+       (all-quotes? (utf8-run "ab" (vec 195 169) 128) 256)
+       (all-quotes? (fill 110 300) 256)))
+
+;; L2: a 260,000-byte identifier with no '<-' produced a 260,072-byte diagnostic quoting the whole name; it is clipped
+;; to 256 bytes now, and the message keeps its position and wording.
+(def- missing-arrow? () -> bool
+  (match (peg/peg-compile (fill 120 260000))
+    ((r/Ok _) nil)
+    ((r/Err e) (and (fx<= (len e) 1024) (fx>= (string-find e "col 260001: expected '<-' after rule name 'xxxx" 0) 0)
+                    (clipped? e (fill 120 260000) 256)))))
+
+;; Parse options and compile options with max-steps m.
+(def- step-opts ((m i64)) -> (pair peg/PegCompileOpts peg/PegParseOpts)
+  (let ((lim (peg/peglimits-with-max-steps (peg/default-peg-limits) m)))
+    (cons (peg/pegcompileopts-with-limits (peg/default-compile-opts) lim)
+          (peg/pegparseopts-with-limits (peg/default-parse-opts) lim))))
+
+;; Formatted outcome of parsing inp with S <- 'lit' under max-steps m ("ok" on a match).
+(def- lit-parse ((lit str) (inp str) (m i64)) -> str
+  (let ((o (step-opts m)))
+    (match (peg/peg-compile-opts (cat "S <- '" lit "'\n") (car o))
+      ((r/Err e) (cat "compile: " e))
+      ((r/Ok g) (match (peg/peg-parse-opts g inp (cdr o)) ((r/Ok _) "ok") ((r/Err e) (peg/peg-format-error e)))))))
+
+;; Outcome of finding all matches of S <- 'lit' in inp under max-steps m ("ok" when the scan completes).
+(def- lit-find ((lit str) (inp str) (m i64)) -> str
+  (let ((o (step-opts m)))
+    (match (peg/peg-compile-opts (cat "S <- '" lit "'\n") (car o))
+      ((r/Err e) (cat "compile: " e))
+      ((r/Ok g) (match (peg/peg-find-all-opts g inp (cdr o)) ((r/Ok _) "ok") ((r/Err e) (peg/peg-format-error e)))))))
+
+;; True when outcome s reports the step limit.
+(def- steps? ((s str)) -> bool (fx>= (string-find s "max-steps exceeded" 0) 0))
+
+;; True when outcome s is an ordinary mismatch expecting the literal.
+(def- mismatch? ((s str)) -> bool (and (not (steps? s)) (fx>= (string-find s "expected \"aaa" 0) 0)))
+
+;; L3: a failing literal whose 1 + len/16 step charge overran max-steps unwound to the bottom of the stack and was
+;; reported as a mismatch (a 10 KB literal under max-steps 10), and a find-all scan whose last attempt overran it
+;; completed. A 16-byte literal (2 steps) now needs exactly one step more per attempt than a 15-byte one (1 step).
+(def- step-overrun? () -> bool
+  (let ((a15 (fill 97 15)) (a16 (fill 97 16)) (a10k (fill 97 10240)))
+    (and (steps? (lit-parse a10k "x" 10)) (mismatch? (lit-parse a10k "x" 1000))
+         (steps? (lit-parse a15 "x" 2)) (mismatch? (lit-parse a15 "x" 3))
+         (steps? (lit-parse a16 "x" 3)) (mismatch? (lit-parse a16 "x" 4))
+         (steps? (lit-find a10k "x" 700)) (equal (lit-find a10k "x" 1400) "ok")
+         (steps? (lit-find a15 "x" 6)) (equal (lit-find a15 "x" 7) "ok")
+         (steps? (lit-find a16 "x" 8)) (equal (lit-find a16 "x" 9) "ok")
+         (steps? (lit-find a16 "" 3)) (equal (lit-find a16 "" 4) "ok")
+         (equal (lit-parse a16 a16 100) "ok"))))
+
+;; Runs every case and returns the suite marker or the failing case names.
+(def main () -> str (!try)
+  (let* ((cases (list (cons "L1 UTF-8 clip" (safe? utf8-clip?))
+                      (cons "L2 missing arrow quote" (safe? missing-arrow?))
+                      (cons "L3 literal step overrun" (safe? step-overrun?))))
+         (bad (filter-names cases nil)))
+    (if (null bad) "PEG_R76_OK ALL_TESTS_PASSED" (cat "FAIL: " (string-join bad ", ")))))
+
+;; Names of the failed cases, in order.
+(def- filter-names ((cs (list (pair str bool))) (acc (list str))) -> (list str)
+  (cond ((null cs) (reverse acc))
+        ((cdr (car cs)) (filter-names (cdr cs) acc))
+        (t (filter-names (cdr cs) (cons (car (car cs)) acc)))))

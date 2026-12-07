@@ -1,13 +1,13 @@
-;;; tests/web/auth_test.aln -- Pure (--caps none --strict-types) test suite for exp.web.auth
+;;; tests/web/auth_test.aln -- Pure (--caps none --strict-types) test suite for web.auth
 ;;; Run with:
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/auth_test.aln --run main
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/web/auth_test.aln --run main
 
 (import result :as res)
-(import exp.crypto :as crypto)
-(import exp.web.types :as wt)
-(import exp.web.mw :as mw)
-(import exp.web.auth :as auth)
+(import crypto :as crypto)
+(import web.types :as wt)
+(import web.mw :as mw)
+(import web.auth :as auth)
 
 ;; Fail loudly with label if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool
@@ -392,7 +392,7 @@
                (bad (cat (sub ctok 0 (fx- m 1)) (bytes-byte (fx+ (byte ctok (fx- m 1)) 1)))))
           (and (auth/csrf-verify secret "s" ctok ctok) (not (auth/csrf-verify secret "s" bad bad))))))))
 
-;; Run all exp.web.auth tests.
+;; Run all web.auth tests.
 (def main () -> i64
   (if (and (test-ct-eq) (test-jwt-hs256) (test-csrf) (test-pkce) (test-rate-limiter)
            (test-w4-jwt) (test-w4-ratelimit-csrf-pkce) (test-w4-csrf-form-ct) (test-m4-jwt-strict))

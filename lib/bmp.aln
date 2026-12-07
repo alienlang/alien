@@ -1,0 +1,321 @@
+;;; Pure Windows BMP v3/v4/v5 and OS/2 core BMP with BMP24/BMP32 writers and bounded Netpbm adapters.
+
+(module bmp
+  (export bmp-decode bmp-decode-opts bmp-encode bmp-encode-opts pnm-decode pnm-decode-opts pnm-encode pnm-encode-opts)
+  (import result :as res)
+  (import image :as img)
+  (import image_codec :as c)
+  (import bmp_rle :as rle)
+
+  ;; Checked BMP header and file geometry, prior to loading tables or allocating the output.
+  (struct Spec (s str) (first i64) (end i64) (dib i64) (width i64) (height i64) (top-down bool)
+               (bpp i64) (codec i64) (colors i64) (bytes i64) (stride i64))
+
+  ;; One contiguous bitfield, pre-normalized to avoid per-pixel shifts over attacker-controlled ranges.
+  (struct Field (shift i64) (max i64))
+
+  ;; Four nonoverlapping channel fields; missing alpha uses a default of 255.
+  (struct Masks (r Field) (g Field) (b Field) (a Field))
+
+  ;; Recognizes BMP depths supported by the packed raster decoder.
+  (def- supported ((bits i64) (codec i64) (top bool)) -> bool
+    (cond ((fx= codec 0) (or (fx= bits 1) (fx= bits 4) (fx= bits 8) (fx= bits 16) (fx= bits 24) (fx= bits 32)))
+          ((fx= codec 1) (and (not top) (fx= bits 8)))
+          ((fx= codec 2) (and (not top) (fx= bits 4)))
+          ((or (fx= codec 3) (fx= codec 6)) (or (fx= bits 16) (fx= bits 32)))
+          (t nil)))
+
+  ;; Computes the palette size only for a supported indexed depth.
+  (def- colors ((bits i64) (used i64)) -> i64
+    (cond
+      ((fx> bits 8) 0)
+      ((fx= used 0) (fxshl 1 bits))
+      (t used)))
+
+  ;; Validates layout arithmetic before constructing a descriptor or allocating raster buffers.
+  (def- layout ((s str) (off i64) (end i64) (dib i64) (lim c/CodecLimits)) -> (res/Result Spec str)
+    (let* ((core (fx= dib 12))
+           (w (if core (c/u16le s 18) (c/signed32 (c/u32le s 18))))
+           (raw-h (if core (c/u16le s 20) (c/signed32 (c/u32le s 22))))
+           (top (fx< raw-h 0)) (h (if top (fx- 0 raw-h) raw-h))
+           (planes (c/u16le s (if core 22 26))) (bits (c/u16le s (if core 24 28)))
+           (codec (if core 0 (c/u32le s 30))) (n (c/raster-bytes w h lim)))
+      (if (or (not (fx= planes 1)) (fx< n 0) (not (supported bits codec top)))
+        (res/Err "bmp: invalid raster geometry or unsupported bit depth/compression")
+        (let* ((used (if core 0 (c/u32le s 46))) (nc (colors bits used))
+               (compressed (or (fx= codec 1) (fx= codec 2)))
+               (image-bytes (if compressed (c/u32le s 34) 0))
+               (stop (if (fx= image-bytes 0) end (fx+ off image-bytes)))
+               (stride (fxshl (fxshr (fx+ (fx* bits w) 31) 5) 2))
+               (table-end (fx+ (fx+ 14 dib) (fx* nc (if core 3 4)))))
+          (cond
+            ((and (fx<= bits 8) (fx> nc (fxshl 1 bits))) (res/Err "bmp: invalid palette size"))
+            ((or (fx< off table-end) (fx> stop end) (fx> off stop)) (res/Err "bmp: invalid pixel offset"))
+            ((and (not compressed) (fx> stride (fx/ (fx- stop off) h))) (res/Err "bmp: truncated pixel data"))
+            (t (res/Ok (make-spec s off stop dib w h top bits codec nc n stride))))))))
+
+  ;; Bounds the DIB and the declared file span, accepting core/info/v2/v3/v4/v5 DIB lengths.
+  (def- header ((s str) (lim c/CodecLimits)) -> (res/Result Spec str)
+    (let ((n (len s)))
+      (if (or (fx< n 26) (fx> n (c/codeclimits-max-input lim)) (not (string-eq-at s 0 "BM")))
+        (res/Err "bmp: invalid or oversized file")
+        (let* ((dib (c/u32le s 14)) (off (c/u32le s 10)) (size (c/u32le s 2))
+               (end (if (fx= size 0) n size)))
+          (if (or (not (or (fx= dib 12) (fx= dib 40) (fx= dib 52) (fx= dib 56) (fx= dib 108) (fx= dib 124)))
+                  (fx> end n) (fx> off end) (fx> (fx+ 14 dib) off))
+            (res/Err "bmp: invalid DIB header or file length")
+            (layout s off end dib lim))))))
+
+  ;; Counts trailing zero bits of a proven nonzero mask.
+  (def- trailing ((bits i64) (n i64)) -> i64
+    (if (fx= (fxand bits 1) 1) n (trailing (fxshr bits 1) (fx+ n 1))))
+
+  ;; Checks that the mask is contiguous and within the pixel word.
+  (def- field ((mask i64) (bits i64)) -> Field
+    (if (or (fx= mask 0) (fx>= mask (fxshl 1 bits))) (make-field 0 0)
+      (let* ((sh (trailing mask 0)) (v (fxshr mask sh)))
+        (make-field sh (if (fx= (fxand v (fx+ v 1)) 0) v 0)))))
+
+  ;; Verifies all active masks and rejects overlapping or non-contiguous channels.
+  (def- checked-masks ((r i64) (g i64) (b i64) (a i64) (bits i64)) -> (res/Result Masks str)
+    (let ((rf (field r bits)) (gf (field g bits)) (bf (field b bits)) (af (field a bits)))
+      (if (or (fx= (field-max rf) 0) (fx= (field-max gf) 0) (fx= (field-max bf) 0)
+              (and (not (fx= a 0)) (fx= (field-max af) 0))
+              (not (fx= (fxand r g) 0)) (not (fx= (fxand (fxor r g) b) 0))
+              (not (fx= (fxand (fxor (fxor r g) b) a) 0)))
+        (res/Err "bmp: invalid or overlapping channel masks") (res/Ok (make-masks rf gf bf af)))))
+
+  ;; Reads masks inline in v4/v5 or immediately after the v3 header. RGB16 defaults to 5:5:5.
+  (def- masks ((sp Spec)) -> (res/Result Masks str)
+    (let ((codec (spec-codec sp))
+          (bits (spec-bpp sp))
+          (sz (spec-dib sp))
+          (s (spec-s sp))
+          (off (spec-first sp)))
+      (cond
+        ((or (fx= codec 3) (fx= codec 6))
+         (let ((alpha (or (fx>= sz 56) (fx= codec 6))))
+           (if (or (fx< off (if alpha 70 66)) (and (fx= codec 6) (fx= (c/u32le s 66) 0)))
+             (res/Err "bmp: truncated bitmap masks")
+             (checked-masks (c/u32le s 54) (c/u32le s 58) (c/u32le s 62) (if alpha (c/u32le s 66) 0) bits))))
+        ((fx= bits 16) (checked-masks 31744 992 31 0 16))
+        (t (checked-masks 16711680 65280 255 0 32)))))
+
+  ;; Scales a checked bitfield to a byte with round-to-nearest.
+  (def- sample ((pixel i64) (f Field) (default i64)) -> i64
+    (let* ((m (field-max f)) (v (fxand (fxshr pixel (field-shift f)) m)))
+      (cond ((fx= m 0) default)
+            ((fx= m 255) v)
+            (t (fx/ (fx+ (fx* v 255) (fxshr m 1)) m)))))
+
+  ;; Converts a packed source word to low-to-high RGBA.
+  (def- word-pixel ((v i64) (m Masks) (alpha i64)) -> i64
+    (fxor (sample v (masks-r m) 0)
+          (fxor (fxshl (sample v (masks-g m) 0) 8)
+                (fxor (fxshl (sample v (masks-b m) 0) 16) (fxshl (sample v (masks-a m) alpha) 24)))))
+
+  ;; Converts a checked BGR triple to packed opaque RGBA.
+  (def- bgr ((s str) (p i64)) -> i64
+    (fxor 4278190080 (fxor (fxshl (byte s p) 16) (fxor (fxshl (byte s (fx+ p 1)) 8) (byte s (fx+ p 2))))))
+
+  ;; Copies the validated BGR/BGR0 palette into packed RGBA words.
+  (def- palette ((s str) (p i64) (stride i64) (i i64) (n i64) (out !i64-vec)) -> i64-vec
+    (if (fx= i n) out
+      (palette s (fx+ p stride) stride (fx+ i 1) n (i64-vec-set out i (bgr s p)))))
+
+  ;; Extracts one MSB-first packed palette index from 1/4/8-bpp rows.
+  (def- read-index ((s str) (p i64) (x i64) (bits i64)) -> i64
+    (cond ((fx= bits 8) (byte s (fx+ p x)))
+          ((fx= bits 4) (fxand (fxshr (byte s (fx+ p (fxshr x 1))) (if (fx= (fxand x 1) 0) 4 0)) 15))
+          (t (fxand (fxshr (byte s (fx+ p (fxshr x 3))) (fx- 7 (fxand x 7))) 1))))
+
+  ;; Looks for actual alpha samples in 32-bit BI_RGB inputs; all-zero legacy reserved bytes imply opacity.
+  (def- reserved-alpha ((s str) (p i64) (end i64)) -> bool
+    (and (fx< p end) (or (not (fx= (byte s p) 0)) (reserved-alpha s (fx+ p 4) end))))
+
+  ;; Supplies the source row without reversing any input buffer.
+  (def- source-row ((sp Spec) (y i64)) -> i64
+    (if (spec-top-down sp) y (fx- (fx- (spec-height sp) 1) y)))
+
+  ;; Resolves one truecolor pixel from an already validated row.
+  (def- true-pixel ((s str) (p i64) (bits i64) (m Masks) (keep-alpha bool)) -> i64
+    (cond ((fx= bits 24) (bgr s p))
+          ((fx= bits 16) (word-pixel (c/u16le s p) m 255))
+          (t (let ((v (c/u32le s p))) (word-pixel v m (if keep-alpha (fxshr v 24) 255))))))
+
+  ;; Walks checked pixels in display order, translating packed rows or RLE indices to RGBA.
+  (def- raster ((sp Spec) (tab i64-vec) (m Masks) (indices u8-vec) (keep-alpha bool)
+                 (out !u8-vec) (x i64) (y i64) (p i64) (i i64)) -> (res/Result img/Image str)
+    (let ((w (spec-width sp)) (h (spec-height sp)) (bits (spec-bpp sp)) (s (spec-s sp)))
+      (cond
+        ((fx= y h) (img/image-make w h 4 8 out))
+        ((fx= x w) (raster sp tab m indices keep-alpha out 0 (fx+ y 1) (row-offset sp indices (fx+ y 1)) i))
+        ((fx<= bits 8)
+         (let ((k (if (fx= (u8-vec-len indices) 0) (read-index s p x bits) (u8-vec-ref indices (fx+ p x)))))
+           (if (fx>= k (spec-colors sp)) (res/Err "bmp: palette index out of range")
+             (raster sp tab m indices keep-alpha (c/put-rgba out i (i64-vec-ref tab k)) (fx+ x 1) y p (fx+ i 4)))))
+        (t (let ((v (true-pixel s (fx+ p (fx* x (fxshr bits 3))) bits m keep-alpha)))
+             (raster sp tab m indices keep-alpha (c/put-rgba out i v) (fx+ x 1) y p (fx+ i 4)))))))
+
+  ;; Computes a source row in the packed input (or expanded RLE raster).
+  (def- row-offset ((sp Spec) (indices u8-vec) (y i64)) -> i64
+    (let ((row (source-row sp y)))
+      (if (fx= (u8-vec-len indices) 0) (fx+ (spec-first sp) (fx* row (spec-stride sp))) (fx* row (spec-width sp)))))
+
+  ;; Fast 2x-unrolled path for 24-bit BGR rows using inline 32-bit loads and stores.
+  (def- raster-bgr24 ((s str) (w i64) (h i64) (first i64) (stride i64) (end i64) (top bool)
+                      (y i64) (x i64) (p i64) (out !strbuf)) -> str
+    (cond
+      ((fx= y h) (strbuf-to-str out))
+      ((fx= x w)
+       (let* ((ny (fx+ y 1)) (row (if top ny (fx- (fx- h 1) ny))))
+         (raster-bgr24 s w h first stride end top ny 0 (fx+ first (fx* row stride)) out)))
+      ((and (fx<= (fx+ x 2) w) (fx<= (fx+ p 7) end))
+       (let* ((p0 (fxor 4278190080 (fxshr (bytes-u32be-at s p) 8)))
+              (p1 (fxor 4278190080 (fxshr (bytes-u32be-at s (fx+ p 3)) 8))))
+         ;; The second pixel is opaque, so its top byte is sign extension in a 64-bit fixnum store.
+         (raster-bgr24 s w h first stride end top y (fx+ x 2) (fx+ p 6)
+                       (strbuf-push-u64! out (fxor p0 (fxshl (fx- p1 4294967296) 32))))))
+      (t (let ((px (if (fx<= (fx+ p 4) end)
+                     (fxor 4278190080 (fxshr (bytes-u32be-at s p) 8))
+                     (bgr s p))))
+           (raster-bgr24 s w h first stride end top y (fx+ x 1) (fx+ p 3) (strbuf-push-u32! out px))))))
+
+  ;; Fast 2x-unrolled path for 32-bit BGRA rows with standard 8-bit channel positions.
+  (def- raster-bgra32 ((s str) (w i64) (h i64) (first i64) (stride i64) (top bool) (keep-alpha bool)
+                       (y i64) (x i64) (p i64) (out !strbuf)) -> str
+    (cond
+      ((fx= y h) (strbuf-to-str out))
+      ((fx= x w)
+       (let* ((ny (fx+ y 1)) (row (if top ny (fx- (fx- h 1) ny))))
+         (raster-bgra32 s w h first stride top keep-alpha ny 0 (fx+ first (fx* row stride)) out)))
+      ((fx<= (fx+ x 2) w)
+       (let* ((v0 (bytes-u32be-at s p)) (v1 (bytes-u32be-at s (fx+ p 4)))
+              (a1 (if keep-alpha (fxand v1 255) 255))
+              (p0 (fxor (fxshr v0 8) (fxshl (if keep-alpha (fxand v0 255) 255) 24)))
+              ((dst !strbuf)
+               (if (fx= a1 255)
+                 (strbuf-push-u64! out (fxor p0 (fxshl (fx- (fxshr v1 8) 16777216) 32)))
+                 (strbuf-push-u32! (strbuf-push-u32! out p0) (fxor (fxshr v1 8) (fxshl a1 24))))))
+         (raster-bgra32 s w h first stride top keep-alpha y (fx+ x 2) (fx+ p 8) dst)))
+      (t (let* ((v (bytes-u32be-at s p))
+                (px (fxor (fxshr v 8) (fxshl (if keep-alpha (fxand v 255) 255) 24))))
+           (raster-bgra32 s w h first stride top keep-alpha y (fx+ x 1) (fx+ p 4) (strbuf-push-u32! out px))))))
+
+  ;; True when a 32-bit bitmap uses canonical BGRA byte layout (with optional straight alpha).
+  (def- canonical-bgra? ((m Masks)) -> bool
+    (and (fx= (field-shift (masks-r m)) 16) (fx= (field-max (masks-r m)) 255)
+         (fx= (field-shift (masks-g m)) 8) (fx= (field-max (masks-g m)) 255)
+         (fx= (field-shift (masks-b m)) 0) (fx= (field-max (masks-b m)) 255)
+         (or (fx= (field-max (masks-a m)) 0)
+             (and (fx= (field-shift (masks-a m)) 24) (fx= (field-max (masks-a m)) 255)))))
+
+  ;; Builds only the palettes/masks needed for this valid bitmap before allocating the checked RGBA raster.
+  (def- decode-raster ((sp Spec) (indices u8-vec)) -> (res/Result img/Image str)
+    (match (masks sp)
+      ((res/Err e) (res/Err e))
+      ((res/Ok m)
+       (let* ((s (spec-s sp)) (dib (spec-dib sp)) (n (spec-colors sp)) (bits (spec-bpp sp))
+              (bytes (spec-bytes sp)) (w (spec-width sp)) (h (spec-height sp))
+              (alpha (and (fx= bits 32) (fx= (spec-codec sp) 0)
+                           (reserved-alpha s (fx+ (spec-first sp) 3) (fx+ (spec-first sp) bytes)))))
+         (cond
+           ((fx= bits 24)
+            (let ((raw (raster-bgr24 s w h (spec-first sp) (spec-stride sp) (spec-end sp) (spec-top-down sp)
+                                     0 0 (row-offset sp indices 0) (strbuf-new bytes))))
+              (img/image-make w h 4 8 (u8-vec-copy-str (u8-vec-make bytes 0) 0 raw))))
+           ((and (fx= bits 32) (canonical-bgra? m))
+            (let* ((keep (or alpha (fx= (field-max (masks-a m)) 255)))
+                   (raw (raster-bgra32 s w h (spec-first sp) (spec-stride sp) (spec-top-down sp) keep
+                                       0 0 (row-offset sp indices 0) (strbuf-new bytes))))
+              (img/image-make w h 4 8 (u8-vec-copy-str (u8-vec-make bytes 0) 0 raw))))
+           (t (let ((tab (palette s (fx+ 14 dib) (if (fx= dib 12) 3 4) 0 n (i64-vec-make n 0))))
+                (raster sp tab m indices alpha (u8-vec-make bytes 0) 0 0 (row-offset sp indices 0) 0))))))))
+
+  ;; Decodes BMP with caller-supplied allocation and RLE limits.
+  (def bmp-decode-opts ((s str) (lim c/CodecLimits)) -> (res/Result img/Image str)
+    (match (header s lim)
+      ((res/Err e) (res/Err e))
+      ((res/Ok sp)
+       (let ((kind (spec-codec sp)))
+         (if (not (or (fx= kind 1) (fx= kind 2))) (decode-raster sp (u8-vec-make 0 0))
+           (match (rle/decode-rle s (spec-first sp) (spec-end sp) (spec-width sp) (spec-height sp) (fx= kind 2)
+                                  (c/codeclimits-max-blocks lim))
+             ((res/Err e) (res/Err e))
+             ((res/Ok raw) (decode-raster sp raw))))))))
+
+  ;; Decodes BMP with default limits.
+  (def bmp-decode ((s str)) -> (res/Result img/Image str)
+    (bmp-decode-opts s (c/codec-default-limits)))
+
+  ;; Writes zero-filled reserved bytes and row padding.
+  (def- zeros ((out !strbuf) (n i64)) -> !strbuf
+    (if (fx= n 0) out (zeros (strbuf-push-byte! out 0) (fx- n 1))))
+
+  ;; Writes bottom-up color rows with four-byte alignment using inline word loads and stores.
+  (def- write-rows ((src str) (out !strbuf) (w i64) (pixel32 bool) (pad i64) (x i64) (y i64) (p i64)) -> str
+    (cond
+      ((fx< y 0) (strbuf-to-str out))
+      ((fx= x w) (write-rows src (zeros out pad) w pixel32 pad 0 (fx- y 1) (fxshl (fx* (fx- y 1) w) 2)))
+      (pixel32
+       (let* ((v (bytes-u32-at src p))
+              (bgra (fxor (fxand (fxshr v 16) 255) (fxor (fxand v 4278255360) (fxshl (fxand v 255) 16)))))
+         (write-rows src (strbuf-push-u32! out bgra) w pixel32 pad (fx+ x 1) y (fx+ p 4))))
+      (t (let* ((v (bytes-u32-at src p))
+                (bg (fxor (fxand (fxshr v 16) 255) (fxand v 65280)))
+                ((s1 !strbuf) (strbuf-push-u16! out bg)))
+           (write-rows src (strbuf-push-byte! s1 (fxand v 255)) w pixel32 pad (fx+ x 1) y (fx+ p 4))))))
+
+  ;; Emits a BMP24 info header or a BMP32 v4 header with explicit straight-alpha channel masks.
+  (def- write-header ((w i64) (h i64) (pixel32 bool) (n i64) (off i64) (total i64)) -> !strbuf
+    (let* (((s0 !strbuf) (strbuf-push-str! (strbuf-new total) "BM"))
+           ((s1 !strbuf) (c/push-u32le (c/push-u32le (c/push-u32le s0 total) 0) off))
+           ((s2 !strbuf) (c/push-u32le (c/push-u32le (c/push-u32le s1 (fx- off 14)) w) h))
+           ((s3 !strbuf) (c/push-u16le (c/push-u16le s2 1) (if pixel32 32 24)))
+           ((s4 !strbuf) (zeros (c/push-u32le (c/push-u32le s3 (if pixel32 3 0)) n) 16)))
+      (if pixel32
+        (zeros (c/push-u32le (c/push-u32le (c/push-u32le (c/push-u32le (c/push-u32le s4 16711680) 65280) 255)
+                                          4278190080) 1934772034) 48)
+        s4)))
+
+  ;; Encodes BMP24 (alpha dropped) or v4 BMP32 (alpha preserved) with caller-supplied limits.
+  (def bmp-encode-opts ((im img/Image) (pixel32 bool) (lim c/CodecLimits)) -> (res/Result str str)
+    (let* ((w (img/image-width im)) (h (img/image-height im)) (bytes (c/raster-bytes w h lim)))
+      (if (fx< bytes 0) (res/Err "bmp: raster exceeds limits")
+        (let* ((row (fx* w (if pixel32 4 3))) (pad (fxand (fx- 0 row) 3)) (n (fx* (fx+ row pad) h))
+               (off (if pixel32 122 54)) (total (fx+ off n)))
+          (if (fx> total (c/codeclimits-max-input lim)) (res/Err "bmp: encoded output exceeds limits")
+            (match (c/rgba8 im lim)
+              ((res/Err e) (res/Err e))
+              ((res/Ok rgba)
+               (res/Ok (write-rows (c/u8-string (img/image-bytes rgba)) (write-header w h pixel32 n off total) w pixel32 pad
+                                   0 (fx- h 1) (fxshl (fx* (fx- h 1) w) 2))))))))))
+
+  ;; Encodes BMP24 with default limits.
+  (def bmp-encode ((im img/Image)) -> (res/Result str str)
+    (bmp-encode-opts im nil (c/codec-default-limits)))
+
+  ;; Decodes P1-P6 through image with the suite's stricter allocation and input limits.
+  (def pnm-decode-opts ((data str) (lim c/CodecLimits)) -> (res/Result img/Image str)
+    (if (fx> (len data) (c/codeclimits-max-input lim)) (res/Err "pnm: input exceeds limits")
+      (img/pnm-decode-opts data (c/codec-image-limits lim))))
+
+  ;; Decodes Netpbm with default codec limits.
+  (def pnm-decode ((data str)) -> (res/Result img/Image str)
+    (pnm-decode-opts data (c/codec-default-limits)))
+
+  ;; Encodes P6 RGB8 with caller-supplied raster and encoded size limits.
+  (def pnm-encode-opts ((im img/Image) (lim c/CodecLimits)) -> (res/Result str str)
+    (let* ((w (img/image-width im)) (h (img/image-height im)) (n (c/raster-bytes w h lim)))
+      (if (or (fx< n 0) (fx> (fx+ 9 (fx+ (len (str w)) (fx+ (len (str h)) (fx* (fxshr n 2) 3)))) (c/codeclimits-max-input lim)))
+        (res/Err "pnm: encoded raster exceeds limits")
+        (match (c/rgba8 im lim)
+          ((res/Err e) (res/Err e))
+          ((res/Ok rgba)
+           (match (img/image-to-rgb rgba)
+             ((res/Err e) (res/Err e))
+             ((res/Ok rgb) (img/pnm-encode rgb))))))))
+
+  ;; Encodes P6 RGB8 with default limits.
+  (def pnm-encode ((im img/Image)) -> (res/Result str str)
+    (pnm-encode-opts im (c/codec-default-limits))))

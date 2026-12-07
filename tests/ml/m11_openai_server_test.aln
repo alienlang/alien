@@ -17,14 +17,14 @@
 
 (import acr_net :as net)
 (import acr_http :as http)
-(import exp.str :as s)
-(import exp.sjson :as j)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.llama3_scheduler :as sv)
-(import exp.ml.llama3_tokenizer :as l3t)
-(import exp.ml.openai_server :as oai)
+(import str :as s)
+(import sjson :as j)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_scheduler :as sv)
+(import ml.llama3_tokenizer :as l3t)
+(import ml.openai_server :as oai)
 
 ;; Unwraps an (ok . v) result or raises a labelled failure.
 (def must ((name str) (res (pair sym any))) -> any

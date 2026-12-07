@@ -1,9 +1,9 @@
 # AlienOS Playground: Rebuilding AlienPic Full-Stack Playground on Top of AlienOS
 
-- **Status**: v2.3 (Implemented & verified 15/15 E2E against [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) v4.2, `lib/exp/os*.aln`, and `examples/alien_os/os_wasm_live.aln`)
+- **Status**: v2.3 (Implemented & verified 15/15 E2E against [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) v4.2, `lib/os*.aln`, and `examples/alien_os/os_wasm_live.aln`)
 - **Target Live URL**: `https://yariv.github.io/alien/playground/` (zero-server static GitHub Pages; existing root `index.html` and `/alienpic/` untouched)
 - **Builds On**:
-  - [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) & [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) (official AlienOS App SDK `lib/exp/os*.aln` + canonical stateful `examples/alien_os/os_wasm_live.aln`)
+  - [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) & [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) (official AlienOS App SDK `lib/os*.aln` + canonical stateful `examples/alien_os/os_wasm_live.aln`)
   - [`docs/ALIENPIC-PLAYGROUND-DESIGN.md`](ALIENPIC-PLAYGROUND-DESIGN.md) (Playground v2 4-tab IDE, AlienDB, AlienDW, Alien-ML, and AlienAI Mini-GPT)
 - **Core Repo Impact**: Zero edits to `src/`, `lib/`, or `examples/alien_os/`; Playground compiles `examples/alien_os/os_wasm_live.aln` directly into `alien_os.wasm` and boots the entire 10-domain application suite via a pure Section 10.4 declarative JSON manifest (`buildPlaygroundOsManifest`). Strict Wave R0 caps (`<= 2,000` LOC/file, `<= 150` LOC/fn, adjacent `;;` docblocks); Profile B `<meta>` CSP; zero `innerHTML`; `IP_HITS=0`.
 
@@ -17,7 +17,7 @@ Playground v2 (`f63cd88aa`) runs six real pure-Alien WebAssembly engines in the 
 
 Rebuilding the Playground **as a multi-domain application suite on top of AlienOS** unifies the full vertical Alien stack:
 
-1. **In-Wasm authoritative microkernel (`alien_os.wasm`)**: Compiled directly from the canonical stateful `examples/alien_os/os_wasm_live.aln` over `lib/exp/os_service.aln` + `lib/exp/os_ref*.aln`, exporting ONLY `os_k_boot`, `os_k_exec`, and `os_k_read` (never legacy caller-forged `os_step_json` / `os_boot_json`).
+1. **In-Wasm authoritative microkernel (`alien_os.wasm`)**: Compiled directly from the canonical stateful `examples/alien_os/os_wasm_live.aln` over `lib/os_service.aln` + `lib/os_ref*.aln`, exporting ONLY `os_k_boot`, `os_k_exec`, and `os_k_read` (never legacy caller-forged `os_step_json` / `os_boot_json`).
 2. **Real capability-enforced Agentic AI security**: Untrusted `dom:alienai` starts with read-only capabilities only (`ZERO WRITE`, `ZERO GRANT`, `ZERO REVOKE`, `ZERO IPC`). Approving a DB-mutating `like_post` tool binds an immutable single-use approval record to a real `CAP_FLAG_ONESHOT` (`flags=1`) capability derived by `workbench` on `o_db` scoped strictly to `/dev/db/tx` and atomically consumed inside `alien_os.wasm` via CAS `fs_write`. Non-DB `draft_caption` derives and consumes a one-shot `W` cap on `o_ui` (`/dev/ui/composer`) and never mints `o_db` `WRITE`.
 3. **Real transferable linear IPC across Web Workers**: Sending `ALNDW1` packs/deltas to `dom:aliendw` and `ALNM1` bundles to `dom:alienml` runs a staged reserve-post-detach-release-ack transfer state machine in `alien_os.wasm` paired with browser Transferable `ArrayBuffer` moves (`postMessage(..., [buf])`), physically detaching the sender's buffer (`buf.byteLength === 0`) and recording per-transfer `ERR_MOVED` tombstones.
 4. **Serialized Crash & Supervisor Recovery**: Fault injection or watchdog crashes transition domains through `RUNNING -> QUIESCING -> RECOVERING -> RUNNING/FAILED`, terminating real Workers (`aliendw`, `alienml`, `alienai`) or cooperatively restarting main-thread Wasm instances (`aliendb`, `alienpic-ui`), invalidating all old-generation capabilities, reclaiming frames, preserving operator object-epoch revocations across restarts, and re-hydrating cleanly from durable storage (preserving all acknowledged committed AlienDB WAL + media entries across an `aliendb` crash).
@@ -70,7 +70,7 @@ Each domain entry stores `{id, name, role, supervisor, status, restarts, domain_
 
 ### 2.2 Authoritative ObjectTable (Section 10.4 Canonical SDK Object Kinds)
 
-Every object in `buildPlaygroundOsManifest` uses strictly the 7 canonical object kinds accepted by `lib/exp/os_ref.aln` (`vfs`, `ipc-chan`, `uart`, `irq`, `sysinfo`, `dma`, `clock`), assigning each subsystem an independent `vfs` object with its own monotonic `epoch` and `op_revoked` flag plus strict path prefix isolation:
+Every object in `buildPlaygroundOsManifest` uses strictly the 7 canonical object kinds accepted by `lib/os_ref.aln` (`vfs`, `ipc-chan`, `uart`, `irq`, `sysinfo`, `dma`, `clock`), assigning each subsystem an independent `vfs` object with its own monotonic `epoch` and `op_revoked` flag plus strict path prefix isolation:
 
 | Object ID | SDK Kind | Name | Owner | Prefix / Channel Scope | Purpose |
 |---|---|---|---|---|---|
@@ -161,16 +161,16 @@ A capability `cid` presented by verified `(boot_id, caller_dom, caller_gen)` for
 
 ---
 
-## 3. Adopting the Official AlienOS App SDK (`lib/exp/os*.aln`) & Canonical Stateful Wasm ABI
+## 3. Adopting the Official AlienOS App SDK (`lib/os*.aln`) & Canonical Stateful Wasm ABI
 
 ### 3.1 Clean SDK Layering (Zero Parallel Shims)
 
-- **Official AlienOS App SDK ([`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) v4.2 + `lib/exp/os*.aln` + `examples/alien_os/os_wasm_live.aln`)**:
-  - Provides the pure `--caps none` generation-bound microkernel (`lib/exp/os_ref.aln`, `os_ref_ipc.aln`, `os_ref_life.aln`, `os_vfs.aln`, `os_sys.aln`, `os_service.aln`), `CAP_FLAG_ONESHOT` argument-scoped capabilities, serialized `RUNNING -> QUIESCING -> RECOVERING -> RUNNING|FAILED` domain lifecycle, staged 2-phase linear IPC (`ipc_reserve_move` / `ipc_commit_detach` / `ipc_abort_move` / `ipc_release_frame`), canonical CAS VFS with immutable mounts, sticky `framed_ro` latch across reboots, structured effects, bounded retention with `< 8 KiB` cursor-paginated `snapshot`, and checked 52-bit exact monotonic counters.
+- **Official AlienOS App SDK ([`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md) v4.2 + `lib/os*.aln` + `examples/alien_os/os_wasm_live.aln`)**:
+  - Provides the pure `--caps none` generation-bound microkernel (`lib/os_ref.aln`, `os_ref_ipc.aln`, `os_ref_life.aln`, `os_vfs.aln`, `os_sys.aln`, `os_service.aln`), `CAP_FLAG_ONESHOT` argument-scoped capabilities, serialized `RUNNING -> QUIESCING -> RECOVERING -> RUNNING|FAILED` domain lifecycle, staged 2-phase linear IPC (`ipc_reserve_move` / `ipc_commit_detach` / `ipc_abort_move` / `ipc_release_frame`), canonical CAS VFS with immutable mounts, sticky `framed_ro` latch across reboots, structured effects, bounded retention with `< 8 KiB` cursor-paginated `snapshot`, and checked 52-bit exact monotonic counters.
   - Exposes ONE canonical stateful Wasm entrypoint (`examples/alien_os/os_wasm_live.aln`) exporting ONLY `os_k_boot`, `os_k_exec`, and `os_k_read` (never legacy caller-forged `os_step_json` / `os_boot_json`).
 - **Playground Suite (zero edits to `src/`, `lib/`, or `examples/alien_os/`)**:
   - Compiles `examples/alien_os/os_wasm_live.aln` directly into `alien_os.wasm` in `examples/alienpic/playground/build_playground.aln`.
-  - Boots the entire 10-domain, 9-object, 40-cap Playground topology via `buildPlaygroundOsManifest` in `examples/alienpic/playground/web/playground_os_host.mjs` (100% Section 10.4 declarative JSON manifest; zero Playground names anywhere in `lib/exp/os*.aln` or `examples/alien_os/`).
+  - Boots the entire 10-domain, 9-object, 40-cap Playground topology via `buildPlaygroundOsManifest` in `examples/alienpic/playground/web/playground_os_host.mjs` (100% Section 10.4 declarative JSON manifest; zero Playground names anywhere in `lib/os*.aln` or `examples/alien_os/`).
 
 ### 3.2 Normative Three-Function Stateful Wasm ABI (`docs/ALIEN-OS-API.md` Section 10.2)
 
@@ -247,7 +247,7 @@ os_k_read(req_id: i64, out_ptr: i32, out_cap: i64) -> i64
 - **Stage-then-publish commits**: `playground_engine.mjs` computes candidate `{manifestB64, ckptB64, walBytes, txId, mediaAdd, bundleVer}` privately and commits `db_bundle` + per-post media keys (`media:<id>`) in ONE IndexedDB `readwrite` transaction (verifying `stored.bundleVer === expectedBundleVer` inside the transaction as an optimistic compare-and-commit fence when `navigator.locks` is unavailable, failing closed on conflict or abort!). Live in-memory engine state is published ONLY after `tx.oncomplete`; on abort/conflict, candidate state is discarded and live memory reloads from committed storage.
 - **DB Incarnation (`db_incarnation`)**: `resetDb` atomically replaces `db_bundle`, clears/namespaces media keys, and increments durable `db_incarnation` (so `tx_id` can never alias across a reset!).
 - **Framed Read-Only Mode**: Latched `HOST_FRAMED_RO` selects a strictly memory-only storage adapter on BOTH cold boot AND crash recovery (zero IndexedDB/Cache/localStorage accesses).
-- **Read-Only AlienQL Parser**: `isReadOnlyAql(text)` skips `;` line comments and double-quoted string literals (`"..."` with `\` escapes), enforces exactly one balanced top-level S-expression, and allows ONLY read-only verbs (`query`, `tables`, `render-sql`, `render-ddl`); raw SQL strings, multi-form inputs, and all DML (`insert`, `update`, `delete`) fail closed, and backend responses are also verified to carry zero mutation side effects. SQL text exists strictly as read-only rendered export output via `exp.db.sql_render` and `exp.dw.sql_render`.
+- **Read-Only AlienQL Parser**: `isReadOnlyAql(text)` skips `;` line comments and double-quoted string literals (`"..."` with `\` escapes), enforces exactly one balanced top-level S-expression, and allows ONLY read-only verbs (`query`, `tables`, `render-sql`, `render-ddl`); raw SQL strings, multi-form inputs, and all DML (`insert`, `update`, `delete`) fail closed, and backend responses are also verified to carry zero mutation side effects. SQL text exists strictly as read-only rendered export output via `db.sql_render` and `dw.sql_render`.
 - **BroadcastChannel**: Wake-up hint only (triggers `loadPersistedDb()` inside `withDbLock`, never advances `tx_id` from BC payload).
 
 ### 4.3 Staged Two-Phase Linear IPC Transfer (`transferLinearBuffer`) & Binary Worker Protocol

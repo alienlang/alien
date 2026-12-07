@@ -14,17 +14,17 @@
 ;;;     max logit diff across FP32, BF16, W8A16, and W4A16)
 ;;;   - Strict handle accounting: asserts active_handles == 0 after every run.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_flash_attn :as fa)
-(import exp.ml.cuda_paged_attn :as pa)
-(import exp.ml.cuda_quant :as qnt)
-(import exp.ml.cuda_quant_w4_turbo :as w4t)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.math_pure :as mp)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_flash_attn :as fa)
+(import ml.cuda_paged_attn :as pa)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
 
 ;; Unwraps an (ok . v) RPC result or aborts with contextual diagnostics.
 (def- must ((ctx str) (r (pair sym any))) -> any !io

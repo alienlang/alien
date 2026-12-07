@@ -6,10 +6,10 @@
 ;;; fixture-only control, and repeat with --gc-size 65536 for a small-nursery run. These are process
 ;;; GC counters, not a breakdown by decoder table/builder or evidence of zero-copy finalization.
 (import result :as res)
-(import exp.compress_bytes :as b)
-(import exp.deflate :as df)
-(import exp.web.types :as wt)
-(import exp.web.compress_req :as dec)
+(import compress_bytes :as b)
+(import deflate :as df)
+(import web.types :as wt)
+(import web.compress_req :as dec)
 
 ;; Pin the request decoder's default input ceiling rather than timing truncated inputs by mistake.
 (def- input-size () -> i64 262144)

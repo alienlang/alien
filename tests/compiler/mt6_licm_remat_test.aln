@@ -13,9 +13,9 @@
 ;;;      GC heap) and AArch64 -O1/-O2 under qemu-aarch64 must print the expected values and agree with alien-eval.
 ;;; Missing optional tools print [SKIP]. Usage: [COMPILER=...] [ALIEN=...] [EVAL=...] ./tests/compiler/mt6_licm_remat_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

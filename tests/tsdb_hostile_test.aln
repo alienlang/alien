@@ -1,0 +1,418 @@
+;;; tsdb hostile-input suite (--strict-types --caps io,fs-ro,try): crafted Gorilla chunks, integer chunks and
+;;; snapshots (sample counts up to 0xFFFFFFFF, streams truncated at every byte and every bit, corrupt value codes,
+;;; wide timestamp escapes, corrupt and stale CRCs, huge series, chunk, sample and label counts, oversized labels,
+;;; non-canonical labels, duplicate series, out-of-order and overlapping timestamps, metadata mismatches,
+;;; trailing data), hostile API arguments (NaN, zero and negative steps, windows and bucket sizes, inverted ranges)
+;;; and selectors, and a mutation harness: every mutant of the seed chunks and snapshots (CRC fixed up for half of
+;;; the snapshot mutants so the parser itself is exercised) must return Ok or Err under xa-try, never raise, finish
+;;; within a per-input bound, and keep the peak RSS bounded.
+;;; Usage: build/alien -O2 --strict-types --caps io,fs-ro,try --lib-dir lib --file tests/tsdb_hostile_test.aln
+;;;        --run main [iterations [seed [bound-ms [max-rss-mib]]]]   (default 150,000 mutants, 50 ms, 768 MiB)
+(import tsdb :as db)
+(import tsdb_gorilla :as g)
+(import tsdb_index :as ix)
+(import archive_crc :as crc)
+(import result :as r)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; The next state of the 48-bit linear congruential generator.
+(def- next-rand ((s i64)) -> i64
+  (fxand (fx+ (fx* s 25214903917) 11) 281474976710655))
+
+;; A draw in [0, n) from state s (0 when n <= 0).
+(def- pick ((s i64) (n i64)) -> i64
+  (if (fx<= n 0) 0 (fxmod (fxshr s 16) n)))
+
+;; Tight limits for hostile decoding: 1M samples per chunk, 4M per snapshot, 64 labels, 16 MiB.
+(def- lim () -> g/TsdbLimits
+  (g/make-tsdblimits 1048576 4194304 65536 65536 64 4096 16777216))
+
+;; Engine options with the tight limits.
+(def- opts () -> db/TsdbOptions
+  (db/make-tsdboptions 64 1000000 (lim) 0))
+
+;; True when a chunk decode is an Err.
+(def- chunk-err? ((s str)) -> bool
+  (match (g/gorilla-decode s (lim)) ((r/Err _) t) (_ nil)))
+
+;; True when a chunk decode is an Err whose message contains text.
+(def- chunk-err-has? ((s str) (text str)) -> bool
+  (match (g/gorilla-decode s (lim)) ((r/Err e) (fx>= (string-find e text 0) 0)) (_ nil)))
+
+;; True when a snapshot decode is an Err whose message contains text ("" accepts any).
+(def- snap-err-has? ((s str) (text str)) -> bool
+  (match (db/tsdb-decode s (opts)) ((r/Err e) (or (equal text "") (fx>= (string-find e text 0) 0))) (_ nil)))
+
+;; s with byte i replaced by b (no change when i is out of range).
+(def- set-byte ((s str) (i i64) (b i64)) -> str
+  (if (or (fx< i 0) (fx>= i (len s))) s (cat (sub s 0 i) (bytes-byte b) (sub s (fx+ i 1) (len s)))))
+
+;; s with the little-endian u32 at i replaced by v.
+(def- patch32 ((s str) (i i64) (v i64)) -> str
+  (if (or (fx< i 0) (fx> (fx+ i 4) (len s))) s (cat (sub s 0 i) (bytes-u32 v) (sub s (fx+ i 4) (len s)))))
+
+;; s with its trailing CRC-32 recomputed over the preceding bytes.
+(def- fix-crc ((s str)) -> str
+  (if (fx< (len s) 4) s (let ((body (sub s 0 (fx- (len s) 4)))) (cat body (bytes-u32 (crc/crc32 body))))))
+
+;; A chunk header plus raw stream bytes.
+(def- chunk-of ((n i64) (t0 int) (bits int) (stream str)) -> str
+  (cat "TSG1" (bytes-u32 n) (if (fx= n 0) "" (cat (bytes-u64 t0) (bytes-u64 bits))) stream))
+
+;; Bytes from byte values.
+(def- bs ((xs (list i64)) (sb !strbuf)) -> str
+  (if (null xs) (strbuf-to-str sb) (bs (cdr xs) (strbuf-push-byte! sb (car xs)))))
+
+;; ---------------------------------------------------------------------------
+;; Seeds
+;; ---------------------------------------------------------------------------
+
+;; Timestamps and value bits of seed series k (n samples).
+(def- seed-series ((k i64) (n i64)) -> (pair i64-vec str)
+  (seed-loop k
+    0
+    n
+    (cond
+      ((fx= k 3) -9223372036854775807)
+      ((fx= k 4) 1700000000000000000)
+      (t 1000))
+    7
+    nil
+    (strbuf-new (fx* n 8))))
+
+;; Builds seed samples: kind 0 steady, 1 jittery noise, 2 special values, 3 wide jumps, 4 BigInt timestamps.
+(def- seed-loop ((k i64) (i i64) (n i64) (tv int) (s i64) (acc (list int)) (sb !strbuf)) -> (pair i64-vec str)
+  (if (fx>= i n) (cons (i64-vec-from-list (reverse acc)) (strbuf-to-str sb))
+    (let* ((s2 (next-rand s)) (u (fxshr s2 16))
+           (gap (cond ((fx= k 1) (fx+ 9990 (fxand u 31))) ((fx= k 3) (if (fx= (fxand u 3) 0) 36028797018963968 7)) (t 10000)))
+           (bits (cond ((fx= k 0) (if (fx< (fxand u 15) 2) (+ 4636737291354636288 (* (fxand u 7) 70368744177664)) 4636737291354636288))
+                       ((fx= k 2) (nth (fxand u 7) (list 0 9223372036854775808 1 9218868437227405312 18442240474082181120 9221120237041090561 9218868437227405313 4503599627370495)))
+                       (t (+ (* (fxand u 4095) 4294967296) (fxand (fxshr u 3) 4294967295)))))
+           (t2 (let ((x (+ tv gap))) (if (> x 9223372036854775807) tv x))))
+      (seed-loop k (fx+ i 1) n t2 s2 (cons tv acc) (strbuf-push-u64! sb bits)))))
+
+;; The seed chunks: five series kinds at a few lengths, plus the empty and one-sample chunks.
+(def- seed-chunks ((k i64) (acc (list str))) -> (list str)
+  (if (fx> k 14) (append acc (list (chunk-of 0 0 0 "") (chunk-of 1 42 4607182418800017408 "")))
+    (let ((pr (seed-series (fxmod k 5) (nth (fx/ k 5) (list 3 60 400)))))
+      (seed-chunks (fx+ k 1) (match (g/gorilla-encode-bits (car pr) (cdr pr) (lim)) ((r/Ok c) (cons c acc)) (_ acc))))))
+
+;; A small store: six series loaded by append and ingest, cut into 64-sample chunks.
+(def- seed-store () -> db/Tsdb
+  (let ((d0 (db/tsdb-new-with (opts))))
+    (store-loop d0 0)))
+
+;; Ingests seed series k into d.
+(def- store-loop ((d db/Tsdb) (k i64)) -> db/Tsdb
+  (if (fx>= k 6) d
+    (let* ((pr (seed-series (fxmod k 5) (fx+ 50 (fx* k 37))))
+           (ps (list (cons "__name__" (if (fx= (fxmod k 2) 0) "cpu" "mem")) (cons "host" (cat "h" (str k))) (cons "env" "prod"))))
+      (store-loop (match (db/tsdb-ingest-bits d ps (car pr) (cdr pr)) ((r/Ok d2) d2) (_ d)) (fx+ k 1)))))
+
+;; The seed snapshot of the store (and an empty store's snapshot).
+(def- seed-snapshots () -> (list str)
+  (append (match (db/tsdb-encode (seed-store)) ((r/Ok s) (list s)) (_ nil))
+          (match (db/tsdb-encode (db/tsdb-new-with (opts))) ((r/Ok s) (list s)) (_ nil))))
+
+;; The seed integer chunks.
+(def- seed-ints () -> (list str)
+  (let ((xs (list (list 1 2 3 5 8 13) (list 9223372036854775807 -9223372036854775808 0) (list 100 100 100 100) nil)))
+    (int-seeds xs nil)))
+
+;; Encodes each integer list.
+(def- int-seeds ((xs (list (list int))) (acc (list str))) -> (list str)
+  (if (null xs) acc (int-seeds (cdr xs) (match (g/int-encode (i64-vec-from-list (car xs)) (lim)) ((r/Ok s) (cons s acc)) (_ acc)))))
+
+;; ---------------------------------------------------------------------------
+;; Crafted cases
+;; ---------------------------------------------------------------------------
+
+;; Huge and inconsistent sample counts are refused before allocation.
+(def- huge-counts? () -> bool
+  (let ((one (chunk-of 1 42 4607182418800017408 "")))
+    (and (chunk-err-has? (chunk-of 4294967295 0 0 "") "exceeds limit") (chunk-err-has? (chunk-of 2147483648 0 0 (bytes-u64 0)) "exceeds limit")
+         (chunk-err-has? (chunk-of 1048577 0 0 "") "exceeds limit") (chunk-err-has? (chunk-of 1000000 5 0 (bytes-u64 0)) "truncated")
+         (chunk-err-has? (cat one "x") "trailing") (chunk-err-has? (cat (chunk-of 0 0 0 "") "x") "trailing")
+         (chunk-err-has? (sub one 0 20) "truncated chunk header") (chunk-err-has? "TSG" "magic") (chunk-err-has? "XXXX0000" "magic")
+         (match (g/gorilla-decode one (lim)) ((r/Ok sm) (= (i64-vec-ref (g/samples-ts sm) 0) 42)) (_ nil))
+         (match (g/gorilla-decode (chunk-of 1048577 0 0 "") (g/default-limits)) ((r/Err e) (fx>= (string-find e "truncated" 0) 0)) (_ nil)))))
+
+;; Corrupt value codes and wide timestamp escapes.
+(def- codes? () -> bool
+  (and
+    ;; ts '0', value '10' (reuse) before any window
+    (chunk-err-has? (chunk-of 2 0 0 (bs (list 2) (strbuf-new 2))) "corrupt value code")
+    ;; ts '0', value '11', L = 31, S = 40: a window wider than 64 bits
+    (chunk-err-has? (chunk-of 2 0 0 (bs (list (fxand (fxor 6 (fxshl 31 3)) 255) (fxand (fxshr (fxor 6 (fxor (fxshl 31 3) (fxshl 40 8))) 8) 255) 0 0 0 0 0 0) (strbuf-new 8))) "")
+    ;; ts escape '1111' + 32 zero bits + 64 one bits, value '0': delta-of-delta -1 wraps from int64 max
+    (match (g/gorilla-decode (chunk-of 2 9223372036854775807 0 (bs (list 15 0 0 0 240 255 255 255 255 255 255 255 15) (strbuf-new 13))) (lim))
+      ((r/Ok sm) (= (i64-vec-ref (g/samples-ts sm) 1) 9223372036854775806)) (_ nil))
+    ;; the same escape with a nonzero padding bit is refused
+    (chunk-err-has? (chunk-of 2 9223372036854775807 0 (bs (list 15 0 0 0 240 255 255 255 255 255 255 255 47) (strbuf-new 13))) "trailing")
+    ;; a stream that ends inside the escape
+    (chunk-err? (chunk-of 2 0 0 (bs (list 15 0 0 0 240) (strbuf-new 5))))))
+
+;; Every byte truncation and every bit truncation of every seed chunk decodes without raising (Ok or Err: a
+;; shortened stream can still spell a valid series).
+(def- truncations? ((cs (list str))) -> bool !try
+  (if (null cs) t
+    (let ((c (car cs)))
+      (and (trunc-bytes c 0) (trunc-bits c (fx* 8 (fx- (len c) 24)) 0) (truncations? (cdr cs))))))
+
+;; Byte truncations of c from k.
+(def- trunc-bytes ((c str) (k i64)) -> bool !try
+  (if (fx>= k (len c)) t
+    (let ((res (xa-try (lambda () (chunk-err? (sub c 0 k))))))
+      (and (equal (at res 0) 'ok) (trunc-bytes c (fx+ k 1))))))
+
+;; Bit truncations of the stream of c: keep bits [0, k), zero the rest of that byte, drop the following bytes.
+(def- trunc-bits ((c str) (nbits i64) (k i64)) -> bool !try
+  (if (fx>= k nbits) t
+    (let* ((nb (fxshr (fx+ k 7) 3)) (keep (sub c 0 (fx+ 24 nb)))
+           (m (if (fx= (fxand k 7) 0) keep (set-byte keep (fx+ 23 nb) (fxand (byte keep (fx+ 23 nb)) (fx- (fxshl 1 (fxand k 7)) 1)))))
+           (res (xa-try (lambda () (chunk-err? m)))))
+      (and (equal (at res 0) 'ok) (trunc-bits c nbits (fx+ k 1))))))
+
+;; Snapshot framing: CRC, header counts, labels, ordering and metadata are all validated.
+(def- snapshots? ((snap str)) -> bool
+  (let ((n (len snap)))
+    (and (match (db/tsdb-decode snap (opts)) ((r/Ok d) (fx= (db/tsdb-series-count d) 6)) (_ nil))
+         (snap-err-has? (set-byte snap 30 (fxxor (byte snap 30) 1)) "checksum")
+         (snap-err-has? (set-byte snap (fx- n 1) (fxxor (byte snap (fx- n 1)) 128)) "checksum")
+         (snap-err-has? (sub snap 0 27) "magic") (snap-err-has? "" "magic")
+         (snap-err-has? (fix-crc (patch32 snap 8 4294967295)) "series count exceeds limit")
+         (snap-err-has? (fix-crc (patch32 snap 12 4294967295)) "chunk count exceeds limit")
+         (snap-err-has? (fix-crc (patch32 snap 20 2147483648)) "sample count exceeds limit")
+         (snap-err-has? (fix-crc (patch32 snap 16 3)) "")
+         (snap-err-has? (fix-crc (set-byte snap 4 2)) "version") (snap-err-has? (fix-crc (set-byte snap 6 1)) "flags")
+         (snap-err-has? (fix-crc (patch32 snap 8 7)) "")
+         (snap-err-has? (fix-crc (cat (sub snap 0 (fx- n 4)) "x" (sub snap (fx- n 4) n))) "trailing")
+         (snap-trunc? snap 0))))
+
+;; Every byte truncation of the snapshot is refused (with and without a recomputed CRC) without raising.
+(def- snap-trunc? ((snap str) (k i64)) -> bool
+  (if (fx>= k (len snap)) t
+    (and (snap-err-has? (sub snap 0 k) "") (or (fx< k 28) (snap-err-has? (fix-crc (sub snap 0 k)) "")) (snap-trunc? snap (fx+ k 1)))))
+
+;; A crafted chunk record: start, end, count, Gorilla data and the 24 metadata bytes (min, max, sum bits).
+(struct Rec (start int) (end int) (count int) (data str) (meta str))
+
+;; A one-series snapshot built field by field: the raw label pairs (with a possibly false label count) and
+;; chunk records, under header chunk and sample counts that may also lie.
+(def- craft-snapshot ((labels (list (pair str str))) (nlabels int) (chunks (list Rec)) (nchunks i64) (nsamples i64)) -> str
+  (let* (((sb !strbuf) (strbuf-push-u64! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-u32! (strbuf-push-str! (strbuf-new 256) "TSDB") 1) 1) nchunks) nsamples))
+         ((s1 !strbuf) (push-pairs (g/varint-push sb nlabels) labels))
+         ((s2 !strbuf) (push-chunks (g/varint-push s1 (length chunks)) chunks)))
+    (fix-crc (cat (strbuf-to-str s2) "0000"))))
+
+;; Appends raw label pairs.
+(def- push-pairs ((sb !strbuf) (ps (list (pair str str)))) -> !strbuf
+  (if (null ps) sb
+    (push-pairs (strbuf-push-str! (g/varint-push (strbuf-push-str! (g/varint-push sb (len (car (car ps)))) (car (car ps))) (len (cdr (car ps)))) (cdr (car ps))) (cdr ps))))
+
+;; Appends chunk records in the snapshot layout: zigzag start and end, count, metadata, length-prefixed data.
+(def- push-chunks ((sb !strbuf) (cs (list Rec))) -> !strbuf
+  (if (null cs) sb
+    (let ((c (car cs)))
+      (push-chunks (strbuf-push-str! (g/varint-push (strbuf-push-str! (g/varint-push (g/varint-push (g/varint-push sb (g/zigzag-encode (rec-start c)))
+                                                                                                    (g/zigzag-encode (rec-end c)))
+                                                                                     (rec-count c))
+                                                                     (rec-meta c))
+                                                      (len (rec-data c)))
+                                     (rec-data c))
+                   (cdr cs)))))
+
+;; The 24 metadata bytes from the min, max and sum bits.
+(def- meta-bytes ((mn int) (mx int) (sum int)) -> str
+  (cat (bytes-u64 mn) (bytes-u64 mx) (bytes-u64 sum)))
+
+;; A two-sample chunk with timestamps a and b and values 1.0 and 2.0.
+(def- two-chunk ((a int) (b int)) -> str
+  (match (g/gorilla-encode (i64-vec-from-list (list a b)) (f64-vec-from-list (list 1.0 2.0)) (lim)) ((r/Ok c) c) (_ "")))
+
+;; Crafted snapshot records: huge label counts and sizes, bad and unsorted names, out-of-order and overlapping
+;; chunks and metadata mismatches.
+(def- records? () -> bool
+  (let* ((ps (list (cons "__name__" "x") (cons "a" "b")))
+         (m12 (meta-bytes 4607182418800017408 4611686018427387904 4613937818241073152))
+         (good (make-rec 10 20 2 (two-chunk 10 20) m12)))
+    (and (match (db/tsdb-decode (craft-snapshot ps 2 (list good) 1 2) (opts)) ((r/Ok d) (fx= (db/tsdb-sample-count d) 2)) (_ nil))
+         (snap-err-has? (craft-snapshot ps 1099511627776 (list good) 1 2) "malformed series")
+         (snap-err-has? (craft-snapshot ps 65 (list good) 1 2) "malformed series")
+         (snap-err-has? (craft-snapshot (list (cons "__name__" "x") (cons "a-b" "c")) 2 (list good) 1 2) "invalid label name")
+         (snap-err-has? (craft-snapshot (list (cons "__name__" "x") (cons "a" (strbuf-to-str (rep-str (strbuf-new 5000) "v" 4097)))) 2 (list good) 1 2) "")
+         (snap-err-has? (craft-snapshot (list (cons "__name__" "x") (cons "__name__" "y")) 2 (list good) 1 2) "duplicate label")
+         (match (db/tsdb-decode (craft-snapshot (list (cons "__name__" (cat (sub (bytes-u64 0) 0 1) "x\xff")) (cons "a" "b")) 2 (list good) 1 2) (opts))
+           ((r/Ok d) (fx= (db/tsdb-series-count d) 1)) (_ nil))
+         (snap-err-has? (craft-snapshot (list (cons "a" "b") (cons "__name__" "x")) 2 (list good) 1 2) "canonical")
+         (snap-err-has? (craft-snapshot (list (cons "__name__" "x") (cons "a" "")) 2 (list good) 1 2) "")
+         (snap-err-has? (craft-snapshot ps 2 (list (make-rec 10 20 2 (two-chunk 20 10) m12)) 1 2) "mismatch")
+         (snap-err-has? (craft-snapshot ps 2 (list (make-rec 10 20 2 (two-chunk 10 20) (meta-bytes 0 0 0))) 1 2) "mismatch")
+         (snap-err-has? (craft-snapshot ps 2 (list (make-rec 10 21 2 (two-chunk 10 20) m12)) 1 2) "mismatch")
+         (snap-err-has? (craft-snapshot ps 2 (list (make-rec 10 20 3 (two-chunk 10 20) m12)) 1 3) "mismatch")
+         (snap-err-has? (craft-snapshot ps 2 (list good (make-rec 15 30 2 (two-chunk 15 30) m12)) 2 4) "mismatch")
+         (snap-err-has? (craft-snapshot ps 2 (list good good) 2 4) "mismatch")
+         (snap-err-has? (craft-snapshot ps 2 (list good) 1 9) "")
+         (snap-err-has? (craft-snapshot ps 2 (list good) 2 2) "")
+         (snap-err-has? (craft-snapshot ps 2 (list (make-rec 10 20 2 (cat (two-chunk 10 20) "z") m12)) 1 2) "trailing"))))
+
+;; Integer chunks: out-of-range offsets, truncation and overlong varints.
+(def- int-hostile? () -> bool
+  (let ((l (lim)) (vmax (strbuf-to-str (g/varint-push (strbuf-new 16) 18446744073709551615))))
+    (and (match (g/int-decode (cat "TSI1" (bytes-byte 0) (bytes-byte 2) (bytes-byte 2) vmax (bytes-byte 0)) l) ((r/Err e) (fx>= (string-find e "bad integer value" 0) 0)) (_ nil))
+         (match (g/int-decode (cat "TSI1" (bytes-byte 1) (bytes-byte 200) (bytes-byte 1)) l) ((r/Err _) t) (_ nil))
+         (match (g/int-decode (cat "TSI1" (bytes-byte 1) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 15)) l) ((r/Err _) t) (_ nil))
+         (match (g/int-decode (cat "TSI1" (bytes-byte 1) (bytes-byte 1) (bytes-byte 128) (bytes-byte 0)) l) ((r/Err _) t) (_ nil))
+         (match (g/int-decode (cat "TSI1" (bytes-byte 1) (bytes-byte 1) (bytes-byte 2) (bytes-byte 0)) l) ((r/Err _) t) (_ nil)))))
+
+;; Hostile API arguments: NaN, infinite, zero, negative and fractional steps, windows and bucket sizes, inverted
+;; and out-of-range ranges, bad aggregation names and parameters; all Err, none raise.
+(def- api-hostile? () -> bool
+  (let* ((d (seed-store)) (ms (match (ix/parse-selector "cpu") ((r/Ok m) m) (_ nil)))
+         (nan (f64- (f64/ 1.0 0.0) (f64/ 1.0 0.0))) (inf (f64/ 1.0 0.0)))
+    (and (bad? (db/tsdb-downsample d ms 0 100000 nan 'avg)) (bad? (db/tsdb-downsample d ms 0 100000 inf 'avg))
+         (bad? (db/tsdb-downsample d ms 0 100000 -60 'max)) (bad? (db/tsdb-downsample d ms 0 100000 0 'p99))
+         (bad? (db/tsdb-downsample d ms 0 100000 60.0 'avg)) (bad? (db/tsdb-downsample d ms 0 100000 60 'nope))
+         (bad? (db/tsdb-rate d ms 0 100000 nan 300)) (bad? (db/tsdb-rate d ms 0 100000 60 nan)) (bad? (db/tsdb-irate d ms 0 100000 0 300))
+         (bad? (db/tsdb-increase d ms 0 100000 60 -1)) (bad? (db/tsdb-rate d ms 100000 0 60 300))
+         (bad? (db/tsdb-range d ms nan 5)) (bad? (db/tsdb-range d ms 0 inf)) (bad? (db/tsdb-range d ms 9223372036854775808 9223372036854775809))
+         (bad? (db/tsdb-range d ms 10 -10))
+         (match (db/tsdb-rate d ms -9223372036854775808 -9223372036854775000 100 1000000) ((r/Ok _) t) (_ nil))
+         (match (db/tsdb-range d ms -9223372036854775808 9223372036854775807) ((r/Ok xs) (fx= (length xs) 3)) (_ nil)))))
+
+;; True when a query result is an Err.
+(def- bad? ((x (r/Result (list db/SeriesData) str))) -> bool
+  (match x ((r/Err _) t) (_ nil)))
+
+;; Hostile selectors are refused quickly: too long, too many matchers, bad quoting, bad regexes.
+(def- selectors? () -> bool
+  (let ((big (strbuf-to-str (rep-str (strbuf-new 70000) "a" 70000))) (many (cat "x{" (strbuf-to-str (rep-str (strbuf-new 9000) "a=\"1\"," 1000)) "}")))
+    (and (sel-err? big) (sel-err? many) (sel-err? "x{a=\"") (sel-err? "x{a=\"\\") (sel-err? "x{a=~\"((((\"}") (sel-err? "x{a=~\"a**\"}")
+         (sel-err? "x{{a=\"b\"}}") (sel-err? "x{a=\"b\"}}") (sel-err? (cat "x{a=\"" (strbuf-to-str (rep-str (strbuf-new 5000) "b" 5000)) "\"}"))
+         (not (sel-err? "x{a=~\"(a|b)*c\"}")))))
+
+;; True when parsing s fails.
+(def- sel-err? ((s str)) -> bool
+  (match (ix/parse-selector s) ((r/Err _) t) (_ nil)))
+
+;; k copies of s appended to sb.
+(def- rep-str ((sb !strbuf) (s str) (k i64)) -> !strbuf
+  (if (fx<= k 0) sb (rep-str (strbuf-push-str! sb s) s (fx- k 1))))
+
+;; A bomb: 1M samples of zero bits (a valid 2-bit-per-sample stream) decode within the limits; one more sample
+;; than max-samples is refused before allocation.
+(def- bomb? () -> bool !io
+  (let* ((zeros (strbuf-to-str (rep-str (strbuf-new 262144) (bytes-u64 0) 32768))) (ok (chunk-of 1048576 7 0 (sub zeros 0 262144)))
+         (t0 (sys-time-ns)) (r1 (match (g/gorilla-decode ok (lim)) ((r/Ok sm) (fx= (i64-vec-len (g/samples-ts sm)) 1048576)) (_ nil)))
+         (t1 (sys-time-ns)) (r2 (chunk-err-has? (chunk-of 1048577 7 0 zeros) "exceeds limit")) (t2 (sys-time-ns)))
+    (print (cat "TSDB_BOMB decode_1M_ms=" (str (fx/ (fx- t1 t0) 1000000)) " refuse_us=" (str (fx/ (fx- t2 t1) 1000))))
+    (and r1 r2 (fx< (fx- t2 t1) 5000000))))
+
+;; ---------------------------------------------------------------------------
+;; Mutation harness
+;; ---------------------------------------------------------------------------
+
+;; One mutation of s by kind: bit flip, random byte, truncation, deletion, insertion, 0xFF run, an interesting u32,
+;; a duplicated block, or a varint bomb (a run of continuation bytes).
+(def- mutate ((s str) (x i64) (kind i64)) -> str
+  (let* ((n (len s)) (y (next-rand x)) (z (next-rand y)) (pos (pick y n)))
+    (case (if (fx< n 8) 4 kind)
+      ((0) (set-byte s pos (fxxor (byte s (if (fx< pos n) pos 0)) (fxshl 1 (pick z 8)))))
+      ((1) (set-byte s pos (pick z 256)))
+      ((2) (sub s 0 (pick y (fx+ n 1))))
+      ((3) (cat (sub s 0 pos) (sub s (if (fx< (fx+ pos 1) n) (fx+ pos 1) n) n)))
+      ((4) (cat (sub s 0 (if (fx< pos n) pos n)) (bytes-byte (pick z 256)) (sub s (if (fx< pos n) pos n) n)))
+      ((5) (set-byte (set-byte (set-byte s pos 255) (fx+ pos 1) 255) (fx+ pos 2) 127))
+      ((6) (patch32 s (fxand pos -4) (nth (pick z 8) (list 0 1 4294967295 2147483648 2147483647 1048577 65536 255))))
+      ((7) (let ((e (if (fx< (fx+ pos 16) n) (fx+ pos 16) n))) (cat (sub s 0 e) (sub s pos e) (sub s e n))))
+      (else (cat (sub s 0 pos) (strbuf-to-str (rep-str (strbuf-new 16) (bytes-byte 255) 11)) (sub s pos n))))))
+
+;; One to three stacked mutations of s.
+(def- mutant ((s str) (x i64)) -> str
+  (let* ((k (fx+ 1 (pick x 3))) (y (next-rand x)) (m1 (mutate s y (pick y 9))))
+    (if (fx= k 1) m1
+      (let* ((y2 (next-rand (next-rand y))) (m2 (mutate m1 y2 (pick y2 9))))
+        (if (fx= k 2) m2 (let ((y3 (next-rand (next-rand y2)))) (mutate m2 y3 (pick y3 9))))))))
+
+;; Decodes a mutant of seed kind (0 chunk, 1 snapshot, 2 integer chunk); a decoded snapshot is also queried so
+;; stores built from hostile input are exercised. Returns 1 for Ok, 0 for Err.
+(def- decode-any ((m str) (kind i64)) -> i64
+  (cond
+    ((fx= kind 0) (fx+ (match (g/gorilla-decode m (lim)) ((r/Ok _) 1) (_ 0)) (match (g/gorilla-decode-bits m (lim)) ((r/Ok _) 0) (_ 0))))
+    ((fx= kind 1) (match (db/tsdb-decode m (opts))
+                    ((r/Ok d) (match (db/tsdb-rate d nil 0 100000000 600000 1200000) ((r/Ok _) 1) (_ 1)))
+                    (_ 0)))
+    (t (match (g/int-decode m (lim)) ((r/Ok _) 1) (_ 0)))))
+
+;; Running statistics.
+(struct Stats (n i64) (ok i64) (err i64) (raised i64) (max-ns i64) (total-ns i64) (slow i64))
+
+;; Runs mutants i..n-1 over the seeds (chunks, snapshots and integer chunks interleaved 6:3:1).
+(def- fuzz ((chunks (vec str)) (snaps (vec str)) (ints (vec str)) (i i64) (n i64) (x i64) (st Stats) (bound i64)) -> Stats (!io !try)
+  (if (fx= i n) st
+    (let* ((y (next-rand x)) (sel (fxmod i 10)) (kind (cond ((fx< sel 6) 0) ((fx< sel 9) 1) (t 2)))
+           (pool (cond ((fx= kind 0) chunks) ((fx= kind 1) snaps) (t ints)))
+           (m0 (mutant (vec-ref pool (pick y (len pool))) (next-rand y)))
+           (m (if (and (fx= kind 1) (fx= (fxand i 1) 0)) (fix-crc m0) m0))
+           (t0 (sys-time-ns)) (res (xa-try (lambda () (decode-any m kind)))) (dt (fx- (sys-time-ns) t0))
+           (raised (equal (at res 0) 'err)) (okv (and (not raised) (fx> (at res 1) 0))))
+      (if raised (print (cat "RAISE iteration " (str i) " kind " (str kind) ": " (format-sexp (at res 1)))) nil)
+      (fuzz chunks snaps ints (fx+ i 1) n (next-rand y)
+            (make-stats (fx+ (stats-n st) 1) (if okv (fx+ (stats-ok st) 1) (stats-ok st)) (if (or okv raised) (stats-err st) (fx+ (stats-err st) 1))
+                        (if raised (fx+ (stats-raised st) 1) (stats-raised st)) (if (fx> dt (stats-max-ns st)) dt (stats-max-ns st))
+                        (fx+ (stats-total-ns st) dt) (if (fx> dt bound) (fx+ (stats-slow st) 1) (stats-slow st)))
+            bound))))
+
+;; The peak resident set size in KiB from /proc/self/status (-1 when unavailable).
+(def- vmhwm-kib () -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/status")) (p (string-find s "VmHWM:" 0)))
+    (if (fx< p 0) -1 (digits-after s (fx+ p 6) 0 nil))))
+
+;; Parses the first run of decimal digits at or after i.
+(def- digits-after ((s str) (i i64) (acc i64) (seen bool)) -> i64
+  (cond
+    ((fx>= i (len s)) (if seen acc -1))
+    ((and (fx>= (byte s i) 48) (fx<= (byte s i) 57)) (digits-after s (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte s i) 48)) t))
+    (seen acc)
+    (t (digits-after s (fx+ i 1) acc nil))))
+
+;; Runs the mutation harness and prints its statistics; t when no mutant raised or exceeded the bound.
+(def- mutations? ((n i64) (seed i64) (bound-ms i64) (cs (list str)) (ss (list str)) (is (list str))) -> bool (!io !try)
+  (let ((st (fuzz (apply vec cs) (apply vec ss) (apply vec is) 0 n (fxand (fx+ seed 1) 2147483647) (make-stats 0 0 0 0 0 0 0) (fx* bound-ms 1000000))))
+    (print (cat "TSDB_FUZZ mutants=" (str (stats-n st)) " ok=" (str (stats-ok st)) " clean-err=" (str (stats-err st)) " raised=" (str (stats-raised st))
+                " slow=" (str (stats-slow st)) " max-us=" (str (fx/ (stats-max-ns st) 1000))
+                " mean-us=" (str (fx/ (stats-total-ns st) (fx* 1000 (if (fx> (stats-n st) 0) (stats-n st) 1))))))
+    (and (fx= (stats-raised st) 0) (fx= (stats-slow st) 0))))
+
+;; Integer argument i of the command line, or dflt.
+(def- arg-int ((args (list str)) (i i64) (dflt i64)) -> i64
+  (if (fx< i (length args)) (let ((v (int (nth i args)))) (if (fixnump v) v dflt)) dflt))
+
+;; Runs a check and reports its wall time when it exceeds limit-ms.
+(def- timed ((name str) (ok bool) (t0 i64) (limit-ms i64)) -> bool !io
+  (let ((ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+    (if (fx> ms limit-ms) (progn (print (cat "SLOW " name " " (str ms) " ms")) nil) ok)))
+
+;; Runs every crafted case and the mutation harness (args: iterations, seed, bound in ms, RSS cap in MiB).
+(def main () -> str (!io !fs-ro !try)
+  (let* ((args (cli-args)) (n (arg-int args 0 150000)) (seed (arg-int args 1 20261206)) (bound (arg-int args 2 50))
+         (rss-cap (arg-int args 3 768)) (cs (seed-chunks 0 nil)) (ss (seed-snapshots)) (is (seed-ints)))
+    (cond
+      ((not (fx= (length ss) 2)) "FAIL: seed snapshots")
+      ((not (timed "huge counts" (huge-counts?) (sys-time-ns) 500)) "FAIL: huge counts")
+      ((not (timed "codes" (codes?) (sys-time-ns) 500)) "FAIL: value codes and escapes")
+      ((not (timed "truncations" (truncations? cs) (sys-time-ns) 30000)) "FAIL: truncation sweep")
+      ((not (timed "snapshots" (snapshots? (car ss)) (sys-time-ns) 30000)) "FAIL: snapshot framing")
+      ((not (timed "records" (records?) (sys-time-ns) 500)) "FAIL: snapshot records")
+      ((not (timed "ints" (int-hostile?) (sys-time-ns) 500)) "FAIL: integer chunks")
+      ((not (timed "api" (api-hostile?) (sys-time-ns) 2000)) "FAIL: hostile API arguments")
+      ((not (timed "selectors" (selectors?) (sys-time-ns) 2000)) "FAIL: hostile selectors")
+      ((not (timed "bomb" (bomb?) (sys-time-ns) 5000)) "FAIL: decompression bomb")
+      ((not (mutations? n seed bound cs ss is)) "FAIL: mutation harness")
+      (t (let ((hwm (vmhwm-kib)))
+           (print (cat "TSDB_RSS vmhwm_kib=" (str hwm)))
+           (if (and (fx> hwm 0) (fx> hwm (fx* rss-cap 1024))) (cat "FAIL: peak RSS " (str hwm) " KiB")
+             "ALL_TESTS_PASSED"))))))

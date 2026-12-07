@@ -1,4 +1,4 @@
-;;; tests/db/pager_test.aln -- exp.db.pager 4 KiB slotted-page buffer-pool B+Tree, WAL recovery and CRC checks
+;;; tests/db/pager_test.aln -- db.pager 4 KiB slotted-page buffer-pool B+Tree, WAL recovery and CRC checks
 ;;; Run with: build/alien --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/pager_test.aln --run main
 ;;; 1. 70,000 keys inserted in a scattered order, every third updated and every fifth deleted through a 64-page
 ;;;    (256 KiB) pool: every lookup, the row count and range scans match the model, and the pool evicted pages more
@@ -13,7 +13,7 @@
 ;;;    clean truncation or PG-ERR-WAL; a failed open closes its fds and releases the flock.
 ;;; Every disk path lives in a mktemp -d scratch directory that is removed afterwards (in-storage-scratch).
 
-(import exp.db.pager :as pg)
+(import db.pager :as pg)
 
 ;; Write one line to stdout.
 (def- say ((s str)) -> bool !io
@@ -338,7 +338,7 @@
 
 ;; Run all pager suites; raises on any failure.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((_h (say "exp.db.pager: 4 KiB slotted-page buffer-pool B+Tree"))
+  (let* ((_h (say "db.pager: 4 KiB slotted-page buffer-pool B+Tree"))
          (a (in-storage-scratch "crud" crud-suite))
          (b (in-storage-scratch "crash" crash-suite))
          (c (in-storage-scratch "torn" torn-suite))

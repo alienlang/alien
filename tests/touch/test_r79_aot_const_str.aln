@@ -2,9 +2,9 @@
 ;;; tests/touch/test_r79_aot_const_str.aln -- BugSwarm R79 AOT string-literal
 ;;; per-code-slot interning parity harness (VM == AOT on AM_SLAB_WIDGET).
 
-(import exp.sh :as sh)
-(import exp.touch.bc_emit :as bc)
-(import exp.touch.aot_c11 :as aot)
+(import sh :as sh)
+(import touch.bc_emit :as bc)
+(import touch.aot_c11 :as aot)
 
 ;; Core C11 sources linked into the probe.
 (def- core-srcs () -> (list str)

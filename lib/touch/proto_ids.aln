@@ -1,0 +1,611 @@
+;;; lib/touch/proto_ids.aln -- Phase 0 frozen protocol IDs and checked helpers
+;;; Single source of truth mirrored via lib/touch/gen_proto_ids.aln into:
+;;;   ext/touch/core/am_protocol.h
+;;;   ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java
+;;;   ext/touch/web/am_web_protocol.mjs
+;;; Pure (--caps none --strict-types), 0 !dyn.
+
+(module touch.proto_ids
+  (export AM-OK AM-STATUS-MEASURE-PENDING AM-STATUS-PATCH-PENDING
+          AM-ERR-INVALID AM-ERR-OVERFLOW AM-ERR-DIV-ZERO AM-ERR-SHIFT
+          AM-ERR-FUEL AM-ERR-STACK AM-ERR-OOM AM-ERR-FRAME-LIMIT
+          AM-ERR-STATE-TOO-LARGE AM-ERR-SCHEMA-MISMATCH AM-ERR-VIEWPORT-ROWS
+          AM-ERR-NO-ROW-RENDERER AM-ERR-DUP-KEY AM-ERR-MEASURE-LIMIT
+          AM-ERR-MEASURE-ENV AM-ERR-PENDING AM-ERR-EFFECTS-PENDING
+          AM-ERR-EPOCH-EXHAUSTED AM-ERR-EFFECT-CAP AM-ERR-WRONG-THREAD
+          AM-ERR-BUSY AM-ERR-VERIFY AM-ERR-CAP-DENIED AM-ERR-UTF8
+          AM-ERR-POLICY-DENIED AM-ERR-DISPATCH-FAILED AM-ERR-PAYLOAD-TOO-LARGE
+          AM-ERR-AUTH AM-ERR-RELOAD-SEQ AM-ERR-CANCELLED AM-ERR-UNAVAILABLE
+          AM-ABORT-VALIDATION AM-ABORT-HOST-RESET
+          AM-PROFILE-LEGACY-V1 AM-PROFILE-WAVE3-V1 AM-PROFILE-UI-V1 AM-PROFILE-MAX
+          AM-I-MOB-MIN AM-I-MOB-MAX AM-Q4-UNIT AM-Q4-COORD-MIN AM-Q4-COORD-MAX
+          AM-FLEX-WEIGHT-MAX AM-MAX-CHILDREN AM-MAX-TREE-DEPTH AM-MAX-PRESENT-DEPTH AM-MAX-CALL-DEPTH
+          AM-MAX-LAZY-TOTAL AM-LAZY-ITEM-H-MIN AM-LAZY-ITEM-H-MAX
+          AM-LAZY-OVERSCAN-MAX AM-MAX-LAZY-ROWS AM-SCALE-Q4-MIN AM-SCALE-Q4-MAX
+          AM-PHYS-SCROLL-MAX-PX AM-WINDOW-SPAN-MAX-PX
+          AM-SHEET-TOP-MARGIN-Q4 AM-NATIVE-KIND-MAX-BYTES AM-NATIVE-CONFIG-MAX-BYTES
+          AM-NATIVE-CONFIG-AGG-WIDGET AM-NATIVE-CONFIG-AGG-LARGE
+          AM-NATIVE-EVENT-STR-MAX AM-NATIVE-EFF-SVC-MAX AM-NATIVE-EFF-BODY-MAX
+          AM-MAX-PATCH-OPS AM-MAX-EVENTS-PER-BATCH AM-MAX-EFFECTS-LIVE
+          AM-MAX-MEASURE-BATCH AM-MAX-MEASURE-FRAME AM-ROLLOVER-LIMIT
+          AM-MAGIC-AMBP AM-MAGIC-AMEV AM-MAGIC-AMEF AM-MAGIC-AMMQ AM-MAGIC-AMMR
+          AM-MAGIC-AMST AM-MAGIC-AMBC AM-PROTO-VERSION
+          AM-AMBP-HDR-SIZE AM-AMEV-HDR-SIZE AM-AMEV-REC-HDR-SIZE AM-AMEF-HDR-SIZE
+          AM-AMMQ-HDR-SIZE AM-AMMR-HDR-SIZE AM-AMST-HDR-SIZE AM-AMBC-HDR-SIZE
+          AMBP-FLAG-FULL-RESET AM-EV-FLAG-REQUEST-RESET AM-EV-FLAG-QUARANTINE-ASYNC
+          AM-VIEW-BOX AM-VIEW-VSTACK AM-VIEW-HSTACK AM-VIEW-ZSTACK
+          AM-VIEW-TEXT AM-VIEW-BUTTON AM-VIEW-TEXT-FIELD AM-VIEW-IMAGE
+          AM-VIEW-SCROLL-VIEW AM-VIEW-LAZY-LIST AM-VIEW-TOGGLE AM-VIEW-SPACER
+          AM-VIEW-NATIVE AM-VIEW-KIND-COUNT AM-VIEW-KIND-COUNT-UI
+          AM-PRES-NAV AM-PRES-SHEET AM-PRES-ALERT
+          AM-BP-CREATE AM-BP-SET-ROOT AM-BP-PRESENT-STACK AM-BP-REMOVE-CHILD
+          AM-BP-DESTROY AM-BP-MOVE-CHILD AM-BP-INSERT-CHILD AM-BP-SET-PROP-I32
+          AM-BP-SET-PROP-STR AM-BP-UNSET-PROP AM-BP-BIND-EVENT AM-BP-SET-FRAME
+          AM-BP-LIST-WINDOW AM-BP-SCROLL-TO AM-BP-SCROLL-RESTORE
+          AM-PROP-BG-RGBA AM-PROP-FG-RGBA AM-PROP-FONT-SIZE-Q4 AM-PROP-FONT-WEIGHT
+          AM-PROP-RADIUS-Q4 AM-PROP-BORDER-W-Q4 AM-PROP-BORDER-RGBA
+          AM-PROP-OPACITY-Q8 AM-PROP-Z-INDEX AM-PROP-CHECKED AM-PROP-ENABLED
+          AM-PROP-CLIP AM-PROP-TEXT-REV AM-PROP-MAX-LINES AM-PROP-TEXT-ALIGN
+          AM-PROP-FIELD-ID AM-PROP-SCROLL-CONTENT-H
+          AM-PROP-IMAGE-FIT AM-PROP-IMAGE-ASPECT-Q4 AM-PROP-REFRESHING
+          AM-PROP-NAV-TRANSITION AM-PROP-A11Y-TRAITS
+          AM-PROP-SCALE-Q8 AM-PROP-TRANSLATE-X-Q4 AM-PROP-TRANSLATE-Y-Q4
+          AM-PROP-ROTATE-Q4 AM-PROP-ANIM-DURATION-MS AM-PROP-ANIM-CURVE
+          AM-PROP-SHEET-DETENT
+          AM-PROP-TEXT AM-PROP-PLACEHOLDER AM-PROP-ASSET-ID
+          AM-PROP-A11Y-LABEL AM-PROP-A11Y-ROLE AM-PROP-TEST-ID
+          AM-PROP-IMAGE-URI AM-PROP-IMAGE-PLACEHOLDER
+          AM-PROP-NATIVE-KIND AM-PROP-NATIVE-CONFIG
+          AM-ANIM-CURVE-LINEAR AM-ANIM-CURVE-EASE-IN-OUT
+          AM-ANIM-CURVE-SPRING-SNAPPY AM-ANIM-CURVE-SPRING-BOUNCY
+          AM-SHEET-DETENT-LARGE AM-SHEET-DETENT-MEDIUM AM-SHEET-DETENT-MEDIUM-AND-LARGE
+          AM-GEST-PHASE-BEGIN AM-GEST-PHASE-CHANGE AM-GEST-PHASE-END AM-GEST-PHASE-CANCEL
+          AM-ALIGN-START AM-ALIGN-CENTER AM-ALIGN-END AM-ALIGN-STRETCH
+          AM-JUSTIFY-START AM-JUSTIFY-CENTER AM-JUSTIFY-END
+          AM-JUSTIFY-BETWEEN AM-JUSTIFY-AROUND AM-JUSTIFY-EVENLY
+          AM-EV-VIEWPORT AM-EV-TAP AM-EV-LONG-PRESS AM-EV-TEXT-CHANGE
+          AM-EV-TOGGLE AM-EV-SCROLL AM-EV-NAV-POP AM-EV-TIMER AM-EV-EFFECT-RESULT
+          AM-EV-SWIPE AM-EV-REFRESH AM-EV-INSETS AM-EV-DEEP-LINK
+          AM-EV-PINCH AM-EV-PAN AM-EV-DOUBLE-TAP AM-EV-NATIVE-EVENT
+          AM-EV-KIND-MAX AM-EV-KIND-MAX-WAVE3 AM-EV-KIND-MAX-UI
+          AM-EFF-TIMER AM-EFF-LOG AM-EFF-HAPTIC AM-EFF-HTTP AM-EFF-STORAGE AM-EFF-NATIVE
+          AM-CAP-NONE AM-CAP-TIMER AM-CAP-LOG AM-CAP-HAPTIC AM-CAP-NET AM-CAP-STORAGE
+          AM-CAP-NATIVE
+          AMST-TAG-NIL AMST-TAG-BOOL AMST-TAG-I59 AMST-TAG-UTF8
+          AMST-TAG-LIST AMST-TAG-VEC AMST-TAG-STRUCT AMST-TAG-ADT
+          AM-CONST-I59 AM-CONST-STR AM-CONST-IMM
+          AM-BC-IMM-NIL AM-BC-IMM-FALSE AM-BC-IMM-TRUE AM-BC-ENTRY-ABSENT
+          AM-OP-NOP AM-OP-MOV AM-OP-LOAD-CONST AM-OP-LOAD-IMM AM-OP-LOAD-NIL
+          AM-OP-LOAD-BOOL AM-OP-ADD AM-OP-SUB AM-OP-MUL AM-OP-DIV AM-OP-MOD
+          AM-OP-SHL AM-OP-SHR-A AM-OP-SHR-L AM-OP-BIT-AND AM-OP-BIT-OR
+          AM-OP-BIT-XOR AM-OP-CMP-EQ AM-OP-CMP-LT AM-OP-CMP-LE AM-OP-NOT
+          AM-OP-JMP AM-OP-JMP-IF-FALSE AM-OP-CALL AM-OP-TAIL-CALL AM-OP-RET
+          AM-OP-TRAP AM-OP-STR-OP AM-OP-MAKE-VEC AM-OP-VEC-GET AM-OP-VEC-LEN
+          AM-OP-VEC-SET AM-OP-MAKE-STRUCT AM-OP-STRUCT-GET AM-OP-MAKE-VNODE
+          AM-OP-PRIM AM-OP-COUNT
+          AM-STR-BYTE-LEN AM-STR-CODEPOINTS AM-STR-EQ AM-STR-CAT
+          AM-STR-SLICE AM-STR-FROM-INT
+          AM-PRIM-CONS AM-PRIM-CAR AM-PRIM-CDR AM-PRIM-IS-NIL AM-PRIM-VEC-PUSH
+          AM-PRIM-VEC-SLICE AM-PRIM-MAKE-EFFECT AM-PRIM-MOB-CLAMP
+          AM-PRIM-MOB-MIN AM-PRIM-MOB-MAX AM-PRIM-MOB-ABS AM-PRIM-FREEZE
+          AM-PRIM-IS-PAIR AM-PRIM-IS-VEC AM-PRIM-IS-STR AM-PRIM-IS-INT
+          AM-PRIM-IS-STRUCT
+          am-profile-valid-p am-profile-view-count am-profile-view-admitted-p
+          am-profile-prop-i32-p am-profile-prop-str-p
+          am-profile-event-admitted-p am-profile-event-bindable-p
+          am-profile-effect-admitted-p am-profile-cap-mask
+          am-prop-i32-default am-prop-i32-valid-p am-prop-is-i32 am-prop-is-str
+          am-i-mob-in-range am-clamp-i64
+          am-lazy-max-window-span-q4 am-lazy-phys-surface-q4
+          am-lazy-max-rows am-lazy-worst-vis-rows am-lazy-logical-base-q4
+          am-lazy-is-viewport-covered)
+
+  ;; Status and error codes (matching AmStatus in am_protocol.h).
+  (def AM-OK () -> i64 0)
+  (def AM-STATUS-MEASURE-PENDING () -> i64 1)
+  (def AM-STATUS-PATCH-PENDING () -> i64 2)
+  (def AM-ERR-INVALID () -> i64 -1)
+  (def AM-ERR-OVERFLOW () -> i64 -2)
+  (def AM-ERR-DIV-ZERO () -> i64 -3)
+  (def AM-ERR-SHIFT () -> i64 -4)
+  (def AM-ERR-FUEL () -> i64 -5)
+  (def AM-ERR-STACK () -> i64 -6)
+  (def AM-ERR-OOM () -> i64 -7)
+  (def AM-ERR-FRAME-LIMIT () -> i64 -8)
+  (def AM-ERR-STATE-TOO-LARGE () -> i64 -9)
+  (def AM-ERR-SCHEMA-MISMATCH () -> i64 -10)
+  (def AM-ERR-VIEWPORT-ROWS () -> i64 -11)
+  (def AM-ERR-NO-ROW-RENDERER () -> i64 -12)
+  (def AM-ERR-DUP-KEY () -> i64 -13)
+  (def AM-ERR-MEASURE-LIMIT () -> i64 -14)
+  (def AM-ERR-MEASURE-ENV () -> i64 -15)
+  (def AM-ERR-PENDING () -> i64 -16)
+  (def AM-ERR-EFFECTS-PENDING () -> i64 -17)
+  (def AM-ERR-EPOCH-EXHAUSTED () -> i64 -18)
+  (def AM-ERR-EFFECT-CAP () -> i64 -19)
+  (def AM-ERR-WRONG-THREAD () -> i64 -20)
+  (def AM-ERR-BUSY () -> i64 -21)
+  (def AM-ERR-VERIFY () -> i64 -22)
+  (def AM-ERR-CAP-DENIED () -> i64 -23)
+  (def AM-ERR-UTF8 () -> i64 -24)
+  (def AM-ERR-POLICY-DENIED () -> i64 -25)
+  (def AM-ERR-DISPATCH-FAILED () -> i64 -26)
+  (def AM-ERR-PAYLOAD-TOO-LARGE () -> i64 -27)
+  (def AM-ERR-AUTH () -> i64 -28)
+  (def AM-ERR-RELOAD-SEQ () -> i64 -29)
+  (def AM-ERR-CANCELLED () -> i64 -30)
+  (def AM-ERR-UNAVAILABLE () -> i64 -31)
+
+  ;; Abort reasons.
+  (def AM-ABORT-VALIDATION () -> i64 1)
+  (def AM-ABORT-HOST-RESET () -> i64 2)
+
+  ;; Immutable protocol profile identifiers (ALIEN-UI-DESIGN §2.1).
+  (def AM-PROFILE-LEGACY-V1 () -> i64 0)
+  (def AM-PROFILE-WAVE3-V1 () -> i64 1)
+  (def AM-PROFILE-UI-V1 () -> i64 2)
+  (def AM-PROFILE-MAX () -> i64 2)
+
+  ;; Normative numeric and resource envelopes.
+  (def AM-I-MOB-MIN () -> i64 -288230376151711744)
+  (def AM-I-MOB-MAX () -> i64 288230376151711743)
+  (def AM-Q4-UNIT () -> i64 16)
+  (def AM-Q4-COORD-MIN () -> i64 -536870912)
+  (def AM-Q4-COORD-MAX () -> i64 536870911)
+  (def AM-FLEX-WEIGHT-MAX () -> i64 4096)
+  (def AM-MAX-CHILDREN () -> i64 65536)
+  (def AM-MAX-TREE-DEPTH () -> i64 256)
+  (def AM-MAX-PRESENT-DEPTH () -> i64 8)
+  (def AM-MAX-CALL-DEPTH () -> i64 256)
+  (def AM-MAX-LAZY-TOTAL () -> i64 16777216)
+  (def AM-LAZY-ITEM-H-MIN () -> i64 16)
+  (def AM-LAZY-ITEM-H-MAX () -> i64 65536)
+  (def AM-LAZY-OVERSCAN-MAX () -> i64 64)
+  (def AM-MAX-LAZY-ROWS () -> i64 256)
+  (def AM-SCALE-Q4-MIN () -> i64 16)
+  (def AM-SCALE-Q4-MAX () -> i64 128)
+  (def AM-PHYS-SCROLL-MAX-PX () -> i64 4194304)
+  (def AM-WINDOW-SPAN-MAX-PX () -> i64 2097152)
+  (def AM-SHEET-TOP-MARGIN-Q4 () -> i64 864)
+  (def AM-NATIVE-KIND-MAX-BYTES () -> i64 64)
+  (def AM-NATIVE-CONFIG-MAX-BYTES () -> i64 8192)
+  (def AM-NATIVE-CONFIG-AGG-WIDGET () -> i64 8192)
+  (def AM-NATIVE-CONFIG-AGG-LARGE () -> i64 65536)
+  (def AM-NATIVE-EVENT-STR-MAX () -> i64 4096)
+  (def AM-NATIVE-EFF-SVC-MAX () -> i64 64)
+  (def AM-NATIVE-EFF-BODY-MAX () -> i64 8192)
+  (def AM-MAX-PATCH-OPS () -> i64 65536)
+  (def AM-MAX-EVENTS-PER-BATCH () -> i64 1024)
+  (def AM-MAX-EFFECTS-LIVE () -> i64 256)
+  (def AM-MAX-MEASURE-BATCH () -> i64 512)
+  (def AM-MAX-MEASURE-FRAME () -> i64 4096)
+  (def AM-ROLLOVER-LIMIT () -> i64 4294967040)
+
+  ;; Wire magics (little-endian u32) and fixed header sizes.
+  (def AM-MAGIC-AMBP () -> i64 1346522433)
+  (def AM-MAGIC-AMEV () -> i64 1447382337)
+  (def AM-MAGIC-AMEF () -> i64 1178946881)
+  (def AM-MAGIC-AMMQ () -> i64 1364020545)
+  (def AM-MAGIC-AMMR () -> i64 1380797761)
+  (def AM-MAGIC-AMST () -> i64 1414745409)
+  (def AM-MAGIC-AMBC () -> i64 1128418625)
+  (def AM-PROTO-VERSION () -> i64 1)
+  (def AM-AMBP-HDR-SIZE () -> i64 20)
+  (def AM-AMEV-HDR-SIZE () -> i64 20)
+  (def AM-AMEV-REC-HDR-SIZE () -> i64 44)
+  (def AM-AMEF-HDR-SIZE () -> i64 16)
+  (def AM-AMMQ-HDR-SIZE () -> i64 24)
+  (def AM-AMMR-HDR-SIZE () -> i64 24)
+  (def AM-AMST-HDR-SIZE () -> i64 16)
+  (def AM-AMBC-HDR-SIZE () -> i64 48)
+  (def AMBP-FLAG-FULL-RESET () -> i64 1)
+  (def AM-EV-FLAG-REQUEST-RESET () -> i64 1)
+  (def AM-EV-FLAG-QUARANTINE-ASYNC () -> i64 2)
+
+  ;; View kinds 0..11 (Legacy/Wave3) and 12 (UI v1 native leaf).
+  (def AM-VIEW-BOX () -> i64 0)
+  (def AM-VIEW-VSTACK () -> i64 1)
+  (def AM-VIEW-HSTACK () -> i64 2)
+  (def AM-VIEW-ZSTACK () -> i64 3)
+  (def AM-VIEW-TEXT () -> i64 4)
+  (def AM-VIEW-BUTTON () -> i64 5)
+  (def AM-VIEW-TEXT-FIELD () -> i64 6)
+  (def AM-VIEW-IMAGE () -> i64 7)
+  (def AM-VIEW-SCROLL-VIEW () -> i64 8)
+  (def AM-VIEW-LAZY-LIST () -> i64 9)
+  (def AM-VIEW-TOGGLE () -> i64 10)
+  (def AM-VIEW-SPACER () -> i64 11)
+  (def AM-VIEW-NATIVE () -> i64 12)
+  (def AM-VIEW-KIND-COUNT () -> i64 12)
+  (def AM-VIEW-KIND-COUNT-UI () -> i64 13)
+
+  ;; Presentation stack entry kinds.
+  (def AM-PRES-NAV () -> i64 1)
+  (def AM-PRES-SHEET () -> i64 2)
+  (def AM-PRES-ALERT () -> i64 3)
+
+  ;; AMBP v1 opcodes 0x01..0x0F.
+  (def AM-BP-CREATE () -> i64 1)
+  (def AM-BP-SET-ROOT () -> i64 2)
+  (def AM-BP-PRESENT-STACK () -> i64 3)
+  (def AM-BP-REMOVE-CHILD () -> i64 4)
+  (def AM-BP-DESTROY () -> i64 5)
+  (def AM-BP-MOVE-CHILD () -> i64 6)
+  (def AM-BP-INSERT-CHILD () -> i64 7)
+  (def AM-BP-SET-PROP-I32 () -> i64 8)
+  (def AM-BP-SET-PROP-STR () -> i64 9)
+  (def AM-BP-UNSET-PROP () -> i64 10)
+  (def AM-BP-BIND-EVENT () -> i64 11)
+  (def AM-BP-SET-FRAME () -> i64 12)
+  (def AM-BP-LIST-WINDOW () -> i64 13)
+  (def AM-BP-SCROLL-TO () -> i64 14)
+  (def AM-BP-SCROLL-RESTORE () -> i64 15)
+
+  ;; Scalar i32 prop IDs: Legacy 1..17, Wave 3 18..22, UI v1 23..29.
+  (def AM-PROP-BG-RGBA () -> i64 1)
+  (def AM-PROP-FG-RGBA () -> i64 2)
+  (def AM-PROP-FONT-SIZE-Q4 () -> i64 3)
+  (def AM-PROP-FONT-WEIGHT () -> i64 4)
+  (def AM-PROP-RADIUS-Q4 () -> i64 5)
+  (def AM-PROP-BORDER-W-Q4 () -> i64 6)
+  (def AM-PROP-BORDER-RGBA () -> i64 7)
+  (def AM-PROP-OPACITY-Q8 () -> i64 8)
+  (def AM-PROP-Z-INDEX () -> i64 9)
+  (def AM-PROP-CHECKED () -> i64 10)
+  (def AM-PROP-ENABLED () -> i64 11)
+  (def AM-PROP-CLIP () -> i64 12)
+  (def AM-PROP-TEXT-REV () -> i64 13)
+  (def AM-PROP-MAX-LINES () -> i64 14)
+  (def AM-PROP-TEXT-ALIGN () -> i64 15)
+  (def AM-PROP-FIELD-ID () -> i64 16)
+  (def AM-PROP-SCROLL-CONTENT-H () -> i64 17)
+  (def AM-PROP-IMAGE-FIT () -> i64 18)
+  (def AM-PROP-IMAGE-ASPECT-Q4 () -> i64 19)
+  (def AM-PROP-REFRESHING () -> i64 20)
+  (def AM-PROP-NAV-TRANSITION () -> i64 21)
+  (def AM-PROP-A11Y-TRAITS () -> i64 22)
+  (def AM-PROP-SCALE-Q8 () -> i64 23)
+  (def AM-PROP-TRANSLATE-X-Q4 () -> i64 24)
+  (def AM-PROP-TRANSLATE-Y-Q4 () -> i64 25)
+  (def AM-PROP-ROTATE-Q4 () -> i64 26)
+  (def AM-PROP-ANIM-DURATION-MS () -> i64 27)
+  (def AM-PROP-ANIM-CURVE () -> i64 28)
+  (def AM-PROP-SHEET-DETENT () -> i64 29)
+
+  ;; UTF-8 string prop IDs: Legacy 100..105, Wave 3 106..107, UI v1 108..109.
+  (def AM-PROP-TEXT () -> i64 100)
+  (def AM-PROP-PLACEHOLDER () -> i64 101)
+  (def AM-PROP-ASSET-ID () -> i64 102)
+  (def AM-PROP-A11Y-LABEL () -> i64 103)
+  (def AM-PROP-A11Y-ROLE () -> i64 104)
+  (def AM-PROP-TEST-ID () -> i64 105)
+  (def AM-PROP-IMAGE-URI () -> i64 106)
+  (def AM-PROP-IMAGE-PLACEHOLDER () -> i64 107)
+  (def AM-PROP-NATIVE-KIND () -> i64 108)
+  (def AM-PROP-NATIVE-CONFIG () -> i64 109)
+
+  ;; Compositor animation curves, sheet detents, and gesture phases.
+  (def AM-ANIM-CURVE-LINEAR () -> i64 0)
+  (def AM-ANIM-CURVE-EASE-IN-OUT () -> i64 1)
+  (def AM-ANIM-CURVE-SPRING-SNAPPY () -> i64 2)
+  (def AM-ANIM-CURVE-SPRING-BOUNCY () -> i64 3)
+  (def AM-SHEET-DETENT-LARGE () -> i64 0)
+  (def AM-SHEET-DETENT-MEDIUM () -> i64 1)
+  (def AM-SHEET-DETENT-MEDIUM-AND-LARGE () -> i64 2)
+  (def AM-GEST-PHASE-BEGIN () -> i64 0)
+  (def AM-GEST-PHASE-CHANGE () -> i64 1)
+  (def AM-GEST-PHASE-END () -> i64 2)
+  (def AM-GEST-PHASE-CANCEL () -> i64 3)
+
+  ;; Flexbox alignment and justify enums.
+  (def AM-ALIGN-START () -> i64 0)
+  (def AM-ALIGN-CENTER () -> i64 1)
+  (def AM-ALIGN-END () -> i64 2)
+  (def AM-ALIGN-STRETCH () -> i64 3)
+  (def AM-JUSTIFY-START () -> i64 0)
+  (def AM-JUSTIFY-CENTER () -> i64 1)
+  (def AM-JUSTIFY-END () -> i64 2)
+  (def AM-JUSTIFY-BETWEEN () -> i64 3)
+  (def AM-JUSTIFY-AROUND () -> i64 4)
+  (def AM-JUSTIFY-EVENLY () -> i64 5)
+
+  ;; Event kinds: Legacy 1..9, permanent hole 10, Wave 3 11..14, UI v1 15..18.
+  (def AM-EV-VIEWPORT () -> i64 1)
+  (def AM-EV-TAP () -> i64 2)
+  (def AM-EV-LONG-PRESS () -> i64 3)
+  (def AM-EV-TEXT-CHANGE () -> i64 4)
+  (def AM-EV-TOGGLE () -> i64 5)
+  (def AM-EV-SCROLL () -> i64 6)
+  (def AM-EV-NAV-POP () -> i64 7)
+  (def AM-EV-TIMER () -> i64 8)
+  (def AM-EV-EFFECT-RESULT () -> i64 9)
+  (def AM-EV-SWIPE () -> i64 11)
+  (def AM-EV-REFRESH () -> i64 12)
+  (def AM-EV-INSETS () -> i64 13)
+  (def AM-EV-DEEP-LINK () -> i64 14)
+  (def AM-EV-PINCH () -> i64 15)
+  (def AM-EV-PAN () -> i64 16)
+  (def AM-EV-DOUBLE-TAP () -> i64 17)
+  (def AM-EV-NATIVE-EVENT () -> i64 18)
+  (def AM-EV-KIND-MAX () -> i64 9)
+  (def AM-EV-KIND-MAX-WAVE3 () -> i64 14)
+  (def AM-EV-KIND-MAX-UI () -> i64 18)
+
+  ;; Effect kinds (1..6) and capability bitmask (0x01..0x20).
+  (def AM-EFF-TIMER () -> i64 1)
+  (def AM-EFF-LOG () -> i64 2)
+  (def AM-EFF-HAPTIC () -> i64 3)
+  (def AM-EFF-HTTP () -> i64 4)
+  (def AM-EFF-STORAGE () -> i64 5)
+  (def AM-EFF-NATIVE () -> i64 6)
+  (def AM-CAP-NONE () -> i64 0)
+  (def AM-CAP-TIMER () -> i64 1)
+  (def AM-CAP-LOG () -> i64 2)
+  (def AM-CAP-HAPTIC () -> i64 4)
+  (def AM-CAP-NET () -> i64 8)
+  (def AM-CAP-STORAGE () -> i64 16)
+  (def AM-CAP-NATIVE () -> i64 32)
+
+  ;; AMST v1 tagged value kinds.
+  (def AMST-TAG-NIL () -> i64 0)
+  (def AMST-TAG-BOOL () -> i64 1)
+  (def AMST-TAG-I59 () -> i64 2)
+  (def AMST-TAG-UTF8 () -> i64 3)
+  (def AMST-TAG-LIST () -> i64 4)
+  (def AMST-TAG-VEC () -> i64 5)
+  (def AMST-TAG-STRUCT () -> i64 6)
+  (def AMST-TAG-ADT () -> i64 7)
+
+  ;; AMBC v1 constants and 36-opcode ISA 0..35.
+  (def AM-CONST-I59 () -> i64 1)
+  (def AM-CONST-STR () -> i64 2)
+  (def AM-CONST-IMM () -> i64 3)
+  (def AM-BC-IMM-NIL () -> i64 0)
+  (def AM-BC-IMM-FALSE () -> i64 1)
+  (def AM-BC-IMM-TRUE () -> i64 2)
+  (def AM-BC-ENTRY-ABSENT () -> i64 65535)
+
+  (def AM-OP-NOP () -> i64 0)
+  (def AM-OP-MOV () -> i64 1)
+  (def AM-OP-LOAD-CONST () -> i64 2)
+  (def AM-OP-LOAD-IMM () -> i64 3)
+  (def AM-OP-LOAD-NIL () -> i64 4)
+  (def AM-OP-LOAD-BOOL () -> i64 5)
+  (def AM-OP-ADD () -> i64 6)
+  (def AM-OP-SUB () -> i64 7)
+  (def AM-OP-MUL () -> i64 8)
+  (def AM-OP-DIV () -> i64 9)
+  (def AM-OP-MOD () -> i64 10)
+  (def AM-OP-SHL () -> i64 11)
+  (def AM-OP-SHR-A () -> i64 12)
+  (def AM-OP-SHR-L () -> i64 13)
+  (def AM-OP-BIT-AND () -> i64 14)
+  (def AM-OP-BIT-OR () -> i64 15)
+  (def AM-OP-BIT-XOR () -> i64 16)
+  (def AM-OP-CMP-EQ () -> i64 17)
+  (def AM-OP-CMP-LT () -> i64 18)
+  (def AM-OP-CMP-LE () -> i64 19)
+  (def AM-OP-NOT () -> i64 20)
+  (def AM-OP-JMP () -> i64 21)
+  (def AM-OP-JMP-IF-FALSE () -> i64 22)
+  (def AM-OP-CALL () -> i64 23)
+  (def AM-OP-TAIL-CALL () -> i64 24)
+  (def AM-OP-RET () -> i64 25)
+  (def AM-OP-TRAP () -> i64 26)
+  (def AM-OP-STR-OP () -> i64 27)
+  (def AM-OP-MAKE-VEC () -> i64 28)
+  (def AM-OP-VEC-GET () -> i64 29)
+  (def AM-OP-VEC-LEN () -> i64 30)
+  (def AM-OP-VEC-SET () -> i64 31)
+  (def AM-OP-MAKE-STRUCT () -> i64 32)
+  (def AM-OP-STRUCT-GET () -> i64 33)
+  (def AM-OP-MAKE-VNODE () -> i64 34)
+  (def AM-OP-PRIM () -> i64 35)
+  (def AM-OP-COUNT () -> i64 36)
+
+  ;; Sub-opcodes for AM_OP_STR_OP and AM_OP_PRIM.
+  (def AM-STR-BYTE-LEN () -> i64 0)
+  (def AM-STR-CODEPOINTS () -> i64 1)
+  (def AM-STR-EQ () -> i64 2)
+  (def AM-STR-CAT () -> i64 3)
+  (def AM-STR-SLICE () -> i64 4)
+  (def AM-STR-FROM-INT () -> i64 5)
+
+  (def AM-PRIM-CONS () -> i64 0)
+  (def AM-PRIM-CAR () -> i64 1)
+  (def AM-PRIM-CDR () -> i64 2)
+  (def AM-PRIM-IS-NIL () -> i64 3)
+  (def AM-PRIM-VEC-PUSH () -> i64 4)
+  (def AM-PRIM-VEC-SLICE () -> i64 5)
+  (def AM-PRIM-MAKE-EFFECT () -> i64 6)
+  (def AM-PRIM-MOB-CLAMP () -> i64 7)
+  (def AM-PRIM-MOB-MIN () -> i64 8)
+  (def AM-PRIM-MOB-MAX () -> i64 9)
+  (def AM-PRIM-MOB-ABS () -> i64 10)
+  (def AM-PRIM-FREEZE () -> i64 11)
+  (def AM-PRIM-IS-PAIR () -> i64 12)
+  (def AM-PRIM-IS-VEC () -> i64 13)
+  (def AM-PRIM-IS-STR () -> i64 14)
+  (def AM-PRIM-IS-INT () -> i64 15)
+  (def AM-PRIM-IS-STRUCT () -> i64 16)
+
+  ;; Return true iff profile is one of LEGACY_V1 (0), WAVE3_V1 (1), or UI_V1 (2).
+  (def am-profile-valid-p ((profile i64)) -> bool
+    (or (= profile 0) (= profile 1) (= profile 2)))
+
+  ;; Return effective view kind count for profile (12 for Legacy/Wave3, 13 for UI v1).
+  (def am-profile-view-count ((profile i64)) -> i64
+    (cond
+      ((or (= profile 0) (= profile 1)) 12)
+      ((= profile 2) 13)
+      (t 0)))
+
+  ;; Return true iff view kind is admitted under profile.
+  (def am-profile-view-admitted-p ((profile i64) (kind i64)) -> bool
+    (and (>= kind 0) (< kind (am-profile-view-count profile))))
+
+  ;; Return true iff prop-id is an admitted scalar i32 prop for profile.
+  (def am-profile-prop-i32-p ((profile i64) (prop-id i64)) -> bool
+    (cond
+      ((= profile 0) (and (>= prop-id 1) (<= prop-id 17)))
+      ((= profile 1) (and (>= prop-id 1) (<= prop-id 22)))
+      ((= profile 2) (and (>= prop-id 1) (<= prop-id 29)))
+      (t nil)))
+
+  ;; Return true iff prop-id is an admitted UTF-8 string prop for profile.
+  (def am-profile-prop-str-p ((profile i64) (prop-id i64)) -> bool
+    (cond
+      ((= profile 0) (and (>= prop-id 100) (<= prop-id 105)))
+      ((= profile 1) (and (>= prop-id 100) (<= prop-id 107)))
+      ((= profile 2) (and (>= prop-id 100) (<= prop-id 109)))
+      (t nil)))
+
+  ;; Explicit wire event admission per profile (NEVER <= max; hole 10 always rejected).
+  (def am-profile-event-admitted-p ((profile i64) (ev-kind i64)) -> bool
+    (let ((legacy (and (>= ev-kind 1) (<= ev-kind 9))))
+      (cond
+        ((= profile 0) legacy)
+        ((= profile 1) (or legacy (and (>= ev-kind 11) (<= ev-kind 14))))
+        ((= profile 2) (or legacy (and (>= ev-kind 11) (<= ev-kind 18))))
+        (t nil))))
+
+  ;; Explicit VNode/AM_BP_BIND_EVENT bindability predicate (18 on AM_VIEW_NATIVE only).
+  (def am-profile-event-bindable-p ((profile i64) (view-kind i64) (ev-kind i64)) -> bool
+    (if (not (am-profile-view-admitted-p profile view-kind))
+      nil
+      (let ((base (and (>= ev-kind 2) (<= ev-kind 6)))
+            (w3 (or (= ev-kind 11) (= ev-kind 12)))
+            (ui-gest (or (= ev-kind 15) (= ev-kind 16) (= ev-kind 17))))
+        (cond
+          ((= profile 0) base)
+          ((= profile 1) (or base w3))
+          ((= profile 2)
+           (or base w3 ui-gest (and (= ev-kind 18) (= view-kind 12))))
+          (t nil)))))
+
+  ;; Return true iff eff-kind is admitted under profile.
+  (def am-profile-effect-admitted-p ((profile i64) (eff-kind i64)) -> bool
+    (cond
+      ((or (= profile 0) (= profile 1)) (and (>= eff-kind 1) (<= eff-kind 5)))
+      ((= profile 2) (and (>= eff-kind 1) (<= eff-kind 6)))
+      (t nil)))
+
+  ;; Return admitted capability bitmask for profile (0x1F Legacy/Wave3, 0x3F UI v1).
+  (def am-profile-cap-mask ((profile i64)) -> i64
+    (cond
+      ((or (= profile 0) (= profile 1)) 31)
+      ((= profile 2) 63)
+      (t 0)))
+
+  ;; Return true iff prop-id is a legacy scalar i32 prop in 1..17.
+  (def am-prop-is-i32 ((prop-id i64)) -> bool
+    (and (>= prop-id 1) (<= prop-id 17)))
+
+  ;; Return true iff prop-id is a legacy UTF-8 string prop in 100..105.
+  (def am-prop-is-str ((prop-id i64)) -> bool
+    (and (>= prop-id 100) (<= prop-id 105)))
+
+  ;; Normative scalar prop defaults matching am_prop_i32_default in am_protocol.h.
+  (def am-prop-i32-default ((prop-id i64)) -> i64
+    (cond
+      ((= prop-id 2) 255)
+      ((= prop-id 3) 224)
+      ((= prop-id 4) 400)
+      ((= prop-id 8) 255)
+      ((= prop-id 11) 1)
+      ((= prop-id 23) 256)
+      (t 0)))
+
+  ;; Validate scalar i32 prop value range across all frozen profiles (1..29).
+  (def am-prop-i32-valid-p ((prop-id i64) (val i64)) -> bool
+    (cond
+      ((or (= prop-id 1)
+         (= prop-id 2)
+         (= prop-id 7)
+         (= prop-id 9)
+         (= prop-id 13)
+         (= prop-id 16))
+       (and (>= val -2147483648) (<= val 2147483647)))
+      ((= prop-id 3) (and (>= val 16) (<= val 4096)))
+      ((= prop-id 4) (and (>= val 100) (<= val 900)))
+      ((or (= prop-id 5) (= prop-id 6) (= prop-id 17))
+       (and (>= val 0) (<= val 536870911)))
+      ((= prop-id 8) (and (>= val 0) (<= val 255)))
+      ((or (= prop-id 10) (= prop-id 11) (= prop-id 12) (= prop-id 20))
+       (or (= val 0) (= val 1)))
+      ((= prop-id 14) (and (>= val 0) (<= val 65535)))
+      ((or (= prop-id 15) (= prop-id 18) (= prop-id 21) (= prop-id 29))
+       (and (>= val 0) (<= val 2)))
+      ((= prop-id 19) (and (>= val 0) (<= val 256)))
+      ((= prop-id 22) (and (>= val 0) (<= val 7)))
+      ((= prop-id 23) (and (>= val 16) (<= val 4096)))
+      ((or (= prop-id 24) (= prop-id 25))
+       (and (>= val -536870912) (<= val 536870911)))
+      ((= prop-id 26) (and (>= val -5760) (<= val 5760)))
+      ((= prop-id 27) (and (>= val 0) (<= val 10000)))
+      ((= prop-id 28) (and (>= val 0) (<= val 3)))
+      (t nil)))
+
+  ;; Return true iff x lies within the signed 59-bit I_MOB domain.
+  (def am-i-mob-in-range ((x i64)) -> bool
+    (and (>= x -288230376151711744) (<= x 288230376151711743)))
+
+  ;; Clamp integer x into [lo, hi].
+  (def am-clamp-i64 ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((< x lo) lo)
+      ((> x hi) hi)
+      (t x)))
+
+  ;; Compute max LazyList window span in q4 pt for display-scale-q4 in [16, 128].
+  (def am-lazy-max-window-span-q4 ((display-scale-q4 i64)) -> i64
+    (/ (* 2097152 256) display-scale-q4))
+
+  ;; Compute physical rebased scroll surface height in q4 pt for display-scale-q4.
+  (def am-lazy-phys-surface-q4 ((display-scale-q4 i64)) -> i64
+    (* 2 (am-lazy-max-window-span-q4 display-scale-q4)))
+
+  ;; Compute max materialized rows for display-scale-q4 and item-h-q4.
+  (def am-lazy-max-rows ((display-scale-q4 i64) (item-h-q4 i64)) -> i64
+    (let ((by-span (/ (am-lazy-max-window-span-q4 display-scale-q4) item-h-q4)))
+      (cond
+        ((> by-span 256) 256)
+        ((< by-span 0) 0)
+        (t by-span))))
+
+  ;; Offset-independent worst-case visible rows across all scroll offsets.
+  (def am-lazy-worst-vis-rows ((total i64) (viewport-h-q4 i64) (item-h-q4 i64)) -> i64
+    (if (or (<= total 0) (<= viewport-h-q4 0))
+      0
+      (let ((w (+ (/ (- viewport-h-q4 1) item-h-q4) 2)))
+        (if (> w total) total w))))
+
+  ;; Compute anchored physical scroll surface base y_q4 for a LazyList window.
+  (def am-lazy-logical-base-q4 ((window-origin-y-q4 i64) (window-span-q4 i64)
+                                (content-h-q4 i64) (display-scale-q4 i64)) -> i64
+    (let ((s-phys (am-lazy-phys-surface-q4 display-scale-q4)))
+      (if (<= content-h-q4 s-phys)
+        0
+        (let* ((max-base (- content-h-q4 s-phys))
+               (ideal (- window-origin-y-q4 (/ (- s-phys window-span-q4) 2))))
+          (am-clamp-i64 ideal 0 max-base)))))
+
+  ;; Shared coverage predicate matching am_lazy_is_viewport_covered in am_protocol.h.
+  (def am-lazy-is-viewport-covered ((y i64) (content-h-q4 i64) (list-frame-h-q4 i64)
+                                    (logical-base-y-q4 i64) (s-phys i64)
+                                    (window-origin-y-q4 i64) (window-span-q4 i64)) -> bool
+    (let* ((raw-max (- content-h-q4 list-frame-h-q4))
+           (max-scroll (if (< raw-max 0) 0 raw-max)))
+      (if (or (< y 0) (> y max-scroll))
+        nil
+        (let* ((need-start (am-clamp-i64 y 0 content-h-q4))
+               (need-end (am-clamp-i64 (+ y list-frame-h-q4) 0 content-h-q4)))
+          (if (>= need-start need-end)
+            t
+            (let ((surface-ok (or (<= content-h-q4 s-phys)
+                                  (and (>= y logical-base-y-q4)
+                                       (<= (+ y list-frame-h-q4)
+                                           (+ logical-base-y-q4 s-phys)))))
+                  (window-ok (and (>= need-start window-origin-y-q4)
+                                  (<= need-end (+ window-origin-y-q4 window-span-q4)))))
+              (and surface-ok window-ok))))))))

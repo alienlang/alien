@@ -1,0 +1,194 @@
+;;; lib/db/dsl.aln -- Pure hygienic compiler-integrated AlienDB macros (deftable, defquery, deftxn)
+;;; 100% pure (--caps none). Expands table schemas into native Alien structs, checked constructors,
+;;; zero-boxing typed HAMT accessors, DbRow codecs, and TableSchema metadata; compiles native
+;;; queries directly into monomorphic AIR loops; and exposes pure --verify-native/--verify deftxns.
+
+(module db.dsl
+  (export deftable deftxn defquery-pk defquery-sum-ge)
+
+  ;; Helper building a symbol from concatenated string parts at macro-expansion time.
+  (def- mksym (&rest parts)
+    (sym (apply cat parts)))
+
+  ;; Build a struct field spec (col-name col-type) from a (:col name type [pred]) clause.
+  (def- col-to-struct-field (c)
+    (list (nth 1 c) (nth 2 c)))
+
+  ;; Extract the column name symbol from a (:col name type ...) or (:pk name type) clause.
+  (def- col-name-sym (c) (nth 1 c))
+
+  ;; Extract the column type symbol from a (:col name type ...) or (:pk name type) clause.
+  (def- col-type-sym (c) (nth 2 c))
+
+  ;; Extract optional refinement predicate from (:col name type pred), or nil if absent.
+  (def- col-pred-opt (c)
+    (if (and (pairp (cdr (cdr (cdr c)))) (not (null (nth 3 c)))) (nth 3 c) nil))
+
+  ;; Partition deftable clauses into (pk cols idxs id ver sync).
+  (def- parse-table-clauses (clauses pk cols idxs tid ver sync)
+    (if (null clauses)
+      (list pk (reverse cols) (reverse idxs) tid ver sync)
+      (let* ((cl (car clauses))
+             (tag (car cl)))
+        (cond
+          ((eq tag ':pk) (parse-table-clauses (cdr clauses) cl (cons cl cols) idxs tid ver sync))
+          ((eq tag ':col) (parse-table-clauses (cdr clauses) pk (cons cl cols) idxs tid ver sync))
+          ((eq tag ':index) (parse-table-clauses (cdr clauses) pk cols (cons (list (nth 1 cl) (nth 2 cl) nil) idxs) tid ver sync))
+          ((eq tag ':ordered-index) (parse-table-clauses (cdr clauses) pk cols (cons (list (nth 1 cl) (nth 2 cl) t) idxs) tid ver sync))
+          ((eq tag ':id) (parse-table-clauses (cdr clauses) pk cols idxs (nth 1 cl) ver sync))
+          ((eq tag ':version) (parse-table-clauses (cdr clauses) pk cols idxs tid (nth 1 cl) sync))
+          ((eq tag ':sync) (parse-table-clauses (cdr clauses) pk cols idxs tid ver (nth 1 cl)))
+          (t (error (cat "deftable: unknown clause " (str tag))))))))
+
+  ;; Build the (dbt/make-coldef ...) constructor AST for one column clause.
+  (def- col-to-coldef-ast (c)
+    (let* ((cname (string-downcase (str (col-name-sym c))))
+           (cty (col-type-sym c))
+           (pred (col-pred-opt c))
+           (chk-str (if (null pred) "" (format-sexp pred))))
+      `(db.types/make-coldef ,cname ',cty nil ,chk-str)))
+
+  ;; Build the (dbt/make-indexdef ...) constructor AST for one parsed index tuple.
+  (def- idx-to-idxdef-ast (ix)
+    `(db.types/make-indexdef ,(string-downcase (str (nth 0 ix)))
+                                 ,(string-downcase (str (nth 1 ix)))
+                                 ,(nth 2 ix)))
+
+  ;; Map a list of column clauses to a list of forms using fn-kind ('field, 'coldef, 'to-val, 'from-val).
+  (def- map-cols-fields (cols)
+    (if (null cols) nil (cons (col-to-struct-field (car cols)) (map-cols-fields (cdr cols)))))
+
+  ;; Build list of ColDef ASTs for TableSchema metadata.
+  (def- map-cols-coldefs (cols)
+    (if (null cols) nil (cons (col-to-coldef-ast (car cols)) (map-cols-coldefs (cdr cols)))))
+
+  ;; Build list of IndexDef ASTs for TableSchema metadata.
+  (def- map-idxs-defs (idxs)
+    (if (null idxs) nil (cons (idx-to-idxdef-ast (car idxs)) (map-idxs-defs (cdr idxs)))))
+
+  ;; Convert one struct field value into a DbVal expression for row serialization.
+  (def- field-to-dbval-ast (tname-low col rsym)
+    (let* ((cstr (string-downcase (str (col-name-sym col))))
+           (cty (col-type-sym col))
+           (acc (mksym tname-low "-" cstr))
+           (call `(,acc ,rsym)))
+      (cond
+        ((eq cty 'i64) `(db.types/DbInt ,call))
+        ((eq cty 'f64) `(db.types/DbReal ,call))
+        ((eq cty 'str) `(db.types/DbText ,call))
+        ((eq cty 'bool) `(db.types/DbBool ,call))
+        (t `(db.types/DbBytes ,call)))))
+
+  ;; Build list of DbVal expressions for all columns of a struct instance rsym.
+  (def- map-to-dbvals (tname-low cols rsym)
+    (if (null cols)
+      nil
+      (cons (field-to-dbval-ast tname-low (car cols) rsym)
+            (map-to-dbvals tname-low (cdr cols) rsym))))
+
+  ;; Collect (let ((col (tname-col r)) ...) (and pred1 pred2 ...)) bindings for row validation.
+  (def- valid-bindings (tname-low cols rsym)
+    (if (null cols)
+      nil
+      (let* ((csym (col-name-sym (car cols)))
+             (acc (mksym tname-low "-" (string-downcase (str csym)))))
+        (cons (list csym (list acc rsym)) (valid-bindings tname-low (cdr cols) rsym)))))
+
+  ;; Collect all non-nil column refinement predicates into a flat list.
+  (def- collect-preds (cols)
+    (if (null cols)
+      nil
+      (let ((p (col-pred-opt (car cols))))
+        (if (null p) (collect-preds (cdr cols)) (cons p (collect-preds (cdr cols)))))))
+
+  ;; Compile-time table declaration generating native struct, validator, schema metadata, DbRow codec & typed HAMT ops.
+  (defmacro deftable (tname &rest clauses)
+    (let* ((parsed (parse-table-clauses clauses nil nil nil 1 1 'raft))
+           (pk (if (null (nth 0 parsed)) (error "deftable: missing required (:pk name type) clause") (nth 0 parsed)))
+           (cols (nth 1 parsed))
+           (idxs (nth 2 parsed))
+           (tid (nth 3 parsed))
+           (ver (nth 4 parsed))
+           (sync (nth 5 parsed))
+           (tlow (string-downcase (str tname)))
+           (pk-sym (col-name-sym pk))
+           (pk-str (string-downcase (str pk-sym)))
+           (pk-acc (mksym tlow "-" pk-str))
+           (sfields (map-cols-fields cols))
+           (cdefs (map-cols-coldefs cols))
+           (idefs (map-idxs-defs idxs))
+           (preds (collect-preds cols))
+           (valid-body (if (null preds) t (cons 'and preds)))
+           (rvar 'row_in#)
+           (valid-fn (mksym tlow "-valid-p"))
+           (schema-fn (mksym tlow "-schema"))
+           (to-row-fn (mksym tlow "->dbrow"))
+           (put-fn (mksym tlow "-put"))
+           (get-fn (mksym tlow "-get"))
+           (del-fn (mksym tlow "-del")))
+      `(progn
+         (struct ,tname ,@sfields)
+         (def ,valid-fn ((,rvar ,tname)) -> bool
+           (let ,(valid-bindings tlow cols rvar)
+             ,valid-body))
+         (def ,schema-fn () -> db.types/TableSchema
+           (db.types/make-tableschema ,tid ,tlow ,ver ,pk-str
+                                          (list ,@cdefs) (list ,@idefs) ',sync))
+         (def ,to-row-fn ((,rvar ,tname)) -> db.types/DbRow
+           (db.types/make-dbrow (,pk-acc ,rvar) (vec ,@(map-to-dbvals tlow cols rvar))))
+         (def ,put-fn ((tbl (map i64 ,tname)) (r ,tname)) -> (map i64 ,tname)
+           (put tbl (,pk-acc r) r))
+         (def ,get-fn ((tbl (map i64 ,tname)) (k i64)) -> (? ,tname)
+           (get tbl k))
+         (def ,del-fn ((tbl (map i64 ,tname)) (k i64)) -> (map i64 ,tname)
+           (del tbl k)))))
+
+  ;; Pure --caps none transaction definition macro preserving inline refinement contracts for --verify / --verify-native.
+  (defmacro deftxn (name params arrow ret &rest body)
+    `(def ,name ,params ,arrow ,ret ,@body))
+
+  ;; Compile-time typed PK point-lookup query macro emitting a zero-SQL native HAMT lookup + SQL QueryAst.
+  (defmacro defquery-pk (qname tname pk-col-str)
+    (let* ((tlow (string-downcase (str tname)))
+           (ast-fn (mksym (string-downcase (str qname)) "-ast"))
+           (qstr (string-downcase (str qname))))
+      `(progn
+         (def ,qname ((tbl (map i64 ,tname)) (pk i64)) -> (? ,tname)
+           (get tbl pk))
+         (def ,ast-fn ((pk i64)) -> db.sql_render/QueryAst
+           (db.sql_render/make-queryast
+             ,qstr ,tlow nil
+             (db.sql_render/PredEq ,pk-col-str (db.types/DbInt pk))
+             nil -1 (db.sql_render/AggNone) "")))))
+
+  ;; Compile-time SIMD columnar filtered-SUM query macro over packed i64-vec + matching SQL QueryAst.
+  (defmacro defquery-sum-ge (qname tname col-str)
+    (let* ((tlow (string-downcase (str tname)))
+           (ast-fn (mksym (string-downcase (str qname)) "-ast"))
+           (loop-fn (mksym (string-downcase (str qname)) "-loop"))
+           (qstr (string-downcase (str qname))))
+      `(progn
+         (def- ,loop-fn ((v i64-vec) (i i64) (n i64) (thresh i64) (acc i64)) -> i64
+           (cond
+             ((fx<= (fx+ i 4) n)
+              (let* ((x0 (i64-vec-ref v i))
+                     (x1 (i64-vec-ref v (fx+ i 1)))
+                     (x2 (i64-vec-ref v (fx+ i 2)))
+                     (x3 (i64-vec-ref v (fx+ i 3)))
+                     (a0 (if (fx>= x0 thresh) (fx+ acc x0) acc))
+                     (a1 (if (fx>= x1 thresh) (fx+ a0 x1) a0))
+                     (a2 (if (fx>= x2 thresh) (fx+ a1 x2) a1))
+                     (a3 (if (fx>= x3 thresh) (fx+ a2 x3) a2)))
+                (,loop-fn v (fx+ i 4) n thresh a3)))
+             ((fx>= i n) acc)
+             (t
+              (let ((x (i64-vec-ref v i)))
+                (,loop-fn v (fx+ i 1) n thresh (if (fx>= x thresh) (fx+ acc x) acc))))))
+         (def ,qname ((col-v i64-vec) (thresh i64)) -> i64
+           (,loop-fn col-v 0 (i64-vec-len col-v) thresh 0))
+         (def ,ast-fn ((thresh i64)) -> db.sql_render/QueryAst
+           (db.sql_render/make-queryast
+             ,qstr ,tlow nil
+             (db.sql_render/PredGe ,col-str (db.types/DbInt thresh))
+             nil -1 (db.sql_render/AggSum) ,col-str)))))
+)

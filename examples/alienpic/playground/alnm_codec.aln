@@ -3,7 +3,7 @@
 ;;;   - 44-byte LE header ("ALNM1\0\0\0", version=1, kind=1|2, flags=0, meta_len, dir_len, ntensors,
 ;;;     payload_len, header_crc32c) + strict EOF + body_crc32c trailer
 ;;;   - Pre-allocation metadata validation (RecSys arch/dims/priors, MiniGPT even head dim, max_seq 64..256,
-;;;     and complete zero-trap exp.ml.bpe tokenizer pre-checks + strict 3-step eos_id validation order)
+;;;     and complete zero-trap ml.bpe tokenizer pre-checks + strict 3-step eos_id validation order)
 ;;;   - Tensor directory validation (unique names, f32_le finite + zero scale fields, q8_row rank-2 +
 ;;;     scale in (0, 1e35], non-overlapping payload slices, <= 8 MiB FP32 decode budget, exact manifests)
 
@@ -16,9 +16,9 @@
     f32-finite-p q8-quantize-f32-mat q8-dequantize-to-f32-vec)
 
   (import result :as res)
-  (import exp.json :as json)
-  (import exp.db.types :as dbt)
-  (import exp.ml.bin_codec :as bc)
+  (import json :as json)
+  (import db.types :as dbt)
+  (import ml.bin_codec :as bc)
 
   ;; Pack kind constant for RecSys models (DCNv2 + Virality MLP).
   (def ALNM-KIND-RECSYS () -> i64 1)
@@ -223,7 +223,7 @@
       (cat hdr40 (enc-u32 hcrc) body (enc-u32 bcrc))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Zero-Trap exp.ml.bpe & Per-Kind Metadata Validation
+  ;; Zero-Trap ml.bpe & Per-Kind Metadata Validation
   ;; ---------------------------------------------------------------------------
 
   ;; Seed initial 256 single-byte token lengths and strings for BPE merge validation.
@@ -600,7 +600,7 @@
                       (res/Ok t)
                       (res/Err "alnm: undeclared extra tensors in recsys_bundle")))))))))))))
 
-  ;; Verify per-layer kind=2 MiniGPT tensors matching exact exp.ml.nn/init-minigpt keys.
+  ;; Verify per-layer kind=2 MiniGPT tensors matching exact ml.nn/init-minigpt keys.
   (def- check-gpt-layers ((ts (map str AlnmTensor)) (i i64) (nl i64) (d i64) (dff i64)) -> (res/Result bool str)
     (if (fx>= i nl)
       (res/Ok t)

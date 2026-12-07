@@ -1,0 +1,596 @@
+;;; lib/ml/exec_wire.aln -- Pure V1 wire formatting and host marshalling shared by exec_rt and cpu_lower
+;;;
+;;; Formats FILL scalars, CPU fusion commands and COPY_STRIDED lines, converts pure Tensor storage
+;;; to upload buffers and downloads back to lists, and holds the transport-generic upload, download,
+;;; donation and plan plumbing behind both the daemon (RtSession) and in-process (RtFfiSession) paths.
+
+(module ml.exec_wire
+  (import str :as s)
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.shape :as sh)
+  (import ml.tensor :as ten)
+  (export to-f64 format-fill-scalar fmt-f64-hex cpu-fused-line cpu-fused-arg-kinds dtype-token-str
+          list-take-i64 list-drop-i64 list-nth-i64 fmt-copy-strided unwrap-sh-res memo-chain-ref
+          is-view-op-node-p cpu-ew-binary-p concat2-collect-items gather-strided-list download-result->list
+          upload-via to-host-list-via collect-donate-handles wrap-output-tensors collect-out-dtypes
+          collect-out-shapes collect-plan-input-handles wrap-plan-outputs free-handles-via!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Scalar and CPU fusion wire formatting
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns the ASCII code of the lowercase hexadecimal digit for a 4-bit nibble in [0, 15].
+  (def- hex-ascii ((d i64)) -> i64
+    (if (fx< d 10) (fx+ d 48) (fx+ d 87)))
+
+  ;; Packs the 4 hex digits of a 16-bit value, most significant first, as one little-endian word.
+  (def- hex4-word ((u i64)) -> i64
+    (fxor (fxor (hex-ascii (fxand (fxshr u 12) 15)) (fxshl (hex-ascii (fxand (fxshr u 8) 15)) 8))
+          (fxor (fxshl (hex-ascii (fxand (fxshr u 4) 15)) 16) (fxshl (hex-ascii (fxand u 15)) 24))))
+
+  ;; Formats an unsigned 16-bit integer as a 4-character lowercase hex string in one allocation.
+  (def- u16-to-hex4 ((v i64)) -> str
+    (bytes-u32 (hex4-word (fxand v 65535))))
+
+  ;; Formats an unsigned 32-bit integer as an 8-character lowercase hex string.
+  (def- u32-to-hex8 ((v i64)) -> str
+    (let ((u (num/u32-mask v)))
+      (cat (bytes-u32 (hex4-word (fxshr u 16))) (bytes-u32 (hex4-word (fxand u 65535))))))
+
+  ;; Converts an Alien numeric or boolean value to f64.
+  (def to-f64 ((v any)) -> f64
+    (cond
+      ((f64p v) v)
+      ((numberp v) (f64 v))
+      ((eq v t) 1.0)
+      ((null v) 0.0)
+      (t (error "exec_rt: cannot convert value to f64"))))
+
+  ;; Formats a scalar value for the V1 FILL wire protocol, returning (ok . str) or (err . msg).
+  (def format-fill-scalar ((dt sym) (val any)) -> (pair sym str)
+    (cond
+      ((eq dt 'f16)
+       (cons 'ok (cat "0x" (u16-to-hex4 (bc/f16-to-bits (to-f64 val))))))
+      ((eq dt 'bf16)
+       (cons 'ok (cat "0x" (u16-to-hex4 (bc/bf16-to-bits (to-f64 val))))))
+      ((eq dt 'f32)
+       (cons 'ok (cat "0x" (u32-to-hex8 (bc/f32-to-bits (to-f64 val))))))
+      ((eq dt 'f64)
+       (let ((bits (bc/f64-to-bits (to-f64 val))))
+         (cons 'ok (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits))))))
+      ((eq dt 'bool)
+       (cons 'ok (if (or (null val) (and (numberp val) (fx= val 0))) "0" "1")))
+      (t (cons 'ok (str val)))))
+
+  ;; Formats an f64 scalar as a V1 0x-prefixed 16-hex-digit literal without cons wrappers.
+  (def fmt-f64-hex ((v f64)) -> str
+    (let ((bits (bc/f64-to-bits v)))
+      (cat "0x" (u32-to-hex8 (cdr bits)) (u32-to-hex8 (car bits)))))
+
+  ;; Returns the static wire dtype token string without allocating (str dt).
+  (def dtype-token-str ((dt sym)) -> str
+    (cond
+      ((eq dt 'f32) "f32")
+      ((eq dt 'f64) "f64")
+      ((eq dt 'i64) "i64")
+      ((eq dt 'i32) "i32")
+      ((eq dt 'bool) "bool")
+      ((eq dt 'bf16) "bf16")
+      ((eq dt 'f16) "f16")
+      ((eq dt 'u8) "u8")
+      (t (str dt))))
+
+  ;; Describes the V1 CPU fusion wire contract. Optional refs use 0, never h:0. The training-step verbs come
+  ;; first because ml.cpu_lower looks a schema up for every fused op it formats.
+  (def- cpu-fused-schema ((verb sym)) -> (list any)
+    (cond
+      ;; x w bias|none res|none M N K trans-a trans-b; C = (x @ op(w) + bias) + res, rounded like
+      ;; GEMM then EW_BINARY add (see ops/t-proj).
+      ((eq verb 'gemm-epi) '("GEMM_EPI none" ref ref none-ref none-ref i64 i64 i64 flag flag))
+      ((eq verb 'adamw-m) '("CPU_ADAMW_M" ref ref opt-ref f64 f64))
+      ((eq verb 'adamw-v) '("CPU_ADAMW_V" ref ref opt-ref f64 f64))
+      ((eq verb 'adamw-param) '("CPU_ADAMW_PARAM" ref ref ref f64 f64 f64 f64 f64))
+      ((eq verb 'sum-sq-f64) '("CPU_SUM_SQ_F64" ref))
+      ((eq verb 'linear-bias) '("CPU_LINEAR_BIAS" ref ref opt-ref i64 i64 i64))
+      ((eq verb 'rmsnorm-fwd) '("CPU_RMSNORM_FWD" ref ref i64 i64 f64))
+      ((eq verb 'rmsnorm-bwd-dx) '("CPU_RMSNORM_BWD_DX" ref ref ref i64 i64 f64))
+      ((eq verb 'rmsnorm-bwd-dw) '("CPU_RMSNORM_BWD_DW" ref ref ref i64 i64 f64))
+      ((eq verb 'layernorm-fwd) '("CPU_LAYERNORM_FWD" ref opt-ref opt-ref i64 i64 f64))
+      ((eq verb 'layernorm-bwd-dx) '("CPU_LAYERNORM_BWD_DX" ref ref opt-ref i64 i64 f64))
+      ((eq verb 'softmax-fwd) '("CPU_SOFTMAX_FWD" ref i64 i64))
+      ((eq verb 'softmax-bwd) '("CPU_SOFTMAX_BWD" ref ref i64 i64))
+      ((eq verb 'gelu-tanh-fwd) '("CPU_GELU_TANH_FWD" ref))
+      ((eq verb 'swiglu-fwd) '("CPU_SWIGLU_FWD" ref ref))
+      ((eq verb 'swiglu-bwd-gate) '("CPU_SWIGLU_BWD_GATE" ref ref ref))
+      ((eq verb 'swiglu-bwd-up) '("CPU_SWIGLU_BWD_UP" ref ref))
+      ((eq verb 'rope-neox-fwd) '("CPU_ROPE_NEOX_FWD" ref i64 i64 i64 i64 i64 f64))
+      ((eq verb 'rope-neox-bwd) '("CPU_ROPE_NEOX_BWD" ref i64 i64 i64 i64 i64 f64))
+      ((eq verb 'sdpa-fwd) '("CPU_SDPA_FWD" ref ref ref i64 i64 i64 i64 flag f64))
+      ((eq verb 'sdpa-bwd-q) '("CPU_SDPA_BWD_Q" ref ref ref ref ref i64 i64 i64 i64 flag f64))
+      ((eq verb 'sdpa-bwd-kv) '("CPU_SDPA_BWD_KV" ref ref ref ref ref i64 i64 i64 i64 flag f64 flag))
+      ((eq verb 'ce-fwd) '("CPU_CE_FWD" ref ref i64 i64 i64))
+      ((eq verb 'ce-bwd) '("CPU_CE_BWD" ref ref ref i64 i64 i64))
+      (t nil)))
+
+  ;; True iff bytes i..n-1 of s are all ASCII digits.
+  (def- ascii-digits-from-p ((s str) (i i64) (n i64)) -> bool
+    (or (fx>= i n)
+        (let ((c (byte s i)))
+          (and (fx>= c 48) (fx<= c 57) (ascii-digits-from-p s (fx+ i 1) n)))))
+
+  ;; Accepts positive handles and nonnegative register indices, not arbitrary wire text.
+  ;; Up to 18 digits (a ref of at most 20 bytes) the leading-digit rule alone bounds the value;
+  ;; only 19-digit refs need the exact numeric range check.
+  (def- cpu-fused-ref-p ((arg any)) -> bool
+    (if (not (stringp arg)) nil
+      (let* ((n (len arg))
+             (h (s/starts-with arg "h:"))
+             (r (s/starts-with arg "r:")))
+        (cond
+          ((not (and (or h r) (fx>= n 3) (fx<= n 21)
+                     (or (and r (fx= n 3)) (not (fx= (byte arg 2) 48)))))
+           nil)
+          ((fx<= n 20) (ascii-digits-from-p arg 2 n))
+          (t
+           (let ((i (s/parse-uint (sub arg 2 n))))
+             (and (not (null i)) (>= i (if h 1 0)) (<= i 9223372036854775807))))))))
+
+  ;; Validates the number and types of tokens before assembling the batch command.
+  (def- cpu-fused-tokens ((schema (list any)) (args (list any)) (rev (list str))) -> (pair sym str)
+    (cond
+      ((and (null schema) (null args)) (cons 'ok (string-join (reverse rev) " ")))
+      ((or (null schema) (null args)) (cons 'err "CPU fusion: wrong argument count"))
+      (t
+       (let* ((kind (car schema))
+              (arg (car args))
+              (token (cond
+                       ((and (eq kind 'opt-ref) (null arg)) "0")
+                       ((and (eq kind 'none-ref) (null arg)) "none")
+                       ((and (or (eq kind 'ref) (eq kind 'opt-ref) (eq kind 'none-ref)) (cpu-fused-ref-p arg)) arg)
+                       ((and (eq kind 'f64) (f64p arg)) (cdr (format-fill-scalar 'f64 arg)))
+                       ((and (eq kind 'i64) (numberp arg)
+                             (>= arg -9223372036854775808) (<= arg 9223372036854775807)) (str arg))
+                       ((and (eq kind 'flag) (or (eq arg t) (null arg))) (if arg "1" "0"))
+                       (t nil))))
+         (if (null token)
+           (cons 'err "CPU fusion: invalid wire argument")
+           (cpu-fused-tokens (cdr schema) (cdr args) (cons token rev)))))))
+
+  ;; Wire argument kinds of a CPU fusion verb after its opcode (ref, opt-ref, none-ref, i64, f64, flag), or
+  ;; nil for an unknown verb. ml.cpu_lower checks hints against it before formatting them directly.
+  (def cpu-fused-arg-kinds ((verb sym)) -> (list any)
+    (cdr (cpu-fused-schema verb)))
+
+  ;; Encodes one CPU fusion command in wire order. Flags are booleans; nil also denotes an absent optional ref.
+  (def cpu-fused-line ((verb sym) (args (list any))) -> (pair sym str)
+    (let ((schema (cpu-fused-schema verb)))
+      (if (null schema)
+        (cons 'err "CPU fusion: unsupported verb")
+        (cpu-fused-tokens (cdr schema) args (list (car schema))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Shape-list, view and COPY_STRIDED helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Joins a list of i64 integers with separator sep.
+  (def- join-ints-loop ((xs (list i64)) (acc (list str))) -> (list str)
+    (if (null xs)
+      (reverse acc)
+      (join-ints-loop (cdr xs) (cons (str (car xs)) acc))))
+
+  ;; Formats a list of i64 values separated by sep.
+  (def- join-ints ((xs (list i64)) (sep str)) -> str
+    (string-join (join-ints-loop xs nil) sep))
+
+  ;; Tail-recursively collects the first k elements of a list of i64 into reversed acc.
+  (def- list-take-i64-loop ((xs (list i64)) (k i64) (acc (list i64))) -> (list i64)
+    (if (or (fx<= k 0) (null xs))
+      (reverse acc)
+      (list-take-i64-loop (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Returns the first k elements of a list of i64.
+  (def list-take-i64 ((xs (list i64)) (k i64)) -> (list i64)
+    (list-take-i64-loop xs k nil))
+
+  ;; Drops the first k elements of a list of i64.
+  (def list-drop-i64 ((xs (list i64)) (k i64)) -> (list i64)
+    (if (or (fx<= k 0) (null xs))
+      xs
+      (list-drop-i64 (cdr xs) (fx- k 1))))
+
+  ;; Returns the element at index idx in a list of i64.
+  (def list-nth-i64 ((xs (list i64)) (idx i64)) -> i64
+    (if (fx= idx 0)
+      (car xs)
+      (list-nth-i64 (cdr xs) (fx- idx 1))))
+
+  ;; Formats a COPY_STRIDED batch op line with zero-list fast paths for ranks 0..4.
+  (def fmt-copy-strided ((in-ref str)
+                          (in-off i64)
+                          (shape (list i64))
+                          (in-strides (list i64))
+                          (out-numel i64)
+                          (out-off i64)
+                          (out-strides (list i64))) -> str
+    (cond
+      ((null shape)
+       (cat "COPY_STRIDED " in-ref " 1 " (str in-off) " 1 1 " (str out-numel) " " (str out-off) " 1"))
+      ((null (cdr shape))
+       (cat "COPY_STRIDED " in-ref " 1 " (str in-off) " " (str (car shape)) " "
+            (str (car in-strides)) " " (str out-numel) " " (str out-off) " " (str (car out-strides))))
+      ((null (cddr shape))
+       (cat "COPY_STRIDED " in-ref " 2 " (str in-off) " "
+            (str (car shape)) "," (str (cadr shape)) " "
+            (str (car in-strides)) "," (str (cadr in-strides)) " "
+            (str out-numel) " " (str out-off) " "
+            (str (car out-strides)) "," (str (cadr out-strides))))
+      ((null (cdr (cddr shape)))
+       (let ((s2 (cddr shape)) (i2 (cddr in-strides)) (o2 (cddr out-strides)))
+         (cat "COPY_STRIDED " in-ref " 3 " (str in-off) " "
+              (str (car shape)) "," (str (cadr shape)) "," (str (car s2)) " "
+              (str (car in-strides)) "," (str (cadr in-strides)) "," (str (car i2)) " "
+              (str out-numel) " " (str out-off) " "
+              (str (car out-strides)) "," (str (cadr out-strides)) "," (str (car o2)))))
+      ((null (cddr (cddr shape)))
+       (let ((s2 (cddr shape)) (i2 (cddr in-strides)) (o2 (cddr out-strides)))
+         (cat "COPY_STRIDED " in-ref " 4 " (str in-off) " "
+              (str (car shape)) "," (str (cadr shape)) "," (str (car s2)) "," (str (cadr s2)) " "
+              (str (car in-strides)) "," (str (cadr in-strides)) "," (str (car i2)) "," (str (cadr i2)) " "
+              (str out-numel) " " (str out-off) " "
+              (str (car out-strides)) "," (str (cadr out-strides)) "," (str (car o2)) "," (str (cadr o2)))))
+      (t
+       (string-join (list "COPY_STRIDED"
+                          in-ref
+                          (str (length shape))
+                          (str in-off)
+                          (join-ints shape ",")
+                          (join-ints in-strides ",")
+                          (str out-numel)
+                          (str out-off)
+                          (join-ints out-strides ","))
+                    " "))))
+
+  ;; Widens a typed shape result pair for gradual-mode lowering dispatch.
+  (def unwrap-sh-res ((r any)) -> (pair sym any)
+    r)
+
+  ;; Finds hi in a CPU memo chain of (hi . ref) entries, newest first, or returns nil.
+  (def memo-chain-ref ((es any) (hi i64)) -> (? str)
+    (cond
+      ((null es) nil)
+      ((fx= (car (car es)) hi) (cdr (car es)))
+      (t (memo-chain-ref (cdr es) hi))))
+
+  ;; Returns true if tensor node is a view op (transpose/permute/slice/expand/reshape).
+  (def is-view-op-node-p ((node any)) -> bool
+    (if (and (pairp node) (eq (car node) 'op))
+      (let ((op (car (cdr node))))
+        (or (eq op 'transpose)
+            (eq op 'permute)
+            (eq op 'slice)
+            (eq op 'expand)
+            (eq op 'reshape)))
+      nil))
+
+  ;; Identifies the binary ALU op family whose CPU wire verb broadcasts packed scalars.
+  (def cpu-ew-binary-p ((op sym)) -> bool
+    (or (eq op 'add) (eq op 'sub) (eq op 'mul) (eq op 'div)
+        (eq op 'pow) (eq op 'max) (eq op 'min)
+        (eq op 'eq) (eq op 'ne) (eq op 'lt) (eq op 'le) (eq op 'gt) (eq op 'ge)))
+
+  ;; Builds (ref . (ax-len * inner)) items for N-way concat.
+  (def concat2-collect-items ((ins (list ten/Tensor)) (refs (list str)) (ax i64) (inner i64)) -> (list (pair str i64))
+    (if (null ins)
+      nil
+      (cons (cons (car refs) (fx* (list-nth-i64 (ten/tensor-shape (car ins)) ax) inner))
+            (concat2-collect-items (cdr ins) (cdr refs) ax inner))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Host buffer marshalling for uploads and downloads
+  ;; ---------------------------------------------------------------------------
+
+  ;; Packs f32 lanes directly into byte strings, limiting the number of live per-lane objects.
+  (def- pack-f32-list-bytes ((xs (list any)) (n i64) (words (list str)) (chunks (list str))) -> str
+    (cond
+      ((null xs) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
+      ((fx= n 256) (pack-f32-list-bytes xs 0 nil (cons (bytes-concat (reverse words)) chunks)))
+      (t (pack-f32-list-bytes (cdr xs) (fx+ n 1)
+           (cons (bytes-u32 (bc/f32-to-bits (to-f64 (car xs)))) words) chunks))))
+
+  ;; Converts a list of numeric/bool values to a list of f64.
+  (def- list->f64-list-loop ((xs (list any)) (acc (list f64))) -> (list f64)
+    (if (null xs)
+      (reverse acc)
+      (list->f64-list-loop (cdr xs) (cons (to-f64 (car xs)) acc))))
+
+  ;; Copies a list of i64 into an affine !i32-vec.
+  (def- list->i32-vec-loop ((xs (list any)) (v !i32-vec) (i i64)) -> !i32-vec
+    (if (null xs)
+      v
+      (let (((v1 !i32-vec) (put v i (car xs))))
+        (list->i32-vec-loop (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Copies a list of i64 into an affine !i64-vec.
+  (def- list->i64-vec-loop ((xs (list any)) (v !i64-vec) (i i64)) -> !i64-vec
+    (if (null xs)
+      v
+      (let (((v1 !i64-vec) (put v i (car xs))))
+        (list->i64-vec-loop (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Copies a list of u8 integers into an affine !u8-vec.
+  (def- list->u8-vec-loop ((xs (list any)) (v !u8-vec) (i i64)) -> !u8-vec
+    (if (null xs)
+      v
+      (let (((v1 !u8-vec) (put v i (fxand (car xs) 255))))
+        (list->u8-vec-loop (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Copies a list of booleans into an affine !u8-vec of 0/1 bytes.
+  (def- bool-list->u8-vec-loop ((xs (list any)) (v !u8-vec) (i i64)) -> !u8-vec
+    (if (null xs)
+      v
+      (let (((v1 !u8-vec) (put v i (if (car xs) 1 0))))
+        (bool-list->u8-vec-loop (cdr xs) v1 (fx+ i 1)))))
+
+  ;; Converts an f32-vec into a flat list of f64.
+  (def- f32-vec->list-loop ((v f32-vec) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0)
+      acc
+      (f32-vec->list-loop v (fx- i 1) (cons (f32-vec-ref v i) acc))))
+
+  ;; Converts an f64-vec into a flat list of f64.
+  (def- f64-vec->list-loop ((v f64-vec) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0)
+      acc
+      (f64-vec->list-loop v (fx- i 1) (cons (f64-vec-ref v i) acc))))
+
+  ;; Converts an i32-vec into a flat list of i64.
+  (def- i32-vec->list-loop ((v i32-vec) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0)
+      acc
+      (i32-vec->list-loop v (fx- i 1) (cons (i32-vec-ref v i) acc))))
+
+  ;; Converts an i64-vec into a flat list of i64.
+  (def- i64-vec->list-loop ((v i64-vec) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0)
+      acc
+      (i64-vec->list-loop v (fx- i 1) (cons (i64-vec-ref v i) acc))))
+
+  ;; Converts a raw byte string into a flat list of u8 integers.
+  (def- bytes->u8-list-loop ((raw str) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0)
+      acc
+      (bytes->u8-list-loop raw (fx- i 1) (cons (byte raw i) acc))))
+
+  ;; Converts a raw byte string into a flat list of booleans.
+  (def- bytes->bool-list-loop ((raw str) (i i64) (acc (list any))) -> (list any)
+    (if (fx< i 0)
+      acc
+      (bytes->bool-list-loop raw (fx- i 1) (cons (if (fx= (byte raw i) 0) nil t) acc))))
+
+  ;; Packs f32 lanes directly from a contiguous pure-buf pvec into byte strings without intermediate cons lists.
+  ;; Lanes round to nearest even like the list path, so unrounded make-tensor storage uploads exactly.
+  (def- pack-f32-pvec-bytes ((pv any) (i i64) (end i64) (n i64) (words (list str)) (chunks (list str))) -> str
+    (cond
+      ((fx>= i end) (bytes-concat (reverse (cons (bytes-concat (reverse words)) chunks))))
+      ((fx= n 256) (pack-f32-pvec-bytes pv i end 0 nil (cons (bytes-concat (reverse words)) chunks)))
+      (t (pack-f32-pvec-bytes pv (fx+ i 1) end (fx+ n 1)
+           (cons (bytes-u32 (bc/f32-to-bits (pvec-ref pv i))) words) chunks))))
+
+  ;; Builds an f64 list directly from a pure-buf pvec in one reverse pass without to-f64 dispatch.
+  (def- pvec->f64-list-rev ((pv any) (i i64) (acc (list f64))) -> (list f64)
+    (if (fx< i 0) acc (pvec->f64-list-rev pv (fx- i 1) (cons (pvec-ref pv i) acc))))
+
+  ;; Copies i32 lanes from a contiguous pure-buf pvec into an affine !i32-vec without intermediate lists.
+  (def- pvec->i32-vec-loop ((pv any) (i i64) (end i64) (v !i32-vec)) -> !i32-vec
+    (if (fx>= i end) v
+      (let (((v1 !i32-vec) (put v i (pvec-ref pv i))))
+        (pvec->i32-vec-loop pv (fx+ i 1) end v1))))
+
+  ;; Copies i64 lanes from a contiguous pure-buf pvec into an affine !i64-vec without intermediate lists.
+  (def- pvec->i64-vec-loop ((pv any) (i i64) (end i64) (v !i64-vec)) -> !i64-vec
+    (if (fx>= i end) v
+      (let (((v1 !i64-vec) (put v i (pvec-ref pv i))))
+        (pvec->i64-vec-loop pv (fx+ i 1) end v1))))
+
+  ;; Returns the underlying pvec when tn is a contiguous offset-0 pure-buf tensor covering 0..numel-1, else nil.
+  (def- fast-pure-pvec ((tn ten/Tensor)) -> any
+    (if (and (ten/tensor-is-pure-p tn) (ten/tensor-contiguous-p tn) (fx= (ten/tensor-offset tn) 0))
+      (cadr (ten/tensor-storage tn))
+      nil))
+
+  ;; Packs f16 or bf16 values into little-endian raw bytes for transport-agnostic upload.
+  (def- pack-half-list-bytes ((xs (list any)) (is-bf16 bool) (acc (list str))) -> str
+    (if (null xs)
+      (bytes-concat (reverse acc))
+      (let* ((u (if is-bf16 (bc/bf16-to-bits (to-f64 (car xs))) (bc/f16-to-bits (to-f64 (car xs)))))
+             (b (cat (bytes-byte (fxand u 255)) (bytes-byte (fxand (fxshr u 8) 255)))))
+        (pack-half-list-bytes (cdr xs) is-bf16 (cons b acc)))))
+
+  ;; Iterates one dimension of a strided view, accumulating elements in reverse order.
+  (def- gather-strided-dim ((v vec)
+                            (dim i64)
+                            (stride i64)
+                            (i i64)
+                            (off i64)
+                            (rem-sh (list i64))
+                            (rem-st (list i64))
+                            (acc (list any))) -> (list any)
+    (if (fx>= i dim)
+      acc
+      (let ((acc1 (gather-strided-rec v (fx+ off (fx* i stride)) rem-sh rem-st acc)))
+        (gather-strided-dim v dim stride (fx+ i 1) off rem-sh rem-st acc1))))
+
+  ;; Recursively gathers elements of vec v according to (offset, shape, strides) in row-major order.
+  (def- gather-strided-rec ((v vec)
+                            (off i64)
+                            (sh (list i64))
+                            (st (list i64))
+                            (acc (list any))) -> (list any)
+    (if (null sh)
+      (cons (at v off) acc)
+      (gather-strided-dim v (car sh) (car st) 0 off (cdr sh) (cdr st) acc)))
+
+  ;; Materializes a strided view from flat downloaded storage list in pure host Alien.
+  (def gather-strided-list ((raw (list any)) (off i64) (sh (list i64)) (st (list i64))) -> (list any)
+    (if (fx= (sh/shape-numel sh) 0)
+      nil
+      (let ((v (apply vec raw)))
+        (reverse (gather-strided-rec v off sh st nil)))))
+
+  ;; Decodes little-endian f16 or bf16 lanes i..0 of raw into exact f64 values, prepending onto acc.
+  (def- half-bytes->list-loop ((raw str) (i i64) (is-bf16 bool) (acc (list any))) -> (list any)
+    (if (fx< i 0)
+      acc
+      (let* ((off (fxshl i 1))
+             (u (fxor (byte raw off) (fxshl (byte raw (fx+ off 1)) 8))))
+        (half-bytes->list-loop raw (fx- i 1) is-bf16
+                               (cons (if is-bf16 (bc/bits-to-bf16 u) (bc/bits-to-f16 u)) acc)))))
+
+  ;; Converts one typed download result into a flat element list: f32-vec lanes (f32, or the daemon's
+  ;; widened f16/bf16), f64/i32/i64 vectors, and raw bytes as bools, exact f16/bf16 values or u8 ints.
+  (def download-result->list ((r (pair sym any)) (dt sym)) -> (pair sym any)
+    (if (eq (car r) 'err)
+      r
+      (let ((v (cdr r)))
+        (cond
+          ((f32-vecp v) (cons 'ok (f32-vec->list-loop v (fx- (f32-vec-len v) 1) nil)))
+          ((eq dt 'f64) (cons 'ok (f64-vec->list-loop v (fx- (f64-vec-len v) 1) nil)))
+          ((eq dt 'i32) (cons 'ok (i32-vec->list-loop v (fx- (i32-vec-len v) 1) nil)))
+          ((eq dt 'i64) (cons 'ok (i64-vec->list-loop v (fx- (i64-vec-len v) 1) nil)))
+          ((eq dt 'bool) (cons 'ok (bytes->bool-list-loop v (fx- (len v) 1) nil)))
+          ((or (eq dt 'f16) (eq dt 'bf16))
+           (if (fx= (fxand (len v) 1) 0)
+             (cons 'ok (half-bytes->list-loop v (fx- (fxshr (len v) 1) 1) (eq dt 'bf16) nil))
+             (cons 'err (cat "download: " (dtype-token-str dt) " byte length not divisible by 2"))))
+          (t (cons 'ok (bytes->u8-list-loop v (fx- (len v) 1) nil)))))))
+
+  ;; Uploads a pure Tensor through effect-polymorphic upload callbacks (daemon and in-process transports).
+  ;; Contiguous offset-0 f32/f64/i32/i64 storage packs straight from its pvec; other layouts go through
+  ;; tensor-to-list. ctx names the public entry point in error messages.
+  (def (upload-via !e) ((ctx str) (tn ten/Tensor)
+                        (up-bytes (fn (any i64 any) (pair sym any) !e))
+                        (up-f64 (fn (f64-vec) (pair sym any) !e))
+                        (up-i32 (fn (i32-vec) (pair sym any) !e))
+                        (up-i64 (fn (i64-vec) (pair sym any) !e))) -> (pair sym any) !e
+    (if (ten/tensor-is-rt-p tn)
+      (cons 'ok tn)
+      (let* ((dt (ten/tensor-dtype tn))
+             (pv0 (fast-pure-pvec tn))
+             (pv (if (or (eq dt 'f32) (eq dt 'f64) (eq dt 'i32) (eq dt 'i64)) pv0 nil))
+             (vals (if (null pv) (ten/tensor-to-list tn) nil))
+             (n (if (null pv) (length vals) (ten/tensor-numel tn)))
+             (rh
+               (cond
+                 ((eq dt 'f32)
+                  (up-bytes 'f32 n (if (null pv) (pack-f32-list-bytes vals 0 nil nil) (pack-f32-pvec-bytes pv 0 n 0 nil nil))))
+                 ((eq dt 'f64)
+                  (up-f64 (f64-vec-from-list (if (null pv) (list->f64-list-loop vals nil) (pvec->f64-list-rev pv (fx- n 1) nil)))))
+                 ((eq dt 'i32)
+                  (let (((v !i32-vec) (i32-vec-make n 0)))
+                    (up-i32 (if (null pv) (list->i32-vec-loop vals v 0) (pvec->i32-vec-loop pv 0 n v)))))
+                 ((eq dt 'i64)
+                  (let (((v !i64-vec) (i64-vec-make n 0)))
+                    (up-i64 (if (null pv) (list->i64-vec-loop vals v 0) (pvec->i64-vec-loop pv 0 n v)))))
+                 ((eq dt 'u8)
+                  (let (((v !u8-vec) (u8-vec-make n 0)))
+                    (up-bytes "u8" n (list->u8-vec-loop vals v 0))))
+                 ((eq dt 'bool)
+                  (let (((v !u8-vec) (u8-vec-make n 0)))
+                    (up-bytes "bool" n (bool-list->u8-vec-loop vals v 0))))
+                 ((eq dt 'f16) (up-bytes "f16" n (pack-half-list-bytes vals nil nil)))
+                 ((eq dt 'bf16) (up-bytes "bf16" n (pack-half-list-bytes vals t nil)))
+                 (t (cons 'err (cat ctx ": unsupported dtype: " (dtype-token-str dt)))))))
+        (if (eq (car rh) 'err)
+          rh
+          (cons 'ok (ten/tensor-from-rt-handle (cdr rh) dt (ten/tensor-shape tn)))))))
+
+  ;; Downloads a realized runtime Tensor through transport callbacks into a flat Alien list, reading
+  ;; f16/bf16 as raw bytes and gathering strided views on the host.
+  (def (to-host-list-via !e) ((tn ten/Tensor)
+                              (dl-bytes (fn (i64) (pair sym any) !e))
+                              (dl-f32 (fn (i64) (pair sym any) !e))
+                              (dl-f64 (fn (i64) (pair sym any) !e))
+                              (dl-i32 (fn (i64) (pair sym any) !e))
+                              (dl-i64 (fn (i64) (pair sym any) !e))) -> (pair sym any) !e
+    (if (not (ten/tensor-is-rt-p tn))
+      (cons 'err "ml-to-host-list-via!: tensor is not backed by rt-handle")
+      (let* ((h (ten/tensor-rt-handle tn))
+             (dt (ten/tensor-dtype tn))
+             (raw-res
+               (cond
+                 ((eq dt 'f32) (download-result->list (dl-f32 h) dt))
+                 ((eq dt 'f64) (download-result->list (dl-f64 h) dt))
+                 ((eq dt 'i32) (download-result->list (dl-i32 h) dt))
+                 ((eq dt 'i64) (download-result->list (dl-i64 h) dt))
+                 ((or (eq dt 'u8) (eq dt 'bool) (eq dt 'f16) (eq dt 'bf16))
+                  (download-result->list (dl-bytes h) dt))
+                 (t (cons 'err (cat "ml-to-host-list-via!: unsupported dtype: " (dtype-token-str dt)))))))
+        (if (or (eq (car raw-res) 'err)
+                (and (ten/tensor-contiguous-p tn) (fx= (ten/tensor-offset tn) 0)
+                     (not (is-view-op-node-p (ten/tensor-node tn)))))
+          raw-res
+          (cons 'ok (gather-strided-list (cdr raw-res) (ten/tensor-offset tn)
+                                         (ten/tensor-shape tn) (ten/tensor-strides tn)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Transport-generic batch and plan plumbing
+  ;; ---------------------------------------------------------------------------
+
+  ;; Extracts rt-handle integers from donate-tensors list.
+  (def collect-donate-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (pair sym any)
+    (if (null ts)
+      (cons 'ok (reverse acc))
+      (let ((t (car ts)))
+        (if (ten/tensor-is-rt-p t)
+          (collect-donate-handles (cdr ts) (cons (ten/tensor-rt-handle t) acc))
+          (cons 'err "ml-run!: donate tensor is not backed by rt-handle")))))
+
+  ;; Wraps returned runtime handles into realized Tensors matching each output's dtype and shape.
+  (def wrap-output-tensors ((outs (list ten/Tensor)) (hs (list i64)) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null outs)
+      (reverse acc)
+      (let* ((t (car outs))
+             (h (car hs))
+             (rt-t (ten/tensor-from-rt-handle h (ten/tensor-dtype t) (ten/tensor-shape t))))
+        (wrap-output-tensors (cdr outs) (cdr hs) (cons rt-t acc)))))
+
+  ;; Extracts output dtypes from a list of output Tensors.
+  (def collect-out-dtypes ((outs (list ten/Tensor)) (acc (list sym))) -> (list sym)
+    (if (null outs)
+      (reverse acc)
+      (collect-out-dtypes (cdr outs) (cons (ten/tensor-dtype (car outs)) acc))))
+
+  ;; Extracts output shapes from a list of output Tensors.
+  (def collect-out-shapes ((outs (list ten/Tensor)) (acc (list (list i64)))) -> (list (list i64))
+    (if (null outs)
+      (reverse acc)
+      (collect-out-shapes (cdr outs) (cons (ten/tensor-shape (car outs)) acc))))
+
+  ;; Extracts contiguous zero-offset rt-handle integers for plan runtime inputs.
+  (def collect-plan-input-handles ((ts (list ten/Tensor)) (acc (list i64))) -> (pair sym any)
+    (if (null ts)
+      (cons 'ok (reverse acc))
+      (let ((tn (car ts)))
+        (cond
+          ((not (ten/tensor-is-rt-p tn))
+           (cons 'err "ml-plan-run!: input tensor is not backed by rt-handle"))
+          ((or (not (ten/tensor-contiguous-p tn)) (not (fx= (ten/tensor-offset tn) 0)))
+           (cons 'err "ml-plan-run!: input tensor must be contiguous with zero offset"))
+          (t
+           (collect-plan-input-handles (cdr ts) (cons (ten/tensor-rt-handle tn) acc)))))))
+
+  ;; Wraps returned plan handles into realized Tensors using stored output dtypes and shapes.
+  (def wrap-plan-outputs ((dts (list sym)) (shs (list (list i64))) (hs (list i64))
+                           (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null hs)
+      (reverse acc)
+      (wrap-plan-outputs (cdr dts) (cdr shs) (cdr hs)
+                         (cons (ten/tensor-from-rt-handle (car hs) (car dts) (car shs)) acc))))
+
+  ;; Frees a list of handles through an effect-polymorphic free callback.
+  (def (free-handles-via! !e) ((hs (list i64)) (free-fn (fn (i64) (pair sym any) !e))) -> any !e
+    (if (null hs)
+      nil
+      (let ((_fr (free-fn (car hs))))
+        (free-handles-via! (cdr hs) free-fn)))))

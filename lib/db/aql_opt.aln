@@ -1,0 +1,468 @@
+;;; Snapshot-bound core relational AQL planner. Cost units are relative page/tuple work, not time.
+;;; Results are unordered bags unless the caller explicitly orders them.
+;;; Multimodal vector/FTS planning and SQL rendering live in opt-in db.aql_multi.
+(module db.aql_opt
+  (export AqlStats aql-analyze aqlstats-rows aqlstats-columns aqlstats-pk-column
+    ColumnStats columnstats-ndv columnstats-nulls columnstats-minimum columnstats-maximum columnstats-buckets
+    Bucket bucket-low bucket-high bucket-rows
+    Catalog catalog-snap catalog-stats aql-opt-catalog aql-opt-add-composite
+    Relation make-relation JoinEdge make-joinedge
+    Planned aql-opt-plan aql-opt-execute aql-explain aql-opt-selectivity
+    Explain make-explain explain-node explain-rows explain-cost explain-index explain-children)
+  (import result :as res)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import db.aql :as aq)
+  (import db.cidx :as cx)
+
+  ;; Equi-depth bucket over non-null ordered observations, inclusive at both ends.
+  (struct Bucket (low dbt/DbVal) (high dbt/DbVal) (rows i64))
+
+  ;; Exact distribution metadata plus a compact sample of the cumulative distribution.
+  (struct ColumnStats (ndv i64) (nulls i64) (minimum dbt/DbVal) (maximum dbt/DbVal) (buckets (list Bucket)))
+
+  ;; The PK column is usable only after verifying its values agree with storage keys.
+  (struct AqlStats (rows i64) (columns (map i64 ColumnStats)) (pk-column i64))
+
+  ;; Write down one analyzed snapshot and its private composite indexes.
+  (struct Catalog (snap st/DbSnap) (stats (map i64 AqlStats)) (composites (list cx/Cidx)))
+
+  ;; An input instance, identified by its position (self joins are supported).
+  (struct Relation (table i64) (where aq/AqlPred))
+
+  ;; An inner equality between two local columns of distinct input instances.
+  (struct JoinEdge (left i64) (left-col i64) (right i64) (right-col i64))
+
+  ;; Stable machine-readable explanation; children appear in execution order.
+  (struct Explain (node sym) (rows f64) (cost f64) (index str) (children (list Explain)))
+
+  ;; Access paths are always followed by the original predicate as a residual check.
+  (data Access (Scan) (UsePk (lo i64) (hi i64)) (Equality (name str) (value dbt/DbVal))
+    (Range (name str) (lo dbt/DbVal) (hi dbt/DbVal))
+    (Composite (idx cx/Cidx) (prefix (list dbt/DbVal)))
+    (CompositeRange (idx cx/Cidx) (prefix (list dbt/DbVal)) (lo dbt/DbVal) (hi dbt/DbVal)))
+
+  ;; A physical leaf, or a binary join with keys relative to each child's output.
+  (data Physical (Leaf (rel Relation) (path Access))
+    (Join (left Node) (right Node) (lk (list i64)) (rk (list i64)) (merge bool) (swap bool)))
+
+  ;; Track each relation's output offset and a proven ascending key (or -1).
+  (struct Node (physical Physical) (explain Explain) (layout (map i64 i64)) (ndv (map i64 i64)) (width i64) (sorted i64))
+
+  ;; Projection is in caller order, independent of chosen join order.
+  (struct Planned (snap st/DbSnap) (root Node) (project (list i64)))
+
+  ;; Find a schema column by name, returning -1 for a missing declaration.
+  (def- col-pos ((cols (list dbt/ColDef)) (name str) (i i64)) -> i64
+    (cond ((null cols) -1) ((equal name (dbt/coldef-name (car cols))) i)
+      (t (col-pos (cdr cols) name (fx+ i 1)))))
+
+  ;; Verify the logical PK column can safely use the physical PK index.
+  (def- pk-aligned ((rows (list dbt/DbRow)) (col i64)) -> bool
+    (if (null rows) t
+      (let ((r (car rows)))
+        (match (at (dbt/dbrow-vals r) col)
+          ((dbt/DbInt n) (and (fx= n (dbt/dbrow-pk r)) (pk-aligned (cdr rows) col))) (_ nil)))))
+
+  ;; Collect canonical value frequencies and sortable non-null observations.
+  (def- observations ((rows (list dbt/DbRow)) (col i64) (counts (map str bool)) (values (list (vec dbt/DbVal))) (n i64))
+      -> ColumnStats
+    (if (null rows)
+      (let* ((xs (aq/aql-order-by values (list (cons 0 nil)))) (size (len xs))
+             (bs (histogram xs (if (fx= size 0) 1 (fx/ (fx+ size 15) 16)) nil)))
+        (make-columnstats (len counts) n (if (null xs) (dbt/DbNull) (at (car xs) 0))
+          (if (null bs) (dbt/DbNull) (bucket-high (car bs))) (reverse bs)))
+      (let* ((v (at (dbt/dbrow-vals (car rows)) col)) (key (aq/aql-key-str v)))
+        (if (null key) (observations (cdr rows) col counts values (fx+ n 1))
+          (observations (cdr rows) col (put counts key t) (cons (vec v) values) n)))))
+
+  ;; Consume a bucket in one pass, without splitting or copying the remaining rows.
+  (def- histogram ((xs (list (vec dbt/DbVal))) (depth i64) (acc (list Bucket))) -> (list Bucket)
+    (if (null xs) acc (bucket-tail xs depth 0 (at (car xs) 0) (at (car xs) 0) depth acc)))
+
+  ;; Close the current bucket on either its depth limit or end of input.
+  (def- bucket-tail ((xs (list (vec dbt/DbVal))) (left i64) (n i64) (lo dbt/DbVal) (hi dbt/DbVal)
+                     (depth i64) (acc (list Bucket))) -> (list Bucket)
+    (if (or (null xs) (fx= left 0)) (histogram xs depth (cons (make-bucket lo hi n) acc))
+      (bucket-tail (cdr xs) (fx- left 1) (fx+ n 1) lo (at (car xs) 0) depth acc)))
+
+  ;; Analyze every declared column of this root.
+  (def- analyze-cols ((rows (list dbt/DbRow)) (i i64) (n i64) (m (map i64 ColumnStats))) -> (map i64 ColumnStats)
+    (if (fx= i n) m (analyze-cols rows (fx+ i 1) n (put m i (observations rows i (map) nil 0)))))
+
+  ;; Gather row count, distinct non-null values, extrema and at most sixteen buckets per column.
+  (def aql-analyze ((snap st/DbSnap) (tid i64)) -> (res/Result AqlStats dbt/DbErr)
+    (match (st/db-table-by-id snap tid)
+      ((res/Err e) (res/Err e))
+      ((res/Ok table)
+       (let* ((sc (st/tabledata-schema table)) (cols (dbt/tableschema-cols sc))
+              (pk (col-pos cols (dbt/tableschema-pk-col sc) 0)) (rows (st/db-snap-all-rows snap tid)))
+         (res/Ok (make-aqlstats (len rows) (analyze-cols rows 0 (len cols) (map))
+                   (if (and (fx>= pk 0) (pk-aligned rows pk)) pk -1)))))))
+
+  ;; Cache each requested table's analysis exactly once.
+  (def- catalog-loop ((snap st/DbSnap) (ids (list i64)) (acc (map i64 AqlStats))) -> (res/Result Catalog dbt/DbErr)
+    (cond ((null ids) (res/Ok (make-catalog snap acc nil)))
+      ((has acc (car ids)) (catalog-loop snap (cdr ids) acc))
+      (t (match (aql-analyze snap (car ids)) ((res/Err e) (res/Err e))
+        ((res/Ok s) (catalog-loop snap (cdr ids) (put acc (car ids) s)))))))
+
+  ;; Bind statistics to their exact immutable root so indexes and estimates cannot drift.
+  (def aql-opt-catalog ((snap st/DbSnap) (ids (list i64))) -> (res/Result Catalog dbt/DbErr)
+    (catalog-loop snap ids (map)))
+
+  ;; Validate composite column positions before building the index.
+  (def- columns-valid ((cols (list i64)) (width i64)) -> bool
+    (or (null cols) (and (fx>= (car cols) 0) (fx< (car cols) width) (columns-valid (cdr cols) width))))
+
+  ;; Build an index from the catalog's own rows, never an unverified external index.
+  (def aql-opt-add-composite ((c Catalog) (tid i64) (name str) (cols (list i64))) -> (res/Result Catalog dbt/DbErr)
+    (let ((s (get (catalog-stats c) tid)))
+      (if (or (null s) (null cols) (not (columns-valid cols (len (aqlstats-columns s)))))
+        (res/Err (dbt/DbErrRange "invalid composite columns or table"))
+        (match (cx/cidx-of-snap (catalog-snap c) name tid cols nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok idx) (res/Ok (make-catalog (catalog-snap c) (catalog-stats c) (cons idx (catalog-composites c)))))))))
+
+  ;; Estimate ordered predicate matches with full/disjoint buckets exact and half weight for a partial bucket.
+  (def- range-rows ((bs (list Bucket)) (lo (? dbt/DbVal)) (hi (? dbt/DbVal)) (acc f64)) -> f64
+    (if (null bs) acc
+      (let* ((b (car bs)) (a (bucket-low b)) (z (bucket-high b)) (n (f64 (bucket-rows b)))
+             (weight (cond ((or (and (not (null lo)) (fx< (aq/aql-val-cmp z lo) 0))
+                                 (and (not (null hi)) (fx> (aq/aql-val-cmp a hi) 0))) 0.0)
+                       ((and (or (null lo) (fx>= (aq/aql-val-cmp a lo) 0))
+                             (or (null hi) (fx<= (aq/aql-val-cmp z hi) 0))) 1.0) (t 0.5))))
+        (range-rows (cdr bs) lo hi (f64+ acc (f64* n weight))))))
+
+  ;; Normalize indexable comparisons into bounds, allowing either side to be open.
+  (struct Bound (col i64) (lo (? dbt/DbVal)) (hi (? dbt/DbVal)))
+
+  ;; Return a conservative inclusive access range; strict comparisons remain residuals.
+  (def- bound ((p aq/AqlPred)) -> (? Bound)
+    (match p
+      ((aq/AqlEq c x) (make-bound c x x)) ((aq/AqlBetween c x y) (make-bound c x y))
+      ((aq/AqlGt c x) (make-bound c x nil)) ((aq/AqlGe c x) (make-bound c x nil))
+      ((aq/AqlLt c x) (make-bound c nil x)) ((aq/AqlLe c x) (make-bound c nil x)) (_ nil)))
+
+  ;; Estimate a range or equality using the column histogram and exact NDV.
+  (def- bound-selectivity ((s AqlStats) (b Bound)) -> f64
+    (let* ((cs (get (aqlstats-columns s) (bound-col b))) (lo (bound-lo b)) (hi (bound-hi b))
+           (n (f64 (aqlstats-rows s))))
+      (cond ((or (null cs) (f64= n 0.0) (and (not (null lo)) (null (aq/aql-key-str lo)))
+                  (and (not (null hi)) (null (aq/aql-key-str hi)))) 0.0)
+        ((and (not (null lo)) (not (null hi)) (fx= (aq/aql-val-cmp lo hi) 0))
+         (if (or (fx= (columnstats-ndv cs) 0) (fx< (aq/aql-val-cmp lo (columnstats-minimum cs)) 0)
+                 (fx> (aq/aql-val-cmp hi (columnstats-maximum cs)) 0)) 0.0
+           (f64/ (max-cost (f64/ (f64 (fx- (aqlstats-rows s) (columnstats-nulls cs))) (f64 (columnstats-ndv cs)))
+                    (singleton-mass (columnstats-buckets cs) lo 0.0)) n)))
+        (t (f64/ (range-rows (columnstats-buckets cs) lo hi 0.0) n)))))
+
+  ;; Repeated singleton buckets expose skew invisible to the uniform NDV estimate.
+  (def- singleton-mass ((bs (list Bucket)) (v dbt/DbVal) (acc f64)) -> f64
+    (if (null bs) acc
+      (let ((b (car bs)))
+        (singleton-mass (cdr bs) v
+          (if (and (fx= (aq/aql-val-cmp (bucket-low b) v) 0) (fx= (aq/aql-val-cmp (bucket-high b) v) 0))
+            (f64+ acc (f64 (bucket-rows b))) acc)))))
+
+  ;; Estimate Boolean filters with independence as the default correlation model.
+  (def- selectivity ((s AqlStats) (p aq/AqlPred)) -> f64
+    (match p
+      ((aq/AqlTrue) 1.0)
+      ((aq/AqlAnd a b) (f64* (selectivity s a) (selectivity s b)))
+      ((aq/AqlOr a b) (let ((x (selectivity s a)) (y (selectivity s b))) (f64- (f64+ x y) (f64* x y))))
+      ((aq/AqlNot a) (f64- 1.0 (selectivity s a)))
+      ((aq/AqlIsNull c) (let ((x (get (aqlstats-columns s) c)))
+        (if (null x) 1.0 (f64/ (f64 (columnstats-nulls x)) (f64 (if (fx= 0 (aqlstats-rows s)) 1 (aqlstats-rows s)))))))
+      (_ (let ((b (bound p))) (if (null b) 0.5 (bound-selectivity s b))))))
+
+  ;; Expose only conjuncts as access constraints, never predicates under OR/NOT.
+  (def- bounds ((p aq/AqlPred) (acc (list Bound))) -> (list Bound)
+    (match p ((aq/AqlAnd a b) (bounds a (bounds b acc)))
+      (_ (let ((b (bound p))) (if (null b) acc (cons b acc))))))
+
+  ;; Pair split lower/upper comparisons on the same column for ordered range probes.
+  (def- paired-bounds ((bs (list Bound)) (all (list Bound)) (acc (list Bound))) -> (list Bound)
+    (if (null bs) acc
+      (let* ((b (car bs)) (lo (bound-lo b)) (hi (bound-hi b))
+             (upper (if (and (not (null lo)) (null hi)) (find-upper (bound-col b) all) nil)))
+        (paired-bounds (cdr bs) all (if (and (not (null lo)) (not (null upper)) (fx< (aq/aql-val-cmp lo upper) 0))
+                                     (cons (make-bound (bound-col b) lo upper) acc) acc)))))
+
+  ;; Find an upper-only conjunct; pairing never removes the original residual checks.
+  (def- find-upper ((col i64) (bs (list Bound))) -> (? dbt/DbVal)
+    (if (null bs) nil
+      (let ((b (car bs)))
+        (if (and (fx= col (bound-col b)) (null (bound-lo b)) (not (null (bound-hi b)))) (bound-hi b)
+          (find-upper col (cdr bs))))))
+
+  ;; Model sequential scan cheap per row, random probes expensive per candidate.
+  (struct Candidate (path Access) (name sym) (index str) (cost f64) (sorted i64))
+
+  ;; Keep deterministic ties by preferring the already chosen path.
+  (def- cheaper ((a Candidate) (b Candidate)) -> Candidate
+    (if (f64< (candidate-cost a) (candidate-cost b)) a b))
+
+  ;; Produce integer bounds without assuming every declared PK value really is its row key.
+  (def- integer-bound ((v (? dbt/DbVal)) (fallback i64)) -> (? i64)
+    (if (null v) fallback (match v ((dbt/DbInt x) x) (_ nil))))
+
+  ;; Convert an equality bound into a non-null probe key.
+  (def- eq-key ((b Bound)) -> (? dbt/DbVal)
+    (let ((x (bound-lo b)) (y (bound-hi b)))
+      (if (and (not (null x)) (not (null y)) (not (null (aq/aql-key-str x)))
+               (fx= (aq/aql-val-cmp x y) 0)) x nil)))
+
+  ;; Compare all usable declared indexes for one conjunct.
+  (def- declared ((s AqlStats) (sc dbt/TableSchema) (b Bound) (idxs (list dbt/IndexDef)) (best Candidate)) -> Candidate
+    (if (null idxs) best
+      (let* ((ix (car idxs)) (name (dbt/indexdef-name ix)) (col (bound-col b))
+             (key (eq-key b)) (lo (bound-lo b)) (hi (bound-hi b))
+             (cost (f64+ 5.0 (f64* 4.0 (f64* (f64 (aqlstats-rows s)) (bound-selectivity s b)))))
+             (next (cond
+                     ((not (fx= col (col-pos (dbt/tableschema-cols sc) (dbt/indexdef-col ix) 0))) best)
+                     ((not (null key)) (cheaper (make-candidate (Equality name key) 'SecondaryEq name cost -1) best))
+                     ((and (dbt/indexdef-ordered ix) (not (null lo)) (not (null hi))
+                           (not (null (aq/aql-key-str lo))) (not (null (aq/aql-key-str hi))))
+                      (cheaper (make-candidate (Range name lo hi) 'SecondaryRange name cost col) best))
+                     (t best))))
+        (declared s sc b (cdr idxs) next))))
+
+  ;; Consider PK point/range access and all matching secondary indexes.
+  (def- by-bound ((s AqlStats) (sc dbt/TableSchema) (bs (list Bound)) (best Candidate)) -> Candidate
+    (if (null bs) best
+      (let* ((b (car bs)) (pk (aqlstats-pk-column s))
+             (lo (integer-bound (bound-lo b) (dbt/DB-I61-MIN))) (hi (integer-bound (bound-hi b) (dbt/DB-I61-MAX)))
+             (next (if (and (fx>= pk 0) (fx= pk (bound-col b)) (not (null lo)) (not (null hi)))
+               (cheaper (make-candidate (UsePk lo hi) (if (fx= lo hi) 'PkLookup 'PkRange) "PRIMARY"
+                          (if (fx= lo hi) 2.0
+                            (f64+ 5.0 (f64* 1.4 (f64* (f64 (aqlstats-rows s)) (bound-selectivity s b))))) pk) best) best)))
+        (by-bound s sc (cdr bs) (declared s sc b (dbt/tableschema-indexes sc) next)))))
+
+  ;; Find an equality conjunct for a leftmost prefix position.
+  (def- column-eq ((col i64) (bs (list Bound))) -> (? Bound)
+    (cond ((null bs) nil) ((and (fx= col (bound-col (car bs))) (not (null (eq-key (car bs))))) (car bs))
+      (t (column-eq col (cdr bs)))))
+
+  ;; Collect the longest equality prefix and multiply its estimated selectivities.
+  (def- prefix ((s AqlStats) (cols (list i64)) (bs (list Bound)) (keys (list dbt/DbVal)) (sel f64))
+      -> (pair (list dbt/DbVal) f64)
+    (let* ((b (if (null cols) nil (column-eq (car cols) bs))) (v (if (null b) nil (eq-key b))))
+      (if (or (null b) (null v)) (cons (reverse keys) sel)
+        (prefix s (cdr cols) bs (cons v keys) (f64* sel (bound-selectivity s b))))))
+
+  ;; Find a usable inclusive range on the column following an equality prefix.
+  (def- next-range ((cols (list i64)) (skip i64) (bs (list Bound))) -> (? Bound)
+    (cond ((or (null cols) (null bs)) nil)
+      ((fx> skip 0) (next-range (cdr cols) (fx- skip 1) bs))
+      (t (let* ((b (car bs)) (lo (bound-lo b)) (hi (bound-hi b)))
+           (if (and (fx= (car cols) (bound-col b)) (not (null lo)) (not (null hi))
+                 (not (null (aq/aql-key-str lo))) (not (null (aq/aql-key-str hi)))) b
+             (next-range cols 0 (cdr bs)))))))
+
+  ;; Cost and compare the equality-prefix and next-column range alternatives independently.
+  (def- composite-choice ((s AqlStats) (ix cx/Cidx) (bs (list Bound)) (best Candidate)) -> Candidate
+    (let* ((p (prefix s (cx/cidx-cols ix) bs nil 1.0)) (keys (car p)) (name (cx/cidx-name ix))
+           (price (f64* 4.0 (f64* (f64 (aqlstats-rows s)) (cdr p))))
+           (eq-best (if (null keys) best (cheaper (make-candidate (Composite ix keys) 'CompositeSeek name (f64+ 6.0 price) -1) best)))
+           (b (next-range (cx/cidx-cols ix) (len keys) bs))
+           (lo (if (null b) nil (bound-lo b))) (hi (if (null b) nil (bound-hi b))))
+      (if (or (null b) (null lo) (null hi)) eq-best
+        (cheaper (make-candidate (CompositeRange ix keys lo hi) 'CompositeRange name
+                   (f64+ 7.0 (f64* price (bound-selectivity s b))) (bound-col b)) eq-best))))
+
+  ;; Cost composite probes against the number of candidate rows, not the residual output.
+  (def- composites ((s AqlStats) (tid i64) (bs (list Bound)) (ixs (list cx/Cidx)) (best Candidate)) -> Candidate
+    (if (null ixs) best
+      (let ((ix (car ixs)))
+        (composites s tid bs (cdr ixs) (if (fx= tid (cx/cidx-table-id ix)) (composite-choice s ix bs best) best)))))
+
+  ;; Collect local column NDVs for estimating join fan-out.
+  (def- domains ((stats (map i64 ColumnStats)) (ids (list i64)) (out (map i64 i64))) -> (map i64 i64)
+    (if (null ids) out
+      (let ((s (get stats (car ids))))
+        (domains stats (cdr ids) (if (null s) out (put out (car ids) (columnstats-ndv s)))))))
+
+  ;; Choose a complete access path for one already-filtered relation.
+  (def- plan-leaf ((c Catalog) (r Relation) (id i64) (s AqlStats) (sc dbt/TableSchema)) -> Node
+    (let* ((tid (relation-table r)) (pred (relation-where r)) (raw (bounds pred nil)) (bs (paired-bounds raw raw raw))
+           (n (f64 (aqlstats-rows s))) (cs (aqlstats-columns s))
+           (scan (make-candidate (Scan) 'FullScan "" n (aqlstats-pk-column s)))
+           (choice (composites s tid bs (catalog-composites c) (by-bound s sc bs scan))))
+      (make-node (Leaf r (candidate-path choice))
+        (make-explain (candidate-name choice) (f64* n (selectivity s pred)) (candidate-cost choice) (candidate-index choice) nil)
+        (put (map) id 0) (domains cs (map-keys cs) (map)) (len cs) (candidate-sorted choice))))
+
+  ;; Build input plans and retain widths for validating edge and projection coordinates.
+  (def- leaves ((c Catalog) (rs (list Relation)) (i i64) (acc (list Node))) -> (res/Result (list Node) dbt/DbErr)
+    (if (null rs) (res/Ok (reverse acc))
+      (let* ((r (car rs)) (tid (relation-table r)) (s (get (catalog-stats c) tid)))
+        (if (null s) (res/Err (dbt/DbErrNotFound "table not analyzed"))
+          (match (st/db-table-by-id (catalog-snap c) tid)
+            ((res/Err e) (res/Err e))
+            ((res/Ok tbl) (leaves c (cdr rs) (fx+ i 1) (cons (plan-leaf c r i s (st/tabledata-schema tbl)) acc))))))))
+
+  ;; Translate all edges crossing the current join cut into local key pairs.
+  (def- cut ((a Node) (b Node) (es (list JoinEdge)) (lk (list i64)) (rk (list i64))) -> (pair (list i64) (list i64))
+    (if (null es) (cons (reverse lk) (reverse rk))
+      (let* ((e (car es)) (l (joinedge-left e)) (r (joinedge-right e))
+             (al (get (node-layout a) l)) (ar (get (node-layout a) r))
+             (bl (get (node-layout b) l)) (br (get (node-layout b) r)))
+        (cond ((and (not (null al)) (not (null br)))
+               (cut a b (cdr es) (cons (fx+ al (joinedge-left-col e)) lk) (cons (fx+ br (joinedge-right-col e)) rk)))
+          ((and (not (null ar)) (not (null bl)))
+           (cut a b (cdr es) (cons (fx+ ar (joinedge-right-col e)) lk) (cons (fx+ bl (joinedge-left-col e)) rk)))
+          (t (cut a b (cdr es) lk rk))))))
+
+  ;; Merge layouts without changing the optimizer's left/right output contract.
+  (def- shift-layout ((src (map i64 i64)) (ids (list i64)) (by i64) (dst (map i64 i64))) -> (map i64 i64)
+    (if (null ids) dst (shift-layout src (cdr ids) by (put dst (car ids) (fx+ by (get-or src (car ids) 0))))))
+
+  ;; Keep the cost model in unboxed floating-point units.
+  (def- max-cost ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+  ;; Approximate the common key domain using the strongest single key and capped input NDVs.
+  (def- join-domain ((a Node) (b Node) (lk (list i64)) (rk (list i64)) (an f64) (bn f64) (domain f64)) -> f64
+    (if (null lk) domain
+      (let* ((ax (f64 (get-or (node-ndv a) (car lk) 1))) (bx (f64 (get-or (node-ndv b) (car rk) 1)))
+             (x (if (f64< ax an) ax an)) (y (if (f64< bx bn) bx bn)))
+        (join-domain a b (cdr lk) (cdr rk) an bn (max-cost domain (max-cost x y))))))
+
+  ;; Shift output column keys without changing their NDV values.
+  (def- shift-domains ((src (map i64 i64)) (ids (list i64)) (by i64) (dst (map i64 i64))) -> (map i64 i64)
+    (if (null ids) dst (shift-domains src (cdr ids) by (put dst (fx+ by (car ids)) (get-or src (car ids) 1)))))
+
+  ;; Cost one step; prefer linear merge on proven sorted singleton keys, otherwise build the smaller hash input.
+  (def- attach ((a Node) (b Node) (es (list JoinEdge))) -> Node
+    (let* ((ks (cut a b es nil nil)) (lk (car ks)) (rk (cdr ks)) (ae (node-explain a)) (be (node-explain b))
+           (an (explain-rows ae)) (bn (explain-rows be)) (swap (f64< an bn))
+           (merge (and (fx= (len lk) 1) (fx= (car lk) (node-sorted a)) (fx= (car rk) (node-sorted b))))
+           (rows (f64/ (f64* an bn) (join-domain a b lk rk an bn 1.0)))
+           (work (if merge (f64+ an bn) (f64+ (f64+ an bn) (if swap an bn))))
+           (cost (f64+ (f64+ (explain-cost ae) (explain-cost be)) (f64+ work rows)))
+           (layout (shift-layout (node-layout b) (map-keys (node-layout b)) (node-width a) (node-layout a))))
+      (make-node (Join a b lk rk merge swap)
+        (make-explain (if merge 'SortMergeJoin (if swap 'HashJoinBuildLeft 'HashJoinBuildRight)) rows cost "" (list ae be))
+        layout (shift-domains (node-ndv b) (map-keys (node-ndv b)) (node-width a) (node-ndv a))
+        (fx+ (node-width a) (node-width b)) (if merge (car lk) -1))))
+
+  ;; Choose the cheapest next join, penalizing avoidable Cartesian products.
+  (def- choose ((a (? Node)) (rest (list Node)) (es (list JoinEdge)) (best (? (pair Node Node))) (score f64))
+      -> (? (pair Node Node))
+    (if (null rest) best
+      (let* ((b (car rest)) (next (if (null a) b (attach a b es)))
+             (e (node-explain next)) (s (f64+ (explain-cost e) (explain-rows e)))
+             (cart (and (not (null a)) (null (car (cut a b es nil nil)))))
+             (rank (if cart (f64+ 1.0e100 s) s)))
+        (if (or (null best) (f64< rank score)) (choose a (cdr rest) es (cons b next) rank)
+          (choose a (cdr rest) es best score)))))
+
+  ;; Remove an already planned relation instance, preserving tie-breaking order.
+  (def- without ((xs (list Node)) (b Node) (acc (list Node))) -> (list Node)
+    (if (null xs) (reverse acc) (without (cdr xs) b (if (eq (car xs) b) acc (cons (car xs) acc)))))
+
+  ;; Greedy left-deep search, with scan filters pushed below every join.
+  (def- enumerate ((a (? Node)) (xs (list Node)) (es (list JoinEdge))) -> (? Node)
+    (let ((p (choose a xs es nil 0.0)))
+      (if (null p) a (enumerate (cdr p) (without xs (car p) nil) es))))
+
+  ;; Validate key coordinates before any join can interpret a neighboring column as a key.
+  (def- edge-valid ((es (list JoinEdge)) (nodes (vec Node))) -> bool
+    (if (null es) t
+      (let* ((e (car es)) (l (joinedge-left e)) (r (joinedge-right e)))
+        (and (not (fx= l r)) (fx>= l 0) (fx< l (len nodes)) (fx>= r 0) (fx< r (len nodes))
+          (columns-valid (list (joinedge-left-col e)) (node-width (at nodes l)))
+          (columns-valid (list (joinedge-right-col e)) (node-width (at nodes r))) (edge-valid (cdr es) nodes)))))
+
+  ;; Generate a contiguous block of output positions in reverse projection order.
+  (def- positions ((off i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx= n 0) acc (positions (fx+ off 1) (fx- n 1) (cons off acc))))
+
+  ;; Recover source order from arbitrary physical join order.
+  (def- source-order ((ns (list Node)) (layout (map i64 i64)) (i i64) (acc (list i64))) -> (list i64)
+    (if (null ns) (reverse acc)
+      (source-order (cdr ns) layout (fx+ i 1) (positions (get-or layout i 0) (node-width (car ns)) acc))))
+
+  ;; Interpret requested projection positions relative to the logical FROM order.
+  (def- project-order ((cols (list i64)) (order (vec i64)) (acc (list i64))) -> (list i64)
+    (if (null cols) (reverse acc) (project-order (cdr cols) order (cons (at order (car cols)) acc))))
+
+  ;; Plan inner joins with local predicates; nil projection means all source columns.
+  (def aql-opt-plan ((c Catalog) (rs (list Relation)) (es (list JoinEdge)) (cols (list i64))) -> (res/Result Planned dbt/DbErr)
+    (match (leaves c rs 0 nil)
+      ((res/Err e) (res/Err e))
+      ((res/Ok ns)
+       (if (or (null ns) (not (edge-valid es (apply vec ns)))) (res/Err (dbt/DbErrRange "invalid join graph"))
+         (let ((root (enumerate nil ns es)))
+           (if (or (null root) (not (columns-valid cols (node-width root)))) (res/Err (dbt/DbErrRange "invalid projection"))
+             (let ((order (source-order ns (node-layout root) 0 nil)))
+               (res/Ok (make-planned (catalog-snap c) root
+                         (if (null cols) order (project-order cols (apply vec order) nil)))))))))))
+
+  ;; Explain a plan without executing it.
+  (def aql-explain ((p Planned)) -> Explain (node-explain (planned-root p)))
+
+  ;; Use native AQL access kernels; all candidates are defensively checked by the original predicate.
+  (def- access-rows ((snap st/DbSnap) (tid i64) (a Access)) -> (list (vec dbt/DbVal))
+    (match a
+      ((Scan) (aq/aql-scan snap tid))
+      ((UsePk lo hi) (if (fx= lo hi) (let ((r (aq/aql-pk snap tid lo))) (if (null r) nil (list r)))
+                    (aq/aql-pk-range snap tid lo hi -1)))
+      ((Equality ix v) (aq/aql-idx-eq snap tid ix v))
+      ((Range ix lo hi) (aq/aql-idx-range snap tid ix lo hi -1))
+      ((Composite ix vs) (aq/aql-cidx-seek snap ix vs))
+      ((CompositeRange ix vs lo hi) (aq/aql-cidx-range snap ix vs lo hi -1))))
+
+  ;; Gather consecutive rows with this key. The residual scan order is already proven.
+  (def- same-run ((xs (list (vec dbt/DbVal))) (col i64) (key dbt/DbVal) (acc (list (vec dbt/DbVal))))
+      -> (pair (list (vec dbt/DbVal)) (list (vec dbt/DbVal)))
+    (if (or (null xs) (not (fx= (aq/aql-val-cmp (at (car xs) col) key) 0))) (cons acc xs)
+      (same-run (cdr xs) col key (cons (car xs) acc))))
+
+  ;; Collect cells onto a reversed output row.
+  (def- cells ((r (vec dbt/DbVal)) (i i64) (acc (list dbt/DbVal))) -> (list dbt/DbVal)
+    (if (fx= i (len r)) acc (cells r (fx+ i 1) (cons (at r i) acc))))
+
+  ;; Emit one row against a whole equal-key group, retaining duplicates.
+  (def- emit ((l (list dbt/DbVal)) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null rs) acc (emit l (cdr rs) (cons (apply vec (reverse (cells (car rs) 0 l))) acc))))
+
+  ;; Generate the equal-key Cartesian product in the accumulating merge output.
+  (def- product ((ls (list (vec dbt/DbVal))) (rs (list (vec dbt/DbVal))) (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (null ls) acc (product (cdr ls) rs (emit (cells (car ls) 0 nil) rs acc))))
+
+  ;; Exclude NULL and NaN keys without allocating the hash encoding.
+  (def- joinable ((v dbt/DbVal)) -> bool
+    (match v (dbt/DbNull nil) ((dbt/DbReal x) (f64= x x)) (_ t)))
+
+  ;; Merge sorted input directly in O(left + right + output); no defensive resort.
+  (def- merge-sorted ((ls (list (vec dbt/DbVal))) (rs (list (vec dbt/DbVal))) (lk i64) (rk i64)
+                      (acc (list (vec dbt/DbVal)))) -> (list (vec dbt/DbVal))
+    (if (or (null ls) (null rs)) (reverse acc)
+      (let* ((a (at (car ls) lk)) (b (at (car rs) rk)) (cmp (aq/aql-val-cmp a b)))
+        (cond ((or (not (joinable a)) (fx< cmp 0)) (merge-sorted (cdr ls) rs lk rk acc))
+          ((or (not (joinable b)) (fx> cmp 0)) (merge-sorted ls (cdr rs) lk rk acc))
+          (t (let ((l (same-run (cdr ls) lk a (list (car ls)))) (r (same-run (cdr rs) rk b (list (car rs)))))
+               (merge-sorted (cdr l) (cdr r) lk rk (product (car l) (car r) acc))))))))
+
+  ;; Restore the promised column order if the hash kernel built the left input.
+  (def- join-rows ((a Node) (b Node) (ls (list (vec dbt/DbVal))) (rs (list (vec dbt/DbVal)))
+                   (lk (list i64)) (rk (list i64)) (merge bool) (swap bool)) -> (list (vec dbt/DbVal))
+    (cond (merge (merge-sorted ls rs (car lk) (car rk) nil))
+      (swap (aq/aql-project (aq/aql-hash-join (aq/AqlInner) rs ls rk lk (node-width a))
+              (reverse (positions 0 (node-width b) (positions (node-width b) (node-width a) nil)))))
+      (t (aq/aql-hash-join (aq/AqlInner) ls rs lk rk (node-width b)))))
+
+  ;; Execute the physical tree against the root used to plan it.
+  (def- execute ((snap st/DbSnap) (n Node)) -> (list (vec dbt/DbVal))
+    (match (node-physical n)
+      ((Leaf r a) (aq/aql-filter (access-rows snap (relation-table r) a) (relation-where r)))
+      ((Join a b lk rk merge swap) (join-rows a b (execute snap a) (execute snap b) lk rk merge swap))))
+
+  ;; Execute a plan and project in logical column order via AQL.
+  (def aql-opt-execute ((p Planned)) -> (list (vec dbt/DbVal))
+    (aq/aql-project (execute (planned-snap p) (planned-root p)) (planned-project p)))
+
+  ;; Estimate predicate selectivity against analyzed table statistics (used by opt-in multimodal planners).
+  (def aql-opt-selectivity ((s AqlStats) (p aq/AqlPred)) -> f64
+    (selectivity s p)))

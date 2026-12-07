@@ -1,4 +1,4 @@
-;;; tests/touch/test_r75_parity_regress.aln -- BugSwarm Round 75 (Opus-Rev2) exp.touch/C core parity regressions.
+;;; tests/touch/test_r75_parity_regress.aln -- BugSwarm Round 75 (Opus-Rev2) touch/C core parity regressions.
 ;;;
 ;;; d782ffb7 tightened two C core rules without porting them to the pure Alien mirror (the native_alien leg of the
 ;;; native_alien == am_vm == aot_c11 parity contract), so the same app state diverged:
@@ -16,12 +16,12 @@
 ;;;        with an earlier entry (INVALID, before the title's UTF-8 check); encode-ambp/decode-ambp accepted them.
 ;;; Build with `--lib-dir lib --strict-types --caps io` and run `--call main` (exit 0 and a PASS line).
 
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.touch.layout :as lay)
-(import exp.touch.reconcile :as rec)
-(import exp.touch.codec :as cod)
-(import exp.touch.app :as app)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import touch.layout :as lay)
+(import touch.reconcile :as rec)
+(import touch.codec :as cod)
+(import touch.app :as app)
 (import result :as res)
 
 ;; Raises a labelled failure unless ok holds.
@@ -236,6 +236,6 @@
     (test-text-rev-rollover)
     (test-present-entry-rules)
     (test-step-depth-before-layout)
-    (print (cat "[PASS] R75 exp.touch/C parity: 8-screen presentation cap (reconcile/encode/decode/app-step before layout), "
+    (print (cat "[PASS] R75 touch/C parity: 8-screen presentation cap (reconcile/encode/decode/app-step before layout), "
                 "PRESENT_STACK root/duplicate rules and rollover-range text revisions"))
     0))

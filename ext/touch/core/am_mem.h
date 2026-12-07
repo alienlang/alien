@@ -1,6 +1,6 @@
 /*
  * ext/touch/core/am_mem.h -- Freestanding C11 memory, LE wire, UTF-8, and
- * UB-free I_MOB checked arithmetic primitives for AlienTouch (exp.touch).
+ * UB-free I_MOB checked arithmetic primitives for AlienTouch (touch).
  *
  * Zero libc <string.h>/<stdlib.h> dependency so cross-object builds for
  * arm64-apple-ios17.0 (Mach-O) and aarch64-linux-android29 (PIC ELF) compile
@@ -232,7 +232,7 @@ static inline uint64_t am_abs_u64(int64_t x) {
     return (x >= 0) ? (uint64_t)x : ((uint64_t)(-(x + 1)) + 1ULL);
 }
 
-/* Sign-aware pre-operation overflow check per EXP-TOUCH.md §2.2. */
+/* Sign-aware pre-operation overflow check per TOUCH.md §2.2. */
 static inline bool am_mob_mul(int64_t a, int64_t b, int64_t *out) {
     if (!am_i_mob_in_range(a) || !am_i_mob_in_range(b)) return false;
     if (a == 0 || b == 0) {

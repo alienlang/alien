@@ -6,7 +6,7 @@
 ;;; NaN and inexact values under qemu-aarch64, Alien-level f64 compare and NHR/arena/GC64K parity across
 ;;; -O1/-O2/GC64K/x86-64/alien-eval, disassembly checks, and ELF + Mach-O + Android object validity.
 
-(import exp.str :as s)
+(import str :as s)
 
 ;; Record a pass/fail/skip check result into state tuple (pass fail skip).
 (def- p9-record ((st any) (tag str) (label str)) -> any !io

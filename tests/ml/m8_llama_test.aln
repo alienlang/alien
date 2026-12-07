@@ -7,18 +7,18 @@
 ;;;   4. LoRA fine-tuning on q_proj, v_proj, and gate_proj with frozen base weights, verifiable loss
 ;;;      drop, zero leaked runtime handles, and lossless weight merge (<= 1e-5 diff vs unmerged LoRA)
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as opt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.lora :as lora)
-(import exp.ml.hf_llama :as llama)
-(import exp.ml.infer_model :as mdl)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.lora :as lora)
+(import ml.hf_llama :as llama)
+(import ml.infer_model :as mdl)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and tensor comparison helpers

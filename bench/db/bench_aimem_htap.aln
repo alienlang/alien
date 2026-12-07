@@ -1,12 +1,12 @@
 ;;; Reproduce with --strict-types -O2 --lib-dir lib --file bench/db/bench_aimem_htap.aln --run main.
 (import result :as r)
-(import exp.db.ai_memory :as mem)
-(import exp.db.dw_live_bridge :as live)
-(import exp.db.types :as dt)
-(import exp.db.store :as st)
-(import exp.dw.db_bridge :as dwb)
-(import exp.dw.column :as dwc)
-(import exp.dw.schema :as dws)
+(import db.ai_memory :as mem)
+(import db.dw_live_bridge :as live)
+(import db.types :as dt)
+(import db.store :as st)
+(import dw.db_bridge :as dwb)
+(import dw.column :as dwc)
+(import dw.schema :as dws)
 
 ;; Fail rather than time or publish an invalid DB workload.
 (def- (db-ok a) ((out (r/Result a dt/DbErr))) -> a

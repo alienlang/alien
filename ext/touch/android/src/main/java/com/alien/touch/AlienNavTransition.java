@@ -4,7 +4,7 @@ import java.util.List;
 
 /**
  * Pure Wave 3 navigation transition classifier and overlay-budget helper
- * implementing docs/EXP-TOUCH-WAVE3.md section A.5.4:
+ * implementing docs/TOUCH-WAVE3.md section A.5.4:
  *
  * <ul>
  *   <li>Compares ordered committed vs candidate {@code (screenId, rootNodeId, presKind)}

@@ -2,11 +2,11 @@
 ;;; Run again with ALIEN_ML_SHM=0 to exercise the AF_UNIX control path.
 ;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/m13_cr5_bulk_io_test.aln --run main
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_bulk :as bulk)
-(import exp.ml.cuda_streams :as cs)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import ml.cuda_streams :as cs)
+(import sh :as sh)
+(import str :as s)
 (import result :as r)
 
 ;; Raise inside the suite's cleanup boundary with a precise failing invariant.

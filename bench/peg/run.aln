@@ -6,12 +6,12 @@
 ;;;   json   2.0 MiB realistic JSON telemetry corpus (399,055 AST nodes)
 ;;;   arith  500 KB left-recursive arithmetic expression corpus (171,241 AST nodes)
 ;;;
-;;; Arms: Alien -O2 (exp.peg), C -O3 (ASan+UBSan+LSan verified), Rust -O, Go, Node V8, Python 3.
+;;; Arms: Alien -O2 (peg), C -O3 (ASan+UBSan+LSan verified), Rust -O, Go, Node V8, Python 3.
 ;;; Pinned to one core with taskset in rotated interleaved rounds; uptime recorded before and after.
 ;;; Usage: ./bench/peg/run.aln [--rounds N] [--reps K] [--cpu C] [--work DIR]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; One language arm specification.
 (struct Arm

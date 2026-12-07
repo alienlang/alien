@@ -9,14 +9,14 @@
 ;;; Polars 1.36.1, and Apache DataFusion 50.1.0 (`bench/dw/bench_w7b_rivals.py`).
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.query_dsl :as dsl)
-(import exp.dw.exec_agg :as ea)
-(import exp.dw.exec_join :as ej)
-(import exp.dw.exec_par :as ep)
-(import exp.dw.aql :as aql)
-(import exp.dw.aql_exec_par :as spar)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.query_dsl :as dsl)
+(import dw.exec_agg :as ea)
+(import dw.exec_join :as ej)
+(import dw.exec_par :as ep)
+(import dw.aql :as aql)
+(import dw.aql_exec_par :as spar)
 
 ;; Compile-time Alien QL schema & staged queries (Track 2: zero SQL parse!).
 (dsl/deftable events-schema "events"

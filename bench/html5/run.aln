@@ -2,10 +2,10 @@
 ;;; Head-to-head pinned, interleaved, SHA-256-verified HTML5 benchmark: full parse of a ~2 MiB document, 200
 ;;; querySelectorAll queries and allowlist sanitize + serialize, Alien -O2 against C -O3, Go, Node V8 and Python 3.
 ;;; Usage: ./bench/html5/run.aln <scratch-dir> [cpu] [rounds]
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.bench :as stat)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
+(import san_probe :as sp)
 
 ;; Resolves an external executable, preferring unwrapped system node/python3 binaries over telemetry wrappers.
 (def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)

@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; Run via make test-mt. AARCH64_CC can point to a static AArch64 C toolchain.
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Drive one subprocess and retain its diagnostics if the step fails.
 (def- fp-run ((cmd (list str))) -> (list any) (!io !exec)

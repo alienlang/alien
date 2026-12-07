@@ -3,7 +3,7 @@
  * Verifies header layouts, UB-free I_MOB math, portable 61-bit AmVal fixnums,
  * UTF-8 + embedded-NUL validation, SHA-256 / HMAC-SHA256 RFC vectors, and
  * emits a deterministic manifest of protocol constants for cross-check with
- * lib/exp/touch/proto_ids.aln.
+ * lib/touch/proto_ids.aln.
  */
 #include <stdio.h>
 #include <stdlib.h>
@@ -26,7 +26,7 @@ static void test_i_mob_math(void) {
     assert(!am_mob_sub(AM_I_MOB_MIN, 1, &r));
     assert(am_mob_sub(AM_I_MOB_MIN, 0, &r) && r == AM_I_MOB_MIN);
 
-    /* Sign-aware mul boundaries from EXP-TOUCH §2.2 */
+    /* Sign-aware mul boundaries from TOUCH §2.2 */
     assert(am_mob_mul(AM_I_MOB_MIN, 1, &r) && r == AM_I_MOB_MIN);
     assert(am_mob_mul(-(INT64_C(1) << 57), 2, &r) && r == AM_I_MOB_MIN);
     assert(!am_mob_mul(AM_I_MOB_MIN, -1, &r));

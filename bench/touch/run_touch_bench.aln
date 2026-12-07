@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; bench/touch/run_touch_bench.aln -- AlienTouch reproducible benchmark
-;;; orchestrator for docs/EXP-TOUCH.md §7.
+;;; orchestrator for docs/TOUCH.md §7.
 ;;;
 ;;; Usage:
 ;;;   build/alien-run bench/touch/run_touch_bench.aln \
@@ -12,8 +12,8 @@
 ;;;
 ;;; Produces <out_dir>/touch_bench_results.json and touch_bench_summary.md.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; ---------------------------------------------------------------------------
 ;; Workload plan (full and --quick variants)
@@ -37,7 +37,7 @@
     (vec "w4" "single-row-bump-10k"  "bench/touch/workloads/w4_bump10k.aln" "40")
     (vec "w5" "streaming-chat-60fps" "bench/touch/workloads/w5_chat60.aln"  "40")))
 
-;; Defaults per docs/EXP-TOUCH.md §7: full=30, quick=3. CLI --runs N overrides.
+;; Defaults per docs/TOUCH.md §7: full=30, quick=3. CLI --runs N overrides.
 (def- runs-full ()   -> i64 30)
 ;; Per-arm run count used when --quick is on.
 (def- runs-quick ()  -> i64 3)
@@ -721,7 +721,7 @@
                    "clang cross-compile for aarch64-linux-android29"))))
           (append
             ;; native-O1 and native-O2: compile native_bench.aln (which uses
-            ;; lib/exp/touch libs) through build/alien. This exercises the
+            ;; lib/touch libs) through build/alien. This exercises the
             ;; 100% pure-Alien compile path on the same core workloads.
             (list (make-Stage "alien-native-O1" "cold"
                      (list "build/alien" "--file" "bench/touch/native_bench.aln"
@@ -1516,8 +1516,8 @@
   (cat
     "# AlienTouch Benchmark Results"
     (if quick " (quick smoke)" "") "\n\n"
-    "> Reproducible benchmark output for AlienTouch (`exp.touch`),\n"
-    "> labeled honestly per docs/EXP-TOUCH.md section 7. All runtime arms\n"
+    "> Reproducible benchmark output for AlienTouch (`touch`),\n"
+    "> labeled honestly per docs/TOUCH.md section 7. All runtime arms\n"
     "> executed " (str runs) " runs x N frames per workload.\n\n"
     "## Preflight\n\n"
     "```\n" (join-strs pre-ls "\n") "\n```\n\n"
@@ -1544,7 +1544,7 @@
     "- **AlienTouch AOT Release** (`aot_c11.aln` freestanding C11 + `am_app_register_aot`;"
     " release build with `-DALIEN_TOUCH_RELEASE`; zero reload symbols linked)\n"
     "- **AlienTouch AOT Release E2E** (release AOT engine + mock iOS host apply)\n"
-    "- **AlienTouch Native Pure** (`build/alien -O2` on `exp.touch.app` +"
+    "- **AlienTouch Native Pure** (`build/alien -O2` on `touch.app` +"
     " `layout` + `reconcile` + `codec`; engine-only, verified byte-identical AMBP hash"
     " with C11 VM and Release AOT across all 5 workloads)\n"
     "- **JS + Native C11 Boundary Proxy (V8 JIT, modeled on RN Fabric; NOT upstream RN/Yoga)**"

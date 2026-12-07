@@ -1,6 +1,6 @@
 /-
   Scalar25519ExtractedProof: [Extracted Source Bridge] for the constant-time Ed25519 scalar arithmetic modulo
-  `L = 2^252 + 27742317777372353535851937790883648493` of `lib/exp/crypto_scalar25519.aln`.
+  `L = 2^252 + 27742317777372353535851937790883648493` of `lib/crypto_scalar25519.aln`.
 
   `Scalar25519Extracted` is NOT hand-written: `alien --expand-macros` followed by `alien-lean --roots
   cond-add-l,sub-l-borrow,muladd-inner` produces it byte for byte from the unchanged production module, and both
@@ -131,7 +131,7 @@ theorem l_limb (i : Int) (h0 : 0 ≤ i) (h : i < 13) :
     arithmetic-shift borrow chain of `s - L` (`Ed25519Proofs.borrow`) on canonical radix-`2^21` limbs. -/
 theorem sub_l_borrow_eq (xs : List Int) (hlen : xs.length = 13) (hx : ∀ x ∈ xs, 0 ≤ x ∧ x < R) :
     ∀ (n : Nat) (i : Int) (b : Int) (fuel : Nat), 0 ≤ i → i + n = 13 → n + 1 ≤ fuel → -1 ≤ b ∧ b ≤ 0 →
-      exp_crypto_scalar25519_sub_l_borrow fuel (AVal.i64vec xs) (AVal.int i) (AVal.int b) =
+      crypto_scalar25519_sub_l_borrow fuel (AVal.i64vec xs) (AVal.int i) (AVal.int b) =
         AVal.int (borrow ((List.zipWith (· - ·) xs unsignedL).drop i.toNat) b) := by
   have hzl : (List.zipWith (· - ·) xs unsignedL).length = 13 := by
     rw [List.length_zipWith, hlen]; rfl
@@ -154,7 +154,7 @@ theorem sub_l_borrow_eq (xs : List Int) (hlen : xs.length = 13) (hx : ∀ x ∈ 
     obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
     have hi13 : i = 13 := by omega
     subst hi13
-    rw [exp_crypto_scalar25519_sub_l_borrow]
+    rw [crypto_scalar25519_sub_l_borrow]
     simp only [aGuardTy, aIsI64VecLen, hlen, decide_true, ite_true, aGuard, in61_of 13 (by decide),
       in61_of b (by omega), aRet61, aFxEq, fix_of 13 (by decide), Bool.and_self, aTruth_aBool, decide_true]
     rw [List.drop_eq_nil_of_le (by rw [hzl]; decide), borrow]
@@ -195,7 +195,7 @@ theorem sub_l_borrow_eq (xs : List Int) (hlen : xs.length = 13) (hx : ∀ x ∈ 
     have hinc : aFxAdd (AVal.int i) (AVal.int 1) = AVal.int (i + 1) := by
       simp only [aFxAdd, fix_of i (by omega), fix_of 1 (by decide), Bool.and_self, ite_true,
         add_exact i 1 (by omega) (by decide) (by omega)]
-    rw [exp_crypto_scalar25519_sub_l_borrow]
+    rw [crypto_scalar25519_sub_l_borrow]
     simp only [aGuardTy, aIsI64VecLen, hlen, decide_true, ite_true, aGuard, in61_of i (by omega),
       in61_of b (by omega), e13, show aTruth AVal.nil = false from rfl, Bool.false_eq_true, ite_false,
       l_limb i h0 hil,
@@ -224,7 +224,7 @@ theorem digits_range (n : Nat) (a : Int) : ∀ x ∈ digits n a, 0 ≤ x ∧ x <
     extracted `sub-l-borrow` (from limb 0, borrow 0, with the 14 steps the 13 limbs need) returns a final
     borrow that is negative exactly when `a < L`. -/
 theorem extracted_scalar_lt_l (a : Int) (ha : 0 ≤ a) (hb : a < 2 ^ 256) :
-    exp_crypto_scalar25519_sub_l_borrow 14 (AVal.i64vec (digits 13 a)) (AVal.int 0) (AVal.int 0) =
+    crypto_scalar25519_sub_l_borrow 14 (AVal.i64vec (digits 13 a)) (AVal.int 0) (AVal.int 0) =
       AVal.int (borrow (List.zipWith (· - ·) (digits 13 a) unsignedL) 0) ∧
     (borrow (List.zipWith (· - ·) (digits 13 a) unsignedL) 0 < 0 ↔ a < L) := by
   have h := sub_l_borrow_eq (digits 13 a) (Ed25519Proofs.digits_length 13 a) (digits_range 13 a) 13 0 0 14
@@ -257,7 +257,7 @@ theorem extracted_cond_add_l (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 
     x23 x24 : Int)
     (h0 : Small x0) (h1 : Small x1) (h2 : Small x2) (h3 : Small x3) (h4 : Small x4) (h5 : Small x5)
     (h12 : Small x12) :
-    exp_crypto_scalar25519_cond_add_l (AVal.i64vec [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13,
+    crypto_scalar25519_cond_add_l (AVal.i64vec [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13,
       x14, x15, x16, x17, x18, x19, x20, x21, x22, x23, x24]) =
     AVal.i64vec (condAddL [x0, x1, x2, x3, x4, x5, x6, x7, x8, x9, x10, x11, x12, x13, x14, x15, x16, x17, x18,
       x19, x20, x21, x22, x23, x24]) := by
@@ -267,7 +267,7 @@ theorem extracted_cond_add_l (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 
   unfold condAddL
   by_cases hn : x12 < 0
   · simp only [hn, ↓reduceIte] at hm
-    simp [exp_crypto_scalar25519_cond_add_l, -aFxAddInt, -aFxAndInt, -aFxShrInt, -aIsFix, fix_small _ h12,
+    simp [crypto_scalar25519_cond_add_l, -aFxAddInt, -aFxAndInt, -aFxShrInt, -aIsFix, fix_small _ h12,
       fix_small _ h0, fix_small _ h1, fix_small _ h2, fix_small _ h3, fix_small _ h4, fix_small _ h5, hm, hn,
       fix_of 60 (by decide), fix_of (-1) (by decide), fix_of 1430509 (by decide), fix_of 1626855 (by decide),
       fix_of 1442968 (by decide), fix_of 997804 (by decide), fix_of 1960495 (by decide),
@@ -279,7 +279,7 @@ theorem extracted_cond_add_l (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 
     exact ⟨hs _ _ h0 (by decide), hs _ _ h1 (by decide), hs _ _ h2 (by decide), hs _ _ h3 (by decide),
       hs _ _ h4 (by decide), hs _ _ h5 (by decide), hs _ _ h12 (by decide)⟩
   · simp only [hn, ↓reduceIte] at hm
-    simp [exp_crypto_scalar25519_cond_add_l, -aFxAddInt, -aFxAndInt, -aFxShrInt, -aIsFix, fix_small _ h12,
+    simp [crypto_scalar25519_cond_add_l, -aFxAddInt, -aFxAndInt, -aFxShrInt, -aIsFix, fix_small _ h12,
       fix_small _ h0, fix_small _ h1, fix_small _ h2, fix_small _ h3, fix_small _ h4, fix_small _ h5, hm, hn,
       fix_of 60 (by decide), fix_of 0 (by decide), fix_of 1430509 (by decide), fix_of 1626855 (by decide),
       fix_of 1442968 (by decide), fix_of 997804 (by decide), fix_of 1960495 (by decide),
@@ -296,7 +296,7 @@ theorem extracted_cond_add_l (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9 x10 x11 x12 x13 x14 
     value is the canonical representative `value v mod L`, inside `[0, L)`. -/
 theorem extracted_cond_add_l_canonical (l0 l1 l2 l3 l4 l5 l6 l7 l8 l9 l10 l11 top : Int)
     (hl : ∀ x ∈ [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11], 0 ≤ x ∧ x < R) (ht : top = -1 ∨ top = 0) :
-    exp_crypto_scalar25519_cond_add_l (AVal.i64vec [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, top, 0, 0,
+    crypto_scalar25519_cond_add_l (AVal.i64vec [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, top, 0, 0,
       0, 0, 0, 0, 0, 0, 0, 0, 0, 0]) =
       AVal.i64vec (condAddL [l0, l1, l2, l3, l4, l5, l6, l7, l8, l9, l10, l11, top, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
         0, 0]) ∧
@@ -354,14 +354,14 @@ theorem muladd_inner_eq (ks as : List Int) (hlk : ks.length = 13) (hla : as.leng
     (hi0 : 0 ≤ i ∧ i ≤ 24) (hh : hi ≤ 12 ∧ hi ≤ i) :
     ∀ (n : Nat) (j acc : Int) (fuel : Nat), 0 ≤ j → j + n = hi + 1 → i - j ≤ 12 → n + 1 ≤ fuel →
       0 ≤ acc → acc + n * (R * R) < 2 ^ 60 →
-      exp_crypto_scalar25519_muladd_inner fuel (AVal.i64vec ks) (AVal.i64vec as) (AVal.int i) (AVal.int j)
+      crypto_scalar25519_muladd_inner fuel (AVal.i64vec ks) (AVal.i64vec as) (AVal.int i) (AVal.int j)
         (AVal.int hi) (AVal.int acc) = AVal.int (acc + diag ks as i j n) := by
   intro n
   induction n with
   | zero =>
     intro j acc fuel hj hjn _ hf ha0 hab
     obtain ⟨f, rfl⟩ : ∃ f, fuel = f + 1 := ⟨fuel - 1, by omega⟩
-    rw [exp_crypto_scalar25519_muladd_inner]
+    rw [crypto_scalar25519_muladd_inner]
     simp only [aGuardTy, aIsI64VecLen, hlk, hla, decide_true, ite_true, aGuard, in61_of i (by omega),
       in61_of j (by omega), in61_of hi (by omega), in61_of acc (by unfold R at hab; omega), aFxGt,
       fix_of j (by omega), fix_of hi (by omega), Bool.and_self, aTruth_aBool,
@@ -394,7 +394,7 @@ theorem muladd_inner_eq (ks as : List Int) (hlk : ks.length = 13) (hla : as.leng
     have hrec := ih (j + 1) (acc + p) f (by omega) (by omega) (by omega) (by omega) (by omega)
       (by unfold R; omega)
     have hd := diag_range ks as hk ha i n (j + 1)
-    rw [exp_crypto_scalar25519_muladd_inner]
+    rw [crypto_scalar25519_muladd_inner]
     simp only [aGuardTy, aIsI64VecLen, hlk, hla, decide_true, ite_true, aGuard, in61_of i (by omega),
       in61_of j (by omega), in61_of hi (by omega), in61_of acc (by omega), aFxGt,
       fix_of j (by omega), fix_of hi (by omega), Bool.and_self, aTruth_aBool,
@@ -412,7 +412,7 @@ theorem muladd_inner_eq (ks as : List Int) (hlk : ks.length = 13) (hla : as.leng
 theorem extracted_muladd_coeff (ks as : List Int) (hlk : ks.length = 13) (hla : as.length = 13)
     (hk : ∀ x ∈ ks, 0 ≤ x ∧ x < R) (ha : ∀ x ∈ as, 0 ≤ x ∧ x < R) (i base : Int)
     (hi : 0 ≤ i ∧ i ≤ 24) (hb : 0 ≤ base ∧ base < R) :
-    exp_crypto_scalar25519_muladd_inner 14 (AVal.i64vec ks) (AVal.i64vec as) (AVal.int i)
+    crypto_scalar25519_muladd_inner 14 (AVal.i64vec ks) (AVal.i64vec as) (AVal.int i)
         (AVal.int (max 0 (i - 12))) (AVal.int (min i 12)) (AVal.int base) =
       AVal.int (base + diag ks as i (max 0 (i - 12)) (min i 12 - max 0 (i - 12) + 1).toNat) ∧
     0 ≤ base + diag ks as i (max 0 (i - 12)) (min i 12 - max 0 (i - 12) + 1).toNat ∧

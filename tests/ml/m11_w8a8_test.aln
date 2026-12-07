@@ -9,17 +9,17 @@
 ;;;
 ;;; Prints M11_W8A8_ALL_TESTS_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sj)
-(import exp.ml.num :as num)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.w8a8_serve :as w8)
-(import exp.ml.cuda_paged_attn :as pa)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sj)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.w8a8_serve :as w8)
+(import ml.cuda_paged_attn :as pa)
 
 ;; Unwraps (ok . v) or raises a labelled error.
 (def must (name res)

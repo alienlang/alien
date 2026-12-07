@@ -15,8 +15,8 @@
 ;;; MIR gate (alien-ir-verify --strict-unpriv over all 45 AArch64 and 45 x86-64 leaf MIRs plus exact `.globl` export
 ;;; parity, with 7 tampered-artifact rejections) and C-twin symbol parity.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Prints one check outcome and returns its status symbol (pass or fail).
 (def- report ((ok bool) (name str) (detail str)) -> sym !io

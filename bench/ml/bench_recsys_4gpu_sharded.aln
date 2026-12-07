@@ -15,10 +15,10 @@
 ;;;   4. Ultra-4GPU 32+ GB DLRM:
 ;;;      T=100 x 1,376,256, D=64, B_global=2048 (~35.23 GB / 32.81 GiB tables + 0.55 GB state)
 
-(import exp.str :as s)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
+(import str :as s)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.recsys_sharded_4gpu :as rs4)
 
 (def must ((r (pair sym any)) (ctx str)) -> any !io
   (if (eq (car r) 'ok)

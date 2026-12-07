@@ -1,0 +1,55 @@
+;;; tests/yaml_mem_test.aln -- Bounds yaml peak live heap on 16 MB block scalars
+;;;
+;;; Parses literal and folded block scalars at the default 16 MiB cap whose bodies are 16.7M empty lines,
+;;; 4.19M one-character lines, or 4.19M more-indented spaces-only lines, printing YAML_MEM_OK when every
+;;; result is exact. tests/run_pkg_test.aln runs it with --gc-stats and requires PEAK_LIVE <= 128 MiB:
+;;; the block scalar scanner used to materialize one line record and list cell per input line, so these
+;;; inputs peaked at 0.7-2.1 GB of RSS (128x the input) before lines were streamed straight into the
+;;; output buffer. Run with `--strict-types --caps none`.
+
+(import yaml :as y)
+(import result :as res)
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Parses doc under default limits and returns the byte length of its "k" string, or -1 on any failure.
+(def- k-len ((doc str)) -> i64
+  (match (y/yaml-parse doc)
+    ((res/Err _) -1)
+    ((res/Ok v)
+     (match (y/yaml-get-str v "k")
+       ((res/Some s) (len s))
+       ((res/None) -1)))))
+
+;; Returns the folded value of n one-character lines when it equals "a a ... a\n", else -1.
+(def- folded-ok-len ((doc str) (n i64)) -> i64
+  (match (y/yaml-parse doc)
+    ((res/Err _) -1)
+    ((res/Ok v)
+     (match (y/yaml-get-str v "k")
+       ((res/Some s)
+        (if (and (fx= (len s) (fx* 2 n)) (equal (sub s 0 4) "a a ") (fx= (byte s (fx- (len s) 1)) 10)) (len s) -1))
+       ((res/None) -1)))))
+
+;; Runs every 16 MB block scalar case and returns YAML_MEM_OK or the first failing case.
+(def main () -> str
+  (cond
+    ;; Keep chomping preserves all 16,777,000 empty lines after the content line "a".
+    ((not (fx= (k-len (cat "k: |+\n  a\n" (rep "\n" 16777000))) 16777002)) "FAIL: 16.7M empty lines keep")
+    ;; Clip chomping folds the same run to a single trailing newline.
+    ((not (fx= (k-len (cat "k: |\n  a\n" (rep "\n" 16777000))) 2)) "FAIL: 16.7M empty lines clip")
+    ;; Interior empty lines between two content lines are all preserved (literal and folded).
+    ((not (fx= (k-len (cat "k: |\n  a\n" (rep "\n" 16777000) "  b\n")) 16777004)) "FAIL: 16.7M interior empty lines literal")
+    ((not (fx= (k-len (cat "k: >\n  a\n" (rep "\n" 16777000) "  b\n")) 16777003)) "FAIL: 16.7M interior empty lines folded")
+    ;; 4.19M one-character lines in literal and folded style.
+    ((not (fx= (k-len (cat "k: |\n" (rep "  a\n" 4194000))) 8388000)) "FAIL: 4.19M literal lines")
+    ((not (fx= (folded-ok-len (cat "k: >\n" (rep "  a\n" 4194000)) 4194000) 8388000)) "FAIL: 4.19M folded lines")
+    ;; More-indented spaces-only lines keep their extra space.
+    ((not (fx= (k-len (cat "k: |\n  a\n" (rep "   \n" 4194000) "  b\n")) 8388004)) "FAIL: 4.19M spaces-only lines")
+    (t "YAML_MEM_OK")))

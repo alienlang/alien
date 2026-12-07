@@ -1,0 +1,419 @@
+;;; Pure conformance and boundary regressions for uri.
+(import uri :as u)
+(import result :as r)
+
+;; Match successful output exactly without using a raising unwrap in assertions.
+(def- text? ((got (r/Result str str)) (expected str)) -> bool
+  (match got ((r/Ok text) (equal text expected)) ((r/Err _) nil)))
+
+;; Negative fixtures must use the public error namespace, not a runtime exception.
+(def- (err? a) ((got (r/Result a str))) -> bool
+  (match got ((r/Err msg) (string-eq-at msg 0 "uri: ")) ((r/Ok _) nil)))
+
+;; Record failed assertion labels without granting I/O to the tests.
+(def- check ((label str) (ok bool) (failures (list str))) -> (list str)
+  (if ok failures (cons label failures)))
+
+;; Parse a fixture first so every expansion uses the public compiled-template boundary.
+(def- (expand k v) ((source str) (bindings (map k v))) -> (r/Result str str)
+  (match (u/uri-template-parse source)
+    ((r/Ok program) (u/uri-template-expand program bindings))
+    ((r/Err e) (r/Err e))))
+
+;; Published rfc3986-vectors conformance fixtures.
+(def- rfc3986-vectors () -> (vec (tuple str str))
+  #(
+    #("g:h" "g:h")
+    #("g" "http://a/b/c/g")
+    #("./g" "http://a/b/c/g")
+    #("g/" "http://a/b/c/g/")
+    #("/g" "http://a/g")
+    #("//g" "http://g")
+    #("?y" "http://a/b/c/d;p?y")
+    #("g?y" "http://a/b/c/g?y")
+    #("#s" "http://a/b/c/d;p?q#s")
+    #("g#s" "http://a/b/c/g#s")
+    #("g?y#s" "http://a/b/c/g?y#s")
+    #(";x" "http://a/b/c/;x")
+    #("g;x" "http://a/b/c/g;x")
+    #("g;x?y#s" "http://a/b/c/g;x?y#s")
+    #("" "http://a/b/c/d;p?q")
+    #("." "http://a/b/c/")
+    #("./" "http://a/b/c/")
+    #(".." "http://a/b/")
+    #("../" "http://a/b/")
+    #("../g" "http://a/b/g")
+    #("../.." "http://a/")
+    #("../../" "http://a/")
+    #("../../g" "http://a/g")
+    #("../../../g" "http://a/g")
+    #("../../../../g" "http://a/g")
+    #("/./g" "http://a/g")
+    #("/../g" "http://a/g")
+    #("g." "http://a/b/c/g.")
+    #(".g" "http://a/b/c/.g")
+    #("g.." "http://a/b/c/g..")
+    #("..g" "http://a/b/c/..g")
+    #("./../g" "http://a/b/g")
+    #("./g/." "http://a/b/c/g/")
+    #("g/./h" "http://a/b/c/g/h")
+    #("g/../h" "http://a/b/c/h")
+    #("g;x=1/./y" "http://a/b/c/g;x=1/y")
+    #("g;x=1/../y" "http://a/b/c/y")
+    #("g?y/./x" "http://a/b/c/g?y/./x")
+    #("g?y/../x" "http://a/b/c/g?y/../x")
+    #("g#s/./x" "http://a/b/c/g#s/./x")
+    #("g#s/../x" "http://a/b/c/g#s/../x")
+    #("http:g" "http:g")))
+
+;; Published rfc3492-vectors conformance fixtures.
+(def- rfc3492-vectors () -> (vec (tuple str str))
+  #(
+    #("ليهمابتكلموشعربي؟" "egbpdaj6bu4bxfgehfvwxn")
+    #("他们为什么不说中文" "ihqwcrb4cv8a8dqg056pqjye")
+    #("他們爲什麽不說中文" "ihqwctvzc91f659drss3x8bo0yb")
+    #("Pročprostěnemluvíčesky" "Proprostnemluvesky-uyb24dma41a")
+    #("למההםפשוטלאמדבריםעברית" "4dbcagdahymbxekheh6e0a7fei0b")
+    #("यहलोगहिन्दीक्योंनहींबोलसकतेहैं" "i1baa7eci9glrd9b2ae1bj0hfcgg6iyaf8o0a1dig0cd")
+    #("なぜみんな日本語を話してくれないのか" "n8jok5ay5dzabd5bym9f0cm5685rrjetr6pdxa")
+    #("세계의모든사람들이한국어를이해한다면얼마나좋을까" "989aomsvi5e83db1d2a355cv1e0vak1dwrv93d5xbh15a0dt30a5jpsd879ccm6fea98c")
+    #("почемужеонинеговорятпорусски" "b1abfaaepdrnnbgefbaDotcwatmq2g4l")
+    #("PorquénopuedensimplementehablarenEspañol" "PorqunopuedensimplementehablarenEspaol-fmd56a")
+    #("TạisaohọkhôngthểchỉnóitiếngViệt" "TisaohkhngthchnitingVit-kjcr8268qyxafd2f1b9g")
+    #("3年B組金八先生" "3B-ww4c5e180e575a65lsy2b")
+    #("安室奈美恵-with-SUPER-MONKEYS" "-with-SUPER-MONKEYS-pc58ag80a8qai00g7n9n")
+    #("Hello-Another-Way-それぞれの場所" "Hello-Another-Way--fc4qua05auwb3674vfr0b")
+    #("ひとつ屋根の下2" "2-u9tlzr9756bt3uc0v")
+    #("MajiでKoiする5秒前" "MajiKoi5-783gue6qz075azm5e")
+    #("パフィーdeルンバ" "de-jg4avhby1noc0d")
+    #("そのスピードで" "d9juau41awczczp")
+    #("-> $1.00 <-" "-> $1.00 <--")))
+
+;; Published rfc6570-vectors conformance fixtures.
+(def- rfc6570-vectors () -> (vec (tuple str str))
+  #(
+    #("{count}" "one,two,three")
+    #("{count*}" "one,two,three")
+    #("{/count}" "/one,two,three")
+    #("{/count*}" "/one/two/three")
+    #("{;count}" ";count=one,two,three")
+    #("{;count*}" ";count=one;count=two;count=three")
+    #("{?count}" "?count=one,two,three")
+    #("{?count*}" "?count=one&count=two&count=three")
+    #("{&count*}" "&count=one&count=two&count=three")
+    #("{var}" "value")
+    #("{hello}" "Hello%20World%21")
+    #("{half}" "50%25")
+    #("O{empty}X" "OX")
+    #("O{undef}X" "OX")
+    #("{x,y}" "1024,768")
+    #("{x,hello,y}" "1024,Hello%20World%21,768")
+    #("?{x,empty}" "?1024,")
+    #("?{x,undef}" "?1024")
+    #("?{undef,y}" "?768")
+    #("{var:3}" "val")
+    #("{var:30}" "value")
+    #("{list}" "red,green,blue")
+    #("{list*}" "red,green,blue")
+    #("{keys}" "comma,%2C,dot,.,semi,%3B")
+    #("{keys*}" "comma=%2C,dot=.,semi=%3B")
+    #("{+var}" "value")
+    #("{+hello}" "Hello%20World!")
+    #("{+half}" "50%25")
+    #("{base}index" "http%3A%2F%2Fexample.com%2Fhome%2Findex")
+    #("{+base}index" "http://example.com/home/index")
+    #("O{+empty}X" "OX")
+    #("O{+undef}X" "OX")
+    #("{+path}/here" "/foo/bar/here")
+    #("here?ref={+path}" "here?ref=/foo/bar")
+    #("up{+path}{var}/here" "up/foo/barvalue/here")
+    #("{+x,hello,y}" "1024,Hello%20World!,768")
+    #("{+path,x}/here" "/foo/bar,1024/here")
+    #("{+path:6}/here" "/foo/b/here")
+    #("{+list}" "red,green,blue")
+    #("{+list*}" "red,green,blue")
+    #("{+keys}" "comma,,,dot,.,semi,;")
+    #("{+keys*}" "comma=,,dot=.,semi=;")
+    #("{#var}" "#value")
+    #("{#hello}" "#Hello%20World!")
+    #("{#half}" "#50%25")
+    #("foo{#empty}" "foo#")
+    #("foo{#undef}" "foo")
+    #("{#x,hello,y}" "#1024,Hello%20World!,768")
+    #("{#path,x}/here" "#/foo/bar,1024/here")
+    #("{#path:6}/here" "#/foo/b/here")
+    #("{#list}" "#red,green,blue")
+    #("{#list*}" "#red,green,blue")
+    #("{#keys}" "#comma,,,dot,.,semi,;")
+    #("{#keys*}" "#comma=,,dot=.,semi=;")
+    #("{.who}" ".fred")
+    #("{.who,who}" ".fred.fred")
+    #("{.half,who}" ".50%25.fred")
+    #("www{.dom*}" "www.example.com")
+    #("X{.var}" "X.value")
+    #("X{.empty}" "X.")
+    #("X{.undef}" "X")
+    #("X{.var:3}" "X.val")
+    #("X{.list}" "X.red,green,blue")
+    #("X{.list*}" "X.red.green.blue")
+    #("X{.keys}" "X.comma,%2C,dot,.,semi,%3B")
+    #("X{.keys*}" "X.comma=%2C.dot=..semi=%3B")
+    #("X{.empty_keys}" "X")
+    #("X{.empty_keys*}" "X")
+    #("{/who}" "/fred")
+    #("{/who,who}" "/fred/fred")
+    #("{/half,who}" "/50%25/fred")
+    #("{/who,dub}" "/fred/me%2Ftoo")
+    #("{/var}" "/value")
+    #("{/var,empty}" "/value/")
+    #("{/var,undef}" "/value")
+    #("{/var,x}/here" "/value/1024/here")
+    #("{/var:1,var}" "/v/value")
+    #("{/list}" "/red,green,blue")
+    #("{/list*}" "/red/green/blue")
+    #("{/list*,path:4}" "/red/green/blue/%2Ffoo")
+    #("{/keys}" "/comma,%2C,dot,.,semi,%3B")
+    #("{/keys*}" "/comma=%2C/dot=./semi=%3B")
+    #("{;who}" ";who=fred")
+    #("{;half}" ";half=50%25")
+    #("{;empty}" ";empty")
+    #("{;v,empty,who}" ";v=6;empty;who=fred")
+    #("{;v,bar,who}" ";v=6;who=fred")
+    #("{;x,y}" ";x=1024;y=768")
+    #("{;x,y,empty}" ";x=1024;y=768;empty")
+    #("{;x,y,undef}" ";x=1024;y=768")
+    #("{;hello:5}" ";hello=Hello")
+    #("{;list}" ";list=red,green,blue")
+    #("{;list*}" ";list=red;list=green;list=blue")
+    #("{;keys}" ";keys=comma,%2C,dot,.,semi,%3B")
+    #("{;keys*}" ";comma=%2C;dot=.;semi=%3B")
+    #("{?who}" "?who=fred")
+    #("{?half}" "?half=50%25")
+    #("{?x,y}" "?x=1024&y=768")
+    #("{?x,y,empty}" "?x=1024&y=768&empty=")
+    #("{?x,y,undef}" "?x=1024&y=768")
+    #("{?var:3}" "?var=val")
+    #("{?list}" "?list=red,green,blue")
+    #("{?list*}" "?list=red&list=green&list=blue")
+    #("{?keys}" "?keys=comma,%2C,dot,.,semi,%3B")
+    #("{?keys*}" "?comma=%2C&dot=.&semi=%3B")
+    #("{&who}" "&who=fred")
+    #("{&half}" "&half=50%25")
+    #("?fixed=yes{&x}" "?fixed=yes&x=1024")
+    #("{&x,y,empty}" "&x=1024&y=768&empty=")
+    #("{&x,y,undef}" "&x=1024&y=768")
+    #("{&var:3}" "&var=val")
+    #("{&list}" "&list=red,green,blue")
+    #("{&list*}" "&list=red&list=green&list=blue")
+    #("{&keys}" "&keys=comma,%2C,dot,.,semi,%3B")
+    #("{&keys*}" "&comma=%2C&dot=.&semi=%3B")))
+
+;; Verify all 42 published strict resolutions against the single RFC base.
+(def- resolve-tests ((xs (vec (tuple str str))) (i i64) (f (list str))) -> (list str)
+  (if (fx= i (len xs)) f
+    (let* ((v (at xs i)) (ref (at v 0)))
+      (resolve-tests xs (fx+ i 1)
+        (check (cat "RFC 3986: " ref) (text? (u/uri-resolve "http://a/b/c/d;p?q" ref) (at v 1)) f)))))
+
+;; Optional case annotations only affect the non-basic suffix; the original basic case must survive.
+(def- canonical-puny ((s str) (i i64) (sep i64) (rev (list str))) -> str
+  (if (fx= i (len s)) (bytes-concat (reverse rev))
+    (let ((b (byte s i)))
+      (canonical-puny s (fx+ i 1) sep (cons (bytes-byte (if (and (fx> i sep) (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)) rev)))))
+
+;; Locate the final Bootstring delimiter, including basic strings containing hyphens.
+(def- last-hyphen ((s str) (i i64)) -> i64
+  (if (or (fx< i 0) (fx= (byte s i) 45)) i (last-hyphen s (fx- i 1))))
+
+;; Run every published A through S example in both directions.
+(def- puny-tests ((xs (vec (tuple str str))) (i i64) (f (list str))) -> (list str)
+  (if (fx= i (len xs)) f
+    (let* ((p (at xs i)) (u (at p 0)) (pcode (at p 1)))
+      (puny-tests xs (fx+ i 1)
+        (check (cat "RFC 3492: " pcode)
+          (and (text? (u/punycode-encode u) (canonical-puny pcode 0 (last-hyphen pcode (fx- (len pcode) 1)) nil))
+            (text? (u/punycode-decode pcode) u)) f)))))
+
+;; Exercise all published §3.2 operators with their shared fixture bindings.
+(def- (template-tests k v) ((xs (vec (tuple str str))) (env (map k v)) (i i64) (f (list str))) -> (list str)
+  (if (fx= i (len xs)) f
+    (let* ((p (at xs i)) (source (at p 0)))
+      (template-tests xs env (fx+ i 1) (check (cat "RFC 6570: " source) (text? (expand source env) (at p 1)) f)))))
+
+;; Check all parsed components and keep empty fields distinct from absent fields.
+(def- components? () -> bool
+  (match (u/uri-parse "HTTP://Name:p@[2001:DB8::1]:00080/a%20b?#")
+    ((r/Err _) nil)
+    ((r/Ok x)
+     (and (equal (u/uri-scheme x) "HTTP") (equal (u/uri-userinfo x) "Name:p")
+       (equal (u/uri-host x) "[2001:DB8::1]") (equal (u/uri-port x) 80)
+       (equal (u/uri-path x) "/a%20b") (equal (u/uri-query x) "") (equal (u/uri-fragment x) "")))))
+
+;; Exercise malformed authority syntax without making network requests.
+(def- reject-refs ((xs (list str)) (f (list str))) -> (list str)
+  (if (null xs) f (reject-refs (cdr xs) (check (cat "malformed reference: " (car xs)) (err? (u/uri-parse (car xs))) f))))
+
+;; Build large fixture strings without repeated concatenation of a growing prefix.
+(def- repeat ((piece str) (n i64) (out str)) -> str
+  (cond ((fx= n 0) out) ((fx= n 1) (cat out piece))
+        (t (repeat (cat piece piece) (fxshr n 1) (if (fx= (fxand n 1) 1) (cat out piece) out)))))
+
+;; Build a composite with no emitted bytes; repeated visits must still have a bounded cost.
+(def- undefined-items ((n i64) (out (list (? str)))) -> (list (? str))
+  (if (fx= n 0) out (undefined-items (fx- n 1) (cons nil out))))
+
+;; Boundary checks include an exact limit and overflow across several individually valid values.
+(def- cap-tests ((f (list str))) -> (list str)
+  (let* ((max-text (repeat "a" 65536 "")) (big (cat max-text "x")) (pct-triples (repeat "/" 21846 "")))
+    (->> f
+      (check "exact component ceiling" (text? (u/uri-encode-component max-text) max-text))
+      (check "URI input ceiling" (err? (u/uri-parse big)))
+      (check "decode input ceiling" (err? (u/uri-decode-component big)))
+      (check "component exact expansion ceiling" (err? (u/uri-encode-component pct-triples)))
+      (check "query ceiling after encoding" (err? (u/uri-query-encode (list (cons "a" pct-triples)) 'form)))
+      (check "template input ceiling" (err? (u/uri-template-parse big)))
+      (check "template aggregate expansion ceiling" (err? (expand "{x,x}" (map "x" max-text))))
+      (check "undefined members still consume a shared work budget"
+        (err? (expand "{x,x}" (map "x" (undefined-items 32768 nil)))))
+      (check "literal expansion ceiling" (err? (expand (repeat "é" 11000 "") (map)))))))
+
+;; Cover parser differentials, normalization, and exact round-trips for supported byte codecs.
+(def- uri-tests ((f (list str))) -> (list str)
+  (->> f
+    (check "all components" (components?))
+    (check "empty authority" (r/ok-p (u/uri-parse "file:///notes")))
+    (check "IPvFuture" (r/ok-p (u/uri-parse "x://[vF.a:b!]/")))
+    (check "IPv4 and port zero" (r/ok-p (u/uri-parse "https://192.0.2.1:0/")))
+    (check "IPv6 dotted tail" (r/ok-p (u/uri-parse "https://[::ffff:192.0.2.1]/")))
+    (check "normalization" (text? (u/uri-normalize "HTTPS://Name@EX%41MPLE.TEST:443/a/%2E%2e/%7e?q=%2f#%41")
+                                   "https://Name@example.test/~?q=%2F#A"))
+    (check "authority root" (text? (u/uri-normalize "FTP://files.test:21") "ftp://files.test/"))
+    (check "non-default port" (text? (u/uri-normalize "WS://a.test:0081") "ws://a.test:81/"))
+    (check "empty suffixes" (text? (u/uri-resolve "https://a.test/x?old#f" "?#") "https://a.test/x?#"))
+    (check "slash preservation" (text? (u/uri-resolve "https://a.test/z/" "a//b") "https://a.test/z/a//b"))
+    (check "parsed base keeps the original authority spelling"
+      (match (u/uri-parse "HTTP://u@a.test:00080/old")
+        ((r/Ok base) (text? (u/uri-resolve base "new?#") "HTTP://u@a.test:00080/new?#"))
+        ((r/Err _) nil)))
+    (check "forged base cannot introduce an ambiguous authority"
+      (and (err? (u/uri-resolve #(__struct_uri/uri "http" nil "a%2Fb.test" nil "/" nil nil "") "new"))
+        (err? (u/uri-resolve #(__struct_uri/uri "http" nil "a.test" 4611686018427387904 "/" nil nil "7") "new"))))
+    (check "no manufactured authority" (text? (u/uri-normalize "x:/a/..//b") "x:/.//b"))
+    (check "no manufactured scheme" (text? (u/uri-normalize "./a:b") "./a:b"))
+    (check "relative base rejected" (err? (u/uri-resolve "a/b" "c")))
+    (check "component quote" (text? (u/uri-encode-component "é +/~") "%C3%A9%20%2B%2F~"))
+    (check "component unquote" (text? (u/uri-decode-component "%C3%a9+%252F") "é+%2F"))
+    (check "encoded NUL" (err? (u/uri-decode-component "%00")))
+    (check "raw NUL" (err? (u/uri-encode-component (bytes-byte 0))))
+    (check "ordered repeated keys and bare values"
+      (equal (u/uri-query-parse "a=1&a=2&b&c=&x+y=a%26b" 'rfc3986)
+             (r/Ok (list (cons "a" "1") (cons "a" "2") (cons "b" nil) (cons "c" "") (cons "x+y" "a&b")))))
+    (check "form decode" (equal (u/uri-query-parse "x+y=%2B&x+y&" 'form) (r/Ok '(("x y" . "+") ("x y" . "")))))
+    (check "form encode" (text? (u/uri-query-encode '(("a b" . "*~") ("a b" . "+")) 'form) "a+b=*%7E&a+b=%2B"))
+    (check "strict encode" (text? (u/uri-query-encode '(("a" . "b c") ("a" . "+") ("bare")) 'rfc3986) "a=b%20c&a=%2B&bare"))
+    (reject-refs '("http://a.test\\@b.test/" "http://u@a@b.test/" "http://a.test%2Fb.test/" "http://a.test%40b.test/"
+                   "http://a.test%5Cb.test/" "http://a.test%00/" "http://a.test%0D/" "http://a.test%7F/"
+                   "http://a.test[bad]/" "http://[2001:db8:::1]/" "http://[1:2:3:4:5:6:7:8::]/" "http://[vX.a]/"
+                   "http://[::1]suffix/" "http://a.test:/" "http://a.test:+1/" "http://a.test:65536/"
+                   "http://a.test:4611686018427387904/" "http://192.000.2.1/" "http://0xc0000201/"
+                   "http://192.1/" "http://a.test/a b" "http://a.test/a\r\nb" "http://a.test/a\tb" "http://a.test/a%xx"
+                   "http://a.test/?a#b#c" "1:not-a-scheme"))))
+
+;; These values must reach an Err rather than a generated runtime narrowing guard.
+(def- dynamic-tests ((f (list str))) -> (list str)
+  (->> f
+    (check "dynamic plus/minus BigInt"
+      (and (err? (u/uri-parse 4611686018427387904)) (err? (u/uri-normalize -4611686018427387904))
+        (err? (u/uri-resolve "https://a.test/" 10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000))
+        (err? (u/punycode-encode -10000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000000))))
+    (check "dynamic non-integers" (and (err? (u/idna-to-unicode 1.5)) (err? (u/uri-template-parse 'a))))
+    (check "improper query list" (err? (u/uri-query-encode '(("a" . "x") . 2) 'rfc3986)))
+    (check "invalid query pair" (err? (u/uri-query-encode '(("a" . 2)) 'form)))
+    (check "invalid query mode" (err? (u/uri-query-parse "a" 4611686018427387904)))
+    (check "bad template object" (err? (u/uri-template-expand #(0 1) (map))))
+    (check "forged template fields are checked before use"
+      (and (err? (u/uri-template-expand #(__struct_uri/uritemplate 4611686018427387904) (map)))
+        (err? (u/uri-template-expand
+          #(__struct_uri/uritemplate (#(__struct_uri/templatetoken nil simple (("x" . 4611686018427387904)))))
+          (map "x" "z")))))
+    (check "bad template bindings" (err? (u/uri-template-expand (r/ok-val (u/uri-template-parse "{x}")) 1.25)))
+    (check "improper template list" (err? (expand "{/x*}" (map "x" '("z" . 1)))))
+    (check "nonstring template map value" (err? (expand "{?x*}" (map "x" (map "a" 1.25)))))
+    (check "composite prefix rejected" (err? (expand "{x:1}" (map "x" '("a")))))
+    (check "unknown and malformed modifiers" (and (err? (u/uri-template-parse "{+x*10000}"))
+      (err? (u/uri-template-parse "{x:0}")) (err? (u/uri-template-parse "{x.,z}")) (err? (u/uri-template-parse "{x,}"))))
+    (check "unicode prefix" (text? (expand "{x:2}" (map "x" "雪😀z")) "%E9%9B%AA%F0%9F%98%80"))
+    (check "raw NUL beyond a prefix still fails" (err? (expand "{x:1}" (map "x" (cat "a" (bytes-byte 0))))))
+    (check "reserved expansion rejects escaped NUL" (err? (expand "{+x}" (map "x" "%00"))))
+    (check "encoded unicode prefix" (text? (expand "{+x:1}" (map "x" "%E9%9B%AAz")) "%E9%9B%AA"))
+    (check "literal unicode and escaped varname" (text? (expand "/雪{?p%20q}" (map "p%20q" "?")) "/%E9%9B%AA?p%20q=%3F"))
+    (check "empty exploded maps" (and (text? (expand "{x*}" (map "x" (map "a" ""))) "a=")
+      (text? (expand "{?x*}" (map "x" (map "a" ""))) "?a=")))
+    (check "ACE examples" (and (text? (u/idna-to-ascii "bücher.Example.") "xn--bcher-kva.example.")
+      (text? (u/idna-to-unicode "XN--BCHER-KVA.example.") "bücher.example.")))
+    (check "ACE invalid and noncanonical" (and (err? (u/idna-to-unicode "xn--abc-")) (err? (u/idna-to-ascii "a..b"))
+      (err? (u/punycode-decode "zz9999999999999999999999999"))
+      (err? (u/punycode-encode (bytes-byte 255))) (err? (u/idna-to-ascii (repeat "x" 64 "")))))))
+
+;; Encode credentials as a component, then verify neither parsing nor resolution mistakes an escape for a delimiter.
+(def- escaped-userinfo? () -> bool
+  (let ((raw "alice@corp.test:hello world%"))
+    (match (u/uri-encode-component raw)
+      ((r/Err _) nil)
+      ((r/Ok quoted)
+       (let ((text (cat "http://" quoted "@good.test/")))
+         (match (u/uri-parse text)
+           ((r/Err _) nil)
+           ((r/Ok base)
+            (and (equal (u/uri-host base) "good.test") (equal (u/uri-userinfo base) quoted)
+              (text? (u/uri-decode-component quoted) raw)
+              (text? (u/uri-normalize text) text)
+              (text? (u/uri-resolve base "next") (cat text "next"))))))))))
+
+;; Use a common prefix so sorting and looking up undefined keys still costs work without emitting any bytes.
+(def- undefined-map ((prefix str) (left i64) (out (map str (? str)))) -> (map str (? str))
+  (if (fx= left 0) out (undefined-map prefix (fx- left 1) (put out (cat prefix (str left)) nil))))
+
+;; Exercise review fixes in both acceptance and rejection paths, not just the happy path of the RFC tables.
+(def- review-tests ((f (list str))) -> (list str)
+  (let* ((map-env (map "x" (map "a" "")))
+         (undefined-env (map "x" (undefined-map (repeat "a" 4096 "") 16 (map)))))
+    (->> f
+      (check "rootless dot segments are not removable without a base"
+        (and (text? (u/uri-normalize "a/../b") "a/../b") (text? (u/uri-normalize "../a/b") "../a/b")
+          (text? (u/uri-normalize "../a:b") "../a:b") (text? (u/uri-normalize "a/..//b") "a/..//b")
+          (text? (u/uri-normalize "a/%2e%2E//b") "a/..//b") (text? (u/uri-normalize "/a/../b") "/b")))
+      (check "only reserved prefixes count escapes as one character"
+        (and (text? (expand "{x:1}" (map "x" "%20abc")) "%25")
+          (text? (expand "{x:2}" (map "x" "%20abc")) "%252")
+          (text? (expand "{?x:2}" (map "x" "%20abc")) "?x=%252")
+          (text? (expand "{x:1}" (map "x" "%E9%9B%AAz")) "%25")
+          (text? (expand "{#x:1}" (map "x" "%E9%9B%AAz")) "#%E9%9B%AA")))
+      (check "exploded empty map values retain equals except in path parameters"
+        (and (text? (expand "{x*}" map-env) "a=") (text? (expand "{+x*}" map-env) "a=")
+          (text? (expand "{#x*}" map-env) "#a=") (text? (expand "{.x*}" map-env) ".a=")
+          (text? (expand "{/x*}" map-env) "/a=") (text? (expand "{;x*}" map-env) ";a")
+          (text? (expand "{?x*}" map-env) "?a=") (text? (expand "{&x*}" map-env) "&a=")
+          (text? (expand "{x*}" (map "x" (map "" ""))) "=")))
+      (check "escaped credentials stay in userinfo" (escaped-userinfo?))
+      (check "escaped userinfo controls still fail"
+        (and (err? (u/uri-parse "http://u%00@good.test/")) (err? (u/uri-parse "http://u%0D@good.test/"))
+          (err? (u/uri-parse "http://u%7F@good.test/"))))
+      (check "ACE prefix is reserved on non-ASCII labels"
+        (and (err? (u/idna-to-ascii "xn--é.test")) (err? (u/idna-to-ascii "XN--é.test"))
+          (err? (u/idna-to-ascii "xn--xn---epa.test")) (err? (u/idna-to-unicode "xn--xn---epa.test"))))
+      (check "undefined map keys still consume byte-weighted work"
+        (and (text? (expand "{x*}" undefined-env) "") (text? (expand "X{x*}" undefined-env) "X")
+          (err? (expand (repeat "{x*}" 64 "") undefined-env)))))))
+
+;; Use one marker only when every pure conformance and boundary check passed.
+(def main () -> str
+  (let ((failures (->> nil
+                    (resolve-tests (rfc3986-vectors) 0)
+                    (puny-tests (rfc3492-vectors) 0)
+                    (template-tests (rfc6570-vectors) (map "count" '("one" "two" "three") "dom" '("example" "com") "dub" "me/too"
+       "hello" "Hello World!" "half" "50%" "var" "value" "who" "fred" "base" "http://example.com/home/"
+       "path" "/foo/bar" "list" '("red" "green" "blue") "keys" (map "semi" ";" "dot" "." "comma" ",")
+       "v" "6" "x" "1024" "y" "768" "empty" "" "empty_keys" (map) "undef" nil) 0)
+                    uri-tests dynamic-tests cap-tests review-tests)))
+    (if (null failures) "ALL_TESTS_PASSED" (cat "URI FAIL: " (format-sexp (reverse failures))))))

@@ -8,21 +8,21 @@
 ;;;   P5: 2-rank live TCP AllToAll, AllToAllv, and Table-Wise Sharded EmbeddingBagCollection vs unsharded reference
 ;;;   P6: Zero-copy ALNDATA1 binary shard round-trip + SHA-256 verified standalone inference bundle & tamper rejection
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as optim)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.recsys :as rec)
-(import exp.ml.data :as mdata)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.dist :as dist)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.ckpt :as ckpt)
+(import ml.recsys :as rec)
+(import ml.data :as mdata)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.fuse_rt :as frt)
+(import ml.dist :as dist)
 
 ;; ---------------------------------------------------------------------------
 ;; Test assertion helpers

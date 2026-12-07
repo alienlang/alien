@@ -1,17 +1,17 @@
-;;; tests/db/pitr_test.aln -- Comprehensive torture test for lib/exp/db/pitr.aln
+;;; tests/db/pitr_test.aln -- Comprehensive torture test for lib/db/pitr.aln
 ;;; Uses in-storage-scratch (mktemp -d + rm -rf --), zero hardcoded /tmp paths.
 ;;; Covers: online hot backup, 6-segment WAL archiving, exact PITR by LSN & timestamp,
 ;;; restore-to-dir, bit-flip CRC rejection, missing-segment gap rejection, truncated WAL tail,
 ;;; and unified tombstone vacuum across HnswIndex, FtsIndex, and DiskDb WAL epochs.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as stor)
-(import exp.db.vector :as vec)
-(import exp.db.fts :as fts)
-(import exp.db.pitr :as pitr)
-(import exp.db.pitr_multi :as pitrm)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import db.vector :as vec)
+(import db.fts :as fts)
+(import db.pitr :as pitr)
+(import db.pitr_multi :as pitrm)
 
 ;; Print PASS/FAIL line for one check and return ok-p.
 (def- chk ((name str) (ok-p bool)) -> bool !io

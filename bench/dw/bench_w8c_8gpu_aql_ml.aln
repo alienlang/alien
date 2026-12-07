@@ -7,11 +7,11 @@
 ;;;   3. 8x A100 Multi-GPU 1B-Row In-VRAM & 10-Billion-Row (10 waves x 1B) Out-of-VRAM Streaming!
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.gpu_exec :as ge)
-(import exp.dw.gpu_multi :as gm)
-(import exp.dw.gpu_ml_bridge :as gml)
-(import exp.dw.gpu_plan :as gp)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
+(import dw.gpu_multi :as gm)
+(import dw.gpu_ml_bridge :as gml)
+(import dw.gpu_plan :as gp)
 
 (def- after-dd ((xs (list str))) -> (list str)
   (cond ((null xs) nil) ((equal (car xs) "--") (cdr xs)) (t (after-dd (cdr xs)))))

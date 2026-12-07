@@ -1,0 +1,543 @@
+;;; cas_expr -- the canonical expression representation behind cas.
+;;; An Expr is a tree of exact rational constants, variables, n-ary sums and products, powers and the
+;;; elementary functions sin, cos, tan, exp, ln and abs (sqrt(x) is x^(1/2)). Every compound node is built by
+;;; a canonicalizing constructor: sums and products are flattened, sorted by a total order, like terms and
+;;; like bases are collected, constants are folded exactly, and the identities x^0 = 1, x^1 = x, 0 * x = 0,
+;;; sin(0) = 0, cos(0) = 1, ln(1) = 0, ln(exp(x)) = x and exp(ln(x)) = x are applied. Nodes carry their size
+;;; and depth, and every constructor checks CasLimits, returning an EBad node instead of growing past them;
+;;; EBad propagates through every constructor and public functions turn it into an Err. Pure (--caps none
+;;; --strict-types).
+(module cas_expr
+  (import result :as r)
+  (import rational :as q)
+  (export max-safe-depth Expr ENum EVar EAdd EMul EPow EFun EBad CasLimits caslimits-max-nodes caslimits-max-depth
+          caslimits-max-terms caslimits-max-digits caslimits-max-tokens cas-limits cas-limits-default
+          e-num e-int e-var e-zero e-one e-half e-bad bad-p bad-why num-p expr-size expr-depth
+          mk-add mk-add2 mk-mul mk-mul2 mk-pow mk-fun mk-neg mk-sub mk-div expr-cmp expr-eq str-cmp
+          fun-name-p term-split base-exp free-of subst int-value-p rat-of to-result)
+
+  ;; An expression node; compound nodes carry their node count n and depth d.
+  (data Expr
+    (ENum (val q/Rat))
+    (EVar (name str))
+    (EAdd (terms (list Expr)) (n i64) (d i64))
+    (EMul (factors (list Expr)) (n i64) (d i64))
+    (EPow (base Expr) (ex Expr) (n i64) (d i64))
+    (EFun (fname str) (arg Expr) (n i64) (d i64))
+    (EBad (why str)))
+
+  ;; Bounds checked before allocation: nodes per expression, tree depth, terms of an expansion, digits of a
+  ;; rational constant, and tokens of a parsed string.
+  (struct CasLimits (max-nodes i64) (max-depth i64) (max-terms i64) (max-digits i64) (max-tokens i64) (max-big int))
+
+  ;; 10^n as a literal built at compile time (the default constant bound, so cas-limits-default costs nothing).
+  (defmacro pow10-literal (n)
+    (let ((zs (lambda (self k) (cond ((= k 0) "") ((= (mod k 2) 0) (let ((h (self self (/ k 2)))) (cat h h))) (t (cat "0" (self self (- k 1))))))))
+      (car (parse-lisp (cat "1" (zs zs n))))))
+
+  ;; Limits brought into range.
+  (def cas-limits ((nodes i64) (depth i64) (terms i64) (digits i64) (tokens i64)) -> CasLimits
+    (let ((d (clampi digits 16 1000000)))
+      (make-caslimits (clampi nodes 16 50000000) (clampi depth 8 (max-safe-depth)) (clampi terms 1 10000000)
+                      d (clampi tokens 1 50000000) (q/ipow10 d))))
+
+  ;; The deepest nesting any limits may allow: every recursive pass (parser, printers, calculus, evaluation)
+  ;; uses a few native frames per level, and this keeps the deepest of them well inside the native stack.
+  (def max-safe-depth () -> i64 1000)
+
+  ;; x clamped to [lo, hi].
+  (def- clampi ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
+      (t x)))
+
+  ;; Defaults: 500,000 nodes, depth 1,000, 200,000 expansion terms, 20,000-digit constants, 1M tokens.
+  (def cas-limits-default () -> CasLimits (make-caslimits 500000 1000 200000 20000 1000000 (pow10-literal 20000)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Leaves and inspection
+  ;; ---------------------------------------------------------------------------
+
+  ;; A rational constant.
+  (def e-num ((x q/Rat)) -> Expr (ENum x))
+
+  ;; An integer constant.
+  (def e-int ((n int)) -> Expr (ENum (q/rat-from-int n)))
+
+  ;; A variable.
+  (def e-var ((name str)) -> Expr (EVar name))
+
+  ;; 0.
+  (def e-zero () -> Expr (ENum (q/rat-zero)))
+
+  ;; 1.
+  (def e-one () -> Expr (ENum (q/rat-one)))
+
+  ;; 1/2.
+  (def e-half () -> Expr (match (q/rat-make 1 2) ((r/Ok h) (ENum h)) ((r/Err e) (EBad e))))
+
+  ;; An error node.
+  (def e-bad ((why str)) -> Expr (EBad why))
+
+  ;; True for an error node.
+  (def bad-p ((e Expr)) -> bool (match e ((EBad _w) t) (_ nil)))
+
+  ;; The message of an error node ("" otherwise).
+  (def bad-why ((e Expr)) -> str (match e ((EBad w) w) (_ "")))
+
+  ;; True for a constant.
+  (def num-p ((e Expr)) -> bool (match e ((ENum _v) t) (_ nil)))
+
+  ;; The value of a constant (0 otherwise).
+  (def rat-of ((e Expr)) -> q/Rat (match e ((ENum v) v) (_ (q/rat-zero))))
+
+  ;; True for an integer constant.
+  (def int-value-p ((e Expr)) -> bool (match e ((ENum v) (q/rat-is-int v)) (_ nil)))
+
+  ;; The node count.
+  (def expr-size ((e Expr)) -> i64
+    (match e ((EAdd _t n _d) n) ((EMul _f n _d) n) ((EPow _b _x n _d) n) ((EFun _f _a n _d) n) (_ 1)))
+
+  ;; The tree depth (1 for a leaf).
+  (def expr-depth ((e Expr)) -> i64
+    (match e ((EAdd _t _n d) d) ((EMul _f _n d) d) ((EPow _b _x _n d) d) ((EFun _f _a _n d) d) (_ 1)))
+
+  ;; (Ok e), or (Err why) for an error node.
+  (def to-result ((e Expr)) -> (r/Result Expr str) (match e ((EBad w) (r/Err w)) (_ (r/Ok e))))
+
+  ;; True for the function names the system knows.
+  (def fun-name-p ((s str)) -> bool
+    (or (equal s "sin") (equal s "cos") (equal s "tan") (equal s "exp") (equal s "ln") (equal s "abs")
+        (equal s "sqrt") (equal s "log")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Raw node builders with size and depth checks
+  ;; ---------------------------------------------------------------------------
+
+  ;; (size sum . max depth) of a child list.
+  (def- list-nd ((xs (list Expr)) (n i64) (d i64)) -> (pair i64 i64)
+    (if (null xs) (cons n d)
+      (let ((e (car xs))) (list-nd (cdr xs) (fx+ n (expr-size e)) (if (fx> (expr-depth e) d) (expr-depth e) d)))))
+
+  ;; The first error node of a list, or nil.
+  (def- first-bad ((xs (list Expr))) -> (? Expr)
+    (cond ((null xs) nil) ((bad-p (car xs)) (car xs)) (t (first-bad (cdr xs)))))
+
+  ;; An error node when a size or depth is past the limits, else nil.
+  (def- over ((lim CasLimits) (n i64) (d i64)) -> (? Expr)
+    (cond ((fx> n (caslimits-max-nodes lim)) (EBad "cas: limit: expression has too many nodes"))
+          ((fx> d (caslimits-max-depth lim)) (EBad "cas: limit: expression nested too deeply"))
+          (t nil)))
+
+  ;; A raw sum node.
+  (def- raw-add ((lim CasLimits) (ts (list Expr))) -> Expr
+    (let* ((nd (list-nd ts 1 0)) (o (over lim (car nd) (fx+ (cdr nd) 1))))
+      (if (null o) (EAdd ts (car nd) (fx+ (cdr nd) 1)) o)))
+
+  ;; A raw product node.
+  (def- raw-mul ((lim CasLimits) (fs (list Expr))) -> Expr
+    (let* ((nd (list-nd fs 1 0)) (o (over lim (car nd) (fx+ (cdr nd) 1))))
+      (if (null o) (EMul fs (car nd) (fx+ (cdr nd) 1)) o)))
+
+  ;; A raw power node.
+  (def- raw-pow ((lim CasLimits) (b Expr) (x Expr)) -> Expr
+    (let* ((n (fx+ 1 (fx+ (expr-size b) (expr-size x)))) (d (fx+ 1 (if (fx> (expr-depth b) (expr-depth x)) (expr-depth b) (expr-depth x))))
+           (o (over lim n d)))
+      (if (null o) (EPow b x n d) o)))
+
+  ;; A raw function node.
+  (def- raw-fun ((lim CasLimits) (f str) (a Expr)) -> Expr
+    (let* ((n (fx+ 1 (expr-size a))) (d (fx+ 1 (expr-depth a))) (o (over lim n d)))
+      (if (null o) (EFun f a n d) o)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Total order and equality
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bytewise string order: -1, 0 or 1.
+  (def str-cmp ((a str) (b str)) -> i64 (str-cmp-at a b 0))
+
+  ;; Bytewise order from index i.
+  (def- str-cmp-at ((a str) (b str) (i i64)) -> i64
+    (cond ((fx>= i (len a)) (if (fx>= i (len b)) 0 -1)) ((fx>= i (len b)) 1)
+          ((fx< (byte a i) (byte b i)) -1) ((fx> (byte a i) (byte b i)) 1) (t (str-cmp-at a b (fx+ i 1)))))
+
+  ;; The kind rank used by the order: constants, variables, functions, products, sums, errors.
+  (def- rank ((e Expr)) -> i64
+    (match e ((ENum _v) 0) ((EVar _s) 1) ((EPow _b _x _n _d) 2) ((EFun _f _a _n _d) 3) ((EMul _f _n _d) 4)
+           ((EAdd _t _n _d) 5) ((EBad _w) 6)))
+
+  ;; The base of a power (the expression itself otherwise).
+  (def- pbase ((e Expr)) -> Expr (match e ((EPow b _x _n _d) b) (_ e)))
+
+  ;; The exponent of a power (1 otherwise).
+  (def- pexp ((e Expr)) -> Expr (match e ((EPow _b x _n _d) x) (_ (e-one))))
+
+  ;; A total order: powers compare as (base, exponent) with plain expressions as (e, 1).
+  (def expr-cmp ((a Expr) (b Expr)) -> i64
+    (if (or (fx= (rank a) 2) (fx= (rank b) 2))
+      (let ((c (expr-cmp (pbase a) (pbase b)))) (if (fx= c 0) (expr-cmp (pexp a) (pexp b)) c))
+      (cmp-core a b)))
+
+  ;; The order of two non-power expressions: by rank, then contents.
+  (def- cmp-core ((a Expr) (b Expr)) -> i64
+    (let ((ra (rank a)) (rb (rank b)))
+      (if (not (fx= ra rb)) (if (fx< ra rb) -1 1)
+        (match a
+          ((ENum v) (q/rat-cmp v (rat-of b)))
+          ((EVar s) (match b ((EVar s2) (str-cmp s s2)) (_ 0)))
+          ((EFun f x _n _d) (match b ((EFun f2 x2 _n2 _d2) (let ((c (str-cmp f f2))) (if (fx= c 0) (expr-cmp x x2) c))) (_ 0)))
+          ((EMul fs _n _d) (match b ((EMul fs2 _n2 _d2) (cmp-list (reverse fs) (reverse fs2))) (_ 0)))
+          ((EAdd ts _n _d) (match b ((EAdd ts2 _n2 _d2) (cmp-list (reverse ts) (reverse ts2))) (_ 0)))
+          ((EBad w) (match b ((EBad w2) (str-cmp w w2)) (_ 0)))
+          (_ 0)))))
+
+  ;; Lexicographic order of two lists.
+  (def- cmp-list ((xs (list Expr)) (ys (list Expr))) -> i64
+    (cond ((null xs) (if (null ys) 0 -1)) ((null ys) 1)
+          (t (let ((c (expr-cmp (car xs) (car ys)))) (if (fx= c 0) (cmp-list (cdr xs) (cdr ys)) c)))))
+
+  ;; Structural equality of canonical expressions.
+  (def expr-eq ((a Expr) (b Expr)) -> bool (fx= (expr-cmp a b) 0))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sorting (stable merge sort on pairs keyed by an expression)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits xs into two halves (alternating).
+  (def- split-alt ((xs (list (pair Expr Expr))) (a (list (pair Expr Expr))) (b (list (pair Expr Expr)))) -> (pair (list (pair Expr Expr)) (list (pair Expr Expr)))
+    (if (null xs) (cons a b) (split-alt (cdr xs) b (cons (car xs) a))))
+
+  ;; Merges two lists sorted by key.
+  (def- merge-keyed ((a (list (pair Expr Expr))) (b (list (pair Expr Expr))) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
+    (cond ((null a) (append (reverse acc) b)) ((null b) (append (reverse acc) a))
+          ((fx<= (expr-cmp (car (car a)) (car (car b))) 0) (merge-keyed (cdr a) b (cons (car a) acc)))
+          (t (merge-keyed a (cdr b) (cons (car b) acc)))))
+
+  ;; Sorts pairs by their key (car).
+  (def- sort-keyed ((xs (list (pair Expr Expr)))) -> (list (pair Expr Expr))
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((h (split-alt xs nil nil))) (merge-keyed (sort-keyed (car h)) (sort-keyed (cdr h)) nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Sums
+  ;; ---------------------------------------------------------------------------
+
+  ;; Splits a term into (coefficient . monomial); a constant's monomial is 1.
+  (def term-split ((lim CasLimits) (e Expr)) -> (pair q/Rat Expr)
+    (match e
+      ((ENum v) (cons v (e-one)))
+      ((EMul fs _n _d)
+       (match (car fs)
+         ((ENum v) (cons v (if (null (cdr (cdr fs))) (car (cdr fs)) (raw-mul lim (cdr fs)))))
+         (_ (cons (q/rat-one) e))))
+      (_ (cons (q/rat-one) e))))
+
+  ;; Collects the terms of xs, flattening nested sums (an error node short-circuits).
+  (def- flat-terms ((xs (list Expr)) (acc (list Expr))) -> (list Expr)
+    (if (null xs) acc
+      (match (car xs)
+        ((EAdd ts _n _d) (flat-terms (cdr xs) (append ts acc)))
+        (_ (flat-terms (cdr xs) (cons (car xs) acc))))))
+
+  ;; (monomial . coefficient-as-ENum) pairs of the terms.
+  (def- keyed-terms ((lim CasLimits) (xs (list Expr)) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
+    (if (null xs) acc
+      (let ((cm (term-split lim (car xs)))) (keyed-terms lim (cdr xs) (cons (cons (cdr cm) (ENum (car cm))) acc)))))
+
+  ;; Merges adjacent pairs with equal monomials by adding their coefficients.
+  (def- merge-terms ((xs (list (pair Expr Expr))) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
+    (cond ((null xs) (reverse acc))
+          ((and (pairp acc) (expr-eq (car (car acc)) (car (car xs))))
+           (merge-terms (cdr xs) (cons (cons (car (car xs)) (ENum (q/rat-add (rat-of (cdr (car acc))) (rat-of (cdr (car xs)))))) (cdr acc))))
+          (t (merge-terms (cdr xs) (cons (car xs) acc)))))
+
+  ;; True when a constant has more digits in its numerator or denominator than the limits allow.
+  (def- big-const-p ((lim CasLimits) (c q/Rat)) -> bool
+    (and (not (and (fixnump (q/rat-num c)) (fixnump (q/rat-den c))))
+         (or (>= (q/iabs-int (q/rat-num c)) (caslimits-max-big lim)) (>= (q/rat-den c) (caslimits-max-big lim)))))
+
+  ;; Rebuilds coefficient * monomial (an error node when the coefficient is past the digit limit).
+  (def- rebuild-term ((lim CasLimits) (mono Expr) (c q/Rat)) -> Expr
+    (cond ((big-const-p lim c) (EBad "cas: limit: constant has too many digits"))
+          ((num-p mono) (ENum c))
+          ((q/rat-eq c (q/rat-one)) mono)
+          (t (match mono ((EMul fs _n _d) (raw-mul lim (cons (ENum c) fs))) (_ (raw-mul lim (list (ENum c) mono)))))))
+
+  ;; Rebuilds the nonzero terms in order.
+  (def- rebuild-terms ((lim CasLimits) (xs (list (pair Expr Expr))) (acc (list Expr))) -> (list Expr)
+    (if (null xs) (reverse acc)
+      (let ((c (rat-of (cdr (car xs)))))
+        (rebuild-terms lim (cdr xs) (if (q/rat-zero-p c) acc (cons (rebuild-term lim (car (car xs)) c) acc))))))
+
+  ;; The canonical sum of xs.
+  (def mk-add ((lim CasLimits) (xs (list Expr))) -> Expr
+    (let ((b (first-bad xs)))
+      (if (not (null b)) b
+        (let* ((ts (rebuild-terms lim (merge-terms (sort-keyed (keyed-terms lim (flat-terms xs nil) nil)) nil) nil))
+               (b2 (first-bad ts)))
+          (cond ((not (null b2)) b2) ((null ts) (e-zero)) ((null (cdr ts)) (car ts))
+                ((fx> (length ts) (caslimits-max-terms lim)) (EBad "cas: limit: too many terms"))
+                (t (raw-add lim ts)))))))
+
+  ;; a + b.
+  (def mk-add2 ((lim CasLimits) (a Expr) (b Expr)) -> Expr (mk-add lim (list a b)))
+
+  ;; -a.
+  (def mk-neg ((lim CasLimits) (a Expr)) -> Expr (mk-mul2 lim (e-int -1) a))
+
+  ;; a - b.
+  (def mk-sub ((lim CasLimits) (a Expr) (b Expr)) -> Expr (mk-add2 lim a (mk-neg lim b)))
+
+  ;; The coefficients of the terms of a sum.
+  (def- sum-coefs ((lim CasLimits) (ts (list Expr)) (acc (list q/Rat))) -> (list q/Rat)
+    (if (null ts) (reverse acc) (sum-coefs lim (cdr ts) (cons (car (term-split lim (car ts))) acc))))
+
+  ;; gcd of the numerators over lcm of the denominators, signed like the last coefficient: the content c
+  ;; with sum = c * P for a primitive P (integer coprime coefficients, positive last term).
+  (def- sum-content ((lim CasLimits) (ts (list Expr))) -> q/Rat
+    (let* ((cs (sum-coefs lim ts nil)) (g (gcd-nums cs 0)) (l (lcm-dens cs 1)) (s (q/rat-sign (car (reverse cs)))))
+      (match (q/rat-make (if (fx< s 0) (- 0 g) g) l) ((r/Ok v) v) ((r/Err _e) (q/rat-one)))))
+
+  ;; gcd of the numerators.
+  (def- gcd-nums ((cs (list q/Rat)) (acc int)) -> int (if (null cs) acc (gcd-nums (cdr cs) (q/igcd acc (q/rat-num (car cs))))))
+
+  ;; lcm of the denominators.
+  (def- lcm-dens ((cs (list q/Rat)) (acc int)) -> int (if (null cs) acc (lcm-dens (cdr cs) (q/ilcm acc (q/rat-den (car cs))))))
+
+  ;; (content . primitive part) of a sum.
+  (def- sum-split ((lim CasLimits) (ts (list Expr))) -> (pair q/Rat Expr)
+    (let ((c (sum-content lim ts)))
+      (if (q/rat-eq c (q/rat-one)) (cons c (raw-add lim ts))
+        (match (q/rat-inv c) ((r/Ok ic) (cons c (mk-add lim (scale-terms lim ts ic nil)))) ((r/Err _e) (cons (q/rat-one) (raw-add lim ts)))))))
+
+  ;; Each term times the constant k.
+  (def- scale-terms ((lim CasLimits) (ts (list Expr)) (k q/Rat) (acc (list Expr))) -> (list Expr)
+    (if (null ts) acc
+      (let ((cm (term-split lim (car ts)))) (scale-terms lim (cdr ts) k (cons (rebuild-term lim (cdr cm) (q/rat-mul k (car cm))) acc)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Products
+  ;; ---------------------------------------------------------------------------
+
+  ;; Collects the factors of xs, flattening nested products.
+  (def- flat-factors ((xs (list Expr)) (acc (list Expr))) -> (list Expr)
+    (if (null xs) acc
+      (match (car xs)
+        ((EMul fs _n _d) (flat-factors (cdr xs) (append fs acc)))
+        (_ (flat-factors (cdr xs) (cons (car xs) acc))))))
+
+  ;; The product of the bare constants of xs.
+  (def- const-product ((xs (list Expr)) (acc q/Rat)) -> q/Rat
+    (if (null xs) acc (const-product (cdr xs) (match (car xs) ((ENum v) (q/rat-mul acc v)) (_ acc)))))
+
+  ;; (base . exponent) of a factor.
+  (def base-exp ((e Expr)) -> (pair Expr Expr) (cons (pbase e) (pexp e)))
+
+  ;; (base . exponent) pairs of the non-constant factors.
+  (def- keyed-factors ((xs (list Expr)) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
+    (if (null xs) acc
+      (keyed-factors (cdr xs) (if (num-p (car xs)) acc (cons (base-exp (car xs)) acc)))))
+
+  ;; Merges adjacent pairs with equal bases by adding exponents.
+  (def- merge-bases ((lim CasLimits) (xs (list (pair Expr Expr))) (acc (list (pair Expr Expr)))) -> (list (pair Expr Expr))
+    (cond ((null xs) (reverse acc))
+          ((and (pairp acc) (expr-eq (car (car acc)) (car (car xs))))
+           (merge-bases lim (cdr xs) (cons (cons (car (car xs)) (mk-add2 lim (cdr (car acc)) (cdr (car xs)))) (cdr acc))))
+          (t (merge-bases lim (cdr xs) (cons (car xs) acc)))))
+
+  ;; The powers base^exponent of the merged pairs, in order.
+  (def- powers ((lim CasLimits) (xs (list (pair Expr Expr))) (acc (list Expr))) -> (list Expr)
+    (if (null xs) (reverse acc) (powers lim (cdr xs) (cons (mk-pow lim (car (car xs)) (cdr (car xs))) acc))))
+
+  ;; True when a rebuilt power needs another normalization pass (a constant or a product came out).
+  (def- dirty-p ((xs (list Expr))) -> bool
+    (cond ((null xs) nil)
+          ((match (car xs) ((ENum _v) t) ((EMul _f _n _d) t) (_ nil)) t)
+          (t (dirty-p (cdr xs)))))
+
+  ;; Drops the factors equal to 1.
+  (def- drop-ones ((xs (list Expr)) (acc (list Expr))) -> (list Expr)
+    (cond ((null xs) (reverse acc))
+          ((match (car xs) ((ENum v) (q/rat-eq v (q/rat-one))) (_ nil)) (drop-ones (cdr xs) acc))
+          (t (drop-ones (cdr xs) (cons (car xs) acc)))))
+
+  ;; Distributes the constant c over the terms of a sum.
+  (def- distribute ((lim CasLimits) (c q/Rat) (ts (list Expr)) (acc (list Expr))) -> (list Expr)
+    (if (null ts) acc (distribute lim c (cdr ts) (cons (mk-mul2 lim (ENum c) (car ts)) acc))))
+
+  ;; The number of non-constant factors.
+  (def- count-nonnum ((fs (list Expr)) (n i64)) -> i64
+    (if (null fs) n (count-nonnum (cdr fs) (if (num-p (car fs)) n (fx+ n 1)))))
+
+  ;; Replaces every bare sum factor by its primitive part, moving its content out as a constant factor.
+  (def- primitive-sums ((lim CasLimits) (fs (list Expr)) (acc (list Expr))) -> (list Expr)
+    (if (null fs) acc
+      (match (car fs)
+        ((EAdd ts _n _d) (let ((sp (sum-split lim ts))) (primitive-sums lim (cdr fs) (cons (ENum (car sp)) (cons (cdr sp) acc)))))
+        (_ (primitive-sums lim (cdr fs) (cons (car fs) acc))))))
+
+  ;; The canonical product of xs (constants folded, like bases merged, a constant distributed over a lone sum,
+  ;; and sums made primitive when they share the product with other factors).
+  (def mk-mul ((lim CasLimits) (xs (list Expr))) -> Expr
+    (let ((b (first-bad xs)))
+      (if (not (null b)) b
+        (let* ((fs0 (flat-factors xs nil)) (multi (fx>= (count-nonnum fs0 0) 2))
+               (fs (if multi (primitive-sums lim fs0 nil) fs0)) (c (const-product fs (q/rat-one))))
+          (cond
+            ((q/rat-zero-p c) (e-zero))
+            ((big-const-p lim c) (EBad "cas: limit: constant has too many digits"))
+            (t
+            (let* ((ps (powers lim (merge-bases lim (sort-keyed (keyed-factors fs nil)) nil) nil)) (b2 (first-bad ps)))
+              (cond ((not (null b2)) b2)
+                    ((dirty-p ps) (mk-mul lim (cons (ENum c) (drop-ones ps nil))))
+                    (t (finish-mul lim c ps))))))))))
+
+  ;; Assembles coefficient and sorted factors.
+  (def- finish-mul ((lim CasLimits) (c q/Rat) (ps (list Expr))) -> Expr
+    (cond ((null ps) (ENum c))
+          ((and (null (cdr ps)) (q/rat-eq c (q/rat-one))) (car ps))
+          ((and (null (cdr ps)) (match (car ps) ((EAdd _t _n _d) t) (_ nil)))
+           (match (car ps) ((EAdd ts _n _d) (mk-add lim (distribute lim c ts nil))) (_ (car ps))))
+          ((q/rat-eq c (q/rat-one)) (raw-mul lim ps))
+          (t (raw-mul lim (cons (ENum c) ps)))))
+
+  ;; a * b.
+  (def mk-mul2 ((lim CasLimits) (a Expr) (b Expr)) -> Expr (mk-mul lim (list a b)))
+
+  ;; a / b; division by the constant zero is an error node.
+  (def mk-div ((lim CasLimits) (a Expr) (b Expr)) -> Expr
+    (match b
+      ((ENum v) (if (q/rat-zero-p v) (EBad "cas: ZeroDivisionError: division by zero")
+                  (match (q/rat-inv v) ((r/Ok iv) (mk-mul2 lim a (ENum iv))) ((r/Err e) (EBad e)))))
+      (_ (mk-mul2 lim a (mk-pow lim b (e-int -1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Powers
+  ;; ---------------------------------------------------------------------------
+
+  ;; The integer k-th root of n >= 0 when exact, else nil (k >= 2, n below 10^4000).
+  (def- iroot ((n int) (k int)) -> (? int)
+    (cond ((< n 2) n)
+          ((> k 4000) nil)
+          (t (let ((x (root-newton n k (root-start n k))))
+               (if (= (ipow x k) n) x nil)))))
+
+  ;; n^k by squaring (k >= 0).
+  (def- ipow ((n int) (k int)) -> int
+    (cond ((= k 0) 1) (t (let* ((h (ipow n (/ k 2))) (sq (* h h))) (if (= (mod k 2) 1) (* sq n) sq)))))
+
+  ;; An upper bound 10^ceil(digits / k) for the k-th root of n.
+  (def- root-start ((n int) (k int)) -> int
+    (let ((dg (q/rat-digits n))) (q/ipow10 (/ (+ dg (- k 1)) k))))
+
+  ;; Newton's iteration for floor(n^(1/k)) from an upper bound x.
+  (def- root-newton ((n int) (k int) (x int)) -> int
+    (let ((y (/ (+ (* (- k 1) x) (/ n (ipow x (- k 1)))) k)))
+      (if (>= y x) x (root-newton n k y))))
+
+  ;; The exact power of a rational base and exponent, or nil when it is irrational.
+  (def- rat-power ((lim CasLimits) (b q/Rat) (x q/Rat)) -> (? Expr)
+    (let ((p (q/rat-num x))
+          (k (q/rat-den x)))
+      (cond
+        ((= k 1)
+         (match (q/rat-pow (q/rat-limits (caslimits-max-digits lim)) b p) ((r/Ok v) (ENum v)) ((r/Err e) (EBad (cat "cas: " e)))))
+        ((< (q/rat-num b) 0) nil)
+        (t
+         (let ((rn (iroot (q/rat-num b) k)) (rd (iroot (q/rat-den b) k)))
+           (if (or (null rn) (null rd)) nil
+             (match (q/rat-make rn rd) ((r/Ok rt) (rat-power lim rt (q/rat-from-int p))) ((r/Err e) (EBad e)))))))))
+
+  ;; The canonical power b^x.
+  (def mk-pow ((lim CasLimits) (b Expr) (x Expr)) -> Expr
+    (cond
+      ((bad-p b) b) ((bad-p x) x)
+      ((and (num-p x) (q/rat-zero-p (rat-of x))) (e-one))
+      ((and (num-p x) (q/rat-eq (rat-of x) (q/rat-one))) b)
+      ((and (num-p b) (q/rat-eq (rat-of b) (q/rat-one))) (e-one))
+      ((and (num-p b) (q/rat-zero-p (rat-of b)))
+       (if (num-p x) (if (fx> (q/rat-sign (rat-of x)) 0) (e-zero) (EBad "cas: ZeroDivisionError: zero to a negative power"))
+         (raw-pow lim b x)))
+      ((and (num-p b) (num-p x)) (let ((v (rat-power lim (rat-of b) (rat-of x)))) (if (null v) (raw-pow lim b x) v)))
+      ((int-value-p x) (pow-int lim b x))
+      (t (raw-pow lim b x))))
+
+  ;; b^x for an integer constant x: nested powers multiply exponents, products distribute, and a sum's content
+  ;; comes out as a constant factor.
+  (def- pow-int ((lim CasLimits) (b Expr) (x Expr)) -> Expr
+    (match b
+      ((EPow b2 x2 _n _d) (mk-pow lim b2 (mk-mul2 lim x2 x)))
+      ((EMul fs _n _d) (mk-mul lim (map-pow lim fs x nil)))
+      ((EAdd ts _n _d) (let ((sp (sum-split lim ts)))
+                         (if (q/rat-eq (car sp) (q/rat-one)) (raw-pow lim b x)
+                           (mk-mul2 lim (mk-pow lim (ENum (car sp)) x) (mk-pow lim (cdr sp) x)))))
+      (_ (raw-pow lim b x))))
+
+  ;; Each factor raised to x.
+  (def- map-pow ((lim CasLimits) (fs (list Expr)) (x Expr) (acc (list Expr))) -> (list Expr)
+    (if (null fs) acc (map-pow lim (cdr fs) x (cons (mk-pow lim (car fs) x) acc))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Functions
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when a term has a negative leading coefficient (so f(-u) parity rules apply).
+  (def- negative-term-p ((lim CasLimits) (e Expr)) -> bool
+    (match e ((EAdd _t _n _d) nil) (_ (fx< (q/rat-sign (car (term-split lim e))) 0))))
+
+  ;; True when e is the constant v.
+  (def- is-num ((e Expr) (v i64)) -> bool (match e ((ENum x) (q/rat-eq x (q/rat-from-int v))) (_ nil)))
+
+  ;; The argument of f(u) when e is that function application, else nil.
+  (def- fun-arg ((e Expr) (f str)) -> (? Expr) (match e ((EFun g a _n _d) (if (equal g f) a nil)) (_ nil)))
+
+  ;; The canonical application of an elementary function (log is ln, sqrt(u) is u^(1/2)).
+  (def mk-fun ((lim CasLimits) (f str) (a Expr)) -> Expr
+    (cond
+      ((bad-p a) a)
+      ((equal f "sqrt") (mk-pow lim a (e-half)))
+      ((equal f "log") (mk-fun lim "ln" a))
+      ((equal f "sin") (cond ((is-num a 0) (e-zero)) ((negative-term-p lim a) (mk-neg lim (mk-fun lim "sin" (mk-neg lim a))))
+                             (t (raw-fun lim f a))))
+      ((equal f "cos") (cond ((is-num a 0) (e-one)) ((negative-term-p lim a) (mk-fun lim "cos" (mk-neg lim a)))
+                             (t (raw-fun lim f a))))
+      ((equal f "tan") (cond ((is-num a 0) (e-zero)) ((negative-term-p lim a) (mk-neg lim (mk-fun lim "tan" (mk-neg lim a))))
+                             (t (raw-fun lim f a))))
+      ((equal f "exp") (let ((u (fun-arg a "ln"))) (cond ((is-num a 0) (e-one)) ((not (null u)) u) (t (raw-fun lim f a)))))
+      ((equal f "ln") (let ((u (fun-arg a "exp")))
+                        (cond ((is-num a 1) (e-zero)) ((is-num a 0) (EBad "cas: ValueError: ln(0) is undefined"))
+                              ((not (null u)) u) (t (raw-fun lim f a)))))
+      ((equal f "abs") (cond ((num-p a) (ENum (q/rat-abs (rat-of a)))) ((not (null (fun-arg a "abs"))) a)
+                             ((negative-term-p lim a) (mk-fun lim "abs" (mk-neg lim a))) (t (raw-fun lim f a))))
+      (t (EBad (cat "cas: unknown function " f)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Traversals
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when e does not mention the variable v.
+  (def free-of ((e Expr) (v str)) -> bool
+    (match e
+      ((EVar s) (not (equal s v)))
+      ((EAdd ts _n _d) (all-free ts v)) ((EMul fs _n _d) (all-free fs v))
+      ((EPow b x _n _d) (and (free-of b v) (free-of x v))) ((EFun _f a _n _d) (free-of a v))
+      (_ t)))
+
+  ;; True when no element of xs mentions v.
+  (def- all-free ((xs (list Expr)) (v str)) -> bool (or (null xs) (and (free-of (car xs) v) (all-free (cdr xs) v))))
+
+  ;; e with the variable v replaced by val, rebuilt canonically.
+  (def subst ((lim CasLimits) (e Expr) (v str) (val Expr)) -> Expr
+    (match e
+      ((EVar s) (if (equal s v) val e))
+      ((EAdd ts _n _d) (mk-add lim (map-subst lim ts v val nil)))
+      ((EMul fs _n _d) (mk-mul lim (map-subst lim fs v val nil)))
+      ((EPow b x _n _d) (mk-pow lim (subst lim b v val) (subst lim x v val)))
+      ((EFun f a _n _d) (mk-fun lim f (subst lim a v val)))
+      (_ e)))
+
+  ;; subst over a list.
+  (def- map-subst ((lim CasLimits) (xs (list Expr)) (v str) (val Expr) (acc (list Expr))) -> (list Expr)
+    (if (null xs) acc (map-subst lim (cdr xs) v val (cons (subst lim (car xs) v val) acc)))))

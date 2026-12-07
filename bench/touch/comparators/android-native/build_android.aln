@@ -1,15 +1,15 @@
 #!/usr/bin/env alien-run
 ;;; bench/touch/comparators/android-native/build_android.aln -- Cold /
 ;;; incremental kotlinc build timing scaffold for the Android native
-;;; RecyclerView pulse_feed comparator (docs/EXP-TOUCH.md).
+;;; RecyclerView pulse_feed comparator (docs/TOUCH.md).
 ;;;
 ;;; Requires Android SDK + build-tools + an installed `kotlinc` on PATH (or
 ;;; $ALIEN_KOTLINC_BIN pointing to an absolute executable). Reports [SKIP]
 ;;; when kotlinc is absent.
 
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.sjson :as j)
+(import cli :as cli)
+(import sh :as sh)
+(import sjson :as j)
 
 ;; Resolve the comparator directory holding PulseFeedActivity.kt from ALIEN_SCRIPT_PATH or cwd.
 (def- script-dir () -> str (!fs-ro !exec)

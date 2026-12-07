@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Run from the repository root: ./bench/bpe/run.aln <scratch-dir> <cpu0,cpu1,...,cpu7>.
 ;;; See README.md beside this script for optional benchmark dependencies and timing boundaries.
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.bench :as stat)
+(import sh :as sh)
+(import str :as s)
+(import bench :as stat)
 
 ;; Validates external tools before any optional work is attempted.
 (def- lookup ((env str) (name str)) -> (? str) (!fs-ro !exec)

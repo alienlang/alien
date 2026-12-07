@@ -1,5 +1,5 @@
-;;; tests/mvc/mvc_p1a_test.aln -- AlienMVC Phase 1A suite: additive exp.web.html builder/fragment extensions plus
-;;; exp.mvc.{core,changeset,schema,types}
+;;; tests/mvc/mvc_p1a_test.aln -- AlienMVC Phase 1A suite: additive web.html builder/fragment extensions plus
+;;; mvc.{core,changeset,schema,types}
 ;;; Run with:
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O2 --file tests/mvc/mvc_p1a_test.aln --run main
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/mvc/mvc_p1a_test.aln --run main
@@ -7,13 +7,13 @@
 ;;; main returns 42 when every check passes (each failing check raises "FAIL: <label>").
 
 (import result :as res)
-(import exp.web.html :as wh)
-(import exp.web.types :as wt)
-(import exp.db.types :as dbt)
-(import exp.mvc.core :as core)
-(import exp.mvc.changeset :as cs)
-(import exp.mvc.schema :as schema)
-(import exp.mvc.types :as mt)
+(import web.html :as wh)
+(import web.types :as wt)
+(import db.types :as dbt)
+(import mvc.core :as core)
+(import mvc.changeset :as cs)
+(import mvc.schema :as schema)
+(import mvc.types :as mt)
 
 ;; Fail loudly with a descriptive message if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool
@@ -507,7 +507,7 @@
          (chk "builder-empty" (equal (fin (nb)) "")))))
 
 ;; ---------------------------------------------------------------------------
-;; 6. exp.mvc.core
+;; 6. mvc.core
 ;; ---------------------------------------------------------------------------
 
 ;; Run a generic before-chain over i64 contexts; the first halt wins and later steps never run.
@@ -561,7 +561,7 @@
                                     ((core/BeforeContinue _) nil))))))
 
 ;; ---------------------------------------------------------------------------
-;; 7. exp.mvc.changeset
+;; 7. mvc.changeset
 ;; ---------------------------------------------------------------------------
 
 ;; Validators, error bookkeeping and canonical JSON errors.
@@ -614,7 +614,7 @@
                                            "{\"errors\":{\"f\":[\"\\n<\"]}}")))))
 
 ;; ---------------------------------------------------------------------------
-;; 8. exp.mvc.schema (defschema)
+;; 8. mvc.schema (defschema)
 ;; ---------------------------------------------------------------------------
 
 ;; Unwrap a permit result or fail.
@@ -778,7 +778,7 @@
                                              "defschema: generated symbol collision on row-ver")))))
 
 ;; ---------------------------------------------------------------------------
-;; 9. exp.mvc.types
+;; 9. mvc.types
 ;; ---------------------------------------------------------------------------
 
 ;; A test MvcCtx with optional user.

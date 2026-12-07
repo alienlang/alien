@@ -1,6 +1,6 @@
 ;;; bench/ml/bench_llm_pretrain_4gpu.aln -- 4x A100 LLM pretraining throughput / MFU benchmark
 ;;;
-;;; Benchmarks exp.ml.llm_pretrain_4gpu (bf16 AMP, FA2, cuBLASLt epilogues, S14 SwiGLU, S9 multi-tensor
+;;; Benchmarks ml.llm_pretrain_4gpu (bf16 AMP, FA2, cuBLASLt epilogues, S14 SwiGLU, S9 multi-tensor
 ;;; AdamW, S11 async bucketed NCCL overlap, CUDA Graphs) on 4 GPUs over real NCCL:
 ;;;   gpt12l    GPT-2 124M (nanoGPT, bias=False)   S=1024  B_global 32 / 64
 ;;;   llama350m Llama 355M (GQA 16/4, SwiGLU)       S=1024  B_global 16 / 32
@@ -18,9 +18,9 @@
 ;;;          [--runs all|<config>:<S>:<B>:<strategy>[:ckpt][,...]] [--warmup 3] [--iters 10]
 ;;;          [--json OUT.jsonl] [--pt-json PT.jsonl] [--port 29911] [--rt build/alien-ml-rt] [--compare-only]
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llm_pretrain_4gpu :as pt)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.llm_pretrain_4gpu :as pt)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

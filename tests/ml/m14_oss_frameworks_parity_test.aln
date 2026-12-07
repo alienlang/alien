@@ -21,13 +21,13 @@
 ;;; Run from repo root (--no-gpu skips part 5; --rt <daemon> picks the alien-ml-rt binary):
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m14_oss_frameworks_parity_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sjson :as j)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
+(import str :as s)
+(import sjson :as j)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
 
 ;; Fails the test with a labelled message unless ok holds.
 (def- check ((label str) (ok bool)) -> bool

@@ -1,10 +1,10 @@
 #!/usr/bin/env alien-run
 ;;; Host regressions for CUDA launch geometry, graph lifetimes and RecSys validation.
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_ops :as ops)
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_ops :as ops)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails with the name of the invariant that did not hold.
 (def- check ((label str) (ok bool)) -> bool !io

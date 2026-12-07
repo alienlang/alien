@@ -2,16 +2,16 @@
 ;;; Canonical FP32 checkpoint import, resident serving I/O and FIFO dispatch.
 ;;; Run with --backend cpu|cuda and ALIEN_ML_RT pointing at the daemon to test.
 
-(import exp.ml.ckpt :as ck)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.pt_import :as pt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.serve_gpu :as sg)
-(import exp.ml.serve_plan_fuse :as pf)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as sx)
+(import ml.ckpt :as ck)
+(import ml.recsys_serve :as rs)
+(import ml.pt_import :as pt)
+(import ml.runtime :as rt)
+(import ml.serve_gpu :as sg)
+(import ml.serve_plan_fuse :as pf)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as sx)
 
 ;; Use named assertions so failures identify the serving invariant involved.
 (def- check ((ok bool) (label str)) -> bool

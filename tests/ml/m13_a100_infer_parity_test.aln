@@ -17,18 +17,18 @@
 ;;;      - W4A16 (W4T_GEMV turbo vs QUANT_W4A16_GEMV for M<=8; QUANT_W4A16_GEMM for M=32)
 ;;;   4. Strict active_handles == 0 verification after every subtest and before teardown.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_flash_attn :as fa)
-(import exp.ml.cuda_paged_attn :as pa)
-(import exp.ml.cuda_quant :as qnt)
-(import exp.ml.cuda_quant_w4_turbo :as w4t)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.math_pure :as mp)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_flash_attn :as fa)
+(import ml.cuda_paged_attn :as pa)
+(import ml.cuda_quant :as qnt)
+(import ml.cuda_quant_w4_turbo :as w4t)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as mp)
 
 ;; Unwraps an (ok . v) RPC result or aborts the test with diagnostic context.
 (def- must ((ctx str) (r (pair sym any))) -> any !io

@@ -7,11 +7,11 @@
 ;;; by renderer fingerprint, source content and language, so a fresh worktree, branch
 ;;; switch or rebase installs them byte for byte instead of re-rendering.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.fs_safe :as fs)
-(import exp.path :as path)
-(import exp.cli :as cli)
+(import str :as s)
+(import sh :as sh)
+(import fs_safe :as fs)
+(import path :as path)
+(import cli :as cli)
 
 ;; ---------------------------------------------------------------------------
 ;; Diagnostics, Usage & Language Mapping
@@ -808,7 +808,9 @@
   (let* ((specs (append (list (vec "src" "xa_" "xa_compiler_all.aln")
                               (vec "tools" "xa_" nil))
                         (append (rs-tool-shard-specs (rs-tool-shard-dirs))
-                                (list (vec "lib" "" nil)
+                                (list (vec "lib" "acr_" nil)
+                                      (vec "lib" "macros" nil)
+                                      (vec "lib" "result" nil)
                                       (vec "examples" "" nil)))))
          (raw (rs-discover-specs-loop specs nil)))
     (s/uniq-sorted (s/sort-strings raw))))

@@ -1,8 +1,8 @@
 ;;; Produce the identical byte fixture for all six arms and time the public Alien kernels.
 (import result :as r)
-(import exp.textidx_sais :as s)
-(import exp.textidx_fm :as f)
-(import exp.textidx_myers :as m)
+(import textidx_sais :as s)
+(import textidx_fm :as f)
+(import textidx_myers :as m)
 
 ;; Exact 32-bit PRNG independent of the machine and language runtime.
 (def- rng ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))

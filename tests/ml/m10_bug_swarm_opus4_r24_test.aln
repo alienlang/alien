@@ -17,11 +17,11 @@
 ;;;    whose silu is an f32 subnormal (-100, -103) still give nonzero results near the reference.
 ;;; S3 ordinary lanes and the -Inf/NaN/+Inf gate limits keep their values, and no handle leaks.
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.math_pure :as mp)
-(import exp.ml.runtime :as rt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure reference

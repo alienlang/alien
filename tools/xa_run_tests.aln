@@ -4,11 +4,11 @@
 ;;; Run via: build/alien-run tools/xa_run_tests.aln [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]
 ;;; Or compile standalone: build/alien --lib-dir lib --file tools/xa_run_tests.aln --bin build/alien-runner
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import xa_run_tests_exp :as exp-manifest)
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import testkit :as tk)
+(import xa_run_tests_lib :as exp-manifest)
 
 ;;; ============================================================================
 ;;; Type Aliases
@@ -51,7 +51,7 @@
 ;;; Section 1: Low-Level I/O, Output, Path & Environment Helpers
 ;;; ============================================================================
 
-;; Convert a dynamic exp.sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
+;; Convert a dynamic sh ExecRes vector into a statically checked #(rc stdout stderr) tuple.
 (def xrt-as-cmd-res ((r (vec any))) -> xrt-cmd-res
   (vec (at r 0) (at r 1) (at r 2)))
 
@@ -222,7 +222,7 @@
 (def- xrt-str-list-to-set ((xs xrt-str-list) (acc xrt-str-set)) -> xrt-str-set
   (if (null xs) acc (xrt-str-list-to-set (cdr xs) (put acc (car xs) t))))
 
-;; Read requested environment variables directly from /proc/self/environ without forking, falling back to exp.sh/getenv-many.
+;; Read requested environment variables directly from /proc/self/environ without forking, falling back to sh/getenv-many.
 (def- xrt-getenv-many ((names xrt-str-list)) -> (map str str) (!fs-ro !exec !try)
   (let ((r (xa-try (lambda () -> str (read-file "/proc/self/environ")))))
     (if (and (vecp r) (eq (at r 0) 'ok))
@@ -277,7 +277,7 @@
 ;;; Section 2: CLI Option Parsing & Strict Jobs Validation
 ;;; ============================================================================
 
-;; Declare CLI option specs parsed by exp.cli (keeping jobs as string for strict 1..9999 validation).
+;; Declare CLI option specs parsed by cli (keeping jobs as string for strict 1..9999 validation).
 (def xrt-cli-specs ()
   (list (list "jobs" 'str "-j" nil "Max parallel jobs (1..9999; default auto 1..8)")
         (list "gc-size" 'str nil nil "Runtime GC nursery size in bytes (ELF _start flag)")
@@ -285,7 +285,7 @@
         (list "fast" 'flag nil nil "Run the default AlienWeb suite (web only)")
         (list "full" 'flag nil nil "Include long fuzz and DST suites (web only)")))
 
-;; Format the concise usage string plus exp.cli option details.
+;; Format the concise usage string plus cli option details.
 (def xrt-usage-text (prog)
   (let ((p (if (and (stringp prog) (fx> (len prog) 0)) prog "alien-runner")))
     (cat "usage: " p " [-j N|--jobs N] [deps|test|web|examples|verify|all|fuzz|summary-selftest]\n\n"
@@ -443,7 +443,7 @@
       ((> n 8) 8)
       (t n))))
 
-;; Auto-detect default parallel job count honoring process CPU affinity (falling back to exp.sh/nproc), clamped to 1..8.
+;; Auto-detect default parallel job count honoring process CPU affinity (falling back to sh/nproc), clamped to 1..8.
 (def xrt-detect-jobs () (!fs-ro !exec !try)
   (xrt-detect-jobs-with nil))
 
@@ -469,11 +469,11 @@
 ;;; Section 3: Dependency Preflight (`deps`)
 ;;; ============================================================================
 
-;; System-path optional tools probed strictly via exp.sh/sys-which.
+;; System-path optional tools probed strictly via sh/sys-which.
 (def xrt-sys-tools ()
   (list "as" "ld" "objdump" "ldd" "python3" "node" "gcc"))
 
-;; PATH/user-dir optional tools probed via exp.sh/which (with specialized probes for lean and qemu-aarch64).
+;; PATH/user-dir optional tools probed via sh/which (with specialized probes for lean and qemu-aarch64).
 (def xrt-path-tools ()
   (list "rustc" "cargo" "lean" "make" "timeout" "qemu-aarch64" "go" "erlc" "erl"))
 
@@ -1485,14 +1485,14 @@
     st
     (xrt-run-serial-list (xrt-run-serial-step st (car jobs)) (cdr jobs))))
 
-;; Test whether every job in jobs has kind 'cmd so the wave can delegate directly to exp.sh/run-parallel.
+;; Test whether every job in jobs has kind 'cmd so the wave can delegate directly to sh/run-parallel.
 (def xrt-all-cmd-jobs-p ((jobs (list xrt-job))) -> bool
   (cond
     ((null jobs) t)
     ((eq (at (car jobs) 0) 'cmd) (xrt-all-cmd-jobs-p (cdr jobs)))
     (t nil)))
 
-;; Convert a list of 'cmd jobs into exp.sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
+;; Convert a list of 'cmd jobs into sh/run-parallel 5-element spec vectors #(id argv env-pairs cwd timeout-secs).
 (def xrt-jobs-to-sh-specs ((jobs (list xrt-job)) acc)
   (if (null jobs)
     (reverse acc)
@@ -1687,7 +1687,7 @@
               (let ((_drain (xrt-drain-downs live-rem)))
                 (xrt-record-actor-results st jobs 0 res-map)))))))))
 
-;; Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to exp.sh/run-parallel).
+;; Execute a wave of jobs with bounded concurrency (delegating pure-cmd waves to sh/run-parallel).
 (def xrt-run-wave ((st xrt-state) max-jobs (jobs (list xrt-job))) -> xrt-state (!io !fs !exec !actors !try)
   (cond
     ((null jobs) st)
@@ -1735,27 +1735,26 @@
          (tool-fs (xrt-list-matching-files repo-root "tools" "xa_" ".aln" nil))
          (tool-shard-fs (xrt-tool-shard-files repo-root))
          (lib-fs (xrt-list-matching-files repo-root "lib" "" ".aln" nil))
-         (exp-fs (xrt-list-matching-files repo-root "lib/exp" "" ".aln" nil))
-         (ml-fs (xrt-list-matching-files repo-root "lib/exp/ml" "" ".aln" nil))
+         (ml-fs (xrt-list-matching-files repo-root "lib/ml" "" ".aln" nil))
          (ex-fs (xrt-list-matching-files repo-root "examples" "" ".aln" nil))
          (bench-fs (exp-manifest/xrt-fmt-check-bench-files))
          (script-fs (xrt-list-matching-files repo-root "tools/scripts" "" ".aln" nil))
          (test-fs (exp-manifest/xrt-fmt-check-test-files)))
-    (append src-fs tool-fs tool-shard-fs lib-fs exp-fs ml-fs ex-fs bench-fs script-fs test-fs)))
+    (append src-fs tool-fs tool-shard-fs lib-fs ml-fs ex-fs bench-fs script-fs test-fs)))
 
-;; Turn pure experimental rows into ordinary runner command jobs, keeping submission order.
-(def- xrt-exp-cmd-jobs ((repo str) env-pairs cwd (specs (list exp-manifest/XrtExpJobSpec)) (acc (list xrt-job))) -> (list xrt-job)
+;; Turn pure library rows into ordinary runner command jobs, keeping submission order.
+(def- xrt-lib-cmd-jobs ((repo str) env-pairs cwd (specs (list exp-manifest/XrtLibJobSpec)) (acc (list xrt-job))) -> (list xrt-job)
   (if (null specs) (reverse acc)
     (let* ((spec (car specs))
            (job (xrt-cmd-job (at spec 0) "" (xrt-aln-script repo (at spec 1) (at spec 2)) env-pairs cwd nil)))
-      (xrt-exp-cmd-jobs repo env-pairs cwd (cdr specs) (cons job acc)))))
+      (xrt-lib-cmd-jobs repo env-pairs cwd (cdr specs) (cons job acc)))))
 
-;; Add the experimental compression gates after the regular test wave.
+;; Add the library compression gates after the regular test wave.
 (def xrt-compression-jobs (cfg)
   (let* ((repo (get cfg "repo"))
          (wd (if (get cfg "need-cd") repo nil))
          (env (list (cons "PATH" (get cfg "script-path")))))
-    (xrt-exp-cmd-jobs repo env wd (exp-manifest/xrt-compression-manifest) nil)))
+    (xrt-lib-cmd-jobs repo env wd (exp-manifest/xrt-compression-manifest) nil)))
 
 ;; Adds P10-MT1/P11-MT1 multi-target ML and P12-C3 wasm32 optimization checks.
 (def xrt-mt-ml-jobs (cfg)
@@ -1865,7 +1864,7 @@
          (env-m5b (list (cons "PATH" script-path) (cons "FULL_A64_COMPILER" (get cfg "full-a64"))))
          (fmt-files (xrt-fmt-check-files repo)))
     (append (xrt-wave1-core-jobs repo need-cd wd self-exe script-path env-s env-m5b)
-            (append (xrt-exp-cmd-jobs repo env-s wd (exp-manifest/xrt-wave1-exp-jobs) nil)
+            (append (xrt-lib-cmd-jobs repo env-s wd (exp-manifest/xrt-wave1-lib-jobs) nil)
                     (xrt-wave1-tool-jobs cfg repo need-cd wd aug-path script-path env-s irv-log fmt-files)))))
 
 ;; Build the Wave 2 heavy suite job list (alien-test, alien-lean, alien-fuzz) with per-suite sub-job counts and a fresh cookie.

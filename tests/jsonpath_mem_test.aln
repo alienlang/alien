@@ -1,0 +1,120 @@
+;;; tests/jsonpath_mem_test.aln -- Bounds the peak live heap of the jsonpath string builders
+;;;
+;;; Each exported case drives one jsonpath builder over an escape-heavy 5-16 MB input: jval-stringify of a 5 MB
+;;; control-byte string (30 MB of \u00XX) and of 16M newlines, jptr-parse of a 16 MB pointer of ~0 escapes,
+;;; jptr-escape of 8M "~", jptr-format of a token holding 8M "/", jpath-format-path and jpath-query-paths of a 5 MB
+;;; control-byte member name, jpath-compile-opts of a 16 MB name literal of \n escapes, and jpatch-parse and
+;;; jpatch-apply of an "add" whose path holds 8M ~1 escapes. A case returns JPATH_MEM_OK when its result is exact.
+;;; tests/run_pkg_test.aln builds this file once per mode and runs every case in its own process with --gc-stats,
+;;; requiring PEAK_LIVE <= 96 MiB: the builders kept one or two list cells (and often a fresh escape string) per
+;;; escaped byte, so the cases peaked at 299-800 MB live (16-48 MB writing into one sized buffer). main runs all cases
+;;; in one process as a plain functional check. Compile with `--strict-types --caps none`.
+
+(import jsonpath :as jp)
+(import result :as r)
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; The 5 MB string of control byte 1, which escapes to 30 MB of \u0001.
+(def- ctl () -> str
+  (rep (bytes-byte 1) 5000000))
+
+;; JPATH_MEM_OK when ok holds, else a failure naming the case.
+(def- verdict ((ok bool) (label str)) -> str
+  (if ok "JPATH_MEM_OK" (cat "FAIL: " label)))
+
+;; Byte length of an Ok string result, or -1 for Err.
+(def- ok-len ((x (r/Result str str))) -> i64
+  (match x ((r/Ok s) (len s)) ((r/Err _) -1)))
+
+;; True when s is exactly k copies of the n-byte unit u, checked at both ends and its length.
+(def- reps? ((s str) (u str) (k i64)) -> bool
+  (let ((n (len u)))
+    (and (fx= (len s) (fx* n k)) (fx> k 0) (string-eq-at s 0 u) (string-eq-at s (fx- (len s) n) u))))
+
+;; jval-stringify writes 30 MB of \u0001 escapes for the control-byte string.
+(def jpath-stringify-ctl () -> str
+  (match (jp/jval-stringify (jp/JStr (ctl)))
+    ((r/Ok s) (verdict (and (fx= (len s) 30000002) (string-eq-at s 0 "\"\\u0001") (string-eq-at s 29999995 "\\u0001\""))
+                       "jval-stringify control bytes"))
+    ((r/Err e) (verdict nil e))))
+
+;; jval-stringify writes 16M \n escapes.
+(def jpath-stringify-newlines () -> str
+  (verdict (fx= (ok-len (jp/jval-stringify (jp/JStr (rep "\n" 16000000)))) 32000002) "jval-stringify 16M newlines"))
+
+;; jptr-parse decodes a 16 MB pointer of 8M ~0 escapes into one 8M-byte token of "~".
+(def jpath-pointer-parse () -> str
+  (match (jp/jptr-parse (cat "/" (rep "~0" 8000000)))
+    ((r/Ok toks) (verdict (and (fx= (length toks) 1) (reps? (car toks) "~" 8000000)) "jptr-parse 8M escapes"))
+    ((r/Err e) (verdict nil e))))
+
+;; jptr-escape writes 8M ~0 escapes.
+(def jpath-pointer-escape () -> str
+  (match (jp/jptr-escape (rep "~" 8000000))
+    ((r/Ok s) (verdict (reps? s "~0" 8000000) "jptr-escape 8M escapes"))
+    ((r/Err e) (verdict nil e))))
+
+;; jptr-format writes "/" and a token whose 8M slashes become ~1.
+(def jpath-pointer-format () -> str
+  (match (jp/jptr-format (list (rep "/a" 8000000)))
+    ((r/Ok s) (verdict (and (fx= (len s) 24000001) (string-eq-at s 0 "/~1a~1a") (string-eq-at s 23999998 "~1a"))
+                       "jptr-format 8M escapes"))
+    ((r/Err e) (verdict nil e))))
+
+;; jpath-format-path writes a member name of 5M control bytes as 30 MB of \u0001.
+(def jpath-path-format () -> str
+  (verdict (fx= (ok-len (jp/jpath-format-path (list (ctl)))) 30000005) "jpath-format-path control bytes"))
+
+;; jpath-query-paths renders the normalized path of a member whose name is 5M control bytes.
+(def jpath-query-paths () -> str
+  (match (jp/jpath-query-paths "$.*" (jp/JObj (map (ctl) (jp/JInt 1))))
+    ((r/Ok ps) (verdict (and (fx= (length ps) 1) (fx= (len (car (car ps))) 30000005)
+                             (string-eq-at (car (car ps)) 0 "$['\\u0001"))
+                        "jpath-query-paths control-byte name"))
+    ((r/Err e) (verdict nil e))))
+
+;; jpath-compile-opts decodes a 16 MB name literal of 8M \n escapes (max-query-bytes at its 16 MiB cap) and selects
+;; the member it names.
+(def jpath-query-literal () -> str
+  (match (jp/jpath-opts 16777216 256 100000 1000000)
+    ((r/Err e) (verdict nil e))
+    ((r/Ok o)
+     (match (jp/jpath-compile-opts (cat "$['" (rep "\\n" 8000000) "']") o)
+       ((r/Err e) (verdict nil e))
+       ((r/Ok q)
+        (match (jp/jpath-select q (jp/JObj (map (rep "\n" 8000000) (jp/JInt 7))))
+          ((r/Ok vs) (verdict (and (fx= (length vs) 1) (jp/jval-equal? (car vs) (jp/JInt 7))) "jpath literal 8M escapes"))
+          ((r/Err e) (verdict nil e))))))))
+
+;; jpatch-parse validates a 16 MB patch whose path holds 8M ~1 escapes.
+(def jpath-patch-parse () -> str
+  (match (jp/jpatch-parse (cat "[{\"op\":\"add\",\"path\":\"/" (rep "~1" 8000000) "\",\"value\":1}]"))
+    ((r/Ok ops) (verdict (fx= (length ops) 1) "jpatch-parse 8M escapes"))
+    ((r/Err e) (verdict nil e))))
+
+;; jpatch-apply adds the member named by 8M ~1 escapes (8M slashes) to an empty object.
+(def jpath-patch-apply () -> str
+  (match (jp/jpatch-apply (jp/JObj (map)) (list (jp/PAdd (cat "/" (rep "~1" 8000000)) (jp/JInt 1))))
+    ((r/Ok (jp/JObj m)) (verdict (and (fx= (len m) 1) (reps? (car (map-keys m)) "/" 8000000)) "jpatch-apply 8M escapes"))
+    ((r/Ok _) (verdict nil "jpatch-apply result is not an object"))
+    ((r/Err e) (verdict nil e))))
+
+;; The first failing case's message, or JPATH_MEM_OK when every case passes.
+(def- run-all ((cases (list (fn () str)))) -> str
+  (if (null cases)
+    "JPATH_MEM_OK"
+    (let ((res (funcall (car cases))))
+      (if (equal res "JPATH_MEM_OK") (run-all (cdr cases)) res))))
+
+;; Runs every case in one process (heap bounds are checked per case by tests/run_pkg_test.aln).
+(def main () -> str
+  (run-all (list jpath-stringify-ctl jpath-stringify-newlines jpath-pointer-parse jpath-pointer-escape
+                 jpath-pointer-format jpath-path-format jpath-query-paths jpath-query-literal jpath-patch-parse
+                 jpath-patch-apply)))

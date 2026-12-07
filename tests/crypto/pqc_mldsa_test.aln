@@ -1,7 +1,7 @@
 ;;; Pure ML-DSA regressions and hex RPC for the OpenSSL differential oracle.
-(import exp.crypto :as c)
-(import exp.crypto_mldsa :as m)
-(import exp.crypto_mldsa_ntt :as n)
+(import crypto :as c)
+(import crypto_mldsa :as m)
+(import crypto_mldsa_ntt :as n)
 (import result :as res)
 
 ;; Decode a hex fixture or fail the test on invalid input.

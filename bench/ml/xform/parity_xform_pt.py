@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 """parity_xform_pt.py -- strict per-kernel numerical parity of the XFORM fused-Transformer kernel pack
-(ext/ml/rt_cuda_xform_ops.h, client lib/exp/ml/cuda_xform_ops.aln) against PyTorch f32 on CUDA.
+(ext/ml/rt_cuda_xform_ops.h, client lib/ml/cuda_xform_ops.aln) against PyTorch f32 on CUDA.
 
 Single command (generates inputs + PyTorch references, compiles and runs parity_xform.aln once per
 kernel group under the shared GPU0 flock, then compares every output):

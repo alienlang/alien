@@ -5,10 +5,10 @@
 ;;; 200K part, 800K partsupp, 10K supplier, 25 nation, 5 region).
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.aql :as aql)
-(import exp.dw.aql_exec_par :as spar)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.aql :as aql)
+(import dw.aql_exec_par :as spar)
 
 (def- mk-schema ((nm str) (cols (list s/DwColDef))) -> s/DwSchema
   (match (s/dw-make-schema nm (s/dw-pvec-from-list cols) (pvec-empty))

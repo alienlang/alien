@@ -1,12 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; Real PyTorch checkpoint -> native import -> live CPU plan parity. No safetensors pip dependency.
 ;;; Run from the repository root; ALIEN_SERVE_BENCH_PYTHON can select a torch-enabled venv.
-(import exp.ml.pt_import :as pt)
-(import exp.ml.num :as num)
-(import exp.sjson :as json)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.str :as sx)
+(import ml.pt_import :as pt)
+(import ml.num :as num)
+(import sjson :as json)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import str :as sx)
 
 ;; Fails a test with a single useful assertion message.
 (def- check ((label str) (passed bool)) -> bool

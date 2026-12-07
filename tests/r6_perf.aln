@@ -1,0 +1,87 @@
+#!/usr/bin/env alien-run
+;;; Deterministic -O2 workloads for paired native `perf stat -r 5 -e instructions:u` measurements.
+;;; Compile once with --lib-dir lib --file this-file --bin ELF; measure ELF <workload>.
+
+(import bench :as b)
+(import json :as j)
+(import jsonrpc :as rpc)
+(import sjson :as sj)
+(import sse :as sse)
+(import str :as s)
+(import testkit :as tk)
+
+;; Processes the same input repeatedly and retains a checksum so the work cannot disappear.
+(def- (run-work a) ((f (fn (a) i64)) (input a) (n i64) (checksum i64)) -> i64
+  (if (fx= n 0)
+    checksum
+    (run-work f input (fx- n 1) (fx+ checksum (f input)))))
+
+;; A representative object with long ASCII, Unicode, escapes, numerics, and nested containers.
+(def- json-input () -> str
+  (cat "{\"message\":\"" (s/repeat "The quick brown fox jumped over the lazy dog. " 8)
+       "\\n雪\\u0021\",\"items\":[1,100,-1048576,3.25,999999999999999999,1152921504606846976,\"alpha beta gamma\"],"
+       "\"meta\":{\"job\":\"scripting benchmark\",\"ok\":true,\"note\":null}}"))
+
+;; Exercises permissive JSON parsing with a checksum on a decoded string.
+(def json-parse () -> i64
+  (run-work (lambda ((src str)) -> i64 (len (get (cdr (j/parse src)) "message"))) (json-input) 4000 0))
+
+;; Exercises permissive JSON encoding with input decoding outside the measured loop.
+(def json-encode () -> i64
+  (run-work (lambda (v) (len (j/stringify v))) (cdr (j/parse (json-input))) 4000 0))
+
+;; Exercises strict decoding on the same wire representation as the permissive parser.
+(def sjson-parse () -> i64
+  (run-work (lambda ((src str)) -> i64 (len (get (cdr (sj/decode src)) "message"))) (json-input) 4000 0))
+
+;; Exercises strict encoding on numbers, strings, and nested containers.
+(def sjson-encode () -> i64
+  (run-work (lambda (v) (len (sj/encode v))) (cdr (sj/decode (json-input))) 4000 0))
+
+;; Uses both ordinary tokens and empty fields, including a long trailing whitespace run.
+(def strings () -> i64
+  (run-work (lambda ((text str)) -> i64
+              (len (s/join-nonempty (s/split-str (s/replace-all (s/trim text) "alpha" "ALPHA") "|") ",")))
+            (cat " \t" (s/repeat "alpha|beta|| gamma|" 16) (s/repeat " \t\r\n" 32))
+            4000 0))
+
+;; Parses a mixed-ending stream of comment, id, and long data lines.
+(def sse-events () -> i64
+  (run-work (lambda ((wire str)) -> i64 (len (sse/parse-events wire)))
+            (s/repeat (cat ": ping\r\nid: 42\rdata: " (json-input) "\n\n") 24) 300 0))
+
+;; Validates and encodes nested request params, then parses the reply-shaped wire representation.
+(def rpc-frame () -> i64
+  (run-work (lambda (params)
+              (len (get (cdr (rpc/parse-frame (rpc/encode-request 42 "items/list" params))) "method")))
+            (cdr (j/parse (json-input))) 2500 0))
+
+;; Extracts and deduplicates explicit skips and a legacy summary from mixed log output.
+(def testkit-scan () -> i64
+  (run-work (lambda ((text str)) -> i64 (len (tk/skip-scan text)))
+            (cat (s/repeat " [RUN] everything worked\n [SKIP] /tmp/shard/test: tool not found\r\n" 96)
+                 "elf_vs_gas=SKIPPED(as not found)\n") 1500 0))
+
+;; Summarizes unsorted floating-point timing samples, including ties.
+(def bench-median () -> i64
+  (run-work (lambda ((samples (list f64))) -> i64 (if (f64= (b/median-f64 samples) 8.0) 1 0))
+            '(9.0 2.0 6.0 11.0 8.0 14.0 1.0 5.0 18.0 5.0 9.0 10.0 7.0 12.0 7.0) 10000 0))
+
+;; Selects exactly one workload so process-scoped counters exclude the other workloads.
+(def xa-cli-main () -> i64 !io
+  (let ((args (cdr (sys-argv))))
+    (if (or (null args) (not (null (cdr args))))
+      (error "expected exactly one workload name")
+      (print
+        (cond
+          ((equal (car args) "json-parse") (json-parse))
+          ((equal (car args) "json-encode") (json-encode))
+          ((equal (car args) "sjson-parse") (sjson-parse))
+          ((equal (car args) "sjson-encode") (sjson-encode))
+          ((equal (car args) "strings") (strings))
+          ((equal (car args) "sse-events") (sse-events))
+          ((equal (car args) "rpc-frame") (rpc-frame))
+          ((equal (car args) "testkit-scan") (testkit-scan))
+          ((equal (car args) "bench-median") (bench-median))
+          (t (error "unknown workload"))))))
+  0)

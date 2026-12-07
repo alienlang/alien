@@ -1,11 +1,11 @@
 ;;; Functional regressions for numerical edge cases in model layers and optimizers.
 
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.num :as num)
-(import exp.ml.autograd :as ag)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.num :as num)
+(import ml.autograd :as ag)
 
 ;; Requires a property so failures identify the numerical contract that changed.
 (def- check ((label str) (ok bool)) -> bool

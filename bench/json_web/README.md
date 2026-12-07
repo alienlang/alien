@@ -21,19 +21,19 @@ Each run writes `results.json` (medians, the raw series, `ALLOC_BYTES` from `ALI
 
 | Key | Input and operation | Arms |
 |---|---|---|
-| `json` | Parse and re-serialize a 2,090,290-byte nested API payload (3,729 orders: strings with and without escapes and UTF-8, integers, floats, arrays, objects) to canonical compact JSON with sorted keys, through `exp.json`. | Alien, C, Rust, Go, Node, Python |
-| `sjson` | The same document through `exp.sjson` `decode` and `encode`. | Alien, C, Rust, Go, Node, Python |
-| `jsonl` | Stream 50,000 log records (13,695,104 bytes), keep `warn`/`error` levels, HTTP status >= 500 or latency >= 950 ms, and emit the 15,756 kept records as JSON Lines (`exp.jsonl` `fold-lines` and `encode-lines`). | Alien, C, Rust, Go, Node, Python |
-| `jsonrpc` | Parse, validate, dispatch and encode 50,000 JSON-RPC 2.0 lines (requests, notifications, invalid versions, unknown methods and a 3-frame batch every 40th line) with `exp.jsonrpc` `dispatch-frame`. | Alien, Go, Node, Python |
-| `sse` | Parse a 50,000-chunk OpenAI-style Server-Sent Events stream (content deltas, two tool calls, keep-alive comments, ids, a final stop chunk and `[DONE]`) with `exp.sse` `parse-openai-stream`, then serialize the accumulated choice. | Alien, Go, Node, Python |
-| `jwt-hs256` | Sign and verify 20,000 HS256 JWTs (`exp.webauth`), checking `exp`/`nbf` at a fixed time. | Alien, Go, Node, Python |
+| `json` | Parse and re-serialize a 2,090,290-byte nested API payload (3,729 orders: strings with and without escapes and UTF-8, integers, floats, arrays, objects) to canonical compact JSON with sorted keys, through `json`. | Alien, C, Rust, Go, Node, Python |
+| `sjson` | The same document through `sjson` `decode` and `encode`. | Alien, C, Rust, Go, Node, Python |
+| `jsonl` | Stream 50,000 log records (13,695,104 bytes), keep `warn`/`error` levels, HTTP status >= 500 or latency >= 950 ms, and emit the 15,756 kept records as JSON Lines (`jsonl` `fold-lines` and `encode-lines`). | Alien, C, Rust, Go, Node, Python |
+| `jsonrpc` | Parse, validate, dispatch and encode 50,000 JSON-RPC 2.0 lines (requests, notifications, invalid versions, unknown methods and a 3-frame batch every 40th line) with `jsonrpc` `dispatch-frame`. | Alien, Go, Node, Python |
+| `sse` | Parse a 50,000-chunk OpenAI-style Server-Sent Events stream (content deltas, two tool calls, keep-alive comments, ids, a final stop chunk and `[DONE]`) with `sse` `parse-openai-stream`, then serialize the accumulated choice. | Alien, Go, Node, Python |
+| `jwt-hs256` | Sign and verify 20,000 HS256 JWTs (`webauth`), checking `exp`/`nbf` at a fixed time. | Alien, Go, Node, Python |
 | `jwt-eddsa` | Sign and verify 1,000 EdDSA (Ed25519) JWTs. | Alien, Go, Node |
-| `semver` | Parse 50,000 SemVer 2.0.0 versions, stable-sort them by precedence and format them (`exp.semver`). | Alien, Go, Node, Python |
-| `glob` | Match 50,000 paths against 12 path-aware glob patterns (`**/`, braces, classes) and emit one bitmap line per pattern (`exp.glob`). | Alien, Go, Node, Python |
+| `semver` | Parse 50,000 SemVer 2.0.0 versions, stable-sort them by precedence and format them (`semver`). | Alien, Go, Node, Python |
+| `glob` | Match 50,000 paths against 12 path-aware glob patterns (`**/`, braces, classes) and emit one bitmap line per pattern (`glob`). | Alien, Go, Node, Python |
 
 `fixtures.aln` generates every input deterministically; `goldens.json` pins each fixture's length and SHA-256, the full SHA-256 of each workload's canonical output and a timed-call signature (output length and a sampled checksum). Before any timing, every arm writes its complete output to a private verification file that must match the pinned SHA-256; each timed call then prints the signature, which is checked again. Fixture keys are sorted and floats always carry a fraction, so the comparators' canonical output matches byte for byte (Go uses `SetEscapeHTML(false)`).
 
-Measurements include process startup and one input read from a warm page cache, but not compilation or verification-file writes. Every arm runs pinned to one CPU, one process at a time, with the starting arm rotated each round; the `bench/exp_xlang/timer.c` `wait4` adapter records wall time, user plus system CPU time and peak RSS, and each arm also reports its in-process library time. Interpreters are called by absolute path so no wrapper runs inside a timed process.
+Measurements include process startup and one input read from a warm page cache, but not compilation or verification-file writes. Every arm runs pinned to one CPU, one process at a time, with the starting arm rotated each round; the `bench/xlang/timer.c` `wait4` adapter records wall time, user plus system CPU time and peak RSS, and each arm also reports its in-process library time. Interpreters are called by absolute path so no wrapper runs inside a timed process.
 
 ## Differential check
 

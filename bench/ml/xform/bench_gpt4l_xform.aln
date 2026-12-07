@@ -1,6 +1,6 @@
 ;;; bench/ml/xform/bench_gpt4l_xform.aln -- GPT-4L training step on the fused Transformer kernel pack
 ;;;
-;;; Hand-scheduled fwd + bwd + clip_grad_norm(1.0) + AdamW of the exact exp.ml.nn MiniGPT at the
+;;; Hand-scheduled fwd + bwd + clip_grad_norm(1.0) + AdamW of the exact ml.nn MiniGPT at the
 ;;; GPT-4L config (V=512, d=256, h=8, L=4, ff=1024, B=8, S=128) using XFORM_* fused kernels and
 ;;; strided cuBLAS (XFORM_GEMM), captured into ONE static CUDA Graph. Parameters, gradients and
 ;;; Adam moments live in single flat f32 slots (one fused AdamW launch); bf16 mode keeps f32 master
@@ -10,11 +10,11 @@
 ;;; Usage: bench_gpt4l_xform --call main -- [--data DIR] [--rt PATH] [--attn auto|fused|bmm|both]   (DIR = output of gpt4l_ref_pt.py,
 ;;;        default /tmp/alien-swarm/s2-work/gpt4l_data; then gpt4l_ref_pt.py DIR --check)
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.bin_codec :as bc)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.bin_codec :as bc)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

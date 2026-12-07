@@ -7,8 +7,8 @@
 ;;;   3. `alien-ir-verify --file` accepts it.
 ;;; Usage: ./tests/multi_target/w10_nhr_cold_call_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; The regression source whose functions this test inspects (xfn_N numbers its definitions in order).
 (def- w10t-src () -> str "tests/regress/w10_nhr_cold_call.aln")

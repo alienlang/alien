@@ -1,5 +1,5 @@
 ;;; Direct regression for the packed-window decoder, independent of the Parquet writer's run heuristics.
-(import exp.parquet_bits :as bits)
+(import parquet_bits :as bits)
 
 ;; Generates varying fields, including high bits, for every width and group boundary.
 (def- item ((i i64) (mask i64)) -> i64

@@ -1,0 +1,145 @@
+;;; lib/web/aml.aln -- Phase 2 AlienWeb AML Dual-Serve Integration (opaque SafeAml, resp-aml-text,
+;;; resp-aml-bin, and RFC 9110 §12.5.1 Accept content negotiation with unconditional Vary: Accept).
+;;; 100% pure (--caps none --strict-types), zero !dyn. Strictly additive; zero changes to existing web modules.
+;;; Specification: docs/ALIEN-BROWSER-DESIGN.md §6.
+
+(module web.aml
+  (export AML-MIME-BIN AML-MIME-SEXP
+          SafeAml safeaml-p safeaml-text safeaml-bin safeaml-risk-tier safeaml-sha256
+          safe-aml-seal resp-aml-text resp-aml-bin
+          accept-parse-q web-negotiate-aml)
+
+  (import result :as res)
+  (import web.types :as wt)
+  (import web.html :as html)
+  (import browser.sec_url :as u)
+  (import browser.aml_ast :as ast)
+  (import browser.aml_parse :as ap)
+  (import browser.aml_bin :as ab)
+  (import browser.sec_validate :as sv)
+
+  ;; Canonical AML wire MIME types.
+  (def AML-MIME-BIN () -> str "application/vnd.alien.aml+bin")
+  (def AML-MIME-SEXP () -> str "application/vnd.alien.aml+sexp; charset=utf-8")
+
+  ;; Opaque server-validated AML representation (advisory serialization hygiene; clients always re-audit).
+  ;; Constructor make-safeaml is intentionally NOT exported so SafeAml can only be minted via safe-aml-seal.
+  (struct SafeAml
+    (text str)
+    (bin str)
+    (risk-tier i64)
+    (sha256 str))
+
+  ;; Parse, statically security-audit, and canonically encode an .aml source document into opaque SafeAml.
+  (def safe-aml-seal ((src str) (origin u/Origin) (apol sv/AuditPolicy)) -> (res/Result SafeAml str)
+    (match (ap/aml-parse-opts src (sv/auditpolicy-limits apol))
+      ((res/Err e) (res/Err e))
+      ((res/Ok doc)
+       (let ((rep (sv/aml-sec-audit doc origin apol)))
+         (if (not (sv/secreport-ok rep))
+           (res/Err "ERR_SEC_AUDIT: server refuses to seal unsafe AML document")
+           (match (ab/aml-encode-bin doc (sv/secreport-risk-tier rep))
+             ((res/Err e) (res/Err e))
+             ((res/Ok bin)
+              (res/Ok (make-safeaml src bin (sv/secreport-risk-tier rep) (sha256 bin))))))))))
+
+  ;; Build HTTP response for .aml text matching web.types (status, headers, doc) convention + nosniff.
+  (def resp-aml-text ((status i64) (headers (list (pair str str))) (doc SafeAml)) -> wt/WebResp
+    (let* ((r0 (wt/make-webresp status headers nil (wt/RespBytes (safeaml-text doc)) nil))
+           (r1 (wt/resp-with-header r0 "content-type" (AML-MIME-SEXP))))
+      (wt/resp-with-header r1 "x-content-type-options" "nosniff")))
+
+  ;; Build HTTP response for .amlb binary slab matching web.types convention + nosniff.
+  (def resp-aml-bin ((status i64) (headers (list (pair str str))) (doc SafeAml)) -> wt/WebResp
+    (let* ((r0 (wt/make-webresp status headers nil (wt/RespBytes (safeaml-bin doc)) nil))
+           (r1 (wt/resp-with-header r0 "content-type" (AML-MIME-BIN))))
+      (wt/resp-with-header r1 "x-content-type-options" "nosniff")))
+
+  ;; Trim leading and trailing ASCII space/tab (OWS).
+  (def- trim-l ((s str) (i i64) (n i64)) -> i64
+    (if (and (< i n) (or (= (byte s i) 32) (= (byte s i) 9))) (trim-l s (+ i 1) n) i))
+
+  (def- trim-r ((s str) (i i64)) -> i64
+    (if (and (> i 0) (or (= (byte s (- i 1)) 32) (= (byte s (- i 1)) 9))) (trim-r s (- i 1)) i))
+
+  (def- trim-ows ((s str)) -> str
+    (let* ((n (len s)) (a (trim-l s 0 n)) (b (trim-r s n)))
+      (if (>= a b) "" (sub s a b))))
+
+  ;; Split string on single ASCII delimiter byte.
+  (def- split-ch-go ((s str) (i i64) (st i64) (n i64) (ch i64) (acc (list str))) -> (list str)
+    (cond
+      ((>= i n) (reverse (cons (sub s st n) acc)))
+      ((= (byte s i) ch)
+       (split-ch-go s (+ i 1) (+ i 1) n ch (cons (sub s st i) acc)))
+      (t (split-ch-go s (+ i 1) st n ch acc))))
+
+  ;; Parse RFC 9110 qvalue ("0".."1" with up to 3 decimal digits) into milli-units 0..1000, or -1 if malformed.
+  (def- parse-q-frac ((s str) (i i64) (n i64) (mult i64) (acc i64)) -> i64
+    (cond
+      ((>= i n) acc)
+      ((<= mult 0) -1)
+      (t
+       (let ((b (byte s i)))
+         (if (or (< b 48) (> b 57))
+           -1
+           (parse-q-frac s (+ i 1) n (/ mult 10) (+ acc (* (- b 48) mult))))))))
+
+  (def- parse-qval ((s str)) -> i64
+    (let ((n (len s)))
+      (cond
+        ((= n 0) -1)
+        ((equal s "1") 1000)
+        ((and (>= n 2) (equal (sub s 0 2) "1."))
+         (let ((f (parse-q-frac s 2 n 100 0))) (if (= f 0) 1000 -1)))
+        ((equal s "0") 0)
+        ((and (>= n 2) (equal (sub s 0 2) "0.")) (parse-q-frac s 2 n 100 0))
+        (t -1))))
+
+  ;; Extract quality weight (0..1000, default 1000, -1 if malformed) from media-range parameters.
+  (def- params-q-loop ((ps (list str))) -> i64
+    (if (null ps)
+      1000
+      (let* ((p (trim-ows (car ps)))
+             (n (len p)))
+        (if (and (>= n 2) (or (= (byte p 0) 113) (= (byte p 0) 81)) (= (byte p 1) 61))
+          (parse-qval (trim-ows (sub p 2 n)))
+          (params-q-loop (cdr ps))))))
+
+  ;; Parse exact quality weight (0..1000; 0 means explicitly unacceptable / absent) for an exact media type
+  ;; across all Accept header values. Wildcards (*/* and application/*) NEVER match AML media types!
+  (def- scan-accept-items ((items (list str)) (target-lo str) (best i64)) -> i64
+    (if (null items)
+      best
+      (let* ((parts (split-ch-go (car items) 0 0 (len (car items)) 59 nil))
+             (mtype (bytes-ascii-downcase (trim-ows (if (null parts) "" (car parts)))))
+             (q (if (null parts) -1 (params-q-loop (cdr parts)))))
+        (if (and (equal mtype target-lo) (>= q 0))
+          ;; Explicit q=0 overrides or stays 0; highest valid q wins for duplicate exact entries.
+          (scan-accept-items (cdr items) target-lo (if (= q 0) 0 (if (> q best) q best)))
+          (scan-accept-items (cdr items) target-lo best)))))
+
+  (def- scan-accept-hdrs ((hs (list str)) (target-lo str) (best i64)) -> i64
+    (if (null hs)
+      best
+      (let* ((items (split-ch-go (car hs) 0 0 (len (car hs)) 44 nil))
+             (b1 (scan-accept-items items target-lo best)))
+        (scan-accept-hdrs (cdr hs) target-lo b1))))
+
+  ;; Return exact RFC 9110 quality weight (0..1000) for `exact-mime` across all request Accept headers.
+  (def accept-parse-q ((req wt/WebReq) (exact-mime str)) -> i64
+    (let ((hs (wt/req-headers-all req "accept")))
+      (if (null hs) 0 (scan-accept-hdrs hs (bytes-ascii-downcase exact-mime) 0))))
+
+  ;; RFC 9110 §12.5.1 dual-serve content negotiation with unconditional `Vary: Accept`.
+  ;; Selects .amlb or .aml ONLY on exact media-type match with q > 0; wildcards (*/*) ALWAYS fall back to SafeHtml!
+  (def web-negotiate-aml ((req wt/WebReq) (status i64) (headers (list (pair str str)))
+                          (aml-doc SafeAml) (html-fallback html/SafeHtml)) -> wt/WebResp
+    (let* ((q-bin (accept-parse-q req "application/vnd.alien.aml+bin"))
+           (q-sexp (accept-parse-q req "application/vnd.alien.aml+sexp"))
+           (base-resp
+             (cond
+               ((and (> q-bin 0) (>= q-bin q-sexp)) (resp-aml-bin status headers aml-doc))
+               ((> q-sexp 0) (resp-aml-text status headers aml-doc))
+               (t (wt/resp-html-safe status headers html-fallback)))))
+      (wt/resp-with-header base-resp "vary" "Accept"))))

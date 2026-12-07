@@ -1,10 +1,10 @@
 ;;; Seeded bounded hostile-input properties for Wave 7 HTTP parsers and request codecs.
 (import result :as res)
-(import exp.compress_bytes :as b)
-(import exp.deflate :as df)
-(import exp.web.types :as wt)
-(import exp.web.http_cond :as hc)
-(import exp.web.compress_req :as dec)
+(import compress_bytes :as b)
+(import deflate :as df)
+(import web.types :as wt)
+(import web.http_cond :as hc)
+(import web.compress_req :as dec)
 
 ;; Reproduce each failing vector from a small deterministic seed.
 (def- step ((x i64)) -> i64 (fxand (fx+ (fx* x 1664525) 1013904223) 4294967295))

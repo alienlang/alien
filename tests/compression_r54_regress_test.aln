@@ -1,0 +1,140 @@
+;;; Round-54 regressions for the frame and member loops of lz4, zstd and deflate gzip. Runs with
+;;; --strict-types --caps none. main returns its marker; the *-many cases are PEAK_LIVE / ALLOC_BYTES gates.
+(import result :as res)
+(import deflate :as d)
+(import zstd :as z)
+(import lz4 :as l)
+
+;; Converts a trusted lowercase hex fixture without importing another library package.
+(def- hex-nibble ((b i64)) -> i64 (if (fx<= b 57) (fx- b 48) (fx- b 87)))
+
+;; Materializes a fixture's bytes in an affine buffer.
+(def- hex-loop ((s str) (i i64) (out !strbuf)) -> str
+  (if (fx= i (len s)) (strbuf-to-str out)
+    (hex-loop s (fx+ i 2) (strbuf-push-byte! out
+                          (fxor (fxshl (hex-nibble (byte s i)) 4) (hex-nibble (byte s (fx+ i 1))))))))
+
+;; Accepts the even-length constant hexadecimal strings used by the tests.
+(def- hex ((s str)) -> str (hex-loop s 0 (strbuf-new (fxshr (len s) 1))))
+
+;; Doubles s until n bytes are available, then truncates.
+(def- repeat-to ((s str) (n i64)) -> str
+  (cond ((fx= (len s) n) s) ((fx> (len s) n) (sub s 0 n)) (t (repeat-to (cat s s) n))))
+
+;; Requires an Ok result with exactly the wanted bytes.
+(def- expect ((label str) (r (res/Result str str)) (want str)) -> bool
+  (match r
+    ((res/Ok got) (if (equal got want) t (error (cat label ": decoded bytes differ (" (str (len got)) " bytes)"))))
+    ((res/Err msg) (error (cat label ": " msg)))))
+
+;; Requires an Err result carrying msg.
+(def- reject ((label str) (r (res/Result str str)) (msg str)) -> bool
+  (match r
+    ((res/Ok _) (error (cat label ": unexpected success")))
+    ((res/Err got) (if (equal got msg) t (error (cat label ": " got))))))
+
+;; An LZ4 frame header for flags flg, 64 KiB blocks and its descriptor checksum.
+(def- lz4-header ((flg i64)) -> str
+  (let ((dd (cat (bytes-byte flg) (hex "40"))))
+    (cat (hex "04224d18") dd (bytes-byte (fxshr (l/xxh32 dd) 8)))))
+
+;; A linked-block LZ4 frame whose second block starts with a match into the first block.
+(def- lz4-linked () -> str
+  (cat (lz4-header 64) (bytes-u32 2147483661) "ABCDEFGHIJKLM" (bytes-u32 9) (hex "030d00506162636465") (bytes-u32 0)))
+
+;; Decoded content of lz4-linked.
+(def- lz4-linked-text () -> str "ABCDEFGHIJKLMABCDEFGabcde")
+
+;; Literals of lz4-extended: 300 bytes, so the literal length needs the nibble 15 plus extension bytes 255 and 30.
+(def- lz4-extended-lits () -> str (repeat-to "0123456789abcdefghijklmnopqrstuvwxyz" 300))
+
+;; An independent-block LZ4 frame whose sequence uses extended (nibble 15) literal and match lengths: 300 literals, a
+;; 280-byte match at offset 300 (extension bytes 255 and 6), then 5 final literals (liblz4 decodes it identically).
+(def- lz4-extended () -> str
+  (let ((blk (cat (hex "ffff1e") (lz4-extended-lits) (hex "2c01ff0650") "VWXYZ")))
+    (cat (lz4-header 96) (bytes-u32 (len blk)) blk (bytes-u32 0))))
+
+;; Decoded content of lz4-extended.
+(def- lz4-extended-text () -> str
+  (cat (lz4-extended-lits) (sub (lz4-extended-lits) 0 280) "VWXYZ"))
+
+;; frame preceded by a skippable frame of n zero bytes, built in one affine buffer (strings may exceed 64 MiB here).
+(def- after-skippable ((frame str) (n i64)) -> str
+  (let* (((sb !strbuf) (strbuf-new (fx+ (fx+ n 8) (len frame))))
+         ((a !strbuf) (strbuf-push-str! sb (cat (hex "502a4d18") (bytes-u32 n))))
+         ((b !strbuf) (strbuf-push-byte! a 0))
+         ((c !strbuf) (strbuf-push-backref! b 1 (fx- n 1))))
+    (strbuf-to-str (strbuf-push-str! c frame))))
+
+;; LZ4 sequences located past input offset 2^27 decode: the old 27-bit cursor packing misparsed them, both for short
+;; lengths (lz4 span) and for extended ones (lz4_block extend-length).
+(def lz4-past-128mib () -> str
+  (let ((wire (after-skippable (cat (lz4-linked) (lz4-extended)) 134217728)))
+    (if (expect "LZ4 frames after a 128 MiB skippable frame" (l/frame-decompress wire)
+                (cat (lz4-linked-text) (lz4-extended-text)))
+      "COMPRESSION_R54_OK lz4-past-128mib" "FAIL lz4-past-128mib")))
+
+;; Joins of zero, one, two and three nonempty frames, with empty and skippable frames in between.
+(def- frame-joins () -> bool
+  (let* ((raw (hex "28b52ffd2003190000616263"))
+         (rle (hex "28b52ffd200c6300005a"))
+         (empty (hex "28b52ffd240001000099e9d851"))
+         (skip (hex "5f2a4d180300000058595a"))
+         (lz (lz4-linked))
+         (lz-empty (cat (lz4-header 96) (bytes-u32 2147483648) (bytes-u32 0))))
+    (and (expect "zstd one frame" (z/decompress (cat skip raw empty)) "abc")
+         (expect "zstd no data" (z/decompress (cat empty skip empty)) "")
+         (expect "zstd two frames" (z/decompress (cat raw empty rle)) "abcZZZZZZZZZZZZ")
+         (expect "zstd three frames" (z/decompress (cat raw rle skip raw)) "abcZZZZZZZZZZZZabc")
+         (reject "zstd shared cap" (z/decompress-limits (cat raw rle raw) 17 8388608) "compression: output exceeds limit")
+         (expect "lz4 one frame" (l/frame-decompress (cat lz-empty lz)) (lz4-linked-text))
+         (expect "lz4 three frames" (l/frame-decompress (cat lz lz-empty lz skip lz))
+                 (cat (lz4-linked-text) (lz4-linked-text) (lz4-linked-text)))
+         (expect "lz4 no data" (l/frame-decompress lz-empty) "")
+         (expect "lz4 extended lengths" (l/frame-decompress (cat (lz4-extended) lz))
+                 (cat (lz4-extended-text) (lz4-linked-text))))))
+
+;; Gzip members join in order around empty members, and the shared CRC table serves short and long members.
+(def- member-joins () -> bool
+  (let* ((a (d/gzip-compress "a"))
+         (e (d/gzip-compress ""))
+         (bc (d/gzip-compress "bc"))
+         (long (repeat-to "0123456789abcdef-" 5000))
+         (glong (d/gzip-compress long))
+         ;; FEXTRA "ex", FNAME, FCOMMENT and FHCRC: the 16-bit header CRC sits at bytes 27..28.
+         (hcrc (match (d/gzip-compress-opts "xyz" 6 (d/make-gzipopts "name" "comment" "ex" 7 t))
+                 ((res/Ok w) w) ((res/Err m) (error m))))
+         (bad-hcrc (cat (sub hcrc 0 27) (bytes-byte (fxxor (byte hcrc 27) 1)) (sub hcrc 28 (len hcrc)))))
+    (and (expect "gzip one member" (d/gzip-decompress a) "a")
+         (expect "gzip empty members only" (d/gzip-decompress (cat e e)) "")
+         (expect "gzip joins around empty members" (d/gzip-decompress (cat e a e bc e)) "abc")
+         (expect "gzip three members" (d/gzip-decompress (cat a glong bc)) (cat "a" long "bc"))
+         (expect "gzip header crc member" (d/gzip-decompress (cat hcrc a hcrc)) "xyzaxyz")
+         (reject "gzip header crc mismatch" (d/gzip-decompress (cat a bad-hcrc)) "gzip: header crc mismatch")
+         (reject "gzip shared cap" (d/gzip-decompress-limit (cat a bc a) 3) "deflate: output exceeds limit")
+         (reject "gzip member crc" (d/gzip-decompress (cat a (sub bc 0 (fx- (len bc) 8)) (bytes-u32 0) (bytes-u32 2)))
+                 "gzip: crc-32 mismatch"))))
+
+;; 4 MiB of one-byte zstd frames (single segment, raw block).
+(def zstd-many () -> str
+  (let* ((one (cat (hex "28b52ffd2001") (hex "090000") "x"))
+         (wire (repeat-to one (fx* (len one) 419430))))
+    (if (expect "419430 zstd frames" (z/decompress wire) (repeat-to "x" 419430)) "COMPRESSION_R54_OK zstd-many" "FAIL")))
+
+;; 4 MiB of one-byte LZ4 frames (one stored block each).
+(def lz4-many () -> str
+  (let* ((one (cat (lz4-header 96) (bytes-u32 2147483649) "x" (bytes-u32 0)))
+         (wire (repeat-to one (fx* (len one) 262144))))
+    (if (expect "262144 lz4 frames" (l/frame-decompress wire) (repeat-to "x" 262144)) "COMPRESSION_R54_OK lz4-many" "FAIL")))
+
+;; 4 MiB of one-byte gzip members (fixed Huffman blocks): each member used to rebuild the fixed decode tables
+;; and the CRC table (about 23 KB of allocation and 14 us per member) and keep a list cell plus string.
+(def gzip-many () -> str
+  (let* ((one (d/gzip-compress-level "x" 9))
+         (n (fx/ 4194304 (len one)))
+         (wire (repeat-to one (fx* (len one) n))))
+    (if (expect "tiny gzip members" (d/gzip-decompress wire) (repeat-to "x" n)) "COMPRESSION_R54_OK gzip-many" "FAIL")))
+
+;; Pure functional checks (the 128 MiB and many-frame gates run as separate cases).
+(def main () -> str
+  (if (and (frame-joins) (member-joins)) "COMPRESSION_R54_OK ALL_TESTS_PASSED" "FAIL compression r54"))

@@ -6,10 +6,10 @@
 ;;; AllGather runs asynchronously on a dedicated comm_stream with CUevent synchronization.
 ;;; Fwd/bwd per-layer compute uses FlashAttention-2 BF16, fused RMSNorm+residual, and SwiGLU.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_streams :as cs)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_streams :as cs)
 
 ;; Unwraps (ok . v) or aborts with context label.
 (def- ok! ((label str) (r (pair sym any))) -> any

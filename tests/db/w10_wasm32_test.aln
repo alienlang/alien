@@ -30,8 +30,8 @@
 ;; Compile a test-only Wasm export that can thread affine state and real snapshots inside Alien.
 (def- txn-src ((module-name str)) -> str
   (cat "(import " module-name " :as e)\n"
-       "(import exp.db.store :as st)\n(import exp.db.types :as dbt)\n(import result :as r)\n"
-       "(import exp.db.embed_wasm_accounts :as acct)\n(import exp.db.btree :as bt)\n"
+       "(import db.store :as st)\n(import db.types :as dbt)\n(import result :as r)\n"
+       "(import db.embed_wasm_accounts :as acct)\n(import db.btree :as bt)\n"
        ";; Match ordered row contents and integer equality results after an overwrite.\n"
        "(def- accounts-match? ((fast st/DbSnap) (generic st/DbSnap)) -> bool\n"
        "  (and (equal (st/db-snap-all-rows fast 1) (st/db-snap-all-rows generic 1))\n"
@@ -317,7 +317,7 @@
 (def- run-profile ((dir str) (profile str) (js-path str) (node-bin str) (bun-bin str)) -> i64 (!io !fs !exec)
   (let* ((wasm-path (cat dir "/" profile ".wasm"))
          (src (cat dir "/" profile ".aln"))
-         (_w (write-file src (txn-src (cat "exp.db." profile))))
+         (_w (write-file src (txn-src (cat "db." profile))))
          (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "none"
                              "--strict-types" "-O2" "--lib-dir" "lib" "--file" src
                              "--out-obj" wasm-path) "")))
@@ -333,7 +333,7 @@
          (wasm (cat dir "/embed_wasm_host_rows.wasm"))
          (_w (write-file src (host-verify-js-src)))
          (bc (sys-exec (list "./build/alien" "--target" "wasm32" "--caps" "ffi" "--strict-types" "-O2"
-                             "--lib-dir" "lib" "--file" "lib/exp/db/embed_wasm_host_rows.aln"
+                             "--lib-dir" "lib" "--file" "lib/db/embed_wasm_host_rows.aln"
                              "--out-obj" wasm) "")))
     (if (not (fx= (at bc 0) 0))
       (progn (print (cat "[FAIL] host staging compile: " (at bc 2))) 1)

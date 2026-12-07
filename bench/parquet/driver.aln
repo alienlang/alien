@@ -1,6 +1,6 @@
 ;;; Parquet timed worker. Canonical full-column SHA-256 is outside the measured interval.
-(import exp.parquet :as pq)
-(import exp.crypto :as crypto)
+(import parquet :as pq)
+(import crypto :as crypto)
 (import result :as r)
 
 ;; Writes each decoded entry in its canonical physical representation, including every byte of binary values.

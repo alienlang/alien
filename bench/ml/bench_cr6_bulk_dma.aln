@@ -5,10 +5,10 @@
 ;;; ALIEN_ML_BENCH_BACKEND=cpu for a CPU-only run. Run under the designated GPU lock:
 ;;; build/alien -O2 --lib-dir lib --file bench/ml/bench_cr6_bulk_dma.aln --run main
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_bulk :as bulk)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import sh :as sh)
+(import str :as s)
 (import result :as r)
 
 ;; Bridge the legacy runtime Result at the benchmark boundary.

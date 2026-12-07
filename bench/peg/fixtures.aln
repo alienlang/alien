@@ -4,12 +4,12 @@
 ;;; Writes into <out-dir>:
 ;;;   json_2m.json   ~2.0 MiB realistic JSON array of structured telemetry records
 ;;;   arith_500k.txt ~500 KB realistic left-recursive arithmetic statement corpus
-;;;   json.pegbc     Exact compiled bytecode tables from exp.peg for the RFC 8259 JSON grammar
-;;;   arith.pegbc    Exact compiled bytecode tables from exp.peg for the left-recursive arithmetic grammar
+;;;   json.pegbc     Exact compiled bytecode tables from peg for the RFC 8259 JSON grammar
+;;;   arith.pegbc    Exact compiled bytecode tables from peg for the left-recursive arithmetic grammar
 
 (import result :as r)
-(import exp.peg :as peg)
-(import exp.peg_vm :as vm)
+(import peg :as peg)
+(import peg_vm :as vm)
 
 ;; Deterministic 31-bit LCG step.
 (def- rng-next ((s i64)) -> i64

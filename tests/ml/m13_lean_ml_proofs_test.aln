@@ -15,8 +15,8 @@
 ;;; Run from the repo root:
 ;;;   build/alien-run tests/ml/m13_lean_ml_proofs_test.aln [--require-lean] [--lean /abs/path/to/lean]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Proof modules checked by this driver, relative to the repo root.
 (def- proof-files () -> (list str)

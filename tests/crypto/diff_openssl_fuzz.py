@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Differential fuzzer: Alien exp.crypto + acr_tls vs OpenSSL 3.5.9 (libcrypto) & Python stdlib.
+"""Differential fuzzer: Alien crypto + acr_tls vs OpenSSL 3.5.9 (libcrypto) & Python stdlib.
 
 Python is used solely to call OpenSSL 3.x libcrypto via ctypes as an independent external oracle.
 Generates 7,020 deterministic seeded test cases across 26 cryptographic operations and
@@ -907,7 +907,7 @@ def build_corpus(tmpdir: str):
             add("rsa_pkcs1_verify", [hex_tok(mod_bytes), str(exp), hex_tok(msg), hex_tok(sig[:-1])], ("EXACT", "BOOL 0"))
             add("rsa_pkcs1_verify", [hex_tok(mod_bytes), "3", hex_tok(msg), hex_tok(sig)], ("EXACT", "BOOL 0"))
 
-    # 23, 24, 25, 26. Bitsliced AES (exp.crypto_aes_ct) ECB & inc32 CTR, acr_tls Ed25519 sign/verify (CT scalar
+    # 23, 24, 25, 26. Bitsliced AES (crypto_aes_ct) ECB & inc32 CTR, acr_tls Ed25519 sign/verify (CT scalar
     # mod L). A separate RNG keeps the earlier corpus byte-identical.
     rng2 = random.Random(0xAE5C7)
     for i in range(400):

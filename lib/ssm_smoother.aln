@@ -1,0 +1,306 @@
+;;; State, cross-state and disturbance posterior moments without inverses of state covariances.
+(module ssm_smoother
+  (import result :as r)
+  (import control_num :as d)
+  (import ssm_kalman :as k)
+  (export SsmSmooth SsmDisturbance ssm-rts-smooth ssm-disturbance-smooth)
+
+  ;; Log likelihood, time-major smoothed states, state covariances, and lag-one covariances.
+  (type SsmSmooth (tuple f64 f64-vec f64-vec f64-vec))
+
+  ;; Process mean/covariance, observation mean/covariance, and Cov(v[t], x[t] | Y), including missing lanes.
+  (type SsmDisturbance (tuple f64-vec f64-vec f64-vec f64-vec f64-vec))
+
+  ;; Writes a complete contiguous block into its checked time-major destination.
+  (def- copy ((dst !f64-vec) (src f64-vec) (off i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) dst
+      (copy (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) n)))
+
+  ;; Copies a private packed range whose shape was checked at the SSM boundary.
+  (def- slice-into ((x f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx= i n) out
+      (slice-into x off (f64-vec-set out i (f64-vec-ref x (fx+ off i))) (fx+ i 1) n)))
+
+  ;; Makes a contiguous matrix or vector block from a checked trajectory.
+  (def- slice-lanes ((x f64-vec) (at0 i64) (n i64)) -> f64-vec
+    (slice-into x at0 (f64-vec-make n 0.0) 0 n))
+
+  ;; Computes X' N X, with rows indexed by the information state.
+  (def- quadratic ((x f64-vec) (info f64-vec) (rows i64) (cols i64)) -> f64-vec
+    (d/mat-t-mul x (d/mat-mul info x rows rows cols) cols rows cols))
+
+  ;; Packed finite state results, with lag index t representing Cov(x[t+1], x[t] | Y).
+  (def- states ((m k/SsmData) (tape f64-vec) (width i64) (i i64) (last i64) (ll f64)
+                (score f64-vec) (info f64-vec) (left f64-vec)
+                (means !f64-vec) (covs !f64-vec) (lags !f64-vec)) -> (r/Result SsmSmooth str)
+    (if (fx< i 0) (let (((z SsmSmooth) (vec ll means covs lags))) (r/Ok z))
+      (let* ((n (at m 0)) (nn (fx* n n)) (off (fx* i width)) (aoff (fx+ off (fx+ n nn)))
+             (poff (fx+ aoff n)) (loff (fx+ poff nn)) (goff (fx+ loff nn))
+             (p0 (slice-lanes tape (fx+ off n) nn))
+             (b (slice-lanes tape aoff n)) (v (slice-lanes tape poff nn))
+             (l (slice-lanes tape loff nn)) (g (slice-lanes tape goff n)) (u (slice-lanes tape (fx+ goff n) nn))
+             (r0 (f64-vec-add g (d/mat-t-vec l score n n)))
+             (n0 (d/mat-symmetrize (f64-vec-add u (quadratic l info n n)) n))
+             (fac (d/mat-sub (d/mat-eye n) (d/mat-mul p0 n0 n n n)))
+             (fv (d/mat-mul (at m 2) v n n n))
+             (mean (if (fx= i last) b (f64-vec-add b (d/mat-t-vec fv score n n))))
+             (cov (if (fx= i last) v (d/mat-symmetrize (d/mat-sub v (quadratic fv info n n)) n)))
+             (lag (if (fx= i last) (f64-vec-make 0 0.0) (d/mat-mul left fv n n n))))
+        (if (and (d/ctrl-vec-finite? mean) (d/ctrl-vec-finite? cov) (d/ctrl-vec-finite? lag)
+              (d/ctrl-vec-finite? r0) (d/ctrl-vec-finite? n0) (d/ctrl-vec-finite? fac))
+          (states m tape width (fx- i 1) last ll r0 n0 fac (copy means mean (fx* i n) 0 n)
+            (copy covs cov (fx* i nn) 0 nn) (copy lags lag (fx* i nn) 0 (f64-vec-len lag)))
+          (r/Err "ssm: state smoother overflow")))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Allocation-free backward pass: one flat workspace replaces the per-frame temporaries of `states`, and every dense
+  ;; product sums in ascending inner index from 0.0 as control_num does, so the results are bit-identical.
+  ;; ---------------------------------------------------------------------------
+
+  ;; Lane offset of a named workspace block (n*n lanes each; `row` spans six blocks for one tape row segment).
+  (defmacro blk (name nn)
+    `(fx* ,(case name ((f) 0) ((s0) 1) ((s1) 2) ((i0) 3) ((i1) 4) ((l0) 5) ((l1) 6) ((row) 7) ((lt) 13) ((t1) 14)
+             ((q1) 15) ((fvt) 16) ((t2) 17) ((q2) 18) ((mean) 19) ((cov) 20) ((lag) 21) ((tmp) 22) ((pn) 23) ((end) 24))
+          ,nn))
+
+  ;; Two rows of A (a0, a0 + inner) against four rows of B (b0 + j*inner): eight inner products of `left` unit-stride
+  ;; lanes, each ascending from 0.0 as control_num sums, stored as two output rows of four (row stride `cols`).
+  ;; Bumped lane pointers keep this short loop free of versioning prologues.
+  (def- dot24 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
+               (s0 f64) (s1 f64) (s2 f64) (s3 f64) (u0 f64) (u1 f64) (u2 f64) (u3 f64)) -> !f64-vec
+    (if (fx= left 0)
+      (let* (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1))
+             ((w2 !f64-vec) (f64-vec-set (f64-vec-set w1 (fx+ out 2) s2) (fx+ out 3) s3)) (o2 (fx+ out cols))
+             ((w3 !f64-vec) (f64-vec-set (f64-vec-set w2 o2 u0) (fx+ o2 1) u1)))
+        (f64-vec-set (f64-vec-set w3 (fx+ o2 2) u2) (fx+ o2 3) u3))
+      (let* ((x (f64-vec-ref w a0)) (y (f64-vec-ref w (fx+ a0 inner))) (b1 (fx+ b0 inner)) (b2 (fx+ b1 inner))
+             (c0 (f64-vec-ref w b0)) (c1 (f64-vec-ref w b1)) (c2 (f64-vec-ref w b2)) (c3 (f64-vec-ref w (fx+ b2 inner))))
+        (dot24 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out cols
+               (f64+ s0 (f64* x c0)) (f64+ s1 (f64* x c1)) (f64+ s2 (f64* x c2)) (f64+ s3 (f64* x c3))
+               (f64+ u0 (f64* y c0)) (f64+ u1 (f64* y c1)) (f64+ u2 (f64* y c2)) (f64+ u3 (f64* y c3))))))
+
+  ;; One row of A against four rows of B (row stride `inner`): four inner products in the same order, at out..out+3.
+  (def- dot14 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (s0 f64) (s1 f64) (s2 f64) (s3 f64)) -> !f64-vec
+    (if (fx= left 0)
+      (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)))
+        (f64-vec-set (f64-vec-set w1 (fx+ out 2) s2) (fx+ out 3) s3))
+      (let* ((x (f64-vec-ref w a0)) (b1 (fx+ b0 inner)) (b2 (fx+ b1 inner))
+             (t0 (f64+ s0 (f64* x (f64-vec-ref w b0)))) (t1 (f64+ s1 (f64* x (f64-vec-ref w b1))))
+             (t2 (f64+ s2 (f64* x (f64-vec-ref w b2)))) (t3 (f64+ s3 (f64* x (f64-vec-ref w (fx+ b2 inner))))))
+        (dot14 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out t0 t1 t2 t3))))
+
+  ;; Two rows of A against two rows of B: four inner products in the same order, stored as two output rows of two.
+  (def- dot22 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (cols i64)
+               (s0 f64) (s1 f64) (u0 f64) (u1 f64)) -> !f64-vec
+    (if (fx= left 0)
+      (let (((w1 !f64-vec) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)) (o2 (fx+ out cols)))
+        (f64-vec-set (f64-vec-set w1 o2 u0) (fx+ o2 1) u1))
+      (let* ((x (f64-vec-ref w a0)) (y (f64-vec-ref w (fx+ a0 inner))) (c0 (f64-vec-ref w b0))
+             (c1 (f64-vec-ref w (fx+ b0 inner))))
+        (dot22 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out cols
+               (f64+ s0 (f64* x c0)) (f64+ s1 (f64* x c1)) (f64+ u0 (f64* y c0)) (f64+ u1 (f64* y c1))))))
+
+  ;; One row of A against two rows of B: two inner products in the same order, stored at out and out+1.
+  (def- dot12 ((w !f64-vec) (a0 i64) (b0 i64) (inner i64) (left i64) (out i64) (s0 f64) (s1 f64)) -> !f64-vec
+    (if (fx= left 0) (f64-vec-set (f64-vec-set w out s0) (fx+ out 1) s1)
+      (let* ((x (f64-vec-ref w a0)) (t0 (f64+ s0 (f64* x (f64-vec-ref w b0))))
+             (t1 (f64+ s1 (f64* x (f64-vec-ref w (fx+ b0 inner))))))
+        (dot12 w (fx+ a0 1) (fx+ b0 1) inner (fx- left 1) out t0 t1))))
+
+  ;; One inner product of `left` unit-stride lanes, ascending from 0.0, stored at out.
+  (def- dot11 ((w !f64-vec) (a0 i64) (b0 i64) (left i64) (out i64) (s f64)) -> !f64-vec
+    (if (fx= left 0) (f64-vec-set w out s)
+      (let ((t0 (f64+ s (f64* (f64-vec-ref w a0) (f64-vec-ref w b0))))) (dot11 w (fx+ a0 1) (fx+ b0 1) (fx- left 1) out t0))))
+
+  ;; Product C = A B^T into the row-major rows x cols block at c, with A (rows x inner) and B (cols x inner) stored
+  ;; row-major, so every inner product reads two unit-stride rows; a vector is a one-row matrix. Outputs go in tiles
+  ;; of two rows by four columns, then two and one columns and a single row at the edges.
+  (def- mmt ((w !f64-vec) (a i64) (b i64) (c i64) (rows i64) (inner i64) (cols i64) (r i64) (j i64)) -> !f64-vec
+    (let ((pair (fx< (fx+ r 1) rows)))
+      (cond
+        ((fx>= r rows) w)
+        ((fx>= j cols) (mmt w a b c rows inner cols (fx+ r (if pair 2 1)) 0))
+        (t (let* ((ia (fx+ a (fx* r inner))) (ib (fx+ b (fx* j inner))) (out (fx+ c (fx+ (fx* r cols) j))))
+             (cond
+               ((and pair (fx<= (fx+ j 4) cols))
+                (mmt (dot24 w ia ib inner inner out cols 0.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
+               ((fx<= (fx+ j 4) cols) (mmt (dot14 w ia ib inner inner out 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 4)))
+               ((and pair (fx<= (fx+ j 2) cols))
+                (mmt (dot22 w ia ib inner inner out cols 0.0 0.0 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
+               ((fx<= (fx+ j 2) cols) (mmt (dot12 w ia ib inner inner out 0.0 0.0) a b c rows inner cols r (fx+ j 2)))
+               (pair (mmt (dot11 (dot11 w ia ib inner out 0.0) (fx+ ia inner) ib inner (fx+ out cols) 0.0)
+                          a b c rows inner cols r (fx+ j 1)))
+               (t (mmt (dot11 w ia ib inner out 0.0) a b c rows inner cols r (fx+ j 1)))))))))
+
+  ;; Lanes out[i] = x[i] + y[i] for i < n, in the operand order of f64-vec-add.
+  (def- vadd ((w !f64-vec) (x i64) (y i64) (out i64) (i i64) (n i64)) -> !f64-vec
+    (if (fx= i n) w
+      (let ((z (f64+ (f64-vec-ref w (fx+ x i)) (f64-vec-ref w (fx+ y i))))) (vadd (f64-vec-set w (fx+ out i) z) x y out (fx+ i 1) n))))
+
+  ;; One lane of x + y, or of x - y when `sub` is set (f64-vec-add and mat-sub operand order).
+  (defmacro lane-op (w x y k sub)
+    `(let ((u# (f64-vec-ref ,w (fx+ ,x ,k))) (v# (f64-vec-ref ,w (fx+ ,y ,k)))) (if ,sub (f64- u# v#) (f64+ u# v#))))
+
+  ;; out = sym(x + y), or sym(x - y) when `sub` is set, for n x n blocks in one pass, lane for lane as the elementwise
+  ;; kernel then mat-symmetrize: a pair is kept when equal, otherwise both lanes take 0.5 lower + 0.5 upper.
+  (def- vopsym ((w !f64-vec) (x i64) (y i64) (out i64) (n i64) (sub bool) (i i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx= i n) w)
+      ((fx= j i)
+       (let ((k (fx+ (fx* i n) i))) (vopsym (f64-vec-set w (fx+ out k) (lane-op w x y k sub)) x y out n sub (fx+ i 1) 0)))
+      (t (let* ((k1 (fx+ (fx* i n) j)) (k2 (fx+ (fx* j n) i)) (lo (lane-op w x y k1 sub)) (up (lane-op w x y k2 sub))
+                (z (if (f64= lo up) lo (f64+ (f64* 0.5 lo) (f64* 0.5 up)))))
+           (vopsym (f64-vec-set (f64-vec-set w (fx+ out k1) z) (fx+ out k2) z) x y out n sub i (fx+ j 1))))))
+
+  ;; out = I - M for n x n blocks (mat-sub of mat-eye, lane by lane).
+  (def- vident ((w !f64-vec) (m i64) (out i64) (n i64) (i i64)) -> !f64-vec
+    (if (fx= i (fx* n n)) w
+      (let ((z (f64- (if (fx= (fxmod i (fx+ n 1)) 0) 1.0 0.0) (f64-vec-ref w (fx+ m i)))))
+        (vident (f64-vec-set w (fx+ out i) z) m out n (fx+ i 1)))))
+
+  ;; Transpose the n x n block at a into the block at c.
+  (def- vtrans ((w !f64-vec) (a i64) (c i64) (n i64) (r i64) (j i64)) -> !f64-vec
+    (cond
+      ((fx= r n) w)
+      ((fx= j n) (vtrans w a c n (fx+ r 1) 0))
+      (t (let ((x (f64-vec-ref w (fx+ a (fx+ (fx* r n) j))))) (vtrans (f64-vec-set w (fx+ c (fx+ (fx* j n) r)) x) a c n r (fx+ j 1))))))
+
+  ;; Load n lanes of a packed vector at `from` into the workspace at `to`, four lanes per step.
+  (def- vload ((w !f64-vec) (src f64-vec) (from i64) (to i64) (i i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a (f64-vec-ref src (fx+ from i))) (b (f64-vec-ref src (fx+ from (fx+ i 1))))
+              (c (f64-vec-ref src (fx+ from (fx+ i 2)))) (d (f64-vec-ref src (fx+ from (fx+ i 3))))
+              ((w1 !f64-vec) (f64-vec-set (f64-vec-set w (fx+ to i) a) (fx+ to (fx+ i 1)) b)))
+         (vload (f64-vec-set (f64-vec-set w1 (fx+ to (fx+ i 2)) c) (fx+ to (fx+ i 3)) d) src from to (fx+ i 4) n)))
+      ((fx< i n) (vload (f64-vec-set w (fx+ to i) (f64-vec-ref src (fx+ from i))) src from to (fx+ i 1) n))
+      (t w)))
+
+  ;; Store n workspace lanes at `from` into an output vector at `to`, four lanes per step.
+  (def- vstore ((w &f64-vec) (from i64) (to i64) (i i64) (n i64) (out !f64-vec)) -> !f64-vec
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a (f64-vec-ref w (fx+ from i))) (b (f64-vec-ref w (fx+ from (fx+ i 1))))
+              (c (f64-vec-ref w (fx+ from (fx+ i 2)))) (d (f64-vec-ref w (fx+ from (fx+ i 3))))
+              ((o1 !f64-vec) (f64-vec-set (f64-vec-set out (fx+ to i) a) (fx+ to (fx+ i 1)) b)))
+         (vstore w from to (fx+ i 4) n (f64-vec-set (f64-vec-set o1 (fx+ to (fx+ i 2)) c) (fx+ to (fx+ i 3)) d))))
+      ((fx< i n) (vstore w from to (fx+ i 1) n (f64-vec-set out (fx+ to i) (f64-vec-ref w (fx+ from i)))))
+      (t out)))
+
+  ;; Sum of x - x over lanes [i, n) of a workspace span, four per step: exactly 0.0 when every lane is finite (each
+  ;; term is +0.0) and NaN otherwise, so it cannot overflow.
+  (def- fin-sum ((w &f64-vec) (o i64) (i i64) (n i64) (acc f64)) -> f64
+    (cond
+      ((fx<= (fx+ i 4) n)
+       (let* ((a (f64-vec-ref w (fx+ o i))) (b (f64-vec-ref w (fx+ o (fx+ i 1))))
+              (c (f64-vec-ref w (fx+ o (fx+ i 2)))) (d (f64-vec-ref w (fx+ o (fx+ i 3)))))
+         (fin-sum w o (fx+ i 4) n (f64+ acc (f64+ (f64+ (f64- a a) (f64- b b)) (f64+ (f64- c c) (f64- d d)))))))
+      ((fx< i n) (let ((a (f64-vec-ref w (fx+ o i)))) (fin-sum w o (fx+ i 1) n (f64+ acc (f64- a a)))))
+      (t acc)))
+
+  ;; True when every lane of a workspace span is finite (the predicate ctrl-vec-finite? decides).
+  (def- span-finite? ((w &f64-vec) (o i64) (i i64) (n i64)) -> bool (f64= (fin-sum w o i n 0.0) 0.0))
+
+  ;; One backward step of the r,N recursion on the loaded tape segment (P, filtered a and P, L, score, information):
+  ;; next r = g + L^T r, next N = sym(u + L^T N L) and next left = I - P N, plus the smoothed moments of frame i
+  ;; unless it is the last. Transposed products use the exact symmetry of N, P and the filtered covariance.
+  (def- smooth-step ((w !f64-vec) (n i64) (cur i64) (last bool)) -> !f64-vec
+    (let* ((nn (fx* n n)) (row (blk row nn)) (pb (fx+ row nn)) (vb (fx+ pb n)) (lb (fx+ vb nn)) (gb (fx+ lb nn))
+           (ub (fx+ gb n)) (sc (if (fx= cur 0) (blk s0 nn) (blk s1 nn))) (inf (if (fx= cur 0) (blk i0 nn) (blk i1 nn)))
+           (lf (if (fx= cur 0) (blk l0 nn) (blk l1 nn))) (nsc (if (fx= cur 0) (blk s1 nn) (blk s0 nn)))
+           (ninf (if (fx= cur 0) (blk i1 nn) (blk i0 nn))) (nlf (if (fx= cur 0) (blk l1 nn) (blk l0 nn)))
+           ((w1 !f64-vec) (mmt (vtrans w lb (blk lt nn) n 0 0) sc (blk lt nn) (blk tmp nn) 1 n n 0 0))
+           ((w2 !f64-vec) (mmt (mmt (vadd w1 gb (blk tmp nn) nsc 0 n) (blk lt nn) inf (blk t1 nn) n n n 0 0)
+                            (blk lt nn) (blk t1 nn) (blk q1 nn) n n n 0 0))
+           ((w3 !f64-vec) (mmt (vopsym w2 ub (blk q1 nn) ninf n nil 0 0) row ninf (blk pn nn) n n n 0 0))
+           ((w4 !f64-vec) (mmt (vident w3 (blk pn nn) nlf n 0) vb (blk f nn) (blk fvt nn) n n n 0 0)))
+      (if last w4
+        (let* (((w5 !f64-vec) (vadd (mmt w4 sc (blk fvt nn) (blk tmp nn) 1 n n 0 0) pb (blk tmp nn) (blk mean nn) 0 n))
+               ((w6 !f64-vec) (mmt (mmt w5 (blk fvt nn) inf (blk t2 nn) n n n 0 0) (blk fvt nn) (blk t2 nn) (blk q2 nn) n n n 0 0)))
+          (mmt (vopsym w6 vb (blk q2 nn) (blk cov nn) n t 0 0) lf (blk fvt nn) (blk lag nn) n n n 0 0)))))
+
+  ;; Backward loop of the allocation-free smoother; the tape row segment from P through the information matrix is
+  ;; loaded once per frame and the score, information and left factor ping-pong between two buffers.
+  (def- smooth-loop ((tape f64-vec) (width i64) (n i64) (i i64) (last i64) (ll f64) (cur i64) (w !f64-vec)
+                     (means !f64-vec) (covs !f64-vec) (lags !f64-vec)) -> (r/Result SsmSmooth str)
+    (if (fx< i 0) (let (((z SsmSmooth) (vec ll means covs lags))) (r/Ok z))
+      (let* ((nn (fx* n n)) (seg (fx+ (fx* 4 nn) (fx* 2 n))) (fin (fx= i last))
+             ((w1 !f64-vec) (smooth-step (vload w tape (fx+ (fx* i width) n) (blk row nn) 0 seg) n cur fin))
+             (mean (if fin (fx+ (blk row nn) nn) (blk mean nn))) (cov (if fin (fx+ (blk row nn) (fx+ nn n)) (blk cov nn)))
+             (nxt (fx- 1 cur)))
+        (if (and (span-finite? w1 mean 0 n) (span-finite? w1 cov 0 nn) (or fin (span-finite? w1 (blk lag nn) 0 nn))
+              (span-finite? w1 (if (fx= nxt 0) (blk s0 nn) (blk s1 nn)) 0 n)
+              (span-finite? w1 (if (fx= nxt 0) (blk i0 nn) (blk i1 nn)) 0 nn)
+              (span-finite? w1 (if (fx= nxt 0) (blk l0 nn) (blk l1 nn)) 0 nn))
+          (let* (((m1 !f64-vec) (vstore w1 mean (fx* i n) 0 n means)) ((c1 !f64-vec) (vstore w1 cov (fx* i nn) 0 nn covs))
+                 ((g1 !f64-vec) (if fin lags (vstore w1 (blk lag nn) (fx* i nn) 0 nn lags))))
+            (smooth-loop tape width n (fx- i 1) last ll nxt w1 m1 c1 g1))
+          (r/Err "ssm: state smoother overflow")))))
+
+  ;; Slices the tape after the forward pass has validated the full packed length.
+  (def- tape-width ((n i64) (p i64)) -> i64
+    (fx+ (fx* 3 n) (fx+ (fx* 4 (fx* n n)) (fx+ (fx* n p) (fx+ (fx* p p) p)))))
+
+  ;; Returns the RTS posterior using the equivalent De Jong-Koopman r,N recursion (the allocation-free backward pass
+  ;; whenever its workspace fits the lane policy).
+  (def (ssm-rts-smooth m l) ((model m) (y f64-vec) (mask u8-vec) (steps int) (limits l)) -> (r/Result SsmSmooth str)
+    (match (k/ssm-kalman-filter model y mask steps limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok f)
+       (match (k/ssm-model-data model limits)
+         ((r/Err e) (r/Err e))
+         ((r/Ok m)
+          (match (k/ssm-budget limits)
+            ((r/Err e) (r/Err e))
+            ((r/Ok b)
+             (let* ((n (at m 0)) (nn (fx* n n)) (t0 (d/ctrl-lane steps)) (last (fx- t0 1)) (width (tape-width n (at m 1))))
+               (if (and (fx> t0 0) (fx>= (d/ctrl-checked-mul 24 nn (at b 0)) 0))
+                 (let (((w !f64-vec) (vident (vload (f64-vec-make (blk end nn) 0.0) (at m 2) 0 (blk f nn) 0 nn) (blk pn nn)
+                                       (blk l0 nn) n 0)))
+                   (smooth-loop (at f 1) width n last last (at f 0) 0 w (f64-vec-make (fx* t0 n) 0.0)
+                     (f64-vec-make (fx* t0 nn) 0.0) (f64-vec-make (fx* last nn) 0.0)))
+                 (states m (at f 1) width last last (at f 0)
+                   (f64-vec-make n 0.0) (f64-vec-make nn 0.0) (d/mat-eye n)
+                   (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
+                   (f64-vec-make (fx* (if (fx> t0 0) last 0) nn) 0.0)))))))))))
+
+  ;; At time t, r_next and N_next describe future observations conditional on x[t+1].
+  ;; The full R maps precision embedded in observed lanes into both observed and missing channels.
+  (def- shocks ((m k/SsmData) (tape f64-vec) (width i64) (i i64) (score f64-vec) (info f64-vec)
+                (wm !f64-vec) (wc !f64-vec) (vm !f64-vec) (vc !f64-vec) (cross !f64-vec)) -> (r/Result SsmDisturbance str)
+    (if (fx< i 0) (let (((z SsmDisturbance) (vec wm wc vm vc cross))) (r/Ok z))
+      (let* ((n (at m 0)) (p (at m 1)) (q (at m 4)) (rr (at m 5)) (nn (fx* n n)) (pp (fx* p p))
+             (loff (fx+ (fx* i width) (fx+ (fx* 2 n) (fx* 2 nn))))
+             (goff (fx+ loff nn)) (uoff (fx+ goff n)) (koff (fx+ uoff nn)) (woff (fx+ koff (fx* n p)))
+             (l (slice-lanes tape loff nn)) (g (slice-lanes tape goff n)) (u (slice-lanes tape uoff nn))
+             (kp (d/mat-mul (at m 2) (slice-lanes tape koff (fx* n p)) n n p))
+             (w (slice-lanes tape woff pp)) (alpha (slice-lanes tape (fx+ woff pp) p))
+             (wt (d/mat-vec q score n n)) (vw (d/mat-symmetrize (d/mat-sub q (quadratic q info n n)) n))
+             (innov (d/mat-sub alpha (d/mat-t-vec kp score n p)))
+             (iv (f64-vec-add w (quadratic kp info n p)))
+             (vt (d/mat-vec rr innov p p)) (vv (d/mat-symmetrize (d/mat-sub rr (quadratic rr iv p p)) p))
+             (v (slice-lanes tape (fx- loff nn) nn)) (fv (d/mat-mul (at m 2) v n n n))
+             (vx (d/mat-mul rr (d/mat-sub (d/mat-t-mul kp (d/mat-mul info fv n n n) p n n)
+                                                  (d/mat-trans (slice-lanes tape koff (fx* n p)) n p)) p p n))
+             (r0 (f64-vec-add g (d/mat-t-vec l score n n))) (n0 (d/mat-symmetrize (f64-vec-add u (quadratic l info n n)) n)))
+        (if (and (d/ctrl-vec-finite? wt) (d/ctrl-vec-finite? vw) (d/ctrl-vec-finite? vt) (d/ctrl-vec-finite? vv)
+              (d/ctrl-vec-finite? vx) (d/ctrl-vec-finite? r0) (d/ctrl-vec-finite? n0))
+          (shocks m tape width (fx- i 1) r0 n0 (copy wm wt (fx* i n) 0 n) (copy wc vw (fx* i nn) 0 nn)
+            (copy vm vt (fx* i p) 0 p) (copy vc vv (fx* i pp) 0 pp) (copy cross vx (fx* i (fx* p n)) 0 (fx* p n)))
+          (r/Err "ssm: disturbance smoother overflow")))))
+
+  ;; Returns E[w[t] | Y], Var[w[t] | Y], E[v[t] | Y] and Var[v[t] | Y].
+  ;; The last process shock leads outside the series and therefore retains its prior.
+  (def (ssm-disturbance-smooth m l) ((model m) (y f64-vec) (mask u8-vec) (steps int) (limits l)) -> (r/Result SsmDisturbance str)
+    (match (k/ssm-kalman-filter model y mask steps limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok f)
+       (match (k/ssm-model-data model limits)
+         ((r/Err e) (r/Err e))
+         ((r/Ok m)
+          (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n)) (pp (fx* p p)) (t0 (d/ctrl-lane steps)))
+            (shocks m (at f 1) (tape-width n p) (fx- t0 1) (f64-vec-make n 0.0) (f64-vec-make nn 0.0)
+              (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
+              (f64-vec-make (fx* t0 p) 0.0) (f64-vec-make (fx* t0 pp) 0.0)
+              (f64-vec-make (fx* t0 (fx* p n)) 0.0))))))))
+)

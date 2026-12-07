@@ -1,28 +1,28 @@
 #!/usr/bin/env alien-run
-;;; tools/scripts/alien-prop.aln -- Property-based checks of Alien's lib/exp stdlib with automatic shrinking
+;;; tools/scripts/alien-prop.aln -- Property-based checks of Alien's lib stdlib with automatic shrinking
 ;;; Usage: tools/scripts/alien-prop.aln [--seed N] [--trials N] [--suite NAME]... [--prop NAME] [--trial N]
 ;;;          [--max-size N] [--shrink-budget N] [--json] [--list] [--self-test]
 ;;;
-;;; Thin imperative shell over exp.prop: runs the built-in law suites for exp.sjson, exp.json, exp.jsonl, exp.str,
-;;; exp.path, the S-expression reader and printer, sorting, HAMT maps and pvecs. Every evaluation is trapped by
-;;; exp.prop_try, so a raising library call is reported, shrunk and replayable like a false law. The opt-in demo
+;;; Thin imperative shell over prop: runs the built-in law suites for sjson, json, jsonl, str,
+;;; path, the S-expression reader and printer, sorting, HAMT maps and pvecs. Every evaluation is trapped by
+;;; prop_try, so a raising library call is reported, shrunk and replayable like a false law. The opt-in demo
 ;;; suite holds deliberately false laws that show shrinking. Exit status: 0 all pass, 1 a failure, 2 usage error.
 
-(import exp.prop :as p)
-(import exp.prop_json :as pj)
-(import exp.prop_try :as pt)
-(import exp.sjson :as j)
-(import exp.json :as json)
-(import exp.jsonl :as jsonl)
-(import exp.str :as s)
-(import exp.path :as path)
-(import exp.cli :as cli)
+(import prop :as p)
+(import prop_json :as pj)
+(import prop_try :as pt)
+(import sjson :as j)
+(import json :as json)
+(import jsonl :as jsonl)
+(import str :as s)
+(import path :as path)
+(import cli :as cli)
 
 ;; ---------------------------------------------------------------------------
 ;; Shared generators and reference models
 ;; ---------------------------------------------------------------------------
 
-;; Weighted choice among generators of different value types (exp.prop/gen-frequency on a gradual list).
+;; Weighted choice among generators of different value types (prop/gen-frequency on a gradual list).
 (def- choose (cs)
   (p/gen-frequency cs))
 
@@ -36,7 +36,7 @@
 (def- gen-key-str ()
   (p/gen-frequency (list (cons 3 (p/gen-str-from "abc_")) (cons 1 (p/gen-utf8-str)))))
 
-;; exp.sjson scalars: the null/true/false sentinels, exact integers, finite doubles and UTF-8 strings.
+;; sjson scalars: the null/true/false sentinels, exact integers, finite doubles and UTF-8 strings.
 (def- gen-sjson-atom ()
   (choose
     (list (cons 1 (p/gen-elements (list (j/json-null) (j/json-true) (j/json-false))))
@@ -44,7 +44,7 @@
           (cons 2 (p/gen-f64 nil))
           (cons 3 (p/gen-utf8-str)))))
 
-;; JSON values for exp.sjson nested at most d levels.
+;; JSON values for sjson nested at most d levels.
 (def- gen-sjson-depth (d)
   (if (<= d 0)
     (gen-sjson-atom)
@@ -54,11 +54,11 @@
               (cons 1 (p/gen-map-val (lambda (xs) (apply vec xs)) (p/gen-list-range sub 0 4)))
               (cons 1 (p/gen-map-val (lambda (ps) (map-from-pairs ps)) (p/gen-list-range (p/gen-pair (gen-key-str) sub) 0 4))))))))
 
-;; JSON values for exp.sjson.
+;; JSON values for sjson.
 (def- gen-sjson ()
   (gen-sjson-depth 3))
 
-;; JSON values for exp.json, whose literals are the symbols json-null, json-true and json-false.
+;; JSON values for json, whose literals are the symbols json-null, json-true and json-false.
 (def- gen-json-depth (d)
   (if (<= d 0)
     (choose
@@ -112,7 +112,7 @@
     (let ((e (car edits)))
       (mutate-all (mutate text (car e) (car (cdr e)) (cdr (cdr e))) (cdr edits)))))
 
-;; True for the ASCII whitespace bytes exp.str trims: HT, LF, VT, FF, CR and space.
+;; True for the ASCII whitespace bytes str trims: HT, LF, VT, FF, CR and space.
 (def- ws-byte-p (b)
   (or (= b 32) (and (>= b 9) (<= b 13))))
 
@@ -219,7 +219,7 @@
     ((> (byte a i) (byte b i)) nil)
     (t (str-le-loop a b (+ i 1)))))
 
-;; Total f64 order with every NaN last (the order exp.str/sort-f64s documents).
+;; Total f64 order with every NaN last (the order str/sort-f64s documents).
 (def- f64-le (a b)
   (cond
     ((not (f64= b b)) t)
@@ -255,7 +255,7 @@
 (def- law (name gen check)
   (p/prop-for-all-verdict name gen check))
 
-;; exp.sjson laws: decode inverts encode and encode-pretty, re-encoding is stable, json-escape round-trips, and
+;; sjson laws: decode inverts encode and encode-pretty, re-encoding is stable, json-escape round-trips, and
 ;; decode never raises on corrupted input.
 (def- suite-sjson ()
   (list
@@ -270,7 +270,7 @@
     (law "sjson/decode-total" (gen-mutated (p/gen-map-val (lambda (v) (j/encode v)) (gen-sjson)))
       (lambda (text) (let ((r (j/decode text))) (p/verdict-of (or (eq (car r) 'ok) (eq (car r) 'err)) "bad tag"))))))
 
-;; exp.json laws: parse inverts stringify, exp.json and exp.sjson agree on shared values, and parse is total.
+;; json laws: parse inverts stringify, json and sjson agree on shared values, and parse is total.
 (def- suite-json ()
   (list
     (law "json/roundtrip" (gen-json-depth 3)
@@ -296,7 +296,7 @@
     (law "jsonl/roundtrip" (p/gen-list (gen-json-depth 2))
       (lambda (vs) (p/verdict-equal "parse-lines(encode-lines vs)" (cons t vs) (jsonl/parse-lines (jsonl/encode-lines vs)))))))
 
-;; exp.str laws: split/join inverses, replace-all against split and a reference scan, trim/split/search/case
+;; str laws: split/join inverses, replace-all against split and a reference scan, trim/split/search/case
 ;; against reference models, padding and truncation bounds, and integer, comma and hex round-trips.
 (def- suite-str ()
   (list
@@ -452,7 +452,7 @@
             ((eq (at r 0) 'err) (p/verdict-of (stringp (at r 1)) "error message is a string"))
             (t (p/Fail (cat "bad tag: " (format-sexp r))))))))))
 
-;; Sorting laws for exp.str: each sort equals a stable insertion-sort model, dedup and statistics agree with it.
+;; Sorting laws for str: each sort equals a stable insertion-sort model, dedup and statistics agree with it.
 (def- suite-sort ()
   (list
     (law "sort/ints-model" (p/gen-list (gen-big-int))
@@ -620,7 +620,7 @@
     ((equal (car segs) "..") (and lead-ok (segs-canonical-p (cdr segs) lead-ok)))
     (t (segs-canonical-p (cdr segs) nil))))
 
-;; exp.path laws: normalize-lexical is idempotent, canonical, and ignores a trailing slash.
+;; path laws: normalize-lexical is idempotent, canonical, and ignores a trailing slash.
 (def- suite-path ()
   (list
     (law "path/normalize-canonical" (p/gen-str-from "a/.b")
@@ -733,7 +733,7 @@
       (print (cat (p/prop-count-text (length reps)) " (seed " (str (p/propconfig-seed cfg)) ", " (str (p/propconfig-trials cfg))
                   " trials): " (str (at c 0)) " passed, " (str (at c 1)) " failed, " (str (at c 2)) " gave up")))))
 
-;; One JSON object: tool, seed, trials, max-size and suites merged with the exp.prop_json suite object.
+;; One JSON object: tool, seed, trials, max-size and suites merged with the prop_json suite object.
 (def- json-text (reps cfg names)
   (j/encode (map-merge (map "tool" "alien-prop" "seed" (p/propconfig-seed cfg) "trials" (p/propconfig-trials cfg)
                             "max-size" (p/propconfig-max-size cfg) "suites" (apply vec names))
@@ -790,7 +790,7 @@
       (check "the shrink budget bounds the walk"
              (and (eq (p/propreport-status budget) 'fail) (<= (p/propreport-shrink-attempts budget) 10)
                   (p/propreport-shrink-exhausted budget)))
-      (check "the JSON report decodes with exp.sjson"
+      (check "the JSON report decodes with sjson"
              (and (eq (car dec) 'ok) (= (j/jget-int (cdr dec) "failed" -1) 2)
                   (= (len (j/jget-vec (cdr dec) "properties" (vec))) 2)
                   (equal (j/jget-str (at (j/jget-vec (cdr dec) "properties" (vec)) 1) "minimal" "") "7")))
@@ -837,7 +837,7 @@
       (print-names (funcall (cdr (car sps))))
       (print-list (cdr sps)))))
 
-;; Option specs for exp.cli.
+;; Option specs for cli.
 (def- specs ()
   (list (list "seed" 'int nil 42 "Random seed (any fixnum); the same seed replays the same trials")
         (list "trials" 'pos-int nil 100 "Passing trials required per property")
@@ -852,7 +852,7 @@
 
 ;; Usage text.
 (def- usage ()
-  (cli/format-usage "alien-prop.aln" "Property-based tests with automatic shrinking for Alien's lib/exp stdlib." (specs)))
+  (cli/format-usage "alien-prop.aln" "Property-based tests with automatic shrinking for Alien's lib stdlib." (specs)))
 
 ;; Unknown names among the requested suites.
 (def- unknown-suites (names acc)
@@ -876,7 +876,7 @@
     ((member (car names) acc) (add-new (cdr names) acc))
     (t (add-new (cdr names) (cons (car names) acc)))))
 
-;; True when n is an exact integer in the 61-bit fixnum range every exp.prop configuration field requires.
+;; True when n is an exact integer in the 61-bit fixnum range every prop configuration field requires.
 (def- fixnum-p (n)
   (and (numberp n) (>= n -1152921504606846976) (<= n 1152921504606846975)))
 

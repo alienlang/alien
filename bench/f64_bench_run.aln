@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
 ;;; bench/f64_bench_run.aln -- Interleaved A/B f64 Ryu/Eisel-Lemire compiler benchmark
-;;; Replaces bench/f64_bench.sh with a pure Alien executable script using exp.bench/run-ab-bench.
+;;; Replaces bench/f64_bench.sh with a pure Alien executable script using bench/run-ab-bench.
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.bench :as bench)
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import bench :as bench)
 
 ;; Print benchmark usage and environment variable documentation.
 (def print-usage (to-err) !io
@@ -69,7 +69,7 @@
                           (start (if (null rp) nil (sh/dirname rp))))
                      (find-bench-up start filename 16))))))))))))
 
-;; Resolve a bare executable name via local CWD (prefixed "./") or validated PATH via exp.sh/which.
+;; Resolve a bare executable name via local CWD (prefixed "./") or validated PATH via sh/which.
 (def resolve-exec-path (p) (!fs-ro !exec)
   (cond
     ((or (not (stringp p)) (fx= (len p) 0)) p)
@@ -79,7 +79,7 @@
      (let ((wh (sh/which p)))
        (if (not (null wh)) wh p)))))
 
-;; Check whether taskset exists in the exact system directories probed by exp.bench/run-ab-bench.
+;; Check whether taskset exists in the exact system directories probed by bench/run-ab-bench.
 (def has-sys-taskset-p () !fs-ro
   (or (and (sh/file-p "/usr/bin/taskset") (sh/exec-p "/usr/bin/taskset"))
       (and (sh/file-p "/bin/taskset") (sh/exec-p "/bin/taskset"))

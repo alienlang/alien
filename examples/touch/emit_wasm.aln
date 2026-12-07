@@ -1,13 +1,13 @@
 #!/usr/bin/env alien-run
 ;;; examples/touch/emit_wasm.aln -- Compile a checked AlienTouch Pure Profile
 ;;; app source directly to a freestanding WebAssembly 1.0 .wasm binary via
-;;; exp.touch.aot_wasm32 (zero clang / zero external compiler required).
+;;; touch.aot_wasm32 (zero clang / zero external compiler required).
 ;;;
 ;;; Usage:
 ;;;   emit_wasm.aln <src.aln> <out.wasm>
 
-(import exp.touch.aot_wasm32 :as aw)
-(import exp.sh :as sh)
+(import touch.aot_wasm32 :as aw)
+(import sh :as sh)
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
   (let ((args (cdr (sys-argv))))

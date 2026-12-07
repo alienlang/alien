@@ -18,8 +18,8 @@
 ;;;   * explicit and automatic XAO caches plus a multi-unit standalone XAO manifest.
 ;;; Usage: build/alien-run --lib-dir lib tests/multi_target/qvec_label_dedup_mt_test.aln
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; The line every target must print: shared-literal identities t, different-contents and distinct-equal-literal checks
 ;; nil, macro-duplicated single literal t, structural equal checks t, then the values.

@@ -1,6 +1,6 @@
 ;;; CR9-W3 non-blocking PLAN_RUN_ASYNC, CGRAPH_RUN_ASYNC and the fused single-roundtrip UL_RUN_DL
 ;;; (BULK_RUN_UL_DL) lanes: rt-plan-run-async!, rt-bulk-run-ul-dl!, rt-bulk-pipeline-step-async! and
-;;; rt-bulk-pipeline-drain! (lib/exp/ml/runtime_bulk.aln, ext/ml/rt_bulk_io.h, ext/ml/rt_plan.h).
+;;; rt-bulk-pipeline-drain! (lib/ml/runtime_bulk.aln, ext/ml/rt_bulk_io.h, ext/ml/rt_plan.h).
 ;;; Gate 1: fused sync UL_RUN_DL over 16 TBE26-shaped steps is bit-exact against an analytic reference and
 ;;;   the classic 4-RPC path, retires the previous views, and leaks no handle.
 ;;; Gate 2: the three-stage fused pipeline (double-buffered and single-buffered targets starting from
@@ -15,11 +15,11 @@
 ;;; CPU by default; ALIEN_ML_BULK_TEST_BACKEND=cuda for CUDA and ALIEN_ML_SHM=0 for AF_UNIX.
 ;;; Run from repo root: build/alien -O2 --lib-dir lib --file tests/ml/m13_cr9_async_plan_tbeio_test.aln --run main
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_bulk :as bulk)
-(import exp.ml.cuda_graph :as cg)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import ml.cuda_graph :as cg)
+(import sh :as sh)
+(import str :as s)
 (import result :as r)
 
 ;; Raise inside the suite's cleanup boundary with a precise failing invariant.

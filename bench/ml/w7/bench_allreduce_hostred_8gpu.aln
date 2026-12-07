@@ -11,11 +11,11 @@
 ;;;   build/alien --lib-dir lib --file bench/ml/w7/bench_allreduce_hostred_8gpu.aln --out-elf /tmp/arh
 ;;;   [ALIEN_ML_DIST_HOSTRED_BYTES=262144] /tmp/arh --call main -- [--world 8] [--sizes 1048576,...] [--rep 20] [--colls 16]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.dist_4gpu :as d4)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.dist_4gpu :as d4)
 
 ;; Unwraps an (ok . v) reply or raises with the phase name.
 (def- must ((what str) (answer (pair sym any))) -> any

@@ -6,7 +6,7 @@
 ;;; emitted Wasm, conditional-store map parity (stays scalar) and -O1 vs -O2 wall-time speedups on every target.
 ;;; Usage: [ALIEN=...] [COMPILER=...] [EVAL=...] [IRV=...] ./tests/compiler/p11_autovec_v4_wasm_simd_test.aln [work-dir]
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Returns a non-empty environment variable value or the fallback.
 (def- env-or ((name str) (fallback str)) -> str !exec

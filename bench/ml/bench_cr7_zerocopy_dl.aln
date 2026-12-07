@@ -11,10 +11,10 @@
 ;;; Env: ALIEN_ML_RT_BIN (prebuilt daemon), ALIEN_BENCH_PART (dl, hstu or all; default all),
 ;;;      ALIEN_ML_BENCH_BACKEND (cuda or cpu, part dl only), ALIEN_BENCH_OUT (optional JSON results path).
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_bulk :as bulk)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.runtime_bulk :as bulk)
+(import sh :as sh)
+(import str :as s)
 (import result :as r)
 
 ;; Bridge the legacy runtime Result at the benchmark boundary.

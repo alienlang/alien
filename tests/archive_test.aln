@@ -1,0 +1,970 @@
+;;; tests/archive_test.aln -- Pure regression and security suite for lib/archive.aln
+;;;
+;;; Runs with `--strict-types --caps none` across -O1, -O2, GC64K, and aarch64-linux (qemu-aarch64).
+;;; Covers archive-safe-path? Zip-Slip defenses, POSIX USTAR/PAX tar and tar.gz round trips,
+;;; USTAR prefix splitting (>100 B) and PAX headers (>255 B, UTF-8, large/negative mtimes, global 'g',
+;;; fractional mtimes, GNU 'L', base-256, signed checksums), PKZIP stored/deflated round trips,
+;;; 65535 B comments with decoy EOCD signatures, 12/16-byte Data Descriptors, CD/LFH cross-checks,
+;;; polyglot gap blocking, encrypted/symlink/method rejection, overlapping zip-bomb rejection,
+;;; duplicate-path enforcement, resource caps, and 100 MiB tar.gz & zip bombs.
+
+(import archive :as arc)
+(import deflate :as z)
+(import result :as res)
+
+;; ---------------------------------------------------------------------------
+;; Test tally and helper utilities
+;; ---------------------------------------------------------------------------
+
+;; Checks executed and failure labels accumulated newest first.
+(struct Tally (n i64) (fails (list str)))
+
+;; Records one boolean check result into tally tl.
+(def- ck ((label str) (ok bool) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons label (tally-fails tl)))))
+
+;; Asserts a Result str is Err containing needle.
+(def- ck-err-str ((label str) (needle str) (r (res/Result str str)) (tl Tally)) -> Tally
+  (match r
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (got: " m ")") (fx>= (string-find m needle 0) 0) tl))))
+
+;; Asserts a Result (list ArchiveEntry) is Err containing needle.
+(def- ck-err-ents ((label str) (needle str) (r (res/Result (list arc/ArchiveEntry) str)) (tl Tally)) -> Tally
+  (match r
+    ((res/Ok _) (ck (cat label " (unexpected Ok)") nil tl))
+    ((res/Err m) (ck (cat label " (got: " m ")") (fx>= (string-find m needle 0) 0) tl))))
+
+;; Repeats string s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Builds k zero bytes by doubling.
+(def- zeros ((k i64)) -> str
+  (rep (bytes-byte 0) k))
+
+;; Builds byte string containing all bytes lo..hi inclusive.
+(def- byte-range-loop ((i i64) (hi i64) (acc (list str))) -> str
+  (if (fx> i hi) (bytes-concat (reverse acc)) (byte-range-loop (fx+ i 1) hi (cons (bytes-byte i) acc))))
+
+;; Returns byte string [0..255] in order.
+(def- all-bytes () -> str
+  (byte-range-loop 0 255 nil))
+
+;; Value of one hex nibble byte.
+(def- hex-val ((b i64)) -> i64
+  (cond
+    ((fx<= b 57) (fx- b 48))
+    ((fx<= b 70) (fx- b 55))
+    (t (fx- b 87))))
+
+;; Decodes a hex string into raw bytes.
+(def- unhex-loop ((h str) (i i64) (acc (list str))) -> str
+  (if (fx>= (fx+ i 1) (len h))
+    (bytes-concat (reverse acc))
+    (unhex-loop h (fx+ i 2) (cons (bytes-byte (fx+ (fx* 16 (hex-val (byte h i))) (hex-val (byte h (fx+ i 1))))) acc))))
+
+;; Decodes a hex literal into raw bytes.
+(def- unhex ((h str)) -> str
+  (unhex-loop h 0 nil))
+
+;; Encodes low 16 bits of v as little-endian 2-byte string.
+(def- u16-le ((v i64)) -> str
+  (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+
+;; Encodes low 32 bits of v as little-endian 4-byte string.
+(def- u32-le ((v i64)) -> str
+  (bytes-u32 (fxand v 4294967295)))
+
+;; Replaces byte at pos in s with v.
+(def- set-byte ((s str) (pos i64) (v i64)) -> str
+  (cat (sub s 0 pos) (bytes-byte v) (sub s (fx+ pos 1) (len s))))
+
+;; Replaces slice [pos .. pos+len(rep-s)) in s with rep-s.
+(def- patch-str ((s str) (pos i64) (rep-s str)) -> str
+  (cat (sub s 0 pos) rep-s (sub s (fx+ pos (len rep-s)) (len s))))
+
+;; Formats non-negative v into w zero-padded octal ASCII digits.
+(def- oct-str ((v i64) (w i64) (acc (list str))) -> str
+  (if (fx<= w 0)
+    (bytes-concat acc)
+    (oct-str (fxshr v 3) (fx- w 1) (cons (bytes-byte (fx+ 48 (fxand v 7))) acc))))
+
+;; Pads s with trailing NUL bytes to length w.
+(def- pad-nul ((s str) (w i64)) -> str
+  (if (fx>= (len s) w) (sub s 0 w) (cat s (zeros (fx- w (len s))))))
+
+;; Unsigned sum of bytes in s[i .. n).
+(def- sum-u8 ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n) acc (sum-u8 s (fx+ i 1) n (fx+ acc (byte s i)))))
+
+;; Signed sum of bytes in s[i .. n).
+(def- sum-i8 ((s str) (i i64) (n i64) (acc i64)) -> i64
+  (if (fx>= i n)
+    acc
+    (let ((b (byte s i)))
+      (sum-i8 s (fx+ i 1) n (fx+ acc (if (fx>= b 128) (fx- b 256) b))))))
+
+;; Recomputes and patches a valid unsigned (or signed when use-signed is t) TAR checksum into a 512-byte header.
+(def- fix-tar-chksum ((hdr str) (use-signed bool)) -> str
+  (let* ((h0 (patch-str hdr 148 "        "))
+         (s (if use-signed (sum-i8 h0 0 512 0) (sum-u8 h0 0 512 0))))
+    (patch-str h0 148 (cat (oct-str s 6 nil) (bytes-byte 0) " "))))
+
+;; Builds a raw 512-byte USTAR header without path validation (for crafting adversarial decode fixtures).
+(def- raw-tar-hdr ((name str) (size i64) (tf i64) (magic str) (ver str)) -> str
+  (let* ((nul (bytes-byte 0))
+         (z7 (cat "0000000" nul))
+         (h (bytes-concat
+              (list (pad-nul name 100)
+                    (cat "0000644" nul)
+                    z7 z7
+                    (cat (oct-str size 11 nil) nul)
+                    (cat "00000000000" nul)
+                    "        "
+                    (bytes-byte tf)
+                    (zeros 100)
+                    magic ver
+                    (zeros 64)
+                    z7 z7
+                    (zeros 155)
+                    (zeros 12)))))
+    (fix-tar-chksum h nil)))
+
+;; Exact equality check between two ArchiveEntry values.
+(def- entry-eq? ((a arc/ArchiveEntry) (b arc/ArchiveEntry)) -> bool
+  (and (equal (arc/archiveentry-path a) (arc/archiveentry-path b))
+       (eq (arc/archiveentry-kind a) (arc/archiveentry-kind b))
+       (equal (arc/archiveentry-data a) (arc/archiveentry-data b))
+       (fx= (arc/archiveentry-mode a) (arc/archiveentry-mode b))
+       (fx= (arc/archiveentry-mtime a) (arc/archiveentry-mtime b))))
+
+;; Exact equality check between two ArchiveEntry lists.
+(def- entries-eq? ((xs (list arc/ArchiveEntry)) (ys (list arc/ArchiveEntry))) -> bool
+  (cond
+    ((and (null xs) (null ys)) t)
+    ((or (null xs) (null ys)) nil)
+    ((entry-eq? (car xs) (car ys)) (entries-eq? (cdr xs) (cdr ys)))
+    (t nil)))
+
+;; Asserts a Result (list ArchiveEntry) is Ok and equals want.
+(def- ck-ok-ents ((label str) (want (list arc/ArchiveEntry)) (r (res/Result (list arc/ArchiveEntry) str)) (tl Tally)) -> Tally
+  (match r
+    ((res/Err m) (ck (cat label " (unexpected Err: " m ")") nil tl))
+    ((res/Ok got) (ck label (entries-eq? want got) tl))))
+
+;; Builds a raw DEFLATE bomb stream inflating to ~20.6 MiB (20,014 B compressed, fits under L5 comp bound for 64 KiB).
+(def- raw-20m-bomb () -> str
+  (cat (unhex "edc0810000000080a0fda917a9") (zeros 20000) (bytes-byte 24)))
+
+;; Builds a 101,620-byte raw DEFLATE stream inflating to 104,857,651 zero bytes (100 MiB bomb).
+(def- raw-100m-bomb () -> str
+  (cat (unhex "edc0810000000080a0fda917a9") (zeros 101606) (bytes-byte 24)))
+
+;; Builds a list of k identical entries (for testing the 65,535-entry ZIP limit cleanly).
+(def- rep-entries ((e arc/ArchiveEntry) (k i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx<= k 0) acc (rep-entries e (fx- k 1) (cons e acc))))
+
+;; Wraps raw DEFLATE stream into a minimal single-member gzip stream.
+(def- wrap-gzip ((defl str)) -> str
+  (cat (bytes-byte 31) (bytes-byte 139) (bytes-byte 8) (zeros 7) defl (zeros 8)))
+
+;; Builds a synthetic single-entry ZIP archive directly (allowing corrupt/adversarial headers and payloads).
+(def- raw-zip-1 ((lh-name str) (cd-name str) (lh-flags i64) (cd-flags i64)
+                 (lh-method i64) (cd-method i64) (lh-crc i64) (cd-crc i64)
+                 (lh-comp i64) (cd-comp i64) (lh-uncomp i64) (cd-uncomp i64)
+                 (comp-data str) (dd str) (ext-attr i64) (prefix str) (gap-cd str) (cmt str)) -> str
+  (let* ((loc-off (len prefix))
+         (lfh (bytes-concat
+                (list (u32-le 67324752) (u16-le 20) (u16-le lh-flags) (u16-le lh-method)
+                      (u16-le 0) (u16-le 33) (u32-le lh-crc) (u32-le lh-comp) (u32-le lh-uncomp)
+                      (u16-le (len lh-name)) (u16-le 0) lh-name)))
+         (cd-off (fx+ (fx+ (fx+ (fx+ loc-off (len lfh)) (len comp-data)) (len dd)) (len gap-cd)))
+         (cdh (bytes-concat
+                (list (u32-le 33639248) (u16-le 788) (u16-le 20) (u16-le cd-flags) (u16-le cd-method)
+                      (u16-le 0) (u16-le 33) (u32-le cd-crc) (u32-le cd-comp) (u32-le cd-uncomp)
+                      (u16-le (len cd-name)) (u16-le 0) (u16-le 0) (u16-le 0) (u16-le 0)
+                      (u32-le ext-attr) (u32-le loc-off) cd-name)))
+         (eocd (bytes-concat
+                 (list (u32-le 101010256) (u16-le 0) (u16-le 0) (u16-le 1) (u16-le 1)
+                       (u32-le (len cdh)) (u32-le cd-off) (u16-le (len cmt)) cmt))))
+    (bytes-concat (list prefix lfh comp-data dd gap-cd cdh eocd))))
+
+;; ---------------------------------------------------------------------------
+;; 1. Path validator & Zip-Slip security tests
+;; ---------------------------------------------------------------------------
+
+;; Tests archive-safe-path?, archive-validate-path, and encode-side enforcement on both tar and zip.
+(def- t-path-validator ((tl Tally)) -> Tally
+  (let* ((p4096 (rep "a" 4096))
+         (p4097 (rep "a" 4097))
+         (bad-nul (cat "dir/ok" (bytes-byte 0) ".txt"))
+         (bad-nl (cat "dir/a" (bytes-byte 10) "b"))
+         (bad-cr (cat "dir/a" (bytes-byte 13) "b"))
+         (bad-tab (cat "dir/a" (bytes-byte 9) "b"))
+         (bad-del (cat "dir/a" (bytes-byte 127) "b"))
+         (bad-utf8 (cat "dir/" (bytes-byte 255) (bytes-byte 254)))
+         (bad-overlong (cat "dir/" (bytes-byte 192) (bytes-byte 175) "x"))
+         (bad-surr (cat "dir/" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128))))
+    (->> tl
+      ;; Valid paths
+      (ck "safe: simple" (arc/archive-safe-path? "hello.txt"))
+      (ck "safe: nested" (arc/archive-safe-path? "a/b/c/file.bin"))
+      (ck "safe: trailing slash dir" (arc/archive-safe-path? "sub/dir/"))
+      (ck "safe: dotfiles" (arc/archive-safe-path? ".gitignore"))
+      (ck "safe: nested dotfile" (arc/archive-safe-path? "a/.env"))
+      (ck "safe: double-dot inside name" (arc/archive-safe-path? "a..b/..hidden/foo.."))
+      (ck "safe: utf-8" (arc/archive-safe-path? "café/日本語/🚀.txt"))
+      (ck "safe: colon non-drive" (arc/archive-safe-path? "logs/2026:12:05.log"))
+      (ck "safe: 4096 exact" (arc/archive-safe-path? p4096))
+      ;; Unsafe paths
+      (ck "unsafe: empty" (not (arc/archive-safe-path? "")))
+      (ck "unsafe: root /" (not (arc/archive-safe-path? "/")))
+      (ck "unsafe: /etc/passwd" (not (arc/archive-safe-path? "/etc/passwd")))
+      (ck "unsafe: leading backslash" (not (arc/archive-safe-path? "\\etc\\passwd")))
+      (ck "unsafe: backslash inside" (not (arc/archive-safe-path? "a\\b")))
+      (ck "unsafe: a\\..\\b" (not (arc/archive-safe-path? "a\\..\\b")))
+      (ck "unsafe: .." (not (arc/archive-safe-path? "..")))
+      (ck "unsafe: ../etc/passwd" (not (arc/archive-safe-path? "../etc/passwd")))
+      (ck "unsafe: a/.." (not (arc/archive-safe-path? "a/..")))
+      (ck "unsafe: a/../b" (not (arc/archive-safe-path? "a/../b")))
+      (ck "unsafe: a/../../b" (not (arc/archive-safe-path? "a/../../b")))
+      (ck "unsafe: ." (not (arc/archive-safe-path? ".")))
+      (ck "unsafe: ./a" (not (arc/archive-safe-path? "./a")))
+      (ck "unsafe: a/./b" (not (arc/archive-safe-path? "a/./b")))
+      (ck "unsafe: a/." (not (arc/archive-safe-path? "a/.")))
+      (ck "unsafe: double slash" (not (arc/archive-safe-path? "a//b")))
+      (ck "unsafe: trailing double slash" (not (arc/archive-safe-path? "a/b//")))
+      (ck "unsafe: drive C:" (not (arc/archive-safe-path? "C:")))
+      (ck "unsafe: drive C:foo" (not (arc/archive-safe-path? "C:foo")))
+      (ck "unsafe: drive C:/x" (not (arc/archive-safe-path? "C:/x")))
+      (ck "unsafe: drive c:/x" (not (arc/archive-safe-path? "c:/x")))
+      (ck "unsafe: drive C:\\x" (not (arc/archive-safe-path? "C:\\x")))
+      (ck "unsafe: NUL byte" (not (arc/archive-safe-path? bad-nul)))
+      (ck "unsafe: LF" (not (arc/archive-safe-path? bad-nl)))
+      (ck "unsafe: CR" (not (arc/archive-safe-path? bad-cr)))
+      (ck "unsafe: TAB" (not (arc/archive-safe-path? bad-tab)))
+      (ck "unsafe: DEL" (not (arc/archive-safe-path? bad-del)))
+      (ck "unsafe: invalid UTF-8" (not (arc/archive-safe-path? bad-utf8)))
+      (ck "unsafe: overlong UTF-8" (not (arc/archive-safe-path? bad-overlong)))
+      (ck "unsafe: surrogate UTF-8" (not (arc/archive-safe-path? bad-surr)))
+      (ck "unsafe: 4097 bytes" (not (arc/archive-safe-path? p4097)))
+      ;; Encode-side rejections
+      (ck-err-str "tar-pack rejects ../" "archive: unsafe path:" (arc/tar-pack (list (arc/archive-file "../etc/passwd" "x"))))
+      (ck-err-str "tar-pack rejects /abs" "archive: unsafe path:" (arc/tar-pack (list (arc/archive-file "/etc/passwd" "x"))))
+      (ck-err-str "tar-pack rejects C:\\x" "archive: unsafe path:" (arc/tar-pack (list (arc/archive-file "C:\\x" "x"))))
+      (ck-err-str "tar-pack rejects NUL" "archive: unsafe path:" (arc/tar-pack (list (arc/archive-file bad-nul "x"))))
+      (ck-err-str "tar-pack rejects file trailing /" "archive: unsafe path:" (arc/tar-pack (list (arc/archive-file "dir/" "x"))))
+      (ck-err-str "tar-pack rejects non-empty dir" "directory entry must have empty payload"
+        (arc/tar-pack (list (arc/make-archiveentry "dir" 'dir "oops" 493 0))))
+      (ck-err-str "zip-pack rejects ../" "archive: unsafe path:" (arc/zip-pack (list (arc/archive-file "a/../../b" "x"))))
+      (ck-err-str "zip-pack rejects a\\..\\b" "archive: unsafe path:" (arc/zip-pack (list (arc/archive-file "a\\..\\b" "x"))))
+      (ck-err-str "zip-pack rejects C:/x" "archive: unsafe path:" (arc/zip-pack (list (arc/archive-file "C:/x" "x"))))
+      (ck-err-str "zip-pack rejects bad kind" "unsupported entry kind"
+        (arc/zip-pack (list (arc/make-archiveentry "a.txt" 'symlink "x" 420 0)))))))
+
+;; ---------------------------------------------------------------------------
+;; 2. TAR & TAR.GZ round-trip, USTAR prefix, PAX, GNU, and signed checksum tests
+;; ---------------------------------------------------------------------------
+
+;; Tests TAR and TAR.GZ encoding and decoding across empty, binary, block-boundary, USTAR prefix, and PAX cases.
+(def- t-tar-roundtrips ((tl Tally)) -> Tally
+  (let* ((bin256 (all-bytes))
+         (b511 (rep "A" 511))
+         (b512 (rep "B" 512))
+         (b513 (rep "C" 513))
+         (p100 (cat (rep "d" 96) ".txt"))
+         ;; 140 bytes ASCII with slash -> fits USTAR prefix+name with ZERO PAX header
+         (p-ustar (cat (rep "dir1234567/" 8) "subdir/" (rep "f" 40) ".bin"))
+         ;; 255 bytes exact USTAR boundary: 154 prefix + "/" + 100 name
+         (p255 (cat (rep "p" 154) "/" (rep "n" 100)))
+         ;; 150-byte single filename (no slash) -> forces PAX 'x'
+         (p-noslash (cat (rep "x" 146) ".dat"))
+         ;; >255 bytes path -> forces PAX 'x'
+         (p320 (cat (rep "nested/" 42) "very_long_leaf_filename_0123456789.txt"))
+         ;; UTF-8 name -> forces PAX 'x'
+         (p-utf8 "café/日本語/🚀.txt")
+         (entries (list
+                    (arc/archive-dir-meta "assets" 493 1700000001)
+                    (arc/archive-file-meta "empty.bin" "" 420 0)
+                    (arc/archive-file-meta "all256.bin" bin256 384 1700000123)
+                    (arc/archive-file-meta "blk/511.dat" b511 420 1796466096)
+                    (arc/archive-file-meta "blk/512.dat" b512 493 1796466097)
+                    (arc/archive-file-meta "blk/513.dat" b513 2541 1796466098)
+                    (arc/archive-file-meta p100 "100b" 420 12345)
+                    (arc/archive-file-meta p-ustar "ustar-prefix" 420 54321)
+                    (arc/archive-file-meta p255 "exact-255" 420 99999)
+                    (arc/archive-file-meta p-noslash "pax-noslash" 420 11111)
+                    (arc/archive-file-meta p320 "pax-320" 420 22222)
+                    (arc/archive-file-meta p-utf8 (cat "payload" (bytes-byte 0) "日本語") 420 33333)
+                    (arc/archive-dir-meta "café/ディレクトリー" 493 44444)
+                    (arc/archive-file-meta "neg_mtime.txt" "old" 420 -3600)
+                    (arc/archive-file-meta "far_mtime.txt" "future" 420 9000000000)))
+         (empty-tar-res (arc/tar-pack nil))
+         (ustar-only-res (arc/tar-pack (list (arc/archive-file p-ustar "u"))))
+         (p255-only-res (arc/tar-pack (list (arc/archive-file p255 "z"))))
+         (full-tar-res (arc/tar-pack entries))
+         (full-tgz-res (arc/targz-pack entries))
+         (full-tgz0-res (arc/targz-pack-level entries 0))
+         (full-tgz9-res (arc/targz-pack-level entries 9)))
+    (match (list empty-tar-res ustar-only-res p255-only-res full-tar-res full-tgz-res full-tgz0-res full-tgz9-res)
+      ((list (res/Ok etar) (res/Ok utar) (res/Ok p255tar) (res/Ok ftar) (res/Ok ftgz) (res/Ok ftgz0) (res/Ok ftgz9))
+       (->> tl
+         (ck "tar empty len 1024" (fx= (len etar) 1024))
+         (ck-ok-ents "tar empty round-trip" nil (arc/tar-unpack etar))
+         (ck-ok-ents "tar 10KiB zero-padded empty" nil (arc/tar-unpack (zeros 10240)))
+         ;; Verify USTAR prefix split did NOT emit PAX header (header 0 typeflag is '0' = 48, total size = 512 hdr + 512 data + 1024 EOF = 2048)
+         (ck "tar USTAR prefix uses no PAX" (and (fx= (len utar) 2048) (fx= (byte utar 156) 48) (not (fx= (byte utar 345) 0))))
+         (ck "tar 255B boundary uses USTAR prefix" (and (fx= (len p255tar) 2048) (fx= (byte p255tar 156) 48)))
+         (ck-ok-ents "tar full round-trip" entries (arc/tar-unpack ftar))
+         (ck-ok-ents "targz default round-trip" entries (arc/targz-unpack ftgz))
+         (ck-ok-ents "targz level 0 round-trip" entries (arc/targz-unpack ftgz0))
+         (ck-ok-ents "targz level 9 round-trip" entries (arc/targz-unpack ftgz9))))
+      (_ (ck "tar-pack unexpected error" nil tl)))))
+
+;; Tests signed checksums, PAX global headers, fractional mtime, GNU LongName, and base-256 decode.
+(def- t-tar-compat-features ((tl Tally)) -> Tally
+  (let* ((nul (bytes-byte 0))
+         ;; Signed checksum header: put high-bit byte 0xFE in uname field at offset 265 and compute signed checksum
+         (h-hi (patch-str (raw-tar-hdr "signed.txt" 2 48 "ustar" (cat nul "00")) 265 (bytes-byte 254)))
+         (h-signed (fix-tar-chksum h-hi t))
+         (tar-signed (cat h-signed "ok" (zeros 510) (zeros 1024)))
+         ;; Global PAX 'g' setting fractional mtime + custom ignored key, followed by file
+         (gpax-body "23 mtime=1700000005.75\n18 SCHILY.xattr=1\n")
+         (gpax-hdr (raw-tar-hdr "PaxHeader/global" (len gpax-body) 103 "ustar" (cat nul "00")))
+         (f1-hdr (raw-tar-hdr "gfile.txt" 3 48 "ustar" (cat nul "00")))
+         (tar-gpax (cat gpax-hdr gpax-body (zeros (fx- 512 (len gpax-body)))
+                        f1-hdr "abc" (zeros 509) (zeros 1024)))
+         ;; GNU LongName 'L' header
+         (lname (cat (rep "g" 120) ".txt" nul))
+         (lhdr (raw-tar-hdr "././@LongLink" (len lname) 76 "ustar " (cat " " nul)))
+         (ghdr (raw-tar-hdr "truncated" 4 48 "ustar " (cat " " nul)))
+         (tar-gnu (cat lhdr lname (zeros (fx- 512 (len lname)))
+                       ghdr "1234" (zeros 508) (zeros 1024)))
+         ;; Base-256 positive size (5) and negative mtime (-100) in GNU header
+         (b256-sz (cat (bytes-byte 128) (zeros 10) (bytes-byte 5)))
+         (b256-mt (cat (rep (bytes-byte 255) 11) (bytes-byte 156)))
+         (h-b256 (fix-tar-chksum
+                   (patch-str (patch-str (raw-tar-hdr "b256.bin" 0 48 "ustar " (cat " " nul)) 124 b256-sz) 136 b256-mt)
+                   nil))
+         (tar-b256 (cat h-b256 "hello" (zeros 507) (zeros 1024))))
+    (->> tl
+      (ck-ok-ents "tar signed checksum"
+        (list (arc/archive-file-meta "signed.txt" "ok" 420 0))
+        (arc/tar-unpack tar-signed))
+      (ck-ok-ents "tar global PAX + fractional mtime"
+        (list (arc/archive-file-meta "gfile.txt" "abc" 420 1700000005))
+        (arc/tar-unpack tar-gpax))
+      (ck-ok-ents "tar GNU LongName"
+        (list (arc/archive-file-meta (cat (rep "g" 120) ".txt") "1234" 420 0))
+        (arc/tar-unpack tar-gnu))
+      (ck-ok-ents "tar base-256 size and negative mtime"
+        (list (arc/archive-file-meta "b256.bin" "hello" 420 -100))
+        (arc/tar-unpack tar-b256)))))
+
+;; Tests TAR & TAR.GZ security rejections, limits, duplicates, corrupt headers, and 100 MiB bomb.
+(def- t-tar-security ((tl Tally)) -> Tally
+  (let* ((nul (bytes-byte 0))
+         (dup-entries (list (arc/archive-file "same.txt" "v1") (arc/archive-file "same.txt" "v2")))
+         (coll-entries (list (arc/archive-file "sub/x" "f") (arc/archive-dir "sub/x")))
+         (many-entries (list (arc/archive-file "a" "1234") (arc/archive-file "b" "5678") (arc/archive-file "c" "9")))
+         ;; Hand-crafted Zip-Slip TARs
+         (slip1 (cat (raw-tar-hdr "../etc/passwd" 1 48 "ustar" (cat nul "00")) "x" (zeros 511) (zeros 1024)))
+         (slip2 (cat (raw-tar-hdr "/etc/passwd" 1 48 "ustar" (cat nul "00")) "x" (zeros 511) (zeros 1024)))
+         (slip3 (cat (raw-tar-hdr "a/../../b" 1 48 "ustar" (cat nul "00")) "x" (zeros 511) (zeros 1024)))
+         (slip4 (cat (raw-tar-hdr "C:\\x" 1 48 "ustar" (cat nul "00")) "x" (zeros 511) (zeros 1024)))
+         (pax-slip-body "22 path=../escape.txt\n")
+         (pax-slip (cat (raw-tar-hdr "PaxHeader/e" (len pax-slip-body) 120 "ustar" (cat nul "00"))
+                        pax-slip-body (zeros (fx- 512 (len pax-slip-body)))
+                        (raw-tar-hdr "safe.txt" 1 48 "ustar" (cat nul "00")) "x" (zeros 511) (zeros 1024)))
+         ;; Dangerous typeflags (symlink '2', hardlink '1', fifo '6')
+         (sym-tar (cat (raw-tar-hdr "lnk" 0 50 "ustar" (cat nul "00")) (zeros 1024)))
+         (hlnk-tar (cat (raw-tar-hdr "hlnk" 0 49 "ustar" (cat nul "00")) (zeros 1024)))
+         (fifo-tar (cat (raw-tar-hdr "pipe" 0 54 "ustar" (cat nul "00")) (zeros 1024)))
+         ;; Corruptions
+         (good-h (raw-tar-hdr "ok.txt" 2 48 "ustar" (cat nul "00")))
+         (bad-chk (cat (set-byte good-h 10 (fxxor (byte good-h 10) 1)) "hi" (zeros 510) (zeros 1024)))
+         (bad-magic (cat (raw-tar-hdr "ok.txt" 0 48 "BOGUS" (cat nul "00")) (zeros 1024)))
+         (one-zero-eof (cat good-h "hi" (zeros 510) (zeros 512)))
+         (no-eof (cat good-h "hi" (zeros 510)))
+         (trail-garbage (cat good-h "hi" (zeros 510) (zeros 1024) (set-byte (zeros 512) 0 88)))
+         (dangling-pax (cat (raw-tar-hdr "PaxHeader/e" 12 120 "ustar" (cat nul "00"))
+                            "12 path=a/b\n" (zeros 500) (zeros 1024)))
+         (bad-pax-rec (cat (raw-tar-hdr "PaxHeader/e" 10 120 "ustar" (cat nul "00"))
+                           "09 path=a\n" (zeros 502) good-h "hi" (zeros 510) (zeros 1024)))
+         (dir-nonzero (cat (raw-tar-hdr "d/" 3 53 "ustar" (cat nul "00")) "abc" (zeros 509) (zeros 1024)))
+         ;; L3: GNU.sparse.* PAX key and GNU old sparse typeflag 'S' (83)
+         (sparse-pax-body "22 GNU.sparse.major=1\n")
+         (sparse-pax (cat (raw-tar-hdr "PaxHeader/s" (len sparse-pax-body) 120 "ustar" (cat nul "00"))
+                          sparse-pax-body (zeros (fx- 512 (len sparse-pax-body)))
+                          good-h "hi" (zeros 510) (zeros 1024)))
+         (sparse-tf (cat (raw-tar-hdr "sp.bin" 0 83 "ustar " (cat " " nul)) (zeros 1024)))
+         ;; L4: global PAX 'g' forbidding path and size keys
+         (gpax-path-body "16 path=evil.sh\n")
+         (gpax-path (cat (raw-tar-hdr "PaxHeader/g" (len gpax-path-body) 103 "ustar" (cat nul "00"))
+                         gpax-path-body (zeros (fx- 512 (len gpax-path-body)))
+                         good-h "hi" (zeros 510) (zeros 1024)))
+         (gpax-size-body "10 size=0\n")
+         (gpax-size (cat (raw-tar-hdr "PaxHeader/g" (len gpax-size-body) 103 "ustar" (cat nul "00"))
+                         gpax-size-body (zeros (fx- 512 (len gpax-size-body)))
+                         good-h "hi" (zeros 510) (zeros 1024)))
+         ;; 100 MiB .tar.gz bomb
+         (tgz-bomb (wrap-gzip (raw-100m-bomb)))
+         (tight-opts (arc/make-archiveunpackopts 100 65536 65536 t)))
+    (match (list (arc/tar-pack dup-entries) (arc/tar-pack coll-entries) (arc/tar-pack many-entries))
+      ((list (res/Ok dup-tar) (res/Ok coll-tar) (res/Ok many-tar))
+       (->> tl
+         (ck-err-ents "tar dup rejected by default" "archive: duplicate path:" (arc/tar-unpack dup-tar))
+         (ck-ok-ents "tar dup allowed when opt nil" dup-entries
+           (arc/tar-unpack-opts dup-tar (arc/make-archiveunpackopts 100 65536 65536 nil)))
+         (ck-err-ents "tar file/dir collision rejected" "archive: duplicate path:" (arc/tar-unpack coll-tar))
+         (ck-err-ents "tar max-entries enforced" "max-entries"
+           (arc/tar-unpack-opts many-tar (arc/make-archiveunpackopts 2 65536 65536 t)))
+         (ck-err-ents "tar max-entry-bytes enforced" "max-entry-bytes"
+           (arc/tar-unpack-opts many-tar (arc/make-archiveunpackopts 10 3 65536 t)))
+         (ck-err-ents "tar max-total-bytes enforced" "max-total-bytes"
+           (arc/tar-unpack-opts many-tar (arc/make-archiveunpackopts 10 65536 8 t)))
+         (ck-err-ents "tar negative limit fails closed" "max-entries"
+           (arc/tar-unpack-opts many-tar (arc/make-archiveunpackopts -5 65536 65536 t)))
+         (ck-err-ents "tar Zip-Slip ../" "archive: unsafe path:" (arc/tar-unpack slip1))
+         (ck-err-ents "tar Zip-Slip /abs" "archive: unsafe path:" (arc/tar-unpack slip2))
+         (ck-err-ents "tar Zip-Slip a/../../b" "archive: unsafe path:" (arc/tar-unpack slip3))
+         (ck-err-ents "tar Zip-Slip C:\\x" "archive: unsafe path:" (arc/tar-unpack slip4))
+         (ck-err-ents "tar PAX Zip-Slip" "archive: unsafe path:" (arc/tar-unpack pax-slip))
+         (ck-err-ents "tar rejects symlink" "unsupported entry typeflag" (arc/tar-unpack sym-tar))
+         (ck-err-ents "tar rejects hardlink" "unsupported entry typeflag" (arc/tar-unpack hlnk-tar))
+         (ck-err-ents "tar rejects fifo" "unsupported entry typeflag" (arc/tar-unpack fifo-tar))
+         (ck-err-ents "tar empty input rejected" "tar input is empty" (arc/tar-unpack ""))
+         (ck-err-ents "tar non-512 multiple rejected" "multiple of 512" (arc/tar-unpack "short"))
+         (ck-err-ents "tar bad checksum rejected" "checksum mismatch" (arc/tar-unpack bad-chk))
+         (ck-err-ents "tar bad magic rejected" "unsupported header magic" (arc/tar-unpack bad-magic))
+         (ck-err-ents "tar 1-zero EOF rejected" "two zero blocks" (arc/tar-unpack one-zero-eof))
+         (ck-err-ents "tar missing EOF rejected" "missing EOF" (arc/tar-unpack no-eof))
+         (ck-err-ents "tar trailing garbage rejected" "trailing non-zero" (arc/tar-unpack trail-garbage))
+         (ck-err-ents "tar dangling PAX rejected" "dangling PAX" (arc/tar-unpack dangling-pax))
+         (ck-err-ents "tar malformed PAX length rejected" "malformed PAX" (arc/tar-unpack bad-pax-rec))
+         (ck-err-ents "tar dir with payload rejected" "empty payload" (arc/tar-unpack dir-nonzero))
+         (ck-err-ents "tar L3 GNU.sparse.* PAX rejected" "sparse PAX key" (arc/tar-unpack sparse-pax))
+         (ck-err-ents "tar L3 GNU sparse typeflag 'S' rejected" "unsupported entry typeflag" (arc/tar-unpack sparse-tf))
+         (ck-err-ents "tar L4 global PAX forbids path" "global PAX header forbids path key" (arc/tar-unpack gpax-path))
+         (ck-err-ents "tar L4 global PAX forbids size" "global PAX header forbids size key" (arc/tar-unpack gpax-size))
+         (ck-err-ents "targz 100 MiB bomb rejected" "output exceeds limit" (arc/targz-unpack-opts tgz-bomb tight-opts))
+         (ck-err-ents "targz corrupt gzip rejected" "targz decompress failed" (arc/targz-unpack "not-gzip"))))
+      (_ (ck "tar security fixture pack failed" nil tl)))))
+
+;; ---------------------------------------------------------------------------
+;; 3. PKZIP .zip round-trip, comments, Data Descriptors, and security tests
+;; ---------------------------------------------------------------------------
+
+;; Tests ZIP stored & deflated round trips, UTF-8 bit 11, clean 65535 B comments, and Data Descriptors.
+(def- t-zip-roundtrips ((tl Tally)) -> Tally
+  (let* ((bin256 (all-bytes))
+         (big-rep (rep "The quick brown fox jumps over the lazy dog!\n" 400))
+         (entries (list
+                    (arc/archive-dir-meta "dir/sub" 493 1700000002)
+                    (arc/archive-file-meta "empty.txt" "" 420 0)
+                    (arc/archive-file-meta "all256.bin" bin256 384 1700000123)
+                    (arc/archive-file-meta "text/repeat.txt" big-rep 420 1796466096)
+                    (arc/archive-file-meta "café/日本語/🚀.txt" (cat "hi" (bytes-byte 0) "🌍") 493 1700005555)
+                    (arc/archive-dir-meta "café/フォルダ" 493 1700005556)))
+         ;; Clean archive comment of exact maximum length 65535 (no embedded PK\x05\x06)
+         (cmt-65535 (cat (rep "C" 65512) (rep "Z" 23)))
+         (e-zip-res (arc/zip-pack nil))
+         (d-zip-res (arc/zip-pack entries))
+         (s-zip-res (arc/zip-pack-opts entries (arc/make-zippackopts (arc/zip-method-stored) 0 "stored comment")))
+         (c-zip-res (arc/zip-pack-opts entries (arc/make-zippackopts (arc/zip-method-deflate) 9 cmt-65535)))
+         ;; Hand-crafted Data Descriptor ZIPs: 16-byte (with 0x08074b50 sig) and 12-byte (no sig)
+         (dd-pay "data descriptor payload 0123456789!")
+         (dd-comp (z/deflate-compress dd-pay))
+         (dd-crc (z/crc32 dd-pay))
+         (dd16 (bytes-concat (list (u32-le 134695760) (u32-le dd-crc) (u32-le (len dd-comp)) (u32-le (len dd-pay)))))
+         (dd12 (bytes-concat (list (u32-le dd-crc) (u32-le (len dd-comp)) (u32-le (len dd-pay)))))
+         (zip-dd16 (raw-zip-1 "dd16.txt" "dd16.txt" 8 8 8 8 0 dd-crc 0 (len dd-comp) 0 (len dd-pay)
+                              dd-comp dd16 (fxshl (fxor 32768 420) 16) "" "" ""))
+         (zip-dd12 (raw-zip-1 "dd12.txt" "dd12.txt" 8 8 8 8 0 dd-crc 0 (len dd-comp) 0 (len dd-pay)
+                              dd-comp dd12 (fxshl (fxor 32768 420) 16) "" "" ""))
+         ;; Verify DOS timestamp decoding when no 0x5455 extra field is present (1980-01-01 00:00:00 = 315532800)
+         (want-dd16 (list (arc/archive-file-meta "dd16.txt" dd-pay 420 315532800)))
+         (want-dd12 (list (arc/archive-file-meta "dd12.txt" dd-pay 420 315532800))))
+    (match (list e-zip-res d-zip-res s-zip-res c-zip-res)
+      ((list (res/Ok ezip) (res/Ok dzip) (res/Ok szip) (res/Ok czip))
+       (->> tl
+         (ck "zip empty len 22" (fx= (len ezip) 22))
+         (ck-ok-ents "zip empty round-trip" nil (arc/zip-unpack ezip))
+         (ck "zip deflate compresses well" (fx< (len dzip) (len szip)))
+         (ck-ok-ents "zip deflate round-trip" entries (arc/zip-unpack dzip))
+         (ck-ok-ents "zip stored round-trip" entries (arc/zip-unpack szip))
+         (ck-ok-ents "zip 65535B clean comment" entries (arc/zip-unpack czip))
+         (ck "zip-comment reads 65535B comment"
+           (match (arc/zip-comment czip)
+             ((res/Ok c) (equal c cmt-65535))
+             ((res/Err _) nil)))
+         (ck-ok-ents "zip 16-byte Data Descriptor" want-dd16 (arc/zip-unpack zip-dd16))
+         (ck-ok-ents "zip 12-byte Data Descriptor" want-dd12 (arc/zip-unpack zip-dd12))))
+      (_ (ck "zip-pack unexpected error" nil tl)))))
+
+;; Tests ZIP security defenses: CD/LFH cross-checks, polyglot gaps, overlap bombs, encryption, symlinks, 100 MiB bombs.
+(def- t-zip-security ((tl Tally)) -> Tally
+  (let* ((pay "hello world")
+         (comp (z/deflate-compress pay))
+         (crc (z/crc32 pay))
+         (reg-attr (fxshl (fxor 32768 420) 16))
+         (lnk-attr (fxshl (fxor 40960 511) 16))
+         ;; CD vs LFH mismatches
+         (bad-name (raw-zip-1 "good.txt" "evil.txt" 0 0 8 8 crc crc (len comp) (len comp) (len pay) (len pay) comp "" reg-attr "" "" ""))
+         (bad-crc-h (raw-zip-1 "a.txt" "a.txt" 0 0 8 8 (fxxor crc 1) crc (len comp) (len comp) (len pay) (len pay) comp "" reg-attr "" "" ""))
+         (bad-size-h (raw-zip-1 "a.txt" "a.txt" 0 0 8 8 crc crc (len comp) (len comp) 999 (len pay) comp "" reg-attr "" "" ""))
+         (bad-meth-h (raw-zip-1 "a.txt" "a.txt" 0 0 0 8 crc crc (len comp) (len comp) (len pay) (len pay) comp "" reg-attr "" "" ""))
+         ;; Corrupt payload CRC (LFH and CD agree on wrong CRC)
+         (bad-crc-pay (raw-zip-1 "a.txt" "a.txt" 0 0 8 8 (fxxor crc 255) (fxxor crc 255) (len comp) (len comp) (len pay) (len pay) comp "" reg-attr "" "" ""))
+         ;; Bad Data Descriptor
+         (bad-dd (raw-zip-1 "a.txt" "a.txt" 8 8 8 8 0 crc 0 (len comp) 0 (len pay) comp (zeros 16) reg-attr "" "" ""))
+         ;; Encrypted (bit 0) and unsupported method (99) and Unix symlink
+         (enc-cd (raw-zip-1 "a.txt" "a.txt" 1 1 8 8 crc crc (len comp) (len comp) (len pay) (len pay) comp "" reg-attr "" "" ""))
+         (bad-method (raw-zip-1 "a.txt" "a.txt" 0 0 99 99 crc crc (len comp) (len comp) (len pay) (len pay) comp "" reg-attr "" "" ""))
+         (sym-zip (raw-zip-1 "lnk" "lnk" 0 0 0 0 crc crc (len pay) (len pay) (len pay) (len pay) pay "" lnk-attr "" "" ""))
+         ;; Polyglot attacks: prepended GIF header and unreferenced gap before CD
+         (poly-prefix (raw-zip-1 "a.txt" "a.txt" 0 0 8 8 crc crc (len comp) (len comp) (len pay) (len pay) comp "" reg-attr "GIF89a" "" ""))
+         (poly-gap (raw-zip-1 "a.txt" "a.txt" 0 0 8 8 crc crc (len comp) (len comp) (len pay) (len pay) comp "" reg-attr "" "HIDDEN_SMUGGLED" ""))
+         ;; Zip-Slip paths inside valid ZIP
+         (slip-zip1 (raw-zip-1 "../etc/passwd" "../etc/passwd" 0 0 0 0 crc crc (len pay) (len pay) (len pay) (len pay) pay "" reg-attr "" "" ""))
+         (slip-zip2 (raw-zip-1 "/etc/passwd" "/etc/passwd" 0 0 0 0 crc crc (len pay) (len pay) (len pay) (len pay) pay "" reg-attr "" "" ""))
+         (slip-zip3 (raw-zip-1 "a\\..\\b" "a\\..\\b" 0 0 0 0 crc crc (len pay) (len pay) (len pay) (len pay) pay "" reg-attr "" "" ""))
+         ;; Overlapping zip-bomb: two CD entries pointing to the SAME local offset 0!
+         (lfh0 (bytes-concat (list (u32-le 67324752) (u16-le 20) (u16-le 0) (u16-le 8) (u16-le 0) (u16-le 33)
+                                   (u32-le crc) (u32-le (len comp)) (u32-le (len pay)) (u16-le 5) (u16-le 0) "a.txt")))
+         (cd0 (bytes-concat (list (u32-le 33639248) (u16-le 788) (u16-le 20) (u16-le 0) (u16-le 8) (u16-le 0) (u16-le 33)
+                                  (u32-le crc) (u32-le (len comp)) (u32-le (len pay)) (u16-le 5) (u16-le 0) (u16-le 0)
+                                  (u16-le 0) (u16-le 0) (u32-le reg-attr) (u32-le 0) "a.txt")))
+         (cd-ov-off (fx+ (len lfh0) (len comp)))
+         (eocd-ov (bytes-concat (list (u32-le 101010256) (u16-le 0) (u16-le 0) (u16-le 2) (u16-le 2)
+                                      (u32-le (fx* 2 (len cd0))) (u32-le cd-ov-off) (u16-le 0))))
+         (overlap-zip (bytes-concat (list lfh0 comp cd0 cd0 eocd-ov)))
+         ;; 100 MiB ZIP bombs + 20 MiB lying bomb (under L5 comp bound) + L5 CPU-amplification bomb
+         (bomb-defl (raw-100m-bomb))
+         (bomb-20m (raw-20m-bomb))
+         (zip-bomb-honest (raw-zip-1 "bomb.bin" "bomb.bin" 0 0 8 8 0 0 (len bomb-defl) (len bomb-defl)
+                                     104857651 104857651 bomb-defl "" reg-attr "" "" ""))
+         (zip-bomb-lying64k (raw-zip-1 "bomb.bin" "bomb.bin" 0 0 8 8 0 0 (len bomb-defl) (len bomb-defl)
+                                       65536 65536 bomb-defl "" reg-attr "" "" ""))
+         (zip-bomb-lying100 (raw-zip-1 "bomb.bin" "bomb.bin" 0 0 8 8 0 0 (len bomb-defl) (len bomb-defl)
+                                       100 100 bomb-defl "" reg-attr "" "" ""))
+         (zip-bomb-lying20m (raw-zip-1 "bomb.bin" "bomb.bin" 0 0 8 8 0 0 (len bomb-20m) (len bomb-20m)
+                                       65536 65536 bomb-20m "" reg-attr "" "" ""))
+         ;; L5 empty-block DEFLATE CPU amplification: 2000 B of empty stored blocks expanding to 0 B
+         (amp-stream (cat (rep (unhex "000000ffff") 400) (unhex "010000ffff")))
+         (zip-amp (raw-zip-1 "amp.bin" "amp.bin" 0 0 8 8 0 0 (len amp-stream) (len amp-stream)
+                             0 0 amp-stream "" reg-attr "" "" ""))
+         ;; M1: decoy EOCD in comment (non-matching comment_len) + evil.sh/README.txt EOCD differential smuggling
+         (decoy-cmt (cat "harmless " (u32-le 101010256) (zeros 18) " tail"))
+         (zip-decoy-cmt (raw-zip-1 "a.txt" "a.txt" 0 0 8 8 crc crc (len comp) (len comp) (len pay) (len pay)
+                                   comp "" reg-attr "" "" decoy-cmt))
+         ;; Opus M1 smuggling: outer archive has evil.sh; its archive comment contains a fake README.txt ZIP at EOF
+         (inner-readme (raw-zip-1 "README.txt" "README.txt" 0 0 0 0 (z/crc32 "benign") (z/crc32 "benign")
+                                  6 6 6 6 "benign" "" reg-attr "" "" ""))
+         (smuggle-unadj (raw-zip-1 "evil.sh" "evil.sh" 0 0 0 0 (z/crc32 "rm -rf /") (z/crc32 "rm -rf /")
+                                   8 8 8 8 "rm -rf /" "" reg-attr "" "" inner-readme))
+         ;; Variant where inner README.txt has its CD offset shifted to match file offset (so EOCD itself looks valid!)
+         (outer-base (raw-zip-1 "evil.sh" "evil.sh" 0 0 0 0 (z/crc32 "rm -rf /") (z/crc32 "rm -rf /")
+                                8 8 8 8 "rm -rf /" "" reg-attr "" "" ""))
+         (adj-off (len outer-base))
+         (rm-crc (z/crc32 "benign"))
+         (rm-lfh (bytes-concat (list (u32-le 67324752) (u16-le 20) (u16-le 0) (u16-le 0) (u16-le 0) (u16-le 33)
+                                     (u32-le rm-crc) (u32-le 6) (u32-le 6) (u16-le 10) (u16-le 0) "README.txt")))
+         (rm-cd-off (fx+ (fx+ adj-off (len rm-lfh)) 6))
+         (rm-cdh (bytes-concat (list (u32-le 33639248) (u16-le 788) (u16-le 20) (u16-le 0) (u16-le 0) (u16-le 0) (u16-le 33)
+                                     (u32-le rm-crc) (u32-le 6) (u32-le 6) (u16-le 10) (u16-le 0) (u16-le 0)
+                                     (u16-le 0) (u16-le 0) (u32-le reg-attr) (u32-le adj-off) "README.txt")))
+         (rm-eocd (bytes-concat (list (u32-le 101010256) (u16-le 0) (u16-le 0) (u16-le 1) (u16-le 1)
+                                      (u32-le (len rm-cdh)) (u32-le rm-cd-off) (u16-le 0))))
+         (inner-adj (bytes-concat (list rm-lfh "benign" rm-cdh rm-eocd)))
+         (smuggle-adj (raw-zip-1 "evil.sh" "evil.sh" 0 0 0 0 (z/crc32 "rm -rf /") (z/crc32 "rm -rf /")
+                                 8 8 8 8 "rm -rf /" "" reg-attr "" "" inner-adj))
+         (tight-opts (arc/make-archiveunpackopts 100 65536 65536 t))
+         (dup-es (list (arc/archive-file "dup.txt" "1") (arc/archive-file "dup.txt" "2"))))
+    (match (arc/zip-pack dup-es)
+      ((res/Err e) (ck (cat "zip dup fixture failed: " e) nil tl))
+      ((res/Ok dup-zip)
+       (->> tl
+         (ck-err-ents "zip CD/LFH filename mismatch" "filename mismatch" (arc/zip-unpack bad-name))
+         (ck-err-ents "zip CD/LFH crc mismatch" "size or crc mismatch" (arc/zip-unpack bad-crc-h))
+         (ck-err-ents "zip CD/LFH size mismatch" "size or crc mismatch" (arc/zip-unpack bad-size-h))
+         (ck-err-ents "zip CD/LFH method mismatch" "method mismatch" (arc/zip-unpack bad-meth-h))
+         (ck-err-ents "zip payload crc-32 mismatch" "crc-32 mismatch" (arc/zip-unpack bad-crc-pay))
+         (ck-err-ents "zip bad data descriptor" "data descriptor" (arc/zip-unpack bad-dd))
+         (ck-err-ents "zip encrypted rejected" "encrypted" (arc/zip-unpack enc-cd))
+         (ck-err-ents "zip unsupported method rejected" "unsupported compression method" (arc/zip-unpack bad-method))
+         (ck-err-ents "zip symlink rejected" "symlink" (arc/zip-unpack sym-zip))
+         (ck-err-ents "zip polyglot prefix rejected" "polyglot gap" (arc/zip-unpack poly-prefix))
+         (ck-err-ents "zip polyglot gap rejected" "polyglot gap" (arc/zip-unpack poly-gap))
+         (ck-err-ents "zip Zip-Slip ../" "archive: unsafe path:" (arc/zip-unpack slip-zip1))
+         (ck-err-ents "zip Zip-Slip /abs" "archive: unsafe path:" (arc/zip-unpack slip-zip2))
+         (ck-err-ents "zip Zip-Slip backslash" "archive: unsafe path:" (arc/zip-unpack slip-zip3))
+         (ck-err-ents "zip overlapping entries rejected (even reject-dup=nil)" "overlapping entries"
+           (arc/zip-unpack-opts overlap-zip (arc/make-archiveunpackopts 100 65536 65536 nil)))
+         (ck-err-ents "zip dup rejected by default" "archive: duplicate path:" (arc/zip-unpack dup-zip))
+         (ck-ok-ents "zip dup allowed when opt nil" dup-es
+           (arc/zip-unpack-opts dup-zip (arc/make-archiveunpackopts 100 65536 65536 nil)))
+         (ck-err-ents "zip 100 MiB honest bomb rejected" "max-entry-bytes"
+           (arc/zip-unpack-opts zip-bomb-honest tight-opts))
+         (ck-err-ents "zip 100 MiB lying 64K bomb rejected (L5)" "amplification bound"
+           (arc/zip-unpack-opts zip-bomb-lying64k tight-opts))
+         (ck-err-ents "zip 100 MiB lying 100B bomb rejected (L5)" "amplification bound"
+           (arc/zip-unpack-opts zip-bomb-lying100 tight-opts))
+         (ck-err-ents "zip 20 MiB lying 64K bomb rejected (inflate limit)" "output exceeds limit"
+           (arc/zip-unpack-opts zip-bomb-lying20m tight-opts))
+         (ck-err-ents "zip L5 empty-block CPU amplification rejected" "amplification bound"
+           (arc/zip-unpack zip-amp))
+         (ck-err-ents "zip M1 decoy EOCD in comment rejected" "comment contains EOCD signature"
+           (arc/zip-unpack zip-decoy-cmt))
+         (ck-err-ents "zip M1 evil.sh + README.txt EOCD smuggling (unadjusted)" "central directory offset/size mismatch"
+           (arc/zip-unpack smuggle-unadj))
+         (ck-err-ents "zip M1 evil.sh + README.txt EOCD smuggling (adjusted)" "polyglot gap"
+           (arc/zip-unpack smuggle-adj))
+         (ck-err-str "zip-pack M1 rejects comment with EOCD sig" "comment contains EOCD signature"
+           (arc/zip-pack-opts nil (arc/make-zippackopts 8 6 decoy-cmt)))
+         (ck-err-ents "zip truncated rejected" "zip too short" (arc/zip-unpack "PK\x05\x06"))
+         (ck-err-str "zip-pack rejects bad method" "unsupported compression method"
+           (arc/zip-pack-opts nil (arc/make-zippackopts 9 6 "")))
+         (ck-err-str "zip-pack rejects >65535B comment" "comment exceeds"
+           (arc/zip-pack-opts nil (arc/make-zippackopts 8 6 (rep "x" 65536)))))))))
+
+;; Tests M2 (64 MiB packer caps), L1 (65,535-entry ZIP cap), and L2 (4095/4096 dir path boundary).
+(def- t-limits-and-boundaries ((tl Tally)) -> Tally
+  (let* ((mb1 (rep "M" 1048576))
+         (mb34 (rep mb1 34))
+         (two-34 (list (arc/archive-file "a.bin" mb34) (arc/archive-file "b.bin" mb34)))
+         (over-defl (cat (rep mb1 63) (rep "Z" 1024001)))
+         (es-65535 (rep-entries (arc/archive-file "x" "") 65535 nil))
+         (d4095 (rep "d" 4095))
+         (d4096 (rep "d" 4096))
+         (t4095-res (arc/tar-pack (list (arc/archive-dir d4095))))
+         (z4095-res (arc/zip-pack (list (arc/archive-dir d4095)))))
+    (match (list t4095-res z4095-res)
+      ((list (res/Ok t4095) (res/Ok z4095))
+       (->> tl
+         ;; M2: >64 MiB output returns Err cleanly instead of raising String length limit exceeded
+         (ck-err-str "M2 tar-pack rejects 2x34 MiB" "64 MiB" (arc/tar-pack two-34))
+         (ck-err-str "M2 targz-pack rejects 2x34 MiB" "64 MiB" (arc/targz-pack two-34))
+         (ck-err-str "M2 targz-pack rejects >64MiB-24KiB tar" "64 MiB"
+           (arc/targz-pack (list (arc/archive-file "big.bin" over-defl))))
+         (ck-err-str "M2 zip-pack stored rejects 2x34 MiB" "64 MiB"
+           (arc/zip-pack-opts two-34 (arc/make-zippackopts (arc/zip-method-stored) 0 "")))
+         (ck-err-str "M2 zip-pack deflate rejects >64MiB-24KiB entry" "64 MiB"
+           (arc/zip-pack (list (arc/archive-file "big.bin" over-defl))))
+         ;; L1: zip-pack rejects >= 65535 entries (0xFFFF is ZIP64 sentinel)
+         (ck-err-str "L1 zip-pack rejects 65535 entries" "65534" (arc/zip-pack es-65535))
+         ;; L2: 4095-byte dir packs with trailing '/' (4096 B) and unpacks cleanly; 4096-byte dir rejected
+         (ck-ok-ents "L2 tar 4095B dir round-trip" (list (arc/archive-dir d4095)) (arc/tar-unpack t4095))
+         (ck-ok-ents "L2 zip 4095B dir round-trip" (list (arc/archive-dir d4095)) (arc/zip-unpack z4095))
+         (ck-err-str "L2 tar-pack rejects 4096B dir" "directory path exceeds 4095 bytes"
+           (arc/tar-pack (list (arc/archive-dir d4096))))
+         (ck-err-str "L2 zip-pack rejects 4096B dir" "directory path exceeds 4095 bytes"
+           (arc/zip-pack (list (arc/archive-dir d4096))))))
+      (_ (ck "L2 4095B dir pack failed" nil tl)))))
+
+;; Builds a synthetic single-entry ZIP archive with explicit version-made-by, DOS date, and extra fields.
+(def- raw-zip-1-full ((lh-name str) (cd-name str) (vmade i64) (ddate i64) (lh-flags i64) (cd-flags i64)
+                      (lh-method i64) (cd-method i64) (lh-crc i64) (cd-crc i64)
+                      (lh-comp i64) (cd-comp i64) (lh-uncomp i64) (cd-uncomp i64)
+                      (lh-extra str) (cd-extra str) (comp-data str) (dd str) (ext-attr i64)) -> str
+  (let* ((lfh (bytes-concat
+                (list (u32-le 67324752) (u16-le 20) (u16-le lh-flags) (u16-le lh-method)
+                      (u16-le 0) (u16-le ddate) (u32-le lh-crc) (u32-le lh-comp) (u32-le lh-uncomp)
+                      (u16-le (len lh-name)) (u16-le (len lh-extra)) lh-name lh-extra)))
+         (cd-off (fx+ (fx+ (len lfh) (len comp-data)) (len dd)))
+         (cdh (bytes-concat
+                (list (u32-le 33639248) (u16-le vmade) (u16-le 20) (u16-le cd-flags) (u16-le cd-method)
+                      (u16-le 0) (u16-le ddate) (u32-le cd-crc) (u32-le cd-comp) (u32-le cd-uncomp)
+                      (u16-le (len cd-name)) (u16-le (len cd-extra)) (u16-le 0) (u16-le 0) (u16-le 0)
+                      (u32-le ext-attr) (u32-le 0) cd-name cd-extra)))
+         (eocd (bytes-concat
+                 (list (u32-le 101010256) (u16-le 0) (u16-le 0) (u16-le 1) (u16-le 1)
+                       (u32-le (len cdh)) (u32-le cd-off) (u16-le 0)))))
+    (bytes-concat (list lfh comp-data dd cdh eocd))))
+
+;; Builds n numbered empty directory entries for tar.gz header-budget regression testing.
+(def- mk-dirs ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc) (mk-dirs (fx+ i 1) n (cons (arc/archive-dir (cat "d" (str i))) acc))))
+
+;; Builds n numbered 1-byte file entries for tar.gz header-budget regression testing.
+(def- mk-1b-files ((i i64) (n i64) (acc (list arc/ArchiveEntry))) -> (list arc/ArchiveEntry)
+  (if (fx>= i n) (reverse acc) (mk-1b-files (fx+ i 1) n (cons (arc/archive-file (cat "f" (str i)) "x") acc))))
+
+;; Extracts the NUL-terminated USTAR name field from a 512-byte header starting at off.
+(def- ustar-hdr-name ((tar-bytes str) (off i64) (i i64)) -> str
+  (cond
+    ((fx>= i 100) (sub tar-bytes off (fx+ off 100)))
+    ((fx= (byte tar-bytes (fx+ off i)) 0) (sub tar-bytes off (fx+ off i)))
+    (t (ustar-hdr-name tar-bytes off (fx+ i 1)))))
+
+;; Tests Round-42 adversarial security & round-trip fixes across TAR, TAR.GZ, and ZIP codecs.
+(def- t-r42-audit-hardening ((tl Tally)) -> Tally
+  (let* ((nul (bytes-byte 0))
+         (pay "hello")
+         (comp (z/deflate-compress pay))
+         (crc (z/crc32 pay))
+         (reg-attr (fxshl (fxor 32768 420) 16))
+         (mac-vmade (fxor (fxshl 19 8) 20))
+         (dos-vmade 20)
+         (unix-vmade 788)
+         ;; Fix 1: macOS symlink/device, DOS spoofed symlink, DOS volume label, DOS dir, S_IFREG trailing slash
+         (mac-sym (raw-zip-1-full "lnk" "lnk" mac-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" (fxshl (fxor 40960 511) 16)))
+         (mac-chr (raw-zip-1-full "chr" "chr" mac-vmade 33 0 0 0 0 0 0 0 0 0 0 "" "" "" "" (fxshl (fxor 8192 438) 16)))
+         (mac-reg (raw-zip-1-full "run" "run" mac-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" (fxshl (fxor 32768 493) 16)))
+         (dos-sym (raw-zip-1-full "lnk" "lnk" dos-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" (fxshl (fxor 40960 511) 16)))
+         (dos-vol (raw-zip-1-full "VOL" "VOL" dos-vmade 33 0 0 0 0 0 0 0 0 0 0 "" "" "" "" 8))
+         (dos-dir-bad (raw-zip-1-full "sub" "sub" dos-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" 16))
+         (dos-dir-ok (raw-zip-1-full "sub" "sub" dos-vmade 33 0 0 0 0 0 0 0 0 0 0 "" "" "" "" 16))
+         (reg-slash (raw-zip-1-full "dir/" "dir/" unix-vmade 33 0 0 0 0 0 0 0 0 0 0 "" "" "" "" reg-attr))
+         ;; Fix 2: explicit Unix mode 0o000 preserved in zip-pack -> zip-unpack; ext-attr=0 still defaults to 0o644
+         (z-mode0-es (list (arc/archive-file-meta "secret.txt" "hi" 0 1700000000)
+                           (arc/archive-dir-meta "locked" 0 1700000001)))
+         (z-attr0 (raw-zip-1-full "py.txt" "py.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" 0))
+         ;; Fix 3: CD/LFH flag mismatches (bit 3 DD, bit 11 UTF-8), bit 13 CD encryption, bit 5 patched data
+         (dd16 (bytes-concat (list (u32-le 134695760) (u32-le crc) (u32-le (len comp)) (u32-le 5))))
+         (fl-dd-mis1 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 8 0 8 8 0 crc 0 (len comp) 0 5 "" "" comp dd16 reg-attr))
+         (fl-dd-mis2 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 8 8 8 crc crc (len comp) (len comp) 5 5 "" "" comp "" reg-attr))
+         (fl-u8-mis (raw-zip-1-full "café" "café" unix-vmade 33 0 2048 0 0 crc crc 5 5 5 5 "" "" pay "" reg-attr))
+         (fl-bit13 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 8192 8192 0 0 crc crc 5 5 5 5 "" "" pay "" reg-attr))
+         (fl-bit5 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 32 32 0 0 crc crc 5 5 5 5 "" "" pay "" reg-attr))
+         ;; Fix 4: Info-ZIP 0x7075 Unicode Path smuggling & match, ZIP64 0x0001 extra, truncated/OOB extra
+         (up-bad-body (bytes-concat (list (bytes-byte 1) (u32-le (z/crc32 "safe.txt")) "../evil.txt")))
+         (up-bad-ex (bytes-concat (list (u16-le 28789) (u16-le (len up-bad-body)) up-bad-body)))
+         (up-ok-body (bytes-concat (list (bytes-byte 1) (u32-le (z/crc32 "safe.txt")) "safe.txt")))
+         (up-ok-ex (bytes-concat (list (u16-le 28789) (u16-le (len up-ok-body)) up-ok-body)))
+         (z64-ex (bytes-concat (list (u16-le 1) (u16-le 16) (zeros 16))))
+         (oob-ex (bytes-concat (list (u16-le 21589) (u16-le 999) (bytes-byte 1) (bytes-byte 2))))
+         (short-ex "AB")
+         (z-up-cd (raw-zip-1-full "safe.txt" "safe.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" up-bad-ex pay "" reg-attr))
+         (z-up-lh (raw-zip-1-full "safe.txt" "safe.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 up-bad-ex "" pay "" reg-attr))
+         (z-up-ok (raw-zip-1-full "safe.txt" "safe.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 up-ok-ex up-ok-ex pay "" reg-attr))
+         (z-z64-cd (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" z64-ex pay "" reg-attr))
+         (z-z64-lh (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 z64-ex "" pay "" reg-attr))
+         (z-oob-cd (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" oob-ex pay "" reg-attr))
+         (z-oob-lh (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 oob-ex "" pay "" reg-attr))
+         (z-short-lh (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 short-ex "" pay "" reg-attr))
+         ;; Fix 5: DOS calendar validation (2026-02-30, 2026-02-29, 2100-02-29 invalid -> 0; 2024-02-29 valid -> 1709164800)
+         (d-feb30 (fxor (fxor (fxshl 46 9) (fxshl 2 5)) 30))
+         (d-feb29-nl (fxor (fxor (fxshl 46 9) (fxshl 2 5)) 29))
+         (d-2100-nl (fxor (fxor (fxshl 120 9) (fxshl 2 5)) 29))
+         (d-2024-lp (fxor (fxor (fxshl 44 9) (fxshl 2 5)) 29))
+         (z-feb30 (raw-zip-1-full "a.txt" "a.txt" unix-vmade d-feb30 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" reg-attr))
+         (z-feb29-nl (raw-zip-1-full "a.txt" "a.txt" unix-vmade d-feb29-nl 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" reg-attr))
+         (z-2100-nl (raw-zip-1-full "a.txt" "a.txt" unix-vmade d-2100-nl 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" reg-attr))
+         (z-2024-lp (raw-zip-1-full "a.txt" "a.txt" unix-vmade d-2024-lp 0 0 0 0 crc crc 5 5 5 5 "" "" pay "" reg-attr))
+         ;; Fix 6: targz-stream-limit on 50 empty dirs & 25 1-byte files with small max-total-bytes
+         (dirs50 (mk-dirs 0 50 nil))
+         (files25 (mk-1b-files 0 25 nil))
+         ;; Fix 7: tar-fallback-name produces path-safe USTAR headers even when truncation hits / or /..
+         (f-trslash (cat (rep "a" 99) "/é"))
+         (f-dotdot (cat (rep "a" 97) "/..é"))
+         (d-dotdot (cat (rep "a" 96) "/..é"))
+         ;; Fix 8: TAR PAX smuggling (size mismatch, duplicate keys, NUL key, linkpath, SCHILY.filetype, b256 chk, linkname)
+         (pax-smug-b "10 size=0\n")
+         (tar-pax-smug (cat (raw-tar-hdr "PaxHeader/x" (len pax-smug-b) 120 "ustar" (cat nul "00"))
+                            pax-smug-b (zeros (fx- 512 (len pax-smug-b)))
+                            (raw-tar-hdr "decoy.txt" 512 48 "ustar" (cat nul "00"))
+                            (raw-tar-hdr "smuggled.sh" 0 48 "ustar" (cat nul "00"))
+                            (zeros 1024)))
+         (pax-dup-b "20 path=../evil.txt\n17 path=safe.txt\n")
+         (tar-pax-dup (cat (raw-tar-hdr "PaxHeader/x" (len pax-dup-b) 120 "ustar" (cat nul "00"))
+                           pax-dup-b (zeros (fx- 512 (len pax-dup-b)))
+                           (raw-tar-hdr "x.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (pax-dup-sz-b "10 size=0\n10 size=0\n")
+         (tar-pax-dup-sz (cat (raw-tar-hdr "PaxHeader/x" (len pax-dup-sz-b) 120 "ustar" (cat nul "00"))
+                              pax-dup-sz-b (zeros (fx- 512 (len pax-dup-sz-b)))
+                              (raw-tar-hdr "x.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (pax-dup-mt-b "14 mtime=1000\n14 mtime=2000\n")
+         (tar-pax-dup-mt (cat (raw-tar-hdr "PaxHeader/g" (len pax-dup-mt-b) 103 "ustar" (cat nul "00"))
+                              pax-dup-mt-b (zeros (fx- 512 (len pax-dup-mt-b)))
+                              (raw-tar-hdr "x.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (pax-nul-b (cat "18 path" nul "x=../evil\n"))
+         (tar-pax-nul (cat (raw-tar-hdr "PaxHeader/x" (len pax-nul-b) 120 "ustar" (cat nul "00"))
+                           pax-nul-b (zeros (fx- 512 (len pax-nul-b)))
+                           (raw-tar-hdr "x.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (pax-lkp-b "26 linkpath=../etc/passwd\n")
+         (tar-pax-lkp (cat (raw-tar-hdr "PaxHeader/x" (len pax-lkp-b) 120 "ustar" (cat nul "00"))
+                           pax-lkp-b (zeros (fx- 512 (len pax-lkp-b)))
+                           (raw-tar-hdr "x.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (pax-ft-b "27 SCHILY.filetype=symlink\n")
+         (tar-pax-ft (cat (raw-tar-hdr "PaxHeader/x" (len pax-ft-b) 120 "ustar" (cat nul "00"))
+                          pax-ft-b (zeros (fx- 512 (len pax-ft-b)))
+                          (raw-tar-hdr "x.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (g1-b "14 mtime=1000\n")
+         (g2-b "14 mtime=2000\n")
+         (tar-g-upd (cat (raw-tar-hdr "PaxHeader/g1" (len g1-b) 103 "ustar" (cat nul "00")) g1-b (zeros (fx- 512 (len g1-b)))
+                         (raw-tar-hdr "PaxHeader/g2" (len g2-b) 103 "ustar" (cat nul "00")) g2-b (zeros (fx- 512 (len g2-b)))
+                         (raw-tar-hdr "g.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (h-lkn (fix-tar-chksum (patch-str (raw-tar-hdr "f.txt" 0 48 "ustar" (cat nul "00")) 157 "/etc/passwd") nil))
+         (tar-lkn (cat h-lkn (zeros 1024)))
+         (h-b256-0 (patch-str (raw-tar-hdr "b.txt" 0 48 "ustar" (cat nul "00")) 148 "        "))
+         (b256-sum (sum-u8 h-b256-0 0 512 0))
+         (b256-chk (cat (bytes-byte 128) (zeros 5) (bytes-byte (fxand (fxshr b256-sum 8) 255))
+                        (bytes-byte (fxand b256-sum 255))))
+         (tar-b256-chk (cat (patch-str h-b256-0 148 b256-chk) (zeros 1024)))
+         ;; Fix 9: 61-bit i64 boundary mtimes in TAR PAX (+2^60-1, -2^60 round-trip; +/-1 beyond overflows cleanly)
+         (i64-es (list (arc/archive-file-meta "max.txt" "a" 420 1152921504606846975)
+                       (arc/archive-file-meta "min.txt" "b" 420 -1152921504606846976)))
+         (pax-ovf-p "29 mtime=1152921504606846976\n")
+         (tar-ovf-p (cat (raw-tar-hdr "PaxHeader/x" (len pax-ovf-p) 120 "ustar" (cat nul "00"))
+                         pax-ovf-p (zeros (fx- 512 (len pax-ovf-p)))
+                         (raw-tar-hdr "x.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (pax-ovf-n "30 mtime=-1152921504606846977\n")
+         (tar-ovf-n (cat (raw-tar-hdr "PaxHeader/x" (len pax-ovf-n) 120 "ustar" (cat nul "00"))
+                         pax-ovf-n (zeros (fx- 512 (len pax-ovf-n)))
+                         (raw-tar-hdr "x.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         ;; Fix 10: ZIP signed 32-bit negative mtime round-trip
+         (z-negmt-es (list (arc/archive-file-meta "pre70.txt" "old" 420 -3600)
+                           (arc/archive-file-meta "min32.txt" "oldest" 420 -2147483648))))
+    (match (list (arc/zip-pack z-mode0-es) (arc/targz-pack dirs50) (arc/targz-pack files25)
+                 (arc/tar-pack (list (arc/archive-file f-trslash "1")))
+                 (arc/tar-pack (list (arc/archive-file f-dotdot "2")))
+                 (arc/tar-pack (list (arc/archive-dir d-dotdot)))
+                 (arc/tar-pack i64-es) (arc/zip-pack z-negmt-es))
+      ((list (res/Ok z-mode0) (res/Ok tgz-d50) (res/Ok tgz-f25)
+             (res/Ok t-trs) (res/Ok t-dd) (res/Ok t-ddd) (res/Ok t-i64) (res/Ok z-negmt))
+       (->> tl
+         ;; Fix 1
+         (ck-err-ents "R42 macOS symlink rejected" "symlink" (arc/zip-unpack mac-sym))
+         (ck-err-ents "R42 macOS char device rejected" "symlink" (arc/zip-unpack mac-chr))
+         (ck-ok-ents "R42 macOS regular file preserves mode" (list (arc/archive-file-meta "run" pay 493 315532800))
+           (arc/zip-unpack mac-reg))
+         (ck-err-ents "R42 DOS spoofed S_IFLNK rejected" "symlink" (arc/zip-unpack dos-sym))
+         (ck-err-ents "R42 DOS volume label rejected" "symlink" (arc/zip-unpack dos-vol))
+         (ck-err-ents "R42 DOS dir attr with payload rejected" "empty payload" (arc/zip-unpack dos-dir-bad))
+         (ck-ok-ents "R42 DOS dir attr without slash decoded as dir" (list (arc/archive-dir-meta "sub" 493 315532800))
+           (arc/zip-unpack dos-dir-ok))
+         (ck-err-ents "R42 S_IFREG with trailing slash rejected" "file path ends with /" (arc/zip-unpack reg-slash))
+         ;; Fix 2
+         (ck-ok-ents "R42 zip preserves explicit mode 0o000" z-mode0-es (arc/zip-unpack z-mode0))
+         (ck-ok-ents "R42 zip zero ext-attr defaults to 0o644" (list (arc/archive-file-meta "py.txt" pay 420 315532800))
+           (arc/zip-unpack z-attr0))
+         ;; Fix 3
+         (ck-err-ents "R42 zip CD/LFH DD flag mismatch (0 vs 8)" "flags mismatch" (arc/zip-unpack fl-dd-mis1))
+         (ck-err-ents "R42 zip CD/LFH DD flag mismatch (8 vs 0)" "flags mismatch" (arc/zip-unpack fl-dd-mis2))
+         (ck-err-ents "R42 zip CD/LFH UTF-8 flag mismatch" "flags mismatch" (arc/zip-unpack fl-u8-mis))
+         (ck-err-ents "R42 zip bit 13 CD encryption rejected" "encrypted" (arc/zip-unpack fl-bit13))
+         (ck-err-ents "R42 zip bit 5 patched data rejected" "general purpose flags" (arc/zip-unpack fl-bit5))
+         ;; Fix 4
+         (ck-err-ents "R42 zip 0x7075 CD smuggling rejected" "unicode path" (arc/zip-unpack z-up-cd))
+         (ck-err-ents "R42 zip 0x7075 LFH smuggling rejected" "unicode path" (arc/zip-unpack z-up-lh))
+         (ck-ok-ents "R42 zip 0x7075 matching path accepted" (list (arc/archive-file-meta "safe.txt" pay 420 315532800))
+           (arc/zip-unpack z-up-ok))
+         (ck-err-ents "R42 zip 0x0001 ZIP64 CD extra rejected" "zip64 unsupported" (arc/zip-unpack z-z64-cd))
+         (ck-err-ents "R42 zip 0x0001 ZIP64 LFH extra rejected" "zip64 unsupported" (arc/zip-unpack z-z64-lh))
+         (ck-err-ents "R42 zip OOB CD extra rejected" "extra field out of bounds" (arc/zip-unpack z-oob-cd))
+         (ck-err-ents "R42 zip OOB LFH extra rejected" "extra field out of bounds" (arc/zip-unpack z-oob-lh))
+         (ck-err-ents "R42 zip truncated LFH extra rejected" "malformed extra field" (arc/zip-unpack z-short-lh))
+         ;; Fix 5
+         (ck-ok-ents "R42 DOS Feb 30 invalid -> 0" (list (arc/archive-file-meta "a.txt" pay 420 0)) (arc/zip-unpack z-feb30))
+         (ck-ok-ents "R42 DOS 2026-02-29 invalid -> 0" (list (arc/archive-file-meta "a.txt" pay 420 0)) (arc/zip-unpack z-feb29-nl))
+         (ck-ok-ents "R42 DOS 2100-02-29 invalid -> 0" (list (arc/archive-file-meta "a.txt" pay 420 0)) (arc/zip-unpack z-2100-nl))
+         (ck-ok-ents "R42 DOS 2024-02-29 leap valid" (list (arc/archive-file-meta "a.txt" pay 420 1709164800))
+           (arc/zip-unpack z-2024-lp))
+         ;; Fix 6
+         (ck-ok-ents "R42 targz 50 empty dirs under tight total cap" dirs50
+           (arc/targz-unpack-opts tgz-d50 (arc/make-archiveunpackopts 100 1024 4096 t)))
+         (ck-ok-ents "R42 targz 25 1B files under tight total cap" files25
+           (arc/targz-unpack-opts tgz-f25 (arc/make-archiveunpackopts 100 1024 1024 t)))
+         ;; Fix 7
+         (ck "R42 tar fallback file avoids trailing /" (equal (ustar-hdr-name t-trs 1024 0) "pax_entry"))
+         (ck "R42 tar fallback file avoids /.." (equal (ustar-hdr-name t-dd 1024 0) "pax_entry"))
+         (ck "R42 tar fallback dir avoids /../" (equal (ustar-hdr-name t-ddd 1024 0) "pax_entry/"))
+         (ck-ok-ents "R42 tar fallback file round-trip" (list (arc/archive-file f-trslash "1")) (arc/tar-unpack t-trs))
+         (ck-ok-ents "R42 tar fallback dotdot round-trip" (list (arc/archive-file f-dotdot "2")) (arc/tar-unpack t-dd))
+         (ck-ok-ents "R42 tar fallback dir dotdot round-trip" (list (arc/archive-dir d-dotdot)) (arc/tar-unpack t-ddd))
+         ;; Fix 8
+         (ck-err-ents "R42 tar PAX/USTAR size mismatch rejected" "PAX/USTAR size mismatch" (arc/tar-unpack tar-pax-smug))
+         (ck-err-ents "R42 tar duplicate PAX path rejected" "duplicate PAX path" (arc/tar-unpack tar-pax-dup))
+         (ck-err-ents "R42 tar duplicate PAX size rejected" "duplicate PAX size" (arc/tar-unpack tar-pax-dup-sz))
+         (ck-err-ents "R42 tar duplicate PAX mtime rejected" "duplicate PAX mtime" (arc/tar-unpack tar-pax-dup-mt))
+         (ck-err-ents "R42 tar PAX NUL key rejected" "invalid PAX key" (arc/tar-unpack tar-pax-nul))
+         (ck-err-ents "R42 tar PAX linkpath rejected" "PAX linkpath" (arc/tar-unpack tar-pax-lkp))
+         (ck-err-ents "R42 tar PAX SCHILY.filetype=symlink rejected" "PAX filetype" (arc/tar-unpack tar-pax-ft))
+         (ck-ok-ents "R42 tar sequential global PAX mtime updates" (list (arc/archive-file-meta "g.txt" "" 420 2000))
+           (arc/tar-unpack tar-g-upd))
+         (ck-err-ents "R42 tar non-empty linkname on regular file rejected" "unexpected linkname" (arc/tar-unpack tar-lkn))
+         (ck-err-ents "R42 tar base-256 checksum rejected" "invalid checksum" (arc/tar-unpack tar-b256-chk))
+         ;; Fix 9
+         (ck-ok-ents "R42 tar 61-bit i64 min/max mtime round-trip" i64-es (arc/tar-unpack t-i64))
+         (ck-err-ents "R42 tar 2^60 mtime overflows cleanly" "decimal integer overflow" (arc/tar-unpack tar-ovf-p))
+         (ck-err-ents "R42 tar -2^60-1 mtime overflows cleanly" "decimal integer overflow" (arc/tar-unpack tar-ovf-n))
+         ;; Fix 10
+         (ck-ok-ents "R42 zip negative 32-bit mtime round-trip" z-negmt-es (arc/zip-unpack z-negmt))))
+      (_ (ck "R42 fixture pack failed" nil tl)))))
+
+;; Tests Round-44 fixes: Android zipalign zero-padded ZIP extras (MED-1) and non-leading space PAX keys (LOW-1).
+(def- t-r44-zipalign-and-pax-keys ((tl Tally)) -> Tally
+  (let* ((nul (bytes-byte 0))
+         (b1 (bytes-byte 1))
+         (pay "hello")
+         (crc (z/crc32 pay))
+         (reg-attr (fxshl (fxor 32768 420) 16))
+         (unix-vmade 788)
+         (ut-ex (bytes-concat (list (u16-le 21589) (u16-le 5) (bytes-byte 1) (u32-le 1700000000))))
+         ;; MED-1: 1, 2, 3 zero padding bytes (LFH, after UT TLV, and CD) accepted; 1-3 non-zero trailing bytes rejected
+         (z-pad1 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 (zeros 1) "" pay "" reg-attr))
+         (z-pad2 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 (zeros 2) "" pay "" reg-attr))
+         (z-pad3 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 (zeros 3) "" pay "" reg-attr))
+         (z-ut-pad2 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 (cat ut-ex (zeros 2)) ut-ex pay "" reg-attr))
+         (z-cd-pad3 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" (zeros 3) pay "" reg-attr))
+         (z-nz1 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 b1 "" pay "" reg-attr))
+         (z-nz2 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 (cat nul b1) "" pay "" reg-attr))
+         (z-nz3 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 (cat nul (cat nul b1)) "" pay "" reg-attr))
+         (z-ut-nz2 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 (cat ut-ex (cat nul b1)) ut-ex pay "" reg-attr))
+         (z-cd-nz1 (raw-zip-1-full "a.txt" "a.txt" unix-vmade 33 0 0 0 0 crc crc 5 5 5 5 "" b1 pay "" reg-attr))
+         ;; LOW-1: interior space in PAX xattr key accepted; leading space / leading tab (GNU tar differential) rejected
+         (pax-xattr-sp "31 SCHILY.xattr.user.my attr=v\n")
+         (tar-xattr-sp (cat (raw-tar-hdr "PaxHeader/x" (len pax-xattr-sp) 120 "ustar" (cat nul "00"))
+                            pax-xattr-sp (zeros (fx- 512 (len pax-xattr-sp)))
+                            (raw-tar-hdr "safe.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (pax-lead-sp "21  path=../evil.txt\n")
+         (tar-lead-sp (cat (raw-tar-hdr "PaxHeader/x" (len pax-lead-sp) 120 "ustar" (cat nul "00"))
+                           pax-lead-sp (zeros (fx- 512 (len pax-lead-sp)))
+                           (raw-tar-hdr "safe.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (pax-lead-tab (cat "21 " (bytes-byte 9) "path=../evil.txt\n"))
+         (tar-lead-tab (cat (raw-tar-hdr "PaxHeader/x" (len pax-lead-tab) 120 "ustar" (cat nul "00"))
+                            pax-lead-tab (zeros (fx- 512 (len pax-lead-tab)))
+                            (raw-tar-hdr "safe.txt" 0 48 "ustar" (cat nul "00")) (zeros 1024)))
+         (exp-dos (list (arc/archive-file-meta "a.txt" pay 420 315532800)))
+         (exp-ut (list (arc/archive-file-meta "a.txt" pay 420 1700000000))))
+    (->> tl
+      ;; MED-1
+      (ck-ok-ents "R44 zip LFH 1-byte zipalign zero pad accepted" exp-dos (arc/zip-unpack z-pad1))
+      (ck-ok-ents "R44 zip LFH 2-byte zipalign zero pad accepted" exp-dos (arc/zip-unpack z-pad2))
+      (ck-ok-ents "R44 zip LFH 3-byte zipalign zero pad accepted" exp-dos (arc/zip-unpack z-pad3))
+      (ck-ok-ents "R44 zip LFH UT + 2-byte zipalign zero pad accepted" exp-ut (arc/zip-unpack z-ut-pad2))
+      (ck-ok-ents "R44 zip CD 3-byte zero pad accepted" exp-dos (arc/zip-unpack z-cd-pad3))
+      (ck-err-ents "R44 zip LFH 1-byte non-zero tail rejected" "malformed extra field" (arc/zip-unpack z-nz1))
+      (ck-err-ents "R44 zip LFH 2-byte non-zero tail rejected" "malformed extra field" (arc/zip-unpack z-nz2))
+      (ck-err-ents "R44 zip LFH 3-byte non-zero tail rejected" "malformed extra field" (arc/zip-unpack z-nz3))
+      (ck-err-ents "R44 zip LFH UT + 2-byte non-zero tail rejected" "malformed extra field" (arc/zip-unpack z-ut-nz2))
+      (ck-err-ents "R44 zip CD 1-byte non-zero tail rejected" "malformed extra field" (arc/zip-unpack z-cd-nz1))
+      ;; LOW-1
+      (ck-ok-ents "R44 tar PAX key with non-leading space accepted" (list (arc/archive-file-meta "safe.txt" "" 420 0))
+        (arc/tar-unpack tar-xattr-sp))
+      (ck-err-ents "R44 tar PAX key with leading space rejected" "invalid PAX key" (arc/tar-unpack tar-lead-sp))
+      (ck-err-ents "R44 tar PAX key with leading tab rejected" "invalid PAX key" (arc/tar-unpack tar-lead-tab)))))
+
+;; Runs all pure archive tests and returns "ALL_TESTS_PASSED <count>" or "FAIL: <labels>".
+(def main () -> str
+  (let* ((t0 (make-tally 0 nil))
+         (t1 (->> t0
+               (t-path-validator)
+               (t-tar-roundtrips)
+               (t-tar-compat-features)
+               (t-tar-security)
+               (t-zip-roundtrips)
+               (t-zip-security)
+               (t-limits-and-boundaries)
+               (t-r42-audit-hardening)
+               (t-r44-zipalign-and-pax-keys))))
+    (if (null (tally-fails t1))
+      (cat "ALL_TESTS_PASSED " (str (tally-n t1)))
+      (cat "FAIL (" (str (length (tally-fails t1))) "/" (str (tally-n t1)) "): "
+           (string-join (reverse (tally-fails t1)) "; ")))))

@@ -2,7 +2,7 @@
  *
  * Sums axis 1 of a contiguous [outer, alen, inner] tensor into [outer, inner] (axis 0 of an
  * [M, N] matrix when outer == 1): the bias and LayerNorm parameter gradients of every training
- * step. The generated per-output kernels (cuda_op_reduce_sum_* in lib/exp/ml/cuda_ops.aln) give
+ * step. The generated per-output kernels (cuda_op_reduce_sum_* in lib/ml/cuda_ops.aln) give
  * each output column one thread (or one block reading a single strided column) that walks all
  * alen rows serially, so a [16648, 256] reduction keeps one SM busy for milliseconds.
  *
@@ -225,7 +225,7 @@ enum {
     RT_COLRED_NEG_ZERO = 8
 };
 
-/* The emitter's fixed PTX headers (lib/exp/ml/ptx_emit.aln emit-ptx); the kernel body after one of
+/* The emitter's fixed PTX headers (lib/ml/ptx_emit.aln emit-ptx); the kernel body after one of
  * them is identical for both targets, so the trusted digests below cover every emitted variant. */
 static const char *const RT_COLRED_PTX_HEADERS[] = {
     ".version 7.0\n.target sm_80\n.address_size 64",

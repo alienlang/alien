@@ -6,10 +6,10 @@
 ;;;   ./build/alien-run --lib-dir lib tests/ml/m10_shm_ipc_test.aln
 ;;; Options (after --): --daemon <alien-ml-rt>, --no-latency (skip the 10 us bound, e.g. under qemu-aarch64)
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_build :as rb)
+(import str :as strx)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
 
 ;; Asserts cond-val is truthy or raises an error naming the failed check.
 (def assert-true ((name str) (cond-val any)) -> bool

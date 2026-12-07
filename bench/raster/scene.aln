@@ -4,13 +4,13 @@
 ;;; deterministic RGBA SHA-256. Also provides svg-png to render docs/assets/bench-steady-state.svg to PNG.
 
 (import result :as res)
-(import exp.raster_math :as m)
-(import exp.raster_path :as rp)
-(import exp.raster_stroke :as rs)
-(import exp.raster_scan :as sc)
-(import exp.raster :as r)
-(import exp.svg :as svg)
-(import exp.ttf :as ttf)
+(import raster_math :as m)
+(import raster_path :as rp)
+(import raster_stroke :as rs)
+(import raster_scan :as sc)
+(import raster :as r)
+(import svg :as svg)
+(import ttf :as ttf)
 
 ;; Deterministic LCG step (matches C/Go/Node/Python arms identically).
 (def- lcg-next ((st i64)) -> i64

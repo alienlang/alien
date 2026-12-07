@@ -1,0 +1,188 @@
+;;; Pure LZ4 block and frame decoding, with a fast greedy block encoder.
+(module lz4
+  (export block-decompress block-decompress-limit block-compress frame-decompress frame-decompress-limit xxh32)
+  (import result :as res)
+  (import compress_bytes :as b)
+  (import compress_xxh :as xx)
+  (import compress_output :as out)
+  (import lz4_block :as block)
+  (import lz4_encode :as enc)
+
+  ;; Returns the unsigned seed-zero LZ4 checksum.
+  (def xxh32 ((s str)) -> i64 (xx/xxh32 s))
+
+  ;; Fixed frame fields plus a one-shot output reservation, separate from the declared size check.
+  (struct Header (flags i64) (block i64) (declared i64) (cap i64) (message str) (reserve bool))
+
+  ;; Block exit metadata kept out of the hot sequence loop's register set.
+  (struct SeqTail (msg str) (next i64) (hd Header))
+
+  ;; Validates exact content length and optional checksum after the end mark.
+  (def- finish ((s str) (p i64) (hd Header) (data str)) -> out/Emit
+    (let ((check (fx> (fxand (header-flags hd) 4) 0)))
+      (cond ((and (fx>= (header-declared hd) 0) (not (fx= (len data) (header-declared hd)))) (out/Invalid "lz4: content size mismatch"))
+            ((and check (fx> (fx+ p 4) (len s))) (out/Invalid "lz4: truncated content checksum"))
+            ((and check (not (fx= (xx/xxh32 data) (bytes-u32-at s p)))) (out/Invalid "lz4: content checksum mismatch"))
+            (t (out/Decoded data (if check (fx+ p 4) p))))))
+
+  ;; Reads a capped length only when the nibble is saturated. The cursor occupies the low 32 bits.
+  (def- span ((s str) (p i64) (end i64) (n i64) (max i64)) -> i64
+    (cond ((fx> n max) -2)
+          ((fx< n 15) (fxor (fxshl n 32) p))
+          (t (block/extend-length s p end n max))))
+
+  ;; Choose exact short word writes ordered by frequency, keeping the hot loop compact.
+  (defmacro append-literals (out source start end n)
+    `(cond ((fx= ,n 1) (strbuf-push-byte! ,out (byte ,source ,start)))
+           ((fx= ,n 4) (strbuf-push-u32! ,out (bytes-u32-at ,source ,start)))
+           ((fx= ,n 2) (strbuf-push-u16! ,out (bytes-u16-at ,source ,start)))
+           ((fx= ,n 0) ,out)
+           (t (strbuf-push-slice! ,out ,source ,start ,end))))
+
+  ;; Fast 1-byte literal extension path (hi == 15, lext < 255, low < 15), kept out of sequences to avoid register spills.
+  (def- sequences-ext ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (last i64)
+                       (tl SeqTail) (dst !strbuf) (token i64) (low i64)) -> out/Emit
+    (let ((q0 (fx+ p 1)))
+      (if (fx< q0 end)
+        (let ((lext (byte s q0)))
+          (if (and (fx< lext 255) (fx< low 15))
+            (let* ((count (fx+ 15 lext)) (q (fx+ q0 1)) (r (fx+ q count)) (m (fx+ r 2))
+                   (pos (fx+ o count)) (length (fx+ low 4)) (total (fx+ pos length)))
+              (if (and (fx< m end) (fx<= total cap))
+                (let ((distance (bytes-u16-at s r)))
+                  (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
+                    (sequences s m end total floor cap pos tl
+                               (strbuf-push-backref! (strbuf-push-slice! dst s q r) distance length))))
+                (slow-sequence s p end o floor cap last tl dst token)))
+            (slow-sequence s p end o floor cap last tl dst token)))
+        (slow-sequence s p end o floor cap last tl dst token))))
+
+  ;; Interior sequence loop handles short literals (hi < 15) and 0..1 match extension bytes inline,
+  ;; keeping exit metadata packed in SeqTail and delegating extended literals to sequences-ext.
+  (def- sequences ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (last i64)
+                   (tl SeqTail) (dst !strbuf)) -> out/Emit
+    (if (fx>= p end) (out/Invalid "lz4: missing final literal sequence")
+      (let* ((token (byte s p)) (hi (fxshr token 4)) (low (fxand token 15)) (q0 (fx+ p 1)))
+        (if (fx< hi 15)
+          (let* ((r (fx+ q0 hi)) (m (fx+ r 2)) (pos (fx+ o hi)))
+            (if (fx< m end)
+              (let* ((extra (if (fx< low 15) 0 (byte s m)))
+                     (nex (if (fx< low 15) m (fx+ m 1)))
+                     (length (fx+ (fx+ low 4) extra)) (total (fx+ pos length)))
+                (if (and (fx< extra 255) (fx< nex end) (fx<= total cap))
+                  (let ((distance (bytes-u16-at s r)))
+                    (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
+                      (let* (((with-lit !strbuf) (append-literals dst s q0 r hi))
+                             ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
+                        (sequences s nex end total floor cap pos tl with-match))))
+                  (slow-sequence s p end o floor cap last tl dst token)))
+              (slow-sequence s p end o floor cap last tl dst token)))
+          (sequences-ext s p end o floor cap last tl dst token low)))))
+
+  ;; Decode one multi-byte-extended or final sequence, preserving exact error ordering at all limits.
+  (def- slow-sequence ((s str) (p i64) (end i64) (o i64) (floor i64) (cap i64) (last i64)
+                       (tl SeqTail) (dst !strbuf) (token i64)) -> out/Emit
+    (let* ((msg (seqtail-msg tl))
+           (lit (span s (fx+ p 1) end (fxshr token 4) (fx- cap o)))
+           (count (fxshr lit 32)) (q (fxand lit 4294967295)) (r (fx+ q count)) (pos (fx+ o count)))
+      (cond ((fx= lit -2) (out/Invalid msg))
+            ((or (fx< lit 0) (fx> r end)) (out/Invalid "lz4: truncated literals"))
+            ((fx= r end)
+             (if (and (fx>= last 0) (or (fx< count 5) (fx< (fx- pos last) 12))) (out/Invalid "lz4: invalid final literals")
+               (let (((with-lit !strbuf) (append-literals dst s q r count)))
+                 (if (fx< (seqtail-next tl) 0) (out/Decoded (strbuf-to-str with-lit) end)
+                   (blocks s (seqtail-next tl) (seqtail-hd tl) pos with-lit)))))
+            ((fx> (fx+ r 2) end) (out/Invalid "lz4: truncated match offset"))
+            (t (let ((distance (bytes-u16-at s r)))
+                 (if (or (fx= distance 0) (fx> distance (fx- pos floor))) (out/Invalid "lz4: invalid match offset")
+                   (let ((match (span s (fx+ r 2) end (fxand token 15) (fx- (fx- cap pos) 4))))
+                     (cond ((fx= match -2) (out/Invalid msg))
+                           ((fx< match 0) (out/Invalid "lz4: truncated match length"))
+                           (t (let* ((length (fx+ 4 (fxshr match 32)))
+                                     ((with-lit !strbuf) (append-literals dst s q r count))
+                                     ((with-match !strbuf) (strbuf-push-backref! with-lit distance length)))
+                                (sequences s (fxand match 4294967295) end (fx+ pos length) floor cap pos tl with-match)))))))))))
+
+  ;; Verifies raw block bytes before opening a bounded sequence loop or appending them directly.
+  (def- blocks ((s str) (p i64) (hd Header) (o i64) (dst !strbuf)) -> out/Emit
+    (if (fx> (fx+ p 4) (len s)) (out/Invalid "lz4: truncated block header")
+      (let* ((word (bytes-u32-at s p)) (q (fx+ p 4)) (n (fxand word 2147483647)) (r (fx+ q n))
+             (flags (header-flags hd)) (check (fx> (fxand flags 16) 0)) (next (if check (fx+ r 4) r))
+             (max (header-block hd)) (bound (fx+ o max)) (cap (b/min-size bound (header-cap hd)))
+             (msg (if (fx< bound (header-cap hd)) "lz4: block exceeds maximum size" (header-message hd))))
+        (cond ((fx= word 0) (finish s q hd (strbuf-to-str dst)))
+              ((or (fx> n max) (fx> next (len s))) (out/Invalid "lz4: invalid block size"))
+              ((and check (not (fx= (xx/xxh32-range s q r) (bytes-u32-at s r)))) (out/Invalid "lz4: block checksum mismatch"))
+              ((fx>= word 2147483648)
+               (cond ((fx> (fx+ o n) cap) (out/Invalid msg))
+                     ((and (fx= o 0) (fx<= (fx+ next 4) (len s)) (fx= (bytes-u32-at s next) 0))
+                      (finish s (fx+ next 4) hd (sub s q r)))
+                     (t (blocks s next hd (fx+ o n) (strbuf-push-slice! dst s q r)))))
+              (t
+               ;; A size hint may be used once, before the first output. A one-byte block cannot produce bytes.
+               (let* ((reserve (and (fx> n 1) (fx= o 0) (header-reserve hd)))
+                      ((buf !strbuf)
+                       (if reserve
+                         (strbuf-new (b/min-size (header-declared hd) (b/min-size 16777216 (fxshl (fx- (len s) q) 6))))
+                         dst))
+                      (state (if reserve (make-header flags max (header-declared hd) (header-cap hd) (header-message hd) nil) hd)))
+                 (sequences s q r o (if (fx> (fxand flags 32) 0) o 0) cap -1 (make-seqtail msg next state) buf)))))))
+
+  ;; Decodes a raw block whose source length is supplied by the string boundary.
+  (def block-decompress-limit ((s str) (limit i64)) -> (res/Result str str)
+    (let* ((cap (b/clamp-output limit)) (msg (b/limit-message cap)) (hd (make-header 0 0 -1 cap msg nil))
+           (init (b/min-size cap (b/min-size 16777216 (fx+ 32 (fxshl (len s) 4))))))
+      (match (sequences s 0 (len s) 0 0 cap -1 (make-seqtail msg -1 hd) (strbuf-new init))
+        ((out/Decoded data _) (res/Ok data))
+        ((out/Invalid err) (res/Err err)))))
+
+  ;; Defaults to the maximum single-string output budget (64 MiB).
+  (def block-decompress ((s str)) -> (res/Result str str) (block-decompress-limit s 67108864))
+
+  ;; Encodes a raw LZ4 block with no frame or size prefix.
+  (def block-compress ((s str)) -> (res/Result str str) (enc/encode s))
+
+  ;; Parses the frame descriptor, checks its checksum and rejects external dictionaries.
+  (def- frame ((s str) (p i64) (cap i64) (msg str)) -> out/Emit
+    (if (fx> (fx+ p 3) (len s)) (out/Invalid "lz4: truncated frame header")
+      (let* ((flags (byte s p)) (bd (byte s (fx+ p 1))) (kind (fxand (fxshr bd 4) 7))
+             (size? (fx> (fxand flags 8) 0)) (dict? (fx> (fxand flags 1) 0)) (q (fx+ p 2))
+             (r (fx+ (if size? (fx+ q 8) q) (if dict? 4 0))))
+        (cond ((or (not (fx= (fxand flags 194) 64)) (not (fx= (fxand bd 143) 0)) (fx< kind 4)) (out/Invalid "lz4: invalid frame descriptor"))
+              ((fx>= r (len s)) (out/Invalid "lz4: truncated frame descriptor"))
+              ((not (fx= (fxand (fxshr (xx/xxh32-range s p r) 8) 255) (byte s r))) (out/Invalid "lz4: header checksum mismatch"))
+              (dict? (out/Invalid "lz4: dictionary frames are unsupported"))
+              (t (let ((n (if size? (b/fcs64 s q) -1)))
+                   (if (fx> n cap) (out/Invalid msg)
+                     (let ((hd (make-header flags (fxshl 1 (fx+ 16 (fx* (fx- kind 4) 2))) n
+                                            (if size? n cap) (if (and size? (fx< n cap)) "lz4: content size mismatch" msg)
+                                            (fx> n 0))))
+                       (blocks s (fx+ r 1) hd 0 (strbuf-new 32))))))))))
+
+  ;; Processes standard and skippable frames under a shared total output budget. A lone nonempty frame is returned
+  ;; uncopied; once a second one arrives, outputs go to one builder instead of a list cell and string per frame.
+  (def- frames ((s str) (p i64) (cap i64) (msg str) (first str) (k i64) (acc !strbuf)) -> (res/Result str str)
+    (cond ((fx= p (len s)) (res/Ok (if (fx= k 1) first (strbuf-to-str acc))))
+          ((fx> (fx+ p 4) (len s)) (res/Err "lz4: truncated frame magic"))
+          (t (let ((magic (bytes-u32-at s p)))
+               (cond ((fx= magic 407708164)
+                      (match (frame s (fx+ p 4) cap msg)
+                        ((out/Invalid err) (res/Err err))
+                        ((out/Decoded data q)
+                         (let ((left (fx- cap (len data))))
+                           (cond ((fx= (len data) 0) (frames s q cap msg first k acc))
+                                 ((fx= k 0) (frames s q left msg data 1 acc))
+                                 ((fx= k 1) (frames s q left msg "" 2 (strbuf-push-str! (strbuf-push-str! acc first) data)))
+                                 (t (frames s q left msg "" k (strbuf-push-str! acc data))))))))
+                     ((fx= (fxand magic 4294967280) 407710288)
+                      (let ((q (b/skip-frame s p)))
+                        (if (fx< q 0) (res/Err "lz4: truncated skippable frame") (frames s q cap msg first k acc))))
+                     (t (res/Err "lz4: invalid frame magic")))))))
+
+  ;; Limits concatenated LZ4 frame output, in addition to format and declared size limits.
+  (def frame-decompress-limit ((s str) (limit i64)) -> (res/Result str str)
+    (let ((cap (b/clamp-output limit)))
+      (if (fx= (len s) 0) (res/Err "lz4: missing frame") (frames s 0 cap (b/limit-message cap) "" 0 (strbuf-new 0)))))
+
+  ;; Decodes all standard frames up to the 64 MiB aggregate string limit.
+  (def frame-decompress ((s str)) -> (res/Result str str) (frame-decompress-limit s 67108864)))

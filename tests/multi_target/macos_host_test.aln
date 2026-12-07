@@ -12,7 +12,7 @@
 ;;;   --heavy (Linux + qemu-aarch64): build the dispatcher-enabled compiler as an AArch64 ELF and check it emits the
 ;;;   same Mach-O compiler object as build/alien-compiler (the cross-built stage1 the macOS bootstrap links).
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Record one check into the (pass fail skip) counters and print PASS or FAIL.
 (def mh-check ((st (list i64)) (name str) (ok bool)) -> (list i64) !io
@@ -520,7 +520,7 @@
 
 ;; Exercise two full entropy chunks and a short tail, and reject non-lowercase or repeated output.
 (def- mh-rand-src () -> str
-  (cat "(import exp.sh :as sh)\n"
+  (cat "(import sh :as sh)\n"
        "(def xa-cli-main () (!fs-ro)\n"
        "  (let ((a (sh/rand-hex 513)) (b (sh/rand-hex 513)))\n"
        "    (if (and (fx= (len a) 1026) (fx= (len b) 1026) (not (equal a b)))\n"

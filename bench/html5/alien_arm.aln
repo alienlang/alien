@@ -1,11 +1,11 @@
 ;;; Alien -O2 arm and shared fixture generator for the HTML5 parse, CSS querySelectorAll and sanitize benchmark.
-;;; Generates a deterministic ~2 MiB multi-section HTML5 document plus 200 selectors, then times exp.html5 parsing,
-;;; exp.css_selector queries and exp.html5_sanitize allowlist sanitization with serialization.
+;;; Generates a deterministic ~2 MiB multi-section HTML5 document plus 200 selectors, then times html5 parsing,
+;;; css_selector queries and html5_sanitize allowlist sanitization with serialization.
 (import result :as res)
-(import exp.html5 :as h)
-(import exp.html5_sanitize :as sz)
-(import exp.css_selector :as css)
-(import exp.css_selector_parse :as cp)
+(import html5 :as h)
+(import html5_sanitize :as sz)
+(import css_selector :as css)
+(import css_selector_parse :as cp)
 
 ;; Unwraps a Result, aborting the arm on an unexpected error.
 (def- (ok a) ((r (res/Result a str))) -> a

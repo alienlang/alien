@@ -2,20 +2,20 @@
 ;;; Base table: 100,000 OLTP rows with integer + dictionary-encoded string (DwStrDict) columns.
 ;;; Measures 5-run true median wall latency for:
 ;;;   1. Incremental htap-delta-apply-batch (100, 1,000, 5,000 mixed inserts/upserts/deletes)
-;;;      + live exp.dw.aql GROUP BY / SUM query over DwDeltaTable
-;;;   2. Full baseline rebuild (exp.dw.db_bridge/dw-db-ingest-snap AND dict-encoded rebuild)
-;;;      + exp.dw.aql GROUP BY / SUM query
+;;;      + live dw.aql GROUP BY / SUM query over DwDeltaTable
+;;;   2. Full baseline rebuild (dw.db_bridge/dw-db-ingest-snap AND dict-encoded rebuild)
+;;;      + dw.aql GROUP BY / SUM query
 ;;;   3. htap-delta-compact latency after 10 accumulated delta stripes
 ;;; Verifies exact aggregate parity across every run outside timed loops.
 
 (import result :as r)
-(import exp.db.types :as dt)
-(import exp.db.store :as st)
-(import exp.db.dw_htap_delta :as hd)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.db_bridge :as dwb)
-(import exp.dw.aql :as da)
+(import db.types :as dt)
+(import db.store :as st)
+(import db.dw_htap_delta :as hd)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.db_bridge :as dwb)
+(import dw.aql :as da)
 
 ;; Unwrap a DB Result or abort immediately.
 (def- (db-ok a) ((rr (r/Result a dt/DbErr))) -> a

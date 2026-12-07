@@ -24,11 +24,11 @@
 ;;; well-formed XML with bounds checks, writes atomically with symlink/confinement
 ;;; guards, and supports --check.
 
-(import exp.str :as s)
-(import exp.sjson :as j)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.fs_safe :as fs)
+(import str :as s)
+(import sjson :as j)
+(import cli :as cli)
+(import sh :as sh)
+(import fs_safe :as fs)
 
 (import bench_docs_svg :as bsvg)
 (import bench_docs_stack_svg :as bstack)
@@ -268,7 +268,7 @@
      (let ((par (sh/dirname dir)))
        (if (equal par dir) nil (walk-up-repo par))))))
 
-;; Resolves the parent directory of argv[0] canonically via exp.fs_safe/realpath-m, or nil if unavailable.
+;; Resolves the parent directory of argv[0] canonically via fs_safe/realpath-m, or nil if unavailable.
 (def- resolved-argv0-dir () (!io !fs-ro !try)
   (let ((argv0 (car (sys-argv))))
     (if (and (stringp argv0) (fx> (len argv0) 0))
@@ -287,7 +287,7 @@
         (sub buf vpos end)
         (proc-env-find-loop buf (fx+ end 1) n prefix plen)))))
 
-;; Reads an environment variable via /proc/self/environ (zero forks), falling back to exp.sh/getenv if unreadable.
+;; Reads an environment variable via /proc/self/environ (zero forks), falling back to sh/getenv if unreadable.
 (def- getenv-fast (name) (!fs-ro !exec !try)
   (let ((tr (xa-try (lambda () (read-file "/proc/self/environ")))))
     (if (and (eq (at tr 0) 'ok) (stringp (at tr 1)))
@@ -296,7 +296,7 @@
         (proc-env-find-loop buf 0 (len buf) pfx (len pfx)))
       (sh/getenv name))))
 
-;; Resolves the parent directory of ALIEN_SCRIPT_PATH canonically via exp.fs_safe/realpath-m, or nil if unset.
+;; Resolves the parent directory of ALIEN_SCRIPT_PATH canonically via fs_safe/realpath-m, or nil if unset.
 (def- resolved-script-dir () (!fs-ro !exec !try)
   (let ((sp (getenv-fast "ALIEN_SCRIPT_PATH")))
     (if (and (stringp sp) (fx> (len sp) 0))
@@ -327,7 +327,7 @@
                       (let ((r6 (walk-up-repo bin-dir)))
                         (if (not (null r6)) r6 cwd)))))))))))))
 
-;; Resolves path p canonically via exp.fs_safe/realpath-m, returning (ok . canon) or (err . msg).
+;; Resolves path p canonically via fs_safe/realpath-m, returning (ok . canon) or (err . msg).
 (def- resolve-path-strict (p) (!fs-ro !try)
   (let ((r (fs/realpath-m p)))
     (if (null (car r))

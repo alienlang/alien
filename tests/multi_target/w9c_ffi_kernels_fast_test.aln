@@ -2,7 +2,7 @@
 ;;; Verify W9C guard-compression optimizations preserve 100% frameless kernels,
 ;;; bit-exact parity, and zero-overwrite semantics across x86-64 and AArch64.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Print compilable fixture definitions, one per line.
 (def- fixture-source ((forms (list any))) -> str

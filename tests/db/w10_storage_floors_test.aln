@@ -1,15 +1,15 @@
 ;;; tests/db/w10_storage_floors_test.aln -- W10 storage floors: pager update batches, cascading redistribution,
-;;; WAL fast-path frames and torn-tail recovery, JSONB expression index parity, and exp.db.pager_schema tables.
+;;; WAL fast-path frames and torn-tail recovery, JSONB expression index parity, and db.pager_schema tables.
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/w10_storage_floors_test.aln --run main
 
-(import exp.db.pager :as pg)
-(import exp.db.pager_schema :as ps)
-(import exp.db.pager_schema_jsonb :as psj)
-(import exp.db.jsonb :as jb)
-(import exp.db.store :as st)
-(import exp.db.storage :as stor)
-(import exp.db.types :as dbt)
-(import exp.db.wal :as wal)
+(import db.pager :as pg)
+(import db.pager_schema :as ps)
+(import db.pager_schema_jsonb :as psj)
+(import db.jsonb :as jb)
+(import db.store :as st)
+(import db.storage :as stor)
+(import db.types :as dbt)
+(import db.wal :as wal)
 (import result :as res)
 
 ;; Print a failure line for name when ok is false; returns ok.

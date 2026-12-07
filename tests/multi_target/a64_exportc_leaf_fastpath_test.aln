@@ -4,8 +4,8 @@
 ;;; without relying on timing, including at 61-bit range and lifecycle misses.
 ;;; Run: build/alien-run --lib-dir lib tests/multi_target/a64_exportc_leaf_fastpath_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Report a passing check or fail at the first distinct invariant.
 (def- alf-check ((name str) (ok bool)) -> bool !io

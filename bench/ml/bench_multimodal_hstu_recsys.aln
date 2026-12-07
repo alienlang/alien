@@ -14,11 +14,11 @@
 ;;;   ALIEN_BENCH_OUT=/tmp/alien-w7-r1/alien_bench.json \
 ;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_multimodal_hstu_recsys.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.multimodal_hstu_recsys :as mm)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.multimodal_hstu_recsys :as mm)
 
 ;; Unwraps (ok . v) or fails.
 (def- ok! ((what str) (r (pair sym any))) -> any

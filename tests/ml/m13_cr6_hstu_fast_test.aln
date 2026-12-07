@@ -21,16 +21,16 @@
 ;;;   rows with no CUDA fault; a captured HSTU fwd + bwd plan must record
 ;;;   one CUDA Graph, replay it at least 10 times and track the CPU plan. Every daemon ends with its starting
 ;;;   handle count. With --asan or ALIEN_ML_HSTU_FAST_ASAN=1 the fast daemon is an ASan + UBSan build
-;;;   (ALIEN_ML_HSTU_FAST_ASAN_BIN when prebuilt, else built with the exp.san_probe compiler; ALIEN_ML_SAN_CC
+;;;   (ALIEN_ML_HSTU_FAST_ASAN_BIN when prebuilt, else built with the san_probe compiler; ALIEN_ML_SAN_CC
 ;;;   picks it, e.g. clang).
 ;;;
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr6_hstu_fast_test.aln --run main
 ;;; (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one from ext/ml).
 
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.san_probe :as sp)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
 
 ;; Fails the gate with its assertion label.
 (def- check ((label str) (ok bool)) -> bool
@@ -543,7 +543,7 @@
     path))
 
 ;; The ASan + UBSan daemon: ALIEN_ML_HSTU_FAST_ASAN_BIN when executable (prebuilt outside the GPU allocation),
-;; else a build with the compiler exp.san_probe proves can link the sanitizers ([SKIP] and nil without one).
+;; else a build with the compiler san_probe proves can link the sanitizers ([SKIP] and nil without one).
 (def- asan-daemon ((dir str)) -> (? str) (!io !fs !fs-ro !exec !try)
   (let ((pre (sh/getenv-or "ALIEN_ML_HSTU_FAST_ASAN_BIN" "")))
     (if (and (fx> (len pre) 0) (sh/exec-p pre))

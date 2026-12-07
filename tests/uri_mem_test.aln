@@ -1,0 +1,97 @@
+;;; tests/uri_mem_test.aln -- Bounds the peak live heap of uri on maximal and oversized inputs.
+;;;
+;;; Each exported case drives one uri entry point at its 65,536-byte ceiling (64 KiB of slashes, dot segments,
+;;; escapes, query pairs or template expressions) or with a 16 MB input that every API must reject before scanning,
+;;; and returns URI_MEM_OK only when every result is exact. The 64 KiB cases repeat their call 256 (parse: 4,096)
+;;; times so the collector runs and reports a peak. tests/run_pkg_test.aln builds this file once per mode and
+;;; runs every case in its own process with --gc-stats, requiring PEAK_LIVE <= 96 MiB (measured: 3-31 MB for the
+;;; 64 KiB cases, 48 MB for the 16 MB rejections, most of it the input). main runs all cases in one process as a plain
+;;; functional check. Compile with --strict-types --caps none.
+
+(import uri :as u)
+(import result :as r)
+
+;; Repeats s k times by doubling.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; True when x is an uri error rather than a runtime exception.
+(def- (err? a) ((x (r/Result a str))) -> bool
+  (match x ((r/Err m) (string-eq-at m 0 "uri: ")) ((r/Ok _) nil)))
+
+;; URI_MEM_OK when ok holds, else a failure naming the case.
+(def- verdict ((ok bool) (label str)) -> str
+  (if ok "URI_MEM_OK" (cat "FAIL: " label)))
+
+;; Repeats a checked call n times, failing fast; enough garbage for --gc-stats to record a peak.
+(def- again ((f (fn () bool)) (n i64)) -> bool
+  (or (fx= n 0) (and (funcall f) (again f (fx- n 1)))))
+
+;; Parses a reference whose path is 65,520 slashes.
+(def parse-slashes () -> str
+  (let ((text (cat "http://a/" (rep "/" 65520))))
+    (verdict (again (lambda () (match (u/uri-parse text) ((r/Ok p) (fx= (len (u/uri-path p)) 65521)) ((r/Err _) nil))) 4096)
+             "parse 64 KiB of slashes")))
+
+;; Removes 16,380 "/." segments between as many kept segments during normalization.
+(def normalize-dots () -> str
+  (let ((text (cat "http://a" (rep "/b/." 16380))) (want (cat "http://a" (rep "/b" 16380) "/")))
+    (verdict (again (lambda () (equal (u/uri-normalize text) (r/Ok want))) 256) "normalize 16K dot segments")))
+
+;; Normalizes 21,800 percent-encoded triplets, decoding the unreserved half.
+(def normalize-escapes () -> str
+  (let ((text (cat "http://a/" (rep "%41%2f" 10900))) (want (cat "http://a/" (rep "A%2F" 10900))))
+    (verdict (again (lambda () (equal (u/uri-normalize text) (r/Ok want))) 256) "normalize 21K escapes")))
+
+;; Resolves 16,000 parent segments against a base with 16,000 directories.
+(def resolve-parents () -> str
+  (let ((base (cat "http://a/" (rep "x/" 16000))) (ref (rep "../" 16000)))
+    (verdict (again (lambda () (equal (u/uri-resolve base ref) (r/Ok "http://a/"))) 256) "resolve 16K ../ segments")))
+
+;; Decodes 21,845 escapes and encodes 21,845 spaces to exactly 65,535 bytes.
+(def component-codecs () -> str
+  (let ((escapes (rep "%41" 21845)) (letters (rep "A" 21845)) (spaces (rep " " 21845)) (encoded (rep "%20" 21845)))
+    (verdict (again (lambda () (and (equal (u/uri-decode-component escapes) (r/Ok letters))
+                                    (equal (u/uri-encode-component spaces) (r/Ok encoded)))) 256)
+             "component decode/encode at the ceiling")))
+
+;; Parses 10,922 form pairs and re-encodes them.
+(def query-pairs () -> str
+  (let ((text (rep "a=%41&" 10922)) (want (sub (rep "a=A&" 10922) 0 (fx- (fx* 10922 4) 1))))
+    (verdict (again (lambda () (match (u/uri-query-parse text 'form)
+                                 ((r/Ok xs) (and (fx= (length xs) 10922) (equal (u/uri-query-encode xs 'form) (r/Ok want))))
+                                 ((r/Err _) nil))) 256)
+             "query parse/encode 10K pairs")))
+
+;; Parses and expands 21,845 expressions.
+(def template-expressions () -> str
+  (let ((text (rep "{a}" 21845)) (want (rep "b" 21845)))
+    (verdict (again (lambda () (match (u/uri-template-parse text)
+                                 ((r/Ok p) (equal (u/uri-template-expand p (map "a" "b")) (r/Ok want))) ((r/Err _) nil))) 256)
+             "template 21K expressions")))
+
+;; Rejects a 16 MB input at every entry point, including as template bindings and query pairs.
+(def huge-rejections () -> str
+  (let* ((s (rep "a" 16000000))
+         (prog (r/ok-val (u/uri-template-parse "{x}{+y*}{?z*}"))))
+    (verdict (and (err? (u/uri-parse s)) (err? (u/uri-normalize s)) (err? (u/uri-resolve "http://a/" s))
+                  (err? (u/uri-encode-component s)) (err? (u/uri-decode-component s)) (err? (u/uri-query-parse s 'form))
+                  (err? (u/uri-query-encode (list (cons s s)) 'form)) (err? (u/uri-template-parse s))
+                  (err? (u/uri-template-expand prog (map "x" s "y" (list s s) "z" (map "k" s))))
+                  (err? (u/punycode-encode s)) (err? (u/punycode-decode s)) (err? (u/idna-to-ascii s))
+                  (err? (u/idna-to-unicode s)))
+             "16 MB rejections")))
+
+;; True when every case reported URI_MEM_OK.
+(def- all-ok? ((rs (list str))) -> bool
+  (or (null rs) (and (equal (car rs) "URI_MEM_OK") (all-ok? (cdr rs)))))
+
+;; Runs every case in one process as a functional check.
+(def main () -> str
+  (let ((rs (list (parse-slashes) (normalize-dots) (normalize-escapes) (resolve-parents) (component-codecs)
+                  (query-pairs) (template-expressions) (huge-rejections))))
+    (if (all-ok? rs) "URI_MEM_OK" (format-sexp rs))))

@@ -1,16 +1,16 @@
-;;; tests/db/w12_pager_inline_test.aln -- W12 pager floors: inline small-row leaves of exp.db.pager_schema (codec
+;;; tests/db/w12_pager_inline_test.aln -- W12 pager floors: inline small-row leaves of db.pager_schema (codec
 ;;; round trips, the 64-byte inline / heap boundary, updates crossing it, deletes, scans, exact indexes, crash and
-;;; reopen, mmap remap), the opt-in exp.db.pager_schema_jsonb boundary, and the frame-local leaf gap of exp.db.pager
+;;; reopen, mmap remap), the opt-in db.pager_schema_jsonb boundary, and the frame-local leaf gap of db.pager
 ;;; over sequential, reverse, random, clustered and mixed workloads. Every check compares against an in-memory model.
 ;;; Run: build/alien -O2 --strict-types --lib-dir lib --file tests/db/w12_pager_inline_test.aln --run main
 
-(import exp.db.pager :as pg)
-(import exp.db.pager_mmap :as mm)
-(import exp.db.pager_schema :as ps)
-(import exp.db.pager_schema_jsonb :as psj)
-(import exp.db.pager_inline :as il)
-(import exp.db.jsonb :as jb)
-(import exp.db.types :as dbt)
+(import db.pager :as pg)
+(import db.pager_mmap :as mm)
+(import db.pager_schema :as ps)
+(import db.pager_schema_jsonb :as psj)
+(import db.pager_inline :as il)
+(import db.jsonb :as jb)
+(import db.types :as dbt)
 (import result :as res)
 
 ;; Print a failure line for name when ok is false; returns ok.

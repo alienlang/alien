@@ -12,7 +12,7 @@
 ;;;
 ;;; Run from repo root: build/alien -O1 --lib-dir lib --file tests/ml/m12_rt_daemon_freshness_test.aln --run main
 
-(import exp.str :as s)
+(import str :as s)
 
 ;; Quoted daemon paths that no build step refreshes or verifies when a test opens them itself (the
 ;; rt-build-daemon cache binaries included: only rt-build-daemon checks them against the sources).

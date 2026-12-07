@@ -2,9 +2,9 @@
 ;;; tests/run_alien_s_s2_mmio_test.aln -- Build and run Phase S2 Typed Alien-S MMIO & hardware fence regression suite
 ;;; Usage: [COMPILER=build/alien-compiler] ./tests/run_alien_s_s2_mmio_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; Return a non-empty environment variable value or fallback when unset or empty.
 (def env-nonempty ((name str) (fallback str)) -> str !exec

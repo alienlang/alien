@@ -1,13 +1,13 @@
 ;;; bench/dw/bench_w5b_tpch22.aln -- Wave 5B Benchmark Suite (T=8, pinned cores 0-7):
 ;;;   1. Vectorized Partitioned Window Functions (2M rows, 100K partitions)
-;;;   2. Parallel HyperLogLog Sketch (6M rows via exp.sketch)
+;;;   2. Parallel HyperLogLog Sketch (6M rows via sketch)
 ;;;   3. Full 22-Query TPC-H SF1 (6M lineitem + 7 tables, bit-exact parity vs DuckDB/DataFusion)
 ;;;   4. TPC-H SF10 (60M lineitem) Q6 & Q1
 
 (import result)
-(import exp.sketch :as sk)
-(import exp.dw.schema :as s)
-(import exp.dw.exec_window :as ew)
+(import sketch :as sk)
+(import dw.schema :as s)
+(import dw.exec_window :as ew)
 
 ;; ---------------------------------------------------------------------------
 ;; Timing, Sorting & Parallel Fan-out Helpers

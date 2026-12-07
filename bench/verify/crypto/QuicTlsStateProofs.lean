@@ -4,7 +4,7 @@
   lib/acr_quic.aln `on-1rtt-packet`, `commit-1rtt-ku`, `build-packet`, `api-key-update`), and of the TLS 1.3
   dual-hash key schedule, PSK suite binding, HelloRetryRequest transcript compression and the X25519MLKEM768
   hybrid key exchange (lib/acr_tls.aln `tls-server-retry`, lib/acr_tls_crypto.aln `tls-cipher-hash-len`,
-  lib/acr_tls_psk.aln `tls-psk-select-loop`, lib/acr_tls_msg.aln / lib/exp/crypto_mlkem.aln
+  lib/acr_tls_psk.aln `tls-psk-select-loop`, lib/acr_tls_msg.aln / lib/crypto_mlkem.aln
   `x25519-mlkem768-*`). Init-only Lean 4 (no Mathlib, no Lake).
 
   What is proved:

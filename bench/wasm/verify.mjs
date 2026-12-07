@@ -1,4 +1,4 @@
-// Replays the optimization regression manifest from exp_wasm_test.aln against V8.
+// Replays the optimization regression manifest from wasm_test.aln against V8.
 import assert from 'node:assert/strict';
 import { readFileSync } from 'node:fs';
 

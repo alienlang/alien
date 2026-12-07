@@ -19,14 +19,14 @@
 ;;;    cache) is bit-identical to the W4 path below dense-min and within bf16 weight rounding above it.
 ;;; Prints M11_SERVE_V2_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.llama3_scheduler :as sv)
-(import exp.ml.llama3_lora_serve :as lr)
-(import exp.ml.bin_codec :as bc)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.llama3_scheduler :as sv)
+(import ml.llama3_lora_serve :as lr)
+(import ml.bin_codec :as bc)
 
 ;; Unwraps an (ok . v) result or raises a labelled failure.
 (def must (name res)

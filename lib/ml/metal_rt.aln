@@ -1,0 +1,903 @@
+;;; lib/ml/metal_rt.aln -- Apple Silicon Metal GPU client for the alien_ml_rt daemon.
+;;;
+;;; Opens `alien_ml_rt --device metal` sessions (or `cpu` sessions running the exact FP32
+;;; host reference of the same verbs), moves tensors in and out of shared MTLBuffers, wraps
+;;; the destination-passing MTL_* device verbs of ext/ml/rt_metal_dispatch.h, and runs a
+;;; complete Llama-style Transformer (embed, N x [RMSNorm, QKV, RoPE, causal GQA SDPA over a
+;;; KV cache, O-proj, residual, RMSNorm, SwiGLU FFN, residual], final RMSNorm, LM head) with
+;;; FP32, FP16, Q8_0 or Q4_G32 weights entirely on the device: only token ids go up and only
+;;; the final logits come back per step. On hosts without Metal, mtl-open returns
+;;; (err . "ERR_NO_METAL: ..."). The device verb wrappers also accept Vulkan sessions
+;;; opened with rt-start; supported FP32/Q8_0 kernels stage through Vulkan, and other
+;;; verbs use the host implementation.
+
+(module ml.metal_rt
+  (import str :as s)
+  (import ml.num :as num)
+  (import ml.bin_codec :as bc)
+  (import ml.math_pure :as m)
+  (import ml.runtime :as rt)
+  (export mtl-open mtl-close mtl-no-metal-p mtl-backend mtl-info mtl-info-get
+          mtl-upload-f32 mtl-upload-f16 mtl-upload-u8 mtl-upload-i32 mtl-zeros mtl-download-f32 mtl-free
+          mtl-gemm! mtl-gemv! mtl-q8-gemv! mtl-q4-gemv! mtl-rmsnorm! mtl-rope! mtl-softmax! mtl-swiglu!
+          mtl-sdpa! mtl-add! mtl-embed! mtl-cast! mtl-copy! mtl-simdgroup! mtl-bench-gemm!
+          LlamaCfg make-llamacfg llamacfg-vocab llamacfg-dim llamacfg-heads llamacfg-kv-heads llamacfg-ffn
+          llamacfg-layers llamacfg-max-seq llamacfg-eps llamacfg-theta llamacfg-head-dim
+          LlamaLayerW make-llamalayerw llamalayerw-attn-norm llamalayerw-wq llamalayerw-wk llamalayerw-wv llamalayerw-wo
+          llamalayerw-ffn-norm llamalayerw-wg llamalayerw-wu llamalayerw-wd
+          LlamaWeights make-llamaweights llamaweights-embed llamaweights-layers llamaweights-final-norm
+          llamaweights-lm-head
+          LlamaModel llamamodel-cfg llamamodel-fmt
+          llama-random-weights llama-dequant-weights llama-rope-tables
+          quant-q8-rows dequant-q8-rows quant-q4-g32 dequant-q4-g32 round-f16-vec argmax-f32
+          llama-load! llama-free! llama-forward! llama-generate!)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Sessions
+  ;; ---------------------------------------------------------------------------
+
+  ;; Returns t iff an error message reports a host without a usable Metal GPU.
+  (def mtl-no-metal-p ((msg any)) -> bool
+    (and (stringp msg) (s/contains msg "ERR_NO_METAL")))
+
+  ;; Spawns alien_ml_rt for device "metal" or "cpu"; a Metal-less host yields (err . "ERR_NO_METAL: ...").
+  (def mtl-open ((rt-bin str) (device str)) -> (pair sym any) (!net !exec !try)
+    (if (not (or (equal device "metal") (equal device "cpu")))
+      (cons 'err (cat "mtl-open: device must be metal or cpu, got " device))
+      (let ((r (rt/rt-start rt-bin device)))
+        (cond
+          ((eq (car r) 'ok) r)
+          ((mtl-no-metal-p (cdr r))
+           (let* ((msg (str (cdr r)))
+                  (at-i (s/index-of msg "ERR_NO_METAL")))
+             (cons 'err (cat "ERR_NO_METAL: " (s/trim (sub msg (fx+ at-i 12) (len msg)))))))
+          (t r)))))
+
+  ;; Shuts the daemon down and reaps it.
+  (def mtl-close ((sess rt/RtSession)) -> (pair sym any) (!io !net !exec !try)
+    (rt/rt-stop sess))
+
+  ;; Backend the daemon reported in its READY handshake ("metal" or "cpu").
+  (def mtl-backend ((sess rt/RtSession)) -> str
+    (rt/rtsession-backend sess))
+
+  ;; Folds key=value tokens into a string map.
+  (def- kv-loop ((toks (list str)) (acc any)) -> any
+    (if (null toks)
+      acc
+      (let* ((tok (car toks))
+             (eq-i (s/index-of tok "=")))
+        (if (fx< eq-i 0)
+          (kv-loop (cdr toks) acc)
+          (kv-loop (cdr toks) (put acc (sub tok 0 eq-i) (sub tok (fx+ eq-i 1) (len tok))))))))
+
+  ;; Queries MTL_INFO (backend, device_name, unified_memory, max_buffer_bytes, simdgroup state, ...).
+  (def mtl-info ((sess rt/RtSession)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt/rt-rpc sess "MTL_INFO")))
+      (if (eq (car r) 'err)
+        r
+        (cons 'ok (kv-loop (s/split-ws (cdr r)) (map))))))
+
+  ;; Looks up one INFO key, returning dflt when absent.
+  (def mtl-info-get ((info any) (key str) (dflt str)) -> str
+    (map-get-or info key dflt))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Tensors (shared MTLBuffers on Metal sessions, host buffers on CPU sessions)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Uploads an f32-vec, returning (ok . handle).
+  (def mtl-upload-f32 ((sess rt/RtSession) (fv f32-vec)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-upload-f32 sess fv))
+
+  ;; Uploads values rounded to IEEE binary16 (RNE), returning (ok . handle).
+  (def mtl-upload-f16 ((sess rt/RtSession) (fv f32-vec)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-upload-f16 sess fv))
+
+  ;; Uploads n raw bytes (u8-vec or str: int8 bits or packed nibbles) as a u8 tensor.
+  (def mtl-upload-u8 ((sess rt/RtSession) (raw any) (n i64)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-upload-bytes sess "u8" n raw))
+
+  ;; Uploads an i32-vec of token ids.
+  (def mtl-upload-i32 ((sess rt/RtSession) (iv i32-vec)) -> (pair sym any) (!io !fs !net !try)
+    (rt/rt-upload-i32 sess iv))
+
+  ;; Allocates a zero-filled tensor of n elements of dtype ("f32", "f16", ...).
+  (def mtl-zeros ((sess rt/RtSession) (dtype str) (n i64)) -> (pair sym any) (!io !net !try)
+    (rt/rt-fill sess dtype n 0))
+
+  ;; Downloads an f32 tensor into an f32-vec.
+  (def mtl-download-f32 ((sess rt/RtSession) (h i64)) -> (pair sym any) (!io !fs-ro !net !try)
+    (rt/rt-download-f32 sess h))
+
+  ;; Frees one tensor handle.
+  (def mtl-free ((sess rt/RtSession) (h i64)) -> (pair sym any) (!io !net !try)
+    (rt/rt-free sess h))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Device verbs (each returns (ok . destination-handle))
+  ;; ---------------------------------------------------------------------------
+
+  ;; Joins integer and string arguments into one space separated command tail.
+  (def- args ((xs (list any))) -> str
+    (string-join (map-list (lambda ((x any)) -> str (if (stringp x) x (str x))) xs) " "))
+
+  ;; Maps f over a list, preserving order.
+  (def- (map-list !e) ((f (fn (any) any !e)) (xs (list any))) -> (list any) !e
+    (reverse (map-list-loop f xs nil)))
+
+  ;; Accumulates f applied to each element of xs onto acc in reverse order.
+  (def- (map-list-loop !e) ((f (fn (any) any !e)) (xs (list any)) (acc (list any))) -> (list any) !e
+    (if (null xs) acc (map-list-loop f (cdr xs) (cons (funcall f (car xs)) acc))))
+
+  ;; Sends one MTL_<verb> command and parses the destination handle.
+  (def- verb ((sess rt/RtSession) (name str) (xs (list any))) -> (pair sym any) (!io !net !try)
+    (rt/rt-rpc-i64 sess (cat "MTL_" name " " (args xs)) (cat "MTL_" name)))
+
+  ;; Formats a boolean as the 0/1 wire flag.
+  (def- flag ((b bool)) -> str
+    (if b "1" "0"))
+
+  ;; C[M,N] = op(A) op(B) for dtype "f32" or "f16" (B is [N,K] when tb).
+  (def mtl-gemm! ((sess rt/RtSession) (dt str) (a i64) (b i64) (c i64) (mm i64) (n i64) (k i64)
+                  (ta bool) (tb bool)) -> (pair sym any) (!io !net !try)
+    (verb sess "GEMM" (list dt a b c mm n k (flag ta) (flag tb))))
+
+  ;; y[N] = a[K] op(B) for dtype "f32" or "f16".
+  (def mtl-gemv! ((sess rt/RtSession) (dt str) (a i64) (b i64) (y i64) (n i64) (k i64) (tb bool))
+    -> (pair sym any) (!io !net !try)
+    (verb sess "GEMV" (list dt a b y n k (flag tb))))
+
+  ;; Q8_0 dequant-GEMV: y[n] = scale[n] * sum_k a[k] * W[n,k].
+  (def mtl-q8-gemv! ((sess rt/RtSession) (a i64) (w i64) (sc i64) (y i64) (n i64) (k i64))
+    -> (pair sym any) (!io !net !try)
+    (verb sess "Q8_0_GEMV" (list a w sc y n k)))
+
+  ;; Q4_G32 dequant-GEMV with group size gs (low nibble = even k, value = nibble - 8).
+  (def mtl-q4-gemv! ((sess rt/RtSession) (a i64) (w i64) (sc i64) (y i64) (n i64) (k i64) (gs i64))
+    -> (pair sym any) (!io !net !try)
+    (verb sess "Q4_G32_GEMV" (list a w sc y n k gs)))
+
+  ;; Row RMSNorm (w = 0 for no weight).
+  (def mtl-rmsnorm! ((sess rt/RtSession) (x i64) (w i64) (y i64) (rows i64) (d i64) (eps f64))
+    -> (pair sym any) (!io !net !try)
+    (verb sess "RMSNORM" (list x w y rows d (f64->str eps))))
+
+  ;; NeoX RoPE over rows of a [.., S, D] tensor at absolute positions pos-off + row % S.
+  (def mtl-rope! ((sess rt/RtSession) (x i64) (cs i64) (sn i64) (y i64) (rows i64) (sq i64) (d i64)
+                  (pos-off i64) (bwd bool)) -> (pair sym any) (!io !net !try)
+    (verb sess "ROPE" (list x cs sn y rows sq d pos-off (flag bwd))))
+
+  ;; Row softmax.
+  (def mtl-softmax! ((sess rt/RtSession) (x i64) (y i64) (rows i64) (d i64)) -> (pair sym any) (!io !net !try)
+    (verb sess "SOFTMAX" (list x y rows d)))
+
+  ;; out = silu(g) * u over n elements.
+  (def mtl-swiglu! ((sess rt/RtSession) (g i64) (u i64) (o i64) (n i64)) -> (pair sym any) (!io !net !try)
+    (verb sess "SWIGLU" (list g u o n)))
+
+  ;; Causal GQA SDPA: Q/O [B,H,Sq,D], K/V caches [B,Hkv,Skcap,D] of which the first Sk rows are live.
+  (def mtl-sdpa! ((sess rt/RtSession) (q i64) (k i64) (v i64) (o i64) (b i64) (h i64) (hkv i64) (sq i64)
+                  (sk i64) (skcap i64) (d i64) (scale f64) (causal bool)) -> (pair sym any) (!io !net !try)
+    (verb sess "SDPA" (list q k v o b h hkv sq sk skcap d (f64->str scale) (flag causal))))
+
+  ;; out = a + b over n elements (out may alias a or b).
+  (def mtl-add! ((sess rt/RtSession) (a i64) (b i64) (o i64) (n i64)) -> (pair sym any) (!io !net !try)
+    (verb sess "ADD" (list a b o n)))
+
+  ;; out[t, :] = table[ids[t], :] (ids u32/i32/i64; out-of-range ids are rejected).
+  (def mtl-embed! ((sess rt/RtSession) (table i64) (ids i64) (o i64) (tt i64) (d i64) (v i64))
+    -> (pair sym any) (!io !net !try)
+    (verb sess "EMBED" (list table ids o tt d v)))
+
+  ;; f32 -> f16 or f16 -> f32 cast of n elements (direction from the tensor dtypes).
+  (def mtl-cast! ((sess rt/RtSession) (x i64) (y i64) (n i64)) -> (pair sym any) (!io !net !try)
+    (verb sess "CAST" (list x y n)))
+
+  ;; 3D strided f32 copy: geo = (n0 n1 n2 src-off src-s0 src-s1 dst-off dst-s0 dst-s1).
+  (def mtl-copy! ((sess rt/RtSession) (src i64) (dst i64) (geo (list i64))) -> (pair sym any) (!io !net !try)
+    (verb sess "COPY" (cons src (cons dst geo))))
+
+  ;; Enables or disables the simdgroup_matrix GEMM path; (ok . 1) when it is active afterwards.
+  (def mtl-simdgroup! ((sess rt/RtSession) (on bool)) -> (pair sym any) (!io !net !try)
+    (verb sess "SIMDGROUP" (list (flag on))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Internal fault boundary helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Unwraps (ok . v) or raises ctx: msg (caught by the public API's xa-try boundary).
+  (def- ok! ((r (pair sym any)) (ctx str)) -> any
+    (if (eq (car r) 'ok)
+      (cdr r)
+      (error (cat ctx ": " (str (cdr r))))))
+
+  ;; Runs thunk under one coarse fault boundary, returning (ok . value) or (err . message).
+  (def- (guarded !e) ((thunk (fn () any !e))) -> (pair sym any) (!try !e)
+    (let ((r (xa-try thunk)))
+      (if (eq (at r 0) 'ok)
+        (cons 'ok (at r 1))
+        (cons 'err (str (at r 1))))))
+
+  ;; Times iters runs of an n^3 GEMM of dtype dt ("f32" or "f16") and returns GFLOPS. The operands live in
+  ;; a runtime epoch, so they are freed on every path, including a failed GEMM.
+  (def mtl-bench-gemm! ((sess rt/RtSession) (dt str) (n i64) (iters i64)) -> (pair sym any) (!io !net !try)
+    (let ((r (rt/with-ml-epoch sess (lambda () -> any (bench-body sess dt n iters)) nil)))
+      (if (eq (car r) 'ok) r (cons 'err (str (cdr r))))))
+
+  ;; Allocates the bench operands, warms up, and times the GEMM loop.
+  (def- bench-body ((sess rt/RtSession) (dt str) (n i64) (iters i64)) -> f64 (!io !net !try)
+    (let* ((a (ok! (rt/rt-fill sess dt (fx* n n) 0.5) "bench A"))
+           (b (ok! (rt/rt-fill sess dt (fx* n n) 0.25) "bench B"))
+           (c (ok! (rt/rt-fill sess dt (fx* n n) 0) "bench C"))
+           (_w (ok! (mtl-gemm! sess dt a b c n n n nil nil) "bench warmup"))
+           (t0 (sys-time-ns))
+           (_r (bench-loop sess dt a b c n iters))
+           (dt-ns (fx- (sys-time-ns) t0)))
+      (f64/ (f64* 2.0 (f64* (f64 n) (f64* (f64 n) (f64* (f64 n) (f64 iters))))) (f64 (fx+ dt-ns 1)))))
+
+  ;; Issues iters GEMMs back to back.
+  (def- bench-loop ((sess rt/RtSession) (dt str) (a i64) (b i64) (c i64) (n i64) (iters i64)) -> bool (!io !net !try)
+    (if (fx<= iters 0)
+      t
+      (let ((_g (ok! (mtl-gemm! sess dt a b c n n n nil nil) "bench gemm")))
+        (bench-loop sess dt a b c n (fx- iters 1)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Pure model data: config, weights, RoPE tables, quantization
+  ;; ---------------------------------------------------------------------------
+
+  ;; Llama-style decoder hyper-parameters (head-dim = dim / heads; kv-heads divides heads).
+  (struct LlamaCfg
+    (vocab i64)
+    (dim i64)
+    (heads i64)
+    (kv-heads i64)
+    (ffn i64)
+    (layers i64)
+    (max-seq i64)
+    (eps f64)
+    (theta f64))
+
+  ;; Per-head feature size.
+  (def llamacfg-head-dim ((c LlamaCfg)) -> i64
+    (fx/ (llamacfg-dim c) (llamacfg-heads c)))
+
+  ;; One decoder layer's FP32 master weights; linear weights are row-major [out, in].
+  (struct LlamaLayerW
+    (attn-norm f32-vec)
+    (wq f32-vec)
+    (wk f32-vec)
+    (wv f32-vec)
+    (wo f32-vec)
+    (ffn-norm f32-vec)
+    (wg f32-vec)
+    (wu f32-vec)
+    (wd f32-vec))
+
+  ;; Whole-model FP32 master weights (embed [vocab, dim], lm-head [vocab, dim]).
+  (struct LlamaWeights
+    (embed f32-vec)
+    (layers (list LlamaLayerW))
+    (final-norm f32-vec)
+    (lm-head f32-vec))
+
+  ;; Fills n lanes with a deterministic LCG stream in [-scale, scale) (plus offset), f32 rounded.
+  (def- rand-loop ((v !f32-vec) (i i64) (n i64) (seed i64) (scale f64) (offset f64)) -> f32-vec
+    (if (fx>= i n)
+      v
+      (let* ((sd (fxmod (fx+ (fx* seed 1103515245) 12345) 2147483648))
+             (u (f64/ (f64 (fxmod (fxshr sd 4) 1000003)) 1000003.0))
+             (x (f64+ offset (f64* scale (f64- (f64* 2.0 u) 1.0)))))
+        (rand-loop (f32-vec-set v i x) (fx+ i 1) n sd scale offset))))
+
+  ;; n deterministic values for weight tensor number tag.
+  (def- rand-vec ((n i64) (seed i64) (tag i64) (scale f64) (offset f64)) -> f32-vec
+    (rand-loop (f32-vec-make n 0.0) 0 n (fxmod (fx+ (fx* seed 7919) (fx* tag 104729)) 2147483648) scale offset))
+
+  ;; Random layer weights with fan-in scaled magnitudes (norm weights near 1).
+  (def- random-layer ((c LlamaCfg) (seed i64) (li i64)) -> LlamaLayerW
+    (let* ((d (llamacfg-dim c))
+           (kvd (fx* (llamacfg-kv-heads c) (llamacfg-head-dim c)))
+           (f (llamacfg-ffn c))
+           (sd (f64/ 1.0 (f64sqrt (f64 d))))
+           (sf (f64/ 1.0 (f64sqrt (f64 f))))
+           (base (fx* (fx+ li 1) 16)))
+      (make-llamalayerw (rand-vec d seed (fx+ base 0) 0.1 1.0)
+                        (rand-vec (fx* d d) seed (fx+ base 1) sd 0.0)
+                        (rand-vec (fx* kvd d) seed (fx+ base 2) sd 0.0)
+                        (rand-vec (fx* kvd d) seed (fx+ base 3) sd 0.0)
+                        (rand-vec (fx* d d) seed (fx+ base 4) sd 0.0)
+                        (rand-vec d seed (fx+ base 5) 0.1 1.0)
+                        (rand-vec (fx* f d) seed (fx+ base 6) sd 0.0)
+                        (rand-vec (fx* f d) seed (fx+ base 7) sd 0.0)
+                        (rand-vec (fx* d f) seed (fx+ base 8) sf 0.0))))
+
+  ;; Builds the layer list from index li upward.
+  (def- random-layers ((c LlamaCfg) (seed i64) (li i64) (acc (list LlamaLayerW))) -> (list LlamaLayerW)
+    (if (fx>= li (llamacfg-layers c))
+      (reverse acc)
+      (random-layers c seed (fx+ li 1) (cons (random-layer c seed li) acc))))
+
+  ;; Deterministic random Llama weights for tests, demos and benchmarks.
+  (def llama-random-weights ((c LlamaCfg) (seed i64)) -> LlamaWeights
+    (let ((d (llamacfg-dim c))
+          (v (llamacfg-vocab c)))
+      (make-llamaweights (rand-vec (fx* v d) seed 1 1.0 0.0)
+                         (random-layers c seed 0 nil)
+                         (rand-vec d seed 2 0.1 1.0)
+                         (rand-vec (fx* v d) seed 3 (f64/ 2.0 (f64sqrt (f64 d))) 0.0))))
+
+  ;; Fills cos/sin tables [max-seq, half] with theta^(-2k/D) frequencies.
+  (def- rope-loop ((cs !f32-vec) (sn !f32-vec) (i i64) (n i64) (half i64) (d i64) (theta f64)) -> (pair f32-vec f32-vec)
+    (if (fx>= i n)
+      (cons cs sn)
+      (let* ((p (fx/ i half))
+             (k (fxmod i half))
+             (ang (f64* (f64 p) (m/pow theta (f64/ (f64* -2.0 (f64 k)) (f64 d))))))
+        (rope-loop (f32-vec-set cs i (m/cos ang)) (f32-vec-set sn i (m/sin ang)) (fx+ i 1) n half d theta))))
+
+  ;; NeoX RoPE (cos . sin) tables for every position below max-seq.
+  (def llama-rope-tables ((c LlamaCfg)) -> (pair f32-vec f32-vec)
+    (let* ((hd (llamacfg-head-dim c))
+           (half (fx/ hd 2))
+           (n (fx* (llamacfg-max-seq c) half)))
+      (rope-loop (f32-vec-make n 0.0) (f32-vec-make n 0.0) 0 n half hd (llamacfg-theta c))))
+
+  ;; Rounds half away from zero to an integer.
+  (def- round-int ((x f64)) -> i64
+    (f64->int (if (not (f64< x 0.0)) (f64+ x 0.5) (f64- x 0.5))))
+
+  ;; Clamps an integer into [lo, hi].
+  (def- clamp-int ((x i64) (lo i64) (hi i64)) -> i64
+    (cond
+      ((fx< x lo) lo)
+      ((fx> x hi) hi)
+      (t x)))
+
+  ;; Max |w[i]| over [lo, hi); a NaN or infinite weight has no int8/int4 code under any scale, so it raises
+  ;; (llama-load! reports it as an error) instead of failing later in f64->int.
+  (def- absmax-loop ((w f32-vec) (i i64) (hi i64) (acc f64)) -> f64
+    (if (fx>= i hi)
+      acc
+      (let* ((x (f32-vec-ref w i))
+             (ax (if (f64< x 0.0) (f64- 0.0 x) x)))
+        (if (not (num/f64-finite-p x))
+          (error (cat "quantize: weight " (str i) " is NaN or infinite"))
+          (absmax-loop w (fx+ i 1) hi (if (f64> ax acc) ax acc))))))
+
+  ;; Scale mapping a block's max |w| onto qmax (1.0 for an all-zero block), f32 rounded. When max |w| / qmax
+  ;; underflows f32 (max |w| < qmax * 2^-150, subnormal weights) the scale is the smallest subnormal 2^-149
+  ;; instead of 0, which would make every code w / 0 non-finite.
+  (def- block-scale ((w f32-vec) (lo i64) (hi i64) (qmax f64)) -> f64
+    (let* ((mx (absmax-loop w lo hi 0.0))
+           (s (num/f32-round (f64/ mx qmax))))
+      (cond
+        ((not (f64> mx 0.0)) 1.0)
+        ((f64> s 0.0) s)
+        (t 1.401298464324817e-45))))
+
+  ;; Computes one scale per block of bs consecutive weights (block i covers [i*bs, (i+1)*bs)).
+  (def- scale-loop ((w f32-vec) (sc !f32-vec) (i i64) (nb i64) (bs i64) (qmax f64)) -> f32-vec
+    (if (fx>= i nb)
+      sc
+      (scale-loop w (f32-vec-set sc i (block-scale w (fx* i bs) (fx* (fx+ i 1) bs) qmax)) (fx+ i 1) nb bs qmax)))
+
+  ;; Writes the int8 bits of each weight divided by its row scale.
+  (def- q8-loop ((w f32-vec) (q !u8-vec) (sc f32-vec) (i i64) (total i64) (k i64)) -> u8-vec
+    (if (fx>= i total)
+      q
+      (let ((v (clamp-int (round-int (f64/ (f32-vec-ref w i) (f32-vec-ref sc (fx/ i k)))) -127 127)))
+        (q8-loop w (u8-vec-set q i (fxand v 255)) sc (fx+ i 1) total k))))
+
+  ;; Q8_0 row quantization of W [n, k]: (int8 bytes . f32 scales [n]).
+  (def quant-q8-rows ((w f32-vec) (n i64) (k i64)) -> (pair u8-vec f32-vec)
+    (let* ((sc (scale-loop w (f32-vec-make n 1.0) 0 n k 127.0))
+           (q (q8-loop w (u8-vec-make (fx* n k) 0) sc 0 (fx* n k) k)))
+      (cons q sc)))
+
+  ;; Decodes a signed byte.
+  (def- s8 ((b i64)) -> i64
+    (if (fx>= b 128) (fx- b 256) b))
+
+  ;; Expands Q8_0 bytes and scales back to f32 weights.
+  (def- dq8-loop ((raw u8-vec) (sc f32-vec) (out !f32-vec) (i i64) (n i64) (k i64)) -> f32-vec
+    (if (fx>= i (fx* n k))
+      out
+      (dq8-loop raw sc (f32-vec-set out i (f64* (f64 (s8 (u8-vec-ref raw i))) (f32-vec-ref sc (fx/ i k)))) (fx+ i 1) n k)))
+
+  ;; Dequantizes Q8_0 rows into f32 [n, k].
+  (def dequant-q8-rows ((q (pair u8-vec f32-vec)) (n i64) (k i64)) -> f32-vec
+    (dq8-loop (car q) (cdr q) (f32-vec-make (fx* n k) 0.0) 0 n k))
+
+  ;; Nibble (value + 8) of weight i under its group-of-32 scale.
+  (def- q4-nib ((w f32-vec) (sc f32-vec) (i i64)) -> i64
+    (fx+ 8 (clamp-int (round-int (f64/ (f32-vec-ref w i) (f32-vec-ref sc (fx/ i 32)))) -8 7)))
+
+  ;; Packs element pairs (even k low nibble, odd k high nibble) into bytes.
+  (def- q4-loop ((w f32-vec) (q !u8-vec) (sc f32-vec) (i i64) (total i64)) -> u8-vec
+    (if (fx>= i total)
+      q
+      (q4-loop w (u8-vec-set q (fx/ i 2) (fxor (q4-nib w sc i) (fxshl (q4-nib w sc (fx+ i 1)) 4))) sc (fx+ i 2) total)))
+
+  ;; Q4_G32 quantization of W [n, k] (k % 32 == 0): (nibble bytes [n, k/2] . scales [n, k/32]).
+  (def quant-q4-g32 ((w f32-vec) (n i64) (k i64)) -> (pair u8-vec f32-vec)
+    (let* ((total (fx* n k))
+           (sc (scale-loop w (f32-vec-make (fx/ total 32) 1.0) 0 (fx/ total 32) 32 7.0))
+           (q (q4-loop w (u8-vec-make (fx/ total 2) 0) sc 0 total)))
+      (cons q sc)))
+
+  ;; Expands packed Q4_G32 nibbles back to f32.
+  (def- dq4-loop ((raw u8-vec) (sc f32-vec) (out !f32-vec) (i i64) (total i64)) -> f32-vec
+    (if (fx>= i total)
+      out
+      (let* ((b (u8-vec-ref raw (fx/ i 2)))
+             (nib (if (fx= (fxmod i 2) 0) (fxand b 15) (fxshr b 4))))
+        (dq4-loop raw sc (f32-vec-set out i (f64* (f64 (fx- nib 8)) (f32-vec-ref sc (fx/ i 32)))) (fx+ i 1) total))))
+
+  ;; Dequantizes Q4_G32 weights into f32 [n, k].
+  (def dequant-q4-g32 ((q (pair u8-vec f32-vec)) (n i64) (k i64)) -> f32-vec
+    (dq4-loop (car q) (cdr q) (f32-vec-make (fx* n k) 0.0) 0 (fx* n k)))
+
+  ;; Rounds every lane to the nearest IEEE binary16 value (RNE).
+  (def- f16-loop ((v !f32-vec) (i i64) (n i64)) -> f32-vec
+    (if (fx>= i n) v (f16-loop (f32-vec-set v i (bc/bits-to-f16 (bc/f16-to-bits (f32-vec-ref v i)))) (fx+ i 1) n)))
+
+  ;; Copy of fv with every lane rounded to binary16.
+  (def round-f16-vec ((fv f32-vec)) -> f32-vec
+    (f16-loop (f32-vec-from-list (f32-list fv 0 (f32-vec-len fv) nil)) 0 (f32-vec-len fv)))
+
+  ;; Lanes [i, n) of fv as a list (accumulated in reverse then restored).
+  (def- f32-list ((fv f32-vec) (i i64) (n i64) (acc (list f64))) -> (list f64)
+    (if (fx>= i n) (reverse acc) (f32-list fv (fx+ i 1) n (cons (f32-vec-ref fv i) acc))))
+
+  ;; Replaces a linear weight by its round trip through fmt ('f32, 'f16, 'q8, 'q4).
+  (def- dequant-w ((fmt sym) (w f32-vec) (n i64) (k i64)) -> f32-vec
+    (cond
+      ((eq fmt 'f16) (round-f16-vec w))
+      ((eq fmt 'q8) (dequant-q8-rows (quant-q8-rows w n k) n k))
+      ((eq fmt 'q4) (dequant-q4-g32 (quant-q4-g32 w n k) n k))
+      (t w)))
+
+  ;; Layer weights as the device sees them under fmt (for pure references).
+  (def- dequant-layer ((c LlamaCfg) (fmt sym) (lw LlamaLayerW)) -> LlamaLayerW
+    (let ((d (llamacfg-dim c))
+          (kvd (fx* (llamacfg-kv-heads c) (llamacfg-head-dim c)))
+          (f (llamacfg-ffn c)))
+      (make-llamalayerw (llamalayerw-attn-norm lw)
+                        (dequant-w fmt (llamalayerw-wq lw) d d)
+                        (dequant-w fmt (llamalayerw-wk lw) kvd d)
+                        (dequant-w fmt (llamalayerw-wv lw) kvd d)
+                        (dequant-w fmt (llamalayerw-wo lw) d d)
+                        (llamalayerw-ffn-norm lw)
+                        (dequant-w fmt (llamalayerw-wg lw) f d)
+                        (dequant-w fmt (llamalayerw-wu lw) f d)
+                        (dequant-w fmt (llamalayerw-wd lw) d f))))
+
+  ;; Whole-model weights after the fmt round trip (embedding and norms stay FP32).
+  (def llama-dequant-weights ((c LlamaCfg) (fmt sym) (w LlamaWeights)) -> LlamaWeights
+    (make-llamaweights (llamaweights-embed w)
+                       (map-list (lambda ((lw any)) -> any (dequant-layer c fmt lw)) (llamaweights-layers w))
+                       (llamaweights-final-norm w)
+                       (dequant-w fmt (llamaweights-lm-head w) (llamacfg-vocab c) (llamacfg-dim c))))
+
+  ;; Index of the largest lane (first on ties).
+  (def argmax-f32 ((v f32-vec)) -> i64
+    (argmax-loop v 1 (f32-vec-len v) 0 (if (fx> (f32-vec-len v) 0) (f32-vec-ref v 0) 0.0)))
+
+  ;; Scans lanes [i, n) keeping the best index and value.
+  (def- argmax-loop ((v f32-vec) (i i64) (n i64) (best i64) (bv f64)) -> i64
+    (if (fx>= i n)
+      best
+      (let ((x (f32-vec-ref v i)))
+        (if (f64> x bv) (argmax-loop v (fx+ i 1) n i x) (argmax-loop v (fx+ i 1) n best bv)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. Device-resident model
+  ;; ---------------------------------------------------------------------------
+
+  ;; A device linear layer: weights (and scales for q8/q4) for y[rows, n] = x[rows, k] W^T.
+  (struct MtlLinear
+    (fmt sym)
+    (w i64)
+    (sc i64)
+    (n i64)
+    (k i64))
+
+  ;; Device handles of one decoder layer plus its [kv-heads, max-seq, head-dim] KV cache.
+  (struct LlamaLayer
+    (attn-norm i64)
+    (wq MtlLinear)
+    (wk MtlLinear)
+    (wv MtlLinear)
+    (wo MtlLinear)
+    (ffn-norm i64)
+    (wg MtlLinear)
+    (wu MtlLinear)
+    (wd MtlLinear)
+    (kc i64)
+    (vc i64))
+
+  ;; Preallocated activations sized for max-seq rows, reused by every forward step.
+  (struct LlamaScratch
+    (x i64)
+    (h i64)
+    (q i64)
+    (k i64)
+    (v i64)
+    (qh i64)
+    (kh i64)
+    (att i64)
+    (o i64)
+    (proj i64)
+    (g i64)
+    (u i64)
+    (a i64)
+    (dn i64)
+    (last i64)
+    (lastn i64)
+    (logits i64)
+    (x16 i64)
+    (y16 i64)
+    (rin i64)
+    (rout i64))
+
+  ;; A loaded model: config, weight format, device handles, scratch and the owned handle list.
+  (struct LlamaModel
+    (cfg LlamaCfg)
+    (fmt sym)
+    (embed i64)
+    (layers (list LlamaLayer))
+    (final-norm i64)
+    (lm-head MtlLinear)
+    (cos i64)
+    (sin i64)
+    (scr LlamaScratch)
+    (handles (list i64)))
+
+  ;; Uploads one linear weight [n, k] in fmt, returning (MtlLinear . new handles).
+  (def- upload-linear ((sess rt/RtSession) (fmt sym) (w f32-vec) (n i64) (k i64)) -> (pair MtlLinear (list i64)) (!io !fs !net !try)
+    (cond
+      ((eq fmt 'f32)
+       (let ((h (ok! (mtl-upload-f32 sess w) "upload f32 weight")))
+         (cons (make-mtllinear fmt h 0 n k) (list h))))
+      ((eq fmt 'f16)
+       (let ((h (ok! (mtl-upload-f16 sess w) "upload f16 weight")))
+         (cons (make-mtllinear fmt h 0 n k) (list h))))
+      (t
+       (let* ((qz (if (eq fmt 'q8) (quant-q8-rows w n k) (quant-q4-g32 w n k)))
+              (hw (ok! (mtl-upload-u8 sess (car qz) (u8-vec-len (car qz))) "upload quantized weight"))
+              (hs (ok! (mtl-upload-f32 sess (cdr qz)) "upload quant scales")))
+         (cons (make-mtllinear fmt hw hs n k) (list hw hs))))))
+
+  ;; Allocates a zeroed f32 scratch tensor.
+  (def- zf ((sess rt/RtSession) (n i64)) -> i64 (!io !net !try)
+    (ok! (mtl-zeros sess "f32" n) "alloc scratch"))
+
+  ;; Uploads one decoder layer and allocates its KV cache, returning (LlamaLayer . handles).
+  (def- upload-layer ((sess rt/RtSession) (c LlamaCfg) (fmt sym) (lw LlamaLayerW)) -> (pair LlamaLayer (list i64)) (!io !fs !net !try)
+    (let* ((d (llamacfg-dim c))
+           (kvd (fx* (llamacfg-kv-heads c) (llamacfg-head-dim c)))
+           (f (llamacfg-ffn c))
+           (an (ok! (mtl-upload-f32 sess (llamalayerw-attn-norm lw)) "upload attn norm"))
+           (fnm (ok! (mtl-upload-f32 sess (llamalayerw-ffn-norm lw)) "upload ffn norm"))
+           (wq (upload-linear sess fmt (llamalayerw-wq lw) d d))
+           (wk (upload-linear sess fmt (llamalayerw-wk lw) kvd d))
+           (wv (upload-linear sess fmt (llamalayerw-wv lw) kvd d))
+           (wo (upload-linear sess fmt (llamalayerw-wo lw) d d))
+           (wg (upload-linear sess fmt (llamalayerw-wg lw) f d))
+           (wu (upload-linear sess fmt (llamalayerw-wu lw) f d))
+           (wd (upload-linear sess fmt (llamalayerw-wd lw) d f))
+           (kc (zf sess (fx* kvd (llamacfg-max-seq c))))
+           (vc (zf sess (fx* kvd (llamacfg-max-seq c)))))
+      (cons (make-llamalayer an (car wq) (car wk) (car wv) (car wo) fnm (car wg) (car wu) (car wd) kc vc)
+            (append (list an fnm kc vc) (cdr wq) (cdr wk) (cdr wv) (cdr wo) (cdr wg) (cdr wu) (cdr wd)))))
+
+  ;; Uploads every layer, collecting layers and handles.
+  (def- upload-layers ((sess rt/RtSession) (c LlamaCfg) (fmt sym) (lws (list LlamaLayerW))
+                       (acc (list LlamaLayer)) (hs (list i64))) -> (pair (list LlamaLayer) (list i64)) (!io !fs !net !try)
+    (if (null lws)
+      (cons (reverse acc) hs)
+      (let ((r (upload-layer sess c fmt (car lws))))
+        (upload-layers sess c fmt (cdr lws) (cons (car r) acc) (append (cdr r) hs)))))
+
+  ;; Largest of a list of integers.
+  (def- max-of ((xs (list i64)) (acc i64)) -> i64
+    (if (null xs) acc (max-of (cdr xs) (if (fx> (car xs) acc) (car xs) acc))))
+
+  ;; Allocates the activation scratch for max-seq rows.
+  (def- alloc-scratch ((sess rt/RtSession) (c LlamaCfg)) -> LlamaScratch (!io !net !try)
+    (let* ((r (llamacfg-max-seq c))
+           (d (llamacfg-dim c))
+           (hd (llamacfg-head-dim c))
+           (qd (fx* (llamacfg-heads c) hd))
+           (kvd (fx* (llamacfg-kv-heads c) hd))
+           (f (llamacfg-ffn c))
+           (wide (max-of (list (fx* r (max-of (list d f qd) 0)) (llamacfg-vocab c)) 0))
+           (row (max-of (list d f qd (llamacfg-vocab c)) 0)))
+      (make-llamascratch (zf sess (fx* r d)) (zf sess (fx* r d)) (zf sess (fx* r qd)) (zf sess (fx* r kvd))
+                         (zf sess (fx* r kvd)) (zf sess (fx* r qd)) (zf sess (fx* r kvd)) (zf sess (fx* r qd))
+                         (zf sess (fx* r qd)) (zf sess (fx* r d)) (zf sess (fx* r f)) (zf sess (fx* r f))
+                         (zf sess (fx* r f)) (zf sess (fx* r d)) (zf sess d) (zf sess d)
+                         (zf sess (llamacfg-vocab c))
+                         (ok! (mtl-zeros sess "f16" wide) "alloc f16 scratch")
+                         (ok! (mtl-zeros sess "f16" wide) "alloc f16 scratch")
+                         (zf sess row) (zf sess row))))
+
+  ;; Every scratch handle (for llama-free!).
+  (def- scratch-handles ((s0 LlamaScratch)) -> (list i64)
+    (list (llamascratch-x s0) (llamascratch-h s0) (llamascratch-q s0) (llamascratch-k s0) (llamascratch-v s0)
+          (llamascratch-qh s0) (llamascratch-kh s0) (llamascratch-att s0) (llamascratch-o s0)
+          (llamascratch-proj s0) (llamascratch-g s0) (llamascratch-u s0) (llamascratch-a s0)
+          (llamascratch-dn s0) (llamascratch-last s0) (llamascratch-lastn s0) (llamascratch-logits s0)
+          (llamascratch-x16 s0) (llamascratch-y16 s0) (llamascratch-rin s0) (llamascratch-rout s0)))
+
+  ;; True iff every extent of xs is in [1, 2^30). Fixnums are 61-bit signed, so a product of two extents below
+  ;; 2^30 (at most 2^60 - 2^31 + 1) is exact, while two extents of 2^30 already wrap to -2^60.
+  (def- extents-ok ((xs (list i64))) -> bool
+    (or (null xs) (and (fx> (car xs) 0) (fx< (car xs) 1073741824) (extents-ok (cdr xs)))))
+
+  ;; True iff MTL_RMSNORM accepts eps: its strtof parse refuses an f32 overflow or underflow (ERANGE), so eps is 0
+  ;; or above 2^-126 (2^-126 itself prints just below it, tiny for libcs that detect tininess before rounding).
+  (def- eps-ok ((eps f64)) -> bool
+    (or (f64= eps 0.0) (and (f64> eps 1.1754943508222875e-38) (num/f64-finite-p (num/f32-round eps)))))
+
+  ;; Validates config extents, divisibility and format (Q4_G32 needs dim and ffn multiples of 32). Extents are
+  ;; checked first, so a zero heads or kv-heads count is reported instead of dividing by zero, and kept below
+  ;; 2^30 so every two-extent size product stays exact.
+  (def- cfg-error ((c LlamaCfg) (fmt sym)) -> str
+    (cond
+      ((not (or (eq fmt 'f32) (eq fmt 'f16) (eq fmt 'q8) (eq fmt 'q4))) "fmt must be f32, f16, q8 or q4")
+      ((not (extents-ok (list (llamacfg-vocab c) (llamacfg-dim c) (llamacfg-heads c) (llamacfg-kv-heads c)
+                              (llamacfg-ffn c) (llamacfg-max-seq c))))
+       "vocab, dim, heads, kv-heads, ffn and max-seq must be in [1, 2^30)")
+      ((or (fx< (llamacfg-layers c) 0) (fx>= (llamacfg-layers c) 1073741824)) "layers must be in [0, 2^30)")
+      ((not (eps-ok (llamacfg-eps c))) "eps must be 0, or above 2^-126 and finite as an f32")
+      ((not (and (num/f64-finite-p (llamacfg-theta c)) (f64> (llamacfg-theta c) 0.0))) "theta must be finite and > 0")
+      ((not (fx= (fxmod (llamacfg-dim c) (llamacfg-heads c)) 0)) "heads must divide dim")
+      ((not (fx= (fxmod (llamacfg-heads c) (llamacfg-kv-heads c)) 0)) "kv-heads must divide heads")
+      ((not (fx= (fxmod (llamacfg-head-dim c) 2) 0)) "head-dim must be even")
+      ((and (eq fmt 'q4) (or (not (fx= (fxmod (llamacfg-dim c) 32) 0)) (not (fx= (fxmod (llamacfg-ffn c) 32) 0))))
+       "q4 needs dim and ffn multiples of 32")
+      (t "")))
+
+  ;; "" when vector v holds exactly n values, else "<what> must hold <n> values, got <len>".
+  (def- len-error ((what str) (v f32-vec) (n i64)) -> str
+    (if (fx= (f32-vec-len v) n) "" (cat what " must hold " (str n) " values, got " (str (f32-vec-len v)))))
+
+  ;; First non-empty message of msgs ("" when every check passed).
+  (def- first-error ((msgs (list str))) -> str
+    (cond
+      ((null msgs) "")
+      ((fx> (len (car msgs)) 0) (car msgs))
+      (t (first-error (cdr msgs)))))
+
+  ;; Shape check of decoder layer li against c (linear weights are [out, in]).
+  (def- layer-error ((c LlamaCfg) (lw LlamaLayerW) (li i64)) -> str
+    (let* ((d (llamacfg-dim c))
+           (kvd (fx* (llamacfg-kv-heads c) (llamacfg-head-dim c)))
+           (f (llamacfg-ffn c))
+           (p (cat "layer " (str li) " ")))
+      (first-error (list (len-error (cat p "attn-norm") (llamalayerw-attn-norm lw) d)
+                         (len-error (cat p "wq") (llamalayerw-wq lw) (fx* d d))
+                         (len-error (cat p "wk") (llamalayerw-wk lw) (fx* kvd d))
+                         (len-error (cat p "wv") (llamalayerw-wv lw) (fx* kvd d))
+                         (len-error (cat p "wo") (llamalayerw-wo lw) (fx* d d))
+                         (len-error (cat p "ffn-norm") (llamalayerw-ffn-norm lw) d)
+                         (len-error (cat p "wg") (llamalayerw-wg lw) (fx* f d))
+                         (len-error (cat p "wu") (llamalayerw-wu lw) (fx* f d))
+                         (len-error (cat p "wd") (llamalayerw-wd lw) (fx* d f))))))
+
+  ;; Shape check of layers li.. against c.
+  (def- layers-error ((c LlamaCfg) (lws (list LlamaLayerW)) (li i64)) -> str
+    (if (null lws)
+      ""
+      (let ((e (layer-error c (car lws) li)))
+        (if (fx> (len e) 0) e (layers-error c (cdr lws) (fx+ li 1))))))
+
+  ;; Shape check of every weight tensor against c, so a mis-sized checkpoint is refused before any upload
+  ;; instead of failing inside quantization or with a device shape error mid-forward.
+  (def- weights-error ((c LlamaCfg) (w LlamaWeights)) -> str
+    (let ((vd (fx* (llamacfg-vocab c) (llamacfg-dim c))))
+      (first-error (list (len-error "embed" (llamaweights-embed w) vd)
+                         (len-error "final-norm" (llamaweights-final-norm w) (llamacfg-dim c))
+                         (len-error "lm-head" (llamaweights-lm-head w) vd)
+                         (if (fx= (length (llamaweights-layers w)) (llamacfg-layers c))
+                           ""
+                           (cat "layers must hold " (str (llamacfg-layers c)) " LlamaLayerW, got "
+                                (str (length (llamaweights-layers w)))))
+                         (layers-error c (llamaweights-layers w) 0)))))
+
+  ;; Uploads every tensor of the model and allocates its KV caches and scratch.
+  (def- load-model ((sess rt/RtSession) (c LlamaCfg) (fmt sym) (w LlamaWeights)) -> LlamaModel (!io !fs !net !try)
+    (let* ((tabs (llama-rope-tables c))
+           (emb (ok! (mtl-upload-f32 sess (llamaweights-embed w)) "upload embedding"))
+           (fin (ok! (mtl-upload-f32 sess (llamaweights-final-norm w)) "upload final norm"))
+           (cs (ok! (mtl-upload-f32 sess (car tabs)) "upload rope cos"))
+           (sn (ok! (mtl-upload-f32 sess (cdr tabs)) "upload rope sin"))
+           (lm (upload-linear sess fmt (llamaweights-lm-head w) (llamacfg-vocab c) (llamacfg-dim c)))
+           (lys (upload-layers sess c fmt (llamaweights-layers w) nil nil))
+           (scr (alloc-scratch sess c)))
+      (make-llamamodel c fmt emb (car lys) fin (car lm) cs sn scr
+                       (append (list emb fin cs sn) (cdr lm) (cdr lys) (scratch-handles scr)))))
+
+  ;; Uploads weights in fmt ('f32, 'f16, 'q8, 'q4), RoPE tables, KV caches and scratch: (ok . LlamaModel).
+  ;; The upload runs in its own runtime epoch that keeps only the model's handles, so a failure part way
+  ;; (out of memory, a non-finite weight to quantize) frees everything already on the device.
+  (def llama-load! ((sess rt/RtSession) (c LlamaCfg) (fmt sym) (w LlamaWeights)) -> (pair sym any) (!io !fs !net !try)
+    (let* ((cfg-bad (cfg-error c fmt))
+           (bad (if (fx> (len cfg-bad) 0) cfg-bad (weights-error c w))))
+      (if (fx> (len bad) 0)
+        (cons 'err (cat "llama-load!: " bad))
+        (let ((r (rt/with-ml-epoch sess (lambda () -> any (load-model sess c fmt w))
+                                   (lambda ((md any)) -> (list i64) (llamamodel-handles md)))))
+          (if (eq (car r) 'ok) r (cons 'err (str (cdr r))))))))
+
+  ;; Frees every handle the model owns.
+  (def llama-free! ((sess rt/RtSession) (md LlamaModel)) -> (pair sym any) (!io !net !try)
+    (guarded
+      (lambda () -> any
+        (let ((_f (map-list (lambda ((h any)) -> any (ok! (rt/rt-free sess h) "free")) (llamamodel-handles md))))
+          (length (llamamodel-handles md))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. Forward pass (all intermediate tensors stay on the device)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Geometry of a 3D strided copy as the MTL_COPY argument list.
+  (def- geo ((n0 i64) (n1 i64) (n2 i64) (so i64) (s0 i64) (s1 i64) (dof i64) (d0 i64) (d1 i64)) -> (list i64)
+    (list n0 n1 n2 so s0 s1 dof d0 d1))
+
+  ;; Copies row r of x [*, width] into the contiguous row tensor dst.
+  (def- copy-row! ((sess rt/RtSession) (x i64) (dst i64) (r i64) (width i64) (dst-row i64)) -> i64 (!io !net !try)
+    (ok! (mtl-copy! sess x dst (geo 1 1 width (fx* r width) 0 0 (fx* dst-row width) 0 0)) "copy row"))
+
+  ;; Quantized linear over rows: one dequant-GEMV per row through the row scratch.
+  (def- qlinear-rows! ((sess rt/RtSession) (scr LlamaScratch) (lin MtlLinear) (x i64) (y i64) (r i64) (rows i64)) -> i64 (!io !net !try)
+    (if (fx>= r rows)
+      y
+      (let* ((n (mtllinear-n lin))
+             (k (mtllinear-k lin))
+             (rin (llamascratch-rin scr))
+             (rout (llamascratch-rout scr))
+             (_c (copy-row! sess x rin r k 0))
+             (_g (ok! (if (eq (mtllinear-fmt lin) 'q8)
+                        (mtl-q8-gemv! sess rin (mtllinear-w lin) (mtllinear-sc lin) rout n k)
+                        (mtl-q4-gemv! sess rin (mtllinear-w lin) (mtllinear-sc lin) rout n k 32))
+                      "quantized gemv"))
+             (_o (ok! (mtl-copy! sess rout y (geo 1 1 n 0 0 0 (fx* r n) 0 0)) "copy row out")))
+        (qlinear-rows! sess scr lin x y (fx+ r 1) rows))))
+
+  ;; y[rows, n] = x[rows, k] W^T in the layer's weight format.
+  (def- linear! ((sess rt/RtSession) (scr LlamaScratch) (lin MtlLinear) (x i64) (y i64) (rows i64)) -> i64 (!io !net !try)
+    (let ((fmt (mtllinear-fmt lin))
+          (n (mtllinear-n lin))
+          (k (mtllinear-k lin))
+          (w (mtllinear-w lin)))
+      (cond
+        ((and (eq fmt 'f32) (fx= rows 1)) (ok! (mtl-gemv! sess "f32" x w y n k t) "gemv f32"))
+        ((eq fmt 'f32) (ok! (mtl-gemm! sess "f32" x w y rows n k nil t) "gemm f32"))
+        ((eq fmt 'f16)
+         (let* ((x16 (llamascratch-x16 scr))
+                (y16 (llamascratch-y16 scr))
+                (_c (ok! (mtl-cast! sess x x16 (fx* rows k)) "cast to f16"))
+                (_g (ok! (if (fx= rows 1)
+                           (mtl-gemv! sess "f16" x16 w y16 n k t)
+                           (mtl-gemm! sess "f16" x16 w y16 rows n k nil t))
+                         "gemm f16")))
+           (ok! (mtl-cast! sess y16 y (fx* rows n)) "cast to f32")))
+        ((fx= rows 1)
+         (ok! (if (eq fmt 'q8)
+                (mtl-q8-gemv! sess x w (mtllinear-sc lin) y n k)
+                (mtl-q4-gemv! sess x w (mtllinear-sc lin) y n k 32))
+              "quantized gemv"))
+        (t (qlinear-rows! sess scr lin x y 0 rows)))))
+
+  ;; Attention half of a decoder layer for rows tokens at positions pos0.. (updates the KV cache).
+  (def- attention! ((sess rt/RtSession) (md LlamaModel) (ly LlamaLayer) (rows i64) (pos0 i64)) -> i64 (!io !net !try)
+    (let* ((c (llamamodel-cfg md))
+           (scr (llamamodel-scr md))
+           (d (llamacfg-dim c))
+           (nh (llamacfg-heads c))
+           (nkv (llamacfg-kv-heads c))
+           (hd (llamacfg-head-dim c))
+           (smax (llamacfg-max-seq c))
+           (x (llamascratch-x scr))
+           (h (llamascratch-h scr))
+           (qh (llamascratch-qh scr))
+           (kh (llamascratch-kh scr))
+           (att (llamascratch-att scr))
+           (_n (ok! (mtl-rmsnorm! sess x (llamalayer-attn-norm ly) h rows d (llamacfg-eps c)) "attn rmsnorm"))
+           (_q (linear! sess scr (llamalayer-wq ly) h (llamascratch-q scr) rows))
+           (_k (linear! sess scr (llamalayer-wk ly) h (llamascratch-k scr) rows))
+           (_v (linear! sess scr (llamalayer-wv ly) h (llamascratch-v scr) rows))
+           ;; [rows, H*hd] -> [H, rows, hd] head-major layouts for RoPE and SDPA
+           (_pq (ok! (mtl-copy! sess (llamascratch-q scr) qh (geo nh rows hd 0 hd (fx* nh hd) 0 (fx* rows hd) hd)) "permute q"))
+           (_pk (ok! (mtl-copy! sess (llamascratch-k scr) kh (geo nkv rows hd 0 hd (fx* nkv hd) 0 (fx* rows hd) hd)) "permute k"))
+           (_rq (ok! (mtl-rope! sess qh (llamamodel-cos md) (llamamodel-sin md) qh (fx* nh rows) rows hd pos0 nil) "rope q"))
+           (_rk (ok! (mtl-rope! sess kh (llamamodel-cos md) (llamamodel-sin md) kh (fx* nkv rows) rows hd pos0 nil) "rope k"))
+           ;; KV-cache append at rows pos0 .. pos0 + rows - 1 of each kv head
+           (_ak (ok! (mtl-copy! sess kh (llamalayer-kc ly) (geo nkv rows hd 0 (fx* rows hd) hd (fx* pos0 hd) (fx* smax hd) hd)) "append k"))
+           (_av (ok! (mtl-copy! sess (llamascratch-v scr) (llamalayer-vc ly)
+                                (geo nkv rows hd 0 hd (fx* nkv hd) (fx* pos0 hd) (fx* smax hd) hd)) "append v"))
+           (_sd (ok! (mtl-sdpa! sess qh (llamalayer-kc ly) (llamalayer-vc ly) att 1 nh nkv rows (fx+ pos0 rows) smax hd
+                                (f64/ 1.0 (f64sqrt (f64 hd))) t)
+                     "causal sdpa"))
+           (_po (ok! (mtl-copy! sess att (llamascratch-o scr) (geo rows nh hd 0 hd (fx* rows hd) 0 (fx* nh hd) hd)) "permute o"))
+           (_wo (linear! sess scr (llamalayer-wo ly) (llamascratch-o scr) (llamascratch-proj scr) rows)))
+      (ok! (mtl-add! sess x (llamascratch-proj scr) x (fx* rows d)) "attn residual")))
+
+  ;; SwiGLU feed-forward half of a decoder layer (residual added in place).
+  (def- ffn! ((sess rt/RtSession) (md LlamaModel) (ly LlamaLayer) (rows i64)) -> i64 (!io !net !try)
+    (let* ((c (llamamodel-cfg md))
+           (scr (llamamodel-scr md))
+           (d (llamacfg-dim c))
+           (x (llamascratch-x scr))
+           (h (llamascratch-h scr))
+           (_n (ok! (mtl-rmsnorm! sess x (llamalayer-ffn-norm ly) h rows d (llamacfg-eps c)) "ffn rmsnorm"))
+           (_g (linear! sess scr (llamalayer-wg ly) h (llamascratch-g scr) rows))
+           (_u (linear! sess scr (llamalayer-wu ly) h (llamascratch-u scr) rows))
+           (_s (ok! (mtl-swiglu! sess (llamascratch-g scr) (llamascratch-u scr) (llamascratch-a scr)
+                                 (fx* rows (llamacfg-ffn c))) "swiglu"))
+           (_d (linear! sess scr (llamalayer-wd ly) (llamascratch-a scr) (llamascratch-dn scr) rows)))
+      (ok! (mtl-add! sess x (llamascratch-dn scr) x (fx* rows d)) "ffn residual")))
+
+  ;; Runs every decoder layer in order.
+  (def- layers! ((sess rt/RtSession) (md LlamaModel) (lys (list LlamaLayer)) (rows i64) (pos0 i64)) -> bool (!io !net !try)
+    (if (null lys)
+      t
+      (let* ((_a (attention! sess md (car lys) rows pos0))
+             (_f (ffn! sess md (car lys) rows)))
+        (layers! sess md (cdr lys) rows pos0))))
+
+  ;; Full forward for tokens at positions pos0 .. pos0 + len - 1: embed, layers, final norm, LM head.
+  (def- forward-raw! ((sess rt/RtSession) (md LlamaModel) (tokens (list i64)) (pos0 i64)) -> f32-vec (!io !fs !fs-ro !net !try)
+    (let* ((c (llamamodel-cfg md))
+           (scr (llamamodel-scr md))
+           (rows (length tokens))
+           (d (llamacfg-dim c))
+           (ids (ok! (mtl-upload-i32 sess (i32-vec-from-list tokens)) "upload token ids"))
+           (er (mtl-embed! sess (llamamodel-embed md) ids (llamascratch-x scr) rows d (llamacfg-vocab c)))
+           ;; Free the ids before unwrapping the embed result so an out-of-range id cannot leak the handle.
+           (_i (ok! (rt/rt-free sess ids) "free token ids"))
+           (_e (ok! er "embed"))
+           (_l (layers! sess md (llamamodel-layers md) rows pos0))
+           (_r (copy-row! sess (llamascratch-x scr) (llamascratch-last scr) (fx- rows 1) d 0))
+           (_n (ok! (mtl-rmsnorm! sess (llamascratch-last scr) (llamamodel-final-norm md) (llamascratch-lastn scr) 1 d
+                                  (llamacfg-eps c)) "final rmsnorm"))
+           (_h (linear! sess scr (llamamodel-lm-head md) (llamascratch-lastn scr) (llamascratch-logits scr) 1)))
+      (ok! (mtl-download-f32 sess (llamascratch-logits scr)) "download logits")))
+
+  ;; Processes tokens (prefill when several) at positions pos0.., returning (ok . last-token logits).
+  (def llama-forward! ((sess rt/RtSession) (md LlamaModel) (tokens (list i64)) (pos0 i64)) -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (cond
+      ((null tokens) (cons 'err "llama-forward!: empty token list"))
+      ((or (fx< pos0 0) (fx> (fx+ pos0 (length tokens)) (llamacfg-max-seq (llamamodel-cfg md))))
+       (cons 'err "llama-forward!: positions exceed max-seq"))
+      (t (guarded (lambda () -> any (forward-raw! sess md tokens pos0))))))
+
+  ;; Greedy decode loop: feeds tok at pos, records logits, picks the next token (or forced[i]).
+  (def- generate-loop ((sess rt/RtSession) (md LlamaModel) (tok i64) (pos i64) (left i64) (forced (list i64))
+                       (acc (list any))) -> (list any) (!io !fs !fs-ro !net !try)
+    (if (fx<= left 0)
+      (reverse acc)
+      (let* ((lg (forward-raw! sess md (list tok) pos))
+             (nxt (if (null forced) (argmax-f32 lg) (car forced))))
+        (generate-loop sess md nxt (fx+ pos 1) (fx- left 1) (if (null forced) nil (cdr forced)) (cons (cons nxt lg) acc)))))
+
+  ;; Prefills prompt then decodes steps tokens through the KV cache, greedily or along forced
+  ;; tokens (teacher forcing, for backend comparisons): (ok . list of (next-token . logits)),
+  ;; the first entry from the prefill and one per decode step.
+  (def llama-generate! ((sess rt/RtSession) (md LlamaModel) (prompt (list i64)) (steps i64) (forced (list i64)))
+    -> (pair sym any) (!io !fs !fs-ro !net !try)
+    (cond
+      ((null prompt) (cons 'err "llama-generate!: empty prompt"))
+      ((fx> (fx+ (length prompt) steps) (llamacfg-max-seq (llamamodel-cfg md)))
+       (cons 'err "llama-generate!: prompt + steps exceed max-seq"))
+      (t
+       (guarded
+         (lambda () -> any
+           (let* ((lg (forward-raw! sess md prompt 0))
+                  (first (if (null forced) (argmax-f32 lg) (car forced))))
+             (cons (cons first lg)
+                   (generate-loop sess md first (length prompt) steps (if (null forced) nil (cdr forced)) nil)))))))))

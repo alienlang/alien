@@ -1,0 +1,79 @@
+;;; Regressions for MAC seed CFL ordering and rectangular pressure convergence.
+
+(import result :as r)
+(import cfd :as c)
+(import cfd_ns :as n)
+
+;; Preserve the solver's reason when a required projection fails.
+(def- (ok a) ((v (r/Result a str))) -> a
+  (match v ((r/Ok x) x) ((r/Err why) (error why))))
+
+;; Verify the actual divergence bound, not just a successful constructor.
+(def- certified ((s n/NsState)) -> bool
+  (if (f64< (n/cfd-ns-max-divergence s) 1e-8) t (error "uncertified MAC state")))
+
+;; A ghost at twice the prescribed lid speed is not a physical characteristic speed.
+(def lid-zero () -> bool
+  (let* ((s (ok (c/cfd-lid-cavity 24 1.0 100.0 0.0055 (c/cfd-limits))))
+         (z (f64-vec-make 576 0.0)) (seed (ok (n/cfd-ns-seed s z z))))
+    (and (certified seed) (certified (ok (n/cfd-ns-step seed))))))
+
+;; The seed must fail at the same physical CFL check that guards a time step.
+(def- expect-cfl ((v (r/Result n/NsState str))) -> bool
+  (match v
+    ((r/Err e) (if (equal e "ns: seed violates CFL stability") t (error e)))
+    ((r/Ok _) (error "seed accepted an unstable physical velocity"))))
+
+;; The imposed acceleration belongs in the seed's first-step CFL estimate.
+(def forced-seed () -> bool
+  (let ((s (ok (n/cfd-ns-init 8 8 1.0 0.5 0.1 0.5 0.0 (n/DrivenChannel) (n/Upwind) (c/cfd-limits)))))
+    (expect-cfl (n/cfd-ns-seed s (f64-vec-make 64 1.4) (f64-vec-make 64 0.0)))))
+
+;; Two colliding jets excite transverse flow when their divergent component is removed.
+(def- jets ((a !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i 16) a
+    (jets (f64-vec-set a i (if (fx< i 8) 0.7 -0.7)) (fx+ i 1))))
+
+;; The post-projection speed exceeds CFL although each incoming face is below the bound.
+(def divergent-seed () -> bool
+  (let ((s (ok (n/cfd-ns-init 16 4 1.0 1.0 0.05 0.0 0.0 (n/NsPeriodic) (n/Upwind) (c/cfd-limits)))))
+    (expect-cfl (n/cfd-ns-seed s (jets (f64-vec-make 64 0.0) 0) (f64-vec-make 64 0.0)))))
+
+;; The default SOR budget must suffice for long open or closed channels.
+(def- long-grid ((height int) (bc n/NsBoundary) (lim c/CfdLimits)) -> bool
+  (let ((s (ok (n/cfd-ns-init 128 height 0.1 0.005 0.05 0.0 0.0 bc (n/Upwind) lim))))
+    (certified (ok (n/cfd-ns-step s)))))
+
+;; Verify the profile with both the default budget and a much smaller convergence budget.
+(def open-sixteen () -> bool
+  (let ((b (n/OpenChannel 0.5)))
+    (and (long-grid 16 b (c/cfd-limits)) (long-grid 16 b (ok (c/make-cfdlimits 4096 1 2000))))))
+
+;; Halving the height does not penalize convergence along the long pressure axis.
+(def open-eight () -> bool
+  (let ((b (n/OpenChannel 0.5)))
+    (and (long-grid 8 b (c/cfd-limits)) (long-grid 8 b (ok (c/make-cfdlimits 4096 1 2500))))))
+
+;; An elongated cavity also has a slow pressure mode along its long dimension.
+(def lid-four () -> bool
+  (let ((b (n/Lid 1.0)))
+    (and (long-grid 4 b (c/cfd-limits)) (long-grid 4 b (ok (c/make-cfdlimits 4096 1 1500))))))
+
+;; Compare reseeding from rest and an evolved pressure state without rounding the resulting lanes.
+(def- same-plane? ((a f64-vec) (b f64-vec)) -> bool
+  (equal (bytes-from-tvec a 0 (len a)) (bytes-from-tvec b 0 (len b))))
+
+;; A new seed starts a new pressure solve, even if the input state has a nonzero previous impulse.
+(def cold-reseed () -> bool
+  (let* ((s (ok (n/cfd-ns-init 8 8 1.0 0.1 0.1 0.0 0.0 (n/Lid 0.4) (n/Upwind) (c/cfd-limits))))
+         (old (ok (n/cfd-ns-step s))) (z (f64-vec-make 64 0.0))
+         (a (ok (n/cfd-ns-seed s z z))) (b (ok (n/cfd-ns-seed old z z)))
+         (ap (n/nsstate-impulse a)) (bp (n/nsstate-impulse b)))
+    (if (and (not (same-plane? ap (n/nsstate-impulse old))) (same-plane? ap bp)
+             (same-plane? (n/nsstate-u a) (n/nsstate-u b)) (same-plane? (n/nsstate-v a) (n/nsstate-v b)))
+      t (error "reseed reused a stale pressure impulse"))))
+
+;; Run every regression under the same zero-capability compiler and runtime matrix.
+(def main () -> str
+  (if (and (lid-zero) (forced-seed) (divergent-seed) (open-sixteen) (open-eight) (lid-four) (cold-reseed))
+    "CFD_NS_REGRESS_OK 7 cases" (error "MAC regression")))

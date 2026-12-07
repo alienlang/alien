@@ -61,7 +61,7 @@ static inline __m512 rt_ann_xor512_ps(__m512 a, __m512 b) {
  *     this order by vectorizing ACROSS 16 vectors stored in transposed
  *     "T16" blocks (float blk[d][16]); the scalar fallback is identical.
  *     Flat, IVF-Flat, k-means, PQ tables and PQ re-ranking use SEQ order,
- *     so the pure references in lib/exp/ml/ann.aln reproduce them exactly.
+ *     so the pure references in lib/ml/ann.aln reproduce them exactly.
  *   - L16 order (HNSW only): 16 strided f32 partial sums then a fixed
  *     pairwise tree, identical in the AVX-512 and scalar paths.
  *   - Internally every metric is minimized: score = squared L2, or -dot

@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; examples/touch/emit_aot.aln -- Compile a checked Touch Pure Profile app
-;;; source via exp.touch.aot_c11 and write the freestanding ISO C11 output
+;;; source via touch.aot_c11 and write the freestanding ISO C11 output
 ;;; (`AmAotVTable` + schema descriptor) to the given path.
 
-(import exp.touch.aot_c11 :as aot)
+(import touch.aot_c11 :as aot)
 
 ;; Compile <src.aln> via aot-compile-src and write <out.c>; <sym_prefix> names
 ;; the emitted vtable and helper functions in a release-safe C identifier form.

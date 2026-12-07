@@ -1,13 +1,13 @@
 ;;; bench/dw/bench_w5a_gpu_olap.aln -- Wave 5A Native Alien PTX/CUDA GPU OLAP Benchmark (60,000,000 rows!)
-;;; Runs live on NVIDIA A100 via `exp.dw.gpu_exec` + `exp.dw.gpu_kernels` (`sm_80` PTX):
+;;; Runs live on NVIDIA A100 via `dw.gpu_exec` + `dw.gpu_kernels` (`sm_80` PTX):
 ;;;   1. W5A_GPU_Q6_60M        : 60M-row TPC-H SF10 Q6 (bit-exact parity vs DuckDB/Polars/CPU: 277075028.37)
 ;;;   2. W5A_GPU_Q1_60M        : 60M-row TPC-H SF10 Q1 6-bucket GROUP BY (bit-exact: c0=9368000, r0=78022071844.59)
 ;;;   3. W5A_GPU_GROUP_100K_60M: 60M-row High-Cardinality GROUP BY 100K keys SUM(f32) via hardware atomics
 ;;;   4. W5A_GPU_SEMIJOIN_60M  : 60M-row Fact x 1.5M-row Filtered Dimension Semi-Join Revenue Agg
 
 (import result)
-(import exp.dw.schema :as s)
-(import exp.dw.gpu_exec :as ge)
+(import dw.schema :as s)
+(import dw.gpu_exec :as ge)
 
 (def- (fold a b) ((fn (fn (a b) a)) (acc a) (xs (list b))) -> a
   (if (null xs) acc (fold fn (fn acc (car xs)) (cdr xs))))

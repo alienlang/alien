@@ -18,20 +18,20 @@
 ;;;   /tmp/m11_8gpu_cert --call main -- [--rt build/alien-ml-rt --port 26400 --dir /tmp/m11_8gpu_cert_run]
 ;;; Prints M11_8GPU_SCALE_CERT_PASSED on full certification.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_flash_attn :as fa)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_streams :as cs)
-(import exp.ml.cuda_interact_bmm :as bmm)
-(import exp.ml.dist_4gpu :as d4)
-(import exp.ml.llm_pretrain_4gpu :as pt)
-(import exp.ml.ring_attn_8gpu :as ra)
-(import exp.ml.fsdp2_8gpu :as f2)
-(import exp.ml.recsys_sharded_4gpu :as rs4)
-(import exp.ml.bin_codec :as bc)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_flash_attn :as fa)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_streams :as cs)
+(import ml.cuda_interact_bmm :as bmm)
+(import ml.dist_4gpu :as d4)
+(import ml.llm_pretrain_4gpu :as pt)
+(import ml.ring_attn_8gpu :as ra)
+(import ml.fsdp2_8gpu :as f2)
+(import ml.recsys_sharded_4gpu :as rs4)
+(import ml.bin_codec :as bc)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

@@ -8,10 +8,10 @@
 ;;;      in-place/out-of-place, NaN semantics, oversized NCCL fallback, CUDA Graph capture+replay,
 ;;;      and overlapped FSDP bucket AllGather/ReduceScatter on comm_stream via CUDA events)
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_streams :as cs)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_streams :as cs)
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any

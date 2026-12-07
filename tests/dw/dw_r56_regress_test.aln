@@ -2,12 +2,12 @@
 ;;; filter checked against the 3VL row oracle, SEMI/ANTI join scope, ASOF fail-closed, -2^60 and -0.0 literals and
 ;;; ORDER BY name resolution. Pure: runs with --strict-types --caps none; main returns its marker.
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.column :as c)
-(import exp.dw.plan :as p)
-(import exp.dw.exec_scan :as es)
-(import exp.dw.ref_eval :as re)
-(import exp.dw.aql :as aql)
+(import dw.schema :as s)
+(import dw.column :as c)
+(import dw.plan :as p)
+(import dw.exec_scan :as es)
+(import dw.ref_eval :as re)
+(import dw.aql :as aql)
 
 ;; ---------------------------------------------------------------------------
 ;; Vectorized scan vs row oracle

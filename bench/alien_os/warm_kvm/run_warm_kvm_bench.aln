@@ -5,9 +5,9 @@
 ;;; on CPUs 32,33 (with fallback when unavailable), verifies the full SHA-256 RAM + vCPU + MSR + disk
 ;;; isolation witness, and writes results to a temp file unless `--write-results` or `--json PATH` is given.
 
-(import exp.sh :as sh)
-(import exp.json :as json)
-(import exp.str :as s)
+(import sh :as sh)
+(import json :as json)
+(import str :as s)
 
 ;; Execute a bounded subprocess and return its exit code, stdout, and stderr vector.
 (def- run-bounded ((seconds i64) (argv (list str))) -> (vec any) (!fs-ro !exec)

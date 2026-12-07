@@ -1,0 +1,842 @@
+;;; lib/xlsx_types.aln -- Core types, limits, A1 coordinates, Excel serial dates, and numeric helpers for xlsx
+;;; Pure `--caps none --strict-types` foundation shared by xlsx, xlsx_xml_stream, xlsx_write, and xlsx_formula.
+
+(module xlsx_types
+  (export XlsxLimits make-xlsxlimits xlsxlimits-p
+          xlsxlimits-max-zip-bytes xlsxlimits-max-xml-bytes xlsxlimits-max-sheets
+          xlsxlimits-max-rows xlsxlimits-max-cols xlsxlimits-max-shared-strings
+          xlsxlimits-max-cells xlsxlimits-max-formula-depth xlsxlimits-max-range-cells
+          xlsx-default-limits xlsx-clamp-limits
+          XlsxCellVal XEmpty XNum XStr XBool XDate XErr
+          xlsxcellval-p xempty-p xnum-p xnum-val xstr-p xstr-val
+          xbool-p xbool-val xdate-p xdate-serial xerr-p xerr-code
+          XlsxCell make-xlsxcell xlsxcell-p
+          xlsxcell-row xlsxcell-col xlsxcell-val xlsxcell-formula xlsxcell-style
+          XlsxRange make-xlsxrange xlsxrange-p
+          xlsxrange-r1 xlsxrange-c1 xlsxrange-r2 xlsxrange-c2
+          XlsxStyle make-xlsxstyle xlsxstyle-p
+          xlsxstyle-num-fmt-id xlsxstyle-format-code xlsxstyle-is-date xlsxstyle-bold
+          XlsxSheet make-xlsxsheet xlsxsheet-p
+          xlsxsheet-name xlsxsheet-sheet-id xlsxsheet-max-row xlsxsheet-max-col
+          xlsxsheet-cells xlsxsheet-merges
+          XlsxDate make-xlsxdate xlsxdate-p
+          xlsxdate-year xlsxdate-month xlsxdate-day xlsxdate-hour xlsxdate-minute xlsxdate-second
+          XlsxWorkbook make-xlsxworkbook xlsxworkbook-p
+          xlsxworkbook-sheets xlsxworkbook-date1904 xlsxworkbook-styles
+          xlsx-cell-key xlsx-col-key xlsx-col-to-name xlsx-name-to-col xlsx-name-to-col-slice
+          xlsx-parse-ref xlsx-parse-ref-slice xlsx-parse-formula-ref xlsx-format-ref xlsx-parse-range
+          xlsx-numfmt-is-date? xlsx-serial-to-date xlsx-date-to-serial xlsx-serial-to-iso xlsx-parse-iso-date
+          xlsx-f64-finite? xlsx-f64-nan? xlsx-f64-le? xlsx-f64-ge? xlsx-f64-abs xlsx-f64-floor xlsx-f64-ceil
+          xlsx-f64-trunc xlsx-f64-round-away xlsx-f64-to-clamped-i64 xlsx-f64-pow
+          xlsx-parse-i64-slice xlsx-parse-f64-slice xlsx-format-f64
+          xlsx-sort-dedup-cells xlsx-sort-cells-by-col xlsx-sheet-lower-bound xlsx-col-lower-bound
+          xlsx-sheet-find-cell xlsx-sheet-cell-rc
+          xlsx-ascii-lower xlsx-ascii-upper xlsx-ci-equal? xlsx-cell-val-equal?)
+
+  (import result :as r)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Core data types and resource limits
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hard resource bounds enforced before decompression, XML parsing, and formula range expansion.
+  (struct XlsxLimits
+    (max-zip-bytes i64)
+    (max-xml-bytes i64)
+    (max-sheets i64)
+    (max-rows i64)
+    (max-cols i64)
+    (max-shared-strings i64)
+    (max-cells i64)
+    (max-formula-depth i64)
+    (max-range-cells i64))
+
+  ;; Typed value stored in a spreadsheet cell or produced by formula evaluation.
+  (data XlsxCellVal
+    (XEmpty)
+    (XNum (val f64))
+    (XStr (val str))
+    (XBool (val bool))
+    (XDate (serial f64))
+    (XErr (code str)))
+
+  ;; A single worksheet cell with 1-based row/col coordinates, value, optional formula text, and style index.
+  (struct XlsxCell (row i64) (col i64) (val XlsxCellVal) (formula (? str)) (style i64))
+
+  ;; Inclusive 1-based rectangular cell range (r1 <= r2, c1 <= c2) used for merges and formula references.
+  (struct XlsxRange (r1 i64) (c1 i64) (r2 i64) (c2 i64))
+
+  ;; Minimal cellXf style metadata needed for date detection and bold formatting.
+  (struct XlsxStyle (num-fmt-id i64) (format-code str) (is-date bool) (bold bool))
+
+  ;; Parsed or constructed worksheet with cells sorted by (row, col) for O(log N) lookup.
+  (struct XlsxSheet (name str) (sheet-id i64) (max-row i64) (max-col i64) (cells (vec XlsxCell)) (merges (list XlsxRange)))
+
+  ;; Broken-down Gregorian date and wall-clock time decoded from an Excel serial number.
+  (struct XlsxDate (year i64) (month i64) (day i64) (hour i64) (minute i64) (second i64))
+
+  ;; Complete workbook holding worksheets in tab order, the 1904-epoch flag, and style table.
+  (struct XlsxWorkbook (sheets (vec XlsxSheet)) (date1904 bool) (styles (vec XlsxStyle)))
+
+  ;; Clamp a caller-supplied budget into [0, cap] so negative or oversized limits fail closed.
+  (def- clamp-lim ((v i64) (cap i64)) -> i64
+    (cond ((fx< v 0) 0) ((fx> v cap) cap) (t v)))
+
+  ;; Default strict limits: 64 MiB ZIP/XML cap, 256 sheets, 1,048,576 rows, 16,384 cols, 1M SST, 2M cells, 1M-cell range.
+  (def xlsx-default-limits () -> XlsxLimits
+    (make-xlsxlimits 67108864 67108864 256 1048576 16384 1000000 2000000 128 1048576))
+
+  ;; Normalize caller limits into safe runtime ceilings so allocation cannot hit runtime string or vector traps.
+  (def xlsx-clamp-limits ((lim XlsxLimits)) -> XlsxLimits
+    (make-xlsxlimits
+      (clamp-lim (xlsxlimits-max-zip-bytes lim) 67108864)
+      (clamp-lim (xlsxlimits-max-xml-bytes lim) 67108864)
+      (clamp-lim (xlsxlimits-max-sheets lim) 4096)
+      (clamp-lim (xlsxlimits-max-rows lim) 1048576)
+      (clamp-lim (xlsxlimits-max-cols lim) 16384)
+      (clamp-lim (xlsxlimits-max-shared-strings lim) 4000000)
+      (clamp-lim (xlsxlimits-max-cells lim) 4000000)
+      (clamp-lim (xlsxlimits-max-formula-depth lim) 512)
+      (clamp-lim (xlsxlimits-max-range-cells lim) 2000000)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Packed coordinates and A1 reference codec
+  ;; ---------------------------------------------------------------------------
+
+  ;; Pack 1-based (row <= 1048576, col <= 16384) into a monotone 36-bit row-major fixnum sort key.
+  (def xlsx-cell-key ((row i64) (col i64)) -> i64
+    (fxor (fxshl row 15) col))
+
+  ;; Pack 1-based (col <= 16384, row <= 1048576) into a monotone 36-bit column-major fixnum sort key.
+  (def xlsx-col-key ((row i64) (col i64)) -> i64
+    (fxor (fxshl col 21) row))
+
+  ;; Build base-26 uppercase column letters in reverse byte order before emitting to string.
+  (def- col-letters-rev ((c i64) (acc (list i64))) -> (list i64)
+    (if (fx<= c 0) acc
+      (let* ((m (fx- c 1)) (rem (fxmod m 26)))
+        (col-letters-rev (fx/ m 26) (cons (fx+ 65 rem) acc)))))
+
+  ;; Convert a list of ASCII byte codes into a short string.
+  (def- bytes-list-to-str ((bs (list i64)) (out !strbuf)) -> str
+    (if (null bs) (strbuf-to-str out)
+      (bytes-list-to-str (cdr bs) (strbuf-push-byte! out (car bs)))))
+
+  ;; Convert a 1-based column index (1..16384) into Excel A1 letters ("A".."XFD"), or "" if out of range.
+  (def xlsx-col-to-name ((col i64)) -> str
+    (if (or (fx< col 1) (fx> col 16384)) ""
+      (bytes-list-to-str (col-letters-rev col nil) (strbuf-new 4))))
+
+  ;; Decode base-26 column letters from s[i .. end), returning 1..16384 or -1 on invalid syntax or overflow.
+  (def- col-slice-loop ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      (if (and (fx>= acc 1) (fx<= acc 16384)) acc -1)
+      (let* ((b (byte s i))
+             (d (cond ((and (fx>= b 65) (fx<= b 90)) (fx- b 64))
+                      ((and (fx>= b 97) (fx<= b 122)) (fx- b 96))
+                      (t -1))))
+        (if (or (fx< d 0) (fx> acc 16384)) -1
+          (col-slice-loop s (fx+ i 1) end (fx+ (fx* acc 26) d))))))
+
+  ;; Decode column letters in s[start .. end) into 1..16384, or -1 if invalid.
+  (def xlsx-name-to-col-slice ((s str) (start i64) (end i64)) -> i64
+    (if (or (fx< start 0) (fx> end (len s)) (fx>= start end) (fx> (fx- end start) 3)) -1
+      (col-slice-loop s start end 0)))
+
+  ;; Decode an Excel column name ("A".."XFD", case-insensitive) into 1..16384, or -1 if invalid.
+  (def xlsx-name-to-col ((s str)) -> i64
+    (xlsx-name-to-col-slice s 0 (len s)))
+
+  ;; Scan ASCII letters starting at i up to end, returning the first non-letter offset.
+  (def- scan-letters ((s str) (i i64) (end i64)) -> i64
+    (if (fx>= i end) i
+      (let ((b (byte s i)))
+        (if (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122)))
+          (scan-letters s (fx+ i 1) end)
+          i))))
+
+  ;; Scan positive row digits from s[i .. end), rejecting leading zero, non-digits, and rows > 1048576.
+  (def- parse-row-digits ((s str) (i i64) (end i64) (acc i64)) -> i64
+    (if (fx>= i end)
+      (if (and (fx>= acc 1) (fx<= acc 1048576)) acc -1)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57) (fx> acc 1048576)) -1
+          (parse-row-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))))))
+
+  ;; Parse strict A1 coordinate in s[start .. end) without '$' markers into (values row col ok).
+  (def xlsx-parse-ref-slice ((s str) (start i64) (end i64)) -> (values i64 i64 bool)
+    (if (or (fx< start 0) (fx> end (len s)) (fx>= start end))
+      (values 0 0 nil)
+      (let ((mid (scan-letters s start end)))
+        (if (or (fx= mid start) (fx= mid end) (fx= (byte s mid) 48))
+          (values 0 0 nil)
+          (let ((col (xlsx-name-to-col-slice s start mid))
+                (row (parse-row-digits s mid end 0)))
+            (if (and (fx>= col 1) (fx>= row 1))
+              (values row col t)
+              (values 0 0 nil)))))))
+
+  ;; Parse strict A1 cell reference ("A1".."XFD1048576") into (values row col ok).
+  (def xlsx-parse-ref ((s str)) -> (values i64 i64 bool)
+    (xlsx-parse-ref-slice s 0 (len s)))
+
+  ;; Parse formula A1 reference allowing optional '$' anchors ("$A$1", "$A1", "A$1", "A1").
+  (def xlsx-parse-formula-ref ((s str)) -> (values i64 i64 bool)
+    (let ((n (len s)))
+      (if (fx= n 0) (values 0 0 nil)
+        (let* ((c0 (if (fx= (byte s 0) 36) 1 0))
+               (c1 (scan-letters s c0 n))
+               (r0 (if (and (fx< c1 n) (fx= (byte s c1) 36)) (fx+ c1 1) c1)))
+          (if (or (fx= c0 c1) (fx>= r0 n) (fx= (byte s r0) 48))
+            (values 0 0 nil)
+            (let ((col (xlsx-name-to-col-slice s c0 c1))
+                  (row (parse-row-digits s r0 n 0)))
+              (if (and (fx>= col 1) (fx>= row 1))
+                (values row col t)
+                (values 0 0 nil))))))))
+
+  ;; Format 1-based (row, col) as an Excel A1 reference string (e.g., (1, 1) -> "A1").
+  (def xlsx-format-ref ((row i64) (col i64)) -> str
+    (if (or (fx< row 1) (fx> row 1048576) (fx< col 1) (fx> col 16384)) ""
+      (cat (xlsx-col-to-name col) (str row))))
+
+  ;; Parse an inclusive A1 range ("A1:D10") or single cell ("A1") into normalized XlsxRange.
+  (def xlsx-parse-range ((s str)) -> (r/Option XlsxRange)
+    (let ((colon (bytes-find-byte s 0 58)) (n (len s)))
+      (if (fx< colon 0)
+        (bind (row col ok) (xlsx-parse-ref-slice s 0 n)
+          (if ok (r/Some (make-xlsxrange row col row col)) (r/None)))
+        (bind (r1 c1 ok1) (xlsx-parse-ref-slice s 0 colon)
+          (if (not ok1) (r/None)
+            (bind (r2 c2 ok2) (xlsx-parse-ref-slice s (fx+ colon 1) n)
+              (if (not ok2) (r/None)
+                (r/Some (make-xlsxrange (if (fx<= r1 r2) r1 r2) (if (fx<= c1 c2) c1 c2)
+                                        (if (fx>= r1 r2) r1 r2) (if (fx>= c1 c2) c1 c2))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Safe IEEE f64 helpers (zero raises on NaN/Inf/overflow)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is NaN.
+  (def xlsx-f64-nan? ((x f64)) -> bool
+    (not (f64= x x)))
+
+  ;; True iff x is finite (neither NaN nor +-Inf).
+  (def xlsx-f64-finite? ((x f64)) -> bool
+    (f64= (f64- x x) 0.0))
+
+  ;; True iff x <= y in IEEE-754 f64 (nil when either operand is NaN).
+  (def xlsx-f64-le? ((a f64) (b f64)) -> bool
+    (or (f64< a b) (f64= a b)))
+
+  ;; True iff x >= y in IEEE-754 f64 (nil when either operand is NaN).
+  (def xlsx-f64-ge? ((a f64) (b f64)) -> bool
+    (or (f64> a b) (f64= a b)))
+
+  ;; Absolute value of x in IEEE f64.
+  (def xlsx-f64-abs ((x f64)) -> f64
+    (if (f64< x 0.0) (f64- 0.0 x) x))
+
+  ;; Truncate finite f64 toward zero without risking f64->int overflow traps.
+  (def xlsx-f64-trunc ((x f64)) -> f64
+    (if (or (not (xlsx-f64-finite? x)) (xlsx-f64-ge? x 4503599627370496.0) (xlsx-f64-le? x -4503599627370496.0))
+      x
+      (f64 (f64->int x))))
+
+  ;; Floor of finite f64 toward -Inf without raising.
+  (def xlsx-f64-floor ((x f64)) -> f64
+    (if (or (not (xlsx-f64-finite? x)) (xlsx-f64-ge? x 4503599627370496.0) (xlsx-f64-le? x -4503599627370496.0))
+      x
+      (let ((t (f64 (f64->int x))))
+        (if (f64< x t) (f64- t 1.0) t))))
+
+  ;; Ceiling of finite f64 toward +Inf without raising.
+  (def xlsx-f64-ceil ((x f64)) -> f64
+    (if (or (not (xlsx-f64-finite? x)) (xlsx-f64-ge? x 4503599627370496.0) (xlsx-f64-le? x -4503599627370496.0))
+      x
+      (let ((t (f64 (f64->int x))))
+        (if (f64> x t) (f64+ t 1.0) t))))
+
+  ;; Round half away from zero (Excel ROUND convention) for finite f64.
+  (def xlsx-f64-round-away ((x f64)) -> f64
+    (cond
+      ((or (not (xlsx-f64-finite? x)) (xlsx-f64-ge? x 4503599627370496.0) (xlsx-f64-le? x -4503599627370496.0))
+       x)
+      ((xlsx-f64-ge? x 0.0) (xlsx-f64-floor (f64+ x 0.5)))
+      (t (f64- 0.0 (xlsx-f64-floor (f64+ (f64- 0.0 x) 0.5))))))
+
+  ;; Convert finite f64 to fixnum by truncating toward zero and clamping to [-1e15, 1e15] (never raises f64->int).
+  (def xlsx-f64-to-clamped-i64 ((x f64)) -> (r/Result i64 str)
+    (cond
+      ((not (xlsx-f64-finite? x)) (r/Err "#NUM!"))
+      ((xlsx-f64-ge? x 1000000000000000.0) (r/Ok 1000000000000000))
+      ((xlsx-f64-le? x -1000000000000000.0) (r/Ok -1000000000000000))
+      (t (r/Ok (f64->int x)))))
+
+  ;; Binary exponentiation for non-negative integer exponents.
+  (def- pow-u64-loop ((b f64) (e i64) (acc f64)) -> f64
+    (cond ((fx<= e 0) acc)
+          ((fx= (fxand e 1) 1) (pow-u64-loop (f64* b b) (fxshr e 1) (f64* acc b)))
+          (t (pow-u64-loop (f64* b b) (fxshr e 1) acc))))
+
+  ;; Range-reduce positive finite x into [sqrt(0.5), sqrt(2)], returning (values mantissa exp2).
+  (def- ln-reduce ((m f64) (k i64)) -> (values f64 i64)
+    (cond
+      ((xlsx-f64-ge? m 4294967296.0) (ln-reduce (f64* m 2.3283064365386963e-10) (fx+ k 32)))
+      ((xlsx-f64-ge? m 16.0) (ln-reduce (f64* m 0.0625) (fx+ k 4)))
+      ((f64> m 1.4142135623730951) (ln-reduce (f64* m 0.5) (fx+ k 1)))
+      ((xlsx-f64-le? m 2.3283064365386963e-10) (ln-reduce (f64* m 4294967296.0) (fx- k 32)))
+      ((xlsx-f64-le? m 0.0625) (ln-reduce (f64* m 16.0) (fx- k 4)))
+      ((f64< m 0.7071067811865475) (ln-reduce (f64* m 2.0) (fx- k 1)))
+      (t (values m k))))
+
+  ;; Natural logarithm of positive finite x accurate to full IEEE f64 precision via atanh series.
+  (def- f64-ln-pos ((x f64)) -> f64
+    (bind (m k) (ln-reduce x 0)
+      (let* ((t1 (f64/ (f64- m 1.0) (f64+ m 1.0)))
+             (t2 (f64* t1 t1))
+             (p8 (f64+ 0.06666666666666667 (f64* t2 0.058823529411764705)))
+             (p7 (f64+ 0.07692307692307693 (f64* t2 p8)))
+             (p6 (f64+ 0.09090909090909091 (f64* t2 p7)))
+             (p5 (f64+ 0.1111111111111111 (f64* t2 p6)))
+             (p4 (f64+ 0.14285714285714285 (f64* t2 p5)))
+             (p3 (f64+ 0.2 (f64* t2 p4)))
+             (p2 (f64+ 0.3333333333333333 (f64* t2 p3)))
+             (poly (f64+ 1.0 (f64* t2 p2))))
+        (f64+ (f64* (f64* 2.0 t1) poly) (f64* (f64 k) 0.6931471805599453)))))
+
+  ;; Scale a finite f64 by 2^k safely across the full IEEE normal and subnormal range.
+  (def- scale-pow2 ((x f64) (k i64)) -> f64
+    (cond
+      ((fx> k 500) (scale-pow2 (f64* x (pow-u64-loop 2.0 500 1.0)) (fx- k 500)))
+      ((fx< k -500) (scale-pow2 (f64* x (pow-u64-loop 0.5 500 1.0)) (fx+ k 500)))
+      ((fx>= k 0) (f64* x (pow-u64-loop 2.0 k 1.0)))
+      (t (f64* x (pow-u64-loop 0.5 (fx- 0 k) 1.0)))))
+
+  ;; Exponential exp(y) for finite y using Cody-Waite ln(2) range reduction and 13-term Horner polynomial.
+  (def- f64-exp-pure ((y f64)) -> f64
+    (cond
+      ((f64> y 709.782712893384) (f64/ 1.0 0.0))
+      ((f64< y -745.1332191019412) 0.0)
+      (t (let* ((kf (xlsx-f64-round-away (f64* y 1.4426950408889634)))
+                (k (f64->int kf))
+                (r (f64- (f64- y (f64* kf 0.6931471803691238)) (f64* kf 1.9082149292705877e-10)))
+                (q11 (f64+ 2.505210838544172e-8 (f64* r 2.08767569878681e-9)))
+                (q10 (f64+ 2.755731922398589e-7 (f64* r q11)))
+                (q9 (f64+ 2.7557319223985893e-6 (f64* r q10)))
+                (q8 (f64+ 2.48015873015873e-5 (f64* r q9)))
+                (q7 (f64+ 1.984126984126984e-4 (f64* r q8)))
+                (q6 (f64+ 0.001388888888888889 (f64* r q7)))
+                (q5 (f64+ 0.008333333333333333 (f64* r q6)))
+                (q4 (f64+ 0.041666666666666664 (f64* r q5)))
+                (q3 (f64+ 0.16666666666666666 (f64* r q4)))
+                (q2 (f64+ 0.5 (f64* r q3)))
+                (q1 (f64+ 1.0 (f64* r q2)))
+                (p (f64+ 1.0 (f64* r q1))))
+           (scale-pow2 p k)))))
+
+  ;; Pure IEEE-754 power base^exp with exact integer fast path and range-reduced exp(exp * ln(base)).
+  (def xlsx-f64-pow ((base f64) (ex f64)) -> f64
+    (cond
+      ((or (not (xlsx-f64-finite? base)) (not (xlsx-f64-finite? ex))) (f64/ 0.0 0.0))
+      ((f64= ex 0.0) 1.0)
+      ((f64= base 1.0) 1.0)
+      ((f64= base 0.0) (if (f64< ex 0.0) (f64/ 1.0 0.0) 0.0))
+      ((and (xlsx-f64-le? (xlsx-f64-abs ex) 1000000000.0) (f64= ex (xlsx-f64-trunc ex)))
+       (let ((k (f64->int ex)))
+         (if (fx>= k 0)
+           (pow-u64-loop base k 1.0)
+           (f64/ 1.0 (pow-u64-loop base (fx- 0 k) 1.0)))))
+      ((f64< base 0.0) (f64/ 0.0 0.0))
+      (t (f64-exp-pure (f64* ex (f64-ln-pos base))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Strict zero-raise numeric parsing and compact formatting
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff byte b is ASCII whitespace (space, tab, LF, CR).
+  (def- ascii-ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 13)))
+
+  ;; Trim leading ASCII whitespace within s[i .. end).
+  (def- skip-ws-l ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (ascii-ws? (byte s i))) (skip-ws-l s (fx+ i 1) end) i))
+
+  ;; Trim trailing ASCII whitespace within s[start .. end).
+  (def- skip-ws-r ((s str) (start i64) (end i64)) -> i64
+    (if (and (fx> end start) (ascii-ws? (byte s (fx- end 1)))) (skip-ws-r s start (fx- end 1)) end))
+
+  ;; Accumulate decimal digits of a signed fixnum inside a bounded digit length (<= 17 digits).
+  (def- parse-i64-digits ((s str) (i i64) (end i64) (acc i64)) -> (values i64 bool)
+    (if (fx>= i end) (values acc t)
+      (let ((b (byte s i)))
+        (if (or (fx< b 48) (fx> b 57)) (values 0 nil)
+          (parse-i64-digits s (fx+ i 1) end (fx+ (fx* acc 10) (fx- b 48)))))))
+
+  ;; Strictly parse an ASCII signed integer in s[start .. end) without raising; rejects overflow > 17 digits.
+  (def xlsx-parse-i64-slice ((s str) (start i64) (end i64)) -> (values i64 bool)
+    (let* ((a (skip-ws-l s start end)) (b (skip-ws-r s a end)))
+      (if (fx>= a b) (values 0 nil)
+        (let* ((ch (byte s a))
+               (neg (fx= ch 45))
+               (d0 (if (or neg (fx= ch 43)) (fx+ a 1) a))
+               (dlen (fx- b d0)))
+          (if (or (fx<= dlen 0) (fx> dlen 17)) (values 0 nil)
+            (bind (mag ok) (parse-i64-digits s d0 b 0)
+              (if (not ok) (values 0 nil)
+                (values (if neg (fx- 0 mag) mag) t))))))))
+
+  ;; Advance past ASCII digits in s[i .. end).
+  (def- scan-digits ((s str) (i i64) (end i64)) -> i64
+    (if (and (fx< i end) (fx>= (byte s i) 48) (fx<= (byte s i) 57))
+      (scan-digits s (fx+ i 1) end)
+      i))
+
+  ;; Validate strict decimal float grammar in s[a .. b): [+-]? (digits ('.' digits?)? | '.' digits) ([eE] [+-]? digits)?.
+  (def- valid-f64-syntax? ((s str) (a i64) (b i64)) -> bool
+    (if (fx>= a b) nil
+      (let* ((c0 (byte s a))
+             (i0 (if (or (fx= c0 43) (fx= c0 45)) (fx+ a 1) a))
+             (i1 (scan-digits s i0 b))
+             (has-int (fx> i1 i0))
+             (has-dot (and (fx< i1 b) (fx= (byte s i1) 46)))
+             (i2 (if has-dot (scan-digits s (fx+ i1 1) b) i1))
+             (has-frac (and has-dot (fx> i2 (fx+ i1 1)))))
+        (cond
+          ((not (or has-int has-frac)) nil)
+          ((fx= i2 b) t)
+          ((or (fx= (byte s i2) 101) (fx= (byte s i2) 69))
+           (let* ((e0 (fx+ i2 1))
+                  (e1 (if (and (fx< e0 b) (or (fx= (byte s e0) 43) (fx= (byte s e0) 45))) (fx+ e0 1) e0))
+                  (e2 (scan-digits s e1 b)))
+             (and (fx> e2 e1) (fx= e2 b))))
+          (t nil)))))
+
+  ;; Fast-path zero-alloc decimal scanner for simple numbers (<= 15 digits, optional '.', no exponent).
+  (def- fast-decimal-loop ((s str) (i i64) (end i64) (mant i64) (digits i64) (dot i64)) -> (values i64 i64 bool)
+    (if (fx>= i end)
+      (if (and (fx> digits 0) (fx<= digits 15)) (values mant (if (fx< dot 0) 0 (fx- end (fx+ dot 1))) t) (values 0 0 nil))
+      (let ((c (byte s i)))
+        (cond
+          ((and (fx>= c 48) (fx<= c 57))
+           (if (fx>= digits 15) (values 0 0 nil)
+             (fast-decimal-loop s (fx+ i 1) end (fx+ (fx* mant 10) (fx- c 48)) (fx+ digits 1) dot)))
+          ((and (fx= c 46) (fx< dot 0))
+           (fast-decimal-loop s (fx+ i 1) end mant digits i))
+          (t (values 0 0 nil))))))
+
+  ;; Exact power-of-10 f64 divisor table for 0..15 fractional digits (exact in IEEE-754 f64).
+  (def- pow10-f64 ((k i64)) -> f64
+    (cond ((fx= k 0) 1.0) ((fx= k 1) 10.0) ((fx= k 2) 100.0) ((fx= k 3) 1000.0)
+          ((fx= k 4) 10000.0) ((fx= k 5) 100000.0) ((fx= k 6) 1000000.0) ((fx= k 7) 10000000.0)
+          ((fx= k 8) 100000000.0) ((fx= k 9) 1000000000.0) ((fx= k 10) 10000000000.0)
+          ((fx= k 11) 100000000000.0) ((fx= k 12) 1000000000000.0) ((fx= k 13) 10000000000000.0)
+          ((fx= k 14) 100000000000000.0) (t 1000000000000000.0)))
+
+  ;; Strictly parse a finite ASCII decimal float in s[start .. end) without raising; zero-alloc on common decimals.
+  (def xlsx-parse-f64-slice ((s str) (start i64) (end i64)) -> (values f64 bool)
+    (let* ((a (skip-ws-l s start end))
+           (b (skip-ws-r s a end)))
+      (if (fx>= a b)
+        (values 0.0 nil)
+        (let* ((ch (byte s a))
+               (neg (fx= ch 45))
+               (d0 (if (or neg (fx= ch 43)) (fx+ a 1) a)))
+          (bind (mant frac fast-ok) (fast-decimal-loop s d0 b 0 0 -1)
+            (cond
+              (fast-ok
+               (let* ((mag (if (fx= frac 0) (f64 mant) (f64/ (f64 mant) (pow10-f64 frac)))))
+                 (values (if neg (f64- 0.0 mag) mag) t)))
+              ((or (fx> (fx- b a) 128) (not (valid-f64-syntax? s a b)))
+               (values 0.0 nil))
+              (t
+               (let ((v (f64 (sub s a b))))
+                 (if (xlsx-f64-finite? v) (values v t) (values 0.0 nil))))))))))
+
+  ;; Format a finite f64 compactly for XML: exact fixnum integers emit without ".0", and -0.0 normalizes to "0".
+  (def xlsx-format-f64 ((x f64)) -> str
+    (cond
+      ((not (xlsx-f64-finite? x)) "0")
+      ((f64= x 0.0) "0")
+      ((and (xlsx-f64-ge? x -9007199254740992.0) (xlsx-f64-le? x 9007199254740992.0))
+       (let ((iv (f64->int x)))
+         (if (f64= (f64 iv) x) (str iv) (f64->str x))))
+      (t (f64->str x))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Date format detection and Excel serial date conversion (1900 & 1904 epochs)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff built-in ECMA-376 / locale numFmtId denotes a date or time format.
+  (def- builtin-date-fmt-id? ((id i64)) -> bool
+    (or (and (fx>= id 14) (fx<= id 22))
+        (and (fx>= id 27) (fx<= id 36))
+        (and (fx>= id 45) (fx<= id 47))
+        (and (fx>= id 50) (fx<= id 58))
+        (and (fx>= id 71) (fx<= id 81))))
+
+  ;; Check whether bracketed slice s[i .. close) is an elapsed time code ([h], [hh], [m], [mm], [s], [ss]).
+  (def- bracket-elapsed-time? ((s str) (i i64) (close i64)) -> bool
+    (let ((k (fx- close i)))
+      (if (or (fx< k 1) (fx> k 2)) nil
+        (let* ((b0 (byte s i))
+               (l0 (if (and (fx>= b0 65) (fx<= b0 90)) (fx+ b0 32) b0)))
+          (and (or (fx= l0 104) (fx= l0 109) (fx= l0 115))
+               (or (fx= k 1)
+                   (let* ((b1 (byte s (fx+ i 1)))
+                          (l1 (if (and (fx>= b1 65) (fx<= b1 90)) (fx+ b1 32) b1)))
+                     (fx= l0 l1))))))))
+
+  ;; Scan first format section (before ';') for unquoted, unescaped date/time tokens (y/m/d/h/s).
+  (def- fmt-code-date-loop ((s str) (i i64) (n i64) (in-quote bool)) -> bool
+    (if (fx>= i n) nil
+      (let ((b (byte s i)))
+        (cond
+          (in-quote (fmt-code-date-loop s (fx+ i 1) n (not (fx= b 34))))
+          ((fx= b 59) nil)
+          ((fx= b 34) (fmt-code-date-loop s (fx+ i 1) n t))
+          ((or (fx= b 92) (fx= b 95)) (fmt-code-date-loop s (fx+ i 2) n nil))
+          ((fx= b 91)
+           (let ((close (bytes-find-byte s (fx+ i 1) 93)))
+             (cond
+               ((fx< close 0) nil)
+               ((bracket-elapsed-time? s (fx+ i 1) close) t)
+               (t (fmt-code-date-loop s (fx+ close 1) n nil)))))
+          (t (let ((lo (if (and (fx>= b 65) (fx<= b 90)) (fx+ b 32) b)))
+               (if (or (fx= lo 100) (fx= lo 109) (fx= lo 104) (fx= lo 121) (fx= lo 115)) t
+                 (fmt-code-date-loop s (fx+ i 1) n nil))))))))
+
+  ;; True iff an Excel style (numFmtId + optional custom formatCode) formats numbers as dates or times.
+  (def xlsx-numfmt-is-date? ((num-fmt-id i64) (format-code str)) -> bool
+    (if (fx> (len format-code) 0)
+      (fmt-code-date-loop format-code 0 (len format-code) nil)
+      (builtin-date-fmt-id? num-fmt-id)))
+
+  ;; Howard Hinnant civil-from-days: convert signed days since 1970-01-01 into (values year month day).
+  (def- epoch-days-to-ymd ((days i64)) -> (values i64 i64 i64)
+    (let* ((z (fx+ days 719468))
+           (era (fx/ (if (fx>= z 0) z (fx- z 146096)) 146097))
+           (doe (fx- z (fx* era 146097)))
+           (yoe (fx/ (fx- (fx+ (fx- doe (fx/ doe 1460)) (fx/ doe 36524)) (fx/ doe 146096)) 365))
+           (y (fx+ yoe (fx* era 400)))
+           (doy (fx- doe (fx+ (fx* 365 yoe) (fx- (fx/ yoe 4) (fx/ yoe 100)))))
+           (mp (fx/ (fx+ (fx* 5 doy) 2) 153))
+           (d (fx+ (fx- doy (fx/ (fx+ (fx* 153 mp) 2) 5)) 1))
+           (m (if (fx< mp 10) (fx+ mp 3) (fx- mp 9))))
+      (values (if (fx<= m 2) (fx+ y 1) y) m d)))
+
+  ;; Howard Hinnant days-from-civil: convert Gregorian (year, month, day) into days since 1970-01-01.
+  (def- ymd-to-epoch-days ((y i64) (m i64) (d i64)) -> i64
+    (let* ((ym (if (fx<= m 2) (fx- y 1) y))
+           (era (fx/ (if (fx>= ym 0) ym (fx- ym 399)) 400))
+           (yoe (fx- ym (fx* era 400)))
+           (mp (if (fx> m 2) (fx- m 3) (fx+ m 9)))
+           (doy (fx+ (fx/ (fx+ (fx* 153 mp) 2) 5) (fx- d 1)))
+           (doe (fx+ (fx+ (fx* yoe 365) (fx- (fx/ yoe 4) (fx/ yoe 100))) doy)))
+      (fx- (fx+ (fx* era 146097) doe) 719468)))
+
+  ;; Gregorian days in month m of year y (allowing Feb 29 on 1900 only in 1900 epoch for Lotus 1-2-3 bug).
+  (def- days-in-month ((y i64) (m i64) (date1904 bool)) -> i64
+    (cond
+      ((fx= m 2)
+       (if (or (and (not date1904) (fx= y 1900))
+               (and (fx= (fxand y 3) 0) (or (not (fx= (fxmod y 100) 0)) (fx= (fxmod y 400) 0))))
+         29
+         28))
+      ((or (fx= m 4) (fx= m 6) (fx= m 9) (fx= m 11)) 30)
+      (t 31)))
+
+  ;; Decode an Excel serial number into XlsxDate, handling both the 1900 leap-year bug (serial 60) and 1904 epoch.
+  (def xlsx-serial-to-date ((serial f64) (date1904 bool)) -> (r/Result XlsxDate str)
+    (let ((max-ser (if date1904 2957003.99999 2958465.99999)))
+      (if (or (not (xlsx-f64-finite? serial)) (f64< serial 0.0) (f64> serial max-ser))
+        (r/Err "xlsx: Excel date serial out of range")
+        (let* ((d0 (f64->int (xlsx-f64-floor serial)))
+               (frac (f64- serial (f64 d0)))
+               (secs0 (f64->int (xlsx-f64-round-away (f64* frac 86400.0))))
+               (carry (if (fx>= secs0 86400) 1 0))
+               (secs (if (fx>= secs0 86400) (fx- secs0 86400) secs0))
+               (days (fx+ d0 carry))
+               (hr (fx/ secs 3600))
+               (mn (fx/ (fxmod secs 3600) 60))
+               (sc (fxmod secs 60)))
+          (cond
+            (date1904
+             (bind (y m d) (epoch-days-to-ymd (fx- days 24107))
+               (r/Ok (make-xlsxdate y m d hr mn sc))))
+            ((fx= days 0) (r/Ok (make-xlsxdate 1899 12 31 hr mn sc)))
+            ((fx= days 60) (r/Ok (make-xlsxdate 1900 2 29 hr mn sc)))
+            ((fx< days 60)
+             (bind (y m d) (epoch-days-to-ymd (fx- days 25568))
+               (r/Ok (make-xlsxdate y m d hr mn sc))))
+            (t (bind (y m d) (epoch-days-to-ymd (fx- days 25569))
+                 (r/Ok (make-xlsxdate y m d hr mn sc)))))))))
+
+  ;; Encode an XlsxDate into an Excel serial number for the 1900 (with Lotus 1-2-3 leap bug) or 1904 epoch.
+  (def xlsx-date-to-serial ((dt XlsxDate) (date1904 bool)) -> (r/Result f64 str)
+    (let ((y (xlsxdate-year dt)) (m (xlsxdate-month dt)) (d (xlsxdate-day dt))
+          (hr (xlsxdate-hour dt)) (mn (xlsxdate-minute dt)) (sc (xlsxdate-second dt)))
+      (if (or (fx< y 1900) (fx> y 9999) (fx< m 1) (fx> m 12)
+              (fx< d 1) (fx> d (days-in-month y m date1904))
+              (fx< hr 0) (fx> hr 23) (fx< mn 0) (fx> mn 59) (fx< sc 0) (fx> sc 59))
+        (r/Err "xlsx: invalid date components")
+        (let* ((frac (f64/ (f64 (fx+ (fx* hr 3600) (fx+ (fx* mn 60) sc))) 86400.0))
+               (days (cond
+                       (date1904 (fx+ (ymd-to-epoch-days y m d) 24107))
+                       ((and (fx= y 1900) (fx= m 2) (fx= d 29)) 60)
+                       (t (let ((ep (ymd-to-epoch-days y m d)))
+                            (if (fx< ep -25508) (fx+ ep 25568) (fx+ ep 25569)))))))
+          (if (fx< days 0)
+            (r/Err "xlsx: date precedes workbook epoch")
+            (r/Ok (f64+ (f64 days) frac)))))))
+
+  ;; Zero-pad a non-negative integer to width 2 or 4 ASCII digits.
+  (def- pad-int ((v i64) (w i64)) -> str
+    (let ((s (str v)))
+      (cond ((and (fx= w 2) (fx< (len s) 2)) (cat "0" s))
+            ((and (fx= w 4) (fx= (len s) 1)) (cat "000" s))
+            ((and (fx= w 4) (fx= (len s) 2)) (cat "00" s))
+            ((and (fx= w 4) (fx= (len s) 3)) (cat "0" s))
+            (t s))))
+
+  ;; Format an Excel serial number as ISO-8601 ("YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS").
+  (def xlsx-serial-to-iso ((serial f64) (date1904 bool)) -> (r/Result str str)
+    (match (xlsx-serial-to-date serial date1904)
+      ((r/Err e) (r/Err e))
+      ((r/Ok dt)
+       (let ((ymd (cat (pad-int (xlsxdate-year dt) 4) "-" (pad-int (xlsxdate-month dt) 2) "-" (pad-int (xlsxdate-day dt) 2))))
+         (if (and (fx= (xlsxdate-hour dt) 0) (fx= (xlsxdate-minute dt) 0) (fx= (xlsxdate-second dt) 0))
+           (r/Ok ymd)
+           (r/Ok (cat ymd "T" (pad-int (xlsxdate-hour dt) 2) ":" (pad-int (xlsxdate-minute dt) 2) ":" (pad-int (xlsxdate-second dt) 2))))))))
+
+  ;; Parse an ISO-8601 date/datetime cell string ("YYYY-MM-DD" or "YYYY-MM-DDTHH:MM:SS") into an Excel serial.
+  (def xlsx-parse-iso-date ((s str) (date1904 bool)) -> (r/Option f64)
+    (let ((n (len s)))
+      (if (or (fx< n 10) (not (fx= (byte s 4) 45)) (not (fx= (byte s 7) 45)))
+        (r/None)
+        (bind (y oky) (xlsx-parse-i64-slice s 0 4)
+          (bind (m okm) (xlsx-parse-i64-slice s 5 7)
+            (bind (d okd) (xlsx-parse-i64-slice s 8 10)
+              (cond
+                ((not (and oky okm okd)) (r/None))
+                ((and (fx>= n 19) (or (fx= (byte s 10) 84) (fx= (byte s 10) 32))
+                      (fx= (byte s 13) 58) (fx= (byte s 16) 58))
+                 (bind (hr okh) (xlsx-parse-i64-slice s 11 13)
+                   (bind (mn okmn) (xlsx-parse-i64-slice s 14 16)
+                     (bind (sc oks) (xlsx-parse-i64-slice s 17 19)
+                       (if (not (and okh okmn oks)) (r/None)
+                         (r/result-to-option (xlsx-date-to-serial (make-xlsxdate y m d hr mn sc) date1904)))))))
+                (t
+                 (r/result-to-option (xlsx-date-to-serial (make-xlsxdate y m d 0 0 0) date1904))))))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Cell sorting, deduplication, and O(log N) lookup
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff every adjacent pair in cells has strictly increasing (row, col) key.
+  (def- cells-strictly-sorted? ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((c (at cells i)) (k (xlsx-cell-key (xlsxcell-row c) (xlsxcell-col c))))
+        (if (fx> k prev) (cells-strictly-sorted? cells (fx+ i 1) n k) nil))))
+
+  ;; Convert a flat cell vector slice [i .. n) into a list for O(N log N) merge sort.
+  (def- vec-to-list-rev ((cells (vec XlsxCell)) (i i64) (n i64) (acc (list XlsxCell))) -> (list XlsxCell)
+    (if (fx>= i n) (reverse acc) (vec-to-list-rev cells (fx+ i 1) n (cons (at cells i) acc))))
+
+  ;; Stable merge of two key-sorted cell lists (left precedes right on tie so later writes stay later).
+  (def- merge-cells ((a (list XlsxCell)) (b (list XlsxCell)) (acc (list XlsxCell))) -> (list XlsxCell)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      (t (let* ((ca (car a)) (cb (car b))
+                (ka (xlsx-cell-key (xlsxcell-row ca) (xlsxcell-col ca)))
+                (kb (xlsx-cell-key (xlsxcell-row cb) (xlsxcell-col cb))))
+           (if (fx<= ka kb)
+             (merge-cells (cdr a) b (cons ca acc))
+             (merge-cells a (cdr b) (cons cb acc)))))))
+
+  ;; Take first k elements of xs in original order.
+  (def- take-cells ((xs (list XlsxCell)) (k i64) (acc (list XlsxCell))) -> (list XlsxCell)
+    (if (or (fx<= k 0) (null xs)) (reverse acc) (take-cells (cdr xs) (fx- k 1) (cons (car xs) acc))))
+
+  ;; Drop first k elements of xs.
+  (def- drop-cells ((xs (list XlsxCell)) (k i64)) -> (list XlsxCell)
+    (if (or (fx<= k 0) (null xs)) xs (drop-cells (cdr xs) (fx- k 1))))
+
+  ;; Stable O(N log N) merge sort of n cells by packed (row, col) key.
+  (def- sort-cells-list ((xs (list XlsxCell)) (n i64)) -> (list XlsxCell)
+    (if (fx<= n 1) xs
+      (let ((h (fxshr n 1)))
+        (merge-cells (sort-cells-list (take-cells xs h nil) h)
+                     (sort-cells-list (drop-cells xs h) (fx- n h)) nil))))
+
+  ;; Deduplicate a key-sorted cell list keeping the last cell for each duplicate coordinate.
+  (def- dedup-cells-last ((xs (list XlsxCell)) (acc (list XlsxCell))) -> (list XlsxCell)
+    (cond
+      ((null xs) (reverse acc))
+      ((null (cdr xs)) (reverse (cons (car xs) acc)))
+      (t (let* ((c1 (car xs)) (c2 (car (cdr xs)))
+                (k1 (xlsx-cell-key (xlsxcell-row c1) (xlsxcell-col c1)))
+                (k2 (xlsx-cell-key (xlsxcell-row c2) (xlsxcell-col c2))))
+           (if (fx= k1 k2)
+             (dedup-cells-last (cdr xs) acc)
+             (dedup-cells-last (cdr xs) (cons c1 acc)))))))
+
+  ;; Return cells sorted strictly by (row, col) with last-write-wins dedup; O(N) zero-copy when already sorted.
+  (def xlsx-sort-dedup-cells ((cells (vec XlsxCell))) -> (vec XlsxCell)
+    (let ((n (len cells)))
+      (if (or (fx<= n 1) (cells-strictly-sorted? cells 0 n -1))
+        cells
+        (apply vec (dedup-cells-last (sort-cells-list (vec-to-list-rev cells 0 n nil) n) nil)))))
+
+  ;; True iff every adjacent pair in cells has strictly increasing column-major (col, row) key.
+  (def- cells-col-sorted? ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((c (at cells i)) (k (xlsx-col-key (xlsxcell-row c) (xlsxcell-col c))))
+        (if (fx> k prev) (cells-col-sorted? cells (fx+ i 1) n k) nil))))
+
+  ;; Merge two column-major sorted cell lists.
+  (def- merge-cells-col ((a (list XlsxCell)) (b (list XlsxCell)) (acc (list XlsxCell))) -> (list XlsxCell)
+    (cond
+      ((null a) (append (reverse acc) b))
+      ((null b) (append (reverse acc) a))
+      (t (let* ((ca (car a)) (cb (car b))
+                (ka (xlsx-col-key (xlsxcell-row ca) (xlsxcell-col ca)))
+                (kb (xlsx-col-key (xlsxcell-row cb) (xlsxcell-col cb))))
+           (if (fx<= ka kb)
+             (merge-cells-col (cdr a) b (cons ca acc))
+             (merge-cells-col a (cdr b) (cons cb acc)))))))
+
+  ;; O(N log N) merge sort of n cells by packed column-major (col, row) key.
+  (def- sort-cells-col-list ((xs (list XlsxCell)) (n i64)) -> (list XlsxCell)
+    (if (fx<= n 1) xs
+      (let ((h (fxshr n 1)))
+        (merge-cells-col (sort-cells-col-list (take-cells xs h nil) h)
+                         (sort-cells-col-list (drop-cells xs h) (fx- n h)) nil))))
+
+  ;; Count bounded columns in row order; bucket zero reports input that needs the general stable sort.
+  (def- count-columns ((cells (vec XlsxCell)) (i i64) (n i64) (prev i64) (counts !i32-vec)) -> !i32-vec
+    (if (fx>= i n) counts
+      (let* ((cell (at cells i)) (row (xlsxcell-row cell)) (col (xlsxcell-col cell)))
+        (if (or (fx< row 1) (fx< row prev) (fx> row 1048576) (fx< col 1) (fx> col 16384))
+          (i32-vec-set counts 0 -1)
+          (count-columns cells (fx+ i 1) n row (i32-vec-set counts col (fx+ (i32-vec-ref counts col) 1)))))))
+
+  ;; Replace each bucket count by its starting offset in the column-major output.
+  (def- column-offsets ((counts !i32-vec) (col i64) (off i64)) -> !i32-vec
+    (if (fx> col 16384) counts
+      (let ((next (fx+ off (i32-vec-ref counts col))))
+        (column-offsets (i32-vec-set counts col off) (fx+ col 1) next))))
+
+  ;; Record source indices in stable column order. Packed writes avoid pointer barriers on a large output buffer.
+  (def- scatter-columns ((cells (vec XlsxCell)) (i i64) (n i64) (offsets !i32-vec) (order !i32-vec)) -> i32-vec
+    (if (fx>= i n) order
+      (let* ((col (xlsxcell-col (at cells i))) (j (i32-vec-ref offsets col)))
+        (scatter-columns cells (fx+ i 1) n (i32-vec-set offsets col (fx+ j 1)) (i32-vec-set order j i)))))
+
+  ;; Collect entries in the packed permutation's order for one bulk, immutable vector construction.
+  (def- gather-columns ((cells (vec XlsxCell)) (order i32-vec) (i i64) (xs (list XlsxCell))) -> (list XlsxCell)
+    (if (fx< i 0) xs
+      (gather-columns cells order (fx- i 1) (cons (at cells (i32-vec-ref order i)) xs))))
+
+  ;; Return cells sorted by column-major (col, row) key. Transpose large row-ordered sheets in linear time.
+  (def xlsx-sort-cells-by-col ((cells (vec XlsxCell))) -> (vec XlsxCell)
+    (let ((n (len cells)))
+      (cond
+        ((or (fx<= n 1) (cells-col-sorted? cells 0 n -1)) cells)
+        ((fx< n 4096) (apply vec (sort-cells-col-list (vec-to-list-rev cells 0 n nil) n)))
+        (t (let (((counts !i32-vec) (count-columns cells 0 n 0 (i32-vec-make 16385 0))))
+             (if (fx< (i32-vec-ref counts 0) 0)
+               (apply vec (sort-cells-col-list (vec-to-list-rev cells 0 n nil) n))
+               (let ((order (scatter-columns cells 0 n (column-offsets counts 1 0) (i32-vec-make n 0))))
+                 (apply vec (gather-columns cells order (fx- n 1) nil)))))))))
+
+  ;; Binary search column-major cells for the first index with (col, row) key >= target.
+  (def- col-lb-loop ((cells (vec XlsxCell)) (target i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (c (at cells mid))
+             (k (xlsx-col-key (xlsxcell-row c) (xlsxcell-col c))))
+        (if (fx< k target)
+          (col-lb-loop cells target (fx+ mid 1) hi)
+          (col-lb-loop cells target lo mid)))))
+
+  ;; Return the first index in column-major col-cells with (col, row) >= (col, row), or (len col-cells).
+  (def xlsx-col-lower-bound ((col-cells (vec XlsxCell)) (col i64) (row i64)) -> i64
+    (col-lb-loop col-cells (xlsx-col-key row col) 0 (len col-cells)))
+
+  ;; Binary search for the first cell index whose packed key is >= target-key.
+  (def- lower-bound-loop ((cells (vec XlsxCell)) (target i64) (lo i64) (hi i64)) -> i64
+    (if (fx>= lo hi) lo
+      (let* ((mid (fx+ lo (fxshr (fx- hi lo) 1)))
+             (c (at cells mid))
+             (k (xlsx-cell-key (xlsxcell-row c) (xlsxcell-col c))))
+        (if (fx< k target)
+          (lower-bound-loop cells target (fx+ mid 1) hi)
+          (lower-bound-loop cells target lo mid)))))
+
+  ;; Return the first index in sheet's cells with key >= (row, col), or (len cells) if none.
+  (def xlsx-sheet-lower-bound ((sheet XlsxSheet) (row i64) (col i64)) -> i64
+    (let ((cells (xlsxsheet-cells sheet)))
+      (lower-bound-loop cells (xlsx-cell-key row col) 0 (len cells))))
+
+  ;; Look up a cell at 1-based (row, col) in O(log N) time, returning None when absent.
+  (def xlsx-sheet-find-cell ((sheet XlsxSheet) (row i64) (col i64)) -> (r/Option XlsxCell)
+    (let* ((cells (xlsxsheet-cells sheet))
+           (n (len cells))
+           (target (xlsx-cell-key row col))
+           (idx (lower-bound-loop cells target 0 n)))
+      (if (fx>= idx n) (r/None)
+        (let ((c (at cells idx)))
+          (if (and (fx= (xlsxcell-row c) row) (fx= (xlsxcell-col c) col))
+            (r/Some c)
+            (r/None))))))
+
+  ;; Return the cell at 1-based (row, col), or a synthetic empty XlsxCell when absent.
+  (def xlsx-sheet-cell-rc ((sheet XlsxSheet) (row i64) (col i64)) -> XlsxCell
+    (match (xlsx-sheet-find-cell sheet row col)
+      ((r/Some c) c)
+      ((r/None) (make-xlsxcell row col (XEmpty) nil 0))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; ASCII case folding and cell value equality
+  ;; ---------------------------------------------------------------------------
+
+  ;; Transform ASCII letters in s[i .. n) to lowercase or uppercase in a single strbuf.
+  (def- ascii-case-loop ((s str) (i i64) (n i64) (to-upper bool) (out !strbuf)) -> str
+    (if (fx>= i n) (strbuf-to-str out)
+      (let* ((b (byte s i))
+             (c (cond ((and to-upper (fx>= b 97) (fx<= b 122)) (fx- b 32))
+                      ((and (not to-upper) (fx>= b 65) (fx<= b 90)) (fx+ b 32))
+                      (t b))))
+        (ascii-case-loop s (fx+ i 1) n to-upper (strbuf-push-byte! out c)))))
+
+  ;; Convert ASCII uppercase letters in s to lowercase.
+  (def xlsx-ascii-lower ((s str)) -> str
+    (ascii-case-loop s 0 (len s) nil (strbuf-new (len s))))
+
+  ;; Convert ASCII lowercase letters in s to uppercase.
+  (def xlsx-ascii-upper ((s str)) -> str
+    (ascii-case-loop s 0 (len s) t (strbuf-new (len s))))
+
+  ;; ASCII case-insensitive equality check without allocating temporary strings.
+  (def- ci-eq-loop ((a str) (b str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let* ((ba (byte a i)) (bb (byte b i))
+             (la (if (and (fx>= ba 65) (fx<= ba 90)) (fx+ ba 32) ba))
+             (lb (if (and (fx>= bb 65) (fx<= bb 90)) (fx+ bb 32) bb)))
+        (if (fx= la lb) (ci-eq-loop a b (fx+ i 1) n) nil))))
+
+  ;; True iff strings a and b are equal modulo ASCII case.
+  (def xlsx-ci-equal? ((a str) (b str)) -> bool
+    (and (fx= (len a) (len b)) (ci-eq-loop a b 0 (len a))))
+
+  ;; Structural equality over XlsxCellVal (handling exact float comparison cleanly).
+  (def xlsx-cell-val-equal? ((a XlsxCellVal) (b XlsxCellVal)) -> bool
+    (match a
+      ((XEmpty) (xempty-p b))
+      ((XNum x) (match b ((XNum y) (f64= x y)) (_ nil)))
+      ((XStr x) (match b ((XStr y) (equal x y)) (_ nil)))
+      ((XBool x) (match b ((XBool y) (equal x y)) (_ nil)))
+      ((XDate x) (match b ((XDate y) (f64= x y)) (_ nil)))
+      ((XErr x) (match b ((XErr y) (equal x y)) (_ nil))))))

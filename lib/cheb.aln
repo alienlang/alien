@@ -1,0 +1,414 @@
+;;; Pure Chebyshev series on finite intervals. Coefficients are in ascending
+;;; degree, with no implicit halving of the constant or highest term.
+(module cheb
+  (import result :as res)
+  (import fft :as fft)
+  (import fft_plan :as fp)
+  (import ml.math_pure :as mp)
+  (export ChebFun chebfun-coeffs chebfun-a chebfun-b cheb-new
+    ChebLimits make-cheblimits cheblimits-max-degree cheblimits-max-bvp-degree
+    cheb-default-limits cheb-limits-valid-p cheb-interval-valid-p cheb-valid-p
+    cheb-half-width cheb-to-x cheb-from-values cheb-from-fn cheb-eval cheb-eval-vec
+    cheb-diff cheb-cumsum cheb-quad cheb-add cheb-sub cheb-scale cheb-mul cheb-norm-l2)
+
+  ;; A Chebyshev expansion fitted on the closed interval [a,b].
+  (struct ChebFun (coeffs f64-vec) (a f64) (b f64))
+
+  ;; Caller budgets, checked at operation entry even for directly constructed records.
+  (struct ChebLimits (max-degree int) (max-bvp-degree int))
+
+  ;; Body-only inline scalar helpers to avoid cross-module f64 boxing in hot loops.
+  (defmacro fabs-m (x) `(let ((ca-x ,x)) (if (f64< ca-x 0.0) (f64- 0.0 ca-x) ca-x)))
+  ;; Inline branchless maximum of two f64 values without cross-module boxing.
+  (defmacro fmax-m (x y) `(let ((cm-x ,x) (cm-y ,y)) (if (f64> cm-x cm-y) cm-x cm-y)))
+  ;; Inline IEEE-754 finiteness test without cross-module boxing.
+  (defmacro fin-m (x) `(let ((cf-x ,x)) (f64= (f64- cf-x cf-x) 0.0)))
+  ;; Inline ordered f64 <= comparison without cross-module boxing.
+  (defmacro fle-m (a b) `(let ((cl-a ,a) (cl-b ,b)) (or (f64< cl-a cl-b) (f64= cl-a cl-b))))
+  ;; Inline ordered f64 >= comparison without cross-module boxing.
+  (defmacro fge-m (a b) `(let ((cg-a ,a) (cg-b ,b)) (or (f64> cg-a cg-b) (f64= cg-a cg-b))))
+  ;; Inline [lo, hi] clamp mapping NaN to lo without cross-module boxing.
+  (defmacro clamp-m (x lo hi)
+    `(let ((cc-x ,x) (cc-lo ,lo) (cc-hi ,hi))
+       (cond ((not (f64> cc-x cc-lo)) cc-lo) ((f64> cc-x cc-hi) cc-hi) (t cc-x))))
+
+  ;; Default budgets for FFT-backed approximation and dense collocation.
+  (def cheb-default-limits () -> ChebLimits (make-cheblimits 4096 256))
+
+  ;; Bounds all transform, dense matrix and workspace sizes before multiplication or allocation.
+  (def cheb-limits-valid-p ((limits ChebLimits)) -> bool
+    (let ((n (cheblimits-max-degree limits)) (m (cheblimits-max-bvp-degree limits)))
+      (and (fixnump n) (fixnump m) (fx>= n 0) (fx<= n 65536) (fx>= m 0) (fx<= m 512))))
+
+  ;; Unboxes a validated integer budget only after a local fixnum guard.
+  (def- degree-budget ((limits ChebLimits)) -> i64
+    (let ((n (cheblimits-max-degree limits))) (if (fixnump n) (fx+ n 0) 0)))
+
+  ;; Private unboxed half-width avoiding overflow on opposite-sign endpoints.
+  (def- half-width-raw ((a f64) (b f64)) -> f64
+    (let ((d (f64- b a)))
+      (if (fin-m d) (f64* 0.5 d) (f64- (f64* 0.5 b) (f64* 0.5 a)))))
+
+  ;; Calculates the radius without overflowing on opposite-sign endpoints.
+  (def cheb-half-width ((a f64) (b f64)) -> f64 (half-width-raw a b))
+
+  ;; Requires a finite nonempty interval with a representable positive radius.
+  (def cheb-interval-valid-p ((a f64) (b f64)) -> bool
+    (and (fin-m a) (fin-m b) (f64< a b) (f64> (half-width-raw a b) 0.0)))
+
+  ;; Private unboxed canonical-to-physical map with hoisted half-width h and midpoint ah=a+h.
+  (def- to-x-fast ((a f64) (b f64) (h f64) (ah f64) (y f64)) -> f64
+    (cond ((f64= y -1.0) a) ((f64= y 1.0) b)
+      (t (let ((x (f64+ ah (f64* y h))))
+           (if (and (fge-m y -1.0) (fle-m y 1.0)) (clamp-m x a b) x)))))
+
+  ;; Maps the canonical interval to [a,b], with exact endpoints and no cancellation at its center.
+  (def cheb-to-x ((a f64) (b f64) (y f64)) -> f64
+    (let ((h (half-width-raw a b))) (to-x-fast a b h (f64+ a h) y)))
+
+  ;; Inverts the centered affine map with hoisted h and ah=a+h.
+  (def- to-y-fast ((a f64) (b f64) (h f64) (ah f64) (x f64)) -> f64
+    (cond ((f64= x a) -1.0) ((f64= x b) 1.0) (t (f64/ (f64- x ah) h))))
+
+  ;; Fast local finiteness scan over an f64-vec with counted-loop BCE.
+  (def- vec-finite? ((v f64-vec) (i i64) (n i64)) -> bool
+    (or (fx>= i n) (and (fin-m (f64-vec-ref v i)) (vec-finite? v (fx+ i 1) n))))
+
+  ;; Fast finiteness test: finite SIMD sum certifies all lanes without a scalar loop.
+  (def- lanes-finite? ((v f64-vec) (n i64)) -> bool
+    (if (fx<= n 8) (vec-finite? v 0 n) (or (fin-m (f64-vec-sum v)) (vec-finite? v 0 n))))
+
+  ;; Checks the finite, nonempty series invariant and its storage bounds.
+  (def cheb-valid-p ((f ChebFun)) -> bool
+    (let* ((c (chebfun-coeffs f)) (n (len c)))
+      (and (cheb-interval-valid-p (chebfun-a f) (chebfun-b f))
+        (fx> n 0) (fx<= n 65537) (lanes-finite? c n))))
+
+  ;; Constructs a bounded Chebyshev series, rejecting non-finite coefficients and bad intervals.
+  (def cheb-new ((c f64-vec) (a f64) (b f64)) -> (res/Result ChebFun str)
+    (let ((f (make-chebfun c a b)))
+      (if (cheb-valid-p f) (res/Ok f) (res/Err "cheb: invalid series or interval"))))
+
+  ;; Unboxed 2x-unrolled ascending Clenshaw recurrence over reversed coefficients with counted-loop BCE.
+  (def- clenshaw-rev ((cr f64-vec) (i i64) (end i64) (n1 i64) (x f64) (x2 f64) (p f64) (q f64)) -> f64
+    (if (fx>= i end)
+      (if (fx< i n1)
+        (let ((p1 (f64+ (f64-vec-ref cr i) (f64- (f64* x2 p) q))))
+          (f64+ (f64-vec-ref cr n1) (f64- (f64* x p1) p)))
+        (f64+ (f64-vec-ref cr n1) (f64- (f64* x p) q)))
+      (let* ((q1 (f64+ (f64-vec-ref cr i) (f64- (f64* x2 p) q)))
+             (p1 (f64+ (f64-vec-ref cr (fx+ i 1)) (f64- (f64* x2 q1) p))))
+        (clenshaw-rev cr (fx+ i 2) end n1 x x2 p1 q1))))
+
+  ;; Simultaneous 2-point 2x-unrolled ascending Clenshaw recurrence over reversed coefficients (6 GPRs + 8 XMMs).
+  (def- clenshaw2-rev ((cr f64-vec) (out !f64-vec) (idx i64) (i i64) (end i64) (n1 i64)
+                       (xa f64) (xb f64) (x2a f64) (x2b f64) (pa f64) (qa f64) (pb f64) (qb f64)) -> !f64-vec
+    (if (fx>= i end)
+      (let ((c0 (f64-vec-ref cr n1)))
+        (if (fx< i n1)
+          (let* ((c1 (f64-vec-ref cr i))
+                 (pa1 (f64+ c1 (f64- (f64* x2a pa) qa)))
+                 (pb1 (f64+ c1 (f64- (f64* x2b pb) qb)))
+                 ((o1 !f64-vec) (f64-vec-set out idx (f64+ c0 (f64- (f64* xa pa1) pa)))))
+            (f64-vec-set o1 (fx+ idx 1) (f64+ c0 (f64- (f64* xb pb1) pb))))
+          (let (((o1 !f64-vec) (f64-vec-set out idx (f64+ c0 (f64- (f64* xa pa) qa)))))
+            (f64-vec-set o1 (fx+ idx 1) (f64+ c0 (f64- (f64* xb pb) qb))))))
+      (let* ((c1 (f64-vec-ref cr i))
+             (c2 (f64-vec-ref cr (fx+ i 1)))
+             (qa1 (f64+ c1 (f64- (f64* x2a pa) qa)))
+             (qb1 (f64+ c1 (f64- (f64* x2b pb) qb)))
+             (pa1 (f64+ c2 (f64- (f64* x2a qa1) pa)))
+             (pb1 (f64+ c2 (f64- (f64* x2b qb1) pb))))
+        (clenshaw2-rev cr out idx (fx+ i 2) end n1 xa xb x2a x2b pa1 qa1 pb1 qb1))))
+
+  ;; Reverses c[0..n1] into out[0..n1] with counted-loop BCE so ascending Clenshaw runs bounds-check free.
+  (def- rev-coeffs ((c f64-vec) (out !f64-vec) (i i64) (n1 i64)) -> f64-vec
+    (if (fx> i n1) out (rev-coeffs c (f64-vec-set out i (f64-vec-ref c (fx- n1 i))) (fx+ i 1) n1)))
+
+  ;; Unboxed ascending-index Clenshaw recurrence avoiding reversal for single-point evaluation.
+  (def- clenshaw ((c f64-vec) (x f64) (x2 f64) (j i64) (n1 i64) (p f64) (q f64)) -> f64
+    (if (fx>= j n1) (f64+ (f64-vec-ref c 0) (f64- (f64* x p) q))
+      (clenshaw c x x2 (fx+ j 1) n1 (f64+ (f64-vec-ref c (fx- n1 j)) (f64- (f64* x2 p) q)) p)))
+
+  ;; Evaluates a validated series at one physical coordinate using hoisted interval parameters.
+  (def- eval-at-fast ((c f64-vec) (n1 i64) (a f64) (b f64) (h f64) (ah f64) (x f64)) -> f64
+    (if (fx= n1 0) (f64-vec-ref c 0)
+      (let ((y (to-y-fast a b h ah x)))
+        (clenshaw c y (f64+ y y) 0 n1 0.0 0.0))))
+
+  ;; Evaluates via Clenshaw, including extrapolation when the answer is finite.
+  (def cheb-eval ((f ChebFun) (x f64)) -> (res/Result f64 str)
+    (if (not (and (fin-m x) (cheb-valid-p f))) (res/Err "cheb: invalid evaluation input")
+      (let* ((c (chebfun-coeffs f)) (a (chebfun-a f)) (b (chebfun-b f)) (h (half-width-raw a b))
+             (y (eval-at-fast c (fx- (len c) 1) a b h (f64+ a h) x)))
+        (if (fin-m y) (res/Ok y) (res/Err "cheb: evaluation overflow")))))
+
+  ;; Fills an affine-owned output two coordinates at a time using reversed coefficients for parallel pipelined Clenshaw.
+  (def- eval-many-rev ((cr f64-vec) (x f64-vec) (out !f64-vec) (i i64) (nx i64) (n1 i64)
+                       (a f64) (b f64) (h f64) (ah f64)) -> f64-vec
+    (let ((end (fxand n1 -2)))
+      (cond
+        ((fx<= (fx+ i 2) nx)
+         (let* ((ya (to-y-fast a b h ah (f64-vec-ref x i)))
+                (yb (to-y-fast a b h ah (f64-vec-ref x (fx+ i 1))))
+                ((o1 !f64-vec) (clenshaw2-rev cr out i 0 end n1 ya yb (f64+ ya ya) (f64+ yb yb) 0.0 0.0 0.0 0.0)))
+           (eval-many-rev cr x o1 (fx+ i 2) nx n1 a b h ah)))
+        ((fx< i nx)
+         (let ((ya (to-y-fast a b h ah (f64-vec-ref x i))))
+           (f64-vec-set out i (clenshaw-rev cr 0 end n1 ya (f64+ ya ya) 0.0 0.0))))
+        (t out))))
+
+  ;; Fills an affine-owned output for constant or small-batch vector evaluations.
+  (def- eval-many ((c f64-vec) (x f64-vec) (out !f64-vec) (i i64) (nx i64) (n1 i64)
+                   (a f64) (b f64) (h f64) (ah f64)) -> f64-vec
+    (if (fx>= i nx) out
+      (eval-many c x (f64-vec-set out i (eval-at-fast c n1 a b h ah (f64-vec-ref x i))) (fx+ i 1) nx n1 a b h ah)))
+
+  ;; Vector evaluation avoids repeated validation and returns no partial answers on overflow.
+  (def cheb-eval-vec ((f ChebFun) (x f64-vec)) -> (res/Result f64-vec str)
+    (let ((nx (len x)))
+      (if (not (and (cheb-valid-p f) (lanes-finite? x nx))) (res/Err "cheb: invalid evaluation input")
+        (let* ((c (chebfun-coeffs f)) (a (chebfun-a f)) (b (chebfun-b f)) (h (half-width-raw a b))
+               (ah (f64+ a h)) (n1 (fx- (len c) 1))
+               (out (if (and (fx>= nx 4) (fx>= n1 4))
+                      (eval-many-rev (rev-coeffs c (f64-vec-make (fx+ n1 1) 0.0) 0 n1) x (f64-vec-make nx 0.0) 0 nx n1 a b h ah)
+                      (eval-many c x (f64-vec-make nx 0.0) 0 nx n1 a b h ah))))
+          (if (lanes-finite? out nx) (res/Ok out) (res/Err "cheb: evaluation overflow"))))))
+
+  ;; Packs the even extension for DCT-I; inverse packing halves interior coefficients.
+  (def- even-pack ((v f64-vec) (buf !f64-vec) (n i64) (i i64) (s f64) (inverse bool)) -> f64-vec
+    (if (fx>= i (fx+ n 1)) buf
+      (let* ((end (or (fx= i 0) (fx= i n)))
+             (y (f64/ (f64-vec-ref v i) s))
+             (x (if (and inverse (not end)) (f64* 0.5 y) y))
+             ((next !f64-vec) (f64-vec-set buf i x)))
+        (if end (even-pack v next n (fx+ i 1) s inverse)
+          (even-pack v (f64-vec-set next (fx- (fx+ n n) i) x) n (fx+ i 1) s inverse)))))
+
+  ;; Reads real Fourier bins with the DCT-I endpoint convention restored.
+  (def- dct-out ((re f64-vec) (out !f64-vec) (n i64) (i i64) (nf f64) (s f64)) -> f64-vec
+    (if (fx>= i (fx+ n 1)) out
+      (let ((w (if (or (fx= i 0) (fx= i n)) 0.5 1.0)))
+        (dct-out re (f64-vec-set out i (f64* (f64/ (f64* w (f64-vec-ref re i)) nf) s)) n (fx+ i 1) nf s))))
+
+  ;; Maximum absolute entry, used for relative error tests and transform prescaling.
+  (def- max-abs ((v f64-vec) (i i64) (n i64) (m f64)) -> f64
+    (if (fx>= i n) m (max-abs v (fx+ i 1) n (fmax-m m (fabs-m (f64-vec-ref v i))))))
+
+  ;; The real FFT of an even extension computes DCT-I in O(N log N).
+  (def- dct ((v f64-vec) (s f64)) -> (res/Result f64-vec str)
+    (let ((n (fx- (len v) 1)))
+      (if (fx= n 0) (res/Ok v)
+        (match (fft/rfft (even-pack v (f64-vec-make (fx+ n n) 0.0) n 0 s nil))
+          ((res/Err msg) (res/Err msg))
+          ((res/Ok bins) (res/Ok (dct-out (fft/complexvec-re bins) (f64-vec-make (len v) 0.0) n 0 (f64 n) s)))))))
+
+  ;; Converts Lobatto samples ordered from b to a to a full Chebyshev interpolant.
+  (def cheb-from-values ((v f64-vec) (a f64) (b f64) (limits ChebLimits)) -> (res/Result ChebFun str)
+    (let ((nv (len v)))
+      (if (not (and (cheb-limits-valid-p limits) (cheb-interval-valid-p a b) (fx> nv 0)
+                 (fx<= (fx- nv 1) (degree-budget limits)) (lanes-finite? v nv)))
+        (res/Err "cheb: invalid or oversized Lobatto samples")
+        (let ((s (max-abs v 0 nv 0.0)))
+          (match (dct v (if (f64= s 0.0) 1.0 s))
+            ((res/Err msg) (res/Err msg))
+            ((res/Ok c) (cheb-new c a b)))))))
+
+  ;; Doubled grids fill symmetric Lobatto pairs (i, n-i) together, skipping trig on reused even samples.
+  (def- sample ((f (fn (f64) f64)) (a f64) (b f64) (h f64) (ah f64) (n i64) (nf f64)
+                (prev f64-vec) (has-prev bool) (out !f64-vec) (i i64)) -> (? f64-vec)
+    (let ((j (fx- n i)))
+      (if (fx> i j)
+        out
+        (let* ((re-i (and has-prev (fx= (fxand i 1) 0)))
+               (re-j (and has-prev (fx= (fxand j 1) 0)))
+               (ci
+                 (cond
+                   ((and re-i (or (fx= i j) re-j)) 0.0)
+                   ((fx= i j) 0.0)
+                   ((fx= i 0) 1.0)
+                   (t (mp/cos (f64* 3.141592653589793 (f64/ (f64 i) nf))))))
+               (yi (if re-i (f64-vec-ref prev (fxshr i 1)) (f (to-x-fast a b h ah ci)))))
+          (if (not (fin-m yi)) nil
+            (let (((o1 !f64-vec) (f64-vec-set out i yi)))
+              (if (fx= i j)
+                (sample f a b h ah n nf prev has-prev o1 (fx+ i 1))
+                (let ((yj (if re-j (f64-vec-ref prev (fxshr j 1)) (f (to-x-fast a b h ah (f64- 0.0 ci))))))
+                  (if (fin-m yj)
+                    (sample f a b h ah n nf prev has-prev (f64-vec-set o1 j yj) (fx+ i 1))
+                    nil)))))))))
+
+  ;; Finds the last significant coefficient, dividing rather than underflowing the cutoff.
+  (def- chop ((c f64-vec) (n i64) (s f64) (tol f64)) -> i64
+    (if (or (fx= n 0) (f64> (f64/ (fabs-m (f64-vec-ref c n)) s) tol)) n (chop c (fx- n 1) s tol)))
+
+  ;; Independent probes catch common grid aliasing, including unresolved oscillations with tiny coefficients.
+  (def- probe ((f (fn (f64) f64)) (a f64) (b f64) (h f64) (ah f64) (c f64-vec) (n i64)
+               (s f64) (tol f64) (i i64)) -> sym
+    (if (fx>= i 7) 'ok
+      (let* ((u (f64* 0.6180339887498949 (f64 i)))
+             (y (f64- (f64* 2.0 (f64- u (f64 (f64->int u)))) 1.0))
+             (x (to-x-fast a b h ah y))
+             (actual (f x))
+             (yx (to-y-fast a b h ah x))
+             (expected (clenshaw c yx (f64+ yx yx) 0 n 0.0 0.0)))
+        (cond ((not (fin-m actual)) 'nonfinite)
+          ((not (fle-m (f64/ (fabs-m (f64- actual expected)) s) tol)) 'unresolved)
+          (t (probe f a b h ah c n s tol (fx+ i 1)))))))
+
+  ;; Copy prefix [0..n) of an f64-vec into a fresh buffer.
+  (def- copy-prefix ((src f64-vec) (dst !f64-vec) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) dst (copy-prefix src (f64-vec-set dst i (f64-vec-ref src i)) (fx+ i 1) n)))
+
+  ;; One adaptive step, requiring both a quiet tail and independent probe agreement.
+  (def- adaptive ((f (fn (f64) f64)) (a f64) (b f64) (h f64) (ah f64) (tol f64)
+                  (n i64) (max-n i64) (prev f64-vec)) -> (res/Result ChebFun str)
+    (if (fx> n max-n) (res/Err "cheb: could not resolve function within degree budget")
+      (let ((v (sample f a b h ah n (f64 n) prev (fx> (len prev) 0) (f64-vec-make (fx+ n 1) 0.0) 0)))
+        (if (null v) (res/Err "cheb: non-finite callback value")
+          (let* ((m (max-abs v 0 (fx+ n 1) 0.0)) (s (if (f64= m 0.0) 1.0 m)))
+            (match (dct v s)
+              ((res/Err msg) (res/Err msg))
+              ((res/Ok c)
+               (let* ((fft-floor (f64* 2.220446049250313e-16 (f64+ 2.0 (f64* 0.25 (mp/log2 (f64 (if (fx< n 1) 1 n)))))))
+                      (last (chop c n s (fmax-m fft-floor (f64* 0.5 tol))))
+                      (end (fx+ last (if (fx> last 64) (fxshr last 3) 8)))
+                      (fine-floor (if (f64< tol 8.881784197001252e-16) (f64* 0.25 fft-floor) 5.551115123125783e-17))
+                      (k (chop c (if (fx< end n) end n) s (fmax-m fine-floor (f64* 0.015625 tol))))
+                      (eval-floor (f64* 2.220446049250313e-16 (f64+ 8.0 (f64* 0.5 (f64 k)))))
+                      (status (if (fx<= last (fx- n (fxshr n 2)))
+                                (probe f a b h ah c k s (fmax-m eval-floor (f64* 4.0 tol)) 1) 'unresolved)))
+                 (cond ((eq status 'ok) (cheb-new (copy-prefix c (f64-vec-make (fx+ k 1) 0.0) 0 (fx+ k 1)) a b))
+                   ((eq status 'nonfinite) (res/Err "cheb: non-finite callback value"))
+                   (t (let ((next (fx+ n n)))
+                        (cond ((fx= n max-n) (res/Err "cheb: could not resolve function within degree budget"))
+                          ((fx<= next max-n) (adaptive f a b h ah tol next max-n v))
+                          (t (adaptive f a b h ah tol max-n max-n (f64-vec-make 0 0.0)))))))))))))))
+
+  ;; Doubles the Lobatto order starting at 16 (or at the whole budget below 16) and chops the machine-zero tail.
+  (def cheb-from-fn ((f (fn (f64) f64)) (a f64) (b f64) (tol f64) (limits ChebLimits)) -> (res/Result ChebFun str)
+    (if (not (and (cheb-limits-valid-p limits) (cheb-interval-valid-p a b)
+               (fge-m tol 2.220446049250313e-16) (f64< tol 1.0)))
+      (res/Err "cheb: invalid interval, tolerance or limits")
+      (let ((h (half-width-raw a b))
+            (max-n (degree-budget limits)))
+        (adaptive f a b h (f64+ a h) tol (if (fx< max-n 16) max-n 16) max-n (f64-vec-make 0 0.0)))))
+
+  ;; Backward derivative recurrence with two unscaled accumulators.
+  (def- derivative ((c f64-vec) (d !f64-vec) (k i64) (next f64) (later f64) (h f64)) -> f64-vec
+    (if (fx< k 0) d
+      (let ((v (f64+ (f64* (f64 (fx+ 2 (fx+ k k))) (f64-vec-ref c (fx+ k 1))) later)))
+        (derivative c (f64-vec-set d k (f64/ (if (fx= k 0) (f64* 0.5 v) v) h)) (fx- k 1) v next h))))
+
+  ;; Differentiates spectrally in O(N), using the physical interval's radius.
+  (def cheb-diff ((f ChebFun)) -> (res/Result ChebFun str)
+    (if (not (cheb-valid-p f)) (res/Err "cheb: invalid series")
+      (let* ((c (chebfun-coeffs f)) (n (fx- (len c) 1)) (a (chebfun-a f)) (b (chebfun-b f)))
+        (cheb-new (derivative c (f64-vec-make (if (fx= n 0) 1 n) 0.0) (fx- n 1) 0.0 0.0 (half-width-raw a b)) a b))))
+
+  ;; Integrates T_k using adjacent coefficients, accumulating the value at x=a for the integration constant.
+  (def- integral ((c f64-vec) (d !f64-vec) (h f64) (k i64) (nd i64) (nc i64) (at-left f64)) -> f64-vec
+    (if (fx= k nd) (f64-vec-set d 0 (f64- 0.0 at-left))
+      (let* ((lo (if (fx= k 1) (f64-vec-ref c 0) (f64* 0.5 (f64-vec-ref c (fx- k 1)))))
+             (hi (if (fx< (fx+ k 1) nc) (f64* 0.5 (f64-vec-ref c (fx+ k 1))) 0.0))
+             (v (f64* (f64/ (f64- lo hi) (f64 k)) h)))
+        (integral c (f64-vec-set d k v) h (fx+ k 1) nd nc (if (fx= (fxand k 1) 0) (f64+ at-left v) (f64- at-left v))))))
+
+  ;; Computes the spectral antiderivative anchored at the left endpoint.
+  (def cheb-cumsum ((f ChebFun)) -> (res/Result ChebFun str)
+    (let ((c (chebfun-coeffs f)) (a (chebfun-a f)) (b (chebfun-b f)))
+      (if (not (and (cheb-valid-p f) (fx<= (len c) 65536))) (res/Err "cheb: cannot integrate invalid or oversized series")
+        (let ((nc (len c)))
+          (cheb-new (integral c (f64-vec-make (fx+ nc 1) 0.0) (half-width-raw a b) 1 (fx+ nc 1) nc 0.0) a b)))))
+
+  ;; Integrates the even basis terms using compensated summation.
+  (def- quadrature ((c f64-vec) (i i64) (n i64) (acc f64) (err f64)) -> f64
+    (if (fx>= i n) acc
+      (let* ((x (f64 i)) (term (f64/ (f64-vec-ref c i) (f64- 1.0 (f64* x x))))
+             (y (f64- term err)) (next (f64+ acc y)))
+        (quadrature c (fx+ i 2) n next (f64- (f64- next acc) y)))))
+
+  ;; Returns the exact-basis Clenshaw-Curtis integral up to binary64 rounding.
+  (def cheb-quad ((f ChebFun)) -> (res/Result f64 str)
+    (if (not (cheb-valid-p f)) (res/Err "cheb: invalid series")
+      (let* ((c (chebfun-coeffs f))
+             (q (f64* 2.0 (f64* (half-width-raw (chebfun-a f) (chebfun-b f)) (quadrature c 0 (len c) 0.0 0.0)))))
+        (if (fin-m q) (res/Ok q) (res/Err "cheb: quadrature overflow")))))
+
+  ;; Arithmetic is defined only between validated series on the identical physical interval.
+  (def- compatible ((p ChebFun) (q ChebFun)) -> bool
+    (and (f64= (chebfun-a p) (chebfun-a q)) (f64= (chebfun-b p) (chebfun-b q)) (cheb-valid-p p) (cheb-valid-p q)))
+
+  ;; Adds scaled coefficients, treating absent degrees as exact zeros.
+  (def- combine ((p f64-vec) (q f64-vec) (s f64) (out !f64-vec) (i i64) (n i64) (np i64) (nq i64)) -> f64-vec
+    (if (fx>= i n) out
+      (let ((a (if (fx< i np) (f64-vec-ref p i) 0.0)) (b (if (fx< i nq) (f64-vec-ref q i) 0.0)))
+        (combine p q s (f64-vec-set out i (f64+ a (f64* s b))) (fx+ i 1) n np nq))))
+
+  ;; Shares coefficient arithmetic and validation for addition and subtraction.
+  (def- add-scaled ((p ChebFun) (q ChebFun) (s f64)) -> (res/Result ChebFun str)
+    (if (not (compatible p q)) (res/Err "cheb: incompatible series")
+      (let* ((u (chebfun-coeffs p)) (v (chebfun-coeffs q)) (np (len u)) (nq (len v))
+             (n (if (fx> np nq) np nq)))
+        (cheb-new (combine u v s (f64-vec-make n 0.0) 0 n np nq) (chebfun-a p) (chebfun-b p)))))
+
+  ;; Adds two series without resampling.
+  (def cheb-add ((p ChebFun) (q ChebFun)) -> (res/Result ChebFun str) (add-scaled p q 1.0))
+
+  ;; Subtracts two series without resampling.
+  (def cheb-sub ((p ChebFun) (q ChebFun)) -> (res/Result ChebFun str) (add-scaled p q -1.0))
+
+  ;; Multiplies the series by a finite scalar, rejecting non-finite results.
+  (def cheb-scale ((p ChebFun) (s f64)) -> (res/Result ChebFun str)
+    (if (not (and (cheb-valid-p p) (fin-m s))) (res/Err "cheb: invalid scale input")
+      (cheb-new (f64-vec-scale (chebfun-coeffs p) s) (chebfun-a p) (chebfun-b p))))
+
+  ;; Synthesizes on a padded Lobatto grid so the product does not alias.
+  (def- synthesize ((c f64-vec) (n i64)) -> (res/Result f64-vec str)
+    (match (fft/rfft (even-pack c (f64-vec-make (fx+ n n) 0.0) n 0 1.0 t))
+      ((res/Err msg) (res/Err msg)) ((res/Ok bins) (res/Ok (fft/complexvec-re bins)))))
+
+  ;; Multiplies values on a grid large enough for the sum of the two degrees.
+  (def- product ((p f64-vec) (q f64-vec) (n i64)) -> (res/Result f64-vec str)
+    (let ((m (fp/next-pow2 n)))
+      (match (synthesize (fp/copy-f64-into p 0 (f64-vec-make (fx+ m 1) 0.0) 0 0 (len p)) m)
+        ((res/Err msg) (res/Err msg))
+        ((res/Ok u)
+         (match (synthesize (fp/copy-f64-into q 0 (f64-vec-make (fx+ m 1) 0.0) 0 0 (len q)) m)
+           ((res/Err msg) (res/Err msg))
+           ((res/Ok v)
+            (let* ((w (f64-vec-mul u v)) (s (max-abs w 0 (len w) 0.0)))
+              (match (dct w (if (and (fin-m s) (f64> s 0.0)) s 1.0))
+                ((res/Err msg) (res/Err msg))
+                ((res/Ok out) (res/Ok (copy-prefix out (f64-vec-make (fx+ n 1) 0.0) 0 (fx+ n 1))))))))))))
+
+  ;; Computes the unaliased product using padded DCT-I transforms.
+  (def cheb-mul ((p ChebFun) (q ChebFun) (limits ChebLimits)) -> (res/Result ChebFun str)
+    (if (not (and (cheb-limits-valid-p limits) (compatible p q))) (res/Err "cheb: incompatible series or limits")
+      (let* ((u (chebfun-coeffs p)) (v (chebfun-coeffs q)) (n (fx- (fx+ (len u) (len v)) 2)))
+        (cond ((fx> n (degree-budget limits)) (res/Err "cheb: product degree exceeds budget"))
+          ((fx= (len u) 1) (cheb-scale q (f64-vec-ref u 0)))
+          ((fx= (len v) 1) (cheb-scale p (f64-vec-ref v 0)))
+          (t (match (product u v n)
+               ((res/Err msg) (res/Err msg))
+               ((res/Ok c) (cheb-new c (chebfun-a p) (chebfun-b p)))))))))
+
+  ;; Computes the ordinary, unweighted physical L2 norm by integrating a scaled square.
+  (def cheb-norm-l2 ((p ChebFun) (limits ChebLimits)) -> (res/Result f64 str)
+    (if (not (and (cheb-limits-valid-p limits) (cheb-valid-p p))) (res/Err "cheb: invalid series or limits")
+      (let* ((c (chebfun-coeffs p)) (nc (len c)) (n (fx- (fx+ nc nc) 2)) (s (max-abs c 0 nc 0.0)))
+        (cond ((fx> n (degree-budget limits)) (res/Err "cheb: square degree exceeds budget"))
+          ((f64= s 0.0) (res/Ok 0.0))
+          (t (let* ((u (normalize c (f64-vec-make nc 0.0) s 0 nc))
+                    (sq (if (fx= n 0) (res/Ok (f64-vec-make 1 1.0)) (product u u n))))
+               (match sq
+                 ((res/Err msg) (res/Err msg))
+                 ((res/Ok w)
+                  (let* ((q (quadrature w 0 (len w) 0.0 0.0))
+                         (h (half-width-raw (chebfun-a p) (chebfun-b p)))
+                         (norm (f64* s (f64* (f64sqrt (f64* 2.0 (fmax-m q 0.0))) (f64sqrt h)))))
+                    (if (and (fge-m q 0.0) (fin-m norm)) (res/Ok norm) (res/Err "cheb: norm overflow")))))))))))
+
+  ;; Divides explicitly rather than forming a potentially overflowing reciprocal.
+  (def- normalize ((c f64-vec) (out !f64-vec) (s f64) (i i64) (n i64)) -> f64-vec
+    (if (fx>= i n) out (normalize c (f64-vec-set out i (f64/ (f64-vec-ref c i) s)) s (fx+ i 1) n))))

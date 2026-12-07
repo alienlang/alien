@@ -1,27 +1,27 @@
 ;;; tests/mvc/mvc_universal_test.aln -- Unit & adversarial security test suite for Universal AlienMVC:
-;;;   1. exp.mvc.universal: capability monotonicity, explicit touch cap translation (read-only separation),
+;;;   1. mvc.universal: capability monotonicity, explicit touch cap translation (read-only separation),
 ;;;      URL/path/single-decode/%61pi/2^52-1 bounds, BearerScopeTable overlap rejection, defui-view :when splicing
-;;;   2. exp.mvc.sync & exp.mvc.sync_broker: mvc-delta-v1 SSE codec, duplicate JSON key & depth>16 & \u0000
+;;;   2. mvc.sync & mvc.sync_broker: mvc-delta-v1 SSE codec, duplicate JSON key & depth>16 & \u0000
 ;;;      rejection, 3-state generation-qualified SyncCursor, SyncOutbox expected-ver + budgets + client-session-gen
 ;;;      callback fencing + 401/revoked vs 403-forbidden separation, SyncBroker Cases A-D, Bearer jwt:jti grant,
 ;;;      expiry disconnect, generation-first watermark sweep (db-gen < broker-gen fail-closed)
-;;;   3. exp.mvc.display: depth>126 refusal, SHA-256 fingerprint change on same-length text edit, PNG output,
+;;;   3. mvc.display: depth>126 refusal, SHA-256 fingerprint change on same-length text edit, PNG output,
 ;;;      CompactDisplayFrame untrusted decoder bounds (viewport, geometry, >48 cmds, non-HIT-ACTION)
-;;;   4. exp.mvc.desktop: DurableTier2Sync DiskDb create/checkpoint/close/reopen, partial-dir fail-closed,
+;;;   4. mvc.desktop: DurableTier2Sync DiskDb create/checkpoint/close/reopen, partial-dir fail-closed,
 ;;;      handler-only hit-binding refresh on SHA-256 pixel-cache hit, reserved table 65500 sync persistence.
 
 (import result :as res)
-(import exp.db.storage :as stg)
-(import exp.browser.limits :as blim)
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
-(import exp.mvc.core :as core)
-(import exp.mvc.app :as mapp)
-(import exp.mvc.universal :as u)
-(import exp.mvc.sync :as sy)
-(import exp.mvc.sync_broker :as sb)
-(import exp.mvc.display :as disp)
-(import exp.mvc.desktop :as desk)
+(import db.storage :as stg)
+(import browser.limits :as blim)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
+(import mvc.core :as core)
+(import mvc.app :as mapp)
+(import mvc.universal :as u)
+(import mvc.sync :as sy)
+(import mvc.sync_broker :as sb)
+(import mvc.display :as disp)
+(import mvc.desktop :as desk)
 
 (def- chk ((name str) (ok bool)) -> bool !io
   (if ok t (progn (print-err (cat "[FAIL] mvc_universal_test: " name)) nil)))

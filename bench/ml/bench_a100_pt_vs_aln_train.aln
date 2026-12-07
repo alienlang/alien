@@ -36,13 +36,13 @@
 ;;;        [--matched-bf16-grad 1|0] [--round-attn-grad 0|1] [--round-weight-grad 0|1]
 ;;;        [--trials 5] [--reps 20] [--device 0]
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_flash_attn :as fa)
-(import exp.ml.cuda_streams :as cs)
-(import exp.ml.bin_codec :as bc)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_flash_attn :as fa)
+(import ml.cuda_streams :as cs)
+(import ml.bin_codec :as bc)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def must ((r (pair sym any)) (ctx str)) -> any !io

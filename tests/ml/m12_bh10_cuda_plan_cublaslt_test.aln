@@ -17,10 +17,10 @@
 ;;;      freed on STREAM_FREE over 25+ cycles, retired while a CUDA Graph is live (a recycled CUstream
 ;;;      gets fresh buffers), refused for a cold stream during capture, and reaped by the last graph.
 ;;;   6. Every session ends with active_handles=0 and still answers INFO (no crash, no leaked slot).
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_build :as rb)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
 
 ;; Raises a tagged error when ok is false so a failing gate names itself.
 (def- check ((label str) (ok bool)) -> bool !io

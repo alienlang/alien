@@ -1,0 +1,213 @@
+;;; Bounded 56,000-trial hostile, wide-int, forged-struct, raw-f64-struct, improper-list and valid validation suite.
+(import result :as r)
+(import mat_hyper :as hy)
+(import mat_plastic :as pl)
+(import mat_visco :as vi)
+
+;; Foreign raw-f64 struct with 3 lanes to test nominal rejection at generic boxed policy boundaries.
+(struct Raw3 (a f64) (b f64) (c f64))
+
+;; Foreign raw-f64 struct with 8 lanes matching J2Material arity to test nominal raw-f64 predicate isolation.
+(struct Raw8 (a f64) (b f64) (c f64) (d f64) (e f64) (f f64) (g f64) (h f64))
+
+;; Reusable valid fixtures so 56,000 trials isolate validation and collector behavior cleanly.
+(struct Fix (lim hy/MatLimits) (tiny hy/MatLimits) (nh hy/HyperModel) (og hy/HyperModel)
+  (j2 pl/J2Material) (j2st pl/J2State) (pm vi/PronyModel) (vst vi/ViscoState)
+  (f-id f64-vec) (s6 f64-vec) (e6 f64-vec))
+
+;; Pack short binary64 test vectors cleanly.
+(defmacro fvec (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+;; Assert a hostile call returned Err without raising.
+(def- (reject a) ((x (r/Result a str)) (i i64)) -> bool
+  (if (r/err-p x) t (error (cat "accepted hostile trial " (str i) " cat=" (str (fxmod i 56))))))
+
+;; Unwrap a fixture construction result during setup.
+(def- (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok y) y) ((r/Err why) (error why))))
+
+;; Wide 64-bit, BigInt, boundary and negative integers to test fixnump guards before any fx op.
+(def- wide ((k i64)) -> int
+  (case (fxand k 7)
+    ((0) 1152921504606846976)
+    ((1) 4611686018427387904)
+    ((2) -9223372036854775808)
+    ((3) 33554433)
+    ((4) 0)
+    ((5) -7)
+    ((6) 1152921504606846975)
+    (t 100000000000000000000000000000000000000)))
+
+;; Cycle through NaN, +Inf and -Inf using pure binary64 arithmetic.
+(def- badf ((k i64)) -> f64
+  (case (fxmod k 3) ((0) (f64/ 0.0 0.0)) ((1) (f64/ 1.0 0.0)) (t (f64/ -1.0 0.0))))
+
+;; Return forged parse-lisp MatLimits vectors covering wide ints, wrong arity, floats, strings and dotted lists.
+(def- forge-lim ((k i64)) -> str
+  (case (fxmod k 8)
+    ((0) "#(__struct_mat_hyper/matlimits 1152921504606846976 16 1024)")
+    ((1) "#(__struct_mat_hyper/matlimits 16 4611686018427387904 1024)")
+    ((2) "#(__struct_mat_hyper/matlimits 16 16 -9223372036854775808)")
+    ((3) "#(__struct_mat_hyper/matlimits 16 16 33554433)")
+    ((4) "#(__struct_mat_hyper/matlimits 16 16)")
+    ((5) "#(__struct_mat_hyper/matlimits 16 16 1024 9)")
+    ((6) "#(__struct_mat_hyper/matlimits (1 . 2) 16 1024)")
+    (t "#(__struct_mat_hyper/matlimits 16 \"16\" 1024)")))
+
+;; Return forged parse-lisp HyperModel vectors with corrupt tags, slot types, improper lists and domain violations.
+(def- forge-hyper ((k i64)) -> str
+  (case (fxmod k 6)
+    ((0) "#(__struct_mat_hyper/hypermodel neo-hookean -1.0 1.0 0.0 0.0 #() #())")
+    ((1) "#(__struct_mat_hyper/hypermodel ogden 10.0 0.0 0.0 0.0 (1.0 . 2.0) (1.0 . 2.0))")
+    ((2) "#(__struct_mat_hyper/hypermodel unknown 10.0 1.0 0.0 0.0 #() #())")
+    ((3) "#(__struct_mat_hyper/hypermodel neo-hookean 10.0 1.0)")
+    ((4) "#(__struct_mat_hyper/hypermodel yeoh 10.0 -0.5 0.0 0.0 #() #())")
+    (t "#(__struct_mat_hyper/hypermodel mooney-rivlin 10.0 0.0 0.0 0.0 #() #())")))
+
+;; Return forged parse-lisp plasticity records (YieldCriterion, J2Material spoof, J2State).
+(def- forge-plastic ((k i64)) -> str
+  (case (fxmod k 6)
+    ((0) "#(__struct_mat_plastic/yieldcriterion von-mises -10.0 0.0)")
+    ((1) "#(__struct_mat_plastic/yieldcriterion mohr-coulomb 10.0 2.0)")
+    ((2) "#(__struct_mat_plastic/j2material #(__struct_mat_plastic/j2core 1e5 8e4 250.0 0.0) #(__struct_mat_plastic/j2hard 0.0 0.0 0.0 0.0))")
+    ((3) "#(__struct_mat_plastic/j2state (1.0 . 2.0) (3.0 . 4.0) 0.0)")
+    ((4) "#(__struct_mat_plastic/j2state #(1.0 1.0 1.0 0.0 0.0 0.0) #(0.0 0.0 0.0 0.0 0.0 0.0) 0.0)")
+    (t "#(__struct_mat_plastic/j2state #(0.0 0.0 0.0 0.0 0.0 0.0) #(0.0 0.0 0.0 0.0 0.0 0.0) -0.1)")))
+
+;; Return forged parse-lisp viscoelasticity records (PronyModel and ViscoState).
+(def- forge-visco ((k i64)) -> str
+  (case (fxmod k 6)
+    ((0) "#(__struct_mat_visco/pronymodel -100.0 200.0 0.5 #(0.5) #(1.0))")
+    ((1) "#(__struct_mat_visco/pronymodel 100.0 200.0 0.9 #(0.5) #(1.0))")
+    ((2) "#(__struct_mat_visco/pronymodel 100.0 200.0 0.5 (0.5 . 1.0) (1.0 . 2.0))")
+    ((3) "#(__struct_mat_visco/viscostate (1.0 . 2.0) (3.0 . 4.0))")
+    ((4) "#(__struct_mat_visco/viscostate #(0.0 0.0 0.0 0.0 0.0 0.0) #(0.0 0.0 0.0))")
+    (t "#(__struct_mat_visco/pronymodel 100.0 200.0)")))
+
+;; Hostile categories 0..19: MatLimits and Hyperelasticity rejections.
+(def- hyper-bad ((cid i64) (i i64) (k i64) (g Fix)) -> bool
+  (let ((w (wide k)) (f (badf k)) (lim (fix-lim g)) (tiny (fix-tiny g))
+        (nh (fix-nh g)) (og (fix-og g)) (fid (fix-f-id g)) (dot (cons 1.0 2.0)))
+    (case cid
+      ((0) (reject (hy/mat-limits w 16 1024) i))
+      ((1) (reject (hy/mat-limits 16 w 1024) i))
+      ((2) (reject (hy/mat-limits 16 16 w) i))
+      ((3) (reject (hy/mat-neo-hookean (if (fx= (fxand k 1) 0) 0.0 -1.5) 10.0) i))
+      ((4) (reject (hy/mat-neo-hookean 1.5 (if (fx= (fxand k 1) 0) 0.0 f)) i))
+      ((5) (reject (hy/mat-mooney-rivlin 0.0 0.0 10.0) i))
+      ((6) (reject (hy/mat-mooney-rivlin -0.1 0.5 10.0) i))
+      ((7) (reject (hy/mat-yeoh 1.0 0.0 -0.1 10.0) i))
+      ((8) (reject (hy/mat-ogden (fvec 1.0 -0.5) (fvec 2.0 3.0) 10.0 lim) i))
+      ((9) (reject (hy/mat-ogden (fvec 1.0) (fvec 0.0) 10.0 lim) i))
+      ((10) (reject (hy/mat-ogden (fvec 1.0 2.0 3.0) (fvec 1.0 2.0 3.0) 10.0 tiny) i))
+      ((11) (reject (hy/mat-ogden dot (fvec 1.0) 10.0 lim) i))
+      ((12) (reject (hy/mat-ogden (fvec 1.0) (fvec 2.0) 10.0 (make-raw3 10.0 10.0 100.0)) i))
+      ((13) (reject (hy/mat-ogden (fvec 1.0) (fvec 2.0) 10.0 (car (parse-lisp (forge-lim k)))) i))
+      ((14) (reject (hy/mat-hyper-eval nh (fvec -1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0)) i))
+      ((15) (reject (hy/mat-hyper-eval og (fvec 1.0 0.0 0.0 0.0 0.0 0.0 0.0 0.0 1.0)) i))
+      ((16) (reject (hy/mat-hyper-eval og (f64-vec-set (f64-vec-scale fid 1.0) (fxmod k 9) f)) i))
+      ((17) (reject (hy/mat-hyper-eval (car (parse-lisp (forge-hyper k))) fid) i))
+      ((18) (reject (hy/mat-hyper-eval-batch og (f64-vec-make 18 1.0) tiny) i))
+      (t (reject (hy/mat-hyper-uniaxial nh (if (fx= (fxand k 1) 0) -1.0 f) 'incompressible) i)))))
+
+;; Hostile categories 20..36: Plasticity invariants, yield criteria, J2 material/state/return/history rejections.
+(def- plastic-bad ((cid i64) (i i64) (k i64) (g Fix)) -> bool
+  (let ((f (badf k)) (lim (fix-lim g)) (tiny (fix-tiny g)) (j2 (fix-j2 g))
+        (st (fix-j2st g)) (s6 (fix-s6 g)) (e6 (fix-e6 g)) (dot (cons 1.0 2.0)))
+    (case cid
+      ((20) (reject (pl/mat-stress-invariants dot) i))
+      ((21) (reject (pl/mat-stress-invariants (f64-vec-set (f64-vec-scale s6 1.0) (fxmod k 6) f)) i))
+      ((22) (reject (pl/mat-yield-von-mises (if (fx= (fxand k 1) 0) 0.0 -50.0)) i))
+      ((23) (reject (pl/mat-yield-drucker-prager -0.1 10.0) i))
+      ((24) (reject (pl/mat-yield-mohr-coulomb 10.0 (if (fx= (fxand k 1) 0) -0.1 1.6)) i))
+      ((25) (reject (pl/mat-drucker-prager-from-mc 10.0 0.5 'invalid) i))
+      ((26) (reject (pl/mat-yield-eval (car (parse-lisp (forge-plastic k))) s6) i))
+      ((27) (reject (pl/mat-j2-material -1000.0 0.3 250.0 0.0 0.0 0.0 0.0 0.0) i))
+      ((28) (reject (pl/mat-j2-material 200000.0 (if (fx= (fxand k 1) 0) -1.0 0.5) 250.0 0.0 0.0 0.0 0.0 0.0) i))
+      ((29) (reject (pl/mat-j2-material 200000.0 0.3 (if (fx= (fxand k 1) 0) 0.0 -10.0) 0.0 0.0 0.0 0.0 0.0) i))
+      ((30) (reject (pl/mat-j2-material 200000.0 0.3 250.0 -1.0 0.0 0.0 0.0 0.0) i))
+      ((31) (reject (pl/mat-j2-state (fvec 0.1 0.1 0.1 0.0 0.0 0.0) (f64-vec-make 6 0.0) 0.0) i))
+      ((32) (reject (pl/mat-j2-return (make-raw8 1e5 8e4 250.0 0.0 0.0 0.0 0.0 0.0) st e6) i))
+      ((33) (reject (pl/mat-j2-return (car (parse-lisp (forge-plastic 2))) st e6) i))
+      ((34) (reject (pl/mat-j2-return j2 (car (parse-lisp (forge-plastic (fx+ 3 (fxmod k 3))))) e6) i))
+      ((35) (reject (pl/mat-j2-return j2 st (if (fx= (fxand k 1) 0) dot (f64-vec-set (f64-vec-scale e6 1.0) (fxmod k 6) f))) i))
+      (t (reject (pl/mat-j2-history j2 st (f64-vec-make 18 0.001) (if (fx= (fxand k 1) 0) tiny (car (parse-lisp (forge-lim k))))) i)))))
+
+;; Hostile categories 37..51: Viscoelasticity Prony, dynamic, WLF, step and history rejections.
+(def- visco-bad ((cid i64) (i i64) (k i64) (g Fix)) -> bool
+  (let ((f (badf k)) (lim (fix-lim g)) (tiny (fix-tiny g)) (pm (fix-pm g))
+        (vst (fix-vst g)) (e6 (fix-e6 g)) (dot (cons 1.0 2.0)))
+    (case cid
+      ((37) (reject (vi/mat-prony-model -100.0 200.0 (fvec 0.3) (fvec 1.0) lim) i))
+      ((38) (reject (vi/mat-prony-model 100.0 0.0 (fvec 0.3) (fvec 1.0) lim) i))
+      ((39) (reject (vi/mat-prony-model 100.0 200.0 (fvec 0.6 0.4) (fvec 0.5 1.0) lim) i))
+      ((40) (reject (vi/mat-prony-model 100.0 200.0 (fvec -0.1 0.3) (fvec 0.5 1.0) lim) i))
+      ((41) (reject (vi/mat-prony-model 100.0 200.0 (fvec 0.3) (fvec -1.0) lim) i))
+      ((42) (reject (vi/mat-prony-model 100.0 200.0 (fvec 0.1 0.1 0.1) (fvec 0.1 0.2 0.3) tiny) i))
+      ((43) (reject (vi/mat-prony-eval pm (if (fx= (fxand k 1) 0) -0.01 f)) i))
+      ((44) (reject (vi/mat-visco-dynamic pm (if (fx= (fxand k 1) 0) -1.0 f)) i))
+      ((45) (reject (vi/mat-wlf-shift 48.4 100.0 17.44 51.6) i))
+      ((46) (reject (vi/mat-wlf-shift 110.0 100.0 -1.0 51.6) i))
+      ((47) (reject (vi/mat-visco-step pm vst e6 (if (fx= (fxand k 1) 0) -0.01 f)) i))
+      ((48) (reject (vi/mat-visco-step (car (parse-lisp (forge-visco k))) vst e6 0.1) i))
+      ((49) (reject (vi/mat-visco-step pm (car (parse-lisp (forge-visco (fx+ 3 (fxmod k 2))))) e6 0.1) i))
+      ((50) (reject (vi/mat-visco-step pm vst (if (fx= (fxand k 1) 0) dot (f64-vec-make 5 0.0)) 0.1) i))
+      (t (reject (vi/mat-visco-history pm vst (f64-vec-make 18 0.001) (fvec 0.1 -0.01 0.1)
+                   (if (fx= (fxand k 1) 0) lim tiny)) i)))))
+
+;; Valid categories 52..55: verify 4,000 accepted trials across all three modules produce strictly finite outputs.
+(def- valid-trial ((cid i64) (k i64) (g Fix)) -> bool
+  (let ((u (f64* 0.0005 (f64 (fx+ 1 (fxmod k 400))))))
+    (case cid
+      ((52)
+       (match (hy/mat-hyper-eval (fix-og g) (fvec (f64+ 1.0 u) (f64* 0.2 u) 0.0 0.0 (f64+ 1.0 (f64* -0.3 u)) 0.0 0.0 0.0 1.0))
+         ((r/Err why) (error why))
+         ((r/Ok res) (and (hy/mat-finite? (hy/hyperresult-psi res))
+                          (hy/mat-finite-vec? (hy/hyperresult-pk2 res))
+                          (hy/mat-finite-vec? (hy/hyperresult-cauchy res))
+                          (hy/mat-finite-vec? (hy/hyperresult-tangent res))))))
+      ((53)
+       (match (pl/mat-j2-return (fix-j2 g) (fix-j2st g) (fvec (f64* 0.05 u) (f64* -0.015 u) (f64* -0.015 u) (f64* 0.03 u) 0.0 0.0))
+         ((r/Err why) (error why))
+         ((r/Ok res) (and (hy/mat-finite-vec? (pl/j2returnresult-stress res))
+                          (hy/mat-finite-vec? (pl/j2returnresult-tangent res))
+                          (hy/mat-finite? (pl/j2returnresult-dgamma res))
+                          (not (f64< (pl/j2returnresult-dissipation res) 0.0))))))
+      ((54)
+       (match (vi/mat-visco-step (fix-pm g) (fix-vst g) (fvec u (f64* -0.3 u) (f64* -0.3 u) u 0.0 0.0) (f64* 0.5 u))
+         ((r/Err why) (error why))
+         ((r/Ok res) (and (hy/mat-finite-vec? (vi/viscostepresult-stress res))
+                          (hy/mat-finite-vec? (vi/viscostepresult-tangent res))
+                          (not (f64< (vi/viscostepresult-dissipation res) 0.0))))))
+      (t
+       (match (hy/mat-hyper-uniaxial (fix-nh g) (f64+ 0.7 (f64* 3.0 u)) 'incompressible)
+         ((r/Err why) (error why))
+         ((r/Ok res) (and (hy/mat-finite? (hy/uniaxialresult-psi res))
+                          (hy/mat-finite? (hy/uniaxialresult-cauchy res)))))))))
+
+;; Run 56,000 deterministic trials (52,000 hostile rejections + 4,000 valid finite checks).
+(def- loop-trials ((i i64) (seed i64) (g Fix)) -> str
+  (if (fx= i 56000) "MAT_CONSTIT_EDGE_OK trials=56000 accepted=4000 rejected=52000 raises=0 nonfinite_ok=0"
+    (let* ((cid (fxmod i 56))
+           (nxt (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295))
+           (k (fxshr nxt 10))
+           (pass (cond ((fx< cid 20) (hyper-bad cid i k g))
+                       ((fx< cid 37) (plastic-bad cid i k g))
+                       ((fx< cid 52) (visco-bad cid i k g))
+                       (t (valid-trial cid k g)))))
+      (if pass (loop-trials (fx+ i 1) nxt g) (error (cat "nonfinite accepted trial " (str i)))))))
+
+;; Entrypoint executing the 56,000-trial edge and wide-int corpus with zero exception masking.
+(def main () -> str
+  (let* ((lim (hy/mat-default-limits))
+         (tiny (ok (hy/mat-limits 2 2 64)))
+         (nh (ok (hy/mat-neo-hookean 1.5 8.0)))
+         (og (ok (hy/mat-ogden (fvec 0.63 0.012 -0.01) (fvec 1.3 5.0 -2.0) 12.0 lim)))
+         (j2 (ok (pl/mat-j2-material 210000.0 0.3 250.0 1500.0 180.0 15.0 12000.0 60.0)))
+         (j2st (pl/mat-j2-state-zero))
+         (pm (ok (vi/mat-prony-model 1000.0 2500.0 (fvec 0.3 0.2) (fvec 0.1 0.8) lim)))
+         (vst (ok (vi/mat-visco-state-zero pm)))
+         (fid (fvec 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0))
+         (s6 (fvec 100.0 20.0 -10.0 15.0 5.0 -8.0))
+         (e6 (fvec 0.004 -0.001 -0.001 0.002 0.0 0.0)))
+    (loop-trials 0 28471923 (make-fix lim tiny nh og j2 j2st pm vst fid s6 e6))))

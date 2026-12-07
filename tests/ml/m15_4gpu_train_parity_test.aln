@@ -10,10 +10,10 @@
 ;;;
 ;;; Requires 4 CUDA GPUs. Skips gracefully on fewer GPUs.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_streams :as cs)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_streams :as cs)
 
 ;; Unwraps (ok . v) or fails with context label.
 (def- ok! ((label str) (res (pair sym any))) -> any

@@ -1,6 +1,6 @@
 ;;; tests/ml/m13_cr10_plan_lt_gemm_test.aln -- CR10-W1 POP_LT_GEMM plan op and plan-level epilogue fusion.
 ;;;
-;;; Gate 0 (pure, cc-free): exp.ml.plan_lt_fuse builds and fuses under --caps none; fuse-plan-lines rewrites the
+;;; Gate 0 (pure, cc-free): ml.plan_lt_fuse builds and fuses under --caps none; fuse-plan-lines rewrites the
 ;;;   explicit-verb chains (f32, the CAST-bracketed bf16 / f16 mixed-precision form, bias-free activations,
 ;;;   transposed B) and the declared bias + activation KERNEL_LAUNCH form (the Flagship stack's 10 ops -> 8)
 ;;;   with exact renumbered lines, and refuses multi-use or output intermediates, residual adds, GELU, a buffer
@@ -22,20 +22,20 @@
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr10_plan_lt_gemm_test.aln --bin /tmp/t
 ;;; then /tmp/t --call main (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one).
 
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.mixed_precision :as mp)
-(import exp.ml.exec_rt :as xr)
-(import exp.ml.plan_lt_fuse :as plf)
-(import exp.ml.cuda_fuse_lower :as fz)
-(import exp.ml.cuda_ln_warp :as lw)
-(import exp.ml.fuse_rt_util :as fru)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.mixed_precision :as mp)
+(import ml.exec_rt :as xr)
+(import ml.plan_lt_fuse :as plf)
+(import ml.cuda_fuse_lower :as fz)
+(import ml.cuda_ln_warp :as lw)
+(import ml.fuse_rt_util :as fru)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the test with a diagnostic message.
 (def- check ((label str) (pass bool)) -> bool
@@ -237,18 +237,18 @@
     (expect-dag "gelu stays unfused" (list (ops/t-gelu (ops/t-matmul x w))) 0)
     (expect-dag "graph-output GEMM stays unfused" (list (ops/t-matmul x w) (ops/t-relu (ops/t-matmul x w))) 0)))
 
-;; Builds and runs a probe that fuses plan lines under --caps none: exp.ml.plan_lt_fuse needs no effect or !dyn.
+;; Builds and runs a probe that fuses plan lines under --caps none: ml.plan_lt_fuse needs no effect or !dyn.
 (def- purity-gate! ((dir str)) -> bool (!io !fs !exec !try)
   (let* ((src (sh/path-join dir "probe_cr10_caps.aln")) (bin (sh/path-join dir "probe_cr10_caps"))
-         (code (cat "(import exp.ml.plan_lt_fuse :as plf)\n(def xa-cli-main ()\n"
+         (code (cat "(import ml.plan_lt_fuse :as plf)\n(def xa-cli-main ()\n"
                     "  (let ((r (plf/fuse-plan-lines (list \"GEMM p:0 p:1 2 4 3 0 0\" \"EW_UNARY relu r:0\") '(1) nil)))\n"
                     "    (if (equal (plf/ltfused-lines r) (list \"LT_GEMM relu p:0 p:1 none 2 4 3 0 0\")) 0 1)))\n"))
          (_w (check "write probe" (sh/write-atomic src code 420)))
          (rb (sh/exec-cmd (list "./build/alien" "--caps" "none" "--lib-dir" "lib" "--file" src "--bin" bin) ""))
-         (_b (check (cat "--caps none build of exp.ml.plan_lt_fuse: " (at rb 2)) (fx= 0 (at rb 0))))
+         (_b (check (cat "--caps none build of ml.plan_lt_fuse: " (at rb 2)) (fx= 0 (at rb 0))))
          (rr (sh/exec-cmd (list bin) "")))
     (check "--caps none probe fuses GEMM -> relu into LT_GEMM relu" (fx= 0 (at rr 0)))
-    (print "[PASS] purity: exp.ml.plan_lt_fuse builds and fuses under --caps none")
+    (print "[PASS] purity: ml.plan_lt_fuse builds and fuses under --caps none")
     t))
 
 ;; ---------------------------------------------------------------------------

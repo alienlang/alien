@@ -8,9 +8,9 @@
 ;;;   [SMP_NET_CPU_BASE=N] run_smp_net_bench.aln WORK [ROUNDS [ITERS [OUT_JSON [OUT_SVG]]]]
 ;;;   (defaults 31 rounds, 2000 iterations; e.g. SMP_NET_CPU_BASE=24 taskset -c 24-27 ... pins to CPUs 24-27)
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as json)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as json)
 
 ;; Default first CPU of the four pinned benchmark CPUs.
 (def- default-cpu-base () -> i64 16)

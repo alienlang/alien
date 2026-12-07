@@ -19,10 +19,10 @@
 ;;; A6 the sweep runs under ASan+UBSan and MSan, and two sessions run it at once under TSan
 ;;;    ([SKIP] for each sanitizer the compiler cannot link).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
-(import exp.san_probe :as sp)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
+(import san_probe :as sp)
 
 ;; Raises a labeled error unless ok holds, so the first broken invariant names itself.
 (def- check ((label str) (ok bool)) -> bool

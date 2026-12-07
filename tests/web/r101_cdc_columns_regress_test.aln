@@ -11,7 +11,7 @@
 ;;;   build/alien --acr --strict-types -O1 --lib-dir lib --file tests/web/r101_cdc_columns_regress_test.aln --run main
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/r101_cdc_columns_regress_test.aln --run main
 
-(import exp.web.live_acr :as lacr)
+(import web.live_acr :as lacr)
 
 ;; Observation a probe forwards to the driver for every CDC event it receives.
 (data Obs

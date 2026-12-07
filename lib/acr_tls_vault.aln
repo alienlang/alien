@@ -2,7 +2,7 @@
 ;;;
 ;;; Checked with `--strict-types`. lib/acr_tls.aln keeps its str-based, `!ffi`-free API; this adapter adds `!ffi`
 ;;; only for callers that opt in. A server ticket encryption key (or a client's serialized resumption ticket, which
-;;; embeds the resumption PSK) is held in a non-moving SecretBuf (exp.crypto_secret) and scrubbed with the
+;;; embeds the resumption PSK) is held in a non-moving SecretBuf (crypto_secret) and scrubbed with the
 ;;; fence-backed `ffi-zeroize!` by `acr-tls-scrub-ticket!`; `acr-tls-close-scrub` (lib/acr_tls.aln) drops the
 ;;; connection's traffic and resumption secrets from the handle the caller rebinds.
 ;;;
@@ -20,7 +20,7 @@
 
 (module acr_tls_vault
   (import acr_tls)
-  (import exp.crypto_secret :as cs)
+  (import crypto_secret :as cs)
   (export acr-tls-ticket-vault-new acr-tls-ticket-vault-from acr-tls-server-cfg-vault acr-tls-ticket-vault-take
           acr-tls-ticket-vault-opts acr-tls-scrub-ticket! acr-tls-ephemeral-vault-new acr-tls-connect-vault
           acr-tls-secrets-vault acr-tls-scrub-conn!)

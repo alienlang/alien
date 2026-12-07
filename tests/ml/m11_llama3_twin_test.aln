@@ -13,10 +13,10 @@
 ;;;   build/alien --lib-dir lib --file tests/ml/m11_llama3_twin_test.aln --out-elf /path/to/twin
 ;;;   /path/to/twin --call main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_70b_tp4 :as l3)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.llama3_70b_tp4 :as l3)
 
 ;; Turns a failed operation into a test failure with its label and daemon response.
 (def- must ((label str) (result (pair sym any))) -> any

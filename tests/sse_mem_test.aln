@@ -1,0 +1,113 @@
+;;; tests/sse_mem_test.aln -- Bounds the peak live heap of sse UTF-8 replacement and event data assembly
+;;;
+;;; Each exported case feeds one sse entry point 8-21 MB: a data line of 8M 0xFF bytes (24 MB of U+FFFD) through
+;;; parse-events, sse-feed-chunk and sse-feed-line, 8M "a" + 0xFF pairs through parse-events, a chunk of 8M 0xFF bytes
+;;; ending in a held split euro sign, and one event of 3M "data:x" or 3.2M empty data lines through parse-events and
+;;; sse-feed-chunk. A case returns SSE_MEM_OK when its result is exact. tests/run_pkg_test.aln builds this file once
+;;; per mode and runs every case in its own process with --gc-stats, requiring PEAK_LIVE <= 96 MiB: the UTF-8 decoder
+;;; kept a list cell per replacement and valid run until the end and each event kept a substring and list cell per data
+;;; line, so the cases peaked at 152-816 MB live (now 16-56 MB, writing into one buffer). main runs all cases in one
+;;; process as a plain functional check. Compile with `--caps none`.
+
+(import sse :as sse)
+
+;; Appends k copies of s to out.
+(def- rep-into ((out !strbuf) (s str) (k i64)) -> !strbuf
+  (if (fx<= k 0) out (rep-into (strbuf-push-str! out s) s (fx- k 1))))
+
+;; prefix, then k copies of s, then suffix, built in one exactly sized buffer so inputs cost one copy.
+(def- framed ((prefix str) (s str) (k i64) (suffix str)) -> str
+  (let (((body !strbuf) (rep-into (strbuf-push-str! (strbuf-new (fx+ (fx+ (len prefix) (len suffix)) (fx* k (len s)))) prefix)
+                                  s k)))
+    (strbuf-to-str (strbuf-push-str! body suffix))))
+
+;; The single byte b as a string.
+(def- b1 ((b i64)) -> str
+  (bytes-byte b))
+
+;; SSE_MEM_OK when ok holds, else a failure naming the case.
+(def- verdict ((ok bool) (label str)) -> str
+  (if ok "SSE_MEM_OK" (cat "FAIL: " label)))
+
+;; True when s[i..n) repeats the period-byte pattern p (compared in place, no copy).
+(def- periodic? ((s str) (i i64) (n i64) (p str)) -> bool
+  (or (fx>= i n) (and (string-eq-at s i p) (periodic? s (fx+ i (len p)) n p))))
+
+;; True when s is exactly k copies of p.
+(def- copies? ((s str) (p str) (k i64)) -> bool
+  (and (fx= (len s) (fx* k (len p))) (periodic? s 0 (len s) p)))
+
+;; The UTF-8 encoding of U+FFFD.
+(def- fffd () -> str
+  (cat (b1 239) (b1 191) (b1 189)))
+
+;; Data of the only event in evs, or nil unless evs holds exactly one event map.
+(def- only-data ((evs list)) -> (? str)
+  (if (and (not (null evs)) (null (cdr evs))) (get (car evs) "data") nil))
+
+;; The SSE stream "data: " + 8M 0xFF bytes + a blank line.
+(def- ff-stream () -> str
+  (framed "data: " (b1 255) 8000000 "\n\n"))
+
+;; parse-events replaces 8M 0xFF bytes with 8M U+FFFD.
+(def ff-events () -> str
+  (let ((d (only-data (sse/parse-events (ff-stream)))))
+    (verdict (and (stringp d) (copies? d (fffd) 8000000)) "parse-events 8M 0xFF")))
+
+;; parse-events replaces the 0xFF of 8M "a" + 0xFF pairs, keeping every "a".
+(def alt-events () -> str
+  (let ((d (only-data (sse/parse-events (framed "data:" (cat "a" (b1 255)) 8000000 "\n\n")))))
+    (verdict (and (stringp d) (copies? d (cat "a" (fffd)) 8000000)) "parse-events 8M a+0xFF")))
+
+;; sse-feed-chunk decodes the 8M 0xFF stream as one chunk.
+(def ff-chunk () -> str
+  (let ((d (only-data (cdr (sse/sse-feed-chunk (sse/sse-chunk-state-init) (ff-stream))))))
+    (verdict (and (stringp d) (copies? d (fffd) 8000000)) "sse-feed-chunk 8M 0xFF")))
+
+;; sse-feed-line decodes one line of 8M 0xFF bytes; a blank line then dispatches it.
+(def ff-line () -> str
+  (let* ((st (car (sse/sse-feed-line (sse/sse-state-init) (framed "data: " (b1 255) 8000000 ""))))
+         (d (let ((ev (cdr (sse/sse-feed-line st "")))) (if (null ev) nil (get ev "data")))))
+    (verdict (and (stringp d) (copies? d (fffd) 8000000)) "sse-feed-line 8M 0xFF")))
+
+;; sse-feed-chunk replaces 8M 0xFF bytes, holds the split prefix E2 82 of a euro sign, and completes it next chunk.
+(def held-tail () -> str
+  (let* ((r1 (sse/sse-feed-chunk (sse/sse-chunk-state-init) (framed "data:" (b1 255) 8000000 (cat (b1 226) (b1 130)))))
+         (r2 (sse/sse-feed-chunk (car r1) (cat (b1 172) "\n\n")))
+         (d (only-data (cdr r2))))
+    (verdict (and (null (cdr r1)) (stringp d) (fx= (len d) 24000003) (periodic? d 0 24000000 (fffd))
+                  (string-eq-at d 24000000 (cat (b1 226) (b1 130) (b1 172))))
+             "sse-feed-chunk 8M 0xFF + held euro sign")))
+
+;; One event of 3M "data:x" lines, whose data is x joined by LF.
+(def- x-lines () -> str
+  (framed "" "data:x\n" 3000000 "\n"))
+
+;; True when d is 3M x joined by LF.
+(def- x-joined? ((d (? str))) -> bool
+  (and (stringp d) (fx= (len d) 5999999) (string-eq-at d 0 "x") (periodic? d 1 5999999 "\nx")))
+
+;; parse-events joins 3M short data lines of one event.
+(def data-lines () -> str
+  (verdict (x-joined? (only-data (sse/parse-events (x-lines)))) "parse-events 3M data lines"))
+
+;; parse-events joins 3.2M empty data lines into 3.2M - 1 LF bytes.
+(def data-empty () -> str
+  (let ((d (only-data (sse/parse-events (framed "" "data\n" 3200000 "\n")))))
+    (verdict (and (stringp d) (copies? d "\n" 3199999)) "parse-events 3.2M empty data lines")))
+
+;; sse-feed-chunk joins 3M short data lines of one event delivered as one chunk.
+(def chunk-lines () -> str
+  (verdict (x-joined? (only-data (cdr (sse/sse-feed-chunk (sse/sse-chunk-state-init) (x-lines)))))
+           "sse-feed-chunk 3M data lines"))
+
+;; The first failing case's message, or SSE_MEM_OK when every case passes.
+(def- run-all ((cases (list (fn () str)))) -> str
+  (if (null cases)
+    "SSE_MEM_OK"
+    (let ((res (funcall (car cases))))
+      (if (equal res "SSE_MEM_OK") (run-all (cdr cases)) res))))
+
+;; Runs every case in one process (heap bounds are checked per case by tests/run_pkg_test.aln).
+(def main () -> str
+  (run-all (list ff-events alt-events ff-chunk ff-line held-tail data-lines data-empty chunk-lines)))

@@ -1,8 +1,8 @@
 ;; regress: modes=o1,noa64
-;; Wave-T14 live: the documented `exp.str/sort-ord` case. `lib/exp/str.aln` publishes `sort-ord` with its private
+;; Wave-T14 live: the documented `str/sort-ord` case. `lib/str.aln` publishes `sort-ord` with its private
 ;; merge-sort templates (`merge-rounds`, `merge-pass`, `merge-run`) and linked private helpers (`push-run`,
 ;; `drop-run`, `rev-append`); two sibling units call it directly at `i64` (one shared specialization) and `str`, and
-;; the build links and runs instead of reporting `Unresolved symbols (1): xfn:exp.str/sort-ord`.
+;; the build links and runs instead of reporting `Unresolved symbols (1): xfn:str/sort-ord`.
 
 ;; True when `needle` occurs in `hay`.
 (def- t14-has ((hay str) (needle str)) -> bool
@@ -12,13 +12,13 @@
 (def- t14-mkpriv ((d str)) -> bool !exec
   (fx= (car (sys-exec (list "/bin/mkdir" "-m" "700" "-p" d) "")) 0))
 
-;; Builds `lib/exp/str.aln` with two callers through the XAO cache and runs `main`.
+;; Builds `lib/str.aln` with two callers through the XAO cache and runs `main`.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t14_expstr_" (str (sys-time-ns))))
          (_md (t14-mkpriv dir))
-         (lib (cadr (sys-exec (list "/usr/bin/realpath" "lib/exp/str.aln") "")))
-         (_w2 (write-file (cat dir "/b.aln") "(def main () (list (exp.str/sort-ord (list 3 1 2)) (c-run)))\n"))
-         (_w3 (write-file (cat dir "/c.aln") "(def c-run () (list (exp.str/sort-ord (list 9 4)) (exp.str/sort-ord (list \"b\" \"a\"))))\n"))
+         (lib (cadr (sys-exec (list "/usr/bin/realpath" "lib/str.aln") "")))
+         (_w2 (write-file (cat dir "/b.aln") "(def main () (list (str/sort-ord (list 3 1 2)) (c-run)))\n"))
+         (_w3 (write-file (cat dir "/c.aln") "(def c-run () (list (str/sort-ord (list 9 4)) (str/sort-ord (list \"b\" \"a\"))))\n"))
          (man (cat dir "/m.txt"))
          (_wm (write-file man (string-join (list (sub lib 0 (- (len lib) 1)) (cat dir "/b.aln") (cat dir "/c.aln") "") "\n")))
          (cache (cat dir "/cache"))

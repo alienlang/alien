@@ -17,8 +17,8 @@
 ;;; and for AArch64 (`--target aarch64-linux`, run under qemu-aarch64): `-g` DWARF/CFI/`.symtab`, caps and contracts.
 ;;; Every optional tool (readelf, gdb, qemu-aarch64) is preflighted and reports [SKIP] when absent.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 (type StrList (list str))
 (type Tally (vec i64))

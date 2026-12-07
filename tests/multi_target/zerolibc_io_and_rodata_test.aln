@@ -4,8 +4,8 @@
 ;;;   2. Zero-libc --out-elf streaming binary FD I/O + raw mmap buffer builtins on x86-64 & qemu-aarch64
 ;;;   3. -O1 == -O2 == GC64K parity and --caps static capability enforcement.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Record one test assertion into (pass . fail) state and print status line.
 (def- z-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io

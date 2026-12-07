@@ -1,6 +1,6 @@
 /*
  * bench/touch/compile/pulse_feed_bench.m -- Matched ObjC iOS cross-object
- * `pulse_feed` implementation used for the docs/EXP-TOUCH.md section 7.2
+ * `pulse_feed` implementation used for the docs/TOUCH.md section 7.2
  * compile suite.
  *
  * Two build modes (Neon H6):

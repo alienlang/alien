@@ -5,14 +5,14 @@
 ;;; On an exclusively allocated CUDA device (enables CUDA Graph capture + fast 2-pass top-K):
 ;;;   ALIEN_ML_CR7_CUDA=1 /tmp/cr7-w2-test --call main
 
-(import exp.ml.exec_rt :as ex)
-(import exp.ml.graph :as gr)
-(import exp.ml.ops :as ops)
-(import exp.ml.plan_opt_rt :as popt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.exec_rt :as ex)
+(import ml.graph :as gr)
+(import ml.ops :as ops)
+(import ml.plan_opt_rt :as popt)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails closed on numerical, protocol, or resource regressions.
 (def- check ((label str) (pass bool)) -> bool

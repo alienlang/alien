@@ -1,0 +1,240 @@
+;;; GPU activation rematerialization and streaming microbatch training.
+;;;
+;;; A checkpoint function builds a pure Tensor graph from its parameters and one
+;;; activation. It must recompute the same graph in backward. For stochastic
+;;; layers, capture a fixed per-invocation RNG key in the function closure.
+;;; Use one training operation at a time per runtime session.
+
+(module ml.cuda_checkpoint
+  (import ml.autograd :as ag)
+  (import ml.exec_rt :as xrt)
+  (import ml.num :as num)
+  (import ml.ops :as ops)
+  (import ml.runtime :as rt)
+  (import ml.tensor :as ten)
+  (export CheckpointLayerOf CheckpointLayer checkpointlayer-forward checkpointlayer-params
+          checkpoint-fn checkpoint-layer checkpoint-accum-dtype checkpoint-sequential
+          checkpoint-forward! checkpoint-backward! accum-microbatches!)
+
+  (struct (CheckpointLayerOf !e)
+    (forward (fn (any ten/Tensor) ten/Tensor !e))
+    (params any))
+
+  (type CheckpointLayer (CheckpointLayerOf !pure))
+
+  (struct (Boundary !e)
+    (layer (CheckpointLayerOf !e))
+    (input ten/Tensor)
+    (owned bool))
+
+  ;; Returns the forward callback stored in a checkpoint layer.
+  (def (checkpointlayer-forward !e) ((layer (CheckpointLayerOf !e))) -> (fn (any ten/Tensor) ten/Tensor !e)
+    (checkpointlayerof-forward layer))
+
+  ;; Returns the parameter PyTree stored in a checkpoint layer.
+  (def (checkpointlayer-params !e) ((layer (CheckpointLayerOf !e))) -> any
+    (checkpointlayerof-params layer))
+
+  ;; Describes a replayable checkpoint region. A region may contain several blocks.
+  (def (checkpoint-fn !e) ((forward (fn (any ten/Tensor) ten/Tensor !e)) (params any)) -> (CheckpointLayerOf !e) !e
+    (make-checkpointlayerof forward params))
+
+  ;; Binds the parameter PyTree of one layer independently of its activation.
+  (def (checkpoint-layer !e) ((forward (fn (any ten/Tensor) ten/Tensor !e)) (params any)) -> (CheckpointLayerOf !e) !e
+    (make-checkpointlayerof forward params))
+
+  ;; Unwraps a runtime result inside an epoch so failures take the epoch cleanup path.
+  (def- require-ok ((result (pair sym any))) -> any
+    (if (eq (car result) 'ok) (cdr result) (error (cdr result))))
+
+  ;; Maps the runtime's distinct output handles back onto the original PyTree.
+  (def- replace-leaves ((tree any) (outputs (list ten/Tensor))) -> any
+    (let ((by-path (bind-leaves (ag/tree-leaves-with-paths tree) outputs (map))))
+      (ag/tree-map-with-path (lambda ((path str) (_leaf ten/Tensor)) (get by-path path)) tree)))
+
+  ;; Pairs canonical leaf paths with outputs in lowering order.
+  (def- bind-leaves ((paths (list (pair str ten/Tensor))) (outputs (list ten/Tensor))
+                     (acc (map str ten/Tensor))) -> (map str ten/Tensor)
+    (if (null paths)
+      acc
+      (bind-leaves (cdr paths) (cdr outputs) (put acc (car (car paths)) (car outputs)))))
+
+  ;; Materializes one expression tree in one transaction and transfers output ownership.
+  (def- realize-tree! ((sess rt/RtSession) (tree any) (donate (list ten/Tensor))) -> any (!io !fs !net !try)
+    (replace-leaves tree (require-ok (xrt/ml-run! sess (ag/tree-leaves tree) donate))))
+
+  ;; Collects runtime handles without walking through the Tensor metadata.
+  (def- leaf-handles ((leaves (list ten/Tensor)) (acc (list i64))) -> (list i64)
+    (if (null leaves)
+      acc
+      (leaf-handles (cdr leaves) (cons (ten/tensor-rt-handle (car leaves)) acc))))
+
+  ;; Exports just the realized tensor leaves when a phase completes.
+  (def- tree-handles ((tree any)) -> (list i64)
+    (leaf-handles (ag/tree-leaves tree) nil))
+
+  ;; Releases owned tensors during rollback and preserves the original phase error.
+  (def- rollback! ((sess rt/RtSession) (owned any) (failure (pair sym any))) -> (pair sym any) (!io !fs !net !try)
+    (let ((_free (xrt/ml-run! sess nil (ag/tree-leaves owned))))
+      failure))
+
+  ;; Detaches one activation while keeping epoch cleanup around graph construction.
+  (def- (realize-activation! !e) ((sess rt/RtSession) (build (fn () ten/Tensor !e))) -> (pair sym any) (!io !fs !net !try !e)
+    (rt/with-ml-epoch sess
+      (lambda () (car (require-ok (xrt/ml-run! sess (list (build)) nil))))
+      tree-handles))
+
+  ;; Realizes just the forward output and borrows input and parameter handles.
+  ;; Capture with device-resident inputs and a warmed, capture-compatible graph.
+  ;; Keep all referenced handles live until the CUDA Graph is freed.
+  (def (checkpoint-forward! !e) ((sess rt/RtSession) (layer (CheckpointLayerOf !e)) (x ten/Tensor)) -> (pair sym any) (!io !fs !net !try !e)
+    (realize-activation! sess
+      (lambda ()
+        (funcall (checkpointlayerof-forward layer) (checkpointlayerof-params layer) x))))
+
+  ;; Rematerializes the layer and realizes the input and parameter cotangents together.
+  (def- (run-backward! !e) ((sess rt/RtSession) (layer (CheckpointLayerOf !e)) (x ten/Tensor) (dy ten/Tensor)
+                            (donate (list ten/Tensor))) -> (pair sym any) (!io !fs !net !try !e)
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let ((vg (ag/value-and-vjp
+                    (lambda (args) (funcall (checkpointlayerof-forward layer) (cadr args) (car args)))
+                    (list x (checkpointlayerof-params layer)) dy)))
+          (realize-tree! sess (cdr vg) donate)))
+      tree-handles))
+
+  ;; Returns (ok . (dx dparams)) and borrows input, parameters and output cotangent.
+  ;; Keep all referenced handles live until the CUDA Graph is freed.
+  (def (checkpoint-backward! !e) ((sess rt/RtSession) (layer (CheckpointLayerOf !e)) (x ten/Tensor) (dy ten/Tensor)) -> (pair sym any) (!io !fs !net !try !e)
+    (run-backward! sess layer x dy nil))
+
+  ;; Collects the remaining owned boundary handles without following layer parameters.
+  (def- (owned-boundaries !e) ((saved (list (Boundary !e))) (acc (list ten/Tensor))) -> (list ten/Tensor)
+    (if (null saved)
+      acc
+      (let ((b (car saved)))
+        (owned-boundaries (cdr saved) (if (boundary-owned b) (cons (boundary-input b) acc) acc)))))
+
+  ;; Consumes boundaries in reverse order while returning gradients in layer order.
+  (def- (backward-layers! !e) ((sess rt/RtSession) (saved (list (Boundary !e))) (dy ten/Tensor)
+                               (loss ten/Tensor) (grads (list any))) -> (pair sym any) (!io !fs !net !try !e)
+    (if (null saved)
+      (cons 'ok (list loss dy grads))
+      (let* ((b (car saved))
+             (x (boundary-input b))
+             (donate (if (boundary-owned b) (list x dy) (list dy)))
+             (result (run-backward! sess (boundary-layer b) x dy donate)))
+        (if (eq (car result) 'err)
+          (rollback! sess (list loss dy grads (owned-boundaries saved nil)) result)
+          (let ((pair (cdr result)))
+            (backward-layers! sess (cdr saved) (car pair) loss (cons (cadr pair) grads)))))))
+
+  ;; Seeds the reverse pass from a scalar loss and releases the final activation.
+  (def- (seed-loss! !e) ((sess rt/RtSession) (loss-fn (fn (ten/Tensor) ten/Tensor !e))
+                         (x ten/Tensor) (owned bool) (saved (list (Boundary !e)))) -> (pair sym any) (!io !fs !net !try !e)
+    (let* ((donate (if owned (list x) nil))
+           (result (rt/with-ml-epoch sess
+                     (lambda ()
+                       (let ((vg (ag/value-and-grad (lambda (leaf) (loss-fn leaf)) x)))
+                         (realize-tree! sess (list (car vg) (cdr vg)) donate)))
+                     tree-handles)))
+      (if (eq (car result) 'err)
+        (rollback! sess (owned-boundaries saved donate) result)
+        (let ((pair (cdr result)))
+          (backward-layers! sess saved (cadr pair) (car pair) nil)))))
+
+  ;; Realizes detached forward boundaries and leaves runtime scratch local to each phase.
+  (def- (forward-layers! !e) ((sess rt/RtSession) (layers (list (CheckpointLayerOf !e))) (x ten/Tensor) (owned bool)
+                              (loss-fn (fn (ten/Tensor) ten/Tensor !e)) (saved (list (Boundary !e)))) -> (pair sym any) (!io !fs !net !try !e)
+    (if (null layers)
+      (seed-loss! sess loss-fn x owned saved)
+      (let* ((layer (car layers))
+             (result (checkpoint-forward! sess layer x)))
+        (if (eq (car result) 'err)
+          (rollback! sess (owned-boundaries saved (if owned (list x) nil)) result)
+          (forward-layers! sess (cdr layers) (cdr result) t loss-fn
+                          (cons (make-boundary layer x owned) saved))))))
+
+  ;; Returns (ok . (loss dx dparams-by-layer)) with caller-owned realized tensors.
+  ;; Each layer phase is a separate runtime batch. The initial input and parameters stay borrowed.
+  ;; Sum gradient contributions from layers that share parameters before updating them.
+  (def (checkpoint-sequential !e) ((sess rt/RtSession) (layers (list (CheckpointLayerOf !e))) (x ten/Tensor)
+                                   (loss-fn (fn (ten/Tensor) ten/Tensor !e))) -> (pair sym any) (!io !fs !net !try !e)
+    (if (ten/tensor-is-rt-p x)
+      (forward-layers! sess layers x nil loss-fn nil)
+      (let ((input (realize-activation! sess (lambda () x))))
+        (if (eq (car input) 'err)
+          input
+          (forward-layers! sess layers (cdr input) t loss-fn nil)))))
+
+  ;; Promotes half-precision leaf arithmetic so repeated additions accumulate in f32.
+  (def checkpoint-accum-dtype ((x ten/Tensor)) -> sym
+    (let ((dt (ten/tensor-dtype x)))
+      (cond
+        ((or (eq dt 'bf16) (eq dt 'f16)) 'f32)
+        ((or (eq dt 'f32) (eq dt 'f64)) dt)
+        (t (error "accum-microbatches!: expected floating-point gradients and loss")))))
+
+  ;; Internal alias preserving call sites within cuda_checkpoint.
+  (def- accum-dtype ((x ten/Tensor)) -> sym
+    (checkpoint-accum-dtype x))
+
+  ;; Scales using the accumulation dtype with a device-materialized scalar.
+  (def- scale ((x ten/Tensor) (weight f64)) -> ten/Tensor
+    (let* ((dt (accum-dtype x))
+           (v (ops/t-cast x dt)))
+      (if (f64= weight 1.0) v (ops/t-mul v (ten/tensor-full nil dt weight)))))
+
+  ;; Combines weighted means with matching leaf shape and accumulation dtype.
+  (def- add-weighted ((a ten/Tensor) (b ten/Tensor) (prior-weight f64) (batch-weight f64)) -> ten/Tensor
+    (if (and (equal (ten/tensor-shape a) (ten/tensor-shape b)) (eq (ten/tensor-dtype a) (accum-dtype b)))
+      (ops/t-add (scale a prior-weight) (scale b batch-weight))
+      (error "accum-microbatches!: loss or gradient shape/dtype changed between microbatches")))
+
+  ;; Runs one callback and merges its weighted loss and gradient in a short-lived epoch.
+  (def- (accum-step! !e) ((sess rt/RtSession) (step (fn (i64) (pair sym any) !e)) (idx i64)
+                          (mean any) (total f64)) -> (pair sym any) (!io !fs !net !try !e)
+    (rt/with-ml-epoch sess
+      (lambda ()
+        (let* ((batch (require-ok (step idx)))
+               (loss (car batch))
+               (grads (cadr batch))
+               (weight (f64 (car (cddr batch))))
+               (next-total (f64+ total weight)))
+          (cond
+            ((or (f64< weight 0.0) (not (num/f64-finite-p next-total)))
+             (error "accum-microbatches!: expected finite nonnegative weights and finite total"))
+            ((f64= weight 0.0) (cons total nil))
+            ((not (fx= (ten/tensor-numel loss) 1))
+             (error "accum-microbatches!: expected a scalar or 1-element loss"))
+            (t
+             (let* ((batch-tree (list loss grads))
+                    (expr (if (null mean)
+                            (ag/tree-map (lambda (leaf) (scale leaf 1.0)) batch-tree)
+                            (let ((prior (f64/ total next-total))
+                                  (current (f64/ weight next-total)))
+                              (ag/tree-map2 (lambda (a b) (add-weighted a b prior current)) mean batch-tree)))))
+               (cons next-total (realize-tree! sess expr nil)))))))
+      (lambda (result) (tree-handles (cdr result)))))
+
+  ;; Retains one running mean across microbatches, freeing each iteration's device data.
+  (def- (accum-loop! !e) ((sess rt/RtSession) (n i64) (step (fn (i64) (pair sym any) !e))
+                          (idx i64) (mean any) (total f64)) -> (pair sym any) (!io !fs !net !try !e)
+    (if (fx= idx n)
+      (if (null mean) (cons 'err "accum-microbatches!: total weight must be positive") (cons 'ok mean))
+      (let ((result (accum-step! sess step idx mean total)))
+        (if (eq (car result) 'err)
+          (rollback! sess mean result)
+          (let* ((acc (cdr result))
+                 (next (cdr acc))
+                 (next-total (car acc))
+                 (_free (if (null next) nil (xrt/ml-run! sess nil (ag/tree-leaves mean)))))
+            (accum-loop! sess n step (fx+ idx 1) (if (null next) mean next) next-total))))))
+
+  ;; Calls step with zero-based indices. It returns (ok . (mean-loss grads weight)).
+  ;; Allocate each batch in its callback epoch and keep borrowed tensors alive.
+  ;; Returns the weighted mean and accumulated gradient tree as owned device tensors.
+  (def (accum-microbatches! !e) ((sess rt/RtSession) (n i64) (step (fn (i64) (pair sym any) !e))) -> (pair sym any) (!io !fs !net !try !e)
+    (if (fx> n 0)
+      (accum-loop! sess n step 0 nil 0.0)
+      (cons 'err "accum-microbatches!: number of microbatches must be positive"))))

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/rope_crdt/run.aln -- Pinned, interleaved head-to-head benchmark for exp.rope and exp.crdt_rga
+;;; bench/rope_crdt/run.aln -- Pinned, interleaved head-to-head benchmark for rope and crdt_rga
 ;;; Workload 1 (rope): 100,000 random edits (45% inserts, 45% deletes, 10% line fetches, a persistent snapshot every
 ;;;             10,000 ops) on a ~1 MiB UTF-8 document.
 ;;; Workload 2 (rga): 50,000 collaborative edits by 3 replicas exchanging each round's ops one round late in a
@@ -10,8 +10,8 @@
 ;;; rounds rotate the arm order, and the load average is recorded before and after each workload.
 ;;; Usage: ./bench/rope_crdt/run.aln [--reps N] [--cpu K] [--only rope|rga]
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; One timed sample: wall ms, kernel ms (printed by the arm), CPU ms (user+sys), peak RSS KiB, exit code and SHA-256.
 (struct Sample (wall f64) (inner f64) (cpu f64) (rss i64) (rc i64) (sha str))

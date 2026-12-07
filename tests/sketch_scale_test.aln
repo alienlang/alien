@@ -1,0 +1,70 @@
+;;; Throughput of the checked affine batch APIs and bounded wire parsing on native -O2.
+(import sketch :as sk)
+(import result :as r)
+
+;; A valid benchmark fixture cannot silently take an error path.
+(def- (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok v) v) ((r/Err why) (error why))))
+
+;; Populate a packed batch outside timed regions, just as an analytics caller would.
+(def- make-keys ((v !i64-vec) (i i64) (n i64)) -> !i64-vec
+  (if (fx= i n) v (make-keys (put v i i) (fx+ i 1) n)))
+
+;; Time five million checked updates. Query after timing so the result is observably used.
+(def- timed-hll ((base i64-vec) (keys i64-vec)) -> i64 !io
+  (let* ((n (len keys)) (start (sys-time-ns)) (out (ok (sk/hll-add-batch base keys))) (ns (fx- (sys-time-ns) start))
+         (estimate (ok (sk/hll-count out))))
+    (if (and (fx> ns 0) (f64> estimate (f64* 0.95 (f64 n))) (f64< estimate (f64* 1.05 (f64 n))))
+      ns (error "wrong HLL timed result"))))
+
+;; Time a Count-Min table at epsilon=0.01 and delta=0.05 (three rows).
+(def- timed-cms ((base i64-vec) (keys i64-vec)) -> i64 !io
+  (let* ((start (sys-time-ns)) (out (ok (sk/cms-add-batch base keys))) (ns (fx- (sys-time-ns) start)))
+    (if (and (fx> ns 0) (fx>= (ok (sk/cms-estimate out 97)) 1)) ns (error "wrong CMS timed result"))))
+
+;; Keep the fastest valid elapsed time across alternating trials to reduce preemption noise.
+(def- trials ((h i64-vec) (c i64-vec) (keys i64-vec) (left i64) (best-h i64) (best-c i64)) -> (values i64 i64) !io
+  (if (fx= left 0) (values best-h best-c)
+    (let* ((h1 (timed-hll h keys)) (c1 (timed-cms c keys)))
+      (trials h c keys (fx- left 1) (if (fx< h1 best-h) h1 best-h) (if (fx< c1 best-c) c1 best-c)))))
+
+;; Build one 64 MiB input outside timed regions, without using a filesystem fixture.
+(def- doubled ((s str) (left i64)) -> str
+  (if (fx= left 0) s (doubled (cat s s) (fx- left 1))))
+
+;; Test each rejection independently; dimensions must fail before allocations driven by the header.
+(def- bomb-ns ((mode i64) (hll str) (bloom str) (huge str)) -> i64 !io
+  (let* ((start (sys-time-ns))
+         (rejected (cond ((fx= mode 0) (r/err-p (sk/hll-deserialize hll)))
+                         ((fx= mode 1) (r/err-p (sk/bloom-deserialize bloom)))
+                         ((fx= mode 2) (r/err-p (sk/hll-deserialize huge)))
+                         (t (r/err-p (sk/hash64 huge 0)))))
+         (ns (fx- (sys-time-ns) start)))
+    (if (and rejected (fx> ns 0)) ns (error "serialization/input bomb was accepted"))))
+
+;; Take the best of 9 runs while requiring every trial to reject its malicious input.
+(def- bomb-best ((mode i64) (hll str) (bloom str) (huge str) (left i64) (best i64)) -> i64 !io
+  (if (fx= left 0) best
+    (let ((ns (bomb-ns mode hll bloom huge)))
+      (bomb-best mode hll bloom huge (fx- left 1) (if (fx< ns best) ns best)))))
+
+;; Preconstruct malformed headers, then check each parser and the oversized hash input independently.
+(def- bombs () -> (values i64 i64 i64 i64) !io
+  (let* ((a (cat "HLL1" (bytes-byte 18) (bytes-byte 0) (bytes-u64 0) (bytes-u32 4294967295)))
+         (b (cat "BLM1" (bytes-u32 4294967295) (bytes-byte 4) (bytes-u64 0)))
+         (huge (doubled "HLL1" 24)))
+    (values (bomb-best 0 a b huge 9 1000000000) (bomb-best 1 a b huge 9 1000000000)
+      (bomb-best 2 a b huge 9 1000000000) (bomb-best 3 a b huge 9 1000000000))))
+
+;; Report measured rates and latencies, never emitting the pass marker for a missed gate.
+(def main () -> str !io
+  (let* ((n 5000000) (keys (make-keys (i64-vec-make n 0) 0 n))
+         (h (ok (sk/hll-new 14 2026))) (c (ok (sk/cms-new 0.01 0.05 2026))))
+    (bind ((h-ns i64) (c-ns i64)) (trials h c keys 3 10000000000 10000000000)
+      (bind ((b0 i64) (b1 i64) (b2 i64) (b3 i64)) (bombs)
+        (let ((passed (and (fx<= h-ns 1000000000) (fx<= c-ns 1000000000)
+                           (fx< b0 1000000) (fx< b1 1000000) (fx< b2 1000000) (fx< b3 1000000))))
+          (cat (if passed "SKETCH_SCALE_OK " "FAIL: ")
+            "HLL adds/s=" (str (fx/ (fx* n 1000000000) h-ns))
+            ", CMS adds/s=" (str (fx/ (fx* n 1000000000) c-ns))
+            "; rejection ns: hll=" (str b0) ", bloom=" (str b1) ", oversized hll=" (str b2) ", oversized hash=" (str b3)))))))

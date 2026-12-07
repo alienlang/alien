@@ -3,7 +3,7 @@
 ;;; section of `bench/verify/web/AlienWebWave7Safety.lean`. Pure (--caps none), zero I/O.
 
 (module rv_w7_vectors
-  (import exp.str :as s)
+  (import str :as s)
   (export BEGIN-MARKER END-MARKER
           normalize-lf
           extract-w7-region

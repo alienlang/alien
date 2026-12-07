@@ -1,19 +1,19 @@
-;;; tests/ml/m1b_ptx_test.aln -- M1b hard-gate test suite for exp.ml.{ptx_emit,ptx_interp}
+;;; tests/ml/m1b_ptx_test.aln -- M1b hard-gate test suite for ml.{ptx_emit,ptx_interp}
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m1b_ptx_test.aln --run main
 
-(import exp.sjson :as sjson)
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.kernels :as kern)
-(import exp.ml.ptx_emit :as pe)
-(import exp.ml.ptx_interp :as pi)
+(import sjson :as sjson)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.simt_sim :as sim)
+(import ml.kernels :as kern)
+(import ml.ptx_emit :as pe)
+(import ml.ptx_interp :as pi)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion, fixture decoding, and bit-for-bit parity helpers

@@ -7,8 +7,8 @@
 ;;;   ./build/alien-run --lib-dir lib bench/touch/gen_bench_charts.aln
 ;;;   ./build/alien-run --lib-dir lib bench/touch/gen_bench_charts.aln --check
 
-(import exp.sh :as sh)
-(import exp.json :as json)
+(import sh :as sh)
+(import json :as json)
 
 (struct BarRow
   (label str)

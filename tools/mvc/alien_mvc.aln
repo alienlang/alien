@@ -1,9 +1,9 @@
 ;;; AlienMVC source generator and application launcher. Generation modes write only
 ;;; source to stdout, except `new`, which creates a fresh project directory.
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.mvc.schema :as schema)
-(import exp.touch.fe_builtins :as bi)
+(import sh :as sh)
+(import str :as s)
+(import mvc.schema :as schema)
+(import touch.fe_builtins :as bi)
 (import result :as res)
 
 (type args (list str))
@@ -150,10 +150,10 @@
 (def- mvc-cli-schema ((m ModelSpec)) -> str
   (cat "(schema/defschema " (modelspec-name m) "\n  " (mvc-cli-schema-clauses m) ")\n"))
 
-;; The Phase 1 checkout has no exp.mvc.migrate. This source-only plan uses the
+;; The Phase 1 checkout has no mvc.migrate. This source-only plan uses the
 ;; Phase 2 clause names, but never acts as a migration runner or a durable journal.
 (def- mvc-cli-migration-prelude () -> str
-  (cat ";; When using exp.mvc.migrate, replace this local plan adapter with its defmigration.\n"
+  (cat ";; When using mvc.migrate, replace this local plan adapter with its defmigration.\n"
        "(struct MigrationPlan\n  (version i64) (checksum str)\n"
        "  (up (fn (store/DbTxn) (res/Result store/DbTxn dbt/DbErr))))\n"
        "(def- migration-plan-hex ((digest str) (i i64) (acc str)) -> str\n"
@@ -167,7 +167,7 @@
        "       (make-migrationplan ,v ,(migration-plan-hex (sha256 (format-sexp (list v key body))) 0 \"\") ,body))))\n\n"))
 
 (def- mvc-cli-migration-imports () -> str
-  (cat "(import result :as res)\n(import exp.db.store :as store)\n(import exp.db.types :as dbt)\n"))
+  (cat "(import result :as res)\n(import db.store :as store)\n(import db.types :as dbt)\n"))
 
 (def- mvc-cli-migration ((name str) (version i64) (key str) (body str)) -> str
   (cat "(defmigration " name "\n  (:version " (str version) ")\n  (:schema-key " key ")\n"
@@ -175,8 +175,8 @@
        "         " body ")))\n"))
 
 (def- mvc-cli-web-imports () -> str
-  (cat "(import result :as res)\n(import exp.mvc.controller :as c)\n(import exp.mvc.router :as r)\n"
-       "(import exp.mvc.types :as mt)\n(import exp.web.types :as w)\n"))
+  (cat "(import result :as res)\n(import mvc.controller :as c)\n(import mvc.router :as r)\n"
+       "(import mvc.types :as mt)\n(import web.types :as w)\n"))
 
 (def- mvc-cli-test-support () -> str
   (cat "(def- (fixture-ok a b) ((x (res/Result a b))) -> a\n"
@@ -193,7 +193,7 @@
        "  (tc/mvc-test-client (fixture-config) (fixture-ok (app-routes)) fixture-user fixture-dispatch 0 1000))\n"))
 
 (def- mvc-cli-test-imports () -> str
-  (cat "(import exp.mvc.session :as sess)\n(import exp.mvc.test_pure :as tc)\n(import exp.web.mw :as mw)\n"))
+  (cat "(import mvc.session :as sess)\n(import mvc.test_pure :as tc)\n(import web.mw :as mw)\n"))
 
 (def- mvc-cli-scaffold-fields ((xs (list Column)) (key str) (mode str) (acc str)) -> str
   (if (null xs)
@@ -294,7 +294,7 @@
   (cat ";;; Run pure integration tests with alien --lib-dir lib --caps none --strict-types -O2 --file FILE --run main.\n"
        (mvc-cli-migration-imports) (s/replace-all (mvc-cli-web-imports) "(import result :as res)\n" "")
        (mvc-cli-test-imports)
-       "(import exp.mvc.schema :as schema)\n(import exp.mvc.changeset :as cs)\n(import exp.mvc.view :as v)\n\n"
+       "(import mvc.schema :as schema)\n(import mvc.changeset :as cs)\n(import mvc.view :as v)\n\n"
        (mvc-cli-schema m) "\n" (mvc-cli-migration-prelude)
        (mvc-cli-migration (cat "create-" (mvc-cli-model-key m) "s") 1
          (cat "(schema/defschema " (modelspec-name m) " " (mvc-cli-schema-clauses m) ")")
@@ -367,7 +367,7 @@
 
 (def- mvc-cli-starter ((name str) (api bool)) -> str
   (cat (mvc-cli-web-imports) (mvc-cli-test-imports)
-       (if api "" "(import exp.mvc.view :as v)\n") "\n"
+       (if api "" "(import mvc.view :as v)\n") "\n"
        (if api "" (cat "(v/defview welcome () (:main (:h1 \"" name "\") (:p \"AlienMVC is ready.\")))\n"))
        "(def mvc-dev-home () -> w/WebResp\n  "
        (if api "(w/resp-json 200 \"{\\\"status\\\":\\\"ok\\\"}\")" "(w/resp-html-safe 200 nil (welcome))") ")\n"
@@ -413,7 +413,7 @@
   (let* ((bin-dir (mvc-cli-bin-dir)) (near (sh/path-join (sh/dirname bin-dir) "lib"))
          (alien (or (mvc-cli-env "ALIEN_MVC_ALIEN") (mvc-cli-local-tool bin-dir "alien")))
          (lib (or (mvc-cli-env "ALIEN_MVC_LIB_DIR") (mvc-cli-env "ALIEN_LIB_DIR")
-                  (if (sh/file-p (sh/path-join near "exp/mvc/router.aln")) near (sh/abs-path "lib")))))
+                  (if (sh/file-p (sh/path-join near "mvc/router.aln")) near (sh/abs-path "lib")))))
     (make-toolchain alien lib)))
 
 ;; Only literal, shell- and Make-safe defaults are embedded; variables remain overridable.
@@ -447,22 +447,22 @@
        "(import result :as res)\n"
        "(import acr_net :as net)\n"
        "(import acr_tls :as tls)\n"
-       "(import exp.mvc.app :as app)\n"
-       "(import exp.mvc.app_unified :as appu)\n"
-       "(import exp.mvc.controller :as c)\n"
-       "(import exp.mvc.core :as core)\n"
-       "(import exp.mvc.migrate :as mig)\n"
-       "(import exp.mvc.prod :as prod)\n"
-       "(import exp.mvc.router :as r)\n"
-       "(import exp.mvc.telemetry :as tel)\n"
-       "(import exp.mvc.telemetry_core :as tc)\n"
-       "(import exp.mvc.transport_core :as trc)\n"
-       "(import exp.mvc.types :as mt)\n"
-       (if api "" "(import exp.mvc.view :as v)\n")
-       "(import exp.web.proxy :as proxy)\n"
-       "(import exp.web.types :as w)\n"
-       "(import exp.web.unified :as unified)\n"
-       "(import exp.web.webhook :as wh)\n\n"
+       "(import mvc.app :as app)\n"
+       "(import mvc.app_unified :as appu)\n"
+       "(import mvc.controller :as c)\n"
+       "(import mvc.core :as core)\n"
+       "(import mvc.migrate :as mig)\n"
+       "(import mvc.prod :as prod)\n"
+       "(import mvc.router :as r)\n"
+       "(import mvc.telemetry :as tel)\n"
+       "(import mvc.telemetry_core :as tc)\n"
+       "(import mvc.transport_core :as trc)\n"
+       "(import mvc.types :as mt)\n"
+       (if api "" "(import mvc.view :as v)\n")
+       "(import web.proxy :as proxy)\n"
+       "(import web.types :as w)\n"
+       "(import web.unified :as unified)\n"
+       "(import web.webhook :as wh)\n\n"
        (if api "" (cat "(v/defview welcome-view ()\n  (:main (:h1 \"" name "\") (:p \"AlienMVC Wave 6.5 production stack ready.\")))\n\n"))
        "(c/defcontroller Home ((svc app/MvcServices))\n"
        "  (:action index ((ctx mt/MvcCtx)) -> mt/MvcResp (!io !actors !try !fs-ro !fs)\n"
@@ -588,8 +588,8 @@
 (def- mvc-cli-prod-test ((name str) (api bool)) -> str
   (cat ";;; Pure route and telemetry config check for " name " (--prod).\n"
        "(import result :as res)\n"
-       "(import exp.mvc.telemetry_core :as tc)\n"
-       "(import exp.mvc.transport_core :as trc)\n"
+       "(import mvc.telemetry_core :as tc)\n"
+       "(import mvc.transport_core :as trc)\n"
        "(def main () -> i64\n"
        "  (let ((cfg (tc/telemetry-default-cfg \"" name "\" (tc/MetricsAuthLoopbackOnly))))\n"
        "    (match (tc/telemetry-cfg-validate cfg t nil t t)\n"
@@ -804,7 +804,7 @@
            (progn
              (print (cond ((equal kind "scaffold") (mvc-cli-scaffold m))
                           ((equal kind "touch-schema") (mvc-cli-touch m))
-                          (t (cat "(import exp.mvc.schema :as schema)\n\n" (mvc-cli-schema m))))) 0)))))))
+                          (t (cat "(import mvc.schema :as schema)\n\n" (mvc-cli-schema m))))) 0)))))))
 
 ;; Use the compiler's reader and real macro expansion rather than maintaining a
 ;; second implementation of resource expansion, scope inheritance and helpers.
@@ -877,7 +877,7 @@
 
 (def- mvc-cli-route-row ((form any) (targets options)) -> str
   (let ((x (mvc-cli-items form)))
-    (if (and (equal (mvc-cli-head x) "exp.mvc.core/make-routedoc") (fx= (len x) 7)
+    (if (and (equal (mvc-cli-head x) "mvc.core/make-routedoc") (fx= (len x) 7)
              (stringp (nth 1 x)) (stringp (nth 2 x)) (stringp (nth 3 x)) (stringp (nth 6 x)))
       (let ((a (mvc-cli-quote-value (nth 4 x))) (f (mvc-cli-quote-value (nth 5 x))))
         (if (or (equal a "") (equal f "")) ""
@@ -1063,7 +1063,7 @@
       (and (case kind
              (routes (not (equal (mvc-cli-route-row (car xs) (map)) "")))
              (fields (let ((x (mvc-cli-items (car xs))))
-                       (and (fx= (len x) 8) (equal (mvc-cli-head x) "exp.mvc.core/make-apifieldmeta")
+                       (and (fx= (len x) 8) (equal (mvc-cli-head x) "mvc.core/make-apifieldmeta")
                             (stringp (nth 1 x))
                             (not (null (member (mvc-cli-quote-value (nth 2 x)) (list "i64" "str" "bool"))))
                             (mvc-cli-literal-bools-p (cdr (cddr x))))))
@@ -1081,8 +1081,8 @@
        (let ((ty (nth 4 x)) (b (nth 5 x)))
          (if (eq kind 'name) (and (eq ty 'str) (stringp b))
            (let* ((ys (mvc-cli-items b))
-                  (want (case kind (routes '(list exp.mvc.core/routedoc))
-                          (fields '(list exp.mvc.core/apifieldmeta)) (else '(list str)))))
+                  (want (case kind (routes '(list mvc.core/routedoc))
+                          (fields '(list mvc.core/apifieldmeta)) (else '(list str)))))
              (and (equal ty want) (equal (mvc-cli-head ys) "list") (mvc-cli-literal-items-p (cdr ys) kind)))))))
 
 ;; Compare extracted declarations against the metadata inventory before copying a single form.
@@ -1138,7 +1138,7 @@
 
 ;; Verify these imports as well, since the staging prelude must not open an ambient module either.
 (def- mvc-cli-artifact-imports () -> forms
-  '((import exp.mvc.openapi :as mvc__cli_oa) (import exp.mvc.core) (import result :as mvc__cli_res)))
+  '((import mvc.openapi :as mvc__cli_oa) (import mvc.core) (import result :as mvc__cli_res)))
 
 ;; Build the entry as a reader AST, never interpolating shell or S-expression code.
 (def- mvc-cli-artifact-source ((src str) (defs forms) (kind str) (fn-name str)) -> str
@@ -1213,7 +1213,7 @@
        (cond
          ((mvc-cli-module-meta-p xs) (mvc-cli-error (cat "module metadata files are not supported in v1: " meta)))
          ((mvc-cli-reserved-meta-p xs) (mvc-cli-error "mvc__cli is reserved for artifact generation"))
-         (t (let ((prelude '((import exp.mvc.openapi) (import exp.mvc.core) (import result))))
+         (t (let ((prelude '((import mvc.openapi) (import mvc.core) (import result))))
               (match (mvc-cli-audit-imports (append xs prelude) (sh/dirname meta) (toolchain-lib tool) (map))
                 ((res/Err e) (mvc-cli-error e))
                 ((res/Ok _)
@@ -1238,7 +1238,7 @@
 
 ;; Serve read-only starter previews. Apps that need session or DB wiring supply their own entrypoint.
 (def- mvc-cli-preview ((port str)) -> str
-  (cat "\n(import exp.web.server :as mvc_preview)\n"
+  (cat "\n(import web.server :as mvc_preview)\n"
        "(def- mvc-preview-response ((req w/WebReq) (env w/ReqEnv)) -> w/WebResp\n"
        "  (cond ((not (equal (w/webreq-path req) (mvc-dev-path))) (w/resp-text 404 \"Not found\"))\n"
        "        ((or (equal (w/webreq-method req) \"GET\") (equal (w/webreq-method req) \"HEAD\")) (mvc-dev-home))\n"
@@ -1264,7 +1264,7 @@
     (cond
       ((not (fx= (at built 0) 0)) (mvc-cli-output built))
       ((equal command "dev")
-       ;; Mirror exp.sh's hardened chdir trampoline while streaming the app's output.
+       ;; Mirror sh's hardened chdir trampoline while streaming the app's output.
        (let* ((head (list "/usr/bin/env" "-u" "SHELLOPTS" "-u" "BASHOPTS" "/bin/sh" "-c"
                           "unset -f cd 2>/dev/null; CDPATH= cd -- \"$1\" || exit 1; shift; case \"$1\" in -*) _c=\"$1\"; shift; exec \"./$_c\" \"$@\";; *) exec \"$@\";; esac"
                           "alien-mvc" project-dir bin))

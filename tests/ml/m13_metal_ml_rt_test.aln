@@ -5,7 +5,7 @@
 ;;; clang -Wall -Wextra -Werror (and -fsanitize=undefined -fsanitize-trap=undefined), checks the
 ;;; MTL_* verbs on a `--device cpu` session against pure-Alien references, and runs a 2-layer
 ;;; Llama-style Transformer (16-token prefill + 8-step KV-cache decode, FP32/FP16/Q8_0/Q4_G32)
-;;; through lib/exp/ml/metal_rt.aln, comparing logits and argmax tokens with a pure-Alien model.
+;;; through lib/ml/metal_rt.aln, comparing logits and argmax tokens with a pure-Alien model.
 ;;; Linux: `--device metal` must fail cleanly with ERR_NO_METAL (exit 3), and alien_ml_rt.c must also
 ;;; compile in a simulated Darwin environment (__APPLE__, no __linux__, Linux-only headers poisoned). Darwin: links
 ;;; ext/ml/rt_metal_ops.m (-fobjc-arc -framework Metal -framework Foundation), runs the same model
@@ -14,13 +14,13 @@
 ;;; Finishes by running tests/ml/m13_aarch64_neon_metal_test.aln. ALIEN_ML_METAL_RT=<path> tests a
 ;;; prebuilt daemon and skips the builds.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.math_pure :as m)
-(import exp.ml.runtime :as rt)
-(import exp.ml.metal_rt :as mtl)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.math_pure :as m)
+(import ml.runtime :as rt)
+(import ml.metal_rt :as mtl)
 
 ;; ---------------------------------------------------------------------------
 ;; 1. Assertions and process helpers
@@ -615,7 +615,7 @@
         (disp (read-file "ext/ml/rt_metal_dispatch.h"))
         (cmn (read-file "ext/ml/rt_common.h"))
         (hdr (read-file "ext/ml/rt_metal_ops.h"))
-        (rta (read-file "lib/exp/ml/runtime_build.aln")))
+        (rta (read-file "lib/ml/runtime_build.aln")))
     (expect-contains! "alien_ml_rt.c" rtc "#include \"rt_metal_dispatch.h\"")
     (expect-contains! "alien_ml_rt.c" rtc "rt_mtl_handle_line(st, fd, req_id, verb, toks, ntoks)")
     (expect-contains! "alien_ml_rt.c" rtc "rt_mtl_exec_compute(st, toks, ntoks")

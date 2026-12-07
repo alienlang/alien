@@ -11,9 +11,9 @@
 ;;; COMMIT only once its record is logged.
 
 (import result :as res)
-(import exp.db.acr_2pc :as tpc)
-(import exp.db.acr_raft_2pc :as ha)
-(import exp.testkit :as tk)
+(import db.acr_2pc :as tpc)
+(import db.acr_raft_2pc :as ha)
+(import testkit :as tk)
 
 ;; Print a failure diagnostic and return nil when ok is false.
 (def- chk ((name str) (ok bool)) -> bool !io

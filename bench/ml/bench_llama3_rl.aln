@@ -7,12 +7,12 @@
 ;;;   --mode bench-grpo --ckpt-dir DIR [--prompts 2] [--group 8] [--plen 64] [--gen 64] [--warmup 1] [--steps 3]
 ;;;   --mode bench-dpo  --ckpt-dir DIR [--pairs 4] [--seq 256] [--warmup 1] [--steps 3]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.llama3_qlora :as ql)
-(import exp.ml.llama3_rl_posttrain :as rl)
+(import str :as s)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.llama3_qlora :as ql)
+(import ml.llama3_rl_posttrain :as rl)
 
 ;; Median of per-step timings (-1.0 when no step ran, since s/median-f64 returns (? f64)).
 (def- med-ms ((xs (list f64))) -> f64

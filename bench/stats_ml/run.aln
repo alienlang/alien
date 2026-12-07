@@ -3,9 +3,9 @@
 ;;; STATS_ML_BEFORE_BIN (prebuilt baseline), and STATS_ML_BEFORE_LBFGS_BIN (baseline library, current callback).
 ;;; Each enabled arm is verified on all outputs before any timed round for that workload.
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.stats_num :as n)
+(import sh :as sh)
+(import str :as s)
+(import stats_num :as n)
 
 ;; Keeps process setup out of the algorithms' own monotonic timing windows.
 (struct Arm (name str) (command (list str)) (alien bool))

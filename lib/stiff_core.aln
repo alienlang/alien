@@ -1,0 +1,617 @@
+;;; Shared checked controls, Jacobians and compact LU for the library stiff integrators.
+(module stiff_core
+  (import result :as r)
+  (import ode_core :as oc)
+  (export StiffLimits StiffOpts Controls StiffRun Rhs
+    stiff-limits stiff-default-limits stiff-options stiff-tolerances
+    limits-lanes limits-steps checked-options step-end stiff-run
+    finite-state? valid-span? finite-rhs jacobian initial-step next-step underflow?
+    newton-tolerance consistent-row?
+    Lu lu-factor lu-solve)
+
+  ;; The budget applies to individual packed buffers and total integration attempts.
+  (struct StiffLimits (lanes int) (steps int))
+
+  ;; First=0 selects an automatic initial step; minimum=maximum=first selects fixed steps.
+  (struct StiffOpts (rtol f64) (atol f64) (first f64) (minimum f64) (maximum f64))
+
+  ;; Checked controls in the order rtol, atol, first, minimum, maximum.
+  (type Controls (tuple f64 f64 f64 f64 f64))
+
+  ;; Success: time, state, accepted/rejected steps, Jacobians, and factorizations (Radau counts pairs).
+  (type StiffRun (tuple f64 f64-vec int int int int))
+
+  ;; A pure RHS or Jacobian callback. Jacobians use the documented packed layout.
+  (type Rhs (fn (f64 f64-vec) f64-vec))
+
+  ;; Reifies a type already checked by a representation predicate.
+  (def- (narrow a b) ((x a)) -> b (let ((k 1)) (at (vec 0 x) k)))
+
+  ;; IEEE finiteness (x - x is zero exactly for finite x), as ode_core/finite-p. The scalar leaves are
+  ;; private macros, so hot loops spend no call or cross-module boxing on them.
+  (defmacro fin? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
+  ;; Magnitude with ode_core/absf semantics (negative zero is returned unchanged).
+  ;; A bare argument symbol is returned through x - 0 (an exact identity, signed zero included) so that a parameter
+  ;; never escapes into a value position, which would cost it the unboxed calling convention.
+  (defmacro absf (x)
+    (if (symbolp x) `(if (f64< ,x 0.0) (f64- 0.0 ,x) (f64- ,x 0.0))
+      `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#))))
+
+  ;; Larger value with ode_core/maxf semantics: b when either is NaN.
+  (defmacro maxf (a b)
+    `(let ((a# ,(if (symbolp a) `(f64- ,a 0.0) a)) (b# ,(if (symbolp b) `(f64- ,b 0.0) b))) (if (f64> a# b#) a# b#)))
+
+  ;; Smaller value with ode_core/minf semantics: b when either is NaN.
+  (defmacro minf (a b)
+    `(let ((a# ,(if (symbolp a) `(f64- ,a 0.0) a)) (b# ,(if (symbolp b) `(f64- ,b 0.0) b))) (if (f64< a# b#) a# b#)))
+
+  ;; Reads a boxed record field as a proven f64 through the exact identity x - 0, so private callees keep their
+  ;; unboxed calling convention.
+  (defmacro raw (x) `(f64- ,x 0.0))
+
+  ;; Inclusive IEEE comparison; false when either operand is NaN.
+  (defmacro f64-le (a b) `(let ((a# ,a) (b# ,b)) (or (f64< a# b#) (f64= a# b#))))
+
+  ;; Inclusive IEEE comparison; false when either operand is NaN.
+  (defmacro f64-ge (a b) `(let ((a# ,a) (b# ,b)) (or (f64> a# b#) (f64= a# b#))))
+
+  ;; Scans lanes [i, n) for a NaN or an infinity (x - x is zero exactly for finite x).
+  (def- finite-from? ((v f64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) t)
+      ((let ((x (f64-vec-ref v i))) (f64= (f64- x x) 0.0)) (finite-from? v (fx+ i 1) n))
+      (t nil)))
+
+  ;; Every lane is finite: short vectors are scanned directly, longer ones take one SIMD sum first and scan
+  ;; only when the sum is not finite (it may overflow even though every lane is finite).
+  (def- vec-finite? ((v f64-vec)) -> bool
+    (let ((n (f64-vec-len v)))
+      (if (fx<= n 16) (finite-from? v 0 n) (or (fin? (f64-vec-sum v)) (finite-from? v 0 n)))))
+
+  ;; A callback or packed buffer is usable only with exactly n lanes, all finite.
+  (def- rhs-ok? ((v f64-vec) (n i64)) -> bool
+    (and (fx= (f64-vec-len v) n) (vec-finite? v)))
+
+  ;; Rejects budgets that cannot safely index runtime vectors or count attempts.
+  (def stiff-limits ((lanes int) (steps int)) -> (r/Result StiffLimits str)
+    (if (and (fixnump lanes) (fixnump steps) (fx> lanes 0) (fx<= lanes 33554432) (fx> steps 0) (fx<= steps 33554432))
+      (r/Ok (make-stifflimits lanes steps))
+      (r/Err "stiff: invalid limits")))
+
+  ;; Default budgets accommodate ordinary dense and large narrow-banded systems.
+  (def stiff-default-limits () -> StiffLimits
+    (make-stifflimits 1048576 100000))
+
+  ;; A struct tag alone is not proof that a parsed vector has the expected fields.
+  (def- (valid-limits? a) ((x a)) -> bool
+    (and (vecp x) (fx= (len x) 3) (eq (at x 0) '__struct_stiff_core/stifflimits)
+      (let ((lanes (at x 1)) (steps (at x 2)))
+        (and (fixnump lanes) (fixnump steps)
+          (fx> lanes 0) (fx<= lanes 33554432) (fx> steps 0) (fx<= steps 33554432)))))
+
+  ;; Returns a fixnum budget only after checking the whole policy record.
+  (def (limits-lanes a) ((x a)) -> i64
+    (if (and (vecp x) (valid-limits? x)) (let ((v (at x 1))) (if (fixnump v) v 0)) 0))
+
+  ;; Returns a fixnum budget only after checking the whole policy record.
+  (def (limits-steps a) ((x a)) -> i64
+    (if (and (vecp x) (valid-limits? x)) (let ((v (at x 2))) (if (fixnump v) v 0)) 0))
+
+  ;; Accepts only finite scale and step controls; no hidden infinity sentinel is needed.
+  (def stiff-options ((rtol f64) (atol f64) (first f64) (minimum f64) (maximum f64)) -> (r/Result StiffOpts str)
+    (if (and (fin? rtol) (f64> rtol 0.0) (f64-le rtol 1.0) (fin? atol) (f64> atol 0.0)
+          (fin? first) (fin? minimum) (fin? maximum) (f64-ge first 0.0)
+          (f64-ge minimum 0.0) (f64> maximum 0.0) (f64-le minimum maximum)
+          (or (f64= first 0.0) (and (f64-ge first minimum) (f64-le first maximum))))
+      (r/Ok (make-stiffopts rtol atol first minimum maximum))
+      (r/Err "stiff: invalid tolerances or step bounds")))
+
+  ;; Sets only the error tolerance, leaving step selection to the integrator.
+  (def stiff-tolerances ((rtol f64) (atol f64)) -> (r/Result StiffOpts str)
+    (stiff-options rtol atol 0.0 0.0 1.7976931348623157e308))
+
+  ;; Converts validated policy fields into internal controls without exporting raw accessors.
+  (def (checked-options a) ((x a)) -> (r/Result Controls str)
+    (if (and (vecp x) (fx= (len x) 6) (eq (at x 0) '__struct_stiff_core/stiffopts)
+          (f64p (at x 1)) (f64p (at x 2)) (f64p (at x 3)) (f64p (at x 4)) (f64p (at x 5)))
+      (match (stiff-options (f64 (at x 1)) (f64 (at x 2)) (f64 (at x 3)) (f64 (at x 4)) (f64 (at x 5)))
+        ((r/Err e) (r/Err e))
+        ((r/Ok o)
+         (let (((v Controls) (vec (stiffopts-rtol o) (stiffopts-atol o) (stiffopts-first o)
+                               (stiffopts-minimum o) (stiffopts-maximum o))))
+           (r/Ok v))))
+      (r/Err "stiff: malformed options")))
+
+  ;; Publishes a finite endpoint and bounded counters, not unchecked raw constructor fields.
+  (def stiff-run ((time f64) (state f64-vec) (accepted int) (rejected int) (jacobians int) (factorizations int)) -> (r/Result StiffRun str)
+    (if (and (fixnump accepted) (fixnump rejected) (fixnump jacobians) (fixnump factorizations)
+          (fx>= accepted 0) (fx<= accepted 33554432) (fx>= rejected 0) (fx<= rejected 33554432)
+          (fx>= jacobians 0) (fx<= jacobians 67108864) (fx>= factorizations 0) (fx<= factorizations 67108864)
+          (fin? time) (finite-state? state 33554432))
+      (let (((out StiffRun) (vec time state accepted rejected jacobians factorizations))) (r/Ok out))
+      (r/Err "stiff: invalid endpoint")))
+
+  ;; Tests time endpoints as well as their representable difference.
+  (def valid-span? ((a f64) (b f64)) -> bool
+    (and (fin? a) (fin? b) (fin? (f64- b a))))
+
+  ;; Never calls user code with an invalid state or an overflowing stage time.
+  (def finite-rhs ((f Rhs) (time f64) (y f64-vec)) -> (r/Result f64-vec str)
+    (if (not (and (fin? time) (vec-finite? y)))
+      (r/Err "stiff: unrepresentable stage")
+      (let ((v (f time y)))
+        (if (rhs-ok? v (f64-vec-len y)) (r/Ok v) (r/Err "stiff: invalid RHS output")))))
+
+  ;; Checks state length before scanning its lanes.
+  (def finite-state? ((y f64-vec) (cap int)) -> bool
+    (and (fixnump cap) (fx> (f64-vec-len y) 0) (fx<= (f64-vec-len y) cap) (vec-finite? y)))
+
+  ;; Chooses the next representable endpoint in either direction without overshooting.
+  (def step-end ((t0 f64) (t1 f64) (h f64)) -> f64
+    (let ((left (absf (f64- t1 t0))))
+      (if (f64-ge h left) t1
+        (let ((x (if (f64> t1 t0) (f64+ t0 h) (f64- t0 h))))
+          (if (if (f64> t1 t0) (f64-ge x t1) (f64-le x t1)) t1 x)))))
+
+  ;; Chooses a signed-span-bounded automatic step that can advance even on a large clock.
+  (def initial-step ((t0 f64) (t1 f64) (o Controls) (fallback f64)) -> f64
+    (minf (absf (f64- t1 t0))
+      (if (f64> (at o 2) 0.0) (at o 2)
+        (minf (at o 4) (maxf (at o 3) (maxf fallback (oc/min-step t0)))))))
+
+  ;; Keeps fixed steps at their specified magnitude, not the last rounded clock difference.
+  (def next-step ((o Controls) (proposed f64)) -> f64
+    (maxf (at o 3) (minf (at o 4) proposed)))
+
+  ;; Only an endpoint-clamped remainder after progress may be shorter than the minimum.
+  (def underflow? ((t0 f64) (t1 f64) (end f64) (proposed f64) (minimum f64) (accepted int)) -> bool
+    (or (not (fixnump accepted)) (f64= t0 t1) (f64< proposed minimum)
+      (and (fx= accepted 0) (f64= t1 end) (f64< (absf (f64- t1 t0)) minimum))))
+
+  ;; Raises the correction threshold only enough to account for floating-point resolution.
+  (def newton-tolerance ((rtol f64)) -> f64
+    (maxf (f64/ 2.220446049250313e-15 rtol) (minf 0.03 (f64sqrt rtol))))
+
+  ;; Uses the maximum row coefficient to avoid overflow and preserve equation-unit invariance.
+  (def- row-scale ((j f64-vec) (off i64) (k i64) (dim i64) (scale f64)) -> f64
+    (if (fx= k dim) scale
+      (row-scale j off (fx+ k 1) dim (maxf scale (absf (f64-vec-ref j (fx+ off k)))))))
+
+  ;; Maps a state tolerance box into this row of a locally linearized constraint.
+  (def- row-budget ((j f64-vec) (y f64-vec) (off i64) (k i64) (dim i64) (scale f64)
+                    (rtol f64) (atol f64) (acc f64)) -> f64
+    (if (fx= k dim) acc
+      (let* ((w (f64/ (absf (f64-vec-ref j (fx+ off k))) scale))
+             (ytol (f64+ atol (f64* rtol (absf (f64-vec-ref y k))))))
+        (row-budget j y off (fx+ k 1) dim scale rtol atol (f64+ acc (f64* w ytol))))))
+
+  ;; Tests the scaled residual using state tolerances and an eight-epsilon rounding allowance.
+  (def consistent-row? ((j f64-vec) (y f64-vec) (row int) (residual f64) (rtol f64) (atol f64)) -> bool
+    (let ((dim (f64-vec-len y)))
+      (and (fixnump row) (fx>= row 0) (fx< row dim) (fx= (f64-vec-len j) (fx* dim dim))
+        (fin? residual) (fin? rtol) (fin? atol)
+        (f64-ge rtol 0.0) (f64-ge atol 0.0)
+        (or (f64= residual 0.0)
+          (let* ((off (fx* row dim)) (scale (row-scale j off 0 dim 0.0)))
+            (and (fin? scale) (f64> scale 0.0)
+              (let ((err (f64/ (absf residual) scale))
+                    (tol (row-budget j y off 0 dim scale (maxf rtol 1.7763568394002505e-15) atol 0.0)))
+                (and (fin? err) (fin? tol) (f64-le err tol)))))))))
+
+  ;; Scales the finite-difference increment by the caller's state units, including at zero.
+  (def- perturb ((x f64) (atol f64)) -> f64
+    (let* ((d (maxf 4.9406564584124654e-324 (f64* 1.4901161193847656e-8 (maxf (absf x) atol))))
+           (a (if (f64> x 1.0) (f64- x d) (f64+ x d))))
+      (if (fin? a) a (f64- x d))))
+
+  ;; Copies the current color's columns into one simultaneous finite-difference probe.
+  (def- probe ((y f64-vec) (v !f64-vec) (j i64) (stride i64) (n i64) (atol f64)) -> f64-vec
+    (if (fx>= j n) v
+      (probe y (f64-vec-set v j (perturb (f64-vec-ref y j) atol)) (fx+ j stride) stride n atol)))
+
+  ;; Lower and upper bounds are fixnums derived from a checked problem.
+  (def- imin ((a i64) (b i64)) -> i64 (if (fx< a b) a b))
+
+  ;; Lower and upper bounds are fixnums derived from a checked problem.
+  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+
+  ;; Maps a Jacobian entry to row-major dense or row-aligned band storage.
+  (def- jac-index ((i i64) (j i64) (w i64) (lo i64)) -> i64
+    (fx+ (fx* i w) (if (fx< lo 0) j (fx+ lo (fx- j i)))))
+
+  ;; Scatters one color; its columns do not overlap in any active row.
+  (def- scatter ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec)
+                 (j i64) (i i64) (w i64) (lo i64) (hi i64) (n i64)) -> !f64-vec
+    (cond
+      ((fx>= j n) v)
+      ((fx> i (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ j lo))))
+       (let ((j1 (fx+ j w))) (scatter v yp y fp f0 j1 (if (fx< lo 0) 0 (imax 0 (fx- j1 hi))) w lo hi n)))
+      (t (let ((d (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
+           (scatter (f64-vec-set v (jac-index i j w lo) (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) d))
+             yp y fp f0 j (fx+ i 1) w lo hi n)))))
+
+  ;; Checks an affine buffer after ownership has been surrendered by its caller.
+  (def- finish-jacobian ((v f64-vec)) -> (r/Result f64-vec str)
+    (if (vec-finite? v) (r/Ok v) (r/Err "stiff: nonfinite finite difference")))
+
+  ;; First row of column j that the dense or band layout stores.
+  (def- first-row ((j i64) (lo i64) (hi i64)) -> i64 (if (fx< lo 0) 0 (imax 0 (fx- j hi))))
+
+  ;; Last stored row of column j.
+  (def- last-row ((j i64) (lo i64) (n i64)) -> i64 (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ j lo))))
+
+  ;; True when no stored row changed by more than four ulps of its own magnitude: the probe was lost to rounding.
+  (def- lost-rows? ((fp f64-vec) (f0 f64-vec) (i i64) (last i64)) -> bool
+    (or (fx> i last)
+      (let ((a (f64-vec-ref f0 i)) (b (f64-vec-ref fp i)))
+        (and (f64-le (absf (f64- b a)) (f64* 8.881784197001252e-16 (maxf (absf a) (absf b))))
+          (lost-rows? fp f0 (fx+ i 1) last)))))
+
+  ;; Columns of one color whose probe was lost in every stored row.
+  (def- lost-columns ((fp f64-vec) (f0 f64-vec) (cols (list i64)) (lo i64) (hi i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (null cols) acc
+      (let ((j (car cols)))
+        (lost-columns fp f0 (cdr cols) lo hi n (if (lost-rows? fp f0 (first-row j lo hi) (last-row j lo n)) (cons j acc) acc)))))
+
+  ;; Lists the columns j, j+w, ... of one color.
+  (def- color-columns ((j i64) (w i64) (n i64) (acc (list i64))) -> (list i64)
+    (if (fx>= j n) acc (color-columns (fx+ j w) w n (cons j acc))))
+
+  ;; The ordinary increment of a column at state x (perturb's step).
+  (def- base-step ((x f64) (atol f64)) -> f64
+    (maxf 4.9406564584124654e-324 (f64* 1.4901161193847656e-8 (maxf (absf x) atol))))
+
+  ;; The widest allowed probe, sqrt(eps) max(||y||_inf, 1): still a small step on the scale of the whole state.
+  (def- widen-cap ((y f64-vec) (i i64) (best f64)) -> f64
+    (if (fx= i (f64-vec-len y)) (f64* 1.4901161193847656e-8 (maxf best 1.0))
+      (widen-cap y (fx+ i 1) (maxf best (absf (f64-vec-ref y i))))))
+
+  ;; Columns whose previous increment (the ordinary one widened by m / 2^16) was still below the cap; a column whose
+  ;; own state already sets the scale of the whole state is never widened.
+  (def- below-cap ((y f64-vec) (cols (list i64)) (atol f64) (m f64) (cap f64) (acc (list i64))) -> (list i64)
+    (if (null cols) acc
+      (let ((j (car cols)))
+        (below-cap y (cdr cols) atol m cap
+          (if (f64< (f64* (base-step (f64-vec-ref y j) atol) (f64* m 1.52587890625e-5)) cap) (cons j acc) acc)))))
+
+  ;; Probes the listed columns with their ordinary increments widened by m, capped at cap, and moved away from zero so
+  ;; a probe never changes the sign of its coordinate.
+  (def- widened ((y f64-vec) (v !f64-vec) (cols (list i64)) (atol f64) (m f64) (cap f64)) -> f64-vec
+    (if (null cols) v
+      (let* ((j (car cols)) (x (f64-vec-ref y j)) (d (minf cap (f64* (base-step x atol) m)))
+             (a (if (f64< x 0.0) (f64- x d) (f64+ x d))))
+        (widened y (f64-vec-set v j (if (fin? a) a (if (f64< x 0.0) (f64+ x d) (f64- x d)))) (cdr cols) atol m cap))))
+
+  ;; True when every stored row of column j gets a finite difference quotient from this probe.
+  (def- quotients-finite? ((yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (j i64) (i i64) (last i64)) -> bool
+    (or (fx> i last)
+      (and (fin? (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
+           (quotients-finite? yp y fp f0 j (fx+ i 1) last))))
+
+  ;; Listed columns whose probe quotients are all finite; any other column keeps its previous finite probe.
+  (def- finite-columns ((yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (cols (list i64)) (lo i64) (hi i64) (n i64)
+                        (acc (list i64))) -> (list i64)
+    (if (null cols) acc
+      (let ((j (car cols)))
+        (finite-columns yp y fp f0 (cdr cols) lo hi n
+          (if (quotients-finite? yp y fp f0 j (first-row j lo hi) (last-row j lo n)) (cons j acc) acc)))))
+
+  ;; Rewrites one column's stored rows from a probe, with scatter's quotient.
+  (def- scatter-column ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (j i64) (i i64) (last i64)
+                        (w i64) (lo i64)) -> !f64-vec
+    (if (fx> i last) v
+      (let ((d (f64- (f64-vec-ref yp j) (f64-vec-ref y j))))
+        (scatter-column (f64-vec-set v (jac-index i j w lo) (f64/ (f64- (f64-vec-ref fp i) (f64-vec-ref f0 i)) d))
+          yp y fp f0 j (fx+ i 1) last w lo))))
+
+  ;; Rewrites every listed column; columns of one color never share a stored row.
+  (def- scatter-columns ((v !f64-vec) (yp f64-vec) (y f64-vec) (fp f64-vec) (f0 f64-vec) (cols (list i64))
+                         (w i64) (lo i64) (hi i64) (n i64)) -> !f64-vec
+    (if (null cols) v
+      (let ((j (car cols)))
+        (scatter-columns (scatter-column v yp y fp f0 j (first-row j lo hi) (last-row j lo n) w lo) yp y fp f0 (cdr cols)
+          w lo hi n))))
+
+  ;; A probe scaled by a small state or by atol can vanish next to larger terms of the same RHS row (an algebraic
+  ;; sum y1 + y2 + y3 - 1 at y2 = 0, say), which silently zeroes a real derivative. A lost column whose increment is
+  ;; below the cap sqrt(eps) max(||y||_inf, 1) is probed again 2^16, 2^32 and then 2^48 times wider, never past the
+  ;; cap, until a row resolves. A column keeps its last finite quotients, so an exact zero column stays zero and a
+  ;; probe whose quotient overflows changes nothing; columns resolved by the ordinary probe never take this path.
+  (def- widen ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (cols (list i64)) (m f64) (cap f64)
+               (w i64) (lo i64) (hi i64) (n i64) (atol f64)) -> !f64-vec
+    (let ((live (below-cap y cols atol m cap nil)))
+      (if (or (null live) (f64> m 3.0e14)) v
+        (let ((yp (widened y (f64-vec-scale y 1.0) live atol m cap)))
+          (match (finite-rhs f time yp)
+            ((r/Err _e) (if (null (cdr live)) v (widen-each f time y f0 v live m cap w lo hi n atol)))
+            ((r/Ok fp)
+             (let ((ok (finite-columns yp y fp f0 live lo hi n nil)))
+               (widen f time y f0 (scatter-columns v yp y fp f0 ok w lo hi n) (lost-columns fp f0 ok lo hi n nil)
+                 (f64* m 65536.0) cap w lo hi n atol))))))))
+
+  ;; After a shared widened probe fails, widens each column on its own, so a column whose wider probe leaves the
+  ;; RHS domain cannot stop the others of its color.
+  (def- widen-each ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (cols (list i64)) (m f64) (cap f64)
+                    (w i64) (lo i64) (hi i64) (n i64) (atol f64)) -> !f64-vec
+    (if (null cols) v
+      (widen-each f time y f0 (widen f time y f0 v (list (car cols)) m cap w lo hi n atol) (cdr cols) m cap w lo hi n
+        atol)))
+
+  ;; Evaluates all disjoint probe colors with the same base derivative, widening any lost probe.
+  (def- color ((f Rhs) (time f64) (y f64-vec) (f0 f64-vec) (v !f64-vec) (j i64) (w i64) (lo i64) (hi i64) (n i64) (atol f64))
+      -> (r/Result f64-vec str)
+    (if (fx>= j (imin w n))
+      (finish-jacobian v)
+      (let ((yp (probe y (f64-vec-scale y 1.0) j w n atol)))
+        (match (finite-rhs f time yp)
+          ((r/Err e) (r/Err e))
+          ((r/Ok fp)
+           (let (((v1 !f64-vec) (scatter v yp y fp f0 j (first-row j lo hi) w lo hi n))
+                 (lost (lost-columns fp f0 (color-columns j w n nil) lo hi n nil)))
+             (color f time y f0 (if (null lost) v1 (widen f time y f0 v1 lost 65536.0 (widen-cap y 0 0.0) w lo hi n atol))
+               (fx+ j 1) w lo hi n atol)))))))
+
+  ;; Validates dense (-1,-1) and banded layouts; every product fits in a fixnum.
+  (def- layout-width ((n i64) (lo int) (hi int)) -> i64
+    (cond ((not (and (fixnump lo) (fixnump hi) (fx> n 0))) 0)
+      ((and (fx= lo -1) (fx= hi -1)) n)
+      ((and (fx>= lo 0) (fx>= hi 0) (fx< lo n) (fx< hi n)) (fx+ 1 (fx+ lo hi)))
+      (t 0)))
+
+  ;; Supplies a checked exact or colored finite-difference Jacobian without over-budget allocation.
+  (def jacobian ((f Rhs) (jf Rhs) (exact bool) (time f64) (y f64-vec) (f0 f64-vec) (lo int) (hi int) (cap int) (atol f64))
+      -> (r/Result f64-vec str)
+    (let* ((n (f64-vec-len y)) (w (layout-width n lo hi)) (size (fx* n w)))
+      (cond
+        ((not (and (fixnump cap) (fixnump lo) (fixnump hi) (fx<= cap 33554432) (fx> w 0) (fx<= size cap)
+                (rhs-ok? f0 n) (vec-finite? y) (fin? time) (fin? atol) (f64> atol 0.0))) (r/Err "stiff: invalid Jacobian layout or input"))
+        (exact (let ((v (jf time y))) (if (rhs-ok? v size) (r/Ok v) (r/Err "stiff: invalid Jacobian output"))))
+        (t (let (((l i64) (narrow lo)) ((u i64) (narrow hi)))
+             (color f time y f0 (f64-vec-make size 0.0) 0 w l u n atol))))))
+
+  ;; Factor storage: entries interleaved by scalar/complex lane, and interleaved row swap indices.
+  (type Lu (pair f64-vec i64-vec))
+
+  ;; Dense storage has no padding; band storage reserves lo extra diagonals above the user band.
+  (def- fact-index ((i i64) (j i64) (w i64) (lo i64) (lanes i64)) -> i64
+    (fx* lanes (jac-index i j w lo)))
+
+  ;; Copies a cell with exactly one affine owner across the real/complex branch.
+  (def- copy-cell ((src f64-vec) (dst !f64-vec) (p i64) (q i64) (lanes i64)) -> !f64-vec
+    (if (fx= lanes 1) (f64-vec-set dst q (f64-vec-ref src p))
+      (f64-vec-set (f64-vec-set dst q (f64-vec-ref src p)) (fx+ q 1) (f64-vec-ref src (fx+ p 1)))))
+
+  ;; Copies active entries only, ignoring user-provided band padding.
+  (def- expand ((src f64-vec) (dst !f64-vec) (i i64) (j i64) (n i64) (w i64) (wf i64)
+                (lo i64) (hi i64) (lanes i64)) -> !f64-vec
+    (cond ((fx= i n) dst)
+      ((fx> j (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ i hi))))
+       (let ((i1 (fx+ i 1))) (expand src dst i1 (if (fx< lo 0) 0 (imax 0 (fx- i1 lo))) n w wf lo hi lanes)))
+      (t (expand src (copy-cell src dst (fact-index i j w lo lanes) (fact-index i j wf lo lanes) lanes)
+           i (fx+ j 1) n w wf lo hi lanes))))
+
+  ;; Last row that column k of the lower factor reaches; a band keeps at most lo subdiagonals.
+  (def- low-last ((k i64) (n i64) (lo i64)) -> i64
+    (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ k lo))))
+
+  ;; Last column of row k in U, including the pivot fill above the user band.
+  (def- up-last ((k i64) (n i64) (lo i64) (hi i64)) -> i64
+    (if (fx< lo 0) (fx- n 1) (imin (fx- n 1) (fx+ k (fx+ lo hi)))))
+
+  ;; One row down the same column is wf cells in dense storage and wf-1 in row-aligned band storage.
+  (def- col-stride ((wf i64) (lo i64)) -> i64
+    (if (fx< lo 0) wf (fx- wf 1)))
+
+  ;; Scans a real column for the first entry of strictly largest magnitude; the buffer stays owned by the caller.
+  (def- pivot-re ((a &f64-vec) (i i64) (last i64) (q i64) (stride i64) (best i64) (mag f64)) -> i64
+    (if (fx> i last) best
+      (let ((x (absf (f64-vec-ref a q))))
+        (if (f64> x mag) (pivot-re a (fx+ i 1) last (fx+ q stride) stride i x)
+          (pivot-re a (fx+ i 1) last (fx+ q stride) stride best mag)))))
+
+  ;; Complex magnitude for pivoting is the larger component magnitude, so no square can overflow.
+  (def- pivot-co ((a &f64-vec) (i i64) (last i64) (q i64) (stride i64) (best i64) (mag f64)) -> i64
+    (if (fx> i last) best
+      (let ((x (maxf (absf (f64-vec-ref a q)) (absf (f64-vec-ref a (fx+ q 1))))))
+        (if (f64> x mag) (pivot-co a (fx+ i 1) last (fx+ q stride) stride i x)
+          (pivot-co a (fx+ i 1) last (fx+ q stride) stride best mag)))))
+
+  ;; Swaps the active trailing real segments of two rows, cell by cell from lanes u and v.
+  (def- swap-row-re ((a !f64-vec) (u i64) (v i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx> j end) a
+      (let ((x (f64-vec-ref a u)) (y (f64-vec-ref a v)))
+        (swap-row-re (f64-vec-set (f64-vec-set a u y) v x) (fx+ u 1) (fx+ v 1) (fx+ j 1) end))))
+
+  ;; Swaps the active trailing complex segments of two rows; prior L multipliers stay in place.
+  (def- swap-row-co ((a !f64-vec) (u i64) (v i64) (j i64) (end i64)) -> !f64-vec
+    (if (fx> j end) a
+      (let ((x (f64-vec-ref a u)) (y (f64-vec-ref a v)) (p (f64-vec-ref a (fx+ u 1))) (q (f64-vec-ref a (fx+ v 1))))
+        (swap-row-co (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a u y) v x) (fx+ u 1) q) (fx+ v 1) p)
+          (fx+ u 2) (fx+ v 2) (fx+ j 1) end))))
+
+  ;; Stores (ar + i ai) / (br + i bi) at lanes u and u+1 through a scaled denominator instead of |b|^2.
+  (def- cdiv-store ((x !f64-vec) (u i64) (ar f64) (ai f64) (br f64) (bi f64)) -> !f64-vec
+    (let* ((s (maxf (absf br) (absf bi))) (p (f64/ br s)) (q (f64/ bi s)) (r (f64/ ar s)) (t0 (f64/ ai s))
+           (d (f64+ (f64* p p) (f64* q q))))
+      (f64-vec-set (f64-vec-set x u (f64/ (f64+ (f64* r p) (f64* t0 q)) d)) (fx+ u 1) (f64/ (f64- (f64* t0 p) (f64* r q)) d))))
+
+  ;; Subtracts multiplier m times the pivot row (from lane v) from the row at lane u over real columns (k, end].
+  (def- elim-row-re ((a !f64-vec) (u i64) (v i64) (j i64) (end i64) (m f64)) -> !f64-vec
+    (if (fx> j end) a
+      (elim-row-re (f64-vec-set a u (f64- (f64-vec-ref a u) (f64* m (f64-vec-ref a v)))) (fx+ u 1) (fx+ v 1) (fx+ j 1) end m)))
+
+  ;; Complex row update with explicit scalar arithmetic, keeping the exact operation order on every target.
+  (def- elim-row-co ((a !f64-vec) (u i64) (v i64) (j i64) (end i64) (mr f64) (mi f64)) -> !f64-vec
+    (if (fx> j end) a
+      (let* ((yr (f64-vec-ref a v)) (yi (f64-vec-ref a (fx+ v 1)))
+             (re (f64- (f64-vec-ref a u) (f64- (f64* mr yr) (f64* mi yi))))
+             (im (f64- (f64-vec-ref a (fx+ u 1)) (f64+ (f64* mr yi) (f64* mi yr)))))
+        (elim-row-co (f64-vec-set (f64-vec-set a u re) (fx+ u 1) im) (fx+ u 2) (fx+ v 2) (fx+ j 1) end mr mi))))
+
+  ;; Doolittle elimination of the real rows below pivot k, storing each multiplier in place of its L entry.
+  (def- elim-re ((a !f64-vec) (i i64) (last i64) (k i64) (end i64) (wf i64) (lo i64) (br f64)) -> !f64-vec
+    (if (fx> i last) a
+      (let* ((p (fact-index i k wf lo 1)) (m (f64/ (f64-vec-ref a p) br)) ((a1 !f64-vec) (f64-vec-set a p m)))
+        (elim-re (elim-row-re a1 (fx+ p 1) (fact-index k (fx+ k 1) wf lo 1) (fx+ k 1) end m) (fx+ i 1) last k end wf lo br))))
+
+  ;; Complex elimination below pivot k, including pivot fill above the original U band.
+  (def- elim-co ((a !f64-vec) (i i64) (last i64) (k i64) (end i64) (wf i64) (lo i64) (br f64) (bi f64)) -> !f64-vec
+    (if (fx> i last) a
+      (let* ((p (fact-index i k wf lo 2)) (ar (f64-vec-ref a p)) (ai (f64-vec-ref a (fx+ p 1)))
+             ((a1 !f64-vec) (cdiv-store a p ar ai br bi)) (mr (f64-vec-ref a1 p)) (mi (f64-vec-ref a1 (fx+ p 1))))
+        (elim-co (elim-row-co a1 (fx+ p 2) (fact-index k (fx+ k 1) wf lo 2) (fx+ k 1) end mr mi) (fx+ i 1) last k end wf lo br bi))))
+
+  ;; Publishes only finite factor buffers after the affine workspace is complete.
+  (def- finish-factor ((a f64-vec) (p i64-vec)) -> (r/Result Lu str)
+    (if (vec-finite? a) (r/Ok (cons a p)) (r/Err "stiff: nonfinite LU factor")))
+
+  ;; One partial pivot per real column; singular or nonrepresentable pivots fail closed.
+  (def- factor-re ((a !f64-vec) (piv !i64-vec) (k i64) (n i64) (wf i64) (lo i64) (hi i64)) -> (r/Result Lu str)
+    (if (fx= k n) (finish-factor a piv)
+      (let* ((last (low-last k n lo)) (q (fact-index k k wf lo 1))
+             (p (pivot-re a k last q (col-stride wf lo) k -1.0)) (end (up-last k n lo hi))
+             (pq (fact-index p k wf lo 1)) (br (f64-vec-ref a pq)))
+        (if (or (f64= br 0.0) (not (fin? br)))
+          (r/Err "stiff: singular or nonfinite Newton matrix")
+          (let (((a1 !f64-vec) (if (fx= k p) a (swap-row-re a q pq k end))))
+            (factor-re (elim-re a1 (fx+ k 1) last k end wf lo br) (i64-vec-set piv k p) (fx+ k 1) n wf lo hi))))))
+
+  ;; One partial pivot per complex column, interleaved real and imaginary lanes.
+  (def- factor-co ((a !f64-vec) (piv !i64-vec) (k i64) (n i64) (wf i64) (lo i64) (hi i64)) -> (r/Result Lu str)
+    (if (fx= k n) (finish-factor a piv)
+      (let* ((last (low-last k n lo)) (q (fact-index k k wf lo 2))
+             (p (pivot-co a k last q (fx* 2 (col-stride wf lo)) k -1.0)) (end (up-last k n lo hi))
+             (pq (fact-index p k wf lo 2)) (br (f64-vec-ref a pq)) (bi (f64-vec-ref a (fx+ pq 1))))
+        (if (or (and (f64= br 0.0) (f64= bi 0.0)) (not (and (fin? br) (fin? bi))))
+          (r/Err "stiff: singular or nonfinite Newton matrix")
+          (let (((a1 !f64-vec) (if (fx= k p) a (swap-row-co a q pq k end))))
+            (factor-co (elim-co a1 (fx+ k 1) last k end wf lo br bi) (i64-vec-set piv k p) (fx+ k 1) n wf lo hi))))))
+
+  ;; Calculates the factor width without conflating compact and padded bands.
+  (def- factor-width ((width i64) (lo i64)) -> i64
+    (if (or (fx<= width 0) (fx< lo 0)) width (fx+ width lo)))
+
+  ;; Selects the real or complex elimination kernel for a validated private workspace.
+  (def- factor ((a !f64-vec) (n i64) (wf i64) (lo i64) (hi i64) (lanes i64)) -> (r/Result Lu str)
+    (if (fx= lanes 1) (factor-re a (i64-vec-make n 0) 0 n wf lo hi) (factor-co a (i64-vec-make n 0) 0 n wf lo hi)))
+
+  ;; Partial-pivoting real/complex LU. Banded factorization costs O(n*lo*(lo+hi+1)).
+  (def lu-factor ((a f64-vec) (n int) (lo int) (hi int) (lanes int) (cap int)) -> (r/Result Lu str)
+    (if (not (and (fixnump n) (fixnump lo) (fixnump hi) (fixnump lanes) (fixnump cap)
+               (fx> n 0) (fx<= n cap) (fx<= cap 33554432) (or (fx= lanes 1) (fx= lanes 2))))
+      (r/Err "stiff: invalid LU dimensions")
+      (let* ((l (fx+ lo 0))
+             (u (fx+ hi 0))
+             (width (fx+ lanes 0))
+             (nn (fx+ n 0))
+             (w (layout-width nn l u))
+             (wf (factor-width w l))
+             (size (fx* width (fx* nn wf))))
+        (cond
+          ((not (and (fx> w 0) (fx<= size cap) (rhs-ok? a (fx* width (fx* nn w)))))
+           (r/Err "stiff: invalid LU matrix or workspace limit"))
+          ((fx= w wf) (factor (f64-vec-scale a 1.0) nn wf l u width))
+          (t (factor (expand a (f64-vec-make size 0.0) 0 0 nn w wf l u width) nn wf l u width))))))
+
+  ;; Rejects bad packed indices before any fast integer op or vector access uses them.
+  (def- valid-pivots? ((p i64-vec) (i i64) (n i64) (lo i64)) -> bool
+    (if (fx= i n) t
+      (let ((x (i64-vec-ref p i)))
+        (and (fixnump x) (fx>= x i) (fx< x n) (or (fx< lo 0) (fx<= x (fx+ i lo)))
+          (valid-pivots? p (fx+ i 1) n lo)))))
+
+  ;; Swaps a real lane or the two components of a complex cell.
+  (def- swap-cell ((a !f64-vec) (p i64) (q i64) (lanes i64)) -> !f64-vec
+    (cond
+      ((fx= p q) a)
+      ((fx= lanes 1)
+       (let ((x (f64-vec-ref a p)) (y (f64-vec-ref a q))) (f64-vec-set (f64-vec-set a p y) q x)))
+      (t
+       (let ((x (f64-vec-ref a p)) (y (f64-vec-ref a q)) (u (f64-vec-ref a (fx+ p 1))) (v (f64-vec-ref a (fx+ q 1))))
+         (f64-vec-set (f64-vec-set (f64-vec-set (f64-vec-set a p y) q x) (fx+ p 1) v) (fx+ q 1) u)))))
+
+  ;; Applies one pivot interchange to the RHS; the factor validator has already certified every pivot.
+  (def- swap-pivot ((v !f64-vec) (from i64) (p int) (lanes i64)) -> !f64-vec
+    (if (fixnump p) (swap-cell v from (fx* p lanes) lanes) v))
+
+  ;; Real forward substitution as one loop over (column k, row i in (k, last]); p steps down column k of L.
+  ;; Each column's pivot swap applies to the RHS only when that column is reached.
+  (def- fwd-re ((a f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (i i64) (last i64) (p i64) (xk f64)
+                (n i64) (wf i64) (lo i64)) -> !f64-vec
+    (if (fx<= i last)
+      (let ((v (f64- (f64-vec-ref x i) (f64* (f64-vec-ref a p) xk))))
+        (fwd-re a piv (f64-vec-set x i v) k (fx+ i 1) last (fx+ p (col-stride wf lo)) xk n wf lo))
+      (let ((k1 (fx+ k 1)))
+        (if (fx= k1 n) x
+          (let* (((x1 !f64-vec) (swap-pivot x k1 (i64-vec-ref piv k1) 1)) (v (f64-vec-ref x1 k1)))
+            (fwd-re a piv x1 k1 (fx+ k1 1) (low-last k1 n lo) (fact-index (fx+ k1 1) k1 wf lo 1) v n wf lo))))))
+
+  ;; Complex forward substitution over interleaved lanes; u is the lane of row i.
+  (def- fwd-co ((a f64-vec) (piv i64-vec) (x !f64-vec) (k i64) (i i64) (last i64) (u i64) (p i64)
+                (xr f64) (xi f64) (n i64) (wf i64) (lo i64)) -> !f64-vec
+    (if (fx<= i last)
+      (let* ((lr (f64-vec-ref a p)) (li (f64-vec-ref a (fx+ p 1)))
+             (re (f64- (f64-vec-ref x u) (f64- (f64* lr xr) (f64* li xi))))
+             (im (f64- (f64-vec-ref x (fx+ u 1)) (f64+ (f64* lr xi) (f64* li xr)))))
+        (fwd-co a piv (f64-vec-set (f64-vec-set x u re) (fx+ u 1) im) k (fx+ i 1) last (fx+ u 2)
+          (fx+ p (fx* 2 (col-stride wf lo))) xr xi n wf lo))
+      (let ((k1 (fx+ k 1)))
+        (if (fx= k1 n) x
+          (let* ((q (fx* 2 k1)) ((x1 !f64-vec) (swap-pivot x q (i64-vec-ref piv k1) 2))
+                 (vr (f64-vec-ref x1 q)) (vi (f64-vec-ref x1 (fx+ q 1))))
+            (fwd-co a piv x1 k1 (fx+ k1 1) (low-last k1 n lo) (fx+ q 2) (fact-index (fx+ k1 1) k1 wf lo 2) vr vi n wf lo))))))
+
+  ;; Real back substitution as one loop over (row i, column j in (i, end]): a row accumulates in a register
+  ;; and ends with the division by its stored pivot.
+  (def- back-re ((a f64-vec) (x !f64-vec) (i i64) (j i64) (end i64) (p i64) (acc f64)
+                 (n i64) (wf i64) (lo i64) (hi i64)) -> !f64-vec
+    (if (fx<= j end)
+      (let ((acc1 (f64- acc (f64* (f64-vec-ref a p) (f64-vec-ref x j)))))
+        (back-re a x i (fx+ j 1) end (fx+ p 1) acc1 n wf lo hi))
+      (let* (((x1 !f64-vec) (f64-vec-set x i (f64/ acc (f64-vec-ref a (fact-index i i wf lo 1))))) (i1 (fx- i 1)))
+        (if (fx< i1 0) x1
+          (let ((v (f64-vec-ref x1 i1)))
+            (back-re a x1 i1 (fx+ i1 1) (up-last i1 n lo hi) (fact-index i1 (fx+ i1 1) wf lo 1) v n wf lo hi))))))
+
+  ;; Complex back substitution; a row accumulates in two registers, then stores the scaled complex quotient.
+  (def- back-co ((a f64-vec) (x !f64-vec) (i i64) (j i64) (end i64) (p i64) (re f64) (im f64)
+                 (n i64) (wf i64) (lo i64) (hi i64)) -> !f64-vec
+    (if (fx<= j end)
+      (let* ((q (fx* 2 j)) (yr (f64-vec-ref x q)) (yi (f64-vec-ref x (fx+ q 1)))
+             (ar (f64-vec-ref a p)) (ai (f64-vec-ref a (fx+ p 1)))
+             (re1 (f64- re (f64- (f64* ar yr) (f64* ai yi)))) (im1 (f64- im (f64+ (f64* ar yi) (f64* ai yr)))))
+        (back-co a x i (fx+ j 1) end (fx+ p 2) re1 im1 n wf lo hi))
+      (let* ((d (fact-index i i wf lo 2))
+             ((x1 !f64-vec) (cdiv-store x (fx* 2 i) re im (f64-vec-ref a d) (f64-vec-ref a (fx+ d 1)))) (i1 (fx- i 1)))
+        (if (fx< i1 0) x1
+          (let* ((u (fx* 2 i1)) (vr (f64-vec-ref x1 u)) (vi (f64-vec-ref x1 (fx+ u 1))))
+            (back-co a x1 i1 (fx+ i1 1) (up-last i1 n lo hi) (fact-index i1 (fx+ i1 1) wf lo 2) vr vi n wf lo hi))))))
+
+  ;; Solves a validated system in place: forward from a virtual column -1, back from the last row.
+  (def- solve-into ((a f64-vec) (p i64-vec) (x !f64-vec) (n i64) (wf i64) (lo i64) (hi i64) (lanes i64)) -> f64-vec
+    (if (fx= lanes 1)
+      (let* (((y !f64-vec) (fwd-re a p x -1 0 -1 0 0.0 n wf lo)) (v (f64-vec-ref y (fx- n 1))))
+        (back-re a y (fx- n 1) n (fx- n 1) 0 v n wf lo hi))
+      (let* (((y !f64-vec) (fwd-co a p x -1 0 -1 0 0 0.0 0.0 n wf lo))
+             (vr (f64-vec-ref y (fx* 2 (fx- n 1)))) (vi (f64-vec-ref y (fx+ (fx* 2 (fx- n 1)) 1))))
+        (back-co a y (fx- n 1) n (fx- n 1) 0 vr vi n wf lo hi))))
+
+  ;; Rejects even a dynamically supplied non-pair before projecting the factor buffers.
+  (def (lu-solve a) ((factors a) (rhs f64-vec) (lo int) (hi int) (lanes int)) -> (r/Result f64-vec str)
+    (if (pairp factors)
+      (let (((p (pair a a)) (narrow factors))) (lu-solve-pair p rhs lo hi lanes))
+      (r/Err "stiff: invalid LU factors")))
+
+  ;; Solves with reusable factors, including all hostile shape and pivot checks.
+  (def- (lu-solve-pair a b) ((factors (pair a b)) (rhs f64-vec) (lo int) (hi int) (lanes int)) -> (r/Result f64-vec str)
+    (if (not (and (f64-vecp (car factors)) (i64-vecp (cdr factors))
+               (fixnump lo) (fixnump hi) (fixnump lanes) (or (fx= lanes 1) (fx= lanes 2))))
+      (r/Err "stiff: invalid LU factors")
+      (let* (((p i64-vec) (narrow (cdr factors))) ((matrix f64-vec) (narrow (car factors)))
+             (n (i64-vec-len p)) (l (fx+ lo 0)) (u (fx+ hi 0)) (width (fx+ lanes 0))
+             (w (layout-width n l u)) (wf (factor-width w l)))
+        (if (not (and (fx> w 0) (rhs-ok? rhs (fx* n width)) (rhs-ok? matrix (fx* (fx* n wf) width))
+                   (valid-pivots? p 0 n l)))
+          (r/Err "stiff: invalid LU factor shape, pivots or RHS")
+          (let ((x (solve-into matrix p (f64-vec-scale rhs 1.0) n wf l u width)))
+            (if (vec-finite? x) (r/Ok x) (r/Err "stiff: nonfinite linear solve"))))))))

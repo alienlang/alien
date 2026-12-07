@@ -19,18 +19,18 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m9_q4_bitident_r14_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.runtime :as rt)
-(import exp.ml.runtime_build :as rb)
-(import exp.ml.quant :as qnt)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.ptx_interp :as pi)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_bank_check :as gbc)
+(import str :as strx)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.runtime :as rt)
+(import ml.runtime_build :as rb)
+(import ml.quant :as qnt)
+(import ml.simt_sim :as sim)
+(import ml.ptx_interp :as pi)
+(import ml.tensor :as ten)
+(import ml.ckpt :as ckpt)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_bank_check :as gbc)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers

@@ -92,7 +92,7 @@ static double max_abs_diff_f32(const float *a, const float *b, int64_t n, bool *
 }
 
 /* -------------------------------------------------------------------------
- * Minimal POSIX SHM SPSC Daemon Client (mirrors lib/exp/ml/runtime.aln)
+ * Minimal POSIX SHM SPSC Daemon Client (mirrors lib/ml/runtime.aln)
  * ------------------------------------------------------------------------- */
 
 typedef struct {

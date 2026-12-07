@@ -1,0 +1,18 @@
+;;; Shared fail-closed CA selection for outbound Web TLS clients.
+(module web.tls_trust
+  (import acr_tls :as tls)
+  (import result :as res)
+  (export load-ca-or-system)
+
+  ;; Select inline PEM or a file path explicitly, or load the system bundle. Never fall back on bad input.
+  (def load-ca-or-system ((ca-pem-or-path str)) -> (? str) (!fs-ro !try)
+    (let ((r (xa-try (lambda ()
+                      (cond
+                        ((equal ca-pem-or-path "") (tls/acr-tls-load-system-ca))
+                        ((fx>= (string-find ca-pem-or-path "-----BEGIN CERTIFICATE-----" 0) 0) ca-pem-or-path)
+                        (t (read-file ca-pem-or-path)))))))
+      (match (res/from-try r)
+        ((res/Ok pem) (if (and (stringp pem) (not (equal pem ""))
+                                 (fx>= (string-find pem "-----BEGIN CERTIFICATE-----" 0) 0)) pem nil))
+        (_ nil))))
+)

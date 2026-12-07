@@ -4,16 +4,16 @@
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m9_cgraph_ptx_audit_test.aln --run main
 ;;;   build/alien -O1 --gc-size 65536 --lib-dir lib --file tests/ml/m9_cgraph_ptx_audit_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.cuda_ops :as cops)
-(import exp.ml.gpu_ir :as ir)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.cuda_graph :as cg)
+(import str :as strx)
+(import sh :as sh)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.cuda_ops :as cops)
+(import ml.gpu_ir :as ir)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.cuda_graph :as cg)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers

@@ -4,7 +4,7 @@
 ;;;   <bin> --call main -- run <dir>
 
 (import result :as res)
-(import exp.bm25 :as bm25)
+(import bm25 :as bm25)
 
 ;; Formats non-negative float with 1 decimal place.
 (def- fmt1 ((x f64)) -> str

@@ -1,0 +1,170 @@
+;;; tests/wasm_r50_regress_test.aln -- Round-50 regressions for lib/wasm.aln local declarations
+;;; (run with --strict-types --caps io)
+;;;
+;;; Validation expanded every local declaration into one list cell per declared local and copied that list five
+;;; times, so its cost grew with the declared locals rather than the module size: 10,000 functions that each declare
+;;; 50,000 locals (a 70 KB module) took about 9 s to validate and 100,000 such functions (800 KB) 93 s. Locals are now
+;;; kept as runs (first index, type, first slot) found by binary search. This test checks the slots of mixed-type runs
+;;; (parameters, a zero-count declaration, i64/f64 pairs and a 4-slot v128 between i32 runs), 2,000 locals in 1,000
+;;; alternating runs, the unknown-local and too-many-locals diagnostics across runs, and that the 10,000-function
+;;; module compiles in under 1 s (best of 3 runs). Prints "[TIME]" and "R50_LOCALS_OK".
+
+(import wasm :as w)
+(import result :as r)
+
+;; Unsigned LEB128 bytes of n.
+(def- uleb ((n i64)) -> (list i64)
+  (uleb-loop n nil))
+
+;; Accumulates unsigned LEB128 groups.
+(def- uleb-loop ((n i64) (acc (list i64))) -> (list i64)
+  (let ((b (fxand n 127))
+        (rest (fxshr n 7)))
+    (if (fx= rest 0) (reverse (cons b acc)) (uleb-loop rest (cons (fxor b 128) acc)))))
+
+;; Signed LEB128 bytes of n.
+(def- sleb ((n i64)) -> (list i64)
+  (sleb-loop n nil))
+
+;; Accumulates signed LEB128 groups.
+(def- sleb-loop ((n i64) (acc (list i64))) -> (list i64)
+  (let ((b (fxand n 127))
+        (rest (fxshr n 7)))
+    (if (or (and (fx= rest 0) (fx= (fxand b 64) 0)) (and (fx= rest -1) (fx= (fxand b 64) 64)))
+      (reverse (cons b acc))
+      (sleb-loop rest (cons (fxor b 128) acc)))))
+
+;; Section id with its size-prefixed body.
+(def- sec ((id i64) (body (list i64))) -> (list i64)
+  (append (cons id (uleb (length body))) body))
+
+;; Byte string of a list of byte values.
+(def- bstr ((bs (list i64))) -> str
+  (bytes-concat (bstr-loop bs nil)))
+
+;; One-byte strings of bs, in order.
+(def- bstr-loop ((bs (list i64)) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc) (bstr-loop (cdr bs) (cons (bytes-byte (car bs)) acc))))
+
+;; Concatenation of byte lists.
+(def- flat ((xs (list (list i64)))) -> (list i64)
+  (flat-loop (reverse xs) nil))
+
+;; Prepends each list of rxs (reversed order) onto acc.
+(def- flat-loop ((rxs (list (list i64))) (acc (list i64))) -> (list i64)
+  (if (null rxs) acc (flat-loop (cdr rxs) (append (car rxs) acc))))
+
+;; Size-prefixed function body: local declarations (count type pairs), code and the final end.
+(def- body ((decls (list (list i64))) (code (list i64))) -> (list i64)
+  (let ((b (append (uleb (length decls)) (flat (decl-bytes decls nil)) code (list 11))))
+    (append (uleb (length b)) b)))
+
+;; Encoded (count type) local declarations, in order.
+(def- decl-bytes ((ds (list (list i64))) (acc (list (list i64)))) -> (list (list i64))
+  (if (null ds) (reverse acc) (decl-bytes (cdr ds) (cons (append (uleb (car (car ds))) (cdr (car ds))) acc))))
+
+;; Module with one exported function "f" of the given type bytes and body.
+(def- fmod ((ty (list i64)) (fbody (list i64))) -> str
+  (bstr (append (list 0 97 115 109 1 0 0 0) (sec 1 (append (list 1) ty)) (sec 3 (list 1 0)) (sec 7 (list 1 1 102 0 0))
+                (sec 10 (append (list 1) fbody)))))
+
+;; local.get of local x.
+(def- lget ((x i64)) -> (list i64)
+  (cons 32 (uleb x)))
+
+;; local.set of local x.
+(def- lset ((x i64)) -> (list i64)
+  (cons 33 (uleb x)))
+
+;; Results of calling "f" of bytes with args, as text, or the error.
+(def- call-f ((bytes str) (args (list w/WasmVal))) -> str
+  (match (w/wasm-compile bytes)
+    ((r/Err e) e)
+    ((r/Ok m)
+     (match (w/wasm-instantiate m (map))
+       ((r/Err e) e)
+       ((r/Ok i) (match (w/wasm-invoke i "f" args) ((r/Ok o) (w/wasm-vals-str (w/wasmoutcome-vals o))) ((r/Err e) e)))))))
+
+;; Params (i32 a, i64 b, f64 c) -> i64 over runs 3 x i32, 0 x f32, 2 x i64, 4 x f64, 1 x v128 and 5 x i32 (locals 3-5,
+;; 6-7, 8-11, 12 and 13-17): sets l5 = a + 7, l7 = 3b, l11 = c + 0.5, l17 = 100 * l5, l13 = 1, l16 = 2, then fills the
+;; v128 l12 with ones (an overlap with l13 would show) and returns l7 + l17 + trunc(l11) + l3 + 10000 l13 + 100000 l16
+;; + l6 + trunc(l9).
+(def- mixed-module () -> str
+  (fmod (list 96 3 127 126 124 1 126)
+    (body (list (list 3 127) (list 0 125) (list 2 126) (list 4 124) (list 1 123) (list 5 127))
+      (flat (list (lget 0) (list 65 7 106) (lset 5)
+                  (lget 1) (list 66 3 126) (lset 7)
+                  (lget 2) (list 68 0 0 0 0 0 0 224 63 160) (lset 11)
+                  (lget 5) (list 65 228 0 108 34 17 26)
+                  (list 65 1) (lset 13) (list 65 2) (lset 16)
+                  (list 253 12 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255 255) (lset 12)
+                  (lget 7) (lget 17) (list 173 124) (lget 11) (list 176 124) (lget 3) (list 173 124)
+                  (lget 13) (list 173 66 144 206 0 126 124) (lget 16) (list 173 66 160 141 6 126 124)
+                  (lget 6) (list 124) (lget 9) (list 176 124))))))
+
+;; 500 x ((2 x i32) (2 x i64)) runs (2,000 locals, 1,000 runs; local x is i64 when (x / 2) is odd).
+(def- alt-decls ((k i64) (acc (list (list i64)))) -> (list (list i64))
+  (if (fx= k 0) acc (alt-decls (fx- k 1) (cons (list 2 127) (cons (list 2 126) acc)))))
+
+;; () -> i64 over the alternating runs: sets l0 = 1, l3 = 20, l1001 = 300, l1999 = 4000, l1998 = 50000 and returns
+;; their sum plus the untouched l1000 (54321); extra is appended before the end.
+(def- alt-module ((extra (list i64))) -> str
+  (fmod (list 96 0 1 126)
+    (body (alt-decls 500 nil)
+      (flat (list (list 65 1) (lset 0) (list 66 20) (lset 3) (cons 65 (sleb 300)) (lset 1001)
+                  (cons 66 (sleb 4000)) (lset 1999) (cons 66 (sleb 50000)) (lset 1998)
+                  (lget 0) (list 173) (lget 3) (list 124) (lget 1001) (list 173 124) (lget 1999) (list 124)
+                  (lget 1998) (list 124) (lget 1000) (list 173 124) extra)))))
+
+;; n functions () -> () that each declare 50,000 i32 locals in one run.
+(def- many-locals-module ((n i64)) -> str
+  (let ((fb (body (list (list 50000 127)) nil)))
+    (bstr (append (list 0 97 115 109 1 0 0 0) (sec 1 (list 1 96 0 0)) (sec 3 (append (uleb n) (rep-bytes (list 0) n nil)))
+                  (sec 10 (append (uleb n) (rep-bytes fb n nil)))))))
+
+;; n copies of the byte list xs prepended to acc.
+(def- rep-bytes ((xs (list i64)) (n i64) (acc (list i64))) -> (list i64)
+  (if (fx<= n 0) acc (rep-bytes xs (fx- n 1) (append xs acc))))
+
+;; "valid" or the compile error of bytes.
+(def- validity ((bytes str)) -> str
+  (match (w/wasm-compile bytes)
+    ((r/Ok _m) "valid")
+    ((r/Err e) e)))
+
+;; Fastest of k timed compiles of bytes in nanoseconds, and whether every compile returned want.
+(def- best-ns ((bytes str) (want str) (k i64) (best i64) (ok bool)) -> (tuple i64 bool) !io
+  (if (fx<= k 0)
+    (vec best ok)
+    (let* ((t0 (sys-time-ns))
+           (v (validity bytes))
+           (d (fx- (sys-time-ns) t0)))
+      (best-ns bytes want (fx- k 1) (if (fx< d best) d best) (and ok (equal v want))))))
+
+;; Labelled failure unless got equals want.
+(def- expect ((label str) (want str) (got str)) -> (list str)
+  (if (equal want got) nil (list (cat label ": want " want " got " got))))
+
+;; Labelled failure unless got starts with pre and ends with post.
+(def- expect-around ((label str) (pre str) (post str) (got str)) -> (list str)
+  (if (and (fx>= (len got) (fx+ (len pre) (len post))) (string-eq-at got 0 pre) (string-eq-at got (fx- (len got) (len post)) post))
+    nil
+    (list (cat label ": want " pre "..." post " got " got))))
+
+;; Regression entry.
+(def main () -> str !io
+  (let* ((bytes (many-locals-module 10000))
+         (res (best-ns bytes "valid" 3 1000000000000000 t))
+         (ms (fx/ (at res 0) 1000000))
+         (fails (append (expect "mixed runs" "i64:211232" (call-f (mixed-module) (list (w/wasm-i32 5) (w/wasm-i64 10) (w/wasm-f64 2.25))))
+                        (expect "alternating runs" "i64:54321" (call-f (alt-module nil) nil))
+                        (expect-around "unknown local past the last run" "wasm: invalid: unknown local 2000 (offset " ") in function 0"
+                          (validity (alt-module (append (lget 2000) (list 26)))))
+                        (expect "too many locals across runs" "wasm: malformed: too many locals in function 0"
+                          (validity (fmod (list 96 0 0) (body (list (list 25000 127) (list 25001 126)) nil))))
+                        (expect "10,000 x 50,000 locals" "valid" (if (at res 1) "valid" (validity bytes))))))
+    (print (cat "[TIME] compile 10,000 functions of 50,000 locals each: " (str ms) " ms (limit 1000 ms)"))
+    (cond
+      ((pairp fails) (cat "R50_LOCALS_FAIL: " (string-join fails "; ")))
+      ((fx>= ms 1000) "R50_LOCALS_FAIL: too slow")
+      (t "R50_LOCALS_OK"))))

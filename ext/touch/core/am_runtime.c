@@ -1,5 +1,5 @@
 /*
- * ext/touch/core/am_runtime.c -- AlienTouch core runtime (EXP-TOUCH 3, 4.3):
+ * ext/touch/core/am_runtime.c -- AlienTouch core runtime (TOUCH 3, 4.3):
  * slab allocation, owner-thread + atomic busy admission, engine dispatch
  * (AMBC VM or AOT vtable), AMEV event admission, transitive two-space GC
  * (state_nursery[2] + old_gen[2]), and the dual-epoch transactional FSM

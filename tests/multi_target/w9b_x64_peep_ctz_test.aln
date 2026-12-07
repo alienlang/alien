@@ -3,8 +3,8 @@
 ;;; bsf/bsr cmove elimination on x86-64, plus cross-target parity (x86-64 -O1/-O2/GC64K,
 ;;; AArch64 QEMU) for JSON string scan/copy, special-byte scan, and ctz/clz edge paths.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Serialize a list of top-level forms into compilable Alien source text.
 (def- fixture-source ((forms (list any))) -> str

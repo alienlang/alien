@@ -1,8 +1,8 @@
 ;;; Pure mail injection tests, render tests, and serialized outbox bound.
-(import exp.mvc.mail_core :as mc)
+(import mvc.mail_core :as mc)
 (import result :as res)
-(import exp.web.html :as html)
-(import exp.web.types :as wt)
+(import web.html :as html)
+(import web.types :as wt)
 
 ;; Report the first broken invariant.
 (def- check ((name str) (ok bool)) -> bool (if ok t (error (cat "FAIL: " name))))

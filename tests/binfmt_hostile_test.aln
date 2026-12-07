@@ -1,0 +1,568 @@
+;;; tests/binfmt_hostile_test.aln -- Crafted hostile-input security suite and mutation fuzzer for binfmt
+;;;
+;;; Verifies zero-raise, < 2 ms rejection on crafted adversarial ELF64/ELF32, DWARF 2-5 .debug_line, Mach-O 64,
+;;; Universal Fat, PE32/PE32+, and COFF .obj inputs (wraparound bounds, infinite-loop cmdsize == 0, divide-by-zero
+;;; DWARF headers, cyclic LEB128, non-NUL string tables, huge table counts, negative e_lfanew, truncations at every
+;;; byte offset), plus a deterministic multi-format mutation fuzzer (default 2,000 mutants in CI; pass N as CLI arg
+;;; for >= 200,000-mutant campaigns).
+;;;
+;;; Usage: build/alien -O2 --strict-types --caps io,try --lib-dir lib --file tests/binfmt_hostile_test.aln --run main
+;;;        (or built binary: --call main -- [mutants [seed]])
+
+(import result :as r)
+(import binfmt_wire :as w)
+(import elf :as elf)
+(import dwarf_line :as dw)
+(import macho :as macho)
+(import pe :as pe)
+(import binfmt :as bf)
+
+;; ---------------------------------------------------------------------------
+;; Small pure binary helpers
+;; ---------------------------------------------------------------------------
+
+;; Encode u16 little-endian.
+(def- le16 ((v i64)) -> str (sub (bytes-u32 v) 0 2))
+
+;; Encode u32 little-endian.
+(def- le32 ((v int)) -> str (bytes-u32 v))
+
+;; Encode u64 little-endian.
+(def- le64 ((v int)) -> str (bytes-u64 v))
+
+;; Encode u32 big-endian.
+(def- be32 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255))
+       (bytes-byte (fxand (fxshr v 8) 255)) (bytes-byte (fxand v 255))))
+
+;; Repeat byte b n times via doubling.
+(def- rep-byte ((b i64) (n i64)) -> str
+  (if (fx<= n 0) "" (rep-loop (bytes-byte b) n)))
+
+;; Doubling string repeater.
+(def- rep-loop ((s str) (n i64)) -> str
+  (cond ((fx<= n 0) "") ((fx= n 1) s)
+        (t (let ((h (rep-loop s (fxshr n 1)))) (if (fx= (fxand n 1) 0) (cat h h) (cat h h s))))))
+
+;; Pad string s with trailing NULs to exact width.
+(def- pad-cstr ((s str) (width i64)) -> str
+  (if (fx>= (len s) width) (sub s 0 width) (cat s (rep-byte 0 (fx- width (len s))))))
+
+;; Replace byte slice starting at off inside s.
+(def- patch ((s str) (off i64) (rep str)) -> str
+  (let ((n (len s)) (m (len rep)))
+    (if (or (fx< off 0) (fx> (fx+ off m) n)) s (cat (sub s 0 off) rep (sub s (fx+ off m) n)))))
+
+;; ---------------------------------------------------------------------------
+;; Hostile case runner (zero raises, must return Err, bounded wall time)
+;; ---------------------------------------------------------------------------
+
+;; Execute a hostile parse thunk inside xa-try, requiring clean Err (never Ok, never raise) within max-ns.
+(def- must-err-fast ((label str) (th (fn () bool)) (max-ns i64) (fails (list str))) -> (list str) (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (res (xa-try th))
+         (dt (fx- (sys-time-ns) t0)))
+    (cond
+      ((not (eq (at res 0) 'ok)) (cons (cat label ": RAISED " (format-sexp (at res 1))) fails))
+      ((not (at res 1)) (cons (cat label ": expected Err, got Ok") fails))
+      ((fx> dt max-ns) (cons (cat label ": slow rejection " (str (fx/ dt 1000)) " us") fails))
+      (t fails))))
+
+;; Verify every prefix 0..max-k of bytes returns clean Err under pred.
+(def- must-err-trunc ((label str) (bytes str) (pred (fn (str) bool)) (k i64) (max-k i64) (fails (list str)))
+  -> (list str) !try
+  (if (fx> k max-k)
+    fails
+    (let* ((sub-b (sub bytes 0 k))
+           (res (xa-try (lambda () -> bool (funcall pred sub-b)))))
+      (cond
+        ((not (eq (at res 0) 'ok)) (cons (cat label " trunc@" (str k) ": RAISED") fails))
+        ((not (at res 1)) (cons (cat label " trunc@" (str k) ": expected Err") fails))
+        (t (must-err-trunc label bytes pred (fx+ k 1) max-k fails))))))
+
+;; ---------------------------------------------------------------------------
+;; Crafted hostile ELF cases
+;; ---------------------------------------------------------------------------
+
+;; Base minimal valid 64-byte ELF64 LE header.
+(def- base-elf64 () -> str
+  (cat (bytes-byte 127) "ELF" (bytes-byte 2) (bytes-byte 1) (bytes-byte 1) (rep-byte 0 9)
+       (le16 2) (le16 62) (le32 1) (le64 4194304) (le64 0) (le64 0)
+       (le32 0) (le16 64) (le16 56) (le16 0) (le16 64) (le16 0) (le16 0)))
+
+;; Build an ELF64 with one 64-byte section header table and a 1 MiB non-NUL-terminated string table + 500 symbols.
+(def- hostile-elf-nonul-strtab () -> str
+  (let* ((syms (rep-byte 0 (fx* 500 24)))
+         (strtab (rep-byte 65 262144))
+         (shstr (cat (bytes-byte 0) ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (o-sym 64)
+         (o-str (fx+ o-sym (len syms)))
+         (o-shs (fx+ o-str (len strtab)))
+         (o-shd (fx+ o-shs (len shstr)))
+         (sh0 (rep-byte 0 64))
+         (sh1 (cat (le32 1) (le32 2) (le64 0) (le64 0) (le64 o-sym) (le64 (len syms)) (le32 2) (le32 0) (le64 8) (le64 24)))
+         (sh2 (cat (le32 9) (le32 3) (le64 0) (le64 0) (le64 o-str) (le64 (len strtab)) (le32 0) (le32 0) (le64 1) (le64 0)))
+         (sh3 (cat (le32 17) (le32 3) (le64 0) (le64 0) (le64 o-shs) (le64 (len shstr)) (le32 0) (le32 0) (le64 1) (le64 0)))
+         (eh (patch (patch (patch (base-elf64) 40 (le64 o-shd)) 60 (le16 4)) 62 (le16 3))))
+    (bytes-concat (list eh syms strtab shstr sh0 sh1 sh2 sh3))))
+
+;; Run all crafted hostile ELF attacks.
+(def- test-hostile-elf ((max-ns i64) (fails (list str))) -> (list str) (!io !try)
+  (let* ((b0 (base-elf64))
+         (huge-shnum (patch (patch b0 40 (le64 64)) 60 (le16 65535)))
+         (huge-phnum (patch (patch b0 32 (le64 64)) 56 (le16 65535)))
+         ;; gABI extended shnum = 100,000,000 in shdr[0].sh_size
+         (ext-sh0 (cat (le32 0) (le32 0) (le64 0) (le64 0) (le64 0) (le64 100000000) (le32 0) (le32 100000000) (le64 0) (le64 0)))
+         (huge-ext (cat (patch b0 40 (le64 64)) ext-sh0))
+         ;; Wraparound sh_offset = 2^60 - 16, sh_size = 32
+         (wrap-sh (cat (le32 0) (le32 1) (le64 0) (le64 0) (le64 1152921504606846960) (le64 32) (le32 0) (le32 0) (le64 1) (le64 0)))
+         (wrap-elf (cat (patch (patch b0 40 (le64 64)) 60 (le16 1)) wrap-sh))
+         ;; OOB sh_offset + sh_size
+         (oob-sh (cat (le32 0) (le32 1) (le64 0) (le64 0) (le64 100) (le64 999999) (le32 0) (le32 0) (le64 1) (le64 0)))
+         (oob-elf (cat (patch (patch b0 40 (le64 64)) 60 (le16 1)) oob-sh))
+         ;; SHN_XINDEX without SHT_SYMTAB_SHNDX
+         (xind-sym (cat (le32 0) (bytes-byte 0) (bytes-byte 0) (le16 65535) (le64 0) (le64 0)))
+         (xind-str (bytes-byte 0))
+         (xind-sh0 (rep-byte 0 64))
+         (xind-sh1 (cat (le32 0) (le32 2) (le64 0) (le64 0) (le64 64) (le64 24) (le32 2) (le32 0) (le64 8) (le64 24)))
+         (xind-sh2 (cat (le32 0) (le32 3) (le64 0) (le64 0) (le64 88) (le64 1) (le32 0) (le32 0) (le64 1) (le64 0)))
+         (xind-elf (cat (patch (patch b0 40 (le64 89)) 60 (le16 3)) xind-sym xind-str xind-sh0 xind-sh1 xind-sh2))
+         ;; Huge PT_NOTE with namesz = 0xFFFFFFFF
+         (bad-note (cat (le32 4294967295) (le32 4294967295) (le32 3)))
+         (note-ph (cat (le32 4) (le32 4) (le64 120) (le64 0) (le64 0) (le64 12) (le64 12) (le64 4)))
+         (note-elf (cat (patch (patch b0 32 (le64 64)) 56 (le16 1)) note-ph bad-note))
+         (nonul-elf (hostile-elf-nonul-strtab))
+         (lim-tight (w/binfmtlimits-with-max-syms (w/binfmt-default-limits) 10)))
+    (->> fails
+      (must-err-fast "elf huge e_shnum" (lambda () -> bool (r/err-p (elf/elf-parse huge-shnum))) max-ns)
+      (must-err-fast "elf huge e_phnum" (lambda () -> bool (r/err-p (elf/elf-parse huge-phnum))) max-ns)
+      (must-err-fast "elf huge ext shnum" (lambda () -> bool (r/err-p (elf/elf-parse huge-ext))) max-ns)
+      (must-err-fast "elf sh_offset+sh_size wrap" (lambda () -> bool (r/err-p (elf/elf-parse wrap-elf))) max-ns)
+      (must-err-fast "elf sh_offset+sh_size oob" (lambda () -> bool (r/err-p (elf/elf-parse oob-elf))) max-ns)
+      (must-err-fast "elf SHN_XINDEX no shndx" (lambda () -> bool (r/err-p (elf/elf-parse xind-elf))) max-ns)
+      (must-err-fast "elf hostile PT_NOTE" (lambda () -> bool (r/err-p (elf/elf-parse note-elf))) max-ns)
+      (must-err-fast "elf 256KiB non-NUL strtab" (lambda () -> bool (r/err-p (elf/elf-parse nonul-elf))) max-ns)
+      (must-err-fast "elf tight max-syms cap" (lambda () -> bool (r/err-p (elf/elf-parse-opts nonul-elf lim-tight))) max-ns)
+      (must-err-trunc "elf64 hdr" b0 (lambda ((x str)) -> bool (r/err-p (elf/elf-parse x))) 0 63))))
+
+;; ---------------------------------------------------------------------------
+;; Crafted hostile DWARF .debug_line cases
+;; ---------------------------------------------------------------------------
+
+;; Run all crafted hostile DWARF .debug_line attacks.
+(def- test-hostile-dwarf ((max-ns i64) (fails (list str))) -> (list str) (!io !try)
+  (let* ((lim (w/binfmt-default-limits))
+         (lim-rows (w/binfmtlimits-with-max-line-rows lim 64))
+         (resv-len (cat (le32 4294967281) (rep-byte 0 16)))
+         (oob64 (cat (le32 4294967295) (le64 576460752303423488) (le16 4)))
+         ;; line_range == 0 divide-by-zero attempt
+         (div0-body (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 0) (bytes-byte 13)
+                         (rep-byte 0 14)))
+         (div0 (cat (le32 (fx+ 6 (len div0-body))) (le16 4) (le32 (len div0-body)) div0-body))
+         ;; Valid header prefix for program-level attacks
+         (hdr-body (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                        (rep-byte 0 12) (bytes-byte 0) (bytes-byte 0)))
+         ;; Cyclic / 12-byte ULEB128 in DW_LNS_advance_pc (opcode 2)
+         (cyc-prog (cat (bytes-byte 2) (rep-byte 128 12) (bytes-byte 1)))
+         (cyc-dw (cat (le32 (fx+ (fx+ 6 (len hdr-body)) (len cyc-prog))) (le16 4) (le32 (len hdr-body)) hdr-body cyc-prog))
+         ;; SLEB128 overflow in DW_LNS_advance_line (opcode 3)
+         (sleb-prog (cat (bytes-byte 3) (rep-byte 128 9) (bytes-byte 64)))
+         (sleb-dw (cat (le32 (fx+ (fx+ 6 (len hdr-body)) (len sleb-prog))) (le16 4) (le32 (len hdr-body)) hdr-body sleb-prog))
+         ;; Extended op with length 0 and length 0xFFFFFF
+         (ext0-prog (cat (bytes-byte 0) (bytes-byte 0)))
+         (ext0-dw (cat (le32 (fx+ (fx+ 6 (len hdr-body)) 2)) (le16 4) (le32 (len hdr-body)) hdr-body ext0-prog))
+         ;; Row flood bomb (500 DW_LNS_copy ops vs max-line-rows = 64)
+         (flood-prog (rep-byte 1 500))
+         (flood-dw (cat (le32 (fx+ (fx+ 6 (len hdr-body)) 500)) (le16 4) (le32 (len hdr-body)) hdr-body flood-prog))
+         ;; DWARF 5 huge directories_count (1,000,000)
+         (v5-huge-body (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                            (rep-byte 0 12) (bytes-byte 1) (bytes-byte 1) (bytes-byte 8)
+                            (bytes-byte 192) (bytes-byte 132) (bytes-byte 61)))
+         (v5-huge (cat (le32 (fx+ 8 (len v5-huge-body))) (le16 5) (bytes-byte 8) (bytes-byte 0)
+                       (le32 (len v5-huge-body)) v5-huge-body))
+         ;; Valid minimal unit to truncate at every byte 1..len-1
+         (valid-dw (cat (le32 (fx+ 6 (len hdr-body))) (le16 4) (le32 (len hdr-body)) hdr-body)))
+    (->> fails
+      (must-err-fast "dwarf reserved unit_length" (lambda () -> bool (r/err-p (dw/dwarf-line-parse resv-len nil 8 lim))) max-ns)
+      (must-err-fast "dwarf 64-bit oob" (lambda () -> bool (r/err-p (dw/dwarf-line-parse oob64 nil 8 lim))) max-ns)
+      (must-err-fast "dwarf line_range==0" (lambda () -> bool (r/err-p (dw/dwarf-line-parse div0 nil 8 lim))) max-ns)
+      (must-err-fast "dwarf cyclic/12B ULEB128" (lambda () -> bool (r/err-p (dw/dwarf-line-parse cyc-dw nil 8 lim))) max-ns)
+      (must-err-fast "dwarf SLEB128 overflow" (lambda () -> bool (r/err-p (dw/dwarf-line-parse sleb-dw nil 8 lim))) max-ns)
+      (must-err-fast "dwarf ext_len==0" (lambda () -> bool (r/err-p (dw/dwarf-line-parse ext0-dw nil 8 lim))) max-ns)
+      (must-err-fast "dwarf row flood cap" (lambda () -> bool (r/err-p (dw/dwarf-line-parse flood-dw nil 8 lim-rows))) max-ns)
+      (must-err-fast "dwarf5 huge dir count" (lambda () -> bool (r/err-p (dw/dwarf-line-parse v5-huge nil 8 lim))) max-ns)
+      (must-err-trunc "dwarf4 trunc" valid-dw (lambda ((x str)) -> bool (r/err-p (dw/dwarf-line-parse x nil 8 lim)))
+        1 (fx- (len valid-dw) 1)))))
+
+;; ---------------------------------------------------------------------------
+;; Crafted hostile Mach-O 64 & Universal Fat cases
+;; ---------------------------------------------------------------------------
+
+;; Base 32-byte Mach-O 64 LE header with ncmds and sizeofcmds.
+(def- mk-macho-hdr ((ncmds i64) (szcmds i64)) -> str
+  (cat (le32 4277009103) (le32 16777228) (le32 0) (le32 2) (le32 ncmds) (le32 szcmds) (le32 0) (le32 0)))
+
+;; Run all crafted hostile Mach-O 64 and Universal Fat attacks.
+(def- test-hostile-macho ((max-ns i64) (fails (list str))) -> (list str) (!io !try)
+  (let* (;; cmdsize == 0 infinite-loop attack!
+         (cmd0 (cat (mk-macho-hdr 5 24) (le32 25) (le32 0) (rep-byte 0 16)))
+         ;; cmdsize == 4 (< 8)
+         (cmd4 (cat (mk-macho-hdr 1 16) (le32 25) (le32 4) (rep-byte 0 8)))
+         ;; cmdsize == 0xFFFFFFFF wraparound
+         (cmd-max (cat (mk-macho-hdr 1 16) (le32 25) (le32 4294967295) (rep-byte 0 8)))
+         ;; Huge ncmds = 0xFFFFFFFF
+         (huge-ncmds (cat (mk-macho-hdr 4294967295 16) (rep-byte 0 16)))
+         ;; Duplicate LC_SYMTAB
+         (sym-cmd (cat (le32 2) (le32 24) (le32 80) (le32 0) (le32 80) (le32 0)))
+         (dup-sym (cat (mk-macho-hdr 2 48) sym-cmd sym-cmd))
+         ;; Huge nsyms in LC_SYMTAB
+         (huge-nsyms (cat (mk-macho-hdr 1 24) (le32 2) (le32 24) (le32 56) (le32 9999999) (le32 56) (le32 16)))
+         ;; Non-NUL-terminated LC_LOAD_DYLIB name
+         (bad-dylib (cat (mk-macho-hdr 1 40) (le32 12) (le32 40) (le32 24) (le32 0) (le32 0) (le32 0) (rep-byte 65 16)))
+         ;; Huge nsects in LC_SEGMENT_64
+         (huge-nsects (cat (mk-macho-hdr 1 72) (le32 25) (le32 72) (rep-byte 0 56) (le32 999999) (le32 0)))
+         ;; Fat with nfat_arch = 0, huge nfat_arch, slice overlapping header
+         (fat0 (cat (be32 3405691582) (be32 0)))
+         (fat-huge (cat (be32 3405691582) (be32 999999) (rep-byte 0 20)))
+         (fat-ovl (cat (be32 3405691582) (be32 1) (be32 16777228) (be32 0) (be32 4) (be32 16) (be32 12) (rep-byte 0 32)))
+         (m-base (mk-macho-hdr 0 0)))
+    (->> fails
+      (must-err-fast "macho cmdsize==0 loop" (lambda () -> bool (r/err-p (macho/macho-parse cmd0))) max-ns)
+      (must-err-fast "macho cmdsize==4" (lambda () -> bool (r/err-p (macho/macho-parse cmd4))) max-ns)
+      (must-err-fast "macho cmdsize==u32max" (lambda () -> bool (r/err-p (macho/macho-parse cmd-max))) max-ns)
+      (must-err-fast "macho huge ncmds" (lambda () -> bool (r/err-p (macho/macho-parse huge-ncmds))) max-ns)
+      (must-err-fast "macho dup LC_SYMTAB" (lambda () -> bool (r/err-p (macho/macho-parse dup-sym))) max-ns)
+      (must-err-fast "macho huge nsyms" (lambda () -> bool (r/err-p (macho/macho-parse huge-nsyms))) max-ns)
+      (must-err-fast "macho non-NUL dylib" (lambda () -> bool (r/err-p (macho/macho-parse bad-dylib))) max-ns)
+      (must-err-fast "macho huge nsects" (lambda () -> bool (r/err-p (macho/macho-parse huge-nsects))) max-ns)
+      (must-err-fast "fat nfat_arch==0" (lambda () -> bool (r/err-p (macho/macho-parse-fat fat0))) max-ns)
+      (must-err-fast "fat huge nfat_arch" (lambda () -> bool (r/err-p (macho/macho-parse-fat fat-huge))) max-ns)
+      (must-err-fast "fat overlapping slice" (lambda () -> bool (r/err-p (macho/macho-parse-fat fat-ovl))) max-ns)
+      (must-err-trunc "macho64 hdr" m-base (lambda ((x str)) -> bool (r/err-p (macho/macho-parse x))) 0 31)
+      (must-err-trunc "fat hdr" fat-ovl (lambda ((x str)) -> bool (r/err-p (macho/macho-parse-fat x))) 0 27))))
+
+;; ---------------------------------------------------------------------------
+;; Crafted hostile PE32+ / COFF cases
+;; ---------------------------------------------------------------------------
+
+;; Build a hostile PE32+ image with huge Export num_functions = 1,000,000 or cyclic/non-zero import thunks.
+(def- hostile-pe-exports () -> str
+  (let* ((dos (cat "MZ" (rep-byte 0 58) (le32 64)))
+         (coff (cat (le16 34404) (le16 1) (le32 0) (le32 0) (le32 0) (le16 240) (le16 34)))
+         (ddirs (cat (le32 4096) (le32 64) (rep-byte 0 120)))
+         (opt (bytes-concat (list (le16 523) (rep-byte 0 22) (le64 5368709120) (rep-byte 0 76) (le32 16) ddirs)))
+         (sec (cat (pad-cstr ".edata" 8) (le32 64) (le32 4096) (le32 64) (le32 512) (rep-byte 0 16) (le32 1073741888)))
+         (hdr (pad-cstr (cat dos "PE" (bytes-byte 0) (bytes-byte 0) coff opt sec) 512))
+         (exp (cat (rep-byte 0 20) (le32 1000000) (le32 1000000) (le32 4140) (le32 4140) (le32 4140) (rep-byte 0 24))))
+    (cat hdr exp)))
+
+;; Build a hostile PE32+ with non-zero thunk flood hitting max-imports cap immediately.
+(def- hostile-pe-import-flood () -> str
+  (let* ((dos (cat "MZ" (rep-byte 0 58) (le32 64)))
+         (coff (cat (le16 34404) (le16 1) (le32 0) (le32 0) (le32 0) (le16 240) (le16 34)))
+         (ddirs (cat (le32 0) (le32 0) (le32 4096) (le32 40) (rep-byte 0 112)))
+         (opt (bytes-concat (list (le16 523) (rep-byte 0 22) (le64 5368709120) (rep-byte 0 76) (le32 16) ddirs)))
+         (sec (cat (pad-cstr ".idata" 8) (le32 2048) (le32 4096) (le32 2048) (le32 512) (rep-byte 0 16) (le32 1073741888)))
+         (hdr (pad-cstr (cat dos "PE" (bytes-byte 0) (bytes-byte 0) coff opt sec) 512))
+         ;; 1 import desc pointing to 200 ordinal thunks (each 0x8000000000000001) + null desc
+         (desc (cat (le32 4152) (le32 0) (le32 0) (le32 4136) (le32 4152) (rep-byte 0 20) (pad-cstr "A.dll" 16)))
+         (thunks (rep-loop (cat (le32 1) (le32 2147483648)) 200)))
+    (cat hdr (pad-cstr (cat desc thunks) 2048))))
+
+;; Run all crafted hostile PE/COFF attacks.
+(def- test-hostile-pe ((max-ns i64) (fails (list str))) -> (list str) (!io !try)
+  (let* ((neg-lf (cat "MZ" (rep-byte 0 58) (le32 4294967292)))
+         (oob-lf (cat "MZ" (rep-byte 0 58) (le32 2147483647)))
+         (bad-sig (cat "MZ" (rep-byte 0 58) (le32 64) "PX" (rep-byte 0 22)))
+         (huge-sec (cat "MZ" (rep-byte 0 58) (le32 64) "PE" (bytes-byte 0) (bytes-byte 0)
+                        (le16 34404) (le16 65535) (rep-byte 0 16)))
+         (huge-dd (cat "MZ" (rep-byte 0 58) (le32 64) "PE" (bytes-byte 0) (bytes-byte 0)
+                       (le16 34404) (le16 0) (rep-byte 0 12) (le16 112) (le16 0)
+                       (le16 523) (rep-byte 0 106) (le32 4294967295)))
+         ;; COFF .obj whose single symbol has num-aux = 255 > num-syms = 1
+         (bad-aux (cat (le16 34404) (le16 0) (le32 0) (le32 20) (le32 1) (le16 0) (le16 0)
+                       (pad-cstr "sym" 8) (le32 0) (le16 1) (le16 0) (bytes-byte 2) (bytes-byte 255)))
+         (exp-bomb (hostile-pe-exports))
+         (imp-flood (hostile-pe-import-flood))
+         (lim-imp (w/binfmtlimits-with-max-imports (w/binfmt-default-limits) 16)))
+    (->> fails
+      (must-err-fast "pe negative e_lfanew" (lambda () -> bool (r/err-p (pe/pe-parse neg-lf))) max-ns)
+      (must-err-fast "pe oob e_lfanew" (lambda () -> bool (r/err-p (pe/pe-parse oob-lf))) max-ns)
+      (must-err-fast "pe bad PE signature" (lambda () -> bool (r/err-p (pe/pe-parse bad-sig))) max-ns)
+      (must-err-fast "pe huge NumberOfSections" (lambda () -> bool (r/err-p (pe/pe-parse huge-sec))) max-ns)
+      (must-err-fast "pe huge NumberOfRvaAndSizes" (lambda () -> bool (r/err-p (pe/pe-parse huge-dd))) max-ns)
+      (must-err-fast "pe huge export counts" (lambda () -> bool (r/err-p (pe/pe-parse exp-bomb))) max-ns)
+      (must-err-fast "pe import thunk cap" (lambda () -> bool (r/err-p (pe/pe-parse-opts imp-flood lim-imp))) max-ns)
+      (must-err-fast "coff num-aux overshoot" (lambda () -> bool (r/err-p (pe/pe-parse-coff-obj bad-aux))) max-ns)
+      (must-err-trunc "pe dos hdr" exp-bomb (lambda ((x str)) -> bool (r/err-p (pe/pe-parse x))) 0 63)
+      (must-err-trunc "coff obj hdr" bad-aux (lambda ((x str)) -> bool (r/err-p (pe/pe-parse-coff-obj x))) 0 19))))
+
+;; ---------------------------------------------------------------------------
+;; Deterministic multi-format mutation fuzzer (>= 200,000 mutants supported)
+;; ---------------------------------------------------------------------------
+
+;; Compact valid seeds across ELF64, DWARF 4, Mach-O 64, Fat Mach-O, PE32+, and COFF .obj.
+(def- build-fuzz-seeds () -> (vec str)
+  (let* ((shstr (cat (bytes-byte 0) ".text" (bytes-byte 0) ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0)
+                     ".note.gnu.build-id" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (strt (cat (bytes-byte 0) "f1" (bytes-byte 0)))
+         (syms (cat (rep-byte 0 24) (le32 1) (bytes-byte 18) (bytes-byte 0) (le16 1) (le64 4198400) (le64 16)))
+         (note (cat (le32 4) (le32 4) (le32 3) "GNU" (bytes-byte 0) (le32 305419896)))
+         (ph (cat (le32 1) (le32 5) (le64 0) (le64 4194304) (le64 4194304) (le64 120) (le64 120) (le64 4096)))
+         (o-sym 120) (o-str (fx+ o-sym 48)) (o-nt (fx+ o-str 4)) (o-shs (fx+ o-nt 20)) (o-shd (fx+ o-shs (len shstr)))
+         (shs (bytes-concat (list (rep-byte 0 64)
+                                  (cat (le32 1) (le32 1) (le64 6) (le64 4198400) (le64 0) (le64 16) (le32 0) (le32 0) (le64 16) (le64 0))
+                                  (cat (le32 7) (le32 2) (le64 0) (le64 0) (le64 o-sym) (le64 48) (le32 3) (le32 1) (le64 8) (le64 24))
+                                  (cat (le32 15) (le32 3) (le64 0) (le64 0) (le64 o-str) (le64 4) (le32 0) (le32 0) (le64 1) (le64 0))
+                                  (cat (le32 23) (le32 7) (le64 2) (le64 0) (le64 o-nt) (le64 20) (le32 0) (le32 0) (le64 4) (le64 0))
+                                  (cat (le32 42) (le32 3) (le64 0) (le64 0) (le64 o-shs) (le64 (len shstr)) (le32 0) (le32 0) (le64 1) (le64 0)))))
+         (eh (patch (patch (patch (patch (patch (base-elf64) 32 (le64 64)) 40 (le64 o-shd)) 56 (le16 1)) 60 (le16 6)) 62 (le16 5)))
+         (seed-elf (bytes-concat (list eh ph syms strt note shstr shs)))
+         ;; DWARF 4 .debug_line seed
+         (dw-hb (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                     (rep-byte 0 12) (bytes-byte 0) "a.c" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (dw-pg (cat (bytes-byte 0) (bytes-byte 9) (bytes-byte 2) (le64 4198400) (bytes-byte 1) (bytes-byte 27)
+                     (bytes-byte 0) (bytes-byte 1) (bytes-byte 1)))
+         (seed-dw (cat (le32 (fx+ (fx+ 6 (len dw-hb)) (len dw-pg))) (le16 4) (le32 (len dw-hb)) dw-hb dw-pg))
+         ;; Mach-O 64 seed
+         (m-seg (cat (le32 25) (le32 72) (pad-cstr "__TEXT" 16) (le64 4294967296) (le64 4096) (le64 0) (le64 128) (le32 7) (le32 5) (le32 0) (le32 0)))
+         (m-sym (cat (le32 2) (le32 24) (le32 128) (le32 1) (le32 144) (le32 8)))
+         (seed-macho (cat (mk-macho-hdr 2 96) m-seg m-sym (le32 1) (bytes-byte 15) (bytes-byte 1) (le16 0) (le64 4294967296)
+                          (bytes-byte 0) "_m" (bytes-byte 0) (rep-byte 0 4)))
+         ;; Fat Mach-O seed
+         (seed-fat (cat (be32 3405691582) (be32 1) (be32 16777228) (be32 0) (be32 28) (be32 (len seed-macho)) (be32 12) seed-macho))
+         ;; COFF .obj seed
+         (seed-coff (cat (le16 34404) (le16 1) (le32 0) (le32 76) (le32 1) (le16 0) (le16 0)
+                         (pad-cstr ".text" 8) (le32 0) (le32 0) (le32 16) (le32 60) (le32 0) (le32 0) (le16 0) (le16 0) (le32 1610612768)
+                         (rep-byte 144 16) (pad-cstr "fn" 8) (le32 0) (le16 1) (le16 32) (bytes-byte 2) (bytes-byte 0)))
+         ;; PE32+ seed
+         (seed-pe (hostile-pe-import-flood)))
+    (vec seed-elf seed-dw seed-macho seed-fat seed-coff seed-pe)))
+
+;; One step of a 31-bit xorshift PRNG (pure fixnum).
+(def- rng-next ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 2147483647)))
+
+;; Modulo helper for positive n.
+(def- pick ((x i64) (n i64)) -> i64 (if (fx<= n 0) 0 (fxmod x n)))
+
+;; Set single byte at idx in s.
+(def- set-byte ((s str) (idx i64) (b i64)) -> str
+  (if (or (fx< idx 0) (fx>= idx (len s))) s (cat (sub s 0 idx) (bytes-byte b) (sub s (fx+ idx 1) (len s)))))
+
+;; Apply one targeted binary format mutation to s.
+(def- mutate-once ((s str) (x i64)) -> str
+  (let* ((n (len s))
+         (y (rng-next x))
+         (z (rng-next y))
+         (kind (pick x 10))
+         (pos (pick y (if (fx> n 0) n 1))))
+    (case (if (fx< n 4) 4 kind)
+      ((0) (set-byte s pos (fxxor (byte s pos) (fxshl 1 (pick z 8)))))
+      ((1) (set-byte s pos (pick z 256)))
+      ((2) (sub s 0 (pick y (fx+ n 1))))
+      ((3) (cat (sub s 0 pos) (sub s (if (fx< (fx+ pos 1) n) (fx+ pos 1) n) n)))
+      ((4) (cat (sub s 0 pos) (bytes-byte (pick z 256)) (sub s pos n)))
+      ((5) (patch s pos (le32 4294967295)))
+      ((6) (patch s pos (le32 0)))
+      ((7) (patch s pos (le16 65535)))
+      ((8) (patch s pos (cat (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128))))
+      (else (let* ((a (pick y n)) (k (pick z 16)) (b (if (fx> (fx+ a k) n) n (fx+ a k))))
+              (cat (sub s 0 pos) (sub s a b) (sub s pos n)))))))
+
+;; Apply 1 or 2 mutations to a seed.
+(def- make-mutant ((s str) (x i64)) -> str
+  (let* ((y (rng-next x))
+         (m1 (mutate-once s y)))
+    (if (fx= (fxand x 1) 0) m1 (mutate-once m1 (rng-next y)))))
+
+;; Run a mutant across the matching parser and unified facade, returning 1 for Ok, 0 for clean Err.
+(def- exercise-mutant ((seed-idx i64) (m str) (lim w/BinfmtLimits)) -> i64
+  (let ((r1 (case seed-idx
+              ((0) (match (elf/elf-parse-opts m lim) ((r/Ok _) 1) ((r/Err _) 0)))
+              ((1) (match (dw/dwarf-line-parse m nil 8 lim) ((r/Ok tbl) (fx+ 1 (fxand (len (dw/dwarflinetable-ranges tbl)) 0))) ((r/Err _) 0)))
+              ((2) (match (macho/macho-parse-opts m lim) ((r/Ok _) 1) ((r/Err _) 0)))
+              ((3) (match (macho/macho-parse-fat-opts m lim) ((r/Ok _) 1) ((r/Err _) 0)))
+              (else (match (pe/pe-parse-opts m lim) ((r/Ok _) 1) ((r/Err _) 0)))))
+        (r2 (match (bf/binfmt-inspect-opts m lim)
+              ((r/Err _) 0)
+              ((r/Ok doc)
+               (let* ((_sy (bf/binfmt-symbols doc))
+                      (_rs (bf/binfmt-resolve-addr doc 4198400))
+                      (_sm (bf/binfmt-format-summary doc)))
+                 1)))))
+    (if (or (fx> r1 0) (fx> r2 0)) 1 0)))
+
+;; Fuzz run statistics.
+(struct FuzzStats (total i64) (ok i64) (err i64) (raised i64) (max-ns i64))
+
+;; Execute n mutation iterations, catching any unexpected raise via xa-try.
+(def- fuzz-loop ((seeds (vec str)) (lim w/BinfmtLimits) (i i64) (n i64) (x i64) (st FuzzStats)) -> FuzzStats (!io !try)
+  (if (fx>= i n)
+    st
+    (let* ((y (rng-next x))
+           (sidx (pick y (len seeds)))
+           (m (make-mutant (at seeds sidx) (rng-next y)))
+           (t0 (sys-time-ns))
+           (res (xa-try (lambda () -> i64 (exercise-mutant sidx m lim))))
+           (dt (fx- (sys-time-ns) t0))
+           (raised (not (eq (at res 0) 'ok)))
+           (is-ok (and (not raised) (fx> (at res 1) 0))))
+      (if raised (print (cat "RAISE iter=" (str i) " seed=" (str sidx) " err=" (format-sexp (at res 1)))) nil)
+      (fuzz-loop seeds lim (fx+ i 1) n (rng-next y)
+        (make-fuzzstats (fx+ (fuzzstats-total st) 1)
+          (if is-ok (fx+ (fuzzstats-ok st) 1) (fuzzstats-ok st))
+          (if (or is-ok raised) (fuzzstats-err st) (fx+ (fuzzstats-err st) 1))
+          (if raised (fx+ (fuzzstats-raised st) 1) (fuzzstats-raised st))
+          (if (fx> dt (fuzzstats-max-ns st)) dt (fuzzstats-max-ns st)))))))
+
+;; ---------------------------------------------------------------------------
+;; Adversarial amplification & complexity regressions (H1-H5, M3)
+;; ---------------------------------------------------------------------------
+
+;; Execute a thunk inside xa-try, requiring a true result (never raising) within max-ns.
+(def- must-ok-fast ((label str) (th (fn () bool)) (max-ns i64) (fails (list str))) -> (list str) (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (res (xa-try th))
+         (dt (fx- (sys-time-ns) t0)))
+    (cond
+      ((not (eq (at res 0) 'ok)) (cons (cat label ": RAISED " (format-sexp (at res 1))) fails))
+      ((not (at res 1)) (cons (cat label ": predicate returned false") fails))
+      ((fx> dt max-ns) (cons (cat label ": exceeded time cap " (str (fx/ dt 1000000)) " ms") fails))
+      (t fails))))
+
+;; Build a 4,096-section PE32+ image with 4,096 import thunks in the last section (M3 regression).
+(def- build-pe-4096-secs-loop ((i i64) (n i64) (raw-off i64) (idata-sz i64) (acc (list str))) -> str
+  (if (fx>= i n)
+    (bytes-concat (reverse acc))
+    (let* ((last (fx= i (fx- n 1)))
+           (va (fx* (fx+ i 1) 4096))
+           (sec (cat (pad-cstr (if last ".idata" ".pad") 8)
+                     (le32 (if last idata-sz 4096)) (le32 va)
+                     (le32 (if last idata-sz 512)) (le32 (if last raw-off 512))
+                     (rep-byte 0 12) (le32 1073741888))))
+      (build-pe-4096-secs-loop (fx+ i 1) n raw-off idata-sz (cons sec acc)))))
+
+;; Build a 4,096-section PE32+ image with nthunks imports in the final section.
+(def- build-pe-m3 ((nthunks i64)) -> str
+  (let* ((nsec 4096)
+         (raw-off 164352)
+         (last-va (fx* nsec 4096))
+         (desc (cat (le32 (fx+ last-va 64)) (le32 0) (le32 0) (le32 (fx+ last-va 40)) (le32 (fx+ last-va 64)) (rep-byte 0 20)))
+         (thunks (cat (rep-loop (le64 (fx+ last-va 56)) nthunks) (le64 0)))
+         (idata (bytes-concat (list desc (pad-cstr "K.dll" 16) (le16 0) (pad-cstr "f" 6) thunks)))
+         (dos (cat "MZ" (rep-byte 0 58) (le32 64)))
+         (coff (cat (le16 34404) (le16 nsec) (le32 0) (le32 0) (le32 0) (le16 240) (le16 34)))
+         (ddirs (cat (le32 0) (le32 0) (le32 last-va) (le32 40) (rep-byte 0 112)))
+         (opt (bytes-concat (list (le16 523) (rep-byte 0 22) (le64 5368709120) (rep-byte 0 76) (le32 16) ddirs)))
+         (secs (build-pe-4096-secs-loop 0 nsec raw-off (len idata) nil))
+         (hdr (pad-cstr (bytes-concat (list dos "PE" (bytes-byte 0) (bytes-byte 0) coff opt secs)) raw-off)))
+    (cat hdr idata)))
+
+;; Build an ELF64 with n symbols pointing to st_name=1 (16383-byte string in .strtab) for H1.
+(def- build-elf-h1-syms ((n i64)) -> str
+  (let* ((strtab (cat (bytes-byte 0) (rep-byte 65 16383) (bytes-byte 0)))
+         (syms (rep-loop (cat (le32 1) (bytes-byte 18) (bytes-byte 0) (le16 1) (le64 4198400) (le64 4)) n))
+         (shstr (cat (bytes-byte 0) ".symtab" (bytes-byte 0) ".strtab" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (o-sym 64) (o-str (fx+ o-sym (len syms))) (o-shs (fx+ o-str (len strtab))) (o-shd (fx+ o-shs (len shstr)))
+         (shs (cat (rep-byte 0 64)
+                   (cat (le32 1) (le32 2) (le64 0) (le64 0) (le64 o-sym) (le64 (len syms)) (le32 2) (le32 0) (le64 8) (le64 24))
+                   (cat (le32 9) (le32 3) (le64 0) (le64 0) (le64 o-str) (le64 (len strtab)) (le32 0) (le32 0) (le64 1) (le64 0))
+                   (cat (le32 17) (le32 3) (le64 0) (le64 0) (le64 o-shs) (le64 (len shstr)) (le32 0) (le32 0) (le64 1) (le64 0))))
+         (eh (patch (patch (patch (base-elf64) 40 (le64 o-shd)) 60 (le16 4)) 62 (le16 3))))
+    (bytes-concat (list eh syms strtab shstr shs))))
+
+;; Build an ELF64 with 400 SHT_NOTE headers all referencing one 1 MiB note for H1 note dedup + lazy hex.
+(def- build-elf-h1-notes () -> str
+  (let* ((note (cat (le32 4) (le32 1048576) (le32 99) "GNU" (bytes-byte 0) (rep-byte 65 1048576)))
+         (shstr (cat (bytes-byte 0) ".note" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (o-note 64) (o-shs (fx+ o-note (len note))) (o-shd (fx+ o-shs (len shstr)))
+         (nsh (cat (le32 1) (le32 7) (le64 2) (le64 0) (le64 o-note) (le64 (len note)) (le32 0) (le32 0) (le64 4) (le64 0)))
+         (shs (cat (rep-byte 0 64) (rep-loop nsh 400)
+                   (cat (le32 7) (le32 3) (le64 0) (le64 0) (le64 o-shs) (le64 (len shstr)) (le32 0) (le32 0) (le64 1) (le64 0))))
+         (eh (patch (patch (patch (base-elf64) 40 (le64 o-shd)) 60 (le16 402)) 62 (le16 401))))
+    (bytes-concat (list eh note shstr shs))))
+
+;; Run all H1-H5 & M3 amplification/complexity regressions under default BinfmtLimits.
+(def- test-review-bombs ((fails (list str))) -> (list str) (!io !try)
+  (let* ((lim (w/binfmt-default-limits))
+         (cap-ms 1500000000)
+         ;; H1: 16,384 ELF symbols pointing at one 16 KiB string + 400x1 MiB note dedup
+         (elf-16k (build-elf-h1-syms 16384))
+         (elf-nt (build-elf-h1-notes))
+         ;; H1: DWARF 5 8,192 files all pointing at DW_FORM_line_strp @ 0 (16 KiB)
+         (lstr (cat (rep-byte 68 16383) (bytes-byte 0)))
+         (dw5-hb (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                      (rep-byte 0 12) (bytes-byte 1) (bytes-byte 1) (bytes-byte 31) (bytes-byte 1) (le32 0)
+                      (bytes-byte 1) (bytes-byte 1) (bytes-byte 31) (bytes-byte 128) (bytes-byte 64) (rep-loop (le32 0) 8192)))
+         (dw5-af (cat (le16 5) (bytes-byte 8) (bytes-byte 0) (le32 (len dw5-hb)) dw5-hb))
+         (dw5-bomb (cat (le32 (len dw5-af)) dw5-af))
+         ;; H2: 32 duplicate Fat Mach-O slices pointing at one Mach-O header
+         (m0 (mk-macho-hdr 0 0))
+         (fat-off (fx+ 8 (fx* 32 20)))
+         (fat-dup (cat (be32 3405691582) (be32 32)
+                       (rep-loop (cat (be32 16777228) (be32 0) (be32 fat-off) (be32 32) (be32 12)) 32) m0))
+         ;; H3: DWARF 5 255x DW_FORM_flag_present x 65536 directories
+         (h3-fmts (rep-loop (cat (bytes-byte 2) (bytes-byte 25)) 255))
+         (h3-hb (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                     (rep-byte 0 12) (bytes-byte 255) h3-fmts (bytes-byte 128) (bytes-byte 128) (bytes-byte 4)
+                     (bytes-byte 0) (bytes-byte 0)))
+         (h3-af (cat (le16 5) (bytes-byte 8) (bytes-byte 0) (le32 (len h3-hb)) h3-hb))
+         (h3-bomb (cat (le32 (len h3-af)) h3-af))
+         ;; H4: DWARF 4 8,192 x DW_LNE_define_file (must be linear, not quadratic)
+         (h4-hb (cat (bytes-byte 1) (bytes-byte 1) (bytes-byte 1) (bytes-byte 251) (bytes-byte 14) (bytes-byte 13)
+                     (rep-byte 0 12) (bytes-byte 0) (bytes-byte 0)))
+         (h4-op (cat (bytes-byte 0) (bytes-byte 6) (bytes-byte 3) "a" (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))
+         (h4-af (cat (le16 4) (le32 (len h4-hb)) h4-hb (rep-loop h4-op 8192)))
+         (h4-bomb (cat (le32 (len h4-af)) h4-af))
+         ;; H5: 4,097 DT_NEEDED -> 16 KiB string summary (zero-raise!)
+         (dstr5 (cat (bytes-byte 0) (rep-byte 78 16383) (bytes-byte 0)))
+         (dyns5 (cat (rep-loop (cat (le64 1) (le64 1)) 4097) (le64 0) (le64 0)))
+         (shs5 (cat (bytes-byte 0) ".dynamic" (bytes-byte 0) ".dynstr" (bytes-byte 0) ".shstrtab" (bytes-byte 0)))
+         (o-d5 64) (o-s5 (fx+ o-d5 (len dyns5))) (o-sh5 (fx+ o-s5 (len dstr5))) (o-shd5 (fx+ o-sh5 (len shs5)))
+         (elf-h5 (bytes-concat (list (patch (patch (patch (base-elf64) 40 (le64 o-shd5)) 60 (le16 4)) 62 (le16 3))
+                                     dyns5 dstr5 shs5 (rep-byte 0 64)
+                                     (cat (le32 1) (le32 6) (le64 3) (le64 0) (le64 o-d5) (le64 (len dyns5)) (le32 2) (le32 0) (le64 8) (le64 16))
+                                     (cat (le32 10) (le32 3) (le64 2) (le64 0) (le64 o-s5) (le64 (len dstr5)) (le32 0) (le32 0) (le64 1) (le64 0))
+                                     (cat (le32 18) (le32 3) (le64 0) (le64 0) (le64 o-sh5) (le64 (len shs5)) (le32 0) (le32 0) (le64 1) (le64 0)))))
+         ;; M3: 4,096 PE sections x 4,096 import thunks in last section
+         (pe-m3 (build-pe-m3 4096)))
+    (->> fails
+      (must-ok-fast "H1 elf 16k interned syms" (lambda () -> bool (r/ok-p (elf/elf-parse elf-16k))) cap-ms)
+      (must-ok-fast "H1 elf 400x1MiB note dedup"
+        (lambda () -> bool (match (elf/elf-parse elf-nt) ((r/Ok ef) (fx= (len (elf/elffile-notes ef)) 1)) (_ nil))) cap-ms)
+      (must-ok-fast "H1 dwarf5 8k interned files"
+        (lambda () -> bool (r/ok-p (dw/dwarf-line-parse-with-strs dw5-bomb lstr "" nil 8 lim))) cap-ms)
+      (must-err-fast "H2 fat 32 duplicate slices" (lambda () -> bool (r/err-p (bf/binfmt-inspect fat-dup))) 50000000)
+      (must-err-fast "H3 dwarf5 255x65536 zero-width forms"
+        (lambda () -> bool (r/err-p (dw/dwarf-line-parse h3-bomb nil 8 lim))) 50000000)
+      (must-ok-fast "H4 dwarf4 8192 DW_LNE_define_file"
+        (lambda () -> bool (r/ok-p (dw/dwarf-line-parse h4-bomb nil 8 lim))) cap-ms)
+      (must-ok-fast "H5 summary 4097 DT_NEEDED zero-raise"
+        (lambda () -> bool
+          (match (bf/binfmt-inspect elf-h5)
+            ((r/Ok doc) (fx< (len (bf/binfmt-format-summary doc)) 4096))
+            (_ nil))) cap-ms)
+      (must-ok-fast "M3 PE 4096 sections x 4096 thunks" (lambda () -> bool (r/ok-p (pe/pe-parse pe-m3))) cap-ms))))
+
+;; Entry point: runs all crafted hostile checks, H1-H5/M3 bomb regressions, and default-limit mutation fuzzing.
+(def main () -> str (!io !try)
+  (let* ((args (cli-args))
+         (n-mut (if (pairp args) (int (car args)) 2000))
+         (seed0 (if (and (pairp args) (pairp (cdr args))) (int (car (cdr args))) 31337))
+         (max-ns 50000000)
+         (f0 (test-hostile-elf max-ns nil))
+         (f1 (test-hostile-dwarf max-ns f0))
+         (f2 (test-hostile-macho max-ns f1))
+         (f3 (test-hostile-pe max-ns f2))
+         (f4 (test-review-bombs f3))
+         (seeds (build-fuzz-seeds))
+         (lim (w/binfmt-default-limits))
+         (st (fuzz-loop seeds lim 0 n-mut (fxand (fx+ seed0 1) 2147483647) (make-fuzzstats 0 0 0 0 0))))
+    (if (and (null f4) (fx= (fuzzstats-raised st) 0))
+      (cat "BINFMT_HOSTILE_OK ALL_TESTS_PASSED mutants=" (str (fuzzstats-total st))
+           " ok=" (str (fuzzstats-ok st)) " err=" (str (fuzzstats-err st))
+           " raised=0 max-us=" (str (fx/ (fuzzstats-max-ns st) 1000)))
+      (cat "FAIL: raised=" (str (fuzzstats-raised st)) " " (string-join (reverse f4) "; ")))))

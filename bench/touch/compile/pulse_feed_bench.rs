@@ -1,5 +1,5 @@
 // bench/touch/compile/pulse_feed_bench.rs -- Matched Rust `pulse_feed`
-// implementation for docs/EXP-TOUCH.md section 7.2 compile suite.
+// implementation for docs/TOUCH.md section 7.2 compile suite.
 // Semantically identical to the C11/C++/ObjC/Java/Go/Alien matched baselines.
 //
 // Build:

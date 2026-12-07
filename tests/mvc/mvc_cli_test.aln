@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Run from the checkout: make build/alien-mvc && build/alien-run --lib-dir lib tests/mvc/mvc_cli_test.aln
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.touch.fe :as fe)
-(import exp.touch.bc_emit :as bc)
+(import sh :as sh)
+(import str :as s)
+(import touch.fe :as fe)
+(import touch.bc_emit :as bc)
 
 (type MvcCliResult (tuple i64 str str))
 (type MvcCliArgs (list str))
@@ -64,7 +64,7 @@
          (_local (write-file (sh/path-join dir "status.aln")
                    "(module status (export check) (def check () -> i64 0))\n"))
          (_ (write-file path
-              (cat ";; (defroutes ignored)\n(import exp.mvc.router :as router)\n(import status :as status)\n"
+              (cat ";; (defroutes ignored)\n(import mvc.router :as router)\n(import status :as status)\n"
                    "(router/defroutes scoped ((deps i64))\n"
                    "  (:scope \"/api\" :prefix \"api\" :auth :bearer :format :json\n"
                    "    (:get \"/posts/:id<i64>\" (Posts read-by-id) :as post)))\n"
@@ -80,7 +80,7 @@
   (let* ((path (sh/path-join dir "mod_routes.aln"))
          (_ (write-file path
               (cat "(module mod_routes\n"
-                   "  (import exp.mvc.router :as router)\n"
+                   "  (import mvc.router :as router)\n"
                    "  (router/defroutes public-routes ((deps i64)) (:head \"/ready\" (Probe ready-now) :as ready)))\n")))
          (r (mvc-cli-test-cli (list "routes" "--file" path))))
     (mvc-cli-test-result r (and (fx= (at r 0) 0)
@@ -106,7 +106,7 @@
 ;; A native test harness supplies the VM's intrinsic names without modifying the
 ;; profile artifact passed to fe-compile. VNode/Effect use the native UI ADTs.
 (def- mvc-cli-test-touch-native-prelude () -> str
-  (cat "(import exp.touch.ui :as ui)\n(import exp.mvc.changeset :as cs)\n"
+  (cat "(import touch.ui :as ui)\n(import mvc.changeset :as cs)\n"
        "(type VNode ui/VNode)\n(type Effect ui/Effect)\n(data Event (UnusedEvent))\n"
        "(def str-eq ((a str) (b str)) -> bool (equal a b))\n"
        "(def str-byte-len ((a str)) -> i64 (len a))\n"
@@ -290,8 +290,8 @@
 
 ;; Use the real, effectful board route table and generated API field projection.
 (def- mvc-cli-test-openapi-meta () -> str
-  (cat "(import result :as res)\n(import exp.mvc.schema :as schema)\n(import exp.web.openapi :as oa)\n"
-       "(import exp.mvc.openapi :as api)\n(def (pick a) ((x a)) -> a x)\n"
+  (cat "(import result :as res)\n(import mvc.schema :as schema)\n(import web.openapi :as oa)\n"
+       "(import mvc.openapi :as api)\n(def (pick a) ((x a)) -> a x)\n"
        "(def mvc-openapi-cfg () -> api/MvcApiCfg\n"
        "  (api/make-mvcapicfg \"Board\" \"1\" \"\" nil \"http://127.0.0.1:8080\" t (board-routes-table)\n"
        "    (list (api/api-model (boardpost-api-name) (boardpost-api-fields) (boardpost-api-secret-names))) nil\n"
@@ -333,7 +333,7 @@
     (mvc-cli-test-artifact (append (list "gen" "openapi") from) (sh/path-join dir "board.json") "boardctrl_json")
     (mvc-cli-test-artifact (append (list "gen" "client" "--lang" "ts") from) (sh/path-join dir "board.ts") "Promise<boardpost[]>")
     (mvc-cli-test-artifact (append (list "gen" "client" "--lang" "aln") from) (sh/path-join dir "board.aln") "/oa-media-json-p")
-    (write-file meta (cat "(import exp.mvc.core :as core)\n" (mvc-cli-test-openapi-meta)))
+    (write-file meta (cat "(import mvc.core :as core)\n" (mvc-cli-test-openapi-meta)))
     (let ((r (mvc-cli-test-cli (append (list "gen" "openapi") from))) (helpers (sh/path-join dir "with_helpers.aln")))
       (mvc-cli-test-result r (fx= (at r 0) 0) "staged constructors resolve with an existing aliased core import")
       (write-file helpers (cat (read-file board)
@@ -356,7 +356,7 @@
 (def- mvc-cli-test-openapi-collisions ((dir str) (meta str) (board str)) -> bool (!io !fs !exec)
   (let ((from (list "gen" "openapi" "--file" meta "--routes-from" board))
         (duplicate (sh/path-join dir "duplicate.aln"))
-        (src "(import exp.mvc.schema :as s)\n(s/defschema App (:table-id 20) (:pk id i64))\n"))
+        (src "(import mvc.schema :as s)\n(s/defschema App (:table-id 20) (:pk id i64))\n"))
     (write-file meta (cat (mvc-cli-test-openapi-meta) "(def- board-routes-table () -> str \"collision\")\n"))
     (mvc-cli-test-openapi-error from "extracted definition board-routes-table")
     (write-file meta (cat (mvc-cli-test-openapi-meta) "(defmacro clash () '(def boardpost-api-fields () -> str \"collision\")) (clash)\n"))
@@ -390,7 +390,7 @@
     (mvc-cli-test-openapi-error cmd "must contain exactly one (module ambient ...) form; found struct")
     (write-file meta "(def unrelated () -> i64 0)")
     (mvc-cli-test-openapi-error cmd "does not define mvc-openapi-cfg")
-    (write-file meta (cat "(import exp.mvc.openapi :as api)\n"
+    (write-file meta (cat "(import mvc.openapi :as api)\n"
       "(def mvc-openapi-cfg () -> api/MvcApiCfg !io (print \"must not run\")"
       " (api/make-mvcapicfg \"A\" \"1\" \"\" nil \"http://127.0.0.1:8080\" nil nil nil nil nil nil nil t nil))"))
     (mvc-cli-test-openapi-error cmd "Capability error")
@@ -402,13 +402,13 @@
          (meta (sh/path-join root "meta.aln")))
     (mvc-cli-test-check (and (sys-mkdir root) (sys-mkdir exp) (sys-mkdir mvc)) "create local module hierarchy")
     (write-file (sh/path-join mvc "openapi.aln")
-      "(module exp.mvc.openapi (import result :as res) (export mvc-openapi-render) (def mvc-openapi-render ((kind str) (cfg i64)) -> (res/Result str str) (res/Ok \"payload\\n\\n\")))")
+      "(module mvc.openapi (import result :as res) (export mvc-openapi-render) (def mvc-openapi-render ((kind str) (cfg i64)) -> (res/Result str str) (res/Ok \"payload\\n\\n\")))")
     (write-file meta "(def custom-cfg () -> i64 42)")
     (mvc-cli-test-artifact (list "gen" "openapi" "--file" meta "--fn" "custom-cfg") (sh/path-join root "bytes") "payload")))
 
 ;; A mixed response fixture for actually executing both generated clients.
 (def- mvc-cli-test-client-meta () -> str
-  (cat "(import exp.mvc.openapi :as api)\n(import exp.mvc.core :as c)\n(import exp.web.openapi :as oa)\n"
+  (cat "(import mvc.openapi :as api)\n(import mvc.core :as c)\n(import web.openapi :as oa)\n"
        "(def route ((m str) (p str) (h str)) -> c/RouteDoc (c/make-routedoc m p h 'session 'json \"\"))\n"
        "(def mvc-openapi-cfg () -> api/MvcApiCfg\n"
        " (api/make-mvcapicfg \"Client Fixture\" \"1\" \"\" nil \"http://127.0.0.1:8080\" nil\n"

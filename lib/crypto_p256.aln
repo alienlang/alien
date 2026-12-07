@@ -1,0 +1,1410 @@
+;;; lib/crypto_p256.aln -- Pure constant-time NIST P-256 (secp256r1) ECDSA core
+;;;
+;;; Compiles with `--caps none --strict-types` and zero external dependencies. Field elements and scalars
+;;; are five radix-2^52 limbs passed as unboxed `(values l0 l1 l2 l3 l4)` (field elements in Montgomery
+;;; form a * 2^260 mod P), multiplied through a fully unrolled radix-2^26 Montgomery product, so the inner
+;;; arithmetic allocates nothing. Signing and public-key derivation use a precomputed comb for G (16
+;;; tables of 8 odd multiples, odd signed 4-bit digits, 4 accumulators, masked constant-time lookups)
+;;; and constant-time safegcd inversions; verification interleaves wNAF-7 over a 32-entry G table with
+;;; wNAF-5 over Q. The public p256-fe-* / p256-scalar-* functions take and return canonical limbs.
+
+(module crypto_p256
+  (import result :as r)
+  (import crypto :as crypto)
+  (export p256-fe-add p256-fe-sub p256-fe-neg p256-fe-mul p256-fe-sqr p256-fe-inv p256-fe-cond-sel
+          p256-scalar-add-n p256-scalar-mul-n p256-scalar-inv-n
+          p256-scalar-ok? p256-public-key p256-sign-digest p256-sign p256-verify-digest
+          p256-base-mul-comb p256-base-mul-ladder p256-comb-entry p256-godd-entry)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Branch-free limb helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Bitmask for one 52-bit limb (2^52 - 1).
+  (def- m52 () -> i64 4503599627370495)
+
+  ;; Borrow bit (1 iff r < 0) of a limb difference r in [-2^52, 2^52), computed without a branch.
+  (def- borrow52 ((r i64)) -> i64
+    (fxand (fxshr r 52) 1))
+
+  ;; Branch-free select: a when mask = 0, b when mask = -1 (all ones).
+  (def- ct-sel ((mask i64) (a i64) (b i64)) -> i64
+    (fxxor a (fxand mask (fxxor a b))))
+
+  ;; Branch-free equality mask for small non-negative fixnums: -1 when a = b, else 0.
+  (def- ct-eq-mask ((a i64) (b i64)) -> i64
+    (fx- (borrow52 (fx- 0 (fxxor a b))) 1))
+
+  ;; Branch-free mask -1 when all five limbs in [0, 2^52) are zero, else 0.
+  (def- ct-zero-mask ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64
+    (fx- (borrow52 (fx- 0 (fxor a0 (fxor a1 (fxor a2 (fxor a3 a4)))))) 1))
+
+  ;; Branch-free borrow bit (1 iff a < m) of the limb-wise subtraction a - m.
+  (def- limbs-lt-bit ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                      (m0 i64) (m1 i64) (m2 i64) (m3 i64) (m4 i64)) -> i64
+    (let* ((b0 (borrow52 (fx- a0 m0)))
+           (b1 (borrow52 (fx- (fx- a1 m1) b0)))
+           (b2 (borrow52 (fx- (fx- a2 m2) b1)))
+           (b3 (borrow52 (fx- (fx- a3 m3) b2))))
+      (borrow52 (fx- (fx- a4 m4) b3))))
+
+  ;; Expand (fe-let* (known...) ((name (fn arg...)) ...) (fn arg...)): every 5-limb name is bound through
+  ;; `bind` as name-0 .. name-4, and every argument naming a known 5-limb value is spread into its 5 limbs.
+  ;; A binding (name :s (fn arg...)) binds one scalar result of a call with spread arguments.
+  (defmacro fe-let* (known binds body)
+    (let* ((lim (lambda (nm i) (sym (cat (str nm) "-" (str i)))))
+           (mem (lambda (self x xs) (cond ((null xs) nil) ((eq x (car xs)) t) (t (self self x (cdr xs))))))
+           (xarg (lambda (self args kn acc)
+                   (if (null args)
+                     (reverse acc)
+                     (let ((a (car args)))
+                       (self self (cdr args) kn
+                             (if (and (symbolp a) (mem mem a kn))
+                               (cons (lim a 4) (cons (lim a 3) (cons (lim a 2) (cons (lim a 1) (cons (lim a 0) acc)))))
+                               (cons a acc)))))))
+           (xcall (lambda (c kn) (cons (car c) (xarg xarg (cdr c) kn nil))))
+           (go (lambda (self bs kn)
+                 (if (null bs)
+                   (xcall body kn)
+                   (let* ((b (car bs)) (nm (car b)))
+                     (if (eq (car (cdr b)) ':s)
+                       (list 'let (list (list nm (xcall (car (cdr (cdr b))) kn))) (self self (cdr bs) kn))
+                       (list 'bind (list (list (lim nm 0) 'i64) (list (lim nm 1) 'i64) (list (lim nm 2) 'i64)
+                                         (list (lim nm 3) 'i64) (list (lim nm 4) 'i64))
+                             (xcall (car (cdr b)) kn)
+                             (self self (cdr bs) (cons nm kn)))))))))
+      (go go binds known)))
+
+  ;; Expand a fully unrolled radix-2^26 x 10 Montgomery product (R = 2^260) of the 10-limb operand lists
+  ;; as and bs (squaring with 55 products when sq?), reducing modulo P (kind p) or N (kind n), then pack
+  ;; the result into six radix-2^52 limbs for sub-fn (a final conditional subtraction), or into five
+  ;; limbs returned directly when sub-fn is values (value < 2P for inputs < 4P).
+  (defmacro p256-mont26 (as bs sq? kind sub-fn)
+    (let* ((mk (lambda (p i) (sym (cat p (str i)))))
+           (pk (eq kind 'p))
+           (sum (lambda (self xs) (if (null (cdr xs)) (car xs) (list 'fx+ (car xs) (self self (cdr xs))))))
+           (col (lambda (self k i acc)
+                  (cond
+                    ((or (> i 9) (and sq? (> i (- k i)))) acc)
+                    ((or (< (- k i) 0) (> (- k i) 9)) (self self k (+ i 1) acc))
+                    (t (let* ((j (- k i))
+                              (x (if (and sq? (< i j)) (mk "dd" i) (nth i as)))
+                              (y (if sq? (nth j as) (nth j bs))))
+                         (self self k (+ i 1) (cons (list 'fx* x y) acc)))))))
+           (dbl (lambda (self i acc)
+                  (if (> i 9) acc (self self (+ i 1) (cons (list (mk "dd" i) (list 'fxshl (nth i as) 1)) acc)))))
+           (cols (lambda (self k acc)
+                   (if (> k 18)
+                     (reverse acc)
+                     (self self (+ k 1) (cons (list (mk "cc" k) (sum sum (col col k 0 nil))) acc)))))
+           (env0 (lambda (self k acc)
+                   (if (> k 19) (reverse acc) (self self (+ k 1) (cons (if (> k 18) 0 (mk "cc" k)) acc)))))
+           (upd (lambda (self env idx op e k acc)
+                  (if (null env)
+                    (reverse acc)
+                    (self self (cdr env) idx op e (+ k 1) (cons (if (= k idx) (list op (car env) e) (car env)) acc)))))
+           (terms (if pk
+                    '((3 fx+ shl 18) (7 fx+ shl 10) (8 fx- shl 16) (9 fx+ shl 22))
+                    '((1 fx- mul 26038080) (2 fx- mul 35107012) (3 fx- mul 21586849) (4 fx- mul 4397317)
+                      (7 fx+ shl 10) (8 fx- shl 16) (9 fx+ shl 22))))
+           (apply-terms (lambda (self env i q ts)
+                          (if (null ts)
+                            env
+                            (let* ((tm (car ts))
+                                   (e (if (eq (nth 2 tm) 'shl) (list 'fxshl q (nth 3 tm)) (list 'fx* q (nth 3 tm)))))
+                              (self self (upd upd env (+ i (car tm)) (nth 1 tm) e 0 nil) i q (cdr ts))))))
+           (steps (lambda (self i env acc)
+                    (if (> i 9)
+                      (cons env acc)
+                      (let* ((ti (mk "tt" i)) (qi (mk "qq" i))
+                             (qx (if pk (list 'fxand ti 67108863)
+                                   (list 'fxand (list 'fx* (list 'fxand ti 67108863) 33602639) 67108863)))
+                             (lo (if pk qi (list 'fx* qi 60611247)))
+                             (e1 (upd upd env (+ i 1) 'fx+ (list 'fxshr (list 'fx- ti lo) 26) 0 nil)))
+                        (self self (+ i 1) (apply-terms apply-terms e1 i qi terms)
+                              (cons (list qi qx) (cons (list ti (nth i env)) acc)))))))
+           (fin (lambda (self j env acc)
+                  (if (> j 9)
+                    acc
+                    (self self (+ j 1) env
+                          (cons (list (mk "uu" j) (if (= j 0) (nth 10 env)
+                                                    (list 'fx+ (nth (+ 10 j) env) (list 'fxshr (mk "uu" (- j 1)) 26))))
+                                acc)))))
+           (lo26 (lambda (j) (list 'fxand (mk "uu" j) 67108863)))
+           (pair52 (lambda (j) (list 'fxor (lo26 j) (list 'fxshl (lo26 (+ j 1)) 26))))
+           (st (steps steps 0 (env0 env0 0 nil) nil))
+           (top (list 'fx+ (lo26 8) (list 'fxshl (mk "uu" 9) 26))))
+      (list 'let* (append (if sq? (reverse (dbl dbl 0 nil)) nil)
+                          (append (cols cols 0 nil) (reverse (fin fin 0 (car st) (cdr st)))))
+            (if (eq sub-fn 'values)
+              (list 'values (pair52 0) (pair52 2) (pair52 4) (pair52 6) top)
+              (list sub-fn (pair52 0) (pair52 2) (pair52 4) (pair52 6)
+                    (list 'fxand top 4503599627370495) (list 'fxshr top 52))))))
+
+  ;; Split five radix-2^52 limbs a0 .. a4 into ten radix-2^26 limbs bound as pfx0 .. pfx9 around body.
+  (defmacro split26 (a pfx body)
+    (let* ((src (lambda (i) (sym (cat (str a) (str i)))))
+           (dst (lambda (i) (sym (cat (str pfx) (str i)))))
+           (go (lambda (self i acc)
+                 (if (> i 4)
+                   (reverse acc)
+                   (self self (+ i 1)
+                         (cons (list (dst (+ (* 2 i) 1)) (list 'fxshr (src i) 26))
+                               (cons (list (dst (* 2 i)) (list 'fxand (src i) 67108863)) acc)))))))
+      (list 'let* (go go 0 nil) body)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. GF(P) arithmetic on unboxed limbs, P = 2^256 - 2^224 + 2^192 + 2^96 - 1
+  ;; ---------------------------------------------------------------------------
+  ;; Internal field values are loose: five normalized radix-2^52 limbs of a value in [0, 2P). The
+  ;; Montgomery product maps inputs below 4P to outputs below 2P without a final subtraction; add, sub
+  ;; and small multiples fold the bits above 2^256 back into [0, 2P); fe-canon yields the canonical
+  ;; [0, P) form before any zero test, comparison or serialization.
+
+  ;; Subtract P from the 6-limb value (t0..t5) < 2P when it is >= P, branch-free.
+  (def- fe-sub-p-if-ge ((t0 i64) (t1 i64) (t2 i64) (t3 i64) (t4 i64) (t5 i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((m (m52))
+           (r0 (fx- t0 4503599627370495)) (b0 (borrow52 r0))
+           (r1 (fx- (fx- t1 17592186044415) b0)) (b1 (borrow52 r1))
+           (r2 (fx- t2 b1)) (b2 (borrow52 r2))
+           (r3 (fx- (fx- t3 68719476736) b2)) (b3 (borrow52 r3))
+           (r4 (fx- (fx- t4 281474976645120) b3)) (b4 (borrow52 r4))
+           (keep (fx- 0 (borrow52 (fx- t5 b4)))))
+      (values (ct-sel keep (fxand r0 m) t0) (ct-sel keep (fxand r1 m) t1) (ct-sel keep (fxand r2 m) t2)
+              (ct-sel keep (fxand r3 m) t3) (ct-sel keep (fxand r4 m) t4))))
+
+  ;; Reduce five signed unnormalized limbs (value in [0, 2^261), |limb| < 2^58) to a loose element: carry,
+  ;; fold the bits h above 2^256 back as h * (2^224 - 2^192 - 2^96 + 1), carry again (branch-free).
+  (def- fe-wide ((l0 i64) (l1 i64) (l2 i64) (l3 i64) (l4 i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((m (m52))
+           (c1 (fx+ l1 (fxshr l0 52))) (c2 (fx+ l2 (fxshr c1 52))) (c3 (fx+ l3 (fxshr c2 52)))
+           (c4 (fx+ l4 (fxshr c3 52))) (h (fxshr c4 48))
+           (d0 (fx+ (fxand l0 m) h))
+           (d1 (fx+ (fx- (fxand c1 m) (fxshl h 44)) (fxshr d0 52)))
+           (d2 (fx+ (fxand c2 m) (fxshr d1 52)))
+           (d3 (fx+ (fx- (fxand c3 m) (fxshl h 36)) (fxshr d2 52)))
+           (d4 (fx+ (fx+ (fxand c4 281474976710655) (fxshl h 16)) (fxshr d3 52))))
+      (values (fxand d0 m) (fxand d1 m) (fxand d2 m) (fxand d3 m) d4)))
+
+  ;; Add two loose field elements, reducing the sum into [0, 2P).
+  (def- fe-add ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-wide (fx+ a0 b0) (fx+ a1 b1) (fx+ a2 b2) (fx+ a3 b3) (fx+ a4 b4)))
+
+  ;; Lazy sum of two loose elements (value < 4P, limbs < 2^53) that may only feed fe-mul or fe-sqr.
+  (def- fe-addl ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                 (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (values (fx+ a0 b0) (fx+ a1 b1) (fx+ a2 b2) (fx+ a3 b3) (fx+ a4 b4)))
+
+  ;; Subtract loose b from loose a as a - b + 2P in (0, 4P), reduced into [0, 2P).
+  (def- fe-sub ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-wide (fx+ (fx- a0 b0) 4503599627370494) (fx+ (fx- a1 b1) 35184372088831) (fx- a2 b2)
+             (fx+ (fx- a3 b3) 137438953472) (fx+ (fx- a4 b4) 562949953290240)))
+
+  ;; Multiply a loose element by a small constant k in 1..8, reduced into [0, 2P).
+  (def- fe-mulk ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (k i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-wide (fx* a0 k) (fx* a1 k) (fx* a2 k) (fx* a3 k) (fx* a4 k)))
+
+  ;; Negate a loose field element (0 maps to 0, result in [0, 2P)).
+  (def- fe-neg ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-wide (fx- 4503599627370494 a0) (fx- 35184372088831 a1) (fx- 0 a2) (fx- 137438953472 a3)
+             (fx- 562949953290240 a4)))
+
+  ;; Montgomery product a * b * 2^-260 mod P of loose inputs (any value < 4P), returning a loose result.
+  (def- fe-mul ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (split26 a x (split26 b y (p256-mont26 (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9) (y0 y1 y2 y3 y4 y5 y6 y7 y8 y9)
+                                nil p values))))
+
+  ;; Montgomery square a^2 * 2^-260 mod P of a loose input with 55 radix-2^26 products instead of 100.
+  (def- fe-sqr ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (split26 a x (p256-mont26 (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9) () t p values)))
+
+  ;; Branch-free field select: a when mask = 0, b when mask = -1.
+  (def- fe-csel ((mask i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                 (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (values (ct-sel mask a0 b0) (ct-sel mask a1 b1) (ct-sel mask a2 b2) (ct-sel mask a3 b3) (ct-sel mask a4 b4)))
+
+  ;; Montgomery representation of 1 (2^260 mod P).
+  (def- fe-one () -> (values i64 i64 i64 i64 i64)
+    (values 16 4222124650659840 4503599627370495 4502500115742719 1048575))
+
+  ;; Montgomery conversion constant R^2 mod P (2^520 mod P).
+  (def- fe-r2 () -> (values i64 i64 i64 i64 i64)
+    (values 768 4503599626321920 4503595332403195 4468415255281663 83886079))
+
+  ;; Curve constant b in Montgomery form.
+  (def- fe-b () -> (values i64 i64 i64 i64 i64)
+    (values 3929803208777213 3562985424476316 583760861921372 2309067332692983 214406409308276))
+
+  ;; Square a Montgomery-form element count times.
+  (def- fe-sqrs ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (count i64)) -> (values i64 i64 i64 i64 i64)
+    (if (fx<= count 0)
+      (values a0 a1 a2 a3 a4)
+      (bind ((b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) (fe-sqr a0 a1 a2 a3 a4)
+        (fe-sqrs b0 b1 b2 b3 b4 (fx- count 1)))))
+
+  ;; Exponentiation prefix of the square-root chain: a^(2^30 - 1).
+  (def- fe-pow-x30 ((a-0 i64) (a-1 i64) (a-2 i64) (a-3 i64) (a-4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-let* (a)
+      ((s (fe-sqr a)) (x2 (fe-mul s a)) (s3 (fe-sqr x2)) (x3 (fe-mul s3 a))
+       (s6 (fe-sqrs x3 3)) (x6 (fe-mul s6 x3)) (s12 (fe-sqrs x6 6)) (x12 (fe-mul s12 x6))
+       (s15 (fe-sqrs x12 3)) (x15 (fe-mul s15 x3)) (s30 (fe-sqrs x15 15)))
+      (fe-mul s30 x15)))
+
+  ;; a^(2^32 - 1) from x30 = a^(2^30 - 1).
+  (def- fe-pow-x32 ((a-0 i64) (a-1 i64) (a-2 i64) (a-3 i64) (a-4 i64)
+                    (x-0 i64) (x-1 i64) (x-2 i64) (x-3 i64) (x-4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-let* (a x)
+      ((s (fe-sqr a)) (a3 (fe-mul s a)) (s32 (fe-sqrs x 2)))
+      (fe-mul s32 a3)))
+
+  ;; Field inverse of a loose Montgomery-form element (a R -> a^-1 R): constant-time safegcd, then one product with R^3.
+  (def- fe-inv ((a-0 i64) (a-1 i64) (a-2 i64) (a-3 i64) (a-4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-let* (a) ((c (fe-canon a)) (i (ct-inv (mod26-p) 67108863 c)) (r3 (fe-r3))) (fe-mul i r3)))
+
+  ;; Candidate square root a^((P+1)/4) of a Montgomery-form element (valid when a is a quadratic residue).
+  (def- fe-sqrt ((a-0 i64) (a-1 i64) (a-2 i64) (a-3 i64) (a-4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-let* (a)
+      ((x30 (fe-pow-x30 a)) (x32 (fe-pow-x32 a x30)) (u1 (fe-sqrs x32 32)) (t1 (fe-mul u1 a))
+       (u2 (fe-sqrs t1 96)) (t2 (fe-mul u2 a)))
+      (fe-sqrs t2 94)))
+
+  ;; Split 32 big-endian bytes s[off..off+32) into five raw radix-2^52 limbs (branch-free, no reduction).
+  (def- be32-limbs ((s str) (off i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((w0 (bytes-u32be-at s off)) (w1 (bytes-u32be-at s (fx+ off 4)))
+           (w2 (bytes-u32be-at s (fx+ off 8))) (w3 (bytes-u32be-at s (fx+ off 12)))
+           (w4 (bytes-u32be-at s (fx+ off 16))) (w5 (bytes-u32be-at s (fx+ off 20)))
+           (w6 (bytes-u32be-at s (fx+ off 24))) (w7 (bytes-u32be-at s (fx+ off 28)))
+           (m (m52)))
+      (values (fxand (fxor w7 (fxshl (fxand w6 1048575) 32)) m)
+              (fxand (fxor (fxshr w6 20) (fxor (fxshl w5 12) (fxshl (fxand w4 255) 44))) m)
+              (fxand (fxor (fxshr w4 8) (fxshl (fxand w3 268435455) 24)) m)
+              (fxand (fxor (fxshr w3 28) (fxor (fxshl w2 4) (fxshl (fxand w1 65535) 36))) m)
+              (fxand (fxor (fxshr w1 16) (fxshl w0 16)) m))))
+
+  ;; Encode an unsigned 32-bit integer as 4 big-endian bytes.
+  (def- u32-be ((v i64)) -> str
+    (bytes-u32 (fxor (fxand (fxshr v 24) 255)
+                 (fxor (fxshl (fxand (fxshr v 16) 255) 8)
+                   (fxor (fxshl (fxand (fxshr v 8) 255) 16) (fxshl (fxand v 255) 24))))))
+
+  ;; Store five canonical radix-2^52 limbs (value < 2^256) as 32 big-endian bytes.
+  (def- limbs-be32 ((v0 i64) (v1 i64) (v2 i64) (v3 i64) (v4 i64)) -> str
+    (cat (u32-be (fxshr v4 16)) (u32-be (fxor (fxshr v3 36) (fxshl (fxand v4 65535) 16)))
+         (u32-be (fxshr v3 4)) (u32-be (fxor (fxshr v2 24) (fxshl (fxand v3 15) 28)))
+         (u32-be (fxor (fxshr v1 44) (fxshl (fxand v2 16777215) 8))) (u32-be (fxshr v1 12))
+         (u32-be (fxor (fxshr v0 32) (fxshl (fxand v1 4095) 20))) (u32-be v0)))
+
+  ;; Canonical [0, P) representative of a loose field element.
+  (def- fe-canon ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-sub-p-if-ge a0 a1 a2 a3 a4 0))
+
+  ;; Canonical standard-domain limbs a * 2^-260 mod P of a loose Montgomery-form element.
+  (def- fe-from-mont ((a-0 i64) (a-1 i64) (a-2 i64) (a-3 i64) (a-4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-let* (a) ((c (fe-mul a 1 0 0 0 0))) (fe-canon c)))
+
+  ;; Store a loose Montgomery-form field element as 32 canonical big-endian bytes.
+  (def- fe-to-bytes ((a-0 i64) (a-1 i64) (a-2 i64) (a-3 i64) (a-4 i64)) -> str
+    (fe-let* (a) ((c (fe-from-mont a))) (limbs-be32 c)))
+
+  ;; 1 iff the raw limbs encode a value strictly below P.
+  (def- fe-lt-p ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> i64
+    (limbs-lt-bit a0 a1 a2 a3 a4 4503599627370495 17592186044415 0 68719476736 281474976645120))
+
+  ;; Convert canonical raw limbs (value < P) into loose Montgomery form.
+  (def- fe-to-mont ((a-0 i64) (a-1 i64) (a-2 i64) (a-3 i64) (a-4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-let* (a) ((r2 (fe-r2))) (fe-mul a r2)))
+
+  ;; Equality of two loose field elements modulo P (public comparison).
+  (def- fe-eq ((a-0 i64) (a-1 i64) (a-2 i64) (a-3 i64) (a-4 i64) (b-0 i64) (b-1 i64) (b-2 i64) (b-3 i64) (b-4 i64))
+    -> bool
+    (fe-let* (a b) ((x (fe-canon a)) (y (fe-canon b))) (limbs-eq x y)))
+
+  ;; Exact limb-wise equality of two five-limb values.
+  (def- limbs-eq ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> bool
+    (and (fx= a0 b0) (fx= a1 b1) (fx= a2 b2) (fx= a3 b3) (fx= a4 b4)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Point formulas (one P256Pt allocation per point operation, none per field operation)
+  ;; ---------------------------------------------------------------------------
+
+  ;; A P-256 point as a 16-lane i64-vec: 15 field limbs of Jacobian (X/Z^2, Y/Z^3) or projective (X/Z, Y/Z)
+  ;; coordinates (X at lanes 0..4, Y at 5..9, Z at 10..14), plus an infinity mask (lane 15: -1 for the point at
+  ;; infinity, else 0) used by the Jacobian code paths. Lanes are written once at construction with public indices.
+  (type P256Pt i64-vec)
+
+  ;; Build a point from its 16 lane expressions (evaluated left to right) in a fresh i64-vec.
+  (defmacro make-p256pt (&rest ls)
+    (let ((go (lambda (self xs i acc)
+                (if (null xs)
+                  (reverse acc)
+                  (self self (cdr xs) (+ i 1) (cons (list (list 'v '!i64-vec) (list 'put 'v i (car xs))) acc))))))
+      (list 'let* (cons (list (list 'v '!i64-vec) (list 'i64-vec-make 16 0)) (go go ls 0 nil)) 'v)))
+
+  ;; Infinity mask (lane 15) of point p.
+  (defmacro pt-inf (p) (list 'at p 15))
+
+  ;; Bind the X, Y and Z limbs of point p as xn-0 .. zn-4 around body.
+  (defmacro pt-let (p xn yn zn body)
+    (let* ((lim (lambda (nm i) (sym (cat (str nm) "-" (str i)))))
+           (one (lambda (nm o) (list (list (lim nm 0) (list 'at p o)) (list (lim nm 1) (list 'at p (+ o 1)))
+                                     (list (lim nm 2) (list 'at p (+ o 2))) (list (lim nm 3) (list 'at p (+ o 3)))
+                                     (list (lim nm 4) (list 'at p (+ o 4)))))))
+      (list 'let* (append (one xn 0) (append (one yn 5) (one zn 10))) body)))
+
+  ;; Jacobian point at infinity (1 : 1 : 0) with its mask set.
+  (def- jac-inf () -> P256Pt
+    (make-p256pt 0 0 0 0 0 16 4222124650659840 4503599627370495 4502500115742719 1048575 0 0 0 0 0 -1))
+
+  ;; Projective identity (0 : 1 : 0) for the complete addition law.
+  (def- proj-identity () -> P256Pt
+    (make-p256pt 0 0 0 0 0 16 4222124650659840 4503599627370495 4502500115742719 1048575 0 0 0 0 0 0))
+
+  ;; Double a finite Jacobian point with the a = -3 formula (3M + 5S); also maps Z = 0 to Z = 0.
+  (def- jac-dbl ((p P256Pt)) -> P256Pt
+    (pt-let p x y z
+      (fe-let* (x y z)
+        ((delta (fe-sqr z)) (gamma (fe-sqr y)) (beta (fe-mul x gamma))
+         (t0 (fe-sub x delta)) (t1 (fe-addl x delta)) (t2 (fe-mul t0 t1)) (alpha (fe-mulk t2 3))
+         (b4 (fe-mulk beta 4)) (b8 (fe-add b4 b4)) (a2 (fe-sqr alpha)) (x3 (fe-sub a2 b8))
+         (yz (fe-addl y z)) (yz2 (fe-sqr yz)) (z3a (fe-sub yz2 gamma)) (z3 (fe-sub z3a delta))
+         (g2 (fe-sqr gamma)) (g8 (fe-mulk g2 8)) (bx (fe-sub b4 x3)) (ab (fe-mul alpha bx)) (y3 (fe-sub ab g8)))
+        (make-p256pt x3 y3 z3 (pt-inf p)))))
+
+  ;; Branch-free incomplete mixed addition p + (x2, y2) (8M + 3S) for a finite Jacobian p and an affine point with
+  ;; x2 != x(p); a coinciding x shows up as Z3 = 0.
+  (def- jac-madd-xy ((p P256Pt) (x2-0 i64) (x2-1 i64) (x2-2 i64) (x2-3 i64) (x2-4 i64)
+                     (y2-0 i64) (y2-1 i64) (y2-2 i64) (y2-3 i64) (y2-4 i64)) -> P256Pt
+    (pt-let p x1 y1 z1
+      (fe-let* (x1 y1 z1 x2 y2)
+        ((z1z1 (fe-sqr z1)) (u2 (fe-mul x2 z1z1)) (z1c (fe-mul z1 z1z1)) (s2 (fe-mul y2 z1c))
+         (h (fe-sub u2 x1)) (rr (fe-sub s2 y1)) (hh (fe-sqr h)) (hhh (fe-mul h hh))
+         (v (fe-mul x1 hh)) (r2 (fe-sqr rr)) (x3a (fe-sub r2 hhh)) (v2 (fe-mulk v 2))
+         (x3 (fe-sub x3a v2)) (vx (fe-sub v x3)) (ry (fe-mul rr vx)) (yh (fe-mul y1 hhh))
+         (y3 (fe-sub ry yh)) (z3 (fe-mul z1 h)))
+        (make-p256pt x3 y3 z3 0))))
+
+  ;; Branch-free incomplete Jacobian addition p + q (12M + 4S) for finite points with x(p) != x(q); a
+  ;; coinciding x shows up as Z3 = 0.
+  (def- jac-add-ct ((p P256Pt) (q P256Pt)) -> P256Pt
+    (pt-let p x1 y1 z1
+      (pt-let q x2 y2 z2
+        (fe-let* (x1 y1 z1 x2 y2 z2)
+          ((z1z1 (fe-sqr z1)) (z2z2 (fe-sqr z2)) (u1 (fe-mul x1 z2z2)) (u2 (fe-mul x2 z1z1))
+           (z2c (fe-mul z2 z2z2)) (s1 (fe-mul y1 z2c)) (z1c (fe-mul z1 z1z1)) (s2 (fe-mul y2 z1c))
+           (h (fe-sub u2 u1)) (rr (fe-sub s2 s1)) (hh (fe-sqr h)) (hhh (fe-mul h hh))
+           (v (fe-mul u1 hh)) (r2 (fe-sqr rr)) (x3a (fe-sub r2 hhh)) (v2 (fe-mulk v 2))
+           (x3 (fe-sub x3a v2)) (vx (fe-sub v x3)) (ry (fe-mul rr vx)) (sh (fe-mul s1 hhh))
+           (y3 (fe-sub ry sh)) (z12 (fe-mul z1 z2)) (z3 (fe-mul z12 h)))
+          (make-p256pt x3 y3 z3 0)))))
+
+  ;; Complete a = -3 projective addition (Renes-Costello-Batina 2016, Algorithm 4); valid for P = Q and identities.
+  (def- proj-add ((p P256Pt) (q P256Pt)) -> P256Pt
+    (pt-let p x1 y1 z1
+      (pt-let q x2 y2 z2
+        (fe-let* (x1 y1 z1 x2 y2 z2)
+          ((b (fe-b)) (t0 (fe-mul x1 x2)) (t1 (fe-mul y1 y2)) (t2 (fe-mul z1 z2))
+           (sa (fe-addl x1 y1)) (sb (fe-addl x2 y2)) (m3 (fe-mul sa sb)) (s01 (fe-add t0 t1))
+           (t3 (fe-sub m3 s01)) (sc (fe-addl y1 z1)) (sd (fe-addl y2 z2)) (m4 (fe-mul sc sd))
+           (s12 (fe-add t1 t2)) (t4 (fe-sub m4 s12)) (se (fe-addl x1 z1)) (sf (fe-addl x2 z2))
+           (xa (fe-mul se sf)) (s02 (fe-add t0 t2)) (ya (fe-sub xa s02)) (bt2 (fe-mul b t2))
+           (xb (fe-sub ya bt2)) (xc (fe-mulk xb 3)) (zb (fe-sub t1 xc)) (xd (fe-add t1 xc))
+           (t2b (fe-mulk t2 3)) (bya (fe-mul b ya)) (yb (fe-sub bya t2b)) (yc (fe-sub yb t0)) (yd (fe-mulk yc 3))
+           (t03 (fe-mulk t0 3)) (t0b (fe-sub t03 t2b))
+           (m5 (fe-mul t3 xd)) (m6 (fe-mul t4 yd)) (x3 (fe-sub m5 m6))
+           (m7 (fe-mul xd zb)) (m8 (fe-mul t0b yd)) (y3 (fe-add m7 m8))
+           (m9 (fe-mul t4 zb)) (m10 (fe-mul t3 t0b)) (z3 (fe-add m9 m10)))
+          (make-p256pt x3 y3 z3 0)))))
+
+  ;; Affine (x32 . y32) bytes of a finite projective point (one constant-time field inversion).
+  (def- proj->bytes ((p P256Pt)) -> (pair str str)
+    (pt-let p x y z
+      (fe-let* (x y z)
+        ((zi (fe-inv z)) (ax (fe-mul x zi)) (ay (fe-mul y zi))
+         (xb :s (fe-to-bytes ax)) (yb :s (fe-to-bytes ay)))
+        (cons xb yb))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Constant-time fixed-base comb for G
+  ;; ---------------------------------------------------------------------------
+  ;; An odd scalar k < N (k is replaced by N - k when even, negating the result) is recoded into 64
+  ;; odd signed digits d_i in {-15, ..., -1, 1, ..., 15} with k = sum d_i 16^i: d_i = 2 v_i - 15 with v_i
+  ;; = bits 4i+1..4i+4 of k for i < 63, and d_63 = 2 (k >> 253) + 1. Digit 4j+g is served by table j
+  ;; holding (2m+1) * 2^(16j) * G (m = 0..7, affine Montgomery x, y) and feeds one of four accumulators
+  ;; A_g = sum_j d_(4j+g) 2^(16j) G. Every partial sum of an accumulator is odd (never the identity),
+  ;; strictly smaller in magnitude than the next term, and the two together stay below 2^244 < N, so the
+  ;; incomplete mixed addition never meets a doubling, inverse or identity case and needs no masks.
+  ;; Combining k*G = A_0 + 16(A_1 + 16(A_2 + 16 A_3)) uses the complete projective formulas.
+
+  ;; Comb tables j = 0..7: entry (j, m) at index 80j + 10m holds x then y of (2m+1) * 2^(16j) * G (Montgomery).
+  (def- comb-tbl-lo () -> i64-vec
+    (i64-vec-from-list (quote (
+      859000078943169 3465582099921383 1726581271406943 1625533376047991 150658718847861 1466185490456744
+      1189782786727410 597251050482574 3805765832181981 95794707978373 1118224510620274 2788900539727788
+      3584174015545220 1264741929966983 115683400445943 1620665513443005 3439693246672972 825290406487162
+      3385020526375194 104482103580796 2439731573301084 2767167225183771 2089212904916553 1064138758793936
+      158850982645842 2731936282112263 4351779113003824 2148405039879822 2557211727988606 63803546524958
+      937788953572593 1057987900147526 628579247136801 3944928512750860 65580151157027 3662490239620318
+      419628972845127 3540536266075951 2365116406029431 192266650313280 1944977632530062 3511460709889481
+      3534586466167806 398352858219588 6266493406286 2101898038686016 3886074697031351 3117053815486398
+      4392735482157704 147770981734453 669216644415555 1476093821381245 3027691458412665 126374910367117
+      254026094037449 2346438231386246 4087431821793910 3050336546781497 2407569916856606 150839289451099
+      657734293614743 2556844816846020 2790015333783158 2068510957387605 61879654037851 766411159771135
+      4367461292127605 551663157332024 2135856372785853 206744536718971 3812538416387518 3789889850798780
+      2279523831562814 2824706364548324 46870512446781 1448014807582162 1163988132249784 2432641516594005
+      3927751612882551 4541670557594 1794189158903348 3796928753962753 709080545028089 590298777362976
+      94883040230086 864956065573092 3209605888839910 1834784073806431 1149717099949629 140173959883083
+      2447357855838007 2497778134728091 2385293819059370 2204836820568931 221731211297384 4016477042573637
+      731228533692275 1162604305960769 4268203137049217 3931864615791 901142410536543 2263071472434529
+      2433399836490806 1565235619816237 114863305685532 2280109499069016 2355192599774074 2692592083205405
+      311033654536052 71443996972117 2463448104687483 2672037073594080 805181234225894 3650298625932685
+      246156806505590 2721711385895007 1573024610328549 4425365902502367 3113355381579335 258966374557681
+      150467601150979 1679369585070436 243358033202267 503173540450100 97128206610899 3775607075725301
+      3530529337391706 3918655401313119 898706146221014 174131051781633 3620921932568474 1263575906964949
+      2592040199653915 2075892688654842 62419647394317 4011718486803902 3621207580569736 2244730538406923
+      101631922776197 66812060145295 1606839245589417 683668040781913 3615499598730123 4469594271665404
+      156956882490235 3625847521215655 1039854391255409 595849718960452 4346785224684571 20808457546261
+      1280405285783267 1541096035838111 2341389716728711 1783674843400011 119090011357628 697202997911285
+      1990397522206290 3824985835476469 243888797155837 191032762475592 2357507891993005 3191553471291432
+      2355963726758378 2507822086998695 164086288137717 1720528827119864 3031245262396771 4141091354744358
+      2518980491284514 109864054549288 138601027019237 118369242161551 3613524833063608 2241698998462357
+      202972881631600 3047814359710949 1156833892011907 118831980750265 41195537680377 269693665011643
+      3726464411627665 2982472103674291 4157321394803540 931942239753007 208699931984520 710751943807889
+      687261250479194 104630766392435 1574263384880329 11854184465947 2059690160848416 1567178710170545
+      2291645735594428 1850095841418805 240521480683990 909698325861884 877966285445432 3368203724023680
+      3653289332838989 221414744969088 1169909618664892 1610451907065303 3975309870745488 200132538478485
+      271559972458805 888950315182838 953074409185166 3583790474451431 2914301569826596 13371199956825
+      3557846928315892 4437867782732691 2867489083122846 3155276350962379 98178155427608 3639730579464826
+      2064647865899686 1369164103945515 2666779339734510 222749395142524 115339301646645 1147746406668636
+      2719525956723513 3778315299275880 142479882319264 137836656899338 2089728366527986 3446333941746898
+      2180857289761593 39529052397800 479578065996307 1691789433979836 1333507244719650 1344149701501199
+      190506661131905 4349848599664168 1769163985832465 4271619807512316 2134610799392363 207642586218546
+      1768567260365043 877773447220346 300099357617406 1556965399229964 251627718975249 4076258967592950
+      3432697601402675 613498571658363 3232737513452759 180616098508742 403846562970588 4440327996665099
+      1323680772641573 1345578812125183 139838814427585 896257954722002 3252261635374600 4432891411959215
+      3617435765663385 111022525913127 2866693919221759 2744945359285937 1788565820214277 3303334309773129
+      262526062769252 1976894476716536 1816589267245770 1455285719624901 2489060623834572 191698909300813
+      3192653731096744 1114683225404980 3752181914662141 139794715298768 178565748699710 2734690017424539
+      2540519615153690 2263263505849756 2696866536663128 242736056102969 4378636607472587 1175819866787454
+      606875551640296 2065743086698053 4863438989406 1419395481350641 2862235048785834 3543729129243900
+      2482695147257354 7823774056287 4341208283513111 3176469341261982 3934780930353250 3003818111372578
+      194635105114888 1377433187988258 1143483525722480 3712092671144771 2668012455805960 152939657221691
+      2964475998950642 2602969653915455 870155983713925 514318787607013 12050655313452 720653936839556
+      1365796870626888 780146710678039 2364672387691321 217329852331749 3582784814196683 3674011432279869
+      2598701589218445 2637168163355892 176629497114794 1429391858993138 4022685030320289 277887225056293
+      1141543477645276 43283241105575 840376555219890 3371524440018834 3486313820310550 1828978567363159
+      270370710081974 3501666871638399 3501486609947669 560429408586564 4356353403074311 110567783651056
+      2556069757819233 865581165658256 1079614685014472 20555340305307 267402765978870 1636979359320717
+      1793306906440169 1686827112025132 2442696484602091 112975773911048 759788652761092 418917189932185
+      3461237332086034 1332880073410686 182516367982019 2651480207793534 739588302203073 3584231335588489
+      1607612010138083 219001052602458 2132140019248604 617368235665593 3971755149682789 3393105182366014
+      11746223953912 4182090210389818 4243680696538564 3055832293325947 3025916042899232 234602063175746
+      2570215960493195 4208525832185282 3551790488548936 1259870029172576 227123268412659 2208108715415687
+      494799387269881 2555775052484006 2308751204688529 90218969124807 12126925013102 2424672529376835
+      1314164878713739 3299300244753891 130865477912364 3382283958980085 2196376990694640 3954550953199902
+      2176991711358014 107796366669904 3555065955375624 2419960192402617 2681434037950195 2530795567889597
+      210369337694498 1506626433596478 2093657211195846 2827937252822641 4096011467535598 2017812214851
+      4130503877981764 981745671972703 3667612860125940 3676303632173338 194362600116844 3905298587806126
+      3215792935152962 2562046612400922 520334917269254 209429845481474 265871833857195 3123780121388037
+      2833455049901481 1030188502917857 110102216822841 2228716106863255 321845701309783 724890376228656
+      916561767739368 140452105492052 2589103106572012 3852950749160183 3102956388885608 1597753009868591
+      169432243408001 1469859959761487 3985994008089519 291298394876869 412566893649696 177504588473335
+      3042936597502210 2066799244696600 4140686162785085 304470371915730 236407075189249 4149249198050953
+      3252363281807072 2026652296690915 3213461268041302 243060134533101 4286132453970124 346978967834991
+      1536166848344555 3876517433067396 278391464049547 2333356008854897 1537846162173288 4308491472895939
+      826989002550701 234618253416228 2280602157313047 1545919808506156 2460919239383632 815111798281005
+      105968689686266 808994519183912 1207270854690637 1983351094403014 1123423429966119 279714124364955
+      858474607293593 3664261676822997 1721848574112883 1686880398606658 132402869120787 105169627797245
+      2310218285772133 4314308040176782 1131662658526189 137955141834911 1065032818196292 3184655212086865
+      624963935061027 2513695379972548 203887852993556 2758065756066359 1730271792291247 1336453801031063
+      1200040597117810 254884692458236 3237824687609167 994105257639194 4371167922275753 2982209917810836
+      211677757668692 527362361453607 2998320955915023 2964901316769180 2402606975695230 6401394086108
+      4190355018994504 609014814298087 4076277481209943 2305951989445845 97443029478740 4324131603829678
+      2817319397337712 75201128140948 3464477660219152 205636975338817 246537891685214 1928068691179935
+      1385412423666820 1442691480873298 71364096012578 108984338249540 2809271826560359 2776414616041543
+      554744126122460 57766082037116 3697093926686644 2622208016074495 457428657239802 1037382090979635
+      67225303412255 3263204108413489 1284977726258637 3340281271316120 1060726984048719 123450684225046
+      455495665110074 3297119351354902 3033382064871013 2220231859319983 167673429777996 693962152766074
+      2043362570117236 395691133132033 2337417046095416 183378444322986 1580499967785978 3357225959114553
+      1335008487152622 3671842286638226 79548662754339 2331749055038342 2768302756848758 1240593761320553
+      3279614279719384 46866772565648 687706851003917 2912093279075835 2981676754804288 165332588558058
+      6697778649850 3514346822419864 2928667258405706 614405656154404 2483270009746363 210933035060357
+      2215902241524438 3184617062936533 3174498205289581 3364643479507369 199134250100049 3693797584263831
+      3621028409175819 1781262374452401 1763983798952972 30588424300492 3650275338191356 174177036180050
+      269204959867582 1976719417755434 22194530751190 1743791721126066 4012513546266835 3447681365000954
+      33051091700910 73317147752257 3214955726644648 1274720967757033 408121992553753 1541643200538696
+      65988967875371 3165620443185654 4065125884610160 90977911986448 2877966607126235 166798586697358
+      3915572443278260 3661984210619273 3710878840464747 3118831466181523 269896851267283 1196674266269011
+      514510302498529 3798732551662311 686751937089469 56342706010804 2155636018481522 4364742610708318
+      4291212549581153 3935993409794824 9506084006034 1936890771042570 1833426827656834 1975660542128297
+      1122195672875245 69181632056483 1079206151361034 776397006418994 2493665193425129 3925009367625619
+      26676163656348 2615348469348353 1608973088273674 1145321453148722 217036413239144 6055838258423
+      2685542936987851 4452765323254442 4253533600810482 2180464405141342 54839854179233 3702456348132776
+      3627205269017444 2564498082119482 3174521227065667 76297785490241 1636616438573908 3804363797443561
+      843935870214646 190586895462178 209856240765208 4112258710161577 3340178473118519 1026650770016391
+      4068635493606314 93454770158520 3558323831874902 1852131722677795 1740698089613768 716777423706922
+      15304254266284 3810116464555211 2415164674386066 1117815518947365 990528156028442 194699099735808
+      3528996307790585 3277573078839197 2278911258660434 4018487874692350 232126354379659 2589160592938824
+      2247739052401387 3916112496737216 920021203709453 253685732553972
+      ))))
+
+  ;; Comb tables j = 8..15: entry (j, m) at index 80(j-8) + 10m, laid out as in comb-tbl-lo.
+  (def- comb-tbl-hi () -> i64-vec
+    (i64-vec-from-list (quote (
+      3417608525222486 897050768532136 992885727828396 1396356524922333 32265896205618 2034277824282287
+      2079689927944310 3284532790315008 4430073952476677 177158294299166 926042784367426 2938923317772535
+      3988688234242565 1120039623661316 72054282006328 2084760082716022 4443959719089943 2390830267045036
+      1686176356494309 278948498643917 1338942357863452 2865971105352828 3062624160974982 1796582598006462
+      152124069100557 355331533320241 579457502891736 1470607671322257 3661557458664836 85408264535245
+      111174068926209 1552143885226425 526982269651904 2152288869583325 192318342901558 2352520691666007
+      1421877706528212 3411750603017540 823856309275580 217647865218458 3494870168302883 594166246883597
+      3465988326571952 2945469321284699 130018466030758 488604650929570 2038803444336025 479605142216869
+      1101331341644786 51929587430549 1169265156619394 1300684534451465 1352203884601296 1443989959856721
+      171607028207017 1214477042235122 641616913951342 3977922766894557 2467201357715531 140141122321907
+      3605703534244306 3014179454885802 1722681516293586 3749905696497506 75751862204092 2586396150931642
+      1338660343482396 2528390905763901 2642767710405671 231841277515492 411735063264833 1434731302747360
+      4394282740156067 3949439878717818 260739781705632 3000748651138680 3781567247062762 304407083172788
+      4455557912431716 36896162955264 560872863077932 2489431145939027 1339989883699688 4444346570088957
+      7231139900916 1694210272993339 662566230602436 583584088191382 747663010081478 33899731230965
+      2156995892358568 4240663925168371 1974057683371058 463191501934173 44563407673736 2777003749982686
+      857887727123692 2964783662726796 1464980524471628 244822499130707 3589847864901725 2721338185463764
+      260091487521103 282650708341184 141266245019260 789431750703157 3994612375071041 183333970894947
+      3018469932395695 161363096644157 1847185677478354 3245536092197733 3767226623729862 2931931157152617
+      235554068062953 1092488753040218 4203845732836167 3998297917167795 2924610058373069 257246735225770
+      621237613919774 682021146198786 2595521317234889 2196120991687449 559957575797 2865260382760881
+      226496634071747 521142814830704 1841657707504780 109953441632764 1122553679875034 4050387563771015
+      2624695458487715 1264679684707786 218012291550983 997269217262938 1971677218996000 2589149815908982
+      2534699279306217 114822725968718 1185162710871237 3926595849527168 1290319948687970 1639653449550282
+      93001235305629 35983120524238 683700030289805 3236023857021850 3917869796901176 182180961728487
+      2378703214015554 2133356711343344 222561703691073 260887666110372 23534794288566 446002891124470
+      774696858957937 2768535263679500 2381123655852679 81137875688046 4029670711663864 4357147255034931
+      316432905877142 2357255689055438 18615012358089 279375100228301 3841192013555013 2813268800175083
+      2045482561860822 79538897168177 187585004557602 2144713153408141 1390055477950629 3500578512152891
+      195347264454412 900396124735558 4120315981289653 1940263585283478 3212509237132794 99593830965474
+      3203357826843977 2189301355902261 2570429840643228 4213681571661318 154536736723377 983506986513251
+      2493656866433209 3808258489828267 1123572897585065 252534583367438 1841111811620623 3424465476439500
+      3868671571993037 232849262980613 191440610637862 3919658587904301 1139446359453182 3889242602865065
+      3004898796149782 217444445689323 109933575422891 2135287406840855 585807358799388 1750245092359092
+      27194675047411 3906320576617618 2578091130784535 849862391098033 4422784446467828 230741593802623
+      401581342291743 2884166830400854 3560470351341850 4269309597492403 211508956620402 4073033865767165
+      3039491338316230 967772640868757 4220197339616539 122467016943694 2137980416415622 1948269189548814
+      3237979579998096 2222477270147322 227806935364059 4421585613387583 4240789474577753 935522439681267
+      1106283190719095 142413320765930 23613585084436 4291043035887003 205110628656082 1199396233893737
+      210548838387537 657762451178088 837712889689729 2427063988092214 1149881486263491 248136419068883
+      2115363633599060 2937124284774429 492029875310896 2988551459390717 196359735325285 2642451210066793
+      408303709121934 939254374761187 2440136942243648 245227782218435 3274685216612843 1127024836255379
+      645789384502600 115340752953844 273737249817577 1371423840412015 1862764877285165 4067597296369463
+      1978375784143256 260060198972088 3350425129008066 1550426757038830 53806614953798 2176625192969455
+      78796753107721 3486754858827173 2940245796359053 1222231577312294 270844781596980 143307284840485
+      3475956514585538 3138524164255142 542459518940260 1709727415417866 26282761428167 3626182853169535
+      2984664026720204 3506302603853846 4047082568451231 181975587369284 2485878162025844 3457677741047988
+      3737494230727426 3082512292505863 275641008005512 2880486212299782 2158884591436559 850335049225326
+      1042202365643888 237657898781441 3707815165132240 970043239443209 4318650619830222 1501330934200071
+      141811148048609 2507203172520727 1826950582598664 1280052196881752 4073622537153455 55043548499184
+      1135829753296342 3930489589043947 294387691673428 538440939233665 46641200317945 1155227796608179
+      982241556604828 2937073728599720 955322369305454 28581241259571 1161347240346443 1549374787909624
+      4004268320797118 2121695576211958 1060562380246 1949388969519506 2242868098087493 1606088756224245
+      2742050537464847 214560260691483 1144519924586152 4015945390118648 2753710118814127 3125405832416877
+      4345973494826 169875850839708 1824892150316803 2499842672932959 3871406369698733 10394910393978
+      1207553565363659 2700659802908259 2763115901790499 3925795184295743 55028676238747 721230157097297
+      491413841207822 281566130725808 2488059551516057 144854651583116 275694090262195 1503205587428679
+      3374757404361527 3505372876275426 107093739362795 1182867626599119 1911473774367405 3854195055045249
+      4049541836626113 192903777306475 3710390536902278 807225987265231 2604084333774114 1146380969426461
+      225000929462975 3766762491973762 3612869515982091 1961781151511720 3141078912202644 138165873590266
+      456260320740639 607842963242213 1757964590743949 1674259892929401 4413760978207 2491513045204128
+      4118563819545659 2036356211101200 3045311873097914 55648260418511 906973370199370 3129819598667244
+      3456777973915003 3340048909187746 143051697512188 1804024320742855 1215845016113580 2528110758745486
+      3914094382735504 205087366867035 1667029803617188 3386320494193947 1829116560432706 4015698202686622
+      18032210954055 3039179925963895 3522703590049335 1594857725148318 2251699568348800 70011572738398
+      4363083383328895 4028849599694479 1857325328446685 36837080580237 146928038002268 3549412820936657
+      4222557365156207 2259344732945387 3751998675849897 193677602670716 3308820784532735 1670853438764505
+      2740085654699613 3732413450830884 61421441772159 1274578923659565 2667652120369765 2316036743211629
+      1616511417435746 10970679322937 2860816779297927 3959748866524442 1295674195575306 937918997561973
+      161891420537969 2483687183738228 2983611959346329 4413080523391008 2581903108465063 13692343791358
+      4499705308869028 350946635923268 4370164333637183 3828506328687508 101317131044417 2782999369117134
+      3496136337643682 1812873414360783 1181094686889141 159055480097528 2736361980555309 3578598710185679
+      2851295279426777 2479139819514413 129778640371324 1563863867919732 1364574147279455 2817303790732586
+      2043145273323566 167881930184555 350712142632956 4208155201085431 1781029622808424 3125487079036987
+      210504553938084 190588334586398 828998274009861 2770491540231148 331609456963185 180733406650996
+      3279311715393754 287034026410770 3339786304425222 1618886827920971 160850233252573 1572430141101920
+      1453535682168936 1112723169313900 4491795975251932 103862971812329 2747720716404027 3772505406162024
+      3616772462957986 1929024301203953 7390023863541 1976055918682327 3788236425140263 990369634335633
+      1674875103376830 271106051802062 3272361637053534 600230289098121 1234750171673446 1434021498531188
+      132997971114377 2828595917533949 808648043382332 975528201128023 1598919963296857 98341784072749
+      2177047468913826 3205247130919745 59567241212806 2607421883559340 215577642667231 3640598315272978
+      2330781097798565 4020280985498490 729005582832129 4912032657401 944832256585111 1217889178686063
+      1698578155818683 2348794461663167 106737537608841 2510225817688739 3434569701556446 3589247393137196
+      2533325704398188 66774197219039 4239844291488937 424027665929594 2753592055290831 2926121992798404
+      138856111773188 4073730173218140 2096142010653672 3302992124502608 1923592237382155 264114786472417
+      3378247511819149 3216569753820880 4000964820010917 76890091825759 100731339435669 895521814351663
+      4083283982963884 2685443584892072 1801276504882943 279662770463723 3814608058124752 1849047963163790
+      2732838400716261 2436340418308655 262663444204693 2720979656952483 3739147554442717 3184526456612319
+      722184523539379 9103755207112 2477433256272615 4240808404498897 387202562513268 2138854599299044
+      216117397655186 313966832757375 2810322309710209 1218759972157962 2064794251359650 141454408337354
+      287607629725239 330798443957926 4183541953082504 1303106601240015 154144418821411 3643162491144605
+      1357634856636683 2639907061726391 1172957873056551 53663861575386 307313323607319 2123612645558610
+      3789661222680579 3403589963379875 219234461899390 3788867819388041 4442913547318578 2417557343038155
+      4482949986038926 179280712288080 3991922734883163 1799791217676419 2394237582871255 225107758961213
+      97105246565765 1672026707765788 3248747147197843 826887418796551 4340677613885781 57093502439581
+      2539494924181741 1355796646767591 622609817797371 3095780626189744 95163742907935 611810131711997
+      2520292209744665 2638307833426381 2295848095811340 259623654418606 1446769095743646 121199666628109
+      3131843107911572 13380457712321 113101204624147 4457969787518435 166759706252448 1243743014945621
+      755167705140092 56329008229369 3922490085234721 93477478526956 4096482315585032 562647948052489
+      253753185222985 1286828854550384 3004046711602007 146915723228971 2606355438218479 123060229380352
+      839748905595415 3080874357456582 4392394024663642 2084350679558565 8600932147676 1232263339155115
+      3497077880157969 3742681136607604 695493913699864 157284254202045 2070569459229240 3887225966373078
+      726402079652175 1114297249261474 93538832867503 2456899988922590 3336422008756373 1898175180579888
+      2053694667034785 68975992396795 3243959536886334 2230423637033454 2539190128565984 451446422178305
+      280768706674926 3566526645444847 3598461995446464 1303247744790172 2502580938258570 122215600357225
+      1766820209813917 86313902513227 1191126074269960 2324603088028726 256009415022827 376256873275556
+      596666354921522 343565049430639 3719521040383366 65335105749633
+      ))))
+
+  ;; Odd multiples (2i+1) * G for i = 0..31 as affine Montgomery x then y at index 10i (wNAF-7 verification).
+  (def- godd-tbl () -> i64-vec
+    (i64-vec-from-list (quote (
+      859000078943169 3465582099921383 1726581271406943 1625533376047991 150658718847861 1466185490456744
+      1189782786727410 597251050482574 3805765832181981 95794707978373 1118224510620274 2788900539727788
+      3584174015545220 1264741929966983 115683400445943 1620665513443005 3439693246672972 825290406487162
+      3385020526375194 104482103580796 2439731573301084 2767167225183771 2089212904916553 1064138758793936
+      158850982645842 2731936282112263 4351779113003824 2148405039879822 2557211727988606 63803546524958
+      937788953572593 1057987900147526 628579247136801 3944928512750860 65580151157027 3662490239620318
+      419628972845127 3540536266075951 2365116406029431 192266650313280 1944977632530062 3511460709889481
+      3534586466167806 398352858219588 6266493406286 2101898038686016 3886074697031351 3117053815486398
+      4392735482157704 147770981734453 669216644415555 1476093821381245 3027691458412665 126374910367117
+      254026094037449 2346438231386246 4087431821793910 3050336546781497 2407569916856606 150839289451099
+      657734293614743 2556844816846020 2790015333783158 2068510957387605 61879654037851 766411159771135
+      4367461292127605 551663157332024 2135856372785853 206744536718971 3812538416387518 3789889850798780
+      2279523831562814 2824706364548324 46870512446781 1448014807582162 1163988132249784 2432641516594005
+      3927751612882551 4541670557594 524180689111516 1666902971356937 4471576335966795 2056022071538988
+      28818168530853 866867182409854 9469195854461 431264919673843 1072364450512653 208156167841612 329485569863311
+      2592517982715561 778569232114603 1121263559014261 252087779821948 4114912683398847 2827572253895990
+      2621837376774724 2668056876588003 125408253432101 1353275800232078 1239716347074094 1112375177386790
+      839533672295514 227245098145398 3741836316138396 4437333590012573 3028717549976283 4401046361357951
+      9265840952439 2081593988810378 2249798886290680 1552538662632062 4294900763828899 266969392312955
+      2902409587743384 3280021951742816 3029116389415497 1810655242752881 67098256672630 451682441394681
+      4043365556462755 4256462762941257 2865686294115122 112649186530354 3553532618089095 514520863755149
+      3222801346250289 2647220382357961 203722583732089 755680137964361 2004132455187500 1407226660430893
+      2086571663289096 273410449731452 3232154428761858 4430722544210432 4139436660821094 3994584125343864
+      233307028554941 3173932352803630 2583381363678813 417394302118243 3738014365787907 42260693681667
+      1802330446530963 2096747612707035 2188139691274820 593025837906295 133596075893694 1062774446749849
+      1890267047584503 4351870744383358 2168232457313596 80111065112520 4477301178968479 467203860781545
+      2674286130700746 2046238063983884 62322276292532 357757729657667 3407837254616853 1540053274520295
+      295201856073317 69022382163019 2307547028266779 2155351322356420 1109782057491730 1060242899095414
+      25031879373558 2330955732217692 953544861023510 3425307407347270 1442883764827375 182796902476350
+      27525618510482 3435391110964538 624176642900736 3087449667080811 205128009956167 2177414417386322
+      3482254480572486 2108315347936344 1384995764285094 129992428091961 1205785557121893 3974875602526507
+      1552934789373347 2437231784289557 153064383913992 2613032427197477 1318364157225432 4419376509202033
+      1877650434129174 146502614278936 2201455219112320 1831247495488216 1380650572335734 1135004036168417
+      211913926939026 1693878950488345 1371121737949773 3626357237874187 368743512347961 141839768662038
+      3846272964765951 3897212963108528 1545487801881810 2949811308484893 123969647622276 1125703557304417
+      1257327851884530 2046844377783291 2696723422875653 133901472553729 3102985465456324 750815675988545
+      4057410588650757 3835502730754981 131485944077101 682579235150846 3013127563648740 1257796205226304
+      694045752614999 163792123385891 3581553946534317 2576341293975367 4363721607631942 1887480000732871
+      127185791733150 2059645836724596 2523139624282172 1599980286911738 3374586417638513 203863161485944
+      1509412873003241 4481260597748231 4179506927060192 3701456529871197 206706154921439 198058112109882
+      1042184166515093 2082554479800392 3143913054450216 208625361419133 2571233192353421 2010338284962684
+      2279208187414482 2873562783650551 62949053703295 4153695955995805 2619444169756812 1180382877760523
+      1199610637550895 36197462361082 1383697572031037 3252468664579851 1831537903342865 3426944303644034
+      126573630402388 2642698859501790 1041178564335413 3530315309630460 1319075431837096 215105264485987
+      2238726768633423 4048543882051606 3094135038509814 706716832158428 204636495754341 3306911999289397
+      4142888340825483 3519863458818651 242708250511942 227496979037043 2634816432553442 2109033602673332
+      4030314345617912 1113405031868544 103904184440015 895516463112844 1978263465967304 539806551502501
+      3601203410953213 21069013626104 4272370043446685 3631006022809865 2735172973002848 1730586928886471
+      180648143552535 1386921249646820 959669167286740 3685302628519261 1046235094444706 214107101638101
+      4099809688842314 853461204377732 4019262733201357 2967334150406524 6754264838071 4135984597847241
+      309238979376743 3636431328466530 1682123101983614 163433344579635 4364639160350352 262595190577146
+      1209162754409832 3364189456590554 230607397876413 3820914568461904 264233080961235 2300944443884672
+      1844524229210769 129992608985029 85021090605993 4488543646216316 616680175274898 3219381848674193 9305585420633
+      ))))
+
+  ;; Five consecutive table limbs v[k..k+5) (public index).
+  (def- vec5 ((v i64-vec) (k i64)) -> (values i64 i64 i64 i64 i64)
+    (values (at v k) (at v (fx+ k 1)) (at v (fx+ k 2)) (at v (fx+ k 3)) (at v (fx+ k 4))))
+
+  ;; Affine table entry (x at k, y at k+5) as a point with Z = 1.
+  (def- tbl-point ((v i64-vec) (k i64)) -> P256Pt
+    (fe-let* () ((x (vec5 v k)) (y (vec5 v (fx+ k 5))) (one (fe-one))) (make-p256pt x y one 0)))
+
+  ;; Masked scan of all 8 entries of one comb table, keeping the limb at base + 10m for m = a (0..7).
+  (def- comb-sel1 ((tbl i64-vec) (base i64) (a i64) (m i64) (l i64)) -> i64
+    (if (fx> m 7)
+      l
+      (comb-sel1 tbl base a (fx+ m 1) (ct-sel (ct-eq-mask m a) l (at tbl (fx+ base (fx* m 10)))))))
+
+  ;; Five limbs at base + 10a of one comb table for a secret a (0..7), each by a masked scan of all 8 entries.
+  (def- comb-sel5 ((tbl i64-vec) (base i64) (a i64)) -> (values i64 i64 i64 i64 i64)
+    (values (comb-sel1 tbl base a 0 0) (comb-sel1 tbl (fx+ base 1) a 0 0) (comb-sel1 tbl (fx+ base 2) a 0 0)
+            (comb-sel1 tbl (fx+ base 3) a 0 0) (comb-sel1 tbl (fx+ base 4) a 0 0)))
+
+  ;; Nibble i (0 = least significant; public index) of the 32-byte big-endian scalar k32, 0 outside 0..63.
+  (def- nib ((k32 str) (i i64)) -> i64
+    (if (or (fx< i 0) (fx> i 63))
+      0
+      (fxand (fxshr (byte k32 (fx- 31 (fxshr i 1))) (fxshl (fxand i 1) 2)) 15)))
+
+  ;; Limb q (public index; 0 above the top limb) of the five-limb scalar k.
+  (def- limb-at ((q i64) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) -> i64
+    (case q (0 k0) (1 k1) (2 k2) (3 k3) (4 k4) (else 0)))
+
+  ;; Odd signed digit d_i of the odd five-limb scalar k: v = bits 4i+1..4i+4 (public position, bits above 255
+  ;; read as zero), d_i = 2 v - 15 for i < 63, else 2 v + 1 = 2 (k >> 253) + 1.
+  (def- odd-digit ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (i i64)) -> i64
+    (let* ((p (fx+ (fxshl i 2) 1))
+           (q (fx/ p 52))
+           (o (fx- p (fx* q 52)))
+           (lo (fxshr (limb-at q k0 k1 k2 k3 k4) o))
+           (hi (fxshl (fxand (limb-at (fx+ q 1) k0 k1 k2 k3 k4) 15) (fx- 52 o)))
+           (v (fxand (fxor lo hi) 15)))
+      (if (fx< i 63) (fx- (fxshl v 1) 15) (fx+ (fxshl v 1) 1))))
+
+  ;; Affine table point d * T_j[|d|] for an odd digit d, by masked lookup and branch-free negation of y.
+  (def- comb-point ((tbl i64-vec) (base i64) (d i64)) -> P256Pt
+    (let* ((s (fxshr d 8))
+           (a (fxshr (fx- (fxxor d s) s) 1)))
+      (fe-let* ()
+        ((x (comb-sel5 tbl base a)) (yp (comb-sel5 tbl (fx+ base 5) a))
+         (yn (fe-neg yp)) (y (fe-csel s yp yn)) (one (fe-one)))
+        (make-p256pt x y one 0))))
+
+  ;; acc + d * T_j[|d|] by masked lookup, branch-free negation of y and incomplete mixed addition.
+  (def- comb-step ((tbl i64-vec) (base i64) (d i64) (acc P256Pt)) -> P256Pt
+    (let* ((s (fxshr d 8))
+           (a (fxshr (fx- (fxxor d s) s) 1)))
+      (fe-let* ()
+        ((x2 (comb-sel5 tbl base a)) (yp (comb-sel5 tbl (fx+ base 5) a))
+         (yn (fe-neg yp)) (y2 (fe-csel s yp yn)))
+        (jac-madd-xy acc x2 y2))))
+
+  ;; Accumulator A_g over comb tables j..15 (tables 0..7 live in lo, 8..15 in hi).
+  (def- comb-acc ((lo i64-vec) (hi i64-vec) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (g i64) (j i64)
+                  (acc P256Pt)) -> P256Pt
+    (if (fx> j 15)
+      acc
+      (comb-acc lo hi k0 k1 k2 k3 k4 g (fx+ j 1)
+                (comb-step (if (fx< j 8) lo hi) (fx* (fxand j 7) 80) (odd-digit k0 k1 k2 k3 k4 (fx+ (fxshl j 2) g))
+                           acc))))
+
+  ;; Accumulator A_g as a Jacobian point: table-0 start then 15 mixed additions.
+  (def- comb-group ((lo i64-vec) (hi i64-vec) (k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (g i64)) -> P256Pt
+    (comb-acc lo hi k0 k1 k2 k3 k4 g 1 (comb-point lo 0 (odd-digit k0 k1 k2 k3 k4 g))))
+
+  ;; Jacobian (X : Y : Z) to projective (X*Z : Y : Z^3).
+  (def- jac->proj ((p P256Pt)) -> P256Pt
+    (pt-let p x y z
+      (fe-let* (x y z) ((xz (fe-mul x z)) (zz (fe-sqr z)) (z3 (fe-mul zz z))) (make-p256pt xz y z3 0))))
+
+  ;; Four Jacobian doublings (multiply by 16) of a finite point.
+  (def- jac-dbl4 ((p P256Pt)) -> P256Pt
+    (jac-dbl (jac-dbl (jac-dbl (jac-dbl p)))))
+
+  ;; Mask -1 when the 32-byte big-endian scalar k32 is even, else 0 (branch-free).
+  (def- even-mask ((k32 str)) -> i64
+    (fx- (fxand (byte k32 31) 1) 1))
+
+  ;; The odd scalar k' (k, or N - k when k is even) as five limbs (branch-free).
+  (def- comb-odd ((k32 str)) -> (values i64 i64 i64 i64 i64)
+    (fe-let* ()
+      ((kl (be32-limbs k32 0)) (nk (sn-neg kl)) (e :s (even-mask k32)))
+      (values (ct-sel e kl-0 nk-0) (ct-sel e kl-1 nk-1) (ct-sel e kl-2 nk-2) (ct-sel e kl-3 nk-3) (ct-sel e kl-4 nk-4))))
+
+  ;; k*G for a 32-byte big-endian scalar 1 <= k < N as a projective point, in constant time. The partial
+  ;; sums S_3 = A_3, S_2 = 16 S_3 + A_2, S_1 = 16 S_2 + A_1 are odd multiples of G of magnitude below 2^254,
+  ;; so the Jacobian doublings and incomplete additions up to S_1 meet no exceptional case; only the final
+  ;; 16 S_1 + A_0 (where 16 S_1 - A_0 may equal +-N) uses the complete projective addition.
+  (def- comb-mul ((k32 str)) -> P256Pt
+    (bind ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) (comb-odd k32)
+      (let* ((even (even-mask k32))
+             (lo (comb-tbl-lo))
+             (hi (comb-tbl-hi))
+             (s2 (jac-add-ct (jac-dbl4 (comb-group lo hi k0 k1 k2 k3 k4 3)) (comb-group lo hi k0 k1 k2 k3 k4 2)))
+             (s1 (jac-add-ct (jac-dbl4 s2) (comb-group lo hi k0 k1 k2 k3 k4 1)))
+             (s0 (proj-add (jac->proj (jac-dbl4 s1)) (jac->proj (comb-group lo hi k0 k1 k2 k3 k4 0)))))
+        (pt-let s0 x y z
+          (fe-let* (x y z) ((yn (fe-neg y)) (yo (fe-csel even y yn))) (make-p256pt x yo z 0))))))
+
+  ;; Test hook: affine (x32 . y32) of k*G through the comb for a 32-byte scalar 1 <= k < N, else ("" . "").
+  (def p256-base-mul-comb ((k32 str)) -> (pair str str)
+    (if (p256-scalar-ok? k32) (proj->bytes (comb-mul k32)) (cons "" "")))
+
+  ;; Test hook: affine bytes of comb table entry (2m+1) * 2^(16j) * G for j in 0..15, m in 0..7, else ("" . "").
+  (def p256-comb-entry ((j i64) (m i64)) -> (pair str str)
+    (cond
+      ((or (fx< j 0) (fx> j 15) (fx< m 0) (fx> m 7)) (cons "" ""))
+      ((fx< j 8) (proj->bytes (tbl-point (comb-tbl-lo) (fx+ (fx* j 80) (fx* m 10)))))
+      (t (proj->bytes (tbl-point (comb-tbl-hi) (fx+ (fx* (fx- j 8) 80) (fx* m 10)))))))
+
+  ;; Test hook: affine bytes of the verification table entry (2i+1) * G for i in 0..31, else ("" . "").
+  (def p256-godd-entry ((i i64)) -> (pair str str)
+    (if (or (fx< i 0) (fx> i 31)) (cons "" "") (proj->bytes (tbl-point (godd-tbl) (fx* i 10)))))
+
+  ;; Masked projective point select: a when mask = 0, b when mask = -1.
+  (def- pt-csel ((mask i64) (a P256Pt) (b P256Pt)) -> P256Pt
+    (pt-let a x1 y1 z1
+      (pt-let b x2 y2 z2
+        (fe-let* (x1 y1 z1 x2 y2 z2)
+          ((x (fe-csel mask x1 x2)) (y (fe-csel mask y1 y2)) (z (fe-csel mask z1 z2)))
+          (make-p256pt x y z 0)))))
+
+  ;; Successive multiples i*G (i = from..15) appended to acc by complete projective additions.
+  (def- ladder-build ((g P256Pt) (i i64) (prev P256Pt) (acc (list P256Pt))) -> (list P256Pt)
+    (if (fx> i 15)
+      (reverse acc)
+      (let ((nx (proj-add prev g)))
+        (ladder-build g (fx+ i 1) nx (cons nx acc)))))
+
+  ;; Select tbl[d] for a secret nibble d by scanning all 16 entries with masks.
+  (def- ladder-lookup ((tbl (list P256Pt)) (d i64) (i i64) (acc P256Pt)) -> P256Pt
+    (if (null tbl)
+      acc
+      (ladder-lookup (cdr tbl) d (fx+ i 1) (pt-csel (ct-eq-mask i d) acc (car tbl)))))
+
+  ;; Reference fixed 4-bit window ladder: 4 complete doublings plus one complete addition per nibble.
+  (def- ladder-loop ((tbl (list P256Pt)) (k32 str) (i i64) (acc P256Pt)) -> P256Pt
+    (if (fx< i 0)
+      acc
+      (let* ((a1 (proj-add acc acc)) (a2 (proj-add a1 a1)) (a3 (proj-add a2 a2)) (a4 (proj-add a3 a3)))
+        (ladder-loop tbl k32 (fx- i 1) (proj-add a4 (ladder-lookup tbl (nib k32 i) 0 (proj-identity)))))))
+
+  ;; Test hook: affine (x32 . y32) of k*G by the independent reference ladder (cross-check for the comb) for a
+  ;; 32-byte scalar 1 <= k < N, else ("" . "").
+  (def p256-base-mul-ladder ((k32 str)) -> (pair str str)
+    (if (p256-scalar-ok? k32)
+      (let ((g (tbl-point (godd-tbl) 0)))
+        (proj->bytes (ladder-loop (cons (proj-identity) (cons g (ladder-build g 2 g nil))) k32 63 (proj-identity))))
+      (cons "" "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5. Scalar arithmetic modulo N on unboxed canonical limbs (Montgomery R = 2^260)
+  ;; ---------------------------------------------------------------------------
+  ;; Secret scalars (private keys, RFC 6979 nonces) never reach BigInt arithmetic, a secret-dependent
+  ;; branch or a secret index: only range-check accept bits and the public signature are released.
+
+  ;; Subtract N from the 6-limb value (t0..t5) < 2N when it is >= N, branch-free.
+  (def- sn-sub-n-if-ge ((t0 i64) (t1 i64) (t2 i64) (t3 i64) (t4 i64) (t5 i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((m (m52))
+           (r0 (fx- t0 2756213597218129)) (b0 (borrow52 r0))
+           (r1 (fx- (fx- t1 3054930678533947) b0)) (b1 (borrow52 r1))
+           (r2 (fx- (fx- t2 4503599622973178) b1)) (b2 (borrow52 r2))
+           (r3 (fx- (fx- t3 68719476735) b2)) (b3 (borrow52 r3))
+           (r4 (fx- (fx- t4 281474976645120) b3)) (b4 (borrow52 r4))
+           (keep (fx- 0 (borrow52 (fx- t5 b4)))))
+      (values (ct-sel keep (fxand r0 m) t0) (ct-sel keep (fxand r1 m) t1) (ct-sel keep (fxand r2 m) t2)
+              (ct-sel keep (fxand r3 m) t3) (ct-sel keep (fxand r4 m) t4))))
+
+  ;; N - a for a canonical scalar 0 < a < N (borrow chain, branch-free).
+  (def- sn-neg ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((m (m52))
+           (r0 (fx- 2756213597218129 a0)) (b0 (borrow52 r0))
+           (r1 (fx- (fx- 3054930678533947 a1) b0)) (b1 (borrow52 r1))
+           (r2 (fx- (fx- 4503599622973178 a2) b1)) (b2 (borrow52 r2))
+           (r3 (fx- (fx- 68719476735 a3) b2)) (b3 (borrow52 r3))
+           (r4 (fx- (fx- 281474976645120 a4) b3)))
+      (values (fxand r0 m) (fxand r1 m) (fxand r2 m) (fxand r3 m) r4)))
+
+  ;; Add two canonical scalars modulo N.
+  (def- sn-add ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (let* ((m (m52))
+           (s0 (fx+ a0 b0))
+           (s1 (fx+ (fx+ a1 b1) (fxshr s0 52)))
+           (s2 (fx+ (fx+ a2 b2) (fxshr s1 52)))
+           (s3 (fx+ (fx+ a3 b3) (fxshr s2 52)))
+           (s4 (fx+ (fx+ a4 b4) (fxshr s3 52))))
+      (sn-sub-n-if-ge (fxand s0 m) (fxand s1 m) (fxand s2 m) (fxand s3 m) (fxand s4 m) (fxshr s4 52))))
+
+  ;; Montgomery product a * b * 2^-260 mod N of canonical scalars, returning canonical limbs.
+  (def- sn-mul ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (split26 a x (split26 b y (p256-mont26 (x0 x1 x2 x3 x4 x5 x6 x7 x8 x9) (y0 y1 y2 y3 y4 y5 y6 y7 y8 y9)
+                                nil n sn-sub-n-if-ge))))
+
+  ;; Montgomery constant R^2 mod N.
+  (def- sn-r2 () -> (values i64 i64 i64 i64 i64)
+    (values 1631735023256506 442692611383428 3356093373051323 558708054790838 247585895471446))
+
+  ;; Reduce raw 256-bit limbs (value < 2^256 < 2N) into [0, N) without a branch.
+  (def- sn-reduce ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (sn-sub-n-if-ge a0 a1 a2 a3 a4 0))
+
+  ;; Branch-free check 1 <= k < N for the 32-byte big-endian scalar s; only this accept bit is released.
+  (def- sn-in-range ((s str)) -> bool
+    (bind ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) (be32-limbs s 0)
+      (fx= (fxand (fx+ (ct-zero-mask a0 a1 a2 a3 a4) 1)
+                  (limbs-lt-bit a0 a1 a2 a3 a4 2756213597218129 3054930678533947 4503599622973178 68719476735
+                                281474976645120))
+           1)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 5b. Constant-time modular inversion (Bernstein-Yang safegcd with half-delta divsteps)
+  ;; ---------------------------------------------------------------------------
+  ;; f, g, d, e live as radix-2^26 limbs (normalized low limbs, signed top limb) in one 40-slot buffer.
+  ;; 23 batches of 26 divsteps (598 >= 590, the bound for 256-bit moduli) run on a fixed public schedule
+  ;; with masked selects only; d and e stay in (-2M, M) by folding M into every batch update.
+
+  ;; Radix-2^26 limbs of P.
+  (def- mod26-p () -> i64-vec
+    (i64-vec-from-list (quote (67108863 67108863 67108863 262143 0 0 0 1024 67043328 4194303))))
+
+  ;; Radix-2^26 limbs of N.
+  (def- mod26-n () -> i64-vec
+    (i64-vec-from-list (quote (6497617 41070783 32001851 45522014 62711546 67108863 67108863 1023 67043328 4194303))))
+
+  ;; Remaining of 26 half-delta divsteps (delta = 2 * half-integer delta) on the low limbs f, g, tracking the
+  ;; transition matrix (u v q r) with 2^26 (f', g') = (u f + v g, q f + r g); returns (delta u v q r).
+  (def- divsteps ((i i64) (delta i64) (f i64) (g i64) (u i64) (v i64) (q i64) (r i64)) -> (values i64 i64 i64 i64 i64)
+    (if (fx>= i 26)
+      (values delta u v q r)
+      (let* ((x (fxand (fxshr (fx- 0 delta) 59) (fx- 0 (fxand g 1))))
+             (nf (ct-sel x f g))
+             (ng (ct-sel x g (fx- 0 f)))
+             (nu (ct-sel x u q))
+             (nv (ct-sel x v r))
+             (nq (ct-sel x q (fx- 0 u)))
+             (nr (ct-sel x r (fx- 0 v)))
+             (c (fx- 0 (fxand ng 1))))
+        (divsteps (fx+ i 1) (fx+ (ct-sel x delta (fx- 0 delta)) 2) nf (fxshr (fx+ ng (fxand nf c)) 1)
+                  (fxshl nu 1) (fxshl nv 1) (fx+ nq (fxand nu c)) (fx+ nr (fxand nv c))))))
+
+  ;; Tail of f, g update for limbs k..8 (reading k+1 and storing at k, zero negative index offset).
+  (def- upd-fg-tail ((st !i64-vec) (u i64) (v i64) (q i64) (r i64) (k i64) (cf i64) (cg i64)) -> !i64-vec
+    (if (fx>= k 9)
+      (let (((st !i64-vec) (put st 9 cf)))
+        (put st 19 cg))
+      (let* ((fj (at st (fx+ k 1)))
+             (gj (at st (fx+ k 11)))
+             (af (fx+ (fx+ (fx* u fj) (fx* v gj)) cf))
+             (ag (fx+ (fx+ (fx* q fj) (fx* r gj)) cg))
+             ((st !i64-vec) (put st k (fxand af 67108863)))
+             ((st !i64-vec) (put st (fx+ k 10) (fxand ag 67108863))))
+        (upd-fg-tail st u v q r (fx+ k 1) (fxshr af 26) (fxshr ag 26)))))
+
+  ;; f, g <- (u f + v g) / 2^26, (q f + r g) / 2^26 in place on st[0..10) and st[10..20) (exact divisions).
+  (def- upd-fg ((st !i64-vec) (u i64) (v i64) (q i64) (r i64)) -> !i64-vec
+    (let* ((f0 (at st 0))
+           (g0 (at st 10))
+           (af (fx+ (fx* u f0) (fx* v g0)))
+           (ag (fx+ (fx* q f0) (fx* r g0))))
+      (upd-fg-tail st u v q r 0 (fxshr af 26) (fxshr ag 26))))
+
+  ;; Tail of d, e update for limbs k..8 (reading k+1 and storing at k, zero negative index offset).
+  (def- upd-de-tail ((st !i64-vec) (m i64-vec) (u i64) (v i64) (q i64) (r i64) (md i64) (me i64) (k i64) (cd i64)
+                     (ce i64)) -> !i64-vec
+    (if (fx>= k 9)
+      (let (((st !i64-vec) (put st 29 cd)))
+        (put st 39 ce))
+      (let* ((dj (at st (fx+ k 21)))
+             (ej (at st (fx+ k 31)))
+             (mj (at m (fx+ k 1)))
+             (ad (fx+ (fx+ (fx* u dj) (fx* v ej)) (fx+ (fx* md mj) cd)))
+             (ae (fx+ (fx+ (fx* q dj) (fx* r ej)) (fx+ (fx* me mj) ce)))
+             ((st !i64-vec) (put st (fx+ k 20) (fxand ad 67108863)))
+             ((st !i64-vec) (put st (fx+ k 30) (fxand ae 67108863))))
+        (upd-de-tail st m u v q r md me (fx+ k 1) (fxshr ad 26) (fxshr ae 26)))))
+
+  ;; d, e <- (u d + v e + md M) / 2^26, (q d + r e + me M) / 2^26 in place on st[20..30) and st[30..40).
+  (def- upd-de ((st !i64-vec) (m i64-vec) (u i64) (v i64) (q i64) (r i64) (md i64) (me i64)) -> !i64-vec
+    (let* ((d0 (at st 20))
+           (e0 (at st 30))
+           (m0 (at m 0))
+           (ad (fx+ (fx+ (fx* u d0) (fx* v e0)) (fx* md m0)))
+           (ae (fx+ (fx+ (fx* q d0) (fx* r e0)) (fx* me m0))))
+      (upd-de-tail st m u v q r md me 0 (fxshr ad 26) (fxshr ae 26))))
+
+  ;; Remaining safegcd batches k..22: divsteps on the low limbs, then the f, g and d, e updates, where md, me add
+  ;; M for negative d, e and cancel the low limb (minv = M^-1 mod 2^26).
+  (def- inv-batch ((st !i64-vec) (m i64-vec) (minv i64) (k i64) (delta i64)) -> !i64-vec
+    (if (fx>= k 23)
+      st
+      (bind ((nd i64) (u i64) (v i64) (q i64) (r i64)) (divsteps 0 delta (at st 0) (at st 10) 1 0 0 1)
+        (let* ((sd (fxshr (at st 29) 59))
+               (se (fxshr (at st 39) 59))
+               (d0 (at st 20))
+               (e0 (at st 30))
+               (md0 (fx+ (fxand u sd) (fxand v se)))
+               (me0 (fx+ (fxand q sd) (fxand r se)))
+               (cd (fxand (fx+ (fx* u d0) (fx* v e0)) 67108863))
+               (ce (fxand (fx+ (fx* q d0) (fx* r e0)) 67108863))
+               (md (fx- md0 (fxand (fx+ (fx* minv cd) md0) 67108863)))
+               (me (fx- me0 (fxand (fx+ (fx* minv ce) me0) 67108863)))
+               ((st !i64-vec) (upd-fg st u v q r))
+               ((st !i64-vec) (upd-de st m u v q r md me)))
+          (inv-batch st m minv (fx+ k 1) nd)))))
+
+  ;; d <- d + (M & mask) (sel = 0) or d <- mask ? -d : d (sel = 1) on st[20..30), carry-normalized in place.
+  (def- inv-fix ((st !i64-vec) (m i64-vec) (mask i64) (sel i64) (j i64) (c i64)) -> !i64-vec
+    (if (fx> j 9)
+      st
+      (let* ((dj (at st (fx+ j 20)))
+             (t (fx+ c (if (fx= sel 0) (fx+ dj (fxand (at m j) mask)) (fx- (fxxor dj mask) mask)))))
+        (inv-fix (put st (fx+ j 20) (if (fx= j 9) t (fxand t 67108863))) m mask sel (fx+ j 1) (fxshr t 26)))))
+
+  ;; Load f = M, g = a (radix-2^26), d = 0 and e = 1 into a fresh 40-slot buffer. The 26-bit mask is the identity on
+  ;; the limbs of M and keeps every buffer limb provably in the fixnum range, so reading it back never boxes.
+  (def- inv-load ((st !i64-vec) (m i64-vec) (j i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> !i64-vec
+    (if (fx> j 9)
+      (put st 30 1)
+      (let* ((w (case (fxshr j 1) (0 a0) (1 a1) (2 a2) (3 a3) (else a4)))
+             (lj (if (fx= (fxand j 1) 0) (fxand w 67108863) (fxshr w 26)))
+             ((st !i64-vec) (put st j (fxand (at m j) 67108863))))
+        (inv-load (put st (fx+ j 10) lj) m (fx+ j 1) a0 a1 a2 a3 a4))))
+
+  ;; Constant-time inverse a^-1 mod M of a canonical a in [1, M) (standard domain, canonical result).
+  (def- ct-inv ((m i64-vec) (minv i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (let* (((st !i64-vec) (inv-batch (inv-load (i64-vec-make 40 0) m 0 a0 a1 a2 a3 a4) m minv 0 1))
+           (sf (fxshr (at st 9) 59))
+           (sd (fxshr (at st 29) 59))
+           ((st1 !i64-vec) (inv-fix st m sd 0 0 0))
+           ((st2 !i64-vec) (inv-fix st1 m sf 1 0 0))
+           (sd2 (fxshr (at st2 29) 59))
+           (st3 (inv-fix st2 m sd2 0 0 0)))
+      (values (fxor (at st3 20) (fxshl (at st3 21) 26)) (fxor (at st3 22) (fxshl (at st3 23) 26))
+              (fxor (at st3 24) (fxshl (at st3 25) 26)) (fxor (at st3 26) (fxshl (at st3 27) 26))
+              (fxor (at st3 28) (fxshl (at st3 29) 26)))))
+
+  ;; Montgomery constant R^3 mod P.
+  (def- fe-r3 () -> (values i64 i64 i64 i64 i64)
+    (values 4450823069278208 4503599493152767 4503393468939999 281474977103871 6442450944))
+
+  ;; Constant-time scalar inverse a^-1 mod N of a canonical scalar a in [1, N) (standard domain).
+  (def- sn-inv-std ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (ct-inv (mod26-n) 33506225 a0 a1 a2 a3 a4))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 6. RFC 6979 deterministic ECDSA signing and public-key derivation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Package (r32 . s32) unless r or s is zero (released accept bit only).
+  (def- sign-finish ((r0 i64) (r1 i64) (r2 i64) (r3 i64) (r4 i64)
+                     (s0 i64) (s1 i64) (s2 i64) (s3 i64) (s4 i64)) -> (? (pair str str))
+    (if (or (fx= (ct-zero-mask r0 r1 r2 r3 r4) -1) (fx= (ct-zero-mask s0 s1 s2 s3 s4) -1))
+      nil
+      (cons (limbs-be32 r0 r1 r2 r3 r4) (limbs-be32 s0 s1 s2 s3 s4))))
+
+  ;; ECDSA core for a range-checked nonce: r = x(k*G) mod N, s = k^-1 (h + r d) mod N in fixed-limb arithmetic.
+  (def- sign-core ((k32 str) (priv32 str) (h32 str)) -> (? (pair str str))
+    (let ((pt (comb-mul k32)))
+      (pt-let pt x y z
+        (fe-let* (x z)
+          ((zi (fe-inv z)) (ax (fe-mul x zi)) (xc (fe-from-mont ax)) (rl (sn-reduce xc))
+           (kl (be32-limbs k32 0)) (r2 (sn-r2)) (ki (sn-inv-std kl)) (kinv (sn-mul ki r2))
+           (rm (sn-mul rl r2)) (dl (be32-limbs priv32 0)) (rd (sn-mul rm dl))
+           (hl (be32-limbs h32 0)) (hd (sn-add hl rd)) (sl (sn-mul kinv hd)))
+          (sign-finish rl sl)))))
+
+  ;; n copies of byte b as a string.
+  (def- rep-bytes ((b i64) (n i64)) -> str
+    (strbuf-to-str (rep-loop (strbuf-new n) b n)))
+
+  ;; Append n copies of byte b to sb.
+  (def- rep-loop ((sb !strbuf) (b i64) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (rep-loop (strbuf-push-byte! sb b) b (fx- n 1))))
+
+  ;; Check that priv32 is exactly 32 bytes encoding 1 <= d < N (branch-free on fixed limbs, accept bit only).
+  (def p256-scalar-ok? ((priv32 str)) -> bool
+    (and (fx= (len priv32) 32) (sn-in-range priv32)))
+
+  ;; Derive the 65-byte uncompressed SEC1 public key d*G from a 32-byte private scalar (constant-time comb).
+  (def p256-public-key ((priv32 str)) -> (r/Result str str)
+    (cond
+      ((not (fx= (len priv32) 32)) (r/Err "x509_crypto: P-256 private key must be 32 bytes"))
+      ((not (sn-in-range priv32)) (r/Err "x509_crypto: P-256 private scalar out of range"))
+      (t (let ((pt (proj->bytes (comb-mul priv32))))
+           (r/Ok (cat (bytes-byte 4) (car pt) (cdr pt)))))))
+
+  ;; Advance the RFC 6979 HMAC-DRBG state after a rejected candidate v1 and retry with one fewer attempt.
+  (def- rfc6979-next ((k str) (v1 str) (priv32 str) (h32 str) (tries i64)) -> (r/Result (pair str str) str)
+    (let* ((k2 (crypto/hmac-sha256 k (cat v1 (bytes-byte 0))))
+           (v2 (crypto/hmac-sha256 k2 v1)))
+      (rfc6979-try k2 v2 priv32 h32 (fx- tries 1))))
+
+  ;; RFC 6979 HMAC-SHA256 nonce candidate search; only the accept/reject bit of each candidate is released.
+  (def- rfc6979-try ((k str) (v str) (priv32 str) (h32 str) (tries i64)) -> (r/Result (pair str str) str)
+    (if (fx<= tries 0)
+      (r/Err "x509_crypto: RFC 6979 nonce generation exhausted")
+      (let ((v1 (crypto/hmac-sha256 k v)))
+        (if (not (sn-in-range v1))
+          (rfc6979-next k v1 priv32 h32 tries)
+          (let ((rs (sign-core v1 priv32 h32)))
+            (if (null rs) (rfc6979-next k v1 priv32 h32 tries) (r/Ok rs)))))))
+
+  ;; Deterministically sign a 32-byte digest with a 32-byte P-256 private scalar per RFC 6979, returning (r32 . s32).
+  (def p256-sign-digest ((priv32 str) (digest32 str)) -> (r/Result (pair str str) str)
+    (cond
+      ((not (fx= (len priv32) 32)) (r/Err "x509_crypto: P-256 private key must be 32 bytes"))
+      ((not (fx= (len digest32) 32)) (r/Err "x509_crypto: P-256 digest must be 32 bytes"))
+      ((not (sn-in-range priv32)) (r/Err "x509_crypto: P-256 private scalar out of range"))
+      (t
+       (let* ((h1-b (bind ((h0 i64) (h1 i64) (h2 i64) (h3 i64) (h4 i64)) (be32-limbs digest32 0)
+                      (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (sn-reduce h0 h1 h2 h3 h4)
+                        (limbs-be32 c0 c1 c2 c3 c4))))
+              (v0 (rep-bytes 1 32))
+              (k1 (crypto/hmac-sha256 (rep-bytes 0 32) (cat v0 (bytes-byte 0) priv32 h1-b)))
+              (v1 (crypto/hmac-sha256 k1 v0))
+              (k2 (crypto/hmac-sha256 k1 (cat v1 (bytes-byte 1) priv32 h1-b)))
+              (v2 (crypto/hmac-sha256 k2 v1)))
+         (rfc6979-try k2 v2 priv32 h1-b 64)))))
+
+  ;; Hash msg with SHA-256 and deterministically sign with a 32-byte P-256 private scalar.
+  (def p256-sign ((priv32 str) (msg str)) -> (r/Result (pair str str) str)
+    (p256-sign-digest priv32 (crypto/sha256 msg)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 7. ECDSA verification (public inputs: variable-time wNAF interleaving with full edge-case checks)
+  ;; ---------------------------------------------------------------------------
+
+  ;; P-256 field prime P as an exact integer.
+  (def- p-int () -> int
+    115792089210356248762697446949407573530086143415290314195533631308867097853951)
+
+  ;; P-256 group order N as an exact integer.
+  (def- n-int () -> int
+    115792089210356248762697446949407573529996955224135760342422259061068512044369)
+
+  ;; Right-hand side x^3 - 3x + b of the curve equation for a Montgomery-form x.
+  (def- curve-rhs ((x-0 i64) (x-1 i64) (x-2 i64) (x-3 i64) (x-4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-let* (x)
+      ((xx (fe-sqr x)) (x3 (fe-mul xx x)) (ax (fe-mulk x 3))
+       (tt (fe-sub x3 ax)) (b (fe-b)))
+      (fe-add tt b)))
+
+  ;; Affine point result for decoded Montgomery coordinates when the curve check ok held.
+  (def- decode-ok ((ok bool) (x-0 i64) (x-1 i64) (x-2 i64) (x-3 i64) (x-4 i64)
+                   (y-0 i64) (y-1 i64) (y-2 i64) (y-3 i64) (y-4 i64)) -> (r/Result P256Pt str)
+    (if ok
+      (r/Ok (make-p256pt x-0 x-1 x-2 x-3 x-4 y-0 y-1 y-2 y-3 y-4 16 4222124650659840 4503599627370495
+                         4502500115742719 1048575 0))
+      (r/Err "x509_crypto: P-256 point not on curve")))
+
+  ;; Validate raw canonical affine coordinates (< P) against y^2 = x^3 - 3x + b.
+  (def- decode-xy ((x-0 i64) (x-1 i64) (x-2 i64) (x-3 i64) (x-4 i64)
+                   (y-0 i64) (y-1 i64) (y-2 i64) (y-3 i64) (y-4 i64)) -> (r/Result P256Pt str)
+    (fe-let* (x y)
+      ((xm (fe-to-mont x)) (ym (fe-to-mont y)) (rhs (curve-rhs xm)) (yy (fe-sqr ym)) (ok :s (fe-eq yy rhs)))
+      (decode-ok ok xm ym)))
+
+  ;; Recover y for a compressed point from raw canonical x (< P) and the wanted parity (1 = odd).
+  (def- decode-x ((x-0 i64) (x-1 i64) (x-2 i64) (x-3 i64) (x-4 i64) (odd i64)) -> (r/Result P256Pt str)
+    (fe-let* (x)
+      ((xm (fe-to-mont x)) (rhs (curve-rhs xm)) (y0 (fe-sqrt rhs)) (yy (fe-sqr y0)) (ok :s (fe-eq yy rhs))
+       (ys (fe-from-mont y0)) (yn (fe-neg y0)) (flip :s (fxand (fxxor (fxand ys-0 1) odd) 1))
+       (y (fe-csel (fx- 0 flip) y0 yn)))
+      (decode-ok ok xm y)))
+
+  ;; Decode an uncompressed (65 B) or compressed (33 B) SEC1 P-256 point and verify the curve equation.
+  (def- decode-point ((pt str)) -> (r/Result P256Pt str)
+    (let ((n (len pt)))
+      (cond
+        ((and (fx= n 65) (fx= (byte pt 0) 4))
+         (fe-let* ()
+           ((x (be32-limbs pt 1)) (y (be32-limbs pt 33)) (okx :s (fe-lt-p x)) (oky :s (fe-lt-p y)))
+           (decode-xy-checked okx oky x y)))
+        ((and (fx= n 33) (or (fx= (byte pt 0) 2) (fx= (byte pt 0) 3)))
+         (fe-let* () ((x (be32-limbs pt 1)) (okx :s (fe-lt-p x))) (decode-x-checked okx x (fxand (byte pt 0) 1))))
+        (t (r/Err "x509_crypto: invalid SEC1 P-256 public key encoding")))))
+
+  ;; Reject out-of-range uncompressed coordinates before the curve check.
+  (def- decode-xy-checked ((okx i64) (oky i64) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64)
+                           (y0 i64) (y1 i64) (y2 i64) (y3 i64) (y4 i64)) -> (r/Result P256Pt str)
+    (if (and (fx= okx 1) (fx= oky 1))
+      (decode-xy x0 x1 x2 x3 x4 y0 y1 y2 y3 y4)
+      (r/Err "x509_crypto: P-256 coordinate out of field range")))
+
+  ;; Reject an out-of-range compressed x coordinate before square-root recovery.
+  (def- decode-x-checked ((okx i64) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64) (odd i64)) -> (r/Result P256Pt str)
+    (if (fx= okx 1)
+      (decode-x x0 x1 x2 x3 x4 odd)
+      (r/Err "x509_crypto: P-256 x coordinate out of field range")))
+
+  ;; Negate the Y coordinate of a point.
+  (def- pt-neg ((p P256Pt)) -> P256Pt
+    (pt-let p x y z
+      (fe-let* (x y z) ((yn (fe-neg y))) (make-p256pt x yn z (pt-inf p)))))
+
+  ;; True iff Jacobian points p and q with equal x also have equal y (y1 z2^3 = y2 z1^3).
+  (def- jac-same-y ((p P256Pt) (q P256Pt)) -> bool
+    (pt-let p x1 y1 z1
+      (pt-let q x2 y2 z2
+        (fe-let* (y1 z1 y2 z2)
+          ((a2 (fe-sqr z2)) (a3 (fe-mul a2 z2)) (s1 (fe-mul y1 a3)) (b2 (fe-sqr z1)) (b3 (fe-mul b2 z1))
+           (s2 (fe-mul y2 b3)) (ok :s (fe-eq s1 s2)))
+          (and ok)))))
+
+  ;; Resolve an incomplete addition result r of public p + q: Z3 = 0 means equal x, so double or return infinity.
+  (def- add-fix ((p P256Pt) (q P256Pt) (r P256Pt)) -> P256Pt
+    (cond
+      ((not (fe-eq (at r 10) (at r 11) (at r 12) (at r 13) (at r 14) 0 0 0 0 0)) r)
+      ((jac-same-y p q) (jac-dbl p))
+      (t (jac-inf))))
+
+  ;; Checked Jacobian addition p + q for public points, handling infinity, doubling and inverse inputs.
+  (def- jac-add-chk ((p P256Pt) (q P256Pt)) -> P256Pt
+    (cond
+      ((fx= (pt-inf p) -1) q)
+      ((fx= (pt-inf q) -1) p)
+      (t (add-fix p q (jac-add-ct p q)))))
+
+  ;; Checked mixed addition p + q for a public affine q (Z = 1), handling infinity, doubling and inverses.
+  (def- jac-madd-chk ((p P256Pt) (q P256Pt)) -> P256Pt
+    (if (fx= (pt-inf p) -1)
+      q
+      (add-fix p q (jac-madd-xy p (at q 0) (at q 1) (at q 2) (at q 3) (at q 4)
+                                (at q 5) (at q 6) (at q 7) (at q 8) (at q 9)))))
+
+  ;; w bits of the 5-limb scalar in lv starting at bit pos (bits above 255 read as zero).
+  (def- bits-at ((lv i64-vec) (pos i64) (w i64)) -> i64
+    (let* ((li (fx/ pos 52))
+           (sh (fx- pos (fx* li 52)))
+           (lo (fxshr (at lv li) sh))
+           (hi (if (fx< li 5) (fxshl (fxand (at lv (fx+ li 1)) 127) (fx- 52 sh)) 0)))
+      (fxand (fxor lo hi) (fx- (fxshl 1 w) 1))))
+
+  ;; Width-w NAF digits (odd, |d| < 2^(w-1)) of a public scalar into out, indexed by bit position.
+  (def- wnaf-loop ((lv i64-vec) (w i64) (bit i64) (carry i64) (out !i64-vec)) -> !i64-vec
+    (cond
+      ((fx>= bit 257) out)
+      ((fx= (bits-at lv bit 1) carry) (wnaf-loop lv w (fx+ bit 1) carry out))
+      (t
+       (let* ((word (fx+ (bits-at lv bit w) carry))
+              (c2 (fxand (fxshr word (fx- w 1)) 1))
+              ((out !i64-vec) (put out bit (fx- word (fxshl c2 w)))))
+         (wnaf-loop lv w (fx+ bit w) c2 out)))))
+
+  ;; wNAF digit vector (264 slots) of a canonical public scalar.
+  (def- wnaf ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (w i64)) -> i64-vec
+    (wnaf-loop (i64-vec-from-list (list a0 a1 a2 a3 a4 0)) w 0 0 (i64-vec-make 264 0)))
+
+  ;; Odd multiples Q, 3Q, ..., 15Q (Jacobian) for wNAF-5.
+  (def- q-table ((q P256Pt)) -> (vec P256Pt)
+    (let* ((q2 (jac-dbl q)) (q3 (jac-add-chk q q2)) (q5 (jac-add-chk q3 q2)) (q7 (jac-add-chk q5 q2))
+           (q9 (jac-add-chk q7 q2)) (q11 (jac-add-chk q9 q2)) (q13 (jac-add-chk q11 q2)) (q15 (jac-add-chk q13 q2)))
+      (vec q q3 q5 q7 q9 q11 q13 q15)))
+
+  ;; Signed table point for a non-zero odd wNAF digit d from the Jacobian Q table.
+  (def- q-entry ((qt (vec P256Pt)) (d i64)) -> P256Pt
+    (if (fx< d 0) (pt-neg (at qt (fxshr (fx- 0 d) 1))) (at qt (fxshr d 1))))
+
+  ;; Signed affine point for a non-zero odd wNAF digit d from the 32-entry odd-multiple G table.
+  (def- g-entry ((gt i64-vec) (d i64)) -> P256Pt
+    (if (fx< d 0) (pt-neg (tbl-point gt (fx* (fxshr (fx- 0 d) 1) 10))) (tbl-point gt (fx* (fxshr d 1) 10))))
+
+  ;; Interleaved double-and-add over bit positions i..0 accumulating u1*G + u2*Q.
+  (def- vfy-loop ((qt (vec P256Pt)) (gt i64-vec) (wq i64-vec) (wg i64-vec) (i i64) (acc P256Pt)) -> P256Pt
+    (if (fx< i 0)
+      acc
+      (let* ((a1 (if (fx= (pt-inf acc) 0) (jac-dbl acc) acc))
+             (dq (at wq i))
+             (a2 (if (fx= dq 0) a1 (jac-add-chk a1 (q-entry qt dq))))
+             (dg (at wg i))
+             (a3 (if (fx= dg 0) a2 (jac-madd-chk a2 (g-entry gt dg)))))
+        (vfy-loop qt gt wq wg (fx- i 1) a3))))
+
+  ;; Narrow an exact integer in [0, 2^32) to an i64 fixnum.
+  (def- narrow32 ((x int)) -> i64
+    (f64->int (f64 x)))
+
+  ;; Encode a non-negative integer below 2^256 as 32 big-endian bytes.
+  (def- int-be32 ((x int) (k i64) (acc (list str))) -> str
+    (if (fx= k 0)
+      (bytes-concat acc)
+      (int-be32 (/ x 4294967296) (fx- k 1) (cons (u32-be (narrow32 (mod x 4294967296))) acc))))
+
+  ;; Compare a Montgomery x against the candidate r value rv (as Montgomery rv * Z^2).
+  (def- x-eq-r ((rv int) (x-0 i64) (x-1 i64) (x-2 i64) (x-3 i64) (x-4 i64)
+                (z-0 i64) (z-1 i64) (z-2 i64) (z-3 i64) (z-4 i64)) -> bool
+    (let ((rb (int-be32 rv 8 nil)))
+      (fe-let* (x z)
+        ((rl (be32-limbs rb 0)) (rm (fe-to-mont rl)) (tz (fe-mul rm z)) (ok :s (fe-eq x tz)))
+        (and ok))))
+
+  ;; x-coordinate test for X and Z^2: X = r Z^2, or X = (r + N) Z^2 when r + N < P.
+  (def- x-matches-zz ((rv int) (x0 i64) (x1 i64) (x2 i64) (x3 i64) (x4 i64)
+                      (z0 i64) (z1 i64) (z2 i64) (z3 i64) (z4 i64)) -> bool
+    (or (x-eq-r rv x0 x1 x2 x3 x4 z0 z1 z2 z3 z4)
+        (and (< (+ rv (n-int)) (p-int)) (x-eq-r (+ rv (n-int)) x0 x1 x2 x3 x4 z0 z1 z2 z3 z4))))
+
+  ;; True iff acc is finite and x(acc) mod N equals r (no field inversion).
+  (def- x-matches ((acc P256Pt) (r-val int)) -> bool
+    (if (fx= (pt-inf acc) -1)
+      nil
+      (pt-let acc x y z
+        (fe-let* (x z) ((zz (fe-sqr z))) (x-matches-zz r-val x zz)))))
+
+  ;; Compute u1 = z/s, u2 = r/s mod N and test x(u1*G + u2*Q) == r mod N.
+  (def- verify-scalars ((q P256Pt) (zb str) (rb str) (sb str) (r-val int)) -> bool
+    (fe-let* ()
+      ((sl (be32-limbs sb 0)) (zr (be32-limbs zb 0)) (zl (sn-reduce zr)) (rl (be32-limbs rb 0)) (r2 (sn-r2))
+       (w (sn-inv-std sl)) (wm (sn-mul w r2)) (u1 (sn-mul wm zl)) (u2 (sn-mul wm rl))
+       (wg :s (wnaf u1 7)) (wq :s (wnaf u2 5)))
+      (x-matches (vfy-loop (q-table q) (godd-tbl) wq wg 256 (jac-inf)) r-val)))
+
+  ;; Leftmost 256 bits of a digest (FIPS 186-4 Section 4.1.4), left-padded to 32 bytes.
+  (def- digest32 ((d str)) -> str
+    (let ((n (len d)))
+      (if (fx>= n 32) (sub d 0 32) (cat (rep-bytes 0 (fx- 32 n)) d))))
+
+  ;; Verify an ECDSA P-256 signature (r, s) over an already-computed hash digest.
+  (def p256-verify-digest ((pub-sec1 str) (digest str) (r-val int) (s-val int)) -> (r/Result bool str)
+    (if (or (<= r-val 0) (>= r-val (n-int)) (<= s-val 0) (>= s-val (n-int)))
+      (r/Ok nil)
+      (match (decode-point pub-sec1)
+        ((r/Err err) (r/Err err))
+        ((r/Ok q) (r/Ok (verify-scalars q (digest32 digest) (int-be32 r-val 8 nil) (int-be32 s-val 8 nil) r-val))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 8. Public pure limb API: canonical five-limb values over the private constant-time kernels
+  ;; ---------------------------------------------------------------------------
+
+  ;; Add two canonical Montgomery field elements modulo P.
+  (def p256-fe-add ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                    (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fe-add a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)
+      (fe-canon c0 c1 c2 c3 c4)))
+
+  ;; Subtract canonical b from a modulo P.
+  (def p256-fe-sub ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                    (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fe-sub a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)
+      (fe-canon c0 c1 c2 c3 c4)))
+
+  ;; Negate a canonical field element modulo P.
+  (def p256-fe-neg ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fe-neg a0 a1 a2 a3 a4)
+      (fe-canon c0 c1 c2 c3 c4)))
+
+  ;; Montgomery product a * b * 2^-260 mod P of canonical field elements.
+  (def p256-fe-mul ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                    (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fe-mul a0 a1 a2 a3 a4 b0 b1 b2 b3 b4)
+      (fe-canon c0 c1 c2 c3 c4)))
+
+  ;; Montgomery square a^2 * 2^-260 mod P of a canonical field element.
+  (def p256-fe-sqr ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fe-sqr a0 a1 a2 a3 a4)
+      (fe-canon c0 c1 c2 c3 c4)))
+
+  ;; Constant-time Montgomery-domain field inverse (a R -> a^-1 R) of a canonical non-zero element.
+  (def p256-fe-inv ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (bind ((c0 i64) (c1 i64) (c2 i64) (c3 i64) (c4 i64)) (fe-inv a0 a1 a2 a3 a4)
+      (fe-canon c0 c1 c2 c3 c4)))
+
+  ;; Branch-free field select: a when mask = 0, b when mask = -1.
+  (def p256-fe-cond-sel ((mask i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                         (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (fe-csel mask a0 a1 a2 a3 a4 b0 b1 b2 b3 b4))
+
+  ;; Add two canonical scalars modulo N.
+  (def p256-scalar-add-n ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                          (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (sn-add a0 a1 a2 a3 a4 b0 b1 b2 b3 b4))
+
+  ;; Montgomery product a * b * 2^-260 mod N of canonical scalars.
+  (def p256-scalar-mul-n ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)
+                          (b0 i64) (b1 i64) (b2 i64) (b3 i64) (b4 i64)) -> (values i64 i64 i64 i64 i64)
+    (sn-mul a0 a1 a2 a3 a4 b0 b1 b2 b3 b4))
+
+  ;; Constant-time standard-domain scalar inverse a^-1 mod N of a canonical scalar 1 <= a < N.
+  (def p256-scalar-inv-n ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64)) -> (values i64 i64 i64 i64 i64)
+    (sn-inv-std a0 a1 a2 a3 a4)))

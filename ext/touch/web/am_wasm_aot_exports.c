@@ -17,7 +17,7 @@
 #define AM_AOT_RODATA_BYTES 65536U
 #define AM_AOT_ARGSTACK_SLOTS 4096U
 
-/* Pin wasm32 AmExecCtx & AmArena field offsets used by lib/exp/touch/aot_wasm32.aln. */
+/* Pin wasm32 AmExecCtx & AmArena field offsets used by lib/touch/aot_wasm32.aln. */
 _Static_assert(sizeof(void *) == 4U, "wasm32 pointer size");
 _Static_assert(offsetof(AmExecCtx, arena) == 4U, "AmExecCtx.arena offset changed (sync aot_wasm32.aln)");
 _Static_assert(offsetof(AmExecCtx, depth) == 44U, "AmExecCtx.depth offset changed (sync aot_wasm32.aln)");

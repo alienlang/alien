@@ -535,7 +535,7 @@
       (cat (pre) "(data (D a) (functionp (v a)) (Nn)) (def h ((n i64)) -> i64 (if (functionp n) 1 0)) (def top () -> i64 (h 3))")
       (cat (pre) "(def (functionp a) ((v a)) -> bool t) (def h ((n i64)) -> i64 (if (functionp n) 1 0)) (def top () -> i64 (h 3))"))))
 
-;; Trims trailing LF/CR whitespace from a command's stdout without importing `exp.sh`.
+;; Trims trailing LF/CR whitespace from a command's stdout without importing `sh`.
 (def- trim-nl ((s str)) -> str
   (let ((n (len s)))
     (if (and (fx> n 0) (or (fx= (byte s (fx- n 1)) 10) (fx= (byte s (fx- n 1)) 13)))

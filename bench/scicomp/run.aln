@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/scicomp/run.aln -- Interleaved 5-language benchmark runner for exp.sparse, exp.ode and exp.interp
+;;; bench/scicomp/run.aln -- Interleaved 5-language benchmark runner for sparse, ode and interp
 ;;; Usage: [ALIEN_BIN=...] [ALIEN_PYTHON_BIN=...] [ALIEN_RUSTC=...] [ALIEN_SANITIZER_CC=...]
 ;;;        [ALIEN_BENCH_CPU_BASE=...] [ALIEN_BEFORE_BIN=...] ./bench/scicomp/run.aln [--rounds N] [--out-json PATH]
 ;;;
@@ -11,10 +11,10 @@
 ;;; and emits a Markdown summary table (plus optional JSON). ALIEN_BEFORE_BIN adds a prebuilt Alien arm from another
 ;;; revision.
 
-(import exp.bench :as bench)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.str :as s)
+(import bench :as bench)
+(import sh :as sh)
+(import sjson :as sjson)
+(import str :as s)
 
 ;; Workload descriptor: name, inner reps per invocation, whether it uses 8 cores, and checksum tolerance.
 (struct WlSpec

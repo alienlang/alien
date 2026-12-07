@@ -6,17 +6,17 @@
 ;;; Render Python view:
 ;;;   build/alien --render py --lib-dir lib --file examples/ml/train_minigpt.aln
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import str :as strx)
+(import sh :as sh)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.ckpt :as ckpt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; Asserts that res is (ok . val) and returns val, raising an error otherwise.
 (def assert-ok (name res)

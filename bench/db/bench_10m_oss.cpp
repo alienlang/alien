@@ -1,12 +1,12 @@
 /*
  * bench/db/bench_10m_oss.cpp
- * RocksDB and LMDB baselines for bench/db/bench_10m_pager.aln (exp.db.pager_schema): RocksDB pairs with its 16 MiB
+ * RocksDB and LMDB baselines for bench/db/bench_10m_pager.aln (db.pager_schema): RocksDB pairs with its 16 MiB
  * bounded-pool entry point (main), LMDB with the opt-in read-only mmap entry point (mmap). Run at 1,000,000 and
  * 10,000,000 rows; bench/db/results_pager_w11.json holds the Wave 11-2 medians.
  *
  * The same n rows (default 10,000,000; argv[1] overrides), probes and checksums as the Alien benchmark:
  *   row     pk -> (ts = pk / 4, cat = "c" + 3 digits, score f64, flag bool), stored as the same compact encoding
- *           exp.db.pager_schema writes (u16 count, then tag + payload per value)
+ *           db.pager_schema writes (u16 count, then tag + payload per value)
  *   index   secondary key (ts, pk) -> empty value, maintained in the same write batch / transaction as the row
  *   load    batches of 10,000 rows, one commit (WriteBatch / write txn) each, no fsync
  *   ckpt    RocksDB Flush / LMDB mdb_env_sync(force), reported separately
@@ -64,7 +64,7 @@ inline int64_t probe(int64_t i, int64_t n) {
     return static_cast<int64_t>((h2 ^ (h2 >> 13)) % static_cast<uint64_t>(n));
 }
 
-// Compact row encoding of exp.db.pager_schema for the benchmark row pk.
+// Compact row encoding of db.pager_schema for the benchmark row pk.
 std::string encode_row(int64_t pk) {
     std::string s;
     s.reserve(40);

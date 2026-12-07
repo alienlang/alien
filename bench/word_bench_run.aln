@@ -3,10 +3,10 @@
 ;;; Builds bench/word_bench.aln and bench/word_bench.c, runs every arm in interleaved rounds, checks that all arms
 ;;; of a kernel agree on the checksum, and prints the median kernel time per arm (startup and setup excluded).
 
-(import exp.str :as s)
-(import exp.cli :as cli)
-(import exp.sh :as sh)
-(import exp.bench :as bench)
+(import str :as s)
+(import cli :as cli)
+(import sh :as sh)
+(import bench :as bench)
 
 ;; One kernel row: its label, the Alien entry points using the new builtin and the former idiom, and the C mode.
 (struct Kern (name str) (new-fn str) (old-fn str) (c-mode str))

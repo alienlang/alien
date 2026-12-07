@@ -1,0 +1,160 @@
+;;; Isolated numerical and forged-hierarchy regressions. Each selector can run on the old implementation.
+;;; The caller is deliberately gradual to construct raw records with valid field types; the library remains strict.
+(import result :as r)
+(import macros)
+(import multigrid :as mg)
+(import sparse_core :as sc)
+
+;; Accepts only a typed failure; an uncaught raise cannot satisfy a regression.
+(def- (rejected A) ((result (r/Result A str))) -> bool
+  (match result ((r/Err _) t) ((r/Ok _) nil)))
+
+;; Creates an exact pure-Neumann grid Laplacian with row sums zero and no anchor.
+(def- neumann ((nx i64) (n i64) (k i64) (out !f64-vec)) -> f64-vec
+  (if (fx= k (fx* n n)) out
+    (let* ((i (fx/ k n)) (j (fxmod k n)) (x (fxmod i nx))
+           (v (cond ((fx= i j)
+                     (f64 (fx+ (fx+ (if (fx> x 0) 1 0) (if (fx< (fx+ x 1) nx) 1 0))
+                               (fx+ (if (fx>= i nx) 1 0) (if (fx< (fx+ i nx) n) 1 0)))))
+                    ((or (and (fx> x 0) (fx= j (fx- i 1)))
+                         (and (fx< (fx+ x 1) nx) (fx= j (fx+ i 1)))
+                         (fx= j (fx- i nx)) (fx= j (fx+ i nx))) -1.0)
+                    (t 0.0))))
+      (neumann nx n (fx+ k 1) (f64-vec-set out k v)))))
+
+;; Reproduces the rounded positive last pivot, including at the dense cutoff.
+(def- rejects-neumann ((nx i64) (ny i64)) -> bool
+  (let ((n (fx* nx ny)))
+    (match (sc/csr-from-dense n n (neumann nx n 0 (f64-vec-make (fx* n n) 0.0)))
+      ((r/Err _) nil)
+      ((r/Ok a) (rejected (mg/mg-amg-setup a 0.25 (mg/mg-default-limits)))))))
+
+;; H1: a rounded positive pivot must not turn a singular Neumann operator into SPD.
+(def h1 () -> bool
+  (and (rejects-neumann 2 2) (rejects-neumann 2 3) (rejects-neumann 4 4)
+       (rejects-neumann 4 5) (rejects-neumann 5 5) (rejects-neumann 4 8)))
+
+;; Adds fifty-eight tiny star edges that a left-to-right sum after 1.0 would absorb.
+(def- weak-star ((k i64) (out !f64-vec)) -> f64-vec
+  (if (fx= k (fx* 260 260)) out
+    (let* ((i (fx/ k 260)) (j (fxmod k 260))
+           (v (cond ((fx= i j) (cond ((fx< i 201) 1.0) ((fx= i 201) 1.000000000000001) (t 1.1e-16)))
+                    ((and (fx= i 200) (fx>= j 201)) (if (fx= j 201) -1.0 -1.1e-16))
+                    ((and (fx= j 200) (fx>= i 201)) (if (fx= i 201) -1.0 -1.1e-16))
+                    (t 0.0))))
+      (weak-star (fx+ k 1) (f64-vec-set out k v)))))
+
+;; H2: the disconnected star has a negative quadratic form on the all-ones star vector.
+(def h2 () -> bool
+  (match (sc/csr-from-dense 260 260 (weak-star 0 (f64-vec-make 67600 0.0)))
+    ((r/Err _) nil)
+    ((r/Ok a) (rejected (mg/mg-amg-setup a 0.25 (mg/mg-default-limits))))))
+
+;; Sets inhomogeneous Dirichlet endpoints for a constant or affine harmonic function.
+(def- boundary-rhs ((affine bool) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx= i 81) out
+    (let* ((x (fxmod i 9)) (y (fx/ i 9))
+           (edge (or (fx= x 0) (fx= y 0) (fx= x 8) (fx= y 8)))
+           (v (if affine (f64+ 1.0 (f64* 0.125 (f64 (fx+ x (fx* 2 y))))) 1.0)))
+      (boundary-rhs affine (if edge (f64-vec-set out i v) out) (fx+ i 1)))))
+
+;; Checks the actual solution and independently certifies the lifted residual normalization.
+(def- scaled-dirichlet ((scale f64) (affine bool) (fmg bool)) -> bool
+  (let* ((lim (mg/mg-default-limits)) (a (f64-vec-make 81 scale)) (c (f64-vec-make 81 0.0))
+         (b (boundary-rhs affine (f64-vec-make 81 0.0) 0)))
+    (match (let-result ((out (if fmg (mg/mg-gmg-fmg 9 9 1 a c b 'rbgs 1.0e-11 40 lim)
+                               (mg/mg-gmg-solve 9 9 1 a c b 'v 'rbgs 1.0e-11 40 lim)))
+                        (ab (mg/mg-gmg-apply 9 9 1 a c b lim))
+                        (ax (mg/mg-gmg-apply 9 9 1 a c (mg/gmgresult-x out) lim)))
+             (let* ((rhs (f64-vec-axpy -1.0 ab (f64-vec-scale b 1.0)))
+                    (err (f64-vec-axpy -1.0 ax (f64-vec-scale b 1.0)))
+                    (rel (f64/ (sc/vec-norm2 err) (sc/vec-norm2 rhs)))
+                    (center (f64-vec-ref (mg/gmgresult-x out) 40)))
+               (r/Ok (and (mg/gmgresult-converged out) (f64< rel 1.0e-11)
+                          (f64< (sc/f64-absv (f64- rel (mg/gmgresult-residual out))) 1.0e-15)
+                          (f64< (sc/f64-absv (f64- center (if affine 2.5 1.0))) 1.0e-9)))))
+      ((r/Ok valid) valid)
+      ((r/Err _) nil))))
+
+;; H3: boundary units may not change convergence when only diffusion is scaled.
+(def h3 () -> bool
+  (and (scaled-dirichlet 1.0e-14 nil nil) (scaled-dirichlet 1.0e-50 nil nil)
+       (scaled-dirichlet 1.0e-50 t t) (scaled-dirichlet 1.0e50 t nil)))
+
+;; Exercises runtime validation rather than relying on the compiler's nominal type checker.
+(def- as-any ((x any)) -> any x)
+
+;; Reuses live tag values, not private constructors, to simulate a well-typed forged record.
+(def- forge ((h mg/AmgHierarchy) (a sc/CsrMatrix) (p sc/CsrMatrix) (pt sc/CsrMatrix)
+             (d f64-vec) (l f64-vec) (coarse bool) (complexity f64)) -> mg/AmgHierarchy
+  (let* ((tag (vec-ref (as-any h) 0)) (orig (vec-ref (as-any h) 1))
+         (ltag (vec-ref (as-any (car orig)) 0)) (level (vec ltag a d p pt l)))
+    (as-any (vec tag (cons level (if coarse orig nil)) complexity))))
+
+;; Requires all three solver entrypoints to reject a forged hierarchy before running their kernels.
+(def- reject-hierarchy ((h mg/AmgHierarchy)) -> bool
+  (let ((b (f64-vec-make 3 1.0)))
+    (and (rejected (mg/mg-amg-precondition h b)) (rejected (mg/mg-amg-solve h b 1.0e-8 5))
+         (rejected (mg/mg-amg-pcg h b 1.0e-8 5)))))
+
+;; H4: exercises out-of-range columns, truncated arrays and transfer dimensions on later levels.
+(def h4-shape () -> bool
+  (match (let-result ((a (sc/csr-identity 3)) (two (sc/csr-identity 2)) (h (mg/mg-amg-setup a 0.25 (mg/mg-default-limits)))
+                      (h2 (mg/mg-amg-setup two 0.25 (mg/mg-default-limits)))
+                      (q (sc/csr-from-dense 3 2 (f64-vec-from-list (list 1.0 0.0 0.0 1.0 0.5 0.5)))) (qt (sc/csr-transpose q)))
+           (let* ((p (sc/csrmatrix-indptr a)) (v (sc/csrmatrix-data a)) (o (f64-vec-make 0 0.0))
+                  (bad (sc/make-csrmatrix 3 3 p (i32-vec-set (sc/csrmatrix-indices a) 0 999) v))
+                  (short (sc/make-csrmatrix 3 3 (i32-vec-make 1 0) (sc/csrmatrix-indices a) v))
+                  (bad-qt (sc/make-csrmatrix 2 3 (sc/csrmatrix-indptr qt)
+                            (i32-vec-set (sc/csrmatrix-indices qt) 0 999) (sc/csrmatrix-data qt)))
+                  (bad-two (sc/make-csrmatrix 2 2 (i32-vec-make 1 0) (sc/csrmatrix-indices two) (sc/csrmatrix-data two)))
+                  (bad-indptr (sc/make-csrmatrix 2 2 (i32-vec-from-list (list 0 3 2))
+                                (i32-vec-from-list (list 0 1)) (f64-vec-from-list (list 2.0 2.0))))
+                  (bad-child (forge h2 bad-two two two (f64-vec-make 2 1.0) o nil 1.0))
+                  (bad-indptr-child (forge h2 bad-indptr two two (f64-vec-make 2 2.0) o nil 1.0)))
+             (r/Ok (and (rejected (mg/mg-amg-setup bad-indptr 0.25 (mg/mg-default-limits)))
+                        (reject-hierarchy (forge h bad a a v o nil 1.0))
+                        (reject-hierarchy (forge h short a a v o nil 1.0))
+                        (reject-hierarchy (forge h a a a o o nil 1.0))
+                        (reject-hierarchy (forge h a a a v (f64-vec-make 1 1.0) nil 1.0))
+                        (reject-hierarchy (forge h a a a v (f64-vec-make 9 0.0) nil 1.0))
+                        (reject-hierarchy (forge h a q qt v o t 2.0))
+                        (reject-hierarchy (forge h2 a q bad-qt v o t 2.0))
+                        (reject-hierarchy (forge bad-child a q qt v o t 2.0))
+                        (reject-hierarchy (forge bad-indptr-child a q qt v o t 2.0))))))
+    ((r/Ok valid) valid)
+    ((r/Err _) nil)))
+
+;; H4: advertised complexity must not leak NaN into a successful solve.
+(def h4-complexity () -> bool
+  (match (let-result ((a (sc/csr-identity 3)) (h (mg/mg-amg-setup a 0.25 (mg/mg-default-limits))))
+           (let ((bad (as-any (vec (vec-ref (as-any h) 0) (vec-ref (as-any h) 1) (f64 "nan")))))
+             (r/Ok (and (rejected (mg/mg-amg-pcg bad (f64-vec-make 3 1.0) 1.0e-8 5)) (reject-hierarchy bad)))))
+    ((r/Ok valid) valid)
+    ((r/Err _) nil)))
+
+;; Checks the rescaled result against the original identity equation at the original scale.
+(def- extreme-rhs ((h mg/AmgHierarchy) (scale f64)) -> bool
+  (let ((b (f64-vec-make 40 scale)))
+    (match (mg/mg-amg-pcg h b 1.0e-10 10)
+      ((r/Err _) nil)
+      ((r/Ok out)
+       (let* ((x (mg/amgresult-x out)) (err (f64-vec-axpy -1.0 x (f64-vec-scale b 1.0)))
+              (rel (f64/ (sc/vec-norm2 err) (sc/vec-norm2 b))))
+         (and (sc/vec-finite-p x) (mg/amgresult-converged out) (= (mg/amgresult-iterations out) 1)
+              (f64< rel 1.0e-10) (f64= rel (mg/amgresult-residual out))))))))
+
+;; M1: normalized Krylov dot products must stay finite for extreme but representable RHS scales.
+(def m1 () -> bool
+  (match (let-result ((a (sc/csr-identity 40)) (h (mg/mg-amg-setup a 0.25 (mg/mg-default-limits))))
+           (r/Ok (and (extreme-rhs h 1.0e-165) (extreme-rhs h 1.0e165)
+                      (extreme-rhs h 1.0e-200) (extreme-rhs h 1.0e200) (extreme-rhs h 1.0e-315))))
+    ((r/Ok valid) valid)
+    ((r/Err _) nil)))
+
+;; Aggregates regression selectors for the package runner; red runs invoke each selector separately.
+(def main () -> str
+  (cond ((not (h1)) "MULTIGRID_REVIEW_FAIL H1") ((not (h2)) "MULTIGRID_REVIEW_FAIL H2")
+        ((not (h3)) "MULTIGRID_REVIEW_FAIL H3") ((not (h4-shape)) "MULTIGRID_REVIEW_FAIL H4 shape")
+        ((not (h4-complexity)) "MULTIGRID_REVIEW_FAIL H4 complexity") ((not (m1)) "MULTIGRID_REVIEW_FAIL M1")
+        (t "MULTIGRID_REVIEW_OK H1 H2 H3 H4 M1")))

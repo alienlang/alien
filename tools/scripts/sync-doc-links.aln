@@ -5,11 +5,11 @@
 ;;; source-code deep links (path#L<line> and path#L<start>-L<end>) across Alien
 ;;; documentation without Python or external shell dependencies.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.fs_safe :as fs)
-(import exp.path :as path)
-(import exp.cli :as cli)
+(import str :as s)
+(import sh :as sh)
+(import fs_safe :as fs)
+(import path :as path)
+(import cli :as cli)
 (import sync_doc_hygiene :as hyg)
 
 ;; ===========================================================================
@@ -1798,14 +1798,14 @@
     (t
      (let ((par (sh/dirname dir))) (if (equal par dir) nil (walk-up-root par))))))
 
-;; Resolves the parent directory of ALIEN_SCRIPT_PATH via exp.fs_safe/realpath-m, or nil if unset.
+;; Resolves the parent directory of ALIEN_SCRIPT_PATH via fs_safe/realpath-m, or nil if unset.
 (def- script-parent-dir () (!fs-ro !exec !try)
   (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
     (if (and (stringp sp) (fx> (len sp) 0))
       (let ((rp (fs/realpath-m sp))) (sh/dirname (if (car rp) (cdr rp) sp)))
       nil)))
 
-;; Resolves the parent directory of argv[0] via exp.fs_safe/realpath-m, or nil if unavailable.
+;; Resolves the parent directory of argv[0] via fs_safe/realpath-m, or nil if unavailable.
 (def- argv0-parent-dir () (!io !fs-ro !try)
   (let ((a0 (car (sys-argv))))
     (if (and (stringp a0) (fx> (len a0) 0))

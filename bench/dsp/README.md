@@ -1,6 +1,6 @@
-# exp.dsp 6-language benchmark
+# dsp 6-language benchmark
 
-[`run.aln`](run.aln) times the same four DSP workloads in Alien (`exp.dsp`, `-O2`), C (`-O3 -march=native`), Rust (`rustc -O -C target-cpu=native`), Go, Node (V8) and Python (NumPy/SciPy) on 1,048,576 samples (about 21.8 s of audio at 48 kHz):
+[`run.aln`](run.aln) times the same four DSP workloads in Alien (`dsp`, `-O2`), C (`-O3 -march=native`), Rust (`rustc -O -C target-cpu=native`), Go, Node (V8) and Python (NumPy/SciPy) on 1,048,576 samples (about 21.8 s of audio at 48 kHz):
 
 | Workload | What runs |
 |---|---|
@@ -16,7 +16,7 @@
 - Every arm runs `--reps` timed runs after a warm-up and reports the median; arms are interleaved round by round (the start position rotates) and the table reports the median over `--rounds` rounds. One-core arms are pinned with `taskset` to `--cpu`, 8-core arms to the 8 CPUs from `--cpu8`. NumPy's BLAS is limited to one thread.
 - Every output is compared with Alien's and must agree to 1e-12 relative (the IIR outputs of all six languages are bit-identical; the others differ in the last bits because summation orders differ).
 - The C arm is also built with `-fsanitize=address,undefined` (LeakSanitizer on) and run once per workload; the run prints `[SKIP]` when no compiler on the host links the sanitizer runtimes.
-- The C, Rust, Go and Node arms use the same algorithms as Alien (TDF-II sections in scipy's arithmetic order, the four-accumulator dot product of `exp.dsp` for the FIR and every polyphase output, radix-2 real FFTs with half-length packing and overlap-add blocks of `4 * next_pow2(K)` points, sparse mel spans); Python calls the SciPy and NumPy kernels.
+- The C, Rust, Go and Node arms use the same algorithms as Alien (TDF-II sections in scipy's arithmetic order, the four-accumulator dot product of `dsp` for the FIR and every polyphase output, radix-2 real FFTs with half-length packing and overlap-add blocks of `4 * next_pow2(K)` points, sparse mel spans); Python calls the SciPy and NumPy kernels.
 
 Run it with:
 
@@ -42,11 +42,11 @@ Parity: the `iir` and `fir` outputs of Alien, C, Rust, Go and Node are bit-ident
 
 ## Where Alien loses, and why
 
-Alien is within 11% of C and Rust on the IIR cascade and ahead of Go and Node there, ahead of Node on the FIR, and behind C, Rust and Go elsewhere. The causes, measured while writing `exp.dsp`:
+Alien is within 11% of C and Rust on the IIR cascade and ahead of Go and Node there, ahead of Node on the FIR, and behind C, Rust and Go elsewhere. The causes, measured while writing `dsp`:
 
 - **Scalar dot products (`fir`, the resampler inside `resmel`)**: every arm runs the same four-accumulator dot product (135 M multiply-adds for `fir`). GCC packs the four accumulators into one AVX register and reaches 0.38 ns per multiply-add; Alien runs the loop scalar with two bounds-checked loads per multiply-add, 1.8 ns at 1.8 GHz. A variant computing two outputs per pass with eight accumulators shares the tap loads but ran 2.7x slower, so the extra loop parameters cost more than the loads they save. SciPy's `lfilter` calls a vectorized correlation kernel.
 - **IIR**: TDF-II sections are a serial recurrence in every language; Alien is 8% behind C and 11% behind Rust. SciPy's `sosfilt` is faster because it runs every section per sample with the states in registers; a fused four-section Alien loop measured no faster, because the generated code calls the runtime writability check on every `f64-vec-set` of a unique vector.
-- **`exp.fft` transforms (`fftconv`, the mel stage of `resmel`)**: `exp.fft`'s `irfft-with-plan` recomputes its twiddles with `mp/cos`/`mp/sin` on every call and measured 2.6-2.8x slower than `rfft-with-plan` at 65,536 and 262,144 points, and `rfft-with-plan` does the same when the half length is below 4,096. `exp.dsp` therefore runs each overlap-add inverse as one half-length complex inverse FFT of the packed spectrum, and each STFT frame as one half-length complex FFT of its even and odd samples, both with twiddles computed once per call; overlap-add blocks stop at 65,536 points because larger blocks leave L2 (these changes took `fftconv` from 330 ms to 206 ms here). What remains is the transform itself: below 4,096 points `exp.fft` runs a scalar radix kernel, and the 1,024-point complex FFT behind each 2,048-sample frame is the largest cost of the mel stage.
+- **`fft` transforms (`fftconv`, the mel stage of `resmel`)**: `fft`'s `irfft-with-plan` recomputes its twiddles with `mp/cos`/`mp/sin` on every call and measured 2.6-2.8x slower than `rfft-with-plan` at 65,536 and 262,144 points, and `rfft-with-plan` does the same when the half length is below 4,096. `dsp` therefore runs each overlap-add inverse as one half-length complex inverse FFT of the packed spectrum, and each STFT frame as one half-length complex FFT of its even and odd samples, both with twiddles computed once per call; overlap-add blocks stop at 65,536 points because larger blocks leave L2 (these changes took `fftconv` from 330 ms to 206 ms here). What remains is the transform itself: below 4,096 points `fft` runs a scalar radix kernel, and the 1,024-point complex FFT behind each 2,048-sample frame is the largest cost of the mel stage.
 - **8-core scaling (`resmel8`)**: Alien gains 3.8x from 8 cores where C gains 5.7x. `pmap-vec` workers that allocate per frame (FFT buffers) contend in the allocator: a micro-benchmark allocating 16 KiB vectors in 8 workers ran no faster than one core, while pure arithmetic scaled 7.3x.
 
-These are compiler, runtime and `exp.fft` costs rather than `exp.dsp` algorithms; the numbers above are the baseline for that work.
+These are compiler, runtime and `fft` costs rather than `dsp` algorithms; the numbers above are the baseline for that work.

@@ -14,7 +14,7 @@
 ;;;   (3) The same parity and CUDA Graph checks on a physical GPU when one is available ([SKIP] otherwise).
 ;;;   (4) PyTorch CUDA parity through bench/ml/bench_gpu_recsys_plan.aln --parity-only when a GPU and a
 ;;;       PyTorch interpreter (ALIEN_ML_TORCH_PY or ALIEN_BENCH_PY) are available ([SKIP] otherwise).
-;;;   (5) Optional: --asan builds an ASan + UBSan daemon with the compiler exp.san_probe finds (ALIEN_ML_SAN_CC,
+;;;   (5) Optional: --asan builds an ASan + UBSan daemon with the compiler san_probe finds (ALIEN_ML_SAN_CC,
 ;;;       ALIEN_ML_SANITIZER_CC, clang, gcc, cc; [SKIP] when none links the sanitizers) and reruns gate (2) on mock CUDA.
 ;;;   Gates (2), (3) and (5) also run the fix-round regressions first: TBE_BWD_ADAGRAD with bags that overlap
 ;;;   across tables over recycled scratch (direct and plan; active rows clamped to rows_cap), PLAN_RUN inside a
@@ -26,13 +26,13 @@
 ;;;   refused mid-capture; the tests/ml/fixtures/m12_planrun_r16_unit.c fault unit (live plan graphs keep
 ;;;   cuBLASLt buffers, failed graph launches / post-launch copies poison with no eager rerun); and a PTX
 ;;;   audit of the 64-bit HSTU dense-bias index.
-(import exp.ml.runtime :as rt)
-(import exp.ml.bin_codec :as bc)
-(import exp.sh :as sh)
-(import exp.san_probe :as sp)
-(import exp.str :as s)
-(import exp.ml.cuda_ops :as cops)
-(import exp.ml.gpu_ir :as ir)
+(import ml.runtime :as rt)
+(import ml.bin_codec :as bc)
+(import sh :as sh)
+(import san_probe :as sp)
+(import str :as s)
+(import ml.cuda_ops :as cops)
+(import ml.gpu_ir :as ir)
 
 ;; Raises a tagged error when ok is false.
 (def- check ((label str) (ok bool)) -> bool !io
@@ -1266,7 +1266,7 @@
          t)))))
 
 ;; Gate 5: ASan + UBSan daemon on mock CUDA (direct verbs, plans, PLAN_FREE, handle release), built with the compiler
-;; exp.san_probe proves can build and run sanitized programs ([SKIP] when none can); a build error fails.
+;; san_probe proves can build and run sanitized programs ([SKIP] when none can); a build error fails.
 (def- asan-gate! ((dir str)) -> bool (!io !fs !fs-ro !net !exec !try)
   (let ((clang (sp/san-cc-or-skip! 'asan-ubsan nil "ASan gate")))
     (if (null clang)

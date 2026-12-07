@@ -13,12 +13,12 @@
 (import acr_quic :as q)
 (import acr_h3 :as h3)
 (import acr_ws :as ws)
-(import exp.browser.verify_sec :as vs)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_url :as u)
-(import exp.browser.net_cache :as nc)
-(import exp.browser.csp :as csp)
-(import exp.browser.net_live :as nl)
+(import browser.verify_sec :as vs)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.net_cache :as nc)
+(import browser.csp :as csp)
+(import browser.net_live :as nl)
 
 (def- sample-h3-aml () -> str
   "(aml 1 (head (title \"HTTP/3 Live\") (caps none)) (view (page (h1 \"AlienBrowser HTTP/3\") (p \"QUIC 0-RTT verified.\"))))")

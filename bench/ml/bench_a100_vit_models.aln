@@ -24,11 +24,11 @@
 ;;;        [--kinds infer,train] [--dtypes bf16,f32] [--batches-infer 1,8,32,64] [--batches-train 32,64]
 ;;;        [--reps 7] [--out-json PATH]
 
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.cuda_cublaslt :as lt)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_xform_ops :as xf)
+(import ml.cuda_cublaslt :as lt)
 
 ;; Unwraps an (ok . v) result or aborts with context.
 (def- must ((r (pair sym any)) (ctx str)) -> any !io

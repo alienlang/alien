@@ -1,7 +1,7 @@
 ;;; examples/alienpic/mvc/alienpic_privacy.aln -- Level 2: Opt-In Verified Privacy for AlienPic
 ;;; Adds declarative owner-only PrivacyPolicies, authoritative row projection, durable erasure
 ;;; target collection, and automatic Lean 4 certificate emission (zero Lean written by app author!).
-;;; Imports ONLY Level-1 AlienPic + Level-2 exp.privacy / exp.mvc.privacy (zero DW, zero ML!).
+;;; Imports ONLY Level-1 AlienPic + Level-2 privacy / mvc.privacy (zero DW, zero ML!).
 
 (module alienpic_privacy
   (export
@@ -17,11 +17,11 @@
     ap-emit-privacy-lean-cert)
 
   (import result :as res)
-  (import exp.db.types :as dbt)
-  (import exp.db.store :as st)
-  (import exp.privacy.policy :as pol)
-  (import exp.privacy.erasure :as era)
-  (import exp.mvc.privacy :as mp)
+  (import db.types :as dbt)
+  (import db.store :as st)
+  (import privacy.policy :as pol)
+  (import privacy.erasure :as era)
+  (import mvc.privacy :as mp)
   (import alienpic_schema :as aps)
   (import alienpic_store :as store)
 

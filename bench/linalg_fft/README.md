@@ -1,6 +1,6 @@
 # Alien FFT and Dense Linear Algebra Benchmark
 
-Checksum-verified comparison of pure `exp.fft` and `exp.linalg` on x86-64. Both Alien arms use `-O2 --strict-types`
+Checksum-verified comparison of pure `fft` and `linalg` on x86-64. Both Alien arms use `-O2 --strict-types`
 with the same compiler. The library tests separately enforce `--caps none`; the timer and report driver use `!io`.
 The C (`gcc -O3 -mavx2 -mfma`), Rust (`rustc -O -C target-feature=+avx2,+fma`), Go, Node.js and NumPy arms are unchanged.
 

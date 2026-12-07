@@ -1,0 +1,432 @@
+;;; lib/browser/a11y.aln -- Pure Accessibility Tree (ARIA roles/names), Keyboard Focus Stepper & WCAG Contrast
+;;; 100% pure (--caps none --strict-types), zero !dyn.
+;;; Builds a bounded, deterministic Accessibility Tree from (AmlDoc, LayoutBox) under BrowserLimits,
+;;; computes document-order keyboard focus traversal (Tab / Shift+Tab / Home / End / Enter / Space / Escape),
+;;; emits compositor focus-ring overlay DisplayCmds, and checks WCAG 2.1 AA/AAA luminance contrast ratios.
+
+(module browser.a11y
+  (export ROLE-DOCUMENT ROLE-HEADING ROLE-PARAGRAPH ROLE-BUTTON ROLE-LINK
+          ROLE-TEXTBOX ROLE-CHECKBOX ROLE-IMG ROLE-LIST ROLE-LISTITEM
+          ROLE-TABLE ROLE-REGION ROLE-NAVIGATION ROLE-DIALOG ROLE-GENERIC
+          a11y-role-name
+          A11yNode make-a11ynode a11ynode-p
+          a11ynode-id a11ynode-role a11ynode-role-name a11ynode-name a11ynode-focusable
+          a11ynode-action-id a11ynode-heading-level a11ynode-checked a11ynode-disabled
+          a11ynode-rect a11ynode-children
+          A11yTree make-a11ytree a11ytree-p
+          a11ytree-root a11ytree-node-count a11ytree-focus-order a11ytree-by-id
+          FocusState make-focusstate focusstate-p
+          focusstate-active-id focusstate-focus-idx focusstate-ring-visible
+          FocusAction FocusMoved FocusActivated FocusNone
+          a11y-build-tree a11y-focus-init a11y-focus-step a11y-focus-ring-cmds
+          a11y-contrast-ratio-x100 a11y-wcag-aa? a11y-wcag-aaa?
+          a11y-tree-to-text a11y-tree-to-json)
+
+  (import browser.limits :as lim)
+  (import browser.aml_ast :as ast)
+  (import browser.layout :as lay)
+  (import browser.paint :as pt)
+
+  ;; Canonical ARIA role codes.
+  (def ROLE-DOCUMENT () -> i64 0)
+  (def ROLE-HEADING () -> i64 1)
+  (def ROLE-PARAGRAPH () -> i64 2)
+  (def ROLE-BUTTON () -> i64 3)
+  (def ROLE-LINK () -> i64 4)
+  (def ROLE-TEXTBOX () -> i64 5)
+  (def ROLE-CHECKBOX () -> i64 6)
+  (def ROLE-IMG () -> i64 7)
+  (def ROLE-LIST () -> i64 8)
+  (def ROLE-LISTITEM () -> i64 9)
+  (def ROLE-TABLE () -> i64 10)
+  (def ROLE-REGION () -> i64 11)
+  (def ROLE-NAVIGATION () -> i64 12)
+  (def ROLE-DIALOG () -> i64 13)
+  (def ROLE-GENERIC () -> i64 14)
+
+  (def a11y-role-name ((role i64)) -> str
+    (cond
+      ((fx= role (ROLE-DOCUMENT)) "document")
+      ((fx= role (ROLE-HEADING)) "heading")
+      ((fx= role (ROLE-PARAGRAPH)) "paragraph")
+      ((fx= role (ROLE-BUTTON)) "button")
+      ((fx= role (ROLE-LINK)) "link")
+      ((fx= role (ROLE-TEXTBOX)) "textbox")
+      ((fx= role (ROLE-CHECKBOX)) "checkbox")
+      ((fx= role (ROLE-IMG)) "img")
+      ((fx= role (ROLE-LIST)) "list")
+      ((fx= role (ROLE-LISTITEM)) "listitem")
+      ((fx= role (ROLE-TABLE)) "table")
+      ((fx= role (ROLE-REGION)) "region")
+      ((fx= role (ROLE-NAVIGATION)) "navigation")
+      ((fx= role (ROLE-DIALOG)) "dialog")
+      (t "generic")))
+
+  (struct A11yNode
+    (id i64)
+    (role i64)
+    (role-name str)
+    (name str)
+    (focusable bool)
+    (action-id i64)
+    (heading-level i64)
+    (checked bool)
+    (disabled bool)
+    (rect lay/RectQ4)
+    (children (list A11yNode)))
+
+  (struct A11yTree
+    (root A11yNode)
+    (node-count i64)
+    (focus-order (vec i64))
+    (by-id (map i64 A11yNode)))
+
+  (struct FocusState
+    (active-id i64)
+    (focus-idx i64)
+    (ring-visible bool))
+
+  (data FocusAction
+    (FocusMoved (state FocusState))
+    (FocusActivated (node-id i64) (action-id i64) (role i64))
+    (FocusNone (state FocusState)))
+
+  ;; Map AML node kind to canonical ARIA role.
+  (def- kind-to-role ((k i64)) -> i64
+    (cond
+      ((fx= k (ast/NK-PAGE)) (ROLE-DOCUMENT))
+      ((fx= k (ast/NK-NAV)) (ROLE-NAVIGATION))
+      ((and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6))) (ROLE-HEADING))
+      ((or (fx= k (ast/NK-P)) (fx= k (ast/NK-SPAN)) (fx= k (ast/NK-STRONG)) (fx= k (ast/NK-EM))
+           (fx= k (ast/NK-CODE)) (fx= k (ast/NK-PRE)) (fx= k (ast/NK-BLOCKQUOTE))
+           (fx= k (ast/NK-TEXT)) (fx= k (ast/NK-BIND-TEXT))) (ROLE-PARAGRAPH))
+      ((fx= k (ast/NK-BTN)) (ROLE-BUTTON))
+      ((fx= k (ast/NK-LINK)) (ROLE-LINK))
+      ((or (fx= k (ast/NK-INPUT)) (fx= k (ast/NK-SELECT))) (ROLE-TEXTBOX))
+      ((fx= k (ast/NK-TOGGLE)) (ROLE-CHECKBOX))
+      ((or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG))) (ROLE-IMG))
+      ((or (fx= k (ast/NK-UL)) (fx= k (ast/NK-OL)) (fx= k (ast/NK-LAZY-LIST))) (ROLE-LIST))
+      ((fx= k (ast/NK-LI)) (ROLE-LISTITEM))
+      ((fx= k (ast/NK-TABLE)) (ROLE-TABLE))
+      ((or (fx= k (ast/NK-SECTION)) (fx= k (ast/NK-ARTICLE)) (fx= k (ast/NK-HEADER)) (fx= k (ast/NK-FOOTER))
+           (fx= k (ast/NK-ASIDE)) (fx= k (ast/NK-GRID)) (fx= k (ast/NK-BOX)) (fx= k (ast/NK-VSTACK))
+           (fx= k (ast/NK-HSTACK)) (fx= k (ast/NK-ZSTACK)) (fx= k (ast/NK-SCROLL))) (ROLE-REGION))
+      (t (ROLE-GENERIC))))
+
+  (def- kind-heading-level ((k i64)) -> i64
+    (if (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6)))
+      (fx+ (fx- k (ast/NK-H1)) 1)
+      0))
+
+  (def- kind-focusable? ((k i64)) -> bool
+    (or (fx= k (ast/NK-BTN)) (fx= k (ast/NK-LINK)) (fx= k (ast/NK-INPUT))
+        (fx= k (ast/NK-TOGGLE)) (fx= k (ast/NK-SELECT))))
+
+  ;; Look up string property (e.g. PK-A11Y-LABEL=9, PK-ALT=0) for accessible name computation.
+  (def- find-prop-str ((ps (list ast/AmlProp)) (key-id i64)) -> str
+    (if (null ps)
+      ""
+      (let ((p (car ps)))
+        (if (and (fx= (ast/amlprop-key-id p) key-id) (fx= (ast/amlprop-val-kind p) (ast/VK-STR-ID)))
+          (ast/amlprop-val-s p)
+          (find-prop-str (cdr ps) key-id)))))
+
+  ;; Gather direct inline text from `nd.text` or child NK-TEXT / NK-SPAN nodes (bounded depth <= 4).
+  (def- gather-text-kids ((cs (list ast/AmlNode)) (d i64) (sb !strbuf)) -> str
+    (if (or (null cs) (fx<= d 0))
+      (strbuf-to-str sb)
+      (let* ((c (car cs)) (k (ast/amlnode-kind c)) (t0 (ast/amlnode-text c)))
+        (cond
+          ((fx> (len t0) 0)
+           (let (((s1 !strbuf) (if (fx> (strbuf-len sb) 0) (strbuf-push-byte! sb 32) sb)))
+             (gather-text-kids (cdr cs) d (strbuf-push-str! s1 t0))))
+          ((or (fx= k (ast/NK-SPAN)) (fx= k (ast/NK-STRONG)) (fx= k (ast/NK-EM)) (fx= k (ast/NK-CODE)))
+           (let* ((sub-t (gather-text-kids (ast/amlnode-children c) (fx- d 1) (strbuf-new 32)))
+                  ((s1 !strbuf) (if (and (fx> (len sub-t) 0) (fx> (strbuf-len sb) 0)) (strbuf-push-byte! sb 32) sb)))
+             (gather-text-kids (cdr cs) d (strbuf-push-str! s1 sub-t))))
+          (t (gather-text-kids (cdr cs) d sb))))))
+
+  (def- compute-acc-name ((nd ast/AmlNode) (fallback-title str)) -> str
+    (let* ((k (ast/amlnode-kind nd))
+           (txt (ast/amlnode-text nd))
+           (ps (ast/amlnode-props nd))
+           (aria (find-prop-str ps (ast/PK-A11Y-LABEL))))
+      (cond
+        ((fx> (len aria) 0) aria)
+        ((fx= k (ast/NK-PAGE)) (if (fx> (len fallback-title) 0) fallback-title "Document"))
+        ((fx> (len txt) 0) txt)
+        ((or (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-H6)))
+             (fx= k (ast/NK-P)) (fx= k (ast/NK-BTN)) (fx= k (ast/NK-LINK)) (fx= k (ast/NK-LI)))
+         (let ((gt (gather-text-kids (ast/amlnode-children nd) 3 (strbuf-new 64))))
+           (cond
+             ((fx> (len gt) 0) gt)
+             ((fx= k (ast/NK-LINK)) "Link")
+             (t ""))))
+        ((or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG)))
+         (let ((alt (find-prop-str ps (ast/PK-ALT))))
+           (if (fx> (len alt) 0) alt "Image")))
+        ((fx= k (ast/NK-INPUT)) "Text input")
+        ((fx= k (ast/NK-SELECT)) "Select")
+        (t ""))))
+
+  ;; Internal builder accumulator threaded across bounded DFS walk.
+  (struct BuildSt
+    (next-id i64)
+    (focus-rev (list i64))
+    (by-id (map i64 A11yNode)))
+
+  (struct BuildNodeRes
+    (node A11yNode)
+    (st BuildSt))
+
+  (struct BuildKidsRes
+    (kids (list A11yNode))
+    (st BuildSt))
+
+  ;; True for the zero-area childless stub layout emits for a media-cond node whose query does not match
+  ;; (`display: none`): such a node and its whole subtree are excluded from the Accessibility Tree.
+  (def- media-hidden-box? ((nd ast/AmlNode) (lb lay/LayoutBox)) -> bool
+    (let ((rc (lay/layoutbox-rect lb)))
+      (and (not (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-MEDIA-COND)) 0))
+           (null (lay/layoutbox-children lb))
+           (fx<= (lay/rectq4-w rc) 0) (fx<= (lay/rectq4-h rc) 0))))
+
+  ;; Build one A11yNode from an AmlNode and the LayoutBox layout produced for it. Rects come from that box, and
+  ;; children pair with layout children only when layout descended into them (layout skips presentational
+  ;; children of leaf kinds), so a rect can never drift onto another node. Only controls with a laid-out,
+  ;; nonzero-area box are focusable: a hidden or zero-size control could take focus with no visible ring.
+  (def- build-node ((nd ast/AmlNode) (lb lay/LayoutBox) (title str)
+                    (depth i64) (max-d i64) (max-n i64) (st BuildSt)) -> BuildNodeRes
+    (let* ((id (buildst-next-id st))
+           (k (ast/amlnode-kind nd))
+           (role (kind-to-role k))
+           (rname (a11y-role-name role))
+           (nm (compute-acc-name nd title))
+           (dis? (not (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-DISABLED)) 0)))
+           (chk? (not (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-CHECKED)) 0)))
+           (rc (lay/layoutbox-rect lb))
+           (foc? (and (kind-focusable? k) (not dis?) (fx> (lay/rectq4-w rc) 0) (fx> (lay/rectq4-h rc) 0)))
+           (aid (if (and (ast/node-kind-is-interactive? k) (not dis?))
+                  (ast/amlnode-action-id nd)
+                  (ast/SENTINEL-ACTION-NONE)))
+           (hlvl (kind-heading-level k))
+           (st1 (make-buildst (fx+ id 1)
+                  (if foc? (cons id (buildst-focus-rev st)) (buildst-focus-rev st))
+                  (buildst-by-id st)))
+           (kids (ast/amlnode-children nd))
+           (lkids (lay/layoutbox-children lb))
+           (kr (if (or (fx>= depth max-d) (fx>= (buildst-next-id st1) max-n) (not (fx= (len kids) (len lkids))))
+                 (make-buildkidsres nil st1)
+                 (build-kids kids lkids title (fx+ depth 1) max-d max-n st1 nil)))
+           (an (make-a11ynode id role rname nm foc? aid hlvl chk? dis? rc (buildkidsres-kids kr)))
+           (st2 (buildkidsres-st kr))
+           (st3 (make-buildst (buildst-next-id st2) (buildst-focus-rev st2) (put (buildst-by-id st2) id an))))
+      (make-buildnoderes an st3)))
+
+  ;; Build the children of one node from the pairwise AmlNode / LayoutBox child lists, dropping media-hidden subtrees.
+  (def- build-kids ((nds (list ast/AmlNode)) (lbs (list lay/LayoutBox)) (title str)
+                    (depth i64) (max-d i64) (max-n i64) (st BuildSt) (acc (list A11yNode))) -> BuildKidsRes
+    (cond
+      ((or (null nds) (null lbs) (fx>= (buildst-next-id st) max-n))
+       (make-buildkidsres (reverse acc) st))
+      ((media-hidden-box? (car nds) (car lbs))
+       (build-kids (cdr nds) (cdr lbs) title depth max-d max-n st acc))
+      (t
+       (let ((nr (build-node (car nds) (car lbs) title depth max-d max-n st)))
+         (build-kids (cdr nds) (cdr lbs) title depth max-d max-n (buildnoderes-st nr)
+           (cons (buildnoderes-node nr) acc))))))
+
+  ;; Build the bounded Accessibility Tree of an audited AmlDoc by walking it together with its LayoutBox tree.
+  (def a11y-build-tree ((doc ast/AmlDoc) (lbox lay/LayoutBox) (limits lim/BrowserLimits)) -> A11yTree
+    (let* ((l (lim/browser-clamp-limits limits))
+           (title (ast/amlmeta-title (ast/amldoc-meta doc)))
+           (res (build-node (ast/amldoc-root doc) lbox title 0
+                  (lim/browserlimits-max-depth l) (lim/browserlimits-max-nodes l)
+                  (make-buildst 0 nil (map))))
+           (st (buildnoderes-st res))
+           (ford (apply vec (reverse (buildst-focus-rev st)))))
+      (make-a11ytree (buildnoderes-node res) (buildst-next-id st) ford (buildst-by-id st))))
+
+  ;; Initialize keyboard FocusState (unfocused before first Tab press).
+  (def a11y-focus-init ((tree A11yTree)) -> FocusState
+    (let ((_ (a11ytree-node-count tree)))
+      (make-focusstate -1 -1 nil)))
+
+  ;; Deterministic O(1) keyboard focus state machine (always terminates; wraps within focus-order!).
+  (def a11y-focus-step ((tree A11yTree) (st FocusState) (key str)) -> FocusAction
+    (let* ((fo (a11ytree-focus-order tree))
+           (n (len fo))
+           (cur (focusstate-focus-idx st)))
+      (cond
+        ((equal key "Escape")
+         (FocusMoved (make-focusstate -1 -1 nil)))
+        ((fx<= n 0)
+         (FocusNone (make-focusstate -1 -1 nil)))
+        ((or (equal key "Tab") (equal key "ArrowDown"))
+         (let* ((ni (if (or (fx< cur 0) (fx>= (fx+ cur 1) n)) 0 (fx+ cur 1)))
+                (nid (at fo ni)))
+           (FocusMoved (make-focusstate nid ni t))))
+        ((or (equal key "Shift+Tab") (equal key "ArrowUp"))
+         (let* ((ni (if (or (fx<= cur 0) (fx>= cur n)) (fx- n 1) (fx- cur 1)))
+                (nid (at fo ni)))
+           (FocusMoved (make-focusstate nid ni t))))
+        ((equal key "Home")
+         (FocusMoved (make-focusstate (at fo 0) 0 t)))
+        ((equal key "End")
+         (FocusMoved (make-focusstate (at fo (fx- n 1)) (fx- n 1) t)))
+        ((or (equal key "Enter") (equal key "Space"))
+         (let ((aid (focusstate-active-id st)))
+           (if (and (fx>= cur 0) (fx< cur n) (fx= (at fo cur) aid) (has (a11ytree-by-id tree) aid))
+             (let ((nd (get (a11ytree-by-id tree) aid)))
+               (if (and (a11ynode-focusable nd) (not (a11ynode-disabled nd)))
+                 (FocusActivated aid (a11ynode-action-id nd) (a11ynode-role nd))
+                 (FocusNone st)))
+             (FocusNone st))))
+        (t (FocusNone st)))))
+
+  ;; Emit high-contrast 2px focus-ring overlay DisplayCmds around the focused A11yNode.
+  (def a11y-focus-ring-cmds ((tree A11yTree) (st FocusState) (focus-rgba i64)) -> (list pt/DisplayCmd)
+    (let ((aid (focusstate-active-id st)))
+      (if (or (not (focusstate-ring-visible st)) (fx< aid 0) (not (has (a11ytree-by-id tree) aid)))
+        nil
+        (let* ((nd (get (a11ytree-by-id tree) aid))
+               (rc (a11ynode-rect nd))
+               (x0-raw (fx- (lay/rectq4-x rc) 32))
+               (y0-raw (fx- (lay/rectq4-y rc) 32))
+               (rx (if (fx< x0-raw 0) 0 x0-raw))
+               (ry (if (fx< y0-raw 0) 0 y0-raw))
+               (x1 (fx+ (fx+ (lay/rectq4-x rc) (lay/rectq4-w rc)) 32))
+               (y1 (fx+ (fx+ (lay/rectq4-y rc) (lay/rectq4-h rc)) 32)))
+          (if (or (fx<= (lay/rectq4-w rc) 0) (fx<= (lay/rectq4-h rc) 0) (fx<= x1 rx) (fx<= y1 ry))
+            nil
+            (list (pt/DStrokeRect (lay/make-rectq4 rx ry (fx- x1 rx) (fx- y1 ry)) 32 focus-rgba)))))))
+
+  ;; Exact WCAG 2.1 sRGB gamma-2.4 linearization scaled to [0..10000] via 17-knot piecewise linear LUT
+  ;; (exact endpoints 0->0, 255->10000; <0.02 contrast-ratio error across all 256 channels!).
+  (def- srgb-knot ((idx i64)) -> i64
+    (cond
+      ((fx= idx 0) 0)     ((fx= idx 1) 52)    ((fx= idx 2) 144)   ((fx= idx 3) 296)
+      ((fx= idx 4) 513)   ((fx= idx 5) 802)   ((fx= idx 6) 1169)  ((fx= idx 7) 1620)
+      ((fx= idx 8) 2159)  ((fx= idx 9) 2789)  ((fx= idx 10) 3515) ((fx= idx 11) 4342)
+      ((fx= idx 12) 5271) ((fx= idx 13) 6308) ((fx= idx 14) 7454) ((fx= idx 15) 8714)
+      (t 10000)))
+
+  (def- srgb-chan-lin ((c i64)) -> i64
+    (cond
+      ((fx<= c 0) 0)
+      ((fx>= c 255) 10000)
+      ((fx<= c 10) (fx/ (fx* c 304) 100))
+      ((fx>= c 240) (fx+ 8714 (fx/ (fx* (fx- c 240) 1286) 15)))
+      (t
+       (let* ((seg (fxshr c 4))
+              (rem (fxand c 15))
+              (lo (srgb-knot seg))
+              (hi (srgb-knot (fx+ seg 1))))
+         (fx+ lo (fxshr (fx* rem (fx- hi lo)) 4))))))
+
+  ;; Relative luminance L in [0..10000] per WCAG 2.1 weights (0.2126 R + 0.7152 G + 0.0722 B).
+  (def- rel-lum-10k ((rgba i64)) -> i64
+    (let ((r (srgb-chan-lin (fxand (fxshr rgba 24) 255)))
+          (g (srgb-chan-lin (fxand (fxshr rgba 16) 255)))
+          (b (srgb-chan-lin (fxand (fxshr rgba 8) 255))))
+      (fx/ (fx+ (fx+ (fx* 2126 r) (fx* 7152 g)) (fx* 722 b)) 10000)))
+
+  ;; Alpha-composite foreground channel `fc` with alpha `fa` (0..255) over opaque background channel `bc`.
+  (def- blend-chan ((fc i64) (bc i64) (fa i64)) -> i64
+    (fx/ (fx+ (fx* fc fa) (fx* bc (fx- 255 fa))) 255))
+
+  ;; WCAG 2.1 contrast ratio scaled by 100 (100 = 1.00:1 .. 2100 = 21.00:1).
+  ;; Composites translucent foreground over opaque background; returns 100 (fail) if background is non-opaque!
+  (def a11y-contrast-ratio-x100 ((fg-rgba i64) (bg-rgba i64)) -> i64
+    (let ((ba (fxand bg-rgba 255)))
+      (if (not (fx= ba 255))
+        100
+        (let* ((fa (fxand fg-rgba 255))
+               (eff-fg (if (fx= fa 255)
+                         fg-rgba
+                         (let ((rr (blend-chan (fxand (fxshr fg-rgba 24) 255) (fxand (fxshr bg-rgba 24) 255) fa))
+                               (gg (blend-chan (fxand (fxshr fg-rgba 16) 255) (fxand (fxshr bg-rgba 16) 255) fa))
+                               (bb (blend-chan (fxand (fxshr fg-rgba 8) 255) (fxand (fxshr bg-rgba 8) 255) fa)))
+                           (fxor (fxshl rr 24) (fxor (fxshl gg 16) (fxor (fxshl bb 8) 255))))))
+               (l1 (rel-lum-10k eff-fg))
+               (l2 (rel-lum-10k bg-rgba))
+               (hi (if (fx> l1 l2) l1 l2))
+               (lo (if (fx< l1 l2) l1 l2)))
+          (fx/ (fx* (fx+ hi 500) 100) (fx+ lo 500))))))
+
+  (def a11y-wcag-aa? ((fg-rgba i64) (bg-rgba i64)) -> bool
+    (fx>= (a11y-contrast-ratio-x100 fg-rgba bg-rgba) 450))
+
+  (def a11y-wcag-aaa? ((fg-rgba i64) (bg-rgba i64)) -> bool
+    (fx>= (a11y-contrast-ratio-x100 fg-rgba bg-rgba) 700))
+
+  ;; Pretty-print indented Accessibility Tree for CLI `--a11y-dump`.
+  (def- indent-str ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (indent-str (fx- n 1) (strbuf-push-str! sb "  "))))
+
+  (def- dump-node-txt! ((sb !strbuf) (nd A11yNode) (depth i64)) -> !strbuf
+    (let* ((ind (indent-str depth (strbuf-new (fxshl depth 1))))
+           (nm-esc (json-esc-loop (a11ynode-name nd) 0 (len (a11ynode-name nd)) (strbuf-new (fx+ (len (a11ynode-name nd)) 8))))
+           (line (cat ind "[" (a11ynode-role-name nd) " #" (str (a11ynode-id nd))
+                      (if (fx> (a11ynode-heading-level nd) 0) (cat " level=" (str (a11ynode-heading-level nd))) "")
+                      (if (a11ynode-focusable nd) " focusable" "")
+                      (if (a11ynode-disabled nd) " disabled" "")
+                      (if (fx> (len nm-esc) 0) (cat " \"" nm-esc "\"") "")
+                      "]\n"))
+           ((s1 !strbuf) (strbuf-push-str! sb line)))
+      (dump-kids-txt! s1 (a11ynode-children nd) (fx+ depth 1))))
+
+  (def- dump-kids-txt! ((sb !strbuf) (cs (list A11yNode)) (depth i64)) -> !strbuf
+    (if (null cs) sb (dump-kids-txt! (dump-node-txt! sb (car cs) depth) (cdr cs) depth)))
+
+  (def a11y-tree-to-text ((tree A11yTree)) -> str
+    (strbuf-to-str (dump-node-txt! (strbuf-new 256) (a11ytree-root tree) 0)))
+
+  ;; Escape JSON string safely (handles quotes, backslashes, and control bytes < 0x20).
+  (def- json-esc-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let ((c (byte s i)))
+        (cond
+          ((fx= c 34) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\"")))
+          ((fx= c 92) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\\\")))
+          ((fx= c 10) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\n")))
+          ((fx= c 13) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\r")))
+          ((fx= c 9) (json-esc-loop s (fx+ i 1) n (strbuf-push-str! sb "\\t")))
+          ((fx< c 32) (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb 32)))
+          (t (json-esc-loop s (fx+ i 1) n (strbuf-push-byte! sb c)))))))
+
+  (def- json-str ((s str)) -> str (cat "\"" (json-esc-loop s 0 (len s) (strbuf-new (fx+ (len s) 8))) "\""))
+
+  (def- dump-focus-ids! ((sb !strbuf) (fo (vec i64)) (i i64) (n i64)) -> !strbuf
+    (if (fx>= i n)
+      sb
+      (let (((s1 !strbuf) (if (fx> i 0) (strbuf-push-byte! sb 44) sb)))
+        (dump-focus-ids! (strbuf-push-str! s1 (str (at fo i))) fo (fx+ i 1) n))))
+
+  (def- dump-node-json! ((sb !strbuf) (nd A11yNode) (budget i64)) -> !strbuf
+    (let* (((s1 !strbuf) (strbuf-push-str! sb (cat "{\"id\":" (str (a11ynode-id nd))
+                                                   ",\"role\":" (json-str (a11ynode-role-name nd))
+                                                   ",\"name\":" (json-str (a11ynode-name nd))
+                                                   ",\"focusable\":" (if (a11ynode-focusable nd) "true" "false")
+                                                   ",\"level\":" (str (a11ynode-heading-level nd))
+                                                   ",\"children\":[")))
+           ((s2 !strbuf) (if (fx<= budget 0) s1 (dump-kids-json! s1 (a11ynode-children nd) t (fx- budget 1)))))
+      (strbuf-push-str! s2 "]}")))
+
+  (def- dump-kids-json! ((sb !strbuf) (cs (list A11yNode)) (first? bool) (budget i64)) -> !strbuf
+    (if (null cs)
+      sb
+      (let (((s1 !strbuf) (if first? sb (strbuf-push-byte! sb 44))))
+        (dump-kids-json! (dump-node-json! s1 (car cs) budget) (cdr cs) nil budget))))
+
+  (def a11y-tree-to-json ((tree A11yTree)) -> str
+    (let* (((sb0 !strbuf) (strbuf-new 512))
+           ((sb1 !strbuf) (strbuf-push-str! sb0 (cat "{\"node_count\":" (str (a11ytree-node-count tree))
+                                                     ",\"focus_count\":" (str (len (a11ytree-focus-order tree)))
+                                                     ",\"focus_order\":[")))
+           ((sb2 !strbuf) (dump-focus-ids! sb1 (a11ytree-focus-order tree) 0 (len (a11ytree-focus-order tree))))
+           ((sb3 !strbuf) (strbuf-push-str! sb2 "],\"root\":"))
+           ((sb4 !strbuf) (dump-node-json! sb3 (a11ytree-root tree) 32))
+           ((sb5 !strbuf) (strbuf-push-byte! sb4 125)))
+      (strbuf-to-str sb5))))

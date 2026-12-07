@@ -5,10 +5,10 @@
 ;;; Set ALIEN_ML_THREADS, pin the daemon and client to disjoint CPUs, and run
 ;;; consecutive baseline/candidate/candidate/baseline blocks. The executable
 ;;; warms up each sample and reports per-RPC time and actual pool size.
-(import exp.str :as s)
-(import exp.ml.runtime :as rt)
-(import exp.ml.hybrid_tbe :as ht)
-(import exp.ml.hybrid_tbe_rt :as hrt)
+(import str :as s)
+(import ml.runtime :as rt)
+(import ml.hybrid_tbe :as ht)
+(import ml.hybrid_tbe_rt :as hrt)
 
 ;; Pins the dimensions and device handles for one timed workload.
 (struct Work (table i64) (ids i64) (offs i64) (grad i64) (rows i64))

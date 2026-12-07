@@ -9,9 +9,9 @@
 ;;;   7. Optional FULL_A64_COMPILER=1 full self-hosted AArch64 compiler & W^X JIT checks
 ;;; Usage: tests/run_air_m5b_selftest.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.testkit :as tk)
+(import str :as s)
+(import sh :as sh)
+(import testkit :as tk)
 
 ;; ---------------------------------------------------------------------------
 ;; Result-Chaining Macro & Generic Check Helpers

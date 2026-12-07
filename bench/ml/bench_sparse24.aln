@@ -12,14 +12,14 @@
 ;;;   build/alien -O2 --lib-dir lib --file bench/ml/bench_sparse24.aln --out-elf /tmp/bench_sp24
 ;;;   /tmp/bench_sp24 --call main -- [--ckpt /path/to/llama3_1_8b] [--rt build/alien-ml-rt]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.cuda_cublaslt :as lt)
-(import exp.ml.cuda_xform_ops :as xf)
-(import exp.ml.safetensors :as st)
-(import exp.ml.sparse24 :as sp)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.cuda_cublaslt :as lt)
+(import ml.cuda_xform_ops :as xf)
+(import ml.safetensors :as st)
+(import ml.sparse24 :as sp)
 
 ;; Unwraps an (ok . value) result or raises a labelled error.
 (def must ((name str) (res (pair sym any))) -> any

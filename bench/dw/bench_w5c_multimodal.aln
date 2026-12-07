@@ -4,11 +4,11 @@
 ;;;   3. W5C_TSDB_ASOF_JOIN_1M: 1M sorted events backward ASOF-joined with 1M quotes (tol=5000, bit-exact)
 
 (import result)
-(import exp.search :as srch)
-(import exp.tsdb :as tsdb)
-(import exp.tsdb_index :as tix)
-(import exp.dw.schema :as s)
-(import exp.dw.multimodal :as mm)
+(import search :as srch)
+(import tsdb :as tsdb)
+(import tsdb_index :as tix)
+(import dw.schema :as s)
+(import dw.multimodal :as mm)
 
 ;; Insert f64 ascending.
 (def- ins-f64 ((x f64) (xs (list f64))) -> (list f64)

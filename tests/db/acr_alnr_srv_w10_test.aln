@@ -2,11 +2,11 @@
 ;;; Use --run main with alien, or invoke the standalone --bin output with --call main.
 (import acr_net :as net)
 (import acr_tls :as tls)
-(import exp.db.acr_mtls :as mtls)
-(import exp.db.acr_alnr_srv :as rpc)
-(import exp.db.storage :as disk)
-(import exp.db.store :as st)
-(import exp.db.types :as dbt)
+(import db.acr_mtls :as mtls)
+(import db.acr_alnr_srv :as rpc)
+(import db.storage :as disk)
+(import db.store :as st)
+(import db.types :as dbt)
 (import result :as res)
 
 ;; Abort on failed assertions, preserving the failing invariant in the output.

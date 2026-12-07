@@ -55,7 +55,7 @@ func sosfilt(sos, x []float64) []float64 {
 	return y
 }
 
-// dot4 sums h[k] * x[j-k] for k in [k0, k1) with four accumulators (exp.dsp's summation order).
+// dot4 sums h[k] * x[j-k] for k in [k0, k1) with four accumulators (dsp's summation order).
 func dot4(h, x []float64, j, k0, k1 int) float64 {
 	cnt := k1 - k0
 	if cnt <= 0 {

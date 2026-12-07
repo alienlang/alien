@@ -2,7 +2,7 @@
 ;;; RFC 8259 JSON (trailing garbage after a string, mismatched brackets, stray tokens, trailing commas, bad escapes and
 ;;; number forms) yet parsed as valid commits. Pure: runs with --strict-types --caps none; main returns its marker.
 (import result :as res)
-(import exp.dw.iceberg_ext :as ie)
+(import dw.iceberg_ext :as ie)
 
 ;; ---------------------------------------------------------------------------
 ;; Strict REST CAS commit request JSON

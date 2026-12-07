@@ -6,15 +6,15 @@
 ;;;   3. actor_batch:  sg-submit-batch! (1 actor wave message) vs actor_single (c individual sg-submit! messages)
 ;;; Optional --waves N (default 200). Set ALIEN_ML_RT to a freshly built alien-ml-rt daemon.
 
-(import exp.ml.ckpt :as ck)
-(import exp.ml.pt_import :as pt)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.runtime :as rt)
-(import exp.ml.serve_gpu :as sg)
-(import exp.ml.tensor :as ten)
-(import exp.sh :as sh)
-(import exp.sjson :as json)
-(import exp.str :as sx)
+(import ml.ckpt :as ck)
+(import ml.pt_import :as pt)
+(import ml.recsys_serve :as rs)
+(import ml.runtime :as rt)
+(import ml.serve_gpu :as sg)
+(import ml.tensor :as ten)
+(import sh :as sh)
+(import sjson :as json)
+(import str :as sx)
 
 ;; Unwrap an (ok . value) result or raise its diagnostic.
 (def- value ((r (pair sym any))) -> any

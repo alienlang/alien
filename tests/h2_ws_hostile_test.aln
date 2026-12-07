@@ -1,0 +1,668 @@
+;;; tests/h2_ws_hostile_test.aln -- Hostile-input and mutation-fuzz suite for hpack, http2 and websocket
+;;;
+;;; Crafted attacks, each required to fail closed (never raise) within a wall-clock bound measured after the
+;;; connection is built (with headroom for qemu-aarch64 and loaded hosts): HPACK bombs (a 1 KiB block of table
+;;; references that would expand to about 1 GB, and the same with default limits), invalid Huffman padding/EOS,
+;;; oversized integers, CONTINUATION floods (100,000 empty frames), SETTINGS/PING floods, WINDOW_UPDATE 31-bit
+;;; overflows, rapid reset (10,000 HEADERS + RST_STREAM pairs), 0xFFFFFF HTTP/2 lengths, 0xFFFFFFFF gRPC lengths,
+;;; non-minimal and 2^64-1 WebSocket lengths, and malformed UTF-8 split across WebSocket fragments. Then a deterministic mutation fuzzer (bit flips, byte sets,
+;;; truncations, insertions, deletions, length-field patches, splices) runs mutated HPACK blocks, HTTP/2 frame
+;;; streams (frame parser and the full connection state machine, both roles), WebSocket streams (frame decoder and
+;;; message layer, both roles) and gRPC bodies, each inside xa-try: zero raises allowed, per-input time bounded, and
+;;; peak RSS reported from /proc/self/status and bounded.
+;;;
+;;; Finally the live oracles: Go's x/net/http2/hpack (vendored in GOROOT, built in a scratch GOPATH) and hpack
+;;; cross-decode 400 header blocks each way and must encode 300 of the lists to identical bytes, and Node checks
+;;; accept keys and unmasks/builds frames in all three length forms; each prints [SKIP] when its tool is absent.
+;;;
+;;; Usage: build/alien -O2 --strict-types --caps io,try,fs-ro,fs,exec --lib-dir lib --file tests/h2_ws_hostile_test.aln --run main
+;;;        (built binary: --call main -- [mutants [seed]]; default 100,000 mutants)
+
+(import result :as res)
+(import hpack :as hp)
+(import http2 :as h2)
+(import http2_frame :as fr)
+(import websocket :as ws)
+
+;; ---------------------------------------------------------------------------
+;; Helpers
+;; ---------------------------------------------------------------------------
+
+;; Repeats s k times.
+(def- rep ((s str) (k i64)) -> str
+  (cond
+    ((fx<= k 0) "")
+    ((fx= k 1) s)
+    ((fx= (fxand k 1) 0) (rep (cat s s) (fxshr k 1)))
+    (t (cat s (rep (cat s s) (fxshr k 1))))))
+
+;; Big-endian 32-bit word.
+(def- be32 ((v i64)) -> str
+  (cat (bytes-byte (fxand (fxshr v 24) 255)) (bytes-byte (fxand (fxshr v 16) 255)) (bytes-byte (fxand (fxshr v 8) 255))
+       (bytes-byte (fxand v 255))))
+
+;; One step of a 31-bit xorshift generator.
+(def- rng ((x i64)) -> i64
+  (let* ((a (fxand (fxxor x (fxshl x 13)) 2147483647))
+         (b (fxxor a (fxshr a 17))))
+    (fxand (fxxor b (fxshl b 5)) 2147483647)))
+
+;; x mod n for n > 0 (0 otherwise).
+(def- pick ((x i64) (n i64)) -> i64
+  (if (fx<= n 0) 0 (fxmod x n)))
+
+;; Deterministic pseudo-random bytes.
+(def- prng-bytes ((x i64) (n i64) (sb !strbuf)) -> str
+  (if (fx<= n 0)
+    (strbuf-to-str sb)
+    (let ((y (rng x)))
+      (prng-bytes y (fx- n 1) (strbuf-push-byte! sb (fxand (fxshr y 5) 255))))))
+
+;; Runs thunk under xa-try and the wall clock; returns a failure label or "" when it returned t within max-ns.
+(def- must ((label str) (th (fn () bool)) (max-ns i64)) -> str (!io !try)
+  (let* ((t0 (sys-time-ns))
+         (r (xa-try th))
+         (dt (fx- (sys-time-ns) t0)))
+    (cond
+      ((not (eq (at r 0) 'ok)) (cat label ": RAISED " (format-sexp (at r 1))))
+      ((not (at r 1)) (cat label ": wrong outcome"))
+      ((fx> dt max-ns) (cat label ": too slow (" (str (fx/ dt 1000)) " us)"))
+      (t ""))))
+
+;; Best of k attempts of must (a loaded host can stall one run); the first success wins.
+(def- must-best ((label str) (th (fn () bool)) (max-ns i64) (k i64)) -> str (!io !try)
+  (let ((r (must label th max-ns)))
+    (if (or (equal r "") (fx<= k 1)) r (must-best label th max-ns (fx- k 1)))))
+
+;; Adds a non-empty failure label to fails.
+(def- note ((r str) (fails (list str))) -> (list str)
+  (if (equal r "") fails (cons r fails)))
+
+;; ---------------------------------------------------------------------------
+;; Crafted attacks
+;; ---------------------------------------------------------------------------
+
+;; Decode error kind of block (0 when it decodes).
+(def- hp-kind ((d hp/HpackDecoder) (block str)) -> i64
+  (match (hp/hpack-decode d block) ((res/Ok _) 0) ((res/Err e) (hp/hpackerror-kind e))))
+
+;; A decoder whose 1 MiB table already holds one 1,000,000-octet entry (inserted under permissive limits), then
+;; switched to production limits (64 KiB header list).
+(def- primed-decoder () -> hp/HpackDecoder
+  (let* ((lim (hp/hpack-limits 1048576 16777216 256 16777216))
+         (d0 (hp/hpack-decoder-set-max-table-size (hp/hpack-decoder-new-limits lim) 1048576))
+         (big (rep "0" 1000000))
+         (h (hp/hpack-huffman-encode big))
+         (block (cat (hp/hpack-int-encode 32 5 1048576) (hp/hpack-int-encode 64 6 0) (hp/hpack-int-encode 0 7 1) "x"
+                     (hp/hpack-int-encode 128 7 (len h)) h)))
+    (match (hp/hpack-decode d0 block)
+      ((res/Ok r) (hp/hpack-decoder-with-limits (car r) (hp/hpack-limits 1048576 65536 256 65536)))
+      ((res/Err _) d0))))
+
+;; HPACK bombs and malformed-integer attacks.
+(def- t-hpack-attacks ((fails (list str))) -> (list str) (!io !try)
+  (let* ((pd (primed-decoder))
+         (bomb (rep (hp/hpack-int-encode 128 7 62) 1024))
+         (d (hp/hpack-decoder-new))
+         (setup (cat (hp/hpack-int-encode 64 6 0) (hp/hpack-int-encode 0 7 1) "y" (hp/hpack-int-encode 0 7 4000) (rep "v" 4000)))
+         (d4k (match (hp/hpack-decode d setup) ((res/Ok r) (car r)) (_ d))))
+    (->> fails
+      (note (if (fx= (hp/hpack-decoder-table-size pd) 1000033) "" "bomb setup: 1 MB entry not in the table"))
+      (note (if (fx= (len bomb) 1024) "" "bomb is not 1 KiB"))
+      (note (must-best "1 KiB HPACK bomb (1 GB nominal) fails closed < 5 ms" (lambda () -> bool (fx= (hp-kind pd bomb) 2)) 5000000 5))
+      (note (must-best "1 KiB HPACK bomb with default limits < 5 ms" (lambda () -> bool (fx= (hp-kind d4k bomb) 2)) 5000000 5))
+      (note (must-best "single-block literal + 1,000 references < 5 ms"
+                       (lambda () -> bool (fx= (hp-kind d (cat setup (rep (hp/hpack-int-encode 128 7 62) 1000))) 2)) 5000000 5))
+      (note (must-best "field-count bomb (1 KiB of static refs) < 5 ms" (lambda () -> bool (fx= (hp-kind d (rep (hp/hpack-int-encode 128 7 2) 1024)) 2)) 5000000 5))
+      (note (must "Huffman EOS" (lambda () -> bool (fx= (hp-kind d (cat (hp/hpack-int-encode 64 6 0) (hp/hpack-int-encode 128 7 4) (rep (bytes-byte 255) 4) (hp/hpack-int-encode 0 7 0))) 1)) 50000000))
+      (note (must "Huffman padding of 8+ bits" (lambda () -> bool (fx= (hp-kind d (cat (hp/hpack-int-encode 64 6 0) (hp/hpack-int-encode 128 7 2) (bytes-byte 31) (bytes-byte 255) (hp/hpack-int-encode 0 7 0))) 1)) 50000000))
+      (note (must "integer with 64 continuation octets" (lambda () -> bool (fx= (hp-kind d (cat (bytes-byte 255) (rep (bytes-byte 128) 64) (bytes-byte 1))) 1)) 50000000))
+      (note (must "string length 2^31-1 in a short block" (lambda () -> bool (fx= (hp-kind d (cat (hp/hpack-int-encode 64 6 0) (hp/hpack-int-encode 0 7 2147483647) "abc")) 1)) 50000000))
+      (note (must "size update to 2^31-1" (lambda () -> bool (fx= (hp-kind d (hp/hpack-int-encode 32 5 2147483647)) 1)) 50000000)))))
+
+;; A ready HTTP/2 server.
+(def- srv0 () -> h2/H2Conn
+  (bind ((s h2/H2Conn) (_hello str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default))
+    (bind ((s2 h2/H2Conn) (_ev (list h2/H2Event)) (_out str))
+          (h2/h2-conn-feed s (cat (h2/h2-preface) (fr/h2-encode-settings nil) (fr/h2-encode-settings-ack)))
+      s2)))
+
+;; GOAWAY code the ready server s sends after b (-1 for none); s is built outside the timed thunks.
+(def- goaway-after ((s h2/H2Conn) (b str)) -> i64
+  (bind ((_c h2/H2Conn) (ev (list h2/H2Event)) (_o str)) (h2/h2-conn-feed s b)
+    (conn-err ev)))
+
+;; Code of the first EvConnError, or -1.
+(def- conn-err ((evs (list h2/H2Event))) -> i64
+  (if (null evs) -1 (match (car evs) ((h2/EvConnError c _) c) (_ (conn-err (cdr evs))))))
+
+;; A minimal request block (indexed :method GET, :scheme https, :path /, literal :authority).
+(def- req-block () -> str
+  (cat (bytes-byte 130) (bytes-byte 135) (bytes-byte 132) (bytes-byte 1) (bytes-byte 1) "a"))
+
+;; HTTP/2 floods, overflows and huge lengths. Servers are built before the clock starts (building one includes the
+;; Huffman table), and the bounds leave headroom for qemu-aarch64 and loaded hosts: a codec that buffered the
+;; advertised payload or expanded a flood would take seconds, not milliseconds.
+(def- t-h2-attacks ((fails (list str))) -> (list str) (!io !try)
+  (let* ((h1 (fr/h2-encode-headers 1 (req-block) t nil -1 16 nil))
+         (flood (cat h1 (rep (fr/h2-encode-continuation 1 "" nil) 100000)))
+         (open1 (fr/h2-encode-headers 1 (req-block) nil t -1 16 nil))
+         (s (srv0)))
+    (->> fails
+      (note (must-best "100,000-frame CONTINUATION flood fails closed" (lambda () -> bool (fx= (goaway-after s flood) 11)) 50000000 3))
+      (note (must-best "0xFFFFFF frame length rejected from the header" (lambda () -> bool (fx= (goaway-after s (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 0) (bytes-byte 0) (be32 1))) 6)) 20000000 3))
+      (note (must-best "frame header alone with length 16385" (lambda () -> bool (fx= (goaway-after s (fr/h2-frame-header 16385 0 0 1)) 6)) 20000000 3))
+      (note (must-best "connection WINDOW_UPDATE 31-bit overflow" (lambda () -> bool (fx= (goaway-after s (fr/h2-encode-window-update 0 2147483647)) 3)) 20000000 3))
+      (note (must-best "stream WINDOW_UPDATE 31-bit overflow (stream reset, connection alive)"
+                       (lambda () -> bool (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (o str)) (h2/h2-conn-feed s (cat open1 (fr/h2-encode-window-update 1 2147483647)))
+                                            (and (not (h2/h2-conn-closed c)) (fx> (string-find o (fr/h2-encode-rst-stream 1 3) 0) -1))))
+                       20000000 3))
+      (note (must-best "SETTINGS_INITIAL_WINDOW_SIZE overflow" (lambda () -> bool (fx= (goaway-after s (cat open1 (fr/h2-encode-window-update 1 2147418112) (fr/h2-encode-settings (list (cons 4 65536))))) 3)) 20000000 3))
+      (note (must-best "10,000 PINGs answered without growth" (lambda () -> bool (bind ((c h2/H2Conn) (_e (list h2/H2Event)) (o str)) (h2/h2-conn-feed s (rep (fr/h2-encode-ping "12345678" nil) 10000))
+                                                                                (and (fx= (len o) 170000) (fx= (h2/h2-conn-buffered c) 0)))) 500000000 3))
+      (note (must-best "10,000 streams opened and reset: rapid reset fails closed with ENHANCE_YOUR_CALM"
+                       (lambda () -> bool (bind ((c h2/H2Conn) (ev (list h2/H2Event)) (o str)) (h2/h2-conn-feed s (open-reset 1 10000 nil))
+                                            (and (h2/h2-conn-closed c) (fx= (conn-err ev) 11) (fx< (len o) 4096))))
+                       2000000000 3))
+      (note (must-best "gRPC 0xFFFFFFFF length rejected from the prefix"
+                       (lambda () -> bool (match (h2/grpc-frame-decode (cat (bytes-byte 0) (be32 4294967295)) 0 4194304 "identity") ((fr/GrpcErr _) t) (_ nil))) 20000000 3)))))
+
+;; HEADERS + RST_STREAM pairs for streams from sid, k of them (the rapid-reset pattern).
+(def- open-reset ((sid i64) (k i64) (acc (list str))) -> str
+  (if (fx<= k 0)
+    (bytes-concat (reverse acc))
+    (open-reset (fx+ sid 2) (fx- k 1) (cons (cat (fr/h2-encode-headers sid (req-block) nil t -1 16 nil) (fr/h2-encode-rst-stream sid 8)) acc))))
+
+;; Code of the first WsError of a fresh default server fed wire.
+(def- ws-err ((wire str)) -> i64
+  (ws-err-on (ws/ws-conn-new t (ws/ws-limits-default) "") wire))
+
+;; Code of the first WsError of server s fed wire (s built outside the timed thunks).
+(def- ws-err-on ((s ws/WsConn) (wire str)) -> i64
+  (bind ((_c ws/WsConn) (ev (list ws/WsEvent)) (_o str)) (ws/ws-conn-feed s wire)
+    (ws-err-code ev)))
+
+;; Code of the first WsError, or 0.
+(def- ws-err-code ((evs (list ws/WsEvent))) -> i64
+  (if (null evs) 0 (match (car evs) ((ws/WsError c _) c) (_ (ws-err-code (cdr evs))))))
+
+;; Masked client frame.
+(def- cf ((fin bool) (op i64) (payload str)) -> str
+  (ws/ws-frame-encode fin 0 op payload "mask"))
+
+;; True when every split point of the invalid text into two fragments fails with 1007 (fail fast or at the end).
+(def- split-all ((bad str) (i i64)) -> bool
+  (cond
+    ((fx> i (len bad)) t)
+    ((fx= (ws-err (cat (cf nil 1 (sub bad 0 i)) (cf t 0 (sub bad i (len bad))))) 1007) (split-all bad (fx+ i 1)))
+    (t nil)))
+
+;; WebSocket length, mask and UTF-8 attacks (the server is built before the clock starts; bounds as for HTTP/2).
+(def- t-ws-attacks ((fails (list str))) -> (list str) (!io !try)
+  (let ((s (ws/ws-conn-new t (ws/ws-limits-default) "")))
+    (->> fails
+      (note (must-best "64-bit length 2^64-1 (MSB set)" (lambda () -> bool (fx= (ws-err-on s (cat (bytes-byte 130) (bytes-byte 255) (rep (bytes-byte 255) 8) "mask")) 1002)) 20000000 3))
+      (note (must-best "64-bit length 0xFFFFFFFF above the frame cap" (lambda () -> bool (fx= (ws-err-on s (cat (bytes-byte 130) (bytes-byte 255) (be32 0) (be32 4294967295) "mask")) 1009)) 20000000 3))
+      (note (must-best "non-minimal 16-bit length" (lambda () -> bool (fx= (ws-err-on s (cat (bytes-byte 130) (bytes-byte 254) (bytes-byte 0) (bytes-byte 1) "maskx")) 1002)) 20000000 3))
+      (note (must-best "non-minimal 64-bit length" (lambda () -> bool (fx= (ws-err-on s (cat (bytes-byte 130) (bytes-byte 255) (be32 0) (be32 65535) "mask")) 1002)) 20000000 3))
+      (note (must-best "unmasked client frame" (lambda () -> bool (fx= (ws-err-on s (cat (bytes-byte 129) (bytes-byte 1) "x")) 1002)) 20000000 3))
+      (note (must-best "malformed UTF-8 at every fragment split"
+                       (lambda () -> bool (and (split-all (cat "ok" (bytes-byte 206) "x") 0) (split-all (cat "a" (bytes-byte 237) (bytes-byte 160) (bytes-byte 128)) 0)
+                                               (split-all (cat (bytes-byte 240) (bytes-byte 159) (bytes-byte 152)) 0) (split-all (bytes-byte 192) 0)))
+                       400000000 3))
+      (note (must-best "1,000,000 empty continuation frames fail at the fragment cap"
+                       (lambda () -> bool (fx= (ws-err-on s (cat (cf nil 2 "") (rep (cf nil 0 "") 1000000))) 1009)) 2000000000 2)))))
+
+;; ---------------------------------------------------------------------------
+;; Trickled input and reply floods
+;; ---------------------------------------------------------------------------
+
+;; Feeds s from p in k-octet chunks; returns the connection and the event count.
+(def- h2-trickle ((c h2/H2Conn) (s str) (p i64) (k i64) (nev i64)) -> (values h2/H2Conn i64)
+  (if (fx>= p (len s))
+    (values c nev)
+    (bind ((c2 h2/H2Conn) (ev (list h2/H2Event)) (_o str)) (h2/h2-conn-feed c (sub s p (if (fx< (len s) (fx+ p k)) (len s) (fx+ p k))))
+      (h2-trickle c2 s (fx+ p k) k (fx+ nev (len ev))))))
+
+;; Feeds s from p in k-octet chunks; returns the connection and every event (newest chunk first).
+(def- ws-trickle ((c ws/WsConn) (s str) (p i64) (k i64) (evs (list ws/WsEvent))) -> (values ws/WsConn (list ws/WsEvent))
+  (if (fx>= p (len s))
+    (values c evs)
+    (bind ((c2 ws/WsConn) (ev (list ws/WsEvent)) (_o str)) (ws/ws-conn-feed c (sub s p (if (fx< (len s) (fx+ p k)) (len s) (fx+ p k))))
+      (ws-trickle c2 s (fx+ p k) k (append ev evs)))))
+
+;; A ready HTTP/2 server with the given SETTINGS_MAX_FRAME_SIZE and limits.
+(def- srv-with ((mfs i64) (lim h2/H2Limits)) -> h2/H2Conn
+  (bind ((s h2/H2Conn) (_hello str)) (h2/h2-conn-new t (h2/h2settings-with-max-frame-size (h2/h2-settings-default) mfs) lim)
+    (bind ((s2 h2/H2Conn) (_ev (list h2/H2Event)) (_out str))
+          (h2/h2-conn-feed s (cat (h2/h2-preface) (fr/h2-encode-settings nil) (fr/h2-encode-settings-ack)))
+      s2)))
+
+;; A 16 MiB frame trickled in 1 KiB chunks is joined once (linear copying), and reply floods fail closed at the
+;; configured reply cap with only the GOAWAY or CLOSE left to send.
+(def- t-feed-attacks ((fails (list str))) -> (list str) (!io !try)
+  (let* ((big (rep "x" 16777215))
+         (h2big (cat (fr/h2-frame-header 16777215 250 0 0) big))
+         (wsbig (cf t 2 (cat big "y")))
+         (h2lim (h2/h2limits-with-max-reply-bytes (h2/h2-limits-default) 4096))
+         (wslim (ws/ws-limits-with-max-reply-bytes (ws/ws-limits-client) 1024)))
+    (->> fails
+      (note (must-best "16 MiB HTTP/2 frame trickled in 1 KiB chunks (linear, not quadratic, copying)"
+                       (lambda () -> bool (bind ((c h2/H2Conn) (nev i64)) (h2-trickle (srv-with 16777215 (h2/h2-limits-default)) h2big 0 1024 0)
+                                            (and (fx= nev 0) (not (h2/h2-conn-closed c)) (fx= (h2/h2-conn-buffered c) 0))))
+                       1000000000 3))
+      (note (must "partial trickle is held, not parsed"
+                  (lambda () -> bool (bind ((c h2/H2Conn) (nev i64)) (h2-trickle (srv-with 16777215 (h2/h2-limits-default)) (sub h2big 0 1000009) 0 4096 0)
+                                       (and (fx= nev 0) (fx= (h2/h2-conn-buffered c) 1000009))))
+                  2000000000))
+      (note (must-best "16 MiB WebSocket frame trickled in 1 KiB chunks (linear, not quadratic, copying)"
+                       (lambda () -> bool (bind ((c ws/WsConn) (evs (list ws/WsEvent))) (ws-trickle (ws/ws-conn-new t (ws/ws-limits-default) "") wsbig 0 1024 nil)
+                                            (and (fx= (len evs) 1) (fx= (ws/ws-conn-buffered c) 0)
+                                                 (match (car evs) ((ws/WsBinary d) (fx= (len d) 16777216)) (_ nil)))))
+                       1000000000 3))
+      (note (must "HTTP/2 PING flood past max-reply-bytes: ENHANCE_YOUR_CALM, replies dropped"
+                  (lambda () -> bool (bind ((c h2/H2Conn) (ev (list h2/H2Event)) (o str)) (h2/h2-conn-feed (srv-with 16384 h2lim) (rep (fr/h2-encode-ping "12345678" nil) 300))
+                                       (and (h2/h2-conn-closed c) (fx= (conn-err ev) 11) (fx< (len o) 200))))
+                  100000000))
+      (note (must "WebSocket client PING flood past max-reply-bytes: CLOSE 1008, replies dropped"
+                  (lambda () -> bool (bind ((c ws/WsConn) (ev (list ws/WsEvent)) (o str))
+                                           (ws/ws-conn-feed (ws/ws-conn-new nil wslim "seed-0123456789ab") (rep (cat (bytes-byte 137) (bytes-byte 0)) 200))
+                                       (and (ws/ws-conn-closed c) (fx= (ws-err-code ev) 1008) (fx= (len o) 8))))
+                  100000000)))))
+
+;; ---------------------------------------------------------------------------
+;; Live cross-language oracles: Go's x/net/http2/hpack (vendored in GOROOT) and Node crypto/Buffer, [SKIP] if absent
+;; ---------------------------------------------------------------------------
+
+;; Lines of s from i (a trailing newline adds no empty line).
+(def- lines-of ((s str) (i i64) (acc (list str))) -> (list str)
+  (let ((j (string-find s "\n" i)))
+    (if (fx< j 0)
+      (reverse (if (fx< i (len s)) (cons (sub s i (len s)) acc) acc))
+      (lines-of s (fx+ j 1) (cons (sub s i j) acc)))))
+
+;; Lowercase hex of a byte string.
+(def- to-hex ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= i (len s))
+    (strbuf-to-str sb)
+    (to-hex s (fx+ i 1) (strbuf-push-byte! (strbuf-push-byte! sb (byte "0123456789abcdef" (fxshr (byte s i) 4))) (byte "0123456789abcdef" (fxand (byte s i) 15))))))
+
+;; Value of one lowercase hex digit.
+(def- hexd ((c i64)) -> i64
+  (if (fx>= c 97) (fx- c 87) (fx- c 48)))
+
+;; Bytes of an even-length lowercase hex string.
+(def- from-hex ((s str) (i i64) (sb !strbuf)) -> str
+  (if (fx>= (fx+ i 1) (len s))
+    (strbuf-to-str sb)
+    (from-hex s (fx+ i 2) (strbuf-push-byte! sb (fxor (fxshl (hexd (byte s i)) 4) (hexd (byte s (fx+ i 1))))))))
+
+;; Header list i of the oracle corpus: realistic request headers, a never-indexed credential, a value long enough for
+;; a multi-octet length prefix, an empty value and octets that Huffman coding cannot shorten. Lists 300 and up add
+;; name-only hits on duplicated static names (:path, :status), where encoders may pick any of the static indexes (Go
+;; picks the last, RFC 7541 Appendix C and hpack the first), so only those lists are exempt from byte equality.
+(def- oracle-fields ((i i64)) -> (list hp/HpackField)
+  (list (hp/hpack-field ":method" (if (fx= (fxmod i 4) 0) "POST" "GET")) (hp/hpack-field ":scheme" "https")
+        (hp/hpack-field (if (fx< i 300) "x-path" ":path") (cat "/v1/items/" (str (fxmod (fx* i 37) 211)) "?q=" (str (fxmod i 9))))
+        (hp/hpack-field (if (fx< i 300) "x-status" ":status") (str (fx+ 100 (fxmod i 400))))
+        (hp/hpack-field ":authority" "api.example.com") (hp/hpack-field "accept-encoding" "gzip, deflate, br")
+        (hp/hpack-field-never "authorization" (cat "Bearer " (str (fx* i 2654435761))))
+        (hp/hpack-field (cat "x-trace-" (str (fxmod i 5))) (rep (bytes-byte (fx+ 97 (fxmod i 26))) (fx+ 100 (fxmod i 80))))
+        (hp/hpack-field "x-empty" "") (hp/hpack-field "x-bin" (cat (bytes-byte (fx+ 128 (fxmod i 100))) (bytes-byte 255) (bytes-byte 1)))))
+
+;; "name:value" hex pairs of fields, space separated (the Go oracle's output format).
+(def- fields-hex ((fs (list hp/HpackField))) -> str
+  (if (null fs)
+    ""
+    (cat (to-hex (hp/hpackfield-name (car fs)) 0 (strbuf-new 64)) ":" (to-hex (hp/hpackfield-value (car fs)) 0 (strbuf-new 64))
+         (if (null (cdr fs)) "" " ") (fields-hex (cdr fs)))))
+
+;; Go input lines for list i: one H line per field, then B.
+(def- go-encode-lines ((fs (list hp/HpackField)) (acc str)) -> str
+  (if (null fs)
+    (cat acc "B\n")
+    (go-encode-lines (cdr fs) (cat acc "H " (to-hex (hp/hpackfield-name (car fs)) 0 (strbuf-new 64)) " " (to-hex (hp/hpackfield-value (car fs)) 0 (strbuf-new 64))
+                                   (if (fx= (hp/hpackfield-rep (car fs)) 3) " 1\n" " 0\n")))))
+
+;; Alien-encoded blocks of lists i..n-1 (newest first).
+(def- alien-blocks ((i i64) (n i64) (e hp/HpackEncoder) (acc (list str))) -> (list str)
+  (if (fx>= i n) acc (bind ((e2 hp/HpackEncoder) (b str)) (hp/hpack-encode e (oracle-fields i)) (alien-blocks (fx+ i 1) n e2 (cons b acc)))))
+
+;; The Go oracle program: D lines decode a block with one persistent decoder, H/B lines encode a list with one
+;; persistent encoder (Huffman only when shorter, static-first indexing: the policy hpack follows).
+(def- go-src () -> str
+  (string-join (list "package main" "import (\"bufio\"; \"bytes\"; \"encoding/hex\"; \"fmt\"; \"hpack\"; \"os\"; \"strings\")" "func main() {"
+                     "in := bufio.NewScanner(os.Stdin); in.Buffer(make([]byte, 1<<20), 1<<26); w := bufio.NewWriter(os.Stdout); defer w.Flush()"
+                     "dec := hpack.NewDecoder(4096, nil); var buf bytes.Buffer; enc := hpack.NewEncoder(&buf); var list []hpack.HeaderField"
+                     "for in.Scan() { line := in.Text(); switch {"
+                     "case strings.HasPrefix(line, \"D \"): b, _ := hex.DecodeString(line[2:]); fs, err := dec.DecodeFull(b); if err != nil { fmt.Fprintln(w, \"X\"); continue }"
+                     "  var p []string; for _, f := range fs { p = append(p, hex.EncodeToString([]byte(f.Name))+\":\"+hex.EncodeToString([]byte(f.Value))) }; fmt.Fprintln(w, \"F \"+strings.Join(p, \" \"))"
+                     "case strings.HasPrefix(line, \"H \"): q := strings.Split(line[2:], \" \"); n, _ := hex.DecodeString(q[0]); v, _ := hex.DecodeString(q[1])"
+                     "  list = append(list, hpack.HeaderField{Name: string(n), Value: string(v), Sensitive: q[2] == \"1\"})"
+                     "case line == \"B\": buf.Reset(); for _, f := range list { enc.WriteField(f) }; list = list[:0]; fmt.Fprintln(w, \"B \"+hex.EncodeToString(buf.Bytes()))"
+                     "} } }") "\n"))
+
+;; Output lines with a given two-octet tag, in order.
+(def- tagged ((lines (list str)) (tag str) (acc (list str))) -> (list str)
+  (cond
+    ((null lines) (reverse acc))
+    ((and (fx>= (len (car lines)) 2) (equal (sub (car lines) 0 2) tag)) (tagged (cdr lines) tag (cons (sub (car lines) 2 (len (car lines))) acc)))
+    (t (tagged (cdr lines) tag acc))))
+
+;; Count of positions where Go's decoding of Alien block i differs from list i.
+(def- go-dec-mismatch ((got (list str)) (i i64) (acc i64)) -> i64
+  (if (null got) acc (go-dec-mismatch (cdr got) (fx+ i 1) (if (equal (car got) (fields-hex (oracle-fields i))) acc (fx+ acc 1)))))
+
+;; Count of Go-encoded blocks that differ from Alien's, and of Go blocks Alien does not decode back to the list.
+(def- go-enc-mismatch ((gos (list str)) (als (list str)) (d hp/HpackDecoder) (i i64) (acc i64)) -> i64
+  (if (or (null gos) (null als))
+    acc
+    (let ((gb (from-hex (car gos) 0 (strbuf-new 256))))
+      (match (hp/hpack-decode d gb)
+        ((res/Ok r) (go-enc-mismatch (cdr gos) (cdr als) (car r) (fx+ i 1)
+                                     (fx+ acc (fx+ (if (or (fx>= i 300) (equal gb (car als))) 0 1)
+                                                   (if (equal (fields-hex (cdr r)) (fields-hex (oracle-fields i))) 0 1)))))
+        ((res/Err _) (fx+ acc 1000))))))
+
+;; Builds and runs the Go oracle in a scratch GOPATH; returns a failure label, "" on success, or "skip: reason".
+(def- go-oracle () -> str (!io !fs !exec)
+  (let ((r (sys-exec (list "go" "env" "GOROOT" "GOCACHE") "")))
+    (if (not (fx= (at r 0) 0))
+      "skip: go not found"
+      (let* ((lines (lines-of (at r 1) 0 nil))
+             (root (car lines))
+             (vendor (cat root "/src/vendor/golang.org/x/net/http2/hpack"))
+             (tmp (car (lines-of (at (sys-exec (list "mktemp" "-d") "") 1) 0 nil))))
+        (if (not (fx= (at (sys-exec (list "test" "-f" (cat vendor "/hpack.go")) "") 0) 0))
+          "skip: GOROOT has no vendored x/net/http2/hpack"
+          (progn
+            (sys-exec (list "mkdir" "-p" (cat tmp "/src/oracle")) "")
+            (sys-exec (list "cp" "-r" vendor (cat tmp "/src/hpack")) "")
+            (write-file (cat tmp "/src/oracle/main.go") (go-src))
+            (let ((b (sys-exec (list "env" "GO111MODULE=off" "GOFLAGS=" "GOTOOLCHAIN=local" "GOPROXY=off" (cat "GOPATH=" tmp) (cat "GOCACHE=" (cadr lines))
+                                     (cat root "/bin/go") "build" "-o" (cat tmp "/oracle") "oracle") "")))
+              (if (not (fx= (at b 0) 0))
+                (progn (sys-exec (list "rm" "-rf" tmp) "") (cat "skip: go build failed: " (sub (at b 2) 0 (if (fx< (len (at b 2)) 200) (len (at b 2)) 200))))
+                (go-oracle-run tmp)))))))))
+
+;; Feeds 400 Alien blocks and the same 400 lists to the built oracle: Go must decode every Alien block to its list,
+;; Alien must decode every Go block to its list, and lists 0..299 must encode to identical bytes in both.
+(def- go-oracle-run ((tmp str)) -> str (!io !fs !exec)
+  (let* ((als (reverse (alien-blocks 0 400 (hp/hpack-encoder-new) nil)))
+         (input (cat (string-join (oracle-dlines als nil) "") (oracle-hlines 0 400 "")))
+         (r (sys-exec (list (cat tmp "/oracle")) input))
+         (out (lines-of (at r 1) 0 nil))
+         (fl (tagged out "F " nil))
+         (bl (tagged out "B " nil)))
+    (sys-exec (list "rm" "-rf" tmp) "")
+    (cond
+      ((not (fx= (at r 0) 0)) (cat "Go oracle exited " (str (at r 0))))
+      ((not (and (fx= (len fl) 400) (fx= (len bl) 400))) "Go oracle rejected Alien blocks")
+      ((fx> (go-dec-mismatch fl 0 0) 0) "Go decodes Alien blocks to different fields")
+      ((fx> (go-enc-mismatch bl als (hp/hpack-decoder-new) 0 0) 0) "Go and Alien encoders disagree")
+      (t ""))))
+
+;; D lines for blocks.
+(def- oracle-dlines ((bs (list str)) (acc (list str))) -> (list str)
+  (if (null bs) (reverse acc) (oracle-dlines (cdr bs) (cons (cat "D " (to-hex (car bs) 0 (strbuf-new 256)) "\n") acc))))
+
+;; H/B lines for lists i..n-1.
+(def- oracle-hlines ((i i64) (n i64) (acc str)) -> str
+  (if (fx>= i n) acc (oracle-hlines (fx+ i 1) n (go-encode-lines (oracle-fields i) acc))))
+
+;; The Node oracle script: K lines (accept keys via crypto SHA-1 and Base64), U lines (parse and unmask a frame),
+;; M lines (build a masked frame).
+(def- node-src () -> str
+  (string-join
+   (list "const c=require('crypto'),o=[];for(const l of require('fs').readFileSync(0,'latin1').split('\\n')){"
+         "if(l.startsWith('K '))o.push(c.createHash('sha1').update(l.slice(2)+'258EAFA5-E914-47DA-95CA-C5AB0DC85B11').digest('base64'));"
+         "else if(l.startsWith('U ')){const b=Buffer.from(l.slice(2),'hex');let n=b[1]&127,p=2;if(n===126){n=b.readUInt16BE(2);p=4}else if(n===127){n=Number(b.readBigUInt64BE(2));p=10}"
+         "let k=null;if(b[1]&128){k=b.subarray(p,p+4);p+=4}const q=Buffer.from(b.subarray(p,p+n));if(k)for(let i=0;i<q.length;i++)q[i]^=k[i&3];o.push((b[0]>>7)+' '+(b[0]&15)+' '+q.toString('hex'))}"
+         "else if(l.startsWith('M ')){const[a,h,t]=l.slice(2).split(' '),p=Buffer.from(a,'hex'),k=Buffer.from(h,'hex'),n=p.length,op=+t;let x;"
+         "if(n<126)x=Buffer.from([128|op,128|n]);else if(n<65536)x=Buffer.from([128|op,254,n>>8,n&255]);else{x=Buffer.alloc(10);x[0]=128|op;x[1]=255;x.writeBigUInt64BE(BigInt(n),2)}"
+         "const q=Buffer.from(p);for(let i=0;i<n;i++)q[i]^=k[i&3];o.push(Buffer.concat([x,k,q]).toString('hex'))}}"
+         "process.stdout.write(o.join('\\n')+'\\n')")
+   ""))
+
+;; Oracle payload k: lengths covering all three length forms.
+(def- ws-oracle-payload ((k i64)) -> str
+  (prng-bytes (fx+ 7 k) (at (vec 0 1 125 126 127 1000 65535 65536 70000) k) (strbuf-new 70008)))
+
+;; Runs Node over 5 handshake keys and 9 frames in both directions; returns a failure label, "" or "skip: reason".
+(def- node-oracle () -> str (!io !exec)
+  (let* ((keys (list "dGhlIHNhbXBsZSBub25jZQ==" "x3JJHMbDL1EzLkh9GBhXDw==" "AQIDBAUGBwgJCgsMDQ4PEA==" "zzzzzzzzzzzzzzzzzzzzzw==" "MDEyMzQ1Njc4OWFiY2RlZg=="))
+         (frames (ws-oracle-frames 0 nil))
+         (input (cat (string-join (prefix-all "K " keys nil) "\n") "\n" (string-join (prefix-all "U " frames nil) "\n") "\n"
+                     (string-join (ws-oracle-mlines 0 nil) "\n") "\n"))
+         (r (sys-exec (list "node" "-e" (node-src)) input)))
+    (if (fx= (at r 0) 127)
+      "skip: node not found"
+      (let* ((out (lines-of (at r 1) 0 nil)))
+        (cond
+          ((not (fx= (at r 0) 0)) (cat "Node oracle exited " (str (at r 0))))
+          ((fx< (len out) 23) "Node oracle output truncated")
+          ((not (equal (take-n out 5 nil) (map-accept keys nil))) "Node and Alien accept keys differ")
+          ((not (equal (take-n (drop-n out 5) 9 nil) (ws-oracle-expect 0 nil))) "Node unmasks Alien frames differently")
+          ((not (equal (take-n (drop-n out 14) 9 nil) (map-hex frames nil))) "Node-built frames differ from Alien's")
+          (t ""))))))
+
+;; Alien-encoded masked BINARY frames of every oracle payload, each with its own key.
+(def- ws-oracle-frames ((k i64) (acc (list str))) -> (list str)
+  (if (fx>= k 9) (reverse acc) (ws-oracle-frames (fx+ k 1) (cons (ws/ws-frame-encode t 0 2 (ws-oracle-payload k) (sub "k3Y!q7#Zk3Y!q7#Z" k (fx+ k 4))) acc))))
+
+;; Hex of frames.
+(def- map-hex ((xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (map-hex (cdr xs) (cons (to-hex (car xs) 0 (strbuf-new 256)) acc))))
+
+;; Node's expected U output for frame k: FIN, opcode and payload hex.
+(def- ws-oracle-expect ((k i64) (acc (list str))) -> (list str)
+  (if (fx>= k 9) (reverse acc) (ws-oracle-expect (fx+ k 1) (cons (cat "1 2 " (to-hex (ws-oracle-payload k) 0 (strbuf-new 256))) acc))))
+
+;; M lines: payload hex, key hex, opcode 2.
+(def- ws-oracle-mlines ((k i64) (acc (list str))) -> (list str)
+  (if (fx>= k 9)
+    (reverse acc)
+    (ws-oracle-mlines (fx+ k 1) (cons (cat "M " (to-hex (ws-oracle-payload k) 0 (strbuf-new 256)) " " (to-hex (sub "k3Y!q7#Zk3Y!q7#Z" k (fx+ k 4)) 0 (strbuf-new 8)) " 2") acc))))
+
+;; Alien accept keys.
+(def- map-accept ((ks (list str)) (acc (list str))) -> (list str)
+  (if (null ks) (reverse acc) (map-accept (cdr ks) (cons (ws/ws-accept-key (car ks)) acc))))
+
+;; Each string with a prefix (frames as hex).
+(def- prefix-all ((p str) (xs (list str)) (acc (list str))) -> (list str)
+  (if (null xs) (reverse acc) (prefix-all p (cdr xs) (cons (cat p (if (equal p "U ") (to-hex (car xs) 0 (strbuf-new 256)) (car xs))) acc))))
+
+;; First n elements.
+(def- take-n ((xs (list str)) (n i64) (acc (list str))) -> (list str)
+  (if (or (null xs) (fx<= n 0)) (reverse acc) (take-n (cdr xs) (fx- n 1) (cons (car xs) acc))))
+
+;; All but the first n elements.
+(def- drop-n ((xs (list str)) (n i64)) -> (list str)
+  (if (or (null xs) (fx<= n 0)) xs (drop-n (cdr xs) (fx- n 1))))
+
+;; Runs both oracles: failures go to fails, skips are printed, and the summary is "go=ok|skip node=ok|skip".
+(def- t-oracles ((fails (list str))) -> (values (list str) str) (!io !fs !exec)
+  (let ((g (go-oracle))
+        (n (node-oracle)))
+    (if (fx>= (string-find g "skip: " 0) 0) (print (cat "[SKIP] HPACK Go oracle: " (sub g 6 (len g)))) nil)
+    (if (fx>= (string-find n "skip: " 0) 0) (print (cat "[SKIP] WebSocket Node oracle: " (sub n 6 (len n)))) nil)
+    (values (note (if (fx>= (string-find n "skip: " 0) 0) "" n) (note (if (fx>= (string-find g "skip: " 0) 0) "" g) fails))
+            (cat "go=" (cond ((equal g "") "ok") ((fx>= (string-find g "skip: " 0) 0) "skip") (t "FAIL"))
+                 " node=" (cond ((equal n "") "ok") ((fx>= (string-find n "skip: " 0) 0) "skip") (t "FAIL"))))))
+
+;; ---------------------------------------------------------------------------
+;; Mutation fuzzer
+;; ---------------------------------------------------------------------------
+
+;; Replaces s[off..off+len(r)) with r when it fits.
+(def- patch ((s str) (off i64) (r str)) -> str
+  (let ((n (len s)))
+    (if (or (fx< off 0) (fx> (fx+ off (len r)) n)) s (cat (sub s 0 off) r (sub s (fx+ off (len r)) n)))))
+
+;; Sets byte idx of s.
+(def- set-byte ((s str) (idx i64) (b i64)) -> str
+  (if (or (fx< idx 0) (fx>= idx (len s))) s (cat (sub s 0 idx) (bytes-byte b) (sub s (fx+ idx 1) (len s)))))
+
+;; One structural or bit-level mutation of s driven by x.
+(def- mutate-once ((s str) (x i64)) -> str
+  (let* ((n (len s))
+         (y (rng x))
+         (z (rng y))
+         (pos (pick y (if (fx> n 0) n 1))))
+    (case (if (fx< n 4) 4 (pick x 12))
+      ((0) (set-byte s pos (fxxor (byte s pos) (fxshl 1 (pick z 8)))))
+      ((1) (set-byte s pos (pick z 256)))
+      ((2) (sub s 0 (pick y (fx+ n 1))))
+      ((3) (cat (sub s 0 pos) (sub s (if (fx< (fx+ pos 1) n) (fx+ pos 1) n) n)))
+      ((4) (cat (sub s 0 pos) (bytes-byte (pick z 256)) (sub s pos n)))
+      ((5) (patch s pos (be32 4294967295)))
+      ((6) (patch s pos (be32 0)))
+      ((7) (patch s pos (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255))))
+      ((8) (patch s pos (cat (bytes-byte 128) (bytes-byte 128) (bytes-byte 128) (bytes-byte 128))))
+      ((9) (set-byte s pos (pick z 16)))
+      ((10) (let* ((a (pick z n)) (k (pick (rng z) 32)) (b (if (fx> (fx+ a k) n) n (fx+ a k)))) (cat (sub s 0 pos) (sub s a b) (sub s pos n))))
+      (else (cat s (sub s pos n))))))
+
+;; One or two mutations.
+(def- mutant ((s str) (x i64)) -> str
+  (let ((m (mutate-once s (rng x))))
+    (if (fx= (fxand x 1) 0) m (mutate-once m (rng (rng x))))))
+
+;; A valid HPACK block with literals, Huffman strings, indexed fields and a size update.
+(def- seed-hpack () -> str
+  (bind ((_e hp/HpackEncoder) (b str))
+        (hp/hpack-encode (hp/hpack-encoder-set-max-table-size (hp/hpack-encoder-new) 2048)
+                         (list (hp/hpack-field ":method" "POST") (hp/hpack-field ":path" "/api/v1/items?id=42")
+                               (hp/hpack-field "content-type" "application/json") (hp/hpack-field-never "authorization" "Bearer abc.def")
+                               (hp/hpack-field "x-trace" "00-4bf92f3577b34da6a3ce929d0e0e4736-00f067aa0ba902b7-01")
+                               (hp/hpack-field "content-type" "application/json")))
+    b))
+
+;; A valid client byte stream: preface, SETTINGS, HEADERS + CONTINUATION, DATA (padded), WINDOW_UPDATE, PING,
+;; PRIORITY, RST_STREAM, a second request and GOAWAY.
+(def- seed-h2 () -> str
+  (let ((b (req-block)))
+    (cat (h2/h2-preface) (fr/h2-encode-settings (list (cons 4 1048576) (cons 1 2048))) (fr/h2-encode-settings-ack)
+         (fr/h2-encode-headers 1 (sub b 0 2) nil nil -1 16 nil) (fr/h2-encode-continuation 1 (sub b 2 (len b)) t)
+         (fr/h2-encode-data-padded 1 "hello" nil 3) (fr/h2-encode-data 1 "world" t) (fr/h2-encode-window-update 0 1000)
+         (fr/h2-encode-ping "pingpong" nil) (fr/h2-encode-priority 3 1 20 nil) (fr/h2-encode-headers 3 b nil t 1 30 t)
+         (fr/h2-encode-rst-stream 3 8) (fr/h2-encode-headers 5 b t t -1 16 nil) (fr/h2-encode-goaway 5 0 "done"))))
+
+;; A valid server byte stream (for a client connection): SETTINGS, ACK, response HEADERS, DATA, trailers, PUSH_PROMISE.
+(def- seed-h2-server () -> str
+  (cat (fr/h2-encode-settings (list (cons 3 100))) (fr/h2-encode-settings-ack)
+       (fr/h2-encode-headers 1 (cat (bytes-byte 136) (bytes-byte 92) (bytes-byte 1) "5") nil t -1 16 nil)
+       (fr/h2-encode-data 1 "abcde" nil) (fr/h2-encode-headers 1 (cat (bytes-byte 0) (bytes-byte 1) "x" (bytes-byte 1) "y") t t -1 16 nil)
+       (fr/h2-encode-window-update 1 100) (fr/h2-encode-ping "12345678" t)))
+
+;; A valid client WebSocket stream: fragmented text with an interleaved ping, binary, pong and close.
+(def- seed-ws () -> str
+  (cat (cf nil 1 "Hel") (cf t 9 "ping") (cf t 0 (cat "lo " (bytes-byte 206) (bytes-byte 186))) (cf t 2 (rep "b" 300))
+       (cf t 10 "") (cf t 2 (rep "c" 70000)) (cf t 8 (cat (bytes-byte 3) (bytes-byte 232) "bye"))))
+
+;; A valid server WebSocket stream (unmasked frames, for a client connection).
+(def- seed-ws-server () -> str
+  (cat (ws/ws-frame-encode t 0 1 "hello" "") (ws/ws-frame-encode nil 0 2 "ab" "") (ws/ws-frame-encode t 0 9 "p" "")
+       (ws/ws-frame-encode t 0 0 "cd" "") (ws/ws-frame-encode t 0 8 "" "")))
+
+;; A valid gRPC body: identity and gzip messages.
+(def- seed-grpc () -> str
+  (cat (h2/grpc-frame-encode "first message" nil) (h2/grpc-frame-encode-compressed (rep "squeeze me " 50) "gzip")
+       (h2/grpc-frame-encode "" nil)))
+
+;; A fresh client connection (handshake bytes discarded).
+(def- cli0 () -> h2/H2Conn
+  (bind ((c h2/H2Conn) (_o str)) (h2/h2-conn-new nil (h2/h2-settings-default) (h2/h2-limits-default))
+    (match (h2/h2-send-headers c 1 (list (hp/hpack-field ":method" "GET") (hp/hpack-field ":scheme" "https")
+                                         (hp/hpack-field ":path" "/") (hp/hpack-field ":authority" "a")) nil)
+      ((res/Ok r) (car r))
+      ((res/Err _) c))))
+
+;; Counts events and outbound octets so every mutant's result is consumed.
+(def- h2-touch ((c h2/H2Conn) (b str)) -> i64
+  (bind ((c2 h2/H2Conn) (ev (list h2/H2Event)) (out str)) (h2/h2-conn-feed c b)
+    (fx+ (fx+ (len ev) (len out)) (h2/h2-conn-buffered c2))))
+
+;; Walks every parseable frame of b with the bare frame codec.
+(def- frame-walk ((b str) (off i64) (k i64)) -> i64
+  (match (fr/h2-frame-parse b off 16384)
+    ((fr/H2Got _ next) (frame-walk b next (fx+ k 1)))
+    ((fr/H2StreamErr _ _ _ next) (frame-walk b next (fx+ k 1)))
+    (_ k)))
+
+;; Walks every decodable WebSocket frame of b.
+(def- ws-walk ((b str) (off i64) (lim ws/WsLimits) (k i64)) -> i64
+  (match (ws/ws-frame-decode b off lim)
+    ((ws/WsGot _ next) (ws-walk b next lim (fx+ k 1)))
+    (_ k)))
+
+;; Runs one mutant of seed kind against its decoders; returns a small summary number.
+(def- exercise ((kind i64) (m str) (dec hp/HpackDecoder) (srv h2/H2Conn) (cli h2/H2Conn)) -> i64
+  (case kind
+    ((0) (match (hp/hpack-decode dec m) ((res/Ok r) (len (cdr r))) ((res/Err e) (hp/hpackerror-kind e))))
+    ((1) (fx+ (frame-walk m 24 0) (h2-touch srv m)))
+    ((2) (fx+ (frame-walk m 0 0) (h2-touch cli m)))
+    ((3) (bind ((_c ws/WsConn) (ev (list ws/WsEvent)) (out str)) (ws/ws-conn-feed (ws/ws-conn-new t (ws/ws-limits-default) "") m)
+           (fx+ (fx+ (len ev) (len out)) (ws-walk m 0 (ws/ws-limits-default) 0))))
+    ((4) (bind ((_c ws/WsConn) (ev (list ws/WsEvent)) (out str)) (ws/ws-conn-feed (ws/ws-conn-new nil (ws/ws-limits-client) "seed") m)
+           (fx+ (len ev) (len out))))
+    (else (match (h2/grpc-frame-decode-all m 1048576 "gzip") ((res/Ok ms) (len ms)) ((res/Err _) -1)))))
+
+;; Fuzz statistics.
+(struct Stats (total i64) (raised i64) (max-ns i64) (sum i64))
+
+;; Runs n mutants round-robin over the seeds.
+(def- fuzz ((seeds (vec str)) (i i64) (n i64) (x i64) (dec hp/HpackDecoder) (srv h2/H2Conn) (cli h2/H2Conn) (st Stats)) -> Stats (!io !try)
+  (if (fx>= i n)
+    st
+    (let* ((kind (fxmod i (len seeds)))
+           (y (rng x))
+           (m (mutant (at seeds kind) y))
+           (t0 (sys-time-ns))
+           (r (xa-try (lambda () -> i64 (exercise kind m dec srv cli))))
+           (dt (fx- (sys-time-ns) t0))
+           (raised (not (eq (at r 0) 'ok))))
+      (if raised (print (cat "RAISE kind=" (str kind) " iter=" (str i) " " (format-sexp (at r 1)))) nil)
+      (fuzz seeds (fx+ i 1) n (rng y) dec srv cli
+            (make-stats (fx+ (stats-total st) 1) (if raised (fx+ (stats-raised st) 1) (stats-raised st))
+                        (if (fx> dt (stats-max-ns st)) dt (stats-max-ns st))
+                        (fx+ (stats-sum st) (if raised 0 (fxand (at r 1) 65535))))))))
+
+;; Peak resident set (VmHWM, KiB) from /proc/self/status, or -1.
+(def- vm-hwm () -> i64 !fs-ro
+  (let* ((s (read-file "/proc/self/status"))
+         (p (string-find s "VmHWM:" 0)))
+    (if (fx< p 0) -1 (parse-kb s (fx+ p 6) 0))))
+
+;; Digits after leading spaces at p.
+(def- parse-kb ((s str) (p i64) (acc i64)) -> i64
+  (if (fx>= p (len s))
+    acc
+    (let ((b (byte s p)))
+      (cond
+        ((fx= b 32) (if (fx= acc 0) (parse-kb s (fx+ p 1) acc) acc))
+        ((fx= b 9) (parse-kb s (fx+ p 1) acc))
+        ((and (fx>= b 48) (fx<= b 57)) (parse-kb s (fx+ p 1) (fx+ (fx* acc 10) (fx- b 48))))
+        (t acc)))))
+
+;; Entry point: crafted attacks, then the mutation fuzzer (default 100,000 mutants), zero raises, bounded RSS.
+(def main () -> str (!io !try !fs-ro !fs !exec)
+  (let* ((args (cli-args))
+         (n (if (pairp args) (int (car args)) 100000))
+         (seed (if (and (pairp args) (pairp (cdr args))) (int (car (cdr args))) 20261206))
+         (f1 (t-hpack-attacks nil))
+         (f2 (t-h2-attacks f1))
+         (f2b (t-feed-attacks (t-ws-attacks f2))))
+    (bind ((f3 (list str)) (orc str)) (t-oracles f2b)
+      (main-finish n seed f3 orc))))
+
+;; Fuzzer and verdict after the crafted attacks and oracles (fails holds every failure label so far).
+(def- main-finish ((n i64) (seed i64) (f3 (list str)) (orc str)) -> str (!io !try !fs-ro)
+  (let* ((seeds (vec (seed-hpack) (seed-h2) (seed-h2-server) (seed-ws) (seed-ws-server) (seed-grpc)))
+         (st (fuzz seeds 0 n (fxand (fx+ seed 1) 2147483647) (hp/hpack-decoder-new) (bind ((s h2/H2Conn) (_o str)) (h2/h2-conn-new t (h2/h2-settings-default) (h2/h2-limits-default)) s)
+                   (cli0) (make-stats 0 0 0 0)))
+         (rss (vm-hwm)))
+    (if (and (null f3) (fx= (stats-raised st) 0) (fx< rss 1048576))
+      (cat "H2WS_HOSTILE_OK ALL_TESTS_PASSED mutants=" (str (stats-total st)) " raised=0 max-us=" (str (fx/ (stats-max-ns st) 1000))
+           " vmhwm-kb=" (str rss) " checksum=" (str (stats-sum st)) " oracles: " orc)
+      (error (cat "h2_ws_hostile_test failed: raised=" (str (stats-raised st)) " vmhwm-kb=" (str rss) "\n" (string-join (reverse f3) "\n"))))))

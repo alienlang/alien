@@ -6,10 +6,10 @@
   </picture>
 </p>
 
-# AlienWeb: Pure-Alien Web, Live Views & Typed RPC Server for ACR and AlienDB (`exp.web`)
+# AlienWeb: Pure-Alien Web, Live Views & Typed RPC Server for ACR and AlienDB (`web`)
 
 - **Status**: Draft v2.4 (Unanimously Approved across multi-reviewer design audit)
-- **Scope**: Opt-in extension (`lib/exp/web/`, `lib/acr_huff.aln`, `tests/web/`, `bench/web/`, `bench/verify/web/`, `docs/ALIEN-WEB-DESIGN.md`) plus isolated Phase 0 compiler/protocol prerequisites (`lib/acr_h3.aln` QPACK Huffman decoding; `--acr` support for `--caps` and `--check-contracts`)
+- **Scope**: Opt-in extension (`lib/web/`, `lib/acr_huff.aln`, `tests/web/`, `bench/web/`, `bench/verify/web/`, `docs/ALIEN-WEB-DESIGN.md`) plus isolated Phase 0 compiler/protocol prerequisites (`lib/acr_h3.aln` QPACK Huffman decoding; `--acr` support for `--caps` and `--check-contracts`)
 - **Core Alien Impact**: **Zero stock cost** (zero bytes added to default non-ACR Alien builds, embedded stdlib, or static ELF64 binaries unless explicitly imported or enabled; gated by unimported build binary byte-parity check)
 - **Claim Discipline**: This document explicitly separates **Present** (already verified in this repository), **Proposed** (to be implemented in Milestones M0-M3), and **Measured** (populated only after running reproducible benchmarks).
 
@@ -19,11 +19,11 @@
 
 Mainstream web backends split across separate processes and toolchains: a proxy for TLS/HTTP/2/HTTP/3, an application runtime for routing/HTML/WebSockets, an external IDL compiler for RPC, a separate browser SDK, and a network serialization hop to the database or data warehouse.
 
-**AlienWeb (`exp.web`)** provides a cohesive, **100% pure Alien (`.aln`)** web, HTML, reactive live-view, and typed RPC server built directly on Alien's **ACR** M:N green-actor runtime (`lib/acr_*.aln`). It compiles to a single static zero-libc executable alongside **AlienDB** (`lib/exp/db/*`, companion workstream) and **AlienDW** (columnar data warehouse companion workstream), or scales across nodes over `acr_cluster` and TLS 1.3.
+**AlienWeb (`web`)** provides a cohesive, **100% pure Alien (`.aln`)** web, HTML, reactive live-view, and typed RPC server built directly on Alien's **ACR** M:N green-actor runtime (`lib/acr_*.aln`). It compiles to a single static zero-libc executable alongside **AlienDB** (`lib/db/*`, companion workstream) and **AlienDW** (columnar data warehouse companion workstream), or scales across nodes over `acr_cluster` and TLS 1.3.
 
 ### Present Foundation in This Repository
 - **Transport & concurrency (`lib/acr_*.aln`)**: `acr_net` (`epoll`, opt-in `io_uring`, Darwin `kqueue`, `sendfile(2)`/`splice(2)`), `acr_tls` (pure-Alien TLS 1.3 with ChaCha20-Poly1305 / AES-128-GCM, X25519, Ed25519/P-256/RSA-PSS, ALPN, mTLS, `KeyUpdate`, PSK resumption), `acr_http` (HTTP/1.1 + HTTPS server/client, `SO_REUSEPORT` multi-acceptor support, bounded lingering close, static `GET /bench` HTTP/1.1 baseline in `bench/acr/conc_bench/`), `acr_h2` (RFC 9113 HTTP/2 + HPACK + Huffman codec), `acr_quic` + `acr_h3` (RFC 9001 QUIC/HTTP/3 + Lean 4 `QuicH2Safety.lean`), `acr_ws` (RFC 6455 WebSocket/WSS), `acr_grpc` + `acr_proto` (unary and server-streaming gRPC over a trailer-capable H2 engine), `acr_session` (session-type descriptors, `SessionPeer`, `BoundedChan`, `session-call` + Lean 4 `SessionSafety.lean`), `acr_supervisor`, `acr_otp`, `acr_qos`, `acr_reload`, `acr_cluster`, `acr_linear`, `acr_observer`, `acr_chaos`.
-- **Pure codecs & auth (`lib/exp/*.aln`, `--caps none --strict-types`)**: `exp.http1`, `exp.template`, `exp.markdown`, `exp.uri`, `exp.webauth`, `exp.deflate`, `exp.sjson`, `exp.json`, `exp.jsonrpc`, `exp.graphql` (lexer/parser/validator/cost-analyzer), `exp.protobuf`, `exp.cbor`, `exp.msgpack`, `exp.sse`, `exp.crypto`, `exp.cidr`.
+- **Pure codecs & auth (`lib/*.aln`, `--caps none --strict-types`)**: `http1`, `template`, `markdown`, `uri`, `webauth`, `deflate`, `sjson`, `json`, `jsonrpc`, `graphql` (lexer/parser/validator/cost-analyzer), `protobuf`, `cbor`, `msgpack`, `sse`, `crypto`, `cidr`.
 - **Multi-target Wasm**: `--target wasm32-unknown-unknown` (`wasm32-web`) emits standalone `.wasm` modules with `export-c`, `alien_wasm_alloc`, coalescing `alien_wasm_free`, `alien_last_error`, and a growable host exchange arena (4 MiB initial, up to 256 MiB instance cap in `src/xa_be_wasm.aln:3107-3214`).
 
 ### Primary Goals (Proposed)
@@ -33,14 +33,14 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
      1. **Direct in-process dispatch** (zero serialization, zero socket hop);
      2. **Pure-Alien binary RPC (`ALNR` v1 + `ABV1`)** over HTTP (`POST /aln-rpc/...`) or raw multiplexed TLS 1.3 (loopback/Unix-socket cleartext allowed for local IPC), plus `acr_cluster` TLS bridges;
      3. **Pure-Alien browser RPC client** compiled with `--target wasm32-web`, sharing the exact `.aln` types, validators, and `ABV1`/`ALNR` v1 codecs;
-     4. **External projections**: gRPC (`acr_grpc` unary + server-stream in M1; client/bidi stream in M2), JSON-over-HTTP RPC + REST + OpenAPI 3.1 JSON (`exp.sjson`), JSON-RPC 2.0 (`exp.jsonrpc`), and cost-bounded GraphQL resolver dispatch (`exp.graphql`).
+     4. **External projections**: gRPC (`acr_grpc` unary + server-stream in M1; client/bidi stream in M2), JSON-over-HTTP RPC + REST + OpenAPI 3.1 JSON (`sjson`), JSON-RPC 2.0 (`jsonrpc`), and cost-bounded GraphQL resolver dispatch (`graphql`).
 2. **ACR Protocol Discipline**:
    - Build streaming RPC, incremental HTTP bodies, live views, and database/warehouse subscriptions on `acr_session` protocol graphs (`Protocol`, `protocol-dual`, `protocol-deadlock-free-p`), `BoundedChan` / `SessionPeer` credit flow control, mailbox-independent cancellation, `acr_supervisor` crash isolation, `acr_qos` admission control, and `acr_observer` diagnostics.
 3. **XSS-Safe HTML Engine & Reactive Live Views**:
    - Closed, immutable `HtmlNode` ADT rendered through a strict HTML5 context-aware serializer (`resp-html` sole safe HTML response builder), paired with compile-time macro folding for validated static chunks and single-buffer `!strbuf` streaming.
    - Pure functional live-view reducers mounted over supervised ACR actors with authenticated WebSocket/SSE transports and commit-atomic, gap-safe reactive DB subscriptions.
 4. **Native Integration with AlienDB & AlienDW**:
-   - Decoupled typed data-source adapter (`lib/exp/web/data.aln`) supporting MVCC snapshot queries, strictly serializable or bounded-retry SI writes, entity-link graph leader/follower caches, commit-atomic reactive CDC subscriptions, and columnar streaming batches (for AlienDW analytics dashboards and RPC endpoints).
+   - Decoupled typed data-source adapter (`lib/web/data.aln`) supporting MVCC snapshot queries, strictly serializable or bounded-retry SI writes, entity-link graph leader/follower caches, commit-atomic reactive CDC subscriptions, and columnar streaming batches (for AlienDW analytics dashboards and RPC endpoints).
 5. **Head-to-Head Competitive Benchmarking**:
    - Fair, matched-semantics benchmark suites (W1-W8) against Go, Node.js v24, C `-O3`, and (where installed) Bun, Rust, and Erlang/OTP. Every measured performance gap triggers profiling and general-purpose optimization until AlienWeb meets or beats matched baselines or hits a documented hardware/algorithmic ceiling.
 
@@ -66,7 +66,7 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
                     |                                             |
                     v                                             v
 +--------------------------------------------------------------------------------------+
-|             UNIFIED MULTI-PROTOCOL ACR FRONTEND (lib/exp/web/server.aln)             |
+|             UNIFIED MULTI-PROTOCOL ACR FRONTEND (lib/web/server.aln)             |
 |  * TCP/TLS 1.3 Listener (SO_REUSEPORT x N acceptors, single-owner TLS split actors)  |
 |  * ALPN Dispatch: "h2" -> streaming trailer-capable H2 engine (web/h2_srv.aln)       |
 |                   "http/1.1" -> H1.1 keep-alive + WS upgrade / SSE stream            |
@@ -95,7 +95,7 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
                                           |
                                           v
 +--------------------------------------------------------------------------------------+
-|             DATA INTEGRATION LAYER (lib/exp/web/data.aln + db_aliendb.aln)           |
+|             DATA INTEGRATION LAYER (lib/web/data.aln + db_aliendb.aln)           |
 |  * Minted, tenant/principal-bound DbReadCap / DbWriteCap authority handles           |
 |  * Owner-monitored, reader-fenced MVCC snapshot leases with TTL watchdog             |
 |  * Subscribe-first per-shard watermark CDC resync (atomic commit batches + prev_tx)  |
@@ -107,8 +107,8 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
 All parsing, routing, middleware logic, HTML serialization, live-view state reduction, `ALNR` v1 / `ABV1` codecs, and OpenAPI generation live in pure modules (`--caps none --strict-types`). Operations requiring wall-clock time (`now-unix`, `now-ms`) or cryptographic randomness (CSP nonces, CSRF secrets, session nonces, ticket keys) never call ambient `!io` inside pure modules; instead, the ACR shell passes an explicit `ReqEnv` record (`now-unix`, `now-ms`, `csprng-nonce-32`) obtained from OS entropy (`getrandom`/`/dev/urandom`) and monotonic/wall clocks.
 
 ### 2.2 Modular Ownership & Repo Coordination
-- `lib/acr_http.aln` is intentionally left untouched while held by concurrent workstreams. AlienWeb builds its own modular H1/H2/TLS-split web frontend under `lib/exp/web/`, reusing verified codecs and low-level reactor primitives (`acr_net`, `acr_tls`, `acr_h2` frame/HPACK codecs, `acr_ws_wire`, `acr_proto`, `acr_session`, `acr_supervisor`, `acr_otp`, `acr_qos`, `acr_cluster`, `acr_linear`, `acr_chaos`).
-- Shared RFC 7541 Appendix B Huffman coding lives in `lib/acr_huff.aln` (core ACR namespace, not `lib/exp/`, so core `lib/acr_h2.aln` and `lib/acr_h3.aln` never depend on `lib/exp/`).
+- `lib/acr_http.aln` is intentionally left untouched while held by concurrent workstreams. AlienWeb builds its own modular H1/H2/TLS-split web frontend under `lib/web/`, reusing verified codecs and low-level reactor primitives (`acr_net`, `acr_tls`, `acr_h2` frame/HPACK codecs, `acr_ws_wire`, `acr_proto`, `acr_session`, `acr_supervisor`, `acr_otp`, `acr_qos`, `acr_cluster`, `acr_linear`, `acr_chaos`).
+- Shared RFC 7541 Appendix B Huffman coding lives in `lib/acr_huff.aln` (core ACR namespace, not `lib/`, so core `lib/acr_h2.aln` and `lib/acr_h3.aln` never depend on `lib/`).
 
 ---
 
@@ -154,7 +154,7 @@ Multi-step actor interactions declare explicit `acr_session/Protocol` finite aut
 
 ## 4. Unified Multi-Protocol Transport Layer & Security Boundaries
 
-### 4.1 Separate Readable `ReqBody` and Writable `RespBody` (`lib/exp/web/types.aln`)
+### 4.1 Separate Readable `ReqBody` and Writable `RespBody` (`lib/web/types.aln`)
 Request and response bodies are distinct ADTs with strict single-owner polarity and one consistent size table:
 
 | Body Tier | Default Limit | Hard Ceiling | Mechanism |
@@ -201,7 +201,7 @@ Request and response bodies are distinct ADTs with strict single-owner polarity 
      - On normal EOF/error/crash of `TlsReadHalf`, it notifies `TlsWriteHalf` and exits (`DOWN`); `TlsWriteHalf` drains/aborts pending writes, emits best-effort `close_notify` when safe, and exits. On fatal/uncertain write error or crash of `TlsWriteHalf` (`DOWN`), `ConnSupervisor` immediately terminates `TlsReadHalf` via `exit-actor` (waking any blocked `ST_WAITING_IO` recv immediately).
      - `ConnSupervisor` calls `net/acr-tcp-close(fd)` **strictly once** and releases `budget_token` **strictly once** ONLY after confirming BOTH `TlsReadHalf` and `TlsWriteHalf` have exited (`DOWN`), eliminating all double-close, recycled-FD, and budget-leak races (including partial spawn failures).
 2. **ALPN Dispatch (`alpn = '("h2" "http/1.1")`)**:
-   - `"h2"` -> `lib/exp/web/h2_srv.aln` (unified trailer-capable streaming HTTP/2 engine built on `acr_h2`'s RFC 9113 frame/HPACK codecs + strict pseudo-header/framing validation + Rapid Reset/CONTINUATION caps + HPACK never-index policy for `authorization`, `cookie`, `set-cookie`, `x-api-key`). Dispatches each stream by exact parsed media type (`type/subtype`, ignoring whitespace/params):
+   - `"h2"` -> `lib/web/h2_srv.aln` (unified trailer-capable streaming HTTP/2 engine built on `acr_h2`'s RFC 9113 frame/HPACK codecs + strict pseudo-header/framing validation + Rapid Reset/CONTINUATION caps + HPACK never-index policy for `authorization`, `cookie`, `set-cookie`, `x-api-key`). Dispatches each stream by exact parsed media type (`type/subtype`, ignoring whitespace/params):
      - `application/grpc` or `application/grpc+proto` -> gRPC handler (unary & server-stream in M1; client/bidi in M2);
      - `application/x-alien-rpc` -> HTTP-encapsulated `ALNR` v1 unary/server-stream RPC;
      - All other requests -> Unified Web Router.
@@ -243,7 +243,7 @@ Request and response bodies are distinct ADTs with strict single-owner polarity 
 
 ## 5. Compiled Radix Router, Typed Extractors & Middleware
 
-### 5.1 Two-Tier Radix Router (`lib/exp/web/router.aln`)
+### 5.1 Two-Tier Radix Router (`lib/web/router.aln`)
 1. **Static exact lookup**: `(map str (map str RouteId))` paired with a dense handler vector.
 2. **Compressed Radix Trie** (per HTTP method): immutable startup-compiled tree supporting static segments, typed parameters (`/users/:id<i64>/posts/:slug<str>`), and terminal wildcards (`/assets/*path`).
 3. **Deterministic Precedence & Conflict Detection**:
@@ -251,7 +251,7 @@ Request and response bodies are distinct ADTs with strict single-owner polarity 
    - Duplicate routes or ambiguous sibling parameter patterns (`/users/:id` vs `/users/:name` under the same parent) fail closed at router construction with `(Err (WebErrRouteConflict ...))`.
    - Automatic `405 Method Not Allowed` with `Allow` header; automatic `HEAD` dispatch reusing `GET` without body bytes.
 
-### 5.2 Effect-Polymorphic Middleware & Hardened Security Policies (`lib/exp/web/mw.aln`)
+### 5.2 Effect-Polymorphic Middleware & Hardened Security Policies (`lib/web/mw.aln`)
 Using Wave-T11 single-variable effect polymorphism (compile-tested in M0):
 
 ```lisp
@@ -263,8 +263,8 @@ All pure middleware (`--caps none`) takes explicit `ReqEnv` from the shell and a
 
 1. **Security Headers (`mw-security-headers`)**: `X-Content-Type-Options: nosniff`, `X-Frame-Options: DENY`, `Referrer-Policy: strict-origin-when-cross-origin`, `Strict-Transport-Security` (TLS only), and per-request CSP using `ReqEnv.csprng-nonce-32`: `default-src 'self'; script-src 'nonce-<b64>' 'strict-dynamic'; object-src 'none'; base-uri 'none'; form-action 'self'`.
 2. **CORS (`mw-cors`)**: Exact configured origin allowlist; fail-closed error at config construction if `allow-credentials = t` with wildcard `"*"`; emits `Vary: Origin` (and preflight `Vary` headers).
-3. **JWT Authentication (`mw-jwt-auth`)**: Requires a route-level `JwtProfile` binding **one pinned algorithm + key-id** (`PinEd25519`, `PinHs256`, or `PinHs512`; ignores untrusted header `alg`) and mandatory `exp`, `iss`, and `aud` validation via `exp.webauth/jwt-verify-opts`. Routes attach an explicit `AuthzCheck` predicate for tenant/object authorization.
-4. **Encrypted Cookies (`mw-session`)**: Defaults to `__Host-` prefix on TLS (`Path=/; HttpOnly; Secure; SameSite=Lax`), sealed with ChaCha20-Poly1305 (`exp.crypto`) using unique CSPRNG nonces, AAD binding `(cookie-name, key-id, expected-host)`, key rotation, `<= 4096 B` cap, and optional AlienDB session-epoch revocation check.
+3. **JWT Authentication (`mw-jwt-auth`)**: Requires a route-level `JwtProfile` binding **one pinned algorithm + key-id** (`PinEd25519`, `PinHs256`, or `PinHs512`; ignores untrusted header `alg`) and mandatory `exp`, `iss`, and `aud` validation via `webauth/jwt-verify-opts`. Routes attach an explicit `AuthzCheck` predicate for tenant/object authorization.
+4. **Encrypted Cookies (`mw-session`)**: Defaults to `__Host-` prefix on TLS (`Path=/; HttpOnly; Secure; SameSite=Lax`), sealed with ChaCha20-Poly1305 (`crypto`) using unique CSPRNG nonces, AAD binding `(cookie-name, key-id, expected-host)`, key rotation, `<= 4096 B` cap, and optional AlienDB session-epoch revocation check.
 5. **CSRF Protection (`mw-csrf`)**:
    - **Safe-method allowlist**: `TRACE` is rejected outright across all HTTP front doors (H1, H2, and H3) with `405 Method Not Allowed`. Only `GET`, `HEAD`, and `OPTIONS` are CSRF-exempt (and MUST remain non-mutating). **Every other HTTP method** (standard or custom) on cookie-authenticated routes requires **ALL THREE** checks:
      1. `Sec-Fetch-Site`: if present, MUST equal `"same-origin"`. If absent (legacy clients), `Origin` MUST be present and match the exact configured origin (if BOTH `Sec-Fetch-Site` and `Origin` are absent, fail closed with `403`).
@@ -272,8 +272,8 @@ All pure middleware (`--caps none`) takes explicit `ReqEnv` from the shell and a
      3. Per-response **masked** HMAC synchronizer token (random XOR pad per render) MUST verify in constant time against the active session.
 6. **Non-Overridable BREACH Guard (`mw-gzip`)**:
    - Compression eligibility is derived strictly inside the server/middleware pipeline from trusted request/response state: ANY request with a verified authenticated `Principal` (cookie session, JWT, or mTLS) OR any response carrying `Set-Cookie`, a generated CSRF token, or a live-view attach grant is marked `sensitive = t` by the framework and is **ineligible for compression even if a route sets `:gzip t`**.
-   - Non-sensitive public/static/unauthenticated API payloads `>= 1024 B` may opt into `exp.deflate` compression (emitting `Vary: Accept-Encoding`).
-7. **Sharded Rate Limiting (`mw-rate-limit`)**: Striped/per-acceptor token-bucket actors (never one global bottleneck actor), keyed by client IP/CIDR (`exp.cidr`) or principal, with bounded LRU key table (`max_keys`) and `429 Too Many Requests` + `Retry-After`.
+   - Non-sensitive public/static/unauthenticated API payloads `>= 1024 B` may opt into `deflate` compression (emitting `Vary: Accept-Encoding`).
+7. **Sharded Rate Limiting (`mw-rate-limit`)**: Striped/per-acceptor token-bucket actors (never one global bottleneck actor), keyed by client IP/CIDR (`cidr`) or principal, with bounded LRU key table (`max_keys`) and `429 Too Many Requests` + `Retry-After`.
 8. **Static Asset Serving (`static-manifest-handler`, `!fs-ro`)**:
    - **M0/M1**: Serves exclusively from an operator-built **closed immutable asset manifest** (`VerifiedAsset` mapping canonical URL paths to vetted files, content-types, sizes, and strong `ETag`s; single-decode rejecting `..`, `\`, NUL). Handlers cannot construct arbitrary `RespAsset` paths. Uses `sendfile(2)` on plain H1.1 (force-closing keep-alive on short read/truncation) and `64 KiB` chunked reads on TLS/H2, with `If-None-Match` (`304`) and single byte `Range` (`206`).
    - **M2/Phase 1+**: Mutable-directory static serving waits for kernel `openat2(RESOLVE_BENEATH)` / `fd-open`+`fstat`+`fd-pread` runtime primitives shared with AlienDB.
@@ -282,7 +282,7 @@ All pure middleware (`--caps none`) takes explicit `ReqEnv` from the shell and a
 
 ## 6. XSS-Safe HTML Engine & Reactive Live Views
 
-### 6.1 Closed `HtmlNode` ADT & End-to-End Safe HTML Boundary (`lib/exp/web/html.aln`)
+### 6.1 Closed `HtmlNode` ADT & End-to-End Safe HTML Boundary (`lib/web/html.aln`)
 Because an ordinary boxed Alien struct wrapper around a raw `str` can be mutated via `put` by strict-typed callers, AlienWeb enforces HTML safety on a **closed, immutable `HtmlNode` ADT** serialized exclusively by `html-render-strbuf` inside `RespHtml`:
 
 ```lisp
@@ -292,7 +292,7 @@ Because an ordinary boxed Alien struct wrapper around a raw `str` can be mutated
   (HFrag (kids (list HtmlNode)))
   (HJsonScript (id str) (json-str str))                ; validated JSON + reserved id + \u003c/\u003e/\u0026 escaped, NO nonce
   (HScriptBootstrap (asset-id sym))                    ; manifest asset-id ONLY; renderer supplies static src & CSP nonce!
-  (HTrustedFragment (nodes (list HtmlNode))))          ; validated subset (e.g. from exp.markdown AST)
+  (HTrustedFragment (nodes (list HtmlNode))))          ; validated subset (e.g. from markdown AST)
 
 (data HtmlAttr
   (AAttr (name sym) (val str))                         ; allowlisted non-URL attr, ALWAYS attr-escaped
@@ -318,14 +318,14 @@ Because an ordinary boxed Alien struct wrapper around a raw `str` can be mutated
    - Reject ANY string containing C0/DEL control bytes (`0x00..0x1F`, `0x7F`, including `\t`, `\r`, `\n` anywhere in the string, neutralizing WHATWG control stripping), ANY backslash `\`, or leading `//` (neutralizing protocol-relative redirects/script loads).
    - Accept ONLY: `http://...`, `https://...`, `mailto:...`, single-slash local `/...` (second byte != `/` and != `\`), `./...`, `../...`, `#...`, or `?....`. Rejected URLs emit `"#blocked-url"` fail-closed.
 5. **Safe Script Emitters (`HJsonScript` & `HScriptBootstrap`)**:
-   - `HJsonScript`: validates `id` against `^aw-[a-z0-9_-]{1,60}$`, validates `json-str` with `exp.sjson/decode` as strict RFC 8259 JSON BEFORE rendering (failing closed on non-JSON), emits `<script type="application/json" id="...">` with **NO nonce**, and escapes `<` as `\u003c`, `>` as `\u003e`, `&` as `\u0026`, U+2028 as `\u2028`, and U+2029 as `\u2029`.
+   - `HJsonScript`: validates `id` against `^aw-[a-z0-9_-]{1,60}$`, validates `json-str` with `sjson/decode` as strict RFC 8259 JSON BEFORE rendering (failing closed on non-JSON), emits `<script type="application/json" id="...">` with **NO nonce**, and escapes `<` as `\u003c`, `>` as `\u003e`, `&` as `\u0026`, U+2028 as `\u2028`, and U+2029 as `\u2029`.
    - `HScriptBootstrap`: accepts ONLY a static manifest symbol `asset-id` (NEVER caller-supplied `src` or `nonce` strings). `html-render-strbuf` resolves `asset-id` to its verified local single-slash manifest URL (never external `http://`/`https://`) and injects the response's `ReqEnv.csprng-nonce-32` (validated `^[A-Za-z0-9+/_=-]{16,128}$`) directly.
-6. **`exp.template` & `exp.markdown` Boundary**:
-   - `exp.template` triple-brace raw output (`{{{...}}}`) is NEVER accepted into `HtmlNode`. `exp.markdown` integrates by converting its parsed `MdBlock`/`MdInline` AST into validated `HtmlNode` nodes.
+6. **`template` & `markdown` Boundary**:
+   - `template` triple-brace raw output (`{{{...}}}`) is NEVER accepted into `HtmlNode`. `markdown` integrates by converting its parsed `MdBlock`/`MdInline` AST into validated `HtmlNode` nodes.
 7. **High-Speed Rendering (`!strbuf`)**:
    - The `(html ...)` macro validates every literal tag/attribute/URL at macro-expansion time (using hygienic `var#` gensyms and single-evaluation `let` bindings), folds validated static spans into byte literals emitted into one growable `!strbuf`, and streams dynamic expressions through `strbuf-push-html-text`, `strbuf-push-html-attr`, and `strbuf-push-safe-url`.
 
-### 6.2 Reactive Live Views (`lib/exp/web/live.aln` & `live_acr.aln`)
+### 6.2 Reactive Live Views (`lib/web/live.aln` & `live_acr.aln`)
 Pure component contract (100% `--caps none` testable):
 
 ```lisp
@@ -353,7 +353,7 @@ Pure component contract (100% `--caps none` testable):
 
 ## 7. Pure-Alien RPC (`defservice`, `ALNR` v1, Projections & `wasm32-web`)
 
-### 7.1 Service Declaration Macro (`lib/exp/web/rpc_dsl.aln`)
+### 7.1 Service Declaration Macro (`lib/web/rpc_dsl.aln`)
 ```lisp
 (defservice AccountApi
   (:package "alien.bank.v1")
@@ -382,8 +382,8 @@ Pure component contract (100% `--caps none` testable):
 | **`ALNR` v1 Raw Multiplexed (TLS 1.3 / loopback)** | Yes | Yes | Yes | Yes | M1 |
 | **gRPC (`application/grpc`, Protobuf v3)** | Yes | Yes | M2 (`h2_srv.aln`) | M2 (`h2_srv.aln`) | M1 (U/SS), M2 (CS/BD) |
 | **JSON-over-HTTP RPC + OpenAPI 3.1** | Yes | Yes (NDJSON/SSE) | No | No | M1 |
-| **JSON-RPC 2.0 (`exp.jsonrpc`)** | Yes | No | No | No | M1 |
-| **GraphQL (`exp.graphql` + bounded resolver)** | Query/Mut | No (M2 subs) | No | No | M1 |
+| **JSON-RPC 2.0 (`jsonrpc`)** | Yes | No | No | No | M1 |
+| **GraphQL (`graphql` + bounded resolver)** | Query/Mut | No (M2 subs) | No | No | M1 |
 | **Browser `wasm32-web` (`ALNR` v1 over `fetch`/WS)** | Yes | Yes (WS) | Yes (WS) | Yes (WS) | M2 |
 
 ### 7.3 Canonical Status Codes (Exact gRPC 0..16 Parity!)
@@ -455,9 +455,9 @@ Aligned 1:1 with `lib/acr_grpc.aln:95-112`:
 - `bool`: 1B (`0` or `1`); `(? T)`: 1B (`0=None`, `1=Some` + `T`); `str`: `u32 len <= 4 MiB` + strict UTF-8; `bytes`: `u32 len <= max_frame_bytes`.
 - **Pre-Allocation Budgets (Including Zero-Width Elements)**: Before allocating any `(list T)`, `(vec T)`, `i64-vec`, or `f64-vec`, the decoder checks ALL THREE: (a) `count <= max_items`, (b) `count <= remaining_nodes` (preventing zero-width container OOM even when `min_encoded_size(T) == 0`!), (c) `count * min_encoded_size(T) <= remaining_bytes`, and charges `count` against `remaining_nodes` and `remaining_alloc_bytes` BEFORE allocation!
 - `struct` / `data` (ADT): fixed field order / `u16 ctor_idx < num_ctors`, constructed strictly through generated typed constructors after validating every field and refinement predicate. Hard decode bounds: `max_depth <= 64` (iterative worklist for recursive ADTs), `max_total_nodes <= 100,000`, `max_alloc_bytes <= 32 MiB`, exact byte consumption (`offset == body_len`).
-- **Incremental Decompression Ratio Bound**: When `COMPRESSED_DEFLATE` is opted in on authenticated frames, pass `eff_limit = min(max_frame_bytes, compressed_len * 20)` directly into `exp.deflate/deflate-decompress-limit` so BOTH the absolute size ceiling AND the `20x` expansion-ratio cap abort **during** decompression before allocating past the bound!
+- **Incremental Decompression Ratio Bound**: When `COMPRESSED_DEFLATE` is opted in on authenticated frames, pass `eff_limit = min(max_frame_bytes, compressed_len * 20)` directly into `deflate/deflate-decompress-limit` so BOTH the absolute size ceiling AND the `20x` expansion-ratio cap abort **during** decompression before allocating past the bound!
 
-### 7.5 Browser `wasm32-web` Pure-Alien RPC Client (`lib/exp/web/wasm_rpc.aln` + `wasm_bridge.mjs`)
+### 7.5 Browser `wasm32-web` Pure-Alien RPC Client (`lib/web/wasm_rpc.aln` + `wasm_bridge.mjs`)
 Grounded in `src/xa_be_wasm.aln:3107-3214` (which provides `memory`, `alien_wasm_alloc`, coalescing `alien_wasm_free(ptr, size)`, `alien_last_error`, and a 4 MiB initial / 256 MiB max growable exchange arena):
 - **Exact `export-c` ABI Contract**:
   - `aln_rpc_encode(method_id: i64, in_ptr: c-ptr, in_len: i64, out_ptr: c-ptr, out_cap: i64) -> i64`
@@ -467,14 +467,14 @@ Grounded in `src/xa_be_wasm.aln:3107-3214` (which provides `memory`, `alien_wasm
   - Uses `BigInt` for Wasm `i64` parameters/returns; handles `alien_wasm_alloc(...) === 0` cleanly as an `OutOfMemory` error; always pairs every allocation with `alien_wasm_free(ptr, exact_size)` in `finally` blocks.
   - Always re-creates `new Uint8Array(memory.buffer)` after any Wasm call (handles `memory.grow` detachment).
   - Copies encoded bytes synchronously via `.slice()` before any `await fetch(...)` or `ws.send(...)`, and enforces bounded browser limits: `max_frame_bytes <= 1 MiB`, `max_recv_accum <= 2 MiB`, and `max_inflight_calls <= 16` (safe concurrency across async calls).
-- **Landed Gate**: Live Node v24 Wasm32 E2E test ([`tests/web/wasm_rpc_e2e.mjs`](../tests/web/wasm_rpc_e2e.mjs)) and browser E2E suite ([`tests/web/browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs)) against a running ACR `exp.web` server, wired into `tests/web/run_web_tests.aln` (`make test-web` / `build/alien-runner web`; reports `[SKIP]` when Node is absent).
+- **Landed Gate**: Live Node v24 Wasm32 E2E test ([`tests/web/wasm_rpc_e2e.mjs`](../tests/web/wasm_rpc_e2e.mjs)) and browser E2E suite ([`tests/web/browser_e2e_test.mjs`](../tests/web/browser_e2e_test.mjs)) against a running ACR `web` server, wired into `tests/web/run_web_tests.aln` (`make test-web` / `build/alien-runner web`; reports `[SKIP]` when Node is absent).
 
 ---
 
-## 8. Deep AlienDB & AlienDW Integration (`lib/exp/web/data.aln`)
+## 8. Deep AlienDB & AlienDW Integration (`lib/web/data.aln`)
 
 ### 8.1 Minting, Checking & Live Revocation of Data Authority Handles
-- **`DbReadCap` / `DbWriteCap` / `ColumnarStreamCap` are minted EXCLUSIVELY inside `lib/exp/web/data.aln`** after authentication (`mw-jwt-auth` / `mw-session` / mTLS) AND route `AuthzCheck` succeed.
+- **`DbReadCap` / `DbWriteCap` / `ColumnarStreamCap` are minted EXCLUSIVELY inside `lib/web/data.aln`** after authentication (`mw-jwt-auth` / `mw-session` / mTLS) AND route `AuthzCheck` succeed.
 - Every handle carries `(lease_id, owner_pid, tenant_id, principal_id, scope_tables, deadline_ms)` paired with an authoritative server-side entry in the **`LeaseAuthority` / shard actor's live table** (NOT an immutable boolean inside the handle!). Every data operation verifies live at the shard/data-actor boundary that: (1) `lease_id` is currently active and unrevoked in the registry, (2) `(self)` is a registered reader/writer PID bound to `lease_id`, (3) `tenant_id` and `principal_id` authorize the target table/row scope, and (4) `now_ms <= deadline_ms`. Whole-program `--caps` restricts OS capabilities; live server-side lease & tenant verification enforces request authority and instant revocation on finish/cancel/timeout.
 - **`DbReadCap`**: Read-only snapshot authority (`snap-tx-id`, `get`, `index-eq`, `index-range`, `graph-obj-get`, `graph-edge-range`, `graph-edge-count`).
 - **`DbWriteCap`**: Transactional write authority (`exec-txn` strictly serializable lane; opt-in `commit-si` bounded retry strictly on definitely uncommitted `DbErrConflict` for server-declared `:idempotent t` endpoints, NEVER retrying `DbErrUncertainWrite`).
@@ -555,52 +555,52 @@ Whenever any matched baseline beats AlienWeb on throughput, `p50`/`p99`, or RSS:
 
 ### Wave R0 Modularity & OSS Provenance Gate
 - **Size caps**: Every `.aln` file under `lib/` strictly `<= 2,000 LOC` (target `300-850 LOC`); every `def`/`def-`/`defmacro` strictly `<= 150 LOC` (target `<= 80-100 LOC`); zero new `tools/size_ratchet.sexp` waivers; `alien-fmt --check`; `./build/alien-test --only 0` PASS. Existing large modules (`lib/acr_grpc.aln` at 1,978 LOC, `lib/acr_http.aln`) are NOT expanded.
-- **OSS Provenance & IP Hygiene Gate**: All code under `lib/exp/web/`, `lib/acr_huff.aln`, `tests/web/`, `bench/web/`, `bench/verify/web/`, and `docs/ALIEN-WEB-DESIGN.md` is 100% clean-room original Alien code; any RFC/standard test vectors (RFC 7541 Appendix C, RFC 9110/9112/9113 edge cases, public OWASP/WHATWG XSS patterns) cite their public source & license cleanly. Automated pre-commit scan rejects internal hostnames, internal filesystem paths, non-public identifiers, credentials, proprietary fixtures, and em dashes (`U+2014`).
+- **OSS Provenance & IP Hygiene Gate**: All code under `lib/web/`, `lib/acr_huff.aln`, `tests/web/`, `bench/web/`, `bench/verify/web/`, and `docs/ALIEN-WEB-DESIGN.md` is 100% clean-room original Alien code; any RFC/standard test vectors (RFC 7541 Appendix C, RFC 9110/9112/9113 edge cases, public OWASP/WHATWG XSS patterns) cite their public source & license cleanly. Automated pre-commit scan rejects internal hostnames, internal filesystem paths, non-public identifiers, credentials, proprietary fixtures, and em dashes (`U+2014`).
 
-### Module Layout (27 `lib/exp/web/*.aln` Modules + Shared Helpers)
+### Module Layout (27 `lib/web/*.aln` Modules + Shared Helpers)
 
 | Module | Cap Profile | Responsibility |
 |---|---|---|
 | `lib/acr_huff.aln` | `--caps none` | Shared RFC 7541 Appendix B Huffman codec (`acr-huff-decode` with `max-out-bytes` budget, imported by `acr_h2` & `acr_h3`) |
-| `lib/exp/web/types.aln` | `--caps none` | `WebReq`, `WebResp`, `ReqBody`, `RespBody`, `ReqEnv`, `HeaderView`, `WebErr`, exact `RpcCode` (0..17), `SocketBudget` |
-| `lib/exp/web/proto.aln` | `--caps none` | `acr_session/Protocol` descriptors for unary/streaming RPC, live views, and data subscriptions |
-| `lib/exp/web/router.aln` | `--caps none` | Static HAMT + compressed radix trie router, typed extractors, conflict detection, `405`/`HEAD` |
-| `lib/exp/web/mw.aln` | `--caps none` | Single-var `!e` middleware: CSP (`form-action 'self'`), CORS, pinned-alg JWT, `__Host-` AEAD cookies, safe-method CSRF, BREACH guard |
-| `lib/exp/web/auth.aln` | `--caps none` | HS256 JWT, double-submit CSRF, OAuth2 PKCE S256, and pure rate limiting |
-| `lib/exp/web/oidc.aln` | `--caps none` | OAuth2 Authorization Code + PKCE S256 + OpenID Connect Core 1.0 relying party |
-| `lib/exp/web/html.aln` | `--caps none` | Closed `HtmlNode` ADT, tag/attr/RCDATA/void allowlist, `aw-*` DOM-clobber guard, `html-safe-url`, `HJsonScript`, manifest `HScriptBootstrap`, streaming `SafeHtmlBuilder` |
-| `lib/exp/web/sse.aln` | `--caps none` | RFC/WHATWG Server-Sent Events (SSE) encoder with injection guards |
-| `lib/exp/web/ws.aln` | `--caps none` | RFC 6455 WebSocket handshake, SHA-1/Base64, and frame codec |
-| `lib/exp/web/upload.aln` | `--caps none` | Bounded streaming `multipart/form-data` parser (RFC 7578) |
-| `lib/exp/web/static_bundle.aln` | `--caps none` | Verified startup-manifest static asset serving with `206`/`416` byte ranges and `br`/`gzip` negotiation |
-| `lib/exp/web/otel.aln` | `--caps none` | W3C Trace Context (Level 1), latency histograms, Prometheus `/metrics`, and health probes |
-| `lib/exp/web/openapi.aln` | `--caps none` | OpenAPI 3.1 spec model, JSON emitter, TypeScript/Alien client generators, and `SafeHtml` API explorer |
-| `lib/exp/web/aln_rpc.aln` | `--caps none` | `ALNR` v1 complete frame/state/credit codec, `ABV1` pre-alloc-bounded 61-bit codec, incremental ratio-bounded inflate |
-| `lib/exp/web/rpc_dsl.aln` | `--caps none` | `(defmsg ...)` & `(defservice ...)` macros and projections (`ALNR`, JSON, JSON-RPC, gRPC, GraphQL) |
-| `lib/exp/web/live.aln` | `--caps none` | Pure live-view reducer, audience-bound attach grants, tag-validated DOM patch ops |
-| `lib/exp/web/tls_split.aln` | `--acr` | Single-owner TLS 1.3 ALPN (`"h2"`, `"http/1.1"`) server, `ConnSupervisor` close-once, FIFO `KeyUpdate`, crash teardown |
-| `lib/exp/web/server.aln` | `--acr` | `SO_REUSEPORT` multi-acceptor H1.1 & HTTPS server, WS/SSE upgrade, static bundles, rate limiting, `SocketBudget` |
-| `lib/exp/web/h3_server.aln` | `--acr` | HTTP/3 (RFC 9114) server over pure-Alien QUIC (`ALPN "h3"`) |
-| `lib/exp/web/unified.aln` | `--acr` | Single-port unified HTTP/1.1 + HTTP/2 + HTTP/3 AlienWeb server |
-| `lib/exp/web/proxy.aln` | `--acr` | Reverse proxy, trusted-proxy extraction, load balancer, circuit breaker, and graceful drain |
-| `lib/exp/web/rpc_net.aln` | `--acr` | Raw multiplexed `ALNR` v1 loopback-TCP server & client, HTTP-encapsulated client, `GOAWAY`/credit flow control |
-| `lib/exp/web/live_acr.aln` | `--acr` | Atomic `LiveAdmissionController`, supervised live-view actors, Origin-checked WS/SSE bridge, commit-atomic sticky-gap CDC broker |
-| `lib/exp/web/dev_host.aln` | `--acr` | Startup-manifest static & Wasm dev host with live ACR WebSocket hot-reload and SSE |
-| `lib/exp/web/dev_reload.aln` | `--acr` | Dev-only loopback hot-reload WebSocket server (`alien-dev-v1`) |
-| `lib/exp/web/data.aln` | `--acr` | Hardened MVCC `LeaseAuthority`, caller-verified reads, safe force-kill, inline TTL sweep, and AlienDB snapshot adapter |
-| `lib/exp/web/wasm_rpc.aln` + `wasm_bridge.mjs` | `wasm32-web` | Pure-Alien browser `ALNR` v1 / `ABV1` client (`export-c` disjoint return contract, `<= 1 MiB` frames, view-refresh & bounded-concurrency JS bridge) |
+| `lib/web/types.aln` | `--caps none` | `WebReq`, `WebResp`, `ReqBody`, `RespBody`, `ReqEnv`, `HeaderView`, `WebErr`, exact `RpcCode` (0..17), `SocketBudget` |
+| `lib/web/proto.aln` | `--caps none` | `acr_session/Protocol` descriptors for unary/streaming RPC, live views, and data subscriptions |
+| `lib/web/router.aln` | `--caps none` | Static HAMT + compressed radix trie router, typed extractors, conflict detection, `405`/`HEAD` |
+| `lib/web/mw.aln` | `--caps none` | Single-var `!e` middleware: CSP (`form-action 'self'`), CORS, pinned-alg JWT, `__Host-` AEAD cookies, safe-method CSRF, BREACH guard |
+| `lib/web/auth.aln` | `--caps none` | HS256 JWT, double-submit CSRF, OAuth2 PKCE S256, and pure rate limiting |
+| `lib/web/oidc.aln` | `--caps none` | OAuth2 Authorization Code + PKCE S256 + OpenID Connect Core 1.0 relying party |
+| `lib/web/html.aln` | `--caps none` | Closed `HtmlNode` ADT, tag/attr/RCDATA/void allowlist, `aw-*` DOM-clobber guard, `html-safe-url`, `HJsonScript`, manifest `HScriptBootstrap`, streaming `SafeHtmlBuilder` |
+| `lib/web/sse.aln` | `--caps none` | RFC/WHATWG Server-Sent Events (SSE) encoder with injection guards |
+| `lib/web/ws.aln` | `--caps none` | RFC 6455 WebSocket handshake, SHA-1/Base64, and frame codec |
+| `lib/web/upload.aln` | `--caps none` | Bounded streaming `multipart/form-data` parser (RFC 7578) |
+| `lib/web/static_bundle.aln` | `--caps none` | Verified startup-manifest static asset serving with `206`/`416` byte ranges and `br`/`gzip` negotiation |
+| `lib/web/otel.aln` | `--caps none` | W3C Trace Context (Level 1), latency histograms, Prometheus `/metrics`, and health probes |
+| `lib/web/openapi.aln` | `--caps none` | OpenAPI 3.1 spec model, JSON emitter, TypeScript/Alien client generators, and `SafeHtml` API explorer |
+| `lib/web/aln_rpc.aln` | `--caps none` | `ALNR` v1 complete frame/state/credit codec, `ABV1` pre-alloc-bounded 61-bit codec, incremental ratio-bounded inflate |
+| `lib/web/rpc_dsl.aln` | `--caps none` | `(defmsg ...)` & `(defservice ...)` macros and projections (`ALNR`, JSON, JSON-RPC, gRPC, GraphQL) |
+| `lib/web/live.aln` | `--caps none` | Pure live-view reducer, audience-bound attach grants, tag-validated DOM patch ops |
+| `lib/web/tls_split.aln` | `--acr` | Single-owner TLS 1.3 ALPN (`"h2"`, `"http/1.1"`) server, `ConnSupervisor` close-once, FIFO `KeyUpdate`, crash teardown |
+| `lib/web/server.aln` | `--acr` | `SO_REUSEPORT` multi-acceptor H1.1 & HTTPS server, WS/SSE upgrade, static bundles, rate limiting, `SocketBudget` |
+| `lib/web/h3_server.aln` | `--acr` | HTTP/3 (RFC 9114) server over pure-Alien QUIC (`ALPN "h3"`) |
+| `lib/web/unified.aln` | `--acr` | Single-port unified HTTP/1.1 + HTTP/2 + HTTP/3 AlienWeb server |
+| `lib/web/proxy.aln` | `--acr` | Reverse proxy, trusted-proxy extraction, load balancer, circuit breaker, and graceful drain |
+| `lib/web/rpc_net.aln` | `--acr` | Raw multiplexed `ALNR` v1 loopback-TCP server & client, HTTP-encapsulated client, `GOAWAY`/credit flow control |
+| `lib/web/live_acr.aln` | `--acr` | Atomic `LiveAdmissionController`, supervised live-view actors, Origin-checked WS/SSE bridge, commit-atomic sticky-gap CDC broker |
+| `lib/web/dev_host.aln` | `--acr` | Startup-manifest static & Wasm dev host with live ACR WebSocket hot-reload and SSE |
+| `lib/web/dev_reload.aln` | `--acr` | Dev-only loopback hot-reload WebSocket server (`alien-dev-v1`) |
+| `lib/web/data.aln` | `--acr` | Hardened MVCC `LeaseAuthority`, caller-verified reads, safe force-kill, inline TTL sweep, and AlienDB snapshot adapter |
+| `lib/web/wasm_rpc.aln` + `wasm_bridge.mjs` | `wasm32-web` | Pure-Alien browser `ALNR` v1 / `ABV1` client (`export-c` disjoint return contract, `<= 1 MiB` frames, view-refresh & bounded-concurrency JS bridge) |
 
 ### Phased Delivery Plan (Feature-Gated Conformance)
 
 | Milestone | Deliverables | Mandatory Verification & Benchmark Gates (Run Before Enabling Feature!) |
 |---|---|---|
-| **M0: Phase 0 Prerequisites & Verified Pure Core** | `lib/acr_huff.aln` + `acr_h3` QPACK Huffman decode; `--acr` support for `--caps` and `--check-contracts` (x64 + AArch64); `lib/exp/web/{types,proto,router,mw,html,aln_rpc,rpc_dsl,live}.aln`; `AlienWebSafety.lean` `HtmlEscapeSafety` wired into `make verify` & `run_verify.aln` | Stage-2 == Stage-3 fixed point, unchanged stock ELF byte-parity; all pure modules pass `--caps none --strict-types`; `alien-fmt --check`; `./build/alien-test --only 0` PASS; QPACK Huffman RFC vectors PASS; `--acr --caps`/`--check-contracts` pos+neg tests PASS; HTML XSS + `ABV1` DoS fuzz + Lean `HtmlEscapeSafety` (`0 sorry`) PASS |
-| **M1: Unified Multi-Protocol ACR Server & Pure-Alien RPC** | `lib/exp/web/{tls_split,h2_srv,server,rpc_net,ops}.aln`; H1.1 fast path + TLS ALPN (`h2`+`h1`) + WS/SSE + unary/server-stream gRPC + JSON-over-HTTP + JSON-RPC + bounded GraphQL + full `ALNR` v1 streaming + Alien-to-Alien H3; Lean `AlpnTlsSafety` + `AlnrStreamSafety` + `WebSessionProto`; W1, W2a/b, W3a/b/c, W6, W7 benchmarks + optimization loop | All protocol, smuggling, Rapid Reset, TLS split-ownership/crash, and cancel tests pass (`-O1`, `-O2`, `GC64K`, AArch64); Lean M1 proofs (`0 sorry`) PASS; W1-W3 & W6-W7 measured, optimized, and documented cleanly |
-| **M2: HTML SSR, Live Views, gRPC Client/Bidi & `wasm32-web` Client** | `lib/exp/web/{live_acr,cdc_broker,wasm_rpc}.aln` + `wasm_bridge.mjs`; gRPC client/bidi streaming on `h2_srv.aln`; Lean `LiveCdcFreshness` + `WebSessionProto` (live-view & bidi session extensions); W4 (SSR HTML) & W5 (Live-View WS fan-out) benchmarks + optimization; live Node v24 Wasm32 E2E test (plus headless browser check if present) | XSS/DOM/CSWSH/CSRF/atomic-admission tests 0 bypasses; live-view disconnect/gap/final-drop/overlap stress leak-free; Lean M2 proofs (`LiveCdcFreshness` + `WebSessionProto`, `0 sorry`) in both `make verify` and `./bench/verify/run_verify.aln` PASS; `wasm32-web` live RPC round-trip PASS; W4 & W5 beat matched baselines |
-| **M3: AlienDB/AlienDW Binding, Full-Stack DST & W8** | `lib/exp/web/{data,db_aliendb}.aln`; Lean `ReaderFenceLease`; deterministic virtual-time/transport DST (`ALIEN_ACR_SIM_SEED`); W8a/b/c end-to-end Web+RPC+DB benchmarks + optimization; full cross-model adversarial review + merge to `origin/main` | Complete `AlienWebSafety.lean` (`0 sorry`, `#print axioms` audited, incl. `ReaderFenceLease`) in both `make verify` and `./bench/verify/run_verify.aln` PASS; DST 100+ seeds 0 failures; W8 beats Go+SQLite3 & Node+SQLite3 on matched durability tiers; full `make check` + cross-model APPROVE + OSS provenance/hygiene scan PASS |
+| **M0: Phase 0 Prerequisites & Verified Pure Core** | `lib/acr_huff.aln` + `acr_h3` QPACK Huffman decode; `--acr` support for `--caps` and `--check-contracts` (x64 + AArch64); `lib/web/{types,proto,router,mw,html,aln_rpc,rpc_dsl,live}.aln`; `AlienWebSafety.lean` `HtmlEscapeSafety` wired into `make verify` & `run_verify.aln` | Stage-2 == Stage-3 fixed point, unchanged stock ELF byte-parity; all pure modules pass `--caps none --strict-types`; `alien-fmt --check`; `./build/alien-test --only 0` PASS; QPACK Huffman RFC vectors PASS; `--acr --caps`/`--check-contracts` pos+neg tests PASS; HTML XSS + `ABV1` DoS fuzz + Lean `HtmlEscapeSafety` (`0 sorry`) PASS |
+| **M1: Unified Multi-Protocol ACR Server & Pure-Alien RPC** | `lib/web/{tls_split,h2_srv,server,rpc_net,ops}.aln`; H1.1 fast path + TLS ALPN (`h2`+`h1`) + WS/SSE + unary/server-stream gRPC + JSON-over-HTTP + JSON-RPC + bounded GraphQL + full `ALNR` v1 streaming + Alien-to-Alien H3; Lean `AlpnTlsSafety` + `AlnrStreamSafety` + `WebSessionProto`; W1, W2a/b, W3a/b/c, W6, W7 benchmarks + optimization loop | All protocol, smuggling, Rapid Reset, TLS split-ownership/crash, and cancel tests pass (`-O1`, `-O2`, `GC64K`, AArch64); Lean M1 proofs (`0 sorry`) PASS; W1-W3 & W6-W7 measured, optimized, and documented cleanly |
+| **M2: HTML SSR, Live Views, gRPC Client/Bidi & `wasm32-web` Client** | `lib/web/{live_acr,cdc_broker,wasm_rpc}.aln` + `wasm_bridge.mjs`; gRPC client/bidi streaming on `h2_srv.aln`; Lean `LiveCdcFreshness` + `WebSessionProto` (live-view & bidi session extensions); W4 (SSR HTML) & W5 (Live-View WS fan-out) benchmarks + optimization; live Node v24 Wasm32 E2E test (plus headless browser check if present) | XSS/DOM/CSWSH/CSRF/atomic-admission tests 0 bypasses; live-view disconnect/gap/final-drop/overlap stress leak-free; Lean M2 proofs (`LiveCdcFreshness` + `WebSessionProto`, `0 sorry`) in both `make verify` and `./bench/verify/run_verify.aln` PASS; `wasm32-web` live RPC round-trip PASS; W4 & W5 beat matched baselines |
+| **M3: AlienDB/AlienDW Binding, Full-Stack DST & W8** | `lib/web/{data,db_aliendb}.aln`; Lean `ReaderFenceLease`; deterministic virtual-time/transport DST (`ALIEN_ACR_SIM_SEED`); W8a/b/c end-to-end Web+RPC+DB benchmarks + optimization; full cross-model adversarial review + merge to `origin/main` | Complete `AlienWebSafety.lean` (`0 sorry`, `#print axioms` audited, incl. `ReaderFenceLease`) in both `make verify` and `./bench/verify/run_verify.aln` PASS; DST 100+ seeds 0 failures; W8 beats Go+SQLite3 & Node+SQLite3 on matched durability tiers; full `make check` + cross-model APPROVE + OSS provenance/hygiene scan PASS |
 
 ---
 
-## Higher-Level Application Layer: AlienMVC (`exp.mvc`)
+## Higher-Level Application Layer: AlienMVC (`mvc`)
 
-For full-stack CRUD, forms, migrations, background jobs, and cross-platform live sync built directly on top of `exp.web` without weakening `SafeHtml` or session/CSRF invariants, see the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[AlienMVC Design](ALIEN-MVC-DESIGN.md)**, **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**, and **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**.
+For full-stack CRUD, forms, migrations, background jobs, and cross-platform live sync built directly on top of `web` without weakening `SafeHtml` or session/CSRF invariants, see the **[AlienMVC User Guide](ALIEN-MVC-GUIDE.md)**, **[AlienMVC Design](ALIEN-MVC-DESIGN.md)**, **[Universal AlienMVC Design](ALIEN-MVC-UNIVERSAL-DESIGN.md)**, and **[Alien App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**.

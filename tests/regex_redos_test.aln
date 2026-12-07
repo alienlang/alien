@@ -1,0 +1,99 @@
+;;; tests/regex_redos_test.aln -- Wall-clock ReDoS guard for lib/regex.aln (run with --strict-types --caps io)
+;;;
+;;; Times the classic catastrophic-backtracking patterns ((a+)+b, (a|aa)+b, (a*)*b, a?^30 a^30 and friends) on
+;;; 5000-byte inputs, where a backtracking engine needs exponential time, and requires each to finish in under
+;;; 25 ms (the best of 5 runs, so a loaded host does not fail the gate) plus a 50000-byte run under 250 ms. It also
+;;; requires nested zero-size repeats such as (?:(?:(?:){1000}){1000}){1000} to compile in under 1 ms (they once
+;;; took 1000^k emit steps). Prints one "[TIME]" line per case and "REDOS_OK" when every case is fast and correct.
+
+(import regex :as rx)
+(import result :as r)
+
+;; Compiled pattern p (the suite only uses valid patterns).
+(def- re ((p str)) -> rx/Regex
+  (match (rx/regex-compile p)
+    ((r/Ok v) v)
+    ((r/Err e) (error (cat "regex_redos_test: cannot compile " p ": " e)))))
+
+;; n copies of s.
+(def- rep ((s str) (n i64)) -> str
+  (string-join (rep-loop s n nil) ""))
+
+;; n copies of s prepended to acc.
+(def- rep-loop ((s str) (n i64) (acc (list str))) -> (list str)
+  (if (<= n 0) acc (rep-loop s (- n 1) (cons s acc))))
+
+;; Fastest of k timed runs of f in nanoseconds (each run must return want).
+(def- best-ns ((f (fn () bool)) (want bool) (k i64) (best i64) (ok bool)) -> (tuple i64 bool) !io
+  (if (<= k 0)
+    (vec best ok)
+    (let* ((t0 (sys-time-ns))
+           (v (funcall f))
+           (d (- (sys-time-ns) t0)))
+      (best-ns f want (- k 1) (if (< d best) d best) (and ok (eq v want))))))
+
+;; Times one case, prints its line and returns whether it was correct and under limit-us microseconds.
+(def- timed ((label str) (f (fn () bool)) (want bool) (limit-us i64)) -> bool !io
+  (let* ((res (best-ns f want 5 1000000000000000 t))
+         (us (/ (at res 0) 1000))
+         (ok (and (at res 1) (< us limit-us))))
+    (print (cat "[TIME] " label ": " (str us) " us (limit " (str limit-us) " us)" (if (at res 1) "" " WRONG RESULT")
+                (if ok "" " FAIL")))
+    ok))
+
+;; True when pattern p compiles.
+(def- compiles-p ((p str)) -> bool
+  (match (rx/regex-compile p)
+    ((r/Ok _v) t)
+    ((r/Err _e) nil)))
+
+;; Times compiling pattern p, which must succeed in under 1 ms.
+(def- timed-compile ((p str)) -> bool !io
+  (timed (cat "compile " p) (lambda () -> bool (compiles-p p)) t 1000))
+
+;; True when every element of xs holds.
+(def- all-true ((xs (list bool))) -> bool
+  (cond
+    ((null xs) t)
+    ((car xs) (all-true (cdr xs)))
+    (t nil)))
+
+;; Compile-time cases: nested zero-size repeats must collapse instead of expanding 1000^k times.
+(def- compile-cases () -> (list bool) !io
+  (list (timed-compile "(?:(?:(?:){1000}){1000}){1000}")
+        (timed-compile "(?:(?:(?:a{0}){1000}){1000}){1000}")
+        (timed-compile "(?:(?:(?:(?i)){1000}){1000}){1000}")
+        (timed-compile "(?:(?:(?:){1000}){1000}){1000,}")
+        (timed-compile "(?:(?:(?:){1000}){1000}){0,499}")
+        (timed-compile "a|(?:(?:(?:){1000}){1000}){1000}")
+        (timed-compile "(?:a(?:(?:){1000}){1000}){990}")))
+
+;; Runs every case (all of them, so one failure does not hide the others) and prints REDOS_OK or REDOS_FAIL.
+(def main () -> str !io
+  (let* ((a5k (rep "a" 5000))
+         (a50k (rep "a" 50000))
+         (opt30 (re (cat (rep "a?" 30) (rep "a" 30))))
+         (a29b (rep (cat (rep "a" 29) "b") 170))
+         (p1 (re "(a+)+b"))
+         (p2 (re "(a|aa)+b"))
+         (p3 (re "(a*)*b"))
+         (p4 (re "(x+x+)+y"))
+         (p5 (re "(\\w+\\s?)+$"))
+         (p6 (re "^(([a-z])+.)+[A-Z]([a-z])+$"))
+         (runtime (list (timed "(a+)+b match-p a^5000" (lambda () -> bool (rx/regex-match-p p1 a5k)) nil 25000)
+                        (timed "(a+)+b find a^5000" (lambda () -> bool (not (null (rx/regex-find p1 a5k)))) nil 25000)
+                        (timed "(a|aa)+b match-p a^5000" (lambda () -> bool (rx/regex-match-p p2 a5k)) nil 25000)
+                        (timed "(a|aa)+b find a^5000" (lambda () -> bool (not (null (rx/regex-find p2 a5k)))) nil 25000)
+                        (timed "(a*)*b match-p a^5000" (lambda () -> bool (rx/regex-match-p p3 a5k)) nil 25000)
+                        (timed "(a*)*b find a^5000" (lambda () -> bool (not (null (rx/regex-find p3 a5k)))) nil 25000)
+                        (timed "a?^30a^30 full-match a^30" (lambda () -> bool (rx/regex-full-match-p opt30 (rep "a" 30))) t 25000)
+                        (timed "a?^30a^30 full-match a^5000" (lambda () -> bool (rx/regex-full-match-p opt30 a5k)) nil 25000)
+                        (timed "a?^30a^30 find a^5000" (lambda () -> bool (not (null (rx/regex-find opt30 a5k)))) t 25000)
+                        (timed "a?^30a^30 match-p (a^29 b)^170" (lambda () -> bool (rx/regex-match-p opt30 a29b)) nil 25000)
+                        (timed "(x+x+)+y match-p x^5000" (lambda () -> bool (rx/regex-match-p p4 (rep "x" 5000))) nil 25000)
+                        (timed "(\\w+\\s?)+$ find a^4999!" (lambda () -> bool (not (null (rx/regex-find p5 (cat (rep "a" 4999) "!"))))) nil 25000)
+                        (timed "^(([a-z])+.)+[A-Z]([a-z])+$ full a^5000" (lambda () -> bool (rx/regex-full-match-p p6 a5k)) nil 25000)
+                        (timed "a* find-all b^5000 (5001 empty matches)" (lambda () -> bool (= (length (rx/regex-find-all (re "a*") (rep "b" 5000))) 5001)) t 25000)
+                        (timed "(a+)+b match-p a^50000" (lambda () -> bool (rx/regex-match-p p1 a50k)) nil 250000)))
+         (compiled (compile-cases)))
+    (if (and (all-true runtime) (all-true compiled)) "REDOS_OK" "REDOS_FAIL")))

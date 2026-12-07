@@ -4,8 +4,8 @@
 ;;; request shape (escaped duplicate keys, trailing objects, leading zeros). Pure: runs with --strict-types --caps none;
 ;;; main returns its marker.
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.iceberg_ext :as ie)
+(import dw.schema :as s)
+(import dw.iceberg_ext :as ie)
 
 ;; ---------------------------------------------------------------------------
 ;; Civil-date oracle

@@ -6,14 +6,14 @@
 
 (import result :as res)
 (import acr_http :as http)
-(import exp.web.types :as wt)
-(import exp.web.html :as html)
-(import exp.web.aml :as waml)
-(import exp.browser.limits :as lim)
-(import exp.browser.sec_url :as u)
-(import exp.browser.sec_validate :as sv)
-(import exp.browser.aml_bin :as ab)
-(import exp.browser.net_live :as nlive)
+(import web.types :as wt)
+(import web.html :as html)
+(import web.aml :as waml)
+(import browser.limits :as lim)
+(import browser.sec_url :as u)
+(import browser.sec_validate :as sv)
+(import browser.aml_bin :as ab)
+(import browser.net_live :as nlive)
 
 ;; Sample interactive Tier-1 AML document served via AlienWeb dual-serve (.amlb binary or HTML fallback).
 (def demo-aml-src () -> str
@@ -46,7 +46,7 @@
 (def- web-hdrs-to-map ((hs (list (pair str str))) (acc (map str str))) -> (map str str)
   (if (null hs) acc (web-hdrs-to-map (cdr hs) (put acc (car (car hs)) (cdr (car hs))))))
 
-;; Convert acr_http HttpReq headers into exp.web.types header pair list.
+;; Convert acr_http HttpReq headers into web.types header pair list.
 (def- req-hdrs-to-pairs ((hm any) (ks (list str)) (acc (list (pair str str)))) -> (list (pair str str))
   (if (null ks)
     (reverse acc)

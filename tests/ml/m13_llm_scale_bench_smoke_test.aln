@@ -16,16 +16,16 @@
 ;;;   ALIEN_BENCH_PY: required interpreter override when set; a broken override fails the test.
 ;;;   PYTHON3: optional interpreter hint for automatic discovery.
 
-(import exp.str :as strx)
-(import exp.sjson :as sjson)
-(import exp.sh :as sh)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.sampling :as samp)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.infer_engine :as eng)
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.sampling :as samp)
+(import ml.infer_model :as mdl)
+(import ml.infer_engine :as eng)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions and pure helpers

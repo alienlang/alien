@@ -5,15 +5,15 @@
 ;;; main returns 42 when every check passes.
 
 (import result :as res)
-(import exp.cidr :as cidr)
-(import exp.web.types :as wt)
-(import exp.web.otel :as otel)
-(import exp.web.html :as html)
-(import exp.mvc.core :as core)
-(import exp.mvc.types :as mt)
-(import exp.mvc.controller :as ctrl)
-(import exp.mvc.router :as router)
-(import exp.mvc.telemetry_core :as tc)
+(import cidr :as cidr)
+(import web.types :as wt)
+(import web.otel :as otel)
+(import web.html :as html)
+(import mvc.core :as core)
+(import mvc.types :as mt)
+(import mvc.controller :as ctrl)
+(import mvc.router :as router)
+(import mvc.telemetry_core :as tc)
 
 ;; Fail loudly with label if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool

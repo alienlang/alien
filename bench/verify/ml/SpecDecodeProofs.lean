@@ -1,5 +1,5 @@
 /- Exact correctness model for lossless speculative decoding in
-   `lib/exp/ml/spec_decode.aln` (`spec-decode-generate`, `spec-round-loop`,
+   `lib/ml/spec_decode.aln` (`spec-decode-generate`, `spec-round-loop`,
    `draft-propose-loop`, `verify-draft-loop`, `spec-sample-residual`).
 
    Pure Lean 4 `Init` only (no Mathlib). What is proved (0 sorry, 0 axiom, 0 admit):

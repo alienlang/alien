@@ -19,9 +19,9 @@
 ;;;      ALIEN_BENCH_ITERS (steps per measurement, default 40), ALIEN_BENCH_BATCHES (default "256,2048"),
 ;;;      ALIEN_BENCH_OUT (optional JSON results path).
 
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
 
 ;; Fails the benchmark with a label.
 (def- check ((label str) (ok bool)) -> bool

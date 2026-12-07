@@ -11,8 +11,8 @@
 ;;;      rt_proc_tab slot/fd leak checks.
 ;;; Usage: alien-run --lib-dir lib tests/kvm_pad64_run_vmm_test.aln [work-dir]
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Fail loudly when an assertion does not hold.
 (def- check ((ok bool) (msg str)) -> bool
@@ -207,7 +207,7 @@
 (def- producer-src () -> str
   (string-join
     (list
-      "(import exp.str :as s)"
+      "(import str :as s)"
       ""
       ";; Writes `n` copies of `chunk` to stdout."
       "(def- write-rep ((chunk str) (n i64)) -> nil !io"

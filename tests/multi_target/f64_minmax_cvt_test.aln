@@ -20,8 +20,8 @@
 ;;;      models 184/185 at Level B and rejects secret operands as floating-point timing sinks at both levels.
 ;;; Usage: ./tests/multi_target/f64_minmax_cvt_test.aln
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Prints one PASS/FAIL line and returns `ok`.
 (def- fmt-check ((label str) (ok bool)) -> bool !io

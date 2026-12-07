@@ -2,7 +2,7 @@
 #define ALIEN_ML_RT_CUDA_MOE_W4_TC_H
 
 /* -------------------------------------------------------------------------
- * Zero-repack tensor-core W4A16 grouped MoE expert kernels (Wave 6 trillion-scale turbo). lib/exp/ml/deepseek_r1_tp8.aln
+ * Zero-repack tensor-core W4A16 grouped MoE expert kernels (Wave 6 trillion-scale turbo). lib/ml/deepseek_r1_tp8.aln
  * (DeepSeek-V3 / R1 with 256 routed experts, Kimi-K2 with 384) drives them as the opt-in `tcmoe` engine mode for
  * batched decode (B >= 6) and for prefill.
  *

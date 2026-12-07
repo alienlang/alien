@@ -1,0 +1,569 @@
+;;; tests/linalg_test.aln -- Pure zero-capability strict test suite for linalg & linalg_decomp
+;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/linalg_test.aln --run main
+;;;
+;;; Verifies blocked SIMD GEMM (1c and pmap-vec), LU (factor/solve/det/inv), Cholesky (factor/solve),
+;;; Householder QR (factor/least-squares), symmetric eigendecomposition, thin SVD, rank, cond,
+;;; matrix utilities, Hilbert ill-conditioned matrices, rank-deficient/singular/non-SPD matrices,
+;;; rectangular shapes (m > n, m < n), 0x0/1x1 edge cases, and hostile input rejection (0 raises).
+
+(import linalg :as la)
+(import linalg_core :as lc)
+(import ml.bin_codec :as bc)
+(import result :as r)
+
+;; Fails the suite with msg when cond-v is nil.
+(def- assert-true ((cond-v bool) (msg str)) -> bool
+  (if cond-v t (error (cat "linalg_test FAIL: " msg))))
+
+;; Verifies a Result is Err.
+(def- (assert-err a) ((res (r/Result a str)) (msg str)) -> bool
+  (match res ((r/Err _e) t) ((r/Ok _v) (error (cat "linalg_test FAIL (expected Err): " msg)))))
+
+;; Unwraps an Ok Matrix or fails.
+(def- ok-m ((res (r/Result la/Matrix str)) (msg str)) -> la/Matrix
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok f64-vec or fails.
+(def- ok-v ((res (r/Result f64-vec str)) (msg str)) -> f64-vec
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok f64 or fails.
+(def- ok-f ((res (r/Result f64 str)) (msg str)) -> f64
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok i64 or fails.
+(def- ok-i ((res (r/Result i64 str)) (msg str)) -> i64
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok LuFactor or fails.
+(def- ok-lu ((res (r/Result la/LuFactor str)) (msg str)) -> la/LuFactor
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok QrFactor or fails.
+(def- ok-qr ((res (r/Result la/QrFactor str)) (msg str)) -> la/QrFactor
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok SymEigResult or fails.
+(def- ok-eig ((res (r/Result la/SymEigResult str)) (msg str)) -> la/SymEigResult
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok SvdResult or fails.
+(def- ok-svd ((res (r/Result la/SvdResult str)) (msg str)) -> la/SvdResult
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "linalg_test FAIL (" msg "): " e)))))
+
+;; Deterministic pseudo-random vector in [-1, 1).
+(def- gen-vec-loop ((dst !f64-vec) (i i64) (n i64) (seed i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0)))
+      (gen-vec-loop (f64-vec-set dst i v) (fx+ i 1) n s1))))
+
+;; Builds a deterministic random f64-vec of length n.
+(def- gen-vec ((n i64) (seed i64)) -> f64-vec
+  (gen-vec-loop (lc/alloc-zeros-f64 n) 0 n seed))
+
+;; Builds a deterministic m x n random Matrix.
+(def- gen-mat ((m i64) (n i64) (seed i64)) -> la/Matrix
+  (ok-m (la/mat-new m n (gen-vec (fx* m n) seed)) "gen-mat"))
+
+;; Builds an n x n Hilbert matrix H[i, j] = 1 / (i + j + 1).
+(def- hilbert-loop ((dst !f64-vec) (i i64) (j i64) (n i64)) -> f64-vec
+  (cond
+    ((fx>= i n) dst)
+    ((fx>= j n) (hilbert-loop dst (fx+ i 1) 0 n))
+    (t (hilbert-loop (f64-vec-set dst (fx+ (fx* i n) j) (f64/ 1.0 (f64 (fx+ (fx+ i j) 1)))) i (fx+ j 1) n))))
+
+;; Constructs the n x n Hilbert matrix.
+(def- make-hilbert ((n i64)) -> la/Matrix
+  (ok-m (la/mat-new n n (hilbert-loop (lc/alloc-zeros-f64 (fx* n n)) 0 0 n)) "hilbert"))
+
+;; Constructs a well-conditioned SPD matrix A^T A + n*I.
+(def- make-spd ((n i64) (seed i64)) -> la/Matrix
+  (let* ((a (gen-mat n n seed))
+         (at (ok-m (la/mat-transpose a) "at"))
+         (ata (ok-m (la/mat-mul at a) "ata"))
+         (id (ok-m (la/mat-scale (ok-m (la/mat-eye n) "eye") (f64 n)) "nI")))
+    (ok-m (la/mat-add ata id) "spd")))
+
+;; Builds a diagonal n x n Matrix from vector s.
+(def- make-diag-loop ((s f64-vec) (dst !f64-vec) (i i64) (n i64)) -> la/Matrix
+  (if (fx>= i n)
+    (ok-m (la/mat-new n n dst) "diag")
+    (make-diag-loop s (f64-vec-set dst (fx+ (fx* i n) i) (f64-vec-ref s i)) (fx+ i 1) n)))
+
+;; Permutes rows of a according to piv[0..n-1].
+(def- permute-rows-loop ((a la/Matrix) (piv i64-vec) (r i64) (n i64) (dst !f64-vec)) -> la/Matrix
+  (if (fx>= r n)
+    (ok-m (la/mat-new n n dst) "perm-rows")
+    (permute-rows-loop a piv (fx+ r 1) n
+      (lc/copy-f64-into (la/matrix-data a) (fx* (i64-vec-ref piv r) n) dst (fx* r n) 0 n))))
+
+;; Relative Frobenius error ||a - b||_F / max(1e-30, ||ref||_F).
+(def- rel-fro-err ((a la/Matrix) (b la/Matrix) (ref la/Matrix)) -> f64
+  (let ((num (ok-f (la/mat-norm-fro (ok-m (la/mat-sub a b) "sub")) "num"))
+        (den (ok-f (la/mat-norm-fro ref) "den")))
+    (f64/ num (if (f64> den 1.0e-30) den 1.0))))
+
+;; Euclidean 2-norm of vector v.
+(def- vec-norm2 ((v f64-vec)) -> f64 (f64sqrt (f64-vec-dot v v)))
+
+;; Verifies matrix utilities, norms, trace, transpose, dot, and 0x0 / 1x1 shapes.
+(def- test-utils () -> bool
+  (let* ((e0 (ok-m (la/mat-zeros 0 0) "0x0"))
+         (e05 (ok-m (la/mat-zeros 0 5) "0x5"))
+         (e50 (ok-m (la/mat-zeros 5 0) "5x0"))
+         (a (ok-m (la/mat-from-lists (list (list 1.0 -2.0 3.0) (list 4.0 5.0 -6.0))) "2x3"))
+         (at (ok-m (la/mat-transpose a) "aT"))
+         (att (ok-m (la/mat-transpose at) "aTT"))
+         (big (gen-mat 37 41 19))
+         (big-tt (ok-m (la/mat-transpose (ok-m (la/mat-transpose big) "bt")) "btt"))
+         (sq (ok-m (la/mat-from-lists (list (list 2.0 1.0) (list -3.0 5.0))) "2x2"))
+         (tiny (ok-m (la/mat-from-lists (list (list 3.0e-200 4.0e-200))) "tiny"))
+         (huge (ok-m (la/mat-from-lists (list (list 3.0e200 4.0e200))) "huge")))
+    (assert-true (f64= (ok-f (la/mat-norm-fro e0) "fro 0x0") 0.0) "fro 0x0")
+    (assert-true (f64= (ok-f (la/mat-norm-inf e0) "inf 0x0") 0.0) "inf 0x0")
+    (assert-true (f64= (ok-f (la/mat-trace e0) "tr 0x0") 0.0) "tr 0x0")
+    (assert-true (fx= (la/matrix-rows (ok-m (la/mat-mul e05 e50) "0x5*5x0")) 0) "0x5*5x0")
+    (assert-true (f64= (ok-f (la/mat-norm-fro (ok-m (la/mat-mul e50 e05) "5x0*0x5")) "fro 5x5 zero") 0.0) "5x0*0x5")
+    (assert-true (f64= (rel-fro-err a att a) 0.0) "transpose involution 2x3")
+    (assert-true (f64= (rel-fro-err big big-tt big) 0.0) "transpose blocked 37x41")
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-norm-inf a) "inf 2x3") 15.0)) 1.0e-14) "norm-inf")
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-trace sq) "trace") 7.0)) 1.0e-14) "trace")
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-dot sq sq) "dot") 39.0)) 1.0e-14) "mat-dot")
+    (assert-true (f64< (lc/f64-abs (f64- (f64/ (ok-f (la/mat-norm-fro tiny) "tiny fro") 5.0e-200) 1.0)) 1.0e-13) "tiny fro")
+    (assert-true (f64< (lc/f64-abs (f64- (f64/ (ok-f (la/mat-norm-fro huge) "huge fro") 5.0e200) 1.0)) 1.0e-13) "huge fro")))
+
+;; Naive triple-loop GEMM cell (i, j) for reference comparison.
+(def- ref-gemm-cell ((ad f64-vec) (bd f64-vec) (i i64) (j i64) (k i64) (kk i64) (n i64) (acc f64)) -> f64
+  (if (fx>= k kk)
+    acc
+    (ref-gemm-cell ad bd i j (fx+ k 1) kk n
+      (f64+ acc (f64* (f64-vec-ref ad (fx+ (fx* i kk) k)) (f64-vec-ref bd (fx+ (fx* k n) j)))))))
+
+;; Builds reference triple-loop GEMM matrix.
+(def- ref-gemm-loop ((ad f64-vec) (bd f64-vec) (dst !f64-vec) (i i64) (j i64) (m i64) (kk i64) (n i64)) -> la/Matrix
+  (cond
+    ((fx>= i m) (ok-m (la/mat-new m n dst) "ref-gemm"))
+    ((fx>= j n) (ref-gemm-loop ad bd dst (fx+ i 1) 0 m kk n))
+    (t (ref-gemm-loop ad bd (f64-vec-set dst (fx+ (fx* i n) j) (ref-gemm-cell ad bd i j 0 kk n 0.0))
+         i (fx+ j 1) m kk n))))
+
+;; Verifies GEMM sequential (small-K axpy & tiled dot) and parallel pmap-vec paths.
+(def- test-gemm () -> bool
+  (let* ((a1 (gen-mat 19 7 11))
+         (b1 (gen-mat 7 23 12))
+         (c1 (ok-m (la/mat-mul a1 b1) "mul 19x7x23"))
+         (r1 (ref-gemm-loop (la/matrix-data a1) (la/matrix-data b1) (lc/alloc-zeros-f64 (fx* 19 23)) 0 0 19 7 23))
+         (a2 (gen-mat 37 29 21))
+         (b2 (gen-mat 29 41 22))
+         (c2 (ok-m (la/mat-mul a2 b2) "mul 37x29x41"))
+         (r2 (ref-gemm-loop (la/matrix-data a2) (la/matrix-data b2) (lc/alloc-zeros-f64 (fx* 37 41)) 0 0 37 29 41))
+         (a3 (gen-mat 96 80 31))
+         (b3 (gen-mat 80 72 32))
+         (c3 (ok-m (la/mat-mul a3 b3) "mul 96x80x72"))
+         (c3p (ok-m (la/mat-mul-par a3 b3) "mul-par 96x80x72")))
+    (assert-true (f64< (rel-fro-err c1 r1 r1) 1.0e-13) "gemm axpy path")
+    (assert-true (f64< (rel-fro-err c2 r2 r2) 1.0e-13) "gemm tiled dot path")
+    (assert-true (f64< (rel-fro-err c3 c3p c3) 1.0e-12) "gemm 1c vs par")))
+
+;; Catches uneven column-band boundaries above the parallel cutoff by comparing raw IEEE-754 bits.
+(def- test-gemm-column-bands () -> bool
+  (let* ((a (gen-mat 385 387 33))
+         (b (gen-mat 387 389 34))
+         (seq (la/matrix-data (ok-m (la/mat-mul a b) "mul 385x387x389")))
+         (par (la/matrix-data (ok-m (la/mat-mul-par a b) "mul-par 385x387x389"))))
+    (assert-true (equal (bc/u8-vec-to-bytes (bc/pack-f64-vec-le seq))
+                        (bc/u8-vec-to-bytes (bc/pack-f64-vec-le par)))
+      "gemm 385x387x389 column bands must match bit-for-bit")))
+
+;; Verifies LU factorization, solve, multi-RHS solve, det, and inverse across random, Hilbert, and singular inputs.
+(def- test-lu () -> bool
+  (let* ((check-lu-mat
+           (lambda ((a la/Matrix) (seed i64) (tol-solve f64) (label str)) -> bool
+             (let* ((n (la/matrix-rows a))
+                    (luf (ok-lu (la/lu a) label))
+                    (pa (permute-rows-loop a (la/lufactor-piv luf) 0 n (lc/alloc-zeros-f64 (fx* n n))))
+                    (lprod (ok-m (la/mat-mul (la/lufactor-l luf) (la/lufactor-u luf)) "L*U"))
+                    (rhs (gen-vec n seed))
+                    (x (ok-v (la/lu-solve a rhs) label))
+                    (ax (ok-v (la/mat-vec-mul a x) "A*x"))
+                    (res (f64/ (vec-norm2 (f64-vec-axpy -1.0 rhs ax)) (vec-norm2 rhs))))
+               (assert-true (f64< (rel-fro-err pa lprod a) 1.0e-12) (cat "||PA-LU|| " label))
+               (assert-true (f64< res tol-solve) (cat "||Ax-b|| " label)))))
+         (a1 (ok-m (la/mat-from-lists (list (list 3.5))) "1x1"))
+         (p3 (ok-m (la/mat-from-lists (list (list 0.0 2.0 1.0) (list 1.0 1.0 2.0) (list 2.0 3.0 5.0))) "piv3"))
+         (a64 (gen-mat 64 64 101))
+         (b64 (gen-mat 64 64 102))
+         (h6 (make-hilbert 6))
+         (h8 (make-hilbert 8))
+         (sing (ok-m (la/mat-from-lists (list (list 1.0 2.0 3.0) (list 4.0 5.0 6.0) (list 7.0 8.0 9.0))) "sing"))
+         (luf-s (ok-lu (la/lu sing) "lu sing"))
+         (pa-s (permute-rows-loop sing (la/lufactor-piv luf-s) 0 3 (lc/alloc-zeros-f64 9)))
+         (lu-s (ok-m (la/mat-mul (la/lufactor-l luf-s) (la/lufactor-u luf-s)) "LU sing"))
+         (inv16 (ok-m (la/mat-inv (gen-mat 16 16 404)) "inv16"))
+         (m16 (gen-mat 16 16 404))
+         (id16 (ok-m (la/mat-eye 16) "eye16"))
+         (mrhs (gen-mat 16 4 405))
+         (xmat (ok-m (la/lu-solve-mat m16 mrhs) "lu-solve-mat")))
+    (funcall check-lu-mat a1 1 1.0e-14 "1x1")
+    (funcall check-lu-mat p3 2 1.0e-13 "piv3")
+    (funcall check-lu-mat a64 3 1.0e-11 "64x64")
+    (funcall check-lu-mat h6 4 1.0e-8 "hilbert6")
+    (funcall check-lu-mat h8 5 1.0e-5 "hilbert8")
+    ;; Exact det(p3) = -1, det(0x0) = 1, det(sing) = 0, det(A*B) == det(A)*det(B)
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-det p3) "det p3") -1.0)) 1.0e-13) "det p3 == -1")
+    (assert-true (f64= (ok-f (la/mat-det (ok-m (la/mat-zeros 0 0) "0x0")) "det 0x0") 1.0) "det 0x0 == 1")
+    (assert-true (f64< (lc/f64-abs (ok-f (la/mat-det sing) "det sing")) 1.0e-13) "det sing == 0")
+    (assert-true (f64< (rel-fro-err pa-s lu-s sing) 1.0e-13) "lu singular PA == LU")
+    (assert-err (la/lu-solve sing (f64-vec-from-list (list 1.0 2.0 3.0))) "lu-solve singular")
+    (assert-err (la/mat-inv sing) "mat-inv singular")
+    (assert-true (f64< (rel-fro-err (ok-m (la/mat-mul m16 inv16) "A*Ainv") id16 id16) 1.0e-12) "A*A^-1 == I")
+    (assert-true (f64< (rel-fro-err (ok-m (la/mat-mul m16 xmat) "A*X") mrhs mrhs) 1.0e-12) "lu-solve-mat")
+    (let* ((d1 (ok-f (la/mat-det m16) "d1"))
+           (m16b (gen-mat 16 16 406))
+           (d2 (ok-f (la/mat-det m16b) "d2"))
+           (d12 (ok-f (la/mat-det (ok-m (la/mat-mul m16 m16b) "AB")) "d12")))
+      (assert-true (f64< (f64/ (lc/f64-abs (f64- d12 (f64* d1 d2))) (lc/f64-abs d12)) 1.0e-11) "det(AB)=det(A)det(B)"))))
+
+;; Verifies Cholesky factorization/solve on SPD matrices and Err on non-SPD/asymmetric matrices.
+(def- test-chol () -> bool
+  (let* ((spd1 (ok-m (la/mat-from-lists (list (list 9.0))) "spd1"))
+         (spd64 (make-spd 64 201))
+         (h6 (make-hilbert 6))
+         (l1 (ok-m (la/chol spd1) "chol 1"))
+         (l64 (ok-m (la/chol spd64) "chol 64"))
+         (lh6 (ok-m (la/chol h6) "chol H6"))
+         (rhs64 (gen-vec 64 202))
+         (x64 (ok-v (la/chol-solve spd64 rhs64) "chol-solve 64"))
+         (res64 (f64/ (vec-norm2 (f64-vec-axpy -1.0 rhs64 (ok-v (la/mat-vec-mul spd64 x64) "ax"))) (vec-norm2 rhs64)))
+         (indef (ok-m (la/mat-from-lists (list (list 1.0 2.0) (list 2.0 1.0))) "indef"))
+         (asym (ok-m (la/mat-from-lists (list (list 4.0 1.0) (list 0.0 4.0))) "asym"))
+         (negd (ok-m (la/mat-from-lists (list (list -1.0 0.0) (list 0.0 1.0))) "negd")))
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-get l1 0 0) "l1") 3.0)) 1.0e-14) "chol 1x1")
+    (assert-true (f64< (rel-fro-err spd64 (ok-m (la/mat-mul l64 (ok-m (la/mat-transpose l64) "lt")) "LLt") spd64) 1.0e-12)
+      "chol 64 ||A - LLt||")
+    (assert-true (f64< (rel-fro-err h6 (ok-m (la/mat-mul lh6 (ok-m (la/mat-transpose lh6) "lt")) "LLt") h6) 1.0e-12)
+      "chol H6 ||A - LLt||")
+    (assert-true (f64< res64 1.0e-12) "chol-solve 64 residual")
+    (assert-err (la/chol indef) "chol indefinite")
+    (assert-err (la/chol asym) "chol asymmetric")
+    (assert-err (la/chol negd) "chol negative diag")
+    (assert-err (la/chol-solve indef (f64-vec-from-list (list 1.0 2.0))) "chol-solve non-SPD")))
+
+;; Verifies QR factorization (square, tall, wide, Hilbert, rank-deficient) and overdetermined least-squares qr-solve.
+(def- test-qr () -> bool
+  (let* ((check-qr
+           (lambda ((a la/Matrix) (label str)) -> bool
+             (let* ((m (la/matrix-rows a))
+                    (n (la/matrix-cols a))
+                    (k (if (fx< m n) m n))
+                    (qrf (ok-qr (la/qr a) label))
+                    (q (la/qrfactor-q qrf))
+                    (rm (la/qrfactor-r qrf))
+                    (qtq (ok-m (la/mat-mul (ok-m (la/mat-transpose q) "qt") q) "QtQ"))
+                    (idk (ok-m (la/mat-eye k) "Ik")))
+               (assert-true (and (fx= (la/matrix-rows q) m) (fx= (la/matrix-cols q) k)) (cat "Q dims " label))
+               (assert-true (and (fx= (la/matrix-rows rm) k) (fx= (la/matrix-cols rm) n)) (cat "R dims " label))
+               (assert-true (f64< (rel-fro-err a (ok-m (la/mat-mul q rm) "QR") a) 1.0e-12) (cat "||A-QR|| " label))
+               (assert-true (f64< (ok-f (la/mat-norm-fro (ok-m (la/mat-sub qtq idk) "QtQ-I")) "qtq") 1.0e-12)
+                 (cat "||QtQ-I|| " label)))))
+         (tall (gen-mat 40 12 301))
+         (wide (gen-mat 12 40 302))
+         (sq64 (gen-mat 64 64 303))
+         (h8 (make-hilbert 8))
+         (z4 (ok-m (la/mat-zeros 4 4) "z4"))
+         (rhs-tall (gen-vec 40 304))
+         (xls (ok-v (la/qr-solve tall rhs-tall) "qr-solve tall"))
+         (rvec (f64-vec-axpy -1.0 rhs-tall (ok-v (la/mat-vec-mul tall xls) "Ax")))
+         (at-r (ok-v (la/mat-vec-mul (ok-m (la/mat-transpose tall) "At") rvec) "At(Ax-b)")))
+    (funcall check-qr (ok-m (la/mat-zeros 0 0) "0x0") "0x0")
+    (funcall check-qr (ok-m (la/mat-from-lists (list (list -7.0))) "1x1") "1x1")
+    (funcall check-qr tall "40x12")
+    (funcall check-qr wide "12x40")
+    (funcall check-qr sq64 "64x64")
+    (funcall check-qr h8 "hilbert8")
+    (funcall check-qr z4 "zeros4")
+    ;; Normal equations A^T (A x - b) == 0 for least-squares optimum
+    (assert-true (f64< (f64/ (vec-norm2 at-r) (vec-norm2 rhs-tall)) 1.0e-11) "qr-solve normal eq")
+    (assert-err (la/qr-solve wide (gen-vec 12 305)) "qr-solve wide m<n")
+    (assert-err (la/qr-solve z4 (gen-vec 4 306)) "qr-solve rank-deficient")))
+
+;; Checks non-decreasing (asc-p = t) or non-increasing (asc-p = nil) order of vector v.
+(def- sorted-p ((v f64-vec) (i i64) (n i64) (asc-p bool)) -> bool
+  (if (fx>= i (fx- n 1))
+    t
+    (let ((a (f64-vec-ref v i))
+          (b (f64-vec-ref v (fx+ i 1))))
+      (if (if asc-p (not (f64> a b)) (not (f64< a b)))
+        (sorted-p v (fx+ i 1) n asc-p)
+        nil))))
+
+;; Verifies symmetric eigendecomposition on 0x0, 1x1, identity, Hilbert, and random 64x64 symmetric matrices.
+(def- test-sym-eig () -> bool
+  (let* ((check-eig
+           (lambda ((a la/Matrix) (label str)) -> bool
+             (let* ((n (la/matrix-rows a))
+                    (er (ok-eig (la/sym-eig a) label))
+                    (vals (la/symeigresult-values er))
+                    (v (la/symeigresult-vectors er))
+                    (d (make-diag-loop vals (lc/alloc-zeros-f64 (fx* n n)) 0 n))
+                    (rec (ok-m (la/mat-mul (ok-m (la/mat-mul v d) "VD") (ok-m (la/mat-transpose v) "Vt")) "VDVt"))
+                    (vtv (ok-m (la/mat-mul (ok-m (la/mat-transpose v) "Vt") v) "VtV"))
+                    (id (ok-m (la/mat-eye n) "I")))
+               (assert-true (sorted-p vals 0 n t) (cat "eig sorted " label))
+               (assert-true (f64< (rel-fro-err a rec a) 1.0e-12) (cat "||A-VDVt|| " label))
+               (assert-true (f64< (ok-f (la/mat-norm-fro (ok-m (la/mat-sub vtv id) "VtV-I")) "vtv") 1.0e-12)
+                 (cat "||VtV-I|| " label)))))
+         (e0 (ok-eig (la/sym-eig (ok-m (la/mat-zeros 0 0) "0x0")) "eig 0x0"))
+         (e1 (ok-eig (la/sym-eig (ok-m (la/mat-from-lists (list (list -4.25))) "1x1")) "eig 1x1"))
+         (asym (ok-m (la/mat-from-lists (list (list 1.0 2.0) (list 3.0 4.0))) "asym")))
+    (assert-true (fx= (f64-vec-len (la/symeigresult-values e0)) 0) "eig 0x0 len")
+    (assert-true (f64= (f64-vec-ref (la/symeigresult-values e1) 0) -4.25) "eig 1x1 val")
+    (funcall check-eig (ok-m (la/mat-eye 8) "I8") "eye8")
+    (funcall check-eig (ok-m (la/mat-zeros 5 5) "Z5") "zeros5")
+    (funcall check-eig (make-hilbert 8) "hilbert8")
+    (funcall check-eig (make-spd 64 501) "spd64")
+    (assert-err (la/sym-eig asym) "sym-eig asymmetric")
+    (assert-err (la/sym-eig (gen-mat 3 4 502)) "sym-eig rectangular")))
+
+;; Verifies thin SVD, mat-rank, and mat-cond across square, tall, wide, Hilbert, rank-deficient, and zero matrices.
+(def- test-svd-rank-cond () -> bool
+  (let* ((check-svd
+           (lambda ((a la/Matrix) (label str)) -> bool
+             (let* ((m (la/matrix-rows a))
+                    (n (la/matrix-cols a))
+                    (k (if (fx< m n) m n))
+                    (sv (ok-svd (la/svd a) label))
+                    (u (la/svdresult-u sv))
+                    (s (la/svdresult-s sv))
+                    (vt (la/svdresult-vt sv))
+                    (sd (make-diag-loop s (lc/alloc-zeros-f64 (fx* k k)) 0 k))
+                    (rec (ok-m (la/mat-mul (ok-m (la/mat-mul u sd) "US") vt) "USVt"))
+                    (utu (ok-m (la/mat-mul (ok-m (la/mat-transpose u) "Ut") u) "UtU"))
+                    (vvt (ok-m (la/mat-mul vt (ok-m (la/mat-transpose vt) "V")) "VtV"))
+                    (idk (ok-m (la/mat-eye k) "Ik")))
+               (assert-true (sorted-p s 0 k nil) (cat "svd sorted " label))
+               (assert-true (f64< (rel-fro-err a rec a) 1.0e-11) (cat "||A-USVt|| " label))
+               (assert-true (f64< (ok-f (la/mat-norm-fro (ok-m (la/mat-sub utu idk) "UtU-I")) "utu") 1.0e-11)
+                 (cat "||UtU-I|| " label))
+               (assert-true (f64< (ok-f (la/mat-norm-fro (ok-m (la/mat-sub vvt idk) "VtV-I")) "vvt") 1.0e-11)
+                 (cat "||VVt-I|| " label)))))
+         ;; Explicit rank-2 10x10 matrix: U10x2 * V2x10
+         (r2 (ok-m (la/mat-mul (gen-mat 10 2 601) (gen-mat 2 10 602)) "rank2"))
+         (z5 (ok-m (la/mat-zeros 5 5) "zeros5"))
+         (diag3 (ok-m (la/mat-from-lists (list (list 10.0 0.0 0.0) (list 0.0 2.0 0.0) (list 0.0 0.0 0.5))) "diag3")))
+    (funcall check-svd (ok-m (la/mat-zeros 0 0) "0x0") "0x0")
+    (funcall check-svd (ok-m (la/mat-from-lists (list (list -5.0))) "1x1") "1x1")
+    (funcall check-svd (gen-mat 32 10 603) "tall 32x10")
+    (funcall check-svd (gen-mat 10 32 604) "wide 10x32")
+    (funcall check-svd (make-hilbert 8) "hilbert8")
+    (funcall check-svd r2 "rank2 10x10")
+    (funcall check-svd z5 "zeros5")
+    (funcall check-svd (gen-mat 64 64 605) "64x64")
+    (assert-true (fx= (ok-i (la/mat-rank r2) "rank r2") 2) "rank == 2")
+    (assert-true (fx= (ok-i (la/mat-rank z5) "rank z5") 0) "rank zeros == 0")
+    (assert-true (fx= (ok-i (la/mat-rank diag3) "rank diag3") 3) "rank diag3 == 3")
+    (assert-true (fx= (ok-i (la/mat-rank-tol diag3 1.0) "rank tol=1") 2) "rank-tol == 2")
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-cond diag3) "cond diag3") 20.0)) 1.0e-12) "cond == 20")
+    (assert-true (f64> (ok-f (la/mat-cond r2) "cond r2") 1.0e14) "cond rank-2 > 1e14")
+    (assert-true (not (lc/f64-finite-p (ok-f (la/mat-cond z5) "cond zeros"))) "cond zeros is +inf")
+    (let ((ds (ok-m (la/mat-from-lists (list (list 3.0 0.0) (list 0.0 0.0))) "ds")))
+      (assert-true (not (lc/f64-finite-p (ok-f (la/mat-cond ds) "cond diag-sing"))) "cond diag(3,0) is +inf"))))
+
+;; Verifies hostile, invalid, mismatched, oversized, and non-finite inputs return Err with zero raises.
+(def- test-hostile () -> bool
+  (let* ((emp (f64-vec-from-list nil))
+         (v4 (f64-vec-from-list (list 1.0 2.0 3.0 4.0)))
+         (vnan (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0) 3.0 4.0)))
+         (vinf (f64-vec-from-list (list 1.0 (f64/ 1.0 0.0) 3.0 4.0)))
+         (vbig (f64-vec-from-list (list 1.0e308 1.0e308)))
+         (m22 (ok-m (la/mat-new 2 2 v4) "m22"))
+         (m23 (ok-m (la/mat-zeros 2 3) "m23")))
+    (assert-err (la/mat-new -1 2 emp) "neg rows")
+    (assert-err (la/mat-new 2 -1 emp) "neg cols")
+    (assert-err (la/mat-new 100000 100000 emp) "overflow dims")
+    (assert-err (la/mat-new 2 2 emp) "len mismatch")
+    (assert-err (la/mat-new 2 2 vnan) "nan data")
+    (assert-err (la/mat-new 2 2 vinf) "inf data")
+    ;; Finite overflow of f64-vec-sum must fall back to exact element scan and accept finite values
+    (assert-true (r/ok-p (la/mat-new 1 2 vbig)) "finite 1e308+1e308 accepted")
+    (assert-err (la/mat-zeros -2 3) "zeros neg")
+    (assert-err (la/mat-zeros 100000 100000) "zeros overflow")
+    (assert-err (la/mat-eye -1) "eye neg")
+    (assert-err (la/mat-eye 5000) "eye over max")
+    (assert-err (la/mat-from-lists (list (list 1.0 2.0) (list 3.0))) "ragged lists")
+    (assert-err (la/mat-from-lists (list (list (f64/ 0.0 0.0)))) "nan list")
+    (assert-err (la/mat-get m22 -1 0) "get neg")
+    (assert-err (la/mat-get m22 2 0) "get oob")
+    (assert-err (la/mat-add m22 m23) "add mismatch")
+    (assert-err (la/mat-sub m22 m23) "sub mismatch")
+    (assert-err (la/mat-scale m22 (f64/ 0.0 0.0)) "scale nan")
+    (assert-err (la/mat-dot m22 m23) "dot mismatch")
+    (assert-err (la/mat-trace m23) "trace rect")
+    (assert-err (la/mat-mul m23 m22) "mul mismatch")
+    (assert-err (la/mat-vec-mul m22 v4) "mv mismatch")
+    (assert-err (la/lu m23) "lu rect")
+    (assert-err (la/lu-solve m22 v4) "lu-solve len mismatch")
+    (assert-err (la/lu-solve m22 (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0)))) "lu-solve nan rhs")
+    (assert-err (la/mat-cond (ok-m (la/mat-zeros 0 0) "0x0")) "cond empty")
+    (assert-err (la/mat-rank-tol m22 -1.0) "rank neg tol")
+    (assert-err (la/mat-rank-tol m22 (f64/ 0.0 0.0)) "rank nan tol")
+    ;; M2: zero-column oversized rows rejected cleanly (zero crash/OOM)
+    (assert-err (la/mat-new 40000000 0 emp) "M2 mat-new 40M x 0")
+    (assert-err (la/mat-new 0 40000000 emp) "M2 mat-new 0 x 40M")
+    (assert-err (la/mat-vec-mul (la/make-matrix 40000000 0 emp) emp) "M2 forged mat-vec-mul 40M x 0")
+    ;; M6: small-scale asymmetric matrices must be rejected (no absolute 1e-12 floor)
+    (let ((as1 (ok-m (la/mat-from-lists (list (list 1.0e-14 9.0e-13 0.0) (list 0.0 2.0e-14 0.0) (list 0.0 0.0 3.0e-14))) "as1"))
+          (as2 (ok-m (la/mat-from-lists (list (list 1.0e-20 5.0e-13) (list 0.0 1.0e-20))) "as2")))
+      (assert-err (la/sym-eig as1) "M6 sym-eig asym 1e-14")
+      (assert-err (la/chol as2) "M6 chol asym 1e-20"))
+    ;; LOW: consistent overflow Err for mat-dot, mat-norm-inf, mat-trace
+    (let ((big2 (ok-m (la/mat-from-lists (list (list 1.0e308 1.0e308) (list 1.0e308 1.0e308))) "big2")))
+      (assert-err (la/mat-dot big2 big2) "mat-dot overflow")
+      (assert-err (la/mat-norm-inf big2) "mat-norm-inf overflow")
+      (assert-err (la/mat-trace big2) "mat-trace overflow"))))
+
+;; Regression tests for H1 (SVD 1e77/1e200/1e-200), H2 (QR 1e200/1e-160), H3 (sym-eig 1e200/1e-155),
+;; M5 (non-singular extreme-scale / col-scaled solves), mat-det overflow, and mat-mul-par bitwise parity.
+(def- test-review-regressions () -> bool
+  (let* (;; H1: SVD, rank, cond at 1e77, 1e200, 1e-200
+         (a77 (ok-m (la/mat-from-lists (list (list 1.0e77 2.0e77) (list 3.0e77 4.0e77))) "a77"))
+         (s77 (ok-svd (la/svd a77) "H1 svd 1e77"))
+         (sv77 (la/svdresult-s s77))
+         (c77 (ok-f (la/mat-cond a77) "H1 cond 1e77"))
+         (g3 (gen-mat 3 3 911))
+         (s200 (ok-svd (la/svd (ok-m (la/mat-scale g3 1.0e200) "g3*1e200")) "H1 svd 1e200"))
+         (im200 (ok-m (la/mat-scale (ok-m (la/mat-eye 3) "I3") 1.0e-200) "1e-200*I3"))
+         (ip200 (ok-m (la/mat-scale (ok-m (la/mat-eye 3) "I3") 1.0e200) "1e200*I3"))
+         ;; H2: QR at 1e200, 1e-160, and qr-solve at 1e155
+         (a200 (ok-m (la/mat-from-lists (list (list 1.0e200 2.0e200) (list 3.0e200 4.0e200))) "a200"))
+         (qr200 (ok-qr (la/qr a200) "H2 qr 1e200"))
+         (am160 (ok-m (la/mat-from-lists (list (list 1.0e-160 2.0e-160) (list 3.0e-160 4.0e-160))) "am160"))
+         (qrm160 (ok-qr (la/qr am160) "H2 qr 1e-160"))
+         (a155 (ok-m (la/mat-from-lists (list (list 2.0e155 1.0e155) (list 1.0e155 3.0e155))) "a155"))
+         (xq155 (ok-v (la/qr-solve a155 (f64-vec-from-list (list 5.0 10.0))) "H2 qr-solve 1e155"))
+         ;; H3: sym-eig at 1e200 and 1e-155
+         (s3 (ok-m (la/mat-from-lists (list (list 2.0 1.0 1.0) (list 1.0 2.0 1.0) (list 1.0 1.0 2.0))) "s3"))
+         (e200 (la/symeigresult-values (ok-eig (la/sym-eig (ok-m (la/mat-scale s3 1.0e200) "s3*1e200")) "H3 eig 1e200")))
+         (em155 (la/symeigresult-values (ok-eig (la/sym-eig (ok-m (la/mat-scale s3 1.0e-155) "s3*1e-155")) "H3 eig 1e-155")))
+         ;; M5: non-singular diag(1, 1e-16), diag(1e100, 1e-100, 1), and col-scaled QR
+         (d16 (ok-m (la/mat-from-lists (list (list 1.0 0.0) (list 0.0 1.0e-16))) "d16"))
+         (xd16 (ok-v (la/lu-solve d16 (f64-vec-from-list (list 1.0 1.0))) "M5 lu diag 1e-16"))
+         (d100 (ok-m (la/mat-from-lists (list (list 1.0e100 0.0 0.0) (list 0.0 1.0e-100 0.0) (list 0.0 0.0 1.0))) "d100"))
+         (inv100 (ok-m (la/mat-inv d100) "M5 inv diag 1e100"))
+         (qcs (ok-m (la/mat-from-lists (list (list 1.0e6 0.0) (list 0.0 1.0e-9) (list 1.0e6 1.0e-9))) "qcs"))
+         (xqcs (ok-v (la/qr-solve qcs (f64-vec-from-list (list 1.0 1.0 2.0))) "M5 qr col-scaled"))
+         ;; LOW: mat-det intermediate overflow & mat-mul == mat-mul-par bitwise parity
+         (d4 (ok-m (la/mat-from-lists (list (list 1.0e200 0.0 0.0 0.0) (list 0.0 1.0e200 0.0 0.0)
+                                            (list 0.0 0.0 1.0e-200 0.0) (list 0.0 0.0 0.0 1.0e-200))) "d4"))
+         (m64a (gen-mat 64 64 951))
+         (m64b (gen-mat 64 64 952))
+         (c-seq (ok-m (la/mat-mul m64a m64b) "c-seq"))
+         (c-par (ok-m (la/mat-mul-par m64a m64b) "c-par")))
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (f64-vec-ref sv77 0) 5.464985704219043e77)) 5.464985704219043e77) 1.0e-13) "H1 svd 1e77 s0")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- c77 14.933034373659252)) 14.933034373659252) 1.0e-12) "H1 cond 1e77")
+    (assert-true (lc/f64-vec-all-finite-p (la/svdresult-s s200)) "H1 svd 1e200 finite")
+    (assert-true (fx= (ok-i (la/mat-rank im200) "rank 1e-200") 3) "H1 rank 1e-200 == 3")
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-cond im200) "cond 1e-200") 1.0)) 1.0e-13) "H1 cond 1e-200 == 1")
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-cond ip200) "cond 1e200") 1.0)) 1.0e-13) "H1 cond 1e200 == 1")
+    (assert-true (f64< (rel-fro-err a200 (ok-m (la/mat-mul (la/qrfactor-q qr200) (la/qrfactor-r qr200)) "q*r 200") a200) 1.0e-13) "H2 qr 1e200 recon")
+    (assert-true (f64< (rel-fro-err am160 (ok-m (la/mat-mul (la/qrfactor-q qrm160) (la/qrfactor-r qrm160)) "q*r -160") am160) 1.0e-13) "H2 qr 1e-160 recon")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (f64-vec-ref xq155 0) 1.0e-155)) 1.0e-155) 1.0e-13) "H2 qr-solve 1e155")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (f64-vec-ref e200 2) 4.0e200)) 4.0e200) 1.0e-13) "H3 sym-eig 1e200")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (f64-vec-ref em155 2) 4.0e-155)) 4.0e-155) 1.0e-13) "H3 sym-eig 1e-155")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (f64-vec-ref xd16 1) 1.0e16)) 1.0e16) 1.0e-14) "M5 lu-solve 1e-16")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (ok-f (la/mat-get inv100 1 1) "inv100") 1.0e100)) 1.0e100) 1.0e-14) "M5 inv 1e100")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (f64-vec-ref xqcs 0) 1.0e-6)) 1.0e-6) 1.0e-12) "M5 qr col-scaled x0")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (f64-vec-ref xqcs 1) 1.0e9)) 1.0e9) 1.0e-12) "M5 qr col-scaled x1")
+    (assert-true (f64< (lc/f64-abs (f64- (ok-f (la/mat-det d4) "det d4") 1.0)) 1.0e-14) "LOW mat-det 1e200*1e-200 == 1")
+    (assert-true (equal (la/matrix-data c-seq) (la/matrix-data c-par)) "LOW mat-mul == mat-mul-par bitwise")
+    ;; M5: Wilkinson W55 (growth 2^54, cond ~ 25) must NOT be falsely rejected as singular
+    (let* ((w55 (make-wilkinson 55))
+           (bw (f64-vec-make 55 1.0)))
+      (assert-true (r/ok-p (la/lu-solve w55 bw)) "M5 Wilkinson W55 not singular"))))
+
+;; Builds n x n Wilkinson matrix (1 on diag and last col, -1 below diag, 0 elsewhere; cond ~ 25, LU growth 2^(n-1)).
+(def- wilk-fill-loop ((dst !f64-vec) (r i64) (c i64) (n i64)) -> f64-vec
+  (cond
+    ((fx>= r n) dst)
+    ((fx>= c n) (wilk-fill-loop dst (fx+ r 1) 0 n))
+    (t
+     (let ((v (cond ((or (fx= r c) (fx= c (fx- n 1))) 1.0) ((fx< c r) -1.0) (t 0.0))))
+       (wilk-fill-loop (f64-vec-set dst (fx+ (fx* r n) c) v) r (fx+ c 1) n)))))
+
+;; Constructs the n x n Wilkinson matrix.
+(def- make-wilkinson ((n i64)) -> la/Matrix
+  (ok-m (la/mat-new n n (wilk-fill-loop (f64-vec-make (fx* n n) 0.0) 0 0 n)) "wilkinson"))
+
+;; Verifies Wave-T14-2 length-indexed vec-dot-n, vec-axpy-n, and vec-norm2-n kernels in linalg_core.
+(def- test-vecn-kernels () -> bool
+  (let* ((a (f64-vec-from-list (list 3.0 4.0 0.0)))
+         (b (f64-vec-from-list (list 1.0 -2.0 5.0)))
+         (e0 (f64-vec-make 0 0.0))
+         (ax (lc/vec-axpy-n 2.0 a b))
+         (hi (f64-vec-from-list (list 3.0e200 4.0e200)))
+         (lo (f64-vec-from-list (list 3.0e-200 4.0e-200)))
+         (nv (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0)))))
+    (assert-true (f64= (lc/vec-dot-n a b) -5.0) "vec-dot-n")
+    (assert-true (f64= (lc/vec-dot-n e0 e0) 0.0) "vec-dot-n empty")
+    (assert-true (equal ax (f64-vec-from-list (list 7.0 6.0 5.0))) "vec-axpy-n")
+    (assert-true (fx= (f64-vec-len (lc/vec-axpy-n 2.0 e0 e0)) 0) "vec-axpy-n empty")
+    (assert-true (f64= (lc/vec-norm2-n a) 5.0) "vec-norm2-n 3-4-5")
+    (assert-true (f64= (lc/vec-norm2-n e0) 0.0) "vec-norm2-n empty")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (lc/vec-norm2-n hi) 5.0e200)) 5.0e200) 1.0e-14) "vec-norm2-n 1e200")
+    (assert-true (f64< (f64/ (lc/f64-abs (f64- (lc/vec-norm2-n lo) 5.0e-200)) 5.0e-200) 1.0e-14) "vec-norm2-n 1e-200")
+    (assert-true (not (f64= (lc/vec-norm2-n nv) (lc/vec-norm2-n nv))) "vec-norm2-n NaN")))
+
+;; Relative error of column j of a product against the same column of a, in that column's own units.
+(def- col-rel-err ((a la/Matrix) (b la/Matrix) (j i64)) -> f64
+  (let* ((ac (at (lc/mat-to-cols a) j)) (bc (at (lc/mat-to-cols b) j))
+         (num (ok-f (la/mat-norm-fro (ok-m (la/mat-sub (la/make-matrix 1 (len ac) ac) (la/make-matrix 1 (len bc) bc)) "col sub")) "col num"))
+         (den (ok-f (la/mat-norm-fro (la/make-matrix 1 (len ac) ac)) "col den")))
+    (f64/ num den)))
+
+;; QR keeps every column to its own relative accuracy when column scales differ by up to 1e400 (columnwise
+;; power-of-two scaling, not one shared scale that flushes the small column), and Q stays orthonormal.
+(def- test-qr-mixed-columns () -> bool
+  (let* ((a (ok-m (la/mat-from-lists (list (list 1.0e-200 5.0e200 3.0) (list 2.0e-200 1.0e200 -1.0)
+                                           (list -1.0e-200 1.0e200 2.0) (list 4.0e-200 -2.0e200 0.5))) "mixed"))
+         (f (ok-qr (la/qr a) "qr mixed"))
+         (p (ok-m (la/mat-mul (la/qrfactor-q f) (la/qrfactor-r f)) "q*r mixed"))
+         (qt (ok-m (la/mat-transpose (la/qrfactor-q f)) "qt mixed"))
+         (g (ok-m (la/mat-mul qt (la/qrfactor-q f)) "qtq mixed")))
+    (assert-true (f64< (col-rel-err a p 0) 1.0e-13) "R76 qr mixed columns: 1e-200 column")
+    (assert-true (f64< (col-rel-err a p 1) 1.0e-13) "R76 qr mixed columns: 1e200 column")
+    (assert-true (f64< (col-rel-err a p 2) 1.0e-13) "R76 qr mixed columns: unit column")
+    (assert-true (f64< (rel-fro-err g (ok-m (la/mat-eye 3) "I3") (ok-m (la/mat-eye 3) "I3")) 1.0e-14) "R76 qr mixed columns: Q orthonormal")))
+
+;; Column 1 relative error of Q*R for a 3 x 2 panel whose column 0 is in range and column 1 is 1e-270: the panel's
+;; overall peak (1e55 or 1e-59) is in range, so the old guard skipped column scaling and lost the first reflector.
+(def- qr-tiny-col-err ((s f64)) -> f64
+  (let* ((a (ok-m (la/mat-from-lists (list (list (f64* 1.0 s) 1.0e-270) (list (f64* 2.0 s) 2.0e-270) (list (f64* 3.0 s) -1.0e-270))) "tiny"))
+         (f (ok-qr (la/qr a) "qr tiny"))
+         (p (ok-m (la/mat-mul (la/qrfactor-q f) (la/qrfactor-r f)) "q*r tiny")))
+    (col-rel-err a p 1)))
+
+;; R78: any column peak outside [1e-60, 1e60] triggers the columnwise scaling, not only the overall peak.
+(def- test-qr-tiny-column () -> bool
+  (progn
+    (assert-true (f64< (qr-tiny-col-err 1.0e55) 1.0e-13) "R78 qr 1e55 column beside 1e-270 column")
+    (assert-true (f64< (qr-tiny-col-err 1.0e-59) 1.0e-13) "R78 qr 1e-59 column beside 1e-270 column")))
+
+;; Runs all linalg tests and returns ALL_TESTS_PASSED on success.
+(def main () -> str
+  (progn
+    (test-utils)
+    (test-vecn-kernels)
+    (test-gemm)
+    (test-gemm-column-bands)
+    (test-lu)
+    (test-chol)
+    (test-qr)
+    (test-sym-eig)
+    (test-svd-rank-cond)
+    (test-hostile)
+    (test-review-regressions)
+    (test-qr-mixed-columns)
+    (test-qr-tiny-column)
+    "ALL_TESTS_PASSED"))

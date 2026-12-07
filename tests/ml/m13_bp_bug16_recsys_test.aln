@@ -2,15 +2,15 @@
 ;;;   1. CPU_GELU_TANH_FWD f32/f64 FP traps (FE_INVALID on NaN and +/-Inf, FE_OVERFLOW on large finite |x|).
 ;;;   2. CPU_SWIGLU_FWD / CPU_SWIGLU_BWD_GATE / CPU_SWIGLU_BWD_UP f32/f64 FP traps (FE_INVALID on quiet-NaN
 ;;;      in rt_cfo_sigmoid_d and Clang vcmpltps/vcmpgtps, plus (+/-Inf) * 0 in AVX-512 before masking).
-;;;   3. exp.ml.ann/ivf-like-rows !dyn capability leak under whole-program !dyn isolation.
+;;;   3. ml.ann/ivf-like-rows !dyn capability leak under whole-program !dyn isolation.
 ;;;
 ;;; Run from the repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m13_bp_bug16_recsys_test.aln --run main
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.ann :as ann)
-(import exp.ml.runtime_build :as rb)
+(import sh :as sh)
+(import str :as s)
+(import ml.ann :as ann)
+(import ml.runtime_build :as rb)
 
 ;; Reports the failing invariant and aborts the run.
 (def- check ((label str) (condition bool)) -> bool
@@ -28,7 +28,7 @@
 (def- mk-f32 ((xs (list f64))) -> f32-vec
   (mk-f32-loop xs (f32-vec-make (len xs) 0.0) 0))
 
-;; Verifies exp.ml.ann exact and IVF top-k under whole-program !dyn isolation.
+;; Verifies ml.ann exact and IVF top-k under whole-program !dyn isolation.
 (def- check-ann-dyn () -> bool (!io !dyn)
   (let* ((x (mk-f32 (list 0.0 0.0 1.0 0.0 10.0 0.0 11.0 0.0)))
          (q (mk-f32 (list 0.2 0.0 10.2 0.0)))
@@ -41,7 +41,7 @@
     (check "ann-exact-topk top-1 q1" (fx= (i64-vec-ref ex-l 2) 2))
     (check "ann-ivf-topk top-1 q0" (fx= (i64-vec-ref ivf-l 0) 0))
     (check "ann-ivf-topk top-1 q1" (fx= (i64-vec-ref ivf-l 2) 2))
-    (apply-io (lambda (msg) (print msg)) "[PASS] exp.ml.ann !dyn isolation")
+    (apply-io (lambda (msg) (print msg)) "[PASS] ml.ann !dyn isolation")
     t))
 
 ;; Strict flags shared by every driver build.
@@ -120,7 +120,7 @@
         (make-build "ASan+UBSan -march=native" san (append (san-flags) (list "-march=native"))
                     (sh/path-join tmp "bp16_san_native"))))
 
-;; Verifies exp.ml.ann !dyn isolation and runs every C FP-trap driver build in parallel.
+;; Verifies ml.ann !dyn isolation and runs every C FP-trap driver build in parallel.
 (def main () -> i64 (!io !fs !fs-ro !exec !actors !try !dyn)
   (let* ((_ann (check-ann-dyn))
          (_root (check "run from the repo root (tests/ml/fixtures/m13_bp_bug16_driver.c not found)"

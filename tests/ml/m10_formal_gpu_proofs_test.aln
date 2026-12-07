@@ -4,15 +4,15 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_formal_gpu_proofs_test.aln --run main
 
-(import exp.ml.verify_mem_plan :as vmp)
-(import exp.ml.verify_checkpoint :as vck)
-(import exp.ml.verify_tbe_hstu :as vth)
-(import exp.ml.cuda_mem_plan :as cmp)
-(import exp.ml.cuda_checkpoint :as cck)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.tbe :as tbe)
-(import exp.ml.flash_hstu :as hstu)
+(import ml.verify_mem_plan :as vmp)
+(import ml.verify_checkpoint :as vck)
+(import ml.verify_tbe_hstu :as vth)
+(import ml.cuda_mem_plan :as cmp)
+(import ml.cuda_checkpoint :as cck)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.tbe :as tbe)
+(import ml.flash_hstu :as hstu)
 
 ;; Assert cond-val is truthy, raising a contextual error otherwise.
 (def- assert-true ((name str) (cond-val any)) -> bool
@@ -71,7 +71,7 @@
   (assert-eq "mp-reuse-ops-ok" 5 (vmp/mp-reuse-ops-ok 7 2))
   (assert-eq "mp-pingpong-save k=5" 4 (vmp/mp-pingpong-save 5))
 
-  ;; Live parity against exp.ml.cuda_mem_plan on a 3-stage unary pointwise batch
+  ;; Live parity against ml.cuda_mem_plan on a 3-stage unary pointwise batch
   (let* ((kmap (put (map) "alias_cuda_op_unary_neg_f32" 7))
          (batch (list
                   "FILL f32 1024 1.0"
@@ -98,7 +98,7 @@
 ;; Gate 2: verify_checkpoint (16 Lean 4 theorems) <-> cuda_checkpoint live parity
 ;; ---------------------------------------------------------------------------
 
-;; Verify all 16 verify_checkpoint theorems and cross-check live exp.ml.cuda_checkpoint sequential layers.
+;; Verify all 16 verify_checkpoint theorems and cross-check live ml.cuda_checkpoint sequential layers.
 (def- test-gate2-checkpoint () -> bool
   (assert-eq "ckpt-seg-ok" 4 (vck/ckpt-seg-ok 0 4))
   (assert-eq "ckpt-no-donate borrowed" 1 (vck/ckpt-no-donate 0))
@@ -133,7 +133,7 @@
   (assert-eq "ckpt-epoch-pop pos" 2 (vck/ckpt-epoch-pop 3))
   (assert-eq "ckpt-epoch-pop zero" 0 (vck/ckpt-epoch-pop 0))
 
-  ;; Live parity against exp.ml.cuda_checkpoint dtype promotion and pure layer replay
+  ;; Live parity against ml.cuda_checkpoint dtype promotion and pure layer replay
   (let* ((t-f16 (ten/tensor-zeros '(2) 'f16))
          (t-bf16 (ten/tensor-zeros '(2) 'bf16))
          (t-f32 (ten/tensor-zeros '(2) 'f32))

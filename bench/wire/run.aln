@@ -1,9 +1,9 @@
 #!/usr/bin/env alien-run
 ;;; Usage: ./bench/wire/run.aln CPU SCRATCH [ALIEN_BEFORE|-] [REPS]
-(import exp.bench :as b)
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.sjson :as json)
+(import bench :as b)
+(import sh :as sh)
+(import str :as s)
+(import sjson :as json)
 
 (struct Arm (name str) (args (list str)) (version str) (alien bool))
 (struct Work (name str) (hash str) (out-hash str) (sig str))
@@ -167,7 +167,7 @@
            (dir (stdout (checked (list (need "mktemp") "-d" (cat (sh/abs-path base) "/wire.XXXXXXXX")) "scratch directory")))
            (timer (cat dir "/timer")) (cc (need "cc")) (uptime (need "uptime")))
       (checked (append (list (nth 2 tools) "-c" cpu) (list (need "true"))) "CPU affinity")
-      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../exp_xlang/timer.c")) "wait4 adapter")
+      (checked (list cc "-std=c11" "-O2" "-Wall" "-Wextra" "-Werror" "-o" timer (cat src "/../xlang/timer.c")) "wait4 adapter")
       (checked (list runner "--strict-types" "--caps" "fs,io" (cat src "/fixtures.aln") dir) "fixture generation")
       (let* ((as (arms root src dir before)) (start (stdout (checked (list uptime) "uptime")))
              (body (suite (workloads) as dir timer cpu n)) (end (stdout (checked (list uptime) "uptime")))

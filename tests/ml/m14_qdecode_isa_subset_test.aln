@@ -12,9 +12,9 @@
 ;;; Run from repo root:
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m14_qdecode_isa_subset_test.aln --run main
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
 
 ;; Raises unless c holds.
 (def- check ((name str) (c bool)) -> bool

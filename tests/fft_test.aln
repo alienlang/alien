@@ -1,0 +1,401 @@
+;;; tests/fft_test.aln -- Pure zero-capability strict test suite for fft
+;;; Usage: build/alien -O2 --strict-types --caps none --lib-dir lib --file tests/fft_test.aln --run main
+;;;
+;;; Verifies power-of-two Radix-4/2 and AVX2 Four-Step Stockham FFT, Bluestein arbitrary-length FFT
+;;; (primes and composites), RFFT/IRFFT, 2D FFT/IFFT (1c and pmap-vec parallel), 1D linear/circular
+;;; convolution, cross-correlation, Hann/Hamming/Blackman/Kaiser windows, STFT, Parseval's theorem,
+;;; and hostile/edge input rejection with zero raises.
+
+(import fft :as fft)
+(import fft_plan :as fp)
+(import ml.math_pure :as mp)
+(import result :as r)
+
+;; Fails the suite immediately with a descriptive label when cond-v is nil.
+(def- assert-true ((cond-v bool) (msg str)) -> bool
+  (if cond-v t (error (cat "fft_test FAIL: " msg))))
+
+;; Unwraps an Ok ComplexVec or fails the suite.
+(def- ok-cv ((res (r/Result fft/ComplexVec str)) (msg str)) -> fft/ComplexVec
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "fft_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok f64-vec or fails the suite.
+(def- ok-v ((res (r/Result f64-vec str)) (msg str)) -> f64-vec
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "fft_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok ComplexMatrix or fails the suite.
+(def- ok-cm ((res (r/Result fft/ComplexMatrix str)) (msg str)) -> fft/ComplexMatrix
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "fft_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok FftPlan or fails the suite.
+(def- ok-plan ((res (r/Result fft/FftPlan str)) (msg str)) -> fft/FftPlan
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "fft_test FAIL (" msg "): " e)))))
+
+;; Unwraps an Ok StftResult or fails the suite.
+(def- ok-stft ((res (r/Result fft/StftResult str)) (msg str)) -> fft/StftResult
+  (match res ((r/Ok v) v) ((r/Err e) (error (cat "fft_test FAIL (" msg "): " e)))))
+
+;; Verifies a Result is Err.
+(def- (assert-err a) ((res (r/Result a str)) (msg str)) -> bool
+  (match res ((r/Err _e) t) ((r/Ok _v) (error (cat "fft_test FAIL (expected Err): " msg)))))
+
+;; Deterministic pseudo-random signal generator in [-1, 1).
+(def- gen-sig-loop ((dst !f64-vec) (i i64) (n i64) (seed i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let* ((s1 (fxand (fx+ (fx* seed 1103515245) 12345) 2147483647))
+           (v (f64- (f64/ (f64 (fxmod s1 20000)) 10000.0) 1.0)))
+      (gen-sig-loop (f64-vec-set dst i v) (fx+ i 1) n s1))))
+
+;; Builds a deterministic test signal of length n.
+(def- gen-sig ((n i64) (seed i64)) -> f64-vec
+  (gen-sig-loop (fp/alloc-zeros-f64 n) 0 n seed))
+
+;; Returns |x|.
+(def- fabs ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Computes max_i |a[i] - b[i]| across n elements.
+(def- max-diff-loop ((a f64-vec) (b f64-vec) (i i64) (n i64) (best f64)) -> f64
+  (if (fx>= i n)
+    best
+    (let ((d (fabs (f64- (f64-vec-ref a i) (f64-vec-ref b i)))))
+      (max-diff-loop a b (fx+ i 1) n (if (f64> d best) d best)))))
+
+;; Computes max absolute component error between two ComplexVecs.
+(def- max-cvec-diff ((a fft/ComplexVec) (b fft/ComplexVec)) -> f64
+  (let* ((n (fft/complex-vec-len a))
+         (dr (max-diff-loop (fft/complexvec-re a) (fft/complexvec-re b) 0 n 0.0))
+         (di (max-diff-loop (fft/complexvec-im a) (fft/complexvec-im b) 0 n 0.0)))
+    (if (f64> dr di) dr di)))
+
+;; Computes single bin k of exact O(N^2) forward DFT for reference testing.
+(def- dft-bin-loop ((re f64-vec) (im f64-vec) (k i64) (j i64) (n i64) (step f64) (ar f64) (ai f64))
+  -> (pair f64 f64)
+  (if (fx>= j n)
+    (cons ar ai)
+    (let* ((ang (f64* (f64 (fxmod (fx* k j) n)) step))
+           (c (mp/cos ang))
+           (s (f64- 0.0 (mp/sin ang)))
+           (xr (f64-vec-ref re j))
+           (xi (f64-vec-ref im j)))
+      (dft-bin-loop re im k (fx+ j 1) n step
+        (f64+ ar (f64- (f64* xr c) (f64* xi s)))
+        (f64+ ai (f64+ (f64* xr s) (f64* xi c)))))))
+
+;; Computes exact O(N^2) forward DFT for small/medium reference verification.
+(def- naive-dft-loop ((re f64-vec) (im f64-vec) (ore !f64-vec) (oim !f64-vec)
+                      (k i64) (n i64) (step f64)) -> fft/ComplexVec
+  (if (fx>= k n)
+    (ok-cv (fft/complex-vec-new ore oim) "naive-dft")
+    (let ((b (dft-bin-loop re im k 0 n step 0.0 0.0)))
+      (naive-dft-loop re im (f64-vec-set ore k (car b)) (f64-vec-set oim k (cdr b)) (fx+ k 1) n step))))
+
+;; Wrapper computing exact reference DFT of cv.
+(def- naive-dft ((cv fft/ComplexVec)) -> fft/ComplexVec
+  (let* ((re (fft/complexvec-re cv))
+         (im (fft/complexvec-im cv))
+         (n (f64-vec-len re)))
+    (naive-dft-loop re im (f64-vec-scale re 0.0) (f64-vec-scale im 0.0) 0 n
+      (f64/ (fp/fft-two-pi) (f64 n)))))
+
+;; Verifies FFT against exact DFT, IFFT roundtrip, Parseval's theorem, and RFFT/IRFFT for length n.
+(def- check-length-exact ((n i64) (seed i64) (do-naive bool)) -> bool
+  (let* ((re (gen-sig n seed))
+         (im (gen-sig n (fx+ seed 991)))
+         (cv (ok-cv (fft/complex-vec-new re im) (cat "cv-" (str n))))
+         (plan (ok-plan (fft/fft-plan-create n) (cat "plan-" (str n))))
+         (fwd (ok-cv (fft/fft cv) (cat "fft-" (str n))))
+         (fwdp (ok-cv (fft/fft-with-plan cv plan) (cat "fftp-" (str n))))
+         (inv (ok-cv (fft/ifft fwd) (cat "ifft-" (str n))))
+         (scale (f64sqrt (f64 n)))
+         ;; Parseval: sum |x|^2 == (1/N) * sum |X|^2
+         (e-time (f64+ (f64-vec-dot re re) (f64-vec-dot im im)))
+         (e-freq (f64/ (f64+ (f64-vec-dot (fft/complexvec-re fwd) (fft/complexvec-re fwd))
+                             (f64-vec-dot (fft/complexvec-im fwd) (fft/complexvec-im fwd)))
+                       (f64 n)))
+         (pars-err (f64/ (fabs (f64- e-time e-freq)) (if (f64> e-time 1.0) e-time 1.0)))
+         ;; RFFT / IRFFT parity with full fft-real
+         (rspec (ok-cv (fft/rfft re) (cat "rfft-" (str n))))
+         (rback (ok-v (fft/irfft rspec n) (cat "irfft-" (str n))))
+         (full-r (ok-cv (fft/fft-real re) (cat "fftr-" (str n))))
+         (bins (fx+ (fxshr n 1) 1))
+         (r-re-err (max-diff-loop (fft/complexvec-re rspec) (fft/complexvec-re full-r) 0 bins 0.0))
+         (r-im-err (max-diff-loop (fft/complexvec-im rspec) (fft/complexvec-im full-r) 0 bins 0.0))
+         (r-rt-err (max-diff-loop re rback 0 n 0.0)))
+    (assert-true (f64< (max-cvec-diff fwd fwdp) 1.0e-13) (cat "plan parity n=" (str n)))
+    (assert-true (f64< (max-cvec-diff cv inv) 1.0e-11) (cat "ifft roundtrip n=" (str n)))
+    (assert-true (f64< pars-err 1.0e-11) (cat "parseval n=" (str n)))
+    (assert-true (f64< (f64/ r-re-err scale) 1.0e-11) (cat "rfft re parity n=" (str n)))
+    (assert-true (f64< (f64/ r-im-err scale) 1.0e-11) (cat "rfft im parity n=" (str n)))
+    (assert-true (f64< r-rt-err 1.0e-11) (cat "irfft roundtrip n=" (str n)))
+    (if do-naive
+      (let ((ref (naive-dft cv)))
+        (assert-true (f64< (f64/ (max-cvec-diff fwd ref) scale) 1.0e-11) (cat "naive dft n=" (str n))))
+      t)))
+
+;; Checks all lengths in xs via check-length-exact.
+(def- check-lengths-list ((xs (list i64)) (seed i64) (do-naive bool)) -> bool
+  (if (null xs)
+    t
+    (progn
+      (check-length-exact (car xs) seed do-naive)
+      (check-lengths-list (cdr xs) (fx+ seed 37) do-naive))))
+
+;; Checks impulse response and pure sinusoid analytical spectra.
+(def- test-analytical () -> bool
+  (let* ((n 64)
+         (imp (f64-vec-set (fp/alloc-zeros-f64 n) 0 1.0))
+         (imp-f (ok-cv (fft/fft-real imp) "imp"))
+         (ones (fp/alloc-filled-f64 n 1.0))
+         (zeros (fp/alloc-zeros-f64 n)))
+    (assert-true (f64< (max-diff-loop (fft/complexvec-re imp-f) ones 0 n 0.0) 1.0e-13) "impulse re")
+    (assert-true (f64< (max-diff-loop (fft/complexvec-im imp-f) zeros 0 n 0.0) 1.0e-13) "impulse im")
+    (let* ((cs (build-cos-sig (fp/alloc-zeros-f64 n) 0 n 7))
+           (cf (ok-cv (fft/fft-real cs) "cos-fft"))
+           (exp-re (f64-vec-set (f64-vec-set (fp/alloc-zeros-f64 n) 7 32.0) 57 32.0)))
+      (assert-true (f64< (max-diff-loop (fft/complexvec-re cf) exp-re 0 n 0.0) 1.0e-11) "cos re")
+      (assert-true (f64< (max-diff-loop (fft/complexvec-im cf) zeros 0 n 0.0) 1.0e-11) "cos im"))))
+
+;; Builds cos(2*pi*freq*i/n) into dst.
+(def- build-cos-sig ((dst !f64-vec) (i i64) (n i64) (freq i64)) -> f64-vec
+  (if (fx>= i n)
+    dst
+    (let ((v (mp/cos (f64* (fp/fft-two-pi) (f64/ (f64 (fx* freq i)) (f64 n))))))
+      (build-cos-sig (f64-vec-set dst i v) (fx+ i 1) n freq))))
+
+;; Verifies 2D FFT/IFFT (both sequential and parallel) and separable identity on power-of-two and arbitrary shapes.
+(def- test-fft2 () -> bool
+  (let* ((test-one
+           (lambda ((rows i64) (cols i64) (seed i64) (check-par bool)) -> bool
+             (let* ((tot (fx* rows cols))
+                    (re (gen-sig tot seed))
+                    (im (gen-sig tot (fx+ seed 17)))
+                    (cm (ok-cm (fft/complex-matrix-new rows cols re im) "cm"))
+                    (f1 (ok-cm (fft/fft2 cm) "fft2"))
+                    (b1 (ok-cm (fft/ifft2 f1) "ifft2"))
+                    (dr (max-diff-loop re (fft/complexmatrix-re b1) 0 tot 0.0))
+                    (di (max-diff-loop im (fft/complexmatrix-im b1) 0 tot 0.0))
+                    ;; DC bin (0,0) must equal sum of all input entries
+                    (dc-re (fabs (f64- (f64-vec-ref (fft/complexmatrix-re f1) 0) (f64-vec-sum re))))
+                    (dc-im (fabs (f64- (f64-vec-ref (fft/complexmatrix-im f1) 0) (f64-vec-sum im)))))
+               (assert-true (f64< dr 1.0e-11) (cat "fft2 rt re " (str rows) "x" (str cols)))
+               (assert-true (f64< di 1.0e-11) (cat "fft2 rt im " (str rows) "x" (str cols)))
+               (assert-true (f64< dc-re 1.0e-10) "fft2 DC re")
+               (assert-true (f64< dc-im 1.0e-10) "fft2 DC im")
+               (if check-par
+                 (let* ((fp1 (ok-cm (fft/fft2-par cm) "fft2-par"))
+                        (bp1 (ok-cm (fft/ifft2-par fp1) "ifft2-par")))
+                   (assert-true (f64< (max-diff-loop (fft/complexmatrix-re f1) (fft/complexmatrix-re fp1) 0 tot 0.0) 1.0e-12)
+                     "fft2 vs fft2-par re")
+                   (assert-true (f64< (max-diff-loop (fft/complexmatrix-im f1) (fft/complexmatrix-im fp1) 0 tot 0.0) 1.0e-12)
+                     "fft2 vs fft2-par im")
+                   (assert-true (f64< (max-diff-loop re (fft/complexmatrix-re bp1) 0 tot 0.0) 1.0e-11) "ifft2-par rt"))
+                 t)))))
+    (funcall test-one 1 1 10 nil)
+    (funcall test-one 2 2 20 nil)
+    (funcall test-one 4 4 30 nil)
+    (funcall test-one 3 5 40 nil)
+    (funcall test-one 12 9 50 nil)
+    (funcall test-one 8 16 60 nil)
+    (funcall test-one 64 64 70 t)
+    (funcall test-one 128 64 80 t)))
+
+;; Direct O(na*nb) linear convolution element k.
+(def- direct-conv-k ((a f64-vec) (b f64-vec) (na i64) (nb i64) (k i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i na)
+    acc
+    (let ((j (fx- k i)))
+      (if (and (fx>= j 0) (fx< j nb))
+        (direct-conv-k a b na nb k (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b j))))
+        (direct-conv-k a b na nb k (fx+ i 1) acc)))))
+
+;; Builds direct O(na*nb) linear convolution vector.
+(def- direct-conv-loop ((a f64-vec) (b f64-vec) (na i64) (nb i64) (dst !f64-vec) (k i64) (out-n i64)) -> f64-vec
+  (if (fx>= k out-n)
+    dst
+    (direct-conv-loop a b na nb (f64-vec-set dst k (direct-conv-k a b na nb k 0 0.0)) (fx+ k 1) out-n)))
+
+;; Direct O(n^2) circular convolution element k.
+(def- direct-cconv-k ((a f64-vec) (b f64-vec) (n i64) (k i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i n)
+    acc
+    (let ((j (fxmod (fx+ (fx- k i) n) n)))
+      (direct-cconv-k a b n k (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b j)))))))
+
+;; Builds direct O(n^2) circular convolution vector.
+(def- direct-cconv-loop ((a f64-vec) (b f64-vec) (n i64) (dst !f64-vec) (k i64)) -> f64-vec
+  (if (fx>= k n)
+    dst
+    (direct-cconv-loop a b n (f64-vec-set dst k (direct-cconv-k a b n k 0 0.0)) (fx+ k 1))))
+
+;; Direct O(na*nb) full cross-correlation element k matching numpy.correlate(a, b, 'full').
+(def- direct-corr-k ((a f64-vec) (b f64-vec) (na i64) (nb i64) (k i64) (i i64) (acc f64)) -> f64
+  (if (fx>= i na)
+    acc
+    (let ((j (fx- (fx+ i (fx- nb 1)) k)))
+      (if (and (fx>= j 0) (fx< j nb))
+        (direct-corr-k a b na nb k (fx+ i 1) (f64+ acc (f64* (f64-vec-ref a i) (f64-vec-ref b j))))
+        (direct-corr-k a b na nb k (fx+ i 1) acc)))))
+
+;; Builds direct O(na*nb) full cross-correlation vector.
+(def- direct-corr-loop ((a f64-vec) (b f64-vec) (na i64) (nb i64) (dst !f64-vec) (k i64) (out-n i64)) -> f64-vec
+  (if (fx>= k out-n)
+    dst
+    (direct-corr-loop a b na nb (f64-vec-set dst k (direct-corr-k a b na nb k 0 0.0)) (fx+ k 1) out-n)))
+
+;; Tests linear convolution, circular convolution, and cross-correlation against exact O(N^2) definitions.
+(def- test-conv-corr () -> bool
+  (let* ((a1 (gen-sig 13 11))
+         (b1 (gen-sig 17 22))
+         (c1 (ok-v (fft/convolve a1 b1) "conv 13x17"))
+         (ref1 (direct-conv-loop a1 b1 13 17 (fp/alloc-zeros-f64 29) 0 29))
+         (cr1 (ok-v (fft/correlate a1 b1) "corr 13x17"))
+         (rref1 (direct-corr-loop a1 b1 13 17 (fp/alloc-zeros-f64 29) 0 29))
+         (a2 (gen-sig 15 33))
+         (b2 (gen-sig 15 44))
+         (cc2 (ok-v (fft/convolve-circular a2 b2) "cconv 15"))
+         (ccref2 (direct-cconv-loop a2 b2 15 (fp/alloc-zeros-f64 15) 0))
+         (a3 (gen-sig 32 55))
+         (b3 (gen-sig 32 66))
+         (cc3 (ok-v (fft/convolve-circular a3 b3) "cconv 32"))
+         (ccref3 (direct-cconv-loop a3 b3 32 (fp/alloc-zeros-f64 32) 0)))
+    (assert-true (f64< (max-diff-loop c1 ref1 0 29 0.0) 1.0e-11) "linear conv 13x17")
+    (assert-true (f64< (max-diff-loop cr1 rref1 0 29 0.0) 1.0e-11) "cross-corr 13x17")
+    (assert-true (f64< (max-diff-loop cc2 ccref2 0 15 0.0) 1.0e-11) "circular conv odd 15")
+    (assert-true (f64< (max-diff-loop cc3 ccref3 0 32 0.0) 1.0e-11) "circular conv even 32")))
+
+;; Verifies window symmetry w[k] == w[n-1-k].
+(def- check-sym-loop ((w f64-vec) (k i64) (n i64)) -> bool
+  (if (fx>= k (fxshr n 1))
+    t
+    (let ((d (fabs (f64- (f64-vec-ref w k) (f64-vec-ref w (fx- (fx- n 1) k))))))
+      (if (f64< d 1.0e-13) (check-sym-loop w (fx+ k 1) n) nil))))
+
+;; Verifies Hann, Hamming, Blackman, Kaiser windows (both series and asymptotic Bessel regimes) and STFT.
+(def- test-windows-stft () -> bool
+  (let* ((wh1 (ok-v (fft/window-hann 1) "hann 1"))
+         (wh (ok-v (fft/window-hann 17) "hann 17"))
+         (wm (ok-v (fft/window-hamming 17) "hamming 17"))
+         (wb (ok-v (fft/window-blackman 17) "blackman 17"))
+         (wk0 (ok-v (fft/window-kaiser 17 0.0) "kaiser 0"))
+         (wk5 (ok-v (fft/window-kaiser 17 5.0) "kaiser 5"))
+         (wk40 (ok-v (fft/window-kaiser 17 40.0) "kaiser 40"))
+         (sig (gen-sig 100 777))
+         (win (ok-v (fft/window-hann 16) "hann 16"))
+         (st (ok-stft (fft/stft sig 16 8 win) "stft"))
+         (mag (ok-v (fft/stft-magnitude st) "stft mag"))
+         ;; Check frame 3 manually against rfft(sig[24..40] * win)
+         (f3 (f64-vec-mul (fp/copy-f64-range sig 24 16) win))
+         (r3 (ok-cv (fft/rfft f3) "stft f3"))
+         (off3 (fx* 3 9)))
+    (assert-true (f64= (f64-vec-ref wh1 0) 1.0) "hann 1 == 1")
+    (assert-true (and (f64< (fabs (f64-vec-ref wh 0)) 1.0e-14) (f64< (fabs (f64- (f64-vec-ref wh 8) 1.0)) 1.0e-14))
+      "hann endpoints/mid")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref wm 0) 0.08)) 1.0e-13) "hamming endpoint")
+    (assert-true (f64< (fabs (f64- (f64-vec-ref wb 8) 1.0)) 1.0e-13) "blackman mid")
+    (assert-true (f64< (max-diff-loop wk0 (fp/alloc-filled-f64 17 1.0) 0 17 0.0) 1.0e-14) "kaiser beta=0 == 1")
+    (assert-true (and (check-sym-loop wh 0 17) (check-sym-loop wm 0 17)
+                      (check-sym-loop wb 0 17) (check-sym-loop wk5 0 17) (check-sym-loop wk40 0 17))
+      "window symmetry")
+    (assert-true (and (fx= (fft/stftresult-frames st) 11) (fx= (fft/stftresult-bins st) 9)) "stft shape")
+    (assert-true (f64< (max-diff-loop (fp/copy-f64-range (fft/stftresult-re st) off3 9) (fft/complexvec-re r3) 0 9 0.0) 1.0e-13)
+      "stft frame 3 re")
+    (assert-true (f64< (max-diff-loop (fp/copy-f64-range (fft/stftresult-im st) off3 9) (fft/complexvec-im r3) 0 9 0.0) 1.0e-13)
+      "stft frame 3 im")
+    (assert-true (fx= (f64-vec-len mag) 99) "stft mag len")))
+
+;; Verifies hostile, invalid, non-finite, and oversized inputs return Err with zero raises.
+(def- test-hostile () -> bool
+  (let* ((emp (f64-vec-from-list nil))
+         (v2 (f64-vec-from-list (list 1.0 2.0)))
+         (v3 (f64-vec-from-list (list 1.0 2.0 3.0)))
+         (vnan (f64-vec-from-list (list 1.0 (f64/ 0.0 0.0))))
+         (vinf (f64-vec-from-list (list 1.0 (f64/ 1.0 0.0))))
+         (vninf (f64-vec-from-list (list (f64/ -1.0 0.0) 1.0)))
+         (vbig (f64-vec-from-list (list 1.0e308 1.0e308)))
+         (cv2 (ok-cv (fft/complex-vec-new v2 v2) "cv2"))
+         (p4 (ok-plan (fft/fft-plan-create 4) "p4")))
+    (assert-err (fft/complex-vec-new emp emp) "empty cv")
+    (assert-err (fft/complex-vec-new v2 v3) "mismatched cv")
+    (assert-err (fft/complex-vec-new vnan v2) "nan cv")
+    (assert-err (fft/complex-vec-new v2 vinf) "inf cv")
+    (assert-err (fft/complex-vec-new vninf v2) "ninf cv")
+    ;; Finite overflow of f64-vec-sum must fall back to exact per-element check and succeed!
+    (assert-true (fp/f64-vec-all-finite-p vbig) "finite 1e308+1e308 fallback")
+    (assert-err (fft/fft-plan-create 0) "plan 0")
+    (assert-err (fft/fft-plan-create -8) "plan neg")
+    (assert-err (fft/fft-plan-create (fx+ (fft/fft-max-len) 1)) "plan over max")
+    (assert-err (fft/fft-with-plan cv2 p4) "plan mismatch")
+    (assert-err (fft/ifft-with-plan cv2 p4) "ifft plan mismatch")
+    (assert-err (fft/rfft emp) "rfft empty")
+    (assert-err (fft/rfft vnan) "rfft nan")
+    (assert-err (fft/irfft cv2 0) "irfft n=0")
+    (assert-err (fft/irfft cv2 8) "irfft wrong bins")
+    (assert-err (fft/complex-matrix-new 0 4 emp emp) "cm rows=0")
+    (assert-err (fft/complex-matrix-new -2 4 emp emp) "cm neg")
+    (assert-err (fft/complex-matrix-new 100000 100000 v2 v2) "cm overflow")
+    (assert-err (fft/complex-matrix-new 2 2 v2 v2) "cm wrong len")
+    (assert-err (fft/convolve emp v2) "conv empty")
+    (assert-err (fft/convolve vnan v2) "conv nan")
+    (assert-err (fft/convolve-circular v2 v3) "cconv mismatch")
+    (assert-err (fft/window-hann 0) "hann 0")
+    (assert-err (fft/window-kaiser 8 (f64/ 0.0 0.0)) "kaiser nan beta")
+    (assert-err (fft/stft v2 4 1 (ok-v (fft/window-hann 4) "w4")) "stft short sig")
+    (assert-err (fft/stft v3 2 0 v2) "stft hop=0")
+    (assert-err (fft/stft v3 2 1 v3) "stft win mismatch")
+    ;; M1: Bluestein and odd rfft/irfft limits return clean Err without OOM
+    (assert-err (fft/fft-plan-create 16777215) "M1 plan 16777215")
+    (assert-err (fft/fft-plan-create 2097153) "M1 non-pow2 > bluestein max")
+    (assert-err (fft/fft-plan-create 4194305) "M1 > max len")
+    ;; LOW: forged StftResult returns clean Err instead of raising
+    (assert-err (fft/stft-magnitude (fp/make-stftresult 2 3 (f64-vec-make 6 0.0) (f64-vec-make 1 0.0))) "forged stft len")
+    (assert-err (fft/stft-magnitude (fp/make-stftresult -1 3 emp emp)) "forged stft neg")
+    ;; M3: true overflow returns Err instead of Ok(Inf/NaN)
+    (assert-err (fft/fft-real (f64-vec-make 16 1.0e308)) "M3 true overflow -> Err")))
+
+;; Regression tests for adversarial review findings M3 (Bluestein extreme scale), M4 (large-N precision), and Kaiser beta > 2.9e307.
+(def- test-review-regressions () -> bool
+  (let* (;; M3: Bluestein spike 1e306 n=97 and uniform 1e304 n=1009 stay finite and exact
+         (sp97 (f64-vec-set (f64-vec-make 97 0.0) 0 1.0e306))
+         (f97 (ok-cv (fft/fft-real sp97) "M3 spike 97"))
+         (u1009 (f64-vec-make 1009 1.0e304))
+         (f1009 (ok-cv (fft/fft-real u1009) "M3 uniform 1009"))
+         (u131 (f64-vec-make 131074 1.0e300))
+         (r131 (ok-cv (fft/rfft u131) "M3 rfft 131074"))
+         ;; M4: Large-N 262144 spike precision (exact octant LUT, zero chained recurrence drift)
+         (sp262 (f64-vec-set (f64-vec-make 262144 0.0) 1 1.0))
+         (f262 (ok-cv (fft/fft-real sp262) "M4 262k spike"))
+         (rt262 (ok-cv (fft/ifft f262) "M4 262k ifft"))
+         ;; LOW: Kaiser window for beta > 2.9e307 stays finite (center=1.0, elsewhere=0.0)
+         (wk-huge (ok-v (fft/window-kaiser 5 3.0e307) "kaiser 3e307")))
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref (fft/complexvec-re f97) 0) 1.0e306)) 1.0e306) 1.0e-14)
+      "M3 spike 97 bin 0")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref (fft/complexvec-re f97) 48) 1.0e306)) 1.0e306) 1.0e-14)
+      "M3 spike 97 bin 48")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref (fft/complexvec-re f1009) 0) 1.009e307)) 1.009e307) 1.0e-14)
+      "M3 uniform 1009 DC")
+    (assert-true (f64< (f64/ (fabs (f64- (f64-vec-ref (fft/complexvec-re r131) 0) 1.31074e305)) 1.31074e305) 1.0e-14)
+      "M3 rfft 131074 DC")
+    (assert-true (f64< (max-diff-loop sp262 (fft/complexvec-re rt262) 0 262144 0.0) 1.0e-14)
+      "M4 262k roundtrip < 1e-14")
+    (assert-true (and (f64= (f64-vec-ref wk-huge 0) 0.0)
+                      (f64= (f64-vec-ref wk-huge 1) 0.0)
+                      (f64= (f64-vec-ref wk-huge 2) 1.0)
+                      (f64= (f64-vec-ref wk-huge 3) 0.0)
+                      (f64= (f64-vec-ref wk-huge 4) 0.0))
+      "kaiser 3e307 exact")))
+
+;; Runs all fft tests and returns ALL_TESTS_PASSED on success.
+(def main () -> str
+  (progn
+    ;; Exact O(N^2) DFT + roundtrip + Parseval + RFFT/IRFFT on pow2, primes, and composites
+    (check-lengths-list (list 1 2 4 8 16 64 3 5 7 13 97 6 12 100) 101 t)
+    ;; Larger lengths including AVX2 Four-Step Stockham (4096, 8192, 65536) and large Bluestein (360, 1009)
+    (check-lengths-list (list 360 1009 1024 4096 8192 65536) 505 nil)
+    (test-analytical)
+    (test-fft2)
+    (test-conv-corr)
+    (test-windows-stft)
+    (test-hostile)
+    (test-review-regressions)
+    "ALL_TESTS_PASSED"))

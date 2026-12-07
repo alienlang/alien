@@ -1,5 +1,5 @@
 ;;; Single-process VFS microbenchmark used to isolate table validation and existing-file CAS.
-(import exp.os_vfs :as v)
+(import os_vfs :as v)
 (export xa-cli-main)
 
 ;; Spread a full file table over sixteen implicit directories.

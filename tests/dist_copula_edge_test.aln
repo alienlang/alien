@@ -1,0 +1,92 @@
+;;; Deterministic invalid-input corpus; any exception prevents the terminal pass marker.
+(import result :as r)
+(import dist_mvn :as d)
+(import dist_copula :as c)
+(import dist_evt :as e)
+(import quant_math :as q)
+
+;; Mixes signed machine-width and arbitrary-precision reader integers outside the fixnum range.
+(def- wide ((i i64)) -> int
+  (case (fxand i 3)
+    (0 1152921504606846976)
+    (1 4611686018427387904)
+    (2 -9223372036854775808)
+    (t 18446744073709551617000000000)))
+
+;; Fixtures stay small so malformed cases cannot hide a space regression behind test setup.
+(struct Inputs (lim d/DistLimits) (zero f64-vec) (lo f64-vec) (hi f64-vec) (cov f64-vec) (constant f64-vec))
+
+;; Checks that successful scalar paths return a finite binary64.
+(def- finite-ok? ((x (r/Result f64 str))) -> bool
+  (match x ((r/Ok a) (q/finite? a)) ((r/Err _) nil)))
+
+;; Wrong tag, arity, field type, width, and physical cap are independently tested.
+(def- forged ((i i64) (w int)) -> str
+  (let ((prefix "#(__struct_dist_mvn/distlimits "))
+    (case (fxand i 7)
+      (0 (cat prefix (str w) " 4096)")) (1 (cat prefix "4096 " (str w) ")"))
+      (2 (cat prefix "4096)")) (3 (cat prefix "4096 4096 0)"))
+      (4 (cat prefix "4096 \"4096\")")) (5 (cat prefix "33554433 4096)"))
+      (6 (cat prefix "4096 33554433)")) (t "#(not-distlimits 4096 4096)"))))
+
+;; Exercises distinct validation paths using independent argument bits for each category.
+(def- trial ((f Inputs) (k i64) (seed i64)) -> bool
+  (let* ((lim (inputs-lim f)) (z (inputs-zero f)) (a (inputs-lo f)) (b (inputs-hi f))
+         (cov (inputs-cov f)) (w (wide seed)) (obs (inputs-constant f)) (n (fxand seed 63))
+         (bad (if (fx= (fxand seed 4) 0) (q/nan) (q/inf))) (p (f64/ (f64 (fx+ 1 n)) 65.0)))
+    (case k
+      (0 (r/err-p (d/dist-limits w 16)))
+      (1 (r/err-p (d/dist-limits 16 w)))
+      (2 (r/err-p (d/dist-sobol-points w 0 4 lim)))
+      (3 (r/err-p (d/dist-sobol-points 2 w 4 lim)))
+      (4 (r/err-p (d/dist-sobol-points 2 0 w lim)))
+      (5 (r/err-p (d/dist-sobol-points 64 0 524289 lim)))
+      (6 (r/err-p (d/dist-sobol-points 64 4294967295 2 lim)))
+      (7 (r/err-p (d/dist-mvn-cdf a b z cov w 2 1 lim)))
+      (8 (r/err-p (d/dist-mvn-cdf a b z cov 16 w 1 lim)))
+      (9 (r/err-p (d/dist-mvt-cdf a b z cov 3.0 16 2 w lim)))
+      (10 (r/err-p (d/dist-mvt-cdf a b z cov (f64- 0.0 (f64 n)) 16 2 1 lim)))
+      (11 (r/err-p (d/dist-mvn-cdf b a z cov 16 2 1 lim)))
+      (12 (r/err-p (d/dist-mvn-cdf a (put b 0 (q/nan)) z cov 16 2 1 lim)))
+      (13 (r/err-p (d/dist-mvn-pdf z z (f64-vec-from-list (list 1.0 p (f64- 0.0 p) 1.0)) lim)))
+      (14 (r/err-p (d/dist-mvt-pdf z z (f64-vec-from-list (list 1.0 1.0 1.0 1.0)) 5.0 lim)))
+      (15 (r/err-p (d/dist-mvn-pdf (put z 0 bad) z cov lim)))
+      (16 (r/err-p (d/dist-mvn-cdf a b z (put cov 1 bad) 16 2 1 lim)))
+      (17 (r/err-p (d/dist-mvn-cdf a b z cov 1048576 64 1 lim)))
+      (18 (r/err-p (d/dist-sobol-points 2 0 4 (car (parse-lisp (forged n w))))))
+      (19 (r/err-p (e/dist-gpd-fit obs 0.0 (car (parse-lisp (forged n w))))))
+      (20 (r/err-p (c/dist-copula-pobs obs (car (parse-lisp (forged n w))))))
+      (21 (r/err-p (c/dist-copula-logpdf 'gaussian (f64- 0.0 p) p 0.25 0.0)))
+      (22 (r/err-p (c/dist-copula-logpdf 'student-t p 1.0 0.5 7.0)))
+      (23 (r/err-p (c/dist-copula-cdf 'gaussian p p 1.0 0.0)))
+      (24 (r/err-p (c/dist-copula-tail 'clayton (f64- 0.0 p) 0.0)))
+      (25 (r/err-p (c/dist-copula-h 'gumbel p p p 0.0)))
+      (26 (r/err-p (e/dist-gev-pdf p 1.0 0.0 0.0)))
+      (27 (match (e/dist-gpd-pdf 9.0 1.0 1.0 -0.5) ((r/Ok v) (f64= v 0.0)) ((r/Err _) nil)))
+      (28 (r/err-p (e/dist-gev-fit obs lim)))
+      (29 (r/err-p (e/dist-gev-fit (put obs 3 bad) lim)))
+      (30 (finite-ok? (e/dist-gev-cdf p 1.0 0.6 1e-12)))
+      (t (finite-ok? (c/dist-copula-logpdf 'frank p 0.7 -3.0 0.0))))))
+
+;; Runs 51,200 calls in constant live space and fails on the first false acceptance or bad result.
+(def- fuzz ((f Inputs) (i i64) (seed i64) (ok i64) (no i64)) -> str
+  (if (fx= i 51200)
+    (cat "DIST_EDGE_OK TRIALS=" (str i) " rejected=" (str no) " finite-ok=" (str ok) " ALL_TESTS_PASSED")
+    (let* ((s (fxand (fx+ (fx* seed 1664525) 1013904223) 4294967295)) (k (fxand s 31)))
+      (if (trial f k (fxshr s 8))
+        (if (or (fx= k 27) (fx>= k 30)) (fuzz f (fx+ i 1) s (fx+ ok 1) no) (fuzz f (fx+ i 1) s ok (fx+ no 1)))
+        (error (cat "dist malformed trial " (str i) " category " (str k)))))))
+
+;; A valid-looking control and non-SPD 3x3 with all legal pairwise correlations distinguish validation stages.
+(def main () -> str
+  (let* ((lim (d/dist-default-limits)) (z (f64-vec-from-list (list 0.0 0.0))) (a (f64-vec-from-list (list -1.0 -1.0))) (b (f64-vec-from-list (list 1.0 1.0)))
+         (cov (f64-vec-from-list (list 1.0 0.4 0.4 1.0))) (obs (f64-vec-from-list (list 1.0 1.0 1.0 1.0)))
+         (bad (f64-vec-from-list (list 1.0 0.9 0.9 0.9 1.0 -0.9 0.9 -0.9 1.0))) (zz (f64-vec-from-list (list 0.0 0.0 0.0)))
+         (tiny (car (parse-lisp "#(__struct_dist_mvn/distlimits 64 64)"))))
+    (if (and (d/dist-limits-valid? tiny) (r/err-p (d/dist-sobol-points 3 0 2 tiny))
+             (r/err-p (d/dist-estimate-data (car (parse-lisp "#(__struct_dist_mvn/distestimate 0.5 #())"))))
+             (r/err-p (c/dist-copula-fit-data (car (parse-lisp "#(__struct_dist_copula/copulafit 0.5 0.0)"))))
+             (r/err-p (e/dist-evt-fit-data (car (parse-lisp "#(__struct_dist_evt/evtfit 0.0 1.0 0.0 5.0 #(0.0))"))))
+             (r/err-p (d/dist-mvn-pdf zz zz bad lim)))
+      (fuzz (make-inputs lim z a b cov obs) 0 19703 0 0)
+      (error "dist forged/Cholesky control"))))

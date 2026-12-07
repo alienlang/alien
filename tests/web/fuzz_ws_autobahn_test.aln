@@ -1,4 +1,4 @@
-;;; tests/web/fuzz_ws_autobahn_test.aln -- Autobahn-style RFC 6455 compliance suite for exp.web.ws
+;;; tests/web/fuzz_ws_autobahn_test.aln -- Autobahn-style RFC 6455 compliance suite for web.ws
 ;;; Ports the Autobahn Testsuite server sections onto the pure frame codec, message state machine and upgrade
 ;;; validator: 1 framing, 2 ping/pong, 3 reserved bits, 4 reserved opcodes, 5 fragmentation, 6 UTF-8, 7 close
 ;;; handling, 9 masking and length encoding, plus fail-closed upgrade handshakes. Every multi-frame case runs
@@ -8,8 +8,8 @@
 ;;;   build/alien --lib-dir lib --caps none --strict-types -O1 --file tests/web/fuzz_ws_autobahn_test.aln --run main
 
 (import result :as res)
-(import exp.web.types :as wt)
-(import exp.web.ws :as ws)
+(import web.types :as wt)
+(import web.ws :as ws)
 
 ;; Fail loudly with the Autobahn case label.
 (def- chk ((label str) (ok bool)) -> bool

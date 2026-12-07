@@ -6,9 +6,9 @@
 ;;; CPU daemon and on mock CUDA (eager: weights are plan input p:0; auto-captured: weights are resident) with
 ;;; L = 64, 4, 64, 2 and requires every updated table and accumulator to match the CPU within 1e-4.
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/ml/m12_gpu_plan_tbe_scratch_test.aln [--rt <bin>]
-(import exp.ml.runtime :as rt)
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
 
 ;; Raises a tagged error when ok is false.
 (def- check ((label str) (ok bool)) -> bool

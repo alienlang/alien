@@ -6,20 +6,20 @@
 ;;; Optional env vars:
 ;;;   ALIEN_M11_RT_BIN : override the alien-ml-rt daemon binary
 
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.philox :as ph)
-(import exp.ml.shape :as sh-ml)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as opt)
-(import exp.ml.hf_gpt2 :as gpt2)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import sh :as sh)
+(import str :as s)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.philox :as ph)
+(import ml.shape :as sh-ml)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.nn :as nn)
+(import ml.optim :as opt)
+(import ml.hf_gpt2 :as gpt2)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions
@@ -47,7 +47,7 @@
     (if (eq (at r 0) 'ok) (cons 'ok (at r 1)) (cons 'err (str (at r 1))))))
 
 ;; ---------------------------------------------------------------------------
-;; Reference 120-bit hashing (the generic exp.ml.num mixer chain tensor IDs are defined by)
+;; Reference 120-bit hashing (the generic ml.num mixer chain tensor IDs are defined by)
 ;; ---------------------------------------------------------------------------
 
 ;; Mixes an attribute value exactly as the original generic hash-any did.
@@ -345,7 +345,7 @@
     t))
 
 ;; ---------------------------------------------------------------------------
-;; T3: fast exact shape helpers agree with exp.ml.shape (values and error messages)
+;; T3: fast exact shape helpers agree with ml.shape (values and error messages)
 ;; ---------------------------------------------------------------------------
 
 ;; Dimension values probing every validity class, including BigInt and f64 dims.
@@ -424,7 +424,7 @@
     (assert-equal "expand rank mismatch strides"
                   (capture (lambda () (ten/fast-shape-expand (list 3) (list 1 1) (list 2 3))))
                   (capture (lambda () (sh-ml/shape-expand (list 3) (list 1 1) (list 2 3)))))
-    (print "  [OK] T3 fast shape helpers match exp.ml.shape values and errors on valid/invalid/BigInt/f64 probes")
+    (print "  [OK] T3 fast shape helpers match ml.shape values and errors on valid/invalid/BigInt/f64 probes")
     t))
 
 ;; ---------------------------------------------------------------------------

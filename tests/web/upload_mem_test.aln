@@ -1,4 +1,4 @@
-;;; tests/web/upload_mem_test.aln -- Bounds the peak memory of exp.web.upload's streaming parser on dribbled bodies
+;;; tests/web/upload_mem_test.aln -- Bounds the peak memory of web.upload's streaming parser on dribbled bodies
 ;;;
 ;;; The body state consed one string per multipart-stream-feed call onto the part's chunk list and kept them all until
 ;;; the closing delimiter, so a peer that sends its body a byte at a time cost ~45 bytes of heap per body byte (a 4 MiB
@@ -9,7 +9,7 @@
 ;;; `build/alien --lib-dir lib --strict-types --caps fs-ro -O1|-O2 [--gc-size 65536] --file tests/web/upload_mem_test.aln --run main`.
 
 (import result :as res)
-(import exp.web.upload :as up)
+(import web.upload :as up)
 
 ;; s repeated 2^k times, built by doubling.
 (def- dbl ((s str) (k i64)) -> str

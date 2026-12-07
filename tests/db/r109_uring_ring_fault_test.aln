@@ -18,12 +18,12 @@
 ;;;    table consistent and every slot reusable.
 
 (import result :as res)
-(import exp.sh :as sh)
-(import exp.dw.schema :as dws)
-(import exp.dw.column :as dwc)
-(import exp.dw.format :as dwf)
-(import exp.dw.storage :as dwst)
-(import exp.dw.exec_stream :as dwes)
+(import sh :as sh)
+(import dw.schema :as dws)
+(import dw.column :as dwc)
+(import dw.format :as dwf)
+(import dw.storage :as dwst)
+(import dw.exec_stream :as dwes)
 
 ;; Prints a labelled failure; returns ok-p so checks chain with `and`.
 (def- r109-chk ((label str) (ok-p bool)) -> bool !io

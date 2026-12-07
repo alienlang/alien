@@ -1,12 +1,12 @@
-;;; tests/touch/test_ui_v1_dsl.aln -- Golden vector verification for lib/exp/touch/dsl.aln
+;;; tests/touch/test_ui_v1_dsl.aln -- Golden vector verification for lib/touch/dsl.aln
 ;;; Verifies ALL rgba_signed_i32, pinch_fx/pan_v, and all 13 pinch_translate_delta_vectors
 ;;; from tests/touch/golden_ui_v1_vectors.json (ALIEN-UI-DESIGN §2.2.B.3 & §6).
 
-(import exp.touch.app :as app)
-(import exp.touch.codec :as cod)
-(import exp.touch.dsl :as d)
-(import exp.touch.proto_ids :as p)
-(import exp.touch.ui :as ui)
+(import touch.app :as app)
+(import touch.codec :as cod)
+(import touch.dsl :as d)
+(import touch.proto_ids :as p)
+(import touch.ui :as ui)
 (import result :as res)
 
 ;; Fail immediately with message msg when condition ok is false.
@@ -378,7 +378,7 @@
     (check-pinch "distinguishing_descending_frac"
                  0 0 256 17 512 16 4096 2400 1200 128 -64 3200 1600
                  512 -663 -476 -663 -476 65525 1215)
-    (print "[PASS] lib/exp/touch/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
+    (print "[PASS] lib/touch/dsl.aln: all 13 pinch_translate_delta, 5 rgba, pinch-fx, pan-v & fluent builders")
     (print "[PASS] pure engine AM_PROFILE_UI_V1 render, sheet height & AM_EFF_NATIVE parity")
     (print "[PASS] pure engine §3.1 FULL_RESET OOM guard & am_rt_mk_str/am_rt_mk_vnode admission precedence")
     0))

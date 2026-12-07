@@ -1,6 +1,6 @@
-;;; Exercise dense switch dispatch under --acr, including the nested exp.cron switches
+;;; Exercise dense switch dispatch under --acr, including the nested cron switches
 ;;; whose x86-64 lowering restores a live register between the table load and jump.
-(import exp.cron :as cron)
+(import cron :as cron)
 (import result :as res)
 
 ;; Use distinct results so a misrouted slot or an out-of-range index is observable.

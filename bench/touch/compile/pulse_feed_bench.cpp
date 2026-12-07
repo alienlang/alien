@@ -1,6 +1,6 @@
 /*
  * bench/touch/compile/pulse_feed_bench.cpp -- Matched C++ STL `pulse_feed`
- * implementation used for docs/EXP-TOUCH.md §7.2 compile & iteration suite.
+ * implementation used for docs/TOUCH.md §7.2 compile & iteration suite.
  * Same semantics as the Alien/C11/ObjC/Java/Go matched implementations.
  *
  * Build:

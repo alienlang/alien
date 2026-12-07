@@ -1,11 +1,11 @@
 #!/usr/bin/env alien-run
-;;; Regenerate or compare the alien-lean extraction of the FIPS 204 scalar core of lib/exp/crypto_mldsa_ntt.aln.
+;;; Regenerate or compare the alien-lean extraction of the FIPS 204 scalar core of lib/crypto_mldsa_ntt.aln.
 ;;; The listed declaration blocks are sliced verbatim from the unchanged production module (the vector loops,
 ;;; codecs and hint serialization index packed vectors the extractor cannot bound), macro-expanded by build/alien
 ;;; and extracted by build/alien-lean; the result must equal bench/verify/crypto/MlDsaNttExtracted.lean byte for
 ;;; byte. The same slice, roots and comparison are repeated by `run_verify.aln --verify-acr-file`.
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Declaration head lines of the sliced blocks (masks, reductions, rounding, hints and the norm/reject scalars).
 (def- source-heads () -> (list str)
@@ -45,7 +45,7 @@
 
 ;; Slice the module, expand its macros with build/alien, extract with build/alien-lean, then compare.
 (def- extract ((alien str) (lean str) (dir str) (update bool)) -> i64 (!io !fs !exec !try)
-  (let* ((src (sh/read-file-or "lib/exp/crypto_mldsa_ntt.aln" ""))
+  (let* ((src (sh/read-file-or "lib/crypto_mldsa_ntt.aln" ""))
          (slice (blocks (s/split-lines src) (source-heads) nil nil))
          (input (sh/path-join dir "MlDsaNttExtracted.slice.aln"))
          (expanded (sh/path-join dir "MlDsaNttExtracted.expanded.aln"))

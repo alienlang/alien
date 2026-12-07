@@ -20,18 +20,18 @@
 ;;;           [--base-repo <path>] [--python <python-with-torch>] [--alien build/alien]
 ;;; A missing optional baseline prints [SKIP] and is left out of the table.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as js)
-(import exp.ml.num :as num)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as optim)
-(import exp.ml.recsys :as rec)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as ex)
-(import exp.ml.fuse_rt :as frt)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as js)
+(import ml.num :as num)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as optim)
+(import ml.recsys :as rec)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as ex)
+(import ml.fuse_rt :as frt)
 
 ;; ---------------------------------------------------------------------------
 ;; Shared deterministic model / data spec (mirrors bench_hstu_cpu_ref_pt.py)

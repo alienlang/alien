@@ -3,8 +3,8 @@
 ;;; Exercises real `build/alien` across x86-64 Linux (.o/.a/.so/exe live with gcc -O2 -fomit-frame-pointer -pthread),
 ;;; AArch64 Linux ELF64 .o, and Apple Silicon Mach-O .o/.a (darwin, ios, ios-sim).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Record one test check result into a (pass . fail) counter pair and print PASS/FAIL line.
 (def e2e-check ((st (pair i64 i64)) (name str) (ok bool)) -> (pair i64 i64) !io

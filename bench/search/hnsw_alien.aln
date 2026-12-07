@@ -5,9 +5,9 @@
 ;;;   <bin> --call main -- run8 <dir>
 
 (import result :as res)
-(import exp.search_limits :as lim)
-(import exp.hnsw :as hnsw)
-(import exp.ml.bin_codec :as bc)
+(import search_limits :as lim)
+(import hnsw :as hnsw)
+(import ml.bin_codec :as bc)
 
 ;; Formats non-negative float with 1 decimal place.
 (def- fmt1 ((x f64)) -> str

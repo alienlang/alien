@@ -1,4 +1,4 @@
-;;; tests/db/pager_w9_test.aln -- exp.db.pager W9 write path: pager-put-batch, run merges and the cached-leaf put
+;;; tests/db/pager_w9_test.aln -- db.pager W9 write path: pager-put-batch, run merges and the cached-leaf put
 ;;; Run with: build/alien --lib-dir lib [-O1|-O2|--gc-size 65536] --file tests/db/pager_w9_test.aln --run main
 ;;; 1. Equivalence: 60 batches (sizes 1 to 3,000, repeated keys, updates, interleaved deletes, periodic checkpoints so
 ;;;    merges run under full-page-write) applied with pager-put-batch to one pager and as single pager-puts in batch
@@ -10,7 +10,7 @@
 ;;; 5. The cached leaf never outlives a rebuild: puts after deleting every row and bulk-loading a new tree land in it.
 ;;; Every disk path lives in a mktemp -d scratch directory that is removed afterwards.
 
-(import exp.db.pager :as pg)
+(import db.pager :as pg)
 
 ;; Write one line to stdout.
 (def- say ((s str)) -> bool !io
@@ -242,7 +242,7 @@
 
 ;; Run every suite in its own scratch directory.
 (def main () -> i64 (!io !fs !fs-ro !exec !try)
-  (let* ((_h (say "exp.db.pager W9: pager-put-batch, run merges, cached-leaf puts"))
+  (let* ((_h (say "db.pager W9: pager-put-batch, run merges, cached-leaf puts"))
          (a (in-scratch "equiv" equiv-suite))
          (b (in-scratch "reject" reject-suite))
          (c (in-scratch "spread" spread-suite))

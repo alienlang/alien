@@ -286,7 +286,7 @@ static bool rt_tbe_thread_arena_ensure(RtTbeThreadArena *ta, size_t ht_cap,
 
 /* -------------------------------------------------------------------------
  * Counter-Based Philox-4x32-10 PRNG & Stochastic Rounding (BF16 / FP16)
- * Matches lib/exp/ml/philox.aln Salmon et al. SC11 constants bit-for-bit.
+ * Matches lib/ml/philox.aln Salmon et al. SC11 constants bit-for-bit.
  * ------------------------------------------------------------------------- */
 
 static inline void rt_tbe_philox4x32_10(uint32_t c0, uint32_t c1, uint32_t c2, uint32_t c3,
@@ -318,7 +318,7 @@ static inline void rt_tbe_sr_step_key(uint64_t sr_seed, uint64_t sr_step,
     uint32_t s0 = (uint32_t)(sr_step & 0xFFFFFFFFu);
     uint32_t s1 = (uint32_t)(sr_step >> 32);
     uint32_t out[4];
-    /* Same domain-separation constants as rng-split in lib/exp/ml/philox.aln. */
+    /* Same domain-separation constants as rng-split in lib/ml/philox.aln. */
     rt_tbe_philox4x32_10(s0, s1, UINT32_C(1397771348), UINT32_C(1262836016), k0, k1, out);
     *out_k0 = out[0];
     *out_k1 = out[1];

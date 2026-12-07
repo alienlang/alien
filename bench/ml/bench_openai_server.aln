@@ -8,8 +8,8 @@
 ;;;   build/alien -O1 --lib-dir lib --file bench/ml/bench_openai_server.aln --out-elf /tmp/bench_oai
 ;;;   /tmp/bench_oai --call main -- --ckpt-dir /tmp/llama3_1_8b_ckpt --out-dir /tmp/wave5_results
 
-(import exp.str :as s)
-(import exp.sh :as sh)
+(import str :as s)
+(import sh :as sh)
 
 ;; Extracts CLI arguments after "--" (or all args when "--" is absent).
 (def after-dashes ((xs (list str))) -> (list str)

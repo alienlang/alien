@@ -58,7 +58,7 @@ In addition to the 7-language Mini-Alien core here, specialized suites under `be
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**: [`bench/web/techempower/README.md`](web/techempower/README.md)
 - **AlienTouch (VM/AOT/Direct ARM64 & Live iOS 26.2 / Android 15 Iteration Captures)**: [`bench/touch/`](touch/)
 - **AlienDW (OLAP Q1-Q10, 20M Out-of-Core, Arrow/Parquet, Distributed Raft/S3/TCP, 22-Query TPC-H, Multimodal & Single/Multi-GPU A100 OLAP)**: [`bench/dw/`](dw/)
-- **Extension Library Cross-Language Benchmarks (JSON, Regex, SHA-256/HMAC, Base64, DEFLATE, CSV, URL, Unicode)**: [`bench/exp_xlang/README.md`](exp_xlang/README.md)
+- **Extension Library Cross-Language Benchmarks (JSON, Regex, SHA-256/HMAC, Base64, DEFLATE, CSV, URL, Unicode)**: [`bench/xlang/README.md`](xlang/README.md)
 
 ---
 

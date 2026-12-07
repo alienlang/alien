@@ -1,0 +1,740 @@
+;;; lib/jsonschema_format.aln -- JSON Schema format assertions and ECMA-262 pattern translation for jsonschema
+;;;
+;;; 100% pure (`--caps none --strict-types`). format-check validates the Draft 2020-12 / Draft-07 formats (RFC 3339
+;;; date-time, date, time and duration, RFC 5321 email, RFC 1123 hostname and their IDN forms, IPv4 and IPv6 through
+;;; cidr, RFC 3986 URI and IRI references and RFC 6570 templates through uri, RFC 6901 and relative JSON
+;;; pointers, ECMA-262 regular expressions and RFC 4122 UUIDs); unknown formats are not checked. ecma-to-regex rewrites
+;;; an ECMA-262 pattern into the linear-time regex dialect: `$` anchors at the true end; `.`, character classes
+;;; (negated or not, with any members) and \d \D \w \W \s \S become code point sets emitted as exact UTF-8 byte
+;;; sequences; \xHH and \uXXXX escapes are code points; named groups (identifier names) become plain groups; and
+;;; lookaround, backreferences and Unicode property escapes are rejected (regex has no backtracking).
+
+(module jsonschema_format
+  (export format-known? format-check ecma-to-regex)
+  (import result :as res)
+  (import regex :as rx)
+  (import uri :as uri)
+  (import datetime :as dt)
+  (import cidr :as cidr)
+
+  ;; ---------------------------------------------------------------------------
+  ;; Dispatch
+  ;; ---------------------------------------------------------------------------
+
+  ;; Formats this module asserts; any other name is annotation only.
+  (def format-known? ((name str)) -> bool
+    (fx>= (format-code name) 0))
+
+  ;; Numeric code of a known format name, or -1.
+  (def- format-code ((name str)) -> i64
+    (case name
+      (("date-time") 0) (("date") 1) (("time") 2) (("duration") 3) (("email") 4) (("idn-email") 5)
+      (("hostname") 6) (("idn-hostname") 7) (("ipv4") 8) (("ipv6") 9) (("uri") 10) (("uri-reference") 11)
+      (("iri") 12) (("iri-reference") 13) (("uri-template") 14) (("json-pointer") 15)
+      (("relative-json-pointer") 16) (("regex") 17) (("uuid") 18)
+      (else -1)))
+
+  ;; True when s is valid for the named format (always true for unknown formats).
+  (def format-check ((name str) (s str)) -> bool
+    (case (format-code name)
+      ((0) (date-time? s))
+      ((1) (date? s 0 (len s)))
+      ((2) (full-time? s 0 (len s)))
+      ((3) (duration? s))
+      ((4) (email? s nil))
+      ((5) (email? s t))
+      ((6) (hostname? s))
+      ((7) (idn-hostname? s))
+      ((8) (ok? (cidr/ipv4-parse s)))
+      ((9) (ok? (cidr/ipv6-parse s)))
+      ((10) (uri-abs? s))
+      ((11) (and (ascii? s) (ok? (uri-struct s))))
+      ((12) (uri-abs? (iri-escape s)))
+      ((13) (ok? (uri-struct (iri-escape s))))
+      ((14) (ok? (uri/uri-template-parse s)))
+      ((15) (json-pointer? s 0 (len s)))
+      ((16) (rel-pointer? s))
+      ((17) (ok? (ecma-to-regex s)))
+      ((18) (uuid? s))
+      (else t)))
+
+  ;; True for an Ok result.
+  (def- (ok? a) ((r (res/Result a str))) -> bool
+    (match r
+      ((res/Ok _) t)
+      ((res/Err _) nil)))
+
+  ;; True for an ASCII decimal digit.
+  (def- digit? ((b i64)) -> bool
+    (and (fx>= b 48) (fx<= b 57)))
+
+  ;; True for an ASCII letter.
+  (def- alpha? ((b i64)) -> bool
+    (let ((c (fxor b 32))) (and (fx>= c 97) (fx<= c 122))))
+
+  ;; True for an ASCII hex digit.
+  (def- hex? ((b i64)) -> bool
+    (or (digit? b) (let ((c (fxor b 32))) (and (fx>= c 97) (fx<= c 102)))))
+
+  ;; True when s[i, j) are all digits and the range is non-empty.
+  (def- digits? ((s str) (i i64) (j i64)) -> bool
+    (and (fx< i j) (all-digits? s i j)))
+
+  ;; True when s[i, j) are all digits.
+  (def- all-digits? ((s str) (i i64) (j i64)) -> bool
+    (cond
+      ((fx>= i j) t)
+      ((digit? (byte s i)) (all-digits? s (fx+ i 1) j))
+      (t nil)))
+
+  ;; Decimal value of the digits s[i, j) (callers bound the width).
+  (def- dval ((s str) (i i64) (j i64) (acc i64)) -> i64
+    (if (fx>= i j) acc (dval s (fx+ i 1) j (fx+ (fx* acc 10) (fx- (byte s i) 48)))))
+
+  ;; True when every byte of s is ASCII.
+  (def- ascii? ((s str)) -> bool
+    (fx>= (bytes-find-non-ascii s 0) (len s)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; RFC 3339 dates and times
+  ;; ---------------------------------------------------------------------------
+
+  ;; full-date "T" full-time, with "T"/"t" as separator.
+  (def- date-time? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 10) (let ((b (byte s 10))) (or (fx= b 84) (fx= b 116))) (date? s 0 10) (full-time? s 11 n))))
+
+  ;; full-date: YYYY-MM-DD with a real calendar day (datetime checks month lengths and leap years).
+  (def- date? ((s str) (i i64) (j i64)) -> bool
+    (and (fx= (fx- j i) 10) (ok? (dt/date-parse (sub s i j)))))
+
+  ;; full-time: HH:MM:SS[.frac] then Z, z or +-HH:MM; second 60 is a leap second only at 23:59 UTC.
+  (def- full-time? ((s str) (i i64) (j i64)) -> bool
+    (and (fx>= (fx- j i) 9)
+         (digits? s i (fx+ i 2)) (fx= (byte s (fx+ i 2)) 58) (digits? s (fx+ i 3) (fx+ i 5)) (fx= (byte s (fx+ i 5)) 58)
+         (digits? s (fx+ i 6) (fx+ i 8))
+         (let* ((hh (dval s i (fx+ i 2) 0))
+                (mm (dval s (fx+ i 3) (fx+ i 5) 0))
+                (ss (dval s (fx+ i 6) (fx+ i 8) 0))
+                (k (frac-end s (fx+ i 8) j)))
+           (and (fx>= k 0) (fx<= hh 23) (fx<= mm 59) (fx<= ss 60) (offset-ok? s k j hh mm ss)))))
+
+  ;; End of an optional ".digits" fraction starting at i, or -1 when a dot has no digits.
+  (def- frac-end ((s str) (i i64) (j i64)) -> i64
+    (if (and (fx< i j) (fx= (byte s i) 46))
+      (let ((e (digit-run s (fx+ i 1) j)))
+        (if (fx= e (fx+ i 1)) -1 e))
+      i))
+
+  ;; Index after the run of digits starting at i.
+  (def- digit-run ((s str) (i i64) (j i64)) -> i64
+    (if (and (fx< i j) (digit? (byte s i))) (digit-run s (fx+ i 1) j) i))
+
+  ;; Checks the time offset at s[k, j) and, for a leap second, that the UTC time is 23:59.
+  (def- offset-ok? ((s str) (k i64) (j i64) (hh i64) (mm i64) (ss i64)) -> bool
+    (cond
+      ((fx>= k j) nil)
+      ((and (fx= (fx- j k) 1) (let ((b (byte s k))) (or (fx= b 90) (fx= b 122))))
+       (or (fx< ss 60) (and (fx= hh 23) (fx= mm 59))))
+      ((and (fx= (fx- j k) 6) (let ((b (byte s k))) (or (fx= b 43) (fx= b 45)))
+            (digits? s (fx+ k 1) (fx+ k 3)) (fx= (byte s (fx+ k 3)) 58) (digits? s (fx+ k 4) (fx+ k 6)))
+       (let* ((oh (dval s (fx+ k 1) (fx+ k 3) 0))
+              (om (dval s (fx+ k 4) (fx+ k 6) 0))
+              (sign (if (fx= (byte s k) 43) 1 -1))
+              (utc (fxmod (fx+ (fx- (fx+ (fx* hh 60) mm) (fx* sign (fx+ (fx* oh 60) om))) 2880) 1440)))
+         (and (fx<= oh 23) (fx<= om 59) (or (fx< ss 60) (fx= utc 1439)))))
+      (t nil)))
+
+  ;; RFC 3339 appendix A duration: P then date units (Y M D, optionally a T time part), a T time part (H M S), or
+  ;; weeks alone; units appear in order, each at most once, with whole-number values.
+  (def- duration? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx>= n 2) (fx= (byte s 0) 80)
+           (if (and (fx= (byte s (fx- n 1)) 87) (fx> n 2))
+             (digits? s 1 (fx- n 1))
+             (dur-units s 1 n "YMD" 0 nil nil)))))
+
+  ;; Parses digit-unit pairs from i with allowed units after position u of units; after "T" the units are HMS. seen
+  ;; records that a unit was read in the current part (the next unit must then be the adjacent one, as the RFC 3339
+  ;; ABNF nests Y [M [D]] and H [M [S]]), tpart that the T has been passed.
+  (def- dur-units ((s str) (i i64) (n i64) (units str) (u i64) (seen bool) (tpart bool)) -> bool
+    (cond
+      ((fx>= i n) seen)
+      ((fx= (byte s i) 84)
+       (and (not tpart) (fx< (fx+ i 1) n) (dur-units s (fx+ i 1) n "HMS" 0 nil t)))
+      (t
+       (let ((e (digit-run s i n)))
+         (and (fx> e i) (fx< e n)
+              (let ((p (unit-pos units u (byte s e))))
+                (and (fx>= p 0) (or (not seen) (fx= p u)) (dur-units s (fx+ e 1) n units (fx+ p 1) t tpart))))))))
+
+  ;; Position of unit byte b in units at or after u, or -1.
+  (def- unit-pos ((units str) (u i64) (b i64)) -> i64
+    (cond
+      ((fx>= u (len units)) -1)
+      ((fx= (byte units u) b) u)
+      (t (unit-pos units (fx+ u 1) b))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Email and hostnames
+  ;; ---------------------------------------------------------------------------
+
+  ;; RFC 5321 Mailbox: a dot-atom or quoted local part of at most 64 octets, "@", then a hostname or an IPv4 / "IPv6:"
+  ;; address literal, 254 octets in all (section 4.5.3.1); idn also admits UTF-8 in the local part and an
+  ;; internationalized domain.
+  (def- email? ((s str) (idn bool)) -> bool
+    (let ((at (last-at s (fx- (len s) 1))))
+      (and (fx> at 0)
+        (fx<= at 64)
+        (fx<= (len s) 254)
+        (fx< (fx+ at 1) (len s))
+        (local-part? s at idn)
+        (let ((dom (sub s (fx+ at 1) (len s))))
+          (cond
+            ((fx= (byte dom 0) 91) (addr-literal? dom))
+            (idn (idn-hostname? dom))
+            (t (hostname? dom)))))))
+
+  ;; Index of the last "@" at or before i, or -1.
+  (def- last-at ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 64) i)
+      (t (last-at s (fx- i 1)))))
+
+  ;; Local part s[0, at): a quoted string, or atoms separated by single dots.
+  (def- local-part? ((s str) (at i64) (idn bool)) -> bool
+    (if (fx= (byte s 0) 34)
+      (and (fx>= at 2) (fx= (byte s (fx- at 1)) 34) (quoted-ok? s 1 (fx- at 1) idn))
+      (dot-atom? s 0 at idn t)))
+
+  ;; Quoted-string body: printable ASCII (and UTF-8 when idn) except an unescaped quote or backslash.
+  (def- quoted-ok? ((s str) (i i64) (j i64) (idn bool)) -> bool
+    (if (fx>= i j)
+      t
+      (let ((b (byte s i)))
+        (cond
+          ((fx= b 92) (and (fx< (fx+ i 1) j) (let ((c (byte s (fx+ i 1)))) (and (fx>= c 32) (fx<= c 126))) (quoted-ok? s (fx+ i 2) j idn)))
+          ((and idn (fx>= b 128)) (quoted-ok? s (fx+ i 1) j idn))
+          ((or (fx= b 34) (fx< b 32) (fx> b 126)) nil)
+          (t (quoted-ok? s (fx+ i 1) j idn))))))
+
+  ;; Dot-atom: atext runs separated by single dots, no leading or trailing dot.
+  (def- dot-atom? ((s str) (i i64) (j i64) (idn bool) (start bool)) -> bool
+    (cond
+      ((fx>= i j) (not start))
+      ((fx= (byte s i) 46) (and (not start) (fx< (fx+ i 1) j) (dot-atom? s (fx+ i 1) j idn t)))
+      ((atext? (byte s i) idn) (dot-atom? s (fx+ i 1) j idn nil))
+      (t nil)))
+
+  ;; RFC 5322 atext byte (UTF-8 bytes too when idn).
+  (def- atext? ((b i64) (idn bool)) -> bool
+    (or (alpha? b) (digit? b) (and idn (fx>= b 128))
+        (case b ((33 35 36 37 38 39 42 43 45 47 61 63 94 95 96 123 124 125 126) t) (else nil))))
+
+  ;; "[" IPv4 "]" or "[IPv6:" IPv6 "]".
+  (def- addr-literal? ((d str)) -> bool
+    (let ((n (len d)))
+      (and (fx>= n 3) (fx= (byte d (fx- n 1)) 93)
+           (if (and (fx> n 6) (equal (bytes-ascii-downcase (sub d 1 6)) "ipv6:"))
+             (ok? (cidr/ipv6-parse (sub d 6 (fx- n 1))))
+             (ok? (cidr/ipv4-parse (sub d 1 (fx- n 1))))))))
+
+  ;; RFC 1123 hostname: 1 to 253 bytes of dot-separated labels, each 1 to 63 letters, digits or hyphens that neither
+  ;; start nor end with a hyphen, and "--" in positions 3 and 4 only in an "xn--" A-label.
+  (def- hostname? ((s str)) -> bool
+    (let ((n (len s)))
+      (and (fx> n 0) (fx<= n 253) (labels-ok? s 0 0 n))))
+
+  ;; Checks the label starting at i (label start st) through the end n.
+  (def- labels-ok? ((s str) (st i64) (i i64) (n i64)) -> bool
+    (if (or (fx>= i n) (fx= (byte s i) 46))
+      (and (label-ok? s st i) (or (fx>= i n) (and (fx< (fx+ i 1) n) (labels-ok? s (fx+ i 1) (fx+ i 1) n))))
+      (and (let ((b (byte s i))) (or (alpha? b) (digit? b) (fx= b 45))) (labels-ok? s st (fx+ i 1) n))))
+
+  ;; One label s[i, j).
+  (def- label-ok? ((s str) (i i64) (j i64)) -> bool
+    (let ((k (fx- j i)))
+      (and (fx>= k 1) (fx<= k 63) (not (fx= (byte s i) 45)) (not (fx= (byte s (fx- j 1)) 45))
+           (or (fx< k 4) (not (and (fx= (byte s (fx+ i 2)) 45) (fx= (byte s (fx+ i 3)) 45)))
+               (let ((a (fxor (byte s i) 32)) (b (fxor (byte s (fx+ i 1)) 32))) (and (fx= a 120) (fx= b 110)))))))
+
+  ;; Internationalized hostname: U-labels are converted to A-labels (uri IDNA), then checked as a hostname.
+  (def- idn-hostname? ((s str)) -> bool
+    (if (ascii? s)
+      (hostname? s)
+      (match (uri/idna-to-ascii s)
+        ((res/Ok a) (hostname? a))
+        ((res/Err _) nil))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; URIs, pointers and UUIDs
+  ;; ---------------------------------------------------------------------------
+
+  ;; Absolute URI (scheme present), ASCII only.
+  (def- uri-abs? ((s str)) -> bool
+    (and (ascii? s)
+         (match (uri-struct s)
+           ((res/Ok u) (not (null (uri/uri-scheme u))))
+           ((res/Err _) nil))))
+
+  ;; RFC 3986 parse of s. uri refuses a registered name that a WHATWG parser would read as an IPv4 number (such
+  ;; as 087.10.0.1); RFC 3986 still calls it a valid reg-name, so such a host is re-checked as a plain name.
+  (def- uri-struct ((s str)) -> (res/Result uri/Uri str)
+    (match (uri/uri-parse s)
+      ((res/Ok u) (res/Ok u))
+      ((res/Err e)
+       (let* ((a (string-find s "//" 0))
+              (h0 (if (fx< a 0) -1 (host-start s (fx+ a 2))))
+              (h1 (if (fx< h0 0) -1 (host-end s h0))))
+         (if (and (fx> h1 h0) (all-num-dots? s h0 h1))
+           (uri/uri-parse (cat (sub s 0 h0) "h" (sub s h1 (len s))))
+           (res/Err e))))))
+
+  ;; Start of the host after "//" at i (past any userinfo), or -1 when the authority holds no plain host.
+  (def- host-start ((s str) (i i64)) -> i64
+    (let* ((e (auth-end s i (len s)))
+           (at (last-at s (fx- e 1))))
+      (if (and (fx>= at i) (fx< at e)) (fx+ at 1) i)))
+
+  ;; End of the authority starting at i.
+  (def- auth-end ((s str) (i i64) (n i64)) -> i64
+    (if (or (fx>= i n) (let ((b (byte s i))) (or (fx= b 47) (fx= b 63) (fx= b 35)))) i (auth-end s (fx+ i 1) n)))
+
+  ;; End of the host starting at h (before an optional :port).
+  (def- host-end ((s str) (h i64)) -> i64
+    (let* ((e (auth-end s h (len s)))
+           (c (bytes-find-byte s h 58)))
+      (if (and (fx>= c 0) (fx< c e)) c e)))
+
+  ;; True when s[i, j) holds only digits and dots.
+  (def- all-num-dots? ((s str) (i i64) (j i64)) -> bool
+    (cond
+      ((fx>= i j) t)
+      ((let ((b (byte s i))) (or (digit? b) (fx= b 46))) (all-num-dots? s (fx+ i 1) j))
+      (t nil)))
+
+  ;; Percent-encodes the non-ASCII bytes of an IRI so it can be checked as a URI.
+  (def- iri-escape ((s str)) -> str
+    (if (ascii? s) s (strbuf-to-str (iri-esc-loop s 0 (len s) (strbuf-new (fx+ (len s) 16))))))
+
+  ;; Writes s[i, n) with bytes >= 128 as %HH.
+  (def- iri-esc-loop ((s str) (i i64) (n i64) (out !strbuf)) -> !strbuf
+    (if (fx>= i n)
+      out
+      (let ((b (byte s i)))
+        (if (fx< b 128)
+          (iri-esc-loop s (fx+ i 1) n (strbuf-push-byte! out b))
+          (iri-esc-loop s (fx+ i 1) n (strbuf-push-byte! (strbuf-push-byte! (strbuf-push-byte! out 37) (hex-digit (fxshr b 4))) (hex-digit (fxand b 15))))))))
+
+  ;; Uppercase hex digit byte of 0..15.
+  (def- hex-digit ((d i64)) -> i64
+    (if (fx< d 10) (fx+ d 48) (fx+ d 55)))
+
+  ;; RFC 6901 pointer: empty, or "/" tokens where "~" is followed by 0 or 1.
+  (def- json-pointer? ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t (and (fx= (byte s i) 47) (tilde-ok? s (fx+ i 1) n))))
+
+  ;; Every "~" in s[i, n) is followed by "0" or "1".
+  (def- tilde-ok? ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((fx= (byte s i) 126) (and (fx< (fx+ i 1) n) (let ((c (byte s (fx+ i 1)))) (or (fx= c 48) (fx= c 49))) (tilde-ok? s (fx+ i 2) n)))
+      (t (tilde-ok? s (fx+ i 1) n))))
+
+  ;; Relative JSON pointer: a non-negative integer without leading zeros, then "#" or a JSON pointer.
+  (def- rel-pointer? ((s str)) -> bool
+    (let* ((n (len s))
+           (e (digit-run s 0 n)))
+      (and (fx> e 0) (or (fx= e 1) (not (fx= (byte s 0) 48)))
+           (or (and (fx= (fx- n e) 1) (fx= (byte s e) 35)) (json-pointer? s e n)))))
+
+  ;; RFC 4122 UUID text: 8-4-4-4-12 hex digits.
+  (def- uuid? ((s str)) -> bool
+    (and (fx= (len s) 36) (uuid-loop s 0)))
+
+  ;; Checks hyphens at 8, 13, 18 and 23 and hex digits elsewhere.
+  (def- uuid-loop ((s str) (i i64)) -> bool
+    (cond
+      ((fx>= i 36) t)
+      ((or (fx= i 8) (fx= i 13) (fx= i 18) (fx= i 23)) (and (fx= (byte s i) 45) (uuid-loop s (fx+ i 1))))
+      (t (and (hex? (byte s i)) (uuid-loop s (fx+ i 1))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; ECMA-262 pattern translation
+  ;; ---------------------------------------------------------------------------
+
+  ;; Rewrites an ECMA-262 pattern into regex syntax and compiles it, or Err for unsupported constructs.
+  (def ecma-to-regex ((p str)) -> (res/Result rx/Regex str)
+    (match (ecma-loop p 0 (len p) (strbuf-new (fx+ (len p) 16)))
+      ((res/Err e) (res/Err e))
+      ((res/Ok q) (rx/regex-compile q))))
+
+  ;; Translates p from i outside character classes.
+  (def- ecma-loop ((p str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx>= i n)
+      (res/Ok (strbuf-to-str out))
+      (let ((b (byte p i)))
+        (cond
+          ((fx= b 36) (ecma-loop p (fx+ i 1) n (strbuf-push-str! out "\\z")))
+          ((fx= b 46) (let ((txt (emit (complement (line-set))))) (ecma-loop p (fx+ i 1) n (strbuf-push-str! out txt))))
+          ((fx= b 92) (ecma-escape p i n out))
+          ((fx= b 91) (ecma-class p (fx+ i 1) n out))
+          ((and (fx= b 40) (string-eq-at p (fx+ i 1) "?<") (fx< (fx+ i 3) n)
+                (not (fx= (byte p (fx+ i 3)) 61)) (not (fx= (byte p (fx+ i 3)) 33)))
+           (let ((close (group-name-end p (fx+ i 3) n t)))
+             (if (fx< close 0) (res/Err "regex: invalid capture group name") (ecma-loop p (fx+ close 1) n (strbuf-push-byte! out 40)))))
+          ((and (fx= b 40) (fx< (fx+ i 2) n) (fx= (byte p (fx+ i 1)) 63)
+                (not (let ((c (byte p (fx+ i 2)))) (or (fx= c 58) (fx= c 61) (fx= c 33) (fx= c 60)))))
+           (res/Err "regex: inline flag groups are not ECMA-262"))
+          ((fx>= b 128)
+           (match (utf8-decode p i n)
+             ((res/Err e) (res/Err e))
+             ((res/Ok r) (let ((txt (cat "(?:" (sub p i (car r)) ")"))) (ecma-loop p (car r) n (strbuf-push-str! out txt))))))
+          (t (ecma-loop p (fx+ i 1) n (strbuf-push-byte! out b)))))))
+
+  ;; Index of the ">" ending the capture group name that starts at j, or -1 unless the name is an identifier: an ASCII
+  ;; letter, "$", "_" or a non-ASCII character first, then digits too.
+  (def- group-name-end ((p str) (j i64) (n i64) (first bool)) -> i64
+    (if (fx>= j n)
+      -1
+      (let ((b (byte p j)))
+        (cond
+          ((fx= b 62) (if first -1 j))
+          ((or (alpha? b) (fx= b 36) (fx= b 95) (fx>= b 128)) (group-name-end p (fx+ j 1) n nil))
+          ((and (digit? b) (not first)) (group-name-end p (fx+ j 1) n nil))
+          (t -1)))))
+
+  ;; Translates the escape at p[i] (a backslash) outside classes: class escapes become code point sets, \b \B and
+  ;; back references pass through (regex rejects back references), and character escapes become UTF-8.
+  (def- ecma-escape ((p str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (if (fx>= (fx+ i 1) n)
+      (res/Err "regex: trailing backslash")
+      (let ((c (byte p (fx+ i 1))))
+        (cond
+          ((class-escape? c) (let ((txt (emit (escape-set c)))) (ecma-loop p (fx+ i 2) n (strbuf-push-str! out txt))))
+          ((or (fx= c 98) (fx= c 66) (and (digit? c) (not (fx= c 48))))
+           (ecma-loop p (fx+ i 2) n (strbuf-push-byte! (strbuf-push-byte! out 92) c)))
+          ((fx= c 107) (res/Err "regex: named back references are not supported"))
+          (t
+           (match (point-escape p (fx+ i 1) n nil)
+             ((res/Err e) (res/Err e))
+             ((res/Ok r) (let ((txt (cat "(?:" (utf8-esc (cdr r)) ")"))) (ecma-loop p (car r) n (strbuf-push-str! out txt))))))))))
+
+  ;; The code point of the character escape whose letter is at p[j] (t n v f r 0 x u c and the syntax characters; in a
+  ;; class also b, a backspace): (end . code point), or Err.
+  (def- point-escape ((p str) (j i64) (n i64) (inside bool)) -> (res/Result (pair i64 i64) str)
+    (let ((c (byte p j)))
+      (case c
+        ((116) (res/Ok (cons (fx+ j 1) 9)))
+        ((110) (res/Ok (cons (fx+ j 1) 10)))
+        ((118) (res/Ok (cons (fx+ j 1) 11)))
+        ((102) (res/Ok (cons (fx+ j 1) 12)))
+        ((114) (res/Ok (cons (fx+ j 1) 13)))
+        ((48) (if (and (fx< (fx+ j 1) n) (digit? (byte p (fx+ j 1)))) (res/Err "regex: octal escapes are not supported") (res/Ok (cons (fx+ j 1) 0))))
+        ((120) (let ((v (hex-n p (fx+ j 1) n 2))) (if (fx< v 0) (res/Err "regex: bad \\x escape") (res/Ok (cons (fx+ j 3) v)))))
+        ((117) (u-cp p (fx+ j 1) n))
+        ((99) (if (and (fx< (fx+ j 1) n) (alpha? (byte p (fx+ j 1))))
+                (res/Ok (cons (fx+ j 2) (fxand (byte p (fx+ j 1)) 31)))
+                (res/Err "regex: bad \\c escape")))
+        (else
+         (cond
+           ((and inside (fx= c 98)) (res/Ok (cons (fx+ j 1) 8)))
+           ((syntax-char? c) (res/Ok (cons (fx+ j 1) c)))
+           ((or (fx= c 112) (fx= c 80)) (res/Err "regex: Unicode property escapes are not supported"))
+           ((fx>= c 128) (res/Err "regex: escaped non-ASCII characters are not ECMA-262 escapes"))
+           (t (res/Err (cat "regex: \\" (bytes-byte c) " is not an ECMA-262 escape"))))))))
+
+  ;; Characters an identity escape may name: the ECMA-262 syntax characters, "/" and "-".
+  (def- syntax-char? ((c i64)) -> bool
+    (case c
+      ((94 36 92 46 42 43 63 40 41 91 93 123 125 124 47 45) t)
+      (else nil)))
+
+  ;; True for the class escape letters d D w W s S.
+  (def- class-escape? ((c i64)) -> bool
+    (case c
+      ((100 68 119 87 115 83) t)
+      (else nil)))
+
+  ;; The code point set of class escape letter c.
+  (def- escape-set ((c i64)) -> Ranges
+    (case c
+      ((100) (digit-set))
+      ((68) (complement (digit-set)))
+      ((119) (word-set))
+      ((87) (complement (word-set)))
+      ((115) (space-set))
+      (else (complement (space-set)))))
+
+  ;; \xHH text of a byte.
+  (def- hex-esc ((b i64)) -> str
+    (let ((h "0123456789abcdef"))
+      (cat "\\x" (sub h (fxshr b 4) (fx+ (fxshr b 4) 1)) (sub h (fxand b 15) (fx+ (fxand b 15) 1)))))
+
+  ;; Decodes the 4 hex digits of \uXXXX at p[i], combining a surrogate pair: (end . code point), or Err.
+  (def- u-cp ((p str) (i i64) (n i64)) -> (res/Result (pair i64 i64) str)
+    (let ((hi (hex-n p i n 4)))
+      (cond
+        ((fx< hi 0) (res/Err "regex: bad \\u escape"))
+        ((and (fx>= hi 55296) (fx<= hi 56319))
+         (let ((lo (if (string-eq-at p (fx+ i 4) "\\u") (hex-n p (fx+ i 6) n 4) -1)))
+           (if (and (fx>= lo 56320) (fx<= lo 57343))
+             (res/Ok (cons (fx+ i 10) (fx+ 65536 (fx+ (fxshl (fx- hi 55296) 10) (fx- lo 56320)))))
+             (res/Err "regex: unpaired surrogate escape"))))
+        ((and (fx>= hi 56320) (fx<= hi 57343)) (res/Err "regex: unpaired surrogate escape"))
+        (t (res/Ok (cons (fx+ i 4) hi))))))
+
+  ;; Value of the k hex digits at p[i], or -1.
+  (def- hex-n ((p str) (i i64) (n i64) (k i64)) -> i64
+    (if (fx> (fx+ i k) n) -1 (hex-loop p i (fx+ i k) 0)))
+
+  ;; Accumulates hex digits p[i, j).
+  (def- hex-loop ((p str) (i i64) (j i64) (acc i64)) -> i64
+    (if (fx>= i j)
+      acc
+      (let ((b (byte p i)))
+        (cond
+          ((digit? b) (hex-loop p (fx+ i 1) j (fx+ (fx* acc 16) (fx- b 48))))
+          ((hex? b) (hex-loop p (fx+ i 1) j (fx+ (fx* acc 16) (fx+ (fx- (fxor b 32) 97) 10))))
+          (t -1)))))
+
+  ;; UTF-8 encoding of code point c as \xHH escapes.
+  (def- utf8-esc ((c i64)) -> str
+    (cond
+      ((fx< c 128) (hex-esc c))
+      ((fx< c 2048) (cat (hex-esc (fxor 192 (fxshr c 6))) (hex-esc (fxor 128 (fxand c 63)))))
+      ((fx< c 65536) (cat (hex-esc (fxor 224 (fxshr c 12))) (hex-esc (fxor 128 (fxand (fxshr c 6) 63))) (hex-esc (fxor 128 (fxand c 63)))))
+      (t (cat (hex-esc (fxor 240 (fxshr c 18))) (hex-esc (fxor 128 (fxand (fxshr c 12) 63)))
+              (hex-esc (fxor 128 (fxand (fxshr c 6) 63))) (hex-esc (fxor 128 (fxand c 63)))))))
+
+  ;; Decodes the UTF-8 sequence whose lead byte (at least 0x80) is p[i]: (end . code point), or Err.
+  (def- utf8-decode ((p str) (i i64) (n i64)) -> (res/Result (pair i64 i64) str)
+    (let* ((b (byte p i))
+           (k (cond ((and (fx>= b 194) (fx<= b 223)) 2) ((and (fx>= b 224) (fx<= b 239)) 3) ((and (fx>= b 240) (fx<= b 244)) 4) (t 0))))
+      (if (or (fx= k 0) (fx> (fx+ i k) n))
+        (res/Err "regex: invalid UTF-8 in the pattern")
+        (cont-bytes p (fx+ i 1) (fx+ i k) (fxand b (case k ((2) 31) ((3) 15) (else 7)))))))
+
+  ;; Adds the continuation bytes p[i, end) to the code point acc.
+  (def- cont-bytes ((p str) (i i64) (end i64) (acc i64)) -> (res/Result (pair i64 i64) str)
+    (cond
+      ((fx>= i end) (res/Ok (cons end acc)))
+      ((not (fx= (fxand (byte p i) 192) 128)) (res/Err "regex: invalid UTF-8 in the pattern"))
+      (t (cont-bytes p (fx+ i 1) end (fxor (fxshl acc 6) (fxand (byte p i) 63))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; Character classes as code point sets
+  ;; ---------------------------------------------------------------------------
+
+  ;; A code point set: inclusive (lo . hi) ranges; a normalized set is sorted, disjoint and non-adjacent.
+  (type Ranges (list (pair i64 i64)))
+
+  ;; A class member: one code point, or the set of a class escape.
+  (data CAtom
+    (APoint (c i64))
+    (ASet (rs Ranges)))
+
+  ;; ECMA-262 \d.
+  (def- digit-set () -> Ranges
+    (list (cons 48 57)))
+
+  ;; ECMA-262 \w.
+  (def- word-set () -> Ranges
+    (list (cons 48 57) (cons 65 90) (cons 95 95) (cons 97 122)))
+
+  ;; ECMA-262 \s: ASCII whitespace, NBSP, the Zs spaces, the line and paragraph separators and the BOM.
+  (def- space-set () -> Ranges
+    (list (cons 9 13) (cons 32 32) (cons 160 160) (cons 5760 5760) (cons 8192 8202) (cons 8232 8233) (cons 8239 8239)
+          (cons 8287 8287) (cons 12288 12288) (cons 65279 65279)))
+
+  ;; The line terminators "." does not match: LF, CR, U+2028 and U+2029.
+  (def- line-set () -> Ranges
+    (list (cons 10 10) (cons 13 13) (cons 8232 8233)))
+
+  ;; Every code point.
+  (def- all-set () -> Ranges
+    (list (cons 0 1114111)))
+
+  ;; Translates the class whose body starts at p[i] into alternatives matching one code point each: [] matches
+  ;; nothing, [^] any code point, and the members (characters, escapes, ranges, \d \D \w \W \s \S) form a set that a
+  ;; leading "^" complements over all code points.
+  (def- ecma-class ((p str) (i i64) (n i64) (out !strbuf)) -> (res/Result str str)
+    (let* ((neg (and (fx< i n) (fx= (byte p i) 94)))
+           (s0 (if neg (fx+ i 1) i)))
+      (if (and (fx< s0 n) (fx= (byte p s0) 93))
+        (let ((txt (emit (if neg (all-set) nil))))
+          (ecma-loop p (fx+ s0 1) n (strbuf-push-str! out txt)))
+        (match (class-ranges p s0 n nil)
+          ((res/Err e) (res/Err e))
+          ((res/Ok r)
+           (let* ((rs (norm (cdr r)))
+                  (txt (emit (if neg (negate rs 0 nil) rs))))
+             (ecma-loop p (car r) n (strbuf-push-str! out txt))))))))
+
+  ;; Parses class members from i to the closing "]": (end . ranges), unsorted.
+  (def- class-ranges ((p str) (i i64) (n i64) (acc Ranges)) -> (res/Result (pair i64 Ranges) str)
+    (cond
+      ((fx>= i n) (res/Err "regex: unterminated character class"))
+      ((fx= (byte p i) 93) (res/Ok (cons (fx+ i 1) acc)))
+      (t
+       (match (class-atom p i n)
+         ((res/Err e) (res/Err e))
+         ((res/Ok r) (class-range p (car r) n (cdr r) acc))))))
+
+  ;; After the member a ending at j: the range a-b when "-" and another member follow ("-" is literal when either end
+  ;; is a class escape, as ECMA-262 Annex B reads [\d-z]), else a alone.
+  (def- class-range ((p str) (j i64) (n i64) (a CAtom) (acc Ranges)) -> (res/Result (pair i64 Ranges) str)
+    (if (and (fx< (fx+ j 1) n) (fx= (byte p j) 45) (not (fx= (byte p (fx+ j 1)) 93)))
+      (match (class-atom p (fx+ j 1) n)
+        ((res/Err e) (res/Err e))
+        ((res/Ok r)
+         (match a
+           ((APoint lo)
+            (match (cdr r)
+              ((APoint hi)
+               (if (fx> lo hi)
+                 (res/Err "regex: character class range out of order")
+                 (class-ranges p (car r) n (cons (cons lo hi) acc))))
+              ((ASet rs) (class-ranges p (car r) n (append rs (cons (cons 45 45) (cons (cons lo lo) acc)))))))
+           ((ASet rs) (class-ranges p (car r) n (append (atom-ranges (cdr r)) (cons (cons 45 45) (append rs acc))))))))
+      (class-ranges p j n (append (atom-ranges a) acc))))
+
+  ;; The ranges of a member.
+  (def- atom-ranges ((a CAtom)) -> Ranges
+    (match a
+      ((APoint c) (list (cons c c)))
+      ((ASet rs) rs)))
+
+  ;; Parses one class member at p[i]: (end . member).
+  (def- class-atom ((p str) (i i64) (n i64)) -> (res/Result (pair i64 CAtom) str)
+    (let ((b (byte p i)))
+      (cond
+        ((fx= b 92)
+         (cond
+           ((fx>= (fx+ i 1) n) (res/Err "regex: trailing backslash"))
+           ((class-escape? (byte p (fx+ i 1))) (res/Ok (cons (fx+ i 2) (ASet (escape-set (byte p (fx+ i 1)))))))
+           (t (match (point-escape p (fx+ i 1) n t)
+                ((res/Err e) (res/Err e))
+                ((res/Ok r) (res/Ok (cons (car r) (APoint (cdr r)))))))))
+        ((fx< b 128) (res/Ok (cons (fx+ i 1) (APoint b))))
+        (t (match (utf8-decode p i n)
+             ((res/Err e) (res/Err e))
+             ((res/Ok r) (res/Ok (cons (car r) (APoint (cdr r))))))))))
+
+  ;; Sorts and merges ranges into a normalized set.
+  (def- norm ((rs Ranges)) -> Ranges
+    (merge-adj (msort rs) nil))
+
+  ;; Merge sort of ranges by start (recursion depth is log2 of the count).
+  (def- msort ((rs Ranges)) -> Ranges
+    (if (or (null rs) (null (cdr rs)))
+      rs
+      (bind ((a Ranges) (b Ranges)) (halve rs nil nil)
+        (merge2 (msort a) (msort b) nil))))
+
+  ;; Deals rs alternately into two lists.
+  (def- halve ((rs Ranges) (a Ranges) (b Ranges)) -> (values Ranges Ranges)
+    (if (null rs) (values a b) (halve (cdr rs) (cons (car rs) b) a)))
+
+  ;; Merges the start-sorted lists a and b.
+  (def- merge2 ((a Ranges) (b Ranges) (acc Ranges)) -> Ranges
+    (cond
+      ((null a) (rev-onto acc b))
+      ((null b) (rev-onto acc a))
+      ((fx<= (car (car a)) (car (car b))) (merge2 (cdr a) b (cons (car a) acc)))
+      (t (merge2 a (cdr b) (cons (car b) acc)))))
+
+  ;; acc reversed in front of tail.
+  (def- rev-onto ((acc Ranges) (tail Ranges)) -> Ranges
+    (if (null acc) tail (rev-onto (cdr acc) (cons (car acc) tail))))
+
+  ;; Joins the overlapping or adjacent ranges of the start-sorted rs.
+  (def- merge-adj ((rs Ranges) (acc Ranges)) -> Ranges
+    (cond
+      ((null rs) (reverse acc))
+      ((and (not (null acc)) (fx<= (car (car rs)) (fx+ (cdr (car acc)) 1)))
+       (let ((hi (if (fx> (cdr (car rs)) (cdr (car acc))) (cdr (car rs)) (cdr (car acc)))))
+         (merge-adj (cdr rs) (cons (cons (car (car acc)) hi) (cdr acc)))))
+      (t (merge-adj (cdr rs) (cons (car rs) acc)))))
+
+  ;; Complement of the normalized rs among all code points, the gap scan starting at next.
+  (def- negate ((rs Ranges) (next i64) (acc Ranges)) -> Ranges
+    (if (null rs)
+      (reverse (if (fx<= next 1114111) (cons (cons next 1114111) acc) acc))
+      (let ((lo (car (car rs))))
+        (negate (cdr rs) (fx+ (cdr (car rs)) 1) (if (fx< next lo) (cons (cons next (fx- lo 1)) acc) acc)))))
+
+  ;; Complement of a set given in any order.
+  (def- complement ((rs Ranges)) -> Ranges
+    (negate (norm rs) 0 nil))
+
+  ;; regex text matching exactly one code point of the normalized set rs: an ASCII byte class and UTF-8
+  ;; byte-range sequences (a class that matches nothing when rs is empty).
+  (def- emit ((rs Ranges)) -> str
+    (let ((asc (ascii-part rs (strbuf-new 16)))
+          (seqs (reverse (wide-part rs nil))))
+      (cond
+        ((and (fx= (len asc) 0) (null seqs)) "[^\\x00-\\xff]")
+        ((null seqs) (cat "[" asc "]"))
+        ((fx= (len asc) 0) (cat "(?:" (string-join seqs "|") ")"))
+        (t (cat "(?:[" asc "]|" (string-join seqs "|") ")")))))
+
+  ;; The byte class body of the ASCII part of rs.
+  (def- ascii-part ((rs Ranges) (out !strbuf)) -> str
+    (if (or (null rs) (fx> (car (car rs)) 127))
+      (strbuf-to-str out)
+      (let* ((lo (car (car rs)))
+             (hi (if (fx> (cdr (car rs)) 127) 127 (cdr (car rs))))
+             (txt (if (fx= lo hi) (hex-esc lo) (cat (hex-esc lo) "-" (hex-esc hi)))))
+        (ascii-part (cdr rs) (strbuf-push-str! out txt)))))
+
+  ;; UTF-8 sequences (newest first) matching the code points of rs above 0x7f.
+  (def- wide-part ((rs Ranges) (acc (list str))) -> (list str)
+    (cond
+      ((null rs) acc)
+      ((fx< (cdr (car rs)) 128) (wide-part (cdr rs) acc))
+      (t (wide-part (cdr rs) (utf8-split (if (fx< (car (car rs)) 128) 128 (car (car rs))) (cdr (car rs)) acc)))))
+
+  ;; Adds the UTF-8 byte-range sequences matching code points lo..hi (at least 0x80) to acc: split at the encoded
+  ;; length boundaries, then wherever a continuation position would not span a whole byte range.
+  (def- utf8-split ((lo i64) (hi i64) (acc (list str))) -> (list str)
+    (cond
+      ((fx> lo hi) acc)
+      ((and (fx< lo 2048) (fx>= hi 2048)) (utf8-split 2048 hi (utf8-split lo 2047 acc)))
+      ((and (fx< lo 65536) (fx>= hi 65536)) (utf8-split 65536 hi (utf8-split lo 65535 acc)))
+      (t (utf8-cont lo hi (utf8-len lo) 1 acc))))
+
+  ;; Checks the continuation positions i.. of the n-byte range lo..hi, splitting it where needed, then emits it.
+  (def- utf8-cont ((lo i64) (hi i64) (n i64) (i i64) (acc (list str))) -> (list str)
+    (if (fx>= i n)
+      (cons (utf8-seq lo hi n 0 (strbuf-new 24)) acc)
+      (let* ((m (fx- (fxshl 1 (fx* 6 i)) 1))
+             (nm (fxxor m -1)))
+        (cond
+          ((fx= (fxand lo nm) (fxand hi nm)) (utf8-cont lo hi n (fx+ i 1) acc))
+          ((not (fx= (fxand lo m) 0)) (utf8-split (fx+ (fxor lo m) 1) hi (utf8-split lo (fxor lo m) acc)))
+          ((not (fx= (fxand hi m) m)) (utf8-split (fxand hi nm) hi (utf8-split lo (fx- (fxand hi nm) 1) acc)))
+          (t (utf8-cont lo hi n (fx+ i 1) acc))))))
+
+  ;; The byte-range sequence of the split range lo..hi (n bytes), from byte k.
+  (def- utf8-seq ((lo i64) (hi i64) (n i64) (k i64) (out !strbuf)) -> str
+    (if (fx>= k n)
+      (strbuf-to-str out)
+      (let* ((a (utf8-byte lo n k))
+             (b (utf8-byte hi n k))
+             (txt (if (fx= a b) (hex-esc a) (cat "[" (hex-esc a) "-" (hex-esc b) "]"))))
+        (utf8-seq lo hi n (fx+ k 1) (strbuf-push-str! out txt)))))
+
+  ;; Byte k (from 0) of the n-byte UTF-8 encoding of c.
+  (def- utf8-byte ((c i64) (n i64) (k i64)) -> i64
+    (if (fx= k 0)
+      (fxor (case n ((2) 192) ((3) 224) (else 240)) (fxshr c (fx* 6 (fx- n 1))))
+      (fxor 128 (fxand (fxshr c (fx* 6 (fx- (fx- n 1) k))) 63))))
+
+  ;; Encoded length of code point c (at least 0x80).
+  (def- utf8-len ((c i64)) -> i64
+    (cond
+      ((fx< c 2048) 2)
+      ((fx< c 65536) 3)
+      (t 4))))

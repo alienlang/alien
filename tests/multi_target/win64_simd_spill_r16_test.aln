@@ -10,8 +10,8 @@
 ;;; Env: ALIEN_REPO (checkout, default the working directory), TMPDIR (parent of the private scratch directory),
 ;;; LLVM_READOBJ (llvm-readobj override; else PATH, then /opt/llvm/bin).
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Source reaching the scanners (through parse-lisp and directly), the stack-argument broadcast of f64-vec-mul-add1,
 ;; the 8-lane mask refinement of f64-vec-mask-filter and the four-row f32 gather-dot, plus the other vector kernels.

@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; bench/dsp/run.aln -- Head-to-head 6-language DSP benchmark: Alien exp.dsp (-O2) against C (-O3 -march=native),
+;;; bench/dsp/run.aln -- Head-to-head 6-language DSP benchmark: Alien dsp (-O2) against C (-O3 -march=native),
 ;;; Rust (rustc -O), Go, Node (V8) and Python (NumPy/SciPy) on 1,048,576 samples (~21.8 s at 48 kHz).
 ;;; Usage: ./bench/dsp/run.aln [--rounds 5] [--reps 3] [--cpu 2] [--cpu8 8] [--out-json PATH]
 ;;; Workloads: iir (8th-order Butterworth SOS, 4 biquads), fir (129 taps), fftconv (16,384-tap IR, overlap-add),
@@ -12,8 +12,8 @@
 ;;; gcc, clang), $ALIEN_RUSTC_BIN (else rustc), go, node (/usr/bin/node preferred) and $ALIEN_PYTHON_BIN (else
 ;;; python3) with numpy + scipy; a missing tool prints [SKIP] for its arm.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Command-line options.
 (struct Opts (rounds i64) (reps i64) (cpu i64) (cpu8 i64) (out str))
@@ -33,15 +33,15 @@
 (def- pos-int ((x str) (dflt i64)) -> i64
   (let ((v (s/parse-pos-int x))) (if (and (fixnump v) (fx> v 0)) v dflt)))
 
-;; The repository root: the directory holding lib/exp/dsp.aln above the script (falls back to ".").
+;; The repository root: the directory holding lib/dsp.aln above the script (falls back to ".").
 (def- repo-root () -> str (!fs-ro !exec)
   (let ((sp (sh/getenv "ALIEN_SCRIPT_PATH")))
     (find-up (if (stringp sp) (sh/dirname (sh/abs-path sp)) (sh/cwd)))))
 
-;; Walks up to the directory containing lib/exp/dsp.aln.
+;; Walks up to the directory containing lib/dsp.aln.
 (def- find-up ((d (? str))) -> str !fs-ro
   (cond ((or (null d) (equal d "")) ".")
-        ((sh/file-p (sh/path-join d "lib/exp/dsp.aln")) d)
+        ((sh/file-p (sh/path-join d "lib/dsp.aln")) d)
         ((equal (sh/dirname d) d) ".")
         (t (find-up (sh/dirname d)))))
 

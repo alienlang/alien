@@ -1,6 +1,6 @@
 /*
  * bench/touch/compile/pulse_feed_bench.c -- Matched Plain C11 `pulse_feed`
- * implementation used for docs/EXP-TOUCH.md §7.2 compile & iteration suite.
+ * implementation used for docs/TOUCH.md §7.2 compile & iteration suite.
  *
  * Same functional surface as the matched Alien, C++, ObjC, Java, and Go
  * implementations: 10,000 virtualized rows, header title with running like

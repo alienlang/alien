@@ -1,4 +1,4 @@
-;;; tests/ml/m11_flux_serve_test.aln -- Wave 5: FLUX.1 MMDiT + AutoencoderKL decoder (rt_cuda_flux.h, exp.ml.flux_serve)
+;;; tests/ml/m11_flux_serve_test.aln -- Wave 5: FLUX.1 MMDiT + AutoencoderKL decoder (rt_cuda_flux.h, ml.flux_serve)
 ;;;
 ;;; Run on a CUDA host (PYTHON3 = a Python with PyTorch enables the parity sections):
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_flux_serve_test.aln --run main -- [--require-gpu]
@@ -14,12 +14,12 @@
 ;;;   6. Zero leaked handles, graphs and safetensors mappings
 ;;; Prints M11_FLUX_SERVE_PASSED on success.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.safetensors :as st)
-(import exp.ml.llama3_serve :as l3)
-(import exp.ml.flux_serve :as fx)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.safetensors :as st)
+(import ml.llama3_serve :as l3)
+(import ml.flux_serve :as fx)
 
 ;; Unwraps an (ok . v) pair or raises with a clear label.
 (def must (name res)

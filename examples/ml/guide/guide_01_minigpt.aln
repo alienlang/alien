@@ -1,14 +1,14 @@
 ;;; examples/ml/guide/guide_01_minigpt.aln -- Train a 2-layer MiniGPT with AdamW + safetensors
 
-(import exp.sh :as sh)
-(import exp.ml.philox :as philox)
-(import exp.ml.tensor :as ten)
-(import exp.ml.nn :as nn)
-(import exp.ml.optim :as optim)
-(import exp.ml.autograd :as ag)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
+(import sh :as sh)
+(import ml.philox :as philox)
+(import ml.tensor :as ten)
+(import ml.nn :as nn)
+(import ml.optim :as optim)
+(import ml.autograd :as ag)
+(import ml.ckpt :as ckpt)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
 
 ;; Unwraps an (ok . val) pair or fails with a contextual error.
 (def unwrap (label res)

@@ -6,9 +6,9 @@
 ;;; Matched head-to-head against DuckDB 1.4.5 (memory_limit='128MB') & DataFusion 50.1.0 (bench_w7b_spill_rivals.py).
 
 (import result :as res)
-(import exp.dw.schema :as s)
-(import exp.dw.format :as fmt)
-(import exp.dw.exec_spill :as sp)
+(import dw.schema :as s)
+(import dw.format :as fmt)
+(import dw.exec_spill :as sp)
 
 (def- fill-kv-chunk ((base i64) (nr i64) (i i64) (mul i64) (modk i64) (val f64)
                      (ks !i64-vec) (vs !f64-vec)) -> (pair i64-vec f64-vec)

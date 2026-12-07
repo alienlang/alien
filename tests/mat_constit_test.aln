@@ -1,0 +1,536 @@
+;;; Exact continuum mechanics and constitutive model oracles for mat_{hyper,plastic,visco}.
+(import result :as r)
+(import ml.math_pure :as m)
+(import mat_hyper :as hy)
+(import mat_plastic :as pl)
+(import mat_visco :as vi)
+
+;; Unwrap a checked Result, aborting with its diagnostic on any unexpected failure.
+(def- (ok a) ((x (r/Result a str))) -> a
+  (match x ((r/Ok y) y) ((r/Err why) (error why))))
+
+;; Pack a short list of f64 literals into a binary64 vector.
+(defmacro fvec (&rest xs) `(f64-vec-from-list (list ,@xs)))
+
+;; Absolute difference for scalar oracle checks.
+(def- absf ((x f64)) -> f64 (if (f64< x 0.0) (f64- 0.0 x) x))
+
+;; Maximum of two finite f64 values.
+(def- maxf ((a f64) (b f64)) -> f64 (if (f64> a b) a b))
+
+;; Assert |a - b| < eps and return the observed error.
+(def- near ((a f64) (b f64) (eps f64) (tag str)) -> f64
+  (let ((d (absf (f64- a b))))
+    (if (and (hy/mat-finite? d) (f64< d eps)) d
+      (error (cat tag ": " (str a) " vs " (str b) " (err=" (str d) ")")))))
+
+;; Assert relative/absolute vector proximity and return the worst entry error.
+(def- vnear ((a f64-vec) (b f64-vec) (eps f64) (rel bool) (i i64) (best f64) (tag str)) -> f64
+  (cond
+    ((not (fx= (len a) (len b))) (error (cat tag ": length mismatch")))
+    ((fx= i (len a)) best)
+    (t
+     (let* ((x (f64-vec-ref a i)) (y (f64-vec-ref b i))
+            (sc (if rel (maxf 1.0 (maxf (absf x) (absf y))) 1.0))
+            (d (f64/ (absf (f64- x y)) sc)))
+       (if (and (hy/mat-finite? d) (f64< d eps))
+         (vnear a b eps rel (fx+ i 1) (maxf best d) tag)
+         (error (cat tag "[" (str i) "]: " (str x) " vs " (str y) " (err=" (str d) ")")))))))
+
+;; Construct an exact SO(3) rotation matrix via Rodrigues formula for axis (ux, uy, uz) and angle th.
+(def- rodrigues ((ux f64) (uy f64) (uz f64) (th f64)) -> f64-vec
+  (let* ((n (f64sqrt (f64+ (f64* ux ux) (f64+ (f64* uy uy) (f64* uz uz)))))
+         (x (f64/ ux n)) (y (f64/ uy n)) (z (f64/ uz n))
+         (c (m/cos th)) (s (m/sin th)) (t0 (f64- 1.0 c)))
+    (fvec (f64+ c (f64* t0 (f64* x x))) (f64- (f64* t0 (f64* x y)) (f64* s z)) (f64+ (f64* t0 (f64* x z)) (f64* s y))
+          (f64+ (f64* t0 (f64* y x)) (f64* s z)) (f64+ c (f64* t0 (f64* y y))) (f64- (f64* t0 (f64* y z)) (f64* s x))
+          (f64- (f64* t0 (f64* z x)) (f64* s y)) (f64+ (f64* t0 (f64* z y)) (f64* s x)) (f64+ c (f64* t0 (f64* z z))))))
+
+;; Compute entry (r, c) of 3x3 row-major matrix product A * B.
+(def- mm3-ij ((a f64-vec) (b f64-vec) (r i64) (c i64)) -> f64
+  (f64+ (f64* (f64-vec-ref a (fx* 3 r)) (f64-vec-ref b c))
+    (f64+ (f64* (f64-vec-ref a (fx+ (fx* 3 r) 1)) (f64-vec-ref b (fx+ 3 c)))
+          (f64* (f64-vec-ref a (fx+ (fx* 3 r) 2)) (f64-vec-ref b (fx+ 6 c))))))
+
+;; Multiply two row-major 3x3 matrices A * B.
+(def- mm3 ((a f64-vec) (b f64-vec)) -> f64-vec
+  (fvec (mm3-ij a b 0 0) (mm3-ij a b 0 1) (mm3-ij a b 0 2)
+        (mm3-ij a b 1 0) (mm3-ij a b 1 1) (mm3-ij a b 1 2)
+        (mm3-ij a b 2 0) (mm3-ij a b 2 1) (mm3-ij a b 2 2)))
+
+;; Rotate a symmetric Voigt tensor s by Q: Q * S * Q^T in Voigt order.
+(def- rot-sym ((q f64-vec) (s f64-vec)) -> f64-vec
+  (let* ((s00 (f64-vec-ref s 0)) (s11 (f64-vec-ref s 1)) (s22 (f64-vec-ref s 2))
+         (s01 (f64-vec-ref s 3)) (s12 (f64-vec-ref s 4)) (s02 (f64-vec-ref s 5))
+         (sm (fvec s00 s01 s02 s01 s11 s12 s02 s12 s22))
+         (qt (fvec (f64-vec-ref q 0) (f64-vec-ref q 3) (f64-vec-ref q 6)
+                   (f64-vec-ref q 1) (f64-vec-ref q 4) (f64-vec-ref q 7)
+                   (f64-vec-ref q 2) (f64-vec-ref q 5) (f64-vec-ref q 8)))
+         (r0 (mm3 (mm3 q sm) qt)))
+    (fvec (f64-vec-ref r0 0) (f64-vec-ref r0 4) (f64-vec-ref r0 8)
+          (f64-vec-ref r0 1) (f64-vec-ref r0 5) (f64-vec-ref r0 2))))
+
+;; Upper-triangular Cholesky factor F = L^T such that F^T F = C for SPD Voigt tensor C.
+(def- chol-f ((c f64-vec)) -> f64-vec
+  (let* ((c00 (f64-vec-ref c 0)) (c11 (f64-vec-ref c 1)) (c22 (f64-vec-ref c 2))
+         (c01 (f64-vec-ref c 3)) (c12 (f64-vec-ref c 4)) (c02 (f64-vec-ref c 5))
+         (l00 (f64sqrt c00)) (l10 (f64/ c01 l00)) (l20 (f64/ c02 l00))
+         (l11 (f64sqrt (f64- c11 (f64* l10 l10))))
+         (l21 (f64/ (f64- c12 (f64* l20 l10)) l11))
+         (l22 (f64sqrt (f64- c22 (f64+ (f64* l20 l20) (f64* l21 l21))))))
+    (fvec l00 l10 l20 0.0 l11 l21 0.0 0.0 l22)))
+
+;; Check 6x6 matrix symmetry max |M_ij - M_ji| < eps.
+(def- sym6-err ((m0 f64-vec) (i i64) (j i64) (best f64)) -> f64
+  (cond
+    ((fx= i 6) best)
+    ((fx= j 6) (sym6-err m0 (fx+ i 1) 0 best))
+    (t
+     (let ((d (absf (f64- (f64-vec-ref m0 (fx+ (fx* i 6) j)) (f64-vec-ref m0 (fx+ (fx* j 6) i))))))
+       (sym6-err m0 i (fx+ j 1) (maxf best d))))))
+
+;; 4th-order central finite-difference 6x6 hyperelastic tangent C = 2 dS/dC column by column via Cholesky F(C +- k h M_J).
+(def- hyper-fd-col ((col i64) (h f64) (i i64) (out !f64-vec)
+                    (sp1 f64-vec) (sm1 f64-vec) (sp2 f64-vec) (sm2 f64-vec)) -> !f64-vec
+  (if (fx= i 6) out
+    (let* ((den (if (fx< col 3) (f64* 6.0 h) (f64* 12.0 h)))
+           (num (f64+ (f64* 8.0 (f64- (f64-vec-ref sp1 i) (f64-vec-ref sm1 i)))
+                      (f64- (f64-vec-ref sm2 i) (f64-vec-ref sp2 i))))
+           (d (f64/ num den)))
+      (hyper-fd-col col h (fx+ i 1) (f64-vec-set out (fx+ (fx* i 6) col) d) sp1 sm1 sp2 sm2))))
+
+;; Compute full 6x6 4th-order central finite-difference tangent for model at symmetric C.
+(def- hyper-fd-loop ((mod hy/HyperModel) (c f64-vec) (col i64) (h f64) (out !f64-vec)) -> f64-vec
+  (if (fx= col 6) out
+    (let* ((v (f64-vec-ref c col)) (h2 (f64* 2.0 h))
+           (sp1 (hy/hyperresult-pk2 (ok (hy/mat-hyper-eval mod (chol-f (f64-vec-set (f64-vec-scale c 1.0) col (f64+ v h)))))))
+           (sm1 (hy/hyperresult-pk2 (ok (hy/mat-hyper-eval mod (chol-f (f64-vec-set (f64-vec-scale c 1.0) col (f64- v h)))))))
+           (sp2 (hy/hyperresult-pk2 (ok (hy/mat-hyper-eval mod (chol-f (f64-vec-set (f64-vec-scale c 1.0) col (f64+ v h2)))))))
+           (sm2 (hy/hyperresult-pk2 (ok (hy/mat-hyper-eval mod (chol-f (f64-vec-set (f64-vec-scale c 1.0) col (f64- v h2))))))))
+      (hyper-fd-loop mod c (fx+ col 1) h (hyper-fd-col col h 0 out sp1 sm1 sp2 sm2)))))
+
+;; Verify reference zero, initial Lame tangent, SO(3) objectivity, symmetry and FD tangent for one hyperelastic model.
+(def- check-hyper-model ((name str) (mod hy/HyperModel) (mu0 f64) (kap f64) (f f64-vec) (q f64-vec)) -> (vec f64)
+  (let* ((id (fvec 1.0 0.0 0.0 0.0 1.0 0.0 0.0 0.0 1.0))
+         (z6 (f64-vec-make 6 0.0)) (z9 (f64-vec-make 9 0.0))
+         (r0 (ok (hy/mat-hyper-eval mod id)))
+         (e-ref (maxf (near (hy/hyperresult-psi r0) 0.0 1e-15 (cat name " psi(I)"))
+                  (maxf (near (hy/hyperresult-j r0) 1.0 1e-15 (cat name " J(I)"))
+                    (maxf (vnear (hy/hyperresult-pk2 r0) z6 1e-15 nil 0 0.0 (cat name " S(I)"))
+                      (maxf (vnear (hy/hyperresult-pk1 r0) z9 1e-15 nil 0 0.0 (cat name " P(I)"))
+                            (vnear (hy/hyperresult-cauchy r0) z6 1e-15 nil 0 0.0 (cat name " sig(I)")))))))
+         (lam (f64- kap (f64* 0.6666666666666666 mu0)))
+         (lame (fvec (f64+ lam (f64* 2.0 mu0)) lam lam 0.0 0.0 0.0
+                     lam (f64+ lam (f64* 2.0 mu0)) lam 0.0 0.0 0.0
+                     lam lam (f64+ lam (f64* 2.0 mu0)) 0.0 0.0 0.0
+                     0.0 0.0 0.0 mu0 0.0 0.0
+                     0.0 0.0 0.0 0.0 mu0 0.0
+                     0.0 0.0 0.0 0.0 0.0 mu0))
+         (e-lame (vnear (hy/hyperresult-tangent r0) lame 1e-13 t 0 0.0 (cat name " C(I)")))
+         (r1 (ok (hy/mat-hyper-eval mod f)))
+         (rq (ok (hy/mat-hyper-eval mod (mm3 q f))))
+         (e-obj (maxf (near (hy/hyperresult-psi rq) (hy/hyperresult-psi r1) 1e-14 (cat name " obj psi"))
+                  (maxf (vnear (hy/hyperresult-pk2 rq) (hy/hyperresult-pk2 r1) 1e-14 t 0 0.0 (cat name " obj S"))
+                    (maxf (vnear (hy/hyperresult-cauchy rq) (rot-sym q (hy/hyperresult-cauchy r1)) 1e-14 t 0 0.0 (cat name " obj sig"))
+                          (vnear (hy/hyperresult-tangent rq) (hy/hyperresult-tangent r1) 1e-13 t 0 0.0 (cat name " obj C"))))))
+         (e-sym (sym6-err (hy/hyperresult-tangent r1) 0 0 0.0))
+         (fd (hyper-fd-loop mod (hy/hyperresult-c r1) 0 1e-4 (f64-vec-make 36 0.0)))
+         (e-fd (vnear (hy/hyperresult-tangent r1) fd 1e-9 t 0 0.0 (cat name " FD tangent"))))
+    (if (f64< e-sym 1e-14) (vec e-ref e-lame e-obj e-sym e-fd) (error (cat name " tangent asymmetry")))))
+
+;; Concatenate two length-9 deformation gradient vectors into a length-18 batch vector.
+(def- concat9 ((a f64-vec) (b f64-vec) (i i64) (out !f64-vec)) -> f64-vec
+  (if (fx= i 9) out
+    (concat9 a b (fx+ i 1) (f64-vec-set (f64-vec-set out i (f64-vec-ref a i)) (fx+ 9 i) (f64-vec-ref b i)))))
+
+;; Run all hyperelasticity oracles including degenerate Ogden equal-stretch L'Hopital limits and Rivlin uniaxial curves.
+(def- test-hyper () -> str
+  (let* ((lim (hy/mat-default-limits))
+         (nh (ok (hy/mat-neo-hookean 1.5 8.0)))
+         (mr (ok (hy/mat-mooney-rivlin 0.8 0.3 10.0)))
+         (yh (ok (hy/mat-yeoh 0.7 -0.12 0.04 9.0)))
+         (og (ok (hy/mat-ogden (fvec 0.63 0.012 -0.01) (fvec 1.3 5.0 -2.0) 12.0 lim)))
+         (mu-og (f64* 0.5 (f64+ (f64* 0.63 1.3) (f64+ (f64* 0.012 5.0) (f64* -0.01 -2.0)))))
+         (fgen (fvec 1.25 0.18 -0.09 -0.11 0.92 0.14 0.07 -0.13 1.15))
+         (qrot (rodrigues 1.0 2.0 -1.0 1.13))
+         (enh (check-hyper-model "Neo-Hookean" nh 1.5 8.0 fgen qrot))
+         (emr (check-hyper-model "Mooney-Rivlin" mr 2.2 10.0 fgen qrot))
+         (eyh (check-hyper-model "Yeoh" yh 1.4 9.0 fgen qrot))
+         (eog (check-hyper-model "Ogden" og mu-og 12.0 fgen qrot))
+         ;; Degenerate equal-stretch Ogden states rotated into dense non-diagonal C.
+         (q2 (rodrigues -2.0 1.0 3.0 0.87))
+         (f-trip (mm3 q2 (fvec 1.35 0.0 0.0 0.0 1.35 0.0 0.0 0.0 1.35)))
+         (f-dbl (mm3 q2 (fvec 1.4 0.0 0.0 0.0 1.4 0.0 0.0 0.0 0.75)))
+         (f-near (mm3 q2 (fvec 1.4 0.0 0.0 0.0 1.4000001 0.0 0.0 0.0 0.75)))
+         (f-bnd (mm3 q2 (fvec 1.4 0.0 0.0 0.0 1.405 0.0 0.0 0.0 0.75)))
+         (r-trip (ok (hy/mat-hyper-eval og f-trip)))
+         (r-dbl (ok (hy/mat-hyper-eval og f-dbl)))
+         (r-near (ok (hy/mat-hyper-eval og f-near)))
+         (r-bnd (ok (hy/mat-hyper-eval og f-bnd)))
+         (fd-trip (vnear (hy/hyperresult-tangent r-trip)
+                    (hyper-fd-loop og (hy/hyperresult-c r-trip) 0 1e-4 (f64-vec-make 36 0.0)) 1e-9 t 0 0.0 "Ogden triple FD"))
+         (fd-dbl (vnear (hy/hyperresult-tangent r-dbl)
+                   (hyper-fd-loop og (hy/hyperresult-c r-dbl) 0 1e-4 (f64-vec-make 36 0.0)) 1e-9 t 0 0.0 "Ogden double FD"))
+         (fd-near (vnear (hy/hyperresult-tangent r-near)
+                    (hyper-fd-loop og (hy/hyperresult-c r-near) 0 1e-4 (f64-vec-make 36 0.0)) 1e-9 t 0 0.0 "Ogden near-deg FD"))
+         (fd-bnd (vnear (hy/hyperresult-tangent r-bnd)
+                   (hyper-fd-loop og (hy/hyperresult-c r-bnd) 0 1e-4 (f64-vec-make 36 0.0)) 1e-9 t 0 0.0 "Ogden boundary FD"))
+         ;; Closed-form Rivlin incompressible uniaxial solutions at stretch lam = 1.75.
+         (lam 1.75) (l2 (f64* lam lam)) (il (f64/ 1.0 lam)) (fac (f64- l2 il))
+         (i1u (f64+ l2 (f64* 2.0 il))) (du (f64- i1u 3.0))
+         (u-nh (ok (hy/mat-hyper-uniaxial nh lam 'incompressible)))
+         (u-mr (ok (hy/mat-hyper-uniaxial mr lam 'incompressible)))
+         (u-yh (ok (hy/mat-hyper-uniaxial yh lam 'incompressible)))
+         (u-og (ok (hy/mat-hyper-uniaxial og lam 'incompressible)))
+         (eu-nh (near (hy/uniaxialresult-cauchy u-nh) (f64* 1.5 fac) 1e-13 "Rivlin NH"))
+         (eu-mr (near (hy/uniaxialresult-cauchy u-mr) (f64* 2.0 (f64* (f64+ 0.8 (f64* 0.3 il)) fac)) 1e-13 "Rivlin MR"))
+         (eu-yh (near (hy/uniaxialresult-cauchy u-yh)
+                  (f64* 2.0 (f64* (f64+ 0.7 (f64+ (f64* -0.24 du) (f64* 0.12 (f64* du du)))) fac)) 1e-13 "Rivlin Yeoh"))
+         (riv-og (f64+ (f64* 0.63 (f64- (m/pow lam 1.3) (m/pow lam -0.65)))
+                   (f64+ (f64* 0.012 (f64- (m/pow lam 5.0) (m/pow lam -2.5)))
+                         (f64* -0.01 (f64- (m/pow lam -2.0) (m/pow lam 1.0))))))
+         (eu-og (near (hy/uniaxialresult-cauchy u-og) riv-og 1e-13 "Rivlin Ogden"))
+         ;; Compressible uniaxial lateral traction-free verification.
+         (uc (ok (hy/mat-hyper-uniaxial og 1.6 'compressible)))
+         (lat (hy/uniaxialresult-lateral uc))
+         (rc (ok (hy/mat-hyper-eval og (fvec 1.6 0.0 0.0 0.0 lat 0.0 0.0 0.0 lat))))
+         (e-lat (near (f64-vec-ref (hy/hyperresult-cauchy rc) 1) 0.0 1e-12 "Compressible s22=0"))
+         ;; Batch parity against single-point eval.
+         (fs (concat9 fgen f-dbl 0 (f64-vec-make 18 0.0)))
+         (bat (ok (hy/mat-hyper-eval-batch og fs lim)))
+         (r-gen (ok (hy/mat-hyper-eval og fgen)))
+         (e-bat (maxf (near (f64-vec-ref (hy/hyperbatch-psi bat) 0) (hy/hyperresult-psi r-gen) 1e-15 "batch psi0")
+                      (near (f64-vec-ref (hy/hyperbatch-psi bat) 1) (hy/hyperresult-psi r-dbl) 1e-15 "batch psi1")))
+         (max-fd (maxf (at enh 4) (maxf (at emr 4) (maxf (at eyh 4) (maxf (at eog 4)
+                   (maxf fd-trip (maxf fd-dbl (maxf fd-near fd-bnd)))))))))
+    (cat "HYPER_OK ref=" (str (maxf (at enh 0) (maxf (at emr 0) (maxf (at eyh 0) (at eog 0)))))
+         " obj=" (str (maxf (at enh 2) (maxf (at emr 2) (maxf (at eyh 2) (at eog 2)))))
+         " fd=" (str max-fd) " rivlin=" (str (maxf eu-nh (maxf eu-mr (maxf eu-yh eu-og))))
+         " lat=" (str e-lat) " bat=" (str e-bat))))
+
+;; Central finite-difference 6x6 consistent tangent d(sigma_{n+1})/d(eps_{n+1}) for J2 radial return.
+(def- j2-fd-col ((mat pl/J2Material) (st pl/J2State) (eps f64-vec) (col i64) (h f64) (i i64)
+                 (out !f64-vec) (sp f64-vec) (sm f64-vec)) -> !f64-vec
+  (if (fx= i 6) out
+    (let ((d (f64/ (f64- (f64-vec-ref sp i) (f64-vec-ref sm i)) (f64* 2.0 h))))
+      (j2-fd-col mat st eps col h (fx+ i 1) (f64-vec-set out (fx+ (fx* i 6) col) d) sp sm))))
+
+;; Compute all 6 columns of the central finite-difference consistent elasto-plastic tangent.
+(def- j2-fd-loop ((mat pl/J2Material) (st pl/J2State) (eps f64-vec) (col i64) (h f64) (out !f64-vec)) -> f64-vec
+  (if (fx= col 6) out
+    (let* ((ep (f64-vec-set (f64-vec-scale eps 1.0) col (f64+ (f64-vec-ref eps col) h)))
+           (em (f64-vec-set (f64-vec-scale eps 1.0) col (f64- (f64-vec-ref eps col) h)))
+           (sp (pl/j2returnresult-stress (ok (pl/mat-j2-return mat st ep))))
+           (sm (pl/j2returnresult-stress (ok (pl/mat-j2-return mat st em)))))
+      (j2-fd-loop mat st eps (fx+ col 1) h (j2-fd-col mat st eps col h 0 out sp sm)))))
+
+;; Build a cyclic tension-compression uniaxial engineering strain history with 40 increments.
+(def- build-cyclic ((i i64) (n i64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let* ((phase (f64/ (f64 (fx+ i 1)) 10.0))
+           (exx (cond ((f64< phase 1.0) (f64* 0.008 phase))
+                      ((f64< phase 3.0) (f64- 0.008 (f64* 0.008 (f64- phase 1.0))))
+                      (t (f64+ -0.008 (f64* 0.016 (f64- phase 3.0))))))
+           (eyy (f64* -0.35 exx)) (o (fx* i 6)))
+      (build-cyclic (fx+ i 1) n
+        (f64-vec-set (f64-vec-set (f64-vec-set out o exx) (fx+ o 1) eyy) (fx+ o 2) eyy)))))
+
+;; Audit every increment of a J2History for non-negative dissipation and non-decreasing equivalent plastic strain.
+(def- audit-j2-hist ((h pl/J2History) (i i64) (n i64) (prev-eq f64)) -> bool
+  (if (fx>= i n) t
+    (let ((eq (f64-vec-ref (pl/j2history-eq-ps h) i))
+          (dg (f64-vec-ref (pl/j2history-dgammas h) i))
+          (ds (f64-vec-ref (pl/j2history-dissipations h) i)))
+      (if (and (not (f64< eq (f64- prev-eq 1e-15))) (not (f64< dg 0.0)) (not (f64< ds 0.0)))
+        (audit-j2-hist h (fx+ i 1) n eq)
+        (error (cat "J2 history invariant failed at step " (str i)))))))
+
+;; Run all 3D plasticity oracles: invariants, yield criteria, KKT, plastic incompressibility, FD tangent, and Bauschinger loop.
+(def- test-plastic () -> str
+  (let* ((lim (hy/mat-default-limits))
+         (pi6 0.5235987755982988)
+         ;; Stress invariants on uniaxial tension, compression, pure shear, and rotated triaxial state.
+         (it (ok (pl/mat-stress-invariants (fvec 120.0 0.0 0.0 0.0 0.0 0.0))))
+         (ic (ok (pl/mat-stress-invariants (fvec 0.0 0.0 -90.0 0.0 0.0 0.0))))
+         (is (ok (pl/mat-stress-invariants (fvec 0.0 0.0 0.0 50.0 0.0 0.0))))
+         (qrot (rodrigues 2.0 -1.0 3.0 0.91))
+         (ir (ok (pl/mat-stress-invariants (rot-sym qrot (fvec 300.0 120.0 -60.0 0.0 0.0 0.0)))))
+         (e-inv (maxf (near (pl/stressinvariants-q it) 120.0 1e-14 "uni-t q")
+                  (maxf (near (pl/stressinvariants-lode it) (f64- 0.0 pi6) 1e-14 "uni-t lode")
+                    (maxf (near (pl/stressinvariants-lode ic) pi6 1e-14 "uni-c lode")
+                      (maxf (near (pl/stressinvariants-lode is) 0.0 1e-14 "shear lode")
+                        (maxf (near (pl/stressinvariants-q is) (f64* 50.0 (f64sqrt 3.0)) 1e-13 "shear q")
+                              (vnear (pl/stressinvariants-principals ir) (fvec 300.0 120.0 -60.0) 1e-12 nil 0 0.0 "rot principals")))))))
+         ;; Yield criteria: Von Mises, Mohr-Coulomb, and Drucker-Prager outer/inner cone coincidence.
+         (phi 0.5235987755982988) (coh 25.0)
+         (yc-vm (ok (pl/mat-yield-von-mises 100.0)))
+         (yc-mc (ok (pl/mat-yield-mohr-coulomb coh phi)))
+         (yc-dpo (ok (pl/mat-drucker-prager-from-mc coh phi 'outer)))
+         (yc-dpi (ok (pl/mat-drucker-prager-from-mc coh phi 'inner)))
+         (st-t (fvec (f64* 2.0 (f64* coh (f64/ (m/cos phi) (f64+ 1.0 (m/sin phi))))) 0.0 0.0 0.0 0.0 0.0))
+         (st-c (fvec 0.0 0.0 (f64* -2.0 (f64* coh (f64/ (m/cos phi) (f64- 1.0 (m/sin phi))))) 0.0 0.0 0.0))
+         (e-yc (maxf (near (ok (pl/mat-yield-eval yc-vm (fvec 100.0 0.0 0.0 0.0 0.0 0.0))) 0.0 1e-13 "VM on yield")
+                 (maxf (near (ok (pl/mat-yield-eval yc-mc st-t)) 0.0 1e-13 "MC tension")
+                   (maxf (near (ok (pl/mat-yield-eval yc-mc st-c)) 0.0 1e-13 "MC compression")
+                     (maxf (near (ok (pl/mat-yield-eval yc-dpi st-t)) 0.0 1e-13 "DP inner tension")
+                           (near (ok (pl/mat-yield-eval yc-dpo st-c)) 0.0 1e-13 "DP outer compression"))))))
+         ;; J2 return mapping: elastic step, linear exact step, and 3D non-proportional Voce + AF step.
+         (m-lin (ok (pl/mat-j2-material 210000.0 0.3 250.0 3000.0 0.0 0.0 4000.0 0.0)))
+         (m-af (ok (pl/mat-j2-material 210000.0 0.3 250.0 1500.0 180.0 15.0 12000.0 60.0)))
+         (st0 (pl/mat-j2-state-zero))
+         (r-el (ok (pl/mat-j2-return m-af st0 (fvec 0.0004 -0.00012 -0.00012 0.0002 0.0 0.0))))
+         (r-lin (ok (pl/mat-j2-return m-lin st0 (fvec 0.005 -0.0015 -0.0015 0.003 0.0 0.0))))
+         ;; Two-step non-proportional 3D loading so alpha_n != 0 is NOT parallel to s_tr on step 2.
+         (r-af1 (ok (pl/mat-j2-return m-af st0 (fvec 0.006 -0.002 -0.001 0.004 -0.001 0.002))))
+         (eps2 (fvec 0.003 0.005 -0.004 -0.003 0.006 -0.002))
+         (r-af2 (ok (pl/mat-j2-return m-af (pl/j2returnresult-state r-af1) eps2)))
+         (st2 (pl/j2returnresult-state r-af2))
+         (ep2 (pl/j2state-eps-p st2)) (al2 (pl/j2state-alpha st2))
+         (tr-ep (absf (f64+ (f64-vec-ref ep2 0) (f64+ (f64-vec-ref ep2 1) (f64-vec-ref ep2 2)))))
+         (tr-al (absf (f64+ (f64-vec-ref al2 0) (f64+ (f64-vec-ref al2 1) (f64-vec-ref al2 2)))))
+         (e-kkt (maxf (near (pl/j2returnresult-yield-val r-lin) 0.0 1e-12 "lin KKT")
+                  (maxf (near (pl/j2returnresult-yield-val r-af1) 0.0 1e-12 "AF1 KKT")
+                    (maxf (near (pl/j2returnresult-yield-val r-af2) 0.0 1e-12 "AF2 KKT")
+                          (near (f64* (pl/j2returnresult-dgamma r-af2) (pl/j2returnresult-yield-val r-af2)) 0.0 1e-13 "dg*f")))))
+         (fd-lin (vnear (pl/j2returnresult-tangent r-lin)
+                   (j2-fd-loop m-lin st0 (fvec 0.005 -0.0015 -0.0015 0.003 0.0 0.0) 0 1e-7 (f64-vec-make 36 0.0))
+                   1e-9 t 0 0.0 "lin FD C_ep"))
+         (fd-af2 (vnear (pl/j2returnresult-tangent r-af2)
+                   (j2-fd-loop m-af (pl/j2returnresult-state r-af1) eps2 0 1e-7 (f64-vec-make 36 0.0))
+                   1e-9 t 0 0.0 "AF nonprop FD C_ep"))
+         ;; Cyclic tension-compression Bauschinger hysteresis loop (pure AF kinematic hardening).
+         (m-kin (ok (pl/mat-j2-material 200000.0 0.3 250.0 0.0 0.0 0.0 25000.0 80.0)))
+         (cyc (build-cyclic 0 40 (f64-vec-make 240 0.0)))
+         (hh (ok (pl/mat-j2-history m-kin st0 cyc lim)))
+         (sig-peak (f64-vec-ref (pl/j2history-stresses hh) (fx* 9 6)))
+         (rev-dg (f64-vec-ref (pl/j2history-dgammas hh) 16))
+         (rev-sig (absf (f64-vec-ref (pl/j2history-stresses hh) (fx* 16 6)))))
+    (if (not (and (not (pl/j2returnresult-plastic? r-el)) (f64= (pl/j2returnresult-dgamma r-el) 0.0)
+                  (pl/j2returnresult-plastic? r-af2) (f64> (pl/j2returnresult-dissipation r-af2) 0.0)
+                  (f64< tr-ep 1e-15) (f64< tr-al 1e-15) (audit-j2-hist hh 0 40 0.0)
+                  (f64> rev-dg 0.0) (f64< rev-sig sig-peak)))
+      (error "J2 physical or Bauschinger invariant failed")
+      (cat "PLASTIC_OK inv=" (str e-inv) " yc=" (str e-yc) " kkt=" (str e-kkt)
+           " incomp=" (str tr-ep) " fd=" (str (maxf fd-lin fd-af2))
+           " bausch=" (str (f64- sig-peak rev-sig))))))
+
+;; Central finite-difference 6x6 viscoelastic tangent d(sigma)/d(eps) at dt.
+(def- visco-fd-col ((pm vi/PronyModel) (st vi/ViscoState) (eps f64-vec) (dt f64) (col i64) (h f64)
+                    (i i64) (out !f64-vec) (sp f64-vec) (sm f64-vec)) -> !f64-vec
+  (if (fx= i 6) out
+    (let ((d (f64/ (f64- (f64-vec-ref sp i) (f64-vec-ref sm i)) (f64* 2.0 h))))
+      (visco-fd-col pm st eps dt col h (fx+ i 1) (f64-vec-set out (fx+ (fx* i 6) col) d) sp sm))))
+
+;; Compute all 6 columns of central FD viscoelastic tangent.
+(def- visco-fd-loop ((pm vi/PronyModel) (st vi/ViscoState) (eps f64-vec) (dt f64) (col i64) (h f64) (out !f64-vec)) -> f64-vec
+  (if (fx= col 6) out
+    (let* ((ep (f64-vec-set (f64-vec-scale eps 1.0) col (f64+ (f64-vec-ref eps col) h)))
+           (em (f64-vec-set (f64-vec-scale eps 1.0) col (f64- (f64-vec-ref eps col) h)))
+           (sp (vi/viscostepresult-stress (ok (vi/mat-visco-step pm st ep dt))))
+           (sm (vi/viscostepresult-stress (ok (vi/mat-visco-step pm st em dt)))))
+      (visco-fd-loop pm st eps dt (fx+ col 1) h (visco-fd-col pm st eps dt col h 0 out sp sm)))))
+
+;; Step harmonic shear gamma_xy(t) = sin(w*t) through N steps per period and extract steady-state Fourier G', G''.
+(def- harmonic-fourier ((pm vi/PronyModel) (st vi/ViscoState) (w f64) (dt f64)
+                        (i i64) (total i64) (rec-start i64) (nper i64) (sc f64) (ss f64)) -> (pair f64 f64)
+  (if (fx>= i total)
+    (let ((fac (f64/ 2.0 (f64 nper)))) (cons (f64* fac ss) (f64* fac sc)))
+    (let* ((t1 (f64* (f64 (fx+ i 1)) dt)) (ph (f64* w t1))
+           (sn (m/sin ph)) (cs (m/cos ph))
+           (res (ok (vi/mat-visco-step pm st (fvec 0.0 0.0 0.0 sn 0.0 0.0) dt)))
+           (tau (f64-vec-ref (vi/viscostepresult-stress res) 3))
+           (rec (fx>= i rec-start)))
+      (harmonic-fourier pm (vi/viscostepresult-state res) w dt (fx+ i 1) total rec-start nper
+        (if rec (f64+ sc (f64* tau cs)) sc)
+        (if rec (f64+ ss (f64* tau sn)) ss)))))
+
+;; Build a constant-strain-rate ramp history along engineering shear gamma_xy(t) = r * t.
+(def- ramp-strains ((dts f64-vec) (rate f64) (i i64) (n i64) (tcur f64) (out !f64-vec)) -> f64-vec
+  (if (fx>= i n) out
+    (let ((t1 (f64+ tcur (f64-vec-ref dts i))))
+      (ramp-strains dts rate (fx+ i 1) n t1 (f64-vec-set out (fx+ (fx* i 6) 3) (f64* rate t1))))))
+
+;; Verify exact Volterra convolution G(0)*J(t) + int_0^t G'(t-s)*J(s) ds = 1 via composite Simpson's rule.
+(def- volterra-simpson ((pm vi/PronyModel) (t0 f64) (i i64) (n i64) (acc f64)) -> f64
+  (if (fx> i n) (f64* (f64/ t0 (f64* 3.0 (f64 n))) acc)
+    (let* ((s (f64* t0 (f64/ (f64 i) (f64 n))))
+           (u (f64- t0 s))
+           (ws (vi/pronymodel-weights pm)) (ts (vi/pronymodel-taus pm))
+           (gp (f64* (f64- 0.0 (vi/pronymodel-g0 pm))
+                 (f64+ (f64* (f64/ (f64-vec-ref ws 0) (f64-vec-ref ts 0)) (m/exp (f64- 0.0 (f64/ u (f64-vec-ref ts 0)))))
+                   (f64+ (f64* (f64/ (f64-vec-ref ws 1) (f64-vec-ref ts 1)) (m/exp (f64- 0.0 (f64/ u (f64-vec-ref ts 1)))))
+                         (f64* (f64/ (f64-vec-ref ws 2) (f64-vec-ref ts 2)) (m/exp (f64- 0.0 (f64/ u (f64-vec-ref ts 2)))))))))
+           (js (vi/pronyeval-j (ok (vi/mat-prony-eval pm s))))
+           (wt (cond ((or (fx= i 0) (fx= i n)) 1.0) ((fx= (fxand i 1) 1) 4.0) (t 2.0))))
+      (volterra-simpson pm t0 (fx+ i 1) n (f64+ acc (f64* wt (f64* gp js)))))))
+
+;; Run all viscoelasticity oracles: Prony G(t)/J(t), step relaxation, ramp, harmonic steady-state, FD tangent, and WLF shift.
+(def- test-visco () -> str
+  (let* ((lim (hy/mat-default-limits))
+         (pm (ok (vi/mat-prony-model 1000.0 2500.0 (fvec 0.25 0.20 0.15) (fvec 0.05 0.25 1.2) lim)))
+         (pm-dup (ok (vi/mat-prony-model 1000.0 2500.0 (fvec 0.15 0.10 0.20 0.15) (fvec 0.05 0.05 0.25 1.2) lim)))
+         (zener (ok (vi/mat-prony-model 1000.0 2500.0 (fvec 0.4) (fvec 0.5) lim)))
+         ;; Exact G(t) and Zener closed-form J(t) plus duplicate-tau merge equivalence.
+         (pe0 (ok (vi/mat-prony-eval pm 0.0)))
+         (pe1 (ok (vi/mat-prony-eval pm 0.37)))
+         (pe1d (ok (vi/mat-prony-eval pm-dup 0.37)))
+         (pz (ok (vi/mat-prony-eval zener 0.45)))
+         (jz-ex (f64+ 0.001 (f64* (f64/ 0.4 600.0) (f64- 1.0 (m/exp (f64- 0.0 (f64/ (f64* 0.6 0.45) 0.5)))))))
+         (volt (f64+ (f64* 1000.0 (vi/pronyeval-j pe1)) (volterra-simpson pm 0.37 0 1600 0.0)))
+         (e-prony (maxf (near (vi/pronyeval-g pe0) 1000.0 1e-14 "G(0)")
+                    (maxf (near (vi/pronyeval-j pe0) 0.001 1e-15 "J(0)")
+                      (maxf (near (vi/pronyeval-j pz) jz-ex 1e-15 "Zener J(t)")
+                        (maxf (near volt 1.0 1e-11 "3-branch Volterra J*G=1")
+                          (maxf (near (vi/pronyeval-g pe1) (vi/pronyeval-g pe1d) 1e-14 "dup G(t)")
+                                (near (vi/pronyeval-j pe1) (vi/pronyeval-j pe1d) 1e-14 "dup J(t)")))))))
+         ;; Step strain relaxation: exact G(t) match + exact free-energy / dissipation conservation.
+         (st0 (ok (vi/mat-visco-state-zero pm)))
+         (e-step (fvec 0.01 -0.003 -0.002 0.02 -0.01 0.005))
+         (r0 (ok (vi/mat-visco-step pm st0 e-step 0.0)))
+         (r1 (ok (vi/mat-visco-step pm (vi/viscostepresult-state r0) e-step 0.07)))
+         (r2 (ok (vi/mat-visco-step pm (vi/viscostepresult-state r1) e-step 0.30)))
+         (g37 (vi/pronyeval-g pe1))
+         (e-dev-norm2 (let* ((ev (f64+ 0.01 (f64+ -0.003 -0.002))) (em (f64/ ev 3.0))
+                             (d0 (f64- 0.01 em)) (d1 (f64- -0.003 em)) (d2 (f64- -0.002 em)))
+                        (f64+ (f64+ (f64* d0 d0) (f64+ (f64* d1 d1) (f64* d2 d2)))
+                          (f64* 0.5 (f64+ (f64* 0.02 0.02) (f64+ (f64* -0.01 -0.01) (f64* 0.005 0.005)))))))
+         (psi0 (f64* 1000.0 e-dev-norm2))
+         (psi-end (f64* (f64* 1000.0 e-dev-norm2)
+                    (f64+ 0.4
+                      (f64+ (f64* 0.25 (m/exp (f64/ -0.74 0.05)))
+                        (f64+ (f64* 0.20 (m/exp (f64/ -0.74 0.25)))
+                              (f64* 0.15 (m/exp (f64/ -0.74 1.2))))))))
+         (diss-tot (f64+ (vi/viscostepresult-dissipation r1) (vi/viscostepresult-dissipation r2)))
+         (e-relax (maxf (near (f64-vec-ref (vi/viscostepresult-stress r2) 3) (f64* g37 0.02) 1e-14 "relax s_xy")
+                    (maxf (near (f64-vec-ref (vi/viscostepresult-stress r2) 4) (f64* g37 -0.01) 1e-14 "relax s_yz")
+                          (near diss-tot (f64- psi0 psi-end) 1e-13 "relax energy balance"))))
+         ;; Constant-strain-rate ramp: exact analytical match for arbitrary large non-uniform steps.
+         (dts (fvec 0.1 0.3 0.4 0.7)) (rate 0.02) (ttot 1.5)
+         (rst (ramp-strains dts rate 0 4 0.0 (f64-vec-make 24 0.0)))
+         (rh (ok (vi/mat-visco-history pm st0 rst dts lim)))
+         (ramp-ex (f64* (f64* 1000.0 rate)
+                    (f64+ (f64* 0.4 ttot)
+                      (f64+ (f64* 0.25 (f64* 0.05 (f64- 1.0 (m/exp (f64/ -1.5 0.05)))))
+                        (f64+ (f64* 0.20 (f64* 0.25 (f64- 1.0 (m/exp (f64/ -1.5 0.25)))))
+                              (f64* 0.15 (f64* 1.2 (f64- 1.0 (m/exp (f64/ -1.5 1.2))))))))))
+         (e-ramp (near (f64-vec-ref (vi/viscohistory-stresses rh) (fx+ (fx* 3 6) 3)) ramp-ex 1e-12 "ramp exact"))
+         ;; Harmonic steady-state via Richardson-checked Simo-Hughes matching G'(w), G''(w), |G*|, delta.
+         (pmh (ok (vi/mat-prony-model 1000.0 2500.0 (fvec 0.35 0.25) (fvec 0.04 0.12) lim)))
+         (w0 2.0) (per 3.141592653589793)
+         (dyn (ok (vi/mat-visco-dynamic pmh w0)))
+         (st-h0 (ok (vi/mat-visco-state-zero pmh)))
+         (h1 (harmonic-fourier pmh st-h0 w0 (f64/ per 4000.0) 0 12000 8000 4000 0.0 0.0))
+         (h2 (harmonic-fourier pmh st-h0 w0 (f64/ per 8000.0) 0 24000 16000 8000 0.0 0.0))
+         (gp-rich (f64/ (f64- (f64* 4.0 (car h2)) (car h1)) 3.0))
+         (gpp-rich (f64/ (f64- (f64* 4.0 (cdr h2)) (cdr h1)) 3.0))
+         (mag-rich (f64sqrt (f64+ (f64* gp-rich gp-rich) (f64* gpp-rich gpp-rich))))
+         (ph-rich (hy/mat-atan2 gpp-rich gp-rich))
+         (e-harm-direct (maxf (f64/ (absf (f64- (car h2) (vi/viscodynamic-storage dyn))) (vi/viscodynamic-storage dyn))
+                              (f64/ (absf (f64- (cdr h2) (vi/viscodynamic-loss dyn))) (vi/viscodynamic-loss dyn))))
+         (e-harm (maxf (near (f64/ (absf (f64- gp-rich (vi/viscodynamic-storage dyn))) (vi/viscodynamic-storage dyn)) 0.0 1e-12 "harmonic G' rel")
+                   (maxf (near (f64/ (absf (f64- gpp-rich (vi/viscodynamic-loss dyn))) (vi/viscodynamic-loss dyn)) 0.0 1e-12 "harmonic G'' rel")
+                     (maxf (near (f64/ (absf (f64- mag-rich (vi/viscodynamic-magnitude dyn))) (vi/viscodynamic-magnitude dyn)) 0.0 1e-12 "harmonic |G*| rel")
+                           (near ph-rich (vi/viscodynamic-phase dyn) 1e-12 "harmonic phase")))))
+         ;; Exact consistent viscoelastic tangent vs FD.
+         (fd-v (vnear (vi/viscostepresult-tangent r2)
+                 (visco-fd-loop pm (vi/viscostepresult-state r1) e-step 0.30 0 1e-4 (f64-vec-make 36 0.0))
+                 1e-11 t 0 0.0 "visco FD tangent"))
+         ;; Exact WLF shift and time-temperature superposition invariance.
+         (at1 (ok (vi/mat-wlf-shift 100.0 100.0 17.44 51.6)))
+         (at2 (ok (vi/mat-wlf-shift 125.8 100.0 17.44 51.6)))
+         (at2-ex (m/pow 10.0 (f64/ -17.44 3.0)))
+         (pm-sh (ok (vi/mat-prony-shift-temp pm 125.8 100.0 17.44 51.6)))
+         (d-sh (ok (vi/mat-visco-dynamic pm-sh 5.0)))
+         (d-ref (ok (vi/mat-visco-dynamic pm (f64* 5.0 at2))))
+         (e-wlf (maxf (near at1 1.0 1e-15 "WLF T=Tref")
+                  (maxf (near (f64/ (absf (f64- at2 at2-ex)) at2-ex) 0.0 1e-14 "WLF at2 rel")
+                    (maxf (near (vi/viscodynamic-storage d-sh) (vi/viscodynamic-storage d-ref) 1e-12 "WLF TTS G'")
+                          (near (vi/viscodynamic-loss d-sh) (vi/viscodynamic-loss d-ref) 1e-12 "WLF TTS G''"))))))
+    (if (not (and (not (f64< (vi/viscostepresult-dissipation r1) 0.0))
+                  (f64> (vi/viscostepresult-dissipation r2) 0.0)
+                  (f64< e-harm-direct 1e-6)))
+      (error "Visco dissipation or direct harmonic accuracy failed")
+      (cat "VISCO_OK prony=" (str e-prony) " relax=" (str e-relax) " ramp=" (str e-ramp)
+           " harm=" (str e-harm) " fd=" (str fd-v) " wlf=" (str e-wlf)))))
+
+;; Return true when a Result is Err.
+(def- (err? a b) ((res (r/Result a b))) -> bool (match res ((r/Ok _) nil) ((r/Err _) t)))
+
+;; Forge a slot inside a boxed struct value without explicit 'any' annotations under --strict-types.
+(def- (forge-slot a b) ((rec a) (idx i64) (val b)) -> a
+  (let ((k 1) (raw (at (vec 0 rec) 1)))
+    (if (vecp raw) (at (vec rec (vec-set raw idx val)) k) rec)))
+
+;; Verify all 5 adversarial-review findings (H1, M1, M2, M3, M4) plus dense-C Ogden, dt/tau overflow, and DP underflow.
+(def- test-review-regressions () -> str
+  (let* (;; H1: compressible uniaxial for high kappa/mu rubber (MPa & Pa) and tiny moduli (1e-14).
+         (nh-mpa (ok (hy/mat-neo-hookean 0.4 2000.0)))
+         (u-mpa (ok (hy/mat-hyper-uniaxial nh-mpa 1.5 'compressible)))
+         (l2-mpa (hy/uniaxialresult-lateral u-mpa))
+         (c-mpa (hy/hyperresult-cauchy (ok (hy/mat-hyper-eval nh-mpa (fvec 1.5 0.0 0.0 0.0 l2-mpa 0.0 0.0 0.0 l2-mpa)))))
+         (e-h1a (near (f64/ (absf (f64-vec-ref c-mpa 1)) (absf (f64-vec-ref c-mpa 0))) 0.0 1e-9 "H1 MPa rubber lat"))
+         (nh-pa (ok (hy/mat-neo-hookean 4e5 2e9)))
+         (u-pa (ok (hy/mat-hyper-uniaxial nh-pa 1.1 'compressible)))
+         (l2-pa (hy/uniaxialresult-lateral u-pa))
+         (c-pa (hy/hyperresult-cauchy (ok (hy/mat-hyper-eval nh-pa (fvec 1.1 0.0 0.0 0.0 l2-pa 0.0 0.0 0.0 l2-pa)))))
+         (e-h1b (near (f64/ (absf (f64-vec-ref c-pa 1)) (absf (f64-vec-ref c-pa 0))) 0.0 1e-9 "H1 Pa rubber lat"))
+         (nh-tiny (ok (hy/mat-neo-hookean 1e-14 1e-14)))
+         (u-tiny (ok (hy/mat-hyper-uniaxial nh-tiny 1.5 'compressible)))
+         (l2-tiny (hy/uniaxialresult-lateral u-tiny))
+         (c-tiny (hy/hyperresult-cauchy (ok (hy/mat-hyper-eval nh-tiny (fvec 1.5 0.0 0.0 0.0 l2-tiny 0.0 0.0 0.0 l2-tiny)))))
+         (e-h1c (near (f64/ (absf (f64-vec-ref c-tiny 1)) (absf (f64-vec-ref c-tiny 0))) 0.0 1e-11 "H1 tiny moduli lat"))
+         ;; M1: Jacobi prescaling at 3.1e307 and Ogden rejection on overflow-scale F (1e154, det=1).
+         (eig-big (ok (hy/mat-sym3-eigen (fvec 3.1e307 3.1e307 3.1e307 3.1e307 3.1e307 3.1e307))))
+         (e-m1a (maxf (near (f64/ (absf (f64- (f64-vec-ref (car eig-big) 0) 9.3e307)) 9.3e307) 0.0 1e-14 "M1 big ev0")
+                      (near (f64/ (absf (f64-vec-ref (car eig-big) 1)) 9.3e307) 0.0 1e-14 "M1 big ev1")))
+         (og3 (ok (hy/mat-ogden (fvec 0.63 0.012 -0.01) (fvec 1.3 5.0 -2.0) 12.0 (hy/mat-default-limits))))
+         (m1b-err (err? (hy/mat-hyper-eval og3 (fvec 1e154 1e154 1e154 0.0 1e-77 0.0 0.0 0.0 1e-77))))
+         ;; M2: anisotropic compression det=1e-10 (1e-5) and det=1e-11 (10, 1e-6, 1e-6) against 80-digit refs + cond bound.
+         (nhm (ok (hy/mat-neo-hookean 1.5 8.0)))
+         (ognh (ok (hy/mat-ogden (fvec 1.5) (fvec 2.0) 8.0 (hy/mat-default-limits))))
+         (fm2 (fvec 0.24257680847760998 -0.0827392740769632 -0.3873949859305898
+                    -0.12012765903982758 0.040980317946164524 0.19186376734646907
+                    -0.4465824866354539 0.15231044956357126 0.7132178440198844))
+         (cm2 (hy/hyperresult-cauchy (ok (hy/mat-hyper-eval nhm fm2))))
+         (cm2o (hy/hyperresult-cauchy (ok (hy/mat-hyper-eval ognh fm2))))
+         (e-m2a (maxf (near (f64/ (absf (f64- (f64-vec-ref cm2 0) -8185655697758132.0)) 8185655697758132.0) 0.0 1e-10 "M2 fm2 xx")
+                  (maxf (near (f64/ (absf (f64- (f64-vec-ref cm2 2) 2.7708905081026388e16)) 2.7708905081026388e16) 0.0 1e-10 "M2 fm2 zz")
+                        (near (f64/ (absf (f64- (f64-vec-ref cm2o 2) 2.7708905081026388e16)) 2.7708905081026388e16) 0.0 1e-10 "M2 fm2 og"))))
+         (fr10 (fvec 4.783105819079838 -0.07917316037516091 -6.761395829528148
+                     2.8828656831169948 -0.047717957653260604 -4.075217601278702
+                     -1.4698887908893434 0.02433054544004501 2.0778358186898775))
+         (cr10 (hy/hyperresult-cauchy (ok (hy/mat-hyper-eval nhm fr10))))
+         (cr10o (hy/hyperresult-cauchy (ok (hy/mat-hyper-eval ognh fr10))))
+         (e-m2b (maxf (near (f64/ (absf (f64- (f64-vec-ref cr10 0) 1.1397231970614062e20)) 1.1397231970614062e20) 0.0 1e-8 "M2 rot10 nh")
+                      (near (f64/ (absf (f64- (f64-vec-ref cr10o 0) 1.1397231970614062e20)) 1.1397231970614062e20) 0.0 1e-8 "M2 rot10 og")))
+         (m2c-err (err? (hy/mat-hyper-eval og3 (fvec 1e4 0.0 0.0 0.0 1e-5 0.0 0.0 0.0 10.0))))
+         ;; True dense non-diagonal C = Q diag(1.4^2, 1.4^2, 0.7^2) Q^T degenerate Ogden check.
+         (qmat (rodrigues 0.35 -0.65 0.55 0.92))
+         (qt (rodrigues 0.35 -0.65 0.55 -0.92))
+         (f-denc (mm3 qmat (mm3 (fvec 1.4 0.0 0.0 0.0 1.4 0.0 0.0 0.0 0.7) qt)))
+         (denc-nh (ok (hy/mat-hyper-eval nhm f-denc)))
+         (denc-og (ok (hy/mat-hyper-eval ognh f-denc)))
+         (e-denc (vnear (hy/hyperresult-tangent denc-og) (hy/hyperresult-tangent denc-nh) 1e-11 t 0 0.0 "dense-C deg Ogden tan"))
+         ;; M3: mat-atan2 <= 1 ULP accuracy and signed zero (-0.0, -1.0) == -pi.
+         (e-m3a (near (hy/mat-atan2 903.1045138384701 -242.01250320394175) 1.8326229659988378 1e-15 "M3 atan2"))
+         (e-m3b (near (hy/mat-atan2 (f64* -1.0 0.0) -1.0) -3.141592653589793 1e-15 "M3 atan2(-0,-1)"))
+         ;; M4 + LOWs: forged PronyModel with negative g_inf rejected, dt/tau=+Inf Ok, DP-from-MC underflow Err.
+         (pm0 (ok (vi/mat-prony-model 1.0 1.0 (fvec 0.9999999999999) (fvec 1.0) (hy/mat-default-limits))))
+         (pm-bad (forge-slot pm0 3 -8e-13))
+         (m4-err (err? (vi/mat-visco-dynamic pm-bad 0.0)))
+         (pm-big (forge-slot (forge-slot (forge-slot pm0 3 0.5) 4 (f64-vec-make 5000 0.0001)) 5 (f64-vec-make 5000 1.0)))
+         (m4-big-err (err? (vi/mat-prony-eval pm-big 1.0)))
+         (pm-ov (ok (vi/mat-prony-model 100.0 200.0 (fvec 0.5) (fvec 1e-18) (hy/mat-default-limits))))
+         (v-ov (ok (vi/mat-visco-step pm-ov (ok (vi/mat-visco-state-zero pm-ov)) (fvec 0.01 0.0 0.0 0.0 0.0 0.0) 1e291)))
+         (e-ov (near (vi/viscostepresult-dissipation v-ov) 0.0 1e-15 "LOW dt/tau=+Inf diss"))
+         (dp-err (err? (pl/mat-drucker-prager-from-mc 1e-310 1.5707963267948965 'inner))))
+    (if (not (and m1b-err m2c-err m4-err m4-big-err dp-err))
+      (error "Review regression Err check failed")
+      (cat "REVIEW_REGRESS_OK h1=" (str (maxf e-h1a (maxf e-h1b e-h1c)))
+           " m1=" (str e-m1a) " m2=" (str (maxf e-m2a e-m2b))
+           " denc=" (str e-denc) " m3=" (str (maxf e-m3a e-m3b)) " ov=" (str e-ov)))))
+
+;; Execute all three constitutive oracle suites plus review regressions for cross-target SHA-256 parity.
+(def main () -> str
+  (cat (test-hyper) "\n" (test-plastic) "\n" (test-visco) "\n" (test-review-regressions)
+       "\nMAT_CONSTIT_ORACLE_OK\nALL_TESTS_PASSED"))

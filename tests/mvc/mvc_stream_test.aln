@@ -1,4 +1,4 @@
-;;; tests/mvc/mvc_stream_test.aln -- AlienMVC exp.mvc.stream suite: typed StreamBroker sequencing, the four attach
+;;; tests/mvc/mvc_stream_test.aln -- AlienMVC mvc.stream suite: typed StreamBroker sequencing, the four attach
 ;;; cursor cases, gap/watermark re-anchoring, serialized revocation, caps + DOWN reclaim, SSE/WS header checks,
 ;;; SSE framing, a live loopback TCP SSE stream and a static audit of /mvc/stream.js.
 ;;; Run with:
@@ -8,10 +8,10 @@
 
 (import result :as res)
 (import acr_net :as net)
-(import exp.web.types :as wt)
-(import exp.web.html :as wh)
-(import exp.mvc.types :as mt)
-(import exp.mvc.stream :as ms)
+(import web.types :as wt)
+(import web.html :as wh)
+(import mvc.types :as mt)
+(import mvc.stream :as ms)
 
 ;; Fail loudly with a descriptive message if ok is nil.
 (def- chk ((label str) (ok bool)) -> bool

@@ -4,9 +4,9 @@
 ;;;   (1) 512x512 room/pillar obstacle grid: 200 8-way strict A* queries AND 200 Jump Point Search (JPS) queries
 ;;;   (2) 50,000-node / 199,100-edge directed planar road grid: 200 Bidirectional Dijkstra queries AND 2,000 CH queries
 ;;; Usage: PATH="$PWD/build:$PATH" ./bench/pathfind/run.aln [--cpu N] [--rounds 3]
-(import exp.sh :as sh)
-(import exp.str :as s)
-(import exp.san_probe :as sp)
+(import sh :as sh)
+(import str :as s)
+(import san_probe :as sp)
 
 ;; Benchmark arm prefix ending immediately before the workload name and fixture scratch directory.
 (struct Arm (name str) (argv (list str)))

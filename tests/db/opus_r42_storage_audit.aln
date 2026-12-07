@@ -1,6 +1,6 @@
 #!/usr/bin/env alien-run
 ;;; tests/db/opus_r42_storage_audit.aln -- Opus-4 round 42 audit regressions for the Tier 1/Tier 2 storage layer
-;;; (lib/exp/db/storage.aln, 88b88af7). Run with: build/alien-run tests/db/opus_r42_storage_audit.aln
+;;; (lib/db/storage.aln, 88b88af7). Run with: build/alien-run tests/db/opus_r42_storage_audit.aln
 ;;; 1. LOCK race: disk-db-close released its flock and then unlinked <dir>/LOCK, so an opener that had already opened
 ;;;    the old inode won the lock while the next opener created a fresh LOCK file: two writers at once.
 ;;; 2. Post-rename checkpoint failure: when the directory fsync failed after MANIFEST was renamed to epoch E+1,
@@ -19,10 +19,10 @@
 ;;; rename, torn-tail rollovers that fail after their rename, and the exact 64 MiB transaction and batch boundaries.
 
 (import result :as res)
-(import exp.db.types :as dbt)
-(import exp.db.store :as st)
-(import exp.db.storage :as stor)
-(import exp.sh :as sh)
+(import db.types :as dbt)
+(import db.store :as st)
+(import db.storage :as stor)
+(import sh :as sh)
 
 ;; Prints a labelled failure; returns ok-p so checks chain with `and`.
 (def- r42-chk ((label str) (ok-p bool)) -> bool !io

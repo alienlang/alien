@@ -1,5 +1,5 @@
 ;;; tests/ml/m10_bug_swarm_r23_test.aln -- BugSwarm Round 23 regressions for the M10 recsys models,
-;;; online metrics, and production trainer (lib/exp/ml/{recsys_models,trainer_core,trainer,data}.aln).
+;;; online metrics, and production trainer (lib/ml/{recsys_models,trainer_core,trainer,data}.aln).
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_bug_swarm_r23_test.aln --run main
 ;;;   build/alien -O2 --lib-dir lib --file tests/ml/m10_bug_swarm_r23_test.aln --run main
@@ -20,23 +20,23 @@
 ;;; R13 a non-scalar eval-fn result is rejected instead of silently reading element 0.
 ;;; R14 dataloader-open fails closed with (err . msg) on ALNDATA1 headers with mistyped fields.
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.philox :as ph)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.autograd :as ag)
-(import exp.ml.optim :as opt)
-(import exp.ml.mixed_precision :as mprec)
-(import exp.ml.data :as mdata)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.runtime :as rt)
-(import exp.ml.exec_rt :as xrt)
-(import exp.ml.trainer_core :as tc)
-(import exp.ml.trainer :as tr)
+(import str :as s)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.philox :as ph)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.autograd :as ag)
+(import ml.optim :as opt)
+(import ml.mixed_precision :as mprec)
+(import ml.data :as mdata)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.runtime :as rt)
+(import ml.exec_rt :as xrt)
+(import ml.trainer_core :as tc)
+(import ml.trainer :as tr)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion helpers

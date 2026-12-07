@@ -1,5 +1,5 @@
 #!/usr/bin/env alien-run
-;;; tests/crypto/crypto_safe_static_test.aln -- Compile-time rejection and constant-time audit of exp.crypto_safe
+;;; tests/crypto/crypto_safe_static_test.aln -- Compile-time rejection and constant-time audit of crypto_safe
 ;;;
 ;;; Run from the repository root: build/alien-run --lib-dir lib tests/crypto/crypto_safe_static_test.aln
 ;;; (or build/alien --strict-types --lib-dir lib --file tests/crypto/crypto_safe_static_test.aln --run xa-cli-main).
@@ -35,7 +35,7 @@
 
 ;; Snippet prelude: imports plus typed key fixtures.
 (def- prelude () -> str
-  (cat "(import exp.crypto_safe :as cs)\n(import result :as res)\n"
+  (cat "(import crypto_safe :as cs)\n(import result :as res)\n"
        "(def- key () -> cs/Aead256Key (match (cs/aead256-key \"0123456789abcdef0123456789abcdef\")"
        " ((res/Ok k) k) ((res/Err e) (error e))))\n"
        "(def- edk () -> cs/Ed25519SignKey (match (cs/ed25519-sign-key \"0123456789abcdef0123456789abcdef\")"
@@ -52,7 +52,7 @@
     (list "reuse-unannotated-stream"
           (cat "(def main () -> str (let* ((s (s0)) (a (cs/aead-stream-seal! s \"\" \"m1\")) (b (cs/aead-stream-seal! s \"\" \"m2\")))"
                " (str (cs/aead-stream-out b))))")
-          "Uniqueness error: non-unique value passed to !param of exp.crypto_safe/aead-stream-seal!")
+          "Uniqueness error: non-unique value passed to !param of crypto_safe/aead-stream-seal!")
     (list "reuse-stream-in-progn"
           (cat "(def main () -> str (let (((s cs/AeadStream) (s0))) (progn (cs/aead-stream-seal! s \"\" \"m1\")"
                " (str (cs/aead-stream-out (cs/aead-stream-seal! s \"\" \"m2\"))))))")
@@ -62,16 +62,16 @@
                " (str (cs/aead-stream-out (cs/aead-stream-seal! s \"\" \"m2\")))))")
           "Uniqueness error: cannot capture unique variable in closure: s")
     (list "sign-key-as-verify-key" "(def main () -> bool (cs/verify-ed25519 (edk) \"\" \"\"))"
-          (cat "Type error in main: argument to exp.crypto_safe/verify-ed25519 expected struct:exp.crypto_safe/ed25519verifykey,"
-               " got struct:exp.crypto_safe/ed25519signkey"))
+          (cat "Type error in main: argument to crypto_safe/verify-ed25519 expected struct:crypto_safe/ed25519verifykey,"
+               " got struct:crypto_safe/ed25519signkey"))
     (list "aead-key-as-gcm-siv-key"
           "(def main () -> str (match (cs/aes256-gcm-siv-seal (key) \"0123456789ab\" \"\" \"\") ((res/Ok v) v) ((res/Err e) e)))"
-          (cat "Type error in main: argument to exp.crypto_safe/aes256-gcm-siv-seal expected struct:exp.crypto_safe/gcmsiv256key,"
-               " got struct:exp.crypto_safe/aead256key"))
+          (cat "Type error in main: argument to crypto_safe/aes256-gcm-siv-seal expected struct:crypto_safe/gcmsiv256key,"
+               " got struct:crypto_safe/aead256key"))
     (list "ed25519-key-as-aead-key"
           "(def main () -> i64 (cs/aead-stream-count (cs/aead-stream-new (edk) 'chacha20-poly1305 'client \"\")))"
-          (cat "Type error in main: argument to exp.crypto_safe/aead-stream-new expected struct:exp.crypto_safe/aead256key,"
-               " got struct:exp.crypto_safe/ed25519signkey"))
+          (cat "Type error in main: argument to crypto_safe/aead-stream-new expected struct:crypto_safe/aead256key,"
+               " got struct:crypto_safe/ed25519signkey"))
     (list "seal-stream-to-open"
           (cat "(def main () -> i64 (let* (((s cs/AeadStream) (s0)) ((r cs/AeadOpenStream) (cs/aead-stream-open! s \"\" \"\")))"
                " (cs/aead-open-stream-count r)))")
@@ -80,13 +80,13 @@
           "(def main () -> i64 (let (((s cs/AeadStream) (map ':out (res/Ok \"\")))) (cs/aead-stream-count s)))"
           "Type error in main: record is missing required key :tx")
     (list "mixed-key-ct-eq" "(def main () -> bool (cs/key-ct-eq (key) (edk)))"
-          (cat "Type error: argument 2 of trait method exp.crypto_safe/key-ct-eq expects exp.crypto_safe/aead256key"
-               " but got exp.crypto_safe/ed25519signkey"))
+          (cat "Type error: argument 2 of trait method crypto_safe/key-ct-eq expects crypto_safe/aead256key"
+               " but got crypto_safe/ed25519signkey"))
     (list "private-key-constructor"
           "(def main () -> i64 (cs/aead-stream-count (cs/aead-stream-new (cs/make-aead256key \"x\") 'aes-256-gcm 'client \"\")))"
-          "Module error: symbol make-aead256key is not exported by module exp.crypto_safe")
+          "Module error: symbol make-aead256key is not exported by module crypto_safe")
     (list "raw-key-accessor" "(def main () -> str (cs/aead256key-k (key)))"
-          "Module error: symbol aead256key-k is not exported by module exp.crypto_safe")))
+          "Module error: symbol aead256key-k is not exported by module crypto_safe")))
 
 ;; Positive control: the misuse-free stream use compiles and runs.
 (def- pos-body () -> str
@@ -141,15 +141,15 @@
 
 ;; Library sources bundled (in dependency order) for the audit fixture.
 (def- bundle-paths () -> (list str)
-  (list "lib/result.aln" "lib/exp/crypto_hash.aln" "lib/exp/crypto_field25519.aln" "lib/exp/crypto_scalar25519.aln"
-        "lib/exp/crypto.aln" "lib/exp/crypto_sha3.aln" "lib/exp/crypto_mlkem_ntt.aln" "lib/exp/crypto_mlkem.aln"
-        "lib/exp/crypto_aes_ct.aln" "lib/exp/crypto_hpke.aln" "lib/exp/crypto_mldsa_ntt.aln" "lib/exp/crypto_mldsa.aln"))
+  (list "lib/result.aln" "lib/crypto_hash.aln" "lib/crypto_field25519.aln" "lib/crypto_scalar25519.aln"
+        "lib/crypto.aln" "lib/crypto_sha3.aln" "lib/crypto_mlkem_ntt.aln" "lib/crypto_mlkem.aln"
+        "lib/crypto_aes_ct.aln" "lib/crypto_hpke.aln" "lib/crypto_mldsa_ntt.aln" "lib/crypto_mldsa.aln"))
 
 ;; Concatenate the library sources.
 (def- bundle ((paths (list str))) -> str !fs-ro
   (if (null paths) "" (cat (read-file (car paths)) "\n" (bundle (cdr paths)))))
 
-;; Test-only probes injected into exp.crypto_safe: round keys built from secret bytes (public indices, proven byte
+;; Test-only probes injected into crypto_safe: round keys built from secret bytes (public indices, proven byte
 ;; range, as in tests/crypto/ct_taint_test.aln) feeding the private tag and CTR kernels, and a deliberately leaky
 ;; mulX (secret branch) that must be flagged.
 (def- probes () -> str
@@ -161,9 +161,9 @@
        "  (def mulx-leaky ((r str)) -> str\n"
        "    (strbuf-to-str (mulx-loop (strbuf-new 16) r 0 (if (fx= (fxand (byte r 15) 1) 1) 225 0))))\n"))
 
-;; exp.crypto_safe source with the probes exported and appended inside its module form.
+;; crypto_safe source with the probes exported and appended inside its module form.
 (def- injected () -> str !fs-ro
-  (let* ((src (read-file "lib/exp/crypto_safe.aln"))
+  (let* ((src (read-file "lib/crypto_safe.aln"))
          (k (string-find src "(export " 0))
          (s1 (cat (sub src 0 (fx+ k 8)) "siv-tag-probe siv-ctr-probe mulx-leaky " (sub src (fx+ k 8) (len src))))
          (e (last-close s1 (fx- (len s1) 1))))
@@ -173,10 +173,10 @@
 (def- last-close ((s str) (i i64)) -> i64
   (cond ((fx< i 0) 0) ((fx= (at s i) 41) i) (t (last-close s (fx- i 1)))))
 
-;; The audit fixture: bundled libraries, injected exp.crypto_safe and a driver reaching every audited path.
+;; The audit fixture: bundled libraries, injected crypto_safe and a driver reaching every audited path.
 (def- fixture () -> str !fs-ro
   (cat (bundle (bundle-paths)) (injected) "\n"
-       "(import exp.crypto_safe :as cs)\n(import result :as res)\n"
+       "(import crypto_safe :as cs)\n(import result :as res)\n"
        "(def xa-cli-main () !io\n"
        "  (let ((k \"0123456789abcdef0123456789abcdef\") (n \"0123456789ab\"))\n"
        "    (match (cs/gcm-siv256-key k)\n"
@@ -188,9 +188,9 @@
 
 ;; Secret-path specs that must PASS (both levels, -O1 and -O2).
 (def- ct-pass-specs () -> (list str)
-  (list "exp.crypto_safe/siv-keys:0s" "exp.crypto_safe/polyval:0s,1s,2s" "exp.crypto_safe/mulx-ghash:0s"
-        "exp.crypto_safe/rev-blocks:0s" "exp.crypto_safe/blk-fix:0s,1s" "siv-tag-probe:0s,1s,3s,4s"
-        "siv-ctr-probe:0s,2s" "exp.crypto_hpke/ghash-blocks3:0s,1s,2s,3s"))
+  (list "crypto_safe/siv-keys:0s" "crypto_safe/polyval:0s,1s,2s" "crypto_safe/mulx-ghash:0s"
+        "crypto_safe/rev-blocks:0s" "crypto_safe/blk-fix:0s,1s" "siv-tag-probe:0s,1s,3s,4s"
+        "siv-ctr-probe:0s,2s" "crypto_hpke/ghash-blocks3:0s,1s,2s,3s"))
 
 ;; Spec that must FAIL with a secret branch (mutation control).
 (def- ct-fail-spec () -> str "mulx-leaky:0s")
@@ -216,7 +216,7 @@
          (acc (ct-pass-loop out (ct-pass-specs) tag acc))
          (f (ct-fail-spec)))
     (note acc (and (has out (cat "CT-CHECK FAIL [" tag "O1] " f " ")) (has out (cat "CT-CHECK FAIL [" tag "O2] " f " "))
-                   (has out "exp.crypto_safe/mulx-leaky") (has out "secret branch"))
+                   (has out "crypto_safe/mulx-leaky") (has out "secret branch"))
       (cat "ct [" tag "] mutation control " f " was not flagged"))))
 
 ;; Both targets.

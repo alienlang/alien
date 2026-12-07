@@ -23,20 +23,20 @@
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m11_serve_v2_test.aln --run main
 ;;;   ALIEN_ML_RT_BIN=/path/to/rt_asan build/alien -O1 --lib-dir lib --file tests/ml/m11_serve_v2_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.tensor :as ten)
-(import exp.ml.recsys :as rec)
-(import exp.ml.recsys_models :as rm)
-(import exp.ml.data :as mdata)
-(import exp.ml.ckpt :as ckpt)
-(import exp.ml.runtime :as rt)
-(import exp.ml.recsys_serve :as rs)
-(import exp.ml.serve_pool :as sp)
-(import exp.ml.serve_quant :as sq)
-(import exp.ml.flash_hstu :as fh)
-(import exp.ml.featprep :as fp)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.tensor :as ten)
+(import ml.recsys :as rec)
+(import ml.recsys_models :as rm)
+(import ml.data :as mdata)
+(import ml.ckpt :as ckpt)
+(import ml.runtime :as rt)
+(import ml.recsys_serve :as rs)
+(import ml.serve_pool :as sp)
+(import ml.serve_quant :as sq)
+(import ml.flash_hstu :as fh)
+(import ml.featprep :as fp)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions & numeric helpers
@@ -115,7 +115,7 @@
   (bytes-concat
     (list
       "(import acr_http :as http)\n"
-      "(import exp.str :as strx)\n"
+      "(import str :as strx)\n"
       "(def- run-reload-burst ((port i64) (body str) (n i64) (i i64) (parent pid)) -> i64 (!io !actors)\n"
       "  (if (fx>= i n)\n"
       "    0\n"
@@ -416,8 +416,8 @@
 (def- test-gate1-pure! ((tmpdir str)) -> bool (!io !fs !fs-ro !exec !try)
   (let* ((src (sh/path-join tmpdir "caps_v2_probe.aln"))
          (bin (sh/path-join tmpdir "caps_v2_probe"))
-         (code (cat "(import exp.ml.recsys_serve :as rs)\n"
-                    "(import exp.ml.serve_pool :as sp)\n"
+         (code (cat "(import ml.recsys_serve :as rs)\n"
+                    "(import ml.serve_pool :as sp)\n"
                     "(def main () -> i64\n"
                     "  (let* ((ps (sp/pool-init 4 1 (list \"shm\" \"shm\" \"unix\" \"unix\") 1))\n"
                     "         (reserved (sp/pool-select-worker-except ps (list 0)))\n"
@@ -593,7 +593,7 @@
       ((strx/starts-with resp (cat "ERR " id " ")) (cons 'err (cat "rts-rpc: " resp)))
       (t (cons 'err (cat "rts-link: unexpected daemon reply: " resp))))))
 
-;; Wraps an exp.ml.runtime session as the shared exp.ml.serve_quant link, so this test drives the exact
+;; Wraps an ml.runtime session as the shared ml.serve_quant link, so this test drives the exact
 ;; loader, plan compiler and executor the live server runs.
 (def- test-link ((sess rt/RtSession)) -> (sq/RtLink (!io !fs !fs-ro !net !try)) (!io !fs !fs-ro !net !try !dyn)
   (sq/make-rtlink
@@ -2408,7 +2408,7 @@
 (def- fault-proxy-source () -> str
   (bytes-concat
     (list
-      "(import exp.str :as strx)\n"
+      "(import str :as strx)\n"
       "(def- relay-loop ((cfd i64) (dfd i64) (armed bool) (runs i64)) -> i64 (!io !net)\n"
       "  (let ((line (unix-read-line cfd)))\n"
       "    (if (not (stringp line))\n"

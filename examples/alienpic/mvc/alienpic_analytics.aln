@@ -11,13 +11,13 @@
     ap-analytics-export-sql ap-analytics-apply-cleanup)
 
   (import result :as res)
-  (import exp.db.store :as st)
-  (import exp.dw.aql :as aql)
-  (import exp.dw.sql_render :as sqlr)
-  (import exp.privacy.policy :as pol)
-  (import exp.privacy.erasure :as era)
-  (import exp.mvc.dw_proj :as dwpj)
-  (import exp.mvc.warehouse :as wh)
+  (import db.store :as st)
+  (import dw.aql :as aql)
+  (import dw.sql_render :as sqlr)
+  (import privacy.policy :as pol)
+  (import privacy.erasure :as era)
+  (import mvc.dw_proj :as dwpj)
+  (import mvc.warehouse :as wh)
   (import alienpic_schema :as aps)
   (import alienpic_privacy :as apriv)
 
@@ -60,7 +60,7 @@
       (lambda ((uid i64)) -> bool (era/privacy-is-erased-p snap uid))
       "(query :from photos :group (world-id) :select ((col world-id) (count *) (sum likes-count)) :order ((asc 0)))"))
 
-  ;; Parameterized SQL export rendering ONLY via exp.dw.sql_render (never executes SQL!).
+  ;; Parameterized SQL export rendering ONLY via dw.sql_render (never executes SQL!).
   (def ap-analytics-export-sql ((w wh/MvcWhView) (snap st/DbSnap) (viewer pol/ViewerAuth) (dialect sqlr/SqlDialect))
       -> (res/Result sqlr/RenderedSql str)
     (wh/mvc-dw-export-sql

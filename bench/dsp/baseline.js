@@ -31,7 +31,7 @@ function sosfilt(sos, x) {
   return y;
 }
 
-// Sum h[k] * x[j - k] for k in [k0, k1) with four accumulators (exp.dsp's summation order).
+// Sum h[k] * x[j - k] for k in [k0, k1) with four accumulators (dsp's summation order).
 function dot4(h, x, j, k0, k1) {
   const cnt = k1 - k0;
   if (cnt <= 0) return 0;

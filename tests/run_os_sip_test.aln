@@ -2,7 +2,7 @@
 ;;; AlienOS Layer-2 prerequisite gate: binary binding only, not native SIP admission.
 ;;; Run from the repository root with the native compiler and script runner already built.
 
-(import exp.sh :as sh)
+(import sh :as sh)
 
 ;; Preserve the subprocess diagnostic and fail the gate on a nonzero exit.
 (def- os-sip-step ((argv (list str)) (name str)) -> bool (!io !exec)

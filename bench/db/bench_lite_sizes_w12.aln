@@ -97,8 +97,8 @@
 
 ;; Render the wasm32 section of results_lite_sizes_w12.json, including optional sql.js when found.
 (def- render-wasm-section ((lite (pair i64 i64)) (full (pair i64 i64)) (sqljs-path str)) -> str (!exec)
-  (let* ((lite-extra ",\n      \"imports\": [\"result\", \"exp.db.types\", \"exp.db.store\", \"exp.db.embed_wasm_accounts\", \"exp.db.btree\"]")
-         (full-extra ",\n      \"imports\": [\"result\", \"exp.db.types\", \"exp.db.store\", \"exp.db.embed_wasm_accounts\", \"exp.db.btree\", \"exp.db.vector\", \"exp.db.fts\"]")
+  (let* ((lite-extra ",\n      \"imports\": [\"result\", \"db.types\", \"db.store\", \"db.embed_wasm_accounts\", \"db.btree\"]")
+         (full-extra ",\n      \"imports\": [\"result\", \"db.types\", \"db.store\", \"db.embed_wasm_accounts\", \"db.btree\", \"db.vector\", \"db.fts\"]")
          (sqljs-block (if (equal sqljs-path "")
                         ""
                         (let ((sq (measure-file sqljs-path)))
@@ -110,10 +110,10 @@
                                (fmt-ratio (cdr sq) (cdr lite)))))))
     (cat "  \"wasm32\": {\n"
          "    \"embed_lite_wasm\": "
-         (json-size-obj "    " "lib/exp/db/embed_lite_wasm.aln" lite lite-extra)
+         (json-size-obj "    " "lib/db/embed_lite_wasm.aln" lite lite-extra)
          ",\n"
          "    \"embed_wasm_full\": "
-         (json-size-obj "    " "lib/exp/db/embed_wasm.aln" full full-extra)
+         (json-size-obj "    " "lib/db/embed_wasm.aln" full full-extra)
          ",\n"
          "    \"reduction_lite_vs_full_gzip_pct\": "
          (fmt-reduction-pct (cdr lite) (cdr full))
@@ -132,62 +132,62 @@
 (def- run-measurements ((tmp str)) -> str (!exec)
   (let* ((w-lite (compile-and-measure
                    (list "--target" "wasm32" "--caps" "none" "--strict-types" "-O2" "--lib"
-                         "--lib-dir" "lib" "--file" "lib/exp/db/embed_lite_wasm.aln"
+                         "--lib-dir" "lib" "--file" "lib/db/embed_lite_wasm.aln"
                          "--out-obj" (cat tmp "/embed_lite_wasm.wasm"))
                    (cat tmp "/embed_lite_wasm.wasm")))
          (w-full (compile-and-measure
                    (list "--target" "wasm32" "--caps" "none" "--strict-types" "-O2" "--lib"
-                         "--lib-dir" "lib" "--file" "lib/exp/db/embed_wasm.aln"
+                         "--lib-dir" "lib" "--file" "lib/db/embed_wasm.aln"
                          "--out-obj" (cat tmp "/embed_wasm.wasm"))
                    (cat tmp "/embed_wasm.wasm")))
          (c-x64-lite (compile-and-measure
                        (list "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/embed_lite_c.aln"
+                             "--file" "lib/db/embed_lite_c.aln"
                              "--out-obj" (cat tmp "/embed_lite_c_x64.o"))
                        (cat tmp "/embed_lite_c_x64.o")))
          (c-x64-full (compile-and-measure
                        (list "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/embed_wasm.aln"
+                             "--file" "lib/db/embed_wasm.aln"
                              "--out-obj" (cat tmp "/embed_wasm_x64.o"))
                        (cat tmp "/embed_wasm_x64.o")))
          (c-arm-lite (compile-and-measure
                        (list "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/embed_lite_c.aln"
+                             "--file" "lib/db/embed_lite_c.aln"
                              "--out-obj" (cat tmp "/embed_lite_c_arm64.o"))
                        (cat tmp "/embed_lite_c_arm64.o")))
          (c-arm-full (compile-and-measure
                        (list "--target" "aarch64-linux" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/embed_wasm.aln"
+                             "--file" "lib/db/embed_wasm.aln"
                              "--out-obj" (cat tmp "/embed_wasm_arm64.o"))
                        (cat tmp "/embed_wasm_arm64.o")))
          (c-dar-lite (compile-and-measure
                        (list "--target" "aarch64-apple-darwin" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/embed_lite_c.aln"
+                             "--file" "lib/db/embed_lite_c.aln"
                              "--out-obj" (cat tmp "/embed_lite_c_darwin.o"))
                        (cat tmp "/embed_lite_c_darwin.o")))
          (c-dar-full (compile-and-measure
                        (list "--target" "aarch64-apple-darwin" "--strict-types" "-O2" "--lib" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/embed_wasm.aln"
+                             "--file" "lib/db/embed_wasm.aln"
                              "--out-obj" (cat tmp "/embed_wasm_darwin.o"))
                        (cat tmp "/embed_wasm_darwin.o")))
          (e-x64-core (compile-and-measure
                        (list "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/aql.aln"
+                             "--file" "lib/db/aql.aln"
                              "--out-elf" (cat tmp "/aql_x64.elf"))
                        (cat tmp "/aql_x64.elf")))
          (e-x64-multi (compile-and-measure
                         (list "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
-                              "--file" "lib/exp/db/aql_multi.aln"
+                              "--file" "lib/db/aql_multi.aln"
                               "--out-elf" (cat tmp "/aql_multi_x64.elf"))
                         (cat tmp "/aql_multi_x64.elf")))
          (e-arm-core (compile-and-measure
                        (list "--target" "aarch64-linux" "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
-                             "--file" "lib/exp/db/aql.aln"
+                             "--file" "lib/db/aql.aln"
                              "--out-elf" (cat tmp "/aql_arm64.elf"))
                        (cat tmp "/aql_arm64.elf")))
          (e-arm-multi (compile-and-measure
                         (list "--target" "aarch64-linux" "--caps" "none" "--strict-types" "-O2" "--lib-dir" "lib"
-                              "--file" "lib/exp/db/aql_multi.aln"
+                              "--file" "lib/db/aql_multi.aln"
                               "--out-elf" (cat tmp "/aql_multi_arm64.elf"))
                         (cat tmp "/aql_multi_arm64.elf")))
          (sqljs-path (probe-sqljs-wasm))
@@ -208,22 +208,22 @@
          wasm-sec ",\n"
          "  \"c_abi_object\": {\n"
          (render-pair-section "x86_64_linux"
-                              "embed_lite_c" "lib/exp/db/embed_lite_c.aln" c-x64-lite
-                              "embed_wasm_full" "lib/exp/db/embed_wasm.aln" c-x64-full) ",\n"
+                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-x64-lite
+                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-x64-full) ",\n"
          (render-pair-section "aarch64_linux"
-                              "embed_lite_c" "lib/exp/db/embed_lite_c.aln" c-arm-lite
-                              "embed_wasm_full" "lib/exp/db/embed_wasm.aln" c-arm-full) ",\n"
+                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-arm-lite
+                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-arm-full) ",\n"
          (render-pair-section "aarch64_apple_darwin"
-                              "embed_lite_c" "lib/exp/db/embed_lite_c.aln" c-dar-lite
-                              "embed_wasm_full" "lib/exp/db/embed_wasm.aln" c-dar-full) "\n"
+                              "embed_lite_c" "lib/db/embed_lite_c.aln" c-dar-lite
+                              "embed_wasm_full" "lib/db/embed_wasm.aln" c-dar-full) "\n"
          "  },\n"
          "  \"aql_standalone_elf\": {\n"
          (render-pair-section "x86_64_linux"
-                              "aql_core" "lib/exp/db/aql.aln" e-x64-core
-                              "aql_multi_full" "lib/exp/db/aql_multi.aln" e-x64-multi) ",\n"
+                              "aql_core" "lib/db/aql.aln" e-x64-core
+                              "aql_multi_full" "lib/db/aql_multi.aln" e-x64-multi) ",\n"
          (render-pair-section "aarch64_linux"
-                              "aql_core" "lib/exp/db/aql.aln" e-arm-core
-                              "aql_multi_full" "lib/exp/db/aql_multi.aln" e-arm-multi) "\n"
+                              "aql_core" "lib/db/aql.aln" e-arm-core
+                              "aql_multi_full" "lib/db/aql_multi.aln" e-arm-multi) "\n"
          "  }\n"
          "}\n")))
 

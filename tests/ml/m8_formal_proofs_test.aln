@@ -2,23 +2,23 @@
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m8_formal_proofs_test.aln --run main
 
-(import exp.str :as strx)
-(import exp.sh :as sh)
-(import exp.sjson :as sjson)
-(import exp.ml.num :as num)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.shape :as shape)
-(import exp.ml.verify_num :as vnum)
-(import exp.ml.verify_pytree :as vpt)
-(import exp.ml.verify_gpu :as vgpu)
-(import exp.ml.gpu_fe :as fe)
-(import exp.ml.gpu_verify :as gv)
-(import exp.ml.gpu_bank_check :as gbc)
-(import exp.ml.simt_sim :as sim)
-(import exp.ml.flash_attn :as fa)
-(import exp.ml.kernels :as kr)
-(import exp.ml.tensor :as ten)
-(import exp.ml.pytree_uniq :as ptu)
+(import str :as strx)
+(import sh :as sh)
+(import sjson :as sjson)
+(import ml.num :as num)
+(import ml.bin_codec :as bc)
+(import ml.shape :as shape)
+(import ml.verify_num :as vnum)
+(import ml.verify_pytree :as vpt)
+(import ml.verify_gpu :as vgpu)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_verify :as gv)
+(import ml.gpu_bank_check :as gbc)
+(import ml.simt_sim :as sim)
+(import ml.flash_attn :as fa)
+(import ml.kernels :as kr)
+(import ml.tensor :as ten)
+(import ml.pytree_uniq :as ptu)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertion and utility helpers
@@ -120,20 +120,20 @@
 ;; Verify all 4 formal proof modules live via both --verify-native and Lean 4 --verify (0 sorry).
 (def test-formal-modules-live! ((tmp-dir str)) -> any (!io !fs !fs-ro !exec)
   (let* ((env-pairs (lean-env-pairs))
-         (t1 (verify-one-module! "lib/exp/ml/shape.aln" env-pairs))
-         (t2 (verify-one-module! "lib/exp/ml/verify_num.aln" env-pairs))
-         (t3 (verify-one-module! "lib/exp/ml/verify_pytree.aln" env-pairs))
-         (t4 (verify-one-module! "lib/exp/ml/verify_gpu.aln" env-pairs))
+         (t1 (verify-one-module! "lib/ml/shape.aln" env-pairs))
+         (t2 (verify-one-module! "lib/ml/verify_num.aln" env-pairs))
+         (t3 (verify-one-module! "lib/ml/verify_pytree.aln" env-pairs))
+         (t4 (verify-one-module! "lib/ml/verify_gpu.aln" env-pairs))
          (tot-c (fx+ (fx+ (nth 0 t1) (nth 0 t2)) (fx+ (nth 0 t3) (nth 0 t4))))
          (tot-t (fx+ (fx+ (nth 1 t1) (nth 1 t2)) (fx+ (nth 1 t3) (nth 1 t4))))
          (tot-v (fx+ (fx+ (nth 2 t1) (nth 2 t2)) (fx+ (nth 2 t3) (nth 2 t4))))
          (tot-k (fx+ (fx+ (nth 3 t1) (nth 3 t2)) (fx+ (nth 3 t3) (nth 3 t4))))
          (probe-path (sh/path-join tmp-dir "caps_none_probe.aln"))
-         (probe-src (cat "(import exp.ml.shape :as sh)\n"
-                         "(import exp.ml.verify_num :as vnum)\n"
-                         "(import exp.ml.verify_pytree :as vpt)\n"
-                         "(import exp.ml.verify_gpu :as vgpu)\n"
-                         "(import exp.ml.gpu_bank_check :as gbc)\n"
+         (probe-src (cat "(import ml.shape :as sh)\n"
+                         "(import ml.verify_num :as vnum)\n"
+                         "(import ml.verify_pytree :as vpt)\n"
+                         "(import ml.verify_gpu :as vgpu)\n"
+                         "(import ml.gpu_bank_check :as gbc)\n"
                          "(def main () -> i64\n"
                          "  (fx+ (sh/kv-cache-write-safe 4 8 32)\n"
                          "       (fx+ (vnum/f16-roundtrip 15360)\n"

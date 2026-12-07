@@ -20,18 +20,18 @@
 ;;;   ALIEN_LLAMA_BENCH             : path to upstream llama-bench binary.
 ;;;   ALIEN_LLAMA_QUANTIZE          : path to upstream llama-quantize binary.
 
-(import exp.str :as strx)
-(import exp.sjson :as sjson)
-(import exp.sh :as sh)
-(import exp.ml.bin_codec :as bc)
-(import exp.ml.runtime :as rt)
-(import exp.ml.tensor :as ten)
-(import exp.ml.ops :as ops)
-(import exp.ml.fuse_rt :as frt)
-(import exp.ml.gguf :as gg)
-(import exp.ml.infer_model :as mdl)
-(import exp.ml.quant :as qnt)
-(import exp.ml.static_gen :as sg)
+(import str :as strx)
+(import sjson :as sjson)
+(import sh :as sh)
+(import ml.bin_codec :as bc)
+(import ml.runtime :as rt)
+(import ml.tensor :as ten)
+(import ml.ops :as ops)
+(import ml.fuse_rt :as frt)
+(import ml.gguf :as gg)
+(import ml.infer_model :as mdl)
+(import ml.quant :as qnt)
+(import ml.static_gen :as sg)
 
 ;; ---------------------------------------------------------------------------
 ;; Assertions, numeric helpers, and daemon resolution

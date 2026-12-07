@@ -5,11 +5,11 @@
 ;;; Decoder ms/tok & tok/s (68 steps = 4 prefix + 64 generated tokens, CUDA-Graph-captured),
 ;;; Total 30s-clip transcription ms, Audio-Seconds per Wall-Second (xRT), and Peak VRAM (GiB).
 
-(import exp.str :as s)
-(import exp.sh :as sh)
-(import exp.ml.runtime :as rt)
-(import exp.ml.cuda_graph :as cg)
-(import exp.ml.whisper_serve :as wh)
+(import str :as s)
+(import sh :as sh)
+(import ml.runtime :as rt)
+(import ml.cuda_graph :as cg)
+(import ml.whisper_serve :as wh)
 
 ;; Looks up a flag value "--key val" in args, returning defv when absent.
 (def arg-opt ((args (list str)) (flag str) (defv str)) -> str

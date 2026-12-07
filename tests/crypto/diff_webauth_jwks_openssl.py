@@ -1,12 +1,12 @@
 #!/usr/bin/env python3
-"""Live OpenSSL 3.5+ differential oracle for exp.webauth / exp.webauth_jwks.
+"""Live OpenSSL 3.5+ differential oracle for webauth / webauth_jwks.
 
 Generates fresh RSA-2048, RSA-3072, P-256, P-384, P-521, and Ed25519 keys via
 OpenSSL, builds a live RFC 7517 JWKS document, signs compact JWTs across all 10
 supported asymmetric JWS algorithms (RS256/384/512, PS256/384/512, ES256/384/512,
 EdDSA) plus adversarial variants (tampered sig, wrong PSS salt, cross-alg key
 pinning, DER ECDSA), and verifies BOTH directions:
-  1. OpenSSL signs -> Alien `exp.webauth` verifies (x86-64 -O1/-O2/GC64K + AArch64 QEMU)
+  1. OpenSSL signs -> Alien `webauth` verifies (x86-64 -O1/-O2/GC64K + AArch64 QEMU)
   2. Alien `jwt-sign-es256` signs -> OpenSSL verifies the DER-re-encoded signature
 """
 
@@ -216,9 +216,9 @@ def main() -> int:
 
         # Also sign an ES256 JWT in Alien and print pubkey_hex + token for OpenSSL verification
         priv_hex = os.urandom(32).hex()
-        driver_src = f"""(import exp.webauth :as w)
-(import exp.crypto :as c)
-(import exp.x509_crypto :as xc)
+        driver_src = f"""(import webauth :as w)
+(import crypto :as c)
+(import x509_crypto :as xc)
 (import result :as r)
 
 (def- jwks-doc () -> str {aln_str(jwks_json)})
