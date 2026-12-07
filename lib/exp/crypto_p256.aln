@@ -790,19 +790,24 @@
   (def- jac-dbl4 ((p P256Pt)) -> P256Pt
     (jac-dbl (jac-dbl (jac-dbl (jac-dbl p)))))
 
-  ;; The odd scalar k' (k, or N - k when k is even) as five limbs, then the mask -1 when k was even (branch-free).
-  (def- comb-odd ((k32 str)) -> (values i64 i64 i64 i64 i64 i64)
+  ;; Mask -1 when the 32-byte big-endian scalar k32 is even, else 0 (branch-free).
+  (def- even-mask ((k32 str)) -> i64
+    (fx- (fxand (byte k32 31) 1) 1))
+
+  ;; The odd scalar k' (k, or N - k when k is even) as five limbs (branch-free).
+  (def- comb-odd ((k32 str)) -> (values i64 i64 i64 i64 i64)
     (fe-let* ()
-      ((kl (be32-limbs k32 0)) (even :s (fx- (fxand kl-0 1) 1)) (nk (sn-neg kl)) (ko (fe-csel even kl nk)))
-      (values ko even)))
+      ((kl (be32-limbs k32 0)) (nk (sn-neg kl)) (e :s (even-mask k32)))
+      (values (ct-sel e kl-0 nk-0) (ct-sel e kl-1 nk-1) (ct-sel e kl-2 nk-2) (ct-sel e kl-3 nk-3) (ct-sel e kl-4 nk-4))))
 
   ;; k*G for a 32-byte big-endian scalar 1 <= k < N as a projective point, in constant time. The partial
   ;; sums S_3 = A_3, S_2 = 16 S_3 + A_2, S_1 = 16 S_2 + A_1 are odd multiples of G of magnitude below 2^254,
   ;; so the Jacobian doublings and incomplete additions up to S_1 meet no exceptional case; only the final
   ;; 16 S_1 + A_0 (where 16 S_1 - A_0 may equal +-N) uses the complete projective addition.
   (def- comb-mul ((k32 str)) -> P256Pt
-    (bind ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64) (even i64)) (comb-odd k32)
-      (let* ((lo (comb-tbl-lo))
+    (bind ((k0 i64) (k1 i64) (k2 i64) (k3 i64) (k4 i64)) (comb-odd k32)
+      (let* ((even (even-mask k32))
+             (lo (comb-tbl-lo))
              (hi (comb-tbl-hi))
              (s2 (jac-add-ct (jac-dbl4 (comb-group lo hi k0 k1 k2 k3 k4 3)) (comb-group lo hi k0 k1 k2 k3 k4 2)))
              (s1 (jac-add-ct (jac-dbl4 s2) (comb-group lo hi k0 k1 k2 k3 k4 1)))
@@ -810,19 +815,20 @@
         (pt-let s0 x y z
           (fe-let* (x y z) ((yn (fe-neg y)) (yo (fe-csel even y yn))) (make-p256pt x yo z 0))))))
 
-  ;; Affine (x32 . y32) of k*G through the comb, for a 32-byte scalar 1 <= k < N.
+  ;; Test hook: affine (x32 . y32) of k*G through the comb for a 32-byte scalar 1 <= k < N, else ("" . "").
   (def p256-base-mul-comb ((k32 str)) -> (pair str str)
-    (proj->bytes (comb-mul k32)))
+    (if (p256-scalar-ok? k32) (proj->bytes (comb-mul k32)) (cons "" "")))
 
-  ;; Affine bytes of comb table entry (2m+1) * 2^(16j) * G (j = 0..15, m = 0..7).
+  ;; Test hook: affine bytes of comb table entry (2m+1) * 2^(16j) * G for j in 0..15, m in 0..7, else ("" . "").
   (def p256-comb-entry ((j i64) (m i64)) -> (pair str str)
-    (proj->bytes (if (fx< j 8)
-                   (tbl-point (comb-tbl-lo) (fx+ (fx* j 80) (fx* m 10)))
-                   (tbl-point (comb-tbl-hi) (fx+ (fx* (fx- j 8) 80) (fx* m 10))))))
+    (cond
+      ((or (fx< j 0) (fx> j 15) (fx< m 0) (fx> m 7)) (cons "" ""))
+      ((fx< j 8) (proj->bytes (tbl-point (comb-tbl-lo) (fx+ (fx* j 80) (fx* m 10)))))
+      (t (proj->bytes (tbl-point (comb-tbl-hi) (fx+ (fx* (fx- j 8) 80) (fx* m 10)))))))
 
-  ;; Affine bytes of the verification table entry (2i+1) * G for i = 0..31.
+  ;; Test hook: affine bytes of the verification table entry (2i+1) * G for i in 0..31, else ("" . "").
   (def p256-godd-entry ((i i64)) -> (pair str str)
-    (proj->bytes (tbl-point (godd-tbl) (fx* i 10))))
+    (if (or (fx< i 0) (fx> i 31)) (cons "" "") (proj->bytes (tbl-point (godd-tbl) (fx* i 10)))))
 
   ;; Masked projective point select: a when mask = 0, b when mask = -1.
   (def- pt-csel ((mask i64) (a P256Pt) (b P256Pt)) -> P256Pt
@@ -852,10 +858,13 @@
       (let* ((a1 (proj-add acc acc)) (a2 (proj-add a1 a1)) (a3 (proj-add a2 a2)) (a4 (proj-add a3 a3)))
         (ladder-loop tbl k32 (fx- i 1) (proj-add a4 (ladder-lookup tbl (nib k32 i) 0 (proj-identity)))))))
 
-  ;; Affine (x32 . y32) of k*G by the independent reference ladder (cross-check for the comb).
+  ;; Test hook: affine (x32 . y32) of k*G by the independent reference ladder (cross-check for the comb) for a
+  ;; 32-byte scalar 1 <= k < N, else ("" . "").
   (def p256-base-mul-ladder ((k32 str)) -> (pair str str)
-    (let ((g (tbl-point (godd-tbl) 0)))
-      (proj->bytes (ladder-loop (cons (proj-identity) (cons g (ladder-build g 2 g nil))) k32 63 (proj-identity)))))
+    (if (p256-scalar-ok? k32)
+      (let ((g (tbl-point (godd-tbl) 0)))
+        (proj->bytes (ladder-loop (cons (proj-identity) (cons g (ladder-build g 2 g nil))) k32 63 (proj-identity))))
+      (cons "" "")))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Scalar arithmetic modulo N on unboxed canonical limbs (Montgomery R = 2^260)
@@ -1078,7 +1087,7 @@
     (cond
       ((not (fx= (len priv32) 32)) (r/Err "x509_crypto: P-256 private key must be 32 bytes"))
       ((not (sn-in-range priv32)) (r/Err "x509_crypto: P-256 private scalar out of range"))
-      (t (let ((pt (p256-base-mul-comb priv32)))
+      (t (let ((pt (proj->bytes (comb-mul priv32))))
            (r/Ok (cat (bytes-byte 4) (car pt) (cdr pt)))))))
 
   ;; Advance the RFC 6979 HMAC-DRBG state after a rejected candidate v1 and retry with one fewer attempt.
