@@ -919,6 +919,18 @@
                               (i32-vec-set lut (- (i64-vec-ref uk i) base) sv))))
       (t (pq4-dense-build-row uk uk-bm us us-bm ut ut-bm min-tier base seg-cap (fx+ i 1) n lut))))
 
+  ;; Null-free PerfectHashJoin LUT build row loop (all 3 build bitmaps absent: zero per-row validity calls).
+  (def- pq4-dense-build-nn ((uk i64-vec) (us i32-vec) (ut i32-vec) (min-tier i64) (base i64) (seg-cap i64)
+                            (i i64) (n i64) (lut !i32-vec)) -> !i32-vec
+    (cond
+      ((fx>= i n) lut)
+      ((fx>= (i32-vec-ref ut i) min-tier)
+       (let* ((seg (i32-vec-ref us i))
+              (sv (if (and (fx>= seg 0) (fx< seg seg-cap)) seg -1)))
+         (pq4-dense-build-nn uk us ut min-tier base seg-cap (fx+ i 1) n
+                             (i32-vec-set lut (- (i64-vec-ref uk i) base) sv))))
+      (t (pq4-dense-build-nn uk us ut min-tier base seg-cap (fx+ i 1) n lut))))
+
   ;; Build PerfectHashJoin LUT across all users chunks.
   (def- pq4-dense-build-all ((chs (pvec c/DwChunk)) (ci i64) (nc i64)
                              (u-k i64) (u-s i64) (u-t i64) (min-tier i64) (base i64) (seg-cap i64)
@@ -931,8 +943,10 @@
              (uk (match kc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (us (match sc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
              (ut (match tc ((c/ChunkI32 d _) d) (_ (i32-vec-make 0 0))))
-             ((lut1 !i32-vec) (pq4-dense-build-row uk (c/dw-col-valid kc) us (c/dw-col-valid sc)
-                                                   ut (c/dw-col-valid tc) min-tier base seg-cap 0 (c/dwchunk-rows ch) lut)))
+             (kbm (c/dw-col-valid kc)) (sbm (c/dw-col-valid sc)) (tbm (c/dw-col-valid tc))
+             ((lut1 !i32-vec) (if (and (null kbm) (null sbm) (null tbm))
+                                (pq4-dense-build-nn uk us ut min-tier base seg-cap 0 (c/dwchunk-rows ch) lut)
+                                (pq4-dense-build-row uk kbm us sbm ut tbm min-tier base seg-cap 0 (c/dwchunk-rows ch) lut))))
         (pq4-dense-build-all chs (fx+ ci 1) nc u-k u-s u-t min-tier base seg-cap lut1))))
 
   ;; Compact context for parallel Q4 PerfectHashJoin worker (8 params in GPRs!).
@@ -961,6 +975,24 @@
                  ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref amtv i)))))
             (pq4-dense-in0 ctx lut uidv amtv (fx+ i 1) n c1 s1))
           (pq4-dense-in0 ctx lut uidv amtv (fx+ i 1) n cnts sums)))))
+
+  ;; Null-free parallel Q4 PerfectHashJoin loop for zone-boundary chunks (base 0, uid in-span, per-row ts >= t0 test).
+  (def- pq4-dense-ts0 ((ctx ParQ4DenseCtx) (lut i32-vec) (tsv i64-vec) (uidv i64-vec) (amtv f64-vec)
+                       (i i64) (n i64) (cnts !i64-vec) (sums !f64-vec)) -> (pair i64-vec f64-vec)
+    (cond
+      ((fx>= i n)
+       (pq4-dense-worker lut (parq4densectx-base ctx) (parq4densectx-span ctx)
+                         (parq4densectx-chs ctx) (fx+ (parq4densectx-ci ctx) 1) (parq4densectx-hi ctx)
+                         (parq4densectx-e-ts ctx) (parq4densectx-e-uid ctx) (parq4densectx-e-amt ctx) (parq4densectx-t0 ctx)
+                         cnts sums))
+      ((fx>= (i64-vec-ref tsv i) (parq4densectx-t0 ctx))
+       (let ((seg (i32-vec-ref lut (i64-vec-ref uidv i))))
+         (if (fx>= seg 0)
+           (let* (((c1 !i64-vec) (i64-vec-set cnts seg (fx+ (i64-vec-ref cnts seg) 1)))
+                  ((s1 !f64-vec) (f64-vec-set sums seg (f64+ (f64-vec-ref sums seg) (f64-vec-ref amtv i)))))
+             (pq4-dense-ts0 ctx lut tsv uidv amtv (fx+ i 1) n c1 s1))
+           (pq4-dense-ts0 ctx lut tsv uidv amtv (fx+ i 1) n cnts sums))))
+      (t (pq4-dense-ts0 ctx lut tsv uidv amtv (fx+ i 1) n cnts sums))))
 
   ;; General/nullable parallel Q4 PerfectHashJoin loop (checks wide 64-bit bounds + ALL 3 bitmaps!).
   (def- pq4-dense-gen ((ctx ParQ4DenseCtx) (lut i32-vec) (tsv i64-vec) (ts-bm (? i64-vec))
@@ -1006,10 +1038,14 @@
              (uidv (match uidc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0))))
              (amtv (match amtc ((c/ChunkF64 d _) d) (_ (s/dw-make-f64-vec 0 0.0))))
              (ctx (make-parq4densectx chs ci hi e-ts e-uid e-amt t0 base span)))
-        (if (and all-ge all-uid (fx= base 0) (null ts-bm) (null uid-bm) (null amt-bm))
-          (pq4-dense-in0 ctx lut uidv amtv 0 (c/dwchunk-rows ch) tc ts)
-          (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
-            (pq4-dense-gen ctx lut tsv ts-bm uidv uid-bm amtv amt-bm all-ge 0 (c/dwchunk-rows ch) tc ts))))))
+        (cond
+          ((and all-ge all-uid (fx= base 0) (null ts-bm) (null uid-bm) (null amt-bm))
+           (pq4-dense-in0 ctx lut uidv amtv 0 (c/dwchunk-rows ch) tc ts))
+          (t
+           (let ((tsv (match tsc ((c/ChunkI64 d _) d) (_ (i64-vec-make 0 0)))))
+             (if (and all-uid (fx= base 0) (null ts-bm) (null uid-bm) (null amt-bm))
+               (pq4-dense-ts0 ctx lut tsv uidv amtv 0 (c/dwchunk-rows ch) tc ts)
+               (pq4-dense-gen ctx lut tsv ts-bm uidv uid-bm amtv amt-bm all-ge 0 (c/dwchunk-rows ch) tc ts))))))))
 
   ;; Collect Q4 surviving chunks tagged: bit 0 = all ts >= t0, bit 1 = all uid in [base..hi] & 0 NULLs.
   (def- pq4-dense-surviving ((stripes (pvec c/DwStripe)) (si i64) (ns i64)
@@ -1039,10 +1075,12 @@
     (let* ((w (clamp-workers threads))
            (ust (c/dwtable-stripes users))
            (u-chs (all-table-chunks ust 0 (pvec-len ust) (pvec-empty)))
-           (n-qual (pq4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0)))
+           (bnds (if (fx<= seg-cap 0) (vec 0 0 nil) (pq4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0)))
+           ;; The dense LUT path needs no qualifying-row pre-count: an all -1 LUT already yields zero groups.
+           (n-qual (if (vec-ref bnds 2) 1 (pq4-count-qual-all u-chs 0 (pvec-len u-chs) u-uid u-seg u-tier min-tier 0))))
       (if (or (fx= n-qual 0) (fx<= seg-cap 0))
         (cons (i64-vec-make (if (fx> seg-cap 0) seg-cap 0) 0) (s/dw-make-f64-vec (if (fx> seg-cap 0) seg-cap 0) 0.0))
-        (let ((bnds (pq4-users-bounds ust 0 (pvec-len ust) u-uid nil 0 0)))
+        (progn
           (if (vec-ref bnds 2)
             (let* ((base (vec-ref bnds 0))
                    (hi (vec-ref bnds 1))

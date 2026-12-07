@@ -249,9 +249,6 @@
   (def- sum-i64-list ((xs (list i64)) (acc i64)) -> i64
     (if (null xs) acc (sum-i64-list (cdr xs) (fx+ acc (car xs)))))
 
-  (def- list->pvec-i64v ((xs (list i64-vec)) (acc (pvec i64-vec))) -> (pvec i64-vec)
-    (if (null xs) acc (list->pvec-i64v (cdr xs) (pvec-push acc (car xs)))))
-
   (def- list->pvec-cspair ((xs (list (pair i64-vec f64-vec))) (acc (pvec (pair i64-vec f64-vec)))) -> (pvec (pair i64-vec f64-vec))
     (if (null xs) acc (list->pvec-cspair (cdr xs) (pvec-push acc (car xs)))))
 
@@ -1359,7 +1356,7 @@
                         ((res/Ok ds)
                          (if (null ds) (res/Ok nil)
                            (res/Ok (sv/dw-vec-topn-rows (sf/dw-fast-dict-cnt-finalize (sf/dw-fast-dict-grp-merge ds 4096)) keys lim off))))))))))
-              ;; Compact Direct1 unfiltered fast path + Band-Local Top-K for COUNT(*) (CB_Q16) & (COUNT, SUM) (Q3_GRP50K, TPCH_GRP10K)!
+              ;; Compact Direct1 Top-K: SIMD merge for COUNT(*), band-local merge for (COUNT, SUM).
               (t
                (let* ((work (sv/dw-vec-collect-stripe-work tbl pred))
                       (nw0 (pvec-len work))
@@ -1371,19 +1368,15 @@
                                   (col-nonnull-st-p sts (pvec-ref gcs 0) 0 (pvec-len sts)))))
                  (cond
                    ((and d1-ok (fx= (av/dwgrpplan-na gpl) 1) (fx= (i64-vec-ref (av/dwgrpplan-kinds gpl) 0) 0)
-                         (fx= (p/dwsortkey-col (pvec-ref keys 0)) 1))
+                         (fx= (p/dwsortkey-col (pvec-ref keys 0)) 1) (fx< (c/dwtable-total-rows tbl) 2147483647))
                     (let* ((cap0 (av/dwgrpplan-cap0 gpl)) (min0 (av/dwgrpplan-min0 gpl)) (gcol (pvec-ref gcs 0))
                            (ranges (make-ranges 0 w nw0 nil))
                            (vs (pmap (lambda ((rg (pair i64 i64)))
                                        (sf/dw-fast-direct1-cnt-slice work (car rg) (cdr rg) gcol min0 cap0))
                                      ranges))
-                           (vpv (list->pvec-i64v vs (pvec-empty)))
                            (kcap (fx+ off lim)) (desc (p/dwsortkey-desc (pvec-ref keys 0)))
-                           (brgs (make-ranges 0 (clamp-workers w cap0) cap0 nil))
-                           (clists (pmap (lambda ((rg (pair i64 i64)))
-                                           (sf/dw-fast-band-merge-topn-cnt vpv (car rg) (cdr rg) kcap desc))
-                                         brgs)))
-                      (res/Ok (sf/dw-fast-merge-topn-cnt-cands clists min0 (av/dwgrpplan-gty0 gpl) desc lim off))))
+                           (cs (sf/dw-fast-topn-cnt vs kcap desc)))
+                      (res/Ok (sf/dw-fast-emit-topn-cnt cs min0 (av/dwgrpplan-gty0 gpl) lim off))))
                    ((and d1-ok (fx= (av/dwgrpplan-na gpl) 2)
                          (fx= (i64-vec-ref (av/dwgrpplan-kinds gpl) 0) 0)
                          (fx= (i64-vec-ref (av/dwgrpplan-kinds gpl) 1) 3)
