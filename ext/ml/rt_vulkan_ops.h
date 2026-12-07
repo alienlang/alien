@@ -63,7 +63,7 @@ typedef struct {
     uint64_t dispatches;
 } RtVulkanInfo;
 
-#define RT_VULKAN_KERNEL_COUNT 11
+#define RT_VULKAN_KERNEL_COUNT 15
 #define RT_VULKAN_MAX_ELEMS 0x7FFFFFFFu
 
 /* Lifecycle & diagnostics. rt_vulkan_init_ex loads `loader_path` (NULL = default probe order). */
@@ -132,6 +132,15 @@ typedef enum {
     RT_VULKAN_ID_I64 = 2
 } RtVulkanIdKind;
 
+/* 3D strided f32 copy, in elements (exact parity with RtMetalCopy3D):
+ *   dst[dst_off + i0*dst_s0 + i1*dst_s1 + i2] = src[src_off + i0*src_s0 + i1*src_s1 + i2]
+ * for i0 < n0, i1 < n1, i2 < n2. Destination addresses must be distinct (checked). */
+typedef struct {
+    uint32_t n0, n1, n2;
+    uint64_t src_off, src_s0, src_s1;
+    uint64_t dst_off, dst_s0, dst_s1;
+} RtVulkanCopy3D;
+
 RtVulkanStatus rt_vulkan_embed_f32(RtVulkanCtx *ctx, uint64_t h_table, uint64_t h_ids, uint64_t h_out,
                                    uint32_t T, uint32_t D, uint32_t V, RtVulkanIdKind id_kind);
 RtVulkanStatus rt_vulkan_q4_g32_gemv(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s,
@@ -140,6 +149,12 @@ RtVulkanStatus rt_vulkan_sdpa_f32(RtVulkanCtx *ctx, uint64_t h_q, uint64_t h_k, 
                                   uint64_t h_o, uint32_t B, uint32_t H, uint32_t H_kv,
                                   uint32_t Sq, uint32_t Sk, uint32_t Sk_cap, uint32_t D,
                                   float scale, bool causal);
+RtVulkanStatus rt_vulkan_cast_f32_to_f16(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n);
+RtVulkanStatus rt_vulkan_cast_f16_to_f32(RtVulkanCtx *ctx, uint64_t h_x, uint64_t h_y, uint32_t n);
+RtVulkanStatus rt_vulkan_copy_strided_f32(RtVulkanCtx *ctx, uint64_t h_src, uint64_t h_dst,
+                                          const RtVulkanCopy3D *c);
+RtVulkanStatus rt_vulkan_q4_g32_gemm(RtVulkanCtx *ctx, uint64_t h_a, uint64_t h_w, uint64_t h_s,
+                                     uint64_t h_c, uint32_t M, uint32_t N, uint32_t K, uint32_t group_size);
 
 /* Returns true iff every one of the T little-endian token ids at `ids` is in [0, V) (host-side guard). */
 bool rt_vulkan_embed_ids_ok(const void *ids, uint32_t T, uint32_t V, RtVulkanIdKind kind);
