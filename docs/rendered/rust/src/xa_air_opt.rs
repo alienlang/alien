@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 238 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1022,18 +1022,35 @@ pub fn xa_air_opt_fset_rt_p(rtn: Val) -> Val {
     )
 }
 
-/// The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
-/// name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
-/// `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
-/// targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+/// The set `ok` of value names plus every `val` parameter of a reachable non-entry block that each reachable incoming
+/// terminator edge feeds a name of the result: the greatest fixpoint over the reachable parameter graph, so a
+/// loop-carried parameter fed only by itself and `ok` names joins it while unreachable blocks and dead cycles never do.
+/// `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose targets take values
+/// outside terminator edges) or a `handler` block gets `ok` unchanged.
 pub fn xa_air_opt_edge_fed_params(blocks: Val, nb: Val, bps: Val, ok: Val) -> Val {
-    if (al_truthy(&(xa_air_opt_efp_bail_p(blocks, 0, nb))) ||
+    if ((nb <= 1) ||
+        al_truthy(&(xa_air_opt_efp_bail_p(blocks, 0, nb))) ||
         al_truthy(&(xa_air_opt_has_handler_p(blocks, 0, nb)))) {
         ok
     } else {
-        let cs = xa_air_opt_efp_cands(blocks, 1, nb, ok, HashMap::new());
-        let inc = xa_air_opt_efp_incoming(blocks, 0, nb, bps, HashMap::new());
-        xa_air_opt_efp_merge(map_keys(cs), xa_air_opt_efp_fix(map_keys(cs), cs, inc, ok, None), ok)
+        let rpo = xa_air_opt_rpo_dense(blocks, xa_air_opt_efp_bidx(blocks, 0, nb, HashMap::new()), None, None);
+        let cs = xa_air_opt_efp_cands(rpo, blocks, ok, HashMap::new());
+        if (cs.len() == 0) {
+            ok
+        } else {
+            let inc = xa_air_opt_efp_incoming(rpo, blocks, bps, HashMap::new());
+            xa_air_opt_efp_merge(map_keys(cs), xa_air_opt_efp_fix(map_keys(cs), cs, inc, ok, None), ok)
+        }
+    }
+}
+
+/// Block-name to index map over `blocks` from `b` to `nb`.
+// local
+fn xa_air_opt_efp_bidx(blocks: Val, b: Val, nb: Val, acc: Val) -> Val {
+    if (b >= nb) {
+        acc
+    } else {
+        xa_air_opt_efp_bidx(blocks, al_wrap((b + 1)), nb, map_put(acc, xa_air_blk_name(al_vec_ref(blocks, b)), b))
     }
 }
 
@@ -1064,13 +1081,15 @@ fn xa_air_opt_efp_catch_p(ins: Val, i: Val) -> Val {
     }
 }
 
-/// The `val` parameters of `blocks` from `b` not in `ok`, as a set.
+/// The `val` parameters of reachable non-entry blocks in `rpo` not in `ok`, as a set.
 // local
-fn xa_air_opt_efp_cands(blocks: Val, b: Val, nb: Val, ok: Val, acc: Val) -> Val {
-    if (b >= nb) {
+fn xa_air_opt_efp_cands(rpo: Val, blocks: Val, ok: Val, acc: Val) -> Val {
+    if rpo.is_none() {
         acc
+    } else if (head(rpo) == 0) {
+        xa_air_opt_efp_cands(tail(rpo), blocks, ok, acc)
     } else {
-        xa_air_opt_efp_cands(blocks, al_wrap((b + 1)), nb, ok, xa_air_opt_efp_cand_ps(xa_air_blk_params(al_vec_ref(blocks, b)), ok, acc))
+        xa_air_opt_efp_cands(tail(rpo), blocks, ok, xa_air_opt_efp_cand_ps(xa_air_blk_params(al_vec_ref(blocks, head(rpo))), ok, acc))
     }
 }
 
@@ -1086,14 +1105,14 @@ fn xa_air_opt_efp_cand_ps(ps: Val, ok: Val, acc: Val) -> Val {
     }
 }
 
-/// Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters).
+/// Map of each parameter to the operands the terminator edges of reachable blocks `rpo` pass it (`bps`: block parameters).
 // local
-fn xa_air_opt_efp_incoming(blocks: Val, b: Val, nb: Val, bps: Val, acc: Val) -> Val {
-    if (b >= nb) {
+fn xa_air_opt_efp_incoming(rpo: Val, blocks: Val, bps: Val, acc: Val) -> Val {
+    if rpo.is_none() {
         acc
     } else {
-        let term = xa_air_blk_term(al_vec_ref(blocks, b));
-        xa_air_opt_efp_incoming(blocks, al_wrap((b + 1)), nb, bps, (if term.is_none() { acc } else { xa_air_opt_efp_ops(xa_air_term_args(term), bps, acc) }))
+        let term = xa_air_blk_term(al_vec_ref(blocks, head(rpo)));
+        xa_air_opt_efp_incoming(tail(rpo), blocks, bps, (if term.is_none() { acc } else { xa_air_opt_efp_ops(xa_air_term_args(term), bps, acc) }))
     }
 }
 
@@ -1140,8 +1159,8 @@ fn xa_air_opt_efp_all_p(ops: Val, cs: Val, ok: Val) -> Val {
     }
 }
 
-/// Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
-/// until a pass drops nothing (`chg`). Returns the final candidate set.
+/// Greatest fixpoint: drops from `cs` each candidate of `ks` without incoming edges or with an incoming operand outside
+/// `ok` and `cs`, rescanning until a pass drops nothing (`chg`). Returns the final candidate set.
 // local
 fn xa_air_opt_efp_fix(ks: Val, cs: Val, inc: Val, ok: Val, chg: Val) -> Val {
     if ks.is_none() {
@@ -1150,7 +1169,10 @@ fn xa_air_opt_efp_fix(ks: Val, cs: Val, inc: Val, ok: Val, chg: Val) -> Val {
         } else {
             cs
         }
-    } else if al_truthy(&(xa_air_opt_efp_all_p(inc.get(head(ks)), cs, ok))) {
+    } else if al_truthy(&({
+        let ops = inc.get(head(ks));
+        (if pairp(ops) { xa_air_opt_efp_all_p(ops, cs, ok) } else { None })
+    })) {
         xa_air_opt_efp_fix(tail(ks), cs, inc, ok, chg)
     } else {
         xa_air_opt_efp_fix(tail(ks), map_del(cs, head(ks)), inc, ok, true)

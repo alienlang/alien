@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 237 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 238 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_air_opt_fx_wrap/1, xa_air_opt_pow2_exp_loop/3, xa_air_opt_pow2_exp/1, xa_air_opt_pow2_val/2, xa_air_opt_u64_lt/2, xa_air_opt_list_has_eq_p/2, xa_air_opt_facts_add/2, xa_air_opt_facts_merge/2, xa_air_opt_attrs_del_loop/3, xa_air_opt_attrs_set/3, xa_air_opt_attrs_del/2, xa_air_opt_fmap_empty/0, xa_air_opt_fmap_get/2, xa_air_opt_fmap_put/3, xa_air_opt_fmap_put_once/3, xa_air_opt_fmap_add/3, xa_air_opt_fmap_add_list/3, xa_air_opt_facts_inter_loop/3, xa_air_opt_fmap_inter_loop/4, xa_air_opt_lca_walk/7, xa_air_opt_fmap_inter_delta/6, xa_air_opt_join_limit/0, xa_air_opt_fmap_inter/2, xa_air_opt_pmap_empty/0, xa_air_opt_pmap_get/2, xa_air_opt_pmap_has_p/2, xa_air_opt_pmap_put/3, xa_air_opt_pmap_add/3, xa_air_opt_pmap_inter_delta/6, xa_air_opt_pmap_inter_keys/4, xa_air_opt_pmap_inter/2, xa_air_opt_subst_resolve/3, xa_air_opt_subst_blkref/2, xa_air_opt_subst_op/2, xa_air_opt_subst_ops/3, xa_air_opt_subst_facts_need_p/2, xa_air_opt_subst_facts/3, xa_air_opt_subst_inst/2, xa_air_opt_subst_insts_loop/5, xa_air_opt_subst_term/2, xa_air_opt_subst_insts_if_changed/4, xa_air_opt_subst_params_need_p/2, xa_air_opt_subst_params/2, xa_air_opt_subst_params_loop/3, xa_air_opt_apply_subst_blks/5, xa_air_opt_reg_params_vt/5, xa_air_opt_reg_dsts_vt/8, xa_air_opt_rebuild_blks_loop/8, xa_air_opt_rebuild_fn/2, xa_air_opt_rebuild_vt_loop/6, xa_air_opt_rebuild_fn_bi/3, xa_air_opt_int_in_list_p/2, xa_air_opt_ints_to_map/2, xa_air_opt_blk_succs_args/5, xa_air_opt_blk_succs_insts/7, xa_air_opt_rpo_has_hcase_p/2, xa_air_opt_fset_rt_p/1, xa_air_opt_edge_fed_params/4, xa_air_opt_has_handler_p/3, xa_air_opt_blk_succs_2/4, xa_air_opt_blk_succs_opt/3, xa_air_opt_blk_succs_gen/3, xa_air_opt_blk_succs/2, xa_air_opt_build_rpo_num/3, xa_air_opt_rpo_rank/2, xa_air_opt_rn_get/2, xa_air_opt_rn_has/2, xa_air_opt_rn_count/1, xa_air_opt_rn_map/2, xa_air_opt_succs_at/5, xa_air_opt_dense_cap/0, xa_air_opt_rpo_dense/4, xa_air_opt_blks_rpo_opt/3, xa_air_opt_blks_rpo/2, xa_air_opt_fn_rpo/1, xa_air_opt_blks_cfg_rpo/2, xa_air_opt_pri_loop/5, xa_air_opt_blks_pri/2, xa_air_opt_fn_cfg_rpo/1, xa_air_opt_remap_rpo/3, xa_air_opt_idm_table/4, xa_air_opt_idm_init/1, xa_air_opt_prune_renum_loop/8, xa_air_opt_prune_unreachable_with_rpo/3, xa_air_opt_prune_unreachable_core/2, xa_air_opt_prune_unreachable/1, xa_air_opt_inst_eff_with_info/2, xa_air_opt_inst_eff_mask/1, xa_air_opt_protected_op_p/1, xa_air_opt_dce_pure_fast_p/1, xa_air_opt_dce_droppable_p/2, xa_air_opt_all_dsts_unused_p/2, xa_air_opt_count_uses_ops/2, xa_air_opt_inc_vars_uses/2, xa_air_opt_dec_vars_uses/2, xa_air_opt_count_uses_insts/4, xa_air_opt_count_uses_blks/4, xa_air_opt_dec_uses_ops/2, xa_air_opt_dce_filter_rev/5, xa_air_opt_dce_copy_suffix/4, xa_air_opt_dce_rev_rpo_blks/5, xa_air_opt_dce_rev_idx_blks/5, xa_air_opt_dce_loop_st/3, xa_air_opt_dce_loop/2, xa_air_opt_h_kind_to_fact/1, xa_air_opt_h_fact_tag/1, xa_air_opt_h_facts_known_tag/1, xa_air_opt_h_facts_known_kind/1, xa_air_opt_h_kind_norm/1, xa_air_opt_h_vec_subkind_p/1, xa_air_opt_h_kind_tag/1, xa_air_opt_h_known_kind_p/1, xa_air_opt_h_kind_satisfy_p/2, xa_air_opt_h_fact_satisfy_p/2, xa_air_opt_h_facts_satisfy_p/2, xa_air_opt_h_kind_disjoint_p/2, xa_air_opt_h_fact_disjoint_p/2, xa_air_opt_h_facts_disjoint_p/2, xa_air_opt_h_facts_is_nil_p/1, xa_air_opt_h_facts_non_nil_p/1, xa_air_opt_h_note_cond_src/4, xa_air_opt_h_lowtag_test/2, xa_air_opt_h_facts_inst_class/4, xa_air_opt_h_facts_test_spec/4, xa_air_opt_h_facts_test_truth/3, xa_air_opt_h_facts_test_source/5, xa_air_opt_dce_rpo_loop_u/5, xa_air_opt_dce_rpo_loop/4, xa_air_opt_dce_with_rpo/3, xa_air_opt_dce_after_prune/2, xa_air_opt_dce_core/2, xa_air_opt_dce_fn/1, xa_air_opt_l_fmm_pred/1, xa_air_opt_l_fmm_def/3, xa_air_opt_l_fmm_diff/4, xa_air_opt_l_fmm_sel/5, xa_air_opt_l_fmm_put/5, xa_air_opt_l_fmm_path/2, xa_air_opt_l_fmm_at/2, xa_air_opt_l_fmm_set/3, xa_air_opt_l_fmm_arm/3, xa_air_opt_l_fmm_shape/5, xa_air_opt_l_fmm_dest/4, xa_air_opt_l_fmm_flow_args/4, xa_air_opt_l_fmm_flow_refs/5, xa_air_opt_l_fmm_flows/6, xa_air_opt_l_fmm_carried_p/7, xa_air_opt_l_fmm_reach/5, xa_air_opt_l_fmm_def_inst/3, xa_air_opt_l_fmm_base/4, xa_air_opt_l_fmm_imm/1, xa_air_opt_l_fmm_lin/5, xa_air_opt_l_fmm_lin_m/6, xa_air_opt_l_fmm_lin_memo/6, xa_air_opt_l_fmm_lin_name/6, xa_air_opt_l_fmm_lin_bin/7, xa_air_opt_l_fmm_lin_ok/1, xa_air_opt_l_fmm_lin_arith/3, xa_air_opt_l_fmm_lin_sum/3, xa_air_opt_l_fmm_lin_param/6, xa_air_opt_l_fmm_lin_in/9, xa_air_opt_l_fmm_lin_join/6, xa_air_opt_l_fmm_param_pos/3, xa_air_opt_l_fmm_edge_args/4, xa_air_opt_l_fmm_iv_step/5, xa_air_opt_l_fmm_all_in/6, xa_air_opt_l_fmm_steps/7, xa_air_opt_l_fmm_addr/4, xa_air_opt_l_fmm_blk_stores/7, xa_air_opt_l_fmm_mem_scan/7, xa_air_opt_l_fmm_loads/7, xa_air_opt_l_fmm_var_names/2, xa_air_opt_l_fmm_lag_p/5, xa_air_opt_l_fmm_any_lag_p/6, xa_air_opt_l_fmm_mem_carried_p/6, xa_air_opt_l_fmm_match/4, xa_air_opt_l_fmm_rewrite/3, xa_air_opt_l_fmm_fresh/3, xa_air_opt_l_fmm_scan/8, xa_air_opt_l_fminmax_fn/1, xa_air_opt_l_dp_count_ops/3, xa_air_opt_l_dp_count_insts/5, xa_air_opt_l_dp_pred_counts/5, xa_air_opt_l_dp_after_p/4, xa_air_opt_l_dp_plain_i64_p/2, xa_air_opt_l_dp_eq_pair/4, xa_air_opt_l_dp_noncall_nogc_p/2, xa_air_opt_l_dp_nogc_call_p/2, xa_air_opt_l_dp_ptr_key/1, xa_air_opt_l_dp_add_key/1, xa_air_opt_l_dp_subst_inst/3, xa_air_opt_l_dp_subst_term/3, xa_air_opt_l_dp_add_meta/5, xa_air_opt_l_dp_u32_op_p/3, xa_air_opt_l_dp_i64_op_p/2, xa_air_opt_l_dp_insts/9, xa_air_opt_l_dp_subst_bref/3, xa_air_opt_l_dp_push_edge/5, xa_air_opt_l_dp_term/6, xa_air_opt_l_dp_rpo/7, xa_air_opt_l_dom_prop_fn/1]).
 -export_type([xa_air_opt_int_list/0, xa_air_opt_str_list/0, xa_air_opt_use_map/0, xa_air_opt_str_set/0, xa_air_opt_int_set/0, xa_air_opt_str_map/0]).
@@ -1246,18 +1246,33 @@ xa_air_opt_fset_rt_p(Rtn) ->
         (Rtn =:= "rt_ffi_write_f64") orelse
         (Rtn =:= "rt_ffi_write_f32")).
 
-%% The set `ok` of value names plus every `val` parameter of a non-entry block that each incoming terminator edge feeds a
-%% name of the result: the greatest fixpoint over the parameter graph, so a loop-carried parameter fed only by itself and
-%% `ok` names joins it. `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose
-%% targets take values outside terminator edges) or a `handler` block gets `ok` unchanged.
+%% The set `ok` of value names plus every `val` parameter of a reachable non-entry block that each reachable incoming
+%% terminator edge feeds a name of the result: the greatest fixpoint over the reachable parameter graph, so a
+%% loop-carried parameter fed only by itself and `ok` names joins it while unreachable blocks and dead cycles never do.
+%% `bps` maps block names to parameter lists. A function with an `h.case` or `h.catch.enter` (whose targets take values
+%% outside terminator edges) or a `handler` block gets `ok` unchanged.
 xa_air_opt_edge_fed_params(Blocks, Nb, Bps, Ok) ->
-    case (al_truthy(xa_air_opt_efp_bail_p(Blocks, 0, Nb)) orelse
+    case ((Nb =< 1) orelse
+        al_truthy(xa_air_opt_efp_bail_p(Blocks, 0, Nb)) orelse
         al_truthy(xa_air_opt_has_handler_p(Blocks, 0, Nb))) of
         true -> Ok;
         false ->
-            Cs = xa_air_opt_efp_cands(Blocks, 1, Nb, Ok, #{}),
-            Inc = xa_air_opt_efp_incoming(Blocks, 0, Nb, Bps, #{}),
-            xa_air_opt_efp_merge(maps:keys(Cs), xa_air_opt_efp_fix(maps:keys(Cs), Cs, Inc, Ok, nil), Ok)
+            Rpo = xa_air_opt_rpo_dense(Blocks, xa_air_opt_efp_bidx(Blocks, 0, Nb, #{}), nil, nil),
+            Cs = xa_air_opt_efp_cands(Rpo, Blocks, Ok, #{}),
+            case (al_len(Cs) =:= 0) of
+                true -> Ok;
+                false ->
+                    Inc = xa_air_opt_efp_incoming(Rpo, Blocks, Bps, #{}),
+                    xa_air_opt_efp_merge(maps:keys(Cs), xa_air_opt_efp_fix(maps:keys(Cs), Cs, Inc, Ok, nil), Ok)
+            end
+    end.
+
+%% Block-name to index map over `blocks` from `b` to `nb`.
+% local
+xa_air_opt_efp_bidx(Blocks, B, Nb, Acc) ->
+    case (B >= Nb) of
+        true -> Acc;
+        false -> xa_air_opt_efp_bidx(Blocks, al_wrap((B + 1)), Nb, al_put(Acc, xa_air_blk_name(al_at(Blocks, B)), B))
     end.
 
 %% True when a block of `blocks` from `b` holds an `h.case` or `h.catch.enter`.
@@ -1289,19 +1304,20 @@ xa_air_opt_efp_catch_p(Ins, I) ->
         end
     end.
 
-%% The `val` parameters of `blocks` from `b` not in `ok`, as a set.
+%% The `val` parameters of reachable non-entry blocks in `rpo` not in `ok`, as a set.
 % local
-xa_air_opt_efp_cands(Blocks, B, Nb, Ok, Acc) ->
-    case (B >= Nb) of
+xa_air_opt_efp_cands(Rpo, Blocks, Ok, Acc) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
         true -> Acc;
-        false ->
-            xa_air_opt_efp_cands(
+        false -> case (al_car(Rpo) =:= 0) of
+            true -> xa_air_opt_efp_cands(al_cdr(Rpo), Blocks, Ok, Acc);
+            false -> xa_air_opt_efp_cands(
+                al_cdr(Rpo),
                 Blocks,
-                al_wrap((B + 1)),
-                Nb,
                 Ok,
-                xa_air_opt_efp_cand_ps(xa_air_blk_params(al_at(Blocks, B)), Ok, Acc)
+                xa_air_opt_efp_cand_ps(xa_air_blk_params(al_at(Blocks, al_car(Rpo))), Ok, Acc)
             )
+        end
     end.
 
 %% xa-air-opt-efp-cands over one parameter list.
@@ -1315,17 +1331,16 @@ xa_air_opt_efp_cand_ps(Ps, Ok, Acc) ->
         end
     end.
 
-%% Map of each parameter to the operands the terminator edges of `blocks` from `b` pass it (`bps`: block parameters).
+%% Map of each parameter to the operands the terminator edges of reachable blocks `rpo` pass it (`bps`: block parameters).
 % local
-xa_air_opt_efp_incoming(Blocks, B, Nb, Bps, Acc) ->
-    case (B >= Nb) of
+xa_air_opt_efp_incoming(Rpo, Blocks, Bps, Acc) ->
+    case (Rpo =:= nil orelse Rpo =:= []) of
         true -> Acc;
         false ->
-            Term = xa_air_blk_term(al_at(Blocks, B)),
+            Term = xa_air_blk_term(al_at(Blocks, al_car(Rpo))),
             xa_air_opt_efp_incoming(
+                al_cdr(Rpo),
                 Blocks,
-                al_wrap((B + 1)),
-                Nb,
                 Bps,
                 case (Term =:= nil orelse Term =:= []) of
                     true -> Acc;
@@ -1388,8 +1403,8 @@ xa_air_opt_efp_all_p(Ops, Cs, Ok) ->
         end
     end.
 
-%% Greatest fixpoint: drops from `cs` each candidate of `ks` with an incoming operand outside `ok` and `cs`, rescanning
-%% until a pass drops nothing (`chg`). Returns the final candidate set.
+%% Greatest fixpoint: drops from `cs` each candidate of `ks` without incoming edges or with an incoming operand outside
+%% `ok` and `cs`, rescanning until a pass drops nothing (`chg`). Returns the final candidate set.
 % local
 xa_air_opt_efp_fix(Ks, Cs, Inc, Ok, Chg) ->
     case (Ks =:= nil orelse Ks =:= []) of
@@ -1397,7 +1412,14 @@ xa_air_opt_efp_fix(Ks, Cs, Inc, Ok, Chg) ->
             true -> xa_air_opt_efp_fix(maps:keys(Cs), Cs, Inc, Ok, nil);
             false -> Cs
         end;
-        false -> case al_truthy(xa_air_opt_efp_all_p(maps:get(al_car(Ks), Inc, nil), Cs, Ok)) of
+        false -> case al_truthy(begin
+            Ops = maps:get(al_car(Ks), Inc, nil),
+            case (is_list(Ops) andalso Ops =/= []) of
+                true ->
+                    xa_air_opt_efp_all_p(Ops, Cs, Ok);
+                false -> nil
+            end
+        end) of
             true -> xa_air_opt_efp_fix(al_cdr(Ks), Cs, Inc, Ok, Chg);
             false -> xa_air_opt_efp_fix(al_cdr(Ks), maps:remove(al_car(Ks), Cs), Inc, Ok, true)
         end
