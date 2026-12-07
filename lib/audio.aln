@@ -275,13 +275,11 @@
   (def- int-pcm ((p pcm/Pcm) (ch i64) (frames i64) (v i64-vec)) -> pcm/Pcm
     (pcm/make-pcm (pcm/pcm-rate p) ch (pcm/pcm-bits p) (pcm/pcm-container p) frames nil v (pcm/empty-f64) 0))
 
-  ;; Copies n integer lanes directly (#505 writable-BCE).
-  (def- copy-i64 ((v i64-vec) (out !i64-vec) (i i64) (n i64)) -> !i64-vec
-    (if (fx>= i n) out (copy-i64 v (i64-vec-set out i (i64-vec-ref v i)) (fx+ i 1) n)))
+  ;; Fresh copy of the first n integer lanes as one bounds-checked bulk copy.
+  (def- head-i64 ((v i64-vec) (n i64)) -> i64-vec (vec-take v n))
 
-  ;; Copies n float lanes directly (#505 writable-BCE).
-  (def- copy-f64 ((v f64-vec) (out !f64-vec) (i i64) (n i64)) -> !f64-vec
-    (if (fx>= i n) out (copy-f64 v (f64-vec-set out i (f64-vec-ref v i)) (fx+ i 1) n)))
+  ;; Fresh copy of the first n float lanes as one bounds-checked bulk copy.
+  (def- head-f64 ((v f64-vec) (n i64)) -> f64-vec (vec-take v n))
 
   ;; Sum of the integer lanes of frame f.
   (def- frame-sum ((v i64-vec) (base i64) (c i64) (ch i64) (acc i64)) -> i64
@@ -331,10 +329,10 @@
           (float-pcm p 1 n (cond ((fx= ch 1) (mix-float-1 v out 0 n))
                                  ((fx= ch 2) (mix-float-2 v out 0 n))
                                  (t (mix-float v out 0 n 0 ch (f64 ch))))))
-        (let ((v (pcm/pcm-samples p)) ((out !i64-vec) (i64-vec-make n 0)))
-          (int-pcm p 1 n (cond ((fx= ch 1) (copy-i64 v out 0 n))
-                               ((fx= ch 2) (mix-int-2 v out 0 n))
-                               (t (mix-int v out 0 n ch (fxshr ch 1)))))))))
+        (let ((v (pcm/pcm-samples p)))
+          (int-pcm p 1 n (if (fx= ch 1) (head-i64 v n)
+                           (let (((out !i64-vec) (i64-vec-make n 0)))
+                             (if (fx= ch 2) (mix-int-2 v out 0 n) (mix-int v out 0 n ch (fxshr ch 1))))))))))
 
   ;; Stereo integer channel extraction (#505 multi-affine writable-BCE).
   (def- take-int-2 ((v i64-vec) (out !i64-vec) (f i64) (n i64) (c i64)) -> !i64-vec
@@ -362,10 +360,10 @@
       (let ((n (pcm/pcm-frames p)) (ch (pcm/pcm-channels p)))
         (split-loop p (fx- c 1)
                     (cons (if (pcm/pcm-float p)
-                            (float-pcm p 1 n (cond ((fx= ch 1) (copy-f64 (pcm/pcm-fsamples p) (f64-vec-make n 0.0) 0 n))
+                            (float-pcm p 1 n (cond ((fx= ch 1) (head-f64 (pcm/pcm-fsamples p) n))
                                                    ((fx= ch 2) (take-float-2 (pcm/pcm-fsamples p) (f64-vec-make n 0.0) 0 n c))
                                                    (t (take-float (pcm/pcm-fsamples p) (f64-vec-make n 0.0) 0 n c ch))))
-                            (int-pcm p 1 n (cond ((fx= ch 1) (copy-i64 (pcm/pcm-samples p) (i64-vec-make n 0) 0 n))
+                            (int-pcm p 1 n (cond ((fx= ch 1) (head-i64 (pcm/pcm-samples p) n))
                                                  ((fx= ch 2) (take-int-2 (pcm/pcm-samples p) (i64-vec-make n 0) 0 n c))
                                                  (t (take-int (pcm/pcm-samples p) (i64-vec-make n 0) 0 n c ch)))))
                           acc)))))
@@ -399,12 +397,12 @@
           ((not (same-shape qs (car qs))) (res/Err "audio: channels must be integer mono with equal rate, depth and length"))
           ((not (all-valid qs)) (res/Err "audio: inconsistent Pcm"))
           ((fx> (pcm/pcm-frames (car qs)) (fx/ (pcm/max-lanes) (len qs))) (res/Err "audio: merged audio exceeds the vector size limit"))
-          (t (let* ((q0 (car qs)) (n (pcm/pcm-frames q0)) (ch (len qs))
-                    ((out !i64-vec) (i64-vec-make (fx* n ch) 0)))
+          (t (let* ((q0 (car qs)) (n (pcm/pcm-frames q0)) (ch (len qs)))
                (res/Ok (int-pcm q0 ch n
-                                (cond ((fx= ch 1) (copy-i64 (pcm/pcm-samples q0) out 0 n))
-                                      ((fx= ch 2) (merge-int-2 out (pcm/pcm-samples q0) (pcm/pcm-samples (car (cdr qs))) 0 n))
-                                      (t (merge-int out qs 0 n ch)))))))))
+                                (if (fx= ch 1) (head-i64 (pcm/pcm-samples q0) n)
+                                  (let (((out !i64-vec) (i64-vec-make (fx* n ch) 0)))
+                                    (if (fx= ch 2) (merge-int-2 out (pcm/pcm-samples q0) (pcm/pcm-samples (car (cdr qs))) 0 n)
+                                      (merge-int out qs 0 n ch))))))))))
 
   ;; True when every Pcm is internally consistent.
   (def- all-valid ((qs (list pcm/Pcm))) -> bool
