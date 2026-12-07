@@ -5263,8 +5263,11 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                             else:
                                 if pairp(al_at(ra64, 3)):
                                     xav_print_lines(al_at(ra64, 3))
+                                cl = xcl_selftest()
                                 if (al_at(ra64, 0) is None):
                                     return (None, ("AArch64 MIR verification failed: " + str(al_at(ra64, 4))))
+                                elif (head(cl) is None):
+                                    return (None, ("CT leaf auditor unit failed: " + tail(cl)))
                                 else:
-                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4))), al_at(renc, 1))
+                                    return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4)) + " ct_leaf_units=" + tail(cl)), al_at(renc, 1))
 

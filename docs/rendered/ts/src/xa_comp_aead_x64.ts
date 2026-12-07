@@ -1402,7 +1402,8 @@ function xaAeadPolyBlk(acc: unknown, base: unknown, disp: unknown, bmi2: unknown
 
 /**
  * Emit a padded Poly1305 pass over `rsi` bytes at `rcx` (16-byte blocks, then a zero-padded final block built at
- * `[rsp + 896]`); label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
+ * `[rsp + 896]` through the up-counting index rdi < rsi, so every stack store has a provable 16-byte bound);
+ * label prefix `p` (advances rcx, clobbers rsi, rdi, rax, rdx, r8..r10).
  */
 // local
 function xaAeadPolyBuf(acc: unknown, p: unknown): unknown {
@@ -1419,15 +1420,17 @@ function xaAeadPolyBuf(acc: unknown, p: unknown): unknown {
   );
   const a2 = xaAsm(
     xaAeadStq(xaAeadStq(a1, 4n, 896n, 0n), 4n, 904n, 0n),
-    movRr(7n, 4n),
-    addRi(7n, 896n),
+    xorRr(7n, 7n),
     label((p + "_cp")),
     movzxRm8(0n, 1n, 0n),
-    movMr8(7n, 0n, 0n),
+    movRr(8n, 4n),
+    addRi(8n, 896n),
+    addRr(8n, 7n),
+    movMr8(8n, 0n, 0n),
     addRi(1n, 1n),
     addRi(7n, 1n),
-    subRi(6n, 1n),
-    jcc("ne", (p + "_cp"))
+    cmpRr(7n, 6n),
+    jcc("b", (p + "_cp"))
   );
   return xaAsm(xaAeadPolyBlk(a2, 4n, 896n, null), label((p + "_done")));
 }
