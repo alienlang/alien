@@ -1,0 +1,297 @@
+;;; Plane-wave transfer matrices for ducts, Webster horns and passive shunt resonators.
+(module exp.acoust_duct
+  (import result :as r)
+  (import exp.acoust_room :as policy)
+  (import exp.ml.math_pure :as m)
+  (import exp.geo_ellipsoid :as geo)
+  (export DuctSegment Transfer acoust-cylinder acoust-horn acoust-stub acoust-helmholtz-branch
+          acoust-helmholtz acoust-pipe-mode acoust-radiation acoust-duct-tmm
+          acoust-transfer-values acoust-transfer-multiply acoust-input-impedance acoust-transmission-loss)
+
+  ;; Segment-specific dimensions are validated together before private accessors are used.
+  (struct DuctSegment (kind sym) (l f64) (a f64) (b f64) (loss f64))
+  ;; ABCD is complex, row-major; divide both rows by homogeneous scale s to recover ABCD.
+  (struct Transfer (upper Row) (lower Row) (s f64))
+  ;; Small rows use raw binary64 storage; ordinary reader vectors are not valid rows.
+  (struct Row (ar f64) (ai f64) (br f64) (bi f64))
+  ;; Internal complex scalars avoid intermediate vector workspaces.
+  (struct Z (re f64) (im f64))
+
+  ;; Narrow only after validating the underlying representation.
+  (def- (narrow a b) ((x a)) -> b (let ((i 1)) (vec-ref (vec 0 x) i)))
+  ;; Pack complex lane outputs as binary64 rather than generic elements.
+  (defmacro fvec (&rest xs) `(f64-vec-from-list (list ,@xs)))
+  ;; Squaring an operand evaluates it once.
+  (defmacro sq (x) `(let ((u# ,x)) (f64* u# u#)))
+  ;; Add four terms with explicit binary64 evaluation order.
+  (defmacro sum4 (a b c d) `(f64+ (f64+ (f64+ ,a ,b) ,c) ,d))
+  ;; Absolute value is ordered and preserves NaN.
+  (defmacro absf (x) `(let ((u# ,x)) (if (f64< u# 0.0) (f64- 0.0 u#) u#)))
+  ;; Ordered comparisons leave NaNs outside validated bounds.
+  (defmacro f64<= (x y) `(let ((a# ,x) (b# ,y)) (or (f64< a# b#) (f64= a# b#))))
+  ;; Use the same ordered comparison with reversed operands.
+  (defmacro f64>= (x y) `(let ((a# ,x) (b# ,y)) (f64<= b# a#)))
+  ;; Physical scales are limited to keep intermediate powers representable.
+  (def- scale? ((x f64)) -> bool (and (f64>= x 1e-15) (f64<= x 1e15)))
+  ;; A common finite domain covers nonnegative loss and frequency.
+  (def- nonneg? ((x f64)) -> bool (and (f64>= x 0.0) (f64<= x 1e15)))
+  ;; Handles values near either end of the exponent range.
+  (def- finite? ((x f64)) -> bool (f64= (f64- x x) 0.0))
+  ;; Complex magnitude with scaling before squaring.
+  (def- mag ((x f64) (y f64)) -> f64
+    (let* ((a (absf x)) (b (absf y)) (s (if (f64> a b) a b)))
+      (if (f64= s 0.0) 0.0 (f64* s (f64sqrt (f64+ (sq (f64/ a s)) (sq (f64/ b s))))))))
+  ;; Fixed-order sum of two complex products, without FMA assumptions.
+  (def- zmadd ((ar f64) (ai f64) (br f64) (bi f64) (cr f64) (ci f64) (dr f64) (di f64)) -> Z
+    (make-z (f64+ (f64- (f64* ar br) (f64* ai bi)) (f64- (f64* cr dr) (f64* ci di)))
+            (f64+ (f64+ (f64* ar bi) (f64* ai br)) (f64+ (f64* cr di) (f64* ci dr)))))
+  ;; Centralize construction after ordinary arithmetic has produced two validated rows.
+  (def- transfer ((ar f64) (ai f64) (br f64) (bi f64) (cr f64) (ci f64) (dr f64) (di f64) (s f64)) -> Transfer
+    (make-transfer (make-row ar ai br bi) (make-row cr ci dr di) s))
+  ;; Read A's real lane from the checked upper row.
+  (defmacro transfer-ar (q) `(row-ar (transfer-upper ,q)))
+  ;; Read A's imaginary lane from the checked upper row.
+  (defmacro transfer-ai (q) `(row-ai (transfer-upper ,q)))
+  ;; Read B's real lane from the checked upper row.
+  (defmacro transfer-br (q) `(row-br (transfer-upper ,q)))
+  ;; Read B's imaginary lane from the checked upper row.
+  (defmacro transfer-bi (q) `(row-bi (transfer-upper ,q)))
+  ;; Read C's real lane from the checked lower row.
+  (defmacro transfer-cr (q) `(row-ar (transfer-lower ,q)))
+  ;; Read C's imaginary lane from the checked lower row.
+  (defmacro transfer-ci (q) `(row-ai (transfer-lower ,q)))
+  ;; Read D's real lane from the checked lower row.
+  (defmacro transfer-dr (q) `(row-br (transfer-lower ,q)))
+  ;; Read D's imaginary lane from the checked lower row.
+  (defmacro transfer-di (q) `(row-bi (transfer-lower ,q)))
+  ;; Identity maps the load pressure and volume velocity directly to the input.
+  (def- identity () -> Transfer (transfer 1.0 0.0 0.0 0.0 0.0 0.0 1.0 0.0 1.0))
+  ;; Check the boxed layout and raw lane storage independently before any typed read.
+  (def- (transfer-layout? a) ((raw a)) -> bool
+    (and (transfer-p raw)
+      (let (((q (vec a)) (narrow raw))) (and (row-p (at q 1)) (row-p (at q 2)) (f64p (at q 3))))))
+  ;; Reject indeterminate all-zero matrices, overflowing products, and invalid scales.
+  (def- (valid-transfer? a) ((raw a)) -> bool
+    (and (transfer-layout? raw)
+      (let (((t0 Transfer) (narrow raw)))
+        (and (finite? (transfer-ar t0)) (finite? (transfer-ai t0))
+             (finite? (transfer-br t0)) (finite? (transfer-bi t0))
+             (finite? (transfer-cr t0)) (finite? (transfer-ci t0))
+             (finite? (transfer-dr t0)) (finite? (transfer-di t0))
+             (finite? (transfer-s t0)) (f64>= (transfer-s t0) 0.0)
+             (or (not (f64= (transfer-ar t0) 0.0)) (not (f64= (transfer-ai t0) 0.0))
+                 (not (f64= (transfer-br t0) 0.0)) (not (f64= (transfer-bi t0) 0.0))
+                 (not (f64= (transfer-cr t0) 0.0)) (not (f64= (transfer-ci t0) 0.0))
+                 (not (f64= (transfer-dr t0) 0.0)) (not (f64= (transfer-di t0) 0.0)))))))
+  ;; Apply the same geometry and passivity checks on construction and use.
+  (def- fields? ((kind sym) (l f64) (a f64) (b f64) (loss f64)) -> bool
+    (and (scale? l) (scale? a) (nonneg? loss)
+         (cond ((or (eq kind 'cone) (eq kind 'exponential) (eq kind 'helmholtz)) (scale? b))
+           ((or (eq kind 'cylinder) (eq kind 'stub)) (f64= b 0.0)) (t nil))))
+  ;; A boxed record with a reader-visible tag may still contain ill-typed slots.
+  (def- (segment? a) ((raw a)) -> bool
+    (and (ductsegment-p raw)
+      (let (((v0 (vec a)) (narrow raw)))
+        (and (symbolp (at v0 1)) (f64p (at v0 2)) (f64p (at v0 3)) (f64p (at v0 4)) (f64p (at v0 5))
+          (let (((s DuctSegment) (narrow raw)))
+            (fields? (ductsegment-kind s) (ductsegment-l s) (ductsegment-a s) (ductsegment-b s) (ductsegment-loss s)))))))
+  ;; Construct a segment only after all packed fields have their physical meanings checked.
+  (def- segment ((kind sym) (l f64) (a f64) (b f64) (loss f64)) -> (r/Result DuctSegment str)
+    (if (fields? kind l a b loss) (r/Ok (make-ductsegment kind l a b loss)) (r/Err "acoustics: invalid duct geometry or loss")))
+  ;; Uniform duct with optional amplitude attenuation in nepers per metre.
+  (def acoust-cylinder ((length f64) (area f64) (loss f64)) -> (r/Result DuctSegment str)
+    (segment 'cylinder length area 0.0 loss))
+  ;; Webster horn with linear or exponential radius and positive end areas.
+  (def acoust-horn ((profile sym) (length f64) (inlet f64) (outlet f64)) -> (r/Result DuctSegment str)
+    (if (or (eq profile 'cone) (eq profile 'exponential)) (segment profile length inlet outlet 0.0)
+      (r/Err "acoustics: unsupported horn profile")))
+  ;; Lossless closed-end side stub; volume velocity at its remote end is zero.
+  (def acoust-stub ((length f64) (area f64)) -> (r/Result DuctSegment str) (segment 'stub length area 0.0 0.0))
+  ;; Lumped shunt neck plus cavity, with an optional nonnegative series resistance.
+  (def acoust-helmholtz-branch ((neck-area f64) (volume f64) (effective-length f64) (resistance f64)) -> (r/Result DuctSegment str)
+    (segment 'helmholtz effective-length neck-area volume resistance))
+  ;; Resonance from the series mass and compliance, expressed in hertz.
+  (def acoust-helmholtz ((neck-area f64) (volume f64) (effective-length f64) (speed f64)) -> (r/Result f64 str)
+    (if (and (scale? neck-area) (scale? volume) (scale? effective-length) (scale? speed))
+      (r/Ok (f64* (f64/ speed 6.283185307179586) (f64sqrt (f64/ neck-area (f64* volume effective-length)))))
+      (r/Err "acoustics: invalid Helmholtz geometry or wave speed")))
+  ;; Plane-wave resonances of ideal pipes, with one-based mode index and no end correction.
+  (def acoust-pipe-mode ((boundary sym) (mode int) (length f64) (speed f64)) -> (r/Result f64 str)
+    (if (and (fixnump mode) (fx>= mode 1) (fx<= mode 33554432) (scale? length) (scale? speed))
+      (cond ((eq boundary 'open-open) (r/Ok (f64* (f64 mode) (f64/ speed (f64* 2.0 length)))))
+        ((eq boundary 'closed-open) (r/Ok (f64* (f64 (fx- (fx* 2 mode) 1)) (f64/ speed (f64* 4.0 length)))))
+        (t (r/Err "acoustics: unsupported pipe boundaries"))) (r/Err "acoustics: invalid pipe dimensions or mode")))
+
+  ;; Exact cardinal trigonometry for frequencies specified as integer quarter wavelengths.
+  (def- phase ((turns f64)) -> (values f64 f64)
+    (if (and (f64>= turns 0.0) (f64< turns 1.125899906842624e15))
+      (let* ((j (f64->int turns)) (u (f64- turns (f64 j)))
+             (x (f64* 1.5707963267948966 u))
+             (c (if (f64= u 0.0) 1.0 (m/cos x))) (s (if (f64= u 0.0) 0.0 (m/sin x))))
+        (case (fxand j 3) ((0) (values c s)) ((1) (values (f64* -1.0 s) c))
+          ((2) (values (f64* -1.0 c) (f64* -1.0 s))) (else (values s (f64* -1.0 c)))))
+      (let ((x (f64* 1.5707963267948966 turns))) (values (m/cos x) (m/sin x)))))
+  ;; cosh(gamma L) and sinh(gamma L) use a decaying exponential; factor out exp(alpha L) at large loss.
+  (def- cylinder ((l f64) (z0 f64) (loss f64) (freq f64) (speed f64)) -> Transfer
+    (bind (c s) (phase (f64/ freq (f64/ speed (f64* 4.0 l))))
+      (if (f64= loss 0.0)
+        (transfer c 0.0 0.0 (f64* z0 s) 0.0 (f64/ s z0) c 0.0 1.0)
+        (let* ((u (f64* loss l)) (scaled (f64> u 10.0)) (e (m/exp (f64* -1.0 u)))
+               (neg (if scaled (sq e) e)) (pos (if scaled 1.0 (m/exp u)))
+               (sh (if (f64< u 1e-5) (f64* u (f64+ 1.0 (f64/ (sq u) 6.0))) (f64* 0.5 (f64- pos neg))))
+               (ch (f64* 0.5 (f64+ pos neg)))
+               (ar (f64* ch c)) (ai (f64* sh s)) (br (f64* sh c)) (bi (f64* ch s)))
+          (transfer ar ai (f64* z0 br) (f64* z0 bi) (f64/ br z0) (f64/ bi z0) ar ai (if scaled e 1.0))))))
+  ;; Evaluate cosine and sinc of a possibly imaginary phase from its signed square.
+  (def- wave ((y f64)) -> (values f64 f64)
+    (cond ((f64< (absf y) 1e-8)
+           (values (f64+ 1.0 (f64* y (f64+ -0.5 (f64/ y 24.0))))
+                   (f64+ 1.0 (f64* y (f64+ -0.16666666666666666 (f64/ y 120.0))))))
+      ((f64> y 0.0) (let ((x (f64sqrt y))) (values (m/cos x) (f64/ (m/sin x) x))))
+      (t (let* ((x (f64sqrt (f64* -1.0 y))) (a (m/exp x)) (b (m/exp (f64* -1.0 x))))
+           (values (f64* 0.5 (f64+ a b)) (f64/ (f64* 0.5 (f64- a b)) x))))))
+  ;; Resolve cos(x)-sinc(x) when rounding either term separately would lose the difference.
+  (def- cone-delta ((y f64) (c f64) (s f64)) -> f64
+    (if (f64< y 1e-4)
+      (f64* y (f64+ -0.3333333333333333 (f64* y (f64- 0.03333333333333333 (f64/ y 840.0)))))
+      (f64- c s)))
+  ;; Compute the conical transfer without subtracting nearly equal scaled pressure terms.
+  (def- conical ((ratio f64) (l f64) (k f64) (arho f64)) -> Transfer
+    (let* ((y (sq (f64* k l))) (h0 (f64/ (f64- ratio 1.0) l)) (h1 (f64/ h0 ratio)))
+      (bind (c s) (wave y)
+        (let* ((d (cone-delta y c s)) (w (f64* l s))
+               (flow (f64- (f64* (sq k) w) (f64* (f64* h0 h1) (f64* l d)))))
+          (transfer (f64+ s (f64* ratio d)) 0.0 0.0 (f64* arho w)
+            0.0 (f64/ flow arho) (f64+ s (f64/ d ratio)) 0.0 1.0)))))
+  ;; Below cutoff, cosh(x)-|u|*sinh(x)/x = exp(-x) - (|u|-x)*sinh(x)/x.
+  ;; Rationalizing |u|-x preserves the small residual even when |u| and x round to the same number.
+  (def- exponential-diag ((ratio f64) (u f64) (phase2 f64) (y f64) (c f64) (s f64)) -> (values f64 f64)
+    (if (f64< y 0.0)
+      (let* ((a (absf u)) (x (f64sqrt (f64- 0.0 y))) (delta (f64/ phase2 (f64+ a x)))
+             (expands (f64> u 0.0)) (scale (if expands ratio (f64/ 1.0 ratio)))
+             (e (m/exp delta)) (down (f64- e (f64* (f64* delta scale) s)))
+             (up (f64/ (f64+ c (f64* a s)) scale)))
+        (if expands (values down up) (values up down)))
+      (values (f64* ratio (f64- c (f64* u s))) (f64/ (f64+ c (f64* u s)) ratio))))
+  ;; Webster's transformed pressure Rp has constant potential for an exponential radius.
+  (def- exponential ((ratio f64) (l f64) (k f64) (arho f64)) -> Transfer
+    (let* ((u (m/log ratio)) (w (f64* k l)) (b (absf u)) (y (f64* (f64- w b) (f64+ w b))))
+      (bind (c s) (wave y)
+        (bind (a d) (exponential-diag ratio u (sq w) y c s)
+          (let ((v0 (f64* l s)))
+            (transfer a 0.0 0.0 (f64* arho v0) 0.0 (f64/ (f64* (sq k) v0) arho) d 0.0 1.0))))))
+  ;; Dispatch to the two cancellation-aware forms after preserving the exact DC limit.
+  (def- horn ((shape sym) (l f64) (a0 f64) (a1 f64) (omega f64) (rho f64) (speed f64)) -> Transfer
+    (if (f64= omega 0.0) (identity)
+      (let* ((ratio (f64sqrt (f64/ a1 a0))) (k (f64/ omega speed))
+             (arho (f64/ (f64* omega rho) (f64sqrt (f64* a0 a1)))))
+        (if (eq shape 'exponential) (exponential ratio l k arho) (conical ratio l k arho)))))
+  ;; Normalize the shunt's denominator to preserve exact lossless poles as s=0 rather than NaN.
+  (def- shunt ((re f64) (im f64) (den f64)) -> Transfer (transfer den 0.0 0.0 0.0 re im den 0.0 den))
+  ;; Branch impedance Z=R+i*omega*M*(1-(f0/f)^2), using a cancellation-free difference of squares.
+  (def- helm-step ((s DuctSegment) (freq f64) (omega f64) (rho f64) (speed f64)) -> Transfer
+    (let* ((a (ductsegment-a s)) (l (ductsegment-l s)) (volume (ductsegment-b s))
+           (f0 (f64* (f64/ speed 6.283185307179586) (f64sqrt (f64/ a (f64* volume l)))))
+           (mass (f64/ (f64* rho l) a))
+           (x (f64* (f64* omega mass) (f64* (f64/ (f64- freq f0) freq) (f64+ 1.0 (f64/ f0 freq)))))
+           (re (ductsegment-loss s)) (norm (mag re x)))
+      (cond ((f64= norm 0.0) (shunt 0.0 -1.0 0.0))
+            ((not (finite? norm)) (identity))
+            ((f64>= norm 1.0) (let ((z (f64/ 1.0 norm))) (shunt (f64* (f64/ re norm) z) (f64* (f64/ x norm) (f64* -1.0 z)) 1.0)))
+            (t (shunt (f64/ re norm) (f64/ (f64* -1.0 x) norm) norm)))))
+  ;; Build a segment's matrix at one frequency; pressure/flow uses the e^(+i*omega*t) convention.
+  (def- step ((s DuctSegment) (freq f64) (rho f64) (speed f64)) -> Transfer
+    (let* ((kind (ductsegment-kind s)) (l (ductsegment-l s)) (a (ductsegment-a s))
+           (z0 (f64/ (f64* rho speed) a)) (omega (f64* 6.283185307179586 freq)))
+      (cond ((eq kind 'cylinder) (cylinder l z0 (ductsegment-loss s) freq speed))
+        ((f64= freq 0.0) (identity))
+        ((eq kind 'stub)
+          (bind (co si) (phase (f64/ freq (f64/ speed (f64* 4.0 l))))
+            (shunt 0.0 (f64/ (if (f64< co 0.0) (f64* -1.0 si) si) z0) (absf co))))
+        ((eq kind 'helmholtz) (helm-step s freq omega rho speed))
+        (t (horn kind l a (ductsegment-b s) omega rho speed)))))
+
+  ;; Pack arbitrary named lanes of the left and right operands for an ABCD product cell.
+  (defmacro cell (a b ar ai br bi cr ci dr di)
+    `(zmadd (,ar ,a) (,ai ,a) (,br ,b) (,bi ,b) (,cr ,a) (,ci ,a) (,dr ,b) (,di ,b)))
+  ;; Multiply homogeneous transfer matrices in physical cascade order.
+  (def- multiply ((a Transfer) (b Transfer)) -> Transfer
+    (let* ((x (cell a b transfer-ar transfer-ai transfer-ar transfer-ai transfer-br transfer-bi transfer-cr transfer-ci))
+           (y (cell a b transfer-ar transfer-ai transfer-br transfer-bi transfer-br transfer-bi transfer-dr transfer-di))
+           (z (cell a b transfer-cr transfer-ci transfer-ar transfer-ai transfer-dr transfer-di transfer-cr transfer-ci))
+           (w (cell a b transfer-cr transfer-ci transfer-br transfer-bi transfer-dr transfer-di transfer-dr transfer-di)))
+      (transfer (z-re x) (z-im x) (z-re y) (z-im y) (z-re z) (z-im z) (z-re w) (z-im w) (f64* (transfer-s a) (transfer-s b)))))
+  ;; Expose an auditable matrix product while keeping unchecked storage constructors private.
+  (def (acoust-transfer-multiply a b) ((x a) (y b)) -> (r/Result Transfer str)
+    (if (and (valid-transfer? x) (valid-transfer? y))
+      (let ((z (multiply (narrow x) (narrow y))))
+        (if (valid-transfer? z) (r/Ok z) (r/Err "acoustics: indeterminate or overflowing cascade")))
+      (r/Err "acoustics: invalid transfer matrix")))
+  ;; Compact output retains the ninth scale lane, including zero for a lossless pole.
+  (def (acoust-transfer-values a) ((raw a)) -> (r/Result f64-vec str)
+    (if (valid-transfer? raw)
+      (let (((a0 Transfer) (narrow raw)))
+        (r/Ok (fvec (transfer-ar a0) (transfer-ai a0) (transfer-br a0) (transfer-bi a0) (transfer-cr a0)
+                    (transfer-ci a0) (transfer-dr a0) (transfer-di a0) (transfer-s a0))))
+      (r/Err "acoustics: invalid transfer matrix")))
+  ;; Check the whole input vector before reading any nominal segment field in the computation.
+  (def- (segments? a) ((xs (vec a)) (i i64) (n i64)) -> bool
+    (or (fx= i n) (and (segment? (at xs i)) (segments? xs (fx+ i 1) n))))
+  ;; Evaluate each segment exactly once per requested frequency.
+  (def- (cascade a) ((xs (vec a)) (i i64) (n i64) (f f64) (rho f64) (speed f64) (acc Transfer)) -> (r/Result Transfer str)
+    (if (fx= i n) (r/Ok acc)
+      (let ((next (multiply acc (step (narrow (at xs i)) f rho speed))))
+        (if (valid-transfer? next) (cascade xs (fx+ i 1) n f rho speed next)
+          (r/Err "acoustics: indeterminate or overflowing duct cascade")))))
+  ;; Compute inlet-to-outlet transfer at one frequency; at most 4096 serial segments.
+  (def (acoust-duct-tmm a b) ((segments (vec a)) (freq f64) (rho f64) (speed f64) (lim b)) -> (r/Result Transfer str)
+    (let ((n (len segments)))
+      (if (and (nonneg? freq) (scale? rho) (scale? speed) (fx<= n 4096)
+               (policy/acoust-workspace? lim (fx+ n 1) 9) (segments? segments 0 n))
+        (cascade segments 0 n freq rho speed (identity)) (r/Err "acoustics: invalid duct, frequency or budget"))))
+
+  ;; Use normalized complex division to avoid squaring extreme denominator lanes.
+  (def- divide ((a Z) (b Z)) -> (r/Result f64-vec str)
+    (let* ((x (z-re b)) (y (z-im b)) (p (absf x)) (q (absf y)) (s (if (f64> p q) p q)))
+      (if (not (and (finite? s) (f64> s 0.0))) (r/Err "acoustics: impedance pole or indeterminate load")
+        (let* ((u (f64/ x s)) (v0 (f64/ y s)) (d (f64+ (sq u) (sq v0)))
+               (a0 (f64/ (z-re a) s)) (a1 (f64/ (z-im a) s))
+               (re (f64/ (f64+ (f64* a0 u) (f64* a1 v0)) d)) (im (f64/ (f64- (f64* a1 u) (f64* a0 v0)) d)))
+          (if (and (finite? re) (finite? im)) (r/Ok (fvec re im)) (r/Err "acoustics: nonfinite input impedance"))))))
+  ;; Use the exact impedance-limit expression for a closed end instead of an infinite scalar load.
+  (def (acoust-input-impedance a) ((raw a) (end sym) (re f64) (im f64)) -> (r/Result f64-vec str)
+    (if (not (and (valid-transfer? raw) (nonneg? re) (finite? im) (f64<= (absf im) 1e100)))
+      (r/Err "acoustics: invalid transfer matrix or passive load")
+      (let (((x Transfer) (narrow raw)))
+        (cond ((eq end 'closed) (divide (make-z (transfer-ar x) (transfer-ai x)) (make-z (transfer-cr x) (transfer-ci x))))
+          ((eq end 'open) (divide (make-z (transfer-br x) (transfer-bi x)) (make-z (transfer-dr x) (transfer-di x))))
+          ((eq end 'load)
+           (divide (zmadd (transfer-ar x) (transfer-ai x) re im (transfer-br x) (transfer-bi x) 1.0 0.0)
+                   (zmadd (transfer-cr x) (transfer-ci x) re im (transfer-dr x) (transfer-di x) 1.0 0.0)))
+          (t (r/Err "acoustics: unsupported termination"))))))
+  ;; Power transmission loss between matched real ports; None represents an ideal transmission zero.
+  (def (acoust-transmission-loss a) ((raw a) (zin f64) (zout f64)) -> (r/Result (r/Option f64) str)
+    (if (not (and (valid-transfer? raw) (scale? zin) (scale? zout))) (r/Err "acoustics: invalid transfer matrix or port impedance")
+      (let* (((x Transfer) (narrow raw)) (z (f64sqrt (f64/ zout zin)))
+             (t0 (f64sqrt (f64* zout zin))) (s (transfer-s x))
+             (a (sum4 (f64* z (transfer-ar x)) (f64/ (transfer-br x) t0) (f64* t0 (transfer-cr x)) (f64/ (transfer-dr x) z)))
+             (b (sum4 (f64* z (transfer-ai x)) (f64/ (transfer-bi x) t0) (f64* t0 (transfer-ci x)) (f64/ (transfer-di x) z)))
+             (den (f64* 0.5 (mag a b))))
+        (cond ((not (and (finite? den) (f64> den 0.0))) (r/Err "acoustics: indeterminate power transmission"))
+              ((f64= s 0.0) (r/Ok (r/None)))
+              (t (r/Ok (r/Some (f64* 8.685889638065037 (f64- (m/log den) (m/log s))))))))))
+
+  ;; Causal approximation to Levine-Schwinger for an unflanged circular opening (plane-wave region).
+  (def acoust-radiation ((radius f64) (freq f64) (rho f64) (speed f64)) -> (r/Result f64-vec str)
+    (if (not (and (scale? radius) (nonneg? freq) (scale? rho) (scale? speed))) (r/Err "acoustics: invalid radiation parameters")
+      (let* ((ka (f64/ (f64* 6.283185307179586 (f64* freq radius)) speed))
+             (z0 (f64/ (f64* rho speed) (f64* 3.141592653589793 (sq radius)))))
+        (if (f64> ka 1.5) (r/Err "acoustics: radiation model valid through ka=1.5")
+          (let* ((x (f64/ ka 1.2266)) (u (sq x)) (n 1.50454756)
+                 (logarg (if (f64< u 1e-8) (f64* u (f64- 1.0 (f64* 0.5 u))) (m/log (f64+ 1.0 u))))
+                 (arg (f64* n (geo/geo-atan x))) (lr (f64* -0.5 (f64* n logarg)))
+                 (amp (m/exp lr)) (b (f64* amp (m/sin arg))) (a (f64* amp (m/cos arg)))
+                 (d (f64+ (sq (f64+ 1.0 a)) (sq b)))
+                 (diff (if (f64< (absf lr) 1e-8) (f64* (f64* -2.0 lr) (f64+ 1.0 lr)) (f64- 1.0 (sq amp)))))
+            (r/Ok (fvec (f64* z0 (f64/ diff d)) (f64* z0 (f64/ (f64* 2.0 b) d)))))))))
+  )
