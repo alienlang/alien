@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 142 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 146 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xan_t18a_bform_p/1, xan_t18a_desugar/1, xan_t18a_new_pat_p/1, xan_t18a_ty_class/2, xan_t18a_cm/2, xan_t18a_ty_split/5, xan_t18a_pat_p/1, xan_t18a_vc_match_pat/7, xan_t18a_dg_p/1, xan_t18a_real_guard_p/2, xan_t18a_guard_ests/5, xan_t18a_typed_cls_p/1, xan_t18a_pat_head_p/1, xan_t18a_expr_head_p/1, xan_t18a_t15_arms_p/1, xan_t18a_t15_match/4, xan_t18a_vc_srec/6]).
 
@@ -2146,7 +2146,7 @@ xan_t18a_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, TrustInv) ->
         false -> case (al_car(Pat) =:= '__xt18a_ty') of
             true -> Ty = al_car(al_cdr(al_car(al_cdr(Pat)))),
             xan_let_ok(
-                (c(xan_t18a_ty_class(Ty, Genv)))(sp(xan_t18a_ty_split(c, Ty, Sv, Sk0, St))),
+                (c(xan_t18a_ty_class(Ty, Genv)))(cs(xan_t18a_bool_cases(Sv, Sk0, St)), sp(xan_t18a_ty_split_sts(c, Ty, Sv, Sk0, cs, nil, nil))),
                 xan_t18a_ty_subs(al_nth(2, Pat), al_at(sp, 0), Env, Genv, TrustInv, nil, al_at(sp, 1))
             );
             false -> case (al_car(Pat) =:= '__xt18a_srec') of
@@ -2168,6 +2168,67 @@ xan_t18a_vc_match_pat(Pat, Sv, Sk0, Env, St, Genv, TrustInv) ->
             end
         end
     end.
+
+%% Type pattern split over several states: `(cons t (vec matched-values fall-states))` as `xan-t18a-ty-split`.
+% local
+xan_t18a_ty_split_sts(C, Ty, Sv, Sk0, Sts, Macc, Facc) ->
+    case (Sts =:= nil orelse Sts =:= []) of
+        true -> al_cons(true, al_vec([Macc, Facc]));
+        false ->
+            xan_let_ok(
+                (r(xan_t18a_ty_split(C, Ty, Sv, Sk0, al_car(Sts))))(),
+                xan_t18a_ty_split_sts(
+                    C,
+                    Ty,
+                    Sv,
+                    Sk0,
+                    al_cdr(Sts),
+                    xan_append_fast(Macc, al_at(r, 0)),
+                    xan_append_fast(Facc, al_at(r, 1))
+                )
+            )
+    end.
+
+%% Case split of a validated scrutinee with a `bool` member (a validated `bool` is exactly `t` or `nil`): the value is
+%% `t` (symbol tag), `nil` (null tag) or, when other members remain, neither (tagged by those members when each has a
+%% disjoint tag), so the `t` and `nil` arms of a typed match each close their half. An unvalidated value is not split.
+% local
+xan_t18a_bool_cases(Sv, Sk0, St) ->
+    Ms = case al_truthy(xan_utd_p(Sk0)) of
+        true -> nil;
+        false -> xan_t18a_members(xan_t18a_base(Sk0))
+    end,
+    case (not al_truthy(member(bool, Ms))) of
+        true -> [true | [St]];
+        false ->
+            Root = xan_vc_narrow_root_vid(Sv, al_at(St, 1)),
+            Others = xan_t18a_filter(fun(M) -> (not (M =:= bool)) end, Ms),
+            Tags = xan_t18a_no_tags(Others, xan_list_map(fun(M_1) -> no end, Others), nil),
+            Rest = xan_t18a_bool_ne(Sv, Root, St),
+            Rs = case (Others =:= nil orelse Others =:= []) of
+                true -> nil;
+                false -> case (Tags =:= nil orelse Tags =:= []) of
+                    true -> [Rest];
+                    false -> xan_list_map(fun(Tg) -> xan_st_assert_val_tag_eq(Rest, Root, Tg) end, Tags)
+                end
+            end,
+            xan_vc_prune_states(
+                [xan_t18a_bool_is(Sv, Root, xan_st_true_id(), 3, St) | al_cons(xan_t18a_bool_is(Sv, Root, xan_st_false_id(), 14, St), Rs)],
+                nil
+            )
+    end.
+
+%% State where the scrutinee (its narrowed view and root term alike, one runtime value) is the boolean term `b`.
+% local
+% -spec xan_t18a_bool_is(any(), any(), integer(), integer(), any()) -> any().
+xan_t18a_bool_is(Sv, Root, B, Tag, St) ->
+    xan_st_assert_val_tag_eq(xan_st_add_teq(xan_st_add_teq(St, Sv, B), Root, B), Root, Tag).
+
+%% State where the scrutinee is neither `t` nor `nil`.
+% local
+xan_t18a_bool_ne(Sv, Root, St) ->
+    S1 = xan_st_add_tne(xan_st_add_tne(St, Sv, xan_st_true_id()), Sv, xan_st_false_id()),
+    xan_st_add_tne(xan_st_add_tne(S1, Root, xan_st_true_id()), Root, xan_st_false_id()).
 
 %% The inner pattern of a type pattern on every narrowed value.
 %% A value narrowed to a data type is expanded into its variants first, as the ADT match does for its scrutinee.

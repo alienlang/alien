@@ -1714,10 +1714,10 @@ compile-time and runtime performance round.
   constrained blanket impl is still refused. Separately compiled units also resolve a trait method called directly
   on a sibling function's result (`(read-key (mk-mem) "k")` with `mk-mem` returning `(dyn Source)` from another
   unit), because Pass B now reads the result types of sibling `xif-sig` stubs, associated-type bindings and effect
-  parameters included. The `t20_dyn_ergo_*` regression cases cover all four. Still open: a sibling unit's nullary
-  constructor gets no marker (it fails closed with the previous diagnostic), and a dyn type binding an associated
-  type, returned by a function in the trait's own unit, still reads as `any` in another unit even through a typed
-  binder (as before this wave; it works when the packing function lives in a third unit).
+  parameters included. The `t20_dyn_ergo_*` regression cases cover all four. Wave-T21 Track 6 closed the two
+  cross-unit follow-ups: a sibling unit's generated nullary constructor takes the marker too (its interface stub
+  carries the tag-only body as proof, so a user definition of that name never qualifies), and a dyn type binding an
+  associated type keeps its type when the trait's own unit returns it (`t21_papercuts_dyn_xu_live`).
 
 ## 14. Documentation Updates
 

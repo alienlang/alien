@@ -1007,7 +1007,9 @@ xa_chk_push_proper_exprs(Xs, Istop, Acc) ->
         end
     end.
 
-%% Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
+%% Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols. A
+%% `#(...)` vector literal in a refinement predicate (the `__xa_vec_lit` form, or a vector object from the daemon's
+%% reader) has only its elements checked: data, and the holes of a quasiquoted template.
 xa_chk_decl_loop(Dstk) ->
     case (Dstk =:= nil orelse Dstk =:= []) of
         true -> true;
@@ -1022,9 +1024,17 @@ xa_chk_decl_loop(Dstk) ->
                 end;
                 false -> case al_truthy(xa_sym_type_quote_p(D)) of
                     true -> xa_chk_decl_loop(Rem);
-                    false -> case (is_list(D) andalso D =/= []) of
-                        true -> xa_chk_decl_loop(xa_chk_push_list(D, Rem));
-                        false -> xa_chk_decl_loop(Rem)
+                    false -> case ((is_list(D) andalso D =/= []) andalso
+                        is_atom(al_car(D)) andalso
+                        (al_str(al_car(D)) =:= "__xa_vec_lit")) of
+                        true -> xa_chk_decl_loop(xa_chk_push_list(al_cdr(D), Rem));
+                        false -> case (is_tuple(D) andalso element(1, D) =:= al_vec) of
+                            true -> xa_chk_decl_loop(xa_append_fast(xa_qq_vec_to_list(D, (al_len(D) - 1), nil), Rem));
+                            false -> case (is_list(D) andalso D =/= []) of
+                                true -> xa_chk_decl_loop(xa_chk_push_list(D, Rem));
+                                false -> xa_chk_decl_loop(Rem)
+                            end
+                        end
                     end
                 end
             end

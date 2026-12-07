@@ -3140,7 +3140,11 @@ export function xaTrSeedLoop(forms: unknown, ctx: unknown): unknown {
         return xaTrSeedLoop(tail(forms), xaAvlPut(("mk:make-" + low), low, xaAvlPut(("ty:" + low), low, ctx)));
       } else if ((al_equal(hn, "__xa_data_meta") && stringp(nth(1n, f)))) {
         const low = stringDowncase(nth(1n, f));
-        return xaTrSeedLoop(tail(forms), xaTrSeedVariants((pairp(tail(tail(tail(f)))) ? nth(3n, f) : null), low, xaAvlPut(("ty:" + low), low, ctx)));
+        return xaTrSeedLoop(tail(forms), xaTrxuSeedVfields(
+          f,
+          low,
+          xaTrSeedVariants((pairp(tail(tail(tail(f)))) ? nth(3n, f) : null), low, xaAvlPut(("ty:" + low), low, xaTrCollectDmeta(f, ctx)))
+        ));
       } else {
         return xaTrSeedLoop(tail(forms), ctx);
       }

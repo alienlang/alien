@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 346 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 347 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 from typing import TypeVar
 " + string_join(all_tvs = TypeVar("" + string_join(all_tvs")
@@ -735,6 +735,8 @@ def xar_t15_map_record_items(xs, f):
 def xar_t15_subst(ty, bs):
     if symbolp(ty):
         return al_map_get_or(bs, xar_t15_bind_key(ty), ty)
+    elif al_truthy(xar_t15_quoted_p(ty)):
+        return ty
     elif al_truthy(xar_t15_record_p(ty)):
         return cons(head(ty), xar_t15_map_record_items(tail(ty), (lambda x: xar_t15_subst(x, bs))))
     elif pairp(ty):
@@ -804,6 +806,12 @@ def xar_t15_find_binding(xs, name):
     else:
         return xar_t15_find_binding(tail(xs), name)
 
+# True for a quoted singleton symbol type `'circle`: a literal that names no alias or type variable, even when it
+# case-folds to an alias name (matching it as a reference recursed through `(type Circle (record (:kind 'circle)))`).
+# local
+def xar_t15_quoted_p(x) -> bool:
+    return (pairp(x) and al_eq(head(x), sym("quote")))
+
 # Match checked constructor trees; nil is mismatch and a map is successful bindings.
 # local
 def xar_t15_match(p, actual, vars, bs, st):
@@ -813,6 +821,11 @@ def xar_t15_match(p, actual, vars, bs, st):
         return None
     elif (al_truthy(xar_t15_imprecise_p(a)) or (p_2 is None)):
         return bs
+    elif (al_truthy(xar_t15_quoted_p(p_2)) or al_truthy(xar_t15_quoted_p(a))):
+        if al_equal(p_2, a):
+            return bs
+        else:
+            return None
     elif (symbolp(p_2) and (xar_t15_bind_key(p_2) in vars)):
         k = xar_t15_bind_key(p_2)
         old = bs.get(k)

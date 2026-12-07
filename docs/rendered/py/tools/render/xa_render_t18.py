@@ -109,7 +109,8 @@ def xar_t18_variants(vs, owner, index: dict[Any, Any], acc) -> dict[Any, Any]:
         name = (caar(vs) if pairp(head(vs)) else head(vs))
         return xar_t18_variants(tail(vs), owner, map_put(index, ("variant:" + str(name)), owner), cons(name, acc))
 
-# Keep raw aliases and nominal declarations available before target erasure.
+# Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
+# header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
 # local
 def xar_t18_aliases(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
     if (not pairp(forms)):
@@ -117,7 +118,8 @@ def xar_t18_aliases(forms, acc: dict[Any, Any]) -> dict[Any, Any]:
     else:
         f = head(forms)
         h = (head(f) if pairp(f) else None)
-        name = (head(tail(f)) if pairp(f) else None)
+        raw = (head(tail(f)) if pairp(f) else None)
+        name = (head(raw) if (pairp(raw) and (not al_eq(h, sym("type"))) and symbolp(head(raw))) else raw)
         return xar_t18_aliases(tail(forms), (map_put(acc, name, nth(2, f)) if (al_eq(h, sym("type")) and symbolp(name)) else (xar_t18_variants(tail(tail(f)), name, acc, None) if (al_eq(h, sym("data")) and symbolp(name)) else (map_put(acc, ("struct:" + str(name)), True) if ((al_eq(h, sym("struct")) or al_eq(h, sym("defstruct"))) and symbolp(name)) else acc))))
 
 # Detect typed fallthrough even when there is no new explicit pattern head.
@@ -299,6 +301,10 @@ def xar_t18_type_test(ty, v, aliases: dict[Any, Any], seen: dict[Any, Any], lang
         return xar_t18_kind(ty, v)
     elif al_eq(head(ty), sym("quote")):
         return xar_t18_equal(v, ty)
+    elif (symbolp(head(ty)) and (("data:" + str(head(ty))) in aliases)):
+        return xar_t18_nominal_any(aliases.get(("data:" + str(head(ty)))), v, None)
+    elif (symbolp(head(ty)) and (("struct:" + str(head(ty))) in aliases)):
+        return xar_t18_op(sym("__xar_t18_nominal"), head(ty), v)
     elif al_eq(head(ty), sym("?")):
         return [sym("or"), xar_t18_kind(None, v), xar_t18_type_test(head(tail(ty)), v, aliases, seen, lang)]
     elif al_eq(head(ty), sym("or")):

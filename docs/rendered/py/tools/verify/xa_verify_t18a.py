@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 146 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1809,7 +1809,10 @@ def xan_t18a_vc_match_pat(pat, sv, sk0, env, st, genv, trust_inv):
     elif al_eq(head(pat), sym("__xt18a_ty")):
         ty = head(tail(head(tail(pat))))
         return xan_let_ok(
-            (c(xan_t18a_ty_class(ty, genv)))(sp(xan_t18a_ty_split(c, ty, sv, sk0, st))),
+            (c(xan_t18a_ty_class(ty, genv)))(
+                cs(xan_t18a_bool_cases(sv, sk0, st)),
+                sp(xan_t18a_ty_split_sts(c, ty, sv, sk0, cs, None, None))
+            ),
             xan_t18a_ty_subs(nth(2, pat), al_at(sp, 0), env, genv, trust_inv, None, al_at(sp, 1))
         )
     elif al_eq(head(pat), sym("__xt18a_srec")):
@@ -1819,6 +1822,50 @@ def xan_t18a_vc_match_pat(pat, sv, sk0, env, st, genv, trust_inv):
             (mv(xan_t18a_map_view(sv, sk0, st)))(r(xan_t18a_rec_views(al_eq(head(head(tail(head(tail(pat))))), sym("closed")), tail(tail(pat)), al_at(mv, 0), env, genv, None, None))),
             cons(True, [al_at(r, 0), xan_append_fast(al_at(mv, 1), al_at(r, 1))])
         )
+
+# Type pattern split over several states: `(cons t (vec matched-values fall-states))` as `xan-t18a-ty-split`.
+# local
+def xan_t18a_ty_split_sts(c, ty, sv, sk0, sts, macc, facc):
+    if (sts is None):
+        return cons(True, [macc, facc])
+    else:
+        return xan_let_ok(
+            (r(xan_t18a_ty_split(c, ty, sv, sk0, head(sts))))(),
+            xan_t18a_ty_split_sts(c, ty, sv, sk0, tail(sts), xan_append_fast(macc, al_at(r, 0)), xan_append_fast(facc, al_at(r, 1)))
+        )
+
+# Case split of a validated scrutinee with a `bool` member (a validated `bool` is exactly `t` or `nil`): the value is
+# `t` (symbol tag), `nil` (null tag) or, when other members remain, neither (tagged by those members when each has a
+# disjoint tag), so the `t` and `nil` arms of a typed match each close their half. An unvalidated value is not split.
+# local
+def xan_t18a_bool_cases(sv, sk0, st):
+    ms = (None if al_truthy(xan_utd_p(sk0)) else xan_t18a_members(xan_t18a_base(sk0)))
+    if (not al_truthy(member(sym("bool"), ms))):
+        return cons(True, [st])
+    else:
+        root = xan_vc_narrow_root_vid(sv, al_at(st, 1))
+        others = xan_t18a_filter((lambda m: al_bool((not al_eq(m, sym("bool"))))), ms)
+        tags = xan_t18a_no_tags(others, xan_list_map((lambda m: sym("no")), others), None)
+        rest = xan_t18a_bool_ne(sv, root, st)
+        rs = (None if (others is None) else ([rest] if (tags is None) else xan_list_map((lambda tg: xan_st_assert_val_tag_eq(rest, root, tg)), tags)))
+        return xan_vc_prune_states(
+            cons(
+                xan_t18a_bool_is(sv, root, xan_st_true_id(), 3, st),
+                cons(xan_t18a_bool_is(sv, root, xan_st_false_id(), 14, st), rs)
+            ),
+            None
+        )
+
+# State where the scrutinee (its narrowed view and root term alike, one runtime value) is the boolean term `b`.
+# local
+def xan_t18a_bool_is(sv, root, b: int, tag: int, st):
+    return xan_st_assert_val_tag_eq(xan_st_add_teq(xan_st_add_teq(st, sv, b), root, b), root, tag)
+
+# State where the scrutinee is neither `t` nor `nil`.
+# local
+def xan_t18a_bool_ne(sv, root, st):
+    s1 = xan_st_add_tne(xan_st_add_tne(st, sv, xan_st_true_id()), sv, xan_st_false_id())
+    return xan_st_add_tne(xan_st_add_tne(s1, root, xan_st_true_id()), root, xan_st_false_id())
 
 # The inner pattern of a type pattern on every narrowed value.
 # A value narrowed to a data type is expanded into its variants first, as the ADT match does for its scrutinee.

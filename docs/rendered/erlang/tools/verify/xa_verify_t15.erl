@@ -226,7 +226,8 @@ xan_t15_subst_sym(E, From, To) ->
         end
     end.
 
-%% True when a type (through plain aliases) contains a record anywhere below a container head.
+%% True when a type (through plain aliases) contains a record anywhere below a container head (a quoted singleton
+%% symbol `'circle` is a literal, never a type reference, even when it case-folds to an alias name).
 % local
 % -spec xan_t15_nested_rec_p(any(), any(), boolean(), integer()) -> boolean().
 xan_t15_nested_rec_p(Ty, Rc, Top, Depth) ->
@@ -241,9 +242,12 @@ xan_t15_nested_rec_p(Ty, Rc, Top, Depth) ->
                     _ ->
                         case (not al_truthy(Top)) of true -> string_eq_at(S, 0, xan_t15_rec_pfx()); false -> nil end
                 end;
-                false -> case ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xan_proper_list_p(Ty))) of
-                    true -> xan_t15_nested_rec_list_p(al_cdr(Ty), Rc, Depth);
-                    false -> nil
+                false -> case ((is_list(Ty) andalso Ty =/= []) andalso (al_car(Ty) =:= quote)) of
+                    true -> nil;
+                    false -> case ((is_list(Ty) andalso Ty =/= []) andalso al_truthy(xan_proper_list_p(Ty))) of
+                        true -> xan_t15_nested_rec_list_p(al_cdr(Ty), Rc, Depth);
+                        false -> nil
+                    end
                 end
             end
         end

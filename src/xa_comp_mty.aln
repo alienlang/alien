@@ -692,7 +692,14 @@
   (if (null idxs)
     (reverse acc)
     (let ((m (nth (car idxs) ms)))
-      (xa-mty-clip (cdr idxs) ms term cx (cons (if (xa-mty-sub-p m term cx) m term) acc)))))
+      (xa-mty-clip (cdr idxs) ms term cx (cons (if (or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m term) acc)))))
+
+;; True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
+;; arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
+(def xa-mty-same-adt-p (m term cx)
+  (let ((d (xa-gtyp-deref m (nth 0 cx))))
+    (and (stringp term) (pairp d) (equal (car d) "g") (pairp (cdr d)) (stringp (nth 1 d))
+         (equal term (cat "struct:" (nth 1 d))))))
 
 ;; Residual atoms of type `st` after the prior unguarded arm summaries `pri`, with its members: `(atoms . ms)`.
 (def xa-mty-residual (st pri cx)
@@ -711,11 +718,31 @@
 ;; `T`; returns `(type . dyn)`.
 (def xa-mty-binder-type (st rawt pri cx)
   (let* ((tr (xa-mty-ty-term rawt cx))
-         (term (car tr))
+         (term (xa-mty-open-adt (car tr) cx))
          (rs (xa-mty-residual st pri cx))
          (tms (xa-mty-members term (nth 0 cx)))
          (idxs (xa-mty-res-idx (car rs) (cdr rs) tms cx nil)))
     (xa-mty-join-all (xa-mty-clip idxs (cdr rs) term cx nil) term (nth 3 cx))))
+
+;; A bare `"struct:<n>"` naming a parameterized ADT with no effect parameter becomes `(n ? ...)`, so an `any` member
+;; clipped to a variant arm's type still reaches that ADT's accessors; any other type is returned unchanged.
+(def xa-mty-open-adt (term cx)
+  (let* ((n (if (and (stringp term) (> (len term) 7) (equal (sub term 0 7) "struct:")) (sub term 7 (len term)) ""))
+         (tm (if (equal n "") nil (xa-sb-get-val (cat " ?typmeta:" n) (nth 1 cx)))))
+    (if (and (pairp tm) (> (nth 0 tm) 0) (xa-mty-no-eff-params-p (nth 1 tm)))
+      (list "g" n (xa-mty-nils (nth 0 tm) nil))
+      term)))
+
+;; True when no declared parameter name carries the effect `!` prefix.
+(def xa-mty-no-eff-params-p (ps)
+  (cond
+    ((null ps) t)
+    ((and (stringp (car ps)) (> (len (car ps)) 0) (equal (at (car ps) 0) 33)) nil)
+    (t (xa-mty-no-eff-params-p (cdr ps)))))
+
+;; A list of `n` gradual (`nil`) type arguments.
+(def xa-mty-nils (n acc)
+  (if (> n 0) (xa-mty-nils (- n 1) (cons nil acc)) acc))
 
 ;; Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
 ;; nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record
