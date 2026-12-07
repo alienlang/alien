@@ -1369,6 +1369,8 @@ func xaBuiltinInfoFfi(name any) any {
 		return []any{4, "rt_ffi_write_leb128", "rt_clo_ffi_write_leb128"}
 	} else if alEqual(name, "ffi-write-zigzag") {
 		return []any{4, "rt_ffi_write_zigzag", "rt_clo_ffi_write_zigzag"}
+	} else if alEqual(name, "ffi-write-i64-dec") {
+		return []any{4, "rt_ffi_write_i64_dec", "rt_clo_ffi_write_i64_dec"}
 	} else if alEqual(name, "ffi-write-zigzag-from") {
 		return []any{5, "rt_ffi_write_zigzag_from", "rt_clo_ffi_write_zigzag_from"}
 	} else if alEqual(name, "ffi-write-zigzag-array") {
@@ -4172,6 +4174,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 			"crc32c-str",
 			"ffi-write-leb128",
 			"ffi-write-zigzag",
+			"ffi-write-i64-dec",
 		)) {
 			return 1
 		} else {
