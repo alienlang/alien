@@ -1809,8 +1809,10 @@ func h2SrvReaderLoop(tr H2Transport, buf string, maxFrame int64, coord AlPid[H2s
 	}
 }
 
-// Run one request on a pooled worker. The response is queued on the writer before the coordinator hears the
-// worker is free (releasing the stream's slot); a large body asks to retire the worker (srv-small-job-p).
+// Run one request on a pooled worker. Notify the coordinator before queueing the response on the writer so
+// H2SrvWorkerDone is in the coordinator's FIFO mailbox before the peer can observe the response and send a
+// follow-up request (the stream's open bit still holds its slot until the writer finishes); a large body asks
+// to retire the worker (srv-small-job-p).
 // local
 // !caps: (!io !actors !e)
 func srvWorkerRun(handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd], coord AlPid[H2srvcoordmsg], sid int64, req H2ReqMap) bool {
@@ -1822,8 +1824,8 @@ func srvWorkerRun(handler func(H2ReqMap) H2RespMap, writer AlPid[H2writercmd], c
 		status := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp851, alSym(":status"))
 		hdrs := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp851, alSym(":headers"))
 		body := func(m any, k any) any { switch mp := m.(type) { case map[any]any: return mp[k]; case *map[any]any: if mp == nil || *mp == nil { return nil }; return (*mp)[k]; case map[AlSym]any: ks, ok := k.(AlSym); if !ok { return nil }; return mp[ks]; case *map[AlSym]any: if mp == nil || *mp == nil { return nil }; ks, ok := k.(AlSym); if !ok { return nil }; return (*mp)[ks]; default: return nil } }(__xar_t18_tmp851, alSym(":body"))
-		send(writer, h2wsendresp(sid, status, hdrs, body))
 		send(coord, h2srvworkerdone(sid, self(), srvSmallJobP(acrH2ReqBody(req), body)))
+		send(writer, h2wsendresp(sid, status, hdrs, body))
 		return true
 	} else {
 		panic("Match failure")

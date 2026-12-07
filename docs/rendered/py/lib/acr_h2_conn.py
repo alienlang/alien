@@ -1071,9 +1071,9 @@ def acr_h2_conn__remove_pid(xs: list[Pid[AcrH2Conn__H2WorkerMsg]], p: Pid[AcrH2C
     else:
         return acr_h2_conn__remove_pid(tail(xs), p, cons(head(xs), acc))
 
-# A worker finished stream sid cleanly (its response is already queued on the writer): release the
-# handler slot and pool the worker, or stop it past the pool bound, when the stream was reset, or when
-# the job carried a large body (reuse nil).
+# A worker finished stream sid cleanly (response queueing follows on the writer): release the handler
+# bit (bit 1 remains held until writer completion) and pool the worker, or stop it past the pool bound,
+# when the stream was reset, or when the job carried a large body (reuse nil).
 # !caps: !actors
 def acr_h2_conn__srv_worker_done(ss: AcrH2Conn__H2SrvState, sid: int, w: Pid[AcrH2Conn__H2WorkerMsg], reuse: bool) -> AcrH2Conn__H2SrvState:
     workers = acr_h2_conn__h2srvstate_workers(ss)
