@@ -648,9 +648,32 @@
                      "M5: serial == 8c bit-exact f64->bits parity including +/-0.0")))
     (f64-vec-from-list (list f-sp f-ps f-pp f-mp f-pure (f64-vec-ref (sv/qsv-re sa2) 0) (f64-vec-ref (sv/qsv-im sa2) 0)))))
 
+;; U3 stays unitary for large phase angles: H then U3 with |phi + lam| up to 1e15 keeps the norm (serial, the 8-block
+;; boundary path at n = 14, and the density matrix's trace and purity) within 1e-14. Before the e^(i phi) e^(i lam)
+;; product form, the cos/sin of the rounded phi + lam drifted the norm by ~3e-7 per gate at 1e10 rad.
+(def- test-u3-large-angles ((lim sv/QuantumLimits)) -> bool
+  (let* ((gs (vec (sv/qgate-u3 0 -4.06516141072987 1.0e10 3.141592653589793)
+                  (sv/qgate-u3 0 1.0e10 -4.06516141072987 1.0e10) (sv/qgate-u3 0 0.7 1.0e15 -2.5e14)
+                  (sv/qgate-u3 0 2.0 -7.5e5 1.0e10)))
+         (s1 (must (sv/qsv-run-circuit (must (sv/qsv-zero 1 lim) "u3 z1") (vec (sv/qgate-h 0))) "u3 h1"))
+         (u1 (must (sv/qsv-run-circuit s1 gs) "u3 serial"))
+         (s14 (must (sv/qsv-run-circuit (must (sv/qsv-zero 14 lim) "u3 z14") (vec (sv/qgate-h 13) (sv/qgate-h 0))) "u3 h14"))
+         (g14 (vec (sv/qgate-u3 13 -4.06516141072987 1.0e10 3.141592653589793) (sv/qgate-u3 0 1.0e10 2.0 1.0e10)
+                   (sv/qgate-u3 13 0.7 1.0e15 -2.5e14)))
+         (a14 (must (sv/qsv-run-circuit s14 g14) "u3 serial14"))
+         (b14 (must (sv/qsv-run-circuit-par s14 g14 8) "u3 par14"))
+         (d1 (must (dm/qdm-run-circuit (must (dm/qdm-from-statevector s1) "u3 dm") gs) "u3 dm run")))
+    (and (check (f64< (sv/q-f64-abs (f64- (must (sv/qsv-norm2 u1) "u3 n1") 1.0)) 1.0e-14) "U3 large-angle norm (n=1)")
+         (check (f64< (sv/q-f64-abs (f64- (must (sv/qsv-norm2 a14) "u3 n14") 1.0)) 1.0e-14) "U3 large-angle norm (n=14)")
+         (check (and (bit-exact? (sv/qsv-re a14) (sv/qsv-re b14) 0 16384) (bit-exact? (sv/qsv-im a14) (sv/qsv-im b14) 0 16384))
+                "U3 large-angle serial == 8c")
+         (check (f64< (sv/q-f64-abs (f64- (must (dm/qdm-trace d1) "u3 tr") 1.0)) 1.0e-14) "U3 large-angle dm trace")
+         (check (f64< (must (dm/qdm-purity d1) "u3 pu") 1.00000000000001) "U3 large-angle dm purity <= 1"))))
+
 ;; Runs all quantum oracles and computes one deterministic SHA-256 parity digest over all outputs.
 (def run-digest () -> str
   (let* ((lim (sv/quantum-default-limits))
+         (_u3 (test-u3-large-angles lim))
          (bg (test-sv-bell-ghz lim))
          (_g (test-sv-gates lim))
          (_q1 (test-sv-qft-fft 1 lim))
