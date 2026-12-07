@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 116 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -246,20 +246,14 @@ func xaTrxuTdefMethods(recs any, tlow any, trec any, defs any, infos any) any {
 }
 
 // The default-method template of one method record: a constrained generic over the trait's own parameters (`(a T)`
-// for one parameter, `a b :where (T a b)` for several), with the method's parameters, return type, capability
-// clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
+// for one parameter, `a b :where (T a b)` for several or when the trait declares effect parameters, which then
+// follow its type parameters, `a !e :where (T a !e)`, as rule 10 requires), with the method's parameters, return
+// type, capability clause, `requires`/`ensures` clauses and body exactly as the trait declares them.
 func xaTrxuTdefDef(nm any, tlow any, trec any, mrec any) any {
 	tps := xaTrmpTrecTps(trec)
-	hdr := func() any {
-		if (alTail(tps) == nil) {
-			return []any{alSym(nm), []any{alSym(alHead(tps)), alSym(tlow)}}
-		} else {
-			return xaAppendFast(
-				alCons(alSym(nm), xaTrSyms(tps, nil)),
-				[]any{alSym(":where"), alCons(alSym(tlow), xaTrSyms(tps, nil))},
-			)
-		}
-	}()
+	eps := xaTrefTrecEps(trec)
+	vs := xaAppendFast(xaTrSyms(tps, nil), xaTrefSymList(eps, nil))
+	hdr := func() any { if ((alTail(tps) == nil) && (eps == nil)) { return []any{alSym(nm), []any{alSym(alHead(tps)), alSym(tlow)}} }; return xaAppendFast(alCons(alSym(nm), vs), []any{alSym(":where"), alCons(alSym(tlow), vs)}) }()
 	ps := xaTrDefaultParams(nth(2, mrec), nil, nil, nil)
 	cap_2 := xaTrDefaultCaps(nth(4, mrec))
 	body := xaAppendFast(xaTrCarryCtrs(xaNthSafe(6, mrec), nil, nil), nth(7, mrec))
@@ -728,7 +722,7 @@ func xaTrxuSeedPimpl(r any, ctx any) any {
 	if (trec == nil) {
 		return ctx
 	} else if alTruthy(xaTrmpMpTrecP(trec)) {
-		return xaTrxuSeedPp(tlow, nth(2, r), ctx)
+		return xaTrxuSeedPp(tlow, r, ctx)
 	} else {
 		return xaTrxuSeedP1(tlow, nth(3, r), nth(4, r), ctx)
 	}
@@ -762,11 +756,13 @@ func xaTrxuSymListP(xs any) any {
 	}
 }
 
-// Wave-T15 path: gives the seeded `pp:` record whose patterns mangle to `comp` its component (making it
-// instantiable), re-registering it through `xa-trmp-reg-pimpl` so a single-parameter trait gets its `p:` twin. A
-// trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
-// transport is left unused there; for a sibling trait a transport without its impl record is malformed.
-func xaTrxuSeedPp(tlow any, comp any, ctx any) any {
+// Wave-T15 path: the seeded `pp:` record whose patterns mangle to the transport's component gets that component
+// (making it instantiable) and is re-registered through `xa-trmp-reg-pimpl`, so a single-parameter trait gets its `p:`
+// twin. A trait this unit declares itself seeds no sibling impl records (they are read before its own traits), so the
+// transport is left unused there. For a sibling trait, a pure impl its unit published as the 5-slot Wave-T11 record
+// seeds its record from the transport (`xa-trxu-seed-pp-old`); a transport without any impl record is malformed.
+func xaTrxuSeedPp(tlow any, r any, ctx any) any {
+	comp := nth(2, r)
 	old := xaAvlGet(alCat("pp:", tlow), ctx)
 	sp := xaTrxuSplitPp(
 		func() any { if (old == nil) { return nil }; return alTail(old) }(),
@@ -775,9 +771,12 @@ func xaTrxuSeedPp(tlow any, comp any, ctx any) any {
 		nil,
 	)
 	ifm := xaAvlGet(" ?ifm", ctx)
-	if ((alHead(sp) == nil) &&
-		(xaTrxuFindTraitMeta(tlow, func() any { if (ifm == nil) { return nil }; return alTail(ifm) }()) == nil)) {
+	ms := func() any { if (ifm == nil) { return nil }; return alTail(ifm) }()
+	if ((alHead(sp) == nil) && (xaTrxuFindTraitMeta(tlow, ms) == nil)) {
 		return ctx
+	} else if ((alHead(sp) == nil) &&
+		alTruthy(xaTrxuFindOldPimpl(tlow, xaTrBimplChead(alHead(nth(3, r))), ms))) {
+		return xaTrxuSeedPpOld(tlow, r, ctx)
 	} else if (alHead(sp) == nil) {
 		panic(alCat("Impl error: parameterized impl record of trait ", alCat(tlow, " has no matching impl record")))
 	} else {
@@ -785,6 +784,49 @@ func xaTrxuSeedPp(tlow any, comp any, ctx any) any {
 		return xaTrmpRegPimpl(
 			[]any{tlow, tlow, nth(0, rec), nth(5, rec), nth(2, rec), nth(1, rec), nth(3, rec), comp},
 			xaAvlPut(alCat("pp:", tlow), alTail(sp), ctx),
+		)
+	}
+}
+
+// The 5-slot Wave-T11 `__xa_impl_meta` record a sibling published for a parameterized impl of `tlow` at the
+// constructor `chead`, among interface metas, or nil.
+func xaTrxuFindOldPimpl(tlow any, chead any, ifm any) any {
+	if ((chead == nil) || (pairp(ifm) == nil)) {
+		return nil
+	} else if (alEqual(xaTrxuHead(alHead(ifm)), "__xa_impl_meta") &&
+		alEqual(xaListLen(alHead(ifm)), 5) &&
+		alEqual(nth(1, alHead(ifm)), tlow) &&
+		alEqual(nth(2, alHead(ifm)), chead)) {
+		return alHead(ifm)
+	} else {
+		return xaTrxuFindOldPimpl(tlow, chead, alTail(ifm))
+	}
+}
+
+// Seeds the `pp:` record of a sibling's pure parameterized impl of a Wave-T15 trait, which its unit, not seeing the
+// trait, published as the effect-free 5-slot Wave-T11 record that `xa-tr-seed-impl` skips (`xa-trmp-seed-note-old`
+// covers the concrete case): the transport's one target `(C v ...)`, whose arguments must be exactly its impl
+// variables, becomes the `(k c v ...)` pattern a local impl yields, instantiable at the transport's component and
+// joined to the overlap check. No `pe:` record is written, so `xa-tref-inst-effs` reads every instance as pure.
+func xaTrxuSeedPpOld(tlow any, r any, ctx any) any {
+	targets := nth(3, r)
+	ty := alHead(targets)
+	ivars := nth(4, r)
+	vs := func() any { if pairp(ty) { return xaTrLows(alTail(ty), nil) }; return nil }()
+	pats := []any{alCons(alSym("k"), alCons(xaTrBimplChead(ty), vs))}
+	tydisp := xaTrTyShow(ty)
+	if (pairp(alTail(targets)) ||
+		(vs == nil) ||
+		(xaTrxuSymListP(alTail(ty)) == nil) ||
+		(alEqual(xaListLen(vs), xaListLen(ivars)) == nil) ||
+		(xaTrmpAllInP(xaTrxuIvarNames(ivars, nil), vs) == nil) ||
+		(alEqual(xaTrmpPatternsComp(pats, nil), nth(2, r)) == nil)) {
+		panic(alCat("Impl error: malformed parameterized impl record of trait ", tlow))
+	} else {
+		_ov := xaTrmpChkOverlap(pats, tydisp, tlow, xaTrmpIpOf(tlow, ctx))
+		return xaTrmpRegPimpl(
+			[]any{tlow, tlow, pats, targets, tydisp, ivars, nil, nth(2, r)},
+			xaTrmpNoteIp(tlow, pats, tydisp, ctx),
 		)
 	}
 }
@@ -1263,16 +1305,37 @@ func xaTrxuXinhStubs(f any, h any, tlow any, ifm any) any {
 		bm := xaTrmpIfaceBinds(alHead(xaTrmpSplitAssocs(body, nil, nil)), nil)
 		comp := func() any { if alTruthy(mp) { return xaTrmpTupleComp(alTail(h), nil) }; return xaTrZenc(xaTrTyname(nth(1, h))) }()
 		have := xaTrmpIfaceMethods(body, tlow, comp, nil, nil)
+		sg := xaTrxuXinhSigma(f, func() any { if alTruthy(mp) { return xaNthSafe(8, tm) }; return nil }())
 		if (comp == nil) {
 			return nil
 		} else {
-			return xaTrxuXinhLoop(nth(4, tm), dms, have, tlow, comp, env, bm, nil)
+			return xaTrxuXinhLoop(nth(4, tm), dms, have, tlow, comp, env, bm, sg, nil)
 		}
 	}
 }
 
+// Effect substitution of the inherited stubs of a concrete impl: each effect parameter of the trait's meta2 `:eff`
+// slot `s` bound to the impl's effect argument (pure when omitted), or nil for a trait without effect parameters.
+func xaTrxuXinhSigma(f any, s any) any {
+	return xaTrxuImplSigma(f, func() any { if pairp(s) { return nth(1, s) }; return nil }())
+}
+
+// Effect substitution of a concrete impl `f` of a trait with the effect parameters `eps` (`"!e"` strings in header
+// order), read from the impl form alone: the substitution `xa-tref-impl-eff` builds in Pass A, nil without any.
+func xaTrxuImplSigma(f any, eps any) any {
+	if pairp(eps) {
+		return xaTrefMkSigma(
+			eps,
+			xaTrefPad(xaTrefMetaSets(xaTrefImplEffargs(f), nil), xaListLen(eps), nil),
+			nil,
+		)
+	} else {
+		return nil
+	}
+}
+
 // One stub per published default method the impl does not define.
-func xaTrxuXinhLoop(ms any, dms any, have any, tlow any, comp any, env any, bm any, acc any) any {
+func xaTrxuXinhLoop(ms any, dms any, have any, tlow any, comp any, env any, bm any, sg any, acc any) any {
 	if (pairp(ms) == nil) {
 		return reverse(acc)
 	} else {
@@ -1285,21 +1348,25 @@ func xaTrxuXinhLoop(ms any, dms any, have any, tlow any, comp any, env any, bm a
 			comp,
 			env,
 			bm,
-			func() any { if ((xaStrInListP(nm, dms) == nil) || alTruthy(xaTrmpMsHasP(nm, have))) { return acc }; return alCons(xaTrxuXinhStub(alHead(ms), alSym(xaTrImplNameC(tlow, comp, nm)), env, bm), acc) }(),
+			sg,
+			func() any { if ((xaStrInListP(nm, dms) == nil) || alTruthy(xaTrmpMsHasP(nm, have))) { return acc }; return alCons(xaTrxuXinhStub(alHead(ms), alSym(xaTrImplNameC(tlow, comp, nm)), env, bm, sg), acc) }(),
 		)
 	}
 }
 
-// Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`.
-func xaTrxuXinhStub(mt any, nm any, env any, bm any) any {
-	ps := xaTrxuStubParams(nth(1, mt), env, bm, nil)
-	cap_2 := xaTrDefaultCaps(nth(3, mt))
+// Body-less `def` of one inherited method from its trait metadata tuple `("<m>" (("<p>" T) ...) R (eff ...) ...)`,
+// the trait's effect parameters instantiated at the impl's effect arguments (`sg`) in its clause and in its parameter
+// and return types (a callback's `fn` effects, a `dyn` effect argument), as `xa-tref-sigma-recs` instantiates the
+// helper the impl's unit compiles.
+func xaTrxuXinhStub(mt any, nm any, env any, bm any, sg any) any {
+	ps := xaTrxuStubParams(nth(1, mt), env, bm, sg, nil)
+	cap_2 := xaTrDefaultCaps(func() any { if (sg == nil) { return nth(3, mt) }; return xaTrefNorm(nth(3, mt), sg) }())
 	tail := func() any { if (cap_2 == nil) { return []any{nil} }; return []any{cap_2, nil} }()
-	return alCons(alSym("def"), alCons(nm, alCons(ps, alCons(alSym("->"), alCons(xaTrxuSubst(nth(2, mt), env, bm), tail)))))
+	return alCons(alSym("def"), alCons(nm, alCons(ps, alCons(alSym("->"), alCons(xaTrefSubst(xaTrxuSubst(nth(2, mt), env, bm), sg), tail)))))
 }
 
 // Typed parameters `((x T) ...)` of a stub.
-func xaTrxuStubParams(ps any, env any, bm any, acc any) any {
+func xaTrxuStubParams(ps any, env any, bm any, sg any, acc any) any {
 	if (pairp(ps) == nil) {
 		return reverse(acc)
 	} else {
@@ -1307,7 +1374,8 @@ func xaTrxuStubParams(ps any, env any, bm any, acc any) any {
 			alTail(ps),
 			env,
 			bm,
-			alCons([]any{alSym(nth(0, alHead(ps))), xaTrxuSubst(nth(1, alHead(ps)), env, bm)}, acc),
+			sg,
+			alCons([]any{alSym(nth(0, alHead(ps))), xaTrefSubst(xaTrxuSubst(nth(1, alHead(ps)), env, bm), sg)}, acc),
 		)
 	}
 }

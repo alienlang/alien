@@ -3505,10 +3505,11 @@ export function xaTrLows(xs: unknown, acc: unknown): unknown {
 
 /**
  * Constraint slot of a blanket-impl coherence record: one `("<tparam>" "<trait>" ...)` entry per constrained type
- * parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none).
+ * parameter, the shape `xal-xif-impl-constraints-p` validates (an unconstrained parameter contributes none). The walk
+ * stops at `:where`: a constraint there names its trait first, and the impl's transported templates carry it.
  */
 export function xaTrBimplCons(xs: unknown, acc: unknown): unknown {
-  if ((pairp(xs) === null)) {
+  if (((pairp(xs) === null) || al_truthy(xaTrefWhereKwP(head(xs))))) {
     return reverse(acc);
   } else {
     const e = ((pairp(head(xs)) && al_truthy(xaProperListP(head(xs)))) ? xaTrLows(head(xs), null) : null);

@@ -3339,7 +3339,9 @@ func xaTrmpDefaulted(recs any, acc any) any {
 }
 
 // Tests whether an impl form publishes a meta2 record: several target positions, an associated type binding, a
-// bare-variable position, or a Wave-T15 trait known to this unit.
+// bare-variable position, a Wave-T15 trait known to this unit, or a Wave-T18 effect slot. The last test reads the
+// impl form alone, so an effectful impl of a trait a sibling unit declares keeps its effects in the interface
+// instead of the effect-free Wave-T11 record, which importers would read as pure.
 func xaTrmpMeta2ImplP(f any, ctx any) any {
 	h := xaTrmpImplHdr(f)
 	trec := func() any { if (pairp(h) && symbolp(alHead(h)) && (!(alHead(h) == nil))) { return xaTrmpTrec(stringDowncase(alStr(alHead(h))), ctx) }; return nil }()
@@ -3358,7 +3360,12 @@ func xaTrmpMeta2ImplP(f any, ctx any) any {
 									return alOr(
 										xaTrmpHasAssocP(func() any { if alTruthy(xaTrmpPimplFormP(f)) { return alTail(alTail(alTail(f))) }; return alTail(alTail(f)) }()),
 										func() any {
-											return alAnd(xaTrmpPimplFormP(f), func() any { return symbolp(nth(1, h)) })
+											return alOr(
+												alAnd(xaTrmpPimplFormP(f), func() any { return symbolp(nth(1, h)) }),
+												func() any {
+													return pairp(xaTrefMeta2ImplSlot(f))
+												},
+											)
 										},
 									)
 								},
@@ -3496,20 +3503,22 @@ func xaTrmpFindTraitForm(tlow any, fs any) any {
 }
 
 // Inherited-method `def`s of one concrete impl `f` (header `h`) of the trait form `tf`: the trait's parameters and
-// the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type.
+// the impl's `(:type Assoc T)` bindings are both substituted, so a stub never names an associated type, and the
+// trait's effect parameters are instantiated at the impl's effect arguments (`xa-tref-sig-tail`).
 func xaTrmpInhStubs(f any, h any, tf any) any {
 	tlow := stringDowncase(alStr(alHead(h)))
 	comp := xaTrmpTupleComp(alTail(h), nil)
-	env0 := xaTrmpZipAvl(xaTrLows(alTail(nth(1, tf)), nil), alTail(h), nil)
+	env0 := xaTrmpZipAvl(xaTrLows(xaTrefHdrTypes(alTail(nth(1, tf)), nil), nil), alTail(h), nil)
 	env := xaTrmpBindEnv(
 		xaTrmpIfaceBinds(alHead(xaTrmpSplitAssocs(alTail(alTail(f)), nil, nil)), nil),
 		env0,
 	)
 	have := xaTrmpIfaceMethods(alTail(alTail(f)), tlow, comp, nil, nil)
+	sg := xaTrxuImplSigma(f, xaTrefHdrEvars(alTail(nth(1, tf)), nil))
 	if (comp == nil) {
 		return nil
 	} else {
-		return xaTrmpInhStubLoop(alTail(alTail(tf)), have, tlow, comp, env, nil)
+		return xaTrmpInhStubLoop(alTail(alTail(tf)), have, tlow, comp, env, sg, nil)
 	}
 }
 
@@ -3530,7 +3539,7 @@ func xaTrmpBindEnv(bs any, env any) any {
 }
 
 // One `def` per default member of a trait body the impl does not define.
-func xaTrmpInhStubLoop(ms any, have any, tlow any, comp any, env any, acc any) any {
+func xaTrmpInhStubLoop(ms any, have any, tlow any, comp any, env any, sg any, acc any) any {
 	if (pairp(ms) == nil) {
 		return reverse(acc)
 	} else {
@@ -3553,7 +3562,8 @@ func xaTrmpInhStubLoop(ms any, have any, tlow any, comp any, env any, acc any) a
 			tlow,
 			comp,
 			env,
-			func() any { if ((nm == nil) || alTruthy(xaTrmpMsHasP(nm, have))) { return acc }; return alCons(alCons(alSym("def"), alCons(alSym(xaTrImplNameC(tlow, comp, nm)), xaTrSubstEnv(alTail(alTail(d)), env))), acc) }(),
+			sg,
+			func() any { if ((nm == nil) || alTruthy(xaTrmpMsHasP(nm, have))) { return acc }; return alCons(alCons(alSym("def"), alCons(alSym(xaTrImplNameC(tlow, comp, nm)), xaTrefSigTail(xaTrSubstEnv(alTail(alTail(d)), env), sg))), acc) }(),
 		)
 	}
 }

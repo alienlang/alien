@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 156 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -254,6 +254,16 @@ def xa_tref_hdr_types(xs, acc):
         return xa_tref_hdr_types(tail(xs), acc)
     else:
         return xa_tref_hdr_types(tail(xs), cons(head(xs), acc))
+
+# Effect parameters `("!e" ...)` of a trait header read from the form alone (declaration-only: Pass A validates
+# them with `xa-tref-hdr-eps`), so a unit's interface instantiates them without the trait record.
+def xa_tref_hdr_evars(xs, acc):
+    if (pairp(xs) is None):
+        return reverse(acc)
+    elif al_truthy(xa_tref_evar_name(head(xs))):
+        return xa_tref_hdr_evars(tail(xs), cons(string_downcase(str(head(xs))), acc))
+    else:
+        return xa_tref_hdr_evars(tail(xs), acc)
 
 # Tests whether a normalized effect name is acceptable in a method clause: a capability, `!pure` or a declared
 # effect parameter of the trait.
@@ -563,6 +573,25 @@ def xa_tref_sigma_recs(recs, sigma, acc):
             else xa_tref_put_nth(r4, 7, xa_tref_subst(nth(7, r), sigma), None)
         )
         return xa_tref_sigma_recs(tail(recs), sigma, cons(r7, acc))
+
+# A `def` tail `(params [-> R] [clause] body ...)` instantiated at `sigma` as `xa-tref-sigma-recs` instantiates a
+# method record: parameter and result types substituted, the clause in normal form (a pure one dropped, as a `def`
+# may not spell `!pure`) and the body kept as written. A nil `sigma` keeps the tail unchanged.
+def xa_tref_sig_tail(tl, sigma):
+    if ((sigma is None) or (pairp(tl) is None)):
+        return tl
+    else:
+        sig = xa_split_defun_sig(tail(tl))
+        set_2 = (xa_tref_norm(nth(3, sig), sigma) if al_truthy(nth(2, sig)) else None)
+        rest = (nth(4, sig) if (set_2 is None) else cons(xa_tref_render(set_2), nth(4, sig)))
+        return cons(
+            xa_tref_subst(head(tl), sigma),
+            (
+                cons(sym("->"), cons(xa_tref_subst(nth(1, sig), sigma), rest))
+                if al_truthy(head(sig))
+                else rest
+            )
+        )
 
 # Builds the substitution AVL from parallel lists of effect parameter names and normal-form sets.
 def xa_tref_mk_sigma(eps, sets, acc):

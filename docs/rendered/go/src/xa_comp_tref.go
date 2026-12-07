@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 154 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 156 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -393,6 +393,18 @@ func xaTrefHdrTypes(xs any, acc any) any {
 		return xaTrefHdrTypes(alTail(xs), acc)
 	} else {
 		return xaTrefHdrTypes(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Effect parameters `("!e" ...)` of a trait header read from the form alone (declaration-only: Pass A validates
+// them with `xa-tref-hdr-eps`), so a unit's interface instantiates them without the trait record.
+func xaTrefHdrEvars(xs any, acc any) any {
+	if (pairp(xs) == nil) {
+		return reverse(acc)
+	} else if alTruthy(xaTrefEvarName(alHead(xs))) {
+		return xaTrefHdrEvars(alTail(xs), alCons(stringDowncase(alStr(alHead(xs))), acc))
+	} else {
+		return xaTrefHdrEvars(alTail(xs), acc)
 	}
 }
 
@@ -791,6 +803,20 @@ func xaTrefSigmaRecs(recs any, sigma any, acc any) any {
 		r4 := xaTrefPutNth(r3, 4, xaTrefNorm(nth(4, r), sigma), nil)
 		r7 := func() any { if (xaNthSafe(7, r) == nil) { return r4 }; return xaTrefPutNth(r4, 7, xaTrefSubst(nth(7, r), sigma), nil) }()
 		return xaTrefSigmaRecs(alTail(recs), sigma, alCons(r7, acc))
+	}
+}
+
+// A `def` tail `(params [-> R] [clause] body ...)` instantiated at `sigma` as `xa-tref-sigma-recs` instantiates a
+// method record: parameter and result types substituted, the clause in normal form (a pure one dropped, as a `def`
+// may not spell `!pure`) and the body kept as written. A nil `sigma` keeps the tail unchanged.
+func xaTrefSigTail(tl any, sigma any) any {
+	if ((sigma == nil) || (pairp(tl) == nil)) {
+		return tl
+	} else {
+		sig := xaSplitDefunSig(alTail(tl))
+		set := func() any { if alTruthy(nth(2, sig)) { return xaTrefNorm(nth(3, sig), sigma) }; return nil }()
+		rest := func() any { if (set == nil) { return nth(4, sig) }; return alCons(xaTrefRender(set), nth(4, sig)) }()
+		return alCons(xaTrefSubst(alHead(tl), sigma), func() any { if alTruthy(alHead(sig)) { return alCons(alSym("->"), alCons(xaTrefSubst(nth(1, sig), sigma), rest)) }; return rest }())
 	}
 }
 
