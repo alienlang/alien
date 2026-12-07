@@ -41,8 +41,8 @@ PTX_ONLY = {
     ("rt_cuda_pretrain", "RT_CUDA_PRETRAIN_PTX"): "e7a42523919fcdd4dde2745264a40adde8d5ecb77a50b3c49cbb8d913ae0dcaf",
     # The vectorized st_quant_w4 exists only as PTX (the source block keeps the Wave 3 kernel).
     ("rt_safetensors", "RT_ST_PTX"): "44681ad4f8d2da318f5c4bd10344479ce61d10d8c3c1cef8d6decc10c01f02d4",
-    # Regenerated on origin/main with newer CUDA toolkit (GAP-3 / NaN-preservation fix).
-    ("rt_cuda_xform_ops", "RT_CUDA_XFORM_PTX"): "d323360174c870701612d06bcca2d1282e207ac802235aa49dc2737308f38ab0",
+    # Regenerated on origin/main with newer CUDA toolkit (GAP-3 / NaN-preservation fix) + W7-P2A-OPT alien_xf_rope_bf16_v8.
+    ("rt_cuda_xform_ops", "RT_CUDA_XFORM_PTX"): "396010e6b63f3ae3770444f7929053b864711f208ae1ff434f075e0b1d546c94",
     # Regenerated on origin/main with GAP-2b FlashAttention tuning.
     ("rt_cuda_flash_attn", "RT_CUDA_FLASH_PTX"): "d7e5d26c7a99ebd12067036bc76b1dd72bd1dd0f6144185d596409d6cba027bd",
 }
@@ -64,15 +64,19 @@ GENERATORS = {
     "rt_cuda_mxfp4": "nvcc",
     "rt_cuda_nvfp4": "nvcc",
     "rt_cuda_quant_suite": "nvcc",
+    "rt_cuda_recsys_quant": "nvcc",
     "rt_cuda_serve_ext": "nvrtc",
     "rt_cuda_qwen3_moe": "nvcc",
     "rt_cuda_ann": "nvcc",
     "rt_cuda_grammar": "nvcc",
     "rt_cuda_vision_vit": "nvcc",
+    "rt_cuda_hstu_prefix": "nvcc",
     "rt_dist_twoshot_ptx": "nvcc",
     "rt_cuda_deltanet": "nvcc",
     "rt_cuda_mamba2": "nvcc",
     "rt_cuda_qwen3_tp8": "nvcc",
+    "rt_cuda_llama3_argmax": "nvcc",
+    "rt_cuda_llama3_pp": "nvcc",
     "rt_cuda_deepseek_mla": "nvcc",
     "rt_cuda_llama4": "nvcc",
     "rt_cuda_kimi_fp8": "nvcc",
@@ -89,6 +93,7 @@ GENERATORS = {
     "rt_cuda_conv1d_direct": "nvcc",
     "rt_cuda_rl": "nvcc",
     "rt_cuda_ep8_train": "nvcc",
+    "rt_cuda_elastic_tbe": "nvcc",
 }
 
 

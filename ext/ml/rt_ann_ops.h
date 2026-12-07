@@ -147,6 +147,7 @@ typedef struct {
     uint8_t *visited[RT_POOL_MAX_THREADS];
     uint8_t visit_tag[RT_POOL_MAX_THREADS];
     int64_t visited_cap[RT_POOL_MAX_THREADS];
+    const void *owner; /* creating in-process context (g_rt_reg_owner), NULL in the daemon */
 } RtAnnIndex;
 
 static RtAnnIndex g_rt_ann[RT_ANN_MAX_INDEXES];
@@ -661,7 +662,7 @@ static RtAnnIndex *rt_ann_lookup(uint64_t h) {
     uint64_t gen = h >> RT_ANN_HANDLE_SLOT_BITS;
     if (slot <= 0 || slot >= RT_ANN_MAX_INDEXES || gen == 0) return NULL;
     RtAnnIndex *ix = &g_rt_ann[slot];
-    if (!ix->in_use || ix->gen != gen) return NULL;
+    if (!ix->in_use || ix->gen != gen || ix->owner != g_rt_reg_owner) return NULL;
     return ix;
 }
 
@@ -707,6 +708,15 @@ static void rt_ann_release(RtAnnIndex *ix) {
     ix->gen = gen;
 }
 
+/* Releases the indexes one in-process context created (its destroy while other contexts stay live). */
+static void rt_ann_release_owner(const void *owner) {
+    for (int s = 0; s < RT_ANN_MAX_INDEXES; ++s) {
+        if (!g_rt_ann[s].in_use || g_rt_ann[s].owner != owner) continue;
+        g_rt_ann[s].in_use = false;
+        rt_ann_release(&g_rt_ann[s]);
+    }
+}
+
 /* Releases every live index (heap buffers and mmap regions); called on daemon shutdown. */
 static void rt_ann_release_all(void) {
     for (int s = 0; s < RT_ANN_MAX_INDEXES; ++s) {
@@ -727,6 +737,7 @@ static int rt_ann_alloc_index(RtState *st) {
             if (gen == 0) gen = 1;
             g_rt_ann[s].gen = gen;
             g_rt_ann[s].in_use = true;
+            g_rt_ann[s].owner = g_rt_reg_owner;
             g_rt_ann[s].hnsw.entry = -1;
             g_rt_ann[s].max_id = -1;
             return s;

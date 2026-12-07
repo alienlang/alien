@@ -19,6 +19,7 @@
 (import exp.ml.safetensors :as st)
 (import exp.ml.llama3_serve :as l3)
 (import exp.ml.w8a8_serve :as w8)
+(import exp.ml.cuda_paged_attn :as pa)
 
 ;; Unwraps (ok . v) or raises a labelled error.
 (def must (name res)
@@ -549,6 +550,108 @@
                  " open_files=" (str of) " open_writers=" (str ow))
             (and (fx= ah 0) (fx= ag 0) (fx= of 0) (fx= ow 0)))))
 
+;; ---------------------------------------------------------------------------
+;; XFORM_ROPE bf16 vector path (prefill RoPE / head permutes)
+;; ---------------------------------------------------------------------------
+
+;; "h" or "h+off" operand token.
+(def at-off (h off) (if (fx= off 0) (str h) (cat (str h) "+" (str off))))
+
+;; Runs one XFORM_ROPE call (verb, 6 tensor operands as (handle . offset) pairs or 0, then the scalar tail) with every
+;; tensor operand shifted by sh elements (sh = 0: 16-byte aligned operands take the vector kernel; sh = 1 forces the
+;; generic one).
+(def rope-call! (sess verb ops tail sh) (!io !net !try)
+  (w8/w8-call! sess (jn (append (list verb) (append (rope-ops ops sh nil) tail)))))
+;; Operand tokens of rope-call! (reversed accumulator).
+(def rope-ops (ops sh acc)
+  (if (null ops) (reverse acc)
+    (rope-ops (cdr ops) sh (cons (if (pairp (car ops)) (at-off (car (car ops)) (fx+ (cdr (car ops)) sh)) "0") acc))))
+
+;; Bytes [sh*2, sh*2 + 2n) of a bf16 slot.
+(def rope-bytes (sess h n sh) (!io !fs-ro !net !try)
+  (sub (must "dl rope" (rt/rt-download-bytes sess h)) (fx* 2 sh) (fx* 2 (fx+ sh n))))
+
+;; One case: the same op on aligned operands (vector path) and on operands shifted by one element (generic path) gives
+;; identical output bytes. outs: (slot . elements) of every written output; xs/xm: aligned / shifted input copies.
+(def rope-case! (sess name verb mk tail outs) (!io !fs-ro !net !try)
+  (let* ((_a (rope-call! sess verb (funcall mk 0) tail 0))
+         (_b (rope-call! sess verb (funcall mk 1) tail 1)))
+    (check! (cat "XFORM_ROPE bf16 vector path == generic kernel bit for bit: " name)
+            (all-true-list (map-outs sess outs nil)))))
+;; Per-output byte comparisons (slot, elements, aligned slot): (equal aligned shifted).
+(def map-outs (sess outs acc) (!io !fs-ro !net !try)
+  (if (null outs) acc
+    (let ((o (car outs)))
+      (map-outs sess (cdr outs) (cons (equal (rope-bytes sess (nth 0 o) (nth 2 o) 0) (rope-bytes sess (nth 1 o) (nth 2 o) 1)) acc)))))
+;; True when every element is t.
+(def all-true-list (xs) (cond ((null xs) t) ((car xs) (all-true-list (cdr xs))) (t nil)))
+
+;; Bit identity of the vectorized bf16 RoPE / permute kernel on the prefill shapes (B 2, S 40, GQA 4 / 2 heads of 128):
+;; q rope BSHD(ld) -> BHSD, k rope + v copy into token-major rows, BSHD -> BHSD and BHSD -> BSHD permutes, the backward
+;; sign at a position offset, in-place rotation, and positions past the table (device pos_ptr) that must give NaN.
+(def test-rope-v8! (sess) (!io !fs !fs-ro !net !try)
+  (let* ((b 2) (sl 40) (hq 4) (hkv 2) (hd 128) (half 64) (qd (fx* hq hd)) (kvw (fx* hkv hd)) (qw (fx+ qd (fx* 2 kvw)))
+         (nx (fx* b (fx* sl qw))) (nq (fx* b (fx* sl qd))) (nk (fx* b (fx* sl kvw))) (p 64)
+         (_sp (w8/w8-call! sess "SV_PREPARE"))
+         (ct (l3/l3-alloc! sess "f32" (fx* p half))) (stb (l3/l3-alloc! sess "f32" (fx* p half)))
+         (_c (w8/w8-call! sess (jn (list "L3_RANDN" ct 3 1 0 1.0))))
+         (_s (w8/w8-call! sess (jn (list "L3_RANDN" stb 4 1 0 1.0))))
+         (x0 (l3/l3-alloc! sess "bf16" nx)) (_x (w8/w8-call! sess (jn (list "L3_RANDN" x0 5 1 0 1.0))))
+         (xa (l3/l3-alloc! sess "bf16" (fx+ nx 8))) (xm (l3/l3-alloc! sess "bf16" (fx+ nx 8)))
+         (_ca (w8/w8-call! sess (jn (list "SV_COPY" xa x0 nx))))
+         (_cm (w8/w8-call! sess (jn (list "SV_COPY" (at-off xm 1) x0 nx))))
+         (qa (l3/l3-alloc! sess "bf16" (fx+ nq 8))) (qm (l3/l3-alloc! sess "bf16" (fx+ nq 8)))
+         (ka (l3/l3-alloc! sess "bf16" (fx+ nk 8))) (km (l3/l3-alloc! sess "bf16" (fx+ nk 8)))
+         (va (l3/l3-alloc! sess "bf16" (fx+ nk 8))) (vm (l3/l3-alloc! sess "bf16" (fx+ nk 8)))
+         (pp (l3/l3-alloc! sess "i32" 1)) (_p (w8/w8-call! sess (jn (list "SV_SET_I32" pp "30"))))
+         (pick (lambda (sh a m) (if (fx= sh 0) a m)))
+         (fwd "XFORM_ROPE_FWD"))
+    ;; q: token-major qkv rows (ld qw) -> BHSD, rotated.
+    (rope-case! sess "q rope BSHD(ld) -> BHSD" fwd
+                (lambda (sh) (list (cons (funcall pick sh xa xm) 0) 0 0 (cons (funcall pick sh qa qm) 0) 0 0))
+                (list ct stb b sl hq hd 1 0 qw 1 0 0 0) (list (list qa qm nq)))
+    ;; k rotated + v copied into token-major rows of width kvw.
+    (rope-case! sess "k rope + v copy -> token-major" fwd
+                (lambda (sh) (list (cons (funcall pick sh xa xm) qd) (cons (funcall pick sh xa xm) (fx+ qd kvw)) 0
+                                   (cons (funcall pick sh ka km) 0) (cons (funcall pick sh va vm) 0) 0))
+                (list ct stb b sl hkv hd 1 0 qw 0 kvw 0 0) (list (list ka km nk) (list va vm nk)))
+    ;; BHSD -> BSHD (attention output layout) without rotation, then BSHD(ld) -> BHSD.
+    (rope-case! sess "BHSD -> BSHD permute" fwd
+                (lambda (sh) (list (cons (funcall pick sh qa qm) 0) 0 0 (cons (funcall pick sh xa xm) 0) 0 0))
+                (list 0 0 b sl hq hd 0 1 0 0 qd 0 0) (list (list xa xm nq)))
+    (rope-case! sess "backward sign, position offset 9" "XFORM_ROPE_BWD"
+                (lambda (sh) (list (cons (funcall pick sh xa xm) 0) 0 0 (cons (funcall pick sh qa qm) 0) 0 0))
+                (list ct stb b sl hq hd 1 0 qd 1 0 0 9) (list (list qa qm nq)))
+    (rope-case! sess "device pos_ptr past the table (NaN rows)" fwd
+                (lambda (sh) (list (cons (funcall pick sh ka km) 0) 0 0 (cons (funcall pick sh va vm) 0) 0 0))
+                (list ct stb b sl hkv hd 1 0 kvw 0 kvw pp 0) (list (list va vm nk)))
+    (rope-case! sess "in-place rotation" fwd
+                (lambda (sh) (list (cons (funcall pick sh xa xm) 0) 0 0 (cons (funcall pick sh xa xm) 0) 0 0))
+                (list ct stb b sl hq hd 1 0 qw 0 qw 0 0) (list (list xa xm nx)))
+    (l3/l3-free-all! sess (list ct stb x0 xa xm qa qm ka km va vm pp))))
+
+;; Reference slot list: pa-slot of positions p..n-1 consed onto acc one position at a time.
+(def ref-slots (bl p n acc) (if (fx>= p n) acc (ref-slots bl (fx+ p 1) n (cons (pa/pa-slot bl p 16) acc))))
+;; Block list of nb pseudo-random block ids.
+(def rand-blocks (nb seed acc)
+  (if (fx<= nb 0) acc (rand-blocks (fx- nb 1) seed (cons (fxmod (fx+ (fx* nb 2654435761) (fx* seed 97)) 5000) acc))))
+;; The O(n) prefill slot builder (pa-slots-onto) equals per-position pa-slot for every (blocks, start, length) case.
+(def test-pa-slots! () !io
+  (let* ((cases (list (list 0 0 0) (list 1 0 5) (list 1 0 16) (list 2 0 17) (list 3 5 48) (list 3 0 60) (list 4 -3 20)
+                      (list 258 0 4096) (list 40 100 700) (list 2 31 33) (list 2 -5000000 -5000000) (list 2 -5 -2)))
+         (ok (and (all-cases cases)
+                  (equal (pa/pa-slots-onto (list 1 2) 0 3 0 (list 7)) (list -1 -1 -1 7))
+                  (equal (pa/pa-slots-onto (list 1 2) 0 2 -4 (list 7)) (list -1 -1 7)))))
+    (check! (cat "pa-slots-onto (one walk of the block list) == pa-slot per position on " (str (length cases))
+                 " cases (offsets, partial and missing blocks, 4096-token prompt)") ok)))
+;; True when every (nb p n) case matches.
+(def all-cases (cs)
+  (cond ((null cs) t)
+        ((let* ((c (car cs)) (bl (rand-blocks (nth 0 c) (nth 2 c) nil)))
+           (equal (pa/pa-slots-onto bl (nth 1 c) (nth 2 c) 16 (list 7)) (ref-slots bl (nth 1 c) (nth 2 c) (list 7))))
+         (all-cases (cdr cs)))
+        (t nil)))
+
 ;; Entry point.
 (def main () (!io !fs !fs-ro !net !exec !try)
   (let* ((args (cdr (sys-argv)))
@@ -564,6 +667,7 @@
                    (let ((xb (rt/rt-build-daemon "." nil)))
                      (if (eq (car xb) (quote ok)) (cdr xb) "")))))))
          (dir (cat "/tmp/m11_w8a8_test_" (str (fxand (sys-time-ns) 1073741823))))
+         (_ps (test-pa-slots!))
          (sr (rt/rt-start rtbin "cuda")))
     (if (eq (car sr) 'err)
       (if require-gpu
@@ -580,6 +684,7 @@
             (test-fused-quant-parity! sess)
             (test-smoothquant-equivalence! sess)
             (test-hostile-probes! sess)
+            (test-rope-v8! sess)
             (test-synth-engine! sess dir)))
         (if (fx> (len ckpt-dir) 0)
           (test-real-ckpt! sess ckpt-dir eval-spec out-dir)

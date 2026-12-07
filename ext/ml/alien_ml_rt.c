@@ -867,8 +867,10 @@ static bool rt_create_session_dir(RtState *st, char *errbuf, size_t errsz) {
 static void rt_plans_free_all(RtState *st);
 
 static void pq_cleanup(void);
+static void pq_cleanup_owner(const void *owner);
 static void rt_safetensors_teardown(RtState *st);
 static void rt_llama3_close(RtState *st);
+static void rt_llama3_close_all(RtState *st); /* W7: current + parked engines */
 
 /* PathGuard's session file registry is process-wide, not safe for a reusable FFI host. */
 static bool rt_serving_daemon_paths(void) {
@@ -917,12 +919,14 @@ static void rt_omni_shutdown(RtState *st);
 static void rt_ot_shutdown(RtState *st);
 static void rt_moe_shutdown(RtState *st);
 static void rt_scale8_shutdown(RtState *st);
+static void rt_etbe_shutdown(RtState *st);
 static void rt_async_ckpt_shutdown(RtState *st);
 static void rt_ep8t_shutdown(RtState *st);
 static void rt_nccl_opt_shutdown(RtState *st);
 
-static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
-    pq_cleanup();
+static void rt_cleanup_all_ex(RtState *st, int srv_fd, int cli_fd, bool release_globals) {
+    if (release_globals) pq_cleanup();
+    else pq_cleanup_owner(st);
     rt_shm_cleanup(st);
     if (cli_fd >= 0) close(cli_fd);
     if (srv_fd >= 0) close(srv_fd);
@@ -930,7 +934,7 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
      * otherwise wait out the comm timeout or release a block a hung NCCL kernel still uses. */
     rt_cuda_streams_sync_comm(st);
     if (st->cu.is_capturing) (void)rt_cgraph_abort_capture(st);
-    rt_llama3_close(st);
+    rt_llama3_close_all(st);
     if (!st->cu.loaded && rt_serving_daemon_paths()) rt_safetensors_teardown(st);
     ht_shutdown(st);
     rt_plans_free_all(st);
@@ -943,7 +947,8 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     for (int i = 0; i < RT_MAX_BLOBS; ++i) {
         if (st->blobs[i].in_use) rt_blob_unlink(st, &st->blobs[i]);
     }
-    rt_dist_cleanup_all(st);
+    if (release_globals) rt_dist_cleanup_all(st);
+    else rt_dist_cleanup_owner(st); /* in-process context closing while others stay live */
     rt_fsdp_p2p_unload(st);
     rt_pool_destroy(&st->pool);
     /* CR1-W2 begin */
@@ -953,11 +958,13 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_qd_scratch_free(st);
     rt_hstu_scratch_free(st);
     /* CR1-W4 begin */
-    rt_ann_release_all();
+    if (release_globals) rt_ann_release_all();
+    else rt_ann_release_owner(st);
     /* CR1-W4 end */
-    rt_dyn_emb_release_all();
+    if (release_globals) rt_dyn_emb_release_all();
+    else rt_dyn_emb_release_owner(st);
     rt_kernels_cleanup(st);
-    rt_bulk_cleanup(st);
+    if (release_globals) rt_bulk_cleanup(st);
     if (!st->cu.loaded) {
         /* An abandoned FFI context still owns host metadata, but no live driver calls. */
         if (st->cu.sampling_teardown) st->cu.sampling_teardown(st);
@@ -994,14 +1001,15 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     rt_scale8_shutdown(st);
     rt_async_ckpt_shutdown(st);
     rt_ep8t_shutdown(st);
+    rt_etbe_shutdown(st);
     rt_nccl_opt_shutdown(st);
-    rt_os_cleanup_all(st);
+    if (release_globals) rt_os_cleanup_all(st);
     rt_cuda_mxfp4_shutdown(st);
     rt_cuda_shutdown(st);
     rt_mtl_shutdown(st);
     rt_close_vulkan(st);
     rt_host_pool_drain(st);
-    rt_batch_scratch_free();
+    if (release_globals) rt_batch_scratch_free();
     if (st->dir_fd >= 0) {
         unlinkat(st->dir_fd, "rt.sock", 0);
         unlinkat(st->dir_fd, ".lock", 0);
@@ -1020,16 +1028,17 @@ static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
     }
 }
 
+static void rt_cleanup_all(RtState *st, int srv_fd, int cli_fd) {
+    rt_cleanup_all_ex(st, srv_fd, cli_fd, true);
+}
+
 /* -------------------------------------------------------------------------
  * Wire Protocol Helpers
  * ------------------------------------------------------------------------- */
 
-/* Session whose CUDA stream poisoning the response helpers enforce. A failed
- * rt_cuda_sync can poison the session in the middle of an otherwise ordinary
- * request (pool-drain allocation, pool-full frees, checked launches), so no
- * response sent after that point may claim success or a recoverable
- * ERR_OOM/ERR_CUDA: the client must stop reusing the session. */
-static RtState *g_wire_st = NULL;
+/* Session whose CUDA stream poisoning the response helpers enforce. Thread-local so
+ * concurrent multi-context in-process callers never race on wire state. */
+static _Thread_local RtState *g_wire_st = NULL;
 
 static bool rt_wire_poisoned(void) {
     return g_wire_st && g_wire_st->poisoned;
@@ -1180,9 +1189,11 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_mxfp4.h"
 #include "rt_cuda_nvfp4.h"
 #include "rt_cuda_quant_suite.h"
+#include "rt_cuda_recsys_quant.h"
 #include "rt_cuda_grammar.h"
 #include "rt_cuda_ann.h"
 #include "rt_cuda_vision_vit.h"
+#include "rt_cuda_hstu_prefix.h"
 #include "rt_cuda_jagged_attn.h"
 #include "rt_cuda_llama4.h"
 #include "rt_cuda_kimi_fp8.h"
@@ -1206,6 +1217,7 @@ static void send_ok_u64(int fd, uint64_t req_id, uint64_t val) {
 #include "rt_cuda_4d_parallel.h"
 #include "rt_cuda_async_ckpt.h"
 #include "rt_cuda_ep8_train.h"
+#include "rt_cuda_elastic_tbe.h"
 #include "rt_nccl_opt.h"
 
 static int split_ws(char *s, char **toks, int max_toks) {
@@ -3566,12 +3578,28 @@ static bool rt_ext_multi_verb_disallowed(const char *verb) {
     return strncmp(verb, "CGRAPH_", 7) == 0 ||
            strncmp(verb, "DIST_GRAPH_", 11) == 0 ||
            strncmp(verb, "PROF_", 5) == 0 ||
+           strncmp(verb, "SHM_", 4) == 0 ||
            strcmp(verb, "EXT_MULTI") == 0 ||
            strcmp(verb, "UPLOAD_MULTI") == 0 ||
            strcmp(verb, "DOWNLOAD_MULTI") == 0 ||
            strcmp(verb, "BATCH_INLINE") == 0 ||
            strcmp(verb, "BATCH_RUN") == 0 ||
+           strcmp(verb, "PLAN_RUN") == 0 ||
+           strcmp(verb, "PLAN_CREATE") == 0 ||
+           strcmp(verb, "PLAN_CREATE_INLINE") == 0 ||
            strcmp(verb, "SHUTDOWN") == 0;
+}
+
+/* Prepares all lazy PTX/workspace state required before CUDA Graph capture begins. */
+static void rt_cgraph_prepare_all(RtState *st) {
+    if (!st || !st->is_cuda || st->cu.is_capturing) return;
+    rt_cuda_w4_turbo_prepare_capture(st);
+    rt_cuda_mxfp4_prepare_capture(st);
+    rt_cuda_w8a8_prepare_capture(st);
+    rt_cuda_sp24_prepare_capture(st);
+    rt_cuda_qs_prepare_capture(st);
+    rt_cuda_rq_prepare_capture(st);
+    rt_cuda_grammar_prepare_capture(st);
 }
 
 static bool rt_is_big_ext_verb(const char *verb) {
@@ -3596,7 +3624,8 @@ static bool rt_is_big_ext_verb(const char *verb) {
            strncmp(verb, "VD_", 3) == 0 ||
            strncmp(verb, "EP8T_", 5) == 0 ||
            strncmp(verb, "ANN_", 4) == 0 ||
-           strncmp(verb, "VITF_", 5) == 0;
+           strncmp(verb, "VITF_", 5) == 0 ||
+           strncmp(verb, "HSTUP_", 6) == 0;
 }
 
 /* Unified extension dispatcher shared by handle_line and EXT_MULTI. */
@@ -3634,6 +3663,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
         if (dr == 0) dr = rt_cuda_nvfp4_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_ann_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr == 0) dr = rt_cuda_vitf_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
+        if (dr == 0) dr = rt_cuda_hstup_try_dispatch(st, verb, toks, ntoks, big_payload, bpsz, errcode, errbuf, errsz);
         if (dr != 0) return dr;
     }
     int dr = rt_nccl_p2p_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
@@ -3675,6 +3705,7 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     if (dr == 0) dr = rt_cuda_w8a8_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_mxfp4_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_qs_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_rq_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_grammar_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_jagged_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_whisper_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
@@ -3690,21 +3721,28 @@ static int rt_try_ext_dispatch(RtState *st, const char *verb, char **toks, int n
     if (dr == 0) dr = rt_cuda_rl_try_dispatch(st, verb, toks, ntoks, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_4d_parallel_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     if (dr == 0) dr = rt_cuda_async_ckpt_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
+    if (dr == 0) dr = rt_cuda_etbe_try_dispatch(st, verb, toks, ntoks, payload, psz, errcode, errbuf, errsz);
     return dr;
 }
 
 /* EXT_MULTI <cmd> ; <cmd> ; ... runs extension-chain verbs in order in one round trip. */
-static void handle_ext_multi(RtState *st, int fd, uint64_t req_id, char *t0, char *t1, char *rest) {
+/* Executes ';'-separated extension verbs in order through the unified rt_try_ext_dispatch chain,
+ * stopping at the first failure. Shared by daemon EXT_MULTI and in-process alien_ml_ffi_ext_multi. */
+static bool rt_ext_multi_exec(RtState *st, char *t0, char *t1, char *rest, int *out_count,
+                              char *errcode, char *errbuf, size_t errsz) {
+    if (out_count) *out_count = 0;
     if (st->ext_multi_depth > 0) {
-        send_err(fd, req_id, 0, "ERR_PARSE", "EXT_MULTI: nested EXT_MULTI not allowed");
-        return;
+        strcpy(errcode, "ERR_PARSE");
+        snprintf(errbuf, errsz, "EXT_MULTI: nested EXT_MULTI not allowed");
+        return false;
     }
     st->ext_multi_depth++;
     char *big_payload = (char *)malloc(RT_ST_PAYLOAD);
     if (!big_payload) {
         st->ext_multi_depth--;
-        send_err(fd, req_id, 0, "ERR_OOM", "EXT_MULTI: reply buffer allocation failed");
-        return;
+        strcpy(errcode, "ERR_OOM");
+        snprintf(errbuf, errsz, "EXT_MULTI: reply buffer allocation failed");
+        return false;
     }
     char *toks[256];
     char *p = rest;
@@ -3716,52 +3754,50 @@ static void handle_ext_multi(RtState *st, int fd, uint64_t req_id, char *t0, cha
         toks[1] = t1;
         const int n = split_ws(p, toks + 2, 254);
         if (n < 0) {
-            char msg[160];
-            snprintf(msg, sizeof(msg), "EXT_MULTI op %d: too many tokens (max 254)", idx);
             free(big_payload);
             st->ext_multi_depth--;
-            send_err(fd, req_id, 0, "ERR_PARSE", msg);
-            return;
+            strcpy(errcode, "ERR_PARSE");
+            snprintf(errbuf, errsz, "EXT_MULTI op %d: too many tokens (max 254)", idx);
+            return false;
         }
         if (n > 0) {
             if (idx >= RT_EXT_MULTI_MAX_OPS) {
-                char msg[160];
-                snprintf(msg, sizeof(msg), "EXT_MULTI op %d: batch limit exceeded (max %d)", idx, RT_EXT_MULTI_MAX_OPS);
                 free(big_payload);
                 st->ext_multi_depth--;
-                send_err(fd, req_id, 0, "ERR_INVALID_ARG", msg);
-                return;
+                strcpy(errcode, "ERR_INVALID_ARG");
+                snprintf(errbuf, errsz, "EXT_MULTI op %d: batch limit exceeded (max %d)", idx, RT_EXT_MULTI_MAX_OPS);
+                return false;
             }
             const char *verb = toks[2];
-            char payload[128] = {0}, errcode[64] = {0}, errbuf[256] = {0};
+            char payload[128] = {0}, sub_code[64] = {0}, sub_buf[256] = {0};
             big_payload[0] = '\0';
             int dr = -1;
             if (st->poisoned) {
-                strcpy(errcode, "ERR_SESSION_POISONED");
-                snprintf(errbuf, sizeof(errbuf), "session is poisoned");
+                strcpy(sub_code, "ERR_SESSION_POISONED");
+                snprintf(sub_buf, sizeof(sub_buf), "session is poisoned");
             } else if (rt_ext_multi_verb_disallowed(verb)) {
-                strcpy(errcode, "ERR_PARSE");
-                snprintf(errbuf, sizeof(errbuf), "verb not allowed in EXT_MULTI");
+                strcpy(sub_code, "ERR_PARSE");
+                snprintf(sub_buf, sizeof(sub_buf), "verb not allowed in EXT_MULTI");
             } else if (rt_ext_verb_uses_mmap(st, verb, toks, n + 2)) {
                 /* Same mmap-handle refusal as the single-line path (a batched op must not bypass it). */
-                strcpy(errcode, "ERR_INVALID_ARG");
-                snprintf(errbuf, sizeof(errbuf), "%s", RT_MMAP_OP_ERR);
+                strcpy(sub_code, "ERR_INVALID_ARG");
+                snprintf(sub_buf, sizeof(sub_buf), "%s", RT_MMAP_OP_ERR);
             } else {
                 dr = rt_try_ext_dispatch(st, verb, toks, n + 2, payload, sizeof(payload),
-                                         big_payload, RT_ST_PAYLOAD, errcode, errbuf, sizeof(errbuf));
+                                         big_payload, RT_ST_PAYLOAD, sub_code, sub_buf, sizeof(sub_buf));
                 if (dr == 0) {
                     dr = -1;
-                    strcpy(errcode, "ERR_PARSE");
-                    snprintf(errbuf, sizeof(errbuf), "not an extension verb");
+                    strcpy(sub_code, "ERR_PARSE");
+                    snprintf(sub_buf, sizeof(sub_buf), "not an extension verb");
                 }
             }
             if (dr < 0) {
-                char msg[384];
-                snprintf(msg, sizeof(msg), "EXT_MULTI op %d (%.32s): %s", idx, verb, errbuf);
                 free(big_payload);
                 st->ext_multi_depth--;
-                send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), msg);
-                return;
+                strcpy(errcode, st->poisoned ? "ERR_SESSION_POISONED" : (sub_code[0] ? sub_code : "ERR_INTERNAL"));
+                snprintf(errbuf, errsz, "EXT_MULTI op %d (%.32s): %.180s", idx, verb,
+                         sub_buf[0] ? sub_buf : "extension op failed");
+                return false;
             }
             idx++;
         }
@@ -3769,6 +3805,17 @@ static void handle_ext_multi(RtState *st, int fd, uint64_t req_id, char *t0, cha
     }
     free(big_payload);
     st->ext_multi_depth--;
+    if (out_count) *out_count = idx;
+    return true;
+}
+
+static void handle_ext_multi(RtState *st, int fd, uint64_t req_id, char *t0, char *t1, char *rest) {
+    char errcode[64] = {0}, errbuf[256] = {0};
+    int idx = 0;
+    if (!rt_ext_multi_exec(st, t0, t1, rest, &idx, errcode, errbuf, sizeof(errbuf))) {
+        send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : (errcode[0] ? errcode : "ERR_INTERNAL"), errbuf);
+        return;
+    }
     char reply[32];
     snprintf(reply, sizeof(reply), "%d", idx);
     send_ok(fd, req_id, reply);
@@ -4160,6 +4207,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  " dist_oneshot_transport=%s dist_oneshot_reason=%s dist_oneshot_errors=%" PRIu64
                  " dist_oneshot_drain_us=%" PRIu64 " dist_oneshot_parked=%d dist_twoshot_colls=%" PRIu64
                  " dist_oneshot_twoshot_colls=%" PRIu64 " dist_oneshot_twoshot_bytes=%u "
+                 "dist_hostred_colls=%" PRIu64 " dist_hostred_bytes=%" PRIu64 " dist_hostred_chunks=%" PRIu64
+                 " dist_hostred_fallbacks=%" PRIu64 " dist_hostred_min_bytes=%u "
                  "llama3_mode=%s llama3_mode_reason=%s llama3_step_replays=%" PRIu64 " llama3_control_us=%.0f "
                  "llama3_oneshot_bytes=%" PRId64 " llama3_oneshot_reason=%s llama3_gemm=%s "
                  "llama3_load_ms=%.1f llama3_rope_scaling=%s llama3_kv_dtype=%s llama3_spec=%d "
@@ -4192,6 +4241,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  g_osg.n_captured, g_osg.n_replay_colls, rt_os_ready_groups(), rt_os_tname(g_osg.last_transport),
                  g_osg.last_reason[0] ? g_osg.last_reason : "none", g_osg.n_errors, g_osg.last_drain_us, g_os_n_parked,
                  g_osg.n_ts_captured, g_osg.n_ts_captured, g_osg.ts_env_bytes,
+                 g_hrg.n_colls, g_hrg.n_bytes, g_hrg.n_chunks, g_hrg.n_fallbacks, g_hrg.env_bytes,
                  rt_llama3_mode_name(st), (model && model->mode_reason[0]) ? model->mode_reason : "none",
                  model ? model->step_replays : (uint64_t)0,
                  model ? model->control_ms * 1000.0 : 0.0,
@@ -5398,13 +5448,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
     /* CR1-W4 end */
 
     {
-        if (ntoks == 3 && strcmp(verb, "CGRAPH_BEGIN") == 0 && st->is_cuda && !st->cu.is_capturing) {
-            rt_cuda_w4_turbo_prepare_capture(st);
-            rt_cuda_mxfp4_prepare_capture(st);
-            rt_cuda_w8a8_prepare_capture(st);
-            rt_cuda_qs_prepare_capture(st);
-            rt_cuda_grammar_prepare_capture(st);
-        }
+        if (ntoks == 3 && strcmp(verb, "CGRAPH_BEGIN") == 0) rt_cgraph_prepare_all(st);
         char ext_payload[512] = {0}, errcode[64] = {0}, errbuf[256] = {0};
         char *big_payload = rt_is_big_ext_verb(verb) ? (char *)calloc(1, RT_ST_PAYLOAD) : NULL;
         if (rt_is_big_ext_verb(verb) && !big_payload) {
