@@ -76,7 +76,7 @@ typedef struct {
     uint32_t ident_reads;
     unsigned slot;
     int legacy_used_len;
-    int stall;
+    int stall; /* 0 disables; N > 0 stalls after permitting N - 1 notifications. */
     int stall_pending;
     unsigned stall_resets;
 } VirtioBlk;
@@ -512,8 +512,13 @@ static int vblk_mmio_write(VirtioBlk *vb, uint64_t offset, const uint8_t *data, 
         }
         break;
     case VIRTIO_MMIO_QUEUE_NOTIFY:
-        if (val == 0u && vb->stall) vb->stall_pending = 1;
-        else if (val == 0u) vblk_process_queue(vb);
+        if (val == 0u) {
+            if (vb->stall == 1) vb->stall_pending = 1;
+            else {
+                if (vb->stall > 1) --vb->stall;
+                vblk_process_queue(vb);
+            }
+        }
         break;
     case VIRTIO_MMIO_INTERRUPT_ACK: vb->interrupt_status &= ~val; break;
     case VIRTIO_MMIO_STATUS:
