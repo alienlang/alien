@@ -793,10 +793,10 @@
                            (symbolp (cadr a0)) (not (null (cadr a0))) (not (eq (cadr a0) t)))))
       (cond
         (has-ctors
-         (if (and (pairp rem) (pairp (cdr rem)) (xar-monadic-pair-bnds-p (car rem)))
+         (if (and (pairp rem) (pairp (cdr rem)) (xar-proper-list-p (cdr rem)) (xar-monadic-pair-bnds-p (car rem)))
            (values t (car rem) (cdr rem))
            (values nil nil nil)))
-        ((and (pairp rem) (xar-monadic-pair-bnds-p a0)) (values t a0 rem))
+        ((and (pairp rem) (xar-proper-list-p rem) (xar-monadic-pair-bnds-p a0)) (values t a0 rem))
         (t (values nil nil nil))))))
 
 ;; Parse bare or module-qualified `os-let`, `os-try`, `let-result`, or `let-some` forms into `(values kind pfx bnds body)`.
@@ -807,11 +807,11 @@
       (let ((args (cdr expr)))
         (cond
           ((equal bare "os-let")
-           (if (and (pairp args) (pairp (cdr args)) (xar-monadic-pair-bnds-p (car args)))
+           (if (and (pairp args) (pairp (cdr args)) (xar-proper-list-p (cdr args)) (xar-monadic-pair-bnds-p (car args)))
              (values "os-let" pfx (car args) (cdr args))
              (values "" "" nil nil)))
           ((equal bare "os-try")
-           (if (and (pairp args) (pairp (cdr args)) (xar-monadic-pair-bnd-p (car args)))
+           (if (and (pairp args) (pairp (cdr args)) (xar-proper-list-p (cdr args)) (xar-monadic-pair-bnd-p (car args)))
              (values "os-try" pfx (list (car args)) (cdr args))
              (values "" "" nil nil)))
           ((xar-str-eq2 bare "let-result" "let-some")
