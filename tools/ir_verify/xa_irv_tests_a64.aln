@@ -1991,7 +1991,19 @@
       "xfn_r85b13@1: forbidden adr-ldr-x of code or jump-table label: o5a1_xjtbl_3")
     (list "a64-neg-r85b-adr-ldr-alien" nil
       (xav-a64-dump "xfn_r85b14" '((lbl "xfn_r85b14") (adr-ldr-x 0 "alien_foo") (ret)))
-      "xfn_r85b14@1: forbidden adr-ldr-x of code or jump-table label: alien_foo")))
+      "xfn_r85b14@1: forbidden adr-ldr-x of code or jump-table label: alien_foo")
+    (list "a64-neg-r85c-xaotop-reader" nil
+      (list 'xa-air-a64-mir-dump "a64-test" nil nil
+        (list (list "xfn_r85c1" 0 32 t
+                '((lbl "xfn_r85c1") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
+                  (b "xfn_xa_top_o9c3_") (lbl ".Lx") (ret)))
+              (xav-a64-w87-reader "xfn_xa_top_o9c3_")))
+      "xfn_xa_top_o9c3_: root entrypoint reads x9 as its closure environment on entry, but no verified caller in this dump passes it one")
+    (list "a64-neg-r85c-mid-xfn-colon-lbl" nil
+      (xav-a64-dump "xfn:r85cg"
+        '((lbl "xfn:r85cg") (and-bm 17 0 0 2) (cmp-i 17 4) (bcond "ne" ".Lx") (mov-rr 9 0)
+          (lbl "xfn:mid") (ldur-x 0 9 36) (lbl ".Lx") (ret)))
+      "xfn:r85cg@5: forbidden AArch64 label definition outside local code namespaces: xfn:mid")))
 
 ;; Positive W8-7 fixtures: static closure records of functions that never read x9 (called through their code word,
 ;; handed to rt_call_clo), a capturing lambda reached only through its heap closure, and (Tier A only) the exported
