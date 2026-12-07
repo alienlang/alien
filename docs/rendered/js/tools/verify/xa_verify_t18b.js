@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 207 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3314,6 +3314,63 @@ function xanT18bParamEnv(ps, env) {
   }
 }
 
+/**
+ * Expected tail type of a declared return: an inline refined scalar return `(T pred)` over a builtin scalar
+ * contributes its base `T`, since the predicate is a contract and never part of the type a trait method's
+ * declared result must match (a scalar name takes no type arguments, so no applied type is unwrapped here).
+ */
+// local
+function xanT18bWantRet(rt) {
+  if ((pairp(rt) &&
+    al_truthy(xanProperListP(rt)) &&
+    (xanProperListLen(rt) === 2n) &&
+    symbolp(head(rt)) &&
+    (!(head(rt) === null)) &&
+    pairp(head(tail(rt))) &&
+    al_truthy(xanT18bScalarTyP(stringDowncase(al_str(head(rt))))))) {
+    return head(rt);
+  } else {
+    return rt;
+  }
+}
+
+/** Builtin scalar type names, the only ones an inline refined return may wrap. */
+// local
+/** @param {string} s @returns {boolean} */
+function xanT18bScalarTyP(s) {
+  return (
+    al_equal(s, "i64") ||
+    (
+      al_equal(s, "int") ||
+      (
+        al_equal(s, "integer") ||
+        (
+          al_equal(s, "fixnum") ||
+          (
+            al_equal(s, "num") ||
+            (
+              al_equal(s, "number") ||
+              (
+                al_equal(s, "f64") ||
+                (
+                  al_equal(s, "float") ||
+                  (
+                    al_equal(s, "bool") ||
+                    (
+                      al_equal(s, "boolean") ||
+                      (al_equal(s, "str") || (al_equal(s, "string") || (al_equal(s, "sym") || al_equal(s, "symbol"))))
+                    )
+                  )
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
 /** Rewrite one `def` form under its parameter types. */
 // local
 function xanT18bTwDef(d, st) {
@@ -3328,7 +3385,7 @@ function xanT18bTwDef(d, st) {
     const rest1 = (al_truthy(hasRet) ? tail(tail(rest0)) : rest0);
     const hasCap = (pairp(rest1) ? (al_truthy(xanCapFormP(head(rest1))) ? pairp(tail(rest1)) : null) : null);
     const body = (al_truthy(hasCap) ? tail(rest1) : rest1);
-    const r = xanT18bTwTails(body, xanT18bParamEnv(nth(2n, d), new Map()), rt, st, null, null);
+    const r = xanT18bTwTails(body, xanT18bParamEnv(nth(2n, d), new Map()), xanT18bWantRet(rt), st, null, null);
     if ((al_at(r, 0n) === null)) {
       return r;
     } else {

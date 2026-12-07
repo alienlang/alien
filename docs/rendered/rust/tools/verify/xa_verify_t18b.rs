@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 205 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 207 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3243,6 +3243,57 @@ fn xan_t18b_param_env(ps: Val, env: Val) -> Val {
     }
 }
 
+/// Expected tail type of a declared return: an inline refined scalar return `(T pred)` over a builtin scalar
+/// contributes its base `T`, since the predicate is a contract and never part of the type a trait method's
+/// declared result must match (a scalar name takes no type arguments, so no applied type is unwrapped here).
+// local
+fn xan_t18b_want_ret(rt: Val) -> Val {
+    if (pairp(rt) &&
+        al_truthy(&(xan_proper_list_p(rt))) &&
+        (xan_proper_list_len(rt) == 2) &&
+        symbolp(head(rt)) &&
+        (!head(rt).is_none()) &&
+        pairp(head(tail(rt))) &&
+        al_truthy(&(xan_t18b_scalar_ty_p(string_downcase(head(rt).to_string()))))) {
+        head(rt)
+    } else {
+        rt
+    }
+}
+
+/// Builtin scalar type names, the only ones an inline refined return may wrap.
+// local
+fn xan_t18b_scalar_ty_p(s: String) -> bool {
+    (
+        (s == "i64") ||
+        (
+            (s == "int") ||
+            (
+                (s == "integer") ||
+                (
+                    (s == "fixnum") ||
+                    (
+                        (s == "num") ||
+                        (
+                            (s == "number") ||
+                            (
+                                (s == "f64") ||
+                                (
+                                    (s == "float") ||
+                                    (
+                                        (s == "bool") ||
+                                        ((s == "boolean") || ((s == "str") || ((s == "string") || ((s == "sym") || (s == "symbol")))))
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+}
+
 /// Rewrite one `def` form under its parameter types.
 // local
 fn xan_t18b_tw_def(d: Val, st: Val) -> Val {
@@ -3265,7 +3316,7 @@ fn xan_t18b_tw_def(d: Val, st: Val) -> Val {
             None
         };
         let body = (if al_truthy(&(has_cap)) { tail(rest1) } else { rest1 });
-        let r = xan_t18b_tw_tails(body, xan_t18b_param_env(nth(2, d), HashMap::new()), rt, st, None, None);
+        let r = xan_t18b_tw_tails(body, xan_t18b_param_env(nth(2, d), HashMap::new()), xan_t18b_want_ret(rt), st, None, None);
         if (al_at(r, 0)).is_none() {
             r
         } else {

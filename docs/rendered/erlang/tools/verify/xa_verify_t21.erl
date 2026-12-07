@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 273 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 274 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xat21_lc/1, xat21_plen_loop/2, xat21_plen/1, xat21_plist_p/1, xat21_name_p/1, xat21_is/2, xat21_form_p/2, xat21_def_head_p/1, xat21_eff_sym_p/1, xat21_eff_clause_p/1, xat21_all_eff_p/1, xat21_pure_clause_p/1, xat21_app/2, xat21_smem_p/2, xat21_sadd/2, xat21_hex/1, xat21_zenc_loop/4, xat21_zenc/1, xat21_contracts/2, xat21_req_ens/2, xat21_has_decreases_p/1, xat21_split_def/1, xat21_hdr_tvs/2, xat21_param/1, xat21_syms_loop/2, xat21_syms/1, xat21_fresh/3, xat21_parse_sig/1, xat21_parse_default/1, xat21_trait_items/5, xat21_parse_trait/1, xat21_effs_of/2, xat21_impl_items/3, xat21_defs_impure_p/1, xat21_parse_impl/2, xat21_decl_hdr/1, xat21_field_tys/2, xat21_variants/2, xat21_maker_names/3, xat21_add_makers/3, xat21_last_slash/3, xat21_empty_st/0, xat21_add_trait/2, xat21_add_mnames/3, xat21_add_type/2, xat21_add_ctors/3, xat21_add_def/2, xat21_collect_a/2, xat21_collect_b/2, xat21_collect/1, xat21_collect_nt/2, xat21_unrefine/1, xat21_type_head_p/1, xat21_norm_ty/3, xat21_norm_list/4, xat21_ty_key/2, xat21_ty_tvar/2, xat21_set_of/2, xat21_subst_ty/2, xat21_zip_sm/3, xat21_ty_bad/4, xat21_list_bad/4, xat21_name_bad/5, xat21_vars_bad/6, xat21_closure/3, xat21_closure_assocs/3, xat21_spec/1, xat21_spec_effs/2, xat21_known_effect_p/1, xat21_provably_pure_p/1, xat21_concrete_effect_p/1, xat21_spec_assocs/2, xat21_akey/4, xat21_gkey/2, xat21_env_bind/3, xat21_decl_ty/2, xat21_param_env/3, xat21_pat_env/4, xat21_pat_list_env/4, xat21_vars_env/3, xat21_elem_ty/1, xat21_gen_app/6, xat21_gen_app_loop/4, xat21_infer_tps/5, xat21_tyof/3, xat21_tyof_call/3, xat21_last/1, xat21_ctor_ty/4, xat21_binds_env/5, xat21_bind_all/2, xat21_walk_list/5, xat21_walk_let/4, xat21_walk_binds/6, xat21_walk_mv/4, xat21_walk_lambda/4, xat21_walk_params/5, xat21_walk_clauses/5, xat21_walk_case/5, xat21_acc_site/2, xat21_acc_factor/2, xat21_walk/4, xat21_special_head_p/1, xat21_walk_form/4, xat21_walk_pack/4, xat21_site_of/5, xat21_ty_bad_dyn/1, xat21_msg_d1/2, xat21_msg_d2/3, xat21_msg_d3/2, xat21_msg_d4/3, xat21_msg_d5/3, xat21_msg_d6/1, xat21_msg_d7/2, xat21_msg_d8/2, xat21_msg_d9/3, xat21_split_cap/0, xat21_inst_cap/0, xat21_mod_info/5, xat21_mod_traits/2, xat21_mod_exports/3, xat21_exp_hits/4, xat21_whole_p/1, xat21_base/1, xat21_meta_unit/1, xat21_meta_hit/2, xat21_str_mention_p/2, xat21_ext_import/2, xat21_closed_err/3, xat21_occ/4, xat21_params_dyn_p/1, xat21_walk_def/6, xat21_walk_impl_items/7, xat21_walk_impl/4, xat21_take/3, xat21_drop/2, xat21_walk_trait/4, xat21_walk_top/5, xat21_walk_all/8, xat21_rw_dyn/3, xat21_rw_dyn_list/4, xat21_groups/2, xat21_impls_of/3, xat21_has_pimpl_p/2, xat21_pat_match/4, xat21_find_impl/5, xat21_assoc_ok_p/4, xat21_ground_p/2, xat21_covariant_p/2, xat21_cov_loop/2, xat21_variance_ok_p/5, xat21_any_occ_ok_p/3, xat21_add_variant/4, xat21_has_variant_p/2, xat21_variants_of/6, xat21_add_impls/5, xat21_impure_method/2, xat21_first_eff_def/1, xat21_variant_err/3, xat21_check_group/5, xat21_dname/1, xat21_gpart/1, xat21_cname/2, xat21_wname/4, xat21_ctor_map/3, xat21_gen_data/2, xat21_gen_vars/3, xat21_assoc_subst/2, xat21_sub_params/5, xat21_arg_names/2, xat21_am_merge/2, xat21_am_merge_loop/3, xat21_var_am/4, xat21_mk_def/5, xat21_gen_wrappers/7, xat21_gen_arms/6, xat21_gen_dispatch/6, xat21_gen_assoc_items/6, xat21_gen_trait_impl/7, xat21_gen_all_wrappers/7, xat21_gen_all_dispatch/7, xat21_gen_group/5, xat21_gen_closure/9, xat21_tparam_site_p/2, xat21_uncovered_impl/3, xat21_build_table/10, xat21_wire_pk/3, xat21_finish_forms/6, xat21_cg_index/4, xat21_trait_defaults/2, xat21_cg_methods/6, xat21_sig_dec_p/2, xat21_sig_dec_loop/2, xat21_succ/2, xat21_succ_loop/3, xat21_bfs/3, xat21_chk_d8/2, xat21_d8_member/3, xat21_label_name/1, xat21_last_bar/3, xat21_label_trait/1, xat21_factor_size/3, xat21_max_size/4, xat21_chk_d9/4, xat21_has_dyn_p/1, xat21_gen_forms/3, xat21_dyn_desugar/3, xat21_dyn_desugar_nt/4, xan_t21_dyn_desugar/4, xat21_msg_r1/2, xat21_msg_r2/1, xat21_msg_r3/2, xat21_msg_free/2, xat21_msg_reserved/1, xat21_msg_dup/4, xat21_reserved_p/1, xat21_param_types/2, xat21_builtin_ty_p/1, xat21_refine_shape_p/2, xat21_all_lists_p/1, xat21_nested_refine/2, xat21_nested_list/2, xat21_impure_head_p/1, xat21_kind_test/2, xat21_fresh_sym/1, xat21_rp/4, xat21_rp_list/5, xat21_rp_cond/5, xat21_rp_let/4, xat21_rp_binds/8, xat21_rp_beta/4, xat21_rp_beta_bind/6, xat21_beta_binds/7, xat21_and_tests/2, xat21_pred_free/2, xat21_pred_free_list/2, xat21_pred_free_cond/2, xat21_pred_free_let/5, xat21_env_bind_set/2, xat21_pred_free_bad/2, xat21_names_set/2, xat21_subst_sym/3, xat21_subst_cond/4, xat21_subst_list/4, xat21_subst_binds/4, xat21_rf_conj/6, xat21_rs_with/3, xat21_rf_param/5, xat21_rf_checked/9, xat21_rf_params/6, xat21_rf_ret/5, xat21_unq/1, xat21_rf_scan/3, xat21_clauses_bad/3, xat21_pat_bad/3, xat21_pat_list_bad/3, xat21_binds_bad/3, xat21_params_bad/3, xat21_param_set/2, xat21_rf_def/4, xat21_rf_decl_ty/4, xat21_rf_fields/5, xat21_rf_variants/5, xat21_rf_items/5, xat21_rf_form/3, xat21_rf_forms/4, xat21_refine_desugar/1, xan_t21_refine_desugar/1, xan_t21_pred_free/2, xat21_guarded_p/3, xat21_param_types_map/2, xat21_st_good/0, xat21_st_refuted/0, xat21_st_bad/0]).
+-export([xat21_lc/1, xat21_plen_loop/2, xat21_plen/1, xat21_plist_p/1, xat21_name_p/1, xat21_is/2, xat21_form_p/2, xat21_def_head_p/1, xat21_eff_sym_p/1, xat21_eff_clause_p/1, xat21_all_eff_p/1, xat21_pure_clause_p/1, xat21_app/2, xat21_smem_p/2, xat21_sadd/2, xat21_hex/1, xat21_zenc_loop/4, xat21_zenc/1, xat21_contracts/2, xat21_req_ens/2, xat21_has_decreases_p/1, xat21_split_def/1, xat21_hdr_tvs/2, xat21_param/1, xat21_syms_loop/2, xat21_syms/1, xat21_fresh/3, xat21_parse_sig/1, xat21_parse_default/1, xat21_trait_items/5, xat21_parse_trait/1, xat21_effs_of/2, xat21_impl_items/3, xat21_defs_impure_p/1, xat21_parse_impl/2, xat21_decl_hdr/1, xat21_field_tys/2, xat21_variants/2, xat21_maker_names/3, xat21_add_makers/3, xat21_last_slash/3, xat21_empty_st/0, xat21_add_trait/2, xat21_add_mnames/3, xat21_add_type/2, xat21_add_ctors/3, xat21_add_def/2, xat21_collect_a/2, xat21_collect_b/2, xat21_collect/1, xat21_collect_nt/2, xat21_unrefine/1, xat21_type_head_p/1, xat21_norm_ty/3, xat21_norm_list/4, xat21_ty_key/2, xat21_ty_tvar/2, xat21_set_of/2, xat21_subst_ty/2, xat21_zip_sm/3, xat21_ty_bad/4, xat21_list_bad/4, xat21_name_bad/5, xat21_vars_bad/6, xat21_closure/3, xat21_closure_assocs/3, xat21_spec/1, xat21_spec_effs/2, xat21_known_effect_p/1, xat21_provably_pure_p/1, xat21_concrete_effect_p/1, xat21_spec_assocs/2, xat21_akey/4, xat21_gkey/2, xat21_env_bind/3, xat21_decl_ty/2, xat21_param_env/3, xat21_pat_env/4, xat21_pat_list_env/4, xat21_vars_env/3, xat21_elem_ty/1, xat21_gen_app/6, xat21_gen_app_loop/4, xat21_infer_tps/5, xat21_tyof/3, xat21_tyof_call/3, xat21_last/1, xat21_ctor_ty/4, xat21_binds_env/5, xat21_bind_all/2, xat21_walk_list/5, xat21_walk_let/4, xat21_walk_binds/6, xat21_walk_mv/4, xat21_walk_lambda/4, xat21_walk_params/5, xat21_walk_clauses/5, xat21_walk_case/5, xat21_acc_site/2, xat21_acc_factor/2, xat21_walk/4, xat21_special_head_p/1, xat21_walk_form/4, xat21_walk_pack/4, xat21_site_of/5, xat21_ty_bad_dyn/1, xat21_msg_d1/2, xat21_msg_d2/3, xat21_msg_d3/2, xat21_msg_d4/3, xat21_msg_d5/3, xat21_msg_d6/1, xat21_msg_d7/2, xat21_msg_d8/2, xat21_msg_d9/3, xat21_split_cap/0, xat21_inst_cap/0, xat21_mod_info/5, xat21_mod_traits/2, xat21_mod_exports/3, xat21_exp_hits/4, xat21_whole_p/1, xat21_base/1, xat21_meta_unit/1, xat21_meta_hit/2, xat21_str_mention_p/2, xat21_ext_import/2, xat21_closed_err/3, xat21_occ/4, xat21_params_dyn_p/1, xat21_walk_def/6, xat21_walk_impl_items/7, xat21_walk_impl/4, xat21_take/3, xat21_drop/2, xat21_walk_trait/4, xat21_walk_top/5, xat21_walk_all/8, xat21_rw_dyn/3, xat21_rw_dyn_list/4, xat21_groups/2, xat21_impls_of/3, xat21_has_pimpl_p/2, xat21_pat_match/4, xat21_find_impl/5, xat21_assoc_ok_p/4, xat21_ground_p/2, xat21_covariant_p/2, xat21_cov_loop/2, xat21_variance_ok_p/5, xat21_any_occ_ok_p/3, xat21_add_variant/4, xat21_has_variant_p/2, xat21_variants_of/6, xat21_add_impls/5, xat21_impure_method/2, xat21_first_eff_def/1, xat21_variant_err/3, xat21_check_group/5, xat21_dname/1, xat21_gpart/1, xat21_cname/2, xat21_wname/4, xat21_ctor_map/3, xat21_gen_data/2, xat21_gen_vars/3, xat21_assoc_subst/2, xat21_sub_params/5, xat21_arg_names/2, xat21_am_merge/2, xat21_am_merge_loop/3, xat21_var_am/4, xat21_mk_def/5, xat21_gen_wrappers/7, xat21_gen_arms/6, xat21_gen_dispatch/6, xat21_gen_assoc_items/6, xat21_gen_trait_impl/7, xat21_gen_all_wrappers/7, xat21_gen_all_dispatch/7, xat21_gen_group/5, xat21_gen_closure/9, xat21_tparam_site_p/2, xat21_uncovered_impl/3, xat21_build_table/10, xat21_wire_pk/3, xat21_finish_forms/6, xat21_cg_index/4, xat21_trait_defaults/2, xat21_cg_methods/6, xat21_sig_dec_p/2, xat21_sig_dec_loop/2, xat21_succ/2, xat21_succ_loop/3, xat21_bfs/3, xat21_chk_d8/2, xat21_d8_member/3, xat21_label_name/1, xat21_last_bar/3, xat21_label_trait/1, xat21_factor_size/3, xat21_max_size/4, xat21_chk_d9/4, xat21_has_dyn_p/1, xat21_gen_forms/3, xat21_dyn_desugar/3, xat21_dyn_desugar_nt/4, xan_t21_dyn_desugar/4, xat21_msg_r1/2, xat21_msg_r2/1, xat21_msg_r3/2, xat21_msg_free/2, xat21_msg_reserved/1, xat21_msg_dup/4, xat21_reserved_p/1, xat21_param_types/2, xat21_builtin_ty_p/1, xat21_refine_shape_p/2, xat21_all_lists_p/1, xat21_nested_refine/2, xat21_nested_list/2, xat21_impure_head_p/1, xat21_binder_head_p/1, xat21_kind_test/2, xat21_fresh_sym/1, xat21_rp/4, xat21_rp_list/5, xat21_rp_cond/5, xat21_rp_let/4, xat21_rp_binds/8, xat21_rp_beta/4, xat21_rp_beta_bind/6, xat21_beta_binds/7, xat21_and_tests/2, xat21_pred_free/2, xat21_pred_free_list/2, xat21_pred_free_cond/2, xat21_pred_free_let/5, xat21_env_bind_set/2, xat21_pred_free_bad/2, xat21_names_set/2, xat21_subst_sym/3, xat21_subst_cond/4, xat21_subst_list/4, xat21_subst_binds/4, xat21_rf_conj/6, xat21_rs_with/3, xat21_rf_param/5, xat21_rf_checked/9, xat21_rf_params/6, xat21_rf_ret/5, xat21_unq/1, xat21_rf_scan/3, xat21_clauses_bad/3, xat21_pat_bad/3, xat21_pat_list_bad/3, xat21_binds_bad/3, xat21_params_bad/3, xat21_param_set/2, xat21_rf_def/4, xat21_rf_decl_ty/4, xat21_rf_fields/5, xat21_rf_variants/5, xat21_rf_items/5, xat21_rf_form/3, xat21_rf_forms/4, xat21_refine_desugar/1, xan_t21_refine_desugar/1, xan_t21_pred_free/2, xat21_guarded_p/3, xat21_param_types_map/2, xat21_st_good/0, xat21_st_refuted/0, xat21_st_bad/0]).
 
 %% Short-circuiting Result binder `(cons ok val)` local to this shard, so it depends on no tool's macro.
 % @macro
@@ -3463,6 +3463,17 @@ xat21_impure_head_p(H) ->
         (S =:= "put!") orelse
         (S =:= "push!")).
 
+%% Binding builtins outside the Section 5.5 predicate grammar: the renamer never freshens their binders, so a
+%% substituted subject or a renamed `let` name could land inside one and read the wrong binding (R3).
+% -spec xat21_binder_head_p(any()) -> boolean().
+xat21_binder_head_p(H) ->
+    S = xat21_lc(H),
+    ((S =:= "if-some") orelse
+        (S =:= "when-some") orelse
+        (S =:= "if-match") orelse
+        (S =:= "when-match") orelse
+        (S =:= "recv-match")).
+
 %% Kind test of a typed lambda parameter (the compiler's parameter guard), or nil for an unsupported type (R2).
 xat21_kind_test(Ty, V) ->
     S = case al_truthy(xat21_name_p(Ty)) of
@@ -3525,7 +3536,8 @@ xat21_rp(E, Ren, Rs, Ctx) ->
                                         al_truthy(xat21_is(al_car(E), "mv-let")) orelse
                                         al_truthy(xat21_is(al_car(E), "bind")) orelse
                                         al_truthy(xat21_is(al_car(E), "match")) orelse
-                                        al_truthy(xat21_is(al_car(E), "case"))) of
+                                        al_truthy(xat21_is(al_car(E), "case")) orelse
+                                        al_truthy(xat21_binder_head_p(al_car(E)))) of
                                         true -> al_cons(nil, xat21_msg_r3(Ctx, al_car(E)));
                                         false -> case al_truthy(xat21_is(al_car(E), "cond")) of
                                             true -> xat21_rp_cond(al_cdr(E), Ren, Rs, Ctx, nil);
@@ -4539,6 +4551,10 @@ xat21_st_good() ->
             "(trait (Source s !e) (read-key ((x s) (k str)) -> i64 !e)) (struct Mem (v i64)) (struct Disk (v i64)) (impl (Source Mem) (def read-key ((x Mem) (k str)) -> i64 1)) (impl (Source Disk !fs) (def read-key ((x Disk) (k str)) -> i64 !fs (progn (read-file k) 0))) (def run ((d (dyn Source))) -> i64 (ensures (>= result 1)) (read-key d \"k\")) (def io-shell ((d Disk)) -> i64 !fs (progn (read-key (pack-dyn (Source !fs) d) \"k\") 0)) (def main () -> i64 (run (pack-dyn Source (make-Mem 1))))"
         ]),
         al_vec([
+            "t21_eff_refined_ret",
+            "(trait (Source s !e) (read-key ((x s)) -> i64 !e)) (struct Mem (v i64)) (impl (Source Mem) (def read-key ((x Mem)) -> i64 2)) (def run ((d (dyn Source))) -> (i64 (>= result 1)) (read-key d)) (def main () -> i64 (run (pack-dyn Source (make-Mem 1))))"
+        ]),
+        al_vec([
             "t21_pos_assoc",
             "(trait (Seq c) (:type Elem) (first ((x c)) -> (Elem c))) (struct Nums (n i64)) (struct Ones (n i64)) (impl (Seq Nums) (:type Elem i64) (def first ((x Nums)) -> i64 5)) (impl (Seq Ones) (:type Elem i64) (def first ((x Ones)) -> i64 1)) (def head2 ((d (dyn (Seq (= (Elem) i64))))) -> (i64 (>= result 1)) (first d)) (def main () -> i64 (+ (head2 (pack-dyn (Seq (= (Elem) i64)) (make-Nums 4))) (head2 (pack-dyn (Seq (= (Elem) i64)) (make-Ones 4)))))"
         ]),
@@ -4641,6 +4657,12 @@ xat21_st_refuted() ->
             "(trait (Get a) (get-val ((x a)) -> i64)) (struct One (v i64)) (struct Two (v i64)) (impl (Get One) (def get-val ((x One)) -> i64 1)) (impl (Get Two) (def get-val ((x Two)) -> i64 2)) (def run ((d (dyn Get))) -> (i64 (= result 1)) (get-val d)) (def main () -> i64 (+ (run (pack-dyn Get (make-One 3))) (run (pack-dyn Get (make-Two 0)))))",
             "run_spec",
             "¬ (run_typed (XaDynGet.__xa_dync_get__two (Two.mk 0)) = 1)"
+        ]),
+        al_vec([
+            "t21_neg_eff_refined_ret",
+            "(trait (Source s !e) (read-key ((x s)) -> i64 !e)) (struct Mem (v i64)) (impl (Source Mem) (def read-key ((x Mem)) -> i64 2)) (def run ((d (dyn Source))) -> (i64 (>= result 3)) (read-key d)) (def main () -> i64 (run (pack-dyn Source (make-Mem 1))))",
+            "run_spec",
+            "¬ (run_typed (XaDynSource.__xa_dync_source__mem (Mem.mk 1)) ≥ 3)"
         ]),
         al_vec([
             "t21_neg_dyn_dead_pack",
@@ -4851,6 +4873,21 @@ xat21_st_bad() ->
             "t21_rf_r3",
             "(def f ((x i64 (let ((y 1)) (setq y 2) (> x y)))) -> i64 x)",
             "setq is not a pure modelled operation"
+        ]),
+        al_vec([
+            "t21_rf_r3_if_some",
+            "(def f ((o (? i64)) (x (i64 b (if-some (x o) (< b x) t)))) -> (i64 (= result 0)) (if (null o) 0 1))",
+            "if-some is not a pure modelled operation"
+        ]),
+        al_vec([
+            "t21_rf_r3_when_some_let",
+            "(def g ((o (? i64)) (x i64 (let ((y 100)) (or (null o) (when-some (y o) (< x y)))))) -> (i64 (< result 100)) (if (null o) 0 x))",
+            "when-some is not a pure modelled operation"
+        ]),
+        al_vec([
+            "t21_rf_r3_if_match",
+            "(data Opt (Som (v i64)) (Non)) (def f ((o Opt) (x (i64 b (if-match (Som x) o (< b x) t)))) -> (i64 (= result 0)) (match o ((Som v) 1) (_ 0)))",
+            "if-match is not a pure modelled operation"
         ]),
         al_vec([
             "t21_rf_reserved",

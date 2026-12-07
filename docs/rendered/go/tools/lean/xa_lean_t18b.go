@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 213 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 215 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3646,6 +3646,43 @@ func xalT18bParamEnv(ps any, env any) any {
 	}
 }
 
+// Expected tail type of a declared return: an inline refined scalar return `(T pred)` over a builtin scalar
+// contributes its base `T`, since the predicate is a contract and never part of the type a trait method's
+// declared result must match (a scalar name takes no type arguments, so no applied type is unwrapped here).
+// local
+func xalT18bWantRet(rt any) any {
+	if (pairp(rt) &&
+		alTruthy(xalProperListP(rt)) &&
+		(xalProperListLen(rt) == 2) &&
+		symbolp(alHead(rt)) &&
+		(!(alHead(rt) == nil)) &&
+		pairp(alHead(alTail(rt))) &&
+		alTruthy(xalT18bScalarTyP(stringDowncase(alStr(alHead(rt)))))) {
+		return alHead(rt)
+	} else {
+		return rt
+	}
+}
+
+// Builtin scalar type names, the only ones an inline refined return may wrap.
+// local
+func xalT18bScalarTyP(s string) bool {
+	return (alEqual(s, "i64") ||
+		alEqual(s, "int") ||
+		alEqual(s, "integer") ||
+		alEqual(s, "fixnum") ||
+		alEqual(s, "num") ||
+		alEqual(s, "number") ||
+		alEqual(s, "f64") ||
+		alEqual(s, "float") ||
+		alEqual(s, "bool") ||
+		alEqual(s, "boolean") ||
+		alEqual(s, "str") ||
+		alEqual(s, "string") ||
+		alEqual(s, "sym") ||
+		alEqual(s, "symbol"))
+}
+
 // Rewrite one `def` form under its parameter types.
 // local
 func xalT18bTwDef(d any, st any) any {
@@ -3670,7 +3707,14 @@ func xalT18bTwDef(d any, st any) any {
 			},
 		)
 		body := func() any { if alTruthy(hasCap) { return alTail(rest1) }; return rest1 }()
-		r := xalT18bTwTails(body, xalT18bParamEnv(nth(2, d), map[any]any{}), rt, st, nil, nil)
+		r := xalT18bTwTails(
+			body,
+			xalT18bParamEnv(nth(2, d), map[any]any{}),
+			xalT18bWantRet(rt),
+			st,
+			nil,
+			nil,
+		)
 		if (alAt(r, 0) == nil) {
 			return r
 		} else {
