@@ -1,0 +1,78 @@
+;;; Regression oracles for false MLE convergence and dropped rare log-rank contrasts.
+(import result :as r)
+(import exp.survival_core :as c)
+(import exp.survival_cox :as cx)
+(import exp.survival_aft :as a)
+(import exp.survival_km :as km)
+(import exp.stats_num :as n)
+
+;; Designs separated between levels, partially separated with a nuisance slope, and censored.
+(def- cox-separated? ((ties sym) (lim c/SurvivalLimits)) -> bool
+  (let* ((ts (f64-vec-from-list '(3.0 4.0 1.0 2.0))) (e (i64-vec-make 4 1))
+         (x (f64-vec-from-list '(0.0 0.0 1.0 1.0)))
+         (x2 (f64-vec-from-list '(0.0 0.0 0.0 1.0 1.0 1.0 1.0 0.0)))
+         (ordered (f64-vec-from-list '(1.0 2.0 3.0 4.0)))
+         (censored (i64-vec-from-list '(1 1 0 0))) (early (f64-vec-from-list '(1.0 1.0 0.0 0.0)))
+         (continuous (f64-vec-from-list '(4.0 3.0 2.0 1.0))))
+    (and (r/err-p (cx/surv-cox-fit ts e x 1 ties 0.0 lim))
+         (r/err-p (cx/surv-cox-fit ts e x2 2 ties 0.0 lim))
+         (r/err-p (cx/surv-cox-fit ordered censored early 1 ties 0.0 lim))
+         (r/err-p (cx/surv-cox-fit ordered e continuous 1 ties 0.0 lim))
+         (r/ok-p (cx/surv-cox-fit ts e x 1 ties 0.5 lim))
+         (r/ok-p (cx/surv-cox-fit ts e x2 2 ties 0.5 lim)))))
+
+;; Provides ordered event times with no tie-rounding ambiguity.
+(def- times ((v !f64-vec) (i i64) (n0 i64)) -> f64-vec
+  (if (fx= i n0) v (times (f64-vec-set v i (f64 (fx+ i 1))) (fx+ i 1) n0)))
+
+;; A censored-only stratum can increase its log-time location without bound.
+(def- aft-separated? ((lim c/SurvivalLimits)) -> bool
+  (let* ((ts (times (f64-vec-make 16 0.0) 0 16))
+         (e (i64-vec-set (i64-vec-set (i64-vec-make 16 1) 14 0) 15 0))
+         (x (f64-vec-set (f64-vec-set (f64-vec-make 16 0.0) 14 1.0) 15 1.0)))
+    (r/err-p (a/surv-aft-lognormal ts e x 1 lim))))
+
+;; Checks both false MLEs and positive controls recovered by ridge.
+(def separation-regression () -> str
+  (let* ((lim (c/surv-default-limits)) (b (cox-separated? 'breslow lim))
+         (e (cox-separated? 'efron lim)) (a0 (aft-separated? lim)))
+    (if (and b e a0) "H1_PASS" (cat "H1_FAIL Cox/Breslow, Cox/Efron, AFT: " (format-sexp (list b e a0))))))
+
+;; Places a rare group at the second failure, then alternates the two common groups.
+(def- groups ((out !i64-vec) (i i64) (size i64) (rare i64) (even i64) (odd i64)) -> i64-vec
+  (if (fx= i size) out
+    (groups (i64-vec-set out i (cond ((fx= i 1) rare) ((fx= (fxand i 1) 0) even) (t odd)))
+      (fx+ i 1) size rare even odd)))
+
+;; Uses a 65-digit decimal hypergeometric oracle. For df=2, p=exp(-chi-square/2).
+(def- weighted-case? ((ts f64-vec) (e i64-vec) (k i64) (rare i64) (even i64) (odd i64)
+                      (gam f64) (want f64) (tail f64) (lim c/SurvivalLimits)) -> bool
+  (let* ((size (f64-vec-len ts)) (g (groups (i64-vec-make size 0) 0 size rare even odd)))
+    (match (km/surv-logrank ts e g k 'fleming-harrington 0.0 gam lim)
+      ((r/Err _) nil)
+      ((r/Ok v)
+       (let ((p (f64-vec-ref v 1)))
+         (and (f64= (f64-vec-ref v 2) 2.0) (f64< (n/abs (f64- (f64-vec-ref v 0) want)) 2.0e-12)
+              (if (f64= tail 0.0) (f64= p 0.0)
+                (f64< (n/abs (f64- (f64/ p tail) 1.0)) 2.0e-12))))))))
+
+;; Runs every labeling, including putting the rare group in the formerly omitted slot.
+(def- weighted-labels? ((size i64) (gam f64) (chi f64) (tail f64) (lim c/SurvivalLimits)) -> bool
+  (let ((ts (times (f64-vec-make size 0.0) 0 size)) (e (i64-vec-make size 1)))
+    (and (weighted-case? ts e 3 0 1 2 gam chi tail lim) (weighted-case? ts e 3 0 2 1 gam chi tail lim)
+         (weighted-case? ts e 3 1 0 2 gam chi tail lim) (weighted-case? ts e 3 1 2 0 gam chi tail lim)
+         (weighted-case? ts e 3 2 0 1 gam chi tail lim) (weighted-case? ts e 3 2 1 0 gam chi tail lim)
+         ;; Empty group zero forces a physical pivot swap without changing the supported contrasts.
+         (weighted-case? ts e 4 3 1 2 gam chi tail lim))))
+
+;; Checks two independently nonzero rare-group variances and the underflowing chi-square tail.
+(def weighted-regression () -> str
+  (let* ((lim (c/surv-default-limits))
+         (g2 (weighted-labels? 1000 2.0 998.0406649588516564 1.8976811629621206e-217 lim))
+         (g1 (weighted-labels? 2000 1.0 1998.0177565655339349 0.0 lim)))
+    (if (and g2 g1) "H2_PASS" (cat "H2_FAIL FH(0,2), FH(0,1): " (format-sexp (list g2 g1))))))
+
+;; Keeps the outcome of both reproductions visible even on the pre-fix revision.
+(def main () -> str
+  (let* ((h1 (separation-regression)) (h2 (weighted-regression)))
+    (cat h1 " " h2 (if (and (equal h1 "H1_PASS") (equal h2 "H2_PASS")) " ALL_TESTS_PASSED" ""))))
