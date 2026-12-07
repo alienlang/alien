@@ -234,14 +234,14 @@
   (def- lock-for ((dir str) (slots i64)) -> i64 !fs
     (if (and (fx>= slots 1) (fx<= slots 1048576)) (lock-dir dir) -22))
 
-  ;; True when no complete log occupies `path`: it is absent, or shorter than a header, which only an interrupted
-  ;; creation leaves (no commit is acknowledged before a synced header). A longer file is never replaced.
-  (def- create-target-free? ((path str)) -> bool (!fs !fs-ro)
-    (let ((fd (fd-open path 64 0)))
-      (if (fx< fd 0)
-        (fx= fd -2)
-        (let* ((n (fd-size fd)) (_ (fd-close fd)))
-          (and (fx>= n 0) (fx< n 24))))))
+  ;; True when no complete log occupies `path`: it is absent, or a regular file shorter than a header, which only an
+  ;; interrupted creation leaves (no commit is acknowledged before a synced header). lstat never opens or follows
+  ;; `path`, so a FIFO, socket, device, directory or symlink fails closed at once; a longer file is never replaced.
+  (def- create-target-free? ((path str)) -> bool !fs-ro
+    (let ((st (sys-lstat path)))
+      (if (null st) t
+        (let ((sz (car st)) (mode (nth 2 st)))
+          (and (fx= (fxand mode 61440) 32768) (fixnump sz) (fx>= sz 0) (fx< sz 24))))))
 
   ;; Stage the synced header under a temporary name and publish it by rename, so a crash or an I/O error during
   ;; creation never leaves a header-less log that would make every later create and open fail.
