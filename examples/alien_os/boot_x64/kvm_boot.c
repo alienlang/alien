@@ -257,7 +257,8 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
     if (memcmp(eh.e_ident, ELFMAG, SELFMAG) != 0 || eh.e_ident[EI_CLASS] != ELFCLASS64 ||
         eh.e_ident[EI_DATA] != ELFDATA2LSB || eh.e_ident[EI_VERSION] != EV_CURRENT ||
         eh.e_version != EV_CURRENT || eh.e_type != ET_EXEC || eh.e_machine != EM_X86_64 ||
-        eh.e_phentsize != sizeof(Elf64_Phdr) || eh.e_phnum == 0 || eh.e_phnum > MAX_ELF_PHDRS) {
+        eh.e_ehsize != sizeof(Elf64_Ehdr) || eh.e_phentsize != sizeof(Elf64_Phdr) ||
+        eh.e_phnum == 0 || eh.e_phnum > MAX_ELF_PHDRS) {
         fprintf(stderr, "kvm_boot: unsupported or invalid ELF64 header in '%s'\n", path);
         close(fd);
         return -1;
@@ -305,11 +306,15 @@ static int elf64_load_impl(const char *path, uint8_t *ram, ElfImage *img, uint64
             fprintf(stderr, "kvm_boot: ELF64 PT_LOAD file range out of bounds in '%s'\n", path);
             goto fail;
         }
+        if ((ph->p_flags & (PF_W | PF_X)) == (PF_W | PF_X)) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD is both writable and executable in '%s'\n", path);
+            goto fail;
+        }
         if (ph->p_memsz == 0) continue;
 
         uint64_t addr = (ph->p_paddr != 0u) ? ph->p_paddr : ph->p_vaddr;
-        if (addr >= ram_size || ph->p_memsz > ram_size - addr) {
-            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD [%#" PRIx64 ", +%#" PRIx64 ") outside 8 MiB RAM\n",
+        if (addr < GUEST_PAGE_SIZE || addr >= ram_size || ph->p_memsz > ram_size - addr) {
+            fprintf(stderr, "kvm_boot: ELF64 PT_LOAD [%#" PRIx64 ", +%#" PRIx64 ") outside usable 8 MiB RAM\n",
                     addr, (uint64_t)ph->p_memsz);
             goto fail;
         }
