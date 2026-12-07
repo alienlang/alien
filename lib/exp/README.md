@@ -1,6 +1,6 @@
 # Alien Opt-In Library Tier (`lib/exp/`)
 
-Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (209 documented package entries: 202 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, particle fluids and deformable-body physics, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
+Per Yariv's guidance (*"be wary of adding too many apis to stdlib. maybe add new apis that aren't super fundamental to some experimental package"*), `lib/exp/` provides an **opt-in package tier** (210 documented package entries: 203 packages below, including bioinformatics, data, protocol, confinement, testing, text, codec, archive, image, cryptography, PKI/X.509/OpenSSH, WebAssembly, SAT, finite-domain CP, database, PDF, signal-processing, wavelet analysis, circuit simulation, dense linear-algebra, sparse linear-algebra, 2D finite elements, particle fluids and deformable-body physics, electromagnetic and acoustic FDTD wave simulation, ODE, stochastic SDEs and Gillespie/Gibson-Bruck SSA, interpolation and quadrature, statistics, optimization, nonlinear programming, exact network flows and general matching, tree ML, binary-format inspector, lossless audio, time-series, search, geometry, orbital mechanics, spatial pathfinding, Excel OOXML, 2D vector rasterizer/SVG/TrueType, HTML5 parsing/sanitizing and CSS selectors, distributed consensus, and AlienOS App SDK packages, plus 7 scripting modules documented in [`SCRIPTING.md`](SCRIPTING.md)). Related helper modules are grouped with their parent packages; the `exp.ml.*` extension is described separately.
 
 ## Core Invariants
 
@@ -30,6 +30,44 @@ Pure 2D CT/PET reconstruction (`--caps none --strict-types`). Use `tomo-default-
 - [`exp.tomo_iter`](tomo_iter.aln): pass a checked plan, measured sinogram, and initial image. SIRT and per-view SART use row and column normalization, optionally enforce nonnegativity, and safeguard the full Euclidean residual. MLEM conserves supported counts to floating-point roundoff and zeros pixels with no sensitivity. Seed it positively on visible pixels; positive observations with zero prediction are rejected. OSEM conserves the active subset's counts, not necessarily the full scan's. FISTA-TV uses power iteration, quadratic backtracking, and the requested number of projected dual TV iterations per prox evaluation. Its objective is `0.5*||Rx-y||² + lambda*TV(x)` with optional nonnegativity; the TV stencil is in pixel units.
 
 Run `./tests/run_exp_pkg_test.aln tomo_radon` for numerical and validation oracles. For the six-language comparison, see the [tomography benchmark](../../bench/tomo_radon/README.md).
+
+### `exp.astro_time`, `exp.astro_coords`, and `exp.astro_ephem`
+
+Dependency-free positional astronomy in radians and uniform Julian days. See
+[coefficient and reference notices](ASTRO-NOTICES.md), the
+[oracle suite](../../tests/exp_astro_ephem_test.aln), and the
+[six-language benchmark](../../bench/astro_ephem/README.md).
+
+- [`exp.astro_time`](astro_time.aln): checked, compensated two-part JD and MJD;
+  proleptic Gregorian and Julian calendars with astronomical years -2000 through
+  6000. `astro-ymd-to-jd` takes a fraction since midnight, so `0.5` means noon.
+  TT/TAI and TT/UT1 shifts preserve the small part. Ordinary UTC conversion takes
+  the caller's TAI−UTC offset; it does not encode leap seconds, ship a leap-second
+  table, or infer UT1 from UTC. The Espenak–Meeus Delta-T fit is a historical and
+  predictive approximation, not an Earth-orientation data service. ERA uses UT1;
+  GMST/GAST take UT1 and TT separately. GAST uses IAU 2006 GMST and IAU 2000B
+  nutation plus complementary terms, not the full 2000A/2006 sidereal model.
+- [`exp.astro_coords`](astro_coords.aln): IAU 2006 ICRS/ecliptic and ICRS/Galactic
+  frames, common-equinox ecliptic rotations, and local horizon transforms. Pairs
+  are `[longitude latitude]` or `[azimuth altitude]` with azimuth east of north.
+  Round trips compare directions; longitude is undefined at a pole or zenith.
+  Topocentric parallax uses WGS84 and km; aberration takes observer velocity in
+  units of *c*. Refraction uses hPa and °C, with a continuous taper from −1° to
+  −3°; its exact numerical inverse is distinct from the Bennett approximation.
+  Packed batches validate the policy and every input lane before allocating output.
+- [`exp.astro_ephem`](astro_ephem.aln): 1800 through 2050, truncated VSOP87D Sun,
+  Meeus 47 Moon, and JPL short-window fitted planet states. Sun and Moon positions
+  return `[apparent-ecliptic-longitude latitude distance apparent-RA apparent-Dec]`
+  (AU for the Sun, km for the Moon); `astro-moon-mean-pos` returns the geometric
+  ecliptic triple. Planet vectors are instantaneous heliocentric XYZ followed by
+  Earth-centered XYZ in J2000 ecliptic AU, without light time. The Earth center
+  is corrected from the fitted Earth–Moon barycenter. Phase and seasonal roots
+  return TT strictly after the supplied start. Solar events give offsets within the supplied 24-hour UT1 window:
+  `[upper-transits bands]`, where each band is `[name status [(rise . offset) ...]]`.
+  Status is `crossing`, `always-up`, `always-down`, or `grazing`.
+  The model uses the standard sea-level −50′ sunrise threshold and −6°, −12°, and
+  −18° twilight levels. Refined roots are not guarantees of observed times near
+  a grazing horizon, where weather, terrain and model errors dominate.
 
 ### `exp.rf_network`, `exp.rf_tline`, and `exp.rf_array`
 
