@@ -719,11 +719,13 @@ PATH="$PWD/build:$PATH" ./bench/verify/run_verify.aln --verify-acr-file bench/ve
 
 The gate checks the file, runs Lean with warnings treated as errors, and audits axiom reports. A missing Lean binary is not a pass.
 
-The Wave 6 production-battery models (SSRF classifier, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination and the unified nonce allocator; see [the Wave 6 design](ALIEN-WEB-WAVE6-DESIGN.md)) live in [`bench/verify/web/AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean) and run with `make verify-wave6`, which is part of `make verify`.
+The Wave 6 production-battery models (SSRF classifier, webhook dual-key replay, telemetry cardinality, mail header CRLF safety, upload key containment, drain termination and the unified nonce allocator; see [the Wave 6 design](ALIEN-WEB-WAVE6-DESIGN.md)) live in [`bench/verify/web/AlienWebWave6Safety.lean`](../bench/verify/web/AlienWebWave6Safety.lean) (**194** public theorems) and run with `make verify-wave6`, which is part of `make verify`.
+
+The Wave 7 production-battery models (BREACH-safe compression and conditional responses, GCRA rate limiting, bounded S3-FIFO/TTL cache eviction, and OpenAPI secret exclusion; see [the Wave 7 design](ALIEN-WEB-WAVE7-DESIGN.md)) live in [`bench/verify/web/AlienWebWave7Safety.lean`](../bench/verify/web/AlienWebWave7Safety.lean) (**235** public / **381** total theorems) and run with `make verify-wave7`, bringing `bench/verify/web/` to **582 public / 738 total** theorems (`0 sorry`).
 
 ## Test Suites
 
-Run the consolidated AlienWeb suite via `make test-web` or `build/alien-runner web` (backed by [`tests/web/run_web_tests.aln`](../tests/web/run_web_tests.aln): **25** suites by default / `--fast`, **28** suites with `--full` adding the long fuzz and 20-seed DST stress suites, and `-j N` for parallel pure suites):
+Run the consolidated AlienWeb suite via `make test-web` or `build/alien-runner web` (backed by [`tests/web/run_web_tests.aln`](../tests/web/run_web_tests.aln): **47** suites by default / `--fast`, **50** suites with `--full` adding the long fuzz and 20-seed DST stress suites, and `-j N` for parallel pure suites):
 
 ```bash
 make test-web                                            # 25 fast suites
