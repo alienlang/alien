@@ -34,8 +34,37 @@
         "run_cmd" "run_meta" "initialize" "builtin_initialize"
         "dbg_trace" "Macro.trace" "unreachable" "panic" "implemented_by" "extern" "attribute" "set_option"))
 
-;; Minimum required public theorem count across bench/verify/os/*.lean.
-(def- min-public-theorems () -> i64 185)
+;; Minimum required public theorem count across bench/verify/os/*.lean (incl. T15->T16 VfsInv bridge).
+(def- min-public-theorems () -> i64 190)
+
+;; 18 headline OS safety & security theorems required in the public `#print axioms`-audited inventory
+;; (14 Layer-0/kernel invariants plus 4 Wave 9/10 VFS, launcher, and scheduler rollback invariants T15..T18).
+(def- required-headline-theorems () -> (list str)
+  (list "cap_derive_monotonic"
+        "cap_revoke_epoch_monotonic_no_aba"
+        "cap_revoke_obj_global_invalidation"
+        "retired_oid_never_reallocated"
+        "os_step_preserves_inv"
+        "channel_binding_unique"
+        "partition_integrity_step"
+        "domain_isolation_confinement"
+        "kill_domain_inert_and_isolated"
+        "move_page_preserves_inv"
+        "bitmap_conservation"
+        "word_bitmap_alloc_refines"
+        "ipc_fifo_exact_roundtrip"
+        "cap_pack_unpack_eq"
+        "vfs_ancestor_conflict_order_independent"
+        "vfs_write_no_mutation_on_reject_and_quota"
+        "launch_role_intersection_containment"
+        "atomic_step_rollback_consistency"))
+
+;; Return the first required headline theorem missing from `pubs`, or "" when all are present.
+(def- missing-required-theorem ((req (list str)) (pubs (list str))) -> str
+  (cond
+    ((null req) "")
+    ((not (null (member (car req) pubs))) (missing-required-theorem (cdr req) pubs))
+    (t (car req))))
 
 ;; Pure-Alien Layer-0 spec module checked via --verify-native and --verify.
 (def- os-spec-path () -> str "bench/verify/os/os_spec_extract.aln")
@@ -611,6 +640,9 @@
       ((fx< (len (at st 1)) (min-public-theorems))
        (progn (print-err (cat "[FAIL] public theorem floor: got " (str (len (at st 1)))
                               ", expected >= " (str (min-public-theorems)))) 1))
+      ((not (equal (missing-required-theorem (required-headline-theorems) (at st 1)) ""))
+       (progn (print-err (cat "[FAIL] missing required headline theorem: "
+                              (missing-required-theorem (required-headline-theorems) (at st 1)))) 1))
       ((not (sh/exec-p alien)) (progn (print-err "[FAIL] build/alien not found") 1))
       ((not (sh/exec-p runner)) (progn (print-err "[FAIL] build/alien-run not found") 1))
       ((not (run-canonical-scan runner)) 1)
@@ -618,7 +650,10 @@
       (t
        (let ((lean (find-on-path "lean"))
              (npub (len (at st 1)))
-             (npriv (at st 2)))
+             (npriv (at st 2))
+             (nhead (len (required-headline-theorems))))
+         (print (cat "[PASS] headline theorems: " (str nhead) "/" (str nhead)
+                     " required OS invariants present (incl. Wave 9/10 T15..T18)"))
          (cond
            ((null lean)
             (if require-lean
@@ -629,7 +664,8 @@
               (if (fx= rc 0)
                 (progn
                   (print (cat "[PASS] os-formal: 6 Lean modules (" (str npub) " public / "
-                              (str (fx+ npub npriv)) " total theorems, 0 sorry, 0 custom axioms) + "
+                              (str (fx+ npub npriv)) " total theorems, " (str nhead) "/" (str nhead)
+                              " headline invariants, 0 sorry, 0 custom axioms) + "
                               (os-spec-path) " verified"))
                   0)
                 1)))))))))
