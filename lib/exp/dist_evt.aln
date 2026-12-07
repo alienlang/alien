@@ -1,0 +1,331 @@
+;;; Generalized extreme-value and generalized Pareto laws and regular maximum likelihood.
+(module exp.dist_evt
+  (import result :as r)
+  (import exp.quant_math :as q)
+  (import exp.ml.math_pure :as m)
+  (import exp.optim_nm :as nm)
+  (import exp.optim_diff :as od)
+  (import exp.dist_mvn :as d)
+  (export EvtFit dist-evt-fit-data
+    dist-gev-logpdf dist-gev-pdf dist-gev-cdf dist-gev-ppf dist-gev-return-level dist-gev-fit
+    dist-gpd-logpdf dist-gpd-pdf dist-gpd-cdf dist-gpd-ppf dist-gpd-return-level dist-gpd-fit)
+
+  ;; Fit uses xi (not SciPy genextreme's -xi). Standard errors follow [mu, sigma, xi].
+  (struct EvtFit (mu f64) (sigma f64) (xi f64) (loglik f64) (se f64-vec))
+
+  ;; Likelihood and its derivatives with respect to normalized location, log-scale, and shape.
+  (struct Score (value f64) (loc f64) (scale f64) (shape f64))
+
+  ;; Symmetric inverse observed information in optimizer coordinates.
+  (struct Info (xx f64) (xy f64) (xz f64) (yy f64) (yz f64) (zz f64))
+
+  ;; Erases a type only for explicit runtime layout checks before field access.
+  (def- (narrow a b) ((x a)) -> b (at (vec 0 x) 1))
+
+  ;; Safely extracts (mu, sigma, xi, loglik, se) even if the caller passes a forged value.
+  (def (dist-evt-fit-data a) ((raw a)) -> (r/Result (tuple f64 f64 f64 f64 f64-vec) str)
+    (if (and (evtfit-p raw)
+             (let (((v (vec a)) (narrow raw)))
+               (and (fx= (len v) 6) (f64p (at v 1)) (f64p (at v 2)) (f64p (at v 3)) (f64p (at v 4)) (f64-vecp (at v 5)))))
+      (let* (((a EvtFit) (narrow raw)) (mu (evtfit-mu a)) (sig (evtfit-sigma a)) (xi (evtfit-xi a))
+             (ll (evtfit-loglik a)) (se (evtfit-se a)))
+        (if (and (parameters? mu sig xi) (q/finite? ll) (fx= (len se) 3)
+                 (se-ok? (at se 0)) (se-ok? (at se 1)) (se-ok? (at se 2)))
+          (let (((out (tuple f64 f64 f64 f64 f64-vec)) (narrow (vec mu sig xi ll se)))) (r/Ok out))
+          (r/Err "evt: invalid fit values")))
+      (r/Err "evt: malformed fit")))
+
+  ;; Observed-information standard errors are nonnegative and finite.
+  (def- se-ok? ((x f64)) -> bool (and (q/finite? x) (not (f64< x 0.0))))
+
+  ;; Checks distribution parameters without restricting shapes used for evaluation.
+  (def- parameters? ((mu f64) (sig f64) (xi f64)) -> bool
+    (and (q/finite? mu) (q/finite? sig) (f64> sig 0.0) (q/finite? xi)))
+
+  ;; Standardizes x without losing an otherwise representable difference to overflow.
+  (def- offset ((x f64) (mu f64) (sig f64)) -> f64
+    (let ((z (f64- x mu)))
+      (if (q/finite? z) (f64/ z sig) (f64- (f64/ x sig) (f64/ mu sig)))))
+
+  ;; Evaluates log1p(h)/h with a local Taylor expansion and no division at h=0.
+  (def- log-ratio ((h f64)) -> f64
+    (if (f64< (q/abs-f h) 1e-4)
+      (f64+ 1.0 (f64* h (f64+ -0.5 (f64* h (f64+ 0.33333333333333333333 (f64* h (f64+ -0.25 (f64* h 0.2))))))))
+      (f64/ (q/log1p h) h)))
+
+  ;; Evaluates expm1(h)/h; the polynomial is accurate to rounding near zero.
+  (def- exp-ratio ((h f64)) -> f64
+    (if (f64< (q/abs-f h) 0.001)
+      (f64+ 1.0 (f64* h (f64+ 0.5 (f64* h (f64+ 0.16666666666666666667 (f64* h (f64+ 0.04166666666666666667
+        (f64* h (f64+ 0.00833333333333333333 (f64* h 0.00138888888888888889))))))))))
+      (f64/ (f64- (m/exp h) 1.0) h)))
+
+  ;; Computes the first logarithmic moment without cancelling when shape tends to zero.
+  (def- transform ((z f64) (h f64)) -> f64 (f64* z (log-ratio h)))
+
+  ;; Reports overflow or NaN instead of returning a non-finite fit quantity.
+  (def- finite-value ((x f64)) -> (r/Result f64 str)
+    (if (q/finite? x) (r/Ok x) (r/Err "evt: result is not representable")))
+
+  ;; A finite input outside support has zero density and an exact lower or upper CDF limit.
+  (def- outside ((upper bool) (cdf bool)) -> f64
+    (if cdf (if upper 1.0 0.0) (f64- 0.0 (q/inf))))
+
+  ;; At a negative-shape upper endpoint the limiting density depends on the power of support width.
+  (def- endpoint ((sig f64) (xi f64) (cdf bool)) -> f64
+    (cond ((or cdf (f64> xi -1.0)) (outside (f64< xi 0.0) cdf))
+      ((f64= xi -1.0) (f64- 0.0 (m/log sig)))
+      (t (q/inf))))
+
+  ;; Dispatches scalar evaluation with exact support extensions and checked arithmetic inside support.
+  (def- evaluate ((x f64) (mu f64) (sig f64) (xi f64) (gev bool) (cdf bool)) -> (r/Result f64 str)
+    (cond
+      ((not (and (parameters? mu sig xi) (q/finite? x))) (r/Err "evt: invalid observation or parameters"))
+      ((and (not gev) (f64< x mu)) (r/Ok (outside nil cdf)))
+      (t (let* ((z (offset x mu sig)) (h (if (f64= xi 0.0) 0.0 (f64* xi z))))
+           (cond ((f64< h -1.0) (r/Ok (outside (f64< xi 0.0) cdf)))
+             ((f64= h -1.0) (r/Ok (endpoint sig xi cdf)))
+             ((and (f64= xi 0.0) (not (q/finite? z))) (r/Ok (outside (f64> z 0.0) cdf)))
+             ((not (q/finite? h)) (r/Err "evt: standardized value overflow"))
+             (t (let* ((v (transform z h)) (e (if gev (m/exp (f64- 0.0 v)) 0.0)))
+                  (if cdf
+                    (finite-value (if gev (m/exp (f64- 0.0 e))
+                                    (if (f64< v 0.001) (f64* v (exp-ratio (f64- 0.0 v))) (f64- 1.0 (m/exp (f64- 0.0 v))))))
+                    (let ((out (f64- (f64- (f64- (f64- 0.0 (m/log sig)) (q/log1p h)) v) e)))
+                      (if (and (f64= out out) (not (f64= out (q/inf)))) (r/Ok out)
+                        (r/Err "evt: log-density is not representable")))))))))))
+
+  ;; GEV log density, using the limiting density at a finite endpoint.
+  (def dist-gev-logpdf ((x f64) (mu f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (evaluate x mu sigma xi t nil))
+
+  ;; GPD log density with a fixed threshold and zero density outside support.
+  (def dist-gpd-logpdf ((x f64) (threshold f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (evaluate x threshold sigma xi nil nil))
+
+  ;; Turns log density into density, preserving the divergent finite-endpoint limit.
+  (def- density ((x (r/Result f64 str))) -> (r/Result f64 str)
+    (match x ((r/Err e) (r/Err e))
+      ((r/Ok v) (if (f64= v (q/inf)) (r/Ok v) (finite-value (m/exp v))))))
+
+  ;; GEV density with Gumbel as the continuous shape-zero limit.
+  (def dist-gev-pdf ((x f64) (mu f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (density (dist-gev-logpdf x mu sigma xi)))
+
+  ;; GPD density with the exponential law as the continuous shape-zero limit.
+  (def dist-gpd-pdf ((x f64) (threshold f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (density (dist-gpd-logpdf x threshold sigma xi)))
+
+  ;; GEV lower probability inside strict support.
+  (def dist-gev-cdf ((x f64) (mu f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (evaluate x mu sigma xi t t))
+
+  ;; GPD lower probability from the threshold to its upper support endpoint.
+  (def dist-gpd-cdf ((x f64) (threshold f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (evaluate x threshold sigma xi nil t))
+
+  ;; Transforms a Gumbel/exponential variate into the requested law's quantile.
+  (def- level ((v f64) (mu f64) (sig f64) (xi f64)) -> (r/Result f64 str)
+    (let* ((h (f64* xi v))
+           (z (if (f64< (q/abs-f h) 0.001) (f64* v (exp-ratio h))
+              (f64/ (f64- (m/exp h) 1.0) xi)))
+           (out (f64+ mu (f64* sig z))))
+      (if (and (q/finite? out) (f64> (f64+ 1.0 (f64* xi (offset out mu sig))) 0.0)) (r/Ok out)
+        (r/Err "evt: quantile is not representable inside support"))))
+
+  ;; Inverts a GEV probability strictly between zero and one.
+  (def dist-gev-ppf ((p f64) (mu f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (if (and (parameters? mu sigma xi) (f64> p 0.0) (f64< p 1.0))
+      (level (f64- 0.0 (m/log (f64- 0.0 (m/log p)))) mu sigma xi)
+      (r/Err "evt: invalid GEV probability or parameters")))
+
+  ;; Inverts a GPD probability, with zero mapped to the threshold.
+  (def dist-gpd-ppf ((p f64) (threshold f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (if (and (parameters? threshold sigma xi) (or (f64= p 0.0) (f64> p 0.0)) (f64< p 1.0))
+      (level (f64- 0.0 (q/log1p (f64- 0.0 p))) threshold sigma xi)
+      (r/Err "evt: invalid GPD probability or parameters")))
+
+  ;; One exceedance per period blocks, without rounding 1-1/period to one.
+  (def dist-gev-return-level ((period f64) (mu f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (if (and (parameters? mu sigma xi) (q/finite? period) (f64> period 1.0))
+      (level (f64- 0.0 (m/log (f64- 0.0 (q/log1p (f64/ -1.0 period))))) mu sigma xi)
+      (r/Err "evt: GEV return period must exceed one")))
+
+  ;; One exceedance per period original observations at the given threshold exceedance rate.
+  (def dist-gpd-return-level ((period f64) (rate f64) (threshold f64) (sigma f64) (xi f64)) -> (r/Result f64 str)
+    (if (and (parameters? threshold sigma xi) (q/finite? period) (f64> period 0.0)
+             (f64> rate 0.0) (not (f64> rate 1.0)))
+      (let ((count (f64* rate period)))
+        (if (or (f64> count 1.0) (f64= count 1.0)) (level (m/log count) threshold sigma xi)
+          (r/Err "evt: return period times exceedance rate is less than one")))
+      (r/Err "evt: invalid GPD return period or rate")))
+
+  ;; Gathers finite sample extrema without sorting or allocating.
+  (def- extrema ((x f64-vec) (j i64) (lo f64) (hi f64)) -> (values f64 f64)
+    (if (fx= j (len x)) (values lo hi)
+      (let ((v (at x j)))
+        (if (q/finite? v) (extrema x (fx+ j 1) (q/min-f lo v) (q/max-f hi v))
+          (values (q/nan) (q/nan))))))
+
+  ;; Copies the sample once into affine-invariant optimizer coordinates.
+  (def- normalized ((out !f64-vec) (x f64-vec) (center f64) (scale f64) (j i64)) -> f64-vec
+    (if (fx= j (len x)) out
+      (normalized (put out j (offset (at x j) center scale)) x center scale (fx+ j 1))))
+
+  ;; First and second normalized moments for the shape-zero starting point.
+  (def- moments ((x f64-vec) (j i64) (s f64) (ss f64)) -> (values f64 f64)
+    (if (fx= j (len x)) (values (f64/ s (f64 j)) (f64/ ss (f64 j)))
+      (let ((v (at x j))) (moments x (fx+ j 1) (f64+ s v) (f64+ ss (f64* v v))))))
+
+  ;; Sums negative log likelihood in support. A finite sentinel lets Nelder-Mead contract infeasible trials.
+  (def- likelihood ((x f64-vec) (mu f64) (inv f64) (ls f64) (xi f64) (gev bool) (j i64) (sum f64)) -> f64
+    (if (fx= j (len x)) (f64/ sum (f64 j))
+      (let* ((z (f64* (f64- (at x j) mu) inv)) (h (f64* xi z)))
+        (if (not (and (q/finite? h) (f64> (f64+ 1.0 h) 0.0))) 1e100
+          (let* ((v (transform z h)) (e (if gev (m/exp (f64- 0.0 v)) 0.0))
+                 (s (f64+ sum (f64+ (f64+ ls (q/log1p h)) (f64+ v e)))))
+            (if (q/finite? s) (likelihood x mu inv ls xi gev (fx+ j 1) s) 1e100))))))
+
+  ;; Restricts fits to the regular MLE region with finite Fisher information.
+  (def- objective ((obs f64-vec) (p f64-vec) (gev bool)) -> f64
+    (let* ((mu (at p 0)) (ls (at p 1)) (xi (at p 2)) (inv (m/exp (f64- 0.0 ls))))
+      (if (and (f64> xi -0.5) (q/finite? xi) (f64> inv 0.0) (q/finite? inv))
+        (likelihood obs mu inv ls xi gev 0 0.0) 1e100)))
+
+  ;; Derivative of log1p(h)/h with respect to h, via a local series near zero.
+  (def- dr-series ((h f64) (j i64) (sum f64)) -> f64
+    (if (fx= j 0) sum
+      (dr-series h (fx- j 1) (f64- (f64* h sum) (f64/ (f64 j) (f64 (fx+ j 1)))))))
+
+  ;; Shape derivative avoids subtracting nearly equal numbers around the Gumbel limit.
+  (def- derivative ((z f64) (h f64) (w f64)) -> f64
+    (let ((v (if (f64< (q/abs-f h) 0.02) (dr-series (f64- 0.0 h) 10 0.0)
+               (f64/ (f64- (f64/ 1.0 w) (log-ratio h)) h))))
+      (f64* (f64* z z) v)))
+
+  ;; Accumulates analytic log-likelihood scores in the same traversal as the value.
+  (def- score-loop ((x f64-vec) (mu f64) (inv f64) (ls f64) (xi f64) (gev bool) (j i64)
+                    (sum f64) (a f64) (b f64) (c f64)) -> Score
+    (if (fx= j (len x))
+      (let ((n (f64 j))) (make-score (f64/ sum n) (f64/ a n) (f64/ b n) (f64/ c n)))
+      (let* ((z (f64* (f64- (at x j) mu) inv)) (h (f64* xi z)) (w (f64+ 1.0 h)))
+        (if (not (and (q/finite? h) (f64> w 0.0))) (make-score 1e100 (q/nan) (q/nan) (q/nan))
+          (let* ((v (transform z h)) (e (if gev (m/exp (f64- 0.0 v)) 0.0))
+                 (q0 (f64- e 1.0)) (g (f64/ (f64- q0 xi) w)) (value (f64+ (f64+ ls (q/log1p h)) (f64+ v e))))
+            (score-loop x mu inv ls xi gev (fx+ j 1) (f64+ sum value)
+              (if gev (f64- a (f64* g inv)) 0.0) (f64- (f64- b 1.0) (f64* g z))
+              (f64+ c (f64- (f64* q0 (derivative z h w)) (f64/ z w)))))))))
+
+  ;; Computes the score only for regular, representable optimizer coordinates.
+  (def- score ((obs f64-vec) (p f64-vec) (gev bool)) -> Score
+    (let* ((ls (at p 1)) (xi (at p 2)) (inv (m/exp (f64- 0.0 ls))))
+      (if (and (f64> xi -0.5) (q/finite? xi) (f64> inv 0.0) (q/finite? inv))
+        (score-loop obs (at p 0) inv ls xi gev 0 0.0 0.0 0.0 0.0)
+        (make-score 1e100 (q/nan) (q/nan) (q/nan)))))
+
+  ;; Rejects infeasible or overflowed derivative probes.
+  (def- score-ok? ((s Score)) -> bool
+    (and (q/finite? (score-value s)) (q/finite? (score-loc s)) (q/finite? (score-scale s)) (q/finite? (score-shape s))))
+
+  ;; Centered difference of analytic scores; shrink the probe before approaching the support boundary.
+  (def- info-column ((obs f64-vec) (p f64-vec) (gev bool) (j i64) (h f64) (left i64)) -> Score
+    (let* ((x (at p j))
+           (a (score obs (put p j (f64- x h)) gev))
+           (b (score obs (put p j (f64+ x h)) gev)))
+      (cond
+        ((and (score-ok? a) (score-ok? b))
+         (let ((w (f64* 2.0 h)))
+           (make-score 0.0 (f64/ (f64- (score-loc a) (score-loc b)) w)
+             (f64/ (f64- (score-scale a) (score-scale b)) w) (f64/ (f64- (score-shape a) (score-shape b)) w))))
+        ((fx= left 0) (make-score 1e100 (q/nan) (q/nan) (q/nan)))
+        (t (info-column obs p gev j (f64* 0.5 h) (fx- left 1))))))
+
+  ;; Inverts positive definite observed information; location is fixed for GPD.
+  ;; Probe location in units of fitted scale, not the largest sample excursion.
+  (def- inverse-info ((obs f64-vec) (p f64-vec) (gev bool)) -> (r/Result Info str)
+    (let* ((step (f64* 1e-5 (m/exp (at p 1))))
+           (x (if gev (info-column obs p gev 0 step 8) (make-score 0.0 1.0 0.0 0.0)))
+           (y (info-column obs p gev 1 1e-5 8)) (z (info-column obs p gev 2 1e-5 8))
+           (a (score-loc x)) (b (if gev (f64* 0.5 (f64+ (score-scale x) (score-loc y))) 0.0))
+           (c (if gev (f64* 0.5 (f64+ (score-shape x) (score-loc z))) 0.0)) (e (score-scale y))
+           (f (f64* 0.5 (f64+ (score-shape y) (score-scale z)))) (g (score-shape z))
+           (aa (f64- (f64* e g) (f64* f f))) (bb (f64- (f64* c f) (f64* b g))) (cc (f64- (f64* b f) (f64* c e)))
+           (ee (f64- (f64* a g) (f64* c c))) (ff (f64- (f64* b c) (f64* a f))) (gg (f64- (f64* a e) (f64* b b)))
+           (det (f64+ (f64* a aa) (f64+ (f64* b bb) (f64* c cc)))))
+      (if (and (q/finite? det) (f64> a 0.0) (f64> gg 0.0) (f64> det 0.0))
+        (r/Ok (make-info (f64/ aa det) (f64/ bb det) (f64/ cc det) (f64/ ee det) (f64/ ff det) (f64/ gg det)))
+        (r/Err "evt: observed information is not positive definite"))))
+
+  ;; Solves one Newton direction component using the symmetric inverse information.
+  (def- step ((a f64) (b f64) (c f64) (s Score)) -> f64
+    (f64+ (f64* a (score-loc s)) (f64+ (f64* b (score-scale s)) (f64* c (score-shape s)))))
+
+  ;; Backtracks toward a feasible, nonworsening likelihood; tolerates objective rounding near convergence.
+  (def- damp ((obs f64-vec) (p f64-vec) (gev bool) (s Score) (dx f64) (dy f64) (dz f64) (h f64) (left i64)) -> f64-vec
+    (if (fx= left 0) p
+      (let* ((y (f64-vec-from-list (list (f64+ (at p 0) (f64* h dx)) (f64+ (at p 1) (f64* h dy)) (f64+ (at p 2) (f64* h dz)))))
+             (v (objective obs y gev)))
+        (if (f64< v (f64+ (score-value s) 2e-14)) y
+          (damp obs p gev s dx dy dz (f64* 0.5 h) (fx- left 1))))))
+
+  ;; Packages a stationary point and converts standard errors back to physical coordinates.
+  (def- finish ((obs f64-vec) (p f64-vec) (gev bool) (base f64) (width f64) (i Info) (s Score)) -> (r/Result EvtFit str)
+    (let* ((n (f64 (len obs))) (mu (f64+ base (f64* width (at p 0)))) (sig (f64* width (m/exp (at p 1))))
+           (xi (at p 2)) (ll (f64* (f64- 0.0 n) (f64+ (score-value s) (m/log width))))
+           (a (if gev (f64* width (f64sqrt (f64/ (info-xx i) n))) 0.0))
+           (b (f64* sig (f64sqrt (f64/ (info-yy i) n)))) (c (f64sqrt (f64/ (info-zz i) n))))
+      (if (and (parameters? mu sig xi) (q/finite? ll) (q/finite? a) (q/finite? b) (q/finite? c))
+        (r/Ok (make-evtfit mu sig xi ll (f64-vec-from-list (list a b c))))
+        (r/Err "evt: estimate or standard error is not representable"))))
+
+  ;; Polishes the simplex estimate with a bounded damped Newton solve.
+  (def- polish ((obs f64-vec) (p f64-vec) (gev bool) (base f64) (width f64) (left i64)) -> (r/Result EvtFit str)
+    (let ((s (score obs p gev)))
+      (if (not (score-ok? s)) (r/Err "evt: no feasible regular MLE")
+        (match (inverse-info obs p gev)
+          ((r/Err e) (r/Err e))
+          ((r/Ok i)
+           (let* ((x (if gev (step (info-xx i) (info-xy i) (info-xz i) s) 0.0))
+                  (y (step (info-xy i) (info-yy i) (info-yz i) s)) (z (step (info-xz i) (info-yz i) (info-zz i) s))
+                  (distance (q/max-f (q/abs-f x) (q/max-f (q/abs-f y) (q/abs-f z)))))
+             (cond ((and (q/finite? distance) (f64< distance 2e-12)) (finish obs p gev base width i s))
+               ((or (fx= left 0) (not (q/finite? distance))) (r/Err "evt: regular MLE did not converge"))
+               (t (polish obs (damp obs p gev s x y z 1.0 20) gev base width (fx- left 1))))))))))
+
+  ;; Inserts fixed location in the optimizer's two-dimensional GPD coordinate vector.
+  (def- with-location ((p f64-vec) (gev bool)) -> f64-vec
+    (if gev p (f64-vec-from-list (list 0.0 (at p 0) (at p 1)))))
+
+  ;; Fits normalized data; scale normalization makes the stopping tolerance unit independent.
+  (def- fit-normalized ((obs f64-vec) (gev bool) (base f64) (width f64)) -> (r/Result EvtFit str)
+    (bind ((mean f64) (second f64)) (moments obs 0 0.0 0.0)
+      (let* ((sig (if gev (f64* 0.7796968012336761 (f64sqrt (q/max-f 1e-16 (f64- second (f64* mean mean)))))
+                    mean))
+             (ls (m/log sig)) (loc (f64- mean (f64* 0.5772156649015329 sig)))
+             (p (if gev (f64-vec-from-list (list loc ls 0.0)) (f64-vec-from-list (list ls 0.0))))
+             (f (lambda ((v f64-vec)) -> f64 (objective obs (with-location v gev) gev))))
+        (match (nm/nelder-mead f p 0.05 2e-8 1000)
+          ((r/Err e) (r/Err e))
+          ((r/Ok opt) (polish obs (with-location (od/solution-x opt) gev) gev base width 10))))))
+
+  ;; Rejects constant, nonfinite, undersized or out-of-support observations before allocation.
+  (def- (fit a) ((x f64-vec) (threshold f64) (gev bool) (lim a)) -> (r/Result EvtFit str)
+    (let ((n (len x)))
+      (if (not (and (fx>= n (if gev 4 3)) (q/finite? threshold) (d/dist-size-ok? lim n n)))
+        (r/Err "evt: sample size, threshold, or limits invalid")
+        (bind ((lo f64) (hi f64)) (extrema x 0 (q/inf) (f64- 0.0 (q/inf)))
+          (if (not (and (f64< lo hi) (or gev (not (f64< lo threshold)))))
+            (r/Err "evt: constant or invalid sample")
+            (let* ((base (if gev (f64+ (f64* 0.5 lo) (f64* 0.5 hi)) threshold))
+                   (width (q/max-f (f64- hi base) (f64- base lo))))
+              (if (and (q/finite? width) (f64> width 0.0))
+                (fit-normalized (normalized (f64-vec-make n 0.0) x base width 0) gev base width)
+                (r/Err "evt: sample range is not representable"))))))))
+
+  ;; Estimates the regular GEV block-maxima likelihood and observed-information errors.
+  (def (dist-gev-fit a) ((x f64-vec) (lim a)) -> (r/Result EvtFit str)
+    (fit x 0.0 t lim))
+
+  ;; Fits GPD scale and shape with location fixed at the input threshold (location's SE is zero).
+  (def (dist-gpd-fit a) ((x f64-vec) (threshold f64) (lim a)) -> (r/Result EvtFit str)
+    (fit x threshold nil lim)))
