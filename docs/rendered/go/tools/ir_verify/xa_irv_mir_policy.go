@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 102 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -627,75 +627,10 @@ func xavAmirRtCoreAllowP(lbl string) bool {
 	}
 }
 
-// Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR: the exact audited
-// node/recv/tcp names (excluding the internal raw-pointer TCP, node frame, mailbox, scheduler, slab, uring,
-// reactor, ctx, tc and desc helpers such as rt_acr_tcp_read_core or rt_acr_recv_mbox_impl).
+// Only names in the public ACR arity table are callable. Family prefixes are dispatch keys, not grants.
 // local
 func xavAmirRtAcrAllowP(lbl string) bool {
-	if (alLen(lbl) < 10) {
-		return nil
-	} else {
-		__xar_case_k := alAt(lbl, 7)
-		switch __xar_case_k {
-		case 100:
-			return alEqual(lbl, "rt_acr_demonitor")
-		case 101:
-			return (alEqual(lbl, "rt_acr_exit_signal") || alEqual(lbl, "rt_acr_epoll_wait_fd"))
-		case 102:
-			return (alEqual(lbl, "rt_acr_future") || alEqual(lbl, "rt_acr_force"))
-		case 105:
-			return stringEqAt(lbl, 0, "rt_acr_io_")
-		case 108:
-			return alEqual(lbl, "rt_acr_link")
-		case 109:
-			return (alEqual(lbl, "rt_acr_monitor") || alEqual(lbl, "rt_acr_monotonic_ns"))
-		case 110:
-			return (alEqual(lbl, "rt_acr_node_connect") || alEqual(lbl, "rt_acr_node_listen"))
-		case 112:
-			return (alEqual(lbl, "rt_acr_poll") ||
-				alEqual(lbl, "rt_acr_pid_alive") ||
-				alEqual(lbl, "rt_acr_pmap") ||
-				alEqual(lbl, "rt_acr_pmap_vec") ||
-				alEqual(lbl, "rt_acr_pfold") ||
-				alEqual(lbl, "rt_acr_par_run"))
-		case 114:
-			return (alEqual(lbl, "rt_acr_recv") ||
-				alEqual(lbl, "rt_acr_recv_timeout") ||
-				alEqual(lbl, "rt_acr_recv_mbox_raw") ||
-				alEqual(lbl, "rt_acr_recv_f64_vec") ||
-				alEqual(lbl, "rt_acr_recv_i64_vec"))
-		case 115:
-			return (alEqual(lbl, "rt_acr_spawn") ||
-				alEqual(lbl, "rt_acr_send") ||
-				alEqual(lbl, "rt_acr_send_move") ||
-				alEqual(lbl, "rt_acr_self"))
-		case 116:
-			return (alEqual(lbl, "rt_acr_trap_exit") || alTruthy(xavAmirRtAcrTcpAllowP(lbl)))
-		case 117:
-			return (alTruthy(stringEqAt(lbl, 0, "rt_acr_udp_")) ||
-				alTruthy(stringEqAt(lbl, 0, "rt_acr_unix_")) ||
-				alEqual(lbl, "rt_acr_unlink"))
-		default:
-			return nil
-		}
-	}
-}
-
-// Exact public ACR TCP entrypoints (IPv4 and IPv6) emitted by `src/xa_acr_pass.aln`.
-// local
-func xavAmirRtAcrTcpAllowP(lbl string) bool {
-	return (alEqual(lbl, "rt_acr_tcp_accept") ||
-		alEqual(lbl, "rt_acr_tcp_close") ||
-		alEqual(lbl, "rt_acr_tcp_connect") ||
-		alEqual(lbl, "rt_acr_tcp_listen") ||
-		alEqual(lbl, "rt_acr_tcp_listen_reuseport") ||
-		alEqual(lbl, "rt_acr_tcp_owner_cas") ||
-		alEqual(lbl, "rt_acr_tcp_read") ||
-		alEqual(lbl, "rt_acr_tcp_sendfile") ||
-		alEqual(lbl, "rt_acr_tcp_write") ||
-		alEqual(lbl, "rt_acr_tcp6_connect") ||
-		alEqual(lbl, "rt_acr_tcp6_listen") ||
-		alEqual(lbl, "rt_acr_tcp6_listen_reuseport"))
+	return (xavAmirRtArityAcr(lbl) >= 0)
 }
 
 // Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
@@ -1793,7 +1728,8 @@ func xavAmirRtArityFfi(nm string) int64 {
 	}
 }
 
-// Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers.
+// Public ACR entrypoints emitted by the ACR pass and their exact SysV GPR arities (`0..6`).
+// Return -1 for everything else, including raw reactor, dirty worker, and UDP buffer helpers.
 // local
 func xavAmirRtArityAcr(nm string) int64 {
 	if (alLen(nm) < 9) {
@@ -1810,13 +1746,16 @@ func xavAmirRtArityAcr(nm string) int64 {
 			alEqual(nm, "rt_acr_io_sys_readdir") ||
 			alEqual(nm, "rt_acr_io_sys_readlink") ||
 			alEqual(nm, "rt_acr_io_sys_stat") ||
-			alEqual(nm, "rt_acr_io_sys_unlink")) {
+			alEqual(nm, "rt_acr_io_sys_unlink") ||
+			alEqual(nm, "rt_acr_io_fd_fdatasync") ||
+			alEqual(nm, "rt_acr_io_fd_fsync_dir")) {
 			return 1
 		} else if (alEqual(nm, "rt_acr_io_append_file") ||
 			alEqual(nm, "rt_acr_io_proc_write") ||
 			alEqual(nm, "rt_acr_io_sys_exec") ||
 			alEqual(nm, "rt_acr_io_sys_rename") ||
-			alEqual(nm, "rt_acr_io_write_file")) {
+			alEqual(nm, "rt_acr_io_write_file") ||
+			alEqual(nm, "rt_acr_io_fd_flock")) {
 			return 2
 		} else if (alEqual(nm, "rt_acr_io_bytes_write_file") || alEqual(nm, "rt_acr_io_shm_ring_call")) {
 			return 3
@@ -1850,7 +1789,7 @@ func xavAmirRtArityAcr(nm string) int64 {
 			return 2
 		} else if (alEqual(nm, "rt_acr_udp_recv_from") || alEqual(nm, "rt_acr_udp_recv_gro")) {
 			return 3
-		} else if (alEqual(nm, "rt_acr_udp_recv_batch") || alEqual(nm, "rt_acr_udp_gro_split")) {
+		} else if alEqual(nm, "rt_acr_udp_recv_batch") {
 			return 4
 		} else if (alEqual(nm, "rt_acr_udp_send_batch") || alEqual(nm, "rt_acr_udp_send_to")) {
 			return 5
@@ -1873,11 +1812,15 @@ func xavAmirRtArityAcr(nm string) int64 {
 		} else {
 			return -1
 		}
-	} else if (alEqual(nm, "rt_acr_poll") || alEqual(nm, "rt_acr_recv") || alEqual(nm, "rt_acr_self")) {
+	} else if (alEqual(nm, "rt_acr_poll") ||
+		alEqual(nm, "rt_acr_recv") ||
+		alEqual(nm, "rt_acr_self") ||
+		alEqual(nm, "rt_acr_sys_time_ns")) {
 		return 0
 	} else if (alEqual(nm, "rt_acr_demonitor") ||
 		alEqual(nm, "rt_acr_force") ||
 		alEqual(nm, "rt_acr_future") ||
+		alEqual(nm, "rt_acr_recv_deadline") ||
 		alEqual(nm, "rt_acr_link") ||
 		alEqual(nm, "rt_acr_monitor") ||
 		alEqual(nm, "rt_acr_monotonic_ns") ||
@@ -1898,7 +1841,7 @@ func xavAmirRtArityAcr(nm string) int64 {
 		alEqual(nm, "rt_acr_send_move") ||
 		alEqual(nm, "rt_acr_spawn")) {
 		return 2
-	} else if (alEqual(nm, "rt_acr_epoll_wait_fd") || alEqual(nm, "rt_acr_node_connect")) {
+	} else if alEqual(nm, "rt_acr_node_connect") {
 		return 3
 	} else if alEqual(nm, "rt_acr_pfold") {
 		return 4

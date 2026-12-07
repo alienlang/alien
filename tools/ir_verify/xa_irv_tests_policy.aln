@@ -16,6 +16,52 @@
 (def- xav-pol-dump ((fname str) (ngc i64) (insts list)) -> list
   (list 'xa-air-mir-dump "v1pol" nil nil (list (list fname ngc 80 t insts))))
 
+;; Pin representative public ACR labels and their argument counts for both MIR backends.
+(def- xav-pol-acr-public () -> (list (pair str i64))
+  '(("rt_acr_io_fd_flock" . 2) ("rt_acr_io_fd_fdatasync" . 1) ("rt_acr_io_fd_fsync_dir" . 1)
+    ("rt_acr_udp_send_gso" . 6) ("rt_acr_udp_recv_gro" . 3) ("rt_acr_unix_read_line" . 1)
+    ("rt_acr_recv_deadline" . 1) ("rt_acr_sys_time_ns" . 0)))
+
+;; Cover the former wildcard families as well as other internal ACR namespaces.
+(def- xav-pol-acr-internal () -> (list str)
+  '("rt_acr_udp_cqe" "rt_acr_udp_ring_dispose" "rt_acr_udp_reclaim" "rt_acr_udp_gro_split"
+    "rt_acr_io_fake" "rt_acr_unix_fake" "rt_acr_zc_cqe" "rt_acr_upb_recycle_locked"
+    "rt_acr_dio_flock_wait" "rt_acr_epoll_wait_fd"))
+
+;; Initialize the fixture's declared argument registers. The direct table assertion below pins arity.
+(def- xav-pol-acr-args ((regs (list i64)) (n i64) (acc list)) -> list
+  (if (fx= n 0)
+    (reverse acc)
+    (xav-pol-acr-args (cdr regs) (fx- n 1) (cons (list 4 (car regs) 0) acc))))
+
+;; Build a framed x86-64 call fixture after a call that clobbers the argument registers.
+(def- xav-pol-acr-call ((tgt str) (arity i64)) -> list
+  (xav-pol-dump "xfn_acr_policy" 0
+    (append '((0 "xfn_acr_policy") (18 5) (1 5 4) (20 0) (9 "rt_acr_self"))
+      (append (xav-pol-acr-args '(7 6 2 1 8 9) arity nil)
+        (list (list 9 tgt) (list 1 4 5) (list 19 5) (list 21))))))
+
+;; Check public call admission and assert the arity table separately.
+(def- xav-pol-acr-pos ((specs (list (pair str i64))) (acc list)) -> list
+  (if (null specs)
+    acc
+    (let* ((spec (car specs))
+           (tgt (car spec))
+           (arity (cdr spec)))
+      (if (not (fx= (xav-amir-rt-arity-acr tgt) arity))
+        (error (cat "wrong public ACR arity: " tgt))
+        (xav-pol-acr-pos (cdr specs)
+          (cons (list (cat "acr-public-" tgt) nil (xav-pol-acr-call tgt arity)) acc))))))
+
+;; Reject every internal callee at the target policy, not due to malformed instructions.
+(def- xav-pol-acr-neg ((targets (list str)) (acc list)) -> list
+  (if (null targets)
+    acc
+    (let ((tgt (car targets)))
+      (xav-pol-acr-neg (cdr targets)
+        (cons (list (cat "acr-internal-" tgt) nil (xav-pol-acr-call tgt 6)
+                (cat "non-user-callable runtime routine: " tgt)) acc)))))
+
 ;; Positive Phase V1 policy fixtures: every case MUST pass Tier A (and those marked strict MUST pass Tier B too).
 (def- xav-pol-pos-cases () -> list
   (list
@@ -1103,13 +1149,15 @@
 ;; the 160-seed adversarial fuzzer).
 (def xav-run-v1-policy-tests ((rt-a list))
   (let ((rt-b (xav-make-rt-tables-opts t))
-        (poss (append (xav-pol-pos-cases)
-                (append (xav-pol-pos-v2-cases) (append (xav-pol-pos-v3-cases) (xav-pol-pos-arity-cases)))))
-        (negs (append (xav-pol-neg-jtbl-cases)
-                (append (xav-pol-neg-call-cases)
-                  (append (xav-pol-neg-v2-jtbl-cases)
-                    (append (xav-pol-neg-v2-policy-cases)
-                      (append (xav-pol-neg-v3-cases) (xav-pol-neg-arity-cases))))))))
+        (poss (xav-pol-acr-pos (xav-pol-acr-public)
+                (append (xav-pol-pos-cases)
+                  (append (xav-pol-pos-v2-cases) (append (xav-pol-pos-v3-cases) (xav-pol-pos-arity-cases))))))
+        (negs (xav-pol-acr-neg (xav-pol-acr-internal)
+                (append (xav-pol-neg-jtbl-cases)
+                  (append (xav-pol-neg-call-cases)
+                    (append (xav-pol-neg-v2-jtbl-cases)
+                      (append (xav-pol-neg-v2-policy-cases)
+                        (append (xav-pol-neg-v3-cases) (xav-pol-neg-arity-cases)))))))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 27 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -159,6 +159,109 @@ func xavPolJtblDump(fname string, ngc int64, insts []any, jtbls []any) []any {
 // local
 func xavPolDump(fname string, ngc int64, insts []any) []any {
 	return []any{alSym("xa-air-mir-dump"), "v1pol", nil, nil, []any{[]any{fname, ngc, 80, true, insts}}}
+}
+
+// Pin representative public ACR labels and their argument counts for both MIR backends.
+// local
+func xavPolAcrPublic() []struct{ Head string; Tail int64 } {
+	return []any{
+		alCons("rt_acr_io_fd_flock", 2),
+		alCons("rt_acr_io_fd_fdatasync", 1),
+		alCons("rt_acr_io_fd_fsync_dir", 1),
+		alCons("rt_acr_udp_send_gso", 6),
+		alCons("rt_acr_udp_recv_gro", 3),
+		alCons("rt_acr_unix_read_line", 1),
+		alCons("rt_acr_recv_deadline", 1),
+		alCons("rt_acr_sys_time_ns", 0),
+	}
+}
+
+// Cover the former wildcard families as well as other internal ACR namespaces.
+// local
+func xavPolAcrInternal() []string {
+	return []any{
+		"rt_acr_udp_cqe",
+		"rt_acr_udp_ring_dispose",
+		"rt_acr_udp_reclaim",
+		"rt_acr_udp_gro_split",
+		"rt_acr_io_fake",
+		"rt_acr_unix_fake",
+		"rt_acr_zc_cqe",
+		"rt_acr_upb_recycle_locked",
+		"rt_acr_dio_flock_wait",
+		"rt_acr_epoll_wait_fd",
+	}
+}
+
+// Initialize the fixture's declared argument registers. The direct table assertion below pins arity.
+// local
+func xavPolAcrArgs(regs []int64, n int64, acc []any) []any {
+	if (n == 0) {
+		return reverse(acc)
+	} else {
+		return xavPolAcrArgs(alTail(regs), alWrap((n - 1)), alCons([]any{4, alHead(regs), 0}, acc))
+	}
+}
+
+// Build a framed x86-64 call fixture after a call that clobbers the argument registers.
+// local
+func xavPolAcrCall(tgt string, arity int64) []any {
+	return xavPolDump(
+		"xfn_acr_policy",
+		0,
+		append(
+			[]any{
+				[]any{0, "xfn_acr_policy"},
+				[]any{18, 5},
+				[]any{1, 5, 4},
+				[]any{20, 0},
+				[]any{9, "rt_acr_self"},
+			},
+			append(
+				xavPolAcrArgs([]any{7, 6, 2, 1, 8, 9}, arity, nil),
+				[]any{[]any{9, tgt}, []any{1, 4, 5}, []any{19, 5}, []any{21}},
+			),
+		),
+	)
+}
+
+// Check public call admission and assert the arity table separately.
+// local
+func xavPolAcrPos(specs []struct{ Head string; Tail int64 }, acc []any) []any {
+	if (specs == nil) {
+		return acc
+	} else {
+		spec := alHead(specs)
+		tgt := alHead(spec)
+		arity := alTail(spec)
+		if (!(xavAmirRtArityAcr(tgt) == arity)) {
+			panic(alCat("wrong public ACR arity: ", tgt))
+		} else {
+			return xavPolAcrPos(
+				alTail(specs),
+				alCons([]any{alCat("acr-public-", tgt), nil, xavPolAcrCall(tgt, arity)}, acc),
+			)
+		}
+	}
+}
+
+// Reject every internal callee at the target policy, not due to malformed instructions.
+// local
+func xavPolAcrNeg(targets []string, acc []any) []any {
+	if (targets == nil) {
+		return acc
+	} else {
+		tgt := alHead(targets)
+		return xavPolAcrNeg(
+			alTail(targets),
+			alCons([]any{
+				alCat("acr-internal-", tgt),
+				nil,
+				xavPolAcrCall(tgt, 6),
+				alCat("non-user-callable runtime routine: ", tgt),
+			}, acc),
+		)
+	}
 }
 
 // Positive Phase V1 policy fixtures: every case MUST pass Tier A (and those marked strict MUST pass Tier B too).
@@ -3658,17 +3761,23 @@ func xavPolNegArityCases() []any {
 // the 160-seed adversarial fuzzer).
 func xavRunV1PolicyTests(rtA []any) (any, any, any, any) {
 	rtB := xavMakeRtTablesOpts(true)
-	poss := append(
-		xavPolPosCases(),
-		append(xavPolPosV2Cases(), append(xavPolPosV3Cases(), xavPolPosArityCases())),
-	)
-	negs := append(
-		xavPolNegJtblCases(),
+	poss := xavPolAcrPos(
+		xavPolAcrPublic(),
 		append(
-			xavPolNegCallCases(),
+			xavPolPosCases(),
+			append(xavPolPosV2Cases(), append(xavPolPosV3Cases(), xavPolPosArityCases())),
+		),
+	)
+	negs := xavPolAcrNeg(
+		xavPolAcrInternal(),
+		append(
+			xavPolNegJtblCases(),
 			append(
-				xavPolNegV2JtblCases(),
-				append(xavPolNegV2PolicyCases(), append(xavPolNegV3Cases(), xavPolNegArityCases())),
+				xavPolNegCallCases(),
+				append(
+					xavPolNegV2JtblCases(),
+					append(xavPolNegV2PolicyCases(), append(xavPolNegV3Cases(), xavPolNegArityCases())),
+				),
 			),
 		),
 	)

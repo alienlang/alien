@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 26 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 27 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -39,7 +39,7 @@ fn xa_acr_dio_concat(groups: Val) -> Val {
     reverse(xa_acr_dio_concat_rev(groups, None))
 }
 
-/// Emit forward normalized x86-64 .data IR for dirty I/O pool state and 8 FS closures.
+/// Emit forward normalized .data IR for dirty I/O pool state and first-class builtin closures.
 pub fn xa_acr_dio_data_ir() -> Val {
     reverse(
         {
@@ -59,6 +59,18 @@ pub fn xa_acr_dio_data_ir() -> Val {
                 label("acr_dio_q_tail"),
                 quad_data(0),
                 label("acr_dio_q_futex"),
+                quad_data(0),
+                label("acr_dio_d_head"),
+                quad_data(0),
+                label("acr_dio_d_tail"),
+                quad_data(0),
+                label("acr_dio_d_backoff_head"),
+                quad_data(0),
+                label("acr_dio_d_backoff_tail"),
+                quad_data(0),
+                label("acr_dio_deferred"),
+                quad_data(0),
+                label("acr_dio_retry_owner"),
                 quad_data(0),
                 label("acr_dio_base"),
                 quad_data(0),
@@ -180,7 +192,10 @@ pub fn xa_acr_dio_data_ir() -> Val {
             let __th_17 = xa_rt_data_bclo("rt_acr_clo_io_sys_readlink", "rt_acr_io_sys_readlink", 1, __th_16);
             let __th_18 = xa_rt_data_bclo("rt_acr_clo_io_sys_getcwd", "rt_acr_io_sys_getcwd", 0, __th_17);
             let __th_19 = xa_rt_data_bclo("rt_acr_clo_io_sys_readdir", "rt_acr_io_sys_readdir", 1, __th_18);
-            xa_rt_data_bclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3, __th_19)
+            let __th_20 = xa_rt_data_bclo("rt_acr_clo_io_shm_ring_call", "rt_acr_io_shm_ring_call", 3, __th_19);
+            let __th_21 = xa_rt_data_bclo("rt_acr_clo_io_fd_flock", "rt_acr_io_fd_flock", 2, __th_20);
+            let __th_22 = xa_rt_data_bclo("rt_acr_clo_io_fd_fdatasync", "rt_acr_io_fd_fdatasync", 1, __th_21);
+            xa_rt_data_bclo("rt_acr_clo_io_fd_fsync_dir", "rt_acr_io_fd_fsync_dir", 1, __th_22)
         }
     )
 }
@@ -195,6 +210,12 @@ pub fn xa_acr_dio_data_labels() -> Val {
         "acr_dio_q_head",
         "acr_dio_q_tail",
         "acr_dio_q_futex",
+        "acr_dio_d_head",
+        "acr_dio_d_tail",
+        "acr_dio_d_backoff_head",
+        "acr_dio_d_backoff_tail",
+        "acr_dio_deferred",
+        "acr_dio_retry_owner",
         "acr_dio_base",
         "acr_dio_queued",
         "acr_dio_running",
@@ -232,7 +253,10 @@ pub fn xa_acr_dio_data_labels() -> Val {
         "rt_acr_clo_io_sys_readlink",
         "rt_acr_clo_io_sys_getcwd",
         "rt_acr_clo_io_sys_readdir",
-        "rt_acr_clo_io_shm_ring_call"
+        "rt_acr_clo_io_shm_ring_call",
+        "rt_acr_clo_io_fd_flock",
+        "rt_acr_clo_io_fd_fdatasync",
+        "rt_acr_clo_io_fd_fsync_dir"
     ]
 }
 
@@ -257,7 +281,10 @@ pub fn xa_acr_dio_reloc_targets() -> Val {
         "rt_acr_io_sys_readlink",
         "rt_acr_io_sys_getcwd",
         "rt_acr_io_sys_readdir",
-        "rt_acr_io_shm_ring_call"
+        "rt_acr_io_shm_ring_call",
+        "rt_acr_io_fd_flock",
+        "rt_acr_io_fd_fdatasync",
+        "rt_acr_io_fd_fsync_dir"
     ]
 }
 
@@ -2302,37 +2329,255 @@ fn xa_acr_dio_abi_shm() -> Val {
     ]
 }
 
-/// Collect actor-side wrappers in their original declaration order.
+/// Emit the fd job submission helper and actor-side fast paths.
+// local
+fn xa_acr_dio_abi_fd() -> Val {
+    vec![
+        vec![
+            sym("routine"),
+            "rt_acr_dio_fd_job",
+            vec![
+                vec![sym("act"), sym("i64")],
+                vec![sym("op"), sym("i64")],
+                vec![sym("arg0"), sym("i64")],
+                vec![sym("arg1"), sym("i64")]
+            ],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("let"),
+                vec![vec![sym("job"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 128]]]],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 16, sym("op")],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 24, sym("arg0")],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 32, sym("arg1")],
+                vec![
+                    sym("if"),
+                    vec![sym("=="), sym("op"), 23],
+                    vec![
+                        sym("progn"),
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("call"), "rt_acr_dio_flock_identity", sym("job"), sym("arg0"), 1], 0],
+                            vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), -9, 3]]]
+                        ],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 104, 0]
+                    ],
+                    vec![
+                        sym("progn"),
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 40, 0],
+                        vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 48, 0]
+                    ]
+                ],
+                vec![sym("call-void"), "rt_acr_dio_submit_and_wait", sym("act"), sym("job")],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("and"),
+                        vec![sym("=="), sym("op"), 23],
+                        vec![sym("=="), vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("act")], 192], 2]
+                    ],
+                    vec![sym("call-void"), "rt_fatal_str", vec![sym("data"), "acr_d_msg_killed"]]
+                ],
+                vec![
+                    sym("ret"),
+                    vec![
+                        sym("fix-word"),
+                        vec![sym("shl"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("job")], 56], 3]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_io_fd_flock",
+            vec![vec![sym("fd_v"), sym("val")], vec![sym("op_v"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("let"),
+                vec![
+                    vec![
+                        sym("act"),
+                        sym("i64"),
+                        vec![
+                            sym("load"),
+                            sym("i64"),
+                            vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 122888]],
+                            0
+                        ]
+                    ],
+                    vec![sym("opw"), sym("i64"), vec![sym("val->i64"), sym("op_v")]]
+                ],
+                vec![
+                    sym("if"),
+                    vec![
+                        sym("or"),
+                        vec![sym("=="), sym("act"), 0],
+                        vec![sym("and"), vec![sym("!="), sym("opw"), 8], vec![sym("!="), sym("opw"), 16]]
+                    ],
+                    vec![sym("tailcall"), "rt_b_fd_flock", sym("fd_v"), sym("op_v")]
+                ],
+                vec![
+                    sym("let*"),
+                    vec![
+                        vec![sym("nb"), sym("i64"), vec![sym("or"), sym("opw"), 32]],
+                        vec![
+                            sym("probe"),
+                            sym("val"),
+                            vec![sym("call"), "rt_b_fd_flock", sym("fd_v"), vec![sym("fix-word"), sym("nb")]]
+                        ]
+                    ],
+                    vec![
+                        sym("if"),
+                        vec![sym("!="), vec![sym("val->i64"), sym("probe")], vec![sym("shl"), -11, 3]],
+                        vec![sym("ret"), sym("probe")]
+                    ],
+                    vec![
+                        sym("tailcall"),
+                        "rt_acr_dio_fd_job",
+                        sym("act"),
+                        23,
+                        vec![sym("sar"), vec![sym("val->i64"), sym("fd_v")], 3],
+                        vec![sym("sar"), sym("nb"), 3]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_io_fd_fdatasync",
+            vec![vec![sym("fd_v"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("impl"),
+                vec![sym("apple"), vec![sym("tailcall"), "rt_b_fd_fdatasync", sym("fd_v")]],
+                vec![
+                    sym("portable"),
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("act"),
+                                sym("i64"),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 122888]],
+                                    0
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("act"), 0],
+                            vec![sym("tailcall"), "rt_b_fd_fdatasync", sym("fd_v")]
+                        ],
+                        vec![sym("call-void"), "rt_w1s_chk_cap", 4],
+                        vec![
+                            sym("if"),
+                            vec![sym("!="), vec![sym("and"), vec![sym("val->i64"), sym("fd_v")], 7], 0],
+                            vec![sym("progn"), vec![sym("call-void"), "rt_err_not_num"], vec![sym("ret"), vec![None]]]
+                        ],
+                        vec![
+                            sym("let"),
+                            vec![vec![sym("fd"), sym("i64"), vec![sym("sar"), vec![sym("val->i64"), sym("fd_v")], 3]]],
+                            vec![
+                                sym("if"),
+                                vec![sym("u>"), sym("fd"), 2147483647],
+                                vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), -9, 3]]]
+                            ],
+                            vec![sym("tailcall"), "rt_acr_dio_fd_job", sym("act"), 24, sym("fd"), 0]
+                        ]
+                    ]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_acr_io_fd_fsync_dir",
+            vec![vec![sym("path"), sym("val")]],
+            sym("->"),
+            vec![sym("val")],
+            vec![
+                sym("impl"),
+                vec![sym("apple"), vec![sym("tailcall"), "rt_b_fd_fsync_dir", sym("path")]],
+                vec![
+                    sym("portable"),
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![
+                                sym("act"),
+                                sym("i64"),
+                                vec![
+                                    sym("load"),
+                                    sym("i64"),
+                                    vec![sym("i64->ptr"), vec![sym("+"), vec![sym("tc-load"), sym("base")], 122888]],
+                                    0
+                                ]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("act"), 0],
+                            vec![sym("tailcall"), "rt_b_fd_fsync_dir", sym("path")]
+                        ],
+                        vec![sym("call-void"), "rt_w1s_chk_cap", 4],
+                        vec![sym("call-void"), "rt_w1s_str_check_no_nul", sym("path")],
+                        vec![
+                            sym("let*"),
+                            vec![
+                                vec![sym("obj"), sym("i64"), vec![sym("-"), vec![sym("val->i64"), sym("path")], 2]],
+                                vec![sym("scratch"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 4096]]]
+                            ],
+                            vec![
+                                sym("let-mv"),
+                                vec![vec![sym("buf"), sym("i64")], vec![sym("cap"), sym("i64")]],
+                                vec![
+                                    sym("call"),
+                                    "rt_acr_dio_detach_cstr",
+                                    vec![sym("+"), sym("obj"), 16],
+                                    vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("obj")], 8],
+                                    sym("scratch")
+                                ],
+                                vec![
+                                    sym("if"),
+                                    vec![sym("=="), sym("buf"), 0],
+                                    vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), -12, 3]]]
+                                ],
+                                vec![
+                                    sym("let"),
+                                    vec![vec![sym("res"), sym("val"), vec![sym("call"), "rt_acr_dio_fd_job", sym("act"), 25, sym("buf"), 0]]],
+                                    vec![sym("call-void"), "rt_acr_dio_free_buf", sym("buf"), sym("cap")],
+                                    vec![sym("ret"), sym("res")]
+                                ]
+                            ]
+                        ]
+                    ]
+                ]
+            ]
+        ]
+    ]
+}
+
+/// Collect actor-side wrappers in declaration order for both runtime manifests.
 // local
 fn xa_acr_dio_abi_routines() -> Val {
-    xa_append_fast(
+    xa_acr_dio_concat(vec![
         xa_acr_dio_abi_read(),
-        xa_append_fast(
-            xa_acr_dio_abi_write(),
-            xa_append_fast(
-                xa_acr_dio_abi_bytes_write(),
-                xa_append_fast(
-                    xa_acr_dio_abi_metadata(),
-                    xa_append_fast(
-                        xa_acr_dio_abi_paths(),
-                        xa_append_fast(
-                            xa_acr_dio_abi_directory(),
-                            xa_append_fast(
-                                xa_acr_dio_abi_read_line(),
-                                xa_append_fast(
-                                    xa_acr_dio_abi_exec(),
-                                    xa_append_fast(
-                                        xa_acr_dio_abi_proc_input(),
-                                        xa_append_fast(xa_acr_dio_abi_proc_output(), xa_acr_dio_abi_shm())
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+        xa_acr_dio_abi_write(),
+        xa_acr_dio_abi_bytes_write(),
+        xa_acr_dio_abi_metadata(),
+        xa_acr_dio_abi_paths(),
+        xa_acr_dio_abi_directory(),
+        xa_acr_dio_abi_read_line(),
+        xa_acr_dio_abi_exec(),
+        xa_acr_dio_abi_proc_input(),
+        xa_acr_dio_abi_proc_output(),
+        xa_acr_dio_abi_shm(),
+        xa_acr_dio_abi_fd()
+    ])
 }
 
 /// Return the complete list of trusted Alien-S v2 forms for the ACR dirty I/O module.
@@ -2376,18 +2621,28 @@ pub fn xa_acr_dio_expected_sigs() -> Val {
         vec!["rt_acr_dio_exec_proc_read_line", vec!["i64"], None],
         vec!["rt_acr_dio_exec_proc_wait", vec!["i64"], None],
         vec!["rt_acr_dio_exec_write_slow", vec!["i64"], None],
+        vec!["rt_acr_dio_flock_identity", vec!["i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_dio_flock_wait", vec!["i64", "i64", "i64"], vec!["i64"]],
+        vec!["rt_acr_dio_sync_dir", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_dio_exec_fd", vec!["i64", "i64", "i64", "i64"], None],
         vec!["rt_acr_dio_exec_job", vec!["i64"], None],
         vec!["rt_acr_dio_op_is_fast", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_dio_spawn_worker", vec!["i64", "i64"], vec!["i64"]],
         vec!["rt_acr_dio_maybe_grow", None, None],
+        vec!["rt_acr_dio_blocked_maybe_grow", None, None],
         vec!["rt_acr_dio_fast_maybe_grow", None, None],
         vec!["rt_acr_dio_job_blocking", vec!["i64"], vec!["i64"]],
         vec!["rt_acr_dio_cancel_job", vec!["i64"], None],
-        vec!["rt_acr_dio_worker_loop", vec!["i64"], None],
+        vec!["rt_acr_dio_append_locked", vec!["i64", "i64", "i64"], None],
+        vec!["rt_acr_dio_unlink_locked", vec!["i64", "i64", "i64", "i64"], None],
+        vec!["rt_acr_dio_retry_head_locked", None, vec!["i64", "i64", "i64"]],
+        vec!["rt_acr_dio_defer_flock", vec!["i64"], vec!["i64"]],
+        vec!["rt_acr_dio_worker_loop", vec!["i64", "i64"], None],
         vec!["rt_acr_dio_worker_entry", vec!["i64"], None],
         vec!["rt_acr_dio_fast_worker_entry", vec!["i64"], None],
         vec!["rt_acr_dio_ensure", None, None],
         vec!["rt_acr_dio_fast_ensure", None, None],
+        vec!["rt_acr_dio_enqueue", vec!["i64", "i64"], None],
         vec!["rt_acr_dio_submit_and_wait", vec!["i64", "i64"], None],
         vec!["rt_acr_epoll_wait_fd", vec!["i64", "i64", "i64"], vec!["i64"]],
         vec!["rt_acr_io_read_file", vec!["val"], vec!["val"]],
@@ -2410,7 +2665,11 @@ pub fn xa_acr_dio_expected_sigs() -> Val {
         vec!["rt_acr_io_proc_write", vec!["val", "val"], vec!["val"]],
         vec!["rt_acr_io_proc_read_line", vec!["val"], vec!["val"]],
         vec!["rt_acr_io_proc_wait", vec!["val"], vec!["val"]],
-        vec!["rt_acr_io_shm_ring_call", vec!["val", "val", "val"], vec!["val"]]
+        vec!["rt_acr_io_shm_ring_call", vec!["val", "val", "val"], vec!["val"]],
+        vec!["rt_acr_dio_fd_job", vec!["i64", "i64", "i64", "i64"], vec!["val"]],
+        vec!["rt_acr_io_fd_flock", vec!["val", "val"], vec!["val"]],
+        vec!["rt_acr_io_fd_fdatasync", vec!["val"], vec!["val"]],
+        vec!["rt_acr_io_fd_fsync_dir", vec!["val"], vec!["val"]]
     ]
 }
 
@@ -2467,10 +2726,21 @@ pub fn xa_acr_dio_bclo_fn_lbls(fn_lbl_map: Val) -> Val {
         vec!["rt_acr_io_sys_readdir", "rt_acr_clo_io_sys_readdir", 1],
         __th_18
     );
-    xa_sb_put(
+    let __th_20 = xa_sb_put(
         "__acr_b_shm_ring_call",
         vec!["rt_acr_io_shm_ring_call", "rt_acr_clo_io_shm_ring_call", 3],
         __th_19
+    );
+    let __th_21 = xa_sb_put("__acr_b_fd_flock", vec!["rt_acr_io_fd_flock", "rt_acr_clo_io_fd_flock", 2], __th_20);
+    let __th_22 = xa_sb_put(
+        "__acr_b_fd_fdatasync",
+        vec!["rt_acr_io_fd_fdatasync", "rt_acr_clo_io_fd_fdatasync", 1],
+        __th_21
+    );
+    xa_sb_put(
+        "__acr_b_fd_fsync_dir",
+        vec!["rt_acr_io_fd_fsync_dir", "rt_acr_clo_io_fd_fsync_dir", 1],
+        __th_22
     )
 }
 

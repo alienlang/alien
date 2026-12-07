@@ -336,7 +336,12 @@
                 ((equal tier "O2 old-pool=0")
                  (cons (cons "ALIEN_ACR_OLD_POOL_CAP" "0") base-env))
                 (t base-env)))
-         (args (if (or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p) (list "--gc-size" "65536") nil))
+         (flock-mode (and (equal name "t_w12a_dio_flock_mir") (equal tier "O2")
+                       (if (fx= workers 4) "cpu" "fair")))
+         (args (cond
+                 (flock-mode (list "--" flock-mode))
+                 ((or budget1-p t56-p t61-p r47-p t60-ring t66-tier w11c-p) (list "--gc-size" "65536"))
+                 (t nil)))
          (tag (cat name " [" tier " W=" (str workers) (if budget1-p " B=1" "")
                    (if (or budget1-p t61-p t60-ring w11c-p) " GC64K" "") (if small-stack-p " STACK=64K" "") "]"))
          (key (cat name ":" tier ":" (str workers)))
@@ -345,7 +350,10 @@
                  (if inline-migrate-p "inline multishot unavailable" "io_uring_setup unavailable")))
          (res (cond (probe-failed probe)
                     (skip (vec 0 (cat "[SKIP] " skip) "" 0))
-                    (t (run-fixture-bin bin args env 60))))
+                    (t (run-fixture-bin bin args
+                         (if flock-mode
+                           (cons (cons "ALIEN_ACR_DIRTY_WORKERS" (if (equal flock-mode "cpu") "16" "1")) env)
+                           env) 60))))
          (rc (at res 0))
          (out (at res 1))
          (err (at res 2))
@@ -844,6 +852,7 @@
                                   "t09_work_stealing"
                                   "t10_pool_fsgsbase_churn"
                                   "t11_dirty_io_nonblocking"
+                                  "t_w12a_dio_flock_mir"
                                   "t31_acr_shm_ring_dio"
                                   "t15_small_stack_deep_equal"
                                   "t16_guard_headroom"

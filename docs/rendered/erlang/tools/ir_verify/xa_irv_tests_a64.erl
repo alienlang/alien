@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 36 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 39 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xav_run_a64_selftest/4]).
 
@@ -25,6 +25,48 @@ xav_a64_dump2(Fname, Insts) ->
 % -spec xav_a64_jtbl_dump(string(), list(), list()) -> list().
 xav_a64_jtbl_dump(Fname, Insts, Jtbls) ->
     ['xa-air-a64-mir-dump', "a64-test", nil, nil, [[Fname, 0, 32, true, Insts, Jtbls]]].
+
+%% Drive the shared ACR policy through the AArch64 verifier's direct call path.
+% local
+% -spec xav_a64_acr_call(string()) -> list().
+xav_a64_acr_call(Tgt) ->
+    xav_a64_dump(
+        "xfn_a64_acr_policy",
+        ([[lbl, "xfn_a64_acr_policy"], ['stp-pre', 29, 30, 31, -2], ['mov-rr', 29, 31]] ++ al_cons([bl, Tgt], [['mov-rr', 31, 29], ['ldp-post', 29, 30, 31, 2], [ret]]))
+    ).
+
+%% Check AArch64 label admission only. The shared policy test asserts the arity table separately.
+% local
+% -spec xav_a64_acr_pos(list({string(), integer()}), list()) -> list().
+xav_a64_acr_pos(Specs, Acc) ->
+    case (Specs =:= nil orelse Specs =:= []) of
+        true -> Acc;
+        false ->
+            Tgt = al_car(al_car(Specs)),
+            xav_a64_acr_pos(
+                al_cdr(Specs),
+                al_cons([("a64-acr-public-" ++ Tgt), nil, xav_a64_acr_call(Tgt)], Acc)
+            )
+    end.
+
+%% Check that AArch64 cannot call the same internal labels rejected on x86-64.
+% local
+% -spec xav_a64_acr_neg(list(string()), list()) -> list().
+xav_a64_acr_neg(Targets, Acc) ->
+    case (Targets =:= nil orelse Targets =:= []) of
+        true -> Acc;
+        false ->
+            Tgt = al_car(Targets),
+            xav_a64_acr_neg(
+                al_cdr(Targets),
+                al_cons([
+                    ("a64-acr-internal-" ++ Tgt),
+                    nil,
+                    xav_a64_acr_call(Tgt),
+                    ("non-user-callable runtime routine: " ++ Tgt)
+                ], Acc)
+            )
+    end.
 
 %% Positive AArch64 MIR fixtures `(name strict-also-p dump)`.
 % local
@@ -4654,8 +4696,14 @@ xav_a64_run_ct_simd_loop(Cases, RtA, Cnt) ->
 % -spec xav_run_a64_selftest(string(), string(), list(), any()) -> list().
 xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
-    Negs = (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ xav_a64_neg_w7_env_cases()))))))))))))))),
-    Poss = (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ xav_a64_w7_fuel_pos_cases()))),
+    Negs = xav_a64_acr_neg(
+        xav_pol_acr_internal(),
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ xav_a64_neg_w7_env_cases())))))))))))))))
+    ),
+    Poss = xav_a64_acr_pos(
+        xav_pol_acr_public(),
+        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ xav_a64_w7_fuel_pos_cases())))
+    ),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, RtA, RtB, 0),
     case (Okp =:= nil orelse Okp =:= []) of
         true -> al_vec([nil, 0, Np, nil, Errp]);

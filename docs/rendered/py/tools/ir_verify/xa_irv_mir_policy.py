@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 103 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 102 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -453,106 +453,10 @@ def xav_amir_rt_core_allow_p(lbl: str) -> bool:
         else:
             return None
 
-# Public ACR runtime entrypoints emitted by `src/xa_acr_pass.aln` for `--acr` user MIR: the exact audited
-# node/recv/tcp names (excluding the internal raw-pointer TCP, node frame, mailbox, scheduler, slab, uring,
-# reactor, ctx, tc and desc helpers such as rt_acr_tcp_read_core or rt_acr_recv_mbox_impl).
+# Only names in the public ACR arity table are callable. Family prefixes are dispatch keys, not grants.
 # local
 def xav_amir_rt_acr_allow_p(lbl: str) -> bool:
-    if (al_len(lbl) < 10):
-        return None
-    else:
-        __xar_case_k = al_at(lbl, 7)
-        if al_equal(__xar_case_k, 100):
-            return al_equal(lbl, "rt_acr_demonitor")
-        elif al_equal(__xar_case_k, 101):
-            return (al_equal(lbl, "rt_acr_exit_signal") or al_equal(lbl, "rt_acr_epoll_wait_fd"))
-        elif al_equal(__xar_case_k, 102):
-            return (al_equal(lbl, "rt_acr_future") or al_equal(lbl, "rt_acr_force"))
-        elif al_equal(__xar_case_k, 105):
-            return string_eq_at(lbl, 0, "rt_acr_io_")
-        elif al_equal(__xar_case_k, 108):
-            return al_equal(lbl, "rt_acr_link")
-        elif al_equal(__xar_case_k, 109):
-            return (al_equal(lbl, "rt_acr_monitor") or al_equal(lbl, "rt_acr_monotonic_ns"))
-        elif al_equal(__xar_case_k, 110):
-            return (al_equal(lbl, "rt_acr_node_connect") or al_equal(lbl, "rt_acr_node_listen"))
-        elif al_equal(__xar_case_k, 112):
-            return (
-                al_equal(lbl, "rt_acr_poll") or
-                (
-                    al_equal(lbl, "rt_acr_pid_alive") or
-                    (
-                        al_equal(lbl, "rt_acr_pmap") or
-                        (
-                            al_equal(lbl, "rt_acr_pmap_vec") or
-                            (al_equal(lbl, "rt_acr_pfold") or al_equal(lbl, "rt_acr_par_run"))
-                        )
-                    )
-                )
-            )
-        elif al_equal(__xar_case_k, 114):
-            return (
-                al_equal(lbl, "rt_acr_recv") or
-                (
-                    al_equal(lbl, "rt_acr_recv_timeout") or
-                    (
-                        al_equal(lbl, "rt_acr_recv_mbox_raw") or
-                        (al_equal(lbl, "rt_acr_recv_f64_vec") or al_equal(lbl, "rt_acr_recv_i64_vec"))
-                    )
-                )
-            )
-        elif al_equal(__xar_case_k, 115):
-            return (
-                al_equal(lbl, "rt_acr_spawn") or
-                (
-                    al_equal(lbl, "rt_acr_send") or
-                    (al_equal(lbl, "rt_acr_send_move") or al_equal(lbl, "rt_acr_self"))
-                )
-            )
-        elif al_equal(__xar_case_k, 116):
-            return (True if al_equal(lbl, "rt_acr_trap_exit") else xav_amir_rt_acr_tcp_allow_p(lbl))
-        elif al_equal(__xar_case_k, 117):
-            return al_or(
-                string_eq_at(lbl, 0, "rt_acr_udp_"),
-                lambda: al_or(string_eq_at(lbl, 0, "rt_acr_unix_"), lambda: al_equal(lbl, "rt_acr_unlink"))
-            )
-        else:
-            return None
-
-# Exact public ACR TCP entrypoints (IPv4 and IPv6) emitted by `src/xa_acr_pass.aln`.
-# local
-def xav_amir_rt_acr_tcp_allow_p(lbl: str) -> bool:
-    return (
-        al_equal(lbl, "rt_acr_tcp_accept") or
-        (
-            al_equal(lbl, "rt_acr_tcp_close") or
-            (
-                al_equal(lbl, "rt_acr_tcp_connect") or
-                (
-                    al_equal(lbl, "rt_acr_tcp_listen") or
-                    (
-                        al_equal(lbl, "rt_acr_tcp_listen_reuseport") or
-                        (
-                            al_equal(lbl, "rt_acr_tcp_owner_cas") or
-                            (
-                                al_equal(lbl, "rt_acr_tcp_read") or
-                                (
-                                    al_equal(lbl, "rt_acr_tcp_sendfile") or
-                                    (
-                                        al_equal(lbl, "rt_acr_tcp_write") or
-                                        (
-                                            al_equal(lbl, "rt_acr_tcp6_connect") or
-                                            (al_equal(lbl, "rt_acr_tcp6_listen") or al_equal(lbl, "rt_acr_tcp6_listen_reuseport"))
-                                        )
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
+    return al_bool((xav_amir_rt_arity_acr(lbl) >= 0))
 
 # Tier A FFI allowlist: the exact `rt_ffi_*` entrypoints the compiler emits for user MIR (src/xa_comp_mac.aln,
 # src/xa_air_lower*.aln, src/xa_be_x64*.aln), dispatched in O(1) on byte 7, so a new internal FFI helper (`*_raw`,
@@ -1639,7 +1543,8 @@ def xav_amir_rt_arity_ffi(nm: str) -> int:
         else:
             return -1
 
-# Exact SysV GPR arity (`0..5`, or `-1` if unknown) for Tier A `rt_acr_*` helpers.
+# Public ACR entrypoints emitted by the ACR pass and their exact SysV GPR arities (`0..6`).
+# Return -1 for everything else, including raw reactor, dirty worker, and UDP buffer helpers.
 # local
 def xav_amir_rt_arity_acr(nm: str) -> int:
     if (al_len(nm) < 9):
@@ -1656,13 +1561,16 @@ def xav_amir_rt_arity_acr(nm: str) -> int:
             al_equal(nm, "rt_acr_io_sys_readdir") or
             al_equal(nm, "rt_acr_io_sys_readlink") or
             al_equal(nm, "rt_acr_io_sys_stat") or
-            al_equal(nm, "rt_acr_io_sys_unlink")):
+            al_equal(nm, "rt_acr_io_sys_unlink") or
+            al_equal(nm, "rt_acr_io_fd_fdatasync") or
+            al_equal(nm, "rt_acr_io_fd_fsync_dir")):
             return 1
         elif (al_equal(nm, "rt_acr_io_append_file") or
             al_equal(nm, "rt_acr_io_proc_write") or
             al_equal(nm, "rt_acr_io_sys_exec") or
             al_equal(nm, "rt_acr_io_sys_rename") or
-            al_equal(nm, "rt_acr_io_write_file")):
+            al_equal(nm, "rt_acr_io_write_file") or
+            al_equal(nm, "rt_acr_io_fd_flock")):
             return 2
         elif (al_equal(nm, "rt_acr_io_bytes_write_file") or al_equal(nm, "rt_acr_io_shm_ring_call")):
             return 3
@@ -1694,7 +1602,7 @@ def xav_amir_rt_arity_acr(nm: str) -> int:
             return 2
         elif (al_equal(nm, "rt_acr_udp_recv_from") or al_equal(nm, "rt_acr_udp_recv_gro")):
             return 3
-        elif (al_equal(nm, "rt_acr_udp_recv_batch") or al_equal(nm, "rt_acr_udp_gro_split")):
+        elif al_equal(nm, "rt_acr_udp_recv_batch"):
             return 4
         elif (al_equal(nm, "rt_acr_udp_send_batch") or al_equal(nm, "rt_acr_udp_send_to")):
             return 5
@@ -1715,11 +1623,15 @@ def xav_amir_rt_arity_acr(nm: str) -> int:
             return 3
         else:
             return -1
-    elif (al_equal(nm, "rt_acr_poll") or al_equal(nm, "rt_acr_recv") or al_equal(nm, "rt_acr_self")):
+    elif (al_equal(nm, "rt_acr_poll") or
+        al_equal(nm, "rt_acr_recv") or
+        al_equal(nm, "rt_acr_self") or
+        al_equal(nm, "rt_acr_sys_time_ns")):
         return 0
     elif (al_equal(nm, "rt_acr_demonitor") or
         al_equal(nm, "rt_acr_force") or
         al_equal(nm, "rt_acr_future") or
+        al_equal(nm, "rt_acr_recv_deadline") or
         al_equal(nm, "rt_acr_link") or
         al_equal(nm, "rt_acr_monitor") or
         al_equal(nm, "rt_acr_monotonic_ns") or
@@ -1740,7 +1652,7 @@ def xav_amir_rt_arity_acr(nm: str) -> int:
         al_equal(nm, "rt_acr_send_move") or
         al_equal(nm, "rt_acr_spawn")):
         return 2
-    elif (al_equal(nm, "rt_acr_epoll_wait_fd") or al_equal(nm, "rt_acr_node_connect")):
+    elif al_equal(nm, "rt_acr_node_connect"):
         return 3
     elif al_equal(nm, "rt_acr_pfold"):
         return 4
