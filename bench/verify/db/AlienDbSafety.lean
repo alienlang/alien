@@ -2,8 +2,8 @@
   AlienDbSafety.lean
   Kernel-checked Lean 4 safety proofs for AlienDB (lib/db/).
 
-  Proves core database invariants in sections 1-13 and 16-38 (306 sealed public theorems in this
-  file, plus 10 `--verify` contract proofs = 316 total, 0 `sorry`) using only Lean 4
+  Proves core database invariants in sections 1-13 and 16-43 (356 sealed public theorems in this
+  file, plus 10 `--verify` contract proofs = 366 total, 0 `sorry`) using only Lean 4
   core Init (zero Mathlib, zero sorry, zero native_decide, standard kernel axioms only):
     1. Secondary Index Coherence (index_coherent_empty, index_coherent_put,
        index_coherent_del, index_coherent_apply_ops)
@@ -9641,6 +9641,1985 @@ theorem w13_htap_compact_preserves_sum_and_count (st : W13HtapState) :
     w13HtapSum (w13HtapCompact st) = w13HtapSum st := by
   simp [w13HtapCompact, w13HtapCount, w13HtapSum]
 
+/-!
+================================================================================
+Section 39: Online Vacuum (`lib/db/pager_vacuum.aln`) & BugSwarm Wave 221
+EIO Safety (`lib/db/pager_wb.aln`, `lib/db/pager.aln`)
+================================================================================
+-/
+
+/-- Filesystem state for `pager-vacuum-at` / `build-vac` / `swap`:
+    `walSize = none` models a missing `pager.wal`, `some 0` an empty WAL, and `some (n+1)` a non-empty WAL;
+    `sameDir = true` models the `(and (> (len d) 0) (= (fsize (cat d "/pager.db")) bytes))` check. -/
+structure W14VacFs where
+  dbBytes : List Nat
+  vacFile : Option (List Nat)
+  walSize : Option Nat
+  sameDir : Bool
+
+/-- Error codes of `db.pager_vacuum`. -/
+inductive W14VacErr
+  | none
+  | read
+  | count
+  | write
+  | swap
+  | inject
+  deriving DecidableEq
+
+/-- Outcome of `pager-vacuum-at`: updated filesystem, `found` flag, and error code. -/
+structure W14VacResult where
+  fs    : W14VacFs
+  found : Bool
+  err   : W14VacErr
+
+/-- Exact injection trigger predicate of `pager_vacuum.aln`:
+    - `1 ≤ stop < nl`: fails in `leaves` once output leaf `stop` is reached;
+    - `stop = -1`: fails in `build-vac` right before `fdatasync(vfd)`;
+    - `stop = -2`: fails in `swap` right before `sys-rename`. -/
+def w14StopTriggers (stop : Int) (nl : Nat) : Bool :=
+  decide ((1 ≤ stop ∧ stop < (nl : Int)) ∨ stop = -1 ∨ stop = -2)
+
+/-- Exact model of `pager-vacuum-at` (`same` check, `build-vac`, `swap`):
+    - Any failure (`!sameDir`, `buildErr`, triggered `stop`, missing/non-empty `pager.wal`, or rename error)
+      unlinks `pager.db.vac` and preserves `pager.db` byte-for-byte. -/
+def w14PagerVacuum (fs : W14VacFs) (vacBytes : List Nat) (nl : Nat) (buildErr : W14VacErr)
+    (stop : Int) (renameOk : Bool) : W14VacResult :=
+  if !fs.sameDir then
+    { fs := { fs with vacFile := none }, found := false, err := W14VacErr.swap }
+  else if buildErr ≠ W14VacErr.none then
+    { fs := { fs with vacFile := none }, found := false, err := buildErr }
+  else if w14StopTriggers stop nl then
+    { fs := { fs with vacFile := none }, found := false, err := W14VacErr.inject }
+  else if fs.walSize ≠ some 0 then
+    { fs := { fs with vacFile := none }, found := false, err := W14VacErr.swap }
+  else if !renameOk then
+    { fs := { fs with vacFile := none }, found := false, err := W14VacErr.swap }
+  else
+    { fs := { dbBytes := vacBytes, vacFile := none, walSize := fs.walSize, sameDir := fs.sameDir },
+      found := true, err := W14VacErr.none }
+
+/-- 39.1 `pager-vacuum` atomic crash barrier: any pre-rename failure (`!sameDir`, build error,
+    injected `stop` in `[1, nl) ∪ {-1, -2}`, missing or non-empty `pager.wal`, or failed rename)
+    deletes `pager.db.vac` and preserves the original `pager.db` byte-for-byte. -/
+theorem w14_vac_pre_rename_err_preserves_db_and_removes_vac (fs : W14VacFs)
+    (vacBytes : List Nat) (nl : Nat) (buildErr : W14VacErr) (stop : Int) (renameOk : Bool)
+    (hfail : fs.sameDir = false ∨ buildErr ≠ W14VacErr.none ∨
+             ((1 ≤ stop ∧ stop < (nl : Int)) ∨ stop = -1 ∨ stop = -2) ∨
+             fs.walSize ≠ some 0 ∨ renameOk = false) :
+    let r := w14PagerVacuum fs vacBytes nl buildErr stop renameOk
+    r.found = false ∧ r.fs.dbBytes = fs.dbBytes ∧ r.fs.vacFile = none := by
+  unfold w14PagerVacuum
+  by_cases hsame : fs.sameDir = false
+  · simp [hsame]
+  · have hst : fs.sameDir = true := by cases h0 : fs.sameDir <;> simp_all
+    simp only [hst, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    by_cases hb : buildErr ≠ W14VacErr.none
+    · simp [hb]
+    · simp only [hb, ↓reduceIte]
+      by_cases hs : w14StopTriggers stop nl = true
+      · simp [hs]
+      · simp only [hs, Bool.false_eq_true, ↓reduceIte]
+        by_cases hw : fs.walSize ≠ some 0
+        · simp [hw]
+        · simp only [hw, ↓reduceIte]
+          by_cases hr : renameOk = false
+          · simp [hr]
+          · exfalso
+            rcases hfail with h1 | h2 | h3 | h4 | h5
+            · exact hsame h1
+            · exact hb h2
+            · have ht : w14StopTriggers stop nl = true := by
+                simp only [w14StopTriggers, decide_eq_true_eq]; exact h3
+              exact hs ht
+            · exact hw h4
+            · exact hr h5
+
+/-- 39.2 `pager-vacuum` checks `pager.wal` exists and has size `0` before rename: a missing or
+    non-empty WAL fails closed with `PV-ERR-SWAP`, deletes `pager.db.vac`, and leaves `pager.db` untouched. -/
+theorem w14_vac_requires_empty_wal_before_rename (fs : W14VacFs) (vacBytes : List Nat) (nl : Nat)
+    (renameOk : Bool) (hsame : fs.sameDir = true) (hwal : fs.walSize ≠ some 0) :
+    let r := w14PagerVacuum fs vacBytes nl W14VacErr.none 0 renameOk
+    r.found = false ∧ r.err = W14VacErr.swap ∧ r.fs.dbBytes = fs.dbBytes ∧ r.fs.vacFile = none := by
+  have hstop : w14StopTriggers 0 nl = false := by
+    simp only [w14StopTriggers, decide_eq_false_iff_not]; omega
+  simp [w14PagerVacuum, hsame, hstop, hwal]
+
+/-- Pre-vacuum storage entry: `(pk, some v)` is a live key-value pair, `(pk, none)` is a deleted tombstone. -/
+abbrev W14RawEntry := Int × Option Int
+
+/-- Lookup key `k` in pre-vacuum storage (returns `some v` for live entries, `none` for tombstones or absent keys). -/
+def w14RawLookup : List W14RawEntry → Int → Option Int
+  | [], _ => none
+  | (pk, ov) :: rest, k => if pk == k then ov else w14RawLookup rest k
+
+/-- Vacuum compaction of storage entries: strips every `none` tombstone and streams only live `(pk, v)` pairs. -/
+def w14VacFilterLive : List W14RawEntry → List (Int × Int)
+  | [] => []
+  | (pk, some v) :: rest => (pk, v) :: w14VacFilterLive rest
+  | (_, none) :: rest => w14VacFilterLive rest
+
+/-- Lookup key `k` in compacted live-only storage. -/
+def w14LiveLookup : List (Int × Int) → Int → Option Int
+  | [], _ => none
+  | (pk, v) :: rest, k => if pk == k then some v else w14LiveLookup rest k
+
+private theorem w14_vac_filter_live_not_mem (entries : List W14RawEntry) (k : Int)
+    (habs : k ∉ entries.map Prod.fst) :
+    (∀ v, (k, v) ∉ w14VacFilterLive entries) ∧ w14LiveLookup (w14VacFilterLive entries) k = none := by
+  induction entries with
+  | nil =>
+    constructor
+    · intro v hv; cases hv
+    · rfl
+  | cons e rest ih =>
+    rcases e with ⟨pk, ov⟩
+    simp only [List.map_cons, List.mem_cons, not_or] at habs
+    rcases ih habs.2 with ⟨hnm, hlk⟩
+    have hne : (pk == k) = false := by
+      simp only [beq_eq_false_iff_ne]; exact Ne.symm habs.1
+    cases ov with
+    | none => exact ⟨hnm, hlk⟩
+    | some v0 =>
+      constructor
+      · intro v hv
+        simp only [w14VacFilterLive, List.mem_cons, Prod.mk.injEq] at hv
+        rcases hv with ⟨hpk, _⟩ | hrest
+        · exact habs.1 hpk
+        · exact hnm v hrest
+      · simp only [w14VacFilterLive, w14LiveLookup, hne, Bool.false_eq_true, ↓reduceIte]
+        exact hlk
+
+/-- 39.3 Live-key conservation and zero tombstone resurrection: on unique-key pre-vacuum storage
+    containing both live `(k, some v)` and deleted `(k, none)` entries, `w14VacFilterLive`
+    (a) preserves every lookup verbatim (`w14LiveLookup (w14VacFilterLive entries) k = w14RawLookup entries k`),
+    and (b) never resurrects any deleted key `(k, none) ∈ entries`. -/
+theorem w14_vac_live_keys_conserved_no_resurrection (entries : List W14RawEntry)
+    (hnd : (entries.map Prod.fst).Nodup) (k : Int) :
+    w14LiveLookup (w14VacFilterLive entries) k = w14RawLookup entries k ∧
+    ((k, none) ∈ entries → ∀ v, (k, v) ∉ w14VacFilterLive entries) := by
+  induction entries with
+  | nil =>
+    exact ⟨rfl, fun h => by cases h⟩
+  | cons e rest ih =>
+    rcases e with ⟨pk, ov⟩
+    simp only [List.map_cons, List.nodup_cons] at hnd
+    rcases ih hnd.2 with ⟨ihLk, ihNoRes⟩
+    cases ov with
+    | some v0 =>
+      constructor
+      · by_cases hpk : pk = k
+        · subst hpk; simp [w14VacFilterLive, w14LiveLookup, w14RawLookup]
+        · have hne : (pk == k) = false := by simp only [beq_eq_false_iff_ne]; exact hpk
+          simp only [w14VacFilterLive, w14LiveLookup, w14RawLookup, hne, Bool.false_eq_true, ↓reduceIte]
+          exact ihLk
+      · intro hdel v hv
+        simp only [List.mem_cons, Prod.mk.injEq] at hdel
+        rcases hdel with ⟨_, hcontra⟩ | hdelRest
+        · cases hcontra
+        · simp only [w14VacFilterLive, List.mem_cons, Prod.mk.injEq] at hv
+          rcases hv with ⟨heq, _⟩ | hvRest
+          · subst heq
+            apply hnd.1
+            rw [List.mem_map]
+            exact ⟨(k, none), hdelRest, rfl⟩
+          · exact ihNoRes hdelRest v hvRest
+    | none =>
+      constructor
+      · by_cases hpk : pk = k
+        · subst hpk
+          simp only [w14VacFilterLive, w14RawLookup, beq_self_eq_true, ↓reduceIte]
+          exact (w14_vac_filter_live_not_mem rest pk hnd.1).2
+        · have hne : (pk == k) = false := by simp only [beq_eq_false_iff_ne]; exact hpk
+          simp only [w14VacFilterLive, w14RawLookup, hne, Bool.false_eq_true, ↓reduceIte]
+          exact ihLk
+      · intro hdel v hv
+        simp only [List.mem_cons, Prod.mk.injEq] at hdel
+        rcases hdel with ⟨heq, _⟩ | hdelRest
+        · subst heq
+          exact (w14_vac_filter_live_not_mem rest k hnd.1).1 v hv
+        · exact ihNoRes hdelRest v hv
+
+/-- Leaf page count of a 95%-full bulk-built tree over `m` live entries (`BULKE = 239`). -/
+def w14CompactLeaves (m : Nat) : Nat :=
+  if m = 0 then 1 else (m + 238) / 239
+
+/-- Internal page count above `n` nodes in a `BULKE = 239` bulk-built tree. -/
+def w14CompactInternals (n : Nat) : Nat :=
+  if n ≤ 1 then 0
+  else
+    let parent := (n + 238) / 239
+    parent + w14CompactInternals parent
+termination_by n
+decreasing_by omega
+
+/-- Compact tree page count `leaves(m) + internals(leaves(m))` matching `pager_vacuum.aln:compact-pages`. -/
+def w14CompactTreePages (m : Nat) : Nat :=
+  w14CompactLeaves m + w14CompactInternals (w14CompactLeaves m)
+
+/-- Compact file page count: 2 meta slots plus `w14CompactTreePages m`. -/
+def w14CompactFilePages (m : Nat) : Nat :=
+  2 + w14CompactTreePages m
+
+/-- Dead (unreachable) pages in a pager file (`filePages - livePages`). -/
+def w14DeadPages (filePages livePages : Nat) : Nat :=
+  filePages - livePages
+
+/-- 39.4 Compaction eliminates all dead pages (`deadPages = 0`) and conserves/shrinks file pages:
+    setting `filePages := w14CompactFilePages m` with `livePages := w14CompactFilePages m` yields
+    `deadPages = 0`, at least 3 pages (2 meta + 1 leaf), and strictly shrinks whenever the pre-vacuum
+    file had dead pages (`w14DeadPages oldFilePages (w14CompactFilePages m) > 0`). -/
+theorem w14_vac_compact_zero_dead_pages (m oldFilePages : Nat)
+    (hle : w14CompactFilePages m ≤ oldFilePages) :
+    let cp := w14CompactFilePages m
+    w14DeadPages cp cp = 0 ∧
+    cp ≥ 3 ∧
+    cp ≤ oldFilePages ∧
+    (w14DeadPages oldFilePages cp > 0 → cp < oldFilePages) := by
+  have hleaves : w14CompactLeaves m ≥ 1 := by
+    unfold w14CompactLeaves
+    split <;> omega
+  refine ⟨?_, ?_, hle, ?_⟩
+  · simp [w14DeadPages]
+  · simp only [w14CompactFilePages, w14CompactTreePages]; omega
+  · intro hdead
+    simp only [w14DeadPages] at hdead
+    omega
+
+/-- Exact `dead_pct` formula from `pager_vacuum.aln:put-stats`. -/
+def w14DeadPct (fp cp : Nat) : Nat :=
+  if fp > cp then (100 * (fp - cp)) / fp else 0
+
+/-- 39.5 `dead_pct` is bounded in `[0, 100]`, equals `0` whenever `fp ≤ cp`, and is `0` on
+    a freshly compacted file (`fp = cp`). -/
+theorem w14_vac_dead_pct_bounds_and_zero_after_compact (fp cp : Nat) :
+    w14DeadPct fp cp ≤ 100 ∧ (fp ≤ cp → w14DeadPct fp cp = 0) ∧ w14DeadPct cp cp = 0 := by
+  refine ⟨?_, ?_, ?_⟩
+  · unfold w14DeadPct
+    split
+    · rename_i hgt
+      have h1 : 100 * (fp - cp) ≤ 100 * fp := Nat.mul_le_mul_left 100 (Nat.sub_le fp cp)
+      have h2 : (100 * (fp - cp)) / fp ≤ (100 * fp) / fp := Nat.div_le_div_right h1
+      have hfp : fp > 0 := by omega
+      rw [Nat.mul_div_cancel _ hfp] at h2
+      exact h2
+    · omega
+  · intro hle
+    unfold w14DeadPct
+    have hng : ¬(fp > cp) := by omega
+    simp [hng]
+  · simp [w14DeadPct]
+
+/-- Leaf entry count formula from `pager_vacuum.aln:leaves`: `((k + 1) * m) / nl - (k * m) / nl`. -/
+def w14LeafNeed (k m nl : Nat) : Nat :=
+  ((k + 1) * m) / nl - (k * m) / nl
+
+/-- Sum of `w14LeafNeed` for `k = 0 .. n - 1`. -/
+def w14LeafNeedSum (m nl : Nat) : Nat → Nat
+  | 0     => 0
+  | n + 1 => w14LeafNeedSum m nl n + w14LeafNeed n m nl
+
+private theorem w14_leaf_need_sum_prefix (m nl n : Nat) :
+    w14LeafNeedSum m nl n = (n * m) / nl := by
+  induction n with
+  | zero => simp [w14LeafNeedSum]
+  | succ k ih =>
+    simp only [w14LeafNeedSum, w14LeafNeed, ih]
+    have hle : (k * m) / nl ≤ ((k + 1) * m) / nl := by
+      apply Nat.div_le_div_right
+      exact Nat.mul_le_mul_right m (Nat.le_succ k)
+    omega
+
+/-- 39.6 Exact entry conservation of `pager_vacuum.aln:leaves`: summing `need(k)` over all
+    `nl > 0` output leaves equals `m` exactly. -/
+theorem w14_vac_leaf_partition_covers_exact_m (m nl : Nat) (hnl : nl > 0) :
+    w14LeafNeedSum m nl nl = m := by
+  rw [w14_leaf_need_sum_prefix, Nat.mul_div_cancel_left _ hnl]
+
+/-- Logical write-buffer WAL record types (`15` = buffered put, `16` = flush marker, other). -/
+inductive W14StageRec
+  | put   (lsn : Nat) (k v : Int)
+  | flush (lsn : Nat)
+  | other (lsn : Nat)
+
+/-- One WAL block read by `wb/stage-blocks`: `ok = false` models EIO / short read / bad CRC. -/
+structure W14WalBlock where
+  ok   : Bool
+  recs : List W14StageRec
+
+/-- Exact model of `wb/stage-recs`: accumulates puts past `ckpt`, clearing on flush marker past `ckpt`. -/
+def w14StageRecs (ckpt : Nat) (acc : List (Int × Int)) : List W14StageRec → List (Int × Int)
+  | [] => acc
+  | W14StageRec.put lsn k v :: rest =>
+    if lsn > ckpt then w14StageRecs ckpt ((k, v) :: acc) rest else w14StageRecs ckpt acc rest
+  | W14StageRec.flush lsn :: rest =>
+    if lsn > ckpt then w14StageRecs ckpt [] rest else w14StageRecs ckpt acc rest
+  | W14StageRec.other _ :: rest => w14StageRecs ckpt acc rest
+
+/-- Exact model of `wb/stage-blocks`: returns `none` on any I/O, short-read, or CRC failure. -/
+def w14StageBlocks (ckpt : Nat) (acc : List (Int × Int)) : List W14WalBlock → Option (List (Int × Int))
+  | [] => some acc
+  | b :: rest =>
+    if b.ok then w14StageBlocks ckpt (w14StageRecs ckpt acc b.recs) rest else none
+
+/-- 39.7 BugSwarm Wave 221 `stage-blocks` EIO fencing: any unreadable or corrupt block in
+    the WAL forces `stage-blocks` to return `none` rather than silently dropping unread puts. -/
+theorem w14_stage_blocks_eio_fails_closed (ckpt : Nat) (acc : List (Int × Int))
+    (pre post : List W14WalBlock) (bad : W14WalBlock) (hbad : bad.ok = false) :
+    w14StageBlocks ckpt acc (pre ++ bad :: post) = none := by
+  induction pre generalizing acc with
+  | nil => simp [w14StageBlocks, hbad]
+  | cons b rest ih =>
+    simp only [List.cons_append, w14StageBlocks]
+    cases hb : b.ok
+    · rfl
+    · exact ih _
+
+/-- 39.8 `stage-recs` flush marker past `ckpt` discards all earlier buffered puts and keeps
+    only puts following that flush marker. -/
+theorem w14_stage_recs_flush_marker_resets_acc (ckpt lsn : Nat) (acc : List (Int × Int))
+    (post : List W14StageRec) (hgt : lsn > ckpt) :
+    w14StageRecs ckpt acc (W14StageRec.flush lsn :: post) = w14StageRecs ckpt [] post := by
+  simp [w14StageRecs, hgt]
+
+/-- Model of `pager.aln:stage-replay`: returns `(errCode, appliedCount)` where `errCode = 3` is `PG-ERR-IO`. -/
+def w14StageReplay (priorErr : Nat) (scanRes : Option (List (Int × Int))) : Nat × Nat :=
+  if priorErr ≠ 0 then (priorErr, 0)
+  else match scanRes with
+       | none     => (3, 0)
+       | some kvs => (0, kvs.length)
+
+/-- 39.9 `stage-replay` EIO fencing: when `stage-scan` fails with `none`, `stage-replay` sets
+    `PG-ERR-IO` (`3`) and applies zero partial writes. -/
+theorem w14_stage_replay_eio_sets_err_and_fences :
+    w14StageReplay 0 none = (3, 0) := by
+  rfl
+
+/-- Exact guard of `pager.aln:mins-replay`: `1 ≤ cnt ≤ 252 ∧ sz = 5 + 2 * cnt` and all entries valid. -/
+def w14MinsReplayOk (cnt sz : Nat) (allFixnum : Bool) : Bool :=
+  (cnt ≥ 1) && (cnt ≤ 252) && (sz == 5 + 2 * cnt) && allFixnum
+
+/-- 39.10 `mins-replay` bounds safety: any `cnt = 0`, `cnt > 252`, size mismatch `sz ≠ 5 + 2 * cnt`,
+    or non-fixnum word is rejected fail-closed (`PG-ERR-WAL`). -/
+theorem w14_mins_replay_bounds_guard_rejects_malformed (cnt sz : Nat) (allFixnum : Bool)
+    (hbad : cnt = 0 ∨ cnt > 252 ∨ sz ≠ 5 + 2 * cnt ∨ allFixnum = false) :
+    w14MinsReplayOk cnt sz allFixnum = false := by
+  unfold w14MinsReplayOk
+  rcases hbad with h1 | h2 | h3 | h4
+  · subst h1; simp
+  · have hle : ¬(cnt ≤ 252) := by omega
+    simp [hle]
+  · simp [h3]
+  · simp [h4]
+
+/-!
+================================================================================
+Section 40: Wasm Release Stripping (`lib/db/wasm_release.aln`) & Zero-Alloc
+Fast Paths (`lib/db/embed_wasm_accounts.aln`, `lib/db/store.aln`)
+================================================================================
+-/
+
+/-- A Wasm section: `secId = 0` is a custom section with `customName`; `secId > 0` is a standard section. -/
+structure W14WasmSec where
+  secId      : Nat
+  customName : String
+  byteSize   : Nat
+  deriving DecidableEq
+
+/-- A parsed Wasm binary module. -/
+structure W14WasmMod where
+  magic : Nat
+  ver   : Nat
+  secs  : List W14WasmSec
+
+/-- Exact debug-section predicate of `wasm_release.aln:debug-section?`. -/
+def w14IsDebugSec (s : W14WasmSec) : Bool :=
+  (s.secId == 0) &&
+  (s.customName == "name" || s.customName == "producers" || s.customName == "sourceMappingURL")
+
+/-- Exact model of `wasm_release.aln:strip-debug-sections`. -/
+def w14StripDebug (m : W14WasmMod) : Option W14WasmMod :=
+  if m.magic == 1836278016 && m.ver == 1 then
+    some { magic := m.magic, ver := m.ver, secs := m.secs.filter (fun s => !w14IsDebugSec s) }
+  else
+    none
+
+/-- Total encoded byte size of a Wasm module (8-byte header + sections). -/
+def w14ModByteSize (m : W14WasmMod) : Nat :=
+  8 + (m.secs.map (·.byteSize)).foldl (· + ·) 0
+
+private theorem w14_foldl_add_shift (xs : List Nat) (a : Nat) :
+    xs.foldl (· + ·) a = a + xs.foldl (· + ·) 0 := by
+  induction xs generalizing a with
+  | nil => simp
+  | cons x rest ih =>
+    simp only [List.foldl_cons, Nat.zero_add]
+    rw [ih (a + x), ih x, Nat.add_assoc]
+
+private theorem w14_sum_filter_le (secs : List W14WasmSec) (p : W14WasmSec → Bool) :
+    ((secs.filter p).map (·.byteSize)).foldl (· + ·) 0 ≤
+    (secs.map (·.byteSize)).foldl (· + ·) 0 := by
+  induction secs with
+  | nil => simp
+  | cons s rest ih =>
+    simp only [List.filter_cons, List.map_cons, List.foldl_cons, Nat.zero_add]
+    cases hp : p s
+    · simp only [Bool.false_eq_true, ↓reduceIte]
+      rw [w14_foldl_add_shift (rest.map (·.byteSize)) s.byteSize]
+      omega
+    · simp only [↓reduceIte, List.map_cons, List.foldl_cons, Nat.zero_add]
+      rw [w14_foldl_add_shift ((rest.filter p).map (·.byteSize)) s.byteSize,
+          w14_foldl_add_shift (rest.map (·.byteSize)) s.byteSize]
+      omega
+
+/-- 40.1 `strip-debug-sections` preserves Wasm v1 magic (`0x6d736100`) and version (`1`) verbatim. -/
+theorem w14_wasm_strip_preserves_magic_version (m : W14WasmMod)
+    (hm : m.magic = 1836278016) (hv : m.ver = 1) :
+    ∃ m', w14StripDebug m = some m' ∧ m'.magic = 1836278016 ∧ m'.ver = 1 := by
+  refine ⟨{ magic := m.magic, ver := m.ver, secs := m.secs.filter (fun s => !w14IsDebugSec s) }, ?_, hm, hv⟩
+  simp [w14StripDebug, hm, hv]
+
+/-- 40.2 `strip-debug-sections` rejects any binary without the Wasm v1 header. -/
+theorem w14_wasm_strip_rejects_bad_header (m : W14WasmMod)
+    (hbad : m.magic ≠ 1836278016 ∨ m.ver ≠ 1) :
+    w14StripDebug m = none := by
+  unfold w14StripDebug
+  rcases hbad with h1 | h2
+  · simp [h1]
+  · by_cases h1 : m.magic = 1836278016 <;> simp [h1, h2]
+
+/-- 40.3 Every non-debug section (code, memory, export, data, type, func, global, or non-debug
+    custom section) is preserved verbatim by `strip-debug-sections`. -/
+theorem w14_wasm_strip_preserves_all_non_debug_sections_verbatim (m m' : W14WasmMod)
+    (h : w14StripDebug m = some m') (s : W14WasmSec) (hnd : w14IsDebugSec s = false) :
+    s ∈ m'.secs ↔ s ∈ m.secs := by
+  unfold w14StripDebug at h
+  split at h
+  · injection h with heq
+    subst heq
+    simp [List.mem_filter, hnd]
+  · contradiction
+
+/-- 40.4 No debug custom section (`name`, `producers`, `sourceMappingURL`) survives stripping,
+    and stripping is idempotent. -/
+theorem w14_wasm_strip_drops_only_debug_custom_sections (m m' : W14WasmMod)
+    (h : w14StripDebug m = some m') :
+    (∀ s, s ∈ m'.secs → w14IsDebugSec s = false) ∧ w14StripDebug m' = some m' := by
+  unfold w14StripDebug at h
+  split at h
+  · rename_i hhdr
+    injection h with heq
+    subst heq
+    constructor
+    · intro s hs
+      rw [List.mem_filter] at hs
+      simpa using hs.2
+    · simp only [w14StripDebug, hhdr, ↓reduceIte, Option.some.injEq]
+      congr 1
+      apply List.filter_eq_self.mpr
+      intro s hs
+      rw [List.mem_filter] at hs
+      exact hs.2
+  · contradiction
+
+/-- 40.5 `strip-debug-sections` never increases binary size. -/
+theorem w14_wasm_strip_never_grows_size (m m' : W14WasmMod)
+    (h : w14StripDebug m = some m') :
+    w14ModByteSize m' ≤ w14ModByteSize m := by
+  unfold w14StripDebug at h
+  split at h
+  · injection h with heq
+    subst heq
+    simp only [w14ModByteSize]
+    have hle := w14_sum_filter_le m.secs (fun s => !w14IsDebugSec s)
+    omega
+  · contradiction
+
+/-- A 3-lane staged accounts row `(pk, bal, code)`. -/
+structure W14LaneRow where
+  pk   : Int
+  bal  : Int
+  code : Int
+  deriving DecidableEq
+
+/-- Strict ascending PK + valid code `[0, 8192)` predicate of `embed_wasm_accounts.aln:collect`. -/
+def w14LanesOrderedOk : Option Int → List W14LaneRow → Bool
+  | _, [] => true
+  | none, r :: rest => (0 ≤ r.code && r.code < 8192) && w14LanesOrderedOk (some r.pk) rest
+  | some prev, r :: rest =>
+    (prev < r.pk) && (0 ≤ r.code && r.code < 8192) && w14LanesOrderedOk (some r.pk) rest
+
+/-- Accounts snapshot state modeled as `(pkMap, secIdxPairs, schemaOk)`. -/
+structure W14AccSnap where
+  rows     : List (Int × W14LaneRow)
+  secIdx   : List (Int × Int)
+  schemaOk : Bool
+
+/-- Exact `empty-accounts-p` guard of `embed_wasm_accounts.aln`. -/
+def w14EmptyAccountsP (s : W14AccSnap) : Bool :=
+  s.rows.isEmpty && s.schemaOk
+
+/-- General `db-snap-put` fold for accounts rows. -/
+def w14GeneralPutAll (s : W14AccSnap) : List W14LaneRow → W14AccSnap
+  | [] => s
+  | r :: rest =>
+    w14GeneralPutAll
+      { s with
+        rows := (r.pk, r) :: s.rows.filter (fun kv => kv.1 != r.pk),
+        secIdx := (r.code, r.pk) :: s.secIdx.filter (fun cp => cp.2 != r.pk) }
+      rest
+
+/-- Exact model of `load-ordered-lanes`: requires `empty-accounts-p`, non-empty lanes, and
+    strictly ascending PKs with `0 ≤ code < 8192`; builds the exact PK map and secondary index. -/
+def w14LoadOrderedLanes (s : W14AccSnap) (lanes : List W14LaneRow) : Option W14AccSnap :=
+  if !w14EmptyAccountsP s || lanes.isEmpty || !w14LanesOrderedOk none lanes then none
+  else some { s with
+    rows := (lanes.map (fun r => (r.pk, r))).reverse,
+    secIdx := (lanes.map (fun r => (r.code, r.pk))).reverse }
+
+/-- 40.6 `load-ordered-lanes` fails closed whenever the snapshot is non-empty or schema-mismatched. -/
+theorem w14_load_ordered_lanes_requires_empty_snap (s : W14AccSnap) (lanes : List W14LaneRow)
+    (hne : w14EmptyAccountsP s = false) :
+    w14LoadOrderedLanes s lanes = none := by
+  simp [w14LoadOrderedLanes, hne]
+
+/-- 40.7 `load-ordered-lanes` rejects non-strictly-ascending PKs (`r2.pk ≤ r1.pk`). -/
+theorem w14_load_ordered_lanes_requires_strictly_ascending_pks (s : W14AccSnap)
+    (r1 r2 : W14LaneRow) (rest : List W14LaneRow) (hle : r2.pk ≤ r1.pk) :
+    w14LoadOrderedLanes s (r1 :: r2 :: rest) = none := by
+  have hnotlt : decide (r1.pk < r2.pk) = false := by
+    simp only [decide_eq_false_iff_not]; omega
+  simp [w14LoadOrderedLanes, w14LanesOrderedOk, hnotlt]
+
+private theorem w14_lanes_ordered_gt_all (prev : Int) (lanes : List W14LaneRow)
+    (hok : w14LanesOrderedOk (some prev) lanes = true) :
+    ∀ r ∈ lanes, prev < r.pk := by
+  induction lanes generalizing prev with
+  | nil => intro r hr; cases hr
+  | cons x rest ih =>
+    simp only [w14LanesOrderedOk, Bool.and_eq_true, decide_eq_true_eq] at hok
+    intro r hr
+    rcases List.mem_cons.mp hr with rfl | hmem
+    · exact hok.1.1
+    · have hlt := ih x.pk hok.2 r hmem
+      omega
+
+private theorem w14_general_put_disjoint_acc (rowsAcc : List (Int × W14LaneRow))
+    (secAcc : List (Int × Int)) (sc : Bool) (lanes : List W14LaneRow)
+    (hdisjR : ∀ r ∈ lanes, ∀ kv ∈ rowsAcc, kv.1 ≠ r.pk)
+    (hdisjS : ∀ r ∈ lanes, ∀ cp ∈ secAcc, cp.2 ≠ r.pk)
+    (hnd : (lanes.map (·.pk)).Nodup) :
+    w14GeneralPutAll { rows := rowsAcc, secIdx := secAcc, schemaOk := sc } lanes =
+      { rows := (lanes.map (fun r => (r.pk, r))).reverse ++ rowsAcc,
+        secIdx := (lanes.map (fun r => (r.code, r.pk))).reverse ++ secAcc,
+        schemaOk := sc } := by
+  induction lanes generalizing rowsAcc secAcc with
+  | nil => simp [w14GeneralPutAll]
+  | cons r rest ih =>
+    simp only [List.map_cons, List.nodup_cons] at hnd
+    have hfR : rowsAcc.filter (fun kv => kv.1 != r.pk) = rowsAcc :=
+      List.filter_eq_self.mpr fun kv hkv => bne_iff_ne.mpr (hdisjR r (List.mem_cons_self ..) kv hkv)
+    have hfS : secAcc.filter (fun cp => cp.2 != r.pk) = secAcc :=
+      List.filter_eq_self.mpr fun cp hcp => bne_iff_ne.mpr (hdisjS r (List.mem_cons_self ..) cp hcp)
+    simp only [w14GeneralPutAll, hfR, hfS]
+    rw [ih ((r.pk, r) :: rowsAcc) ((r.code, r.pk) :: secAcc)]
+    · simp [List.reverse_cons, List.append_assoc]
+    · intro x hx kv hkv
+      rcases List.mem_cons.mp hkv with rfl | hkv'
+      · intro heq
+        apply hnd.1
+        rw [List.mem_map]
+        exact ⟨x, hx, heq.symm⟩
+      · exact hdisjR x (List.mem_cons_of_mem _ hx) kv hkv'
+    · intro x hx cp hcp
+      rcases List.mem_cons.mp hcp with rfl | hcp'
+      · intro heq
+        apply hnd.1
+        rw [List.mem_map]
+        exact ⟨x, hx, heq.symm⟩
+      · exact hdisjS x (List.mem_cons_of_mem _ hx) cp hcp'
+    · exact hnd.2
+
+private theorem w14_lanes_ordered_nodup (lanes : List W14LaneRow)
+    (hok : w14LanesOrderedOk none lanes = true) :
+    (lanes.map (·.pk)).Nodup := by
+  cases lanes with
+  | nil => simp
+  | cons r rest =>
+    simp only [w14LanesOrderedOk, Bool.and_eq_true] at hok
+    have aux : ∀ (p : Int) (xs : List W14LaneRow),
+        w14LanesOrderedOk (some p) xs = true → (xs.map (·.pk)).Nodup := by
+      intro p xs hxs
+      induction xs generalizing p with
+      | nil => simp
+      | cons y ys ih =>
+        simp only [w14LanesOrderedOk, Bool.and_eq_true, decide_eq_true_eq] at hxs
+        rw [List.map_cons, List.nodup_cons]
+        refine ⟨?_, ih y.pk hxs.2⟩
+        intro hmem
+        rw [List.mem_map] at hmem
+        rcases hmem with ⟨z, hz, hpk⟩
+        have hgt := w14_lanes_ordered_gt_all y.pk ys hxs.2 z hz
+        omega
+    rw [List.map_cons, List.nodup_cons]
+    refine ⟨?_, aux r.pk rest hok.2⟩
+    intro hmem
+    rw [List.mem_map] at hmem
+    rcases hmem with ⟨z, hz, hpk⟩
+    have hgt := w14_lanes_ordered_gt_all r.pk rest hok.2 z hz
+    omega
+
+/-- 40.8 `load-ordered-lanes` equivalence: on an empty accounts snapshot with valid strictly
+    ascending lanes, `load-ordered-lanes` produces the exact same primary PK map and secondary
+    index entries as folding general `db-snap-put`. -/
+theorem w14_load_ordered_lanes_matches_general_put (s s' : W14AccSnap)
+    (lanes : List W14LaneRow) (hsecEmpty : s.secIdx = [])
+    (h : w14LoadOrderedLanes s lanes = some s') :
+    s' = w14GeneralPutAll s lanes := by
+  unfold w14LoadOrderedLanes at h
+  split at h
+  · contradiction
+  · rename_i hcond
+    injection h with heq
+    subst heq
+    simp only [Bool.or_eq_true, Bool.not_eq_true', not_or] at hcond
+    have hemp : s.rows = [] := by
+      have he : w14EmptyAccountsP s = true := by
+        cases h0 : w14EmptyAccountsP s
+        · exact absurd h0 hcond.1.1
+        · rfl
+      simp only [w14EmptyAccountsP, Bool.and_eq_true, List.isEmpty_iff] at he
+      exact he.1
+    have hok : w14LanesOrderedOk none lanes = true := by
+      cases h0 : w14LanesOrderedOk none lanes
+      · exact absurd h0 hcond.2
+      · rfl
+    have hnd := w14_lanes_ordered_nodup lanes hok
+    cases s with
+    | mk rows secIdx sc =>
+      simp only at hemp hsecEmpty
+      subst hemp hsecEmpty
+      rw [w14_general_put_disjoint_acc [] [] sc lanes (by simp) (by simp) hnd]
+      simp
+
+/-- Ordered B-tree (`db.btree/OrdTree`) with cached subtree size. -/
+inductive W14OrdTree
+  | empty
+  | node (sz : Nat) (pk : Int) (left right : W14OrdTree)
+
+/-- Cached subtree size field `bt/ord-size`. -/
+def w14OrdSize : W14OrdTree → Nat
+  | W14OrdTree.empty => 0
+  | W14OrdTree.node sz _ _ _ => sz
+
+/-- True node count of `W14OrdTree`. -/
+def w14OrdCount : W14OrdTree → Nat
+  | W14OrdTree.empty => 0
+  | W14OrdTree.node _ _ l r => w14OrdCount l + 1 + w14OrdCount r
+
+/-- Size-field invariant of `OrdTree`. -/
+def w14OrdSizeValid : W14OrdTree → Prop
+  | W14OrdTree.empty => True
+  | W14OrdTree.node sz _ l r => sz = w14OrdCount l + 1 + w14OrdCount r ∧ w14OrdSizeValid l ∧ w14OrdSizeValid r
+
+/-- In-order PK list specification of `W14OrdTree`. -/
+def w14InOrder : W14OrdTree → List Int
+  | W14OrdTree.empty => []
+  | W14OrdTree.node _ pk l r => w14InOrder l ++ [pk] ++ w14InOrder r
+
+/-- Exact indexed scatter model of `lib/db/store.aln:fill-colseg-pks`:
+    places root `pk` at `start + ordSize l`, recurses on `l` at `start`, then `r` at `start + ordSize l + 1`. -/
+def w14FillColsegAt : W14OrdTree → Nat → (Nat → Int) → (Nat → Int)
+  | W14OrdTree.empty, _, arr => arr
+  | W14OrdTree.node _ pk l r, start, arr =>
+    let mid := start + w14OrdSize l
+    let arr1 := fun idx => if idx == mid then pk else arr idx
+    let arr2 := w14FillColsegAt l start arr1
+    w14FillColsegAt r (mid + 1) arr2
+
+/-- Strict BST ordering invariant on `W14OrdTree`. -/
+def w14OrdBst : W14OrdTree → Prop
+  | W14OrdTree.empty => True
+  | W14OrdTree.node _ pk l r =>
+    (∀ x ∈ w14InOrder l, x < pk) ∧
+    (∀ y ∈ w14InOrder r, pk < y) ∧
+    w14OrdBst l ∧ w14OrdBst r
+
+/-- Strict ascending list predicate. -/
+def w14StrictSorted : List Int → Prop
+  | [] => True
+  | [_] => True
+  | a :: b :: rest => a < b ∧ w14StrictSorted (b :: rest)
+
+private theorem w14_ord_size_eq_count (t : W14OrdTree) (hv : w14OrdSizeValid t) :
+    w14OrdSize t = w14OrdCount t := by
+  cases t with
+  | empty => rfl
+  | node sz pk l r => exact hv.1
+
+private theorem w14_in_order_len_eq_count (t : W14OrdTree) :
+    (w14InOrder t).length = w14OrdCount t := by
+  induction t with
+  | empty => rfl
+  | node _ pk l r ihl ihr =>
+    simp only [w14InOrder, w14OrdCount, List.length_append, List.length_singleton, ihl, ihr]
+
+private theorem w14_in_order_len_eq_size (t : W14OrdTree) (hv : w14OrdSizeValid t) :
+    (w14InOrder t).length = w14OrdSize t := by
+  rw [w14_in_order_len_eq_count, w14_ord_size_eq_count t hv]
+
+private theorem w14_fill_colseg_at_outside (t : W14OrdTree) (hv : w14OrdSizeValid t)
+    (start idx : Nat) (arr : Nat → Int)
+    (hout : idx < start ∨ start + w14OrdSize t ≤ idx) :
+    w14FillColsegAt t start arr idx = arr idx := by
+  induction t generalizing start arr with
+  | empty => rfl
+  | node sz pk l r ihl ihr =>
+    rcases hv with ⟨hsz, hvl, hvr⟩
+    have hsl := w14_ord_size_eq_count l hvl
+    have hsr := w14_ord_size_eq_count r hvr
+    simp only [w14OrdSize] at hout
+    simp only [w14FillColsegAt]
+    have houtr : idx < start + w14OrdSize l + 1 ∨ start + w14OrdSize l + 1 + w14OrdSize r ≤ idx := by
+      omega
+    rw [ihr hvr (start + w14OrdSize l + 1) _ houtr]
+    have houtl : idx < start ∨ start + w14OrdSize l ≤ idx := by omega
+    rw [ihl hvl start _ houtl]
+    have hnemid : (idx == start + w14OrdSize l) = false := by
+      simp only [beq_eq_false_iff_ne]; omega
+    simp [hnemid]
+
+private theorem w14_fill_colseg_at_eq_in_order (t : W14OrdTree) (hv : w14OrdSizeValid t)
+    (start i : Nat) (arr : Nat → Int) (hi : i < w14OrdSize t) :
+    w14FillColsegAt t start arr (start + i) =
+      (w14InOrder t)[i]'(by rw [w14_in_order_len_eq_size t hv]; exact hi) := by
+  induction t generalizing start i arr with
+  | empty =>
+    simp only [w14OrdSize] at hi; omega
+  | node sz pk l r ihl ihr =>
+    rcases hv with ⟨hsz, hvl, hvr⟩
+    have hsl := w14_ord_size_eq_count l hvl
+    have hsr := w14_ord_size_eq_count r hvr
+    have hlenL : (w14InOrder l).length = w14OrdSize l := w14_in_order_len_eq_size l hvl
+    have hlenR : (w14InOrder r).length = w14OrdSize r := w14_in_order_len_eq_size r hvr
+    simp only [w14OrdSize] at hi
+    simp only [w14FillColsegAt, w14InOrder]
+    by_cases hlt : i < w14OrdSize l
+    · have houtr : start + i < start + w14OrdSize l + 1 ∨
+                   start + w14OrdSize l + 1 + w14OrdSize r ≤ start + i := Or.inl (by omega)
+      rw [w14_fill_colseg_at_outside r hvr (start + w14OrdSize l + 1) (start + i) _ houtr]
+      rw [ihl hvl start i _ hlt]
+      have hiL : i < (w14InOrder l).length := by omega
+      simp [List.append_assoc, List.getElem_append_left hiL]
+    · by_cases heq : i = w14OrdSize l
+      · subst heq
+        have houtr : start + w14OrdSize l < start + w14OrdSize l + 1 ∨
+                     start + w14OrdSize l + 1 + w14OrdSize r ≤ start + w14OrdSize l := Or.inl (by omega)
+        rw [w14_fill_colseg_at_outside r hvr (start + w14OrdSize l + 1) (start + w14OrdSize l) _ houtr]
+        have houtl : start + w14OrdSize l < start ∨
+                     start + w14OrdSize l ≤ start + w14OrdSize l := Or.inr (Nat.le_refl _)
+        rw [w14_fill_colseg_at_outside l hvl start (start + w14OrdSize l) _ houtl]
+        simp only [beq_self_eq_true, ↓reduceIte]
+        have hgeL : (w14InOrder l).length ≤ w14OrdSize l := by omega
+        simp [List.append_assoc, List.getElem_append_right hgeL, hlenL]
+      · have hgt : w14OrdSize l < i := by omega
+        let k := i - w14OrdSize l - 1
+        have hk : k < w14OrdSize r := by omega
+        have hidx : start + i = (start + w14OrdSize l + 1) + k := by omega
+        rw [hidx, ihr hvr (start + w14OrdSize l + 1) k _ hk]
+        have hgeL : (w14InOrder l).length ≤ i := by omega
+        have hsub : i - (w14InOrder l).length = k + 1 := by omega
+        simp [List.append_assoc, List.getElem_append_right hgeL, hsub]
+
+private theorem w14_strict_sorted_append_mid (l r : List Int) (pk : Int)
+    (hl : w14StrictSorted l) (hr : w14StrictSorted r)
+    (hlt : ∀ x ∈ l, x < pk) (hgt : ∀ y ∈ r, pk < y) :
+    w14StrictSorted (l ++ [pk] ++ r) := by
+  induction l with
+  | nil =>
+    simp only [List.nil_append, List.cons_append]
+    cases r with
+    | nil => trivial
+    | cons y ys =>
+      exact ⟨hgt y (List.mem_cons_self ..), hr⟩
+  | cons a as ih =>
+    cases as with
+    | nil =>
+      simp only [List.cons_append, List.nil_append]
+      refine ⟨hlt a (List.mem_cons_self ..), ?_⟩
+      cases r with
+      | nil => trivial
+      | cons y ys => exact ⟨hgt y (List.mem_cons_self ..), hr⟩
+    | cons b bs =>
+      simp only [List.cons_append] at *
+      exact ⟨hl.1, ih hl.2 (fun x hx => hlt x (List.mem_cons_of_mem _ hx))⟩
+
+private theorem w14_in_order_strict_sorted (t : W14OrdTree) (hbst : w14OrdBst t) :
+    w14StrictSorted (w14InOrder t) := by
+  induction t with
+  | empty => trivial
+  | node _ pk l r ihl ihr =>
+    rcases hbst with ⟨hlt, hgt, hbl, hbr⟩
+    exact w14_strict_sorted_append_mid _ _ pk (ihl hbl) (ihr hbr) hlt hgt
+
+private theorem w14_strict_sorted_getElem (xs : List Int) (hs : w14StrictSorted xs)
+    (i j : Nat) (hij : i < j) (hj : j < xs.length) :
+    xs[i]'(Nat.lt_trans hij hj) < xs[j]'hj := by
+  induction xs generalizing i j with
+  | nil => simp at hj
+  | cons a rest ih =>
+    cases rest with
+    | nil => simp at hj; omega
+    | cons b bs =>
+      rcases hs with ⟨hab, hrest⟩
+      cases i with
+      | zero =>
+        cases j with
+        | zero => omega
+        | succ j' =>
+          cases j' with
+          | zero => exact hab
+          | succ j'' =>
+            have hj' : j'' + 1 < (b :: bs).length := by
+              simp only [List.length_cons] at hj ⊢; omega
+            have hbj : (b :: bs)[0]'(by simp) < (b :: bs)[j'' + 1]'hj' :=
+              ih hrest 0 (j'' + 1) (by omega) hj'
+            simp only [List.getElem_cons_zero, List.getElem_cons_succ] at hbj ⊢
+            omega
+      | succ i' =>
+        cases j with
+        | zero => omega
+        | succ j' =>
+          simp only [List.getElem_cons_succ]
+          exact ih hrest i' j' (by omega) (by simp at hj; omega)
+
+/-- 40.9 `fill-colseg-pks` indexed scatter exactness: for any size-valid `OrdTree`,
+    `w14FillColsegAt t start arr` writes `(w14InOrder t)[i]` at `start + i` for every
+    `i < w14OrdSize t`, proving `ordSize`-based index placement matches in-order traversal. -/
+theorem w14_fill_colseg_pks_length_exact (t : W14OrdTree) (hv : w14OrdSizeValid t)
+    (start : Nat) (arr : Nat → Int) :
+    (w14InOrder t).length = w14OrdSize t ∧
+    ∀ (i : Nat) (hi : i < w14OrdSize t),
+      w14FillColsegAt t start arr (start + i) =
+        (w14InOrder t)[i]'(by rw [w14_in_order_len_eq_size t hv]; exact hi) :=
+  ⟨w14_in_order_len_eq_size t hv, fun i hi => w14_fill_colseg_at_eq_in_order t hv start i arr hi⟩
+
+/-- 40.10 `fill-colseg-pks` indexed scatter on any size-valid BST produces a strictly ascending
+    output array slice `[start, start + ordSize t)`. -/
+theorem w14_fill_colseg_pks_preserves_sorted_order (t : W14OrdTree)
+    (hv : w14OrdSizeValid t) (hbst : w14OrdBst t) (start : Nat) (arr : Nat → Int)
+    (i j : Nat) (hij : i < j) (hj : j < w14OrdSize t) :
+    w14FillColsegAt t start arr (start + i) < w14FillColsegAt t start arr (start + j) := by
+  rw [w14_fill_colseg_at_eq_in_order t hv start i arr (Nat.lt_trans hij hj),
+      w14_fill_colseg_at_eq_in_order t hv start j arr hj]
+  exact w14_strict_sorted_getElem (w14InOrder t) (w14_in_order_strict_sorted t hbst) i j hij
+    (by rw [w14_in_order_len_eq_size t hv]; exact hj)
+
+/-!
+================================================================================
+Section 41: Distributed AQL Joins (`lib/db/acr_dist_aql_join.aln`,
+`acr_dist_aql_push.aln`), Secondary Index `SIDX` & 2PC Coalescing
+(`lib/db/acr_dist_alnr_node.aln`)
+================================================================================
+-/
+
+/-- Probe row `(pk, joinKey, val)` where `joinKey = none` models SQL NULL. -/
+structure W14ProbeRow where
+  pk   : Int
+  jkey : Option Int
+  val  : Int
+  deriving DecidableEq
+
+/-- Build row `(joinKey, payload)`. -/
+structure W14BuildRow where
+  jkey    : Option Int
+  payload : Int
+  deriving DecidableEq
+
+/-- Exact NULL-safe join key equality: `none` never matches `none` (matches `db.aql/aql-hash-join`). -/
+def w14KeyMatch (a b : Option Int) : Bool :=
+  match a, b with
+  | some x, some y => x == y
+  | _, _ => false
+
+/-- Per-probe-row INNER join matches against `build` in build order. -/
+def w14ProbeInner (p : W14ProbeRow) (build : List W14BuildRow) : List (W14ProbeRow × Option W14BuildRow) :=
+  (build.filter (fun b => w14KeyMatch p.jkey b.jkey)).map (fun b => (p, some b))
+
+/-- Per-probe-row LEFT join matches against `build` (pads unmatched probe row with `none`). -/
+def w14ProbeLeft (p : W14ProbeRow) (build : List W14BuildRow) : List (W14ProbeRow × Option W14BuildRow) :=
+  let ms := w14ProbeInner p build
+  if ms.isEmpty then [(p, none)] else ms
+
+/-- Single-node INNER hash join oracle over ordered probe rows. -/
+def w14HashJoinInner (probe : List W14ProbeRow) (build : List W14BuildRow) :
+    List (W14ProbeRow × Option W14BuildRow) :=
+  probe.flatMap (fun p => w14ProbeInner p build)
+
+/-- Single-node LEFT hash join oracle over ordered probe rows. -/
+def w14HashJoinLeft (probe : List W14ProbeRow) (build : List W14BuildRow) :
+    List (W14ProbeRow × Option W14BuildRow) :=
+  probe.flatMap (fun p => w14ProbeLeft p build)
+
+/-- Non-decreasing PK-order predicate on a list with key extractor `pkOf`. -/
+def w14PkSorted {α : Type} (pkOf : α → Int) : List α → Prop
+  | [] => True
+  | x :: rest => (∀ y ∈ rest, pkOf x ≤ pkOf y) ∧ w14PkSorted pkOf rest
+
+/-- Real 2-way PK-ordered merge (left-biased on equal keys, matching `acr_dist_aql_join.aln`). -/
+def w14MergeByPk {α : Type} (pkOf : α → Int) : List α → List α → List α
+  | [], ys => ys
+  | xs, [] => xs
+  | x :: xs, y :: ys =>
+    if pkOf x ≤ pkOf y then
+      x :: w14MergeByPk pkOf xs (y :: ys)
+    else
+      y :: w14MergeByPk pkOf (x :: xs) ys
+
+/-- K-way PK-ordered merge over a list of per-shard PK-sorted lists. -/
+def w14KWayMergeByPk {α : Type} (pkOf : α → Int) : List (List α) → List α
+  | [] => []
+  | sh :: rest => w14MergeByPk pkOf sh (w14KWayMergeByPk pkOf rest)
+
+private theorem w14_merge_by_pk_nil_right {α : Type} (pkOf : α → Int) (xs : List α) :
+    w14MergeByPk pkOf xs [] = xs := by
+  cases xs <;> simp [w14MergeByPk]
+
+private theorem w14_merge_by_pk_mem {α : Type} (pkOf : α → Int) (xs ys : List α) (z : α) :
+    z ∈ w14MergeByPk pkOf xs ys → z ∈ xs ∨ z ∈ ys := by
+  induction xs generalizing ys with
+  | nil => intro hz; simp only [w14MergeByPk] at hz; exact Or.inr hz
+  | cons x xs ihx =>
+    induction ys with
+    | nil => intro hz; rw [w14_merge_by_pk_nil_right] at hz; exact Or.inl hz
+    | cons y ys ihy =>
+      intro hz
+      simp only [w14MergeByPk] at hz
+      split at hz
+      · rcases List.mem_cons.mp hz with rfl | hz'
+        · exact Or.inl (List.mem_cons_self ..)
+        · rcases ihx (y :: ys) hz' with h1 | h2
+          · exact Or.inl (List.mem_cons_of_mem _ h1)
+          · exact Or.inr h2
+      · rcases List.mem_cons.mp hz with rfl | hz'
+        · exact Or.inr (List.mem_cons_self ..)
+        · rcases ihy hz' with h1 | h2
+          · exact Or.inl h1
+          · exact Or.inr (List.mem_cons_of_mem _ h2)
+
+private theorem w14_merge_by_pk_sorted {α : Type} (pkOf : α → Int) (xs ys : List α)
+    (hxs : w14PkSorted pkOf xs) (hys : w14PkSorted pkOf ys) :
+    w14PkSorted pkOf (w14MergeByPk pkOf xs ys) := by
+  induction xs generalizing ys with
+  | nil => simpa [w14MergeByPk] using hys
+  | cons x xs ihx =>
+    induction ys with
+    | nil => rw [w14_merge_by_pk_nil_right]; exact hxs
+    | cons y ys ihy =>
+      rcases hxs with ⟨hxle, hxs'⟩
+      rcases hys with ⟨hyle, hys'⟩
+      simp only [w14MergeByPk]
+      split
+      · rename_i hxy
+        refine ⟨?_, ihx (y :: ys) hxs' ⟨hyle, hys'⟩⟩
+        intro z hz
+        rcases w14_merge_by_pk_mem pkOf xs (y :: ys) z hz with h1 | h2
+        · exact hxle z h1
+        · rcases List.mem_cons.mp h2 with rfl | h2'
+          · exact hxy
+          · have hyz := hyle z h2'; omega
+      · rename_i hxy
+        refine ⟨?_, ihy hys'⟩
+        intro z hz
+        rcases w14_merge_by_pk_mem pkOf (x :: xs) ys z hz with h1 | h2
+        · rcases List.mem_cons.mp h1 with rfl | h1'
+          · omega
+          · have hxz := hxle z h1'; omega
+        · exact hyle z h2
+
+private theorem w14_kway_merge_sorted {α : Type} (pkOf : α → Int) (shards : List (List α))
+    (hs : ∀ sh ∈ shards, w14PkSorted pkOf sh) :
+    w14PkSorted pkOf (w14KWayMergeByPk pkOf shards) := by
+  induction shards with
+  | nil => trivial
+  | cons sh rest ih =>
+    exact w14_merge_by_pk_sorted pkOf sh _ (hs sh (List.mem_cons_self ..))
+      (ih (fun s hs' => hs s (List.mem_cons_of_mem _ hs')))
+
+private theorem w14_merge_by_pk_append_left {β : Type} (pkB : β → Int)
+    (pre xs ys : List β) (hle : ∀ a ∈ pre, ∀ b ∈ ys, pkB a ≤ pkB b) :
+    w14MergeByPk pkB (pre ++ xs) ys = pre ++ w14MergeByPk pkB xs ys := by
+  induction pre with
+  | nil => rfl
+  | cons a rest ih =>
+    cases ys with
+    | nil => simp [w14_merge_by_pk_nil_right]
+    | cons b bs =>
+      have hab : pkB a ≤ pkB b := hle a (List.mem_cons_self ..) b (List.mem_cons_self ..)
+      simp only [List.cons_append, w14MergeByPk, hab, ↓reduceIte]
+      rw [ih (fun x hx y hy => hle x (List.mem_cons_of_mem _ hx) y hy)]
+
+private theorem w14_merge_by_pk_append_right {β : Type} (pkB : β → Int)
+    (xs pre ys : List β) (hlt : ∀ b ∈ pre, ∀ a ∈ xs, pkB b < pkB a) :
+    w14MergeByPk pkB xs (pre ++ ys) = pre ++ w14MergeByPk pkB xs ys := by
+  induction pre with
+  | nil => rfl
+  | cons b rest ih =>
+    cases xs with
+    | nil => simp [w14MergeByPk]
+    | cons a as =>
+      have hba : ¬(pkB a ≤ pkB b) := by
+        have h := hlt b (List.mem_cons_self ..) a (List.mem_cons_self ..); omega
+      simp only [List.cons_append, w14MergeByPk, hba, ↓reduceIte]
+      rw [ih (fun y hy x hx => hlt y (List.mem_cons_of_mem _ hy) x hx)]
+
+private theorem w14_merge_by_pk_flatMap_comm {α β : Type} (pkA : α → Int) (pkB : β → Int)
+    (f : α → List β) (hpk : ∀ a, ∀ b ∈ f a, pkB b = pkA a)
+    (xs ys : List α) (hxs : w14PkSorted pkA xs) (hys : w14PkSorted pkA ys) :
+    w14MergeByPk pkB (xs.flatMap f) (ys.flatMap f) = (w14MergeByPk pkA xs ys).flatMap f := by
+  induction xs generalizing ys with
+  | nil => simp [w14MergeByPk]
+  | cons x xs ihx =>
+    induction ys with
+    | nil => simp [w14_merge_by_pk_nil_right]
+    | cons y ys ihy =>
+      rcases hxs with ⟨hxle, hxs'⟩
+      rcases hys with ⟨hyle, hys'⟩
+      simp only [w14MergeByPk]
+      split
+      · rename_i hxy
+        have hstep : (x :: xs).flatMap f = f x ++ xs.flatMap f := List.flatMap_cons
+        rw [hstep, List.flatMap_cons (x := x) (xs := w14MergeByPk pkA xs (y :: ys))]
+        rw [w14_merge_by_pk_append_left pkB (f x) (xs.flatMap f) ((y :: ys).flatMap f)]
+        · rw [ihx (y :: ys) hxs' ⟨hyle, hys'⟩]
+        · intro a ha b hb
+          rw [hpk x a ha]
+          rw [List.mem_flatMap] at hb
+          rcases hb with ⟨y', hy', hbf⟩
+          rw [hpk y' b hbf]
+          rcases List.mem_cons.mp hy' with rfl | hy''
+          · exact hxy
+          · have := hyle y' hy''; omega
+      · rename_i hxy
+        have hstep : (y :: ys).flatMap f = f y ++ ys.flatMap f := List.flatMap_cons
+        rw [hstep, List.flatMap_cons (x := y) (xs := w14MergeByPk pkA (x :: xs) ys)]
+        rw [w14_merge_by_pk_append_right pkB ((x :: xs).flatMap f) (f y) (ys.flatMap f)]
+        · rw [ihy hys']
+        · intro b hb a ha
+          rw [hpk y b hb]
+          rw [List.mem_flatMap] at ha
+          rcases ha with ⟨x', hx', haf⟩
+          rw [hpk x' a haf]
+          rcases List.mem_cons.mp hx' with rfl | hx''
+          · omega
+          · have := hxle x' hx''; omega
+
+private theorem w14_kway_merge_flatMap_comm {α β : Type} (pkA : α → Int) (pkB : β → Int)
+    (f : α → List β) (hpk : ∀ a, ∀ b ∈ f a, pkB b = pkA a)
+    (shards : List (List α)) (hs : ∀ sh ∈ shards, w14PkSorted pkA sh) :
+    w14KWayMergeByPk pkB (shards.map (·.flatMap f)) =
+    (w14KWayMergeByPk pkA shards).flatMap f := by
+  induction shards with
+  | nil => simp [w14KWayMergeByPk]
+  | cons sh rest ih =>
+    simp only [List.map_cons, w14KWayMergeByPk]
+    have hrest : ∀ s ∈ rest, w14PkSorted pkA s := fun s hs' => hs s (List.mem_cons_of_mem _ hs')
+    rw [ih hrest]
+    exact w14_merge_by_pk_flatMap_comm pkA pkB f hpk sh (w14KWayMergeByPk pkA rest)
+      (hs sh (List.mem_cons_self ..)) (w14_kway_merge_sorted pkA rest hrest)
+
+/-- 41.1 Broadcast INNER hash-join distributed pushdown + real K-way PK-order merge equals
+    single-node INNER join oracle on the K-way PK-merged relation (preserving 1:N build-order duplicates). -/
+theorem w14_bjoin_inner_distributed_eq_oracle (shards : List (List W14ProbeRow))
+    (build : List W14BuildRow) (hsorted : ∀ sh ∈ shards, w14PkSorted (·.pk) sh) :
+    w14KWayMergeByPk (·.1.pk) (shards.map (fun sh => w14HashJoinInner sh build)) =
+    w14HashJoinInner (w14KWayMergeByPk (·.pk) shards) build := by
+  apply w14_kway_merge_flatMap_comm (·.pk) (·.1.pk) (fun p => w14ProbeInner p build)
+  · intro p b hb
+    simp only [w14ProbeInner, List.mem_map] at hb
+    rcases hb with ⟨_, _, rfl⟩
+    rfl
+  · exact hsorted
+
+/-- 41.2 Broadcast LEFT hash-join distributed pushdown + real K-way PK-order merge equals
+    single-node LEFT join oracle on the K-way PK-merged relation (preserving NULL-padded unmatched rows). -/
+theorem w14_bjoin_left_distributed_eq_oracle (shards : List (List W14ProbeRow))
+    (build : List W14BuildRow) (hsorted : ∀ sh ∈ shards, w14PkSorted (·.pk) sh) :
+    w14KWayMergeByPk (·.1.pk) (shards.map (fun sh => w14HashJoinLeft sh build)) =
+    w14HashJoinLeft (w14KWayMergeByPk (·.pk) shards) build := by
+  apply w14_kway_merge_flatMap_comm (·.pk) (·.1.pk) (fun p => w14ProbeLeft p build)
+  · intro p b hb
+    dsimp only [w14ProbeLeft] at hb
+    split at hb
+    · simp only [List.mem_singleton] at hb; subst hb; rfl
+    · simp only [w14ProbeInner, List.mem_map] at hb
+      rcases hb with ⟨_, _, rfl⟩
+      rfl
+  · exact hsorted
+
+/-- 41.3 NULL join keys never match any build row in INNER or LEFT join; in LEFT join
+    they emit exactly one NULL-padded row. -/
+theorem w14_bjoin_null_key_never_matches (p : W14ProbeRow) (build : List W14BuildRow)
+    (hnull : p.jkey = none) :
+    w14ProbeInner p build = [] ∧ w14ProbeLeft p build = [(p, none)] := by
+  have hf : build.filter (fun b => w14KeyMatch p.jkey b.jkey) = [] := by
+    induction build with
+    | nil => rfl
+    | cons b rest ih => simp [hnull, w14KeyMatch]
+  simp [w14ProbeInner, w14ProbeLeft, hf]
+
+private theorem w14_flatMap_congr {α β : Type} (xs : List α) (f g : α → List β)
+    (h : ∀ x ∈ xs, f x = g x) : xs.flatMap f = xs.flatMap g := by
+  induction xs with
+  | nil => rfl
+  | cons x rest ih =>
+    simp only [List.flatMap_cons]
+    rw [h x (List.mem_cons_self ..), ih (fun y hy => h y (List.mem_cons_of_mem _ hy))]
+
+/-- Co-partitioned KV×Doc join on `id`: returns `(id, val, bodyLen)` pairs. -/
+def w14CopartJoin (kvs : List (Int × Int)) (docs : List (Int × Nat)) : List (Int × Int × Nat) :=
+  kvs.flatMap fun kv =>
+    (docs.filter (fun d => d.1 == kv.1)).map (fun d => (kv.1, kv.2, d.2))
+
+/-- 41.4 Co-partitioned KV×Doc shard-local join exactness: when KV and Doc rows are
+    partitioned by the same route key (zero cross-shard key overlap), shard-local joins
+    equal the global single-node join. -/
+theorem w14_cjoin_copart_rows_eq_oracle
+    (kv1 kv2 : List (Int × Int)) (doc1 doc2 : List (Int × Nat))
+    (h12 : ∀ kv ∈ kv1, ∀ d ∈ doc2, d.1 ≠ kv.1)
+    (h21 : ∀ kv ∈ kv2, ∀ d ∈ doc1, d.1 ≠ kv.1) :
+    w14CopartJoin kv1 doc1 ++ w14CopartJoin kv2 doc2 =
+    w14CopartJoin (kv1 ++ kv2) (doc1 ++ doc2) := by
+  unfold w14CopartJoin
+  rw [List.flatMap_append]
+  congr 1
+  · apply w14_flatMap_congr
+    intro kv hkv
+    have hempty : doc2.filter (fun d => d.1 == kv.1) = [] := by
+      induction doc2 with
+      | nil => rfl
+      | cons d ds ih =>
+        have hne : d.1 ≠ kv.1 := h12 kv hkv d (List.mem_cons_self ..)
+        have hbeq : (d.1 == kv.1) = false := by simp only [beq_eq_false_iff_ne]; exact hne
+        simp only [List.filter_cons, hbeq, Bool.false_eq_true, ↓reduceIte]
+        exact ih (fun k hk d' hd' => h12 k hk d' (List.mem_cons_of_mem _ hd'))
+    simp [List.filter_append, hempty]
+  · apply w14_flatMap_congr
+    intro kv hkv
+    have hempty : doc1.filter (fun d => d.1 == kv.1) = [] := by
+      induction doc1 with
+      | nil => rfl
+      | cons d ds ih =>
+        have hne : d.1 ≠ kv.1 := h21 kv hkv d (List.mem_cons_self ..)
+        have hbeq : (d.1 == kv.1) = false := by simp only [beq_eq_false_iff_ne]; exact hne
+        simp only [List.filter_cons, hbeq, Bool.false_eq_true, ↓reduceIte]
+        exact ih (fun k hk d' hd' => h21 k hk d' (List.mem_cons_of_mem _ hd'))
+    simp [List.filter_append, hempty]
+
+/-- Partial aggregate `(count, sumVal, sumBodyBytes)` for `dist-aql-copart-agg`. -/
+structure W14CopartAgg where
+  cnt   : Nat
+  sumV  : Int
+  bytes : Nat
+  deriving DecidableEq
+
+/-- Combine two shard-local `CJOIN` partial aggregates. -/
+def w14MergeAgg (a b : W14CopartAgg) : W14CopartAgg :=
+  { cnt := a.cnt + b.cnt, sumV := a.sumV + b.sumV, bytes := a.bytes + b.bytes }
+
+/-- Compute `(COUNT, SUM(val), SUM(body_bytes))` over joined rows. -/
+def w14EvalCopartAgg : List (Int × Int × Nat) → W14CopartAgg
+  | [] => { cnt := 0, sumV := 0, bytes := 0 }
+  | (_, v, b) :: rest =>
+    let r := w14EvalCopartAgg rest
+    { cnt := 1 + r.cnt, sumV := v + r.sumV, bytes := b + r.bytes }
+
+/-- 41.5 Co-partitioned KV×Doc aggregate homomorphism: `w14EvalCopartAgg` distributes across
+    shard concatenation via `w14MergeAgg`. -/
+theorem w14_cjoin_copart_agg_homomorphism (a b : List (Int × Int × Nat)) :
+    w14EvalCopartAgg (a ++ b) = w14MergeAgg (w14EvalCopartAgg a) (w14EvalCopartAgg b) := by
+  induction a with
+  | nil => simp [w14EvalCopartAgg, w14MergeAgg]
+  | cons row rest ih =>
+    rcases row with ⟨_, v, nb⟩
+    simp only [List.cons_append, w14EvalCopartAgg, ih, w14MergeAgg]
+    congr 1 <;> omega
+
+/-- Secondary index predicate `SIDX`: `vlo ≤ val ≤ vhi ∧ lo ≤ pk ≤ hi`. -/
+def w14SidxFilter (rows : List (Int × Int)) (vlo vhi lo hi : Int) : List (Int × Int) :=
+  rows.filter fun kv => decide (lo ≤ kv.1 ∧ kv.1 ≤ hi ∧ vlo ≤ kv.2 ∧ kv.2 ≤ vhi)
+
+private theorem w14_sidx_filter_eq_flatMap (rows : List (Int × Int)) (vlo vhi lo hi : Int) :
+    w14SidxFilter rows vlo vhi lo hi =
+    rows.flatMap (fun kv => if decide (lo ≤ kv.1 ∧ kv.1 ≤ hi ∧ vlo ≤ kv.2 ∧ kv.2 ≤ vhi) then [kv] else []) := by
+  induction rows with
+  | nil => rfl
+  | cons kv rest ih =>
+    unfold w14SidxFilter
+    rw [List.filter_cons, List.flatMap_cons]
+    cases h : decide (lo ≤ kv.1 ∧ kv.1 ≤ hi ∧ vlo ≤ kv.2 ∧ kv.2 ≤ vhi)
+    · simp only [Bool.false_eq_true, ↓reduceIte, List.nil_append]
+      exact ih
+    · simp only [↓reduceIte, List.cons_append, List.nil_append]
+      exact congrArg (kv :: ·) ih
+
+/-- 41.6 Lazy per-shard secondary index `SIDX` scatter-gather + real K-way PK-order merge
+    equals single-node `SIDX` over the K-way PK-merged relation. -/
+theorem w14_sidx_scatter_gather_eq_exact (shards : List (List (Int × Int)))
+    (vlo vhi lo hi : Int) (hsorted : ∀ sh ∈ shards, w14PkSorted Prod.fst sh) :
+    w14KWayMergeByPk Prod.fst (shards.map (fun sh => w14SidxFilter sh vlo vhi lo hi)) =
+    w14SidxFilter (w14KWayMergeByPk Prod.fst shards) vlo vhi lo hi := by
+  have hmap : shards.map (fun sh => w14SidxFilter sh vlo vhi lo hi) =
+      shards.map (·.flatMap (fun kv => if decide (lo ≤ kv.1 ∧ kv.1 ≤ hi ∧ vlo ≤ kv.2 ∧ kv.2 ≤ vhi) then [kv] else [])) := by
+    apply List.map_congr_left
+    intro sh _
+    exact w14_sidx_filter_eq_flatMap sh vlo vhi lo hi
+  rw [hmap, w14_sidx_filter_eq_flatMap]
+  apply w14_kway_merge_flatMap_comm Prod.fst Prod.fst _ _ shards hsorted
+  intro kv b hb
+  split at hb
+  · simp only [List.mem_singleton] at hb; subst hb; rfl
+  · cases hb
+
+/-- 41.7 `dist-aql-sec-idx-eq` (`vlo = vhi = v`) selects exactly rows with `val = v` and `lo ≤ pk ≤ hi`. -/
+theorem w14_sidx_eq_is_singleton_range (rows : List (Int × Int)) (v lo hi : Int) (kv : Int × Int) :
+    kv ∈ w14SidxFilter rows v v lo hi ↔ kv ∈ rows ∧ lo ≤ kv.1 ∧ kv.1 ≤ hi ∧ kv.2 = v := by
+  simp only [w14SidxFilter, List.mem_filter, decide_eq_true_eq]
+  constructor
+  · intro ⟨hmem, h1, h2, h3, h4⟩
+    exact ⟨hmem, h1, h2, by omega⟩
+  · intro ⟨hmem, h1, h2, h3⟩
+    exact ⟨hmem, h1, h2, by omega, by omega⟩
+
+/-- Exact model of `acr_dist_alnr_node.aln:commits-only-p` (every op is 33 = 2PC COMMIT). -/
+def w14CommitsOnlyP (ops : List Nat) : Bool :=
+  ops.all (· == 33)
+
+/-- Exact model of `acr_dist_alnr_node.aln:next-due` for 1 ms 2PC COMMIT coalescing:
+    `inflight : Int` uses `-1` for "no sync in flight" and `≥ 0` for the in-flight sequence
+    (matching `(fx>= (pipe-inflight p) 0)` 1:1 with zero mismatch at `inflight = 0`). -/
+def w14NextDue (curDue : Nat) (before inflight synced : Int) (nowNs : Nat) (ops : List Nat) : Nat :=
+  if !w14CommitsOnlyP ops then 0
+  else if curDue > 0 then curDue
+  else if before > (if inflight ≥ 0 then inflight else synced) then 0
+  else nowNs + 1000000
+
+/-- 41.8 2PC COMMIT coalescing deadline: non-commit batches always demand immediate fdatasync (`0`),
+    while a commits-only batch with no prior unsynced writes (`before ≤ effectiveSynced`, where
+    `inflight ≥ 0` takes precedence over `synced`, including `inflight = 0`) sets a positive
+    coalescing deadline. -/
+theorem w14_2pc_coalesce_commits_only_sets_deadline (curDue : Nat) (before inflight synced : Int)
+    (nowNs : Nat) (ops : List Nat) :
+    (w14CommitsOnlyP ops = false → w14NextDue curDue before inflight synced nowNs ops = 0) ∧
+    (w14CommitsOnlyP ops = true → before ≤ (if inflight ≥ 0 then inflight else synced) →
+      w14NextDue curDue before inflight synced nowNs ops > 0) := by
+  constructor
+  · intro hnc; simp [w14NextDue, hnc]
+  · intro hc hle
+    unfold w14NextDue
+    simp only [hc, Bool.not_true, Bool.false_eq_true, ↓reduceIte]
+    split
+    · assumption
+    · have hng : ¬(before > if inflight ≥ 0 then inflight else synced) := by omega
+      simp [hng]
+
+/-- Held reply entry `(reqId, commitSeq)` in `pipe-held`. -/
+structure W14HeldReply where
+  reqId : Nat
+  seq   : Nat
+  deriving DecidableEq
+
+/-- Exact model of `acr_dist_alnr_node.aln:release`: partitions held replies into `(released, kept)`. -/
+def w14PipeRelease (held : List W14HeldReply) (syncedSeq : Nat) :
+    List W14HeldReply × List W14HeldReply :=
+  (held.filter (fun h => h.seq ≤ syncedSeq), held.filter (fun h => !(h.seq ≤ syncedSeq)))
+
+/-- 41.9 Fdatasync-before-ack invariant under 1 ms 2PC coalescing: every released reply has
+    `seq ≤ syncedSeq`, and every reply with `seq > syncedSeq` remains strictly held. -/
+theorem w14_2pc_coalesce_holds_replies_until_nsynced (held : List W14HeldReply)
+    (syncedSeq : Nat) (h : W14HeldReply) (hmem : h ∈ held) :
+    (h ∈ (w14PipeRelease held syncedSeq).1 → h.seq ≤ syncedSeq) ∧
+    (h.seq > syncedSeq → h ∈ (w14PipeRelease held syncedSeq).2) := by
+  constructor
+  · intro hr
+    simp only [w14PipeRelease, List.mem_filter, decide_eq_true_eq] at hr
+    exact hr.2
+  · intro hgt
+    simp only [w14PipeRelease, List.mem_filter, Bool.not_eq_true', decide_eq_false_iff_not]
+    exact ⟨hmem, by omega⟩
+
+/-- Pipeline state for `on-synced`. -/
+structure W14PipeSt where
+  synced : Nat
+  held   : List W14HeldReply
+  dead   : Bool
+
+/-- Exact model of `acr_dist_alnr_node.aln:on-synced`: `rc < 0` fails all held replies with
+    status 4 and marks the pipe dead; `rc ≥ 0` advances `synced` and releases `seq ≤ synced`. -/
+def w14OnSynced (p : W14PipeSt) (seq : Nat) (rc : Int) : W14PipeSt × List W14HeldReply × List W14HeldReply :=
+  if rc < 0 then
+    ({ p with held := [], dead := true }, [], p.held)
+  else
+    let res := w14PipeRelease p.held seq
+    ({ p with synced := seq, held := res.2 }, res.1, [])
+
+/-- 41.10 Failed `fdatasync` (`rc < 0`) marks the pipe dead, releases zero replies as OK,
+    and fails every held 2PC COMMIT reply with status 4. -/
+theorem w14_2pc_coalesce_sync_err_fails_all_held (p : W14PipeSt) (seq : Nat) (rc : Int)
+    (hrc : rc < 0) :
+    let out := w14OnSynced p seq rc
+    out.1.dead = true ∧ out.1.held = [] ∧ out.2.1 = [] ∧ out.2.2 = p.held := by
+  simp [w14OnSynced, hrc]
+
+/-!
+================================================================================
+Section 42: Live Multi-Shard Reactive Change Streams & Leaderless-Window
+Rediscovery (`lib/db/acr_dist_stream.aln`, `lib/db/acr_dist_alnr_node.aln`)
+================================================================================
+-/
+
+/-- A committed change event `(gid, seq, op, key, val)`. -/
+structure W14StreamEv where
+  gid : Nat
+  seq : Nat
+  op  : Nat
+  key : Int
+  val : Int
+  deriving DecidableEq
+
+/-- Exact `acr_dist_stream.aln:fresh` deduplication filter. -/
+def w14Fresh (evs : List W14StreamEv) (w : Nat) : List W14StreamEv :=
+  evs.filter (fun e => e.seq > w)
+
+/-- Shard reply outcome `Got` of `acr_dist_stream.aln`. -/
+inductive W14StreamGot
+  | events (evs : List W14StreamEv) (upto hw : Nat)
+  | gap    (why : String)
+  | retry
+
+/-- Per-shard watermark update of `acr_dist_stream.aln:apply-got`. -/
+def w14StreamStepWm (w : Nat) : W14StreamGot → Nat
+  | W14StreamGot.events _ upto _ => if upto > w then upto else w
+  | W14StreamGot.gap _           => w
+  | W14StreamGot.retry           => w
+
+/-- 42.1 Per-shard watermark monotonicity: `wm'[g] ≥ wm[g]` on every poll outcome. -/
+theorem w14_stream_wm_monotone (w : Nat) (got : W14StreamGot) :
+    w ≤ w14StreamStepWm w got := by
+  cases got with
+  | events evs upto hw =>
+    by_cases h : upto > w
+    · simp only [w14StreamStepWm, h, ↓reduceIte]; omega
+    · simp only [w14StreamStepWm, h, ↓reduceIte]; exact Nat.le_refl w
+  | gap _ => exact Nat.le_refl w
+  | retry => exact Nat.le_refl w
+
+/-- 42.2 Strict watermark advancement whenever `GEvents` covers `upto > w`. -/
+theorem w14_stream_wm_strict_advance_on_fresh (w upto hw : Nat) (evs : List W14StreamEv)
+    (hgt : upto > w) :
+    w14StreamStepWm w (W14StreamGot.events evs upto hw) = upto ∧
+    w < w14StreamStepWm w (W14StreamGot.events evs upto hw) := by
+  simp [w14StreamStepWm, hgt]
+
+/-- 42.3 Exactly-once deduplication per `(gid, seq)`: every delivered event has `seq > w`,
+    duplicates are `evs.length - fresh.length`, and re-polling the same batch after advancing
+    `wm` to `upto` (where all events have `seq ≤ upto`) delivers `[]`. -/
+theorem w14_stream_fresh_dedup_exact (evs : List W14StreamEv) (w upto : Nat)
+    (hbound : ∀ e ∈ evs, e.seq ≤ upto) :
+    (∀ e ∈ w14Fresh evs w, e.seq > w) ∧
+    (w14Fresh evs w).length ≤ evs.length ∧
+    w14Fresh evs upto = [] := by
+  refine ⟨?_, ?_, ?_⟩
+  · intro e he
+    simp only [w14Fresh, List.mem_filter, decide_eq_true_eq] at he
+    exact he.2
+  · exact List.length_filter_le _ _
+  · induction evs with
+    | nil => rfl
+    | cons e rest ih =>
+      have hle : e.seq ≤ upto := hbound e (List.mem_cons_self ..)
+      have hng : decide (e.seq > upto) = false := by
+        simp only [decide_eq_false_iff_not]; omega
+      simp only [w14Fresh, List.filter_cons, hng, Bool.false_eq_true, ↓reduceIte]
+      exact ih (fun x hx => hbound x (List.mem_cons_of_mem _ hx))
+
+/-- Shard node state for `acr_dist_alnr_node.aln:cdc-read`. -/
+structure W14CdcNode where
+  isPrimary  : Bool
+  rf         : Nat
+  hasQuorum  : Bool
+  hw         : Nat
+  oldestRet  : Nat
+  log        : List W14StreamEv
+
+/-- Reply of `cdc-read`: `(status, events)` where `0 = ok`, `1 = older than window`,
+    `2 = bad req`, `3 = past hw`, `4 = no quorum`, `8 = not primary`. -/
+def w14CdcRead (nd : W14CdcNode) (fromSeq maxN : Nat) : Nat × List W14StreamEv :=
+  if maxN < 1 ∨ maxN > 4096 then (2, [])
+  else if nd.isPrimary = false then (8, [])
+  else if nd.rf > 1 ∧ nd.hasQuorum = false then (4, [])
+  else if fromSeq > nd.hw then (3, [])
+  else if fromSeq < nd.hw ∧ (fromSeq + 1) < nd.oldestRet then (1, [])
+  else
+    let hi := if fromSeq + maxN > nd.hw then nd.hw else fromSeq + maxN
+    (0, nd.log.filter (fun e => decide (fromSeq < e.seq ∧ e.seq ≤ hi)))
+
+/-- 42.4 Non-primary nodes reject `CDC_SINCE` with status `8` and emit zero events. -/
+theorem w14_stream_cdc_non_primary_rejected (nd : W14CdcNode) (fromSeq maxN : Nat)
+    (hnp : nd.isPrimary = false) (hn : 1 ≤ maxN ∧ maxN ≤ 4096) :
+    w14CdcRead nd fromSeq maxN = (8, []) := by
+  have h1 : ¬(maxN < 1 ∨ maxN > 4096) := by omega
+  simp only [w14CdcRead, h1, ↓reduceIte, hnp]
+
+/-- 42.5 Replicated primaries without an attached majority reject `CDC_SINCE` with status `4`. -/
+theorem w14_stream_cdc_quorum_required_for_replicated (nd : W14CdcNode) (fromSeq maxN : Nat)
+    (hp : nd.isPrimary = true) (hrf : nd.rf > 1) (hnq : nd.hasQuorum = false)
+    (hn : 1 ≤ maxN ∧ maxN ≤ 4096) :
+    w14CdcRead nd fromSeq maxN = (4, []) := by
+  have h1 : ¬(maxN < 1 ∨ maxN > 4096) := by omega
+  have h3 : nd.rf > 1 ∧ nd.hasQuorum = false := ⟨hrf, hnq⟩
+  simp only [w14CdcRead, h1, ↓reduceIte, hp, Bool.true_eq_false, h3, and_self]
+
+/-- 42.6 Every event served by `cdc-read` (status `0`) is committed (`fromSeq < e.seq ≤ hw`). -/
+theorem w14_stream_cdc_only_serves_committed_le_hw (nd : W14CdcNode) (fromSeq maxN : Nat)
+    (evs : List W14StreamEv) (hok : w14CdcRead nd fromSeq maxN = (0, evs)) :
+    ∀ e ∈ evs, fromSeq < e.seq ∧ e.seq ≤ nd.hw := by
+  unfold w14CdcRead at hok
+  split at hok; · simp at hok
+  split at hok; · simp at hok
+  split at hok; · simp at hok
+  split at hok; · simp at hok
+  split at hok; · simp at hok
+  simp only [Prod.mk.injEq] at hok
+  rcases hok with ⟨_, rfl⟩
+  intro e he
+  simp only [List.mem_filter, decide_eq_true_eq] at he
+  have hhi : (if fromSeq + maxN > nd.hw then nd.hw else fromSeq + maxN) ≤ nd.hw := by
+    split <;> omega
+  exact ⟨he.2.1, Nat.le_trans he.2.2 hhi⟩
+
+/-- 42.7 Out-of-window gap detection (cursor older than retained log): fails closed with status `1`. -/
+theorem w14_stream_cdc_gap_older_than_retained_fails_closed (nd : W14CdcNode)
+    (fromSeq maxN : Nat) (hp : nd.isPrimary = true) (hq : nd.rf ≤ 1 ∨ nd.hasQuorum = true)
+    (hn : 1 ≤ maxN ∧ maxN ≤ 4096) (hlt : fromSeq < nd.hw) (hold : fromSeq + 1 < nd.oldestRet) :
+    w14CdcRead nd fromSeq maxN = (1, []) := by
+  have h1 : ¬(maxN < 1 ∨ maxN > 4096) := by omega
+  have h3 : ¬(nd.rf > 1 ∧ nd.hasQuorum = false) := by
+    rcases hq with hle | ht
+    · omega
+    · simp [ht]
+  have h4 : ¬(fromSeq > nd.hw) := by omega
+  have h5 : fromSeq < nd.hw ∧ fromSeq + 1 < nd.oldestRet := ⟨hlt, hold⟩
+  simp only [w14CdcRead, h1, ↓reduceIte, hp, Bool.true_eq_false, h3, h4, h5, and_self]
+
+/-- 42.8 Out-of-window gap detection (cursor ahead of high water): fails closed with status `3`. -/
+theorem w14_stream_cdc_gap_ahead_of_hw_fails_closed (nd : W14CdcNode)
+    (fromSeq maxN : Nat) (hp : nd.isPrimary = true) (hq : nd.rf ≤ 1 ∨ nd.hasQuorum = true)
+    (hn : 1 ≤ maxN ∧ maxN ≤ 4096) (hgt : fromSeq > nd.hw) :
+    w14CdcRead nd fromSeq maxN = (3, []) := by
+  have h1 : ¬(maxN < 1 ∨ maxN > 4096) := by omega
+  have h3 : ¬(nd.rf > 1 ∧ nd.hasQuorum = false) := by
+    rcases hq with hle | ht
+    · omega
+    · simp [ht]
+  simp only [w14CdcRead, h1, ↓reduceIte, hp, Bool.true_eq_false, h3, hgt]
+
+/-- Exact model of `acr_dist_stream.aln:missing-group-p`: true when some watermarked shard
+    group `g ∈ wmGroups` is absent from `viewGroups`. -/
+def w14MissingGroupP (wmGroups viewGroups : List Nat) : Bool :=
+  wmGroups.any (fun g => !viewGroups.contains g)
+
+/-- Exact rediscovery trigger of `dist-stream-poll`:
+    `(or (pacc-retry a) (null gs) (missing-group-p wm view))`. -/
+def w14ShouldRediscover (retry : Bool) (gs wmGroups viewGroups : List Nat) : Bool :=
+  retry || gs.isEmpty || w14MissingGroupP wmGroups viewGroups
+
+/-- 42.9 Leaderless-window rediscovery: whenever any watermarked shard `g` is dropped from
+    `view` during a kill-to-promote window, `w14ShouldRediscover` remains `true` on every poll
+    round (even when `retry = false` and other shards succeed). -/
+theorem w14_stream_missing_group_triggers_rediscover (retry : Bool)
+    (gs wmGroups viewGroups : List Nat) (g : Nat)
+    (hwm : g ∈ wmGroups) (hmiss : g ∉ viewGroups) :
+    w14ShouldRediscover retry gs wmGroups viewGroups = true := by
+  have hmg : w14MissingGroupP wmGroups viewGroups = true := by
+    unfold w14MissingGroupP
+    rw [List.any_eq_true]
+    exact ⟨g, hwm, by simp [hmiss]⟩
+  simp only [w14ShouldRediscover, hmg, Bool.or_true]
+
+/-- 42.10 Post-failover continuity: while a shard is in `GRetry` its watermark `w` is preserved
+    unchanged, and once the promoted primary appears with `w < hw'`, polling from `w` delivers
+    every post-failover event `e` in `(w, hw']`. -/
+theorem w14_stream_rediscovery_resumes_from_preserved_wm (w : Nat) (nd : W14CdcNode)
+    (hp : nd.isPrimary = true) (hq : nd.rf ≤ 1 ∨ nd.hasQuorum = true)
+    (hwin : w + 1 ≥ nd.oldestRet) (hle : w ≤ nd.hw) (hspan : nd.hw - w ≤ 4096)
+    (e : W14StreamEv) (hlog : e ∈ nd.log) (he1 : w < e.seq) (he2 : e.seq ≤ nd.hw) :
+    let wAfterRetry := w14StreamStepWm w W14StreamGot.retry
+    let res := w14CdcRead nd wAfterRetry 4096
+    wAfterRetry = w ∧ res.1 = 0 ∧ e ∈ res.2 := by
+  have hrw : w14StreamStepWm w W14StreamGot.retry = w := rfl
+  have h1 : ¬((4096 : Nat) < 1 ∨ (4096 : Nat) > 4096) := by omega
+  have h3 : ¬(nd.rf > 1 ∧ nd.hasQuorum = false) := by
+    rcases hq with hle' | ht
+    · omega
+    · simp [ht]
+  have h4 : ¬(w > nd.hw) := by omega
+  have h5 : ¬(w < nd.hw ∧ w + 1 < nd.oldestRet) := by omega
+  have hhi : (if w + 4096 > nd.hw then nd.hw else w + 4096) = nd.hw := by
+    split <;> omega
+  refine ⟨hrw, ?_, ?_⟩
+  · simp only [hrw, w14CdcRead, h1, ↓reduceIte, hp, Bool.true_eq_false, h3, h4, h5]
+  · simp only [hrw, w14CdcRead, h1, ↓reduceIte, hp, Bool.true_eq_false, h3, h4, h5,
+               hhi, List.mem_filter, decide_eq_true_eq]
+    exact ⟨hlog, he1, he2⟩
+
+/-!
+================================================================================
+Section 43: Multi-Shard HTAP Vector Watermarks (`lib/db/dw_dist_htap.aln`) &
+`ADBE` v1 AEAD/GCM-SIV Encryption (`lib/db/backup_enc.aln`)
+================================================================================
+-/
+
+/-- Inclusive primary-key range owned by one OLTP shard (`dw_dist_htap.aln:ShardRange`). -/
+structure W14ShardRange where
+  shardId : Nat
+  pkMin   : Int
+  pkMax   : Int
+
+/-- Exact `pk-in-range-p` predicate. -/
+def w14PkInRangeP (sr : W14ShardRange) (pk : Int) : Bool :=
+  (sr.pkMin ≤ pk) && (pk ≤ sr.pkMax)
+
+/-- Exact `ranges-overlap-p` predicate. -/
+def w14RangesOverlapP (a b : W14ShardRange) : Bool :=
+  (a.pkMin ≤ b.pkMax) && (b.pkMin ≤ a.pkMax)
+
+/-- 43.1 Disjoint `ShardRange` ownership prevents cross-shard PK collisions. -/
+theorem w14_dist_htap_disjoint_ranges_no_pk_collision (a b : W14ShardRange) (pk : Int)
+    (hdisj : w14RangesOverlapP a b = false) :
+    ¬(w14PkInRangeP a pk = true ∧ w14PkInRangeP b pk = true) := by
+  intro ⟨ha, hb⟩
+  simp only [w14PkInRangeP, Bool.and_eq_true, decide_eq_true_eq] at ha hb
+  simp only [w14RangesOverlapP, Bool.and_eq_false_iff, decide_eq_false_iff_not] at hdisj
+  omega
+
+/-- Pure multi-shard HTAP state: per-shard LSN vector watermark and unified PK -> val map. -/
+structure W14DistHtapState where
+  wm   : Nat → Nat
+  rows : Int → Option Int
+
+/-- Apply a list of `(pk, Option Int)` ops (`some v` = put, `none` = del) to a row map. -/
+def w14ApplyOpsMap (rows : Int → Option Int) : List (Int × Option Int) → (Int → Option Int)
+  | [] => rows
+  | (pk, ov) :: rest => w14ApplyOpsMap (fun k => if k == pk then ov else rows k) rest
+
+/-- Exact model of `dist-htap-apply-shard-batch`: enforces strict per-shard LSN monotonicity
+    and shard ownership range validation before updating state. -/
+def w14DistHtapApply (ranges : Nat → W14ShardRange) (st : W14DistHtapState)
+    (sid lsn : Nat) (ops : List (Int × Option Int)) : Option W14DistHtapState :=
+  if lsn ≤ st.wm sid then none
+  else if !(ops.all (fun op => w14PkInRangeP (ranges sid) op.1)) then none
+  else some {
+    wm := fun s => if s == sid then lsn else st.wm s,
+    rows := w14ApplyOpsMap st.rows ops }
+
+private theorem w14_apply_ops_other_pk (rows : Int → Option Int) (ops : List (Int × Option Int))
+    (k : Int) (habs : ∀ op ∈ ops, op.1 ≠ k) :
+    w14ApplyOpsMap rows ops k = rows k := by
+  induction ops generalizing rows with
+  | nil => rfl
+  | cons op rest ih =>
+    rcases op with ⟨pk, ov⟩
+    have hne : pk ≠ k := habs (pk, ov) (List.mem_cons_self ..)
+    rw [w14ApplyOpsMap, ih _ (fun x hx => habs x (List.mem_cons_of_mem _ hx))]
+    have hkb : (k == pk) = false := by simp only [beq_eq_false_iff_ne]; exact hne.symm
+    simp [hkb]
+
+private theorem w14_apply_ops_pointwise (f g : Int → Option Int) (ops : List (Int × Option Int))
+    (k : Int) (hfg : f k = g k) :
+    w14ApplyOpsMap f ops k = w14ApplyOpsMap g ops k := by
+  induction ops generalizing f g with
+  | nil => exact hfg
+  | cons p ps ih =>
+    rcases p with ⟨pk, ov⟩
+    apply ih
+    by_cases hkp : k = pk
+    · subst hkp; simp
+    · have hkb : (k == pk) = false := by simp only [beq_eq_false_iff_ne]; exact hkp
+      simp [hkb, hfg]
+
+private theorem w14_apply_ops_comm_disjoint (rows : Int → Option Int)
+    (ops1 ops2 : List (Int × Option Int))
+    (hdisj : ∀ op1 ∈ ops1, ∀ op2 ∈ ops2, op1.1 ≠ op2.1) (k : Int) :
+    w14ApplyOpsMap (w14ApplyOpsMap rows ops1) ops2 k =
+    w14ApplyOpsMap (w14ApplyOpsMap rows ops2) ops1 k := by
+  by_cases h1 : ∃ op1 ∈ ops1, op1.1 = k
+  · rcases h1 with ⟨op1, hop1, rfl⟩
+    have habs2 : ∀ op2 ∈ ops2, op2.1 ≠ op1.1 := fun op2 hop2 => (hdisj op1 hop1 op2 hop2).symm
+    rw [w14_apply_ops_other_pk _ ops2 op1.1 habs2]
+    exact w14_apply_ops_pointwise rows (w14ApplyOpsMap rows ops2) ops1 op1.1
+      (w14_apply_ops_other_pk rows ops2 op1.1 habs2).symm
+  · have habs1 : ∀ op1 ∈ ops1, op1.1 ≠ k := fun op1 hop1 heq => h1 ⟨op1, hop1, heq⟩
+    rw [w14_apply_ops_other_pk _ ops1 k habs1]
+    exact w14_apply_ops_pointwise (w14ApplyOpsMap rows ops1) rows ops2 k
+      (w14_apply_ops_other_pk rows ops1 k habs1)
+
+/-- 43.2 Out-of-order inter-shard batch arrival commutes for disjoint shard ranges: applying
+    shard `s1` then `s2` produces the exact same watermarks and unified row map as `s2` then `s1`. -/
+theorem w14_dist_htap_disjoint_batches_commute (ranges : Nat → W14ShardRange)
+    (st st12 st21 : W14DistHtapState) (s1 s2 lsn1 lsn2 : Nat)
+    (ops1 ops2 : List (Int × Option Int))
+    (hne : s1 ≠ s2)
+    (hdisj : w14RangesOverlapP (ranges s1) (ranges s2) = false)
+    (h12 : (w14DistHtapApply ranges st s1 lsn1 ops1).bind
+             (fun st1 => w14DistHtapApply ranges st1 s2 lsn2 ops2) = some st12)
+    (h21 : (w14DistHtapApply ranges st s2 lsn2 ops2).bind
+             (fun st2 => w14DistHtapApply ranges st2 s1 lsn1 ops1) = some st21) :
+    (∀ s, st12.wm s = st21.wm s) ∧ (∀ k, st12.rows k = st21.rows k) := by
+  cases ha1 : w14DistHtapApply ranges st s1 lsn1 ops1 with
+  | none => simp [ha1] at h12
+  | some st1 =>
+    rw [ha1, Option.bind_some] at h12
+    cases ha2 : w14DistHtapApply ranges st s2 lsn2 ops2 with
+    | none => simp [ha2] at h21
+    | some st2 =>
+      rw [ha2, Option.bind_some] at h21
+      unfold w14DistHtapApply at ha1
+      split at ha1; · simp at ha1
+      split at ha1; · simp at ha1
+      rename_i _ hops1
+      injection ha1 with hst1; subst hst1
+      unfold w14DistHtapApply at ha2
+      split at ha2; · simp at ha2
+      split at ha2; · simp at ha2
+      rename_i _ hops2
+      injection ha2 with hst2; subst hst2
+      unfold w14DistHtapApply at h12
+      split at h12; · simp at h12
+      injection h12 with heq12; subst heq12
+      unfold w14DistHtapApply at h21
+      split at h21; · simp at h21
+      injection h21 with heq21; subst heq21
+      constructor
+      · intro s
+        by_cases hs1 : s = s1
+        · subst hs1
+          have hne' : (s == s2) = false := by simp only [beq_eq_false_iff_ne]; exact hne
+          simp [hne']
+        · by_cases hs2 : s = s2
+          · subst hs2
+            have hne' : (s == s1) = false := by simp only [beq_eq_false_iff_ne]; exact Ne.symm hne
+            simp [hne']
+          · have h1' : (s == s1) = false := by simp only [beq_eq_false_iff_ne]; exact hs1
+            have h2' : (s == s2) = false := by simp only [beq_eq_false_iff_ne]; exact hs2
+            simp [h1', h2']
+      · intro k
+        have hop1All : ops1.all (fun op => w14PkInRangeP (ranges s1) op.1) = true := by
+          cases h0 : ops1.all (fun op => w14PkInRangeP (ranges s1) op.1)
+          · exact absurd (by simp [h0]) hops1
+          · rfl
+        have hop2All : ops2.all (fun op => w14PkInRangeP (ranges s2) op.1) = true := by
+          cases h0 : ops2.all (fun op => w14PkInRangeP (ranges s2) op.1)
+          · exact absurd (by simp [h0]) hops2
+          · rfl
+        have hdisjOps : ∀ op1 ∈ ops1, ∀ op2 ∈ ops2, op1.1 ≠ op2.1 := by
+          intro op1 h1 op2 h2 heq
+          have hr1 := List.all_eq_true.mp hop1All op1 h1
+          have hr2 := List.all_eq_true.mp hop2All op2 h2
+          rw [heq] at hr1
+          exact w14_dist_htap_disjoint_ranges_no_pk_collision _ _ op2.1 hdisj ⟨hr1, hr2⟩
+        exact w14_apply_ops_comm_disjoint st.rows ops1 ops2 hdisjOps k
+
+/-- 43.3 Stale LSN (`lsn ≤ wm[sid]`) or out-of-range PK in `dist-htap-apply-shard-batch`
+    is rejected fail-closed (`none`), leaving state unchanged. -/
+theorem w14_dist_htap_stale_or_oob_rejected_unchanged (ranges : Nat → W14ShardRange)
+    (st : W14DistHtapState) (sid lsn : Nat) (ops : List (Int × Option Int))
+    (hbad : lsn ≤ st.wm sid ∨ ∃ op ∈ ops, w14PkInRangeP (ranges sid) op.1 = false) :
+    w14DistHtapApply ranges st sid lsn ops = none := by
+  unfold w14DistHtapApply
+  rcases hbad with hle | ⟨op, hop, hoob⟩
+  · simp [hle]
+  · by_cases hle : lsn ≤ st.wm sid
+    · simp [hle]
+    · have hall : ops.all (fun o => w14PkInRangeP (ranges sid) o.1) = false := by
+        cases h0 : ops.all (fun o => w14PkInRangeP (ranges sid) o.1)
+        · rfl
+        · have ht := List.all_eq_true.mp h0 op hop
+          rw [hoob] at ht; contradiction
+      simp [hle, hall]
+
+/-- Analytical `(count, sum)` fold over integer row values. -/
+def w14HtapSumCount : List Int → Nat × Int
+  | [] => (0, 0)
+  | v :: rest =>
+    let r := w14HtapSumCount rest
+    (1 + r.1, v + r.2)
+
+/-- 43.4 Union-rebuild analytical `COUNT` and `SUM` parity across multi-shard snapshots. -/
+theorem w14_dist_htap_union_rebuild_sum_count_parity (shards : List (List Int)) :
+    w14HtapSumCount shards.flatten =
+    shards.foldl (fun acc sh =>
+      let r := w14HtapSumCount sh
+      (acc.1 + r.1, acc.2 + r.2)) (0, 0) := by
+  suffices ∀ (acc : Nat × Int) (ss : List (List Int)),
+      (acc.1 + (w14HtapSumCount ss.flatten).1, acc.2 + (w14HtapSumCount ss.flatten).2) =
+      ss.foldl (fun a sh => let r := w14HtapSumCount sh; (a.1 + r.1, a.2 + r.2)) acc by
+    have h := this (0, 0) shards
+    simpa using h
+  intro acc ss
+  induction ss generalizing acc with
+  | nil => simp [w14HtapSumCount]
+  | cons sh rest ih =>
+    simp only [List.flatten_cons, List.foldl_cons]
+    have happ : ∀ (a b : List Int),
+        w14HtapSumCount (a ++ b) =
+        ((w14HtapSumCount a).1 + (w14HtapSumCount b).1,
+         (w14HtapSumCount a).2 + (w14HtapSumCount b).2) := by
+      intro a b
+      induction a with
+      | nil => simp [w14HtapSumCount]
+      | cons v vs iha =>
+        simp only [List.cons_append, w14HtapSumCount, iha]
+        ext <;> omega
+    rw [happ sh rest.flatten, ← ih (acc.1 + (w14HtapSumCount sh).1, acc.2 + (w14HtapSumCount sh).2)]
+    ext <;> omega
+
+/-- Exact `suite-valid-p` predicate of `lib/db/backup_enc.aln`. -/
+def w14AdbeSuiteValidP (suite : Nat) : Bool :=
+  (suite == 1) || (suite == 2)
+
+/-- 43.5 `ADBE` v1 suite dispatch accepts ONLY suite `1` (ChaCha20-Poly1305) and suite `2`
+    (AES-256-GCM-SIV), rejecting all other suite IDs fail-closed. -/
+theorem w14_adbe_suite_dispatch_only_1_or_2 (suite : Nat) :
+    w14AdbeSuiteValidP suite = true ↔ suite = 1 ∨ suite = 2 := by
+  simp [w14AdbeSuiteValidP]
+
+/-- Little-endian `k`-byte encoding of a `Nat` into `List Nat` (bytes in `0..255`). -/
+def w14EncLe : Nat → Nat → List Nat
+  | 0, _ => []
+  | k + 1, n => (n % 256) :: w14EncLe k (n / 256)
+
+/-- Little-endian decoding of a byte list back into `Nat`. -/
+def w14DecLe : List Nat → Nat
+  | [] => 0
+  | b :: rest => b + 256 * w14DecLe rest
+
+private theorem w14_enc_le_len (k n : Nat) : (w14EncLe k n).length = k := by
+  induction k generalizing n with
+  | zero => rfl
+  | succ k ih => simp [w14EncLe, ih]
+
+private theorem w14_dec_enc_le (k n : Nat) (h : n < 256 ^ k) :
+    w14DecLe (w14EncLe k n) = n := by
+  induction k generalizing n with
+  | zero =>
+    simp only [Nat.pow_zero] at h
+    simp [w14EncLe, w14DecLe]; omega
+  | succ k ih =>
+    simp only [w14EncLe, w14DecLe]
+    have hdiv : n / 256 < 256 ^ k := by
+      have hp : 256 ^ (k + 1) = 256 ^ k * 256 := Nat.pow_succ 256 k
+      omega
+    rw [ih (n / 256) hdiv]
+    omega
+
+/-- 64-byte `ADBE` v1 header fields serialized by `backup_enc.aln:encode-header`. -/
+structure W14AdbeHdr where
+  magic      : List Nat
+  version    : Nat
+  suite      : Nat
+  generation : Nat
+  baseLsn    : Nat
+  salt       : List Nat
+  chunkSize  : Nat
+  chunkCount : Nat
+  ptLen      : Nat
+  deriving DecidableEq
+
+/-- Exact field-width validity predicate for a 64-byte `ADBE` v1 header. -/
+def w14AdbeHdrValid (h : W14AdbeHdr) : Prop :=
+  h.magic.length = 4 ∧
+  h.version < 256 ^ 2 ∧
+  h.suite < 256 ^ 2 ∧
+  h.generation < 256 ^ 8 ∧
+  h.baseLsn < 256 ^ 8 ∧
+  h.salt.length = 16 ∧
+  h.chunkSize < 256 ^ 4 ∧
+  h.chunkCount < 256 ^ 8 ∧
+  h.ptLen < 256 ^ 8
+
+/-- Exact byte-level 64-byte little-endian `ADBE` v1 header serialization matching `encode-header`:
+    `magic(4) || le16(ver) || le16(suite) || le64(gen) || le64(baseLsn) || salt(16) ||
+     le32(csize) || le64(ccnt) || le64(ptlen) || le32(0)`. -/
+def w14EncodeHeader (h : W14AdbeHdr) : List Nat :=
+  h.magic ++
+  w14EncLe 2 h.version ++
+  w14EncLe 2 h.suite ++
+  w14EncLe 8 h.generation ++
+  w14EncLe 8 h.baseLsn ++
+  h.salt ++
+  w14EncLe 4 h.chunkSize ++
+  w14EncLe 8 h.chunkCount ++
+  w14EncLe 8 h.ptLen ++
+  w14EncLe 4 0
+
+/-- Explicit left-inverse byte-level decoder for a 64-byte `ADBE` v1 header. -/
+def w14DecodeHeader (bs : List Nat) : Option W14AdbeHdr :=
+  if bs.length != 64 then none
+  else
+    let magic := bs.take 4
+    let r1 := bs.drop 4
+    let version := w14DecLe (r1.take 2)
+    let r2 := r1.drop 2
+    let suite := w14DecLe (r2.take 2)
+    let r3 := r2.drop 2
+    let generation := w14DecLe (r3.take 8)
+    let r4 := r3.drop 8
+    let baseLsn := w14DecLe (r4.take 8)
+    let r5 := r4.drop 8
+    let salt := r5.take 16
+    let r6 := r5.drop 16
+    let chunkSize := w14DecLe (r6.take 4)
+    let r7 := r6.drop 4
+    let chunkCount := w14DecLe (r7.take 8)
+    let r8 := r7.drop 8
+    let ptLen := w14DecLe (r8.take 8)
+    some {
+      magic := magic, version := version, suite := suite,
+      generation := generation, baseLsn := baseLsn, salt := salt,
+      chunkSize := chunkSize, chunkCount := chunkCount, ptLen := ptLen }
+
+private theorem w14_take_append_exact {α : Type} (xs ys : List α) (n : Nat) (h : xs.length = n) :
+    (xs ++ ys).take n = xs := by
+  subst h; exact List.take_left
+
+private theorem w14_drop_append_exact {α : Type} (xs ys : List α) (n : Nat) (h : xs.length = n) :
+    (xs ++ ys).drop n = ys := by
+  subst h; exact List.drop_left
+
+private theorem w14_encode_header_len (h : W14AdbeHdr) (hv : w14AdbeHdrValid h) :
+    (w14EncodeHeader h).length = 64 := by
+  rcases hv with ⟨hm, _, _, _, _, hs, _, _, _⟩
+  simp only [w14EncodeHeader, List.length_append, w14_enc_le_len, hm, hs]
+
+private theorem w14_decode_encode_header (h : W14AdbeHdr) (hv : w14AdbeHdrValid h) :
+    w14DecodeHeader (w14EncodeHeader h) = some h := by
+  have hlen := w14_encode_header_len h hv
+  rcases hv with ⟨hm, hver, hsuite, hgen, hlsn, hs, hcs, hcc, hpt⟩
+  unfold w14DecodeHeader
+  simp only [hlen, bne_self_eq_false, Bool.false_eq_true, ↓reduceIte]
+  unfold w14EncodeHeader
+  simp only [List.append_assoc]
+  rw [w14_take_append_exact _ _ 4 hm, w14_drop_append_exact _ _ 4 hm]
+  rw [w14_take_append_exact _ _ 2 (w14_enc_le_len 2 _), w14_drop_append_exact _ _ 2 (w14_enc_le_len 2 _)]
+  rw [w14_take_append_exact _ _ 2 (w14_enc_le_len 2 _), w14_drop_append_exact _ _ 2 (w14_enc_le_len 2 _)]
+  rw [w14_take_append_exact _ _ 8 (w14_enc_le_len 8 _), w14_drop_append_exact _ _ 8 (w14_enc_le_len 8 _)]
+  rw [w14_take_append_exact _ _ 8 (w14_enc_le_len 8 _), w14_drop_append_exact _ _ 8 (w14_enc_le_len 8 _)]
+  rw [w14_take_append_exact _ _ 16 hs, w14_drop_append_exact _ _ 16 hs]
+  rw [w14_take_append_exact _ _ 4 (w14_enc_le_len 4 _), w14_drop_append_exact _ _ 4 (w14_enc_le_len 4 _)]
+  rw [w14_take_append_exact _ _ 8 (w14_enc_le_len 8 _), w14_drop_append_exact _ _ 8 (w14_enc_le_len 8 _)]
+  rw [w14_take_append_exact _ _ 8 (w14_enc_le_len 8 _)]
+  rw [w14_dec_enc_le 2 _ hver, w14_dec_enc_le 2 _ hsuite, w14_dec_enc_le 8 _ hgen,
+      w14_dec_enc_le 8 _ hlsn, w14_dec_enc_le 4 _ hcs, w14_dec_enc_le 8 _ hcc,
+      w14_dec_enc_le 8 _ hpt]
+
+/-- ASCII bytes of `"aliendb-backup-v1"` bound into HKDF `info`. -/
+def w14AdbeDomainLabel : List Nat :=
+  [97, 108, 105, 101, 110, 100, 98, 45, 98, 97, 99, 107, 117, 112, 45, 118, 49]
+
+/-- Exact byte-level HKDF `info` binding `"aliendb-backup-v1" || encodeHeader(h)` of `derive-backup-keys`. -/
+def w14AdbeHkdfInfo (h : W14AdbeHdr) : List Nat :=
+  w14AdbeDomainLabel ++ w14EncodeHeader h
+
+/-- 43.6 Byte-level injectivity of the 64-byte little-endian `ADBE` v1 header and HKDF `info`:
+    for any two distinct valid headers `h1 ≠ h2`, their serialized 64-byte encodings differ and
+    their concatenated HKDF `info` byte strings `"aliendb-backup-v1" || encodeHeader(h)` differ. -/
+theorem w14_adbe_hkdf_info_header_domain_separation (h1 h2 : W14AdbeHdr)
+    (hv1 : w14AdbeHdrValid h1) (hv2 : w14AdbeHdrValid h2) (hne : h1 ≠ h2) :
+    w14EncodeHeader h1 ≠ w14EncodeHeader h2 ∧ w14AdbeHkdfInfo h1 ≠ w14AdbeHkdfInfo h2 := by
+  have henc : w14EncodeHeader h1 ≠ w14EncodeHeader h2 := by
+    intro heq
+    have hd := congrArg w14DecodeHeader heq
+    rw [w14_decode_encode_header h1 hv1, w14_decode_encode_header h2 hv2] at hd
+    injection hd with h12
+    exact hne h12
+  refine ⟨henc, ?_⟩
+  intro hinfo
+  unfold w14AdbeHkdfInfo at hinfo
+  exact henc (List.append_cancel_left hinfo)
+
+/-- Exact `all-zero-bytes-p` predicate of `lib/db/backup_enc.aln`. -/
+def w14AllZeroBytesP (bs : List Nat) : Bool :=
+  bs.all (· == 0)
+
+/-- Exact key/salt precondition check of `derive-backup-keys`. -/
+def w14DeriveKeysValid (masterKey salt : List Nat) : Bool :=
+  (masterKey.length == 32) && (!w14AllZeroBytesP masterKey) &&
+  (salt.length == 16) && (!w14AllZeroBytesP salt)
+
+/-- 43.7 `derive-backup-keys` rejects all-zero 32-byte master keys and all-zero 16-byte salts. -/
+theorem w14_adbe_all_zero_key_or_salt_rejected (masterKey salt : List Nat)
+    (hbad : w14AllZeroBytesP masterKey = true ∨ w14AllZeroBytesP salt = true) :
+    w14DeriveKeysValid masterKey salt = false := by
+  unfold w14DeriveKeysValid
+  rcases hbad with h1 | h2
+  · simp [h1]
+  · simp [h2]
+
+/-- Exact length pre-guard of `backup-enc-open` (lines 407-409 of `lib/db/backup_enc.aln`):
+    `ptlen ≤ bodyAvail ∧ ccnt ≤ bodyAvail / 16 ∧ bodyAvail - ptlen = ccnt * 16`. -/
+def w14OpenLengthGuard (ptlen ccnt bodyAvail : Nat) : Bool :=
+  (ptlen ≤ bodyAvail) && (ccnt ≤ bodyAvail / 16) && (bodyAvail - ptlen == ccnt * 16)
+
+/-- 43.8 `backup-enc-open` length pre-guard prevents 61-bit fixnum wrap before `ccnt * 16`:
+    whenever the guard passes, `ccnt * 16 ≤ bodyAvail` and `ptlen + ccnt * 16 = bodyAvail`. -/
+theorem w14_adbe_open_length_preguard_prevents_wrap (ptlen ccnt bodyAvail : Nat)
+    (hok : w14OpenLengthGuard ptlen ccnt bodyAvail = true) :
+    ccnt * 16 ≤ bodyAvail ∧ ptlen + ccnt * 16 = bodyAvail := by
+  simp only [w14OpenLengthGuard, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at hok
+  rcases hok with ⟨⟨hpt, hcc⟩, heq⟩
+  constructor
+  · have h1 : ccnt * 16 ≤ (bodyAvail / 16) * 16 := Nat.mul_le_mul_right 16 hcc
+    have h2 : (bodyAvail / 16) * 16 ≤ bodyAvail := Nat.div_mul_le_self bodyAvail 16
+    exact Nat.le_trans h1 h2
+  · omega
+
+/-- Exact per-chunk XOR nonce derivation of `backup_enc.aln:chunk-nonce`:
+    `baseLo XOR (idx % 2^32)` and `baseHi XOR ((idx / 2^32) % 2^32)`. -/
+def w14ChunkNonce (baseLo baseHi idx : Nat) : Nat × Nat :=
+  (baseLo ^^^ (idx % 4294967296), baseHi ^^^ ((idx / 4294967296) % 4294967296))
+
+private theorem w14_nat_xor_left_inj (a x y : Nat) (h : a ^^^ x = a ^^^ y) : x = y := by
+  have h1 : a ^^^ (a ^^^ x) = a ^^^ (a ^^^ y) := congrArg (fun z => a ^^^ z) h
+  rw [← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor, ← Nat.xor_assoc, Nat.xor_self, Nat.zero_xor] at h1
+  exact h1
+
+/-- 43.9 Per-chunk XOR nonce uniqueness: for all distinct chunk indices `i ≠ j` below `2^60`,
+    `chunk-nonce(base, i) ≠ chunk-nonce(base, j)`. -/
+theorem w14_adbe_chunk_nonce_unique (baseLo baseHi i j : Nat)
+    (hi : i < 2 ^ 60) (hj : j < 2 ^ 60) (hne : i ≠ j) :
+    w14ChunkNonce baseLo baseHi i ≠ w14ChunkNonce baseLo baseHi j := by
+  intro heq
+  unfold w14ChunkNonce at heq
+  simp only [Prod.mk.injEq] at heq
+  have hlo : i % 4294967296 = j % 4294967296 := w14_nat_xor_left_inj baseLo _ _ heq.1
+  have hhiMod : (i / 4294967296) % 4294967296 = (j / 4294967296) % 4294967296 :=
+    w14_nat_xor_left_inj baseHi _ _ heq.2
+  have hiDiv : i / 4294967296 < 4294967296 := by omega
+  have hjDiv : j / 4294967296 < 4294967296 := by omega
+  rw [Nat.mod_eq_of_lt hiDiv, Nat.mod_eq_of_lt hjDiv] at hhiMod
+  have hij : i = j := by omega
+  exact hne hij
+
+/-- Exact anti-rollback check of `backup-enc-open`: requires `gen ≥ minExpectedGen`. -/
+def w14AdbeOpenGenCheck (gen minExpectedGen : Nat) : Option Nat :=
+  if gen < minExpectedGen then none else some gen
+
+/-- 43.10 Anti-rollback fencing: any backup with `generation < minExpectedGen` fails closed. -/
+theorem w14_adbe_anti_rollback_fencing (gen minExpectedGen : Nat) (hlt : gen < minExpectedGen) :
+    w14AdbeOpenGenCheck gen minExpectedGen = none := by
+  simp [w14AdbeOpenGenCheck, hlt]
+
 #print axioms empty_wellKeyed
 #print axioms put_wellKeyed
 #print axioms del_wellKeyed
@@ -9947,5 +11926,55 @@ theorem w13_htap_compact_preserves_sum_and_count (st : W13HtapState) :
 #print axioms w13_htap_stale_lsn_fenced_unchanged
 #print axioms w13_htap_stale_txid_fenced_unchanged
 #print axioms w13_htap_compact_preserves_sum_and_count
+#print axioms w14_vac_pre_rename_err_preserves_db_and_removes_vac
+#print axioms w14_vac_requires_empty_wal_before_rename
+#print axioms w14_vac_live_keys_conserved_no_resurrection
+#print axioms w14_vac_compact_zero_dead_pages
+#print axioms w14_vac_dead_pct_bounds_and_zero_after_compact
+#print axioms w14_vac_leaf_partition_covers_exact_m
+#print axioms w14_stage_blocks_eio_fails_closed
+#print axioms w14_stage_recs_flush_marker_resets_acc
+#print axioms w14_stage_replay_eio_sets_err_and_fences
+#print axioms w14_mins_replay_bounds_guard_rejects_malformed
+#print axioms w14_wasm_strip_preserves_magic_version
+#print axioms w14_wasm_strip_rejects_bad_header
+#print axioms w14_wasm_strip_preserves_all_non_debug_sections_verbatim
+#print axioms w14_wasm_strip_drops_only_debug_custom_sections
+#print axioms w14_wasm_strip_never_grows_size
+#print axioms w14_load_ordered_lanes_requires_empty_snap
+#print axioms w14_load_ordered_lanes_requires_strictly_ascending_pks
+#print axioms w14_load_ordered_lanes_matches_general_put
+#print axioms w14_fill_colseg_pks_length_exact
+#print axioms w14_fill_colseg_pks_preserves_sorted_order
+#print axioms w14_bjoin_inner_distributed_eq_oracle
+#print axioms w14_bjoin_left_distributed_eq_oracle
+#print axioms w14_bjoin_null_key_never_matches
+#print axioms w14_cjoin_copart_rows_eq_oracle
+#print axioms w14_cjoin_copart_agg_homomorphism
+#print axioms w14_sidx_scatter_gather_eq_exact
+#print axioms w14_sidx_eq_is_singleton_range
+#print axioms w14_2pc_coalesce_commits_only_sets_deadline
+#print axioms w14_2pc_coalesce_holds_replies_until_nsynced
+#print axioms w14_2pc_coalesce_sync_err_fails_all_held
+#print axioms w14_stream_wm_monotone
+#print axioms w14_stream_wm_strict_advance_on_fresh
+#print axioms w14_stream_fresh_dedup_exact
+#print axioms w14_stream_cdc_non_primary_rejected
+#print axioms w14_stream_cdc_quorum_required_for_replicated
+#print axioms w14_stream_cdc_only_serves_committed_le_hw
+#print axioms w14_stream_cdc_gap_older_than_retained_fails_closed
+#print axioms w14_stream_cdc_gap_ahead_of_hw_fails_closed
+#print axioms w14_stream_missing_group_triggers_rediscover
+#print axioms w14_stream_rediscovery_resumes_from_preserved_wm
+#print axioms w14_dist_htap_disjoint_ranges_no_pk_collision
+#print axioms w14_dist_htap_disjoint_batches_commute
+#print axioms w14_dist_htap_stale_or_oob_rejected_unchanged
+#print axioms w14_dist_htap_union_rebuild_sum_count_parity
+#print axioms w14_adbe_suite_dispatch_only_1_or_2
+#print axioms w14_adbe_hkdf_info_header_domain_separation
+#print axioms w14_adbe_all_zero_key_or_salt_rejected
+#print axioms w14_adbe_open_length_preguard_prevents_wrap
+#print axioms w14_adbe_chunk_nonce_unique
+#print axioms w14_adbe_anti_rollback_fencing
 
 end AlienDbSafety
