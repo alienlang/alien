@@ -3299,7 +3299,7 @@ func xavAmirJtblsShapeErr(jtbls any, fnName string) any {
 
 // AIR MIR analogue of xav-ir-shape-err over every 5- or 6-element function entry `(fn-lbl meta-ngc bytes noguard insts [jtbls])`:
 // nil, or a diagnostic for a meta-ngc outside 0..2147483647, malformed jump-table metadata, or the first malformed
-// instruction (opcodes in 0..197), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
+// instruction (opcodes in 0..206), so a BigInt/string field can never reach the fixnum-only pre-passes or step pass.
 func xavAmirShapeErr(fents any) any {
 	if (!pairp(fents)) {
 		return nil
@@ -3314,7 +3314,7 @@ func xavAmirShapeErr(fents any) any {
 			} else if (!(numberp(ngc) && (ngc >= 0) && (ngc <= 2147483647))) {
 				return alCat(alStr(nth(0, fe)), ": malformed AIR MIR function entry (meta-ngc must be an integer 0..2147483647): ", alStr(ngc))
 			} else {
-				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 197)
+				ie := xavIrShapeErr(nth(4, fe), 0, alStr(nth(0, fe)), 206)
 				if (!(ie == nil)) {
 					return ie
 				} else if (flen == 6) {

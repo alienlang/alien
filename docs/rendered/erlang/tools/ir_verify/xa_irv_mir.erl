@@ -657,12 +657,12 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 197) orelse
+                (Op > 206) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
                 (Op =:= 182)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..197: " ++ al_str(Op));
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..206: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -795,7 +795,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-mx operand in op 151")
                         end;
-                        AlCase_8 when AlCase_8 =:= 152; AlCase_8 =:= 153; AlCase_8 =:= 154; AlCase_8 =:= 156; AlCase_8 =:= 158; AlCase_8 =:= 159; AlCase_8 =:= 160; AlCase_8 =:= 179; AlCase_8 =:= 181; AlCase_8 =:= 184; AlCase_8 =:= 185; AlCase_8 =:= 192; AlCase_8 =:= 193; AlCase_8 =:= 194; AlCase_8 =:= 195 -> case ((Alen =:= 3) andalso
+                        AlCase_8 when AlCase_8 =:= 152; AlCase_8 =:= 153; AlCase_8 =:= 154; AlCase_8 =:= 156; AlCase_8 =:= 158; AlCase_8 =:= 159; AlCase_8 =:= 160; AlCase_8 =:= 179; AlCase_8 =:= 181; AlCase_8 =:= 184; AlCase_8 =:= 185; AlCase_8 =:= 192; AlCase_8 =:= 193; AlCase_8 =:= 194; AlCase_8 =:= 195; AlCase_8 =:= 198; AlCase_8 =:= 199; AlCase_8 =:= 200; AlCase_8 =:= 201; AlCase_8 =:= 202; AlCase_8 =:= 203; AlCase_8 =:= 204; AlCase_8 =:= 205; AlCase_8 =:= 206 -> case ((Alen =:= 3) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins)))) of
                             true -> nil;

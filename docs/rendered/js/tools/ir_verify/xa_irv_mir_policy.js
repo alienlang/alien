@@ -1411,7 +1411,9 @@ function xavAmirRtArityBLo(nm, c5) {
         al_equal(nm, "rt_b_bits_to_f64") ||
         al_equal(nm, "rt_b_bytes_ascii_upcase") ||
         al_equal(nm, "rt_b_bytes_ascii_downcase") ||
-        al_equal(nm, "rt_b_bytes_keccak_f1600"))) {
+        al_equal(nm, "rt_b_bytes_keccak_f1600") ||
+        al_equal(nm, "rt_b_bytes_sha512") ||
+        al_equal(nm, "rt_b_bytes_sha384"))) {
         return 1n;
       } else if ((al_equal(nm, "rt_b_bytes_u32_at") ||
         al_equal(nm, "rt_b_bytes_u64_at") ||

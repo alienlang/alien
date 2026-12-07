@@ -394,23 +394,41 @@
                   (fxand (fxxor (fxxor (fx* xa yb) (fx* xb ya)) (fx* xc yc)) 80421421917330))
             (fxand (fxxor (fxxor (fx* xa yc) (fx* xb yb)) (fx* xc ya)) 160842843834660))))
 
-  ;; Carry-less 32x32-bit product returned as (lo32 . hi32).
-  (def- clmul-32x32 ((x i64) (y i64)) -> (pair i64 i64)
-    (let* ((xa (fxand x 1227133513))
-           (xb (fxand x 2454267026))
-           (xc (fxand x 613566756))
-           (rl (clmul-32x16 xa xb xc (fxand y 65535)))
-           (rh (clmul-32x16 xa xb xc (fxshr y 16))))
-      (cons (fxand (fxxor rl (fxshl rh 16)) 4294967295)
-            (fxxor (fxshr rh 16) (fxshr rl 32)))))
+  ;; Bind lo and hi to the low and high words of the carry-less product of 32-bit x and y (two clmul-32x16
+  ;; halves of y), then evaluate body. Shared by clmul-64x64-let and the clmul-32x32-word Lean root.
+  (defmacro clmul-32x32-let (lo hi x y body)
+    (list 'let*
+      (list (list 'cm-x x) (list 'cm-y y)
+            '(cm-xa (fxand cm-x 1227133513))
+            '(cm-xb (fxand cm-x 2454267026))
+            '(cm-xc (fxand cm-x 613566756))
+            '(cm-rl (clmul-32x16 cm-xa cm-xb cm-xc (fxand cm-y 65535)))
+            '(cm-rh (clmul-32x16 cm-xa cm-xb cm-xc (fxshr cm-y 16)))
+            (list lo '(fxand (fxxor cm-rl (fxshl cm-rh 16)) 4294967295))
+            (list hi '(fxxor (fxshr cm-rh 16) (fxshr cm-rl 32))))
+      body))
 
-  ;; Karatsuba 64x64 carry-less product returned as 4-word vector (w0 w1 w2 w3).
-  (def- clmul-64x64 ((u1 i64) (u0 i64) (v1 i64) (v0 i64)) -> i64-vec
-    (let* ((lp (clmul-32x32 u0 v0)) (hp (clmul-32x32 u1 v1))
-           (mp (clmul-32x32 (fxxor u0 u1) (fxxor v0 v1)))
-           (l0 (car lp)) (l1 (cdr lp)) (h0 (car hp)) (h1 (cdr hp)) (m0 (car mp)) (m1 (cdr mp)))
-      (i64-vec-from-list
-        (list l0 (fxxor l1 (fxxor m0 (fxxor l0 h0))) (fxxor h0 (fxxor m1 (fxxor l1 h1))) h1))))
+  ;; Word i (0 = low, 1 = high) of the 64-bit carry-less product of 32-bit x and y; a Lean extraction root.
+  (def- clmul-32x32-word ((i i64) (x i64) (y i64)) -> i64
+    (clmul-32x32-let lo hi x y (if (fx= i 0) lo hi)))
+
+  ;; Bind w0..w3 (low to high) to the Karatsuba carry-less product of the 64-bit values u1:u0 and v1:v0 (three
+  ;; clmul-32x32-let products), then evaluate body.
+  (defmacro clmul-64x64-let (w0 w1 w2 w3 u1 u0 v1 v0 body)
+    (list 'let* (list (list 'k64-u1 u1) (list 'k64-u0 u0) (list 'k64-v1 v1) (list 'k64-v0 v0))
+      (list 'clmul-32x32-let 'k64-l0 'k64-l1 'k64-u0 'k64-v0
+        (list 'clmul-32x32-let 'k64-h0 'k64-h1 'k64-u1 'k64-v1
+          (list 'clmul-32x32-let 'k64-m0 'k64-m1 '(fxxor k64-u0 k64-u1) '(fxxor k64-v0 k64-v1)
+            (list 'let*
+              (list (list w0 'k64-l0)
+                    (list w1 '(fxxor k64-l1 (fxxor k64-m0 (fxxor k64-l0 k64-h0))))
+                    (list w2 '(fxxor k64-h0 (fxxor k64-m1 (fxxor k64-l1 k64-h1))))
+                    (list w3 'k64-h1))
+              body))))))
+
+  ;; Word i (0..3, low to high) of the 128-bit carry-less product of u1:u0 and v1:v0; a Lean extraction root.
+  (def- clmul-64x64-word ((i i64) (u1 i64) (u0 i64) (v1 i64) (v0 i64)) -> i64
+    (clmul-64x64-let w0 w1 w2 w3 u1 u0 v1 v0 (cond ((fx= i 0) w0) ((fx= i 1) w1) ((fx= i 2) w2) (t w3))))
 
   ;; Right shift of one 32-bit word within a 128-bit value by s bits.
   (def- shr128-word ((hi i64) (lo i64) (s i64)) -> i64
@@ -420,29 +438,48 @@
   (def- ghash-shr-mix ((hi i64) (lo i64)) -> i64
     (fxxor (fxxor lo (shr128-word hi lo 1)) (fxxor (shr128-word hi lo 2) (shr128-word hi lo 7))))
 
+  ;; Bind z0..z3 (most significant word first) to the bit-reflected GCM reduction modulo x^128 + x^7 + x^2 + x + 1
+  ;; of the 256-bit carry-less product whose words pl0 pl1 p2 p3 p4 p5 ph2 ph3 (low to high) are in scope.
+  (defmacro ghash-reduce-body (body)
+    (list 'let*
+      '((d0 (fxand (fxshl pl0 1) 4294967295))
+        (d1 (fxand (fxor (fxshl pl1 1) (fxshr pl0 31)) 4294967295))
+        (d2 (fxand (fxor (fxshl p2 1) (fxshr pl1 31)) 4294967295))
+        (d3 (fxand (fxor (fxshl p3 1) (fxshr p2 31)) 4294967295))
+        (e3 (fxand (fxxor (fxxor (fxshl d0 31) (fxshl d0 30)) (fxshl d0 25)) 4294967295))
+        (f0 (fxxor (fxxor e3 (fxshr e3 1)) (fxxor (fxshr e3 2) (fxshr e3 7))))
+        (z0 (fxxor (fxxor (fxand (fxor (fxshl ph3 1) (fxshr ph2 31)) 4294967295) f0)
+                   (fxxor (fxxor d3 (fxshr d3 1)) (fxxor (fxshr d3 2) (fxshr d3 7)))))
+        (z1 (fxxor (fxand (fxor (fxshl ph2 1) (fxshr p5 31)) 4294967295) (ghash-shr-mix d3 d2)))
+        (z2 (fxxor (fxand (fxor (fxshl p5 1) (fxshr p4 31)) 4294967295) (ghash-shr-mix d2 d1)))
+        (z3 (fxxor (fxand (fxor (fxshl p4 1) (fxshr p3 31)) 4294967295) (ghash-shr-mix d1 d0))))
+      body))
+
+  ;; Word i (0..3, most significant first) of the GHASH reduction of a 256-bit product; a Lean extraction root.
+  (def- ghash-reduce-word ((i i64) (pl0 i64) (pl1 i64) (p2 i64) (p3 i64) (p4 i64) (p5 i64) (ph2 i64) (ph3 i64))
+    -> i64
+    (ghash-reduce-body (cond ((fx= i 0) z0) ((fx= i 1) z1) ((fx= i 2) z2) (t z3))))
+
+  ;; Bind z0..z3 to the GF(2^128) product of a0..a3 and subkey h0..h3 in scope (big-endian words): a 128-bit
+  ;; Karatsuba carry-less product over three clmul-64x64-let products, then ghash-reduce-body.
+  (defmacro ghash-mul-body (body)
+    (list 'clmul-64x64-let 'pl0 'pl1 'pl2 'pl3 'a2 'a3 'h2 'h3
+      (list 'clmul-64x64-let 'ph0 'ph1 'ph2 'ph3 'a0 'a1 'h0 'h1
+        (list 'clmul-64x64-let 'pm0 'pm1 'pm2 'pm3 '(fxxor a0 a2) '(fxxor a1 a3) '(fxxor h0 h2) '(fxxor h1 h3)
+          (list 'let*
+            '((p2 (fxxor pl2 (fxxor pm0 (fxxor pl0 ph0))))
+              (p3 (fxxor pl3 (fxxor pm1 (fxxor pl1 ph1))))
+              (p4 (fxxor ph0 (fxxor pm2 (fxxor pl2 ph2))))
+              (p5 (fxxor ph1 (fxxor pm3 (fxxor pl3 ph3)))))
+            (list 'ghash-reduce-body body))))))
+
   ;; Multiply 128-bit GF(2^128) element a0..a3 by subkey h0..h3 and return reduced 4-word vector.
   (def- ghash-mul ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> i64-vec
-    (let* ((pl (clmul-64x64 a2 a3 h2 h3))
-           (ph (clmul-64x64 a0 a1 h0 h1))
-           (pm (clmul-64x64 (fxxor a0 a2) (fxxor a1 a3) (fxxor h0 h2) (fxxor h1 h3)))
-           (pl0 (at pl 0)) (pl1 (at pl 1)) (pl2 (at pl 2)) (pl3 (at pl 3))
-           (ph0 (at ph 0)) (ph1 (at ph 1)) (ph2 (at ph 2)) (ph3 (at ph 3))
-           (p2 (fxxor pl2 (fxxor (at pm 0) (fxxor pl0 ph0))))
-           (p3 (fxxor pl3 (fxxor (at pm 1) (fxxor pl1 ph1))))
-           (p4 (fxxor ph0 (fxxor (at pm 2) (fxxor pl2 ph2))))
-           (p5 (fxxor ph1 (fxxor (at pm 3) (fxxor pl3 ph3))))
-           (d0 (fxand (fxshl pl0 1) 4294967295))
-           (d1 (fxand (fxor (fxshl pl1 1) (fxshr pl0 31)) 4294967295))
-           (d2 (fxand (fxor (fxshl p2 1) (fxshr pl1 31)) 4294967295))
-           (d3 (fxand (fxor (fxshl p3 1) (fxshr p2 31)) 4294967295))
-           (e3 (fxand (fxxor (fxxor (fxshl d0 31) (fxshl d0 30)) (fxshl d0 25)) 4294967295))
-           (f0 (fxxor (fxxor e3 (fxshr e3 1)) (fxxor (fxshr e3 2) (fxshr e3 7))))
-           (z0 (fxxor (fxxor (fxand (fxor (fxshl ph3 1) (fxshr ph2 31)) 4294967295) f0)
-                      (fxxor (fxxor d3 (fxshr d3 1)) (fxxor (fxshr d3 2) (fxshr d3 7)))))
-           (z1 (fxxor (fxand (fxor (fxshl ph2 1) (fxshr p5 31)) 4294967295) (ghash-shr-mix d3 d2)))
-           (z2 (fxxor (fxand (fxor (fxshl p5 1) (fxshr p4 31)) 4294967295) (ghash-shr-mix d2 d1)))
-           (z3 (fxxor (fxand (fxor (fxshl p4 1) (fxshr p3 31)) 4294967295) (ghash-shr-mix d1 d0))))
-      (i64-vec-from-list (list z0 z1 z2 z3))))
+    (ghash-mul-body (i64-vec-from-list (list z0 z1 z2 z3))))
+
+  ;; Word i (0..3, most significant first) of ghash-mul; the Lean extraction root pinning ghash-mul-body.
+  (def- ghash-mul-word ((i i64) (a0 i64) (a1 i64) (a2 i64) (a3 i64) (h0 i64) (h1 i64) (h2 i64) (h3 i64)) -> i64
+    (ghash-mul-body (cond ((fx= i 0) z0) ((fx= i 1) z1) ((fx= i 2) z2) (t z3))))
 
   ;; Absorb data[off..end) and remaining (str . end) segments into GHASH state y0..y3.
   (def- ghash-loop ((data str) (off i64) (end i64) (segs (list (pair str i64)))

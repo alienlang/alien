@@ -217,6 +217,8 @@ function xavA64VArrP(op: unknown, arr: unknown): boolean {
     }
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     {
       return (
         al_eq(arr, sym("b8")) ||
@@ -244,6 +246,7 @@ function xavA64VArrP(op: unknown, arr: unknown): boolean {
     case sym("v-orr"):
     case sym("v-and"):
     case sym("v-eor"):
+    case sym("v-bsl"):
     {
       return (al_eq(arr, sym("b8")) || al_eq(arr, sym("b16")));
     }
@@ -1024,6 +1027,8 @@ function xavA64ChkInstG2(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
@@ -1034,6 +1039,7 @@ function xavA64ChkInstG2(ins: readonly unknown[], fnName: string, idx: bigint, o
     case sym("v-fcmgt"):
     case sym("v-orr"):
     case sym("v-and"):
+    case sym("v-bsl"):
     {
       if (((n === 5n) &&
         al_truthy(xavA64VArrP(op, nth(1n, ins))) &&
@@ -1524,6 +1530,8 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
@@ -1535,6 +1543,7 @@ function xavA64GprWriteMask(ins: readonly unknown[]): bigint {
     case sym("v-orr"):
     case sym("v-and"):
     case sym("v-eor"):
+    case sym("v-bsl"):
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
@@ -1759,6 +1768,8 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
@@ -1770,6 +1781,7 @@ function xavA64GprValReadMask(ins: readonly unknown[]): bigint {
     case sym("v-orr"):
     case sym("v-and"):
     case sym("v-eor"):
+    case sym("v-bsl"):
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
@@ -3169,6 +3181,8 @@ function xavA64FpDestMask(ins: readonly unknown[]): bigint {
     case sym("v-sub"):
     case sym("v-mul"):
     case sym("v-mla"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
@@ -3179,6 +3193,7 @@ function xavA64FpDestMask(ins: readonly unknown[]): bigint {
     case sym("v-fcmgt"):
     case sym("v-orr"):
     case sym("v-and"):
+    case sym("v-bsl"):
     case sym("v-addv"):
     case sym("v-sminv"):
     case sym("v-smaxv"):
@@ -3275,6 +3290,8 @@ function xavA64FpSrcMask(ins: readonly unknown[]): bigint {
     case sym("v-add"):
     case sym("v-sub"):
     case sym("v-mul"):
+    case sym("v-smin"):
+    case sym("v-smax"):
     case sym("v-cmeq"):
     case sym("v-cmgt"):
     case sym("v-fadd"):
@@ -3297,6 +3314,7 @@ function xavA64FpSrcMask(ins: readonly unknown[]): bigint {
     }
     case sym("v-mla"):
     case sym("v-fmla"):
+    case sym("v-bsl"):
     {
       return (xavA64Vbit(nth(2n, ins)) | (xavA64Vbit(nth(3n, ins)) | xavA64Vbit(nth(4n, ins))));
     }

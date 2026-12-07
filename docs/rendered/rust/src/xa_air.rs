@@ -1880,6 +1880,10 @@ pub fn xa_air_op_info_v(op: Val) -> Val {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.mul") {
         vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "v.min") {
+        vec!["l", "op", 2, 2, 0, 0]
+    } else if (op == "v.max") {
+        vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.or") {
         vec!["l", "op", 2, 2, 0, 0]
     } else if (op == "v.and") {

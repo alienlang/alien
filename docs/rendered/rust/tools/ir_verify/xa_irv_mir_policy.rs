@@ -1285,7 +1285,9 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bits_to_f64") ||
                 (nm == "rt_b_bytes_ascii_upcase") ||
                 (nm == "rt_b_bytes_ascii_downcase") ||
-                (nm == "rt_b_bytes_keccak_f1600")) {
+                (nm == "rt_b_bytes_keccak_f1600") ||
+                (nm == "rt_b_bytes_sha512") ||
+                (nm == "rt_b_bytes_sha384")) {
                 1
             } else if ((nm == "rt_b_bytes_u32_at") ||
                 (nm == "rt_b_bytes_u64_at") ||

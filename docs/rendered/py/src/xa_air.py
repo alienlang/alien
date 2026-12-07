@@ -1716,6 +1716,10 @@ def xa_air_op_info_v(op):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.mul"):
         return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.min"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.max"):
+        return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.or"):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.and"):

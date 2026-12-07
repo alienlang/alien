@@ -1318,6 +1318,8 @@ def xav_air_op_rows() -> list[Any]:
         ["v.add", 2, 2, None],
         ["v.sub", 2, 2, None],
         ["v.mul", 2, 2, None],
+        ["v.min", 2, 2, None],
+        ["v.max", 2, 2, None],
         ["v.or", 2, 2, None],
         ["v.and", 2, 2, None],
         ["v.xor", 2, 2, None],
@@ -2866,6 +2868,8 @@ def xav_air_v_typing_err(dsts: XaiStrPairList, op: str, args, val_ty: XaiStrStrM
     if (al_equal(op, "v.add") or
         al_equal(op, "v.sub") or
         al_equal(op, "v.mul") or
+        al_equal(op, "v.min") or
+        al_equal(op, "v.max") or
         al_equal(op, "v.fma") or
         al_equal(op, "v.cmpeq") or
         al_equal(op, "v.cmpgt") or

@@ -1280,6 +1280,8 @@
   (cond
     ((fx<= bud 0) (vec "Type error: inferred type exceeds the type size budget" nil st -1))
     ((not (pairp cls)) (vec nil (if (eq acc '__xat9_err) nil acc) st bud))
+    ((and (pairp (car cls)) (eq (car (car cls)) '__xt18a_end))
+     (xat9-check-match (cdr cls) sty expected pos acc env ctx st bud))
     (t
      (let* ((c (car cls))
             (cr (if (and (pairp c) (pairp (cdr c)))

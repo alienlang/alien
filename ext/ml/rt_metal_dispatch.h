@@ -482,6 +482,9 @@ typedef bool (*RtMtlVerbFn)(RtState *st, char **a, uint64_t *out, RtMtlErr *e);
 #ifdef ALIEN_ML_WITH_VULKAN
 /* MTL_* is the existing destination-passing wire API. Reuse its shape and
  * alias checks before handing host slices to the Vulkan staging backend. */
+_Static_assert((int)RT_VULKAN_ID_U32 == (int)RT_METAL_ID_U32 && (int)RT_VULKAN_ID_I32 == (int)RT_METAL_ID_I32 &&
+               (int)RT_VULKAN_ID_I64 == (int)RT_METAL_ID_I64, "RtVulkanIdKind must mirror RtMetalIdKind");
+
 static RtVulkanInput rt_vk_input(const RtSlot *s, size_t offset, size_t count) {
     if (!s) return (RtVulkanInput){0};
     size_t es = rt_dtype_size(s->dtype);
@@ -618,6 +621,14 @@ static bool rt_mtl_v_q4(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                                       S.s->metal_handle, Y.s->metal_handle, N, K, gs),
                              "MTL_Q4_G32_GEMV", e);
     }
+#ifdef ALIEN_ML_WITH_VULKAN
+    if (st->vulkan) {
+        RtVulkanJob job = { .op = RT_VK_Q4_GEMV,
+            .in = {rt_vk_input(A.s, 0, K), rt_vk_input(W.s, 0, (size_t)N*(K/2u)), rt_vk_input(S.s, 0, (size_t)N*(K/gs))},
+            .out = Y.s->host_ptr, .out_bytes = (size_t)N*sizeof(float), .n = N, .k = K, .g = gs };
+        return rt_vk_execute(st, &job, e);
+    }
+#endif
     rt_mtl_cpu_q4((const float *)A.s->host_ptr, (const uint8_t *)W.s->host_ptr, (const float *)S.s->host_ptr,
                   (float *)Y.s->host_ptr, N, K, gs);
     return true;
@@ -781,6 +792,16 @@ static bool rt_mtl_v_sdpa(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                                            p.Sq, p.Sk, p.Skcap, p.D, p.scale, p.causal),
                              "MTL_SDPA", e);
     }
+#ifdef ALIEN_ML_WITH_VULKAN
+    if (st->vulkan) {
+        size_t qn = (size_t)bhq*p.D, kvn = (size_t)bhkv*p.D;
+        RtVulkanJob job = { .op = RT_VK_SDPA,
+            .in = {rt_vk_input(Q.s, 0, qn), rt_vk_input(K.s, 0, kvn), rt_vk_input(V.s, 0, kvn)},
+            .out = O.s->host_ptr, .out_bytes = qn*sizeof(float), .m = p.Sq, .n = p.Sk, .k = p.D, .tb = p.causal,
+            .b = p.B, .h = p.H, .h_kv = p.Hkv, .kv_cap = p.Skcap, .scale = p.scale };
+        return rt_vk_execute(st, &job, e);
+    }
+#endif
     return rt_mtl_cpu_sdpa(&p, (const float *)Q.s->host_ptr, (const float *)K.s->host_ptr,
                            (const float *)V.s->host_ptr, (float *)O.s->host_ptr, e);
 }
@@ -842,6 +863,13 @@ static bool rt_mtl_v_embed(RtState *st, char **a, uint64_t *out, RtMtlErr *e) {
                                                     O.s->metal_handle, T, D, V, kind),
                              "MTL_EMBED", e);
     }
+#ifdef ALIEN_ML_WITH_VULKAN
+    if (st->vulkan) {
+        RtVulkanJob job = { .op = RT_VK_EMBED, .in = {rt_vk_input(Tb.s, 0, (size_t)V*D), rt_vk_input(I.s, 0, T)},
+            .out = O.s->host_ptr, .out_bytes = (size_t)T*D*sizeof(float), .m = T, .n = D, .k = V, .g = (uint32_t)kind };
+        return rt_vk_execute(st, &job, e);
+    }
+#endif
     const uint8_t *ids = (const uint8_t *)I.s->host_ptr;
     for (uint64_t t = 0; t < T; ++t) {
         uint64_t id;
