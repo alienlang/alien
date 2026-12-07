@@ -2719,6 +2719,8 @@ function xrtToolShardFiles(repoRoot) {
 // local
 function xrtFmtCheckBenchFiles() {
   return [
+    "bench/bvp_colloc/alien_arm.aln",
+    "bench/bvp_colloc/run.aln",
     "bench/sat/run.aln",
     "bench/sat/sat_alien.aln",
     "bench/sat/dlx_alien.aln",
@@ -2907,6 +2909,10 @@ function xrtFmtCheckTestFiles() {
     "tests/exp_specfn_edge_test.aln",
     "tests/exp_quad_cubature_test.aln",
     "tests/exp_quad_cubature_edge_test.aln",
+    "tests/exp_bvp_colloc_test.aln",
+    "tests/exp_bvp_colloc_edge_test.aln",
+    "tests/exp_specfn_test.aln",
+    "tests/exp_specfn_edge_test.aln",
     "tests/exp_pcloud_icp_test.aln",
     "tests/exp_pcloud_icp_edge_test.aln",
     "tests/exp_pcloud_scaling_test.aln",
@@ -3443,6 +3449,7 @@ function xrtWave1ExpJobsA(repo, envS, wd) {
 // local
 function xrtWave1ExpJobsB(repo, envS, wd) {
   return [
+    xrtCmdJob("exp-bvp-colloc-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["bvp_colloc"]), envS, wd, null),
     xrtCmdJob("exp-specfn-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["specfn"]), envS, wd, null),
     xrtCmdJob("exp-quad-nd-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["quad_nd"]), envS, wd, null),
     xrtCmdJob("exp-interp-rbf-test", "", xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]), envS, wd, null),
