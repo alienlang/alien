@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 174 fns, 0 structs | 90 effectful]
+// [Alien pure view (js) | 175 fns, 0 structs | 90 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2849,6 +2849,7 @@ function xrtFmtCheckTestFiles() {
   return [
     "tests/exp_prox_opt_test.aln",
     "tests/exp_prox_opt_edge_test.aln",
+    "tests/multi_target/p10_mt_apple_android_ml_test.aln",
     "tests/tooling_harness_check.aln",
     "tests/t2_cli_flags.aln",
     "tests/act2_oom_check.aln",
@@ -3199,6 +3200,14 @@ function xrtCompressionJobs(cfg) {
   ];
 }
 
+/** Adds the P10-MT1 Apple / Android / on-device ML (SDK-free Vulkan kernels, Android ELF, Mach-O) suite. */
+function xrtMtMlJobs(cfg) {
+  const repo = (cfg.get("repo") ?? null);
+  const wd = (al_truthy((cfg.get("need-cd") ?? null)) ? repo : null);
+  const env = [cons("PATH", (cfg.get("script-path") ?? null))];
+  return [xrtCmdJob("p10-mt-apple-android-ml", "", xrtAlnScript(repo, "tests/multi_target/p10_mt_apple_android_ml_test.aln", null), env, wd, 300n)];
+}
+
 /** Build Wave 1 core, actor, TLS, Alien-S, and AIR selftest jobs in deterministic order. */
 // local
 function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
@@ -3503,7 +3512,7 @@ function xrtDoLinuxTestBody(st, cfg, jobs, leanLog, irvLog) {
   if ((testConfig === null)) {
     return xrtRecordStep(st, "test-config", "failed to create temp XDG_CONFIG_HOME dir\n", 1n, "", "");
   } else {
-    const w1 = append(xrtWave1Jobs(cfg, irvLog), xrtCompressionJobs(cfg));
+    const w1 = append(xrtWave1Jobs(cfg, irvLog), append(xrtCompressionJobs(cfg), xrtMtMlJobs(cfg)));
     const st1 = ((jobs > 1n) ? xrtRunWave(st, jobs, w1) : xrtRunSerialList(st, w1));
     const st2 = ((jobs >= 6n) ? (() => {
       const q = al_div(jobs, 4n);
