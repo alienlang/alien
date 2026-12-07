@@ -56,6 +56,17 @@
              (cat name ": tris=" (str n) " area=" (f64->str sum) " shortest=" (f64->str lo)))
            (cat name "=" (str n) "/" (f64->str lo))))))))
 
+;; A subsegment of length 2^-1074 from an input vertex has no shell (1.5p rounds up to 2p), so the split takes the
+;; midpoint, which rounds onto the vertex: the call fails closed at once instead of doubling a zero shell forever.
+(def- subnormal () -> str
+  (let* ((u (bits->f64 1))
+         (c (f64-vec-from-list (list 0.0 0.0 (f64* 2.0 u) (f64* 2.0 u) 0.0 u (f64* 6.0 u) 0.0 (f64* 5.0 u) (f64* 3.0 u)
+                                     (f64* 4.0 u) (f64* 4.0 u) (f64* -4.0 u) (f64* 4.0 u) 0.0 (f64* -4.0 u)))))
+    (match (d/delaunay-ruppert c (vec (d/make-segment 0 1)) (f64-vec-make 0 0.0) nil 20.0 1.0
+             (d/make-delaunaylimits 100 200 100 10000))
+      ((r/Err e) (if (equal e "delaunay: segment has no usable binary64 midpoint") "subnormal=Err" (error (cat "subnormal: " e))))
+      ((r/Ok _) (error "subnormal: a 2^-1074 subsegment produced a mesh")))))
+
 ;; The 33, 40 and 44 degree corners (and a 30 degree corner with a 3:4 side ratio) at three placements and scales.
 (def main () -> str
   (let* ((x33 0.5870693975617968) (y33 0.38124732451051896)
@@ -65,5 +76,6 @@
          (e (wedge "w40" 0.0 0.0 0.5362311101832846 0.4499513267805774 1.0 1.0 12 0.05))
          (g (wedge "w44" 0.0 0.0 0.5035378602370558 0.48626085932129803 1.0 1.0 12 0.05))
          (h (wedge "w30" 0.0 0.0 0.649519052838329 0.37499999999999994 1.0 1.0 12 0.05))
-         (j (wedge "w33-fine" 0.0 0.0 x33 y33 1.0 0.01 80 0.02)))
-    (cat "DELAUNAY_R121_OK " a " " b " " c " " e " " g " " h " " j " ALL_TESTS_PASSED")))
+         (j (wedge "w33-fine" 0.0 0.0 x33 y33 1.0 0.01 80 0.02))
+         (k (subnormal)))
+    (cat "DELAUNAY_R121_OK " a " " b " " c " " e " " g " " h " " j " " k " ALL_TESTS_PASSED")))

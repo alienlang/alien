@@ -723,8 +723,10 @@
     (let ((s (f64+ a b)))
       (if (p/finite? s) (f64* 0.5 s) (f64+ (f64* 0.5 a) (f64* 0.5 b)))))
   ;; Absolute power of two p with 1.5p <= len <= 3p. Shells in absolute units coincide on all segments at one apex.
+  ;; 0.0 once p underflows: a len of 2^-1074 has no such shell, as 1.5p rounds up to 2p there.
   (def- shell ((len f64) (p f64)) -> f64
-    (cond ((f64> len (f64* 3.0 p)) (shell len (f64* 2.0 p)))
+    (cond ((not (f64> p 0.0)) 0.0)
+          ((f64> len (f64* 3.0 p)) (shell len (f64* 2.0 p)))
           ((f64< len (f64* 1.5 p)) (shell len (f64* 0.5 p)))
           (t p)))
   ;; Ruppert's concentric-shell split from input vertex a toward b; nil if the offset or ratio is unrepresentable.
@@ -732,9 +734,11 @@
   (def- shell-point ((c f64-vec) (a i64) (b i64)) -> (? Center)
     (let* ((dx (f64- (px c b) (px c a))) (dy (f64- (py c b) (py c a))) (s (maxf (absf dx) (absf dy))))
       (if (not (and (p/finite? s) (f64> s 0.0))) nil
-        (let* ((x (f64/ dx s)) (y (f64/ dy s)) (len (f64* s (f64sqrt (sq x y)))) (k (f64/ (shell len 1.0) len)))
-          (if (and (p/finite? len) (f64> k 0.3) (f64< k 0.7))
-            (make-center (f64+ (px c a) (f64* k dx)) (f64+ (py c a) (f64* k dy)) 0.0) nil)))))
+        (let* ((x (f64/ dx s)) (y (f64/ dy s)) (len (f64* s (f64sqrt (sq x y)))))
+          (if (not (and (p/finite? len) (f64> len 0.0))) nil
+            (let ((k (f64/ (shell len 1.0) len)))
+              (if (and (f64> k 0.3) (f64< k 0.7))
+                (make-center (f64+ (px c a) (f64* k dx)) (f64+ (py c a) (f64* k dy)) 0.0) nil)))))))
   ;; Use a shell when exactly one end is an input vertex, otherwise (or if no shell fits) the midpoint.
   (def- split-point ((c f64-vec) (u i64) (v i64) (sites i64)) -> Center
     (let* ((a (fx< u sites)) (b (fx< v sites))

@@ -2,7 +2,7 @@
 
 (module exp.fvm_euler1d
   (export FvmEvolution1 fvmevolution1-cells fvmevolution1-time fvmevolution1-steps
-          fvm-euler1d-init fvm-euler1d-run fvm-tvd-slope)
+          fvm-euler1d-init fvm-euler1d-run fvm-tvd-slope fvm-positivity-theta)
   (import result :as r)
   (import exp.fvm_riemann :as f)
 
@@ -165,22 +165,31 @@
   (def- pressure ((d f64) (m f64) (e f64) (g f64)) -> f64
     (f64* (f64- g 1.0) (f64- e (f64* (f64* 0.5 (f64/ m d)) m))))
 
-  ;; A half-cell state is admissible above the input floors of density and pressure.
+  ;; A half-cell state is admissible when finite and above the input floors of density and pressure.
   (def- floor? ((d f64) (m f64) (e f64) (g f64)) -> bool
-    (and (f/fvm-ge d 1e-101) (f/fvm-ge (pressure d m e g) 1e-101)))
+    (and (f/fvm-finite? d) (f/fvm-finite? m) (f/fvm-finite? e)
+         (f/fvm-ge d 1e-101) (f/fvm-ge (pressure d m e g) 1e-101)))
 
   ;; Largest weight toward high-order flux h keeping the half-cell state U + s F admissible (Hu, Adams and Shu).
   ;; Density is linear in the weight; concavity of pressure makes the secant step toward the low-order state safe.
+  ;; Targets are 1e-13 of the low-order value (at least 1e-101): an absolute 1e-101 is lost in O(1) rounding.
   (def- theta ((d f64) (m f64) (e f64) (s f64) (fd f64) (fm f64) (fe f64) (hd f64) (hm f64) (he f64) (g f64)) -> f64
     (let* ((ad (f64+ d (f64* s fd))) (am (f64+ m (f64* s fm))) (ae (f64+ e (f64* s fe)))
            (bd (f64+ d (f64* s hd))) (bm (f64+ m (f64* s hm))) (be (f64+ e (f64* s he))))
       (cond ((floor? bd bm be g) 1.0)
-            ((not (floor? ad am ae g)) 0.0)
-            (t (let* ((td (if (f/fvm-ge bd 1e-101) 1.0 (f64/ (f64- ad 1e-101) (f64- ad bd))))
-                      (pc (pressure (f64+ ad (f64* td (f64- bd ad))) (f64+ am (f64* td (f64- bm am)))
-                                    (f64+ ae (f64* td (f64- be ae))) g))
-                      (pa (pressure ad am ae g)))
-                 (if (f/fvm-ge pc 1e-101) td (f/fvm-max (f64* td (f64/ (f64- pa 1e-101) (f64- pa pc))) 0.0)))))))
+            ((not (and (floor? ad am ae g) (f/fvm-finite? bd) (f/fvm-finite? bm) (f/fvm-finite? be))) 0.0)
+            (t (let* ((ed (f/fvm-max 1e-101 (f64* 1e-13 ad)))
+                      (td (if (f/fvm-ge bd ed) 1.0 (f/fvm-max (f64/ (f64- ad ed) (f64- ad bd)) 0.0)))
+                      (dc (f64+ ad (f64* td (f64- bd ad)))))
+                 (if (not (f/fvm-ge dc 1e-101)) 0.0
+                   (let* ((pc (pressure dc (f64+ am (f64* td (f64- bm am))) (f64+ ae (f64* td (f64- be ae))) g))
+                          (pa (pressure ad am ae g)) (ep (f/fvm-max 1e-101 (f64* 1e-13 pa))))
+                     (if (f/fvm-ge pc ep) td (f/fvm-max (f64* td (f64/ (f64- pa ep) (f64- pa pc))) 0.0)))))))))
+
+  ;; Exported for unit tests: the Hu-Adams-Shu weight in [0, 1] of one half-cell state.
+  (def fvm-positivity-theta ((d f64) (m f64) (e f64) (s f64) (fd f64) (fm f64) (fe f64) (hd f64) (hm f64) (he f64)
+                             (g f64)) -> f64
+    (theta d m e s fd fm fe hd hm he g))
 
   ;; Blend the flux of face i toward Rusanov only as far as both neighboring half-cell updates require.
   (def- limit ((q f64-vec) (n i64) (i i64) (g f64) (bc sym) (dt f64) (ok bool) (a f64) (b f64) (c f64))
