@@ -252,9 +252,9 @@
   (def- emit-load-slot ((st FnEmit) (rd i64) (s i64)) -> FnEmit
     (if (< s 4096)
       (emit-w st (enc/ins-ldr-x rd 21 s))
-      (let* ((s1 (emit-imm64 st 10 (* s 8)))
-             (s2 (emit-w s1 (enc/ins-add-reg 10 21 10))))
-        (emit-w s2 (enc/ins-ldr-x rd 10 0)))))
+      (let* ((s1 (emit-imm64 st rd (* s 8)))
+             (s2 (emit-w s1 (enc/ins-add-reg rd 21 rd))))
+        (emit-w s2 (enc/ins-ldr-x rd rd 0)))))
 
   (def- emit-store-slot ((st FnEmit) (rt i64) (s i64)) -> FnEmit
     (if (< s 4096)
@@ -360,11 +360,12 @@
   (def- emit-br-trap-ovf ((st FnEmit) (cc i64)) -> FnEmit
     (emit-bcond (mark-cold st 4) cc 5))
 
-  ;; Unconditional trap to code (uses shared stub for INVALID/OVERFLOW).
+  ;; Unconditional trap to code (uses shared stubs for INVALID/OVERFLOW/DIV_ZERO).
   (def- emit-trap ((st FnEmit) (code i64)) -> FnEmit
     (cond
       ((= code (p/AM-ERR-INVALID)) (emit-b (mark-cold st 2) 4))
       ((= code (p/AM-ERR-OVERFLOW)) (emit-b (mark-cold st 4) 5))
+      ((= code (p/AM-ERR-DIV-ZERO)) (emit-b (mark-cold st 8) 10))
       (t
        (let* ((s1 (emit-imm64 st 9 code))
               (s2 (emit-w s1 (enc/ins-str-w 9 20 0)))
@@ -451,35 +452,99 @@
   ;; Control flow, fused compare-and-branch & register-scoped let/case/match
   ;; ---------------------------------------------------------------------------
 
-  ;; Direct register for slot-packing without materialization: XZR(31) for 0, or LocReg r.
-  (def- slot-direct-reg ((e fe/MirExpr) (env (list (pair str VarLoc)))) -> i64
+  ;; Direct-or-cached slot source register: XZR(31) for 0, LocReg r for a sunk
+  ;; var, cached scratch reg (x12..x15) for a repeated literal, else -1.
+  (def- slot-direct-reg-cached ((e fe/MirExpr) (env (list (pair str VarLoc)))
+                                (cache (list (pair opt/LitKey i64)))) -> i64
     (match e
-      ((fe/MEInt v) (if (= v 0) 31 -1))
+      ((fe/MEInt v) (if (= v 0) 31 (opt/lit-cache-lookup cache (opt/LKInt v))))
+      ((fe/MENil) (opt/lit-cache-lookup cache (opt/LKNil)))
+      ((fe/MEBool b) (opt/lit-cache-lookup cache (opt/LKBool b)))
       ((fe/MEVar nm)
        (match (lookup-var env nm)
          ((res/Some (LocReg r)) r)
          (_ -1)))
       (_ -1)))
 
-  ;; Pack argument list into stack slots [slot..], using XZR / VarReg STP pairs when possible.
+  ;; Materialize a cacheable literal into rd using exact 59-bit fixnum encoding.
+  (def- emit-lit-key ((st FnEmit) (rd i64) (k opt/LitKey)) -> FnEmit
+    (match k
+      ((opt/LKInt v) (emit-fixnum st rd v))
+      ((opt/LKNil) (emit-w st (enc/ins-movz rd 1 0)))
+      ((opt/LKBool b) (emit-w st (enc/ins-movz rd (if b 17 9) 0)))))
+
+  ;; Carrier for try-cache-lit (materialize+cache a repeated-use literal).
+  (struct CacheRes
+    (reg i64)
+    (st FnEmit)
+    (cache (list (pair opt/LitKey i64))))
+
+  ;; Materialize a literal into the next free scratch cache reg (x12..x15).
+  ;; Cache regs stay clear of x0 (expr result) and x10 (large-offset STR scratch).
+  (def- try-cache-lit ((e fe/MirExpr) (st FnEmit)
+                       (cache (list (pair opt/LitKey i64)))) -> CacheRes
+    (match (opt/expr-lit-key e)
+      ((res/None) (make-cacheres -1 st cache))
+      ((res/Some key)
+       (let ((n (len cache)))
+         (if (>= n 4)
+           (make-cacheres -1 st cache)
+           (let* ((reg (+ 12 n))
+                  (st1 (emit-lit-key st reg key)))
+             (make-cacheres reg st1 (cons (cons key reg) cache))))))))
+
+  ;; Pack argument list into stack slots [slot..], using XZR / VarReg STP pairs
+  ;; and a 4-entry repeat-literal cache (x12..x15) to coalesce repeated literals
+  ;; and pair adjacent literal/var stores into single STP instructions.
   (def- lower-into-slots ((exs (list fe/MirExpr)) (env (list (pair str VarLoc)))
                           (st FnEmit) (slot i64)) -> LowRes
+    (lower-into-slots-c exs env st slot nil))
+
+  ;; Cache-aware slot packer: pure-atom misses lower into x0 without clobbering
+  ;; x12..x15; non-atom args route through lower-expr and reset cache to nil.
+  (def- lower-into-slots-c ((exs (list fe/MirExpr)) (env (list (pair str VarLoc)))
+                            (st FnEmit) (slot i64)
+                            (cache (list (pair opt/LitKey i64)))) -> LowRes
     (if (null exs)
       (LowOk st)
-      (let ((r1 (slot-direct-reg (car exs) env)))
-        (cond
-          ((and (>= r1 0) (not (null (cdr exs))) (< slot 63)
-                (>= (slot-direct-reg (cadr exs) env) 0))
-           (let ((r2 (slot-direct-reg (cadr exs) env)))
-             (lower-into-slots (cddr exs) env
-                               (emit-w st (enc/ins-stp r1 r2 21 slot)) (+ slot 2))))
-          ((>= r1 0)
-           (lower-into-slots (cdr exs) env (emit-store-slot st r1 slot) (+ slot 1)))
-          (t
-           (match (lower-expr (car exs) env st nil)
-             ((LowErr c m) (LowErr c m))
-             ((LowOk st1)
-              (lower-into-slots (cdr exs) env (emit-store-slot st1 0 slot) (+ slot 1)))))))))
+      (let* ((e0 (car exs))
+             (r1 (slot-direct-reg-cached e0 env cache)))
+        (if (>= r1 0)
+          (lower-into-slots-pair (cdr exs) env st slot cache r1)
+          (let ((cr (try-cache-lit e0 st cache)))
+            (cond
+              ((>= (cacheres-reg cr) 0)
+               (lower-into-slots-pair (cdr exs) env (cacheres-st cr) slot
+                                      (cacheres-cache cr) (cacheres-reg cr)))
+              ((expr-is-atom? e0)
+               (match (lower-atom-to-reg e0 0 env st)
+                 ((LowErr c m) (LowErr c m))
+                 ((LowOk st1)
+                  (lower-into-slots-pair (cdr exs) env st1 slot cache 0))))
+              (t
+               (match (lower-expr e0 env st nil)
+                 ((LowErr c m) (LowErr c m))
+                 ((LowOk st1)
+                  (lower-into-slots-pair (cdr exs) env st1 slot nil 0))))))))))
+
+  ;; Given known source reg r1 for args[0], STP-pack with args[1] when it is
+  ;; already direct/cached or can be materialized into a free cache reg.
+  (def- lower-into-slots-pair ((rest (list fe/MirExpr)) (env (list (pair str VarLoc)))
+                               (st FnEmit) (slot i64)
+                               (cache (list (pair opt/LitKey i64))) (r1 i64)) -> LowRes
+    (if (or (null rest) (> slot 63))
+      (lower-into-slots-c rest env (emit-store-slot st r1 slot) (+ slot 1) cache)
+      (let ((r2 (slot-direct-reg-cached (car rest) env cache)))
+        (if (>= r2 0)
+          (lower-into-slots-c (cdr rest) env
+            (emit-w st (enc/ins-stp r1 r2 21 slot)) (+ slot 2) cache)
+          (let ((cr2 (try-cache-lit (car rest) st cache)))
+            (if (>= (cacheres-reg cr2) 0)
+              (lower-into-slots-c (cdr rest) env
+                (emit-w (cacheres-st cr2) (enc/ins-stp r1 (cacheres-reg cr2) 21 slot))
+                (+ slot 2) (cacheres-cache cr2))
+              (lower-into-slots-c rest env
+                (emit-store-slot st r1 slot) (+ slot 1) cache)))))))
 
   (def- lower-let ((binds (list fe/MirBind)) (body fe/MirExpr)
                    (env (list (pair str VarLoc))) (st FnEmit) (in-tail bool)) -> LowRes
@@ -569,37 +634,44 @@
         ((LowErr c m) (LowErr c m))
         ((LowOk s1) (lower-branch-falsy-and (cdr es) env s1 false-lbl)))))
 
+  ;; Emit fast branch-if-not-equal against a constant fixnum v.
+  (def- emit-eq-const-falsy ((e fe/MirExpr) (v i64) (env (list (pair str VarLoc)))
+                             (st FnEmit) (false-lbl i64)) -> LowRes
+    (match (lower-expr e env st nil)
+      ((LowErr c m) (LowErr c m))
+      ((LowOk s1)
+       (if (and (>= v 0) (<= v 511))
+         (LowOk (emit-bcond (emit-w s1 (enc/ins-cmp-imm 0 (* v 8))) (enc/cc-ne) false-lbl))
+         (let ((s2 (emit-fixnum s1 9 v)))
+           (LowOk (emit-bcond (emit-w s2 (enc/ins-cmp-reg 0 9)) (enc/cc-ne) false-lbl)))))))
+
   ;; Fast fused branch for (= l r): skips boxing & C call on fixnum/bool/nil/identity.
   (def- lower-branch-eq-falsy ((l fe/MirExpr) (r fe/MirExpr)
                                (env (list (pair str VarLoc)))
                                (st FnEmit) (false-lbl i64)) -> LowRes
     (match r
-      ((fe/MEInt v)
-       (match (lower-expr l env st nil)
-         ((LowErr c m) (LowErr c m))
-         ((LowOk s1)
-          (if (and (>= v 0) (<= v 511))
-            (LowOk (emit-bcond (emit-w s1 (enc/ins-cmp-imm 0 (* v 8))) (enc/cc-ne) false-lbl))
-            (let ((s2 (emit-fixnum s1 9 v)))
-              (LowOk (emit-bcond (emit-w s2 (enc/ins-cmp-reg 0 9)) (enc/cc-ne) false-lbl)))))))
+      ((fe/MEInt v) (emit-eq-const-falsy l v env st false-lbl))
       (_
-       (match (lower-pair-x1-x0 l r env st)
-         ((LowErr c m) (LowErr c m))
-         ((LowOk s1)
-          (let* ((r1 (alloc-lbl s1)) (s2 (car r1)) (eq-ok (cdr r1))
-                 (s3 (emit-w s2 (enc/ins-cmp-reg 1 0)))
-                 (s4 (emit-bcond s3 (enc/cc-eq) eq-ok))
-                 ;; If both are fixnum (or either is fixnum/bool/nil), unequal bits => false.
-                 (s5 (emit-w s4 (enc/ins-orr-reg 9 1 0)))
-                 (s6 (emit-w s5 (enc/ins-tst-7 9)))
-                 (s7 (emit-bcond s6 (enc/cc-eq) false-lbl))
-                 (s8 (emit-w s7 (enc/ins-mov 2 0)))
-                 (s9 (emit-w s8 (enc/ins-mov 0 19)))
-                 (s10 (emit-w s9 (enc/ins-mov 3 20)))
-                 (s11 (emit-call-ext s10 "am_rt_val_eq"))
-                 (s12 (emit-err-check s11))
-                 (s13 (emit-cbz s12 0 nil false-lbl)))
-            (LowOk (bind-lbl s13 eq-ok))))))))
+       (match l
+         ((fe/MEInt v) (emit-eq-const-falsy r v env st false-lbl))
+         (_
+          (match (lower-pair-x1-x0 l r env st)
+            ((LowErr c m) (LowErr c m))
+            ((LowOk s1)
+             (let* ((r1 (alloc-lbl s1)) (s2 (car r1)) (eq-ok (cdr r1))
+                    (s3 (emit-w s2 (enc/ins-cmp-reg 1 0)))
+                    (s4 (emit-bcond s3 (enc/cc-eq) eq-ok))
+                    ;; If both are fixnum (or either is fixnum/bool/nil), unequal bits => false.
+                    (s5 (emit-w s4 (enc/ins-orr-reg 9 1 0)))
+                    (s6 (emit-w s5 (enc/ins-tst-7 9)))
+                    (s7 (emit-bcond s6 (enc/cc-eq) false-lbl))
+                    (s8 (emit-w s7 (enc/ins-mov 2 0)))
+                    (s9 (emit-w s8 (enc/ins-mov 0 19)))
+                    (s10 (emit-w s9 (enc/ins-mov 3 20)))
+                    (s11 (emit-call-ext s10 "am_rt_val_eq"))
+                    (s12 (emit-err-check s11))
+                    (s13 (emit-cbz s12 0 nil false-lbl)))
+               (LowOk (bind-lbl s13 eq-ok))))))))))
 
   (def- lower-if ((ce fe/MirExpr) (te fe/MirExpr) (ee fe/MirExpr)
                   (env (list (pair str VarLoc))) (st FnEmit) (in-tail bool)) -> LowRes
@@ -917,7 +989,17 @@
                 ((LowErr c m) (LowErr c m))
                 ((LowOk s1) (LowOk (emit-inline-addsub-imm s1 is-sub v))))
               (lower-binop-pair op lhs rhs env st)))
-           (_ (lower-binop-pair op lhs rhs env st))))
+           (_
+            (if is-add
+              (match lhs
+                ((fe/MEInt v)
+                 (if (and (>= v 0) (<= v 511))
+                   (match (lower-expr rhs env st nil)
+                     ((LowErr c m) (LowErr c m))
+                     ((LowOk s1) (LowOk (emit-inline-addsub-imm s1 nil v))))
+                   (lower-binop-pair op lhs rhs env st)))
+                (_ (lower-binop-pair op lhs rhs env st)))
+              (lower-binop-pair op lhs rhs env st)))))
         ((equal op "*")
          (match rhs
            ((fe/MEInt v)
@@ -1064,9 +1146,7 @@
            ((LowErr c m) (LowErr c m))
            ((LowOk s1)
             (let* ((t1 (emit-w s1 (enc/ins-mov 0 19)))
-                   (t2 (emit-load-slot t1 1 base))
-                   (t3 (emit-load-slot t2 2 (+ base 1)))
-                   (t4 (emit-load-slot t3 3 (+ base 2)))
+                   (t4 (emit-load-slots-regs t1 base 1 0 3))
                    (t5 (emit-w t4 (enc/ins-orr-reg 9 2 3)))
                    (t6 (emit-w t5 (enc/ins-tst-7 9)))
                    (t7 (emit-br-trap-inv t6 (enc/cc-ne)))
@@ -1195,9 +1275,7 @@
               (t5 (emit-call-ext t4 "am_rt_mk_vec")))
          (LowOk (set-slot (emit-err-check t5) saved))))
       ((equal op "vec-set")
-       (let* ((t1 (emit-load-slot s1 1 base))
-              (t2 (emit-load-slot t1 2 (+ base 1)))
-              (t3 (emit-load-slot t2 3 (+ base 2)))
+       (let* ((t3 (emit-load-slots-regs s1 base 1 0 3))
               (t4 (emit-w t3 (enc/ins-tst-7 2)))
               (t5 (emit-br-trap-inv t4 (enc/cc-ne)))
               (t6 (emit-w t5 (enc/ins-asr3 2 2)))
@@ -1206,9 +1284,7 @@
               (t9 (emit-call-ext t8 "am_rt_vec_set")))
          (LowOk (set-slot (emit-err-check t9) saved))))
       ((equal op "vec-slice")
-       (let* ((t1 (emit-load-slot s1 1 base))
-              (t2 (emit-load-slot t1 2 (+ base 1)))
-              (t3 (emit-load-slot t2 3 (+ base 2)))
+       (let* ((t3 (emit-load-slots-regs s1 base 1 0 3))
               (t4 (emit-w t3 (enc/ins-orr-reg 9 2 3)))
               (t5 (emit-w t4 (enc/ins-tst-7 9)))
               (t6 (emit-br-trap-inv t5 (enc/cc-ne)))
@@ -1219,8 +1295,7 @@
               (t11 (emit-call-ext t10 "am_rt_vec_slice")))
          (LowOk (set-slot (emit-err-check t11) saved))))
       ((equal op "mob-clamp")
-       (let* ((t1 (emit-load-slot s1 1 base))
-              (t2 (emit-load-slot t1 2 (+ base 1)))
+       (let* ((t2 (emit-load-slots-regs s1 base 1 0 2))
               (t3 (emit-load-slot t2 0 (+ base 2)))
               (t4 (emit-w t3 (enc/ins-orr-reg 9 1 2)))
               (t5 (emit-w t4 (enc/ins-orr-reg 9 9 0)))
@@ -1266,11 +1341,16 @@
         ((LowErr c m) (LowErr c m))
         ((LowOk s1) (emit-load-leaf-regs (cdr xs) env s1 (+ rd 1))))))
 
-  ;; Load stack slots [base..base+n-1] into registers [rd..rd+n-1].
+  ;; Load stack slots [base..base+n-1] into registers [rd..rd+n-1] using LDP pairs.
   (def- emit-load-slots-regs ((st FnEmit) (base i64) (rd i64) (i i64) (n i64)) -> FnEmit
-    (if (>= i n)
-      st
-      (emit-load-slots-regs (emit-load-slot st (+ rd i) (+ base i)) base rd (+ i 1) n)))
+    (cond
+      ((>= i n) st)
+      ((and (<= (+ i 2) n) (<= (+ base i) 63))
+       (emit-load-slots-regs
+         (emit-w st (enc/ins-ldp (+ rd i) (+ rd (+ i 1)) 21 (+ base i)))
+         base rd (+ i 2) n))
+      (t
+       (emit-load-slots-regs (emit-load-slot st (+ rd i) (+ base i)) base rd (+ i 1) n))))
 
   ;; Move registers [src..src+n-1] into param homes x23..x(22+n).
   (def- emit-mov-regs-to-params ((st FnEmit) (src i64) (i i64) (n i64)) -> FnEmit
@@ -1280,13 +1360,17 @@
 
   ;; Copy staged temp slots [src .. src+n-1] into parameter homes (x23..x28 + stack).
   (def- emit-copy-to-param-homes ((st FnEmit) (src i64) (i i64) (n i64)) -> FnEmit
-    (if (>= i n)
-      st
-      (let ((s1 (if (< i 6)
-                  (emit-load-slot st (+ 23 i) (+ src i))
-                  (let ((t0 (emit-load-slot st 9 (+ src i))))
-                    (emit-store-slot t0 9 (- i 6))))))
-        (emit-copy-to-param-homes s1 src (+ i 1) n))))
+    (cond
+      ((>= i n) st)
+      ((and (<= (+ i 2) n) (<= (+ i 2) 6) (<= (+ src i) 63))
+       (emit-copy-to-param-homes
+         (emit-w st (enc/ins-ldp (+ 23 i) (+ 24 i) 21 (+ src i)))
+         src (+ i 2) n))
+      ((< i 6)
+       (emit-copy-to-param-homes (emit-load-slot st (+ 23 i) (+ src i)) src (+ i 1) n))
+      (t
+       (let ((t0 (emit-load-slot st 9 (+ src i))))
+         (emit-copy-to-param-homes (emit-store-slot t0 9 (- i 6)) src (+ i 1) n)))))
 
   ;; Lower calls using direct register ABI (x0=ctx, x1..xN=args, x(N+1)=err) for arity <= 5.
   (def- lower-call ((fn-idx i64) (args (list fe/MirExpr))
@@ -1450,15 +1534,17 @@
     (let ((k (if (> np 6) 6 np)))
       (- (fxshl 1 k) 1)))
 
-  ;; Load argv[0..n-1] directly into x23..x28 (and stack slots for i >= 6).
+  ;; Load argv[0..n-1] directly into x23..x28 (using LDP pairs) + stack slots for i >= 6.
   (def- emit-copy-argv ((st FnEmit) (i i64) (n i64)) -> FnEmit
-    (if (>= i n)
-      st
-      (let ((s1 (if (< i 6)
-                  (emit-w st (enc/ins-ldr-x (+ 23 i) 1 i))
-                  (let ((t0 (emit-w st (enc/ins-ldr-x 9 1 i))))
-                    (emit-store-slot t0 9 (- i 6))))))
-        (emit-copy-argv s1 (+ i 1) n))))
+    (cond
+      ((>= i n) st)
+      ((and (<= (+ i 2) n) (<= (+ i 2) 6))
+       (emit-copy-argv (emit-w st (enc/ins-ldp (+ 23 i) (+ 24 i) 1 i)) (+ i 2) n))
+      ((< i 6)
+       (emit-copy-argv (emit-w st (enc/ins-ldr-x (+ 23 i) 1 i)) (+ i 1) n))
+      (t
+       (let ((t0 (emit-w st (enc/ins-ldr-x 9 1 i))))
+         (emit-copy-argv (emit-store-slot t0 9 (- i 6)) (+ i 1) n)))))
 
   (def- emit-sp-adj ((st FnEmit) (bytes i64) (is-sub bool)) -> FnEmit
     (if (< bytes 4096)
@@ -1515,7 +1601,8 @@
       (if p3 s6 (emit-w s6 (enc/ins-ldp 27 28 base off2)))))
 
   ;; Emit only referenced shared cold stubs after RET (zero hot-path overhead).
-  ;; Labels: 3=err_ret, 4=trap_inv, 5=trap_ovf, 6=trap_fuel_leave, 7=trap_fuel_noleave, 8=trap_stack_noleave, 10=trap_div0.
+  ;; Labels: 3=err_ret, 4=trap_inv, 5=trap_ovf, 6=trap_fuel_leave, 7=trap_fuel_noleave,
+  ;; 8=trap_stack_noleave, 10=trap_div0.
   (def- emit-ctx-trap-w ((st FnEmit) (code i64)) -> FnEmit
     (let* ((r1 (alloc-lbl st)) (s1 (car r1)) (has-trap (cdr r1))
            (s2 (emit-imm64 s1 9 code))
@@ -1526,36 +1613,25 @@
            (s7 (emit-w s6 (enc/ins-str-w 9 20 0))))
       (emit-w s7 (enc/ins-movz 0 1 0))))
 
+  (def- emit-err-stub ((st FnEmit) (lbl i64) (code i64)) -> FnEmit
+    (let* ((t0 (bind-lbl st lbl))
+           (t1 (emit-imm64 t0 9 code))
+           (t2 (emit-w t1 (enc/ins-str-w 9 20 0)))
+           (t3 (emit-w t2 (enc/ins-movz 0 1 0))))
+      (emit-b t3 1)))
+
   (def- emit-cold-stubs ((st FnEmit) (flags i64) (has-tail bool)) -> FnEmit
     (let* ((s1 (if (= (fxand flags 1) 0)
                  st
                  (emit-b (emit-w (bind-lbl st 3) (enc/ins-movz 0 1 0)) 1)))
-           (s2 (if (= (fxand flags 2) 0)
-                 s1
-                 (let* ((t0 (bind-lbl s1 4))
-                        (t1 (emit-imm64 t0 9 (p/AM-ERR-INVALID)))
-                        (t2 (emit-w t1 (enc/ins-str-w 9 20 0)))
-                        (t3 (emit-w t2 (enc/ins-movz 0 1 0))))
-                   (emit-b t3 1))))
-           (s2b (if (= (fxand flags 4) 0)
-                  s2
-                  (let* ((t0 (bind-lbl s2 5))
-                         (t1 (emit-imm64 t0 9 (p/AM-ERR-OVERFLOW)))
-                         (t2 (emit-w t1 (enc/ins-str-w 9 20 0)))
-                         (t3 (emit-w t2 (enc/ins-movz 0 1 0))))
-                    (emit-b t3 1))))
-           (s3 (if (= (fxand flags 8) 0)
-                 s2b
-                 (let* ((t0 (bind-lbl s2b 10))
-                        (t1 (emit-imm64 t0 9 (p/AM-ERR-DIV-ZERO)))
-                        (t2 (emit-w t1 (enc/ins-str-w 9 20 0)))
-                        (t3 (emit-w t2 (enc/ins-movz 0 1 0))))
-                   (emit-b t3 1))))
+           (s2 (if (= (fxand flags 2) 0) s1 (emit-err-stub s1 4 (p/AM-ERR-INVALID))))
+           (s3 (if (= (fxand flags 4) 0) s2 (emit-err-stub s2 5 (p/AM-ERR-OVERFLOW))))
+           (s3b (if (= (fxand flags 8) 0) s3 (emit-err-stub s3 10 (p/AM-ERR-DIV-ZERO))))
            ;; Fuel exhausted on self-tail backedge (needs depth decrement via .epi).
            (s4 (if (not has-tail)
-                 s3
-                 (let* ((t0 (bind-lbl s3 6))
-                        (t1 (emit-w t0 (enc/ins-str-x 31 19 11))) ; wait: XZR=31!
+                 s3b
+                 (let* ((t0 (bind-lbl s3b 6))
+                        (t1 (emit-w t0 (enc/ins-str-x 31 19 11)))
                         (t2 (emit-ctx-trap-w t1 (p/AM-ERR-FUEL))))
                    (emit-b t2 1))))
            ;; Fuel exhausted on fn entry (depth not yet incremented -> jump to .epi_noleave).

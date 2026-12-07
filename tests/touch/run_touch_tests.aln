@@ -595,6 +595,7 @@
       "tests/touch/test_r79_aot_str_pool.aln"
       "tests/touch/test_wave3_amev_validation.aln"
       "tests/touch/test_aot_arm64_minimal.aln"
+      "tests/touch/test_r80_arm64_m4_fuzz.aln"
       "tests/touch/test_touch_mvc.aln"
       "tests/touch/ui_v1_native_fixture.aln"
       "lib/exp/touch/gen_proto_ids.aln"
@@ -1010,8 +1011,15 @@
          ;; Differential hot-reload rollback, schema-reset, Valgrind & release symbol gate.
          (f26 (diff-reload-suite r15))
          ;; R101: direct ARM64 AOT zero divisors trap AM_ERR_DIV_ZERO and out-of-range literal products stay checked.
-         (f27 (alien-regress r48 "R101 direct ARM64 AOT div-zero/fold parity" "test_r101_aot_arm64_arith_regress")))
-    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 f27))))))))))))))))))))))))))))
+         (f27 (alien-regress r48 "R101 direct ARM64 AOT div-zero/fold parity" "test_r101_aot_arm64_arith_regress"))
+         ;; R80: Milestone 4 adversarial fuzz of inline *, /, %, div-zero (-3),
+         ;; const-fold 59-bit bounds, mob-abs, mob-clamp, pow2 CNEG+AND, pow2 LSL,
+         ;; arity 0..7 calls, XZR/VarReg STP packing and x12..x15 literal cache.
+         (f28 (run "R80 ARM64 AOT Milestone 4 adversarial fuzz"
+                (list "build/alien-run" "--no-cache"
+                      "tests/touch/test_r80_arm64_m4_fuzz.aln"
+                      (cat root "/r80_arm64_m4")))))
+    (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
