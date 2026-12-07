@@ -1872,7 +1872,7 @@
       (xat-p16e-mk-180-defuns (fx+ i 1) n
         (cons (cat "(def f" (str i) " ((x i64)) -> i64 (+ x " (str i) "))") acc1)))))
 
-;; Return 15 static capability, internal-op, and uniqueness rejection cases for pure concurrency forms at a given `-O` level.
+;; Return 17 static capability, internal-op, and uniqueness/borrow rejection cases for pure concurrency forms at a given `-O` level.
 (def xat-p16e-reject-cases-at (opt-flag opt-lbl)
   (list
     (list (cat "p16e_rej_pmapvec_io_" opt-lbl) "(def h (x) !io (print x) x)\n(def f () (pmap-vec h (vec 1 2)))\n" (list opt-flag) (list "Capability error") (cat "Phase16E-rej-pmap-vec-" opt-lbl))
@@ -1888,10 +1888,12 @@
     (list (cat "p16e_rej_int_prun_" opt-lbl) "(def f () (__xa_par_run (vec)))\n" (list opt-flag) (list "Forbidden internal") (cat "Phase16E-rej-int-prun-" opt-lbl))
     (list (cat "p16e_rej_int_fut_" opt-lbl) "(def f () (__xa_future (lambda () 1)))\n" (list opt-flag) (list "Forbidden internal") (cat "Phase16E-rej-int-fut-" opt-lbl))
     (list (cat "p16e_rej_parlet_nonu_" opt-lbl) "(def f () (let ((s (vec 1 2))) (par-let (((v !vec) s)) (at v 0))))\n" (list opt-flag) (list "Uniqueness error") (cat "Phase16E-rej-parlet-nonuniq-" opt-lbl))
-    (list (cat "p16e_rej_parlet_capu_" opt-lbl) "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n" (list opt-flag) (list "cannot consume or update the outer unique variable") (cat "Phase16E-rej-parlet-capuniq-" opt-lbl))
+    (list (cat "p16e_rej_parlet_capu_" opt-lbl) "(def f ((v !vec)) (par-let ((a (funcall (lambda () (at v 0)))) (b 1)) (+ a b)))\n" (list opt-flag) (list "Uniqueness error: cannot capture unique variable in closure: v") (cat "Phase16E-rej-parlet-capuniq-" opt-lbl))
+    (list (cat "p16e_rej_parlet_mutu_" opt-lbl) "(def f ((v !vec)) (par-let ((a (vec-set v 0 9)) (b 1)) (+ (at a 0) b)))\n" (list opt-flag) (list "Borrow error: par-let branch 1 cannot consume or update the outer unique variable v") (cat "Phase16E-rej-parlet-mutuniq-" opt-lbl))
+    (list (cat "p16e_rej_parlet_stou_" opt-lbl) "(def f ((v !vec)) (par-let ((a (len (list v))) (b 1)) (+ a b)))\n" (list opt-flag) (list "cannot consume or update the outer unique variable") (cat "Phase16E-rej-parlet-storeuniq-" opt-lbl))
     (list (cat "p16e_rej_parlet_dup_" opt-lbl) "(def f () (par-let ((x 1) (x 2)) x))\n" (list opt-flag) (list "Duplicate binding") (cat "Phase16E-rej-parlet-dup-" opt-lbl))))
 
-;; Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 30 rejects.
+;; Phase 17E: verify pure-concurrency parity, sandbox futures/fuel, module `par-let` hygiene, 180-defun parallel codegen, and 34 rejects.
 (def xat-check-p16e (cli-bin comp td) (!io !fs !exec)
   (let* ((exp-conc
           (cat "((t t t t) (t t t t) (72 44 72 36 116 36 204) "
