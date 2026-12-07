@@ -1213,9 +1213,14 @@
            (res/Err "crypto: low-order point")
            (res/Ok out))))))
 
-  ;; Derive a 32-byte X25519 public key from a 32-byte private scalar using base point u = 9.
+  ;; Derive a 32-byte X25519 public key from a 32-byte private scalar using base point u = 9 (flat-limb CT comb).
   (def x25519-base ((scalar str)) -> (res/Result str str)
-    (x25519 scalar (cat (bytes-byte 9) (zero-bytes 31))))
+    (if (not (fx= (len scalar) 32))
+      (res/Err "crypto: x25519 requires 32-byte scalar and peer")
+      (let ((out (x25519-base-raw scalar)))
+        (if (ct-eq out (zero-bytes 32))
+          (res/Err "crypto: low-order point")
+          (res/Ok out)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. RFC 8032 Ed25519 (strict canonical S < L, R, A and torsion rejection)
@@ -1309,28 +1314,13 @@
   (def- ed-scalarmult-vartime ((scalar str) (p EdPoint)) -> EdPoint
     (ed-vartime-loop scalar (ed-cached-table p) 63 (ed-identity)))
 
-  ;; Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
-  ;; swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
-  (def- ed-comb-madd ((p EdPoint) (entry (pair (list Field) i64))) -> EdPoint
-    (let* ((n (car entry)) (neg (cdr entry)) (ypx (nth 0 n)) (ymx (nth 1 n)) (t2d (nth 2 n))
-           (qp (fp-select ypx ymx neg)) (qm (fp-select ymx ypx neg)) (qt (fp-select t2d (fp-sub (fp-small 0) t2d) neg))
-           (x1 (edpoint-x p)) (y1 (edpoint-y p)) (z1 (edpoint-z p))
-           (a (fp-mul (fp-sub y1 x1) qm)) (b (fp-mul (fp-add y1 x1) qp)) (c (fp-mul (edpoint-t p) qt))
-           (dd (fp-add z1 z1)) (e (fp-sub b a)) (f (fp-sub dd c)) (g (fp-add dd c)) (h (fp-add b a)))
-      (make-edpoint (fp-mul e f) (fp-mul g h) (fp-mul f g) (fp-mul e h))))
-
-  ;; Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc.
-  (def- ed-comb-loop ((e (i64-vec 64)) (i i64) (acc EdPoint)) -> EdPoint
-    (if (fx> i 63)
-      acc
-      (ed-comb-loop e (fx+ i 2) (ed-comb-madd acc (ed-comb-entry (fxshr i 1) (i64-vec-ref e i))))))
-
-  ;; Fixed-base [s]B for a 32-byte scalar below 2^255 from the compile-time comb: the odd digits, four doublings,
-  ;; then the even digits (64 masked row scans and mixed additions, no secret-dependent branch or index).
+  ;; Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb compile-time comb.
   (def- ed-scalarmult-base ((s str)) -> EdPoint
-    (let* ((e (ed-comb-digits s))
-           (odd (ed-comb-loop e 1 (ed-identity))))
-      (ed-comb-loop e 0 (ed-double (ed-double (ed-double (ed-double odd)))))))
+    (let ((st (ed-comb-mul5 s)))
+      (make-edpoint (make-field (at st 0) (at st 1) (at st 2) (at st 3) (at st 4))
+                    (make-field (at st 5) (at st 6) (at st 7) (at st 8) (at st 9))
+                    (make-field (at st 10) (at st 11) (at st 12) (at st 13) (at st 14))
+                    (make-field (at st 15) (at st 16) (at st 17) (at st 18) (at st 19)))))
 
   ;; Encode an extended Ed25519 point to its canonical 32-byte RFC 8032 representation.
   (def- ed-encode-point ((pt EdPoint)) -> str
@@ -1414,13 +1404,13 @@
     (if (not (fx= (len seed) 32))
       (res/Err "crypto: ed25519 seed must be 32 bytes")
       (let* ((exp (ed-expand-seed seed))
-             (pub (ed-encode-point (ed-scalarmult-base (car exp)))))
+             (pub (ed-base-encode5 (car exp))))
         (res/Ok pub))))
 
   ;; RFC 8032 signature R || S over msg from the clamped scalar a, nonce prefix and encoded public key pub.
   (def- ed-sign-core ((a str) (prefix str) (pub str) (msg str)) -> str
     (let* ((r-sc (ed-reduce64 (sha512 (cat prefix msg))))
-           (r-enc (ed-encode-point (ed-scalarmult-base r-sc)))
+           (r-enc (ed-base-encode5 r-sc))
            (k-sc (ed-reduce64 (sha512 (cat r-enc pub msg)))))
       (cat r-enc (ed-scalar-muladd r-sc k-sc a))))
 
@@ -1430,7 +1420,7 @@
       (res/Err "crypto: ed25519 seed must be 32 bytes")
       (let* ((exp (ed-expand-seed seed))
              (a (car exp)))
-        (res/Ok (ed-sign-core a (cdr exp) (ed-encode-point (ed-scalarmult-base a)) msg)))))
+        (res/Ok (ed-sign-core a (cdr exp) (ed-base-encode5 a) msg)))))
 
   ;; A precomputed Ed25519 signing key from ed25519-expand-key: the clamped scalar a, the nonce prefix and the public
   ;; key, all derived from one seed here (no constructor is exported), so the key can never pair a seed with a
@@ -1443,7 +1433,7 @@
       (res/Err "crypto: ed25519 seed must be 32 bytes")
       (let* ((exp (ed-expand-seed seed))
              (a (car exp)))
-        (res/Ok (make-ed25519key a (cdr exp) (ed-encode-point (ed-scalarmult-base a)))))))
+        (res/Ok (make-ed25519key a (cdr exp) (ed-base-encode5 a))))))
 
   ;; Sign msg with a precomputed key: the same signature as ed25519-sign with one base-point multiplication, not two.
   (def ed25519-sign-expanded ((k Ed25519Key) (msg str)) -> str

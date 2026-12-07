@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 179 fns, 3 structs | 70 effectful]
+// [Alien pure view (ts) | 177 fns, 3 structs | 70 effectful]
 // effects: spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -46,11 +46,6 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
-}
-function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
-  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
-  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
-  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
@@ -141,17 +136,14 @@ export namespace acr_tls {
   }
 
   /**
-   * X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the fixed-base
-   * comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
+   * X25519 base-point multiplication (u = 9) through the birationally equivalent Ed25519 base point: the flat-limb
+   * fixed-base comb gives [k]B and u = (1 + y) / (1 - y) = (Z + Y) / (Z - Y), byte-identical to the ladder on u = 9.
    */
   export function x25519Base(k: string): string {
     if ((!(al_len(k) === 32n))) {
       throw new Error("X25519 requires 32-byte inputs");
     } else {
-      const pt = edScalarmultBase(x25519ClampScalar(k));
-      const y = nth(1n, pt);
-      const z = nth(2n, pt);
-      return fpToBytes(fpMul(fpAdd(z, y), fpInv(fpSub(z, y))));
+      return x25519BaseRaw(k);
     }
   }
 
@@ -596,53 +588,16 @@ export namespace acr_tls {
     return edWindowLoop(scalar, tbl, secret, 63n, edIdentity());
   }
 
-  /**
-   * Add a comb entry (Niels y+x, y-x, 2dxy with z = 1) to an extended point in seven products. A negative digit
-   * swaps y+x with y-x and negates 2dxy under masks, so the sign never selects a branch.
-   */
-  // local
-  function edCombMadd(p: readonly Field[], entry: [readonly Field[], bigint]): readonly Field[] {
-    const n = entry[0];
-    const neg = entry[1];
-    const ypx = nth(0n, n);
-    const ymx = nth(1n, n);
-    const t2d = nth(2n, n);
-    const qp = fpSelect(ypx, ymx, neg);
-    const qm = fpSelect(ymx, ypx, neg);
-    const qt = fpSelect(t2d, fpSub(fpSmall(0n), t2d), neg);
-    const x1 = nth(0n, p);
-    const y1 = nth(1n, p);
-    const z1 = nth(2n, p);
-    const a = fpMul(fpSub(y1, x1), qm);
-    const b = fpMul(fpAdd(y1, x1), qp);
-    const c = fpMul(nth(3n, p), qt);
-    const dd = fpAdd(z1, z1);
-    const e = fpSub(b, a);
-    const f = fpSub(dd, c);
-    const g = fpAdd(dd, c);
-    const h = fpAdd(b, a);
-    return [fpMul(e, f), fpMul(g, h), fpMul(f, g), fpMul(e, h)];
-  }
-
-  /** Add the comb entries of digits i, i+2, .. 63 (row i/2 each) to acc. */
-  // local
-  function edCombLoop(e: bigint[] /* len=64 */, i: bigint, acc: readonly Field[]): readonly Field[] {
-    if ((i > 63n)) {
-      return acc;
-    } else {
-      return edCombLoop(e, al_wrap((i + 2n)), edCombMadd(acc, edCombEntry((i >> 1n), al_vec_ref(e, i))));
-    }
-  }
-
-  /**
-   * Fixed-base [s]B for a 32-byte scalar below 2^255 from the precomputed comb: the odd digits, four doublings,
-   * then the even digits (64 masked lookups and mixed additions, no secret-dependent branch or index).
-   */
+  /** Fixed-base [s]B for a 32-byte scalar below 2^255 from the flat-limb precomputed comb. */
   // local
   function edScalarmultBase(s: string): readonly Field[] {
-    const e = edCombDigits(s);
-    const odd = edCombLoop(e, 1n, edIdentity());
-    return edCombLoop(e, 0n, edPointDouble(edPointDouble(edPointDouble(edPointDouble(odd)))));
+    const st = edCombMul5(s);
+    return [
+      makeField(al_at(st, 0n), al_at(st, 1n), al_at(st, 2n), al_at(st, 3n), al_at(st, 4n)),
+      makeField(al_at(st, 5n), al_at(st, 6n), al_at(st, 7n), al_at(st, 8n), al_at(st, 9n)),
+      makeField(al_at(st, 10n), al_at(st, 11n), al_at(st, 12n), al_at(st, 13n), al_at(st, 14n)),
+      makeField(al_at(st, 15n), al_at(st, 16n), al_at(st, 17n), al_at(st, 18n), al_at(st, 19n))
+    ];
   }
 
   /**
@@ -733,12 +688,12 @@ export namespace acr_tls {
     }
   }
 
-  /** Compute Ed25519 public key from seed with the constant-time base-point multiplication. */
+  /** Compute Ed25519 public key from seed with the constant-time flat-limb base-point multiplication. */
   // local
   function ed25519Pubkey(seed: string): string {
     const expanded = edExpandSecret(seed);
     const a = head(expanded);
-    return edEncodePoint(edScalarmultBase(a));
+    return edBaseEncode5(a);
   }
 
   /** Sign a message with Ed25519 (returns 64-byte signature) from a 32-byte seed. */
@@ -761,10 +716,10 @@ export namespace acr_tls {
     const expanded = edExpandSecret(seed);
     const a = head(expanded);
     const prefix = tail(expanded);
-    const pub_2 = ((pub === null) ? edEncodePoint(edScalarmultBase(a)) : pub);
+    const pub_2 = ((pub === null) ? edBaseEncode5(a) : pub);
     const rHash = sha512((prefix + msg));
     const rSc = edHashToScalar(rHash);
-    const rEnc = edEncodePoint(edScalarmultBase(rSc));
+    const rEnc = edBaseEncode5(rSc);
     const kHash = sha512((rEnc + pub_2 + msg));
     const k = edHashToScalar(kHash);
     const sv = edScalarMuladdCt(rSc, k, a);
