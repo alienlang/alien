@@ -4002,13 +4002,13 @@ def xa_air_l_scan_cmod(cmod0, top_fn, ext_sigs):
                 ), cmod)
             )
 
-# Marks every definition of an `-O2` module for the AIR-L loop pass: field 14 of the definition record is set
-# (`'no-vec` on wasm32, `'acr-preempt` under preemptive ACR, else `t`), and lowering turns it into function attributes.
+# Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
+# else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 def xa_air_l_loop_opt_apply(sd, cmod):
     if (not al_truthy(xa_cmod_o2_p(cmod))):
         return sd
     else:
-        tag = (sym("no-vec") if al_truthy(xa_tgt_wasm_p(xa_cmod_target_desc(cmod))) else (sym("acr-preempt") if al_truthy(xa_cmod_acr_preempt_p(cmod)) else True))
+        tag = (sym("acr-preempt") if al_truthy(xa_cmod_acr_preempt_p(cmod)) else True)
         return cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), tag, None), tail(tail(sd))))
 
 # Tail-recursive definition loop of xa-air-l-loop-opt-apply.

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 206 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2670,14 +2670,23 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 			}(),
 		),
 		"h.arena.exit"(xaBeWasmEmitArenaExit(ins, bi, ii, fx, mc, acc)),
+		("v.add"("v.sub", "v.mul", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xaBeWasmEmitVbin(ins, op, fx, mc, acc)),
+		"v.fma"(xaBeWasmEmitVfma(ins, fx, mc, acc)),
+		"v.broadcast"(xaBeWasmEmitVbcast(ins, fx, mc, acc)),
+		"v.extract"(xaBeWasmEmitVextract(ins, fx, mc, acc)),
+		"v.movemask"(xaBeWasmEmitVmovemask(ins, fx, mc, acc)),
+		"v.widen"(xaBeWasmEmitVwiden(ins, fx, mc, acc)),
+		"v.reduce"(xaBeWasmEmitVreduce(ins, fx, mc, acc)),
 		"v.load"(
 			func() any {
+				_vi := xaBeWasmVinfo(xaAirVDstType(alHead(dsts)))
 				r := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx, mc, acc)
 				return alCons(xaBeWasmSet(d0, 123, fx, xaBeWasmLoadTy("vec", alHead(r))), alTail(r))
 			}(),
 		),
 		"v.store"(
 			func() any {
+				_vi := xaBeWasmVinfo(xaBeWasmVopTy(nth(3, args), fx))
 				r0 := xaBeWasmAddr(nth(1, args), nth(2, args), 16, fx, mc, acc)
 				r1 := xaBeWasmOp(nth(3, args), 123, nil, fx, alTail(r0), alHead(r0))
 				return alCons(xaBeWasmStoreTy("vec", alHead(r1)), alTail(r1))
@@ -3343,27 +3352,92 @@ func xaBeWasmSwitchArms(scrut any, valp any, arms any, dflt any, bi any, d any, 
 
 // Ops the lowering dispatcher implements (used by the fail-closed pre-scan).
 func xaBeWasmOpSupportedP(op any) any {
-	return (alEqual(op, "h.const") ||
-		alEqual(op, "h.refine") ||
-		alEqual(op, "h.clo.new") ||
-		alEqual(op, "h.arena.enter") ||
-		alEqual(op, "h.arena.exit") ||
-		alEqual(op, "h.mv.call") ||
-		alEqual(op, "call") ||
-		alEqual(op, "call.u") ||
-		alEqual(op, "call.rt") ||
-		alEqual(op, "call.clo") ||
-		alEqual(op, "call.ext") ||
-		alEqual(op, "call.ext.raw") ||
-		alEqual(op, "v.load") ||
-		alEqual(op, "v.store") ||
-		alEqual(op, "v.zeroupper") ||
-		((alLen(op) >= 2) &&
-			alEqual(alSub(op, 0, 2), "l.") &&
-			(!(xaAirOpInfo(op) == nil)) &&
-			(!(alEqual(op, "l.alloca.dyn"))) &&
-			(!(alEqual(op, "l.load.vol"))) &&
-			(!(alEqual(op, "l.store.vol")))))
+	return alOr(
+		alEqual(op, "h.const"),
+		func() any {
+			return alOr(
+				alEqual(op, "h.refine"),
+				func() any {
+					return alOr(
+						alEqual(op, "h.clo.new"),
+						func() any {
+							return alOr(
+								alEqual(op, "h.arena.enter"),
+								func() any {
+									return alOr(
+										alEqual(op, "h.arena.exit"),
+										func() any {
+											return alOr(
+												alEqual(op, "h.mv.call"),
+												func() any {
+													return alOr(
+														alEqual(op, "call"),
+														func() any {
+															return alOr(
+																alEqual(op, "call.u"),
+																func() any {
+																	return alOr(
+																		alEqual(op, "call.rt"),
+																		func() any {
+																			return alOr(
+																				alEqual(op, "call.clo"),
+																				func() any {
+																					return alOr(
+																						alEqual(op, "call.ext"),
+																						func() any {
+																							return alOr(
+																								alEqual(op, "call.ext.raw"),
+																								func() any {
+																									return alOr(
+																										alEqual(op, "v.load"),
+																										func() any {
+																											return alOr(
+																												alEqual(op, "v.store"),
+																												func() any {
+																													return alOr(
+																														alEqual(op, "v.zeroupper"),
+																														func() any {
+																															return alOr(
+																																xaBeWasmSimdOpP(op),
+																																func() any {
+																																	return ((alLen(op) >= 2) &&
+																																		alEqual(alSub(op, 0, 2), "l.") &&
+																																		(!(xaAirOpInfo(op) == nil)) &&
+																																		(!(alEqual(op, "l.alloca.dyn"))) &&
+																																		(!(alEqual(op, "l.load.vol"))) &&
+																																		(!(alEqual(op, "l.store.vol"))))
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
@@ -3413,6 +3487,8 @@ func xaBeWasmUnsupInsts(insts any, i any, n any, mc any) any {
 		m := func() any {
 			if (!alTruthy(xaBeWasmOpSupportedP(op))) {
 				return alCat("AIR-L op ", op)
+			} else if ((alEqual(op, "v.load") || alEqual(op, "v.store")) && alTruthy(xaBeWasmVWideP(args))) {
+				return alCat(op, " of a vector that is not 128 bits wide")
 			} else if (alEqual(op, "l.fence") && alTruthy(xaAirVIoFenceOrd(args, xaAirInstAttrs(ins)))) {
 				return "native hardware I/O fence"
 			} else if alEqual(op, "call.ext.raw") {
@@ -4106,5 +4182,465 @@ func xaBeWasmCompileFns(fns any, dm any, flm any, rtP any, mc any, acc any) any 
 		r := xaBeWasmCompileFn(alHead(fns), dm, flm, rtP, mc)
 		return xaBeWasmCompileFns(alTail(fns), dm, flm, rtP, alTail(r), alCons(alHead(r), acc))
 	}
+}
+
+// (ety lanes lane-bytes bytes) of a 16-byte AIR vector type, failing closed on any other type or width: wasm32
+// SIMD128 has only 128-bit vectors (256-bit AIR vectors are x86-64 AVX only).
+func xaBeWasmVinfo(vty any) any {
+	if (pairp(vty) && alEq(alHead(vty), alSym("vec")) && (nth(3, xaBeA64VecInfo(vty)) == 16)) {
+		return xaBeA64VecInfo(vty)
+	} else {
+		panic(alCat("unsupported on wasm32: ", alCat(formatSexp(vty), " is not a 128-bit vector type")))
+	}
+}
+
+// Declared AIR type of operand op (a vector variable's (vec T N) type).
+func xaBeWasmVopTy(op any, fx any) any {
+	return xaAirVOpType(op, alGet(fx, "valtbl"))
+}
+
+// Whether a lane element type is f32 or f64.
+func xaBeWasmVflP(ety any) any {
+	return (alEqual(ety, "f32") || alEqual(ety, "f64"))
+}
+
+// SIMD128 sub-opcode of a lane-wise binary AIR op on element type ety, or nil where the op needs an expansion
+// (float and i64 min/max, i8 multiply). Integer compares and min/max are signed.
+func xaBeWasmVbinCode(op any, ety any) any {
+	k := func() any {
+		if alEqual(ety, "i8") {
+			return 0
+		} else if alEqual(ety, "i16") {
+			return 1
+		} else if alEqual(ety, "i32") {
+			return 2
+		} else if alEqual(ety, "i64") {
+			return 3
+		} else if alEqual(ety, "f32") {
+			return 4
+		} else {
+			return 5
+		}
+	}()
+	return xaBeWasmStrCase(
+		op,
+		"v.add"(nth(k, []any{110, 142, 174, 206, 228, 240})),
+		"v.sub"(nth(k, []any{113, 145, 177, 209, 229, 241})),
+		"v.mul"(nth(k, []any{nil, 149, 181, 213, 230, 242})),
+		"v.cmpeq"(nth(k, []any{35, 45, 55, 214, 65, 71})),
+		"v.cmpgt"(nth(k, []any{39, 49, 59, 217, 68, 74})),
+		"v.min"(nth(k, []any{118, 150, 182, nil, nil, nil})),
+		"v.max"(nth(k, []any{120, 152, 184, nil, nil, nil})),
+		"v.and"(78),
+		"v.or"(80),
+		"v.xor"(81),
+		else_(nil),
+	)
+}
+
+// Push vector operands x then y and apply SIMD128 sub-opcode code. Returns (acc . mc).
+func xaBeWasmVpush2(x any, y any, code any, fx any, mc any, acc any) any {
+	r0 := xaBeWasmOp(x, 123, nil, fx, mc, acc)
+	r1 := xaBeWasmOp(y, 123, nil, fx, alTail(r0), alHead(r0))
+	return alCons(xaObjWasmSimd(code, alHead(r1)), alTail(r1))
+}
+
+// pmin/pmax sub-opcode for f32/f64 lanes, applied to (b, a): pmin(b, a) = (a < b) ? a : b and pmax(b, a) =
+// (a > b) ? a : b, exactly AIR float v.min/v.max (b on NaN or equal lanes, like minps/maxps with a as destination).
+func xaBeWasmVfmmCode(minP any, ety any) any {
+	if alEqual(ety, "f32") {
+		if alTruthy(minP) {
+			return 234
+		} else {
+			return 235
+		}
+	} else if alTruthy(minP) {
+		return 246
+	} else {
+		return 247
+	}
+}
+
+// i64x2 signed min/max: v128.bitselect(a, b, i64x2.gt_s(b, a)) for min, bitselect(a, b, gt_s(a, b)) for max.
+func xaBeWasmEmitVI64mm(minP any, a any, b any, fx any, mc any, acc any) any {
+	r0 := xaBeWasmOp(a, 123, nil, fx, mc, acc)
+	r1 := xaBeWasmOp(b, 123, nil, fx, alTail(r0), alHead(r0))
+	r2 := func() any { if alTruthy(minP) { return xaBeWasmVpush2(b, a, 217, fx, alTail(r1), alHead(r1)) }; return xaBeWasmVpush2(a, b, 217, fx, alTail(r1), alHead(r1)) }()
+	return alCons(xaObjWasmSimd(82, alHead(r2)), alTail(r2))
+}
+
+// i8x16 wrapping multiply: the even (low) bytes of the i16x8.extmul_low/high_i8x16_s products, by one shuffle.
+func xaBeWasmEmitVI8mul(a any, b any, fx any, mc any, acc any) any {
+	r0 := xaBeWasmVpush2(a, b, 156, fx, mc, acc)
+	r1 := xaBeWasmVpush2(a, b, 157, fx, alTail(r0), alHead(r0))
+	return alCons(xaObjWasmSimdBytes(
+		13,
+		[]any{0, 2, 4, 6, 8, 10, 12, 14, 16, 18, 20, 22, 24, 26, 28, 30},
+		alHead(r1),
+	), alTail(r1))
+}
+
+// Lower a lane-wise binary v.* op (add sub mul min max and or xor cmpeq cmpgt) into its v128 destination, keeping
+// the exact AIR operand order of every float op so NaN payload selection matches the scalar -O1 code.
+func xaBeWasmEmitVbin(ins any, op any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	a := nth(0, args)
+	b := nth(1, args)
+	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
+	ety := nth(0, xaBeWasmVinfo(xaBeWasmVopTy(a, fx)))
+	code := xaBeWasmVbinCode(op, ety)
+	mm := (alEqual(op, "v.min") || alEqual(op, "v.max"))
+	r := func() any {
+		if (!(code == nil)) {
+			return xaBeWasmVpush2(a, b, code, fx, mc, acc)
+		} else if (alTruthy(mm) && alTruthy(xaBeWasmVflP(ety))) {
+			return xaBeWasmVpush2(b, a, xaBeWasmVfmmCode(alEqual(op, "v.min"), ety), fx, mc, acc)
+		} else if (alTruthy(mm) && alEqual(ety, "i64")) {
+			return xaBeWasmEmitVI64mm(alEqual(op, "v.min"), a, b, fx, mc, acc)
+		} else if (alEqual(op, "v.mul") && alEqual(ety, "i8")) {
+			return xaBeWasmEmitVI8mul(a, b, fx, mc, acc)
+		} else {
+			panic(alCat("unsupported on wasm32: ", alCat(op, alCat(" on ", ety))))
+		}
+	}()
+	return alCons(xaBeWasmSet(d0, 123, fx, alHead(r)), alTail(r))
+}
+
+// Push lane k of float vector op as an f64 (f32 lanes promoted exactly). Returns (acc . mc).
+func xaBeWasmVlaneF64(op any, ety any, k any, fx any, mc any, acc any) any {
+	r := xaBeWasmOp(op, 123, nil, fx, mc, acc)
+	return alCons(func() any { if alEqual(ety, "f32") { return alCons(187, xaObjWasmSimdLane(31, k, alHead(r))) }; return xaObjWasmSimdLane(33, k, alHead(r)) }(), alTail(r))
+}
+
+// Push lane k of integer vector op as an i64, sign-extended from the lane width. Returns (acc . mc).
+func xaBeWasmVlaneI64(op any, ety any, k any, fx any, mc any, acc any) any {
+	r := xaBeWasmOp(op, 123, nil, fx, mc, acc)
+	return alCons(xaBeWasmStrCase(
+		ety,
+		"i8"(alCons(172, xaObjWasmSimdLane(21, k, alHead(r)))),
+		"i16"(alCons(172, xaObjWasmSimdLane(24, k, alHead(r)))),
+		"i32"(alCons(172, xaObjWasmSimdLane(27, k, alHead(r)))),
+		else_(xaObjWasmSimdLane(29, k, alHead(r))),
+	), alTail(r))
+}
+
+// Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
+// (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
+func xaBeWasmVfmaLanes(args any, ety any, k any, n any, fx any, mc any, acc any) any {
+	if (k >= n) {
+		return alCons(acc, mc)
+	} else {
+		f32p := alEqual(ety, "f32")
+		ra := xaBeWasmVlaneF64(nth(0, args), ety, k, fx, mc, acc)
+		rb := xaBeWasmVlaneF64(nth(1, args), ety, k, fx, alTail(ra), alHead(ra))
+		rc := xaBeWasmVlaneF64(nth(2, args), ety, k, fx, alTail(rb), alHead(rb))
+		a1 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_fma", alTail(rc))), alHead(rc))
+		a2 := xaObjWasmSimdLane(
+			func() any { if alTruthy(f32p) { return 32 }; return 34 }(),
+			k,
+			func() any { if alTruthy(f32p) { return alCons(182, a1) }; return a1 }(),
+		)
+		return xaBeWasmVfmaLanes(args, ety, alWrap((k + 1)), n, fx, alTail(rc), a2)
+	}
+}
+
+// Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane.
+func xaBeWasmEmitVfma(ins any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
+	vi := xaBeWasmVinfo(xaBeWasmVopTy(nth(0, args), fx))
+	ety := nth(0, vi)
+	r := func() any {
+		if alTruthy(xaBeWasmVflP(ety)) {
+			r0 := xaBeWasmOp(nth(0, args), 123, nil, fx, mc, acc)
+			return xaBeWasmVfmaLanes(args, ety, 0, nth(1, vi), fx, alTail(r0), alHead(r0))
+		} else {
+			r0 := func() any { if alEqual(ety, "i8") { return xaBeWasmEmitVI8mul(nth(0, args), nth(1, args), fx, mc, acc) }; return xaBeWasmVpush2(nth(0, args), nth(1, args), xaBeWasmVbinCode("v.mul", ety), fx, mc, acc) }()
+			r1 := xaBeWasmOp(nth(2, args), 123, nil, fx, alTail(r0), alHead(r0))
+			return alCons(xaObjWasmSimd(xaBeWasmVbinCode("v.add", ety), alHead(r1)), alTail(r1))
+		}
+	}()
+	return alCons(xaBeWasmSet(d0, 123, fx, alHead(r)), alTail(r))
+}
+
+// Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes).
+func xaBeWasmVconstRep(v any, eb any, n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaBeWasmVconstRep(v, eb, alWrap((n - 1)), xaObjWasmLe(v, eb, acc))
+	}
+}
+
+// Lower v.broadcast: an integer immediate on integer lanes becomes v128.const (the low lane bits of the value), any
+// other source a splat (i64 sources wrapped to i32 for i8/i16/i32 lanes, which keeps the low lane bits exactly).
+func xaBeWasmEmitVbcast(ins any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	hasTy := alEq(xaAirVOpTag(alHead(args)), alSym("imm-type"))
+	src := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()
+	d := alHead(xaAirInstDsts(ins))
+	vi := xaBeWasmVinfo(func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return xaAirVDstType(d) }())
+	ety := nth(0, vi)
+	fl := xaBeWasmVflP(ety)
+	r := func() any {
+		if (alEq(xaAirVOpTag(src), alSym("imm-i")) && (!alTruthy(fl))) {
+			return alCons(xaBeWasmVconstRep(xaAirVOpArg1(src), nth(2, vi), nth(1, vi), xaObjWasmSimd(12, acc)), mc)
+		} else {
+			r0 := xaBeWasmOp(
+				src,
+				func() any {
+					if alEqual(ety, "f64") {
+						return 124
+					} else if alEqual(ety, "f32") {
+						return 125
+					} else {
+						return 126
+					}
+				}(),
+				nil,
+				fx,
+				mc,
+				acc,
+			)
+			a0 := func() any { if (alTruthy(fl) || alEqual(ety, "i64")) { return alHead(r0) }; return alCons(167, alHead(r0)) }()
+			return alCons(xaObjWasmSimd(
+				xaBeWasmStrCase(ety, "i8"(15), "i16"(16), "i32"(17), "i64"(18), "f32"(19), else_(20)),
+				a0,
+			), alTail(r0))
+		}
+	}()
+	return alCons(xaBeWasmSet(xaAirVDstName(d), 123, fx, alHead(r)), alTail(r))
+}
+
+// Lower v.extract of scalar lane k: integer lanes sign-extended into the i64 local (the canonical narrow form, as
+// AArch64 SMOV), float lanes into their f32/f64 local. Vector-part extraction needs a 256-bit source and fails closed.
+func xaBeWasmEmitVextract(ins any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	rem := func() any { if alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")) { return alTail(args) }; return args }()
+	src := nth(0, rem)
+	k := xaAirVOpArg1(nth(1, rem))
+	d := alHead(xaAirInstDsts(ins))
+	vi := xaBeWasmVinfo(xaBeWasmVopTy(src, fx))
+	ety := nth(0, vi)
+	chk := func() any { if (pairp(xaAirVDstType(d)) || (!numberp(k)) || (k < 0) || (k >= nth(1, vi))) { return func() any { panic(alCat("unsupported on wasm32: v.extract lane ", formatSexp(nth(1, rem)))) }() }; return true }()
+	r := func() any { if alTruthy(xaBeWasmVflP(ety)) { return xaBeWasmOp(src, 123, nil, fx, mc, acc) }; return xaBeWasmVlaneI64(src, ety, k, fx, mc, acc) }()
+	pr := func() any {
+		if alEqual(ety, "f32") {
+			return alCons(125, xaObjWasmSimdLane(31, k, alHead(r)))
+		} else if alEqual(ety, "f64") {
+			return alCons(124, xaObjWasmSimdLane(33, k, alHead(r)))
+		} else {
+			return alCons(126, alHead(r))
+		}
+	}()
+	return alCons(xaBeWasmSet(xaAirVDstName(d), alHead(pr), fx, alTail(pr)), alTail(r))
+}
+
+// Lower v.movemask: the lane sign bits in lane order (bit i from lane i, like pmovmskb / movmskps) through
+// i8x16/i16x8/i32x4/i64x2.bitmask, zero-extended to the i64 destination.
+func xaBeWasmEmitVmovemask(ins any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	src := func() any { if alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")) { return nth(1, args) }; return alHead(args) }()
+	ety := nth(0, xaBeWasmVinfo(xaBeWasmVopTy(src, fx)))
+	code := func() any {
+		if alEqual(ety, "i8") {
+			return 100
+		} else if alEqual(ety, "i16") {
+			return 132
+		} else if (alEqual(ety, "i32") || alEqual(ety, "f32")) {
+			return 164
+		} else {
+			return 196
+		}
+	}()
+	r := xaBeWasmOp(src, 123, nil, fx, mc, acc)
+	return alCons(xaBeWasmSet(
+		xaAirVDstName(alHead(xaAirInstDsts(ins))),
+		126,
+		fx,
+		alCons(173, xaObjWasmSimd(code, alHead(r))),
+	), alTail(r))
+}
+
+// Lower v.widen of the low lanes to double width (the verified forms): i64x2.extend_low_i32x4_s for i32 -> i64 and
+// f64x2.promote_low_f32x4 for f32 -> f64.
+func xaBeWasmEmitVwiden(ins any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	hasTy := alEq(xaAirVOpTag(alHead(args)), alSym("imm-type"))
+	src := func() any { if alTruthy(hasTy) { return nth(1, args) }; return alHead(args) }()
+	d := alHead(xaAirInstDsts(ins))
+	dety := nth(
+		0,
+		xaBeWasmVinfo(func() any { if alTruthy(hasTy) { return xaAirVOpArg1(alHead(args)) }; return xaAirVDstType(d) }()),
+	)
+	sety := nth(0, xaBeWasmVinfo(xaBeWasmVopTy(src, fx)))
+	code := func() any {
+		if (alEqual(dety, "i64") && alEqual(sety, "i32")) {
+			return 199
+		} else if (alEqual(dety, "f64") && alEqual(sety, "f32")) {
+			return 95
+		} else {
+			panic(alCat("unsupported on wasm32: v.widen ", alCat(sety, alCat(" -> ", dety))))
+		}
+	}()
+	r := xaBeWasmOp(src, 123, nil, fx, mc, acc)
+	return alCons(xaBeWasmSet(xaAirVDstName(d), 123, fx, xaObjWasmSimd(code, alHead(r))), alTail(r))
+}
+
+// Fold integer lanes k..n-1 of src into the i64 accumulator local tb with reduction rop (min/max select the lane
+// on lane < acc / lane > acc, as the AArch64 csel fold).
+func xaBeWasmVredI(rop any, src any, ety any, k any, n any, fx any, mc any, acc any) any {
+	if (k >= n) {
+		return alCons(acc, mc)
+	} else {
+		tb := alGet(fx, "tb")
+		tc := alGet(fx, "tc")
+		r := xaBeWasmVlaneI64(src, ety, k, fx, mc, acc)
+		a1 := func() any {
+			if (alEqual(rop, "min") || alEqual(rop, "max")) {
+				return xaBeWasmAsm(
+					alHead(r),
+					lset(tc),
+					lget(tc),
+					lget(tb),
+					lget(tc),
+					lget(tb),
+					op(func() any { if alEqual(rop, "min") { return 83 }; return 85 }()),
+					select_(),
+					lset(tb),
+				)
+			} else {
+				return xaBeWasmAsm(
+					alHead(r),
+					lget(tb),
+					op(
+						xaBeWasmStrCase(
+							rop,
+							"mul"(126),
+							"and"(131),
+							"or"(132),
+							"xor"(133),
+							"add"(124),
+							else_(func() any { panic(alCat("unsupported on wasm32: v.reduce ", rop)) }()),
+						),
+					),
+					lset(tb),
+				)
+			}
+		}()
+		return xaBeWasmVredI(rop, src, ety, alWrap((k + 1)), n, fx, alTail(r), a1)
+	}
+}
+
+// Fold float lanes k..n-1 of src into the f64 accumulator local tf: add/mul in lane order, min/max keeping a NaN
+// accumulator, else taking a NaN lane, else the ordered min/max (the AArch64 kit's fold, bit for bit).
+func xaBeWasmVredF(rop any, src any, ety any, k any, n any, fx any, mc any, acc any) any {
+	if (k >= n) {
+		return alCons(acc, mc)
+	} else {
+		tf := alGet(fx, "tf")
+		tf2 := alGet(fx, "tf2")
+		r := xaBeWasmVlaneF64(src, ety, k, fx, mc, acc)
+		a1 := func() any {
+			if (alEqual(rop, "min") || alEqual(rop, "max")) {
+				return xaBeWasmAsm(
+					alHead(r),
+					lset(tf2),
+					lget(tf),
+					lget(tf2),
+					lget(tf),
+					lget(tf),
+					op(98),
+					lget(tf),
+					lget(tf2),
+					op(func() any { if alEqual(rop, "min") { return 101 }; return 102 }()),
+					op(114),
+					select_(),
+					lset(tf),
+				)
+			} else {
+				return xaBeWasmAsm(
+					alHead(r),
+					lset(tf2),
+					lget(tf),
+					lget(tf2),
+					op(
+						xaBeWasmStrCase(
+							rop,
+							"mul"(162),
+							"add"(160),
+							else_(func() any { panic(alCat("unsupported on wasm32: v.reduce ", rop)) }()),
+						),
+					),
+					lset(tf),
+				)
+			}
+		}()
+		return xaBeWasmVredF(rop, src, ety, alWrap((k + 1)), n, fx, alTail(r), a1)
+	}
+}
+
+// Lower v.reduce (add mul and or xor min max, default add) of all lanes in lane order: integer lanes in i64 then
+// wrapped to the lane width, float lanes in f64 with one final rounding for f32.
+func xaBeWasmEmitVreduce(ins any, fx any, mc any, acc any) any {
+	args := xaAirInstArgs(ins)
+	hasRop := alEq(xaAirVOpTag(alHead(args)), alSym("imm-sym"))
+	rop := func() any { if alTruthy(hasRop) { return stringDowncase(alStr(xaAirVOpArg1(alHead(args)))) }; return "add" }()
+	rem := func() any { if alTruthy(hasRop) { return alTail(args) }; return args }()
+	src := func() any { if alEq(xaAirVOpTag(alHead(rem)), alSym("imm-type")) { return nth(1, rem) }; return alHead(rem) }()
+	vi := xaBeWasmVinfo(xaBeWasmVopTy(src, fx))
+	ety := nth(0, vi)
+	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
+	if alTruthy(xaBeWasmVflP(ety)) {
+		tf := alGet(fx, "tf")
+		r0 := xaBeWasmVlaneF64(src, ety, 0, fx, mc, acc)
+		r1 := xaBeWasmVredF(rop, src, ety, 1, nth(1, vi), fx, alTail(r0), xaObjWasmLocalSet(tf, alHead(r0)))
+		a2 := xaObjWasmLocalGet(tf, alHead(r1))
+		return alCons(func() any { if alEqual(ety, "f32") { return xaBeWasmSet(d0, 125, fx, alCons(182, a2)) }; return xaBeWasmSet(d0, 124, fx, a2) }(), alTail(r1))
+	} else {
+		tb := alGet(fx, "tb")
+		r0 := xaBeWasmVlaneI64(src, ety, 0, fx, mc, acc)
+		r1 := xaBeWasmVredI(rop, src, ety, 1, nth(1, vi), fx, alTail(r0), xaObjWasmLocalSet(tb, alHead(r0)))
+		return alCons(xaBeWasmSet(d0, 126, fx, xaBeWasmWrap(ety, xaObjWasmLocalGet(tb, alHead(r1)))), alTail(r1))
+	}
+}
+
+// SIMD128-lowered v.* ops beyond v.load / v.store / v.zeroupper (used by the fail-closed pre-scan).
+func xaBeWasmSimdOpP(op any) any {
+	return (alEqual(op, "v.add") ||
+		alEqual(op, "v.sub") ||
+		alEqual(op, "v.mul") ||
+		alEqual(op, "v.min") ||
+		alEqual(op, "v.max") ||
+		alEqual(op, "v.and") ||
+		alEqual(op, "v.or") ||
+		alEqual(op, "v.xor") ||
+		alEqual(op, "v.cmpeq") ||
+		alEqual(op, "v.cmpgt") ||
+		alEqual(op, "v.fma") ||
+		alEqual(op, "v.broadcast") ||
+		alEqual(op, "v.extract") ||
+		alEqual(op, "v.movemask") ||
+		alEqual(op, "v.widen") ||
+		alEqual(op, "v.reduce"))
+}
+
+// Whether a v.load / v.store names a vector type (its leading imm-type) other than 16 bytes, which SIMD128 cannot
+// access in one v128 load or store.
+func xaBeWasmVWideP(args any) any {
+	return alAnd(
+		pairp(args),
+		func() any {
+			return alAnd(
+				alEq(xaAirVOpTag(alHead(args)), alSym("imm-type")),
+				func() any {
+					return func() any {
+						ty := xaAirVOpArg1(alHead(args))
+						return (!(pairp(ty) && alEq(alHead(ty), alSym("vec")) && (nth(3, xaBeA64VecInfo(ty)) == 16)))
+					}()
+				},
+			)
+		},
+	)
 }
 

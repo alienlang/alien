@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 146 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 150 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -326,6 +326,21 @@ pub fn xa_obj_wasm_memory_grow(acc: Val) -> Val {
 /// Emit a 0xFC-prefixed opcode (saturating truncation and bulk memory) with sub-opcode `sub`.
 pub fn xa_obj_wasm_fc(sub: Val, acc: Val) -> Val {
     xa_obj_wasm_uleb(sub, cons(252, acc))
+}
+
+/// Emit a 0xFD-prefixed SIMD128 opcode with sub-opcode `sub` (ULEB-encoded, so sub-opcodes >= 128 take two bytes).
+pub fn xa_obj_wasm_simd(sub: Val, acc: Val) -> Val {
+    xa_obj_wasm_uleb(sub, cons(253, acc))
+}
+
+/// Emit a SIMD128 lane instruction (`extract_lane` / `replace_lane`) with its one-byte lane index.
+pub fn xa_obj_wasm_simd_lane(sub: Val, lane: Val, acc: Val) -> Val {
+    cons((lane & 255), xa_obj_wasm_simd(sub, acc))
+}
+
+/// Emit `v128.const` (or `i8x16.shuffle` when sub is 13) followed by the 16 raw immediate bytes of list bs.
+pub fn xa_obj_wasm_simd_bytes(sub: Val, bs: Val, acc: Val) -> Val {
+    xa_obj_wasm_bs(bs, xa_obj_wasm_simd(sub, acc))
 }
 
 /// Emit `memory.copy 0 0`.
@@ -712,7 +727,27 @@ pub fn xa_obj_wasm_pp_copy_lebs(xs: Val, k: Val, acc: Val) -> Val {
     }
 }
 
-/// Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (v128 load/store) instruction.
+/// Copy the immediates after the sub-opcode of a 0xFD SIMD128 instruction: a memarg (2 LEBs) for the loads and
+/// stores 0..11 and 92..93, a memarg plus a lane byte for the lane loads/stores 84..91, 16 raw bytes for `v128.const`
+/// (12) and `i8x16.shuffle` (13), a lane byte for `extract_lane`/`replace_lane` (21..34), and none for the rest.
+pub fn xa_obj_wasm_pp_copy_simd(sub: Val, xs: Val, acc: Val) -> Val {
+    if ((sub <= 11) || (sub == 92) || (sub == 93)) {
+        xa_obj_wasm_pp_copy_lebs(xs, 2, acc)
+    } else if ((sub == 12) || (sub == 13)) {
+        xa_obj_wasm_pp_copy_n(xs, 16, acc)
+    } else if ((sub >= 21) && (sub <= 34)) {
+        xa_obj_wasm_pp_copy_n(xs, 1, acc)
+    } else if ((sub >= 84) && (sub <= 91)) {
+        let r = xa_obj_wasm_pp_copy_lebs(xs, 2, acc);
+        xa_obj_wasm_pp_copy_n(head(r), 1, tail(r))
+    } else if (sub <= 255) {
+        cons(xs, acc)
+    } else {
+        panic!("{}", concat("xa-obj-wasm: undecodable SIMD128 opcode ", sub.to_string()));
+    }
+}
+
+/// Copy the immediates of a 0xFC (bulk memory, saturating truncation) or 0xFD (SIMD128) instruction.
 pub fn xa_obj_wasm_pp_copy_prefixed(op: Val, xs: Val, acc: Val) -> Val {
     let sv = xa_obj_wasm_pp_uleb(xs, 0, 1);
     let sub = head(sv);
@@ -728,8 +763,8 @@ pub fn xa_obj_wasm_pp_copy_prefixed(op: Val, xs: Val, acc: Val) -> Val {
         xa_obj_wasm_pp_copy_n(head(r), 2, tail(r))
     } else if ((op == 252) && (sub == 11)) {
         xa_obj_wasm_pp_copy_n(head(r), 1, tail(r))
-    } else if ((op == 253) && (sub <= 11)) {
-        xa_obj_wasm_pp_copy_lebs(head(r), 2, tail(r))
+    } else if (op == 253) {
+        xa_obj_wasm_pp_copy_simd(sub, head(r), tail(r))
     } else {
         panic!("{}", concat("xa-obj-wasm: undecodable prefixed opcode ", op.to_string(), " ", sub.to_string()));
     }
@@ -1513,6 +1548,31 @@ pub fn xa_obj_wasm_pp_selftest() -> Val {
             vec![32, 0, 33, 1, 66, 5, 34, 2, 32, 1, 124, 26]
         ],
         vec![
+            "simd-const",
+            xa_obj_wasm_pp_run(vec![253, 12, 33, 0, 32, 0, 34, 1, 33, 1, 32, 1, 33, 2, 32, 2, 34, 3, 26], None),
+            vec![253, 12, 33, 0, 32, 0, 34, 1, 33, 1, 32, 1, 33, 2, 32, 2, 34, 3, 26]
+        ],
+        vec![
+            "simd-lane",
+            xa_obj_wasm_pp_run(vec![32, 0, 253, 27, 32, 33, 1, 32, 1, 26], None),
+            vec![32, 0, 253, 27, 32, 26]
+        ],
+        vec![
+            "simd-wide-sub",
+            xa_obj_wasm_pp_run(vec![32, 0, 32, 1, 253, 174, 1, 33, 2, 32, 2, 26], None),
+            vec![32, 0, 32, 1, 253, 174, 1, 26]
+        ],
+        vec![
+            "simd-memarg",
+            xa_obj_wasm_pp_run(vec![32, 0, 253, 0, 4, 33, 33, 1, 32, 1, 26], None),
+            vec![32, 0, 253, 0, 4, 33, 26]
+        ],
+        vec![
+            "simd-load-lane",
+            xa_obj_wasm_pp_run(vec![32, 0, 32, 1, 253, 84, 0, 0, 32, 33, 2, 32, 2, 26], None),
+            vec![32, 0, 32, 1, 253, 84, 0, 0, 32, 26]
+        ],
+        vec![
             "shake-ref-func",
             nth(
                 2,
@@ -1574,7 +1634,7 @@ pub fn xa_obj_wasm_pp_copy_selftest() -> Val {
 pub fn xa_obj_wasm_pp_selftest_cli() -> Val {
     let bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest());
     if bad.is_none() {
-        print("[PASS] wasm body post-pass self-test (29 cases)");
+        print("[PASS] wasm body post-pass self-test (34 cases)");
         0
     } else {
         panic!("{}", concat("wasm body post-pass self-test failed: ", format_sexp(bad)));

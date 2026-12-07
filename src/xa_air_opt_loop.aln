@@ -2422,8 +2422,8 @@
           (list fn done cnt)
           (xa-air-opt-loop-phase kind (nth 0 r) (nth 1 r) (if (nth 2 r) (fx+ cnt 1) cnt) (fx- left 1)))))))
 
-;; Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped on targets without 128-bit SIMD such as
-;; wasm32, marked `no-loop-vec`), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
+;; Runs nested fact propagation, BCE, 128-bit SIMD vectorization (skipped for functions marked `no-loop-vec`; every
+;; target, wasm32 SIMD128 included, lowers the vector ops), multi-latch BCE (only when vectorization, whose two-latch trace and SLP forms
 ;; serve those loops better, rewrote nothing), strength-reduction and unrolling phases: returns (fn count).
 (def xa-air-opt-loop-phases (fn)
   (let* ((f0 (xa-air-opt-loop-prop-facts fn))
