@@ -106,6 +106,25 @@
          (ok (and made (fx= (at r 0) 0) (tk/has-output-line (at r 1) "alienmvc_board self-test: PASS"))))
     (report "board -- --self-test" ok r failed)))
 
+;; Compile the SaaS showcase example and run its full Wave 6.5 self-test.
+(def- run-saas ((env runner) (dir str) (failed i64)) -> i64 (!io !fs !exec !try)
+  (let* ((root (sh/path-join dir "saas")) (made (sys-mkdir root)) (exe (sh/path-join root "saas"))
+         (built (alien env nil (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_saas.aln" "--out-elf" exe)))
+         (r (if (fx= (at built 0) 0)
+              (timed env (list (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1")) (list exe "--" "--self-test"))
+              built))
+         (ok (and made (fx= (at r 0) 0) (tk/has-output-line (at r 1) "alienmvc_saas self-test: PASS"))))
+    (report "saas -- --self-test" ok r failed)))
+
+;; Run the Wave 6.5 SaaS integration suite with loopback webhook testing enabled.
+(def- run-w65-saas ((env runner) (dir str) (opt str) (failed i64)) -> i64 (!io !fs !exec !try)
+  (let* ((root (sh/path-join dir (cat "acr-" opt "-w65-saas"))) (made (sys-mkdir root))
+         (r (alien env (list (cons "ALIEN_MVC_TEST_DIR" root)
+                             (cons "ALIEN_MVC_TEST_SECRET" "fullstack-env-fixture-not-for-production")
+                             (cons "ALIEN_WEBHOOK_ALLOW_LOOPBACK_TEST" "1"))
+              (list "--acr" "--strict-types" opt "--file" "tests/mvc/mvc_w65_saas_test.aln" "--run" "main"))))
+    (report (cat "mvc_w65_saas_test --acr " opt) (and made (success-42 r)) r failed)))
+
 ;; Use the same bounded entrypoint for the CLI's generated-project and preview tests.
 (def- run-cli ((env runner) (failed i64)) -> i64 (!io !exec)
   (let ((r (timed env nil (list (sh/path-join (at env 0) "build/alien-run") "--lib-dir" "lib" "tests/mvc/mvc_cli_test.aln"))))
@@ -228,8 +247,10 @@
              (u1 (run-acr env dir "fuzz_wave6_adversarial_test" "-O2" u))
              (u2 (run-acr env dir "mvc_p6_perf_test" "-O2" u1))
              (u3 (run-acr env dir "mvc_p6_perf_test" "-O1" u2))
-             (failed (run-cli env u3))
-             (total (fx+ 35 (fx+ (len neg) (len wasm)))))
+             (u4 (run-w65-saas env dir "-O2" u3))
+             (u5 (run-saas env dir u4))
+             (failed (run-cli env u5))
+             (total (fx+ 37 (fx+ (len neg) (len wasm)))))
         (print (cat "AlienMVC: " (str (fx- total failed)) " passed, " (str failed) " failed"))
         (if (fx= failed 0) 0 1)))))
 

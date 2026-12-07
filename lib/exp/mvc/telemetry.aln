@@ -14,7 +14,7 @@
     TelemetryProducer telemetryproducer-p telemetryproducer-ring telemetryproducer-ring-bytes
     telemetryproducer-ring-dropped
     telemetry-check-mbox-env telemetry-check-runtime-mbox telemetry-trusted-proxy-empty-p
-    telemetry-start telemetry-stop-deadline telemetry-stop telemetry-stopped-p
+    telemetry-start telemetry-handle-with-origin telemetry-stop-deadline telemetry-stop telemetry-stopped-p
     telemetry-producer-new telemetry-producer-emit telemetry-producer-flush!
     telemetry-emit-event! telemetry-emit-http! telemetry-emit-sec-reject! telemetry-emit-repo!
     telemetry-emit-revoke! telemetry-set-job-depth! telemetry-emit-job-run! telemetry-emit-stream!
@@ -888,6 +888,15 @@
                       (res/Ok (make-telemetryhandle cfg canonical-origin runtime-host dev-tok
                                 (if (tc/telemetrycfg-dev-mode cfg) dev-token-path "")
                                 credits sgate ctl ingest direct poller))))))))))))
+
+  ;; Return a copy of TelemetryHandle with updated post-bind loopback origin and runtime-host (for port == 0 tests).
+  ;; Preserves loopback-HTTP classification and rejects empty runtime-host fail-closed.
+  (def telemetry-handle-with-origin ((h TelemetryHandle) (canonical-origin str) (runtime-host str)) -> TelemetryHandle
+    (let ((same-loop (equal (tc/mvc-origin-is-loopback-http-p canonical-origin)
+                            (tc/mvc-origin-is-loopback-http-p (telemetryhandle-canonical-origin h)))))
+      (if (and same-loop (fx> (len (wt/trim-ows runtime-host)) 0))
+        (telemetryhandle-with-runtime-host (telemetryhandle-with-canonical-origin h canonical-origin) runtime-host)
+        h)))
 
   ;; ---------------------------------------------------------------------------
   ;; 6. Per-Worker 64 KiB Producer Ring & Direct-Batched Emitters

@@ -246,10 +246,22 @@
       ((ip-in-prefix-p addr (car pfxs)) t)
       (t (ip-in-prefixes-p addr (cdr pfxs)))))
 
-  ;; True iff literal IP string s is valid and belongs to cfg's trusted proxy allowlist.
+  ;; Unwrap an IPv4-mapped IPv6 address (::ffff:0:0/96) to its underlying IPv4 address for policy checks.
+  (def- ip-unwrap-mapped ((addr IpAddr)) -> IpAddr
+    (match addr
+      ((IpV6 w0 w1 w2 w3)
+       (if (and (fx= w0 0) (fx= w1 0) (fx= w2 65535)) (IpV4 w3) addr))
+      (_ addr)))
+
+  ;; True iff literal IP string s is valid and belongs to cfg's trusted proxy allowlist
+  ;; (matching either the raw address or its unwrapped IPv4-mapped form, consistent with exp.cidr/telemetry).
   (def ip-trusted-p ((s str) (cfg TrustedProxyCfg)) -> bool
     (let ((addr (ip-parse s)))
-      (if (null addr) nil (ip-in-prefixes-p addr (trustedproxycfg-prefixes cfg)))))
+      (if (null addr)
+        nil
+        (let ((pfxs (trustedproxycfg-prefixes cfg))
+              (unwrapped (ip-unwrap-mapped addr)))
+          (or (ip-in-prefixes-p addr pfxs) (ip-in-prefixes-p unwrapped pfxs))))))
 
   ;; Parse a list of CIDR strings into IpPrefixes, failing closed on the first malformed entry.
   (def- parse-cidr-list ((cs (list str)) (acc (list IpPrefix))) -> (res/Result (list IpPrefix) str)
