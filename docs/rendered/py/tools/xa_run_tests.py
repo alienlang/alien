@@ -2325,6 +2325,8 @@ def xrt_fmt_check_bench_files():
         "bench/pgm/run.aln",
         "bench/interp_rbf/alien_arm.aln",
         "bench/interp_rbf/run.aln",
+        "bench/tsa/alien_arm.aln",
+        "bench/tsa/run.aln",
         "bench/ssm/alien_arm.aln",
         "bench/ssm/run.aln",
         "bench/ecc/alien_arm.aln",
@@ -2496,6 +2498,9 @@ def xrt_fmt_check_test_files():
         "tests/exp_interp_rbf_test.aln",
         "tests/exp_interp_rbf_edge_test.aln",
         "tests/exp_interp_rbf_scale_test.aln",
+        "tests/exp_tsa_arima_garch_test.aln",
+        "tests/exp_tsa_arima_garch_edge_test.aln",
+        "tests/exp_tsa_scaling_test.aln",
         "tests/exp_ssm_kalman_test.aln",
         "tests/exp_ssm_kalman_edge_test.aln",
         "tests/exp_ssm_kalman_review_test.aln",
@@ -3028,6 +3033,7 @@ def xrt_wave1_exp_jobs_a(repo, env_s, wd):
 def xrt_wave1_exp_jobs_b(repo, env_s, wd):
     return [
         xrt_cmd_job("exp-interp-rbf-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]), env_s, wd, None),
+        xrt_cmd_job("exp-tsa-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["tsa"]), env_s, wd, None),
         xrt_cmd_job("exp-ssm-kalman-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ssm"]), env_s, wd, None),
         xrt_cmd_job("exp-ecc-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["ecc"]), env_s, wd, None),
         xrt_cmd_job("exp-geodesy-test", "", xrt_aln_script(repo, "tests/run_exp_pkg_test.aln", ["geodesy"]), env_s, wd, None),
