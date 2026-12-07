@@ -12,8 +12,11 @@
 'use strict';
 
 const fs = require('node:fs');
+const { X509Certificate } = require('node:crypto');
 const https = require('node:https');
 const http2 = require('node:http2');
+const { createSecureContext } = require('node:tls');
+const pskCipher = 'TLS_AES_128_GCM_SHA256';
 
 function fail(msg) {
   process.stderr.write(`bench_node FAIL: ${msg}\n`);
@@ -21,11 +24,12 @@ function fail(msg) {
 }
 
 // Scheduler run time (ns, user plus system) summed over every live thread of this process.
-function cpuNs() {
+function cpuNs(pid = 'self') {
   let total = 0n;
-  for (const tid of fs.readdirSync('/proc/self/task')) {
+  const dir = `/proc/${pid}/task`;
+  for (const tid of fs.readdirSync(dir)) {
     try {
-      const f = fs.readFileSync(`/proc/self/task/${tid}/schedstat`, 'utf8').split(' ');
+      const f = fs.readFileSync(`${dir}/${tid}/schedstat`, 'utf8').split(' ');
       total += BigInt(f[0]);
     } catch (_) {
       // A thread that exited between the listing and the read contributes nothing.
@@ -34,8 +38,8 @@ function cpuNs() {
   return total;
 }
 
-function vmHWMKb() {
-  const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync('/proc/self/status', 'utf8'));
+function vmHWMKb(pid = 'self') {
+  const m = /VmHWM:\s+(\d+)/.exec(fs.readFileSync(`/proc/${pid}/status`, 'utf8'));
   return m ? Number(m[1]) : 0;
 }
 
@@ -62,8 +66,10 @@ function tlsOptions(args, alpn) {
   };
 }
 
-function cmdHTTPS(args) {
-  const server = https.createServer(tlsOptions(args, ['http/1.1']), (req, res) => {
+function cmdHTTPS(args, psk = false) {
+  const opts = tlsOptions(args, ['http/1.1']);
+  if (psk) opts.ciphers = pskCipher;
+  const server = https.createServer(opts, (req, res) => {
     if (req.method !== 'POST' || req.url !== '/echo') {
       res.writeHead(404, { 'Content-Type': 'text/plain' });
       res.end('not found');
@@ -79,6 +85,88 @@ function cmdHTTPS(args) {
   });
   server.keepAliveTimeout = 60000;
   announce(server);
+}
+
+// Use a fresh socket for every POST, retaining only the TLS 1.3 session ticket.
+function pskRoundTrip(opts, id, mustResume) {
+  return new Promise((resolve, reject) => {
+    const payload = Buffer.from(String(id));
+    let session = opts.session;
+    const t0 = process.hrtime.bigint();
+    const req = https.request({ ...opts, method: 'POST', path: '/echo', agent: false,
+      headers: { 'content-length': payload.length, 'content-type': 'text/plain', connection: 'close' },
+    }, (res) => {
+      const cipher = res.socket.getCipher().standardName;
+      const version = res.socket.getProtocol();
+      const resumed = res.socket.isSessionReused();
+      const chunks = [];
+      res.on('error', reject);
+      res.on('data', (chunk) => chunks.push(chunk));
+      res.on('end', () => {
+        const elapsed = Number(process.hrtime.bigint() - t0);
+        if (res.statusCode !== 200 || version !== 'TLSv1.3' || !payload.equals(Buffer.concat(chunks)) || (mustResume && !resumed)) {
+          reject(new Error(`PSK reply mismatch or full handshake for ID ${id}`));
+        } else {
+          resolve({ session, elapsed, cipher, resumed });
+        }
+      });
+    });
+    req.on('socket', (socket) => socket.on('session', (ticket) => { session = ticket; }));
+    req.on('error', reject);
+    req.setTimeout(10000, () => req.destroy(new Error('PSK request timed out')));
+    req.end(payload);
+  });
+}
+
+// Warm each issuer's ticket cache outside the timed window, then count only verified resumed replies.
+async function cmdPSKLoad([port, pid, certPath, clientArg, reqArg, warmArg]) {
+  const [clients, requests, warm] = [clientArg, reqArg, warmArg].map(Number);
+  if (![clients, requests, warm, Number(port), Number(pid)].every((n) => Number.isSafeInteger(n) && n > 0) || Number(port) > 65535) {
+    fail('invalid PSK sample dimensions or server address');
+  }
+  const ca = fs.readFileSync(certPath);
+  const pin = new X509Certificate(ca).raw;
+  const secureContext = createSecureContext({ ca, ecdhCurve: 'X25519', ciphers: pskCipher,
+    minVersion: 'TLSv1.3', maxVersion: 'TLSv1.3' });
+  const base = { host: '127.0.0.1', port: Number(port), secureContext, ALPNProtocols: ['http/1.1'],
+    checkServerIdentity: (_, cert) => pin.equals(cert.raw) ? undefined : new Error('PSK certificate pin mismatch'),
+  };
+  const issuers = await Promise.all(Array.from({ length: clients }, async (_, i) => {
+    const first = i * requests + 1;
+    const opts = { ...base };
+    for (let j = 0; j < warm; j++) opts.session = (await pskRoundTrip(opts, first, false)).session;
+    if (!opts.session) fail('warm-up did not receive a TLS 1.3 ticket');
+    return { first, opts };
+  }));
+  const c0 = cpuNs(pid);
+  const t0 = process.hrtime.bigint();
+  const samples = await Promise.all(issuers.map(async ({ first, opts }) => {
+    let sum = 0;
+    let cipher;
+    let resumed = 0;
+    const lats = [];
+    for (let j = 0; j < requests; j++) {
+      const r = await pskRoundTrip(opts, first + j, true);
+      opts.session = r.session;
+      cipher = r.cipher;
+      sum += first + j;
+      resumed += Number(r.resumed);
+      lats.push(r.elapsed);
+    }
+    return { sum, lats, cipher, resumed };
+  }));
+  const elapsed = process.hrtime.bigint() - t0;
+  const cpu = cpuNs(pid) - c0;
+  const lats = samples.flatMap((s) => s.lats).sort((a, b) => a - b);
+  const sum = samples.reduce((total, s) => total + s.sum, 0);
+  const n = lats.length;
+  const resumed = samples.reduce((total, s) => total + s.resumed, 0);
+  const cipher = { TLS_AES_128_GCM_SHA256: 4865, TLS_AES_256_GCM_SHA384: 4866,
+    TLS_CHACHA20_POLY1305_SHA256: 4867 }[samples[0].cipher];
+  if (!cipher || !samples.every((s) => s.cipher === samples[0].cipher)) fail('unexpected PSK cipher');
+  process.stdout.write(`RESULT workload=https-psk n=${n} elapsed_ns=${elapsed} checksum=${sum}` +
+    ` p50_ns=${lats[Math.ceil(n * 0.50) - 1]} p99_ns=${lats[Math.ceil(n * 0.99) - 1]}` +
+    ` srv_cpu_ns=${cpu} srv_vmhwm_kb=${vmHWMKb(pid)} tls_cipher=${cipher} psk_resumed=${resumed}\n`);
 }
 
 // Parse one uncompressed gRPC frame whose Protobuf message has varint field 1; returns -1 if malformed.
@@ -232,6 +320,8 @@ async function cmdScale(args) {
 const [mode, ...rest] = process.argv.slice(2);
 switch (mode) {
   case 'https': cmdHTTPS(rest); break;
+  case 'https-psk': cmdHTTPS(rest, true); break;
+  case 'https-psk-load': cmdPSKLoad(rest).catch((err) => fail(err.message)); break;
   case 'grpc-tls': cmdGrpc(rest, true); break;
   case 'grpc-h2c': cmdGrpc(rest, false); break;
   case 'scale': cmdScale(rest).catch((e) => fail(String(e))); break;

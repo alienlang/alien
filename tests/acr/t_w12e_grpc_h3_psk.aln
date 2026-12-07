@@ -1,0 +1,183 @@
+;;; Multiplexed gRPC and HTTP/3 echo under flow control, plus fresh HTTPS connections resumed by the pool.
+(import acr_net :as net)
+(import acr_tls :as tls)
+(import acr_http :as http)
+(import acr_http_pool :as pool)
+(import acr_grpc :as grpc)
+(import acr_quic :as q)
+(import acr_quic_wire :as qw)
+(import acr_h3 :as h3)
+
+;; Report exact IDs and elapsed time for each independently verified concurrent exchange.
+(data Completion (Done (id i64) (elapsed i64) (ok bool)))
+
+;; Stop on the first failed assertion so a broken stream cannot be hidden by other replies.
+(def- check ((label str) (ok bool)) -> bool
+  (if ok t (error (cat "w12e: " label))))
+
+;; Require setup or request success before using its result.
+(def- (need a) ((label str) (v (? a))) -> a
+  (if (null v) (error (cat "w12e: " label)) v))
+
+;; Collect each actor exactly once; use a coarse deadline suitable for both native and QEMU runs.
+(def- collect ((label str) (n i64) (seen (map i64 bool))) -> bool !actors
+  (if (fx= (len seen) n) t
+    (recv-match
+      ((Done id elapsed ok)
+       (check (cat label " stream " (str id)) (and ok (fx>= id 0) (fx< id n) (not (has seen id)) (fx< elapsed 8000000000)))
+       (collect label n (put seen id t)))
+      ((:after 15000) (error (cat "w12e: missing completion for " label))))))
+
+;; Create binary payloads of a precise size so every stream's echo is distinguishable.
+(def- payload ((id i64) (n i64)) -> str
+  (let ((p (cat (str id) ":")))
+    (cat p (qw/zeros (fx- n (len p))))))
+
+;; Echo one unary message without interpreting its binary contents.
+(def- grpc-echo ((body str) (_md (map str str))) -> grpc/GrpcReply
+  (grpc/grpc-ok body))
+
+;; Mix small and large RPCs. Responses span both default windows; the largest also crosses the
+;; coordinator drain cap, and must still deliver trailers after the final WINDOW_UPDATE.
+(def- grpc-worker ((client grpc/GrpcClient) (id i64) (reply-to (pid Completion))) -> bool (!io !actors)
+  (let* ((body (payload id (cond ((fx= id 0) 1056768) ((fx= (fxmod id 2) 0) 98304) (t 32))))
+         (at-ns (net/acr-monotonic-ns))
+         (r (grpc/grpc-call client "wave.Echo" "Unary" body (map) 12000)))
+    (send reply-to (Done id (fx- (net/acr-monotonic-ns) at-ns)
+                     (and (fx= (grpc/grpcresponse-status r) 0) (equal (grpc/grpcresponse-payload r) body))))))
+
+;; Submit all RPCs before collecting, exercising multiplexing on a single connection.
+(def- spawn-grpc ((c grpc/GrpcClient) (left i64) (done (pid Completion))) -> bool (!io !actors)
+  (if (fx= left 0) t
+    (progn (spawn grpc-worker (list c (fx- left 1) done)) (spawn-grpc c (fx- left 1) done))))
+
+;; Run the same multiplexed request mix with and without TLS, including a second wave on the same connection.
+(def- test-grpc ((secure bool)) -> bool (!io !actors !fs-ro !try)
+  (let* ((id (tls/acr-tls-self-signed-cert))
+         (routes (grpc/grpc-route-unary (grpc/grpc-new-routes) "wave.Echo" "Unary" grpc-echo))
+         (srv (need "gRPC listener"
+                (if secure (grpc/grpc-server-start-tls 0 routes (car id) (cdr id) (map))
+                  (grpc/grpc-server-start 0 routes))))
+         (port (grpc/grpc-server-port srv))
+         (pin (need "gRPC public key" (tls/acr-tls-cert-pubkey (car id))))
+         (client (need "gRPC client"
+                   (if secure (grpc/grpc-connect-tls "127.0.0.1" port "" (map 'pin pin 'groups "x25519"))
+                     (grpc/grpc-connect "127.0.0.1" port))))
+         (label (if secure "grpc-tls multiplexing" "grpc-h2c multiplexing")))
+    (spawn-grpc client 16 (self))
+    (collect label 16 (map))
+    (spawn-grpc client 16 (self))
+    (collect label 16 (map))
+    (check "gRPC shutdown" (and (grpc/grpc-close client) (grpc/grpc-server-stop srv)))))
+
+;; Return the GET path or echo a POST body without altering any bytes.
+(def- h3-echo ((r h3/H3Request)) -> h3/H3Response
+  (h3/make-h3response 200 nil (if (equal (h3/h3request-method r) "GET") (h3/h3request-path r) (h3/h3request-body r))))
+
+;; Mix small header-only requests with multi-packet DATA on one QUIC connection.
+(def- h3-worker ((c h3/H3Client) (id i64) (reply-to (pid Completion))) -> bool (!io !actors)
+  (let* ((kind (fxmod id 4))
+         (large (not (fx= kind 0)))
+         (path (cat "/" (str id)))
+         (body (if large (payload id (cond ((fx= kind 1) 8192) ((fx= kind 2) 16384) (t 16385))) ""))
+         (at-ns (net/acr-monotonic-ns))
+         (r (h3/acr-h3-request c (if large "POST" "GET") path nil body 8000)))
+    (send reply-to (Done id (fx- (net/acr-monotonic-ns) at-ns)
+                     (and (not (null r)) (fx= (h3/h3response-status r) 200)
+                      (equal (h3/h3response-body r) (if large body path)))))))
+
+;; Submit overlapping streams without changing the default QUIC datagram size.
+(def- spawn-h3 ((c h3/H3Client) (left i64) (done (pid Completion))) -> bool (!io !actors)
+  (if (fx= left 0) t
+    (progn (spawn h3-worker (list c (fx- left 1) done)) (spawn-h3 c (fx- left 1) done))))
+
+;; Verify the multiplexed round trip and both QUIC shutdown paths.
+(def- test-h3 () -> bool (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (srv (need "H3 listener" (h3/acr-h3-start "127.0.0.1" 0 (q/quic-server-config id "h3") h3-echo)))
+         (cl (need "H3 client" (h3/acr-h3-connect "127.0.0.1" (h3/acr-h3-port srv)
+                                (q/quic-client-config (q/quicidentity-pub id) "h3") 5000))))
+    (spawn-h3 cl 16 (self))
+    (collect "HTTP/3 multiplexing" 16 (map))
+    (check "HTTP/3 shutdown" (and (h3/acr-h3-close cl) (h3/acr-h3-stop srv)))))
+
+;; Read through FIN while checking the exact size bound, so repeated or lost STREAM data is visible.
+(def- read-quic ((c q/QuicConn) (sid i64) (max-size i64) (data str)) -> str (!io !actors)
+  (let* ((r (need "QUIC read" (q/quic-stream-recv c sid 6000)))
+         (next (cat data (car r))))
+    (check "QUIC read forward progress" (and (fx<= (len next) max-size) (or (cdr r) (fx> (len (car r)) 0))))
+    (if (cdr r) next (read-quic c sid max-size next))))
+
+;; A reset between asynchronous writes must not reorder or lose a sibling stream across a burst boundary.
+(def- test-quic-reset () -> bool (!io !actors !fs-ro)
+  (let* ((id (q/quic-new-identity))
+         (l (need "QUIC listener" (q/quic-listen "127.0.0.1" 0 (q/quic-server-config id "burst"))))
+         (c (need "QUIC client" (q/quic-connect "127.0.0.1" (q/quic-listener-port l)
+                                  (q/quic-client-config (q/quicidentity-pub id) "burst") 5000)))
+         (peer (need "QUIC peer" (q/quic-accept l 5000)))
+         (live (q/quic-open-stream c t))
+         (reset (q/quic-open-stream c t))
+         (a (payload 0 65000))
+         (b (payload 1 8192)))
+    (check "QUIC open streams" (and (fx>= live 0) (fx> reset live)))
+    (check "QUIC first burst" (q/quic-stream-send-async c live a nil))
+    (check "QUIC reset between writes" (q/quic-stream-reset c reset 1))
+    (check "QUIC second burst" (q/quic-stream-send-async c live b t))
+    ;; The sends only enqueue work. Wait for the peer actor to register the stream before reading it.
+    (check "QUIC peer accepted live stream" (fx= (q/quic-accept-stream peer 6000) live))
+    (check "QUIC stream survived sibling reset" (equal (cat a b) (read-quic peer live 73192 "")))
+    (check "QUIC close after burst" (and (q/quic-close c 0 "done") (q/quic-listener-close l)))))
+
+;; Serve a distinct binary body for every HTTP request.
+(def- https-echo ((req http/HttpReq)) -> http/HttpHandlerOut
+  (http/acr-http-text 200 (get req ':body)))
+
+;; Require a full first handshake, then a new resumed TLS connection for every subsequent response.
+(def- psk-post ((p pool/HttpPool) (port i64) (id i64) (resumed bool)) -> bool (!io !fs-ro !actors !try)
+  (let* ((body (payload id 64))
+         (r (need "HTTPS response" (pool/http-pool-request p "https" "127.0.0.1" port "POST" "/echo" (map) body))))
+    (check "HTTPS handshake state and body" (and (fx= (pool/httppoolresp-status r) 200)
+                                                 (not (pool/httppoolresp-reused r))
+                                                 (eq (pool/httppoolresp-resumed r) resumed)
+                                                 (equal (pool/httppoolresp-body r) body)))))
+
+;; Check ticket capture following a full handshake and selected PSK on two different subsequent sockets.
+(def- test-psk () -> bool (!io !fs-ro !actors !try)
+  (let* ((id (tls/acr-tls-self-signed-cert))
+         (pin (need "HTTPS public key" (tls/acr-tls-cert-pubkey (car id))))
+         (srv (need "HTTPS listener" (http/acr-https-serve-opts 0 https-echo (car id) (cdr id)
+                                       (map ':tls-session-tickets t ':max-keep-alive-requests 1))))
+         (port (http/acr-http-port srv))
+         (p (pool/http-pool-new (pool/make-httppoolopts 1 30000 10000 1 (map 'pin pin 'groups "x25519")))))
+    (psk-post p port 0 nil)
+    (check "TLS ticket captured" (fx= (pool/httppoolstats-psk-tickets-cached (pool/http-pool-stats p)) 1))
+    (psk-post p port 1 t)
+    (psk-post p port 2 t)
+    (let ((stats (pool/http-pool-stats p)))
+      (check "three new connections, two resumed"
+        (and (fx= (pool/httppoolstats-connects stats) 3) (fx= (pool/httppoolstats-psk-resumptions stats) 2))))
+    (check "HTTPS shutdown" (and (pool/http-pool-close p) (http/acr-http-stop srv)))))
+
+;; Require a clean second full handshake when the HTTPS listener has not opted in to tickets.
+(def- test-psk-disabled () -> bool (!io !fs-ro !actors !try)
+  (let* ((id (tls/acr-tls-self-signed-cert))
+         (pin (need "HTTPS public key" (tls/acr-tls-cert-pubkey (car id))))
+         (srv (need "HTTPS listener without tickets"
+                (http/acr-https-serve-opts 0 https-echo (car id) (cdr id) (map ':max-keep-alive-requests 1))))
+         (port (http/acr-http-port srv))
+         (p (pool/http-pool-new (pool/make-httppoolopts 1 30000 10000 1 (map 'pin pin 'groups "x25519")))))
+    (psk-post p port 0 nil)
+    (psk-post p port 1 nil)
+    (check "no ticket without opt-in" (fx= (pool/httppoolstats-psk-tickets-cached (pool/http-pool-stats p)) 0))
+    (check "HTTPS shutdown without tickets" (and (pool/http-pool-close p) (http/acr-http-stop srv)))))
+
+;; Run on x86-64 and AArch64 with the same protocol assertions and liveness bounds.
+(def xa-cli-main () -> i64 (!io !fs-ro !actors !try)
+  (test-grpc nil)
+  (test-grpc t)
+  (test-h3)
+  (test-quic-reset)
+  (test-psk)
+  (test-psk-disabled)
+  (print "PASS t_w12e_grpc_h3_psk")
+  0)

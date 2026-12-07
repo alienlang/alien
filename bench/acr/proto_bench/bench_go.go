@@ -15,14 +15,17 @@
 package main
 
 import (
+	"bytes"
 	"crypto/tls"
 	"encoding/binary"
+	"encoding/pem"
 	"fmt"
 	"io"
 	"log"
 	"net"
 	"net/http"
 	"os"
+	"sort"
 	"strconv"
 	"strings"
 	"time"
@@ -38,14 +41,17 @@ func fatalf(format string, args ...any) {
 // ---------------------------------------------------------------------------
 
 // cpuNs sums the scheduler run time (nanoseconds, user plus system) of every live thread of this process.
-func cpuNs() int64 {
-	ents, err := os.ReadDir("/proc/self/task")
+func cpuNs() int64 { return procCPUNs("self") }
+
+func procCPUNs(pid string) int64 {
+	dir := "/proc/" + pid + "/task"
+	ents, err := os.ReadDir(dir)
 	if err != nil {
 		return 0
 	}
 	var total int64
 	for _, e := range ents {
-		b, err := os.ReadFile("/proc/self/task/" + e.Name() + "/schedstat")
+		b, err := os.ReadFile(dir + "/" + e.Name() + "/schedstat")
 		if err != nil {
 			continue
 		}
@@ -59,8 +65,10 @@ func cpuNs() int64 {
 }
 
 // vmHWMKb reads the process peak resident set size in KiB.
-func vmHWMKb() int64 {
-	b, err := os.ReadFile("/proc/self/status")
+func vmHWMKb() int64 { return procVmHWMKb("self") }
+
+func procVmHWMKb(pid string) int64 {
+	b, err := os.ReadFile("/proc/" + pid + "/status")
 	if err != nil {
 		return 0
 	}
@@ -180,6 +188,124 @@ func cmdHTTPS(args []string) {
 		TLSNextProto: map[string]func(*http.Server, *tls.Conn, http.Handler){}}
 	announce(ln)
 	fatalf("serve: %v", srv.ServeTLS(ln, "", ""))
+}
+
+// pskClient isolates the ticket cache per issuer and pins the fixture certificate, even if it has no SAN.
+func pskClient(certPath string) *http.Client {
+	cert, err := os.ReadFile(certPath)
+	if err != nil {
+		fatalf("read PSK certificate: %v", err)
+	}
+	pin, _ := pem.Decode(cert)
+	if pin == nil || pin.Type != "CERTIFICATE" {
+		fatalf("missing PSK certificate")
+	}
+	cfg := &tls.Config{
+		MinVersion: tls.VersionTLS13, MaxVersion: tls.VersionTLS13, NextProtos: []string{"http/1.1"},
+		CurvePreferences: []tls.CurveID{tls.X25519}, ClientSessionCache: tls.NewLRUClientSessionCache(1),
+		InsecureSkipVerify: true, // VerifyConnection replaces DNS/CA verification with an exact certificate pin.
+		VerifyConnection: func(s tls.ConnectionState) error {
+			if len(s.PeerCertificates) == 0 || !bytes.Equal(s.PeerCertificates[0].Raw, pin.Bytes) {
+				return fmt.Errorf("PSK fixture certificate pin does not match")
+			}
+			return nil
+		},
+	}
+	return &http.Client{Timeout: 10 * time.Second,
+		Transport:     &http.Transport{DisableKeepAlives: true, TLSClientConfig: cfg},
+		CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
+}
+
+// pskRoundTrip validates the body, TLS version and resumed flag on the new connection.
+func pskRoundTrip(c *http.Client, url string, id int, mustResume bool) (int64, uint16, bool) {
+	payload := strconv.Itoa(id)
+	start := time.Now()
+	r, err := c.Post(url, "text/plain", strings.NewReader(payload))
+	if err != nil {
+		fatalf("PSK request: %v", err)
+	}
+	body, err := io.ReadAll(io.LimitReader(r.Body, int64(len(payload)+1)))
+	closeErr := r.Body.Close()
+	elapsed := time.Since(start).Nanoseconds()
+	if err != nil || closeErr != nil || r.StatusCode != http.StatusOK || string(body) != payload || r.TLS == nil ||
+		r.TLS.Version != tls.VersionTLS13 || (mustResume && !r.TLS.DidResume) {
+		fatalf("PSK reply mismatch or full handshake for ID %d", id)
+	}
+	return elapsed, r.TLS.CipherSuite, r.TLS.DidResume
+}
+
+// cmdPSKLoad warms all issuers before opening the timed barrier and accounts only verified replies.
+func cmdPSKLoad(args []string) {
+	if len(args) != 6 {
+		fatalf("usage: https-psk-load <port> <server-pid> <cert.pem> <clients> <requests> <warm>")
+	}
+	port, pid, cert := args[0], args[1], args[2]
+	portNum, portErr := strconv.Atoi(port)
+	pidNum, pidErr := strconv.Atoi(pid)
+	clients, clientErr := strconv.Atoi(args[3])
+	requests, reqErr := strconv.Atoi(args[4])
+	warm, warmErr := strconv.Atoi(args[5])
+	if clientErr != nil || reqErr != nil || warmErr != nil || portErr != nil || pidErr != nil ||
+		clients <= 0 || requests <= 0 || warm <= 0 || portNum <= 0 || portNum > 65535 || pidNum <= 0 {
+		fatalf("invalid PSK sample dimensions or server address")
+	}
+	url := "https://127.0.0.1:" + port + "/echo"
+	ready, start := make(chan struct{}), make(chan struct{})
+	type sample struct {
+		sum     int64
+		lats    []int64
+		cipher  uint16
+		resumed int
+	}
+	done := make(chan sample)
+	for i := 0; i < clients; i++ {
+		go func(first int) {
+			c := pskClient(cert)
+			for j := 0; j < warm; j++ {
+				pskRoundTrip(c, url, first, false)
+			}
+			ready <- struct{}{}
+			<-start
+			s := sample{lats: make([]int64, requests)}
+			for j := range s.lats {
+				lat, cipher, resumed := pskRoundTrip(c, url, first+j, true)
+				if s.cipher != 0 && s.cipher != cipher {
+					fatalf("unexpected PSK cipher change")
+				}
+				s.lats[j], s.cipher = lat, cipher
+				if resumed {
+					s.resumed++
+				}
+				s.sum += int64(first + j)
+			}
+			done <- s
+		}(i*requests + 1)
+	}
+	for i := 0; i < clients; i++ {
+		<-ready
+	}
+	c0 := procCPUNs(pid)
+	t0 := time.Now()
+	close(start)
+	n := clients * requests
+	lats := make([]int64, 0, n)
+	var sum int64
+	var cipher uint16
+	resumed := 0
+	for i := 0; i < clients; i++ {
+		s := <-done
+		lats = append(lats, s.lats...)
+		sum += s.sum
+		resumed += s.resumed
+		if cipher != 0 && cipher != s.cipher {
+			fatalf("unexpected PSK cipher change")
+		}
+		cipher = s.cipher
+	}
+	elapsed, cpu := time.Since(t0).Nanoseconds(), procCPUNs(pid)-c0
+	sort.Slice(lats, func(i, j int) bool { return lats[i] < lats[j] })
+	fmt.Printf("RESULT workload=https-psk n=%d elapsed_ns=%d checksum=%d p50_ns=%d p99_ns=%d srv_cpu_ns=%d srv_vmhwm_kb=%d tls_cipher=%d psk_resumed=%d\n",
+		n, elapsed, sum, lats[(n*50+99)/100-1], lats[(n*99+99)/100-1], cpu, procVmHWMKb(pid), cipher, resumed)
 }
 
 func cmdGrpcTLS(args []string) {
@@ -1124,8 +1250,10 @@ func main() {
 	}
 	args := os.Args[2:]
 	switch os.Args[1] {
-	case "https":
+	case "https", "https-psk":
 		cmdHTTPS(args)
+	case "https-psk-load":
+		cmdPSKLoad(args)
 	case "grpc-tls":
 		cmdGrpcTLS(args)
 	case "grpc-h2c":

@@ -913,10 +913,20 @@
               (t146 (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
                       (run-a64-lib-case-flags t145 acr-comp alien-cli qemu "t_w12c_raft_perf" "4" 180 verbose
                         (list "--strict-types"))
-                      (record-skip t145 "t_w12c_raft_perf [aarch64]: build/alien CLI not found"))))
-         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t146 0))
-                     " FAIL=" (str (at t146 1)) " SKIP=" (str (at t146 2)) " ==="))
-         (if (fx= (at t146 1) 0) 0 1))))))
+                      (record-skip t145 "t_w12c_raft_perf [aarch64]: build/alien CLI not found")))
+              (t147 (run-a64-w12e t146 acr-comp alien-cli qemu verbose)))
+         (print (cat "=== ACR AArch64 QEMU Test Suite Summary: PASS=" (str (at t147 0))
+                     " FAIL=" (str (at t147 1)) " SKIP=" (str (at t147 2)) " ==="))
+         (if (fx= (at t147 1) 0) 0 1))))))
+
+;; Cover the QUIC stream-accept race on one worker as well as the multi-worker protocol path.
+(def- run-a64-w12e ((tly Tally) (acr-comp str) (alien-cli str) (qemu str) (verbose bool)) -> Tally (!io !fs-ro !exec)
+  (if (and (not (null alien-cli)) (sh/exec-p alien-cli))
+    (let* ((name "t_w12e_grpc_h3_psk")
+           (flags (list "--strict-types"))
+           (w1 (run-a64-lib-case-flags-env tly acr-comp alien-cli qemu name "1" 180 verbose flags nil " W=1")))
+      (run-a64-lib-case-flags-env w1 acr-comp alien-cli qemu name "4" 180 verbose flags nil " W=4"))
+    (record-skip tly "t_w12e_grpc_h3_psk [aarch64]: build/alien CLI not found")))
 
 ;; Run the mixed cron and dense-switch fixture at both tiers before the rest of the suite.
 (def- run-a64-cfg-regression ((opts (map str any))) -> i64 (!io !fs-ro !exec)

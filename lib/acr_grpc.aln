@@ -419,6 +419,7 @@
     (got-settings bool)
     (goaway-in bool)
     (wbuf (list str))
+    (wbytes i64)
     (routes-dispatch (GsDisp !e))
     (routes-paths (map str i64))
     (opts GrpcServerOpts)
@@ -665,7 +666,7 @@
   (def- gs-emit-bound () -> i64 1048576)
   ;; Append wire bytes to the connection's output buffer.
   (def- (gs-push !e) ((st (GsConn !e)) (wire str)) -> (GsConn !e) !e
-    (gsconn-with-wbuf st (cons wire (gsconn-wbuf st))))
+    (gsconn-with-wbytes (gsconn-with-wbuf st (cons wire (gsconn-wbuf st))) (fx+ (gsconn-wbytes st) (len wire))))
 
   ;; HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames.
   (def- (gs-emit-headers !e) ((st (GsConn !e)) (sid i64) (pairs (list (pair str str))) (es bool)) -> (GsConn !e) !e
@@ -759,25 +760,27 @@
         st
         (let* ((s (get ss sid))
                (w (gsstream-waiter s))
-               (s1 (if (and (not (null w)) (fx< (gsstream-out-bytes s) (gs-emit-bound)))
-                     (progn (gs-ack w t) (gsstream-with-waiter s nil))
-                     s))
-               (st1 (gs-put st sid s1))
-               (trl (gsstream-trailers s1)))
-          (if (and (null (gsstream-out s1)) (not (null trl)))
-            (let ((st2 (gs-emit-headers st1 sid trl t)))
-              (gs-drop (if (gsstream-remote-closed s1) st2 (gs-push st2 (h2/acr-h2-frame-rst-stream sid 0))) sid))
-            st1)))))
+               (trl (gsstream-trailers s)))
+          (cond
+            ((and (null (gsstream-out s)) (not (null trl)))
+             (gs-ack w t)
+             (let* ((st1 (if (null w) st (gs-put st sid (gsstream-with-waiter s nil))))
+                    (st2 (gs-emit-headers st1 sid trl t)))
+               (gs-drop (if (gsstream-remote-closed s) st2 (gs-push st2 (h2/acr-h2-frame-rst-stream sid 0))) sid)))
+            ((and (not (null w)) (fx< (gsstream-out-bytes s) (gs-emit-bound)))
+             (gs-ack w t)
+             (gs-put st sid (gsstream-with-waiter s nil)))
+            (t st))))))
 
   ;; One round-robin pass sending at most one DATA frame per stream in sids.
   (def- (gs-drain-pass !e) ((st (GsConn !e)) (sids (list i64)) (progressed bool)) -> (GsPass !e) (!actors !e)
     (if (null sids)
       (make-gspass st progressed)
       (let* ((sid (car sids))
-             (ss (gsconn-streams st)))
-        (if (not (has ss sid))
+             (s (get-or (gsconn-streams st) sid nil)))
+        (if (or (null s) (and (null (gsstream-out s)) (null (gsstream-trailers s)) (null (gsstream-waiter s))))
           (gs-drain-pass st (cdr sids) progressed)
-          (let* ((r (gs-send-one st sid (get ss sid)))
+          (let* ((r (gs-send-one st sid s))
                  (st1 (gs-stream-tail (gspass-st r) sid)))
             (gs-drain-pass st1 (cdr sids) (or progressed (gspass-progressed r))))))))
 
@@ -1545,10 +1548,20 @@
         (gs-drop st (car ks))
         (gs-cancel-all st (cdr ks)))))
 
+  ;; Reset the wire batch after a successful write without copying an already-empty state.
+  (def- (gs-clear-out !e) ((st (GsConn !e))) -> (GsConn !e) !e
+    (if (null (gsconn-wbuf st)) st (gsconn-with-wbytes (gsconn-with-wbuf st nil) 0)))
+
   ;; Flush the output buffer under budget ms (at least 1).
   (def- (gs-write-out-ms !e) ((st (GsConn !e)) (ms i64)) -> bool (!io !actors !try !e)
     (let ((wb (gsconn-wbuf st)))
       (if (null wb) t (gs/gs-write-loop-impl (gsconn-tr st) (bytes-concat (reverse wb)) 0 (if (fx< ms 1) 1 ms)))))
+
+  ;; Try to deliver already queued frames on input failure without holding teardown behind a slow peer.
+  (def- (gs-input-closed !e) ((st (GsConn !e))) -> (? (GsConn !e)) (!io !actors !try !e)
+    (gs-write-out-ms st 1000)
+    (gs-shutdown st)
+    nil)
 
   ;; Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then 10 s per chunk.
   (def- (gs-write-out !e) ((st (GsConn !e))) -> bool (!io !actors !try !e)
@@ -1643,56 +1656,63 @@
       ((equal (car ws) w) (gs-without (cdr ws) w acc))
       (t (gs-without (cdr ws) w (cons (car ws) acc)))))
 
-  ;; Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
-  ;; activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
-  ;; header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
-  (def- (gs-loop !e) ((st (GsConn !e)) (reader (pid GsReadAck)) (seen i64)) -> sym (!io !actors !e !try)
+  ;; Coalesce small writes across ready events in FIFO order, without waiting for more work. The
+  ;; turn and byte caps bound control-frame delay; a full TLS plaintext record flushes immediately.
+  (def- (gs-loop !e) ((st (GsConn !e)) (reader (pid GsReadAck)) (seen i64) (turn i64)) -> sym (!io !actors !e !try)
     (let* ((now (net/acr-monotonic-ns))
            (init (not (gsconn-got-settings st)))
            (in-cont (not (fx= (gsconn-cont-sid st) 0)))
            (cont-until (if in-cont (fx+ (gsconn-cont-at st) 2000000000) 0))
-           (s0 (gs-drain (gs-expire-due st (map-keys (gsconn-streams st)) now)))
-           (busy (gs-busy-p (gsconn-streams s0) (map-keys (gsconn-streams s0))))
-           (s (if (or busy (not (fx= (gsconn-activity s0) seen))) (gsconn-with-progress-at s0 now) s0))
-           (ss (gsconn-streams s))
+           (s0 (gs-expire-due st (map-keys (gsconn-streams st)) now))
+           (sendable (gs-sendable-p s0 (map-keys (gsconn-streams s0))))
+           ;; The pass completing a DATA frame also handles trailers and emit waiters, even at its cap.
+           (s1 (if sendable (gs-drain s0) s0))
+           (ss (gsconn-streams s1))
+           (keys (map-keys ss))
+           (busy (gs-busy-p ss keys))
+           (s (if (or busy (not (fx= (gsconn-activity s1) seen))) (gsconn-with-progress-at s1 now) s1))
            (idle-ns (gs-idle-ns s))
            (idle-at (fx+ (gsconn-progress-at s) idle-ns))
            (base-until (if init (gsconn-preface-until s) idle-at))
-           (until (if (gs-sendable-p s (map-keys ss)) now
-                    (gs-next-deadline ss (map-keys ss) (if in-cont (gc/imin base-until cont-until) base-until)
-                      idle-ns))))
+           (batch (and (fx> turn 0) (fx> (gsconn-wbytes s) 0) (fx< (gsconn-wbytes s) 16384)))
+           (until (if (or batch (and sendable (gs-sendable-p s keys))) now
+                    (gs-next-deadline ss keys (if in-cont (gc/imin base-until cont-until) base-until) idle-ns))))
       (cond
         ((and init (fx>= now (gsconn-preface-until s))) (gs-shutdown s) 'preface-timeout)
         ((and in-cont (fx>= now cont-until)) (gs-fatal s 1 "header block timeout") 'header-timeout)
         ((and (not init) (not busy) (fx>= now idle-at)) (gs-fatal s 0 "idle timeout") 'idle-timeout)
-        ((not (gs-write-out s)) (gs-shutdown s) 'write-failed)
+        ((and (not batch) (not (gs-write-out s))) (gs-shutdown s) 'write-failed)
         (t
-         (let* ((s1 (gsconn-with-wbuf s nil))
-                (r (recv-match
+         (let* (((s2 (GsConn !e)) (if batch s (gs-clear-out s)))
+                ((r (? (GsConn !e))) (recv-match
                      ((GsInFrame frame at-ns)
                       (if (gt/grpc-send reader (GsReadNext))
-                        (gs-on-frame (gs-check-deadlines s1) frame at-ns)
-                        (progn (gs-shutdown s1) nil)))
+                        (gs-on-frame (gs-check-deadlines s2) frame at-ns)
+                        (gs-input-closed s2)))
                      ((GsInEnd code detail)
-                      (if (fx= code 0) (progn (gs-shutdown s1) nil) (gs-fatal s1 code detail)))
-                     ((list 'down p _) :when (equal p reader) (gs-shutdown s1) nil)
-                     ((list 'down p _) (gs-watcher-down s1 p))
+                      (if (fx= code 0) (gs-input-closed s2) (gs-fatal s2 code detail)))
+                     ((list 'down p _) :when (equal p reader) (gs-input-closed s2))
+                     ((list 'down p _) (gs-watcher-down s2 p))
                      ((GsEmit sid data reply-to token)
-                      (gs-on-emit (gs-check-deadlines s1) sid data reply-to token))
-                     ((GsEmitCancel sid token) (gs-cancel-emit s1 sid token))
+                      (gs-on-emit (gs-check-deadlines s2) sid data reply-to token))
+                     ((GsEmitCancel sid token) (gs-cancel-emit s2 sid token))
                      ((GsPull sid reply-to token)
-                      (gs-on-pull (gs-check-deadlines s1) sid reply-to token))
-                     ((GsPullCancel sid token) (gs-cancel-pull s1 sid token))
+                      (gs-on-pull (gs-check-deadlines s2) sid reply-to token))
+                     ((GsPullCancel sid token) (gs-cancel-pull s2 sid token))
                      ((GsFinish sid status message payload unary md)
-                      (gs-on-finish (gs-finished-by (gs-check-deadlines s1) sid) sid status message payload unary md))
-                     ((GsWatchIdle w) (gs-watcher-idle s1 w))
-                     ((GsStop) (gs-fatal s1 0 "server shutdown"))
-                     ((:after (gc/ms-until until (net/acr-monotonic-ns))) s1))))
+                      (gs-on-finish (gs-finished-by (gs-check-deadlines s2) sid) sid status message payload unary md))
+                     ((GsWatchIdle w) (gs-watcher-idle s2 w))
+                     ((GsStop) (gs-fatal s2 0 "server shutdown"))
+                     ((:after (gc/ms-until until (net/acr-monotonic-ns)))
+                      (cond
+                        ((not batch) s2)
+                        ((gs-write-out s2) (gs-clear-out s2))
+                        (t (gs-shutdown s2) nil))))))
            (cond
              ((null r) 'closed)
              ((and (gsconn-goaway-in r) (fx= (len (gsconn-streams r)) 0))
               (gs-write-out-ms r 1000) (gs-shutdown r) 'goaway)
-             (t (gs-loop r reader (gsconn-activity s)))))))))
+             (t (gs-loop r reader (gsconn-activity s) (if batch (fx- turn 1) 8)))))))))
 
   ;; Run one server connection: spawn its frame reader, send SETTINGS and the connection window
   ;; increment, then enter the coordinator loop.
@@ -1707,10 +1727,10 @@
                         (list (cons 3 (grpcserveropts-max-streams opts)) (cons 4 (gs-stream-window)) (cons 6 65536)))
                       (h2/acr-h2-frame-window-update 0 (fx- (gs-conn-window) 65535))))
            (st (make-gsconn tr (h2/acr-h2-hpack-new 4096) (h2/acr-h2-hpack-new 4096) (map) 0 0 nil nil
-                 (gs-conn-window) 0 65535 65535 16384 nil nil (list init) dispatch paths opts peer-cert until 0
+                 (gs-conn-window) 0 65535 65535 16384 nil nil (list init) (len init) dispatch paths opts peer-cert until 0
                  now 0 0 (map) nil)))
       (monitor reader)
-      (gs-loop st reader 0)))
+      (gs-loop st reader 0 0)))
 
   ;; ---------------------------------------------------------------------------
   ;; 13. Server Manager, Listeners & Public Server API

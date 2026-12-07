@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 200 fns, 16 structs | 65 effectful]
+% [Alien pure view (erlang) | 205 fns, 16 structs | 69 effectful]
 % effects: spawn=6
 -module(acr_quic).
 -export([quic_hex/1, quic_unhex/1, quic_vlq_len/1, quic_vlq_encode/1, quic_vlq_decode/2, quic_vlq_decode_min/2, quic_pn_encode_len/2, quic_pn_decode/3, quic_encode_frame/1, quic_encode_frames/1, quic_decode_frames/1, quic_derive_keys/1, quic_derive_aes128_keys/1, quic_derive_keys_for/2, quic_initial_secrets/1, quic_protect_short/5, quic_protect_long/8, quic_parse_header/2, quic_unprotect/4, quicconfig_max_dgram/1, quic_new_identity/0, quic_server_config/2, quic_client_config/2, quic_config_with_drop/2, quic_config_with_windows/3, quic_config_with_max_datagram/2, quic_pn_window_add/3, quic_pn_window_dup/3, quic_debug_frames/4, quic_debug_dgrams/4, quic_debug_acks/6, quic_debug_mig/3, quic_debug_ku/9, quic_listen_cipher/4, quic_listen_no_mig/3, quic_listen/3, quic_listener_port/1, quic_accept_async/3, quic_accept/2, quic_listener_conns/1, quic_listener_close/1, quic_connect_cipher/5, quic_connect/4, quic_migrate/1, quic_open_stream/2, quic_stream_send/4, quic_stream_send_async/4, quic_open_send/4, quic_stream_rpc/3, quic_set_goaway/2, quic_key_update/1, quic_key_phase/1, quic_gso_stats/1, quic_stream_recv/3, quic_stream_reset/3, quic_accept_stream_async/3, quic_accept_stream_data_async/3, quic_accept_stream/2, quic_close/3, quic_stats/1]).
@@ -2219,9 +2219,7 @@ debug_ptos(C, K) ->
         false -> debug_ptos(on_pto(C), al_wrap((K - 1)))
     end.
 
-%% Test hook: an established connection with application keys whose application space has packets 0,
-%% step, 2*step, ... below n in flight (see debug-sent; the next packet number is n) processes frames as
-%% the payload of one packet at time now, then runs ptos PTO expiries.
+%% Test hook: feed an ACK into an established connection with n/step packets in flight, then run PTOs.
 % -spec quic_debug_acks(quicconfig(), integer(), integer(), list(qframe()), integer(), integer()) -> list(integer()).
 quic_debug_acks(Cfg, N, Step, Fs, Now, Ptos) ->
     K = quic_derive_keys(sha256("acr_quic debug acks")),
@@ -2264,8 +2262,7 @@ debug_mig_loop(C, Ds, Now) ->
             )
     end.
 
-%% Test hook: run 1-RTT migration datagrams against an established connection seeded with seed
-%% (peer 10.0.0.1:4433, cwnd=60000, srtt=20ms) and return (ip port cwnd srtt challenge probe-len).
+%% Test hook: run 1-RTT migration on a seeded path; return (ip port cwnd srtt challenge probe-len).
 % -spec quic_debug_mig(quicconfig(), string(), list({string(), {string(), integer()}})) -> list(string()).
 quic_debug_mig(Cfg, Seed, Ds) ->
     K = quic_derive_keys(sha256("acr_quic debug mig")),
@@ -2349,8 +2346,7 @@ take_pending(Fs, Room, Acc) ->
             end
     end.
 
-%% Fill room bytes with STREAM frames round-robin across streams, honouring stream and connection
-%% credit; flow-blocked streams leave the queue until a MAX_DATA or MAX_STREAM_DATA arrives.
+%% Pack STREAM frames round-robin; blocked streams rejoin on MAX_DATA or MAX_STREAM_DATA.
 % local
 % -spec fill_streams(qconn(), integer(), list(qframe()), integer()) -> {qconn(), list(qframe())}.
 fill_streams(C, Room, Acc, Tries) ->
@@ -3194,19 +3190,29 @@ conn_exit(C) ->
     end,
     closed.
 
-%% After any event: close handling, endpoint CID sync, transmission, call servicing, then wait.
+%% Advance transmission and timers before handling a message already dequeued by the send batcher.
 % local
 % !caps: (!io !actors)
-% -spec conn_step(qconn()) -> atom().
-conn_step(C) ->
+% -spec conn_step_next(qconn(), qmsg() | nil) -> atom().
+conn_step_next(C, Next) ->
     Now = sys_time_ns(),
     C1 = sync_ep_cids(check_close(C, Now)),
     C2 = announce(flush(C1, Now)),
     C3 = service(C2, Now),
     case ((qconn_state(C3) >= 2) andalso (qconn_linger(C3) > 0) andalso (Now >= qconn_linger(C3))) of
         true -> conn_exit(C3);
-        false -> conn_loop(C3)
+        false -> case (Next =:= nil orelse Next =:= []) of
+            true -> conn_loop(C3);
+            false -> conn_on_msg(C3, Next)
+        end
     end.
+
+%% Run the normal connection progress step when no message has yet been dequeued.
+% local
+% !caps: (!io !actors)
+% -spec conn_step(qconn()) -> atom().
+conn_step(C) ->
+    conn_step_next(C, nil).
 
 %% Initiate an RFC 9001 Section 6.2 self-initiated Key Update when allowed; returns (conn . ok).
 % local
@@ -3248,51 +3254,93 @@ handle_recv(C, Reply, Tag, Sid, Tmo) ->
         end
     end.
 
-%% Open a bidi stream (unless app-goaway is set), buffer data, and optionally park a QRRpc waiter.
+%% Queue an RPC's final write and park its reader, or report that the stream cannot send.
 % local
 % !caps: (!io !actors)
-% -spec handle_open_rpc(qconn(), pid(), integer(), string(), integer()) -> atom().
-handle_open_rpc(C, Reply, Tag, Data, Tmo) ->
-    case (qconn_app_goaway(C) >= 0) of
+% -spec queue_rpc(qconn(), pid(), integer(), integer(), string(), integer()) -> qconn().
+queue_rpc(C, Reply, Tag, Sid, Data, Tmo) ->
+    R = case (Sid < 0) of
+        true -> [C];
+        false -> api_send(C, Sid, Data, true)
+    end,
+    C1 = al_car(R),
+    case al_truthy(al_cdr(R)) of
         true ->
-            (Reply ! {qrrpc, Tag, -1, "", nil, nil}),
-            conn_loop(C);
+            qconn_with_reads(
+                C1,
+                (qconn_reads(C1) ++ [make_qpend(Reply, Tag, Sid, deadline_after(sys_time_ns(), Tmo), true)])
+            );
         false ->
-            Ro = api_open(C, true),
-            case (al_cdr(Ro) < 0) of
-                true ->
-                    (Reply ! {qrrpc, Tag, -1, "", nil, nil}),
-                    conn_loop(al_car(Ro));
-                false ->
-                    Rs = api_send(al_car(Ro), al_cdr(Ro), Data, true),
-                    case (not al_truthy(al_cdr(Rs))) of
-                        true ->
-                            (Reply ! {qrrpc, Tag, -1, "", nil, nil}),
-                            conn_loop(al_car(Rs));
-                        false ->
-                            conn_step(
-                                qconn_with_reads(
-                                    al_car(Rs),
-                                    (qconn_reads(al_car(Rs)) ++ [make_qpend(Reply, Tag, al_cdr(Ro), deadline_after(sys_time_ns(), Tmo), true)])
-                                )
-                            )
-                    end
+            (Reply ! {qrrpc, Tag, Sid, "", nil, nil}),
+            C1
+    end.
+
+%% Finish the burst immediately after a larger direct command rather than accumulating large copies.
+% local
+% -spec send_burst_left(string(), integer()) -> integer().
+send_burst_left(Data, Left) ->
+    case (al_len(Data) > 3600) of
+        true -> 0;
+        false -> al_wrap((Left - 1))
+    end.
+
+%% Gather at most 16 slab-sized writes without waiting. Process received datagrams before servicing
+%% readers, so DATA already dequeued can satisfy a read whose deadline fell during the burst.
+% local
+% !caps: (!io !actors)
+% -spec conn_send_burst(qconn(), integer()) -> atom().
+conn_send_burst(C, Left) ->
+    case (Left =< 0) of
+        true -> conn_step(C);
+        false ->
+            receive
+                {qsendasync, Sid, Data, Fin} -> conn_send_burst(al_car(api_send(C, Sid, Data, Fin)), send_burst_left(Data, Left));
+                {qsendpart, Sid_1, Data_1} -> conn_send_burst(al_car(api_send(C, Sid_1, Data_1, nil)), send_burst_left(Data_1, Left));
+                {qopensendrecv, Reply, Tag, Data_2, Tmo} -> conn_send_burst(open_rpc(C, Reply, Tag, Data_2, Tmo), send_burst_left(Data_2, Left));
+                {qsendrecv, Reply_1, Tag_1, Sid_2, Data_3, Tmo_1} -> conn_send_burst(queue_rpc(C, Reply_1, Tag_1, Sid_2, Data_3, Tmo_1), send_burst_left(Data_3, Left));
+                {qdgram, D, Ip, Port} -> conn_step(drain_dgrams(on_dgram(C, D, Ip, Port, sys_time_ns()), 0));
+                {qdgrams, Ds} -> conn_step(drain_dgrams(on_dgrams(C, Ds, sys_time_ns()), 0));
+                [down, _, _] -> conn_step(C);
+                Next -> conn_step_next(C, Next)
+            after 0 ->
+                conn_step(C)
             end
     end.
 
-%% Connection actor event loop (tail-recursive recv-match); now only sizes the wait, and every arm
-%% reads the clock again after waking so receive times, RTT samples and call deadlines stay live.
+%% Allocate a new bidirectional stream for a multiplexed RPC unless GOAWAY has frozen opens.
+% local
+% !caps: (!io !actors)
+% -spec open_rpc(qconn(), pid(), integer(), string(), integer()) -> qconn().
+open_rpc(C, Reply, Tag, Data, Tmo) ->
+    R = case (qconn_app_goaway(C) >= 0) of
+        true -> al_cons(C, -1);
+        false -> api_open(C, true)
+    end,
+    queue_rpc(al_car(R), Reply, Tag, al_cdr(R), Data, Tmo).
+
+%% Wait for the first message or timer before starting another connection turn.
 % local
 % !caps: (!io !actors)
 % -spec conn_loop(qconn()) -> atom().
 conn_loop(C) ->
-    Now = sys_time_ns(),
     Dl = next_deadline(C),
     Ms = case (Dl < 0) of
         true -> 60000;
-        false -> imax(0, imin(60000, al_wrap(al_div(al_wrap((al_wrap((Dl - Now)) + 999999)), 1000000))))
+        false -> imax(0, imin(60000, al_wrap(al_div(al_wrap((al_wrap((Dl - sys_time_ns())) + 999999)), 1000000))))
     end,
     receive
+        [down, _, _] -> conn_loop(C);
+        Msg -> conn_on_msg(C, Msg)
+    after Ms ->
+        conn_step(on_timer(C, sys_time_ns()))
+    end.
+
+%% Dispatch one connection command or network datagram, preserving the per-stream send order.
+% local
+% !caps: (!io !actors)
+% -spec conn_on_msg(qconn(), qmsg()) -> atom().
+conn_on_msg(C, Msg) ->
+    case Msg of
         {qdgram, D, Ip, Port} -> conn_step(drain_dgrams(on_dgram(C, D, Ip, Port, sys_time_ns()), 0));
         {qdgrams, Ds} -> conn_step(drain_dgrams(on_dgrams(C, Ds, sys_time_ns()), 0));
         {qopen, Reply, Tag, Bidi} -> R = api_open(C, Bidi),
@@ -3301,7 +3349,7 @@ conn_loop(C) ->
         {qsend, Reply_1, Tag_1, Sid, Data, Fin} -> R_1 = api_send(C, Sid, Data, Fin),
         (Reply_1 ! {qrbool, Tag_1, al_cdr(R_1)}),
         conn_step(al_car(R_1));
-        {qsendasync, Sid_1, Data_1, Fin_1} -> conn_step(al_car(api_send(C, Sid_1, Data_1, Fin_1)));
+        {qsendasync, Sid_1, Data_1, Fin_1} -> conn_send_burst(al_car(api_send(C, Sid_1, Data_1, Fin_1)), send_burst_left(Data_1, 16));
         {qsendpart, Sid_2, Data_2} -> conn_loop(al_car(api_send(C, Sid_2, Data_2, nil)));
         {qopensend, Reply_2, Tag_2, Bidi_1, Data_3, Fin_2} -> Ro = api_open(C, Bidi_1),
         case (al_cdr(Ro) < 0) of
@@ -3335,20 +3383,8 @@ end}),
                         conn_loop(al_car(Rs_1))
                 end
         end;
-        {qsendrecv, Reply_4, Tag_4, Sid_3, Data_5, Tmo} -> Rs_2 = api_send(C, Sid_3, Data_5, true),
-        case (not al_truthy(al_cdr(Rs_2))) of
-            true ->
-                (Reply_4 ! {qrrpc, Tag_4, Sid_3, "", nil, nil}),
-                conn_loop(al_car(Rs_2));
-            false ->
-                conn_step(
-                    qconn_with_reads(
-                        al_car(Rs_2),
-                        (qconn_reads(al_car(Rs_2)) ++ [make_qpend(Reply_4, Tag_4, Sid_3, deadline_after(sys_time_ns(), Tmo), true)])
-                    )
-                )
-        end;
-        {qopensendrecv, Reply_5, Tag_5, Data_6, Tmo_1} -> handle_open_rpc(C, Reply_5, Tag_5, Data_6, Tmo_1);
+        {qsendrecv, Reply_4, Tag_4, Sid_3, Data_5, Tmo} -> conn_send_burst(queue_rpc(C, Reply_4, Tag_4, Sid_3, Data_5, Tmo), send_burst_left(Data_5, 16));
+        {qopensendrecv, Reply_5, Tag_5, Data_6, Tmo_1} -> conn_send_burst(open_rpc(C, Reply_5, Tag_5, Data_6, Tmo_1), send_burst_left(Data_6, 16));
         {qsetgoaway, Reply_6, Tag_6, Id} -> (Reply_6 ! {qrbool, Tag_6, true}),
         conn_loop(qconn_with_app_goaway(C, Id));
         {qrecv, Reply_7, Tag_7, Sid_4, Tmo_2} -> handle_recv(C, Reply_7, Tag_7, Sid_4, Tmo_2);
@@ -3431,8 +3467,6 @@ end}),
         {qinfo, Reply_17, Tag_17} -> (Reply_17 ! {qrinfo, Tag_17, stats_of(C)}),
         conn_loop(C);
         _ -> conn_loop(C)
-    after Ms ->
-        conn_step(on_timer(C, sys_time_ns()))
     end.
 
 %% Send pre-chunked datagram sublists to target as QDgram / QDgrams messages.

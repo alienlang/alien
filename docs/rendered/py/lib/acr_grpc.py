@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 228 fns, 26 structs | 131 effectful]
+# [Alien pure view (python) | 230 fns, 26 structs | 133 effectful]
 # effects: spawn=9
 from __future__ import annotations
 from dataclasses import dataclass
@@ -615,6 +615,7 @@ class AcrGrpc__GsConn:
     got_settings: bool
     goaway_in: bool
     wbuf: list[str]
+    wbytes: int
     routes_dispatch: AcrGrpc__GsDisp
     routes_paths: dict[str, int]
     opts: AcrGrpc__GrpcServerOpts
@@ -949,7 +950,10 @@ def acr_grpc__gs_emit_bound() -> int:
 # local
 # !caps: !e
 def acr_grpc__gs_push(st: AcrGrpc__GsConn, wire: str) -> AcrGrpc__GsConn:
-    return acr_grpc__gsconn_with_wbuf(st, cons(wire, acr_grpc__gsconn_wbuf(st)))
+    return acr_grpc__gsconn_with_wbytes(
+        acr_grpc__gsconn_with_wbuf(st, cons(wire, acr_grpc__gsconn_wbuf(st))),
+        al_wrap((acr_grpc__gsconn_wbytes(st) + al_len(wire)))
+    )
 
 # HPACK-encode pairs (advancing the encoder state in wire order) and queue the header frames.
 # local
@@ -1085,22 +1089,21 @@ def acr_grpc__gs_stream_tail(st: AcrGrpc__GsConn, sid: int) -> AcrGrpc__GsConn:
     else:
         s = ss.get(sid)
         w = acr_grpc__gsstream_waiter(s)
-        s1 = (
-            (acr_grpc__gs_ack(w, True), acr_grpc__gsstream_with_waiter(s, None))[-1]
-            if ((not (w is None)) and (acr_grpc__gsstream_out_bytes(s) < acr_grpc__gs_emit_bound()))
-            else s
-        )
-        st1 = acr_grpc__gs_put(st, sid, s1)
-        trl = acr_grpc__gsstream_trailers(s1)
-        if ((acr_grpc__gsstream_out(s1) is None) and (not (trl is None))):
+        trl = acr_grpc__gsstream_trailers(s)
+        if ((acr_grpc__gsstream_out(s) is None) and (not (trl is None))):
+            acr_grpc__gs_ack(w, True)
+            st1 = (st if (w is None) else acr_grpc__gs_put(st, sid, acr_grpc__gsstream_with_waiter(s, None)))
             st2 = acr_grpc__gs_emit_headers(st1, sid, trl, True)
             return acr_grpc__gs_drop((
                 st2
-                if al_truthy(acr_grpc__gsstream_remote_closed(s1))
+                if al_truthy(acr_grpc__gsstream_remote_closed(s))
                 else acr_grpc__gs_push(st2, h2.acr_h2_frame_rst_stream(sid, 0))
             ), sid)
+        elif ((not (w is None)) and (acr_grpc__gsstream_out_bytes(s) < acr_grpc__gs_emit_bound())):
+            acr_grpc__gs_ack(w, True)
+            return acr_grpc__gs_put(st, sid, acr_grpc__gsstream_with_waiter(s, None))
         else:
-            return st1
+            return st
 
 # One round-robin pass sending at most one DATA frame per stream in sids.
 # local
@@ -1110,11 +1113,14 @@ def acr_grpc__gs_drain_pass(st: AcrGrpc__GsConn, sids: list[int], progressed: bo
         return acr_grpc__make_gspass(st, progressed)
     else:
         sid = head(sids)
-        ss = acr_grpc__gsconn_streams(st)
-        if (not (sid in ss)):
+        s = al_map_get_or(acr_grpc__gsconn_streams(st), sid, None)
+        if ((s is None) or
+            ((acr_grpc__gsstream_out(s) is None) and
+                (acr_grpc__gsstream_trailers(s) is None) and
+                (acr_grpc__gsstream_waiter(s) is None))):
             return acr_grpc__gs_drain_pass(st, tail(sids), progressed)
         else:
-            r = acr_grpc__gs_send_one(st, sid, ss.get(sid))
+            r = acr_grpc__gs_send_one(st, sid, s)
             st1 = acr_grpc__gs_stream_tail(acr_grpc__gspass_st(r), sid)
             return acr_grpc__gs_drain_pass(st1, tail(sids), (progressed if al_truthy(progressed) else acr_grpc__gspass_progressed(r)))
 
@@ -2223,6 +2229,15 @@ def acr_grpc__gs_cancel_all(st: AcrGrpc__GsConn, ks: list[int]) -> bool:
         acr_grpc__gs_drop(st, head(ks))
         return acr_grpc__gs_cancel_all(st, tail(ks))
 
+# Reset the wire batch after a successful write without copying an already-empty state.
+# local
+# !caps: !e
+def acr_grpc__gs_clear_out(st: AcrGrpc__GsConn) -> AcrGrpc__GsConn:
+    if (acr_grpc__gsconn_wbuf(st) is None):
+        return st
+    else:
+        return acr_grpc__gsconn_with_wbytes(acr_grpc__gsconn_with_wbuf(st, None), 0)
+
 # Flush the output buffer under budget ms (at least 1).
 # local
 # !caps: (!io !actors !try !e)
@@ -2237,6 +2252,14 @@ def acr_grpc__gs_write_out_ms(st: AcrGrpc__GsConn, ms: int) -> bool:
             0,
             (1 if (ms < 1) else ms)
         )
+
+# Try to deliver already queued frames on input failure without holding teardown behind a slow peer.
+# local
+# !caps: (!io !actors !try !e)
+def acr_grpc__gs_input_closed(st: AcrGrpc__GsConn) -> AcrGrpc__GsConn | None:
+    acr_grpc__gs_write_out_ms(st, 1000)
+    acr_grpc__gs_shutdown(st)
+    return None
 
 # Flush the output buffer: bounded by the preface deadline until SETTINGS arrived, then 10 s per chunk.
 # local
@@ -2391,31 +2414,37 @@ def acr_grpc__gs_without(ws: list[Pid[AcrGrpc__GsWatchMsg]], w: Pid[AcrGrpc__GsW
     else:
         return acr_grpc__gs_without(tail(ws), w, cons(head(ws), acc))
 
-# Handle protocol input, actor exits and timers while the coordinator owns the transport. seen is the
-# activity count at the last progress mark; an idle connection is closed with GOAWAY(NO_ERROR), and a
-# header block left unfinished (CONTINUATION pending) for 2 s is GOAWAY(PROTOCOL_ERROR).
+# Coalesce small writes across ready events in FIFO order, without waiting for more work. The
+# turn and byte caps bound control-frame delay; a full TLS plaintext record flushes immediately.
 # local
 # !caps: (!io !actors !e !try)
-def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen: int) -> str:
+def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen: int, turn: int) -> str:
     now = net.acr_monotonic_ns()
     init = al_bool((not al_truthy(acr_grpc__gsconn_got_settings(st))))
     in_cont = al_bool((not al_num_eq(acr_grpc__gsconn_cont_sid(st), 0)))
     cont_until = (al_wrap((acr_grpc__gsconn_cont_at(st) + 2000000000)) if al_truthy(in_cont) else 0)
-    s0 = acr_grpc__gs_drain(acr_grpc__gs_expire_due(st, map_keys(acr_grpc__gsconn_streams(st)), now))
-    busy = acr_grpc__gs_busy_p(acr_grpc__gsconn_streams(s0), map_keys(acr_grpc__gsconn_streams(s0)))
+    s0 = acr_grpc__gs_expire_due(st, map_keys(acr_grpc__gsconn_streams(st)), now)
+    sendable = acr_grpc__gs_sendable_p(s0, map_keys(acr_grpc__gsconn_streams(s0)))
+    s1 = (acr_grpc__gs_drain(s0) if al_truthy(sendable) else s0)
+    ss = acr_grpc__gsconn_streams(s1)
+    keys = map_keys(ss)
+    busy = acr_grpc__gs_busy_p(ss, keys)
     s = (
-        acr_grpc__gsconn_with_progress_at(s0, now)
-        if (al_truthy(busy) or (not al_num_eq(acr_grpc__gsconn_activity(s0), seen)))
-        else s0
+        acr_grpc__gsconn_with_progress_at(s1, now)
+        if (al_truthy(busy) or (not al_num_eq(acr_grpc__gsconn_activity(s1), seen)))
+        else s1
     )
-    ss = acr_grpc__gsconn_streams(s)
     idle_ns = acr_grpc__gs_idle_ns(s)
     idle_at = al_wrap((acr_grpc__gsconn_progress_at(s) + idle_ns))
     base_until = (acr_grpc__gsconn_preface_until(s) if al_truthy(init) else idle_at)
+    batch = (
+        al_bool((turn > 0)) and
+        (al_bool((acr_grpc__gsconn_wbytes(s) > 0)) and al_bool((acr_grpc__gsconn_wbytes(s) < 16384)))
+    )
     until = (
         now
-        if al_truthy(acr_grpc__gs_sendable_p(s, map_keys(ss)))
-        else acr_grpc__gs_next_deadline(ss, map_keys(ss), (gc.imin(base_until, cont_until) if al_truthy(in_cont) else base_until), idle_ns)
+        if (al_truthy(batch) or (al_truthy(sendable) and al_truthy(acr_grpc__gs_sendable_p(s, keys))))
+        else acr_grpc__gs_next_deadline(ss, keys, (gc.imin(base_until, cont_until) if al_truthy(in_cont) else base_until), idle_ns)
     )
     if (al_truthy(init) and (now >= acr_grpc__gsconn_preface_until(s))):
         acr_grpc__gs_shutdown(s)
@@ -2426,57 +2455,53 @@ def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen
     elif ((not al_truthy(init)) and (not al_truthy(busy)) and (now >= idle_at)):
         acr_grpc__gs_fatal(s, 0, "idle timeout")
         return sym("idle-timeout")
-    elif (not al_truthy(acr_grpc__gs_write_out(s))):
+    elif ((not al_truthy(batch)) and (not al_truthy(acr_grpc__gs_write_out(s)))):
         acr_grpc__gs_shutdown(s)
         return sym("write-failed")
     else:
-        s1 = acr_grpc__gsconn_with_wbuf(s, None)
-        r = (
+        s2: AcrGrpc__GsConn = (s if al_truthy(batch) else acr_grpc__gs_clear_out(s))
+        r: AcrGrpc__GsConn | None = (
             lambda __xar_msg:
                 (
-                    s1
+                    (s2 if (not al_truthy(batch)) else (acr_grpc__gs_clear_out(s2) if al_truthy(acr_grpc__gs_write_out(s2)) else (acr_grpc__gs_shutdown(s2), None)[-1]))
                     if (__xar_msg is None)
                     else (
                         lambda __xar_m:
                             (
                                 (lambda frame, at_ns: (
-                                    acr_grpc__gs_on_frame(acr_grpc__gs_check_deadlines(s1), frame, at_ns)
+                                    acr_grpc__gs_on_frame(acr_grpc__gs_check_deadlines(s2), frame, at_ns)
                                     if al_truthy(gt.grpc_send(reader, AcrGrpc__GsReadNext()))
-                                    else (acr_grpc__gs_shutdown(s1), None)[-1]
+                                    else acr_grpc__gs_input_closed(s2)
                                 ))(__xar_m.frame, __xar_m.at_ns)
                                 if isinstance(__xar_m, AcrGrpc__GsInFrame)
                                 else (
-                                    (lambda code, detail: (
-                                        (acr_grpc__gs_shutdown(s1), None)[-1]
-                                        if al_num_eq(code, 0)
-                                        else acr_grpc__gs_fatal(s1, code, detail)
-                                    ))(__xar_m.code, __xar_m.detail)
+                                    (lambda code, detail: (acr_grpc__gs_input_closed(s2) if al_num_eq(code, 0) else acr_grpc__gs_fatal(s2, code, detail)))(__xar_m.code, __xar_m.detail)
                                     if isinstance(__xar_m, AcrGrpc__GsInEnd)
                                     else (
-                                        (lambda p: (acr_grpc__gs_shutdown(s1), None)[-1])(head(tail(__xar_m)))
+                                        (lambda p: acr_grpc__gs_input_closed(s2))(head(tail(__xar_m)))
                                         if ((is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))) and (lambda p: al_equal(p, reader))(head(tail(__xar_m))))
                                         else (
-                                            (lambda p: acr_grpc__gs_watcher_down(s1, p))(head(tail(__xar_m)))
+                                            (lambda p: acr_grpc__gs_watcher_down(s2, p))(head(tail(__xar_m)))
                                             if (is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None))))
                                             else (
-                                                (lambda sid, data, reply_to, token: acr_grpc__gs_on_emit(acr_grpc__gs_check_deadlines(s1), sid, data, reply_to, token))(__xar_m.sid, __xar_m.data, __xar_m.reply_to, __xar_m.token)
+                                                (lambda sid, data, reply_to, token: acr_grpc__gs_on_emit(acr_grpc__gs_check_deadlines(s2), sid, data, reply_to, token))(__xar_m.sid, __xar_m.data, __xar_m.reply_to, __xar_m.token)
                                                 if isinstance(__xar_m, AcrGrpc__GsEmit)
                                                 else (
-                                                    (lambda sid, token: acr_grpc__gs_cancel_emit(s1, sid, token))(__xar_m.sid, __xar_m.token)
+                                                    (lambda sid, token: acr_grpc__gs_cancel_emit(s2, sid, token))(__xar_m.sid, __xar_m.token)
                                                     if isinstance(__xar_m, AcrGrpc__GsEmitCancel)
                                                     else (
-                                                        (lambda sid, reply_to, token: acr_grpc__gs_on_pull(acr_grpc__gs_check_deadlines(s1), sid, reply_to, token))(__xar_m.sid, __xar_m.reply_to, __xar_m.token)
+                                                        (lambda sid, reply_to, token: acr_grpc__gs_on_pull(acr_grpc__gs_check_deadlines(s2), sid, reply_to, token))(__xar_m.sid, __xar_m.reply_to, __xar_m.token)
                                                         if isinstance(__xar_m, AcrGrpc__GsPull)
                                                         else (
-                                                            (lambda sid, token: acr_grpc__gs_cancel_pull(s1, sid, token))(__xar_m.sid, __xar_m.token)
+                                                            (lambda sid, token: acr_grpc__gs_cancel_pull(s2, sid, token))(__xar_m.sid, __xar_m.token)
                                                             if isinstance(__xar_m, AcrGrpc__GsPullCancel)
                                                             else (
-                                                                (lambda sid, status, message, payload, unary, md: acr_grpc__gs_on_finish(acr_grpc__gs_finished_by(acr_grpc__gs_check_deadlines(s1), sid), sid, status, message, payload, unary, md))(__xar_m.sid, __xar_m.status, __xar_m.message, __xar_m.payload, __xar_m.unary, __xar_m.trailers)
+                                                                (lambda sid, status, message, payload, unary, md: acr_grpc__gs_on_finish(acr_grpc__gs_finished_by(acr_grpc__gs_check_deadlines(s2), sid), sid, status, message, payload, unary, md))(__xar_m.sid, __xar_m.status, __xar_m.message, __xar_m.payload, __xar_m.unary, __xar_m.trailers)
                                                                 if isinstance(__xar_m, AcrGrpc__GsFinish)
                                                                 else (
-                                                                    (lambda w: acr_grpc__gs_watcher_idle(s1, w))(__xar_m.w)
+                                                                    (lambda w: acr_grpc__gs_watcher_idle(s2, w))(__xar_m.w)
                                                                     if isinstance(__xar_m, AcrGrpc__GsWatchIdle)
-                                                                    else (acr_grpc__gs_fatal(s1, 0, "server shutdown") if isinstance(__xar_m, AcrGrpc__GsStop) else None)
+                                                                    else (acr_grpc__gs_fatal(s2, 0, "server shutdown") if isinstance(__xar_m, AcrGrpc__GsStop) else None)
                                                                 )
                                                             )
                                                         )
@@ -2497,7 +2522,7 @@ def acr_grpc__gs_loop(st: AcrGrpc__GsConn, reader: Pid[AcrGrpc__GsReadAck], seen
             acr_grpc__gs_shutdown(r)
             return sym("goaway")
         else:
-            return acr_grpc__gs_loop(r, reader, acr_grpc__gsconn_activity(s))
+            return acr_grpc__gs_loop(r, reader, acr_grpc__gsconn_activity(s), (al_wrap((turn - 1)) if al_truthy(batch) else 8))
 
 # Run one server connection: spawn its frame reader, send SETTINGS and the connection window
 # increment, then enter the coordinator loop.
@@ -2532,6 +2557,7 @@ def acr_grpc__gs_conn_run(tr: h2.H2transport, dispatch: AcrGrpc__GsDisp, paths: 
         None,
         None,
         [init],
+        al_len(init),
         dispatch,
         paths,
         opts,
@@ -2545,7 +2571,7 @@ def acr_grpc__gs_conn_run(tr: h2.H2transport, dispatch: AcrGrpc__GsDisp, paths: 
         None
     )
     monitor(reader)
-    return acr_grpc__gs_loop(st, reader, 0)
+    return acr_grpc__gs_loop(st, reader, 0, 0)
 
 # Live connections: coordinator pid to its transport (closed by the manager if the coordinator crashes).
 type AcrGrpc__GsConns = dict[Pid[AcrGrpc__GsMsg], h2.H2transport]
