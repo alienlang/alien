@@ -1795,16 +1795,22 @@ func xaPushU64Raw(n any, acc any) any {
 	}
 }
 
-// Emit cnt bytes of NOP alignment padding as few instructions using pre-packed 1..7-byte fixnum chunks: the
-// recommended multi-byte forms 0F 1F /0 (3..7 bytes) and 90 / 90 90 for 1..2, so fall-through paths decode fast.
+// Emit cnt bytes of NOP alignment padding as few instructions using Intel/AMD/GAS canonical 1..10-byte forms
+// (66 90 for 2B, 0F 1F /0 for 3..10B) pre-packed into fixnum chunks so fall-through paths decode fast.
 func xaPushNopsRaw(cnt any, acc any) any {
 	if (cnt <= 0) {
 		return acc
-	} else if (cnt >= 7) {
-		return xaPushNopsRaw(alWrap((cnt - 7)), alCons(504403158273892111, acc))
+	} else if (cnt >= 10) {
+		return xaPushNopsRaw(alWrap((cnt - 10)), alCons(288230376151711744, alCons(432346131684339302, acc)))
 	} else {
 		__xar_case_k := cnt
 		switch __xar_case_k {
+		case 9:
+			return alCons(288230376151711744, alCons(360287972406267750, acc))
+		case 8:
+			return alCons(288230376151711744, alCons(288230376160370447, acc))
+		case 7:
+			return alCons(504403158273892111, acc)
 		case 6:
 			return alCons(432345565370453862, acc)
 		case 5:
@@ -1814,7 +1820,7 @@ func xaPushNopsRaw(cnt any, acc any) any {
 		case 3:
 			return alCons(216172782113791759, acc)
 		case 2:
-			return alCons(144115188075892880, acc)
+			return alCons(144115188075892838, acc)
 		default:
 			return alCons(72057594037928080, acc)
 		}

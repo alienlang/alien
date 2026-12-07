@@ -1,10 +1,11 @@
-// [Alien pure view (js) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 142 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
 const al_truthy = (x) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x) => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a, b) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a, b) => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a, b) { // equal: structural; returns true or null
   if (a === b) return true;
@@ -5776,6 +5777,7 @@ function xaBeX64PpFlagsDeadP(xs, fuel) {
       (op === 44n) ||
       (op === 45n) ||
       (op === 51n) ||
+      (op === 186n) ||
       (op === 191n) ||
       (op === 135n) ||
       (op === 136n) ||
@@ -5978,5 +5980,250 @@ function xaBeX64TrimFramedCs(ir) {
       return xaBeX64FramedStripCs(ir, head(sd), xaBeX64NhrHdrTag(tail(sd)), null, null);
     }
   }
+}
+
+/**
+ * True when GPR `r` (non-callee-saved caller reg) is dead at label `lbl`: the target returns a constant
+ * (`mov r0, imm` / `xor r0, r0`) after optional callee-saved pops (`19`), `add rsp` (`11 4`), or rbp epilogue.
+ */
+function xaBeX64PpDeadAtLblP(r, lbl, ltM) {
+  const tail_2 = (ltM.get(lbl) ?? null);
+  if (((tail_2 === null) ||
+    (r === 3n) ||
+    (r === 4n) ||
+    (r === 5n) ||
+    (r === 12n) ||
+    (r === 13n) ||
+    (r === 14n) ||
+    (r === 15n))) {
+    return null;
+  } else {
+    return xaBeX64PpConstRetP(r, tail_2, 12n);
+  }
+}
+
+/** True when GPR `r` is a caller-saved scratch register never used as a SysV argument (only rax=0, r10=10, r11=11). */
+// local
+function xaBeX64PpNonArgP(r) {
+  return (al_bool((r === 0n)) || (al_bool((r === 10n)) || al_bool((r === 11n))));
+}
+
+/** Walk up to `fuel` instructions at a target checking that `r` is never read before `ret` or an overwrite of `r`. */
+/** @param {bigint} fuel */
+function xaBeX64PpConstRetP(r, xs, fuel) {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if ((op === 21n)) {
+      return al_bool((!(r === 0n)));
+    } else if ((((op === 7n) || (op === 9n)) && al_truthy(xaBeX64NoreturnRtP(nth(1n, ins))))) {
+      return xaBeX64PpNonArgP(r);
+    } else if (((op === 4n) && (head(tail(ins)) === r))) {
+      return true;
+    } else if ((((op === 27n) || (op === 163n)) && (head(tail(ins)) === r) && (nth(2n, ins) === r))) {
+      return true;
+    } else if (((op === 4n) || (((op === 27n) || (op === 163n)) && (head(tail(ins)) === nth(2n, ins))))) {
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+    } else if (((op === 2n) && (nth(2n, ins) === 5n) && (!(head(tail(ins)) === r)))) {
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+    } else if (((op === 33n) && (!(head(tail(ins)) === r)))) {
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+    } else if (((op === 190n) && (!(nth(1n, ins) === r)) && (!(nth(2n, ins) === r)) && (!(nth(3n, ins) === r)))) {
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+    } else if ((al_equal(ins, [1n, 4n, 5n]) || (op === 19n) || ((op === 11n) && (head(tail(ins)) === 4n)))) {
+      return xaBeX64PpConstRetP(r, tail(xs), al_wrap((fuel - 1n)));
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when the first non-label instruction at label `lbl` in `lt-m` immediately overwrites GPR `a` without reading it. */
+function xaBeX64PpLblOverwritesP(a, lbl, ltM) {
+  return xaBeX64PpFirstOwP(a, (ltM.get(lbl) ?? null), 4n);
+}
+
+/**
+ * Walk up to `fuel` leading labels/NOPs checking if the first real instruction overwrites `a` without reading `a`.
+ * Single-base `[base+disp]` ops (`2, 14, 135`) check `base=(nth 2)`; indexed ops (`40, 42, 44, 120, 148, 187`) check both `base` and `idx`.
+ */
+// local
+/** @param {bigint} fuel */
+function xaBeX64PpFirstOwP(a, xs, fuel) {
+  if (((xs === null) || (fuel <= 0n))) {
+    return null;
+  } else {
+    const ins = head(xs);
+    const op = head(ins);
+    if (((op === 0n) || (op === 51n) || (op === 191n))) {
+      return xaBeX64PpFirstOwP(a, tail(xs), al_wrap((fuel - 1n)));
+    } else if (((op === 4n) && (head(tail(ins)) === a))) {
+      return true;
+    } else if ((((op === 27n) || (op === 163n)) && (head(tail(ins)) === a) && (nth(2n, ins) === a))) {
+      return true;
+    } else if ((((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+      (head(tail(ins)) === a) &&
+      (!(nth(2n, ins) === a)))) {
+      return true;
+    } else if ((((op === 40n) ||
+        (op === 42n) ||
+        (op === 44n) ||
+        (op === 120n) ||
+        (op === 148n) ||
+        (op === 187n)) &&
+      (head(tail(ins)) === a) &&
+      (!(nth(2n, ins) === a)) &&
+      (!(nth(3n, ins) === a)))) {
+      return true;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Tail-recursive worklist proving GPR `a` is overwritten before any read along every `(xs . fuel)` branch path.
+ * At `ret` (21) `r10`/`r11` are always dead; volatile non-return GPRs (`rcx,rdx,r8,r9`) are dead only when `single-ret-p` is true.
+ */
+// local
+function xaBeX64PpOwWork(a, work, ltM, singleRetP) {
+  if ((work === null)) {
+    return true;
+  } else {
+    const item = head(work);
+    const xs = head(item);
+    const fuel = tail(item);
+    const restW = tail(work);
+    if (((xs === null) || (fuel <= 0n))) {
+      return null;
+    } else {
+      const ins = head(xs);
+      const op = head(ins);
+      if (((op === 0n) || (op === 51n) || (op === 191n) || (op === 186n))) {
+        return xaBeX64PpOwWork(a, cons(cons(tail(xs), al_wrap((fuel - 1n))), restW), ltM, singleRetP);
+      } else if ((op === 21n)) {
+        if (((a === 10n) ||
+          (a === 11n) ||
+          (al_truthy(singleRetP) && ((a === 1n) || (a === 2n) || (a === 8n) || (a === 9n))))) {
+          return xaBeX64PpOwWork(a, restW, ltM, singleRetP);
+        } else {
+          return null;
+        }
+      } else if ((((op === 7n) || (op === 9n)) && al_truthy(xaBeX64NoreturnRtP(nth(1n, ins))))) {
+        if (al_truthy(xaBeX64PpNonArgP(a))) {
+          return xaBeX64PpOwWork(a, restW, ltM, singleRetP);
+        } else {
+          return null;
+        }
+      } else if ((((op === 7n) || (op === 8n)) && ltM.has(nth(1n, ins)))) {
+        return xaBeX64PpOwWork(a, cons(cons((ltM.get(nth(1n, ins)) ?? null), al_wrap((fuel - 1n))), restW), ltM, singleRetP);
+      } else if (((((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+          (head(tail(ins)) === a) &&
+          (!(nth(2n, ins) === a))) ||
+        (((op === 40n) ||
+            (op === 42n) ||
+            (op === 44n) ||
+            (op === 120n) ||
+            (op === 148n) ||
+            (op === 187n)) &&
+          (head(tail(ins)) === a) &&
+          (!(nth(2n, ins) === a)) &&
+          (!(nth(3n, ins) === a))) ||
+        ((op === 4n) && (head(tail(ins)) === a)) ||
+        (((op === 27n) || (op === 163n)) && (head(tail(ins)) === a) && (nth(2n, ins) === a)))) {
+        return xaBeX64PpOwWork(a, restW, ltM, singleRetP);
+      } else if (((((op === 1n) || (op === 2n) || (op === 14n) || (op === 38n) || (op === 135n) || (op === 143n)) &&
+          (!(head(tail(ins)) === a)) &&
+          (!(nth(2n, ins) === a))) ||
+        (((op === 40n) ||
+            (op === 42n) ||
+            (op === 44n) ||
+            (op === 120n) ||
+            (op === 148n) ||
+            (op === 187n)) &&
+          (!(head(tail(ins)) === a)) &&
+          (!(nth(2n, ins) === a)) &&
+          (!(nth(3n, ins) === a))) ||
+        (((op === 4n) ||
+            (op === 10n) ||
+            (op === 11n) ||
+            (op === 12n) ||
+            (op === 13n) ||
+            (op === 31n) ||
+            (op === 32n) ||
+            (op === 33n) ||
+            (op === 34n) ||
+            (op === 35n) ||
+            (op === 36n) ||
+            (op === 61n) ||
+            (op === 62n) ||
+            (op === 137n) ||
+            (op === 138n) ||
+            (op === 141n) ||
+            (op === 142n) ||
+            (op === 183n)) &&
+          (!(head(tail(ins)) === a))) ||
+        ((op === 140n) && (!(nth(2n, ins) === a))) ||
+        (((op === 22n) ||
+            (op === 25n) ||
+            (op === 26n) ||
+            (op === 27n) ||
+            (op === 23n) ||
+            (op === 24n) ||
+            (op === 28n) ||
+            (op === 163n)) &&
+          (!(head(tail(ins)) === a)) &&
+          (!(nth(2n, ins) === a))) ||
+        (((op === 3n) || (op === 39n) || (op === 136n) || (op === 144n)) &&
+          (!(head(tail(ins)) === a)) &&
+          (!(nth(3n, ins) === a))) ||
+        (((op === 188n) || (op === 190n)) &&
+          (!(nth(1n, ins) === a)) &&
+          (!(nth(2n, ins) === a)) &&
+          (!(nth(3n, ins) === a))) ||
+        ((op === 77n) && (!(head(tail(ins)) === a)) && (!(nth(2n, ins) === a))))) {
+        return xaBeX64PpOwWork(a, cons(cons(tail(xs), al_wrap((fuel - 1n))), restW), ltM, singleRetP);
+      } else if (((op === 5n) || (op === 6n))) {
+        const tgt = nth(2n, ins);
+        if ((al_truthy(xaBeX64PpDeadAtLblP(a, tgt, ltM)) || al_truthy(xaBeX64PpLblOverwritesP(a, tgt, ltM)))) {
+          return xaBeX64PpOwWork(a, cons(cons(tail(xs), al_wrap((fuel - 1n))), restW), ltM, singleRetP);
+        } else if (((fuel > 12n) && ltM.has(tgt))) {
+          return xaBeX64PpOwWork(a, cons(
+            cons(tail(xs), al_wrap((fuel - 1n))),
+            cons(cons((ltM.get(tgt) ?? null), al_wrap((fuel - 12n))), restW)
+          ), ltM, singleRetP);
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    }
+  }
+}
+
+/** True when `xs` overwrites GPR `a` without reading it (conservative: only `r10`/`r11` dead at `ret`). */
+/** @param {bigint} fuel */
+function xaBeX64PpOverwritesSoonP(a, xs, ltM, fuel) {
+  return xaBeX64PpOwWork(a, [cons(xs, fuel)], ltM, null);
+}
+
+/** Single-return-aware variant: treats volatile non-return GPRs (`rcx,rdx,r8,r9`) as dead at `ret` only when `single-ret-p` is true. */
+/** @param {bigint} fuel */
+function xaBeX64PpOverwritesSoonSrP(a, xs, ltM, fuel, singleRetP) {
+  return xaBeX64PpOwWork(a, [cons(xs, fuel)], ltM, singleRetP);
+}
+
+/** True when `r` is dead at branch target `lbl` (either returning a constant or overwritten before any read). */
+function xaBeX64PpDeadAtTgtP(r, lbl, ltM) {
+  return al_or(
+    xaBeX64PpDeadAtLblP(r, lbl, ltM),
+    () => al_or(
+      xaBeX64PpLblOverwritesP(r, lbl, ltM),
+      () => xaBeX64PpOverwritesSoonP(r, (ltM.get(lbl) ?? null), ltM, 36n)
+    )
+  );
 }
 
