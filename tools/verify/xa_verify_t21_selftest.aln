@@ -18,7 +18,25 @@
     ;; and a caller passing a value outside the 61-bit i64 range is refuted (never accepted).
     (vec "t21_rf_result_param_kind_test"
          "(def f ((result int (funcall (lambda ((q i64)) (> q 0)) result))) -> (i64 (= result 1)) 1) (def g () -> i64 (f 4611686018427387904))"
-         "could not prove requires of f")))
+         "could not prove requires of f")
+    (vec "t21_rf_bad_cond_capture"
+         "(def f ((y bool) (x (i64 y (cond (y (> y 0)) (t (> y 100)))))) -> (i64 (> result 50)) (if y 51 x))"
+         "Non-bool variable used as condition: x")
+    (vec "t21_rf_bad_cond_let_capture"
+         "(def f ((y bool) (x (i64 b (let ((y (> b 0))) (cond (y (> b 0)) (t (> b 100))))))) -> (i64 (> result 50)) (if y 51 x))"
+         "could not prove ensures in f")
+    (vec "t21_rf_bad_alias_cond_capture"
+         "(type Small (i64 b (let ((y (> b 0))) (cond (y (> b 0)) (t (> b 100)))))) (def f ((y bool) (x Small)) -> (i64 (> result 50)) (if y 51 x))"
+         "could not prove ensures in f")
+    (vec "t21_rf_bad_callhead_not"
+         "(def f ((x (i64 not (not (= not 0))))) -> (i64 (not (= result 0))) x)"
+         "Hygiene violation in requires of f: cannot call local variable 'x' in call-head position")
+    (vec "t21_rf_bad_callhead_fn"
+         "(def max2 ((a i64) (b i64)) -> i64 (if (> a b) a b)) (def h ((x (i64 max2 (= (max2 max2 0) -1)))) -> (i64 (= result 99)) 5)"
+         "Hygiene violation in requires of h: cannot call local variable 'x' in call-head position")
+    (vec "t21_rf_bad_rp_callhead"
+         "(def max2 ((a i64) (b i64)) -> i64 (if (> a b) a b)) (def h ((x (i64 b (let ((max2 b)) (= (max2 b 0) -1))))) -> (i64 (= result 99)) 5)"
+         "Hygiene violation in requires of h: cannot call local variable '__xa_rf0' in call-head position")))
 
 ;; Run every positive; `(cons ok count-or-detail)`.
 (def- xan-st-t21-all-good (cases (n i64)) (!try)
