@@ -313,7 +313,16 @@ def xct_addsub(a, b, sub_p: bool):
         if ((so is None) and ((not (xct_so(a) is None)) or (not (xct_so(b) is None))))
         else rs
     )
-    return xct_with_po((xct_with_rs(xct_const(((xct_ko(a) - xct_ko(b)) if al_truthy(sub_p) else (xct_ko(a) + xct_ko(b)))), rs2, so) if (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b))) else (xct_with_nn(xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)) if ((not al_truthy(sub_p)) and al_truthy(xct_hz(a)) and al_truthy(xct_hz(b))) else xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so))), xct_po_addsub(a, b, sub_p))
+    return xct_with_po((xct_with_rs(xct_const(((xct_ko(a) - xct_ko(b)) if al_truthy(sub_p) else (xct_ko(a) + xct_ko(b)))), rs2, so) if (al_truthy(xct_known_p(a)) and al_truthy(xct_known_p(b))) else (a if (al_truthy(xct_known_p(b)) and
+        al_num_eq(xct_ko(b), 0) and
+        (not al_truthy(xct_s(b))) and
+        (xct_rs(b) is None) and
+        (xct_so(b) is None)) else (b if ((not al_truthy(sub_p)) and
+        al_truthy(xct_known_p(a)) and
+        al_num_eq(xct_ko(a), 0) and
+        (not al_truthy(xct_s(a))) and
+        (xct_rs(a) is None) and
+        (xct_so(a) is None)) else (xct_with_nn(xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so)) if ((not al_truthy(sub_p)) and al_truthy(xct_hz(a)) and al_truthy(xct_hz(b))) else xct_mk(al_or(xct_s(a), lambda: xct_s(b)), ((r ^ m) & m), r, None, None, rs2, so))))), xct_po_addsub(a, b, sub_p))
 
 # Multiplication: trailing known-zero bits add up.
 def xct_mul(a, b):
@@ -335,14 +344,23 @@ def xct_tz(v: Any, i: int) -> int:
     else:
         return xct_tz(v, al_wrap((i + 1)))
 
-# Left shift by the constant k.
+# Left shift by the constant k (0 <= a < 2^16 shifted by k < 16 stays in [0, 2^31), non-negative and fixnum).
 def xct_shl_k(a, k: int):
     if (k <= 0):
         return a
     elif (k >= 16):
         return xct_mk(xct_s(a), 65535, 0, None, None, xct_rs(a), None)
     else:
-        return xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, None, xct_rs(a), None)
+        hz_nn = (
+            (al_bool((xct_rs(a) is None)) and al_bool((xct_so(a) is None)))
+            if al_truthy(xct_hz(a))
+            else None
+        )
+        r = xct_mk(xct_s(a), ((al_wrap((xct_kz(a) << (k & 63))) | xct_lomask(k)) & 65535), (al_wrap((xct_ko(a) << (k & 63))) & 65535), None, hz_nn, xct_rs(a), None)
+        if al_truthy(hz_nn):
+            return xct_with_nn(r)
+        else:
+            return r
 
 # Arithmetic (arith-p) or logical right shift by the constant k; either shift keeps a non-negative value
 # non-negative (the sign bit shifted in by sar is 0).
@@ -1175,13 +1193,24 @@ def xct_opnd(c: XaiCfgMap, x):
     else:
         return xct_pub()
 
-# Value of SSA name n refined by a "t0:n" branch fact (the true edge of (x & 7) == 0): its low 3 bits are zero.
+# Value of SSA name n refined by dominating "t0:n" (tag-0 fixnum word) and "ub:n" (0 <= n < 2^16) branch facts.
 def xct_tag0_refine(c: XaiCfgMap, n: str, v):
-    if ((not (v is None)) and (("t0:" + n) in c.get("facts"))):
-        r = xct_mk(xct_s(v), (xct_kz(v) | 7), (xct_ko(v) & 65528), xct_hz(v), xct_fx(v), xct_rs(v), xct_so(v))
-        return xct_with_po((xct_with_nn(r) if al_truthy(xct_nn(v)) else r), xct_po(v))
-    else:
+    if (v is None):
         return v
+    else:
+        f = c.get("facts")
+        v1 = (
+            (
+                lambda r:
+                    xct_with_po((xct_with_nn(r) if al_truthy(xct_nn(v)) else r), xct_po(v))
+            )(xct_mk(xct_s(v), (xct_kz(v) | 7), (xct_ko(v) & 65528), xct_hz(v), xct_fx(v), xct_rs(v), xct_so(v)))
+            if (("t0:" + n) in f)
+            else v
+        )
+        if (al_truthy(xct_nn(v1)) and (xct_rs(v1) is None) and (xct_so(v1) is None) and (("ub:" + n) in f)):
+            return xct_with_nn(xct_mk(xct_s(v1), xct_kz(v1), xct_ko(v1), True, True, None, None))
+        else:
+            return v1
 
 # Identity of an operand within the current block: aliases recorded by xct-loc-alias, else its own name.
 def xct_vn(c: XaiCfgMap, x):
@@ -1342,11 +1371,15 @@ def xct_eval_load(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
             else v
         ))
 
-# True when an index operand is proven non-negative (by its value or by a dominating unsigned bounds check).
+# True when an index operand (or its block-local alias) is proven non-negative by its value or a dominating bounds check.
 def xct_idx_nn_p(c: XaiCfgMap, x, idx) -> bool:
+    vn = xct_vn(c, x)
     return al_or(
         xct_nn(idx),
-        lambda: (symbolp(x) and (al_bool((not (x is None))) and al_bool((str(x) in c.get("facts")))))
+        lambda: (
+            (symbolp(x) and (al_bool((not (x is None))) and al_bool((str(x) in c.get("facts"))))) or
+            (al_bool((not (vn is None))) and al_bool((vn in c.get("facts"))))
+        )
     )
 
 # Transfer and sink checks for l.store / l.storex / l.store.wb and ordered variants.
@@ -1406,15 +1439,21 @@ def xct_eval_shift(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
         c1 = (c if (orig is None) else xct_loc_alias(c, dst, orig))
         return xct_def(c1, dst, xct_shr_k(a, k, al_equal(op, "l.sar")))
 
-# Abstract sum a + b, non-negative when one operand is non-negative and below a constant (a "ub:" branch fact)
-# and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
+# Abstract sum a + b, non-negative when one operand (or its block-local alias) is non-negative and below a constant
+# (a "ub:" branch fact) and the other is a known constant below 2^16: their sum stays below 2^63, so it cannot wrap.
 def xct_add_nn(c: XaiCfgMap, xa, a, xb, b):
     r = xct_addsub(a, b, None)
     ub_p = (lambda x, v: (
-        (symbolp(x) and (al_bool((not (x is None))) and al_bool((("ub:" + str(x)) in c.get("facts")))))
-        if al_truthy(xct_nn(v))
-        else None
-    ))
+        lambda vn:
+            (
+                (
+                    (symbolp(x) and (al_bool((not (x is None))) and al_bool((("ub:" + str(x)) in c.get("facts"))))) or
+                    (al_bool((not (vn is None))) and al_bool((("ub:" + vn) in c.get("facts"))))
+                )
+                if al_truthy(xct_nn(v))
+                else None
+            )
+    )(xct_vn(c, x)))
     if ((al_truthy(ub_p(xa, a)) and al_truthy(xct_known_p(b)) and al_truthy(xct_nn(b))) or
         (al_truthy(ub_p(xb, b)) and al_truthy(xct_known_p(a)) and al_truthy(xct_nn(a)))):
         return xct_with_nn(r)
@@ -1471,7 +1510,7 @@ def xct_eval_cmp(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     else:
         same = (al_bool((not (va is None))) and al_equal(va, vb))
         c1 = (
-            map_put(c, "cdefs", map_put(c.get("cdefs"), dst, [al_sub(op, 2, al_len(op)), str(nth(0, args)), b]))
+            map_put(c, "cdefs", map_put(c.get("cdefs"), dst, [al_sub(op, 2, al_len(op)), str(nth(0, args)), b, va]))
             if (symbolp(nth(0, args)) and (not (nth(0, args) is None)))
             else c
         )
@@ -2002,25 +2041,31 @@ def xct_br_facts(c: XaiCfgMap, cond_x) -> tuple[list[Any], list[Any]]:
     )
     if (d is None):
         return cons(None, None)
-    elif (al_equal(head(d), "eq") and
-        al_truthy(xct_known_p(nth(2, d))) and
-        al_num_eq(xct_ko(nth(2, d)), 0) and
-        (("t7:" + nth(1, d)) in c.get("cdefs"))):
-        return cons([("t0:" + c.get("cdefs").get(("t7:" + nth(1, d))))], None)
-    elif (not al_truthy(xct_nn(nth(2, d)))):
-        return cons(None, None)
-    elif (al_equal(head(d), "ult") or al_equal(head(d), "ule")):
-        return cons([nth(1, d)], None)
-    elif (al_equal(head(d), "uge") or al_equal(head(d), "ugt")):
-        return cons(None, [nth(1, d)])
-    elif (not al_truthy(xct_known_p(nth(2, d)))):
-        return cons(None, None)
-    elif (al_equal(head(d), "lt") or al_equal(head(d), "le")):
-        return cons([("ub:" + nth(1, d))], None)
-    elif (al_equal(head(d), "ge") or al_equal(head(d), "gt")):
-        return cons(None, [("ub:" + nth(1, d))])
     else:
-        return cons(None, None)
+        nm = nth(1, d)
+        va = nth(3, d)
+        both = (lambda pfx: ([(pfx + nm), (pfx + va)] if ((not (va is None)) and (not al_equal(va, nm))) else [(pfx + nm)]))
+        if (al_equal(head(d), "eq") and
+            al_truthy(xct_known_p(nth(2, d))) and
+            al_num_eq(xct_ko(nth(2, d)), 0) and
+            (("t7:" + nm) in c.get("cdefs"))):
+            return cons([("t0:" + c.get("cdefs").get(("t7:" + nm)))], None)
+        elif (not al_truthy(xct_nn(nth(2, d)))):
+            return cons(None, None)
+        elif (al_equal(head(d), "ult") or al_equal(head(d), "ule")):
+            return cons(both(""), None)
+        elif (al_equal(head(d), "uge") or al_equal(head(d), "ugt")):
+            return cons(None, both(""))
+        elif (not ((al_truthy(xct_known_p(nth(2, d))) or al_truthy(xct_hz(nth(2, d)))) and
+            (not al_truthy(xct_s(nth(2, d)))) and
+            (xct_rs(nth(2, d)) is None))):
+            return cons(None, None)
+        elif (al_equal(head(d), "lt") or al_equal(head(d), "le")):
+            return cons(both("ub:"), None)
+        elif (al_equal(head(d), "ge") or al_equal(head(d), "gt")):
+            return cons(None, both("ub:"))
+        else:
+            return cons(None, None)
 
 # switch terminator: a secret scrutinee is a sink (jump table index); every arm is reachable.
 def xct_eval_switch(c: XaiCfgMap, term) -> XaiCfgMap:
@@ -2181,7 +2226,8 @@ def xct_get_parsed(c: XaiCfgMap, name: str):
 # once a function has many contexts, bounding recursion: the widened values range over a finite set.
 def xct_widen(v):
     p = xct_po(v)
-    return xct_with_po(xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), None, xct_fx(v), xct_rs(v), xct_so(v)), (p if (numberp(p) and (p >= 0) and (p < 8)) else None))
+    r = xct_mk(xct_s(v), (xct_kz(v) & 7), (xct_ko(v) & 7), xct_hz(v), xct_fx(v), xct_rs(v), xct_so(v))
+    return xct_with_po((xct_with_nn(r) if al_truthy(xct_nn(v)) else r), (p if (numberp(p) and (p >= 0) and (p < 8)) else None))
 
 # Serialize an argument list into a context key suffix.
 def xct_ser_list(avs: list[Any]) -> str:

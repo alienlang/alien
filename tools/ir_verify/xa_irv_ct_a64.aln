@@ -216,8 +216,16 @@
          (r (if same (xct-const 0) (xca-alu2 fam a b)))
          (st1 (if (and ext (fx= d 31)) (xcb-set st 31 r) (xca-wz st d r (xcb-fresh idx)))))
     (cond
-      ((or (eq op 'adds-r) (eq op 'subs-r))
-       (values c (xcb-set-flags st1 (or (xct-s a) (xct-s b)) (if (eq op 'subs-r) (xcb-cmp-src a b same) (xcb-arith-src r))) 0 nil))
+      ((eq op 'subs-r)
+       (let* ((va0 (if (fx= n 31) nil (xcb-vn st1 n)))
+              (need-vn (and (not (fx= n 31)) (not (fx= d n)) (null va0)))
+              (va (if need-vn (xcb-fresh idx) va0))
+              (st2 (if need-vn (xcb-set-vn st1 n a va) st1)))
+         (values c (xcb-set-flags-xk st2 (or (xct-s a) (xct-s b)) (xcb-cmp-src a b same)
+                                     (if (null va) nil (cons va (xct-nn b))) (xcb-small-k b))
+                 0 nil)))
+      ((eq op 'adds-r)
+       (values c (xcb-set-flags st1 (or (xct-s a) (xct-s b)) (xcb-arith-src r)) 0 nil))
       (t (values c st1 0 nil)))))
 
 ;; Immediate add/sub (rn and rd 31 = sp; the flag-setting forms write xzr), with exact stack-offset tracking.
@@ -234,9 +242,14 @@
          (r (xcb-so-imm (xct-addsub a b sub-p) a k))
          (st1 (cond (fl (xca-wz st d r (xcb-fresh idx))) ((fx= d 31) (xcb-set st 31 r)) (t (xcb-set-vn st d r (xcb-fresh idx))))))
     (if fl
-      (values c (xcb-set-flags-x st1 (xct-s a) (if sub-p (xcb-cmp-src a b nil) (xcb-arith-src r))
-                                 (if (and sub-p (not (null (xcb-vn st (nth 2 ins))))) (cons (xcb-vn st (nth 2 ins)) t) nil))
-              0 nil)
+      (let* ((rn (nth 2 ins))
+             (va0 (xcb-vn st1 rn))
+             (need-vn (and sub-p (not (fx= rn 31)) (not (fx= d rn)) (null va0)))
+             (va (if need-vn (xcb-fresh idx) va0))
+             (st2 (if need-vn (xcb-set-vn st1 rn a va) st1)))
+        (values c (xcb-set-flags-xk st2 (xct-s a) (if sub-p (xcb-cmp-src a b nil) (xcb-arith-src r))
+                                    (if (and sub-p (not (null va))) (cons va t) nil) (if sub-p (xcb-small-k b) nil))
+                0 nil))
       (values c st1 0 nil))))
 
 ;; Logical immediates (and/orr/eor with N = 1 or the replicated N = 0 forms). Rd = 31 encodes sp here, so such a
@@ -394,7 +407,11 @@
       ((eq op 'ccmp-i) (xca-step-ccmp c st ins a b same fs))
       ((or (eq op 'cmn-i) (eq op 'cmn-i12)) (values c (xcb-set-flags st fs (xcb-arith-src (xct-addsub a b nil))) 0 nil))
       ((xav-str-starts-with-p s "tst") (values c (xcb-set-flags st fs (xca-logic-src (if same a (xct-and a b)))) 0 nil))
-      (t (values c (xcb-set-flags-xk st fs (xcb-cmp-src a b same) (if (null va) nil (cons va (xct-nn b))) (xcb-small-k b)) 0 nil)))))
+      (t
+       (let* ((need-vn (and (null va) (not (fx= n 31))))
+              (va1 (if need-vn (xcb-fresh idx) va))
+              (st1 (if need-vn (xcb-set-vn st n a va1) st)))
+         (values c (xcb-set-flags-xk st1 fs (xcb-cmp-src a b same) (if (null va1) nil (cons va1 (xct-nn b))) (xcb-small-k b)) 0 nil))))))
 
 ;; ccmp-i rn #imm #nzcv cond: when cond is decided on the current flags the result is either the compare of rn with
 ;; imm or the constant NZCV nibble (both carry only their own taint); an undecided cond joins both and the flags taint.

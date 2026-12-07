@@ -1,74 +1,97 @@
-<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 1088" width="600" height="1088" role="img" aria-label="AlienDB Wave 11 Benchmark Scorecard">
-<title>AlienDB Wave 11 Benchmark Scorecard</title>
-<rect x="0.5" y="0.5" width="599" height="1087" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
-<text x="20" y="36" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#1f2328">AlienDB Wave 11 Benchmark Scorecard</text>
-<text x="20" y="58" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#57606a">Medians of recorded runs · verified checksums · bench/db/results_*.json</text>
-<line x1="20" y1="72" x2="580" y2="72" stroke="#eaeef2" stroke-width="1"/>
-<rect x="20" y="86" width="560" height="107" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
-<rect x="20" y="86" width="6" height="107" rx="3" fill="#22c55e"/>
-<text x="38" y="114" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">PostgreSQL 17.2 · ALNR v1 TPCB</text>
-<rect x="482" y="98" width="86" height="24" rx="6" fill="#dcfce7"/>
-<text x="525.0" y="115" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">8/8 + 8/8</text>
-<text x="38" y="140" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">vs PL/pgSQL (1 RTT) and pgbench SQL (6 RTT), 1-16 clients</text>
-<text x="38" y="159" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">fsync 16c: 14,323 vs 8,992 / 8,358 TPS</text>
-<text x="38" y="178" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">async 1c: 27,070 vs 14,250 / 4,625 TPS</text>
-<rect x="20" y="203" width="560" height="126" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
-<rect x="20" y="203" width="6" height="126" rx="3" fill="#22c55e"/>
-<text x="38" y="231" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">RocksDB 9.7.3 · 10M rows, 16 MiB</text>
-<rect x="498" y="215" width="70" height="24" rx="6" fill="#dcfce7"/>
-<text x="533.0" y="232" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">5/5</text>
-<text x="38" y="257" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">pager_schema pool: load 5,756 vs 10,213 ms</text>
-<text x="38" y="276" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">index eq 305.6 vs 457.1 · range 46.0 vs 131.4 ms</text>
-<text x="38" y="295" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">1M pager batch 4/4 vs RocksDB, LMDB, SQLite3</text>
-<text x="38" y="314" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: 1M single-row put 839.3 vs RocksDB 810.2 ms</text>
-<rect x="20" y="339" width="560" height="107" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
-<rect x="20" y="339" width="6" height="107" rx="3" fill="#f59e0b"/>
-<text x="38" y="367" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">LMDB 0.9.33 · opt-in pager_mmap</text>
-<rect x="482" y="351" width="86" height="24" rx="6" fill="#fef3c7"/>
-<text x="525.0" y="368" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#b45309">4/5 · 3/5</text>
-<text x="38" y="393" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">4/5 at 1M rows, 3/5 at 10M rows</text>
-<text x="38" y="412" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">10M index eq 93.8 vs 135.1 · scan 18.5 vs 28.8 ms</text>
-<text x="38" y="431" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: LMDB leads load and 10M gets (1,140 vs 1,109 ms)</text>
-<rect x="20" y="456" width="560" height="88" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
-<rect x="20" y="456" width="6" height="88" rx="3" fill="#22c55e"/>
-<text x="38" y="484" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">SQLite3 · JSONB index + 1M pager</text>
-<rect x="498" y="468" width="70" height="24" rx="6" fill="#dcfce7"/>
-<text x="533.0" y="485" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">WIN</text>
-<text x="38" y="510" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">3.54.1 JSONB path eq: 317 vs 705 ns (2.22x)</text>
-<text x="38" y="529" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">1M pager gets: 439.4 vs 1,509.2 ms (3.43x)</text>
-<rect x="20" y="554" width="560" height="126" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
-<rect x="20" y="554" width="6" height="126" rx="3" fill="#22c55e"/>
-<text x="38" y="582" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">sql.js · wasm32 on Node 24 &amp; Bun</text>
-<rect x="498" y="566" width="70" height="24" rx="6" fill="#dcfce7"/>
-<text x="533.0" y="583" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">100%</text>
-<text x="38" y="608" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Every like-for-like row, both runtimes</text>
-<text x="38" y="627" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">50k PK: 6.37 vs 513.6 ms (80.6x) on Node</text>
-<text x="38" y="646" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Batch build 10k: 7.10 vs 9.39 ms Node, 7.12 vs 12.99 Bun</text>
-<text x="38" y="665" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: one call per row build is 55.2 ms</text>
-<rect x="20" y="690" width="560" height="107" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
-<rect x="20" y="690" width="6" height="107" rx="3" fill="#22c55e"/>
-<text x="38" y="718" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">PG 17.2 LISTEN/NOTIFY · streams</text>
-<rect x="482" y="702" width="86" height="24" rx="6" fill="#dcfce7"/>
-<text x="525.0" y="719" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">1.5x-2.4x</text>
-<text x="38" y="744" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">acr_aql_stream push vs NOTIFY + re-query, p50</text>
-<text x="38" y="763" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">request to delivery: 348 vs 531 µs (1 sub)</text>
-<text x="38" y="782" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">request to delivery: 889 vs 2,137 µs (16 subs)</text>
-<rect x="20" y="807" width="560" height="126" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
-<rect x="20" y="807" width="6" height="126" rx="3" fill="#3b82f6"/>
-<text x="38" y="835" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Distributed ALNR · 1x1 to 8x1</text>
-<rect x="482" y="819" width="86" height="24" rx="6" fill="#dbeafe"/>
-<text x="525.0" y="836" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#1d4ed8">2.3x-2.5x</text>
-<text x="38" y="861" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">async point ops: 88,792 to 208,119 ops/s</text>
-<text x="38" y="880" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">fsync point ops: 5,638 to 14,247 ops/s</text>
-<text x="38" y="899" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">2x3 quorum: 3,459 ops/s + live kill -9 Jepsen test</text>
-<text x="38" y="918" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: hybrid search stops scaling past 4 shards</text>
-<rect x="20" y="943" width="560" height="107" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
-<rect x="20" y="943" width="6" height="107" rx="3" fill="#f59e0b"/>
-<text x="38" y="971" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">LevelDB 1.23 · 2k-commit WAL</text>
-<rect x="482" y="955" width="86" height="24" rx="6" fill="#fef3c7"/>
-<text x="525.0" y="972" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#b45309">TIE · GAP</text>
-<text x="38" y="997" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">WalSyncAlways (fdatasync): 622.1 vs 626.7 ms</text>
-<text x="38" y="1016" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Opt-in 32 KiB WalSyncBuffered: 2.032 ms</text>
-<text x="38" y="1035" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: SIGKILL-safe Unbuffered 3.712 vs 2.580 ms</text>
-<text x="20" y="1072" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e7781">Orange lines are honest gaps; full tables in ALIEN-DB-GUIDE.md</text>
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 600 1452" width="600" height="1452" role="img" aria-label="AlienDB Wave 12 Benchmark Scorecard">
+<title>AlienDB Wave 12 Benchmark Scorecard</title>
+<rect x="0.5" y="0.5" width="599" height="1451" rx="12" fill="#ffffff" stroke="#d0d7de" stroke-width="1"/>
+<text x="20" y="36" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="19" font-weight="700" fill="#1f2328">AlienDB Wave 12 Benchmark Scorecard</text>
+<text x="20" y="58" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#57606a">AlienDB first, OSS second · medians · verified checksums</text>
+<text x="20" y="77" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#57606a">Every number from bench/db/results_*.json</text>
+<line x1="20" y1="90" x2="580" y2="90" stroke="#eaeef2" stroke-width="1"/>
+<rect x="20" y="104" width="560" height="126" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
+<rect x="20" y="104" width="6" height="126" rx="3" fill="#22c55e"/>
+<text x="38" y="132" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">LevelDB 1.23 · 2k-commit WAL</text>
+<rect x="498" y="116" width="70" height="24" rx="6" fill="#dcfce7"/>
+<text x="533.0" y="133" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">2/2</text>
+<text x="38" y="158" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">wal_fast unbuffered (SIGKILL-safe): 2.021 vs 2.561 ms</text>
+<text x="38" y="177" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">wal_fast fdatasync (sync=true): 556.2 vs 615.8 ms</text>
+<text x="38" y="196" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Opt-in 32 KiB buffered: 0.222 ms (weaker guarantee)</text>
+<text x="38" y="215" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: relational WalWriter unbuffered 3.763 vs 2.561 ms</text>
+<rect x="20" y="240" width="560" height="126" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
+<rect x="20" y="240" width="6" height="126" rx="3" fill="#22c55e"/>
+<text x="38" y="268" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">SQLite 3.54.1 · jsonb_gin containment</text>
+<rect x="498" y="252" width="70" height="24" rx="6" fill="#dcfce7"/>
+<text x="533.0" y="269" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">3/3</text>
+<text x="38" y="294" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Nested @&gt;: 734 vs 1,636 ns (index + json_tree)</text>
+<text x="38" y="313" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Array @&gt;: 1,349 vs 3,150 ns</text>
+<text x="38" y="332" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Covering tuple: 341 vs 508 ns (44 ns prepared key)</text>
+<text x="38" y="351" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: nested-specific covering index 508 vs 734 ns</text>
+<rect x="20" y="376" width="560" height="126" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
+<rect x="20" y="376" width="6" height="126" rx="3" fill="#22c55e"/>
+<text x="38" y="404" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">RocksDB 9.7.3 · 10M rows, 16 MiB</text>
+<rect x="498" y="388" width="70" height="24" rx="6" fill="#dcfce7"/>
+<text x="533.0" y="405" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">5/5</text>
+<text x="38" y="430" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">pager_schema load 4,132 vs 10,323 ms (32% below W11)</text>
+<text x="38" y="449" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Get 1M 3,917 vs 5,796 ms · index eq 320.2 vs 502.7 ms</text>
+<text x="38" y="468" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Range 49.3 vs 139.8 ms · scan 46.0 vs 155.2 ms</text>
+<text x="38" y="487" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: 1M single-row pager-put 991 vs 808 ms</text>
+<rect x="20" y="512" width="560" height="126" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<rect x="20" y="512" width="6" height="126" rx="3" fill="#f59e0b"/>
+<text x="38" y="540" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">LMDB 0.9.33 · opt-in inline mmap, 10M</text>
+<rect x="498" y="524" width="70" height="24" rx="6" fill="#fef3c7"/>
+<text x="533.0" y="541" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#b45309">4/5</text>
+<text x="38" y="566" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Get 1M 1,111 vs 1,126 ms · VmHWM 626 vs 647 MiB</text>
+<text x="38" y="585" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Index eq 106.4 vs 140.4 · range 20.5 vs 26.7 ms</text>
+<text x="38" y="604" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Scan 27.4 vs 29.7 ms</text>
+<text x="38" y="623" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: LMDB load 2,666 vs 5,839 ms (LMDB has no WAL)</text>
+<rect x="20" y="648" width="560" height="107" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
+<rect x="20" y="648" width="6" height="107" rx="3" fill="#22c55e"/>
+<text x="38" y="676" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">1M pager-put-batch · 16 MiB pool</text>
+<rect x="498" y="660" width="70" height="24" rx="6" fill="#dcfce7"/>
+<text x="533.0" y="677" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">4/4</text>
+<text x="38" y="702" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Load 800.1 vs RocksDB 807.9 · get 428.3 vs LMDB 699.1 ms</text>
+<text x="38" y="721" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Scan 10.4 vs LMDB 23.2 · update 127.3 vs RocksDB 164.8 ms</text>
+<text x="38" y="740" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">pager_gap: clustered single puts 7.39 to 6.68 G instr</text>
+<rect x="20" y="765" width="560" height="126" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
+<rect x="20" y="765" width="6" height="126" rx="3" fill="#3b82f6"/>
+<text x="38" y="793" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Distributed ALNR · fsync vs Wave 11</text>
+<rect x="482" y="777" width="86" height="24" rx="6" fill="#dbeafe"/>
+<text x="525.0" y="794" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#1d4ed8">2.4x-9.9x</text>
+<text x="38" y="819" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">2PC/s: 13,048 (1x1) · 8,169 (2x1) · 5,816 (4x1)</text>
+<text x="38" y="838" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">2PC/s: 4,053 (8x1) · 3,432 (2x3 quorum)</text>
+<text x="38" y="857" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">fsync point ops: 23,194 to 28,920 ops/s</text>
+<text x="38" y="876" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: async point ops 0.77x-0.84x of Wave 11</text>
+<rect x="20" y="901" width="560" height="126" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
+<rect x="20" y="901" width="6" height="126" rx="3" fill="#3b82f6"/>
+<text x="38" y="929" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Keep-alive mTLS pool · acr_alnr_client</text>
+<rect x="498" y="913" width="70" height="24" rx="6" fill="#dbeafe"/>
+<text x="533.0" y="930" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#1d4ed8">5.3x</text>
+<text x="38" y="955" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">fsync 1/4/8 clients: 2,247 / 4,264 / 9,018 TPS</text>
+<text x="38" y="974" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Fresh handshake 1 client: 426.5 TPS · pipelined 15,534</text>
+<text x="38" y="993" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">async 1/4/8 clients: 19,521 / 48,281 / 29,690 TPS</text>
+<text x="38" y="1012" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: noisy async trials, 8 clients below 4</text>
+<rect x="20" y="1037" width="560" height="126" rx="9" fill="#fffbeb" stroke="#f59e0b" stroke-width="1.4"/>
+<rect x="20" y="1037" width="6" height="126" rx="3" fill="#f59e0b"/>
+<text x="38" y="1065" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">sql.js · embed_wasm_host_rows staging</text>
+<rect x="498" y="1049" width="70" height="24" rx="6" fill="#fef3c7"/>
+<text x="533.0" y="1066" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#b45309">1.15x</text>
+<text x="38" y="1091" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">10,000 JS calls + commit, Bun: 14.20 vs 16.27 ms</text>
+<text x="38" y="1110" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">50k PK in-wasm: 47.95x Node, 55.26x Bun</text>
+<text x="38" y="1129" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Lite Wasm: 121,388 B gz vs sql.js 360,275 B</text>
+<text x="38" y="1148" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Gap: Node 13.51 vs 12.82 ms (0.95x)</text>
+<rect x="20" y="1173" width="560" height="126" rx="9" fill="#eff6ff" stroke="#3b82f6" stroke-width="1.4"/>
+<rect x="20" y="1173" width="6" height="126" rx="3" fill="#3b82f6"/>
+<text x="38" y="1201" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">Opt-in ai_memory &amp; dw_live_bridge</text>
+<rect x="498" y="1185" width="70" height="24" rx="6" fill="#dbeafe"/>
+<text x="533.0" y="1202" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#1d4ed8">239x</text>
+<text x="38" y="1227" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">ai_memory: Recall@10 100%, 3,294 QPS, p50 302 µs</text>
+<text x="38" y="1246" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">O(1) episode fork: 12.89 ns</text>
+<text x="38" y="1265" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">1,000 mutations into 100k rows: 0.675 vs 161.4 ms</text>
+<text x="38" y="1284" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#9a3412">Same-engine baselines, no external system</text>
+<rect x="20" y="1309" width="560" height="107" rx="9" fill="#f0fdf4" stroke="#22c55e" stroke-width="1.4"/>
+<rect x="20" y="1309" width="6" height="107" rx="3" fill="#22c55e"/>
+<text x="38" y="1337" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="16" font-weight="700" fill="#1f2328">PostgreSQL 17.2 · ALNR &amp; streams</text>
+<rect x="498" y="1321" width="70" height="24" rx="6" fill="#dcfce7"/>
+<text x="533.0" y="1338" font-family="ui-monospace, SFMono-Regular, Menlo, Consolas, monospace" font-size="12" font-weight="700" text-anchor="middle" fill="#15803d">8/8</text>
+<text x="38" y="1363" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">ALNR TPCB fsync 16c: 14,323 vs 8,992 / 8,358 TPS</text>
+<text x="38" y="1382" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">vs PL/pgSQL (1 RTT) and pgbench SQL (6 RTT)</text>
+<text x="38" y="1401" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12.5" fill="#424a53">Push streams p50: 348 vs 531 µs (1.53x-2.40x)</text>
+<text x="20" y="1438" font-family="system-ui, -apple-system, 'Segoe UI', Helvetica, Arial, sans-serif" font-size="12" fill="#6e7781">Orange lines are honest gaps; full tables in ALIEN-DB-GUIDE.md</text>
 </svg>
