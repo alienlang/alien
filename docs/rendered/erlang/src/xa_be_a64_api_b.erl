@@ -3171,7 +3171,22 @@ xa_be_a64_post_peep_loop(Xs, LblM, LinM, CallUseM, SingleRetP, Acc) ->
                                 SingleRetP,
                                 [Br | al_cons(['subs-i', R_3, R_3, K_1], Acc)]
                             );
-                            false -> xa_be_a64_post_peep_loop(R1, LblM, LinM, CallUseM, SingleRetP, al_cons(Ins, Acc))
+                            false -> case (((Op =:= 'add-i') orelse (Op =:= 'neg-r') orelse (Op =:= 'mvn-r')) andalso
+                                (is_list(R1) andalso R1 =/= []) andalso
+                                (al_car(al_car(R1)) =:= csel) andalso
+                                (not al_null(xa_be_a64_peep_fold_csel_op(Ins, al_car(R1)))) andalso
+                                ((al_nth(1, al_car(R1)) =:= al_nth(1, Ins)) orelse
+                                    al_truthy(xa_be_a64_pp_dead_after_p(al_nth(1, Ins), al_cdr(R1), LblM, LinM, CallUseM, SingleRetP, 12)))) of
+                                true -> xa_be_a64_post_peep_loop(
+                                    al_cdr(R1),
+                                    LblM,
+                                    LinM,
+                                    CallUseM,
+                                    SingleRetP,
+                                    al_cons(xa_be_a64_peep_fold_csel_op(Ins, al_car(R1)), Acc)
+                                );
+                                false -> xa_be_a64_post_peep_loop(R1, LblM, LinM, CallUseM, SingleRetP, al_cons(Ins, Acc))
+                            end
                         end
                     end
                 end
@@ -3467,15 +3482,22 @@ xa_be_a64_compact_strip_loop(Xs, ProSeen, Acc) ->
             end
     end.
 
-%% Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves down to bare `stp/mov x29,sp ... ldp/ret`.
+%% Compact empty 16-byte frames in spill-free GC-free `no-tc` + `noguard` leaves: elide the entire `x29`/`x30`
+%% frame for pure zero-call leaves, or strip the empty 16B slot down to bare `stp/mov x29,sp ... ldp/ret`.
 % local
-xa_be_a64_compact_raw_frame(Ir, NoTcP, NoguardP, HasFp, IpraLblM) ->
-    case (al_truthy(NoTcP) andalso
-        al_truthy(NoguardP) andalso
-        (not al_truthy(HasFp)) andalso
-        al_truthy(xa_be_a64_compact_scan(Ir, IpraLblM, 0))) of
-        true -> xa_be_a64_compact_strip_loop(Ir, nil, nil);
-        false -> Ir
+xa_be_a64_compact_raw_frame(Ir, NoTcP, NoguardP, CountedP, HasFp, IpraLblM) ->
+    Ir0 = xa_be_a64_elide_pure_leaf_frame(Ir, NoTcP, NoguardP, CountedP, HasFp),
+    case (not (Ir0 =:= Ir)) of
+        true -> Ir0;
+        false ->
+            case (al_truthy(NoTcP) andalso
+                al_truthy(NoguardP) andalso
+                (not al_truthy(CountedP)) andalso
+                (not al_truthy(HasFp)) andalso
+                al_truthy(xa_be_a64_compact_scan(Ir, IpraLblM, 0))) of
+                true -> xa_be_a64_compact_strip_loop(Ir, nil, nil);
+                false -> Ir
+            end
     end.
 
 %% True when no block in `blks` forwards multi-value returns via tailcall or `h.catch-ret`.
@@ -3811,7 +3833,7 @@ xa_be_a64_compile_air_fn_sv_ipra(AirLFn0, FnLblMap, DataMap, Cmod, FastRaP, Chec
             NewCmod = al_cdr(SwRes),
             NGcSlots = xa_be_a64_fr_n_tot(Fr),
             TotBytes = xa_be_a64_fr_tot_below(Fr),
-            IrList = xa_be_a64_compact_raw_frame(IrPp, NoTcP, NoguardP, HasFp, IpraLblM),
+            IrList = xa_be_a64_compact_raw_frame(IrPp, NoTcP, NoguardP, xa_be_a64_fr_counted_p(Fr), HasFp, IpraLblM),
             MinGuard = case al_truthy(xa_be_a64_fr_frameless_p(Fr)) of
                 true -> 0;
                 false -> al_wrap((TotBytes + 16))

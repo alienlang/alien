@@ -2441,6 +2441,7 @@ def xrt_fmt_check_test_files():
     return [
         "tests/exp_prox_opt_test.aln",
         "tests/exp_prox_opt_edge_test.aln",
+        "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/tooling_harness_check.aln",
         "tests/t2_cli_flags.aln",
         "tests/act2_oom_check.aln",
