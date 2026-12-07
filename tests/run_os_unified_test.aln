@@ -10,8 +10,8 @@
 ;;; ERR_MOVED (plus a 4-vCPU send-move/unmap race regression), Ring-3 fault isolation (12 rogue modes beside a
 ;;; healthy sibling), the fatal NMI path, the kernel ELF loader guards of the VMM and alien-ir-verify --strict-unpriv over every emitted x86-64 and AArch64 leaf.
 
-(import exp.sh :as sh)
-(import exp.str :as s)
+(import sh :as sh)
+(import str :as s)
 
 ;; Prints one check outcome and returns its status symbol.
 (def- report ((ok bool) (name str) (detail str)) -> sym !io
