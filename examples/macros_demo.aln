@@ -1,8 +1,10 @@
 ;;; examples/macros_demo.aln -- Standard pure, hygienic macro library and Wave-T18A showcase
-;;; Demonstrates all 16 macros exported by lib/macros.aln:
+;;; Demonstrates all 15 macros exported by lib/macros.aln:
 ;;;   when, unless, if-let, when-let, ->, doto, let-ok, cond-let,
-;;;   some->, as->, cond->, and-let*, let-result, let-some, newtype, do-with
-;;; Also showcases Wave-T7 nullable (? T) narrowing, Wave-T9A closed unions (or i64 str),
+;;;   some->, as->, cond->, and-let*, let-result, let-some, do-with
+;;; Also showcases compiler-native zero-cost (newtype ...), which works without (import macros)
+;;; (see examples/newtypes_demo.aln for nominal, refined, trait/dyn, and affine newtypes),
+;;; Wave-T7 nullable (? T) narrowing, Wave-T9A closed unions (or i64 str),
 ;;; Wave-T18A structural record patterns with :opt defaults, (: p T) typed union matching,
 ;;; and compiler-builtin if-some / when-some / if-match alongside (tuple ...), (values ...),
 ;;; typed lambda, and effect-polymorphic (fn ... !e) helpers.
@@ -36,7 +38,7 @@
 ;; Strict top-level entry in the demo summary list.
 (type DemoRow (or sym (list DemoAtom)))
 
-;; Nominal integer wrapper generated via `newtype` to demonstrate type-safe score values.
+;; Zero-cost nominal integer wrapper declared via compiler-native `newtype` (no macro import needed).
 (newtype Score i64)
 
 ;; Increments a number by 1; used as a bare-symbol step in some-> demos.
@@ -138,7 +140,7 @@
 ;; Widens any DemoAtom value uniformly so heterogeneous summary rows check under --strict-types.
 (def- da ((x DemoAtom)) -> DemoAtom x)
 
-;; Exercises all 16 standard macros from lib/macros.aln alongside Wave-T7/T9A/T18A typed forms.
+;; Exercises all 15 standard macros from lib/macros.aln alongside compiler-native newtype and typed forms.
 (def demo () -> (list DemoRow)
   (let* (((scores ScoreMap) (map "alpha" 10 "beta" 0))
          (a (when (> 3 2) 10 11))
