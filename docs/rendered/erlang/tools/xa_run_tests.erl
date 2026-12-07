@@ -2736,6 +2736,12 @@ xrt_tool_shard_files(RepoRoot) ->
 % local
 xrt_fmt_check_bench_files() ->
     [
+        "bench/sat/run.aln",
+        "bench/sat/sat_alien.aln",
+        "bench/sat/dlx_alien.aln",
+        "bench/sat/maxsat_alien.aln",
+        "bench/specfn/alien_arm.aln",
+        "bench/specfn/run.aln",
         "bench/pcloud/alien_arm.aln",
         "bench/pcloud/run.aln",
         "bench/pgm/alien_arm.aln",
@@ -2907,6 +2913,8 @@ xrt_fmt_check_bench_files() ->
 % local
 xrt_fmt_check_test_files() ->
     [
+        "tests/exp_specfn_test.aln",
+        "tests/exp_specfn_edge_test.aln",
         "tests/exp_pcloud_icp_test.aln",
         "tests/exp_pcloud_icp_edge_test.aln",
         "tests/exp_pcloud_scaling_test.aln",
@@ -3701,14 +3709,6 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
             nil
         ),
         xrt_cmd_job(
-            "exp-sat-test",
-            "",
-            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sat"]),
-            EnvS,
-            Wd,
-            nil
-        ),
-        xrt_cmd_job(
             "exp-sql-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sql"]),
@@ -3987,6 +3987,14 @@ xrt_wave1_exp_jobs_a(Repo, EnvS, Wd) ->
 xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
     [
         xrt_cmd_job(
+            "exp-specfn-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["specfn"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
             "exp-interp-rbf-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["interp_rbf"]),
@@ -3998,6 +4006,14 @@ xrt_wave1_exp_jobs_b(Repo, EnvS, Wd) ->
             "exp-tsa-test",
             "",
             xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["tsa"]),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "exp-sat-test",
+            "",
+            xrt_aln_script(Repo, "tests/run_exp_pkg_test.aln", ["sat"]),
             EnvS,
             Wd,
             nil

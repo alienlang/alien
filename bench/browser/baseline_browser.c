@@ -114,37 +114,43 @@ static uint16_t glyph3x5(int ch) {
   }
 }
 
-static void draw_text_3x5(uint8_t *buf, int W, int H, int x, int y, int sc, uint32_t rgba, const char *s) {
+static void draw_text_3x5_clip(uint8_t *buf, int W, int H, int cx0, int cy0, int cx1, int cy1,
+                               int x, int y, int sc, uint32_t rgba, const char *s) {
   for (; *s; s++, x += sc * 4) {
     uint16_t m = glyph3x5((unsigned char)*s);
     if (!m) continue;
     for (int r = 0; r < 5; r++)
       for (int c = 0; c < 3; c++)
         if ((m >> (14 - (r * 3 + c))) & 1)
-          fill_rect(buf, W, H, 0, 0, W, H, x + c * sc, y + r * sc, x + (c + 1) * sc, y + (r + 1) * sc, rgba);
+          fill_rect(buf, W, H, cx0, cy0, cx1, cy1, x + c * sc, y + r * sc, x + (c + 1) * sc, y + (r + 1) * sc, rgba);
+  }
+}
+
+static void paint_full_fidelity_region(uint8_t *buf, int W, int H, int cx0, int cy0, int cx1, int cy1,
+                                       const Card *cs, int n) {
+  static const int insets[6] = {6, 3, 2, 1, 1, 0};
+  const char *body = "Deterministic Q4 grid layout and capability audit.";
+  fill_rect(buf, W, H, cx0, cy0, cx1, cy1, 0, 0, W, H, 0x0e1116ffu);
+  for (int i = 0; i < n; i++) {
+    int x0 = cs[i].x, y0 = cs[i].y, x1 = x0 + cs[i].w, y1 = y0 + cs[i].h;
+    if (x1 <= cx0 || x0 >= cx1 || y1 <= cy0 || y0 >= cy1) continue;
+    fill_rect(buf, W, H, cx0, cy0, cx1, cy1, x0, y0 + 6, x1, y1 - 6, 0x161b22ffu);
+    for (int r = 0; r < 6; r++) {
+      int ins = insets[r];
+      fill_rect(buf, W, H, cx0, cy0, cx1, cy1, x0 + ins, y0 + r, x1 - ins, y0 + r + 1, 0x161b22ffu);
+      fill_rect(buf, W, H, cx0, cy0, cx1, cy1, x0 + ins, y1 - 1 - r, x1 - ins, y1 - r, 0x161b22ffu);
+    }
+    fill_rect(buf, W, H, cx0, cy0, cx1, cy1, x0, y0, x1, y0 + 1, 0x30363dffu);
+    fill_rect(buf, W, H, cx0, cy0, cx1, cy1, x0, y1 - 1, x1, y1, 0x30363dffu);
+    fill_rect(buf, W, H, cx0, cy0, cx1, cy1, x0, y0 + 1, x0 + 1, y1 - 1, 0x30363dffu);
+    fill_rect(buf, W, H, cx0, cy0, cx1, cy1, x1 - 1, y0 + 1, x1, y1 - 1, 0x30363dffu);
+    draw_text_3x5_clip(buf, W, H, cx0, cy0, cx1, cy1, x0 + 10, y0 + 12, 2, 0xe6edf3ffu, cs[i].title);
+    draw_text_3x5_clip(buf, W, H, cx0, cy0, cx1, cy1, x0 + 10, y0 + 30, 2, 0xe6edf3ffu, body);
   }
 }
 
 static void paint_full_fidelity(uint8_t *buf, int W, int H, const Card *cs, int n) {
-  static const int insets[6] = {6, 3, 2, 1, 1, 0};
-  const char *body = "Deterministic Q4 grid layout and capability audit.";
-  fill_rect(buf, W, H, 0, 0, W, H, 0, 0, W, H, 0x0e1116ffu);
-  for (int i = 0; i < n; i++) {
-    int x0 = cs[i].x, y0 = cs[i].y, x1 = x0 + cs[i].w, y1 = y0 + cs[i].h;
-    if (x1 <= 0 || x0 >= W || y1 <= 0 || y0 >= H) continue;
-    fill_rect(buf, W, H, 0, 0, W, H, x0, y0 + 6, x1, y1 - 6, 0x161b22ffu);
-    for (int r = 0; r < 6; r++) {
-      int ins = insets[r];
-      fill_rect(buf, W, H, 0, 0, W, H, x0 + ins, y0 + r, x1 - ins, y0 + r + 1, 0x161b22ffu);
-      fill_rect(buf, W, H, 0, 0, W, H, x0 + ins, y1 - 1 - r, x1 - ins, y1 - r, 0x161b22ffu);
-    }
-    fill_rect(buf, W, H, 0, 0, W, H, x0, y0, x1, y0 + 1, 0x30363dffu);
-    fill_rect(buf, W, H, 0, 0, W, H, x0, y1 - 1, x1, y1, 0x30363dffu);
-    fill_rect(buf, W, H, 0, 0, W, H, x0, y0 + 1, x0 + 1, y1 - 1, 0x30363dffu);
-    fill_rect(buf, W, H, 0, 0, W, H, x1 - 1, y0 + 1, x1, y1 - 1, 0x30363dffu);
-    draw_text_3x5(buf, W, H, x0 + 10, y0 + 12, 2, 0xe6edf3ffu, cs[i].title);
-    draw_text_3x5(buf, W, H, x0 + 10, y0 + 30, 2, 0xe6edf3ffu, body);
-  }
+  paint_full_fidelity_region(buf, W, H, 0, 0, W, H, cs, n);
 }
 
 static void paint_region(uint8_t *buf, int W, int H, int cx0, int cy0, int cx1, int cy1, const Card *cs, int n) {
@@ -209,6 +215,15 @@ int main(void) {
   }
   uint64_t t7 = now_ns();
 
+  uint64_t t6f = now_ns();
+  for (int it = 0; it < 200; it++) {
+    for (int ty = 0; ty < 3; ty++)
+      for (int tx = 0; tx < 5; tx++)
+        if (th0[ty * 5 + tx] != th1[ty * 5 + tx])
+          paint_full_fidelity_region(buf, 1280, 720, tx * 256, ty * 256, tx * 256 + 256, ty * 256 + 256, cards, 200);
+  }
+  uint64_t t7f = now_ns();
+
   /* OS process-isolated tab recycle (fork + _exit + waitpid) */
   uint64_t t8 = now_ns();
   for (int it = 0; it < 50; it++) {
@@ -230,12 +245,13 @@ int main(void) {
   }
   uint64_t t11 = now_ns();
 
-  printf("C-O3: parse=%llu us | layout=%llu ns | paint720p=%llu us | paintFull=%llu us | dirtyTile=%llu us | tabFork=%llu us | reactive=%llu ns (sink=%d)\n",
+  printf("C-O3: parse=%llu us | layout=%llu ns | paint720p=%llu us | paintFull=%llu us | dirtyTile=%llu us | dirtyTileFull=%llu us | tabFork=%llu us | reactive=%llu ns (sink=%d)\n",
          (unsigned long long)((t1 - t0) / 200000ULL),
          (unsigned long long)((t3 - t2) / 2000ULL),
          (unsigned long long)((t5 - t4) / 40000ULL),
          (unsigned long long)((t5f1 - t5f0) / 40000ULL),
          (unsigned long long)((t7 - t6) / 200000ULL),
+         (unsigned long long)((t7f - t6f) / 200000ULL),
          (unsigned long long)((t9 - t8) / 50000ULL),
          (unsigned long long)((t11 - t10) / 10000ULL),
          sink);

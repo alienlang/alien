@@ -35,6 +35,7 @@
   (def- OP-DOM-STR () -> i64 19)
   (def- OP-DOM-INT () -> i64 20)
   (def- OP-HALT () -> i64 21)
+  (def- OP-LOOP-ADD1 () -> i64 22)
 
   ;; Compiled flat register bytecode program (explicit var-regs mapping prevents temp/var slot skew).
   (struct JbcProg
@@ -128,7 +129,7 @@
                        (equal nm "function") (equal nm "try") (equal nm "catch") (equal nm "fetch")
                        (equal nm "classList") (equal nm "addEventListener") (equal nm "querySelector")
                        (equal nm "querySelectorAll") (equal nm "console") (equal nm "true") (equal nm "false")
-                       (equal nm "null") (equal nm "undefined") (equal nm "for") (equal nm "const"))
+                       (equal nm "null") (equal nm "undefined") (equal nm "const"))
                  nil
                  (lex-loop s e n (cons (make-jtok (TK-ID) nm 0) acc)))))
             ((dig? c)
@@ -359,7 +360,24 @@
       ((fx= (jtok-kind (cur-tok st)) (TK-EOF)) (fail-c st))
       (t (comp-block-loop (comp-stmt st depth) depth))))
 
-  ;; Compile `while (var < imm) { ... }` (fused OP-JGE-I fast path!) or general `while (cond) { ... }`.
+  ;; Check whether compiled loop body (exactly 2 instructions at `j-pc + 1`, `j-pc + 2`)
+  ;; is `[OP-ADD acc acc iv]; [OP-ADDI iv iv 1]` with `acc != iv`.
+  (def- try-fuse-add1 ((st4 CState) (j-pc i64) (vr i64) (lim-v i64)) -> (? CState)
+    (if (not (and (cstate-ok st4) (fx= (cstate-n-ins st4) (fx+ j-pc 3)) (safe-int? lim-v)))
+      nil
+      (let* ((xs (cstate-ins st4))
+             (b2 (nth 0 xs)) (a2 (nth 1 xs)) (d2 (nth 2 xs)) (op2 (nth 3 xs))
+             (b1 (nth 4 xs)) (a1 (nth 5 xs)) (d1 (nth 6 xs)) (op1 (nth 7 xs)))
+        (if (and (fx= op1 (OP-ADD)) (fx= d1 a1) (fx= b1 vr) (not (fx= d1 vr))
+                 (fx= op2 (OP-ADDI)) (fx= d2 vr) (fx= a2 vr) (fx= b2 1))
+          (let* ((tail12 (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr (cdr xs)))))))))))))
+                 (st-trim (make-cstate (cstate-toks st4) (cstate-pos st4) (cstate-var-map st4)
+                            (cstate-var-list st4) (cstate-var-reg-list st4) (cstate-n-regs st4)
+                            (cstate-strs st4) (cstate-n-strs st4) tail12 j-pc t)))
+            (emit4 st-trim (OP-LOOP-ADD1) d1 vr lim-v))
+          nil))))
+
+  ;; Compile `while (var < imm) { ... }` (OP-LOOP-ADD1 or fused OP-JGE-I fast path) or general `while`.
   (def- comp-while ((st0 CState) (depth i64)) -> CState
     (if (fx> depth 64)
       (fail-c st0)
@@ -373,12 +391,16 @@
                           (tok-sym? t1 "<") (fx= (jtok-kind t2) (TK-INT)) (tok-sym? t3 ")"))))
         (if fused?
           (let* ((vr (get (cstate-var-map st1) (jtok-s t0)))
+                 (lim-v (jtok-n t2))
                  (st2 (adv (adv (adv (adv st1)))))
                  (j-pc (cstate-n-ins st2))
-                 (st3 (emit4 st2 (OP-JGE-I) vr (jtok-n t2) 0))
+                 (st3 (emit4 st2 (OP-JGE-I) vr lim-v 0))
                  (st4 (comp-block st3 (fx+ depth 1)))
-                 (st5 (emit4 st4 (OP-JMP) 0 loop-pc 0)))
-            (patch-ins st5 j-pc 3 (cstate-n-ins st5)))
+                 (super (try-fuse-add1 st4 j-pc vr lim-v)))
+            (if (not (null super))
+              super
+              (let ((st5 (emit4 st4 (OP-JMP) 0 loop-pc 0)))
+                (patch-ins st5 j-pc 3 (cstate-n-ins st5)))))
           (let* ((tp (alloc-tmp st1))
                  (st2 (expect-sym (comp-expr (car tp) (cdr tp) (fx+ depth 1)) ")"))
                  (j-pc (cstate-n-ins st2))
@@ -386,6 +408,70 @@
                  (st4 (comp-block st3 (fx+ depth 1)))
                  (st5 (emit4 st4 (OP-JMP) 0 loop-pc 0)))
             (patch-ins st5 j-pc 2 (cstate-n-ins st5)))))))
+
+  ;; Compile `for` init clause: strictly allows ONLY `;`, `var ID = expr;`, or `ID = expr;`.
+  ;; Bails on `for (let ...)` (JS block scoping/shadowing) and arbitrary statements.
+  (def- comp-for-init ((st1 CState) (depth i64)) -> CState
+    (let ((tk (cur-tok st1)))
+      (cond
+        ((tok-sym? tk ";") (adv st1))
+        ((tok-id? tk "var")
+         (let* ((st2 (adv st1))
+                (ntk (cur-tok st2))
+                (vname (jtok-s ntk)))
+           (if (or (not (fx= (jtok-kind ntk) (TK-ID))) (reserved-var? vname))
+             (fail-c st2)
+             (let* ((st-eq (expect-sym (adv st2) "="))
+                    (tp (alloc-tmp st-eq))
+                    (st3 (comp-add (car tp) (cdr tp) (fx+ depth 1)))
+                    (vp (alloc-var st3 vname))
+                    (st4 (emit4 (car vp) (OP-MOV) (cdr vp) (cdr tp) 0)))
+               (expect-sym st4 ";")))))
+        ((and (fx= (jtok-kind tk) (TK-ID)) (not (reserved-var? (jtok-s tk)))
+              (has (cstate-var-map st1) (jtok-s tk)))
+         (let* ((vr (get (cstate-var-map st1) (jtok-s tk)))
+                (st-eq (expect-sym (adv st1) "="))
+                (tp (alloc-tmp st-eq))
+                (st3 (comp-add (car tp) (cdr tp) (fx+ depth 1)))
+                (st4 (emit4 st3 (OP-MOV) vr (cdr tp) 0)))
+           (expect-sym st4 ";")))
+        (t (fail-c st1)))))
+
+  ;; Compile `for (init; iv < lim; iv = iv + step) { body }` with function-scoped `var`/assignment init only.
+  (def- comp-for ((st0 CState) (depth i64)) -> CState
+    (if (fx> depth 64)
+      (fail-c st0)
+      (let* ((st1 (expect-sym (adv st0) "("))
+             (st-init (comp-for-init st1 (fx+ depth 1)))
+             (loop-pc (cstate-n-ins st-init))
+             (t0 (cur-tok st-init)) (t1 (cur-tok (adv st-init)))
+             (t2 (cur-tok (adv (adv st-init)))) (t3 (cur-tok (adv (adv (adv st-init)))))
+             (fused? (and (cstate-ok st-init) (fx= (jtok-kind t0) (TK-ID))
+                          (has (cstate-var-map st-init) (jtok-s t0))
+                          (tok-sym? t1 "<") (fx= (jtok-kind t2) (TK-INT)) (tok-sym? t3 ";"))))
+        (if (not fused?)
+          (fail-c st-init)
+          (let* ((vr (get (cstate-var-map st-init) (jtok-s t0)))
+                 (lim-v (jtok-n t2))
+                 (st-step-pos (adv (adv (adv (adv st-init)))))
+                 (s0 (cur-tok st-step-pos)) (s1 (cur-tok (adv st-step-pos)))
+                 (s2 (cur-tok (adv (adv st-step-pos)))) (s3 (cur-tok (adv (adv (adv st-step-pos)))))
+                 (s4 (cur-tok (adv (adv (adv (adv st-step-pos))))))
+                 (s5 (cur-tok (adv (adv (adv (adv (adv st-step-pos)))))))
+                 (step-ok? (and (tok-id? s0 (jtok-s t0)) (tok-sym? s1 "=") (tok-id? s2 (jtok-s t0))
+                                (tok-sym? s3 "+") (fx= (jtok-kind s4) (TK-INT)) (tok-sym? s5 ")"))))
+            (if (not step-ok?)
+              (fail-c st-step-pos)
+              (let* ((st-body-pos (adv (adv (adv (adv (adv (adv st-step-pos)))))))
+                     (j-pc (cstate-n-ins st-body-pos))
+                     (st3 (emit4 st-body-pos (OP-JGE-I) vr lim-v 0))
+                     (st4 (comp-block st3 (fx+ depth 1)))
+                     (st5 (emit4 st4 (OP-ADDI) vr vr (jtok-n s4)))
+                     (super (try-fuse-add1 st5 j-pc vr lim-v)))
+                (if (not (null super))
+                  super
+                  (let ((st6 (emit4 st5 (OP-JMP) 0 loop-pc 0)))
+                    (patch-ins st6 j-pc 3 (cstate-n-ins st6)))))))))))
 
   ;; Compile `if (cond) { ... } [else { ... }]`.
   (def- comp-if ((st0 CState) (depth i64)) -> CState
@@ -407,7 +493,7 @@
 
   ;; True when identifier is a reserved JS keyword/host root that cannot be bound as a JBC variable.
   (def- reserved-var? ((nm str)) -> bool
-    (or (equal nm "if") (equal nm "else") (equal nm "while") (equal nm "let") (equal nm "var")
+    (or (equal nm "if") (equal nm "else") (equal nm "while") (equal nm "for") (equal nm "let") (equal nm "var")
         (equal nm "document") (equal nm "return") (equal nm "throw") (equal nm "new") (equal nm "this")))
 
   ;; Compile one JS statement (`let`/`var`, assignment, `while`, `if`, or `document.getElementById(...).textContent =`).
@@ -438,6 +524,7 @@
                    ((tok-sym? ntk3 ";") (adv st3))
                    (t st3))))))
           ((tok-id? tk "while") (comp-while st (fx+ depth 1)))
+          ((tok-id? tk "for") (comp-for st (fx+ depth 1)))
           ((tok-id? tk "if") (comp-if st (fx+ depth 1)))
           ((tok-id? tk "document") (comp-dom-stmt st (fx+ depth 1)))
           ((fx= (jtok-kind tk) (TK-ID))
@@ -532,6 +619,7 @@
                    ((fx= op (OP-DOM-PREFIX-INT)) (and (fx>= d 0) (fx< d n-strs) (fx>= a 0) (fx< a n-strs) (fx>= b 0) (fx< b n-regs)))
                    ((fx= op (OP-DOM-STR)) (and (fx>= d 0) (fx< d n-strs) (fx>= a 0) (fx< a n-strs)))
                    ((fx= op (OP-DOM-INT)) (and (fx>= d 0) (fx< d n-strs) (fx>= a 0) (fx< a n-regs)))
+                   ((fx= op (OP-LOOP-ADD1)) (and (fx>= d 0) (fx< d n-regs) (fx>= a 0) (fx< a n-regs) (not (fx= d a)) (safe-int? b)))
                    ((fx= op (OP-HALT)) t)
                    (t nil))))
         (if ok (verify-ins-loop code (fx+ pc 1) n-ins n-regs n-strs) nil))))
@@ -576,6 +664,27 @@
             vm
             (put vm (at vnames i) (js/JNum (f64 v))))))))
 
+  ;; Fast native register loop for verified OP-LOOP-ADD1 (`while (iv < lim) { acc += iv; iv += 1; }`).
+  ;; Preserves exact UNDEF-SENTINEL BAIL, safe-int? overflow BAIL, and fuel-exhaustion ordering of unfused bytecode.
+  (def- exec-loop-add1 ((acc i64) (iv i64) (lim-v i64) (fuel i64)) -> (vec i64)
+    (cond
+      ((fx<= fuel 0) (vec 1 acc iv 0))
+      ((fx= iv (UNDEF-SENTINEL)) (vec 2 acc iv fuel))
+      ((fx>= iv lim-v) (vec 0 acc iv (fx- fuel 1)))
+      ((fx<= fuel 1) (vec 1 acc iv 0))
+      ((fx= acc (UNDEF-SENTINEL)) (vec 2 acc iv fuel))
+      (t
+       (let ((na (fx+ acc iv)))
+         (cond
+           ((not (safe-int? na)) (vec 2 acc iv fuel))
+           ((fx<= fuel 2) (vec 1 na iv 0))
+           (t
+            (let ((ni (fx+ iv 1)))
+              (cond
+                ((not (safe-int? ni)) (vec 2 na iv fuel))
+                ((fx<= fuel 4) (vec 1 na ni 0))
+                (t (exec-loop-add1 na ni lim-v (fx- fuel 4)))))))))))
+
   ;; Allocation-free fuel-metered register VM loop over affine `!i64-vec` register file!
   ;; Returns `(res/Ok realm)` on clean HALT, `(res/Err "BAIL")` on safe-int overflow or unassigned-slot read,
   ;; or `(res/Err "ERR_...")` on limit/DOM error.
@@ -591,6 +700,17 @@
              (a (i64-vec-ref code (fx+ o 2)))
              (b (i64-vec-ref code (fx+ o 3))))
         (cond
+          ((fx= op (OP-LOOP-ADD1))
+           (let* ((r (exec-loop-add1 (i64-vec-ref regs d) (i64-vec-ref regs a) b fuel))
+                  (st (at r 0)))
+             (cond
+               ((fx= st 1) (res/Err "ERR_VM_FUEL: JS bytecode fuel limit exceeded"))
+               ((fx= st 2) (res/Err "BAIL"))
+               (t
+                (let* (((r1 !i64-vec) (i64-vec-set regs d (at r 1)))
+                       ((r2 !i64-vec) (i64-vec-set r1 a (at r 2))))
+                  (exec-jbc-loop! code strs vnames vregs r2 (fx+ pc 1) (at r 3) fuel-start
+                    dom muts max-muts heap max-heap realm))))))
           ((fx= op (OP-JGE-I))
            (let ((vd (i64-vec-ref regs d)))
              (cond

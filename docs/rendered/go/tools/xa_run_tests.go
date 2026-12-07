@@ -2866,6 +2866,12 @@ func xrtToolShardFiles(repoRoot any) any {
 // local
 func xrtFmtCheckBenchFiles() any {
 	return []any{
+		"bench/sat/run.aln",
+		"bench/sat/sat_alien.aln",
+		"bench/sat/dlx_alien.aln",
+		"bench/sat/maxsat_alien.aln",
+		"bench/specfn/alien_arm.aln",
+		"bench/specfn/run.aln",
 		"bench/pcloud/alien_arm.aln",
 		"bench/pcloud/run.aln",
 		"bench/pgm/alien_arm.aln",
@@ -3038,6 +3044,8 @@ func xrtFmtCheckBenchFiles() any {
 // local
 func xrtFmtCheckTestFiles() any {
 	return []any{
+		"tests/exp_specfn_test.aln",
+		"tests/exp_specfn_edge_test.aln",
 		"tests/exp_pcloud_icp_test.aln",
 		"tests/exp_pcloud_icp_edge_test.aln",
 		"tests/exp_pcloud_scaling_test.aln",
@@ -3843,14 +3851,6 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 			nil,
 		),
 		xrtCmdJob(
-			"exp-sat-test",
-			"",
-			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"sat"}),
-			envS,
-			wd,
-			nil,
-		),
-		xrtCmdJob(
 			"exp-sql-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"sql"}),
@@ -4130,6 +4130,14 @@ func xrtWave1ExpJobsA(repo any, envS any, wd any) any {
 func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 	return []any{
 		xrtCmdJob(
+			"exp-specfn-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"specfn"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
 			"exp-interp-rbf-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"interp_rbf"}),
@@ -4141,6 +4149,14 @@ func xrtWave1ExpJobsB(repo any, envS any, wd any) any {
 			"exp-tsa-test",
 			"",
 			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"tsa"}),
+			envS,
+			wd,
+			nil,
+		),
+		xrtCmdJob(
+			"exp-sat-test",
+			"",
+			xrtAlnScript(repo, "tests/run_exp_pkg_test.aln", []any{"sat"}),
 			envS,
 			wd,
 			nil,

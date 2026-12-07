@@ -14,7 +14,8 @@
        (str (fx+ (fx* 3 (xav-list-len (xav-air-reg3-tags))) 4)) " regress + "
        (str (fx+ (xav-list-len (xav-air-negative-tests)) 2)) " neg), "
        (str (xav-list-len (xav-gcd-unit-cases))) " gcd + "
-       (str (xav-list-len (xav-sh-unit-cases))) " stub-hoist units & encoder cross-check"))
+       (str (xav-list-len (xav-sh-unit-cases))) " stub-hoist + " (str (xav-list-len (xcl-unit-cases)))
+       " ct-leaf units & encoder cross-check"))
 
 ;; Print CLI usage and option descriptions for alien-ir-verify.
 (def xav-print-help () !io
@@ -34,6 +35,12 @@
     (print "                      (-O1 and -O2) or --air-file (an xa-air-a64-mir-dump selects the AArch64 model)")
     (print "  --ct-declassify <fn> Allow secret branches in <fn> that only select its returned value (repeatable)")
     (print "  --ct-level <a|b|both> Restrict --ct-check to one level (default: both)")
+    (print "  --ct-leaf <elf>     Decode and audit the machine code of every hand-emitted crypto leaf symbol of a -g")
+    (print "                      x86-64 or AArch64 ELF: allowlisted opcodes, no secret branches or addresses, wiped")
+    (print "                      vector registers and stack frame at every ret")
+    (print "  --ct-leaf-hex <hex> Audit a raw instruction stream for --arch (default x86-64)")
+    (print "  --leaf <sym>        With --ct-leaf: audit exactly these symbols (repeatable, each must exist); with")
+    (print "                      --ct-leaf-hex: use the policy of this known leaf")
     (print (xav-self-test-usage))
     (print "  --selftest          Alias for --self-test")
     (print "  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
@@ -92,7 +99,10 @@
          (m (put m "help" nil))
          (m (put m "ct-specs" nil))
          (m (put m "ct-declass" nil))
-         (m (put m "ct-level" "both")))
+         (m (put m "ct-level" "both"))
+         (m (put m "ct-leaf" nil))
+         (m (put m "ct-leaf-hex" nil))
+         (m (put m "leaves" nil)))
     m))
 
 ;; Parse a strictly positive decimal integer string for --jobs, returning nil on non-digits.
@@ -154,6 +164,15 @@
          (if (or (null rem) (not (or (equal (car rem) "a") (equal (car rem) "b") (equal (car rem) "both"))))
            (cons nil "invalid --ct-level value (expected a, b or both)")
            (xav-parse-args-loop (cdr rem) (put cfg "ct-level" (car rem)))))
+        ((equal a "--ct-leaf")
+         (if (null rem) (cons nil "missing value for --ct-leaf")
+           (xav-parse-args-loop (cdr rem) (put cfg "ct-leaf" (car rem)))))
+        ((equal a "--ct-leaf-hex")
+         (if (null rem) (cons nil "missing value for --ct-leaf-hex")
+           (xav-parse-args-loop (cdr rem) (put cfg "ct-leaf-hex" (car rem)))))
+        ((equal a "--leaf")
+         (if (null rem) (cons nil "missing value for --leaf")
+           (xav-parse-args-loop (cdr rem) (put cfg "leaves" (xav-append-fast (get cfg "leaves") (list (car rem)))))))
         ((equal a "--compiler")
          (if (null rem) (cons nil "missing value for --compiler")
            (xav-parse-args-loop (cdr rem) (put cfg "compiler" (car rem)))))
@@ -225,6 +244,13 @@
         (cond
           ((get cfg "help")
            (xav-print-help))
+          ((not (null (get cfg "ct-leaf")))
+           (if (not (xav-file-exists-p (get cfg "ct-leaf")))
+             (xav-err (cat "ELF file not found: " (get cfg "ct-leaf")))
+             (xav-finish nil t0 (xcl-run-elf (get cfg "ct-leaf") (get cfg "leaves")) (cat "ct-leaf " (get cfg "ct-leaf")))))
+          ((not (null (get cfg "ct-leaf-hex")))
+           (xav-finish nil t0 (xcl-run-hex (get cfg "ct-leaf-hex") (get cfg "arch") (if (null (get cfg "leaves")) nil (car (get cfg "leaves"))))
+             "ct-leaf-hex"))
           ((not (null (get cfg "ct-specs")))
            (xav-run-ct-mode cfg t0))
           ((not (null (get cfg "air-file")))

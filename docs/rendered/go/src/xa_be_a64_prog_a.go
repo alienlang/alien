@@ -3209,7 +3209,8 @@ func xaBeA64Sha256RoundsIr(g any, acc any) any {
 	}
 }
 
-// Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`.
+// Emit the frameless ARMv8 hardware SHA-256 multi-block compressor `rt_sha256_blocks_shani(x0=st, x1=blk, x2=nblocks)`;
+// the state, message and scratch vector registers are zeroed before return.
 // local
 func xaBeA64TrampSha256HwIr() any {
 	return xaAppendFast(
@@ -3242,6 +3243,17 @@ func xaBeA64TrampSha256HwIr() any {
 				[]any{alSym("bcond"), "ne", ".La_sha256_blk"},
 				[]any{alSym("str-q"), 0, 0, 0},
 				[]any{alSym("str-q"), 1, 0, 16},
+				[]any{alSym("v-movi0"), 0},
+				[]any{alSym("v-movi0"), 1},
+				[]any{alSym("v-movi0"), 2},
+				[]any{alSym("v-movi0"), 3},
+				[]any{alSym("v-movi0"), 4},
+				[]any{alSym("v-movi0"), 5},
+				[]any{alSym("v-movi0"), 6},
+				[]any{alSym("v-movi0"), 7},
+				[]any{alSym("v-movi0"), 16},
+				[]any{alSym("v-movi0"), 17},
+				[]any{alSym("v-movi0"), 18},
 				[]any{alSym("lbl"), ".La_sha256_done"},
 				[]any{alSym("ret")},
 			},
