@@ -1515,7 +1515,7 @@ export namespace acr_h3_qpack {
     return decStreamLoop(tbl, buf, 0n);
   }
 
-  /** Fast-path static QPACK encoding for common HTTP/3 headers (zero vector allocation). */
+  /** Fast-path static QPACK encoding for common HTTP/3 headers (zero static-table linear scan). */
   // local
   function encFieldFast(name: string, value: string): string {
     if ((al_equal(name, ":method") && al_equal(value, "GET"))) {
@@ -1537,6 +1537,21 @@ export namespace acr_h3_qpack {
         return bytesByte(196n);
       } else {
         return (bytesByte(84n) + qpackEncodeStr(0n, 7n, value, null, null));
+      }
+    } else if ((al_equal(name, "x-content-type-options") && al_equal(value, "nosniff"))) {
+      return bytesByte(253n);
+    } else if (al_equal(name, "content-type")) {
+      if (al_equal(value, "application/json")) {
+        return bytesByte(238n);
+      } else if (al_equal(value, "text/html; charset=utf-8")) {
+        return bytesByte(244n);
+      } else if (al_equal(value, "text/plain")) {
+        return bytesByte(245n);
+      } else if ((al_equal(value, "application/json; charset=utf-8") ||
+        al_equal(value, "text/plain; charset=utf-8"))) {
+        return (bytesByte(95n) + bytesByte(29n) + qpackEncodeStr(0n, 7n, value, null, null));
+      } else {
+        return "";
       }
     } else {
       return "";

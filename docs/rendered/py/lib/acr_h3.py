@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 136 fns, 12 structs | 48 effectful]
+# [Alien pure view (python) | 141 fns, 13 structs | 52 effectful]
 # effects: spawn=7
 from __future__ import annotations
 from dataclasses import dataclass
@@ -336,6 +336,24 @@ class AcrH3__H3Response:
     headers: list[tuple[str, str]]
     body: str
 
+# Command protocol for pooled per-connection HTTP/3 request worker actors.
+@dataclass(frozen=True)
+class AcrH3__H3WkRun:
+    sid: int
+    qon: bool
+    init: str
+    init_fin: bool
+
+@dataclass(frozen=True)
+class AcrH3__H3WkPooled:
+    pass
+
+@dataclass(frozen=True)
+class AcrH3__H3WkStop:
+    pass
+
+AcrH3__H3WkCmd = AcrH3__H3WkRun | AcrH3__H3WkPooled | AcrH3__H3WkStop
+
 # Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
 # actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
 @dataclass(frozen=True)
@@ -411,7 +429,13 @@ class AcrH3__H3Charge:
     tag: int
     n: int
 
-AcrH3__H3Ctl = AcrH3__H3Stop | AcrH3__H3StopDeadline | AcrH3__H3GoawaySeen | AcrH3__H3PeerSettings | AcrH3__H3QpackEncBytes | AcrH3__H3QpackDecBytes | AcrH3__H3QpackEncReq | AcrH3__H3QpackDecReq | AcrH3__H3QpackCancel | AcrH3__H3QpackStats | AcrH3__H3Query | AcrH3__H3Polling | AcrH3__H3Claim | AcrH3__H3Charge
+@dataclass(frozen=True)
+class AcrH3__H3WkDone:
+    w: Pid[AcrH3__H3WkCmd]
+    sid: int
+    reuse: bool
+
+AcrH3__H3Ctl = AcrH3__H3Stop | AcrH3__H3StopDeadline | AcrH3__H3GoawaySeen | AcrH3__H3PeerSettings | AcrH3__H3QpackEncBytes | AcrH3__H3QpackDecBytes | AcrH3__H3QpackEncReq | AcrH3__H3QpackDecReq | AcrH3__H3QpackCancel | AcrH3__H3QpackStats | AcrH3__H3Query | AcrH3__H3Polling | AcrH3__H3Claim | AcrH3__H3Charge | AcrH3__H3WkDone
 
 # Replies to H3Ctl RPCs.
 @dataclass(frozen=True)
@@ -1607,20 +1631,30 @@ def acr_h3__h3_qpack_do_dec(c: q.Quicconn, qctx: AcrH3__H3QpackCtx, reply: Pid[A
             send(reply, AcrH3__H3DecReply(tag, None, 512))
             return qctx
 
-# RPC helper: encode fields for stream sid via owner's QPACK encoder stream.
+# RPC helper: encode fields for stream sid via owner's QPACK encoder stream; returns nil on 5 s timeout.
 # local
 # !caps: (!io !actors)
-def acr_h3__qpack_rpc_enc(owner: Pid[AcrH3__H3Ctl], sid: int, fields: list[tuple[str, str]]) -> str:
+def acr_h3__qpack_rpc_enc_opt(owner: Pid[AcrH3__H3Ctl], sid: int, fields: list[tuple[str, str]]) -> str | None:
     tag = sys_time_ns()
     send(owner, AcrH3__H3QpackEncReq(self(), tag, sid, fields))
     __xar_msg = recv_timeout(5000)  # recv-match
     if __xar_msg is None:
-        return acr_h3__qpack_encode_field_section(fields)
+        return None
     else:
         __xar_m = __xar_msg[1]
         match __xar_m:
             case AcrH3__H3EncReply(tg, blk) if al_num_eq(tg, tag):
                 return blk
+
+# RPC helper: encode fields for stream sid via owner's QPACK encoder stream, falling back to static encoding on timeout.
+# local
+# !caps: (!io !actors)
+def acr_h3__qpack_rpc_enc(owner: Pid[AcrH3__H3Ctl], sid: int, fields: list[tuple[str, str]]) -> str:
+    blk = acr_h3__qpack_rpc_enc_opt(owner, sid, fields)
+    if (blk is None):
+        return acr_h3__qpack_encode_field_section(fields)
+    else:
+        return blk
 
 # RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
 # local
@@ -1783,14 +1817,16 @@ def acr_h3__parse_response_opt(wire: str, sid: int, owner: Pid[AcrH3__H3Ctl], he
                     case _:
                         return None
 
-# Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+# Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
 # release any reservation, run the handler and write the response with FIN asynchronously.
+# Skips the deadline clock read on the fast path where the complete request arrived in init.
 # local
 # !caps: (!io !actors !e)
-def acr_h3__request_actor(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], qpack_on: bool, init: str, init_fin: bool) -> str:
-    deadline = al_wrap((sys_time_ns() + 30000000000))
+def acr_h3__request_actor(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], qpack_on: bool, init: str, init_fin: bool) -> bool:
     ilen = al_len(init)
-    rd = (acr_h3__make_h3body(init, 0, None) if (al_truthy(init_fin) and (ilen <= acr_h3__body_quantum())) else ((
+    fast = (al_bool((ilen <= acr_h3__body_quantum())) if al_truthy(init_fin) else None)
+    deadline = (0 if al_truthy(fast) else al_wrap((sys_time_ns() + 30000000000)))
+    rd = (acr_h3__make_h3body(init, 0, None) if al_truthy(fast) else ((
         lambda need:
             (
                 lambda grant:
@@ -1815,25 +1851,108 @@ def acr_h3__request_actor(c: q.Quicconn, sid: int, owner: Pid[AcrH3__H3Ctl], han
     )
     if (code > 0):
         q.quic_close(c, code, "frame not allowed on request stream")
-        return sym("error")
+        return None
     elif (req is None):
         if al_truthy(qpack_on):
             send(owner, AcrH3__H3QpackCancel(sid))
         q.quic_stream_reset(c, sid, (263 if al_truthy(acr_h3__h3body_refused(rd)) else 270))
         if (wire is None):
-            return acr_h3__drain_until(c, sid, deadline)
-        else:
-            return sym("malformed")
+            acr_h3__drain_until(c, sid, (al_wrap((sys_time_ns() + 30000000000)) if al_num_eq(deadline, 0) else deadline))
+        return None
     else:
         resp = handler(req)
         head_2 = al_equal(acr_h3__h3request_method(req), "HEAD")
+        enc_blk = (
+            acr_h3__qpack_rpc_enc_opt(owner, sid, acr_h3__response_fields(resp))
+            if al_truthy(qpack_on)
+            else None
+        )
+        enc_ok = (al_bool((not al_truthy(qpack_on))) or al_bool((not (enc_blk is None))))
         out = (
-            acr_h3__response_wire_blk(resp, head_2, acr_h3__qpack_rpc_enc(owner, sid, acr_h3__response_fields(resp)))
+            acr_h3__response_wire_blk(resp, head_2, (
+                acr_h3__qpack_encode_field_section(acr_h3__response_fields(resp))
+                if (enc_blk is None)
+                else enc_blk
+            ))
             if al_truthy(qpack_on)
             else acr_h3__response_wire(resp, head_2)
         )
         q.quic_stream_send_async(c, sid, out, True)
-        return sym("served")
+        return (
+            (
+                (al_bool((acr_h3__h3response_status(resp) < 500)) and al_bool((al_len(out) <= 16384)))
+                if al_truthy(enc_ok)
+                else None
+            )
+            if al_truthy(fast)
+            else None
+        )
+
+# Wait for the connection actor's pool verdict after H3WkDone, draining any stray messages left
+# behind by the handler or late RPC replies so the next request sees a clean mailbox.
+# local
+# !caps: (!io !actors)
+def acr_h3__worker_verdict(owner: Pid[AcrH3__H3Ctl], deadline_ns: int, rem_ms: int) -> bool:
+    if (rem_ms <= 0):
+        return None
+    else:
+        __xar_msg = recv_timeout(rem_ms)  # recv-match
+        if __xar_msg is None:
+            return None
+        else:
+            __xar_m = __xar_msg[1]
+            match __xar_m:
+                case AcrH3__H3WkPooled():
+                    return True
+                case AcrH3__H3WkStop():
+                    return None
+                case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, owner)):
+                    return None
+                case _:
+                    return acr_h3__worker_verdict(owner, deadline_ns, al_wrap((al_wrap((deadline_ns - sys_time_ns())) // 1000000)))
+
+# Pooled per-connection HTTP/3 request worker: serves small requests repeatedly without per-stream spawn/monitor.
+# Waits for the owner's pool verdict after each reusable request to drain stray mailbox messages before reuse.
+# local
+# !caps: (!io !actors !e)
+def acr_h3__request_worker_loop(c: q.Quicconn, owner: Pid[AcrH3__H3Ctl], handler: Callable[[AcrH3__H3Request], AcrH3__H3Response]) -> str:
+    __xar_msg = recv()  # recv-match
+    match __xar_msg:
+        case AcrH3__H3WkRun(sid, qon, init, fin):
+            reuse = acr_h3__request_actor(c, sid, owner, handler, qon, init, fin)
+            me: Pid[AcrH3__H3WkCmd] = self()
+            send(owner, AcrH3__H3WkDone(me, sid, reuse))
+            if (al_truthy(reuse) and
+                al_truthy(acr_h3__worker_verdict(owner, al_wrap((sys_time_ns() + 10000000000)), 10000))):
+                return acr_h3__request_worker_loop(c, owner, handler)
+            else:
+                return sym("retired")
+        case AcrH3__H3WkStop():
+            return sym("stopped")
+        case [_xa_m0, p, _] if (_xa_m0 == sym("down") and al_equal(p, owner)):
+            return sym("orphaned")
+        case _:
+            return acr_h3__request_worker_loop(c, owner, handler)
+
+# Send H3WkStop to every idle worker in ws.
+# local
+# !caps: !actors
+def acr_h3__stop_idle_workers(ws: list[Pid[AcrH3__H3WkCmd]]) -> bool:
+    if (ws is None):
+        return True
+    else:
+        send(head(ws), AcrH3__H3WkStop())
+        return acr_h3__stop_idle_workers(tail(ws))
+
+# Remove worker p from an idle worker list.
+# local
+def acr_h3__drop_idle_worker(ws: list[Pid[AcrH3__H3WkCmd]], p: Pid[AcrH3__H3WkCmd], acc: list[Pid[AcrH3__H3WkCmd]]) -> list[Pid[AcrH3__H3WkCmd]]:
+    if (ws is None):
+        return reverse(acc)
+    elif al_equal(head(ws), p):
+        return acr_h3__drop_idle_worker(tail(ws), p, acc)
+    else:
+        return acr_h3__drop_idle_worker(tail(ws), p, cons(head(ws), acc))
 
 # Per-connection request-body accounting: the byte cap, the bytes currently reserved and each request
 # actor's share (released when its body is complete or the actor exits).
@@ -1876,7 +1995,7 @@ def acr_h3__budget_drop(b: AcrH3__H3Budget, p: Pid[AcrH3__H3Ack]) -> AcrH3__H3Bu
 
 # Remove one entry from a request tracking map if present.
 # local
-def acr_h3__untrack(active: dict[Pid[AcrH3__H3Ctl], int], p: Pid[AcrH3__H3Ctl]) -> dict[Pid[AcrH3__H3Ctl], int]:
+def acr_h3__untrack(active: dict[Pid[AcrH3__H3WkCmd], int], p: Pid[AcrH3__H3WkCmd]) -> dict[Pid[AcrH3__H3WkCmd], int]:
     if (p in active):
         return map_del(active, p)
     else:
@@ -1886,7 +2005,7 @@ def acr_h3__untrack(active: dict[Pid[AcrH3__H3Ctl], int], p: Pid[AcrH3__H3Ctl]) 
 # being answered so uploads already in flight can complete during the drain.
 # local
 # !caps: (!io !actors)
-def acr_h3__conn_drain(c: q.Quicconn, active: dict[Pid[AcrH3__H3Ctl], int], deadline: int, bud: AcrH3__H3Budget) -> bool:
+def acr_h3__conn_drain(c: q.Quicconn, active: dict[Pid[AcrH3__H3WkCmd], int], deadline: int, bud: AcrH3__H3Budget) -> bool:
     if (al_num_eq(al_len(map_keys(active)), 0) or (sys_time_ns() >= deadline)):
         return q.quic_close(c, 256, "server shutdown")
     else:
@@ -1896,6 +2015,10 @@ def acr_h3__conn_drain(c: q.Quicconn, active: dict[Pid[AcrH3__H3Ctl], int], dead
         else:
             __xar_m = __xar_msg[1]
             match __xar_m:
+                case AcrH3__H3WkDone(w, _, reuse):
+                    if al_truthy(reuse):
+                        send(w, AcrH3__H3WkStop())
+                    return acr_h3__conn_drain(c, acr_h3__untrack(active, w), deadline, bud)
                 case [_xa_m0, p, _] if _xa_m0 == sym("down"):
                     return acr_h3__conn_drain(c, acr_h3__untrack(active, p), deadline, acr_h3__budget_drop(bud, p))
                 case AcrH3__H3Charge(reply, rtag, n):
@@ -1904,68 +2027,96 @@ def acr_h3__conn_drain(c: q.Quicconn, active: dict[Pid[AcrH3__H3Ctl], int], dead
                         send(reply, AcrH3__H3Ok(rtag, head(r)))
                     return acr_h3__conn_drain(c, active, deadline, tail(r))
 
-# Per-connection server actor: control stream, request dispatch, critical unidirectional stream
+# Per-connection server actor: control stream, pooled request worker dispatch, critical unidirectional stream
 # registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
 # local
 # !caps: (!io !actors !e)
-def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], ctl_sid: int, tag: int, active: dict[Pid[AcrH3__H3Ctl], int], max_bidi: int, claimed: list[int], bud: AcrH3__H3Budget, qctx: AcrH3__H3QpackCtx) -> str:
+def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], ctl_sid: int, tag: int, active: dict[Pid[AcrH3__H3WkCmd], int], idle: list[Pid[AcrH3__H3WkCmd]], max_bidi: int, claimed: list[int], bud: AcrH3__H3Budget, qctx: AcrH3__H3QpackCtx) -> str:
     __xar_msg = recv_timeout(60000)  # recv-match
     if __xar_msg is None:
-        return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, qctx)
+        return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, bud, qctx)
     else:
         __xar_m = __xar_msg[1]
         if (False and al_num_eq(tg, tag)):
             if (sid >= 0):
                 me = self()
-                qon = al_bool((acr_h3__h3qpackctx_local_cap(qctx) > 0))
-                p = (
-                    spawn((lambda : acr_h3__uni_stream(c, sid, me, "", None)), None)
-                    if al_num_eq((sid & 2), 2)
-                    else spawn((lambda : acr_h3__request_actor(c, sid, me, handler, qon, init, fin)), None)
-                )
-                ntag = sys_time_ns()
-                monitor(p)
-                q.quic_accept_stream_data_async(c, ntag, 1000)
-                return acr_h3__server_conn(c, handler, ctl_sid, ntag, (active if al_num_eq((sid & 2), 2) else map_put(active, p, sid)), (max_bidi if al_num_eq((sid & 2), 2) else (sid if (sid > max_bidi) else max_bidi)), claimed, bud, qctx)
+                ntag = al_wrap((tag + 1))
+                _acc = q.quic_accept_stream_data_async(c, ntag, 1000)
+                if al_num_eq((sid & 2), 2):
+                    up = spawn((lambda : acr_h3__uni_stream(c, sid, me, "", None)), None)
+                    monitor(up)
+                    return acr_h3__server_conn(c, handler, ctl_sid, ntag, active, idle, max_bidi, claimed, bud, qctx)
+                else:
+                    qon = al_bool((acr_h3__h3qpackctx_local_cap(qctx) > 0))
+                    have_idle = al_bool((not (idle is None)))
+                    w: Pid[AcrH3__H3WkCmd] = (
+                        head(idle)
+                        if al_truthy(have_idle)
+                        else (
+                            lambda nw:
+                                (monitor(nw), nw)[-1]
+                        )(spawn((lambda : (monitor(me), acr_h3__request_worker_loop(c, me, handler))[-1]), None))
+                    )
+                    idle1 = (tail(idle) if al_truthy(have_idle) else idle)
+                    send(w, AcrH3__H3WkRun(sid, qon, init, fin))
+                    return acr_h3__server_conn(c, handler, ctl_sid, ntag, map_put(active, w, sid), idle1, (sid if (sid > max_bidi) else max_bidi), claimed, bud, qctx)
             else:
                 if (not al_truthy(acr_h3__conn_open(c))):
+                    acr_h3__stop_idle_workers(idle)
                     return sym("closed")
                 else:
-                    ntag = sys_time_ns()
+                    ntag = al_wrap((tag + 1))
                     q.quic_accept_stream_data_async(c, ntag, 1000)
-                    return acr_h3__server_conn(c, handler, ctl_sid, ntag, active, max_bidi, claimed, bud, qctx)
+                    return acr_h3__server_conn(c, handler, ctl_sid, ntag, active, idle, max_bidi, claimed, bud, qctx)
+        elif isinstance(__xar_m, AcrH3__H3WkDone):
+            w = __xar_m.w
+            sid = __xar_m.sid
+            reuse = __xar_m.reuse
+            qctx2 = (
+                qctx
+                if (acr_h3__h3qpackctx_blocked(qctx) is None)
+                else (
+                    lambda r:
+                        (acr_h3__h3_qpack_cancel_sid(c, qctx, sid) if al_truthy(tail(r)) else qctx)
+                )(acr_h3__drop_blocked_sid(acr_h3__h3qpackctx_blocked(qctx), sid, None, None))
+            )
+            pool_ok = (al_bool((al_len(idle) < 32)) if al_truthy(reuse) else None)
+            idle1 = (cons(w, idle) if al_truthy(pool_ok) else idle)
+            if al_truthy(reuse):
+                send(w, (AcrH3__H3WkPooled() if al_truthy(pool_ok) else AcrH3__H3WkStop()))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, acr_h3__untrack(active, w), idle1, max_bidi, claimed, bud, qctx2)
         elif isinstance(__xar_m, AcrH3__H3Claim):
             reply = __xar_m.reply
             rtag = __xar_m.tag
             ty = __xar_m.ty
             code = acr_h3__h3_uni_check(claimed, ty)
             send(reply, AcrH3__H3Ok(rtag, code))
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, (cons(ty, claimed) if al_num_eq(code, 0) else claimed), bud, qctx)
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, (cons(ty, claimed) if al_num_eq(code, 0) else claimed), bud, qctx)
         elif isinstance(__xar_m, AcrH3__H3PeerSettings):
             pcap = __xar_m.qcap
             pblk = __xar_m.qblocked
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, acr_h3__h3_qpack_on_settings(c, qctx, pcap, pblk))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, bud, acr_h3__h3_qpack_on_settings(c, qctx, pcap, pblk))
         elif isinstance(__xar_m, AcrH3__H3QpackEncBytes):
             chunk = __xar_m.data
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, acr_h3__h3_qpack_on_enc(c, qctx, chunk))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, bud, acr_h3__h3_qpack_on_enc(c, qctx, chunk))
         elif isinstance(__xar_m, AcrH3__H3QpackDecBytes):
             chunk = __xar_m.data
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, acr_h3__h3_qpack_on_dec(c, qctx, chunk))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, bud, acr_h3__h3_qpack_on_dec(c, qctx, chunk))
         elif isinstance(__xar_m, AcrH3__H3QpackEncReq):
             reply = __xar_m.reply
             rtag = __xar_m.tag
             sid = __xar_m.sid
             fields = __xar_m.fields
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, acr_h3__h3_qpack_do_enc(c, qctx, reply, rtag, sid, fields))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, bud, acr_h3__h3_qpack_do_enc(c, qctx, reply, rtag, sid, fields))
         elif isinstance(__xar_m, AcrH3__H3QpackDecReq):
             reply = __xar_m.reply
             rtag = __xar_m.tag
             sid = __xar_m.sid
             blk = __xar_m.blk
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, acr_h3__h3_qpack_do_dec(c, qctx, reply, rtag, sid, blk))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, bud, acr_h3__h3_qpack_do_dec(c, qctx, reply, rtag, sid, blk))
         elif isinstance(__xar_m, AcrH3__H3QpackCancel):
             sid = __xar_m.sid
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, acr_h3__h3_qpack_cancel_sid(c, qctx, sid))
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, bud, acr_h3__h3_qpack_cancel_sid(c, qctx, sid))
         elif isinstance(__xar_m, AcrH3__H3Charge):
             reply = __xar_m.reply
             rtag = __xar_m.tag
@@ -1973,7 +2124,7 @@ def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], Acr
             r = acr_h3__budget_step(bud, reply, n)
             if (n > 0):
                 send(reply, AcrH3__H3Ok(rtag, head(r)))
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, tail(r), qctx)
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, tail(r), qctx)
         elif (is_pair(__xar_m) and al_equal(head(__xar_m), sym("down")) and (is_pair(tail(__xar_m)) and True and (is_pair(tail(tail(__xar_m))) and True and (tail(tail(tail(__xar_m))) is None)))):
             p = head(tail(__xar_m))
             reason = head(tail(tail(__xar_m)))
@@ -1988,11 +2139,12 @@ def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], Acr
                 if (p in active)
                 else qctx
             )
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, acr_h3__untrack(active, p), max_bidi, claimed, acr_h3__budget_drop(bud, p), qctx2)
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, acr_h3__untrack(active, p), acr_h3__drop_idle_worker(idle, p, None), max_bidi, claimed, acr_h3__budget_drop(bud, p), qctx2)
         elif isinstance(__xar_m, AcrH3__H3Stop):
             reply = __xar_m.reply
             rtag = __xar_m.tag
             goaway = (0 if (max_bidi < 0) else al_wrap((max_bidi + 4)))
+            acr_h3__stop_idle_workers(idle)
             q.quic_stream_send(c, ctl_sid, acr_h3__h3_encode_frame(AcrH3__H3Goaway(goaway)), None)
             acr_h3__conn_drain(c, active, al_wrap((sys_time_ns() + 5000000000)), bud)
             send(reply, AcrH3__H3Ok(rtag, goaway))
@@ -2004,12 +2156,13 @@ def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], Acr
             goaway = (0 if (max_bidi < 0) else al_wrap((max_bidi + 4)))
             rem = al_wrap((dl_ns - net.acr_monotonic_ns()))
             span = (0 if (rem <= 0) else (rem if (rem < 5000000000) else 5000000000))
+            acr_h3__stop_idle_workers(idle)
             q.quic_stream_send(c, ctl_sid, acr_h3__h3_encode_frame(AcrH3__H3Goaway(goaway)), None)
             acr_h3__conn_drain(c, active, al_wrap((sys_time_ns() + span)), bud)
             send(reply, AcrH3__H3Ok(rtag, goaway))
             return sym("stopped")
         elif isinstance(__xar_m, AcrH3__H3GoawaySeen):
-            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, max_bidi, claimed, bud, qctx)
+            return acr_h3__server_conn(c, handler, ctl_sid, tag, active, idle, max_bidi, claimed, bud, qctx)
         else:
             return None
 
@@ -2018,7 +2171,7 @@ def acr_h3__server_conn(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], Acr
 # !caps: (!io !actors !e)
 def acr_h3__server_conn_start(c: q.Quicconn, handler: Callable[[AcrH3__H3Request], AcrH3__H3Response], cap: int, qcap: int, qblk: int) -> str:
     ctl = q.quic_open_stream(c, None)
-    tag = sys_time_ns()
+    tag = 1
     if (ctl < 0):
         q.quic_close(c, 259, "cannot open control stream")
         return sym("error")
@@ -2026,7 +2179,7 @@ def acr_h3__server_conn_start(c: q.Quicconn, handler: Callable[[AcrH3__H3Request
         qs = acr_h3__open_qpack_streams(c, qcap)
         q.quic_stream_send(c, ctl, acr_h3__control_preface(qcap, qblk), None)
         q.quic_accept_stream_data_async(c, tag, 1000)
-        return acr_h3__server_conn(c, handler, ctl, tag, {}, -1, None, acr_h3__make_h3budget(cap, 0, {}), acr_h3__h3_qpack_new(qcap, qblk, head(qs), tail(qs)))
+        return acr_h3__server_conn(c, handler, ctl, tag, {}, None, -1, None, acr_h3__make_h3budget(cap, 0, {}), acr_h3__h3_qpack_new(qcap, qblk, head(qs), tail(qs)))
 
 # Ask every connection actor to shut down gracefully, all at once.
 # local

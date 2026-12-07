@@ -10,6 +10,19 @@
     LpResult LpOptimal LpInfeasible LpUnbounded lp-solve lp-solve-standard
     append-inequality primal-feasible? floor-int ceil-int)
 
+  ;; Binary64 |x| exactly as stats_num/abs, expanded inline: --caps builds keep small calls out of line, which would
+  ;; box the operand and the result of every call.
+  (defmacro abs-f (x) `(let ((v# ,x)) (if (f64< v# 0.0) (f64- 0.0 v#) v#)))
+
+  ;; The larger operand exactly as stats_num/max-f (the second one on a tie or NaN), expanded inline.
+  (defmacro max-f (x y) `(let ((a# ,x) (b# ,y)) (if (f64> a# b#) a# b#)))
+
+  ;; The smaller operand exactly as stats_num/min-f (the second one on a tie or NaN), expanded inline.
+  (defmacro min-f (x y) `(let ((a# ,x) (b# ,y)) (if (f64< a# b#) a# b#)))
+
+  ;; Finiteness exactly as stats_num/finite? (x - x is zero only for a finite x), expanded inline.
+  (defmacro finite-f? (x) `(let ((v# ,x)) (f64= (f64- v# v#) 0.0)))
+
   (type MilpLimits (tuple sym int int int int))
   (type MilpModel (tuple sym f64-vec f64-vec f64-vec i32-vec (vec (? f64)) (vec (? f64)) u8-vec))
 
@@ -51,23 +64,27 @@
       (res/Err "milp: invalid limits handle")))
 
   ;; Caller checks the finite exact-integer envelope before rounding.
-  (def- within-integer? ((x f64)) -> bool (not (f64> (n/abs x) 4503599627370496.0)))
+  (def- within-integer? ((x f64)) -> bool (not (f64> (abs-f x) 4503599627370496.0)))
+
+  ;; floor-int expanded inline for the per-lane scans: non-finite or out-of-envelope lanes are returned unchanged.
+  (defmacro floor-m (x)
+    `(let ((v# ,x))
+       (if (not (and (finite-f? v#) (not (f64> (abs-f v#) 4503599627370496.0)))) v#
+         (let ((q# (f64 (f64->int v#)))) (if (f64> q# v#) (f64- q# 1.0) q#)))))
 
   ;; Safe floor for finite LP coordinates, with no out-of-range conversion.
-  (def floor-int ((x f64)) -> f64
-    (if (not (and (n/finite? x) (within-integer? x))) x
-      (let ((q (f64 (f64->int x)))) (if (f64> q x) (f64- q 1.0) q))))
+  (def floor-int ((x f64)) -> f64 (floor-m x))
 
   ;; Safe ceiling for finite LP coordinates, with no out-of-range conversion.
   (def ceil-int ((x f64)) -> f64
-    (if (not (and (n/finite? x) (within-integer? x))) x
+    (if (not (and (finite-f? x) (within-integer? x))) x
       (let ((q (f64 (f64->int x)))) (if (f64< q x) (f64+ q 1.0) q))))
 
   ;; Type and range checks precede any use of a potentially parsed bound lane.
   (def- (bound? a) ((x a) (integer bool)) -> bool
     (or (null x)
       (and (f64p x)
-        (let (((v f64) (narrow x))) (and (n/finite? v) (or (not integer) (within-integer? v)))))))
+        (let (((v f64) (narrow x))) (and (finite-f? v) (or (not integer) (within-integer? v)))))))
 
   ;; Only literal byte values 0 and 1 are valid integrality markers.
   (def- (bounds? a b) ((lo a) (hi b) (flags u8-vec) (i i64)) -> bool
@@ -103,8 +120,8 @@
 
   ;; Large shifts are represented by explicit faces and two nonnegative columns.
   (def- split? ((l (? f64)) (u (? f64))) -> bool
-    (or (and (null l) (null u)) (and (not (null l)) (f64> (n/abs l) 1e150))
-        (and (not (null u)) (f64> (n/abs u) 1e150))))
+    (or (and (null l) (null u)) (and (not (null l)) (f64> (abs-f l) 1e150))
+        (and (not (null u)) (f64> (abs-f u) 1e150))))
 
   ;; Records the dimensions and detects a contradictory box without building a tableau.
   (def- dimensions ((lo (vec (? f64))) (hi (vec (? f64))) (j i64) (p i64) (m i64)) -> (values i64 i64 bool)
@@ -133,7 +150,7 @@
   ;; exact 2^64 lift because stats_num/pow2-exp reports 0 for them.
   (def- scale-exponent ((size f64)) -> i64
     (cond
-      ((not (and (n/finite? size) (f64> size 0.0) (or (f64< size 1e-4) (f64> size 1e4)))) 0)
+      ((not (and (finite-f? size) (f64> size 0.0) (or (f64< size 1e-4) (f64> size 1e4)))) 0)
       ((f64< size 2.2250738585072014e-308) (fx- (n/pow2-exp (f64* size 18446744073709551616.0)) 64))
       (t (n/pow2-exp size))))
 
@@ -142,7 +159,7 @@
 
   ;; Measures the source row in its own units, including RHS to avoid overflow on redundant rows.
   (def- row-norm ((a f64-vec) (k i64) (end i64) (v f64)) -> f64
-    (if (fx= k end) v (row-norm a (fx+ k 1) end (n/max-f v (n/abs (f64-vec-ref a k))))))
+    (if (fx>= k end) v (row-norm a (fx+ k 1) end (max-f v (abs-f (f64-vec-ref a k))))))
 
   ;; Substitutes the linear part of the coordinate transform into one row.
   (def- transform-row ((a f64-vec) (tr Transform) (out !f64-vec) (base i64) (off i64) (j i64)
@@ -165,7 +182,7 @@
         (faces (at m 5) (at m 6) tr p r 0 nil a b orig factor)
         (let* ((w (len (transform-offset tr))) (start (fx* i w)) (bi (f64-vec-ref bb i)) (s (at sense i))
                (dir (if (or flipped (fx= s 1)) -1.0 1.0))
-               (e (scale-exponent (row-norm aa start (fx+ start w) (n/abs bi)))) (dn (n/scale2 1.0 e))
+               (e (scale-exponent (row-norm aa start (fx+ start w) (abs-f bi)))) (dn (n/scale2 1.0 e))
                (again (and (fx= s 0) (not flipped)))
                (rhs (ex/outward-rhs aa (transform-offset tr) start bi (f64< dir 0.0) e)))
           (constraints m tr p (if again i (fx+ i 1)) (fx+ r 1) again
@@ -311,7 +328,7 @@
 
   ;; Separates proof of a lower bound from the accepted primal-dual gap.
   (def- gap-certified? ((v f64) (d f64)) -> bool
-    (not (f64> (n/abs (f64- v d)) (f64* 1e-9 (n/max-f 1.0 (n/abs v))))))
+    (not (f64> (abs-f (f64- v d)) (f64* 1e-9 (max-f 1.0 (abs-f v))))))
 
   ;; Independently certifies one dictionary outcome against the exact standard-form data.
   (def- certify-standard ((a f64-vec) (b f64-vec) (c f64-vec) (dc f64) (result t0/Detailed)) -> (res/Result LpResult str)
@@ -321,10 +338,10 @@
               (fast (ex/dual-lower-bound a b c y))
               (refined (if (and (not (null fast)) (gap-certified? v fast)) fast (t0/refined-bound a b c y next)))
               (d (if (and (not (null refined)) (gap-certified? v refined)) refined (t0/basis-bound a b c next))))
-         (if (and (n/finite? v) (not (null d)) (gap-certified? v d))
+         (if (and (finite-f? v) (not (null d)) (gap-certified? v d))
            (match (reduced-costs a c y)
              ((res/Err e) (res/Err e))
-             ((res/Ok r) (res/Ok (LpOptimal x v y r (n/min-f v d) next))))
+             ((res/Ok r) (res/Ok (LpOptimal x v y r (min-f v d) next))))
            (res/Err "milp: failed exact primal-dual bound check"))))
       ((t0/Infeasible) (res/Ok (LpInfeasible)))
       ((t0/Ray x d)
@@ -372,7 +389,7 @@
       ((res/Ok caps)
        (let ((m (len b)) (p (len row)))
          (if (and (= (* m p) (len a)) (<= (* (+ m 3) (+ p 2)) (at caps 0)) (<= (* (+ m 3) (+ p 2)) 16000000)
-                  (n/finite? rhs) (n/finite-vector? row))
+                  (finite-f? rhs) (n/finite-vector? row))
            (res/Ok (cons (concat-f64 a row) (concat-f64 b (f64-vec-make 1 rhs))))
            (res/Err "milp: appended row exceeds workspace or is invalid"))))))
 
@@ -382,26 +399,27 @@
       (let* (((lo (vec (? f64))) (at m 5)) ((hi (vec (? f64))) (at m 6)) ((f u8-vec) (at m 7))
              (l (at lo j)) (u (at hi j)) (v (f64-vec-ref x j)) (exact (and integer (fx= (at f j) 1)))
              (tol (if exact 0.0 1e-7)))
-        (and (n/finite? v) (or (not exact) (and (within-integer? v) (f64= v (floor-int v))))
+        (and (finite-f? v) (or (not exact) (and (within-integer? v) (f64= v (floor-m v))))
              (or (null l) (not (f64> (f64- l v) tol))) (or (null u) (not (f64> (f64- v u) tol)))
              (point-box? m x integer (fx+ j 1))))))
 
-  ;; Recognizes exact lattice rows without granting large cancellation tolerances to integer models.
+  ;; Recognizes exact lattice rows without granting large cancellation tolerances to integer models. A zero lane keeps
+  ;; both flags, and the scan stops once both are false.
   (def- row-kind ((a f64-vec) (f u8-vec) (off i64) (j i64) (discrete bool) (lattice bool)) -> (values bool bool)
-    (if (fx= j (len f)) (values discrete lattice)
+    (if (or (fx>= j (len f)) (not (or discrete lattice))) (values discrete lattice)
       (let ((x (f64-vec-ref a (fx+ off j))))
-        (row-kind a f off (fx+ j 1) (and discrete (or (f64= x 0.0) (fx= (at f j) 1)))
-          (and lattice (f64= x (floor-int x)))))))
+        (if (f64= x 0.0) (row-kind a f off (fx+ j 1) discrete lattice)
+          (row-kind a f off (fx+ j 1) (and discrete (fx= (at f j) 1)) (and lattice (f64= x (floor-m x))))))))
 
   ;; Uses the same scaled residual as the tableau on mixed rows; exact lattice rows get no slack.
   (def- check-rows ((m MilpModel) (x f64-vec) (integer bool) (i i64)) -> bool
     (let* (((b f64-vec) (at m 2)) ((a f64-vec) (at m 1)) ((s i32-vec) (at m 4)) ((f u8-vec) (at m 7)))
       (or (fx= i (len b))
         (let* ((w (len x)) (off (fx* i w)) (bi (f64-vec-ref b i))
-               (mag (row-norm a off (fx+ off w) (n/abs bi))) (den (denominator mag)))
+               (mag (row-norm a off (fx+ off w) (abs-f bi))) (den (denominator mag)))
           (bind ((discrete bool) (lattice bool)) (row-kind a f off 0 integer t)
             (let ((tol (cond ((and discrete lattice) 0.0)
-                         (discrete (f64* 8e-16 (n/max-f den mag)))
+                         (discrete (f64* 8e-16 (max-f den mag)))
                          (t (f64* 1e-9 den)))))
               (and (ex/row-within? a x off bi (at s i) tol) (check-rows m x integer (fx+ i 1)))))))))
 
@@ -424,12 +442,12 @@
             ((res/Err e) (res/Err e))
             ((res/Ok dual)
              (let* ((obj (ex/dot-upper (at m 3) x)) (bound (ex/add-lower d (ex/dot-lower (at m 3) o)))
-                    (gap (n/abs (f64- obj bound))))
-               (if (and (primal-feasible? m x nil) (n/finite? obj) (n/finite? bound)
-                        (not (f64> gap (f64* 1e-9 (n/max-f 1.0 (n/abs obj))))))
+                    (gap (abs-f (f64- obj bound))))
+               (if (and (primal-feasible? m x nil) (finite-f? obj) (finite-f? bound)
+                        (not (f64> gap (f64* 1e-9 (max-f 1.0 (abs-f obj))))))
                  (match (reduced-costs (at m 1) (at m 3) dual)
                    ((res/Err e) (res/Err e))
-                   ((res/Ok rc) (res/Ok (LpOptimal x obj dual rc (n/min-f obj bound) hint))))
+                   ((res/Ok rc) (res/Ok (LpOptimal x obj dual rc (min-f obj bound) hint))))
                  (res/Err "milp: original LP certificate failed"))))))))
       ((LpUnbounded z d)
        (match (to-original z o s r nil)

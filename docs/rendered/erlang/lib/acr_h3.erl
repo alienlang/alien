@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 136 fns, 12 structs | 48 effectful]
+% [Alien pure view (erlang) | 141 fns, 13 structs | 52 effectful]
 % effects: spawn=7
 -module(acr_h3).
 -export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_request_frame_check/2, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_stop_deadline/2, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_client_with_authority/2, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_close/1]).
@@ -37,9 +37,12 @@
 %% HTTP/3 frames; H3Unknown keeps reserved/unknown frame types so receivers can skip them.
 %% -type h3frame() :: {h3data, string()} | {h3headers, string()} | {h3settings, list({integer(), integer()})} | {h3goaway, integer()} | {h3cancelpush, integer()} | {h3maxpushid, integer()} | {h3unknown, integer(), string()}.
 
+%% Command protocol for pooled per-connection HTTP/3 request worker actors.
+%% -type h3wkcmd() :: {h3wkrun, integer(), boolean(), string(), boolean()} | {h3wkpooled} | {h3wkstop}.
+
 %% Control protocol of HTTP/3 server and client helper actors. H3Charge asks a server connection
 %% actor to reserve n buffered request-body bytes for the sending stream (n <= 0 releases, unanswered).
-%% -type h3ctl() :: {h3stop, pid(), integer()} | {h3stopdeadline, pid(), integer(), integer()} | {h3goawayseen, integer()} | {h3peersettings, integer(), integer()} | {h3qpackencbytes, string()} | {h3qpackdecbytes, string()} | {h3qpackencreq, pid(), integer(), integer(), list({string(), string()})} | {h3qpackdecreq, pid(), integer(), integer(), string()} | {h3qpackcancel, integer()} | {h3qpackstats, pid(), integer()} | {h3query, pid(), integer()} | {h3polling, pid(), integer()} | {h3claim, pid(), integer(), integer()} | {h3charge, pid(), integer(), integer()}.
+%% -type h3ctl() :: {h3stop, pid(), integer()} | {h3stopdeadline, pid(), integer(), integer()} | {h3goawayseen, integer()} | {h3peersettings, integer(), integer()} | {h3qpackencbytes, string()} | {h3qpackdecbytes, string()} | {h3qpackencreq, pid(), integer(), integer(), list({string(), string()})} | {h3qpackdecreq, pid(), integer(), integer(), string()} | {h3qpackcancel, integer()} | {h3qpackstats, pid(), integer()} | {h3query, pid(), integer()} | {h3polling, pid(), integer()} | {h3claim, pid(), integer(), integer()} | {h3charge, pid(), integer(), integer()} | {h3wkdone, pid(), integer(), boolean()}.
 
 %% Replies to H3Ctl RPCs.
 %% -type h3ack() :: {h3ok, integer(), integer()} | {h3encreply, integer(), string()} | {h3decreply, integer(), list({string(), string()}) | nil, integer()} | {h3pair, integer(), integer(), integer()}.
@@ -1725,17 +1728,28 @@ h3_qpack_do_dec(C, Qctx, Reply, Tag, Sid, Blk) ->
             end
     end.
 
-%% RPC helper: encode fields for stream sid via owner's QPACK encoder stream.
+%% RPC helper: encode fields for stream sid via owner's QPACK encoder stream; returns nil on 5 s timeout.
 % local
 % !caps: (!io !actors)
-% -spec qpack_rpc_enc(pid(), integer(), list({string(), string()})) -> string().
-qpack_rpc_enc(Owner, Sid, Fields) ->
+% -spec qpack_rpc_enc_opt(pid(), integer(), list({string(), string()})) -> string() | nil.
+qpack_rpc_enc_opt(Owner, Sid, Fields) ->
     Tag = sys_time_ns(),
     (Owner ! {h3qpackencreq, self(), Tag, Sid, Fields}),
     receive
         {h3encreply, Tg, Blk} when (Tg =:= Tag) -> Blk
     after 5000 ->
-        qpack_encode_field_section(Fields)
+        nil
+    end.
+
+%% RPC helper: encode fields for stream sid via owner's QPACK encoder stream, falling back to static encoding on timeout.
+% local
+% !caps: (!io !actors)
+% -spec qpack_rpc_enc(pid(), integer(), list({string(), string()})) -> string().
+qpack_rpc_enc(Owner, Sid, Fields) ->
+    Blk = qpack_rpc_enc_opt(Owner, Sid, Fields),
+    case (Blk =:= nil orelse Blk =:= []) of
+        true -> qpack_encode_field_section(Fields);
+        false -> Blk
     end.
 
 %% RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
@@ -1929,15 +1943,20 @@ parse_response_opt(Wire, Sid, Owner, Head, QpackOn) ->
             end
     end.
 
-%% Request stream actor: consume pre-delivered bytes (or read within the connection budget),
+%% Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
 %% release any reservation, run the handler and write the response with FIN asynchronously.
+%% Skips the deadline clock read on the fast path where the complete request arrived in init.
 % local
 % !caps: (!io !actors !e)
-% -spec request_actor(acr_quic:quicconn(), integer(), pid(), fun((h3request()) -> h3response()), boolean(), string(), boolean()) -> atom().
+% -spec request_actor(acr_quic:quicconn(), integer(), pid(), fun((h3request()) -> h3response()), boolean(), string(), boolean()) -> boolean().
 request_actor(C, Sid, Owner, Handler, QpackOn, Init, InitFin) ->
-    Deadline = al_wrap((sys_time_ns() + 30000000000)),
     Ilen = al_len(Init),
-    Rd = case (al_truthy(InitFin) andalso (Ilen =< body_quantum())) of
+    Fast = case al_truthy(InitFin) of true -> (Ilen =< body_quantum()); false -> nil end,
+    Deadline = case al_truthy(Fast) of
+        true -> 0;
+        false -> al_wrap((sys_time_ns() + 30000000000))
+    end,
+    Rd = case al_truthy(Fast) of
         true -> make_h3body(Init, 0, nil);
         false -> case (Ilen > 0) of
             true -> Need = al_wrap((Ilen - body_quantum())),
@@ -1973,7 +1992,7 @@ request_actor(C, Sid, Owner, Handler, QpackOn, Init, InitFin) ->
     end,
     case (Code > 0) of
         true -> acr_quic:quic_close(C, Code, "frame not allowed on request stream"),
-        error;
+        nil;
         false -> case (Req =:= nil orelse Req =:= []) of
             true -> case al_truthy(QpackOn) of
                 true -> (Owner ! {h3qpackcancel, Sid});
@@ -1988,17 +2007,110 @@ request_actor(C, Sid, Owner, Handler, QpackOn, Init, InitFin) ->
                 end
             ),
             case (Wire =:= nil orelse Wire =:= []) of
-                true -> drain_until(C, Sid, Deadline);
-                false -> malformed
-            end;
+                true ->
+                    drain_until(
+                        C,
+                        Sid,
+                        case (Deadline =:= 0) of
+                            true -> al_wrap((sys_time_ns() + 30000000000));
+                            false -> Deadline
+                        end
+                    );
+                false -> nil
+            end,
+            nil;
             false -> Resp = Handler(Req),
             Head = (h3request_method(Req) =:= "HEAD"),
+            EncBlk = case al_truthy(QpackOn) of
+                true -> qpack_rpc_enc_opt(Owner, Sid, response_fields(Resp));
+                false -> nil
+            end,
+            EncOk = ((not al_truthy(QpackOn)) orelse (not (EncBlk =:= nil orelse EncBlk =:= []))),
             Out = case al_truthy(QpackOn) of
-                true -> response_wire_blk(Resp, Head, qpack_rpc_enc(Owner, Sid, response_fields(Resp)));
+                true ->
+                    response_wire_blk(
+                        Resp,
+                        Head,
+                        case (EncBlk =:= nil orelse EncBlk =:= []) of
+                            true -> qpack_encode_field_section(response_fields(Resp));
+                            false -> EncBlk
+                        end
+                    );
                 false -> response_wire(Resp, Head)
             end,
             acr_quic:quic_stream_send_async(C, Sid, Out, true),
-            served
+            case al_truthy(Fast) of
+                true ->
+                    case al_truthy(EncOk) of
+                        true ->
+                            ((h3response_status(Resp) < 500) andalso (al_len(Out) =< 16384));
+                        false -> nil
+                    end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Wait for the connection actor's pool verdict after H3WkDone, draining any stray messages left
+%% behind by the handler or late RPC replies so the next request sees a clean mailbox.
+% local
+% !caps: (!io !actors)
+% -spec worker_verdict(pid(), integer(), integer()) -> boolean().
+worker_verdict(Owner, DeadlineNs, RemMs) ->
+    case (RemMs =< 0) of
+        true -> nil;
+        false ->
+            receive
+                {h3wkpooled} -> true;
+                {h3wkstop} -> nil;
+                [down, P, _] when (P =:= Owner) -> nil;
+                _ -> worker_verdict(Owner, DeadlineNs, al_wrap(al_div(al_wrap((DeadlineNs - sys_time_ns())), 1000000)))
+            after RemMs ->
+                nil
+            end
+    end.
+
+%% Pooled per-connection HTTP/3 request worker: serves small requests repeatedly without per-stream spawn/monitor.
+%% Waits for the owner's pool verdict after each reusable request to drain stray mailbox messages before reuse.
+% local
+% !caps: (!io !actors !e)
+% -spec request_worker_loop(acr_quic:quicconn(), pid(), fun((h3request()) -> h3response())) -> atom().
+request_worker_loop(C, Owner, Handler) ->
+    receive
+        {h3wkrun, Sid, Qon, Init, Fin} -> Reuse = request_actor(C, Sid, Owner, Handler, Qon, Init, Fin),
+        Me = self(),
+        (Owner ! {h3wkdone, Me, Sid, Reuse}),
+        case (al_truthy(Reuse) andalso
+            al_truthy(worker_verdict(Owner, al_wrap((sys_time_ns() + 10000000000)), 10000))) of
+            true -> request_worker_loop(C, Owner, Handler);
+            false -> retired
+        end;
+        {h3wkstop} -> stopped;
+        [down, P, _] when (P =:= Owner) -> orphaned;
+        _ -> request_worker_loop(C, Owner, Handler)
+    end.
+
+%% Send H3WkStop to every idle worker in ws.
+% local
+% !caps: !actors
+% -spec stop_idle_workers(list(pid())) -> boolean().
+stop_idle_workers(Ws) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> true;
+        false ->
+            (al_car(Ws) ! {h3wkstop}),
+            stop_idle_workers(al_cdr(Ws))
+    end.
+
+%% Remove worker p from an idle worker list.
+% local
+% -spec drop_idle_worker(list(pid()), pid(), list(pid())) -> list(pid()).
+drop_idle_worker(Ws, P, Acc) ->
+    case (Ws =:= nil orelse Ws =:= []) of
+        true -> lists:reverse(Acc);
+        false -> case (al_car(Ws) =:= P) of
+            true -> drop_idle_worker(al_cdr(Ws), P, Acc);
+            false -> drop_idle_worker(al_cdr(Ws), P, al_cons(al_car(Ws), Acc))
         end
     end.
 
@@ -2079,6 +2191,11 @@ conn_drain(C, Active, Deadline, Bud) ->
         true -> acr_quic:quic_close(C, 256, "server shutdown");
         false ->
             receive
+                {h3wkdone, W, _, Reuse} -> case al_truthy(Reuse) of
+                    true -> (W ! {h3wkstop});
+                    false -> nil
+                end,
+                conn_drain(C, untrack(Active, W), Deadline, Bud);
                 [down, P, _] -> conn_drain(C, untrack(Active, P), Deadline, budget_drop(Bud, P));
                 {h3charge, Reply, Rtag, N} -> R = budget_step(Bud, Reply, N),
                 case (N > 0) of
@@ -2091,56 +2208,91 @@ conn_drain(C, Active, Deadline, Bud) ->
             end
     end.
 
-%% Per-connection server actor: control stream, request dispatch, critical unidirectional stream
+%% Per-connection server actor: control stream, pooled request worker dispatch, critical unidirectional stream
 %% registration, QPACK dynamic table encoder/decoder streams, request-body budget, and graceful GOAWAY.
 % local
 % !caps: (!io !actors !e)
-% -spec server_conn(acr_quic:quicconn(), fun((h3request()) -> h3response()), integer(), integer(), #{pid() => integer()}, integer(), list(integer()), h3budget(), h3qpackctx()) -> atom().
-server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx) ->
+% -spec server_conn(acr_quic:quicconn(), fun((h3request()) -> h3response()), integer(), integer(), #{pid() => integer()}, list(pid()), integer(), list(integer()), h3budget(), h3qpackctx()) -> atom().
+server_conn(C, Handler, CtlSid, Tag, Active, Idle, MaxBidi, Claimed, Bud, Qctx) ->
     receive
         _ ->
             case (tg =:= Tag) of
                 true -> case (sid >= 0) of
                 true -> Me = self(),
-                Qon = (h3qpackctx_local_cap(Qctx) > 0),
-                P = case ((sid band 2) =:= 2) of
-                    true -> spawn(fun() -> al_apply(fun() -> uni_stream(C, sid, Me, "", nil) end, nil) end);
-                    false -> spawn(fun() -> al_apply(fun() -> request_actor(C, sid, Me, Handler, Qon, init, fin) end, nil) end)
-                end,
-                Ntag = sys_time_ns(),
-                erlang:monitor(process, P),
-                acr_quic:quic_accept_stream_data_async(C, Ntag, 1000),
-                server_conn(
-                    C,
-                    Handler,
-                    CtlSid,
-                    Ntag,
-                    case ((sid band 2) =:= 2) of
-                        true -> Active;
-                        false -> al_put(Active, P, sid)
-                    end,
-                    case ((sid band 2) =:= 2) of
-                        true -> MaxBidi;
-                        false ->
+                Ntag = al_wrap((Tag + 1)),
+                _Acc = acr_quic:quic_accept_stream_data_async(C, Ntag, 1000),
+                case ((sid band 2) =:= 2) of
+                    true ->
+                        Up = spawn(fun() -> al_apply(fun() -> uni_stream(C, sid, Me, "", nil) end, nil) end),
+                        erlang:monitor(process, Up),
+                        server_conn(C, Handler, CtlSid, Ntag, Active, Idle, MaxBidi, Claimed, Bud, Qctx);
+                    false ->
+                        Qon = (h3qpackctx_local_cap(Qctx) > 0),
+                        HaveIdle = (not (Idle =:= nil orelse Idle =:= [])),
+                        W = case al_truthy(HaveIdle) of
+                            true -> al_car(Idle);
+                            false ->
+                                Nw = spawn(fun() -> al_apply(fun() -> erlang:monitor(process, Me),
+    request_worker_loop(C, Me, Handler) end, nil) end),
+                                erlang:monitor(process, Nw),
+                                Nw
+                        end,
+                        Idle1 = case al_truthy(HaveIdle) of
+                            true -> al_cdr(Idle);
+                            false -> Idle
+                        end,
+                        (W ! {h3wkrun, sid, Qon, init, fin}),
+                        server_conn(
+                            C,
+                            Handler,
+                            CtlSid,
+                            Ntag,
+                            al_put(Active, W, sid),
+                            Idle1,
                             case (sid > MaxBidi) of
                                 true -> sid;
                                 false -> MaxBidi
-                            end
-                    end,
-                    Claimed,
-                    Bud,
-                    Qctx
-                );
+                            end,
+                            Claimed,
+                            Bud,
+                            Qctx
+                        )
+                end;
                 false -> case (not al_truthy(conn_open(C))) of
-                    true -> closed;
+                    true ->
+                        stop_idle_workers(Idle),
+                        closed;
                     false ->
-                        Ntag_1 = sys_time_ns(),
+                        Ntag_1 = al_wrap((Tag + 1)),
                         acr_quic:quic_accept_stream_data_async(C, Ntag_1, 1000),
-                        server_conn(C, Handler, CtlSid, Ntag_1, Active, MaxBidi, Claimed, Bud, Qctx)
+                        server_conn(C, Handler, CtlSid, Ntag_1, Active, Idle, MaxBidi, Claimed, Bud, Qctx)
                 end
             end;
                 false -> error(invalid_message)
             end;
+        {h3wkdone, W_1, Sid, Reuse} -> Qctx2 = case al_null(h3qpackctx_blocked(Qctx)) of
+            true -> Qctx;
+            false ->
+                R = drop_blocked_sid(h3qpackctx_blocked(Qctx), Sid, nil, nil),
+                case al_truthy(al_cdr(R)) of
+                    true -> h3_qpack_cancel_sid(C, Qctx, Sid);
+                    false -> Qctx
+                end
+        end,
+        PoolOk = case al_truthy(Reuse) of true -> (al_len(Idle) < 32); false -> nil end,
+        Idle1_1 = case al_truthy(PoolOk) of
+            true -> al_cons(W_1, Idle);
+            false -> Idle
+        end,
+        case al_truthy(Reuse) of
+            true ->
+                (W_1 ! case al_truthy(PoolOk) of
+    true -> {h3wkpooled};
+    false -> {h3wkstop}
+end);
+            false -> nil
+        end,
+        server_conn(C, Handler, CtlSid, Tag, untrack(Active, W_1), Idle1_1, MaxBidi, Claimed, Bud, Qctx2);
         {h3claim, Reply, Rtag, Ty} -> Code = h3_uni_check(Claimed, Ty),
         (Reply ! {h3ok, Rtag, Code}),
         server_conn(
@@ -2149,6 +2301,7 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx) ->
             CtlSid,
             Tag,
             Active,
+            Idle,
             MaxBidi,
             case (Code =:= 0) of
                 true -> al_cons(Ty, Claimed);
@@ -2163,72 +2316,88 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx) ->
             CtlSid,
             Tag,
             Active,
+            Idle,
             MaxBidi,
             Claimed,
             Bud,
             h3_qpack_on_settings(C, Qctx, Pcap, Pblk)
         );
-        {h3qpackencbytes, Chunk} -> server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, h3_qpack_on_enc(C, Qctx, Chunk));
+        {h3qpackencbytes, Chunk} -> server_conn(
+            C,
+            Handler,
+            CtlSid,
+            Tag,
+            Active,
+            Idle,
+            MaxBidi,
+            Claimed,
+            Bud,
+            h3_qpack_on_enc(C, Qctx, Chunk)
+        );
         {h3qpackdecbytes, Chunk_1} -> server_conn(
             C,
             Handler,
             CtlSid,
             Tag,
             Active,
+            Idle,
             MaxBidi,
             Claimed,
             Bud,
             h3_qpack_on_dec(C, Qctx, Chunk_1)
         );
-        {h3qpackencreq, Reply_1, Rtag_1, Sid, Fields} -> server_conn(
+        {h3qpackencreq, Reply_1, Rtag_1, Sid_1, Fields} -> server_conn(
             C,
             Handler,
             CtlSid,
             Tag,
             Active,
+            Idle,
             MaxBidi,
             Claimed,
             Bud,
-            h3_qpack_do_enc(C, Qctx, Reply_1, Rtag_1, Sid, Fields)
+            h3_qpack_do_enc(C, Qctx, Reply_1, Rtag_1, Sid_1, Fields)
         );
-        {h3qpackdecreq, Reply_2, Rtag_2, Sid_1, Blk} -> server_conn(
+        {h3qpackdecreq, Reply_2, Rtag_2, Sid_2, Blk} -> server_conn(
             C,
             Handler,
             CtlSid,
             Tag,
             Active,
+            Idle,
             MaxBidi,
             Claimed,
             Bud,
-            h3_qpack_do_dec(C, Qctx, Reply_2, Rtag_2, Sid_1, Blk)
+            h3_qpack_do_dec(C, Qctx, Reply_2, Rtag_2, Sid_2, Blk)
         );
-        {h3qpackcancel, Sid_2} -> server_conn(
+        {h3qpackcancel, Sid_3} -> server_conn(
             C,
             Handler,
             CtlSid,
             Tag,
             Active,
+            Idle,
             MaxBidi,
             Claimed,
             Bud,
-            h3_qpack_cancel_sid(C, Qctx, Sid_2)
+            h3_qpack_cancel_sid(C, Qctx, Sid_3)
         );
-        {h3charge, Reply_3, Rtag_3, N} -> R = budget_step(Bud, Reply_3, N),
+        {h3charge, Reply_3, Rtag_3, N} -> R_1 = budget_step(Bud, Reply_3, N),
         case (N > 0) of
-            true -> (Reply_3 ! {h3ok, Rtag_3, al_car(R)});
+            true -> (Reply_3 ! {h3ok, Rtag_3, al_car(R_1)});
             false -> nil
         end,
-        server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, al_cdr(R), Qctx);
-        [down, P_1, Reason] -> Qctx2 = case maps:is_key(P_1, Active) of
+        server_conn(C, Handler, CtlSid, Tag, Active, Idle, MaxBidi, Claimed, al_cdr(R_1), Qctx);
+        [down, P, Reason] -> Qctx2_1 = case maps:is_key(P, Active) of
             true ->
-                Asid = maps:get(P_1, Active, nil),
+                Asid = maps:get(P, Active, nil),
                 case (not (Reason =:= normal)) of
                     true -> acr_quic:quic_stream_reset(C, Asid, 258),
                     h3_qpack_cancel_sid(C, Qctx, Asid);
                     false -> case al_null(h3qpackctx_blocked(Qctx)) of
                         true -> Qctx;
-                        false -> R_1 = drop_blocked_sid(h3qpackctx_blocked(Qctx), Asid, nil, nil),
-                        case al_truthy(al_cdr(R_1)) of
+                        false -> R_2 = drop_blocked_sid(h3qpackctx_blocked(Qctx), Asid, nil, nil),
+                        case al_truthy(al_cdr(R_2)) of
                             true -> h3_qpack_cancel_sid(C, Qctx, Asid);
                             false -> Qctx
                         end
@@ -2241,16 +2410,18 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx) ->
             Handler,
             CtlSid,
             Tag,
-            untrack(Active, P_1),
+            untrack(Active, P),
+            drop_idle_worker(Idle, P, nil),
             MaxBidi,
             Claimed,
-            budget_drop(Bud, P_1),
-            Qctx2
+            budget_drop(Bud, P),
+            Qctx2_1
         );
         {h3stop, Reply_4, Rtag_4} -> Goaway = case (MaxBidi < 0) of
             true -> 0;
             false -> al_wrap((MaxBidi + 4))
         end,
+        stop_idle_workers(Idle),
         acr_quic:quic_stream_send(C, CtlSid, h3_encode_frame({h3goaway, Goaway}), nil),
         conn_drain(C, Active, al_wrap((sys_time_ns() + 5000000000)), Bud),
         (Reply_4 ! {h3ok, Rtag_4, Goaway}),
@@ -2267,13 +2438,14 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx) ->
                 false -> 5000000000
             end
         end,
+        stop_idle_workers(Idle),
         acr_quic:quic_stream_send(C, CtlSid, h3_encode_frame({h3goaway, Goaway_1}), nil),
         conn_drain(C, Active, al_wrap((sys_time_ns() + Span)), Bud),
         (Reply_5 ! {h3ok, Rtag_5, Goaway_1}),
         stopped;
-        {h3goawayseen, _} -> server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx)
+        {h3goawayseen, _} -> server_conn(C, Handler, CtlSid, Tag, Active, Idle, MaxBidi, Claimed, Bud, Qctx)
     after 60000 ->
-        server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx)
+        server_conn(C, Handler, CtlSid, Tag, Active, Idle, MaxBidi, Claimed, Bud, Qctx)
     end.
 
 %% Per-connection actor entry: open the control stream (and QPACK uni streams if enabled), then serve.
@@ -2282,7 +2454,7 @@ server_conn(C, Handler, CtlSid, Tag, Active, MaxBidi, Claimed, Bud, Qctx) ->
 % -spec server_conn_start(acr_quic:quicconn(), fun((h3request()) -> h3response()), integer(), integer(), integer()) -> atom().
 server_conn_start(C, Handler, Cap, Qcap, Qblk) ->
     Ctl = acr_quic:quic_open_stream(C, nil),
-    Tag = sys_time_ns(),
+    Tag = 1,
     case (Ctl < 0) of
         true ->
             acr_quic:quic_close(C, 259, "cannot open control stream"),
@@ -2297,6 +2469,7 @@ server_conn_start(C, Handler, Cap, Qcap, Qblk) ->
                 Ctl,
                 Tag,
                 #{},
+                nil,
                 -1,
                 nil,
                 make_h3budget(Cap, 0, #{}),
