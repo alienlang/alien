@@ -851,49 +851,41 @@
   (def- flat-cat-list ((xs (list Node)) (tail (list Node))) -> (list Node)
     (if (null xs) tail (flat-cat (car xs) (flat-cat-list (cdr xs) tail))))
 
-  ;; Fills fixed capture group offsets into caps (length 2*ng, -1 = unset) from top-level sequence xs.
-  ;; Encoding: >= 0 means st + v; <= -2 means e - (-2 - v). Returns t iff all groups in xs are fixed.
-  (def- fill-fixed-caps ((xs (list Node)) (pmin i64) (pmax i64) (smin i64) (smax i64)
-                         (caps !i64-vec)) -> (values bool i64-vec)
+  ;; Fills fixed capture group offsets into caps (length 2*ng, -1 = dynamic) from top-level unconditional sequence xs.
+  ;; Encoding: >= 0 means st + v; <= -2 means e - (-2 - v). Partial fixed slots are kept for one-pass capture pruning.
+  (def- fill-fixed-caps ((xs (list Node)) (pmin i64) (pmax i64) (caps !i64-vec)) -> i64-vec
     (if (null xs)
-      (let ((done caps)) (values t done))
+      (let ((done caps)) done)
       (let ((x (car xs)) (rest (cdr xs)))
         (bind ((xmin i64) (xmax i64)) (node-bounds x)
           (let* ((pmin1 (let ((v (fx+ pmin xmin))) (if (fx> v 100000) 100000 v)))
-                 (pmax1 (if (or (fx< pmax 0) (fx< xmax 0)) -1 (cap-bound (fx+ pmax xmax))))
-                 (rmin (bind ((rmn i64) (_rmx i64)) (cat-bounds rest 0 0) rmn))
-                 (rmax (bind ((_rmn i64) (rmx i64)) (cat-bounds rest 0 0) rmx)))
+                 (pmax1 (if (or (fx< pmax 0) (fx< xmax 0)) -1 (cap-bound (fx+ pmax xmax)))))
             (match x
-              ((NGroup g inner)
-               (if (has-group-p inner)
-                 (values nil (i64-vec-make 0 0))
-                 (let ((st-enc (cond ((and (fx>= pmax 0) (fx= pmin pmax)) pmin)
-                                     ((and (fx>= rmax 0) (fx= rmin rmax) (fx>= xmax 0) (fx= xmin xmax))
-                                      (fx- -2 (fx+ rmin xmin)))
-                                     (t -1)))
-                       (en-enc (cond ((and (fx>= pmax1 0) (fx= pmin1 pmax1)) pmin1)
-                                     ((and (fx>= rmax 0) (fx= rmin rmax)) (fx- -2 rmin))
-                                     (t -1))))
-                   (if (or (fx= st-enc -1) (fx= en-enc -1))
-                     (values nil (i64-vec-make 0 0))
-                     (let ((base (fx* 2 (fx- g 1))))
-                       (fill-fixed-caps rest pmin1 pmax1 rmin rmax
-                         (put (put caps base st-enc) (fx+ base 1) en-enc)))))))
-              (_ (if (has-group-p x)
-                   (values nil (i64-vec-make 0 0))
-                   (fill-fixed-caps rest pmin1 pmax1 rmin rmax caps)))))))))
+              ((NGroup g _inner)
+               (bind ((rmin i64) (rmax i64)) (cat-bounds rest 0 0)
+                 (let* ((st-enc (cond ((and (fx>= pmax 0) (fx= pmin pmax)) pmin)
+                                      ((and (fx>= rmax 0) (fx= rmin rmax) (fx>= xmax 0) (fx= xmin xmax))
+                                       (fx- -2 (fx+ rmin xmin)))
+                                      (t -1)))
+                        (en-enc (cond ((and (fx>= pmax1 0) (fx= pmin1 pmax1)) pmin1)
+                                      ((and (fx>= rmax 0) (fx= rmin rmax)) (fx- -2 rmin))
+                                      (t -1)))
+                        (base (fx* 2 (fx- g 1)))
+                        ((c1 !i64-vec) (if (fx= st-enc -1) caps (put caps base st-enc)))
+                        ((c2 !i64-vec) (if (fx= en-enc -1) c1 (put c1 (fx+ base 1) en-enc))))
+                   (fill-fixed-caps rest pmin1 pmax1 c2))))
+              (_ (fill-fixed-caps rest pmin1 pmax1 caps))))))))
 
-  ;; True when every entry in caps[i..n) is populated (not -1).
-  (def- all-caps-set? ((caps i64-vec) (i i64) (n i64)) -> bool
-    (cond ((fx>= i n) t) ((fx= (at caps i) -1) nil) (t (all-caps-set? caps (fx+ i 1) n))))
+  ;; True when at least one entry in caps[i..n) is populated (not -1).
+  (def- any-caps-set? ((caps i64-vec) (i i64) (n i64)) -> bool
+    (cond ((fx>= i n) nil) ((not (fx= (at caps i) -1)) t) (t (any-caps-set? caps (fx+ i 1) n))))
 
-  ;; Fixed capture table (length 2*ng) when every capture group has an exact fixed offset, else empty.
+  ;; Fixed capture table (length 2*ng, -1 for dynamic slots) when at least one capture slot has an exact fixed offset.
   (def- fixed-caps-of ((nd Node) (ng i64)) -> i64-vec
     (if (fx<= ng 0) (i64-vec-make 0 0)
-      (let ((xs (flat-cat nd nil)))
-        (bind ((tmin i64) (tmax i64)) (cat-bounds xs 0 0)
-          (bind ((ok bool) (caps i64-vec)) (fill-fixed-caps xs 0 0 tmin tmax (i64-vec-make (fx* 2 ng) -1))
-            (if (and ok (all-caps-set? caps 0 (len caps))) caps (i64-vec-make 0 0)))))))
+      (let* ((xs (flat-cat nd nil))
+             (caps (fill-fixed-caps xs 0 0 (i64-vec-make (fx* 2 ng) -1))))
+        (if (any-caps-set? caps 0 (len caps)) caps (i64-vec-make 0 0)))))
 
   ;; Union of every byte that nd may consume along any path.
   (def- node-charset ((nd Node) (acc i64-vec)) -> i64-vec
@@ -994,7 +986,10 @@
                          ((fx>= b2 0) (fx- (fx+ 400 (fx+ (byte-rarity b0) (byte-rarity b2))) (fx- mx mn)))
                          (t (fx- (fx+ 200 (byte-rarity b0)) (fx- mx mn))))))
               (if (fx> sc best-sc)
-                (pick-best-run (cdr xs) all (make-pfspec kind rs b0 mn mx b2 d2 "") sc)
+                (let ((spec (if (and (fx= rl 2) (fx> (byte-rarity (byte rs 1)) (byte-rarity b0)))
+                              (make-pfspec 2 "" (byte rs 1) (fx+ mn 1) (fx+ mx 1) b0 -1 "")
+                              (make-pfspec kind rs b0 mn mx b2 d2 ""))))
+                  (pick-best-run (cdr xs) all spec sc))
                 (pick-best-run (cdr xs) all best best-sc))))
           (let* ((pre (litrun-pre r0)) (pcnt (set-count pre 0 0)))
             (if (and (fx> pcnt 0) (fx< pcnt 200))

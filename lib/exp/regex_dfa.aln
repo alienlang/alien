@@ -16,10 +16,11 @@
 
   ;; DFA context of one pattern: forward and reversed programs (instructions, class tables), the class of each byte,
   ;; the symbol count (byte classes, final newline, edge), each symbol's representative byte and context class, the
-  ;; generalized SIMD prefilter specification, forward anchoring and the larger program size.
+  ;; generalized SIMD prefilter specification, forward anchoring, assertion-free flag, first-byte class bitmask
+  ;; (for exact-start tracking), partial fixed capture offsets, and max program size.
   (struct Dfa (fcode i64-vec) (fctab str) (rcode i64-vec) (rctab str) (bcls str) (nsym i64) (rep str) (sctx str)
     (pf-kind i64) (pf-lit str) (pf-b1 i64) (pf-min i64) (pf-max i64) (pf-b2 i64) (pf-d2 i64) (pf-pre str)
-    (anch bool) (no-assert bool) (mm i64))
+    (anch bool) (no-assert bool) (fcls-mask i64) (fcaps i64-vec) (mm i64))
 
   ;; Per-transition constants: program, class tables, representative bytes, symbol, left and right context classes,
   ;; context of the next state, direction, whether a MATCH may be accepted, and the two stamp generations.
@@ -110,6 +111,13 @@
                                              ((word-byte-p b) 2)
                                              (t 3)))))))
 
+  ;; Builds 59-bit bitmask of byte classes belonging to the forward program's first-byte set (for exact-start tracking).
+  (def- first-cls-mask ((rep str) (pf str) (pf1 i64) (c i64) (nbc i64) (acc i64)) -> i64
+    (if (fx>= c nbc) acc
+      (let* ((rb (byte rep c))
+             (hit (if (fx>= pf1 0) (fx= rb pf1) (fx= (byte pf rb) 1))))
+        (first-cls-mask rep pf pf1 (fx+ c 1) nbc (if hit (fxor acc (fxshl 1 c)) acc)))))
+
   ;; DFA context of a compiled pattern (byte classes come from the forward program, whose sets the reversed one
   ;; shares).
   (def dfa-of ((c sx/Compiled)) -> Dfa
@@ -120,11 +128,16 @@
            (nbc (at cv 256))
            (bcls (cls-string cv 0 (strbuf-new 256)))
            (rep (rep-string bcls 0 0 (strbuf-new (fx+ nbc 2))))
-           (sctx (ctx-string rep 0 nbc (strbuf-new (fx+ nbc 2)))))
+           (sctx (ctx-string rep 0 nbc (strbuf-new (fx+ nbc 2))))
+           (no-assert (not (has-assert-p (sx/prog-code fw) 0 (sx/prog-m fw))))
+           (fmask (if (and no-assert (not (sx/prog-anch fw)) (fx< (sx/compiled-fixed-len c) 0) (fx<= nbc 59)
+                           (or (fx>= (sx/prog-pf1 fw) 0) (fx> (len (sx/prog-pf fw)) 0)))
+                    (first-cls-mask rep (sx/prog-pf fw) (sx/prog-pf1 fw) 0 nbc 0)
+                    0)))
       (make-dfa (sx/prog-code fw) (sx/prog-ctab fw) (sx/prog-code rv) (sx/prog-ctab rv) bcls (fx+ nbc 2) rep sctx
                 (sx/pfspec-kind pf) (sx/pfspec-lit pf) (sx/pfspec-b1 pf) (sx/pfspec-min pf) (sx/pfspec-max pf)
                 (sx/pfspec-b2 pf) (sx/pfspec-d2 pf) (sx/pfspec-pre pf)
-                (sx/prog-anch fw) (not (has-assert-p (sx/prog-code fw) 0 (sx/prog-m fw)))
+                (sx/prog-anch fw) no-assert fmask (sx/compiled-fixed-caps c)
                 (if (fx> (sx/prog-m fw) (sx/prog-m rv)) (sx/prog-m fw) (sx/prog-m rv)))))
 
   ;; ---------------------------------------------------------------------------
@@ -677,50 +690,157 @@
       (back-prefix s pre (fx- k 1) pos)
       k))
 
-  ;; Forward loop at pos in the state at row: follows plain cached transitions and inlines non-early accepting steps.
-  (def- f-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
-    (if (fx< pos n1)
+  ;; Shared cold exit helper for f-fast-plain, f-fast-idle, and f-fast-track: writes final state words once out of the
+  ;; hot loop so the inner DFA loops contain zero stores and stay L1i-compact with zero register spills.
+  (def- f-exit ((mem !i32-vec) (pos i64) (row i64) (last i64) (st i64)) -> !i32-vec
+    (if (fx= st -7)
+      (put (put (put mem 33 last) 39 pos) 30 -7)
+      (put (put (put (put mem 33 last) 37 pos) 38 row) 30 st)))
+
+  ;; Shared cold exit helper for f-fast-idle and f-fast-track that also commits proven exact-start word mem[87].
+  (def- f-exit-exact ((mem !i32-vec) (pos i64) (row i64) (last i64) (cand i64) (st i64)) -> !i32-vec
+    (f-exit (put mem 87 cand) pos row last st))
+
+  ;; Records proven exact start cand into mem[87] on first accept and hands remaining match bytes to compact f-fast-plain.
+  (def- f-handoff ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (last i64) (cand i64)) -> !i32-vec
+    (f-fast-plain s cls (put mem 87 (if (fx>= cand 0) cand -1)) pos n1 row last))
+
+  ;; Compact store-free forward leaf loop for dfa-find (early == 0): keeps last in a register, inlines accepting steps
+  ;; and in-window idle transitions, and tail-calls f-exit on dead (-7), tail (-6), miss (-1), or out-of-window entry.
+  (def- f-fast-plain ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (last i64)) -> !i32-vec
+    (if (fx>= pos n1)
+      (f-exit mem pos row last -6)
       (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
         (cond
-          ((fx>= e 0) (f-run d s cls mem (fx+ pos 1) n1 e))
-          ((fx= e -1)
-           (let* (((m1 !i32-vec) (step d mem row (byte cls (byte s pos))))
-                  (e1 (at m1 30)))
-             (f-entry d s cls m1 pos n1 e1)))
-          (t (let* ((v (fx- -2 e))
-                    (fl (fxand v 7)))
-               (if (and (fx= fl 1) (fx= (at mem 36) 0))
-                 (f-run d s cls (put mem 33 pos) (fx+ pos 1) n1 (fxshr v 3))
-                 (f-entry d s cls mem pos n1 e))))))
-      (f-tail d s cls mem pos n1 row)))
+          ((fx>= e 0) (f-fast-plain s cls mem (fx+ pos 1) n1 e last))
+          ((fx= e -1) (f-exit mem pos row last -1))
+          (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
+               (cond
+                 ((fx= fl 1) (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) pos))
+                 ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
+                  (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) last))
+                 ((fx= (fxand fl 2) 2)
+                  (f-exit mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos last) -7))
+                 (t (f-exit mem pos row last e)))))))))
+
+  ;; Compact pre-accept tracking loop once a single thread left idle at cand >= 0 (no mem[88] loads, no cand == -1
+  ;; branch): hands off to f-fast-plain on first accept (locking cand in mem[87]) or any secondary start byte c in fmask.
+  (def- f-fast-track ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (cand i64)
+                      (fmask i64)) -> !i32-vec
+    (if (fx>= pos n1)
+      (f-exit-exact mem pos row -1 -1 -6)
+      (let* ((c (byte cls (byte s pos)))
+             (e (at mem (fx+ row c))))
+        (cond
+          ((fx>= e 0)
+           (if (fx> (fxand fmask (fxshl 1 c)) 0)
+             (f-fast-plain s cls mem (fx+ pos 1) n1 e -1)
+             (f-fast-track s cls mem (fx+ pos 1) n1 e cand fmask)))
+          ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
+          (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
+               (cond
+                 ((fx= fl 1) (f-handoff s cls mem (fx+ pos 1) n1 (fxshr v 3) pos cand))
+                 ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
+                  (f-fast-idle s cls mem (fx+ pos 1) n1 (fxshr v 3) fmask))
+                 ((fx= (fxand fl 2) 2)
+                  (let ((acc (fx= (fxand fl 1) 1)))
+                    (f-exit-exact mem (fx+ pos 1) row (if acc pos -1) cand -7)))
+                 (t (f-exit-exact mem pos row -1 (if (fx= fl 4) -1 cand) e)))))))))
+
+  ;; Compact pre-accept idle loop while cand == -1 (guaranteed in idle-row): transitions into f-fast-track on the first
+  ;; non-idle step (recording cand = pos) without loading mem[88] or testing fmask on idle bytes.
+  (def- f-fast-idle ((s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (fmask i64)) -> !i32-vec
+    (if (fx>= pos n1)
+      (f-exit-exact mem pos row -1 -1 -6)
+      (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
+        (cond
+          ((fx>= e 0) (f-fast-track s cls mem (fx+ pos 1) n1 e pos fmask))
+          ((fx= e -1) (f-exit-exact mem pos row -1 -2 -1))
+          (t (let* ((v (fx- -2 e)) (fl (fxand v 7)))
+               (cond
+                 ((and (fx= fl 4) (fx<= (fx+ pos 1) (at mem 86)))
+                  (f-fast-idle s cls mem (fx+ pos 1) n1 (fxshr v 3) fmask))
+                 ((fx= fl 1) (f-fast-plain s cls mem (fx+ pos 1) n1 (fxshr v 3) pos))
+                 ((fx= (fxand fl 2) 2)
+                  (f-exit-exact mem (fx+ pos 1) row (if (fx= (fxand fl 1) 1) pos -1) -1 -7))
+                 (t (f-exit-exact mem pos row -1 -1 e)))))))))
+
+  ;; Forward loop dispatcher for dfa-find (early == 0): runs compact store-free leaf f-fast-idle / f-fast-track
+  ;; (before first accept) or f-fast-plain and handles cold cache misses, prefilter skips, and EOF tails.
+  (def- f-run-find ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (cand i64)) -> !i32-vec
+    (let* ((fmask (dfa-fcls-mask d))
+           (last0 (at mem 33))
+           (idle0 (at mem 88))
+           ((m1 !i32-vec) (cond
+                            ((and (fx< last0 0) (fx> fmask 0) (fx= cand -1) (fx= row idle0))
+                             (f-fast-idle s cls mem pos n1 row fmask))
+                            ((and (fx< last0 0) (fx> fmask 0) (fx>= cand 0))
+                             (f-fast-track s cls mem pos n1 row cand fmask))
+                            (t (f-fast-plain s cls mem pos n1 row last0))))
+           (e (at m1 30)))
+      (cond
+        ((fx= e -7) m1)
+        ((fx= e -6) (let ((p (at m1 37)) (rw (at m1 38))) (f-tail d s cls (put m1 87 -1) p n1 rw)))
+        ((fx= e -1)
+         (let* ((p (at m1 37)) (rw (at m1 38))
+                ((m2 !i32-vec) (step d m1 rw (byte cls (byte s p))))
+                (e1 (at m2 30))
+                (e60 (at m2 60))
+                (ni (if (and (fx> fmask 0) (fx< e60 0) (not (fx= e60 -3)) (fx= (fxand (fx- -2 e60) 4) 4)) (row-of e60) -1)))
+           (f-entry d s cls (put (put m2 87 -1) 88 ni) p n1 e1 -2)))
+        (t (let ((p (at m1 37)) (c1 (at m1 87))) (f-entry d s cls m1 p n1 e c1))))))
+
+  ;; Forward loop at pos in the state at row (early == 1 yes/no path, or dispatches to f-run-find when early == 0).
+  (def- f-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
+    (cond
+      ((fx= (at mem 36) 0)
+       (let ((c0 (at mem 87))) (f-run-find d s cls mem pos n1 row c0)))
+      ((fx< pos n1)
+       (let ((e (at mem (fx+ row (byte cls (byte s pos))))))
+         (cond
+           ((fx>= e 0) (f-run d s cls mem (fx+ pos 1) n1 e))
+           ((fx= e -1)
+            (let* (((m1 !i32-vec) (step d mem row (byte cls (byte s pos))))
+                   (e1 (at m1 30)))
+              (f-entry d s cls m1 pos n1 e1 -2)))
+           (t (f-entry d s cls mem pos n1 e -2)))))
+      (t (f-tail d s cls mem pos n1 row))))
 
   ;; Continues after a special transition entry e out of offset pos: handles accept, dead, and idle-prefilter skips.
-  (def- f-entry ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (e i64)) -> !i32-vec
+  (def- f-entry ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (e i64) (cand i64)) -> !i32-vec
     (if (fx>= e 0)
-      (f-run d s cls mem (fx+ pos 1) n1 e)
+      (if (fx= (at mem 36) 0)
+        (f-run-find d s cls mem (fx+ pos 1) n1 e cand)
+        (f-run d s cls mem (fx+ pos 1) n1 e))
       (let* ((v (fx- -2 e))
              (fl (fxand v 7))
              (early (fx= (at mem 36) 1))
              ((m1 !i32-vec) (if (fx= (fxand fl 1) 1) (put mem 33 pos) mem)))
         (cond
           ((and (fx= (fxand fl 1) 1) early) m1)
-          ((fx= (fxand fl 2) 2) (put m1 39 (fx+ pos 1)))
+          ((fx= (fxand fl 2) 2) (put (put m1 39 (fx+ pos 1)) 87 (if (fx>= cand 0) cand -1)))
           ((fx= (fxand fl 4) 4)
            (let ((p1 (fx+ pos 1)))
              (if (fx<= p1 (at m1 86))
-               (f-run d s cls m1 p1 n1 (fxshr v 3))
+               (if early (f-run d s cls m1 p1 n1 (fxshr v 3)) (f-run-find d s cls m1 p1 n1 (fxshr v 3) -1))
                (f-skip d s cls m1 p1 n1 (fxshr v 3)))))
-          (t (f-run d s cls m1 (fx+ pos 1) n1 (fxshr v 3)))))))
+          (t (if early (f-run d s cls m1 (fx+ pos 1) n1 (fxshr v 3))
+               (f-run-find d s cls m1 (fx+ pos 1) n1 (fxshr v 3) cand)))))))
 
   ;; Jumps to candidate offset q > pos (reusing row directly when assertion-free), runs at pos on q <= pos, or stops on q < 0.
   (def- f-jump ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64) (q i64)) -> !i32-vec
-    (cond
-      ((fx< q 0) (if (fx< pos (len s)) (put mem 39 pos) (f-run d s cls mem pos n1 row)))
-      ((fx<= q pos) (f-run d s cls mem pos n1 row))
-      ((dfa-no-assert d) (f-run d s cls mem q n1 row))
-      (t (let* (((m1 !i32-vec) (start-state d s mem 0 q nil nil t))
-                (e (at m1 30)))
-           (f-run d s cls m1 q n1 (row-of e))))))
+    (let ((early (fx= (at mem 36) 1)))
+      (cond
+        ((fx< q 0)
+         (cond
+           ((fx< pos (len s)) (put mem 39 pos))
+           (early (f-run d s cls mem pos n1 row))
+           (t (f-run-find d s cls mem pos n1 row -1))))
+        ((fx<= q pos) (if early (f-run d s cls mem pos n1 row) (f-run-find d s cls mem pos n1 row -1)))
+        ((dfa-no-assert d) (if early (f-run d s cls mem q n1 row) (f-run-find d s cls mem q n1 row -1)))
+        (t (let* (((m1 !i32-vec) (start-state d s mem 0 q nil nil t))
+                  (e (at m1 30)))
+             (if early (f-run d s cls m1 q n1 (row-of e)) (f-run-find d s cls m1 q n1 (row-of e) -2)))))))
 
   ;; In the idle start state at row at offset pos: skips non-matching spans at SIMD speed via kind 1/2/3 prefilters.
   (def- f-skip ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (n1 i64) (row i64)) -> !i32-vec
@@ -753,7 +873,7 @@
         ((fx= kind 3)
          (let ((cj (at mem 85)))
            (if (fx<= pos cj)
-             (f-run d s cls mem pos n1 row)
+             (f-jump d s cls mem pos n1 row pos)
              (let ((need (fx+ pos (dfa-pf-min d))))
                (if (fx>= need n)
                  (f-jump d s cls mem pos n1 row -1)
@@ -763,7 +883,7 @@
                      (f-jump d s cls mem pos n1 row -1)
                      (let ((k (back-prefix s (dfa-pf-pre d) j pos)))
                        (f-jump d s cls (put (put mem 85 j) 86 j) pos n1 row k)))))))))
-        (t (f-run d s cls mem pos n1 row)))))
+        (t (f-jump d s cls mem pos n1 row pos)))))
 
   ;; The last steps of a forward search at pos >= n1: the final newline (when the text ends with one), then the edge
   ;; of the text, whose accepting entry means a match ends at the end.
@@ -788,18 +908,32 @@
            (n1 (if (and (fx> n 0) (fx= (byte s (fx- n 1)) 10)) (fx- n 1) n)))
       (cond
         ((dead-p e) (put mem 39 pos))
-        ((and (fx< e 0) (fx= (fxand (fx- -2 e) 4) 4)) (f-skip d s (dfa-bcls d) mem pos n1 (row-of e)))
-        (t (f-run d s (dfa-bcls d) mem pos n1 (row-of e))))))
+        ((and (fx< e 0) (fx= (fxand (fx- -2 e) 4) 4))
+         (let ((rw (row-of e)))
+           (f-skip d s (dfa-bcls d) (put mem 88 (if (fx> (dfa-fcls-mask d) 0) rw -1)) pos n1 rw)))
+        (t (let (((m0 !i32-vec) (put mem 88 -1)))
+             (if (fx= (at m0 36) 0)
+               (f-run-find d s (dfa-bcls d) m0 pos n1 (row-of e) -2)
+               (f-run d s (dfa-bcls d) m0 pos n1 (row-of e))))))))
 
   ;; Leftmost-first forward search of s from offset pos (an empty match at pos is not accepted when noempty):
-  ;; afterwards word dfa-last (33) holds the end of the first match (-1 for none) and dfa-stop (39) the scan stop.
+  ;; afterwards word dfa-last (33) holds the end of the first match (-1 for none), dfa-stop (39) the scan stop, and
+  ;; word 87 holds the proven exact start offset (or -1 when reverse DFA is needed).
   (def dfa-find ((d Dfa) (s str) (mem !i32-vec) (pos i64) (noempty bool)) -> !i32-vec
-    (let (((m0 !i32-vec) (put (put (put (put (put mem 33 -1) 36 0) 39 pos) 85 -1) 86 -1)))
-      (if (and (dfa-anch d) (fx> pos 0))
-        m0
-        (let* (((m1 !i32-vec) (start-state d s m0 0 pos noempty nil (not (dfa-anch d))))
-               (e (at m1 30)))
-          (f-start d s m1 pos e)))))
+    (let (((m0 !i32-vec) (put (put (put (put (put (put mem 33 -1) 36 0) 39 pos) 85 -1) 86 -1) 87 -1)))
+      (cond
+        ((and (dfa-anch d) (fx> pos 0)) m0)
+        ((and (dfa-no-assert d) (not (dfa-anch d)) (not noempty))
+         (let ((cached (at m0 60)))
+           (if (not (fx= cached -3))
+             (f-start d s m0 pos cached)
+             (let* (((m1 !i32-vec) (start-state d s m0 0 pos nil nil t))
+                    (e (at m1 30)))
+               (f-start d s m1 pos e)))))
+        (t
+         (let* (((m1 !i32-vec) (start-state d s m0 0 pos noempty nil (not (dfa-anch d))))
+                (e (at m1 30)))
+           (f-start d s m1 pos e))))))
 
   ;; True when DFA d matches somewhere in s (or all of s when full), stopping at the first accepting offset.
   (def dfa-yes-no ((d Dfa) (s str) (full bool)) -> bool
@@ -822,16 +956,38 @@
       (fx- (dfa-nsym d) 2)
       (byte (dfa-bcls d) (byte s (fx- pos 1)))))
 
+  ;; Shared cold exit helper for r-fast so the backward DFA inner loop contains zero stores and stays L1i-compact.
+  (def- r-exit ((mem !i32-vec) (pos i64) (row i64) (last i64) (st i64)) -> !i32-vec
+    (if (fx= st -7)
+      (put (put mem 33 last) 30 -7)
+      (put (put (put (put mem 33 last) 37 pos) 38 row) 30 st)))
+
+  ;; Compact store-free backward leaf loop: keeps last in a register and tail-calls r-exit on dead/tail/miss.
+  (def- r-fast ((s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64) (last i64)) -> !i32-vec
+    (if (fx<= pos lo)
+      (r-exit mem pos row last -6)
+      (let ((e (at mem (fx+ row (byte cls (byte s (fx- pos 1)))))))
+        (cond
+          ((fx>= e 0) (r-fast s cls mem (fx- pos 1) lo e last))
+          ((fx= e -1) (r-exit mem pos row last -1))
+          (t (let* ((v (fx- -2 e))
+                    (last1 (if (fx= (fxand v 1) 1) pos last)))
+               (if (fx= (fxand v 2) 2)
+                 (r-exit mem pos row last1 -7)
+                 (r-fast s cls mem (fx- pos 1) lo (fxshr v 3) last1))))))))
+
   ;; Backward loop at pos in the state at row, stepping over s[pos - 1] down to offset lo.
   (def- r-run ((d Dfa) (s str) (cls str) (mem !i32-vec) (pos i64) (lo i64) (row i64)) -> !i32-vec
-    (if (fx> pos lo)
-      (let ((e (at mem (fx+ row (byte cls (byte s (fx- pos 1)))))))
-        (if (fx>= e 0)
-          (r-run d s cls mem (fx- pos 1) lo e)
-          (let* (((m1 !i32-vec) (if (fx= e -1) (step d mem row (byte cls (byte s (fx- pos 1)))) (put mem 30 e)))
-                 (e1 (at m1 30)))
-            (r-entry d s cls m1 pos lo e1))))
-      (r-tail d s mem lo row)))
+    (let* ((last0 (at mem 33))
+           ((m1 !i32-vec) (r-fast s cls mem pos lo row last0))
+           (st (at m1 30)))
+      (cond
+        ((fx= st -7) m1)
+        ((fx= st -6) (let ((rw (at m1 38))) (r-tail d s m1 lo rw)))
+        (t (let* ((p (at m1 37)) (rw (at m1 38))
+                  ((m2 !i32-vec) (step d m1 rw (byte cls (byte s (fx- p 1)))))
+                  (e1 (at m2 30)))
+             (r-entry d s cls m2 p lo e1))))))
 
   ;; Continues after the backwards step with entry e out of offset pos: an accepting entry means a match starts at
   ;; pos; a dead one ends the search.
@@ -854,7 +1010,11 @@
   ;; Start of the leftmost match that ends at offset e, no earlier than lo: the reversed program runs backwards from
   ;; e and keeps its smallest accepting offset; afterwards word dfa-last holds it.
   (def dfa-match-start ((d Dfa) (s str) (mem !i32-vec) (e i64) (lo i64)) -> !i32-vec
-    (let* (((m1 !i32-vec) (start-state d s (put mem 33 -1) 1 e nil nil nil))
+    (let* (((m0 !i32-vec) (put mem 33 -1))
+           (r80 (at m0 80))
+           ((m1 !i32-vec) (if (and (dfa-no-assert d) (not (fx= r80 -3)))
+                            (put m0 30 r80)
+                            (start-state d s m0 1 e nil nil nil)))
            (e0 (at m1 30)))
       (cond
         ((dead-p e0) m1)
@@ -868,22 +1028,29 @@
         (t (r-run d s (dfa-bcls d) m1 e lo (row-of e0))))))
 
   ;; ---------------------------------------------------------------------------
-  ;; Compile-time One-Pass Capture DFA (zero-backtracking O(span) capture fills)
+  ;; Compile-time One-Pass Capture DFA (zero-backtracking, partial fixed-caps, early-exit)
   ;; ---------------------------------------------------------------------------
-  ;; When every accepting path on [st, e] executes identical SAVE slot bitmasks at each byte class, a compact
-  ;; precomputed DFA extracts all capture groups in one pass without bitsets or backtracking.
+  ;; When every accepting path on [st, e] executes identical dynamic SAVE slot bitmasks at each byte class, a compact
+  ;; precomputed DFA extracts the remaining capture groups in one pass without bitsets or backtracking. Slots 0..1
+  ;; (whole match) and fixed-offset slots from fcaps are filled in O(1); bit 13 (mask bit 0) flags "captures-done"
+  ;; target states from which no future dynamic SAVE is reachable, allowing immediate early exit.
 
-  ;; Compiled one-pass capture automaton: flat transition table (next_state | (save_mask << 8), -1 = dead),
-  ;; per-state accept save masks at match end e (-1 = non-accepting), byte-class map and class count.
-  (struct OnePass (tab i32-vec) (fin i32-vec) (bcls str) (nbc i64))
+  ;; Compiled one-pass capture automaton: flat transition table (stride = nbc + 1, column nbc holds per-state accept
+  ;; save mask, entries store next_row | (mask << 13), -1 = dead), byte-class map, stride, class count, partial fixed
+  ;; capture offsets, and whether state 0 is already captures-done.
+  (struct OnePass (tab i32-vec) (bcls str) (stride i64) (nbc i64) (fcaps i64-vec) (init-done bool))
 
   ;; True when program code[0..m) contains any zero-width assertion instruction (op == 6).
   (def- has-assert-p ((code i64-vec) (pc i64) (m i64)) -> bool
     (cond ((fx>= pc m) nil) ((fx= (at code (fx* 3 pc)) 6) t) (t (has-assert-p code (fx+ pc 1) m))))
 
+  ;; Builds 16-bit bitmask of already-fixed slots (always bits 0 and 1, plus any non-dynamic slot 2+j in fcaps).
+  (def- fixed-slot-mask ((fcaps i64-vec) (j i64) (n i64) (acc i64)) -> i64
+    (if (fx>= j n) acc
+      (fixed-slot-mask fcaps (fx+ j 1) n
+                       (if (not (fx= (at fcaps j) -1)) (fxor acc (fxshl 1 (fx+ j 2))) acc))))
+
   ;; Records a consuming NFA leaf (op 0 byte or op 1 class) across matching classes c..nbc-1 in scratch vec w.
-  ;; Scratch layout: [0] conflict flag, [1] fin-mask, [2..2+m) seen-mask, [2+m..2+m+nbc) cls-mask,
-  ;; [2+m+nbc .. 2+m+4*nbc) 3-word 48-bit target pc bitsets per class (covers m <= 128).
   (def- op-add-leaf ((code i64-vec) (ctab str) (rep str) (m i64) (nbc i64) (op i64) (a i64) (nxt i64)
                      (mask i64) (c i64) (w !i64-vec)) -> !i64-vec
     (if (fx>= c nbc) w
@@ -901,29 +1068,30 @@
                      ((w1 !i64-vec) (put (put w cm-i mask) bi (fxor old bit))))
                 (op-add-leaf code ctab rep m nbc op a nxt mask (fx+ c 1) w1))))))))
 
-  ;; Epsilon closure for one-pass state expansion; detects any conflicting save mask on the same pc or MATCH.
-  (def- op-close ((code i64-vec) (ctab str) (rep str) (m i64) (k i64) (nbc i64)
+  ;; Epsilon closure for one-pass state expansion; skips fixed slots in fixmask and detects conflicting save masks.
+  (def- op-close ((code i64-vec) (ctab str) (rep str) (m i64) (k i64) (nbc i64) (fixmask i64)
                   (stk (list i64)) (w !i64-vec)) -> !i64-vec
     (cond
       ((or (null stk) (fx= (at w 0) 1)) w)
       (t (let* ((pc (car stk)) (r1 (cdr stk)) (mask (car r1)) (rest (cdr r1))
                 (si (fx+ 2 pc)) (prev (at w si)))
            (cond
-             ((fx= prev mask) (op-close code ctab rep m k nbc rest w))
+             ((fx= prev mask) (op-close code ctab rep m k nbc fixmask rest w))
              ((fx>= prev 0) (put w 0 1))
              (t (let* ((o (fx* 3 pc)) (op (at code o)) (a (at code (fx+ o 1)))
                        ((w0 !i64-vec) (put w si mask)))
                   (case op
-                    (3 (op-close code ctab rep m k nbc (cons a (cons mask rest)) w0))
-                    (4 (op-close code ctab rep m k nbc
+                    (3 (op-close code ctab rep m k nbc fixmask (cons a (cons mask rest)) w0))
+                    (4 (op-close code ctab rep m k nbc fixmask
                                  (cons a (cons mask (cons (at code (fx+ o 2)) (cons mask rest)))) w0))
-                    (5 (let ((m1 (if (fx< a k) (fxor mask (fxshl 1 a)) mask)))
-                         (op-close code ctab rep m k nbc (cons (fx+ pc 1) (cons m1 rest)) w0)))
+                    (5 (let ((m1 (if (and (fx>= a 2) (fx< a k) (fx= (fxand fixmask (fxshl 1 a)) 0))
+                                   (fxor mask (fxshl 1 a)) mask)))
+                         (op-close code ctab rep m k nbc fixmask (cons (fx+ pc 1) (cons m1 rest)) w0)))
                     (2 (let ((fm (at w0 1)))
                          (if (and (fx>= fm 0) (not (fx= fm mask)))
                            (put w0 0 1)
-                           (op-close code ctab rep m k nbc rest (put w0 1 mask)))))
-                    (else (op-close code ctab rep m k nbc rest
+                           (op-close code ctab rep m k nbc fixmask rest (put w0 1 mask)))))
+                    (else (op-close code ctab rep m k nbc fixmask rest
                             (op-add-leaf code ctab rep m nbc op a (at code (fx+ o 2)) mask 0 w0)))))))))))
 
   ;; Converts the 3-word target bitset for class c in read-only w into a canonical sorted byte-string state key.
@@ -944,44 +1112,97 @@
       (if (fx>= i end) w
         (op-clear-w (put w i (if (fx= i 0) 0 (if (fx< i (fx+ (fx+ 2 m) nbc)) -1 0))) (fx+ i 1) m nbc))))
 
+  ;; Marks hs[q] = 1 when state q has a nonzero accept save mask or any outgoing edge with a save mask or target in hs.
+  (def- op-scan-row ((tab i32-vec) (hs i32-vec) (row i64) (c i64) (nbc i64) (stride i64)) -> bool
+    (if (fx>= c nbc) nil
+      (let ((ent (at tab (fx+ row c))))
+        (if (and (fx>= ent 0)
+                 (or (fx> (fxshr ent 13) 0)
+                     (fx= (at hs (fx/ (fxand ent 8191) stride)) 1)))
+          t
+          (op-scan-row tab hs row (fx+ c 1) nbc stride)))))
+
+  ;; One backward-reachability sweep over states 0..nst-1 from read-only prev into fresh dst; dst[nst] = 1 iff changed.
+  (def- op-reach-pass ((tab i32-vec) (prev i32-vec) (dst !i32-vec) (q i64) (nst i64) (nbc i64) (stride i64)
+                       (chg bool)) -> !i32-vec
+    (cond
+      ((fx>= q nst) (put dst nst (if chg 1 0)))
+      ((fx= (at prev q) 1)
+       (op-reach-pass tab prev (put dst q 1) (fx+ q 1) nst nbc stride chg))
+      (t
+       (let* ((row (fx* q stride))
+              (finm (at tab (fx+ row nbc)))
+              (need (or (fx> finm 0) (op-scan-row tab prev row 0 nbc stride))))
+         (op-reach-pass tab prev (put dst q (if need 1 0)) (fx+ q 1) nst nbc stride (or chg need))))))
+
+  ;; Iterates backward reachability over <= 64 states to find every state with any reachable dynamic SAVE.
+  (def- op-reach-fix ((tab i32-vec) (prev i32-vec) (nst i64) (nbc i64) (stride i64) (iters i64)) -> i32-vec
+    (if (fx<= iters 0) prev
+      (let ((h1 (op-reach-pass tab prev (i32-vec-make (fx+ nst 1) 0) 0 nst nbc stride nil)))
+        (if (fx= (at h1 nst) 0) h1
+          (op-reach-fix tab h1 nst nbc stride (fx- iters 1))))))
+
+  ;; Sets bit 13 (done flag) on every transition in tab[0..nst*stride) whose target state has hs[target] == 0.
+  (def- op-patch-done ((tab !i32-vec) (hs i32-vec) (q i64) (c i64) (nst i64) (nbc i64) (stride i64)) -> i32-vec
+    (cond
+      ((fx>= q nst) (let ((done tab)) done))
+      ((fx>= c nbc) (op-patch-done tab hs (fx+ q 1) 0 nst nbc stride))
+      (t (let* ((ti (fx+ (fx* q stride) c))
+                (ent (at tab ti)))
+           (if (and (fx>= ent 0) (fx= (at hs (fx/ (fxand ent 8191) stride)) 0))
+             (op-patch-done (put tab ti (fxor ent 8192)) hs q (fx+ c 1) nst nbc stride)
+             (op-patch-done tab hs q (fx+ c 1) nst nbc stride))))))
+
+  ;; Finalizes OnePass: computes captures-done states, patches bit 13 on transitions, and returns OnePass.
+  (def- op-finalize ((d Dfa) (tab !i32-vec) (nst i64) (nbc i64) (stride i64)) -> OnePass
+    (let* ((t-ro tab)
+           (hs (op-reach-fix t-ro (i32-vec-make (fx+ nst 1) 0) nst nbc stride (fx+ nst 1)))
+           (t-final (op-patch-done (copy-i32-vec t-ro 0 (len t-ro) (i32-vec-make (len t-ro) -1))
+                                   hs 0 0 nst nbc stride)))
+      (make-onepass t-final (dfa-bcls d) stride nbc (dfa-fcaps d) (fx= (at hs 0) 0))))
+
+  ;; Copies n entries from read-only i32-vec src into fresh !i32-vec dst (compile-time only, <= 4160 entries).
+  (def- copy-i32-vec ((src i32-vec) (i i64) (n i64) (dst !i32-vec)) -> !i32-vec
+    (if (fx>= i n) dst (copy-i32-vec src (fx+ i 1) n (put dst i (at src i)))))
+
   ;; Builds transitions for classes c..nbc-1 of state q from read-only w (storing pre-scaled next_row | (mask << 13)).
-  (def- op-fill-row ((d Dfa) (m i64) (k i64) (nbc i64) (q i64) (c i64) (w i64-vec)
+  (def- op-fill-row ((d Dfa) (m i64) (k i64) (nbc i64) (stride i64) (fixmask i64) (q i64) (c i64) (w i64-vec)
                      (queue (list str)) (pending (list str)) (seen (map str i64)) (nst i64)
-                     (tab !i32-vec) (fin !i32-vec)) -> (? OnePass)
+                     (tab !i32-vec)) -> (? OnePass)
     (if (fx>= c nbc)
-      (op-bfs d m k nbc (fx+ q 1) queue pending seen nst tab fin)
+      (op-bfs d m k nbc stride fixmask (fx+ q 1) queue pending seen nst tab)
       (let ((mask (at w (fx+ (fx+ 2 m) c)))
-            (ti (fx+ (fx* q nbc) c)))
+            (ti (fx+ (fx* q stride) c)))
         (if (fx< mask 0)
-          (op-fill-row d m k nbc q (fx+ c 1) w queue pending seen nst (put tab ti -1) fin)
+          (op-fill-row d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst (put tab ti -1))
           (let ((key (op-key w (fx+ (fx+ (fx+ 2 m) nbc) (fx* 3 c)) 0 m (strbuf-new 16))))
             (cond
               ((has seen key)
                (let ((nid (get-or seen key 0)))
-                 (op-fill-row d m k nbc q (fx+ c 1) w queue pending seen nst
-                              (put tab ti (fxor (fx* nid nbc) (fxshl mask 13))) fin)))
+                 (op-fill-row d m k nbc stride fixmask q (fx+ c 1) w queue pending seen nst
+                              (put tab ti (fxor (fx* nid stride) (fxshl mask 13))))))
               ((fx>= nst 64) nil)
               (t
-               (op-fill-row d m k nbc q (fx+ c 1) w queue (cons key pending) (put seen key nst) (fx+ nst 1)
-                            (put tab ti (fxor (fx* nst nbc) (fxshl mask 13))) fin))))))))
+               (op-fill-row d m k nbc stride fixmask q (fx+ c 1) w queue (cons key pending) (put seen key nst)
+                            (fx+ nst 1) (put tab ti (fxor (fx* nst stride) (fxshl mask 13)))))))))))
 
   ;; BFS over one-pass states in reverse-queued pending list, returning nil if non-one-pass or > 64 states.
-  (def- op-bfs ((d Dfa) (m i64) (k i64) (nbc i64) (q i64) (queue (list str)) (pending (list str))
-                (seen (map str i64)) (nst i64) (tab !i32-vec) (fin !i32-vec)) -> (? OnePass)
+  (def- op-bfs ((d Dfa) (m i64) (k i64) (nbc i64) (stride i64) (fixmask i64) (q i64) (queue (list str))
+                (pending (list str)) (seen (map str i64)) (nst i64) (tab !i32-vec)) -> (? OnePass)
     (cond
       ((null queue)
        (if (null pending)
-         (let ((t0 tab) (f0 fin)) (make-onepass t0 f0 (dfa-bcls d) nbc))
-         (op-bfs d m k nbc q (reverse pending) nil seen nst tab fin)))
+         (op-finalize d tab nst nbc stride)
+         (op-bfs d m k nbc stride fixmask q (reverse pending) nil seen nst tab)))
       (t (let* ((ks (car queue))
                 ((w0 !i64-vec) (op-clear-w (i64-vec-make (fx+ (fx+ 2 m) (fx* 4 nbc)) 0) 0 m nbc))
-                ((w1 !i64-vec) (op-close (dfa-fcode d) (dfa-fctab d) (dfa-rep d) m k nbc
+                ((w1 !i64-vec) (op-close (dfa-fcode d) (dfa-fctab d) (dfa-rep d) m k nbc fixmask
                                          (op-key-stk ks 0 (len ks) nil) w0)))
            (if (fx= (at w1 0) 1)
              nil
              (let* ((w-ro w1)
-                    ((fin1 !i32-vec) (put fin q (at w-ro 1))))
-               (op-fill-row d m k nbc q 0 w-ro (cdr queue) pending seen nst tab fin1)))))))
+                    ((tab1 !i32-vec) (put tab (fx+ (fx* q stride) nbc) (at w-ro 1))))
+               (op-fill-row d m k nbc stride fixmask q 0 w-ro (cdr queue) pending seen nst tab1)))))))
 
   ;; Compiles a provably sound one-pass capture DFA for (d, m, ng), or returns nil if ambiguous or oversized.
   (def onepass-compile ((d Dfa) (m i64) (ng i64)) -> (? OnePass)
@@ -990,40 +1211,61 @@
       (if (or (fx<= ng 0) (fx> k 16) (fx> m 128) (fx<= nbc 0) (fx> nbc 64)
               (has-assert-p (dfa-fcode d) 0 m))
         nil
-        (let* ((k0 (bytes-byte 0))
+        (let* ((fcaps (dfa-fcaps d))
+               (fixmask (fixed-slot-mask fcaps 0 (len fcaps) 3))
+               (stride (fx+ nbc 1))
+               (k0 (bytes-byte 0))
                ((seen0 (map str i64)) (put (map) k0 0)))
-          (op-bfs d m k nbc 0 (list k0) nil seen0 1 (i32-vec-make (fx* 64 nbc) -1) (i32-vec-make 64 -1))))))
+          (op-bfs d m k nbc stride fixmask 0 (list k0) nil seen0 1 (i32-vec-make (fx* 64 stride) -1))))))
 
-  ;; Sets every slot bit present in mask inside mem[best..best+16) to pos.
-  (def- op-apply-mask ((mem !i32-vec) (best i64) (mask i64) (pos i64) (i i64)) -> !i32-vec
-    (if (fx= mask 0) mem
-      (op-apply-mask (if (fx= (fxand mask 1) 1) (put mem (fx+ best i) pos) mem)
-                     best (fxshr mask 1) pos (fx+ i 1))))
+  ;; Sets every slot bit present in sm (shifted right by 2, so bit 0 is slot 2) inside mem[best+2..best+16) to pos.
+  (def- op-apply-mask ((mem !i32-vec) (base i64) (sm i64) (pos i64)) -> !i32-vec
+    (cond
+      ((fx= sm 0) mem)
+      ((fx= (fxand sm 15) 0) (op-apply-mask mem (fx+ base 4) (fxshr sm 4) pos))
+      (t (op-apply-mask (if (fx= (fxand sm 1) 1) (put mem base pos) mem) (fx+ base 1) (fxshr sm 1) pos))))
 
-  ;; Zero-backtracking one-pass capture loop over s[pos..e) using pre-scaled row offsets (7 args, zero multiply).
-  ;; Stores final row in mem[1] when pos == e (or -1 on unexpected dead transition).
-  (def- op-loop ((tab i32-vec) (bcls str) (s str) (mem !i32-vec) (pos i64) (e i64) (row i64)) -> !i32-vec
+  ;; Decodes one fixed-capture encoding (-1 = dynamic, >= 0 = st + enc, <= -2 = e - (-2 - enc)).
+  (def- op-dec-slot ((enc i64) (st i64) (e i64)) -> i64
+    (cond ((fx= enc -1) -1) ((fx>= enc 0) (fx+ st enc)) (t (fx- e (fx- -2 enc)))))
+
+  ;; Initializes mem[best+2 .. best+2+nc) from partial fixed-caps fcaps.
+  (def- op-init-slots ((fcaps i64-vec) (mem !i32-vec) (base i64) (st i64) (e i64) (i i64) (nc i64)) -> !i32-vec
+    (if (fx>= i nc) mem
+      (op-init-slots fcaps (put mem (fx+ base i) (op-dec-slot (at fcaps i) st e)) base st e (fx+ i 1) nc)))
+
+  ;; Zero-backtracking one-pass capture loop with inline zero-mask transitions, early-exit on bit-13 "captures-done",
+  ;; and zero idiv (accept mask stored at tab[row + nbc]).
+  (def- op-loop ((tab i32-vec) (bcls str) (s str) (mem !i32-vec) (best i64) (pos i64) (e i64) (row i64)
+                 (nbc i64)) -> !i32-vec
     (if (fx>= pos e)
-      (put mem 1 row)
+      (let ((fm (at tab (fx+ row nbc))))
+        (if (fx< fm 0)
+          (put mem 2 -1)
+          (put (if (fx> fm 0) (op-apply-mask mem (fx+ best 2) (fxshr fm 2) e) mem) 2 1)))
       (let ((ent (at tab (fx+ row (byte bcls (byte s pos))))))
         (if (fx< ent 0)
-          (put mem 1 -1)
+          (put mem 2 -1)
           (let ((mask (fxshr ent 13)))
             (if (fx= mask 0)
-              (op-loop tab bcls s mem (fx+ pos 1) e (fxand ent 8191))
-              (let* ((best (at mem 0))
-                     ((m1 !i32-vec) (op-apply-mask mem best mask pos 0)))
-                (op-loop tab bcls s m1 (fx+ pos 1) e (fxand ent 8191)))))))))
+              (op-loop tab bcls s mem best (fx+ pos 1) e ent nbc)
+              (let* ((sm (fxshr mask 2))
+                     ((m1 !i32-vec) (if (fx> sm 0) (op-apply-mask mem (fx+ best 2) sm pos) mem)))
+                (if (fx= (fxand mask 1) 1)
+                  (put m1 2 1)
+                  (op-loop tab bcls s m1 best (fx+ pos 1) e (fxand ent 8191) nbc)))))))))
 
   ;; Fills k capture slots at mem[best..best+k) for match [st, e] using one-pass DFA op; sets mem[2]=1 on ok.
   (def onepass-run ((op OnePass) (s str) (mem !i32-vec) (best i64) (k i64) (st i64) (e i64)) -> !i32-vec
-    (let* (((m0 !i32-vec) (fill (put mem 0 best) best (fx+ best k) -1))
-           ((m1 !i32-vec) (op-loop (onepass-tab op) (onepass-bcls op) s m0 st e 0))
-           (frow (at m1 1)))
-      (if (fx< frow 0)
-        (put m1 2 -1)
-        (let ((fm (at (onepass-fin op) (fx/ frow (onepass-nbc op)))))
-          (if (fx< fm 0)
-            (put m1 2 -1)
-            (let (((m2 !i32-vec) (op-apply-mask m1 best fm e 0)))
-              (put m2 2 1))))))))
+    (let* ((fcaps (onepass-fcaps op))
+           (nc (len fcaps))
+           ((m0 !i32-vec) (put (put mem best st) (fx+ best 1) e))
+           ((m1 !i32-vec) (cond
+                            ((fx= nc 0) (fill m0 (fx+ best 2) (fx+ best k) -1))
+                            ((fx= nc 2)
+                             (put (put m0 (fx+ best 2) (op-dec-slot (at fcaps 0) st e))
+                                  (fx+ best 3) (op-dec-slot (at fcaps 1) st e)))
+                            (t (op-init-slots fcaps m0 (fx+ best 2) st e 0 nc)))))
+      (if (onepass-init-done op)
+        (put m1 2 1)
+        (op-loop (onepass-tab op) (onepass-bcls op) s m1 best st e 0 (onepass-nbc op))))))

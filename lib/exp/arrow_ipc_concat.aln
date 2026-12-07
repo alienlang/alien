@@ -72,12 +72,23 @@
       (let* ((x (car rs)) (d (m/array-b1 (rng-a x))) (off (m/buf-off d)))
         (fixed-bytes (cdr rs) w (strbuf-push-slice! b (m/buf-src d) (fx+ off (fx* (rng-lo x) w)) (fx+ off (fx* (rng-hi x) w)))))))
 
-  ;; Appends one offset of ow bytes.
-  (def- push-off! ((b !strbuf) (x i64) (ow i64)) -> !strbuf (if (fx= ow 4) (strbuf-push-str! b (bytes-u32 x)) (strbuf-push-str! b (bytes-u64 x))))
+  ;; Appends one offset of ow bytes using inline strbuf stores (zero temporary string allocation).
+  (def- push-off! ((b !strbuf) (x i64) (ow i64)) -> !strbuf (if (fx= ow 4) (strbuf-push-u32! b x) (strbuf-push-u64! b x)))
+
+  ;; Appends int32 offsets at byte positions q..qend (step 4) shifted by delta.
+  (def- push-offsets32 ((s str) (q i64) (qend i64) (delta i64) (b !strbuf)) -> !strbuf
+    (if (fx>= q qend) b (push-offsets32 s (fx+ q 4) qend delta (strbuf-push-u32! b (fx+ (bytes-u32-at s q) delta)))))
+
+  ;; Appends int64 offsets at byte positions q..qend (step 8) shifted by delta.
+  (def- push-offsets64 ((s str) (q i64) (qend i64) (delta i64) (b !strbuf)) -> !strbuf
+    (if (fx>= q qend) b (push-offsets64 s (fx+ q 8) qend delta (strbuf-push-u64! b (fx+ (m/u60-at s q) delta)))))
 
   ;; Appends offsets i..hi of o shifted by delta.
   (def- push-offsets ((o m/Buf) (i i64) (hi i64) (ow i64) (delta i64) (b !strbuf)) -> !strbuf
-    (if (fx> i hi) b (push-offsets o (fx+ i 1) hi ow delta (push-off! b (fx+ (rd/offset-at o i ow) delta) ow))))
+    (let ((s (m/buf-src o)) (off (m/buf-off o)))
+      (if (fx= ow 4)
+        (push-offsets32 s (fx+ off (fxshl i 2)) (fx+ off (fxshl (fx+ hi 1) 2)) delta b)
+        (push-offsets64 s (fx+ off (fxshl i 3)) (fx+ off (fxshl (fx+ hi 1) 3)) delta b))))
 
   ;; Rebased offsets after the leading 0: each nonempty range continues from the running base (empty ranges with
   ;; zero-length offset buffers emit no entries and are skipped without reading offsets).
