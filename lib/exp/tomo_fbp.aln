@@ -187,6 +187,11 @@
             ((f64> beta span) 0.0)
             (t (f64* (taper beta (f64+ excess (f64* 2.0 gamma)))
                      (taper (f64- span beta) (f64- excess (f64* 2.0 gamma))))))))
+  ;; Clamp a wrapped short-scan angle onto [0, span] by nearest circular endpoint when seam rounding drops both weights.
+  (def- clamp-short ((b f64) (span f64)) -> f64
+    (cond ((f64<= b span) (if (f64< b 0.0) 0.0 b))
+          ((f64<= (f64- (turn) b) (f64- b span)) 0.0)
+          (t span)))
   ;; At the first/last bins, retain the original cos(gamma) and detector index instead of inverting rounded sin(gamma).
   (def- rebin-ray ((f Fan) (theta f64) (s f64) (bin i64)) -> f64
     (let* ((last (fx- (fan-nd f) 1)) (smax (fan-edge-sin f)) (smin (f64- 0.0 smax))
@@ -203,7 +208,9 @@
       (if (f64> mass 0.0)
         (f64/ (f64+ (if (f64> w0 0.0) (f64* w0 (fan-sample f b0 q)) 0.0)
                     (if (f64> w1 0.0) (f64* w1 (fan-sample f b1 (f64- (f64 last) q))) 0.0)) mass)
-        0.0)))
+        (let ((span (fan-span f)))
+          (f64* 0.5 (f64+ (fan-sample f (clamp-short b0 span) q)
+                          (fan-sample f (clamp-short b1 span) (f64- (f64 last) q))))))))
   ;; Pad acquired rays before filtering so the ramp's tails also reach off-detector pixels.
   (def- rebin ((f Fan) (a f64-vec) (ratio f64) (nd i64) (pad i64) (i i64) (out !f64-vec)) -> f64-vec
     (if (fx= i (f64-vec-len out)) out
