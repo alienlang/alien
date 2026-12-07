@@ -5666,6 +5666,9 @@
     (run-modes repo-dir alien "exp_ssm R77 diffuse and noiseless residue regressions" "tests/exp_ssm_kalman_r77_regress_test.aln"
       (list "--strict-types" "--caps" "none") "SSM_R77_OK" (all-modes))
     (transcript-parity repo-dir alien tmp-dir "exp_ssm R77 residue regressions" "tests/exp_ssm_kalman_r77_regress_test.aln")
+    (run-modes repo-dir alien "exp_ssm envelope overflow near the top of the f64 range" "tests/exp_ssm_kalman_overflow_test.aln"
+      (list "--strict-types" "--caps" "none") "SSM_OVERFLOW_OK cases=6 checks=18" (all-modes))
+    (transcript-parity repo-dir alien tmp-dir "exp_ssm envelope overflow" "tests/exp_ssm_kalman_overflow_test.aln")
     (ssm-edge repo-dir alien tmp-dir)))
 
 ;; Exercises parser forgeries, wide integers and a 50,000-particle bank under both native heap sizes.
