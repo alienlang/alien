@@ -159,7 +159,9 @@
 ;;;            --strict-types), every mode plus AArch64 -O2 under qemu-aarch64, the Wave 6D R56/R58 Iceberg transform
 ;;;            and REST CAS JSON regressions (tests/dw/dw_w6d_r5{6,8}_regress_test.aln, --strict-types --caps none,
 ;;;            every mode plus AArch64) and the Wave 6D R56/R58 spill regressions (tests/dw/dw_w6d_r5{6,8}_spill_test.aln,
-;;;            every mode).
+;;;            every mode), and the round-78 exp.dw.gpu_plan regressions (tests/dw/dw_r78_gpu_plan_route_test.aln: the
+;;;            module compiles and routes plans; tests/dw/dw_r78_gpu_plan_cpu_test.aln: its Wave 8C/9C kernel drivers on
+;;;            the CPU daemon backend refuse short columns and unsupported bit widths), every mode plus AArch64.
 ;;;   png      exp.png zero-caps strict compile, pure PNG decoder/encoder suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   jpeg     exp.jpeg zero-caps strict compile, pure JPEG baseline/progressive suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
 ;;;   image    exp.image zero-caps strict compile, pure Image/resize/normalize/PNM suite (-O1/-O2/GC64K, AArch64 under qemu), and bomb/fixture scale gate.
@@ -2377,10 +2379,26 @@
             "ALIEN-DW R60 REGRESSION SUITE: 12 / 12 PASS" t1)
           t1)))))
 
+;; Builds a default-capability, gradually typed test for AArch64 -O2 and runs it under qemu-aarch64, requiring marker.
+(def run-dw-a64-default (repo-dir alien tmp-dir name file marker tally) (!io !fs-ro !exec)
+  (let ((qemu (sh/find-qemu-aarch64)))
+    (if (null qemu)
+      (progn
+        (print (cat "[SKIP] " name " aarch64 -O2: qemu-aarch64 not found"))
+        tally)
+      (let* ((bin (sh/path-join tmp-dir (cat name "_a64")))
+             (t1 (run-marker-check repo-dir (cat name " build aarch64 -O2")
+                   (list alien "-O2" "--target" "aarch64-linux" "--lib-dir" "lib" "--file" file "--bin" bin)
+                   nil nil tally)))
+        (if (sh/file-p bin)
+          (run-marker-check repo-dir (cat name " aarch64 -O2 (qemu-aarch64)") (list qemu bin "--call" "main") nil marker t1)
+          t1)))))
+
 ;; Section dw: the AlienDW M1a-W6D suite (its file and lock tests need the default capabilities), the round-54,
 ;; round-56, Wave-5B R62, round-68, round-87, Wave-6D R56 and Wave-6D R58 strict pure regressions, and the
 ;; round-60/64/67/69/71 M2a/M1c regressions (--strict-types) in every mode, plus the regressions on AArch64 -O2 under
-;; qemu-aarch64, and the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode.
+;; qemu-aarch64, the Wave-6D R56 and R58 spill regressions (default capabilities) in every mode, and the round-78
+;; exp.dw.gpu_plan compile/route and CPU-backend driver regressions in every mode plus AArch64.
 (def run-dw (repo-dir alien tmp-dir tally) (!io !fs-ro !exec)
   (->> tally
     (run-modes repo-dir alien "dw M1a-W9 suite" "tests/dw/run_dw_tests.aln" nil "ALIEN-DW M1a-W9 TEST SUITE: 24 / 24 PASS"
@@ -2414,7 +2432,15 @@
     (run-modes repo-dir alien "dw_w8d wasm32 edge OLAP (Node+Bun)" "tests/dw/dw_w8d_wasm32_test.aln" nil
       "DW_W8D_WASM32_OK ALL_TESTS_PASSED" (list 'o2))
     (run-modes repo-dir alien "dw_w9d lite <200KiB wasm32 + AArch64 --lib (Node+Bun)" "tests/dw/dw_w9d_lite_wasm_test.aln" nil
-      "DW_W9D_LITE_WASM32_OK ALL_TESTS_PASSED" (list 'o2))))
+      "DW_W9D_LITE_WASM32_OK ALL_TESTS_PASSED" (list 'o2))
+    (run-modes repo-dir alien "dw_r78 exp.dw.gpu_plan compiles and routes plans" "tests/dw/dw_r78_gpu_plan_route_test.aln" nil
+      "DW_R78_ROUTE_OK ALL_TESTS_PASSED" (all-modes))
+    (run-dw-a64-default repo-dir alien tmp-dir "dw_r78_route" "tests/dw/dw_r78_gpu_plan_route_test.aln"
+      "DW_R78_ROUTE_OK ALL_TESTS_PASSED")
+    (run-modes repo-dir alien "dw_r78 exp.dw.gpu_plan drivers on the CPU backend" "tests/dw/dw_r78_gpu_plan_cpu_test.aln" nil
+      "DW_R78_CPU_OK ALL_TESTS_PASSED" (all-modes))
+    (run-dw-a64-default repo-dir alien tmp-dir "dw_r78_cpu" "tests/dw/dw_r78_gpu_plan_cpu_test.aln"
+      "DW_R78_CPU_OK ALL_TESTS_PASSED")))
 
 ;; Section png: zero-caps strict compile of exp.png, pure suite across all modes and AArch64, plus fixture/bomb/H2/M-A scale gate.
 (def run-png ((repo-dir str) (alien str) (tmp-dir str) (tally (pair i64 i64))) -> (pair i64 i64) (!io !fs-ro !exec)
