@@ -43,13 +43,15 @@
                (run-cmd "3. Lean 4 --verify-acr-file (verify_sec_theorems.lean, 155 theorems, 0 sorry -> 167 total)"
                  "PATH=\"$HOME/.local/bin:$PATH\" ./build/alien-run bench/verify/run_verify.aln --verify-acr-file lib/browser/verify_sec_theorems.lean")
                (progn (print "[SKIP] 3. Lean 4 --verify-acr-file (lean not on PATH)\n") 0)))
-         (f3 (run-cmd "4. Adversarial security & V6 suite + regression guards (test_browser_security/regress/r106.aln)"
+         (f3 (run-cmd "4. Adversarial security & V6 suite + regression guards (test_browser_security/regress/r106/net_live.aln)"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_security.aln --bin " tmp "/tsec && "
                     tmp "/tsec --call main && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_regress.aln --bin " tmp "/treg && "
                     tmp "/treg --call main && "
                     "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_r106.aln --bin " tmp "/tr106 && "
-                    tmp "/tr106 --call main")))
+                    tmp "/tr106 --call main && "
+                    "./build/alien --acr --lib-dir lib -O2 --file tests/browser/test_browser_net_live.aln --bin " tmp "/tnet && "
+                    tmp "/tnet --call main")))
          (f4 (run-cmd "5. Deterministic 2,000,000-trial hostile + differential fuzz gate"
                (cat "./build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin " tmp "/tfuzz && "
                     tmp "/tfuzz --gc-size 67108864 --call main")))
