@@ -223,19 +223,29 @@ end band 63))),
                     end;
                     false -> case (K =:= 3) of
                         true -> xcl_bad(4, "add/sub immediate with tags");
-                        false -> case (K =:= 6) of
-                            true -> xcl_a4(
-                                xcl_az(Rd),
-                                xav_append_fast(
-                                    xcl_az(Rn),
-                                    case (xcl_ab(W, 29, 2) =:= 1) of
-                                        true -> xcl_az(Rd);
-                                        false -> nil
-                                    end
-                                ),
-                                "bitfield"
+                        false -> case ((K =:= 6) andalso
+                            (xcl_ab(W, 29, 3) =:= 6) andalso
+                            (xcl_ab(W, 16, 7) =:= 64) andalso
+                            (xcl_ab(W, 10, 6) =< 30)) of
+                            true -> vec_set(
+                                xcl_ins(4, 16, xcl_az(Rd), xcl_az(Rn), nil, -1, "ubfx lo"),
+                                9,
+                                al_wrap((al_wrap((2 bsl (xcl_ab(W, 10, 6) band 63))) - 1))
                             );
-                            false -> xcl_a4(xcl_az(Rd), xav_append_fast(xcl_az(Rn), xcl_az(xcl_ab(W, 16, 5))), "extr")
+                            false -> case (K =:= 6) of
+                                true -> xcl_a4(
+                                    xcl_az(Rd),
+                                    xav_append_fast(
+                                        xcl_az(Rn),
+                                        case (xcl_ab(W, 29, 2) =:= 1) of
+                                            true -> xcl_az(Rd);
+                                            false -> nil
+                                        end
+                                    ),
+                                    "bitfield"
+                                );
+                                false -> xcl_a4(xcl_az(Rd), xav_append_fast(xcl_az(Rn), xcl_az(xcl_ab(W, 16, 5))), "extr")
+                            end
                         end
                     end
                 end
@@ -272,6 +282,8 @@ xcl_a64_dpr(W) ->
                     true -> xcl_a4(al_cons(80, xcl_az(Rd)), xav_append_fast(xcl_az(Rn), xcl_az(Rm)), "ands");
                     false -> case ((Opc =:= 1) andalso
                         (Nb =:= 0) andalso
+                        al_truthy(Sh0) andalso
+                        (xcl_ab(W, 31, 1) =:= 1) andalso
                         (not (Rn =:= Rm)) andalso
                         (not (Rn =:= 31)) andalso
                         (not (Rm =:= 31))) of
@@ -622,82 +634,85 @@ xcl_a64_simd(W) ->
             true -> xcl_a4([Rd], [Rd, Rn, Rm], "sha256 3-reg");
             false -> case ((W band 4294839296) =:= 1579681792) of
                 true -> xcl_a4([Rd], [Rd, Rn], "sha256su0");
-                false -> case ((W band 4292915200) =:= 3462430720) of
-                    true -> xcl_a4([Rd], [Rd, Rn, Rm], "sha512 3-reg");
-                    false -> case ((W band 4294963200) =:= 3468722176) of
-                        true -> xcl_a4([Rd], [Rd, Rn], "sha512su0");
-                        false -> case ((W band 4290805760) =:= 3456106496) of
-                            true -> xcl_a4([Rd], [Rn, Rm, xcl_avk(xcl_ab(W, 10, 5))], "eor3/bcax");
-                            false -> case ((W band 4292870144) =:= 3464495104) of
-                                true -> xcl_a4([Rd], [Rn, Rm], "xar");
-                                false -> case ((W band 2669675520) =:= 236979200) of
-                                    true -> xcl_a64_3same(W, Rd, Rn, Rm);
-                                    false -> case ((W band 2669677568) =:= 236978176) of
-                                        true -> O = xcl_ab(W, 12, 4),
-                                        xcl_a4(
-                                            [Rd],
-                                            case (al_truthy(member(O, [5, 8, 9, 10, 11])) orelse
-                                                (al_truthy(member(O, [4, 6])) andalso (xcl_ab(W, 30, 1) =:= 1))) of
-                                                true -> [Rd, Rn, Rm];
-                                                false -> [Rn, Rm]
-                                            end,
-                                            "simd 3-diff"
-                                        );
-                                        false -> case (((W band 2671643648) =:= 236980224) andalso
-                                            (xcl_ab(W, 12, 5) =:= 31) andalso
-                                            (xcl_ab(W, 29, 1) =:= 1) andalso
-                                            (xcl_ab(W, 22, 2) >= 2)) of
-                                            true -> xcl_bad(4, "fsqrt (variable latency)");
-                                            false -> case ((W band 2671643648) =:= 236980224) of
-                                                true -> O_1 = xcl_ab(W, 12, 5),
-                                                xcl_a4(
-                                                    [Rd],
-                                                    case ((O_1 =:= 3) orelse (al_truthy(member(O_1, [18, 20, 22])) andalso (xcl_ab(W, 30, 1) =:= 1))) of
-                                                        true -> [Rd, Rn];
-                                                        false -> [Rn]
-                                                    end,
-                                                    "simd 2-misc"
-                                                );
-                                                false -> case ((W band 2671643648) =:= 238028800) of
-                                                    true -> xcl_a4([Rd], [Rn], "simd across");
-                                                    false -> case ((W band 2682291200) =:= 234882048) of
-                                                        true -> xcl_a64_copy(W, Rd, Rn);
-                                                        false -> case ((W band 3219162112) =:= 771751936) of
-                                                            true -> xcl_a4([Rd], [Rn, Rm], "ext");
-                                                            false -> case ((W band 3206581248) =:= 234883072) of
-                                                                true -> xcl_a4([Rd], [Rn, Rm], "zip/uzp/trn");
-                                                                false -> case ((W band 3206585344) =:= 234881024) of
-                                                                    true -> xcl_a4(
-                                                                        [Rd],
-                                                                        al_cons(Rm, xav_append_fast(
-                                                                            case (xcl_ab(W, 12, 1) =:= 1) of
-                                                                                true -> [Rd];
-                                                                                false -> nil
-                                                                            end,
-                                                                            xcl_mapl(
-                                                                                fun(I) -> xcl_avk((al_wrap((xcl_ab(W, 5, 5) + I)) band 31)) end,
-                                                                                xcl_range(0, al_wrap((1 + xcl_ab(W, 13, 2))), nil)
-                                                                            )
-                                                                        )),
-                                                                        "tbl/tbx"
-                                                                    );
-                                                                    false -> case (((W band 2675966976) =:= 251659264) andalso (xcl_ab(W, 19, 4) =:= 0)) of
-                                                                        true -> xcl_a64_modimm(W, Rd);
-                                                                        false -> case ((W band 2675966976) =:= 251659264) of
-                                                                            true -> O_2 = xcl_ab(W, 11, 5),
-                                                                            U = xcl_ab(W, 29, 1),
-                                                                            Q = xcl_ab(W, 30, 1),
-                                                                            xcl_a4(
-                                                                                [Rd],
-                                                                                case (al_truthy(member(O_2, [2, 6, 8])) orelse
-                                                                                    ((O_2 =:= 10) andalso (U =:= 1)) orelse
-                                                                                    ((O_2 >= 16) andalso (O_2 =< 19) andalso (Q =:= 1))) of
-                                                                                    true -> [Rd, Rn];
-                                                                                    false -> [Rn]
+                false -> case ((W band 4292934656) =:= 3462433792) of
+                    true -> xcl_a4([Rd], [Rn, Rm], "rax1");
+                    false -> case (((W band 4292931584) =:= 3462430720) andalso (xcl_ab(W, 10, 2) =< 2)) of
+                        true -> xcl_a4([Rd], [Rd, Rn, Rm], "sha512 3-reg");
+                        false -> case ((W band 4294963200) =:= 3468722176) of
+                            true -> xcl_a4([Rd], [Rd, Rn], "sha512su0");
+                            false -> case ((W band 4290805760) =:= 3456106496) of
+                                true -> xcl_a4([Rd], [Rn, Rm, xcl_avk(xcl_ab(W, 10, 5))], "eor3/bcax");
+                                false -> case ((W band 4292870144) =:= 3464495104) of
+                                    true -> xcl_a4([Rd], [Rn, Rm], "xar");
+                                    false -> case ((W band 2669675520) =:= 236979200) of
+                                        true -> xcl_a64_3same(W, Rd, Rn, Rm);
+                                        false -> case ((W band 2669677568) =:= 236978176) of
+                                            true -> O = xcl_ab(W, 12, 4),
+                                            xcl_a4(
+                                                [Rd],
+                                                case (al_truthy(member(O, [5, 8, 9, 10, 11])) orelse
+                                                    (al_truthy(member(O, [4, 6])) andalso (xcl_ab(W, 30, 1) =:= 1))) of
+                                                    true -> [Rd, Rn, Rm];
+                                                    false -> [Rn, Rm]
+                                                end,
+                                                "simd 3-diff"
+                                            );
+                                            false -> case (((W band 2671643648) =:= 236980224) andalso
+                                                (xcl_ab(W, 12, 5) =:= 31) andalso
+                                                (xcl_ab(W, 29, 1) =:= 1) andalso
+                                                (xcl_ab(W, 22, 2) >= 2)) of
+                                                true -> xcl_bad(4, "fsqrt (variable latency)");
+                                                false -> case ((W band 2671643648) =:= 236980224) of
+                                                    true -> O_1 = xcl_ab(W, 12, 5),
+                                                    xcl_a4(
+                                                        [Rd],
+                                                        case ((O_1 =:= 3) orelse (al_truthy(member(O_1, [18, 20, 22])) andalso (xcl_ab(W, 30, 1) =:= 1))) of
+                                                            true -> [Rd, Rn];
+                                                            false -> [Rn]
+                                                        end,
+                                                        "simd 2-misc"
+                                                    );
+                                                    false -> case ((W band 2671643648) =:= 238028800) of
+                                                        true -> xcl_a4([Rd], [Rn], "simd across");
+                                                        false -> case ((W band 2682291200) =:= 234882048) of
+                                                            true -> xcl_a64_copy(W, Rd, Rn);
+                                                            false -> case ((W band 3219162112) =:= 771751936) of
+                                                                true -> xcl_a4([Rd], [Rn, Rm], "ext");
+                                                                false -> case ((W band 3206581248) =:= 234883072) of
+                                                                    true -> xcl_a4([Rd], [Rn, Rm], "zip/uzp/trn");
+                                                                    false -> case ((W band 3206585344) =:= 234881024) of
+                                                                        true -> xcl_a4(
+                                                                            [Rd],
+                                                                            al_cons(Rm, xav_append_fast(
+                                                                                case (xcl_ab(W, 12, 1) =:= 1) of
+                                                                                    true -> [Rd];
+                                                                                    false -> nil
                                                                                 end,
-                                                                                "simd shift-imm"
-                                                                            );
-                                                                            false -> xcl_bad(4, ("unmodeled SIMD/FP word 0x" ++ xcl_hex(W)))
+                                                                                xcl_mapl(
+                                                                                    fun(I) -> xcl_avk((al_wrap((xcl_ab(W, 5, 5) + I)) band 31)) end,
+                                                                                    xcl_range(0, al_wrap((1 + xcl_ab(W, 13, 2))), nil)
+                                                                                )
+                                                                            )),
+                                                                            "tbl/tbx"
+                                                                        );
+                                                                        false -> case (((W band 2675966976) =:= 251659264) andalso (xcl_ab(W, 19, 4) =:= 0)) of
+                                                                            true -> xcl_a64_modimm(W, Rd);
+                                                                            false -> case ((W band 2675966976) =:= 251659264) of
+                                                                                true -> O_2 = xcl_ab(W, 11, 5),
+                                                                                U = xcl_ab(W, 29, 1),
+                                                                                Q = xcl_ab(W, 30, 1),
+                                                                                xcl_a4(
+                                                                                    [Rd],
+                                                                                    case (al_truthy(member(O_2, [2, 6, 8])) orelse
+                                                                                        ((O_2 =:= 10) andalso (U =:= 1)) orelse
+                                                                                        ((O_2 >= 16) andalso (O_2 =< 19) andalso (Q =:= 1))) of
+                                                                                        true -> [Rd, Rn];
+                                                                                        false -> [Rn]
+                                                                                    end,
+                                                                                    "simd shift-imm"
+                                                                                );
+                                                                                false -> xcl_bad(4, ("unmodeled SIMD/FP word 0x" ++ xcl_hex(W)))
+                                                                            end
                                                                         end
                                                                     end
                                                                 end
@@ -866,8 +881,71 @@ xcl_unit_cases() ->
             "",
             "rt_aead_aes128_gcm_hw"
         ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 8400052a 240000b4 c0035fd6",
+            nil,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 84fc45aa 240000b4 c0035fd6",
+            nil,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000034 c0035fd6",
+            nil,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 840005aa 24000036 c0035fd6",
+            nil,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
+        [
+            "aarch64",
+            "010440f9 240040f9 250440f9 400000b4 840005aa 240000b4 c0035fd6",
+            nil,
+            "conditional branch on secret data",
+            "rt_aead_aes128_gcm_hw"
+        ],
         ["aarch64", "0000c03d 2028a14e c0035fd6", nil, "secret left in v0"],
         ["aarch64", "0000c03d 2040a14e c0035fd6", nil, "secret left in v0"],
+        ["aarch64", "0000c03d 038c65ce 00e4006f c0035fd6", nil, "secret left in v3"],
+        ["aarch64", "0000c03d 038c65ce 00e4006f 03e4006f c0035fd6", true, ""],
+        ["aarch64", "0000c03d 808c65ce c0035fd6", true, ""],
+        ["aarch64", "ff831ff8 c0035fd6", nil, "outside the allocated frame"],
+        ["aarch64", "e10340f9 c0035fd6", nil, "outside the allocated frame"],
+        ["aarch64", "ff4308d1 212040d3 e06ba13c 00e4006f ff430891 c0035fd6", true, ""],
+        [
+            "aarch64",
+            "010040f9 212040d3 410000b4 c0035fd6 c0035fd6",
+            nil,
+            "conditional branch on secret data"
+        ],
+        ["aarch64", "0b0040f9 610140b9 c0035fd6", nil, "secret left in x1", "rt_aead_aes128_ecb_hw"],
+        ["aarch64", "0b0040f9 610140b9 010080d2 c0035fd6", true, "", "rt_aead_aes128_ecb_hw"],
+        [
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 290107ca 080109aa 280000b4 c0035fd6",
+            true,
+            "",
+            "rt_aead_chacha20_avx2"
+        ],
+        [
+            "aarch64",
+            "ef0300aa ee1d40f9 c60140f9 c70540f9 080106ca 1f2003d5 080109aa 280000b4 c0035fd6",
+            nil,
+            "conditional branch on secret data",
+            "rt_aead_chacha20_avx2"
+        ],
         [
             "aarch64",
             "ff8300d1 0000c03d e003803d e10b8039 00e4006f e003803d ff830091 410000b4 c0035fd6 c0035fd6",

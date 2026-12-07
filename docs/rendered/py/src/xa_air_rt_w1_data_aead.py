@@ -2188,58 +2188,11 @@ def xa_air_rt_w1d_aead_cc_builtins():
                 [sym("store"), sym("i64"), sym("otk"), 8, 0],
                 [sym("store"), sym("i64"), sym("otk"), 16, 0],
                 [sym("store"), sym("i64"), sym("otk"), 24, 0],
+                [sym("store"), sym("i64"), sym("otk"), 32, 0],
+                [sym("store"), sym("i64"), sym("otk"), 40, 0],
+                [sym("store"), sym("i64"), sym("otk"), 48, 0],
+                [sym("store"), sym("i64"), sym("otk"), 56, 0],
                 [sym("ret"), sym("rc")]
-            ]
-        ],
-        [
-            sym("routine"),
-            "rt_w1d_chacha20_xor_simd",
-            [
-                [sym("kp"), sym("i64")],
-                [sym("np"), sym("i64")],
-                [sym("inp"), sym("i64")],
-                [sym("ilen"), sym("i64")],
-                [sym("outp"), sym("i64")]
-            ],
-            sym("->"),
-            None,
-            [sym("attrs"), sym("noguard")],
-            [
-                sym("let"),
-                [[sym("done"), sym("i64"), 0]],
-                [
-                    sym("if"),
-                    [
-                        sym("and"),
-                        [sym(">="), sym("ilen"), 256],
-                        [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 32], 0]
-                    ],
-                    [
-                        sym("let"),
-                        [[sym("ctx"), sym("ptr"), [sym("alloca"), 48]]],
-                        [sym("store"), sym("i64"), sym("ctx"), 0, sym("kp")],
-                        [sym("store"), sym("i64"), sym("ctx"), 8, sym("np")],
-                        [sym("store"), sym("i64"), sym("ctx"), 16, 1],
-                        [sym("store"), sym("i64"), sym("ctx"), 24, sym("inp")],
-                        [sym("store"), sym("i64"), sym("ctx"), 32, sym("ilen")],
-                        [sym("store"), sym("i64"), sym("ctx"), 40, sym("outp")],
-                        [sym("set!"), sym("done"), [sym("call"), "rt_aead_chacha20_avx2", [sym("ptr->i64"), sym("ctx")]]]
-                    ]
-                ],
-                [
-                    sym("if"),
-                    [sym("<"), sym("done"), sym("ilen")],
-                    [
-                        sym("call-void"),
-                        "rt_w1d_chacha20_xor_sw",
-                        sym("kp"),
-                        sym("np"),
-                        [sym("+"), 1, [sym("shr"), sym("done"), 6]],
-                        [sym("+"), sym("inp"), sym("done")],
-                        [sym("-"), sym("ilen"), sym("done")],
-                        [sym("+"), sym("outp"), sym("done")]
-                    ]
-                ]
             ]
         ],
         [
@@ -2348,7 +2301,7 @@ def xa_air_rt_w1d_aead_cc_builtins():
                         [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                         [
                             sym("if"),
-                            [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 4], 0],
+                            [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 68], 0],
                             [
                                 sym("let"),
                                 [[sym("ctx"), sym("ptr"), [sym("alloca"), 88]]],
@@ -2370,9 +2323,10 @@ def xa_air_rt_w1d_aead_cc_builtins():
                             [sym(">"), sym("plen"), 0],
                             [
                                 sym("call-void"),
-                                "rt_w1d_chacha20_xor_simd",
+                                "rt_w1d_chacha20_xor_sw",
                                 sym("kp"),
                                 sym("np"),
+                                1,
                                 sym("pp"),
                                 sym("plen"),
                                 sym("op")
@@ -2482,7 +2436,7 @@ def xa_air_rt_w1d_aead_cc_builtins():
                             [sym("call-void"), "rt_w1d_chacha20_block_sw", sym("kp"), sym("np"), 0, sym("otk")],
                             [
                                 sym("if"),
-                                [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 4], 0],
+                                [sym("!="), [sym("and"), [sym("call"), "rt_w1d_aead_hw_flags"], 68], 0],
                                 [
                                     sym("let"),
                                     [[sym("ctx"), sym("ptr"), [sym("alloca"), 88]]],
@@ -2528,9 +2482,10 @@ def xa_air_rt_w1d_aead_cc_builtins():
                                 [sym(">"), sym("clen"), 0],
                                 [
                                     sym("call-void"),
-                                    "rt_w1d_chacha20_xor_simd",
+                                    "rt_w1d_chacha20_xor_sw",
                                     sym("kp"),
                                     sym("np"),
+                                    1,
                                     sym("cp"),
                                     sym("clen"),
                                     sym("op")
@@ -6260,7 +6215,7 @@ def xa_air_rt_w1d_aead_a64_stubs():
             [[sym("dummy"), sym("i64")]],
             sym("->"),
             [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
             [sym("ret"), 1]
         ],
         [
@@ -6278,7 +6233,7 @@ def xa_air_rt_w1d_aead_a64_stubs():
             [[sym("stp"), sym("i64")], [sym("rcp"), sym("i64")]],
             sym("->"),
             [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
             [sym("ret"), 0]
         ],
         [
@@ -6292,7 +6247,7 @@ def xa_air_rt_w1d_aead_a64_stubs():
             ],
             sym("->"),
             [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
             [sym("ret"), 0]
         ],
         [
@@ -6308,7 +6263,7 @@ def xa_air_rt_w1d_aead_a64_stubs():
             ],
             sym("->"),
             [sym("i64")],
-            [sym("attrs"), sym("noguard")],
+            [sym("attrs"), sym("noguard"), sym("noinline"), sym("a64-aead-hw")],
             [sym("ret"), 0]
         ]
     ]

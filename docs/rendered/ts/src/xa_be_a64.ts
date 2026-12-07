@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 121 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 122 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2314,6 +2314,22 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     {
       return xaBeA64Dproc2Word(1310722048n, a1, a2, 0n);
     }
+    case sym("v-eor3"):
+    {
+      return xaBeA64Dproc3Word(3456106496n, a1, a2, a3, a4);
+    }
+    case sym("v-bcax"):
+    {
+      return xaBeA64Dproc3Word(3458203648n, a1, a2, a3, a4);
+    }
+    case sym("v-rax1"):
+    {
+      return xaBeA64Dproc2Word(3462433792n, a1, a2, a3);
+    }
+    case sym("v-xar"):
+    {
+      return xaBeA64Dproc2ShWord(3464495104n, a1, a2, a3, a4);
+    }
     case sym("v-rev32-h"):
     {
       return xaBeA64Dproc2Word(1851787264n, a1, a2, 0n);
@@ -2345,6 +2361,53 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     case sym("adc"):
     {
       return xaBeA64Dproc2Word(2583691264n, a1, a2, a3);
+    }
+    default:
+    {
+      return xaBeA64InstWordPq(op, a1, a2, a3, a4);
+    }
+  }
+}
+
+/** Integer NEON encodings for the two-lane PQC arithmetic. */
+// local
+function xaBeA64InstWordPq(op: unknown, a1: unknown, a2: unknown, a3: unknown, a4: unknown): unknown {
+  switch (op) {
+    case sym("v-uzp1-s4"):
+    {
+      return xaBeA64Dproc2Word(1317017600n, a1, a2, a3);
+    }
+    case sym("v-rev64-s4"):
+    {
+      return xaBeA64Dproc2Word(1319110656n, a1, a2, 0n);
+    }
+    case sym("v-addp-s4"):
+    {
+      return xaBeA64Dproc2Word(1319156736n, a1, a2, a3);
+    }
+    case sym("v-umull-s2"):
+    {
+      return xaBeA64Dproc2Word(782286848n, a1, a2, a3);
+    }
+    case sym("v-smull-s2"):
+    {
+      return xaBeA64Dproc2Word(245415936n, a1, a2, a3);
+    }
+    case sym("v-shll-s2"):
+    {
+      return xaBeA64Dproc2Word(782317568n, a1, a2, 0n);
+    }
+    case sym("v-sshr"):
+    {
+      return xaBeA64VShrWord(251659264n, a1, a2, a3, a4);
+    }
+    case sym("v-shl-d2"):
+    {
+      return xaBeA64Dproc2Word((1329615872n | al_wrap((xaBeA64ChkU(a3, 63n, "shl imm") << 16n))), a1, a2, 0n);
+    }
+    case sym("v-shl-s2"):
+    {
+      return xaBeA64Dproc2Word((253776896n | al_wrap((xaBeA64ChkU(a3, 31n, "shl imm") << 16n))), a1, a2, 0n);
     }
     default:
     {

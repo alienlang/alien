@@ -281,6 +281,8 @@
          (step g (cat f " (alien-run)") argv "PASS csprng_secret_test")))
       ((equal name "wasm32_crypto_test.aln")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) "WASM32_CRYPTO_OK"))
+      ((equal name "a64_simd_crypto_test.aln")
+       (step g "AArch64 SIMD crypto parity and dispatch" (list runner "--lib-dir" "lib" f) "A64_SIMD_CRYPTO PASS"))
       ((s/starts-with (sh/read-file-or f "") "#!")
        (step g (cat f " (alien-run)") (list runner "--lib-dir" "lib" f) ""))
       (t
@@ -361,12 +363,15 @@
        (verdict g nil "CT-taint check: tests/crypto/ct_taint_test.aln is missing"))
       ((not (sh/file-p "tests/crypto/ct_leaf_audit_test.aln"))
        (verdict g nil "CT leaf audit: tests/crypto/ct_leaf_audit_test.aln is missing"))
-      (t (step (step g "CT-taint suite tests/crypto/ct_taint_test.aln"
-                 (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
-                 "CT_TAINT_TESTS_PASSED")
-           "Machine-code CT leaf audit tests/crypto/ct_leaf_audit_test.aln"
-           (list alien "--strict-types" "-O2" "--file" "tests/crypto/ct_leaf_audit_test.aln" "--run" "main")
-           "CT_LEAF_AUDIT_PASSED")))))
+      (t (->> g
+           (step-into "IR verifier self-test (including machine-code CT decoder unit tests)"
+             (list irv "--selftest") "IR-VERIFY PASS")
+           (step-into "CT-taint suite tests/crypto/ct_taint_test.aln"
+             (list alien "--strict-types" "--lib-dir" "lib" "-O2" "--file" "tests/crypto/ct_taint_test.aln" "--run" "main")
+             "CT_TAINT_TESTS_PASSED")
+           (step-into "Machine-code CT leaf audit tests/crypto/ct_leaf_audit_test.aln"
+             (list alien "--strict-types" "-O2" "--file" "tests/crypto/ct_leaf_audit_test.aln" "--run" "main")
+             "CT_LEAF_AUDIT_PASSED"))))))
 
 ;; Post-quantum ACR TLS / QUIC fixtures run by step 7 (each prints "PASS <name>").
 (def- acr-pq-fixtures () -> (list str)
