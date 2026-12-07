@@ -1,0 +1,7 @@
+;; regress: modes=o1,o2,gc64k,eval,a64
+;; Opus-2 R57 (Neon R56 CRIT-1): the free-variable scan of an alias predicate counted EVERY symbol of a `match`
+;; pattern as a bound pattern variable, so the quoted pattern `'y` hid the free `y` of its arm: expanded at `f` it read
+;; f's own parameter `y`, and `(f 5 5)` satisfied "EqY" by construction. A quoted datum binds nothing.
+(type EqY (i64 p (match 'y ('y (= p y)) (_ nil))))
+(def f ((x EqY) (y i64)) -> i64 x)
+(def main () -> i64 (f 5 5))
