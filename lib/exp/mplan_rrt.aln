@@ -13,8 +13,6 @@
   (struct MplanSpace (lo f64-vec) (hi f64-vec) (obstacles (vec MplanObstacle)))
   ;; Undirected radius graph; each row is an adjacency mask in the flat edge matrix.
   (struct MplanRoadmap (space MplanSpace) (points (vec f64-vec)) (edges i32-vec) (radius f64))
-  ;; Parent, accumulated length, first child and intrusive sibling links permit subtree updates.
-  (struct Node (point f64-vec) (parent i64) (cost f64) (child i64) (prev i64) (next i64) (goal-edge f64))
   ;; Solve-wide invariant data, including the stable Householder vector for informed sampling.
   (struct Search (space MplanSpace) (a f64-vec) (b f64-vec) (axis f64-vec) (focus f64) (sign f64) (step f64) (gamma f64))
   ;; Parent and cost of an insertion candidate.
@@ -229,98 +227,156 @@
     (if (fx= i (len p)) out
       (let ((a (f64-vec-ref p i)) (b (f64-vec-ref q i)))
         (steer p q u (fx+ i 1) (f64-vec-set out i (f64+ a (f64* u (f64- b a))))))))
-  ;; Linear Euclidean nearest-neighbor search with deterministic ties.
-  (def- nearest ((tree (&vec Node)) (q f64-vec) (n i64) (i i64) (best i64) (dist0 f64)) -> Parent
-    (if (fx= i n) (vec best dist0)
-      (let ((d (dist q (node-point (at tree i)))))
-        (if (f64< d dist0) (nearest tree q n (fx+ i 1) i d) (nearest tree q n (fx+ i 1) best dist0)))))
-  ;; Examine every radius-ball candidate, testing geometry only when it improves the parent.
-  (def- parent ((tree (&vec Node)) (o (vec MplanObstacle)) (q f64-vec) (radius f64) (n i64) (i i64) (best Parent)) -> Parent
+  ;; Squared distance between the packed node coordinates at offset o and the point q, accumulated in lane order exactly
+  ;; like dist (whose two-dimensional form is the same sum without the leading zero).
+  (defmacro packed-sq (xyz o q d)
+    `(if (fx= ,d 2)
+       (let ((x# (f64- (f64-vec-ref ,xyz ,o) (f64-vec-ref ,q 0))) (y# (f64- (f64-vec-ref ,xyz (fx+ ,o 1)) (f64-vec-ref ,q 1))))
+         (f64+ (f64* x# x#) (f64* y# y#)))
+       (packed-sq-loop ,xyz ,o ,q 0 ,d 0.0)))
+  ;; General-dimension packed squared distance.
+  (def- packed-sq-loop ((xyz &f64-vec) (o i64) (q f64-vec) (i i64) (d i64) (sum f64)) -> f64
+    (if (fx= i d) sum
+      (let ((x (f64- (f64-vec-ref xyz (fx+ o i)) (f64-vec-ref q i)))) (packed-sq-loop xyz o q (fx+ i 1) d (f64+ sum (f64* x x))))))
+  ;; Bound radius^2 from above so that a normal squared distance beyond it always rounds to a distance beyond radius;
+  ;; outside the normal range the bound is infinite and filters nothing.
+  (def- radius-bound ((r f64)) -> f64
+    (let ((rr (f64* r r))) (if (and (f64> rr 1.0e-280) (f64< rr 1.0e300)) (f64* rr 1.000000001) (f64/ 1.0 0.0))))
+  ;; Linear Euclidean nearest-neighbor search with deterministic ties. A normal squared distance at least the best one
+  ;; cannot round to a strictly shorter distance, so only candidate improvements take a square root.
+  (def- nearest ((xyz &f64-vec) (pts (&vec f64-vec)) (q f64-vec) (d i64) (n i64) (i i64) (best i64) (bq f64) (bd f64)) -> i64
     (if (fx= i n) best
-      (let* ((x (at tree i)) (p (node-point x)) (d (dist p q)) (cost (f64+ (node-cost x) d)))
-        (if (and (le d radius) (f64< cost (at best 1)) (clear? o p q 0))
-          (parent tree o q radius n (fx+ i 1) (vec i cost)) (parent tree o q radius n (fx+ i 1) best)))))
-  ;; Rebuild a node with exactly its structural links changed.
-  (def- relink ((x Node) (par i64) (child i64) (prev i64) (next i64)) -> Node
-    (make-node (node-point x) par (node-cost x) child prev next (node-goal-edge x)))
-  ;; Change the previous-sibling link of a real node without touching the sentinel.
-  (def- set-prev ((tree (!vec Node)) (i i64) (v i64)) -> (!vec Node)
-    (if (fx< i 0) tree (let ((x (at tree i))) (put tree i (relink x (node-parent x) (node-child x) v (node-next x))))))
-  ;; Splice a node out of its old parent's child list.
-  (def- unlink ((tree (!vec Node)) (x Node)) -> (!vec Node)
-    (let* ((p (node-parent x)) (prev (node-prev x)) (next (node-next x)) (j (if (fx< prev 0) p prev))
-           (v (at tree j))
-           (w (if (fx< prev 0) (relink v (node-parent v) next (node-prev v) (node-next v))
-                (relink v (node-parent v) (node-child v) (node-prev v) next))))
-      (set-prev (put tree j w) next prev)))
-  ;; Insert a detached node as its parent's first child in constant time.
-  (def- link ((tree (!vec Node)) (i i64) (x Node) (p i64)) -> (!vec Node)
-    (let* ((par (at tree p)) (head (node-child par))
-           ((out (!vec Node)) (put tree p (relink par (node-parent par) i (node-prev par) (node-next par)))))
-      (set-prev (put out i (relink x p (node-child x) -1 head)) head i)))
+      (let ((sq (packed-sq xyz (fx* i d) q d)))
+        (if (and (not (f64< sq bq)) (f64> sq 1.0e-280) (f64> bq 1.0e-280)) (nearest xyz pts q d n (fx+ i 1) best bq bd)
+          (let ((dd (if (f64> sq 1.0e-280) (f64sqrt sq) (dist q (at pts i)))))
+            (if (f64< dd bd) (nearest xyz pts q d n (fx+ i 1) i sq dd) (nearest xyz pts q d n (fx+ i 1) best bq bd)))))))
+  ;; Planar squared distance from packed node i to (q0, q1), in the lane order of dist.
+  (defmacro packed-sq2 (xyz i q0 q1)
+    `(let* ((o# (fx* 2 ,i)) (x# (f64- (f64-vec-ref ,xyz o#) ,q0)) (y# (f64- (f64-vec-ref ,xyz (fx+ o# 1)) ,q1)))
+       (f64+ (f64* x# x#) (f64* y# y#))))
+  ;; First planar node in [i, n) that could be strictly closer than the best: a call-free loop whose state stays in
+  ;; registers (a normal squared distance at least bq cannot round to a shorter distance).
+  (def- closer2 ((xyz &f64-vec) (q0 f64) (q1 f64) (bq f64) (n i64) (i i64)) -> i64
+    (if (fx>= i n) n
+      (let ((sq (packed-sq2 xyz i q0 q1)))
+        (if (and (not (f64< sq bq)) (f64> sq 1.0e-280) (f64> bq 1.0e-280)) (closer2 xyz q0 q1 bq n (fx+ i 1)) i))))
+  ;; Planar nearest scan: candidate improvements take the exact distance, everything else is filtered by closer2.
+  (def- nearest2 ((xyz &f64-vec) (pts (&vec f64-vec)) (q f64-vec) (q0 f64) (q1 f64) (n i64) (i i64) (best i64) (bq f64)
+                  (bd f64)) -> i64
+    (let ((k (closer2 xyz q0 q1 bq n i)))
+      (if (fx>= k n) best
+        (let* ((sq (packed-sq2 xyz k q0 q1)) (dd (if (f64> sq 1.0e-280) (f64sqrt sq) (dist q (at pts k)))))
+          (if (f64< dd bd) (nearest2 xyz pts q q0 q1 n (fx+ k 1) k sq dd) (nearest2 xyz pts q q0 q1 n (fx+ k 1) best bq bd))))))
+  ;; Nodes of [i, n) that may lie within the connection radius of q: a normal squared distance beyond the bound r2
+  ;; rounds to a distance beyond the radius. Their indices are appended from slot m in increasing order and ended by
+  ;; -1; the parent and rewire passes can accept no other node.
+  (def- near-list ((xyz &f64-vec) (q f64-vec) (d i64) (r2 f64) (n i64) (i i64) (out !i32-vec) (m i64)) -> !i32-vec
+    (if (fx= i n) (i32-vec-set out m -1)
+      (let ((sq (packed-sq xyz (fx* i d) q d)))
+        (if (and (f64> sq r2) (f64> sq 1.0e-280)) (near-list xyz q d r2 n (fx+ i 1) out m)
+          (near-list xyz q d r2 n (fx+ i 1) (i32-vec-set out m i) (fx+ m 1))))))
+  ;; First planar node in [i, n) that may lie within the connection radius (call-free loop).
+  (def- within2 ((xyz &f64-vec) (q0 f64) (q1 f64) (r2 f64) (n i64) (i i64)) -> i64
+    (if (fx>= i n) n
+      (let ((sq (packed-sq2 xyz i q0 q1))) (if (and (f64> sq r2) (f64> sq 1.0e-280)) (within2 xyz q0 q1 r2 n (fx+ i 1)) i))))
+  ;; Planar radius filter appending the candidates found by within2.
+  (def- near-list2 ((xyz &f64-vec) (q0 f64) (q1 f64) (r2 f64) (n i64) (i i64) (out !i32-vec) (m i64)) -> !i32-vec
+    (let ((k (within2 xyz q0 q1 r2 n i)))
+      (if (fx>= k n) (i32-vec-set out m -1) (near-list2 xyz q0 q1 r2 n (fx+ k 1) (i32-vec-set out m k) (fx+ m 1)))))
+  ;; Examine every radius-ball candidate in index order, testing geometry only when it improves the parent.
+  (def- parent ((cost &f64-vec) (pts (&vec f64-vec)) (o (vec MplanObstacle)) (q f64-vec) (radius f64) (nl &i32-vec)
+                (k i64) (bi i64) (bc f64)) -> i64
+    (let ((i (i32-vec-ref nl k)))
+      (if (fx< i 0) bi
+        (let* ((p (at pts i)) (dd (dist p q)) (c (f64+ (f64-vec-ref cost i) dd)))
+          (if (and (le dd radius) (f64< c bc) (clear? o p q 0)) (parent cost pts o q radius nl (fx+ k 1) i c)
+            (parent cost pts o q radius nl (fx+ k 1) bi bc))))))
+  ;; Position in the near list, from k, of the next node other than the root that the new node at cost base improves
+  ;; beyond the relative tolerance through a free edge (the terminating -1 slot when none remains).
+  (def- rewire-next ((cost &f64-vec) (pts (&vec f64-vec)) (o (vec MplanObstacle)) (q f64-vec) (radius f64) (nl &i32-vec)
+                     (k i64) (base f64)) -> i64
+    (let ((i (i32-vec-ref nl k)))
+      (cond ((fx< i 0) k)
+            ((fx= i 0) (rewire-next cost pts o q radius nl (fx+ k 1) base))
+            (t (let* ((p (at pts i)) (dd (dist p q)))
+                 (if (and (le dd radius) (f64< (f64+ base dd) (f64* (f64-vec-ref cost i) 0.999999999999999)) (clear? o p q 0)) k
+                   (rewire-next cost pts o q radius nl (fx+ k 1) base)))))))
   ;; Ascend until another descendant awaits, without visiting siblings of the root.
-  (def- next-child ((tree (&vec Node)) (root i64) (i i64)) -> i64
+  (def- next-up ((par &i32-vec) (next &i32-vec) (root i64) (i i64)) -> i64
     (if (fx= i root) -1
-      (let ((x (at tree i))) (if (fx>= (node-next x) 0) (node-next x) (next-child tree root (node-parent x))))))
-  ;; Propagate a cost delta through the rewired subtree with no recursion stack or extra vector.
-  (def- propagate ((tree (!vec Node)) (root i64) (i i64) (delta f64)) -> (!vec Node)
-    (if (fx< i 0) tree
-      (let* ((x (at tree i)) (child (node-child x)) (j (if (fx>= child 0) child (next-child tree root i)))
-             (v (make-node (node-point x) (node-parent x) (f64+ (node-cost x) delta) child
-                  (node-prev x) (node-next x) (node-goal-edge x))))
-        (propagate (put tree i v) root j delta))))
-  ;; Each successful rewire updates costs of all descendants before the next improvement.
-  (def- rewire ((tree (!vec Node)) (o (vec MplanObstacle)) (q f64-vec) (radius f64) (new i64) (i i64) (cost f64)) -> (!vec Node)
-    (if (fx= i new) tree
-      (let* ((x (at tree i)) (p (node-point x)) (d (dist p q)) (v (f64+ cost d)) (old (node-cost x)))
-        (if (and (le d radius) (f64< v (f64* old 0.999999999999999)) (clear? o p q 0))
-          (rewire (propagate (link (unlink tree x) i x new) i i (f64- v old)) o q radius new (fx+ i 1) cost)
-          (rewire tree o q radius new (fx+ i 1) cost)))))
-  ;; Inspect goal links after rewiring so improvements through ancestors are not missed.
-  (def- best-goal ((tree (&vec Node)) (i i64) (n i64) (best Parent)) -> Parent
-    (if (fx= i n) best
-      (let* ((v (at tree i)) (cost (f64+ (node-cost v) (node-goal-edge v))))
-        (best-goal tree (fx+ i 1) n (if (f64< cost (at best 1)) (vec i cost) best)))))
+      (let ((nx (i32-vec-ref next i))) (if (fx>= nx 0) nx (next-up par next root (i32-vec-ref par i))))))
+  ;; Propagate a cost delta through the rewired subtree in preorder, with no recursion stack or extra vector.
+  (def- propagate ((cost !f64-vec) (par &i32-vec) (child &i32-vec) (next &i32-vec) (root i64) (i i64) (delta f64)) -> !f64-vec
+    (if (fx< i 0) cost
+      (let* ((c (i32-vec-ref child i)) (j (if (fx>= c 0) c (next-up par next root i))))
+        (propagate (f64-vec-set cost i (f64+ (f64-vec-ref cost i) delta)) par child next root j delta))))
+  ;; Best goal link among goal-connected nodes, in index order: every other node carries the infinite sentinel,
+  ;; which can never improve the best.
+  (def- best-goal ((cost &f64-vec) (edge &f64-vec) (goals &i32-vec) (k i64) (ng i64) (bi i64) (bc f64)) -> i64
+    (if (fx= k ng) bi
+      (let* ((i (i32-vec-ref goals k)) (c (f64+ (f64-vec-ref cost i) (f64-vec-ref edge i))))
+        (if (f64< c bc) (best-goal cost edge goals (fx+ k 1) ng i c) (best-goal cost edge goals (fx+ k 1) ng bi bc)))))
   ;; Append the root-to-goal chain in reverse order using a proper list.
-  (def- tree-chain ((tree (&vec Node)) (i i64) (out (list f64-vec))) -> (list f64-vec)
-    (if (fx< i 0) out (let ((x (at tree i))) (tree-chain tree (node-parent x) (cons (node-point x) out)))))
-  ;; The new point must have a valid nearest edge before other parents or rewires are considered.
-  (def- try-add ((g Search) (tree (!vec Node)) (sample f64-vec) (n i64) (seed i64) (remaining i64) (best Parent)) -> (r/Result (list f64-vec) str)
-    (let* ((s (search-space g))
-           (o (mplanspace-obstacles s))
-           (lo (mplanspace-lo s))
-           (hi (mplanspace-hi s))
-           (hit (nearest tree sample n 0 0 (infinity)))
-           (j (at hit 0))
-           (near (at tree j))
-           (p (node-point near))
-           (step (search-step g))
-           (d (at hit 1))
-           (q (if (le d step) sample (steer p sample (f64/ step d) 0 (f64-vec-make (len p) 0.0))))
-           (edge (dist p q)))
-      (if (not (and (f64> edge 0.0) (inside? q lo hi 0) (clear? o p q 0)))
-        (grow g tree seed n remaining best)
-        (let* ((rad (minf step (near-radius (search-gamma g) n (len p))))
-               (choice (parent tree o q rad n 0 (vec j (f64+ (node-cost near) edge))))
-               (b (search-b g))
-               (gd (dist q b))
-               (goal (if (and (le gd step) (clear? o q b 0)) gd (infinity)))
-               (x (make-node q -1 (at choice 1) -1 -1 -1 goal))
-               ((next (!vec Node)) (rewire (link tree n x (at choice 0)) o q rad n 1 (at choice 1)))
-               (size (fx+ n 1))
-               (have (best-goal next 0 size best)))
-          (grow g next seed size remaining have)))))
+  (def- tree-chain ((pts (&vec f64-vec)) (par &i32-vec) (i i64) (out (list f64-vec))) -> (list f64-vec)
+    (if (fx< i 0) out (tree-chain pts par (i32-vec-ref par i) (cons (at pts i) out))))
+  ;; Copy a point's lanes into the packed coordinate buffer at offset o.
+  (def- pack-point ((xyz !f64-vec) (o i64) (q f64-vec) (i i64)) -> !f64-vec
+    (if (fx= i (len q)) xyz (pack-point (f64-vec-set xyz (fx+ o i) (f64-vec-ref q i)) o q (fx+ i 1))))
+  ;; Every pending rewire of the new node first unlinks node j from its parent's child list, relinks it as the new
+  ;; node's first child and lowers its subtree; then the goal links are rescanned before the next sample.
+  (def- rewire ((g Search) (pts (!vec f64-vec)) (xyz !f64-vec) (cost !f64-vec) (edge !f64-vec) (par !i32-vec)
+                (child !i32-vec) (prev !i32-vec) (next !i32-vec) (goals !i32-vec) (ng i64) (nl !i32-vec) (q f64-vec) (rad f64)
+                (new i64) (i i64) (base f64) (seed i64) (remaining i64) (bi i64) (bc f64)) -> (r/Result (list f64-vec) str)
+    (let* ((pos (rewire-next cost pts (mplanspace-obstacles (search-space g)) q rad nl i base)) (j (i32-vec-ref nl pos)))
+      (if (fx< j 0)
+        (let* ((k (best-goal cost edge goals 0 ng bi bc)) (kc (if (fx< k 0) bc (f64+ (f64-vec-ref cost k) (f64-vec-ref edge k)))))
+          (grow g pts xyz cost edge par child prev next goals ng nl seed (fx+ new 1) remaining k kc))
+        (let* ((delta (f64- (f64+ base (dist (at pts j) q)) (f64-vec-ref cost j)))
+               (pr (i32-vec-ref par j)) (pv (i32-vec-ref prev j)) (nx (i32-vec-ref next j))
+               ((c1 !i32-vec) (if (fx< pv 0) (i32-vec-set child pr nx) child))
+               ((n1 !i32-vec) (if (fx< pv 0) next (i32-vec-set next pv nx)))
+               ((p1 !i32-vec) (if (fx< nx 0) prev (i32-vec-set prev nx pv)))
+               (head (i32-vec-ref c1 new))
+               ((c2 !i32-vec) (i32-vec-set c1 new j)) ((a2 !i32-vec) (i32-vec-set par j new))
+               ((p2 !i32-vec) (let (((p3 !i32-vec) (i32-vec-set p1 j -1))) (if (fx< head 0) p3 (i32-vec-set p3 head j))))
+               ((n2 !i32-vec) (i32-vec-set n1 j head)))
+          (rewire g pts xyz (propagate cost a2 c2 n2 j j delta) edge a2 c2 p2 n2 goals ng nl q rad new (fx+ pos 1) base
+            seed remaining bi bc)))))
+  ;; The new point must have a valid nearest edge before other parents or rewires are considered; it then joins the
+  ;; tree as its parent's first child.
+  (def- try-add ((g Search) (pts (!vec f64-vec)) (xyz !f64-vec) (cost !f64-vec) (edge !f64-vec) (par !i32-vec)
+                 (child !i32-vec) (prev !i32-vec) (next !i32-vec) (goals !i32-vec) (ng i64) (nl !i32-vec) (sample f64-vec)
+                 (n i64) (seed i64) (remaining i64) (bi i64) (bc f64)) -> (r/Result (list f64-vec) str)
+    (let* ((s (search-space g)) (o (mplanspace-obstacles s)) (lo (mplanspace-lo s)) (hi (mplanspace-hi s)) (d (len lo))
+           (j (if (fx= d 2) (nearest2 xyz pts sample (f64-vec-ref sample 0) (f64-vec-ref sample 1) n 0 0 (f64/ 1.0 0.0) (infinity))
+                (nearest xyz pts sample d n 0 0 (f64/ 1.0 0.0) (infinity))))
+           (p (at pts j)) (step (search-step g)) (dj (dist sample p))
+           (q (if (le dj step) sample (steer p sample (f64/ step dj) 0 (f64-vec-make (len p) 0.0))))
+           (e (dist p q)))
+      (if (not (and (f64> e 0.0) (inside? q lo hi 0) (clear? o p q 0)))
+        (grow g pts xyz cost edge par child prev next goals ng nl seed n remaining bi bc)
+        (let* ((rad (minf step (near-radius (search-gamma g) n d))) (r2 (radius-bound rad))
+               ((ns !i32-vec) (if (fx= d 2) (near-list2 xyz (f64-vec-ref q 0) (f64-vec-ref q 1) r2 n 0 nl 0) (near-list xyz q d r2 n 0 nl 0)))
+               (k (parent cost pts o q rad ns 0 j (f64+ (f64-vec-ref cost j) e)))
+               (c (f64+ (f64-vec-ref cost k) (dist (at pts k) q)))
+               (b (search-b g)) (gd (dist q b)) (goal (if (and (le gd step) (clear? o q b 0)) gd (infinity)))
+               (head (i32-vec-ref child k)) (linked (f64< goal (infinity))))
+          (rewire g (put pts n q) (pack-point xyz (fx* n d) q 0) (f64-vec-set cost n c) (f64-vec-set edge n goal)
+            (i32-vec-set par n k) (i32-vec-set (i32-vec-set child k n) n -1)
+            (let (((pp !i32-vec) (i32-vec-set prev n -1))) (if (fx< head 0) pp (i32-vec-set pp head n)))
+            (i32-vec-set next n head) (if linked (i32-vec-set goals ng n) goals) (if linked (fx+ ng 1) ng) ns
+            q rad n 0 c seed remaining bi bc)))))
   ;; Spend exactly the requested sampling budget unless the Euclidean lower bound is attained.
-  (def- grow ((g Search) (tree (!vec Node)) (seed i64) (n i64) (remaining i64) (best Parent)) -> (r/Result (list f64-vec) str)
-    (if (or (fx= remaining 0) (le (at best 1) (search-focus g)))
-      (if (fx< (at best 0) 0) (r/Err "mplan: no tree path within sampling budget")
-        (r/Ok (tree-chain tree (at best 0) (list (search-b g)))))
+  (def- grow ((g Search) (pts (!vec f64-vec)) (xyz !f64-vec) (cost !f64-vec) (edge !f64-vec) (par !i32-vec)
+              (child !i32-vec) (prev !i32-vec) (next !i32-vec) (goals !i32-vec) (ng i64) (nl !i32-vec) (seed i64) (n i64)
+              (remaining i64) (bi i64) (bc f64)) -> (r/Result (list f64-vec) str)
+    (if (or (fx= remaining 0) (le bc (search-focus g)))
+      (if (fx< bi 0) (r/Err "mplan: no tree path within sampling budget") (r/Ok (tree-chain pts par bi (list (search-b g)))))
       (let* ((lo (mplanspace-lo (search-space g))) (hi (mplanspace-hi (search-space g)))
-             (z (if (fx>= (at best 0) 0) (informed g (at best 1) seed)
-                  (uniform lo hi 0 seed (f64-vec-make (len lo) 0.0)))))
+             (z (if (fx>= bi 0) (informed g bc seed) (uniform lo hi 0 seed (f64-vec-make (len lo) 0.0)))))
         (if (inside? (at z 1) lo hi 0)
-          (try-add g tree (at z 1) n (at z 0) (fx- remaining 1) best)
-          (grow g tree (at z 0) n (fx- remaining 1) best)))))
+          (try-add g pts xyz cost edge par child prev next goals ng nl (at z 1) n (at z 0) (fx- remaining 1) bi bc)
+          (grow g pts xyz cost edge par child prev next goals ng nl (at z 0) n (fx- remaining 1) bi bc)))))
   ;; Bound allocations before constructing any tree, point samples or output chain.
   (def (mplan-rrt-star a b) ((raw a) (start f64-vec) (goal f64-vec) (step f64) (budget int) (seed int) (cap b))
     -> (r/Result (list f64-vec) str)
@@ -336,8 +392,11 @@
                  ((clear? o start goal 0) (r/Ok (list start goal)))
                  (t (let* ((f (dist start goal)) (sign (if (f64< (f64-vec-ref goal 0) (f64-vec-ref start 0)) -1.0 1.0))
                            (g (make-search s start goal (axis start goal f sign 0 (f64-vec-make d 0.0)) f (f64- 0.0 sign) step (gamma s)))
-                           (root (make-node start -1 0.0 -1 -1 -1 (infinity))))
-                      (grow g (vec-make (fx+ budget 1) root) seed 1 budget (vec -1 (infinity)))))))))))
+                           (size (fx+ budget 1)))
+                      (grow g (vec-make size start) (pack-point (f64-vec-make (fx* size d) 0.0) 0 start 0) (f64-vec-make size 0.0)
+                        (f64-vec-set (f64-vec-make size 0.0) 0 (infinity)) (i32-vec-make size -1) (i32-vec-make size -1)
+                        (i32-vec-make size -1) (i32-vec-make size -1) (i32-vec-make size 0) 0 (i32-vec-make size -1)
+                        seed 1 budget -1 (infinity))))))))))
 
   ;; Verify a user-supplied route from its raw vector representation.
   (def- (route? a) ((s MplanSpace) (v (vec a)) (i i64) (prev f64-vec)) -> bool
