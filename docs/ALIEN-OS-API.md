@@ -9,7 +9,7 @@
 # AlienOS App API & SDK: Capability-Injected Two-Tier Application Interface
 
 - **Status**: Approved v4.3 (v4.0 reached unanimous APPROVE across independent reviews; v4.1 folded in LOW clarifications; v4.2 recorded post-implementation adversarial hardening; v4.3 records subsequent normative hardening, including canonical bytewise `map-keys` snapshot pagination order, strict `AppSpec.roles` launch intersection, boolean `derive` + explicit `mask` validation, trusted `endpoint-response` `ok` boolean, and staged-transfer sequence reservation / ceiling quarantine)
-- **Companion**: [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) (Layer 0/1/2 architecture and the 15 Layer-0 syscalls), [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md) (26/26 headline invariants, 199 public / 311 total theorems in Init-only Lean 4.36.0, 0 `sorry`), and [`examples/alien_os/README.md`](../examples/alien_os/README.md) (runnable prototype).
+- **Companion**: [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) (Layer 0/1/2 architecture and the 15 Layer-0 syscalls), [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md) (30/30 headline invariants, 204 public / 330 total theorems in Init-only Lean 4.36.0, 0 `sorry`), and [`examples/alien_os/README.md`](../examples/alien_os/README.md) (runnable prototype).
 - **Scope**: the official programming interface for AlienOS applications (Tier 1), the system and driver interface (Tier 2), a portable reference microkernel, a capability-gated VFS, a stateful kernel-service ABI for multi-domain hosts, a host adapter, and three sample applications.
 - **Invariants**: zero ambient authority; every SDK module except the host adapter compiles under `--caps none`; zero external dependencies; Wave R0 caps (every `lib/**/*.aln` file `<= 2,000` LOC, every function `<= 150` LOC, `max-waivers 0`); general-purpose open-source content only.
 
@@ -603,7 +603,7 @@ Verification gates:
 
 - **`tests/os_app_api_test.aln`**: reference driver, scheduler registry and forgery rejection, service ABI (pre/post-commit and reboot replay), host adapter over a scoped temp dir, and the demo driver via a child run of `examples/alien_os/test_os_apps.aln`.
   - Covers positive/negative cases for derive widening (rights and prefix), one-shot delegation/consumption, traversal, RO denial, CAS, quotas, immutable prefixes, direct and staged use-after-move, slot/object/generation revocation, lifecycle, `framed_ro`, snapshot auth, 52-bit limits, and `--caps none`.
-- **Additional suites & lints**: `test_os_native.aln`, `test_os_fuzz.aln`, `test_os_wasm.aln`, `tests/os_wasm_live_test.aln` (60-iteration GC-pressure stress), `tests/run_os_formal_test.aln` (26/26 headline invariants, 0 `sorry`, and 104 source anchors for the guards modeled by T19..T26; see [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md)), `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
+- **Additional suites & lints**: `test_os_native.aln`, `test_os_fuzz.aln`, `test_os_wasm.aln`, `tests/os_wasm_live_test.aln` (60-iteration GC-pressure stress), `tests/run_os_formal_test.aln` (30/30 headline invariants, 0 `sorry`, and 199 source anchors for the guards modeled by T19..T26; see [`docs/ALIEN-OS-FORMAL.md`](ALIEN-OS-FORMAL.md)), `alien-fmt --check`, `alien-test --only 0`, `sync-doc-links.aln --check`, and `node --check`.
 
 ---
 

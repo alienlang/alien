@@ -4960,4 +4960,648 @@ theorem wave14_nonvacuity_witness :
     k3_group_eq _ rfl]
   exact wave14_linear_reclaims
 
+/-! ### T27: Tier-1 borrowed-handle revocation non-interference -/
+
+/-- `derive-mask` only removes K when the source is the launcher-borrowed slot. -/
+def sdkDeriveMask (borrowed : Bool) (mask : BitVec 8) : BitVec 8 :=
+  if borrowed then mask &&& 191#8 else mask
+
+/-- Rights projection shared by the SDK handles and `cap_derive` slots. A hop's Boolean
+    records `flags = 1` (one-shot); path, kind, GRANT, and quota checks can only reject hops. -/
+def sdkDeriveRights (parentRights : BitVec 8) (borrowed : Bool) (hop : Bool × BitVec 8) : BitVec 8 :=
+  let rights := parentRights &&& sdkDeriveMask borrowed hop.2
+  if hop.1 then rights &&& 159#8 else rights
+
+/-- A nonempty chain starting at the SDK boundary. New slots are not launcher-borrowed.
+    Allowing arbitrarily many hops overapproximates the reference kernel's depth limit. -/
+def sdkBorrowedDescendant (rootRights : BitVec 8) (first : Bool × BitVec 8)
+    (later : List (Bool × BitVec 8)) : BitVec 8 :=
+  later.foldl (fun parentRights hop => sdkDeriveRights parentRights false hop)
+    (sdkDeriveRights rootRights true first)
+
+inductive SdkRevokeResult where
+  | dispatched | errPerm | errRights
+  deriving DecidableEq
+
+/-- For a slot-bearing handle issued to this role: only dispatch may change kernel state.
+    The continuation is deliberately unconstrained, so no model of a successful revoke is needed. -/
+def sdkRevokeObj {σ : Type} (borrowed : Bool) (rights : BitVec 8) (before : σ)
+    (dispatch : σ → σ) : SdkRevokeResult × σ :=
+  if borrowed then (.errPerm, before)
+  else if (rights &&& 64#8) != 64#8 then (.errRights, before)
+  else (.dispatched, dispatch before)
+
+private theorem sdk_derive_no_k {parentRights : BitVec 8} {borrowed : Bool}
+    (hop : Bool × BitVec 8) (h : borrowed = true ∨ parentRights.getLsbD 6 = false) :
+    (sdkDeriveRights parentRights borrowed hop).getLsbD 6 = false := by
+  rcases hop with ⟨once, mask⟩
+  rcases h with rfl | hk
+  · cases once <;> simp [sdkDeriveRights, sdkDeriveMask]
+  · cases once <;> simp only [sdkDeriveRights, Bool.false_eq_true, ↓reduceIte,
+      BitVec.getLsbD_and, hk, Bool.false_and]
+
+private theorem sdk_chain_no_k (later : List (Bool × BitVec 8)) (rights : BitVec 8)
+    (h : rights.getLsbD 6 = false) :
+    (later.foldl (fun parentRights hop => sdkDeriveRights parentRights false hop) rights).getLsbD 6 = false := by
+  induction later generalizing rights with
+  | nil => exact h
+  | cons hop later ih => exact ih _ (sdk_derive_no_k hop (Or.inr h))
+
+/-- T27: the first `derive`, `subdir`, or `derive-oneshot` off a borrowed handle loses K.
+    Every further intersection preserves its absence. Revoke on any issued descendant
+    takes the `ERR_RIGHTS` branch without reaching the driver, preserving the whole prior
+    state, including the object's epoch and every sibling's slot. One-shot also loses G. -/
+theorem borrowed_derive_revoke_noninterference {σ : Type} (rootRights : BitVec 8)
+    (first : Bool × BitVec 8) (later : List (Bool × BitVec 8)) (before : σ) (dispatch : σ → σ) :
+    let rights := sdkBorrowedDescendant rootRights first later
+    rights.getLsbD 6 = false ∧ sdkRevokeObj false rights before dispatch = (.errRights, before) ∧
+      (∀ borrowed mask, sdkDeriveRights rootRights borrowed (true, mask) &&& 96#8 = 0#8) := by
+  intro rights
+  have hk : rights.getLsbD 6 = false := sdk_chain_no_k later _ (sdk_derive_no_k first (Or.inl rfl))
+  have hne : rights &&& 64#8 ≠ 64#8 := by
+    intro he
+    have hb := congrArg (fun w : BitVec 8 => w.getLsbD 6) he
+    simp only [BitVec.getLsbD_and, hk] at hb
+    cases hb
+  refine ⟨hk, by simp [sdkRevokeObj, hne], ?_⟩
+  intro borrowed mask
+  rw [show sdkDeriveRights rootRights borrowed (true, mask) =
+    (rootRights &&& sdkDeriveMask borrowed mask) &&& 159#8 from rfl, BitVec.and_assoc]
+  change (rootRights &&& sdkDeriveMask borrowed mask) &&& 0#8 = 0#8
+  simp
+
+/-! ### T28: VirtIO-Net DMA aperture and sticky device faults -/
+
+/-- One captured address and length, not two observations of guest-shared descriptor words. -/
+structure VnetDescriptorSample where
+  vnetAddr : BitVec 64
+  vnetLen : BitVec 32
+  deriving DecidableEq
+
+/-- Production `vnet_gpa`: compare before subtracting, never add untrusted address and length.
+    `NET_LEN` is 0x43000. The last address with a zero-length span is not a byte of DMA. -/
+def vnetGpaOK (netBase : BitVec 64) (sample : VnetDescriptorSample) : Bool :=
+  let dmaBase := (netBase + 0x1000#64).toNat
+  let dmaSize := 0x43000 - 0x1000
+  let off := sample.vnetAddr.toNat - dmaBase
+  decide (dmaBase ≤ sample.vnetAddr.toNat ∧ off ≤ dmaSize ∧ sample.vnetLen.toNat ≤ dmaSize - off)
+
+/-- Other descriptor guards (flags, packet length, ring overlap) may veto this captured span. -/
+def vnetCheckedSpan (netBase : BitVec 64) (sample : VnetDescriptorSample) (otherOK : Bool) :
+    Option VnetDescriptorSample :=
+  if vnetGpaOK netBase sample && otherOK then some sample else none
+
+structure VnetFaultState where
+  vnetStatus : BitVec 32
+  vnetBroken : Bool
+  deriving DecidableEq
+
+def vnetNeedsReset (s : VnetFaultState) : Bool := s.vnetStatus.getLsbD 6
+
+def vnetLatchFault (s : VnetFaultState) : VnetFaultState := ⟨s.vnetStatus ||| 64#32, true⟩
+
+/-- `queueOK` abstracts the selected VMM-owned queue's ready/geometry checks. -/
+def vnetTrafficLive (s : VnetFaultState) (queueOK : Bool) : Bool :=
+  (s.vnetStatus &&& 15#32 == 15#32) && !vnetNeedsReset s && !s.vnetStatus.getLsbD 7 &&
+    !s.vnetBroken && queueOK
+
+inductive VnetTraffic where
+  | idle | ringFault | descriptor (sample : VnetDescriptorSample) (otherOK : Bool)
+
+inductive VnetAction where
+  | packet (queueOK : Bool) (event : VnetTraffic)
+  | statusUpdate (driverNext : BitVec 32)
+  | reset
+
+/-- Effect projection of a locked RX/TX processing step (also used by notify/poll).
+    A live step may read ring metadata before discovering a fault. The optional span
+    describes the descriptor buffer (RX can write a prefix of it). Status updates
+    represent accepted nonzero writes after negotiation; rejected writes are no-ops.
+    Queue configuration is not packet processing. Reset clears status, not `broken`. -/
+def vnetActionStep (netBase : BitVec 64) (s : VnetFaultState) :
+    VnetAction → VnetFaultState × Bool × Option VnetDescriptorSample
+  | .packet queueOK event =>
+    if vnetTrafficLive s queueOK then
+      match event with
+      | .idle => (s, true, none)
+      | .ringFault => (vnetLatchFault s, true, none)
+      | .descriptor sample otherOK =>
+        match vnetCheckedSpan netBase sample otherOK with
+        | none => (vnetLatchFault s, true, none)
+        | some checked => (s, true, some checked)
+    else (s, false, none)
+  | .statusUpdate driverNext =>
+    (⟨(driverNext &&& 143#32) ||| (s.vnetStatus &&& 64#32), s.vnetBroken⟩, false, none)
+  | .reset => (⟨0#32, s.vnetBroken⟩, false, none)
+
+/-- Track whether *any* step of a sequence accesses the guest rings or a descriptor buffer. -/
+def vnetActionRun (netBase : BitVec 64) (s : VnetFaultState) : List VnetAction → VnetFaultState × Bool
+  | [] => (s, false)
+  | action :: rest =>
+    let step := vnetActionStep netBase s action
+    let result := vnetActionRun netBase step.1 rest
+    (result.1, step.2.1 || result.2)
+
+private theorem vnet_span_aperture {netBase : BitVec 64} {sample checked : VnetDescriptorSample}
+    {otherOK : Bool} (hBase : netBase.toNat + 0x43000 < 2^64)
+    (h : vnetCheckedSpan netBase sample otherOK = some checked) :
+    checked = sample ∧
+    ∀ i < checked.vnetLen.toNat,
+      netBase.toNat + 0x1000 ≤ checked.vnetAddr.toNat + i ∧
+      checked.vnetAddr.toNat + i < netBase.toNat + 0x43000 := by
+  unfold vnetCheckedSpan at h
+  split at h
+  next ha =>
+    cases h
+    refine ⟨rfl, ?_⟩
+    intro i hi
+    simp only [Bool.and_eq_true] at ha
+    have hg := ha.1
+    have hStart : (netBase + 0x1000#64).toNat = netBase.toNat + 0x1000 := by
+      rw [BitVec.toNat_add]
+      change (netBase.toNat + 0x1000) % 2^64 = _
+      exact Nat.mod_eq_of_lt (by omega)
+    simp only [vnetGpaOK, decide_eq_true_eq, hStart] at hg
+    omega
+  next => cases h
+
+private theorem vnet_latched (s : VnetFaultState) : vnetNeedsReset (vnetLatchFault s) = true := by
+  simp [vnetNeedsReset, vnetLatchFault]
+
+private theorem vnet_latched_step {netBase : BitVec 64} {s : VnetFaultState}
+    (hs : vnetNeedsReset s = true) (action : VnetAction) (hne : action ≠ .reset) :
+    let step := vnetActionStep netBase s action
+    vnetNeedsReset step.1 = true ∧ step.2 = (false, none) := by
+  cases action with
+  | packet queueOK event => simp [vnetActionStep, vnetTrafficLive, hs]
+  | statusUpdate driverNext =>
+    simp [vnetActionStep, vnetNeedsReset, show s.vnetStatus.getLsbD 6 = true from hs]
+  | reset => exact (hne rfl).elim
+
+private theorem vnet_latched_trace (netBase : BitVec 64) (ops : List VnetAction) (s : VnetFaultState)
+    (hs : vnetNeedsReset s = true) (hn : .reset ∉ ops) :
+    let result := vnetActionRun netBase s ops
+    vnetNeedsReset result.1 = true ∧ result.2 = false := by
+  induction ops generalizing s with
+  | nil => exact ⟨hs, rfl⟩
+  | cons action rest ih =>
+    have hne : action ≠ .reset := fun he => hn (he ▸ List.mem_cons_self)
+    have hrest : .reset ∉ rest := fun hm => hn (List.mem_cons_of_mem action hm)
+    have ⟨hbit, heffect⟩ := vnet_latched_step (netBase := netBase) hs action hne
+    have ⟨hfinal, hram⟩ := ih _ hbit hrest
+    exact ⟨hfinal, by simp [vnetActionRun, heffect, hram]⟩
+
+/-- T28: checked RX/TX bytes use the checked sample and are strictly beyond the service
+    control page. Malformed ring/descriptor steps latch DEVICE_NEEDS_RESET and broken;
+    until a status-zero device reset, every subsequent packet step is RAM-silent, even
+    across arbitrary nonreset status writes. The host fault flag is not cleared by reset. -/
+theorem vnet_dma_exclusion_reset_latching (netBase : BitVec 64) (s : VnetFaultState) :
+    (netBase.toNat + 0x43000 < 2^64 → ∀ sample checked otherOK,
+      vnetCheckedSpan netBase sample otherOK = some checked → checked = sample ∧
+      ∀ i < checked.vnetLen.toNat,
+        netBase.toNat + 0x1000 ≤ checked.vnetAddr.toNat + i ∧
+        checked.vnetAddr.toNat + i < netBase.toNat + 0x43000) ∧
+    (∀ queueOK sample otherOK checked,
+      (vnetActionStep netBase s (.packet queueOK (.descriptor sample otherOK))).2.2 = some checked →
+      vnetCheckedSpan netBase sample otherOK = some checked) ∧
+    (∀ queueOK, vnetTrafficLive s queueOK = true →
+      vnetActionStep netBase s (.packet queueOK .ringFault) = (vnetLatchFault s, true, none) ∧
+      (∀ sample otherOK, vnetCheckedSpan netBase sample otherOK = none →
+        vnetActionStep netBase s (.packet queueOK (.descriptor sample otherOK)) =
+          (vnetLatchFault s, true, none))) ∧
+    vnetNeedsReset (vnetLatchFault s) = true ∧ (vnetLatchFault s).vnetBroken = true ∧
+    (∀ ops, vnetNeedsReset s = true → .reset ∉ ops →
+      let result := vnetActionRun netBase s ops
+      vnetNeedsReset result.1 = true ∧ result.2 = false) ∧
+    vnetNeedsReset (vnetActionStep netBase s .reset).1 = false ∧
+    (vnetActionStep netBase s .reset).1.vnetBroken = s.vnetBroken := by
+  refine ⟨fun h _ _ _ => vnet_span_aperture h, ?_, ?_, vnet_latched s, rfl,
+    fun ops hs hn => vnet_latched_trace netBase ops s hs hn, by simp [vnetNeedsReset, vnetActionStep], rfl⟩
+  · intro queueOK sample otherOK checked h
+    by_cases hl : vnetTrafficLive s queueOK = true
+    · cases hd : vnetCheckedSpan netBase sample otherOK <;> simp [vnetActionStep, hl, hd] at h ⊢
+      exact h
+    · simp [vnetActionStep, hl] at h
+  · intro queueOK hlive
+    exact ⟨by simp [vnetActionStep, hlive], fun sample otherOK h => by simp [vnetActionStep, hlive, h]⟩
+
+/-! ### T29: KVM port and run-buffer policy; hybrid memslot partition -/
+
+/-- The x86-64 `struct kvm_run.io` integer widths, before any payload access. -/
+structure KvmExitFields where
+  ioPort : BitVec 16
+  ioDirection : BitVec 8
+  ioSize : BitVec 8
+  ioCount : BitVec 32
+  ioOffset : BitVec 64
+
+def kvmBootPortOK (io : KvmExitFields) (packedTx dlab : Bool) : Bool :=
+  let p := io.ioPort.toNat
+  let dir := io.ioDirection.toNat
+  let sz := io.ioSize.toNat
+  let cnt := io.ioCount.toNat
+  let reg := p - 0x3f8
+  decide (0 < cnt ∧ (dir = 0 ∨ dir = 1)) &&
+    (if p = 0x604 then decide (cnt = 1 ∧ dir = 1 ∧ sz = 2)
+     else decide (0x3f8 ≤ p ∧ p ≤ 0x3ff) &&
+       (if dir = 0 then decide (cnt = 1 ∧ sz = 1)
+        else if cnt ≠ 1 then decide (cnt ≤ 16 ∧ reg = 0 ∧ sz = 1) && !dlab
+        else if sz = 1 then decide (reg ≠ 5 ∧ reg ≠ 6)
+        else decide (reg = 0 ∧ (sz = 2 ∨ sz = 4)) && !dlab && packedTx))
+
+/-- SMP+Net has no packed TX extension. The modeled check precedes the scripted UART. -/
+def kvmSmpPortOK (io : KvmExitFields) : Bool :=
+  let p := io.ioPort.toNat
+  let dir := io.ioDirection.toNat
+  let sz := io.ioSize.toNat
+  let cnt := io.ioCount.toNat
+  decide ((dir = 0 ∨ dir = 1) ∧ 0 < cnt ∧ (sz = 1 ∨ sz = 2 ∨ sz = 4)) &&
+    (if p = 0x604 then decide (dir = 1 ∧ sz = 2 ∧ cnt = 1)
+     else decide (0x3f8 ≤ p ∧ p ≤ 0x3ff ∧ sz = 1))
+
+/-- `sizeof *run` and mmap size are host parameters. The C product is widened to u64. -/
+def kvmIoPayloadOK (io : KvmExitFields) (runHdr mmapSize : BitVec 64) : Bool :=
+  let off := io.ioOffset.toNat
+  let bytes := (BitVec.ofNat 64 (io.ioSize.toNat * io.ioCount.toNat)).toNat
+  decide (runHdr.toNat ≤ off ∧ off ≤ mmapSize.toNat ∧ bytes ≤ mmapSize.toNat - off)
+
+def kvmBootExitOK (io : KvmExitFields) (packedTx dlab : Bool) (runHdr mmapSize : BitVec 64) : Bool :=
+  kvmBootPortOK io packedTx dlab && kvmIoPayloadOK io runHdr mmapSize
+
+def kvmSmpExitOK (io : KvmExitFields) (runHdr mmapSize : BitVec 64) : Bool :=
+  kvmSmpPortOK io && kvmIoPayloadOK io runHdr mmapSize
+
+def kvmHybridSpanOK (rwStart rwEnd : BitVec 64) : Bool :=
+  decide (0x7000 < rwStart.toNat ∧ rwStart.toNat < rwEnd.toNat ∧ rwEnd.toNat ≤ 0x7fe000) &&
+    (((rwStart ||| rwEnd) &&& 4095#64) == 0#64)
+
+private theorem kvm_boot_port_sound {io : KvmExitFields} {packedTx dlab : Bool}
+    (h : kvmBootPortOK io packedTx dlab = true) :
+    (io.ioPort.toNat = 0x604 ∧ io.ioDirection.toNat = 1 ∧ io.ioSize.toNat = 2 ∧ io.ioCount.toNat = 1) ∨
+    (0x3f8 ≤ io.ioPort.toNat ∧ io.ioPort.toNat ≤ 0x3ff ∧
+      (io.ioSize.toNat = 1 ∨ (io.ioPort.toNat = 0x3f8 ∧ io.ioDirection.toNat = 1 ∧
+        io.ioCount.toNat = 1 ∧ packedTx = true ∧ dlab = false ∧
+        (io.ioSize.toNat = 2 ∨ io.ioSize.toNat = 4)))) := by
+  simp only [kvmBootPortOK, Bool.and_eq_true, decide_eq_true_eq] at h
+  rcases h with ⟨⟨_, hdir⟩, hp⟩
+  split at hp
+  next hacpi =>
+    simp only [decide_eq_true_eq] at hp
+    exact Or.inl ⟨hacpi, hp.2.1, hp.2.2, hp.1⟩
+  next _ =>
+    simp only [Bool.and_eq_true, decide_eq_true_eq] at hp
+    refine Or.inr ⟨hp.1.1, hp.1.2, ?_⟩
+    have hg := hp.2
+    split at hg
+    next _ =>
+      simp only [decide_eq_true_eq] at hg
+      exact Or.inl hg.2
+    next hnIn =>
+      split at hg
+      next _ =>
+        simp only [Bool.and_eq_true, decide_eq_true_eq] at hg
+        exact Or.inl hg.1.2.2
+      next hnCount =>
+        split at hg
+        next hs => exact Or.inl hs
+        next _ =>
+          simp only [Bool.and_eq_true, decide_eq_true_eq, Bool.not_eq_true'] at hg
+          exact Or.inr ⟨by have := hp.1.1; have := hg.1.1.1; omega,
+            hdir.resolve_left hnIn, by omega, hg.2, hg.1.2, hg.1.1.2⟩
+
+private theorem kvm_smp_port_sound {io : KvmExitFields} (h : kvmSmpPortOK io = true) :
+    (io.ioPort.toNat = 0x604 ∧ io.ioDirection.toNat = 1 ∧ io.ioSize.toNat = 2 ∧ io.ioCount.toNat = 1) ∨
+    (0x3f8 ≤ io.ioPort.toNat ∧ io.ioPort.toNat ≤ 0x3ff ∧ io.ioSize.toNat = 1) := by
+  simp only [kvmSmpPortOK, Bool.and_eq_true, decide_eq_true_eq] at h
+  have hp := h.2
+  split at hp
+  next hacpi => exact Or.inl ⟨hacpi, of_decide_eq_true hp⟩
+  next _ => exact Or.inr (of_decide_eq_true hp)
+
+/-- The half-open byte interval fits the mapping; both the widening product and the
+    mathematical exclusive end (if formed) fit in u64 without reduction. -/
+def KvmIoInBounds (io : KvmExitFields) (runHdr mmapSize : BitVec 64) : Prop :=
+  let bytes := io.ioSize.toNat * io.ioCount.toNat
+  runHdr.toNat ≤ io.ioOffset.toNat ∧ io.ioOffset.toNat + bytes ≤ mmapSize.toNat ∧
+    bytes < 2^64 ∧ io.ioOffset.toNat + bytes < 2^64
+
+private theorem kvm_payload_sound {io : KvmExitFields} {runHdr mmapSize : BitVec 64}
+    (h : kvmIoPayloadOK io runHdr mmapSize = true) : KvmIoInBounds io runHdr mmapSize := by
+  have hSize := io.ioSize.isLt
+  have hCount := io.ioCount.isLt
+  have hProduct : io.ioSize.toNat * io.ioCount.toNat ≤ 255 * 4294967295 :=
+    Nat.mul_le_mul (by omega) (by omega)
+  have hBytes : io.ioSize.toNat * io.ioCount.toNat < 2^64 := by omega
+  have hMmap := mmapSize.isLt
+  simp only [kvmIoPayloadOK, decide_eq_true_eq, BitVec.toNat_ofNat, Nat.mod_eq_of_lt hBytes] at h
+  exact ⟨h.1, by omega, hBytes, by omega⟩
+
+/-- Describe the three registered spans in address order: the dirty low slot 1, hot RW
+    slot 0, and dirty high slot 2. Nat coordinates are byte offsets in the guest RAM. -/
+def KvmHybridPartition (rwStart rwEnd : Nat) : Prop :=
+  (∃ lo mid hi : Nat, lo < rwStart ∧ (rwStart ≤ mid ∧ mid < rwEnd) ∧
+    (rwEnd ≤ hi ∧ hi < 0x800000)) ∧
+  rwStart % 4096 = 0 ∧ rwEnd % 4096 = 0 ∧ (0x800000 : Nat) % 4096 = 0 ∧
+  (∀ p : Nat,
+    let lo := p < rwStart
+    let mid := rwStart ≤ p ∧ p < rwEnd
+    let hi := rwEnd ≤ p ∧ p < 0x800000
+    ((lo ∨ mid ∨ hi) ↔ p < 0x800000) ∧ ¬(lo ∧ mid) ∧ ¬(lo ∧ hi) ∧ ¬(mid ∧ hi))
+
+private theorem kvm_hybrid_partition {rwStart rwEnd : BitVec 64}
+    (h : kvmHybridSpanOK rwStart rwEnd = true) : KvmHybridPartition rwStart.toNat rwEnd.toNat := by
+  simp only [kvmHybridSpanOK, Bool.and_eq_true, decide_eq_true_eq, beq_iff_eq] at h
+  have ⟨⟨hlo, hm, hhi⟩, ha⟩ := h
+  have ha' := congrArg BitVec.toNat ha
+  rw [BitVec.toNat_and, BitVec.toNat_or] at ha'
+  change (rwStart.toNat ||| rwEnd.toNat) &&& (2^12 - 1) = 0 at ha'
+  rw [Nat.and_two_pow_sub_one_eq_mod, Nat.or_mod_two_pow, Nat.or_eq_zero_iff] at ha'
+  refine ⟨⟨0, rwStart.toNat, rwEnd.toNat, by omega, ⟨Nat.le_refl _, hm⟩,
+    ⟨Nat.le_refl _, by omega⟩⟩, ha'.1, ha'.2, rfl, ?_⟩
+  intro p
+  dsimp
+  omega
+
+/-- T29: boot and SMP+Net I/O admit only their COM1/ACPI shapes and in-bounds nonwrapping
+    payloads. The hybrid layout guard gives a page-aligned, disjoint, gap-free partition
+    of the 8 MiB GPA interval, with all three memslots nonempty. -/
+theorem kvm_io_policy_hybrid_partition_sound :
+    (∀ io packedTx dlab runHdr mmapSize, kvmBootExitOK io packedTx dlab runHdr mmapSize = true →
+      KvmIoInBounds io runHdr mmapSize ∧
+      ((io.ioPort.toNat = 0x604 ∧ io.ioDirection.toNat = 1 ∧ io.ioSize.toNat = 2 ∧ io.ioCount.toNat = 1) ∨
+       (0x3f8 ≤ io.ioPort.toNat ∧ io.ioPort.toNat ≤ 0x3ff ∧
+         (io.ioSize.toNat = 1 ∨ (io.ioPort.toNat = 0x3f8 ∧ io.ioDirection.toNat = 1 ∧
+           io.ioCount.toNat = 1 ∧ packedTx = true ∧ dlab = false ∧
+           (io.ioSize.toNat = 2 ∨ io.ioSize.toNat = 4)))))) ∧
+    (∀ io runHdr mmapSize, kvmSmpExitOK io runHdr mmapSize = true →
+      KvmIoInBounds io runHdr mmapSize ∧
+      ((io.ioPort.toNat = 0x604 ∧ io.ioDirection.toNat = 1 ∧ io.ioSize.toNat = 2 ∧ io.ioCount.toNat = 1) ∨
+       (0x3f8 ≤ io.ioPort.toNat ∧ io.ioPort.toNat ≤ 0x3ff ∧ io.ioSize.toNat = 1))) ∧
+    (∀ rwStart rwEnd, kvmHybridSpanOK rwStart rwEnd = true → KvmHybridPartition rwStart.toNat rwEnd.toNat) := by
+  refine ⟨?_, ?_, fun _ _ => kvm_hybrid_partition⟩
+  · intro io packedTx dlab runHdr mmapSize h
+    simp only [kvmBootExitOK, Bool.and_eq_true] at h
+    exact ⟨kvm_payload_sound h.2, kvm_boot_port_sound h.1⟩
+  · intro io runHdr mmapSize h
+    simp only [kvmSmpExitOK, Bool.and_eq_true] at h
+    exact ⟨kvm_payload_sound h.2, kvm_smp_port_sound h.1⟩
+
+/-! ### T30: Layer-1 snapshot delegation forest and epoch guards -/
+
+/-- Decoded fields from the Layer-1 snapshot tables. Numeric IDs represent canonical keys. -/
+structure OsSnapshotObject where
+  snapOid : Nat
+  snapObjEpoch : Nat
+  snapObjActive : Bool
+
+structure OsSnapshotCap where
+  snapNum : Nat
+  snapParent : Option Nat
+  snapCapOid : Nat
+  snapCapEpoch : Nat
+  snapRights : BitVec 8
+  snapSlotEpoch : Nat
+  snapCapActive : Bool
+
+structure OsSnapshotTables where
+  snapCaps : List OsSnapshotCap
+  snapObjs : List OsSnapshotObject
+  snapNextCap : Nat
+
+def snapshotSlotAt (s : OsSnapshotTables) (key : Nat) : Option OsSnapshotCap :=
+  s.snapCaps.find? (fun c => c.snapNum == key)
+
+def snapshotObjectAt (s : OsSnapshotTables) (key : Nat) : Option OsSnapshotObject :=
+  s.snapObjs.find? (fun o => o.snapOid == key)
+
+/-- Object ID and rights of the seven immutable boot grants, omitting the owner labels. -/
+def snapshotBootAuthority : Nat → Nat × BitVec 8
+  | 1 => (1, 99#8)
+  | 2 => (1, 1#8)
+  | 3 => (2, 56#8)
+  | 4 => (2, 24#8)
+  | 5 => (3, 3#8)
+  | 6 => (4, 128#8)
+  | 7 => (2, 56#8)
+  | _ => (0, 0#8)
+
+def snapshotParentOK (s : OsSnapshotTables) (c : OsSnapshotCap) : Bool :=
+  if c.snapNum ≤ 7 then
+    c.snapParent.isNone && c.snapCapOid == (snapshotBootAuthority c.snapNum).1 &&
+      c.snapRights == (snapshotBootAuthority c.snapNum).2 && c.snapCapEpoch == 1
+  else
+    match c.snapParent with
+    | none => false
+    | some pnum =>
+      decide (1 ≤ pnum ∧ pnum < c.snapNum) &&
+        match snapshotSlotAt s pnum with
+        | none => false
+        | some p => p.snapCapOid == c.snapCapOid && p.snapCapEpoch == c.snapCapEpoch &&
+          (p.snapRights &&& 32#8) == 32#8 && (p.snapRights &&& c.snapRights) == c.snapRights
+
+def snapshotSlotEpochOK (c : OsSnapshotCap) : Bool :=
+  if c.snapCapActive then c.snapSlotEpoch == 1
+  else decide (1 < c.snapSlotEpoch ∧ c.snapSlotEpoch ≤ 1000000000000)
+
+def snapshotObjectEpochOK (o : OsSnapshotObject) : Bool :=
+  decide (1 ≤ o.snapObjEpoch ∧ o.snapObjEpoch ≤ 1000000000000) &&
+    (o.snapObjActive || o.snapObjEpoch == 1000000000000)
+
+def snapshotCapEpochOK (s : OsSnapshotTables) (c : OsSnapshotCap) : Bool :=
+  match snapshotObjectAt s c.snapCapOid with
+  | none => false
+  | some o => decide (1 ≤ c.snapCapEpoch ∧ c.snapCapEpoch ≤ o.snapObjEpoch)
+
+/-- Security projection of `caps-p`, `parent-p`, and `objects-p`. JSON shape, map-key
+    uniqueness, other namespaces, and owner/boot metadata outside these fields are omitted. -/
+def snapshotTablesOK (s : OsSnapshotTables) : Bool :=
+  s.snapObjs.all snapshotObjectEpochOK &&
+    s.snapCaps.all (fun c => decide (1 ≤ c.snapNum ∧ c.snapNum < s.snapNextCap) &&
+      snapshotCapEpochOK s c && snapshotSlotEpochOK c && snapshotParentOK s c)
+
+/-- Every hop follows the same parent key and lookup used by the validator and kernel. -/
+inductive SnapshotAncestor (s : OsSnapshotTables) : OsSnapshotCap → Nat → OsSnapshotCap → Prop where
+  | here (c : OsSnapshotCap) : SnapshotAncestor s c 0 c
+  | up {c p a : OsSnapshotCap} {n : Nat} (key : c.snapParent = some p.snapNum)
+      (lookupParent : snapshotSlotAt s p.snapNum = some p) (tailPath : SnapshotAncestor s p n a) :
+      SnapshotAncestor s c (n + 1) a
+
+private theorem snapshot_cap_checked {s : OsSnapshotTables} {c : OsSnapshotCap}
+    (h : snapshotTablesOK s = true) (hc : c ∈ s.snapCaps) :
+    (1 ≤ c.snapNum ∧ c.snapNum < s.snapNextCap) ∧ snapshotCapEpochOK s c = true ∧
+    snapshotSlotEpochOK c = true ∧ snapshotParentOK s c = true := by
+  simp only [snapshotTablesOK, Bool.and_eq_true, List.all_eq_true, decide_eq_true_eq] at h
+  exact ⟨(h.2 c hc).1.1.1, (h.2 c hc).1.1.2, (h.2 c hc).1.2, (h.2 c hc).2⟩
+
+private theorem snapshot_parent_checked {s : OsSnapshotTables} {c : OsSnapshotCap} {pn : Nat}
+    (h : snapshotTablesOK s = true) (hc : c ∈ s.snapCaps) (hk : c.snapParent = some pn) :
+    pn < c.snapNum ∧ ∃ p, snapshotSlotAt s pn = some p ∧ p.snapNum = pn ∧
+      p.snapCapOid = c.snapCapOid ∧ p.snapCapEpoch = c.snapCapEpoch ∧
+      p.snapRights &&& 32#8 = 32#8 ∧ p.snapRights &&& c.snapRights = c.snapRights := by
+  have hp := (snapshot_cap_checked h hc).2.2.2
+  by_cases hroot : c.snapNum ≤ 7
+  · simp [snapshotParentOK, hroot, hk] at hp
+  · simp only [snapshotParentOK, hroot, ↓reduceIte, hk, Bool.and_eq_true, decide_eq_true_eq] at hp
+    refine ⟨hp.1.2, ?_⟩
+    cases he : snapshotSlotAt s pn with
+    | none => simp [he] at hp
+    | some p =>
+      have hkey := List.find?_some he
+      simp only [beq_iff_eq] at hkey
+      simp only [he, Bool.and_eq_true, beq_iff_eq] at hp
+      exact ⟨p, rfl, hkey, hp.2.1.1.1, hp.2.1.1.2, hp.2.1.2, hp.2.2⟩
+
+private theorem snapshot_ancestor_sound {s : OsSnapshotTables} {c a : OsSnapshotCap} {n : Nat}
+    (h : snapshotTablesOK s = true) (hc : c ∈ s.snapCaps) (path : SnapshotAncestor s c n a) :
+    n + a.snapNum ≤ c.snapNum ∧ a.snapRights &&& c.snapRights = c.snapRights ∧
+    a.snapCapOid = c.snapCapOid ∧ a.snapCapEpoch = c.snapCapEpoch := by
+  induction path with
+  | here c => exact ⟨by omega, BitVec.and_self, rfl, rfl⟩
+  | @up c p a n hkey hlookup _ ih =>
+    obtain ⟨hlt, q, hq, _, hoid, hep, _, hr⟩ := snapshot_parent_checked h hc hkey
+    have he : p = q := Option.some.inj (hlookup.symm.trans hq)
+    subst q
+    obtain ⟨hn, hAtten, hObj, hEpoch⟩ := ih (List.mem_of_find?_eq_some hlookup)
+    refine ⟨by omega, ?_, hObj.trans hoid, hEpoch.trans hep⟩
+    calc
+      a.snapRights &&& c.snapRights = a.snapRights &&& (p.snapRights &&& c.snapRights) := by rw [hr]
+      _ = (a.snapRights &&& p.snapRights) &&& c.snapRights := (BitVec.and_assoc _ _ _).symm
+      _ = c.snapRights := by rw [hAtten, hr]
+
+private theorem snapshot_reaches_root {s : OsSnapshotTables} (h : snapshotTablesOK s = true)
+    (fuel : Nat) (c : OsSnapshotCap) (hc : c ∈ s.snapCaps) (hf : c.snapNum ≤ fuel) :
+    ∃ n ≤ c.snapNum, ∃ root, SnapshotAncestor s c n root ∧ root.snapParent = none := by
+  induction fuel generalizing c with
+  | zero => have := (snapshot_cap_checked h hc).1.1; omega
+  | succ fuel ih =>
+    cases hk : c.snapParent with
+    | none => exact ⟨0, Nat.zero_le _, c, .here c, hk⟩
+    | some pn =>
+      obtain ⟨hlt, p, hp, hnum, _⟩ := snapshot_parent_checked h hc hk
+      obtain ⟨n, hn, root, hpath, hroot⟩ := ih p (List.mem_of_find?_eq_some hp) (by omega)
+      have hlookup : snapshotSlotAt s p.snapNum = some p := hnum ▸ hp
+      have hkey : c.snapParent = some p.snapNum := hnum ▸ hk
+      exact ⟨n + 1, by omega, root, .up hkey hlookup hpath, hroot⟩
+
+/-- T30: accepted parent lookups form a forest: every walk reaches a root within its
+    starting slot number of hops, and every positive-length walk strictly decreases that
+    number. Ancestors contain the descendant's rights on the same object and object epoch.
+    Active and inactive slots have different epoch rules; an inactive object is saturated. -/
+theorem snapshot_delegation_forest_epochs_sound (s : OsSnapshotTables) (h : snapshotTablesOK s = true) :
+    (∀ c ∈ s.snapCaps, ∃ n ≤ c.snapNum, ∃ root, SnapshotAncestor s c n root ∧ root.snapParent = none) ∧
+    (∀ c ∈ s.snapCaps, ∀ a n, SnapshotAncestor s c n a →
+      n + a.snapNum ≤ c.snapNum ∧ (0 < n → a.snapNum < c.snapNum) ∧
+      a.snapRights &&& c.snapRights = c.snapRights ∧
+      a.snapCapOid = c.snapCapOid ∧ a.snapCapEpoch = c.snapCapEpoch) ∧
+    (∀ c ∈ s.snapCaps, (c.snapCapActive = true → c.snapSlotEpoch = 1) ∧
+      (c.snapCapActive = false → 1 < c.snapSlotEpoch) ∧
+      ∃ o, snapshotObjectAt s c.snapCapOid = some o ∧ 1 ≤ c.snapCapEpoch ∧ c.snapCapEpoch ≤ o.snapObjEpoch) ∧
+    (∀ o ∈ s.snapObjs, o.snapObjActive = false → o.snapObjEpoch = 1000000000000) := by
+  refine ⟨fun c hc => snapshot_reaches_root h c.snapNum c hc (Nat.le_refl _), ?_, ?_, ?_⟩
+  · intro c hc a n path
+    obtain ⟨hn, hr, ho, he⟩ := snapshot_ancestor_sound h hc path
+    exact ⟨hn, by omega, hr, ho, he⟩
+  · intro c hc
+    obtain ⟨_, hep, hslot, _⟩ := snapshot_cap_checked h hc
+    refine ⟨fun hact => ?_, fun hinact => ?_, ?_⟩
+    · simpa [snapshotSlotEpochOK, hact] using hslot
+    · simp [snapshotSlotEpochOK, hinact] at hslot
+      exact hslot.1
+    · unfold snapshotCapEpochOK at hep
+      cases he : snapshotObjectAt s c.snapCapOid with
+      | none => simp [he] at hep
+      | some o => exact ⟨o, rfl, by simpa [he] using hep⟩
+  · intro o ho ha
+    simp only [snapshotTablesOK, Bool.and_eq_true, List.all_eq_true] at h
+    have he := h.1 o ho
+    simp [snapshotObjectEpochOK, ha] at he
+    exact he.2
+
+/-! ### T27 through T30 non-vacuity -/
+
+private def wave16RevokeEffect (s : Nat × List Nat) : Nat × List Nat := (s.1 + 1, s.2)
+
+private def wave16DmaBase : BitVec 64 := 0x1800000#64
+private def wave16DmaGood : VnetDescriptorSample := ⟨0x1803000#64, 64#32⟩
+private def wave16DmaBad : VnetDescriptorSample := ⟨0x1800fff#64, 64#32⟩
+private def wave16VnetLive : VnetFaultState := ⟨15#32, false⟩
+private def wave16VnetFaulted : VnetFaultState :=
+  (vnetActionStep wave16DmaBase wave16VnetLive (.packet true (.descriptor wave16DmaBad true))).1
+
+private def wave16BootIo : KvmExitFields := ⟨0x3f8#16, 1#8, 4#8, 1#32, 0x1000#64⟩
+private def wave16IoHdr : BitVec 64 := 0x800#64
+private def wave16IoMap : BitVec 64 := 0x1004#64
+
+private def wave16RootCap (key : Nat) : OsSnapshotCap :=
+  ⟨key, none, (snapshotBootAuthority key).1, 1, (snapshotBootAuthority key).2, 1, true⟩
+
+private def wave16Cap8 : OsSnapshotCap := ⟨8, some 1, 1, 1, 35#8, 2, false⟩
+private def wave16Cap9 : OsSnapshotCap := ⟨9, some 8, 1, 1, 1#8, 1, true⟩
+private def wave16BootCaps : List OsSnapshotCap := [1, 2, 3, 4, 5, 6, 7].map wave16RootCap
+private def wave16ObjRows : List OsSnapshotObject :=
+  [⟨1, 1, true⟩, ⟨2, 1, true⟩, ⟨3, 1, true⟩, ⟨4, 1000000000000, false⟩]
+
+private def wave16Snapshot : OsSnapshotTables := ⟨wave16BootCaps ++ [wave16Cap8, wave16Cap9], wave16ObjRows, 10⟩
+
+/-- Accepted and rejected examples use the same executable projections as T27 through T30.
+    The RAM-silent suffix starts after the faulting packet, which itself may read rings. -/
+theorem wave16_nonvacuity_witness :
+    sdkBorrowedDescendant 99#8 (false, 255#8) [(false, 255#8), (false, 33#8)] = 33#8 ∧
+    sdkBorrowedDescendant 99#8 (true, 255#8) [] = 3#8 ∧
+    sdkRevokeObj false (sdkBorrowedDescendant 99#8 (false, 255#8) [(false, 255#8)])
+      (5, [7, 8]) wave16RevokeEffect = (.errRights, (5, [7, 8])) ∧
+    sdkRevokeObj true 99#8 (5, [7, 8]) wave16RevokeEffect = (.errPerm, (5, [7, 8])) ∧
+    sdkRevokeObj false 99#8 (5, [7, 8]) wave16RevokeEffect = (.dispatched, (6, [7, 8])) ∧
+    vnetGpaOK wave16DmaBase ⟨0x1801000#64, 1#32⟩ = true ∧
+    vnetGpaOK wave16DmaBase ⟨0x1842fff#64, 1#32⟩ = true ∧
+    vnetGpaOK wave16DmaBase ⟨0x1843000#64, 1#32⟩ = false ∧
+    vnetGpaOK wave16DmaBase ⟨0xffffffffffffffff#64, 2#32⟩ = false ∧
+    vnetActionStep wave16DmaBase wave16VnetLive (.packet true (.descriptor wave16DmaGood true)) =
+      (wave16VnetLive, true, some wave16DmaGood) ∧
+    vnetActionStep wave16DmaBase wave16VnetLive (.packet true .ringFault) = (⟨79#32, true⟩, true, none) ∧
+    wave16VnetFaulted = ⟨79#32, true⟩ ∧
+    vnetActionRun wave16DmaBase wave16VnetFaulted [.statusUpdate 15#32, .packet true .idle,
+      .packet true (.descriptor wave16DmaGood true)] = (⟨79#32, true⟩, false) ∧
+    vnetActionStep wave16DmaBase wave16VnetFaulted .reset = (⟨0#32, true⟩, false, none) ∧
+    kvmBootExitOK wave16BootIo true false wave16IoHdr wave16IoMap = true ∧
+    kvmBootExitOK wave16BootIo false false wave16IoHdr wave16IoMap = false ∧
+    kvmBootExitOK wave16BootIo true true wave16IoHdr wave16IoMap = false ∧
+    kvmBootExitOK { wave16BootIo with ioPort := 0x604#16, ioSize := 2#8 }
+      false false wave16IoHdr wave16IoMap = true ∧
+    kvmSmpExitOK wave16BootIo wave16IoHdr wave16IoMap = false ∧
+    kvmSmpExitOK { wave16BootIo with ioSize := 1#8 } wave16IoHdr wave16IoMap = true ∧
+    ([0xf4#16, 0x80#16, 0x21#16].all (fun p =>
+      let io := { wave16BootIo with ioPort := p, ioSize := 1#8 }
+      !kvmBootExitOK io false false wave16IoHdr wave16IoMap && !kvmSmpExitOK io wave16IoHdr wave16IoMap)) = true ∧
+    kvmIoPayloadOK wave16BootIo wave16IoHdr 0x1003#64 = false ∧
+    kvmIoPayloadOK { wave16BootIo with ioOffset := 0x7ff#64 } wave16IoHdr wave16IoMap = false ∧
+    kvmIoPayloadOK { wave16BootIo with ioOffset := 0xffffffffffffffff#64 }
+      wave16IoHdr 0xffffffffffffffff#64 = false ∧
+    kvmHybridSpanOK 0x8000#64 0x7fe000#64 = true ∧
+    kvmHybridSpanOK 0x100001#64 0x120000#64 = false ∧
+    kvmHybridSpanOK 0x100000#64 0x100000#64 = false ∧
+    kvmHybridSpanOK 0x100000#64 0x800000#64 = false ∧
+    snapshotTablesOK wave16Snapshot = true ∧
+    snapshotTablesOK { wave16Snapshot with snapCaps := wave16BootCaps ++
+      [{ wave16Cap8 with snapParent := some 9 }, { wave16Cap9 with snapRights := 35#8 }] } = false ∧
+    snapshotTablesOK { wave16Snapshot with snapCaps := wave16BootCaps ++
+      [{ wave16Cap8 with snapParent := some 2, snapRights := 1#8 },
+       { wave16Cap9 with snapParent := some 1 }] } = false ∧
+    snapshotTablesOK { wave16Snapshot with snapCaps := wave16BootCaps ++
+      [wave16Cap8, { wave16Cap9 with snapRights := 65#8 }] } = false ∧
+    snapshotTablesOK { wave16Snapshot with snapCaps := wave16BootCaps ++
+      [{ wave16Cap8 with snapSlotEpoch := 1 }, wave16Cap9] } = false ∧
+    snapshotTablesOK { wave16Snapshot with snapCaps := wave16BootCaps ++
+      [wave16Cap8, { wave16Cap9 with snapSlotEpoch := 2 }] } = false ∧
+    snapshotTablesOK { wave16Snapshot with snapObjs :=
+      [⟨1, 1, true⟩, ⟨2, 1, true⟩, ⟨3, 1, true⟩, ⟨4, 999999999999, false⟩] } = false ∧
+    SnapshotAncestor wave16Snapshot wave16Cap9 2 (wave16RootCap 1) := by
+  have hpath : SnapshotAncestor wave16Snapshot wave16Cap9 2 (wave16RootCap 1) :=
+    .up (p := wave16Cap8) rfl rfl (.up (p := wave16RootCap 1) rfl rfl (.here _))
+  refine ⟨by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, by decide, by decide, by decide, by decide,
+    by decide, by decide, by decide, by decide, hpath⟩
+
 end AlienOS
