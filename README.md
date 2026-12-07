@@ -173,10 +173,10 @@ Alien is a pure, zero-libc native language compiling S-expression ASTs through *
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
 <!-- BENCH:HIGHLIGHTS_SPEED:START -->
-- **Fast Compilation & Native Speed**: Compiles **10.5x–56.6x faster** than C `-O2` / Rust `-O` (**~41 ms** cold); beats C `-O2`, Rust `-O` (**1.9x–5.9x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison).
+- **Fast Compilation & Native Speed**: Compiles **9.8x–47.6x faster** than C `-O2` / Rust `-O` (**~45 ms** cold); beats C `-O2`, Rust `-O` (**1.9x–5.6x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison).
 <!-- BENCH:HIGHLIGHTS_SPEED:END -->
 <!-- BENCH:HIGHLIGHTS_TOKENS:START -->
-- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with **~41 ms** cold compiles.
+- **Zero Syntax Overhead & Lowest Token Cost**: Pure S-expression ASTs use **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) and **2.0x–2.5x fewer LOC** than Go, Rust, and C with **~45 ms** cold compiles.
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr`)**: **71.5 ns/hop** ping-pong, **658.3k req/s** HTTP/1.1, and **0.89 KB/actor** at 50k actors (beats Go **1.3x–3.2x**, Erlang **2.8x–8.4x**, and Node **1.3x–5.4x**; [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)).
@@ -206,16 +206,16 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 <summary>Full 7-language headline breakdown</summary>
 
 <!-- BENCH:HEADLINE_TABLE:START -->
-- **Cold Compile:** **Alien -O1 / -O2 41.1 / 73.2 ms**
-  - C -O0 / -O2: 158.9 / 770.7 ms · Rust -O0 / -O: 540.8 / 2,328.7 ms · Go (go1.27.3): 74.3 ms · Erlang (BEAM OTP 26): 873.8 ms
-- **Runtime: parse-audit (2.60M nodes):** **Alien -O1 / -O2 224.8 / 143.6 ms**
-  - C: 423.0 / 179.7 ms · Rust: 1,345.0 / 348.6 ms · Go: 173.5 ms · Node.js (v24): 315.0 ms · Erlang: 938.3 ms · Python (CPython 3.12): 2,805.3 ms
-- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 10.4 / 9.8 ms**
-  - C: 22.3 / 12.9 ms · Rust: 73.1 / 19.0 ms · Go: 21.3 ms · Node.js: 89.3 ms · Erlang: 162.4 ms · Python: 376.0 ms
-- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 29.0 / 25.6 ms**
-  - C: 205.8 / 69.6 ms · Rust: 506.1 / 149.6 ms · Go: 86.8 ms · Node.js: 239.8 ms · Erlang: 406.6 ms · Python: 1,164.8 ms
-- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 25.0 ms** *(1-shot 34.6 ms)*
-  - C: 686.7 / 682.4 ms · Rust: 3,075.5 / 3,068.3 ms · Go: 6,631.0 ms · Node.js: 47.0 ms · Erlang: 287.9 ms · Python: 136.9 ms
+- **Cold Compile:** **Alien -O1 / -O2 45.2 / 85.4 ms**
+  - C -O0 / -O2: 181.1 / 836.3 ms · Rust -O0 / -O: 610.5 / 2,150.0 ms · Go (go1.27.3): 74.8 ms · Erlang (BEAM OTP 26): 976.6 ms
+- **Runtime: parse-audit (2.63M nodes):** **Alien -O1 / -O2 253.1 / 151.2 ms**
+  - C: 460.6 / 195.8 ms · Rust: 1,629.9 / 401.1 ms · Go: 180.4 ms · Node.js (v24): 362.4 ms · Erlang: 1,096.4 ms · Python (CPython 3.12): 3,055.7 ms
+- **Runtime: eval-symbolic (50k TCO + HAMT):** **Alien -O1 / -O2 12.6 / 12.1 ms**
+  - C: 28.6 / 16.8 ms · Rust: 84.0 / 23.6 ms · Go: 27.2 ms · Node.js: 94.2 ms · Erlang: 175.3 ms · Python: 441.1 ms
+- **Runtime: parallel-batch (72 files, 6.13M nodes):** **Alien -O1 / -O2 34.2 / 31.4 ms**
+  - C: 228.7 / 74.1 ms · Rust: 591.0 / 174.8 ms · Go: 91.2 ms · Node.js: 266.9 ms · Erlang: 482.3 ms · Python: 1,307.1 ms
+- **Runtime: live-codegen (20 fns x 50k)<sup>1</sup>:** **Alien 23.1 ms** *(1-shot 37.0 ms)*
+  - C: 726.6 / 719.0 ms · Rust: 3,360.4 / 3,398.9 ms · Go: 7,104.5 ms · Node.js: 48.0 ms · Erlang: 309.1 ms · Python: 167.5 ms
 - **Lean 4 Verify (7 thms / hyps / hazards):** **Alien 103 LOC / 1 / 0**
   - C: 514 LOC / 53 / 968 · Rust: manual / 146 · Go: no verifier / 342 · Node.js: no verifier / 526 · Erlang: no verifier / 2 · Python: no verifier / 106
 - **Code Tokens / LOC / Binary:** **Alien 12.0k tok / 1,177 LOC / 355–384 KB static ELF64** *(compact native vs Go/Rust; 2nd only to C+libc)*
