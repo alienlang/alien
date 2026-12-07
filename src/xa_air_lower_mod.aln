@@ -313,14 +313,14 @@
                     (list (list 'if g (xa-air-l-cmod-body-expr body) '(__xa_b_error "Runtime type error\n"))))))
       (xa-air-l-cmod-wrap-param-guards-rev (cdr rparams) (cdr rptypes) nbody cmod))))
 
-;; The struct/ADT guards are emitted as source calls to `__xa_b_*` aliases and special forms (and bind
-;; `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
-;; are alpha-renamed first.
+;; The struct/ADT and linear-length guards are emitted as source calls to pure `__xa_b_*` aliases and special forms
+;; (and bind `__air_ret`/`__air_tag`). A user parameter with one of these names would capture them, so such params
+;; are alpha-renamed first; the self-tail guard bypass (`xa-air-l-s1-pure-p`) also reads this list as the pure set.
 (def xa-air-l-cmod-guard-reserved-names () -> xa-air-l-str-list
   (list "__xa_b_vecp" "__xa_b_vec-len" "__xa_b_vec-ref" "__xa_b_eq" "__xa_b_fx=" "__xa_b_fx>="
     "__xa_b_fx<" "__xa_fixp" "__xa_b_numberp" "__xa_b_>=" "__xa_b_<" "__xa_b_<=" "__xa_b_fxand"
     "__xa_b_fxshr" "__xa_b_null" "__xa_b_f64p" "__xa_b_stringp" "__xa_b_symbolp" "__xa_b_pairp"
-    "__xa_b_not"
+    "__xa_b_not" "__xa_b_=" "__xa_b_+" "__xa_b_*" "__xa_b_fx-" "__xa_b_fxmod" "__xa_b_fx/"
     "__xa_b_functionp" "__xa_b_mapp" "__xa_b_slicep" "__xa_b_strbufp" "__xa_b_pidp" "__xa_b_futurep"
     "__xa_b_i64-vecp" "__xa_b_f64-vecp" "__xa_b_f32-vecp" "__xa_b_i32-vecp" "__xa_b_u8-vecp"
     "__xa_b_len" "__xa_b_map-has" "__xa_b_map-get" "__xa_b_map-len" "__xa_b_fx+"

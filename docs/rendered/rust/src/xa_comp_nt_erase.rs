@@ -564,20 +564,28 @@ pub fn xa_nte_cmod_with(mod_: Val, ft: Val, st: Val) -> Val {
     xa_cmod_set_typtbl(mod1, vec![ft1, xa_nte_st0(st)])
 }
 
-/// Adds every symbol name occurring in a form tree (quoted data skipped) to set `acc`.
-pub fn xa_nte_syms(stk: Val, acc: Val) -> Val {
-    if stk.is_none() {
-        acc
-    } else if (symbolp(head(stk)) && (!head(stk).is_none())) {
-        xa_nte_syms(tail(stk), map_put(acc, string_downcase(head(stk).to_string()), true))
-    } else if pairp(head(stk)).is_none() {
-        xa_nte_syms(tail(stk), acc)
-    } else if (symbolp(head(head(stk))) && (head(head(stk)).to_string() == "quote")) {
-        xa_nte_syms(tail(stk), acc)
-    } else if al_truthy(&(xa_proper_list_p(head(stk)))) {
-        xa_nte_syms(xa_rev_prepend(head(stk), tail(stk)), acc)
+/// Adds every symbol name occurring in the forms of proper list `cur` (quoted data skipped) to set `acc`, keeping
+/// the pending list tails on `stk` so a nested list costs one cons instead of one per element.
+pub fn xa_nte_syms(cur: Val, stk: Val, acc: Val) -> Val {
+    if (!pairp(cur)) {
+        if stk.is_none() {
+            acc
+        } else {
+            xa_nte_syms(head(stk), tail(stk), acc)
+        }
     } else {
-        xa_nte_syms(tail(stk), acc)
+        let e = head(cur);
+        if (symbolp(e) && (!e.is_none())) {
+            xa_nte_syms(tail(cur), stk, map_put(acc, string_downcase(e.to_string()), true))
+        } else if pairp(e).is_none() {
+            xa_nte_syms(tail(cur), stk, acc)
+        } else if (symbolp(head(e)) && (head(e).to_string() == "quote")) {
+            xa_nte_syms(tail(cur), stk, acc)
+        } else if al_truthy(&(xa_proper_list_p(e))) {
+            xa_nte_syms(e, (if tail(cur).is_none() { stk } else { cons(tail(cur), stk) }), acc)
+        } else {
+            xa_nte_syms(tail(cur), stk, acc)
+        }
     }
 }
 
@@ -590,7 +598,7 @@ pub fn xa_nte_ref_syms(names: Val, funs: Val, hm: Val, acc: Val) -> Val {
         xa_nte_ref_syms(tail(names), funs, hm, if (al_truthy(&(xa_sb_has_p(head(names), hm))) || pairp(frec).is_none()) {
             acc
         } else {
-            xa_nte_syms(vec![nth(3, frec)], acc)
+            xa_nte_syms(vec![nth(3, frec)], None, acc)
         })
     }
 }
@@ -598,7 +606,7 @@ pub fn xa_nte_ref_syms(names: Val, funs: Val, hm: Val, acc: Val) -> Val {
 /// Function order without the erased helpers nothing references any more (exported helpers stay), so an erased
 /// program carries no dead wrapper functions.
 pub fn xa_nte_live_ord(names: Val, funs: Val, hm: Val, tops: Val, exps: Val) -> Val {
-    let refs = xa_nte_ref_syms(names, funs, hm, xa_nte_syms(vec![tops], HashMap::new()));
+    let refs = xa_nte_ref_syms(names, funs, hm, xa_nte_syms(vec![tops], None, HashMap::new()));
     xa_nte_live_ord_loop(names, hm, refs, exps, None)
 }
 
@@ -693,22 +701,29 @@ pub fn xa_nte_ft_left(ks: Val, ft: Val) -> Val {
     }
 }
 
-/// True when an expression tree still holds a cast.
-pub fn xa_nte_cast_left_p(stk: Val) -> Val {
-    if stk.is_none() {
-        None
-    } else if pairp(head(stk)).is_none() {
-        xa_nte_cast_left_p(tail(stk))
-    } else if (symbolp(head(head(stk))) && (head(head(stk)).to_string() == "quote")) {
-        xa_nte_cast_left_p(tail(stk))
-    } else if (symbolp(head(head(stk))) &&
-        (!head(head(stk)).is_none()) &&
-        al_truthy(&(xa_nt_cast_head_p(head(head(stk)).to_string())))) {
-        true
-    } else if al_truthy(&(xa_proper_list_p(head(stk)))) {
-        xa_nte_cast_left_p(xa_rev_prepend(head(stk), tail(stk)))
+/// True when a form of proper list `cur` still holds a cast (quoted data skipped); pending list tails wait on `stk`,
+/// so the walk conses once per nested list and converts each head symbol to a string once.
+pub fn xa_nte_cast_left_p(cur: Val, stk: Val) -> Val {
+    if (!pairp(cur)) {
+        if stk.is_none() {
+            None
+        } else {
+            xa_nte_cast_left_p(head(stk), tail(stk))
+        }
+    } else if pairp(head(cur)).is_none() {
+        xa_nte_cast_left_p(tail(cur), stk)
     } else {
-        xa_nte_cast_left_p(tail(stk))
+        let e = head(cur);
+        let hs = (if (symbolp(head(e)) && (!head(e).is_none())) { head(e).to_string() } else { None });
+        if (hs == "quote") {
+            xa_nte_cast_left_p(tail(cur), stk)
+        } else if (al_truthy(&(hs)) && al_truthy(&(xa_nt_cast_head_p(hs)))) {
+            true
+        } else if al_truthy(&(xa_proper_list_p(e))) {
+            xa_nte_cast_left_p(e, (if tail(cur).is_none() { stk } else { cons(tail(cur), stk) }))
+        } else {
+            xa_nte_cast_left_p(tail(cur), stk)
+        }
     }
 }
 
@@ -718,7 +733,7 @@ pub fn xa_nte_fn_cast_left(names: Val, funs: Val) -> Val {
         None
     } else if al_truthy(&({
         let frec = xa_sb_get_val(head(names), funs);
-        (if pairp(frec) { xa_nte_cast_left_p(vec![nth(3, frec)]) } else { None })
+        (if pairp(frec) { xa_nte_cast_left_p(vec![nth(3, frec)], None) } else { None })
     })) {
         head(names)
     } else {

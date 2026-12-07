@@ -357,15 +357,18 @@
          (mod1 (xa-cmod-with-v mod (put (put (put (put v 0 funs) 1 ord) 4 ntops) 17 (if (null fix) fix (xa-nte-code fix st))))))
     (xa-cmod-set-typtbl mod1 (list ft1 (xa-nte-st0 st)))))
 
-;; Adds every symbol name occurring in a form tree (quoted data skipped) to set `acc`.
-(def xa-nte-syms (stk acc)
-  (cond
-    ((null stk) acc)
-    ((and (symbolp (car stk)) (not (null (car stk)))) (xa-nte-syms (cdr stk) (put acc (string-downcase (str (car stk))) t)))
-    ((null (pairp (car stk))) (xa-nte-syms (cdr stk) acc))
-    ((and (symbolp (car (car stk))) (equal (str (car (car stk))) "quote")) (xa-nte-syms (cdr stk) acc))
-    ((xa-proper-list-p (car stk)) (xa-nte-syms (xa-rev-prepend (car stk) (cdr stk)) acc))
-    (t (xa-nte-syms (cdr stk) acc))))
+;; Adds every symbol name occurring in the forms of proper list `cur` (quoted data skipped) to set `acc`, keeping
+;; the pending list tails on `stk` so a nested list costs one cons instead of one per element.
+(def xa-nte-syms (cur stk acc)
+  (if (not (pairp cur))
+    (if (null stk) acc (xa-nte-syms (car stk) (cdr stk) acc))
+    (let ((e (car cur)))
+      (cond
+        ((and (symbolp e) (not (null e))) (xa-nte-syms (cdr cur) stk (put acc (string-downcase (str e)) t)))
+        ((null (pairp e)) (xa-nte-syms (cdr cur) stk acc))
+        ((and (symbolp (car e)) (equal (str (car e)) "quote")) (xa-nte-syms (cdr cur) stk acc))
+        ((xa-proper-list-p e) (xa-nte-syms e (if (null (cdr cur)) stk (cons (cdr cur) stk)) acc))
+        (t (xa-nte-syms (cdr cur) stk acc))))))
 
 ;; Symbols referenced by the bodies of the non-helper functions of `names`.
 (def xa-nte-ref-syms (names funs hm acc)
@@ -373,12 +376,12 @@
     acc
     (let ((frec (xa-sb-get-val (car names) funs)))
       (xa-nte-ref-syms (cdr names) funs hm
-        (if (or (xa-sb-has-p (car names) hm) (null (pairp frec))) acc (xa-nte-syms (list (nth 3 frec)) acc))))))
+        (if (or (xa-sb-has-p (car names) hm) (null (pairp frec))) acc (xa-nte-syms (list (nth 3 frec)) nil acc))))))
 
 ;; Function order without the erased helpers nothing references any more (exported helpers stay), so an erased
 ;; program carries no dead wrapper functions.
 (def xa-nte-live-ord (names funs hm tops exps)
-  (let ((refs (xa-nte-ref-syms names funs hm (xa-nte-syms (list tops) (map)))))
+  (let ((refs (xa-nte-ref-syms names funs hm (xa-nte-syms (list tops) nil (map)))))
     (xa-nte-live-ord-loop names hm refs exps nil)))
 
 ;; Filter loop of `xa-nte-live-ord`.
@@ -438,22 +441,27 @@
     ((xa-nte-code-left-p (get ft (car ks))) (car ks))
     (t (xa-nte-ft-left (cdr ks) ft))))
 
-;; True when an expression tree still holds a cast.
-(def xa-nte-cast-left-p (stk)
+;; True when a form of proper list `cur` still holds a cast (quoted data skipped); pending list tails wait on `stk`,
+;; so the walk conses once per nested list and converts each head symbol to a string once.
+(def xa-nte-cast-left-p (cur stk)
   (cond
-    ((null stk) nil)
-    ((null (pairp (car stk))) (xa-nte-cast-left-p (cdr stk)))
-    ((and (symbolp (car (car stk))) (equal (str (car (car stk))) "quote")) (xa-nte-cast-left-p (cdr stk)))
-    ((and (symbolp (car (car stk))) (not (null (car (car stk)))) (xa-nt-cast-head-p (str (car (car stk))))) t)
-    ((xa-proper-list-p (car stk)) (xa-nte-cast-left-p (xa-rev-prepend (car stk) (cdr stk))))
-    (t (xa-nte-cast-left-p (cdr stk)))))
+    ((not (pairp cur)) (if (null stk) nil (xa-nte-cast-left-p (car stk) (cdr stk))))
+    ((null (pairp (car cur))) (xa-nte-cast-left-p (cdr cur) stk))
+    (t
+     (let* ((e (car cur))
+            (hs (if (and (symbolp (car e)) (not (null (car e)))) (str (car e)) nil)))
+       (cond
+         ((equal hs "quote") (xa-nte-cast-left-p (cdr cur) stk))
+         ((and hs (xa-nt-cast-head-p hs)) t)
+         ((xa-proper-list-p e) (xa-nte-cast-left-p e (if (null (cdr cur)) stk (cons (cdr cur) stk))))
+         (t (xa-nte-cast-left-p (cdr cur) stk)))))))
 
 ;; First function of `names` whose body still holds a cast, or nil.
 (def xa-nte-fn-cast-left (names funs)
   (cond
     ((null names) nil)
     ((let ((frec (xa-sb-get-val (car names) funs)))
-       (and (pairp frec) (xa-nte-cast-left-p (list (nth 3 frec)))))
+       (and (pairp frec) (xa-nte-cast-left-p (list (nth 3 frec)) nil)))
      (car names))
     (t (xa-nte-fn-cast-left (cdr names) funs))))
 

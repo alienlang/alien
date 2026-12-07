@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -86,7 +86,7 @@ pub fn xa_nt_import_aliases(forms: Val, acc: Val) -> Val {
 pub fn xa_nt_any_top_p(forms: Val) -> Val {
     if pairp(forms).is_none() {
         None
-    } else if al_truthy(&(xa_nt_head_any_p(xa_nt_head_name(head(forms))))) {
+    } else if al_truthy(&(xa_nt_head_any_p(xa_nt_head_cand(head(forms))))) {
         true
     } else {
         xa_nt_any_top_p(tail(forms))
@@ -97,9 +97,9 @@ pub fn xa_nt_any_top_p(forms: Val) -> Val {
 pub fn xa_nt_any_p(forms: Val) -> Val {
     if pairp(forms).is_none() {
         None
-    } else if al_truthy(&(xa_nt_head_any_p(xa_nt_head_name(head(forms))))) {
+    } else if al_truthy(&(xa_nt_head_any_p(xa_nt_head_cand(head(forms))))) {
         true
-    } else if ((xa_nt_head_name(head(forms)) == "module") &&
+    } else if ((xa_nt_head_cand(head(forms)) == "module") &&
         pairp(tail(head(forms))) &&
         al_truthy(&(xa_nt_any_top_p(tail(tail(head(forms))))))) {
         true
@@ -111,7 +111,7 @@ pub fn xa_nt_any_p(forms: Val) -> Val {
 /// Desugars every newtype declaration at top level and in module bodies; returns `forms` itself when none occurs.
 /// A declaration nested anywhere else raises message 9.
 pub fn xa_nt_desugar_forms(forms: Val) -> Val {
-    let _n = xa_nt_chk_nested(xa_nt_nested_roots(forms, None));
+    let _n = xa_nt_chk_nested(xa_nt_nested_roots(forms, None), None);
     if xa_nt_any_p(forms).is_none() {
         forms
     } else {
@@ -123,11 +123,11 @@ pub fn xa_nt_desugar_forms(forms: Val) -> Val {
 pub fn xa_nt_nested_roots(forms: Val, acc: Val) -> Val {
     if pairp(forms).is_none() {
         acc
-    } else if ((xa_nt_head_name(head(forms)) == "module") &&
+    } else if ((xa_nt_head_cand(head(forms)) == "module") &&
         pairp(tail(head(forms))) &&
         al_truthy(&(xa_proper_list_p(head(forms))))) {
         xa_nt_nested_roots(xa_rev_prepend(tail(tail(head(forms))), tail(forms)), acc)
-    } else if al_truthy(&(xa_nt_head_any_p(xa_nt_head_name(head(forms))))) {
+    } else if al_truthy(&(xa_nt_head_any_p(xa_nt_head_cand(head(forms))))) {
         xa_nt_nested_roots(tail(forms), acc)
     } else if (pairp(head(forms)) && al_truthy(&(xa_proper_list_p(head(forms))))) {
         xa_nt_nested_roots(tail(forms), xa_rev_prepend(tail(head(forms)), acc))
@@ -147,26 +147,48 @@ pub fn xa_nt_case_bodies(cls: Val, stk: Val) -> Val {
     }
 }
 
-/// Explicit-stack walk raising message 9 on a `newtype`-headed form below declaration position (quoted data skipped).
-pub fn xa_nt_chk_nested(stk: Val) -> Val {
-    if stk.is_none() {
-        true
-    } else if pairp(head(stk)).is_none() {
-        xa_nt_chk_nested(tail(stk))
-    } else if al_truthy(&(xa_str_in(xa_nt_head_name(head(stk)), "quote", "quasiquote"))) {
-        xa_nt_chk_nested(tail(stk))
-    } else if ((xa_nt_head_name(head(stk)) == "case") &&
-        pairp(tail(head(stk))) &&
-        al_truthy(&(xa_proper_list_p(head(stk))))) {
-        xa_nt_chk_nested(cons(nth(1, head(stk)), xa_nt_case_bodies(tail(tail(head(stk))), tail(stk))))
-    } else if (al_truthy(&(xa_nt_head_any_p(xa_nt_head_name(head(stk))))) &&
-        pairp(tail(head(stk))) &&
-        pairp(tail(tail(head(stk))))) {
-        xa_nt_nested_err()
-    } else if al_truthy(&(xa_proper_list_p(head(stk)))) {
-        xa_nt_chk_nested(xa_rev_prepend(head(stk), tail(stk)))
+/// Downcased head name of a symbol-headed form when its byte length could spell a head the declaration walks test
+/// (`case`, `quote`, `module`, `newtype`, `quasiquote` or `<alias>/newtype`), else nil, so most forms skip the downcase.
+pub fn xa_nt_head_cand(f: Val) -> Val {
+    if (pairp(f) && symbolp(head(f)) && (!head(f).is_none())) {
+        let s = head(f).to_string();
+        let n = s.len();
+        if (((n >= 4) && (n <= 7)) || (n == 10) || ((n > 8) && (al_at(s, (n - 8)) == 47))) {
+            string_downcase(s)
+        } else {
+            None
+        }
     } else {
-        xa_nt_chk_nested(tail(stk))
+        None
+    }
+}
+
+/// Raises message 9 on a `newtype`-headed form below declaration position (quoted data skipped), walking proper-list
+/// tails `cur` with a stack of pending tails so a nested list costs one cons instead of one per element.
+pub fn xa_nt_chk_nested(cur: Val, stk: Val) -> Val {
+    if (!pairp(cur)) {
+        if stk.is_none() {
+            true
+        } else {
+            xa_nt_chk_nested(head(stk), tail(stk))
+        }
+    } else if (!pairp(head(cur))) {
+        xa_nt_chk_nested(tail(cur), stk)
+    } else {
+        let e = head(cur);
+        let hn = xa_nt_head_cand(e);
+        let stk2 = (if tail(cur).is_none() { stk } else { cons(tail(cur), stk) });
+        if al_truthy(&(xa_str_in(hn, "quote", "quasiquote"))) {
+            xa_nt_chk_nested(tail(cur), stk)
+        } else if ((hn == "case") && pairp(tail(e)) && al_truthy(&(xa_proper_list_p(e)))) {
+            xa_nt_chk_nested(cons(nth(1, e), xa_nt_case_bodies(tail(tail(e)), None)), stk2)
+        } else if (al_truthy(&(xa_nt_head_any_p(hn))) && pairp(tail(e)) && pairp(tail(tail(e)))) {
+            xa_nt_nested_err()
+        } else if al_truthy(&(xa_proper_list_p(e))) {
+            xa_nt_chk_nested(e, stk2)
+        } else {
+            xa_nt_chk_nested(tail(cur), stk)
+        }
     }
 }
 
