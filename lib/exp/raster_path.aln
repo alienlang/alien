@@ -381,24 +381,7 @@
            ((PClose)
             (count-edges-loop (cdr cmds) sx sy sx sy nil tol cap (if has-sub (fx+ tot 1) tot)))))))
 
-  ;; Folds one edge's extent [lo, hi] into header slots s (minimum) and s + 2 (maximum), keeping exactly the
-  ;; f64-min / f64-max results (an old bound survives only when strictly better); first sets both outright.
-  (defmacro bbox-lohi! (ebuf s lo hi first)
-    `(let ((blo ,lo) (bhi ,hi) (bs ,s))
-       (if ,first
-         (f64-vec-set (f64-vec-set ,ebuf bs blo) (fx+ bs 2) bhi)
-         (let (((bb !f64-vec) (if (f64< (f64-vec-ref ,ebuf bs) blo) ,ebuf (f64-vec-set ,ebuf bs blo))))
-           (if (f64> (f64-vec-ref bb (fx+ bs 2)) bhi) bb (f64-vec-set bb (fx+ bs 2) bhi))))))
-
-  ;; Folds the extent of a and b along one axis into slots s / s + 2 with f64-min (a < b ? a : b) and
-  ;; f64-max (a > b ? a : b) semantics, branching instead of joining f64 values.
-  (def- bbox-axis! ((ebuf !f64-vec) (s i64) (a f64) (b f64) (first bool)) -> !f64-vec
-    (cond
-      ((f64< a b) (bbox-lohi! ebuf s a b first))
-      ((f64> a b) (bbox-lohi! ebuf s b a first))
-      (t (bbox-lohi! ebuf s b b first))))
-
-  ;; Appends one non-horizontal edge (ax, ay) -> (bx, by) into packed affine ebuf, updating header slots 0..4.
+  ;; Writes one non-horizontal edge (ax, ay) -> (bx, by) at slot k of ebuf and returns updated count in ebuf[0].
   (def- emit-edge! ((ebuf !f64-vec) (ax f64) (ay f64) (bx f64) (by f64)) -> !f64-vec
     (if (f64= ay by)
       ebuf
@@ -407,46 +390,88 @@
              ((ebuf !f64-vec) (f64-vec-set ebuf base ax))
              ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 1) ay))
              ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 2) bx))
-             ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) by))
-             ((ebuf !f64-vec) (f64-vec-set ebuf 0 (f64 (fx+ k 1))))
-             ((ebuf !f64-vec) (bbox-axis! ebuf 1 ax bx (fx= k 0))))
-        (bbox-axis! ebuf 2 ay by (fx= k 0)))))
+             ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) by)))
+        (f64-vec-set ebuf 0 (f64 (fx+ k 1))))))
 
-  ;; Flattens a quadratic Bezier directly into packed ebuf using n uniform chord steps.
-  (def- emit-quad-edges! ((ebuf !f64-vec) (x0 f64) (y0 f64) (cx f64) (cy f64) (x1 f64) (y1 f64)
-                          (px f64) (py f64) (i i64) (n i64)) -> !f64-vec
+  ;; Flattens a quadratic Bezier directly into packed ebuf using n uniform chord steps, keeping edge count k in i64.
+  (def- emit-quad-edges! ((ebuf !f64-vec) (k i64) (i i64) (n i64)
+                          (x0 f64) (y0 f64) (cx f64) (cy f64) (x1 f64) (y1 f64)
+                          (px f64) (py f64)) -> !f64-vec
     (if (fx> i n)
-      ebuf
+      (f64-vec-set ebuf 0 (f64 k))
       (let* ((t1 (if (fx= i n) 1.0 (f64/ (f64 i) (f64 n))))
              (u (f64- 1.0 t1))
              (nx (f64+ (f64+ (f64* (f64* u u) x0) (f64* (f64* 2.0 (f64* u t1)) cx)) (f64* (f64* t1 t1) x1)))
-             (ny (f64+ (f64+ (f64* (f64* u u) y0) (f64* (f64* 2.0 (f64* u t1)) cy)) (f64* (f64* t1 t1) y1)))
-             ((ebuf !f64-vec) (emit-edge! ebuf px py nx ny)))
-        (emit-quad-edges! ebuf x0 y0 cx cy x1 y1 nx ny (fx+ i 1) n))))
+             (ny (f64+ (f64+ (f64* (f64* u u) y0) (f64* (f64* 2.0 (f64* u t1)) cy)) (f64* (f64* t1 t1) y1))))
+        (if (f64= py ny)
+          (emit-quad-edges! ebuf k (fx+ i 1) n x0 y0 cx cy x1 y1 nx ny)
+          (let* ((base (fx+ 5 (fxshl k 2)))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf base px))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 1) py))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 2) nx))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) ny)))
+            (emit-quad-edges! ebuf (fx+ k 1) (fx+ i 1) n x0 y0 cx cy x1 y1 nx ny))))))
 
-  ;; Flattens a cubic Bezier directly into packed ebuf using n uniform chord steps.
-  (def- emit-cubic-edges! ((ebuf !f64-vec) (x0 f64) (y0 f64) (c1x f64) (c1y f64) (c2x f64) (c2y f64)
-                           (x1 f64) (y1 f64) (px f64) (py f64) (i i64) (n i64)) -> !f64-vec
+  ;; Flattens a cubic Bezier directly into packed ebuf using n uniform chord steps, keeping edge count k in i64.
+  (def- emit-cubic-edges! ((ebuf !f64-vec) (k i64) (i i64) (n i64)
+                           (x0 f64) (y0 f64) (c1x f64) (c1y f64) (c2x f64) (c2y f64)
+                           (x1 f64) (y1 f64) (px f64) (py f64)) -> !f64-vec
     (if (fx> i n)
-      ebuf
+      (f64-vec-set ebuf 0 (f64 k))
       (let* ((t1 (if (fx= i n) 1.0 (f64/ (f64 i) (f64 n))))
              (u (f64- 1.0 t1))
              (u2 (f64* u u)) (u3 (f64* u2 u))
              (t2 (f64* t1 t1)) (t3 (f64* t2 t1))
              (b1 (f64* 3.0 (f64* u2 t1))) (b2 (f64* 3.0 (f64* u t2)))
              (nx (f64+ (f64+ (f64* u3 x0) (f64* b1 c1x)) (f64+ (f64* b2 c2x) (f64* t3 x1))))
-             (ny (f64+ (f64+ (f64* u3 y0) (f64* b1 c1y)) (f64+ (f64* b2 c2y) (f64* t3 y1))))
-             ((ebuf !f64-vec) (emit-edge! ebuf px py nx ny)))
-        (emit-cubic-edges! ebuf x0 y0 c1x c1y c2x c2y x1 y1 nx ny (fx+ i 1) n))))
+             (ny (f64+ (f64+ (f64* u3 y0) (f64* b1 c1y)) (f64+ (f64* b2 c2y) (f64* t3 y1)))))
+        (if (f64= py ny)
+          (emit-cubic-edges! ebuf k (fx+ i 1) n x0 y0 c1x c1y c2x c2y x1 y1 nx ny)
+          (let* ((base (fx+ 5 (fxshl k 2)))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf base px))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 1) py))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 2) nx))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) ny)))
+            (emit-cubic-edges! ebuf (fx+ k 1) (fx+ i 1) n x0 y0 c1x c1y c2x c2y x1 y1 nx ny))))))
 
-  ;; Wraps a completed affine edge buffer into an immutable Edges struct.
+  ;; Single-pass #505-BCE bounding-box scan over packed edges ebuf[i .. end), keeping min/max in 4 raw XMM registers
+  ;; and populating header bbox slots data[1..4] before returning Edges.
+  (def- edges-bbox-loop ((ebuf !f64-vec) (cnt i64) (i i64) (end i64)
+                         (mnx f64) (mny f64) (mxx f64) (mxy f64)) -> Edges
+    (if (fx>= i end)
+      (let* (((ebuf !f64-vec) (f64-vec-set ebuf 1 mnx))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 2 mny))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 3 mxx))
+             ((ebuf !f64-vec) (f64-vec-set ebuf 4 mxy)))
+        (make-edges ebuf cnt mnx mny mxx mxy))
+      (let* ((x0 (f64-vec-ref ebuf i))
+             (y0 (f64-vec-ref ebuf (fx+ i 1)))
+             (x1 (f64-vec-ref ebuf (fx+ i 2)))
+             (y1 (f64-vec-ref ebuf (fx+ i 3)))
+             (lox (if (f64< x0 x1) x0 x1))
+             (hix (if (f64> x0 x1) x0 x1))
+             (loy (if (f64< y0 y1) y0 y1))
+             (hiy (if (f64> y0 y1) y0 y1)))
+        (edges-bbox-loop ebuf cnt (fx+ i 4) end
+                         (if (f64< mnx lox) mnx lox)
+                         (if (f64< mny loy) mny loy)
+                         (if (f64> mxx hix) mxx hix)
+                         (if (f64> mxy hiy) mxy hiy)))))
+
+  ;; Wraps a completed affine edge buffer into an immutable Edges struct, computing exact bbox in one BCE pass.
   (def- finalize-edges ((ebuf !f64-vec)) -> Edges
-    (let ((cnt (f64->int (f64-vec-ref ebuf 0)))
-          (mnx (f64-vec-ref ebuf 1))
-          (mny (f64-vec-ref ebuf 2))
-          (mxx (f64-vec-ref ebuf 3))
-          (mxy (f64-vec-ref ebuf 4)))
-      (make-edges ebuf cnt mnx mny mxx mxy)))
+    (let ((cnt (f64->int (f64-vec-ref ebuf 0))))
+      (if (fx<= cnt 0)
+        (make-edges ebuf 0 0.0 0.0 0.0 0.0)
+        (let* ((x0 (f64-vec-ref ebuf 5))
+               (y0 (f64-vec-ref ebuf 6))
+               (x1 (f64-vec-ref ebuf 7))
+               (y1 (f64-vec-ref ebuf 8)))
+          (edges-bbox-loop ebuf cnt 9 (fx+ 5 (fxshl cnt 2))
+                           (if (f64< x0 x1) x0 x1)
+                           (if (f64< y0 y1) y0 y1)
+                           (if (f64> x0 x1) x0 x1)
+                           (if (f64> y0 y1) y0 y1))))))
 
   ;; Pass 2: fills pre-sized packed ebuf directly with zero intermediate consing.
   (def- fill-edges-loop ((cmds (list PathCmd)) (cx f64) (cy f64) (sx f64) (sy f64)
@@ -462,11 +487,13 @@
            (fill-edges-loop (cdr cmds) x y sx sy t tol ebuf)))
         ((PQuad qx qy x y)
          (let* ((n (quad-steps cx cy qx qy x y tol))
-                ((ebuf !f64-vec) (emit-quad-edges! ebuf cx cy qx qy x y cx cy 1 n)))
+                (k (f64->int (f64-vec-ref ebuf 0)))
+                ((ebuf !f64-vec) (emit-quad-edges! ebuf k 1 n cx cy qx qy x y cx cy)))
            (fill-edges-loop (cdr cmds) x y sx sy t tol ebuf)))
         ((PCubic c1x c1y c2x c2y x y)
          (let* ((n (cubic-steps cx cy c1x c1y c2x c2y x y tol))
-                ((ebuf !f64-vec) (emit-cubic-edges! ebuf cx cy c1x c1y c2x c2y x y cx cy 1 n)))
+                (k (f64->int (f64-vec-ref ebuf 0)))
+                ((ebuf !f64-vec) (emit-cubic-edges! ebuf k 1 n cx cy c1x c1y c2x c2y x y cx cy)))
            (fill-edges-loop (cdr cmds) x y sx sy t tol ebuf)))
         ((PArc _ _ _ _ _ x y)
          (let (((ebuf !f64-vec) (emit-edge! ebuf cx cy x y)))
@@ -619,14 +646,21 @@
       (let ((n (subpath-n (car subs))))
         (count-sub-edges (cdr subs) (fx+ tot (if (fx>= n 2) n 0))))))
 
-  ;; Emits edges of one closed Subpath into packed affine ebuf.
-  (def- emit-one-sub! ((xs f64-vec) (ys f64-vec) (n i64) (i i64) (ebuf !f64-vec)) -> !f64-vec
+  ;; Emits edges of one closed Subpath into packed affine ebuf, carrying edge index k in i64 (#505 BCE on xs/ys).
+  (def- emit-one-sub! ((xs f64-vec) (ys f64-vec) (n i64) (i i64) (k i64) (ebuf !f64-vec)) -> !f64-vec
     (if (fx>= i n)
-      ebuf
+      (f64-vec-set ebuf 0 (f64 k))
       (let* ((j (if (fx= (fx+ i 1) n) 0 (fx+ i 1)))
-             ((ebuf !f64-vec) (emit-edge! ebuf (f64-vec-ref xs i) (f64-vec-ref ys i)
-                                               (f64-vec-ref xs j) (f64-vec-ref ys j))))
-        (emit-one-sub! xs ys n (fx+ i 1) ebuf))))
+             (ay (f64-vec-ref ys i))
+             (by (f64-vec-ref ys j)))
+        (if (f64= ay by)
+          (emit-one-sub! xs ys n (fx+ i 1) k ebuf)
+          (let* ((base (fx+ 5 (fxshl k 2)))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf base (f64-vec-ref xs i)))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 1) ay))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 2) (f64-vec-ref xs j)))
+                 ((ebuf !f64-vec) (f64-vec-set ebuf (fx+ base 3) by)))
+            (emit-one-sub! xs ys n (fx+ i 1) (fx+ k 1) ebuf))))))
 
   ;; Emits edges of all closed Subpaths into packed affine ebuf.
   (def- emit-subs-loop! ((subs (list Subpath)) (ebuf !f64-vec)) -> Edges
@@ -634,7 +668,8 @@
       (finalize-edges ebuf)
       (let* ((sp (car subs)) (n (subpath-n sp))
              ((ebuf !f64-vec) (if (fx< n 2) ebuf
-                                (emit-one-sub! (subpath-xs sp) (subpath-ys sp) n 0 ebuf))))
+                                (emit-one-sub! (subpath-xs sp) (subpath-ys sp) n 0
+                                               (f64->int (f64-vec-ref ebuf 0)) ebuf))))
         (emit-subs-loop! (cdr subs) ebuf))))
 
   ;; Converts closed Subpaths into packed Edges, enforcing RasterLimits.max-edges before allocation.
