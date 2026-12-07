@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 30 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 31 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -261,11 +261,45 @@ function xarT21BorView(ty, lang, kw, env, stbl) {
   }
 }
 
-/** Render a borrowed C++20 parameter type as `const T&`, keeping any trailing record block comment outside `&`. */
+/**
+ * Index of the first ` /* ` comment outside every `<...>` and `(...)` of rendered C++ type `b` (the trailing record
+ * or length note that must follow the `&`), or -1. Element comments such as `std::vector<AlMap /* record * />` stay put.
+ */
+// local
+/** @param {string} b @param {bigint} i @param {bigint} depth @returns {bigint} */
+function xarT21CppTopCmt(b, i, depth) {
+  if ((al_wrap((i + 1n)) >= al_len(b))) {
+    return -1n;
+  } else if (((al_at(b, i) === 47n) && (al_at(b, al_wrap((i + 1n))) === 42n))) {
+    if ((depth === 0n)) {
+      if (((i > 0n) && (al_at(b, al_wrap((i - 1n))) === 32n))) {
+        return al_wrap((i - 1n));
+      } else {
+        return i;
+      }
+    } else {
+      const e = stringFind(b, "*/", al_wrap((i + 2n)));
+      if ((e < 0n)) {
+        return -1n;
+      } else {
+        return xarT21CppTopCmt(b, al_wrap((e + 2n)), depth);
+      }
+    }
+  } else if (((al_at(b, i) === 60n) || (al_at(b, i) === 40n))) {
+    return xarT21CppTopCmt(b, al_wrap((i + 1n)), al_wrap((depth + 1n)));
+  } else if ((((al_at(b, i) === 62n) && (!((i > 0n) && (al_at(b, al_wrap((i - 1n))) === 45n)))) ||
+    (al_at(b, i) === 41n))) {
+    return xarT21CppTopCmt(b, al_wrap((i + 1n)), al_wrap((depth - 1n)));
+  } else {
+    return xarT21CppTopCmt(b, al_wrap((i + 1n)), depth);
+  }
+}
+
+/** Render a borrowed C++20 parameter type as `const T&`, keeping a trailing top-level block comment outside `&`. */
 /** @returns {string} */
 function xarT21BorViewCpp(ty, kw, env, stbl) {
   const b = xarCppRenderType(xarT21BorErase(ty), kw, env, stbl);
-  const cpos = stringFind(b, " /* ", 0n);
+  const cpos = xarT21CppTopCmt(b, 0n, 0n);
   if ((cpos >= 0n)) {
     return ("const " + al_sub(b, 0n, cpos) + "&" + al_sub(b, cpos, al_len(b)));
   } else {

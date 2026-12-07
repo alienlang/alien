@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 10 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 12 fns, 0 structs | 5 effectful]
 % effects: sys-exec=4
 -module(alien_mod).
 -export([xar_st_t18c_borrows/1]).
@@ -221,6 +221,42 @@ xar_t21b_run_cpp(Td, Cpp, Want) ->
             end
     end.
 
+%% C++20 fixture whose borrowed element types carry their own record/length comments inside template arguments.
+% local
+% -spec xar_t21b_cpp_nested_src() -> string().
+xar_t21b_cpp_nested_src() ->
+    ("(def- mk-k ((k i64)) -> (record (:k i64)) (map ':k k))\n" ++ "(def- nrec ((rs (&vec (record (:k i64))))) -> i64 (+ (len rs) (get (vec-ref rs 0) ':k)))\n" ++ "(def- nrec1 ((r (&record (:k i64)))) -> i64 (get r ':k))\n" ++ "(def- nopt ((os (&vec (? (record (:k i64)))))) -> i64 (len os))\n" ++ "(def- nlen ((vv (&vec (vec i64 3)))) -> i64 (len vv))\n" ++ "(def- nkey ((m (&map (record (:k i64)) i64))) -> i64 (len m))\n" ++ "(def- nfns ((fs (&vec (fn ((record (:k i64))) i64)))) -> i64 (len fs))\n" ++ "(def- nfix ((v (&vec i64 3))) -> i64 (len v))\n" ++ "(def run-bor () -> i64\n" ++ "  (let* (((rs (vec (record (:k i64)))) (vec (mk-k 5) (mk-k 6))))\n" ++ "    (+ (nrec rs) (nrec1 (mk-k 3)))))\n").
+
+%% A borrowed C++20 parameter is `const T&` around the whole type: the `&` goes before a top-level trailing comment
+%% only, never into a nested `std::vector<AlMap /* record */>` argument (which formed `std::vector<AlMap&>`).
+% local
+% !caps: (!io !fs !exec)
+% -spec xar_t21b_chk_cpp_nested(any()) -> boolean().
+xar_t21b_chk_cpp_nested(Td) ->
+    Src = xar_t21b_cpp_nested_src(),
+    Cpp = xar_st_m_rs(Src, al_cdr(xar_parse_lisp(Src)), "cpp", nil),
+    ShapeOk = case al_truthy(xar_has_all(
+        Cpp,
+        "const std::vector<AlMap /* record {:k: int64_t} */>& rs",
+        "const AlMap& /* record {:k: int64_t} */ r",
+        "const std::vector<std::optional<AlMap /* record {:k: int64_t} */>>& os",
+        "const std::vector<std::vector<int64_t> /* len=3 */>& vv",
+        "const std::unordered_map<AlMap /* record {:k: int64_t} */, int64_t>& m",
+        "const std::vector<std::function<int64_t(AlMap /* record {:k: int64_t} */)>>& fs",
+        "const std::vector<int64_t>& /* len=3 */ v"
+    )) of
+        true ->
+            ((not al_truthy(xar_str_contains_p(Cpp, "AlMap& /* record {:k: int64_t} */>"))) andalso
+                (not al_truthy(xar_str_contains_p(Cpp, "AlMap& /* record {:k: int64_t} */)"))) andalso
+                (not al_truthy(xar_str_contains_p(Cpp, "int64_t>& /* len=3 */>"))));
+        false -> nil
+    end,
+    case (not al_truthy(ShapeOk)) of
+        true -> print("  t21b-borrows cpp nested: a borrow `&` landed inside a template argument");
+        false -> nil
+    end,
+    case al_truthy(ShapeOk) of true -> xar_t21b_run_cpp(Td, Cpp, "10"); false -> nil end.
+
 %% Syntax/type-check the live Swift and Kotlin borrow views when their optional compilers exist, else emit `[SKIP]`.
 % local
 % !caps: (!io !fs !exec)
@@ -383,17 +419,22 @@ xar_st_t18c_borrows(Td) ->
         xar_st_m_rs(Sl, Fl, "swift", nil),
         xar_st_m_rs(Sl, Fl, "kotlin", nil)
     ),
+    NestOk = xar_t21b_chk_cpp_nested(Td),
     Ok = case al_truthy(POk) of
         true ->
-            case al_truthy(SOk) of true -> TcOk; false -> nil end;
+            case al_truthy(SOk) of
+                true ->
+                    case al_truthy(TcOk) of true -> NestOk; false -> nil end;
+                false -> nil
+            end;
         false -> nil
     end,
     xar_st_report(
         "t21b-borrow-views (9 views + compact + live toolchains)",
         Ok,
         case al_truthy(Ok) of
-            true -> "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, and live toolchains OK";
-            false -> ("primary=" ++ al_str(POk) ++ " secondary=" ++ al_str(SOk) ++ " toolchains=" ++ al_str(TcOk))
+            true -> "all 9 idiomatic &T views, compact round-trip, Rust &arg/re-lend/slice-idx, nested C++ const&, and live toolchains OK";
+            false -> ("primary=" ++ al_str(POk) ++ " secondary=" ++ al_str(SOk) ++ " toolchains=" ++ al_str(TcOk) ++ " cpp-nested=" ++ al_str(NestOk))
         end
     ).
 
