@@ -10,10 +10,23 @@
 
 **AlienDW (`exp.dw`)** is an opt-in, pure-by-default, formally verified columnar analytical warehouse and lakehouse (`lib/exp/dw/`, 43 modules, 35,044 LOC) built directly on Alien. It unifies:
 
-- **Native columnar lakehouse storage (`ALNDW1` / `ALNDWC1`) & direct-on-disk `io_uring` Parquet pushdown**: Immutable Castagnoli CRC32C-checksummed stripes (`<= 65,536` rows per stripe, fixed `2,048`-row vectorized chunks), per-stripe total-order zone maps, 256-bit split-block Bloom filters (SBBF), `PLAIN`/`DICT`/`RLE` encodings with `NONE`/`DEFLATE`/`LZ4`/`SNAPPY`/`ZSTD`/`LZMA` codecs, versioned MVCC snapshots, native Arrow IPC / Parquet codecs with **batched `io_uring` direct-on-disk Parquet pushdown** (`exp.dw.parquet_scan`: footer-only metadata, 3VL row-group pruning, byte-range column projection, ZSTD/Snappy, zero-copy `ChunkStrDict` decode), Apache Iceberg v2 metadata + hidden partition transforms (`year`/`month`/`day`/`bucket[N]`/`truncate[W]`) + Merge-on-Read positional/equality deletes + REST Catalog codec, and Raft-replicated S3 lakehouse catalogs with safe orphan GC.
-- **AlienQL (`AQL`)-only execution (vectorized, parallel, W^X sandboxed UDFs, streaming disk spill, WebAssembly edge & 8x A100 GPU)**: Compile-time typed schemas (`deftable`) and staged macros (`defquery-global-agg`, `defquery-direct-group`) sit side-by-side with full homoiconic **AlienQL (`exp.dw.aql`: `with` CTEs, `:having`, `:window`, `:distinct`, `union`/`intersect`/`except`, multi-key/semi/anti/left joins)** executed directly on a fused affine-FBIP vectorized & multi-core `pmap` physical engine (`exp.dw.aql_exec_{vec,agg,fast,par}`), W^X sandboxed native UDFs (`exp.dw.udf_jit`), streaming disk-spilling external HashAgg & Grace Join (`exp.dw.exec_spill`: 8M rows / 3M groups in **850 ms at 107.7 MB RSS** while DuckDB OOMs up to 128 MB), interactive/batch CLI/REPL (`tools/dw/alien_dw.aln`), `2.76 MiB` zero-dependency **`AlienDW-Wasm`** + AArch64 `--lib` C-ABI (`exp.dw.embed_wasm`), and **16 statically-verified Alien-S-GPU PTX kernels** scaling from 1x to 8x NVIDIA A100 GPUs (**1B rows in `1.86-8.76 ms`**, **10B-row 480 GB out-of-VRAM streaming**, and zero-copy GPU VRAM OLAP->Alien-ML SGD & 2-layer ReLU MLP training).
-- **SQL strictly for rendering (`exp.dw.sql_render`) & native binary `ALNR` RPC**: AlienDW executes **AlienQL (`AQL`) only** (zero SQL parsing/execution and zero legacy PGWire surface). When exporting schemas or queries to external databases, pure `--caps none --strict-types` `exp.dw.sql_render` projects typed `DwSchema` DDL and `DwPlan` queries into SQLi-immune parameterized PostgreSQL / DuckDB / SQLite SQL (`$1` / `?1`). Network access uses native authenticated binary `ALNR` RPC and HTTP `/query/aql` returning CSV or Arrow IPC streams (`exp.dw.server_wire`).
-- **Zero-ETL AlienDB bridge & Zero-Copy GPU/CPU Alien-ML integration**: Directly adopts immutable `exp.db` `DbSnap` / `ColSegment` tables (`92.3×` speedup) and transaction-framed CDC delete vectors (`exp.dw.db_bridge`, `exp.dw.db_cdc_actor`: `154.6k` OLTP tx/s + `2.5k` OLAP rollups/s), shares `2,048`-row CPU `f32-vec` chunks (`exp.dw.ml_bridge`), and packs GPU VRAM OLAP columns straight into `exp.ml` CUDA kernels with zero PCIe round-trip (`exp.dw.gpu_ml_bridge`).
+- **Native columnar lakehouse storage (`ALNDW1` / `ALNDWC1`) & direct-on-disk `io_uring` Parquet pushdown**:
+  - Immutable Castagnoli CRC32C-checksummed stripes (`<= 65,536` rows per stripe, fixed `2,048`-row vectorized chunks), per-stripe total-order zone maps, and 256-bit split-block Bloom filters (SBBF).
+  - `PLAIN`/`DICT`/`RLE` encodings (`NONE`/`DEFLATE`/`LZ4`/`SNAPPY`/`ZSTD`/`LZMA` codecs), versioned MVCC snapshots, and native Arrow IPC / Parquet codecs.
+  - **Batched `io_uring` direct-on-disk Parquet pushdown** (`exp.dw.parquet_scan`): footer-only metadata, 3VL row-group pruning, byte-range column projection, ZSTD/Snappy, and zero-copy `ChunkStrDict` decode.
+  - Apache Iceberg v2 metadata + hidden partition transforms (`year`/`month`/`day`/`bucket[N]`/`truncate[W]`) + Merge-on-Read positional/equality deletes + REST Catalog codec, plus Raft-replicated S3 lakehouse catalogs with safe orphan GC.
+- **AlienQL (`AQL`)-only execution (vectorized, parallel, W^X sandboxed UDFs, streaming disk spill, WebAssembly edge & 8x A100 GPU)**:
+  - Compile-time typed schemas (`deftable`) and staged macros (`defquery-global-agg`, `defquery-direct-group`) sit beside full homoiconic **AlienQL (`exp.dw.aql`)** (`with` CTEs, `:having`, `:window`, `:distinct`, `union`/`intersect`/`except`, multi-key/semi/anti/left joins).
+  - Executes on a fused affine-FBIP vectorized & multi-core `pmap` physical engine (`exp.dw.aql_exec_{vec,agg,fast,par}`), with W^X sandboxed native UDFs (`exp.dw.udf_jit`), interactive/batch CLI/REPL (`tools/dw/alien_dw.aln`), and `2.76 MiB` zero-dependency **`AlienDW-Wasm`** + AArch64 `--lib` C-ABI (`exp.dw.embed_wasm`).
+  - Streaming disk-spilling external HashAgg & Grace Join (`exp.dw.exec_spill`: 8M rows / 3M groups in **850 ms at 107.7 MB RSS** while DuckDB OOMs up to 128 MB).
+  - Runs **16 statically-verified Alien-S-GPU PTX kernels** scaling from 1x to 8x NVIDIA A100 GPUs (**1B rows in `1.86-8.76 ms`**, **10B-row 480 GB out-of-VRAM streaming**, and zero-copy GPU VRAM OLAP->Alien-ML SGD & 2-layer ReLU MLP training).
+- **SQL strictly for rendering (`exp.dw.sql_render`) & native binary `ALNR` RPC**:
+  - AlienDW executes **AlienQL (`AQL`) only** (zero SQL parsing/execution and zero legacy PGWire surface).
+  - For exporting schemas or queries to external databases, pure `--caps none --strict-types` `exp.dw.sql_render` projects typed `DwSchema` DDL and `DwPlan` queries into SQLi-immune parameterized PostgreSQL / DuckDB / SQLite SQL (`$1` / `?1`).
+  - Network access uses native authenticated binary `ALNR` RPC and HTTP `/query/aql` returning CSV or Arrow IPC streams (`exp.dw.server_wire`).
+- **Zero-ETL AlienDB bridge & Zero-Copy GPU/CPU Alien-ML integration**:
+  - Directly adopts immutable `exp.db` `DbSnap` / `ColSegment` tables (`92.3×` speedup) and transaction-framed CDC delete vectors (`exp.dw.db_bridge`, `exp.dw.db_cdc_actor`: `154.6k` OLTP tx/s + `2.5k` OLAP rollups/s).
+  - Shares `2,048`-row CPU `f32-vec` chunks (`exp.dw.ml_bridge`) and packs GPU VRAM OLAP columns straight into `exp.ml` CUDA kernels with zero PCIe round-trip (`exp.dw.gpu_ml_bridge`).
 - **Zero core Alien bloat**: Lives strictly under `lib/exp/dw/`, adding zero bytes to default Alien binaries that do not import it.
 
 For full binary format layouts, commit/recovery state machines, arithmetic specifications, and the multi-milestone roadmap, see the **[AlienDW Design Specification](ALIEN-DW-DESIGN.md)**.
@@ -49,7 +62,9 @@ build/alien-run --lib-dir lib bench/verify/run_verify.aln --verify-acr-file benc
 
 ## 2. Quick Example: Typed Table, Staged Aggregation & AlienQL on One Table
 
-Save the pure `--strict-types --caps none` program below as `dw_demo.aln`. It defines a typed `sales` table with `deftable`, compiles a monomorphic grouped aggregation (`rev-by-region`) directly over packed columnar vectors with `defquery-direct-group`, runs the equivalent dynamic **AlienQL (`AQL`)** query over the exact same `DwTable` via `dw-aql-query`, and renders a parameterized PostgreSQL export string via `dw-render-query` (SQL strictly for rendering!):
+Save the pure `--strict-types --caps none` program below as `dw_demo.aln`. It defines a typed `sales` table with `deftable` and compiles a monomorphic grouped aggregation (`rev-by-region`) over packed columnar vectors with `defquery-direct-group`.
+
+It then runs the equivalent dynamic **AlienQL (`AQL`)** query over the exact same `DwTable` via `dw-aql-query`, and supports rendering a parameterized PostgreSQL export string via `dw-render-query` (SQL strictly for rendering!):
 
 ```lisp
 (import result :as res)
@@ -118,62 +133,74 @@ Both the compile-time staged query (`rev-by-region`) and dynamic AlienQL (`dw-aq
 
 All 40 checked-in modules under [`lib/exp/dw/`](../lib/exp/dw/) split cleanly between a pure `--caps none --strict-types` analytical core and thin effectful shells for multicore execution, local/cloud storage, `ALNR` wire servers, disk spilling, W^X sandboxed UDFs, and multi-GPU CUDA execution:
 
-| Module | Purity / Effects | Responsibility |
-|---|---|---|
-| [`lib/exp/dw/schema.aln`](../lib/exp/dw/schema.aln) | Pure (`--caps none`) | `DwType`, `DwSchema` (`u60` schema hash), `DwVal`, `DwExecConfig`, exact 117-bit `IntSum117`, 3-limb checked `DwDec64`, canonical float total order, `SafeNeumaier` summation, and `8 x 256` `u56` tabulation SBBF hashing. |
-| [`lib/exp/dw/column.aln`](../lib/exp/dw/column.aln) | Pure (`--caps none`) | `2,048`-row `DwChunk`, `DwColChunk` packed vectors, 56-bit validity bitmaps, total-order `DwZoneMap` (`IntZone`, `FltZone`, `StrZone`), persisted 256-bit `DwSbbf`, `DwStripe`, and `DwTable`. |
-| [`lib/exp/dw/format.aln`](../lib/exp/dw/format.aln) | Pure (`--caps none`) | `ALNDW1` stripe codec (`PLAIN`/`DICT`/`RLE`, `NONE`/`DEFLATE`, Castagnoli CRC32C), `ALNDVD1` canonical delete-vector codec, `ALNDWC1` MVCC manifest codec, and `TrustWarehouse` / `TrustUntrusted` validation. |
-| [`lib/exp/dw/plan.aln`](../lib/exp/dw/plan.aln) | Pure (`--caps none`) | Typed `DwPlan` relational algebra ADT (`Scan`, `Filter`, `Project`, `HashAgg`, `HashJoin`, `AsofJoin`, `Sort`, `Limit`) and 3VL/bag optimizer (`dw-optimize-plan`). |
-| [`lib/exp/dw/query_dsl.aln`](../lib/exp/dw/query_dsl.aln) | Pure (`--caps none`) | Hygienic staged macros (`deftable`, `defquery-global-agg`, `defquery-direct-group`) with `O(1)` schema-hash guards, zone-map stripe skipping, and promotion-safe per-morsel merges. |
-| [`lib/exp/dw/exec_scan.aln`](../lib/exp/dw/exec_scan.aln) | Pure (`--caps none`) | `2,048`-row vectorized scan, chunk decode skipping, `DwSelVec` selection vectors, dictionary LUT predicates, and step/memory governors. |
-| [`lib/exp/dw/exec_agg.aln`](../lib/exp/dw/exec_agg.aln) | Pure (`--caps none`) | Vectorized `GlobalScalar`, `DirectArray`, fanout-bounded multi-pass `RadixHash`, stable sort, and `TopN` under explicit `nursery_budget`. |
-| [`lib/exp/dw/exec_join.aln`](../lib/exp/dw/exec_join.aln) | Pure (`--caps none`) | Flat hash joins (`Inner`, `Left`, `Semi`, `Anti`, `NullAwareAnti` for `NOT IN`), SBBF pushdown, and causal `ASOF JOIN` with direction-independent tie breaking. |
-| [`lib/exp/dw/ref_eval.aln`](../lib/exp/dw/ref_eval.aln) | Pure (`--caps none`) | Independent naive 3VL/bag reference evaluator used as the primary differential oracle against staged, vectorized, and parallel AlienQL paths. |
-| [`lib/exp/dw/aql.aln`](../lib/exp/dw/aql.aln) | Pure (`--caps none`) | Composable typed AlienQL (`AQL`) plan builders (`aql-*`), homoiconic S-expression parser & schema binder (`dw-aql-parse-plan`, `dw-aql-query`), and ASCII table formatter. |
-| [`lib/exp/dw/aql_exec_vec.aln`](../lib/exp/dw/aql_exec_vec.aln) | Pure (`--caps none`) | Vectorized physical `DwPlan` executor (`dw-vec-eval-plan`), flat columnar `DwVecHashTable`, early-stop `PlanLimit`, and bounded `PlanTopN`. |
-| [`lib/exp/dw/aql_exec_agg.aln`](../lib/exp/dw/aql_exec_agg.aln) | Pure (`--caps none`) | O(stripes) metadata global agg, fused `F64ExprKind`, column-at-a-time SoA affine-FBIP grouped agg (`Direct1`/`Direct2`/`HashI64`/`HashStr`), aggregate CSE, `COUNT(DISTINCT)` bitset/hash-set, and unboxed Top-N. |
-| [`lib/exp/dw/aql_exec_fast.aln`](../lib/exp/dw/aql_exec_fast.aln) | Pure (`--caps none`) | Zero-materialization `FastStarHT` fused star-join+agg, `ChunkStrDict` DirectArray group-by, band-local parallel Top-K, and 1-pass fused `f64` range+expression scans. |
-| [`lib/exp/dw/aql_exec_par.aln`](../lib/exp/dw/aql_exec_par.aln) | `!actors` | Multi-core `pmap` morsel physical `DwPlan` executor (`dw-par-eval-plan`, `dw-aql-exec-par`) with deterministic ascending reductions. |
-| [`lib/exp/dw/aql_session.aln`](../lib/exp/dw/aql_session.aln) | `!io !fs !fs-ro !actors !try` | Stateful AlienQL session (`create-table`, `insert`, `load/save-parquet|csv|arrow|iceberg`, parallel `query`, `render-sql`, `explain`, `tables`, `set-threads`) backing `tools/dw/alien_dw.aln`. |
-| [`lib/exp/dw/sql_render.aln`](../lib/exp/dw/sql_render.aln) | Pure (`--caps none`) | **SQL strictly for rendering**: SQLi-immune identifier quoting (`sql-quote-ident`), `DwSchema` DDL (`dw-render-ddl`), and parameterized PostgreSQL / DuckDB / SQLite SQL export (`dw-render-query`, `dw-render-explain`). |
-| [`lib/exp/dw/udf_jit.aln`](../lib/exp/dw/udf_jit.aln) | `!jit !try` (stock non-ACR) | W^X sandboxed native batch UDF JIT (`xa-jit-sandbox`, `caps="none"`, memory + step fuel caps) for AlienQL expressions. |
-| [`lib/exp/dw/codec_csv.aln`](../lib/exp/dw/codec_csv.aln) | Pure (`--caps none`) | Chunked pure-Alien CSV/TSV reader and writer. |
-| [`lib/exp/dw/db_bridge.aln`](../lib/exp/dw/db_bridge.aln) | Pure (`--caps none`) | Pure AlienDB (`exp.db`) schema mapping, `DbSnap` baseline ingest, baseline PK validation, transaction-framed CDC collapsing, and merge-on-read suppression. |
-| [`lib/exp/dw/ml_bridge.aln`](../lib/exp/dw/ml_bridge.aln) | Pure (`--caps none`) | Zero-copy `2,048`-row `f32-vec` chunk sharing (`dw-chunk-share-f32`), 1-copy contiguous `[N, D]` `f32` matrix export (`dw-table-export-f32-matrix`), and filtered exact `ANN_TOPK` (`dw-ann-topk-filtered`). |
-| [`lib/exp/dw/verify_dw.aln`](../lib/exp/dw/verify_dw.aln) | Pure (`--caps none`) | Executable contract-verified invariants (`--verify-native`) mirroring the Lean 4 proofs. |
-| [`lib/exp/dw/exec_par.aln`](../lib/exp/dw/exec_par.aln) | `!actors` | Multicore `pmap` morsel execution with canonical ascending `0..M-1` reduction (`T=1 == T=W` parity). |
-| [`lib/exp/dw/storage.aln`](../lib/exp/dw/storage.aln) | `!fs !fs-ro !io !try` | Local MVCC catalog (`dw-create-table!`, `dw-open-table`, `dw-open-table-version`, `dw-commit-append!`, `dw-verify-table!`, `dw-vacuum-offline!`) with fail-closed `CURRENT > v_max` detection and path-traversal guards. |
-| [`lib/exp/dw/exec_stream.aln`](../lib/exp/dw/exec_stream.aln) | `!fs-ro !io` | Out-of-core stripe streaming (`20M+` rows) over `ALNDW1` (`NONE`/`DEFLATE`/`LZ4`/`SNAPPY`/`ZSTD`/`LZMA`) with zone-map skipping and 16 MiB page caps. |
-| [`lib/exp/dw/db_cdc_actor.aln`](../lib/exp/dw/db_cdc_actor.aln) | `!actors !fs` | Reactive ACR AlienDB-to-AlienDW live HTAP CDC actor with transaction-framed delete vectors and compaction. |
-| [`lib/exp/dw/codec_arrow.aln`](../lib/exp/dw/codec_arrow.aln) | Pure (`--caps none`) | Pure-Alien Apache Arrow IPC File & Stream reader/writer (`dw-table->arrow-ipc-file`, `dw-arrow-ipc->table`). |
-| [`lib/exp/dw/codec_parquet.aln`](../lib/exp/dw/codec_parquet.aln) | Pure (`--caps none`) | Pure-Alien Apache Parquet reader/writer (`PLAIN`/`RLE`/`DICT` -> zero-copy `ChunkStrDict`, `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`LZ4`/`ZSTD`), footer-only metadata `COUNT`/`MIN`/`MAX`, and sound 3VL row-group min/max pruning. |
-| [`lib/exp/dw/parquet_scan.aln`](../lib/exp/dw/parquet_scan.aln) | `!fs !fs-ro !actors !try` | Direct-on-disk batched `io_uring` (`uring-ring-pread-u8`) Parquet lakehouse engine with footer-only metadata, byte-range column projection, row-group pruning, bulk PLAIN `bytes-to-vec` decode, and 1-pass worker-local fused evaluation. |
-| [`lib/exp/dw/embed_wasm.aln`](../lib/exp/dw/embed_wasm.aln) | Pure (`--caps none`) | Zero-dependency `AlienDW-Wasm` (`--target wasm32`, `2.76 MiB` vs DuckDB-Wasm ~35 MiB) & native AArch64 `--lib` C-ABI analytical library (AQL Q6/Q1/Join/CTE+Window/SetOps, HLL, and in-Wasm SQL renderer). |
-| [`lib/exp/dw/server_wire.aln`](../lib/exp/dw/server_wire.aln) | `!net !actors !io` | Authenticated ACR binary `ALNR` RPC (`ALNR-OP-AQL-CSV`/`ARROW`, `INGEST-ARROW`, `EXPORT-PARQUET`) and HTTP `/query/aql` server. |
-| [`lib/exp/dw/lakehouse.aln`](../lib/exp/dw/lakehouse.aln) | `!actors !net !io` | Single-CAS 3-node `acr_raft` catalog (`dw/catalog/index`), content-addressed S3 manifests/stripes, pure AWS SigV4 client, and mock S3 actor. |
-| [`lib/exp/dw/dist_exec.aln`](../lib/exp/dw/dist_exec.aln) | `!actors !io` | Persistent shard-owning ACR distributed OLAP cluster with adaptive AVX2/scatter-add shuffle and signed `acr_chaos` DST. |
-| [`lib/exp/dw/exec_window.aln`](../lib/exp/dw/exec_window.aln) | Pure (`--caps none`) | Vectorized partitioned Windows (`ROW_NUMBER`/`RANK`/`DENSE_RANK`/running `SUM`/O(N) Van Herk moving `AVG`/`LAG`/`LEAD`), L1-hot HLL, t-digest/CMS/Bloom/Bitset, and fail-closed CBO join planner. |
-| [`lib/exp/dw/multimodal.aln`](../lib/exp/dw/multimodal.aln) | Pure (`--caps none`) | Opaque `DwHybridTable` fusing structured predicates with `exp.search` BM25 + AVX2 HNSW RRF and Gorilla `exp.tsdb` downsampling/anomaly/causal ASOF joins. |
-| [`lib/exp/dw/gpu_kernels.aln`](../lib/exp/dw/gpu_kernels.aln) | Pure (`--caps none`) | 16 statically-verified (`exp.ml.gpu_verify/verify-kernel`) `:checked t` Alien-S-GPU PTX OLAP & ML kernels (`sm_80`/`sm_90`: Q6, Q1, 100K-group f32 atomics, semi-join, open-addressing hash-join, 64-way striped radix histogram, bounded-range Top-K compaction, SF10/shard synthesizers, HLL `p=10` distinct sketch, f64 Top-K compaction, Hillis-Steele Window prefix-sum, branchless `ChunkStrDict` LUT hist, plus `dw_gpu_feature_pack_f32`, `dw_gpu_linear_sgd_grad_f32`, and register-resident 2-layer ReLU MLP `dw_gpu_mlp_fwd_bwd_f32`). |
-| [`lib/exp/dw/gpu_plan.aln`](../lib/exp/dw/gpu_plan.aln) | `!io !fs !fs-ro !net !exec !try` | GPU AlienQL `DwPlan` router, live launchers for HLL/Top-K/Window/Dict-LUT kernels, and 8x A100 multi-wave 10B-row out-of-VRAM streaming (`dw-mgpu-stream-oov-q6`/`q1`). |
-| [`lib/exp/dw/gpu_exec.aln`](../lib/exp/dw/gpu_exec.aln) | `!io !fs !net !exec !try` | Single-GPU CUDA OLAP execution engine with opaque typed `DwGpuCol` pre-launch bounds checks, host open-addressing hash-table builder, and async launch/collect pairs. |
-| [`lib/exp/dw/gpu_multi.aln`](../lib/exp/dw/gpu_multi.aln) | `!io !fs !net !exec !try` | 1..8 GPU multi-GPU sharded cluster coordinator with fail-closed rollback, sync-before-free teardown, deterministic ascending reductions, and exact 4-pass Radix Histogram + Real-Index Top-K over 1B+ rows. |
-| [`lib/exp/dw/gpu_ml_bridge.aln`](../lib/exp/dw/gpu_ml_bridge.aln) | `!io !fs !net !exec !try` | Zero-copy GPU VRAM OLAP→Alien-ML feature packing and CUDA SGD training bridge (eliminating Host PCIe D2H+H2D bounce; **11.7× faster** on NVIDIA A100). |
-| [`lib/exp/dw/codec_iceberg.aln`](../lib/exp/dw/codec_iceberg.aln) | Pure (`--caps none`) | Pure Apache Iceberg v2 metadata/manifest JSON codec (RFC 8259 string/depth-aware scanner) and scoped S3 orphan GC planner. |
-| [`lib/exp/dw/iceberg_ext.aln`](../lib/exp/dw/iceberg_ext.aln) | Pure (`--caps none`) | Full Apache Iceberg v2 extensions: Appendix B Murmur3-32, hidden partition transforms (`year`/`month`/`day`/`bucket[N]`/`truncate[W]` with UTF-8 code-point truncation), Merge-on-Read positional (`del_seq >= data_seq`) & multi-column AND equality (`del_seq > data_seq`) deletes, and REST Catalog CAS codec. |
-| [`lib/exp/dw/dist_net.aln`](../lib/exp/dw/dist_net.aln) | `!io !fs !net !actors` | Loopback TCP `ALNX1` RPC & Arrow Flight streaming exchange, atomic Iceberg v2 directory I/O, and idempotent S3 GC executor. |
-| [`lib/exp/dw/exec_spill.aln`](../lib/exp/dw/exec_spill.aln) | `!io !fs !fs-ro !try` | Streaming disk-spilling external HashAgg, Grace Hash-Join & K-Way Merge-Sort over Castagnoli CRC32C-verified `ALNSP1` files created exclusively with `O_EXCL|O_NOFOLLOW` mode `0600`. |
+- **Schema, Columnar Format, Planning & Core Operators (Pure `--caps none`)**:
+  - [`lib/exp/dw/schema.aln`](../lib/exp/dw/schema.aln): `DwType`, `DwSchema` (`u60` schema hash), `DwVal`, `DwExecConfig`, exact 117-bit `IntSum117`, 3-limb checked `DwDec64`, canonical float total order, `SafeNeumaier` summation, and `8 x 256` `u56` tabulation SBBF hashing.
+  - [`lib/exp/dw/column.aln`](../lib/exp/dw/column.aln): `2,048`-row `DwChunk`, `DwColChunk` packed vectors, 56-bit validity bitmaps, total-order `DwZoneMap` (`IntZone`, `FltZone`, `StrZone`), persisted 256-bit `DwSbbf`, `DwStripe`, and `DwTable`.
+  - [`lib/exp/dw/format.aln`](../lib/exp/dw/format.aln): `ALNDW1` stripe codec (`PLAIN`/`DICT`/`RLE`, `NONE`/`DEFLATE`, Castagnoli CRC32C), `ALNDVD1` canonical delete-vector codec, `ALNDWC1` MVCC manifest codec, and `TrustWarehouse` / `TrustUntrusted` validation.
+  - [`lib/exp/dw/plan.aln`](../lib/exp/dw/plan.aln): Typed `DwPlan` relational algebra ADT (`Scan`, `Filter`, `Project`, `HashAgg`, `HashJoin`, `AsofJoin`, `Sort`, `Limit`) and 3VL/bag optimizer (`dw-optimize-plan`).
+  - [`lib/exp/dw/query_dsl.aln`](../lib/exp/dw/query_dsl.aln): Hygienic staged macros (`deftable`, `defquery-global-agg`, `defquery-direct-group`) with `O(1)` schema-hash guards, zone-map stripe skipping, and promotion-safe per-morsel merges.
+  - [`lib/exp/dw/exec_scan.aln`](../lib/exp/dw/exec_scan.aln): `2,048`-row vectorized scan, chunk decode skipping, `DwSelVec` selection vectors, dictionary LUT predicates, and step/memory governors.
+  - [`lib/exp/dw/exec_agg.aln`](../lib/exp/dw/exec_agg.aln): Vectorized `GlobalScalar`, `DirectArray`, fanout-bounded multi-pass `RadixHash`, stable sort, and `TopN` under explicit `nursery_budget`.
+  - [`lib/exp/dw/exec_join.aln`](../lib/exp/dw/exec_join.aln): Flat hash joins (`Inner`, `Left`, `Semi`, `Anti`, `NullAwareAnti` for `NOT IN`), SBBF pushdown, and causal `ASOF JOIN` with direction-independent tie breaking.
+  - [`lib/exp/dw/exec_window.aln`](../lib/exp/dw/exec_window.aln): Vectorized partitioned Windows (`ROW_NUMBER`/`RANK`/`DENSE_RANK`/running `SUM`/O(N) Van Herk moving `AVG`/`LAG`/`LEAD`), L1-hot HLL, t-digest/CMS/Bloom/Bitset, and fail-closed CBO join planner.
+  - [`lib/exp/dw/ref_eval.aln`](../lib/exp/dw/ref_eval.aln): Independent naive 3VL/bag reference evaluator used as the primary differential oracle against staged, vectorized, and parallel AlienQL paths.
+  - [`lib/exp/dw/verify_dw.aln`](../lib/exp/dw/verify_dw.aln): Executable contract-verified invariants (`--verify-native`) mirroring the Lean 4 proofs.
+- **AlienQL (`AQL`), Execution Engines & SQL Rendering**:
+  - [`lib/exp/dw/aql.aln`](../lib/exp/dw/aql.aln) *(Pure `--caps none`)*: Composable typed AlienQL (`AQL`) plan builders (`aql-*`), homoiconic S-expression parser & schema binder (`dw-aql-parse-plan`, `dw-aql-query`), and ASCII table formatter.
+  - [`lib/exp/dw/aql_exec_vec.aln`](../lib/exp/dw/aql_exec_vec.aln) *(Pure `--caps none`)*: Vectorized physical `DwPlan` executor (`dw-vec-eval-plan`), flat columnar `DwVecHashTable`, early-stop `PlanLimit`, and bounded `PlanTopN`.
+  - [`lib/exp/dw/aql_exec_agg.aln`](../lib/exp/dw/aql_exec_agg.aln) *(Pure `--caps none`)*: O(stripes) metadata global agg, fused `F64ExprKind`, column-at-a-time SoA affine-FBIP grouped agg (`Direct1`/`Direct2`/`HashI64`/`HashStr`), aggregate CSE, `COUNT(DISTINCT)` bitset/hash-set, and unboxed Top-N.
+  - [`lib/exp/dw/aql_exec_fast.aln`](../lib/exp/dw/aql_exec_fast.aln) *(Pure `--caps none`)*: Zero-materialization `FastStarHT` fused star-join+agg, `ChunkStrDict` DirectArray group-by, band-local parallel Top-K, and 1-pass fused `f64` range+expression scans.
+  - [`lib/exp/dw/aql_exec_par.aln`](../lib/exp/dw/aql_exec_par.aln) *(`!actors`)*: Multi-core `pmap` morsel physical `DwPlan` executor (`dw-par-eval-plan`, `dw-aql-exec-par`) with deterministic ascending reductions.
+  - [`lib/exp/dw/exec_par.aln`](../lib/exp/dw/exec_par.aln) *(`!actors`)*: Multicore `pmap` morsel execution with canonical ascending `0..M-1` reduction (`T=1 == T=W` parity).
+  - [`lib/exp/dw/aql_session.aln`](../lib/exp/dw/aql_session.aln) *(`!io !fs !fs-ro !actors !try`)*: Stateful AlienQL session (`create-table`, `insert`, `load/save-parquet|csv|arrow|iceberg`, parallel `query`, `render-sql`, `explain`, `tables`, `set-threads`) backing `tools/dw/alien_dw.aln`.
+  - [`lib/exp/dw/sql_render.aln`](../lib/exp/dw/sql_render.aln) *(Pure `--caps none`)*: **SQL strictly for rendering**: SQLi-immune identifier quoting (`sql-quote-ident`), `DwSchema` DDL (`dw-render-ddl`), and parameterized PostgreSQL / DuckDB / SQLite SQL export (`dw-render-query`, `dw-render-explain`).
+  - [`lib/exp/dw/udf_jit.aln`](../lib/exp/dw/udf_jit.aln) *(`!jit !try`, stock non-ACR)*: W^X sandboxed native batch UDF JIT (`xa-jit-sandbox`, `caps="none"`, memory + step fuel caps) for AlienQL expressions.
+- **Open Formats, Storage, Streaming Spill & Bridges**:
+  - [`lib/exp/dw/codec_csv.aln`](../lib/exp/dw/codec_csv.aln) *(Pure `--caps none`)*: Chunked pure-Alien CSV/TSV reader and writer.
+  - [`lib/exp/dw/codec_arrow.aln`](../lib/exp/dw/codec_arrow.aln) *(Pure `--caps none`)*: Pure-Alien Apache Arrow IPC File & Stream reader/writer (`dw-table->arrow-ipc-file`, `dw-arrow-ipc->table`).
+  - [`lib/exp/dw/codec_parquet.aln`](../lib/exp/dw/codec_parquet.aln) *(Pure `--caps none`)*: Pure-Alien Apache Parquet reader/writer (`PLAIN`/`RLE`/`DICT` -> zero-copy `ChunkStrDict`, `UNCOMPRESSED`/`SNAPPY`/`GZIP`/`LZ4`/`ZSTD`), footer-only metadata `COUNT`/`MIN`/`MAX`, and sound 3VL row-group min/max pruning.
+  - [`lib/exp/dw/parquet_scan.aln`](../lib/exp/dw/parquet_scan.aln) *(`!fs !fs-ro !actors !try`)*:
+    - Direct-on-disk batched `io_uring` (`uring-ring-pread-u8`) Parquet lakehouse engine with footer-only metadata, byte-range column projection, row-group pruning, bulk PLAIN `bytes-to-vec` decode, and 1-pass worker-local fused evaluation.
+  - [`lib/exp/dw/embed_wasm.aln`](../lib/exp/dw/embed_wasm.aln) *(Pure `--caps none`)*: Zero-dependency `AlienDW-Wasm` (`--target wasm32`, `2.76 MiB` vs DuckDB-Wasm ~35 MiB) & native AArch64 `--lib` C-ABI analytical library (AQL Q6/Q1/Join/CTE+Window/SetOps, HLL, and in-Wasm SQL renderer).
+  - [`lib/exp/dw/codec_iceberg.aln`](../lib/exp/dw/codec_iceberg.aln) *(Pure `--caps none`)*: Pure Apache Iceberg v2 metadata/manifest JSON codec (RFC 8259 string/depth-aware scanner) and scoped S3 orphan GC planner.
+  - [`lib/exp/dw/iceberg_ext.aln`](../lib/exp/dw/iceberg_ext.aln) *(Pure `--caps none`)*:
+    - Full Apache Iceberg v2 extensions: Appendix B Murmur3-32 and hidden partition transforms (`year`/`month`/`day`/`bucket[N]`/`truncate[W]` with UTF-8 code-point truncation).
+    - Merge-on-Read positional (`del_seq >= data_seq`) & multi-column AND equality (`del_seq > data_seq`) deletes, plus REST Catalog CAS codec.
+  - [`lib/exp/dw/storage.aln`](../lib/exp/dw/storage.aln) *(`!fs !fs-ro !io !try`)*: Local MVCC catalog (`dw-create-table!`, `dw-open-table`, `dw-open-table-version`, `dw-commit-append!`, `dw-verify-table!`, `dw-vacuum-offline!`) with fail-closed `CURRENT > v_max` detection and path-traversal guards.
+  - [`lib/exp/dw/exec_stream.aln`](../lib/exp/dw/exec_stream.aln) *(`!fs-ro !io`)*: Out-of-core stripe streaming (`20M+` rows) over `ALNDW1` (`NONE`/`DEFLATE`/`LZ4`/`SNAPPY`/`ZSTD`/`LZMA`) with zone-map skipping and 16 MiB page caps.
+  - [`lib/exp/dw/exec_spill.aln`](../lib/exp/dw/exec_spill.aln) *(`!io !fs !fs-ro !try`)*: Streaming disk-spilling external HashAgg, Grace Hash-Join & K-Way Merge-Sort over Castagnoli CRC32C-verified `ALNSP1` files created exclusively with `O_EXCL|O_NOFOLLOW` mode `0600`.
+  - [`lib/exp/dw/db_bridge.aln`](../lib/exp/dw/db_bridge.aln) *(Pure `--caps none`)*: Pure AlienDB (`exp.db`) schema mapping, `DbSnap` baseline ingest, baseline PK validation, transaction-framed CDC collapsing, and merge-on-read suppression.
+  - [`lib/exp/dw/db_cdc_actor.aln`](../lib/exp/dw/db_cdc_actor.aln) *(`!actors !fs`)*: Reactive ACR AlienDB-to-AlienDW live HTAP CDC actor with transaction-framed delete vectors and compaction.
+  - [`lib/exp/dw/ml_bridge.aln`](../lib/exp/dw/ml_bridge.aln) *(Pure `--caps none`)*: Zero-copy `2,048`-row `f32-vec` chunk sharing (`dw-chunk-share-f32`), 1-copy contiguous `[N, D]` `f32` matrix export (`dw-table-export-f32-matrix`), and filtered exact `ANN_TOPK` (`dw-ann-topk-filtered`).
+  - [`lib/exp/dw/multimodal.aln`](../lib/exp/dw/multimodal.aln) *(Pure `--caps none`)*: Opaque `DwHybridTable` fusing structured predicates with `exp.search` BM25 + AVX2 HNSW RRF and Gorilla `exp.tsdb` downsampling/anomaly/causal ASOF joins.
+- **Networking, Distributed Lakehouse & Multi-GPU CUDA**:
+  - [`lib/exp/dw/server_wire.aln`](../lib/exp/dw/server_wire.aln) *(`!net !actors !io`)*: Authenticated ACR binary `ALNR` RPC (`ALNR-OP-AQL-CSV`/`ARROW`, `INGEST-ARROW`, `EXPORT-PARQUET`) and HTTP `/query/aql` server.
+  - [`lib/exp/dw/lakehouse.aln`](../lib/exp/dw/lakehouse.aln) *(`!actors !net !io`)*: Single-CAS 3-node `acr_raft` catalog (`dw/catalog/index`), content-addressed S3 manifests/stripes, pure AWS SigV4 client, and mock S3 actor.
+  - [`lib/exp/dw/dist_exec.aln`](../lib/exp/dw/dist_exec.aln) *(`!actors !io`)*: Persistent shard-owning ACR distributed OLAP cluster with adaptive AVX2/scatter-add shuffle and signed `acr_chaos` DST.
+  - [`lib/exp/dw/dist_net.aln`](../lib/exp/dw/dist_net.aln) *(`!io !fs !net !actors`)*: Loopback TCP `ALNX1` RPC & Arrow Flight streaming exchange, atomic Iceberg v2 directory I/O, and idempotent S3 GC executor.
+  - [`lib/exp/dw/gpu_kernels.aln`](../lib/exp/dw/gpu_kernels.aln) *(Pure `--caps none`)*:
+    - 16 statically-verified (`exp.ml.gpu_verify/verify-kernel`) `:checked t` Alien-S-GPU PTX OLAP & ML kernels (`sm_80`/`sm_90`).
+    - Covers Q6, Q1, 100K-group f32 atomics, semi-join, open-addressing hash-join, 64-way striped radix histogram, bounded-range Top-K compaction, SF10/shard synthesizers, HLL `p=10` distinct sketch, f64 Top-K compaction, Hillis-Steele Window prefix-sum, and branchless `ChunkStrDict` LUT hist.
+    - ML kernels: `dw_gpu_feature_pack_f32`, `dw_gpu_linear_sgd_grad_f32`, and register-resident 2-layer ReLU MLP `dw_gpu_mlp_fwd_bwd_f32`.
+  - [`lib/exp/dw/gpu_plan.aln`](../lib/exp/dw/gpu_plan.aln) *(`!io !fs !fs-ro !net !exec !try`)*: GPU AlienQL `DwPlan` router, live launchers for HLL/Top-K/Window/Dict-LUT kernels, and 8x A100 multi-wave 10B-row out-of-VRAM streaming (`dw-mgpu-stream-oov-q6`/`q1`).
+  - [`lib/exp/dw/gpu_exec.aln`](../lib/exp/dw/gpu_exec.aln) *(`!io !fs !net !exec !try`)*: Single-GPU CUDA OLAP execution engine with opaque typed `DwGpuCol` pre-launch bounds checks, host open-addressing hash-table builder, and async launch/collect pairs.
+  - [`lib/exp/dw/gpu_multi.aln`](../lib/exp/dw/gpu_multi.aln) *(`!io !fs !net !exec !try`)*: 1..8 GPU multi-GPU sharded cluster coordinator with fail-closed rollback, sync-before-free teardown, deterministic ascending reductions, and exact 4-pass Radix Histogram + Real-Index Top-K over 1B+ rows.
+  - [`lib/exp/dw/gpu_ml_bridge.aln`](../lib/exp/dw/gpu_ml_bridge.aln) *(`!io !fs !net !exec !try`)*: Zero-copy GPU VRAM OLAP→Alien-ML feature packing and CUDA SGD training bridge (eliminating Host PCIe D2H+H2D bounce; **11.7× faster** on NVIDIA A100).
 
 ### Zero-ETL AlienDB & Alien-ML Integration
 
-- **From AlienDB (`exp.db`)**: Use `exp.db.dw_bridge/db-snap->dw-table-fast` (see [`bench/db/bench_htap_dw.aln`](../bench/db/bench_htap_dw.aln)) to adopt immutable AlienDB `ColSegment` buffers straight into a `DwTable` without row-by-row re-parsing, or stream transaction-framed CDC updates (`exp.dw.db_bridge`) into a live concurrent HTAP actor (`htap-actor-start`, `htap-actor-push-cdc`, `htap-actor-query-agg`).
+- **From AlienDB (`exp.db`)**:
+  - Use `exp.db.dw_bridge/db-snap->dw-table-fast` (see [`bench/db/bench_htap_dw.aln`](../bench/db/bench_htap_dw.aln)) to adopt immutable AlienDB `ColSegment` buffers straight into a `DwTable` without row-by-row re-parsing.
+  - Or stream transaction-framed CDC updates (`exp.dw.db_bridge`) into a live concurrent HTAP actor (`htap-actor-start`, `htap-actor-push-cdc`, `htap-actor-query-agg`).
 - **Into Alien-ML (`exp.ml`)**: Call `exp.dw.ml_bridge/dw-chunk-share-f32` to share immutable `2,048`-row `f32-vec` chunks directly with pure `exp.ml` code, or `dw-table-export-f32-matrix` to materialize a contiguous `[N, D]` `DwMlTensor` for training, FeatPrep, or filtered vector search (`dw-ann-topk-filtered`).
 
 ---
 
 ## 4. Formal Verification (Plain English)
 
-Analytical databases fail in subtle, silent ways: an off-by-one zone-map check skips a stripe containing matching rows, a query optimizer pushes a filter past a `LEFT JOIN` and drops NULL-extended rows, an `ASOF JOIN` leaks future feature data into a training label, or a corrupt file header overflows a slice offset. Unit tests only check the few datasets someone thought to construct.
+Analytical databases fail in subtle, silent ways: an off-by-one zone-map check skips matching rows, an optimizer pushes a filter past a `LEFT JOIN` and drops NULL-extended rows, an `ASOF JOIN` leaks future features into a training label, or a corrupt header overflows a slice offset.
+
+Unit tests only check the few datasets someone thought to construct.
 
 AlienDW backs its query optimizer, pruning rules, and storage invariants with **machine-checked mathematical proofs** that hold for **every possible input**, checked by a small proof kernel with zero skipped steps and zero unproven gaps:
 
@@ -183,14 +210,24 @@ AlienDW backs its query optimizer, pruning rules, and storage invariants with **
   - **6 exact & total-order aggregation monoid theorems**: guaranteeing morsel-partitioned aggregations produce the exact same result regardless of partitioning.
   - **3 Bloom semi-join soundness theorems**: proving SBBF pushdown is sound for `INNER`/`SEMI` joins and explicitly forbidden for `LEFT`/`ANTI` joins.
   - **3 `ASOF JOIN` causality & tie-break theorems**: guaranteeing availability filtering runs before nearest-timestamp selection (zero future-data leakage) and tie-breaking is deterministic.
-  - **17 storage, lakehouse, window & HLL theorems**: subtraction-safe format bounds, real mark-and-sweep MVCC stripe reclamation, Raft single-CAS catalog linearizability, content-addressed immutability, Van Herk sliding-window decomposition, signed `i61` no-overflow ASOF & bitset probes, trailing-slash GC prefix disjointness & metadata protection, and HLL register-max monoid laws.
+  - **17 storage, lakehouse, window & HLL theorems**:
+    - Subtraction-safe format bounds, real mark-and-sweep MVCC stripe reclamation, Raft single-CAS catalog linearizability, and content-addressed immutability.
+    - Van Herk sliding-window decomposition, signed `i61` no-overflow ASOF & bitset probes, trailing-slash GC prefix disjointness & metadata protection, and HLL register-max monoid laws.
   - **7 Wave 6 theorems**: Apache Iceberg v2 Euclidean `truncate[W]`, `bucket[N]` range, positional (`<=`) & equality (`<`) delete sequence causality, Grace hash-join `partFilter` completeness, K-way merge monotonicity, big-endian 32-bit wire framing roundtrip, and 64-way GPU radix-stripe bounds.
-  - **6 Wave 7 theorems**: right-side `JoinInner` filter pushdown soundness (`filter_push_inner_right`), per-stripe conjunct simplification (`stripe_simplify_conjunct_sound`), aggregate CSE sum/avg reuse (`agg_cse_same_col_sound`), commutative range-pair fusion (`range_pair_comm_sound`), disk-spilling HashAgg partition disjointness & completeness (`spill_hash_agg_partition_unique`), and dense `FastStarHT` DirectArray index bounds (`star_direct_array_index_in_bounds`).
-  - **20 Wave 8 theorems**: set-op union/intersect/except/union-all laws, window `ROW_NUMBER` monotonicity & `RANK >= DENSE_RANK`, `PlanWith` CTE substitution equivalence, `HashI64Pair` composite-key injectivity & exact `/` `%` unpack, 2-key `PlanHashJoin` secondary-filter soundness, 3VL Kleene `PredOr` union & `PredIn` soundness, Parquet row-group min/max pruning, footer `COUNT(*)` exactness & column projection invariance, GPU HLL check-before-atomic, Hillis-Steele prefix scan, Top-K threshold completeness, multi-GPU OOV wave reduction, and `sql_render` quoting injectivity.
-- **1,000-query 4-oracle differential fuzzer** ([`bench/dw/fuzz_w8d_aql_4oracle.aln`](../bench/dw/fuzz_w8d_aql_4oracle.aln) + [`bench/dw/fuzz_w8d_4oracle.py`](../bench/dw/fuzz_w8d_4oracle.py)): verified **1,000 / 1,000** bit-exact parity across `ref_eval == aql_exec_vec == aql_exec_par (T=4) == DuckDB 1.4.5(sql_render(plan))` over randomized CTEs, windows, joins, set ops, and 3VL NULLs.
+  - **6 Wave 7 theorems**:
+    - Right-side `JoinInner` filter pushdown soundness (`filter_push_inner_right`), per-stripe conjunct simplification (`stripe_simplify_conjunct_sound`), and aggregate CSE sum/avg reuse (`agg_cse_same_col_sound`).
+    - Commutative range-pair fusion (`range_pair_comm_sound`), disk-spilling HashAgg partition disjointness & completeness (`spill_hash_agg_partition_unique`), and dense `FastStarHT` DirectArray index bounds (`star_direct_array_index_in_bounds`).
+  - **20 Wave 8 theorems**:
+    - Set-op union/intersect/except/union-all laws, window `ROW_NUMBER` monotonicity & `RANK >= DENSE_RANK`, `PlanWith` CTE substitution equivalence, `HashI64Pair` composite-key injectivity & exact `/` `%` unpack, 2-key `PlanHashJoin` secondary-filter soundness, and 3VL Kleene `PredOr` union & `PredIn` soundness.
+    - Parquet row-group min/max pruning, footer `COUNT(*)` exactness & column projection invariance, GPU HLL check-before-atomic, Hillis-Steele prefix scan, Top-K threshold completeness, multi-GPU OOV wave reduction, and `sql_render` quoting injectivity.
+- **1,000-query 4-oracle differential fuzzer** ([`bench/dw/fuzz_w8d_aql_4oracle.aln`](../bench/dw/fuzz_w8d_aql_4oracle.aln) + [`bench/dw/fuzz_w8d_4oracle.py`](../bench/dw/fuzz_w8d_4oracle.py)):
+  - Verified **1,000 / 1,000** bit-exact parity across `ref_eval == aql_exec_vec == aql_exec_par (T=4) == DuckDB 1.4.5(sql_render(plan))` over randomized CTEs, windows, joins, set ops, and 3VL NULLs.
 - **7 native-verified contracts** in [`lib/exp/dw/verify_dw.aln`](../lib/exp/dw/verify_dw.aln) checked directly by `build/alien --verify-native` with zero external tools.
 
-For a plain-English introduction to how Alien's verification works and real bugs it has caught across the codebase, see **[Why Formal Verification (and Why Lean 4)?](verification-and-security.md#why-formal-verification-and-why-lean-4)** and **[Empirical Proof: Real Bugs Caught by Verification](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
+Further reading on Alien verification:
+
+- **[Why Formal Verification (and Why Lean 4)?](verification-and-security.md#why-formal-verification-and-why-lean-4)**: plain-English introduction.
+- **[Empirical Proof: Real Bugs Caught by Verification](verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**: real bugs caught across the codebase.
 
 ---
 
@@ -198,7 +235,10 @@ For a plain-English introduction to how Alien's verification works and real bugs
 
 ### Head-to-Head OLAP Benchmarks (`N = 1,000,000` Rows, M1b)
 
-Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` deterministic LCG rows, `seed = 42`, pinned cores `0-7`, p50 latency in ms, bit-exact parity across all engines). AlienDW beats **DuckDB 2.0.1**, **Polars 2.2.0**, **Apache DataFusion 55.0.0**, and **SQLite3** across every query `Q1`-`Q10` at both single-thread (`T=1`) and 8-thread (`T=8`):
+Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` deterministic LCG rows, `seed = 42`, pinned cores `0-7`, p50 latency in ms, bit-exact parity across all engines):
+
+- AlienDW beats **DuckDB 2.0.1**, **Polars 2.2.0**, **Apache DataFusion 55.0.0**, and **SQLite3** across every query `Q1`-`Q10` at both single-thread (`T=1`) and 8-thread (`T=8`).
+- Key highlights: `Q1` (`T=8`) **0.16 ms** vs DuckDB `1.12 ms` (**7.0x**), `Q3` Top-20 (`T=8`) **1.61 ms** vs `5.10 ms` (**3.2x**), `Q4` star join (`T=8`) **0.65 ms** vs `3.03 ms` (**4.7x**), and `Q6` `ASOF JOIN` **17.16 ms** vs `187.69 ms` (**10.9x**).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-1-light.svg"><img src="assets/bench/dw-1-light.svg" alt="AlienDW Q1: Filtered Scan and Agg (ms)" width="390"></picture>
@@ -206,6 +246,9 @@ Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` determinist
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-3-light.svg"><img src="assets/bench/dw-3-light.svg" alt="AlienDW Q4: Star Hash Join (ms)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/dw-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/dw-4-light.svg"><img src="assets/bench/dw-4-light.svg" alt="AlienDW Q5: String Filter and Group (ms)" width="390"></picture>
 </p>
+
+<details>
+<summary>Full Head-to-Head OLAP benchmark table (N = 1,000,000 rows, Q1-Q10)</summary>
 
 | Workload (`N = 1,000,000` rows, p50 ms) | **AlienDW (`-O2`)** | DuckDB `2.0.1` | Polars `2.2.0` | DataFusion `55.0.0` | SQLite3 |
 |---|---:|---:|---:|---:|---:|
@@ -219,6 +262,8 @@ Verified head-to-head results on **AMD EPYC Genoa** (`N = 1,000,000` determinist
 | **Q7**: Cold file-to-result `Q1` (`ALNDW1` mmap vs Parquet / `.duckdb`) | **3.55 ms** | 5.38 ms (pq) · 18.75 ms (db) | n/a | 7.47 ms (pq) | n/a |
 | **Q9** (`T=1`): Unsorted + nullable multi-key `GROUP BY` | **7.69 ms** | 7.99 ms | 10.32 ms | 9.89 ms | 262.17 ms |
 | **Q10** (`T=1`): High-card non-dict string prefix filter + agg | **2.25 ms** | 9.97 ms | 6.14 ms | 2.48 ms | 54.55 ms |
+
+</details>
 
 Reproduce locally:
 
@@ -252,6 +297,13 @@ build/alien --acr -O2 --lib-dir lib --file bench/db/bench_htap_dw.aln --run main
 
 All Wave 2-8 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parquet `io_uring`, disk-spilling, WebAssembly edge, multimodal, and GPU suites are checked in and verified bit-exact against DuckDB 1.4.5/2.0.1, ClickHouse (`chdb` 4.5.1), Polars 1.36.1/2.2.0, and Apache DataFusion 50.1/55.0:
 
+- **Wave 8A Dynamic AQL & 22-Query TPC-H (`T=8`)**: dynamic AQL pushes `2.2x-8.6x` past W7 (`2.2x-13.6x` vs DuckDB Q1) with 22/22 bit-exact TPC-H SF1 dynamic queries (`4.5x-13.6x` on core queries).
+- **Wave 8B Direct-on-Disk `io_uring` Parquet & Wave 8D `AlienDW-Wasm`**: reads `0.08%`-`19.3%` of Parquet bytes (`2.95 ms` footer meta, beating DuckDB/Polars & ClickHouse 5/5); `2.76 MiB` zero-dep wasm32 (**12.7x** smaller than DuckDB-Wasm) + `1,000/1,000` 4-oracle fuzz.
+- **Wave 8C 10B-Row 8x A100 OOV & Disk Spill**: **10B rows (480 GB OOV) in `1.98 s` Q6 / `2.20 s` Q1** (`5.06B rows/s`, 16/16 verified PTX, 0 OOM); disk-spilling HashAgg runs 8M rows / 3M groups in **850.0 ms at 107.7 MB RSS**; zero-copy VRAM OLAP->Alien-ML runs **11.7x faster** (`6.88` vs `80.44 ms` PCIe bounce).
+
+<details>
+<summary>Full Multi-Wave scale-out, AlienQL, Parquet io_uring, disk spill & GPU benchmark table (Waves 2-8)</summary>
+
 | Suite / Scale | Workload | **AlienDW (AlienQL)** | Best Rival (DuckDB / ClickHouse / Polars / DataFusion) | Speedup / Notes |
 |---|---|---:|---:|---:|
 | **Wave 8A: Dynamic AQL Ceiling Push (T=8)** | `TPCH_Q1_6M` / `CB_Q20_LIKE` / `CB_Q11_SP` / `CB_Q21_URL` / `CB_Q16_UID` | **8.65-14.4 / 0.215 / 0.559 / 0.538 / 2.12 ms** (Dyn AQL) | 31.21 ms DuckDB Q1 · 1.84 / 2.70 / 2.08 / 6.32 ms W7 baseline | **2.2x-8.6x vs W7; 2.2x-13.6x vs DuckDB Q1** |
@@ -268,6 +320,8 @@ All Wave 2-8 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parq
 | **Wave 5B: Windows (2M) & HLL (6M) (T=8 CPU)** | `ROWNUM_SUM` / `MOVAVG` / `HLL_DISTINCT` | **27.84 / 31.56 / 3.02 ms** | 71.70 / 65.73 / 3.39 ms | **1.12x-2.58x** |
 | **Wave 5C: Multimodal Lakehouse (T=8 CPU)** | `BM25+HNSW 10K` / `Gorilla 1M` / `ASOF 1M` | **0.301 / 1.983 / 2.026 ms** | 1.328 / 3.831 / 3.566 ms | **1.76x-4.41x** |
 | **Wave 4/5D/5E: Distributed Cluster (16M rows)** | `DIST_Q1 P8` / `SHUFFLE_TOPN P8` / `TCP_Q1_16M` | **1.87 / 17.68 / 4.86 ms** | 6.96 / 51.56 / 6.96 ms | **1.43x-3.72x** |
+
+</details>
 
 ### Cross-Engine Open-Format Interop & Standalone Tooling
 
@@ -295,5 +349,5 @@ All Wave 2-8 scale-out, AlienQL, ClickBench, 22-query TPC-H, direct-on-disk Parq
 Applications built on Universal AlienMVC can attach live, zero-ETL AlienDW analytics directly onto their AlienDB store via [`lib/exp/mvc/warehouse.aln`](../lib/exp/mvc/warehouse.aln) and [`lib/exp/mvc/dw_proj.aln`](../lib/exp/mvc/dw_proj.aln):
 
 - **Physical PII stripping before storage**: `mvc-dw-derive-schema` and `mvc-dw-project-snap` build a privacy-projected shadow `DbSnap` that physically omits `VIS-OWNER` and non-`PURP-ANALYTICS` fields before calling `exp.dw.db_cdc_actor/dw-htap-durable-start`, and verify `.mvc_dw_projection.sha256` on startup.
-- **Pre-filtered owner-scoped AQL**: `mvc-dw-query-owner-aql` materializes an owner-exclusive `DwTable` via `mvc-dw-filter-table-rows` before AQL binding and structurally rejects joins, so creators only see their own metrics while admin rollups (`mvc-dw-query-admin-aql`) enforce trusted role checks and the live erasure/consent deny fence.
+- **Pre-filtered owner-scoped AQL**: `mvc-dw-query-owner-aql` materializes an owner-exclusive `DwTable` via `mvc-dw-filter-table-rows` before AQL binding and structurally rejects joins; admin rollups (`mvc-dw-query-admin-aql`) enforce trusted role checks and the live erasure/consent deny fence.
 - **Reference sample**: See [`examples/alienpic/mvc/alienpic_analytics.aln`](../examples/alienpic/mvc/alienpic_analytics.aln), the **[App Builder Guide](ALIEN-APP-BUILDER-GUIDE.md)**, and the **[Verified Privacy Guide](ALIEN-PRIVACY-GUIDE.md)**.
