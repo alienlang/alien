@@ -1814,6 +1814,8 @@
         nil "xa-cli-main" "M13_CR10_PLAN_LT_GEMM_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr10_dlbuf_pcie_peak_test" "tests/ml/m13_cr10_dlbuf_pcie_peak_test.aln"
         nil "main" "PASS m13_cr10_dlbuf_pcie_peak_test (cpu)" (list 'o1))
+      (run-modes-entry repo-dir alien "m13_bp_bug23_recsys_test" "tests/ml/m13_bp_bug23_recsys_test.aln"
+        nil "main" "[PASS] m13_bp_bug23_recsys_test" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_serve_c64_test" "tests/ml/m13_cr9_serve_c64_test.aln"
         nil "xa-cli-main" "M13_CR9_SERVE_C64_PASSED" (list 'o1))
       (run-modes-entry repo-dir alien "m13_cr9_bf16_kernels_test" "tests/ml/m13_cr9_bf16_kernels_test.aln"

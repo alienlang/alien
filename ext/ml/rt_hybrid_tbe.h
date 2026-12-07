@@ -187,7 +187,7 @@ static bool ht_wait_event(RtState *st, CUevent event, const char *op, HtError e)
     bool has_nccl = false;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         const RtDistGroup *pg = &g_dist_groups[i];
-        if (pg->active && pg->is_nccl) {
+        if (pg->active && pg->is_nccl && !rt_dist_group_foreign(i)) {
             has_nccl = true;
             if (pg->timeout_ms > limit) limit = pg->timeout_ms;
         }
@@ -1008,7 +1008,7 @@ static bool ht_compute_gpu(RtState *st, HtState *hs, HtTable *t, HtBatch *b, RtS
      * unbounded cuStreamSynchronize waiting on a dead peer. */
     if (t->pending) {
         for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-            if (g_dist_groups[i].active && g_dist_groups[i].is_nccl) {
+            if (g_dist_groups[i].active && g_dist_groups[i].is_nccl && !rt_dist_group_foreign(i)) {
                 if (!ht_stage_drain(st, t, e)) return false;
                 break;
             }

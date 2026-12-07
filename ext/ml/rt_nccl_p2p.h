@@ -2051,7 +2051,7 @@ static void rt_p2p_ar_clear_ctrl(int pg_id) {
 static void rt_p2p_ar_on_stream_free(CUstream stream) {
     if (!stream) return;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_dist_groups[i].p2p_last_stream == stream) {
+        if (g_dist_groups[i].p2p_last_stream == stream && !rt_dist_group_foreign(i)) {
             g_dist_groups[i].p2p_last_stream = NULL;
         }
     }
@@ -2059,7 +2059,7 @@ static void rt_p2p_ar_on_stream_free(CUstream stream) {
 
 static void rt_p2p_ar_on_stream_sync(CUstream stream) {
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-        if (g_dist_groups[i].p2p_last_stream == stream) {
+        if (g_dist_groups[i].p2p_last_stream == stream && !rt_dist_group_foreign(i)) {
             g_dist_groups[i].p2p_last_stream = NULL;
         }
     }
@@ -2070,7 +2070,7 @@ static bool rt_p2p_ar_order_before_graph(RtState *st, CUstream stream, char *err
     if (!st || !st->is_cuda || !st->cu.loaded || st->cu.is_capturing) return true;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         RtDistGroup *pg = &g_dist_groups[i];
-        if (!pg->active || !pg->p2p_ar_ready) continue;
+        if (!pg->active || !pg->p2p_ar_ready || rt_dist_group_foreign(i)) continue;
         if (pg->p2p_last_stream && pg->p2p_last_stream != stream &&
             pg->p2p_order_ev && st->cu.cuEventRecord && g_nccl_p2p.cuStreamWaitEvent) {
             if (st->cu.cuEventRecord(pg->p2p_order_ev, pg->p2p_last_stream) != CUDA_SUCCESS ||
@@ -2091,7 +2091,7 @@ static bool rt_p2p_ar_check_poison(RtState *st, char *errcode, char *errbuf, siz
     (void)st;
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         uint32_t *ch = g_nccl_p2p.ctrl_host[i];
-        if (!ch) continue;
+        if (!ch || rt_dist_group_foreign(i)) continue; /* another in-process context's group */
         if (__atomic_load_n(&ch[1], __ATOMIC_ACQUIRE) != 0u) {
             if (g_dist_groups[i].active) rt_nccl_abort_comm(&g_dist_groups[i]);
             if (errcode) strcpy(errcode, "ERR_DIST_TIMEOUT");
@@ -2103,7 +2103,7 @@ static bool rt_p2p_ar_check_poison(RtState *st, char *errcode, char *errbuf, siz
     }
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         uint32_t *ch = g_nccl_p2p.ctrl_host[i];
-        if (!ch) continue;
+        if (!ch || rt_dist_group_foreign(i)) continue;
         if (__atomic_load_n(&ch[2], __ATOMIC_ACQUIRE) != 0u) {
             if (errcode) strcpy(errcode, "ERR_DIST_INVALID");
             if (errbuf && errsz > 0) {
@@ -3126,7 +3126,8 @@ static bool rt_dist_sync_comm_streams(RtState *st, bool abort_on_timeout, bool o
     }
     for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
         RtDistGroup *pg = &g_dist_groups[i];
-        if (!pg->active || !pg->nccl_comm_stream) continue;
+        /* Another in-process context's comm stream (possibly on another CUDA context) is never drained or aborted. */
+        if (!pg->active || !pg->nccl_comm_stream || rt_dist_group_foreign(i)) continue;
         if (only_waited && !pg->nccl_compute_waited) continue;
         int64_t cap = pg->timeout_ms > 0 ? (int64_t)pg->timeout_ms : 30000;
         if (!rt_nccl_comm_drain_bounded(st, pg, cap, abort_on_timeout, errcode, errbuf, errsz)) {

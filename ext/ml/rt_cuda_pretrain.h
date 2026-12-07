@@ -24972,7 +24972,7 @@ static bool rt_pt_resources(RtState *st, char *payload, size_t psz) {
         RtOptimCtx *ocx = (RtOptimCtx *)st->cu.optim_ctx;
         for (int i = 1; i < RT_OPTIM_MAX_LISTS; ++i) lists += ocx->lists[i].in_use ? 1 : 0;
     }
-    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) groups += g_dist_groups[i].active ? 1 : 0;
+    for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) groups += rt_dist_group_live(i) ? 1 : 0;
     snprintf(payload, psz, "slots=%d graphs=%d events=%d lists=%d groups=%d epoch=%d", st->active_handles, graphs,
              events, lists, groups, st->epoch_depth);
     return true;

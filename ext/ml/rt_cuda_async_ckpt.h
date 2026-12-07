@@ -1002,7 +1002,7 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
             return -1;
         }
         RtDistGroup *pg = &g_dist_groups[pg_id];
-        if (!pg->active) {
+        if (!rt_dist_group_live(pg_id)) { /* includes another in-process context's group */
             snprintf(payload, payload_sz, "inactive");
             return 1;
         }
@@ -1028,8 +1028,9 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
             return -1;
         }
         uint32_t nccl_mask = 0;
+        /* Only this context's groups: another in-process context keeps its live groups. */
         for (int i = 0; i < RT_MAX_DIST_GROUPS; ++i) {
-            if (g_dist_groups[i].active && g_dist_groups[i].is_nccl && g_dist_groups[i].nccl_comm) {
+            if (rt_dist_group_live(i) && g_dist_groups[i].is_nccl && g_dist_groups[i].nccl_comm) {
                 nccl_mask |= (1u << i);
             }
         }
@@ -1037,10 +1038,11 @@ static int rt_cuda_async_ckpt_try_dispatch(RtState *st, const char *verb, char *
         int closed = 0;
         /* Close all active groups (highest pg_id first so split sub-groups close before world). */
         for (int i = RT_MAX_DIST_GROUPS - 1; i >= 0; --i) {
-            if (g_dist_groups[i].active) {
+            if (rt_dist_group_live(i)) {
                 rt_dist_abort_group(&g_dist_groups[i]);
                 rt_nccl_comm_free_group(st, &g_dist_groups[i]);
                 rt_dist_close_group(&g_dist_groups[i]);
+                rt_p2p_ar_clear_ctrl(i); /* no latched P2P poison survives into the next epoch or other contexts */
                 closed++;
             }
         }
