@@ -1731,6 +1731,7 @@
 ;; Static benchmark source paths checked by alien-fmt --check.
 (def- xrt-fmt-check-bench-files ()
   (list "bench/ssm/alien_arm.aln" "bench/ssm/run.aln"
+        "bench/ecc/alien_arm.aln" "bench/ecc/run.aln"
         "bench/orbital/alien_arm.aln" "bench/orbital/run.aln"
         "bench/cas_poly/alien_arm.aln" "bench/cas_poly/run.aln"
         "bench/geodesy/alien_arm.aln" "bench/geodesy/run.aln"
@@ -1937,6 +1938,7 @@
                         "tests/exp_control_test.aln" "tests/exp_control_edge_test.aln"
                         "tests/exp_wavelet_test.aln" "tests/exp_wavelet_edge_test.aln"
                         "tests/exp_quantum_test.aln" "tests/exp_quantum_edge_test.aln"
+                        "tests/exp_ecc_coding_test.aln" "tests/exp_ecc_coding_edge_test.aln"
                         "tests/exp_nurbs_test.aln" "tests/exp_nurbs_edge_test.aln" "tests/exp_nurbs_review_test.aln"))
 
 ;; Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
@@ -2158,6 +2160,7 @@
 (def- xrt-wave1-exp-jobs-b (repo env-s wd)
   (list
     (xrt-cmd-job "exp-ssm-kalman-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ssm")) env-s wd nil)
+    (xrt-cmd-job "exp-ecc-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "ecc")) env-s wd nil)
     (xrt-cmd-job "exp-geodesy-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "geodesy")) env-s wd nil)
     (xrt-cmd-job "exp-prox-opt-test" "" (xrt-aln-script repo "tests/run_exp_pkg_test.aln" (list "prox_opt")) env-s wd nil)
     (xrt-cmd-job "exp-survival-test" ""
