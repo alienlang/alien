@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 125 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 124 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1332,9 +1332,10 @@ pub fn xav_amir_mem_info(ins: Val) -> Val {
 ///                     bits 37..52 known non-nil non-fixnum GPR mask (`ptr60`), bit 53 sticky XMM taint (`k57`),
 ///                     bit 54 sticky `xpc_*` counter taint (`k58`), bit 55 sticky writable-TC-word taint (`k59`),
 ///                     bit 56 function-constant `need-ptr60` gate enabling `ptr60` / `'nfx-nil` refinement)
-///  14..16: cfa, cfb, cfm (closure CFI provenance and sandbox fuel facts, Section 9d in xa_irv_mir_policy.aln): built
-///                     fail-closed here (every GPR forged and static-derived, no guard, code-word, entry or fuel proof,
-///                     every frame and TC word forged) and set exactly by xav-amir-st-cfi after each instruction.
+///  14..17: cfa, cfb, cfm, cfe (closure CFI provenance, closure-environment identity and sandbox fuel facts, Section
+///                     9d in xa_irv_mir_policy.aln): built fail-closed here (every GPR forged and static-derived, no guard,
+///                     code-word, entry, environment or fuel proof, every frame and TC word forged) and set exactly by
+///                     xav-amir-mk-stf after each instruction.
 pub fn xav_amir_mk_st(rsp: i64, nslots: i64, flags: i64, amask: i64, r12b: i64, vk: i64, rslots: XaiRslotsMap, soffs: Val, aux: i64, nfx: i64, fpm: XaiFpMap, ubnds: XaiIntIntMap, um: i64, cd: i64) -> XaiAmirSt {
     vec![
         rsp,
@@ -1353,7 +1354,8 @@ pub fn xav_amir_mk_st(rsp: i64, nslots: i64, flags: i64, amask: i64, r12b: i64, 
         cd,
         4294967295,
         0,
-        sym("all")
+        sym("all"),
+        0
     ]
 }
 
@@ -2061,7 +2063,7 @@ pub fn xav_amir_soffs_eq_p(a: Val, b: Val) -> bool {
     }
 }
 
-/// Check structural equality of two 17-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
+/// Check structural equality of two 18-slot AIR MIR abstract state vectors to detect worklist fixed-point convergence.
 pub fn xav_amir_st_eq_p(s1: XaiAmirSt, s2: XaiAmirSt) -> bool {
     if al_eq(s1, s2) {
         true
@@ -2069,20 +2071,24 @@ pub fn xav_amir_st_eq_p(s1: XaiAmirSt, s2: XaiAmirSt) -> bool {
         if (al_at(s1, 0) == al_at(s2, 0)) {
             if (al_at(s1, 14) == al_at(s2, 14)) {
                 if (al_at(s1, 15) == al_at(s2, 15)) {
-                    if al_truthy(&(xav_cfm_eq_p(al_at(s1, 16), al_at(s2, 16)))) {
-                        if (al_at(s1, 1) == al_at(s2, 1)) {
-                            if (al_at(s1, 2) == al_at(s2, 2)) {
-                                if (al_at(s1, 3) == al_at(s2, 3)) {
-                                    if (al_at(s1, 4) == al_at(s2, 4)) {
-                                        if (al_at(s1, 5) == al_at(s2, 5)) {
-                                            if (al_at(s1, 8) == al_at(s2, 8)) {
-                                                if (al_at(s1, 9) == al_at(s2, 9)) {
-                                                    if (al_at(s1, 12) == al_at(s2, 12)) {
-                                                        if (al_at(s1, 13) == al_at(s2, 13)) {
-                                                            if al_truthy(&(xav_amir_soffs_eq_p(al_at(s1, 7), al_at(s2, 7)))) {
-                                                                if al_truthy(&(xav_rslots_eq_p(al_at(s1, 6), al_at(s2, 6)))) {
-                                                                    if al_truthy(&(xav_fpm_eq_p(al_at(s1, 10), al_at(s2, 10)))) {
-                                                                        xav_ubnd_eq_p(al_at(s1, 11), al_at(s1, 12), al_at(s2, 11), al_at(s2, 12))
+                    if (al_at(s1, 17) == al_at(s2, 17)) {
+                        if al_truthy(&(xav_cfm_eq_p(al_at(s1, 16), al_at(s2, 16)))) {
+                            if (al_at(s1, 1) == al_at(s2, 1)) {
+                                if (al_at(s1, 2) == al_at(s2, 2)) {
+                                    if (al_at(s1, 3) == al_at(s2, 3)) {
+                                        if (al_at(s1, 4) == al_at(s2, 4)) {
+                                            if (al_at(s1, 5) == al_at(s2, 5)) {
+                                                if (al_at(s1, 8) == al_at(s2, 8)) {
+                                                    if (al_at(s1, 9) == al_at(s2, 9)) {
+                                                        if (al_at(s1, 12) == al_at(s2, 12)) {
+                                                            if (al_at(s1, 13) == al_at(s2, 13)) {
+                                                                if al_truthy(&(xav_amir_soffs_eq_p(al_at(s1, 7), al_at(s2, 7)))) {
+                                                                    if al_truthy(&(xav_rslots_eq_p(al_at(s1, 6), al_at(s2, 6)))) {
+                                                                        if al_truthy(&(xav_fpm_eq_p(al_at(s1, 10), al_at(s2, 10)))) {
+                                                                            xav_ubnd_eq_p(al_at(s1, 11), al_at(s1, 12), al_at(s2, 11), al_at(s2, 12))
+                                                                        } else {
+                                                                            None
+                                                                        }
                                                                     } else {
                                                                         None
                                                                     }
@@ -2182,7 +2188,7 @@ pub fn xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: String, blk: i
         let mfpm = xav_fpm_merge(fpm1, fpm2);
         let mcd = xav_cd_join(al_at(old, 13), al_at(new, 13));
         let (mub, mum) = xav_ubnd_merge(al_at(old, 11), al_at(old, 12), al_at(new, 11), al_at(new, 12));
-        let (mca, mcb, mcm) = xav_amir_cfi_join(old, new);
+        let (mca, mcb, mcm, mce) = xav_amir_cfi_join(old, new);
         if ((mns == ns1) &&
             (mfl == fl1) &&
             (mam == al_at(old, 3)) &&
@@ -2197,15 +2203,30 @@ pub fn xav_amir_st_merge(old: XaiAmirSt, new: XaiAmirSt, fn_name: String, blk: i
             al_eq(mub, al_at(old, 11)) &&
             (mca == al_at(old, 14)) &&
             (mcb == al_at(old, 15)) &&
-            al_eq(mcm, al_at(old, 16))) {
+            al_eq(mcm, al_at(old, 16)) &&
+            (mce == al_at(old, 17))) {
             (true, old)
         } else {
-            (true, xav_amir_st_cfi(
-                xav_amir_mk_st(rsp1, mns, mfl, mam, mb1, mvk, mrs, al_at(old, 7), maux, mnfx, mfpm, mub, mum, mcd),
+            (true, vec![
+                rsp1,
+                mns,
+                mfl,
+                mam,
+                mb1,
+                mvk,
+                mrs,
+                al_at(old, 7),
+                maux,
+                mnfx,
+                mfpm,
+                mub,
+                mum,
+                mcd,
                 mca,
                 mcb,
-                mcm
-            ))
+                mcm,
+                mce
+            ])
         }
     }
 }
@@ -3269,7 +3290,7 @@ pub fn xav_amir_cstack_step(ins: Vec<Val>, fpm: XaiFpMap, fpm1: XaiFpMap) -> Xai
 pub fn xav_amir_hlbl_p(ins: Vec<Val>, prev_ins: Val, l2b: XaiStrIntMap) -> bool {
     if (head(ins) == 3) {
         if pairp(prev_ins) {
-            if (head(prev_ins) == 15) {
+            if al_eq(head(prev_ins), 15) {
                 if (nth(1, prev_ins) == nth(3, ins)) {
                     if (stringp(nth(2, prev_ins)) || numberp(nth(2, prev_ins))) {
                         {
@@ -3540,11 +3561,11 @@ pub fn xav_amir_pair_fpm(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap) -> XaiFpMa
     let op = head(ins);
     if (!pairp(prev_ins)) {
         fpm
-    } else if ((op == 141) && (head(prev_ins) == 140) && (nth(2, prev_ins) == nth(1, ins))) {
+    } else if ((op == 141) && al_eq(head(prev_ins), 140) && (nth(2, prev_ins) == nth(1, ins))) {
         xav_fpm_del_mask(fpm, xav_bit(nth(1, ins)))
     } else if ((op == 76) &&
         (nth(1, ins) == "e") &&
-        ((head(prev_ins) == 78) || (head(prev_ins) == 139)) &&
+        (al_eq(head(prev_ins), 78) || al_eq(head(prev_ins), 139)) &&
         (nth(1, prev_ins) == nth(2, ins)) &&
         (!(nth(2, prev_ins) == nth(1, prev_ins))) &&
         (!(nth(3, ins) == nth(2, ins)))) {
@@ -3666,27 +3687,6 @@ fn xav_amir_elbl_reg_p(fpm: XaiFpMap, r: Val) -> bool {
         (fpm.len() > 0) &&
         (numberp(r) && ((r >= 0) && ((r < 16) && (!((al_map_get_or(fpm, 37, 0) & xav_bitm(r)) == 0)))))
     )
-}
-
-/// State `st` with every GPR that holds a local code label or exact label address (fpm keys 36, 37) raw: value kind 2
-/// and no non-fixnum, header, fixnum or untag proof. A code or label address is never an Alien value, so no fixnum
-/// guard, GC root slot or callee-saved root, header untag or catch-return delivery may treat it as one (a jump-table
-/// word or a syscall's rcx would otherwise keep the kind its register had before).
-// local
-fn xav_amir_llbl_raw_st(st: XaiAmirSt) -> XaiAmirSt {
-    let fpm = al_at(st, 10);
-    if (fpm.len() == 0) {
-        st
-    } else {
-        let m = (al_map_get_or(fpm, 36, 0) | al_map_get_or(fpm, 37, 0));
-        if (m == 0) {
-            st
-        } else {
-            let keep = ((m ^ 65535) & 65535);
-            let aux = al_at(st, 8);
-            xav_amir_mk_st(al_at(st, 0), al_at(st, 1), al_at(st, 2), al_at(st, 3), al_at(st, 4), xav_vk_clobber_mask_loop(al_at(st, 5), m, 0), al_at(st, 6), al_at(st, 7), xav_amir_pack_aux((aux & keep), ((aux >> 16) & keep), ((aux >> 32) & keep)), (al_at(st, 9) & keep), fpm, al_at(st, 11), al_at(st, 12), xav_cd_clr_ptr60(al_at(st, 13), m))
-        }
-    }
 }
 
 /// True when the rip-relative label `lbl` names a non-entry local block label (`l2b[lbl] > 0`, e.g. a catch handler)
@@ -3898,7 +3898,7 @@ fn xav_amir_llbl_step(ins: Vec<Val>, prev_ins: Val, fpm: XaiFpMap, fpm1: XaiFpMa
 pub fn xav_amir_setcc_zext_p(ins: Vec<Val>, prev_ins: Val) -> bool {
     (
         (head(ins) == 141) &&
-        (pairp(prev_ins) && ((head(prev_ins) == 140) && (nth(2, prev_ins) == nth(1, ins))))
+        (pairp(prev_ins) && (al_eq(head(prev_ins), 140) && (nth(2, prev_ins) == nth(1, ins))))
     )
 }
 
@@ -3948,7 +3948,7 @@ fn xav_amir_addr_read_op_p(op: i64) -> bool {
 // local
 fn xav_amir_static_tag_p(prev_ins: Val, r: i64, tag: Val, code_lbls: XaiStrSet) -> bool {
     if pairp(prev_ins) {
-        if (head(prev_ins) == 15) {
+        if al_eq(head(prev_ins), 15) {
             if (nth(1, prev_ins) == r) {
                 if numberp(tag) {
                     if (tag >= 1) {

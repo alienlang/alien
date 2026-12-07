@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 66 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 69 fns, 0 structs | 23 effectful]
 % effects: spawn=1
 -module(alien_mod).
 -export([xav_air_trailing_form_case/0, xav_air_mir_positive_tests/0, xav_run_air_pos_rt_loop/4, xav_air_neg_expected/0, xav_alist_str_get/2, xav_air_neg_judge/3, xav_run_air_neg_rt_loop/5, xav_air_extra_neg_results/1, xav_run_air_extra_negs/4, xav_run_air_neg_loop/3, xav_air_funcall_mv_path/0, xav_air_mulfx_path/0, xav_air_wordfx_path/0, xav_air_tri_path/0, xav_air_bits_path/0, xav_air_cr_loop_path/0, xav_air_arena_hnd_path/0, xav_air_self_test_targets/0, xav_st_crash_res/2, xav_st_run_one_raw/5, xav_st_run_one/5, xav_st_worker/5, xav_st_spawn_workers/7, xav_st_init_live/2, xav_st_dispatch_init/4, xav_st_fail_queued/3, xav_st_pool_loop/6, xav_st_run_serial/6, xav_st_run_pool/6, xav_collect_air_pos/6, xav_air_o2_self_test_targets/0, xav_collect_air_o2/6, xav_collect_air_o2_loop/6, xav_st_gcd_summary/4, xav_collect_air_reg/6, xav_collect_air_reg_2mode/6, xav_air_reg3_tags/0, xav_collect_air_regs/5, xav_collect_air_regs_loop/6, xav_gcd_unit_cases/0, xav_run_gcd_units_rt_loop/5, xav_sh_pro2/0, xav_sh_unit_cases/0, xav_sh_dump/2, xav_sh_unit_err/3, xav_run_sh_units_rt_loop/6, xav_run_self_test/4]).
@@ -769,7 +769,7 @@ xav_air_mir_pos_group_03() ->
             "xfn_o2r37_pos_4",
             0,
             true,
-            [[0, "xfn_o2r37_pos_4"], [18, 5], [1, 5, 4], [20, 0], [15, 11, "xfn:foo_xjtbl_1"], [59, 11], [15, 11, "std_xfn:foo_xclo_1"], [59, 11], [1, 4, 5], [19, 5], [21]]
+            [[0, "xfn_o2r37_pos_4"], [18, 5], [1, 5, 4], [20, 0], [4, 10, 7], [15, 11, "xfn:foo_xjtbl_1"], [59, 11], [15, 11, "std_xfn:foo_xclo_1"], [59, 11], [1, 4, 5], [19, 5], [21]]
         ),
         xav_amir_pos(
             "air-mir-pos-r16-ror64-op183",
@@ -1266,6 +1266,56 @@ xav_air_mir_pos_group_04() ->
         ]]
     ].
 
+%% Positive group 06 (W8-1): closure calls whose environment r10 is the very closure the code word came from (copied
+%% before or after the guard, loaded through a copy of r10, one of two guarded closures), and a dead closure body.
+% local
+% -spec xav_air_mir_pos_group_06() -> list().
+xav_air_mir_pos_group_06() ->
+    [
+        xav_amir_pos(
+            "air-mir-pos-w8-copy-then-load",
+            "xfn_w8p_1",
+            0,
+            true,
+            [[0, "xfn_w8p_1"], [14, 11, 6, -4], [13, 11, 7], [5, "ne", ".Lw8x"], [1, 10, 6], [2, 11, 6, 4], [60, 11], [0, ".Lw8x"], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-w8-load-via-env-copy",
+            "xfn_w8p_2",
+            0,
+            true,
+            [[0, "xfn_w8p_2"], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lw8x"], [1, 10, 7], [1, 2, 10], [2, 11, 2, 4], [60, 11], [0, ".Lw8x"], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-w8-two-closures-matched",
+            "xfn_w8p_3",
+            0,
+            true,
+            [[0, "xfn_w8p_3"], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lw8x"], [14, 11, 6, -4], [13, 11, 7], [5, "ne", ".Lw8x"], [1, 10, 6], [2, 11, 10, 4], [60, 11], [0, ".Lw8x"], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-w8-cmov-same-env",
+            "xfn_w8p_4",
+            0,
+            true,
+            [[0, "xfn_w8p_4"], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lw8x"], [1, 10, 7], [1, 1, 7], [10, 2, 0], [76, "e", 10, 1], [2, 11, 7, 4], [60, 11], [0, ".Lw8x"], [21]]
+        ),
+        xav_amir_pos(
+            "air-mir-pos-w8-tailguard-env",
+            "xfn_w8p_5",
+            0,
+            true,
+            [[0, "xfn_w8p_5"], [14, 11, 7, -4], [13, 11, 7], [5, "ne", ".Lw8x"], [1, 10, 7], [2, 11, 7, 4], [4, 0, 1], [7, "rt_tail_guard"], [0, ".Lw8x"], [21]]
+        ),
+        ["air-mir-pos-w8-dead-lambda-reader" | [
+            'xa-air-mir-dump',
+            "pos",
+            nil,
+            nil,
+            [["xfn_lam_w8p6", 0, 80, true, [[0, "xfn_lam_w8p6"], [2, 0, 10, 36], [21]]]]
+        ]]
+    ].
+
 %% Hand-written MIR shapes of compiler output that earlier verifiers falsely rejected (opus-4 R13 `alien-ir-verify
 %% --file` triage), each paired with the negative mutants named in its comment so the suite pins both sides.
 xav_air_mir_positive_tests() ->
@@ -1275,7 +1325,8 @@ xav_air_mir_positive_tests() ->
             xav_air_mir_pos_group_02(),
             xav_air_mir_pos_group_03(),
             xav_air_mir_pos_group_04(),
-            xav_air_mir_pos_group_05()
+            xav_air_mir_pos_group_05(),
+            xav_air_mir_pos_group_06()
         ],
         nil
     ).
@@ -2305,6 +2356,44 @@ xav_air_neg_expected_group_10() ->
         al_cons("air-mir-neg-r75-p3c-popcnt-retaddr-root", "xfn_n3r75_827@12: R1 violation: raw unboxed value in callee-saved GC root reg")
     ].
 
+%% Expected rejection reasons of the W8-1 negative group 43 (closure provenance, root entrypoints, cold fuel stubs).
+% local
+% -spec xav_air_neg_expected_group_11() -> xai_str_pair_list().
+xav_air_neg_expected_group_11() ->
+    [
+        al_cons("air-mir-neg-w8-mixed-jmpr", "xfn_w8c_1@9: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"),
+        al_cons("air-mir-neg-w8-mixed-callr", "xfn_w8c_2@12: call-r through r11 with the code word of a guarded closure other than the closure environment r10"),
+        al_cons("air-mir-neg-w8-mixed-tailguard", "xfn_w8c_3@10: rt_tail_guard through r11 with the code word of a guarded closure other than the closure environment r10"),
+        al_cons("air-mir-neg-w8-env-swap-after-load", "xfn_w8c_4@10: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"),
+        al_cons("air-mir-neg-w8-stale-env-copy", "xfn_w8c_5@11: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"),
+        al_cons("air-mir-neg-w8-cmov-env", "xfn_w8c_6@11: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"),
+        al_cons("air-mir-neg-w8-merge-env", "xfn_w8c_7@15: jmp-r through r11 with the code word of a guarded closure other than the closure environment r10"),
+        al_cons("air-mir-neg-w8-pop-env", "xfn_w8c_8@11: jmp-r through r11 with a closure environment r10 that is not a guarded closure"),
+        al_cons("air-mir-neg-w8-lea-env", "xfn_w8c_9@9: jmp-r through r11 with a closure environment r10 that is not a guarded closure"),
+        al_cons("air-mir-neg-w8-root-reads-r10", "xfn_w8c_10: root entrypoint reads r10 as its closure environment on entry"),
+        al_cons("air-mir-neg-w8-root-forward", "xfn_w8c_11: root entrypoint reads r10 as its closure environment on entry"),
+        al_cons("air-mir-neg-w8-root-top-init", "xfn___air_top_init: root entrypoint reads r10 as its closure environment on entry"),
+        al_cons("air-mir-neg-w8-root-callr-own-env", "xfn_w8c_13: root entrypoint reads r10 as its closure environment on entry"),
+        al_cons("air-mir-neg-w8-fuel-stub-branch-back", "xfn_w8c_14@8: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"),
+        al_cons("air-mir-neg-w8-fuel-stub-jcc-back", "xfn_w8c_15@8: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick"),
+        al_cons("air-mir-neg-w8-fuel-stub-label-chain", "xfn_w8c_16@8: sandbox fuel gs:[328] store not directly followed by the jl rt_sandbox_fuel_err trap of its fuel tick")
+    ].
+
+%% Expected rejection reasons of the W8-1 review R2 negative group 44 (self-recursive readers, environment grounding,
+%% malformed jump-table metadata behind the fused pre-pass).
+% local
+% -spec xav_air_neg_expected_group_12() -> xai_str_pair_list().
+xav_air_neg_expected_group_12() ->
+    [
+        al_cons("air-mir-neg-w8-self-recursive-env", "xfn_w8c_17f@5: jump back to the entry of a function that reads r10 as its closure environment with an r10 that is not a guarded closure"),
+        al_cons("air-mir-neg-w8-self-call-env", "xfn_w8c_23f@8: function xfn_w8c_23f reads r10 as its closure environment but is entered with an r10 that is not a guarded closure"),
+        al_cons("air-mir-neg-w8-dead-lambda-stub", "xfn_w8c_18: root entrypoint reads r10 as its closure environment on entry"),
+        al_cons("air-mir-neg-w8-mutual-recursion", "xfn_w8c_19a: root entrypoint reads r10 as its closure environment on entry"),
+        al_cons("air-mir-neg-w8-top-in-cycle", "xfn___air_top_init: root entrypoint reads r10 as its closure environment on entry"),
+        al_cons("air-mir-neg-w8-jtbls-not-list", "xfn_w8c_21: malformed AIR MIR jump-table metadata (expected proper list)"),
+        al_cons("air-mir-neg-w8-jtbls-bad-entry", "xfn_w8c_22: malformed AIR MIR jump-table entry: (1 2)")
+    ].
+
 %% Expected rejection reason (a substring of the verifier message, with the MIR instruction index) for every negative
 %% case, so a fault that is rejected for an unrelated reason (a malformed fixture, a moved check) fails the suite.
 % -spec xav_air_neg_expected() -> xai_str_pair_list().
@@ -2320,7 +2409,9 @@ xav_air_neg_expected() ->
             xav_air_neg_expected_group_07(),
             xav_air_neg_expected_group_08(),
             xav_air_neg_expected_group_09(),
-            xav_air_neg_expected_group_10()
+            xav_air_neg_expected_group_10(),
+            xav_air_neg_expected_group_11(),
+            xav_air_neg_expected_group_12()
         ],
         nil
     ).

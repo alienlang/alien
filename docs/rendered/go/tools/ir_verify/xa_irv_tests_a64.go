@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 39 fns, 0 structs | 2 effectful]
+// [Alien pure view (go) | 42 fns, 0 structs | 2 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -5509,6 +5509,546 @@ func xavA64W7FuelPosCases() []any {
 	}
 }
 
+// Negative W8-1 fixtures: a blr / br / rt_tail_guard closure transfer passes the very closure its code word came from
+// as the environment x9 (two guarded closures, a swapped or stale environment), a root entrypoint never reads x9, and
+// a cold fuel trap stub only calls or branches to rt_sandbox_fuel_err.
+// local
+func xavA64NegW8Cases() []any {
+	return []any{
+		[]any{
+			"a64-neg-w8-mixed-blr",
+			nil,
+			xavA64Dump(
+				"xfn_w8a1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("ldur-x"), 16, 0, 4},
+					[]any{alSym("mov-rr"), 9, 1},
+					[]any{alSym("blr"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+			"mixed closure code word and environment",
+		},
+		[]any{
+			"a64-neg-w8-mixed-br",
+			nil,
+			xavA64Dump(
+				"xfn_w8a2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a2"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("ldur-x"), 16, 0, 4},
+					[]any{alSym("mov-rr"), 9, 1},
+					[]any{alSym("br"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+			"mixed closure code word and environment",
+		},
+		[]any{
+			"a64-neg-w8-mixed-tailguard",
+			nil,
+			xavA64Dump(
+				"xfn_w8a3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a3"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("ldur-x"), 10, 0, 4},
+					[]any{alSym("mov-rr"), 9, 1},
+					[]any{alSym("movz"), 11, 1, 0},
+					[]any{alSym("b"), "rt_tail_guard"},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+			"rt_tail_guard through x10 with the code word of a guarded closure other than the closure environment x9",
+		},
+		[]any{
+			"a64-neg-w8-env-swap-after-load",
+			nil,
+			xavA64Dump(
+				"xfn_w8a4",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a4"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("mov-rr"), 9, 0},
+					[]any{alSym("ldur-x"), 16, 9, 4},
+					[]any{alSym("mov-rr"), 9, 1},
+					[]any{alSym("br"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+			"mixed closure code word and environment",
+		},
+		[]any{
+			"a64-neg-w8-stale-env-copy",
+			nil,
+			xavA64Dump(
+				"xfn_w8a5",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a5"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("mov-rr"), 9, 0},
+					[]any{alSym("mov-rr"), 2, 9},
+					[]any{alSym("mov-rr"), 9, 1},
+					[]any{alSym("ldur-x"), 16, 2, 4},
+					[]any{alSym("br"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+			"mixed closure code word and environment",
+		},
+		[]any{
+			"a64-neg-w8-root-reads-x9",
+			nil,
+			xavA64Dump(
+				"xfn_w8a6",
+				[]any{[]any{alSym("lbl"), "xfn_w8a6"}, []any{alSym("ldur-x"), 0, 9, 36}, []any{alSym("ret")}},
+			),
+			"root entrypoint reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w8-root-forward",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w8a7",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_w8a7"}, []any{alSym("b"), "xfn_lam_w8a7"}},
+					},
+					[]any{
+						"xfn_lam_w8a7",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_lam_w8a7"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"root entrypoint reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w8-root-top-init",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn___air_top_init",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn___air_top_init"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_w8a8",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w8a8"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "xfn___air_top_init"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"root entrypoint reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w8-fuel-stub-branch-back",
+			nil,
+			xavA64Dump(
+				"xfn_w8a9",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a9"},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("lbl"), ".Lw8h"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", ".Lsbf_w8"},
+					[]any{alSym("add-i"), 0, 0, 8},
+					[]any{alSym("cmp-i"), 0, 80},
+					[]any{alSym("bcond"), "lt", ".Lw8h"},
+					[]any{alSym("ret")},
+					[]any{alSym("lbl"), ".Lsbf_w8"},
+					[]any{alSym("b"), ".Lw8h"},
+				},
+			),
+			"not directly followed by the b.lt",
+		},
+		[]any{
+			"a64-neg-w8-fuel-stub-cond-back",
+			nil,
+			xavA64Dump(
+				"xfn_w8a10",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a10"},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("lbl"), ".Lw8h"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", ".Lsbf_w8"},
+					[]any{alSym("add-i"), 0, 0, 8},
+					[]any{alSym("cmp-i"), 0, 80},
+					[]any{alSym("bcond"), "lt", ".Lw8h"},
+					[]any{alSym("ret")},
+					[]any{alSym("lbl"), ".Lsbf_w8"},
+					[]any{alSym("cbz"), 0, ".Lw8h"},
+					[]any{alSym("bl"), "rt_sandbox_fuel_err"},
+					[]any{alSym("brk"), 0},
+				},
+			),
+			"not directly followed by the b.lt",
+		},
+	}
+}
+
+// Negative W8-1 review R2 fixtures: a closure body that branches back to its entry with a forged x9, environment
+// readers without a verified producer (a dead lambda stub, a reader-only cycle), csel or a CFG join putting another
+// guarded closure in x9, and a cold fuel trap stub behind two labels.
+// local
+func xavA64NegW8r2Cases() []any {
+	return []any{
+		[]any{
+			"a64-neg-w8-self-branch-env",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w8a11",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w8a11"},
+							[]any{alSym("and-bm"), 17, 0, 0, 2},
+							[]any{alSym("cmp-i"), 17, 4},
+							[]any{alSym("bcond"), "ne", ".Lx"},
+							[]any{alSym("mov-rr"), 9, 0},
+							[]any{alSym("b"), "xfn_w8a11f"},
+							[]any{alSym("lbl"), ".Lx"},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_w8a11f",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w8a11f"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("cbz"), 0, ".Lq"},
+							[]any{alSym("movz"), 9, 4096, 0},
+							[]any{alSym("b"), "xfn_w8a11f"},
+							[]any{alSym("lbl"), ".Lq"},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"branch back to the entry of a function that reads x9",
+		},
+		[]any{
+			"a64-neg-w8-dead-lambda-stub",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w8a12",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_w8a12"}, []any{alSym("ldur-x"), 0, 9, 36}, []any{alSym("ret")}},
+					},
+					[]any{
+						"xfn_lam_w8a12",
+						0,
+						32,
+						true,
+						[]any{[]any{alSym("lbl"), "xfn_lam_w8a12"}, []any{alSym("b"), "xfn_w8a12"}},
+					},
+				},
+			},
+			"root entrypoint reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w8-mutual-recursion",
+			nil,
+			[]any{
+				alSym("xa-air-a64-mir-dump"),
+				"a64-test",
+				nil,
+				nil,
+				[]any{
+					[]any{
+						"xfn_w8a13a",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w8a13a"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("cbz"), 0, ".Lqa"},
+							[]any{alSym("b"), "xfn_w8a13b"},
+							[]any{alSym("lbl"), ".Lqa"},
+							[]any{alSym("ret")},
+						},
+					},
+					[]any{
+						"xfn_w8a13b",
+						0,
+						32,
+						true,
+						[]any{
+							[]any{alSym("lbl"), "xfn_w8a13b"},
+							[]any{alSym("ldur-x"), 0, 9, 36},
+							[]any{alSym("cbz"), 0, ".Lqb"},
+							[]any{alSym("b"), "xfn_w8a13a"},
+							[]any{alSym("lbl"), ".Lqb"},
+							[]any{alSym("ret")},
+						},
+					},
+				},
+			},
+			"root entrypoint reads x9 as its closure environment",
+		},
+		[]any{
+			"a64-neg-w8-csel-env",
+			nil,
+			xavA64Dump(
+				"xfn_w8a14",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a14"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("mov-rr"), 9, 0},
+					[]any{alSym("ldur-x"), 16, 9, 4},
+					[]any{alSym("cmp-i"), 2, 0},
+					[]any{alSym("csel"), 9, 0, 1, "eq"},
+					[]any{alSym("br"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+			"closure environment",
+		},
+		[]any{
+			"a64-neg-w8-merge-env",
+			nil,
+			xavA64Dump(
+				"xfn_w8a15",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a15"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("cbz"), 2, ".La"},
+					[]any{alSym("mov-rr"), 9, 0},
+					[]any{alSym("b"), ".Lb"},
+					[]any{alSym("lbl"), ".La"},
+					[]any{alSym("mov-rr"), 9, 1},
+					[]any{alSym("lbl"), ".Lb"},
+					[]any{alSym("ldur-x"), 16, 0, 4},
+					[]any{alSym("br"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+			"mixed closure code word and environment",
+		},
+		[]any{
+			"a64-neg-w8-fuel-stub-label-chain",
+			nil,
+			xavA64Dump(
+				"xfn_w8a16",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8a16"},
+					[]any{alSym("movz"), 0, 0, 0},
+					[]any{alSym("lbl"), ".Lw8h"},
+					[]any{alSym("ldr-x"), 16, 28, 328},
+					[]any{alSym("subs-i"), 16, 16, 1},
+					[]any{alSym("str-x"), 16, 28, 328},
+					[]any{alSym("bcond"), "lt", ".Lsbf_w8"},
+					[]any{alSym("add-i"), 0, 0, 8},
+					[]any{alSym("cmp-i"), 0, 80},
+					[]any{alSym("bcond"), "lt", ".Lw8h"},
+					[]any{alSym("ret")},
+					[]any{alSym("lbl"), ".Lsbf_w8"},
+					[]any{alSym("lbl"), ".Lsbf2_w8"},
+					[]any{alSym("b"), ".Lw8h"},
+				},
+			),
+			"not directly followed by the b.lt",
+		},
+	}
+}
+
+// Positive W8-1 fixtures: closure transfers whose environment x9 is the closure the code word came from (copied
+// before the load, loaded through x9 itself, one of two guarded closures, through rt_tail_guard), and a dead closure
+// body that reads x9 (no root entrypoint).
+// local
+func xavA64W8PosCases() []any {
+	return []any{
+		[]any{
+			"a64-pos-w8-copy-then-load",
+			true,
+			xavA64Dump(
+				"xfn_w8ap1",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8ap1"},
+					[]any{alSym("stp-pre"), 29, 30, 31, -2},
+					[]any{alSym("mov-rr"), 29, 31},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("mov-rr"), 9, 1},
+					[]any{alSym("ldur-x"), 16, 1, 4},
+					[]any{alSym("blr"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("mov-rr"), 31, 29},
+					[]any{alSym("ldp-post"), 29, 30, 31, 2},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w8-load-via-x9",
+			true,
+			xavA64Dump(
+				"xfn_w8ap2",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8ap2"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("mov-rr"), 9, 0},
+					[]any{alSym("ldur-x"), 16, 9, 4},
+					[]any{alSym("br"), 16},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w8-tailguard-env",
+			true,
+			xavA64Dump(
+				"xfn_w8ap3",
+				[]any{
+					[]any{alSym("lbl"), "xfn_w8ap3"},
+					[]any{alSym("and-bm"), 17, 0, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("and-bm"), 17, 1, 0, 2},
+					[]any{alSym("cmp-i"), 17, 4},
+					[]any{alSym("bcond"), "ne", ".Lx"},
+					[]any{alSym("mov-rr"), 9, 1},
+					[]any{alSym("ldur-x"), 10, 1, 4},
+					[]any{alSym("movz"), 11, 1, 0},
+					[]any{alSym("b"), "rt_tail_guard"},
+					[]any{alSym("lbl"), ".Lx"},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+		[]any{
+			"a64-pos-w8-dead-lambda-reader",
+			true,
+			xavA64Dump(
+				"xfn_lam_w8ap4",
+				[]any{
+					[]any{alSym("lbl"), "xfn_lam_w8ap4"},
+					[]any{alSym("ldur-x"), 0, 9, 36},
+					[]any{alSym("ret")},
+				},
+			),
+		},
+	}
+}
+
 // Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 // local
 func xavA64RunPosLoop(cases []any, rtA []any, rtB []any, cnt int64) (bool, int64, *string) {
@@ -5874,7 +6414,13 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 														xavA64NegW6CatchCases(),
 														append(
 															xavA64NegW6ReviewCases(),
-															append(xavA64NegVecCases(), append(xavA64NegW7FuelCases(), xavA64NegW7EnvCases())),
+															append(
+																xavA64NegVecCases(),
+																append(
+																	xavA64NegW7FuelCases(),
+																	append(xavA64NegW7EnvCases(), append(xavA64NegW8Cases(), xavA64NegW8r2Cases())),
+																),
+															),
 														),
 													),
 												),
@@ -5893,7 +6439,10 @@ func xavRunA64Selftest(comp string, td string, rtA []any, verbose any) []any {
 		xavPolAcrPublic(),
 		append(
 			xavA64PosCases(),
-			append(xavA64B4PosCases(), append(xavA64W6PosCases(), xavA64W7FuelPosCases())),
+			append(
+				xavA64B4PosCases(),
+				append(xavA64W6PosCases(), append(xavA64W7FuelPosCases(), xavA64W8PosCases())),
+			),
 		),
 	)
 	okp, np, errp := xavA64RunPosLoop(poss, rtA, rtB, 0)
