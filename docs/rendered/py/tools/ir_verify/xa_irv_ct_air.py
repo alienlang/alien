@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 210 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 214 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -692,19 +692,25 @@ def xct_base_ids(base) -> XaiStrList:
     else:
         return map_keys(xct_rs(base))
 
-# Read through base: returns (values s fx). Unattributed regions read as secret.
+# Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
+# bump object ("hp@...") also reads the shared "hp" region, which absorbs stores made through the heap pointer.
 def xct_rg_read_loop(c: XaiCfgMap, ids: XaiStrList, objrel, s, fx):
     if (ids is None):
         return (s, fx)
     else:
         r = xct_rg_get(c, head(ids))
         k = xct_cls(al_at(r, 3), objrel)
+        ids_2 = (
+            cons(head(ids), cons("hp", tail(ids)))
+            if al_truthy(xav_str_starts_with_p(head(ids), "hp@"))
+            else ids
+        )
         if al_num_eq(k, 0):
-            return xct_rg_read_loop(c, tail(ids), objrel, (s if al_truthy(s) else al_at(r, 0)), fx)
+            return xct_rg_read_loop(c, tail(ids_2), objrel, (s if al_truthy(s) else al_at(r, 0)), fx)
         elif al_num_eq(k, 1):
-            return xct_rg_read_loop(c, tail(ids), objrel, (s if al_truthy(s) else al_at(r, 1)), (al_at(r, 2) if al_truthy(fx) else None))
+            return xct_rg_read_loop(c, tail(ids_2), objrel, (s if al_truthy(s) else al_at(r, 1)), (al_at(r, 2) if al_truthy(fx) else None))
         else:
-            return xct_rg_read_loop(c, tail(ids), objrel, (s if al_truthy(s) else al_or(al_at(r, 0), lambda: al_at(r, 1))), (al_at(r, 2) if al_truthy(fx) else None))
+            return xct_rg_read_loop(c, tail(ids_2), objrel, (s if al_truthy(s) else al_or(al_at(r, 0), lambda: al_at(r, 1))), (al_at(r, 2) if al_truthy(fx) else None))
 
 # Read the length word (object offset 8) through regions ids: (values s fx), exact from the field slots when every
 # region tracks it (an inline-allocated string or vector keeps its public length there), else the region-wide bits.
@@ -733,7 +739,8 @@ def xct_rg_write_loop(c: XaiCfgMap, ids: XaiStrList, objrel, s, fx) -> XaiCfgMap
     return xct_rg_join_loop(xav_list_fold((lambda acc, id: xct_fld_kill(acc, id)), c, ids), ids, objrel, s, fx)
 
 # Region-wide weak join of a store into every region of ids (field slots untouched). A store into an inline-bump
-# object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound.
+# object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound;
+# a store through the heap pointer itself ("hp") may reach any bump object, so it kills and joins into every one.
 def xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel, s, fx) -> XaiCfgMap:
     if (ids is None):
         return c
@@ -741,9 +748,21 @@ def xct_rg_join_loop(c: XaiCfgMap, ids: XaiStrList, objrel, s, fx) -> XaiCfgMap:
         id = head(ids)
         r = xct_rg_get(c, id)
         k = xct_cls(al_at(r, 3), objrel)
-        c1 = (xct_rg_put(c, "hp", s, s, fx, "obj") if al_truthy(xav_str_starts_with_p(id, "hp@")) else c)
+        c1 = (xct_rg_put(c, "hp", s, s, fx, "obj") if al_truthy(xav_str_starts_with_p(id, "hp@")) else (xct_hp_join_all(c, s, fx) if al_equal(id, "hp") else c))
         c2 = (xct_rg_write_all(c1, map_keys(c1.get("store")), s, fx) if al_equal(id, "unk") else (xct_rg_put(c1, id, s, None, True, al_at(r, 3)) if al_num_eq(k, 0) else (xct_rg_put(c1, id, None, s, fx, al_at(r, 3)) if al_num_eq(k, 1) else xct_rg_put(c1, id, s, s, fx, al_at(r, 3)))))
         return xct_rg_join_loop(c2, tail(ids), objrel, s, fx)
+
+# Join a store through the heap pointer into every inline bump object region, dropping their field slots.
+def xct_hp_join_all(c: XaiCfgMap, s, fx) -> XaiCfgMap:
+    return xav_list_fold(
+        (lambda acc, id: (
+            xct_rg_put(xct_fld_kill(acc, id), id, s, s, fx, "obj")
+            if al_truthy(xav_str_starts_with_p(id, "hp@"))
+            else acc
+        )),
+        c,
+        map_keys(c.get("store"))
+    )
 
 # A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
 def xct_rg_write_all(c: XaiCfgMap, ids: XaiStrList, s, fx) -> XaiCfgMap:
@@ -1582,6 +1601,8 @@ def xct_parse_blocks_loop(bs: list[Any], acc: list[Any], bm: XaiCfgMap, name: st
     if (bs is None):
         if (acc is None):
             return (name + ": function has no blocks")
+        elif al_truthy(xct_ssa_err(reverse(acc))):
+            return (name + ": " + xct_ssa_err(reverse(acc)))
         else:
             return [name, params, reverse(acc), bm]
     else:
@@ -1590,6 +1611,33 @@ def xct_parse_blocks_loop(bs: list[Any], acc: list[Any], bm: XaiCfgMap, name: st
             return (name + ": " + b)
         else:
             return xct_parse_blocks_loop(tail(bs), cons(b, acc), map_put(bm, al_at(b, 0), b), name, params)
+
+# SSA precondition of the persistent identity map: every block parameter and instruction destination is defined
+# once, and no name contains "@" or ":" (reserved for synthesized "root@+k" identities and map key prefixes).
+# Returns the first error string, or nil.
+def xct_ssa_err(blocks: list[Any]):
+    return xct_ssa_names_err(xav_list_fold(
+        (lambda acc, b: xav_list_fold(
+            (lambda l, ins: append(xct_cars(nth(0, ins), None), l)),
+            append(al_at(b, 1), acc),
+            al_at(b, 2)
+        )),
+        None,
+        blocks
+    ), {})
+
+# First duplicate or reserved-character name of names (seen holds the names already defined), or nil.
+def xct_ssa_names_err(names: list[Any], seen: XctAmap):
+    if (names is None):
+        return None
+    else:
+        nm = str(head(names))
+        if (nm in seen):
+            return ("duplicate SSA definition of '" + nm + "' (CT check needs SSA)")
+        elif ((string_find(nm, "@", 0) >= 0) or (string_find(nm, ":", 0) >= 0)):
+            return ("value name '" + nm + "' contains a reserved character (@ or :)")
+        else:
+            return xct_ssa_names_err(tail(names), map_put(seen, nm, True))
 
 # Index the funcs of an (air-module ...) form by name: (values ok fns-map ordered-names err).
 def xct_index_funcs(forms: Any, m: XaiCfgMap, names: list[Any]):
@@ -1656,12 +1704,17 @@ def xct_tag0_refine(c: XaiCfgMap, n: str, v):
         else:
             return v1
 
-# Identity of an operand within the current block: aliases recorded by xct-loc-alias, else its own name.
+# Identity of an operand: its block-local alias (an "al:" cdefs entry valid only under this block's abstract state),
+# else its SSA-wide alias recorded by xct-loc-alias, else its own name.
 def xct_vn(c: XaiCfgMap, x):
     if (symbolp(x) and (not (x is None)) and (not al_eq(x, True))):
-        return al_map_get_or(c.get("loc"), str(x), str(x))
+        return al_map_get_or(c.get("cdefs"), ("al:" + str(x)), al_map_get_or(c.get("loc"), str(x), str(x)))
     else:
         return None
+
+# True when operand x's identity is block-local (derived from the current abstract state, not from SSA structure).
+def xct_vn_local_p(c: XaiCfgMap, x) -> bool:
+    return (symbolp(x) and (al_bool((not (x is None))) and al_bool((("al:" + str(x)) in c.get("cdefs")))))
 
 # Join av into SSA value name, flagging a change.
 def xct_def(c: XaiCfgMap, name: str, av) -> XaiCfgMap:
@@ -1679,10 +1732,13 @@ def xct_def_dsts(c: XaiCfgMap, dsts: list[Any], av) -> XaiCfgMap:
     else:
         return xct_def_dsts(xct_def(c, head(head(dsts)), av), tail(dsts), av)
 
-# Record a block-local identity fact: name is the same dynamic value as vn.
-def xct_loc_alias(c: XaiCfgMap, name: str, vn) -> XaiCfgMap:
+# Record an identity fact name == vn: SSA-wide in "loc" (it persists across blocks and fixpoint passes, so it may
+# only follow from SSA structure), or block-local in "cdefs" when local-p (it depends on the current abstract state).
+def xct_loc_alias(c: XaiCfgMap, name: str, vn, local_p: bool) -> XaiCfgMap:
     if (vn is None):
         return c
+    elif al_truthy(local_p):
+        return map_put(c, "cdefs", map_put(c.get("cdefs"), ("al:" + name), vn))
     else:
         return map_put(c, "loc", map_put(c.get("loc"), name, vn))
 
@@ -1861,7 +1917,8 @@ def xct_store_taint(c: XaiCfgMap, v) -> bool:
         else (xct_reach_secret_p(c, v) if (not (xct_rs(v) is None)) else None)
     )
 
-# Shift transfer: constant counts keep known bits and the shl/sar fixnum identity; secret variable counts are sinks.
+# Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
+# the operand is currently a fixnum, which a later pass may widen); secret variable counts are sinks.
 def xct_eval_shift(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     a = xct_opnd(c, nth(0, args))
     k = xct_imm(nth(1, args))
@@ -1876,7 +1933,7 @@ def xct_eval_shift(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
         ), dst, xct_data([a, cnt]))
     elif al_equal(op, "l.shl"):
         c1 = (
-            map_put(c, "loc", map_put(c.get("loc"), ("sh3:" + dst), xct_vn(c, nth(0, args))))
+            map_put(c, "cdefs", map_put(c.get("cdefs"), ("sh3:" + dst), xct_vn(c, nth(0, args))))
             if al_truthy(xct_fx(a))
             else c
         )
@@ -1884,11 +1941,11 @@ def xct_eval_shift(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
     else:
         src = xct_vn(c, nth(0, args))
         orig = (
-            c.get("loc").get(("sh3:" + src))
+            c.get("cdefs").get(("sh3:" + src))
             if (al_equal(op, "l.sar") and al_num_eq(k, 3) and (not (src is None)))
             else None
         )
-        c1 = (c if (orig is None) else xct_loc_alias(c, dst, orig))
+        c1 = (c if (orig is None) else xct_loc_alias(c, dst, orig, True))
         return xct_def(c1, dst, xct_shr_k(a, k, al_equal(op, "l.sar")))
 
 # Abstract sum a + b, non-negative when one operand (or its block-local alias) is non-negative and below a constant
@@ -1926,11 +1983,11 @@ def xct_off_alias(c: XaiCfgMap, dst: str, x, y, sub_p: bool) -> XaiCfgMap:
     if ((k is None) or (vn is None) or (k2 > 4294967296) or (k2 < -4294967296)):
         return c
     elif al_num_eq(k2, 0):
-        return xct_loc_alias(c, dst, (vn if (o is None) else head(o)))
+        return xct_loc_alias(c, dst, (vn if (o is None) else head(o)), xct_vn_local_p(c, x))
     else:
         root = (vn if (o is None) else head(o))
         nv = (root + "@+" + str(k2))
-        c1 = xct_loc_alias(c, dst, nv)
+        c1 = xct_loc_alias(c, dst, nv, xct_vn_local_p(c, x))
         return map_put(c1, "loc", map_put(c1.get("loc"), ("o:" + nv), cons(root, k2)))
 
 # True when identity vn = root + k lies between two offsets of root proven non-negative, root + lo and root + hi with
@@ -2030,7 +2087,7 @@ def xct_eval_unop(c: XaiCfgMap, op: str, dst: str, args: list[Any]):
         al_equal(op, "h.refine") or
         al_equal(op, "l.addr") or
         al_equal(op, "l.bitcast")):
-        return xct_def(xct_loc_alias(c, dst, xct_vn(c, head(args))), dst, a)
+        return xct_def(xct_loc_alias(c, dst, xct_vn(c, head(args)), xct_vn_local_p(c, head(args))), dst, a)
     elif al_equal(op, "l.tag"):
         tg = ((0 if (xct_imm(nth(1, args)) is None) else xct_imm(nth(1, args))) & 7)
         return xct_def(c, dst, xct_with_po(xct_mk(xct_s(a), ((xct_kz(a) & 65528) | (tg ^ 7)), ((xct_ko(a) & 65528) | tg), xct_hz(a), None, xct_rs(a), None), xct_po_add(xct_po(a), tg)))

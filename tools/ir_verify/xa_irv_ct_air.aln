@@ -448,12 +448,14 @@
 (def xct-base-ids (base) -> xai-str-list
   (if (null (xct-rs base)) (list "unk") (map-keys (xct-rs base))))
 
-;; Read through base: returns (values s fx). Unattributed regions read as secret.
+;; Read through base: returns (values s fx). Unattributed regions read as secret. A region-wide read of an inline
+;; bump object ("hp@...") also reads the shared "hp" region, which absorbs stores made through the heap pointer.
 (def xct-rg-read-loop ((c xai-cfg-map) (ids xai-str-list) objrel s fx)
   (if (null ids)
     (values s fx)
     (let* ((r (xct-rg-get c (car ids)))
-           (k (xct-cls (at r 3) objrel)))
+           (k (xct-cls (at r 3) objrel))
+           (ids (if (xav-str-starts-with-p (car ids) "hp@") (cons (car ids) (cons "hp" (cdr ids))) ids)))
       (cond
         ((fx= k 0) (xct-rg-read-loop c (cdr ids) objrel (or s (at r 0)) fx))
         ((fx= k 1) (xct-rg-read-loop c (cdr ids) objrel (or s (at r 1)) (and fx (at r 2))))
@@ -480,20 +482,29 @@
                     ids objrel s fx))
 
 ;; Region-wide weak join of a store into every region of ids (field slots untouched). A store into an inline-bump
-;; object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound.
+;; object ("hp@...") also joins into the shared "hp" region, so reads through the heap pointer itself stay sound;
+;; a store through the heap pointer itself ("hp") may reach any bump object, so it kills and joins into every one.
 (def xct-rg-join-loop ((c xai-cfg-map) (ids xai-str-list) objrel s fx) -> xai-cfg-map
   (if (null ids)
     c
     (let* ((id (car ids))
            (r (xct-rg-get c id))
            (k (xct-cls (at r 3) objrel))
-           (c1 (if (xav-str-starts-with-p id "hp@") (xct-rg-put c "hp" s s fx "obj") c))
+           (c1 (cond ((xav-str-starts-with-p id "hp@") (xct-rg-put c "hp" s s fx "obj"))
+                     ((equal id "hp") (xct-hp-join-all c s fx))
+                     (t c)))
            (c2 (cond
                  ((equal id "unk") (xct-rg-write-all c1 (map-keys (get c1 "store")) s fx))
                  ((fx= k 0) (xct-rg-put c1 id s nil t (at r 3)))
                  ((fx= k 1) (xct-rg-put c1 id nil s fx (at r 3)))
                  (t (xct-rg-put c1 id s s fx (at r 3))))))
       (xct-rg-join-loop c2 (cdr ids) objrel s fx))))
+
+;; Join a store through the heap pointer into every inline bump object region, dropping their field slots.
+(def xct-hp-join-all ((c xai-cfg-map) s fx) -> xai-cfg-map
+  (xav-list-fold (lambda ((acc xai-cfg-map) (id str)) -> xai-cfg-map
+                   (if (xav-str-starts-with-p id "hp@") (xct-rg-put (xct-fld-kill acc id) id s s fx "obj") acc))
+                 c (map-keys (get c "store"))))
 
 ;; A store through an unattributed pointer may alias every region: join into all of them and drop all field slots.
 (def xct-rg-write-all ((c xai-cfg-map) (ids xai-str-list) s fx) -> xai-cfg-map
@@ -1110,11 +1121,33 @@
 ;; Parse block forms in order into a function record.
 (def xct-parse-blocks-loop ((bs list) (acc list) (bm xai-cfg-map) (name str) params)
   (if (null bs)
-    (if (null acc) (cat name ": function has no blocks") (vec name params (reverse acc) bm))
+    (cond ((null acc) (cat name ": function has no blocks"))
+          ((xct-ssa-err (reverse acc)) (cat name ": " (xct-ssa-err (reverse acc))))
+          (t (vec name params (reverse acc) bm)))
     (let ((b (xct-parse-block (car bs))))
       (if (stringp b)
         (cat name ": " b)
         (xct-parse-blocks-loop (cdr bs) (cons b acc) (put bm (at b 0) b) name params)))))
+
+;; SSA precondition of the persistent identity map: every block parameter and instruction destination is defined
+;; once, and no name contains "@" or ":" (reserved for synthesized "root@+k" identities and map key prefixes).
+;; Returns the first error string, or nil.
+(def xct-ssa-err ((blocks list))
+  (xct-ssa-names-err (xav-list-fold (lambda ((acc list) b) -> list
+                                      (xav-list-fold (lambda ((l list) ins) -> list (append (xct-cars (nth 0 ins) nil) l))
+                                                     (append (at b 1) acc) (at b 2)))
+                                    nil blocks)
+                     (map)))
+
+;; First duplicate or reserved-character name of names (seen holds the names already defined), or nil.
+(def xct-ssa-names-err ((names list) (seen xct-amap))
+  (if (null names)
+    nil
+    (let ((nm (str (car names))))
+      (cond ((has seen nm) (cat "duplicate SSA definition of '" nm "' (CT check needs SSA)"))
+            ((or (fx>= (string-find nm "@" 0) 0) (fx>= (string-find nm ":" 0) 0))
+             (cat "value name '" nm "' contains a reserved character (@ or :)"))
+            (t (xct-ssa-names-err (cdr names) (put seen nm t)))))))
 
 ;; Index the funcs of an (air-module ...) form by name: (values ok fns-map ordered-names err).
 (def xct-index-funcs ((forms any) (m xai-cfg-map) (names list))
@@ -1161,11 +1194,16 @@
         (xct-with-nn (xct-mk (xct-s v1) (xct-kz v1) (xct-ko v1) t t nil nil))
         v1))))
 
-;; Identity of an operand within the current block: aliases recorded by xct-loc-alias, else its own name.
+;; Identity of an operand: its block-local alias (an "al:" cdefs entry valid only under this block's abstract state),
+;; else its SSA-wide alias recorded by xct-loc-alias, else its own name.
 (def xct-vn ((c xai-cfg-map) x)
   (if (and (symbolp x) (not (null x)) (not (eq x t)))
-    (get-or (get c "loc") (str x) (str x))
+    (get-or (get c "cdefs") (cat "al:" (str x)) (get-or (get c "loc") (str x) (str x)))
     nil))
+
+;; True when operand x's identity is block-local (derived from the current abstract state, not from SSA structure).
+(def xct-vn-local-p ((c xai-cfg-map) x) -> bool
+  (and (symbolp x) (not (null x)) (has (get c "cdefs") (cat "al:" (str x)))))
 
 ;; Join av into SSA value name, flagging a change.
 (def xct-def ((c xai-cfg-map) (name str) av) -> xai-cfg-map
@@ -1181,9 +1219,12 @@
     c
     (xct-def-dsts (xct-def c (car (car dsts)) av) (cdr dsts) av)))
 
-;; Record a block-local identity fact: name is the same dynamic value as vn.
-(def xct-loc-alias ((c xai-cfg-map) (name str) vn) -> xai-cfg-map
-  (if (null vn) c (put c "loc" (put (get c "loc") name vn))))
+;; Record an identity fact name == vn: SSA-wide in "loc" (it persists across blocks and fixpoint passes, so it may
+;; only follow from SSA structure), or block-local in "cdefs" when local-p (it depends on the current abstract state).
+(def xct-loc-alias ((c xai-cfg-map) (name str) vn (local-p bool)) -> xai-cfg-map
+  (cond ((null vn) c)
+        (local-p (put c "cdefs" (put (get c "cdefs") (cat "al:" name) vn)))
+        (t (put c "loc" (put (get c "loc") name vn)))))
 
 ;; Location string for violation messages.
 (def xct-where ((c xai-cfg-map)) -> str
@@ -1302,7 +1343,8 @@
 (def xct-store-taint ((c xai-cfg-map) v) -> bool
   (or (not (null (xct-s v))) (and (not (null (xct-rs v))) (xct-reach-secret-p c v))))
 
-;; Shift transfer: constant counts keep known bits and the shl/sar fixnum identity; secret variable counts are sinks.
+;; Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
+;; the operand is currently a fixnum, which a later pass may widen); secret variable counts are sinks.
 (def xct-eval-shift ((c xai-cfg-map) (op str) (dst str) (args list))
   (let* ((a (xct-opnd c (nth 0 args)))
          (k (xct-imm (nth 1 args)))
@@ -1313,12 +1355,12 @@
        (xct-def (if (xct-s cnt) (xct-viol c (cat (xct-where c) ": secret variable shift count in " op)) c) dst
                 (xct-data (list a cnt))))
       ((equal op "l.shl")
-       (let* ((c1 (if (xct-fx a) (put c "loc" (put (get c "loc") (cat "sh3:" dst) (xct-vn c (nth 0 args)))) c)))
+       (let* ((c1 (if (xct-fx a) (put c "cdefs" (put (get c "cdefs") (cat "sh3:" dst) (xct-vn c (nth 0 args)))) c)))
          (xct-def (if (fx= k 3) c1 c) dst (xct-shl-k a k))))
       (t
        (let* ((src (xct-vn c (nth 0 args)))
-              (orig (if (and (equal op "l.sar") (fx= k 3) (not (null src))) (get (get c "loc") (cat "sh3:" src)) nil))
-              (c1 (if (null orig) c (xct-loc-alias c dst orig))))
+              (orig (if (and (equal op "l.sar") (fx= k 3) (not (null src))) (get (get c "cdefs") (cat "sh3:" src)) nil))
+              (c1 (if (null orig) c (xct-loc-alias c dst orig t))))
          (xct-def c1 dst (xct-shr-k a k (equal op "l.sar"))))))))
 
 ;; Abstract sum a + b, non-negative when one operand (or its block-local alias) is non-negative and below a constant
@@ -1343,10 +1385,10 @@
          (k2 (if (null k) 0 (fx+ (if (null o) 0 (cdr o)) (if sub-p (fx- 0 k) k)))))
     (cond
       ((or (null k) (null vn) (fx> k2 4294967296) (fx< k2 -4294967296)) c)
-      ((fx= k2 0) (xct-loc-alias c dst (if (null o) vn (car o))))
+      ((fx= k2 0) (xct-loc-alias c dst (if (null o) vn (car o)) (xct-vn-local-p c x)))
       (t (let* ((root (if (null o) vn (car o)))
                 (nv (cat root "@+" (str k2)))
-                (c1 (xct-loc-alias c dst nv)))
+                (c1 (xct-loc-alias c dst nv (xct-vn-local-p c x))))
            (put c1 "loc" (put (get c1 "loc") (cat "o:" nv) (cons root k2))))))))
 
 ;; True when identity vn = root + k lies between two offsets of root proven non-negative, root + lo and root + hi with
@@ -1408,7 +1450,7 @@
     (cond
       ((null a) c)
       ((or (equal op "l.val.bits") (equal op "l.fix.word") (equal op "h.refine") (equal op "l.addr") (equal op "l.bitcast"))
-       (xct-def (xct-loc-alias c dst (xct-vn c (car args))) dst a))
+       (xct-def (xct-loc-alias c dst (xct-vn c (car args)) (xct-vn-local-p c (car args))) dst a))
       ((equal op "l.tag")
        (let ((tg (fxand (if (null (xct-imm (nth 1 args))) 0 (xct-imm (nth 1 args))) 7)))
          (xct-def c dst (xct-with-po (xct-mk (xct-s a) (fxor (fxand (xct-kz a) 65528) (fxxor tg 7)) (fxor (fxand (xct-ko a) 65528) tg)
