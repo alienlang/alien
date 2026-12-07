@@ -2931,7 +2931,11 @@ pub fn xa_tr_seed_loop(forms: Val, ctx: Val) -> Val {
                 xa_tr_seed_loop(tail(forms), xa_avl_put(concat("mk:make-", low), low, xa_avl_put(concat("ty:", low), low, ctx)))
             } else if ((hn == "__xa_data_meta") && stringp(nth(1, f))) {
                 let low = string_downcase(nth(1, f));
-                xa_tr_seed_loop(tail(forms), xa_tr_seed_variants((if pairp(tail(tail(tail(f)))) { nth(3, f) } else { None }), low, xa_avl_put(concat("ty:", low), low, ctx)))
+                xa_tr_seed_loop(tail(forms), xa_trxu_seed_vfields(
+                    f,
+                    low,
+                    xa_tr_seed_variants((if pairp(tail(tail(tail(f)))) { nth(3, f) } else { None }), low, xa_avl_put(concat("ty:", low), low, xa_tr_collect_dmeta(f, ctx)))
+                ))
             } else {
                 xa_tr_seed_loop(tail(forms), ctx)
             }

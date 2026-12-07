@@ -727,17 +727,25 @@ xae_t15_maybe_rec_p(Texpr, Smap, Tpset) ->
         end
     end.
 
-%% Extracts `--check-contracts` refinement predicates from a record type (including record-valued type aliases).
+%% Extracts `--check-contracts` refinement predicates from a record type (including plain and nullable record aliases).
 xae_t15_rec_refine_preds(Texpr, Smap, Tpset, To) ->
     case (not al_truthy(xae_t15_maybe_rec_p(Texpr, Smap, Tpset))) of
         true -> nil;
         false ->
             Et = xae_expand_type(Texpr, Smap, Tpset, #{}, #{}),
             case al_truthy(xae_t15_record_form_p(Et)) of
-                true ->
-                    Rec = xae_t15_parse_record(Et),
-                    xae_t15_rec_field_preds(al_at(Rec, 1), Smap, Tpset, To, nil);
-                false -> nil
+                true -> Rec = xae_t15_parse_record(Et),
+                xae_t15_rec_field_preds(al_at(Rec, 1), Smap, Tpset, To, nil);
+                false -> case (al_truthy(xae_t12_opt_type_p(Et)) andalso
+                    al_truthy(xae_t15_record_form_p(xae_t12_unwrap_opt(Et)))) of
+                    true -> Rec_1 = xae_t15_parse_record(xae_t12_unwrap_opt(Et)),
+                    Fps = xae_t15_rec_field_preds(al_at(Rec_1, 1), Smap, Tpset, To, nil),
+                    case (Fps =:= nil orelse Fps =:= []) of
+                        true -> nil;
+                        false -> [['if', [null, To], true, xae_t12_conj(Fps)]]
+                    end;
+                    false -> nil
+                end
             end
     end.
 

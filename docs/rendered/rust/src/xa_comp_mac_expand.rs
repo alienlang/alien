@@ -962,7 +962,9 @@ pub fn xa_chk_push_proper_exprs(xs: Val, istop: Val, acc: Val) -> Val {
     }
 }
 
-/// Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
+/// Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols. A
+/// `#(...)` vector literal in a refinement predicate (the `__xa_vec_lit` form, or a vector object from the daemon's
+/// reader) has only its elements checked: data, and the holes of a quasiquoted template.
 pub fn xa_chk_decl_loop(dstk: Val) -> Val {
     if dstk.is_none() {
         true
@@ -978,6 +980,10 @@ pub fn xa_chk_decl_loop(dstk: Val) -> Val {
             }
         } else if al_truthy(&(xa_sym_type_quote_p(d))) {
             xa_chk_decl_loop(rem)
+        } else if (pairp(d) && symbolp(head(d)) && (head(d).to_string() == "__xa_vec_lit")) {
+            xa_chk_decl_loop(xa_chk_push_list(tail(d), rem))
+        } else if vecp(d) {
+            xa_chk_decl_loop(xa_append_fast(xa_qq_vec_to_list(d, (d.len() - 1), None), rem))
         } else if pairp(d) {
             xa_chk_decl_loop(xa_chk_push_list(d, rem))
         } else {

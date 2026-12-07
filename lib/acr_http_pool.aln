@@ -9,6 +9,9 @@
 ;;;   - HTTP/2 multiplexed pooling (h2c & h2 over TLS 1.3 ALPN h2) sharing active connections per origin
 ;;;     across concurrent green actors up to max-concurrent-streams, with stream-isolated timeouts,
 ;;;     graceful GOAWAY draining, holder crash reclamation, and leak-free close draining
+;;;   - Opt-in DNS-rebind-safe pinned dialing (http-pool-request-pinned): dial a validated IPv4 dial-ip while
+;;;     presenting the real authority as Host / :authority / TLS SNI, with mandatory TLS pin or CA trust and
+;;;     connections keyed by (partition-key, scheme, dial-ip, port, authority, TLS scope)
 ;;; Usage:
 ;;;   (import acr_http_pool :as hpool)
 ;;;   Compile with: build/alien --acr --strict-types --lib-dir lib --file app.aln ...
@@ -24,7 +27,10 @@
     httppoolstats-psk-tickets-cached httppoolstats-h2-conns-opened httppoolstats-h2-streams-muxed
     httppoolstats-idle-conns httppoolstats-active-conns
     HttpPool
+    HttpPoolDial make-httppooldial httppooldial-dial-ip httppooldial-authority httppooldial-partition-key
+    httppooldial-tls-opts httppooldial-max-response-bytes
     http-pool-default-opts http-pool-new http-pool-request http-pool-request-opts
+    http-pool-dial http-pool-dial-error http-pool-request-pinned
     http-pool-stats http-pool-close)
   (import acr_net :as net)
   (import acr_tls :as tls)
@@ -58,6 +64,16 @@
     (reused bool)
     (resumed bool)
     (protocol str))
+
+  ;; Opt-in pinned dial target: dial-ip (IPv4 literal) is dialed verbatim, authority ("host[:port]") is sent as
+  ;; Host / :authority with its host as TLS SNI, partition-key isolates per top-level site, tls-opts overlays the
+  ;; pool TLS options, and max-response-bytes > 0 caps the returned body (0 keeps the 16 MiB reader bound).
+  (struct HttpPoolDial
+    (dial-ip str)
+    (authority str)
+    (partition-key str)
+    (tls-opts (map sym str))
+    (max-response-bytes i64))
 
   ;; Aggregate runtime statistics snapshot returned by http-pool-stats.
   (struct HttpPoolStats
@@ -174,6 +190,36 @@
       ((equal scheme "h2")
        (cat "h2://" host ":" (str port) "#" (tls-scope-digest "h2" host port topts "h2")))
       (t (cat scheme "://" host ":" (str port)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2b. Pinned Dial Target Validation & Partitioned Keying
+  ;; ---------------------------------------------------------------------------
+
+  ;; True when s[i, n) holds no control byte, space or DEL (partition keys are opaque visible strings).
+  (def- visible-p ((s str) (i i64) (n i64)) -> bool
+    (cond
+      ((fx>= i n) t)
+      ((or (fx<= (byte s i) 32) (fx= (byte s i) 127)) nil)
+      (t (visible-p s (fx+ i 1) n))))
+
+  ;; Drop every caller header whose OWS-trimmed name is "host" (any case) so only the pinned authority is sent.
+  (def- strip-host-headers ((hdrs (map str str)) (ks (list str)) (acc (map str str))) -> (map str str)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (strip-host-headers hdrs (cdr ks)
+          (if (equal (hp/http-ascii-lower (hp/http-trim-ows k)) "host") acc (put acc k (get hdrs k)))))))
+
+  ;; Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
+  ;; for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
+  (def- dial-origin-key ((scheme str) (ip str) (port i64) (auth str) (part str) (topts (map sym str)) (cap i64))
+      -> str
+    (let ((tls-d (cond
+                   ((equal scheme "https") (tls-scope-digest "https" ip port topts "http/1.1"))
+                   ((equal scheme "h2") (tls-scope-digest "h2" ip port topts "h2"))
+                   (t ""))))
+      (cat "dial:" scheme "://" ip ":" (str port) "#"
+           (sha256 (bytes-concat (list "alien-http-pool-dial-v1" (sha256 scheme) (sha256 ip) (sha256 (str port))
+                                       (sha256 auth) (sha256 part) (sha256 tls-d) (sha256 (str cap))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Internal Pool Actor Protocol & State
@@ -901,7 +947,7 @@
   ;; Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
   ;; Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
   (def- exchange-http ((fd i64) (host str) (port i64) (method str) (path str)
-                       (headers (map str str)) (body str) (deadline-ns i64) (reused bool))
+                       (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (reused bool))
       -> (tuple (? HttpPoolResp) bool bool) !io
     (let ((w-ms (ms-left deadline-ns)))
       (if (fx<= w-ms 0)
@@ -921,7 +967,7 @@
                      (vec nil nil (and reused (fx> (ms-left deadline-ns) 5))))
                     (t
                      (let* ((rem2 (ms-left deadline-ns))
-                            (res (hc/read-http-response-loop fd first method (if (fx> rem2 0) rem2 1) 16))
+                            (res (hc/read-http-response-cap fd first method (if (fx> rem2 0) rem2 1) 16 cap))
                             (rm (car res)))
                        (if (null rm)
                          (vec nil nil nil)
@@ -929,7 +975,7 @@
 
   ;; Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
   (def- exchange-https ((conn tls/TLSConnection) (host str) (port i64) (method str) (path str)
-                        (headers (map str str)) (body str) (deadline-ns i64) (reused bool) (resumed bool))
+                        (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (reused bool) (resumed bool))
       -> (tuple (? HttpPoolResp) bool tls/TLSConnection str bool) !io
     (if (fx<= (ms-left deadline-ns) 0)
       (vec nil nil conn "" nil)
@@ -950,7 +996,7 @@
                    (vec nil nil (car rd) (tls/acr-tls-take-ticket (car rd)) nil))
                   (t
                    (let* ((rem2 (ms-left deadline-ns))
-                          (rr (hc/tls-read-http-response-loop (car rd) (cdr rd) method (if (fx> rem2 0) rem2 1) 16))
+                          (rr (hc/tls-read-http-response-cap (car rd) (cdr rd) method (if (fx> rem2 0) rem2 1) 16 cap))
                           (c3 (at rr 3))
                           (rm (at rr 1))
                           (tkt (tls/acr-tls-take-ticket c3)))
@@ -961,13 +1007,13 @@
 
   ;; Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
   (def- run-fresh-http ((coord (pid PoolCmd)) (origin str) (host str) (port i64) (method str) (path str)
-                        (headers (map str str)) (body str) (deadline-ns i64) (idle-ns i64) (stale-retry bool)
+                        (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (idle-ns i64) (stale-retry bool)
                         (me (pid PoolReply)) (tok i64)) -> (? HttpPoolResp) (!io !actors !try)
     (let* ((c-ms (ms-left deadline-ns))
            (fd (if (fx> c-ms 0) (net/acr-tcp-connect-opt host port c-ms) nil)))
       (if (null fd)
         (progn (send-release-h1 coord origin nil nil nil stale-retry "" me tok) nil)
-        (let* ((ex (exchange-http fd host port method path headers body deadline-ns nil))
+        (let* ((ex (exchange-http fd host port method path headers body deadline-ns cap nil))
                (resp (at ex 0))
                (ka (at ex 1))
                (ret-conn (if (and (not (null resp)) ka) (IdleTcp fd (fx+ (net/acr-monotonic-ns) idle-ns)) nil)))
@@ -977,18 +1023,18 @@
 
   ;; Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release.
   (def- run-fresh-https ((coord (pid PoolCmd)) (origin str) (host str) (port i64) (method str) (path str)
-                         (headers (map str str)) (body str) (deadline-ns i64) (idle-ns i64) (topts (map sym str))
+                         (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (idle-ns i64) (topts (map sym str))
                          (ticket str) (stale-retry bool) (me (pid PoolReply)) (tok i64))
       -> (? HttpPoolResp) (!io !fs-ro !actors !try)
     (let* ((c-ms (ms-left deadline-ns))
            (sni (get-or topts 'sni host))
            (copts0 (build-tls-opts topts nil ticket "http/1.1"))
            (copts (put copts0 'timeout-ms (str (if (fx> c-ms 0) c-ms 1))))
-           (conn (if (fx> c-ms 0) (tls/acr-tls-connect-opts host port sni copts) nil)))
+           (conn (if (fx> c-ms 0) (hc/tls-connect-safe host port sni copts) nil)))
       (if (null conn)
         (progn (send-release-h1 coord origin nil nil nil stale-retry "" me tok) nil)
         (let* ((resumed (tls/acr-tls-resumed conn))
-               (ex (exchange-https conn host port method path headers body deadline-ns nil resumed))
+               (ex (exchange-https conn host port method path headers body deadline-ns cap nil resumed))
                (resp (at ex 0))
                (ka (at ex 1))
                (c3 (at ex 2))
@@ -1018,7 +1064,7 @@
 
   ;; Execute an HTTP/1.1 or HTTPS request under deadline-ns, retrying strictly on 0-byte stale keep-alive EOF/reset.
   (def- exec-h1 ((pool HttpPool) (origin str) (https-p bool) (host str) (port i64) (method str) (path str)
-                 (headers (map str str)) (body str) (deadline-ns i64) (topts (map sym str)))
+                 (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (topts (map sym str)))
       -> (? HttpPoolResp) (!io !fs-ro !actors !try)
     (let* ((coord (httppool-coord pool))
            (idle-ns (fx* (httppoolopts-max-idle-ms (httppool-opts pool)) 1000000))
@@ -1039,10 +1085,10 @@
           (match co
             ((CheckoutFresh _ tkt)
              (if https-p
-               (run-fresh-https coord origin host port method path headers body deadline-ns idle-ns topts tkt nil me tok)
-               (run-fresh-http coord origin host port method path headers body deadline-ns idle-ns nil me tok)))
+               (run-fresh-https coord origin host port method path headers body deadline-ns cap idle-ns topts tkt nil me tok)
+               (run-fresh-http coord origin host port method path headers body deadline-ns cap idle-ns nil me tok)))
             ((CheckoutTcp _ fd)
-             (let* ((ex (exchange-http fd host port method path headers body deadline-ns t))
+             (let* ((ex (exchange-http fd host port method path headers body deadline-ns cap t))
                     (resp (at ex 0))
                     (ka (at ex 1))
                     (stale (at ex 2)))
@@ -1054,13 +1100,13 @@
                     resp))
                  ((and stale (idempotent-method-p method) (fx> (ms-left deadline-ns) 0))
                   (net/acr-tcp-close fd)
-                  (run-fresh-http coord origin host port method path headers body deadline-ns idle-ns t me tok))
+                  (run-fresh-http coord origin host port method path headers body deadline-ns cap idle-ns t me tok))
                  (t
                   (net/acr-tcp-close fd)
                   (send-release-h1 coord origin nil nil nil nil "" me tok)
                   nil))))
             ((CheckoutTls _ conn cached-tkt)
-             (let* ((ex (exchange-https conn host port method path headers body deadline-ns t nil))
+             (let* ((ex (exchange-https conn host port method path headers body deadline-ns cap t nil))
                     (resp (at ex 0))
                     (ka (at ex 1))
                     (c3 (at ex 2))
@@ -1075,15 +1121,17 @@
                     resp))
                  ((and stale (idempotent-method-p method) (fx> (ms-left deadline-ns) 0))
                   (xa-try (lambda () -> bool (tls/acr-tls-close c3)))
-                  (run-fresh-https coord origin host port method path headers body deadline-ns idle-ns topts best-tkt t me tok))
+                  (run-fresh-https coord origin host port method path headers body deadline-ns cap idle-ns topts best-tkt t me tok))
                  (t
                   (xa-try (lambda () -> bool (tls/acr-tls-close c3)))
                   (send-release-h1 coord origin nil nil nil nil best-tkt me tok)
                   nil))))
             (_ nil))))))
 
-  ;; Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns.
-  (def- connect-h2-one ((tls-p bool) (host str) (port i64) (topts (map sym str)) (ticket str) (deadline-ns i64))
+  ;; Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns; a non-empty auth is the
+  ;; RFC 9113 :authority (else host:port for h2c, sni:port for h2).
+  (def- connect-h2-one ((tls-p bool) (host str) (auth str) (port i64) (topts (map sym str)) (ticket str)
+                        (deadline-ns i64) (cap i64))
       -> (tuple (? h2/H2Client) bool str) (!io !fs-ro !actors !try)
     (let ((c-ms (ms-left deadline-ns)))
       (cond
@@ -1093,25 +1141,25 @@
            (if (null fd)
              (vec nil nil "")
              (vec (h2/acr-h2-connect-transport-opts (h2/acr-h2-tcp-transport fd)
-                    (cat host ":" (str port)) "http" 16777216)
+                    (if (fx> (len auth) 0) auth (cat host ":" (str port))) "http" cap)
                nil ""))))
         (t
          (let* ((sni (get-or topts 'sni host))
                 (copts0 (build-tls-opts topts nil ticket "h2"))
                 (copts (put copts0 'timeout-ms (str c-ms)))
-                (conn (tls/acr-tls-connect-opts host port sni copts)))
+                (conn (hc/tls-connect-safe host port sni copts)))
            (cond
              ((null conn) (vec nil nil ""))
              ((not (equal (tls/acr-tls-alpn conn) "h2"))
-              (progn (tls/acr-tls-close conn) (vec nil nil "")))
+              (progn (xa-try (lambda () -> bool (tls/acr-tls-close conn))) (vec nil nil "")))
              (t
               (let* ((resumed (tls/acr-tls-resumed conn))
                      (tkt (tls/acr-tls-take-ticket conn))
                      (sp (gt/tls-split conn)))
                 (if (null sp)
-                  (vec nil resumed tkt)
-                  (let* ((auth (cat (if (fx> (len sni) 0) sni host) ":" (str port)))
-                         (cli (h2/acr-h2-connect-transport-opts (car sp) auth "https" 16777216)))
+                  (progn (xa-try (lambda () -> bool (tls/acr-tls-close conn))) (vec nil resumed tkt))
+                  (let* ((a1 (if (fx> (len auth) 0) auth (cat (if (fx> (len sni) 0) sni host) ":" (str port))))
+                         (cli (h2/acr-h2-connect-transport-opts (car sp) a1 "https" cap)))
                     (vec cli resumed tkt)))))))))))
 
   ;; Drain any racing H2 checkout reply delivered before PoolCancelAck, returning slots cleanly.
@@ -1130,8 +1178,8 @@
       ((:after 2000) nil)))
 
   ;; Execute an HTTP/2 request under one overall deadline-ns, with stream-isolated timeouts and GOAWAY drain.
-  (def- exec-h2 ((pool HttpPool) (origin str) (tls-p bool) (host str) (port i64) (method str) (path str)
-                 (headers (map str str)) (body str) (deadline-ns i64) (topts (map sym str)) (can-retry bool))
+  (def- exec-h2 ((pool HttpPool) (origin str) (tls-p bool) (host str) (auth str) (port i64) (method str) (path str)
+                 (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (topts (map sym str)) (can-retry bool))
       -> (? HttpPoolResp) (!io !fs-ro !actors !try)
     (let* ((coord (httppool-coord pool))
            (tok (next-tok pool))
@@ -1149,7 +1197,7 @@
                      (CheckoutDenied tok "checkout timeout")))))
           (match co
             ((CheckoutH2Connect _ tkt)
-             (let* ((cr (connect-h2-one tls-p host port topts tkt deadline-ns))
+             (let* ((cr (connect-h2-one tls-p host auth port topts tkt deadline-ns cap))
                     (cli (at cr 0))
                     (resumed (at cr 1))
                     (tkt1 (at cr 2))
@@ -1166,11 +1214,11 @@
                                ((:after (if (fx> r-ms 0) r-ms 500)) (CheckoutDenied tok2 "register timeout")))))
                     (match reg
                       ((CheckoutH2Use _ sid c0 reused)
-                       (run-h2-on-slot pool origin tls-p host port method path headers body deadline-ns topts
+                       (run-h2-on-slot pool origin tls-p host auth port method path headers body deadline-ns cap topts
                          sid c0 reused resumed can-retry me tok2))
                       (_ nil)))))))
             ((CheckoutH2Use _ sid cli reused)
-             (run-h2-on-slot pool origin tls-p host port method path headers body deadline-ns topts
+             (run-h2-on-slot pool origin tls-p host auth port method path headers body deadline-ns cap topts
                sid cli reused nil can-retry me tok))
             (_ nil))))))
 
@@ -1196,8 +1244,8 @@
   ;;   - per-stream timeout / RST_STREAM keeps the shared H2 connection healthy ('ok), never killing siblings
   ;;   - GOAWAY marks the slot draining ('drain) so sibling streams <= last-stream-id finish cleanly
   ;;   - fatal transport/protocol errors evict & close immediately ('dead)
-  (def- run-h2-on-slot ((pool HttpPool) (origin str) (tls-p bool) (host str) (port i64) (method str) (path str)
-                        (headers (map str str)) (body str) (deadline-ns i64) (topts (map sym str))
+  (def- run-h2-on-slot ((pool HttpPool) (origin str) (tls-p bool) (host str) (auth str) (port i64) (method str)
+                        (path str) (headers (map str str)) (body str) (deadline-ns i64) (cap i64) (topts (map sym str))
                         (slot-id i64) (cli h2/H2Client) (reused bool) (resumed bool) (can-retry bool)
                         (me (pid PoolReply)) (tok i64)) -> (? HttpPoolResp) (!io !fs-ro !actors !try)
     (let ((coord (httppool-coord pool))
@@ -1213,11 +1261,12 @@
          (let ((retry (and can-retry reused (idempotent-method-p method) (fx> (ms-left deadline-ns) 0))))
            (safe-send coord (PoolH2Done origin slot-id 'drain retry me tok))
            (if retry
-             (exec-h2 pool origin tls-p host port method path headers body deadline-ns topts nil)
+             (exec-h2 pool origin tls-p host auth port method path headers body deadline-ns cap topts nil)
              nil)))
         ((h2/H2Err detail)
          (cond
-           ((equal detail "request timeout")
+           ((or (equal detail "request timeout") (equal detail "response body exceeds max-body"))
+            ;; Stream-level failure (already RST_STREAM-cancelled): keep the shared connection, never retry.
             (safe-send coord (PoolH2Done origin slot-id 'ok nil me tok))
             nil)
            ((equal detail "stream failed to start")
@@ -1227,13 +1276,13 @@
             (let ((retry (and can-retry (fx> (ms-left deadline-ns) 0))))
               (safe-send coord (PoolH2Done origin slot-id 'drain retry me tok))
               (if retry
-                (exec-h2 pool origin tls-p host port method path headers body deadline-ns topts nil)
+                (exec-h2 pool origin tls-p host auth port method path headers body deadline-ns cap topts nil)
                 nil)))
            (t
             (let ((retry (and can-retry reused (idempotent-method-p method) (fx> (ms-left deadline-ns) 0))))
               (safe-send coord (PoolH2Done origin slot-id 'dead retry me tok))
               (if retry
-                (exec-h2 pool origin tls-p host port method path headers body deadline-ns topts nil)
+                (exec-h2 pool origin tls-p host auth port method path headers body deadline-ns cap topts nil)
                 nil))))))))
 
   ;; ---------------------------------------------------------------------------
@@ -1248,17 +1297,14 @@
            (tgen (spawn (lambda () (monitor coord) (tok-gen-loop 1 coord)) nil)))
       (make-httppool coord tgen o)))
 
-  ;; Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
-  ;; Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
-  (def http-pool-request-opts ((pool HttpPool) (scheme str) (host str) (port i64) (method str) (path str)
-                               (headers (map str str)) (body str) (timeout-ms i64) (tls-override (? (map sym str))))
+  ;; Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
+  ;; host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
+  (def- pool-dispatch ((pool HttpPool) (scheme str) (origin str) (host str) (auth str) (port i64) (method str)
+                       (path str) (headers (map str str)) (body str) (timeout-ms i64) (topts (map sym str)) (cap i64))
       -> (? HttpPoolResp) (!io !fs-ro !actors !try)
     (let* ((req-path (if (fx> (len path) 0) path "/"))
-           (o (httppool-opts pool))
-           (tmo (if (fx> timeout-ms 0) timeout-ms (httppoolopts-request-timeout-ms o)))
-           (deadline-ns (fx+ (net/acr-monotonic-ns) (fx* tmo 1000000)))
-           (topts (build-tls-opts (httppoolopts-tls-opts o) tls-override "" ""))
-           (origin (origin-key-for scheme host port topts)))
+           (tmo (if (fx> timeout-ms 0) timeout-ms (httppoolopts-request-timeout-ms (httppool-opts pool))))
+           (deadline-ns (fx+ (net/acr-monotonic-ns) (fx* tmo 1000000))))
       (cond
         ((not (and (hp/http-token-range-p method 0 (len method))
                    (hp/wire-atom-p req-path)
@@ -1266,14 +1312,76 @@
                    (fx> port 0)))
          nil)
         ((equal scheme "http")
-         (exec-h1 pool origin nil host port method req-path headers body deadline-ns topts))
+         (exec-h1 pool origin nil host port method req-path headers body deadline-ns cap topts))
         ((equal scheme "https")
-         (exec-h1 pool origin t host port method req-path headers body deadline-ns topts))
+         (exec-h1 pool origin t host port method req-path headers body deadline-ns cap topts))
         ((equal scheme "h2c")
-         (exec-h2 pool origin nil host port method req-path headers body deadline-ns topts t))
+         (exec-h2 pool origin nil host auth port method req-path headers body deadline-ns cap topts t))
         ((equal scheme "h2")
-         (exec-h2 pool origin t host port method req-path headers body deadline-ns topts t))
+         (exec-h2 pool origin t host auth port method req-path headers body deadline-ns cap topts t))
         (t nil))))
+
+  ;; Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
+  ;; Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+  (def http-pool-request-opts ((pool HttpPool) (scheme str) (host str) (port i64) (method str) (path str)
+                               (headers (map str str)) (body str) (timeout-ms i64) (tls-override (? (map sym str))))
+      -> (? HttpPoolResp) (!io !fs-ro !actors !try)
+    (let ((topts (build-tls-opts (httppoolopts-tls-opts (httppool-opts pool)) tls-override "" "")))
+      (pool-dispatch pool scheme (origin-key-for scheme host port topts) host "" port method path headers body
+        timeout-ms topts 16777216)))
+
+  ;; Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
+  (def http-pool-dial ((dial-ip str) (authority str) (partition-key str) (tls-opts (map sym str))) -> HttpPoolDial
+    (make-httppooldial dial-ip authority partition-key tls-opts 0))
+
+  ;; Fail-closed check of a pinned request: "" when valid, else the first defect as a stable ERR_POOL_* code. An
+  ;; authority port must equal port. TLS schemes need a DNS-name or IPv4 authority (no bracketed IPv6 SNI), a 32-byte
+  ;; 'pin or a 'ca-pem after merging pool defaults (CA contents are verified at connect), never
+  ;; 'insecure-skip-verify, and any explicit 'sni must equal the authority host.
+  (def http-pool-dial-error ((pool HttpPool) (scheme str) (d HttpPoolDial) (port i64)) -> str !io
+    (let* ((ip (httppooldial-dial-ip d))
+           (asp (hc/http-authority-split (httppooldial-authority d)))
+           (ah (car asp))
+           (pk (httppooldial-partition-key d))
+           (to (build-tls-opts (httppoolopts-tls-opts (httppool-opts pool)) (httppooldial-tls-opts d) "" ""))
+           (pin (get-or to 'pin "")))
+      (cond
+        ((not (or (equal scheme "http") (equal scheme "https") (equal scheme "h2c") (equal scheme "h2")))
+         "ERR_POOL_SCHEME")
+        ((not (and (fx> port 0) (fx<= port 65535))) "ERR_POOL_PORT")
+        ((not (hc/http-ipv4-literal-p ip)) "ERR_POOL_DIAL_IP")
+        ((or (equal ah "") (not (or (fx= (cdr asp) 0) (fx= (cdr asp) port)))) "ERR_POOL_AUTHORITY")
+        ((not (and (fx<= (len pk) 2048) (visible-p pk 0 (len pk)))) "ERR_POOL_PARTITION")
+        ((fx< (httppooldial-max-response-bytes d) 0) "ERR_POOL_LIMIT")
+        ((or (equal scheme "http") (equal scheme "h2c")) "")
+        ((or (fx= (byte (httppooldial-authority d) 0) 91) (not (equal (get-or to 'sni ah) ah))) "ERR_POOL_SNI")
+        ((not (equal (get-or to 'insecure-skip-verify "false") "false")) "ERR_POOL_TLS_INSECURE")
+        ((not (or (fx= (len pin) 32) (and (equal pin "") (fx> (len (get-or to 'ca-pem "")) 0)))) "ERR_POOL_TLS_TRUST")
+        (t ""))))
+
+  ;; DNS-rebind-safe pooled request: dials the validated dial-ip verbatim while sending the authority as the only
+  ;; HTTP/1.1 Host (caller host headers are dropped) or as HTTP/2 :authority, and its host as TLS SNI. Connections,
+  ;; H2 streams and PSK tickets are keyed by (partition-key, scheme, dial-ip, port, authority, cap, TLS scope), so
+  ;; distinct sites, vhosts or pins never share one (a caller or pool-default 'session-ticket is dropped). Returns nil
+  ;; on invalid input (before any I/O), on an unloadable 'ca-pem or client identity, on failure, or once a body exceeds
+  ;; max-response-bytes (the read stops there and that HTTP/1.1 connection is not pooled).
+  (def http-pool-request-pinned ((pool HttpPool) (scheme str) (d HttpPoolDial) (port i64) (method str) (path str)
+                                 (headers (map str str)) (body str) (timeout-ms i64))
+      -> (? HttpPoolResp) (!io !fs-ro !actors !try)
+    (if (not (equal (http-pool-dial-error pool scheme d port) ""))
+      nil
+      (let* ((auth (httppooldial-authority d))
+             (ip (httppooldial-dial-ip d))
+             (to (del (build-tls-opts (httppoolopts-tls-opts (httppool-opts pool)) (httppooldial-tls-opts d) "" "")
+                   'session-ticket))
+             (topts (put to 'sni (car (hc/http-authority-split auth))))
+             (h1-p (or (equal scheme "http") (equal scheme "https")))
+             (hdrs0 (strip-host-headers headers (map-keys headers) (map)))
+             (cap0 (httppooldial-max-response-bytes d))
+             (cap (if (and (fx> cap0 0) (fx< cap0 16777216)) cap0 16777216))
+             (origin (dial-origin-key scheme ip port auth (httppooldial-partition-key d) topts cap)))
+        (pool-dispatch pool scheme origin ip (if h1-p "" auth) port method path
+          (if h1-p (put hdrs0 "Host" auth) hdrs0) body timeout-ms topts cap))))
 
   ;; Perform a pooled HTTP/HTTPS/H2 request using the pool's default timeout and TLS options.
   (def http-pool-request ((pool HttpPool) (scheme str) (host str) (port i64) (method str) (path str)

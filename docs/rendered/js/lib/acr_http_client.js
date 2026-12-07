@@ -1,6 +1,7 @@
-// [Alien pure view (js) | 7 fns, 0 structs | 6 effectful]
+// [Alien pure view (js) | 19 fns, 0 structs | 11 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
+function mapPut(m, k, v) { const out = new Map(m); out.set(k, v); return out; }
 function cons(a, b) { return [a, b]; }
 // Alien semantics helpers used below
 const sym = (s) => Symbol.for(s); // an Alien symbol: interned by name, so === / switch compare symbols by name
@@ -46,11 +47,15 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
 }
+function al_map_get_or(m, k, d) { // preserves nil values when key is present
+  if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
+  return m.has(k) ? m.get(k) : d;
+}
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 // module acr_http_client
 
-// export: httpclientresp, format-http-request-wire, read-http-response-loop, http-request-impl, tls-read-http-response-loop, https-fetch-pinned-impl
+// export: httpclientresp, format-http-request-wire, read-http-response-loop, read-http-response-cap, http-request-impl, tls-read-http-response-loop, tls-read-http-response-cap, https-fetch-pinned-impl, https-fetch-dial-impl, tls-connect-safe, http-ipv4-literal-p, http-authority-split
 
 // import acr_net as net
 
@@ -98,12 +103,19 @@ function acr_http_client__formatHttpRequestWire(host, port, method, reqPath, hea
   return bytesConcat(reverse(parts));
 }
 
-/**
- * Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
- * responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response.
- */
+/** read-http-response-cap with the default 16 MiB response body bound. */
 /** @param {bigint} fd @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @caps !io @returns {[(AcrHttpClient__HttpClientResp | null), boolean]} */
 function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1xx) {
+  return acr_http_client__readHttpResponseCap(fd, buf, method, timeoutMs, rem1xx, 16777216n);
+}
+
+/**
+ * Reads and parses an HTTP/1.1 response from connected socket fd, skipping bounded 1xx interim
+ * responses (other than 101 Switching Protocols) per RFC 9110/9112 before parsing the final response;
+ * a body (declared or read) over max-body fails the read.
+ */
+/** @param {bigint} fd @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @param {bigint} maxBody @caps !io @returns {[(AcrHttpClient__HttpClientResp | null), boolean]} */
+function acr_http_client__readHttpResponseCap(fd, buf, method, timeoutMs, rem1xx, maxBody) {
   const hr = readHeaderBlock(fd, buf, 65536n, timeoutMs, 0n);
   if ((!(al_eq(al_at(hr, 0n), sym("ok"))))) {
     return cons(null, null);
@@ -147,7 +159,7 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
         if ((rem1xx <= 0n)) {
           return cons(null, null);
         } else {
-          return acr_http_client__readHttpResponseLoop(fd, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)));
+          return acr_http_client__readHttpResponseCap(fd, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)), maxBody);
         }
       } else if (al_truthy(noBody)) {
         return cons(
@@ -167,13 +179,13 @@ function acr_http_client__readHttpResponseLoop(fd, buf, method, timeoutMs, rem1x
         const cl = ((al_truthy(hasCl) && stringp(cl0)) ? httpParseNonnegInt(cl0) : -1n);
         const br = (al_truthy(hasTe) ? (
           al_equal(httpAsciiLower(httpTrimOws(te)), "chunked")
-            ? httpReadChunked(fd, rest0, 16777216n, timeoutMs)
+            ? httpReadChunked(fd, rest0, maxBody, timeoutMs)
             : [sym("err"), "unsupported transfer encoding", ""]
         ) : (al_truthy(hasCl) ? (
-          ((cl >= 0n) && (cl <= 16777216n))
+          ((cl >= 0n) && (cl <= maxBody))
             ? httpReadExactBody(fd, rest0, cl, timeoutMs)
             : [sym("err"), "invalid content length", ""]
-        ) : ((al_len(rest0) > 0n) ? readUntilEofLoop(fd, 16777216n, timeoutMs, al_len(rest0), [rest0]) : readUntilEofLoop(fd, 16777216n, timeoutMs, 0n, null))));
+        ) : ((al_len(rest0) > 0n) ? readUntilEofLoop(fd, maxBody, timeoutMs, al_len(rest0), [rest0]) : readUntilEofLoop(fd, maxBody, timeoutMs, 0n, null))));
         if ((!(al_eq(al_at(br, 0n), sym("ok"))))) {
           return cons(null, null);
         } else {
@@ -247,13 +259,19 @@ function acr_http_client__acrHttpSendRequest(host, port, method, reqPath, header
   }
 }
 
-/**
- * Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
- * (other than 101 Switching Protocols) per RFC 9110/9112. Returns #('ok resp next-buf conn1)
- * or #('err nil "" conn1).
- */
+/** tls-read-http-response-cap with the default 16 MiB response body bound. */
 /** @param {tls.Tlsconnection} conn @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @caps !io @returns {[string, (AcrHttpClient__HttpClientResp | null), string, tls.Tlsconnection]} */
 function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, rem1xx) {
+  return acr_http_client__tlsReadHttpResponseCap(conn, buf, method, timeoutMs, rem1xx, 16777216n);
+}
+
+/**
+ * Reads and parses an HTTP/1.1 response over TLS 1.3, skipping bounded 1xx interim responses
+ * (other than 101 Switching Protocols) per RFC 9110/9112; a body over max-body fails the read.
+ * Returns #('ok resp next-buf conn1) or #('err nil "" conn1).
+ */
+/** @param {tls.Tlsconnection} conn @param {string} buf @param {string} method @param {bigint} timeoutMs @param {bigint} rem1xx @param {bigint} maxBody @caps !io @returns {[string, (AcrHttpClient__HttpClientResp | null), string, tls.Tlsconnection]} */
+function acr_http_client__tlsReadHttpResponseCap(conn, buf, method, timeoutMs, rem1xx, maxBody) {
   const __xar_m = tlsReadHeaderBlock(conn, buf, 65536n, timeoutMs, 0n);
   if (false) {
     return [sym("err"), null, "", c1];
@@ -296,7 +314,7 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
         if ((rem1xx <= 0n)) {
           return [sym("err"), null, "", c1];
         } else {
-          return acr_http_client__tlsReadHttpResponseLoop(c1, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)));
+          return acr_http_client__tlsReadHttpResponseCap(c1, rest0, method, timeoutMs, al_wrap((rem1xx - 1n)), maxBody);
         }
       } else if (al_truthy(noBody)) {
         return [
@@ -317,7 +335,7 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
         if ((!(al_equal(httpAsciiLower(httpTrimOws(te)), "chunked")))) {
           return [sym("err"), null, "", c1];
         } else {
-          const __xar_m_2 = tlsReadChunkedLoop(c1, rest0, 16777216n, timeoutMs, 0n, null);
+          const __xar_m_2 = tlsReadChunkedLoop(c1, rest0, maxBody, timeoutMs, 0n, null);
           if (false) {
             return [sym("err"), null, "", c2];
           }
@@ -343,7 +361,7 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
       } else if (al_truthy(hasCl)) {
         const cl0 = (headers.get("content-length") ?? null);
         const cl = (stringp(cl0) ? httpParseNonnegInt(cl0) : -1n);
-        if (((cl < 0n) || (cl > 16777216n))) {
+        if (((cl < 0n) || (cl > maxBody))) {
           return [sym("err"), null, "", c1];
         } else {
           const __xar_m_2 = tlsReadExactBody(c1, rest0, cl, timeoutMs);
@@ -372,8 +390,8 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
       } else {
         const br = (
           (al_len(rest0) > 0n)
-            ? tlsReadUntilEofLoop(c1, 16777216n, timeoutMs, al_len(rest0), [rest0])
-            : tlsReadUntilEofLoop(c1, 16777216n, timeoutMs, 0n, null)
+            ? tlsReadUntilEofLoop(c1, maxBody, timeoutMs, al_len(rest0), [rest0])
+            : tlsReadUntilEofLoop(c1, maxBody, timeoutMs, 0n, null)
         );
         const __xar_m_2 = br;
         if (false) {
@@ -403,13 +421,169 @@ function acr_http_client__tlsReadHttpResponseLoop(conn, buf, method, timeoutMs, 
   return null;
 }
 
+/** Decimal value of s[i, hi), or -1 when any byte is not an ASCII digit. */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} hi @param {bigint} acc @returns {bigint} */
+function acr_http_client__decVal(s, i, hi, acc) {
+  if ((i >= hi)) {
+    return acc;
+  } else if (((al_at(s, i) < 48n) || (al_at(s, i) > 57n))) {
+    return -1n;
+  } else {
+    return acr_http_client__decVal(s, al_wrap((i + 1n)), hi, al_wrap((al_wrap((acc * 10n)) + al_wrap((al_at(s, i) - 48n)))));
+  }
+}
+
+/** True when s[lo, hi) is a canonical decimal (1-5 digits, no leading zero) within [min-v, max-v]. */
+// local
+/** @param {string} s @param {bigint} lo @param {bigint} hi @param {bigint} minV @param {bigint} maxV @returns {boolean} */
+function acr_http_client__decOkP(s, lo, hi, minV, maxV) {
+  const n = al_wrap((hi - lo));
+  return (
+    (n > 0n)
+      ? (
+        (n <= 5n)
+          ? (
+            ((n === 1n) || (!(al_at(s, lo) === 48n)))
+              ? (() => {
+                const v = acr_http_client__decVal(s, lo, hi, 0n);
+                return (al_bool((v >= minV)) && al_bool((v <= maxV)));
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** True when ip[i..] completes a canonical IPv4 dotted quad. */
+// local
+/** @param {string} ip @param {bigint} i @param {bigint} n @param {bigint} parts @returns {boolean} */
+function acr_http_client__ipv4OctetsP(ip, i, n, parts) {
+  const d = bytesFindByte(ip, i, 46n);
+  const e = ((d < 0n) ? n : d);
+  if ((!(al_truthy(acr_http_client__decOkP(ip, i, e, 0n, 255n))))) {
+    return null;
+  } else if ((d < 0n)) {
+    return al_bool((parts === 3n));
+  } else {
+    return (
+      (parts < 3n)
+        ? acr_http_client__ipv4OctetsP(ip, al_wrap((d + 1n)), n, al_wrap((parts + 1n)))
+        : null
+    );
+  }
+}
+
+/** True when ip is a canonical IPv4 dotted quad (no leading zeros), the only literal ACR TCP and TLS dial verbatim. */
+/** @param {string} ip @returns {boolean} */
+function acr_http_client__httpIpv4LiteralP(ip) {
+  return ((al_len(ip) <= 15n) ? acr_http_client__ipv4OctetsP(ip, 0n, al_len(ip), 0n) : null);
+}
+
+/** True when every byte of s[i, hi) is an ASCII letter, digit or '.', plus '-'/'_' (reg-name) or ':' (v6). */
+// local
+/** @param {string} s @param {bigint} i @param {bigint} hi @param {boolean} v6 @returns {boolean} */
+function acr_http_client__hostCharsP(s, i, hi, v6) {
+  if ((i >= hi)) {
+    return true;
+  } else {
+    const c = al_at(s, i);
+    return (
+      al_truthy((
+        ((c >= 48n) && (c <= 57n))
+          ? true
+          : (
+            ((c >= 97n) && (c <= 122n))
+              ? true
+              : (
+                ((c >= 65n) && (c <= 90n))
+                  ? true
+                  : (
+                    (c === 46n)
+                      ? true
+                      : (al_truthy(v6) ? al_bool((c === 58n)) : (al_bool((c === 45n)) || al_bool((c === 95n))))
+                  )
+              )
+          )
+      ))
+        ? acr_http_client__hostCharsP(s, al_wrap((i + 1n)), hi, v6)
+        : null
+    );
+  }
+}
+
+/**
+ * Split a "host[:port]" or "[v6][:port]" authority into (host . port) with brackets stripped and port 0 when
+ * absent; host is "" when the authority is invalid (CTL, space, userinfo, path, bad port, or over 262 bytes).
+ */
+/** @param {string} a @returns {[string, bigint]} */
+function acr_http_client__httpAuthoritySplit(a) {
+  const n = al_len(a);
+  if (((n === 0n) || (n > 262n))) {
+    return cons("", 0n);
+  } else if ((al_at(a, 0n) === 91n)) {
+    const rb = bytesFindByte(a, 0n, 93n);
+    if ((!((rb > 1n) && al_truthy(acr_http_client__hostCharsP(a, 1n, rb, true))))) {
+      return cons("", 0n);
+    } else if ((al_wrap((rb + 1n)) === n)) {
+      return cons(al_sub(a, 1n, rb), 0n);
+    } else if (((al_at(a, al_wrap((rb + 1n))) === 58n) &&
+      al_truthy(acr_http_client__decOkP(a, al_wrap((rb + 2n)), n, 1n, 65535n)))) {
+      return cons(al_sub(a, 1n, rb), acr_http_client__decVal(a, al_wrap((rb + 2n)), n, 0n));
+    } else {
+      return cons("", 0n);
+    }
+  } else {
+    const c = bytesFindByte(a, 0n, 58n);
+    if ((c < 0n)) {
+      return cons((al_truthy(acr_http_client__hostCharsP(a, 0n, n, null)) ? a : ""), 0n);
+    } else if (((c > 0n) &&
+      al_truthy(acr_http_client__hostCharsP(a, 0n, c, null)) &&
+      al_truthy(acr_http_client__decOkP(a, al_wrap((c + 1n)), n, 1n, 65535n)))) {
+      return cons(al_sub(a, 0n, c), acr_http_client__decVal(a, al_wrap((c + 1n)), n, 0n));
+    } else {
+      return cons("", 0n);
+    }
+  }
+}
+
+/** Write one request on an established TLS connection, read the response and close the connection. */
+// local
+/** @template K, U @param {tls.Tlsconnection} conn @param {string} host @param {bigint} port @param {string} method @param {string} reqPath @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {bigint} timeoutMs @caps !io @returns {(AcrHttpClient__HttpClientResp | null)} */
+function acr_http_client__tlsExchangeOnce(conn, host, port, method, reqPath, headers, body, timeoutMs) {
+  const wire = acr_http_client__formatHttpRequestWire(host, port, method, reqPath, headers, body, null);
+  const c2 = tls.acrTlsWrite(conn, wire);
+  if ((c2 === null)) {
+    return null;
+  } else {
+    const rr = acr_http_client__tlsReadHttpResponseLoop(c2, "", method, timeoutMs, 16n);
+    tls.acrTlsClose(al_at(rr, 3n));
+    if (al_eq(al_at(rr, 0n), sym("ok"))) {
+      return al_at(rr, 1n);
+    } else {
+      return null;
+    }
+  }
+}
+
+/** True when method and request target are valid for one HTTP/1.1 request line. */
+// local
+/** @param {string} method @param {string} reqPath @returns {boolean} */
+function acr_http_client__requestTargetOkP(method, reqPath) {
+  return (
+    stringp(method)
+      ? (al_truthy(httpTokenRangeP(method, 0n, al_len(method))) ? wireAtomP(reqPath) : null)
+      : null
+  );
+}
+
 /** Internal implementation of acr-https-fetch-pinned returning (? HttpClientResp). */
 /** @template K, U @param {string} host @param {bigint} port @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {string} expectedPub @param {bigint} timeoutMs @caps (!io !fs-ro) @returns {(AcrHttpClient__HttpClientResp | null)} */
 function acr_http_client__httpsFetchPinnedImpl(host, port, method, path, headers, body, expectedPub, timeoutMs) {
   const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
-  if ((!(stringp(method) &&
-    al_truthy(httpTokenRangeP(method, 0n, al_len(method))) &&
-    al_truthy(wireAtomP(reqPath)) &&
+  if ((!(al_truthy(acr_http_client__requestTargetOkP(method, reqPath)) &&
     al_truthy(wireAtomP(host)) &&
     (al_len(expectedPub) === 32n)))) {
     return null;
@@ -418,19 +592,55 @@ function acr_http_client__httpsFetchPinnedImpl(host, port, method, path, headers
     if ((conn === null)) {
       return null;
     } else {
-      const wire = acr_http_client__formatHttpRequestWire(host, port, method, reqPath, headers, body, null);
-      const c2 = tls.acrTlsWrite(conn, wire);
-      if ((c2 === null)) {
-        return null;
-      } else {
-        const rr = acr_http_client__tlsReadHttpResponseLoop(c2, "", method, timeoutMs, 16n);
-        tls.acrTlsClose(al_at(rr, 3n));
-        if (al_eq(al_at(rr, 0n), sym("ok"))) {
-          return al_at(rr, 1n);
-        } else {
-          return null;
-        }
-      }
+      return acr_http_client__tlsExchangeOnce(conn, host, port, method, reqPath, headers, body, timeoutMs);
+    }
+  }
+}
+
+/**
+ * Fail-closed acr-tls-connect-opts: a CA or client identity load that throws (non-PEM string read as a path,
+ * NUL byte, missing or unreadable file) yields nil before any socket is opened instead of unwinding the caller.
+ */
+/** @param {string} host @param {bigint} port @param {string} sni @param {ReadonlyMap<string, string>} opts @caps (!io !fs-ro !try) @returns {(tls.Tlsconnection | null)} */
+function acr_http_client__tlsConnectSafe(host, port, sni, opts) {
+  const r = xaTry(
+    (() => {
+      return tls.acrTlsConnectOpts(host, port, sni, opts);
+    })
+  );
+  if ((vecp(r) && al_eq(al_at(r, 0n), sym("ok")))) {
+    return al_at(r, 1n);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * One-shot DNS-rebind-safe HTTPS: dials the canonical IPv4 dial-ip verbatim while sending the non-empty DNS name
+ * sni as TLS server name (and as the default Host). tls-opts are acr-tls-connect-opts options that must carry a
+ * 32-byte 'pin or a 'ca-pem (checked against sni) and never 'insecure-skip-verify; returns nil (never throws) on
+ * bad input before connecting, on an unloadable 'ca-pem or client identity, or on any TLS/HTTP failure.
+ */
+/** @template K, U @param {string} dialIp @param {bigint} port @param {string} sni @param {string} method @param {string} path @param {(ReadonlyMap<K, U> | null)} headers @param {string} body @param {ReadonlyMap<string, string>} tlsOpts @param {bigint} timeoutMs @caps (!io !fs-ro !try) @returns {(AcrHttpClient__HttpClientResp | null)} */
+function acr_http_client__httpsFetchDialImpl(dialIp, port, sni, method, path, headers, body, tlsOpts, timeoutMs) {
+  const reqPath = ((stringp(path) && (al_len(path) > 0n)) ? path : "/");
+  const pin = al_map_get_or(tlsOpts, sym("pin"), "");
+  if ((!(al_truthy(acr_http_client__requestTargetOkP(method, reqPath)) &&
+    al_truthy(acr_http_client__httpIpv4LiteralP(dialIp)) &&
+    (port > 0n) &&
+    (port <= 65535n) &&
+    (al_len(sni) > 0n) &&
+    al_equal(acr_http_client__httpAuthoritySplit(sni), cons(sni, 0n)) &&
+    al_equal(al_map_get_or(tlsOpts, sym("insecure-skip-verify"), "false"), "false") &&
+    ((al_len(pin) === 32n) ||
+      (al_equal(pin, "") && (al_len(al_map_get_or(tlsOpts, sym("ca-pem"), "")) > 0n)))))) {
+    return null;
+  } else {
+    const conn = acr_http_client__tlsConnectSafe(dialIp, port, sni, mapPut(tlsOpts, sym("timeout-ms"), al_str(timeoutMs)));
+    if ((conn === null)) {
+      return null;
+    } else {
+      return acr_http_client__tlsExchangeOnce(conn, sni, port, method, reqPath, headers, body, timeoutMs);
     }
   }
 }

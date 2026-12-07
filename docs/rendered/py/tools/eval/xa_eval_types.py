@@ -857,12 +857,18 @@ def xae_validate_expr_types(expr, smap, tpset, effset):
             elif al_equal(hn, "lambda"):
                 if pairp(args):
                     _ps = xae_parse_lambda_bind_params(head(args), "lambda", smap, tpset, effset)
+                    _pp = xae_t12e_validate_lam_preds(head(args), smap, tpset, effset)
                     after = tail(args)
                     has_ret = (pairp(after) and (symbolp(head(after)) and al_equal(string_downcase(str(head(after))), "->")))
                     if al_truthy(has_ret):
                         if (pairp(tail(after)) and pairp(tail(tail(after)))):
-                            xae_validate_ret_type_nobang(head(tail(after)), smap, tpset, effset)
-                            xae_check_ret_values_arity(head(tail(after)), smap, tpset)
+                            rr = xae_t12e_split_lam_ret(head(tail(after)), smap, tpset)
+                            xae_validate_ret_type_nobang(head(rr), smap, tpset, effset)
+                            xae_check_ret_values_arity(head(rr), smap, tpset)
+                            if (tail(rr) is None):
+                                True
+                            else:
+                                xae_validate_expr_types(tail(rr), smap, tpset, effset)
                             return xae_validate_exprs_types(tail(tail(after)), smap, tpset, effset)
                         else:
                             return xae_raise("lambda -> requires return type and body")
@@ -1565,7 +1571,11 @@ def xae_parse_lambda_bind_params_loop(xs, who, smap, tpset, effset, seen, acc, i
             symbolp(head(p)) and
             (not (head(p) is None)) and
             pairp(tail(p)) and
-            (tail(tail(p)) is None)):
+            ((tail(tail(p)) is None) or
+                (al_equal(who, "lambda") and
+                    pairp(tail(tail(p))) and
+                    (tail(tail(tail(p))) is None) and
+                    pairp(nth(2, p))))):
             nm = head(p)
             key = string_downcase(str(nm))
             if (key in seen):

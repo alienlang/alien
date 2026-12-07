@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 132 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1823,7 +1823,9 @@ func xaTrdynEvalNull(spec any, rhs any, env any, kstk any, state any, dyn any) a
 // Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
 // are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
 // single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
-// definition replacing the constructor's name never matches.
+// definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
+// of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
+// (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
 func xaTrdynNullOkP(rhs any, ct any, dt any, env any, state any) any {
 	tname := func() any { if (pairp(dt) && alEqual(alHead(dt), "g") && pairp(alTail(dt)) && stringp(nth(1, dt))) { return nth(1, dt) }; return nil }()
 	return alAnd(
@@ -1848,12 +1850,14 @@ func xaTrdynNullOkP(rhs any, ct any, dt any, env any, state any) any {
 														(alEqual(ct, alCat("struct:", tname)) ||
 															(pairp(ct) && alEqual(alHead(ct), "g") && alEqual(nth(1, ct), tname))),
 														func() any {
-															return alAnd(
-																(!(alVecRef(state, 1) == nil)),
-																func() any {
-																	return xaTrdynNullCtorP(alGet(alVecRef(state, 1), alStr(alHead(rhs))), tname, alVecRef(state, 3))
-																},
-															)
+															return func() any {
+																frec := func() any { if (alVecRef(state, 1) == nil) { return nil }; return alGet(alVecRef(state, 1), alStr(alHead(rhs))) }()
+																if ((frec == nil) || (pairp(frec) && alEqual(xaListLen(frec), 4) && (nth(3, frec) == nil))) {
+																	return xaTrdynNullXctorP(alStr(alHead(rhs)), tname, alVecRef(state, 3))
+																} else {
+																	return xaTrdynNullCtorP(frec, tname, alVecRef(state, 3))
+																}
+															}()
 														},
 													)
 												},
@@ -1868,6 +1872,12 @@ func xaTrdynNullOkP(rhs any, ct any, dt any, env any, state any) any {
 			)
 		},
 	)
+}
+
+// Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
+func xaTrdynNullXctorP(nm any, tname any, st0 any) any {
+	k := xaSbGetVal(alCat(" ?xnull:", stringDowncase(nm)), st0)
+	return (numberp(k) && alEqual(xaSbGetVal(alCat("datatag:", alStr(k)), st0), alCat("struct:", tname)))
 }
 
 // Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.

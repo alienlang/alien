@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2424,7 +2424,10 @@ func xanT18aVcMatchPat(pat any, sv any, sk0 any, env any, st any, genv any, trus
 	} else if alEq(alHead(pat), alSym("__xt18a_ty")) {
 		ty := alHead(alTail(alHead(alTail(pat))))
 		return xanLetOk(
-			(c(xanT18aTyClass(ty, genv)))(sp(xanT18aTySplit(c, ty, sv, sk0, st))),
+			(c(xanT18aTyClass(ty, genv)))(
+				cs(xanT18aBoolCases(sv, sk0, st)),
+				sp(xanT18aTySplitSts(c, ty, sv, sk0, cs, nil, nil)),
+			),
 			xanT18aTySubs(nth(2, pat), alAt(sp, 0), env, genv, trustInv, nil, alAt(sp, 1)),
 		)
 	} else if alEq(alHead(pat), alSym("__xt18a_srec")) {
@@ -2447,6 +2450,88 @@ func xanT18aVcMatchPat(pat any, sv any, sk0 any, env any, st any, genv any, trus
 			alCons(true, []any{alAt(r, 0), xanAppendFast(alAt(mv, 1), alAt(r, 1))}),
 		)
 	}
+}
+
+// Type pattern split over several states: `(cons t (vec matched-values fall-states))` as `xan-t18a-ty-split`.
+// local
+func xanT18aTySplitSts(c any, ty any, sv any, sk0 any, sts any, macc any, facc any) any {
+	if (sts == nil) {
+		return alCons(true, []any{macc, facc})
+	} else {
+		return xanLetOk(
+			(r(xanT18aTySplit(c, ty, sv, sk0, alHead(sts))))(),
+			xanT18aTySplitSts(
+				c,
+				ty,
+				sv,
+				sk0,
+				alTail(sts),
+				xanAppendFast(macc, alAt(r, 0)),
+				xanAppendFast(facc, alAt(r, 1)),
+			),
+		)
+	}
+}
+
+// Case split of a validated scrutinee with a `bool` member (a validated `bool` is exactly `t` or `nil`): the value is
+// `t` (symbol tag), `nil` (null tag) or, when other members remain, neither (tagged by those members when each has a
+// disjoint tag), so the `t` and `nil` arms of a typed match each close their half. An unvalidated value is not split.
+// local
+func xanT18aBoolCases(sv any, sk0 any, st any) any {
+	ms := func() any { if alTruthy(xanUtdP(sk0)) { return nil }; return xanT18aMembers(xanT18aBase(sk0)) }()
+	if (!(alTruthy(member(alSym("bool"), ms)))) {
+		return alCons(true, []any{st})
+	} else {
+		root := xanVcNarrowRootVid(sv, alAt(st, 1))
+		others := xanT18aFilter(
+			func(m any) any {
+				return (!(alEq(m, alSym("bool"))))
+			},
+			ms,
+		)
+		tags := xanT18aNoTags(
+			others,
+			xanListMap(
+				func(m any) any {
+					return alSym("no")
+				},
+				others,
+			),
+			nil,
+		)
+		rest := xanT18aBoolNe(sv, root, st)
+		rs := func() any {
+			if (others == nil) {
+				return nil
+			} else if (tags == nil) {
+				return []any{rest}
+			} else {
+				return xanListMap(
+					func(tg any) any {
+						return xanStAssertValTagEq(rest, root, tg)
+					},
+					tags,
+				)
+			}
+		}()
+		return xanVcPruneStates(
+			alCons(xanT18aBoolIs(sv, root, xanStTrueId(), 3, st), alCons(xanT18aBoolIs(sv, root, xanStFalseId(), 14, st), rs)),
+			nil,
+		)
+	}
+}
+
+// State where the scrutinee (its narrowed view and root term alike, one runtime value) is the boolean term `b`.
+// local
+func xanT18aBoolIs(sv any, root any, b int64, tag int64, st any) any {
+	return xanStAssertValTagEq(xanStAddTeq(xanStAddTeq(st, sv, b), root, b), root, tag)
+}
+
+// State where the scrutinee is neither `t` nor `nil`.
+// local
+func xanT18aBoolNe(sv any, root any, st any) any {
+	s1 := xanStAddTne(xanStAddTne(st, sv, xanStTrueId()), sv, xanStFalseId())
+	return xanStAddTne(xanStAddTne(s1, root, xanStTrueId()), root, xanStFalseId())
 }
 
 // The inner pattern of a type pattern on every narrowed value.

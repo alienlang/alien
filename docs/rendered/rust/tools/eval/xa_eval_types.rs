@@ -980,12 +980,19 @@ pub fn xae_validate_expr_types(expr: Val, smap: Val, tpset: Val, effset: Val) ->
             } else if (hn == "lambda") {
                 if pairp(args) {
                     let _ps = xae_parse_lambda_bind_params(head(args), "lambda", smap, tpset, effset);
+                    let _pp = xae_t12e_validate_lam_preds(head(args), smap, tpset, effset);
                     let after = tail(args);
                     let has_ret = (pairp(after) && (symbolp(head(after)) && (string_downcase(head(after).to_string()) == "->")));
                     if al_truthy(&(has_ret)) {
                         if (pairp(tail(after)) && pairp(tail(tail(after)))) {
-                            xae_validate_ret_type_nobang(head(tail(after)), smap, tpset, effset);
-                            xae_check_ret_values_arity(head(tail(after)), smap, tpset);
+                            let rr = xae_t12e_split_lam_ret(head(tail(after)), smap, tpset);
+                            xae_validate_ret_type_nobang(head(rr), smap, tpset, effset);
+                            xae_check_ret_values_arity(head(rr), smap, tpset);
+                            if tail(rr).is_none() {
+                                true;
+                            } else {
+                                xae_validate_expr_types(tail(rr), smap, tpset, effset);
+                            }
                             xae_validate_exprs_types(tail(tail(after)), smap, tpset, effset)
                         } else {
                             xae_raise("lambda -> requires return type and body")
@@ -1774,7 +1781,8 @@ pub fn xae_parse_lambda_bind_params_loop(xs: Val, who: Val, smap: Val, tpset: Va
             symbolp(head(p)) &&
             (!head(p).is_none()) &&
             pairp(tail(p)) &&
-            tail(tail(p)).is_none()) {
+            (tail(tail(p)).is_none() ||
+                ((who == "lambda") && pairp(tail(tail(p))) && tail(tail(tail(p))).is_none() && pairp(nth(2, p))))) {
             let nm = head(p);
             let key = string_downcase(nm.to_string());
             if seen.contains_key(key) {

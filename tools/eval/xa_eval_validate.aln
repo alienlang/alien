@@ -30,13 +30,14 @@
 (def xae-pv-licm-pfx-p (s)
   (and (>= (len s) 10) (equal (sub (string-downcase s) 0 10) "__xa_licm_")))
 
-;; Rejects forbidden internal names (__xa_*, __xam_*, quote, __xa_vec_lit) in binder positions.
+;; Rejects forbidden internal names (__xa_*, __xae_b_*, __xam_*, quote, __xa_vec_lit) in binder positions.
 (def xae-pv-bad-bind-p (s allow-licm)
   (let ((low (string-downcase s)))
     (cond
       ((or (equal low "quote") (equal low "__xa_vec_lit")) t)
       ((xae-pv-internal-op-p low) t)
       ((xae-mac-xam-pfx-p low) t)
+      ((and (fx>= (len low) 8) (equal (sub low 0 8) "__xae_b_")) t)
       ((xae-pv-xa-pfx-p low) (if allow-licm (null (xae-pv-licm-pfx-p low)) t))
       (t nil))))
 
@@ -45,6 +46,7 @@
   (let ((low (string-downcase s)))
     (or (equal low "__xa_vec_lit") (xae-pv-internal-op-p low)
         (xae-mac-xam-pfx-p low)
+        (and (fx>= (len low) 8) (equal (sub low 0 8) "__xae_b_"))
         (and (xae-pv-xa-pfx-p low) (null (xae-pv-licm-pfx-p low))))))
 
 ;; Rejects forbidden internal compiler symbols in call-head position (permitting __xa_vec_lit and shielded hygienic builtin aliases).
@@ -100,7 +102,26 @@
          (xae-pv-shape-params (cdr ps))
          (xae-raise "Malformed argument list"))))))
 
-;; Validates lambda/bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
+;; Validates lambda binders (bare non-nil symbol, 2-elem (sym Type), or 3-elem (sym Type pred)) while rejecting top-level ! unique types.
+(def xae-pv-shape-lambda-params (ps)
+  (cond
+    ((null ps) t)
+    ((null (pairp ps)) (xae-raise "Malformed argument list"))
+    (t
+     (let ((p (car ps)))
+       (cond
+         ((and (symbolp p) (not (null p)))
+          (if (equal (string-downcase (str p)) "&rest")
+            (xae-pv-shape-lambda-bind-params (cdr ps))
+            (xae-pv-shape-lambda-params (cdr ps))))
+         ((and (pairp p) (symbolp (car p)) (not (null (car p))) (pairp (cdr p))
+               (or (null (cddr p)) (and (pairp (cddr p)) (null (cdr (cddr p))) (pairp (nth 2 p)))))
+          (if (xae-type-has-top-bang-p (cadr p))
+            (xae-raise "Type error: uniqueness annotation ! is not supported in lambda/bind")
+            (xae-pv-shape-lambda-params (cdr ps))))
+         (t (xae-raise "Malformed argument list")))))))
+
+;; Validates bind/mv-let binders (bare non-nil symbol or 2-elem (sym Type)) while rejecting top-level ! unique types.
 (def xae-pv-shape-lambda-bind-params (ps)
   (cond
     ((null ps) t)
@@ -202,7 +223,7 @@
     ((equal hn "lambda")
      (if (< n 2)
        (xae-raise "lambda requires params and body")
-       (let* ((_p (xae-pv-shape-lambda-bind-params (car args)))
+       (let* ((_p (xae-pv-shape-lambda-params (car args)))
               (after (cdr args))
               (has-ret (and (pairp after) (symbolp (car after))
                             (equal (string-downcase (str (car after))) "->"))))
@@ -234,14 +255,22 @@
         (xae-pv-shape-form-a hn args n)))
     t))
 
-;; declarations (type names, binder heads): every symbol is checked as a binder name, skipping quoted payloads
-;; (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol literal type such as `'ok`).
+;; declarations (type names, binder heads, and vector literals inside refinement predicates): every symbol is checked
+;; as a binder name, skipping quoted payloads (a normalized `(quote <f64>)` literal and a Wave-T12 singleton symbol type).
 (def xae-pv-decl (d)
   (cond
     ((symbolp d) (if (xae-pv-bad-bind-p (str d) nil) (xae-pv-forbid (str d)) t))
+    ((vecp d) (xae-pv-decl-vec d 0 (len d)))
     ((and (pairp d) (eq (car d) 'quote) (pairp (cdr d)) (null (cddr d))) t)
     ((pairp d) (xae-pv-decl-list d))
     (t t)))
+
+;; Walks elements of a vector literal inside a declaration with xae-pv-decl.
+(def xae-pv-decl-vec (v (i i64) (n i64))
+  (if (fx>= i n)
+    t
+    (let ((_a (xae-pv-decl (at v i))))
+      (xae-pv-decl-vec v (fx+ i 1) n))))
 
 ;; Walks a declaration list or dotted pair validating every symbol with xae-pv-decl.
 (def xae-pv-decl-list (d)

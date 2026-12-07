@@ -625,7 +625,7 @@ def xae_t15_maybe_rec_p(texpr, smap, tpset) -> bool:
     else:
         return None
 
-# Extracts `--check-contracts` refinement predicates from a record type (including record-valued type aliases).
+# Extracts `--check-contracts` refinement predicates from a record type (including plain and nullable record aliases).
 def xae_t15_rec_refine_preds(texpr, smap, tpset, to):
     if (not al_truthy(xae_t15_maybe_rec_p(texpr, smap, tpset))):
         return None
@@ -634,6 +634,13 @@ def xae_t15_rec_refine_preds(texpr, smap, tpset, to):
         if al_truthy(xae_t15_record_form_p(et)):
             rec = xae_t15_parse_record(et)
             return xae_t15_rec_field_preds(al_at(rec, 1), smap, tpset, to, None)
+        elif (al_truthy(xae_t12_opt_type_p(et)) and al_truthy(xae_t15_record_form_p(xae_t12_unwrap_opt(et)))):
+            rec = xae_t15_parse_record(xae_t12_unwrap_opt(et))
+            fps = xae_t15_rec_field_preds(al_at(rec, 1), smap, tpset, to, None)
+            if (fps is None):
+                return None
+            else:
+                return [[sym("if"), [sym("null"), to], True, xae_t12_conj(fps)]]
         else:
             return None
 

@@ -3730,7 +3730,7 @@ func xaTaExpEvalAt(texpr any, submap any, vis any, sdmap any, tamap any, kstk an
 		hd := alHead(texpr)
 		hs := stringDowncase(alStr(hd))
 		args := alTail(texpr)
-		if alEqual(hs, "struct") {
+		if (alEqual(hs, "struct") || alEqual(hs, "quote")) {
 			return xaTaExpCont(texpr, sdmap, tamap, kstk, steps)
 		} else if alEqual(hs, "fn") {
 			alen := xaListLen(args)

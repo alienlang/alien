@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 138 fns, 0 structs | 61 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 62 effectful]
 // effects: sys-exec=14
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1640,7 +1640,7 @@ function xacDoCompileWith(opts, compiler, selfDir, t0) {
             ? true
             : (al_truthy((opts.get("acr") ?? null)) ? al_bool((destination === null)) : null)
         );
-        const emitOk = (al_truthy((opts.get("json") ?? null)) ? al_bool((!al_truthy(willRun))) : ((al_truthy((opts.get("acr") ?? null)) && (destination === null)) ? null : true));
+        const emitOk = (al_truthy((opts.get("check-only") ?? null)) ? null : (al_truthy((opts.get("json") ?? null)) ? al_bool((!al_truthy(willRun))) : ((al_truthy((opts.get("acr") ?? null)) && (destination === null)) ? null : true)));
         const res = ((al_truthy((opts.get("acr") ?? null)) && ((opts.get("acr-fastpath") ?? null) === null)) ? (() => {
           const bname = (al_truthy(xacA64TargetP(opts)) ? "acr-a64" : "acr");
           return cons(xacBuildElfAs(opts, compiler, staged, bname, t0, emitOk), bname);
@@ -1683,11 +1683,32 @@ function xacDoCompileWith(opts, compiler, selfDir, t0) {
           } else {
             null;
           }
-          return rc;
+          if (((rc === 0n) && al_truthy((opts.get("check-only") ?? null)))) {
+            return xacEmitCheckOk(opts, t0);
+          } else {
+            return rc;
+          }
         }
       })()
     );
   }
+}
+
+/** Report a successful --check-only compile (every front-end and back-end check passed; no artifact kept). */
+// local
+/** @param {XacOpts} opts @param {bigint} t0 @caps !io @returns {bigint} */
+function xacEmitCheckOk(opts, t0) {
+  const src = al_or(
+    (opts.get("orig-file") ?? null),
+    () => al_or((opts.get("file") ?? null), () => al_or((opts.get("manifest") ?? null), () => ""))
+  );
+  const ms = xacFormatMs((sysTimeNs() - t0));
+  if (al_truthy((opts.get("json") ?? null))) {
+    print(("{\"ok\":true,\"stage\":\"check\",\"file\":" + xacJsonStr(src) + ",\"ms\":" + ms + "}"));
+  } else {
+    print(("Checked " + src + " (no errors, no artifact) in " + ms + " ms"));
+  }
+  return 0n;
 }
 
 /** Remove the temporary optimized source file and temp directory produced by alien-opt. */

@@ -119266,6 +119266,23 @@ zF U2 ^ !zF0 xA8w
               "ipa-drop-bmask"))
           nil)))))
 
+;; Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
+;; `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
+;; skip every other block, so walking only these finds the same first match without per-block name-clash scans.
+(def xa-air-opt-l-sbpos-split-cands (rpo blocks preds in-m out-m blkidx info acc)
+  (if (null rpo)
+    (reverse acc)
+    (let* ((b (car rpo))
+           (st (get in-m b))
+           (ps (get preds b))
+           (blk (vec-ref blocks b))
+           (term (xa-air-blk-term blk))
+           (ok (and (not (fx= b 0)) (not (null st)) (not (nth 0 st)) (not (eq ps 'handler)) (pairp ps) (pairp (cdr ps))
+                    (fx<= (vec-len (xa-air-blk-insts blk)) 8) (not (null term)) (equal (str (xa-air-term-op term)) "br")
+                    (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))))
+      (xa-air-opt-l-sbpos-split-cands (cdr rpo) blocks preds in-m out-m blkidx info (if ok (cons b acc) acc)))))
+
+
 ;;; ============================================================================
 ;;; 2a. AIR-L Strength Reduction, Allocation Coalescing & Jump Threading
 ;;; ============================================================================
@@ -122221,22 +122238,6 @@ zF U2 ^ !zF0 xA8w
                        (merged (xa-air-opt-h-merge-blks blocks 0 nb bm0 nil)))
                   (xa-air-opt-l-append-blks merged 0 nb (list b-pre b-trp) nil))
                 (xa-air-opt-l-sbpos-try-split-loop (cdr rpo) blocks preds in-m out-m blkidx info nb)))))))))
-
-;; Blocks of `rpo` (in order) passing the cheap tests both sandbox peelings (try-split-loop / -hdr) require: non-entry,
-;; `sb == nil` entry state, >= 2 non-handler preds mixing `sb` states (pred-sb-mix), <= 8 insts ending in `br`. Both
-;; skip every other block, so walking only these finds the same first match without per-block name-clash scans.
-(def xa-air-opt-l-sbpos-split-cands (rpo blocks preds in-m out-m blkidx info acc)
-  (if (null rpo)
-    (reverse acc)
-    (let* ((b (car rpo))
-           (st (get in-m b))
-           (ps (get preds b))
-           (blk (vec-ref blocks b))
-           (term (xa-air-blk-term blk))
-           (ok (and (not (fx= b 0)) (not (null st)) (not (nth 0 st)) (not (eq ps 'handler)) (pairp ps) (pairp (cdr ps))
-                    (fx<= (vec-len (xa-air-blk-insts blk)) 8) (not (null term)) (equal (str (xa-air-term-op term)) "br")
-                    (not (null (xa-air-opt-l-sbpos-pred-sb-mix ps b blocks out-m blkidx info nil nil))))))
-      (xa-air-opt-l-sbpos-split-cands (cdr rpo) blocks preds in-m out-m blkidx info (if ok (cons b acc) acc)))))
 
 ;; Forward dataflow pass folding dominated `sandbox == 2` and `wp > 0` guards to compile-time b1 constants,
 ;; plus W12C loop-header sandbox pre-check peeling when entry has `sb=nil` and back-edges prove `sb=t`.
@@ -228408,7 +228409,9 @@ zF U2 ^ !zF0 xA8w
      (xa-chk-push-proper-exprs (cdr xs) istop (cons (cons (car xs) istop) acc)))
     (t (error "Malformed expression: improper argument list"))))
 
-;; Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols.
+;; Explicit-stack check ensuring struct/data/type declarations contain no forbidden internal compiler symbols. A
+;; `#(...)` vector literal in a refinement predicate (the `__xa_vec_lit` form, or a vector object from the daemon's
+;; reader) has only its elements checked: data, and the holes of a quasiquoted template.
 (def xa-chk-decl-loop (dstk)
   (if (null dstk)
     t
@@ -228421,6 +228424,8 @@ zF U2 ^ !zF0 xA8w
              (error (cat "Forbidden internal compiler op in user code: " dn))
              (xa-chk-decl-loop rem))))
         ((xa-sym-type-quote-p d) (xa-chk-decl-loop rem))
+        ((and (pairp d) (symbolp (car d)) (equal (str (car d)) "__xa_vec_lit")) (xa-chk-decl-loop (xa-chk-push-list (cdr d) rem)))
+        ((vecp d) (xa-chk-decl-loop (xa-append-fast (xa-qq-vec-to-list d (- (vec-len d) 1) nil) rem)))
         ((pairp d) (xa-chk-decl-loop (xa-chk-push-list d rem)))
         (t (xa-chk-decl-loop rem))))))
 
@@ -234541,7 +234546,7 @@ zF U2 ^ !zF0 xA8w
             (hs (string-downcase (str hd)))
             (args (cdr texpr)))
        (cond
-         ((equal hs "struct")
+         ((or (equal hs "struct") (equal hs "quote"))
           (xa-ta-exp-cont texpr sdmap tamap kstk steps))
          ((equal hs "fn")
           (let ((alen (xa-list-len args)))
@@ -237224,8 +237229,9 @@ zF U2 ^ !zF0 xA8w
             ((and (equal hn "__xa_data_meta") (stringp (nth 1 f)))
              (let ((low (string-downcase (nth 1 f))))
                (xa-tr-seed-loop (cdr forms)
-                 (xa-tr-seed-variants (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil) low
-                   (xa-avl-put (cat "ty:" low) low ctx)))))
+                 (xa-trxu-seed-vfields f low
+                   (xa-tr-seed-variants (if (pairp (cdr (cdr (cdr f)))) (nth 3 f) nil) low
+                     (xa-avl-put (cat "ty:" low) low (xa-tr-collect-dmeta f ctx)))))))
             (t (xa-tr-seed-loop (cdr forms) ctx))))
         (xa-tr-seed-loop (cdr forms) ctx)))))
 
@@ -245762,11 +245768,14 @@ zF U2 ^ !zF0 xA8w
 (def xa-trat-iface-meta-names (as acc)
   (if (null (pairp as)) acc (xa-trat-iface-meta-names (cdr as) (xa-avl-put (string-downcase (car (car as))) t acc))))
 
-;; Tests whether a type mentions a projection over a name of `atset`.
+;; Tests whether a type mentions a projection over a name of `atset`. The left side of a dyn binding
+;; `(= (Elem) T)` names an associated type, not a projection, so only its right side is scanned.
 (def xa-trat-iface-proj-p (stk atset)
   (cond
     ((null stk) nil)
     ((null (pairp (car stk))) (xa-trat-iface-proj-p (cdr stk) atset))
+    ((and (symbolp (car (car stk))) (equal (str (car (car stk))) "=") (pairp (cdr (car stk))) (pairp (cdr (cdr (car stk)))))
+     (xa-trat-iface-proj-p (cons (cdr (cdr (car stk))) (cdr stk)) atset))
     ((and (symbolp (car (car stk))) (not (null (car (car stk)))) (xa-sb-has-p (string-downcase (str (car (car stk)))) atset)) t)
     (t (xa-trat-iface-proj-p (cons (car (car stk)) (cons (cdr (car stk)) (cdr stk))) atset))))
 
@@ -246155,6 +246164,49 @@ zF U2 ^ !zF0 xA8w
 ;; Tests whether a head names a default-method transport record or its refusal.
 (def xa-trxu-tdef-head-p (h)
   (xa-str-in h "__xa_tdef_meta" "__xa_tdef_none"))
+
+;; Records the variant field types of a sibling ADT from its `__xa_data_meta` (`vf:` entries, as a local `data`
+;; declaration does): slot 3 names each variant's fields, slot 6 keeps their raw types under the slot 5 type
+;; parameters. Pass B then types a sibling's variant arguments and wraps its nullary `(C)` at an expected instance
+;; (`xa-trdyn-null-wrap`); the checker still proves the callee a generated constructor. No `acc:` entry is added: a
+;; sibling accessor's result is instantiated from its interface stub (`xa-trxu-xf-ty`), never read as an open `a`.
+(def xa-trxu-seed-vfields (f tlow ctx)
+  (let ((vs (xa-nth-safe 3 f))
+        (raws (xa-nth-safe 6 f))
+        (tps (xa-nth-safe 5 f)))
+    (if (or (null (pairp vs)) (null (pairp raws)) (null (xa-proper-list-p tps)) (null (xa-trxu-strs-p tps)))
+      ctx
+      (xa-trxu-note-vfields tlow (xa-trxu-meta-vdecls vs raws nil) (xa-trxu-lows tps nil) ctx))))
+
+;; `vf:<variant>` field records of rebuilt sibling variant declarations `(C (field T) ...)`.
+(def xa-trxu-note-vfields (tlow vds tvs ctx)
+  (if (null vds)
+    ctx
+    (xa-trxu-note-vfields tlow (cdr vds) tvs
+      (xa-trmp-note-fields (cat "vf:" (string-downcase (str (car (car vds))))) tlow tvs (cdr (car vds)) ctx))))
+
+;; Lowercased copies of the strings `xs`.
+(def xa-trxu-lows (xs acc)
+  (if (null xs) (reverse acc) (xa-trxu-lows (cdr xs) (cons (string-downcase (car xs)) acc))))
+
+;; Variant declarations `(C (field T) ...)` rebuilt from a data meta's descriptors `("c" tag (field ...) ...)` and raw
+;; variants `("c" T ...)`, pairing them by name; a variant whose field names and types disagree in count is skipped.
+(def xa-trxu-meta-vdecls (vs raws acc)
+  (if (or (null (pairp vs)) (null (pairp raws)))
+    (reverse acc)
+    (let* ((v (car vs))
+           (r (car raws))
+           (ok (and (pairp v) (stringp (car v)) (pairp (cdr v)) (pairp r) (stringp (car r)) (equal (car v) (car r))
+                    (xa-proper-list-p (xa-nth-safe 2 v)) (xa-proper-list-p (cdr r))
+                    (equal (xa-list-len (xa-nth-safe 2 v)) (xa-list-len (cdr r))))))
+      (xa-trxu-meta-vdecls (cdr vs) (cdr raws)
+        (if ok (cons (cons (string-to-symbol (car v)) (xa-trxu-zip-fields (xa-nth-safe 2 v) (cdr r) nil)) acc) acc)))))
+
+;; `(name type)` field entries from parallel name and raw type lists.
+(def xa-trxu-zip-fields (ns ts acc)
+  (if (or (null ns) (null ts))
+    (reverse acc)
+    (xa-trxu-zip-fields (cdr ns) (cdr ts) (cons (list (car ns) (car ts)) acc))))
 
 ;; Tests whether a metadata form is any Wave-T18E transport record.
 (def xa-trxu-meta-p (m)
@@ -249316,14 +249368,23 @@ zF U2 ^ !zF0 xA8w
 ;; Tests whether `rhs` is a call `(C)`, `C` not lexically bound, whose checker type `ct` and the recorded type `dt`
 ;; are instances of one ADT and whose callee is that ADT's generated nullary constructor: no parameters and the
 ;; single body form `(__xa_vec_lit k)` (a tag-only vector no source can spell), `k` a tag of the same ADT. A user
-;; definition replacing the constructor's name never matches.
+;; definition replacing the constructor's name never matches. With no local body for `C` (none, or the body-less record
+;; of an extern), a sibling unit's constructor qualifies when its interface stub carried that generated body
+;; (`" ?xnull:<C>"`, `xa-xif-record-xnull`).
 (def xa-trdyn-null-ok-p (rhs ct dt env state)
   (let ((tname (if (and (pairp dt) (equal (car dt) "g") (pairp (cdr dt)) (stringp (nth 1 dt))) (nth 1 dt) nil)))
     (and tname (pairp rhs) (symbolp (car rhs)) (not (null (car rhs))) (null (cdr rhs))
       (null (xa-avl-get (str (car rhs)) (car env)))
       (or (equal ct (cat "struct:" tname)) (and (pairp ct) (equal (car ct) "g") (equal (nth 1 ct) tname)))
-      (not (null (vec-ref state 1)))
-      (xa-trdyn-null-ctor-p (get (vec-ref state 1) (str (car rhs))) tname (vec-ref state 3)))))
+      (let ((frec (if (null (vec-ref state 1)) nil (get (vec-ref state 1) (str (car rhs))))))
+        (if (or (null frec) (and (pairp frec) (equal (xa-list-len frec) 4) (null (nth 3 frec))))
+          (xa-trdyn-null-xctor-p (str (car rhs)) tname (vec-ref state 3))
+          (xa-trdyn-null-ctor-p frec tname (vec-ref state 3)))))))
+
+;; Tests whether a sibling interface proved `nm` a generated nullary constructor whose tag belongs to ADT `tname`.
+(def xa-trdyn-null-xctor-p (nm tname st0)
+  (let ((k (xa-sb-get-val (cat " ?xnull:" (string-downcase nm)) st0)))
+    (and (numberp k) (equal (xa-sb-get-val (cat "datatag:" (str k)) st0) (cat "struct:" tname)))))
 
 ;; Tests whether a function record `(idx n params body)` is a generated nullary constructor of ADT `tname`.
 (def xa-trdyn-null-ctor-p (frec tname st0)
@@ -281399,9 +281460,11 @@ zF U2 ^ !zF0 xA8w
 ;; Skipping records let `(r (record (:port Even)))` beside a parameter `even-p` waive `Even` on an odd port, and skipping
 ;; containers let `(v (vec Even))` waive it on every element.
 (def xa-ref-alias-part (rawt to rtab tn tpset ret)
-  (let ((uw (xa-ref-unwrap-opt rawt 0)))
+  (let ((uw (xa-ref-unwrap-opt rawt 0))
+        (rt (xa-ref-recal-tgt rawt (xa-ref-ratab rtab tn) tpset)))
     (cond
       ((> (cdr uw) 0) (xa-ref-alias-part (car uw) to rtab tn tpset nil))
+      ((and (not (null rt)) (null (xa-rec-type-p rawt))) (xa-ref-alias-parts-decl (xa-ref-rec-leaves (list rt) nil) to rtab tn nil 0))
       ((and (symbolp rawt) (not (null rawt)))
        (or (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset) (xa-ref-ctr-alias-part rawt to rtab tn tpset)))
       ((null (pairp rawt)) nil)
@@ -281412,6 +281475,37 @@ zF U2 ^ !zF0 xA8w
       ((and ret (xa-proper-list-p rawt) (equal (xa-list-len rawt) 2) (xa-ref-ret-pred-form-p (nth 1 rawt) tn tpset))
        (xa-ref-alias-part (car rawt) to rtab tn tpset nil))
       (t nil))))
+
+;; Alias-contributed predicates of a record alias's field types, read in its declaration's scope: an inline spec the
+;; declaration wrote contributes its own predicates too (the alias's use site did not write them), through nested
+;; records and container key and element types (bounded worklist).
+(def xa-ref-alias-parts-decl (ts to rtab tn acc n)
+  (if (or (null ts) (> n 512))
+    acc
+    (let* ((u (car (xa-ref-unwrap-opt (car ts) 0)))
+           (els (if (pairp u) (xa-ref-ctr-elems u tn) nil)))
+      (cond
+        ((not (null els)) (xa-ref-alias-parts-decl (xa-append-fast els (cdr ts)) to rtab tn acc (+ n 1)))
+        ((xa-rec-type-p u) (xa-ref-alias-parts-decl (xa-append-fast (xa-ref-rec-leaves (list u) nil) (cdr ts)) to rtab tn acc (+ n 1)))
+        (t
+         (let ((own (if (equal (xa-ref-spec-kind u tn nil) 2) (cons 'and (cdr (cdr u))) nil)))
+           (xa-ref-alias-parts-decl (cdr ts) to rtab tn (xa-ref-conj (xa-ref-conj acc own) (xa-ref-alias-part u to rtab tn nil nil))
+             (+ n 1))))))))
+
+;; Record a record alias `rawt` (plain `Cfg` or applied `(Cfg i64)`) names in `ratab` (`xa-rec-refine-target`), or nil
+;; when its head is a generic type parameter of `tpset`, which shadows an alias of the same spelling.
+(def xa-ref-recal-tgt (rawt ratab tpset)
+  (let ((h (cond
+             ((and (symbolp rawt) (not (null rawt))) rawt)
+             ((and (pairp rawt) (symbolp (car rawt)) (not (null (car rawt))) (null (xa-rec-type-p rawt))) (car rawt))
+             (t nil))))
+    (if (and (not (null h)) (not (null (xa-sb-has-p (xa-ref-low h) tpset))))
+      nil
+      (xa-rec-refine-target rawt ratab))))
+
+;; The record alias table the desugaring passes along in the refined-alias table or the type-name set.
+(def xa-ref-ratab (rtab tn)
+  (let ((a (xa-sb-get-val " ?recalias" rtab))) (if (null a) (xa-sb-get-val " ?recalias" tn) a)))
 
 ;; Alias-contributed predicate of a container alias name, every element and key check of its declared target, inline
 ;; element specs included: the declaration is expanded at the use site (`xa-ref-ctr-alias-pred`). nil for a type
@@ -282000,7 +282094,7 @@ zF U2 ^ !zF0 xA8w
 ;; alias of the same spelling.
 (def xa-ref-type-pred-base (rawt to rtab tnames tpset ctx)
   (cond
-    ((not (null (xa-rec-refine-target rawt (xa-sb-get-val " ?recalias" rtab))))
+    ((not (null (xa-ref-recal-tgt rawt (xa-sb-get-val " ?recalias" rtab) tpset)))
      (xa-rec-refine-pred rawt to rtab tnames tpset ctx (xa-sb-get-val " ?recalias" rtab)))
     ((and (symbolp rawt) (not (null rawt)))
      (let ((p (xa-ref-alias-pred-tp (xa-ref-low rawt) to rtab tpset)))
@@ -285271,11 +285365,12 @@ zF U2 ^ !zF0 xA8w
        (let ((r (xa-ref-type-pred ftype to rtab tnames tpset ctx)))
          (if (null r) nil (cdr r)))))))
 
-;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined;
+;; Binder contract of a record-typed parameter or return (`(base . pred)`), or nil when no field is refined (or the
+;; name is a generic type parameter of `tpset`, which shadows a record alias of the same spelling);
 ;; the base type keeps its spelling with inline field refinements stripped (`xa-rec-strip-ref`), and alias
 ;; expansion reduces refined field aliases to their base later.
 (def xa-rec-refine-pred (rawt to rtab tnames tpset ctx ratab)
-  (let ((rt (xa-rec-refine-target rawt ratab)))
+  (let ((rt (xa-ref-recal-tgt rawt ratab tpset)))
     (if (null rt)
       nil
       (let ((p (xa-rec-refine-fields (xa-rec-p-fields (xa-rec-parse rt)) to rtab tnames tpset ctx ratab 1 nil)))
@@ -287412,7 +287507,14 @@ zF U2 ^ !zF0 xA8w
   (if (null idxs)
     (reverse acc)
     (let ((m (nth (car idxs) ms)))
-      (xa-mty-clip (cdr idxs) ms term cx (cons (if (xa-mty-sub-p m term cx) m term) acc)))))
+      (xa-mty-clip (cdr idxs) ms term cx (cons (if (or (xa-mty-sub-p m term cx) (xa-mty-same-adt-p m term cx)) m term) acc)))))
+
+;; True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
+;; arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
+(def xa-mty-same-adt-p (m term cx)
+  (let ((d (xa-gtyp-deref m (nth 0 cx))))
+    (and (stringp term) (pairp d) (equal (car d) "g") (pairp (cdr d)) (stringp (nth 1 d))
+         (equal term (cat "struct:" (nth 1 d))))))
 
 ;; Residual atoms of type `st` after the prior unguarded arm summaries `pri`, with its members: `(atoms . ms)`.
 (def xa-mty-residual (st pri cx)
@@ -287431,11 +287533,31 @@ zF U2 ^ !zF0 xA8w
 ;; `T`; returns `(type . dyn)`.
 (def xa-mty-binder-type (st rawt pri cx)
   (let* ((tr (xa-mty-ty-term rawt cx))
-         (term (car tr))
+         (term (xa-mty-open-adt (car tr) cx))
          (rs (xa-mty-residual st pri cx))
          (tms (xa-mty-members term (nth 0 cx)))
          (idxs (xa-mty-res-idx (car rs) (cdr rs) tms cx nil)))
     (xa-mty-join-all (xa-mty-clip idxs (cdr rs) term cx nil) term (nth 3 cx))))
+
+;; A bare `"struct:<n>"` naming a parameterized ADT with no effect parameter becomes `(n ? ...)`, so an `any` member
+;; clipped to a variant arm's type still reaches that ADT's accessors; any other type is returned unchanged.
+(def xa-mty-open-adt (term cx)
+  (let* ((n (if (and (stringp term) (> (len term) 7) (equal (sub term 0 7) "struct:")) (sub term 7 (len term)) ""))
+         (tm (if (equal n "") nil (xa-sb-get-val (cat " ?typmeta:" n) (nth 1 cx)))))
+    (if (and (pairp tm) (> (nth 0 tm) 0) (xa-mty-no-eff-params-p (nth 1 tm)))
+      (list "g" n (xa-mty-nils (nth 0 tm) nil))
+      term)))
+
+;; True when no declared parameter name carries the effect `!` prefix.
+(def xa-mty-no-eff-params-p (ps)
+  (cond
+    ((null ps) t)
+    ((and (stringp (car ps)) (> (len (car ps)) 0) (equal (at (car ps) 0) 33)) nil)
+    (t (xa-mty-no-eff-params-p (cdr ps)))))
+
+;; A list of `n` gradual (`nil`) type arguments.
+(def xa-mty-nils (n acc)
+  (if (> n 0) (xa-mty-nils (- n 1) (cons nil acc)) acc))
 
 ;; Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
 ;; nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record
@@ -292201,7 +292323,7 @@ zF U2 ^ !zF0 xA8w
                                  (xa-trm-impl-fn-p fname))))
               (stub (cond
                       ((and hasret keep-cap) (list 'def sthdr sp '-> rawret rawcap nil))
-                      (hasret (list 'def sthdr sp '-> rawret nil))
+                      (hasret (list 'def sthdr sp '-> rawret (xa-xif-null-body isgen params (nth 4 sig))))
                       ((and (> mv-cnt 1) keep-cap) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) rawcap nil))
                       ((> mv-cnt 1) (list 'def sthdr sp '-> (cons 'values (xa-xif-mk-anys mv-cnt nil)) nil))
                       (keep-cap (list 'def sthdr sp rawcap nil))
@@ -292214,6 +292336,17 @@ zF U2 ^ !zF0 xA8w
          (xa-cat5 "S " (xa-xao-esc fname) " " (str (xa-xif-param-count params 0))
            (cat " " (xa-xif-esc-line (xa-std-format-sexp stub)) "\n"))))
       (t nil))))
+
+;; Stub body of a generated definition: a nullary ADT constructor (no parameters, the single generated tag-only body
+;; `(__xa_vec_lit k)`) keeps that body, the proof a sibling's checker needs before it types `(C)` at an expected
+;; instance (`xa-xif-record-xnull`). A user definition never reaches here with `isgen`, so its stub body stays nil.
+(def xa-xif-null-body (isgen params body)
+  (if (and isgen (null params) (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body))) (car body) nil))
+
+;; True for a tag-only vector literal `(__xa_vec_lit k)` with an integer tag `k`.
+(def xa-xif-null-lit-p (b)
+  (and (pairp b) (symbolp (car b)) (equal (str (car b)) "__xa_vec_lit") (pairp (cdr b)) (null (cdr (cdr b)))
+       (numberp (nth 1 b)) (not (f64p (nth 1 b)))))
 
 ;; Emit deduplicated `S` signature lines for a list of function definitions into an XIF1 accumulator, recording every
 ;; seen name (even untyped) so later redefinitions shadow earlier typed signatures; a malformed (dotted or too-short)
@@ -292626,11 +292759,24 @@ zF U2 ^ !zF0 xA8w
          (mod5 (if (equal sname name) mod4 (xa-xif-record-gfn sname rawptypes rawret ret-ok fntps need-gen mod4)))
          (mod6 (xa-scan-record-fneff name fneff fneffdecl mod5))
          (ridx (xa-rest-marker-idx rawparams 0))
-         (mod7 (if (< ridx 0) mod6 (xa-xif-record-rest name ridx mod6))))
+         (mod6b (xa-xif-record-xnull name sname rawparams (nth 4 sig) mod6))
+         (mod7 (if (< ridx 0) mod6b (xa-xif-record-rest name ridx mod6b))))
     (if (equal sname name)
       mod7
       (let ((mod8 (xa-scan-record-fneff sname fneff fneffdecl mod7)))
         (if (< ridx 0) mod8 (xa-xif-record-rest sname ridx mod8))))))
+
+;; Records a sibling's generated nullary constructor, proven by its stub's tag-only body (`xa-xif-null-body`), under
+;; `" ?xnull:<name>"` = tag, which `xa-trdyn-null-ok-p` reads for a `(C)` call no local definition answers.
+(def xa-xif-record-xnull (name sname rawparams body mod)
+  (if (and (null rawparams) (pairp body) (null (cdr body)) (xa-xif-null-lit-p (car body)))
+    (let* ((tt (xa-cmod-typtbl mod))
+           (ft (if (null tt) nil (car tt)))
+           (st (if (null tt) nil (car (cdr tt))))
+           (k (nth 1 (car body)))
+           (st1 (xa-sb-put (cat " ?xnull:" (string-downcase name)) k st)))
+      (xa-cmod-set-typtbl mod (list ft (xa-sb-put (cat " ?xnull:" (string-downcase sname)) k st1))))
+    mod))
 
 ;; Record an imported sibling's `&rest` arity under `" ?rest:<name>"` and queue the name in `" ?rest_ext"`,
 ;; the list `xa-rstl-lower-cmod` reads so a cross-unit variadic call packs exactly like a same-file one.

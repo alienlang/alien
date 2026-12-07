@@ -126,7 +126,10 @@ function xarT18Variants(vs, owner, index, acc) {
   }
 }
 
-/** Keep raw aliases and nominal declarations available before target erasure. */
+/**
+ * Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
+ * header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
+ */
 // local
 /** @param {ReadonlyMap<unknown, unknown>} acc @returns {ReadonlyMap<unknown, unknown>} */
 function xarT18Aliases(forms, acc) {
@@ -135,7 +138,8 @@ function xarT18Aliases(forms, acc) {
   } else {
     const f = head(forms);
     const h = (pairp(f) ? head(f) : null);
-    const name = (pairp(f) ? head(tail(f)) : null);
+    const raw = (pairp(f) ? head(tail(f)) : null);
+    const name = ((pairp(raw) && (!(al_eq(h, sym("type")))) && symbolp(head(raw))) ? head(raw) : raw);
     return xarT18Aliases(tail(forms), ((al_eq(h, sym("type")) && symbolp(name)) ? mapPut(acc, name, nth(2n, f)) : ((al_eq(h, sym("data")) && symbolp(name)) ? xarT18Variants(tail(tail(f)), name, acc, null) : (((al_eq(h, sym("struct")) || al_eq(h, sym("defstruct"))) && symbolp(name)) ? mapPut(acc, ("struct:" + al_str(name)), true) : acc))));
   }
 }
@@ -350,6 +354,10 @@ function xarT18TypeTest(ty, v, aliases, seen, lang) {
     return xarT18Kind(ty, v);
   } else if (al_eq(head(ty), sym("quote"))) {
     return xarT18Equal(v, ty);
+  } else if ((symbolp(head(ty)) && aliases.has(("data:" + al_str(head(ty)))))) {
+    return xarT18NominalAny((aliases.get(("data:" + al_str(head(ty)))) ?? null), v, null);
+  } else if ((symbolp(head(ty)) && aliases.has(("struct:" + al_str(head(ty)))))) {
+    return xarT18Op(sym("__xar_t18_nominal"), head(ty), v);
   } else if (al_eq(head(ty), sym("?"))) {
     return [sym("or"), xarT18Kind(null, v), xarT18TypeTest(head(tail(ty)), v, aliases, seen, lang)];
   } else if (al_eq(head(ty), sym("or"))) {

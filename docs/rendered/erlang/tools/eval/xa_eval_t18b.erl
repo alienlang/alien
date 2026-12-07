@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 210 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 221 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xae_t18b_dyn_form_p/1, xae_t18b_eff_atom_p/1, xae_t18b_eff_arg_p/1, xae_t18b_hdr_tp_count/1, xae_t18b_strip_eff_syms/1, xae_t18b_split_eff_args/1, xae_t18b_strip_eff_args/1, xae_t18b_unary_wcon_tp/2, xae_t18b_norm_eff/2, xae_t18b_fmt_eff/1, xae_t18b_eff_var_ok_p/3, xae_t18b_trait_eff_rec/2, xae_t18b_trait_eps/2, xae_t18b_trait_vars/2, xae_t18b_trait_sup_effs/2, xae_t18b_trait_has_eff_p/1, xae_t18b_chk_method_eff/4, xae_t18b_eval_trait/2, xae_t18b_chk_hdr_shorthand/3, xae_t18b_validate_where_cons/5, xae_t18b_impl_needs_p/2, xae_t18b_eval_impl/2, xae_t18b_parse_dyn_spec/1, xae_t18b_validate_dyn_bangs/2, xae_t18b_dyn_has_unique_p/1, xae_t18b_dyn_type_expr_p/3, xae_t18b_alias_refs_dyn/4, xae_t18b_expand_dyn_in/6, xae_t18b_mod_rw_dyn_spec/3, xae_t18b_mod_rw_dyn_type/3, xae_t18b_mod_rw_pack_dyn/4, xae_t18b_chk_object_safe/2, xae_t18b_dyn_slots/2, xae_t18b_dyn_method_slot/4, xae_t18b_chk_dyn_assocs/3, xae_t18b_validate_dyn_type/4, xae_t18b_validate_pack_dyn_expr/4, xae_t18b_norm_dyn/2, xae_t18b_dyn_ok_p/3, xae_t18b_dyn_val_p/1, xae_t18b_disp_dyn/7, xae_t18b_eval_pack_dyn_d/4, xae_t18b_eff_of/4, xae_t18b_audit_top_impl/2, xae_t18b_reg_struct_ctor/2, xae_t18b_infer_t15_gctor/4, xae_t18b_audit_program/2, xae_t18b_caps_wspec/4, xae_t18b_param_of_type/3, xae_t18b_caps_wspec_ub/3, xae_t18b_caps_lists_concrete_p/1, xae_t18b_caps_names_p/1, xae_t18b_caps_lists_mask/2, xae_t18b_caps_names_mask/2, xae_t18b_trait_caps_ub/2, xae_t18b_impl_effs_ub/4, xae_t18b_caps_raw_mask/2]).
+-export([xae_t18b_dyn_form_p/1, xae_t18b_eff_atom_p/1, xae_t18b_eff_arg_p/1, xae_t18b_hdr_tp_count/1, xae_t18b_strip_eff_syms/1, xae_t18b_split_eff_args/1, xae_t18b_strip_eff_args/1, xae_t18b_unary_wcon_tp/2, xae_t18b_norm_eff/2, xae_t18b_fmt_eff/1, xae_t18b_eff_var_ok_p/3, xae_t18b_trait_eff_rec/2, xae_t18b_trait_eps/2, xae_t18b_trait_vars/2, xae_t18b_trait_sup_effs/2, xae_t18b_trait_has_eff_p/1, xae_t18b_chk_method_eff/4, xae_t18b_eval_trait/2, xae_t18b_chk_hdr_shorthand/3, xae_t18b_validate_where_cons/5, xae_t18b_impl_needs_p/2, xae_t18b_eval_impl/2, xae_t18b_parse_dyn_spec/1, xae_t18b_try_parse_dyn_spec/1, xae_t18b_validate_dyn_bangs/2, xae_t18b_dyn_has_unique_p/1, xae_t18b_dyn_type_expr_p/3, xae_t18b_alias_refs_dyn/4, xae_t18b_expand_dyn_in/6, xae_t18b_mod_rw_dyn_spec/3, xae_t18b_mod_rw_dyn_type/3, xae_t18b_mod_rw_pack_dyn/4, xae_t18b_chk_object_safe/2, xae_t18b_dyn_slots/2, xae_t18b_dyn_method_slot/4, xae_t18b_chk_dyn_assocs/3, xae_t18b_validate_dyn_type/4, xae_t18b_validate_pack_dyn_expr/4, xae_t18b_norm_dyn/2, xae_t18b_dyn_ok_p/3, xae_t18b_dyn_val_p/1, xae_t18b_disp_dyn/7, xae_t18b_eval_pack_dyn_d/4, xae_t18b_zip_binds/3, xae_t18b_eff_of/4, xae_t18b_audit_top_impl/2, xae_t18b_has_forged_dyn_p/1, xae_t18b_infer_ty/4, xae_t18b_rec_fty/3, xae_t18b_reg_struct_ctor/2, xae_t18b_infer_t15_gctor/4, xae_t18b_audit_program/2, xae_t18b_caps_wspec/4, xae_t18b_param_of_type/3, xae_t18b_caps_wspec_ub/3, xae_t18b_caps_lists_concrete_p/1, xae_t18b_caps_names_p/1, xae_t18b_caps_lists_mask/2, xae_t18b_caps_names_mask/2, xae_t18b_trait_caps_ub/2, xae_t18b_impl_effs_ub/4, xae_t18b_caps_raw_mask/2]).
 
 %% True when `texpr` is a `(dyn ...)` proper list form.
 % -spec xae_t18b_dyn_form_p(any()) -> boolean().
@@ -1839,7 +1839,6 @@ xae_t18b_parse_dyn_spec(Spec) ->
     end.
 
 %% Non-throwing version of `xae-t18b-parse-dyn-spec` for predicate and variance walkers; returns nil if malformed.
-% local
 xae_t18b_try_parse_dyn_spec(Spec) ->
     case (is_atom(Spec) andalso (not (Spec =:= nil orelse Spec =:= []))) of
         true -> al_vec([string:lowercase(al_str(Spec)), nil, nil]);
@@ -2874,7 +2873,6 @@ xae_t18b_match_pat(Pat, Cty, Binds) ->
     end.
 
 %% Binds each pattern variable name in `vars` to the corresponding concrete type argument in `args`.
-% local
 xae_t18b_zip_binds(Vars, Args, Binds) ->
     case ((not (is_list(Vars) andalso Vars =/= [])) orelse (not (is_list(Args) andalso Args =/= []))) of
         true -> Binds;
@@ -3126,46 +3124,82 @@ xae_t18b_smap_has_eff_trait_p(Ks) ->
         end
     end.
 
-%% Scans forms for any `dyn`, `pack-dyn`, or quoted `|__struct_ dyn:...|` symbol.
+%% Scans forms for any `dyn`, `pack-dyn`, or `|__struct_ dyn:...|` symbol (inside pairs or vectors).
 % local
 % -spec xae_t18b_forms_mention_dyn_p(any()) -> boolean().
 xae_t18b_forms_mention_dyn_p(X) ->
     case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
         true -> Low = string:lowercase(al_str(X)),
-        ((Low =:= "dyn") orelse (Low =:= "pack-dyn"));
-        false -> case (is_list(X) andalso X =/= []) of
-            true -> case (is_atom(al_car(X)) andalso
-                (not al_null(al_car(X))) andalso
-                al_truthy(begin
-                    H = string:lowercase(al_str(al_car(X))),
-                    ((H =:= "quote") orelse (H =:= "quasiquote"))
-                end)) of
-                true ->
-                    case (string:lowercase(al_str(al_car(X))) =:= "quote") of
-                        true ->
-                            case al_pairp(al_cdr(X)) of
-                                true ->
-                                    case is_atom(al_car(al_cdr(X))) of
-                                        true ->
-                                            case (not al_null(al_car(al_cdr(X)))) of
-                                                true ->
-                                                    xae_str_pfx_p(string:lowercase(al_str(al_car(al_cdr(X)))), "__struct_ dyn:");
-                                                false -> nil
-                                            end;
-                                        false -> nil
-                                    end;
-                                false -> nil
-                            end;
-                        false -> nil
-                    end;
-                false ->
-                    case xae_t18b_forms_mention_dyn_p(al_car(X)) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            xae_t18b_forms_mention_dyn_p(al_cdr(X))
-                    end
-            end;
-            false -> nil
+        case (Low =:= "dyn") of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                case (Low =:= "pack-dyn") of
+                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                    _ ->
+                        xae_str_pfx_p(Low, "__struct_ dyn:")
+                end
+        end;
+        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+            true -> xae_t18b_vec_mention_dyn_p(X, 0, al_len(X));
+            false -> case (is_list(X) andalso X =/= []) of
+                true -> case (is_atom(al_car(X)) andalso
+                    (not al_null(al_car(X))) andalso
+                    al_truthy(begin
+                        H = string:lowercase(al_str(al_car(X))),
+                        ((H =:= "quote") orelse (H =:= "quasiquote"))
+                    end)) of
+                    true -> xae_t18b_has_forged_dyn_p(al_cdr(X));
+                    false ->
+                        case xae_t18b_forms_mention_dyn_p(al_car(X)) of
+                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                            _ ->
+                                xae_t18b_forms_mention_dyn_p(al_cdr(X))
+                        end
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Scans vector elements for `dyn`, `pack-dyn`, or `|__struct_ dyn:...|`.
+% local
+% -spec xae_t18b_vec_mention_dyn_p(any(), integer(), integer()) -> boolean().
+xae_t18b_vec_mention_dyn_p(V, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(xae_t18b_forms_mention_dyn_p(al_at(V, I))) of
+            true -> true;
+            false -> xae_t18b_vec_mention_dyn_p(V, al_wrap((I + 1)), N)
+        end
+    end.
+
+%% True when `x` (symbol, vector, or pair tree) contains a forged `|__struct_ dyn:...|` tag symbol.
+% -spec xae_t18b_has_forged_dyn_p(any()) -> boolean().
+xae_t18b_has_forged_dyn_p(X) ->
+    case (is_atom(X) andalso (not (X =:= nil orelse X =:= []))) of
+        true -> xae_str_pfx_p(string:lowercase(al_str(X)), "__struct_ dyn:");
+        false -> case (is_tuple(X) andalso element(1, X) =:= al_vec) of
+            true -> xae_t18b_vec_forged_dyn_p(X, 0, al_len(X));
+            false -> case (is_list(X) andalso X =/= []) of
+                true -> case xae_t18b_has_forged_dyn_p(al_car(X)) of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xae_t18b_has_forged_dyn_p(al_cdr(X))
+                end;
+                false -> nil
+            end
+        end
+    end.
+
+%% Scans vector elements for a forged `|__struct_ dyn:...|` tag symbol.
+% local
+% -spec xae_t18b_vec_forged_dyn_p(any(), integer(), integer()) -> boolean().
+xae_t18b_vec_forged_dyn_p(V, I, N) ->
+    case (I >= N) of
+        true -> nil;
+        false -> case al_truthy(xae_t18b_has_forged_dyn_p(al_at(V, I))) of
+            true -> true;
+            false -> xae_t18b_vec_forged_dyn_p(V, al_wrap((I + 1)), N)
         end
     end.
 
@@ -3178,7 +3212,7 @@ xae_t18b_collect_ctx(Forms, Smap) ->
 % local
 xae_t18b_collect_ctx_loop(Forms, Smap, Fsigs, Sctors, Saccs) ->
     case (not (is_list(Forms) andalso Forms =/= [])) of
-        true -> al_vec([Smap, Fsigs, Sctors, Saccs]);
+        true -> al_vec([Smap, Fsigs, Sctors, Saccs, nil]);
         false ->
             F = al_car(Forms),
             H = case ((is_list(F) andalso F =/= []) andalso is_atom(al_car(F)) andalso (not al_null(al_car(F)))) of
@@ -3361,7 +3395,6 @@ xae_t18b_audit_abind_tys(Abinds, Smap, Tpset, Effset) ->
     end.
 
 %% Infers a conservative raw surface type for expression `e` under `env`, `tpset`, and audit `ctx`.
-% local
 xae_t18b_infer_ty(E, Env, Tpset, Ctx) ->
     case (E =:= nil orelse E =:= []) of
         true -> nil;
@@ -3426,43 +3459,57 @@ xae_t18b_infer_call(H, Args, Env, Tpset, Ctx) ->
                             (not (T2 =:= nil orelse T2 =:= [])) andalso
                             (string:lowercase(xae_format_sexp(T1)) =:= string:lowercase(xae_format_sexp(T2)))) of
                             true -> T1;
-                            false -> nil
-                        end;
-                        false -> case ((H =:= "car") andalso (is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args))) of
-                            true -> Lt = xae_t18b_infer_ty(al_car(Args), Env, Tpset, Ctx),
-                            case ((is_list(Lt) andalso Lt =/= []) andalso
-                                is_atom(al_car(Lt)) andalso
-                                al_pairp(al_cdr(Lt)) andalso
-                                ((string:lowercase(al_str(al_car(Lt))) =:= "list") orelse
-                                    (string:lowercase(al_str(al_car(Lt))) =:= "pair"))) of
-                                true -> al_car(al_cdr(Lt));
-                                false -> nil
-                            end;
-                            false -> case (((H =:= "at") orelse (H =:= "vec-ref")) andalso (is_list(Args) andalso Args =/= [])) of
-                                true -> Vt = xae_t18b_infer_ty(al_car(Args), Env, Tpset, Ctx),
-                                case ((is_list(Vt) andalso Vt =/= []) andalso
-                                    is_atom(al_car(Vt)) andalso
-                                    al_pairp(al_cdr(Vt)) andalso
-                                    (xae_unbang_type_str(al_car(Vt)) =:= "vec")) of
-                                    true -> al_car(al_cdr(Vt));
+                            false -> case ((not (T1 =:= nil orelse T1 =:= [])) andalso al_null(al_nth(2, Args))) of
+                                true -> ['?', T1];
+                                false -> case (al_null(al_car(al_cdr(Args))) andalso (not (T2 =:= nil orelse T2 =:= []))) of
+                                    true -> ['?', T2];
                                     false -> nil
-                                end;
-                                false -> case maps:is_key(H, Env) of
-                                    true -> nil;
-                                    false -> case maps:is_key(H, al_at(Ctx, 2)) of
-                                        true -> xae_t18b_infer_ctor(maps:get(H, al_at(Ctx, 2), nil), Args, Env, Tpset, Ctx);
-                                        false -> case maps:is_key(H, al_at(Ctx, 3)) of
-                                            true -> xae_t18b_infer_acc(maps:get(H, al_at(Ctx, 3), nil), Args, Env, Tpset, Ctx);
-                                            false -> case maps:is_key(H, al_at(Ctx, 1)) of
-                                                true -> xae_t18b_infer_fn_call(maps:get(H, al_at(Ctx, 1), nil), Args, Env, Tpset, Ctx);
-                                                false -> case ((H =:= "cat") orelse (H =:= "str") orelse (H =:= "sub") orelse (H =:= "format-sexp")) of
-                                                    true -> str;
-                                                    false -> case ((H =:= "len") orelse (H =:= "fx+") orelse (H =:= "fx-") orelse (H =:= "fx*")) of
-                                                        true -> i64;
-                                                        false -> case ((H =:= "f64+") orelse (H =:= "f64-") orelse (H =:= "f64*")) of
-                                                            true -> f64;
-                                                            false -> nil
-                                                        end
+                                end
+                            end
+                        end;
+                        false -> case ((H =:= "car") orelse
+                            (H =:= "first") orelse
+                            (H =:= "list-head-or") orelse
+                            (H =:= "cadr") orelse
+                            (H =:= "cdr") orelse
+                            (H =:= "rest") orelse
+                            (H =:= "cddr") orelse
+                            (H =:= "at") orelse
+                            (H =:= "vec-ref") orelse
+                            (H =:= "vec-get-or") orelse
+                            (H =:= "elt") orelse
+                            (H =:= "nth") orelse
+                            (H =:= "pvec-ref") orelse
+                            (H =:= "pvec-get") orelse
+                            (H =:= "pvec-get-or") orelse
+                            (H =:= "get") orelse
+                            (H =:= "map-get") orelse
+                            (H =:= "get-or") orelse
+                            (H =:= "map-get-or") orelse
+                            (H =:= "vec-set") orelse
+                            (H =:= "pvec-set") orelse
+                            (H =:= "pvec-push") orelse
+                            (H =:= "put") orelse
+                            (H =:= "map-put")) of
+                            true -> case maps:is_key(H, Env) of
+                                true -> nil;
+                                false -> xae_t18b_infer_coll(H, Args, Env, Tpset, Ctx)
+                            end;
+                            false -> case maps:is_key(H, Env) of
+                                true -> nil;
+                                false -> case maps:is_key(H, al_at(Ctx, 2)) of
+                                    true -> xae_t18b_infer_ctor(maps:get(H, al_at(Ctx, 2), nil), Args, Env, Tpset, Ctx);
+                                    false -> case maps:is_key(H, al_at(Ctx, 3)) of
+                                        true -> xae_t18b_infer_acc(maps:get(H, al_at(Ctx, 3), nil), Args, Env, Tpset, Ctx);
+                                        false -> case maps:is_key(H, al_at(Ctx, 1)) of
+                                            true -> xae_t18b_infer_fn_call(maps:get(H, al_at(Ctx, 1), nil), Args, Env, Tpset, Ctx);
+                                            false -> case ((H =:= "cat") orelse (H =:= "str") orelse (H =:= "sub") orelse (H =:= "format-sexp")) of
+                                                true -> str;
+                                                false -> case ((H =:= "len") orelse (H =:= "fx+") orelse (H =:= "fx-") orelse (H =:= "fx*")) of
+                                                    true -> i64;
+                                                    false -> case ((H =:= "f64+") orelse (H =:= "f64-") orelse (H =:= "f64*")) of
+                                                        true -> f64;
+                                                        false -> nil
                                                     end
                                                 end
                                             end
@@ -3477,7 +3524,124 @@ xae_t18b_infer_call(H, Args, Env, Tpset, Ctx) ->
         end
     end.
 
-%% Infers the instantiated type of a struct or ADT constructor call `(make-Cached arg1 arg2)`.
+%% Looks up the field type of keyword `klow` in a parsed `(record ...)` field list, wrapping optional fields when `wrap-opt`.
+% -spec xae_t18b_rec_fty(any(), string(), boolean()) -> any().
+xae_t18b_rec_fty(Fields, Klow, WrapOpt) ->
+    case (not (is_list(Fields) andalso Fields =/= [])) of
+        true -> nil;
+        false -> case (al_at(al_car(Fields), 0) =:= Klow) of
+            true -> case (al_truthy(WrapOpt) andalso al_truthy(al_at(al_car(Fields), 1))) of
+                true -> ['?', al_at(al_car(Fields), 2)];
+                false -> al_at(al_car(Fields), 2)
+            end;
+            false -> xae_t18b_rec_fty(al_cdr(Fields), Klow, WrapOpt)
+        end
+    end.
+
+%% Extracts a lowercase keyword string from a literal `':k` or `:k` expression, or "".
+% local
+% -spec xae_t18b_lit_kw(any()) -> string().
+xae_t18b_lit_kw(E) ->
+    K = case ((is_list(E) andalso E =/= []) andalso
+        is_atom(al_car(E)) andalso
+        (string:lowercase(al_str(al_car(E))) =:= "quote") andalso
+        al_pairp(al_cdr(E)) andalso
+        al_null(al_cdr(al_cdr(E)))) of
+        true -> al_car(al_cdr(E));
+        false -> E
+    end,
+    case (is_atom(K) andalso
+        (not (K =:= nil orelse K =:= [])) andalso
+        al_truthy(xae_t15_kw_sym_p(string:lowercase(al_str(K))))) of
+        true -> string:lowercase(al_str(K));
+        false -> ""
+    end.
+
+%% Infers element/container result type for standard collection read/update builtins after expanding aliases.
+% local
+% -spec xae_t18b_infer_coll(string(), any(), any(), any(), any()) -> any().
+xae_t18b_infer_coll(H, Args, Env, Tpset, Ctx) ->
+    case (not (is_list(Args) andalso Args =/= [])) of
+        true -> nil;
+        false ->
+            Ct0 = xae_t18b_infer_ty(al_car(Args), Env, Tpset, Ctx),
+            Ct = case (Ct0 =:= nil orelse Ct0 =:= []) of
+                true -> nil;
+                false -> xae_expand_type(Ct0, al_at(Ctx, 0), Tpset, #{}, #{})
+            end,
+            Ch = case ((is_list(Ct) andalso Ct =/= []) andalso is_atom(al_car(Ct)) andalso (not al_null(al_car(Ct)))) of
+                true -> xae_unbang_type_str(al_car(Ct));
+                false -> ""
+            end,
+            case (Ct =:= nil orelse Ct =:= []) of
+                true -> nil;
+                false -> case ((H =:= "car") orelse (H =:= "first") orelse (H =:= "list-head-or") orelse (H =:= "cadr")) of
+                    true -> case (((Ch =:= "list") orelse (Ch =:= "pair")) andalso al_pairp(al_cdr(Ct))) of
+                        true -> al_car(al_cdr(Ct));
+                        false -> nil
+                    end;
+                    false -> case ((H =:= "cdr") orelse (H =:= "rest") orelse (H =:= "cddr")) of
+                        true -> case (Ch =:= "list") of
+                            true -> Ct;
+                            false -> case ((Ch =:= "pair") andalso al_pairp(al_cdr(al_cdr(Ct)))) of
+                                true -> al_nth(2, Ct);
+                                false -> nil
+                            end
+                        end;
+                        false -> case ((H =:= "at") orelse
+                            (H =:= "vec-ref") orelse
+                            (H =:= "vec-get-or") orelse
+                            (H =:= "elt") orelse
+                            (H =:= "nth") orelse
+                            (H =:= "pvec-ref") orelse
+                            (H =:= "pvec-get") orelse
+                            (H =:= "pvec-get-or")) of
+                            true -> case (((Ch =:= "vec") orelse (Ch =:= "vector") orelse (Ch =:= "pvec") orelse (Ch =:= "list")) andalso
+                                al_pairp(al_cdr(Ct))) of
+                                true -> al_car(al_cdr(Ct));
+                                false -> case (((Ch =:= "tuple") orelse (Ch =:= "pair")) andalso
+                                    al_pairp(al_cdr(Args)) andalso
+                                    al_truthy(integerp(al_car(al_cdr(Args)))) andalso
+                                    (al_car(al_cdr(Args)) >= 0)) of
+                                    true -> Slots = al_cdr(Ct),
+                                    case (al_car(al_cdr(Args)) < xae_proper_list_len_loop(Slots, 0)) of
+                                        true -> al_nth(al_car(al_cdr(Args)), Slots);
+                                        false -> nil
+                                    end;
+                                    false -> nil
+                                end
+                            end;
+                            false -> case ((H =:= "get") orelse (H =:= "map-get") orelse (H =:= "get-or") orelse (H =:= "map-get-or")) of
+                                true -> IsOr = ((H =:= "get-or") orelse (H =:= "map-get-or")),
+                                case ((Ch =:= "map") andalso al_pairp(al_cdr(al_cdr(Ct)))) of
+                                    true -> case al_truthy(IsOr) of
+                                        true -> al_nth(2, Ct);
+                                        false -> ['?', al_nth(2, Ct)]
+                                    end;
+                                    false -> case (al_truthy(xae_t15_record_head_p(Ch)) andalso al_pairp(al_cdr(Args))) of
+                                        true -> Kw = xae_t18b_lit_kw(al_car(al_cdr(Args))),
+                                        case (Kw =:= "") of
+                                            true -> nil;
+                                            false -> xae_t18b_rec_fty(al_at(xae_t15_parse_record(Ct), 1), Kw, (not al_truthy(IsOr)))
+                                        end;
+                                        false -> nil
+                                    end
+                                end;
+                                false -> case ((H =:= "vec-set") orelse
+                                    (H =:= "pvec-set") orelse
+                                    (H =:= "pvec-push") orelse
+                                    (H =:= "put") orelse
+                                    (H =:= "map-put")) of
+                                    true -> Ct0;
+                                    false -> nil
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
 % local
 xae_t18b_infer_ctor(Crec, Args, Env, Tpset, Ctx) ->
     Sn = al_at(Crec, 0),
@@ -3909,79 +4073,214 @@ xae_t18b_all_conc_tys_p(Xs, Tpset) ->
         end
     end.
 
-%% Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, `:where` calls, and nested `(dyn ...)`.
+%% Conservatively shadows pattern-bound variable symbols in `env` so a match arm body never inherits a shadowed outer type.
+% local
+xae_t18b_shadow_pat(Pat, Env) ->
+    case (is_atom(Pat) andalso (not (Pat =:= nil orelse Pat =:= []))) of
+        true -> S = string:lowercase(al_str(Pat)),
+        case ((S =:= "_") orelse (S =:= "t") orelse (S =:= "nil") orelse al_truthy(xae_t15_kw_sym_p(S))) of
+            true -> Env;
+            false -> al_put(Env, S, nil)
+        end;
+        false -> case (not ((is_list(Pat) andalso Pat =/= []) andalso
+            is_atom(al_car(Pat)) andalso
+            (not al_null(al_car(Pat))))) of
+            true -> Env;
+            false -> Hn = string:lowercase(al_str(al_car(Pat))),
+            case ((Hn =:= "quote") orelse (Hn =:= "__xa_vec_lit")) of
+                true -> Env;
+                false -> case ((Hn =:= ":") andalso al_pairp(al_cdr(Pat))) of
+                    true -> xae_t18b_shadow_pat(al_car(al_cdr(Pat)), Env);
+                    false -> case (Hn =:= "record") of
+                        true -> It = xae_t18_rec_extract_items(al_cdr(Pat), nil, nil),
+                        xae_t18b_shadow_pat_list(al_cdr(It), xae_t18b_shadow_pat_list(al_car(It), Env));
+                        false -> xae_t18b_shadow_pat_list(al_cdr(Pat), Env)
+                    end
+                end
+            end
+        end
+    end.
+
+%% Applies `xae-t18b-shadow-pat` across a list of sub-patterns or binder symbols.
+% local
+xae_t18b_shadow_pat_list(Ps, Env) ->
+    case (not (is_list(Ps) andalso Ps =/= [])) of
+        true -> Env;
+        false -> xae_t18b_shadow_pat_list(al_cdr(Ps), xae_t18b_shadow_pat(al_car(Ps), Env))
+    end.
+
+%% Audits `if-some`/`when-some` bindings and branches in `xae-t18b-audit-expr`, peeling `(? T)` on bound values.
+% local
+% -spec xae_t18b_audit_some(string(), any(), any(), any(), any(), any(), any(), any()) -> boolean().
+xae_t18b_audit_some(H, Args, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
+    case (not ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args)))) of
+        true -> true;
+        false ->
+            Sp = xae_t18_parse_some(H, Args),
+            Env2 = xae_t18b_audit_some_bnds(al_at(Sp, 0), Env, Tpset, Effset, Cns, Wcons, Ctx),
+            case (H =:= "if-some") of
+                true ->
+                    xae_t18b_audit_expr(al_at(Sp, 1), Env2, Tpset, Effset, Cns, Wcons, Ctx),
+                    case al_truthy(al_at(Sp, 2)) of
+                        true -> xae_t18b_audit_expr(al_at(Sp, 3), Env, Tpset, Effset, Cns, Wcons, Ctx);
+                        false -> true
+                    end;
+                false -> xae_t18b_audit_exprs(al_at(Sp, 1), Env2, Tpset, Effset, Cns, Wcons, Ctx)
+            end
+    end.
+
+%% Audits sequential `if-some`/`when-some` bindings and extends `env` with non-nil inferred or declared types.
+% local
+xae_t18b_audit_some_bnds(Bnds, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
+    case (not (is_list(Bnds) andalso Bnds =/= [])) of
+        true -> Env;
+        false ->
+            B = al_car(Bnds),
+            Var = string:lowercase(al_str(al_at(B, 0))),
+            Dty = al_at(B, 1),
+            Init = al_at(B, 2),
+            _A = case (Dty =:= nil orelse Dty =:= []) of
+                true -> true;
+                false -> xae_t18b_audit_ty_expr(Dty, al_at(Ctx, 0), Tpset, Effset)
+            end,
+            _E = xae_t18b_audit_expr(Init, Env, Tpset, Effset, Cns, Wcons, Ctx),
+            Ity = case (not (Dty =:= nil orelse Dty =:= [])) of
+                true -> Dty;
+                false -> xae_t18b_infer_ty(Init, Env, Tpset, Ctx)
+            end,
+            Nt = case ((is_list(Ity) andalso Ity =/= []) andalso
+                is_atom(al_car(Ity)) andalso
+                (not al_null(al_car(Ity))) andalso
+                (string:lowercase(al_str(al_car(Ity))) =:= "?") andalso
+                al_pairp(al_cdr(Ity))) of
+                true -> al_car(al_cdr(Ity));
+                false -> Ity
+            end,
+            xae_t18b_audit_some_bnds(al_cdr(Bnds), al_put(Env, Var, Nt), Tpset, Effset, Cns, Wcons, Ctx)
+    end.
+
+%% Audits `if-match`/`when-match` scrutinee, pattern opacity, record defaults, and branches.
+% local
+% -spec xae_t18b_audit_ifmatch(string(), any(), any(), any(), any(), any(), any(), any()) -> boolean().
+xae_t18b_audit_ifmatch(H, Args, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
+    case (not ((is_list(Args) andalso Args =/= []) andalso
+        al_pairp(al_cdr(Args)) andalso
+        al_pairp(al_cdr(al_cdr(Args))))) of
+        true -> true;
+        false ->
+            Sp = xae_t18_parse_ifmatch(H, Args),
+            Pat = al_at(Sp, 0),
+            Scrut = al_at(Sp, 1),
+            _S = xae_t18b_audit_expr(Scrut, Env, Tpset, Effset, Cns, Wcons, Ctx),
+            Sty = xae_t18b_infer_ty(Scrut, Env, Tpset, Ctx),
+            _Op = xae_t18b_chk_pat_opaque(Pat, Sty, 1, al_at(Ctx, 0), Tpset, Ctx),
+            _Df = xae_t18_walk_pat_dflts(
+                Pat,
+                fun(De) -> xae_t18b_audit_expr(De, Env, Tpset, Effset, Cns, Wcons, Ctx) end
+            ),
+            Env2 = xae_t18b_shadow_pat(Pat, Env),
+            case (H =:= "if-match") of
+                true ->
+                    xae_t18b_audit_expr(al_at(Sp, 2), Env2, Tpset, Effset, Cns, Wcons, Ctx),
+                    case al_truthy(al_at(Sp, 3)) of
+                        true -> xae_t18b_audit_expr(al_at(Sp, 4), Env, Tpset, Effset, Cns, Wcons, Ctx);
+                        false -> true
+                    end;
+                false -> xae_t18b_audit_exprs(al_at(Sp, 2), Env2, Tpset, Effset, Cns, Wcons, Ctx)
+            end
+    end.
+
+%% Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`.
 % local
 % -spec xae_t18b_audit_expr(any(), any(), any(), any(), any(), any(), any()) -> boolean().
 xae_t18b_audit_expr(E, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
-    case (not ((is_list(E) andalso E =/= []) andalso al_truthy(xae_proper_list_p(E)))) of
-        true -> true;
-        false ->
-            Hd = al_car(E),
+    case (is_tuple(E) andalso element(1, E) =:= al_vec) of
+        true -> case al_truthy(xae_t18b_has_forged_dyn_p(E)) of
+            true -> xae_raise("Type error: dyn values are built only by pack-dyn");
+            false -> true
+        end;
+        false -> case (not ((is_list(E) andalso E =/= []) andalso al_truthy(xae_proper_list_p(E)))) of
+            true -> true;
+            false -> Hd = al_car(E),
             Args = al_cdr(E),
             case (not (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= [])))) of
                 true -> xae_t18b_audit_exprs(E, Env, Tpset, Effset, Cns, Wcons, Ctx);
                 false ->
                     H = string:lowercase(al_str(Hd)),
-                    case ((H =:= "quote") orelse (H =:= "quasiquote") orelse (H =:= "__xa_vec_lit")) of
+                    case ((H =:= "quote") orelse (H =:= "quasiquote")) of
                         true -> true;
-                        false -> case (H =:= "pack-dyn") of
-                            true -> xae_t18b_audit_pack_dyn(Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
-                            false -> case ((H =:= "vec") andalso
-                                (is_list(Args) andalso Args =/= []) andalso
-                                al_pairp(al_car(Args)) andalso
-                                is_atom(al_car(al_car(Args))) andalso
-                                (string:lowercase(al_str(al_car(al_car(Args)))) =:= "quote") andalso
-                                al_pairp(al_cdr(al_car(Args))) andalso
-                                is_atom(al_car(al_cdr(al_car(Args)))) andalso
-                                al_truthy(xae_str_pfx_p(string:lowercase(al_str(al_car(al_cdr(al_car(Args))))), "__struct_ dyn:"))) of
+                        false -> case (H =:= "__xa_vec_lit") of
+                            true -> case al_truthy(xae_t18b_has_forged_dyn_p(Args)) of
                                 true -> xae_raise("Type error: dyn values are built only by pack-dyn");
-                                false -> case ((H =:= "let") orelse (H =:= "let*") orelse (H =:= "par-let")) of
-                                    true -> case (is_list(Args) andalso Args =/= []) of
-                                        true ->
-                                            Env2 = xae_t18b_audit_let_bnds(al_car(Args), Env, Env, (H =:= "let*"), Tpset, Effset, Cns, Wcons, Ctx),
-                                            xae_t18b_audit_exprs(al_cdr(Args), Env2, Tpset, Effset, Cns, Wcons, Ctx);
-                                        false -> true
-                                    end;
-                                    false -> case (H =:= "lambda") of
-                                        true -> xae_t18b_audit_lambda(Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
-                                        false -> case ((H =:= "bind") orelse (H =:= "mv-let")) of
-                                            true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
-                                                true ->
-                                                    xae_t18b_audit_param_tys(al_car(Args), al_at(Ctx, 0), Tpset, Effset),
-                                                    xae_t18b_audit_expr(al_car(al_cdr(Args)), Env, Tpset, Effset, Cns, Wcons, Ctx),
-                                                    xae_t18b_audit_exprs(
-                                                        al_cdr(al_cdr(Args)),
-                                                        xae_t18b_bind_params_env(al_car(Args), Env),
-                                                        Tpset,
-                                                        Effset,
-                                                        Cns,
-                                                        Wcons,
-                                                        Ctx
-                                                    );
-                                                false -> true
-                                            end;
-                                            false -> case (H =:= "cond") of
-                                                true -> xae_t18b_audit_cond(Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
-                                                false -> case (H =:= "case") of
-                                                    true -> case (is_list(Args) andalso Args =/= []) of
-                                                        true ->
-                                                            xae_t18b_audit_expr(al_car(Args), Env, Tpset, Effset, Cns, Wcons, Ctx),
-                                                            xae_t18b_audit_case_cls(al_cdr(Args), Env, Tpset, Effset, Cns, Wcons, Ctx);
-                                                        false -> true
-                                                    end;
-                                                    false -> case (H =:= "match") of
+                                false -> true
+                            end;
+                            false -> case (H =:= "pack-dyn") of
+                                true -> xae_t18b_audit_pack_dyn(Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
+                                false -> case ((H =:= "vec") andalso
+                                    (is_list(Args) andalso Args =/= []) andalso
+                                    al_pairp(al_car(Args)) andalso
+                                    is_atom(al_car(al_car(Args))) andalso
+                                    (string:lowercase(al_str(al_car(al_car(Args)))) =:= "quote") andalso
+                                    al_pairp(al_cdr(al_car(Args))) andalso
+                                    is_atom(al_car(al_cdr(al_car(Args)))) andalso
+                                    al_truthy(xae_str_pfx_p(string:lowercase(al_str(al_car(al_cdr(al_car(Args))))), "__struct_ dyn:"))) of
+                                    true -> xae_raise("Type error: dyn values are built only by pack-dyn");
+                                    false -> case ((H =:= "let") orelse (H =:= "let*") orelse (H =:= "par-let")) of
+                                        true -> case (is_list(Args) andalso Args =/= []) of
+                                            true ->
+                                                Env2 = xae_t18b_audit_let_bnds(al_car(Args), Env, Env, (H =:= "let*"), Tpset, Effset, Cns, Wcons, Ctx),
+                                                xae_t18b_audit_exprs(al_cdr(Args), Env2, Tpset, Effset, Cns, Wcons, Ctx);
+                                            false -> true
+                                        end;
+                                        false -> case (H =:= "lambda") of
+                                            true -> xae_t18b_audit_lambda(Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
+                                            false -> case ((H =:= "bind") orelse (H =:= "mv-let")) of
+                                                true -> case ((is_list(Args) andalso Args =/= []) andalso al_pairp(al_cdr(Args))) of
+                                                    true ->
+                                                        xae_t18b_audit_param_tys(al_car(Args), al_at(Ctx, 0), Tpset, Effset),
+                                                        xae_t18b_audit_expr(al_car(al_cdr(Args)), Env, Tpset, Effset, Cns, Wcons, Ctx),
+                                                        xae_t18b_audit_exprs(
+                                                            al_cdr(al_cdr(Args)),
+                                                            xae_t18b_bind_params_env(al_car(Args), Env),
+                                                            Tpset,
+                                                            Effset,
+                                                            Cns,
+                                                            Wcons,
+                                                            Ctx
+                                                        );
+                                                    false -> true
+                                                end;
+                                                false -> case (H =:= "cond") of
+                                                    true -> xae_t18b_audit_cond(Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
+                                                    false -> case (H =:= "case") of
                                                         true -> case (is_list(Args) andalso Args =/= []) of
                                                             true ->
                                                                 xae_t18b_audit_expr(al_car(Args), Env, Tpset, Effset, Cns, Wcons, Ctx),
-                                                                xae_t18b_audit_match_cls(al_cdr(Args), Env, Tpset, Effset, Cns, Wcons, Ctx);
+                                                                xae_t18b_audit_case_cls(al_cdr(Args), Env, Tpset, Effset, Cns, Wcons, Ctx);
                                                             false -> true
                                                         end;
-                                                        false -> case (H =:= "recv-match") of
-                                                            true -> xae_t18b_audit_match_cls(Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
-                                                            false -> xae_t18b_audit_exprs(Args, Env, Tpset, Effset, Cns, Wcons, Ctx),
-                                                            case ((not maps:is_key(H, Env)) andalso maps:is_key(H, al_at(Ctx, 1))) of
-                                                                true -> xae_t18b_audit_where_call(H, maps:get(H, al_at(Ctx, 1), nil), Args, Env, Tpset, Ctx);
+                                                        false -> case (H =:= "match") of
+                                                            true -> case (is_list(Args) andalso Args =/= []) of
+                                                                true ->
+                                                                    _S = xae_t18b_audit_expr(al_car(Args), Env, Tpset, Effset, Cns, Wcons, Ctx),
+                                                                    Sty = xae_t18b_infer_ty(al_car(Args), Env, Tpset, Ctx),
+                                                                    xae_t18b_audit_match_cls(al_cdr(Args), Sty, 1, Env, Tpset, Effset, Cns, Wcons, Ctx);
                                                                 false -> true
+                                                            end;
+                                                            false -> case (H =:= "recv-match") of
+                                                                true -> xae_t18b_audit_match_cls(Args, nil, 1, Env, Tpset, Effset, Cns, Wcons, Ctx);
+                                                                false -> case ((H =:= "if-some") orelse (H =:= "when-some")) of
+                                                                    true -> xae_t18b_audit_some(H, Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
+                                                                    false -> case ((H =:= "if-match") orelse (H =:= "when-match")) of
+                                                                        true -> xae_t18b_audit_ifmatch(H, Args, Env, Tpset, Effset, Cns, Wcons, Ctx);
+                                                                        false -> xae_t18b_audit_exprs(Args, Env, Tpset, Effset, Cns, Wcons, Ctx),
+                                                                        xae_t18b_chk_bi_opaque(H, Args, Env, Tpset, Ctx),
+                                                                        case ((not maps:is_key(H, Env)) andalso maps:is_key(H, al_at(Ctx, 1))) of
+                                                                            true -> xae_t18b_audit_where_call(H, maps:get(H, al_at(Ctx, 1), nil), Args, Env, Tpset, Ctx);
+                                                                            false -> true
+                                                                        end
+                                                                    end
+                                                                end
                                                             end
                                                         end
                                                     end
@@ -3994,6 +4293,7 @@ xae_t18b_audit_expr(E, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
                         end
                     end
             end
+        end
     end.
 
 %% Audits a sequence of expressions.
@@ -4092,29 +4392,46 @@ xae_t18b_audit_case_cls(Cls, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
             xae_t18b_audit_case_cls(al_cdr(Cls), Env, Tpset, Effset, Cns, Wcons, Ctx)
     end.
 
-%% Audits `match` / `recv-match` clause guards and bodies.
+%% Audits `match` / `recv-match` clause patterns (for dyn opacity), record defaults, guards, and bodies.
 % local
-% -spec xae_t18b_audit_match_cls(any(), any(), any(), any(), any(), any(), any()) -> boolean().
-xae_t18b_audit_match_cls(Cls, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
+% -spec xae_t18b_audit_match_cls(any(), any(), integer(), any(), any(), any(), any(), any(), any()) -> boolean().
+xae_t18b_audit_match_cls(Cls, Sty, ArmIdx, Env, Tpset, Effset, Cns, Wcons, Ctx) ->
     case (not (is_list(Cls) andalso Cls =/= [])) of
         true -> true;
         false ->
             Cl = al_car(Cls),
             case (is_list(Cl) andalso Cl =/= []) of
                 true ->
+                    Pat = al_car(Cl),
+                    _Op = xae_t18b_chk_pat_opaque(Pat, Sty, ArmIdx, al_at(Ctx, 0), Tpset, Ctx),
+                    _Df = xae_t18_walk_pat_dflts(
+                        Pat,
+                        fun(De) -> xae_t18b_audit_expr(De, Env, Tpset, Effset, Cns, Wcons, Ctx) end
+                    ),
+                    Aenv = xae_t18b_shadow_pat(Pat, Env),
                     Rest = al_cdr(Cl),
                     case ((is_list(Rest) andalso Rest =/= []) andalso
                         is_atom(al_car(Rest)) andalso
                         (string:lowercase(al_str(al_car(Rest))) =:= ":when") andalso
                         al_pairp(al_cdr(Rest))) of
                         true ->
-                            xae_t18b_audit_expr(al_car(al_cdr(Rest)), Env, Tpset, Effset, Cns, Wcons, Ctx),
-                            xae_t18b_audit_exprs(al_cdr(al_cdr(Rest)), Env, Tpset, Effset, Cns, Wcons, Ctx);
-                        false -> xae_t18b_audit_exprs(Rest, Env, Tpset, Effset, Cns, Wcons, Ctx)
+                            xae_t18b_audit_expr(al_car(al_cdr(Rest)), Aenv, Tpset, Effset, Cns, Wcons, Ctx),
+                            xae_t18b_audit_exprs(al_cdr(al_cdr(Rest)), Aenv, Tpset, Effset, Cns, Wcons, Ctx);
+                        false -> xae_t18b_audit_exprs(Rest, Aenv, Tpset, Effset, Cns, Wcons, Ctx)
                     end;
                 false -> true
             end,
-            xae_t18b_audit_match_cls(al_cdr(Cls), Env, Tpset, Effset, Cns, Wcons, Ctx)
+            xae_t18b_audit_match_cls(
+                al_cdr(Cls),
+                Sty,
+                al_wrap((ArmIdx + 1)),
+                Env,
+                Tpset,
+                Effset,
+                Cns,
+                Wcons,
+                Ctx
+            )
     end.
 
 %% Audits parameter type annotations in `((x T) ...)` for nested `(dyn ...)` types.
@@ -4165,12 +4482,14 @@ xae_t18b_audit_def(F, ExtraTpset, ExtraEffset, ExtraCns, ExtraWcons, Ctx) ->
             end,
             Cinfo = xae_split_contracts_loop(Rem, nil, nil, nil),
             Env0 = xae_t18b_bind_params_env(Ps, #{}),
+            Fnm = string:lowercase(al_str(al_at(Hinfo, 0))),
+            Ctx1 = al_put(Ctx, 4, Fnm),
             xae_t18b_audit_param_tys(Ps, Smap, Tpset, Effset),
             case al_truthy(HasRet) of
                 true -> xae_t18b_audit_ty_expr(al_car(al_cdr(After)), Smap, Tpset, Effset);
                 false -> true
             end,
-            xae_t18b_audit_exprs(al_at(Cinfo, 3), Env0, Tpset, Effset, Cns, Wcons, Ctx)
+            xae_t18b_audit_exprs(al_at(Cinfo, 3), Env0, Tpset, Effset, Cns, Wcons, Ctx1)
     end.
 
 %% Audits one top-level form for Wave-T18B static rules (`dyn` object safety in decls, `pack-dyn`, `:where` effects).

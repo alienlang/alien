@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 5 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -11,6 +11,7 @@ type AlPair struct {
 
 func alSym(s string) AlSym { return AlSym(s) }
 func alTruthy(x any) bool { return x != nil && x != false } // only nil is false (0, "", [] are true)
+func alAnd(a any, b func() any) any { if alTruthy(a) { return b() }; return nil }
 func alEq(a, b any) (eq bool) {
 	switch a.(type) {
 	case []any, map[any]any:
@@ -162,6 +163,7 @@ func alPut(m any, k, v any) any {
 	return m
 }
 func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
+func alValues(xs ...any) []any { return xs }
 
 // Capability names a definite effect clause may carry (`!dyn` admits every effect, so it is never definite).
 func xaeT12eCapNameP(s any) bool {
@@ -1195,6 +1197,805 @@ func xaeT12eButlast(xs any, acc any) any {
 		return reverse(acc)
 	} else {
 		return xaeT12eButlast(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Validates type annotations inside any 3-element `(x T pred)` inline predicate of a `lambda` parameter list.
+func xaeT12eValidateLamPreds(ps any, smap any, tpset any, effset any) bool {
+	if (!pairp(ps)) {
+		return true
+	} else {
+		p := alHead(ps)
+		if (pairp(p) && pairp(alTail(p)) && pairp(alTail(alTail(p))) && (alTail(alTail(alTail(p))) == nil)) {
+			xaeValidateExprTypes(nth(2, p), smap, tpset, effset)
+		} else {
+			_ = true
+		}
+		return xaeT12eValidateLamPreds(alTail(ps), smap, tpset, effset)
+	}
+}
+
+// Splits a `lambda` `-> rawret` annotation into `(base-ret . pred-over-__xa_lrr-or-nil)`, mirroring `xa-ref-lam-ret-pred`.
+func xaeT12eSplitLamRet(rawret any, smap any, tpset any) any {
+	ps := xaeT12PredsFor(rawret, smap, tpset, alSym("__xa_lrr"))
+	if pairp(ps) {
+		return alCons(func() any { if alTruthy(xaeT12RefineP(rawret, smap, tpset)) { return alHead(rawret) }; return rawret }(), xaeT12Conj(ps))
+	} else if (pairp(rawret) &&
+		alTruthy(xaeProperListP(rawret)) &&
+		(xaeProperListLenLoop(rawret, 0) == 2) &&
+		(!(alHead(rawret) == nil)) &&
+		alTruthy(xaeT12RetPredFormP(alHead(alTail(rawret)), smap, tpset))) {
+		ps2 := xaeT12PredsFor(alHead(rawret), smap, tpset, alSym("__xa_lrr"))
+		if (ps2 == nil) {
+			return alCons(rawret, nil)
+		} else {
+			p2 := xaeT12RebindPred(alHead(alTail(rawret)), "result", alSym("__xa_lrr"))
+			return alCons(func() any { if alTruthy(xaeT12RefineP(alHead(rawret), smap, tpset)) { return alHead(alHead(rawret)) }; return alHead(rawret) }(), xaeT12Conj(append(ps2, []any{p2})))
+		}
+	} else {
+		return alCons(rawret, nil)
+	}
+}
+
+// Builds always-on entry guard forms for every refined parameter `(x T)` or `(x T pred)` of a `lambda`.
+// local
+func xaeT12eLamParamGuards(ps any, smap any, tpset any, acc any) any {
+	if (!pairp(ps)) {
+		return reverse(acc)
+	} else {
+		p := alHead(ps)
+		if alTruthy(xaeRestMarkerP(p)) {
+			return reverse(acc)
+		} else if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil)) && pairp(alTail(p))) {
+			nm := alHead(p)
+			tps := xaeT12PredsFor(alHead(alTail(p)), smap, tpset, nm)
+			preds := func() any { if (pairp(alTail(alTail(p))) && (alTail(alTail(alTail(p))) == nil)) { return append(tps, []any{nth(2, p)}) }; return tps }()
+			g := func() any {
+				if (preds == nil) {
+					return nil
+				} else {
+					return []any{
+						alSym("if"),
+						xaeT12Conj(preds),
+						nil,
+						[]any{
+							alSym("__xa_b_error"),
+							alCat("Type error: lambda parameter ", alStr(nm), " failed refinement check"),
+						},
+					}
+				}
+			}()
+			return xaeT12eLamParamGuards(
+				alTail(ps),
+				smap,
+				tpset,
+				func() any { if (g == nil) { return acc }; return alCons(g, acc) }(),
+			)
+		} else {
+			return xaeT12eLamParamGuards(alTail(ps), smap, tpset, acc)
+		}
+	}
+}
+
+// Wraps a `lambda` body with its always-on parameter and return refinement checks, mirroring `xa-ref-rw-lam`.
+func xaeT12eWrapLamBody(ps any, retPred any, body any, smap any, tpset any) any {
+	gs := xaeT12eLamParamGuards(ps, smap, tpset, nil)
+	body1 := func() any {
+		if (retPred == nil) {
+			return body
+		} else {
+			bexpr := func() any { if (pairp(body) && (alTail(body) == nil)) { return alHead(body) }; return alCons(alSym("progn"), body) }()
+			return []any{
+				[]any{
+					alSym("let"),
+					[]any{[]any{alSym("__xa_lrr"), bexpr}},
+					[]any{
+						alSym("if"),
+						retPred,
+						alSym("__xa_lrr"),
+						[]any{alSym("__xa_b_error"), "Type error: lambda return failed refinement check"},
+					},
+				},
+			}
+		}
+	}()
+	if (gs == nil) {
+		return body1
+	} else {
+		return append(gs, body1)
+	}
+}
+
+// Splits a container type into `#(kind key-type elem-type)` (`kind` in `'list`, `'vec`, `'pvec`, `'map`, `'uniq`), or nil.
+func xaeT12eCtrParts(u any, smap any) any {
+	if (!(pairp(u) && alTruthy(xaeProperListP(u)) && symbolp(alHead(u)) && (!(alHead(u) == nil)))) {
+		return nil
+	} else {
+		h := stringDowncase(alStr(alHead(u)))
+		n := xaeProperListLenLoop(u, 0)
+		if (!(xaeLookupTdeclArity(h, smap) == nil)) {
+			return nil
+		} else if ((n == 2) && alEqual(h, "list")) {
+			return []any{alSym("list"), nil, alHead(alTail(u))}
+		} else if ((n == 2) && (alEqual(h, "vec") || alEqual(h, "vector"))) {
+			return []any{alSym("vec"), nil, alHead(alTail(u))}
+		} else if ((n == 2) && alEqual(h, "pvec")) {
+			return []any{alSym("pvec"), nil, alHead(alTail(u))}
+		} else if ((n == 3) && (alEqual(h, "vec") || alEqual(h, "vector")) && alTruthy(xaeT12LenIdxP(nth(2, u)))) {
+			return []any{alSym("vec"), nil, alHead(alTail(u))}
+		} else if ((n == 3) && alEqual(h, "map")) {
+			return []any{alSym("map"), alHead(alTail(u)), nth(2, u)}
+		} else if ((n == 2) && alEqual(h, "!vec")) {
+			return []any{alSym("uniq"), nil, alHead(alTail(u))}
+		} else if ((n == 3) && alEqual(h, "!vec") && alTruthy(xaeT12LenIdxP(nth(2, u)))) {
+			return []any{alSym("uniq"), nil, alHead(alTail(u))}
+		} else if ((n == 3) && alEqual(h, "!map")) {
+			return []any{alSym("uniq"), alHead(alTail(u)), nth(2, u)}
+		} else {
+			return nil
+		}
+	}
+}
+
+// Cycle-safe wrapper around `xae-t12-preds-for` for container elements, keeping visited alias names in `seen`.
+// local
+func xaeT12eElPreds(texpr any, smap any, tpset any, to_2 any, seen any) any {
+	if alTruthy(xaeT12OptTypeP(texpr)) {
+		inner := xaeT12eElPreds(alHead(alTail(texpr)), smap, tpset, to_2, seen)
+		if (inner == nil) {
+			return nil
+		} else {
+			return []any{[]any{alSym("if"), []any{alSym("null"), to_2}, true, xaeT12Conj(inner)}}
+		}
+	} else if (symbolp(texpr) && (!(texpr == nil)) && alHas(seen, stringDowncase(alStr(texpr)))) {
+		return nil
+	} else {
+		r := xaeT12RefineOf(texpr, smap, tpset)
+		if (!(r == nil)) {
+			return xaeT12LvlPreds(alTail(r), alHead(r), to_2, nil)
+		} else {
+			rnm := xaeT12RecalName(texpr, smap, tpset)
+			if ((!(alEqual(rnm, ""))) && alHas(seen, rnm)) {
+				return nil
+			} else if (!(xaeT15RecRefinePreds(texpr, smap, tpset, to_2) == nil)) {
+				return xaeT15RecRefinePreds(texpr, smap, tpset, to_2)
+			} else {
+				return xaeT12eCtrPredsFor(texpr, smap, tpset, to_2, seen)
+			}
+		}
+	}
+}
+
+// Builds the `__xae_b_ref_all` predicate list for a container type or container-alias name bound to `to`, or nil.
+func xaeT12eCtrPredsFor(texpr any, smap any, tpset any, to_2 any, seen any) any {
+	if (symbolp(texpr) && (!(texpr == nil)) && (!alTruthy(xaeSymBangP(texpr)))) {
+		nm := stringDowncase(alStr(texpr))
+		if (alHas(tpset, nm) || alHas(seen, nm)) {
+			return nil
+		} else {
+			arec := xaeLookupAlias(nm, smap)
+			if ((arec == nil) || (!(alAt(arec, 0) == nil))) {
+				return nil
+			} else {
+				rhs := alAt(arec, 1)
+				if alTruthy(xaeT12OptTypeP(rhs)) {
+					inner := xaeT12eCtrPredsFor(alHead(alTail(rhs)), smap, tpset, to_2, alPut(seen, nm, true))
+					if (inner == nil) {
+						return nil
+					} else {
+						return []any{[]any{alSym("if"), []any{alSym("null"), to_2}, true, xaeT12Conj(inner)}}
+					}
+				} else {
+					return xaeT12eCtrPredsFor(rhs, smap, tpset, to_2, alPut(seen, nm, true))
+				}
+			}
+		}
+	} else if alTruthy(xaeT12OptTypeP(texpr)) {
+		inner := xaeT12eCtrPredsFor(alHead(alTail(texpr)), smap, tpset, to_2, seen)
+		if (inner == nil) {
+			return nil
+		} else {
+			return []any{[]any{alSym("if"), []any{alSym("null"), to_2}, true, xaeT12Conj(inner)}}
+		}
+	} else {
+		parts := xaeT12eCtrParts(texpr, smap)
+		if (parts == nil) {
+			return nil
+		} else {
+			kind := alAt(parts, 0)
+			kt := alAt(parts, 1)
+			vt := alAt(parts, 2)
+			kps := func() any { if (kt == nil) { return nil }; return xaeT12eElPreds(kt, smap, tpset, alSym("__xa_re"), seen) }()
+			vps := func() any { if (vt == nil) { return nil }; return xaeT12eElPreds(vt, smap, tpset, alSym("__xa_re"), seen) }()
+			if alEq(kind, alSym("uniq")) {
+				if (pairp(kps) || pairp(vps)) {
+					return xaeRaise("Type error: refined element type in a unique container is not supported; use (vec T) / (map K V)")
+				} else {
+					return nil
+				}
+			} else if ((kps == nil) && (vps == nil)) {
+				return nil
+			} else {
+				return []any{
+					[]any{
+						alSym("__xae_b_ref_all"),
+						[]any{alSym("quote"), kind},
+						to_2,
+						func() any { if (kps == nil) { return nil }; return []any{alSym("lambda"), []any{alSym("__xa_re")}, xaeT12Conj(kps)} }(),
+						func() any { if (vps == nil) { return nil }; return []any{alSym("lambda"), []any{alSym("__xa_re")}, xaeT12Conj(vps)} }(),
+					},
+				}
+			}
+		}
+	}
+}
+
+// Tail-recursive list element refinement loop for internal `__xae_b_ref_all`.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeT12eAllListD(xs any, vf any, genv any, d int64) (any, any) {
+	if (!pairp(xs)) {
+		return true, genv
+	} else {
+		r, ng := xaeApplyTailD(vf, []any{alHead(xs)}, genv, d)
+		if alTruthy(xaeSingle(r)) {
+			return xaeT12eAllListD(alTail(xs), vf, ng, d)
+		} else {
+			return nil, ng
+		}
+	}
+}
+
+// Tail-recursive vector element refinement loop for internal `__xae_b_ref_all`.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeT12eAllVecD(v any, vf any, i int64, n int64, genv any, d int64) (any, any) {
+	if (i >= n) {
+		return true, genv
+	} else {
+		r, ng := xaeApplyTailD(vf, []any{alAt(v, i)}, genv, d)
+		if alTruthy(xaeSingle(r)) {
+			return xaeT12eAllVecD(v, vf, alWrap((i + 1)), n, ng, d)
+		} else {
+			return nil, ng
+		}
+	}
+}
+
+// Tail-recursive persistent-vector element refinement loop using unshadowable `xa-pvec-ref`.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeT12eAllPvecD(v any, vf any, i int64, n int64, genv any, d int64) (any, any) {
+	if (i >= n) {
+		return true, genv
+	} else {
+		r, ng := xaeApplyTailD(vf, []any{xaPvecRef(v, i)}, genv, d)
+		if alTruthy(xaeSingle(r)) {
+			return xaeT12eAllPvecD(v, vf, alWrap((i + 1)), n, ng, d)
+		} else {
+			return nil, ng
+		}
+	}
+}
+
+// Tail-recursive map key/value refinement loop for internal `__xae_b_ref_all`.
+// local
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeT12eAllMapD(m any, ks any, kf any, vf any, genv any, d int64) (any, any) {
+	if (!pairp(ks)) {
+		return true, genv
+	} else {
+		k := alHead(ks)
+		kok, ng1 := func() any { if (kf == nil) { return alValues(true, genv) }; return xaeApplyTailD(kf, []any{k}, genv, d) }()
+		if (!alTruthy(xaeSingle(kok))) {
+			return nil, ng1
+		} else {
+			vok, ng2 := func() any { if (vf == nil) { return alValues(true, ng1) }; return xaeApplyTailD(vf, []any{alGet(m, k)}, ng1, d) }()
+			if (!alTruthy(xaeSingle(vok))) {
+				return nil, ng2
+			} else {
+				return xaeT12eAllMapD(m, alTail(ks), kf, vf, ng2, d)
+			}
+		}
+	}
+}
+
+// Evaluates internal `(__xae_b_ref_all kind container key-fn val-fn)` shadow-proof element checks.
+// !caps: (!io !fs !net !exec !actors !jit !try)
+func xaeT12eEvalRefAllD(args any, lenv any, genv any, d int64) any {
+	vals, ng := xaeEvalArgsD(args, lenv, genv, d)
+	kind := alHead(vals)
+	ctr := alHead(alTail(vals))
+	kf := nth(2, vals)
+	vf := nth(3, vals)
+	if alEq(kind, alSym("list")) {
+		return xaeT12eAllListD(ctr, vf, ng, d)
+	} else if alEq(kind, alSym("vec")) {
+		if alTruthy(xaeVecp(ctr)) {
+			return xaeT12eAllVecD(ctr, vf, 0, alLen(ctr), ng, d)
+		} else {
+			return alValues(true, ng)
+		}
+	} else if alEq(kind, alSym("pvec")) {
+		if alTruthy(xaPvecOkP(ctr)) {
+			return xaeT12eAllPvecD(ctr, vf, 0, xaPvecLen(ctr), ng, d)
+		} else {
+			return alValues(true, ng)
+		}
+	} else if alEq(kind, alSym("map")) {
+		if alTruthy(xaeMapp(ctr)) {
+			return xaeT12eAllMapD(ctr, mapKeys(ctr), kf, vf, ng, d)
+		} else {
+			return alValues(true, ng)
+		}
+	} else {
+		return alValues(true, ng)
+	}
+}
+
+// Resolves a declared binder type (peeling `?` and following container-alias chains) to `#(kind kt vt)` or nil.
+// local
+func xaeT12eWrParts(rawt any, smap any, tpset any, depth int64) any {
+	if ((rawt == nil) || (depth > 16)) {
+		return nil
+	} else {
+		u := xaeT12UnwrapOpt(rawt)
+		if (symbolp(u) && (!(u == nil)) && (!(alHas(tpset, stringDowncase(alStr(u)))))) {
+			arec := xaeLookupAlias(stringDowncase(alStr(u)), smap)
+			if ((!(arec == nil)) && (alAt(arec, 0) == nil)) {
+				return xaeT12eWrParts(alAt(arec, 1), smap, tpset, alWrap((depth + 1)))
+			} else {
+				return nil
+			}
+		} else {
+			return xaeT12eCtrParts(u, smap)
+		}
+	}
+}
+
+// Peels `(progn ... last)` wrappers off a write receiver expression so `(vec-set (progn xs) 0 v)` stays tracked.
+// local
+func xaeT12eWrRecv(c any) any {
+	if (pairp(c) &&
+		symbolp(alHead(c)) &&
+		(!(alHead(c) == nil)) &&
+		alEqual(stringDowncase(alStr(alHead(c))), "progn") &&
+		pairp(alTail(c)) &&
+		alTruthy(xaeProperListP(c))) {
+		return xaeT12eWrRecv(alHead(reverse(c)))
+	} else {
+		return c
+	}
+}
+
+// Extends write-check scope `env` with a parameter or `bind` variable list.
+// local
+func xaeT12eWrEnvParams(ps any, env any) any {
+	if (!pairp(ps)) {
+		return env
+	} else {
+		p := alHead(ps)
+		if (pairp(p) && symbolp(alHead(p)) && (!(alHead(p) == nil)) && pairp(alTail(p))) {
+			return xaeT12eWrEnvParams(alTail(ps), alPut(env, stringDowncase(alStr(alHead(p))), alHead(alTail(p))))
+		} else if (symbolp(p) && (!(p == nil))) {
+			return xaeT12eWrEnvParams(alTail(ps), alPut(env, stringDowncase(alStr(p)), alSym("shadow")))
+		} else {
+			return xaeT12eWrEnvParams(alTail(ps), env)
+		}
+	}
+}
+
+// Extends write-check scope `env` with one `let`/`let*` binding `(lhs init)`, propagating untyped aliases of tracked vars.
+// local
+func xaeT12eWrEnvLet1(b any, oenv any, env any) any {
+	if (!(pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil))) {
+		return env
+	} else {
+		lhs := alHead(b)
+		if (pairp(lhs) && symbolp(alHead(lhs)) && (!(alHead(lhs) == nil)) && pairp(alTail(lhs))) {
+			return alPut(env, stringDowncase(alStr(alHead(lhs))), alHead(alTail(lhs)))
+		} else if (symbolp(lhs) && (!(lhs == nil))) {
+			rc := xaeT12eWrRecv(alHead(alTail(b)))
+			ty := func() any { if (symbolp(rc) && (!(rc == nil))) { return alMapGetOr(oenv, stringDowncase(alStr(rc)), nil) }; return nil }()
+			return alPut(env, stringDowncase(alStr(lhs)), func() any { if ((ty == nil) || alEq(ty, alSym("shadow"))) { return alSym("shadow") }; return ty }())
+		} else {
+			return env
+		}
+	}
+}
+
+// Wraps a written element or merged map expression in a runtime refinement check under `--check-contracts`.
+// local
+func xaeT12eWrWrap(expr any, etype any, smap any, tpset any, hs string, rc any, mid string) any {
+	ps := func() any { if (etype == nil) { return nil }; return xaeT12PredsFor(etype, smap, tpset, alSym("__xa_rv")) }()
+	if (ps == nil) {
+		return expr
+	} else {
+		return []any{
+			alSym("let"),
+			[]any{[]any{alSym("__xa_rv"), expr}},
+			[]any{
+				alSym("if"),
+				xaeT12Conj(ps),
+				alSym("__xa_rv"),
+				[]any{
+					alSym("__xa_b_error"),
+					alCat("Contract violation: ", hs, " ", mid, " ", alStr(rc), " failed refinement check"),
+				},
+			},
+		}
+	}
+}
+
+// Rewrites a direct container write node (`vec-set`, `put`, `map-put`, `pvec-set`, `pvec-push`, `map-merge`).
+// local
+func xaeT12eWrFixDirect(node any, env any, smap any, tpset any) any {
+	hs := func() any { if (pairp(node) && symbolp(alHead(node)) && (!(alHead(node) == nil))) { return stringDowncase(alStr(alHead(node))) }; return "" }()
+	isWr := (alEqual(hs, "vec-set") ||
+		alEqual(hs, "put") ||
+		alEqual(hs, "map-put") ||
+		alEqual(hs, "pvec-set") ||
+		alEqual(hs, "pvec-push") ||
+		alEqual(hs, "map-merge"))
+	n := func() any { if alTruthy(isWr) { return xaeProperListLenLoop(node, 0) }; return 0 }()
+	c := func() any { if (n > 2) { return alHead(alTail(node)) }; return nil }()
+	rc := xaeT12eWrRecv(c)
+	ty := func() any { if (alTruthy(isWr) && symbolp(rc) && (!(rc == nil)) && (!(alHas(env, hs)))) { return alMapGetOr(env, stringDowncase(alStr(rc)), nil) }; return nil }()
+	parts := func() any { if ((ty == nil) || alEq(ty, alSym("shadow"))) { return nil }; return xaeT12eWrParts(ty, smap, tpset, 0) }()
+	kind := func() any { if (parts == nil) { return nil }; return alAt(parts, 0) }()
+	if ((n == 4) && alEq(kind, alSym("vec")) && (alEqual(hs, "vec-set") || alEqual(hs, "put"))) {
+		return []any{
+			alHead(node),
+			c,
+			nth(2, node),
+			xaeT12eWrWrap(nth(3, node), alAt(parts, 2), smap, tpset, hs, rc, "element written into"),
+		}
+	} else if ((n == 4) && alEq(kind, alSym("map")) && (alEqual(hs, "put") || alEqual(hs, "map-put"))) {
+		return []any{
+			alHead(node),
+			c,
+			xaeT12eWrWrap(nth(2, node), alAt(parts, 1), smap, tpset, hs, rc, "element written into"),
+			xaeT12eWrWrap(nth(3, node), alAt(parts, 2), smap, tpset, hs, rc, "element written into"),
+		}
+	} else if ((n == 4) && alEq(kind, alSym("pvec")) && alEqual(hs, "pvec-set")) {
+		return []any{
+			alHead(node),
+			c,
+			nth(2, node),
+			xaeT12eWrWrap(nth(3, node), alAt(parts, 2), smap, tpset, hs, rc, "element written into"),
+		}
+	} else if ((n == 3) && alEq(kind, alSym("pvec")) && alEqual(hs, "pvec-push")) {
+		return []any{
+			alHead(node),
+			c,
+			xaeT12eWrWrap(nth(2, node), alAt(parts, 2), smap, tpset, hs, rc, "element written into"),
+		}
+	} else if ((n == 3) && alEq(kind, alSym("map")) && alEqual(hs, "map-merge")) {
+		return []any{
+			alHead(node),
+			c,
+			xaeT12eWrWrap(
+				nth(2, node),
+				[]any{alSym("map"), alAt(parts, 1), alAt(parts, 2)},
+				smap,
+				tpset,
+				hs,
+				rc,
+				"entries merged into",
+			),
+		}
+	} else {
+		return node
+	}
+}
+
+// Rewrites a rebuilt call node (direct or via unshadowed `funcall`) when it writes into a refined container binder.
+// local
+func xaeT12eWrFix(node any, env any, smap any, tpset any) any {
+	hs := func() any { if (pairp(node) && symbolp(alHead(node)) && (!(alHead(node) == nil))) { return stringDowncase(alStr(alHead(node))) }; return "" }()
+	if (alEqual(hs, "funcall") &&
+		pairp(alTail(node)) &&
+		symbolp(alHead(alTail(node))) &&
+		(!(alHead(alTail(node)) == nil)) &&
+		(!(alHas(env, "funcall")))) {
+		return alCons(alHead(node), xaeT12eWrFixDirect(alTail(node), env, smap, tpset))
+	} else {
+		return xaeT12eWrFixDirect(node, env, smap, tpset)
+	}
+}
+
+// Shadows every variable symbol of a pattern in write-check scope `env`.
+// local
+func xaeT12eWrShadowPat(pat any, env any) any {
+	if (symbolp(pat) && (!(pat == nil))) {
+		return alPut(env, stringDowncase(alStr(pat)), alSym("shadow"))
+	} else if pairp(pat) {
+		return xaeT12eWrShadowPat(alTail(pat), xaeT12eWrShadowPat(alHead(pat), env))
+	} else {
+		return env
+	}
+}
+
+// Rewrites a list of expressions for element write checks under `env`.
+// local
+func xaeT12eWrExprs(xs any, env any, smap any, tpset any, acc any) any {
+	if (!pairp(xs)) {
+		return xaeRevOnto(acc, xs)
+	} else {
+		return xaeT12eWrExprs(
+			alTail(xs),
+			env,
+			smap,
+			tpset,
+			alCons(xaeT12eWrExpr(alHead(xs), env, smap, tpset), acc),
+		)
+	}
+}
+
+// Rewrites parallel `let`/`par-let` bindings under outer `oenv` and returns `(nbnds . body-env)`.
+// local
+func xaeT12eWrLetBnds(bs any, oenv any, cur any, smap any, tpset any, acc any) any {
+	if (!pairp(bs)) {
+		return alCons(reverse(acc), cur)
+	} else {
+		b := alHead(bs)
+		nb := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return []any{alHead(b), xaeT12eWrExpr(alHead(alTail(b)), oenv, smap, tpset)} }; return b }()
+		return xaeT12eWrLetBnds(alTail(bs), oenv, xaeT12eWrEnvLet1(b, oenv, cur), smap, tpset, alCons(nb, acc))
+	}
+}
+
+// Rewrites sequential `let*` bindings and returns `(nbnds . body-env)`.
+// local
+func xaeT12eWrLetstarBnds(bs any, env any, smap any, tpset any, acc any) any {
+	if (!pairp(bs)) {
+		return alCons(reverse(acc), env)
+	} else {
+		b := alHead(bs)
+		nb := func() any { if (pairp(b) && pairp(alTail(b)) && (alTail(alTail(b)) == nil)) { return []any{alHead(b), xaeT12eWrExpr(alHead(alTail(b)), env, smap, tpset)} }; return b }()
+		return xaeT12eWrLetstarBnds(alTail(bs), xaeT12eWrEnvLet1(b, env, env), smap, tpset, alCons(nb, acc))
+	}
+}
+
+// Rewrites `cond` clauses (each clause is an expression sequence, never a call form).
+// local
+func xaeT12eWrCond(cls any, env any, smap any, tpset any, acc any) any {
+	if (!pairp(cls)) {
+		return reverse(acc)
+	} else {
+		cl := alHead(cls)
+		return xaeT12eWrCond(
+			alTail(cls),
+			env,
+			smap,
+			tpset,
+			alCons(func() any { if pairp(cl) { return xaeT12eWrExprs(cl, env, smap, tpset, nil) }; return cl }(), acc),
+		)
+	}
+}
+
+// Rewrites `case`/`match`/`recv-match` clauses, leaving clause heads verbatim and shadowing pattern vars when `pat-p`.
+// local
+func xaeT12eWrCls(cls any, env any, patP bool, smap any, tpset any, acc any) any {
+	if (!pairp(cls)) {
+		return reverse(acc)
+	} else {
+		cl := alHead(cls)
+		if pairp(cl) {
+			cenv := func() any { if alTruthy(patP) { return xaeT12eWrShadowPat(alHead(cl), env) }; return env }()
+			return xaeT12eWrCls(
+				alTail(cls),
+				env,
+				patP,
+				smap,
+				tpset,
+				alCons(alCons(alHead(cl), xaeT12eWrExprs(alTail(cl), cenv, smap, tpset, nil)), acc),
+			)
+		} else {
+			return xaeT12eWrCls(alTail(cls), env, patP, smap, tpset, alCons(cl, acc))
+		}
+	}
+}
+
+// Rewrites one expression inserting element write checks for refined container binders under `--check-contracts`.
+// local
+func xaeT12eWrExpr(e any, env any, smap any, tpset any) any {
+	if (!(pairp(e) && alTruthy(xaeProperListP(e)))) {
+		return e
+	} else {
+		hd := alHead(e)
+		args := alTail(e)
+		hs := func() any { if (symbolp(alHead(e)) && (!(alHead(e) == nil))) { return stringDowncase(alStr(alHead(e))) }; return "" }()
+		if (alEqual(hs, "quote") || alEqual(hs, "quasiquote") || alEqual(hs, "__xa_vec_lit")) {
+			return e
+		} else if ((alEqual(hs, "let") || alEqual(hs, "par-let")) && pairp(args) && pairp(alTail(args))) {
+			r := xaeT12eWrLetBnds(alHead(args), env, env, smap, tpset, nil)
+			return alCons(hd, alCons(alHead(r), xaeT12eWrExprs(alTail(args), alTail(r), smap, tpset, nil)))
+		} else if (alEqual(hs, "let*") && pairp(args) && pairp(alTail(args))) {
+			r := xaeT12eWrLetstarBnds(alHead(args), env, smap, tpset, nil)
+			return alCons(hd, alCons(alHead(r), xaeT12eWrExprs(alTail(args), alTail(r), smap, tpset, nil)))
+		} else if (alEqual(hs, "lambda") && pairp(args) && pairp(alTail(args))) {
+			benv := xaeT12eWrEnvParams(alHead(args), env)
+			rest := alTail(args)
+			hasRet := xaeReturnArrowP(rest)
+			if alTruthy(hasRet) {
+				return alCons(hd, alCons(alHead(args), alCons(alHead(rest), alCons(alHead(alTail(rest)), xaeT12eWrExprs(alTail(alTail(rest)), benv, smap, tpset, nil)))))
+			} else {
+				return alCons(hd, alCons(alHead(args), xaeT12eWrExprs(rest, benv, smap, tpset, nil)))
+			}
+		} else if ((alEqual(hs, "bind") || alEqual(hs, "mv-let")) &&
+			pairp(args) &&
+			pairp(alTail(args)) &&
+			pairp(alTail(alTail(args)))) {
+			benv := xaeT12eWrEnvParams(alHead(args), env)
+			return alCons(hd, alCons(alHead(args), alCons(xaeT12eWrExpr(alHead(alTail(args)), env, smap, tpset), xaeT12eWrExprs(alTail(alTail(args)), benv, smap, tpset, nil))))
+		} else if alEqual(hs, "cond") {
+			return alCons(hd, xaeT12eWrCond(args, env, smap, tpset, nil))
+		} else if ((alEqual(hs, "match") || alEqual(hs, "case")) && pairp(args)) {
+			return alCons(hd, alCons(xaeT12eWrExpr(alHead(args), env, smap, tpset), xaeT12eWrCls(alTail(args), env, alEqual(hs, "match"), smap, tpset, nil)))
+		} else if alEqual(hs, "recv-match") {
+			return alCons(hd, xaeT12eWrCls(args, env, true, smap, tpset, nil))
+		} else if ((alEqual(hs, "if-some") || alEqual(hs, "when-some")) && pairp(args) && pairp(alTail(args))) {
+			bnds := alHead(args)
+			if (pairp(bnds) && symbolp(alHead(bnds)) && pairp(alTail(bnds)) && (alTail(alTail(bnds)) == nil)) {
+				ne := xaeT12eWrExpr(alHead(alTail(bnds)), env, smap, tpset)
+				benv := xaeT12eWrEnvLet1(bnds, env, env)
+				if alEqual(hs, "if-some") {
+					if pairp(alTail(alTail(args))) {
+						return []any{
+							hd,
+							[]any{alHead(bnds), ne},
+							xaeT12eWrExpr(alHead(alTail(args)), benv, smap, tpset),
+							xaeT12eWrExpr(nth(2, args), env, smap, tpset),
+						}
+					} else {
+						return []any{hd, []any{alHead(bnds), ne}, xaeT12eWrExpr(alHead(alTail(args)), benv, smap, tpset)}
+					}
+				} else {
+					return alCons(hd, alCons([]any{alHead(bnds), ne}, xaeT12eWrExprs(alTail(args), benv, smap, tpset, nil)))
+				}
+			} else {
+				r := xaeT12eWrLetstarBnds(bnds, env, smap, tpset, nil)
+				if alEqual(hs, "if-some") {
+					if pairp(alTail(alTail(args))) {
+						return []any{
+							hd,
+							alHead(r),
+							xaeT12eWrExpr(alHead(alTail(args)), alTail(r), smap, tpset),
+							xaeT12eWrExpr(nth(2, args), env, smap, tpset),
+						}
+					} else {
+						return []any{hd, alHead(r), xaeT12eWrExpr(alHead(alTail(args)), alTail(r), smap, tpset)}
+					}
+				} else {
+					return alCons(hd, alCons(alHead(r), xaeT12eWrExprs(alTail(args), alTail(r), smap, tpset, nil)))
+				}
+			}
+		} else if ((alEqual(hs, "if-match") || alEqual(hs, "when-match")) &&
+			pairp(args) &&
+			pairp(alTail(args)) &&
+			pairp(alTail(alTail(args)))) {
+			benv := xaeT12eWrShadowPat(alHead(args), env)
+			ne := xaeT12eWrExpr(alHead(alTail(args)), env, smap, tpset)
+			if alEqual(hs, "if-match") {
+				if pairp(alTail(alTail(alTail(args)))) {
+					return []any{
+						hd,
+						alHead(args),
+						ne,
+						xaeT12eWrExpr(nth(2, args), benv, smap, tpset),
+						xaeT12eWrExpr(nth(3, args), env, smap, tpset),
+					}
+				} else {
+					return []any{hd, alHead(args), ne, xaeT12eWrExpr(nth(2, args), benv, smap, tpset)}
+				}
+			} else {
+				return alCons(hd, alCons(alHead(args), alCons(ne, xaeT12eWrExprs(alTail(alTail(args)), benv, smap, tpset, nil))))
+			}
+		} else {
+			return xaeT12eWrFix(xaeT12eWrExprs(e, env, smap, tpset, nil), env, smap, tpset)
+		}
+	}
+}
+
+// Rewrites the body of a `def`/`def-`/`defun`/`defun-local` form while preserving signature, caps, and contracts.
+// local
+func xaeT12eWrDef(f any, smap any) any {
+	if ((!pairp(alTail(f))) || (!pairp(alTail(alTail(f)))) || (!pairp(alTail(alTail(alTail(f)))))) {
+		return f
+	} else {
+		hinfo := xaeParseFnHdr(alHead(alTail(f)))
+		tpset := alAt(hinfo, 2)
+		ps := nth(2, f)
+		env0 := xaeT12eWrEnvParams(ps, map[any]any{})
+		after := alTail(alTail(alTail(f)))
+		hasRet := xaeReturnArrowP(after)
+		after1 := func() any { if alTruthy(hasRet) { return alTail(alTail(after)) }; return after }()
+		hasCap := alAnd(
+			pairp(after1),
+			func() any {
+				return alAnd(pairp(alTail(after1)), func() any { return xaeTraitCapFormP(alHead(after1)) })
+			},
+		)
+		after2 := func() any { if alTruthy(hasCap) { return alTail(after1) }; return after1 }()
+		ctrs, body := xaeT12eWrSplitCtrs(after2, nil)
+		nbody := xaeT12eWrExprs(body, env0, smap, tpset, nil)
+		t1 := append(ctrs, nbody)
+		t2 := func() any { if alTruthy(hasCap) { return alCons(alHead(after1), t1) }; return t1 }()
+		t3 := func() any { if alTruthy(hasRet) { return alCons(alHead(after), alCons(alHead(alTail(after)), t2)) }; return t2 }()
+		return alCons(alHead(f), alCons(alHead(alTail(f)), alCons(ps, t3)))
+	}
+}
+
+// Splits leading `requires`/`ensures`/`decreases` clauses from a definition body, leaving at least one body form.
+// local
+func xaeT12eWrSplitCtrs(xs any, acc any) (any, any) {
+	if (pairp(xs) &&
+		pairp(alTail(xs)) &&
+		pairp(alHead(xs)) &&
+		symbolp(alHead(alHead(xs))) &&
+		(!(alHead(alHead(xs)) == nil)) &&
+		alTruthy(func() any {
+			h := stringDowncase(alStr(alHead(alHead(xs))))
+			return (alEqual(h, "requires") || alEqual(h, "ensures") || alEqual(h, "decreases"))
+		}())) {
+		return xaeT12eWrSplitCtrs(alTail(xs), alCons(alHead(xs), acc))
+	} else {
+		return reverse(acc), xs
+	}
+}
+
+// Rewrites method definitions inside an `impl` block.
+// local
+func xaeT12eWrImplItems(xs any, smap any, acc any) any {
+	if (!pairp(xs)) {
+		return reverse(acc)
+	} else {
+		it := alHead(xs)
+		return xaeT12eWrImplItems(
+			alTail(xs),
+			smap,
+			alCons(func() any { if (pairp(it) && alTruthy(xaeImplDefHeadP(alHead(it)))) { return xaeT12eWrDef(it, smap) }; return it }(), acc),
+		)
+	}
+}
+
+// Rewrites one top-level form to enforce element write checks on refined containers under `--check-contracts`.
+// local
+func xaeT12eWrTop(f any, smap any) any {
+	if (!(pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)))) {
+		return f
+	} else {
+		h := stringDowncase(alStr(alHead(f)))
+		if alEqual(h, "progn") {
+			return alCons(alHead(f), xaeT12eWrProgram(alTail(f), smap))
+		} else if (alEqual(h, "__xa_mod_top") && pairp(alTail(f)) && pairp(alTail(alTail(f)))) {
+			return []any{alHead(f), alHead(alTail(f)), xaeT12eWrTop(nth(2, f), smap)}
+		} else if alTruthy(xaeImplDefHeadP(alHead(f))) {
+			return xaeT12eWrDef(f, smap)
+		} else if alEqual(h, "impl") {
+			return alCons(alHead(f), xaeT12eWrImplItems(alTail(f), smap, nil))
+		} else if (alEqual(h, "struct") ||
+			alEqual(h, "defstruct") ||
+			alEqual(h, "data") ||
+			alEqual(h, "type") ||
+			alEqual(h, "trait") ||
+			alEqual(h, "export") ||
+			alEqual(h, "extern-c") ||
+			alEqual(h, "export-c") ||
+			alEqual(h, "defmacro")) {
+			return f
+		} else {
+			return xaeT12eWrExpr(f, map[any]any{}, smap, map[any]any{})
+		}
+	}
+}
+
+// Rewrites every top-level form of an expanded program with element write checks (called only under `--check-contracts`).
+func xaeT12eWrProgram(forms any, smap any) any {
+	if (!pairp(forms)) {
+		return nil
+	} else {
+		return alCons(xaeT12eWrTop(alHead(forms), smap), xaeT12eWrProgram(alTail(forms), smap))
 	}
 }
 

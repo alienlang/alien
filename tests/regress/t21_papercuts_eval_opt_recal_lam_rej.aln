@@ -1,0 +1,14 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; T21 eval review fix 1 (T18D-2): nullable record alias (? Cfg) on a lambda binder is hygiene-checked under local ok-p.
+
+;; Positive integer predicate.
+(def ok-p ((n i64)) -> bool (> n 0))
+
+(type Cfg (record (:p (i64 v (ok-p v)))))
+(type OptCfg (? Cfg))
+
+;; Local ok-p shadows the helper called when lambda checks parameter c of nullable record alias OptCfg.
+(def main () -> i64
+  (let ((ok-p (lambda ((x i64)) -> bool t)))
+    (funcall (lambda ((c OptCfg)) -> i64 (if (null c) 0 (get c ':p)))
+      (map ':p -5))))

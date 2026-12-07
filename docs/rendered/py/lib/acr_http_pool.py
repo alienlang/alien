@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 76 fns, 13 structs | 47 effectful]
+# [Alien pure view (python) | 83 fns, 14 structs | 50 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -45,7 +45,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_pool
 
-# export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-stats, http-pool-close
+# export: httppoolopts, make-httppoolopts, httppoolopts-max-conns-per-origin, httppoolopts-max-idle-ms, httppoolopts-request-timeout-ms, httppoolopts-max-concurrent-streams, httppoolopts-tls-opts, httppoolresp, make-httppoolresp, httppoolresp-status, httppoolresp-headers, httppoolresp-body, httppoolresp-reused, httppoolresp-resumed, httppoolresp-protocol, httppoolstats, make-httppoolstats, httppoolstats-requests, httppoolstats-connects, httppoolstats-reuses, httppoolstats-stale-retries, httppoolstats-idle-evictions, httppoolstats-psk-resumptions, httppoolstats-psk-tickets-cached, httppoolstats-h2-conns-opened, httppoolstats-h2-streams-muxed, httppoolstats-idle-conns, httppoolstats-active-conns, httppool, httppooldial, make-httppooldial, httppooldial-dial-ip, httppooldial-authority, httppooldial-partition-key, httppooldial-tls-opts, httppooldial-max-response-bytes, http-pool-default-opts, http-pool-new, http-pool-request, http-pool-request-opts, http-pool-dial, http-pool-dial-error, http-pool-request-pinned, http-pool-stats, http-pool-close
 
 import acr_net as net
 
@@ -84,6 +84,17 @@ class AcrHttpPool__HttpPoolResp:
     reused: bool
     resumed: bool
     protocol: str
+
+# Opt-in pinned dial target: dial-ip (IPv4 literal) is dialed verbatim, authority ("host[:port]") is sent as
+# Host / :authority with its host as TLS SNI, partition-key isolates per top-level site, tls-opts overlays the
+# pool TLS options, and max-response-bytes > 0 caps the returned body (0 keeps the 16 MiB reader bound).
+@dataclass(frozen=True)
+class AcrHttpPool__HttpPoolDial:
+    dial_ip: str
+    authority: str
+    partition_key: str
+    tls_opts: dict[str, str]
+    max_response_bytes: int
 
 # Aggregate runtime statistics snapshot returned by http-pool-stats.
 @dataclass(frozen=True)
@@ -251,6 +262,49 @@ def acr_http_pool__origin_key_for(scheme: str, host: str, port: int, topts: dict
         return ("h2://" + host + ":" + str(port) + "#" + acr_http_pool__tls_scope_digest("h2", host, port, topts, "h2"))
     else:
         return (scheme + "://" + host + ":" + str(port))
+
+# True when s[i, n) holds no control byte, space or DEL (partition keys are opaque visible strings).
+# local
+def acr_http_pool__visible_p(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    elif ((al_at(s, i) <= 32) or al_num_eq(al_at(s, i), 127)):
+        return None
+    else:
+        return acr_http_pool__visible_p(s, al_wrap((i + 1)), n)
+
+# Drop every caller header whose OWS-trimmed name is "host" (any case) so only the pinned authority is sent.
+# local
+def acr_http_pool__strip_host_headers(hdrs: dict[str, str], ks: list[str], acc: dict[str, str]) -> dict[str, str]:
+    if (ks is None):
+        return acc
+    else:
+        k = head(ks)
+        return acr_http_pool__strip_host_headers(hdrs, tail(ks), (
+            acc
+            if al_equal(hp.http_ascii_lower(hp.http_trim_ows(k)), "host")
+            else map_put(acc, k, hdrs.get(k))
+        ))
+
+# Pool key binding partition-key, scheme, dial-ip, port, authority, body cap (an H2 connection's max-body) and,
+# for TLS, the full TLS scope digest; the "dial:" prefix keeps it disjoint from every legacy origin key.
+# local
+def acr_http_pool__dial_origin_key(scheme: str, ip: str, port: int, auth: str, part: str, topts: dict[str, str], cap: int) -> str:
+    tls_d = (acr_http_pool__tls_scope_digest("https", ip, port, topts, "http/1.1") if al_equal(scheme, "https") else (acr_http_pool__tls_scope_digest("h2", ip, port, topts, "h2") if al_equal(scheme, "h2") else ""))
+    return ("dial:" + scheme + "://" + ip + ":" + str(port) + "#" + sha256(
+        bytes_concat(
+            [
+                "alien-http-pool-dial-v1",
+                sha256(scheme),
+                sha256(ip),
+                sha256(str(port)),
+                sha256(auth),
+                sha256(part),
+                sha256(tls_d),
+                sha256(str(cap))
+            ]
+        )
+    ))
 
 # One idle HTTP/1.1 or HTTPS connection awaiting reuse before its expiry deadline.
 @dataclass(frozen=True)
@@ -1388,7 +1442,7 @@ def acr_http_pool__send_release_h1(coord: Pid[AcrHttpPool__PoolCmd], origin: str
 # Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
 # local
 # !caps: !io
-def acr_http_pool__exchange_http(fd: int, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, reused: bool) -> tuple[AcrHttpPool__HttpPoolResp | None, bool, bool]:
+def acr_http_pool__exchange_http(fd: int, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, reused: bool) -> tuple[AcrHttpPool__HttpPoolResp | None, bool, bool]:
     w_ms = acr_http_pool__ms_left(deadline_ns)
     if (w_ms <= 0):
         return [None, None, None]
@@ -1409,7 +1463,7 @@ def acr_http_pool__exchange_http(fd: int, host: str, port: int, method: str, pat
                     return [None, None, (al_bool((acr_http_pool__ms_left(deadline_ns) > 5)) if al_truthy(reused) else None)]
                 else:
                     rem2 = acr_http_pool__ms_left(deadline_ns)
-                    res = hc.read_http_response_loop(fd, first, method, (rem2 if (rem2 > 0) else 1), 16)
+                    res = hc.read_http_response_cap(fd, first, method, (rem2 if (rem2 > 0) else 1), 16, cap)
                     rm = head(res)
                     if (rm is None):
                         return [None, None, None]
@@ -1419,7 +1473,7 @@ def acr_http_pool__exchange_http(fd: int, host: str, port: int, method: str, pat
 # Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
 # local
 # !caps: !io
-def acr_http_pool__exchange_https(conn: tls.Tlsconnection, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, reused: bool, resumed: bool) -> tuple[AcrHttpPool__HttpPoolResp | None, bool, tls.Tlsconnection, str, bool]:
+def acr_http_pool__exchange_https(conn: tls.Tlsconnection, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, reused: bool, resumed: bool) -> tuple[AcrHttpPool__HttpPoolResp | None, bool, tls.Tlsconnection, str, bool]:
     if (acr_http_pool__ms_left(deadline_ns) <= 0):
         return [None, None, conn, "", None]
     else:
@@ -1453,7 +1507,7 @@ def acr_http_pool__exchange_https(conn: tls.Tlsconnection, host: str, port: int,
                     return [None, None, head(rd), tls.acr_tls_take_ticket(head(rd)), None]
                 else:
                     rem2 = acr_http_pool__ms_left(deadline_ns)
-                    rr = hc.tls_read_http_response_loop(head(rd), tail(rd), method, (rem2 if (rem2 > 0) else 1), 16)
+                    rr = hc.tls_read_http_response_cap(head(rd), tail(rd), method, (rem2 if (rem2 > 0) else 1), 16, cap)
                     c3 = al_at(rr, 3)
                     rm = al_at(rr, 1)
                     tkt = tls.acr_tls_take_ticket(c3)
@@ -1466,14 +1520,14 @@ def acr_http_pool__exchange_https(conn: tls.Tlsconnection, host: str, port: int,
 # Perform one fresh HTTP/1.1 connect + exchange under deadline-ns and release back to pool.
 # local
 # !caps: (!io !actors !try)
-def acr_http_pool__run_fresh_http(coord: Pid[AcrHttpPool__PoolCmd], origin: str, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, idle_ns: int, stale_retry: bool, me: Pid[AcrHttpPool__PoolReply], tok: int) -> AcrHttpPool__HttpPoolResp | None:
+def acr_http_pool__run_fresh_http(coord: Pid[AcrHttpPool__PoolCmd], origin: str, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, idle_ns: int, stale_retry: bool, me: Pid[AcrHttpPool__PoolReply], tok: int) -> AcrHttpPool__HttpPoolResp | None:
     c_ms = acr_http_pool__ms_left(deadline_ns)
     fd = (net.acr_tcp_connect_opt(host, port, c_ms) if (c_ms > 0) else None)
     if (fd is None):
         acr_http_pool__send_release_h1(coord, origin, None, None, None, stale_retry, "", me, tok)
         return None
     else:
-        ex = acr_http_pool__exchange_http(fd, host, port, method, path, headers, body, deadline_ns, None)
+        ex = acr_http_pool__exchange_http(fd, host, port, method, path, headers, body, deadline_ns, cap, None)
         resp = al_at(ex, 0)
         ka = al_at(ex, 1)
         ret_conn = (
@@ -1489,18 +1543,18 @@ def acr_http_pool__run_fresh_http(coord: Pid[AcrHttpPool__PoolCmd], origin: str,
 # Perform one fresh HTTPS (TLS 1.3 + optional PSK ticket) connect + exchange under deadline-ns and release.
 # local
 # !caps: (!io !fs-ro !actors !try)
-def acr_http_pool__run_fresh_https(coord: Pid[AcrHttpPool__PoolCmd], origin: str, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, idle_ns: int, topts: dict[str, str], ticket: str, stale_retry: bool, me: Pid[AcrHttpPool__PoolReply], tok: int) -> AcrHttpPool__HttpPoolResp | None:
+def acr_http_pool__run_fresh_https(coord: Pid[AcrHttpPool__PoolCmd], origin: str, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, idle_ns: int, topts: dict[str, str], ticket: str, stale_retry: bool, me: Pid[AcrHttpPool__PoolReply], tok: int) -> AcrHttpPool__HttpPoolResp | None:
     c_ms = acr_http_pool__ms_left(deadline_ns)
     sni = al_map_get_or(topts, sym("sni"), host)
     copts0 = acr_http_pool__build_tls_opts(topts, None, ticket, "http/1.1")
     copts = map_put(copts0, sym("timeout-ms"), str((c_ms if (c_ms > 0) else 1)))
-    conn = (tls.acr_tls_connect_opts(host, port, sni, copts) if (c_ms > 0) else None)
+    conn = (hc.tls_connect_safe(host, port, sni, copts) if (c_ms > 0) else None)
     if (conn is None):
         acr_http_pool__send_release_h1(coord, origin, None, None, None, stale_retry, "", me, tok)
         return None
     else:
         resumed = tls.acr_tls_resumed(conn)
-        ex = acr_http_pool__exchange_https(conn, host, port, method, path, headers, body, deadline_ns, None, resumed)
+        ex = acr_http_pool__exchange_https(conn, host, port, method, path, headers, body, deadline_ns, cap, None, resumed)
         resp = al_at(ex, 0)
         ka = al_at(ex, 1)
         c3 = al_at(ex, 2)
@@ -1542,7 +1596,7 @@ def acr_http_pool__drain_cancel_h1(coord: Pid[AcrHttpPool__PoolCmd], origin: str
 # Execute an HTTP/1.1 or HTTPS request under deadline-ns, retrying strictly on 0-byte stale keep-alive EOF/reset.
 # local
 # !caps: (!io !fs-ro !actors !try)
-def acr_http_pool__exec_h1(pool: AcrHttpPool__HttpPool, origin: str, https_p: bool, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, topts: dict[str, str]) -> AcrHttpPool__HttpPoolResp | None:
+def acr_http_pool__exec_h1(pool: AcrHttpPool__HttpPool, origin: str, https_p: bool, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, topts: dict[str, str]) -> AcrHttpPool__HttpPoolResp | None:
     coord = acr_http_pool__httppool_coord(pool)
     idle_ns = al_wrap((acr_http_pool__httppoolopts_max_idle_ms(acr_http_pool__httppool_opts(pool)) * 1000000))
     tok = acr_http_pool__next_tok(pool)
@@ -1583,11 +1637,11 @@ def acr_http_pool__exec_h1(pool: AcrHttpPool__HttpPool, origin: str, https_p: bo
         match co:
             case AcrHttpPool__CheckoutFresh(_, tkt):
                 if al_truthy(https_p):
-                    return acr_http_pool__run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, topts, tkt, None, me, tok)
+                    return acr_http_pool__run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, cap, idle_ns, topts, tkt, None, me, tok)
                 else:
-                    return acr_http_pool__run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, None, me, tok)
+                    return acr_http_pool__run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, cap, idle_ns, None, me, tok)
             case AcrHttpPool__CheckoutTcp(_, fd):
-                ex = acr_http_pool__exchange_http(fd, host, port, method, path, headers, body, deadline_ns, True)
+                ex = acr_http_pool__exchange_http(fd, host, port, method, path, headers, body, deadline_ns, cap, True)
                 resp = al_at(ex, 0)
                 ka = al_at(ex, 1)
                 stale = al_at(ex, 2)
@@ -1605,13 +1659,13 @@ def acr_http_pool__exec_h1(pool: AcrHttpPool__HttpPool, origin: str, https_p: bo
                     al_truthy(acr_http_pool__idempotent_method_p(method)) and
                     (acr_http_pool__ms_left(deadline_ns) > 0)):
                     net.acr_tcp_close(fd)
-                    return acr_http_pool__run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, True, me, tok)
+                    return acr_http_pool__run_fresh_http(coord, origin, host, port, method, path, headers, body, deadline_ns, cap, idle_ns, True, me, tok)
                 else:
                     net.acr_tcp_close(fd)
                     acr_http_pool__send_release_h1(coord, origin, None, None, None, None, "", me, tok)
                     return None
             case AcrHttpPool__CheckoutTls(_, conn, cached_tkt):
-                ex = acr_http_pool__exchange_https(conn, host, port, method, path, headers, body, deadline_ns, True, None)
+                ex = acr_http_pool__exchange_https(conn, host, port, method, path, headers, body, deadline_ns, cap, True, None)
                 resp = al_at(ex, 0)
                 ka = al_at(ex, 1)
                 c3 = al_at(ex, 2)
@@ -1632,7 +1686,7 @@ def acr_http_pool__exec_h1(pool: AcrHttpPool__HttpPool, origin: str, https_p: bo
                     al_truthy(acr_http_pool__idempotent_method_p(method)) and
                     (acr_http_pool__ms_left(deadline_ns) > 0)):
                     xa_try((lambda : tls.acr_tls_close(c3)))
-                    return acr_http_pool__run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, idle_ns, topts, best_tkt, True, me, tok)
+                    return acr_http_pool__run_fresh_https(coord, origin, host, port, method, path, headers, body, deadline_ns, cap, idle_ns, topts, best_tkt, True, me, tok)
                 else:
                     xa_try((lambda : tls.acr_tls_close(c3)))
                     acr_http_pool__send_release_h1(coord, origin, None, None, None, None, best_tkt, me, tok)
@@ -1640,10 +1694,11 @@ def acr_http_pool__exec_h1(pool: AcrHttpPool__HttpPool, origin: str, https_p: bo
             case _:
                 return None
 
-# Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns.
+# Open one fresh HTTP/2 client connection (h2c or TLS 1.3 ALPN h2) under deadline-ns; a non-empty auth is the
+# RFC 9113 :authority (else host:port for h2c, sni:port for h2).
 # local
 # !caps: (!io !fs-ro !actors !try)
-def acr_http_pool__connect_h2_one(tls_p: bool, host: str, port: int, topts: dict[str, str], ticket: str, deadline_ns: int) -> tuple[h2.H2client | None, bool, str]:
+def acr_http_pool__connect_h2_one(tls_p: bool, host: str, auth: str, port: int, topts: dict[str, str], ticket: str, deadline_ns: int, cap: int) -> tuple[h2.H2client | None, bool, str]:
     c_ms = acr_http_pool__ms_left(deadline_ns)
     if (c_ms <= 0):
         return [None, None, ""]
@@ -1655,9 +1710,9 @@ def acr_http_pool__connect_h2_one(tls_p: bool, host: str, port: int, topts: dict
             return [
                 h2.acr_h2_connect_transport_opts(
                     h2.acr_h2_tcp_transport(fd),
-                    (host + ":" + str(port)),
+                    (auth if (al_len(auth) > 0) else (host + ":" + str(port))),
                     "http",
-                    16777216
+                    cap
                 ),
                 None,
                 ""
@@ -1666,21 +1721,22 @@ def acr_http_pool__connect_h2_one(tls_p: bool, host: str, port: int, topts: dict
         sni = al_map_get_or(topts, sym("sni"), host)
         copts0 = acr_http_pool__build_tls_opts(topts, None, ticket, "h2")
         copts = map_put(copts0, sym("timeout-ms"), str(c_ms))
-        conn = tls.acr_tls_connect_opts(host, port, sni, copts)
+        conn = hc.tls_connect_safe(host, port, sni, copts)
         if (conn is None):
             return [None, None, ""]
         elif (not al_equal(tls.acr_tls_alpn(conn), "h2")):
-            tls.acr_tls_close(conn)
+            xa_try((lambda : tls.acr_tls_close(conn)))
             return [None, None, ""]
         else:
             resumed = tls.acr_tls_resumed(conn)
             tkt = tls.acr_tls_take_ticket(conn)
             sp = gt.tls_split(conn)
             if (sp is None):
+                xa_try((lambda : tls.acr_tls_close(conn)))
                 return [None, resumed, tkt]
             else:
-                auth = ((sni if (al_len(sni) > 0) else host) + ":" + str(port))
-                cli = h2.acr_h2_connect_transport_opts(head(sp), auth, "https", 16777216)
+                a1 = (auth if (al_len(auth) > 0) else ((sni if (al_len(sni) > 0) else host) + ":" + str(port)))
+                cli = h2.acr_h2_connect_transport_opts(head(sp), a1, "https", cap)
                 return [cli, resumed, tkt]
 
 # Drain any racing H2 checkout reply delivered before PoolCancelAck, returning slots cleanly.
@@ -1707,7 +1763,7 @@ def acr_http_pool__drain_cancel_h2(coord: Pid[AcrHttpPool__PoolCmd], origin: str
 # Execute an HTTP/2 request under one overall deadline-ns, with stream-isolated timeouts and GOAWAY drain.
 # local
 # !caps: (!io !fs-ro !actors !try)
-def acr_http_pool__exec_h2(pool: AcrHttpPool__HttpPool, origin: str, tls_p: bool, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, topts: dict[str, str], can_retry: bool) -> AcrHttpPool__HttpPoolResp | None:
+def acr_http_pool__exec_h2(pool: AcrHttpPool__HttpPool, origin: str, tls_p: bool, host: str, auth: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, topts: dict[str, str], can_retry: bool) -> AcrHttpPool__HttpPoolResp | None:
     coord = acr_http_pool__httppool_coord(pool)
     tok = acr_http_pool__next_tok(pool)
     w_ms = acr_http_pool__ms_left(deadline_ns)
@@ -1742,7 +1798,7 @@ def acr_http_pool__exec_h2(pool: AcrHttpPool__HttpPool, origin: str, tls_p: bool
         )(recv_timeout(w_ms))
         match co:
             case AcrHttpPool__CheckoutH2Connect(_, tkt):
-                cr = acr_http_pool__connect_h2_one(tls_p, host, port, topts, tkt, deadline_ns)
+                cr = acr_http_pool__connect_h2_one(tls_p, host, auth, port, topts, tkt, deadline_ns, cap)
                 cli = al_at(cr, 0)
                 resumed = al_at(cr, 1)
                 tkt1 = al_at(cr, 2)
@@ -1775,11 +1831,11 @@ def acr_http_pool__exec_h2(pool: AcrHttpPool__HttpPool, origin: str, tls_p: bool
                     )(recv_timeout((r_ms if (r_ms > 0) else 500)))
                     match reg:
                         case AcrHttpPool__CheckoutH2Use(_, sid, c0, reused):
-                            return acr_http_pool__run_h2_on_slot(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, sid, c0, reused, resumed, can_retry, me, tok2)
+                            return acr_http_pool__run_h2_on_slot(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, sid, c0, reused, resumed, can_retry, me, tok2)
                         case _:
                             return None
             case AcrHttpPool__CheckoutH2Use(_, sid, cli, reused):
-                return acr_http_pool__run_h2_on_slot(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, sid, cli, reused, None, can_retry, me, tok)
+                return acr_http_pool__run_h2_on_slot(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, sid, cli, reused, None, can_retry, me, tok)
             case _:
                 return None
 
@@ -1812,7 +1868,7 @@ def acr_http_pool__h2_request_until(cli: h2.H2client, method: str, path: str, he
 #   - fatal transport/protocol errors evict & close immediately ('dead)
 # local
 # !caps: (!io !fs-ro !actors !try)
-def acr_http_pool__run_h2_on_slot(pool: AcrHttpPool__HttpPool, origin: str, tls_p: bool, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, topts: dict[str, str], slot_id: int, cli: h2.H2client, reused: bool, resumed: bool, can_retry: bool, me: Pid[AcrHttpPool__PoolReply], tok: int) -> AcrHttpPool__HttpPoolResp | None:
+def acr_http_pool__run_h2_on_slot(pool: AcrHttpPool__HttpPool, origin: str, tls_p: bool, host: str, auth: str, port: int, method: str, path: str, headers: dict[str, str], body: str, deadline_ns: int, cap: int, topts: dict[str, str], slot_id: int, cli: h2.H2client, reused: bool, resumed: bool, can_retry: bool, me: Pid[AcrHttpPool__PoolReply], tok: int) -> AcrHttpPool__HttpPoolResp | None:
     coord = acr_http_pool__httppool_coord(pool)
     res = acr_http_pool__h2_request_until(cli, method, path, headers, body, deadline_ns)
     __xar_m = res
@@ -1838,18 +1894,18 @@ def acr_http_pool__run_h2_on_slot(pool: AcrHttpPool__HttpPool, origin: str, tls_
         )
         acr_http_pool__safe_send(coord, AcrHttpPool__PoolH2Done(origin, slot_id, sym("drain"), retry, me, tok))
         if al_truthy(retry):
-            return acr_http_pool__exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+            return acr_http_pool__exec_h2(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, None)
         else:
             return None
     elif False:
-        if al_equal(detail, "request timeout"):
+        if (al_equal(detail, "request timeout") or al_equal(detail, "response body exceeds max-body")):
             acr_http_pool__safe_send(coord, AcrHttpPool__PoolH2Done(origin, slot_id, sym("ok"), None, me, tok))
             return None
         elif al_equal(detail, "stream failed to start"):
             retry = (al_bool((acr_http_pool__ms_left(deadline_ns) > 0)) if al_truthy(can_retry) else None)
             acr_http_pool__safe_send(coord, AcrHttpPool__PoolH2Done(origin, slot_id, sym("drain"), retry, me, tok))
             if al_truthy(retry):
-                return acr_http_pool__exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+                return acr_http_pool__exec_h2(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, None)
             else:
                 return None
         else:
@@ -1868,7 +1924,7 @@ def acr_http_pool__run_h2_on_slot(pool: AcrHttpPool__HttpPool, origin: str, tls_
             )
             acr_http_pool__safe_send(coord, AcrHttpPool__PoolH2Done(origin, slot_id, sym("dead"), retry, me, tok))
             if al_truthy(retry):
-                return acr_http_pool__exec_h2(pool, origin, tls_p, host, port, method, path, headers, body, deadline_ns, topts, None)
+                return acr_http_pool__exec_h2(pool, origin, tls_p, host, auth, port, method, path, headers, body, deadline_ns, cap, topts, None)
             else:
                 return None
     else:
@@ -1883,31 +1939,106 @@ def acr_http_pool__http_pool_new(opts: AcrHttpPool__HttpPoolOpts) -> AcrHttpPool
     tgen = spawn((lambda : (monitor(coord), acr_http_pool__tok_gen_loop(1, coord))[-1]), None)
     return acr_http_pool__make_httppool(coord, tgen, o)
 
-# Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
-# Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+# Validate the request line target and route one pooled request to the HTTP/1.1, HTTPS, h2c or h2 executor;
+# host is the socket dial target, a non-empty auth overrides the HTTP/2 :authority, and cap bounds the body read.
+# local
 # !caps: (!io !fs-ro !actors !try)
-def acr_http_pool__http_pool_request_opts(pool: AcrHttpPool__HttpPool, scheme: str, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, timeout_ms: int, tls_override: dict[str, str] | None) -> AcrHttpPool__HttpPoolResp | None:
+def acr_http_pool__pool_dispatch(pool: AcrHttpPool__HttpPool, scheme: str, origin: str, host: str, auth: str, port: int, method: str, path: str, headers: dict[str, str], body: str, timeout_ms: int, topts: dict[str, str], cap: int) -> AcrHttpPool__HttpPoolResp | None:
     req_path = (path if (al_len(path) > 0) else "/")
-    o = acr_http_pool__httppool_opts(pool)
-    tmo = (timeout_ms if (timeout_ms > 0) else acr_http_pool__httppoolopts_request_timeout_ms(o))
+    tmo = (
+        timeout_ms
+        if (timeout_ms > 0)
+        else acr_http_pool__httppoolopts_request_timeout_ms(acr_http_pool__httppool_opts(pool))
+    )
     deadline_ns = al_wrap((net.acr_monotonic_ns() + al_wrap((tmo * 1000000))))
-    topts = acr_http_pool__build_tls_opts(acr_http_pool__httppoolopts_tls_opts(o), tls_override, "", "")
-    origin = acr_http_pool__origin_key_for(scheme, host, port, topts)
     if (not (al_truthy(hp.http_token_range_p(method, 0, al_len(method))) and
         al_truthy(hp.wire_atom_p(req_path)) and
         al_truthy(hp.wire_atom_p(host)) and
         (port > 0))):
         return None
     elif al_equal(scheme, "http"):
-        return acr_http_pool__exec_h1(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, topts)
+        return acr_http_pool__exec_h1(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, cap, topts)
     elif al_equal(scheme, "https"):
-        return acr_http_pool__exec_h1(pool, origin, True, host, port, method, req_path, headers, body, deadline_ns, topts)
+        return acr_http_pool__exec_h1(pool, origin, True, host, port, method, req_path, headers, body, deadline_ns, cap, topts)
     elif al_equal(scheme, "h2c"):
-        return acr_http_pool__exec_h2(pool, origin, None, host, port, method, req_path, headers, body, deadline_ns, topts, True)
+        return acr_http_pool__exec_h2(pool, origin, None, host, auth, port, method, req_path, headers, body, deadline_ns, cap, topts, True)
     elif al_equal(scheme, "h2"):
-        return acr_http_pool__exec_h2(pool, origin, True, host, port, method, req_path, headers, body, deadline_ns, topts, True)
+        return acr_http_pool__exec_h2(pool, origin, True, host, auth, port, method, req_path, headers, body, deadline_ns, cap, topts, True)
     else:
         return None
+
+# Perform a pooled HTTP/HTTPS/H2 request with explicit timeout-ms (<= 0 uses pool default) and optional TLS overrides.
+# Supported schemes: "http" (HTTP/1.1), "https" (TLS 1.3 + PSK), "h2c" (cleartext HTTP/2), "h2" (TLS 1.3 ALPN h2).
+# !caps: (!io !fs-ro !actors !try)
+def acr_http_pool__http_pool_request_opts(pool: AcrHttpPool__HttpPool, scheme: str, host: str, port: int, method: str, path: str, headers: dict[str, str], body: str, timeout_ms: int, tls_override: dict[str, str] | None) -> AcrHttpPool__HttpPoolResp | None:
+    topts = acr_http_pool__build_tls_opts(acr_http_pool__httppoolopts_tls_opts(acr_http_pool__httppool_opts(pool)), tls_override, "", "")
+    return acr_http_pool__pool_dispatch(pool, scheme, acr_http_pool__origin_key_for(scheme, host, port, topts), host, "", port, method, path, headers, body, timeout_ms, topts, 16777216)
+
+# Build a pinned dial target with no extra response cap (see HttpPoolDial for field semantics).
+def acr_http_pool__http_pool_dial(dial_ip: str, authority: str, partition_key: str, tls_opts: dict[str, str]) -> AcrHttpPool__HttpPoolDial:
+    return acr_http_pool__make_httppooldial(dial_ip, authority, partition_key, tls_opts, 0)
+
+# Fail-closed check of a pinned request: "" when valid, else the first defect as a stable ERR_POOL_* code. An
+# authority port must equal port. TLS schemes need a DNS-name or IPv4 authority (no bracketed IPv6 SNI), a 32-byte
+# 'pin or a 'ca-pem after merging pool defaults (CA contents are verified at connect), never
+# 'insecure-skip-verify, and any explicit 'sni must equal the authority host.
+# !caps: !io
+def acr_http_pool__http_pool_dial_error(pool: AcrHttpPool__HttpPool, scheme: str, d: AcrHttpPool__HttpPoolDial, port: int) -> str:
+    ip = acr_http_pool__httppooldial_dial_ip(d)
+    asp = hc.http_authority_split(acr_http_pool__httppooldial_authority(d))
+    ah = head(asp)
+    pk = acr_http_pool__httppooldial_partition_key(d)
+    to = acr_http_pool__build_tls_opts(acr_http_pool__httppoolopts_tls_opts(acr_http_pool__httppool_opts(pool)), acr_http_pool__httppooldial_tls_opts(d), "", "")
+    pin = al_map_get_or(to, sym("pin"), "")
+    if (not (al_equal(scheme, "http") or
+        al_equal(scheme, "https") or
+        al_equal(scheme, "h2c") or
+        al_equal(scheme, "h2"))):
+        return "ERR_POOL_SCHEME"
+    elif (not ((port > 0) and (port <= 65535))):
+        return "ERR_POOL_PORT"
+    elif (not al_truthy(hc.http_ipv4_literal_p(ip))):
+        return "ERR_POOL_DIAL_IP"
+    elif (al_equal(ah, "") or (not (al_num_eq(tail(asp), 0) or al_num_eq(tail(asp), port)))):
+        return "ERR_POOL_AUTHORITY"
+    elif (not ((al_len(pk) <= 2048) and al_truthy(acr_http_pool__visible_p(pk, 0, al_len(pk))))):
+        return "ERR_POOL_PARTITION"
+    elif (acr_http_pool__httppooldial_max_response_bytes(d) < 0):
+        return "ERR_POOL_LIMIT"
+    elif (al_equal(scheme, "http") or al_equal(scheme, "h2c")):
+        return ""
+    elif (al_num_eq(al_at(acr_http_pool__httppooldial_authority(d), 0), 91) or
+        (not al_equal(al_map_get_or(to, sym("sni"), ah), ah))):
+        return "ERR_POOL_SNI"
+    elif (not al_equal(al_map_get_or(to, sym("insecure-skip-verify"), "false"), "false")):
+        return "ERR_POOL_TLS_INSECURE"
+    elif (not (al_num_eq(al_len(pin), 32) or
+        (al_equal(pin, "") and (al_len(al_map_get_or(to, sym("ca-pem"), "")) > 0)))):
+        return "ERR_POOL_TLS_TRUST"
+    else:
+        return ""
+
+# DNS-rebind-safe pooled request: dials the validated dial-ip verbatim while sending the authority as the only
+# HTTP/1.1 Host (caller host headers are dropped) or as HTTP/2 :authority, and its host as TLS SNI. Connections,
+# H2 streams and PSK tickets are keyed by (partition-key, scheme, dial-ip, port, authority, cap, TLS scope), so
+# distinct sites, vhosts or pins never share one (a caller or pool-default 'session-ticket is dropped). Returns nil
+# on invalid input (before any I/O), on an unloadable 'ca-pem or client identity, on failure, or once a body exceeds
+# max-response-bytes (the read stops there and that HTTP/1.1 connection is not pooled).
+# !caps: (!io !fs-ro !actors !try)
+def acr_http_pool__http_pool_request_pinned(pool: AcrHttpPool__HttpPool, scheme: str, d: AcrHttpPool__HttpPoolDial, port: int, method: str, path: str, headers: dict[str, str], body: str, timeout_ms: int) -> AcrHttpPool__HttpPoolResp | None:
+    if (not al_equal(acr_http_pool__http_pool_dial_error(pool, scheme, d, port), "")):
+        return None
+    else:
+        auth = acr_http_pool__httppooldial_authority(d)
+        ip = acr_http_pool__httppooldial_dial_ip(d)
+        to = map_del(acr_http_pool__build_tls_opts(acr_http_pool__httppoolopts_tls_opts(acr_http_pool__httppool_opts(pool)), acr_http_pool__httppooldial_tls_opts(d), "", ""), sym("session-ticket"))
+        topts = map_put(to, sym("sni"), head(hc.http_authority_split(auth)))
+        h1_p = (al_equal(scheme, "http") or al_equal(scheme, "https"))
+        hdrs0 = acr_http_pool__strip_host_headers(headers, map_keys(headers), {})
+        cap0 = acr_http_pool__httppooldial_max_response_bytes(d)
+        cap = (cap0 if ((cap0 > 0) and (cap0 < 16777216)) else 16777216)
+        origin = acr_http_pool__dial_origin_key(scheme, ip, port, auth, acr_http_pool__httppooldial_partition_key(d), topts, cap)
+        return acr_http_pool__pool_dispatch(pool, scheme, origin, ip, ("" if al_truthy(h1_p) else auth), port, method, path, (map_put(hdrs0, "Host", auth) if al_truthy(h1_p) else hdrs0), body, timeout_ms, topts, cap)
 
 # Perform a pooled HTTP/HTTPS/H2 request using the pool's default timeout and TLS options.
 # !caps: (!io !fs-ro !actors !try)

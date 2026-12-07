@@ -248,7 +248,8 @@ pub fn xal_t15_subst_sym(e: Val, from: Val, to: Val) -> Val {
     }
 }
 
-/// True when a type (through plain aliases) contains a record anywhere below a container head.
+/// True when a type (through plain aliases) contains a record anywhere below a container head (a quoted singleton
+/// symbol `'circle` is a literal, never a type reference, even when it case-folds to an alias name).
 // local
 fn xal_t15_nested_rec_p(ty: Val, rc: Val, top: bool, depth: i64) -> bool {
     if (depth > 64) {
@@ -262,6 +263,8 @@ fn xal_t15_nested_rec_p(ty: Val, rc: Val, top: bool, depth: i64) -> bool {
         } else {
             (if (!al_truthy(&(top))) { string_eq_at(s, 0, xal_t15_rec_pfx()) } else { None })
         }
+    } else if (pairp(ty) && al_eq(head(ty), sym("quote"))) {
+        None
     } else if (pairp(ty) && al_truthy(&(xal_proper_list_p(ty)))) {
         xal_t15_nested_rec_list_p(tail(ty), rc, depth)
     } else {

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 210 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 221 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1600,8 +1600,7 @@ export function xaeT18bParseDynSpec(spec: unknown): unknown {
 }
 
 /** Non-throwing version of `xae-t18b-parse-dyn-spec` for predicate and variance walkers; returns nil if malformed. */
-// local
-function xaeT18bTryParseDynSpec(spec: unknown): unknown {
+export function xaeT18bTryParseDynSpec(spec: unknown): unknown {
   if ((symbolp(spec) && (!(spec === null)))) {
     return [stringDowncase(al_str(spec)), null, null];
   } else if ((pairp(spec) &&
@@ -2543,8 +2542,7 @@ function xaeT18bMatchPat(pat: unknown, cty: unknown, binds: unknown): unknown {
 }
 
 /** Binds each pattern variable name in `vars` to the corresponding concrete type argument in `args`. */
-// local
-function xaeT18bZipBinds(vars: unknown, args: unknown, binds: unknown): unknown {
+export function xaeT18bZipBinds(vars: unknown, args: unknown, binds: unknown): unknown {
   if (((!pairp(vars)) || (!pairp(args)))) {
     return binds;
   } else {
@@ -2771,12 +2769,18 @@ function xaeT18bSmapHasEffTraitP(ks: unknown): boolean {
   }
 }
 
-/** Scans forms for any `dyn`, `pack-dyn`, or quoted `|__struct_ dyn:...|` symbol. */
+/** Scans forms for any `dyn`, `pack-dyn`, or `|__struct_ dyn:...|` symbol (inside pairs or vectors). */
 // local
 function xaeT18bFormsMentionDynP(x: unknown): boolean {
   if ((symbolp(x) && (!(x === null)))) {
     const low = stringDowncase(al_str(x));
-    return (al_equal(low, "dyn") || al_equal(low, "pack-dyn"));
+    return (
+      al_equal(low, "dyn")
+        ? true
+        : (al_equal(low, "pack-dyn") ? true : xaeStrPfxP(low, "__struct_ dyn:"))
+    );
+  } else if (vecp(x)) {
+    return xaeT18bVecMentionDynP(x, 0n, al_len(x));
   } else if (pairp(x)) {
     if ((symbolp(head(x)) &&
       (!(head(x) === null)) &&
@@ -2784,28 +2788,49 @@ function xaeT18bFormsMentionDynP(x: unknown): boolean {
         const h = stringDowncase(al_str(head(x)));
         return (al_equal(h, "quote") || al_equal(h, "quasiquote"));
       })()))) {
-      return (
-        al_equal(stringDowncase(al_str(head(x))), "quote")
-          ? (
-            pairp(tail(x))
-              ? (
-                symbolp(head(tail(x)))
-                  ? (
-                    (!(head(tail(x)) === null))
-                      ? xaeStrPfxP(stringDowncase(al_str(head(tail(x)))), "__struct_ dyn:")
-                      : null
-                  )
-                  : null
-              )
-              : null
-          )
-          : null
-      );
+      return xaeT18bHasForgedDynP(tail(x));
     } else {
       return al_or(xaeT18bFormsMentionDynP(head(x)), () => xaeT18bFormsMentionDynP(tail(x)));
     }
   } else {
     return null;
+  }
+}
+
+/** Scans vector elements for `dyn`, `pack-dyn`, or `|__struct_ dyn:...|`. */
+// local
+function xaeT18bVecMentionDynP(v: unknown, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaeT18bFormsMentionDynP(al_at(v, i)))) {
+    return true;
+  } else {
+    return xaeT18bVecMentionDynP(v, al_wrap((i + 1n)), n);
+  }
+}
+
+/** True when `x` (symbol, vector, or pair tree) contains a forged `|__struct_ dyn:...|` tag symbol. */
+export function xaeT18bHasForgedDynP(x: unknown): boolean {
+  if ((symbolp(x) && (!(x === null)))) {
+    return xaeStrPfxP(stringDowncase(al_str(x)), "__struct_ dyn:");
+  } else if (vecp(x)) {
+    return xaeT18bVecForgedDynP(x, 0n, al_len(x));
+  } else if (pairp(x)) {
+    return al_or(xaeT18bHasForgedDynP(head(x)), () => xaeT18bHasForgedDynP(tail(x)));
+  } else {
+    return null;
+  }
+}
+
+/** Scans vector elements for a forged `|__struct_ dyn:...|` tag symbol. */
+// local
+function xaeT18bVecForgedDynP(v: unknown, i: bigint, n: bigint): boolean {
+  if ((i >= n)) {
+    return null;
+  } else if (al_truthy(xaeT18bHasForgedDynP(al_at(v, i)))) {
+    return true;
+  } else {
+    return xaeT18bVecForgedDynP(v, al_wrap((i + 1n)), n);
   }
 }
 
@@ -2819,7 +2844,7 @@ function xaeT18bCollectCtx(forms: unknown, smap: unknown): unknown {
 // local
 function xaeT18bCollectCtxLoop(forms: unknown, smap: unknown, fsigs: unknown, sctors: unknown, saccs: unknown): unknown {
   if ((!pairp(forms))) {
-    return [smap, fsigs, sctors, saccs];
+    return [smap, fsigs, sctors, saccs, null];
   } else {
     const f = head(forms);
     const h = ((pairp(f) && symbolp(head(f)) && (!(head(f) === null))) ? stringDowncase(al_str(head(f))) : "");
@@ -2941,8 +2966,7 @@ function xaeT18bAuditAbindTys(abinds: unknown, smap: unknown, tpset: unknown, ef
 }
 
 /** Infers a conservative raw surface type for expression `e` under `env`, `tpset`, and audit `ctx`. */
-// local
-function xaeT18bInferTy(e: unknown, env: unknown, tpset: unknown, ctx: unknown): unknown {
+export function xaeT18bInferTy(e: unknown, env: unknown, tpset: unknown, ctx: unknown): unknown {
   if ((e === null)) {
     return null;
   } else if (al_eq(e, true)) {
@@ -2993,29 +3017,41 @@ function xaeT18bInferCall(h: string, args: unknown, env: unknown, tpset: unknown
       (!(t2 === null)) &&
       al_equal(stringDowncase(xaeFormatSexp(t1)), stringDowncase(xaeFormatSexp(t2))))) {
       return t1;
+    } else if (((!(t1 === null)) && (nth(2n, args) === null))) {
+      return [sym("?"), t1];
+    } else if (((head(tail(args)) === null) && (!(t2 === null)))) {
+      return [sym("?"), t2];
     } else {
       return null;
     }
-  } else if ((al_equal(h, "car") && pairp(args) && (tail(args) === null))) {
-    const lt = xaeT18bInferTy(head(args), env, tpset, ctx);
-    if ((pairp(lt) &&
-      symbolp(head(lt)) &&
-      pairp(tail(lt)) &&
-      (al_equal(stringDowncase(al_str(head(lt))), "list") ||
-        al_equal(stringDowncase(al_str(head(lt))), "pair")))) {
-      return head(tail(lt));
-    } else {
+  } else if ((al_equal(h, "car") ||
+    al_equal(h, "first") ||
+    al_equal(h, "list-head-or") ||
+    al_equal(h, "cadr") ||
+    al_equal(h, "cdr") ||
+    al_equal(h, "rest") ||
+    al_equal(h, "cddr") ||
+    al_equal(h, "at") ||
+    al_equal(h, "vec-ref") ||
+    al_equal(h, "vec-get-or") ||
+    al_equal(h, "elt") ||
+    al_equal(h, "nth") ||
+    al_equal(h, "pvec-ref") ||
+    al_equal(h, "pvec-get") ||
+    al_equal(h, "pvec-get-or") ||
+    al_equal(h, "get") ||
+    al_equal(h, "map-get") ||
+    al_equal(h, "get-or") ||
+    al_equal(h, "map-get-or") ||
+    al_equal(h, "vec-set") ||
+    al_equal(h, "pvec-set") ||
+    al_equal(h, "pvec-push") ||
+    al_equal(h, "put") ||
+    al_equal(h, "map-put"))) {
+    if (env.has(h)) {
       return null;
-    }
-  } else if (((al_equal(h, "at") || al_equal(h, "vec-ref")) && pairp(args))) {
-    const vt = xaeT18bInferTy(head(args), env, tpset, ctx);
-    if ((pairp(vt) &&
-      symbolp(head(vt)) &&
-      pairp(tail(vt)) &&
-      al_equal(xaeUnbangTypeStr(head(vt)), "vec"))) {
-      return head(tail(vt));
     } else {
-      return null;
+      return xaeT18bInferColl(h, args, env, tpset, ctx);
     }
   } else if (env.has(h)) {
     return null;
@@ -3036,7 +3072,125 @@ function xaeT18bInferCall(h: string, args: unknown, env: unknown, tpset: unknown
   }
 }
 
-/** Infers the instantiated type of a struct or ADT constructor call `(make-Cached arg1 arg2)`. */
+/** Looks up the field type of keyword `klow` in a parsed `(record ...)` field list, wrapping optional fields when `wrap-opt`. */
+export function xaeT18bRecFty(fields: unknown, klow: string, wrapOpt: boolean): unknown {
+  if ((!pairp(fields))) {
+    return null;
+  } else if (al_equal(al_at(head(fields), 0n), klow)) {
+    if ((al_truthy(wrapOpt) && al_truthy(al_at(head(fields), 1n)))) {
+      return [sym("?"), al_at(head(fields), 2n)];
+    } else {
+      return al_at(head(fields), 2n);
+    }
+  } else {
+    return xaeT18bRecFty(tail(fields), klow, wrapOpt);
+  }
+}
+
+/** Extracts a lowercase keyword string from a literal `':k` or `:k` expression, or "". */
+// local
+function xaeT18bLitKw(e: unknown): string {
+  const k = (
+    (pairp(e) &&
+      symbolp(head(e)) &&
+      al_equal(stringDowncase(al_str(head(e))), "quote") &&
+      pairp(tail(e)) &&
+      (tail(tail(e)) === null))
+      ? head(tail(e))
+      : e
+  );
+  if ((symbolp(k) && (!(k === null)) && al_truthy(xaeT15KwSymP(stringDowncase(al_str(k)))))) {
+    return stringDowncase(al_str(k));
+  } else {
+    return "";
+  }
+}
+
+/** Infers element/container result type for standard collection read/update builtins after expanding aliases. */
+// local
+function xaeT18bInferColl(h: string, args: unknown, env: unknown, tpset: unknown, ctx: unknown): unknown {
+  if ((!pairp(args))) {
+    return null;
+  } else {
+    const ct0 = xaeT18bInferTy(head(args), env, tpset, ctx);
+    const ct = ((ct0 === null) ? null : xaeExpandType(ct0, al_at(ctx, 0n), tpset, new Map(), new Map()));
+    const ch = ((pairp(ct) && symbolp(head(ct)) && (!(head(ct) === null))) ? xaeUnbangTypeStr(head(ct)) : "");
+    if ((ct === null)) {
+      return null;
+    } else if ((al_equal(h, "car") ||
+      al_equal(h, "first") ||
+      al_equal(h, "list-head-or") ||
+      al_equal(h, "cadr"))) {
+      if (((al_equal(ch, "list") || al_equal(ch, "pair")) && pairp(tail(ct)))) {
+        return head(tail(ct));
+      } else {
+        return null;
+      }
+    } else if ((al_equal(h, "cdr") || al_equal(h, "rest") || al_equal(h, "cddr"))) {
+      if (al_equal(ch, "list")) {
+        return ct;
+      } else if ((al_equal(ch, "pair") && pairp(tail(tail(ct))))) {
+        return nth(2n, ct);
+      } else {
+        return null;
+      }
+    } else if ((al_equal(h, "at") ||
+      al_equal(h, "vec-ref") ||
+      al_equal(h, "vec-get-or") ||
+      al_equal(h, "elt") ||
+      al_equal(h, "nth") ||
+      al_equal(h, "pvec-ref") ||
+      al_equal(h, "pvec-get") ||
+      al_equal(h, "pvec-get-or"))) {
+      if (((al_equal(ch, "vec") || al_equal(ch, "vector") || al_equal(ch, "pvec") || al_equal(ch, "list")) &&
+        pairp(tail(ct)))) {
+        return head(tail(ct));
+      } else if (((al_equal(ch, "tuple") || al_equal(ch, "pair")) &&
+        pairp(tail(args)) &&
+        al_truthy(integerp(head(tail(args)))) &&
+        (head(tail(args)) >= 0n))) {
+        const slots = tail(ct);
+        if ((head(tail(args)) < xaeProperListLenLoop(slots, 0n))) {
+          return nth(head(tail(args)), slots);
+        } else {
+          return null;
+        }
+      } else {
+        return null;
+      }
+    } else if ((al_equal(h, "get") ||
+      al_equal(h, "map-get") ||
+      al_equal(h, "get-or") ||
+      al_equal(h, "map-get-or"))) {
+      const isOr = (al_equal(h, "get-or") || al_equal(h, "map-get-or"));
+      if ((al_equal(ch, "map") && pairp(tail(tail(ct))))) {
+        if (al_truthy(isOr)) {
+          return nth(2n, ct);
+        } else {
+          return [sym("?"), nth(2n, ct)];
+        }
+      } else if ((al_truthy(xaeT15RecordHeadP(ch)) && pairp(tail(args)))) {
+        const kw = xaeT18bLitKw(head(tail(args)));
+        if (al_equal(kw, "")) {
+          return null;
+        } else {
+          return xaeT18bRecFty(al_at(xaeT15ParseRecord(ct), 1n), kw, al_bool((!al_truthy(isOr))));
+        }
+      } else {
+        return null;
+      }
+    } else if ((al_equal(h, "vec-set") ||
+      al_equal(h, "pvec-set") ||
+      al_equal(h, "pvec-push") ||
+      al_equal(h, "put") ||
+      al_equal(h, "map-put"))) {
+      return ct0;
+    } else {
+      return null;
+    }
+  }
+}
+
 // local
 function xaeT18bInferCtor(crec: unknown, args: unknown, env: unknown, tpset: unknown, ctx: unknown): unknown {
   const sn = al_at(crec, 0n);
@@ -3434,10 +3588,132 @@ function xaeT18bAllConcTysP(xs: unknown, tpset: unknown): boolean {
   }
 }
 
-/** Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, `:where` calls, and nested `(dyn ...)`. */
+/** Conservatively shadows pattern-bound variable symbols in `env` so a match arm body never inherits a shadowed outer type. */
+// local
+function xaeT18bShadowPat(pat: unknown, env: unknown): unknown {
+  if ((symbolp(pat) && (!(pat === null)))) {
+    const s = stringDowncase(al_str(pat));
+    if ((al_equal(s, "_") || al_equal(s, "t") || al_equal(s, "nil") || al_truthy(xaeT15KwSymP(s)))) {
+      return env;
+    } else {
+      return mapPut(env, s, null);
+    }
+  } else if ((!(pairp(pat) && symbolp(head(pat)) && (!(head(pat) === null))))) {
+    return env;
+  } else {
+    const hn = stringDowncase(al_str(head(pat)));
+    if ((al_equal(hn, "quote") || al_equal(hn, "__xa_vec_lit"))) {
+      return env;
+    } else if ((al_equal(hn, ":") && pairp(tail(pat)))) {
+      return xaeT18bShadowPat(head(tail(pat)), env);
+    } else if (al_equal(hn, "record")) {
+      const it = xaeT18RecExtractItems(tail(pat), null, null);
+      return xaeT18bShadowPatList(tail(it), xaeT18bShadowPatList(head(it), env));
+    } else {
+      return xaeT18bShadowPatList(tail(pat), env);
+    }
+  }
+}
+
+/** Applies `xae-t18b-shadow-pat` across a list of sub-patterns or binder symbols. */
+// local
+function xaeT18bShadowPatList(ps: unknown, env: unknown): unknown {
+  if ((!pairp(ps))) {
+    return env;
+  } else {
+    return xaeT18bShadowPatList(tail(ps), xaeT18bShadowPat(head(ps), env));
+  }
+}
+
+/** Audits `if-some`/`when-some` bindings and branches in `xae-t18b-audit-expr`, peeling `(? T)` on bound values. */
+// local
+function xaeT18bAuditSome(h: string, args: unknown, env: unknown, tpset: unknown, effset: unknown, cns: unknown, wcons: unknown, ctx: unknown): boolean {
+  if ((!(pairp(args) && pairp(tail(args))))) {
+    return true;
+  } else {
+    const sp = xaeT18ParseSome(h, args);
+    const env2 = xaeT18bAuditSomeBnds(al_at(sp, 0n), env, tpset, effset, cns, wcons, ctx);
+    if (al_equal(h, "if-some")) {
+      xaeT18bAuditExpr(al_at(sp, 1n), env2, tpset, effset, cns, wcons, ctx);
+      if (al_truthy(al_at(sp, 2n))) {
+        return xaeT18bAuditExpr(al_at(sp, 3n), env, tpset, effset, cns, wcons, ctx);
+      } else {
+        return true;
+      }
+    } else {
+      return xaeT18bAuditExprs(al_at(sp, 1n), env2, tpset, effset, cns, wcons, ctx);
+    }
+  }
+}
+
+/** Audits sequential `if-some`/`when-some` bindings and extends `env` with non-nil inferred or declared types. */
+// local
+function xaeT18bAuditSomeBnds(bnds: unknown, env: unknown, tpset: unknown, effset: unknown, cns: unknown, wcons: unknown, ctx: unknown): unknown {
+  if ((!pairp(bnds))) {
+    return env;
+  } else {
+    const b = head(bnds);
+    const var_ = stringDowncase(al_str(al_at(b, 0n)));
+    const dty = al_at(b, 1n);
+    const init = al_at(b, 2n);
+    const _a = ((dty === null) ? true : xaeT18bAuditTyExpr(dty, al_at(ctx, 0n), tpset, effset));
+    const _e = xaeT18bAuditExpr(init, env, tpset, effset, cns, wcons, ctx);
+    const ity = ((!(dty === null)) ? dty : xaeT18bInferTy(init, env, tpset, ctx));
+    const nt = (
+      (pairp(ity) &&
+        symbolp(head(ity)) &&
+        (!(head(ity) === null)) &&
+        al_equal(stringDowncase(al_str(head(ity))), "?") &&
+        pairp(tail(ity)))
+        ? head(tail(ity))
+        : ity
+    );
+    return xaeT18bAuditSomeBnds(tail(bnds), mapPut(env, var_, nt), tpset, effset, cns, wcons, ctx);
+  }
+}
+
+/** Audits `if-match`/`when-match` scrutinee, pattern opacity, record defaults, and branches. */
+// local
+function xaeT18bAuditIfmatch(h: string, args: unknown, env: unknown, tpset: unknown, effset: unknown, cns: unknown, wcons: unknown, ctx: unknown): boolean {
+  if ((!(pairp(args) && pairp(tail(args)) && pairp(tail(tail(args)))))) {
+    return true;
+  } else {
+    const sp = xaeT18ParseIfmatch(h, args);
+    const pat = al_at(sp, 0n);
+    const scrut = al_at(sp, 1n);
+    const _s = xaeT18bAuditExpr(scrut, env, tpset, effset, cns, wcons, ctx);
+    const sty = xaeT18bInferTy(scrut, env, tpset, ctx);
+    const _op = xaeT18bChkPatOpaque(pat, sty, 1n, al_at(ctx, 0n), tpset, ctx);
+    const _df = xaeT18WalkPatDflts(
+      pat,
+      ((de) => {
+        return xaeT18bAuditExpr(de, env, tpset, effset, cns, wcons, ctx);
+      })
+    );
+    const env2 = xaeT18bShadowPat(pat, env);
+    if (al_equal(h, "if-match")) {
+      xaeT18bAuditExpr(al_at(sp, 2n), env2, tpset, effset, cns, wcons, ctx);
+      if (al_truthy(al_at(sp, 3n))) {
+        return xaeT18bAuditExpr(al_at(sp, 4n), env, tpset, effset, cns, wcons, ctx);
+      } else {
+        return true;
+      }
+    } else {
+      return xaeT18bAuditExprs(al_at(sp, 2n), env2, tpset, effset, cns, wcons, ctx);
+    }
+  }
+}
+
+/** Walks one expression checking `(pack-dyn ...)`, forged `(vec '|__struct_ dyn:...| ...)`, opacity, `:where` calls, and nested `(dyn ...)`. */
 // local
 function xaeT18bAuditExpr(e: unknown, env: unknown, tpset: unknown, effset: unknown, cns: unknown, wcons: unknown, ctx: unknown): boolean {
-  if ((!(pairp(e) && al_truthy(xaeProperListP(e))))) {
+  if (vecp(e)) {
+    if (al_truthy(xaeT18bHasForgedDynP(e))) {
+      return xaeRaise("Type error: dyn values are built only by pack-dyn");
+    } else {
+      return true;
+    }
+  } else if ((!(pairp(e) && al_truthy(xaeProperListP(e))))) {
     return true;
   } else {
     const hd = head(e);
@@ -3446,8 +3722,14 @@ function xaeT18bAuditExpr(e: unknown, env: unknown, tpset: unknown, effset: unkn
       return xaeT18bAuditExprs(e, env, tpset, effset, cns, wcons, ctx);
     } else {
       const h = stringDowncase(al_str(hd));
-      if ((al_equal(h, "quote") || al_equal(h, "quasiquote") || al_equal(h, "__xa_vec_lit"))) {
+      if ((al_equal(h, "quote") || al_equal(h, "quasiquote"))) {
         return true;
+      } else if (al_equal(h, "__xa_vec_lit")) {
+        if (al_truthy(xaeT18bHasForgedDynP(args))) {
+          return xaeRaise("Type error: dyn values are built only by pack-dyn");
+        } else {
+          return true;
+        }
       } else if (al_equal(h, "pack-dyn")) {
         return xaeT18bAuditPackDyn(args, env, tpset, effset, cns, wcons, ctx);
       } else if ((al_equal(h, "vec") &&
@@ -3487,15 +3769,21 @@ function xaeT18bAuditExpr(e: unknown, env: unknown, tpset: unknown, effset: unkn
         }
       } else if (al_equal(h, "match")) {
         if (pairp(args)) {
-          xaeT18bAuditExpr(head(args), env, tpset, effset, cns, wcons, ctx);
-          return xaeT18bAuditMatchCls(tail(args), env, tpset, effset, cns, wcons, ctx);
+          const _s = xaeT18bAuditExpr(head(args), env, tpset, effset, cns, wcons, ctx);
+          const sty = xaeT18bInferTy(head(args), env, tpset, ctx);
+          return xaeT18bAuditMatchCls(tail(args), sty, 1n, env, tpset, effset, cns, wcons, ctx);
         } else {
           return true;
         }
       } else if (al_equal(h, "recv-match")) {
-        return xaeT18bAuditMatchCls(args, env, tpset, effset, cns, wcons, ctx);
+        return xaeT18bAuditMatchCls(args, null, 1n, env, tpset, effset, cns, wcons, ctx);
+      } else if ((al_equal(h, "if-some") || al_equal(h, "when-some"))) {
+        return xaeT18bAuditSome(h, args, env, tpset, effset, cns, wcons, ctx);
+      } else if ((al_equal(h, "if-match") || al_equal(h, "when-match"))) {
+        return xaeT18bAuditIfmatch(h, args, env, tpset, effset, cns, wcons, ctx);
       } else {
         xaeT18bAuditExprs(args, env, tpset, effset, cns, wcons, ctx);
+        xaeT18bChkBiOpaque(h, args, env, tpset, ctx);
         if (((!env.has(h)) && (al_at(ctx, 1n)).has(h))) {
           return xaeT18bAuditWhereCall(h, ((al_at(ctx, 1n)).get(h) ?? null), args, env, tpset, ctx);
         } else {
@@ -3591,28 +3879,37 @@ function xaeT18bAuditCaseCls(cls: unknown, env: unknown, tpset: unknown, effset:
   }
 }
 
-/** Audits `match` / `recv-match` clause guards and bodies. */
+/** Audits `match` / `recv-match` clause patterns (for dyn opacity), record defaults, guards, and bodies. */
 // local
-function xaeT18bAuditMatchCls(cls: unknown, env: unknown, tpset: unknown, effset: unknown, cns: unknown, wcons: unknown, ctx: unknown): boolean {
+function xaeT18bAuditMatchCls(cls: unknown, sty: unknown, armIdx: bigint, env: unknown, tpset: unknown, effset: unknown, cns: unknown, wcons: unknown, ctx: unknown): boolean {
   if ((!pairp(cls))) {
     return true;
   } else {
     const cl = head(cls);
     if (pairp(cl)) {
+      const pat = head(cl);
+      const _op = xaeT18bChkPatOpaque(pat, sty, armIdx, al_at(ctx, 0n), tpset, ctx);
+      const _df = xaeT18WalkPatDflts(
+        pat,
+        ((de) => {
+          return xaeT18bAuditExpr(de, env, tpset, effset, cns, wcons, ctx);
+        })
+      );
+      const aenv = xaeT18bShadowPat(pat, env);
       const rest = tail(cl);
       if ((pairp(rest) &&
         symbolp(head(rest)) &&
         al_equal(stringDowncase(al_str(head(rest))), ":when") &&
         pairp(tail(rest)))) {
-        xaeT18bAuditExpr(head(tail(rest)), env, tpset, effset, cns, wcons, ctx);
-        xaeT18bAuditExprs(tail(tail(rest)), env, tpset, effset, cns, wcons, ctx);
+        xaeT18bAuditExpr(head(tail(rest)), aenv, tpset, effset, cns, wcons, ctx);
+        xaeT18bAuditExprs(tail(tail(rest)), aenv, tpset, effset, cns, wcons, ctx);
       } else {
-        xaeT18bAuditExprs(rest, env, tpset, effset, cns, wcons, ctx);
+        xaeT18bAuditExprs(rest, aenv, tpset, effset, cns, wcons, ctx);
       }
     } else {
       true;
     }
-    return xaeT18bAuditMatchCls(tail(cls), env, tpset, effset, cns, wcons, ctx);
+    return xaeT18bAuditMatchCls(tail(cls), sty, al_wrap((armIdx + 1n)), env, tpset, effset, cns, wcons, ctx);
   }
 }
 
@@ -3652,13 +3949,15 @@ function xaeT18bAuditDef(f: unknown, extraTpset: unknown, extraEffset: unknown, 
     const rem = (al_truthy(hasCap) ? tail(after1) : after1);
     const cinfo = xaeSplitContractsLoop(rem, null, null, null);
     const env0 = xaeT18bBindParamsEnv(ps, new Map());
+    const fnm = stringDowncase(al_str(al_at(hinfo, 0n)));
+    const ctx1 = mapPut(ctx, 4n, fnm);
     xaeT18bAuditParamTys(ps, smap, tpset, effset);
     if (al_truthy(hasRet)) {
       xaeT18bAuditTyExpr(head(tail(after)), smap, tpset, effset);
     } else {
       true;
     }
-    return xaeT18bAuditExprs(al_at(cinfo, 3n), env0, tpset, effset, cns, wcons, ctx);
+    return xaeT18bAuditExprs(al_at(cinfo, 3n), env0, tpset, effset, cns, wcons, ctx1);
   }
 }
 

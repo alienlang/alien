@@ -95,7 +95,8 @@ fn xar_t18_variants(vs: Val, owner: Val, index: HashMap<Val, Val>, acc: Val) -> 
     }
 }
 
-/// Keep raw aliases and nominal declarations available before target erasure.
+/// Keep raw aliases and nominal declarations available before target erasure; a parameterized `data` or `struct`
+/// header `(Box a)` is indexed under its constructor name, so typed matches over its variants keep their fallthrough.
 // local
 fn xar_t18_aliases(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     if (!pairp(forms)) {
@@ -103,7 +104,8 @@ fn xar_t18_aliases(forms: Val, acc: HashMap<Val, Val>) -> HashMap<Val, Val> {
     } else {
         let f = head(forms);
         let h = (if pairp(f) { head(f) } else { None });
-        let name = (if pairp(f) { head(tail(f)) } else { None });
+        let raw = (if pairp(f) { head(tail(f)) } else { None });
+        let name = (if (pairp(raw) && (!(al_eq(h, sym("type")))) && symbolp(head(raw))) { head(raw) } else { raw });
         xar_t18_aliases(tail(forms), (if (al_eq(h, sym("type")) && symbolp(name)) { map_put(acc, name, nth(2, f)) } else { (if (al_eq(h, sym("data")) && symbolp(name)) { xar_t18_variants(tail(tail(f)), name, acc, None) } else { (if ((al_eq(h, sym("struct")) || al_eq(h, sym("defstruct"))) && symbolp(name)) { map_put(acc, concat("struct:", name.to_string()), true) } else { acc }) }) }))
     }
 }
@@ -325,6 +327,10 @@ fn xar_t18_type_test(ty: Val, v: Val, aliases: HashMap<Val, Val>, seen: HashMap<
         xar_t18_kind(ty, v)
     } else if al_eq(head(ty), sym("quote")) {
         xar_t18_equal(v, ty)
+    } else if (symbolp(head(ty)) && aliases.contains_key(concat("data:", head(ty).to_string()))) {
+        xar_t18_nominal_any(aliases.get(concat("data:", head(ty).to_string())), v, None)
+    } else if (symbolp(head(ty)) && aliases.contains_key(concat("struct:", head(ty).to_string()))) {
+        xar_t18_op(sym("__xar_t18_nominal"), vec![head(ty), v])
     } else if al_eq(head(ty), sym("?")) {
         vec![sym("or"), xar_t18_kind(None, v), xar_t18_type_test(head(tail(ty)), v, aliases, seen, lang)]
     } else if al_eq(head(ty), sym("or")) {

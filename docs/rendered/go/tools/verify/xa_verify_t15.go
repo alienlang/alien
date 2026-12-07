@@ -377,7 +377,8 @@ func xanT15SubstSym(e any, from any, to_2 any) any {
 	}
 }
 
-// True when a type (through plain aliases) contains a record anywhere below a container head.
+// True when a type (through plain aliases) contains a record anywhere below a container head (a quoted singleton
+// symbol `'circle` is a literal, never a type reference, even when it case-folds to an alias name).
 // local
 func xanT15NestedRecP(ty any, rc any, top bool, depth int64) bool {
 	if (depth > 64) {
@@ -388,6 +389,8 @@ func xanT15NestedRecP(ty any, rc any, top bool, depth int64) bool {
 		s := stringDowncase(alStr(ty))
 		return (((!alTruthy(top)) && alHas(alAt(rc, 0), s)) ||
 			((!alTruthy(top)) && alTruthy(stringEqAt(s, 0, xanT15RecPfx()))))
+	} else if (pairp(ty) && alEq(alHead(ty), alSym("quote"))) {
+		return nil
 	} else if (pairp(ty) && alTruthy(xanProperListP(ty))) {
 		return xanT15NestedRecListP(alTail(ty), rc, depth)
 	} else {

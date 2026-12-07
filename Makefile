@@ -976,14 +976,14 @@ verify-crypto-lean: build/alien-compiler build/alien build/alien-lean build/alie
 #      + hand-edited Field25519, ML-DSA, P-256 and ChaCha20/GHASH provenance negatives and the five live
 #      extraction drift checks (check-{mldsa,p256,crypto,aes-poly,chacha-ghash}-extraction.aln --check)
 #      (FAILS without lean).
-#   2. `tests/run_exp_pkg_test.aln crypto` (15 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
-#      SLH-DSA/HPKE, JWKS, P-256 fast path, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
+#   2. `tests/run_exp_pkg_test.aln crypto` (16 zero-cap compiles + exp.crypto, scalar25519, ML-KEM, ML-DSA,
+#      SLH-DSA/HPKE, JWKS, P-256 fast path, crypto_safe, Wycheproof/ACVP, Wycheproof corpus, ACVP PQC KATs, SHA-256 and
 #      SHA-512 HW parity, linked dudect smoke across -O1/-O2/GC64K/AArch64).
 #   3. Remaining tests/crypto/*_test.aln (bitsliced AES CT, OS CSPRNG/SecretBuf, HW AEAD v2 via its driver with
 #      ALIEN_NO_HW_AEAD=1 and qemu-aarch64, ML-DSA X.509 / SSH PQ KEX with live OpenSSL and ssh-keygen,
-#      SCRAM-SHA-256).
+#      SCRAM-SHA-256, crypto_safe compile-time misuse rejection + GCM-SIV CT-taint audit).
 #   4. dudect positive control (`ct_dudect_harness.aln`).
-#   5. All 6 OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.py`, PYTHON3 default /usr/bin/python3).
+#   5. All 7 OpenSSL 3.5+ differential drivers (`tests/crypto/diff_*.py`, PYTHON3 default /usr/bin/python3).
 #   6. Two-level CT-taint verifier (`alien-ir-verify --ct-check` via `tests/crypto/ct_taint_test.aln`) and the
 #      machine-code audit of every hand-emitted crypto leaf (`alien-ir-verify --ct-leaf` via
 #      `tests/crypto/ct_leaf_audit_test.aln`).
