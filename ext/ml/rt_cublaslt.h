@@ -2087,6 +2087,7 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
     RtLtEntry *oldest = NULL;
     RtLtEntry *hit = lt ? rt_lt_cache_lookup(lt, key, &oldest) : NULL;
     if (!hit && st->cu.is_capturing) {
+        rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CAPTURE");
         snprintf(errbuf, errsz, "cuBLASLt shape is cold; prepare or run it before CUDA Graph capture");
         return -1;
@@ -2097,6 +2098,7 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
         if (st->cu.is_capturing) {
             transpose = rt_lt_claim_graph_transpose(st, bytes);
             if (!transpose) {
+                rt_cgraph_mark_failed(st);
                 strcpy(errcode, "ERR_CAPTURE");
                 snprintf(errbuf, errsz, "cuBLASLt transpose scratch is cold; prepare it before capture");
                 return -1;
@@ -2126,6 +2128,7 @@ static int rt_cublaslt_try_dispatch(RtState *st, const char *verb, char **toks, 
 
     if (st->cu.is_capturing && hit->workspace_size && !hit->has_no_workspace_algo &&
         !rt_lt_claim_graph_workspace(st)) {
+        rt_cgraph_mark_failed(st);
         strcpy(errcode, "ERR_CAPTURE");
         snprintf(errbuf, errsz, "cuBLASLt graph workspace is cold; prepare it before capture");
         return -1;
