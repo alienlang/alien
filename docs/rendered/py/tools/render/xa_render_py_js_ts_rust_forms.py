@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 77 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 90 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -858,6 +858,220 @@ def xar_stmts_any_need_block_p(xs, wrap_arena):
     else:
         return xar_stmts_any_need_block_p(tail(xs), wrap_arena)
 
+# Return true when B is a valid 2-element `(var expr)` binding pair with a binder symbol.
+# local
+def xar_monadic_pair_bnd_p(b) -> bool:
+    return (
+        pairp(b) and
+        (
+            pairp(tail(b)) and
+            (
+                al_bool((tail(tail(b)) is None)) and
+                (
+                    symbolp(head(b)) and
+                    (al_bool((not (head(b) is None))) and al_bool((not al_eq(head(b), True))))
+                )
+            )
+        )
+    )
+
+# Return true when BNDS is a proper list of valid `(var expr)` binding pairs.
+# local
+def xar_monadic_pair_bnds_p(bnds) -> bool:
+    if (bnds is None):
+        return True
+    elif (pairp(bnds) and al_truthy(xar_monadic_pair_bnd_p(head(bnds)))):
+        return xar_monadic_pair_bnds_p(tail(bnds))
+    else:
+        return None
+
+# Parse `(let-result|let-some [(C1 C2)] ((v e) ...) body...)`, returning `(values ok bnds body)`.
+# local
+def xar_monadic_parse_adt_let(args):
+    if (not pairp(args)):
+        return (None, None, None)
+    else:
+        a0 = head(args)
+        rem = tail(args)
+        has_ctors = (
+            pairp(a0) and
+            (
+                pairp(tail(a0)) and
+                (
+                    al_bool((tail(tail(a0)) is None)) and
+                    (
+                        symbolp(head(a0)) and
+                        (
+                            al_bool((not (head(a0) is None))) and
+                            (
+                                al_bool((not al_eq(head(a0), True))) and
+                                (
+                                    symbolp(head(tail(a0))) and
+                                    (al_bool((not (head(tail(a0)) is None))) and al_bool((not al_eq(head(tail(a0)), True))))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+        if al_truthy(has_ctors):
+            if (pairp(rem) and
+                pairp(tail(rem)) and
+                al_truthy(xar_proper_list_p(tail(rem))) and
+                al_truthy(xar_monadic_pair_bnds_p(head(rem)))):
+                return (True, head(rem), tail(rem))
+            else:
+                return (None, None, None)
+        elif (pairp(rem) and al_truthy(xar_proper_list_p(rem)) and al_truthy(xar_monadic_pair_bnds_p(a0))):
+            return (True, a0, rem)
+        else:
+            return (None, None, None)
+
+# Parse bare or module-qualified `os-let`, `os-try`, `let-result`, or `let-some` forms into `(values kind pfx bnds body)`.
+# local
+def xar_monadic_parse(expr):
+    if (not (pairp(expr) and symbolp(head(expr)))):
+        return ("", "", None, None)
+    else:
+        pfx, bare = xar_bare_head(str(head(expr)))
+        args = tail(expr)
+        if al_equal(bare, "os-let"):
+            if (pairp(args) and
+                pairp(tail(args)) and
+                al_truthy(xar_proper_list_p(tail(args))) and
+                al_truthy(xar_monadic_pair_bnds_p(head(args)))):
+                return ("os-let", pfx, head(args), tail(args))
+            else:
+                return ("", "", None, None)
+        elif al_equal(bare, "os-try"):
+            if (pairp(args) and
+                pairp(tail(args)) and
+                al_truthy(xar_proper_list_p(tail(args))) and
+                al_truthy(xar_monadic_pair_bnd_p(head(args)))):
+                return ("os-try", pfx, [head(args)], tail(args))
+            else:
+                return ("", "", None, None)
+        elif al_truthy(xar_str_eq2(bare, "let-result", "let-some")):
+            ok, bnds, body = xar_monadic_parse_adt_let(args)
+            if al_truthy(ok):
+                return (bare, pfx, bnds, body)
+            else:
+                return ("", "", None, None)
+        else:
+            return ("", "", None, None)
+
+# Return true when EXPR is a structurally valid bare or qualified `os-let`/`os-try`/`let-result`/`let-some` form.
+def xar_monadic_form_p(expr) -> bool:
+    kind, _pfx, _bnds, _body = xar_monadic_parse(expr)
+    return al_bool((al_len(kind) > 0))
+
+# Format the optional module qualifier prefix (`os::` in Rust, `os.` in Py/JS/TS, or `""` if bare).
+# local
+def xar_monadic_qual(pfx: str, env, lang: str) -> str:
+    if al_num_eq(al_len(pfx), 0):
+        return ""
+    else:
+        al = (None if (env is None) else xar_env_aliases(env))
+        ts_al = (
+            al.get(("__ts_alias_" + string_downcase(pfx)))
+            if (al_equal(lang, "ts") and (not (al is None)))
+            else None
+        )
+        q = (ts_al if (not (ts_al is None)) else xar_fmt_mod_path(pfx, lang, xar_env_kw(env)))
+        return (q + ("::" if al_equal(lang, "rust") else "."))
+
+# Wrap one rendered monadic RHS expression for `os-let`, `os-try`, `let-result`, or `let-some`.
+# local
+def xar_monadic_wrap_rhs(kind: str, qual: str, rstr: str, lang: str) -> str:
+    if al_equal(kind, "os-let"):
+        return (qual + ("osStep(" if al_truthy(xar_is_camel(lang)) else "os_step(") + rstr + ")")
+    elif al_equal(kind, "os-try"):
+        return (qual + ("osTry(" if al_truthy(xar_is_camel(lang)) else "os_try(") + rstr + ")")
+    elif al_equal(lang, "rust"):
+        needs_p = al_or(
+            (string_eq_at(rstr, 0, "if ") if (al_len(rstr) >= 3) else None),
+            lambda: (al_bool((al_len(rstr) > 0)) and al_bool(al_num_eq(al_at(rstr, 0), 45)))
+        )
+        if al_truthy(needs_p):
+            return ("(" + rstr + ")?")
+        else:
+            return (rstr + "?")
+    elif al_equal(kind, "let-result"):
+        return (("unwrapOk(" if al_truthy(xar_is_camel(lang)) else "unwrap_ok(") + rstr + ")")
+    else:
+        return (("unwrapSome(" if al_truthy(xar_is_camel(lang)) else "unwrap_some(") + rstr + ")")
+
+# Allocate a sequential monadic binder, keeping `_` unrenamed in Python/Rust while deduplicating in JS/TS.
+# local
+def xar_monadic_alloc_var(vsym, env, lang: str):
+    dedup = (
+        None
+        if (symbolp(vsym) and al_equal(str(vsym), "_") and (not al_truthy(xar_str_eq2(lang, "js", "ts"))))
+        else True
+    )
+    return xar_env_alloc_wild(vsym, env, lang, dedup)
+
+# Emit the one-line explanatory comment heading a flattened monadic binding block.
+# local
+def xar_monadic_comment(kind: str, pad: str, lang: str) -> str:
+    pfx = ("# " if al_equal(lang, "py") else "// ")
+    if al_equal(kind, "os-let"):
+        return (pad + pfx + "os-let: sequential kernel requests (exits 1 on capability denial)\n")
+    elif al_equal(kind, "let-result"):
+        return (pad + pfx + "let-result: short-circuits on Err\n")
+    elif al_equal(kind, "let-some"):
+        return (pad + pfx + "let-some: short-circuits on None\n")
+    else:
+        return ""
+
+# Sequentially bind monadic `(var rhs)` pairs in `env` at indentation level `lvl`.
+# local
+def xar_monadic_emit_loop(bnds, kind: str, qual: str, lvl: int, env, stbl, lang: str, acc):
+    if (bnds is None):
+        return (env, bytes_concat(reverse(acc)))
+    else:
+        b = head(bnds)
+        vsym = head(b)
+        rhs = head(tail(b))
+        rstr = xar_render_expr(rhs, env, stbl, lang)
+        wrapped = xar_monadic_wrap_rhs(kind, qual, rstr, lang)
+        nm, env2 = xar_monadic_alloc_var(vsym, env, lang)
+        pad = xar_lang_indent(lang, lvl)
+        line = xar_emit_let_line(nm, wrapped, None, None, pad, lang)
+        return xar_monadic_emit_loop(tail(bnds), kind, qual, lvl, env2, stbl, lang, cons(line, acc))
+
+# Flatten `os-let`, `os-try`, `let-result`, or `let-some` into sequential statements at level `lvl`.
+# local
+def xar_render_monadic_stmt(expr, mode, lvl: int, env, stbl, lang: str, acc):
+    kind, pfx, bnds, body = xar_monadic_parse(expr)
+    qual = xar_monadic_qual(pfx, env, lang)
+    pad = xar_lang_indent(lang, lvl)
+    cmt = ("" if (bnds is None) else xar_monadic_comment(kind, pad, lang))
+    env2, bstr = xar_monadic_emit_loop(bnds, kind, qual, lvl, env, stbl, lang, None)
+    hdr = (cmt + bstr)
+    return xar_render_stmts(body, mode, lvl, env2, stbl, lang, (acc if al_num_eq(al_len(hdr), 0) else cons(hdr, acc)))
+
+# Lower expression-position monadic bindings in Python into nested immediately invoked lambdas.
+# local
+def xar_py_monadic_expr_loop(bnds, kind: str, qual: str, body, env, stbl):
+    if (bnds is None):
+        return xar_render_progn_expr(body, env, stbl, "py")
+    else:
+        b = head(bnds)
+        vsym = head(b)
+        rhs = head(tail(b))
+        rstr = xar_render_expr(rhs, env, stbl, "py")
+        wrapped = xar_monadic_wrap_rhs(kind, qual, rstr, "py")
+        nm, env2 = xar_env_alloc_wild(vsym, env, "py", True)
+        inner = xar_py_monadic_expr_loop(tail(bnds), kind, qual, body, env2, stbl)
+        return xar_py_fmt_iife_lambda(nm, inner, wrapped)
+
+# Lower expression-position `os-let`/`os-try`/`let-result`/`let-some` in Python via nested lambdas.
+def xar_py_monadic_expr(expr, env, stbl):
+    kind, pfx, bnds, body = xar_monadic_parse(expr)
+    return xar_py_monadic_expr_loop(bnds, kind, xar_monadic_qual(pfx, env, "py"), body, env, stbl)
+
 # Return true when a non-tail statement emits block-level local declarations that need `{ ... }`
 # scoping in brace-delimited targets (JS/TS/Rust/Go) to avoid duplicate bindings across siblings.
 def xar_stmt_needs_block_p(expr, wrap_arena):
@@ -871,7 +1085,8 @@ def xar_stmt_needs_block_p(expr, wrap_arena):
             al_equal(hn, "->>") or
             al_equal(hn, "match") or
             al_equal(hn, "case") or
-            al_equal(hn, "recv-match")):
+            al_equal(hn, "recv-match") or
+            al_truthy(xar_monadic_form_p(expr))):
             return True
         elif al_equal(hn, "progn"):
             return xar_stmts_any_need_block_p(tail(expr), wrap_arena)
@@ -1011,6 +1226,8 @@ def xar_render_stmts(stmts, mode, lvl, env, stbl, lang, acc):
                 vals = xar_render_expr_list(args, env, stbl, lang, None)
                 vstr = (head(vals) if al_num_eq(xar_proper_list_len(vals), 1) else (("[" + string_join(vals, ", ") + "]") if al_truthy(xar_str_eq2(lang, "js", "ts")) else ("()" if al_num_eq(xar_proper_list_len(vals), 0) else ("(" + string_join(vals, ", ") + ")"))))
                 return bytes_concat(reverse(cons(xar_emit_ret_str(vstr, mode, lvl, lang), acc)))
+            elif ((xar_env_rmap(env).get(hn) is None) and al_truthy(xar_monadic_form_p(cur))):
+                return xar_render_monadic_stmt(cur, mode, lvl, env, stbl, lang, acc)
             else:
                 estr = xar_render_expr(cur, env, stbl, lang)
                 return bytes_concat(reverse(cons(xar_emit_ret_str(estr, mode, lvl, lang), acc)))

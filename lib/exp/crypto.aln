@@ -81,6 +81,15 @@
       ((fx>= rem 8) (zero-bytes-loop (fx- rem 8) (cons (bytes-u64 0) acc)))
       (t (bytes-concat (cons (sub (bytes-u64 0) 0 rem) acc)))))
 
+  ;; Append n zero 32-bit words to sb.
+  (def- zero-words ((sb !strbuf) (n i64)) -> !strbuf
+    (if (fx<= n 0) sb (zero-words (strbuf-push-u32! sb 0) (fx- n 1))))
+
+  ;; The 64 zero bytes a single ChaCha20 keystream block is XORed onto, built without lists or concatenation so the
+  ;; block path stays within audited constant-time helpers.
+  (def- zero-block64 () -> str
+    (strbuf-to-str (zero-words (strbuf-new 64) 16)))
+
   ;; Return an n-byte string of zero bytes (empty when n <= 0).
   (def- zero-bytes ((n i64)) -> str
     (cond
@@ -918,7 +927,7 @@
       (strbuf-to-str
         (chacha20-core 10 1634760805 857760878 2036477234 1797285236
           k0 k1 k2 k3 k4 k5 k6 k7 ctr n0 n1 n2
-          k0 k1 k2 k3 k4 k5 k6 k7 ctr n0 n1 n2 (zero-bytes 64) 0 64 (strbuf-new 64)))))
+          k0 k1 k2 k3 k4 k5 k6 k7 ctr n0 n1 n2 (zero-block64) 0 64 (strbuf-new 64)))))
 
   ;; Validate ChaCha20 key/nonce sizes, u32 counter range, and absence of 32-bit block counter wrap.
   (def- chacha20-check-inputs ((key str) (ctr i64) (nonce str) (data-len i64)) -> (res/Result bool str)
@@ -968,7 +977,7 @@
                    (blk (strbuf-to-str
                           (chacha20-core 10 1634760805 857760878 2036477234 1797285236
                             k0 k1 k2 k3 k4 k5 k6 k7 tail-ctr n0 n1 n2
-                            k0 k1 k2 k3 k4 k5 k6 k7 tail-ctr n0 n1 n2 (zero-bytes 64) 0 64 (strbuf-new 64)))))
+                            k0 k1 k2 k3 k4 k5 k6 k7 tail-ctr n0 n1 n2 (zero-block64) 0 64 (strbuf-new 64)))))
               (chacha20-xor-tail data full-end blk 0 tail-rem buf1)))))))
 
   ;; Encrypt or decrypt data with RFC 8439 ChaCha20 starting at 32-bit block counter.
@@ -1045,8 +1054,13 @@
            (f0 (fx+ (u32 (fxor c0 (fxshl c1 26))) (bytes-u32-at key 16)))
            (f1 (fx+ (fx+ (u32 (fxor (fxshr c1 6) (fxshl c2 20))) (bytes-u32-at key 20)) (fxshr f0 32)))
            (f2 (fx+ (fx+ (u32 (fxor (fxshr c2 12) (fxshl c3 14))) (bytes-u32-at key 24)) (fxshr f1 32)))
-           (f3 (fx+ (fx+ (u32 (fxor (fxshr c3 18) (fxshl c4 8))) (bytes-u32-at key 28)) (fxshr f2 32))))
-      (cat (bytes-u32 f0) (bytes-u32 f1) (bytes-u32 f2) (bytes-u32 f3))))
+           (f3 (fx+ (fx+ (u32 (fxor (fxshr c3 18) (fxshl c4 8))) (bytes-u32-at key 28)) (fxshr f2 32)))
+           ((sb !strbuf) (strbuf-new 16))
+           ((sb !strbuf) (strbuf-push-u32! sb f0))
+           ((sb !strbuf) (strbuf-push-u32! sb f1))
+           ((sb !strbuf) (strbuf-push-u32! sb f2))
+           ((sb !strbuf) (strbuf-push-u32! sb f3)))
+      (strbuf-to-str sb)))
 
   ;; Emit one full 16-byte Poly1305 multiply-accumulate-reduce step using 3 word loads (u56, u56, u32) at msg[off..off+16).
   (defmacro poly1305-step16 (msg off body)

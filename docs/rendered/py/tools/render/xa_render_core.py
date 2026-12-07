@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 161 fns, 0 structs | 6 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 6 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -388,6 +388,82 @@ def xar_fmt_delim(open: str, close: str, items: XarStrList, unit: str, trail: bo
         return (open + "\n" + xar_fmt_delim_items_loop(items, unit, trail, None) + close)
     else:
         return (open + string_join(items, ", ") + close)
+
+# Scan bytes of a rendered token to reject whitespace, commas, semicolons, and bracket delimiters.
+# local
+def xar_simple_scalar_atom_loop(s: str, i: int, n: int) -> bool:
+    if (i >= n):
+        return True
+    else:
+        cc = al_at(s, i)
+        if (al_num_eq(cc, 10) or
+            al_num_eq(cc, 13) or
+            al_num_eq(cc, 9) or
+            al_num_eq(cc, 32) or
+            al_num_eq(cc, 40) or
+            al_num_eq(cc, 41) or
+            al_num_eq(cc, 44) or
+            al_num_eq(cc, 59) or
+            al_num_eq(cc, 91) or
+            al_num_eq(cc, 93) or
+            al_num_eq(cc, 123) or
+            al_num_eq(cc, 125)):
+            return None
+        else:
+            return xar_simple_scalar_atom_loop(s, al_wrap((i + 1)), n)
+
+# True when S is a short (1..24 byte), single-line scalar token free of delimiters and whitespace.
+def xar_simple_scalar_atom_p(s: str) -> bool:
+    n = al_len(s)
+    return ((xar_simple_scalar_atom_loop(s, 0, n) if (n <= 24) else None) if (n > 0) else None)
+
+# True when every rendered item in ITEMS satisfies `xar-simple-scalar-atom-p`.
+# local
+def xar_all_simple_scalar_atoms_p(items: XarStrList) -> bool:
+    if (items is None):
+        return True
+    elif al_truthy(xar_simple_scalar_atom_p(head(items))):
+        return xar_all_simple_scalar_atoms_p(tail(items))
+    else:
+        return None
+
+# Pack short scalar items onto indented lines up to PLIM columns per line, preserving commas and trailing-comma policy.
+# local
+def xar_fmt_delim_packed_loop(items: XarStrList, unit: str, trail: bool, plim: int, ulen: int, cur: XarStrList, cur_len: int, lines: XarStrList) -> str:
+    if (items is None):
+        if (cur is None):
+            return bytes_concat(reverse(lines))
+        else:
+            last_line = (unit + string_join(reverse(cur), ", ") + (",\n" if al_truthy(trail) else "\n"))
+            return bytes_concat(reverse(cons(last_line, lines)))
+    else:
+        it = head(items)
+        rem = tail(items)
+        ilen = al_len(it)
+        comma_len = (1 if ((not (rem is None)) or al_truthy(trail)) else 0)
+        if (cur is None):
+            return xar_fmt_delim_packed_loop(rem, unit, trail, plim, ulen, cons(it, None), al_wrap((ulen + ilen)), lines)
+        else:
+            cand_len = al_wrap((cur_len + al_wrap((2 + ilen))))
+            if (al_wrap((cand_len + comma_len)) <= plim):
+                return xar_fmt_delim_packed_loop(rem, unit, trail, plim, ulen, cons(it, cur), cand_len, lines)
+            else:
+                line = (unit + string_join(reverse(cur), ", ") + ",\n")
+                return xar_fmt_delim_packed_loop(rem, unit, trail, plim, ulen, cons(it, None), al_wrap((ulen + ilen)), cons(line, lines))
+
+# Format OPEN + ITEMS + CLOSE like `xar-fmt-delim`, packing 4+ short scalar items onto compact wrapped lines.
+def xar_fmt_delim_packed(open: str, close: str, items: XarStrList, unit: str, trail: bool, limit: int) -> str:
+    if (items is None):
+        return (open + close)
+    elif ((tail(items) is None) and (string_find(head(items), "\n", 0) < 0)):
+        return (open + head(items) + close)
+    elif (not al_truthy(xar_list_needs_wrap_p(items, al_wrap((al_len(open) + al_len(close))), limit))):
+        return (open + string_join(items, ", ") + close)
+    elif ((xar_proper_list_len(items) >= 4) and al_truthy(xar_all_simple_scalar_atoms_p(items))):
+        plim = (80 if (limit > 80) else limit)
+        return (open + "\n" + xar_fmt_delim_packed_loop(items, unit, trail, plim, al_len(unit), None, 0, None) + close)
+    else:
+        return (open + "\n" + xar_fmt_delim_items_loop(items, unit, trail, None) + close)
 
 # Render wrapped binary-operator operands with trailing OP and no newline before `)` so Go ASI, JS/TS, Rust, Python, and Erlang all parse cleanly.
 def xar_fmt_bin_chain_loop(parts: XarStrList, op: str, unit: str, first: bool, acc: XarStrList) -> str:
@@ -1278,6 +1354,15 @@ def xar_core_m_sym_slash(raw, n):
         return -1
     else:
         return xar_last_slash_loop(raw, 0, n, -1)
+
+# Split an optional `alias/` qualifier from head symbol HN, returning `(values prefix bare)` with `""` when unqualified.
+def xar_bare_head(hn: str):
+    n = al_len(hn)
+    sl = xar_core_m_sym_slash(hn, n)
+    if ((sl > 0) and (al_wrap((sl + 1)) < n)):
+        return (al_sub(hn, 0, sl), al_sub(hn, al_wrap((sl + 1)), n))
+    else:
+        return ("", hn)
 
 # Split a dotted module path (e.g. `a.b.c`) into its component segment strings.
 def xar_split_dot_loop(s: str, i: int, n: int, start: int, acc: XarStrList) -> XarStrList:

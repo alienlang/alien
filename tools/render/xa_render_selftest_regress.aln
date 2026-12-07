@@ -894,16 +894,82 @@
                     (cat "extra[t1=" (xar-okstr okt1 et1) " t2=" (xar-okstr okt2 et2)
                          " go=" (xar-okstr okg eg) (xar-st-m-flags ("py" okp) ("txt" txt-ok)) "]")))))))))))
 
+;; Verify flat statement-level and expression-position rendering for `os-let`, `os-try`, `let-result`, and `let-some`.
+(def- xar-st-monadic-macros (td) (!io !fs !exec !try)
+  (let* ((s-motd (cat "(import exp.os :as os)\n"
+                      "(import macros :as mac)\n"
+                      "(import result :as r)\n"
+                      "(def read-motd ((ctx os/AppCtx)) -> os/OsProg\n"
+                      "  (let ((root (os/os-bag-dir ctx \"root\"))\n"
+                      "        (con (os/os-bag-console ctx \"console\")))\n"
+                      "    (cond\n"
+                      "      ((null root) (os/os-exit 1 \"missing root DirCap\"))\n"
+                      "      ((null con) (os/os-exit 1 \"missing ConsoleCap\"))\n"
+                      "      (t (os/os-let ((ro (os/os-attenuate-ro root))\n"
+                      "                     (f (os/os-open-at ro \"etc/motd\" 1))\n"
+                      "                     (txt (os/os-read f))\n"
+                      "                     (_ (os/os-println con txt)))\n"
+                      "           (os/os-try (w (os/os-write f \"tamper\"))\n"
+                      "             (if (os/osres-ok w)\n"
+                      "               (os/os-exit 2 \"unexpected write on RO handle\")\n"
+                      "               (os/os-exit 0 (cat \"RO write denied: \" (os/osres-err w))))))))))\n"
+                      "(def monadic-more ((a any) (b any) (x i64))\n"
+                      "  (progn\n"
+                      "    (mac/let-result (r/Ok r/Err) ((u a) (v b)) (r/Ok (+ u v)))\n"
+                      "    (let-some ((u a) (_ b)) (r/Some (+ u 1)))\n"
+                      "    (let ((e (let-result ((z a)) (+ z 1))))\n"
+                      "      (list e (os/os-let x) (os/os-try x) (let-result x) (let-some x)))))\n"))
+         (pm (xar-parse-lisp s-motd)))
+    (if (null (car pm))
+      (values nil "parse error in monadic macros fixture")
+      (xar-st-m-render-src s-motd (cdr pm) ((rs "rust") (py "py") (js "js") (ts "ts"))
+        (xar-with-py-js-check td "monadic" py js py-ok py-err js-ok js-err
+          (let ((f-ts (xar-path-join td "monadic.ts")))
+            (write-file f-ts ts)
+            (bind (ts-ok ts-err) (xar-validate-ts f-ts)
+              (xar-safe-unlink f-ts)
+              (let* ((rs-ok (xar-st-m-chk rs
+                              (:has "// os-let: sequential kernel requests (exits 1 on capability denial)"
+                                    "let ro = os::os_step(os::os_attenuate_ro(root));"
+                                    "let f = os::os_step(os::os_open_at(ro, \"etc/motd\", 1));"
+                                    "let txt = os::os_step(os::os_read(f));"
+                                    "let _ = os::os_step(os::os_println(con, txt));"
+                                    "let w = os::os_try(os::os_write(f, \"tamper\"));"
+                                    "// let-result: short-circuits on Err"
+                                    "let u = a?;"
+                                    "// let-some: short-circuits on None"
+                                    "let _ = b?;"
+                                    "vec![e, os::os_let(x), os::os_try(x), let_result(x), let_some(x)]")
+                              (:no "os::os_let(ro(" "(|ro|")))
+                     (py-txt (xar-has-all py
+                               "# os-let: sequential kernel requests (exits 1 on capability denial)"
+                               "ro = os.os_step(os.os_attenuate_ro(root))"
+                               "w = os.os_try(os.os_write(f, \"tamper\"))"
+                               "u = unwrap_ok(a)"
+                               "_ = unwrap_some(b)"))
+                     (js-txt (xar-has-all js
+                               "const ro = os.osStep(os.osAttenuateRo(root));"
+                               "const w = os.osTry(os.osWrite(f, \"tamper\"));"
+                               "const u = unwrapOk(a);"
+                               "const _ = unwrapSome(b);"))
+                     (all-ok (and py-ok js-ok ts-ok rs-ok py-txt js-txt)))
+                (values all-ok
+                  (if all-ok ""
+                    (cat "monadic[py=" (xar-okstr py-ok py-err) " js=" (xar-okstr js-ok js-err)
+                         " ts=" (xar-okstr ts-ok ts-err)
+                         (xar-st-m-flags ("rs" rs-ok) ("pyt" py-txt) ("jst" js-txt)) "]")))))))))))
+
 ;; Regression suite covering all adversarial review findings (H1-H6, M1-M4, L1-L2, plus rebase/extra fixes).
 (def xar-st-neon-adv-12 (td) (!io !fs !exec !try)
   (bind (ok1 err1) (xar-st-neon-adv-h1-h6 td)
     (bind (ok2 err2) (xar-st-neon-adv-m1-l2 td)
       (bind (ok3 err3) (xar-st-neon-adv-extra td)
-        (let ((ok (and ok1 ok2 ok3)))
-          (xar-st-report "neon-adv-12" ok
-            (if ok
-              "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let annotations ok"
-              (cat err1 " " err2 " " err3))))))))
+        (bind (ok4 err4) (xar-st-monadic-macros td)
+          (let ((ok (and ok1 ok2 ok3 ok4)))
+            (xar-st-report "neon-adv-12" ok
+              (if ok
+                "H1-H6/M1-M4/L1-L2 + TS :only/inline-alias + Go ret-typed if/ADT + Py top-let + monadic macros ok"
+                (cat err1 " " err2 " " err3 " " err4)))))))))
 
 ;; Render one self-test source across all seven targets, returning the views in
 ;; py/js/ts/rust/go/erl/compact order so one case can assert on every target at once.
