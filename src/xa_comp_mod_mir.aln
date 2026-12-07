@@ -614,7 +614,7 @@
 (def xa-air-par-vhl-list (fns data-kinds vctx acc)
   (if (null fns)
     (reverse acc)
-    (let* ((afn1 (xa-air-opt-h-fn (car fns)))
+    (let* ((afn1 (xa-air-opt-h-fn-dk (car fns) data-kinds))
            (_vr1 (if (null vctx)
                    nil
                    (let ((vr (xa-air-v-verify-fn-opts afn1 (nth 0 vctx) (nth 1 vctx) (nth 2 vctx) nil)))
