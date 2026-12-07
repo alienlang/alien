@@ -2153,6 +2153,11 @@
 (def xav-air-hof-path () -> str
   "tests/regress/opus_r107_hof_label_arity.aln")
 
+;; Regression source shared with the runtime corpus: an -O2 jump table whose spilled index the peephole forwards into
+;; `mov rax, r11` before comparing r11 must be bounded through that copy (xav-ubnd-copy-partner).
+(def xav-air-jtcopy-path () -> str
+  "tests/regress/opus_r107_jtbl_index_copy.aln")
+
 ;; Run AIR and AIR-M4b verification on representative programs, including the funcall MV regression.
 (def xav-air-self-test-targets () -> xai-str-pair-list
   (list
@@ -2545,7 +2550,7 @@
 ;; only, are collected afterwards).
 (def xav-air-reg3-tags () -> xai-str-list
   (list "reg_n22" "reg_r3" "reg_mulfx" "reg_wordfx" "reg_tri" "reg_bits" "reg_cr_loop" "reg_arena_hnd"
-    "reg_tcclo" "reg_slowfx" "reg_c64" "reg_hof"))
+    "reg_tcclo" "reg_slowfx" "reg_c64" "reg_hof" "reg_jtcopy"))
 
 ;; Collect all positive AIR regression sources (xav-air-reg3-tags, then reg_gql and reg_tailfall) into the totals.
 (def xav-collect-air-regs (rmap (af i64) (mf i64) (mi i64) verbose) !io
@@ -2783,6 +2788,9 @@
                      (vec 'air "air:reg_hof:air" (xav-air-hof-path) "reg_hof_air" nil)
                      (vec 'air "air:reg_hof:m4b" (xav-air-hof-path) "reg_hof_m4b" t)
                      (vec 'air-o2 "air:reg_hof:o2" (xav-air-hof-path) "reg_hof_air_o2")
+                     (vec 'air "air:reg_jtcopy:air" (xav-air-jtcopy-path) "reg_jtcopy_air" nil)
+                     (vec 'air "air:reg_jtcopy:m4b" (xav-air-jtcopy-path) "reg_jtcopy_m4b" t)
+                     (vec 'air-o2 "air:reg_jtcopy:o2" (xav-air-jtcopy-path) "reg_jtcopy_air_o2")
                      (vec 'air "air:funcall_mv:air" (xav-air-funcall-mv-path) "funcall_mv_air" nil)
                      (vec 'air "air:funcall_mv:m4b" (xav-air-funcall-mv-path) "funcall_mv_m4b" t)
                      (vec 'air-o2 "air:funcall_mv:o2" (xav-air-funcall-mv-path) "funcall_mv_air_o2")

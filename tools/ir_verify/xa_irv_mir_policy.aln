@@ -144,10 +144,34 @@
          (values ubnds 0)
          (xav-ubnd-del-mask ubnds um (xav-gpr-write-superset ins)))))))
 
+;; Register equal to `r` at the bound's compare through a same-block copy (`s` the block start): scanning back from
+;; `i`, the nearest `mov x, r` or `mov r, x` when neither register is written between it and the compare (`wm`, the
+;; registers written so far), else -1. The x86-64 peephole forwards a scrutinee spill into a `mov rax, r11` and then
+;; reads the compare from r11 while the jump-table load still indexes with rax.
+(def- xav-ubnd-copy-partner ((imap xai-inst-vec) (s i64) (i i64) (r i64) (wm i64)) -> i64
+  (if (fx< i s)
+    -1
+    (let* ((ins (at imap i))
+           (w (xav-gpr-write-superset ins))
+           (d (xav-i1 ins))
+           (src (xav-i2 ins)))
+      (cond
+        ((and (fx= (car ins) 1) (fixnump d) (fixnump src) (not (fx= d src)) (or (fx= d r) (fx= src r)))
+         (let ((x (if (fx= d r) src d)))
+           (if (fx= (fxand wm (fxor (xav-bitm r) (xav-bitm x))) 0) x -1)))
+        ((not (fx= (fxand w (xav-bitm r)) 0)) -1)
+        (t (xav-ubnd-copy-partner imap s (fx- i 1) r (fxor wm w)))))))
+
 ;; Detect an adjacent `cmp-ri r, K` (`op 10`, `0 <= K < 2^31`) immediately followed by an unsigned conditional
 ;; jump (`op 5|6`, cc in ae/a/b/be/e) ending block `[s, e)` with distinct taken and fallthrough blocks.
-;; Returns `(values target-blk reg exclusive-ubnd)`, or `(values -1 -1 0)` when no unsigned bound is proved.
+;; Returns `(values target-blk reg exclusive-ubnd partner)`, the same bound also holding for `partner` (a copy of `reg`
+;; at the compare, xav-ubnd-copy-partner; -1 when none), or `(values -1 -1 0 -1)` when no unsigned bound is proved.
 (def xav-ubnd-branch-edge ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64))
+  (bind (tb r k) (xav-ubnd-branch-edge0 imap s e l2b fall-blk)
+    (values tb r k (if (fx< tb 0) -1 (xav-ubnd-copy-partner imap s (fx- e 3) r 0)))))
+
+;; xav-ubnd-branch-edge without the copy partner: `(values target-blk reg exclusive-ubnd)` or `(values -1 -1 0)`.
+(def- xav-ubnd-branch-edge0 ((imap xai-inst-vec) (s i64) (e i64) (l2b xai-str-int-map) (fall-blk i64))
   (let ((i0 (fx- e 1)))
     (if (fx< i0 (fx+ s 1))
       (values -1 -1 0)
