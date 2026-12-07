@@ -1239,7 +1239,8 @@ xa_air_split_top_fn(Funcs, TopFn, Funs, NonAcc, TopAcc) ->
         true -> al_cons(lists:reverse(NonAcc), lists:reverse(TopAcc));
         false ->
             Afn = al_car(Funcs),
-            case al_truthy(xa_air_top_fn_p(xa_air_fn_name(Afn), TopFn, Funs)) of
+            case (al_truthy(xa_air_top_fn_p(xa_air_fn_name(Afn), TopFn, Funs)) orelse
+                (xa_air_fn_bt_owner(Afn) =:= TopFn)) of
                 true -> xa_air_split_top_fn(al_cdr(Funcs), TopFn, Funs, NonAcc, al_cons(Afn, TopAcc));
                 false -> xa_air_split_top_fn(al_cdr(Funcs), TopFn, Funs, al_cons(Afn, NonAcc), TopAcc)
             end

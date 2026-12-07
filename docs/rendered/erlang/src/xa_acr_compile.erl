@@ -705,13 +705,14 @@ xa_acr_c_front_lower(Cmod0, TopFn, FnLblMap0, ParP) ->
                 true -> error(al_cdr(Lr));
                 false -> al_cdr(Lr)
             end,
-            Hfuncs0 = xa_air_mod_funcs(Hmod),
-            FnLblMap_1 = xa_air_reg_lifted_lams_loop(Hfuncs0, FnLblMap0, 0),
+            Lmod = xa_air_opt_compile_hmod(nil, Hmod),
+            Lfuncs_1 = xa_air_mod_funcs(Lmod),
+            FnLblMap_1 = xa_air_reg_lifted_lams_loop(Lfuncs_1, FnLblMap0, 0),
             [
                 FnLblMap_1,
-                xa_air_emit_lam_clos(Hfuncs0, FnLblMap_1, TopFn, Cmod0),
+                xa_air_emit_lam_clos(Lfuncs_1, FnLblMap_1, TopFn, Cmod0),
                 xa_air_build_data_map_loop(xa_air_mod_data(Hmod), #{}),
-                xa_air_opt_compile_hmod(nil, Hmod)
+                Lmod
             ]
     end.
 

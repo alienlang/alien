@@ -599,13 +599,14 @@ def xa_acr_c_front_lower(cmod0, top_fn, fn_lbl_map0, par_p):
     else:
         lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
         hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-        hfuncs0 = xa_air_mod_funcs(hmod)
-        fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0)
+        lmod = xa_air_opt_compile_hmod(None, hmod)
+        lfuncs = xa_air_mod_funcs(lmod)
+        fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
         return [
             fn_lbl_map,
-            xa_air_emit_lam_clos(hfuncs0, fn_lbl_map, top_fn, cmod0),
+            xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0),
             xa_air_build_data_map_loop(xa_air_mod_data(hmod), {}),
-            xa_air_opt_compile_hmod(None, hmod)
+            lmod
         ]
 
 # Route rt_gc_entry's call from stock rt_gc_run to ACR's pooled rt_acr_gc_run (fails closed if missing).

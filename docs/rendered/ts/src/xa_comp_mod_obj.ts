@@ -1235,14 +1235,14 @@ export function xaObjPrepLmod(forms: unknown, td: unknown, libP: unknown, pfx: u
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
   const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-  const hfuncs0 = xaAirModFuncs(hmod);
   const modData = xaAirModData(hmod);
-  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-  const lamDacc = xaAirEmitLamClosLoop(hfuncs0, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
-  const cmod0b = xaCmodUpd(cmod0, _data, lamDacc);
-  const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
   const lmod = xaAirOptCompileHmodOpts(null, hmod, null);
+  const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+  const lamDacc = xaAirEmitLamClosLoop(lfuncs, fnLblMap, topFn, xaCmodXcmfuns(cmod0), xaCmodXcmdata(cmod0));
+  const cmod0b = xaCmodUpd(cmod0, _data, lamDacc);
+  const cmod0p = xaAirPreinternDataLoop(modData, cmod0b);
   return [cmod0p, lmod, topFn, fnLblMap, dataMap, exps, exts];
 }
 

@@ -1163,11 +1163,14 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
     } else {
         let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
         let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-        let hfuncs0 = xa_air_mod_funcs(hmod);
         let mod_data = xa_air_mod_data(hmod);
-        let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
+        let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
+        let no_inl = ((!prof.is_none()) || (!xa_cmod_trace_fn(cmod0).is_none()));
+        let lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl);
+        let lfuncs0 = xa_air_mod_funcs(lmod);
+        let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs0, fn_lbl_map0, 0);
         let lam_dacc = xa_air_emit_lam_clos_loop(
-            hfuncs0,
+            lfuncs0,
             fn_lbl_map,
             top_fn,
             xa_cmod_xcmfuns(cmod0),
@@ -1175,10 +1178,6 @@ pub fn xa_be_a64_build_elf_from_cmod_tgt(cmod0: Val, prof: Val) -> Val {
         );
         let cmod0b = xa_be_a64_cmod_set_data(cmod0, lam_dacc);
         let cmod0p = xa_air_preintern_data_loop(mod_data, cmod0b);
-        let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
-        let no_inl = ((!prof.is_none()) || (!xa_cmod_trace_fn(cmod0).is_none()));
-        let lmod = xa_air_opt_compile_hmod_opts(None, hmod, no_inl);
-        let lfuncs0 = xa_air_mod_funcs(lmod);
         let lfuncs = if prof.is_none() {
             lfuncs0
         } else {
@@ -1403,25 +1402,25 @@ pub fn xa_be_a64_compile_jit_from_cmod(cmod0: Val, symalist: Val, jitvbase: Val)
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["jit", true, None]);
     let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-    let hfuncs0 = xa_air_mod_funcs(hmod);
     let mod_data = xa_air_mod_data(hmod);
-    let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs0, fn_lbl_map0, 0);
+    let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
+    let sb = xa_cmod_sandbox_p(cmod0);
+    let lmod = if al_truthy(&(sb)) {
+        xa_air_opt_verify_hmod(true, hmod)
+    } else {
+        xa_air_opt_compile_hmod(None, hmod)
+    };
+    let lfuncs = xa_air_mod_funcs(lmod);
+    let fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0);
     let lam_dacc = xa_air_emit_lam_clos_loop(
-        hfuncs0,
+        lfuncs,
         fn_lbl_map,
         top_fn,
         xa_cmod_xcmfuns(cmod0),
         xa_cmod_xcmdata(cmod0)
     );
     let cmod0b = xa_be_a64_cmod_set_data(cmod0, lam_dacc);
-    let data_map = xa_be_a64_build_data_map_loop(mod_data, HashMap::new());
-    let sb = xa_cmod_sandbox_p(cmod0b);
-    let lmod = if al_truthy(&(sb)) {
-        xa_air_opt_verify_hmod(true, hmod)
-    } else {
-        xa_air_opt_compile_hmod(None, hmod)
-    };
-    let f_sp = xa_air_split_top_fn(xa_air_mod_funcs(lmod), top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
+    let f_sp = xa_air_split_top_fn(lfuncs, top_fn, xa_cmod_xcmfuns(cmod0b), None, None);
     let u_res = if al_truthy(&(sb)) {
         xa_be_a64_compile_mod_loop_opts(head(f_sp), fn_lbl_map, data_map, cmod0b, None, true, None)
     } else {

@@ -2861,14 +2861,14 @@ export function xaJitX64FromCmod(cmod0: unknown, symalist: unknown, jitvbase: un
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["jit", true, null]);
   const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
-  const hfuncs0 = xaAirModFuncs(hmod);
-  const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs0, fnLblMap0, 0n);
-  const cmod0b = xaAirEmitLamClos(hfuncs0, fnLblMap, topFn, cmod0);
   const dataMap = xaAirBuildDataMapLoop(xaAirModData(hmod), new Map());
-  const sb = al_bool((!(xaCmodSandboxP(cmod0b) === null)));
+  const sb = al_bool((!(xaCmodSandboxP(cmod0) === null)));
   const lmod = (al_truthy(sb) ? xaAirOptVerifyHmod(true, hmod) : xaAirOptCompileHmod(null, hmod));
+  const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
   const target = xaAirRaTargetX64();
-  const fSp = xaAirSplitTopFn(xaAirModFuncs(lmod), topFn, xaCmodXcmfuns(cmod0b), null, null);
+  const fSp = xaAirSplitTopFn(lfuncs, topFn, xaCmodXcmfuns(cmod0b), null, null);
   const upr = xaBeX64JitCompileIrs(
     head(fSp),
     fnLblMap,
