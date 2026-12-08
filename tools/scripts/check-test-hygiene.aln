@@ -756,8 +756,78 @@
                (named (and (fx>= c 0) (not (null (member target (s/split-ws (sub joined 0 c))))))))
           (target-rule-count rest target (if named (fx+ n 1) n)))))))
 
-;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: exactly one rule names the
-;; target, and its recipe is exactly the pinned one, which ends with the unconditional runner invocation under
+;; True when any non-comment Makefile line references `.RECIPEPREFIX` (changing the recipe prefix would let a
+;; tab-indented line act as a rule header that `target-rule-count` skips).
+(def- mk-has-recipeprefix-p ((lines (list str))) -> bool
+  (cond ((null lines) nil)
+        ((tok-contains (clean-mk-line (car lines)) ".RECIPEPREFIX") t)
+        (t (mk-has-recipeprefix-p (cdr lines)))))
+
+;; Drop leading GNU make variable-definition modifier keywords (`override`, `export`, `private`).
+(def- mk-drop-var-mods ((ws (list str))) -> (list str)
+  (if (and (pairp ws) (or (equal (car ws) "override") (equal (car ws) "export") (equal (car ws) "private")))
+    (mk-drop-var-mods (cdr ws))
+    ws))
+
+;; Strip trailing assignment operator prefixes (`:`, `+`, `?`, `!`) from a trimmed LHS slice before `=`.
+(def- mk-strip-assign-op ((lhs str)) -> str
+  (let ((n (len lhs)))
+    (if (fx= n 0)
+      ""
+      (let ((b (byte lhs (fx- n 1))))
+        (if (or (fx= b 58) (fx= b 43) (fx= b 63) (fx= b 33)) (mk-strip-assign-op (sub lhs 0 (fx- n 1))) lhs)))))
+
+;; The variable name defined by a non-tab Makefile logical line (`VAR = ...`, `VAR := ...`, `define VAR`), or "".
+(def- mk-var-def-lhs ((joined str)) -> str
+  (let ((ws (mk-drop-var-mods (s/split-ws joined))))
+    (cond
+      ((and (pairp ws) (pairp (cdr ws)) (or (equal (car ws) "define") (equal (car ws) "undefine")))
+       (mk-strip-assign-op (car (cdr ws))))
+      (t
+       (let* ((eq (string-find joined "=" 0))
+              (c (string-find joined ":" 0))
+              (assign-p
+               (and (fx>= eq 0)
+                    (or (fx< c 0) (fx> c eq) (fx= (fx+ c 1) eq)
+                        (and (fx= (fx+ c 2) eq) (fx= (byte joined (fx+ c 1)) 58))
+                        (and (fx= (fx+ c 3) eq) (fx= (byte joined (fx+ c 1)) 58) (fx= (byte joined (fx+ c 2)) 58))))))
+         (if (not assign-p)
+           ""
+           (let ((lws (mk-drop-var-mods (s/split-ws (s/trim (mk-strip-assign-op (s/trim (sub joined 0 eq))))))))
+             (if (and (pairp lws) (null (cdr lws))) (car lws) ""))))))))
+
+;; Count non-tab Makefile logical lines that define variable `name`.
+(def- mk-var-def-count ((lines (list str)) (name str) (n i64)) -> i64
+  (if (null lines)
+    n
+    (let ((l (car lines)))
+      (if (s/starts-with l "\t")
+        (mk-var-def-count (cdr lines) name n)
+        (let* ((joined (join-mk-cont l (cdr lines)))
+               (rest (skip-mk-cont l (cdr lines))))
+          (mk-var-def-count rest name (if (equal (mk-var-def-lhs joined) name) (fx+ n 1) n)))))))
+
+;; True when any non-tab Makefile logical line mentions `target` in a variable definition, `$(eval ...)`, or outside a
+;; plain `:` rule header (blocks `R266_T := verify-audio-rt` + `$(R266_T):` overrides).
+(def- mk-indirect-target-ref-p ((lines (list str)) (target str)) -> bool
+  (if (null lines)
+    nil
+    (let ((l (car lines)))
+      (if (s/starts-with l "\t")
+        (mk-indirect-target-ref-p (cdr lines) target)
+        (let* ((joined (join-mk-cont l (cdr lines)))
+               (rest (skip-mk-cont l (cdr lines))))
+          (if (not (tok-contains joined target))
+            (mk-indirect-target-ref-p rest target)
+            (let ((c (string-find joined ":" 0)))
+              (if (or (not (equal (mk-var-def-lhs joined) "")) (s/contains joined "$(eval") (s/contains joined "${eval")
+                      (fx< c 0))
+                t
+                (mk-indirect-target-ref-p rest target)))))))))
+
+;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: no `.RECIPEPREFIX`, no indirect
+;; variable/eval rule naming the target, single definitions of `SCRIPT_CACHE_SH` and `TOOL_PATH`, exactly one rule
+;; naming the target, and its recipe is exactly the pinned one ending with the unconditional runner invocation under
 ;; `set -eu`.
 (def- check-audio-rt-recipe ((lines (list str))) -> i64 !io
   (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
@@ -766,6 +836,12 @@
                    " \ttest -f bench/verify/audio_rt/AdspHelpers.lean; \\"
                    " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
     (cond
+      ((mk-has-recipeprefix-p lines)
+       (progn (print-err "[FAIL] Makefile verify-audio-rt: .RECIPEPREFIX is forbidden (could hide overriding rules)") 1))
+      ((mk-indirect-target-ref-p lines "verify-audio-rt")
+       (progn (print-err "[FAIL] Makefile verify-audio-rt: target may not appear in a variable definition or eval rule") 1))
+      ((not (and (fx= (mk-var-def-count lines "SCRIPT_CACHE_SH" 0) 1) (fx= (mk-var-def-count lines "TOOL_PATH" 0) 1)))
+       (progn (print-err "[FAIL] Makefile verify-audio-rt: SCRIPT_CACHE_SH and TOOL_PATH must each be defined exactly once") 1))
       ((not (fx= (target-rule-count lines "verify-audio-rt" 0) 1))
        (progn
          (print-err "[FAIL] Makefile verify-audio-rt: exactly one rule may name the target (a later rule replaces the pinned recipe)")
