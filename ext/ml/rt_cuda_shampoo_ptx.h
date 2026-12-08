@@ -30,6 +30,37 @@
     " bar.sync 0; setp.ge.u32 %p7,%r0,32; @%p7 bra CTA_DONE;\n" \
     " mov.f64 %d0,0d0000000000000000; setp.lt.u32 %p7,%r0,8; mad.wide.u32 %q21,%r0,8,%q20;\n" \
     " @%p7 ld.shared.f64 %d0,[%q21];\n" RT_SH_PTX_WARP "CTA_DONE:\n"
+/* NaN-propagating f64 max: dst = (isnan(a) || isnan(b)) ? (a + b) : max(a, b).
+ * Mutually exclusive predicates keep dst == a aliasing safe (never clobbers NaN a). Uses %p9. */
+#define RT_SH_PTX_FMAX64_NAN(dst, a, b) \
+    " setp.nan.f64 %p9," a "," b "; @!%p9 max.f64 " dst "," a "," b "; @%p9 add.rn.f64 " dst "," a "," b ";\n"
+/* Computes FP64 unclipped step in %d2 from f32 %f2 (m), %f3 (vv), and o[16,20,24,28]. Uses %d3,%d7,%f8..%f11. */
+#define RT_SH_PTX_STEP_F64 \
+    " ld.param.f32 %f8,[o+16]; ld.param.f32 %f9,[o+20]; ld.param.f32 %f10,[o+28]; ld.param.f32 %f11,[o+24];\n" \
+    " cvt.f64.f32 %d2,%f2; cvt.f64.f32 %d3,%f8; div.rn.f64 %d2,%d2,%d3;\n" \
+    " cvt.f64.f32 %d3,%f3; cvt.f64.f32 %d7,%f9; div.rn.f64 %d3,%d3,%d7; sqrt.rn.f64 %d3,%d3;\n" \
+    " cvt.f64.f32 %d7,%f10; add.rn.f64 %d3,%d3,%d7; div.rn.f64 %d2,%d2,%d3;\n" \
+    " cvt.f64.f32 %d7,%f11; mul.rn.f64 %d2,%d2,%d7;\n"
+#define RT_SH_PTX_MAX64_SHFL(delta) \
+    " mov.b64 {%r20,%r21},%d0; shfl.sync.down.b32 %r22,%r20," delta ",31,0xffffffff;\n" \
+    " shfl.sync.down.b32 %r23,%r21," delta ",31,0xffffffff; mov.b64 %d1,{%r22,%r23};\n" \
+    RT_SH_PTX_FMAX64_NAN("%d0", "%d0", "%d1")
+#define RT_SH_PTX_MAX64_WARP RT_SH_PTX_MAX64_SHFL("16") RT_SH_PTX_MAX64_SHFL("8") RT_SH_PTX_MAX64_SHFL("4") \
+    RT_SH_PTX_MAX64_SHFL("2") RT_SH_PTX_MAX64_SHFL("1")
+/* Input %d0 (>= 0 or NaN), %r0 = thread id; result in thread 0's %d0. Shared address in %q20. */
+#define RT_SH_PTX_MAX64_CTA \
+    RT_SH_PTX_MAX64_WARP \
+    " mov.u64 %q20,s; shr.u32 %r20,%r0,5; and.b32 %r21,%r0,31;\n" \
+    " mad.wide.u32 %q21,%r20,8,%q20; setp.eq.u32 %p7,%r21,0; @%p7 st.shared.f64 [%q21],%d0;\n" \
+    " bar.sync 0; setp.ge.u32 %p7,%r0,32; @%p7 bra MAX64_CTA_DONE;\n" \
+    " mov.f64 %d0,0d0000000000000000; setp.lt.u32 %p7,%r0,8; mad.wide.u32 %q21,%r0,8,%q20;\n" \
+    " @%p7 ld.shared.f64 %d0,[%q21];\n" RT_SH_PTX_MAX64_WARP "MAX64_CTA_DONE:\n"
+/* Read-only moment computation (does not write m/v; used by tensorwise pass 1 for atomicity). */
+#define RT_SH_PTX_MOMENTS_RO \
+    " ld.param.f32 %f8,[o+0]; ld.param.f32 %f9,[o+4]; ld.param.f32 %f10,[o+8]; ld.param.f32 %f11,[o+12];\n" \
+    " ld.global.f32 %f2,[%q3]; ld.global.f32 %f3,[%q4];\n" \
+    " mul.rn.f32 %f2,%f8,%f2; fma.rn.f32 %f2,%f10,%f1,%f2;\n" \
+    " mul.rn.f32 %f3,%f9,%f3; mul.rn.f32 %f12,%f1,%f1; fma.rn.f32 %f3,%f11,%f12,%f3;\n"
 #define RT_SH_PTX_INDEX \
     " mov.u32 %r0,%tid.x; mov.u32 %r1,%ctaid.x; cvt.u64.u32 %q0,%r0; mad.wide.u32 %q0,%r1,256,%q0;\n"
 #define RT_SH_PTX_MOMENTS \
@@ -162,11 +193,80 @@ static const char rt_shampoo_ptx[] =
     " cvt.f64.f32 %d0,%f0; st.global.f64 [%q3],%d0; ret;\n"
     "TILE_APPLY: ld.global.f32 %f1,[%q3]; ld.param.f32 %f2,[rate]; ld.param.f32 %f3,[decay];\n"
     " fma.rn.f32 %f0,%f3,%f0,%f0; fma.rn.f32 %f0,%f2,%f1,%f0; st.global.f32 [%q2],%f0; ret;\n"
+    "}\n"
+    /* Tensorwise AdamClippy pass 1 (read-only on user tensors): reduce per-block FP64 max |u_i| / limit_i. */
+    ".visible .entry sh_adam_tw_max(.param .u64 w,.param .u64 g,.param .u64 m,.param .u64 v,\n"
+    " .param .u64 vmax,.param .u64 output,.param .u32 count,.param .u32 type,.param .align 4 .b8 o[48]) {\n"
+    " .shared .align 8 .b8 s[64];\n" RT_SH_PTX_REGS RT_SH_PTX_INDEX
+    " mov.u32 %r3,%nctaid.x; mul.wide.u32 %q9,%r3,256;\n"
+    " ld.param.u32 %r4,[count]; cvt.u64.u32 %q8,%r4; ld.param.u32 %r8,[type];\n"
+    " ld.param.u64 %q10,[g]; ld.param.u64 %q11,[m]; ld.param.u64 %q12,[v];\n"
+    " ld.param.u64 %q13,[vmax]; ld.param.u64 %q14,[w];\n"
+    " ld.param.f32 %f18,[o+36]; ld.param.f32 %f19,[o+24]; ld.param.f32 %f20,[o+40]; ld.param.f32 %f21,[o+44];\n"
+    " mov.f64 %d4,0d0000000000000000; mov.f64 %d5,0d0000000000000000; mov.f64 %d6,0d7ff0000000000000;\n"
+    "TW_LOOP: setp.ge.u64 %p0,%q0,%q8; @%p0 bra TW_END;\n"
+    RT_SH_PTX_READ("%f1", "%q10", "%q0", "%r8")
+    " mul.rn.f32 %f1,%f1,%f18; shl.b64 %q1,%q0,2; add.u64 %q3,%q11,%q1; add.u64 %q4,%q12,%q1;\n"
+    RT_SH_PTX_MOMENTS_RO
+    " setp.eq.u64 %p1,%q13,0; @%p1 bra TW_DIR;\n"
+    " add.u64 %q5,%q13,%q1; ld.global.f32 %f4,[%q5]; max.NaN.f32 %f3,%f3,%f4;\n"
+    "TW_DIR:\n" RT_SH_PTX_STEP_F64
+    " add.u64 %q6,%q14,%q1; ld.global.f32 %f15,[%q6];\n"
+    " abs.f32 %f15,%f15; fma.rn.f32 %f15,%f20,%f15,%f21; abs.f64 %d2,%d2; cvt.f64.f32 %d3,%f15;\n"
+    " setp.eq.f64 %p2,%d3,%d5; @%p2 bra TW_ZLIM; div.rn.f64 %d2,%d2,%d3; bra TW_ACC;\n"
+    "TW_ZLIM: setp.gt.f64 %p3,%d2,%d5; @%p3 mov.f64 %d2,%d6;\n"
+    "TW_ACC:\n" RT_SH_PTX_FMAX64_NAN("%d4", "%d4", "%d2")
+    " add.u64 %q0,%q0,%q9; bra TW_LOOP;\n"
+    "TW_END: mov.f64 %d0,%d4;\n" RT_SH_PTX_MAX64_CTA
+    " setp.ne.u32 %p0,%r0,0; @%p0 ret; ld.param.u64 %q4,[output];\n"
+    " mad.wide.u32 %q4,%r1,8,%q4; st.global.f64 [%q4],%d0; ret;\n"
+    "}\n"
+    /* Tensorwise AdamClippy stage 2: reduce partial FP64 max_ratio values to one scalar. */
+    ".visible .entry sh_adam_tw_reduce(.param .u64 x,.param .u64 output,.param .u32 count) {\n"
+    " .shared .align 8 .b8 s[64];\n" RT_SH_PTX_REGS RT_SH_PTX_INDEX
+    " ld.param.u32 %r4,[count]; cvt.u64.u32 %q8,%r4; ld.param.u64 %q10,[x];\n"
+    " mov.f64 %d0,0d0000000000000000;\n"
+    "RED_LOOP: setp.ge.u64 %p0,%q0,%q8; @%p0 bra RED_END;\n"
+    " shl.b64 %q1,%q0,3; add.u64 %q2,%q10,%q1; ld.global.f64 %d2,[%q2];\n"
+    RT_SH_PTX_FMAX64_NAN("%d0", "%d0", "%d2")
+    " add.u64 %q0,%q0,256; bra RED_LOOP;\n"
+    "RED_END:\n" RT_SH_PTX_MAX64_CTA
+    " setp.ne.u32 %p0,%r0,0; @%p0 ret; ld.param.u64 %q4,[output]; st.global.f64 [%q4],%d0; ret;\n"
+    "}\n"
+    /* Tensorwise AdamClippy pass 2: commit moments and apply FP64 clip scale min(1, 1/max_ratio) atomically. */
+    ".visible .entry sh_adam_tw_apply(.param .u64 w,.param .u64 shadow,.param .u64 g,.param .u64 m,.param .u64 v,\n"
+    " .param .u64 vmax,.param .u64 max_ratio_ptr,.param .u32 count,.param .u32 type,.param .align 4 .b8 o[48]) {\n"
+    RT_SH_PTX_REGS RT_SH_PTX_INDEX
+    " ld.param.u32 %r3,[count]; cvt.u64.u32 %q1,%r3; setp.ge.u64 %p0,%q0,%q1; @%p0 ret;\n"
+    " ld.param.u64 %q2,[max_ratio_ptr]; ld.global.f64 %d0,[%q2]; mov.f64 %d2,0d3ff0000000000000;\n"
+    " setp.gt.f64 %p2,%d0,%d2; @%p2 div.rn.f64 %d1,%d2,%d0; @%p2 bra TW_SC_DONE;\n"
+    " setp.nan.f64 %p3,%d0,%d0; selp.f64 %d1,%d0,%d2,%p3;\n"
+    "TW_SC_DONE: ld.param.u32 %r3,[type]; ld.param.u64 %q2,[g];\n"
+    RT_SH_PTX_READ("%f1", "%q2", "%q0", "%r3")
+    " ld.param.f32 %f6,[o+36]; mul.rn.f32 %f1,%f1,%f6;\n"
+    " shl.b64 %q1,%q0,2; ld.param.u64 %q3,[m]; ld.param.u64 %q4,[v];\n"
+    " add.u64 %q3,%q3,%q1; add.u64 %q4,%q4,%q1;\n"
+    RT_SH_PTX_MOMENTS
+    " ld.param.u64 %q5,[vmax]; setp.eq.u64 %p1,%q5,0; @%p1 bra TW_APPLY_DIR;\n"
+    " add.u64 %q5,%q5,%q1; ld.global.f32 %f4,[%q5]; max.NaN.f32 %f3,%f3,%f4; st.global.f32 [%q5],%f3;\n"
+    "TW_APPLY_DIR:\n" RT_SH_PTX_STEP_F64
+    " ld.param.u64 %q6,[w]; add.u64 %q6,%q6,%q1; ld.global.f32 %f0,[%q6];\n"
+    " ld.param.f32 %f12,[o+32];\n"
+    " mul.rn.f64 %d2,%d2,%d1; cvt.rn.f32.f64 %f2,%d2;\n"
+    " neg.f32 %f12,%f12; fma.rn.f32 %f0,%f12,%f0,%f0; sub.rn.f32 %f0,%f0,%f2; st.global.f32 [%q6],%f0;\n"
+    " ld.param.u64 %q7,[shadow]; setp.eq.u64 %p1,%q7,0; @%p1 ret;\n"
+    " shl.b64 %q1,%q0,1; add.u64 %q7,%q7,%q1; cvt.rn.bf16.f32 %h,%f0; st.global.b16 [%q7],%h; ret;\n"
     "}\n";
 
+#undef RT_SH_PTX_STEP_F64
 #undef RT_SH_PTX_DIRECTION
 #undef RT_SH_PTX_MOMENTS
+#undef RT_SH_PTX_MOMENTS_RO
 #undef RT_SH_PTX_INDEX
+#undef RT_SH_PTX_MAX64_CTA
+#undef RT_SH_PTX_MAX64_WARP
+#undef RT_SH_PTX_MAX64_SHFL
+#undef RT_SH_PTX_FMAX64_NAN
 #undef RT_SH_PTX_CTA
 #undef RT_SH_PTX_WARP
 #undef RT_SH_PTX_SHFL

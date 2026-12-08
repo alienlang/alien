@@ -531,7 +531,7 @@ func xcaStepMul(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let a = xcaRz(st, rn)
     let b = xcaRz(st, rm)
     let acc = ((op == "madd" || op == "msub") ? xcaRz(st, nth(4, ins)) : nil)
-    let div = (op == "sdiv" || op == "udiv")
+    let div = (op == "sdiv" || op == "udiv" || op == "udiv32")
     let vsh = (op == "lslv" || op == "lsrv" || op == "asrv" || op == "rorv" || op == "rorv32")
     let c1 = ({
         if (div != nil && (xctS(a) != nil || xctS(b) != nil)) {
@@ -558,7 +558,7 @@ func xcaStepMul(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
             return xctAddsub(acc, xctMul(a, b), true)
         } else if (vsh != nil && xctKnownP(b) != nil) {
             return xcaVshiftK(op, a, xctKo(b) & ((op == "rorv32" ? 31 : 63)))
-        } else if (op == "rorv32" || xavStrStartsWithP(String(op), "crc32c") != nil) {
+        } else if (op == "udiv32" || op == "rorv32" || xavStrStartsWithP(String(op), "crc32c") != nil) {
             return xctZext(xctData([a, b]), 32)
         } else {
             return xctData([a, b])
@@ -1457,7 +1457,7 @@ func xcaAddiOpP(_ op: Any?) -> Bool {
 /// Multiply/divide/variable-shift/CRC mnemonics handled by xca-step-mul.
 func xcaMulOpP(_ op: Any?) -> Bool {
     switch op {
-    case "mul", "madd", "msub", "smulh", "umulh", "sdiv", "udiv", "lslv", "lsrv", "asrv", "rorv", "rorv32", "crc32cb", "crc32ch", "crc32cw", "crc32cx":
+    case "mul", "madd", "msub", "smulh", "umulh", "sdiv", "udiv", "udiv32", "lslv", "lsrv", "asrv", "rorv", "rorv32", "crc32cb", "crc32ch", "crc32cw", "crc32cx":
         return true
     default:
         return nil

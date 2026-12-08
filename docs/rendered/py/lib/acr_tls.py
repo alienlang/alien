@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 3 structs | 70 effectful]
+# [Alien pure view (python) | 164 fns, 3 structs | 71 effectful]
 # effects: spawn=3
 from __future__ import annotations
 from dataclasses import dataclass
@@ -46,7 +46,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_tls
 
-# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
+# export: tlsconnection, acr-tls-self-check, x25519-scalarmult, x25519-base, chacha20-block, chacha20-encrypt, poly1305-mac, aead-encrypt, aead-decrypt, aes128-ecb-block, aes128-gcm-encrypt, aes128-gcm-decrypt, hkdf-extract, hkdf-expand, hkdf-expand-label, derive-secret, ed25519-sign, ed25519-verify, sha512, ecdsa-p256-verify, ecdsa-p256-sign, ecdsa-p256-public-key, rsa-pss-sha256-verify, rsa-pkcs1-sha256-verify, acr-tls-hostname-match, acr-tls-parse-pem, acr-tls-load-system-ca, acr-tls-parse-ec-key, acr-tls-self-signed-cert, acr-tls-cert-pubkey, acr-tls-connect, acr-tls-connect-pinned, acr-tls-connect-ca, acr-tls-connect-opts, acr-tls-connect-insecure, acr-tls-handoff, acr-tls-handoff-duplex, acr-tls-read-duplex, acr-tls-read-ahead, acr-tls-record-limit, acr-tls-accept, acr-tls-accept-opts, acr-tls-accept-fd, acr-tls-read, acr-tls-write, acr-tls-write-deadline, acr-tls-close, acr-tls-close-notify, acr-tls-scrub, acr-tls-close-scrub, acr-tls-session-secrets, tlsservercfg, acr-tls-server-cfg-opts, acr-tls-accept-fd-opts, acr-tls-key-update, acr-tls-update-owed, acr-tls-cipher, acr-tls-alpn, acr-tls-peer-cert, acr-tls-resumed, acr-tls-take-ticket, acr-https-start, acr-https-port, acr-https-stop, acr-https-get, acr-https-get-pinned, acr-https-get-ca, acr-https-request, acr-https-request-pinned, acr-https-request-ca
 
 import acr_net
 
@@ -2104,18 +2104,26 @@ def acr_tls__tls_seal_ku(c: AcrTls__TLSConnection, request: bool) -> tuple[AcrTl
     else:
         return cons(acr_tls__tls_rotate(c, acr_tls__tlsconnection_client(c), None), rec)
 
-# Flush the already sealed pending batch. ACR resumes short sends from the exact offset in this string;
-# nil means the offset is no longer available to TLS and this batch must never be retried.
+# Flush the already sealed pending batch before deadline (absolute monotonic ns, or < 0 for the default
+# 10 s per-batch budget). ACR resumes short sends from the exact offset in this string; nil means the
+# offset is no longer available to TLS and this batch must never be retried.
 # local
 # !caps: !io
-def acr_tls__tls_flush(c: AcrTls__TLSConnection, acc: list[str]) -> bool:
+def acr_tls__tls_flush(c: AcrTls__TLSConnection, acc: list[str], deadline: int) -> bool:
     return (
         True
         if (acc is None)
         else (
-            lambda pending:
-                al_equal(acr_tcp_write_opt(acr_tls__tlsconnection_fd(c), pending, 10000), al_len(pending))
-        )(bytes_concat(reverse(acc)))
+            lambda left:
+                (
+                    (
+                        lambda pending:
+                            al_equal(acr_tcp_write_opt(acr_tls__tlsconnection_fd(c), pending, (10000 if (left < 0) else left)), al_len(pending))
+                    )(bytes_concat(reverse(acc)))
+                    if (not al_num_eq(left, 0))
+                    else None
+                )
+        )(tls_ms_left(deadline))
     )
 
 # Pure sealing step of acr-tls-write: seal any owed or budget KeyUpdate and then data from off in records of at
@@ -2146,14 +2154,14 @@ def acr_tls__tls_seal_batch(c: AcrTls__TLSConnection, data: str, off: int, acc: 
 # these sequence numbers; a failed write is terminal (the socket closes), so a sealed sequence is never resealed.
 # local
 # !caps: !io
-def acr_tls__tls_write_loop(c: AcrTls__TLSConnection, data: str, off: int) -> AcrTls__TLSConnection | None:
+def acr_tls__tls_write_loop(c: AcrTls__TLSConnection, data: str, off: int, deadline: int) -> AcrTls__TLSConnection | None:
     b = acr_tls__tls_seal_batch(c, data, off, None, 0)
-    if ((b is None) or (not al_truthy(acr_tls__tls_flush(c, al_at(b, 2))))):
+    if ((b is None) or (not al_truthy(acr_tls__tls_flush(c, al_at(b, 2), deadline)))):
         return tls_abort(acr_tls__tlsconnection_fd(c))
     elif (al_at(b, 1) >= al_len(data)):
         return al_at(b, 0)
     else:
-        return acr_tls__tls_write_loop(al_at(b, 0), data, al_at(b, 1))
+        return acr_tls__tls_write_loop(al_at(b, 0), data, al_at(b, 1), deadline)
 
 # Write application data, first sending any KeyUpdate the peer requested and rotating before a key reaches its
 # record limit (2^23 AES-128-GCM, 2^36 ChaCha20-Poly1305). Use only the returned state: nil for a stale or
@@ -2164,7 +2172,20 @@ def acr_tls__acr_tls_write(conn: AcrTls__TLSConnection, data: str) -> AcrTls__TL
     if (c is None):
         return None
     else:
-        return acr_tls__tls_write_loop(c, data, 0)
+        return acr_tls__tls_write_loop(c, data, 0, -1)
+
+# Write application data bounded by one absolute monotonic deadline (sys-time-ns / acr-monotonic-ns); a
+# deadline <= 0 or already reached fails closed instead of waiting indefinitely. Use only the returned state:
+# nil for a stale or handed-off state leaves the socket alone, otherwise nil is terminal and closes the socket.
+# !caps: !io
+def acr_tls__acr_tls_write_deadline(conn: AcrTls__TLSConnection, data: str, deadline_ns: int) -> AcrTls__TLSConnection | None:
+    c = acr_tls__tls_claim(conn, 1, None)
+    if (c is None):
+        return None
+    elif ((deadline_ns <= 0) or al_num_eq(tls_ms_left(deadline_ns), 0)):
+        return tls_abort(acr_tls__tlsconnection_fd(c))
+    else:
+        return acr_tls__tls_write_loop(c, data, 0, deadline_ns)
 
 # Send a TLS 1.3 KeyUpdate and move to the next sending keys; request-peer asks the peer to update too.
 # Use only the returned state; nil as for acr-tls-write.
@@ -2175,7 +2196,7 @@ def acr_tls__acr_tls_key_update(conn: AcrTls__TLSConnection, request_peer: bool)
         return None
     else:
         ku = acr_tls__tls_seal_ku(c, request_peer)
-        if ((not (ku is None)) and al_truthy(acr_tls__tls_flush(c, [tail(ku)]))):
+        if ((not (ku is None)) and al_truthy(acr_tls__tls_flush(c, [tail(ku)], -1))):
             return head(ku)
         else:
             return tls_abort(acr_tls__tlsconnection_fd(conn))
@@ -2670,7 +2691,7 @@ def acr_tls__acr_tls_read_duplex[R](conn: AcrTls__TLSConnection, timeout_ms: int
 # !caps: !io
 def acr_tls__tls_send_close(c: AcrTls__TLSConnection) -> bool:
     rec = acr_tls__tls_seal_tx(c, 21, bytes_u16_be(256))
-    return (acr_tls__tls_flush(c, [rec]) if (not (rec is None)) else None)
+    return (acr_tls__tls_flush(c, [rec], -1) if (not (rec is None)) else None)
 
 # Consume TLS state and send close_notify. On success the socket owner must drain/close the raw fd;
 # on failure close immediately because the last write's offset may be unknown.

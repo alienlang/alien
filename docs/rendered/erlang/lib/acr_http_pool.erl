@@ -2771,10 +2771,7 @@ exchange_ex(Src, Wire, Method, Dl, Mh, Mb) ->
             true -> acr_http_client:read_http_response_ex(Src, "", Method, Dl, Mh, Mb);
             false -> write_fail(Src, Dl)
         end;
-        _ -> C2 = case (ms_left(Dl) =< 0) of
-            true -> nil;
-            false -> acr_tls:acr_tls_write(c, Wire)
-        end,
+        _ -> C2 = acr_tls:acr_tls_write_deadline(c, Wire, Dl),
         case (C2 =:= nil orelse C2 =:= []) of
             true -> write_fail(Src, Dl);
             false -> acr_http_client:tls_read_http_response_ex(C2, "", Method, Dl, Mh, Mb)
@@ -3037,8 +3034,8 @@ end of
     end.
 
 %% http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
-%% "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
-%% writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+%% "https"): every dial, checkout, read, plaintext write slice and TLS write batch stops at o's deadline-ns (only the
+%% TLS handshake connector is bounded by min(remaining, 15 s)), 101 is refused, and the raw header list is returned.
 %% With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
 % !caps: (!io !fs-ro !actors !try)
 % -spec http_pool_request_pinned_ex(httppool(), string(), httppooldial(), integer(), string(), string(), #{string() => string()}, string(), httppoolreqopts()) -> result:result(httppoolrespex(), httppoolerr()).

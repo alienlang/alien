@@ -1138,7 +1138,7 @@ function xcbMovzx8(st, d) {
 }
 
 /**
- * Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+ * Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
  * neg and not keep their operand's region set (a double negation is the pointer again).
  */
 /** @param {XaiCfgMap} c @param {bigint} idx */
@@ -1155,15 +1155,14 @@ function xcbStepUnary(c, st, ins, idx) {
     const lo = xctMul(a, b);
     const hi = xctData([a, b]);
     return [c, xcbSetFlags(xcbSet(xcbSet(st, 0n, lo), 2n, hi), al_or(al_at(xcbFlags(st), 0n), () => xctS(hi)), null), 0n, null];
-  } else if (((op === 65n) || (op === 66n))) {
+  } else if (((op === 65n) || (op === 66n) || (op === 238n))) {
     const avs = [xcbReg(st, 0n), xcbReg(st, 2n), xcbReg(st, nth(1n, ins))];
-    const r = xctData(avs);
+    const r0 = xctData(avs);
+    const r = ((op === 238n) ? xctZext(r0, 32n) : r0);
+    const nm = ((op === 65n) ? "div" : ((op === 66n) ? "idiv" : "div-r32"));
     const c1 = (
       al_truthy(xctS(r))
-        ? xctViol(
-          c,
-          (xcbWhere(c, idx) + ": secret operand to variable-latency " + ((op === 65n) ? "div" : "idiv"))
-        )
+        ? xctViol(c, (xcbWhere(c, idx) + ": secret operand to variable-latency " + nm))
         : c
     );
     return [c1, xcbSetFlags(xcbSet(xcbSet(st, 0n, r), 2n, r), al_or(al_at(xcbFlags(st), 0n), () => xctS(r)), null), 0n, null];
@@ -2497,7 +2496,7 @@ function xcbStep(c, st, ins, idx) {
     ((x) => {
       return al_bool((x === op));
     }),
-    [52n, 61n, 62n, 63n, 64n, 65n, 66n, 69n, 77n, 78n, 189n, 137n, 138n, 207n, 139n]
+    [52n, 61n, 62n, 63n, 64n, 65n, 66n, 238n, 69n, 77n, 78n, 189n, 137n, 138n, 207n, 139n]
   ))) {
     return xcbStepUnary(c, st, ins, idx);
   } else if (al_truthy(xavListAnyP(

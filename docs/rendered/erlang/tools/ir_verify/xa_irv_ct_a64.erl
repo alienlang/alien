@@ -667,7 +667,7 @@ xca_step_mul(C, St, Ins, Idx) ->
         true -> xca_rz(St, al_nth(4, Ins));
         false -> nil
     end,
-    Div = ((Op =:= sdiv) orelse (Op =:= udiv)),
+    Div = ((Op =:= sdiv) orelse (Op =:= udiv) orelse (Op =:= udiv32)),
     Vsh = ((Op =:= lslv) orelse
         (Op =:= lsrv) orelse
         (Op =:= asrv) orelse
@@ -705,7 +705,9 @@ xca_step_mul(C, St, Ins, Idx) ->
                             false -> 63
                         end)
                     );
-                    false -> case ((Op =:= rorv32) orelse al_truthy(xav_str_starts_with_p(al_str(Op), "crc32c"))) of
+                    false -> case ((Op =:= udiv32) orelse
+                        (Op =:= rorv32) orelse
+                        al_truthy(xav_str_starts_with_p(al_str(Op), "crc32c"))) of
                         true -> xct_zext(xct_data([A, B]), 32);
                         false -> xct_data([A, B])
                     end
@@ -1778,7 +1780,7 @@ xca_addi_op_p(Op) ->
 % -spec xca_mul_op_p(any()) -> boolean().
 xca_mul_op_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= mul; AlCase_1 =:= madd; AlCase_1 =:= msub; AlCase_1 =:= smulh; AlCase_1 =:= umulh; AlCase_1 =:= sdiv; AlCase_1 =:= udiv; AlCase_1 =:= lslv; AlCase_1 =:= lsrv; AlCase_1 =:= asrv; AlCase_1 =:= rorv; AlCase_1 =:= rorv32; AlCase_1 =:= crc32cb; AlCase_1 =:= crc32ch; AlCase_1 =:= crc32cw; AlCase_1 =:= crc32cx -> true;
+        AlCase_1 when AlCase_1 =:= mul; AlCase_1 =:= madd; AlCase_1 =:= msub; AlCase_1 =:= smulh; AlCase_1 =:= umulh; AlCase_1 =:= sdiv; AlCase_1 =:= udiv; AlCase_1 =:= udiv32; AlCase_1 =:= lslv; AlCase_1 =:= lsrv; AlCase_1 =:= asrv; AlCase_1 =:= rorv; AlCase_1 =:= rorv32; AlCase_1 =:= crc32cb; AlCase_1 =:= crc32ch; AlCase_1 =:= crc32cw; AlCase_1 =:= crc32cx -> true;
         _ -> nil
     end.
 

@@ -973,7 +973,7 @@ func xcbMovzx8(_ st: Any?, _ d: Int64) -> Any? {
     }
 }
 
-/// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+/// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, div-r32, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
 /// neg and not keep their operand's region set (a double negation is the pointer again).
 func xcbStepUnary(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
     let op = nth(0, ins)
@@ -992,19 +992,20 @@ func xcbStepUnary(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any?
         let lo = xctMul(a, b)
         let hi = xctData([a, b])
         return (c, xcbSetFlags(xcbSet(xcbSet(st, 0, lo), 2, hi), (xcbFlags(st)[0] != nil || xctS(hi) != nil), nil), 0, nil)
-    } else if (op == 65 || op == 66) {
+    } else if (op == 65 || op == 66 || op == 238) {
         let avs = [xcbReg(st, 0), xcbReg(st, 2), xcbReg(st, nth(1, ins))]
-        let r = xctData(avs)
-        let c1 = ({
-            if xctS(r) != nil {
-                return xctViol(
-                    c,
-                    xcbWhere(c, idx) + ": secret operand to variable-latency " + (op == 65 ? "div" : "idiv")
-                )
+        let r0 = xctData(avs)
+        let r = (op == 238 ? xctZext(r0, 32) : r0)
+        let nm = ({
+            if op == 65 {
+                return "div"
+            } else if op == 66 {
+                return "idiv"
             } else {
-                return c
+                return "div-r32"
             }
         }())
+        let c1 = (xctS(r) != nil ? xctViol(c, xcbWhere(c, idx) + ": secret operand to variable-latency " + nm) : c)
         return (c1, xcbSetFlags(xcbSet(xcbSet(st, 0, r), 2, r), (xcbFlags(st)[0] != nil || xctS(r) != nil), nil), 0, nil)
     } else if op == 52 {
         return (c, xcbSet(st, 2, xctMk(xctS(xcbReg(st, 0)), 0, 0, nil, true, nil, nil)), 0, nil)
@@ -2176,7 +2177,7 @@ func xcbStep(_ c: XaiCfgMap, _ st: Any?, _ ins: Any?, _ idx: Int64) -> Any? {
         return xcbStepMov(c, st, ins, idx)
     } else if xavListAnyP(
         { (x: Int64) -> Bool in x == op },
-        [52, 61, 62, 63, 64, 65, 66, 69, 77, 78, 189, 137, 138, 207, 139]
+        [52, 61, 62, 63, 64, 65, 66, 238, 69, 77, 78, 189, 137, 138, 207, 139]
     ) != nil {
         return xcbStepUnary(c, st, ins, idx)
     } else if xavListAnyP(

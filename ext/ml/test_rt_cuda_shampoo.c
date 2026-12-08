@@ -4,6 +4,7 @@
  * --dump-ptx writes the embedded module for optional offline assembly. */
 #include "rt_cuda_shampoo.h"
 
+#include <float.h>
 #include <stdio.h>
 #include <time.h>
 
@@ -107,6 +108,191 @@ static void test_adam(rt_cuda_shampoo_t *cu) {
         nw = 1.0f; ng = NAN; nm = 0.0f; nv = 0.0f; nvmax = 0.5f; no.grad_scale = 1.0f;
         OK(rt_cpu_adam_clippy_step(&nw, &nsh, &ng, &nm, &nv, &nvmax, 1, RT_SHAMPOO_F32, &no));
         CHECK(isnan(nw) && isnan(nvmax) && nsh == 0x7fffu);
+    }
+}
+
+static void adam_v3_reference(float *weights, float *avg, float *var, float *peak, const float *grad,
+        uint32_t n, const rt_adam_clippy_v3_options_t *o) {
+    const rt_adam_clippy_options_t *b = &o->base;
+    bool cum_v = (b->beta2 == 1.0f);
+    float bc1 = (float)(1.0 - pow((double)b->beta1, (double)b->step));
+    float bc2 = cum_v ? 1.0f : (float)(1.0 - pow((double)b->beta2, (double)b->step));
+    float c2 = cum_v ? 1.0f : (1.0f - b->beta2);
+    float decay = b->lr * b->weight_decay;
+    bool tw = (o->flags & RT_ADAM_CLIPPY_FLAG_TENSORWISE) != 0u;
+    double max_ratio = 0.0;
+    for (uint32_t i = 0; i < n; ++i) {
+        float g = grad[i] * b->grad_scale;
+        avg[i] = fmaf(1.0f - b->beta1, g, b->beta1 * avg[i]);
+        var[i] = fmaf(c2, g * g, b->beta2 * var[i]);
+        float vv = var[i];
+        if (peak) vv = peak[i] = (isnan(peak[i]) || isnan(vv)) ? (peak[i] + vv) : fmaxf(peak[i], vv);
+        float bound = fmaf(b->gamma1, fabsf(weights[i]), b->gamma2);
+        if (tw) {
+            double delta = (double)b->lr * (((double)avg[i] / (double)bc1) / (sqrt((double)vv / (double)bc2) + (double)b->eps));
+            double a = fabs(delta), lim = (double)bound;
+            double r = (lim == 0.0) ? ((a > 0.0) ? (double)INFINITY : a) : (a / lim);
+            max_ratio = (isnan(max_ratio) || isnan(r)) ? (max_ratio + r) : fmax(max_ratio, r);
+        } else {
+            float delta = b->lr * ((avg[i] / bc1) / (sqrtf(vv / bc2) + b->eps));
+            float clamped = (isnan(delta) || isnan(bound)) ? (delta + bound) : fmaxf(-bound, fminf(bound, delta));
+            weights[i] = fmaf(-decay, weights[i], weights[i]) - clamped;
+        }
+    }
+    if (tw) {
+        double scale = (max_ratio > 1.0) ? (1.0 / max_ratio) : (isnan(max_ratio) ? max_ratio : 1.0);
+        for (uint32_t i = 0; i < n; ++i) {
+            float vv = peak ? peak[i] : var[i];
+            double delta = (double)b->lr * (((double)avg[i] / (double)bc1) / (sqrt((double)vv / (double)bc2) + (double)b->eps));
+            weights[i] = fmaf(-decay, weights[i], weights[i]) - (float)(delta * scale);
+        }
+    }
+}
+
+static void test_adam_v3(rt_cuda_shampoo_t *cu) {
+    enum { N = 513 };
+    float w[N], m[N] = {0}, v[N] = {0}, peak[N] = {0}, grad[N];
+    float rw[N], rm[N] = {0}, rv[N] = {0}, rp[N] = {0};
+    uint16_t gb[N], shadow[N];
+    for (unsigned i = 0; i < N; ++i) rw[i] = w[i] = ((int)(i % 15) - 7) * 0.125f;
+    rt_adam_clippy_v3_options_t o = {
+        {0.0625f, 0.75f, 1.0f, 1e-4f, 0.125f, 0.5f, 0.03125f, 0.00390625f, 1},
+        RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+    };
+    CUdeviceptr dw = 0, dm = 0, dv = 0, dp = 0, dg = 0, ds = 0;
+    if (cu) {
+        dw = device_buffer(cu, w, sizeof(w)); dm = device_buffer(cu, m, sizeof(m));
+        dv = device_buffer(cu, v, sizeof(v)); dp = device_buffer(cu, peak, sizeof(peak));
+        dg = device_buffer(cu, NULL, sizeof(grad)); ds = device_buffer(cu, NULL, sizeof(shadow));
+    }
+    /* Steps 1..4: beta2=1.0 cumulative v (tensorwise clip, mixed BF16/F32, AMSGrad, unclipped high-gamma). */
+    for (; o.base.step <= 4; ++o.base.step) {
+        bool ams = o.base.step <= 2, mixed = (o.base.step % 2) == 1;
+        o.base.gamma1 = (o.base.step == 4) ? 10.0f : 0.03125f;
+        o.base.gamma2 = (o.base.step == 4) ? 10.0f : 0.00390625f;
+        o.flags = (o.base.step == 3) ? RT_ADAM_CLIPPY_FLAG_NONE : RT_ADAM_CLIPPY_FLAG_TENSORWISE;
+        rt_shampoo_dtype_t dt = mixed ? RT_SHAMPOO_BF16 : RT_SHAMPOO_F32;
+        const void *g = mixed ? (const void *)gb : grad;
+        for (unsigned i = 0; i < N; ++i) {
+            grad[i] = ((int)(i % 33) - 16) * (o.base.step == 1 ? 0.5f : 0.015625f);
+            gb[i] = bf16_reference(grad[i]);
+        }
+        float ref_g[N];
+        for (unsigned i = 0; i < N; ++i) ref_g[i] = mixed ? rt_shampoo_read(gb, i, RT_SHAMPOO_BF16) : grad[i];
+        adam_v3_reference(rw, rm, rv, ams ? rp : NULL, ref_g, N, &o);
+        if (cu) {
+            CHECK(cu->cuMemcpyHtoD_v2(dg, g, mixed ? sizeof(gb) : sizeof(grad)) == CUDA_SUCCESS);
+            OK(rt_cuda_adam_clippy_v3_step(cu, dw, mixed ? ds : 0, dg, dm, dv, ams ? dp : 0, N, dt, &o));
+            download(cu, w, dw, sizeof(w)); download(cu, m, dm, sizeof(m));
+            download(cu, v, dv, sizeof(v)); download(cu, peak, dp, sizeof(peak));
+            if (mixed) download(cu, shadow, ds, sizeof(shadow));
+        } else {
+            OK(rt_cpu_adam_clippy_v3_step(w, mixed ? shadow : NULL, g, m, v, ams ? peak : NULL, N, dt, &o));
+        }
+        CHECK(memcmp(w, rw, sizeof(w)) == 0 && memcmp(m, rm, sizeof(m)) == 0 &&
+              memcmp(v, rv, sizeof(v)) == 0 && memcmp(peak, rp, sizeof(peak)) == 0);
+        if (mixed) for (unsigned i = 0; i < N; ++i) CHECK(shadow[i] == bf16_reference(rw[i]));
+        /* Cumulative v with beta2 == 1.0 must strictly accumulate g^2 (no decay). */
+        if (o.base.step == 1) CHECK(v[1] == (ref_g[1] * o.base.grad_scale) * (ref_g[1] * o.base.grad_scale));
+    }
+    if (cu) {
+        device_free(cu, dw); device_free(cu, dm); device_free(cu, dv);
+        device_free(cu, dp); device_free(cu, dg); device_free(cu, ds);
+        /* Grid-stride coverage: N = 262145 (> 256 * 1024) with unique max ratio at final index. */
+        enum { NBig = 262145 };
+        float *bw = calloc(NBig, sizeof(float)), *bg = calloc(NBig, sizeof(float));
+        float *bm = calloc(NBig, sizeof(float)), *bv = calloc(NBig, sizeof(float));
+        CHECK(bw && bg && bm && bv);
+        bw[0] = 10.0f; bg[0] = 1.0f;
+        bw[NBig - 1] = 0.0f; bg[NBig - 1] = 1.0f;
+        rt_adam_clippy_v3_options_t bo = {
+            {1.0f, 0.0f, 1.0f, 1e-6f, 0.0f, 1.0f, 0.1f, 0.05f, 1},
+            RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+        };
+        CUdeviceptr dbw = device_buffer(cu, bw, NBig * sizeof(float));
+        CUdeviceptr dbg = device_buffer(cu, bg, NBig * sizeof(float));
+        CUdeviceptr dbm = device_buffer(cu, bm, NBig * sizeof(float));
+        CUdeviceptr dbv = device_buffer(cu, bv, NBig * sizeof(float));
+        OK(rt_cuda_adam_clippy_v3_step(cu, dbw, 0, dbg, dbm, dbv, 0, NBig, RT_SHAMPOO_F32, &bo));
+        download(cu, bw, dbw, NBig * sizeof(float));
+        CHECK(fabsf((10.0f - bw[0]) - 0.05f) < 1e-5f && fabsf((0.0f - bw[NBig - 1]) - 0.05f) < 1e-5f);
+        device_free(cu, dbw); device_free(cu, dbg); device_free(cu, dbm); device_free(cu, dbv);
+        free(bw); free(bg); free(bm); free(bv);
+        /* CUDA NaN propagation through FP64 warp/CTA max reduction (lane 0 NaN vs active/inactive finite lanes). */
+        float nw[2] = {1.0f, 1.0f}, ng[2] = {NAN, 1.0f}, nm[2] = {0.0f, 0.0f}, nv[2] = {0.0f, 0.0f};
+        rt_adam_clippy_v3_options_t no = {
+            {1.0f, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 1.0f, 1},
+            RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+        };
+        CUdeviceptr dnw = device_buffer(cu, nw, sizeof(nw)), dng = device_buffer(cu, ng, sizeof(ng));
+        CUdeviceptr dnm = device_buffer(cu, nm, sizeof(nm)), dnv = device_buffer(cu, nv, sizeof(nv));
+        OK(rt_cuda_adam_clippy_v3_step(cu, dnw, 0, dng, dnm, dnv, 0, 2, RT_SHAMPOO_F32, &no));
+        download(cu, nw, dnw, sizeof(nw));
+        CHECK(isnan(nw[0]) && isnan(nw[1]));
+        device_free(cu, dnw); device_free(cu, dng); device_free(cu, dnm); device_free(cu, dnv);
+    } else {
+        /* Tensorwise proportional scaling invariant: worst ratio element hits bound, others scale equally. */
+        float tw[2] = {10.0f, 0.0f}, tg[2] = {1.0f, 1.0f}, tm[2] = {0.0f, 0.0f}, tv[2] = {0.0f, 0.0f};
+        rt_adam_clippy_v3_options_t to = {
+            {1.0f, 0.0f, 1.0f, 1e-6f, 0.0f, 1.0f, 0.1f, 0.05f, 1},
+            RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+        };
+        /* Element 0: w=10, limit=1.05, u~=1.0 -> ratio~=0.952; Element 1: w=0, limit=0.05, u~=1.0 -> ratio~=20.
+         * So tensorwise scale ~= 0.05 / u ~= 0.05, scaling BOTH elements' updates by ~0.05! */
+        OK(rt_cpu_adam_clippy_v3_step(tw, NULL, tg, tm, tv, NULL, 2, RT_SHAMPOO_F32, &to));
+        CHECK(fabsf((10.0f - tw[0]) - 0.05f) < 1e-5f && fabsf((0.0f - tw[1]) - 0.05f) < 1e-5f);
+        /* Finite ratio overflow resistance: lr=FLT_MAX, limit=0.125 must clip to -0.125 (never 0 via f32 Inf). */
+        float ow = 0.0f, og = 1.0f, om = 0.0f, ov = 0.0f;
+        rt_adam_clippy_v3_options_t oo = {
+            {FLT_MAX, 0.0f, 1.0f, 1.0f, 0.0f, 1.0f, 0.0f, 0.125f, 1},
+            RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+        };
+        OK(rt_cpu_adam_clippy_v3_step(&ow, NULL, &og, &om, &ov, NULL, 1, RT_SHAMPOO_F32, &oo));
+        CHECK(fabsf(ow - (-0.125f)) < 1e-6f);
+        /* FP32 unclipped-step overflow resistance: g=2^-80, lr=2^120, eps=2^-100 (step=2^140 > FLT_MAX) -> -0.125. */
+        float sw = 0.0f, sg = ldexpf(1.0f, -80), sm = 0.0f, sv = 0.0f;
+        rt_adam_clippy_v3_options_t so = {
+            {ldexpf(1.0f, 120), 0.0f, 1.0f, ldexpf(1.0f, -100), 0.0f, 1.0f, 0.0f, 0.125f, 1},
+            RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+        };
+        OK(rt_cpu_adam_clippy_v3_step(&sw, NULL, &sg, &sm, &sv, NULL, 1, RT_SHAMPOO_F32, &so));
+        CHECK(fabsf(sw - (-0.125f)) < 1e-6f);
+        /* Large-N CPU check (N = 262145) with unique max ratio at final index. */
+        enum { NBig = 262145 };
+        float *bw = calloc(NBig, sizeof(float)), *bg = calloc(NBig, sizeof(float));
+        float *bm = calloc(NBig, sizeof(float)), *bv = calloc(NBig, sizeof(float));
+        CHECK(bw && bg && bm && bv);
+        bw[0] = 10.0f; bg[0] = 1.0f;
+        bw[NBig - 1] = 0.0f; bg[NBig - 1] = 1.0f;
+        OK(rt_cpu_adam_clippy_v3_step(bw, NULL, bg, bm, bv, NULL, NBig, RT_SHAMPOO_F32, &to));
+        CHECK(fabsf((10.0f - bw[0]) - 0.05f) < 1e-5f && fabsf((0.0f - bw[NBig - 1]) - 0.05f) < 1e-5f);
+        free(bw); free(bg); free(bm); free(bv);
+        /* Edge case: limit == 0 with u == 0 must NOT produce NaN (scale stays 1.0). */
+        float zw[2] = {0.0f, 2.0f}, zg[2] = {0.0f, 0.5f}, zm[2] = {0.0f, 0.0f}, zv[2] = {0.0f, 0.0f};
+        rt_adam_clippy_v3_options_t zo = {
+            {0.1f, 0.0f, 1.0f, 1e-6f, 0.0f, 1.0f, 0.5f, 0.0f, 1},
+            RT_ADAM_CLIPPY_FLAG_TENSORWISE, 0
+        };
+        OK(rt_cpu_adam_clippy_v3_step(zw, NULL, zg, zm, zv, NULL, 2, RT_SHAMPOO_F32, &zo));
+        CHECK(zw[0] == 0.0f && isfinite(zw[1]) && zw[1] < 2.0f);
+        /* Edge case: limit == 0 with non-zero finite u -> scale == 0 (decoupled weight decay only). */
+        float z2w[2] = {0.0f, 2.0f}, z2g[2] = {1.0f, 1.0f}, z2m[2] = {0.0f, 0.0f}, z2v[2] = {0.0f, 0.0f};
+        zo.base.weight_decay = 0.25f;
+        OK(rt_cpu_adam_clippy_v3_step(z2w, NULL, z2g, z2m, z2v, NULL, 2, RT_SHAMPOO_F32, &zo));
+        CHECK(z2w[0] == 0.0f && fabsf(z2w[1] - 1.95f) < 1e-6f);
+        /* Edge case: NaN gradient propagates NaN through tensorwise reduction, never fabricates finite weight. */
+        float nw[2] = {1.0f, 2.0f}, ng[2] = {NAN, 0.5f}, nm[2] = {0.0f, 0.0f}, nv[2] = {0.0f, 0.0f};
+        uint16_t nsh[2] = {0, 0};
+        OK(rt_cpu_adam_clippy_v3_step(nw, nsh, ng, nm, nv, NULL, 2, RT_SHAMPOO_F32, &to));
+        CHECK(isnan(nw[0]) && isnan(nw[1]) && nsh[0] == 0x7fffu && nsh[1] == 0x7fffu);
+        /* Negative checks: beta2 > 1, unknown flags, non-zero reserved. */
+        rt_adam_clippy_v3_options_t bad = to;
+        bad.base.beta2 = 1.01f;
+        CHECK(rt_cpu_adam_clippy_v3_step(tw, NULL, tg, tm, tv, NULL, 2, RT_SHAMPOO_F32, &bad) == RT_SHAMPOO_INVALID);
+        bad = to; bad.flags = 2u;
+        CHECK(rt_cpu_adam_clippy_v3_step(tw, NULL, tg, tm, tv, NULL, 2, RT_SHAMPOO_F32, &bad) == RT_SHAMPOO_INVALID);
+        bad = to; bad.reserved = 1u;
+        CHECK(rt_cpu_adam_clippy_v3_step(tw, NULL, tg, tm, tv, NULL, 2, RT_SHAMPOO_F32, &bad) == RT_SHAMPOO_INVALID);
     }
 }
 
@@ -419,11 +605,12 @@ int main(int argc, char **argv) {
         else { fprintf(stderr, "unknown option: %s\n", argv[i]); return EXIT_FAILURE; }
     }
     test_adam(NULL);
+    test_adam_v3(NULL);
     test_roots(NULL);
     test_diagonal(NULL, RT_SHAMPOO_ADAM); test_diagonal(NULL, RT_SHAMPOO_RMSPROP);
     test_shards(NULL);
     test_sparse(NULL);
-    puts("[PASS] CPU AdamClippy, inverse roots, sharded Shampoo and sparse Adagrad");
+    puts("[PASS] CPU AdamClippy, AdamClippy V3, inverse roots, sharded Shampoo and sparse Adagrad");
     if (bench) benchmark(NULL, true);
     rt_cuda_shampoo_t *cu = NULL;
     rt_shampoo_status_t rc = rt_cuda_shampoo_open(&cu, 0);
@@ -432,7 +619,7 @@ int main(int argc, char **argv) {
         return require_gpu ? EXIT_FAILURE : EXIT_SUCCESS;
     }
     OK(rc);
-    test_adam(cu); test_norm(cu); test_sparse(cu);
+    test_adam(cu); test_adam_v3(cu); test_norm(cu); test_sparse(cu);
     puts("[PASS] CUDA PTX JIT, AdamClippy, norm and sparse Adagrad");
     rc = rt_shampoo_lt_open(cu);
     bool gemm = rc != RT_SHAMPOO_UNAVAILABLE;

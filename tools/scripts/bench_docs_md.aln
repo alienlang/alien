@@ -1437,16 +1437,22 @@
           (cat "`ring` at **" (conc-fmt-ns rg-a) "/hop**"
                (if (null bits) "" (cat " (" (string-join bits ", ") ")")))))))
 
+  ;; Returns precise churn elapsed_ns when positive, falling back to us_per_actor for minimal fixtures.
+  (def- conc-churn-ratio-val (conc lang)
+    (let ((ns (get-conc-float conc "churn" lang "elapsed_ns")))
+      (if (pos-f64-p ns) ns (get-conc-float conc "churn" lang "us_per_actor"))))
+
   ;; Formats the churn segment for CONCURRENCY_SUMMARY, or nil when churn is absent.
   (def- conc-summary-churn-seg (conc)
     (let* ((ch-a (get-conc-float conc "churn" "alien" "us_per_actor"))
-           (ch-e (get-conc-float conc "churn" "erl" "us_per_actor"))
-           (ch-c (get-conc-float conc "churn" "c" "us_per_actor"))
-           (ch-r (get-conc-float conc "churn" "rust" "us_per_actor")))
+           (ra (conc-churn-ratio-val conc "alien"))
+           (re (conc-churn-ratio-val conc "erl"))
+           (rc (conc-churn-ratio-val conc "c"))
+           (rr (conc-churn-ratio-val conc "rust")))
       (if (not (pos-f64-p ch-a))
         nil
-        (let* ((vs-e (if (conc-beats-p ch-e ch-a) (cat "**" (ml-fmt-x2 (f64/ ch-e ch-a)) "** Erlang") nil))
-               (vs-cr (conc-cr-span ch-a ch-c ch-r t))
+        (let* ((vs-e (if (conc-beats-p re ra) (cat "**" (ml-fmt-x2 (f64/ re ra)) "** Erlang") nil))
+               (vs-cr (conc-cr-span ra rc rr t))
                (bits (keep-some (list vs-e vs-cr))))
           (cat "`churn` at **" (conc-fmt-us ch-a) "/actor**"
                (if (null bits) "" (cat " (" (string-join bits ", ") ")")))))))
@@ -1641,7 +1647,7 @@
     (let* ((specs (list (vec "pingpong" "ns_per_hop" nil nil "`pingpong`")
                         (vec "ring" "ns_per_hop" nil nil "`ring`")
                         (vec "fanout" "elapsed_ms" nil t "`fanout`")
-                        (vec "churn" "us_per_actor" nil nil "`churn`")
+                        (vec "churn" (if (pos-f64-p (get-conc-float conc "churn" "alien" "elapsed_ns")) "elapsed_ns" "us_per_actor") nil nil "`churn`")
                         (vec "http_ka" "req_per_sec" t nil "`http_ka`")))
            (tally (conc-tally-outcomes conc specs 0 0 nil nil))
            (tot (at tally 0))
