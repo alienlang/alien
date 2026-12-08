@@ -816,7 +816,10 @@ pub mod xa_run_tests_lib {
             "tests/queue_rely_test.aln",
             "tests/queue_rely_edge_test.aln",
             "tests/textidx_test.aln",
-            "tests/textidx_edge_test.aln"
+            "tests/textidx_edge_test.aln",
+            "tests/act_harness_common.aln",
+            "tests/act_auth_check.aln",
+            "tests/act_tcp_check.aln"
         ]
     }
 

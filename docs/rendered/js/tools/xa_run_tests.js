@@ -2079,24 +2079,43 @@ function xrtRunVerifyCmd(repoRoot, needCd, scriptPath, extraArgs, extraEnv) {
   }
 }
 
-/** Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing). */
+/**
+ * Build the pure-Alien raw-socket TCP wire/auth harness (tests/act_tcp_check.aln or tests/act_auth_check.aln) with
+ * build/alien --acr into a private temp dir and run it for target be; the harness prints its own [SKIP] lines.
+ */
 /** @param {string} repoRoot @param {boolean} needCd @param {string} scriptPath @param {string} kind @param {string} be @caps (!fs-ro !exec) @returns {XrtCmdRes} */
 function xrtTcpCheck(repoRoot, needCd, scriptPath, kind, be) {
   const isWire = al_equal(kind, "wire");
   const labelBase = (al_truthy(isWire) ? "tcp-wire-and-mailbox-cap" : "tcp-handshake-negative-auth");
-  const shRel = (al_truthy(isWire) ? "tests/act_tcp_check.sh" : "tests/act_auth_check.sh");
+  const srcRel = (al_truthy(isWire) ? "tests/act_tcp_check.aln" : "tests/act_auth_check.aln");
   const pfx = (al_truthy(isWire) ? "acttcp" : "actauth");
-  if (((!(al_equal(be, "aarch64"))) && (xrtWhichInPath("python3", scriptPath) === null))) {
-    return [0n, ("[SKIP] " + labelBase + " (" + be + "): python3 not found\n"), ""];
+  const td = sh.mktempDir(pfx);
+  if ((td === null)) {
+    return [1n, "", (labelBase + ": failed to create temp dir\n")];
   } else {
-    const td = sh.mktempDir(pfx);
-    if ((td === null)) {
-      return [1n, "", (labelBase + ": failed to create temp dir\n")];
-    } else {
-      const res = xrtExecInRepo(repoRoot, needCd, [cons("PATH", scriptPath), cons("TARGET", be)], xrtShScript(shRel, [td]));
-      sh.rmRf(td);
-      return res;
-    }
+    const bin = sh.pathJoin(td, "harness");
+    const envp = [cons("PATH", scriptPath), cons("TARGET", be)];
+    const cres = xrtExecInRepo(repoRoot, needCd, envp, [
+      sh.pathJoin(repoRoot, "build/alien"),
+      "--acr",
+      "--lib-dir",
+      "lib",
+      "--file",
+      srcRel,
+      "--out-elf",
+      bin
+    ]);
+    const res = (
+      (al_at(cres, 0n) === 0n)
+        ? xrtExecInRepo(repoRoot, needCd, envp, [bin, "--target", be, td])
+        : [
+          al_at(cres, 0n),
+          al_at(cres, 1n),
+          (labelBase + " (" + be + "): failed to build " + srcRel + "\n" + al_at(cres, 2n))
+        ]
+    );
+    sh.rmRf(td);
+    return res;
   }
 }
 

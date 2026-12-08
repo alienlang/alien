@@ -2163,29 +2163,48 @@ func xrtRunVerifyCmd(repoRoot string, needCd bool, scriptPath string, extraArgs 
 	}
 }
 
-// Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing).
+// Build the pure-Alien raw-socket TCP wire/auth harness (tests/act_tcp_check.aln or tests/act_auth_check.aln) with
+// build/alien --acr into a private temp dir and run it for target be; the harness prints its own [SKIP] lines.
 // !caps: (!fs-ro !exec)
 func xrtTcpCheck(repoRoot string, needCd bool, scriptPath string, kind string, be string) XrtCmdRes {
 	isWire := alEqual(kind, "wire")
 	labelBase := func() any { if alTruthy(isWire) { return "tcp-wire-and-mailbox-cap" }; return "tcp-handshake-negative-auth" }()
-	shRel := func() any { if alTruthy(isWire) { return "tests/act_tcp_check.sh" }; return "tests/act_auth_check.sh" }()
+	srcRel := func() any { if alTruthy(isWire) { return "tests/act_tcp_check.aln" }; return "tests/act_auth_check.aln" }()
 	pfx := func() any { if alTruthy(isWire) { return "acttcp" }; return "actauth" }()
-	if ((!(alEqual(be, "aarch64"))) && (xrtWhichInPath("python3", scriptPath) == nil)) {
-		return []any{0, alCat("[SKIP] ", labelBase, " (", be, "): python3 not found\n"), ""}
+	td := sh.mktempDir(pfx)
+	if (td == nil) {
+		return []any{1, "", alCat(labelBase, ": failed to create temp dir\n")}
 	} else {
-		td := sh.mktempDir(pfx)
-		if (td == nil) {
-			return []any{1, "", alCat(labelBase, ": failed to create temp dir\n")}
-		} else {
-			res := xrtExecInRepo(
-				repoRoot,
-				needCd,
-				[]any{alCons("PATH", scriptPath), alCons("TARGET", be)},
-				xrtShScript(shRel, []any{td}),
-			)
-			sh.rmRf(td)
-			return res
-		}
+		bin := sh.pathJoin(td, "harness")
+		envp := []any{alCons("PATH", scriptPath), alCons("TARGET", be)}
+		cres := xrtExecInRepo(
+			repoRoot,
+			needCd,
+			envp,
+			[]any{
+				sh.pathJoin(repoRoot, "build/alien"),
+				"--acr",
+				"--lib-dir",
+				"lib",
+				"--file",
+				srcRel,
+				"--out-elf",
+				bin,
+			},
+		)
+		res := func() any {
+			if (alAt(cres, 0) == 0) {
+				return xrtExecInRepo(repoRoot, needCd, envp, []any{bin, "--target", be, td})
+			} else {
+				return []any{
+					alAt(cres, 0),
+					alAt(cres, 1),
+					alCat(labelBase, " (", be, "): failed to build ", srcRel, "\n", alAt(cres, 2)),
+				}
+			}
+		}()
+		sh.rmRf(td)
+		return res
 	}
 }
 

@@ -2019,7 +2019,8 @@ xrt_run_verify_cmd(RepoRoot, NeedCd, ScriptPath, ExtraArgs, ExtraEnv) ->
             )
     end.
 
-%% Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing).
+%% Build the pure-Alien raw-socket TCP wire/auth harness (tests/act_tcp_check.aln or tests/act_auth_check.aln) with
+%% build/alien --acr into a private temp dir and run it for target be; the harness prints its own [SKIP] lines.
 % !caps: (!fs-ro !exec)
 % -spec xrt_tcp_check(string(), boolean(), string(), string(), string()) -> xrt_cmd_res().
 xrt_tcp_check(RepoRoot, NeedCd, ScriptPath, Kind, Be) ->
@@ -2028,30 +2029,46 @@ xrt_tcp_check(RepoRoot, NeedCd, ScriptPath, Kind, Be) ->
         true -> "tcp-wire-and-mailbox-cap";
         false -> "tcp-handshake-negative-auth"
     end,
-    ShRel = case al_truthy(IsWire) of
-        true -> "tests/act_tcp_check.sh";
-        false -> "tests/act_auth_check.sh"
+    SrcRel = case al_truthy(IsWire) of
+        true -> "tests/act_tcp_check.aln";
+        false -> "tests/act_auth_check.aln"
     end,
     Pfx = case al_truthy(IsWire) of
         true -> "acttcp";
         false -> "actauth"
     end,
-    case ((not (Be =:= "aarch64")) andalso al_null(xrt_which_in_path("python3", ScriptPath))) of
-        true -> al_vec([0, ("[SKIP] " ++ LabelBase ++ " (" ++ Be ++ "): python3 not found\n"), ""]);
+    Td = sh:mktemp_dir(Pfx),
+    case (Td =:= nil orelse Td =:= []) of
+        true -> al_vec([1, "", (LabelBase ++ ": failed to create temp dir\n")]);
         false ->
-            Td = sh:mktemp_dir(Pfx),
-            case (Td =:= nil orelse Td =:= []) of
-                true -> al_vec([1, "", (LabelBase ++ ": failed to create temp dir\n")]);
+            Bin = sh:path_join(Td, "harness"),
+            Envp = [al_cons("PATH", ScriptPath), al_cons("TARGET", Be)],
+            Cres = xrt_exec_in_repo(
+                RepoRoot,
+                NeedCd,
+                Envp,
+                [
+                    sh:path_join(RepoRoot, "build/alien"),
+                    "--acr",
+                    "--lib-dir",
+                    "lib",
+                    "--file",
+                    SrcRel,
+                    "--out-elf",
+                    Bin
+                ]
+            ),
+            Res = case (al_at(Cres, 0) =:= 0) of
+                true -> xrt_exec_in_repo(RepoRoot, NeedCd, Envp, [Bin, "--target", Be, Td]);
                 false ->
-                    Res = xrt_exec_in_repo(
-                        RepoRoot,
-                        NeedCd,
-                        [al_cons("PATH", ScriptPath), al_cons("TARGET", Be)],
-                        xrt_sh_script(ShRel, [Td])
-                    ),
-                    sh:rm_rf(Td),
-                    Res
-            end
+                    al_vec([
+                        al_at(Cres, 0),
+                        al_at(Cres, 1),
+                        (LabelBase ++ " (" ++ Be ++ "): failed to build " ++ SrcRel ++ "\n" ++ al_at(Cres, 2))
+                    ])
+            end,
+            sh:rm_rf(Td),
+            Res
     end.
 
 %% Run a script inside a private temp dir passed as its final argument, removing the temp dir afterward.
