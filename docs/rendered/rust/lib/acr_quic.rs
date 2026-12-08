@@ -842,12 +842,13 @@ pub mod acr_quic {
         pub rd: Option<Pid<QMsg>>,
         pub ku: qtx::Qkeyup,
         pub ku_prev_exp: i64,
+        pub ku_next_rx: QKeys,
         pub gso: qtx::Qgso,
         pub app_goaway: i64,
     }
 
-    pub fn make_qconn(client: bool, fd: i64, ip: String, port: i64, dcid: String, scid: String, odcid: String, cfg: QuicConfig, state: i64, sp0: QSpace, sp1: QSpace, sp2: QSpace, streams: HashMap<i64, Qstream>, sendq: Vec<i64>, new_streams: Vec<i64>, flow: Qflow, cc: Qcong, cnt: Qcnt, hs: Qhs, reads: Vec<QPend>, accepts: Vec<QPend>, readys: Vec<QPend>, endpoint: Option<Pid<QMsg>>, early: Vec<String>, last_rx: i64, err_code: i64, err_reason: String, peer_code: i64, local_code: i64, close_req: Option<QPend>, close_code: i64, close_reason: String, close_dgram: String, close_resends: i64, close_due: bool, linger: i64, discard: i64, announced: bool, born: i64, rx_bytes: i64, tx_bytes: i64, validated: bool, path_resps: i64, path: qcc::Qpath, cids: qcc::Qcids, rd: Option<Pid<QMsg>>, ku: qtx::Qkeyup, ku_prev_exp: i64, gso: qtx::Qgso, app_goaway: i64) -> QConn {
-        QConn { client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd, ku, ku_prev_exp, gso, app_goaway }
+    pub fn make_qconn(client: bool, fd: i64, ip: String, port: i64, dcid: String, scid: String, odcid: String, cfg: QuicConfig, state: i64, sp0: QSpace, sp1: QSpace, sp2: QSpace, streams: HashMap<i64, Qstream>, sendq: Vec<i64>, new_streams: Vec<i64>, flow: Qflow, cc: Qcong, cnt: Qcnt, hs: Qhs, reads: Vec<QPend>, accepts: Vec<QPend>, readys: Vec<QPend>, endpoint: Option<Pid<QMsg>>, early: Vec<String>, last_rx: i64, err_code: i64, err_reason: String, peer_code: i64, local_code: i64, close_req: Option<QPend>, close_code: i64, close_reason: String, close_dgram: String, close_resends: i64, close_due: bool, linger: i64, discard: i64, announced: bool, born: i64, rx_bytes: i64, tx_bytes: i64, validated: bool, path_resps: i64, path: qcc::Qpath, cids: qcc::Qcids, rd: Option<Pid<QMsg>>, ku: qtx::Qkeyup, ku_prev_exp: i64, ku_next_rx: QKeys, gso: qtx::Qgso, app_goaway: i64) -> QConn {
+        QConn { client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd, ku, ku_prev_exp, ku_next_rx, gso, app_goaway }
     }
 
     /// Fresh packet number space with the given keys.
@@ -950,6 +951,7 @@ pub mod acr_quic {
             rd,
             qtx::ku_empty(),
             -1,
+            no_keys(),
             qtx::make_qgso(true, None, 0, 0),
             -1
         )
@@ -1175,10 +1177,16 @@ pub mod acr_quic {
             };
             let c4 = (if (qtx::hsstepres_c1(r).len() > 0) { queue_crypto(c3, 1, qtx::hsstepres_c1(r)) } else { c3 });
             let c5 = if (qtx::hsstepres_ap_tx(r).len() > 0) {
-                qconn_with_ku(
-                    install_keys(c4, 2, quic_derive_keys_for(cipher, qtx::hsstepres_ap_tx(r)), quic_derive_keys_for(cipher, qtx::hsstepres_ap_rx(r))),
-                    qtx::ku_init(cipher, qtx::hsstepres_ap_tx(r), qtx::hsstepres_ap_rx(r))
-                )
+                {
+                    let nxt = qtx::ku_precompute_next_rx(cipher, qtx::hsstepres_ap_rx(r));
+                    qconn_with_ku_next_rx(
+                        qconn_with_ku(
+                            install_keys(c4, 2, quic_derive_keys_for(cipher, qtx::hsstepres_ap_tx(r)), quic_derive_keys_for(cipher, qtx::hsstepres_ap_rx(r))),
+                            qtx::ku_init(cipher, qtx::hsstepres_ap_tx(r), qtx::hsstepres_ap_rx(r))
+                        ),
+                        make_qkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
+                    )
+                }
             } else {
                 c4
             };
@@ -1928,7 +1936,11 @@ pub mod acr_quic {
         } else {
             let nrx = make_qkeys(qtx::kuopenres_rx_key(res), qtx::kuopenres_rx_iv(res), qkeys_hp(rx));
             let exp = al_wrap((now + al_wrap((3 * qtx::pto_deadline_val(0, true, qconn_cc(c), 2)))));
-            let c1 = qconn_with_ku_prev_exp(qconn_with_ku(cset(c, 2, qspace_with_rx(sp, nrx)), ku2), exp);
+            let nxt = qtx::ku_precompute_next_rx(qhs_cipher(qconn_hs(c)), qtx::qkeyup_rx_sec(ku2));
+            let c1 = qconn_with_ku_next_rx(
+                qconn_with_ku_prev_exp(qconn_with_ku(cset(c, 2, qspace_with_rx(sp, nrx)), ku2), exp),
+                make_qkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
+            );
             if al_truthy(&(qtx::kuopenres_rotate_tx(res))) {
                 rotate_tx_keys(c1)
             } else {
@@ -1955,7 +1967,8 @@ pub mod acr_quic {
         let c = expire_prev_ku(c0, now);
         let sp = qconn_sp2(c);
         let rx = qspace_rx(sp);
-        let res = qtx::ku_unprotect_1rtt(
+        let nrx_c = qconn_ku_next_rx(c);
+        let res = qtx::ku_unprotect_1rtt_cached(
             qconn_ku(c),
             qhs_cipher(qconn_hs(c)),
             pkt,
@@ -1964,7 +1977,10 @@ pub mod acr_quic {
             qkeys_key(rx),
             qkeys_iv(rx),
             qkeys_hp(rx),
-            qspace_largest_rx(sp)
+            qspace_largest_rx(sp),
+            qkeys_hp(nrx_c),
+            qkeys_key(nrx_c),
+            qkeys_iv(nrx_c)
         );
         let st = qtx::kuopenres_status(res);
         let ku2 = qtx::kuopenres_ku(res);
@@ -2121,7 +2137,8 @@ pub mod acr_quic {
                 let c_ex = expire_prev_ku(c, now);
                 let sp2 = qconn_sp2(c_ex);
                 let rx = qspace_rx(sp2);
-                let res = qtx::ku_unprotect_1rtt(
+                let nrx_c = qconn_ku_next_rx(c_ex);
+                let res = qtx::ku_unprotect_1rtt_cached(
                     qconn_ku(c_ex),
                     qhs_cipher(qconn_hs(c_ex)),
                     d,
@@ -2130,7 +2147,10 @@ pub mod acr_quic {
                     qkeys_key(rx),
                     qkeys_iv(rx),
                     qkeys_hp(rx),
-                    qspace_largest_rx(sp2)
+                    qspace_largest_rx(sp2),
+                    qkeys_hp(nrx_c),
+                    qkeys_key(nrx_c),
+                    qkeys_iv(nrx_c)
                 );
                 let st = qtx::kuopenres_status(res);
                 let ku2 = qtx::kuopenres_ku(res);
