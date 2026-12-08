@@ -3235,6 +3235,7 @@ function xaBeA64TrampCpuDetectIr(): unknown {
     [sym("b"), ".La_epv_lp"],
     [sym("lbl"), ".La_epv_val"],
     [sym("ldr-b"), 2n, 0n, 0n],
+    [sym("cbz"), 2n, ".La_epv_no"],
     [sym("ldr-b"), 3n, 0n, 1n],
     [sym("cbnz"), 3n, ".La_epv_no"],
     [sym("cmp-i"), 2n, 48n],
