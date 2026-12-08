@@ -1123,7 +1123,8 @@ static int broadcast_frame(PushHub *h, const uint8_t *frame, size_t total, const
 }
 
 /* `P kind seq len [image_len]` (broadcast, optionally with the post-edit full image a
- * DELTA_AMDP leaves the client at) or `S seq len` (catch-up image only, no broadcast). */
+ * DELTA_AMDP leaves the client at) or `S seq len` (catch-up image only, no broadcast):
+ * decimal fields separated by single spaces, the line ending right after the last one. */
 static bool parse_push_cmd(const char *line, bool *snap_only, uint8_t *kind_out, uint64_t *seq_out,
                            uint32_t *len_out, uint32_t *img_out) {
     if ((line[0] != 'P' && line[0] != 'S') || line[1] != ' ') return false;
@@ -1131,14 +1132,15 @@ static bool parse_push_cmd(const char *line, bool *snap_only, uint8_t *kind_out,
     unsigned long long v[4] = {0, 0, 0, 0};
     int want = *snap_only ? 2 : 3, got = 0;
     const char *p = line + 2;
-    while (got < 4) {
+    for (;;) {
         char *end = NULL;
         if (*p < '0' || *p > '9') return false;
         errno = 0;
         v[got++] = strtoull(p, &end, 10);
         if (errno || end == p) return false;
         if (*end == '\0') break;
-        if (*end != ' ') return false;
+        /* A fifth field, or a space after the fourth, is a malformed command, not one to cut short. */
+        if (*end != ' ' || got == 4) return false;
         p = end + 1;
     }
     if (got != want && !(got == 4 && !*snap_only)) return false;
