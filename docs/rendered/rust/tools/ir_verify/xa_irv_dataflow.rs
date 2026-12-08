@@ -83,12 +83,20 @@ pub fn xav_fpm_del_mask_loop(fpm: XaiFpMap, mask: i64, r: i64) -> XaiFpMap {
     }
 }
 
-/// Clear every GPR in bitmask `mask` from the rbp/rsp-derived pointer map `fpm`.
+/// Clear every GPR in bitmask `mask` (bits 0..15) from the rbp/rsp-derived pointer map `fpm`. When bit 16 (`65536`) is
+/// set (vector scratch helpers that return their `rdi` buffer pointer in `rax`), copy `fpm[7]` onto `fpm[0]`.
 pub fn xav_fpm_del_mask(fpm: XaiFpMap, mask: i64) -> XaiFpMap {
     if ((mask == 0) || (fpm.len() == 0)) {
         fpm
     } else {
-        xav_fpm_del_mask_loop(fpm, mask, 0)
+        let ret_rdi_fp = (!((mask & 65536) == 0));
+        let be = (if al_truthy(&(ret_rdi_fp)) { al_map_get_or(fpm, 7, None) } else { None });
+        let f1 = xav_fpm_del_mask_loop(fpm, (mask & 65535), 0);
+        if (al_truthy(&(ret_rdi_fp)) && (!be.is_none())) {
+            map_put(f1, 0, be)
+        } else {
+            f1
+        }
     }
 }
 

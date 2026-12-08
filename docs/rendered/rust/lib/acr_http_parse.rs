@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 4 structs | 35 effectful]
+// [Alien pure view (rust) | 128 fns, 4 structs | 37 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -19,7 +19,7 @@ fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
 pub mod acr_http_parse {
-    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-until-eof-dl
+    // export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
     use acr_net as net;
 
@@ -1739,43 +1739,17 @@ pub mod acr_http_parse {
         }
     }
 
-    /// One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
-    /// trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
-    /// read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
-    /// at any w, and only a slice that ran out with time still left is retried.
+    /// Plain socket reads may resume after a one-second slice, but early failures are terminal.
     // local
     // !caps: !io
-    fn dl_read(s: DlSrc, want: i64, dl: i64) -> (Symbol, DlSrc, String) {
+    fn dl_read_fd(s: DlSrc, fd: i64, want: i64, dl: i64) -> (Symbol, DlSrc, String) {
         let left = dl_left_ms(dl);
         let w = (if (left > 1000) { 1000 } else { left });
         let slack = (if (w < 40) { al_wrap(al_div(al_wrap((w + 1)), 2)) } else { 20 });
         let t0 = net::acr_monotonic_ns();
-        let r: Option<(DlSrc, String)> = if (left <= 0) {
-            None
-        } else {
-            {
-                match s {
-                    acr_http_parse::DlSrc::DlFd(fd) => {
-                        let c = net::acr_tcp_read_opt(fd, want, w);
-                        if c.is_none() {
-                            None
-                        } else {
-                            cons(s, c)
-                        }
-                    }
-                    acr_http_parse::DlSrc::DlTls(c) => {
-                        let rd = tls_read_chunk(c, w);
-                        if rd.is_none() {
-                            None
-                        } else {
-                            cons(acr_http_parse::DlSrc::DlTls(head(rd)), tail(rd))
-                        }
-                    }
-                }
-            }
-        };
+        let r = (if (left <= 0) { None } else { net::acr_tcp_read_opt(fd, want, w) });
         if (!r.is_none()) {
-            vec![sym("ok"), head(r), tail(r)]
+            vec![sym("ok"), s, r]
         } else if (left <= 0) {
             vec![sym("timeout"), s, ""]
         } else if (al_wrap((net::acr_monotonic_ns() - t0)) < al_wrap((al_wrap((w - slack)) * 1000000))) {
@@ -1783,7 +1757,22 @@ pub mod acr_http_parse {
         } else if (dl_left_ms(dl) <= 0) {
             vec![sym("timeout"), s, ""]
         } else {
-            dl_read(s, want, dl)
+            dl_read_fd(s, fd, want, dl)
+        }
+    }
+
+    /// A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once.
+    // local
+    // !caps: !io
+    fn dl_read(s: DlSrc, want: i64, dl: i64) -> (Symbol, DlSrc, String) {
+        match s {
+            acr_http_parse::DlSrc::DlFd(fd) => {
+                dl_read_fd(s, fd, want, dl)
+            }
+            acr_http_parse::DlSrc::DlTls(c) => {
+                let r = tls_read_chunk_dl(c, dl);
+                vec![al_at(r, 0), acr_http_parse::DlSrc::DlTls(al_at(r, 1)), al_at(r, 2)]
+            }
         }
     }
 
@@ -1917,6 +1906,12 @@ pub mod acr_http_parse {
         }
     }
 
+    /// Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success.
+    // !caps: !io
+    pub fn read_chunked_trailers_dl(s: DlSrc, buf: String, dl: i64) -> DlRes {
+        trailers_dl(s, buf, dl, 64)
+    }
+
     /// Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
     // local
     // !caps: !io
@@ -1934,7 +1929,7 @@ pub mod acr_http_parse {
             } else if (elen > ext_left) {
                 make_dlres(sym("bad"), "chunk extensions too large", "", s1)
             } else if (sz == 0) {
-                let tr = trailers_dl(s1, dlres_rest(lr), dl, 64);
+                let tr = read_chunked_trailers_dl(s1, dlres_rest(lr), dl);
                 if al_eq(dlres_tag(tr), sym("ok")) {
                     make_dlres(sym("ok"), dl_join(parts), dlres_rest(tr), dlres_src(tr))
                 } else {

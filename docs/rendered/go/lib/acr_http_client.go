@@ -742,7 +742,7 @@ func makeHttpreadex(tag AlSym, why string, resp *HttpRespEx, rest string, src Dl
 }
 
 // HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
-// head becomes 'closed / 'reset, and every other failure 'timeout, 'reset or 'protocol.
+// head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
 // local
 func exFail(r Dlres, first bool, big AlSym) HttpReadEx {
 	tg := dlresTag(r)
@@ -756,7 +756,10 @@ func exFail(r Dlres, first bool, big AlSym) HttpReadEx {
 				return alSym("closed")
 			} else if (alTruthy(first) && alEq(tg, alSym("err"))) {
 				return alSym("reset0")
-			} else if (alEq(tg, alSym("err")) || alEq(tg, alSym("err-partial"))) {
+			} else if (alEq(tg, alSym("err")) ||
+				alEq(tg, alSym("err-partial")) ||
+				alEq(tg, alSym("eof")) ||
+				alEq(tg, alSym("eof-partial"))) {
 				return alSym("reset")
 			} else {
 				return alSym("protocol")
@@ -916,7 +919,18 @@ func respExBody(s Dlsrc, rest string, method string, dl int64, maxBody int64, ve
 										return alAnd(
 											(!(alTruthy(hasTe) && alEqual(ver, "HTTP/1.0"))),
 											func() any {
-												return httpShouldKeepAliveP(ver, hm)
+												return alAnd(
+													func() any {
+														_ = dlresSrc(br)
+														if false {
+															return (alLen(tls.acrTlsReadAhead(c)) == 0)
+														}
+														return true
+													}(),
+													func() any {
+														return httpShouldKeepAliveP(ver, hm)
+													},
+												)
 											},
 										)
 									},

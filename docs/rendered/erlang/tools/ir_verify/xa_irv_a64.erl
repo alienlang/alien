@@ -656,11 +656,14 @@ xav_a64_target_policy_err(Tgt, FnEntries, StrictP, FnName, Idx) ->
         false -> case al_truthy(xav_a64_data_lbl_p(Tgt)) of
             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden transfer to data/closure label: " ++ Tgt);
             false -> case al_truthy(xav_str_starts_with_p(Tgt, "rt_")) of
-                true -> case (not al_truthy(xav_amir_rt_callable_p(Tgt))) of
-                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": non-user-callable runtime routine: " ++ Tgt);
-                    false -> case (al_truthy(StrictP) andalso (not al_truthy(xav_amir_rt_strict_unpriv_p(Tgt)))) of
-                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden effectful runtime routine under --strict-unpriv: " ++ Tgt);
-                        false -> ""
+                true -> case (xav_amir_vec_scratch_size(Tgt) > 0) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": x86-64-only scratch helper on AArch64: " ++ Tgt);
+                    false -> case (not al_truthy(xav_amir_rt_callable_p(Tgt))) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": non-user-callable runtime routine: " ++ Tgt);
+                        false -> case (al_truthy(StrictP) andalso (not al_truthy(xav_amir_rt_strict_unpriv_p(Tgt)))) of
+                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden effectful runtime routine under --strict-unpriv: " ++ Tgt);
+                            false -> ""
+                        end
                     end
                 end;
                 false -> case maps:is_key(Tgt, FnEntries) of
@@ -698,7 +701,7 @@ xav_a64_adr_policy_err(Lbl, FnEntries, LocalLbls, StrictP, FnName, Idx) ->
                 false -> case (al_truthy(xav_str_starts_with_p(Lbl, "rt_")) andalso
                     (not al_truthy(xav_str_starts_with_p(Lbl, "rt_clo_"))) andalso
                     (not al_truthy(xav_str_starts_with_p(Lbl, "rt_acr_clo_"))) andalso
-                    (not al_truthy(xav_amir_rt_callable_p(Lbl)))) of
+                    ((not al_truthy(xav_amir_rt_callable_p(Lbl))) orelse (xav_amir_vec_scratch_size(Lbl) > 0))) of
                     true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of runtime data or internal label: " ++ Lbl);
                     false -> case (al_truthy(StrictP) andalso (not al_truthy(xav_amir_clo_strict_unpriv_p(Lbl)))) of
                         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden adr-lbl of effectful builtin closure under --strict-unpriv: " ++ Lbl);

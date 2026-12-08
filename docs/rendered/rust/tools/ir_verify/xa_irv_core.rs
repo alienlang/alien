@@ -1378,9 +1378,9 @@ pub fn xav_build_mask_map_loop<K, V>(xs: Vec<K>, mask: V, m: HashMap<K, V>) -> H
     }), m, xs)
 }
 
-/// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+/// Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
 /// in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-/// `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+/// `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 pub fn xav_rt_i64_unbox_p(tgt: Val) -> Val {
     (
         (tgt == "rt_val_to_i64") ||
@@ -1388,7 +1388,10 @@ pub fn xav_rt_i64_unbox_p(tgt: Val) -> Val {
             (tgt == "rt_val_to_raw_i64") ||
             (
                 (tgt == "rt_w1d_in_nursery") ||
-                ((tgt == "rt_w1d_strbuf_writable") || (tgt == "rt_w1d_vec_writable"))
+                (
+                    (tgt == "rt_w1d_strbuf_writable") ||
+                    ((tgt == "rt_w1d_vec_writable") || (xav_amir_vec_scratch_size(tgt) > 0))
+                )
             )
         )
     )
@@ -1948,6 +1951,8 @@ pub fn xav_call_clobber_masks(lbl: Val, rt_tbls: Vec<Val>, fn_mv_min: XaiStrIntM
         (4038, 1, 0, 0)
     } else if xmm_part.contains_key(lbl) {
         (4038, 1, xmm_part.get(lbl), 0)
+    } else if (xav_amir_vec_scratch_size(lbl) > 0) {
+        (4038, 65537, 65535, 0)
     } else {
         (4038, 1, 65535, 0)
     }
@@ -2417,14 +2422,22 @@ fn xav_inst_needs_ubnd_p(ins: Vec<Val>, op: i64) -> bool {
     } else if (((op == 5) || (op == 6)) && pairp(tail(ins)) && pairp(tail(tail(ins)))) {
         let tgt = xav_i2(ins);
         if stringp(tgt) {
-            (if (tgt == "rt_call_clo") { true } else { xav_rt_variadic_name_p(tgt) })
+            if (tgt == "rt_call_clo") {
+                true
+            } else {
+                (if (tgt == "rt_f16_widen_v") { true } else { xav_rt_variadic_name_p(tgt) })
+            }
         } else {
             None
         }
     } else if (((op == 7) || (op == 8) || (op == 9)) && pairp(tail(ins))) {
         let tgt = xav_i1(ins);
         if stringp(tgt) {
-            (if (tgt == "rt_call_clo") { true } else { xav_rt_variadic_name_p(tgt) })
+            if (tgt == "rt_call_clo") {
+                true
+            } else {
+                (if (tgt == "rt_f16_widen_v") { true } else { xav_rt_variadic_name_p(tgt) })
+            }
         } else {
             None
         }

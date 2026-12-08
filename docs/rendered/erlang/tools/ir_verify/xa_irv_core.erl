@@ -1324,15 +1324,16 @@ xav_build_set_loop(Xs, M) ->
 xav_build_mask_map_loop(Xs, Mask, M) ->
     xav_list_fold(fun(Acc, X) -> al_put(Acc, X, Mask) end, M, Xs).
 
-%% Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+%% Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
 %% in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
-%% `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+%% `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
 xav_rt_i64_unbox_p(Tgt) ->
     ((Tgt =:= "rt_val_to_i64") orelse
         (Tgt =:= "rt_val_to_raw_i64") orelse
         (Tgt =:= "rt_w1d_in_nursery") orelse
         (Tgt =:= "rt_w1d_strbuf_writable") orelse
-        (Tgt =:= "rt_w1d_vec_writable")).
+        (Tgt =:= "rt_w1d_vec_writable") orelse
+        (xav_amir_vec_scratch_size(Tgt) > 0)).
 
 %% Strictly non-allocating rt_* helpers (verified via CFG fixed-point over src/xa_rt_*.aln)
 % -spec xav_rt_strict_noalloc_set() -> xai_str_set().
@@ -1906,7 +1907,10 @@ xav_call_clobber_masks(Lbl, RtTbls, FnMvMin) ->
                         true -> {values, 4038, 1, 0, 0};
                         false -> case maps:is_key(Lbl, XmmPart) of
                             true -> {values, 4038, 1, maps:get(Lbl, XmmPart, nil), 0};
-                            false -> {values, 4038, 1, 65535, 0}
+                            false -> case (xav_amir_vec_scratch_size(Lbl) > 0) of
+                                true -> {values, 4038, 65537, 65535, 0};
+                                false -> {values, 4038, 1, 65535, 0}
+                            end
                         end
                     end
                 end
@@ -2295,7 +2299,11 @@ xav_inst_needs_ubnd_p(Ins, Op) ->
                             case (Tgt =:= "rt_call_clo") of
                                 AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                                 _ ->
-                                    xav_rt_variadic_name_p(Tgt)
+                                    case (Tgt =:= "rt_f16_widen_v") of
+                                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                        _ ->
+                                            xav_rt_variadic_name_p(Tgt)
+                                    end
                             end;
                         false -> nil
                     end;
@@ -2304,9 +2312,13 @@ xav_inst_needs_ubnd_p(Ins, Op) ->
                         case is_list(Tgt_1) of
                             true ->
                                 case (Tgt_1 =:= "rt_call_clo") of
-                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                     _ ->
-                                        xav_rt_variadic_name_p(Tgt_1)
+                                        case (Tgt_1 =:= "rt_f16_widen_v") of
+                                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                            _ ->
+                                                xav_rt_variadic_name_p(Tgt_1)
+                                        end
                                 end;
                             false -> nil
                         end;

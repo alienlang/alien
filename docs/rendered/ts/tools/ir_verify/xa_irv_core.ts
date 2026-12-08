@@ -1493,9 +1493,9 @@ export function xavBuildMaskMapLoop<K, V>(xs: readonly K[], mask: V, m: Readonly
 }
 
 /**
- * Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers and the 0/1
+ * Identifies the runtime calls whose result stays raw in rax: the checked signed integer unboxers, the 0/1
  * in-place probes the inline FBIP fast paths call (`rt_w1d_in_nursery`, `rt_w1d_strbuf_writable`,
- * `rt_w1d_vec_writable`; x86-64 normally expands the first and last inline, but a real call stays raw).
+ * `rt_w1d_vec_writable`), and the raw-pointer vector scratch helpers (which return their `rdi` frame buffer in `rax`).
  */
 export function xavRtI64UnboxP(tgt: unknown): unknown {
   return (
@@ -1504,7 +1504,10 @@ export function xavRtI64UnboxP(tgt: unknown): unknown {
       al_equal(tgt, "rt_val_to_raw_i64") ||
       (
         al_equal(tgt, "rt_w1d_in_nursery") ||
-        (al_equal(tgt, "rt_w1d_strbuf_writable") || al_equal(tgt, "rt_w1d_vec_writable"))
+        (
+          al_equal(tgt, "rt_w1d_strbuf_writable") ||
+          (al_equal(tgt, "rt_w1d_vec_writable") || al_bool((xavAmirVecScratchSize(tgt) > 0n)))
+        )
       )
     )
   );
@@ -2076,6 +2079,8 @@ export function xavCallClobberMasks(lbl: unknown, rtTbls: readonly unknown[], fn
     return [4038n, 1n, 0n, 0n];
   } else if (xmmPart.has(lbl)) {
     return [4038n, 1n, (xmmPart.get(lbl) ?? null), 0n];
+  } else if ((xavAmirVecScratchSize(lbl) > 0n)) {
+    return [4038n, 65537n, 65535n, 0n];
   } else {
     return [4038n, 1n, 65535n, 0n];
   }
@@ -2681,10 +2686,26 @@ function xavInstNeedsUbndP(ins: readonly unknown[], op: bigint): boolean {
     return al_equal(xavI1(ins), 216n);
   } else if ((((op === 5n) || (op === 6n)) && pairp(tail(ins)) && pairp(tail(tail(ins))))) {
     const tgt = xavI2(ins);
-    return (stringp(tgt) ? (al_equal(tgt, "rt_call_clo") ? true : xavRtVariadicNameP(tgt)) : null);
+    return (
+      stringp(tgt)
+        ? (
+          al_equal(tgt, "rt_call_clo")
+            ? true
+            : (al_equal(tgt, "rt_f16_widen_v") ? true : xavRtVariadicNameP(tgt))
+        )
+        : null
+    );
   } else if ((((op === 7n) || (op === 8n) || (op === 9n)) && pairp(tail(ins)))) {
     const tgt = xavI1(ins);
-    return (stringp(tgt) ? (al_equal(tgt, "rt_call_clo") ? true : xavRtVariadicNameP(tgt)) : null);
+    return (
+      stringp(tgt)
+        ? (
+          al_equal(tgt, "rt_call_clo")
+            ? true
+            : (al_equal(tgt, "rt_f16_widen_v") ? true : xavRtVariadicNameP(tgt))
+        )
+        : null
+    );
   } else {
     return null;
   }

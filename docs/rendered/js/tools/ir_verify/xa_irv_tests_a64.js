@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 63 fns, 0 structs | 2 effectful]
+// [Alien pure view (js) | 64 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -7558,6 +7558,49 @@ function xavA64RunRealDumps(comp, td, rtA, rtB, verbose) {
   }
 }
 
+/** AArch64 negative cases refusing the x86-64-only raw-pointer vector scratch helpers (direct `bl` and `adr-lbl`). */
+// local
+/** @returns {readonly unknown[]} */
+function xavA64NegVscrCases() {
+  return [
+    [
+      "a64-neg-vscr-fma-v2f64",
+      true,
+      xavA64W6Framed("xfn_a64vscr1", [[sym("add-i"), 0n, 29n, 0n], [sym("bl"), "rt_fma_soft_v2f64"], [sym("movz"), 0n, 7n, 0n]]),
+      "x86-64-only scratch helper on AArch64: rt_fma_soft_v2f64"
+    ],
+    [
+      "a64-neg-vscr-fma-v4f32",
+      true,
+      xavA64W6Framed("xfn_a64vscr2", [[sym("add-i"), 0n, 29n, 0n], [sym("bl"), "rt_fma_soft_v4f32"], [sym("movz"), 0n, 7n, 0n]]),
+      "x86-64-only scratch helper on AArch64: rt_fma_soft_v4f32"
+    ],
+    [
+      "a64-neg-vscr-f16-narrow",
+      true,
+      xavA64W6Framed("xfn_a64vscr3", [[sym("mov-rr"), 0n, 28n], [sym("bl"), "rt_f16_narrow_v"], [sym("movz"), 0n, 7n, 0n]]),
+      "x86-64-only scratch helper on AArch64: rt_f16_narrow_v"
+    ],
+    [
+      "a64-neg-vscr-f16-widen",
+      true,
+      xavA64W6Framed("xfn_a64vscr4", [
+        [sym("add-i"), 0n, 29n, 0n],
+        [sym("movz"), 1n, 999n, 0n],
+        [sym("bl"), "rt_f16_widen_v"],
+        [sym("movz"), 0n, 7n, 0n]
+      ]),
+      "x86-64-only scratch helper on AArch64: rt_f16_widen_v"
+    ],
+    [
+      "a64-neg-vscr-adr-lbl",
+      true,
+      xavA64W6Framed("xfn_a64vscr5", [[sym("adr-lbl"), 10n, "rt_fma_soft_v2f64"], [sym("movz"), 0n, 7n, 0n]]),
+      "forbidden adr-lbl of runtime data or internal label: rt_fma_soft_v2f64"
+    ]
+  ];
+}
+
 /**
  * Synthetic AArch64 CT-verifier SIMD taint cases: secret in vn (pos 3) or vm (pos 4) must taint public vd (pos 2)
  * through v-smin/v-smax/v-sub/v-and and trip the cbz sink, and v-fsub must reject a secret operand as an FP sink.
@@ -7796,7 +7839,10 @@ function xavRunA64Selftest(comp, td, rtA, verbose) {
                                               xavA64NegW93AllocCases(),
                                               append(
                                                 xavA64IsrX9NegCases(),
-                                                append(xavA64NegFrameLinkCases(), append(xavA64NegTcLinkCases(), xavA64NegR141cCases()))
+                                                append(
+                                                  xavA64NegFrameLinkCases(),
+                                                  append(xavA64NegTcLinkCases(), append(xavA64NegR141cCases(), xavA64NegVscrCases()))
+                                                )
                                               )
                                             )
                                           )

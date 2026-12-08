@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 126 fns, 4 structs | 35 effectful]
+# [Alien pure view (python) | 128 fns, 4 structs | 37 effectful]
 from __future__ import annotations
 from dataclasses import dataclass
 from typing import Annotated, Any
@@ -53,7 +53,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_http_parse
 
-# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-until-eof-dl
+# export: httpheaders, httpcfg, httpparsereq, tcpreq, rdres, statusline, hdrstate, tlshdrres, tlshdrok, tlshdrerr, tlsbufres, tlsbufok, tlsbuftoolarge, tlsbuferr, format-status-line, int-to-hex, starts-with-p, wire-atom-p, sanitize-hdr-str, format-headers-tracked, parse-status-line, read-header-block, read-until-eof-loop, tls-read-header-block, tls-read-exact-body, tls-read-chunked-loop, tls-read-until-eof-loop, read-http-request, read-http-request-from, repeat-http-request, no-prev-req, tls-read-http-request, http-ascii-lower, http-trim-ows, http-parse-nonneg-int, http-eq-ci-slice-p, http-token-range-p, http-header-has-token-ci-p, http-should-keep-alive-p, http-head-framing-ok-p, http-parse-headers, http-read-exact-body, http-read-chunked, dlsrc, dlfd, dltls, dlres, make-dlres, dlres-tag, dlres-data, dlres-rest, dlres-src, dl-left-ms, read-header-range-dl, read-exact-loop-dl, read-line-crlf-dl, read-chunked-loop-dl, read-chunked-trailers-dl, read-until-eof-dl
 
 import acr_net as net
 
@@ -1559,35 +1559,17 @@ def acr_http_parse__dl_left_ms(dl_ns: int) -> int:
     else:
         return al_wrap((al_wrap((rem + 999999)) // 1000000))
 
-# One read of at most want bytes before dl-ns: each wait is min(remaining, 1000) ms and re-checks the deadline, so a
-# trickling peer cannot extend the call. #('ok src bytes) with "" at EOF, #('timeout ..) or #('err ..): a failed
-# read that returned before its wait slice w was used up (minus a slack of min(20, ceil(w / 2)) ms) is an early failure
-# at any w, and only a slice that ran out with time still left is retried.
+# Plain socket reads may resume after a one-second slice, but early failures are terminal.
 # local
 # !caps: !io
-def acr_http_parse__dl_read(s: AcrHttpParse__DlSrc, want: int, dl: int) -> tuple[str, AcrHttpParse__DlSrc, str]:
+def acr_http_parse__dl_read_fd(s: AcrHttpParse__DlSrc, fd: int, want: int, dl: int) -> tuple[str, AcrHttpParse__DlSrc, str]:
     left = acr_http_parse__dl_left_ms(dl)
     w = (1000 if (left > 1000) else left)
     slack = (al_wrap((al_wrap((w + 1)) // 2)) if (w < 40) else 20)
     t0 = net.acr_monotonic_ns()
-    r: tuple[AcrHttpParse__DlSrc, str] | None = (
-        None
-        if (left <= 0)
-        else (lambda __xar_m: (
-            (lambda fd: (lambda c: (None if (c is None) else cons(s, c)))(net.acr_tcp_read_opt(fd, want, w)))(__xar_m.fd)
-            if isinstance(__xar_m, AcrHttpParse__DlFd)
-            else (
-                (lambda c: (
-                    lambda rd:
-                        (None if (rd is None) else cons(AcrHttpParse__DlTls(head(rd)), tail(rd)))
-                )(tls_read_chunk(c, w)))(__xar_m.conn)
-                if isinstance(__xar_m, AcrHttpParse__DlTls)
-                else None
-            )
-        ))(s)
-    )
+    r = (None if (left <= 0) else net.acr_tcp_read_opt(fd, want, w))
     if (not (r is None)):
-        return [sym("ok"), head(r), tail(r)]
+        return [sym("ok"), s, r]
     elif (left <= 0):
         return [sym("timeout"), s, ""]
     elif (al_wrap((net.acr_monotonic_ns() - t0)) < al_wrap((al_wrap((w - slack)) * 1000000))):
@@ -1595,7 +1577,18 @@ def acr_http_parse__dl_read(s: AcrHttpParse__DlSrc, want: int, dl: int) -> tuple
     elif (acr_http_parse__dl_left_ms(dl) <= 0):
         return [sym("timeout"), s, ""]
     else:
-        return acr_http_parse__dl_read(s, want, dl)
+        return acr_http_parse__dl_read_fd(s, fd, want, dl)
+
+# A TLS read claims its state and closes on failure, so it gets the full remaining deadline exactly once.
+# local
+# !caps: !io
+def acr_http_parse__dl_read(s: AcrHttpParse__DlSrc, want: int, dl: int) -> tuple[str, AcrHttpParse__DlSrc, str]:
+    match s:
+        case AcrHttpParse__DlFd(fd):
+            return acr_http_parse__dl_read_fd(s, fd, want, dl)
+        case AcrHttpParse__DlTls(c):
+            r = tls_read_chunk_dl(c, dl)
+            return [al_at(r, 0), AcrHttpParse__DlTls(al_at(r, 1)), al_at(r, 2)]
 
 # DlRes for a failed dl-read: 'timeout, or err-tag for any other failure.
 # local
@@ -1714,6 +1707,11 @@ def acr_http_parse__trailers_dl(s: AcrHttpParse__DlSrc, buf: str, dl: int, n: in
     else:
         return acr_http_parse__trailers_dl(acr_http_parse__dlres_src(lr), acr_http_parse__dlres_rest(lr), dl, al_wrap((n - 1)))
 
+# Discard up to 64 well-formed HTTP/1.1 trailers, requiring a final empty line before reporting success.
+# !caps: !io
+def acr_http_parse__read_chunked_trailers_dl(s: AcrHttpParse__DlSrc, buf: str, dl: int) -> AcrHttpParse__DlRes:
+    return acr_http_parse__trailers_dl(s, buf, dl, 64)
+
 # Deadline-bounded chunked body loop with packed chunk-count and cumulative extension-byte bounds.
 # local
 # !caps: !io
@@ -1731,7 +1729,7 @@ def acr_http_parse__read_chunked_dl_bounded(s: AcrHttpParse__DlSrc, buf: str, ma
         elif (elen > ext_left):
             return acr_http_parse__make_dlres(sym("bad"), "chunk extensions too large", "", s1)
         elif al_num_eq(sz, 0):
-            tr = acr_http_parse__trailers_dl(s1, acr_http_parse__dlres_rest(lr), dl, 64)
+            tr = acr_http_parse__read_chunked_trailers_dl(s1, acr_http_parse__dlres_rest(lr), dl)
             if al_eq(acr_http_parse__dlres_tag(tr), sym("ok")):
                 return acr_http_parse__make_dlres(
                     sym("ok"),

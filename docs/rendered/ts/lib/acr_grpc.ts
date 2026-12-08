@@ -558,10 +558,10 @@ export namespace acr_grpc {
   export type GsReadAck = { tag: "GsReadNext" };
   export function GsReadNext(): GsReadAck { return { tag: "GsReadNext" }; }
 
-  /** Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream. */
+  /** Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream. */
   export interface GsInState {
     readonly active: boolean;
-    readonly buf: string;
+    readonly buf: gs.Grpcinput;
     readonly msgs: gs.Msgqueue;
     readonly err: [bigint, string] | null;
     readonly waiter: [Pid<GsAck>, bigint] | null;
@@ -2114,7 +2114,7 @@ export namespace acr_grpc {
         null,
         gsDeadline(st, hs, atNs),
         atNs,
-        makeGsinstate(streamIn, "", gs.mqEmpty(), null, null)
+        makeGsinstate(streamIn, gs.grpcInputEmpty(), gs.mqEmpty(), null, null)
       );
       const st1 = gsPut(st, sid, s);
       if (al_truthy(gsExpiredP(s, net.acrMonotonicNs()))) {

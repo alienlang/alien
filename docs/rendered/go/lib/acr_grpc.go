@@ -852,16 +852,16 @@ type GsReadNext struct{}
 
 func (GsReadNext) isGsReadAck() {}
 
-// Incremental client-stream/bidi input buffer, O(1) FIFO message queue, and pull waiter state for one stream.
+// Incremental segmented input, O(1) FIFO message queue, and pull waiter state for one stream.
 type GsInState struct {
 	Active bool
-	Buf string
+	Buf gs.Grpcinput
 	Msgs gs.Msgqueue
 	Err *struct{ Head int64; Tail string }
 	Waiter *struct{ Head AlPid[GsAck]; Tail int64 }
 }
 
-func makeGsinstate(active bool, buf string, msgs gs.Msgqueue, err *struct{ Head int64; Tail string }, waiter *struct{ Head AlPid[GsAck]; Tail int64 }) GsInState {
+func makeGsinstate(active bool, buf gs.Grpcinput, msgs gs.Msgqueue, err *struct{ Head int64; Tail string }, waiter *struct{ Head AlPid[GsAck]; Tail int64 }) GsInState {
 	return GsInState{Active: active, Buf: buf, Msgs: msgs, Err: err, Waiter: waiter}
 }
 
@@ -2550,7 +2550,7 @@ func gsOpenStream(st GsConn, sid int64, pairs []struct{ Head string; Tail string
 			nil,
 			gsDeadline(st, hs, atNs),
 			atNs,
-			makeGsinstate(streamIn, "", gs.mqEmpty(), nil, nil),
+			makeGsinstate(streamIn, gs.grpcInputEmpty(), gs.mqEmpty(), nil, nil),
 		)
 		st1 := gsPut(st, sid, s)
 		if alTruthy(gsExpiredP(s, net.acrMonotonicNs())) {
