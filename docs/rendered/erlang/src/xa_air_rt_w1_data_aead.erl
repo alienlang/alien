@@ -472,6 +472,15 @@ xa_air_rt_w1d_aead_gcm_sw() ->
         ],
         [
             routine,
+            "rt_w1d_aead_zero_buf",
+            [[p, ptr], [n, i64]],
+            '->',
+            nil,
+            [attrs, noguard],
+            ['let', [[i, i64, 0]], [while, ['<', i, n], [store, i64, p, i, 0], ['set!', i, ['+', i, 8]]]]
+        ],
+        [
+            routine,
             "rt_w1d_aes_gcm_sw",
             [[ctx, ptr], [nr, i64]],
             '->',
@@ -515,77 +524,94 @@ xa_air_rt_w1d_aead_gcm_sw() ->
                 [store, i64, x, 8, 0],
                 ['call-void', "rt_w1d_ghash_update_sw", x, h, ap, alen],
                 [
-                    'if',
-                    ['!=', isdec, 0],
-                    [
-                        'let',
-                        [[tag, ptr, [alloca, 16]]],
-                        ['call-void', "rt_w1d_ghash_update_sw", x, h, inp, ilen],
-                        ['call-void', "rt_w1d_gcm_tag_sw", x, h, ej0, alen, ilen, tag],
-                        ['if', ['!=', [call, "rt_w1d_aead_tag_eq", ['ptr->i64', tag], tagp], 1], [ret, 0]]
-                    ]
-                ],
-                [
                     'let',
-                    [[ctr, i64, 2], [pos, i64, 0]],
+                    [[ok, i64, 1]],
                     [
-                        while,
-                        ['<', pos, ilen],
-                        [store, i32, j0, 12, [bswap32, [trunc, i32, ctr]]],
-                        ['set!', ctr, ['and', ['+', ctr, 1], 4294967295]],
-                        ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', j0], ['ptr->i64', ks]],
+                        'if',
+                        ['!=', isdec, 0],
                         [
                             'let',
-                            [['rem', i64, ['-', ilen, pos]]],
+                            [[tag, ptr, [alloca, 16]]],
+                            ['call-void', "rt_w1d_ghash_update_sw", x, h, inp, ilen],
+                            ['call-void', "rt_w1d_gcm_tag_sw", x, h, ej0, alen, ilen, tag],
+                            ['if', ['!=', [call, "rt_w1d_aead_tag_eq", ['ptr->i64', tag], tagp], 1], ['set!', ok, 0]],
+                            ['call-void', "rt_w1d_aead_zero_buf", tag, 16]
+                        ]
+                    ],
+                    [
+                        'if',
+                        ['==', ok, 1],
+                        [
+                            progn,
+                            [
+                                'let',
+                                [[ctr, i64, 2], [pos, i64, 0]],
+                                [
+                                    while,
+                                    ['<', pos, ilen],
+                                    [store, i32, j0, 12, [bswap32, [trunc, i32, ctr]]],
+                                    ['set!', ctr, ['and', ['+', ctr, 1], 4294967295]],
+                                    ['call-void', "rt_w1d_aes_enc_sw", rk, nr, ['ptr->i64', j0], ['ptr->i64', ks]],
+                                    [
+                                        'let',
+                                        [['rem', i64, ['-', ilen, pos]]],
+                                        [
+                                            'if',
+                                            ['>=', 'rem', 16],
+                                            [
+                                                'let',
+                                                [[ip, ptr, ['i64->ptr', ['+', inp, pos]]], [op, ptr, ['i64->ptr', ['+', outp, pos]]]],
+                                                [store, i64, op, 0, ['xor', [load, i64, ip, 0], [load, i64, ks, 0]]],
+                                                [store, i64, op, 8, ['xor', [load, i64, ip, 8], [load, i64, ks, 8]]],
+                                                ['set!', pos, ['+', pos, 16]]
+                                            ],
+                                            [
+                                                'let',
+                                                [[k, i64, 0]],
+                                                [
+                                                    while,
+                                                    ['<', k, 'rem'],
+                                                    [
+                                                        store,
+                                                        i8,
+                                                        ['i64->ptr', ['+', outp, ['+', pos, k]]],
+                                                        0,
+                                                        [
+                                                            trunc,
+                                                            i8,
+                                                            [
+                                                                'xor',
+                                                                [zext, i64, [load, i8, ['i64->ptr', ['+', inp, ['+', pos, k]]], 0]],
+                                                                [zext, i64, [load, i8, ks, k]]
+                                                            ]
+                                                        ]
+                                                    ],
+                                                    ['set!', k, ['+', k, 1]]
+                                                ],
+                                                ['set!', pos, ilen]
+                                            ]
+                                        ]
+                                    ]
+                                ]
+                            ],
                             [
                                 'if',
-                                ['>=', 'rem', 16],
+                                ['==', isdec, 0],
                                 [
-                                    'let',
-                                    [[ip, ptr, ['i64->ptr', ['+', inp, pos]]], [op, ptr, ['i64->ptr', ['+', outp, pos]]]],
-                                    [store, i64, op, 0, ['xor', [load, i64, ip, 0], [load, i64, ks, 0]]],
-                                    [store, i64, op, 8, ['xor', [load, i64, ip, 8], [load, i64, ks, 8]]],
-                                    ['set!', pos, ['+', pos, 16]]
-                                ],
-                                [
-                                    'let',
-                                    [[k, i64, 0]],
-                                    [
-                                        while,
-                                        ['<', k, 'rem'],
-                                        [
-                                            store,
-                                            i8,
-                                            ['i64->ptr', ['+', outp, ['+', pos, k]]],
-                                            0,
-                                            [
-                                                trunc,
-                                                i8,
-                                                [
-                                                    'xor',
-                                                    [zext, i64, [load, i8, ['i64->ptr', ['+', inp, ['+', pos, k]]], 0]],
-                                                    [zext, i64, [load, i8, ks, k]]
-                                                ]
-                                            ]
-                                        ],
-                                        ['set!', k, ['+', k, 1]]
-                                    ],
-                                    ['set!', pos, ilen]
+                                    progn,
+                                    ['call-void', "rt_w1d_ghash_update_sw", x, h, outp, ilen],
+                                    ['call-void', "rt_w1d_gcm_tag_sw", x, h, ej0, alen, ilen, ['i64->ptr', tagp]]
                                 ]
                             ]
                         ]
-                    ]
-                ],
-                [
-                    'if',
-                    ['==', isdec, 0],
-                    [
-                        progn,
-                        ['call-void', "rt_w1d_ghash_update_sw", x, h, outp, ilen],
-                        ['call-void', "rt_w1d_gcm_tag_sw", x, h, ej0, alen, ilen, ['i64->ptr', tagp]]
-                    ]
-                ],
-                [ret, 1]
+                    ],
+                    ['call-void', "rt_w1d_aead_zero_buf", rk, 240],
+                    ['call-void', "rt_w1d_aead_zero_buf", hraw, 16],
+                    ['call-void', "rt_w1d_aead_zero_buf", h, 16],
+                    ['call-void', "rt_w1d_aead_zero_buf", ej0, 16],
+                    ['call-void', "rt_w1d_aead_zero_buf", ks, 16],
+                    [ret, ok]
+                ]
             ]
         ]
     ].
@@ -1481,6 +1507,7 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                         ],
                         ['if', ['>', plen, 0], ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, 1, pp, plen, op]],
                         ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, op, plen, ['+', op, plen]],
+                        ['call-void', "rt_w1d_aead_zero_buf", otk, 64],
                         [ret, out]
                     ]
                 ]
@@ -1559,7 +1586,13 @@ xa_air_rt_w1d_aead_cc_builtins() ->
                                 ]
                             ],
                             ['call-void', "rt_w1d_poly1305_aead", otk, ap, alen, cp, clen, ['ptr->i64', tag]],
-                            ['if', ['!=', [call, "rt_w1d_aead_tag_eq", ['ptr->i64', tag], ['+', cp, clen]], 1], [ret, [nil]]],
+                            ['call-void', "rt_w1d_aead_zero_buf", otk, 64],
+                            [
+                                'if',
+                                ['!=', [call, "rt_w1d_aead_tag_eq", ['ptr->i64', tag], ['+', cp, clen]], 1],
+                                [progn, ['call-void', "rt_w1d_aead_zero_buf", tag, 16], [ret, [nil]]]
+                            ],
+                            ['call-void', "rt_w1d_aead_zero_buf", tag, 16],
                             ['if', ['>', clen, 0], ['call-void', "rt_w1d_chacha20_xor_sw", kp, np, 1, cp, clen, op]],
                             [ret, out]
                         ]
@@ -1829,6 +1862,11 @@ xa_air_rt_w1d_keccak_sponge_sw() ->
                         ['set!', k, ['+', k, 1]]
                     ],
                     [store, i8, st, 'rem', [trunc, i8, ['xor', [zext, i64, [load, i8, st, 'rem']], ds]]],
+                    [
+                        'if',
+                        ['and', ['==', 'rem', ['-', rate, 1]], ['!=', ['and', ds, 128], 0]],
+                        ['call-void', "rt_w1d_keccak_p", stp]
+                    ],
                     [
                         store,
                         i8,
@@ -2119,8 +2157,7 @@ xa_air_rt_w1d_keccak4_sw() ->
                         [
                             [k, i64, 0],
                             [src, i64, ['+', mp, ['+', ['*', j, n], pos]]],
-                            [o1, i64, ['+', ['+', [shl, [shr, 'rem', 3], 5], [shl, j, 3]], ['and', 'rem', 7]]],
-                            [o2, i64, ['+', ['+', [shl, [shr, ['-', rate, 1], 3], 5], [shl, j, 3]], 7]]
+                            [o1, i64, ['+', ['+', [shl, [shr, 'rem', 3], 5], [shl, j, 3]], ['and', 'rem', 7]]]
                         ],
                         [
                             while,
@@ -2142,7 +2179,22 @@ xa_air_rt_w1d_keccak4_sw() ->
                             ],
                             ['set!', k, ['+', k, 1]]
                         ],
-                        [store, i8, st, o1, [trunc, i8, ['xor', [zext, i64, [load, i8, st, o1]], ds]]],
+                        [store, i8, st, o1, [trunc, i8, ['xor', [zext, i64, [load, i8, st, o1]], ds]]]
+                    ],
+                    ['set!', j, ['+', j, 1]]
+                ],
+                [
+                    'if',
+                    ['and', ['==', 'rem', ['-', rate, 1]], ['!=', ['and', ds, 128], 0]],
+                    ['call-void', "rt_w1d_keccak_p4", stp]
+                ],
+                ['set!', j, 0],
+                [
+                    while,
+                    ['<', j, 4],
+                    [
+                        'let',
+                        [[o2, i64, ['+', ['+', [shl, [shr, ['-', rate, 1], 3], 5], [shl, j, 3]], 7]]],
                         [store, i8, st, o2, [trunc, i8, ['xor', [zext, i64, [load, i8, st, o2]], 128]]]
                     ],
                     ['set!', j, ['+', j, 1]]
