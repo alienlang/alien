@@ -1,0 +1,780 @@
+;;; bench/ml/bench_cr11_rope_lnv2.aln -- CR11-W7 A100 GPU 1 benchmark: Fused RMSNorm+RoPE & 0-Atomic Split-Row LN v2.
+;;;
+;;; Measures live A100 GPU 1 kernel latency (ms), effective HBM bandwidth (GB/s), and speedup ratio
+;;; against strong, fair, high-occupancy, non-atomic unfused baselines via compiled PLAN_CREATE/PLAN_RUN:
+;;;   1. Fused RMSNorm+RoPE Forward vs high-occupancy 4-warp RMSNorm + u64 coalesced RoPE.
+;;;   2. Fused RMSNorm+RoPE Backward (Stage 1+2, 0 atomics) vs u64 RoPE bwd + RMSNorm dX + 2D split-row dgamma.
+;;;   3. 0-Atomic 2D Split-Row LayerNorm+Res Backward v2 (ln-res-bwd-split) vs high-occupancy 4-kernel unfused.
+;;;   4. 0-Atomic 2D Split-Row Chained LayerNorm Backward v2 (chained-ln-bwd-split) vs 8-kernel unfused.
+;;;
+;;; Run on GPU 1 inside flock:
+;;;   ./build/alien -O1 --lib-dir lib --file bench/ml/bench_cr11_rope_lnv2.aln --bin /tmp/bench_cr11_w7
+;;;   CUDA_VISIBLE_DEVICES=1 LD_LIBRARY_PATH=/tmp/cuda_libs:/usr/local/cuda-12.8/lib64 \
+;;;     flock -o /tmp/alien-swarm/gpu1.lock timeout -k 10 180 /tmp/bench_cr11_w7 --call main
+
+(import ml.cuda_rope_rmsnorm :as rr)
+(import ml.cuda_ln_bwd_split :as ln)
+(import ml.gpu_fe :as fe)
+(import ml.gpu_ir :as ir)
+(import ml.gpu_verify :as gv)
+(import ml.math_pure :as mp)
+(import ml.runtime :as rt)
+(import sh :as sh)
+(import str :as s)
+
+;; Unwraps (ok . v) or raises with the error payload.
+(def- ok ((label str) (r any)) -> any
+  (if (and (pairp r) (eq (car r) 'ok)) (cdr r) (error (cat "bench_cr11_w7 " label ": " (format-sexp r)))))
+
+;; Formats a non-negative f64 to 2 decimal places.
+(def- f2 ((x f64)) -> str
+  (let* ((sc (f64->int (f64+ (f64* (if (f64< x 0.0) 0.0 x) 100.0) 0.5)))
+         (fr (fxmod sc 100)))
+    (cat (str (fx/ sc 100)) "." (if (fx< fr 10) "0" "") (str fr))))
+
+;; Median of a list of f64 values.
+(def- median ((xs (list f64))) -> f64
+  (let* ((v (s/sort-f64s xs)) (n (length v)))
+    (if (fx= n 0) 0.0 (nth (fx/ n 2) v))))
+
+;; Frees a list of handles.
+(def- free-all! ((sess rt/RtSession) (hs (list i64))) -> bool (!io !net !try)
+  (if (null hs) t (let ((_f (rt/rt-free sess (car hs)))) (free-all! sess (cdr hs)))))
+
+;; Live active handles from daemon INFO.
+(def- live-handles ((sess rt/RtSession)) -> i64 (!io !net !try)
+  (let ((v (s/parse-int-strict (get (ok "INFO" (rt/rt-info sess)) "active_handles"))))
+    (if (null v) -1 v)))
+
+;; Verifies an AST into an unchecked GirKernel.
+(def- verify-k ((ast any)) -> ir/GirKernel
+  (let* ((p (ok "parse" (fe/parse-kernel ast)))
+         (v (ok "verify" (gv/verify-kernel p))))
+    (ir/gir-with-checked v nil)))
+
+;; Loads a verified GirKernel into the daemon.
+(def- kload! ((sess rt/RtSession) (ast any)) -> i64 (!io !fs !net !try)
+  (ok "kload" (rt/rt-kernel-load sess (verify-k ast))))
+
+;; Downloads a handle widened to f32-vec.
+(def- down! ((sess rt/RtSession) (dt sym) (h i64)) -> f32-vec (!io !fs-ro !net !try)
+  (ok (cat "down " (str dt))
+      (cond ((eq dt 'bf16) (rt/rt-download-bf16 sess h))
+            ((eq dt 'f16) (rt/rt-download-f16 sess h))
+            (t (rt/rt-download-f32 sess h)))))
+
+;; Deterministic pseudo-random GPU fill kernel (non-constant inputs in (-scale, scale) + bias).
+(def- prng-fill-ast ((dt sym)) -> any
+  (let ((sty (if (eq dt 'f32) 'f32 'u64))
+        (nm (sym (cat "bench_prng_fill_" (str dt)))))
+    `(def-kernel ,nm
+       ((dst (slice ,sty global mut)) (n i32) (seed i32) (scale f32) (bias f32))
+       (:block (256 1 1))
+       (let* ((lim i64 ,(if (eq dt 'f32) '(cast i64 n) '(shr (cast i64 n) 2)))
+              (sd i64 (cast i64 seed))
+              (stride i64 (* (cast i64 (gdim-x)) 256))
+              (i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+         (while (< i lim)
+           ,(if (eq dt 'f32)
+              '(let* ((h i64 (bit-and (* (+ (* (+ i 1) 1103515245) sd) 2654435761) 65535))
+                      (u f32 (- (* 2.0 (/ (cast f32 h) 65535.0)) 1.0)))
+                 (put! dst i (+ bias (* scale u))))
+              `(let* ((b i64 (shl i 2))
+                      (h0 i64 (bit-and (* (+ (* (+ b 1) 1103515245) sd) 2654435761) 65535))
+                      (h1 i64 (bit-and (* (+ (* (+ b 2) 1103515245) sd) 2654435761) 65535))
+                      (h2 i64 (bit-and (* (+ (* (+ b 3) 1103515245) sd) 2654435761) 65535))
+                      (h3 i64 (bit-and (* (+ (* (+ b 4) 1103515245) sd) 2654435761) 65535))
+                      (v0 f32 (+ bias (* scale (- (* 2.0 (/ (cast f32 h0) 65535.0)) 1.0))))
+                      (v1 f32 (+ bias (* scale (- (* 2.0 (/ (cast f32 h1) 65535.0)) 1.0))))
+                      (v2 f32 (+ bias (* scale (- (* 2.0 (/ (cast f32 h2) 65535.0)) 1.0))))
+                      (v3 f32 (+ bias (* scale (- (* 2.0 (/ (cast f32 h3) 65535.0)) 1.0)))))
+                 (put! dst i ,(qpack dt 'v0 'v1 'v2 'v3))))
+           (set! i (+ i stride)))))))
+
+;; GPU prefix-copy kernel for fast parity snapshot of the first m elements.
+(def- slice-copy-ast ((dt sym)) -> any
+  (let ((sty (if (eq dt 'f32) 'f32 'u64))
+        (nm (sym (cat "bench_slice_copy_" (str dt)))))
+    `(def-kernel ,nm
+       ((src (slice ,sty global)) (dst (slice ,sty global mut)) (m i32))
+       (:block (256 1 1))
+       (let ((lim i64 ,(if (eq dt 'f32) '(cast i64 m) '(shr (cast i64 m) 2)))
+             (i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x)))))
+         (if (< i lim) (put! dst i (at src i)))))))
+
+;; Allocates and fills a GPU tensor with deterministic non-constant pseudo-random values.
+(def- fill-rand! ((sess rt/RtSession) (dt sym) (n i64) (seed i64) (scale f64) (bias f64)) -> i64 (!io !fs !net !try)
+  (let* ((h (ok "alloc" (rt/rt-fill sess (str dt) n 0.0)))
+         (kf (kload! sess (prng-fill-ast dt)))
+         (work (if (eq dt 'f32) n (fx/ n 4)))
+         (gx (let ((g (fx/ (fx+ work 255) 256))) (cond ((fx> g 65535) 65535) ((fx< g 1) 1) (t g))))
+         (_r (ok "prng" (rt/rt-kernel-launch sess kf (list gx 1 1) '(256 1 1) nil
+                                             (list (list 'mut dt h) (list 's 'i32 n) (list 's 'i32 seed)
+                                                   (list 's 'f32 scale) (list 's 'f32 bias))))))
+    h))
+
+;; Builds unit-circle cos/sin f32-vec tables [seq-len, half-d] as (cos . sin).
+(def- fill-cs-loop! ((cv !f32-vec) (sv !f32-vec) (t-idx i64) (k i64) (seq-len i64) (half-d i64)) -> (pair f32-vec f32-vec)
+  (cond
+    ((fx>= t-idx seq-len) (cons cv sv))
+    ((fx>= k half-d) (fill-cs-loop! cv sv (fx+ t-idx 1) 0 seq-len half-d))
+    (t (let* ((idx (fx+ (fx* t-idx half-d) k))
+              (ang (f64* (f64 (fx+ t-idx 1)) (f64/ 0.13 (f64 (fx+ k 1)))))
+              ((c1 !f32-vec) (put cv idx (mp/cos ang)))
+              ((s1 !f32-vec) (put sv idx (mp/sin ang))))
+         (fill-cs-loop! c1 s1 t-idx (fx+ k 1) seq-len half-d)))))
+
+;; Downloads prefix [0..m) of a GPU handle (m multiple of 4) for fast parity check.
+(def- down-prefix! ((sess rt/RtSession) (dt sym) (h i64) (n i64) (m i64)) -> f32-vec (!io !fs !fs-ro !net !try)
+  (if (fx<= n m) (down! sess dt h)
+    (let* ((h-tmp (ok "p-dst" (rt/rt-fill sess (str dt) m 0.0)))
+           (ks (kload! sess (slice-copy-ast dt)))
+           (work (if (eq dt 'f32) m (fx/ m 4)))
+           (gx (let ((g (fx/ (fx+ work 255) 256))) (if (fx< g 1) 1 g)))
+           (_r (ok "p-copy" (rt/rt-kernel-launch sess ks (list gx 1 1) '(256 1 1) nil
+                                                 (list (list 'ro dt h) (list 'mut dt h-tmp) (list 's 'i32 m)))))
+           (v (down! sess dt h-tmp)))
+      (rt/rt-free sess h-tmp)
+      v)))
+
+;; Relative L2 error between two f32-vecs over [0, n).
+(def- rel-l2-f32 ((a f32-vec) (b f32-vec) (i i64) (n i64) (d2 f64) (r2 f64)) -> f64
+  (if (fx>= i n)
+    (let* ((den (let ((rn (f64sqrt r2))) (if (f64< rn 1.0e-12) 1.0e-12 rn)))
+           (e (f64/ (f64sqrt d2) den)))
+      (if (f64= e e) e 1.0e30))
+    (let* ((av (at a i)) (bv (at b i)) (d (f64- av bv)))
+      (if (or (not (f64= av av)) (not (f64= bv bv))) 1.0e30
+        (rel-l2-f32 a b (fx+ i 1) n (f64+ d2 (f64* d d)) (f64+ r2 (f64* bv bv)))))))
+
+;; Verifies baseline vs fused relative L2 parity within dtype tolerance.
+(def- assert-parity! ((label str) (dt sym) (fused f32-vec) (base f32-vec)) -> bool
+  (let* ((n (f32-vec-len fused))
+         (tol (cond ((eq dt 'f32) 5.0e-4) ((eq dt 'f16) 1.5e-2) (t 4.0e-2)))
+         (err (rel-l2-f32 fused base 0 n 0.0 0.0)))
+    (if (f64< err tol) t
+      (error (cat "bench_cr11_w7 parity FAIL " label ": rel_l2=" (str err) " tol=" (str tol))))))
+
+;; Executes a plan once and synchronizes GPU (for parity verification before timing).
+(def- run-plan-once! ((sess rt/RtSession) (ops (list str))) -> bool (!io !fs !net !try)
+  (let* ((pid (ok "p-once" (rt/rt-plan-create sess 0 nil ops)))
+         (_r (ok "p-run" (rt/rt-plan-run sess pid nil nil)))
+         (_s (ok "p-sync" (rt/rt-sync sess)))
+         (_f (ok "p-free" (rt/rt-plan-free sess pid))))
+    t))
+
+;; Butterfly warp sum for f32 variable v.
+(def- wsum ((v sym)) -> (list any)
+  (list `(set! ,v (+ ,v (warp-shfl-xor ,v 16)))
+        `(set! ,v (+ ,v (warp-shfl-xor ,v 8)))
+        `(set! ,v (+ ,v (warp-shfl-xor ,v 4)))
+        `(set! ,v (+ ,v (warp-shfl-xor ,v 2)))
+        `(set! ,v (+ ,v (warp-shfl-xor ,v 1)))))
+
+;; Widens low (hi nil) or high (hi t) half of u32 word w to f32 for dt in {bf16, f16}.
+(def- hwiden ((dt sym) (w any) (hi bool)) -> any
+  (let ((bits (if hi `(shr ,w (cast u32 16)) w)))
+    (if (eq dt 'bf16) `(bf16-u32-to-f32 ,bits) `(f16-u32-to-f32 ,bits))))
+
+;; Widens half h (0..3) of u64 word w to f32.
+(def- qwiden ((dt sym) (w any) (h i64)) -> any
+  (let ((u32w (if (fx< h 2) `(cast u32 ,w) `(cast u32 (shr ,w (cast u64 32))))))
+    (hwiden dt u32w (fx= (fxmod h 2) 1))))
+
+;; Packs two f32 values into one u32 word for dt in {bf16, f16}.
+(def- hpack ((dt sym) (a any) (b any)) -> any
+  (let ((na (if (eq dt 'bf16) `(f32-to-bf16-u32 ,a) `(f32-to-f16-u32 ,a)))
+        (nb (if (eq dt 'bf16) `(f32-to-bf16-u32 ,b) `(f32-to-f16-u32 ,b))))
+    `(bit-or ,na (shl ,nb (cast u32 16)))))
+
+;; Packs four f32 values into one u64 word for dt in {bf16, f16}.
+(def- qpack ((dt sym) (a any) (b any) (c any) (d any)) -> any
+  `(bit-or (cast u64 ,(hpack dt a b)) (shl (cast u64 ,(hpack dt c d)) (cast u64 32))))
+
+;; ---------------------------------------------------------------------------
+;; Strong, High-Occupancy Unfused Baselines (RMSNorm, Add, LN dX, 2D Split dW)
+;; ---------------------------------------------------------------------------
+
+;; Strong unfused RMSNorm forward (4 warps/CTA, u64 for 16-bit, saves rstd).
+(def- unfused-rmsnorm-fwd-ast ((dt sym)) -> any
+  (let ((sty (if (eq dt 'f32) 'f32 'u64))
+        (nm (sym (cat "unfused_rms_fwd_" (str dt)))))
+    `(def-kernel ,nm
+       ((x (slice ,sty global)) (w (slice ,sty global))
+        (y (slice ,sty global mut)) (rstd (slice f32 global mut))
+        (rows i32) (cols i32) (eps f64))
+       (:block (128 1 1))
+       (let* ((tid32 i32 (tid-x)) (lane i64 (cast i64 (bit-and tid32 31)))
+              (warp i64 (cast i64 (shr tid32 5))) (nr i64 (cast i64 rows))
+              (d i64 (cast i64 cols)) (invd f32 (/ 1.0 (cast f32 cols))) (eps32 f32 (cast f32 eps))
+              (rb i64 (* (cast i64 (bid-x)) 4)) (stride i64 (* (cast i64 (gdim-x)) 4)))
+         (while (< rb nr)
+           (let* ((row i64 (+ rb warp)) (ok bool (< row nr)) (ss f32 0.0))
+             ,(if (eq dt 'f32)
+                `(if ok
+                   (let ((eb i64 (* row d)) (c i64 lane))
+                     (while (< c d) (let ((v f32 (at x (+ eb c)))) (set! ss (fma v v ss))) (set! c (+ c 32)))))
+                `(if ok
+                   (let ((qw i64 (shr d 2)) (qb i64 (* row (shr d 2))) (q i64 lane))
+                     (while (< q qw)
+                       (let* ((xw u64 (at x (+ qb q)))
+                              (v0 f32 ,(qwiden dt 'xw 0)) (v1 f32 ,(qwiden dt 'xw 1))
+                              (v2 f32 ,(qwiden dt 'xw 2)) (v3 f32 ,(qwiden dt 'xw 3)))
+                         (set! ss (fma v0 v0 (fma v1 v1 (fma v2 v2 (fma v3 v3 ss))))))
+                       (set! q (+ q 32))))))
+             ,@(wsum 'ss)
+             (if ok
+               (let ((invr f32 (/ 1.0 (sqrt (+ (* ss invd) eps32)))))
+                 (if (= lane 0) (put! rstd row invr))
+                 ,(if (eq dt 'f32)
+                    `(let ((eb i64 (* row d)) (c i64 lane))
+                       (while (< c d) (put! y (+ eb c) (* (* (at x (+ eb c)) invr) (at w c))) (set! c (+ c 32))))
+                    `(let ((qw i64 (shr d 2)) (qb i64 (* row (shr d 2))) (q i64 lane))
+                       (while (< q qw)
+                         (let ((xw u64 (at x (+ qb q))) (ww u64 (at w q)))
+                           (put! y (+ qb q)
+                                 ,(qpack dt
+                                    `(* (* ,(qwiden dt 'xw 0) invr) ,(qwiden dt 'ww 0))
+                                    `(* (* ,(qwiden dt 'xw 1) invr) ,(qwiden dt 'ww 1))
+                                    `(* (* ,(qwiden dt 'xw 2) invr) ,(qwiden dt 'ww 2))
+                                    `(* (* ,(qwiden dt 'xw 3) invr) ,(qwiden dt 'ww 3)))))
+                         (set! q (+ q 32))))))))
+           (set! rb (+ rb stride)))))))
+
+;; Strong unfused RMSNorm dX (4 warps/CTA, uses saved rstd, u64 for 16-bit).
+(def- unfused-rmsnorm-dx-ast ((dt sym)) -> any
+  (let ((sty (if (eq dt 'f32) 'f32 'u64))
+        (nm (sym (cat "unfused_rms_dx_" (str dt)))))
+    `(def-kernel ,nm
+       ((du (slice ,sty global)) (x (slice ,sty global)) (w (slice ,sty global))
+        (rstd (slice f32 global)) (dx (slice ,sty global mut)) (rows i32) (cols i32))
+       (:block (128 1 1))
+       (let* ((tid32 i32 (tid-x)) (lane i64 (cast i64 (bit-and tid32 31)))
+              (warp i64 (cast i64 (shr tid32 5))) (nr i64 (cast i64 rows))
+              (d i64 (cast i64 cols)) (invd f32 (/ 1.0 (cast f32 cols)))
+              (rb i64 (* (cast i64 (bid-x)) 4)) (stride i64 (* (cast i64 (gdim-x)) 4)))
+         (while (< rb nr)
+           (let* ((row i64 (+ rb warp)) (ok bool (< row nr)) (dot f32 0.0))
+             ,(if (eq dt 'f32)
+                `(if ok
+                   (let ((eb i64 (* row d)) (c i64 lane))
+                     (while (< c d)
+                       (set! dot (fma (* (at du (+ eb c)) (at w c)) (at x (+ eb c)) dot))
+                       (set! c (+ c 32)))))
+                `(if ok
+                   (let ((qw i64 (shr d 2)) (qb i64 (* row (shr d 2))) (q i64 lane))
+                     (while (< q qw)
+                       (let ((dw u64 (at du (+ qb q))) (xw u64 (at x (+ qb q))) (ww u64 (at w q)))
+                         (set! dot (fma (* ,(qwiden dt 'dw 0) ,(qwiden dt 'ww 0)) ,(qwiden dt 'xw 0)
+                                   (fma (* ,(qwiden dt 'dw 1) ,(qwiden dt 'ww 1)) ,(qwiden dt 'xw 1)
+                                   (fma (* ,(qwiden dt 'dw 2) ,(qwiden dt 'ww 2)) ,(qwiden dt 'xw 2)
+                                   (fma (* ,(qwiden dt 'dw 3) ,(qwiden dt 'ww 3)) ,(qwiden dt 'xw 3) dot))))))
+                       (set! q (+ q 32))))))
+             ,@(wsum 'dot)
+             (if ok
+               (let* ((invr f32 (at rstd row)) (coef f32 (* (* invr invr) (* dot invd))))
+                 ,(if (eq dt 'f32)
+                    `(let ((eb i64 (* row d)) (c i64 lane))
+                       (while (< c d)
+                         (put! dx (+ eb c) (* invr (- (* (at du (+ eb c)) (at w c)) (* (at x (+ eb c)) coef))))
+                         (set! c (+ c 32))))
+                    `(let ((qw i64 (shr d 2)) (qb i64 (* row (shr d 2))) (q i64 lane))
+                       (while (< q qw)
+                         (let ((dw u64 (at du (+ qb q))) (xw u64 (at x (+ qb q))) (ww u64 (at w q)))
+                           (put! dx (+ qb q)
+                                 ,(qpack dt
+                                    `(* invr (- (* ,(qwiden dt 'dw 0) ,(qwiden dt 'ww 0)) (* ,(qwiden dt 'xw 0) coef)))
+                                    `(* invr (- (* ,(qwiden dt 'dw 1) ,(qwiden dt 'ww 1)) (* ,(qwiden dt 'xw 1) coef)))
+                                    `(* invr (- (* ,(qwiden dt 'dw 2) ,(qwiden dt 'ww 2)) (* ,(qwiden dt 'xw 2) coef)))
+                                    `(* invr (- (* ,(qwiden dt 'dw 3) ,(qwiden dt 'ww 3)) (* ,(qwiden dt 'xw 3) coef))))))
+                         (set! q (+ q 32))))))))
+           (set! rb (+ rb stride)))))))
+
+;; Strong unfused 2D split-row RMSNorm dgamma Stage A (32x4 block, pure reg FMA).
+(def- unfused-rms-dg-part-ast ((dt sym)) -> any
+  (let ((sty (if (eq dt 'f32) 'f32 'u32))
+        (smn (if (eq dt 'f32) 128 256))
+        (nm (sym (cat "unfused_rms_dg_part_" (str dt)))))
+    `(def-kernel ,nm
+       ((du (slice ,sty global)) (x (slice ,sty global)) (rstd (slice f32 global))
+        (pdg (slice f32 global mut)) (rows i32) (cols i32))
+       (:block (32 4 1) :smem ((sdg f32 ,smn)))
+       (let* ((tx i64 (cast i64 (tid-x))) (ty i64 (cast i64 (tid-y)))
+              (tx32 i32 (tid-x)) (ty32 i32 (tid-y))
+              (nr i64 (cast i64 rows)) (d i64 (cast i64 cols))
+              (ns i64 (cast i64 (gdim-y))) (s i64 (cast i64 (bid-y)))
+              (chunk i64 (/ (+ nr (- ns 1)) ns))
+              (r0 i64 (* s chunk)) (r1 i64 (min (+ r0 chunk) nr)))
+         ,(if (eq dt 'f32)
+            `(let ((c i64 (+ (* (cast i64 (bid-x)) 32) tx)) (ag f32 0.0) (r i64 (+ r0 ty)))
+               (if (< c d)
+                 (while (< r r1)
+                   (set! ag (fma (at du (+ (* r d) c)) (* (at x (+ (* r d) c)) (at rstd r)) ag))
+                   (set! r (+ r 4))))
+               (shared-put! sdg (+ (* ty32 32) tx32) ag)
+               (sync-threads)
+               (if (and (= ty32 0) (< c d))
+                 (put! pdg (+ (* s d) c)
+                       (+ (+ (shared-at sdg tx32) (shared-at sdg (+ tx32 32)))
+                          (+ (shared-at sdg (+ tx32 64)) (shared-at sdg (+ tx32 96)))))))
+            `(let ((hw i64 (shr d 1)) (w i64 (+ (* (cast i64 (bid-x)) 32) tx))
+                   (a0 f32 0.0) (a1 f32 0.0) (r i64 (+ r0 ty)))
+               (if (< w hw)
+                 (while (< r r1)
+                   (let ((dw u32 (at du (+ (* r hw) w))) (xw u32 (at x (+ (* r hw) w))) (rv f32 (at rstd r)))
+                     (set! a0 (fma ,(hwiden dt 'dw nil) (* ,(hwiden dt 'xw nil) rv) a0))
+                     (set! a1 (fma ,(hwiden dt 'dw t) (* ,(hwiden dt 'xw t) rv) a1)))
+                   (set! r (+ r 4))))
+               (shared-put! sdg (+ (* ty32 64) tx32) a0)
+               (shared-put! sdg (+ (+ (* ty32 64) 32) tx32) a1)
+               (sync-threads)
+               (if (and (= ty32 0) (< w hw))
+                 (let ((c0 i64 (+ (* s d) (shl w 1))))
+                   (put! pdg c0 (+ (+ (shared-at sdg tx32) (shared-at sdg (+ tx32 64)))
+                                   (+ (shared-at sdg (+ tx32 128)) (shared-at sdg (+ tx32 192)))))
+                   (put! pdg (+ c0 1) (+ (+ (shared-at sdg (+ tx32 32)) (shared-at sdg (+ tx32 96)))
+                                         (+ (shared-at sdg (+ tx32 160)) (shared-at sdg (+ tx32 224)))))))))))))
+
+;; Unfused elementwise residual add: out = a + b (u64 coalesced for 16-bit).
+(def- unfused-add-ast ((dt sym)) -> any
+  (let ((sty (if (eq dt 'f32) 'f32 'u64))
+        (nm (sym (cat "unfused_add_" (str dt)))))
+    `(def-kernel ,nm
+       ((a (slice ,sty global)) (b (slice ,sty global)) (out (slice ,sty global mut)) (n i32))
+       (:block (256 1 1))
+       (let ((i i64 (+ (* (cast i64 (bid-x)) 256) (cast i64 (tid-x))))
+             (lim i64 ,(if (eq dt 'f32) '(cast i64 n) '(shr (cast i64 n) 2))))
+         (if (< i lim)
+           ,(if (eq dt 'f32)
+              '(put! out i (+ (at a i) (at b i)))
+              `(let ((wa u64 (at a i)) (wb u64 (at b i)))
+                 (put! out i ,(qpack dt
+                                `(+ ,(qwiden dt 'wa 0) ,(qwiden dt 'wb 0))
+                                `(+ ,(qwiden dt 'wa 1) ,(qwiden dt 'wb 1))
+                                `(+ ,(qwiden dt 'wa 2) ,(qwiden dt 'wb 2))
+                                `(+ ,(qwiden dt 'wa 3) ,(qwiden dt 'wb 3)))))))))))
+
+;; Strong high-occupancy unfused LayerNorm dX (4 warps/CTA, 1 row/warp, u64 for 16-bit, saves mean & rstd).
+(def- unfused-ln-dx-ast ((dt sym)) -> any
+  (let ((sty (if (eq dt 'f32) 'f32 'u64))
+        (nm (sym (cat "unfused_ln_dx_" (str dt)))))
+    `(def-kernel ,nm
+       ((dy (slice ,sty global)) (x (slice ,sty global)) (gamma (slice ,sty global))
+        (dx (slice ,sty global mut)) (mean (slice f32 global mut)) (rstd (slice f32 global mut))
+        (rows i32) (cols i32) (eps f64))
+       (:block (128 1 1))
+       (let* ((tid32 i32 (tid-x)) (lane i64 (cast i64 (bit-and tid32 31)))
+              (warp i64 (cast i64 (shr tid32 5))) (nr i64 (cast i64 rows))
+              (d i64 (cast i64 cols)) (invd f32 (/ 1.0 (cast f32 cols))) (eps32 f32 (cast f32 eps))
+              (rb i64 (* (cast i64 (bid-x)) 4)) (stride i64 (* (cast i64 (gdim-x)) 4)))
+         (while (< rb nr)
+           (let* ((row i64 (+ rb warp)) (ok bool (< row nr))
+                  (sum f32 0.0) (ss f32 0.0) (s1 f32 0.0) (s2 f32 0.0))
+             ,(if (eq dt 'f32)
+                `(progn
+                   (if ok (let ((eb i64 (* row d)) (c i64 lane))
+                            (while (< c d) (set! sum (+ sum (at x (+ eb c)))) (set! c (+ c 32)))))
+                   ,@(wsum 'sum)
+                   (let ((mu f32 (* sum invd)))
+                     (if ok (let ((eb i64 (* row d)) (c i64 lane))
+                              (while (< c d) (let ((df f32 (- (at x (+ eb c)) mu))) (set! ss (fma df df ss))) (set! c (+ c 32)))))
+                     ,@(wsum 'ss)
+                     (let ((invs f32 (/ 1.0 (sqrt (+ (* ss invd) eps32)))))
+                       (if (and ok (= lane 0)) (progn (put! mean row mu) (put! rstd row invs)))
+                       (if ok (let ((eb i64 (* row d)) (c i64 lane))
+                                (while (< c d)
+                                  (let ((gv f32 (* (at dy (+ eb c)) (at gamma c))) (xh f32 (* (- (at x (+ eb c)) mu) invs)))
+                                    (set! s1 (+ s1 gv)) (set! s2 (fma gv xh s2)))
+                                  (set! c (+ c 32)))))
+                       ,@(wsum 's1) ,@(wsum 's2)
+                       (if ok (let ((eb i64 (* row d)) (m1 f32 (* s1 invd)) (m2 f32 (* s2 invd)) (c i64 lane))
+                                (while (< c d)
+                                  (let ((gv f32 (* (at dy (+ eb c)) (at gamma c))) (xh f32 (* (- (at x (+ eb c)) mu) invs)))
+                                    (put! dx (+ eb c) (* invs (- (- gv m1) (* xh m2)))))
+                                  (set! c (+ c 32))))))))
+                `(let ((qw i64 (shr d 2)) (qb i64 (if ok (* row (shr d 2)) 0)))
+                   (if ok (let ((q i64 lane))
+                            (while (< q qw)
+                              (let ((xw u64 (at x (+ qb q))))
+                                (set! sum (+ sum (+ (+ ,(qwiden dt 'xw 0) ,(qwiden dt 'xw 1))
+                                                    (+ ,(qwiden dt 'xw 2) ,(qwiden dt 'xw 3))))))
+                              (set! q (+ q 32)))))
+                   ,@(wsum 'sum)
+                   (let ((mu f32 (* sum invd)))
+                     (if ok (let ((q i64 lane))
+                              (while (< q qw)
+                                (let* ((xw u64 (at x (+ qb q)))
+                                       (d0 f32 (- ,(qwiden dt 'xw 0) mu)) (d1 f32 (- ,(qwiden dt 'xw 1) mu))
+                                       (d2 f32 (- ,(qwiden dt 'xw 2) mu)) (d3 f32 (- ,(qwiden dt 'xw 3) mu)))
+                                  (set! ss (fma d0 d0 (fma d1 d1 (fma d2 d2 (fma d3 d3 ss))))))
+                                (set! q (+ q 32)))))
+                     ,@(wsum 'ss)
+                     (let ((invs f32 (/ 1.0 (sqrt (+ (* ss invd) eps32)))))
+                       (if (and ok (= lane 0)) (progn (put! mean row mu) (put! rstd row invs)))
+                       (if ok (let ((q i64 lane))
+                                (while (< q qw)
+                                  (let* ((xw u64 (at x (+ qb q))) (dyw u64 (at dy (+ qb q))) (gw u64 (at gamma q))
+                                         (g0 f32 (* ,(qwiden dt 'dyw 0) ,(qwiden dt 'gw 0)))
+                                         (g1 f32 (* ,(qwiden dt 'dyw 1) ,(qwiden dt 'gw 1)))
+                                         (g2 f32 (* ,(qwiden dt 'dyw 2) ,(qwiden dt 'gw 2)))
+                                         (g3 f32 (* ,(qwiden dt 'dyw 3) ,(qwiden dt 'gw 3)))
+                                         (xh0 f32 (* (- ,(qwiden dt 'xw 0) mu) invs)) (xh1 f32 (* (- ,(qwiden dt 'xw 1) mu) invs))
+                                         (xh2 f32 (* (- ,(qwiden dt 'xw 2) mu) invs)) (xh3 f32 (* (- ,(qwiden dt 'xw 3) mu) invs)))
+                                    (set! s1 (+ s1 (+ (+ g0 g1) (+ g2 g3))))
+                                    (set! s2 (fma g0 xh0 (fma g1 xh1 (fma g2 xh2 (fma g3 xh3 s2))))))
+                                  (set! q (+ q 32)))))
+                       ,@(wsum 's1) ,@(wsum 's2)
+                       (if ok (let ((m1 f32 (* s1 invd)) (m2 f32 (* s2 invd)) (q i64 lane))
+                                (while (< q qw)
+                                  (let* ((xw u64 (at x (+ qb q))) (dyw u64 (at dy (+ qb q))) (gw u64 (at gamma q))
+                                         (g0 f32 (* ,(qwiden dt 'dyw 0) ,(qwiden dt 'gw 0)))
+                                         (g1 f32 (* ,(qwiden dt 'dyw 1) ,(qwiden dt 'gw 1)))
+                                         (g2 f32 (* ,(qwiden dt 'dyw 2) ,(qwiden dt 'gw 2)))
+                                         (g3 f32 (* ,(qwiden dt 'dyw 3) ,(qwiden dt 'gw 3)))
+                                         (xh0 f32 (* (- ,(qwiden dt 'xw 0) mu) invs)) (xh1 f32 (* (- ,(qwiden dt 'xw 1) mu) invs))
+                                         (xh2 f32 (* (- ,(qwiden dt 'xw 2) mu) invs)) (xh3 f32 (* (- ,(qwiden dt 'xw 3) mu) invs)))
+                                    (put! dx (+ qb q)
+                                          ,(qpack dt
+                                             '(* invs (- (- g0 m1) (* xh0 m2))) '(* invs (- (- g1 m1) (* xh1 m2)))
+                                             '(* invs (- (- g2 m1) (* xh2 m2))) '(* invs (- (- g3 m1) (* xh3 m2))))))
+                                  (set! q (+ q 32))))))))))
+           (set! rb (+ rb stride)))))))
+
+;; Strong unfused 2D split-row LN dgamma/dbeta Stage A (32x4 block, pure reg FMA).
+(def- unfused-ln-dw-part-ast ((dt sym)) -> any
+  (let ((sty (if (eq dt 'f32) 'f32 'u32))
+        (smn (if (eq dt 'f32) 128 256))
+        (nm (sym (cat "unfused_ln_dw_part_" (str dt)))))
+    `(def-kernel ,nm
+       ((dy (slice ,sty global)) (x (slice ,sty global)) (mean (slice f32 global)) (rstd (slice f32 global))
+        (pdg (slice f32 global mut)) (pdb (slice f32 global mut)) (rows i32) (cols i32))
+       (:block (32 4 1) :smem ((sdg f32 ,smn) (sdb f32 ,smn)))
+       (let* ((tx i64 (cast i64 (tid-x))) (ty i64 (cast i64 (tid-y)))
+              (tx32 i32 (tid-x)) (ty32 i32 (tid-y))
+              (nr i64 (cast i64 rows)) (d i64 (cast i64 cols))
+              (ns i64 (cast i64 (gdim-y))) (s i64 (cast i64 (bid-y)))
+              (chunk i64 (/ (+ nr (- ns 1)) ns))
+              (r0 i64 (* s chunk)) (r1 i64 (min (+ r0 chunk) nr)))
+         ,(if (eq dt 'f32)
+            `(let ((c i64 (+ (* (cast i64 (bid-x)) 32) tx)) (ag f32 0.0) (ab f32 0.0) (r i64 (+ r0 ty)))
+               (if (< c d)
+                 (while (< r r1)
+                   (let ((dv f32 (at dy (+ (* r d) c))) (xh f32 (* (- (at x (+ (* r d) c)) (at mean r)) (at rstd r))))
+                     (set! ag (fma dv xh ag)) (set! ab (+ ab dv)))
+                   (set! r (+ r 4))))
+               (shared-put! sdg (+ (* ty32 32) tx32) ag) (shared-put! sdb (+ (* ty32 32) tx32) ab)
+               (sync-threads)
+               (if (and (= ty32 0) (< c d))
+                 (progn
+                   (put! pdg (+ (* s d) c) (+ (+ (shared-at sdg tx32) (shared-at sdg (+ tx32 32)))
+                                              (+ (shared-at sdg (+ tx32 64)) (shared-at sdg (+ tx32 96)))))
+                   (put! pdb (+ (* s d) c) (+ (+ (shared-at sdb tx32) (shared-at sdb (+ tx32 32)))
+                                              (+ (shared-at sdb (+ tx32 64)) (shared-at sdb (+ tx32 96))))))))
+            `(let ((hw i64 (shr d 1)) (w i64 (+ (* (cast i64 (bid-x)) 32) tx))
+                   (g0 f32 0.0) (g1 f32 0.0) (b0 f32 0.0) (b1 f32 0.0) (r i64 (+ r0 ty)))
+               (if (< w hw)
+                 (while (< r r1)
+                   (let* ((dw u32 (at dy (+ (* r hw) w))) (xw u32 (at x (+ (* r hw) w)))
+                          (mv f32 (at mean r)) (rv f32 (at rstd r))
+                          (d0 f32 ,(hwiden dt 'dw nil)) (d1 f32 ,(hwiden dt 'dw t)))
+                     (set! g0 (fma d0 (* (- ,(hwiden dt 'xw nil) mv) rv) g0))
+                     (set! g1 (fma d1 (* (- ,(hwiden dt 'xw t) mv) rv) g1))
+                     (set! b0 (+ b0 d0)) (set! b1 (+ b1 d1)))
+                   (set! r (+ r 4))))
+               (shared-put! sdg (+ (* ty32 64) tx32) g0) (shared-put! sdg (+ (+ (* ty32 64) 32) tx32) g1)
+               (shared-put! sdb (+ (* ty32 64) tx32) b0) (shared-put! sdb (+ (+ (* ty32 64) 32) tx32) b1)
+               (sync-threads)
+               (if (and (= ty32 0) (< w hw))
+                 (let ((c0 i64 (+ (* s d) (shl w 1))))
+                   (put! pdg c0 (+ (+ (shared-at sdg tx32) (shared-at sdg (+ tx32 64)))
+                                   (+ (shared-at sdg (+ tx32 128)) (shared-at sdg (+ tx32 192)))))
+                   (put! pdg (+ c0 1) (+ (+ (shared-at sdg (+ tx32 32)) (shared-at sdg (+ tx32 96)))
+                                         (+ (shared-at sdg (+ tx32 160)) (shared-at sdg (+ tx32 224)))))
+                   (put! pdb c0 (+ (+ (shared-at sdb tx32) (shared-at sdb (+ tx32 64)))
+                                   (+ (shared-at sdb (+ tx32 128)) (shared-at sdb (+ tx32 192)))))
+                   (put! pdb (+ c0 1) (+ (+ (shared-at sdb (+ tx32 32)) (shared-at sdb (+ tx32 96)))
+                                         (+ (shared-at sdb (+ tx32 160)) (shared-at sdb (+ tx32 224)))))))))))))
+
+;; ---------------------------------------------------------------------------
+;; Timing harness via compiled PLAN_CREATE + PLAN_RUN
+;; ---------------------------------------------------------------------------
+
+;; Repeats op-lines reps times into one flat list for amortized GPU-only timing.
+(def- repeat-lines ((ops (list str)) (reps i64) (acc (list str))) -> (list str)
+  (if (fx<= reps 0) acc (repeat-lines ops (fx- reps 1) (append ops acc))))
+
+;; Warmup loop for bench-plan-ms!.
+(def- bench-plan-warmup! ((sess rt/RtSession) (pid i64) (n i64)) -> bool (!io !net !try)
+  (if (fx<= n 0) (let ((_s (ok "sync" (rt/rt-sync sess)))) t)
+    (let ((_r (ok "plan-run" (rt/rt-plan-run sess pid nil nil)))) (bench-plan-warmup! sess pid (fx- n 1)))))
+
+;; Timed trial loop returning per-iteration ms list.
+(def- bench-plan-trials! ((sess rt/RtSession) (pid i64) (reps i64) (n i64) (acc (list f64)))
+  -> (list f64) (!io !net !try)
+  (if (fx<= n 0) acc
+    (let* ((t0 (sys-time-ns))
+           (_r (ok "plan-run" (rt/rt-plan-run sess pid nil nil)))
+           (_s (ok "sync" (rt/rt-sync sess)))
+           (t1 (sys-time-ns))
+           (ms (f64/ (f64 (fx- t1 t0)) (f64* 1.0e6 (f64 reps)))))
+      (bench-plan-trials! sess pid reps (fx- n 1) (cons ms acc)))))
+
+;; Runs a plan warmup times, then measures iters trials and returns median ms/iter.
+(def- bench-plan-ms! ((sess rt/RtSession) (ops (list str)) (reps i64) (warmup i64) (iters i64))
+  -> f64 (!io !fs !net !try)
+  (let* ((pid (ok "plan-create" (rt/rt-plan-create sess 0 nil (repeat-lines ops reps nil))))
+         (_w (bench-plan-warmup! sess pid warmup))
+         (ts (bench-plan-trials! sess pid reps iters nil))
+         (_f (ok "plan-free" (rt/rt-plan-free sess pid))))
+    (median ts)))
+
+;; Formats handle reference for PLAN_CREATE.
+(def- href ((h i64)) -> str (cat "h:" (str h)))
+
+;; Formats a raw KERNEL_LAUNCH line.
+(def- kline ((kid i64) (gx i64) (gy i64) (bx i64) (by i64) (args (list str))) -> str
+  (string-join (append (list "KERNEL_LAUNCH" (str kid) (str gx) (str gy) "1"
+                             (str bx) (str by) "1" "0" (str (length args))) args) " "))
+
+;; Prints one benchmark row and returns speedup ratio.
+(def- report-row ((name str) (base-ms f64) (fused-ms f64) (fused-bytes i64)) -> f64 !io
+  (let* ((sp (f64/ base-ms (if (f64< fused-ms 1.0e-9) 1.0e-9 fused-ms)))
+         (gbs (f64/ (f64 fused-bytes) (f64* fused-ms 1.0e6))))
+    (print (cat "  " name ": strong_unfused=" (f2 base-ms) "ms  fused=" (f2 fused-ms)
+                "ms  speedup=" (f2 sp) "x  eff_HBM=" (f2 gbs) " GB/s"))
+    sp))
+
+;; Benchmarks fused RMSNorm+RoPE forward & backward vs strong 256-split unfused baselines (with parity).
+(def- bench-rms-rope! ((sess rt/RtSession) (dt sym) (nt i64) (seq-len i64) (nh i64) (hd i64))
+  -> (pair f64 f64) (!io !fs !fs-ro !net !try)
+  (let* ((cols (fx* nh hd)) (n (fx* nt cols)) (dts (str dt)) (eb (if (eq dt 'f32) 4 2))
+         (half-d (fx/ hd 2)) (nsplit 256)
+         (cs (fill-cs-loop! (f32-vec-make (fx* seq-len half-d) 1.0)
+                            (f32-vec-make (fx* seq-len half-d) 0.0) 0 0 seq-len half-d))
+         (h-x (fill-rand! sess dt n 101 0.7 0.1)) (h-dy (fill-rand! sess dt n 211 0.5 0.0))
+         (h-w (fill-rand! sess dt cols 307 0.3 1.0))
+         (h-c (ok "up-c" (rt/rt-upload-f32 sess (car cs)))) (h-s (ok "up-s" (rt/rt-upload-f32 sess (cdr cs))))
+         (h-tmp (ok "f" (rt/rt-fill sess dts n 0.0))) (h-y (ok "f" (rt/rt-fill sess dts n 0.0)))
+         (h-dx (ok "f" (rt/rt-fill sess dts n 0.0))) (h-r (ok "f" (rt/rt-fill sess "f32" nt 1.0)))
+         (s1g (rr/rmsnorm-rope-bwd-stage1-grid dt nt nh hd)) (splits (nth 0 s1g))
+         (tr (rr/rope-bwd-tile-rows nt splits))
+         (h-pdg (ok "f" (rt/rt-fill sess "f32" (fx* (if (fx> splits nsplit) splits nsplit) cols) 0.0)))
+         (h-dg (ok "f" (rt/rt-fill sess "f32" cols 0.0)))
+         ;; Load fused + baseline kernels
+         (kf (kload! sess (rr/rmsnorm-rope-fwd-ast dt 'interleaved nil t hd)))
+         (kb1 (kload! sess (rr/rmsnorm-rope-bwd-stage1-ast dt 'interleaved nil hd cols)))
+         (kb2 (kload! sess (rr/rmsnorm-rope-bwd-stage2-ast 'f32)))
+         (ku-rf (kload! sess (unfused-rmsnorm-fwd-ast dt)))
+         (ku-rp (kload! sess (rr/rope-fwd-ast dt 'interleaved nil hd)))
+         (ku-rpb (kload! sess (rr/rope-bwd-ast dt 'interleaved nil hd)))
+         (ku-rdx (kload! sess (unfused-rmsnorm-dx-ast dt)))
+         (ku-rdg (kload! sess (unfused-rms-dg-part-ast dt)))
+         (fg (rr/rmsnorm-rope-fwd-grid dt nt nh hd)) (fb (rr/rmsnorm-rope-fwd-block dt nh hd))
+         (rg (rr/rope-grid dt 'interleaved nt nh hd)) (rb (rr/rope-block dt 'interleaved hd))
+         (b1b (rr/rmsnorm-rope-bwd-stage1-block dt 'interleaved nh hd))
+         (s2g (rr/rmsnorm-rope-bwd-stage2-grid 'f32 cols))
+         (dw-gx (fx/ (fx+ (if (eq dt 'f32) cols (fx/ cols 2)) 31) 32))
+         (fwd-fused (list (kline kf (nth 0 fg) 1 (nth 0 fb) 1
+                                 (list (cat "r:" dts ":" (href h-x)) (cat "r:" dts ":" (href h-w))
+                                       (cat "r:f32:" (href h-c)) (cat "r:f32:" (href h-s))
+                                       (cat "w:" dts ":" (href h-y)) (cat "w:f32:" (href h-r))
+                                       (cat "s:i32:" (str nt)) (cat "s:i32:" (str seq-len))
+                                       (cat "s:i32:" (str nh)) (cat "s:i32:" (str hd)) "s:f64:1e-5"))))
+         (fwd-base (list (kline ku-rf (nth 0 fg) 1 128 1
+                                (list (cat "r:" dts ":" (href h-x)) (cat "r:" dts ":" (href h-w))
+                                      (cat "w:" dts ":" (href h-tmp)) (cat "w:f32:" (href h-r))
+                                      (cat "s:i32:" (str nt)) (cat "s:i32:" (str cols)) "s:f64:1e-5"))
+                         (kline ku-rp (nth 0 rg) 1 (nth 0 rb) 1
+                                (list (cat "r:" dts ":" (href h-tmp)) (cat "w:" dts ":" (href h-y))
+                                      (cat "r:f32:" (href h-c)) (cat "r:f32:" (href h-s))
+                                      (cat "s:i32:" (str nt)) (cat "s:i32:" (str seq-len))
+                                      (cat "s:i32:" (str nh)) (cat "s:i32:" (str hd))))))
+         (bwd-fused (list (kline kb1 splits 1 (nth 0 b1b) 1
+                                 (list (cat "r:" dts ":" (href h-dy)) (cat "r:" dts ":" (href h-x))
+                                       (cat "r:" dts ":" (href h-w)) (cat "r:f32:" (href h-r))
+                                       (cat "r:f32:" (href h-c)) (cat "r:f32:" (href h-s))
+                                       (cat "w:" dts ":" (href h-dx)) (cat "w:f32:" (href h-pdg))
+                                       (cat "s:i32:" (str nt)) (cat "s:i32:" (str seq-len))
+                                       (cat "s:i32:" (str nh)) (cat "s:i32:" (str hd)) (cat "s:i32:" (str tr))))
+                          (kline kb2 (nth 0 s2g) 1 128 1
+                                 (list (cat "r:f32:" (href h-pdg)) (cat "w:f32:" (href h-dg))
+                                       (cat "s:i32:" (str cols)) (cat "s:i32:" (str splits))))))
+         (bwd-base (list (kline ku-rpb (nth 0 rg) 1 (nth 0 rb) 1
+                                (list (cat "r:" dts ":" (href h-dy)) (cat "w:" dts ":" (href h-tmp))
+                                      (cat "r:f32:" (href h-c)) (cat "r:f32:" (href h-s))
+                                      (cat "s:i32:" (str nt)) (cat "s:i32:" (str seq-len))
+                                      (cat "s:i32:" (str nh)) (cat "s:i32:" (str hd))))
+                         (kline ku-rdx (nth 0 fg) 1 128 1
+                                (list (cat "r:" dts ":" (href h-tmp)) (cat "r:" dts ":" (href h-x))
+                                      (cat "r:" dts ":" (href h-w)) (cat "r:f32:" (href h-r))
+                                      (cat "w:" dts ":" (href h-dx)) (cat "s:i32:" (str nt)) (cat "s:i32:" (str cols))))
+                         (kline ku-rdg dw-gx nsplit 32 4
+                                (list (cat "r:" dts ":" (href h-tmp)) (cat "r:" dts ":" (href h-x))
+                                      (cat "r:f32:" (href h-r)) (cat "w:f32:" (href h-pdg))
+                                      (cat "s:i32:" (str nt)) (cat "s:i32:" (str cols))))
+                         (kline kb2 (nth 0 s2g) 1 128 1
+                                (list (cat "r:f32:" (href h-pdg)) (cat "w:f32:" (href h-dg))
+                                      (cat "s:i32:" (str cols)) (cat "s:i32:" (str nsplit))))))
+         ;; Parity check before timing (non-constant inputs)
+         (_p1 (run-plan-once! sess fwd-base)) (yb (down-prefix! sess dt h-y n 4096))
+         (_p2 (run-plan-once! sess fwd-fused)) (yf (down-prefix! sess dt h-y n 4096))
+         (_p3 (assert-parity! (cat "rr-fwd " dts) dt yf yb))
+         (_p4 (run-plan-once! sess bwd-base)) (dxb (down-prefix! sess dt h-dx n 4096)) (dgb (down! sess 'f32 h-dg))
+         (_p5 (run-plan-once! sess bwd-fused)) (dxf (down-prefix! sess dt h-dx n 4096)) (dgf (down! sess 'f32 h-dg))
+         (_p6 (assert-parity! (cat "rr-bwd dx " dts) dt dxf dxb))
+         (_p7 (assert-parity! (cat "rr-bwd dg " dts) dt dgf dgb))
+         (f-bms (bench-plan-ms! sess fwd-base 10 3 9)) (f-fms (bench-plan-ms! sess fwd-fused 10 3 9))
+         (sp1 (report-row (cat "rmsnorm-rope-fwd " dts " " (str nt) "x" (str cols)) f-bms f-fms (fx* 2 (fx* n eb))))
+         (b-bms (bench-plan-ms! sess bwd-base 10 3 9)) (b-fms (bench-plan-ms! sess bwd-fused 10 3 9))
+         (sp2 (report-row (cat "rmsnorm-rope-bwd " dts " " (str nt) "x" (str cols)) b-bms b-fms (fx* 3 (fx* n eb)))))
+    (free-all! sess (list h-x h-dy h-w h-c h-s h-tmp h-y h-dx h-r h-pdg h-dg))
+    (cons sp1 sp2)))
+
+;; Builds strong high-occupancy 4-kernel unfused LN+Res backward ops (4-warp u64 dX + 256-split dW).
+(def- unfused-ln-ops ((k-dx i64) (k-add i64) (k-dw i64) (k-red i64) (dts str) (rows i64) (cols i64) (n i64) (nsplit i64)
+                      (h-dy i64) (h-dr i64) (h-x i64) (h-g i64) (h-tmp i64) (h-out i64)
+                      (h-m i64) (h-r i64) (h-pdg i64) (h-pdb i64) (h-dg i64) (h-db i64)) -> (list str)
+  (let ((dx-gx (let ((g (fx/ (fx+ rows 3) 4))) (if (fx> g 65535) 65535 g)))
+        (add-gx (fx/ (fx+ (if (equal dts "f32") n (fx/ n 4)) 255) 256))
+        (dw-gx (fx/ (fx+ (if (equal dts "f32") cols (fx/ cols 2)) 31) 32))
+        (red-gx (fx/ (fx+ cols 127) 128)))
+    (list (kline k-dx dx-gx 1 128 1
+                 (list (cat "r:" dts ":" (href h-dy)) (cat "r:" dts ":" (href h-x)) (cat "r:" dts ":" (href h-g))
+                       (cat "w:" dts ":" (href h-tmp)) (cat "w:f32:" (href h-m)) (cat "w:f32:" (href h-r))
+                       (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols)) "s:f64:1e-5"))
+          (kline k-add add-gx 1 256 1
+                 (list (cat "r:" dts ":" (href h-tmp)) (cat "r:" dts ":" (href h-dr))
+                       (cat "w:" dts ":" (href h-out)) (cat "s:i32:" (str n))))
+          (kline k-dw dw-gx nsplit 32 4
+                 (list (cat "r:" dts ":" (href h-dy)) (cat "r:" dts ":" (href h-x))
+                       (cat "r:f32:" (href h-m)) (cat "r:f32:" (href h-r))
+                       (cat "w:f32:" (href h-pdg)) (cat "w:f32:" (href h-pdb))
+                       (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols))))
+          (kline k-red red-gx 1 128 1
+                 (list (cat "r:f32:" (href h-pdg)) (cat "r:f32:" (href h-pdb))
+                       (cat "w:f32:" (href h-dg)) (cat "w:f32:" (href h-db))
+                       (cat "s:i32:" (str cols)) (cat "s:i32:" (str nsplit)))))))
+
+;; Verifies parity between baseline and fused LN/CLN plans before timing.
+(def- verify-ln-parity! ((sess rt/RtSession) (dt sym) (tag str) (n i64) (base-ops (list str)) (fused-ops (list str))
+                         (h-dx i64) (h-dg2 i64) (h-db2 i64) (h-dg1 i64) (h-db1 i64) (chained bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((_1 (run-plan-once! sess base-ops))
+         (dxb (down-prefix! sess dt h-dx n 4096))
+         (dg2b (down! sess 'f32 h-dg2)) (db2b (down! sess 'f32 h-db2))
+         (dg1b (if chained (down! sess 'f32 h-dg1) dg2b))
+         (db1b (if chained (down! sess 'f32 h-db1) db2b))
+         (_2 (run-plan-once! sess fused-ops))
+         (dxf (down-prefix! sess dt h-dx n 4096))
+         (dg2f (down! sess 'f32 h-dg2)) (db2f (down! sess 'f32 h-db2))
+         (dg1f (if chained (down! sess 'f32 h-dg1) dg2f))
+         (db1f (if chained (down! sess 'f32 h-db1) db2f)))
+    (assert-parity! (cat tag " dx") dt dxf dxb)
+    (assert-parity! (cat tag " dg2") dt dg2f dg2b)
+    (assert-parity! (cat tag " db2") dt db2f db2b)
+    (if chained (progn (assert-parity! (cat tag " dg1") dt dg1f dg1b)
+                       (assert-parity! (cat tag " db1") dt db1f db1b)))
+    t))
+
+;; Benchmarks 0-atomic split-row ln-res-bwd-split & chained-ln-bwd-split vs strong 256-split baselines.
+(def- bench-ln-split! ((sess rt/RtSession) (dt sym) (rows i64) (cols i64)) -> (pair f64 f64) (!io !fs !fs-ro !net !try)
+  (let* ((n (fx* rows cols)) (dts (str dt)) (eb (if (eq dt 'f32) 4 2)) (nsplit 256)
+         (s (ln/lnv2-num-splits rows cols dt)) (tu (ln/lnv2-tile-units rows cols dt s))
+         (sp-max (if (fx> s nsplit) s nsplit))
+         (h-dy (fill-rand! sess dt n 401 0.6 0.0)) (h-dr (fill-rand! sess dt n 409 0.4 0.0))
+         (h-x2 (fill-rand! sess dt n 419 0.8 0.1)) (h-x1 (fill-rand! sess dt n 421 0.8 -0.1))
+         (h-g2 (fill-rand! sess dt cols 431 0.3 1.0)) (h-g1 (fill-rand! sess dt cols 433 0.3 1.0))
+         (h-tmp (ok "f" (rt/rt-fill sess dts n 0.0))) (h-mid (ok "f" (rt/rt-fill sess dts n 0.0)))
+         (h-dx (ok "f" (rt/rt-fill sess dts n 0.0)))
+         (h-m (ok "f" (rt/rt-fill sess "f32" rows 0.0))) (h-r (ok "f" (rt/rt-fill sess "f32" rows 1.0)))
+         (h-pdg2 (ok "f" (rt/rt-fill sess "f32" (fx* sp-max cols) 0.0)))
+         (h-pdb2 (ok "f" (rt/rt-fill sess "f32" (fx* sp-max cols) 0.0)))
+         (h-pdg1 (ok "f" (rt/rt-fill sess "f32" (fx* sp-max cols) 0.0)))
+         (h-pdb1 (ok "f" (rt/rt-fill sess "f32" (fx* sp-max cols) 0.0)))
+         (h-dg2 (ok "f" (rt/rt-fill sess "f32" cols 0.0))) (h-db2 (ok "f" (rt/rt-fill sess "f32" cols 0.0)))
+         (h-dg1 (ok "f" (rt/rt-fill sess "f32" cols 0.0))) (h-db1 (ok "f" (rt/rt-fill sess "f32" cols 0.0)))
+         (ks1 (kload! sess (ln/ln-res-bwd-split-s1-ast dt cols)))
+         (ks2 (kload! sess (ln/ln-res-bwd-split-s2-ast 'f32)))
+         (kc1 (kload! sess (ln/chained-ln-bwd-split-s1-ast dt cols)))
+         (kc2 (kload! sess (ln/chained-ln-bwd-split-s2-ast 'f32)))
+         (ku-dx (kload! sess (unfused-ln-dx-ast dt)))
+         (ku-add (kload! sess (unfused-add-ast dt)))
+         (ku-dw (kload! sess (unfused-ln-dw-part-ast dt)))
+         (b1 (nth 0 (ln/ln-res-bwd-split-s1-block dt cols)))
+         (s2g (nth 0 (ln/ln-res-bwd-split-s2-grid 'f32 cols)))
+         (ln-fused (list (kline ks1 s 1 b1 1
+                                (list (cat "r:" dts ":" (href h-dy)) (cat "r:" dts ":" (href h-dr))
+                                      (cat "r:" dts ":" (href h-x2)) (cat "r:" dts ":" (href h-g2))
+                                      (cat "w:" dts ":" (href h-dx)) (cat "w:f32:" (href h-pdg2))
+                                      (cat "w:f32:" (href h-pdb2)) (cat "s:i32:" (str rows))
+                                      (cat "s:i32:" (str cols)) (cat "s:i32:" (str tu)) "s:f64:1e-5"))
+                         (kline ks2 s2g 1 128 1
+                                (list (cat "r:f32:" (href h-pdg2)) (cat "r:f32:" (href h-pdb2))
+                                      (cat "w:f32:" (href h-dg2)) (cat "w:f32:" (href h-db2))
+                                      (cat "s:i32:" (str cols)) (cat "s:i32:" (str s))))))
+         (ln-base (unfused-ln-ops ku-dx ku-add ku-dw ks2 dts rows cols n nsplit
+                                  h-dy h-dr h-x2 h-g2 h-tmp h-dx h-m h-r h-pdg2 h-pdb2 h-dg2 h-db2))
+         (cln-fused (list (kline kc1 s 1 b1 1
+                                 (list (cat "r:" dts ":" (href h-dy)) (cat "r:" dts ":" (href h-dr))
+                                       (cat "r:" dts ":" (href h-x2)) (cat "r:" dts ":" (href h-x1))
+                                       (cat "r:" dts ":" (href h-g2)) (cat "r:" dts ":" (href h-g1))
+                                       (cat "w:" dts ":" (href h-dx))
+                                       (cat "w:f32:" (href h-pdg2)) (cat "w:f32:" (href h-pdb2))
+                                       (cat "w:f32:" (href h-pdg1)) (cat "w:f32:" (href h-pdb1))
+                                       (cat "s:i32:" (str rows)) (cat "s:i32:" (str cols))
+                                       (cat "s:i32:" (str tu)) "s:f64:1e-5"))
+                          (kline kc2 s2g 1 128 1
+                                 (list (cat "r:f32:" (href h-pdg2)) (cat "r:f32:" (href h-pdb2))
+                                       (cat "r:f32:" (href h-pdg1)) (cat "r:f32:" (href h-pdb1))
+                                       (cat "w:f32:" (href h-dg2)) (cat "w:f32:" (href h-db2))
+                                       (cat "w:f32:" (href h-dg1)) (cat "w:f32:" (href h-db1))
+                                       (cat "s:i32:" (str cols)) (cat "s:i32:" (str s))))))
+         (cln-base (append (unfused-ln-ops ku-dx ku-add ku-dw ks2 dts rows cols n nsplit
+                                           h-dy h-dr h-x2 h-g2 h-tmp h-mid h-m h-r h-pdg2 h-pdb2 h-dg2 h-db2)
+                           (unfused-ln-ops ku-dx ku-add ku-dw ks2 dts rows cols n nsplit
+                                           h-mid h-mid h-x1 h-g1 h-tmp h-dx h-m h-r h-pdg1 h-pdb1 h-dg1 h-db1)))
+         (_vp1 (verify-ln-parity! sess dt (cat "ln-res " dts) n ln-base ln-fused h-dx h-dg2 h-db2 h-dg1 h-db1 nil))
+         (_vp2 (verify-ln-parity! sess dt (cat "cln " dts) n cln-base cln-fused h-dx h-dg2 h-db2 h-dg1 h-db1 t))
+         (ln-bms (bench-plan-ms! sess ln-base 10 3 9)) (ln-fms (bench-plan-ms! sess ln-fused 10 3 9))
+         (sp1 (report-row (cat "ln-res-bwd-split " dts " " (str rows) "x" (str cols)) ln-bms ln-fms (fx* 4 (fx* n eb))))
+         (cln-bms (bench-plan-ms! sess cln-base 10 3 9)) (cln-fms (bench-plan-ms! sess cln-fused 10 3 9))
+         (sp2 (report-row (cat "chained-ln-bwd-split " dts " " (str rows) "x" (str cols)) cln-bms cln-fms (fx* 5 (fx* n eb)))))
+    (free-all! sess (list h-dy h-dr h-x2 h-x1 h-g2 h-g1 h-tmp h-mid h-dx h-m h-r
+                          h-pdg2 h-pdb2 h-pdg1 h-pdb1 h-dg2 h-db2 h-dg1 h-db1))
+    (cons sp1 sp2)))
+
+;; Resolves ALIEN_ML_RT_BIN or builds the source-fingerprinted daemon.
+(def- daemon-bin () -> str (!io !fs !fs-ro !exec !try)
+  (let ((bin (sh/getenv-or "ALIEN_ML_RT_BIN" "")))
+    (if (equal bin "") (ok "rt-build-daemon" (rt/rt-build-daemon "." nil)) bin)))
+
+;; Main benchmark entrypoint.
+(def main () -> i64 (!io !fs !fs-ro !net !exec !try)
+  (let* ((bin (daemon-bin))
+         (gpu-r (rt/rt-start bin "cuda")))
+    (if (or (not (eq (car gpu-r) 'ok)) (not (equal (rt/rtsession-backend (cdr gpu-r)) "cuda")))
+      (progn (print (cat "[SKIP] bench_cr11_rope_lnv2: CUDA daemon unavailable: " (format-sexp gpu-r))) 0)
+      (let* ((gpu (cdr gpu-r))
+             (h0 (live-handles gpu)))
+        (print "=== CR11-W7 A100 GPU 1 Benchmark: Fused RMSNorm+RoPE & 0-Atomic Split-Row LN Bwd v2 ===")
+        (print "-- 1. Fused RMSNorm + RoPE (Forward & Backward, 0 atomics) --")
+        (bench-rms-rope! gpu 'f32 65536 32 3 128)
+        (bench-rms-rope! gpu 'bf16 65536 32 3 128)
+        (bench-rms-rope! gpu 'f16 65536 32 3 128)
+        (bench-rms-rope! gpu 'bf16 16384 32 8 64)
+        (bench-rms-rope! gpu 'f32 8192 32 8 128)
+        (bench-rms-rope! gpu 'bf16 8192 32 8 128)
+        (bench-rms-rope! gpu 'bf16 2048 32 32 128)
+        (print "-- 2. 0-Atomic 2D Split-Row LayerNorm+Res & Chained LN Backward v2 --")
+        (bench-ln-split! gpu 'f32 65536 384)
+        (bench-ln-split! gpu 'bf16 65536 384)
+        (bench-ln-split! gpu 'f16 65536 384)
+        (bench-ln-split! gpu 'f32 16384 512)
+        (bench-ln-split! gpu 'bf16 16384 512)
+        (bench-ln-split! gpu 'f32 8192 1024)
+        (bench-ln-split! gpu 'bf16 8192 1024)
+        (let ((h1 (live-handles gpu)))
+          (rt/rt-stop gpu)
+          (if (not (fx= h0 h1))
+            (error (cat "bench_cr11_rope_lnv2: handle leak " (str h0) " -> " (str h1)))
+            (print "BENCH_CR11_ROPE_LNV2_DONE")))
+        0))))
