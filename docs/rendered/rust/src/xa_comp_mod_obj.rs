@@ -840,16 +840,12 @@ fn xa_obj_a64_irs_rt_refs(irs: Val, seen: Val, acc: Val) -> Val {
     }
 }
 
-/// True when any routine in `fns` references `rt_sha256_blocks_shani` or `rt_crc32c_hw`.
+/// Collect external runtime references from user and runtime modules for conditional x86-64 leaf emission.
 // local
-fn xa_obj_x64_shani_needed_p(lmod: Val, rt_mod: Val) -> Val {
-    let refs = xa_air_rt_shake_scan_mod_fns(
+fn xa_obj_x64_rt_refs(lmod: Val, rt_mod: Val) -> Val {
+    xa_air_rt_shake_scan_mod_fns(
         xa_air_mod_funcs(rt_mod),
         xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(lmod), None)
-    );
-    (
-        (!(xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs)).is_none()) ||
-        (!(xa_air_rt_in_list_p("rt_crc32c_hw", refs)).is_none())
     )
 }
 
@@ -940,10 +936,17 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
         tc_r15_p,
         (if (!tgt_desc.is_none()) { xa_tgt_android_p(tgt_desc) } else { None })
     );
-    let t3 = if (al_truthy(&(uses_jit_p)) || al_truthy(&(xa_obj_x64_shani_needed_p(lmod, rt_mod)))) {
-        xa_air_m4b_tramp_shani_ir(t2)
+    let t_refs = (if al_truthy(&(uses_jit_p)) { None } else { xa_obj_x64_rt_refs(lmod, rt_mod) });
+    let t2b = if (al_truthy(&(uses_jit_p)) || (!(xa_air_rt_in_list_p("rt_crc32c_hw", t_refs)).is_none())) {
+        xa_rt_crc32c_hw_onto(t2)
     } else {
         t2
+    };
+    let t3 = if (al_truthy(&(uses_jit_p)) ||
+            (!(xa_air_rt_in_list_p("rt_sha256_blocks_shani", t_refs)).is_none())) {
+        xa_air_m4b_tramp_shani_only_ir(t2b)
+    } else {
+        t2b
     };
     let cstubs = if link_mode.is_none() {
         None

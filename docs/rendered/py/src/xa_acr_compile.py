@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 57 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 58 fns, 0 structs | 13 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2154,6 +2154,19 @@ def xa_acr_lib_shutdown_gate_x64(ir, acc):
     else:
         return xa_acr_lib_shutdown_gate_x64(tail(ir), cons(head(ir), acc))
 
+# Emit x86-64 CRC32C and SHA-NI trampolines only when referenced by rt-mod, opt-fns, or user-lfuncs.
+# local
+def xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs):
+    refs = xa_air_rt_shake_scan_mod_fns(
+        xa_air_mod_funcs(rt_mod),
+        xa_air_rt_shake_scan_mod_fns(opt_fns, xa_air_rt_shake_scan_mod_fns(user_lfuncs, None))
+    )
+    t2b = (xa_rt_crc32c_hw_onto(t2) if (not (xa_air_rt_in_list_p("rt_crc32c_hw", refs) is None)) else t2)
+    if (not (xa_air_rt_in_list_p("rt_sha256_blocks_shani", refs) is None)):
+        return xa_air_m4b_tramp_shani_only_ir(t2b)
+    else:
+        return t2b
+
 # Compile user Alien forms with the x86-64 ACR runtime into a relocatable ELF64 .o for x86-64-linux-android: tc-r15
 # TC register (zero %gs / FSGSBASE / arch_prctl), the Linux epoll reactor over raw syscalls, every scheduler,
 # reactor, dirty-I/O and node thread started by Bionic pthread_create through the machine-level tc-r15 trampoline.
@@ -2272,11 +2285,9 @@ def xa_acr_compile_x64_obj_td(forms, td, o2_p, preempt_p, lib_p, lib_pfx, nurser
             t0 = xa_air_m4b_tramp_clo_ir_opts(None, True)
             t1 = xa_air_m4b_tramp_try_unwind_ir_td(t0, True, (lib_p if al_truthy(lib_p) else has_ffi))
             t2 = xa_air_m4b_tramp_par_sb_ir_td(t1, True, True)
+            t3 = xa_acr_x64_shani_tramp_ir(t2, rt_mod, opt_fns, user_lfuncs)
             tramp_ir = xa_rt_ffi_bmi2_maybe_append(
-                xa_append_fast(
-                    xa_acr_c_gc_run_gate_x64(reverse(xa_air_m4b_tramp_shani_ir(t2)), None, None),
-                    tail(pswap)
-                ),
+                xa_append_fast(xa_acr_c_gc_run_gate_x64(reverse(t3), None, None), tail(pswap)),
                 rt_mod
             )
             exp_ir = xa_be_x64_emit_export_c_tramps_td(exps, pfx, td1, fn_lbl_map, lib_p, user_lfuncs, u_irs)
