@@ -10,6 +10,11 @@
 #include "adsp_gm_f.h"
 #include "adsp_gm_u.h"
 #include "adsp_ops.h"
+#include "adsp_w1_gain_mix.h"
+#include "adsp_w1_biquad8.h"
+#include "adsp_w2_svf16.h"
+#include "adsp_w1_delay.h"
+#include "adsp_core_chain.h"
 #include "ops_offsets.h"
 
 static void sys_write(int fd, const void *buf, size_t n) {
@@ -230,8 +235,78 @@ static void run_ops(void) {
   put_str("\n");
 }
 
+static void run_w1_certified(void) {
+  float s0[16], s1[16];
+  s0[0] = 1.0f; s0[1] = bits_f32(0x7F800000u); s0[2] = bits_f32(0x7FA00001u); s0[3] = bits_f32(0x80000000u);
+  s0[4] = bits_f32(0x00000001u); s0[5] = 0.5f; s0[6] = -0.75f; s0[7] = 0.25f;
+  s0[8] = 0.125f; s0[9] = -0.5f; s0[10] = 0.875f; s0[11] = -0.25f;
+  s0[12] = 0.375f; s0[13] = -0.125f; s0[14] = 0.625f; s0[15] = -0.375f;
+  s1[0] = -0.5f; s1[1] = 0.25f; s1[2] = 1.0f; s1[3] = -0.25f;
+  s1[4] = 0.75f; s1[5] = -0.125f; s1[6] = 0.5f; s1[7] = -0.75f;
+  s1[8] = -0.25f; s1[9] = 0.625f; s1[10] = -0.375f; s1[11] = 0.125f;
+  s1[12] = -0.5f; s1[13] = 0.25f; s1[14] = -0.125f; s1[15] = 0.5f;
+
+  uint8_t *sgm = alloc_mmap((size_t)adsp_w1_gain_mix_slab_bytes());
+  CHECK(sgm && adsp_w1_gain_mix_init(sgm, 48000u) == ADSP_OK, 50);
+  CHECK(adsp_w1_gain_mix_param_set(sgm, 0u, 1.25) == ADSP_OK && adsp_w1_gain_mix_param_set(sgm, 1u, 0.75) == ADSP_OK, 51);
+  const float *gm_in[4]; gm_in[0] = s0; gm_in[1] = s1; gm_in[2] = s1; gm_in[3] = s0;
+  float gm_o0[16], gm_o1[16]; float *gm_out[2]; gm_out[0] = gm_o0; gm_out[1] = gm_o1;
+  CHECK(adsp_w1_gain_mix_process(sgm, gm_in, gm_out, 16u) == ADSP_OK, 52);
+  put_str("W1_GM");
+  for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(gm_o0[i]), 8); put_str(" "); put_hex(f32_bits(gm_o1[i]), 8); }
+  put_str("\n");
+
+  uint8_t *sbq = alloc_mmap((size_t)adsp_w1_biquad8_slab_bytes());
+  CHECK(sbq && adsp_w1_biquad8_init(sbq, 48000u) == ADSP_OK, 53);
+  struct adsp_event bq_ev[6];
+  bq_ev[0].kind = ADSP_EV_BANK; bq_ev[0].flags = ADSP_EV_FLAG_GROUP_HEAD; bq_ev[0].target = 0u; bq_ev[0].when = 8u; bq_ev[0].group = 6u; bq_ev[0].value = 0.0;
+  double bqv[5]; bqv[0] = 0.25; bqv[1] = 0.5; bqv[2] = 0.25; bqv[3] = 0.0; bqv[4] = 0.0;
+  for (uint32_t i = 0; i < 5u; i++) {
+    bq_ev[1u + i].kind = ADSP_EV_BANK_COEF; bq_ev[1u + i].flags = ADSP_EV_FLAG_GROUP_MEMBER;
+    bq_ev[1u + i].target = i; bq_ev[1u + i].when = 8u; bq_ev[1u + i].group = 0u; bq_ev[1u + i].value = bqv[i];
+  }
+  CHECK(adsp_w1_biquad8_ring_push_n(sbq, bq_ev, 6u) == ADSP_OK, 54);
+  const float *bq_in[2]; bq_in[0] = s0; bq_in[1] = s1;
+  float bq_o0[16], bq_o1[16]; float *bq_out[2]; bq_out[0] = bq_o0; bq_out[1] = bq_o1;
+  CHECK(adsp_w1_biquad8_process(sbq, bq_in, bq_out, 16u) == ADSP_OK, 55);
+  put_str("W1_BQ8");
+  for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(bq_o0[i]), 8); put_str(" "); put_hex(f32_bits(bq_o1[i]), 8); }
+  put_str("\n");
+
+  uint8_t *ssv = alloc_mmap((size_t)adsp_w2_svf16_slab_bytes());
+  CHECK(ssv && adsp_w2_svf16_init(ssv, 48000u) == ADSP_OK && adsp_w2_svf16_prefault(ssv) == ADSP_OK, 56);
+  const float *sv_in[1]; sv_in[0] = s0;
+  float sv_o0[16]; float *sv_out[1]; sv_out[0] = sv_o0;
+  CHECK(adsp_w2_svf16_process(ssv, sv_in, sv_out, 16u) == ADSP_OK, 57);
+  put_str("W2_SVF16");
+  for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(sv_o0[i]), 8); }
+  put_str("\n");
+
+  uint8_t *sdl = alloc_mmap((size_t)adsp_w1_delay_slab_bytes());
+  CHECK(sdl && adsp_w1_delay_init(sdl, 48000u) == ADSP_OK && adsp_w1_delay_param_set(sdl, 0u, 3.5) == ADSP_OK, 58);
+  struct adsp_event dl_ev;
+  dl_ev.kind = ADSP_EV_PARAM; dl_ev.flags = ADSP_EV_FLAG_SINGLE; dl_ev.target = 0u; dl_ev.when = 6u; dl_ev.group = 0u; dl_ev.value = 4.5;
+  CHECK(adsp_w1_delay_ring_push_n(sdl, &dl_ev, 1u) == ADSP_OK, 59);
+  const float *dl_in[2]; dl_in[0] = s0; dl_in[1] = s1;
+  float dl_o0[16], dl_o1[16]; float *dl_out[2]; dl_out[0] = dl_o0; dl_out[1] = dl_o1;
+  CHECK(adsp_w1_delay_process(sdl, dl_in, dl_out, 16u) == ADSP_OK, 60);
+  put_str("W1_DLY");
+  for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(dl_o0[i]), 8); put_str(" "); put_hex(f32_bits(dl_o1[i]), 8); }
+  put_str("\n");
+
+  uint8_t *scc = alloc_mmap((size_t)adsp_core_chain_slab_bytes());
+  CHECK(scc && adsp_core_chain_init(scc, 48000u) == ADSP_OK && adsp_core_chain_prefault(scc) == ADSP_OK, 61);
+  const float *cc_in[1]; cc_in[0] = s0;
+  float cc_o0[16], cc_o1[16]; float *cc_out[2]; cc_out[0] = cc_o0; cc_out[1] = cc_o1;
+  CHECK(adsp_core_chain_process(scc, cc_in, cc_out, 16u) == ADSP_OK, 62);
+  put_str("CORE_CH");
+  for (uint32_t i = 0; i < 16u; i++) { put_str(" "); put_hex(f32_bits(cc_o0[i]), 8); put_str(" "); put_hex(f32_bits(cc_o1[i]), 8); }
+  put_str("\n");
+}
+
 void _start(void) {
   run_gm();
   run_ops();
+  run_w1_certified();
   sys_exit(0);
 }
