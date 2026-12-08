@@ -79,8 +79,14 @@ long hx_read_file(const char *path, char **out) {
     return g_len;
 }
 
-/* WebAssembly linear memory has no guard pages; the harness falls back to its static buffers. */
+/* WebAssembly linear memory has no guard pages; the harnesses fall back to their static buffers. */
 void *hx_guarded(size_t bytes) {
+    (void)bytes;
+    return 0;
+}
+
+/* No leading guard either. */
+void *hx_guarded_lead(size_t bytes) {
     (void)bytes;
     return 0;
 }

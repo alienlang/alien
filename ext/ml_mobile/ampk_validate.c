@@ -385,6 +385,7 @@ static int check_tensor(const uint8_t *sec, uint32_t i, uint32_t nt, uint32_t ns
 int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_info *pi, ampk_diag *d) {
     d->check = AMPK_CHK_OK;
     d->where = 0;
+    if (pi->idx[AMPK_SEC_TENSORS] < 0 || pi->idx[AMPK_SEC_WEIGHTS] < 0) return AMPK_ERR_ARG; /* not an accepted prefix */
     if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size || len < AMPK_TENSORS_HEADER) {
         return reject(d, AMPK_CHK_TENSORS_LENGTH, 0);
     }

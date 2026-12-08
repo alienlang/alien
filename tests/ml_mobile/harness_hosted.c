@@ -90,6 +90,17 @@ void *hx_guarded(size_t bytes) {
     return base + data - bytes;
 }
 
+void *hx_guarded_lead(size_t bytes) {
+    long page = sysconf(_SC_PAGESIZE);
+    if (page <= 0) return 0;
+    size_t pg = (size_t)page, data = (bytes + pg - 1) / pg * pg;
+    if (data == 0) data = pg;
+    unsigned char *base = mmap(0, pg + data, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (base == MAP_FAILED) return 0;
+    if (mprotect(base, pg, PROT_NONE) != 0) return 0;
+    return base + pg;
+}
+
 unsigned long hx_getauxval(unsigned long type) {
 #if defined(__linux__)
     return getauxval(type);

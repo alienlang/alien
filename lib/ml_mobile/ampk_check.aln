@@ -47,12 +47,14 @@
       ((and (fx> a 0) (fx> b (fx/ (fx- (value-limit) 1) a))) -1)
       (t (fx* a b))))
 
-  ;; Whether the u64 at i equals v exactly (v below 2^61): both 32-bit words compared, never the mapped value.
-  (def- u64-eq ((b str) (i i64) (v i64)) -> bool
-    (and (fx= (bytes-u32-at b i) (fxand v 4294967295)) (fx= (bytes-u32-at b (fx+ i 4)) (fxshr v 32))))
+  ;; Whether the u64 at i equals the nonnegative integer v exactly: both 32-bit words compared, never the mapped
+  ;; value, so the comparison holds for every 64-bit observed size.
+  (def- u64-eq ((b str) (i i64) (v int)) -> bool
+    (let ((lo (mod v 4294967296)))
+      (and (= (bytes-u32-at b i) lo) (= (bytes-u32-at b (fx+ i 4)) (/ (- v lo) 4294967296)))))
 
   ;; Header (A.1); file-size checks against observed.
-  (def- check-header ((p str) (observed i64) (wasm32 bool)) -> Verdict
+  (def- check-header ((p str) (observed int) (wasm32 bool)) -> Verdict
     (let ((count (u32 p 12)) (fsize (u64-at p 16)))
       (cond
         ((not (fx= (u32 p 0) 1263553857)) (bad 1 0))
@@ -64,7 +66,7 @@
         ((not (fx= (u32 p 24) 0)) (bad 7 24))
         (t (check-header-tail p (packer-end p 0))))))
 
-  ;; The index of the first zero byte of the packer id (24 when none), or -1 - i for a non-printable byte at i.
+  ;; The index of the first zero byte of the packer id (24 when none), or -1 - i for a non-ASCII byte at i.
   (def- packer-end ((p str) (i i64)) -> i64
     (cond
       ((fx>= i 24) 24)
@@ -247,9 +249,10 @@
         (let ((r (fields-loop p (meta-rules) kind has-tok)))
           (cond ((not (ok-p r)) r) ((not (zeros-p p (fx+ 640 180) 332)) (bad 45 180)) (t (ok)))))))
 
-  ;; Step 2 on the first 1,152 bytes of a package of observed size.
-  (def check-prefix ((p str) (observed i64) (wasm32 bool)) -> Verdict
-    (let ((h (check-header p observed wasm32)))
+  ;; Step 2 on the first 1,152 bytes of a package of observed size (any 64-bit size); a shorter prefix is read
+  ;; zero padded, as the C harness passes it.
+  (def check-prefix ((p0 str) (observed int) (wasm32 bool)) -> Verdict
+    (let* ((p (if (fx< (len p0) 1152) (cat p0 (zero-bytes (fx- 1152 (len p0)))) p0)) (h (check-header p observed wasm32)))
       (if (not (ok-p h))
         h
         (let ((count (u32 p 12)) (fsize (u64-at p 16)))
@@ -369,7 +372,7 @@
 
   ;; Steps 2 and 6 on the parts the validator reads: the 1,152-byte prefix of a file of observed size and the bytes
   ;; given as its TENSORS section (checked against the size the TENSORS descriptor declares).
-  (def check-parts ((prefix str) (observed i64) (tensors str) (wasm32 bool)) -> Verdict
+  (def check-parts ((prefix str) (observed int) (tensors str) (wasm32 bool)) -> Verdict
     (let ((v (check-prefix prefix observed wasm32)))
       (if (not (ok-p v))
         v
