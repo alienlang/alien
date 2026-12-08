@@ -200,7 +200,8 @@ function xalKindAvalfreeP(k, smap, dmap) {
 
 /**
  * Checks whether `eq`, `equal` or a numeric comparison is faithfully modelled by Lean's relation on a kind; `equal`
- * on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05).
+ * on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05), except a
+ * newtype over an `i64`, `str` or `bool` base (`xal-t21a-nt-cmp-kind-p`).
  */
 function xalComparisonKindP(op, kind, tenv) {
   switch (op) {
@@ -210,19 +211,22 @@ function xalComparisonKindP(op, kind, tenv) {
     }
     case sym("equal"):
     {
-      return (
-        (al_eq(kind, sym("int")) ||
-          al_eq(kind, sym("str")) ||
-          al_eq(kind, sym("bool")) ||
-          al_eq(kind, sym("i64vec")) ||
-          al_eq(kind, sym("i32vec")) ||
-          al_eq(kind, sym("u8vec")))
-          ? (
-            al_truthy(xalKindDecidableEqP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv)))
-              ? xalKindAvalfreeP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv))
-              : null
-          )
-          : null
+      return al_or(
+        (
+          (al_eq(kind, sym("int")) ||
+            al_eq(kind, sym("str")) ||
+            al_eq(kind, sym("bool")) ||
+            al_eq(kind, sym("i64vec")) ||
+            al_eq(kind, sym("i32vec")) ||
+            al_eq(kind, sym("u8vec")))
+            ? (
+              al_truthy(xalKindDecidableEqP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv)))
+                ? xalKindAvalfreeP(kind, xalTenvSmap(tenv), xalTenvDmap(tenv))
+                : null
+            )
+            : null
+        ),
+        () => xalT21aNtCmpKindP(sym("equal"), kind, tenv)
       );
     }
     default:
@@ -1472,11 +1476,14 @@ function xalContractProp(expr, vt, tsigs, tenv) {
                 xalT12SymCmpOkP(head(r0), head(r1)),
                 () => (al_equal(head(r0), head(r1)) ? xalComparisonKindP(hd, head(r0), tenv) : null)
               )
-              : xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd))
+              : al_or(
+                xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd)),
+                () => (al_equal(head(r0), head(r1)) ? xalT21aNtCmpKindP(hd, head(r0), tenv) : null)
+              )
           )))) {
           const isFx = xalFxCmpOpP(hd);
-          const s0 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r0) + ")") : tail(r0));
-          const s1 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r1) + ")") : tail(r1));
+          const s0 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r0) + ")") : xalT21aNtCmpTerm(head(r0), tail(r0), tenv));
+          const s1 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r1) + ")") : xalT21aNtCmpTerm(head(r1), tail(r1), tenv));
           return (s0 + " " + cop + " " + s1);
         } else {
           return null;

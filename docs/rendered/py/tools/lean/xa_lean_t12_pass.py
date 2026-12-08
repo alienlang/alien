@@ -307,6 +307,17 @@ def xal_t12_rw_type(ty: Any, subject: Any, amap: dict[Any, Any], tmap: Any, sref
         return [None, ("Type error: refinement type declares a binder but no predicate: " + format_sexp(ty))]
     elif (not (xal_t12_struct_invariant(ty, subject, srefs) is None)):
         return [sym("ok"), ty, xal_t12_struct_invariant(ty, subject, srefs)]
+    elif (pairp(ty) and
+        al_truthy(xal_proper_list_p(ty)) and
+        al_num_eq(xal_proper_list_len(ty), 2) and
+        symbolp(head(ty)) and
+        al_equal(string_downcase(str(head(ty))), "?") and
+        (not (xal_t12_struct_invariant(head(tail(ty)), subject, srefs) is None))):
+        return [
+            sym("ok"),
+            ty,
+            [sym("if"), [sym("null"), subject], True, xal_t12_struct_invariant(head(tail(ty)), subject, srefs)]
+        ]
     else:
         cr = xal_t18_rw_container(ty, subject, amap, tmap)
         if al_eq(al_at(cr, 0), sym("none")):

@@ -237,10 +237,11 @@ func xarT21aCheckKotlin(td any, stem string, code string) bool {
 	}
 }
 
-// Canonical Section 2.1 / 8.2 newtype fixture covering primitive, custom-field, string, heap, affine, refined, and generic newtypes.
+// Canonical Section 2.1 / 8.2 newtype fixture covering primitive, custom-field, string, heap, affine, refined, and generic
+// newtypes, plus a `&Scores` borrow of a plain heap newtype.
 // local
 func xarT21aFixtureSrc() string {
-	return alCat("(newtype UserId i64)\n", "(newtype Price f64 amount)\n", "(newtype Name str)\n", "(newtype Scores (vec i64))\n", "(newtype Buf (!vec i64))\n", "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n", "(newtype (Tagged a) a)\n", "(def add-ids ((a UserId) (b UserId)) -> UserId\n", "  (make-userid (+ (userid-val a) (userid-val b))))\n", "(def bump-price ((p Price)) -> f64\n", "  (f64+ (price-amount p) 1.5))\n", "(def unwrap-tag ((t (Tagged i64))) -> i64\n", "  (tagged-val t))\n", "(def run-nt () -> i64\n", "  (+ (userid-val (add-ids (make-userid 20) (make-userid 22)))\n", "     (unwrap-tag (make-tagged 0))))\n")
+	return alCat("(newtype UserId i64)\n", "(newtype Price f64 amount)\n", "(newtype Name str)\n", "(newtype Scores (vec i64))\n", "(newtype Buf (!vec i64))\n", "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n", "(newtype (Tagged a) a)\n", "(def add-ids ((a UserId) (b UserId)) -> UserId\n", "  (make-userid (+ (userid-val a) (userid-val b))))\n", "(def bump-price ((p Price)) -> f64\n", "  (f64+ (price-amount p) 1.5))\n", "(def unwrap-tag ((t (Tagged i64))) -> i64\n", "  (tagged-val t))\n", "(def first-score ((s &Scores)) -> i64\n", "  (if (> (vec-len (scores-val s)) 0) 1 0))\n", "(def run-nt () -> i64\n", "  (+ (userid-val (add-ids (make-userid 20) (make-userid 22)))\n", "     (unwrap-tag (make-tagged 0))))\n")
 }
 
 // Check exact Section 8.2 text expectations and absence of broken `newtype(` calls across all 9 views.
@@ -279,6 +280,7 @@ func xarT21aTextOk(py string, js string, ts string, rs string, go_ string, cpp s
 				"#[repr(transparent)]\n#[derive(Clone, Debug, PartialEq)]\npub struct Scores(pub Vec<i64>);",
 				"#[repr(transparent)]\n#[derive(Debug)]\npub struct Buf(pub Vec<i64>);",
 				"#[repr(transparent)]\n#[derive(Clone, Debug, PartialEq)]\npub struct Tagged<A>(pub A);",
+				"pub fn first_score(s: &Scores) -> i64",
 				"UserId(",
 				".0",
 			},

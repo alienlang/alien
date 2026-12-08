@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 139 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
+-export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_bang_of/1, xa_nt_amp_base/1, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_step_p/2, xa_nt_proj_root/2, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
 
 %% Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
 xa_nt_err(Msg) ->
@@ -1691,16 +1691,47 @@ xa_nt_rw_ref(N, Raw, Pfx, Stbl) ->
     Aff = case (is_list(Rep) andalso Rep =/= []) of true -> al_nth(2, Rep); false -> nil end,
     case ((Pfx =:= "!") andalso (Aff =:= nil orelse Aff =:= [])) of
         true -> error(("Type error: !" ++ (N ++ (" is not a unique type: newtype " ++ (N ++ (" erases to " ++ (format_sexp(al_car(Rep)) ++ ", which has no unique form")))))));
-        false -> case ((Pfx =:= "&") andalso (Aff =:= nil orelse Aff =:= [])) of
-            true -> error(("Type error: &" ++ (N ++ (" is not a borrow type: newtype " ++ (N ++ (" erases to " ++ (format_sexp(al_car(Rep)) ++ ", which has no borrowed form")))))));
+        false -> case (Pfx =:= "&") of
+            true -> Amp = case (is_list(Rep) andalso Rep =/= []) of
+                true -> xa_nt_amp_base(al_car(Rep));
+                false -> nil
+            end,
+            case (Amp =:= nil orelse Amp =:= []) of
+                true -> error(("Type error: &" ++ (N ++ (" is not a borrow type: newtype " ++ (N ++ (" erases to " ++ (format_sexp(al_car(Rep)) ++ ", which has no borrowed form")))))));
+                false -> ['__xa_ntb', Raw, Amp]
+            end;
             false -> case (Aff =:= nil orelse Aff =:= []) of
                 true -> Raw;
-                false -> case (Pfx =:= "&") of
-                    true -> ['__xa_ntb', Raw, xa_nt_amp_of(al_car(Rep))];
-                    false -> ['__xa_ntu', Raw, al_car(Rep)]
-                end
+                false -> ['__xa_ntu', Raw, al_car(Rep)]
             end
         end
+    end.
+
+%% The `!` spelling of a plain container base (`f64-vec` -> `!f64-vec`, `(vec str)` -> `(!vec str)`), or nil for a
+%% base that is not a symbol or a proper application headed by one.
+xa_nt_bang_of(B) ->
+    case (is_atom(B) andalso (not (B =:= nil orelse B =:= []))) of
+        true -> al_sym(("!" ++ al_str(B)));
+        false -> case ((is_list(B) andalso B =/= []) andalso
+            al_truthy(xa_proper_list_p(B)) andalso
+            is_atom(al_car(B)) andalso
+            (not al_null(al_car(B)))) of
+            true -> al_cons(al_sym(("!" ++ al_str(al_car(B)))), al_cdr(B));
+            false -> nil
+        end
+    end.
+
+%% The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
+%% well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
+xa_nt_amp_base(Raw) ->
+    case al_truthy(xa_nt_affine_raw_p(Raw)) of
+        true -> xa_nt_amp_of(Raw);
+        false ->
+            Bang = xa_nt_bang_of(Raw),
+            case ((not (Bang =:= nil orelse Bang =:= [])) andalso al_truthy(xa_bor_valid_bang_p(Bang))) of
+                true -> xa_nt_amp_of(Bang);
+                false -> nil
+            end
     end.
 
 %% Newtype name and prefix of a type head symbol (`Buf`, `!Buf`, `&Buf`), as `(n . pfx)`, or nil.
@@ -1944,7 +1975,8 @@ xa_nt_rw_forms(Forms, Stbl) ->
         false -> xa_nt_rw_list(Forms, Stbl, nil)
     end.
 
-%% Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil.
+%% Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
+%% borrowed form) in stypes `st`, else nil.
 xa_nt_affine_acc_name(Hn, Ns, St) ->
     case (Ns =:= nil orelse Ns =:= []) of
         true -> nil;
@@ -1954,9 +1986,17 @@ xa_nt_affine_acc_name(Hn, Ns, St) ->
             Rep = xa_nt_rep(N, St),
             case (is_list(Rep) andalso Rep =/= []) of
                 true ->
-                    case al_truthy(al_nth(2, Rep)) of
+                    case (is_list(M) andalso M =/= []) of
                         true ->
-                            ((is_list(M) andalso M =/= []) andalso (Hn =:= (N ++ ("-" ++ al_nth(4, M)))));
+                            case (Hn =:= (N ++ ("-" ++ al_nth(4, M)))) of
+                                true ->
+                                    case al_nth(2, Rep) of
+                                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                        _ ->
+                                            (not al_null(xa_nt_amp_base(al_car(Rep))))
+                                    end;
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -1967,17 +2007,29 @@ xa_nt_affine_acc_name(Hn, Ns, St) ->
         end
     end.
 
-%% True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
-%% builtin operand) it projects that variable in borrow mode instead of consuming it.
-xa_nt_proj_call_p(A, St) ->
+%% True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
+xa_nt_proj_step_p(A, St) ->
     ((is_list(A) andalso A =/= []) andalso
         is_atom(al_car(A)) andalso
         (not al_null(al_car(A))) andalso
         al_pairp(al_cdr(A)) andalso
         al_null(al_cdr(al_cdr(A))) andalso
-        is_atom(al_nth(1, A)) andalso
-        (not al_null(al_nth(1, A))) andalso
         (not al_null(xa_nt_affine_acc_name(al_str(al_car(A)), xa_sb_get_val(" ?nt_names", St), St)))).
+
+%% Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
+xa_nt_proj_root(A, St) ->
+    case al_null(xa_nt_proj_step_p(A, St)) of
+        true -> nil;
+        false -> case (is_atom(al_nth(1, A)) andalso (not al_null(al_nth(1, A)))) of
+            true -> al_nth(1, A);
+            false -> xa_nt_proj_root(al_nth(1, A), St)
+        end
+    end.
+
+%% True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
+%% read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+xa_nt_proj_call_p(A, St) ->
+    (not al_null(xa_nt_proj_root(A, St))).
 
 %% Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
 xa_nt_unproj_args(Args, St, Acc) ->
@@ -1986,7 +2038,7 @@ xa_nt_unproj_args(Args, St, Acc) ->
         false -> case al_null((is_list(Args) andalso Args =/= [])) of
             true -> xa_rev_prepend(Acc, Args);
             false -> case al_truthy(xa_nt_proj_call_p(al_car(Args), St)) of
-                true -> xa_nt_unproj_args(al_cdr(Args), St, al_cons(al_nth(1, al_car(Args)), Acc));
+                true -> xa_nt_unproj_args(al_cdr(Args), St, al_cons(xa_nt_proj_root(al_car(Args), St), Acc));
                 false -> xa_nt_unproj_args(al_cdr(Args), St, al_cons(al_car(Args), Acc))
             end
         end

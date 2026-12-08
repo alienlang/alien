@@ -327,6 +327,22 @@ fn xal_t12_rw_type(ty: Val, subject: Val, amap: HashMap<Val, Val>, tmap: Val, sr
         ]
     } else if (!(xal_t12_struct_invariant(ty, subject, srefs)).is_none()) {
         vec![sym("ok"), ty, xal_t12_struct_invariant(ty, subject, srefs)]
+    } else if (pairp(ty) &&
+        al_truthy(&(xal_proper_list_p(ty))) &&
+        (xal_proper_list_len(ty) == 2) &&
+        symbolp(head(ty)) &&
+        (string_downcase(head(ty).to_string()) == "?") &&
+        (!(xal_t12_struct_invariant(head(tail(ty)), subject, srefs)).is_none())) {
+        vec![
+            sym("ok"),
+            ty,
+            vec![
+                sym("if"),
+                vec![sym("null"), subject],
+                true,
+                xal_t12_struct_invariant(head(tail(ty)), subject, srefs)
+            ]
+        ]
     } else {
         let cr = xal_t18_rw_container(ty, subject, amap, tmap);
         if al_eq(al_at(cr, 0), sym("none")) {

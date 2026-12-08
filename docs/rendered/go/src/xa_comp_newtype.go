@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1846,14 +1846,44 @@ func xaNtRwRef(n any, raw any, pfx any, stbl any) any {
 	aff := alAnd(pairp(rep), func() any { return nth(2, rep) })
 	if (alEqual(pfx, "!") && (aff == nil)) {
 		panic(alCat("Type error: !", alCat(n, alCat(" is not a unique type: newtype ", alCat(n, alCat(" erases to ", alCat(formatSexp(alHead(rep)), ", which has no unique form")))))))
-	} else if (alEqual(pfx, "&") && (aff == nil)) {
-		panic(alCat("Type error: &", alCat(n, alCat(" is not a borrow type: newtype ", alCat(n, alCat(" erases to ", alCat(formatSexp(alHead(rep)), ", which has no borrowed form")))))))
+	} else if alEqual(pfx, "&") {
+		amp := func() any { if pairp(rep) { return xaNtAmpBase(alHead(rep)) }; return nil }()
+		if (amp == nil) {
+			panic(alCat("Type error: &", alCat(n, alCat(" is not a borrow type: newtype ", alCat(n, alCat(" erases to ", alCat(formatSexp(alHead(rep)), ", which has no borrowed form")))))))
+		} else {
+			return []any{alSym("__xa_ntb"), raw, amp}
+		}
 	} else if (aff == nil) {
 		return raw
-	} else if alEqual(pfx, "&") {
-		return []any{alSym("__xa_ntb"), raw, xaNtAmpOf(alHead(rep))}
 	} else {
 		return []any{alSym("__xa_ntu"), raw, alHead(rep)}
+	}
+}
+
+// The `!` spelling of a plain container base (`f64-vec` -> `!f64-vec`, `(vec str)` -> `(!vec str)`), or nil for a
+// base that is not a symbol or a proper application headed by one.
+func xaNtBangOf(b any) any {
+	if (symbolp(b) && (!(b == nil))) {
+		return alSym(alCat("!", alStr(b)))
+	} else if (pairp(b) && alTruthy(xaProperListP(b)) && symbolp(alHead(b)) && (!(alHead(b) == nil))) {
+		return alCons(alSym(alCat("!", alStr(alHead(b)))), alTail(b))
+	} else {
+		return nil
+	}
+}
+
+// The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
+// well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
+func xaNtAmpBase(raw any) any {
+	if alTruthy(xaNtAffineRawP(raw)) {
+		return xaNtAmpOf(raw)
+	} else {
+		bang := xaNtBangOf(raw)
+		if ((!(bang == nil)) && alTruthy(xaBorValidBangP(bang))) {
+			return xaNtAmpOf(bang)
+		} else {
+			return nil
+		}
 	}
 }
 
@@ -2090,7 +2120,8 @@ func xaNtRwForms(forms any, stbl any) any {
 	}
 }
 
-// Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil.
+// Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
+// borrowed form) in stypes `st`, else nil.
 func xaNtAffineAccName(hn any, ns any, st any) any {
 	if (ns == nil) {
 		return nil
@@ -2102,9 +2133,14 @@ func xaNtAffineAccName(hn any, ns any, st any) any {
 			pairp(rep),
 			func() any {
 				return alAnd(
-					nth(2, rep),
+					pairp(m),
 					func() any {
-						return (pairp(m) && alEqual(hn, alCat(n, alCat("-", nth(4, m)))))
+						return alAnd(
+							alEqual(hn, alCat(n, alCat("-", nth(4, m)))),
+							func() any {
+								return alOr(nth(2, rep), func() any { return (!(xaNtAmpBase(alHead(rep)) == nil)) })
+							},
+						)
 					},
 				)
 			},
@@ -2116,17 +2152,31 @@ func xaNtAffineAccName(hn any, ns any, st any) any {
 	}
 }
 
-// True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
-// builtin operand) it projects that variable in borrow mode instead of consuming it.
-func xaNtProjCallP(a any, st any) any {
+// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
+func xaNtProjStepP(a any, st any) any {
 	return (pairp(a) &&
 		symbolp(alHead(a)) &&
 		(!(alHead(a) == nil)) &&
 		pairp(alTail(a)) &&
 		(alTail(alTail(a)) == nil) &&
-		symbolp(nth(1, a)) &&
-		(!(nth(1, a) == nil)) &&
 		(!(xaNtAffineAccName(alStr(alHead(a)), xaSbGetVal(" ?nt_names", st), st) == nil)))
+}
+
+// Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
+func xaNtProjRoot(a any, st any) any {
+	if (xaNtProjStepP(a, st) == nil) {
+		return nil
+	} else if (symbolp(nth(1, a)) && (!(nth(1, a) == nil))) {
+		return nth(1, a)
+	} else {
+		return xaNtProjRoot(nth(1, a), st)
+	}
+}
+
+// True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
+// read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+func xaNtProjCallP(a any, st any) any {
+	return (!(xaNtProjRoot(a, st) == nil))
 }
 
 // Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
@@ -2136,7 +2186,7 @@ func xaNtUnprojArgs(args any, st any, acc any) any {
 	} else if (pairp(args) == nil) {
 		return xaRevPrepend(acc, args)
 	} else if alTruthy(xaNtProjCallP(alHead(args), st)) {
-		return xaNtUnprojArgs(alTail(args), st, alCons(nth(1, alHead(args)), acc))
+		return xaNtUnprojArgs(alTail(args), st, alCons(xaNtProjRoot(alHead(args), st), acc))
 	} else {
 		return xaNtUnprojArgs(alTail(args), st, alCons(alHead(args), acc))
 	}

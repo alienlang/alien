@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 50 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 51 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -878,7 +878,7 @@ pub fn xae_t21a_validate_qual_sym(is_amp: bool, tail_2: String, smap: Val, intar
         xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
     } else if (al_truthy(&(is_amp)) && al_truthy(&(intarg))) {
         xae_raise(concat("Type error: unknown type &", tail_2))
-    } else if (!(al_truthy(&(xae_t21a_bang_nt_ok_p(tail_2, smap))))) {
+    } else if (!(al_truthy(&(xae_t21a_qual_nt_ok_p(is_amp, tail_2, smap))))) {
         xae_t21a_raise_bad_qual(is_amp, tail_2, smap)
     } else {
         let ar = xae_lookup_tdecl_arity(tail_2, smap);
@@ -896,7 +896,7 @@ pub fn xae_t21a_validate_qual_app(is_amp: bool, tail_2: String, args: Val, smap:
         xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
     } else if (al_truthy(&(is_amp)) && al_truthy(&(intarg))) {
         xae_raise(concat("Type error: unknown parameterized type &", tail_2))
-    } else if (!(al_truthy(&(xae_t21a_bang_nt_ok_p(tail_2, smap))))) {
+    } else if (!(al_truthy(&(xae_t21a_qual_nt_ok_p(is_amp, tail_2, smap))))) {
         xae_t21a_raise_bad_qual(is_amp, tail_2, smap)
     } else {
         let ar = xae_lookup_tdecl_arity(tail_2, smap);
@@ -997,6 +997,20 @@ pub fn xae_t21a_bang_nt_ok_p(s: String, smap: Val) -> bool {
         } else {
             None
         }
+    }
+}
+
+/// True when `!N` (an affine container base) or `&N` (any container base with a borrowed form, affine or plain)
+/// is admissible for newtype `s`, matching the compiler's messages 14 and 15.
+pub fn xae_t21a_qual_nt_ok_p(is_amp: bool, s: String, smap: Val) -> bool {
+    if al_truthy(&(xae_t21a_bang_nt_ok_p(s, smap))) {
+        if al_truthy(&(is_amp)) {
+            is_amp
+        } else {
+            (!(al_map_get_or(smap, string_to_symbol(concat("__nt_affine:", s)), None)).is_none())
+        }
+    } else {
+        None
     }
 }
 

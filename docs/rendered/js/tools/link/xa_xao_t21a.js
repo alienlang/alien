@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 39 fns, 0 structs | 4 effectful]
-// effects: pmap=1
+// [Alien pure view (js) | 43 fns, 0 structs | 4 effectful]
+// effects: pmap=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -482,6 +482,66 @@ function xalT21aChkProducer(pidx, ictx) {
   } else {
     return true;
   }
+}
+
+/** True when a producer in `pids` publishes Wave-T21 records without the `t21` marker (its producer check would trap). */
+// local
+/** @param {XalIntlist} pids @param {XalIdxvecmap} pmap @returns {boolean} */
+function xalT21aPidsPendingP(pids, pmap) {
+  if ((pids === null)) {
+    return null;
+  } else {
+    const pinfo = (pmap.get(head(pids)) ?? null);
+    if ((al_truthy(pinfo) && al_truthy(al_at(pinfo, 2n)))) {
+      return true;
+    } else {
+      return xalT21aPidsPendingP(tail(pids), pmap);
+    }
+  }
+}
+
+/**
+ * True when some unit's isolated interface names a sibling newtype without the `t21` marker it gains only from its
+ * own phase-2 re-derivation.
+ */
+/** @param {readonly unknown[]} ictx @returns {boolean} */
+function xalT21aAnyPendingP(ictx) {
+  const pmap = al_at(xalT21aInfoOf(ictx), 1n);
+  return xalT21aPidsPendingP(mapKeys(pmap), pmap);
+}
+
+/** Marks every pending producer of `pmap` as carrying the marker (status `(vec t needs nil)`). */
+// local
+/** @param {XalIntlist} ks @param {XalIdxvecmap} pmap @returns {XalIdxvecmap} */
+function xalT21aRelaxPmap(ks, pmap) {
+  if ((ks === null)) {
+    return pmap;
+  } else {
+    const pinfo = (pmap.get(head(ks)) ?? null);
+    return xalT21aRelaxPmap(tail(ks), (
+      (al_truthy(pinfo) && al_truthy(al_at(pinfo, 2n)))
+        ? mapPut(pmap, head(ks), [true, al_at(pinfo, 1n), null])
+        : pmap
+    ));
+  }
+}
+
+/**
+ * Phase-2-only interface context in which pending producers' groups count as marked: every unit of the build comes
+ * from the same compiler, and the strict context is still used for the final interfaces and every object compile.
+ */
+/** @param {readonly unknown[]} ictx @returns {readonly unknown[]} */
+function xalT21aRelaxPending(ictx) {
+  const info = xalT21aInfoOf(ictx);
+  return [
+    al_at(ictx, 0n),
+    al_at(ictx, 1n),
+    al_at(ictx, 2n),
+    al_at(ictx, 3n),
+    al_vec_get_or(ictx, 4n, null),
+    al_vec_get_or(ictx, 5n, null),
+    [al_at(info, 0n), xalT21aRelaxPmap(mapKeys(al_at(info, 1n)), al_at(info, 1n))]
+  ];
 }
 
 /** True when producer `pidx` carries `(__xa_xif_feat "t21")`. */

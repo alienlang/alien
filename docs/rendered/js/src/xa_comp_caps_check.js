@@ -1652,7 +1652,7 @@ function xaUqEvalCall(hn, args, borrowP, env, dead, uid, kstk, state) {
           const uhit = xaUqUtblGet(hn, utbl);
           const pu = (((uhit === null) || (tail(uhit) === null)) ? null : head(tail(uhit)));
           const ru = (((uhit === null) || (tail(uhit) === null)) ? null : tail(tail(uhit)));
-          const bs = xaBorCollectLent(args, pu, env, null);
+          const bs = xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4n, state), null), pu, env, null);
           const k1 = cons([sym("ret-fn"), ru], kstk);
           return xaUqEvalFnArgs(args, 0n, pu, hn, env, dead, uid, ((bs === null) ? k1 : cons([sym("chk-borrows"), bs], k1)), state);
         } else {

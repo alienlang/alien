@@ -3591,11 +3591,19 @@ xal_emit_par_let_temps(Pnames, Vstrs, Bstr, Idx, Tnames) ->
             ("(let " ++ Tn ++ " := " ++ al_car(Vstrs) ++ "; " ++ xal_emit_par_let_temps(Pnames, al_cdr(Vstrs), Bstr, al_wrap((Idx + 1)), al_cons(Tn, Tnames)) ++ ")")
     end.
 
-%% Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
+%% Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool` (a newtype
+%% `<n>-p` predicate is canonical t/nil and stays `'bool`).
 xal_typed_expr(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
     Ek = xal_strip_utd(ExpectedK),
+    R = xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, Ek),
     xal_opt_coerce_res(
-        xal_taint_result(Expr, Tsigs, xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, Ek)),
+        case ((is_list(Expr) andalso Expr =/= []) andalso
+            is_atom(al_car(Expr)) andalso
+            (not maps:is_key(al_car(Expr), Vt)) andalso
+            (not al_null(xal_t21a_pred_nt(al_car(Expr), xal_tenv_smap(Tenv))))) of
+            true -> R;
+            false -> xal_taint_result(Expr, Tsigs, R)
+        end,
         Ek
     ).
 
@@ -4405,27 +4413,30 @@ xal_typed_expr_call(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, Vmap, So
         true -> xal_typed_expr_adt(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Vmap, Smap, Dmap);
         false -> case ((not (Sop =:= nil orelse Sop =:= [])) andalso maps:is_key(Hd, Sop)) of
             true -> xal_typed_expr_struct(Hd, Args, Len, Vt, Tsigs, Tenv, ExpectedK, Sop, Smap, Dmap);
-            false -> case maps:is_key(Hd, Tsigs) of
-                true -> Sig = maps:get(Hd, Tsigs, nil),
-                Rk = al_at(Sig, 0),
-                Pks = al_at(Sig, 1),
-                Pvlens = al_at(Sig, 2),
-                case (not al_truthy(xal_call_vlens_ok_p(Args, Pvlens, Vt, Tsigs))) of
-                    true -> nil;
-                    false ->
-                        xal_let_ok_nil(
-                            (ra(xal_typed_call_args(Args, Pks, Vt, Tsigs, Tenv, nil)))(),
-                            begin
-                                Cname = (xal_lean_ident(Hd) ++ "_typed"),
-                                Astrs = ra,
-                                al_cons(Rk, case (Astrs =:= nil orelse Astrs =:= []) of
-                                true -> Cname;
-                                false -> ("(" ++ Cname ++ " " ++ xal_join(Astrs, " ") ++ ")")
-                            end)
-                            end
-                        )
-                end;
-                false -> xal_t18_expr_dispatch(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, nil)
+            false -> case ((not maps:is_key(Hd, Vt)) andalso (not al_null(xal_t21a_pred_nt(Hd, Smap)))) of
+                true -> xal_t21a_typed_pred(xal_t21a_pred_nt(Hd, Smap), Args, Vt, Tsigs, Tenv);
+                false -> case maps:is_key(Hd, Tsigs) of
+                    true -> Sig = maps:get(Hd, Tsigs, nil),
+                    Rk = al_at(Sig, 0),
+                    Pks = al_at(Sig, 1),
+                    Pvlens = al_at(Sig, 2),
+                    case (not al_truthy(xal_call_vlens_ok_p(Args, Pvlens, Vt, Tsigs))) of
+                        true -> nil;
+                        false ->
+                            xal_let_ok_nil(
+                                (ra(xal_typed_call_args(Args, Pks, Vt, Tsigs, Tenv, nil)))(),
+                                begin
+                                    Cname = (xal_lean_ident(Hd) ++ "_typed"),
+                                    Astrs = ra,
+                                    al_cons(Rk, case (Astrs =:= nil orelse Astrs =:= []) of
+                                    true -> Cname;
+                                    false -> ("(" ++ Cname ++ " " ++ xal_join(Astrs, " ") ++ ")")
+                                end)
+                                end
+                            )
+                    end;
+                    false -> xal_t18_expr_dispatch(Hd, Args, Len, Vt, Tsigs, Tenv, PropCtx, ExpectedK, nil)
+                end
             end
         end
     end.
@@ -4573,16 +4584,17 @@ xal_typed_expr_core(Expr, Vt, Tsigs, Tenv, PropCtx, ExpectedK) ->
                                                             R1 = xal_typed_expr(al_nth(1, Args), Vt, Tsigs, Tenv, nil, nil),
                                                             case ((not (R0 =:= nil orelse R0 =:= [])) andalso
                                                                 (not (R1 =:= nil orelse R1 =:= [])) andalso
-                                                                al_truthy(xal_int_operand_pair_ok_p(al_car(R0), al_car(R1), xal_fx_cmp_op_p(Hd)))) of
+                                                                (al_truthy(xal_int_operand_pair_ok_p(al_car(R0), al_car(R1), xal_fx_cmp_op_p(Hd))) orelse
+                                                                    ((al_car(R0) =:= al_car(R1)) andalso al_truthy(xal_t21a_nt_cmp_kind_p(Hd, al_car(R0), Tenv))))) of
                                                                 true ->
                                                                     IsFx = xal_fx_cmp_op_p(Hd),
                                                                     S0 = case al_truthy(IsFx) of
                                                                         true -> ("(aFxWrap " ++ al_cdr(R0) ++ ")");
-                                                                        false -> al_cdr(R0)
+                                                                        false -> xal_t21a_nt_cmp_term(al_car(R0), al_cdr(R0), Tenv)
                                                                     end,
                                                                     S1 = case al_truthy(IsFx) of
                                                                         true -> ("(aFxWrap " ++ al_cdr(R1) ++ ")");
-                                                                        false -> al_cdr(R1)
+                                                                        false -> xal_t21a_nt_cmp_term(al_car(R1), al_cdr(R1), Tenv)
                                                                     end,
                                                                     Cmp = (S0 ++ " " ++ Cop ++ " " ++ S1),
                                                                     al_cons(bool, case al_truthy(PropCtx) of
@@ -4611,7 +4623,7 @@ end);
                                                                         ((al_car(R0_1) =:= al_car(R1_1)) andalso
                                                                             al_truthy(xal_comparison_kind_p(Hd, al_car(R0_1), Tenv))))) of
                                                                     true ->
-                                                                        Cmp_1 = (al_cdr(R0_1) ++ " = " ++ al_cdr(R1_1)),
+                                                                        Cmp_1 = (xal_t21a_nt_cmp_term(al_car(R0_1), al_cdr(R0_1), Tenv) ++ " = " ++ xal_t21a_nt_cmp_term(al_car(R1_1), al_cdr(R1_1), Tenv)),
                                                                         al_cons(bool, case al_truthy(PropCtx) of
     true -> Cmp_1;
     false -> ("(decide (" ++ Cmp_1 ++ "))")

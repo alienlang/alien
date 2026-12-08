@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 137 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -485,6 +485,8 @@ pub fn xa_trdyn_collect(stk: Val, acc: Val, ctx: Val) -> Val {
         xa_trdyn_collect(tail(stk), acc, ctx)
     } else if al_truthy(&(xa_trdyn_head_p(head(stk), "quote"))) {
         xa_trdyn_collect(tail(stk), acc, ctx)
+    } else if al_truthy(&(xa_trdyn_qq_form_p(head(stk)))) {
+        xa_trdyn_collect(xa_trdyn_qq_holes(head(stk), tail(stk)), acc, ctx)
     } else if al_truthy(&(xa_trdyn_dyn_ty_p(head(stk), ctx))) {
         xa_trdyn_collect(tail(stk), cons(nth(1, head(stk)), acc), ctx)
     } else if al_truthy(&(xa_trdyn_pack_form_p(head(stk)))) {
@@ -537,6 +539,21 @@ pub fn xa_trdyn_pack_form_p(x: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+/// holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+pub fn xa_trdyn_qq_form_p(x: Val) -> Val {
+    if al_truthy(&(xa_trdyn_head_p(x, "quasiquote"))) {
+        (pairp(tail(x)) && tail(tail(x)).is_none())
+    } else {
+        None
+    }
+}
+
+/// Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+pub fn xa_trdyn_qq_holes(x: Val, rest: Val) -> Val {
+    xa_append_fast(xa_chk_push_qq_unq_raw(vec![cons(nth(1, x), 0)], None), rest)
 }
 
 /// Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
@@ -704,12 +721,14 @@ pub fn xa_trdyn_method_fty(ent: Val, selft: Val, binds: Val, ctx: Val, sigma: Va
 }
 
 /// Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-/// `(pack-dyn <nominal> e)`, quoted data excluded.
+/// `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 pub fn xa_trdyn_rw(x: Val, ctx: Val) -> Val {
     if pairp(x).is_none() {
         x
     } else if al_truthy(&(xa_trdyn_head_p(x, "quote"))) {
         x
+    } else if al_truthy(&(xa_trdyn_qq_form_p(x))) {
+        vec![head(x), xa_trdyn_rw_qq(nth(1, x), 0, ctx)]
     } else if al_truthy(&(xa_trdyn_dyn_ty_p(x, ctx))) {
         xa_trdyn_spec_type(nth(1, x), ctx)
     } else if al_truthy(&(xa_trdyn_pack_form_p(x))) {
@@ -731,6 +750,46 @@ pub fn xa_trdyn_rw_elems(xs: Val, ctx: Val, acc: Val) -> Val {
 /// Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 pub fn xa_trdyn_rw1(x: Val, ctx: Val) -> Val {
     xa_trdyn_rw(x, ctx)
+}
+
+/// Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+/// templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+pub fn xa_trdyn_rw_qq(x: Val, depth: Val, ctx: Val) -> Val {
+    if pairp(x).is_none() {
+        x
+    } else if ((al_truthy(&(xa_trdyn_head_p(x, "unquote"))) ||
+            al_truthy(&(xa_trdyn_head_p(x, "unquote-splicing")))) &&
+        pairp(tail(x)) &&
+        tail(tail(x)).is_none()) {
+        vec![
+            head(x),
+            if (depth == 0) {
+                xa_trdyn_rw1(nth(1, x), ctx)
+            } else {
+                xa_trdyn_rw_qq1(nth(1, x), (depth - 1), ctx)
+            }
+        ]
+    } else if al_truthy(&(xa_trdyn_qq_form_p(x))) {
+        vec![head(x), xa_trdyn_rw_qq1(nth(1, x), (depth + 1), ctx)]
+    } else if al_truthy(&(xa_trdyn_head_p(x, "__xa_vec_lit"))) {
+        cons(head(x), xa_trdyn_rw_qq_elems(tail(x), depth, ctx, None))
+    } else {
+        cons(xa_trdyn_rw_qq1(head(x), depth, ctx), xa_trdyn_rw_qq1(tail(x), depth, ctx))
+    }
+}
+
+/// Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+pub fn xa_trdyn_rw_qq_elems(xs: Val, depth: Val, ctx: Val, acc: Val) -> Val {
+    if pairp(xs) {
+        xa_trdyn_rw_qq_elems(tail(xs), depth, ctx, cons(xa_trdyn_rw_qq1(head(xs), depth, ctx), acc))
+    } else {
+        xa_rev_prepend(acc, xs)
+    }
+}
+
+/// Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+pub fn xa_trdyn_rw_qq1(x: Val, depth: Val, ctx: Val) -> Val {
+    xa_trdyn_rw_qq(x, depth, ctx)
 }
 
 /// Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one

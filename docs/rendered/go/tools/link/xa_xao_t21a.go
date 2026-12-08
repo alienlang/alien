@@ -1,5 +1,5 @@
-// [Alien pure view (go) | 39 fns, 0 structs | 4 effectful]
-// effects: pmap=1
+// [Alien pure view (go) | 43 fns, 0 structs | 4 effectful]
+// effects: pmap=2
 package alien
 
 // Alien semantics helpers used below
@@ -579,6 +579,57 @@ func xalT21aChkProducer(pidx int64, ictx []any) bool {
 		panic(alAt(pinfo, 2))
 	} else {
 		return true
+	}
+}
+
+// True when a producer in `pids` publishes Wave-T21 records without the `t21` marker (its producer check would trap).
+// local
+func xalT21aPidsPendingP(pids XalIntlist, pmap XalIdxvecmap) bool {
+	if (pids == nil) {
+		return nil
+	} else {
+		pinfo := alGet(pmap, alHead(pids))
+		if (alTruthy(pinfo) && alTruthy(alAt(pinfo, 2))) {
+			return true
+		} else {
+			return xalT21aPidsPendingP(alTail(pids), pmap)
+		}
+	}
+}
+
+// True when some unit's isolated interface names a sibling newtype without the `t21` marker it gains only from its
+// own phase-2 re-derivation.
+func xalT21aAnyPendingP(ictx []any) bool {
+	pmap := alAt(xalT21aInfoOf(ictx), 1)
+	return xalT21aPidsPendingP(mapKeys(pmap), pmap)
+}
+
+// Marks every pending producer of `pmap` as carrying the marker (status `(vec t needs nil)`).
+// local
+func xalT21aRelaxPmap(ks XalIntlist, pmap XalIdxvecmap) XalIdxvecmap {
+	if (ks == nil) {
+		return pmap
+	} else {
+		pinfo := alGet(pmap, alHead(ks))
+		return xalT21aRelaxPmap(
+			alTail(ks),
+			func() any { if (alTruthy(pinfo) && alTruthy(alAt(pinfo, 2))) { return alPut(pmap, alHead(ks), []any{true, alAt(pinfo, 1), nil}) }; return pmap }(),
+		)
+	}
+}
+
+// Phase-2-only interface context in which pending producers' groups count as marked: every unit of the build comes
+// from the same compiler, and the strict context is still used for the final interfaces and every object compile.
+func xalT21aRelaxPending(ictx []any) []any {
+	info := xalT21aInfoOf(ictx)
+	return []any{
+		alAt(ictx, 0),
+		alAt(ictx, 1),
+		alAt(ictx, 2),
+		alAt(ictx, 3),
+		alVecGetOr(ictx, 4, nil),
+		alVecGetOr(ictx, 5, nil),
+		[]any{alAt(info, 0), xalT21aRelaxPmap(mapKeys(alAt(info, 1)), alAt(info, 1))},
 	}
 }
 

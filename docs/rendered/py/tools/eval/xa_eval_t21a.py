@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 50 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 51 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -835,7 +835,7 @@ def xae_t21a_validate_qual_sym(is_amp: bool, tail_2: str, smap, intarg) -> bool:
         return xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
     elif (al_truthy(is_amp) and al_truthy(intarg)):
         return xae_raise(("Type error: unknown type &" + tail_2))
-    elif (not al_truthy(xae_t21a_bang_nt_ok_p(tail_2, smap))):
+    elif (not al_truthy(xae_t21a_qual_nt_ok_p(is_amp, tail_2, smap))):
         return xae_t21a_raise_bad_qual(is_amp, tail_2, smap)
     else:
         ar = xae_lookup_tdecl_arity(tail_2, smap)
@@ -850,7 +850,7 @@ def xae_t21a_validate_qual_app(is_amp: bool, tail_2: str, args, smap, tpset, eff
         return xae_raise("Type error: uniqueness annotation ! is only allowed at top level")
     elif (al_truthy(is_amp) and al_truthy(intarg)):
         return xae_raise(("Type error: unknown parameterized type &" + tail_2))
-    elif (not al_truthy(xae_t21a_bang_nt_ok_p(tail_2, smap))):
+    elif (not al_truthy(xae_t21a_qual_nt_ok_p(is_amp, tail_2, smap))):
         return xae_t21a_raise_bad_qual(is_amp, tail_2, smap)
     else:
         ar = xae_lookup_tdecl_arity(tail_2, smap)
@@ -941,6 +941,19 @@ def xae_t21a_bang_nt_ok_p(s: str, smap) -> bool:
             if stringp(pt)
             else None
         )
+
+# True when `!N` (an affine container base) or `&N` (any container base with a borrowed form, affine or plain)
+# is admissible for newtype `s`, matching the compiler's messages 14 and 15.
+def xae_t21a_qual_nt_ok_p(is_amp: bool, s: str, smap) -> bool:
+    return (
+        (
+            is_amp
+            if al_truthy(is_amp)
+            else al_bool((not (al_map_get_or(smap, string_to_symbol(("__nt_affine:" + s)), None) is None)))
+        )
+        if al_truthy(xae_t21a_bang_nt_ok_p(s, smap))
+        else None
+    )
 
 # True when lowercase name `low` is a declared newtype in `smap`.
 def xae_t21a_is_newtype_p(low: str, smap) -> bool:

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 49 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 57 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1059,5 +1059,163 @@ function xalT21aEmitNtAval(srec, smap, dmap) {
   const aDef = ("@[simp] def " + aLname + " (v : AVal) : AVal := " + accBody + "\n");
   const uDef = ("@[simp] def " + uLname + " " + vParam + " (nv : AVal) : AVal := " + uBody + "\n");
   return (mkDef + pDef + aDef + uDef + "\n");
+}
+
+/** True when `k` is the kind of a non-generic newtype `(struct N nil)` declared in `smap`. */
+// local
+/** @returns {boolean} */
+function xalT21aNtMonoKindP(k, smap) {
+  return (
+    al_truthy(xalT21aNtKindP(k, smap))
+      ? (pairp(tail(tail(k))) && al_bool((nth(2n, k) === null)))
+      : null
+  );
+}
+
+/**
+ * Peels a newtype chain (`A` over `UserId` over `i64`) down to its erased base: `(cons base-kind field-read-text)`,
+ * reading one field per link (`((x).val).val`); nil for a non-newtype kind or a chain deeper than `depth`.
+ */
+// local
+/** @param {bigint} depth */
+function xalT21aNtPeel(k, s, smap, dmap, depth) {
+  if ((depth <= 0n)) {
+    return null;
+  } else if ((!(al_truthy(xalT21aNtMonoKindP(k, smap))))) {
+    return null;
+  } else {
+    const sr = (smap.get(head(tail(k))) ?? null);
+    const fk = (pairp(al_at(sr, 2n)) ? xalTypeKind(head(al_at(sr, 2n)), smap, dmap) : null);
+    const s1 = ("(" + s + ")." + xalLeanIdent(head(al_at(sr, 1n))));
+    if ((fk === null)) {
+      return null;
+    } else if (al_truthy(xalT21aNtMonoKindP(fk, smap))) {
+      return xalT21aNtPeel(fk, s1, smap, dmap, al_wrap((depth - 1n)));
+    } else {
+      return cons(fk, s1);
+    }
+  }
+}
+
+/** Erased base kind of the non-generic newtype kind `k` (`'int` for `UserId` over `i64`, also through a chain), or nil. */
+function xalT21aNtBaseKind(k, smap, dmap) {
+  const r = xalT21aNtPeel(k, "x", smap, dmap, 16n);
+  if ((r === null)) {
+    return null;
+  } else {
+    return head(r);
+  }
+}
+
+/**
+ * True when `op` compares two values of the one newtype kind `k` faithfully: comparing the peeled erased bases is
+ * equality of the values, which `=` models for an `i64` base and `equal` for an `i64` or `str` base (a `bool` base
+ * is excluded: an erased `bool` accepts any truthy value, which Lean `Bool` cannot represent).
+ */
+/** @returns {boolean} */
+function xalT21aNtCmpKindP(op, k, tenv) {
+  const bk = xalT21aNtBaseKind(k, xalTenvSmap(tenv), xalTenvDmap(tenv));
+  if ((bk === null)) {
+    return null;
+  } else if (al_eq(op, sym("="))) {
+    return al_eq(bk, sym("int"));
+  } else if (al_eq(op, sym("equal"))) {
+    return (al_eq(bk, sym("int")) || al_eq(bk, sym("str")));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when the inner kind of a typed `(? N)` is an unrefined non-generic newtype over a symbol-named `i64`, `str`
+ * or `sym` base, so `Option N` models it exactly (a refined base keeps failing closed).
+ */
+/** @returns {boolean} */
+function xalT21aNtOptInnerP(ik, smap) {
+  return (
+    al_truthy(xalT21aNtKindP(ik, smap))
+      ? (
+        pairp(tail(tail(ik)))
+          ? (
+            (nth(2n, ik) === null)
+              ? (() => {
+                const info = al_at((smap.get(head(tail(ik))) ?? null), 7n);
+                return (
+                  pairp(info)
+                    ? (
+                      symbolp(head(info))
+                        ? (
+                          (!(head(info) === null))
+                            ? (() => {
+                              const sk = xalScalarKind(head(info));
+                              return (al_eq(sk, sym("int")) || (al_eq(sk, sym("str")) || al_eq(sk, sym("sym"))));
+                            })()
+                            : null
+                        )
+                        : null
+                    )
+                    : null
+                );
+              })()
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/** Newtype name symbol whose `<n>-p` predicate is `hd`, or nil. */
+function xalT21aPredNt(hd, smap) {
+  const s = ((symbolp(hd) && (!(hd === null))) ? al_str(hd) : "");
+  const n = al_len(s);
+  if (((n < 3n) || (smap === null) || (!(al_equal(al_sub(s, al_wrap((n - 2n)), n), "-p"))))) {
+    return null;
+  } else {
+    const nm = stringToSymbol(al_sub(s, 0n, al_wrap((n - 2n))));
+    if ((smap.has(nm) &&
+      al_truthy(xalT21aNtSrecP((smap.get(nm) ?? null))) &&
+      al_equal(al_str(xalStructOpSymPred(nm)), s))) {
+      return nm;
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Typed `(<n>-p e)` with `e` statically of newtype kind `N` (never `(? N)` or a union): the erased representation
+ * test always holds for a guarded `N`, so the result is `true`, applied to the translated operand so Lean still
+ * elaborates every obligation inside `e` (a callee's `requires`); any other operand fails closed (nil).
+ */
+function xalT21aTypedPred(nm, args, vt, tsigs, tenv) {
+  if ((!(pairp(args) && (tail(args) === null)))) {
+    return null;
+  } else {
+    const r = xalTypedExpr(head(args), vt, tsigs, tenv, null, null);
+    if (((!(r === null)) &&
+      al_truthy(xalT21aNtKindP(head(r), xalTenvSmap(tenv))) &&
+      pairp(tail(tail(head(r)))) &&
+      (nth(2n, head(r)) === null) &&
+      al_equal(al_str(head(tail(head(r)))), al_str(nm)))) {
+      return cons(sym("bool"), ("((fun (_ : " + xalKindLeanType(head(r)) + ") => true) " + tail(r) + ")"));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Operand text of a comparison: a newtype-kind operand is read down to its erased base through every chain link
+ * (`((a).val).val`), so Lean compares base values that `omega` and `simp` see directly; other kinds are unchanged.
+ */
+/** @returns {string} */
+function xalT21aNtCmpTerm(k, s, tenv) {
+  const r = xalT21aNtPeel(k, s, xalTenvSmap(tenv), xalTenvDmap(tenv), 16n);
+  if ((r === null)) {
+    return s;
+  } else {
+    return tail(r);
+  }
 }
 
