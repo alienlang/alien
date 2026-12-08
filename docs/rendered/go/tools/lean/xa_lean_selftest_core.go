@@ -1930,6 +1930,8 @@ func xalStNativePrimReject() any {
 	ops := []any{
 		"bytes-find-non-ascii",
 		"u8-vec-copy-str",
+		"u8-vec-copy-str-2d",
+		"u8-vec-blit-2d",
 		"strbuf-push-backref!",
 		"bytes-f64-at",
 		"bytes-f32-at",

@@ -1848,6 +1848,20 @@ func xaTypBuiltinVec3Arg(hn any, argc any, idx any) any {
 		} else {
 			return "str"
 		}
+	} else if (alEqual(argc, 5) && alEqual(hn, "u8-vec-copy-str-2d")) {
+		if alEqual(idx, 0) {
+			return "u8-vec"
+		} else if alEqual(idx, 4) {
+			return "str"
+		} else {
+			return 1
+		}
+	} else if (alEqual(argc, 8) && alEqual(hn, "u8-vec-blit-2d")) {
+		if (alEqual(idx, 0) || alEqual(idx, 3)) {
+			return "u8-vec"
+		} else {
+			return 1
+		}
 	} else {
 		return nil
 	}

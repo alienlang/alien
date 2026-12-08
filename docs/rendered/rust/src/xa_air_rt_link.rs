@@ -573,6 +573,8 @@ fn xa_air_rt_bclo_table_a() -> Val {
         vec!["u8_vec_set", 3],
         vec!["u8_vec_find", 3],
         vec!["u8_vec_copy_str", 3],
+        vec!["u8_vec_copy_str_2d", 5],
+        vec!["u8_vec_blit_2d", 8],
         vec!["u8_vec_sum", 1],
         vec!["pmap_vec", 2],
         vec!["pfold", 4],

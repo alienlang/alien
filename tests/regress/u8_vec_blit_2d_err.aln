@@ -1,0 +1,60 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; Fail-closed checks of u8-vec-copy-str-2d and u8-vec-blit-2d: wrong vector or string types (destination before
+;; source), non-fixnum, negative and out-of-range offsets, strides and counts, hostile 2^50..2^60 geometry whose
+;; products would wrap, and empty rectangles that still check their offsets. Each call is trapped with xa-try and its
+;; message folded into the result, which must match on every target and the evaluator.
+
+;; Hides a value's static type so a wrong-typed argument reaches the runtime check.
+(def- hide (x) x)
+
+;; Short form of a trapped result: `ok`, `oob`, `u8v` (wrong u8-vec), `str` (wrong string) or the raw message.
+(def- kind (r)
+  (cond
+    ((eq (at r 0) 'ok) 'ok)
+    ((fx>= (string-find (at r 1) "Index out of bounds" 0) 0) 'oob)
+    ((fx>= (string-find (at r 1) "u8-vec operation expects a u8-vec, got " 0) 0) 'u8v)
+    ((fx>= (string-find (at r 1) "Expected string" 0) 0) 'str)
+    (t (at r 1))))
+
+;; Traps one copy-str-2d call.
+(def- cs (v off st rows s) !try
+  (kind (xa-try (lambda () (u8-vec-copy-str-2d (hide v) (hide off) (hide st) (hide rows) (hide s))))))
+
+;; Traps one blit-2d call.
+(def- bl (d doff dst s soff sst w rows) !try
+  (kind (xa-try (lambda () (u8-vec-blit-2d (hide d) (hide doff) (hide dst) (hide s) (hide soff) (hide sst) (hide w)
+                                           (hide rows))))))
+
+;; copy-str-2d error matrix, in a fixed order.
+(def- cs-errors () !try
+  (let ((v (u8-vec-make 64 0))
+        (big 1125899906842624)
+        (max-fx 1152921504606846975))
+    (list (cs v 1 9 5 "abc") (cs "v" 1 9 5 "abc") (cs (i64-vec-make 4 0) 0 1 1 "a") (cs v 0 1 1 'sym)
+          (cs v 0 1 1 (u8-vec-make 2 0)) (cs v -1 1 1 "a") (cs v 0 -1 2 "a") (cs v 0 1 -1 "a")
+          (cs v 65 0 0 "a") (cs v 64 0 0 "a") (cs v 64 3 0 "abc") (cs v 64 5 9 "") (cs v 65 5 9 "")
+          (cs v 62 0 1 "abc") (cs v 61 0 1 "abc") (cs v 0 9 8 "abc") (cs v 0 9 7 "abc")
+          (cs v 0 big big "a") (cs v max-fx 1 1 "a") (cs v 0 max-fx 2 "a") (cs v 0 1 max-fx "a")
+          (cs v (* big big) 1 1 "a") (cs v 0.5 1 1 "a") (cs v 0 1 2.0 "a") (cs v 0 0 max-fx "a")
+          (cs "v" -1 -1 -1 7) (cs v -1 -1 -1 7))))
+
+;; blit-2d error matrix, in a fixed order.
+(def- bl-errors () !try
+  (let ((d (u8-vec-make 64 0))
+        (s (u8-vec-make 32 1))
+        (big 1125899906842624)
+        (max-fx 1152921504606846975))
+    (list (bl d 0 8 s 0 8 4 4) (bl "d" 0 8 s 0 8 4 4) (bl d 0 8 "s" 0 8 4 4) (bl 7 -1 8 'x 0 8 4 4)
+          (bl d -1 8 'x 0 8 4 4) (bl (f64-vec-make 4 0.0) 0 1 s 0 1 1 1)
+          (bl d -1 8 s 0 8 4 4) (bl d 0 -8 s 0 8 4 4) (bl d 0 8 s -1 8 4 4) (bl d 0 8 s 0 -8 4 4)
+          (bl d 0 8 s 0 8 -4 4) (bl d 0 8 s 0 8 4 -4) (bl d 65 8 s 0 8 4 0) (bl d 64 8 s 33 8 0 4)
+          (bl d 64 8 s 32 8 0 4) (bl d 0 8 s 0 8 4 8) (bl d 0 8 s 0 4 4 8) (bl d 0 8 s 0 4 4 9)
+          (bl d 60 0 s 28 0 4 1000000) (bl d 61 0 s 0 0 4 1) (bl d 0 0 s 29 0 4 1)
+          (bl d 0 big s 0 1 1 big) (bl d 0 1 s 0 big 1 big) (bl d max-fx 1 s 0 1 1 1)
+          (bl d 0 1 s max-fx 1 1 1) (bl d 0 max-fx s 0 1 1 2) (bl d 0 1 s 0 1 max-fx 1)
+          (bl d (* big big) 1 s 0 1 1 1) (bl d 0 1 s 0 1 1 1.5) (bl d 0 0 s 0 0 1 max-fx)
+          (bl d 0 1 d 1 1 63 1) (bl d 0 1 d 1 1 64 1))))
+
+;; Returns both matrices.
+(def main () !try
+  (list 'cs (cs-errors) 'bl (bl-errors)))

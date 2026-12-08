@@ -402,7 +402,11 @@ def xa_air_opt_h_rt_proven_fact(rtn):
         al_equal(rtn, "rt_b_i32_vec_mask_range") or
         al_equal(rtn, "rt_b_u8_vec_copy_str") or
         al_equal(rtn, "rt_fbip_u8_vec_copy_str") or
-        al_equal(rtn, "rt_b_f64_vec_mask_filter")):
+        al_equal(rtn, "rt_b_f64_vec_mask_filter") or
+        al_equal(rtn, "rt_b_u8_vec_copy_str_2d") or
+        al_equal(rtn, "rt_fbip_u8_vec_copy_str_2d") or
+        al_equal(rtn, "rt_b_u8_vec_blit_2d") or
+        al_equal(rtn, "rt_fbip_u8_vec_blit_2d")):
         return ["kind", "u8-vec"]
     elif (al_equal(rtn, "rt_b_make_map") or
         al_equal(rtn, "rt_b_map_put") or

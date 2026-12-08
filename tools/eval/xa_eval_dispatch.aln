@@ -160,6 +160,8 @@
     (u8-vec-ref (xae-b-u8-vec-ref arg-vals genv))
     (u8-vec-set (xae-b-u8-vec-set arg-vals genv))
     (u8-vec-copy-str (xae-b-u8-vec-copy-str arg-vals genv))
+    (u8-vec-copy-str-2d (xae-b-u8-vec-copy-str-2d arg-vals genv))
+    (u8-vec-blit-2d (xae-b-u8-vec-blit-2d arg-vals genv))
     (u8-vec-find (xae-b-u8-vec-find arg-vals genv))
     (u8-vec-sum (xae-b-u8-vec-sum arg-vals genv))
     (else (xae-dispatch-pure-tail bname arg-vals genv))))
@@ -412,7 +414,7 @@
                  i32-vec-make i32-vec-from-list i32-vecp i32-vec-len i32-vec-ref
                  i32-vec-set i32-vec-add i32-vec-dot i32-vec-sum
                  u8-vec-make u8-vec-from-list u8-vecp u8-vec-len u8-vec-ref
-                 u8-vec-set u8-vec-copy-str u8-vec-find u8-vec-sum
+                 u8-vec-set u8-vec-copy-str u8-vec-copy-str-2d u8-vec-blit-2d u8-vec-find u8-vec-sum
                  f64 f64->int f64->str f64p f64+ f64- f64* f64/ f64sqrt f64< f64> f64=
                  pvec-empty pvecp pvec-len pvec-ref pvec-set pvec-push
                  xa-pvec-ok-p xa-pvec-len xa-pvec-ref xa-std-parse-lisp-try
