@@ -28,6 +28,7 @@
     auth-act-logout
     auth-begin-pending auth-stepup-with-password auth-account-created! auth-set-role! auth-revoke-sid!
     PasskeyLogin auth-passkey-login-prepare auth-passkey-login-use
+    TotpBatchA auth-totp-enroll-commit auth-totp-enroll-finish
     auth-assurance-guard auth-step-up-fresh-p auth-step-up-class auth-step-up-pins-a2)
 
   (import result :as res)
@@ -717,12 +718,10 @@
       (if rotate-p (match (as/st-revoke-sid (st a) (uid-of ctx) (sid-of ctx) (mvc/sessiondata-abs-exp (sdata ctx)) 0) (_ t)) t)
       (PrivPost status)))
 
-  ;; Batch A then steps 2..5 (step 0 ran in step0 before the caller read the row and built plan, which must CAS the
-  ;; user row to dirty-gen = gen). PrivPre with the sensitive-batch status (403 pins or Writer checks, 409 conflict,
-  ;; 503 capacity or availability) when Batch A did not commit.
-  (def- privileged ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (gen i64) (plan mf/Plan) (rotate-p bool)) -> PrivOut (!io !actors !fs-ro !try)
+  ;; Commit Batch A pinned to the actor's observed epoch; Ok the observed epoch, or Err the sensitive-batch status.
+  (def- priv-batch-a ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (plan mf/Plan) (rotate-p bool)) -> (res/Result i64 i64) (!io !actors)
     (match (if rotate-p (res/Ok (cons (mvc/sessiondata-epoch (sdata ctx)) "")) (as/st-epoch (st a) uid))
-      ((res/Err _) (PrivPre 503))
+      ((res/Err _) (res/Err 503))
       ((res/Ok observed)
        (let* ((et (mig/MVC-TBL-USER-EPOCHS)) (ep (if (null observed) 1 (car observed)))
               (p (if (null observed)
@@ -730,8 +729,16 @@
                                     (mf/PSetRole uid (authcfg-default-role (authrt-cfg a)))) plan)
                    (mf/plan-epoch-pin plan et uid ep))))
          (match (as/st-finish-run (st a) p)
-           ((res/Err e) (PrivPre (as/st-sens-status e)))
-           ((res/Ok _) (priv-change a ctx uid gen ep rotate-p)))))))
+           ((res/Err e) (res/Err (as/st-sens-status e)))
+           ((res/Ok _) (res/Ok ep)))))))
+
+  ;; Batch A then steps 2..5 (step 0 ran in step0 before the caller read the row and built plan, which must CAS the
+  ;; user row to dirty-gen = gen). PrivPre with the sensitive-batch status (403 pins or Writer checks, 409 conflict,
+  ;; 503 capacity or availability) when Batch A did not commit.
+  (def- privileged ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (gen i64) (plan mf/Plan) (rotate-p bool)) -> PrivOut (!io !actors !fs-ro !try)
+    (match (priv-batch-a a ctx uid plan rotate-p)
+      ((res/Err e) (PrivPre e))
+      ((res/Ok ep) (priv-change a ctx uid gen ep rotate-p))))
 
   ;; u with delta more factors (count, factor-gen, dirty-gen); enroll-only is cleared only once factor-count is
   ;; positive, so a link or role change at factor-count 0 keeps it (section 5.7).
@@ -1089,57 +1096,77 @@
                           ((res/Err e) (serr e))
                           ((res/Ok _) (jout 200 (cat "{\"secret\":" (json/quote-str (car bu)) ",\"uri\":" (json/quote-str (cdr bu)) "}") nil)))))))))))))))
 
-  ;; POST /auth/totp/enroll/confirm: consume, open, charge, verify against last step -1, then Batch A (sealed secret
-  ;; under totp-gen + 1, factor and recovery inventory, ten fresh codes) and the privilege-change protocol; step 0
-  ;; runs before the charge. The codes are shown once, and on a failure only when Batch A committed them.
-  (def auth-act-totp-enroll-confirm ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+  ;; Opaque state of a committed TOTP enrollment Batch A awaiting Barrier B, rotation, hooks and Batch C.
+  (struct TotpBatchA (sid str) (uid i64) (gen i64) (epoch i64) (body str))
+
+  ;; Phase 1 of TOTP enrollment confirm: consume, open, step 0, charge, verify and commit Batch A (sealed secret,
+  ;; old recovery codes deleted, ten fresh codes inserted). On error before Batch A commits, no code leaves the server.
+  (def auth-totp-enroll-commit ((a AuthRt) (ctx mvc/MvcCtx)) -> (res/Result TotpBatchA mvc/MvcResp) (!io !actors !try !fs-ro)
     (let ((uid (uid-of ctx)))
-      (if (fx= uid 0) (serr 401)
+      (if (fx= uid 0) (res/Err (serr 401))
         (match (as/st-consume (st a) "totp-enroll" (sid-of ctx) (now-of ctx))
-          ((res/Err e) (serr e))
+          ((res/Err e) (res/Err (serr e)))
           ((res/Ok c)
            (match (ac/auth-totp-enroll-open (authrt-keys a) uid (mf/chalobs-pk c) (mf/chalobs-rv c) (mf/chalobs-sealed c))
-             ((res/Err _) (serr 400))
+             ((res/Err _) (res/Err (serr 400)))
              ((res/Ok secret)
-              (if (not (and (fx= (mf/chalobs-uid c) uid) (fx= (mf/chalobs-epoch c) (mvc/sessiondata-epoch (sdata ctx))))) (serr 403)
+              (if (not (and (fx= (mf/chalobs-uid c) uid) (fx= (mf/chalobs-epoch c) (mvc/sessiondata-epoch (sdata ctx)))))
+                (res/Err (serr 403))
                 (match (step0 a uid)
-                  ((res/Err e) (serr e))
+                  ((res/Err e) (res/Err (serr e)))
                   ((res/Ok _)
                    (match (charge a uid (lockout-now ctx) 0)
-                     ((res/Err e) (serr e))
+                     ((res/Err e) (res/Err (serr e)))
                      ((res/Ok cu)
                       (let ((code (param ctx "code")))
-                        (if (not (mf/totp-code-shape-p code)) (serr 401)
+                        (if (not (mf/totp-code-shape-p code)) (res/Err (serr 401))
                           (match (mf/totp-match-step secret (now-of ctx) code)
-                            ((res/Err _) (serr 500))
-                            ((res/Ok m) (if (fx< m 0) (serr 401) (totp-commit a ctx (car cu) (cdr cu) secret m))))))))))))))))))
+                            ((res/Err _) (res/Err (serr 500)))
+                            ((res/Ok m) (if (fx< m 0) (res/Err (serr 401)) (totp-batch-a a ctx (car cu) (cdr cu) secret m))))))))))))))))))
 
-  ;; Batch A of a TOTP confirmation: a refused Batch A shows no code (nothing was stored); a failure after it
-  ;; committed answers with the committed codes and repair_pending.
-  (def- totp-commit ((a AuthRt) (ctx mvc/MvcCtx) (u mf/UserRow) (x i64) (secret str) (m i64)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+  ;; Build and commit Batch A for TOTP confirmation, returning the committed recovery-code payload only on commit.
+  (def- totp-batch-a ((a AuthRt) (ctx mvc/MvcCtx) (u mf/UserRow) (x i64) (secret str) (m i64)) -> (res/Result TotpBatchA mvc/MvcResp)
+      (!io !actors !try !fs-ro)
     (let* ((uid (mf/userrow-uid u)) (n12 (as/st-rand 12)) (gen (fx+ (mf/userrow-rcgen u) 1))
            (env (if (null n12) (res/Err "rng") (ac/auth-totp-seal (authrt-keys a) uid (fx+ (mf/userrow-tgen u) 1) n12 secret)))
            (codes (gen-codes a uid gen 0 nil (mf/plan-empty))))
       (match env
-             ((res/Err _) (serr 503))
+             ((res/Err _) (res/Err (serr 503)))
              ((res/Ok e2)
               (match (enroll-authority a ctx u)
-                ((res/Err e) (serr e))
+                ((res/Err e) (res/Err (serr e)))
                 ((res/Ok auth)
                  (match (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11)
-                   ((res/Err e) (serr e))
+                   ((res/Err e) (res/Err (serr e)))
                    ((res/Ok old-rcs)
-                    (if (or (null codes) (not (mf/user-row-bump u))) (serr 503)
+                    (if (or (null codes) (not (mf/user-row-bump u))) (res/Err (serr 503))
                       (let* ((fg (fx+ (mf/userrow-fgen u) 1))
                              (n (u-mod u e2 (fx+ (mf/userrow-tgen u) 1) m t (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x (lockout-now ctx)) fg
                                   (if (mf/userrow-ton u) (mf/userrow-fcount u) (fx+ (mf/userrow-fcount u) 1)) gen fg nil))
                              (plan (mf/plan-merge (mf/plan-merge auth (user-cas a u n)) (del-codes a old-rcs (cdr codes))))
                              (body (cat ",\"recovery_codes\":" (codes-json (car codes) "["))))
-                        (match (privileged a ctx uid fg plan t)
-                          ((PrivOk s2 _) (if (null s2) (jout 200 (cat "{\"ok\":true" body "}") nil) (rotated s2 body)))
-                          ((PrivPre e) (serr e))
-                          ((PrivSuperseded) (serr 401))
-                          ((PrivPost e) (jout e (cat "{\"ok\":false,\"repair_pending\":true" body "}") nil)))))))))))))
+                        (match (priv-batch-a a ctx uid plan t)
+                          ((res/Err e) (res/Err (serr e)))
+                          ((res/Ok ep) (res/Ok (make-totpbatcha (sid-of ctx) uid fg ep body))))))))))))))
+
+  ;; Phase 2 of TOTP enrollment confirm: finish Barrier B, rotation, hooks and Batch C on the original SID; a
+  ;; superseded session or post-commit failure answers without a session while still returning the committed codes.
+  (def auth-totp-enroll-finish ((a AuthRt) (ctx mvc/MvcCtx) (ba TotpBatchA)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (if (not (equal (sid-of ctx) (totpbatcha-sid ba))) (serr 401)
+      (let ((body (totpbatcha-body ba)))
+        (match (priv-change a ctx (totpbatcha-uid ba) (totpbatcha-gen ba) (totpbatcha-epoch ba) t)
+          ((PrivOk s2 _) (if (null s2) (jout 200 (cat "{\"ok\":true" body "}") nil) (rotated s2 body)))
+          ((PrivPre e) (serr e))
+          ((PrivSuperseded) (jout 401 (cat "{\"ok\":false,\"superseded\":true" body "}") nil))
+          ((PrivPost e) (jout e (cat "{\"ok\":false,\"repair_pending\":true" body "}") nil))))))
+
+  ;; POST /auth/totp/enroll/confirm: consume, open, charge, verify against last step -1, then Batch A (sealed secret
+  ;; under totp-gen + 1, factor and recovery inventory, ten fresh codes) and the privilege-change protocol; step 0
+  ;; runs before the charge. The codes are shown once, and on a failure or supersession only when Batch A committed them.
+  (def auth-act-totp-enroll-confirm ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
+    (match (auth-totp-enroll-commit a ctx)
+      ((res/Err resp) resp)
+      ((res/Ok ba) (auth-totp-enroll-finish a ctx ba))))
 
   ;; POST /auth/mfa/verify: complete a Pending login with a TOTP or recovery code (charged first; a mistyped code
   ;; keeps pending; a lockout denial deletes it and answers 429).
@@ -1543,7 +1570,8 @@
             (wt/make-reqenv (wt/reqenv-now-unix env) (wt/reqenv-now-ms env) (wt/reqenv-nonce env) nil "" (wt/reqenv-tenant env)))))))
 
   ;; Role change (A' then B', hooks, C'): OpSetUserRole and the dirty-gen record commit together under the operator's
-  ;; assurance-2 pins plus its role, after step 0 on the target; only a self change rotates the acting session.
+  ;; assurance-2 pins plus its role, after step 0 on the target; only a self change rotates the acting session, so a
+  ;; concurrent epoch bump on a non-self target still completes as Ok after Barrier B finishes repair.
   (def auth-set-role! ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx) (target i64) (role str)) -> (res/Result mvc/MvcCtx str)
       (!io !actors !try !fs-ro)
     (let ((me (uid-of ctx)) (u0 (mvc/mvcctx-user ctx)))
@@ -1557,12 +1585,13 @@
               (let ((tu (u-handle tu0)))
                 (if (or (null tu) (not (mf/user-row-bump tu))) (res/Err "auth: unavailable")
                   (let* ((g (fx+ (mf/userrow-fgen tu) 1))
+                         (self-p (fx= target me))
                          (pins (mf/plan-add-pre (car pf) (mf/make-ppre (mig/MVC-TBL-USER-EPOCHS) me -1 2 (dbt/DbText (str (mvc/authuser-role u0))))))
                          (plan (mf/plan-add-op (mf/plan-merge pins (user-cas a tu (u-plus-factor tu 0))) (mf/PSetRole target role))))
-                    (match (privileged a ctx target g plan (fx= target me))
+                    (match (privileged a ctx target g plan self-p)
                       ((PrivOk s2 _) (res/Ok (if (null s2) ctx (rotated-ctx ctx s2))))
                       ((PrivPre e) (res/Err (cat "auth: role change failed " (str e))))
-                      ((PrivSuperseded) (res/Err "auth: role change superseded"))
+                      ((PrivSuperseded) (if self-p (res/Err "auth: role change superseded") (res/Ok ctx)))
                       ((PrivPost e) (res/Err (cat "auth: role change failed " (str e)))))))))))))))
 
   ;; Standalone revocation of a sid by the app (same batch, barrier and hooks as logout).
