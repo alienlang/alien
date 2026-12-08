@@ -564,6 +564,8 @@ def xa_air_rt_bclo_table_a():
         ["u8_vec_set", 3],
         ["u8_vec_find", 3],
         ["u8_vec_copy_str", 3],
+        ["u8_vec_copy_str_2d", 5],
+        ["u8_vec_blit_2d", 8],
         ["u8_vec_sum", 1],
         ["pmap_vec", 2],
         ["pfold", 4],

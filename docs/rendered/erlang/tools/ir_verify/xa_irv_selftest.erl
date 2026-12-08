@@ -832,6 +832,8 @@ xav_air_mir_pos_group_03() ->
                     ['=', [c, val], ['h.clo.new', [sym, 'sys-fd-read-ptr']]],
                     ['=', [d, val], ['h.clo.new', [sym, 'u8-vec-copy-str']]],
                     ['=', [e, val], ['h.clo.new', [sym, 'ffi-memcpy']]],
+                    ['=', [f, val], ['h.clo.new', [sym, 'u8-vec-copy-str-2d']]],
+                    ['=', [g, val], ['h.clo.new', [sym, 'u8-vec-blit-2d']]],
                     [ret, a]
                 ]
             ]

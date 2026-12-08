@@ -2951,7 +2951,8 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       "r16bw",
       xrtAlnScript(repo, "tests/compiler/r16_bce_window_airl_test.aln", null),
       envS
-    ])
+    ]),
+    xrtMkJob(sym("temp-cmd"), "u8-vec-blit-2d", "", [repo, needCd, "u8blit2d", xrtAlnScript(repo, "tests/compiler/u8_vec_blit_2d_test.aln", null), envS])
   ];
 }
 

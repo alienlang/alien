@@ -3532,6 +3532,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 				envS,
 			},
 		),
+		xrtMkJob(
+			alSym("temp-cmd"),
+			"u8-vec-blit-2d",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"u8blit2d",
+				xrtAlnScript(repo, "tests/compiler/u8_vec_blit_2d_test.aln", nil),
+				envS,
+			},
+		),
 	}
 }
 

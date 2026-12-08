@@ -319,6 +319,10 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
         return xae_b_u8_vec_set(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("u8-vec-copy-str")):
         return xae_b_u8_vec_copy_str(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u8-vec-copy-str-2d")):
+        return xae_b_u8_vec_copy_str_2d(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("u8-vec-blit-2d")):
+        return xae_b_u8_vec_blit_2d(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("u8-vec-find")):
         return xae_b_u8_vec_find(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("u8-vec-sum")):
@@ -880,6 +884,8 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("u8-vec-ref"),
         sym("u8-vec-set"),
         sym("u8-vec-copy-str"),
+        sym("u8-vec-copy-str-2d"),
+        sym("u8-vec-blit-2d"),
         sym("u8-vec-find"),
         sym("u8-vec-sum"),
         sym("f64"),

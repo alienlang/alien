@@ -2662,6 +2662,13 @@ def xrt_wave1_core_jobs(repo, need_cd, wd, self_exe, script_path, env_s, env_m5b
             "r16bw",
             xrt_aln_script(repo, "tests/compiler/r16_bce_window_airl_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "u8-vec-blit-2d", "", [
+            repo,
+            need_cd,
+            "u8blit2d",
+            xrt_aln_script(repo, "tests/compiler/u8_vec_blit_2d_test.aln", None),
+            env_s
         ])
     ]
 

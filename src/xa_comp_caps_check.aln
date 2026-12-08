@@ -559,11 +559,12 @@
       (and (equal argc 1) (equal hn "vec-tail"))))
 
 ;; Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
-;; gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
-;; and the diversity selection its leading i32-vec), else -1.
+;; gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec,
+;; the diversity selection its leading i32-vec and `u8-vec-blit-2d` its destination u8-vec), else -1.
 (def xa-uq-ro-upd-idx (hn argc)
   (cond
     ((and (equal argc 8) (equal hn "f32-vec-dot-batch")) 7)
+    ((and (equal argc 8) (equal hn "u8-vec-blit-2d")) 0)
     ((and (equal argc 7) (equal hn "f32-vec-dot-rows")) 6)
     ((and (equal argc 6) (xa-str-in hn "u8-vec-hamming-rows" "u8-vec-adc-rows")) 5)
     ((or (and (equal argc 4) (equal hn "f64-beam-reset")) (and (equal argc 7) (equal hn "f64-beam-merge"))
@@ -582,12 +583,28 @@
     ((equal i tidx) (xa-uq-drop-nth (cdr args) tidx (+ i 1) acc))
     (t (xa-uq-drop-nth (cdr args) tidx (+ i 1) (cons (car args) acc)))))
 
-;; Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+;; Borrow pairs `bs` without those naming variable `nm`, in order.
+(def xa-uq-drop-borrow-nm (bs nm acc)
+  (cond
+    ((null bs) (reverse acc))
+    ((equal (cdr (car bs)) nm) (xa-uq-drop-borrow-nm (cdr bs) nm acc))
+    (t (xa-uq-drop-borrow-nm (cdr bs) nm (cons (car bs) acc)))))
+
+;; Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` may also read
+;; its own bare-symbol destination as the source (an in-place scroll): the runtime reads every source byte before the
+;; call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+(def xa-uq-ro-upd-borrows (hn ro targ env)
+  (let ((bs (xa-uq-collect-ro-borrows ro env nil)))
+    (if (and (equal hn "u8-vec-blit-2d") (symbolp targ) (not (null targ)))
+      (xa-uq-drop-borrow-nm bs (str targ) nil)
+      bs)))
+
+;; Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
 ;; (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
 (def xa-uq-eval-ro-upd (hn args tidx env dead uid kstk state)
   (let* ((ro (xa-uq-drop-nth args tidx 0 nil))
          (targ (nth tidx args))
-         (bs (xa-uq-collect-ro-borrows ro env nil))
+         (bs (xa-uq-ro-upd-borrows hn ro targ env))
          (k3 (if (null bs) kstk (cons (list 'chk-borrows bs) kstk)))
          (k2 (cons (list 'ro-upd-done env (xa-air-l-ro-upd-base hn) hn) k3)))
     (xa-uq-eval-ro-args-loop ro env dead uid (cons (list 'ro-upd-target targ env) k2) state)))
@@ -600,7 +617,7 @@
     ((or (equal hn "f64-vec-set") (equal hn "f64-vec-axpy") (equal hn "ffi-read-f64-vec-into!")) "f64-vec")
     ((equal hn "f32-vec-set") "f32-vec")
     ((equal hn "i32-vec-set") "i32-vec")
-    ((xa-str-in hn "u8-vec-set" "u8-vec-copy-str") "u8-vec")
+    ((xa-str-in hn "u8-vec-set" "u8-vec-copy-str" "u8-vec-copy-str-2d") "u8-vec")
     ((equal hn "vec-set") "vec")
     ((or (equal hn "map-put") (equal hn "map-del") (equal hn "del")) "map")
     (t vbase)))
@@ -623,6 +640,7 @@
            (equal hn "u8-vec-copy-str")
            (equal hn "map-put")
            (equal hn "ffi-read-f64-vec-into!")))
+       (and (equal argc 5) (equal hn "u8-vec-copy-str-2d"))
        (and (equal argc 2) (or (equal hn "map-del") (equal hn "del"))))
      0)
     (t -1)))

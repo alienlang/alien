@@ -675,6 +675,8 @@ function xavAirMirPosGroup03() {
             [sym("="), [sym("c"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("sys-fd-read-ptr")]]],
             [sym("="), [sym("d"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str")]]],
             [sym("="), [sym("e"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("ffi-memcpy")]]],
+            [sym("="), [sym("f"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-copy-str-2d")]]],
+            [sym("="), [sym("g"), sym("val")], [sym("h.clo.new"), [sym("sym"), sym("u8-vec-blit-2d")]]],
             [sym("ret"), sym("a")]
           ]
         ]

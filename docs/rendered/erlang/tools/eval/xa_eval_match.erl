@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 218 fns, 0 structs | 23 effectful]
+% [Alien pure view (erlang) | 222 fns, 0 structs | 23 effectful]
 % effects: sys-exec=1, io=4
 -module(alien_mod).
--export([xae_smv_table/2, xae_smv_decl_loop/2, xae_smv_table_loop/3, xae_smv_table_form/3, xae_smv_type_hdr/1, xae_smv_add_tps/2, xae_smv_table_struct/4, xae_smv_table_data/3, xae_smv_variants/4, xae_smv_raw_ftypes/4, xae_smv_put_vars/3, xae_smv_id_sub/2, xae_smv_expand_type/3, xae_smv_ta/5, xae_smv_ta_list/5, xae_smv_bind_sub/3, xae_smv_var/2, xae_smv_pvar_p/3, xae_smv_dup_loop/8, xae_smv_dup_push_or/5, xae_smv_flat_vars/4, xae_smv_collect_ors/2, xae_smv_check_or_vars/3, xae_smv_check_or_list/3, xae_smv_check_or_alts/4, xae_smv_split_all/2, xae_smv_check_dups/3, xae_smv_detect_pat/2, xae_smv_detect/2, xae_smv_any_adt_pat/2, xae_smv_any_adt/2, xae_smv_simple_fields_p/2, xae_smv_member_p/2, xae_smv_chk_arity/3, xae_smv_or_check/8, xae_smv_adt_validate/6, xae_smv_sub_or/3, xae_smv_ung_rows/3, xae_smv_targ_for/4, xae_smv_subst/3, xae_smv_domains/3, xae_smv_resolve/3, xae_smv_wild_p/2, xae_smv_wild_row_p/2, xae_smv_all_wild_p/2, xae_smv_wilds/2, xae_smv_replace_col/4, xae_smv_flat_ors/2, xae_smv_expand_rows/3, xae_smv_expand_alts/4, xae_smv_find_col/4, xae_smv_col_nonwild_p/3, xae_smv_spec_rows/6, xae_smv_push_vars/8, xae_smv_exhaust/3, xae_smv_check_exhaust/8, xae_smv_pt_chk/3, xae_smv_pt_chk_list/3, xae_smv_has_or_vars/3, xae_smv_find_or/2, xae_smv_find_or_cont/2, xae_smv_plug_alts/3, xae_smv_plug/2, xae_smv_dist_ors/3, xae_smv_arm_chk/3, xae_smv_arms_chk/3, xae_smv_norm_adt/2, xae_smv_scrut_targs/3, xae_smv_adt_pat_chk/2, xae_smv_adt_pat_chk_list/2, xae_smv_adt_arm_chk/2, xae_smv_adt_arms_chk/2, xae_smv_match/3, xae_smv_parse_recv/4, xae_smv_detect_recv/2, xae_smv_any_adt_recv/2, xae_smv_recv_loop/3, xae_smv_chk_bnd/1, xae_smv_walk/2, xae_smv_walk_list/2, xae_smv_walk_cond/2, xae_smv_walk_bodies/2, xae_smv_walk_recv_bodies/2, xae_smv_walk_bnds/2, xae_smv_chk_bnds/1, xae_smv_walk_bnd_inits/2, xae_smv_walk_qq_vec/5, xae_smv_walk_qq/3, xae_smv_lambda_body/1, xae_smv_binders/2, xae_smv_push_any/2, xae_smv_param_names/2, xae_smv_bnd_names/2, xae_smv_cls_pat_syms/2, xae_smv_pat_syms/2, xae_smv_typed_params/5, xae_smv_scope/4, xae_smv_def/2, xae_smv_walk_param_preds/2, xae_smv_top_form/2, xae_smv_top/2, xae_smv_program/2, xae_unwrap_mod_top/1, xae_has_trait_p/1, xae_top_head/1, xae_trait_order_loop/4, xae_trait_form_name/1, xae_trait_form_supers/1, xae_trait_entry_names/2, xae_trait_name_map/2, xae_trait_cycle_str/3, xae_trait_topo_visit/5, xae_trait_topo_supers/5, xae_trait_topo_loop/4, xae_trait_topo/1, xae_trait_order/1, xae_xat_bind_chk/1, xae_xat_chk_params/1, xae_xat_chk_bnds/1, xae_xat_chk_pat/1, xae_xat_chk_clauses/1, xae_xat_bnd_inits/2, xae_xat_push_param_preds/2, xae_xat_cls_exprs/2, xae_xat_chk_locals/1, xae_trait_macro_names/2, xae_trait_macro_hit_ms/3, xae_trait_macro_hit_l/3, xae_trait_chk_macros/2, xae_trait_chk_unqual_imports/2, xae_sym_set_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_bytes_find_non_ascii/2, xae_b_bounded_scan/3, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/1, xae_map_from_pairs_loop/3, xae_b_map_from_pairs/2, xae_map_merge_loop/4, xae_map_merge_entries/3, xae_b_map_merge/2, xae_b_map_fold/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_copy_str/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/3, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, al_toplevel/0]).
+-export([xae_smv_table/2, xae_smv_decl_loop/2, xae_smv_table_loop/3, xae_smv_table_form/3, xae_smv_type_hdr/1, xae_smv_add_tps/2, xae_smv_table_struct/4, xae_smv_table_data/3, xae_smv_variants/4, xae_smv_raw_ftypes/4, xae_smv_put_vars/3, xae_smv_id_sub/2, xae_smv_expand_type/3, xae_smv_ta/5, xae_smv_ta_list/5, xae_smv_bind_sub/3, xae_smv_var/2, xae_smv_pvar_p/3, xae_smv_dup_loop/8, xae_smv_dup_push_or/5, xae_smv_flat_vars/4, xae_smv_collect_ors/2, xae_smv_check_or_vars/3, xae_smv_check_or_list/3, xae_smv_check_or_alts/4, xae_smv_split_all/2, xae_smv_check_dups/3, xae_smv_detect_pat/2, xae_smv_detect/2, xae_smv_any_adt_pat/2, xae_smv_any_adt/2, xae_smv_simple_fields_p/2, xae_smv_member_p/2, xae_smv_chk_arity/3, xae_smv_or_check/8, xae_smv_adt_validate/6, xae_smv_sub_or/3, xae_smv_ung_rows/3, xae_smv_targ_for/4, xae_smv_subst/3, xae_smv_domains/3, xae_smv_resolve/3, xae_smv_wild_p/2, xae_smv_wild_row_p/2, xae_smv_all_wild_p/2, xae_smv_wilds/2, xae_smv_replace_col/4, xae_smv_flat_ors/2, xae_smv_expand_rows/3, xae_smv_expand_alts/4, xae_smv_find_col/4, xae_smv_col_nonwild_p/3, xae_smv_spec_rows/6, xae_smv_push_vars/8, xae_smv_exhaust/3, xae_smv_check_exhaust/8, xae_smv_pt_chk/3, xae_smv_pt_chk_list/3, xae_smv_has_or_vars/3, xae_smv_find_or/2, xae_smv_find_or_cont/2, xae_smv_plug_alts/3, xae_smv_plug/2, xae_smv_dist_ors/3, xae_smv_arm_chk/3, xae_smv_arms_chk/3, xae_smv_norm_adt/2, xae_smv_scrut_targs/3, xae_smv_adt_pat_chk/2, xae_smv_adt_pat_chk_list/2, xae_smv_adt_arm_chk/2, xae_smv_adt_arms_chk/2, xae_smv_match/3, xae_smv_parse_recv/4, xae_smv_detect_recv/2, xae_smv_any_adt_recv/2, xae_smv_recv_loop/3, xae_smv_chk_bnd/1, xae_smv_walk/2, xae_smv_walk_list/2, xae_smv_walk_cond/2, xae_smv_walk_bodies/2, xae_smv_walk_recv_bodies/2, xae_smv_walk_bnds/2, xae_smv_chk_bnds/1, xae_smv_walk_bnd_inits/2, xae_smv_walk_qq_vec/5, xae_smv_walk_qq/3, xae_smv_lambda_body/1, xae_smv_binders/2, xae_smv_push_any/2, xae_smv_param_names/2, xae_smv_bnd_names/2, xae_smv_cls_pat_syms/2, xae_smv_pat_syms/2, xae_smv_typed_params/5, xae_smv_scope/4, xae_smv_def/2, xae_smv_walk_param_preds/2, xae_smv_top_form/2, xae_smv_top/2, xae_smv_program/2, xae_unwrap_mod_top/1, xae_has_trait_p/1, xae_top_head/1, xae_trait_order_loop/4, xae_trait_form_name/1, xae_trait_form_supers/1, xae_trait_entry_names/2, xae_trait_name_map/2, xae_trait_cycle_str/3, xae_trait_topo_visit/5, xae_trait_topo_supers/5, xae_trait_topo_loop/4, xae_trait_topo/1, xae_trait_order/1, xae_xat_bind_chk/1, xae_xat_chk_params/1, xae_xat_chk_bnds/1, xae_xat_chk_pat/1, xae_xat_chk_clauses/1, xae_xat_bnd_inits/2, xae_xat_push_param_preds/2, xae_xat_cls_exprs/2, xae_xat_chk_locals/1, xae_trait_macro_names/2, xae_trait_macro_hit_ms/3, xae_trait_macro_hit_l/3, xae_trait_chk_macros/2, xae_trait_chk_unqual_imports/2, xae_sym_set_loop/2, xae_eval_program/2, xae_b_xa_jit_call/2, xae_b_sys_exec/2, xae_b_proc_spawn/2, xae_b_proc_write/2, xae_b_proc_read_line/2, xae_b_proc_wait/2, xae_pmap_loop/4, xae_b_pmap/2, xae_b_force/2, xae_pmap_vec_loop/6, xae_b_pmap_vec/2, xae_pfold_step/5, xae_pfold_list_loop/5, xae_pfold_elem/3, xae_pfold_idx_loop/8, xae_pfold_k/1, xae_pfold_chunks/11, xae_pfold_run/7, xae_b_pfold/2, xae_b_byte_scan/3, xae_b_bytes_skip_ws/2, xae_b_bytes_scan_atom/2, xae_b_bytes_find_byte/2, xae_b_bytes_find_non_ascii/2, xae_b_bounded_scan/3, xae_b_slice/2, xae_b_slice_eq/2, xae_check_alist/1, xae_map_from_pairs_loop/3, xae_b_map_from_pairs/2, xae_map_merge_loop/4, xae_map_merge_entries/3, xae_b_map_merge/2, xae_b_map_fold/2, xae_check_f64num_list/2, xae_expect_f64vec/2, xae_b_f64_vec_from_list/2, xae_b_f64_vec_axpy/2, xae_expect_i64vec/2, xae_expect_i64_elem/1, xae_check_i64_list/1, xae_b_i64_vec_make/2, xae_b_i64_vec_from_list/2, xae_b_i64_vec_set/2, xae_expect_f32vec/2, xae_expect_i32vec/2, xae_expect_u8vec/2, xae_expect_i32/2, xae_expect_u8/2, xae_check_i32_list/3, xae_check_u8_list/3, xae_check_f32_list/3, xae_b_f32_vec_make/2, xae_b_f32_vec_from_list/2, xae_b_i32_vec_make/2, xae_b_i32_vec_from_list/2, xae_i32_dot_loop/5, xae_b_i32_vec_dot/2, xae_b_u8_vec_make/2, xae_b_u8_vec_from_list/2, xae_b_u8_vec_copy_str/2, xae_arity_exact/3, xae_span2d_ok/5, xae_b_u8_vec_copy_str_2d/2, xae_b_u8_vec_blit_2d/2, xae_b_u8_vec_find/2, xae_b_f64/2, xae_expect_pvec/2, xae_b_xa_pvec_ok_p/2, xae_b_xa_pvec_len/2, xae_b_xa_pvec_ref/2, xae_map_kv_loop/3, xae_b_map/2, xae_b_len/2, xae_b_at/2, xae_b_put/2, xae_b_str/2, xae_b_sym/2, xae_b_int/2, xae_b_byte/2, xae_b_map_get_or/2, xae_b_vec_get_or/2, xae_b_pvec_get_or/2, xae_b_list_head_or/2, xae_probe_native_nest_try/0, xae_try_unwrap/2, xae_b_xa_try/2, al_toplevel/0]).
 
 %% Builds the struct/ADT table the compiler's xa-mac-collect-structs gives match expansion, from top-level forms only:
 %% "s:<name>" -> struct field count, "v:<variant>" -> #(type nfields), "d:<type>" -> #(type variants tparams) with
@@ -3599,6 +3599,76 @@ xae_b_u8_vec_copy_str(Args, Genv) ->
     case ((I < 0) orelse (I > (al_len(V) - al_len(S)))) of
         true -> xae_raise("Index out of bounds");
         false -> u8_vec_copy_str(V, I, S)
+    end.
+
+%% Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+% -spec xae_arity_exact(any(), integer(), any()) -> any().
+xae_arity_exact(Args, N, Name) ->
+    Got = xae_proper_list_len_loop(Args, 0),
+    case (Got =:= N) of
+        true -> Args;
+        false -> xae_raise_arity("function", N, Got)
+    end.
+
+%% True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+%% runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+%% no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+% -spec xae_span2d_ok(integer(), integer(), integer(), integer(), integer()) -> boolean().
+xae_span2d_ok(Vlen, Off, St, W, Rows) ->
+    case (Off > Vlen) of
+        true -> nil;
+        false -> case ((Rows == 0) orelse (W == 0)) of
+            true -> true;
+            false -> case (W > (Vlen - Off)) of
+                true -> nil;
+                false -> case ((Rows == 1) orelse (St == 0)) of
+                    true -> true;
+                    false -> ((Rows - 1) =< al_wrap(al_div(((Vlen - Off) - W), St)))
+                end
+            end
+        end
+    end.
+
+%% Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+%% stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+xae_b_u8_vec_copy_str_2d(Args, Genv) ->
+    xae_arity_exact(Args, 5, "u8-vec-copy-str-2d"),
+    V = xae_expect_u8vec(al_car(Args), "u8-vec-copy-str-2d"),
+    S = xae_expect_str(al_nth(4, Args), "u8-vec-copy-str-2d"),
+    Off = xae_expect_cidx(al_nth(1, Args), "u8-vec-copy-str-2d"),
+    St = xae_expect_cidx(al_nth(2, Args), "u8-vec-copy-str-2d"),
+    Rows = xae_expect_cidx(al_nth(3, Args), "u8-vec-copy-str-2d"),
+    case ((Off < 0) orelse
+        (St < 0) orelse
+        (Rows < 0) orelse
+        (not al_truthy(xae_span2d_ok(al_len(V), Off, St, al_len(S), Rows)))) of
+        true -> xae_raise("Index out of bounds");
+        false -> u8_vec_copy_str_2d(V, Off, St, Rows, S)
+    end.
+
+%% Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+%% non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+%% it was before the call even when it is the destination itself.
+xae_b_u8_vec_blit_2d(Args, Genv) ->
+    xae_arity_exact(Args, 8, "u8-vec-blit-2d"),
+    D = xae_expect_u8vec(al_car(Args), "u8-vec-blit-2d"),
+    S = xae_expect_u8vec(al_nth(3, Args), "u8-vec-blit-2d"),
+    Doff = xae_expect_cidx(al_nth(1, Args), "u8-vec-blit-2d"),
+    Dst = xae_expect_cidx(al_nth(2, Args), "u8-vec-blit-2d"),
+    Soff = xae_expect_cidx(al_nth(4, Args), "u8-vec-blit-2d"),
+    Sst = xae_expect_cidx(al_nth(5, Args), "u8-vec-blit-2d"),
+    W = xae_expect_cidx(al_nth(6, Args), "u8-vec-blit-2d"),
+    Rows = xae_expect_cidx(al_nth(7, Args), "u8-vec-blit-2d"),
+    case ((Doff < 0) orelse
+        (Dst < 0) orelse
+        (Soff < 0) orelse
+        (Sst < 0) orelse
+        (W < 0) orelse
+        (Rows < 0) orelse
+        (not al_truthy(xae_span2d_ok(al_len(D), Doff, Dst, W, Rows))) orelse
+        (not al_truthy(xae_span2d_ok(al_len(S), Soff, Sst, W, Rows)))) of
+        true -> xae_raise("Index out of bounds");
+        false -> u8_vec_blit_2d(D, Doff, Dst, S, Soff, Sst, W, Rows)
     end.
 
 %% Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.

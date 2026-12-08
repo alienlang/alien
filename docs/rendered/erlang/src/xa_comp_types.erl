@@ -1853,7 +1853,22 @@ xa_typ_builtin_vec3_arg(Hn, Argc, Idx) ->
                                                         false -> "str"
                                                     end
                                                 end;
-                                                false -> nil
+                                                false -> case ((Argc =:= 5) andalso (Hn =:= "u8-vec-copy-str-2d")) of
+                                                    true -> case (Idx =:= 0) of
+                                                        true -> "u8-vec";
+                                                        false -> case (Idx =:= 4) of
+                                                            true -> "str";
+                                                            false -> 1
+                                                        end
+                                                    end;
+                                                    false -> case ((Argc =:= 8) andalso (Hn =:= "u8-vec-blit-2d")) of
+                                                        true -> case ((Idx =:= 0) orelse (Idx =:= 3)) of
+                                                            true -> "u8-vec";
+                                                            false -> 1
+                                                        end;
+                                                        false -> nil
+                                                    end
+                                                end
                                             end
                                         end
                                     end

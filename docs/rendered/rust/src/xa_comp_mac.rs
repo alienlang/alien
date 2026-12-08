@@ -1754,7 +1754,8 @@ pub fn xa_builtin_info_i(name: Val) -> Val {
     }
 }
 
-/// Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
+/// Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+/// copies, find, sum, and the compact-code row scans.
 pub fn xa_builtin_info_u8(name: Val) -> Val {
     if (name == "u8-vec-make") {
         vec![2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"]
@@ -1770,6 +1771,10 @@ pub fn xa_builtin_info_u8(name: Val) -> Val {
         vec![3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"]
     } else if (name == "u8-vec-copy-str") {
         vec![3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"]
+    } else if (name == "u8-vec-copy-str-2d") {
+        vec![5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"]
+    } else if (name == "u8-vec-blit-2d") {
+        vec![8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"]
     } else if (name == "u8-vec-find") {
         vec![3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     } else if (name == "u8-vec-sum") {
@@ -3960,7 +3965,8 @@ pub fn xa_typ_builtin_ret(hname: Val, argc: Val) -> Val {
                 ((argc == 2) &&
                     al_truthy(&(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes")))) ||
                 ((argc == 3) && al_truthy(&(xa_str_in(hname, "u8-vec-set", "fd-mmap-read-u8")))) ||
-                ((argc == 5) && (hname == "i32-vec-mask-range")) ||
+                ((argc == 5) && al_truthy(&(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d")))) ||
+                ((argc == 8) && (hname == "u8-vec-blit-2d")) ||
                 ((argc == 6) && (hname == "f64-vec-mask-filter"))) {
                 "u8-vec"
             } else if ((argc == 2) && (hname == "ffi-read-cstr")) {
