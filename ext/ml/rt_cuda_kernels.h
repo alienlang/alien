@@ -2194,7 +2194,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -2206,12 +2207,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  add.rn.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_sub_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -2220,7 +2223,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -2232,12 +2236,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  sub.rn.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_mul_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -2246,7 +2252,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -2258,12 +2265,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  mul.rn.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_div_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -2272,7 +2281,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -2284,12 +2294,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  div.rn.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_max_f32(.param .u64 p_a, .param .u64 p_b, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -2298,7 +2310,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd4, %r0; cvt.u64.u32 %rd5, %r1; cvt.u64.u32 %rd6, %r2; cvt.u64.u32 %rd7, %r3;\n"
     "  mad.lo.u64 %rd8, %rd4, %rd5, %rd6; mul.lo.u64 %rd9, %rd7, %rd5;\n"
-    "  shr.b64 %rd10, %rd3, 2; mov.u64 %rd11, %rd8;\n"
+    "  shr.b64 %rd10, %rd3, 2; or.b64 %rd12, %rd0, %rd1; or.b64 %rd12, %rd12, %rd2;\n"
+    "  and.b64 %rd12, %rd12, 15; setp.ne.u64 %p0, %rd12, 0; @%p0 mov.u64 %rd10, 0; mov.u64 %rd11, %rd8;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd11, %rd10; @%p0 bra L_T;\n"
     "  shl.b64 %rd12, %rd11, 4;\n"
@@ -2310,12 +2323,14 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd11, %rd11, %rd9; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd12, %rd10, 2; add.u64 %rd11, %rd12, %rd8;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd11, %rd3; @%p1 bra L_E;\n"
     "  shl.b64 %rd12, %rd11, 2;\n"
     "  add.u64 %rd13, %rd0, %rd12; ld.global.f32 %fa4, [%rd13];\n"
     "  add.u64 %rd14, %rd1, %rd12; ld.global.f32 %fb4, [%rd14];\n"
     "  max.NaN.f32 %fc4, %fa4, %fb4;\n"
     "  add.u64 %rd15, %rd2, %rd12; st.global.f32 [%rd15], %fc4;\n"
+    "  add.u64 %rd11, %rd11, %rd9; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_bcast_f32(\n"
@@ -2335,7 +2350,10 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mad.lo.u64 %rd11, %rd7, %rd8, %rd9; mul.lo.u64 %rd12, %rd10, %rd8;\n"
     "  setp.eq.s32 %p6, %rs0, 0; setp.eq.s32 %p7, %rs0, 1; setp.ne.s32 %p8, %rs2, 0;\n"
     "  mov.f32 %fs0, 0f00000000; @%p6 ld.global.f32 %fs0, [%rd1];\n"
-    "  and.b64 %rd13, %rd4, 3; setp.eq.u64 %p9, %rd13, 0; @!%p9 bra L_SCAL_ROW;\n"
+    "  and.b64 %rd13, %rd4, 3; or.b64 %rd14, %rd0, %rd2;\n"
+    "  setp.eq.s32 %p2, %rs0, 2; @%p2 or.b64 %rd14, %rd14, %rd1;\n"
+    "  and.b64 %rd14, %rd14, 15; or.b64 %rd13, %rd13, %rd14;\n"
+    "  setp.eq.u64 %p9, %rd13, 0; @!%p9 bra L_SCAL_ROW;\n"
     "  shr.b64 %rd14, %rd4, 2;\n"
     "L_VROW:\n"
     "  setp.ge.u64 %p0, %rd5, %rd3; @%p0 bra L_END;\n"
@@ -2412,7 +2430,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3fb8aa3b;\n"
+    "  shr.b64 %rd9, %rd2, 2; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3fb8aa3b;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
     "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
@@ -2425,10 +2444,12 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
     "  mul.rn.f32 %f8, %f8, %f9; ex2.approx.f32 %f8, %f8;\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_rsqrt_f32(.param .u64 p_in, .param .u64 p_out, .param .u64 p_n) {\n"
@@ -2437,7 +2458,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3f800000;\n"
+    "  shr.b64 %rd9, %rd2, 2; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7; mov.f32 %f9, 0f3f800000;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
     "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
@@ -2450,10 +2472,12 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f8, [%rd12];\n"
     "  sqrt.rn.f32 %f8, %f8; div.rn.f32 %f8, %f9, %f8;\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f8;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     /* silu(-Inf) is +0 (matching rt_silu_libm_f32), not -Inf * 0 = NaN: every lane selects 0 for an exact -Inf input. */
@@ -2463,7 +2487,8 @@ static const char RT_CUDA_VEC_PTX[] =
     "  mov.u32 %r0, %ctaid.x; mov.u32 %r1, %ntid.x; mov.u32 %r2, %tid.x; mov.u32 %r3, %nctaid.x;\n"
     "  cvt.u64.u32 %rd3, %r0; cvt.u64.u32 %rd4, %r1; cvt.u64.u32 %rd5, %r2; cvt.u64.u32 %rd6, %r3;\n"
     "  mad.lo.u64 %rd7, %rd3, %rd4, %rd5; mul.lo.u64 %rd8, %rd6, %rd4;\n"
-    "  shr.b64 %rd9, %rd2, 2; mov.u64 %rd10, %rd7; mov.f32 %f14, 0f3fb8aa3b; mov.f32 %f15, 0f3f800000;\n"
+    "  shr.b64 %rd9, %rd2, 2; or.b64 %rd11, %rd0, %rd1; and.b64 %rd11, %rd11, 15;\n"
+    "  setp.ne.u64 %p0, %rd11, 0; @%p0 mov.u64 %rd9, 0; mov.u64 %rd10, %rd7; mov.f32 %f14, 0f3fb8aa3b; mov.f32 %f15, 0f3f800000;\n"
     "L_V:\n"
     "  setp.ge.u64 %p0, %rd10, %rd9; @%p0 bra L_T;\n"
     "  shl.b64 %rd11, %rd10, 4; add.u64 %rd12, %rd0, %rd11;\n"
@@ -2488,6 +2513,7 @@ static const char RT_CUDA_VEC_PTX[] =
     "  add.u64 %rd10, %rd10, %rd8; bra L_V;\n"
     "L_T:\n"
     "  shl.b64 %rd11, %rd9, 2; add.u64 %rd10, %rd11, %rd7;\n"
+    "L_T_L:\n"
     "  setp.ge.u64 %p1, %rd10, %rd2; @%p1 bra L_E;\n"
     "  shl.b64 %rd11, %rd10, 2; add.u64 %rd12, %rd0, %rd11; ld.global.f32 %f0, [%rd12];\n"
     "  abs.f32 %f8, %f0; neg.f32 %f8, %f8; mul.rn.f32 %f8, %f8, %f14; ex2.approx.f32 %f8, %f8;\n"
@@ -2495,6 +2521,7 @@ static const char RT_CUDA_VEC_PTX[] =
     "  div.rn.f32 %f10, %f10, %f9; mul.rn.f32 %f4, %f0, %f10;\n"
     "  setp.eq.f32 %p3, %f0, 0fFF800000; selp.f32 %f4, 0f00000000, %f4, %p3;\n"
     "  add.u64 %rd13, %rd1, %rd11; st.global.f32 [%rd13], %f4;\n"
+    "  add.u64 %rd10, %rd10, %rd8; bra L_T_L;\n"
     "L_E: ret;\n"
     "}\n"
     ".visible .entry alien_vec_tril_mask_f32(.param .u64 p_out, .param .u64 p_s) {\n"
@@ -2941,7 +2968,8 @@ static bool rt_cuda_vec_bin(RtState *st, const char *op, RtSlot *a, RtSlot *b,
     CUdeviceptr pa = a->dev_ptr, pb = b->dev_ptr, po = st->slots[out_slot].dev_ptr;
     void *params[4] = { &pa, &pb, &po, &n };
     unsigned int bx = 256u;
-    uint64_t work = (n >> 2) > 0 ? (n >> 2) : 1ULL;
+    bool aligned16 = ((pa | pb | po) & (CUdeviceptr)15) == 0;
+    uint64_t work = aligned16 ? ((n >> 2) > 0 ? (n >> 2) : 1ULL) : n;
     unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
@@ -2995,7 +3023,8 @@ static bool rt_cuda_vec_bcast(RtState *st, const char *op, int32_t mode, int32_t
     CUdeviceptr pa = a->dev_ptr, pb = b->dev_ptr, po = st->slots[out_slot].dev_ptr;
     void *params[8] = { &pa, &pb, &po, &ur, &uc, &mode, &op_code, &swap };
     unsigned int bx = 256u;
-    uint64_t col_work = ((uc & 3ULL) == 0) ? (uc >> 2) : uc;
+    bool aligned16 = ((pa | po | (mode == 2 ? pb : (CUdeviceptr)0)) & (CUdeviceptr)15) == 0;
+    uint64_t col_work = (aligned16 && (uc & 3ULL) == 0) ? (uc >> 2) : uc;
     unsigned int gx = rt_cuda_grid_1d_capped(col_work, bx);
     if (gx > 4096u) gx = 4096u;
     unsigned int gy = (ur > 65535ULL) ? 65535u : (unsigned int)ur;
@@ -3039,7 +3068,8 @@ static bool rt_cuda_vec_unary(RtState *st, const char *op, RtSlot *in,
     CUdeviceptr pi = in->dev_ptr, po = st->slots[out_slot].dev_ptr;
     void *params[3] = { &pi, &po, &n };
     unsigned int bx = 256u;
-    uint64_t work = (n >> 2) > 0 ? (n >> 2) : 1ULL;
+    bool aligned16 = ((pi | po) & (CUdeviceptr)15) == 0;
+    uint64_t work = aligned16 ? ((n >> 2) > 0 ? (n >> 2) : 1ULL) : n;
     unsigned int gx = rt_cuda_grid_1d_capped(work, bx);
     CUresult r = st->cu.cuLaunchKernel(fn, gx, 1u, 1u, bx, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {

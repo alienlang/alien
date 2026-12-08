@@ -111,13 +111,15 @@ static int rt_vk_try_gemm(RtState *st, const RtSlot *a, const RtSlot *b, int64_t
 
 /* Stream-ordered 64-bit fill. CUDA caps gridDim.x at 2^31 - 1, and rt_cuda_grid_1d_capped computes
  * ceil(work / 256) without overflow and clamps to 131072 (<= INT32_MAX); alien_fill_u64 grid-strides
- * in 64-bit with vectorized 16B stores, so a capped grid still writes all numel elements. */
+ * in 64-bit with vectorized 16B stores when 16B-aligned (work = max(numel >> 1, 1)) and a scalar u64
+ * tail loop when misaligned (work = numel), so a capped grid still writes all numel elements. */
 static bool rt_cuda_fill_u64_async(RtState *st, CUdeviceptr dst, uint64_t val, uint64_t numel,
                                    char *errcode, char *errbuf, size_t errsz) {
     if (!rt_cuda_ensure_recsys_mod(st, errcode, errbuf, errsz)) return false;
     if (numel == 0) return true;
     void *params[3] = { &dst, &val, &numel };
-    uint64_t work = (numel >> 1) > 0 ? (numel >> 1) : 1ULL;
+    bool aligned16 = (dst & (CUdeviceptr)15) == 0;
+    uint64_t work = aligned16 ? ((numel >> 1) > 0 ? (numel >> 1) : 1ULL) : numel;
     unsigned int gx = rt_cuda_grid_1d_capped(work, 256u);
     CUresult r = st->cu.cuLaunchKernel(st->cu.fn_fill_u64, gx, 1u, 1u, 256u, 1u, 1u, 0, st->cu.stream, params, NULL);
     if (r != CUDA_SUCCESS) {
