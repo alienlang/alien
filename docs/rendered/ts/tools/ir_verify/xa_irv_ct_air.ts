@@ -752,6 +752,8 @@ export function xctCls(kind: string, objrel: unknown): bigint {
     } else {
       return 2n;
     }
+  } else if ((objrel < 0n)) {
+    return 2n;
   } else if ((objrel < xctMetaEnd(kind))) {
     return 0n;
   } else {
@@ -783,6 +785,8 @@ export function xctObjrel(base: unknown, disp: unknown, idxP: boolean, idxNn: bo
 export function xctOrelW(objrel: unknown, w: bigint): unknown {
   if ((!numberp(objrel))) {
     return objrel;
+  } else if ((objrel < 0n)) {
+    return null;
   } else if ((((objrel < 16n) && (al_wrap((objrel + w)) > 16n)) ||
     ((objrel < 24n) && (al_wrap((objrel + w)) > 24n)))) {
     return [objrel];
@@ -796,13 +800,17 @@ export function xctMetaLoadP(c: XaiCfgMap, base: unknown, objrel: unknown): bool
   return (
     numberp(objrel)
       ? (
-        (!(xctRs(base) === null))
-          ? xavListAllP(
-            ((id: string): boolean => {
-              const k = al_at(xctRgGet(c, id), 3n);
-              return (al_truthy(xctMetaKindP(k)) ? al_bool((objrel < xctMetaEnd(k))) : null);
-            }),
-            mapKeys(xctRs(base))
+        (objrel >= 0n)
+          ? (
+            (!(xctRs(base) === null))
+              ? xavListAllP(
+                ((id: string): boolean => {
+                  const k = al_at(xctRgGet(c, id), 3n);
+                  return (al_truthy(xctMetaKindP(k)) ? al_bool((objrel < xctMetaEnd(k))) : null);
+                }),
+                mapKeys(xctRs(base))
+              )
+              : null
           )
           : null
       )

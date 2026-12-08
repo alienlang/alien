@@ -406,7 +406,7 @@ export function xcaStepAlu(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   const r = (al_truthy(same) ? xctConst(0n) : xcaAlu2(fam, a, b));
   const st1 = ((al_truthy(ext) && (d === 31n)) ? xcbSet(st, 31n, r) : xcaWz(st, d, r, xcbFresh(idx)));
   if (al_eq(op, sym("subs-r"))) {
-    const va0 = ((n === 31n) ? null : xcbVn(st1, n));
+    const va0 = (((n === 31n) || (d === n)) ? null : xcbVn(st, n));
     const needVn = (al_bool((!(n === 31n))) && (al_bool((!(d === n))) && al_bool((va0 === null))));
     const va = (al_truthy(needVn) ? xcbFresh(idx) : va0);
     const st2 = (al_truthy(needVn) ? xcbSetVn(st1, n, a, va) : st1);
@@ -447,7 +447,7 @@ export function xcaStepAddi(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
   )));
   if (al_truthy(fl)) {
     const rn = nth(2n, ins);
-    const va0 = xcbVn(st1, rn);
+    const va0 = (((rn === 31n) || (d === rn)) ? null : xcbVn(st, rn));
     const needVn = (
       al_truthy(subP)
         ? (al_bool((!(rn === 31n))) && (al_bool((!(d === rn))) && al_bool((va0 === null))))
@@ -1898,13 +1898,18 @@ export function xcaSimdOpP(op: unknown): boolean {
 }
 
 /**
- * Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
- * x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
- * and flags public.
+ * Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+ * parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
  */
-export function xcaEntryState(avs: readonly unknown[]): unknown {
+export function xcaEntryState(avs: readonly unknown[], ps: unknown): unknown {
   const regs = xcaEntryPubLoop(0n, new Map());
-  const regs2 = xcbBindArgRegs(regs, [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n], avs);
+  const regs2 = xcbBindTypedArgs(
+    regs,
+    [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n],
+    [32n, 33n, 34n, 35n, 36n, 37n, 38n, 39n],
+    ps,
+    avs
+  );
   return [
     mapPut(mapPut(mapPut(regs2, 27n, xctHpEntryAv()), 28n, xcaTcAv()), 31n, xctMk(null, 0n, 0n, null, null, null, 0n)),
     [null, null, null],

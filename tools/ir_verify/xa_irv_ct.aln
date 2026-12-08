@@ -1136,14 +1136,37 @@
         ((fx> n 40) (put c2 "viol" (cons (cat "[B] " lbl ": interprocedural taint rounds did not converge (fail closed)") (get c2 "viol"))))
         (t (xcb-rounds c2 lbl st (fx+ n 1)))))))
 
-;; Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
-;; extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
-;; of inline-allocated objects, every other register public, rsp at offset 0.
-(def xcb-entry-state ((avs list))
+;; True when AIR-L parameter descriptor p has floating-point type f64 or f32 (passed in xmm/v registers).
+(def xcb-fp-param-p (p) -> bool
+  (let ((ty (if (and (pairp p) (pairp (cdr p))) (xav-air-type-str (nth 1 p)) "unknown")))
+    (or (equal ty "f64") (equal ty "f32"))))
+
+;; Bind argument values into GPRs (grs) and FP registers (frs) according to AIR-L parameter types ps
+;; (or positionally into grs when ps is nil, for raw MIR tests without AIR-L).
+(def xcb-bind-typed-args ((regs xct-amap) (grs list) (frs list) ps (avs list)) -> xct-amap
+  (cond
+    ((null avs) regs)
+    ((and (pairp ps) (xcb-fp-param-p (car ps)))
+     (if (null frs) regs
+       (xcb-bind-typed-args (put regs (car frs) (car avs)) grs (cdr frs) (cdr ps) (cdr avs))))
+    ((null grs) regs)
+    (t (xcb-bind-typed-args (put regs (car grs) (car avs)) (cdr grs) frs (if (pairp ps) (cdr ps) nil) (cdr avs)))))
+
+;; True when any parameter in ps has type f64/f32 and exceeds the register-passed FP or GPR argument count.
+(def xcb-mixed-overflow-p (ps (nreg i64) (ng i64) (nf i64)) -> bool
+  (cond
+    ((null ps) (or (fx> nf 8) (and (fx> nf 0) (fx> ng nreg))))
+    ((xcb-fp-param-p (car ps)) (xcb-mixed-overflow-p (cdr ps) nreg ng (fx+ nf 1)))
+    (t (xcb-mixed-overflow-p (cdr ps) nreg (fx+ ng 1) nf))))
+
+;; Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
+;; parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0.
+(def xcb-entry-state ((avs list) ps)
   (let* ((regs (xav-list-fold (lambda ((acc xct-amap) (r i64)) -> xct-amap (put acc r (xct-pub))) (map)
                               (list 0 1 2 3 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)))
          (argr (list 7 6 2 1 8 9))
-         (regs2 (xcb-bind-arg-regs regs argr avs)))
+         (fpr (list 16 17 18 19 20 21 22 23))
+         (regs2 (xcb-bind-typed-args regs argr fpr ps avs)))
     (vec (put (put regs2 12 (xct-hp-entry-av)) 4 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
 
 ;; Place argument values into argument registers.
@@ -1179,16 +1202,20 @@
             ((and (not (null by-air)) (not (fx= (xav-list-len labels) (xav-list-len lnames))))
              (values nil (cat "AIR-L/MIR function count mismatch (" (str (xav-list-len lnames)) " vs " (str (xav-list-len labels))
                               "): cannot map " want " to its MIR label") nil))
+            ((and (not (null f)) (xcb-mixed-overflow-p (nth 2 f) (xcb-nreg arch) 0 0))
+             (values nil (cat want ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)") nil))
             ((and (xav-list-any-p (lambda (i) -> bool (fx>= i (xcb-nreg arch))) idxs) (or (null f) (not (xcb-gpr-params-p (nth 2 f)))))
              (values nil (cat want ": secret parameter index >= " (str (xcb-nreg arch))
                               " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)") nil))
             ((xav-list-any-p (lambda (i) -> bool (fx>= i (xav-list-len kinds))) idxs)
              (values nil (cat want ": secret parameter index out of range") nil))
             (t
-             (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (xct-new-ctx declass) "mfns" mfns) "mnames" mnames) "rt" rt-tbls) "gs" (map)) arch))))
+             (let ((c0 (xct-hp-init (xcb-arch-ctx (put (put (put (put (xct-new-ctx declass) "mfns" mfns) "mnames" mnames) "rt" rt-tbls) "gs" (map)) arch)))
+                   (ps (if (null f) nil (nth 2 f))))
                (bind (c1a avs) (xct-entry-args-loop c0 kinds 0 idxs ovr nil)
                  (let* ((c1 (xcb-seed-extra-args c1a avs 0 (xcb-nreg arch)))
-                        (viols (reverse (get (xcb-rounds c1 lbl (xcb-seed-tc-args (if (equal arch "a64") (xca-entry-state avs) (xcb-entry-state avs)) avs 0 (xcb-nreg arch)) 0) "viol"))))
+                        (est (if (equal arch "a64") (xca-entry-state avs ps) (xcb-entry-state avs ps)))
+                        (viols (reverse (get (xcb-rounds c1 lbl (xcb-seed-tc-args est avs 0 (xcb-nreg arch)) 0) "viol"))))
                    (values (null viols) (if (null viols) "OK" (car viols)) viols)))))))))))
 
 ;; Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).

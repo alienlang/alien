@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 135 fns, 0 structs | 3 effectful]
+# [Alien pure view (python) | 138 fns, 0 structs | 3 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1778,10 +1778,38 @@ def xcb_rounds(c: XaiCfgMap, lbl: str, st, n: int) -> XaiCfgMap:
     else:
         return xcb_rounds(c2, lbl, st, al_wrap((n + 1)))
 
-# Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
-# extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
-# of inline-allocated objects, every other register public, rsp at offset 0.
-def xcb_entry_state(avs: list[Any]):
+# True when AIR-L parameter descriptor p has floating-point type f64 or f32 (passed in xmm/v registers).
+def xcb_fp_param_p(p) -> bool:
+    ty = (xav_air_type_str(nth(1, p)) if (pairp(p) and pairp(tail(p))) else "unknown")
+    return (al_equal(ty, "f64") or al_equal(ty, "f32"))
+
+# Bind argument values into GPRs (grs) and FP registers (frs) according to AIR-L parameter types ps
+# (or positionally into grs when ps is nil, for raw MIR tests without AIR-L).
+def xcb_bind_typed_args(regs: XctAmap, grs: list[Any], frs: list[Any], ps, avs: list[Any]) -> XctAmap:
+    if (avs is None):
+        return regs
+    elif (pairp(ps) and al_truthy(xcb_fp_param_p(head(ps)))):
+        if (frs is None):
+            return regs
+        else:
+            return xcb_bind_typed_args(map_put(regs, head(frs), head(avs)), grs, tail(frs), tail(ps), tail(avs))
+    elif (grs is None):
+        return regs
+    else:
+        return xcb_bind_typed_args(map_put(regs, head(grs), head(avs)), tail(grs), frs, (tail(ps) if pairp(ps) else None), tail(avs))
+
+# True when any parameter in ps has type f64/f32 and exceeds the register-passed FP or GPR argument count.
+def xcb_mixed_overflow_p(ps, nreg: int, ng: int, nf: int) -> bool:
+    if (ps is None):
+        return (al_bool((nf > 8)) or (al_bool((nf > 0)) and al_bool((ng > nreg))))
+    elif al_truthy(xcb_fp_param_p(head(ps))):
+        return xcb_mixed_overflow_p(tail(ps), nreg, ng, al_wrap((nf + 1)))
+    else:
+        return xcb_mixed_overflow_p(tail(ps), nreg, al_wrap((ng + 1)), nf)
+
+# Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
+# parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0.
+def xcb_entry_state(avs: list[Any], ps):
     regs = xav_list_fold(
         (lambda acc, r: map_put(acc, r, xct_pub())),
         {},
@@ -1820,7 +1848,8 @@ def xcb_entry_state(avs: list[Any]):
         ]
     )
     argr = [7, 6, 2, 1, 8, 9]
-    regs2 = xcb_bind_arg_regs(regs, argr, avs)
+    fpr = [16, 17, 18, 19, 20, 21, 22, 23]
+    regs2 = xcb_bind_typed_args(regs, argr, fpr, ps, avs)
     return [
         map_put(map_put(regs2, 12, xct_hp_entry_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
         [None, None, None],
@@ -1869,6 +1898,8 @@ def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap
         return (None, (("MIR function not found: " + want) if (rerr is None) else rerr), None)
     elif ((not (by_air is None)) and (not al_num_eq(xav_list_len(labels), xav_list_len(lnames)))):
         return (None, ("AIR-L/MIR function count mismatch (" + str(xav_list_len(lnames)) + " vs " + str(xav_list_len(labels)) + "): cannot map " + want + " to its MIR label"), None)
+    elif ((not (f is None)) and al_truthy(xcb_mixed_overflow_p(nth(2, f), xcb_nreg(arch), 0, 0))):
+        return (None, (want + ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), None)
     elif (al_truthy(xav_list_any_p((lambda i: al_bool((i >= xcb_nreg(arch)))), idxs)) and
         ((f is None) or (not al_truthy(xcb_gpr_params_p(nth(2, f)))))):
         return (None, (want + ": secret parameter index >= " + str(xcb_nreg(arch)) + " without integer-only AIR-L parameters (stack-passed arguments are not modeled at Level B)"), None)
@@ -1876,9 +1907,11 @@ def xcb_check_mir(lmod, mir: list[Any], want: str, idxs: list[Any], ovr: XctAmap
         return (None, (want + ": secret parameter index out of range"), None)
     else:
         c0 = xct_hp_init(xcb_arch_ctx(map_put(map_put(map_put(map_put(xct_new_ctx(declass), "mfns", mfns), "mnames", mnames), "rt", rt_tbls), "gs", {}), arch))
+        ps = (None if (f is None) else nth(2, f))
         c1a, avs = xct_entry_args_loop(c0, kinds, 0, idxs, ovr, None)
         c1 = xcb_seed_extra_args(c1a, avs, 0, xcb_nreg(arch))
-        viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args((xca_entry_state(avs) if al_equal(arch, "a64") else xcb_entry_state(avs)), avs, 0, xcb_nreg(arch)), 0)).get("viol"))
+        est = (xca_entry_state(avs, ps) if al_equal(arch, "a64") else xcb_entry_state(avs, ps))
+        viols = reverse((xcb_rounds(c1, lbl, xcb_seed_tc_args(est, avs, 0, xcb_nreg(arch)), 0)).get("viol"))
         return (al_bool((viols is None)), ("OK" if (viols is None) else head(viols)), viols)
 
 # Number of register-passed integer arguments: six on x86-64 (rdi..r9), eight on AArch64 (x0..x7).

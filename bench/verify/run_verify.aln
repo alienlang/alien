@@ -8639,7 +8639,7 @@
          (names (rv-lean-file-imports raw)))
     (cond
       ((not (eq (car fresh) 'ok)) fresh)
-      ((null (rv-crypto-any-import-p names)) (cons 'ok nil))
+      ((null (rv-crypto-any-import-p names)) (cons 'ok (list (cons "LEAN_PATH" snap-dir))))
       (t
        (let ((b (rv-crypto-build-imports root names snap-dir lean-bin (map)
                                          (if (null self-entry) nil (list (at self-entry 0))))))

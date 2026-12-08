@@ -185,9 +185,9 @@ export function xclSet(st: unknown, k: bigint, v: bigint): unknown {
   return [i64VecSet(al_at(st, 0n), k, v), al_at(st, 1n)];
 }
 
-/** Value of frame cell c (never written cells are public). */
+/** Value of frame cell c (never-written cells are secret fail-closed). */
 export function xclCget(st: unknown, c: bigint): bigint {
-  return al_map_get_or(al_at(st, 1n), c, 1n);
+  return al_map_get_or(al_at(st, 1n), c, 2n);
 }
 
 /** State with frame cell c set to v. */
@@ -380,7 +380,7 @@ export function xclLoad(st: unknown, ea: unknown, w: bigint, pubm: boolean): big
       }
     }
   } else if ((k === 1n)) {
-    return xclNorm(xclCallJoin(st, mapKeys(al_at(st, 1n)), 1n));
+    return 2n;
   } else if (((k === 2n) || (k === 4n) || al_truthy(pubm))) {
     return 1n;
   } else {
@@ -424,7 +424,10 @@ export function xclCellV(v: bigint, o: bigint, lo: bigint, w: bigint): bigint {
   }
 }
 
-/** Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v, others join it. */
+/**
+ * Store v over bytes [lo, hi + w): cells fully covered by an exact (lo = hi) store take v; weak stores join into
+ * already-written cells and record only secrets into previously unwritten cells (preserving unwritten-read secrecy).
+ */
 export function xclCstore(st: unknown, c: bigint, ce: bigint, lo: bigint, end: bigint, v: bigint, strong: boolean): unknown {
   if ((c > ce)) {
     return st;
@@ -432,7 +435,9 @@ export function xclCstore(st: unknown, c: bigint, ce: bigint, lo: bigint, end: b
     const o = xclCoff(c);
     const full = (al_truthy(strong) ? (al_bool((o >= lo)) && al_bool((al_wrap((o + 4n)) <= end))) : null);
     const cv = xclCellV(v, o, lo, al_wrap((end - lo)));
-    return xclCstore(xclCput(st, c, (al_truthy(full) ? cv : xclJoin(xclCget(st, c), xclNorm(v)))), al_wrap((c + 1n)), ce, lo, end, v, strong);
+    const nv = xclNorm(v);
+    const st1 = (al_truthy(full) ? xclCput(st, c, cv) : ((al_at(st, 1n)).has(c) ? xclCput(st, c, xclJoin(xclCget(st, c), nv)) : ((nv === 2n) ? xclCput(st, c, 2n) : st)));
+    return xclCstore(st1, al_wrap((c + 1n)), ce, lo, end, v, strong);
   }
 }
 
@@ -542,7 +547,10 @@ export function xclFinish(st: unknown, ins: unknown, v: bigint, av: unknown, err
   return cons(xclCmpSlots(head(r), ins, fk), ((tail(r) === null) ? errs : cons(tail(r), errs)));
 }
 
-/** Value read through the load operand of ins (or `none` when it has none), with a secret-address error. */
+/**
+ * Value read through the load operand of ins (or `none` when it has none), failing closed on secret-indexed
+ * addresses and (for secret-bearing leaves, pubm=nil) stack loads at or above the entry stack pointer.
+ */
 export function xclMload(st: unknown, ins: unknown, pubm: boolean): [bigint, unknown] {
   const mem = al_at(ins, 4n);
   if (((mem === null) || (al_at(mem, 4n) === 2n))) {
@@ -551,8 +559,12 @@ export function xclMload(st: unknown, ins: unknown, pubm: boolean): [bigint, unk
     const ea = xclEa(st, mem);
     if ((al_at(ea, 0n) === 5n)) {
       return cons(2n, "secret-indexed memory access");
+    } else if (((!al_truthy(pubm)) &&
+      (al_at(ea, 0n) === 0n) &&
+      (al_wrap((al_at(ea, 2n) + al_at(mem, 3n))) > 0n))) {
+      return cons(2n, "stack load above the entry stack pointer");
     } else {
-      return cons(xclLoad(st, ea, al_at(mem, 3n), pubm), null);
+      return cons((al_truthy(pubm) ? 1n : xclLoad(st, ea, al_at(mem, 3n), pubm)), null);
     }
   }
 }
@@ -674,7 +686,7 @@ export function xclStep(st: unknown, ins: unknown, av: unknown): unknown {
   const pubm = al_at(av, 3n);
   const ml = xclMload(st, ins, pubm);
   const lv = ml[0];
-  const err = al_or(ml[1], () => al_or(xclSaddrErr(st, ins), () => xclA64FrameErr(st, ins, av)));
+  const err = al_or(xclA64FrameErr(st, ins, av), () => al_or(ml[1], () => xclSaddrErr(st, ins)));
   const e0 = ((err === null) ? null : [err]);
   const sv = xclJkeys(st, al_at(ins, 3n), ((lv === -1n) ? -1n : lv));
   const gv = ((sv === -1n) ? 1n : sv);
@@ -834,7 +846,7 @@ export function xclCcVerdict(cx: unknown, i: bigint, ins: unknown, st: unknown, 
 
 /**
  * Check that a conditional branch tests public data, or directly tests a declared OR fold / vptest verdict.
- * AArch64 requires a full-register zero test with no edge bypassing the fold. Returns (pair cx verdict-p).
+ * Both x86-64 (jz/jnz only) and AArch64 (cbz/cbnz only) require a zero test with no edge bypassing the fold.
  */
 export function xclCondChk(cx: unknown, i: bigint, ins: unknown, st: unknown, prev: unknown): unknown {
   const fk = al_at((cx.get("av") ?? null), 1n);
@@ -845,8 +857,19 @@ export function xclCondChk(cx: unknown, i: bigint, ins: unknown, st: unknown, pr
     al_truthy(al_at(prev, 7n)) &&
     al_truthy(member(key, al_at(prev, 2n))) &&
     (al_at((cx.get("pol") ?? null), 1n) > 0n) &&
-    ((!(al_equal((cx.get("arch") ?? null), "aarch64"))) ||
-      (al_truthy(member(al_at(ins, 9n), [10n, 11n])) && (!(cx.get("lead") ?? null).has(i)))) &&
+    al_truthy((
+      al_equal((cx.get("arch") ?? null), "aarch64")
+        ? (
+          al_truthy(member(al_at(ins, 9n), [10n, 11n]))
+            ? al_bool((!(cx.get("lead") ?? null).has(i)))
+            : null
+        )
+        : (
+          al_truthy(member(al_at(ins, 9n), [5n, 6n]))
+            ? al_bool((!(cx.get("lead") ?? null).has(i)))
+            : null
+        )
+    )) &&
     al_truthy(xclCcVerdict(cx, i, ins, st, key)))) {
     return cons(mapPut(cx, "vd", mapPut((cx.get("vd") ?? null), i, true)), true);
   } else {
@@ -1497,7 +1520,7 @@ export function xclVd(ins: unknown): unknown {
   return vecSet(ins, 7n, true);
 }
 
-/** Condition class of x86 condition code cc for compare refinement. */
+/** Condition class of x86 condition code cc for compare refinement (1..4) and verdict zero-test (5=jz, 6=jnz). */
 export function xclX86Cls(cc: bigint): bigint {
   if ((cc === 2n)) {
     return 1n;
@@ -1507,6 +1530,10 @@ export function xclX86Cls(cc: bigint): bigint {
     return 3n;
   } else if ((cc === 7n)) {
     return 4n;
+  } else if ((cc === 4n)) {
+    return 5n;
+  } else if ((cc === 5n)) {
+    return 6n;
   } else {
     return 0n;
   }
@@ -1614,7 +1641,7 @@ export function xclX86Alu(code: string, p0: bigint, q: bigint, end: bigint, pf: 
             ? xclEop(n, 0n, mr, [ek], w, true, true, [80n], xclAluSs(k, [gk]), nm)
             : xclEop(n, 0n, mr, [ek], w, true, null, [gk, 80n], xclAluSs(k, [gk]), nm)
         );
-        if ((al_truthy(r3) && (k === 1n) && (!(gk === ek)))) {
+        if ((al_truthy(r3) && (k === 1n) && (w === 8n) && (!(gk === ek)))) {
           return xclVd(ins);
         } else {
           return ins;

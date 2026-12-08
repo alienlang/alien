@@ -343,7 +343,7 @@ def xca_step_alu(c: XaiCfgMap, st, ins, idx: int):
         else xca_wz(st, d, r, xcb_fresh(idx))
     )
     if al_eq(op, sym("subs-r")):
-        va0 = (None if al_num_eq(n, 31) else xcb_vn(st1, n))
+        va0 = (None if (al_num_eq(n, 31) or al_num_eq(d, n)) else xcb_vn(st, n))
         need_vn = (
             al_bool((not al_num_eq(n, 31))) and
             (al_bool((not al_num_eq(d, n))) and al_bool((va0 is None)))
@@ -385,7 +385,7 @@ def xca_step_addi(c: XaiCfgMap, st, ins, idx: int):
     )))
     if al_truthy(fl):
         rn = nth(2, ins)
-        va0 = xcb_vn(st1, rn)
+        va0 = (None if (al_num_eq(rn, 31) or al_num_eq(d, rn)) else xcb_vn(st, rn))
         need_vn = (
             (
                 al_bool((not al_num_eq(rn, 31))) and
@@ -1220,12 +1220,11 @@ def xca_simd_op_p(op) -> bool:
         lambda: (lambda __xar_k: (True if al_equal(__xar_k, sym("fmov-dd")) or al_equal(__xar_k, sym("fmov-dx")) or al_equal(__xar_k, sym("fmov-xd")) or al_equal(__xar_k, sym("fmov-ss")) or al_equal(__xar_k, sym("fmov-sx")) or al_equal(__xar_k, sym("fmov-xs")) or al_equal(__xar_k, sym("cnt-8b")) or al_equal(__xar_k, sym("addv-8b")) or al_equal(__xar_k, sym("v-add")) or al_equal(__xar_k, sym("v-sub")) or al_equal(__xar_k, sym("v-mul")) or al_equal(__xar_k, sym("v-mla")) or al_equal(__xar_k, sym("v-smin")) or al_equal(__xar_k, sym("v-smax")) or al_equal(__xar_k, sym("v-cmeq")) or al_equal(__xar_k, sym("v-cmgt")) or al_equal(__xar_k, sym("v-orr")) or al_equal(__xar_k, sym("v-and")) or al_equal(__xar_k, sym("v-eor")) or al_equal(__xar_k, sym("v-bsl")) or al_equal(__xar_k, sym("v-mov")) or al_equal(__xar_k, sym("v-sxtl")) or al_equal(__xar_k, sym("v-ushr")) or al_equal(__xar_k, sym("v-usra")) or al_equal(__xar_k, sym("v-addv")) or al_equal(__xar_k, sym("v-sminv")) or al_equal(__xar_k, sym("v-smaxv")) or al_equal(__xar_k, sym("v-addp-d")) or al_equal(__xar_k, sym("v-dup-gpr")) or al_equal(__xar_k, sym("v-dup-elt")) or al_equal(__xar_k, sym("v-dup-s")) or al_equal(__xar_k, sym("v-dup-d")) or al_equal(__xar_k, sym("v-movi0")) or al_equal(__xar_k, sym("v-umov-b")) or al_equal(__xar_k, sym("v-umov-h")) or al_equal(__xar_k, sym("v-umov-s")) or al_equal(__xar_k, sym("v-umov-d")) or al_equal(__xar_k, sym("v-smov-b")) or al_equal(__xar_k, sym("v-smov-h")) or al_equal(__xar_k, sym("v-smov-s")) or al_equal(__xar_k, sym("v-rev32")) or al_equal(__xar_k, sym("v-sha256h")) or al_equal(__xar_k, sym("v-sha256h2")) or al_equal(__xar_k, sym("v-sha256su0")) or al_equal(__xar_k, sym("v-sha256su1")) else None))(op)
     )
 
-# Entry register file: secret arguments in x0..x7, every other register public, x28 the thread control block,
-# x27 the pinned heap pointer (a public pointer into the "hp" region of inline-allocated objects), sp at offset 0
-# and flags public.
-def xca_entry_state(avs: list[Any]):
+# Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
+# parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+def xca_entry_state(avs: list[Any], ps):
     regs = xca_entry_pub_loop(0, {})
-    regs2 = xcb_bind_arg_regs(regs, [0, 1, 2, 3, 4, 5, 6, 7], avs)
+    regs2 = xcb_bind_typed_args(regs, [0, 1, 2, 3, 4, 5, 6, 7], [32, 33, 34, 35, 36, 37, 38, 39], ps, avs)
     return [
         map_put(map_put(map_put(regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(None, 0, 0, None, None, None, 0)),
         [None, None, None],

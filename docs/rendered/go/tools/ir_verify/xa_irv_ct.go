@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 135 fns, 0 structs | 3 effectful]
+// [Alien pure view (go) | 138 fns, 0 structs | 3 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2436,10 +2436,56 @@ func xcbRounds(c XaiCfgMap, lbl string, st any, n int64) XaiCfgMap {
 	}
 }
 
-// Entry register file: secret arguments in rdi, rsi, rdx, rcx, r8, r9 (later arguments are seeded into the
-// extra-argument words by xcb-seed-extra-args), the pinned heap pointer r12 a public pointer into the "hp" region
-// of inline-allocated objects, every other register public, rsp at offset 0.
-func xcbEntryState(avs []any) any {
+// True when AIR-L parameter descriptor p has floating-point type f64 or f32 (passed in xmm/v registers).
+func xcbFpParamP(p any) bool {
+	ty := func() any { if (pairp(p) && pairp(alTail(p))) { return xavAirTypeStr(nth(1, p)) }; return "unknown" }()
+	return (alEqual(ty, "f64") || alEqual(ty, "f32"))
+}
+
+// Bind argument values into GPRs (grs) and FP registers (frs) according to AIR-L parameter types ps
+// (or positionally into grs when ps is nil, for raw MIR tests without AIR-L).
+func xcbBindTypedArgs(regs XctAmap, grs []any, frs []any, ps any, avs []any) XctAmap {
+	if (avs == nil) {
+		return regs
+	} else if (pairp(ps) && alTruthy(xcbFpParamP(alHead(ps)))) {
+		if (frs == nil) {
+			return regs
+		} else {
+			return xcbBindTypedArgs(
+				alPut(regs, alHead(frs), alHead(avs)),
+				grs,
+				alTail(frs),
+				alTail(ps),
+				alTail(avs),
+			)
+		}
+	} else if (grs == nil) {
+		return regs
+	} else {
+		return xcbBindTypedArgs(
+			alPut(regs, alHead(grs), alHead(avs)),
+			alTail(grs),
+			frs,
+			func() any { if pairp(ps) { return alTail(ps) }; return nil }(),
+			alTail(avs),
+		)
+	}
+}
+
+// True when any parameter in ps has type f64/f32 and exceeds the register-passed FP or GPR argument count.
+func xcbMixedOverflowP(ps any, nreg int64, ng int64, nf int64) bool {
+	if (ps == nil) {
+		return ((nf > 8) || ((nf > 0) && (ng > nreg)))
+	} else if alTruthy(xcbFpParamP(alHead(ps))) {
+		return xcbMixedOverflowP(alTail(ps), nreg, ng, alWrap((nf + 1)))
+	} else {
+		return xcbMixedOverflowP(alTail(ps), nreg, alWrap((ng + 1)), nf)
+	}
+}
+
+// Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
+// parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0.
+func xcbEntryState(avs []any, ps any) any {
 	regs := xavListFold(
 		func(acc XctAmap, r int64) XctAmap {
 			return alNarrow[XctAmap](alPut(acc, r, xctPub()))
@@ -2480,7 +2526,8 @@ func xcbEntryState(avs []any) any {
 		},
 	)
 	argr := []any{7, 6, 2, 1, 8, 9}
-	regs2 := xcbBindArgRegs(regs, argr, avs)
+	fpr := []any{16, 17, 18, 19, 20, 21, 22, 23}
+	regs2 := xcbBindTypedArgs(regs, argr, fpr, ps, avs)
 	return []any{
 		alPut(alPut(regs2, 12, xctHpEntryAv()), 4, xctMk(nil, 0, 0, nil, nil, nil, 0)),
 		[]any{nil, nil, nil},
@@ -2581,6 +2628,8 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 		return alValues(nil, func() any { if (rerr == nil) { return alCat("MIR function not found: ", want) }; return rerr }(), nil)
 	} else if ((!(byAir == nil)) && (!(xavListLen(labels) == xavListLen(lnames)))) {
 		return alValues(nil, alCat("AIR-L/MIR function count mismatch (", alStr(xavListLen(lnames)), " vs ", alStr(xavListLen(labels)), "): cannot map ", want, " to its MIR label"), nil)
+	} else if ((!(f == nil)) && alTruthy(xcbMixedOverflowP(nth(2, f), xcbNreg(arch), 0, 0))) {
+		return alValues(nil, alCat(want, ": mixed FP/GPR signature overflows register arguments (not modeled at Level B)"), nil)
 	} else if (alTruthy(xavListAnyP(
 			func(i any) bool {
 				return (i >= xcbNreg(arch))
@@ -2603,21 +2652,11 @@ func xcbCheckMir(lmod any, mir []any, want string, idxs []any, ovr XctAmap, decl
 				arch,
 			),
 		)
+		ps := func() any { if (f == nil) { return nil }; return nth(2, f) }()
 		c1a, avs := xctEntryArgsLoop(c0, kinds, 0, idxs, ovr, nil)
 		c1 := xcbSeedExtraArgs(c1a, avs, 0, xcbNreg(arch))
-		viols := reverse(
-			alGet(xcbRounds(
-				c1,
-				lbl,
-				xcbSeedTcArgs(
-					func() any { if alEqual(arch, "a64") { return xcaEntryState(avs) }; return xcbEntryState(avs) }(),
-					avs,
-					0,
-					xcbNreg(arch),
-				),
-				0,
-			), "viol"),
-		)
+		est := func() any { if alEqual(arch, "a64") { return xcaEntryState(avs, ps) }; return xcbEntryState(avs, ps) }()
+		viols := reverse(alGet(xcbRounds(c1, lbl, xcbSeedTcArgs(est, avs, 0, xcbNreg(arch)), 0), "viol"))
 		return alValues((viols == nil), func() any { if (viols == nil) { return "OK" }; return alHead(viols) }(), viols)
 	}
 }
