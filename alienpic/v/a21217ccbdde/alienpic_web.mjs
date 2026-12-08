@@ -1,7 +1,7 @@
 import { AlienWebHost } from "./am_web_host.mjs";
 import { AlienWebNativeRegistry, installStandardServices, scanFlatJson } from "./am_web_native.mjs";
 const M = (n) => document.querySelector(`meta[name="${n}"]`)?.content || "";
-const E = (d, t, c, x) => { const e = d.createElement(t); if (c) e.className = c; if (x !== undefined) e.textContent = x; return e; };
+const E = (d, t, c, x) => { const e = d.createElement(t); if (c) e.className = c; if (x != null) e.textContent = x; return e; };
 export function createOfflineStore(st, k = "alienpic:offline:v1") {
  let s = { v: 1, c: 0, r: 0, q: [] };
  try { const p = JSON.parse(st?.getItem?.(k) || ""); if (p?.v === 1 && Array.isArray(p.q) && p.c >= 0) s = { v: 1, c: p.c | 0, r: p.r ? 1 : 0, q: p.q.filter((x) => x?.id) }; } catch {}
@@ -29,7 +29,7 @@ export function createWorldCardFactory(d = document) {
     pid = +m.get("post_id") | 0; sv = m.get("bookmarked") === "1";
     hT.textContent = m.get("world") || "Alien World"; hS.textContent = (m.get("author") || "@explorer") + " \u00b7 Web Native Bridge";
     "gravity atmosphere likes".split(" ").forEach((k, i) => { vs[i].textContent = m.get(k) || (i > 1 ? "0" : "--"); });
-    sb.textContent = sv ? "Saved" : "Save"; sb.className = sv ? "ap-wc-btn ap-wc-saved" : "ap-wc-btn";
+    sb.textContent = sv ? "Saved" : "Save"; sb.className = "ap-wc-btn" + (sv ? " ap-wc-saved" : "");
    },
    setFrame(w, h) { r.style.width = w + "px"; r.style.height = h + "px"; },
    destroy() { r.replaceChildren(); },
@@ -68,7 +68,7 @@ export function installDeviceShell({ doc: d = document, win: w = window, mount: 
  const bs = [], setMode = (x) => {
   const k = x === "android" || x === "full" ? x : "ios";
   st.className = "ap-s ap-" + k.slice(0, 2); st.dataset.amPlatform = k; m.dataset.amPlatform = k === "full" ? "ios" : k;
-  bs.forEach((b) => { const on = b.dataset.os === k; b.className = on ? "ap-sw ap-sw-on" : "ap-sw"; b.setAttribute("aria-pressed", String(on)); });
+  bs.forEach((b) => { const on = b.dataset.os === k; b.className = "ap-sw" + (on ? " ap-sw-on" : ""); b.setAttribute("aria-pressed", "" + on); });
   onSwitch?.(k);
  };
  for (const [k, l] of [["ios", "iOS 26"], ["android", "Android 15"], ["full", "Full"]]) {
@@ -92,7 +92,7 @@ export async function bootAlienPic() {
  let h = null; const vp = () => h?.viewport(), off = createOfflineStore(w.localStorage);
  installDeviceShell({ doc: d, win: w, mount: m, onSwitch: vp });
  h = createAlienPicHost({ wasm, mount: m, assetBase: M("alienpic-assets") }); h.offline = off;
- on("resize", vp); on("resize", vp, w.visualViewport); on("scroll", vp, w.visualViewport);
+ for (const t of [w, w.visualViewport]) on("resize", vp, t); on("scroll", vp, w.visualViewport);
  on("popstate", (e) => h.modal?.pop(e)); on("pageshow", (e) => e.persisted && h.modal?.resume()); on("online", () => off.replay(() => true));
  const ro = w.ResizeObserver && m ? new w.ResizeObserver(vp) : null; ro?.observe(m);
  const od = h.destroy.bind(h); h.destroy = () => { ro?.disconnect(); ac.abort(); od(); };
