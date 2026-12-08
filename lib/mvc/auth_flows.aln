@@ -443,9 +443,14 @@
   (def- user-of ((a AuthRt) (uid i64)) -> (res/Result mf/UserRow i64) (!io !actors)
     (match (as/st-user (st a) uid) ((res/Ok u) (res/Ok u)) ((res/Err _) (res/Err 503))))
 
-  ;; Rows of an ordered uid index (credentials or recovery codes), at most limit.
-  (def- rows-of-uid ((a AuthRt) (off i64) (idx str) (uid i64) (limit i64)) -> (list dbt/DbRow) (!io !actors)
-    (match (as/st-index (st a) (mdl/SubIndexRangeAsc (tid a off) idx (dbt/DbInt uid) (dbt/DbInt uid) limit)) ((res/Ok rs) rs) ((res/Err _) nil)))
+  ;; Maximum WebAuthn passkeys registered per user (matches the 32-entry excludeCredentials/allowCredentials cap).
+  (def- MAX-PASSKEYS () -> i64 32)
+
+  ;; Rows of an ordered uid index (credentials or recovery codes), at most limit; Err 503 on storage failure.
+  (def- rows-of-uid ((a AuthRt) (off i64) (idx str) (uid i64) (limit i64)) -> (res/Result (list dbt/DbRow) i64) (!io !actors)
+    (match (as/st-index (st a) (mdl/SubIndexRangeAsc (tid a off) idx (dbt/DbInt uid) (dbt/DbInt uid) limit))
+      ((res/Ok rs) (res/Ok rs))
+      ((res/Err _) (res/Err 503))))
 
   ;; Credential ids of a row list (suspended ones only when susp).
   (def- cred-ids ((rs (list dbt/DbRow)) (susp bool) (acc (list str))) -> (list str)
@@ -522,18 +527,21 @@
   (struct Attempt (f ac/Factor) (plan mf/Plan) (lk as/LkRetry))
 
   ;; Evaluate a recovery code after the charge: every current-generation row compared (no early exit); Ok the refunded
-  ;; user CAS with the matched row's pinned delete; Err 401 (no match, malformed) or 500 (11 rows: invariant).
+  ;; user CAS with the matched row's pinned delete; Err 401 (no match, malformed), 500 (11 rows: invariant), or 503.
   (def- rc-eval ((a AuthRt) (u mf/UserRow) (x i64) (code str) (now-ms i64)) -> (res/Result Attempt i64) (!io !actors)
-    (let* ((uid (mf/userrow-uid u)) (rs (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11)) (nc (mf/rc-normalize code)))
-      (cond
-        ((fx>= (len rs) 11) (res/Err 500))
-        ((null nc) (res/Err 401))
-        (t (let* ((rows (mf/rc-rows-of rs nil)) (pk (mf/rc-match (authrt-keys a) uid (mf/userrow-rcgen u) rows nc)))
-             (if (fx< pk 0) (res/Err 401)
-               (res/Ok (make-attempt (ac/make-factor 'recovery "" nil nil)
-                         (mf/plan-merge (user-cas a u (u-fail u (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x now-ms)))
-                           (del-codes a (keep-pk rs pk nil) (mf/plan-empty)))
-                         (as/LkRc uid (mf/userrow-ver u) (mf/userrow-rcgen u) pk)))))))))
+    (let ((uid (mf/userrow-uid u)) (nc (mf/rc-normalize code)))
+      (match (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11)
+        ((res/Err e) (res/Err e))
+        ((res/Ok rs)
+         (cond
+           ((fx>= (len rs) 11) (res/Err 500))
+           ((null nc) (res/Err 401))
+           (t (let* ((rows (mf/rc-rows-of rs nil)) (pk (mf/rc-match (authrt-keys a) uid (mf/userrow-rcgen u) rows nc)))
+                (if (fx< pk 0) (res/Err 401)
+                  (res/Ok (make-attempt (ac/make-factor 'recovery "" nil nil)
+                            (mf/plan-merge (user-cas a u (u-fail u (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x now-ms)))
+                              (del-codes a (keep-pk rs pk nil) (mf/plan-empty)))
+                            (as/LkRc uid (mf/userrow-ver u) (mf/userrow-rcgen u) pk)))))))))))
 
   ;; The rows of rs whose pk is pk.
   (def- keep-pk ((rs (list dbt/DbRow)) (pk i64) (acc (list dbt/DbRow))) -> (list dbt/DbRow)
@@ -647,13 +655,14 @@
     (match (as/st-slot (st a) (sid-of ctx))
       ((res/Err _) (res/Err 503))
       ((res/Ok slot)
-       (let ((rec (if (null slot) nil (mf/slotobs-first slot))) (uid (uid-of ctx)) (ep (mvc/sessiondata-epoch (sdata ctx))))
-         (match (ac/auth-transition (pol a) (ac/StAuthenticated 1) (ac/EvStepUp rec f))
-           ((ac/NxMarker asr)
-            (match (rotate a ctx uid ep nil nil (list (vec "stepup-ok" uid ep (ac/auth-factor-encode f asr) 300)) extra lk)
-              ((res/Err e) (res/Err e))
-              ((res/Ok s2) (res/Ok (rotated s2 (cat ",\"assurance\":" (str asr) ",\"class\":" (json/quote-str (str (ac/factor-class f)))))))))
-           (_ (res/Err 401)))))))
+       (if (and (not (null slot)) (mf/slotobs-revoked slot)) (res/Err 401)
+         (let ((rec (if (null slot) nil (mf/slotobs-first slot))) (uid (uid-of ctx)) (ep (mvc/sessiondata-epoch (sdata ctx))))
+           (match (ac/auth-transition (pol a) (ac/StAuthenticated 1) (ac/EvStepUp rec f))
+             ((ac/NxMarker asr)
+              (match (rotate a ctx uid ep nil nil (list (vec "stepup-ok" uid ep (ac/auth-factor-encode f asr) 300)) extra lk)
+                ((res/Err e) (res/Err e))
+                ((res/Ok s2) (res/Ok (rotated s2 (cat ",\"assurance\":" (str asr) ",\"class\":" (json/quote-str (str (ac/factor-class f)))))))))
+             (_ (res/Err 401))))))))
 
   ;; Outcome of the privilege-change protocol: Batch A and steps 2..5 done (the rotated session, nil when not rotated,
   ;; and Barrier B's epoch e'), Batch A refused before it committed, or a later step failing after Batch A committed.
@@ -782,7 +791,7 @@
                        ((res/Err e) (res/Err e))
                        ((res/Ok u2) (if (fx> (mf/userrow-ver u2) 0) (res/Ok u2) (res/Err 503))))))))
 
-  ;; POST /auth/passkey/register/begin: authenticated, through the grace row or a fresh step-up.
+  ;; POST /auth/passkey/register/begin: authenticated, through the grace row or a fresh step-up (refuses >= 32 passkeys).
   (def auth-act-passkey-register-begin ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (let ((uid (uid-of ctx)) (ep (mvc/sessiondata-epoch (sdata ctx))))
       (if (fx= uid 0) (serr 401)
@@ -793,15 +802,19 @@
              (cond
                ((null u) (serr 503))
                ((match (enroll-authority a ctx u) ((res/Err _) t) ((res/Ok _) nil)) (serr 403))
-               (t (match (ensure-user a u)
+               (t (match (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS))
                     ((res/Err e) (serr e))
-                    ((res/Ok u2)
-                     (match (wa-begin a ctx "pk-reg" uid ep)
-                       ((res/Err e) (serr e))
-                       ((res/Ok chal)
-                        (jout 200 (ac/wa-creation-options-json chal (authcfg-rp-id (authrt-cfg a)) (authcfg-rp-name (authrt-cfg a))
-                                    (mf/userrow-handle u2) (str uid) (str (authcfg-uv-policy (authrt-cfg a)))
-                                    (cred-ids (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid 32) nil nil)) nil)))))))))))))
+                    ((res/Ok creds)
+                     (if (fx>= (len creds) (MAX-PASSKEYS)) (serr 409)
+                       (match (ensure-user a u)
+                         ((res/Err e) (serr e))
+                         ((res/Ok u2)
+                          (match (wa-begin a ctx "pk-reg" uid ep)
+                            ((res/Err e) (serr e))
+                            ((res/Ok chal)
+                             (jout 200 (ac/wa-creation-options-json chal (authcfg-rp-id (authrt-cfg a)) (authcfg-rp-name (authrt-cfg a))
+                                         (mf/userrow-handle u2) (str uid) (str (authcfg-uv-policy (authrt-cfg a)))
+                                         (cred-ids creds nil nil)) nil))))))))))))))))
 
   ;; A new auth_credential row.
   (def- cred-row ((pk i64) (uid i64) (c ac/WaNewCred) (count i64) (bs bool) (susp bool) (created i64) (used i64) (ver i64)) -> dbt/DbRow
@@ -830,7 +843,7 @@
                     ((res/Err _) (serr 400))
                     ((res/Ok nc) (register-commit a ctx uid nc)))))))))))
 
-  ;; Batch A of a registration (after step 0) and the privilege-change protocol.
+  ;; Batch A of a registration (after step 0) and the privilege-change protocol; enforces the 32-passkey cap under auth_user CAS.
   (def- register-commit ((a AuthRt) (ctx mvc/MvcCtx) (uid i64) (nc ac/WaNewCred)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (match (step0 a uid)
       ((res/Err e) (serr e))
@@ -838,22 +851,30 @@
        (match (enroll-authority a ctx u)
          ((res/Err e) (serr e))
          ((res/Ok auth)
-          (if (not (mf/user-row-bump u)) (serr 503)
-            (let* ((n (u-plus-factor u 1)) (ct (tid a (mf/T-CRED)))
-                   (plan (mf/plan-merge (mf/plan-merge auth (user-cas a u n))
-                           (mf/plan-add-op (mf/plan-empty) (mf/PPut ct (cred-row 0 uid nc (ac/wanewcred-sign-count nc) (ac/wanewcred-bs nc) nil
-                                                                       (now-of ctx) 0 1) ct)))))
-              (priv-resp (privileged a ctx uid (mf/userrow-dirty n) plan t)))))))))
+          (match (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS))
+            ((res/Err e) (serr e))
+            ((res/Ok creds)
+             (cond
+               ((fx>= (len creds) (MAX-PASSKEYS)) (serr 409))
+               ((not (mf/user-row-bump u)) (serr 503))
+               (t (let* ((n (u-plus-factor u 1)) (ct (tid a (mf/T-CRED)))
+                         (plan (mf/plan-merge (mf/plan-merge auth (user-cas a u n))
+                                 (mf/plan-add-op (mf/plan-empty) (mf/PPut ct (cred-row 0 uid nc (ac/wanewcred-sign-count nc) (ac/wanewcred-bs nc) nil
+                                                                             (now-of ctx) 0 1) ct)))))
+                    (priv-resp (privileged a ctx uid (mf/userrow-dirty n) plan t))))))))))))
 
   ;; POST /auth/passkey/login/begin: discoverable (anonymous) or the second factor of a Pending login.
   (def auth-act-passkey-login-begin ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (let* ((pend (as/st-marker-ok (st a) "pending" (sid-of ctx)))
            (uid (if (null pend) 0 (mf/chalobs-uid pend))) (ep (if (null pend) 0 (mf/chalobs-epoch pend))))
-      (match (wa-begin a ctx "pk-auth" uid ep)
+      (match (if (fx= uid 0) (res/Ok nil) (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS)))
         ((res/Err e) (serr e))
-        ((res/Ok chal)
-         (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
-                     (if (fx= uid 0) nil (cred-ids (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid 32) nil nil))) nil)))))
+        ((res/Ok creds)
+         (match (wa-begin a ctx "pk-auth" uid ep)
+           ((res/Err e) (serr e))
+           ((res/Ok chal)
+            (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
+                        (if (fx= uid 0) nil (cred-ids creds nil nil))) nil)))))))
 
   ;; Assertion steps 2..5 for flow uid (0 = discoverable): credential lookup, the suspended state, uid and userHandle
   ;; checks (userHandle mandatory when need-uh or the flow names no uid) and the signature; Ok (row . assertion).
@@ -940,11 +961,14 @@
       (match (unsuspend-authority a ctx)
         ((res/Err e) (serr e))
         ((res/Ok _)
-         (match (wa-begin a ctx "pk-unsuspend" uid (mvc/sessiondata-epoch (sdata ctx)))
+         (match (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS))
            ((res/Err e) (serr e))
-           ((res/Ok chal)
-            (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
-                        (cred-ids (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid 32) t nil)) nil)))))))
+           ((res/Ok creds)
+            (match (wa-begin a ctx "pk-unsuspend" uid (mvc/sessiondata-epoch (sdata ctx)))
+              ((res/Err e) (serr e))
+              ((res/Ok chal)
+               (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
+                           (cred-ids creds t nil)) nil)))))))))
 
   ;; POST /auth/passkey/unsuspend/finish: a fresh assertion of the suspended credential, from the flow sealed for this
   ;; session's (uid, epoch), clears suspended inside Batch A with the marker pins, then the privilege-change protocol.
@@ -1046,17 +1070,19 @@
               (match (enroll-authority a ctx u)
                 ((res/Err e) (serr e))
                 ((res/Ok auth)
-                 (if (or (null codes) (not (mf/user-row-bump u))) (serr 503)
-                   (let* ((fg (fx+ (mf/userrow-fgen u) 1))
-                          (n (u-mod u e2 (fx+ (mf/userrow-tgen u) 1) m t (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x (now-ms-of ctx)) fg
-                               (if (mf/userrow-ton u) (mf/userrow-fcount u) (fx+ (mf/userrow-fcount u) 1)) gen fg nil))
-                          (plan (mf/plan-merge (mf/plan-merge auth (user-cas a u n))
-                                  (del-codes a (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11) (cdr codes))))
-                          (body (cat ",\"recovery_codes\":" (codes-json (car codes) "["))))
-                     (match (privileged a ctx uid fg plan t)
-                       ((PrivOk s2 _) (if (null s2) (jout 200 (cat "{\"ok\":true" body "}") nil) (rotated s2 body)))
-                       ((PrivPre e) (serr e))
-                       ((PrivPost e) (jout e (cat "{\"ok\":false,\"repair_pending\":true" body "}") nil)))))))))))
+                 (match (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11)
+                   ((res/Err e) (serr e))
+                   ((res/Ok old-rcs)
+                    (if (or (null codes) (not (mf/user-row-bump u))) (serr 503)
+                      (let* ((fg (fx+ (mf/userrow-fgen u) 1))
+                             (n (u-mod u e2 (fx+ (mf/userrow-tgen u) 1) m t (mf/lockout-refund (authsvc-mfa (authrt-svc a)) x (now-ms-of ctx)) fg
+                                  (if (mf/userrow-ton u) (mf/userrow-fcount u) (fx+ (mf/userrow-fcount u) 1)) gen fg nil))
+                             (plan (mf/plan-merge (mf/plan-merge auth (user-cas a u n)) (del-codes a old-rcs (cdr codes))))
+                             (body (cat ",\"recovery_codes\":" (codes-json (car codes) "["))))
+                        (match (privileged a ctx uid fg plan t)
+                          ((PrivOk s2 _) (if (null s2) (jout 200 (cat "{\"ok\":true" body "}") nil) (rotated s2 body)))
+                          ((PrivPre e) (serr e))
+                          ((PrivPost e) (jout e (cat "{\"ok\":false,\"repair_pending\":true" body "}") nil)))))))))))))
 
   ;; POST /auth/mfa/verify: complete a Pending login with a TOTP or recovery code (charged first; a mistyped code
   ;; keeps pending; a lockout denial deletes it and answers 429).
@@ -1075,22 +1101,25 @@
   ;; inserts ten new ones under the marker pins.
   (def auth-act-recovery-regenerate ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (let ((uid (uid-of ctx)))
-      (match (user-of a uid)
-        ((res/Err e) (serr e))
-        ((res/Ok u)
-         (if (or (fx= uid 0) (fx= (mf/userrow-fcount u) 0)) (serr 403)
-           (match (as/st-sens-pins (st a) (sdata ctx) 2 (now-of ctx))
-             ((res/Err e) (serr e))
-             ((res/Ok pf)
-              (let* ((gen (fx+ (mf/userrow-rcgen u) 1)) (codes (gen-codes a uid gen 0 nil (mf/plan-empty))))
-                (if (null codes) (serr 503)
-                  (let* ((n (u-mod u (mf/userrow-totp u) (mf/userrow-tgen u) (mf/userrow-tlast u) (mf/userrow-ton u) (mf/userrow-fail u)
-                              (mf/userrow-fgen u) (mf/userrow-fcount u) gen (mf/userrow-dirty u) (mf/userrow-enroll u)))
-                         (plan (mf/plan-merge (mf/plan-merge (car pf) (user-cas a u n))
-                                 (del-codes a (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11) (cdr codes)))))
-                    (match (as/st-finish-run (st a) plan)
-                      ((res/Err e) (serr (as/st-sens-status e)))
-                      ((res/Ok _) (jout 200 (cat "{\"ok\":true,\"recovery_codes\":" (codes-json (car codes) "[") "}") nil)))))))))))))
+      (if (fx= uid 0) (serr 403)
+        (match (user-of a uid)
+          ((res/Err e) (serr e))
+          ((res/Ok u)
+           (if (fx= (mf/userrow-fcount u) 0) (serr 403)
+             (match (as/st-sens-pins (st a) (sdata ctx) 2 (now-of ctx))
+               ((res/Err e) (serr e))
+               ((res/Ok pf)
+                (match (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11)
+                  ((res/Err e) (serr e))
+                  ((res/Ok old-rcs)
+                   (let* ((gen (fx+ (mf/userrow-rcgen u) 1)) (codes (gen-codes a uid gen 0 nil (mf/plan-empty))))
+                     (if (or (null codes) (not (mf/user-row-bump u))) (serr 503)
+                       (let* ((n (u-mod u (mf/userrow-totp u) (mf/userrow-tgen u) (mf/userrow-tlast u) (mf/userrow-ton u) (mf/userrow-fail u)
+                                   (mf/userrow-fgen u) (mf/userrow-fcount u) gen (mf/userrow-dirty u) (mf/userrow-enroll u)))
+                              (plan (mf/plan-merge (mf/plan-merge (car pf) (user-cas a u n)) (del-codes a old-rcs (cdr codes)))))
+                         (match (as/st-finish-run (st a) plan)
+                           ((res/Err e) (serr (as/st-sens-status e)))
+                           ((res/Ok _) (jout 200 (cat "{\"ok\":true,\"recovery_codes\":" (codes-json (car codes) "[") "}") nil))))))))))))))))
 
   ;; POST /auth/factor/remove (kind=totp, or kind=passkey with cred=<pk>): an assurance-2 step-up; the last factor is
   ;; kept under require-mfa; when factor-count reaches 0 the recovery codes go in the same batch (after step 0).
@@ -1113,14 +1142,17 @@
            (totp (and (equal kind "totp") (mf/userrow-ton u)))
            (fc (fx- (mf/userrow-fcount u) 1)) (fg (fx+ (mf/userrow-fgen u) 1)) (zero (fx= fc 0)))
       (if (or (not (or totp (and (not (null cr)) (fx= (mf/dv-int cr (mf/CC-UID)) uid)))) (not (mf/user-row-bump u))) (serr 400)
-        (let* ((n (u-mod u (if totp "" (mf/userrow-totp u)) (if totp (fx+ (mf/userrow-tgen u) 1) (mf/userrow-tgen u)) (mf/userrow-tlast u)
-                    (if totp nil (mf/userrow-ton u)) (mf/userrow-fail u) fg fc (if zero (fx+ (mf/userrow-rcgen u) 1) (mf/userrow-rcgen u)) fg
-                    (mf/userrow-enroll u)))
-               (p0 (mf/plan-merge pins (user-cas a u n)))
-               (p1 (if (null cr) p0 (mf/plan-add-op (mf/plan-add-pre p0 (mf/make-ppre ct (dbt/dbrow-pk cr) (mf/dv-int cr (mf/CC-VER)) -1 (dbt/DbNull)))
-                                      (mf/PDel ct (dbt/dbrow-pk cr)))))
-               (p2 (if zero (del-codes a (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11) p1) p1)))
-          (priv-resp (privileged a ctx uid fg p2 t))))))
+        (match (if zero (rows-of-uid a (mf/T-RC) "auth_recovery_uid" uid 11) (res/Ok nil))
+          ((res/Err e) (serr e))
+          ((res/Ok old-rcs)
+           (let* ((n (u-mod u (if totp "" (mf/userrow-totp u)) (if totp (fx+ (mf/userrow-tgen u) 1) (mf/userrow-tgen u)) (mf/userrow-tlast u)
+                       (if totp nil (mf/userrow-ton u)) (mf/userrow-fail u) fg fc (if zero (fx+ (mf/userrow-rcgen u) 1) (mf/userrow-rcgen u)) fg
+                       (mf/userrow-enroll u)))
+                  (p0 (mf/plan-merge pins (user-cas a u n)))
+                  (p1 (if (null cr) p0 (mf/plan-add-op (mf/plan-add-pre p0 (mf/make-ppre ct (dbt/dbrow-pk cr) (mf/dv-int cr (mf/CC-VER)) -1 (dbt/DbNull)))
+                                         (mf/PDel ct (dbt/dbrow-pk cr)))))
+                  (p2 (if zero (del-codes a old-rcs p1) p1)))
+             (priv-resp (privileged a ctx uid fg p2 t))))))))
 
   ;; Decimal pk of a form value (0 when malformed).
   (def- str->int-or ((s str)) -> i64
@@ -1135,11 +1167,14 @@
   (def auth-act-stepup-begin ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcResp (!io !actors !try !fs-ro)
     (let ((uid (uid-of ctx)))
       (if (fx= uid 0) (serr 401)
-        (match (wa-begin a ctx "pk-stepup" uid (mvc/sessiondata-epoch (sdata ctx)))
+        (match (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid (MAX-PASSKEYS))
           ((res/Err e) (serr e))
-          ((res/Ok chal)
-           (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
-                       (cred-ids (rows-of-uid a (mf/T-CRED) "auth_credential_uid" uid 32) nil nil)) nil))))))
+          ((res/Ok creds)
+           (match (wa-begin a ctx "pk-stepup" uid (mvc/sessiondata-epoch (sdata ctx)))
+             ((res/Err e) (serr e))
+             ((res/Ok chal)
+              (jout 200 (ac/wa-request-options-json chal (authcfg-rp-id (authrt-cfg a)) (str (authcfg-uv-policy (authrt-cfg a)))
+                          (cred-ids creds nil nil)) nil))))))))
 
   ;; POST /auth/stepup/finish: kind=passkey (an assertion of the user's credential), totp or recovery (charged
   ;; first); row 4 decides the marker's assurance and the rotation writes it for the new sid.
@@ -1179,6 +1214,7 @@
       (cond
         ((null p) (serr 404))
         ((not (or link (equal intent "") (equal intent "login"))) (serr 400))
+        ((and (not link) (fx> uid 0)) (serr 409))
         (t (let ((m (if link (link-marker a ctx uid) nil)))
              (cond
                ((and link (null m)) (serr 403))

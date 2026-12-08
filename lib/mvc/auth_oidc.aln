@@ -203,9 +203,9 @@
   ;; through the app hook, or refuse with an HTTP status.
   (data OidcLink (LnLogin (uid i64)) (LnLinkSession (uid i64)) (LnTryEmail) (LnCreate) (LnRefuse (status i64)))
 
-  ;; The decision table: login + identity logs in; link links to the session (409 for another uid's identity);
-  ;; login without identity tries the email owner only for an authoritative issuer, a verified email and an
-  ;; allowlisted tenant, and otherwise asks create-account.
+  ;; The decision table: login requires an anonymous session (409 when authenticated); login + identity logs in; link
+  ;; links to the session (409 for another uid's identity); login without identity tries the email owner only for an
+  ;; authoritative issuer, a verified email and an allowlisted tenant, and otherwise asks create-account.
   (def oidc-link-decision ((intent sym) (identity-uid (? i64)) (session-uid i64) (authoritative bool) (verified bool)
                            (tenant-ok bool) (has-email bool)) -> OidcLink
     (cond
@@ -214,6 +214,7 @@
              ((null identity-uid) (LnLinkSession session-uid))
              ((fx= identity-uid session-uid) (LnLogin session-uid))
              (t (LnRefuse 409))))
+      ((fx> session-uid 0) (LnRefuse 409))
       ((not (null identity-uid)) (LnLogin identity-uid))
       ((and authoritative verified tenant-ok has-email) (LnTryEmail))
       (t (LnCreate))))
@@ -244,8 +245,9 @@
       (and (car parsed) (mapp (cdr parsed))
            (let ((ks (get (cdr parsed) "keys"))) (and (vecp ks) (kid-loop (erase ks) 0 kid))))))
 
-  ;; True iff some key object of ks from i has kid.
+  ;; True iff some key object of ks from i carries an explicit string kid equal to kid.
   (def- (kid-loop v) ((ks (vec v)) (i i64) (kid str)) -> bool
     (and (fx< i (len ks))
-         (or (let ((k (at ks i))) (and (mapp k) (equal (json/get-str k "kid" "") kid)))
+         (or (let ((k (at ks i)))
+               (and (mapp k) (let ((kv (get k "kid"))) (and (stringp kv) (equal (erase kv) kid)))))
              (kid-loop ks (fx+ i 1) kid)))))
