@@ -224,6 +224,7 @@ static float rs_uniform(uint32_t i) { return (float)(rs_random(i) >> 8) * (1.0f 
 static uint16_t rs_bf16(float x) {
     uint32_t bits;
     memcpy(&bits, &x, sizeof(bits));
+    if ((bits & UINT32_C(0x7fffffff)) > UINT32_C(0x7f800000)) return UINT16_C(0x7fff);
     return (uint16_t)((bits + UINT32_C(0x7fff) + ((bits >> 16) & 1)) >> 16);
 }
 
