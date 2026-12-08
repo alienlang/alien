@@ -967,6 +967,7 @@ def xa_air_rt_w1d_aead_gcm_sw():
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("h"), 16],
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("ej0"), 16],
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("ks"), 16],
+                    [sym("call-void"), "rt_w1d_aead_zero_buf", sym("x"), 16],
                     [sym("ret"), sym("ok")]
                 ]
             ]
