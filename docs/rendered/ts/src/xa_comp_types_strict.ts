@@ -1218,7 +1218,7 @@ export function xaGtypEvalVecrefSlot(hn: unknown, arg0: unknown, idx: unknown, t
   } else if ((stringp(t0) && al_truthy(xaTypIsStructP(t0)))) {
     const tm = xaSbGetVal((" ?typmeta:" + al_sub(t0, 7n, al_len(t0))), st0);
     if (((!(tm === null)) && (nth(3n, tm) === null) && (idx <= xaListLen(nth(2n, tm))))) {
-      return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), null, st0, null), dyn1);
+      return cons(xaGtypRawEval(nth((idx - 1n), nth(2n, tm)), xaGtypTmOwnTmap(tm), st0, null), dyn1);
     } else {
       return xaGtypNomAtType(t0, idx, tm, st0, dyn1);
     }

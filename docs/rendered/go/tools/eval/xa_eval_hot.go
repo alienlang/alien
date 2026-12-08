@@ -347,7 +347,7 @@ func xaeXatPrescanDef(f any, smap any) any {
 			return smap
 		} else {
 			low := stringDowncase(alStr(fname))
-			tpset := func() any { if pairp(hdr) { return xaeXatHdrTpsetLoop(alTail(hdr), map[any]any{}) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
+			tpset := func() any { if pairp(hdr) { return xaeXatHdrTpsetLoop(alTail(hdr), map[any]any{}) }; return xaeImplicitTpset(smap) }()
 			after := alTail(alTail(alTail(f)))
 			hasRet := (pairp(after) &&
 				symbolp(alHead(after)) &&
@@ -467,7 +467,7 @@ func xaeXatAuditTopDef(f any, smap any) any {
 	} else {
 		args := alTail(f)
 		hinfo := xaeParseFnHdr(alHead(args))
-		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
+		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return xaeImplicitTpset(smap) }()
 		effset := alAt(hinfo, 4)
 		params := alHead(alTail(args))
 		after := alTail(alTail(args))
@@ -986,7 +986,7 @@ func xaeEvalDefForm(args any, lenv any, genv any) (any, any) {
 		_sh := xaeT18bChkHdrShorthand(alHead(args), alStr(fname), smap)
 		_cns := xaeValidateConstraints(cns, alStr(fname), smap)
 		_wcns := xaeT18bValidateWhereCons(wcons, alStr(fname), alAt(hinfo, 2), alAt(hinfo, 4), smap)
-		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return alMapGetOr(smap, alSym("__all_tparams"), map[any]any{}) }()
+		tpset := func() any { if pairp(alHead(args)) { return alAt(hinfo, 2) }; return xaeImplicitTpset(smap) }()
 		effset := alAt(hinfo, 4)
 		pinfo := xaeParseParamsWithReqs(alHead(alTail(args)), "defun", smap, tpset, effset)
 		params := alAt(pinfo, 0)

@@ -1014,14 +1014,16 @@ xae_smv_domains(Raws, Tps, Targs) ->
     end.
 
 %% Mirrors xa-mac-mat-resolve: (data-record . type-args) for a column type naming a declared ADT; a type parameter
-%% (any generic struct/data tparam or the definition's own), a builtin, a struct, an alias-wrapped `(struct Name)` or an
-%% unknown (0) type is an open domain (nil).
+%% (the definition's own, or a generic struct/data tparam no declared nullary type of the same name shadows), a builtin,
+%% a struct, an alias-wrapped `(struct Name)` or an unknown (0) type is an open domain (nil).
 xae_smv_resolve(Rt, Tbl, Fntps) ->
     case (Rt =:= nil orelse Rt =:= []) of
         true -> nil;
         false -> case is_atom(Rt) of
             true -> S = string:lowercase(al_str(Rt)),
-            case (maps:is_key(S, maps:get(" tp", Tbl, nil)) orelse maps:is_key(S, Fntps)) of
+            case ((maps:is_key(S, maps:get(" tp", Tbl, nil)) andalso
+                    (not (maps:get(("n:" ++ S), Tbl, nil) =:= 0))) orelse
+                maps:is_key(S, Fntps)) of
                 true -> nil;
                 false ->
                     D = maps:get(("d:" ++ S), Tbl, nil),

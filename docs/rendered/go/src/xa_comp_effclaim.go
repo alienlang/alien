@@ -366,22 +366,24 @@ func xaGtypVecrefNegChk(hn any, t0 any, idx any, state any, res any) any {
 // (type metadata `tm`): a slot of an ADT owing a negative effect obligation is the closed union of that slot over
 // the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
 func xaGtypNomAtType(t0 any, idx any, tm any, st0 any, dyn1 any) any {
-	nt := func() any { if ((!(tm == nil)) && alTruthy(nth(3, tm)) && alTruthy(xaGtypNomNegclaimP(t0, alHead(dyn1)))) { return xaGtypAdtHeldSlots(nth(2, tm), idx, st0, nil) }; return nil }()
+	nt := func() any { if ((!(tm == nil)) && alTruthy(nth(3, tm)) && alTruthy(xaGtypNomNegclaimP(t0, alHead(dyn1)))) { return xaGtypAdtHeldSlots(nth(2, tm), idx, xaGtypTmOwnTmap(tm), st0, nil) }; return nil }()
 	return alCons(func() any { if (nt == nil) { return xaGtypNormBase(xaTypStField(t0, idx, st0)) }; return xaGtypMkOr(nt) }(), dyn1)
 }
 
-// Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
-func xaGtypAdtHeldSlots(vars any, idx any, st0 any, acc any) any {
+// Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+// parameters read through `tmap`.
+func xaGtypAdtHeldSlots(vars any, idx any, tmap any, st0 any, acc any) any {
 	if (vars == nil) {
 		return reverse(acc)
 	} else if ((pairp(alHead(vars)) == nil) || (xaListLen(alTail(alHead(vars))) < idx)) {
-		return xaGtypAdtHeldSlots(alTail(vars), idx, st0, acc)
+		return xaGtypAdtHeldSlots(alTail(vars), idx, tmap, st0, acc)
 	} else {
 		return xaGtypAdtHeldSlots(
 			alTail(vars),
 			idx,
+			tmap,
 			st0,
-			alCons(xaGtypRawEval(nth((idx - 1), alTail(alHead(vars))), nil, st0, nil), acc),
+			alCons(xaGtypRawEval(nth((idx - 1), alTail(alHead(vars))), tmap, st0, nil), acc),
 		)
 	}
 }

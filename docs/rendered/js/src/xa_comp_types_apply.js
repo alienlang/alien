@@ -504,11 +504,14 @@ function xaGtypTmapNames(tmap) {
 }
 
 /**
- * The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
- * own explicit `(def (name tp ...) ...)` parameters.
+ * Fresh variables for the type parameters a polymorphic function's signature `(rawps rawret)` mentions: its own
+ * explicit `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type
+ * shadows (or that it uses as a length or row variable).
  */
-function xaGtypFnTparamSet(fn, st0) {
-  return xaStrListToAvl(xaSbGetVal((" ?gfntp:" + fn), st0), xaSbGetVal(" ?all_tparams", st0));
+function xaGtypFnTparamTmap(fn, rawps, rawret, st0) {
+  const sig = [rawps, rawret];
+  const fr = xaGtypFreshTmapLoop(sig, xaStrListToAvl(xaSbGetVal((" ?gfntp:" + fn), st0), null), null, 0n, null);
+  return head(xaGtypFreshTmapLoop(sig, xaSbGetVal(" ?all_tparams", st0), head(fr), tail(fr), st0));
 }
 
 /**
@@ -645,8 +648,7 @@ function xaGtypFlagCandsIdx(names, funs, st0, gidx, grtbl, decl, acc) {
     if (((ghit === null) || (raw === null) || (nth(3n, (funs.get(fn) ?? null)) === null))) {
       return xaGtypFlagCandsIdx(tail(names), funs, st0, gidx, grtbl, decl, acc);
     } else {
-      const alltp = xaGtypFnTparamSet(fn, st0);
-      const qs = xaGtypTmapNames(head(xaGtypFreshTmapLoop([raw], alltp, null, 0n)));
+      const qs = xaGtypTmapNames(xaGtypFnTparamTmap(fn, (al_truthy(decl) ? null : raw), (al_truthy(decl) ? raw : null), st0));
       const c = (
         (qs === null)
           ? null
@@ -820,7 +822,7 @@ function xaGtypGenUnionFitsP(ms, spec, dyn) {
       const alltp = al_vec_ref(spec, 6n);
       const st0 = al_vec_ref(spec, 11n);
       const fr0 = xaGtypFreshFromList(fntps, null, tail(dyn));
-      const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0));
+      const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0), st0);
       const tmap1 = head(fr);
       const dyn1 = cons(head(dyn), tail(fr));
       const iptypes0 = xaGtypRawList(rawps, tmap1, st0, null);
@@ -869,7 +871,7 @@ function xaGtypGenUnionEval(ms, spec, state, dyn, acc) {
     const dm = xaGtypDeref(head(ms), head(dyn));
     const av = [dm];
     const fr0 = xaGtypFreshFromList(fntps, null, tail(dyn));
-    const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0));
+    const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0), st0);
     const tmap1 = head(fr);
     const dyn1 = cons(head(dyn), tail(fr));
     const iptypes0 = xaGtypRawList(rawps, tmap1, st0, null);
@@ -1239,7 +1241,7 @@ function xaGtypApcvGen(hn, args_orig, arg_vals, env, state, dyn, argc, ghit, grh
     const fneff = xaSbGetVal((" ?gfneff:" + hn), st0);
     const fr0 = xaGtypFreshFromList(fntps, null, tail(dyn));
     const alltp = xaSbGetVal(" ?all_tparams", st0);
-    const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0));
+    const fr = xaGtypFreshTmapLoop([rawps, rawret], alltp, head(fr0), tail(fr0), st0);
     const tmap1 = head(fr);
     const dyn1 = cons(head(dyn), tail(fr));
     const iptypes0 = xaGtypRawList(rawps, tmap1, st0, null);

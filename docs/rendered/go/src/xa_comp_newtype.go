@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 152 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 153 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1346,9 +1346,26 @@ func xaNtCastType(args any) any {
 	}
 }
 
-// Nominal (or base) code a cast evaluates to, normalized through stypes `st`.
-func xaNtCastCode(args any, st any) any {
-	return xaNormTypeIn(xaNtCastType(args), st, true, nil, true)
+// Nominal (or base) code a cast evaluates to, normalized through stypes `st` in the scope of the enclosing generated
+// helper `fn`: its own header parameters erase to `any` even where a declared nullary type shares one's name.
+func xaNtCastCode(args any, st any, fn any) any {
+	tps := xaNtFnPlainTps(fn, st)
+	return xaNormTypeIn(
+		xaNtCastType(args),
+		st,
+		true,
+		func() any { if (tps == nil) { return nil }; return xaStrListToAvl(tps, nil) }(),
+		true,
+	)
+}
+
+// Plain (non-effect) explicit header parameters of function `fn` (` ?gfntp:<fn>`), or nil.
+func xaNtFnPlainTps(fn any, st any) any {
+	if ((st == nil) || (stringp(fn) == nil)) {
+		return nil
+	} else {
+		return xaNtPlainTps(xaSbGetVal(alCat(" ?gfntp:", fn), st), nil)
+	}
 }
 
 // Canonical disjointness class of a mono code: `"*"` overlaps every class.
@@ -1937,9 +1954,17 @@ func xaNtStripStructPfx(s any, acc any) any {
 	}
 }
 
-// Generic term of a cast's quoted raw type.
+// Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
+// parameters read as their rigid skolems even where a declared nullary type shares one's name.
 func xaNtGcastTerm(args any, state any) any {
-	return xaGtypRawEval(xaNtCastType(args), nil, alVecRef(state, 3), nil)
+	st0 := alVecRef(state, 3)
+	tps := xaNtFnPlainTps(alVecRef(state, 0), st0)
+	return xaGtypRawEval(
+		xaNtCastType(args),
+		func() any { if (tps == nil) { return nil }; return xaGtypSkolemTmap(tps, nil) }(),
+		st0,
+		nil,
+	)
 }
 
 // True for the internal unique wrapper `(__xa_ntu RawNominal BaseBang)`.

@@ -1346,12 +1346,14 @@ func xaGtypEffTpChkCall(hn any, tps any, tmap any, state any, dyn any) any {
 }
 
 // Re-checks generic `hn` (`xa-gtyp-eff-tp-recheck`) with its type parameters `bound` marked claiming (`neg` nil) or
-// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading. Returns
+// as owing a negative obligation (`neg` t), unless all of them are already active for `hn` in that reading; a length
+// or row variable instantiated under `xa-gtyp-lr-key` is marked by its own name, the one its body reads. Returns
 // `dyn`, its work clock advanced in a sandbox.
-func xaGtypEffTpRecheckIf(hn any, frec any, ghit any, bound any, neg any, state any, dyn any) any {
-	if (bound == nil) {
+func xaGtypEffTpRecheckIf(hn any, frec any, ghit any, bound0 any, neg any, state any, dyn any) any {
+	if (bound0 == nil) {
 		return dyn
 	} else {
+		bound := xaGtypLrPlainList(bound0, nil)
 		prev := xaSbGetVal(
 			alCat(func() any { if alTruthy(neg) { return " ?effntp-active:" }; return " ?efftp-active:" }(), hn),
 			alVecRef(state, 3),

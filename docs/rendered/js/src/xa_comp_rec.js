@@ -335,7 +335,7 @@ function xaRecTparamP(low, tpctx) {
       ? (
         ((!(nth(2n, tpctx) === null)) && (!(xaSbHasP(low, nth(2n, tpctx)) === null)))
           ? true
-          : (al_truthy(nth(3n, tpctx)) ? xaAllTparamsHasP(low, nth(0n, tpctx), nth(1n, tpctx)) : null)
+          : (al_truthy(nth(3n, tpctx)) ? xaAllTparamsTypeP(low, nth(0n, tpctx), nth(1n, tpctx)) : null)
       )
       : null
   );

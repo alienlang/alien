@@ -279,7 +279,7 @@ func xaeT12LenSymP(x any) bool {
 
 // Rejects a symbolic length index that no enclosing generic header declares, so a typo never erases silently.
 func xaeT12ChkLenvarScope(x any, tpset any, texpr any) any {
-	if (alTruthy(xaeT12LenSymP(x)) && (!(alHas(tpset, stringDowncase(alStr(x)))))) {
+	if (alTruthy(xaeT12LenSymP(x)) && (!(alTruthy(xaeLrTpP(tpset, stringDowncase(alStr(x))))))) {
 		return xaeRaise(alCat("Type error: undeclared length variable ", stringDowncase(alStr(x)), " in ", xaeFormatSexp(texpr)))
 	} else {
 		return true

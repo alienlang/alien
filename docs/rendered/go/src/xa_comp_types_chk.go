@@ -2194,7 +2194,7 @@ func xaGtypBuildMono(ks any, gidx any, tpidx any, efidx any, alltp any, st0 any,
 				alPut(acc, fn, []any{xaListLen(rawps), rawps, nil, nil, nil, true}),
 			)
 		} else if ((!(alltp == nil)) &&
-			(!(alHead(xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, nil, 0)) == nil))) {
+			(!(alHead(xaGtypFreshTmapLoop([]any{rawps, rawret}, alltp, nil, 0, st0)) == nil))) {
 			return xaGtypBuildMono(alTail(ks), gidx, tpidx, efidx, alltp, st0, acc)
 		} else {
 			iptypes := xaGtypRawList(rawps, nil, st0, nil)

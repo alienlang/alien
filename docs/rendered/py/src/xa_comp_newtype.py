@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1010,9 +1010,24 @@ def xa_nt_cast_type(args):
     else:
         return a
 
-# Nominal (or base) code a cast evaluates to, normalized through stypes `st`.
-def xa_nt_cast_code(args, st):
-    return xa_norm_type_in(xa_nt_cast_type(args), st, True, None, True)
+# Nominal (or base) code a cast evaluates to, normalized through stypes `st` in the scope of the enclosing generated
+# helper `fn`: its own header parameters erase to `any` even where a declared nullary type shares one's name.
+def xa_nt_cast_code(args, st, fn):
+    tps = xa_nt_fn_plain_tps(fn, st)
+    return xa_norm_type_in(
+        xa_nt_cast_type(args),
+        st,
+        True,
+        (None if (tps is None) else xa_str_list_to_avl(tps, None)),
+        True
+    )
+
+# Plain (non-effect) explicit header parameters of function `fn` (` ?gfntp:<fn>`), or nil.
+def xa_nt_fn_plain_tps(fn, st):
+    if ((st is None) or (stringp(fn) is None)):
+        return None
+    else:
+        return xa_nt_plain_tps(xa_sb_get_val((" ?gfntp:" + fn), st), None)
 
 # Canonical disjointness class of a mono code: `"*"` overlaps every class.
 def xa_nt_code_cls_of(c):
@@ -1505,9 +1520,17 @@ def xa_nt_strip_struct_pfx(s, acc):
     else:
         return xa_nt_strip_struct_pfx(al_sub(s, (i + 7), al_len(s)), (acc + al_sub(s, 0, i)))
 
-# Generic term of a cast's quoted raw type.
+# Generic term of a cast's quoted raw type, in the scope of the enclosing generated helper: its own header
+# parameters read as their rigid skolems even where a declared nullary type shares one's name.
 def xa_nt_gcast_term(args, state):
-    return xa_gtyp_raw_eval(xa_nt_cast_type(args), None, state[3], None)
+    st0 = state[3]
+    tps = xa_nt_fn_plain_tps(state[0], st0)
+    return xa_gtyp_raw_eval(
+        xa_nt_cast_type(args),
+        (None if (tps is None) else xa_gtyp_skolem_tmap(tps, None)),
+        st0,
+        None
+    )
 
 # True for the internal unique wrapper `(__xa_ntu RawNominal BaseBang)`.
 def xa_nt_ntu_p(t0):

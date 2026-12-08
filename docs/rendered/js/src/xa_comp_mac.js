@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 197 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2852,6 +2852,28 @@ function xaAllTparamsHasP(low, stbl, isstypes) {
   }
 }
 
+/**
+ * Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+ * mention of it in a type position is that declared type.
+ */
+function xaTparamShadowedP(low, stbl, isstypes) {
+  const td = xaLookupTdeclInfo(low, stbl, isstypes);
+  return (al_bool((!(td === null))) && al_equal(nth(1n, td), 0n));
+}
+
+/**
+ * `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+ * outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+ * `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+ */
+function xaAllTparamsTypeP(low, stbl, isstypes) {
+  return (
+    al_truthy(xaAllTparamsHasP(low, stbl, isstypes))
+      ? al_bool((xaTparamShadowedP(low, stbl, isstypes) === null))
+      : null
+  );
+}
+
 /** Pushes type arguments onto an explicit validation worklist tagged with `intarg` context. */
 function xaPushTargsTag(xs, tag, stk) {
   if ((xs === null)) {
@@ -2951,7 +2973,7 @@ function xaIsTypeExprLoop(stk, stbl, isstypes, tpset, allow_alltp, strict) {
         }
       } else if (((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null)))) {
         return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
-      } else if ((al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes)))) {
+      } else if ((al_truthy(allow_alltp) && al_truthy(xaAllTparamsTypeP(s, stbl, isstypes)))) {
         return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict);
       } else {
         const td = xaLookupTdeclInfo(s, stbl, isstypes);
@@ -3137,7 +3159,7 @@ function xaNormTypeValidateCore(stk, stbl, isstypes, tpset, allow_alltp, partial
           return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
         }
       } else if ((((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null))) ||
-        (al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes))))) {
+        (al_truthy(allow_alltp) && al_truthy(xaAllTparamsTypeP(s, stbl, isstypes))))) {
         return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending);
       } else {
         const td = xaLookupTdeclInfo(s, stbl, isstypes);
@@ -3461,6 +3483,23 @@ function xaNormOrTypeIn(ms, stbl, isstypes, tpset, allow_alltp) {
   return xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, cons(null, null));
 }
 
+/**
+ * Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+ * same-named newtype must not capture inside that header's scope.
+ */
+function xaNormOwnTparamP(typ, tpset) {
+  return (
+    symbolp(typ) &&
+    (
+      al_bool((!(typ === null))) &&
+      (
+        al_bool((!(tpset === null))) &&
+        al_bool((!(xaSbHasP(stringDowncase(al_str(typ)), tpset) === null)))
+      )
+    )
+  );
+}
+
 /** Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars. */
 function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
   const resolved = (
@@ -3476,7 +3515,7 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
     return xaNormTypeIn(nth(1n, typ), stbl, isstypes, tpset, allow_alltp);
   } else if ((al_truthy(xaNtNtuP(typ)) || al_truthy(xaNtNtbP(typ)))) {
     return xaNormTypeIn(nth(1n, typ), stbl, isstypes, tpset, allow_alltp);
-  } else if ((!(xaNtCodeOfRaw(typ, stbl) === null))) {
+  } else if (((!(xaNtCodeOfRaw(typ, stbl) === null)) && (xaNormOwnTparamP(typ, tpset) === null))) {
     return xaNtNormCode(typ, stbl);
   } else if (al_truthy(xaBorTypeP(typ))) {
     return xaNormTypeIn(xaBorErase(typ), stbl, isstypes, tpset, allow_alltp);
@@ -3503,7 +3542,7 @@ function xaNormTypeIn(typ, stbl, isstypes, tpset, allow_alltp) {
   } else if (symbolp(typ)) {
     const s = stringDowncase(al_str(typ));
     if ((((!(tpset === null)) && (!(xaSbHasP(s, tpset) === null))) ||
-      (al_truthy(allow_alltp) && al_truthy(xaAllTparamsHasP(s, stbl, isstypes))))) {
+      (al_truthy(allow_alltp) && al_truthy(xaAllTparamsTypeP(s, stbl, isstypes))))) {
       return 0n;
     } else if ((al_truthy(xaNumPrimNameP(s)) &&
       ((!(xaLookupTdeclInfo(s, stbl, isstypes) === null)) || al_truthy(xaTdeclAnyP(s, stbl))))) {

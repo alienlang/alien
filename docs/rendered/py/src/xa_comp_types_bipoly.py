@@ -884,7 +884,7 @@ def xa_gtyp_fresh_uvs_cont(val, tmap, uvmap, kstk, gid):
 # Refreshes skolem `"tp"` parameters and `"uv"` variables in an inferred generic/function/nullable/values/union type at each call site.
 def xa_gtyp_fresh_uvs_eval(tp, tmap, uvmap, kstk, gid):
     if (pairp(tp) and al_equal(head(tp), "tp") and (not (tmap is None))):
-        th = (xa_avl_get(nth(1, tp), tmap) if stringp(nth(1, tp)) else None)
+        th = (xa_gtyp_lr_get(nth(1, tp), tmap) if stringp(nth(1, tp)) else None)
         return xa_gtyp_fresh_uvs_cont((tp if (th is None) else tail(th)), tmap, uvmap, kstk, gid)
     elif (pairp(tp) and al_equal(head(tp), "uv")):
         uk = str(nth(1, tp))
@@ -2630,7 +2630,7 @@ def xa_gtyp_fn_ref_type(nm, state, dyn):
         fneff = xa_sb_get_val((" ?gfneff:" + nm), st0)
         fr0 = xa_gtyp_fresh_from_list(fntps, None, tail(dyn))
         alltp = xa_sb_get_val(" ?all_tparams", st0)
-        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0))
+        fr = xa_gtyp_fresh_tmap_loop([rawps, rawret], alltp, head(fr0), tail(fr0), st0)
         tmap1 = head(fr)
         gid1 = tail(fr)
         subst1 = xa_vlu_note_tmap_names(

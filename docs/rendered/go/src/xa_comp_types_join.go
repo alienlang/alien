@@ -2983,7 +2983,7 @@ func xaGtypEvalVecref(hn any, args_orig any, arg_vals any, env any, state any, d
 		if (numberp(idx) && (idx >= 1)) {
 			tm := xaSbGetVal(alCat(" ?typmeta:", alSub(rk, 7, alLen(rk))), st0)
 			if ((!(tm == nil)) && (nth(3, tm) == nil) && (idx <= xaListLen(nth(2, tm)))) {
-				return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), nil, st0, nil), dyn1)
+				return alCons(xaGtypRawEval(nth((idx - 1), nth(2, tm)), xaGtypTmOwnTmap(tm), st0, nil), dyn1)
 			} else {
 				return alCons(xaGtypNormBase(xaTypStField(rk, idx, st0)), dyn1)
 			}

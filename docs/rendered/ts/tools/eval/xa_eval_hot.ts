@@ -222,11 +222,7 @@ export function xaeXatPrescanDef(f: unknown, smap: unknown): unknown {
       return smap;
     } else {
       const low = stringDowncase(al_str(fname));
-      const tpset = (
-        pairp(hdr)
-          ? xaeXatHdrTpsetLoop(tail(hdr), new Map())
-          : al_map_get_or(smap, sym("__all_tparams"), new Map())
-      );
+      const tpset = (pairp(hdr) ? xaeXatHdrTpsetLoop(tail(hdr), new Map()) : xaeImplicitTpset(smap));
       const after = tail(tail(tail(f)));
       const hasRet = (
         pairp(after) &&
@@ -344,7 +340,7 @@ export function xaeXatAuditTopDef(f: unknown, smap: unknown): unknown {
   } else {
     const args = tail(f);
     const hinfo = xaeParseFnHdr(head(args));
-    const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
+    const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : xaeImplicitTpset(smap));
     const effset = al_at(hinfo, 4n);
     const params = head(tail(args));
     const after = tail(tail(args));
@@ -855,7 +851,7 @@ function xaeEvalDefForm(args: unknown, lenv: unknown, genv: unknown): unknown {
     const _sh = xaeT18bChkHdrShorthand(head(args), al_str(fname), smap);
     const _cns = xaeValidateConstraints(cns, al_str(fname), smap);
     const _wcns = xaeT18bValidateWhereCons(wcons, al_str(fname), al_at(hinfo, 2n), al_at(hinfo, 4n), smap);
-    const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : al_map_get_or(smap, sym("__all_tparams"), new Map()));
+    const tpset = (pairp(head(args)) ? al_at(hinfo, 2n) : xaeImplicitTpset(smap));
     const effset = al_at(hinfo, 4n);
     const pinfo = xaeParseParamsWithReqs(head(tail(args)), "defun", smap, tpset, effset);
     const params = al_at(pinfo, 0n);

@@ -2412,7 +2412,7 @@ def xa_gtyp_eval_vecref(hn, args_orig, arg_vals, env, state, dyn):
         if (numberp(idx) and (idx >= 1)):
             tm = xa_sb_get_val((" ?typmeta:" + al_sub(rk, 7, al_len(rk))), st0)
             if ((not (tm is None)) and (nth(3, tm) is None) and (idx <= xa_list_len(nth(2, tm)))):
-                return cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), None, st0, None), dyn1)
+                return cons(xa_gtyp_raw_eval(nth((idx - 1), nth(2, tm)), xa_gtyp_tm_own_tmap(tm), st0, None), dyn1)
             else:
                 return cons(xa_gtyp_norm_base(xa_typ_st_field(rk, idx, st0)), dyn1)
         else:

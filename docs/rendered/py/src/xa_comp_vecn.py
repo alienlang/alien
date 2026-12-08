@@ -696,7 +696,7 @@ def xa_vecn_fresh_len(l, tmap, uvmap, gid):
     if al_truthy(xa_vlin_p(l)):
         return xa_vlu_fresh_len(l, tmap, uvmap, gid)
     elif (al_truthy(xa_vecn_len_rigid_p(l)) and (not (tmap is None))):
-        th = xa_avl_get(nth(1, l), tmap)
+        th = xa_gtyp_lr_get(nth(1, l), tmap)
         return [(l if (th is None) else tail(th)), uvmap, gid]
     elif al_truthy(xa_vecn_len_var_p(l)):
         uk = str(nth(1, l))

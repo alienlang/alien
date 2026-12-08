@@ -366,7 +366,7 @@ def xae_t15_validate_record(texpr, smap, tpset, effset, intarg, isb, depth: int)
         rec = xae_t15_parse_record(texpr)
         fields = al_at(rec, 1)
         rvar = al_at(rec, 2)
-        if ((not (rvar is None)) and (not (rvar in tpset))):
+        if ((not (rvar is None)) and (not al_truthy(xae_lr_tp_p(tpset, rvar)))):
             return xae_raise(("Type error: row variable " + rvar + " is not declared in the header"))
         else:
             return xae_t15_validate_rec_fields(fields, smap, tpset, effset, depth)
