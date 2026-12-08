@@ -179,7 +179,7 @@ fun xaGtypEval(expr: Any?, env: Any?, kstk: Any?, state: Any?, dyn: Any?): Any? 
                         }
                     }
                     "catch-return", "return-val" -> {
-                        return xaGtypEvalDiscardArgs(args, env, kstk, state, dyn)
+                        return xaGtypEvalEscape(hd.toString(), args, env, kstk, state, dyn)
                     }
                     else -> {
                         return xaGtypEvalElseArm(hd, args, expr, env, kstk, state, dyn)
@@ -283,7 +283,7 @@ private fun xaGtypEvalElseArm(hd: Any?, args: Any?, expr: Any?, env: Any?, kstk:
             if (pairp(lps)) {
                 error("Type error in " + state[0] + ": xa-try expects a 0-argument thunk, got " + xaListLen(lps).toString() + "-arg lambda")
             } else {
-                return xaGtypEval(args.first, env, Pair(listOf(12L, "vec", env), kstk), state, dyn)
+                return xaGtypEval(args.first, env, Pair(listOf(12L, "vec", env, "xa-try"), kstk), state, dyn)
             }
         }
         args == null -> {
@@ -370,7 +370,9 @@ fun xaGtypCont(`val`: Any?, env: Any?, kstk: Any?, state: Any?, dyn: Any?): Any?
     return xaGtypContAt(`val`, env, kstk, state, if (wlim == null) dyn else xaGtypCharge(`val`, wlim, dyn))
 }
 
-// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock.
+// Continuation dispatcher of `xa-gtyp-cont` once the sub-expression result has been charged to the work clock. A
+// kind-12 frame `(vec 12 type env hn)` takes a value that escapes into `any` (an `xa-try` thunk, the value a
+// `catch-return` or `return-val` hands over), checks it as an `any` argument of `hn` and continues with `type`.
 fun xaGtypContAt(`val`: Any?, env: Any?, kstk: Any?, state: Any?, dyn: Any?): Any? {
     if (kstk == null) {
         return Pair(`val`, dyn)
@@ -523,7 +525,7 @@ fun xaGtypContAt(`val`: Any?, env: Any?, kstk: Any?, state: Any?, dyn: Any?): An
                 return xaGtypContAt11(`val`, fr, rem, state, dyn)
             }
             12L -> {
-                return xaGtypCont(fr[1], fr[2], rem, state, dyn)
+                return xaGtypCont(fr[1], fr[2], rem, state, xaGtypChkAnyArgs(fr[3], listOf(`val`), state, dyn))
             }
             13L -> {
                 val ndone = Pair(xaGtypPrimaryType(`val`, dyn.first), fr[1])
@@ -744,6 +746,7 @@ private fun xaGtypContAt11(`val`: Any?, fr: Any?, rem: Any?, state: Any?, dyn: A
         }
         else -> {
             val _bc = xaGtrecChkBinderCast(cval, declt, dyn.first, "let binder")
+            val _nt = xaNtGchkRefined(cval, declt, state, dyn)
             val ur0 = xaGtypCompatOne(cval, declt, dyn)
             val ur = if (ur0.first != null) ur0 else xaGtypLitFit(fr[3], cval, declt, oenv, state, dyn)
             if (ur.first != null) {
@@ -780,7 +783,7 @@ fun xaGtypChkRet(expr: Any?, env: Any?, exp: Any?, state: Any?, dyn: Any?): Any?
     val er = xaGtypEval(expr, env, null, state, dyn)
     val tr = er.first
     val dyn1 = er.second
-    val _nt = if (exp == null) true else xaNtGchkRefined(tr, exp, state, dyn1)
+    val _nt = xaNtGchkRefined(tr, exp, state, dyn1)
     if (exp == null && (xaGtypEffClaimNegP(tr, dyn1.first)) == null) {
         return dyn1
     } else {
@@ -870,13 +873,15 @@ fun xaGtypChkLetBnds(bnds: Any?, isstar: Any?, oenv: Any?, cenv: Any?, state: An
 }
 
 // Checks the value of a reachable test-only `cond` clause, which is its truthy test (`t` for a catch-all keyword): the
-// test's generic type `tt` without a `(? T)` wrapper must fit `exp`; a `nil`-typed test never takes the clause.
+// test's generic type `tt` without a `(? T)` wrapper must fit `exp` (message 18 included, so an `any` test never
+// returns as a refined newtype); a `nil`-typed test never takes the clause.
 fun xaGtypChkTestOnly(tt: Any?, exp: Any?, state: Any?, dyn: Any?): Any? {
     val dt = xaGtypDeref(xaGtypPrimaryType(tt, dyn.first), dyn.first)
     if (exp == null || dt == "nil" || dt == "__err__") {
         return dyn
     } else {
         val vt = if (pairp(dt) && dt.first == "?" && pairp(dt.second)) xaGtypDeref(nth(1L, dt), dyn.first) else dt
+        val _nt = if (vt == "nil") true else xaNtGchkRefined(vt, exp, state, dyn)
         val ur = if (vt == "nil") Pair(true, dyn) else xaGtypCompatOne(vt, exp, dyn)
         if (ur.first != null) {
             return ur.second

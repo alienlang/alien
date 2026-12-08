@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 87 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 142 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -88,7 +88,8 @@ def xa_mty_legacy_inner_p(args):
     spec = xa_mty_marker_spec(args)
     return (xa_str_in(str(head(spec)), "__xa_mexh", "__xa_mdflt") if pairp(spec) else None)
 
-# Explicit-stack flattening of a type into its members: `or` and `?` are spread, `?` adds `"nil"`; `any` is nil.
+# Explicit-stack flattening of a type into its members: `or`, `?` and the two-sided fold union `("u" init ret)` (whose
+# value is either side) are spread, `?` adds `"nil"`; `any` is nil.
 def xa_mty_members_loop(stk, subst, acc):
     if (stk is None):
         return reverse(acc)
@@ -99,6 +100,8 @@ def xa_mty_members_loop(stk, subst, acc):
             return xa_mty_members_loop(cons(nth(1, d), cons("nil", rem)), subst, acc)
         elif (pairp(d) and al_equal(head(d), "or") and pairp(nth(1, d))):
             return xa_mty_members_loop(xa_append_fast(nth(1, d), rem), subst, acc)
+        elif (pairp(d) and al_equal(head(d), "u")):
+            return xa_mty_members_loop(cons(nth(1, d), cons(nth(2, d), rem)), subst, acc)
         elif al_truthy(xa_gtyp_or_member_p(d, acc)):
             return xa_mty_members_loop(rem, subst, acc)
         else:
@@ -174,29 +177,101 @@ def xa_mty_base_classes(m, st0):
     else:
         return [("K:" + m)]
 
-# Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+# Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own), member by
+# member (`xa-nt-members` spreads a nullable or union base), so a newtype over a record is a map.
 def xa_mty_nt_classes(n, st0):
-    c = xa_nte_name_code(n, st0)
-    if al_equal(c, 0):
-        return ["ANY"]
-    elif al_equal(c, 1):
-        return xa_mty_base_classes("i64", st0)
-    elif stringp(c):
-        return xa_mty_base_classes(c, st0)
-    else:
-        return ["ANY"]
+    return xa_mty_nt_cls_loop(xa_nt_members(xa_nte_name_code(n, st0)), st0, None)
 
-# Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+# Classes of erased base member codes `cs`; an unknown, parametric or compound member is `"ANY"`.
+def xa_mty_nt_cls_loop(cs, st0, acc):
+    if (cs is None):
+        return acc
+    else:
+        s = xa_mty_nt_base_str(head(cs))
+        return xa_mty_nt_cls_loop(tail(cs), st0, (cons("ANY", acc) if (s is None) else xa_append_fast(xa_mty_base_classes(s, st0), acc)))
+
+# Base-type string the class and kind tables read for one erased newtype base member (a mono code): `i64` for the
+# fixnum code, `map` for a record, `tuple` for a tuple, the kind of a length-indexed vector; nil when unknown,
+# parametric, nullable or compound.
+def xa_mty_nt_base_str(c):
+    if al_equal(c, 1):
+        return "i64"
+    elif (stringp(c) is None):
+        return None
+    elif al_truthy(xa_typ_rec_code_p(c)):
+        return "map"
+    elif al_truthy(xa_typ_is_tup_p(c)):
+        return "tuple"
+    elif al_truthy(xa_typ_is_vecn_p(c)):
+        return xa_typ_vecn_kind(c)
+    elif al_truthy(xa_typ_is_opt_p(c)):
+        return None
+    else:
+        return c
+
+# Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
+# sees the member's runtime value, so a newtype member is read through its own erased base; a base the runtime test
+# cannot check (`xa-mty-nt-test-all-p`) passes every value.
 def xa_mty_nt_may_p(n, m, cls, cx):
     c = xa_nte_name_code(n, nth(1, cx))
-    if al_equal(c, 0):
+    rm = xa_mty_nt_rt_member(m, nth(1, cx))
+    if al_truthy(xa_mty_nt_test_all_p(c)):
         return True
     elif al_equal(c, 1):
-        return xa_mty_str_may_p("i64", m, cls, cx)
+        return xa_mty_str_may_p("i64", rm, cls, cx)
+    else:
+        return xa_mty_str_may_p(c, rm, cls, cx)
+
+# True when the runtime test of a newtype over erased base code `c` (`xa-nt-rep-test`) is `t`: the base has no
+# primitive guard and is no struct or ADT (a record, tuple, `bool`, nullable, union or parametric base).
+def xa_mty_nt_test_all_p(c):
+    if al_equal(c, 1):
+        return None
     elif stringp(c):
-        return xa_mty_str_may_p(c, m, cls, cx)
+        return (
+            al_bool((xa_air_l_cmod_prim_guard_expr(sym("v"), c) is None)) and
+            al_bool((xa_typ_is_struct_p(c) is None))
+        )
     else:
         return True
+
+# Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
+# its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
+def xa_mty_nt_rt_member(m, st0):
+    if al_truthy(xa_mty_nt_member_p(m, st0)):
+        return xa_nte_name_code((xa_nt_code_name(m) if stringp(m) else nth(1, m)), st0)
+    else:
+        return m
+
+# True when a value of member `m` may carry the runtime identity of struct or ADT `nm`, the member read through its
+# runtime view (`xa-mty-nt-rt-member`) with every nullable or union member of it spread (`xa-nt-members`), so a
+# newtype over `(? Pt)` or `(or Pt str)` carries `Pt` exactly as one over `Pt` does; an unknown base (`0`, a
+# parametric one included) may carry any.
+def xa_mty_rt_nom_p(m, nm, st0):
+    return xa_mty_rt_nom_loop(xa_nt_members(xa_mty_nt_rt_member(m, st0)), nm)
+
+# True when some member code of `cs` denotes the struct or ADT `nm` or is unknown.
+def xa_mty_rt_nom_loop(cs, nm):
+    if (cs is None):
+        return None
+    elif (al_equal(head(cs), 0) or al_equal(xa_mty_nom(head(cs)), nm)):
+        return True
+    else:
+        return xa_mty_rt_nom_loop(tail(cs), nm)
+
+# True for a newtype member, a nominal code or a generic newtype term: it is erased to its base, so every test of
+# that base (a type, struct or variant pattern, a predicate) passes its values as it passes the base's own.
+def xa_mty_nt_member_p(m, st0):
+    return al_or(
+        xa_nt_code_p(m),
+        lambda: (
+            pairp(m) and
+            (
+                al_equal(head(m), "g") and
+                (stringp(nth(1, m)) and al_bool((not (xa_nt_rep(nth(1, m), st0) is None))))
+            )
+        )
+    )
 
 # Runtime classes of one member; unknown and parametric members are `"ANY"`.
 def xa_mty_classes(m, st0):
@@ -204,7 +279,7 @@ def xa_mty_classes(m, st0):
         return ["ANY"]
     elif stringp(m):
         return xa_mty_base_classes(m, st0)
-    elif (pairp(m) and al_equal(head(m), "g")):
+    elif (pairp(m) and (al_equal(head(m), "g") or al_equal(head(m), "m"))):
         nm = nth(1, m)
         if (not (xa_nt_rep(nm, st0) is None)):
             return xa_mty_nt_classes(nm, st0)
@@ -284,8 +359,9 @@ def xa_mty_sub_p(m, tm, cx):
     else:
         return al_bool((not (head(xa_gtyp_unify_one(m, tm, nth(3, cx))) is None)))
 
-# True when a type term holds an `any` (nil) or unresolved variable slot below its top level, or is a bare container
-# (`vec`, `list`, `map`, `fn`, ...) whose elements are unknown.
+# True when a type term holds an `any` (nil), heterogeneous (`"__het__"`) or unresolved variable slot below its top
+# level (a length-indexed vector's element included), or is a bare container (`vec`, `list`, `map`, `fn`, ...)
+# whose elements are unknown.
 def xa_mty_holes_p(stk, subst, n):
     if ((stk is None) or (n > 4096)):
         return None
@@ -293,10 +369,11 @@ def xa_mty_holes_p(stk, subst, n):
         d = xa_gtyp_deref(head(stk), subst)
         rem = tail(stk)
         if (pairp(d) and
-            al_truthy(xa_str_in(head(d), "g", "h")) and
+            al_truthy(xa_str_in(head(d), "g", "h", "m")) and
             pairp(tail(d)) and
             pairp(tail(tail(d)))):
-            if al_truthy(xa_mpat_member_equal_p(None, nth(2, d))):
+            if (al_truthy(xa_mpat_member_equal_p(None, nth(2, d))) or
+                al_truthy(xa_mpat_member_equal_p("__het__", nth(2, d)))):
                 return True
             else:
                 return xa_mty_holes_p(xa_append_fast(nth(2, d), rem), subst, (n + 1))
@@ -305,7 +382,12 @@ def xa_mty_holes_p(stk, subst, n):
                 return True
             else:
                 return xa_mty_holes_p(cons(nth(2, d), xa_append_fast(nth(1, d), rem)), subst, (n + 1))
-        elif (pairp(d) and al_truthy(xa_str_in(head(d), "?", "or"))):
+        elif al_truthy(xa_gtyp_vn_p(d)):
+            if ((xa_gtyp_deref(nth(2, d), subst) is None) or al_equal(nth(2, d), "__het__")):
+                return True
+            else:
+                return xa_mty_holes_p(cons(nth(2, d), rem), subst, (n + 1))
+        elif (pairp(d) and al_truthy(xa_str_in(head(d), "?", "or", "u"))):
             return xa_mty_holes_p(xa_append_fast(xa_mty_members(d, subst), rem), subst, (n + 1))
         elif (pairp(d) and al_equal(head(d), "uv")):
             return True
@@ -324,7 +406,8 @@ def xa_mty_claim_p(t0, subst):
 
 # Explicit-stack exactness: passing the emitted test implies membership. Scalars, strict `bool`, singletons,
 # `any`, bare containers and monomorphic nominals are exact; records are exact when closed or anonymously open
-# with exact fields; parameterized types and row-variable records are not.
+# with exact fields; parameterized types and row-variable records are not. A nominal's header test still passes a
+# plain vector or tuple forging its header, judged member by member (`xa-mty-forge-p`).
 def xa_mty_exact_loop(stk, cx):
     if (stk is None):
         return True
@@ -333,7 +416,7 @@ def xa_mty_exact_loop(stk, cx):
         rem = tail(stk)
         if (d is None):
             return xa_mty_exact_loop(rem, cx)
-        elif (pairp(d) and (al_equal(head(d), "?") or al_equal(head(d), "or"))):
+        elif (pairp(d) and al_truthy(xa_str_in(head(d), "?", "or", "u"))):
             return xa_mty_exact_loop(xa_append_fast(xa_mty_members(d, nth(0, cx)), rem), cx)
         elif al_truthy(xa_nt_code_p(d)):
             return None
@@ -380,34 +463,62 @@ def xa_mty_vecp_cls_p(cls):
         else (True if al_equal(cls, "S") else (True if al_equal(cls, "PVEC") else xa_mty_pfx_p(cls, "D:")))
     )
 
-# True when a vector member's slot 0 may hold a nominal header (a struct's tag symbol or an ADT's integer tag), so a
-# forged nominal value may hide in it.
-def xa_mty_vec_sym_p(m, subst):
-    if stringp(m):
-        return True
-    elif (pairp(m) and al_equal(head(m), "g") and pairp(nth(2, m))):
-        e = xa_gtyp_deref(head(nth(2, m)), subst)
-        return (
-            True
-            if (e is None)
-            else al_or(
-                xa_str_in(e, "sym", "i64", "fixnum", "int", "integer", "num", "number"),
-                lambda: al_or(
-                    xa_sym_lit_p(e),
-                    lambda: (xa_str_in(head(e), "or", "?", "tp", "uv") if pairp(e) else None)
-                )
-            )
-        )
+# True when a vector member's slot 0 may hold the header of a nominal of header kind `hk` (`xa-mty-hdr-kind`), so a
+# forged value of it may hide in it: some member of the slot's type has a runtime class such a header may occupy
+# (`xa-mty-hdr-cls-p`), an erased newtype (`Tag0` over `i64`, `(Wrap i64)`, one over `(? i64)`) read through its base
+# as `xa-mty-classes` reads it, since its values are the base's own. A newtype member over a vector carries type
+# arguments, not slots, so it may hold one.
+def xa_mty_vec_sym_p(m, hk, cx):
+    if (pairp(m) and
+        al_equal(head(m), "g") and
+        pairp(nth(2, m)) and
+        (xa_mty_nt_member_p(m, nth(1, cx)) is None)):
+        return xa_mty_hdr_mems_p(xa_mty_members(head(nth(2, m)), nth(0, cx)), hk, nth(1, cx))
     else:
         return True
 
-# Nominal predicate inclusion: the nominal's own atoms, plus symbol-admitting plain vectors (forgeries).
+# True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may.
+def xa_mty_hdr_mems_p(ms, hk, st0):
+    if (ms is None):
+        return None
+    elif (al_equal(head(ms), "__het__") or
+        al_truthy(xa_mty_hdr_cls_p(xa_mty_classes(head(ms), st0), hk))):
+        return True
+    else:
+        return xa_mty_hdr_mems_p(tail(ms), hk, st0)
+
+# True when class list `cs` holds a class a header of kind `hk` may occupy: an unknown value, a symbol (`t` and
+# singletons included) for a struct's tag (`"S"`), an integer for an ADT's variant tag (`"D"`), either for `"B"`.
+def xa_mty_hdr_cls_p(cs, hk):
+    if (cs is None):
+        return None
+    elif (al_equal(head(cs), "ANY") or
+        ((not al_equal(hk, "D")) and
+            (al_truthy(xa_str_in(head(cs), "SYM", "T")) or al_truthy(xa_mty_pfx_p(head(cs), "SYM:")))) or
+        ((not al_equal(hk, "S")) and al_truthy(xa_str_in(head(cs), "FIX", "BIG")))):
+        return True
+    else:
+        return xa_mty_hdr_cls_p(tail(cs), hk)
+
+# Header kind of nominal `nm`, as its emitted tests compare slot 0 with `eq`: `"S"` for a struct (its tag symbol),
+# `"D"` for an ADT (an integer variant tag), `"B"` (both) when the nominal is unknown.
+def xa_mty_hdr_kind(nm, cx):
+    tm = xa_sb_get_val((" ?typmeta:" + nm), nth(1, cx))
+    if (pairp(tm) is None):
+        return "B"
+    elif al_truthy(nth(3, tm)):
+        return "D"
+    else:
+        return "S"
+
+# Nominal predicate inclusion: the nominal's own atoms (a newtype member read through its erased base, as the
+# runtime test sees it), plus plain vectors that may hold its header (forgeries).
 def xa_mty_nom_may_p(nm, m, cls, cx):
     return al_or(
-        (xa_mty_vec_sym_p(m, nth(0, cx)) if al_equal(cls, "VEC") else None),
+        (xa_mty_vec_sym_p(m, xa_mty_hdr_kind(nm, cx), cx) if al_equal(cls, "VEC") else None),
         lambda: (
             (True if al_equal(cls, "S") else xa_mty_pfx_p(cls, "D:"))
-            if al_equal(xa_mty_nom(m), nm)
+            if al_truthy(xa_mty_rt_nom_p(m, nm, nth(1, cx)))
             else None
         )
     )
@@ -527,7 +638,8 @@ def xa_mty_tm_may_p(tm, m, cls, cx):
         return True
 
 # True when every value of atom `(m . cls)` passes member `tm`'s test and is a value of `tm` (`ex`: the whole
-# pattern type is exact).
+# pattern type is exact). Exactness never covers a newtype member: its values pass the test of its erased base
+# without being values of that base, so only a subtype of `tm` is covered.
 def xa_mty_tm_covers_p(tm, m, cls, ex, cx):
     if (tm is None):
         return True
@@ -545,7 +657,10 @@ def xa_mty_tm_covers_p(tm, m, cls, ex, cx):
         al_truthy(xa_gtrec_name_p(nth(1, tm)))):
         return None
     else:
-        return (ex if al_truthy(ex) else xa_mty_sub_p(m, tm, cx))
+        return al_or(
+            (al_bool((xa_mty_nt_member_p(m, nth(1, cx)) is None)) if al_truthy(ex) else None),
+            lambda: xa_mty_sub_p(m, tm, cx)
+        )
 
 # True when some member of `tms` satisfies `xa-mty-tm-may-p`.
 def xa_mty_tms_may_p(tms, m, cls, cx):
@@ -683,13 +798,13 @@ def xa_mty_sum_may_p(s, m, cls, cx):
         )
     elif al_equal(k, "var"):
         return al_or(
-            (xa_mty_vec_sym_p(m, nth(0, cx)) if al_equal(cls, "VEC") else None),
-            lambda: (al_equal(cls, ("D:" + nth(2, s))) and al_equal(xa_mty_nom(m), nth(1, s)))
+            (xa_mty_vec_sym_p(m, "D", cx) if al_equal(cls, "VEC") else None),
+            lambda: (xa_mty_rt_nom_p(m, nth(1, s), nth(1, cx)) if al_equal(cls, ("D:" + nth(2, s))) else None)
         )
     elif al_equal(k, "struct"):
         return al_or(
-            (xa_mty_vec_sym_p(m, nth(0, cx)) if al_equal(cls, "VEC") else None),
-            lambda: (al_equal(cls, "S") and al_equal(xa_mty_nom(m), nth(1, s)))
+            (xa_mty_vec_sym_p(m, "S", cx) if al_equal(cls, "VEC") else None),
+            lambda: (xa_mty_rt_nom_p(m, nth(1, s), nth(1, cx)) if al_equal(cls, "S") else None)
         )
     else:
         return True
@@ -871,7 +986,9 @@ def xa_mty_chk_admissible(s, res, ms, st, cx):
     ex = xa_mty_exact_p(head(tr), tail(tr), cx)
     return xa_mty_adm_loop(res, tms, head(tr), ex, nth(1, s), ms, st, cx)
 
-# Walks the residual atoms for `xa-mty-chk-admissible`.
+# Walks the residual atoms for `xa-mty-chk-admissible`; an exact pattern decides every member but a newtype one,
+# whose erased values pass the test without being values of the pattern type, and a forgery of a nominal member of
+# the pattern (`xa-mty-tms-forge-p`).
 def xa_mty_adm_loop(res, tms, term, ex, rawt, ms, st, cx):
     if (res is None):
         return True
@@ -879,12 +996,401 @@ def xa_mty_adm_loop(res, tms, term, ex, rawt, ms, st, cx):
         a = head(res)
         m = nth(head(a), ms)
         cls = tail(a)
-        if (al_truthy(xa_mty_tms_may_p(tms, m, cls, cx)) and
-            (ex is None) and
-            (al_equal(cls, "ANY") or (xa_mty_sub_p(m, term, cx) is None))):
-            return xa_mty_err(cx, ("type pattern " + (xa_mty_raw_disp(rawt) + (" cannot be decided against " + (xa_mty_fmt(st, cx) + (": " + (xa_mty_fmt(m, cx) + (" passes the same runtime test (match " + (xa_mty_fmt(m, cx) + " first or test the elements)")))))))))
+        if al_truthy(xa_mty_adm_bad_p(m, cls, tms, term, ex, cx)):
+            return xa_mty_err(cx, ("type pattern " + (xa_mty_raw_disp(rawt) + (" cannot be decided against " + (xa_mty_fmt(st, cx) + (": " + (xa_mty_fmt(m, cx) + (" passes the same runtime test" + xa_mty_adm_hint(m, al_or(xa_mty_nt_member_p(m, nth(1, cx)), lambda: xa_mty_nt_tms_may_p(tms, m, cls, cx)), cx)))))))))
         else:
             return xa_mty_adm_loop(tail(res), tms, term, ex, rawt, ms, st, cx)
+
+# True when atom `(m . cls)` passes the test of pattern members `tms` (of type `term`, exact when `ex`) without being a
+# value of it: the test does not decide it (an inexact type, a newtype member, a forgery) and it is no subtype.
+def xa_mty_adm_bad_p(m, cls, tms, term, ex, cx):
+    return (
+        (
+            (
+                True
+                if (ex is None)
+                else al_or(xa_mty_nt_member_p(m, nth(1, cx)), lambda: xa_mty_tms_forge_p(tms, m, cls, cx))
+            )
+            if (al_equal(cls, "ANY") or (xa_mty_sub_p(m, term, cx) is None))
+            else None
+        )
+        if al_truthy(xa_mty_tms_may_p(tms, m, cls, cx))
+        else None
+    )
+
+# True when atom `(m . cls)` passes the test of a struct or ADT member of pattern members `tms` as a forgery of it
+# (`xa-mty-forge-p`, every variant of an ADT considered), which no exactness of the pattern decides, or the test of a
+# record member holding such a field (`xa-mty-rec-fld-bad-p`).
+def xa_mty_tms_forge_p(tms, m, cls, cx):
+    if (tms is None):
+        return None
+    elif al_truthy(xa_mty_tm_forge_p(head(tms), m, cls, cx)):
+        return True
+    else:
+        return xa_mty_tms_forge_p(tail(tms), m, cls, cx)
+
+# `xa-mty-tms-forge-p` for one pattern member `tm` whose test the atom may pass: a nominal (no newtype), or a record.
+def xa_mty_tm_forge_p(tm, m, cls, cx):
+    nm = xa_mty_nom(tm)
+    if al_truthy(xa_mty_nt_member_p(tm, nth(1, cx))):
+        return None
+    elif (xa_mty_tm_may_p(tm, m, cls, cx) is None):
+        return None
+    elif (not (nm is None)):
+        return xa_mty_forge_p(nm, None, m, cls, cx)
+    elif (pairp(tm) and al_equal(head(tm), "g") and al_truthy(xa_gtrec_name_p(nth(1, tm)))):
+        return xa_mty_rec_fld_bad_p(tm, m, cx)
+    else:
+        return None
+
+# True when the record type pattern member `tm` (exact, so every field type is) would read a field of member `m` its
+# test does not decide: the field's type is not admissible (`xa-mty-adm-bad-p`) against the type `m` gives the key
+# (`xa-mty-key-type`), so `(: r (record (:d DO)))` cannot read a forging `(tuple i64 UserId)`, a type parameter or a
+# newtype over `DO` under `:d` as a `DO`, exactly as `(record (:d (: d DO)))` cannot.
+def xa_mty_rec_fld_bad_p(tm, m, cx):
+    return xa_mty_rec_fld_loop(xa_gtrec_f_fields(xa_gtrec_flat(tm, nth(0, cx))), m, cx)
+
+# Worker of `xa-mty-rec-fld-bad-p` over the pattern's fields `(key required type)`.
+def xa_mty_rec_fld_loop(fs, m, cx):
+    if (fs is None):
+        return None
+    elif al_truthy((
+        lambda kt:
+            (xa_mty_type_adm_bad_p(nth(2, head(fs)), kt, cx) if (not al_eq(kt, sym("none"))) else None)
+    )(xa_mty_key_type(m, head(head(fs)), cx))):
+        return True
+    else:
+        return xa_mty_rec_fld_loop(tail(fs), m, cx)
+
+# Value type member `m` gives key `k` under a record test: a record's declared field type (`'none` when a closed one
+# lacks the key or `m` is a length-indexed vector, never a map), a typed map's value type, a rigid member itself, and
+# for a key an open record does not declare a rigid unknown (its value may be anything, as `xa-mty-open-field` has
+# it, never a gradual `any`), else `any`.
+def xa_mty_key_type(m, k, cx):
+    if (m is None):
+        return None
+    elif (pairp(m) and al_equal(head(m), "g") and al_truthy(xa_gtrec_name_p(nth(1, m)))):
+        fv = xa_gtrec_flat(m, nth(0, cx))
+        rf = xa_gtrec_field(xa_gtrec_f_fields(fv), k)
+        if (not (rf is None)):
+            return nth(2, rf)
+        elif al_truthy(xa_gtrec_f_open(fv)):
+            return ["tp", "__xa_open_key"]
+        else:
+            return sym("none")
+    elif (pairp(m) and
+        al_truthy(xa_str_in(head(m), "g", "m")) and
+        al_equal(nth(1, m), "map") and
+        pairp(tail(nth(2, m)))):
+        if al_equal(xa_gtyp_deref(nth(1, nth(2, m)), nth(0, cx)), "__het__"):
+            return None
+        else:
+            return nth(1, nth(2, m))
+    elif (pairp(m) and al_equal(head(m), "vn")):
+        return sym("none")
+    elif al_truthy(xa_mty_rigid_p(m)):
+        return m
+    else:
+        return None
+
+# True when pattern type `tk` is not admissible against some atom of type `kt` (`xa-mty-adm-bad-p`).
+def xa_mty_type_adm_bad_p(tk, kt, cx):
+    ms = xa_mty_members(kt, nth(0, cx))
+    return xa_mty_atoms_adm_bad_p(xa_mty_atoms(ms, 0, nth(1, cx), None), ms, xa_mty_members(tk, nth(0, cx)), tk, xa_mty_exact_p(tk, None, cx), cx)
+
+# Worker of `xa-mty-type-adm-bad-p` over the atoms of `ms`.
+def xa_mty_atoms_adm_bad_p(atoms, ms, tms, tk, ex, cx):
+    if (atoms is None):
+        return None
+    elif al_truthy(xa_mty_adm_bad_p(nth(head(head(atoms)), ms), tail(head(atoms)), tms, tk, ex, cx)):
+        return True
+    else:
+        return xa_mty_atoms_adm_bad_p(tail(atoms), ms, tms, tk, ex, cx)
+
+# Advice closing an admissibility diagnostic for member `m`: a newtype on either side (`nt`) shares its base's
+# representation, so no runtime test separates them; a type parameter or a length-indexed vector may hold any
+# representation (`xa-mty-rigid-p`); an `any` value may be a vector forging the header; otherwise an earlier arm or an
+# element test does.
+def xa_mty_adm_hint(m, nt, cx):
+    if al_truthy(nt):
+        return " (a newtype is erased to its base representation, so no runtime test tells them apart)"
+    elif al_truthy(xa_mty_rigid_p(m)):
+        return " (its values may have any representation, so no runtime test tells them apart)"
+    elif (m is None):
+        return " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)"
+    else:
+        return (" (match " + (xa_mty_fmt(m, cx) + " first or test the elements)"))
+
+# True when a newtype member of pattern members `tms` may accept atom `(m . cls)`.
+def xa_mty_nt_tms_may_p(tms, m, cls, cx):
+    if (tms is None):
+        return None
+    elif (al_truthy(xa_mty_nt_member_p(head(tms), nth(1, cx))) and
+        al_truthy(xa_mty_tm_may_p(head(tms), m, cls, cx))):
+        return True
+    else:
+        return xa_mty_nt_tms_may_p(tail(tms), m, cls, cx)
+
+# Admissibility of a struct, variant or record arm (summary `s`, an `or` of them included) against the residual atoms
+# `res`: a newtype member over that nominal (`(or P2 Pt)` for `(Pt a b)`, `(or Sh Shape)` for `(Circle r)`), or over a
+# map, record or unknown base for a record arm (`(or FakeRec (record (:f Port)))`), passes the arm's test exactly as
+# the base's own values do, so the arm could neither tell them apart nor keep its identity; a plain vector or an
+# unknown value forging the nominal's header is refused as a type pattern of that nominal is (`xa-mty-nom-forge-p`).
+def xa_mty_chk_nom_adm(s, pat, res, ms, st, cx):
+    a = xa_mty_nom_nt_hit([s], res, ms, cx)
+    if (a is None):
+        return True
+    else:
+        m = nth(head(a), ms)
+        return xa_mty_err(cx, ("pattern " + (format_sexp(pat) + (" cannot be decided against " + (xa_mty_fmt(st, cx) + (": " + (xa_mty_fmt(m, cx) + (" passes the same runtime test" + xa_mty_adm_hint(m, xa_mty_nt_member_p(m, nth(1, cx)), cx)))))))))
+
+# First residual atom a struct, variant or record summary on the worklist `stk` (an `or` spread) cannot decide (a
+# newtype member matching through its erased base, or a forgery), else nil; an atom, so an `any` member is a hit too.
+def xa_mty_nom_nt_hit(stk, res, ms, cx):
+    if (stk is None):
+        return None
+    elif (al_equal(head(head(stk)), "or") and pairp(nth(1, head(stk)))):
+        return xa_mty_nom_nt_hit(xa_append_fast(nth(1, head(stk)), tail(stk)), res, ms, cx)
+    elif al_truthy(xa_str_in(head(head(stk)), "struct", "var", "rec")):
+        a = (
+            xa_mty_rec_nt_atom(head(stk), res, ms, cx)
+            if al_equal(head(head(stk)), "rec")
+            else xa_mty_nom_nt_atom(head(stk), res, ms, cx)
+        )
+        if (a is None):
+            return xa_mty_nom_nt_hit(tail(stk), res, ms, cx)
+        else:
+            return a
+    else:
+        return xa_mty_nom_nt_hit(tail(stk), res, ms, cx)
+
+# First atom of `res` with a newtype member that record summary `s` may match (its erased base is a map, a record or
+# unknown, `xa-mty-nt-classes`), else nil.
+def xa_mty_rec_nt_atom(s, res, ms, cx):
+    if (res is None):
+        return None
+    else:
+        m = nth(head(head(res)), ms)
+        if (al_truthy(xa_mty_nt_member_p(m, nth(1, cx))) and
+            al_truthy(xa_mty_sum_may_p(s, m, tail(head(res)), cx))):
+            return head(res)
+        else:
+            return xa_mty_rec_nt_atom(s, tail(res), ms, cx)
+
+# First atom of `res` that struct or variant summary `s` cannot decide: a newtype member whose erased base is the
+# nominal of `s` at the atom class `s` tests (`"S"`, or `"D:<variant>"`) or is unknown (an `"ANY"` atom: a parametric
+# base, a generic newtype over `(? (D a))` included), or a forgery of the nominal (`xa-mty-nom-forge-p`), else nil.
+def xa_mty_nom_nt_atom(s, res, ms, cx):
+    if (res is None):
+        return None
+    else:
+        m = nth(head(head(res)), ms)
+        cls = tail(head(res))
+        if ((al_truthy(xa_mty_nt_member_p(m, nth(1, cx))) and
+                (al_equal(cls, "ANY") or
+                    (al_truthy(xa_mty_rt_nom_p(m, nth(1, s), nth(1, cx))) and
+                        al_truthy((al_equal(cls, ("D:" + nth(2, s))) if al_equal(head(s), "var") else al_equal(cls, "S")))))) or
+            al_truthy(xa_mty_nom_forge_p(s, m, cls, cx))):
+            return head(res)
+        else:
+            return xa_mty_nom_nt_atom(s, tail(res), ms, cx)
+
+# True when atom `(m . cls)` may forge the nominal of struct or variant summary `s` (`xa-mty-forge-p`, for the
+# summary's own variant).
+def xa_mty_nom_forge_p(s, m, cls, cx):
+    return xa_mty_forge_p(nth(1, s), (nth(2, s) if al_equal(head(s), "var") else None), m, cls, cx)
+
+# True when atom `(m . cls)` may pass the header test of struct or ADT `nm` (of its variant `v`, of any variant when
+# `v` is nil) without being a value of it, so a pattern of `nm` would type what it reads as the declared fields: a
+# plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
+# newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
+# checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
+# `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
+# when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
+# would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+def xa_mty_forge_p(nm, v, m, cls, cx):
+    nt = xa_mty_open_adt(("struct:" + nm), cx)
+    if al_equal(cls, "VEC"):
+        return (
+            (
+                True
+                if (xa_mty_exact_p(nt, None, cx) is None)
+                else (xa_mty_vec_forge_bad_p(nm, v, m, cx) if (xa_mty_raw_struct_p(nm, cx) is None) else None)
+            )
+            if al_truthy(xa_mty_vec_sym_p(m, xa_mty_hdr_kind(nm, cx), cx))
+            else None
+        )
+    elif al_equal(cls, "ANY"):
+        return al_or(
+            xa_mty_rigid_p(m),
+            lambda: al_or(
+                xa_gtyp_eff_cast_bad_p(nt, nth(0, cx)),
+                lambda: (
+                    (xa_mty_payload_p(nm, v, cx) if al_truthy(xa_gtyp_subst_strict_p(nth(0, cx))) else None)
+                    if (m is None)
+                    else None
+                )
+            )
+        )
+    else:
+        return None
+
+# True when a pattern of nominal `nm` types a declared field: its variant `v` has one (an unknown variant fails
+# closed), some variant has one when `v` is nil, the struct has one; an unknown nominal fails closed.
+def xa_mty_payload_p(nm, v, cx):
+    tm = xa_sb_get_val((" ?typmeta:" + nm), nth(1, cx))
+    if (pairp(tm) is None):
+        return True
+    elif al_truthy(nth(3, tm)):
+        return xa_mty_vars_payload_p(nth(2, tm), v)
+    else:
+        return pairp(nth(2, tm))
+
+# Worker of `xa-mty-payload-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type).
+def xa_mty_vars_payload_p(vs, v):
+    if (vs is None):
+        return al_bool((not (v is None)))
+    elif ((not (v is None)) and
+        (not al_equal(string_downcase(str((head(head(vs)) if pairp(head(vs)) else head(vs)))), v))):
+        return xa_mty_vars_payload_p(tail(vs), v)
+    elif (pairp(head(vs)) and pairp(tail(head(vs)))):
+        return True
+    elif (v is None):
+        return xa_mty_vars_payload_p(tail(vs), v)
+    else:
+        return None
+
+# True when struct `nm` has the unboxed raw `f64` or `i64` representation codegen picks (a monomorphic struct of one to
+# six such fields, `xa-typ-all-f64-fields-p`, `xa-typ-all-i64-fields-p`), whose header test no plain vector passes.
+def xa_mty_raw_struct_p(nm, cx):
+    rec = xa_sb_get_val(("struct:" + nm), nth(1, cx))
+    return (
+        (
+            (
+                (
+                    al_or(xa_typ_all_f64_fields_p(tail(rec)), lambda: xa_typ_all_i64_fields_p(tail(rec)))
+                    if (xa_typ_stypes_generic_p(("struct:" + nm), nth(1, cx)) is None)
+                    else None
+                )
+                if (head(rec) >= 0)
+                else None
+            )
+            if numberp(head(rec))
+            else None
+        )
+        if pairp(rec)
+        else None
+    )
+
+# True for a member of a known type whose runtime classes are unknown (a rigid type parameter `("tp" a)`, a
+# length-indexed vector): unlike `any`, which casts gradually, its values are never values of a nominal, yet any of
+# them may pass the nominal's test (a type parameter may stand for a forging tuple, or for the nominal at other type
+# arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
+# classes of their own (`xa-mty-classes`).
+def xa_mty_rigid_p(m):
+    return (pairp(m) and al_bool((not al_truthy(xa_str_in(head(m), "uv", "g", "m", "h", "fn")))))
+
+# True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
+# every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
+# fields (`xa-mty-slots-ok-p`), which a pattern of it would read at their declared types; an unknown nominal fails
+# closed.
+def xa_mty_vec_forge_bad_p(nm, v, m, cx):
+    tm = xa_sb_get_val((" ?typmeta:" + nm), nth(1, cx))
+    if (pairp(tm) is None):
+        return True
+    elif al_truthy(nth(3, tm)):
+        return xa_mty_vars_bad_p(nth(2, tm), v, nth(1, tm), m, cx, None)
+    else:
+        return xa_mty_flds_bad_p(nth(2, tm), nth(1, tm), m, cx)
+
+# Worker of `xa-mty-vec-forge-bad-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type); `hit`
+# records that variant `v` was met, so a variant missing from the declaration fails closed.
+def xa_mty_vars_bad_p(vs, v, tps, m, cx, hit):
+    if (vs is None):
+        return (al_bool((not (v is None))) and al_bool((hit is None)))
+    elif (pairp(head(vs)) and ((v is None) or al_equal(string_downcase(str(head(head(vs)))), v))):
+        if al_truthy(xa_mty_flds_bad_p(tail(head(vs)), tps, m, cx)):
+            return True
+        else:
+            return xa_mty_vars_bad_p(tail(vs), v, tps, m, cx, True)
+    else:
+        return xa_mty_vars_bad_p(tail(vs), v, tps, m, cx, hit)
+
+# True when vector member `m` may hold `n + 1` slots for the `n` raw field types `raws` (declared under parameters
+# `tps`, read as the claim tables read declarations) and its slots do not soundly fill them.
+def xa_mty_flds_bad_p(raws, tps, m, cx):
+    ss = xa_mty_vec_slots(m, xa_list_len(raws), cx)
+    if al_eq(ss, sym("none")):
+        return None
+    elif al_eq(ss, sym("bad")):
+        return True
+    else:
+        return al_bool((xa_mty_slots_ok_p(ss, xa_gtyp_raw_list(raws, xa_gtyp_claim_tmap(tps, None), nth(1, cx), None), cx) is None))
+
+# Types of slots 1..`n` of a value of vector member `m` with the `n + 1` slots a header test for `n` fields requires:
+# a `(vec T)` repeats `T`, a tuple or a heterogeneous vector gives its own slots (an unknown one, and every slot of a
+# bare vector, is `any`); `'none` when no value of `m` has that length (a tuple of another arity), `'bad` for an erased
+# newtype, whose base slots are not read here.
+def xa_mty_vec_slots(m, n, cx):
+    if al_truthy(xa_mty_nt_member_p(m, nth(1, cx))):
+        return sym("bad")
+    elif (pairp(m) and
+        al_truthy(xa_str_in(head(m), "g", "m")) and
+        al_equal(nth(1, m), "vec") and
+        pairp(nth(2, m))):
+        return xa_mty_rep_n(head(nth(2, m)), n, None)
+    elif (pairp(m) and
+        al_truthy(xa_str_in(head(m), "g", "m")) and
+        al_equal(nth(1, m), "tuple") and
+        pairp(nth(2, m))):
+        if al_equal(xa_list_len(nth(2, m)), (n + 1)):
+            return tail(nth(2, m))
+        else:
+            return sym("none")
+    elif (pairp(m) and al_equal(head(m), "h")):
+        return xa_mty_het_slots((nth(2, m) if pairp(tail(tail(m))) else None), 1, n, None)
+    else:
+        return xa_mty_rep_n(None, n, None)
+
+# A list of `n` copies of `x`.
+def xa_mty_rep_n(x, n, acc):
+    if (n > 0):
+        return xa_mty_rep_n(x, (n - 1), cons(x, acc))
+    else:
+        return acc
+
+# Slots `i`..`n` of heterogeneous slot types `ds` (`any` past its end).
+def xa_mty_het_slots(ds, i, n, acc):
+    if (i > n):
+        return reverse(acc)
+    else:
+        return xa_mty_het_slots(ds, (i + 1), n, cons(xa_nth_safe(i, ds), acc))
+
+# True when slot types `ss` soundly fill field types `fs`, position by position (`xa-mty-slot-ok-p`).
+def xa_mty_slots_ok_p(ss, fs, cx):
+    if ((ss is None) or (fs is None)):
+        return True
+    elif al_truthy(xa_mty_slot_ok_p(head(ss), head(fs), cx)):
+        return xa_mty_slots_ok_p(tail(ss), tail(fs), cx)
+    else:
+        return None
+
+# True when every value of slot type `s` is a value of field type `f` (`xa-mty-sub-p`), or, outside `--strict-types`,
+# `s` is unknown or holds an `any` hole and unifies with `f` gradually (refused for a field making a claim, as an `any`
+# value cast to the nominal itself is).
+def xa_mty_slot_ok_p(s, f, cx):
+    return al_or(
+        xa_mty_sub_p(s, f, cx),
+        lambda: (
+            (
+                al_bool((not (head(xa_gtyp_unify_one(s, f, nth(3, cx))) is None)))
+                if al_truthy((True if (s is None) else xa_mty_holes_p([s], nth(0, cx), 0)))
+                else None
+            )
+            if (xa_gtyp_subst_strict_p(nth(0, cx)) is None)
+            else None
+        )
+    )
 
 # Record members of `ms`.
 def xa_mty_rec_members(ms, acc):
@@ -985,6 +1491,11 @@ def xa_mty_arm_loop(arms, i, res, atoms, ms, st, info, cx):
         pat = nth(0, a)
         s = nth(1, a)
         _adm = (xa_mty_chk_admissible(s, res, ms, st, cx) if al_equal(head(s), "ty") else True)
+        _nom = (
+            xa_mty_chk_nom_adm(s, pat, res, ms, st, cx)
+            if al_truthy(xa_str_in(head(s), "struct", "var", "or", "rec"))
+            else True
+        )
         _rec = (xa_mty_chk_rec_arm(s, pat, i, atoms, ms, st, cx) if al_equal(head(s), "rec") else True)
         _reach = (True if al_truthy(nth(3, a)) else xa_mty_chk_reach(s, pat, i, res, atoms, ms, st, cx))
         nres = (res if al_truthy(nth(2, a)) else xa_mty_uncovered(res, [s], ms, cx, None))
@@ -995,6 +1506,31 @@ def xa_mty_analyze(st, arms, info, cx):
     ms = xa_mty_members(st, nth(0, cx))
     atoms = xa_mty_atoms(ms, 0, nth(1, cx), None)
     return xa_mty_arm_loop(arms, 1, atoms, atoms, ms, st, info, cx)
+
+# First newtype member of type `t0` erased to the struct or ADT named `nm` (its values pass every pattern of `nm`),
+# else nil.
+def xa_mty_nt_over_nom(t0, nm, cx):
+    return xa_mty_nt_over_loop(xa_mty_members(t0, nth(0, cx)), nm, cx)
+
+# Worker of `xa-mty-nt-over-nom` over the members `ms`.
+def xa_mty_nt_over_loop(ms, nm, cx):
+    if (ms is None):
+        return None
+    elif (al_truthy(xa_mty_nt_member_p(head(ms), nth(1, cx))) and
+        al_truthy(xa_mty_rt_nom_p(head(ms), nm, nth(1, cx)))):
+        return head(ms)
+    else:
+        return xa_mty_nt_over_loop(tail(ms), nm, cx)
+
+# Admissibility of a plain variant `match` arm of data type `nm` over a value of static type `t0` (the legacy match a
+# typed one is not, read at its field binders): a newtype over `nm` among the members passes the arm's test like the
+# base's own values, so the arm is refused as `xa-mty-chk-nom-adm` refuses one in a typed match.
+def xa_mty_chk_nom_member(t0, nm, cx):
+    m = xa_mty_nt_over_nom(t0, nm, cx)
+    if (m is None):
+        return True
+    else:
+        return xa_mty_err(cx, ("a " + (nm + (" variant pattern cannot be decided against " + (xa_mty_fmt(t0, cx) + (": " + (xa_mty_fmt(m, cx) + (" passes the same runtime test" + xa_mty_adm_hint(m, True, cx)))))))))
 
 # Analysis context from the checker state and the current `dyn`.
 def xa_mty_cx(state, dyn):
@@ -1031,17 +1567,112 @@ def xa_mty_drop_nil(ts, acc):
     else:
         return xa_mty_drop_nil(tail(ts), cons(head(ts), acc))
 
-# Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`.
+# Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`. The gradual join stands only when it
+# keeps every candidate's precision; a lossy one (`xa-mty-join-lossy-p`) gives way to the closed union of the
+# candidates, so a later pattern, field read or call still sees each member (a tuple forging a nominal, a type
+# parameter, an erased newtype, a field type) instead of an `any` it would admit. When some candidate is already `any`,
+# the full gradual fold runs without early bailout so a negative-obligation candidate still keeps its obligation.
 def xa_mty_join_raw(ts, dflt, dyn):
     if (ts is None):
         return cons(dflt, dyn)
     elif (tail(ts) is None):
         return cons(head(ts), dyn)
+    elif al_truthy(xa_mty_any_cand_p(ts, head(dyn))):
+        return xa_mty_join_fold(ts, dyn, None)
+    else:
+        r = xa_mty_join_fold(ts, dyn, True)
+        if al_truthy(xa_mty_join_lossy_p(head(r), ts, head(tail(r)))):
+            return cons(xa_gtyp_mk_or(ts), dyn)
+        else:
+            return r
+
+# Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`. When `bail-p` holds
+# (no input candidate is `any`), an `any` or loose partial join (`xa-mty-loose-p`) with candidates left gives `any`, so
+# the caller keeps their closed union: a later step can drop the loose mark (an inferred `(vec T 2)` joined with
+# `(vec T 3)` or `(vec T)` is a plain `(vec T)`) or wash `any` into a negative-obligation candidate
+# (`xa-gtyp-join-any-claim`).
+def xa_mty_join_fold(ts, dyn, bail_p):
+    if (tail(ts) is None):
+        return cons(head(ts), dyn)
     else:
         r = xa_gtyp_join2(head(ts), nth(1, ts), dyn)
-        return xa_mty_join_raw(cons(head(r), tail(tail(ts))), dflt, tail(r))
+        if (al_truthy(bail_p) and
+            pairp(tail(tail(ts))) and
+            ((head(r) is None) or al_truthy(xa_mty_loose_p(head(r), head(tail(r)))))):
+            return cons(None, tail(r))
+        else:
+            return xa_mty_join_fold(cons(head(r), tail(tail(ts))), tail(r), bail_p)
 
-# Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type.
+# True when the gradual join `r` of candidates `ts`, none of them `any`, loses precision: `r` is `any`, or is loose
+# (`xa-mty-loose-p`: an `any` slot or field, a bare container, an open record tail, an inferred vector index) while
+# some candidate is not that same type (`(tuple i64 UserId)` with `DO` is `any`, `(record (:d UserId))` with
+# `(record (:d i64))` is `(record (:d any))`, `(vec i64)` with a bare `vec` is `any`, `(vec OrderId 2)` with a bare
+# `vec` is the inferred `(vec OrderId 2)` the bare member never promised).
+def xa_mty_join_lossy_p(r, ts, subst):
+    if al_truthy(xa_mty_any_cand_p(ts, subst)):
+        return None
+    elif (r is None):
+        return True
+    elif (xa_mty_loose_p(r, subst) is None):
+        return None
+    else:
+        return al_bool((not al_truthy(xa_mty_all_same_p(ts, xa_gtyp_resolve_eval(r, subst, None), subst))))
+
+# True when some candidate of `ts` is `any` (their closed union is `any` too).
+def xa_mty_any_cand_p(ts, subst):
+    if (ts is None):
+        return None
+    elif (xa_gtyp_deref(head(ts), subst) is None):
+        return True
+    else:
+        return xa_mty_any_cand_p(tail(ts), subst)
+
+# True when every candidate of `ts` resolves to the resolved type `rr`.
+def xa_mty_all_same_p(ts, rr, subst):
+    if (ts is None):
+        return True
+    elif al_equal(xa_gtyp_resolve_eval(head(ts), subst, None), rr):
+        return xa_mty_all_same_p(tail(ts), rr, subst)
+    else:
+        return None
+
+# True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`), an open record or an inferred vector index at any
+# depth (`xa-mty-open-or-inf-p`).
+def xa_mty_loose_p(t0, subst):
+    return al_or(xa_mty_holes_p([t0], subst, 0), lambda: xa_mty_open_or_inf_p([t0], subst, 0))
+
+# True when a type term holds an open record (an anonymous tail or a row variable) or an inferred length-indexed
+# vector (`("vn" kind elem len 'inf)`): a record join with an open side drops into the tail every key one side alone
+# declares (`xa-gtrec-join-common`), and a later pattern reads it untyped; a join of `(vec T N)` with its bare kind
+# gives the bare side `T` and `N` (`xa-gtyp-join-vn-one`), which no runtime test checks for an erased `T`.
+def xa_mty_open_or_inf_p(stk, subst, n):
+    if ((stk is None) or (n > 4096)):
+        return None
+    else:
+        d = xa_gtyp_deref(head(stk), subst)
+        rem = tail(stk)
+        if (al_truthy(xa_gtrec_term_p(d)) and al_truthy(xa_gtrec_f_open(xa_gtrec_flat(d, subst)))):
+            return True
+        elif al_truthy(xa_gtyp_vn_p(d)):
+            if al_truthy(xa_gtyp_vn_inferred_p(d)):
+                return True
+            else:
+                return xa_mty_open_or_inf_p(cons(nth(2, d), rem), subst, (n + 1))
+        elif (pairp(d) and
+            al_truthy(xa_str_in(head(d), "g", "h", "m")) and
+            pairp(tail(d)) and
+            pairp(tail(tail(d))) and
+            pairp(nth(2, d))):
+            return xa_mty_open_or_inf_p(xa_append_fast(nth(2, d), rem), subst, (n + 1))
+        elif (pairp(d) and al_equal(head(d), "fn") and pairp(tail(d)) and pairp(tail(tail(d)))):
+            return xa_mty_open_or_inf_p(cons(nth(2, d), xa_append_fast(nth(1, d), rem)), subst, (n + 1))
+        elif (pairp(d) and al_truthy(xa_str_in(head(d), "?", "or", "u"))):
+            return xa_mty_open_or_inf_p(xa_append_fast(xa_mty_members(d, subst), rem), subst, (n + 1))
+        else:
+            return xa_mty_open_or_inf_p(rem, subst, (n + 1))
+
+# Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
+# must keep every obligation the member owes (`xa-mty-chk-widen`).
 def xa_mty_clip(idxs, ms, term, cx, acc):
     if (idxs is None):
         return reverse(acc)
@@ -1051,10 +1682,24 @@ def xa_mty_clip(idxs, ms, term, cx, acc):
             (
                 m
                 if (al_truthy(xa_mty_sub_p(m, term, cx)) or al_truthy(xa_mty_same_adt_p(m, term, cx)))
-                else term
+                else xa_mty_chk_widen(m, term, cx)
             ),
             acc
         ))
+
+# Pattern type `term` bound for a known member `m` it does not contain. An exact pattern (`fn`, `vec`, `list`, `map`,
+# `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
+# (message 18) and a value owing a negative effect obligation would lose it; both are refused.
+def xa_mty_chk_widen(m, term, cx):
+    if (m is None):
+        return term
+    else:
+        _nt = xa_nt_gchk_refined_in(m, term, nth(1, cx), nth(0, cx))
+        if (al_truthy(xa_gtyp_eff_claim_neg_p(m, nth(0, cx))) and
+            (xa_gtyp_eff_claim_neg_p(term, nth(0, cx)) is None)):
+            return xa_mty_err(cx, ("type pattern " + (xa_mty_fmt(term, cx) + (" would widen " + (xa_mty_fmt(m, cx) + ", dropping the effect obligation it owes (match it at its own type)")))))
+        else:
+            return term
 
 # True when member `m` applies the parameterized nominal that a bare `"struct:<n>"` pattern type names (the variant
 # arm of a `(D T)` member): the bare name unifies with no instance, so the member keeps its own type arguments.
@@ -1083,6 +1728,19 @@ def xa_mty_residual(st, pri, cx):
 def xa_mty_chk_adm_at(st, spec, cx):
     rs = xa_mty_residual(st, nth(2, spec), cx)
     return xa_mty_chk_admissible(["ty", nth(1, spec), True], head(rs), tail(rs), st, cx)
+
+# Admissibility of a variant or struct pattern inside another pattern, read through the marker `(__xa_mty D nil variant
+# V priors)` (`(__xa_mty S nil struct S priors)` for a struct) over the static type `st` of the value it matches: a
+# typed match's variant or struct arm rule (`xa-mty-chk-nom-adm`) against the residual after `priors`, which only a
+# top-level position carries.
+def xa_mty_chk_var_at(st, spec, cx):
+    rs = xa_mty_residual(st, xa_nth_safe(5, spec), cx)
+    s = (
+        ["struct", str(nth(1, spec)), True]
+        if al_equal(str(nth(3, spec)), "struct")
+        else ["var", str(nth(1, spec)), str(nth(4, spec)), True]
+    )
+    return xa_mty_chk_nom_adm(s, nth(4, spec), head(rs), tail(rs), st, cx)
 
 # Rule 4 binder type under `(: x T)`: the join of the residual members whose atoms may pass `T`, each clipped to
 # `T`; returns `(type . dyn)`.
@@ -1124,9 +1782,10 @@ def xa_mty_nils(n, acc):
     else:
         return acc
 
-# Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
-# nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record
-# contributes `nil`, the value an absent key binds.
+# Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when no value of it reaches
+# the read (a closed record lacking the key under `req`/`dflt`, a member never a map); under `opt` such a record adds
+# `nil`, and an open record lacking the key is refused (`xa-mty-open-field`). A typed or inferred map gives its value
+# type; a member a map may hide in without one is `any` or refused.
 def xa_mty_member_field(m, k, mode, cx):
     if (m is None):
         return None
@@ -1135,7 +1794,7 @@ def xa_mty_member_field(m, k, mode, cx):
         rf = xa_gtrec_field(xa_gtrec_f_fields(fv), k)
         if (rf is None):
             if al_truthy(xa_gtrec_f_open(fv)):
-                return None
+                return xa_mty_open_field(m, k, cx)
             elif al_equal(mode, "opt"):
                 return "nil"
             else:
@@ -1144,14 +1803,79 @@ def xa_mty_member_field(m, k, mode, cx):
             return xa_gtyp_mk_opt(nth(2, rf))
         else:
             return nth(2, rf)
-    elif (pairp(m) and al_equal(head(m), "g") and al_equal(nth(1, m), "map") and pairp(tail(nth(2, m)))):
+    elif (pairp(m) and
+        al_truthy(xa_str_in(head(m), "g", "m")) and
+        al_equal(nth(1, m), "map") and
+        pairp(tail(nth(2, m)))):
         v = nth(1, nth(2, m))
-        if al_equal(mode, "opt"):
+        if al_equal(xa_gtyp_deref(v, nth(0, cx)), "__het__"):
+            return xa_mty_unk_field(m, cx)
+        elif al_equal(mode, "opt"):
             return xa_gtyp_mk_opt(v)
         else:
             return v
     elif al_equal(m, "map"):
         return None
+    elif al_truthy(xa_mty_nt_member_p(m, nth(1, cx))):
+        return xa_mty_nt_field(m, cx)
+    elif (pairp(m) and al_equal(head(m), "tp")):
+        return xa_mty_tp_field(m, mode, cx)
+    elif al_truthy(xa_mty_may_map_p(m, cx)):
+        return xa_mty_unk_field(m, cx)
+    else:
+        return sym("none")
+
+# An open record (an anonymous tail or a row variable) gives no type to a key it does not declare, while its values may
+# hold that key with any value, so a record pattern reading it is refused, in every mode, as `get` refuses it.
+def xa_mty_open_field(m, k, cx):
+    return xa_mty_err(cx, ("record pattern key " + (k + (" is not a key of " + (xa_mty_fmt(m, cx) + " (an open record leaves its other keys untyped; declare the key, with :opt when it may be absent)")))))
+
+# True when a value of member `m` may pass a record pattern's `mapp` test: a runtime class of it is a map, a record
+# or unknown (a length-indexed vector, which `xa-mty-classes` leaves unknown, is always a vector).
+def xa_mty_may_map_p(m, cx):
+    return (
+        xa_mty_cls_map_p(xa_mty_classes(m, nth(1, cx)))
+        if ((pairp(m) and al_equal(head(m), "vn")) is None)
+        else None
+    )
+
+# True when class list `cs` holds a map, record or unknown class.
+def xa_mty_cls_map_p(cs):
+    if (cs is None):
+        return None
+    elif al_truthy(xa_str_in(head(cs), "MAP", "R", "ANY")):
+        return True
+    else:
+        return xa_mty_cls_map_p(tail(cs))
+
+# Field type `any` of member `m`, a map whose value type is unknown (a `"__het__"` slot, a type parameter, an unknown
+# member); refused when `m` owes a negative effect obligation, as `xa-gtyp-vecref-neg-chk` refuses an `any` element.
+def xa_mty_unk_field(m, cx):
+    if al_truthy(xa_gtyp_eff_claim_neg_p(m, nth(0, cx))):
+        return xa_mty_err(cx, ("record pattern cannot type a field of " + (xa_mty_fmt(m, cx) + ", which holds a value owing an effect obligation (give it a precise record or map type)")))
+    else:
+        return None
+
+# Field type a type parameter contributes: none once a predicate refined it to a kind never a map; under
+# `--strict-types` the opaque element `get` reads (`<a#v>`, nullable under `opt`); else `any` (`xa-mty-unk-field`).
+def xa_mty_tp_field(m, mode, cx):
+    rk = xa_gtyp_tp_ref_kind(m)
+    if (stringp(rk) and (not al_equal(rk, "map"))):
+        return sym("none")
+    elif al_truthy(xa_gtyp_subst_strict_p(nth(0, cx))):
+        e = xa_gtyp_tp_elem(m, "#v")
+        if al_equal(mode, "opt"):
+            return xa_gtyp_mk_opt(e)
+        else:
+            return e
+    else:
+        return xa_mty_unk_field(m, cx)
+
+# A newtype member a record pattern may match (its erased base is a map, a record or unknown) is refused: the pattern
+# would read its representation without its accessor, stripping its identity; one never a map contributes nothing.
+def xa_mty_nt_field(m, cx):
+    if al_truthy(xa_mty_may_map_p(m, cx)):
+        return xa_mty_err(cx, ("record pattern cannot read a field of " + (xa_mty_fmt(m, cx) + " (a newtype is erased to its base representation; unwrap it with its accessor first)")))
     else:
         return sym("none")
 
@@ -1192,12 +1916,14 @@ def xa_mty_msrc(sdxs, env, state, dyn, acc):
         r = xa_mty_sync(head(sdxs), env, state, dyn)
         return xa_mty_msrc(tail(sdxs), env, state, tail(r), cons(head(r), acc))
 
-# Types a defaulted field's default against the field type (rule 5 default diagnostic); returns `(type . dyn)`.
+# Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+# default never binds as a refined newtype); returns `(type . dyn)`.
 def xa_mty_eval_dflt(spec, e, env, state, dyn):
     mr = xa_mty_sync(nth(1, spec), env, state, dyn)
     fr = xa_mty_field_type(head(mr), nth(2, spec), sym("dflt"), nth(3, spec), xa_mty_cx(state, tail(mr)))
     exp = head(fr)
     dr = xa_mty_sync(e, env, state, tail(fr))
+    _nt = (True if (exp is None) else xa_nt_gchk_refined(head(dr), exp, state, tail(dr)))
     if (exp is None):
         return dr
     elif al_truthy(head(xa_gtyp_unify_one(head(dr), exp, tail(dr)))):
@@ -1218,7 +1944,7 @@ def xa_mty_eval(spec, args, env, kstk, state, dyn):
     elif al_equal(hd, "__xa_mty"):
         r = xa_mty_sync(e, env, state, dyn)
         cx = xa_mty_cx(state, tail(r))
-        _adm = (True if pairp(tail(tail(tail(spec)))) else xa_mty_chk_adm_at(head(r), spec, cx))
+        _adm = (xa_mty_chk_adm_at(head(r), spec, cx) if (pairp(tail(tail(tail(spec)))) is None) else (xa_mty_chk_var_at(head(r), spec, cx) if pairp(tail(tail(tail(tail(spec))))) else True))
         bt = xa_mty_binder_type(head(r), nth(1, spec), nth(2, spec), cx)
         return xa_gtyp_cont(head(bt), env, kstk, state, tail(bt))
     elif al_equal(hd, "__xa_msrc"):

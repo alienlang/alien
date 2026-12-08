@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 71 fns, 6 structs | 0 effectful]
+// [Alien pure view (go) | 77 fns, 6 structs | 0 effectful]
 package acr_h3_qpack
 
 // Alien semantics helpers used below
@@ -161,7 +161,7 @@ func alNarrow[T any](x any) T {
 
 // module acr_h3_qpack
 
-// export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
+// export: qpackentry, make-qpackentry, qpackentry-abs-idx, qpackentry-name, qpackentry-value, qpackentry-size, qpacksecref, make-qpacksecref, qpacksecref-ric, qpacksecref-min-ref, qpacktable, make-qpacktable, qpacktable-max-cap, qpacktable-peer-max-cap, qpacktable-cap, qpacktable-size, qpacktable-insert-count, qpacktable-dropped-count, qpacktable-known-received, qpacktable-max-blocked, qpacktable-entries, qpacktable-unacked, qpacktable-unacked-count, qpacktable-huff, qpackstreamres, qpackstreamres-tbl, qpackstreamres-rest, qpackstreamres-err, qpackencres, qpackencres-tbl, qpackencres-enc-insts, qpackencres-block, qpackencres-ric, qpackdecres, qpackdecres-status, qpackdecres-fields, qpackdecres-ric, qpackdecres-err, qpack-static-count, qpack-static-name, qpack-static-val, qpack-static-entry, qpack-static-find, qpack-encode-int, qpack-decode-int, qpack-encode-str, qpack-decode-str, qpack-entry-size, qpack-table-new, qpack-table-new-encoder, qpack-table-set-cap, qpack-table-insert, qpack-table-get-abs, qpack-table-find, qpack-table-blocked-count, qpack-encode-ric, qpack-decode-ric, qpack-enc-set-cap, qpack-enc-insert-name-ref, qpack-enc-insert-literal, qpack-enc-duplicate, qpack-enc-section-ack, qpack-enc-stream-cancel, qpack-enc-ic-inc, qpack-enc-stream-need, qpack-apply-encoder-stream, qpack-apply-decoder-stream, qpack-encode-field-section-static, qpack-decode-field-section-static, qpack-encode-section-dyn, qpack-encode-section-stream, qpack-decode-section-dyn
 
 // import acr_huff as huff
 
@@ -1103,49 +1103,271 @@ func qpackEncIcInc(inc int64) string {
 	return qpackEncodeInt(0, 6, inc)
 }
 
-// True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+// Walk continuation bytes to distinguish truncation from shift overflow or value > max-val.
 // local
-func intTruncatedP(s string, off int64, n int64) bool {
-	lim := alLen(s)
-	if (off >= lim) {
-		return true
-	} else {
-		maxp := alWrap((alWrap(alShl(1, n)) - 1))
-		if ((alAt(s, off) & maxp) < maxp) {
-			return nil
-		} else {
-			return intTruncLoop(s, alWrap((off + 1)), 0)
-		}
-	}
-}
-
-// Walk continuation bytes to distinguish truncation from shift/value overflow.
-// local
-func intTruncLoop(s string, off int64, shift int64) bool {
-	if (shift > 49) {
+func intTruncLoop(s string, off int64, acc int64, shift int64, maxVal int64) bool {
+	if ((shift > 49) || (acc > maxVal)) {
 		return nil
 	} else if (off >= alLen(s)) {
 		return true
 	} else if (alAt(s, off) < 128) {
 		return nil
 	} else {
-		return intTruncLoop(s, alWrap((off + 1)), alWrap((shift + 7)))
+		nextAcc := alWrap((acc + alWrap(alShl((alAt(s, off) & 127), shift))))
+		if ((nextAcc < 0) || (nextAcc > maxVal)) {
+			return nil
+		} else {
+			return intTruncLoop(s, alWrap((off + 1)), nextAcc, alWrap((shift + 7)), maxVal)
+		}
 	}
 }
 
-// True when a string literal starting at off is merely truncated (header or payload incomplete).
+// True when a prefix integer starting at off is truncated and can still decode <= max-val.
 // local
-func strTruncatedP(s string, off int64, n int64) bool {
-	if (off >= alLen(s)) {
+func intTruncatedBoundedP(s string, off int64, n int64, maxVal int64) bool {
+	lim := alLen(s)
+	if (maxVal < 0) {
+		return nil
+	} else if (off >= lim) {
+		return true
+	} else {
+		maxp := alWrap((alWrap(alShl(1, n)) - 1))
+		if (((alAt(s, off) & maxp) < maxp) || (maxp > maxVal)) {
+			return nil
+		} else {
+			return intTruncLoop(s, alWrap((off + 1)), maxp, 0, maxVal)
+		}
+	}
+}
+
+// True when a prefix integer starting at off is merely truncated (more stream bytes may complete it).
+// local
+func intTruncatedP(s string, off int64, n int64) bool {
+	return intTruncatedBoundedP(s, off, n, qintMax())
+}
+
+// True when a string literal starting at off is truncated and its declared length fits in max-len.
+// local
+func strTruncatedP(s string, off int64, n int64, maxLen int64) bool {
+	if (maxLen < 0) {
+		return nil
+	} else if (off >= alLen(s)) {
 		return true
 	} else {
 		r := qpackDecodeInt(s, off, n)
 		if (r == nil) {
-			return intTruncatedP(s, off, n)
+			return intTruncatedBoundedP(s, off, n, maxLen)
 		} else {
-			return ((alHead(r) >= 0) &&
-				(alHead(r) <= hardMaxTableCap()) &&
-				(alHead(r) > alWrap((alLen(s) - alTail(r)))))
+			return ((alHead(r) >= 0) && (alHead(r) <= maxLen) && (alHead(r) > alWrap((alLen(s) - alTail(r)))))
+		}
+	}
+}
+
+// Resolve a QPACK encoder name reference: fixed table when is-st, else relative dynamic index; nil if invalid.
+// local
+func encRefName(tbl QpackTable, isSt bool, idx int64) *string {
+	if alTruthy(isSt) {
+		if ((idx < 0) || (idx >= 99)) {
+			return nil
+		} else {
+			return qpackStaticName(idx)
+		}
+	} else {
+		e := qpackTableGetAbs(tbl, alWrap((alWrap((qpacktableInsertCount(tbl) - 1)) - idx)))
+		if (e == nil) {
+			return nil
+		} else {
+			return qpackentryName(e)
+		}
+	}
+}
+
+// Minimum total buffer length needed for a string literal at off (plus tail following bytes),
+// 0 when all bytes are already present, or -1 if invalid/oversized for max-len.
+// local
+func strNeedBytes(s string, off int64, n int64, maxLen int64, tail int64) int64 {
+	slen := alLen(s)
+	if (maxLen < 0) {
+		return -1
+	} else if (off >= slen) {
+		return alWrap((off + alWrap((1 + tail))))
+	} else {
+		r := qpackDecodeInt(s, off, n)
+		if (r == nil) {
+			if alTruthy(intTruncatedBoundedP(s, off, n, maxLen)) {
+				return alWrap((slen + 1))
+			} else {
+				return -1
+			}
+		} else {
+			dlen := alHead(r)
+			start := alTail(r)
+			if ((dlen < 0) || (dlen > maxLen)) {
+				return -1
+			} else {
+				need := alWrap((alWrap((start + dlen)) + tail))
+				if (need > slen) {
+					return need
+				} else {
+					return 0
+				}
+			}
+		}
+	}
+}
+
+// Minimum total bytes required before the pending encoder stream instruction at offset 0 of buf
+// can complete: returns > len(buf) when more bytes are needed, 0 when ready to decode, or -1 on error 513.
+func qpackEncStreamNeed(tbl QpackTable, buf string) int64 {
+	slen := alLen(buf)
+	if (slen == 0) {
+		return 0
+	} else {
+		b := alAt(buf, 0)
+		cap_2 := qpacktableCap(tbl)
+		if ((b & 128) == 128) {
+			if (cap_2 < 32) {
+				return -1
+			} else {
+				isSt := ((b & 64) == 64)
+				ri := qpackDecodeInt(buf, 0, 6)
+				if (ri == nil) {
+					if alTruthy(intTruncatedBoundedP(
+						buf,
+						0,
+						6,
+						func() any { if alTruthy(isSt) { return 98 }; return alWrap((qpacktableInsertCount(tbl) - 1)) }(),
+					)) {
+						return alWrap((slen + 1))
+					} else {
+						return -1
+					}
+				} else {
+					nm := encRefName(tbl, isSt, alHead(ri))
+					if (nm == nil) {
+						return -1
+					} else {
+						return strNeedBytes(buf, alTail(ri), 7, alWrap((alWrap((cap_2 - 32)) - alLen(nm))), 0)
+					}
+				}
+			}
+		} else if ((b & 192) == 64) {
+			nameMax := alWrap((cap_2 - 32))
+			nn := strNeedBytes(buf, 0, 5, nameMax, 1)
+			if (!(nn == 0)) {
+				return nn
+			} else {
+				rn := qpackDecodeStr(buf, 0, 5, true, qpacktableHuff(tbl), nameMax)
+				if (rn == nil) {
+					return -1
+				} else {
+					return strNeedBytes(buf, alTail(rn), 7, alWrap((nameMax - alLen(alHead(rn)))), 0)
+				}
+			}
+		} else if ((b & 224) == 32) {
+			rc := qpackDecodeInt(buf, 0, 5)
+			if (rc == nil) {
+				if alTruthy(intTruncatedBoundedP(buf, 0, 5, qpacktableMaxCap(tbl))) {
+					return alWrap((slen + 1))
+				} else {
+					return -1
+				}
+			} else if ((alHead(rc) < 0) || (alHead(rc) > qpacktableMaxCap(tbl))) {
+				return -1
+			} else {
+				return 0
+			}
+		} else {
+			rd := qpackDecodeInt(buf, 0, 5)
+			if (rd == nil) {
+				if alTruthy(intTruncatedBoundedP(buf, 0, 5, alWrap((qpacktableInsertCount(tbl) - 1)))) {
+					return alWrap((slen + 1))
+				} else {
+					return -1
+				}
+			} else {
+				return 0
+			}
+		}
+	}
+}
+
+// Apply Insert With Name Reference (1Txxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+// local
+func encInstNameRef(tbl QpackTable, s string, off int64, isSt bool) struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } } {
+	cap_2 := qpacktableCap(tbl)
+	ht := qpacktableHuff(tbl)
+	if (cap_2 < 32) {
+		return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
+	} else {
+		ri := qpackDecodeInt(s, off, 6)
+		if (ri == nil) {
+			return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any {
+				if alTruthy(intTruncatedBoundedP(
+					s,
+					off,
+					6,
+					func() any { if alTruthy(isSt) { return 98 }; return alWrap((qpacktableInsertCount(tbl) - 1)) }(),
+				)) {
+					return 1
+				} else {
+					return 2
+				}
+			}(), Tail: alCons(tbl, off)}
+		} else {
+			nm := encRefName(tbl, isSt, alHead(ri))
+			if (nm == nil) {
+				return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
+			} else {
+				valMax := alWrap((alWrap((cap_2 - 32)) - alLen(nm)))
+				if (valMax < 0) {
+					return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
+				} else {
+					rv := qpackDecodeStr(s, alTail(ri), 7, true, ht, valMax)
+					if (rv == nil) {
+						return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(strTruncatedP(s, alTail(ri), 7, valMax)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
+					} else {
+						t2 := qpackTableInsert(tbl, nm, alHead(rv))
+						if (t2 == nil) {
+							return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
+						} else {
+							return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 0, Tail: alCons(t2, alTail(rv))}
+						}
+					}
+				}
+			}
+		}
+	}
+}
+
+// Apply Insert With Literal Name (01Hxxxxx) at off; status 0=ok, 1=need-more, 2=error 513.
+// local
+func encInstLitName(tbl QpackTable, s string, off int64) struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } } {
+	nameMax := alWrap((qpacktableCap(tbl) - 32))
+	ht := qpacktableHuff(tbl)
+	if (nameMax < 0) {
+		return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
+	} else {
+		rn := qpackDecodeStr(s, off, 5, true, ht, nameMax)
+		if (rn == nil) {
+			return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(strTruncatedP(s, off, 5, nameMax)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
+		} else {
+			valMax := alWrap((nameMax - alLen(alHead(rn))))
+			if (valMax < 0) {
+				return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
+			} else {
+				rv := qpackDecodeStr(s, alTail(rn), 7, true, ht, valMax)
+				if (rv == nil) {
+					return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(strTruncatedP(s, alTail(rn), 7, valMax)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
+				} else {
+					t2 := qpackTableInsert(tbl, alHead(rn), alHead(rv))
+					if (t2 == nil) {
+						return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
+					} else {
+						return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 0, Tail: alCons(t2, alTail(rv))}
+					}
+				}
+			}
 		}
 	}
 }
@@ -1155,67 +1377,14 @@ func strTruncatedP(s string, off int64, n int64) bool {
 // local
 func encInstStep(tbl QpackTable, s string, off int64) struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } } {
 	b := alAt(s, off)
-	ht := qpacktableHuff(tbl)
-	cap_2 := qpacktableCap(tbl)
 	if ((b & 128) == 128) {
-		isSt := ((b & 64) == 64)
-		ri := qpackDecodeInt(s, off, 6)
-		if (ri == nil) {
-			return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(intTruncatedP(s, off, 6)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
-		} else {
-			rv := qpackDecodeStr(s, alTail(ri), 7, true, ht, cap_2)
-			if (rv == nil) {
-				return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(strTruncatedP(s, alTail(ri), 7)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
-			} else {
-				nm := func() any {
-					if alTruthy(isSt) {
-						if ((alHead(ri) < 0) || (alHead(ri) >= 99)) {
-							return nil
-						} else {
-							return qpackStaticName(alHead(ri))
-						}
-					} else {
-						e := qpackTableGetAbs(tbl, alWrap((alWrap((qpacktableInsertCount(tbl) - 1)) - alHead(ri))))
-						if (e == nil) {
-							return nil
-						} else {
-							return qpackentryName(e)
-						}
-					}
-				}()
-				if (nm == nil) {
-					return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
-				} else {
-					t2 := qpackTableInsert(tbl, nm, alHead(rv))
-					if (t2 == nil) {
-						return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
-					} else {
-						return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 0, Tail: alCons(t2, alTail(rv))}
-					}
-				}
-			}
-		}
+		return encInstNameRef(tbl, s, off, ((b & 64) == 64))
 	} else if ((b & 192) == 64) {
-		rn := qpackDecodeStr(s, off, 5, true, ht, cap_2)
-		if (rn == nil) {
-			return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(strTruncatedP(s, off, 5)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
-		} else {
-			rv := qpackDecodeStr(s, alTail(rn), 7, true, ht, cap_2)
-			if (rv == nil) {
-				return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(strTruncatedP(s, alTail(rn), 7)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
-			} else {
-				t2 := qpackTableInsert(tbl, alHead(rn), alHead(rv))
-				if (t2 == nil) {
-					return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 2, Tail: alCons(tbl, off)}
-				} else {
-					return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: 0, Tail: alCons(t2, alTail(rv))}
-				}
-			}
-		}
+		return encInstLitName(tbl, s, off)
 	} else if ((b & 224) == 32) {
 		rc := qpackDecodeInt(s, off, 5)
 		if (rc == nil) {
-			return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(intTruncatedP(s, off, 5)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
+			return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(intTruncatedBoundedP(s, off, 5, qpacktableMaxCap(tbl))) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
 		} else {
 			t2 := qpackTableSetCap(tbl, alHead(rc))
 			if (t2 == nil) {
@@ -1227,7 +1396,7 @@ func encInstStep(tbl QpackTable, s string, off int64) struct{ Head int64; Tail s
 	} else {
 		rd := qpackDecodeInt(s, off, 5)
 		if (rd == nil) {
-			return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(intTruncatedP(s, off, 5)) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
+			return struct{ Head int64; Tail struct{ Head QpackTable; Tail int64 } }{Head: func() any { if alTruthy(intTruncatedBoundedP(s, off, 5, alWrap((qpacktableInsertCount(tbl) - 1)))) { return 1 }; return 2 }(), Tail: alCons(tbl, off)}
 		} else {
 			e := qpackTableGetAbs(tbl, alWrap((alWrap((qpacktableInsertCount(tbl) - 1)) - alHead(rd))))
 			if (e == nil) {

@@ -825,8 +825,11 @@ func xaMpatRevItems(_ stk0: Any?, _ stk: Any?) -> Any? {
     }
 }
 
-/// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field.
-func xaMpatPcNominal(_ p: Any?, _ v: Any?, _ sdx: Any?, _ rem: Any?, _ steps: Any?, _ gid: Any?, _ ctx: Any?) -> Any? {
+/// Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+/// value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+/// checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+/// newtype over the nominal); a struct's fields then read that narrowed value.
+func xaMpatPcNominal(_ p: Any?, _ v: Any?, _ sdx: Any?, _ apri: Any?, _ rem: Any?, _ steps: Any?, _ gid: Any?, _ ctx: Any?) -> Any? {
     let stbl = nth(3, ctx)
     let hn = xaMpatHn(p)
     let args = p.1
@@ -855,13 +858,21 @@ func xaMpatPcNominal(_ p: Any?, _ v: Any?, _ sdx: Any?, _ rem: Any?, _ steps: An
                     nf,
                     1,
                     gp.0,
-                    xaMpatMark(sdx, ["__xa_mty", stringToSymbol(nth(0, vrec)), nil, "variant"]),
+                    xaMpatMark(
+                        sdx,
+                        ["__xa_mty", stringToSymbol(nth(0, vrec)), nil, "variant", stringToSymbol(hn), apri]
+                    ),
                     hn,
                     stbl,
                     nil
                 )
             } else {
-                return xaMpatVrefReads(nf, 1, sdx, nil)
+                return xaMpatVrefReads(
+                    nf,
+                    1,
+                    xaMpatMark(sdx, ["__xa_mty", stringToSymbol(hn), nil, "struct", stringToSymbol(hn), apri]),
+                    nil
+                )
             }
         }())
         let r = xaMpatPcSlots(args, 1, v, sdx, rds, sds, nil, steps1, gp.1)
@@ -1322,7 +1333,7 @@ func xaMpatPcPat(_ it: Any?, _ rem: Any?, _ steps: Any?, _ outs: Any?, _ gid: An
     } else if hn == "or" {
         fatalError("Match error: internal: or pattern reached the probe compiler")
     } else {
-        let r = xaMpatPcNominal(p, v, sdx, rem, steps, gid, ctx)
+        let r = xaMpatPcNominal(p, v, sdx, (top != nil ? nth(1, ctx) : nil), rem, steps, gid, ctx)
         return [nth(0, r), nth(1, r), outs, nth(2, r)]
     }
 }
