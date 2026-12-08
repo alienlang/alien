@@ -1,0 +1,470 @@
+;;; lib/web/compress_stream_io.aln -- O(1)-memory streaming sidecar generation and decompression-verified admission
+;;; Requires !fs / !fs-ro / !try (zero actors, zero monitors). Implements Wave 8 §6.5 and §5.8 E4:
+;;; atomic temp-file generation (.aw8-<16hex>.tmp cleanup, 65,535-byte pieces, finish before fdatasync+rename+fsync-dir)
+;;; and boot-time admission via bounded streaming inflate compared byte-for-byte against the identity file.
+
+(module web.compress_stream_io
+  (export
+    SidecarInfo make-sidecarinfo sidecarinfo-path sidecarinfo-rel-path sidecarinfo-identity-digest
+    sidecarinfo-identity-size sidecarinfo-sidecar-size sidecarinfo-coding
+    SidecarPolicy make-sidecarpolicy sidecarpolicy-public-prefixes sidecarpolicy-max-identity-bytes
+    sidecar-policy-default
+    compress-stream-file compress-stream-register-sidecar compress-stream-register-sidecar-routes
+    compress-stream-register-sidecar-ex sidecar-server-assets)
+
+  (import result :as res)
+  (import deflate :as df)
+  (import inflate_stream :as is)
+  (import web.types :as wt)
+  (import web.http_cond :as hc)
+  (import web.compress_core :as cmpc)
+  (import web.static_bundle :as sb)
+  (import web.compress_stream :as cs)
+
+  ;; Result metadata returned after atomically publishing a generated offline sidecar.
+  (struct SidecarInfo
+    (path str)
+    (rel-path str)
+    (identity-digest str)
+    (identity-size i64)
+    (sidecar-size i64)
+    (coding cs/StreamCoding))
+
+  ;; Operator-declared admission policy: explicit public URL prefixes and identity size cap.
+  (struct SidecarPolicy
+    (public-prefixes (list str))
+    (max-identity-bytes i64))
+
+  ;; Construct a SidecarPolicy with the default 64 MiB identity size limit.
+  (def sidecar-policy-default ((public-prefixes (list str))) -> SidecarPolicy
+    (make-sidecarpolicy public-prefixes 67108864))
+
+  ;; Safe maximum file offset matching §6.5 JS integer domain (2^53 - 1).
+  (def- MAX-OFFSET () -> i64 9007199254740991)
+
+  ;; Strip a trailing slash from root directory path unless root is "/".
+  (def- trim-root ((root str)) -> str
+    (let ((n (len root)))
+      (if (and (fx> n 1) (fx= (byte root (fx- n 1)) 47)) (sub root 0 (fx- n 1)) root)))
+
+  ;; True iff s contains no control bytes, backslashes, or ".." path traversal segments.
+  (def- safe-path-loop ((s str) (i i64) (n i64)) -> bool
+    (if (fx>= i n) t
+      (let ((b (byte s i)))
+        (cond
+          ((or (fx<= b 31) (fx= b 127) (fx= b 92)) nil)
+          ((and (fx= b 46) (fx< (fx+ i 1) n) (fx= (byte s (fx+ i 1)) 46)) nil)
+          (t (safe-path-loop s (fx+ i 1) n))))))
+
+  ;; True iff s is a normalized absolute path starting with "/".
+  (def- safe-abs-path-p ((s str)) -> bool
+    (and (fx> (len s) 0) (fx= (byte s 0) 47) (safe-path-loop s 0 (len s))))
+
+  ;; Find the last '/' index in path, or -1 if none.
+  (def- last-slash ((s str) (i i64)) -> i64
+    (cond
+      ((fx< i 0) -1)
+      ((fx= (byte s i) 47) i)
+      (t (last-slash s (fx- i 1)))))
+
+  ;; Return parent directory of absolute path s.
+  (def- path-dir ((s str)) -> str
+    (let ((sl (last-slash s (fx- (len s) 1))))
+      (cond ((fx<= sl 0) "/") (t (sub s 0 sl)))))
+
+  ;; Return final basename component of path s.
+  (def- path-base ((s str)) -> str
+    (let ((sl (last-slash s (fx- (len s) 1))))
+      (if (fx< sl 0) s (sub s (fx+ sl 1) (len s)))))
+
+  ;; True iff all bytes in s[i..end) are lowercase ASCII hexadecimal digits (0-9, a-f).
+  (def- lower-hex-range-p ((s str) (i i64) (end i64)) -> bool
+    (if (fx>= i end) t
+      (let ((b (byte s i)))
+        (and (or (and (fx>= b 48) (fx<= b 57)) (and (fx>= b 97) (fx<= b 102)))
+             (lower-hex-range-p s (fx+ i 1) end)))))
+
+  ;; True iff filename is exactly ".aw8-<16 lowercase hex>.tmp".
+  (def- aw8-tmp-name-p ((name str)) -> bool
+    (and (fx= (len name) 25)
+         (string-eq-at name 0 ".aw8-")
+         (string-eq-at name 21 ".tmp")
+         (lower-hex-range-p name 5 21)))
+
+  ;; Run sys-lstat under xa-try, returning (size mtime mode is-dir) or nil on error/absence.
+  (def- try-lstat ((path str)) -> (? (list i64)) (!fs-ro !try)
+    (match (res/from-try (xa-try (lambda () -> (? (list i64)) (sys-lstat path))))
+      ((res/Ok st) st)
+      ((res/Err _) nil)))
+
+  ;; True iff lstat result represents a regular, non-symlink file (S_IFMT == S_IFREG = 32768).
+  (def- regular-file-stat-p ((st (? (list i64)))) -> bool
+    (and (not (null st)) (fx= (fxand (nth 2 st) 61440) 32768)))
+
+  ;; Best-effort unlink ignoring ENOENT/errors during error cleanup.
+  (def- try-unlink ((path str)) -> bool (!fs !try)
+    (match (res/from-try (xa-try (lambda () -> bool (sys-unlink path))))
+      ((res/Ok ok) ok)
+      ((res/Err _) nil)))
+
+  ;; Unlink every leftover regular ".aw8-<16hex>.tmp" file in dir without touching any other entry.
+  (def- cleanup-tmps-loop ((dir str) (xs (list str))) -> bool (!fs-ro !fs !try)
+    (if (null xs) t
+      (let ((name (car xs)))
+        (if (aw8-tmp-name-p name)
+          (let* ((full (cat (trim-root dir) "/" name))
+                 (st (try-lstat full)))
+            (if (regular-file-stat-p st) (try-unlink full) nil))
+          nil)
+        (cleanup-tmps-loop dir (cdr xs)))))
+
+  ;; Scan dir and remove leftover ".aw8-<16hex>.tmp" regular files before starting a new sidecar write.
+  (def- cleanup-dir-tmps ((dir str)) -> bool (!fs-ro !fs !try)
+    (match (res/from-try (xa-try (lambda () -> (list str) (sys-readdir dir))))
+      ((res/Ok xs) (cleanup-tmps-loop dir xs))
+      ((res/Err _) nil)))
+
+  ;; Read up to want bytes from fd at off, looping on short reads until want bytes or EOF.
+  (def- pread-exact-loop ((fd i64) (want i64) (off i64) (acc !strbuf)) -> (res/Result str str) (!fs-ro !try)
+    (if (fx<= want 0)
+      (res/Ok (strbuf-to-str acc))
+      (match (res/from-try (xa-try (lambda () -> str (fd-pread fd want off))))
+        ((res/Err msg) (res/Err (cat "sidecar: pread failed: " msg)))
+        ((res/Ok chunk)
+         (let ((got (len chunk)))
+           (if (fx= got 0)
+             (res/Ok (strbuf-to-str acc))
+             (pread-exact-loop fd (fx- want got) (fx+ off got) (strbuf-push-str! acc chunk))))))))
+
+  ;; Positional read of exact want bytes (or fewer only at true EOF).
+  (def- pread-exact ((fd i64) (want i64) (off i64)) -> (res/Result str str) (!fs-ro !try)
+    (pread-exact-loop fd want off (strbuf-new (if (fx< want 65536) want 65536))))
+
+  ;; Write all bytes of data[idx..len) at file offset off, looping on short writes and checking offset bounds.
+  (def- pwrite-all-loop ((fd i64) (data str) (idx i64) (n i64) (off i64)) -> (res/Result i64 str) (!fs !try)
+    (cond
+      ((fx>= idx n) (res/Ok off))
+      ((fx> (fx- n idx) (fx- (MAX-OFFSET) off)) (res/Err "sidecar: output offset exceeds 2^53 - 1"))
+      (t (let* ((slice (if (fx= idx 0) data (sub data idx n)))
+                (wr (fd-pwrite fd slice off)))
+           (if (fx<= wr 0)
+             (res/Err "sidecar: pwrite failed")
+             (pwrite-all-loop fd data (fx+ idx wr) n (fx+ off wr)))))))
+
+  ;; Write complete string data to fd at off, returning updated file offset.
+  (def- pwrite-all ((fd i64) (data str) (off i64)) -> (res/Result i64 str) (!fs !try)
+    (pwrite-all-loop fd data 0 (len data) off))
+
+  ;; Stream 65,535-byte identity pieces through CStream into out-fd, folding identity bytes into E4 digest.
+  (def- gen-stream-loop ((in-fd i64) (out-fd i64) (in-off i64) (in-size i64) (out-off i64)
+                         (stream cs/CStream) (dig cs/SidecarDigest))
+    -> (res/Result (pair i64 str) str) (!fs-ro !fs !try)
+    (if (fx>= in-off in-size)
+      (let (((s-fin cs/CStream) (cs/cstream-finish! stream)))
+        (match (cs/cstream-out s-fin)
+          ((res/Err msg) (res/Err (cat "sidecar: finish failed: " msg)))
+          ((res/Ok final-bytes)
+           (match (pwrite-all out-fd final-bytes out-off)
+             ((res/Err msg) (res/Err msg))
+             ((res/Ok end-off) (res/Ok (cons end-off (cs/sidecar-digest-hex dig))))))))
+      (let ((want (let ((rem (fx- in-size in-off))) (if (fx< rem 65535) rem 65535))))
+        (match (pread-exact in-fd want in-off)
+          ((res/Err msg) (res/Err msg))
+          ((res/Ok piece)
+           (if (not (fx= (len piece) want))
+             (res/Err "sidecar: unexpected EOF while reading identity")
+             (let (((s1 cs/CStream) (cs/cstream-push! stream piece)))
+               (match (cs/cstream-out s1)
+                 ((res/Err msg) (res/Err (cat "sidecar: push failed: " msg)))
+                 ((res/Ok comp-bytes)
+                  (match (pwrite-all out-fd comp-bytes out-off)
+                    ((res/Err msg) (res/Err msg))
+                    ((res/Ok next-off)
+                     (gen-stream-loop in-fd out-fd (fx+ in-off want) in-size next-off s1
+                                      (cs/sidecar-digest-update dig piece)))))))))))))
+
+  ;; Atomically generate a content-addressed gzip or zlib sidecar from root+rel in bounded O(1) memory (§6.5).
+  (def compress-stream-file ((root str) (rel str) (c cs/StreamCoding) (level i64) (max-in i64)) -> (res/Result SidecarInfo str) (!fs-ro !fs !try)
+    (cond
+      ((or (not (safe-abs-path-p root)) (not (safe-abs-path-p rel)))
+       (res/Err "sidecar: unsafe root or relative path"))
+      ((or (fx< level 0) (fx> level 9)) (res/Err "sidecar: level must be 0..9"))
+      ((or (fx< max-in 0) (fx> max-in (MAX-OFFSET))) (res/Err "sidecar: invalid max-in limit"))
+      (t
+       (let* ((id-path (cat (trim-root root) rel))
+              (dir (path-dir id-path))
+              (base (path-base rel))
+              (_clean (cleanup-dir-tmps dir))
+              (st (try-lstat id-path)))
+         (cond
+           ((not (regular-file-stat-p st)) (res/Err "sidecar: identity is missing or not a regular file"))
+           ((fx> (nth 0 st) max-in) (res/Err "sidecar: identity exceeds max-in"))
+           (t
+            (let* ((id-size (nth 0 st))
+                   (in-fd (fd-open id-path 64 0)))
+              (cond
+                ((fx< in-fd 0)
+                 (res/Err "sidecar: failed to open identity file"))
+                ((not (fx= (fd-size in-fd) id-size))
+                 (progn (fd-close in-fd) (res/Err "sidecar: identity size changed during open")))
+                (t
+                 (let* ((rnd-res (res/from-try (xa-try (lambda () -> str (sys-random-bytes 8))))))
+                   (match rnd-res
+                     ((res/Err msg) (progn (fd-close in-fd) (res/Err (cat "sidecar: csprng failed: " msg))))
+                     ((res/Ok rnd)
+                      (let* ((tmp-path (cat (trim-root dir) "/.aw8-" (cs/sidecar-bytes->hex rnd) ".tmp"))
+                             (out-fd (fd-open tmp-path 77 420)))
+                        (if (fx< out-fd 0)
+                          (progn (fd-close in-fd) (res/Err "sidecar: failed to create exclusive temp file"))
+                          (let ((gen (gen-stream-loop in-fd out-fd 0 id-size 0
+                                                      (cs/cstream-new c level) (cs/sidecar-digest-new))))
+                            (match gen
+                              ((res/Err msg)
+                               (progn (fd-close out-fd) (fd-close in-fd) (try-unlink tmp-path) (res/Err msg)))
+                              ((res/Ok pair-res)
+                               (let* ((sc-size (car pair-res))
+                                      (dig-hex (cdr pair-res))
+                                      (sync-ok (fx= (fd-fdatasync out-fd) 0))
+                                      (close-ok (fx= (fd-close out-fd) 0))
+                                      (_ci (fd-close in-fd))
+                                      (ext (match c ((cs/StreamGzip) ".gz") ((cs/StreamZlib) ".zz")))
+                                      (dst-rel (cat rel "." dig-hex ext))
+                                      (dst-path (cat (trim-root dir) "/" base "." dig-hex ext)))
+                                 (if (not (and sync-ok close-ok))
+                                   (progn (try-unlink tmp-path) (res/Err "sidecar: fdatasync or close failed"))
+                                   (match (res/from-try (xa-try (lambda () -> bool (sys-rename tmp-path dst-path))))
+                                     ((res/Err msg)
+                                      (progn (try-unlink tmp-path) (res/Err (cat "sidecar: rename failed: " msg))))
+                                     ((res/Ok _)
+                                      (if (fx= (fd-fsync-dir dir) 0)
+                                        (res/Ok (make-sidecarinfo dst-path dst-rel dig-hex id-size sc-size c))
+                                        (res/Err "sidecar: fsync-dir failed")))))))))))))))))))))))
+
+  ;; True iff url-path lies under explicit public prefix p (segment-bounded prefix match).
+  (def- under-prefix-p ((url-path str) (p str)) -> bool
+    (let ((pl (len p)) (ul (len url-path)))
+      (and (safe-abs-path-p p) (fx>= ul pl) (string-eq-at url-path 0 p)
+           (or (fx= ul pl)
+               (fx= (byte p (fx- pl 1)) 47)
+               (fx= (byte url-path pl) 47)))))
+
+  ;; True iff url-path matches at least one prefix in prefixes.
+  (def- under-any-prefix-p ((url-path str) (prefixes (list str))) -> bool
+    (and (not (null prefixes))
+         (or (under-prefix-p url-path (car prefixes)) (under-any-prefix-p url-path (cdr prefixes)))))
+
+  ;; True iff a comma-separated Cache-Control header list contains a no-transform directive.
+  (def- has-no-transform-tokens ((xs (list str))) -> bool
+    (and (not (null xs))
+         (let* ((tok (car xs)) (eq0 (bytes-find-byte tok 0 61))
+                (name (wt/ascii-lower (wt/trim-ows (if (fx< eq0 0) tok (sub tok 0 eq0))))))
+           (or (equal name "no-transform") (has-no-transform-tokens (cdr xs))))))
+
+  ;; Check Cache-Control strings for no-transform.
+  (def- no-transform-p ((cc-lines (list str))) -> bool
+    (has-no-transform-tokens (hc/comma-tokens cc-lines)))
+
+  ;; Extract the 64-char lowercase hex E4 digest from "<id-base>.<64hex>.gz", or nil if malformed.
+  (def- parse-sidecar-digest ((id-base str) (sc-base str)) -> (? str)
+    (let ((ib (len id-base)) (sb (len sc-base)))
+      (if (and (fx= sb (fx+ ib 68))
+               (string-eq-at sc-base 0 id-base)
+               (fx= (byte sc-base ib) 46)
+               (string-eq-at sc-base (fx+ ib 65) ".gz")
+               (lower-hex-range-p sc-base (fx+ ib 1) (fx+ ib 65)))
+        (sub sc-base (fx+ ib 1) (fx+ ib 65))
+        nil)))
+
+  ;; Check final 8-byte gzip trailer (CRC-32, ISIZE), total output size, and E4 identity digest.
+  (def- verify-trailer ((sc-fd i64) (nsc-off i64) (sc-size i64) (nid-off i64) (id-size i64)
+                        (ncrc i64) (ndig cs/SidecarDigest) (rem-buf str) (exp-dig str))
+    -> (res/Result bool str) (!fs-ro !try)
+    (let ((rem-file (fx- sc-size nsc-off)))
+      (if (not (fx= (fx+ (len rem-buf) rem-file) 8))
+        (res/Err "sidecar: invalid or trailing gzip trailer length")
+        (let ((tr-res (if (fx= rem-file 0) (res/Ok "") (pread-exact sc-fd rem-file nsc-off))))
+          (match tr-res
+            ((res/Err msg) (res/Err msg))
+            ((res/Ok tr-rest)
+             (let ((tr (cat rem-buf tr-rest)))
+               (cond
+                 ((not (fx= (len tr) 8)) (res/Err "sidecar: truncated gzip trailer"))
+                 ((not (fx= nid-off id-size)) (res/Err "sidecar: decompressed size mismatch"))
+                 ((not (fx= (bytes-u32-at tr 0) (fxand ncrc 4294967295)))
+                  (res/Err "sidecar: gzip CRC-32 mismatch"))
+                 ((not (fx= (bytes-u32-at tr 4) (fxand id-size 4294967295)))
+                  (res/Err "sidecar: gzip ISIZE mismatch"))
+                 ((not (equal (cs/sidecar-digest-hex ndig) exp-dig))
+                  (res/Err "sidecar: E4 identity digest mismatch"))
+                 (t (res/Ok t))))))))))
+
+  ;; Step through one buffered compressed chunk, comparing inflated output byte-for-byte with identity,
+  ;; then tail-calling verify-file-loop (for more input) or verify-trailer (on done).
+  (def- verify-chunk-loop ((id-fd i64) (sc-fd i64) (nsc-off i64) (sc-size i64)
+                           (sc-chunk str) (coff i64) (clen i64)
+                           (id-off i64) (id-size i64) (crc i64) (dig cs/SidecarDigest)
+                           (inf is/InflateStream) (exp-dig str))
+    -> (res/Result bool str) (!fs-ro !try)
+    (let (((s1 is/InflateStream) (is/inflate-stream-step! inf sc-chunk coff 65536)))
+      (match (is/inflate-stream-out s1)
+        ((res/Err _) (res/Err "sidecar: streaming inflate failed"))
+        ((res/Ok step)
+         (match step
+           ((is/InflateStep out-bytes consumed done)
+            (let ((olen (len out-bytes)))
+              (if (fx> (fx+ id-off olen) id-size)
+                (res/Err "sidecar: decompressed output exceeds identity size")
+                (let ((cmp-res (if (fx= olen 0) (res/Ok "") (pread-exact id-fd olen id-off))))
+                  (match cmp-res
+                    ((res/Err msg) (res/Err msg))
+                    ((res/Ok id-slice)
+                     (if (not (equal id-slice out-bytes))
+                       (res/Err "sidecar: decompressed bytes do not match identity")
+                       (let* ((noff (fx+ id-off olen))
+                              (ncrc (if (fx= olen 0) crc (df/crc32-update crc id-slice)))
+                              (ndig (if (fx= olen 0) dig (cs/sidecar-digest-update dig id-slice)))
+                              (ncoff (fx+ coff consumed)))
+                         (cond
+                           (done
+                            (let ((rem (cat (is/inflate-stream-tail s1) (sub sc-chunk ncoff clen))))
+                              (verify-trailer sc-fd nsc-off sc-size noff id-size ncrc ndig rem exp-dig)))
+                           ((and (fx>= ncoff clen) (fx= olen 0))
+                            (verify-file-loop id-fd sc-fd nsc-off sc-size noff id-size ncrc ndig s1 exp-dig))
+                           ((and (fx= consumed 0) (fx= olen 0))
+                            (res/Err "sidecar: inflate made no progress"))
+                           ((fx< ncoff clen)
+                            (verify-chunk-loop id-fd sc-fd nsc-off sc-size sc-chunk ncoff clen
+                                               noff id-size ncrc ndig s1 exp-dig))
+                           (t
+                            (verify-chunk-loop id-fd sc-fd nsc-off sc-size "" 0 0
+                                               noff id-size ncrc ndig s1 exp-dig))))))))))))))))
+
+  ;; Stream sidecar file in 64 KiB chunks through verify-chunk-loop, verifying exact trailer and E4 digest.
+  (def- verify-file-loop ((id-fd i64) (sc-fd i64) (sc-off i64) (sc-size i64)
+                          (id-off i64) (id-size i64) (crc i64) (dig cs/SidecarDigest)
+                          (inf is/InflateStream) (exp-dig str)) -> (res/Result bool str) (!fs-ro !try)
+    (if (fx>= sc-off sc-size)
+      (res/Err "sidecar: truncated stream before end of DEFLATE block")
+      (let ((want (let ((rem (fx- sc-size sc-off))) (if (fx< rem 65536) rem 65536))))
+        (match (pread-exact sc-fd want sc-off)
+          ((res/Err msg) (res/Err msg))
+          ((res/Ok sc-chunk)
+           (if (not (fx= (len sc-chunk) want))
+             (res/Err "sidecar: short read on sidecar file")
+             (verify-chunk-loop id-fd sc-fd (fx+ sc-off want) sc-size sc-chunk 0 want
+                                id-off id-size crc dig inf exp-dig)))))))
+
+  ;; Resolve sidecar path to (root-dir . sidecar-rel-path), accepting either relative URL path or full path under root.
+  (def- resolve-sidecar-rel ((root-dir str) (sidecar str)) -> (? str)
+    (let* ((rt (trim-root root-dir)) (rlen (len rt)))
+      (cond
+        ((and (fx> (len sidecar) rlen) (string-eq-at sidecar 0 rt) (fx= (byte sidecar rlen) 47))
+         (let ((rel (sub sidecar rlen (len sidecar)))) (if (safe-abs-path-p rel) rel nil)))
+        ((safe-abs-path-p sidecar) sidecar)
+        (t nil))))
+
+  ;; Verify and admit a disk-backed gzip sidecar into StaticBundle with explicit route policy and header checks (§6.5).
+  (def compress-stream-register-sidecar-ex ((b sb/StaticBundle) (pol SidecarPolicy) (route-pol cmpc/CompressPolicy)
+                                            (asset-hdrs (list (pair str str))) (url-path str) (sidecar str))
+    -> (res/Result sb/StaticBundle str) (!fs-ro !fs !try)
+    (let* ((va (get (sb/staticbundle-assets b) url-path))
+           (in-mem (get (sb/staticbundle-contents b) url-path))
+           (is-pub (match route-pol ((cmpc/CompressPublic _) t) (_ nil)))
+           (cc-all (cons (sb/static-bundle-cache-control-for-path url-path)
+                         (hc/header-values asset-hdrs "cache-control"))))
+      (cond
+        ((not (under-any-prefix-p url-path (sidecarpolicy-public-prefixes pol)))
+         (res/Err "sidecar: url-path is outside SidecarPolicy.public-prefixes"))
+        ((or (null va) (not (null in-mem)))
+         (res/Err "sidecar: url-path must be a disk-backed manifest VerifiedAsset"))
+        ((not is-pub) (res/Err "sidecar: route policy must be CompressPublic"))
+        ((not (cmpc/compressible-mime-p (wt/verifiedasset-content-type va)))
+         (res/Err "sidecar: asset MIME type is not compressible"))
+        ((no-transform-p cc-all) (res/Err "sidecar: asset carries no-transform"))
+        (t
+         (let* ((id-path (wt/verifiedasset-file-path va))
+                (root-dir (sub id-path 0 (fx- (len id-path) (len url-path))))
+                (sc-rel (resolve-sidecar-rel root-dir sidecar)))
+           (if (null sc-rel)
+             (res/Err "sidecar: invalid sidecar path")
+             (let* ((sc-base (path-base sc-rel))
+                    (id-base (path-base url-path))
+                    (exp-dig (parse-sidecar-digest id-base sc-base))
+                    (sc-path (cat (trim-root root-dir) sc-rel)))
+               (cond
+                 ((aw8-tmp-name-p sc-base) (res/Err "sidecar: refusing temporary .aw8-*.tmp file"))
+                 ((null exp-dig) (res/Err "sidecar: sidecar filename must match <base>.<64hex>.gz"))
+                 (t
+                  (let ((id-st (try-lstat id-path)) (sc-st (try-lstat sc-path)))
+                    (cond
+                      ((not (regular-file-stat-p id-st)) (res/Err "sidecar: identity is not a regular file"))
+                      ((not (regular-file-stat-p sc-st)) (res/Err "sidecar: sidecar is not a regular file"))
+                      ((fx> (nth 0 id-st) (sidecarpolicy-max-identity-bytes pol))
+                       (res/Err "sidecar: identity exceeds SidecarPolicy.max-identity-bytes"))
+                      ((or (fx< (nth 0 sc-st) 18) (fx> (nth 0 sc-st) (cs/sidecar-max-size (nth 0 id-st))))
+                       (res/Err "sidecar: sidecar size outside admitted bound"))
+                      (t
+                       (let* ((id-size (nth 0 id-st)) (sc-size (nth 0 sc-st))
+                              (id-fd (fd-open id-path 64 0))
+                              (sc-fd (if (fx< id-fd 0) -1 (fd-open sc-path 64 0))))
+                         (if (or (fx< id-fd 0) (fx< sc-fd 0))
+                           (progn (if (fx>= id-fd 0) (fd-close id-fd) 0)
+                                  (if (fx>= sc-fd 0) (fd-close sc-fd) 0)
+                                  (res/Err "sidecar: failed to open identity or sidecar"))
+                           (let ((v-res
+                                   (if (or (not (fx= (fd-size id-fd) id-size)) (not (fx= (fd-size sc-fd) sc-size)))
+                                     (res/Err "sidecar: file size changed during open")
+                                     (match (pread-exact sc-fd 10 0)
+                                       ((res/Err msg) (res/Err msg))
+                                       ((res/Ok hdr)
+                                        (if (not (equal hdr (cs/sidecar-gzip-header)))
+                                          (res/Err "sidecar: gzip header does not match fixed 10-byte format")
+                                          (let* ((budget (fx+ (fx+ (fx* 4 sc-size) (fx* 2 id-size)) 65536))
+                                                 ((inf is/InflateStream) (is/inflate-stream-new id-size budget 8)))
+                                            (verify-file-loop id-fd sc-fd 10 sc-size 0 id-size 0
+                                                              (cs/sidecar-digest-new) inf exp-dig))))))))
+                             (fd-close sc-fd)
+                             (fd-close id-fd)
+                             (match v-res
+                               ((res/Err msg) (res/Err msg))
+                               ((res/Ok _)
+                                (let ((wtag (sb/static-bundle-weak-variant-tag (wt/verifiedasset-etag va) "gzip")))
+                                  (match (wt/verified-asset-create root-dir sc-rel (wt/verifiedasset-content-type va)
+                                           sc-size wtag (wt/verifiedasset-allow-html va))
+                                    ((res/Err msg) (res/Err msg))
+                                    ((res/Ok v-va)
+                                     (sb/static-bundle-add-manifest-variant b url-path exp-dig v-va)))))))))))))))))))))
+
+  ;; Boot-time sidecar admission entrypoint (§6.5): enforces explicit public-prefixes AND real route CompressPolicy.
+  (def compress-stream-register-sidecar ((b sb/StaticBundle) (pol SidecarPolicy) (route-pol cmpc/CompressPolicy)
+                                         (url-path str) (sidecar str))
+    -> (res/Result sb/StaticBundle str) (!fs-ro !fs !try)
+    (compress-stream-register-sidecar-ex b pol route-pol nil url-path sidecar))
+
+  ;; Boot-time sidecar admission entrypoint resolving the route policy for url-path from a validated CompressRouteSet.
+  (def compress-stream-register-sidecar-routes ((b sb/StaticBundle) (pol SidecarPolicy) (routes cmpc/CompressRouteSet)
+                                                (url-path str) (sidecar str))
+    -> (res/Result sb/StaticBundle str) (!fs-ro !fs !try)
+    (compress-stream-register-sidecar-ex b pol (cmpc/compress-route-policy routes url-path nil) nil url-path sidecar))
+
+  ;; Check that every registered manifest-variant internal key for path exists in assets.
+  (def- check-mv-encs ((assets (map str wt/VerifiedAsset)) (encs (list str)) (m (map str str))) -> bool
+    (if (null encs) t
+      (let ((ikey (get m (car encs))))
+        (and (not (null ikey)) (has assets ikey) (check-mv-encs assets (cdr encs) m)))))
+
+  ;; Check every url-path in manifest-variants has all its internal keys in assets.
+  (def- check-all-mvs ((assets (map str wt/VerifiedAsset)) (paths (list str))
+                       (mvs (map str (pair str (map str str))))) -> bool
+    (if (null paths) t
+      (let ((entry (get mvs (car paths))))
+        (and (not (null entry))
+             (check-mv-encs assets (map-keys (cdr entry)) (cdr entry))
+             (check-all-mvs assets (cdr paths) mvs)))))
+
+  ;; Return StaticBundle's assets map for WebServerOpts.assets after confirming every manifest variant key is present.
+  (def sidecar-server-assets ((b sb/StaticBundle)) -> (res/Result (map str wt/VerifiedAsset) str)
+    (let ((assets (sb/staticbundle-assets b)) (mvs (sb/staticbundle-manifest-variants b)))
+      (if (check-all-mvs assets (map-keys mvs) mvs)
+        (res/Ok assets)
+        (res/Err "sidecar: missing registered manifest variant key in StaticBundle.assets")))))

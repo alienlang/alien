@@ -2514,3 +2514,14 @@ Pure power electronics and electric-machine models in SI units. Compile with `--
 - [`pelec_motor`](pelec_motor.aln): `pelec-pmsm p Ld Lq L0 Rs flux inertia drag` creates an unsaturated machine with an amplitude-invariant dq0 frame. `pelec-pmsm-mtpa` minimizes current at signed torque; `pelec-pmsm-envelope machine speed Imax Vmax` finds the maximum motoring point subject to the peak current disk and resistive voltage ellipse (negative speed gives negative torque). Unreachable speed returns `Err`. `pelec-pmsm-sim` returns row-major `[id, iq, i0, mechanical speed, mechanical angle]` from fixed-step RK4. Hold one `[vd, vq, v0, load torque]` row or supply one row per step. `pelec-im` and `pelec-im-steady` solve the stator-referred per-phase RMS induction equivalent circuit at the specified electrical frequency, for slip in `[-1,1]`. The output lists three-phase powers and the analytical positive-slip breakdown (which may lie beyond locked-rotor slip). Set `Rc=0` to omit the core-loss branch.
 
 Run `./tests/run_pkg_test.aln pelec_motor stats pure pkg` for independent numerical oracles, strict AIR-L verification, cross-target transcript parity, and bounded hostile trials. See the [six-language benchmark](../bench/pelec_motor/README.md) for the matched workloads and reproduction command.
+
+### `brotli` and `inflate_stream`
+
+Pure RFC 7932 Brotli decompression and resumable O(1)-memory RFC 1951 DEFLATE inflation (`--caps none --strict-types`, wasm32-compatible):
+
+- [`brotli`](brotli.aln), [`brotli_huff`](brotli_huff.aln), [`brotli_dict`](brotli_dict.aln), [`brotli_xform`](brotli_xform.aln): Pure RFC 7932 Brotli decoder (`WBITS 10..24`, simple and complex prefix codes, context maps with RLE and inverse MTF, all 4 literal context modes, block-type switching, stream-wide 4-entry distance ring, overlapping copies, and the full 122,784-byte static dictionary with all 121 Appendix B transforms). Enforces strict output, window, peak auxiliary-table (`1,048,576` entries / 8 MiB), empty-meta-block, and unified work budgets (`4 * len(s) + 2 * max-out + 65536`), with SHA-256 self-checks at dictionary load (`brotli-dict-load`) and deterministic regeneration via [`tools/scripts/gen-brotli-dict.aln`](../tools/scripts/gen-brotli-dict.aln).
+- [`inflate_stream`](inflate_stream.aln): Resumable, bounded-memory RFC 1951 DEFLATE inflater (`inflate-stream-new`, `inflate-stream-step!`) with an affine `!record` handle and 32 KiB sliding window, used by [`web.compress_stream_io`](web/compress_stream_io.aln) to verify offline gzip sidecars byte-for-byte at startup.
+
+## Third-Party Data Attribution
+
+- **RFC 7932 Brotli Static Dictionary & Appendix B Transforms** ([`lib/brotli_dict.aln`](brotli_dict.aln), [`lib/brotli_xform.aln`](brotli_xform.aln)): Reproduced from RFC 7932 (Appendices A and B) and Google Brotli (`dictionary.bin`, `transform.c`). Copyright (c) 2009, 2010, 2013-2016 by the Brotli Authors, licensed under the MIT License.
