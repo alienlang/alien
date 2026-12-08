@@ -638,6 +638,13 @@ def emit_fused_ew_ptx(
                     + "  cvt.u64.u32 %rd3, %r9;\n"
                 )
             return f"  div.u64 %rd3, {idx_reg}, {d1};\n"
+        def _add_st(idx: str, st: int) -> List[str]:
+            if st > 0:
+                return [f"  mad.lo.u64 %rd3, {idx}, {st}, %rd3;"]
+            if st < 0:
+                return [f"  mul.lo.u64 %rd6, {idx}, {-st};", "  sub.u64 %rd3, %rd3, %rd6;"]
+            return []
+
         if use_u32:
             code = [f"  cvt.u32.u64 %r8, {idx_reg};", "  mov.u64 %rd3, 0;"]
             for d in range(ndim - 1, -1, -1):
@@ -646,13 +653,13 @@ def emit_fused_ew_ptx(
                 if d == 0:
                     if st != 0:
                         code.append("  cvt.u64.u32 %rd5, %r8;")
-                        code.append(f"  mad.lo.u64 %rd3, %rd5, {st}, %rd3;")
+                        code.extend(_add_st("%rd5", st))
                 elif dim == 1:
                     continue
                 elif st != 0:
                     code.append(_emit_u32_divrem_const("%r8", "%r9", "%r8", dim, "%r11").rstrip("\n"))
                     code.append("  cvt.u64.u32 %rd5, %r9;")
-                    code.append(f"  mad.lo.u64 %rd3, %rd5, {st}, %rd3;")
+                    code.extend(_add_st("%rd5", st))
                 else:
                     code.append(_emit_u32_div_const("%r8", "%r8", dim, "%r11").rstrip("\n"))
             return "\n".join(code) + "\n"
@@ -662,18 +669,18 @@ def emit_fused_ew_ptx(
             st = strides[d]
             if d == 0:
                 if st != 0:
-                    code.append(f"  mad.lo.u64 %rd3, %rd4, {st}, %rd3;")
+                    code.extend(_add_st("%rd4", st))
             elif dim == 1:
                 continue
             elif (dim & (dim - 1)) == 0:
                 if st != 0:
                     code.append(f"  and.b64 %rd5, %rd4, {dim - 1};")
-                    code.append(f"  mad.lo.u64 %rd3, %rd5, {st}, %rd3;")
+                    code.extend(_add_st("%rd5", st))
                 code.append(f"  shr.u64 %rd4, %rd4, {dim.bit_length() - 1};")
             else:
                 if st != 0:
                     code.append(f"  rem.u64 %rd5, %rd4, {dim};")
-                    code.append(f"  mad.lo.u64 %rd3, %rd5, {st}, %rd3;")
+                    code.extend(_add_st("%rd5", st))
                 code.append(f"  div.u64 %rd4, %rd4, {dim};")
         return "\n".join(code) + "\n"
 
