@@ -22,6 +22,7 @@
   (import raster :as r)
   (import image :as img)
   (import image_codec :as ic)
+  (import jpeg :as jpg)
   (import png :as png)
   (import gif :as gif)
   (import webp_lossless :as webp)
@@ -404,7 +405,7 @@
                (res/Err "ERR_LIMIT: decoded image dimensions exceed max-dim or 4194304 pixels"))
               (t (pt/compositor-register-bitmap 0 "web" 0 bw bh (img/image-bytes rgba) 0 l)))))))))
 
-  ;; Decode PNG, GIF, lossless WebP, BMP, or sanitized SVG bytes (Wasm32-clean, bounded to [1, max-dim] & 4M pixels).
+  ;; Decode JPEG, PNG, GIF, lossless WebP, BMP, or sanitized SVG bytes (Wasm32-clean, bounded to [1, max-dim] & 4M pixels).
   (def web-decode-image-entry ((raw-bytes str) (max-dim i64) (limits lim/BrowserLimits)) -> (res/Result pt/BitmapAsset str)
     (let* ((l (lim/browser-clamp-limits limits))
            (md (clampi max-dim 1 4096))
@@ -418,6 +419,10 @@
                (ilim (img/image-limits md md max-px max-b))
                (clim (ic/codec-limits md md max-px max-b max-in 1 1048576)))
           (cond
+            ((equal fmt "jpeg")
+             (match (jpg/jpeg-decode-image-opts raw-bytes (jpg/jpeg-opts ilim t))
+               ((res/Err e) (res/Err (cat "ERR_DECODE_JPEG: " e)))
+               ((res/Ok im) (register-img im md l))))
             ((equal fmt "png")
              (match (png/png-decode-image-opts raw-bytes ilim)
                ((res/Err e) (res/Err (cat "ERR_DECODE_PNG: " e)))
@@ -447,7 +452,6 @@
                         (if (or (fx<= bw 0) (fx<= bh 0) (fx> bw md) (fx> bh md) (fx> (fx* bw bh) 4194304))
                           (res/Err "ERR_LIMIT: SVG dimensions exceed max-dim or 4194304 pixels")
                           (pt/compositor-register-bitmap 0 "web" 0 bw bh (r/canvas-pixels cv) 0 l)))))))))
-            ((equal fmt "jpeg") (res/Err "ERR_DECODE_JPEG: JPEG decode unsupported on wasm32-web"))
             (t (res/Err "ERR_DECODE: unsupported image format")))))))
 
   ;; Map a base64 alphabet byte to 0..63, -2 for '=', -3 for ASCII whitespace, or -1 for invalid.
@@ -831,9 +835,9 @@
                   (if (fx>= ea 255)
                     (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf doff sr) (fx+ doff 1) sg) (fx+ doff 2) sb) (fx+ doff 3) 255)
                     (let* ((inv (fx- 255 ea))
-                           ((t1 !u8-vec) (u8-vec-set buf doff (fxshr (fx+ (fx* sr ea) (fx* (at buf doff) inv)) 8)))
-                           ((t2 !u8-vec) (u8-vec-set t1 (fx+ doff 1) (fxshr (fx+ (fx* sg ea) (fx* (at t1 (fx+ doff 1)) inv)) 8)))
-                           ((t3 !u8-vec) (u8-vec-set t2 (fx+ doff 2) (fxshr (fx+ (fx* sb ea) (fx* (at t2 (fx+ doff 2)) inv)) 8))))
+                           ((t1 !u8-vec) (u8-vec-set buf doff (fx/ (fx+ (fx+ (fx* sr ea) (fx* (at buf doff) inv)) 127) 255)))
+                           ((t2 !u8-vec) (u8-vec-set t1 (fx+ doff 1) (fx/ (fx+ (fx+ (fx* sg ea) (fx* (at t1 (fx+ doff 1)) inv)) 127) 255)))
+                           ((t3 !u8-vec) (u8-vec-set t2 (fx+ doff 2) (fx/ (fx+ (fx+ (fx* sb ea) (fx* (at t2 (fx+ doff 2)) inv)) 127) 255))))
                       (u8-vec-set t3 (fx+ doff 3) 255)))))
             (blit-styled-row! b1 w src bw bh x0 rw sy dy (fx+ dx 1) dx1 op))))))
 

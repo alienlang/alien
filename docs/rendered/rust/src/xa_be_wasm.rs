@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 265 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 266 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -195,6 +195,11 @@ pub fn xa_be_wasm_tc_ffi_top() -> Val {
 /// Absolute address of the c-str scratch arena top offset (TC[70080]).
 pub fn xa_be_wasm_tc_cstr_top() -> Val {
     al_wrap((xa_be_wasm_tc_base() + 70080))
+}
+
+/// Absolute address of the saved with-arena snapshot stack head (TC[70088], wasm32 fresh-arena tasks).
+pub fn xa_be_wasm_tc_arena_save() -> Val {
+    al_wrap((xa_be_wasm_tc_base() + 70088))
 }
 
 /// Bytes of a host import record on the shadow stack: {prev record, $fp, arena depth, FFI cleanup head, c-str scratch
@@ -2458,10 +2463,15 @@ pub fn xa_be_wasm_fatal_stub_body(lbl: Val, n: Val, mc: Val) -> Val {
     xa_obj_wasm_unreachable(__th_8)
 }
 
-/// Unwind the with-arena depth to the i64 pushed by the reversed fragment tgt, calling rt_arena_unwind_to_depth only
-/// when it differs from TC[65496].
+/// Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt.
 pub fn xa_be_wasm_unwind_arena_to(tgt: Val, mc: Val, acc: Val) -> Val {
-    let __th_1 = acc;
+    let uw = xa_be_wasm_fn_info("rt_w2p_wasm_arena_unwind", mc);
+    let a0 = if uw.is_none() {
+        acc
+    } else {
+        xa_be_wasm_asm(acc, i32(xa_be_wasm_tc_arena_save()), mem(41, 3, 0), i64(0), op(82), if_(64), gget(xa_be_wasm_g_ssp()), call(nth(0, uw)), end())
+    };
+    let __th_1 = a0;
     let __th_2 = xa_obj_wasm_i32_const(xa_be_wasm_tc_arena_depth(), __th_1);
     let __th_3 = xa_obj_wasm_mem(41, 3, 0, __th_2);
     let __th_4 = xa_be_wasm_acc_append(tgt, __th_3);

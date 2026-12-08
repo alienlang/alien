@@ -1111,21 +1111,14 @@
                (movdqu-xm 0 4 288))))
     (xa-aead-ghash-block a6 0)))
 
-;; Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
-;; Leaves r8 = ctx.
-(def- xa-aead-gcm-setup-onto (acc nr p)
-  (let* ((a1 (xa-aead-expand-onto acc nr))
-         ;; Materialize constants on stack: [rsp+304]=ctr1, xmm6=bswap_mask, xmm7=poly.
-         (a1b (xa-aead-store-u32s a1 0 304 '(1 0 0 0)))
-         (a1c (xa-aead-load-xmm128 a1b 6 0 256 '(202182159 134810123 67438087 66051)))
-         (a1d (xa-aead-load-xmm128 a1c 7 0 256 '(0 3254779904 0 0)))
-         ;; H = AES(K, 0), byte-swap into xmm8, then compute H1, H_mid and the stored powers H^1..H^4.
-         (a3 (xa-aead-enc1 (xa-asm a1d (pxor-xx 8 8)) 8 nr))
-         (a4 (xa-aead-gcm-hpowers-onto (xa-aead-ghash-init-h (xa-asm a3 (pshufb-xx 8 6)))))
-         ;; Build J0 = nonce(12) || 0x00000001 in [rsp+256..271], compute E(K, J0) -> [rsp+240..255].
-         (a5 (xa-asm a4
-               (mov-rm 8 4 272)
+;; Build J0 in big-endian byte order into xmm11 (clobbers rax, rcx, rdx, rsi, r10, xmm0, xmm10, xmm12..15; keeps r8 = ctx).
+;; Fast path when ctx[80] == 12: J0 = nonce(12) || 0x00000001; else NIST SP 800-38D §7.1 GHASH(H, iv || pad || len).
+(def- xa-aead-gcm-j0-onto (acc p)
+  (let* ((a0 (xa-asm acc
                (mov-rm 6 8 8)
+               (mov-rm 1 8 80)
+               (cmp-ri 1 12)
+               (jcc "ne" (cat p "_j0_iv"))
                (mov-rm 0 6 0)
                (mov-mr 4 256 0)
                (mov-rm32 0 6 8)
@@ -1133,11 +1126,54 @@
                (mov-ri 0 16777216)
                (mov-mr32 4 268 0)
                (movdqu-xm 11 4 256)
-               (movdqa-xx 0 11)))
+               (jmp (cat p "_j0_done"))
+               (label (cat p "_j0_iv"))
+               (pxor-xx 10 10)
+               (label (cat p "_iv_lp"))
+               (cmp-ri 1 16)
+               (jcc "b" (cat p "_iv_rem"))
+               (movdqu-xm 0 6 0)))
+         (a1 (xa-aead-ghash-block a0 0))
+         (a2 (xa-asm a1
+               (add-ri 6 16)
+               (sub-ri 1 16)
+               (jmp (cat p "_iv_lp"))
+               (label (cat p "_iv_rem"))
+               (cmp-ri 1 0)
+               (jcc "e" (cat p "_iv_len"))))
+         (a3 (xa-asm (xa-aead-ghash-partial a2 (cat p "_iv"))
+               (label (cat p "_iv_len"))
+               (mov-rm 0 8 80)
+               (shl-ri 0 3)
+               (mov-mr 4 256 0)
+               (xor-rr 0 0)
+               (mov-mr 4 264 0)
+               (movdqu-xm 0 4 256)
+               (pxor-xx 10 0)))
+         (a4 (xa-aead-ghash-mul a3)))
+    (xa-asm a4
+      (movdqa-xx 11 10)
+      (pshufb-xx 11 6)
+      (label (cat p "_j0_done")))))
+
+;; Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
+;; Leaves r8 = ctx.
+(def- xa-aead-gcm-setup-onto (acc nr p)
+  (let* ((a1 (xa-aead-expand-onto acc nr))
+         ;; Materialize constants on stack: [rsp+304]=ctr1, xmm6=bswap_mask, xmm7=poly.
+         (a1b (xa-aead-store-u32s a1 0 304 '(1 0 0 0)))
+         (a1c (xa-aead-load-xmm128 a1b 6 0 256 '(202182159 134810123 67438087 66051)))
+         (a1d (xa-aead-load-xmm128 a1c 7 0 256 '(0 3254779904 0 0)))
+         ;; H = AES(K, 0), byte-swap into xmm8, then compute H1, H_mid and the stored powers H^1..H^4 (xmm10 = H^4').
+         (a3 (xa-aead-enc1 (xa-asm a1d (pxor-xx 8 8)) 8 nr))
+         (a4 (xa-aead-gcm-hpowers-onto (xa-aead-ghash-init-h (xa-asm a3 (pshufb-xx 8 6)))))
+         ;; Fill VAES H^5..H^8 frame while xmm10 holds H^4', then build J0 in xmm11 and E(K, J0) -> [rsp+240..255].
+         (a4b (xa-aead-vaes-setup (xa-asm a4 (mov-rm 8 4 272)) nr p))
+         (a5 (xa-asm (xa-aead-gcm-j0-onto a4b p) (movdqa-xx 0 11)))
          (a6 (xa-aead-enc1 a5 0 nr))
-         (a7 (xa-asm (xa-aead-vaes-setup a6 nr p)
+         (a7 (xa-asm a6
                (movdqu-mx 4 240 0)
-               ;; Keep xmm11 byte-swapped so low 32-bit lane is counter (= 1).
+               ;; Keep xmm11 byte-swapped so low 32-bit lane is the 32-bit big-endian counter of J0.
                (pshufb-xx 11 6)
                ;; Zero GHASH accumulator xmm10, then GHASH AAD.
                (pxor-xx 10 10)
@@ -2233,6 +2269,10 @@
       (not (null (xa-sb-has-p "rt_b_bytes_aes128_gcm_open" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_open" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes128_gcm_seal_iv" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes128_gcm_open_iv" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_seal_iv" rt-names)))
+      (not (null (xa-sb-has-p "rt_b_bytes_aes256_gcm_open_iv" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_seal" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_chacha20_poly1305_open" rt-names)))
       (not (null (xa-sb-has-p "rt_b_bytes_sha512" rt-names)))

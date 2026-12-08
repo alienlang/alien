@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 226 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 227 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1090,6 +1090,8 @@ def xct_rt_kind(name: str):
         return "keccak"
     elif al_equal(name, "rt_b_hmac_sha256"):
         return "hmac"
+    elif (al_equal(name, "rt_b_bytes_blake2b") or al_equal(name, "rt_b_bytes_blake2b_param")):
+        return "blake2b"
     elif al_equal(name, "rt_b_strbuf_new"):
         return "sbnew"
     elif al_equal(name, "rt_alloc"):
@@ -1180,6 +1182,8 @@ def xct_rt_write(c: XaiCfgMap, kind: str, name: str, args: list[Any], site: str,
         return xct_rt_keccak(c, name, args, site, where)
     elif al_equal(kind, "hmac"):
         return xct_rt_hmac(c, name, args, site, where)
+    elif al_equal(kind, "blake2b"):
+        return xct_rt_blake2b(c, name, args, site, where)
     elif al_equal(kind, "strcopy"):
         return xct_rt_strcopy(c, name, args, site, where)
     elif al_equal(kind, "vmake"):
@@ -1402,6 +1406,41 @@ def xct_rt_hmac(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str)
     c2 = (xct_viol(c1, (where + ": secret key length passed to " + name)) if al_truthy(ks) else c1)
     c3 = (xct_viol(c2, (where + ": secret message length passed to " + name)) if al_truthy(ms) else c2)
     return (xct_rg_put(c3, site, None, (kc if al_truthy(kc) else mc), None, "str"), xct_with_ln(xct_ptr_av(site, "str"), map_put({}, 32, True)))
+
+# CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+# (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+# of data, key (and salt/personal for `-param`) join into the fresh digest string.
+def xct_rt_blake2b(c: XaiCfgMap, name: str, args: list[Any], site: str, where: str):
+    a0 = xct_arg(args, 0)
+    a1 = xct_arg(args, 1)
+    a2 = xct_arg(args, 2)
+    p5 = al_equal(name, "rt_b_bytes_blake2b_param")
+    a3 = (xct_arg(args, 3) if al_truthy(p5) else None)
+    a4 = (xct_arg(args, 4) if al_truthy(p5) else None)
+    c1 = xct_need_pub(xct_need_pub(xct_need_pub(c, a0, ("data pointer passed to " + name), where), a1, ("output length passed to " + name), where), a2, ("key pointer passed to " + name), where)
+    c2 = (
+        c1
+        if (not al_truthy(p5))
+        else xct_need_pub(xct_need_pub(c1, a3, ("salt pointer passed to " + name), where), a4, ("personal pointer passed to " + name), where)
+    )
+    ids0 = xct_base_ids(a0)
+    ids2 = xct_base_ids(a2)
+    ids = (
+        append(ids0, append(ids2, append(xct_base_ids(a3), xct_base_ids(a4))))
+        if al_truthy(p5)
+        else append(ids0, ids2)
+    )
+    ln = (
+        map_put({}, (xct_ko(a1) >> 3), True)
+        if (al_truthy(xct_known_p(a1)) and
+            al_num_eq((xct_ko(a1) & 7), 0) and
+            ((xct_ko(a1) >> 3) >= 1) and
+            ((xct_ko(a1) >> 3) <= 64))
+        else None
+    )
+    ms, mfx = xct_rg_read_meta(c2, ids)
+    cs, cfx = xct_rg_read_loop(c2, ids, 16, None, True)
+    return (xct_rg_put((xct_viol(c2, (where + ": secret string length passed to " + name)) if al_truthy(ms) else c2), site, None, cs, None, "str"), xct_with_ln(xct_ptr_av(site, "str"), ln))
 
 # Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).
 def xct_hash_ln(name: str, a3):

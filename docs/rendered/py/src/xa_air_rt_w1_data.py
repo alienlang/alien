@@ -896,7 +896,13 @@ def xa_air_rt_w1d_data():
                                                             crc32c_s8,
                                                             cons(
                                                                 mask8_idx,
-                                                                xa_append_fast(strs, xa_append_fast(xa_air_rt_w1d_html_data(), xa_air_rt_w1d_aead_data()))
+                                                                xa_append_fast(
+                                                                    strs,
+                                                                    xa_append_fast(
+                                                                        xa_air_rt_w1d_html_data(),
+                                                                        xa_append_fast(xa_air_rt_w1d_aead_data(), xa_air_rt_w1d_blake2b_data())
+                                                                    )
+                                                                )
                                                             )
                                                         )
                                                     )
@@ -9554,5 +9560,6 @@ def xa_air_rt_w1d_routines():
     __th_12 = xa_append_fast(xa_air_rt_w1d_rng(), __th_11)
     __th_13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), __th_12)
     __th_14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), __th_13)
-    return xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_14)
+    __th_15 = xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_14)
+    return xa_append_fast(xa_air_rt_w1d_blake2b_routines(), __th_15)
 

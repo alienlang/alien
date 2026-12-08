@@ -1,0 +1,291 @@
+;;; tests/crypto/aes_gcm_any_iv_test.aln -- NIST SP 800-38D §7.1 arbitrary-length IV AES-128/256-GCM suite
+;;;
+;;; Pure (--strict-types --caps none) KAT, counter-wraparound, tamper, closure, and matrix-digest suite:
+;;;   build/alien --strict-types --caps none --lib-dir lib -O2 --file tests/crypto/aes_gcm_any_iv_test.aln --run main
+;;;   tests/crypto/diff_aes_gcm_any_iv_openssl.py drives `matrix-digest` and fatal-length entrypoints against OpenSSL 3.5+.
+
+(import crypto :as c)
+(import result :as res)
+
+;; Count of checks run and failure messages (newest first).
+(struct Tally (n i64) (fails (list str)))
+
+;; Decode a hex literal, aborting only on malformed test input.
+(def- hx ((h str)) -> str
+  (match (c/hex-decode h)
+    ((res/Ok v) v)
+    ((res/Err e) (error (cat "aes_gcm_any_iv_test: bad hex: " e)))))
+
+;; Build n deterministic non-periodic bytes for seed into an affine string builder.
+(def- pat-loop ((n i64) (seed i64) (i i64) (b !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str b)
+    (pat-loop n seed (fx+ i 1) (strbuf-push-byte! b (fxand (fx+ (fx* i 13) (fx+ seed (fxshr i 8))) 255)))))
+
+;; Return n deterministic bytes parameterized by seed.
+(def- pat ((n i64) (seed i64)) -> str
+  (pat-loop n seed 0 (strbuf-new (if (fx> n 16) n 16))))
+
+;; Build 600-byte wraparound plaintext matching byte[i] = (13 * i + 5) & 255.
+(def- wrap-pt-loop ((n i64) (i i64) (b !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str b)
+    (wrap-pt-loop n (fx+ i 1) (strbuf-push-byte! b (fxand (fx+ (fx* i 13) 5) 255)))))
+
+;; Flip bit `bit` of byte `i` in `x`.
+(def- flip ((x str) (i i64) (bit i64)) -> str
+  (cat (sub x 0 i) (bytes-byte (fxxor (byte x i) (fxshl 1 bit))) (sub x (fx+ i 1) (len x))))
+
+;; Record one boolean assertion in the tally.
+(def- record ((ok bool) (msg str) (tl Tally)) -> Tally
+  (make-tally (fx+ (tally-n tl) 1) (if ok (tally-fails tl) (cons msg (tally-fails tl)))))
+
+;; Format an optional byte string as hex or "nil" for diagnostics.
+(def- show ((got (? str))) -> str
+  (if (null got) "nil" (c/hex-encode got)))
+
+;; Assert that `got` equals `want`.
+(def- ck ((label str) (want str) (got (? str)) (tl Tally)) -> Tally
+  (record (and (not (null got)) (equal want got)) (cat label ": want " (c/hex-encode want) " got " (show got)) tl))
+
+;; Assert that an open returned nil.
+(def- rej ((label str) (got (? str)) (tl Tally)) -> Tally
+  (record (null got) (cat label ": forged or short input was accepted") tl))
+
+;; Official NIST SP 800-38D Appendix B non-96-bit IV vectors (TC5, TC6 for AES-128; TC17, TC18 for AES-256).
+(def- t-nist-non96 ((tl Tally)) -> Tally
+  (let* ((k256 (hx "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"))
+         (k128 (sub k256 0 16))
+         (p60 (hx (cat "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                       "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")))
+         (aad (hx "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+         (iv8 (hx "cafebabefacedbad"))
+         (iv60 (hx (cat "9313225df88406e555909c5aff5269aa6a7a9538534f7da1e4c303d2a318a728"
+                        "c3c0c95156809539fcf0e2429a6b525416aedbf5a0de6a57a637b39b")))
+         (tc5 (hx (cat "61353b4c2806934a777ff51fa22a4755699b2a714fcdc6f83766e5f97b6c7423"
+                       "73806900e49f24b22b097544d4896b424989b5e1ebac0f07c23f4598"
+                       "3612d2e79e3b0785561be14aaca2fccb")))
+         (tc6 (hx (cat "8ce24998625615b603a033aca13fb894be9112a5c3a211a8ba262a3cca7e2ca7"
+                       "01e4a9a4fba43c90ccdcb281d48c7c6fd62875d2aca417034c34aee5"
+                       "619cc5aefffe0bfa462af43c1699d050")))
+         (tc17 (hx (cat "c3762df1ca787d32ae47c13bf19844cbaf1ae14d0b976afac52ff7d79bba9de0"
+                        "feb582d33934a4f0954cc2363bc73f7862ac430e64abe499f47c9b1f"
+                        "3a337dbf46a792c45e454913fe2ea8f2")))
+         (tc18 (hx (cat "5a8def2f0c9e53f1f75d7853659e2a20eeb2b22aafde6419a058ab4f6f746bf4"
+                        "0fc0c3b780f244452da3ebf1c5d82cdea2418997200ef82e44ae7e3f"
+                        "a44a8266ee1c8eb0c8b5d4cf5ae9f19a"))))
+    (->> tl
+      (ck "TC5 AES-128 8B IV seal" tc5 (bytes-aes128-gcm-seal-iv k128 iv8 aad p60))
+      (ck "TC5 AES-128 8B IV open" p60 (bytes-aes128-gcm-open-iv k128 iv8 aad tc5))
+      (ck "TC6 AES-128 60B IV seal" tc6 (bytes-aes128-gcm-seal-iv k128 iv60 aad p60))
+      (ck "TC6 AES-128 60B IV open" p60 (bytes-aes128-gcm-open-iv k128 iv60 aad tc6))
+      (ck "TC17 AES-256 8B IV seal" tc17 (bytes-aes256-gcm-seal-iv k256 iv8 aad p60))
+      (ck "TC17 AES-256 8B IV open" p60 (bytes-aes256-gcm-open-iv k256 iv8 aad tc17))
+      (ck "TC18 AES-256 60B IV seal" tc18 (bytes-aes256-gcm-seal-iv k256 iv60 aad p60))
+      (ck "TC18 AES-256 60B IV open" p60 (bytes-aes256-gcm-open-iv k256 iv60 aad tc18))
+      (rej "TC5 forged tag" (bytes-aes128-gcm-open-iv k128 iv8 aad (flip tc5 75 0)))
+      (rej "TC6 forged ct" (bytes-aes128-gcm-open-iv k128 iv60 aad (flip tc6 0 1)))
+      (rej "TC17 forged aad" (bytes-aes256-gcm-open-iv k256 iv8 (flip aad 0 2) tc17))
+      (rej "TC18 forged iv" (bytes-aes256-gcm-open-iv k256 (flip iv60 59 7) aad tc18)))))
+
+;; OpenSSL-pinned 1B, 16B, and 128B IV vectors, plus 32-bit inc_32(J0) wraparound across 600B payloads.
+(def- t-pinned-and-wrap ((tl Tally)) -> Tally
+  (let* ((k256 (hx "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"))
+         (k128 (sub k256 0 16))
+         (p60 (hx (cat "d9313225f88406e5a55909c5aff5269a86a7a9531534f7da2e4c303d8a318a72"
+                       "1c3c0c95956809532fcf0e2449a6b525b16aedf5aa0de657ba637b39")))
+         (aad (hx "feedfacedeadbeeffeedfacedeadbeefabaddad2"))
+         (iv16 (hx "000102030405060708090a0b0c0d0e0f"))
+         (iv1 (hx "42"))
+         (iv128 (wrap-iv128 0 (strbuf-new 128)))
+         (v16-128 (hx (cat "9333269f7190747c0c40f4e68b264bccb425eb7f01668da81e32f7c519b37524"
+                           "9297ea2dc3f88c3a2b1c70373831df37959db053642fb009a4710555"
+                           "e2982c8b98fdd5eaa7d9f52990d8978b")))
+         (v16-256 (hx (cat "ad0bad38a94f095e991ad09739b244cc8df711ee1cefd699350da284cd0d0be3"
+                           "9e151fb2098bedcdf7afc22978a8a4e7468d2bbc50a4ccf1d60ac420"
+                           "c9497f3d8071865e69b8b36096de22ca")))
+         (v1-128 (hx (cat "c74b5a90014f59c5436042447992e867d726085650bafc0ec0597b32196a9e40"
+                          "91e3791eaf75ba6bc71ca63d9d6200feb5c66c3182f1059e8c1c4a71"
+                          "b6d0ace5786012ee7dff3f032bd37fe8")))
+         (v128-256 (hx (cat "a335bc530eeb97f2df9586c2ac67a9015ce403fe80ae9dcc48d6f1ede619a65c"
+                            "644c3b4debdaf113f48e9bd80f869d72d274f8d3e73cb52fa906b540"
+                            "c5e3e62111a6b1aca194afcfc2fb8e36")))
+         (wpt (wrap-pt-loop 600 0 (strbuf-new 600)))
+         (waad "wrap-aad-test-01234")
+         (wiv128 (hx "4d307f0747e47134f95d439dd1c48228"))
+         (wiv256 (hx "4c77fef7d413903384deb3df215e8b9c"))
+         (wct128 (bytes-aes128-gcm-seal-iv k128 wiv128 waad wpt))
+         (wct256 (bytes-aes256-gcm-seal-iv k256 wiv256 waad wpt)))
+    (->> tl
+      (ck "16B IV AES-128 seal" v16-128 (bytes-aes128-gcm-seal-iv k128 iv16 aad p60))
+      (ck "16B IV AES-128 open" p60 (bytes-aes128-gcm-open-iv k128 iv16 aad v16-128))
+      (ck "16B IV AES-256 seal" v16-256 (bytes-aes256-gcm-seal-iv k256 iv16 aad p60))
+      (ck "16B IV AES-256 open" p60 (bytes-aes256-gcm-open-iv k256 iv16 aad v16-256))
+      (ck "1B IV AES-128 seal" v1-128 (bytes-aes128-gcm-seal-iv k128 iv1 aad p60))
+      (ck "1B IV AES-128 open" p60 (bytes-aes128-gcm-open-iv k128 iv1 aad v1-128))
+      (ck "128B IV AES-256 seal" v128-256 (bytes-aes256-gcm-seal-iv k256 iv128 aad p60))
+      (ck "128B IV AES-256 open" p60 (bytes-aes256-gcm-open-iv k256 iv128 aad v128-256))
+      (ck "inc_32 wrap AES-128 sha256" (hx "49a962e0051efa66d11321080093c868ab3d8823b9dbe5cd268b01eed1691897")
+        (sha256 wct128))
+      (ck "inc_32 wrap AES-128 open" wpt (bytes-aes128-gcm-open-iv k128 wiv128 waad wct128))
+      (ck "inc_32 wrap AES-256 sha256" (hx "0c8f69ba200da50cb32b1b981f8ff8de10c5c6df4313cafc2b85cd96e884f101")
+        (sha256 wct256))
+      (ck "inc_32 wrap AES-256 open" wpt (bytes-aes256-gcm-open-iv k256 wiv256 waad wct256)))))
+
+;; Build 128-byte IV with byte[i] = i.
+(def- wrap-iv128 ((i i64) (b !strbuf)) -> str
+  (if (fx>= i 128) (strbuf-to-str b) (wrap-iv128 (fx+ i 1) (strbuf-push-byte! b i))))
+
+;; Build 257-byte IV matching byte[i] = (19 * i + 3) & 255 for long-IV (> 128 B) coverage.
+(def- long-iv257 ((i i64) (b !strbuf)) -> str
+  (if (fx>= i 257)
+    (strbuf-to-str b)
+    (long-iv257 (fx+ i 1) (strbuf-push-byte! b (fxand (fx+ (fx* i 19) 3) 255)))))
+
+;; Verify batch-boundary and partial-tail inc_32(J0) wraparound plus 257-byte long IVs for AES-128 and AES-256.
+(def- t-wrap-and-long-iv ((tl Tally)) -> Tally
+  (let* ((k256 (hx "feffe9928665731c6d6a8f9467308308feffe9928665731c6d6a8f9467308308"))
+         (k128 (sub k256 0 16))
+         (wpt (wrap-pt-loop 600 0 (strbuf-new 600)))
+         (waad "wrap-aad-test-01234")
+         (b16-iv128 (hx "c1cee1e84dc82daa70f1eb27c687a645"))
+         (b16-iv256 (hx "eac5bacc41ad36ed0ecb90d2eaed4b24"))
+         (t37-iv128 (hx "4cdf45a8ea9f4ba80c4d38da6a916197"))
+         (t37-iv256 (hx "a8401b93319b586f7ab8955d55571b71"))
+         (iv257 (long-iv257 0 (strbuf-new 257)))
+         (c-b16-128 (bytes-aes128-gcm-seal-iv k128 b16-iv128 waad wpt))
+         (c-b16-256 (bytes-aes256-gcm-seal-iv k256 b16-iv256 waad wpt))
+         (c-t37-128 (bytes-aes128-gcm-seal-iv k128 t37-iv128 waad wpt))
+         (c-t37-256 (bytes-aes256-gcm-seal-iv k256 t37-iv256 waad wpt))
+         (c-l257-128 (bytes-aes128-gcm-seal-iv k128 iv257 waad wpt))
+         (c-l257-256 (bytes-aes256-gcm-seal-iv k256 iv257 waad wpt)))
+    (->> tl
+      (ck "inc_32 batch16 AES-128 sha256" (hx "b684d2d46f42b2c907a6f8791bd08f3f7294f0718001f9e312d72c153a1990cc")
+        (sha256 c-b16-128))
+      (ck "inc_32 batch16 AES-128 open" wpt (bytes-aes128-gcm-open-iv k128 b16-iv128 waad c-b16-128))
+      (ck "inc_32 batch16 AES-256 sha256" (hx "c728a47c9ade00eaab1a83cd3300958a796dda75a65f728afaa8a91c342a6241")
+        (sha256 c-b16-256))
+      (ck "inc_32 batch16 AES-256 open" wpt (bytes-aes256-gcm-open-iv k256 b16-iv256 waad c-b16-256))
+      (ck "inc_32 tail37 AES-128 sha256" (hx "fd25e6bde3f1e4c56fac375b5b3421026ab564254adf2db6dfc1c200f4fbd4a5")
+        (sha256 c-t37-128))
+      (ck "inc_32 tail37 AES-128 open" wpt (bytes-aes128-gcm-open-iv k128 t37-iv128 waad c-t37-128))
+      (ck "inc_32 tail37 AES-256 sha256" (hx "ef4d86903d9a9b960b9f354415fae9b293a534f78725136a7a3127b04dd0d722")
+        (sha256 c-t37-256))
+      (ck "inc_32 tail37 AES-256 open" wpt (bytes-aes256-gcm-open-iv k256 t37-iv256 waad c-t37-256))
+      (ck "long 257B IV AES-128 sha256" (hx "cba4f3ce448082729aa636362714bfa932a1f9f33e33dd8fb0d533d41f67ef53")
+        (sha256 c-l257-128))
+      (ck "long 257B IV AES-128 open" wpt (bytes-aes128-gcm-open-iv k128 iv257 waad c-l257-128))
+      (ck "long 257B IV AES-256 sha256" (hx "37d499f62552eb97487196201ea1d50e4f9362ea55c06ead7f7e803f405563bd")
+        (sha256 c-l257-256))
+      (ck "long 257B IV AES-256 open" wpt (bytes-aes256-gcm-open-iv k256 iv257 waad c-l257-256)))))
+
+;; Verify 12-byte compatibility parity, first-class builtin closures, and short-ciphertext rejection.
+(def- t-compat-and-closures ((tl Tally)) -> Tally
+  (let* ((k128 (pat 16 11))
+         (k256 (pat 32 22))
+         (iv12 (pat 12 33))
+         (iv16 (pat 16 44))
+         (aad (pat 25 55))
+         (pt (pat 311 66))
+         (s128 (bytes-aes128-gcm-seal k128 iv12 aad pt))
+         (s256 (bytes-aes256-gcm-seal k256 iv12 aad pt))
+         (f-s128 bytes-aes128-gcm-seal-iv)
+         (f-o128 bytes-aes128-gcm-open-iv)
+         (f-s256 bytes-aes256-gcm-seal-iv)
+         (f-o256 bytes-aes256-gcm-open-iv)
+         (c128 (funcall f-s128 k128 iv16 aad pt))
+         (c256 (funcall f-s256 k256 iv16 aad pt)))
+    (->> tl
+      (ck "12B parity AES-128 seal" s128 (bytes-aes128-gcm-seal-iv k128 iv12 aad pt))
+      (ck "12B parity AES-128 open" pt (bytes-aes128-gcm-open-iv k128 iv12 aad s128))
+      (ck "12B parity AES-256 seal" s256 (bytes-aes256-gcm-seal-iv k256 iv12 aad pt))
+      (ck "12B parity AES-256 open" pt (bytes-aes256-gcm-open-iv k256 iv12 aad s256))
+      (ck "closure AES-128 open" pt (funcall f-o128 k128 iv16 aad c128))
+      (ck "closure AES-256 open" pt (funcall f-o256 k256 iv16 aad c256))
+      (rej "short ct 0B AES-128" (bytes-aes128-gcm-open-iv k128 iv16 aad ""))
+      (rej "short ct 15B AES-128" (bytes-aes128-gcm-open-iv k128 iv16 aad (pat 15 1)))
+      (rej "short ct 0B AES-256" (bytes-aes256-gcm-open-iv k256 iv16 aad ""))
+      (rej "short ct 15B AES-256" (bytes-aes256-gcm-open-iv k256 iv16 aad (pat 15 2))))))
+
+;; Run one (iv_len, pt_len, aad_len) cell for both AES-128 and AES-256, checking roundtrip + 4-way tamper,
+;; and append both outputs to the respective per-ivlen digest accumulators.
+(def- matrix-cell ((ivl i64) (ptl i64) (aadl i64) (acc128 str) (acc256 str)) -> (pair str str)
+  (let* ((seed (fx+ (fx* ivl 17) (fx+ (fx* ptl 3) aadl)))
+         (k128 (pat 16 (fx+ seed 1)))
+         (k256 (pat 32 (fx+ seed 2)))
+         (iv (pat ivl (fx+ seed 3)))
+         (aad (pat aadl (fx+ seed 4)))
+         (pt (pat ptl (fx+ seed 5)))
+         (c128 (bytes-aes128-gcm-seal-iv k128 iv aad pt))
+         (c256 (bytes-aes256-gcm-seal-iv k256 iv aad pt))
+         (o128 (bytes-aes128-gcm-open-iv k128 iv aad c128))
+         (o256 (bytes-aes256-gcm-open-iv k256 iv aad c256)))
+    (cond
+      ((or (null o128) (not (equal o128 pt)) (null o256) (not (equal o256 pt)))
+       (error (cat "matrix roundtrip failed iv=" (str ivl) " pt=" (str ptl) " aad=" (str aadl))))
+      ((or (not (null (bytes-aes128-gcm-open-iv k128 iv aad (flip c128 (fx- (len c128) 1) 0))))
+           (not (null (bytes-aes256-gcm-open-iv k256 iv aad (flip c256 (fx- (len c256) 1) 7))))
+           (not (null (bytes-aes128-gcm-open-iv k128 (flip iv 0 0) aad c128)))
+           (not (null (bytes-aes256-gcm-open-iv k256 (flip iv (fx- ivl 1) 3) aad c256)))
+           (and (fx> ptl 0) (not (null (bytes-aes128-gcm-open-iv k128 iv aad (flip c128 0 2)))))
+           (and (fx> ptl 0) (not (null (bytes-aes256-gcm-open-iv k256 iv aad (flip c256 0 4)))))
+           (and (fx> aadl 0) (not (null (bytes-aes128-gcm-open-iv k128 iv (flip aad 0 5) c128))))
+           (and (fx> aadl 0) (not (null (bytes-aes256-gcm-open-iv k256 iv (flip aad 0 6) c256)))))
+       (error (cat "matrix tamper accepted iv=" (str ivl) " pt=" (str ptl) " aad=" (str aadl))))
+      (t (cons (sha256 (cat acc128 c128)) (sha256 (cat acc256 c256)))))))
+
+;; Sweep all aad lengths for one (iv_len, pt_len).
+(def- matrix-aad-loop ((ivl i64) (ptl i64) (aads (list i64)) (acc (pair str str))) -> (pair str str)
+  (if (null aads)
+    acc
+    (matrix-aad-loop ivl ptl (cdr aads) (matrix-cell ivl ptl (car aads) (car acc) (cdr acc)))))
+
+;; Sweep all pt lengths for one iv_len.
+(def- matrix-pt-loop ((ivl i64) (pts (list i64)) (aads (list i64)) (acc (pair str str))) -> (pair str str)
+  (if (null pts)
+    acc
+    (matrix-pt-loop ivl (cdr pts) aads (matrix-aad-loop ivl (car pts) aads acc))))
+
+;; Sweep all iv lengths and build "ivl:hex128:hex256" rows joined by newlines.
+(def- matrix-iv-loop ((ivs (list i64)) (pts (list i64)) (aads (list i64)) (rows (list str))) -> str
+  (if (null ivs)
+    (string-join (reverse rows) "\n")
+    (let* ((ivl (car ivs))
+           (pr (matrix-pt-loop ivl pts aads (cons "" "")))
+           (row (cat (str ivl) ":" (c/hex-encode (car pr)) ":" (c/hex-encode (cdr pr)))))
+      (matrix-iv-loop (cdr ivs) pts aads (cons row rows)))))
+
+;; Full differential matrix digest over 16 IV lengths x 9 PT lengths x 4 AAD lengths x {AES-128, AES-256}.
+(def matrix-digest () -> str
+  (matrix-iv-loop
+    (list 1 7 8 11 12 13 15 16 17 20 31 32 48 60 64 128)
+    (list 0 1 15 16 17 32 64 100 1024)
+    (list 0 1 16 33)
+    nil))
+
+;; Fatal-length check entrypoints invoked by the differential harness to confirm fail-closed rejection.
+(def fatal-empty-iv-128-seal () -> str (bytes-aes128-gcm-seal-iv (pat 16 1) "" "" "abc"))
+
+;; Confirm empty IV rejection on AES-128 open-iv.
+(def fatal-empty-iv-128-open () -> (? str) (bytes-aes128-gcm-open-iv (pat 16 1) "" "" (pat 16 2)))
+
+;; Confirm empty IV rejection on AES-256 seal-iv.
+(def fatal-empty-iv-256-seal () -> str (bytes-aes256-gcm-seal-iv (pat 32 1) "" "" "abc"))
+
+;; Confirm empty IV rejection on AES-256 open-iv.
+(def fatal-empty-iv-256-open () -> (? str) (bytes-aes256-gcm-open-iv (pat 32 1) "" "" (pat 16 2)))
+
+;; Confirm strict 12-byte nonce enforcement remains intact on bytes-aes128-gcm-seal.
+(def fatal-strict12-128 () -> str (bytes-aes128-gcm-seal (pat 16 1) (pat 16 2) "" "abc"))
+
+;; Confirm strict 12-byte nonce enforcement remains intact on bytes-aes256-gcm-open.
+(def fatal-strict12-256 () -> (? str) (bytes-aes256-gcm-open (pat 32 1) (pat 8 2) "" (pat 16 3)))
+
+;; Run the complete pure KAT, wraparound, compatibility, closure, and quick matrix roundtrip checks.
+(def main () -> str
+  (let* ((tl (->> (make-tally 0 nil) t-nist-non96 t-pinned-and-wrap t-wrap-and-long-iv t-compat-and-closures))
+         (_ (matrix-iv-loop (list 1 8 12 16 60 64) (list 0 1 16 64 256) (list 0 16) nil)))
+    (if (null (tally-fails tl))
+      "ALL_TESTS_PASSED"
+      (error (cat "aes_gcm_any_iv_test FAILED (" (str (len (tally-fails tl))) "/" (str (tally-n tl)) "): "
+                  (string-join (reverse (tally-fails tl)) "; "))))))
