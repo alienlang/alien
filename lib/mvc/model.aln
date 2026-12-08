@@ -1071,7 +1071,7 @@
         (if fast
           (match (car ops)
             ((OpPutRow tid row0 sid)
-             (if (and (fx= tid sid) (not (null (cdr qs))) (same-tid-fast-put-p (car (cdr qs)) tid)
+             (if (and (fx= tid sid)
                       (let ((rm (get metas tid))) (or (null rm) (null (resolvedmeta-unique-specs rm))))
                       (rf/unindexed-table-p (st/dbtxn-staging-snap tx) tid))
                (let* ((run (take-tid-puts qs tid nil nil))
@@ -1134,9 +1134,18 @@
         (exec-solo-list (writer-exec-batch ws (qwrite-ref q) (qwrite-pre q) (qwrite-ops q) 'async 0 nil (qwrite-rto q))
           (cdr qs)))))
 
-  ;; Group-commit up to 32 queued async write batches in one atomic publish and one Reader delta broadcast.
+  ;; True iff q is one auto-PK insert (seq-id == table-id, no preconditions) on a non-system table.
+  (def- solo-fast-put-p ((q QWrite)) -> bool
+    (let ((ops (qwrite-ops q)))
+      (and (not (null ops))
+           (match (car ops)
+             ((OpPutRow tid _ _) (and (fx> tid 0) (not (reserved-sys-table-p tid)) (same-tid-fast-put-p q tid)))
+             (_ nil)))))
+
+  ;; Group-commit up to 128 queued async write batches in one atomic publish and one Reader delta broadcast.
+  ;; A lone auto-PK insert also takes the group path so it is staged by the bulk unindexed append.
   (def- writer-exec-group ((ws WriterState) (qs (list QWrite))) -> WriterState (!fs !fs-ro !io !actors !try)
-    (if (null (cdr qs))
+    (if (and (null (cdr qs)) (not (solo-fast-put-p (car qs))))
       (let ((q (car qs)))
         (writer-exec-batch ws (qwrite-ref q) (qwrite-pre q) (qwrite-ops q) 'async 0 nil (qwrite-rto q)))
       (let ((ddb0 (writerstate-ddb ws))

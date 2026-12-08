@@ -3,8 +3,9 @@
 ;;; 1. Appending an ascending run above every key keeps the AVL height, balance, size and order invariants and holds
 ;;;    exactly the keys repeated ord-insert would hold, for base trees of 0..300 keys and runs of 1..70 keys.
 ;;; 2. Runs that are unsorted, hold duplicates, overlap the tree or reuse a tree key fall back to ord-insert per key.
-;;; 3. Range scans over appended trees match scans over the inserted reference trees.
-;;; 4. db.store/db-ordered-index-from-ints (pack + single-loop shellsort + balanced build) holds exactly the keys
+;;; 3. One-key runs (right-spine append) and empty-tree builds match ord-insert, including the fallback cases.
+;;; 4. Range scans over appended trees match scans over the inserted reference trees.
+;;; 5. db.store/db-ordered-index-from-ints (pack + single-loop shellsort + balanced build) holds exactly the keys
 ;;;    repeated ord-insert holds, as a valid AVL tree, for pseudo-random unsorted lanes of 0..257 rows.
 
 (import db.btree :as bt)
@@ -83,6 +84,27 @@
          (chk "run reusing the tree max" (same-tree (bt/ord-append-asc base reuse) (insert-all base reuse)))
          (chk "run inside the key range" (same-tree (bt/ord-append-asc base inside) (insert-all base inside))))))
 
+;; Append each key of ks as its own one-key run (the auto-PK writer's common single-row group).
+(def- append-singles ((tr bt/OrdTree) (ks (list bt/OrdKey))) -> bt/OrdTree
+  (if (null ks) tr (append-singles (bt/ord-append-asc tr (list (car ks))) (cdr ks))))
+
+;; One-key runs walk the right spine (one left rotation at most per level) and an empty tree builds directly.
+(def- test-single-key () -> bool !io
+  (let* ((ks (run-keys 1 3001 1 nil))
+         (chain (append-singles (bt/ord-empty) ks))
+         (ref (insert-all (bt/ord-empty) ks))
+         (base (insert-all (bt/ord-empty) (run-keys 10 200 10 nil)))
+         (gapped (append-singles base (run-keys 1000 1600 7 nil)))
+         (empty-unsorted (list (key 9 9) (key 3 3) (key 3 3) (key 5 5))))
+    (and (chk "3,000 one-key appends equal inserts and stay balanced"
+              (and (same-tree chain ref) (fx<= (bt/ord-height chain) (fx+ (bt/ord-height ref) 1))))
+         (chk "one-key appends above a sparse base" (same-tree gapped (insert-all base (run-keys 1000 1600 7 nil))))
+         (chk "one key below the max falls back" (same-tree (bt/ord-append-asc base (list (key 55 55))) (insert-all base (list (key 55 55)))))
+         (chk "one key equal to the max is ignored" (same-tree (bt/ord-append-asc base (list (key 190 190))) base))
+         (chk "one key into an empty tree" (same-tree (bt/ord-append-asc (bt/ord-empty) (list (key 4 4))) (insert-all (bt/ord-empty) (list (key 4 4)))))
+         (chk "unsorted run into an empty tree falls back"
+              (same-tree (bt/ord-append-asc (bt/ord-empty) empty-unsorted) (insert-all (bt/ord-empty) empty-unsorted))))))
+
 ;; Range scans see appended keys exactly as they see inserted ones.
 (def- test-ranges () -> bool !io
   (let* ((base (insert-all (bt/ord-empty) (run-keys 1 100 1 nil)))
@@ -119,7 +141,7 @@
 
 ;; Run every group and print one summary line.
 (def main () -> i64 !io
-  (let ((ok (and (test-append) (test-fallback) (test-ranges) (test-from-ints))))
+  (let ((ok (and (test-append) (test-fallback) (test-single-key) (test-ranges) (test-from-ints))))
     (print (if ok "[PASS] btree_append_test: balanced bulk append, per-key fallback, range parity"
              "[FAIL] btree_append_test"))
     (if ok 0 1)))

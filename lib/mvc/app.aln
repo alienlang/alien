@@ -997,10 +997,11 @@
 
   ;; Run up to rem consecutive small keep-alive turns inside an already-open arena using one 256B entropy draw.
   ;; Stops immediately after any large response (> 4096 B) so M1/M2 rewind their arena every turn.
+  ;; The caller (conn-loop) has just seen the open-gate alive; each later turn reuses the post-response probe.
   (def- held-batch-go ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (ex-dir (? MvcExtOpts))
       (fd i64) (r Runtime) (dc proxy/DrainCoord) (slot i64) (seq i64) (k i64)
       (eb str) (eoff i64) (prev-raw str) (prev-head (? srv/H1Head)) (rem i64) (done i64)) -> i64 (!io !actors !try !fs-ro !fs)
-    (if (or (fx<= rem 0) (fx> (fx+ eoff 64) (len eb)) (not (open-gate-alive-p r)))
+    (if (or (fx<= rem 0) (fx> (fx+ eoff 64) (len eb)))
       done
       (let ((first (net/acr-tcp-read-opt fd 4096 1)))
         (cond
@@ -1022,11 +1023,11 @@
                   ((res/Ok s)
                    (if (served-attached s)
                      -3
-                     (let ((next (served-next s)))
+                     (let* ((next (served-next s)) (alive (or (null next) (open-gate-alive-p r))))
                        (cond
-                         ((or (null next) (and (not (open-gate-alive-p r)) (conn-stop-p))) 0)
+                         ((or (null next) (and (not alive) (conn-stop-p))) 0)
                          ((equal next "")
-                          (if (and (fx<= (served-bytes s) 4096) (fx> rem 1))
+                          (if (and alive (fx<= (served-bytes s) 4096) (fx> rem 1))
                             (held-batch-go action ex-dir fd r dc slot seq (fx+ k 1) eb (fx+ eoff 64)
                               (if (equal raw-h "") "" raw-h) (if (equal raw-h "") nil h) (fx- rem 1) (fx+ done 1))
                             (fx+ done 1)))
