@@ -3577,7 +3577,12 @@
          (rv-os-ui-access-roots))
     (vec "OsUiAccessSafety" 'proof "bench/verify/os/OsUiAccessSafety.lean" nil nil)
     (vec "OsUiAccessObligations" 'proof "bench/verify/os/OsUiAccessObligations.lean" nil nil)
-    (vec "AlienOsDesktopCert" 'proof "bench/verify/os/AlienOsDesktopCert.lean" nil nil)))
+    (vec "AlienOsDesktopCert" 'proof "bench/verify/os/AlienOsDesktopCert.lean" nil nil)
+    (vec "OsNetAccessExtracted" 'extracted "bench/verify/os/OsNetAccessExtracted.lean" "lib/os_net_access.aln"
+         (rv-os-net-access-roots))
+    (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
+    (vec "OsNetAccessObligations" 'proof "bench/verify/os/OsNetAccessObligations.lean" nil nil)
+    (vec "AlienOsNetCert" 'proof "bench/verify/os/AlienOsNetCert.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -3639,6 +3644,20 @@
        "os_ui_access/os-ui-activation-ok-core,os_ui_access/os-ui-consent-admit-core,os_ui_access/os-ui-consent-complete-ok-core,"
        "os_ui_access/os-ui-media-deliver-ok-core,os_ui_access/os-ui-sensor-power-ok-core,os_ui_access/os-ui-indicator-on-core,"
        "os_ui_access/os-ui-derive-sub-ok-core,os_ui_access/os-ui-sys-decide-ok-core"))
+
+;; alien-lean roots of OsNetAccessExtracted: all 44 pure functions of the zero-import AlienNet decision kernel
+;; lib/os_net_access.aln (docs/ALIEN-OS-NETWORKING-DESIGN.md Section 3.3), extracted from the whole module.
+(def rv-os-net-access-roots ()
+  (cat "os-net-valid-id-p,os-net-valid-ts-p,os-net-flag-p,os-net-mask-p,os-net-bit-p,os-net-lease-ok,"
+       "os-net-hop-ok,os-net-chain-alive,os-net-octet-p,os-net-v4-deny-p,os-net-v4-lan-p,os-net-zone-v4,"
+       "os-net-hextet-p,os-net-v6-zero80-p,os-net-v6-gua-deny-p,os-net-v6-imds-p,os-net-zone-v6,"
+       "os-net-zone-sink,os-net-zone-bit,os-net-prov-ok,os-net-zone-ok,os-net-ops-shape-p,"
+       "os-net-sinks-shape-p,os-net-cap-scheme-tls-p,os-net-scheme-tls-ok,os-net-port-ok,"
+       "os-net-cap-live-nq-p,os-net-cap-live-p,os-net-resolve-allowed-core,os-net-dial-allowed-core,"
+       "os-net-session-ok,os-net-stream-live-p,os-net-chunk-admit,os-net-tx-chunk-ok,os-net-rx-chunk-ok,"
+       "os-net-listen-allowed-core,os-net-accept-allowed-core,os-net-flow-pair-ok,os-net-flow-allowed-core,"
+       "os-net-redirect-step,os-net-derive-allowed-core,os-net-revoke-allowed-core,os-net-quota-admit,"
+       "os-net-admin-allowed-core"))
 
 ;; alien-lean roots of PrivacyPolicyExtracted: the pure lib/privacy/policy.aln decision core that PrivacySafety.lean
 ;; and the AlienPic certificate (bench/verify/privacy/AlienPicPrivacyCert.lean) prove facts about.
@@ -8560,6 +8579,78 @@
     ((equal label "AlienOsDevCert.lean") (list "Init" "AlienPrelude" "OsDevAccessExtracted" "OsDevAccessSafety"))
     (t nil)))
 
+;; Required AlienNet safety theorem names checked in OsNetAccessSafety.lean (design Section 3.4, Appendix A.8).
+(def rv-aliennet-safety-stems ()
+  (list "N1_lifecycle_and_quarantine" "N2_zone_classification" "N3_zone_sink_confinement" "N4_provenance_egress"
+        "N5_tls_session_gate" "N6_scheme_port_host" "N7_untrusted_confinement" "N8_derive_attenuation"
+        "N9_redirect_policy" "N10_stream_liveness_and_quota" "N11_flow_pairing" "N12_quota_no_overflow"
+        "N13_chain_alive_canonical" "N14_listen_accept" "N15_admin_supervisor_only" "N16_deny_by_default_bounds"
+        "N18_revoke_authority"
+        "NW1_flow_positive" "NW2_flow_negatives" "NW3_chrome_dial" "NW4_untrusted_dial" "NW5_redirect_truth_table"
+        "NW6_derive_shapes" "NW7_listen" "NW8_tx_chunk" "NW9_quota" "NW10_chain" "NW11_zone_vectors"
+        "NW12_session_modes" "NW13_rx_chunk" "NW14_admin" "NW15_revoke" "NW16_accept" "NW17_resolve"
+        "NW18_provenance_pairs" "NW19_ip_literal_host"))
+
+;; Further OsNetAccessSafety.lean names pinned in the gate (Safety only, no Obl_ restatement): the two N2 parts,
+;; the per-family IPv4 lemmas N2c_v4_*, and the per-root N16 lemmas tied to bench/verify/os/n16_domains.txt.
+(def rv-aliennet-safety-parts ()
+  (list "N2_zone_v4_spec" "N2_zone_v6_spec" "N2c_v4_this_network" "N2c_v4_cloud_metadata" "N2c_v4_platform_endpoint"
+        "N2c_v4_link_local" "N2c_v4_ietf_protocol" "N2c_v4_test_net_1" "N2c_v4_test_net_2" "N2c_v4_test_net_3"
+        "N2c_v4_as112" "N2c_v4_as112_direct" "N2c_v4_amt" "N2c_v4_relay_6to4" "N2c_v4_benchmarking"
+        "N2c_v4_multicast_reserved" "N2c_v4_loopback" "N2c_v4_rfc1918_10" "N2c_v4_rfc1918_172" "N2c_v4_rfc1918_192"
+        "N2c_v4_cgnat" "N16_redirect_step" "N16_zone_v4" "N16_zone_v6" "N16_chain_alive" "N16_prov_ok" "N16_zone_ok"
+        "N16_cap_live_nq" "N16_cap_live" "N16_quota_admit" "N16_chunk_admit" "N16_flow_pair_ok" "N16_resolve"
+        "N16_dial" "N16_flow" "N16_session" "N16_stream_live" "N16_tx_chunk" "N16_rx_chunk" "N16_listen"
+        "N16_accept" "N16_derive" "N16_revoke" "N16_admin"))
+
+;; Required qualified theorem names for OsNetAccessObligations.lean: N19, every clause lemma of
+;; bench/verify/os/n19_clauses.txt, the exact-type restatement of every OsNetAccessSafety headline theorem, and
+;; the equivalence lemma of every exempted redundant guard.
+(def rv-aliennet-obligations-required ()
+  (append (rv-prefix-names "OsNetAccessObligations." (cons "N19_relational_clauses" (rv-aliennet-n19-clause-ids)))
+          (rv-prefix-names "OsNetAccessObligations.Obl_" (rv-aliennet-safety-stems))
+          (rv-prefix-names "OsNetAccessObligations." (rv-aliennet-redundant-guard-ids))))
+
+;; Equivalence lemmas of the Section 3.5 item 5 REDUNDANT-guard exemption list: each proves its root equal to
+;; the extracted root with that one guard removed (cited by tests/run_os_net_access_test.aln).
+(def rv-aliennet-redundant-guard-ids ()
+  (list "Redundant_dial_allowed_core_untrusted_zone_tls" "Redundant_dial_allowed_core_untrusted_flag"
+        "Redundant_derive_allowed_core_child_scheme_class" "Redundant_derive_allowed_core_child_zones_le7"))
+
+;; Required qualified theorem names for AlienOsNetCert.lean (the Section 9.3 certified properties and the
+;; two table-bound witnesses emitted by lib/os_net_cert.aln).
+(def rv-aliennet-cert-required ()
+  (rv-prefix-names "AlienOsNetCert."
+    (list "manifest_aosn1_digests_pinned" "manifest_files_never_net" "manifest_alienpic_flow_only"
+          "manifest_alienpic_public_https_443" "manifest_browser_public_only" "manifest_counter_udp_lan_only"
+          "manifest_no_untrusted_boot_rows" "manifest_alienpic_flow_witness" "manifest_counter_udp_witness")))
+
+;; Stable N19 clause ids (first column of bench/verify/os/n19_clauses.txt, Appendix A.7 right column).
+(def rv-aliennet-n19-clause-ids ()
+  (list "N19_chain_alive_h0" "N19_chain_alive_h1" "N19_chain_alive_h2" "N19_chain_alive_h3" "N19_chain_alive_h4"
+        "N19_chain_alive_h5" "N19_chain_alive_h6" "N19_chain_alive_h7"
+        "N19_prov_ok_hwm_sink" "N19_prov_ok_ceiling" "N19_zone_ok_bit" "N19_zone_ok_loopback" "N19_zone_ok_lan"
+        "N19_cap_live_nq_rel" "N19_cap_live_nq_lease" "N19_cap_live_rel" "N19_cap_live_lease" "N19_quota_admit_cur"
+        "N19_quota_admit_delta" "N19_chunk_admit_cur" "N19_chunk_admit_len" "N19_flow_pair_ok_size" "N19_resolve_rel"
+        "N19_resolve_lease" "N19_resolve_ops" "N19_resolve_untrusted" "N19_resolve_scheme_class" "N19_resolve_scheme"
+        "N19_resolve_port" "N19_resolve_host_ip" "N19_resolve_query_sink" "N19_resolve_query_prov" "N19_dial_rel"
+        "N19_dial_lease" "N19_dial_ops" "N19_dial_untrusted" "N19_dial_scheme_class" "N19_dial_scheme"
+        "N19_dial_port" "N19_dial_host_ip" "N19_dial_zone_ok" "N19_dial_plaintext_zone" "N19_dial_untrusted_public"
+        "N19_dial_zone_sink" "N19_dial_prov" "N19_flow_rel" "N19_flow_lease" "N19_flow_port" "N19_flow_host_ip"
+        "N19_flow_zone_bit" "N19_flow_ceiling" "N19_flow_size" "N19_session_plain" "N19_session_tls"
+        "N19_session_mode1" "N19_session_mode2" "N19_session_mode3" "N19_stream_live_alive" "N19_stream_live_rel"
+        "N19_stream_live_lease" "N19_tx_chunk_alive" "N19_tx_chunk_rel" "N19_tx_chunk_lease" "N19_tx_chunk_hwm_sink"
+        "N19_tx_chunk_ceiling" "N19_tx_chunk_sent" "N19_tx_chunk_len" "N19_rx_chunk_alive" "N19_rx_chunk_rel"
+        "N19_rx_chunk_lease" "N19_rx_chunk_recv" "N19_rx_chunk_len" "N19_listen_rel" "N19_listen_lease"
+        "N19_listen_scheme" "N19_listen_port" "N19_listen_zone_bit" "N19_listen_loopback" "N19_listen_zone_sink"
+        "N19_accept_rel" "N19_accept_lease" "N19_accept_zone_bit" "N19_accept_loopback" "N19_accept_zone_sink"
+        "N19_derive_rel" "N19_derive_lease" "N19_derive_ops_subset" "N19_derive_meta_subset"
+        "N19_derive_sinks_subset" "N19_derive_zones_subset" "N19_derive_schemes_subset" "N19_derive_scheme_class"
+        "N19_derive_sticky_untrusted" "N19_derive_oneshot_shape" "N19_derive_ports" "N19_derive_conns"
+        "N19_derive_redir" "N19_derive_req" "N19_derive_resp" "N19_derive_lease_parent" "N19_derive_lease_now"
+        "N19_derive_untrusted_target" "N19_revoke_authority" "N19_admin_rel" "N19_admin_lease" "N19_admin_quarantine"))
+
+;; Strict per-module local-only import allowlist for AlienFS proof files (rejects Std, crypto, etc.).
 ;; Strict per-module local-only import allowlist for AlienFS and AlienOS boot proof files (rejects Std, crypto, etc.).
 (def rv-alienfs-allowed-imports (label)
   (cond
@@ -8577,14 +8668,19 @@
     ((equal label "OsUiAccessObligations.lean")
      (list "Init" "AlienPrelude" "OsUiAccessExtracted" "OsAccessExtracted" "OsUiAccessSafety"))
     ((equal label "AlienOsDesktopCert.lean") (list "Init"))
+    ((equal label "OsNetAccessExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsNetAccessSafety.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
+    ((equal label "OsNetAccessObligations.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted" "OsNetAccessSafety"))
+    ((equal label "AlienOsNetCert.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
     (t nil)))
 
-;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL, AlienOS desktop or AlienFS modules).
+;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL, AlienOS desktop, AlienNet or AlienFS).
 (def rv-os-proof-family (label)
   (cond
     ((or (s/starts-with label "OsBoot") (s/starts-with label "AlienOsBoot")) "AlienOS boot")
     ((or (s/starts-with label "OsDev") (s/starts-with label "AlienOsDev")) "HW-HAL")
     ((or (s/starts-with label "OsUi") (s/starts-with label "AlienOsDesktop")) "AlienOS desktop")
+    ((or (s/starts-with label "OsNet") (s/starts-with label "AlienOsNet")) "AlienNet")
     (t "AlienFS")))
 
 ;; First import in names not in allowed, or nil.
@@ -8630,6 +8726,10 @@
     ((equal label "OsUiAccessSafety.lean") (rv-prefix-names "OsUiAccessSafety." (rv-os-ui-safety-stems)))
     ((equal label "OsUiAccessObligations.lean") (rv-os-ui-obligations-required))
     ((equal label "AlienOsDesktopCert.lean") (rv-os-ui-cert-required))
+    ((equal label "OsNetAccessSafety.lean")
+     (rv-prefix-names "OsNetAccessSafety." (append (rv-aliennet-safety-stems) (rv-aliennet-safety-parts))))
+    ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))
+    ((equal label "AlienOsNetCert.lean") (rv-aliennet-cert-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
@@ -9049,7 +9149,8 @@
                         (cat "Regenerate the checked-in extracted AlienOS modules under bench/verify/os/ "
                              "(OsAccessExtracted.lean from lib/os_access.aln, OsBootAccessExtracted.lean from "
                              "lib/os_boot_access.aln, OsDevAccessExtracted.lean from lib/os_dev_access.aln, "
-                             "OsUiAccessExtracted.lean from lib/os_ui_access.aln)"))
+                             "OsUiAccessExtracted.lean from lib/os_ui_access.aln, OsNetAccessExtracted.lean from "
+                             "lib/os_net_access.aln)"))
                   (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
