@@ -4023,7 +4023,9 @@ theorem client_witness_redirect_refused : (∃ cfg r st u', redirectStep cfg r s
   ⟨⟨cfg₀, rDel, 302, u2, rfl, Or.inl (by decide), rfl, rfl, rfl, by decide, rfl, fun h => by cases h.2⟩, ⟨cfg₀, [⟨[200], .tlsOrConnect, true, false, u1⟩], req1, hTls, by decide⟩, ⟨cfg₀, [⟨[200], .tlsOrConnect, true, false, u1⟩], req1, hTls, ⟨true, 0⟩, by decide, List.mem_cons_self .., rfl⟩⟩
 end ClientRedirectSafety
 namespace BrotliStreamSafety
-def maxAuxEntries : Nat := 65536
+def maxAuxEntries : Nat := 1048576
+def maxOutputLen : Nat := 67108864
+def maxEmptyBlocks : Nat := 64
 def maxInputLen : Nat := 2 ^ 30
 structure Limits where (maxOut : Nat) (maxWindow : Nat) (maxAux : Nat) (maxEmpty : Nat) deriving DecidableEq
 inductive UnsupReason where | limits | auxTables deriving DecidableEq
@@ -4036,11 +4038,11 @@ def outcomeOf : Fault → DecodeOutcome | .corrupt _ => .corrupt | .workBudget _
 inductive Cmd where | lit (b : UInt8) | allocAux (n : Nat) | bad | workUnit | copyDist (d : Nat) deriving DecidableEq
 inductive MetaBlock where | empty | metadata (n : Nat) | uncompressed (bytes : List UInt8) | data (cmds : List Cmd) deriving DecidableEq
 structure BrotliStream where (length : Nat) (headerValid : Bool) (window : Nat) (blocks : List MetaBlock) (consumedEnd : Nat) (endPadZero : Bool) deriving DecidableEq
-def limitsValidB (lim : Limits) (s : BrotliStream) : Bool := (s.length ≤ maxInputLen) && (lim.maxAux ≤ maxAuxEntries) && (10 ≤ lim.maxWindow) && (lim.maxWindow ≤ 24) && (0 < lim.maxEmpty)
+def limitsValidB (lim : Limits) (s : BrotliStream) : Bool := (lim.maxOut ≤ maxOutputLen) && (s.length ≤ maxInputLen) && (lim.maxAux ≤ maxAuxEntries) && (10 ≤ lim.maxWindow) && (lim.maxWindow ≤ 24) && (lim.maxEmpty ≤ maxEmptyBlocks)
 def limitsValid (lim : Limits) (s : BrotliStream) : Prop := limitsValidB lim s = true
 def headerOk (s : BrotliStream) : Prop := s.headerValid = true
 def windowOf (s : BrotliStream) : Nat := s.window
-def workCap (lim : Limits) (s : BrotliStream) : Nat := 4 * s.length + 2 * lim.maxOut + 65536
+def workCap (lim : Limits) (s : BrotliStream) : Nat := 8 * s.length + 4 * lim.maxOut + 65536
 structure DistRing where (d0 : Nat) (d1 : Nat) (d2 : Nat) (d3 : Nat) deriving DecidableEq
 def pushDist (r : DistRing) (d : Nat) : DistRing := ⟨d, r.d0, r.d1, r.d2⟩
 def initRing : DistRing := ⟨4, 11, 15, 16⟩
@@ -4399,7 +4401,7 @@ private theorem decodeLoop_matches_stepRelN (lim : Limits) (s : BrotliStream) (b
               refine ⟨hsub.1, hsub.2.1, ?_⟩
               simpa [Nat.add_comm] using StepRelN.succ _ _ _ _ hstep hsub.2.2
 private theorem workCap_pos (lim : Limits) (s : BrotliStream) : 1 ≤ workCap lim s := by unfold workCap; omega
-theorem fuel_sufficient (lim : Limits) (s : BrotliStream) : decodeFuel (4 * s.length + 2 * lim.maxOut + 65537) lim s ≠ .outOfFuel := by
+theorem fuel_sufficient (lim : Limits) (s : BrotliStream) : decodeFuel (8 * s.length + 4 * lim.maxOut + 65537) lim s ≠ .outOfFuel := by
   have h := decodeLoop_matches_stepRelN lim s (workCap lim s - 1) (workCap lim s + 1) false s.blocks [] [] 0 0 0 0 (Nat.zero_le _) (by unfold workCap; omega)
   exact h.1
 theorem output_cap (lim : Limits) (s : BrotliStream) (out : List UInt8) : decode lim s = .ok out → out.length ≤ lim.maxOut := by
@@ -4413,7 +4415,7 @@ theorem decode_matches_relation (lim : Limits) (s : BrotliStream) (r : DecodeOut
   · intro hstar
     have heq := stepRelStar_det lim (initCfg lim s) (finalCfg lim s (decode lim s)) (finalCfg lim s r) hstar0 hstar rfl rfl
     unfold finalCfg at heq; cases heq; rfl
-theorem work_bounded (lim : Limits) (s : BrotliStream) : stepsOf lim s ≤ 4 * s.length + 2 * lim.maxOut + 65536 := by
+theorem work_bounded (lim : Limits) (s : BrotliStream) : stepsOf lim s ≤ 8 * s.length + 4 * lim.maxOut + 65536 := by
   have h := decodeLoop_matches_stepRelN lim s (workCap lim s - 1) (2 * workCap lim s + 100) false s.blocks [] [] 0 0 0 0 (Nat.zero_le _) (by unfold workCap; omega)
   have hle := stepRelN_le_measure lim _ _ _ h.2.2
   have hpos := workCap_pos lim s
@@ -4592,7 +4594,7 @@ theorem first_fault_wins (lim : Limits) (s : BrotliStream) (f : Fault) : limitsV
   have hbud : ¬ (0 ≥ workCap lim s - 1) := by unfold workCap; omega
   simp only [hlv, hho, hng, hbud, Bool.not_true, Bool.false_or, decide_false, Bool.false_eq_true, ↓reduceIte] at hff
   have hhdr : StepRel lim (initCfg lim s) ⟨s, s.blocks, [], [], 1, workCap lim s - 1, 0, 0, 0, none, true⟩ :=
-    .headerOkStep _ rfl rfl hlv hho hle (by dsimp only [initCfg]; omega)
+    .headerOkStep _ rfl rfl hlv hho hle (by dsimp only [initCfg]; unfold workCap; omega)
   have hblk := scanBlockList_rel lim s (workCap lim s - 1) s.blocks [] 1 0 0 0 1
   simp only [List.length_nil] at hblk
   cases hsc : scanBlockList lim (workCap lim s - 1) s.blocks 0 1 0 0 0 1 with
@@ -4618,7 +4620,7 @@ theorem output_overflow_detected (lim : Limits) (s : BrotliStream) (k : Nat) : l
 theorem trailing_rejected (lim : Limits) (s : BrotliStream) (p : Nat) : limitsValid lim s → validThrough lim s p → p < s.length → decode lim s = .trailing := by
   intro hlv ⟨hho, hwin, hpad, hce, o', w', a', sc', e', p', hsc, hwk⟩ hlt
   have hhdr : StepRel lim (initCfg lim s) ⟨s, s.blocks, [], [], 1, workCap lim s - 1, 0, 0, 0, none, true⟩ :=
-    .headerOkStep _ rfl rfl hlv hho hwin (by dsimp only [initCfg, workCap]; omega)
+    .headerOkStep _ rfl rfl hlv hho hwin (by dsimp only [initCfg]; unfold workCap; omega)
   have hblk := scanBlockList_rel lim s (workCap lim s - 1) s.blocks [] 1 0 0 0 1
   simp only [List.length_nil] at hblk; rw [hsc] at hblk
   rcases hblk with ⟨out', _, hs1⟩
@@ -4886,9 +4888,10 @@ theorem sidecar_size_bound (bs out : List UInt8) : streamRun (pieces65535 bs) = 
   · cases h
   · cases h
     rcases splitChunkAux_props 65535 (by decide) bs.length bs (Nat.le_refl _) with ⟨hlen, _, hflat⟩
-    have hne_len : ((pieces65535 bs).filter (fun c => !c.isEmpty)).length ≤ (bs.length + 65534) / 65535 := by
-      have hk : bs.length + 65535 - 1 = bs.length + 65534 := by omega
-      rw [hk] at hlen; exact Nat.le_trans (List.length_filter_le _ _) hlen
+    have hadd : bs.length + 65535 - 1 = bs.length + 65534 := by omega
+    rw [hadd] at hlen
+    have hne_len : ((pieces65535 bs).filter (fun c => !c.isEmpty)).length ≤ (bs.length + 65534) / 65535 :=
+      Nat.le_trans (List.length_filter_le _ _) hlen
     have hne_flat : ((pieces65535 bs).filter (fun c => !c.isEmpty)).flatten = bs := by
       rw [flatten_filter_nonempty]; exact hflat
     have hbody_le : (encodeBlocks (pieces65535 bs)).length ≤ bs.length + 5 * ((bs.length + 65534) / 65535) + 2 := by
@@ -5361,11 +5364,11 @@ theorem vec_31 : AlienWebWave8Safety.VectorHelpers.vBreakerAdmit 1 50 10 = false
 #print axioms vec_31
 theorem vec_32 : AlienWebWave8Safety.VectorHelpers.vBreakerAdmit 1 50 50 = true := by decide
 #print axioms vec_32
-theorem vec_33 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 4096 22 65536 8 = true := by decide
+theorem vec_33 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 4096 22 1048576 8 = true := by decide
 #print axioms vec_33
-theorem vec_34 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 4096 30 65536 8 = false := by decide
+theorem vec_34 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 4096 30 1048576 8 = false := by decide
 #print axioms vec_34
-theorem vec_35 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 4096 22 65537 8 = false := by decide
+theorem vec_35 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 4096 22 1048577 8 = false := by decide
 #print axioms vec_35
 theorem vec_36 : AlienWebWave8Safety.VectorHelpers.vStreamDecide true true false false false false = true := by decide
 #print axioms vec_36
@@ -5377,4 +5380,12 @@ theorem vec_39 : AlienWebWave8Safety.VectorHelpers.vCpushEmpty false = true := b
 #print axioms vec_39
 theorem vec_40 : AlienWebWave8Safety.VectorHelpers.vCfinishTwice = true := by decide
 #print axioms vec_40
+theorem vec_41 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 67108864 22 1048576 0 = true := by decide
+#print axioms vec_41
+theorem vec_42 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 67108865 22 1048576 8 = false := by decide
+#print axioms vec_42
+theorem vec_43 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 4096 22 1048576 64 = true := by decide
+#print axioms vec_43
+theorem vec_44 : AlienWebWave8Safety.VectorHelpers.vLimitsValid 1024 4096 22 1048576 65 = false := by decide
+#print axioms vec_44
 -- END GENERATED W8 VECTORS
