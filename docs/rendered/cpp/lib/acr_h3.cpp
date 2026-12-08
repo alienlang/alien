@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 151 fns, 15 structs | 56 effectful]
+// [Alien pure view (cpp) | 153 fns, 15 structs | 57 effectful]
 // effects: spawn=8
 
 #include <any>
@@ -587,7 +587,7 @@ struct H3DecReply;
 struct H3Pair;
 using H3Ack = std::variant<H3Ok, H3EncReply, H3DecReply, H3Pair>;
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // namespace net = acr_net  (import acr_net)
 // namespace sup = acr_supervisor  (import acr_supervisor)
@@ -809,20 +809,23 @@ struct H3Parsed {
 }
 
 /// Incremental response scan for the wire/body caps. Negative ft marks start (-1), a framing error (-2),
-/// or an exhausted frame budget (-3). hb holds a split header; left counts available empty/ignorable frame slots.
+/// or an exhausted frame budget (-3). hb holds a split header; left counts ignorable frame slots; hdrs
+/// counts HEADERS frames and phase tracks DATA/trailers (0 before DATA, 1 after DATA, 2 after trailers).
 struct H3Scan {
   int64_t ft;
   int64_t rem;
   int64_t data;
   std::string hb;
   int64_t left;
+  int64_t hdrs;
+  int64_t phase;
 };
 
-[[nodiscard]] inline H3Scan make_h3scan(int64_t ft, int64_t rem, int64_t data, std::string hb, int64_t left) {
-  return H3Scan{std::move(ft), std::move(rem), std::move(data), std::move(hb), std::move(left)};
+[[nodiscard]] inline H3Scan make_h3scan(int64_t ft, int64_t rem, int64_t data, std::string hb, int64_t left, int64_t hdrs, int64_t phase) {
+  return H3Scan{std::move(ft), std::move(rem), std::move(data), std::move(hb), std::move(left), std::move(hdrs), std::move(phase)};
 }
 
-/// Outcome of examining the start of a control stream buffer: code 0 means more data is needed, 1
+/// Outcome of examining a frame at off in a control stream buffer: code 0 means more data is needed, 1
 /// means one frame was consumed (next offset, GOAWAY id or -1, SETTINGS flag, peer QPACK cap & blocked),
 /// and any code >= 256 is the H3 error to close the connection with.
 struct H3CtlStep {
@@ -1549,11 +1552,10 @@ struct H3Budget;
     (count_field(fs, ":status", int64_t{0}) == int64_t{1}));
 }
 
-/// True when a trailer section decodes and is well formed: valid names, no pseudo-headers and no
+/// True when a decoded trailer section is well formed: valid names, no pseudo-headers and no
 /// connection-specific fields (RFC 9114 Section 4.1).
 // local
-[[nodiscard]] bool trailers_ok(std::string blk) {
-  const auto fs = qpack_decode_field_section(blk);
+[[nodiscard]] bool trailers_fields_ok(std::optional<std::vector<std::pair<std::string, std::string>>> fs) {
   return ((!al_list_empty(fs)) && fields_valid((*fs), false) && fields_allowed((*fs), {}, {}));
 }
 
@@ -1646,6 +1648,12 @@ struct H3Budget;
   return int64_t{8192};
 }
 
+/// Maximum interim 1xx HEADERS frames accepted on one response stream (matches HTTP/1.1).
+// local
+[[nodiscard]] int64_t interim_limit() {
+  return int64_t{8};
+}
+
 /// Charge empty DATA and extensions only, after checking for forbidden frame types.
 // local
 [[nodiscard]] bool ignorable_frame(int64_t ft, int64_t n) {
@@ -1707,7 +1715,7 @@ struct H3Budget;
 // local
 // effects: !e
 // !unique: body: !strbuf
-[[nodiscard]] H3Parsed message_loop(std::string wire, int64_t off, int64_t left, bool response, std::function<std::optional<std::vector<std::pair<std::string, std::string>>>(std::string)> decode, std::vector<std::pair<std::string, std::string>> fs, int64_t st, Strbuf body, bool trailers) {
+[[nodiscard]] H3Parsed message_loop(std::string wire, int64_t off, int64_t left, int64_t interim, bool response, std::function<std::optional<std::vector<std::pair<std::string, std::string>>>(std::string)> decode, std::vector<std::pair<std::string, std::string>> fs, int64_t st, Strbuf body, bool trailers) {
   if (off == al_len(wire)) {
     return make_h3parsed(
       int64_t{0},
@@ -1731,17 +1739,18 @@ struct H3Budget;
     } else if (rem < int64_t{0}) {
       return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "");
     } else if (st < int64_t{0}) {
-      return message_loop(wire, end, rem, response, decode, {}, int64_t{-1}, body, false);
+      return message_loop(wire, end, rem, interim, response, decode, {}, int64_t{-1}, body, false);
     } else if (ft == int64_t{0}) {
       if (al_list_empty(fs) || trailers) {
-        return message_loop(wire, end, rem, response, decode, {}, int64_t{-1}, body, false);
+        return message_loop(wire, end, rem, interim, response, decode, {}, int64_t{-1}, body, false);
       } else if (n == int64_t{0}) {
-        return message_loop(wire, end, rem, response, decode, fs, st, body, false);
+        return message_loop(wire, end, rem, interim, response, decode, fs, st, body, false);
       } else {
         return message_loop(
           wire,
           end,
           rem,
+          interim,
           response,
           decode,
           fs,
@@ -1754,24 +1763,29 @@ struct H3Budget;
       if (al_list_empty(fs)) {
         const auto fields = decode(al_sub(wire, p, end));
         const auto status = message_status(fields, response);
-        return message_loop(
-          wire,
-          end,
-          rem,
-          response,
-          decode,
-          al_if(((status < int64_t{0}) || (status == int64_t{1})), [&]() { return nullptr; }, [&]() { return fields; }),
-          status,
-          body,
-          false
-        );
-      } else if ((!trailers) && trailers_ok(al_sub(wire, p, end))) {
-        return message_loop(wire, end, rem, response, decode, fs, st, body, true);
+        if ((status == int64_t{1}) && (interim >= interim_limit())) {
+          return make_h3parsed(int64_t{0}, nullptr, int64_t{-1}, "");
+        } else {
+          return message_loop(
+            wire,
+            end,
+            rem,
+            al_if((status == int64_t{1}), [&]() { return al_fx_add(interim, int64_t{1}); }, [&]() { return interim; }),
+            response,
+            decode,
+            al_if(((status < int64_t{0}) || (status == int64_t{1})), [&]() { return nullptr; }, [&]() { return fields; }),
+            status,
+            body,
+            false
+          );
+        }
+      } else if ((!trailers) && trailers_fields_ok(decode(al_sub(wire, p, end)))) {
+        return message_loop(wire, end, rem, interim, response, decode, fs, st, body, true);
       } else {
-        return message_loop(wire, end, rem, response, decode, {}, int64_t{-1}, body, false);
+        return message_loop(wire, end, rem, interim, response, decode, {}, int64_t{-1}, body, false);
       }
     } else {
-      return message_loop(wire, end, rem, response, decode, fs, st, body, trailers);
+      return message_loop(wire, end, rem, interim, response, decode, fs, st, body, trailers);
     }
   }
 }
@@ -1817,6 +1831,7 @@ struct H3Budget;
       wire,
       int64_t{0},
       ignorable_frame_limit(),
+      int64_t{0},
       false,
       qpack_decode_field_section,
       {},
@@ -1834,8 +1849,29 @@ struct H3Budget;
       wire,
       int64_t{0},
       ignorable_frame_limit(),
+      int64_t{0},
       true,
       qpack_decode_field_section,
+      {},
+      int64_t{0},
+      strbuf_new(int64_t{0}),
+      false
+    ),
+    head
+  );
+}
+
+/// Parse a complete response with a caller-provided QPACK decoder for both headers and trailers.
+// effects: !e
+[[nodiscard]] std::optional<H3Response> h3_parse_response_with(std::string wire, bool head, std::function<std::optional<std::vector<std::pair<std::string, std::string>>>(std::string)> decode) {
+  return parsed_response(
+    message_loop(
+      wire,
+      int64_t{0},
+      ignorable_frame_limit(),
+      int64_t{0},
+      true,
+      decode,
       {},
       int64_t{0},
       strbuf_new(int64_t{0}),
@@ -1974,9 +2010,9 @@ struct H3Budget;
 
 /// Advance the response byte counter without per-frame allocations. Only a split header needs copying.
 // local
-[[nodiscard]] H3Scan scan_chunk_loop(std::string s, int64_t i, int64_t ft, int64_t rem, int64_t n, std::string hb, int64_t left) {
+[[nodiscard]] H3Scan scan_chunk_loop(std::string s, int64_t i, int64_t ft, int64_t rem, int64_t n, std::string hb, int64_t left, int64_t hdrs, int64_t phase) {
   if ((i >= al_len(s)) || (ft <= int64_t{-2})) {
-    return make_h3scan(ft, rem, n, hb, left);
+    return make_h3scan(ft, rem, n, hb, left, hdrs, phase);
   } else if (rem > int64_t{0}) {
     const auto k = al_if((rem < al_fx_sub(al_len(s), i)), [&]() { return rem; }, [&]() { return al_fx_sub(al_len(s), i); });
     return scan_chunk_loop(
@@ -1986,7 +2022,9 @@ struct H3Budget;
       al_fx_sub(rem, k),
       al_if((ft == int64_t{0}), [&]() { return al_fx_add(n, k); }, [&]() { return n; }),
       "",
-      left
+      left,
+      hdrs,
+      phase
     );
   } else {
     const auto carry = al_len(hb);
@@ -1998,13 +2036,38 @@ struct H3Budget;
     const auto lo = al_if(al_truthy(type_ok), [&]() { return al_fx_add(start, qw::vlq_size_at(b, start)); }, [&]() { return start; });
     const auto len_ok = al_and(type_ok, [&]() -> AlVal { return qw::vlq_ok(b, lo, al_len(b)); });
     if (req_forbidden(ty) || ((!al_truthy(len_ok)) && (al_fx_sub(al_len(b), lo) >= int64_t{8}))) {
-      return make_h3scan(int64_t{-2}, int64_t{0}, n, "", left);
+      return make_h3scan(int64_t{-2}, int64_t{0}, n, "", left, hdrs, phase);
     } else if (al_truthy(len_ok)) {
       const auto next = al_fx_add(lo, qw::vlq_size_at(b, lo));
       const auto size = qw::vlq_at(b, lo);
       const auto slots = al_if(ignorable_frame(ty, size), [&]() { return al_fx_sub(left, int64_t{1}); }, [&]() { return left; });
-      if (slots < int64_t{0}) {
-        return make_h3scan(int64_t{-3}, int64_t{0}, n, "", int64_t{0});
+      const auto hdr_over = [&]() -> AlVal {
+        if (ty == int64_t{1}) {
+          if (phase == int64_t{0}) {
+            return (hdrs >= al_fx_add(interim_limit(), int64_t{2}));
+          } else if (phase == int64_t{1}) {
+            return nullptr;
+          } else {
+            return true;
+          }
+        } else if ((ty == int64_t{0}) && (phase == int64_t{0})) {
+          return (hdrs > al_fx_add(interim_limit(), int64_t{1}));
+        } else {
+          return nullptr;
+        }
+      }();
+      const auto nhdrs = al_if((ty == int64_t{1}), [&]() { return al_fx_add(hdrs, int64_t{1}); }, [&]() { return hdrs; });
+      const auto nphase = [&]() -> AlVal {
+        if ((ty == int64_t{1}) && (phase == int64_t{1})) {
+          return int64_t{2};
+        } else if ((ty == int64_t{0}) && (phase == int64_t{0}) && (hdrs > int64_t{0})) {
+          return int64_t{1};
+        } else {
+          return phase;
+        }
+      }();
+      if ((slots < int64_t{0}) || al_truthy(hdr_over)) {
+        return make_h3scan(int64_t{-3}, int64_t{0}, n, "", int64_t{0}, nhdrs, nphase);
       } else {
         return scan_chunk_loop(
           s,
@@ -2013,11 +2076,13 @@ struct H3Budget;
           size,
           n,
           "",
-          slots
+          slots,
+          nhdrs,
+          nphase
         );
       }
     } else {
-      return make_h3scan(ft, int64_t{0}, n, al_cat(hb, al_sub(s, i, al_len(s))), left);
+      return make_h3scan(ft, int64_t{0}, n, al_cat(hb, al_sub(s, i, al_len(s))), left, hdrs, phase);
     }
   }
 }
@@ -2025,13 +2090,21 @@ struct H3Budget;
 /// Count DATA while receiving, so over-cap responses can be refused before FIN.
 // local
 [[nodiscard]] H3Scan scan_chunk(H3Scan sc, std::string s, int64_t i) {
-  return scan_chunk_loop(s, i, sc.ft, sc.rem, sc.data, sc.hb, sc.left);
+  return scan_chunk_loop(s, i, sc.ft, sc.rem, sc.data, sc.hb, sc.left, sc.hdrs, sc.phase);
 }
 
 /// Test hook: DATA bytes counted across chunks, -1 for a bad header, or -2 for frame-budget exhaustion.
 [[nodiscard]] int64_t h3_scan_data_bytes(std::vector<std::string> chunks) {
   const auto sc = scan_all(
-    make_h3scan(int64_t{-1}, int64_t{0}, int64_t{0}, "", ignorable_frame_limit()),
+    make_h3scan(
+      int64_t{-1},
+      int64_t{0},
+      int64_t{0},
+      "",
+      ignorable_frame_limit(),
+      int64_t{0},
+      int64_t{0}
+    ),
     chunks
   );
   const auto ft = sc.ft;
@@ -2121,12 +2194,12 @@ struct H3Budget;
   return int64_t{65536};
 }
 
-/// H3 error for a complete control frame that failed to decode: malformed SETTINGS is
+/// H3 error for a complete control frame at off that failed to decode: malformed SETTINGS is
 /// H3_SETTINGS_ERROR, other malformed known frames H3_FRAME_ERROR and reserved HTTP/2 or
 /// PUSH_PROMISE types H3_FRAME_UNEXPECTED, all preceded by the SETTINGS-first rule.
 // local
-[[nodiscard]] int64_t bad_ctl_code(std::string buf, bool got) {
-  const auto t1 = q::quic_vlq_decode(buf, int64_t{0});
+[[nodiscard]] int64_t bad_ctl_code(std::string buf, int64_t off, bool got) {
+  const auto t1 = q::quic_vlq_decode(buf, off);
   const auto ft = al_if(al_is_null(t1), [&]() { return int64_t{-1}; }, [&]() { return al_head(t1); });
   if (ft == int64_t{4}) {
     if (got) {
@@ -2143,36 +2216,36 @@ struct H3Budget;
   }
 }
 
-/// Declared payload length of the frame at the start of buf, or -1 while its header is incomplete.
+/// Declared payload length of the frame at off in buf, or -1 while its header is incomplete.
 // local
-[[nodiscard]] int64_t declared_len(std::string buf) {
+[[nodiscard]] int64_t declared_len(std::string buf, int64_t off) {
   return with_vlq_pair(
     t1(l1),
     buf,
-    int64_t{0},
+    off,
     al_if(al_is_null(l1), [&]() { return int64_t{-1}; }, [&]() { return al_head(l1); })
   );
 }
 
-/// Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2) to the first frame in buf.
+/// Apply the control stream rules (RFC 9114 Sections 5.2, 6.2.1, 7.2, 9) to the frame at off in buf.
 // local
-[[nodiscard]] H3CtlStep control_next(std::string buf, bool got, bool client, int64_t last) {
-  const auto st = frame_status(buf, int64_t{0});
+[[nodiscard]] H3CtlStep control_next(std::string buf, int64_t off, bool got, bool client, int64_t last) {
+  const auto st = frame_status(buf, off);
   if (st < int64_t{0}) {
     return make_h3ctlstep(int64_t{262}, int64_t{0}, int64_t{-1}, nullptr, int64_t{0}, int64_t{0});
-  } else if (declared_len(buf) > ctl_buf_max()) {
+  } else if (declared_len(buf, off) > ctl_buf_max()) {
     return make_h3ctlstep(int64_t{263}, int64_t{0}, int64_t{-1}, nullptr, int64_t{0}, int64_t{0});
   } else if (st == int64_t{0}) {
-    if (al_len(buf) > al_fx_add(ctl_buf_max(), int64_t{16})) {
+    if (al_fx_sub(al_len(buf), off) > al_fx_add(ctl_buf_max(), int64_t{16})) {
       return make_h3ctlstep(int64_t{263}, int64_t{0}, int64_t{-1}, nullptr, int64_t{0}, int64_t{0});
     } else {
       return make_h3ctlstep(int64_t{0}, int64_t{0}, int64_t{-1}, nullptr, int64_t{0}, int64_t{0});
     }
   } else {
-    const auto r = frame_at(buf, int64_t{0});
+    const auto r = frame_at(buf, off);
     if (al_is_null(r)) {
       return make_h3ctlstep(
-        bad_ctl_code(buf, got),
+        bad_ctl_code(buf, off, got),
         int64_t{0},
         int64_t{-1},
         nullptr,
@@ -2245,13 +2318,14 @@ struct H3Budget;
   }
 }
 
-/// Fold control-next over a whole buffer, returning the first H3 error code or 0.
+/// Fold control-next over buf by offset (zero per-frame copies), returning the first H3 error code or 0.
 // local
-[[nodiscard]] int64_t ctl_check(std::string buf, bool got, bool client, int64_t last) {
-  const auto s = control_next(buf, got, client, last);
+[[nodiscard]] int64_t ctl_check(std::string buf, int64_t off, bool got, bool client, int64_t last) {
+  const auto s = control_next(buf, off, got, client, last);
   if (s.code == int64_t{1}) {
     return ctl_check(
-      al_sub(buf, s.next, al_len(buf)),
+      buf,
+      s.next,
       (got || al_truthy(s.settings)),
       client,
       al_if((s.goaway >= int64_t{0}), [&]() { return s.goaway; }, [&]() { return last; })
@@ -2264,12 +2338,12 @@ struct H3Budget;
 /// Test hook: run the control stream rules a server applies to a client's control stream bytes
 /// (after the stream type); returns the H3 error code the connection would close with, or 0.
 [[nodiscard]] int64_t h3_control_check(std::string buf) {
-  return ctl_check(buf, false, false, int64_t{-1});
+  return ctl_check(buf, int64_t{0}, false, false, int64_t{-1});
 }
 
 /// Test hook: the control stream rules a client applies to a server's control stream bytes.
 [[nodiscard]] int64_t h3_control_check_client(std::string buf) {
-  return ctl_check(buf, false, true, int64_t{-1});
+  return ctl_check(buf, int64_t{0}, false, true, int64_t{-1});
 }
 
 /// H3 error for a new peer unidirectional stream of type ty given the critical types already seen:
@@ -2305,12 +2379,12 @@ struct H3Budget;
   }
 }
 
-/// Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; violations close
-/// the connection with the H3 error from control-next, and the stream ending closes it with 260.
+/// Read and act on a peer control stream: SETTINGS first, GOAWAY reported to owner; walks buf by offset
+/// and slices at most once per receive. Violations close with the H3 error; stream EOF closes with 260.
 // local
 // effects: (!io !actors)
-[[nodiscard]] AlSym control_loop(q::Quicconn c, int64_t sid, std::string buf, bool got_settings, AlPid<H3Ctl> owner, bool client, int64_t last) {
-  const auto s = control_next(buf, got_settings, client, last);
+[[nodiscard]] AlSym control_loop(q::Quicconn c, int64_t sid, std::string buf, int64_t off, bool got_settings, AlPid<H3Ctl> owner, bool client, int64_t last) {
+  const auto s = control_next(buf, off, got_settings, client, last);
   const auto code = s.code;
   if (code >= int64_t{256}) {
     (void)(q::quic_close(c, code, "control stream error"));
@@ -2325,20 +2399,39 @@ struct H3Budget;
     return control_loop(
       c,
       sid,
-      al_sub(buf, s.next, al_len(buf)),
+      buf,
+      s.next,
       (got_settings || al_truthy(s.settings)),
       owner,
       client,
       al_if((s.goaway >= int64_t{0}), [&]() { return s.goaway; }, [&]() { return last; })
     );
   } else {
+    const auto rem = [&]() -> AlVal {
+      if (off == int64_t{0}) {
+        return buf;
+      } else if (off >= al_len(buf)) {
+        return "";
+      } else {
+        return al_sub(buf, off, al_len(buf));
+      }
+    }();
     const auto r = q::quic_stream_recv(c, sid, int64_t{30000});
     if (al_is_null(r)) {
       return critical_closed(c);
     } else if (al_truthy(al_tail(r))) {
       return critical_closed(c);
     } else {
-      return control_loop(c, sid, al_cat(buf, al_head(r)), got_settings, owner, client, last);
+      return control_loop(
+        c,
+        sid,
+        ((al_len(rem) == int64_t{0}) ? al_str(al_head(r)) : al_str(al_cat(rem, al_head(r)))),
+        int64_t{0},
+        got_settings,
+        owner,
+        client,
+        last
+      );
     }
   }
 }
@@ -2419,7 +2512,7 @@ struct H3Budget;
       (void)(q::quic_close(c, code, "unidirectional stream not allowed"));
       return al_sym("error");
     } else if (al_head(ty) == int64_t{0}) {
-      return control_loop(c, sid, rest, false, owner, client, int64_t{-1});
+      return control_loop(c, sid, rest, int64_t{0}, false, owner, client, int64_t{-1});
     } else if (al_head(ty) == int64_t{2}) {
       return qpack_uni_loop(c, sid, owner, true, rest);
     } else {
@@ -2855,6 +2948,7 @@ struct H3Budget;
     wire,
     int64_t{0},
     ignorable_frame_limit(),
+    int64_t{0},
     response,
     [=](std::string blk) -> AlVal {
       if (qpack_on) {
@@ -4141,7 +4235,15 @@ struct H3Budget;
     }
   }();
   const auto deadline = al_fx_add(al_sys_time_ns(), al_fx_mul(tmo, int64_t{1000000}));
-  const auto sc0 = make_h3scan(int64_t{-1}, int64_t{0}, int64_t{0}, "", ignorable_frame_limit());
+  const auto sc0 = make_h3scan(
+    int64_t{-1},
+    int64_t{0},
+    int64_t{0},
+    "",
+    ignorable_frame_limit(),
+    int64_t{0},
+    int64_t{0}
+  );
   if (!al_truthy(qon)) {
     const auto wire = h3_encode_frames(al_cons(H3Headers{qpack_encode_field_section(fields)}, data_frames(body, int64_t{0}, {})));
     const auto r0 = q::quic_stream_rpc(c, wire, tmo);

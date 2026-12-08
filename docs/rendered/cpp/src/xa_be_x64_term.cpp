@@ -5032,12 +5032,12 @@ template <typename C> inline auto al_reverse(const C& xs) {
     if (!al_is_int(op)) {
       return al_cons(al_cat("non-integer opcode at #", al_str(idx)), errs);
     } else if ((op < int64_t{0}) ||
-      (op > int64_t{226}) ||
+      (op > int64_t{237}) ||
       (op == int64_t{146}) ||
       (op == int64_t{147}) ||
       (op == int64_t{149}) ||
       (op == int64_t{182})) {
-      return al_cons(al_cat("opcode out of range 0..226 at #", al_str(idx)), errs);
+      return al_cons(al_cat("opcode out of range 0..237 at #", al_str(idx)), errs);
     } else if (op == int64_t{191}) {
       if (al_is_null(al_tail(ins)) ||
         (al_is_null(al_tail(al_tail(ins))) &&
@@ -5268,6 +5268,20 @@ template <typename C> inline auto al_reverse(const C& xs) {
       return errs;
     } else {
       return al_cons(al_cat("invalid reg operand at #", al_str(idx)), errs);
+    }
+  } else if ((op == int64_t{235}) || (op == int64_t{236})) {
+    if (al_truthy(xa_proper_list_p(ins)) &&
+      (xa_list_len(ins) == int64_t{2}) &&
+      al_truthy(xa_be_x64_chk_reg_p(al_nth(int64_t{1}, ins)))) {
+      return errs;
+    } else {
+      return al_cons(al_cat("invalid rdrand/rdseed operand at #", al_str(idx)), errs);
+    }
+  } else if (((op >= int64_t{227}) && (op <= int64_t{234})) || (op == int64_t{237})) {
+    if (al_truthy(xa_proper_list_p(ins)) && (xa_list_len(ins) == int64_t{1})) {
+      return errs;
+    } else {
+      return al_cons(al_cat("unexpected operand on 0-arg ISA op at #", al_str(idx)), errs);
     }
   } else if ((op >= int64_t{215}) && (op <= int64_t{226})) {
     if (al_truthy(xa_proper_list_p(ins)) &&

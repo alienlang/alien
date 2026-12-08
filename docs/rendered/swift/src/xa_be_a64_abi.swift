@@ -2626,6 +2626,21 @@ private func xaBeA64MirInstOp(_ ins: Any?, _ opstr: Any?, _ c0: Any?, _ vmap: An
             let uses = xaBeA64MirAddUsesRaw(rawArgs, 0, vmap, vrepM, [2, nil, nil, nil, 0], 0, 0, nil, nil)
             let defs = (defVids == nil ? nil : xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, true, nil, 0, nil, nil, 0, 0, nil, nil))
             return xaAirRaMkMinst(opstr, uses, defs, ["x0", "x1", "x2", "x3", "x4", "x5", "x8"], 0)
+        } else if (c2 == 105 && opstr == "l.isa") {
+            let ka = xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+            let kind = ((ka != nil && stringp(ka.1)) ? ka.1 : "")
+            let clobbers = ({
+                if (kind == "a64-hvc0" || kind == "a64-smc0") {
+                    return ("flags", allCallerClobs)
+                } else if (kind == "a64-rndr" || kind == "a64-rndrrs") {
+                    return ["flags"]
+                } else {
+                    return nil
+                }
+            }())
+            let uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
+            let defs = xaBeA64MirPlainDefs(defVids, vrepM)
+            return xaAirRaMkMinst(opstr, uses, defs, clobbers, 0)
         } else {
             let uses = xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
             let defs = xaBeA64MirPlainDefs(defVids, vrepM)

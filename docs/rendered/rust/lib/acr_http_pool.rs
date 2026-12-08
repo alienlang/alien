@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 110 fns, 17 structs | 70 effectful]
+// [Alien pure view (rust) | 109 fns, 17 structs | 70 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1575,58 +1575,29 @@ pub mod acr_http_pool {
         }
     }
 
-    /// Flatten HttpHeaders values (joining multi-value headers like set-cookie with ", ") into (map str str).
+    /// Fold raw (name . value) response headers into a lowercase map, joining duplicates with ", ".
     // local
-    fn flatten_resp_headers(hdrs: hp::Httpheaders, ks: Vec<String>, acc: HashMap<String, String>) -> HashMap<String, String> {
-        if ks.is_none() {
+    fn ex_headers_to_map(hl: Vec<(String, String)>, acc: HashMap<String, String>) -> HashMap<String, String> {
+        if hl.is_none() {
             acc
         } else {
-            let k = head(ks);
-            let v = hdrs.get(k);
-            let sv = (if stringp(v) { v } else { (if pairp(v) { string_join(v, ", ") } else { "" }) });
-            flatten_resp_headers(hdrs, tail(ks), map_put(acc, k, sv))
+            let k = hp::http_ascii_lower(head(head(hl)));
+            let v = tail(head(hl));
+            ex_headers_to_map(tail(hl), map_put(acc, k, (if acc.contains_key(k) { concat(acc.get(k), ", ", v) } else { v })))
         }
     }
 
-    /// Extract strongly-typed HttpPoolResp fields from an acr_http_client response record.
+    /// Extract strongly-typed HttpPoolResp fields from a deadline-bounded HttpRespEx record.
     // local
-    fn resp_map_to_struct(m: hc::Httpclientresp, reused: bool, resumed: bool) -> HttpPoolResp {
-        let status = m.get(sym(":status"));
-        let hdrs0 = m.get(sym(":headers"));
-        let hdrs = flatten_resp_headers(hdrs0, map_keys(hdrs0), HashMap::new());
-        let body = m.get(sym(":body"));
-        make_httppoolresp(status, hdrs, body, reused, resumed, "http/1.1")
-    }
-
-    /// True when an HTTPS HTTP/1.1 response is clean for keep-alive pooling per RFC 9112.
-    // local
-    fn tls_resp_keep_alive_p(m: hc::Httpclientresp, rest_buf: String, method: String) -> bool {
-        let status = m.get(sym(":status"));
-        let ver = m.get(sym(":version"));
-        let hdrs = m.get(sym(":headers"));
-        let has_cl = hdrs.contains_key("content-length");
-        let has_te = hdrs.contains_key("transfer-encoding");
-        let no_body = (
-            (status == 101) ||
-            ((status == 204) || ((status == 304) || ((method == "HEAD") || (method == "CONNECT"))))
-        );
-        if (!al_truthy(&(no_body))) {
-            if al_truthy(&((if al_truthy(&(has_cl)) { has_cl } else { has_te }))) {
-                if (rest_buf.len() == 0) {
-                    if (!(al_truthy(&(has_te)) && (ver == "HTTP/1.0"))) {
-                        hp::http_should_keep_alive_p(ver, hdrs)
-                    } else {
-                        None
-                    }
-                } else {
-                    None
-                }
-            } else {
-                None
-            }
-        } else {
-            None
-        }
+    fn resp_ex_to_struct(rp: hc::Httprespex, reused: bool, resumed: bool) -> HttpPoolResp {
+        make_httppoolresp(
+            hc::httprespex_status(rp),
+            ex_headers_to_map(hc::httprespex_header_list(rp), HashMap::new()),
+            hc::httprespex_body(rp),
+            reused,
+            resumed,
+            "http/1.1"
+        )
     }
 
     /// Return ticket when it holds a valid unexpired ACT1 client ticket (after its 32-byte scope prefix), else "".
@@ -1792,44 +1763,35 @@ pub mod acr_http_pool {
     }
 
     /// Execute one HTTP/1.1 exchange under deadline-ns; returns #(resp keep-alive stale-0byte-eof).
-    /// Only marks stale when 0 response bytes arrived and EOF/reset happened strictly before deadline-ns.
+    /// Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
     // local
     // !caps: !io
     fn exchange_http(fd: i64, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, reused: bool) -> (Option<HttpPoolResp>, bool, bool) {
-        let w_ms = ms_left(deadline_ns);
-        if (w_ms <= 0) {
+        if (ms_left(deadline_ns) <= 0) {
             vec![None, None, None]
         } else {
             let wire = hc::format_http_request_wire(host, port, method, path, headers, body, true);
-            let nw = net::acr_tcp_write_opt(fd, wire, w_ms);
-            if (nw.is_none() || (!(nw == wire.len()))) {
-                vec![None, None, (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
+            let r = exchange_ex(hp::dlfd(fd), wire, method, deadline_ns, 65536, cap);
+            let rp = hc::httpreadex_resp(r);
+            let tg = hc::httpreadex_tag(r);
+            if (!rp.is_none()) {
+                vec![resp_ex_to_struct(rp, reused, None), hc::httprespex_keep_alive(rp), None]
             } else {
-                let r_ms = ms_left(deadline_ns);
-                if (r_ms <= 0) {
-                    vec![None, None, None]
-                } else {
-                    let first = net::acr_tcp_read_opt(fd, 4096, r_ms);
-                    if ((!first.is_none()) && (first.len() == 0)) {
-                        vec![None, None, reused]
-                    } else if first.is_none() {
-                        vec![None, None, (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
+                vec![
+                    None,
+                    None,
+                    if al_truthy(&(reused)) {
+                        (al_eq(tg, sym("closed")) || (al_eq(tg, sym("reset0")) && (ms_left(deadline_ns) > 5)))
                     } else {
-                        let rem2 = ms_left(deadline_ns);
-                        let res_2 = hc::read_http_response_cap(fd, first, method, (if (rem2 > 0) { rem2 } else { 1 }), 16, cap);
-                        let rm = head(res_2);
-                        if rm.is_none() {
-                            vec![None, None, None]
-                        } else {
-                            vec![resp_map_to_struct(rm, reused, None), tail(res_2), None]
-                        }
+                        None
                     }
-                }
+                ]
             }
         }
     }
 
     /// Execute one HTTPS exchange under deadline-ns; returns #(resp keep-alive next-conn ticket stale-0byte-eof).
+    /// Enforces absolute deadline-ns across write and every read; marks stale only on 0-byte EOF/reset before deadline.
     // local
     // !caps: !io
     fn exchange_https(conn: tls::Tlsconnection, host: String, port: i64, method: String, path: String, headers: HashMap<String, String>, body: String, deadline_ns: i64, cap: i64, reused: bool, resumed: bool) -> (Option<HttpPoolResp>, bool, tls::Tlsconnection, String, bool) {
@@ -1837,46 +1799,32 @@ pub mod acr_http_pool {
             vec![None, None, conn, "", None]
         } else {
             let wire = hc::format_http_request_wire(host, port, method, path, headers, body, true);
-            let c2 = tls::acr_tls_write(conn, wire);
-            if c2.is_none() {
-                vec![None, None, conn, "", (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
-            } else {
-                let r_ms = ms_left(deadline_ns);
-                if (r_ms <= 0) {
-                    vec![None, None, c2, "", None]
+            let r = exchange_ex(hp::dltls(conn), wire, method, deadline_ns, 65536, cap);
+            let rp = hc::httpreadex_resp(r);
+            let tg = hc::httpreadex_tag(r);
+            let c3 = {
+                let __xar_m = hc::httpreadex_src(r);
+                if false {
+                    c
                 } else {
-                    let rd = tls::acr_tls_read(c2, r_ms);
-                    if rd.is_none() {
-                        vec![None, None, c2, "", (if al_truthy(&(reused)) { (ms_left(deadline_ns) > 5) } else { None })]
-                    } else if (al_eq(tail(rd), sym("eof")) || (stringp(tail(rd)) && (tail(rd).len() == 0))) {
-                        vec![None, None, head(rd), tls::acr_tls_take_ticket(head(rd)), reused]
-                    } else if (!stringp(tail(rd))) {
-                        vec![None, None, head(rd), tls::acr_tls_take_ticket(head(rd)), None]
-                    } else {
-                        let rem2 = ms_left(deadline_ns);
-                        let rr = hc::tls_read_http_response_cap(
-                            head(rd),
-                            tail(rd),
-                            method,
-                            (if (rem2 > 0) { rem2 } else { 1 }),
-                            16,
-                            cap
-                        );
-                        let c3 = al_at(rr, 3);
-                        let rm = al_at(rr, 1);
-                        let tkt = tls::acr_tls_take_ticket(c3);
-                        if ((!(al_eq(al_at(rr, 0), sym("ok")))) || rm.is_none()) {
-                            vec![None, None, c3, tkt, None]
-                        } else {
-                            let ka = if al_truthy(&(tls_resp_keep_alive_p(rm, al_at(rr, 2), method))) {
-                                (tls::acr_tls_read_ahead(c3).len() == 0)
-                            } else {
-                                None
-                            };
-                            vec![resp_map_to_struct(rm, reused, resumed), ka, c3, tkt, None]
-                        }
-                    }
+                    conn
                 }
+            };
+            let tkt = tls::acr_tls_take_ticket(c3);
+            if (!rp.is_none()) {
+                vec![resp_ex_to_struct(rp, reused, resumed), hc::httprespex_keep_alive(rp), c3, tkt, None]
+            } else {
+                vec![
+                    None,
+                    None,
+                    c3,
+                    tkt,
+                    if al_truthy(&(reused)) {
+                        (al_eq(tg, sym("closed")) || (al_eq(tg, sym("reset0")) && (ms_left(deadline_ns) > 5)))
+                    } else {
+                        None
+                    }
+                ]
             }
         }
     }

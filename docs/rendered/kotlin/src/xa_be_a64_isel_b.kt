@@ -3964,6 +3964,9 @@ private fun xaBeA64LowerInstOpG3(ins: Any?, st: Any?, opstr: Any?, args: Any?, d
                 opstr == "l.i64.to.ptr" -> {
                     return xaBeA64MoveOpToXloc(d0Xloc, args.first, locMap, vmap, fr, null, dataMap, st)
                 }
+                opstr == "l.isa" -> {
+                    return xaBeA64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st)
+                }
                 opstr == "l.icache.flush" -> {
                     val ldcR = xaBeA64NewLbl(".La_icdc_", st)
                     val ldc = ldcR.first

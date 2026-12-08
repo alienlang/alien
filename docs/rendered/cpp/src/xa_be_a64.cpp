@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 123 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -1701,6 +1701,43 @@ template <typename A = AlVal>
   }
 }
 
+/// Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+// local
+[[nodiscard]] AlVal xa_be_a64_sys_word(auto op, auto a1, auto a2) {
+  const auto xar_case_k = op;
+  if (al_equal(xar_case_k, al_sym("svc"))) {
+    return xa_be_a64_u32((int64_t{3556769793LL} | al_shl(xa_be_a64_chk_u(a1, int64_t{65535}, "svc"), int64_t{5})));
+  } else if (al_equal(xar_case_k, al_sym("hvc"))) {
+    return xa_be_a64_u32((int64_t{3556769794LL} | al_shl(xa_be_a64_chk_u(a1, int64_t{65535}, "hvc"), int64_t{5})));
+  } else if (al_equal(xar_case_k, al_sym("smc"))) {
+    return xa_be_a64_u32((int64_t{3556769795LL} | al_shl(xa_be_a64_chk_u(a1, int64_t{65535}, "smc"), int64_t{5})));
+  } else if (al_equal(xar_case_k, al_sym("brk"))) {
+    return xa_be_a64_u32((int64_t{3558866944LL} | al_shl(xa_be_a64_chk_u(a1, int64_t{65535}, "brk"), int64_t{5})));
+  } else if (al_equal(xar_case_k, al_sym("dc-cvau"))) {
+    return xa_be_a64_u32((int64_t{3574299424LL} | xa_be_a64_chk_reg31(a1, "dc-cvau")));
+  } else if (al_equal(xar_case_k, al_sym("dc-cvac"))) {
+    return xa_be_a64_u32((int64_t{3574299168LL} | xa_be_a64_chk_reg31(a1, "dc-cvac")));
+  } else if (al_equal(xar_case_k, al_sym("dc-civac"))) {
+    return xa_be_a64_u32((int64_t{3574300192LL} | xa_be_a64_chk_reg31(a1, "dc-civac")));
+  } else if (al_equal(xar_case_k, al_sym("dc-ivac"))) {
+    return xa_be_a64_u32((int64_t{3574101536LL} | xa_be_a64_chk_reg31(a1, "dc-ivac")));
+  } else if (al_equal(xar_case_k, al_sym("ic-ivau"))) {
+    return xa_be_a64_u32((int64_t{3574297888LL} | xa_be_a64_chk_reg31(a1, "ic-ivau")));
+  } else if (al_equal(xar_case_k, al_sym("mrs-ctr-el0"))) {
+    return xa_be_a64_u32((int64_t{3577413664LL} | xa_be_a64_chk_reg31(a1, "mrs-ctr-el0")));
+  } else if (al_equal(xar_case_k, al_sym("msr-tpidr"))) {
+    return xa_be_a64_u32((int64_t{3575369792LL} | xa_be_a64_chk_reg31(a1, "msr")));
+  } else if (al_equal(xar_case_k, al_sym("mrs-tpidr"))) {
+    return xa_be_a64_u32((int64_t{3577466944LL} | xa_be_a64_chk_reg31(a1, "mrs")));
+  } else if (al_equal(xar_case_k, al_sym("mrs-cntvct"))) {
+    return xa_be_a64_u32((int64_t{3577471040LL} | xa_be_a64_chk_reg31(a1, "cntvct")));
+  } else if (al_equal(xar_case_k, al_sym("mrs-sysreg"))) {
+    return xa_be_a64_u32((int64_t{3576692736LL} | (al_shl(xa_be_a64_chk_u(a2, int64_t{32767}, "mrs-sysreg"), int64_t{5}) | xa_be_a64_chk_reg31(a1, "mrs-sysreg"))));
+  } else {
+    return xa_be_a64_u32((int64_t{3574595584LL} | (al_shl(xa_be_a64_chk_u(a2, int64_t{32767}, "msr-sysreg"), int64_t{5}) | xa_be_a64_chk_reg31(a1, "msr-sysreg"))));
+  }
+}
+
 /// Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
 /// respect the function size cap; unmatched keys fall through to `xa-be-a64-inst-word-g3`.
 // local
@@ -1852,10 +1889,14 @@ template <typename A = AlVal>
     return int64_t{3573758911LL};
   } else if (al_equal(xar_case_k, al_sym("dsb-ish"))) {
     return int64_t{3573758879LL};
+  } else if (al_equal(xar_case_k, al_sym("dsb-ishst"))) {
+    return int64_t{3573758623LL};
   } else if (al_equal(xar_case_k, al_sym("dsb-sy"))) {
     return int64_t{3573759903LL};
   } else if (al_equal(xar_case_k, al_sym("isb"))) {
     return int64_t{3573759967LL};
+  } else if (al_equal(xar_case_k, al_sym("wfi"))) {
+    return int64_t{3573751935LL};
   } else if (al_equal(xar_case_k, al_sym("yield"))) {
     return int64_t{3573751871LL};
   } else if (al_equal(xar_case_k, al_sym("clrex"))) {
@@ -1880,24 +1921,10 @@ template <typename A = AlVal>
     return xa_be_a64_dproc2_word(int64_t{3594452992LL}, int64_t{0}, a1, int64_t{0});
   } else if (al_equal(xar_case_k, al_sym("ret"))) {
     return int64_t{3596551104LL};
-  } else if (al_equal(xar_case_k, al_sym("svc"))) {
-    return xa_be_a64_u32((int64_t{3556769793LL} | al_shl(xa_be_a64_chk_u(a1, int64_t{65535}, "svc"), int64_t{5})));
-  } else if (al_equal(xar_case_k, al_sym("brk"))) {
-    return xa_be_a64_u32((int64_t{3558866944LL} | al_shl(xa_be_a64_chk_u(a1, int64_t{65535}, "brk"), int64_t{5})));
+  } else if (al_equal(xar_case_k, al_sym("svc")) || al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc")) || al_equal(xar_case_k, al_sym("brk")) || al_equal(xar_case_k, al_sym("dc-cvau")) || al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau")) || al_equal(xar_case_k, al_sym("mrs-ctr-el0")) || al_equal(xar_case_k, al_sym("msr-tpidr")) || al_equal(xar_case_k, al_sym("mrs-tpidr")) || al_equal(xar_case_k, al_sym("mrs-cntvct")) || al_equal(xar_case_k, al_sym("mrs-sysreg")) || al_equal(xar_case_k, al_sym("msr-sysreg"))) {
+    return xa_be_a64_sys_word(op, a1, a2);
   } else if (al_equal(xar_case_k, al_sym("nop"))) {
     return int64_t{3573751839LL};
-  } else if (al_equal(xar_case_k, al_sym("dc-cvau"))) {
-    return xa_be_a64_u32((int64_t{3574299424LL} | xa_be_a64_chk_reg31(a1, "dc-cvau")));
-  } else if (al_equal(xar_case_k, al_sym("ic-ivau"))) {
-    return xa_be_a64_u32((int64_t{3574297888LL} | xa_be_a64_chk_reg31(a1, "ic-ivau")));
-  } else if (al_equal(xar_case_k, al_sym("mrs-ctr-el0"))) {
-    return xa_be_a64_u32((int64_t{3577413664LL} | xa_be_a64_chk_reg31(a1, "mrs-ctr-el0")));
-  } else if (al_equal(xar_case_k, al_sym("msr-tpidr"))) {
-    return xa_be_a64_u32((int64_t{3575369792LL} | xa_be_a64_chk_reg31(a1, "msr")));
-  } else if (al_equal(xar_case_k, al_sym("mrs-tpidr"))) {
-    return xa_be_a64_u32((int64_t{3577466944LL} | xa_be_a64_chk_reg31(a1, "mrs")));
-  } else if (al_equal(xar_case_k, al_sym("mrs-cntvct"))) {
-    return xa_be_a64_u32((int64_t{3577471040LL} | xa_be_a64_chk_reg31(a1, "cntvct")));
   } else if (al_equal(xar_case_k, al_sym("fadd-d"))) {
     return xa_be_a64_dproc2_word(int64_t{509618176}, a1, a2, a3);
   } else if (al_equal(xar_case_k, al_sym("fsub-d"))) {

@@ -539,7 +539,7 @@ func xaBeX64RcsCheck(_ xs: Any?, _ csOffM: Any?, _ hasCall: Any?) -> Any? {
         let ins = xs.0
         let op = ins.0
         switch op {
-        case 53, 60, 103, 104:
+        case 53, 60, 103, 104, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237:
             return (nil, nil)
         case 9, 59:
             return xaBeX64RcsCheck(xs.1, csOffM, true)

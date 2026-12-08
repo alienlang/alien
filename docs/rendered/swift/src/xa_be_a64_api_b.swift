@@ -2280,7 +2280,7 @@ private func xaBeA64IpraPutLbls(_ ir: Any?, _ mask: Any?, _ m: Any?) -> Any? {
 private func xaBeA64IpraInsMask(_ ins: Any?, _ own: Any?, _ lblM: Any?) -> Any? {
     let op = ins.0
     switch op {
-    case "lbl", "align8", "align16", "align32", "nop", "ret", "brk", "dmb-ish", "dmb-ishld", "dmb-osh", "dmb-oshld", "dsb-ish", "dsb-sy", "isb", "yield", "clrex", "cmp-r", "cmp-sp", "cmp-r-asr63", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "cmp-i", "cmp-i12", "cmn-i", "cmn-i12", "ccmp-i", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "tst-bm", "tst-bm0", "str-x", "stur-x", "str-w", "stur-w", "str-h", "stur-h", "str-b", "stur-b", "str-rx", "str-rw", "str-rh", "str-rb", "stlr-x", "stlr-w", "stlr-h", "stlr-b", "stp-off":
+    case "lbl", "align8", "align16", "align32", "nop", "ret", "brk", "dmb-ish", "dmb-ishld", "dmb-osh", "dmb-oshld", "dsb-ish", "dsb-ishst", "dsb-sy", "isb", "wfi", "yield", "clrex", "cmp-r", "cmp-sp", "cmp-r-asr63", "cmp-r-lsl", "cmp-r-lsr", "cmp-r-asr", "cmp-i", "cmp-i12", "cmn-i", "cmn-i12", "ccmp-i", "tst-r", "tst-r-lsl", "tst-r-lsr", "tst-r-asr", "tst-bm", "tst-bm0", "str-x", "stur-x", "str-w", "stur-w", "str-h", "stur-h", "str-b", "stur-b", "str-rx", "str-rw", "str-rh", "str-rb", "stlr-x", "stlr-w", "stlr-h", "stlr-b", "stp-off":
         return 0
     case "stp-pre":
         if nth(3, ins) == 31 {

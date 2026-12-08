@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 13 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 17 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -530,12 +530,145 @@ template <typename M, typename K> inline bool al_has(const M& m, const K& k) {
   }
 }
 
-/// Per-instruction policy of the AArch64 step: an FP/SIMD load that may read a saved frame link or a private TC word
-/// is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
-/// (xav-a64-check-inst-policy). "" or why.
+/// Return true when `op` is a D4a privileged AArch64 ISA instruction allowed in non-strict MIR and rejected under `--strict-unpriv`.
+[[nodiscard]] bool xav_a64_d4a_priv_op_p(auto op) {
+  const auto xar_case_k = op;
+  if (al_equal(xar_case_k, al_sym("mrs-sysreg")) || al_equal(xar_case_k, al_sym("msr-sysreg")) || al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc")) || al_equal(xar_case_k, al_sym("wfi")) || al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau"))) {
+    return true;
+  } else {
+    return false;
+  }
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with read (`ro` or `rw`) access.
+// local
+[[nodiscard]] bool xav_a64_sysreg_readable_p(int64_t enc) {
+  const auto xar_case_k = enc;
+  switch (al_int(xar_case_k)) {
+    case int64_t{16389}:
+    case int64_t{16432}:
+    case int64_t{16944}:
+    case int64_t{17984}:
+    case int64_t{17986}:
+    case int64_t{17987}:
+    case int64_t{18011}:
+    case int64_t{18016}:
+    case int64_t{18018}:
+    case int64_t{18019}:
+    case int64_t{18020}:
+    case int64_t{18021}:
+    case int64_t{18022}:
+    case int64_t{18023}:
+    case int64_t{22816}:
+    case int64_t{22817}:
+    case int64_t{24320}:
+    case int64_t{24322}:
+    case int64_t{24344}:
+    case int64_t{24345}:
+    case int64_t{24346}:
+    {
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+/// True when 15-bit AArch64 sysreg encoding `enc` is in the 27-entry D4a allowlist with write (`wo` or `rw`) access.
+// local
+[[nodiscard]] bool xav_a64_sysreg_writable_p(int64_t enc) {
+  const auto xar_case_k = enc;
+  switch (al_int(xar_case_k)) {
+    case int64_t{16944}:
+    case int64_t{17985}:
+    case int64_t{17987}:
+    case int64_t{18009}:
+    case int64_t{18013}:
+    case int64_t{18014}:
+    case int64_t{18015}:
+    case int64_t{18017}:
+    case int64_t{18019}:
+    case int64_t{18020}:
+    case int64_t{18021}:
+    case int64_t{18022}:
+    case int64_t{18023}:
+    case int64_t{24344}:
+    case int64_t{24345}:
+    case int64_t{24346}:
+    {
+      return true;
+    }
+    default: {
+      return false;
+    }
+  }
+}
+
+/// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
+[[nodiscard]] std::string xav_a64_chk_d4a_op(std::vector<AlVal> ins, std::string fn_name, int64_t idx) {
+  const auto op = al_head(ins);
+  const auto n = xav_list_len(ins);
+  const auto xar_case_k = op;
+  if (al_equal(xar_case_k, al_sym("mrs-sysreg"))) {
+    if (!((n == int64_t{3}) &&
+      al_truthy(xav_a64_gpr30_p(xav_i1(ins))) &&
+      al_truthy(xav_a64_fx_p(xav_i2(ins))) &&
+      (xav_i2(ins) >= int64_t{0}) &&
+      (xav_i2(ins) <= int64_t{65535}))) {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid mrs-sysreg operands");
+    } else if (!xav_a64_sysreg_readable_p(xav_i2(ins))) {
+      return al_cat(fn_name, "@", al_str(idx), ": disallowed mrs-sysreg encoding: ", al_str(xav_i2(ins)));
+    } else {
+      return "";
+    }
+  } else if (al_equal(xar_case_k, al_sym("msr-sysreg"))) {
+    if (!((n == int64_t{3}) &&
+      al_truthy(xav_a64_reg31_p(xav_i1(ins))) &&
+      al_truthy(xav_a64_fx_p(xav_i2(ins))) &&
+      (xav_i2(ins) >= int64_t{0}) &&
+      (xav_i2(ins) <= int64_t{65535}))) {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid msr-sysreg operands");
+    } else if (xav_i1(ins) == int64_t{28}) {
+      return al_cat(fn_name, "@", al_str(idx), ": forbidden msr-sysreg from x28");
+    } else if (!xav_a64_sysreg_writable_p(xav_i2(ins))) {
+      return al_cat(fn_name, "@", al_str(idx), ": disallowed msr-sysreg encoding: ", al_str(xav_i2(ins)));
+    } else {
+      return "";
+    }
+  } else if (al_equal(xar_case_k, al_sym("hvc")) || al_equal(xar_case_k, al_sym("smc"))) {
+    if ((n == int64_t{2}) &&
+      al_truthy(xav_a64_fx_p(xav_i1(ins))) &&
+      (xav_i1(ins) >= int64_t{0}) &&
+      (xav_i1(ins) <= int64_t{65535})) {
+      return "";
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid ", al_str(op), " immediate");
+    }
+  } else if (al_equal(xar_case_k, al_sym("wfi"))) {
+    if (n == int64_t{1}) {
+      return "";
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": unexpected operand on wfi");
+    }
+  } else if (al_equal(xar_case_k, al_sym("dc-cvac")) || al_equal(xar_case_k, al_sym("dc-civac")) || al_equal(xar_case_k, al_sym("dc-ivac")) || al_equal(xar_case_k, al_sym("ic-ivau"))) {
+    if ((n == int64_t{2}) && al_truthy(xav_a64_gpr30_p(xav_i1(ins)))) {
+      return "";
+    } else {
+      return al_cat(fn_name, "@", al_str(idx), ": invalid ", al_str(op), " register operand");
+    }
+  } else {
+    return al_cat(fn_name, "@", al_str(idx), ": unknown D4a privileged opcode: ", al_str(op));
+  }
+}
+
+/// Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
+/// load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.
 [[nodiscard]] std::string xav_a64_inst_policy_err(std::vector<AlVal> ins, std::vector<AlVal> st, XaiStrSet fn_entries, XaiStrSet local_lbls, bool strict_p, std::string fn_name, int64_t idx, int64_t t2_in_b) {
   const auto k = al_if(xav_a64_fp_load_op_p(al_head(ins)), [&]() { return xav_a64_link_load_kind(ins, st, t2_in_b); }, [&]() { return int64_t{0}; });
-  if (k == int64_t{1}) {
+  if (strict_p && xav_a64_d4a_priv_op_p(al_head(ins))) {
+    return al_cat(fn_name, "@", al_str(idx), ": forbidden privileged/system instruction under --strict-unpriv: ", al_str(al_head(ins)));
+  } else if (k == int64_t{1}) {
     return al_cat(fn_name, "@", al_str(idx), ": saved frame link escapes into an FP/SIMD register");
   } else if (k == int64_t{2}) {
     return al_cat(fn_name, "@", al_str(idx), ": private thread-context word escapes into an FP/SIMD register");

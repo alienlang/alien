@@ -608,7 +608,23 @@ private fun xavGenFpxOps(acc: List<Any?>): List<Any?> {
     val __th_10 = xavGenCross(223L, listOf(r, r, listOf(0L, 3L, 7L)), __th_9)
     val __th_11 = xavGenCross(224L, rr, __th_10)
     val __th_12 = xavGenCross(225L, rr, __th_11)
-    return xavGenCross(226L, listOf(r, r, listOf(0L)), __th_12)
+    val __th_13 = xavGenCross(226L, listOf(r, r, listOf(0L)), __th_12)
+    val __th_14 = xavGenCross(235L, listOf(listOf(0L, 3L, 7L, 8L, 11L, 15L)), __th_13)
+    val __th_15 = xavGenCross(236L, listOf(listOf(0L, 3L, 7L, 8L, 11L, 15L)), __th_14)
+    return append(
+        listOf(
+            listOf(227L),
+            listOf(228L),
+            listOf(229L),
+            listOf(230L),
+            listOf(231L),
+            listOf(232L),
+            listOf(233L),
+            listOf(234L),
+            listOf(237L)
+        ),
+        __th_15
+    )
 }
 
 // Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
