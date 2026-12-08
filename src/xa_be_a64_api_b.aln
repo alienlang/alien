@@ -352,7 +352,7 @@
            (if (and (stringp tgt) (xa-be-a64-str-pfx-p tgt "rt_acr_"))
              nil
              (let ((cand (and (stringp tgt) (not (xa-be-a64-peep-noreturn-trap-p tgt))
-                              (or (xa-be-a64-peep-rt-sv-p tgt)
+                              (or (xa-be-a64-tco-rt-ok-p tgt)
                                   (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt))))))
                (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m (or has-cand cand))))))
         ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
@@ -421,7 +421,7 @@
       (if (and (eq (car ins) 'bl)
                (let ((tgt (nth 1 ins)))
                  (and (stringp tgt) (not (xa-be-a64-peep-noreturn-trap-p tgt))
-                      (or (xa-be-a64-peep-rt-sv-p tgt)
+                      (or (xa-be-a64-tco-rt-ok-p tgt)
                           (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt))))))
         (let ((ep (xa-be-a64-tco-match-epi (cdr xs) 0 nil epi-m nil)))
           (if (null ep)
@@ -429,6 +429,13 @@
             (xa-be-a64-tco-rewrite (cdr ep) sv-m epi-m
               (cons (list 'b (nth 1 ins)) (xa-rev-prepend (car ep) acc)))))
         (xa-be-a64-tco-rewrite (cdr xs) sv-m epi-m (cons ins acc))))))
+
+;; Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+;; failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+;; `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+;; whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+(def xa-be-a64-tco-rt-ok-p (lbl)
+  (and (stringp lbl) (or (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_b_cons"))))
 
 ;; Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:
 ;; turns `bl sv-callee; [str xzr,[x28,#224]]; <canonical epilogue>; ret` into `<canonical epilogue>; b sv-callee`.
