@@ -2087,10 +2087,11 @@ def xae_t18b_zero_list(k: int, acc):
 # Builds the interpreter closure thunks for every canonical DFS vtable slot of `(dyn tname)` on receiver `self-val`;
 # a non-empty `okey` (the static impl key of a newtype operand, T21A.6) replaces run-time impl resolution, and a slot
 # whose parameterized-impl method has a specialization in `ospecs` (xae-t21n-pack-slot-fn) calls it instead of the
-# generic impl method. Such a slot runs no run-time element check: the static pass emits the specialization list only
-# after checking every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed
-# binding (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's base type
-# (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
+# generic impl method. Such a slot runs only the run-time element check of its check marker (xae-t21n-pack-slot-chk,
+# the positions bound to bare template variables): the static pass emits the specialization list only after checking
+# every constraint of the instantiation at the operand's static type (xae-t21n-chk-pack) at a closed binding or over
+# an erased element (xae-t21n-pack-tr-specs), while the erased value would show a run-time check only the newtype's
+# base type (wrongly rejecting `(pack-dyn W (list u))` for a `UserId` u when only `UserId`, not `i64`, implements W).
 # local
 def xae_t18b_build_thunks(slots, tname: str, self_val, smap, genv, okey: str, ospecs, acc):
     if (not pairp(slots)):
@@ -2109,7 +2110,11 @@ def xae_t18b_build_thunks(slots, tname: str, self_val, smap, genv, okey: str, os
         if (rkey is None):
             return xae_raise(("Type error: type " + xae_trait_val_tyname(self_val, smap) + " does not implement trait " + otr))
         else:
-            _pc = (xae_trait_par_chk(otr, rkey, self_val, smap) if (sfn is None) else True)
+            _pc = (
+                xae_trait_par_chk(otr, rkey, self_val, smap)
+                if (sfn is None)
+                else xae_t21n_pack_slot_chk(ospecs, otr, rkey, self_val, smap)
+            )
             callee = (xae_impl_fn_sym(otr, rkey, mnm) if (sfn is None) else sfn)
             fn = xae_genv_bindings(genv).get(callee)
             if (not al_truthy(functionp(fn))):

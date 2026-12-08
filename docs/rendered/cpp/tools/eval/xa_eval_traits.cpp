@@ -672,7 +672,7 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 
 /// Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
 /// instance (a BigInt names int). t and nil dispatch as bool (never as sym), matching the typechecker's view of
-/// boolean literals.
+/// boolean literals. A persistent vector names pvec, never vec, since the compiler types it `(pvec T)`.
 [[nodiscard]] std::string xae_trait_val_tyname(auto v, auto smap) {
   if (al_is_null(v)) {
     return "bool";
@@ -697,6 +697,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     } else {
       return xae_type_name(v);
     }
+  } else if (al_truthy(xae_plain_vec_p(v)) && al_truthy(al_is_vec(v))) {
+    return "pvec";
   } else if (al_truthy(xae_plain_vec_p(v))) {
     if (al_len(v) >= int64_t{1}) {
       return xae_trait_tag_tyname(al_at_c<0>(v), smap);
@@ -712,7 +714,8 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
 /// specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
 /// starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
 /// nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
-/// xae-trait-cand-ok-p) before it is a pair.
+/// xae-trait-cand-ok-p) before it is a pair. A persistent vector is only a pvec: as in compiled code, an impl over
+/// `(vec a)` never answers it.
 [[nodiscard]] AlVal xae_trait_val_cands(auto v, auto smap) {
   if (al_is_null(v)) {
     return al_list("bool", "list");
@@ -1036,8 +1039,10 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     const auto trss = al_at_c<2>(par);
     if (al_equal(kind, "list")) {
       (void)(xae_trait_desc_chk(v, al_cons(al_sym("list"), int64_t{0}), names, trss, tr, key, smap));
-    } else if (al_equal(kind, "vec")) {
+    } else if (al_equal(kind, "vec") || al_equal(kind, "pvec")) {
       (void)(xae_trait_desc_chk(v, al_cons(al_sym("vec"), int64_t{0}), names, trss, tr, key, smap));
+    } else if (al_equal(kind, "?")) {
+      (void)(xae_trait_desc_chk(v, al_cons(al_sym("opt"), int64_t{0}), names, trss, tr, key, smap));
     } else if (al_equal(kind, "pair")) {
       (void)(xae_trait_desc_chk(
         v,
@@ -3251,10 +3256,14 @@ inline std::string al_bytes_byte(int64_t b) { return std::string(1, static_cast<
     (!(al_is_null(xae_lookup_trait(al_string_downcase(al_str(al_head(h))), smap)))));
 }
 
-/// Kind and type-argument count of a parameterized impl's type constructor: list, vec and pair are built in, any
-/// other name must be a declared generic struct or data type; (values "" 0) when it is none of them.
+/// Kind and type-argument count of a parameterized impl's type constructor: list, vec, pvec, the option `?` and pair
+/// are built in (the compiler's `xa-tr-ctor-arity`), any other name must be a declared generic struct or data type;
+/// (values "" 0) when it is none of them.
 [[nodiscard]] std::tuple<AlVal, AlVal> xae_impl_par_ctor(std::string ctor, auto smap) {
-  if (al_equal(ctor, "list") || al_equal(ctor, "vec")) {
+  if (al_equal(ctor, "list") ||
+    al_equal(ctor, "vec") ||
+    al_equal(ctor, "pvec") ||
+    al_equal(ctor, "?")) {
     return std::make_tuple(ctor, int64_t{1});
   } else if (al_equal(ctor, "pair")) {
     return std::make_tuple(ctor, int64_t{2});

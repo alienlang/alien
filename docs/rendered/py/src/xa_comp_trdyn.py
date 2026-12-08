@@ -979,13 +979,27 @@ def xa_trdyn_thunk_ps(tys, i, acc):
 
 # Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
 # the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
-# receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
+# receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
+# nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+# canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+# join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+# receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+# `(name . state)`.
 def xa_trdyn_thunk(ent, c, dt, nm, binds, ctx, st):
     comp = xa_trmp_tuple_comp([c], None)
+    _c = (
+        raise_err(("Type error: type " + (xa_tr_ty_show(xa_trdyn_unmark(c)) + (" cannot instantiate trait " + xa_tr_trait_disp(head(ent), ctx)))))
+        if (comp is None)
+        else True
+    )
     name = xa_trdyn_thunk_name(nm, head(ent), comp, nth(0, tail(ent)))
     key = ("dth:" + name)
-    if al_truthy(xa_sb_has_p(key, nth(0, st))):
+    okey = xa_tr_ty_key(c)
+    prev = xa_avl_get(key, nth(0, st))
+    if ((not (prev is None)) and al_equal(tail(prev), okey)):
         return cons(name, st)
+    elif (not (prev is None)):
+        raise RuntimeError(("Impl error: pack-dyn receivers " + (tail(prev) + (" and " + (okey + (" both generate " + (name + "; rename one so the generated names stay distinct")))))))
     else:
         trec = xa_trmp_trec(head(ent), ctx)
         sigma = xa_tref_mk_sigma(xa_tref_trec_eps(trec), xa_tref_inst_effs(head(ent), [c], ctx, 0), None)
@@ -1017,7 +1031,7 @@ def xa_trdyn_thunk(ent, c, dt, nm, binds, ctx, st):
                 xa_avl_put(
                     " ?dynths",
                     cons(nth(0, r), (None if (old is None) else tail(old))),
-                    xa_avl_put(key, True, s0)
+                    xa_avl_put(key, okey, s0)
                 ),
                 nth(1, nth(1, r)),
                 nth(2, nth(1, r))
