@@ -90,6 +90,7 @@
 ;;;         the 4 MiB tiny-frame heap gates (zstd PEAK_LIVE <= 24 MiB, was 34 MB; lz4 <= 16 MiB, was 23 MB) and the
 ;;;         LZ4 frame placed past a 128 MiB skippable frame (32-bit input cursor).
 ;;;   bzip2xz Bzip2, LZMA and XZ strict pure suites in all modes, 60k malformed trials per -O2/GC64K mode,
+;;;         the tiny-stream 64 MiB dictionary-claim gate (ALLOC_BYTES <= 16 MiB, was 2.1 GB: history grows with output),
 ;;;         and live bidirectional references against bzip2, xz and Python, also under AArch64 QEMU.
 ;;;   crypto crypto & PQC pure cryptography suites (--strict-types --caps none), standalone compile checks of all 12
 ;;;         zero-capability crypto modules (core, field/scalar25519, hash, bitsliced AES, SHA-3, ML-KEM, ML-DSA, SLH-DSA, HPKE),
@@ -1181,6 +1182,8 @@
         "BZIP2_XZ_EDGE_OK 60000 mutations, zero raises" (list 'o2 'o2gc))
       (run-peak-live-cases repo-dir alien tmp-dir "lzma empty range model allocation" edge pure
         (list "lzma-empty-alloc") "LZMA_EMPTY_ALLOC_OK" (mem-limits 2097152 2097152 0) (list 'o2 'o2gc))
+      (run-peak-live-cases repo-dir alien tmp-dir "lzma 64 MiB dictionary claims on tiny streams" edge pure
+        (list "lzma-dict-alloc") "LZMA_DICT_ALLOC_OK" (mem-limits 8388608 16777216 0) (list 'o2 'o2gc))
       (run-marker-check repo-dir "bzip2/lzma/xz live compatibility and 100 MiB expansion caps"
         (list (sh/path-join repo-dir "build/alien-run") "--lib-dir" "lib" "tests/run_bzip2_xz_oracle.aln" alien tmp-dir)
         nil "BZIP2_XZ_LIVE_ORACLE_OK"))))
