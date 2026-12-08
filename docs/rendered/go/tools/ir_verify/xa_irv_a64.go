@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 153 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 152 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1572,24 +1572,6 @@ func xavA64TcStoreSpanOkP(elo int64, ehi int64, strictP bool) bool {
 		((elo >= 8704) && (ehi <= 8736) && ((elo & 7) == 0)))
 }
 
-// Return true when byte offset `off` is a plain-data/GC-value Thread-Context (`x28`) load slot
-// (any other TC load such as 0=base, 208=catch-top, 224=mv-marker, 504=stack-limit, 63424=arena-stack
-// yields an internal pointer and must taint the loaded register into `unk-m`).
-// local
-func xavA64TcPlainLoadOffP(off int64) bool {
-	return ((off == 144) ||
-		(off == 152) ||
-		(off == 160) ||
-		(off == 168) ||
-		(off == 200) ||
-		(off == 216) ||
-		((off >= 232) && (off <= 256)) ||
-		((off >= 320) && (off < 400)) ||
-		(off == 496) ||
-		((off >= 512) && (off < 8704)) ||
-		(off == 65496))
-}
-
 // Compute `[lo, hi)` byte bounds of a memory store relative to its base register, or `(values nil -1 0 0)`.
 // local
 func xavA64StoreSpan(ins []any) (bool, int64, int64, int64) {
@@ -1724,7 +1706,9 @@ func xavA64CheckPtrEscape(ins []any, st []any, base int64, lo int64, fnName stri
 		} else if (alEq(op, alSym("str-x")) &&
 			alTruthy(isTc) &&
 			(tcOff == 224) &&
-			(alHas(alAt(st, 15), xavI1(ins)) || (xavI1(ins) == 29))) {
+			(alHas(alAt(st, 15), xavI1(ins)) ||
+				(xavI1(ins) == 29) ||
+				alTruthy(xavA64UnkPtrRegP(xavI1(ins), st)))) {
 			return ""
 		} else if (alEq(op, alSym("str-x")) &&
 			alTruthy(isTc) &&
@@ -2710,6 +2694,8 @@ func xavA64CheckExit(st []any, fnName string, idx int64, what string) string {
 		return alCat(fnName, "@", alStr(idx), ": ", what, " with unrestored callee-saved register(s) mask=", alStr(alAt(st, 4)))
 	} else if alTruthy(xavA64HstkLiveP(alAt(st, 26))) {
 		return alCat(fnName, "@", alStr(idx), ": ", what, " with own catch record still installed")
+	} else if (!(alEqual(xavA64ExitPtrErr(st, what), ""))) {
+		return alCat(fnName, "@", alStr(idx), ": ", xavA64ExitPtrErr(st, what))
 	} else {
 		return ""
 	}
@@ -2766,10 +2752,10 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 			(!(((ctopIn | crecIn) & xavBit(xavI2(ins))) == 0))) {
 			return tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0
 		} else if (!alTruthy(isTc)) {
-			return tc0, stk0, unk0, ctop0, ccand0, crec0
+			return tc0, stk0, (unk0 | xavA64LinkTaintMask(ins, st, wmask)), ctop0, ccand0, crec0
 		} else if (alEq(op, alSym("ldr-x")) && (alWrap((toff + xavI3(ins))) == 208)) {
 			return tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0
-		} else if alTruthy(xavA64TcPlainLoadOffP(alWrap((toff + xavI3(ins))))) {
+		} else if alTruthy(xavA64TcPlainLoadP(ins, toff)) {
 			return tc0, stk0, unk0, ctop0, ccand0, crec0
 		} else {
 			return tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0
@@ -2843,7 +2829,7 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 		rn := xavI2(ins)
 		rm := xavI3(ins)
 		isSub := (alEq(op, alSym("sub-r")) || alEq(op, alSym("sub-ext")))
-		hasC := alHas(consts, rm)
+		hasC := (alHas(consts, rm) && (alGet(consts, rm) >= 0))
 		delta := func() any { if alTruthy(hasC) { return func() any { if alTruthy(isSub) { return alWrap((0 - alGet(consts, rm))) }; return alGet(consts, rm) }() }; return 0 }()
 		pm := (xavA64AllPtrMask(st) | func() any { if (alEq(op, alSym("add-ext")) || alEq(op, alSym("sub-ext"))) { return xavBit(31) }; return 0 }())
 		rmPtr := ((rm < 31) && (!((pm & xavBit(rm)) == 0)))
@@ -2879,7 +2865,7 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 	} else {
 		pm := (xavA64AllPtrMask(st) | xavBit(31))
 		readsPtr := (!((xavA64GprValReadMask(ins) & pm) == 0))
-		return tc0, stk0, func() any { if alTruthy(readsPtr) { return (unk0 | (wmask & 2147483647)) }; return unk0 }(), ctop0, ccand0, crec0
+		return tc0, stk0, (unk0 | func() any { if alTruthy(readsPtr) { return (wmask & 2147483647) }; return xavA64LinkTaintMask(ins, st, wmask) }()), ctop0, ccand0, crec0
 	}
 }
 
@@ -3780,7 +3766,7 @@ func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSe
 		return nil, st, eSt
 	} else {
 		eRes, nhpRem := xavA64CheckReservedWrites(ins, st, wmask, strictP, fnName, idx)
-		ePol := func() any { if alEqual(eRes, "") { return xavA64CheckInstPolicy(ins, st, fnEntries, localLbls, strictP, fnName, idx) }; return eRes }()
+		ePol := func() any { if alEqual(eRes, "") { return xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx) }; return eRes }()
 		if (!(alEqual(ePol, ""))) {
 			return nil, st, ePol
 		} else {
@@ -4254,7 +4240,9 @@ func xavA64CatchPopAtP(imap []any, s int64, i int64) bool {
 
 // Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
 // unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
-// never restore them), only the delivered values x0..x7 eligible and no register provenance. Fails on an unknown
+// never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
+// record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
+// are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
 // stack, a dead frame or an sp above the record's.
 // local
 func xavA64UnwindEdges(st []any, h any, fnName string, idx int64) (bool, []any, string) {
@@ -4287,7 +4275,7 @@ func xavA64UnwindEdges(st []any, h any, fnName string, idx int64) (bool, []any, 
 					map[any]any{},
 					alPut(map[any]any{}, 28, 0),
 					map[any]any{},
-					0,
+					(66584576 | (512 | (xavA64AllPtrMask(st) & 268435200))),
 					0,
 					0,
 					0,
@@ -4296,7 +4284,7 @@ func xavA64UnwindEdges(st []any, h any, fnName string, idx int64) (bool, []any, 
 					255,
 					func() any { if (alLen(alAt(st, 23)) == 0) { return alAt(st, 23) }; return xavA64DelBelow(alAt(st, 23), hsp) }(),
 					alAt(st, 24),
-					(alAt(st, 25) & 66584576),
+					((alAt(st, 25) & 66584576) | 65536),
 					alCons(alSym("h"), alTail(alTail(h))),
 					0,
 					(alAt(st, 28) & 65280),

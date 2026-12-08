@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 4 effectful]
+# [Alien pure view (python) | 152 fns, 0 structs | 4 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1431,40 +1431,6 @@ def xav_a64_tc_store_span_ok_p(elo: int, ehi: int, strict_p: bool) -> bool:
         )
     )
 
-# Return true when byte offset `off` is a plain-data/GC-value Thread-Context (`x28`) load slot
-# (any other TC load such as 0=base, 208=catch-top, 224=mv-marker, 504=stack-limit, 63424=arena-stack
-# yields an internal pointer and must taint the loaded register into `unk-m`).
-# local
-def xav_a64_tc_plain_load_off_p(off: int) -> bool:
-    return (
-        al_bool(al_num_eq(off, 144)) or
-        (
-            al_bool(al_num_eq(off, 152)) or
-            (
-                al_bool(al_num_eq(off, 160)) or
-                (
-                    al_bool(al_num_eq(off, 168)) or
-                    (
-                        al_bool(al_num_eq(off, 200)) or
-                        (
-                            al_bool(al_num_eq(off, 216)) or
-                            (
-                                (al_bool((off >= 232)) and al_bool((off <= 256))) or
-                                (
-                                    (al_bool((off >= 320)) and al_bool((off < 400))) or
-                                    (
-                                        al_bool(al_num_eq(off, 496)) or
-                                        ((al_bool((off >= 512)) and al_bool((off < 8704))) or al_bool(al_num_eq(off, 65496)))
-                                    )
-                                )
-                            )
-                        )
-                    )
-                )
-            )
-        )
-    )
-
 # Compute `[lo, hi)` byte bounds of a memory store relative to its base register, or `(values nil -1 0 0)`.
 # local
 def xav_a64_store_span(ins: list[Any]) -> tuple[bool, int, int, int]:
@@ -1581,7 +1547,9 @@ def xav_a64_check_ptr_escape(ins: list[Any], st: list[Any], base: int, lo: int, 
         elif (al_eq(op, sym("str-x")) and
             al_truthy(is_tc) and
             al_num_eq(tc_off, 224) and
-            ((xav_i1(ins) in al_at(st, 15)) or al_num_eq(xav_i1(ins), 29))):
+            ((xav_i1(ins) in al_at(st, 15)) or
+                al_num_eq(xav_i1(ins), 29) or
+                al_truthy(xav_a64_unk_ptr_reg_p(xav_i1(ins), st)))):
             return ""
         elif (al_eq(op, sym("str-x")) and
             al_truthy(is_tc) and
@@ -2514,6 +2482,8 @@ def xav_a64_check_exit(st: list[Any], fn_name: str, idx: int, what: str) -> str:
         return (fn_name + "@" + str(idx) + ": " + what + " with unrestored callee-saved register(s) mask=" + str(al_at(st, 4)))
     elif al_truthy(xav_a64_hstk_live_p(al_at(st, 26))):
         return (fn_name + "@" + str(idx) + ": " + what + " with own catch record still installed")
+    elif (not al_equal(xav_a64_exit_ptr_err(st, what), "")):
+        return (fn_name + "@" + str(idx) + ": " + xav_a64_exit_ptr_err(st, what))
     else:
         return ""
 
@@ -2568,10 +2538,10 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
             (not al_num_eq(((ctop_in | crec_in) & xav_bit(xav_i2(ins))), 0))):
             return (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
         elif (not al_truthy(is_tc)):
-            return (tc0, stk0, unk0, ctop0, ccand0, crec0)
+            return (tc0, stk0, (unk0 | xav_a64_link_taint_mask(ins, st, wmask)), ctop0, ccand0, crec0)
         elif (al_eq(op, sym("ldr-x")) and al_num_eq(al_wrap((toff + xav_i3(ins))), 208)):
             return (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
-        elif al_truthy(xav_a64_tc_plain_load_off_p(al_wrap((toff + xav_i3(ins))))):
+        elif al_truthy(xav_a64_tc_plain_load_p(ins, toff)):
             return (tc0, stk0, unk0, ctop0, ccand0, crec0)
         else:
             return (tc0, stk0, (unk0 | rbit), ctop0, ccand0, crec0)
@@ -2639,7 +2609,7 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
         rn = xav_i2(ins)
         rm = xav_i3(ins)
         is_sub = (al_eq(op, sym("sub-r")) or al_eq(op, sym("sub-ext")))
-        has_c = al_bool((rm in consts))
+        has_c = (al_bool((rm in consts)) and al_bool((consts.get(rm) >= 0)))
         delta = (
             (al_wrap((0 - consts.get(rm))) if al_truthy(is_sub) else consts.get(rm))
             if al_truthy(has_c)
@@ -2668,7 +2638,7 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
     else:
         pm = (xav_a64_all_ptr_mask(st) | xav_bit(31))
         reads_ptr = al_bool((not al_num_eq((xav_a64_gpr_val_read_mask(ins) & pm), 0)))
-        return (tc0, stk0, ((unk0 | (wmask & 2147483647)) if al_truthy(reads_ptr) else unk0), ctop0, ccand0, crec0)
+        return (tc0, stk0, (unk0 | ((wmask & 2147483647) if al_truthy(reads_ptr) else xav_a64_link_taint_mask(ins, st, wmask))), ctop0, ccand0, crec0)
 
 # Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
 # whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
@@ -3489,7 +3459,7 @@ def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, loca
     else:
         e_res, nhp_rem = xav_a64_check_reserved_writes(ins, st, wmask, strict_p, fn_name, idx)
         e_pol = (
-            xav_a64_check_inst_policy(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx)
+            xav_a64_inst_policy_err(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx)
             if al_equal(e_res, "")
             else e_res
         )
@@ -3893,7 +3863,9 @@ def xav_a64_catch_pop_at_p(imap: list[Any], s: int, i: int) -> bool:
 
 # Build the CFG edge from a potential throw point in state `st` to the innermost own catch handler of stack `h`: the
 # unwinder pops the record and lands with the record's sp and x29, every callee-saved register dirty (skipped frames
-# never restore them), only the delivered values x0..x7 eligible and no register provenance. Fails on an unknown
+# never restore them) and only the delivered values x0..x7 eligible. It restores nothing else, so x9 (the popped
+# record), x19..x25 (what the thrower left) and every x8..x27 that held a frame, TC or catch pointer before the throw
+# are unknown-offset pointers (`unk-m`), and x16 (the handler address) is static-address tainted. Fails on an unknown
 # stack, a dead frame or an sp above the record's.
 # local
 def xav_a64_unwind_edges(st: list[Any], h, fn_name: str, idx: int) -> tuple[bool, list[Any], str]:
@@ -3914,11 +3886,11 @@ def xav_a64_unwind_edges(st: list[Any], h, fn_name: str, idx: int) -> tuple[bool
             return (True, [
                 cons(
                     head(e),
-                    xav_a64_mk_st(hsp, True, True, hfp, 32767, xav_a64_inval_cs_slots(map_keys(al_at(st, 5)), al_at(st, 5), -1099511627776, hsp, -1, -1), {}, 0, {}, 0, 0, 0, 0, {}, map_put({}, 28, 0), {}, 0, 0, 0, 0, 0, 0, 255, (
+                    xav_a64_mk_st(hsp, True, True, hfp, 32767, xav_a64_inval_cs_slots(map_keys(al_at(st, 5)), al_at(st, 5), -1099511627776, hsp, -1, -1), {}, 0, {}, 0, 0, 0, 0, {}, map_put({}, 28, 0), {}, (66584576 | (512 | (xav_a64_all_ptr_mask(st) & 268435200))), 0, 0, 0, 0, 0, 255, (
                         al_at(st, 23)
                         if al_num_eq(al_len(al_at(st, 23)), 0)
                         else xav_a64_del_below(al_at(st, 23), hsp)
-                    ), al_at(st, 24), (al_at(st, 25) & 66584576), cons(sym("h"), tail(tail(h))), 0, (al_at(st, 28) & 65280), 0, 0)
+                    ), al_at(st, 24), ((al_at(st, 25) & 66584576) | 65536), cons(sym("h"), tail(tail(h))), 0, (al_at(st, 28) & 65280), 0, 0)
                 )
             ], "")
 

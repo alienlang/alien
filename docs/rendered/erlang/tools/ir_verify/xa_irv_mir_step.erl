@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 77 fns, 0 structs | 4 effectful]
+% [Alien pure view (erlang) | 79 fns, 0 structs | 4 effectful]
 -module(alien_mod).
 -export([xav_amir_mk_stf/20, xav_amir_st_fin/7, xav_amir_xidx_taint_p/5, xav_amir_step_inst/14, xav_vk_fx_mask_loop/3, xav_fx_vk_mask/2, xav_fx_vk_mask_loop/3, xav_vk_clobber_mask_loop/3, xav_amir_mv_cmov_ok_p/4, xav_amir_fallthrough_mv_marker_p/5, xav_amir_fallthrough_catch_ptr_p/3, xav_amir_catch_arena_unwind_p/3, xav_amir_catch_ret_tail_p/3, xav_rslots_drop_fx_loop/2, xav_rslots_drop_fx/1, xav_amir_lrip_ent/2, xav_amir_lrip_kill/3, xav_amir_lrip_step/3, xav_amir_lrip_prev/3, xav_amir_exec_blk/20, xav_amir_prop_edges/4, xav_amir_jtbl_find_mov/5, xav_amir_collect_xjta_loop/3, xav_amir_resolve_jtbl_tgts/7, xav_amir_build_jtbl_map/5, xav_amir_check_unclaimed_jtbl_lbls/3, xav_amir_check_unreached_jtbls/3, xav_amir_block_succs/9, xav_amir_make_edges_fx/11, xav_amir_cempty_blk/6, xav_amir_cbound_blk/6, xav_fpm_put_facts/2, xav_amir_mark_facts/4, xav_amir_wl_loop/19, xav_amir_has_guard_p/2, xav_amir_verify_fn/4, xav_amir_dup_jtbl_names/3, xav_amir_dup_jtbl_fns/2, xav_amir_collect_entries/2, xav_amir_verify_fns_loop/6, xav_amir_jtbl_strs_ok_p/1, xav_amir_jtbls_shape_err/2, xav_amir_dump_pre/1, xav_verify_air_form_rt/2, xav_verify_air_forms_rt/3, xav_verify_air_file_rt/2, xav_verify_air_file/1, xav_verify_lisp_air_o2_rt/5, xav_verify_lisp_air_rt/6]).
 
@@ -240,6 +240,53 @@ xav_amir_xidx_taint_p(Fpm, Rsp, Framed, B, I) ->
             end
     end.
 
+%% True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
+%% frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
+%% word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
+%% may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+% local
+% -spec xav_amir_link_load_p(list(), integer(), integer(), integer(), integer(), integer(), boolean(), boolean(), xai_fp_map()) -> boolean().
+xav_amir_link_load_p(Ins, Mkind, Base, Disp, Width, Rsp, Framed, RbpSaved, Fpm) ->
+    case (Mkind =:= 6) of
+        true -> ((not al_null(xav_fp_base_ea(Base, Rsp, Framed, Fpm))) orelse
+            (not al_null(xav_fp_base_ea(xav_i3(Ins), Rsp, Framed, Fpm))));
+        false -> case (not ((Mkind =:= 1) orelse (Mkind =:= 2))) of
+            true -> nil;
+            false -> Be = xav_fp_base_ea(Base, Rsp, Framed, Fpm),
+            case (Be =:= nil orelse Be =:= []) of
+                true -> nil;
+                false -> case (not is_number(Be)) of
+                    true -> true;
+                    false -> Lo = al_wrap((Be + Disp)),
+                    case (al_wrap((Lo + Width)) > 8) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case al_truthy(RbpSaved) of
+                                true ->
+                                    ((Lo < 0) andalso (al_wrap((Lo + Width)) > -8));
+                                false -> nil
+                            end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Frame map after `ins` (`f`, from xav-amir-step-fpm-inline) with the frame-link taint: a GPR load or GPR SIB load that
+%% may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
+%% loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
+% local
+% -spec xav_amir_link_taint_fpm(xai_fp_map(), list(), integer(), integer(), integer(), integer(), integer(), integer(), boolean(), boolean(), xai_fp_map()) -> xai_fp_map().
+xav_amir_link_taint_fpm(F, Ins, Op, Mkind, Base, Disp, Width, Rsp, Framed, RbpSaved, Fpm) ->
+    case (((Mkind =:= 1) orelse
+            ((Mkind =:= 6) andalso (not ((Op =:= 196) orelse (Op =:= 197) orelse (Op =:= 210))))) andalso
+        (not (xav_i1(Ins) =:= 4)) andalso
+        (not (xav_i1(Ins) =:= 5)) andalso
+        al_truthy(xav_amir_link_load_p(Ins, Mkind, Base, Disp, Width, Rsp, Framed, RbpSaved, Fpm))) of
+        true -> al_put(F, xav_i1(Ins), raw);
+        false -> F
+    end.
+
 %% Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
 %% post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 %% and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
@@ -414,30 +461,34 @@ xav_amir_step_inst(Ins, PrevIns, PrevVk, PrevAux, PrevNfx, St, FnName, Idx, Meta
                                                                                         (RbpOff < -8) andalso
                                                                                         (RbpEnd > GcHi)) of
                                                                                         true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")};
-                                                                                        false -> xav_amir_step_regs(
-                                                                                            Ins,
-                                                                                            PrevIns,
-                                                                                            PrevVk,
-                                                                                            PrevAux,
-                                                                                            PrevNfx,
-                                                                                            St,
-                                                                                            FnName,
-                                                                                            Idx,
-                                                                                            MetaNgc,
-                                                                                            IsJtblLast,
-                                                                                            L2b,
-                                                                                            RtTbls,
-                                                                                            CodeLbls,
-                                                                                            Rmask,
-                                                                                            Wmask,
-                                                                                            (Mkind bor (al_wrap((Base bsl 4)) bor (al_wrap((Width bsl 10)) bor case al_truthy(IsUncountedCsSave) of
-                                                                                                true -> 65536;
-                                                                                                false -> 0
-                                                                                            end))),
-                                                                                            Disp,
-                                                                                            Be,
-                                                                                            Sw
-                                                                                        )
+                                                                                        false -> case ((Mkind =:= 2) andalso
+                                                                                            al_truthy(xav_amir_link_load_p(Ins, Mkind, Base, Disp, Width, Rsp, Framed, RbpSaved, Fpm))) of
+                                                                                            true -> {values, nil, St, (FnName ++ "@" ++ al_str(Idx) ++ ": saved frame link escapes into an XMM register")};
+                                                                                            false -> xav_amir_step_regs(
+                                                                                                Ins,
+                                                                                                PrevIns,
+                                                                                                PrevVk,
+                                                                                                PrevAux,
+                                                                                                PrevNfx,
+                                                                                                St,
+                                                                                                FnName,
+                                                                                                Idx,
+                                                                                                MetaNgc,
+                                                                                                IsJtblLast,
+                                                                                                L2b,
+                                                                                                RtTbls,
+                                                                                                CodeLbls,
+                                                                                                Rmask,
+                                                                                                Wmask,
+                                                                                                (Mkind bor (al_wrap((Base bsl 4)) bor (al_wrap((Width bsl 10)) bor case al_truthy(IsUncountedCsSave) of
+                                                                                                    true -> 65536;
+                                                                                                    false -> 0
+                                                                                                end))),
+                                                                                                Disp,
+                                                                                                Be,
+                                                                                                Sw
+                                                                                            )
+                                                                                        end
                                                                                     end
                                                                                 end
                                                                             end
@@ -1156,7 +1207,19 @@ end)),
                 true -> xav_amir_fx_slot_load(Aux0, Ins, Rsp, Framed, Rslots, Fpm);
                 false -> Aux0
             end,
-            Fpm1 = xav_amir_step_fpm_inline(Ins, PrevIns, Op, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3),
+            Fpm1 = xav_amir_link_taint_fpm(
+                xav_amir_step_fpm_inline(Ins, PrevIns, Op, Rsp, Framed, Fpm, L2b, Rmask, Wmask, CodeLbls, NhrCs3),
+                Ins,
+                Op,
+                Mkind,
+                Base,
+                Disp,
+                Width,
+                Rsp,
+                Framed,
+                RbpSaved,
+                Fpm
+            ),
             NhrSeed = case (NhrCs0 =:= NhrCs3) of
                 true -> 0;
                 false ->
