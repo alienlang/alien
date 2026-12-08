@@ -291,9 +291,9 @@ function xa_run_tests_lib__xrtFmtCheckBenchFiles() {
   ];
 }
 
-/** Test sources and existing check descriptors formatter manifest, part 1. */
+/** Test source formatter manifest, part 1 (plain repository-relative paths only). */
 // local
-/** @returns {readonly unknown[]} */
+/** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
   return [
     "tests/turbo_cycle_test.aln",
@@ -404,9 +404,9 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
     "tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
     "tests/compiler/p13_simd_lane_emul_test.aln",
     "tests/compiler/x64_sib_vec_test.aln",
-    ["p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", null],
-    ["p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", null],
-    ["p12-compile-speed-inliner", "tests/compiler/p12_compile_speed_inliner_test.aln", "run", null],
+    "tests/compiler/p12_typefacts_debug_compat_test.aln",
+    "tests/compiler/p12_scalar_fp_los_test.aln",
+    "tests/compiler/p12_compile_speed_inliner_test.aln",
     "tests/multi_target/p10_a64_codegen_w2_test.aln",
     "tests/multi_target/p10_mt_apple_android_ml_test.aln",
     "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
@@ -527,9 +527,9 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
   ];
 }
 
-/** Test sources and existing check descriptors formatter manifest, part 2. */
+/** Test source formatter manifest, part 2 (plain repository-relative paths only). */
 // local
-/** @returns {readonly unknown[]} */
+/** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckTestFilesB() {
   return [
     "tests/datetime_test.aln",
@@ -793,9 +793,9 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesB() {
   ];
 }
 
-/** Test sources and existing check descriptors formatter manifest, part 3. */
+/** Test source formatter manifest, part 3 (plain repository-relative paths only). */
 // local
-/** @returns {readonly unknown[]} */
+/** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckTestFilesC() {
   return [
     "tests/html5_test.aln",
@@ -826,8 +826,8 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesC() {
   ];
 }
 
-/** Formatter manifest for test sources and existing check descriptors, in the runner's original order. */
-/** @returns {readonly unknown[]} */
+/** Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt. */
+/** @returns {readonly string[]} */
 function xa_run_tests_lib__xrtFmtCheckTestFiles() {
   return append(
     xa_run_tests_lib__xrtFmtCheckTestFilesA(),
@@ -894,7 +894,10 @@ function xa_run_tests_lib__xrtWave1LibJobsA() {
     xa_run_tests_lib__pkgJob("lib-sqlite-test", ["sqlite"]),
     xa_run_tests_lib__pkgJob("lib-git-test", ["git"]),
     xa_run_tests_lib__pkgJob("lib-flatbuffers-test", ["flatbuffers"]),
-    xa_run_tests_lib__pkgJob("lib-cheb-test", ["cheb"])
+    xa_run_tests_lib__pkgJob("lib-cheb-test", ["cheb"]),
+    xa_run_tests_lib__pkgJob("lib-nurbs-test", ["nurbs"]),
+    xa_run_tests_lib__pkgJob("lib-optics-ray-test", ["optics_ray"]),
+    xa_run_tests_lib__pkgJob("lib-vector-test", ["vector"])
   ];
 }
 

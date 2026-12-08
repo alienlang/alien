@@ -289,9 +289,9 @@ xrt_fmt_check_bench_files() ->
         "bench/textidx/run.aln"
     ].
 
-%% Test sources and existing check descriptors formatter manifest, part 1.
+%% Test source formatter manifest, part 1 (plain repository-relative paths only).
 % local
-% -spec xrt_fmt_check_test_files_a() -> list(any()).
+% -spec xrt_fmt_check_test_files_a() -> list(string()).
 xrt_fmt_check_test_files_a() ->
     [
         "tests/turbo_cycle_test.aln",
@@ -402,9 +402,9 @@ xrt_fmt_check_test_files_a() ->
         "tests/compiler/r16_f64vec_raw_entries_airl_test.aln",
         "tests/compiler/p13_simd_lane_emul_test.aln",
         "tests/compiler/x64_sib_vec_test.aln",
-        ["p12-typefacts", "tests/compiler/p12_typefacts_debug_compat_test.aln", "run", nil],
-        ["p12-scalar-fp-los", "tests/compiler/p12_scalar_fp_los_test.aln", "run", nil],
-        ["p12-compile-speed-inliner", "tests/compiler/p12_compile_speed_inliner_test.aln", "run", nil],
+        "tests/compiler/p12_typefacts_debug_compat_test.aln",
+        "tests/compiler/p12_scalar_fp_los_test.aln",
+        "tests/compiler/p12_compile_speed_inliner_test.aln",
         "tests/multi_target/p10_a64_codegen_w2_test.aln",
         "tests/multi_target/p10_mt_apple_android_ml_test.aln",
         "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",
@@ -524,9 +524,9 @@ xrt_fmt_check_test_files_a() ->
         "tests/diff_scale_test.aln"
     ].
 
-%% Test sources and existing check descriptors formatter manifest, part 2.
+%% Test source formatter manifest, part 2 (plain repository-relative paths only).
 % local
-% -spec xrt_fmt_check_test_files_b() -> list(any()).
+% -spec xrt_fmt_check_test_files_b() -> list(string()).
 xrt_fmt_check_test_files_b() ->
     [
         "tests/datetime_test.aln",
@@ -789,9 +789,9 @@ xrt_fmt_check_test_files_b() ->
         "tests/quant_regress_test.aln"
     ].
 
-%% Test sources and existing check descriptors formatter manifest, part 3.
+%% Test source formatter manifest, part 3 (plain repository-relative paths only).
 % local
-% -spec xrt_fmt_check_test_files_c() -> list(any()).
+% -spec xrt_fmt_check_test_files_c() -> list(string()).
 xrt_fmt_check_test_files_c() ->
     [
         "tests/html5_test.aln",
@@ -821,8 +821,8 @@ xrt_fmt_check_test_files_c() ->
         "tests/textidx_edge_test.aln"
     ].
 
-%% Formatter manifest for test sources and existing check descriptors, in the runner's original order.
-% -spec xrt_fmt_check_test_files() -> list(any()).
+%% Formatter manifest for test sources in the runner's original order; every entry is a path string passed to alien-fmt.
+% -spec xrt_fmt_check_test_files() -> list(string()).
 xrt_fmt_check_test_files() ->
     (xrt_fmt_check_test_files_a() ++ (xrt_fmt_check_test_files_b() ++ xrt_fmt_check_test_files_c())).
 
@@ -884,7 +884,10 @@ xrt_wave1_lib_jobs_a() ->
         pkg_job("lib-sqlite-test", ["sqlite"]),
         pkg_job("lib-git-test", ["git"]),
         pkg_job("lib-flatbuffers-test", ["flatbuffers"]),
-        pkg_job("lib-cheb-test", ["cheb"])
+        pkg_job("lib-cheb-test", ["cheb"]),
+        pkg_job("lib-nurbs-test", ["nurbs"]),
+        pkg_job("lib-optics-ray-test", ["optics_ray"]),
+        pkg_job("lib-vector-test", ["vector"])
     ].
 
 %% List the second group of library jobs in submission order.

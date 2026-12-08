@@ -1,7 +1,7 @@
 % [Alien pure view (erlang) | 172 fns, 0 structs | 90 effectful]
 % effects: sys-exec=1, spawn=1
 -module(alien_mod).
--export([xrt_as_cmd_res/1, xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_cap64/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_reader_delim_p/1, xrt_byte_at_p/4, xrt_lex_line_state/5, xrt_line_end_state/2, xrt_collect_def_names_lines/3, xrt_drop_shebang/1, xrt_collect_def_names_files/4, xrt_unterminated_msg/1, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/4, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_run_remote_jit_elf/5, xrt_ex_remote_jit_cleanup/4, xrt_ex_remote_jit/4, xrt_ex_tcp_actors/4, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_compression_jobs/1, xrt_mt_ml_jobs/1, xrt_wave1_jobs/2, xrt_wave2_jobs/6, xrt_do_linux_test_body/5, xrt_do_test_body/5, xrt_run_examples_work/4, xrt_do_examples_body/3, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/2, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
+-export([xrt_as_cmd_res/1, xrt_write_stdout/1, xrt_write_stderr/1, xrt_combine_output/2, xrt_safe_home_p/1, xrt_augment_path/2, xrt_repo_root_p/1, xrt_walk_up_repo/2, xrt_which_in_dirs/2, xrt_which_in_path/2, xrt_self_exe/2, xrt_detect_repo_root/4, xrt_plain_reg_file_p/1, xrt_filter_dir_files/7, xrt_list_matching_files/5, xrt_build_config/1, xrt_cli_specs/0, xrt_usage_text/1, xrt_skip_zeros/3, xrt_validate_jobs/1, xrt_validate_gc_opt/2, xrt_check_raw_gc_eq/1, xrt_detect_jobs/0, xrt_cap16/1, xrt_cap64/1, xrt_valid_cmd_p/1, xrt_sys_tools/0, xrt_path_tools/0, xrt_required_bins/0, xrt_probe_path_tool/2, xrt_deps_sys_loop/1, xrt_deps_path_loop/2, xrt_deps_bins_loop/3, xrt_run_deps/2, xrt_new_state/1, xrt_emit_line/2, xrt_emit_output_lines/2, xrt_emit_output/2, xrt_captured_text/1, xrt_append_skiplines/3, xrt_symlink_p/1, xrt_save_log/3, xrt_record_step/6, xrt_emit_list/2, xrt_emit_fails/2, xrt_summary/1, xrt_dup_defs_allow/0, xrt_hws_byte_p/1, xrt_def_dash_byte_p/1, xrt_all_def_dash_p/3, xrt_def_keyword_p/1, xrt_name_delim_p/1, xrt_scan_kw_end/3, xrt_skip_hws/3, xrt_scan_name_end/3, xrt_extract_def_name/1, xrt_reader_delim_p/1, xrt_byte_at_p/4, xrt_lex_line_state/5, xrt_line_end_state/2, xrt_collect_def_names_lines/3, xrt_drop_shebang/1, xrt_collect_def_names_files/4, xrt_unterminated_msg/1, xrt_find_sorted_dups/5, xrt_dup_names_only/1, xrt_dup_defs_tools_loop/4, xrt_dup_defs_check/1, xrt_scan_vm_builtins_line/4, xrt_scan_vm_builtins_lines/2, xrt_lisp_comment_cut/5, xrt_extract_quoted_loop/5, xrt_parse_stage0_lists/6, xrt_filter_have/4, xrt_stage0_map_check/1, xrt_resolve_bin_in_path/2, xrt_stage0_vm_selftest/3, xrt_compiler_modules/0, xrt_write_stub_modules/2, xrt_files_eq_raw/2, xrt_assemble_make_checks/9, xrt_assemble_atomicity_check/3, xrt_aln_script/3, xrt_sh_script/2, xrt_exec_in_repo/4, xrt_verify_summary_selftest/3, xrt_run_verify_cmd/5, xrt_tcp_check/5, xrt_temp_cmd/5, xrt_run_remote_jit_elf/5, xrt_ex_remote_jit_cleanup/4, xrt_ex_remote_jit/4, xrt_ex_tcp_actors/4, xrt_mk_job/4, xrt_cmd_job/6, xrt_exec_job/1, xrt_exec_job_safe/1, xrt_run_serial_step/2, xrt_run_serial_list/2, xrt_all_cmd_jobs_p/1, xrt_jobs_to_sh_specs/2, xrt_record_sh_results/3, xrt_wave_worker_loop/1, xrt_index_jobs/3, xrt_spawn_workers/3, xrt_init_live/2, xrt_dispatch_init/4, xrt_fail_remaining/3, xrt_wave_coord_loop/5, xrt_drain_downs/1, xrt_record_actor_results/4, xrt_clamp_wave_jobs/1, xrt_run_wave_actors/3, xrt_run_wave/3, xrt_fmt_check_files/1, xrt_compression_jobs/1, xrt_mt_ml_jobs/1, xrt_wave1_jobs/2, xrt_wave2_jobs/6, xrt_do_linux_test_body/5, xrt_do_test_body/5, xrt_run_examples_work/4, xrt_do_examples_body/3, xrt_dec_num_str_p/1, xrt_lean_all_passed_line_p/1, xrt_any_lean_all_passed_p/1, xrt_lean_log_reusable_p/1, xrt_irv_log_reusable_p/1, xrt_ensure_deps/1, xrt_cmd_test/2, xrt_cmd_examples/2, xrt_cmd_verify/1, xrt_cmd_all/2, xrt_cmd_fuzz/2, xrt_has_exact_line_p/2, xrt_has_prefix_line_p/2, xrt_pass_dur_line_p/2, xrt_has_pass_dur_line_p/2, xrt_fail_pos_rc_line_p/2, xrt_has_fail_pos_rc_line_p/2, xrt_line_index/3, xrt_st_check/3, xrt_st_bad_cli_loop/3, xrt_cmd_summary_selftest/1, xa_cli_main/0]).
 -export_type([xrt_str_list/0, xrt_cmd_res/0, xrt_job_res/0, xrt_state/0, xrt_job/0, xrt_idx_job/0, xrt_str_set/0, xrt_pid_set/0, xrt_active_map/0, xrt_res_map/0, xrt_cfg/0]).
 
 %% List of string tokens (argv, lines, file paths, tool names).
@@ -2002,11 +2002,12 @@ xrt_verify_summary_selftest(RepoRoot, NeedCd, ScriptPath) ->
     end.
 
 %% Run bench/verify/run_verify.aln directly via build/alien-run (zero bash dependency; fails closed if missing).
+%% extra-env pairs are appended after PATH, e.g. UPDATE_BENCH_DOCS=0 so gate runs never rewrite tracked results or docs.
 % !caps: (!fs-ro !exec)
-% -spec xrt_run_verify_cmd(string(), boolean(), string(), xrt_str_list()) -> xrt_cmd_res().
-xrt_run_verify_cmd(RepoRoot, NeedCd, ScriptPath, ExtraArgs) ->
+% -spec xrt_run_verify_cmd(string(), boolean(), string(), xrt_str_list(), any()) -> xrt_cmd_res().
+xrt_run_verify_cmd(RepoRoot, NeedCd, ScriptPath, ExtraArgs, ExtraEnv) ->
     AlnAbs = sh:path_join(RepoRoot, "bench/verify/run_verify.aln"),
-    Envp = [al_cons("PATH", ScriptPath)],
+    Envp = al_cons(al_cons("PATH", ScriptPath), ExtraEnv),
     case (not al_truthy(sh:file_p(AlnAbs))) of
         true -> al_vec([1, "", "[FAIL] bench/verify/run_verify.aln: file not found\n"]);
         false ->
@@ -2325,7 +2326,7 @@ xrt_exec_job(Job) ->
                                 false -> case (Kind =:= 'verify-selftest') of
                                     true -> xrt_verify_summary_selftest(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2));
                                     false -> case (Kind =:= 'verify-cmd') of
-                                        true -> xrt_run_verify_cmd(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3));
+                                        true -> xrt_run_verify_cmd(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3), al_at(Pay, 4));
                                         false -> case (Kind =:= 'tcp-check') of
                                             true -> xrt_tcp_check(al_at(Pay, 0), al_at(Pay, 1), al_at(Pay, 2), al_at(Pay, 3), al_at(Pay, 4));
                                             false -> case (Kind =:= 'ex-remote-jit') of
@@ -2645,6 +2646,9 @@ xrt_heavy_job_p(Label) ->
         (Label =:= "alien-opt --self-test") orelse
         (Label =:= "alien-render --self-test") orelse
         (Label =:= "alien-verify --self-test") orelse
+        (Label =:= "run_sanitizers_test") orelse
+        (Label =:= "fuzz_opt_parity (bounded)") orelse
+        (Label =:= "p12-typefacts") orelse
         (Label =:= "example: remote_jit_tcp.aln") orelse
         (Label =:= "example: macros_demo.aln") orelse
         (Label =:= "example: tcp_actors.aln")).
@@ -2748,19 +2752,45 @@ xrt_tool_shard_files(RepoRoot) ->
         false -> xrt_tool_shard_files_loop(RepoRoot, ToolsAbs, str:sort_strings(sys_readdir(ToolsAbs)), nil)
     end.
 
-%% Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln).
+%% Collect all source files checked by alien-fmt --check (excluding the generated src/xa_compiler_all.aln). The
+%% stack pillar lib dirs and tool entrypoints listed here are already formatter-clean; lib/dw is not yet.
 % !caps: !fs-ro
 xrt_fmt_check_files(RepoRoot) ->
     SrcFs = xrt_list_matching_files(RepoRoot, "src", "xa_", ".aln", "xa_compiler_all.aln"),
     ToolFs = xrt_list_matching_files(RepoRoot, "tools", "xa_", ".aln", nil),
     ToolShardFs = xrt_tool_shard_files(RepoRoot),
+    ToolMainFs = [
+        "tools/cli/xa_compiler_main.aln",
+        "tools/mvc/alien_mvc.aln",
+        "tools/ml/alien_serve.aln",
+        "tools/os_lean_extract.aln"
+    ],
     LibFs = xrt_list_matching_files(RepoRoot, "lib", "", ".aln", nil),
     MlFs = xrt_list_matching_files(RepoRoot, "lib/ml", "", ".aln", nil),
+    PillarFs = append(
+        xrt_list_matching_files(RepoRoot, "lib/db", "", ".aln", nil),
+        xrt_list_matching_files(RepoRoot, "lib/mvc", "", ".aln", nil),
+        xrt_list_matching_files(RepoRoot, "lib/web", "", ".aln", nil),
+        xrt_list_matching_files(RepoRoot, "lib/browser", "", ".aln", nil),
+        xrt_list_matching_files(RepoRoot, "lib/touch", "", ".aln", nil)
+    ),
     ExFs = xrt_list_matching_files(RepoRoot, "examples", "", ".aln", nil),
     BenchFs = xa_run_tests_lib:xrt_fmt_check_bench_files(),
     ScriptFs = xrt_list_matching_files(RepoRoot, "tools/scripts", "", ".aln", nil),
     TestFs = xa_run_tests_lib:xrt_fmt_check_test_files(),
-    append(SrcFs, ToolFs, ToolShardFs, LibFs, MlFs, ExFs, BenchFs, ScriptFs, TestFs).
+    append(
+        SrcFs,
+        ToolFs,
+        ToolShardFs,
+        ToolMainFs,
+        LibFs,
+        MlFs,
+        PillarFs,
+        ExFs,
+        BenchFs,
+        ScriptFs,
+        TestFs
+    ).
 
 %% Turn pure library rows into ordinary runner command jobs, keeping submission order.
 % local
@@ -3137,6 +3167,42 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "p12-typefacts",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p12tf",
+                xrt_aln_script(Repo, "tests/compiler/p12_typefacts_debug_compat_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p12-scalar-fp-los",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p12sfl",
+                xrt_aln_script(Repo, "tests/compiler/p12_scalar_fp_los_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "p12-compile-speed-inliner",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "p12csi",
+                xrt_aln_script(Repo, "tests/compiler/p12_compile_speed_inliner_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "mt6-licm-remat",
             "",
             al_vec([
@@ -3257,7 +3323,8 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         )
     ].
 
-%% Build Wave 1 tool self-test, stage0, formatting, and doc-link check jobs in deterministic order.
+%% Build Wave 1 tool self-test, stage0, sanitizer, bounded fuzz, formatting, hygiene, and doc-link check jobs in
+%% deterministic order; alien-ir-verify gets an explicit worker count so it does not oversubscribe the wave.
 % local
 xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, FmtFiles) ->
     [
@@ -3321,7 +3388,7 @@ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, Fm
         xrt_cmd_job(
             "alien-ir-verify --self-test",
             IrvLog,
-            ["build/alien-ir-verify", "--self-test"],
+            ["build/alien-ir-verify", "--self-test", "--jobs", "4"],
             EnvS,
             Wd,
             nil
@@ -3329,6 +3396,38 @@ xrt_wave1_tool_jobs(Cfg, Repo, NeedCd, Wd, AugPath, ScriptPath, EnvS, IrvLog, Fm
         xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], EnvS, Wd, nil),
         xrt_cmd_job("alien-fmt --self-test", "", ["build/alien-fmt", "--self-test"], EnvS, Wd, nil),
         xrt_mk_job('fmt-check', "alien-fmt --check", "", al_vec([FmtFiles, EnvS, Wd])),
+        xrt_cmd_job(
+            "run_sanitizers_test",
+            "",
+            xrt_aln_script(Repo, "tests/run_sanitizers_test.aln", nil),
+            EnvS,
+            Wd,
+            600
+        ),
+        xrt_cmd_job(
+            "fuzz_opt_parity (bounded)",
+            "",
+            xrt_aln_script(Repo, "tests/fuzz_opt_parity.aln", ["--per-area", "2", "--batch", "2"]),
+            EnvS,
+            Wd,
+            300
+        ),
+        xrt_cmd_job(
+            "check-test-hygiene",
+            "",
+            xrt_aln_script(Repo, "tools/scripts/check-test-hygiene.aln", nil),
+            EnvS,
+            Wd,
+            nil
+        ),
+        xrt_cmd_job(
+            "render_iteration_gif --check",
+            "",
+            xrt_aln_script(Repo, "bench/touch/render_iteration_gif.aln", ["--check"]),
+            EnvS,
+            Wd,
+            nil
+        ),
         xrt_cmd_job(
             "sync-doc-links --check",
             "",
@@ -3432,11 +3531,12 @@ xrt_darwin_arm64_p() ->
     R = sys_exec(["/usr/bin/uname", "-sm"], ""),
     ((al_car(R) =:= 0) andalso (al_car(al_cdr(R)) =:= "Darwin arm64\n")).
 
-%% Run the native phases plus host-independent source hygiene instead of executing Linux ELF test drivers.
+%% Run the native phases, the host-independent tool self-tests, and source hygiene instead of executing Linux ELF
+%% test drivers; the lean and ir-verify logs feed the same verified log reuse as the Linux suite.
 % local
 % !caps: (!io !fs !exec !try)
-% -spec xrt_darwin_test_body(xrt_state(), any()) -> xrt_state().
-xrt_darwin_test_body(St, Cfg) ->
+% -spec xrt_darwin_test_body(xrt_state(), any(), string(), string()) -> xrt_state().
+xrt_darwin_test_body(St, Cfg, LeanLog, IrvLog) ->
     Repo = maps:get("repo", Cfg, nil),
     Wd = case al_truthy(maps:get("need-cd", Cfg, nil)) of
         true -> Repo;
@@ -3447,6 +3547,31 @@ xrt_darwin_test_body(St, Cfg) ->
         St,
         [
             xrt_cmd_job("alien-test (native Mach-O phases)", "", ["build/alien-test"], Envp, Wd, nil),
+            xrt_cmd_job(
+                "alien-ir-verify --self-test",
+                IrvLog,
+                ["build/alien-ir-verify", "--self-test", "--jobs", "4"],
+                Envp,
+                Wd,
+                nil
+            ),
+            xrt_cmd_job("alien-verify --self-test", "", ["build/alien-verify", "--self-test"], Envp, Wd, nil),
+            xrt_cmd_job(
+                "alien-lean --self-test",
+                LeanLog,
+                ["build/alien-lean", "--self-test", "--jobs", "4"],
+                Envp,
+                Wd,
+                nil
+            ),
+            xrt_cmd_job(
+                "check-test-hygiene",
+                "",
+                xrt_aln_script(Repo, "tools/scripts/check-test-hygiene.aln", nil),
+                Envp,
+                Wd,
+                nil
+            ),
             xrt_mk_job('fmt-check', "alien-fmt --check", "", al_vec([xrt_fmt_check_files(Repo), Envp, Wd])),
             xrt_cmd_job(
                 "sync-doc-links --check",
@@ -3509,7 +3634,7 @@ xrt_do_linux_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
 % !caps: (!io !fs !exec !actors !try)
 xrt_do_test_body(St, Cfg, Jobs, LeanLog, IrvLog) ->
     case al_truthy(xrt_darwin_arm64_p()) of
-        true -> xrt_darwin_test_body(St, Cfg);
+        true -> xrt_darwin_test_body(St, Cfg, LeanLog, IrvLog);
         false -> xrt_do_linux_test_body(St, Cfg, Jobs, LeanLog, IrvLog)
     end.
 
@@ -3758,6 +3883,7 @@ xrt_cmd_verify(Cfg) ->
                     maps:get("repo", Cfg, nil),
                     maps:get("need-cd", Cfg, nil),
                     maps:get("script-path", Cfg, nil),
+                    nil,
                     nil
                 ])
             ),
@@ -3765,7 +3891,8 @@ xrt_cmd_verify(Cfg) ->
             al_car(xrt_summary(St))
     end.
 
-%% Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary.
+%% Run the `all` command: deps once, test + examples + verify with verified log reuse, and summary. Verify runs in
+%% gate mode (UPDATE_BENCH_DOCS=0) so `make check` never rewrites verif_results.json, SVGs, or Markdown.
 % !caps: (!io !fs !exec !actors !try)
 xrt_cmd_all(Cfg, Jobs) ->
     Drc = xrt_ensure_deps(Cfg),
@@ -3798,7 +3925,8 @@ xrt_cmd_all(Cfg, Jobs) ->
                             maps:get("repo", Cfg, nil),
                             maps:get("need-cd", Cfg, nil),
                             maps:get("script-path", Cfg, nil),
-                            Vargs2
+                            Vargs2,
+                            [al_cons("UPDATE_BENCH_DOCS", "0")]
                         ])
                     ),
                     St3 = xrt_run_serial_step(St2, Vjob),
