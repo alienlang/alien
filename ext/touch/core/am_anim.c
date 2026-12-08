@@ -263,7 +263,8 @@ static bool am_spring_cfg_valid(AmSpringConfig cfg) {
         return false;
     }
     double km = cfg.stiffness / cfg.mass;
-    double gm = (cfg.damping / cfg.mass) * 0.5;
+    /* Halve before dividing: c/m alone overflows for DBL_MAX < c/m <= 2*DBL_MAX, where c/(2m) is finite. */
+    double gm = (0.5 * cfg.damping) / cfg.mass;
     return am_isfinite_d(km) && am_isfinite_d(gm) && km > 0.0;
 }
 
@@ -373,7 +374,7 @@ static bool am_step_spring_ode(double *io_pos,
     }
 
     double w0 = am_sqrt_d(k / m);
-    double gamma = (c / m) * 0.5;
+    double gamma = (0.5 * c) / m; /* overflows only when c/(2m) itself does (see am_spring_cfg_valid) */
     double zeta = (w0 > 0.0) ? (gamma / w0) : 1.0;
     if (!am_isfinite_d(w0) || w0 <= 0.0 || !am_isfinite_d(gamma) || !am_isfinite_d(zeta)) {
         *io_pos = target;
