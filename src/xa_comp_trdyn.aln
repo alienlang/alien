@@ -281,6 +281,7 @@
     ((null stk) acc)
     ((null (pairp (car stk))) (xa-trdyn-collect (cdr stk) acc ctx))
     ((xa-trdyn-head-p (car stk) "quote") (xa-trdyn-collect (cdr stk) acc ctx))
+    ((xa-trdyn-qq-form-p (car stk)) (xa-trdyn-collect (xa-trdyn-qq-holes (car stk) (cdr stk)) acc ctx))
     ((xa-trdyn-dyn-ty-p (car stk) ctx) (xa-trdyn-collect (cdr stk) (cons (nth 1 (car stk)) acc) ctx))
     ((xa-trdyn-pack-form-p (car stk))
      (xa-trdyn-collect (xa-append-fast (cdr (cdr (car stk))) (cdr stk))
@@ -302,6 +303,15 @@
 ;; `(pack-dyn t)` that merely names the symbol is never read as one.
 (def xa-trdyn-pack-form-p (x)
   (and (xa-trdyn-head-p x "pack-dyn") (pairp (cdr x)) (pairp (cdr (cdr x))) (null (cdr (cdr (cdr x))))))
+
+;; Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+;; holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+(def xa-trdyn-qq-form-p (x)
+  (and (xa-trdyn-head-p x "quasiquote") (pairp (cdr x)) (null (cdr (cdr x)))))
+
+;; Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+(def xa-trdyn-qq-holes (x rest)
+  (xa-append-fast (xa-chk-push-qq-unq-raw (list (cons (nth 1 x) 0)) nil) rest))
 
 ;; Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
 ;; `(f x dyn (g))` names no dyn type); a dotted tail is pushed as one item.
@@ -331,6 +341,7 @@
 (def xa-trdyn-needs-p (stk n)
   (cond
     ((null stk) nil)
+    ((xa-trdyn-qq-form-p (car stk)) (xa-trdyn-needs-p (xa-trdyn-qq-holes (car stk) (cdr stk)) (+ n 1)))
     ((pairp (car stk))
      (if (xa-trdyn-pack-form-p (car stk))
        t
@@ -405,11 +416,12 @@
     (list 'fn (cons selft ps) ret (xa-tref-render (xa-tref-norm (nth 4 r) sigma)))))
 
 ;; Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-;; `(pack-dyn <nominal> e)`, quoted data excluded.
+;; `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 (def xa-trdyn-rw (x ctx)
   (cond
     ((null (pairp x)) x)
     ((xa-trdyn-head-p x "quote") x)
+    ((xa-trdyn-qq-form-p x) (list (car x) (xa-trdyn-rw-qq (nth 1 x) 0 ctx)))
     ((xa-trdyn-dyn-ty-p x ctx) (xa-trdyn-spec-type (nth 1 x) ctx))
     ((xa-trdyn-pack-form-p x)
      (cons (car x) (cons (xa-trdyn-nominal (nth 1 x) ctx) (xa-trdyn-rw-elems (cdr (cdr x)) ctx nil))))
@@ -424,6 +436,27 @@
 ;; Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 (def xa-trdyn-rw1 (x ctx)
   (xa-trdyn-rw x ctx))
+
+;; Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+;; templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+(def xa-trdyn-rw-qq (x depth ctx)
+  (cond
+    ((null (pairp x)) x)
+    ((and (or (xa-trdyn-head-p x "unquote") (xa-trdyn-head-p x "unquote-splicing")) (pairp (cdr x)) (null (cdr (cdr x))))
+     (list (car x) (if (equal depth 0) (xa-trdyn-rw1 (nth 1 x) ctx) (xa-trdyn-rw-qq1 (nth 1 x) (- depth 1) ctx))))
+    ((xa-trdyn-qq-form-p x) (list (car x) (xa-trdyn-rw-qq1 (nth 1 x) (+ depth 1) ctx)))
+    ((xa-trdyn-head-p x "__xa_vec_lit") (cons (car x) (xa-trdyn-rw-qq-elems (cdr x) depth ctx nil)))
+    (t (cons (xa-trdyn-rw-qq1 (car x) depth ctx) (xa-trdyn-rw-qq1 (cdr x) depth ctx)))))
+
+;; Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+(def xa-trdyn-rw-qq-elems (xs depth ctx acc)
+  (if (pairp xs)
+    (xa-trdyn-rw-qq-elems (cdr xs) depth ctx (cons (xa-trdyn-rw-qq1 (car xs) depth ctx) acc))
+    (xa-rev-prepend acc xs)))
+
+;; Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+(def xa-trdyn-rw-qq1 (x depth ctx)
+  (xa-trdyn-rw-qq x depth ctx))
 
 ;; Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one
 ;; metadata-only struct record per nominal (no constructor, predicate or accessor) and rewrites dyn types; takes

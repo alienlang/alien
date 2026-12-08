@@ -83,7 +83,8 @@
           (xar-safe-unlink jar)
           (fx= (car r) 0))))))
 
-;; Canonical Section 2.1 / 8.2 newtype fixture covering primitive, custom-field, string, heap, affine, refined, and generic newtypes.
+;; Canonical Section 2.1 / 8.2 newtype fixture covering primitive, custom-field, string, heap, affine, refined, and generic
+;; newtypes, plus a `&Scores` borrow of a plain heap newtype.
 (def- xar-t21a-fixture-src () -> str
   (cat "(newtype UserId i64)\n"
        "(newtype Price f64 amount)\n"
@@ -98,6 +99,8 @@
        "  (f64+ (price-amount p) 1.5))\n"
        "(def unwrap-tag ((t (Tagged i64))) -> i64\n"
        "  (tagged-val t))\n"
+       "(def first-score ((s &Scores)) -> i64\n"
+       "  (if (> (vec-len (scores-val s)) 0) 1 0))\n"
        "(def run-nt () -> i64\n"
        "  (+ (userid-val (add-ids (make-userid 20) (make-userid 22)))\n"
        "     (unwrap-tag (make-tagged 0))))\n"))
@@ -125,7 +128,7 @@
               "#[repr(transparent)]\n#[derive(Clone, Debug, PartialEq)]\npub struct Scores(pub Vec<i64>);"
               "#[repr(transparent)]\n#[derive(Debug)]\npub struct Buf(pub Vec<i64>);"
               "#[repr(transparent)]\n#[derive(Clone, Debug, PartialEq)]\npub struct Tagged<A>(pub A);"
-              "UserId(" ".0"))
+              "pub fn first_score(s: &Scores) -> i64" "UserId(" ".0"))
       (xar-t21a-has-none rs no-broken)
       (xar-t21a-has-all go
         (list "type UserId int64" "type Price float64" "type Tagged[A any] struct{ Val A }"

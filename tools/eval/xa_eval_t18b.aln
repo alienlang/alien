@@ -1290,7 +1290,7 @@
 (def xae-t18b-chk-object-safe ((tname str) smap) -> bool
   (let ((trec (xae-lookup-trait tname smap)))
     (if (null trec)
-      (xae-raise (cat "Type error: unknown trait " tname " in dyn type"))
+      (xae-raise (cat "Type error: unknown trait " tname " in a dyn type"))
       (let ((reason (xae-t18b-obj-safe-reason tname smap (map))))
         (if (null reason)
           t
@@ -2175,6 +2175,9 @@
            (tname (at sp 0))
            (eargs (at sp 1))
            (abinds (at sp 2))
+           (_kt (if (null (xae-lookup-trait tname smap))
+                  (xae-raise (cat "Type error: unknown trait " tname " in a dyn type"))
+                  t))
            (_vd (xae-t18b-validate-dyn-type (list spec) smap tpset effset))
            (_ea (xae-t18b-audit-expr (cadr args) env tpset effset cns wcons ctx))
            (cty0 (xae-t18b-infer-ty (cadr args) env tpset ctx)))
