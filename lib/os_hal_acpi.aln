@@ -559,8 +559,8 @@
           (res/Err "ERR_CORRUPT: acpi: DMAR device scope dev/fn out of range")
           (parse-scope-path buf (fx+ pos 2) end (vec-push acc (fxor (fxshl dev 8) fn)))))))
 
-  ;; Parse DMAR device scope list in buf[pos..end), restricting scope types when rmrr-only is true.
-  (def- parse-dmar-scopes ((buf str) (pos i64) (end i64) (rmrr-only bool) (acc (vec AcpiDmarScope)))
+  ;; Parse DMAR device scope list in buf[pos..end), restricting scope types to [min-kind..max-kind].
+  (def- parse-dmar-scopes ((buf str) (pos i64) (end i64) (min-kind i64) (max-kind i64) (acc (vec AcpiDmarScope)))
         -> (res/Result (vec AcpiDmarScope) str)
     (cond
       ((fx= pos end) (res/Ok acc))
@@ -572,14 +572,14 @@
             (res/Err "ERR_CORRUPT: acpi: invalid DMAR device scope length"))
            ((fx> slen (fx- end pos))
             (res/Err "ERR_CORRUPT: acpi: DMAR device scope past substructure end"))
-           ((or (fx< kind 1) (fx> kind (if rmrr-only 2 5)))
+           ((or (fx< kind min-kind) (fx> kind max-kind))
             (res/Err "ERR_CORRUPT: acpi: invalid DMAR device scope type"))
            (t
             (let ((eid (byte buf (fx+ pos 4))) (sbus (byte buf (fx+ pos 5))))
               (match (parse-scope-path buf (fx+ pos 6) (fx+ pos slen) (vec))
                 ((res/Err e) (res/Err e))
                 ((res/Ok path)
-                 (parse-dmar-scopes buf (fx+ pos slen) end rmrr-only
+                 (parse-dmar-scopes buf (fx+ pos slen) end min-kind max-kind
                    (vec-push acc (make-acpidmarscope kind eid sbus path))))))))))))
 
   ;; True when drhds already contains an include-all DRHD for segment seg.
@@ -590,6 +590,22 @@
             (not (fx= (fxand (acpidmardrhd-flags (at drhds i)) 1) 0)))
        t)
       (t (drhd-has-include-all-p drhds seg (fx+ i 1)))))
+
+  ;; True when drhds already contains a DRHD with register base rbase.
+  (def- drhd-has-base-p ((drhds (vec AcpiDmarDrhd)) (rbase i64) (i i64)) -> bool
+    (cond
+      ((fx>= i (len drhds)) nil)
+      ((fx= (acpidmardrhd-reg-base (at drhds i)) rbase) t)
+      (t (drhd-has-base-p drhds rbase (fx+ i 1)))))
+
+  ;; True when [base, lim] overlaps any existing RMRR range.
+  (def- rmrr-overlaps-p ((rmrrs (vec AcpiDmarRmrr)) (base i64) (lim i64) (i i64)) -> bool
+    (if (fx>= i (len rmrrs))
+      nil
+      (let ((o (at rmrrs i)))
+        (if (not (ranges-disjoint-p base (fx+ lim 1) (acpidmarrmrr-base o) (fx+ (acpidmarrmrr-limit o) 1)))
+          t
+          (rmrr-overlaps-p rmrrs base lim (fx+ i 1))))))
 
   ;; Minimum valid length for a DMAR remapping structure type.
   (def- dmar-min-len ((rtype i64)) -> i64
@@ -615,14 +631,20 @@
             (match (read-u64-le buf (fx+ pos 8))
               ((res/Err e) (res/Err e))
               ((res/Ok rbase)
-               (let ((fl (byte buf (fx+ pos 4))) (seg (read-u16-le buf (fx+ pos 6))))
+               (let* ((fl (byte buf (fx+ pos 4))) (sz-pow (byte buf (fx+ pos 5)))
+                      (seg (read-u16-le buf (fx+ pos 6)))
+                      (rsz (if (fx<= sz-pow 12) (fxshl 4096 sz-pow) 0)))
                  (cond
-                   ((or (fx<= rbase 0) (not (fx= (fxand rbase 4095) 0)) (fx> rbase (MAX-PHYS)))
-                    (res/Err "ERR_CORRUPT: acpi: invalid DMAR DRHD register base"))
-                   ((and (not (fx= (fxand fl 1) 0)) (drhd-has-include-all-p drhds seg 0))
-                    (res/Err "ERR_CORRUPT: acpi: duplicate include-all DRHD for segment"))
+                   ((or (fx> sz-pow 12) (fx<= rbase 0) (not (fx= (fxand rbase (fx- rsz 1)) 0))
+                        (fx> rbase (fx- (fx+ (MAX-PHYS) 1) rsz)))
+                    (res/Err "ERR_CORRUPT: acpi: invalid DMAR DRHD register base or size"))
+                   ((drhd-has-base-p drhds rbase 0)
+                    (res/Err "ERR_CORRUPT: acpi: duplicate DMAR DRHD register base"))
+                   ((drhd-has-include-all-p drhds seg 0)
+                    (res/Err "ERR_CORRUPT: acpi: DRHD after include-all DRHD for segment"))
                    (t
-                    (match (parse-dmar-scopes buf (fx+ pos 16) (fx+ pos rlen) nil (vec))
+                    (match (parse-dmar-scopes buf (fx+ pos 16) (fx+ pos rlen)
+                             (if (fx= (fxand fl 1) 0) 1 3) 5 (vec))
                       ((res/Err e) (res/Err e))
                       ((res/Ok scopes)
                        (parse-dmar-loop buf (fx+ pos rlen) end
@@ -640,8 +662,10 @@
                      (res/Err "ERR_CORRUPT: acpi: invalid DMAR RMRR range"))
                     ((or (not (fx= (fxand base 4095) 0)) (not (fx= (fxand (fx+ lim 1) 4095) 0)))
                      (res/Err "ERR_CORRUPT: acpi: DMAR RMRR range not 4 KiB aligned"))
+                    ((rmrr-overlaps-p rmrrs base lim 0)
+                     (res/Err "ERR_CORRUPT: acpi: overlapping DMAR RMRR ranges"))
                     (t
-                     (match (parse-dmar-scopes buf (fx+ pos 24) (fx+ pos rlen) t (vec))
+                     (match (parse-dmar-scopes buf (fx+ pos 24) (fx+ pos rlen) 1 2 (vec))
                        ((res/Err e) (res/Err e))
                        ((res/Ok scopes)
                         (if (fx= (len scopes) 0)
@@ -649,8 +673,8 @@
                           (parse-dmar-loop buf (fx+ pos rlen) end drhds
                             (vec-push rmrrs (make-acpidmarrmrr (read-u16-le buf (fx+ pos 6)) base lim scopes))
                             other h haw dflags)))))))))))
-           ((fx= rtype 2)
-            (match (parse-dmar-scopes buf (fx+ pos 8) (fx+ pos rlen) nil (vec))
+           ((or (fx= rtype 2) (fx= rtype 5))
+            (match (parse-dmar-scopes buf (fx+ pos 8) (fx+ pos rlen) 1 5 (vec))
               ((res/Err e) (res/Err e))
               ((res/Ok _scopes)
                (parse-dmar-loop buf (fx+ pos rlen) end drhds rmrrs (fx+ other 1) h haw dflags))))
