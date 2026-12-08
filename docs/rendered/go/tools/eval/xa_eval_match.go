@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 218 fns, 0 structs | 23 effectful]
+// [Alien pure view (go) | 222 fns, 0 structs | 23 effectful]
 // effects: sys-exec=1, io=4
 package alien
 
@@ -3885,6 +3885,79 @@ func xaeBU8VecCopyStr(args any, genv any) any {
 		return xaeRaise("Index out of bounds")
 	} else {
 		return u8VecCopyStr(v, i, s)
+	}
+}
+
+// Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+func xaeArityExact(args any, n int64, name any) any {
+	got := xaeProperListLenLoop(args, 0)
+	if (got == n) {
+		return args
+	} else {
+		return xaeRaiseArity("function", n, got)
+	}
+}
+
+// True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+// runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+// no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+func xaeSpan2dOk(vlen int64, off int64, st int64, w int64, rows int64) bool {
+	if (off > vlen) {
+		return nil
+	} else if ((rows == 0) || (w == 0)) {
+		return true
+	} else if (w > (vlen - off)) {
+		return nil
+	} else if ((rows == 1) || (st == 0)) {
+		return true
+	} else {
+		return ((rows - 1) <= alWrap(alDiv(((vlen - off) - w), st)))
+	}
+}
+
+// Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+// stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+func xaeBU8VecCopyStr2d(args any, genv any) any {
+	xaeArityExact(args, 5, "u8-vec-copy-str-2d")
+	v := xaeExpectU8vec(alHead(args), "u8-vec-copy-str-2d")
+	s := xaeExpectStr(nth(4, args), "u8-vec-copy-str-2d")
+	off := xaeExpectCidx(nth(1, args), "u8-vec-copy-str-2d")
+	st := xaeExpectCidx(nth(2, args), "u8-vec-copy-str-2d")
+	rows := xaeExpectCidx(nth(3, args), "u8-vec-copy-str-2d")
+	if ((off < 0) ||
+		(st < 0) ||
+		(rows < 0) ||
+		(!(alTruthy(xaeSpan2dOk(alLen(v), off, st, alLen(s), rows))))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return u8VecCopyStr2d(v, off, st, rows, s)
+	}
+}
+
+// Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+// non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+// it was before the call even when it is the destination itself.
+func xaeBU8VecBlit2d(args any, genv any) any {
+	xaeArityExact(args, 8, "u8-vec-blit-2d")
+	d := xaeExpectU8vec(alHead(args), "u8-vec-blit-2d")
+	s := xaeExpectU8vec(nth(3, args), "u8-vec-blit-2d")
+	doff := xaeExpectCidx(nth(1, args), "u8-vec-blit-2d")
+	dst := xaeExpectCidx(nth(2, args), "u8-vec-blit-2d")
+	soff := xaeExpectCidx(nth(4, args), "u8-vec-blit-2d")
+	sst := xaeExpectCidx(nth(5, args), "u8-vec-blit-2d")
+	w := xaeExpectCidx(nth(6, args), "u8-vec-blit-2d")
+	rows := xaeExpectCidx(nth(7, args), "u8-vec-blit-2d")
+	if ((doff < 0) ||
+		(dst < 0) ||
+		(soff < 0) ||
+		(sst < 0) ||
+		(w < 0) ||
+		(rows < 0) ||
+		(!(alTruthy(xaeSpan2dOk(alLen(d), doff, dst, w, rows)))) ||
+		(!(alTruthy(xaeSpan2dOk(alLen(s), soff, sst, w, rows))))) {
+		return xaeRaise("Index out of bounds")
+	} else {
+		return u8VecBlit2d(d, doff, dst, s, soff, sst, w, rows)
 	}
 }
 

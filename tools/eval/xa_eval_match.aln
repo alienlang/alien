@@ -2269,6 +2269,54 @@
       (xae-raise "Index out of bounds")
       (u8-vec-copy-str v i s))))
 
+;; Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+(def xae-arity-exact (args (n i64) name)
+  (let ((got (xae-proper-list-len-loop args 0)))
+    (if (fx= got n) args (xae-raise-arity "function" n got))))
+
+;; True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+;; runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+;; no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+(def xae-span2d-ok ((vlen i64) (off i64) (st i64) (w i64) (rows i64)) -> bool
+  (cond
+    ((> off vlen) nil)
+    ((or (= rows 0) (= w 0)) t)
+    ((> w (- vlen off)) nil)
+    ((or (= rows 1) (= st 0)) t)
+    (t (<= (- rows 1) (fx/ (- (- vlen off) w) st)))))
+
+;; Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+;; stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+(def xae-b-u8-vec-copy-str-2d (args genv)
+  (xae-arity-exact args 5 "u8-vec-copy-str-2d")
+  (let* ((v (xae-expect-u8vec (car args) "u8-vec-copy-str-2d"))
+         (s (xae-expect-str (nth 4 args) "u8-vec-copy-str-2d"))
+         (off (xae-expect-cidx (nth 1 args) "u8-vec-copy-str-2d"))
+         (st (xae-expect-cidx (nth 2 args) "u8-vec-copy-str-2d"))
+         (rows (xae-expect-cidx (nth 3 args) "u8-vec-copy-str-2d")))
+    (if (or (< off 0) (< st 0) (< rows 0) (not (xae-span2d-ok (u8-vec-len v) off st (len s) rows)))
+      (xae-raise "Index out of bounds")
+      (u8-vec-copy-str-2d v off st rows s))))
+
+;; Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+;; non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+;; it was before the call even when it is the destination itself.
+(def xae-b-u8-vec-blit-2d (args genv)
+  (xae-arity-exact args 8 "u8-vec-blit-2d")
+  (let* ((d (xae-expect-u8vec (car args) "u8-vec-blit-2d"))
+         (s (xae-expect-u8vec (nth 3 args) "u8-vec-blit-2d"))
+         (doff (xae-expect-cidx (nth 1 args) "u8-vec-blit-2d"))
+         (dst (xae-expect-cidx (nth 2 args) "u8-vec-blit-2d"))
+         (soff (xae-expect-cidx (nth 4 args) "u8-vec-blit-2d"))
+         (sst (xae-expect-cidx (nth 5 args) "u8-vec-blit-2d"))
+         (w (xae-expect-cidx (nth 6 args) "u8-vec-blit-2d"))
+         (rows (xae-expect-cidx (nth 7 args) "u8-vec-blit-2d")))
+    (if (or (< doff 0) (< dst 0) (< soff 0) (< sst 0) (< w 0) (< rows 0)
+            (not (xae-span2d-ok (u8-vec-len d) doff dst w rows))
+            (not (xae-span2d-ok (u8-vec-len s) soff sst w rows)))
+      (xae-raise "Index out of bounds")
+      (u8-vec-blit-2d d doff dst s soff sst w rows))))
+
 ;; Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
 (def xae-b-u8-vec-find (args genv)
   (xae-arity3 args "u8-vec-find")

@@ -1078,6 +1078,9 @@
     ((and (equal argc 2) (equal hn "u8-vec-make")) 1)
     ((and (equal argc 3) (equal hn "u8-vec-copy-str"))
      (cond ((equal idx 0) "u8-vec") ((equal idx 1) 1) (t "str")))
+    ((and (equal argc 5) (equal hn "u8-vec-copy-str-2d"))
+     (cond ((equal idx 0) "u8-vec") ((equal idx 4) "str") (t 1)))
+    ((and (equal argc 8) (equal hn "u8-vec-blit-2d")) (if (or (equal idx 0) (equal idx 3)) "u8-vec" 1))
     (t nil)))
 
 ;; Recognize the arity of each strbuf append for typing and ownership transfer.

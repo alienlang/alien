@@ -441,7 +441,7 @@ This workstream ships pure APIs, tests, and benchmarks. Each integration is a pr
 
 ### 6.1 What exists and what is missing
 
-- Exists: `u8-vec` byte `ref` and `set`, `u8-vec-copy-str` (string into vector), `bytes-from-tvec` (vector into string), `u8-vec-find`, `u8-vec-sum`; `bytes-u16-at` to `bytes-u56-at` and `bytes-u64-at` word loads on strings; `strbuf-push-u16!` to `strbuf-push-u64!` appends and `strbuf-push-backref!` (forward LZ77 copy); seeded CRC32C (`crc32c-str`, `crc32c-u8-vec`, `bytes-crc32c`).
+- Exists: `u8-vec` byte `ref` and `set`, `u8-vec-copy-str` (string into vector), `u8-vec-copy-str-2d` and `u8-vec-blit-2d` (strided 2D rectangle fills and blits), `bytes-from-tvec` (vector into string), `u8-vec-find`, `u8-vec-sum`; `bytes-u16-at` to `bytes-u56-at` and `bytes-u64-at` word loads on strings; `strbuf-push-u16!` to `strbuf-push-u64!` appends and `strbuf-push-backref!` (forward LZ77 copy); seeded CRC32C (`crc32c-str`, `crc32c-u8-vec`, `bytes-crc32c`).
 - Missing: fixed-width loads and stores on `u8-vec`, `u8-vec` to `u8-vec` copy, fill, an IEEE CRC-32 builtin, and any byte-lane vector operation callable from library code. The auto-vectorizer covers `u8-vec` XOR, AND, and OR maps but not wrapping add, average, widening multiply-add, or shuffles ([AIR passes](AIR.md#10-passes)).
 - Fixnums are 61-bit signed, so SWAR words carry at most 7 byte lanes (`bytes-u56-at`); this design uses 4 byte lanes (32-bit) for lane-wise math.
 

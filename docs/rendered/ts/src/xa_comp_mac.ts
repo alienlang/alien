@@ -1791,7 +1791,10 @@ export function xaBuiltinInfoI(name: unknown): unknown {
   }
 }
 
-/** Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum. */
+/**
+ * Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+ * copies, find, sum, and the compact-code row scans.
+ */
 export function xaBuiltinInfoU8(name: unknown): unknown {
   if (al_equal(name, "u8-vec-make")) {
     return [2n, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"];
@@ -1807,6 +1810,10 @@ export function xaBuiltinInfoU8(name: unknown): unknown {
     return [3n, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"];
   } else if (al_equal(name, "u8-vec-copy-str")) {
     return [3n, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"];
+  } else if (al_equal(name, "u8-vec-copy-str-2d")) {
+    return [5n, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"];
+  } else if (al_equal(name, "u8-vec-blit-2d")) {
+    return [8n, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"];
   } else if (al_equal(name, "u8-vec-find")) {
     return [3n, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
   } else if (al_equal(name, "u8-vec-sum")) {
@@ -4044,7 +4051,8 @@ export function xaTypBuiltinRet(hname: unknown, argc: unknown): unknown {
         (al_equal(argc, 2n) &&
           al_truthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
         (al_equal(argc, 3n) && al_truthy(xaStrIn(hname, "u8-vec-set", "fd-mmap-read-u8"))) ||
-        (al_equal(argc, 5n) && al_equal(hname, "i32-vec-mask-range")) ||
+        (al_equal(argc, 5n) && al_truthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d"))) ||
+        (al_equal(argc, 8n) && al_equal(hname, "u8-vec-blit-2d")) ||
         (al_equal(argc, 6n) && al_equal(hname, "f64-vec-mask-filter")))) {
         return "u8-vec";
       } else if ((al_equal(argc, 2n) && al_equal(hname, "ffi-read-cstr"))) {

@@ -1737,7 +1737,7 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         return 1n;
       } else if ((al_equal(nm, "rt_b_uring_batch_pwrite_sync") || al_equal(nm, "rt_b_uring_ring_pread_u8"))) {
         return 4n;
-      } else if (al_equal(nm, "rt_b_uring_ring_pwrite_sync")) {
+      } else if ((al_equal(nm, "rt_b_uring_ring_pwrite_sync") || al_equal(nm, "rt_b_u8_vec_copy_str_2d"))) {
         return 5n;
       } else if ((al_equal(nm, "rt_b_unix_read_line_bounded") ||
         al_equal(nm, "rt_b_unix_write_bounded") ||
@@ -1760,7 +1760,9 @@ function xavAmirRtArityBHi(nm: string, c5: bigint): bigint {
         al_equal(nm, "rt_b_u8_vec_len") ||
         al_equal(nm, "rt_b_u8_vec_sum"))) {
         return 1n;
-      } else if ((al_equal(nm, "rt_b_u8_vec_adc_rows") || al_equal(nm, "rt_b_u8_vec_hamming_rows"))) {
+      } else if ((al_equal(nm, "rt_b_u8_vec_adc_rows") ||
+        al_equal(nm, "rt_b_u8_vec_hamming_rows") ||
+        al_equal(nm, "rt_b_u8_vec_blit_2d"))) {
         return 6n;
       } else {
         return -1n;

@@ -687,6 +687,16 @@ fn xav_air_mir_pos_group_03() -> Vec<Val> {
                             vec![sym("e"), sym("val")],
                             vec![sym("h.clo.new"), vec![sym("sym"), sym("ffi-memcpy")]]
                         ],
+                        vec![
+                            sym("="),
+                            vec![sym("f"), sym("val")],
+                            vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-copy-str-2d")]]
+                        ],
+                        vec![
+                            sym("="),
+                            vec![sym("g"), sym("val")],
+                            vec![sym("h.clo.new"), vec![sym("sym"), sym("u8-vec-blit-2d")]]
+                        ],
                         vec![sym("ret"), sym("a")]
                     ]
                 ]

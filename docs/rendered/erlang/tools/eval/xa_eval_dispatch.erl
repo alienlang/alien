@@ -149,6 +149,8 @@ xae_dispatch_pure_2(Bname, ArgVals, Genv) ->
         'u8-vec-ref' -> xae_b_u8_vec_ref(ArgVals, Genv);
         'u8-vec-set' -> xae_b_u8_vec_set(ArgVals, Genv);
         'u8-vec-copy-str' -> xae_b_u8_vec_copy_str(ArgVals, Genv);
+        'u8-vec-copy-str-2d' -> xae_b_u8_vec_copy_str_2d(ArgVals, Genv);
+        'u8-vec-blit-2d' -> xae_b_u8_vec_blit_2d(ArgVals, Genv);
         'u8-vec-find' -> xae_b_u8_vec_find(ArgVals, Genv);
         'u8-vec-sum' -> xae_b_u8_vec_sum(ArgVals, Genv);
         _ -> xae_dispatch_pure_tail(Bname, ArgVals, Genv)
@@ -607,6 +609,8 @@ xae_make_env_ex(IsChild) ->
             'u8-vec-ref',
             'u8-vec-set',
             'u8-vec-copy-str',
+            'u8-vec-copy-str-2d',
+            'u8-vec-blit-2d',
             'u8-vec-find',
             'u8-vec-sum',
             f64,

@@ -1665,6 +1665,20 @@ export function xaTypBuiltinVec3Arg(hn: unknown, argc: unknown, idx: unknown): u
     } else {
       return "str";
     }
+  } else if ((al_equal(argc, 5n) && al_equal(hn, "u8-vec-copy-str-2d"))) {
+    if (al_equal(idx, 0n)) {
+      return "u8-vec";
+    } else if (al_equal(idx, 4n)) {
+      return "str";
+    } else {
+      return 1n;
+    }
+  } else if ((al_equal(argc, 8n) && al_equal(hn, "u8-vec-blit-2d"))) {
+    if ((al_equal(idx, 0n) || al_equal(idx, 3n))) {
+      return "u8-vec";
+    } else {
+      return 1n;
+    }
   } else {
     return null;
   }

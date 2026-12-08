@@ -1901,7 +1901,8 @@ xa_builtin_info_i(Name) ->
         end
     end.
 
-%% Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
+%% Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+%% copies, find, sum, and the compact-code row scans.
 xa_builtin_info_u8(Name) ->
     case (Name =:= "u8-vec-make") of
         true -> [2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"];
@@ -1917,15 +1918,21 @@ xa_builtin_info_u8(Name) ->
                             true -> [3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"];
                             false -> case (Name =:= "u8-vec-copy-str") of
                                 true -> [3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"];
-                                false -> case (Name =:= "u8-vec-find") of
-                                    true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
-                                    false -> case (Name =:= "u8-vec-sum") of
-                                        true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
-                                        false -> case (Name =:= "u8-vec-hamming-rows") of
-                                            true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
-                                            false -> case (Name =:= "u8-vec-adc-rows") of
-                                                true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
-                                                false -> nil
+                                false -> case (Name =:= "u8-vec-copy-str-2d") of
+                                    true -> [5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"];
+                                    false -> case (Name =:= "u8-vec-blit-2d") of
+                                        true -> [8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"];
+                                        false -> case (Name =:= "u8-vec-find") of
+                                            true -> [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"];
+                                            false -> case (Name =:= "u8-vec-sum") of
+                                                true -> [1, "rt_b_u8_vec_sum", "rt_clo_u8_vec_sum"];
+                                                false -> case (Name =:= "u8-vec-hamming-rows") of
+                                                    true -> [6, "rt_b_u8_vec_hamming_rows", "rt_clo_u8_vec_hamming_rows"];
+                                                    false -> case (Name =:= "u8-vec-adc-rows") of
+                                                        true -> [6, "rt_b_u8_vec_adc_rows", "rt_clo_u8_vec_adc_rows"];
+                                                        false -> nil
+                                                    end
+                                                end
                                             end
                                         end
                                     end
@@ -4433,7 +4440,8 @@ xa_typ_builtin_ret(Hname, Argc) ->
                                                         ((Argc =:= 2) andalso
                                                             al_truthy(xa_str_in(Hname, ["u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"]))) orelse
                                                         ((Argc =:= 3) andalso al_truthy(xa_str_in(Hname, ["u8-vec-set", "fd-mmap-read-u8"]))) orelse
-                                                        ((Argc =:= 5) andalso (Hname =:= "i32-vec-mask-range")) orelse
+                                                        ((Argc =:= 5) andalso al_truthy(xa_str_in(Hname, ["i32-vec-mask-range", "u8-vec-copy-str-2d"]))) orelse
+                                                        ((Argc =:= 8) andalso (Hname =:= "u8-vec-blit-2d")) orelse
                                                         ((Argc =:= 6) andalso (Hname =:= "f64-vec-mask-filter"))) of
                                                         true -> "u8-vec";
                                                         false -> case ((Argc =:= 2) andalso (Hname =:= "ffi-read-cstr")) of

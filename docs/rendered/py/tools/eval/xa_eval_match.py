@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 23 effectful]
+# [Alien pure view (python) | 222 fns, 0 structs | 23 effectful]
 # effects: sys-exec=1, io=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2865,6 +2865,71 @@ def xae_b_u8_vec_copy_str(args, genv):
         return xae_raise("Index out of bounds")
     else:
         return u8_vec_copy_str(v, i, s)
+
+# Enforces an exact argument count for the wide byte-buffer builtins, returning args.
+def xae_arity_exact(args, n: int, name):
+    got = xae_proper_list_len_loop(args, 0)
+    if al_num_eq(got, n):
+        return args
+    else:
+        return xae_raise_arity("function", n, got)
+
+# True when a 2D rectangle (rows rows of w bytes, row r at off + r * st) fits a len-byte vector, by the compiled
+# runtime's rule: off <= len always, and with rows > 0 and w > 0 also w <= len - off and, compared by division so
+# no product can overflow, (rows - 1) * st <= len - off - w. All arguments are non-negative fixnums.
+def xae_span2d_ok(vlen: int, off: int, st: int, w: int, rows: int) -> bool:
+    if (off > vlen):
+        return None
+    elif (al_num_eq(rows, 0) or al_num_eq(w, 0)):
+        return True
+    elif (w > (vlen - off)):
+        return None
+    elif (al_num_eq(rows, 1) or al_num_eq(st, 0)):
+        return True
+    else:
+        return al_bool(((rows - 1) <= al_wrap((((vlen - off) - w) // st))))
+
+# Copy a string into rows of a u8-vec with the compiled checks and error order (u8-vec, string, fixnum offset,
+# stride and row count, all non-negative, rectangle inside the vector), then the native copy.
+def xae_b_u8_vec_copy_str_2d(args, genv):
+    xae_arity_exact(args, 5, "u8-vec-copy-str-2d")
+    v = xae_expect_u8vec(head(args), "u8-vec-copy-str-2d")
+    s = xae_expect_str(nth(4, args), "u8-vec-copy-str-2d")
+    off = xae_expect_cidx(nth(1, args), "u8-vec-copy-str-2d")
+    st = xae_expect_cidx(nth(2, args), "u8-vec-copy-str-2d")
+    rows = xae_expect_cidx(nth(3, args), "u8-vec-copy-str-2d")
+    if ((off < 0) or
+        (st < 0) or
+        (rows < 0) or
+        (not al_truthy(xae_span2d_ok(al_len(v), off, st, al_len(s), rows)))):
+        return xae_raise("Index out of bounds")
+    else:
+        return u8_vec_copy_str_2d(v, off, st, rows, s)
+
+# Blit a rectangle between u8-vecs with the compiled checks and error order (destination then source u8-vec, six
+# non-negative fixnum counts, both rectangles inside their vectors), then the native blit, which reads the source as
+# it was before the call even when it is the destination itself.
+def xae_b_u8_vec_blit_2d(args, genv):
+    xae_arity_exact(args, 8, "u8-vec-blit-2d")
+    d = xae_expect_u8vec(head(args), "u8-vec-blit-2d")
+    s = xae_expect_u8vec(nth(3, args), "u8-vec-blit-2d")
+    doff = xae_expect_cidx(nth(1, args), "u8-vec-blit-2d")
+    dst = xae_expect_cidx(nth(2, args), "u8-vec-blit-2d")
+    soff = xae_expect_cidx(nth(4, args), "u8-vec-blit-2d")
+    sst = xae_expect_cidx(nth(5, args), "u8-vec-blit-2d")
+    w = xae_expect_cidx(nth(6, args), "u8-vec-blit-2d")
+    rows = xae_expect_cidx(nth(7, args), "u8-vec-blit-2d")
+    if ((doff < 0) or
+        (dst < 0) or
+        (soff < 0) or
+        (sst < 0) or
+        (w < 0) or
+        (rows < 0) or
+        (not al_truthy(xae_span2d_ok(al_len(d), doff, dst, w, rows))) or
+        (not al_truthy(xae_span2d_ok(al_len(s), soff, sst, w, rows)))):
+        return xae_raise("Index out of bounds")
+    else:
+        return u8_vec_blit_2d(d, doff, dst, s, soff, sst, w, rows)
 
 # Builtin handler for u8-vec-find checking target byte range and start offset in 0..len before scanning.
 def xae_b_u8_vec_find(args, genv):

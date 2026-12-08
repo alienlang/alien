@@ -605,6 +605,8 @@ function xaAirRtBcloTableA(): unknown {
     ["u8_vec_set", 3n],
     ["u8_vec_find", 3n],
     ["u8_vec_copy_str", 3n],
+    ["u8_vec_copy_str_2d", 5n],
+    ["u8_vec_blit_2d", 8n],
     ["u8_vec_sum", 1n],
     ["pmap_vec", 2n],
     ["pfold", 4n],

@@ -1417,7 +1417,7 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             return 1
         elif (al_equal(nm, "rt_b_uring_batch_pwrite_sync") or al_equal(nm, "rt_b_uring_ring_pread_u8")):
             return 4
-        elif al_equal(nm, "rt_b_uring_ring_pwrite_sync"):
+        elif (al_equal(nm, "rt_b_uring_ring_pwrite_sync") or al_equal(nm, "rt_b_u8_vec_copy_str_2d")):
             return 5
         elif (al_equal(nm, "rt_b_unix_read_line_bounded") or
             al_equal(nm, "rt_b_unix_write_bounded") or
@@ -1440,7 +1440,9 @@ def xav_amir_rt_arity_b_hi(nm: str, c5: int) -> int:
             al_equal(nm, "rt_b_u8_vec_len") or
             al_equal(nm, "rt_b_u8_vec_sum")):
             return 1
-        elif (al_equal(nm, "rt_b_u8_vec_adc_rows") or al_equal(nm, "rt_b_u8_vec_hamming_rows")):
+        elif (al_equal(nm, "rt_b_u8_vec_adc_rows") or
+            al_equal(nm, "rt_b_u8_vec_hamming_rows") or
+            al_equal(nm, "rt_b_u8_vec_blit_2d")):
             return 6
         else:
             return -1

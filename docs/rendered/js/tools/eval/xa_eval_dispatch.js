@@ -649,6 +649,14 @@ function xaeDispatchPure2(bname, argVals, genv) {
     {
       return xaeBU8VecCopyStr(argVals, genv);
     }
+    case sym("u8-vec-copy-str-2d"):
+    {
+      return xaeBU8VecCopyStr2d(argVals, genv);
+    }
+    case sym("u8-vec-blit-2d"):
+    {
+      return xaeBU8VecBlit2d(argVals, genv);
+    }
     case sym("u8-vec-find"):
     {
       return xaeBU8VecFind(argVals, genv);
@@ -1598,6 +1606,8 @@ function xaeMakeEnvEx(isChild) {
     sym("u8-vec-ref"),
     sym("u8-vec-set"),
     sym("u8-vec-copy-str"),
+    sym("u8-vec-copy-str-2d"),
+    sym("u8-vec-blit-2d"),
     sym("u8-vec-find"),
     sym("u8-vec-sum"),
     sym("f64"),

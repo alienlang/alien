@@ -302,6 +302,10 @@ pub fn xae_dispatch_pure_2(bname: Val, arg_vals: Val, genv: Val) -> Val {
         xae_b_u8_vec_set(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-copy-str") {
         xae_b_u8_vec_copy_str(arg_vals, genv)
+    } else if __xar_case_k == sym("u8-vec-copy-str-2d") {
+        xae_b_u8_vec_copy_str_2d(arg_vals, genv)
+    } else if __xar_case_k == sym("u8-vec-blit-2d") {
+        xae_b_u8_vec_blit_2d(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-find") {
         xae_b_u8_vec_find(arg_vals, genv)
     } else if __xar_case_k == sym("u8-vec-sum") {
@@ -893,6 +897,8 @@ pub fn xae_make_env_ex(is_child: bool) -> Vec<Val> {
         sym("u8-vec-ref"),
         sym("u8-vec-set"),
         sym("u8-vec-copy-str"),
+        sym("u8-vec-copy-str-2d"),
+        sym("u8-vec-blit-2d"),
         sym("u8-vec-find"),
         sym("u8-vec-sum"),
         sym("f64"),

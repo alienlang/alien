@@ -594,7 +594,11 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_i32_vec_mask_range") ||
 		alEqual(rtn, "rt_b_u8_vec_copy_str") ||
 		alEqual(rtn, "rt_fbip_u8_vec_copy_str") ||
-		alEqual(rtn, "rt_b_f64_vec_mask_filter")) {
+		alEqual(rtn, "rt_b_f64_vec_mask_filter") ||
+		alEqual(rtn, "rt_b_u8_vec_copy_str_2d") ||
+		alEqual(rtn, "rt_fbip_u8_vec_copy_str_2d") ||
+		alEqual(rtn, "rt_b_u8_vec_blit_2d") ||
+		alEqual(rtn, "rt_fbip_u8_vec_blit_2d")) {
 		return []any{"kind", "u8-vec"}
 	} else if (alEqual(rtn, "rt_b_make_map") ||
 		alEqual(rtn, "rt_b_map_put") ||
