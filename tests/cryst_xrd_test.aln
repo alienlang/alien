@@ -200,13 +200,73 @@
     (neutral-line 'Cl 17.0005 8.778687477323428) " " (neutral-line 'O 7.9994 3.489182872493845) " "
     (neutral-line 'Ti 21.9972 11.951489461335677)))
 
+;; Verifies two-obtuse, near-orthogonal and pseudo-monoclinic triclinic cells against high-precision references.
+(def- review-obtuse-triclinic () -> str
+  (let* ((pi 3.141592653589793) (h 1.5707963267948966)
+         (c1 (ok (l/cryst-cell 4.0 5.0 6.0 1e-12 (f64- pi 1e-12) (f64- pi 1.5e-12))))
+         (b1 (ok (l/cryst-basis c1)))
+         (v1 (relative "obtuse 1e-12 vol" (ok (l/cryst-volume c1)) 1.1908176606272027e-22 2e-15))
+         (y1 (relative "obtuse 1e-12 cy" (f64-vec-ref b1 7) 4.501612852881143e-12 2e-15))
+         (z1 (relative "obtuse 1e-12 cz" (f64-vec-ref b1 8) 3.9687153626794116e-12 2e-15))
+         (c2 (ok (l/cryst-cell 4.0 5.0 6.0 1e-15 (f64- pi 1e-15) (f64- pi 1.5e-15))))
+         (b2 (ok (l/cryst-basis c2)))
+         (v2 (relative "obtuse 1e-15 vol" (ok (l/cryst-volume c2)) 1.2114358120061558e-28 2e-15))
+         (y2 (relative "obtuse 1e-15 cy" (f64-vec-ref b2 7) 4.4083276760104677e-15 2e-15))
+         (z2 (relative "obtuse 1e-15 cz" (f64-vec-ref b2 8) 4.1637757136628934e-15 2e-15))
+         (c3 (ok (l/cryst-cell 4.0 5.0 6.0 (f64- pi 1.5e-15) (f64- pi 1e-15) 1e-15)))
+         (b3 (ok (l/cryst-basis c3)))
+         (y3 (relative "acute-gamma two-obtuse cy" (f64-vec-ref b3 7) 2.8453985220604763e-16 1e-14))
+         (c4 (ok (l/cryst-cell 4.0 5.0 6.0 0.0018422422865444067 3.141592653589792 3.1397504113032486)))
+         (b4 (ok (l/cryst-basis c4)))
+         (y4 (relative "obtuse-gamma flat two-obtuse cy" (f64-vec-ref b4 7) 1.3202572526339517e-15 1e-14))
+         (c5 (ok (l/cryst-cell 4.0 5.0 6.0 (f64+ h 1e-8) (f64- h 1e-8) (f64- pi 1.5e-8))))
+         (b5 (ok (l/cryst-basis c5)))
+         (y5 (relative "near-orthogonal flat cy" (f64-vec-ref b5 7) 4.8985871413668399e-8 1e-14))
+         (c6 (ok (l/cryst-cell 4.0 5.0 6.0 1.5708963267948966 1.5706963267948966 2.0943951023931953)))
+         (b6 (ok (l/cryst-basis c6)))
+         (y6 (relative "near-orthogonal hexagonal cy" (f64-vec-ref b6 7) -3.4641016093575078e-4 1e-14))
+         (c7 (ok (l/cryst-cell 4.0 5.0 6.0 (f64+ h 1e-6) 1.9 (f64- h 2e-6))))
+         (b7 (ok (l/cryst-basis c7)))
+         (y7 (relative "pseudo-monoclinic cy" (f64-vec-ref b7 7) -2.1205251965524619e-6 1e-14))
+         (c8 (ok (l/cryst-cell 4.0 5.0 6.0 (f64- pi 1e-7) 1e-14 (f64- pi 1e-7))))
+         (b8 (ok (l/cryst-basis c8)))
+         (y8 (relative "two-obtuse equal-angle cy" (f64-vec-ref b8 7) -3.0000000012357862e-21 1e-14))
+         (c9 (ok (l/cryst-cell 4.0 5.0 6.0 (f64+ h 1e-10) h 1.0)))
+         (b9 (ok (l/cryst-basis c9)))
+         (y9 (relative "exact right beta cy" (f64-vec-ref b9 7) -7.1303668585454517e-10 1e-14)))
+    (cat (bits v1) ":" (bits y1) ":" (bits z1) " " (bits v2) ":" (bits y2) ":" (bits z2)
+      " " (bits y3) ":" (bits y4) ":" (bits y5) ":" (bits y6) ":" (bits y7) ":" (bits y8) ":" (bits y9))))
+
+;; Verifies R-centered Au systematic absences, tiny-occupancy retention, and near-backscatter hexagonal peak merging.
+(def- review-xrd-edges ((lim l/CrystLimits)) -> str
+  (let* ((hex (ok (l/cryst-bravais 'hexagonal 5.0 0.0 15.0 0.0 0.0 0.0)))
+         (t1 (f64/ 1.0 3.0)) (t2 (f64/ 2.0 3.0))
+         (au (sites 'Au (list (list 0.0 0.0 0.0) (list t1 t2 t1) (list t2 t1 t2)
+                              (list 0.0 0.0 0.25) (list t1 t2 (f64+ 0.25 t1)) (list t2 t1 (f64+ 0.25 t2))
+                              (list 0.0 0.0 0.5) (list t1 t2 (f64+ 0.5 t1)) (list t2 t1 (f64+ 0.5 t2))
+                              (list 0.0 0.0 0.75) (list t1 t2 (f64+ 0.75 t1)) (list t2 t1 (f64+ 0.75 t2))) nil))
+         (au-pks (ok (x/cryst-xrd-peaks hex au 0.7 5.0 25.0 lim)))
+         (au0 (ok (x/cryst-peak-data (car au-pks))))
+         (cu (ok (l/cryst-bravais 'cubic 5.0 0.0 0.0 0.0 0.0 0.0)))
+         (tiny-pks (ok (x/cryst-xrd-peaks cu (list (ok (x/cryst-site 'Si 0.0 0.0 0.0 0.0 1e-15))) 1.54 10.0 50.0 lim)))
+         (hex2 (ok (l/cryst-bravais 'hexagonal 5.0 0.0 8.0 0.0 0.0 0.0)))
+         (d110 (ok (l/cryst-d-spacing hex2 1 1 0)))
+         (lam (f64* (f64* 2.0 d110) (trig/geo-sin (f64* 179.999 0.008726646259971648))))
+         (bs-pks (ok (x/cryst-xrd-peaks hex2 (list (ok (x/cryst-site 'Si 0.0 0.0 0.0 0.0 1.0))) lam 179.0 179.9999 lim)))
+         (bs0 (ok (x/cryst-peak-data (car bs-pks)))))
+    (if (and (fx= (len au-pks) 4) (f64= (f64-vec-ref au0 2) 6.0) (f64> (f64-vec-ref au0 1) 1e8)
+             (fx= (len tiny-pks) 6) (fx= (len bs-pks) 1) (f64= (f64-vec-ref bs0 2) 6.0))
+      (cat (bits (f64-vec-ref au0 0)) ":" (bits (f64-vec-ref au0 1)) " " (bits (f64-vec-ref bs0 0)) ":" (bits (f64-vec-ref bs0 1)))
+      (error "unexpected R-centered absence, tiny-occupancy, or near-backscatter peak merge result"))))
+
 ;; Runs every oracle and emits the underlying values, not just a fixed success string.
 (def main () -> str
   (let ((lim (l/cryst-default-limits)))
     (cat "ALL_TESTS_PASSED CRYST_XRD_OK\n"
       (lattice-systems '(cubic tetragonal orthorhombic hexagonal rhombohedral monoclinic triclinic) "duality") "\n"
       (more-lattice lim) "\n" (powder lim) "\n" (bands lim) "\n" (delta-comb) "\n"
-      (review-neutral) "\n" (review-lp) "\n" (review-cell) "\n" (review-reduction) "\n" (review-entropy) "\n"
+      (review-neutral) "\n" (review-lp) "\n" (review-cell) "\n" (review-obtuse-triclinic) "\n"
+      (review-xrd-edges lim) "\n" (review-reduction) "\n" (review-entropy) "\n"
       (debye '((0.0001 2.3378181848160585e-10 5.8445454620401462e-15 7.7927272827201950e-11)
         (0.001 2.3378181848160585e-7 5.8445454620401462e-11 7.7927272827201950e-8)
         (0.01 0.00023378181848160585 5.8445454620401462e-7 0.000077927272827201950)
