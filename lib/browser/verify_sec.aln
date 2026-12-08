@@ -22,7 +22,9 @@
           sec-css-var-budget-step sec-hidpi-strip-r0 sec-jbc-scalar-dom-fuel-ok
           sec-css-calc-clamp sec-amlv1-commit-state
           sec-brotli-budget-ok sec-subresource-css-ok sec-subresource-img-ok
-          sec-img-dim-clamp sec-form-url-ok sec-tab-slot-ok)
+          sec-img-dim-clamp sec-form-url-ok sec-tab-slot-ok
+          sec-zstd-budget-ok sec-aosn1-zone-ok sec-aosd1-tab-sub-ok
+          sec-audio-pcm-ok sec-pdf-page-budget-ok sec-storage-origin-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -583,5 +585,131 @@
                       (< slot 0) (>= slot tab-count))))
     (if (and (<= 1 tab-count) (<= tab-count 16)
              (<= 0 slot) (< slot tab-count))
+      1
+      0))
+
+  ;; Zstd decompression bomb, window (<= 8 MiB), sequence (<= 2M), and max(256 KiB, 20x) ratio guard.
+  (def sec-zstd-budget-ok ((raw-len i64) (out-len i64) (win-bytes i64) (seq-cnt i64)) -> i64
+    (requires (and (<= -100000000 raw-len) (<= raw-len 100000000)
+                   (<= -100000000 out-len) (<= out-len 100000000)
+                   (<= -100000000 win-bytes) (<= win-bytes 100000000)
+                   (<= -100000000 seq-cnt) (<= seq-cnt 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 raw-len) (<= 0 out-len) (<= out-len 67108864)
+                           (<= 0 win-bytes) (<= win-bytes 8388608)
+                           (<= 0 seq-cnt) (<= seq-cnt 2000000)
+                           (or (<= out-len 262144) (<= out-len (* raw-len 20)))))))
+    (let ((cap (if (> (* raw-len 20) 262144) (* raw-len 20) 262144)))
+      (if (and (<= 0 raw-len) (<= 0 out-len) (<= out-len 67108864)
+               (<= out-len cap)
+               (<= 0 win-bytes) (<= win-bytes 8388608)
+               (<= 0 seq-cnt) (<= seq-cnt 2000000))
+        1
+        0)))
+
+  ;; AOSN1 network zone SSRF and cloud-metadata confinement guard (0=public, 1=lan, 2=loopback, >=3=denied).
+  (def sec-aosn1-zone-ok ((zone i64) (allow-lan i64) (is-loopback i64) (is-meta i64)) -> i64
+    (requires (and (<= -1000 zone) (<= zone 1000)
+                   (<= 0 allow-lan) (<= allow-lan 1)
+                   (<= 0 is-loopback) (<= is-loopback 1)
+                   (<= 0 is-meta) (<= is-meta 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= is-meta 1)) (= result 0))
+                  (or (= result 0)
+                      (and (= is-meta 0) (<= 0 zone) (<= zone 2)
+                           (or (= zone 0)
+                               (and (= zone 1) (= allow-lan 1))
+                               (and (= zone 2) (= is-loopback 1)))))))
+    (if (and (= is-meta 0) (<= 0 zone)
+             (or (= zone 0)
+                 (and (= zone 1) (= allow-lan 1))
+                 (and (= zone 2) (= is-loopback 1))))
+      1
+      0))
+
+  ;; AOSD1 tab sub-surface confinement guard: requires KIND-SUB(1), c_in_mask==0, holder in {3,4}, not quarantined.
+  (def sec-aosd1-tab-sub-ok ((kind i64) (in-mask i64) (holder i64) (quarantined i64)) -> i64
+    (requires (and (<= -1000 kind) (<= kind 1000)
+                   (<= -1000000 in-mask) (<= in-mask 1000000)
+                   (<= -1000 holder) (<= holder 1000)
+                   (<= 0 quarantined) (<= quarantined 1)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (= kind 1) (= in-mask 0)
+                           (or (= holder 3) (= holder 4))
+                           (= quarantined 0)))
+                  (or (= result 1)
+                      (not (= kind 1)) (not (= in-mask 0))
+                      (and (not (= holder 3)) (not (= holder 4)))
+                      (not (= quarantined 0)))))
+    (if (and (= kind 1) (= in-mask 0)
+             (or (= holder 3) (= holder 4))
+             (= quarantined 0))
+      1
+      0))
+
+  ;; Audio PCM decoder bounds guard: 8k..96k Hz, 1..2 channels, 0 <= frames <= max-frames <= 4,800,000.
+  (def sec-audio-pcm-ok ((rate i64) (channels i64) (frames i64) (max-frames i64)) -> i64
+    (requires (and (<= -1000000 rate) (<= rate 1000000)
+                   (<= -1000 channels) (<= channels 1000)
+                   (<= -100000000 frames) (<= frames 100000000)
+                   (<= -100000000 max-frames) (<= max-frames 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 8000 rate) (<= rate 96000)
+                           (<= 1 channels) (<= channels 2)
+                           (<= 0 max-frames) (<= max-frames 4800000)
+                           (<= 0 frames) (<= frames max-frames)
+                           (<= frames 4800000)))))
+    (if (and (<= 8000 rate) (<= rate 96000)
+             (<= 1 channels) (<= channels 2)
+             (<= 0 max-frames) (<= max-frames 4800000)
+             (<= 0 frames) (<= frames max-frames))
+      1
+      0))
+
+  ;; PDF page and byte budget guard: 1 <= pages <= max-pages <= 32 and 0 <= bytes <= max-bytes <= 4 MiB.
+  (def sec-pdf-page-budget-ok ((pages i64) (bytes i64) (max-pages i64) (max-bytes i64)) -> i64
+    (requires (and (<= -1000000 pages) (<= pages 1000000)
+                   (<= -100000000 bytes) (<= bytes 100000000)
+                   (<= -1000000 max-pages) (<= max-pages 1000000)
+                   (<= -100000000 max-bytes) (<= max-bytes 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 max-pages) (<= max-pages 32)
+                           (<= 1 pages) (<= pages max-pages) (<= pages 32)
+                           (<= 1 max-bytes) (<= max-bytes 4194304)
+                           (<= 0 bytes) (<= bytes max-bytes) (<= bytes 4194304)))))
+    (if (and (<= 1 max-pages) (<= max-pages 32)
+             (<= 1 pages) (<= pages max-pages)
+             (<= 1 max-bytes) (<= max-bytes 4194304)
+             (<= 0 bytes) (<= bytes max-bytes))
+      1
+      0))
+
+  ;; Origin-isolated localStorage write quota guard: same-origin==1, <64 keys, <=4 KiB value, <=64 KiB total.
+  (def sec-storage-origin-ok ((same-origin i64) (cur-keys i64) (cur-bytes i64) (add-bytes i64)) -> i64
+    (requires (and (<= 0 same-origin) (<= same-origin 1)
+                   (<= -1000000 cur-keys) (<= cur-keys 1000000)
+                   (<= -100000000 cur-bytes) (<= cur-bytes 100000000)
+                   (<= -100000000 add-bytes) (<= add-bytes 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (not (= same-origin 0)) (= result 0))
+                  (or (= result 0)
+                      (and (= same-origin 1)
+                           (<= 0 cur-keys) (< cur-keys 64)
+                           (<= 0 cur-bytes) (<= 0 add-bytes) (<= add-bytes 4096)
+                           (<= (+ cur-bytes add-bytes) 65536)))
+                  (or (= result 1)
+                      (not (= same-origin 1))
+                      (< cur-keys 0) (>= cur-keys 64)
+                      (< cur-bytes 0) (< add-bytes 0) (> add-bytes 4096)
+                      (> (+ cur-bytes add-bytes) 65536))))
+    (if (and (= same-origin 1)
+             (<= 0 cur-keys) (< cur-keys 64)
+             (<= 0 cur-bytes) (<= cur-bytes 65536)
+             (<= 0 add-bytes) (<= add-bytes 4096)
+             (<= add-bytes (- 65536 cur-bytes)))
       1
       0)))

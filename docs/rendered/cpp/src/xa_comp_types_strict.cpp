@@ -2146,7 +2146,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
 }
 
 /// Check an `apply`-shaped call (`apply` or strict-mode `spawn`) against callee type `ft0`: rejects non-function or
-/// `functionp`-refined rigid callables with arguments, rejects untyped callables receiving typed `(pid ...)` under
+/// `functionp`-refined rigid callables with arguments (in every mode once the instance owes a negative effect
+/// obligation, `xa-gtyp-tp-fn-neg-chk`), rejects untyped callables receiving typed `(pid ...)` under
 /// `--strict-types`, reconstructs positional arg types when typed pids participate, and checks claims/effects.
 [[nodiscard]] AlVal xa_gtyp_eval_apply_like(auto hn, auto args_orig, auto arg_vals, auto env, auto state, auto dyn) {
   const auto ft0 = xa_gtyp_deref(al_head(arg_vals), al_head(dyn));
@@ -2162,6 +2163,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         ))))) {
         throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": cannot ", al_cat(hn, al_cat(" functionp-refined type parameter of type ", al_cat(xa_gtyp_fmt_eval(ft0, al_head(dyn), nullptr), " with arguments under --strict-types"))))))));
       } else {
+        [[maybe_unused]] const auto _ng = xa_gtyp_tp_fn_neg_chk(hn, ft0, state, al_head(dyn));
         [[maybe_unused]] const auto _sl0 = al_if(al_is_pair(args_orig), [&]() { return xa_gtyp_chk_strict_lam_args(al_list(al_head(args_orig)), nullptr, state, dyn); }, [&]() { return true; });
         return al_cons([&]() -> AlVal {
           if (al_equal(hn, "spawn")) {
@@ -2241,6 +2243,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
             }
           }();
           const auto dyn1 = xa_gtyp_chk_apply_claims(
+            hn,
             al_tail(arg_vals),
             rem_orig,
             al_nth(int64_t{1}, ft0),
@@ -2262,6 +2265,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
         return xa_vlu_apply_vn(hn, ft0, args_orig, arg_vals, env, state, dyn);
       } else {
         const auto dyn1 = xa_gtyp_chk_apply_claims(
+          hn,
           al_tail(arg_vals),
           rem_orig,
           al_nth(int64_t{1}, ft0),

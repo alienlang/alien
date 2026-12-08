@@ -4128,7 +4128,7 @@ fn xa_air_rt_pal_vdso_resolver() -> Val {
     ]
 }
 
-/// Emit stock clock dispatch and its compiler-visible builtin override. Keep all other targets on their old paths.
+/// Emit stock clock dispatch and its compiler-visible builtin overrides. Keep all other targets on their old paths.
 // local
 fn xa_air_rt_pal_vdso_clock() -> Val {
     vec![
@@ -4167,6 +4167,109 @@ fn xa_air_rt_pal_vdso_clock() -> Val {
         ],
         vec![
             sym("routine"),
+            "rt_pal_vdso_gettime",
+            vec![vec![sym("clk"), sym("i64")], vec![sym("ts_i"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![sym("static"), vec![sym("tailcall"), "rt_pal_vdso_gettime_raw", sym("clk"), sym("ts_i")]],
+                vec![
+                    sym("linux-glibc"),
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("=="),
+                            vec![
+                                sym("sext"),
+                                sym("i64"),
+                                vec![
+                                    sym("trunc"),
+                                    sym("i32"),
+                                    vec![sym("call-ext-raw"), "clock_gettime", 0, sym("clk"), sym("ts_i")]
+                                ]
+                            ],
+                            0
+                        ],
+                        vec![sym("ret"), 0]
+                    ],
+                    vec![sym("ret"), vec![sym("sys"), sym("clock_gettime"), sym("clk"), sym("ts_i")]]
+                ],
+                vec![sym("linux"), vec![sym("tailcall"), "rt_pal_vdso_gettime_raw", sym("clk"), sym("ts_i")]],
+                vec![
+                    sym("portable"),
+                    vec![sym("ret"), vec![sym("sys"), sym("clock_gettime"), sym("clk"), sym("ts_i")]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_pal_vdso_gettime_raw",
+            vec![vec![sym("clk"), sym("i64")], vec![sym("ts_i"), sym("i64")]],
+            sym("->"),
+            vec![sym("i64")],
+            vec![sym("attrs"), sym("noguard")],
+            vec![
+                sym("impl"),
+                vec![
+                    sym("linux"),
+                    vec![
+                        sym("let*"),
+                        vec![
+                            vec![sym("clo"), sym("i64"), vec![sym("val->i64"), vec![sym("data"), "rt_vdso_clock_clo"]]],
+                            vec![sym("entry"), sym("i64"), vec![sym("+"), sym("clo"), 8]],
+                            vec![
+                                sym("fn"),
+                                sym("i64"),
+                                vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("entry")], 0]
+                            ]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym("=="), sym("fn"), 0],
+                            vec![sym("set!"), sym("fn"), vec![sym("call"), "rt_pal_vdso_probe", sym("entry")]]
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![
+                                sym("and"),
+                                vec![sym(">"), sym("fn"), 0],
+                                vec![
+                                    sym("=="),
+                                    vec![
+                                        sym("sext"),
+                                        sym("i64"),
+                                        vec![
+                                            sym("trunc"),
+                                            sym("i32"),
+                                            vec![
+                                                sym("val->i64"),
+                                                vec![
+                                                    sym("call-clo"),
+                                                    vec![sym("i64->val"), vec![sym("or"), sym("clo"), 4]],
+                                                    vec![sym("i64->val"), sym("clk")],
+                                                    vec![sym("i64->val"), sym("ts_i")]
+                                                ]
+                                            ]
+                                        ]
+                                    ],
+                                    0
+                                ]
+                            ],
+                            vec![sym("ret"), 0]
+                        ],
+                        vec![sym("ret"), vec![sym("sys"), sym("clock_gettime"), sym("clk"), sym("ts_i")]]
+                    ]
+                ],
+                vec![
+                    sym("portable"),
+                    vec![sym("ret"), vec![sym("sys"), sym("clock_gettime"), sym("clk"), sym("ts_i")]]
+                ]
+            ]
+        ],
+        vec![
+            sym("routine"),
             "rt_b_sys_time_ns",
             None,
             sym("->"),
@@ -4181,61 +4284,18 @@ fn xa_air_rt_pal_vdso_clock() -> Val {
                     vec![
                         sym("linux"),
                         vec![
-                            sym("let*"),
-                            vec![
-                                vec![sym("ts-i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 16]]],
-                                vec![sym("clo"), sym("i64"), vec![sym("val->i64"), vec![sym("data"), "rt_vdso_clock_clo"]]],
-                                vec![sym("entry"), sym("i64"), vec![sym("+"), sym("clo"), 8]],
-                                vec![
-                                    sym("fn"),
-                                    sym("i64"),
-                                    vec![sym("load-acq"), sym("i64"), vec![sym("i64->ptr"), sym("entry")], 0]
-                                ]
-                            ],
+                            sym("let"),
+                            vec![vec![sym("ts-i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 16]]]],
                             vec![
                                 sym("if"),
-                                vec![sym("=="), sym("fn"), 0],
-                                vec![sym("set!"), sym("fn"), vec![sym("call"), "rt_pal_vdso_probe", sym("entry")]]
+                                vec![sym("!="), vec![sym("call"), "rt_pal_vdso_gettime", 1, sym("ts-i")], 0],
+                                vec![sym("ret"), vec![sym("fix-word"), 0]]
                             ],
                             vec![
-                                sym("if"),
+                                sym("let"),
                                 vec![
-                                    sym("or"),
-                                    vec![sym("<="), sym("fn"), 0],
-                                    vec![
-                                        sym("!="),
-                                        vec![
-                                            sym("sext"),
-                                            sym("i64"),
-                                            vec![
-                                                sym("trunc"),
-                                                sym("i32"),
-                                                vec![
-                                                    sym("val->i64"),
-                                                    vec![
-                                                        sym("call-clo"),
-                                                        vec![sym("i64->val"), vec![sym("or"), sym("clo"), 4]],
-                                                        vec![sym("i64->val"), 1],
-                                                        vec![sym("i64->val"), sym("ts-i")]
-                                                    ]
-                                                ]
-                                            ]
-                                        ],
-                                        0
-                                    ]
-                                ],
-                                vec![
-                                    sym("if"),
-                                    vec![sym("!="), vec![sym("sys"), sym("clock_gettime"), 1, sym("ts-i")], 0],
-                                    vec![sym("ret"), vec![sym("fix-word"), 0]]
-                                ]
-                            ],
-                            vec![
-                                sym("let*"),
-                                vec![
-                                    vec![sym("ts"), sym("ptr"), vec![sym("i64->ptr"), sym("ts-i")]],
-                                    vec![sym("sec"), sym("i64"), vec![sym("load"), sym("i64"), sym("ts"), 0]],
-                                    vec![sym("ns"), sym("i64"), vec![sym("load"), sym("i64"), sym("ts"), 8]]
+                                    vec![sym("sec"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ts-i")], 0]],
+                                    vec![sym("ns"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ts-i")], 8]]
                                 ],
                                 vec![
                                     sym("if"),
@@ -4285,6 +4345,39 @@ fn xa_air_rt_pal_vdso_clock() -> Val {
                     vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("tot"), 3]]]
                 ],
                 vec![sym("ret"), vec![sym("call-rt"), "rt_u64_to_val", sym("tot")]]
+            ]
+        ],
+        vec![
+            sym("routine"),
+            "rt_b_sys_wall_seconds",
+            None,
+            sym("->"),
+            vec![sym("val")],
+            vec![sym("call-void"), "rt_w1s_chk_cap", 1],
+            vec![
+                sym("let"),
+                vec![vec![sym("ts-i"), sym("i64"), vec![sym("ptr->i64"), vec![sym("alloca"), 16]]]],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ts-i")], 0, 0],
+                vec![sym("store"), sym("i64"), vec![sym("i64->ptr"), sym("ts-i")], 8, 0],
+                vec![
+                    sym("if"),
+                    vec![sym("<"), vec![sym("call"), "rt_pal_vdso_gettime", 0, sym("ts-i")], 0],
+                    vec![sym("ret"), vec![sym("fix-word"), -8]]
+                ],
+                vec![
+                    sym("let"),
+                    vec![vec![sym("sec"), sym("i64"), vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), sym("ts-i")], 0]]],
+                    vec![
+                        sym("if"),
+                        vec![
+                            sym("and"),
+                            vec![sym(">="), sym("sec"), 0],
+                            vec![sym("=="), vec![sym("sar"), vec![sym("shl"), sym("sec"), 3], 3], sym("sec")]
+                        ],
+                        vec![sym("ret"), vec![sym("fix-word"), vec![sym("shl"), sym("sec"), 3]]]
+                    ],
+                    vec![sym("ret"), vec![sym("fix-word"), -8]]
+                ]
             ]
         ]
     ]

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -209,7 +209,8 @@ func xaMtyLegacyInnerP(args any) any {
 	)
 }
 
-// Explicit-stack flattening of a type into its members: `or` and `?` are spread, `?` adds `"nil"`; `any` is nil.
+// Explicit-stack flattening of a type into its members: `or`, `?` and the two-sided fold union `("u" init ret)` (whose
+// value is either side) are spread, `?` adds `"nil"`; `any` is nil.
 func xaMtyMembersLoop(stk any, subst any, acc any) any {
 	if (stk == nil) {
 		return reverse(acc)
@@ -220,6 +221,8 @@ func xaMtyMembersLoop(stk any, subst any, acc any) any {
 			return xaMtyMembersLoop(alCons(nth(1, d), alCons("nil", rem)), subst, acc)
 		} else if (pairp(d) && alEqual(alHead(d), "or") && pairp(nth(1, d))) {
 			return xaMtyMembersLoop(xaAppendFast(nth(1, d), rem), subst, acc)
+		} else if (pairp(d) && alEqual(alHead(d), "u")) {
+			return xaMtyMembersLoop(alCons(nth(1, d), alCons(nth(2, d), rem)), subst, acc)
 		} else if alTruthy(xaGtypOrMemberP(d, acc)) {
 			return xaMtyMembersLoop(rem, subst, acc)
 		} else {
@@ -310,32 +313,115 @@ func xaMtyBaseClasses(m any, st0 any) any {
 	}
 }
 
-// Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+// Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own), member by
+// member (`xa-nt-members` spreads a nullable or union base), so a newtype over a record is a map.
 func xaMtyNtClasses(n any, st0 any) any {
-	c := xaNteNameCode(n, st0)
-	if alEqual(c, 0) {
-		return []any{"ANY"}
-	} else if alEqual(c, 1) {
-		return xaMtyBaseClasses("i64", st0)
-	} else if stringp(c) {
-		return xaMtyBaseClasses(c, st0)
+	return xaMtyNtClsLoop(xaNtMembers(xaNteNameCode(n, st0)), st0, nil)
+}
+
+// Classes of erased base member codes `cs`; an unknown, parametric or compound member is `"ANY"`.
+func xaMtyNtClsLoop(cs any, st0 any, acc any) any {
+	if (cs == nil) {
+		return acc
 	} else {
-		return []any{"ANY"}
+		s := xaMtyNtBaseStr(alHead(cs))
+		return xaMtyNtClsLoop(
+			alTail(cs),
+			st0,
+			func() any { if (s == nil) { return alCons("ANY", acc) }; return xaAppendFast(xaMtyBaseClasses(s, st0), acc) }(),
+		)
 	}
 }
 
-// Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+// Base-type string the class and kind tables read for one erased newtype base member (a mono code): `i64` for the
+// fixnum code, `map` for a record, `tuple` for a tuple, the kind of a length-indexed vector; nil when unknown,
+// parametric, nullable or compound.
+func xaMtyNtBaseStr(c any) any {
+	if alEqual(c, 1) {
+		return "i64"
+	} else if (stringp(c) == nil) {
+		return nil
+	} else if alTruthy(xaTypRecCodeP(c)) {
+		return "map"
+	} else if alTruthy(xaTypIsTupP(c)) {
+		return "tuple"
+	} else if alTruthy(xaTypIsVecnP(c)) {
+		return xaTypVecnKind(c)
+	} else if alTruthy(xaTypIsOptP(c)) {
+		return nil
+	} else {
+		return c
+	}
+}
+
+// Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
+// sees the member's runtime value, so a newtype member is read through its own erased base; a base the runtime test
+// cannot check (`xa-mty-nt-test-all-p`) passes every value.
 func xaMtyNtMayP(n any, m any, cls any, cx any) any {
 	c := xaNteNameCode(n, nth(1, cx))
-	if alEqual(c, 0) {
+	rm := xaMtyNtRtMember(m, nth(1, cx))
+	if alTruthy(xaMtyNtTestAllP(c)) {
 		return true
 	} else if alEqual(c, 1) {
-		return xaMtyStrMayP("i64", m, cls, cx)
+		return xaMtyStrMayP("i64", rm, cls, cx)
+	} else {
+		return xaMtyStrMayP(c, rm, cls, cx)
+	}
+}
+
+// True when the runtime test of a newtype over erased base code `c` (`xa-nt-rep-test`) is `t`: the base has no
+// primitive guard and is no struct or ADT (a record, tuple, `bool`, nullable, union or parametric base).
+func xaMtyNtTestAllP(c any) any {
+	if alEqual(c, 1) {
+		return nil
 	} else if stringp(c) {
-		return xaMtyStrMayP(c, m, cls, cx)
+		return ((xaAirLCmodPrimGuardExpr(alSym("v"), c) == nil) && (xaTypIsStructP(c) == nil))
 	} else {
 		return true
 	}
+}
+
+// Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
+// its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
+func xaMtyNtRtMember(m any, st0 any) any {
+	if alTruthy(xaMtyNtMemberP(m, st0)) {
+		return xaNteNameCode(func() any { if stringp(m) { return xaNtCodeName(m) }; return nth(1, m) }(), st0)
+	} else {
+		return m
+	}
+}
+
+// True when a value of member `m` may carry the runtime identity of struct or ADT `nm`, the member read through its
+// runtime view (`xa-mty-nt-rt-member`) with every nullable or union member of it spread (`xa-nt-members`), so a
+// newtype over `(? Pt)` or `(or Pt str)` carries `Pt` exactly as one over `Pt` does; an unknown base (`0`, a
+// parametric one included) may carry any.
+func xaMtyRtNomP(m any, nm any, st0 any) any {
+	return xaMtyRtNomLoop(xaNtMembers(xaMtyNtRtMember(m, st0)), nm)
+}
+
+// True when some member code of `cs` denotes the struct or ADT `nm` or is unknown.
+func xaMtyRtNomLoop(cs any, nm any) any {
+	if (cs == nil) {
+		return nil
+	} else if (alEqual(alHead(cs), 0) || alEqual(xaMtyNom(alHead(cs)), nm)) {
+		return true
+	} else {
+		return xaMtyRtNomLoop(alTail(cs), nm)
+	}
+}
+
+// True for a newtype member, a nominal code or a generic newtype term: it is erased to its base, so every test of
+// that base (a type, struct or variant pattern, a predicate) passes its values as it passes the base's own.
+func xaMtyNtMemberP(m any, st0 any) any {
+	return alOr(
+		xaNtCodeP(m),
+		func() any {
+			return (pairp(m) &&
+				alEqual(alHead(m), "g") &&
+				stringp(nth(1, m)) &&
+				(!(xaNtRep(nth(1, m), st0) == nil)))
+		},
+	)
 }
 
 // Runtime classes of one member; unknown and parametric members are `"ANY"`.
@@ -344,7 +430,7 @@ func xaMtyClasses(m any, st0 any) any {
 		return []any{"ANY"}
 	} else if stringp(m) {
 		return xaMtyBaseClasses(m, st0)
-	} else if (pairp(m) && alEqual(alHead(m), "g")) {
+	} else if (pairp(m) && (alEqual(alHead(m), "g") || alEqual(alHead(m), "m"))) {
 		nm := nth(1, m)
 		if (!(xaNtRep(nm, st0) == nil)) {
 			return xaMtyNtClasses(nm, st0)
@@ -444,8 +530,9 @@ func xaMtySubP(m any, tm any, cx any) any {
 	}
 }
 
-// True when a type term holds an `any` (nil) or unresolved variable slot below its top level, or is a bare container
-// (`vec`, `list`, `map`, `fn`, ...) whose elements are unknown.
+// True when a type term holds an `any` (nil), heterogeneous (`"__het__"`) or unresolved variable slot below its top
+// level (a length-indexed vector's element included), or is a bare container (`vec`, `list`, `map`, `fn`, ...)
+// whose elements are unknown.
 func xaMtyHolesP(stk any, subst any, n any) any {
 	if ((stk == nil) || (n > 4096)) {
 		return nil
@@ -453,10 +540,11 @@ func xaMtyHolesP(stk any, subst any, n any) any {
 		d := xaGtypDeref(alHead(stk), subst)
 		rem := alTail(stk)
 		if (pairp(d) &&
-			alTruthy(xaStrIn(alHead(d), "g", "h")) &&
+			alTruthy(xaStrIn(alHead(d), "g", "h", "m")) &&
 			pairp(alTail(d)) &&
 			pairp(alTail(alTail(d)))) {
-			if alTruthy(xaMpatMemberEqualP(nil, nth(2, d))) {
+			if (alTruthy(xaMpatMemberEqualP(nil, nth(2, d))) ||
+				alTruthy(xaMpatMemberEqualP("__het__", nth(2, d)))) {
 				return true
 			} else {
 				return xaMtyHolesP(xaAppendFast(nth(2, d), rem), subst, (n + 1))
@@ -467,7 +555,13 @@ func xaMtyHolesP(stk any, subst any, n any) any {
 			} else {
 				return xaMtyHolesP(alCons(nth(2, d), xaAppendFast(nth(1, d), rem)), subst, (n + 1))
 			}
-		} else if (pairp(d) && alTruthy(xaStrIn(alHead(d), "?", "or"))) {
+		} else if alTruthy(xaGtypVnP(d)) {
+			if ((xaGtypDeref(nth(2, d), subst) == nil) || alEqual(nth(2, d), "__het__")) {
+				return true
+			} else {
+				return xaMtyHolesP(alCons(nth(2, d), rem), subst, (n + 1))
+			}
+		} else if (pairp(d) && alTruthy(xaStrIn(alHead(d), "?", "or", "u"))) {
 			return xaMtyHolesP(xaAppendFast(xaMtyMembers(d, subst), rem), subst, (n + 1))
 		} else if (pairp(d) && alEqual(alHead(d), "uv")) {
 			return true
@@ -492,7 +586,8 @@ func xaMtyClaimP(t0 any, subst any) any {
 
 // Explicit-stack exactness: passing the emitted test implies membership. Scalars, strict `bool`, singletons,
 // `any`, bare containers and monomorphic nominals are exact; records are exact when closed or anonymously open
-// with exact fields; parameterized types and row-variable records are not.
+// with exact fields; parameterized types and row-variable records are not. A nominal's header test still passes a
+// plain vector or tuple forging its header, judged member by member (`xa-mty-forge-p`).
 func xaMtyExactLoop(stk any, cx any) any {
 	if (stk == nil) {
 		return true
@@ -501,7 +596,7 @@ func xaMtyExactLoop(stk any, cx any) any {
 		rem := alTail(stk)
 		if (d == nil) {
 			return xaMtyExactLoop(rem, cx)
-		} else if (pairp(d) && (alEqual(alHead(d), "?") || alEqual(alHead(d), "or"))) {
+		} else if (pairp(d) && alTruthy(xaStrIn(alHead(d), "?", "or", "u"))) {
 			return xaMtyExactLoop(xaAppendFast(xaMtyMembers(d, nth(0, cx)), rem), cx)
 		} else if alTruthy(xaNtCodeP(d)) {
 			return nil
@@ -565,41 +660,69 @@ func xaMtyVecpClsP(cls any) any {
 	)
 }
 
-// True when a vector member's slot 0 may hold a nominal header (a struct's tag symbol or an ADT's integer tag), so a
-// forged nominal value may hide in it.
-func xaMtyVecSymP(m any, subst any) any {
-	if stringp(m) {
-		return true
-	} else if (pairp(m) && alEqual(alHead(m), "g") && pairp(nth(2, m))) {
-		e := xaGtypDeref(alHead(nth(2, m)), subst)
-		return alOr(
-			(e == nil),
-			func() any {
-				return alOr(
-					xaStrIn(e, "sym", "i64", "fixnum", "int", "integer", "num", "number"),
-					func() any {
-						return alOr(
-							xaSymLitP(e),
-							func() any {
-								return alAnd(pairp(e), func() any { return xaStrIn(alHead(e), "or", "?", "tp", "uv") })
-							},
-						)
-					},
-				)
-			},
-		)
+// True when a vector member's slot 0 may hold the header of a nominal of header kind `hk` (`xa-mty-hdr-kind`), so a
+// forged value of it may hide in it: some member of the slot's type has a runtime class such a header may occupy
+// (`xa-mty-hdr-cls-p`), an erased newtype (`Tag0` over `i64`, `(Wrap i64)`, one over `(? i64)`) read through its base
+// as `xa-mty-classes` reads it, since its values are the base's own. A newtype member over a vector carries type
+// arguments, not slots, so it may hold one.
+func xaMtyVecSymP(m any, hk any, cx any) any {
+	if (pairp(m) &&
+		alEqual(alHead(m), "g") &&
+		pairp(nth(2, m)) &&
+		(xaMtyNtMemberP(m, nth(1, cx)) == nil)) {
+		return xaMtyHdrMemsP(xaMtyMembers(alHead(nth(2, m)), nth(0, cx)), hk, nth(1, cx))
 	} else {
 		return true
 	}
 }
 
-// Nominal predicate inclusion: the nominal's own atoms, plus symbol-admitting plain vectors (forgeries).
+// True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may.
+func xaMtyHdrMemsP(ms any, hk any, st0 any) any {
+	if (ms == nil) {
+		return nil
+	} else if (alEqual(alHead(ms), "__het__") || alTruthy(xaMtyHdrClsP(xaMtyClasses(alHead(ms), st0), hk))) {
+		return true
+	} else {
+		return xaMtyHdrMemsP(alTail(ms), hk, st0)
+	}
+}
+
+// True when class list `cs` holds a class a header of kind `hk` may occupy: an unknown value, a symbol (`t` and
+// singletons included) for a struct's tag (`"S"`), an integer for an ADT's variant tag (`"D"`), either for `"B"`.
+func xaMtyHdrClsP(cs any, hk any) any {
+	if (cs == nil) {
+		return nil
+	} else if (alEqual(alHead(cs), "ANY") ||
+		((!(alEqual(hk, "D"))) &&
+			(alTruthy(xaStrIn(alHead(cs), "SYM", "T")) || alTruthy(xaMtyPfxP(alHead(cs), "SYM:")))) ||
+		((!(alEqual(hk, "S"))) && alTruthy(xaStrIn(alHead(cs), "FIX", "BIG")))) {
+		return true
+	} else {
+		return xaMtyHdrClsP(alTail(cs), hk)
+	}
+}
+
+// Header kind of nominal `nm`, as its emitted tests compare slot 0 with `eq`: `"S"` for a struct (its tag symbol),
+// `"D"` for an ADT (an integer variant tag), `"B"` (both) when the nominal is unknown.
+func xaMtyHdrKind(nm any, cx any) any {
+	tm := xaSbGetVal(alCat(" ?typmeta:", nm), nth(1, cx))
+	if (pairp(tm) == nil) {
+		return "B"
+	} else if alTruthy(nth(3, tm)) {
+		return "D"
+	} else {
+		return "S"
+	}
+}
+
+// Nominal predicate inclusion: the nominal's own atoms (a newtype member read through its erased base, as the
+// runtime test sees it), plus plain vectors that may hold its header (forgeries).
 func xaMtyNomMayP(nm any, m any, cls any, cx any) any {
 	return alOr(
-		alAnd(alEqual(cls, "VEC"), func() any { return xaMtyVecSymP(m, nth(0, cx)) }),
+		alAnd(alEqual(cls, "VEC"), func() any { return xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx) }),
 		func() any {
 			return alAnd(
-				alEqual(xaMtyNom(m), nm),
+				xaMtyRtNomP(m, nm, nth(1, cx)),
 				func() any {
 					return alOr(alEqual(cls, "S"), func() any { return xaMtyPfxP(cls, "D:") })
 				},
@@ -739,7 +862,8 @@ func xaMtyTmMayP(tm any, m any, cls any, cx any) any {
 }
 
 // True when every value of atom `(m . cls)` passes member `tm`'s test and is a value of `tm` (`ex`: the whole
-// pattern type is exact).
+// pattern type is exact). Exactness never covers a newtype member: its values pass the test of its erased base
+// without being values of that base, so only a subtype of `tm` is covered.
 func xaMtyTmCoversP(tm any, m any, cls any, ex any, cx any) any {
 	if (tm == nil) {
 		return true
@@ -757,7 +881,12 @@ func xaMtyTmCoversP(tm any, m any, cls any, ex any, cx any) any {
 		alTruthy(xaGtrecNameP(nth(1, tm)))) {
 		return nil
 	} else {
-		return alOr(ex, func() any { return xaMtySubP(m, tm, cx) })
+		return alOr(
+			alAnd(ex, func() any { return (xaMtyNtMemberP(m, nth(1, cx)) == nil) }),
+			func() any {
+				return xaMtySubP(m, tm, cx)
+			},
+		)
 	}
 }
 
@@ -914,16 +1043,21 @@ func xaMtySumMayP(s any, m any, cls any, cx any) any {
 			(alEqual(cls, "R") && (xaMtyPatRecDisjointP(nth(1, s), nth(2, s), m, cx) == nil)))
 	} else if alEqual(k, "var") {
 		return alOr(
-			alAnd(alEqual(cls, "VEC"), func() any { return xaMtyVecSymP(m, nth(0, cx)) }),
+			alAnd(alEqual(cls, "VEC"), func() any { return xaMtyVecSymP(m, "D", cx) }),
 			func() any {
-				return (alEqual(cls, alCat("D:", nth(2, s))) && alEqual(xaMtyNom(m), nth(1, s)))
+				return alAnd(
+					alEqual(cls, alCat("D:", nth(2, s))),
+					func() any {
+						return xaMtyRtNomP(m, nth(1, s), nth(1, cx))
+					},
+				)
 			},
 		)
 	} else if alEqual(k, "struct") {
 		return alOr(
-			alAnd(alEqual(cls, "VEC"), func() any { return xaMtyVecSymP(m, nth(0, cx)) }),
+			alAnd(alEqual(cls, "VEC"), func() any { return xaMtyVecSymP(m, "S", cx) }),
 			func() any {
-				return (alEqual(cls, "S") && alEqual(xaMtyNom(m), nth(1, s)))
+				return alAnd(alEqual(cls, "S"), func() any { return xaMtyRtNomP(m, nth(1, s), nth(1, cx)) })
 			},
 		)
 	} else {
@@ -1150,7 +1284,9 @@ func xaMtyChkAdmissible(s any, res any, ms any, st any, cx any) any {
 	return xaMtyAdmLoop(res, tms, alHead(tr), ex, nth(1, s), ms, st, cx)
 }
 
-// Walks the residual atoms for `xa-mty-chk-admissible`.
+// Walks the residual atoms for `xa-mty-chk-admissible`; an exact pattern decides every member but a newtype one,
+// whose erased values pass the test without being values of the pattern type, and a forgery of a nominal member of
+// the pattern (`xa-mty-tms-forge-p`).
 func xaMtyAdmLoop(res any, tms any, term any, ex any, rawt any, ms any, st any, cx any) any {
 	if (res == nil) {
 		return true
@@ -1158,17 +1294,506 @@ func xaMtyAdmLoop(res any, tms any, term any, ex any, rawt any, ms any, st any, 
 		a := alHead(res)
 		m := nth(alHead(a), ms)
 		cls := alTail(a)
-		if (alTruthy(xaMtyTmsMayP(tms, m, cls, cx)) &&
-			(ex == nil) &&
-			(alEqual(cls, "ANY") || (xaMtySubP(m, term, cx) == nil))) {
+		if alTruthy(xaMtyAdmBadP(m, cls, tms, term, ex, cx)) {
 			return xaMtyErr(
 				cx,
-				alCat("type pattern ", alCat(xaMtyRawDisp(rawt), alCat(" cannot be decided against ", alCat(xaMtyFmt(st, cx), alCat(": ", alCat(xaMtyFmt(m, cx), alCat(" passes the same runtime test (match ", alCat(xaMtyFmt(m, cx), " first or test the elements)")))))))),
+				alCat("type pattern ", alCat(xaMtyRawDisp(rawt), alCat(" cannot be decided against ", alCat(xaMtyFmt(st, cx), alCat(": ", alCat(xaMtyFmt(m, cx), alCat(" passes the same runtime test", xaMtyAdmHint(
+					m,
+					alOr(xaMtyNtMemberP(m, nth(1, cx)), func() any { return xaMtyNtTmsMayP(tms, m, cls, cx) }),
+					cx,
+				)))))))),
 			)
 		} else {
 			return xaMtyAdmLoop(alTail(res), tms, term, ex, rawt, ms, st, cx)
 		}
 	}
+}
+
+// True when atom `(m . cls)` passes the test of pattern members `tms` (of type `term`, exact when `ex`) without being a
+// value of it: the test does not decide it (an inexact type, a newtype member, a forgery) and it is no subtype.
+func xaMtyAdmBadP(m any, cls any, tms any, term any, ex any, cx any) any {
+	return alAnd(
+		xaMtyTmsMayP(tms, m, cls, cx),
+		func() any {
+			return alAnd(
+				(alEqual(cls, "ANY") || (xaMtySubP(m, term, cx) == nil)),
+				func() any {
+					return alOr(
+						(ex == nil),
+						func() any {
+							return alOr(xaMtyNtMemberP(m, nth(1, cx)), func() any { return xaMtyTmsForgeP(tms, m, cls, cx) })
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when atom `(m . cls)` passes the test of a struct or ADT member of pattern members `tms` as a forgery of it
+// (`xa-mty-forge-p`, every variant of an ADT considered), which no exactness of the pattern decides, or the test of a
+// record member holding such a field (`xa-mty-rec-fld-bad-p`).
+func xaMtyTmsForgeP(tms any, m any, cls any, cx any) any {
+	if (tms == nil) {
+		return nil
+	} else if alTruthy(xaMtyTmForgeP(alHead(tms), m, cls, cx)) {
+		return true
+	} else {
+		return xaMtyTmsForgeP(alTail(tms), m, cls, cx)
+	}
+}
+
+// `xa-mty-tms-forge-p` for one pattern member `tm` whose test the atom may pass: a nominal (no newtype), or a record.
+func xaMtyTmForgeP(tm any, m any, cls any, cx any) any {
+	nm := xaMtyNom(tm)
+	if alTruthy(xaMtyNtMemberP(tm, nth(1, cx))) {
+		return nil
+	} else if (xaMtyTmMayP(tm, m, cls, cx) == nil) {
+		return nil
+	} else if (!(nm == nil)) {
+		return xaMtyForgeP(nm, nil, m, cls, cx)
+	} else if (pairp(tm) && alEqual(alHead(tm), "g") && alTruthy(xaGtrecNameP(nth(1, tm)))) {
+		return xaMtyRecFldBadP(tm, m, cx)
+	} else {
+		return nil
+	}
+}
+
+// True when the record type pattern member `tm` (exact, so every field type is) would read a field of member `m` its
+// test does not decide: the field's type is not admissible (`xa-mty-adm-bad-p`) against the type `m` gives the key
+// (`xa-mty-key-type`), so `(: r (record (:d DO)))` cannot read a forging `(tuple i64 UserId)`, a type parameter or a
+// newtype over `DO` under `:d` as a `DO`, exactly as `(record (:d (: d DO)))` cannot.
+func xaMtyRecFldBadP(tm any, m any, cx any) any {
+	return xaMtyRecFldLoop(xaGtrecFFields(xaGtrecFlat(tm, nth(0, cx))), m, cx)
+}
+
+// Worker of `xa-mty-rec-fld-bad-p` over the pattern's fields `(key required type)`.
+func xaMtyRecFldLoop(fs any, m any, cx any) any {
+	if (fs == nil) {
+		return nil
+	} else if alTruthy(func() any {
+		kt := xaMtyKeyType(m, alHead(alHead(fs)), cx)
+		return alAnd(
+			(!(alEq(kt, alSym("none")))),
+			func() any {
+				return xaMtyTypeAdmBadP(nth(2, alHead(fs)), kt, cx)
+			},
+		)
+	}()) {
+		return true
+	} else {
+		return xaMtyRecFldLoop(alTail(fs), m, cx)
+	}
+}
+
+// Value type member `m` gives key `k` under a record test: a record's declared field type (`'none` when a closed one
+// lacks the key or `m` is a length-indexed vector, never a map), a typed map's value type, a rigid member itself, and
+// for a key an open record does not declare a rigid unknown (its value may be anything, as `xa-mty-open-field` has
+// it, never a gradual `any`), else `any`.
+func xaMtyKeyType(m any, k any, cx any) any {
+	if (m == nil) {
+		return nil
+	} else if (pairp(m) && alEqual(alHead(m), "g") && alTruthy(xaGtrecNameP(nth(1, m)))) {
+		fv := xaGtrecFlat(m, nth(0, cx))
+		rf := xaGtrecField(xaGtrecFFields(fv), k)
+		if (!(rf == nil)) {
+			return nth(2, rf)
+		} else if alTruthy(xaGtrecFOpen(fv)) {
+			return []any{"tp", "__xa_open_key"}
+		} else {
+			return alSym("none")
+		}
+	} else if (pairp(m) &&
+		alTruthy(xaStrIn(alHead(m), "g", "m")) &&
+		alEqual(nth(1, m), "map") &&
+		pairp(alTail(nth(2, m)))) {
+		if alEqual(xaGtypDeref(nth(1, nth(2, m)), nth(0, cx)), "__het__") {
+			return nil
+		} else {
+			return nth(1, nth(2, m))
+		}
+	} else if (pairp(m) && alEqual(alHead(m), "vn")) {
+		return alSym("none")
+	} else if alTruthy(xaMtyRigidP(m)) {
+		return m
+	} else {
+		return nil
+	}
+}
+
+// True when pattern type `tk` is not admissible against some atom of type `kt` (`xa-mty-adm-bad-p`).
+func xaMtyTypeAdmBadP(tk any, kt any, cx any) any {
+	ms := xaMtyMembers(kt, nth(0, cx))
+	return xaMtyAtomsAdmBadP(
+		xaMtyAtoms(ms, 0, nth(1, cx), nil),
+		ms,
+		xaMtyMembers(tk, nth(0, cx)),
+		tk,
+		xaMtyExactP(tk, nil, cx),
+		cx,
+	)
+}
+
+// Worker of `xa-mty-type-adm-bad-p` over the atoms of `ms`.
+func xaMtyAtomsAdmBadP(atoms any, ms any, tms any, tk any, ex any, cx any) any {
+	if (atoms == nil) {
+		return nil
+	} else if alTruthy(xaMtyAdmBadP(nth(alHead(alHead(atoms)), ms), alTail(alHead(atoms)), tms, tk, ex, cx)) {
+		return true
+	} else {
+		return xaMtyAtomsAdmBadP(alTail(atoms), ms, tms, tk, ex, cx)
+	}
+}
+
+// Advice closing an admissibility diagnostic for member `m`: a newtype on either side (`nt`) shares its base's
+// representation, so no runtime test separates them; a type parameter or a length-indexed vector may hold any
+// representation (`xa-mty-rigid-p`); an `any` value may be a vector forging the header; otherwise an earlier arm or an
+// element test does.
+func xaMtyAdmHint(m any, nt any, cx any) any {
+	if alTruthy(nt) {
+		return " (a newtype is erased to its base representation, so no runtime test tells them apart)"
+	} else if alTruthy(xaMtyRigidP(m)) {
+		return " (its values may have any representation, so no runtime test tells them apart)"
+	} else if (m == nil) {
+		return " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)"
+	} else {
+		return alCat(" (match ", alCat(xaMtyFmt(m, cx), " first or test the elements)"))
+	}
+}
+
+// True when a newtype member of pattern members `tms` may accept atom `(m . cls)`.
+func xaMtyNtTmsMayP(tms any, m any, cls any, cx any) any {
+	if (tms == nil) {
+		return nil
+	} else if (alTruthy(xaMtyNtMemberP(alHead(tms), nth(1, cx))) &&
+		alTruthy(xaMtyTmMayP(alHead(tms), m, cls, cx))) {
+		return true
+	} else {
+		return xaMtyNtTmsMayP(alTail(tms), m, cls, cx)
+	}
+}
+
+// Admissibility of a struct, variant or record arm (summary `s`, an `or` of them included) against the residual atoms
+// `res`: a newtype member over that nominal (`(or P2 Pt)` for `(Pt a b)`, `(or Sh Shape)` for `(Circle r)`), or over a
+// map, record or unknown base for a record arm (`(or FakeRec (record (:f Port)))`), passes the arm's test exactly as
+// the base's own values do, so the arm could neither tell them apart nor keep its identity; a plain vector or an
+// unknown value forging the nominal's header is refused as a type pattern of that nominal is (`xa-mty-nom-forge-p`).
+func xaMtyChkNomAdm(s any, pat any, res any, ms any, st any, cx any) any {
+	a := xaMtyNomNtHit([]any{s}, res, ms, cx)
+	if (a == nil) {
+		return true
+	} else {
+		m := nth(alHead(a), ms)
+		return xaMtyErr(
+			cx,
+			alCat("pattern ", alCat(formatSexp(pat), alCat(" cannot be decided against ", alCat(xaMtyFmt(st, cx), alCat(": ", alCat(xaMtyFmt(m, cx), alCat(" passes the same runtime test", xaMtyAdmHint(m, xaMtyNtMemberP(m, nth(1, cx)), cx)))))))),
+		)
+	}
+}
+
+// First residual atom a struct, variant or record summary on the worklist `stk` (an `or` spread) cannot decide (a
+// newtype member matching through its erased base, or a forgery), else nil; an atom, so an `any` member is a hit too.
+func xaMtyNomNtHit(stk any, res any, ms any, cx any) any {
+	if (stk == nil) {
+		return nil
+	} else if (alEqual(alHead(alHead(stk)), "or") && pairp(nth(1, alHead(stk)))) {
+		return xaMtyNomNtHit(xaAppendFast(nth(1, alHead(stk)), alTail(stk)), res, ms, cx)
+	} else if alTruthy(xaStrIn(alHead(alHead(stk)), "struct", "var", "rec")) {
+		a := func() any { if alEqual(alHead(alHead(stk)), "rec") { return xaMtyRecNtAtom(alHead(stk), res, ms, cx) }; return xaMtyNomNtAtom(alHead(stk), res, ms, cx) }()
+		if (a == nil) {
+			return xaMtyNomNtHit(alTail(stk), res, ms, cx)
+		} else {
+			return a
+		}
+	} else {
+		return xaMtyNomNtHit(alTail(stk), res, ms, cx)
+	}
+}
+
+// First atom of `res` with a newtype member that record summary `s` may match (its erased base is a map, a record or
+// unknown, `xa-mty-nt-classes`), else nil.
+func xaMtyRecNtAtom(s any, res any, ms any, cx any) any {
+	if (res == nil) {
+		return nil
+	} else {
+		m := nth(alHead(alHead(res)), ms)
+		if (alTruthy(xaMtyNtMemberP(m, nth(1, cx))) &&
+			alTruthy(xaMtySumMayP(s, m, alTail(alHead(res)), cx))) {
+			return alHead(res)
+		} else {
+			return xaMtyRecNtAtom(s, alTail(res), ms, cx)
+		}
+	}
+}
+
+// First atom of `res` that struct or variant summary `s` cannot decide: a newtype member whose erased base is the
+// nominal of `s` at the atom class `s` tests (`"S"`, or `"D:<variant>"`) or is unknown (an `"ANY"` atom: a parametric
+// base, a generic newtype over `(? (D a))` included), or a forgery of the nominal (`xa-mty-nom-forge-p`), else nil.
+func xaMtyNomNtAtom(s any, res any, ms any, cx any) any {
+	if (res == nil) {
+		return nil
+	} else {
+		m := nth(alHead(alHead(res)), ms)
+		cls := alTail(alHead(res))
+		if ((alTruthy(xaMtyNtMemberP(m, nth(1, cx))) &&
+				(alEqual(cls, "ANY") ||
+					(alTruthy(xaMtyRtNomP(m, nth(1, s), nth(1, cx))) &&
+						alTruthy(func() any { if alEqual(alHead(s), "var") { return alEqual(cls, alCat("D:", nth(2, s))) }; return alEqual(cls, "S") }())))) ||
+			alTruthy(xaMtyNomForgeP(s, m, cls, cx))) {
+			return alHead(res)
+		} else {
+			return xaMtyNomNtAtom(s, alTail(res), ms, cx)
+		}
+	}
+}
+
+// True when atom `(m . cls)` may forge the nominal of struct or variant summary `s` (`xa-mty-forge-p`, for the
+// summary's own variant).
+func xaMtyNomForgeP(s any, m any, cls any, cx any) any {
+	return xaMtyForgeP(
+		nth(1, s),
+		func() any { if alEqual(alHead(s), "var") { return nth(2, s) }; return nil }(),
+		m,
+		cls,
+		cx,
+	)
+}
+
+// True when atom `(m . cls)` may pass the header test of struct or ADT `nm` (of its variant `v`, of any variant when
+// `v` is nil) without being a value of it, so a pattern of `nm` would type what it reads as the declared fields: a
+// plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
+// newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
+// checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
+// `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
+// when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
+// would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+func xaMtyForgeP(nm any, v any, m any, cls any, cx any) any {
+	nt := xaMtyOpenAdt(alCat("struct:", nm), cx)
+	if alEqual(cls, "VEC") {
+		return alAnd(
+			xaMtyVecSymP(m, xaMtyHdrKind(nm, cx), cx),
+			func() any {
+				return alOr(
+					(xaMtyExactP(nt, nil, cx) == nil),
+					func() any {
+						return alAnd((xaMtyRawStructP(nm, cx) == nil), func() any { return xaMtyVecForgeBadP(nm, v, m, cx) })
+					},
+				)
+			},
+		)
+	} else if alEqual(cls, "ANY") {
+		return alOr(
+			xaMtyRigidP(m),
+			func() any {
+				return alOr(
+					xaGtypEffCastBadP(nt, nth(0, cx)),
+					func() any {
+						return alAnd(
+							(m == nil),
+							func() any {
+								return alAnd(xaGtypSubstStrictP(nth(0, cx)), func() any { return xaMtyPayloadP(nm, v, cx) })
+							},
+						)
+					},
+				)
+			},
+		)
+	} else {
+		return nil
+	}
+}
+
+// True when a pattern of nominal `nm` types a declared field: its variant `v` has one (an unknown variant fails
+// closed), some variant has one when `v` is nil, the struct has one; an unknown nominal fails closed.
+func xaMtyPayloadP(nm any, v any, cx any) any {
+	tm := xaSbGetVal(alCat(" ?typmeta:", nm), nth(1, cx))
+	if (pairp(tm) == nil) {
+		return true
+	} else if alTruthy(nth(3, tm)) {
+		return xaMtyVarsPayloadP(nth(2, tm), v)
+	} else {
+		return pairp(nth(2, tm))
+	}
+}
+
+// Worker of `xa-mty-payload-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type).
+func xaMtyVarsPayloadP(vs any, v any) any {
+	if (vs == nil) {
+		return (!(v == nil))
+	} else if ((!(v == nil)) &&
+		(!(alEqual(stringDowncase(alStr(func() any { if pairp(alHead(vs)) { return alHead(alHead(vs)) }; return alHead(vs) }())), v)))) {
+		return xaMtyVarsPayloadP(alTail(vs), v)
+	} else if (pairp(alHead(vs)) && pairp(alTail(alHead(vs)))) {
+		return true
+	} else if (v == nil) {
+		return xaMtyVarsPayloadP(alTail(vs), v)
+	} else {
+		return nil
+	}
+}
+
+// True when struct `nm` has the unboxed raw `f64` or `i64` representation codegen picks (a monomorphic struct of one to
+// six such fields, `xa-typ-all-f64-fields-p`, `xa-typ-all-i64-fields-p`), whose header test no plain vector passes.
+func xaMtyRawStructP(nm any, cx any) any {
+	rec := xaSbGetVal(alCat("struct:", nm), nth(1, cx))
+	return alAnd(
+		pairp(rec),
+		func() any {
+			return alAnd(
+				numberp(alHead(rec)),
+				func() any {
+					return alAnd(
+						(alHead(rec) >= 0),
+						func() any {
+							return alAnd(
+								(xaTypStypesGenericP(alCat("struct:", nm), nth(1, cx)) == nil),
+								func() any {
+									return alOr(xaTypAllF64FieldsP(alTail(rec)), func() any { return xaTypAllI64FieldsP(alTail(rec)) })
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True for a member of a known type whose runtime classes are unknown (a rigid type parameter `("tp" a)`, a
+// length-indexed vector): unlike `any`, which casts gradually, its values are never values of a nominal, yet any of
+// them may pass the nominal's test (a type parameter may stand for a forging tuple, or for the nominal at other type
+// arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
+// classes of their own (`xa-mty-classes`).
+func xaMtyRigidP(m any) any {
+	return (pairp(m) && (!(alTruthy(xaStrIn(alHead(m), "uv", "g", "m", "h", "fn")))))
+}
+
+// True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
+// every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
+// fields (`xa-mty-slots-ok-p`), which a pattern of it would read at their declared types; an unknown nominal fails
+// closed.
+func xaMtyVecForgeBadP(nm any, v any, m any, cx any) any {
+	tm := xaSbGetVal(alCat(" ?typmeta:", nm), nth(1, cx))
+	if (pairp(tm) == nil) {
+		return true
+	} else if alTruthy(nth(3, tm)) {
+		return xaMtyVarsBadP(nth(2, tm), v, nth(1, tm), m, cx, nil)
+	} else {
+		return xaMtyFldsBadP(nth(2, tm), nth(1, tm), m, cx)
+	}
+}
+
+// Worker of `xa-mty-vec-forge-bad-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type); `hit`
+// records that variant `v` was met, so a variant missing from the declaration fails closed.
+func xaMtyVarsBadP(vs any, v any, tps any, m any, cx any, hit any) any {
+	if (vs == nil) {
+		return ((!(v == nil)) && (hit == nil))
+	} else if (pairp(alHead(vs)) && ((v == nil) || alEqual(stringDowncase(alStr(alHead(alHead(vs)))), v))) {
+		if alTruthy(xaMtyFldsBadP(alTail(alHead(vs)), tps, m, cx)) {
+			return true
+		} else {
+			return xaMtyVarsBadP(alTail(vs), v, tps, m, cx, true)
+		}
+	} else {
+		return xaMtyVarsBadP(alTail(vs), v, tps, m, cx, hit)
+	}
+}
+
+// True when vector member `m` may hold `n + 1` slots for the `n` raw field types `raws` (declared under parameters
+// `tps`, read as the claim tables read declarations) and its slots do not soundly fill them.
+func xaMtyFldsBadP(raws any, tps any, m any, cx any) any {
+	ss := xaMtyVecSlots(m, xaListLen(raws), cx)
+	if alEq(ss, alSym("none")) {
+		return nil
+	} else if alEq(ss, alSym("bad")) {
+		return true
+	} else {
+		return (xaMtySlotsOkP(ss, xaGtypRawList(raws, xaGtypClaimTmap(tps, nil), nth(1, cx), nil), cx) == nil)
+	}
+}
+
+// Types of slots 1..`n` of a value of vector member `m` with the `n + 1` slots a header test for `n` fields requires:
+// a `(vec T)` repeats `T`, a tuple or a heterogeneous vector gives its own slots (an unknown one, and every slot of a
+// bare vector, is `any`); `'none` when no value of `m` has that length (a tuple of another arity), `'bad` for an erased
+// newtype, whose base slots are not read here.
+func xaMtyVecSlots(m any, n any, cx any) any {
+	if alTruthy(xaMtyNtMemberP(m, nth(1, cx))) {
+		return alSym("bad")
+	} else if (pairp(m) &&
+		alTruthy(xaStrIn(alHead(m), "g", "m")) &&
+		alEqual(nth(1, m), "vec") &&
+		pairp(nth(2, m))) {
+		return xaMtyRepN(alHead(nth(2, m)), n, nil)
+	} else if (pairp(m) &&
+		alTruthy(xaStrIn(alHead(m), "g", "m")) &&
+		alEqual(nth(1, m), "tuple") &&
+		pairp(nth(2, m))) {
+		if alEqual(xaListLen(nth(2, m)), (n + 1)) {
+			return alTail(nth(2, m))
+		} else {
+			return alSym("none")
+		}
+	} else if (pairp(m) && alEqual(alHead(m), "h")) {
+		return xaMtyHetSlots(
+			func() any { if pairp(alTail(alTail(m))) { return nth(2, m) }; return nil }(),
+			1,
+			n,
+			nil,
+		)
+	} else {
+		return xaMtyRepN(nil, n, nil)
+	}
+}
+
+// A list of `n` copies of `x`.
+func xaMtyRepN(x any, n any, acc any) any {
+	if (n > 0) {
+		return xaMtyRepN(x, (n - 1), alCons(x, acc))
+	} else {
+		return acc
+	}
+}
+
+// Slots `i`..`n` of heterogeneous slot types `ds` (`any` past its end).
+func xaMtyHetSlots(ds any, i any, n any, acc any) any {
+	if (i > n) {
+		return reverse(acc)
+	} else {
+		return xaMtyHetSlots(ds, (i + 1), n, alCons(xaNthSafe(i, ds), acc))
+	}
+}
+
+// True when slot types `ss` soundly fill field types `fs`, position by position (`xa-mty-slot-ok-p`).
+func xaMtySlotsOkP(ss any, fs any, cx any) any {
+	if ((ss == nil) || (fs == nil)) {
+		return true
+	} else if alTruthy(xaMtySlotOkP(alHead(ss), alHead(fs), cx)) {
+		return xaMtySlotsOkP(alTail(ss), alTail(fs), cx)
+	} else {
+		return nil
+	}
+}
+
+// True when every value of slot type `s` is a value of field type `f` (`xa-mty-sub-p`), or, outside `--strict-types`,
+// `s` is unknown or holds an `any` hole and unifies with `f` gradually (refused for a field making a claim, as an `any`
+// value cast to the nominal itself is).
+func xaMtySlotOkP(s any, f any, cx any) any {
+	return alOr(
+		xaMtySubP(s, f, cx),
+		func() any {
+			return alAnd(
+				(xaGtypSubstStrictP(nth(0, cx)) == nil),
+				func() any {
+					return alAnd(
+						alOr((s == nil), func() any { return xaMtyHolesP([]any{s}, nth(0, cx), 0) }),
+						func() any {
+							return (!(alHead(xaGtypUnifyOne(s, f, nth(3, cx))) == nil))
+						},
+					)
+				},
+			)
+		},
+	)
 }
 
 // Record members of `ms`.
@@ -1300,6 +1925,7 @@ func xaMtyArmLoop(arms any, i any, res any, atoms any, ms any, st any, info any,
 		pat := nth(0, a)
 		s := nth(1, a)
 		_adm := func() any { if alEqual(alHead(s), "ty") { return xaMtyChkAdmissible(s, res, ms, st, cx) }; return true }()
+		_nom := func() any { if alTruthy(xaStrIn(alHead(s), "struct", "var", "or", "rec")) { return xaMtyChkNomAdm(s, pat, res, ms, st, cx) }; return true }()
 		_rec := func() any { if alEqual(alHead(s), "rec") { return xaMtyChkRecArm(s, pat, i, atoms, ms, st, cx) }; return true }()
 		_reach := func() any { if alTruthy(nth(3, a)) { return true }; return xaMtyChkReach(s, pat, i, res, atoms, ms, st, cx) }()
 		nres := func() any { if alTruthy(nth(2, a)) { return res }; return xaMtyUncovered(res, []any{s}, ms, cx, nil) }()
@@ -1312,6 +1938,39 @@ func xaMtyAnalyze(st any, arms any, info any, cx any) any {
 	ms := xaMtyMembers(st, nth(0, cx))
 	atoms := xaMtyAtoms(ms, 0, nth(1, cx), nil)
 	return xaMtyArmLoop(arms, 1, atoms, atoms, ms, st, info, cx)
+}
+
+// First newtype member of type `t0` erased to the struct or ADT named `nm` (its values pass every pattern of `nm`),
+// else nil.
+func xaMtyNtOverNom(t0 any, nm any, cx any) any {
+	return xaMtyNtOverLoop(xaMtyMembers(t0, nth(0, cx)), nm, cx)
+}
+
+// Worker of `xa-mty-nt-over-nom` over the members `ms`.
+func xaMtyNtOverLoop(ms any, nm any, cx any) any {
+	if (ms == nil) {
+		return nil
+	} else if (alTruthy(xaMtyNtMemberP(alHead(ms), nth(1, cx))) &&
+		alTruthy(xaMtyRtNomP(alHead(ms), nm, nth(1, cx)))) {
+		return alHead(ms)
+	} else {
+		return xaMtyNtOverLoop(alTail(ms), nm, cx)
+	}
+}
+
+// Admissibility of a plain variant `match` arm of data type `nm` over a value of static type `t0` (the legacy match a
+// typed one is not, read at its field binders): a newtype over `nm` among the members passes the arm's test like the
+// base's own values, so the arm is refused as `xa-mty-chk-nom-adm` refuses one in a typed match.
+func xaMtyChkNomMember(t0 any, nm any, cx any) any {
+	m := xaMtyNtOverNom(t0, nm, cx)
+	if (m == nil) {
+		return true
+	} else {
+		return xaMtyErr(
+			cx,
+			alCat("a ", alCat(nm, alCat(" variant pattern cannot be decided against ", alCat(xaMtyFmt(t0, cx), alCat(": ", alCat(xaMtyFmt(m, cx), alCat(" passes the same runtime test", xaMtyAdmHint(m, true, cx)))))))),
+		)
+	}
 }
 
 // Analysis context from the checker state and the current `dyn`.
@@ -1364,19 +2023,134 @@ func xaMtyDropNil(ts any, acc any) any {
 	}
 }
 
-// Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`.
+// Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`. The gradual join stands only when it
+// keeps every candidate's precision; a lossy one (`xa-mty-join-lossy-p`) gives way to the closed union of the
+// candidates, so a later pattern, field read or call still sees each member (a tuple forging a nominal, a type
+// parameter, an erased newtype, a field type) instead of an `any` it would admit. When some candidate is already `any`,
+// the full gradual fold runs without early bailout so a negative-obligation candidate still keeps its obligation.
 func xaMtyJoinRaw(ts any, dflt any, dyn any) any {
 	if (ts == nil) {
 		return alCons(dflt, dyn)
 	} else if (alTail(ts) == nil) {
 		return alCons(alHead(ts), dyn)
+	} else if alTruthy(xaMtyAnyCandP(ts, alHead(dyn))) {
+		return xaMtyJoinFold(ts, dyn, nil)
 	} else {
-		r := xaGtypJoin2(alHead(ts), nth(1, ts), dyn)
-		return xaMtyJoinRaw(alCons(alHead(r), alTail(alTail(ts))), dflt, alTail(r))
+		r := xaMtyJoinFold(ts, dyn, true)
+		if alTruthy(xaMtyJoinLossyP(alHead(r), ts, alHead(alTail(r)))) {
+			return alCons(xaGtypMkOr(ts), dyn)
+		} else {
+			return r
+		}
 	}
 }
 
-// Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type.
+// Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`. When `bail-p` holds
+// (no input candidate is `any`), an `any` or loose partial join (`xa-mty-loose-p`) with candidates left gives `any`, so
+// the caller keeps their closed union: a later step can drop the loose mark (an inferred `(vec T 2)` joined with
+// `(vec T 3)` or `(vec T)` is a plain `(vec T)`) or wash `any` into a negative-obligation candidate
+// (`xa-gtyp-join-any-claim`).
+func xaMtyJoinFold(ts any, dyn any, bailP any) any {
+	if (alTail(ts) == nil) {
+		return alCons(alHead(ts), dyn)
+	} else {
+		r := xaGtypJoin2(alHead(ts), nth(1, ts), dyn)
+		if (alTruthy(bailP) &&
+			pairp(alTail(alTail(ts))) &&
+			((alHead(r) == nil) || alTruthy(xaMtyLooseP(alHead(r), alHead(alTail(r)))))) {
+			return alCons(nil, alTail(r))
+		} else {
+			return xaMtyJoinFold(alCons(alHead(r), alTail(alTail(ts))), alTail(r), bailP)
+		}
+	}
+}
+
+// True when the gradual join `r` of candidates `ts`, none of them `any`, loses precision: `r` is `any`, or is loose
+// (`xa-mty-loose-p`: an `any` slot or field, a bare container, an open record tail, an inferred vector index) while
+// some candidate is not that same type (`(tuple i64 UserId)` with `DO` is `any`, `(record (:d UserId))` with
+// `(record (:d i64))` is `(record (:d any))`, `(vec i64)` with a bare `vec` is `any`, `(vec OrderId 2)` with a bare
+// `vec` is the inferred `(vec OrderId 2)` the bare member never promised).
+func xaMtyJoinLossyP(r any, ts any, subst any) any {
+	if alTruthy(xaMtyAnyCandP(ts, subst)) {
+		return nil
+	} else if (r == nil) {
+		return true
+	} else if (xaMtyLooseP(r, subst) == nil) {
+		return nil
+	} else {
+		return (!(alTruthy(xaMtyAllSameP(ts, xaGtypResolveEval(r, subst, nil), subst))))
+	}
+}
+
+// True when some candidate of `ts` is `any` (their closed union is `any` too).
+func xaMtyAnyCandP(ts any, subst any) any {
+	if (ts == nil) {
+		return nil
+	} else if (xaGtypDeref(alHead(ts), subst) == nil) {
+		return true
+	} else {
+		return xaMtyAnyCandP(alTail(ts), subst)
+	}
+}
+
+// True when every candidate of `ts` resolves to the resolved type `rr`.
+func xaMtyAllSameP(ts any, rr any, subst any) any {
+	if (ts == nil) {
+		return true
+	} else if alEqual(xaGtypResolveEval(alHead(ts), subst, nil), rr) {
+		return xaMtyAllSameP(alTail(ts), rr, subst)
+	} else {
+		return nil
+	}
+}
+
+// True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`), an open record or an inferred vector index at any
+// depth (`xa-mty-open-or-inf-p`).
+func xaMtyLooseP(t0 any, subst any) any {
+	return alOr(
+		xaMtyHolesP([]any{t0}, subst, 0),
+		func() any {
+			return xaMtyOpenOrInfP([]any{t0}, subst, 0)
+		},
+	)
+}
+
+// True when a type term holds an open record (an anonymous tail or a row variable) or an inferred length-indexed
+// vector (`("vn" kind elem len 'inf)`): a record join with an open side drops into the tail every key one side alone
+// declares (`xa-gtrec-join-common`), and a later pattern reads it untyped; a join of `(vec T N)` with its bare kind
+// gives the bare side `T` and `N` (`xa-gtyp-join-vn-one`), which no runtime test checks for an erased `T`.
+func xaMtyOpenOrInfP(stk any, subst any, n any) any {
+	if ((stk == nil) || (n > 4096)) {
+		return nil
+	} else {
+		d := xaGtypDeref(alHead(stk), subst)
+		rem := alTail(stk)
+		if (alTruthy(xaGtrecTermP(d)) && alTruthy(xaGtrecFOpen(xaGtrecFlat(d, subst)))) {
+			return true
+		} else if alTruthy(xaGtypVnP(d)) {
+			if alTruthy(xaGtypVnInferredP(d)) {
+				return true
+			} else {
+				return xaMtyOpenOrInfP(alCons(nth(2, d), rem), subst, (n + 1))
+			}
+		} else if (pairp(d) &&
+			alTruthy(xaStrIn(alHead(d), "g", "h", "m")) &&
+			pairp(alTail(d)) &&
+			pairp(alTail(alTail(d))) &&
+			pairp(nth(2, d))) {
+			return xaMtyOpenOrInfP(xaAppendFast(nth(2, d), rem), subst, (n + 1))
+		} else if (pairp(d) && alEqual(alHead(d), "fn") && pairp(alTail(d)) && pairp(alTail(alTail(d)))) {
+			return xaMtyOpenOrInfP(alCons(nth(2, d), xaAppendFast(nth(1, d), rem)), subst, (n + 1))
+		} else if (pairp(d) && alTruthy(xaStrIn(alHead(d), "?", "or", "u"))) {
+			return xaMtyOpenOrInfP(xaAppendFast(xaMtyMembers(d, subst), rem), subst, (n + 1))
+		} else {
+			return xaMtyOpenOrInfP(rem, subst, (n + 1))
+		}
+	}
+}
+
+// Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
+// must keep every obligation the member owes (`xa-mty-chk-widen`).
 func xaMtyClip(idxs any, ms any, term any, cx any, acc any) any {
 	if (idxs == nil) {
 		return reverse(acc)
@@ -1387,8 +2161,27 @@ func xaMtyClip(idxs any, ms any, term any, cx any, acc any) any {
 			ms,
 			term,
 			cx,
-			alCons(func() any { if (alTruthy(xaMtySubP(m, term, cx)) || alTruthy(xaMtySameAdtP(m, term, cx))) { return m }; return term }(), acc),
+			alCons(func() any { if (alTruthy(xaMtySubP(m, term, cx)) || alTruthy(xaMtySameAdtP(m, term, cx))) { return m }; return xaMtyChkWiden(m, term, cx) }(), acc),
 		)
+	}
+}
+
+// Pattern type `term` bound for a known member `m` it does not contain. An exact pattern (`fn`, `vec`, `list`, `map`,
+// `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
+// (message 18) and a value owing a negative effect obligation would lose it; both are refused.
+func xaMtyChkWiden(m any, term any, cx any) any {
+	if (m == nil) {
+		return term
+	} else {
+		_nt := xaNtGchkRefinedIn(m, term, nth(1, cx), nth(0, cx))
+		if (alTruthy(xaGtypEffClaimNegP(m, nth(0, cx))) && (xaGtypEffClaimNegP(term, nth(0, cx)) == nil)) {
+			return xaMtyErr(
+				cx,
+				alCat("type pattern ", alCat(xaMtyFmt(term, cx), alCat(" would widen ", alCat(xaMtyFmt(m, cx), ", dropping the effect obligation it owes (match it at its own type)")))),
+			)
+		} else {
+			return term
+		}
 	}
 }
 
@@ -1417,6 +2210,16 @@ func xaMtyResidual(st any, pri any, cx any) any {
 func xaMtyChkAdmAt(st any, spec any, cx any) any {
 	rs := xaMtyResidual(st, nth(2, spec), cx)
 	return xaMtyChkAdmissible([]any{"ty", nth(1, spec), true}, alHead(rs), alTail(rs), st, cx)
+}
+
+// Admissibility of a variant or struct pattern inside another pattern, read through the marker `(__xa_mty D nil variant
+// V priors)` (`(__xa_mty S nil struct S priors)` for a struct) over the static type `st` of the value it matches: a
+// typed match's variant or struct arm rule (`xa-mty-chk-nom-adm`) against the residual after `priors`, which only a
+// top-level position carries.
+func xaMtyChkVarAt(st any, spec any, cx any) any {
+	rs := xaMtyResidual(st, xaNthSafe(5, spec), cx)
+	s := func() any { if alEqual(alStr(nth(3, spec)), "struct") { return []any{"struct", alStr(nth(1, spec)), true} }; return []any{"var", alStr(nth(1, spec)), alStr(nth(4, spec)), true} }()
+	return xaMtyChkNomAdm(s, nth(4, spec), alHead(rs), alTail(rs), st, cx)
 }
 
 // Rule 4 binder type under `(: x T)`: the join of the residual members whose atoms may pass `T`, each clipped to
@@ -1462,9 +2265,10 @@ func xaMtyNils(n any, acc any) any {
 	}
 }
 
-// Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
-// nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record
-// contributes `nil`, the value an absent key binds.
+// Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when no value of it reaches
+// the read (a closed record lacking the key under `req`/`dflt`, a member never a map); under `opt` such a record adds
+// `nil`, and an open record lacking the key is refused (`xa-mty-open-field`). A typed or inferred map gives its value
+// type; a member a map may hide in without one is `any` or refused.
 func xaMtyMemberField(m any, k any, mode any, cx any) any {
 	if (m == nil) {
 		return nil
@@ -1473,7 +2277,7 @@ func xaMtyMemberField(m any, k any, mode any, cx any) any {
 		rf := xaGtrecField(xaGtrecFFields(fv), k)
 		if (rf == nil) {
 			if alTruthy(xaGtrecFOpen(fv)) {
-				return nil
+				return xaMtyOpenField(m, k, cx)
 			} else if alEqual(mode, "opt") {
 				return "nil"
 			} else {
@@ -1484,15 +2288,101 @@ func xaMtyMemberField(m any, k any, mode any, cx any) any {
 		} else {
 			return nth(2, rf)
 		}
-	} else if (pairp(m) && alEqual(alHead(m), "g") && alEqual(nth(1, m), "map") && pairp(alTail(nth(2, m)))) {
+	} else if (pairp(m) &&
+		alTruthy(xaStrIn(alHead(m), "g", "m")) &&
+		alEqual(nth(1, m), "map") &&
+		pairp(alTail(nth(2, m)))) {
 		v := nth(1, nth(2, m))
-		if alEqual(mode, "opt") {
+		if alEqual(xaGtypDeref(v, nth(0, cx)), "__het__") {
+			return xaMtyUnkField(m, cx)
+		} else if alEqual(mode, "opt") {
 			return xaGtypMkOpt(v)
 		} else {
 			return v
 		}
 	} else if alEqual(m, "map") {
 		return nil
+	} else if alTruthy(xaMtyNtMemberP(m, nth(1, cx))) {
+		return xaMtyNtField(m, cx)
+	} else if (pairp(m) && alEqual(alHead(m), "tp")) {
+		return xaMtyTpField(m, mode, cx)
+	} else if alTruthy(xaMtyMayMapP(m, cx)) {
+		return xaMtyUnkField(m, cx)
+	} else {
+		return alSym("none")
+	}
+}
+
+// An open record (an anonymous tail or a row variable) gives no type to a key it does not declare, while its values may
+// hold that key with any value, so a record pattern reading it is refused, in every mode, as `get` refuses it.
+func xaMtyOpenField(m any, k any, cx any) any {
+	return xaMtyErr(
+		cx,
+		alCat("record pattern key ", alCat(k, alCat(" is not a key of ", alCat(xaMtyFmt(m, cx), " (an open record leaves its other keys untyped; declare the key, with :opt when it may be absent)")))),
+	)
+}
+
+// True when a value of member `m` may pass a record pattern's `mapp` test: a runtime class of it is a map, a record
+// or unknown (a length-indexed vector, which `xa-mty-classes` leaves unknown, is always a vector).
+func xaMtyMayMapP(m any, cx any) any {
+	return alAnd(
+		((pairp(m) && alEqual(alHead(m), "vn")) == nil),
+		func() any {
+			return xaMtyClsMapP(xaMtyClasses(m, nth(1, cx)))
+		},
+	)
+}
+
+// True when class list `cs` holds a map, record or unknown class.
+func xaMtyClsMapP(cs any) any {
+	if (cs == nil) {
+		return nil
+	} else if alTruthy(xaStrIn(alHead(cs), "MAP", "R", "ANY")) {
+		return true
+	} else {
+		return xaMtyClsMapP(alTail(cs))
+	}
+}
+
+// Field type `any` of member `m`, a map whose value type is unknown (a `"__het__"` slot, a type parameter, an unknown
+// member); refused when `m` owes a negative effect obligation, as `xa-gtyp-vecref-neg-chk` refuses an `any` element.
+func xaMtyUnkField(m any, cx any) any {
+	if alTruthy(xaGtypEffClaimNegP(m, nth(0, cx))) {
+		return xaMtyErr(
+			cx,
+			alCat("record pattern cannot type a field of ", alCat(xaMtyFmt(m, cx), ", which holds a value owing an effect obligation (give it a precise record or map type)")),
+		)
+	} else {
+		return nil
+	}
+}
+
+// Field type a type parameter contributes: none once a predicate refined it to a kind never a map; under
+// `--strict-types` the opaque element `get` reads (`<a#v>`, nullable under `opt`); else `any` (`xa-mty-unk-field`).
+func xaMtyTpField(m any, mode any, cx any) any {
+	rk := xaGtypTpRefKind(m)
+	if (stringp(rk) && (!(alEqual(rk, "map")))) {
+		return alSym("none")
+	} else if alTruthy(xaGtypSubstStrictP(nth(0, cx))) {
+		e := xaGtypTpElem(m, "#v")
+		if alEqual(mode, "opt") {
+			return xaGtypMkOpt(e)
+		} else {
+			return e
+		}
+	} else {
+		return xaMtyUnkField(m, cx)
+	}
+}
+
+// A newtype member a record pattern may match (its erased base is a map, a record or unknown) is refused: the pattern
+// would read its representation without its accessor, stripping its identity; one never a map contributes nothing.
+func xaMtyNtField(m any, cx any) any {
+	if alTruthy(xaMtyMayMapP(m, cx)) {
+		return xaMtyErr(
+			cx,
+			alCat("record pattern cannot read a field of ", alCat(xaMtyFmt(m, cx), " (a newtype is erased to its base representation; unwrap it with its accessor first)")),
+		)
 	} else {
 		return alSym("none")
 	}
@@ -1556,7 +2446,8 @@ func xaMtyMsrc(sdxs any, env any, state any, dyn any, acc any) any {
 	}
 }
 
-// Types a defaulted field's default against the field type (rule 5 default diagnostic); returns `(type . dyn)`.
+// Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+// default never binds as a refined newtype); returns `(type . dyn)`.
 func xaMtyEvalDflt(spec any, e any, env any, state any, dyn any) any {
 	mr := xaMtySync(nth(1, spec), env, state, dyn)
 	fr := xaMtyFieldType(
@@ -1568,6 +2459,7 @@ func xaMtyEvalDflt(spec any, e any, env any, state any, dyn any) any {
 	)
 	exp := alHead(fr)
 	dr := xaMtySync(e, env, state, alTail(fr))
+	_nt := func() any { if (exp == nil) { return true }; return xaNtGchkRefined(alHead(dr), exp, state, alTail(dr)) }()
 	if (exp == nil) {
 		return dr
 	} else if alTruthy(alHead(xaGtypUnifyOne(alHead(dr), exp, alTail(dr)))) {
@@ -1593,7 +2485,15 @@ func xaMtyEval(spec any, args any, env any, kstk any, state any, dyn any) any {
 	} else if alEqual(hd, "__xa_mty") {
 		r := xaMtySync(e, env, state, dyn)
 		cx := xaMtyCx(state, alTail(r))
-		_adm := func() any { if pairp(alTail(alTail(alTail(spec)))) { return true }; return xaMtyChkAdmAt(alHead(r), spec, cx) }()
+		_adm := func() any {
+			if (pairp(alTail(alTail(alTail(spec)))) == nil) {
+				return xaMtyChkAdmAt(alHead(r), spec, cx)
+			} else if pairp(alTail(alTail(alTail(alTail(spec))))) {
+				return xaMtyChkVarAt(alHead(r), spec, cx)
+			} else {
+				return true
+			}
+		}()
 		bt := xaMtyBinderType(alHead(r), nth(1, spec), nth(2, spec), cx)
 		return xaGtypCont(alHead(bt), env, kstk, state, alTail(bt))
 	} else if alEqual(hd, "__xa_msrc") {

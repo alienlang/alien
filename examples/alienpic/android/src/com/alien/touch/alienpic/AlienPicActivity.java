@@ -231,6 +231,29 @@ public final class AlienPicActivity extends Activity {
                         }
                     }
                 });
+        host.registerNativeViewFactory("alienpic.db_bridge",
+                new AlienNativeRegistries.ViewFactory() {
+                    @Override
+                    public View create(String kind, long nodeId) {
+                        TextView tv = new TextView(AlienPicActivity.this);
+                        tv.setTextSize(11f);
+                        tv.setTextColor(0xFF2DD4BF);
+                        tv.setPadding(dp(12), 0, dp(12), 0);
+                        tv.setGravity(Gravity.CENTER_VERTICAL);
+                        tv.setText("AlienDB \u00b7 touch.bridge.db.v1");
+                        return tv;
+                    }
+
+                    @Override
+                    public void update(View view, String cfg, AlienNativeRegistries.EventEmitter emit) {
+                        String tx = jsonField(cfg, "tx");
+                        ((TextView) view).setText("AlienDB \u00b7 tx #" + (tx.isEmpty() ? "0" : tx)
+                                + " \u00b7 touch.bridge.db.v1");
+                    }
+
+                    @Override
+                    public void destroy(View view) { }
+                });
     }
 
     private byte[] readAsset(String name) {

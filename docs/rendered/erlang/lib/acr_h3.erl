@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 153 fns, 15 structs | 57 effectful]
+% [Alien pure view (erlang) | 158 fns, 16 structs | 57 effectful]
 % effects: spawn=8
 -module(acr_h3).
--export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_parse_response_with/3, h3_request_frame_check/2, h3_scan_data_bytes/1, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_stop_deadline/2, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_client_with_authority/2, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_request_cap/7, acr_h3_request_cap_result/7, acr_h3_close/1]).
+-export([qpack_encode_int/3, qpack_decode_int/3, qpack_static_count/0, qpack_static_entry/1, qpack_encode_field_section/1, qpack_decode_field_section/1, h3_header_get/2, h3_encode_frame/1, h3_encode_frames/1, h3_decode_frames/1, h3_parse_request/1, h3_parse_response/2, h3_parse_response_with/3, h3_request_frame_check/2, h3_scan_data_bytes/1, h3_control_check/1, h3_control_check_client/1, h3_uni_check/2, h3_qpack_enc_check/2, acr_h3_start_qpack/7, acr_h3_start_opts/5, acr_h3_start/4, acr_h3_port/1, acr_h3_stop/1, acr_h3_stop_deadline/2, acr_h3_connect_qpack/6, acr_h3_connect/4, acr_h3_client_with_authority/2, acr_h3_qpack_stats/1, acr_h3_goaway/1, acr_h3_client_polling/1, acr_h3_request/6, acr_h3_request_cap/7, acr_h3_request_cap_result/7, acr_h3_close/1]).
 
 %% An HTTP/3 request as seen by handlers (headers exclude pseudo-header fields).
 -record(h3request, {method, path, authority, headers, body}).
@@ -31,8 +31,12 @@
 %% One stream blocked awaiting Required Insert Count <= decoder insert-count.
 -record(h3qpackblk, {reply, tag, sid, blk, ric}).
 
+%% Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+%% per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+-record(h3qpackencstate, {tbl, chunks, bytes, need, err}).
+
 %% Per-connection QPACK state owned by server-conn or client-ctl.
--record(h3qpackctx, {local_cap, local_blk, enc_sid, dec_sid, dec_acked, enc_tbl, dec_tbl, enc_buf, dec_buf, blocked}).
+-record(h3qpackctx, {local_cap, local_blk, enc_sid, dec_sid, dec_acked, enc_tbl, dec_tbl, enc_chunks, enc_bytes, enc_need, dec_buf, blocked}).
 
 %% Outcome of reading one request stream: the frames (nil on error, timeout, size limit or refusal),
 %% the bytes reserved from the connection budget (to release) and whether the budget refused it.
@@ -1806,7 +1810,20 @@ h3qpackblk_with_blk(Rec, Val) -> Rec#h3qpackblk{blk = Val}.
 h3qpackblk_ric(#h3qpackblk{ric = Val}) -> Val.
 h3qpackblk_with_ric(Rec, Val) -> Rec#h3qpackblk{ric = Val}.
 
-make_h3qpackctx(LocalCap, LocalBlk, EncSid, DecSid, DecAcked, EncTbl, DecTbl, EncBuf, DecBuf, Blocked) -> #h3qpackctx{local_cap = LocalCap, local_blk = LocalBlk, enc_sid = EncSid, dec_sid = DecSid, dec_acked = DecAcked, enc_tbl = EncTbl, dec_tbl = DecTbl, enc_buf = EncBuf, dec_buf = DecBuf, blocked = Blocked}.
+make_h3qpackencstate(Tbl, Chunks, Bytes, Need, Err) -> #h3qpackencstate{tbl = Tbl, chunks = Chunks, bytes = Bytes, need = Need, err = Err}.
+h3qpackencstate_p(X) -> is_record(X, h3qpackencstate).
+h3qpackencstate_tbl(#h3qpackencstate{tbl = Val}) -> Val.
+h3qpackencstate_with_tbl(Rec, Val) -> Rec#h3qpackencstate{tbl = Val}.
+h3qpackencstate_chunks(#h3qpackencstate{chunks = Val}) -> Val.
+h3qpackencstate_with_chunks(Rec, Val) -> Rec#h3qpackencstate{chunks = Val}.
+h3qpackencstate_bytes(#h3qpackencstate{bytes = Val}) -> Val.
+h3qpackencstate_with_bytes(Rec, Val) -> Rec#h3qpackencstate{bytes = Val}.
+h3qpackencstate_need(#h3qpackencstate{need = Val}) -> Val.
+h3qpackencstate_with_need(Rec, Val) -> Rec#h3qpackencstate{need = Val}.
+h3qpackencstate_err(#h3qpackencstate{err = Val}) -> Val.
+h3qpackencstate_with_err(Rec, Val) -> Rec#h3qpackencstate{err = Val}.
+
+make_h3qpackctx(LocalCap, LocalBlk, EncSid, DecSid, DecAcked, EncTbl, DecTbl, EncChunks, EncBytes, EncNeed, DecBuf, Blocked) -> #h3qpackctx{local_cap = LocalCap, local_blk = LocalBlk, enc_sid = EncSid, dec_sid = DecSid, dec_acked = DecAcked, enc_tbl = EncTbl, dec_tbl = DecTbl, enc_chunks = EncChunks, enc_bytes = EncBytes, enc_need = EncNeed, dec_buf = DecBuf, blocked = Blocked}.
 h3qpackctx_p(X) -> is_record(X, h3qpackctx).
 h3qpackctx_local_cap(#h3qpackctx{local_cap = Val}) -> Val.
 h3qpackctx_with_local_cap(Rec, Val) -> Rec#h3qpackctx{local_cap = Val}.
@@ -1822,8 +1839,12 @@ h3qpackctx_enc_tbl(#h3qpackctx{enc_tbl = Val}) -> Val.
 h3qpackctx_with_enc_tbl(Rec, Val) -> Rec#h3qpackctx{enc_tbl = Val}.
 h3qpackctx_dec_tbl(#h3qpackctx{dec_tbl = Val}) -> Val.
 h3qpackctx_with_dec_tbl(Rec, Val) -> Rec#h3qpackctx{dec_tbl = Val}.
-h3qpackctx_enc_buf(#h3qpackctx{enc_buf = Val}) -> Val.
-h3qpackctx_with_enc_buf(Rec, Val) -> Rec#h3qpackctx{enc_buf = Val}.
+h3qpackctx_enc_chunks(#h3qpackctx{enc_chunks = Val}) -> Val.
+h3qpackctx_with_enc_chunks(Rec, Val) -> Rec#h3qpackctx{enc_chunks = Val}.
+h3qpackctx_enc_bytes(#h3qpackctx{enc_bytes = Val}) -> Val.
+h3qpackctx_with_enc_bytes(Rec, Val) -> Rec#h3qpackctx{enc_bytes = Val}.
+h3qpackctx_enc_need(#h3qpackctx{enc_need = Val}) -> Val.
+h3qpackctx_with_enc_need(Rec, Val) -> Rec#h3qpackctx{enc_need = Val}.
 h3qpackctx_dec_buf(#h3qpackctx{dec_buf = Val}) -> Val.
 h3qpackctx_with_dec_buf(Rec, Val) -> Rec#h3qpackctx{dec_buf = Val}.
 h3qpackctx_blocked(#h3qpackctx{blocked = Val}) -> Val.
@@ -1841,7 +1862,9 @@ h3_qpack_new(LocalCap, LocalBlk, EncSid, DecSid) ->
         0,
         acr_h3_qpack:qpack_table_new(0, 0),
         acr_h3_qpack:qpack_table_new(LocalCap, LocalBlk),
-        "",
+        nil,
+        0,
+        0,
         "",
         nil
     ).
@@ -1927,32 +1950,113 @@ h3_qpack_unblock(C, DecSid, Dt, Ws, Keep, Dack) ->
             end
     end.
 
-%% Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
-%% Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+%% Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+% local
+% -spec h3_qpack_enc_cap(acr_h3_qpack:qpacktable()) -> integer().
+h3_qpack_enc_cap(Dt) ->
+    al_wrap((acr_h3_qpack:qpacktable_cap(Dt) + 32)).
+
+%% Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
+% local
+% -spec h3_qpack_enc_store(acr_h3_qpack:qpacktable(), string()) -> h3qpackencstate().
+h3_qpack_enc_store(Dt, Rest) ->
+    Rlen = al_len(Rest),
+    case (Rlen =:= 0) of
+        true -> make_h3qpackencstate(Dt, nil, 0, 0, 0);
+        false ->
+            Need = acr_h3_qpack:qpack_enc_stream_need(Dt, Rest),
+            case ((Need < 0) orelse (Rlen > h3_qpack_enc_cap(Dt))) of
+                true -> make_h3qpackencstate(Dt, nil, 0, 0, 513);
+                false -> make_h3qpackencstate(Dt, [Rest], Rlen, Need, 0)
+            end
+    end.
+
+%% Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying.
+% local
+% -spec h3_qpack_enc_step(h3qpackencstate(), string()) -> h3qpackencstate().
+h3_qpack_enc_step(St, Chunk) ->
+    Clen = al_len(Chunk),
+    case (h3qpackencstate_err(St) > 0) of
+        true -> St;
+        false -> case (Clen =:= 0) of
+            true -> St;
+            false -> Dt0 = h3qpackencstate_tbl(St),
+            Prev = h3qpackencstate_chunks(St),
+            Chunks1 = al_cons(Chunk, Prev),
+            Nbytes = al_wrap((h3qpackencstate_bytes(St) + Clen)),
+            Need = h3qpackencstate_need(St),
+            case ((Need > 0) andalso (Nbytes < Need)) of
+                true ->
+                    case (Nbytes > h3_qpack_enc_cap(Dt0)) of
+                        true -> make_h3qpackencstate(Dt0, nil, 0, 0, 513);
+                        false -> make_h3qpackencstate(Dt0, Chunks1, Nbytes, Need, 0)
+                    end;
+                false ->
+                    Buf = case (Prev =:= nil orelse Prev =:= []) of
+                        true -> Chunk;
+                        false -> bytes_concat(lists:reverse(Chunks1))
+                    end,
+                    R = acr_h3_qpack:qpack_apply_encoder_stream(Dt0, Buf),
+                    case (acr_h3_qpack:qpackstreamres_err(R) > 0) of
+                        true -> make_h3qpackencstate(Dt0, nil, 0, 0, acr_h3_qpack:qpackstreamres_err(R));
+                        false -> h3_qpack_enc_store(acr_h3_qpack:qpackstreamres_tbl(R), acr_h3_qpack:qpackstreamres_rest(R))
+                    end
+            end
+        end
+    end.
+
+%% Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)).
+% local
+% -spec h3_qpack_enc_check_loop(h3qpackencstate(), list(string()), integer()) -> {integer(), {integer(), integer()}}.
+h3_qpack_enc_check_loop(St, Chunks, N) ->
+    case (h3qpackencstate_err(St) > 0) of
+        true -> [h3qpackencstate_err(St) | al_cons(acr_h3_qpack:qpacktable_insert_count(h3qpackencstate_tbl(St)), N)];
+        false -> case (Chunks =:= nil orelse Chunks =:= []) of
+            true -> [0 | al_cons(acr_h3_qpack:qpacktable_insert_count(h3qpackencstate_tbl(St)), N)];
+            false -> h3_qpack_enc_check_loop(h3_qpack_enc_step(St, al_car(Chunks)), al_cdr(Chunks), al_wrap((N + 1)))
+        end
+    end.
+
+%% Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+%% returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+% -spec h3_qpack_enc_check(integer(), list(string())) -> {integer(), {integer(), integer()}}.
+h3_qpack_enc_check(MaxCap, Chunks) ->
+    h3_qpack_enc_check_loop(
+        make_h3qpackencstate(acr_h3_qpack:qpack_table_new(MaxCap, 16), nil, 0, 0, 0),
+        Chunks,
+        0
+    ).
+
+%% Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+%% waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
 % local
 % !caps: (!io !actors)
 % -spec h3_qpack_on_enc(acr_quic:quicconn(), h3qpackctx(), string()) -> h3qpackctx().
 h3_qpack_on_enc(C, Qctx, Chunk) ->
-    Buf = case (al_len(h3qpackctx_enc_buf(Qctx)) =:= 0) of
-        true -> Chunk;
-        false -> (h3qpackctx_enc_buf(Qctx) ++ Chunk)
-    end,
-    R = acr_h3_qpack:qpack_apply_encoder_stream(h3qpackctx_dec_tbl(Qctx), Buf),
-    case (acr_h3_qpack:qpackstreamres_err(R) > 0) of
+    Dt0 = h3qpackctx_dec_tbl(Qctx),
+    St0 = make_h3qpackencstate(
+        Dt0,
+        h3qpackctx_enc_chunks(Qctx),
+        h3qpackctx_enc_bytes(Qctx),
+        h3qpackctx_enc_need(Qctx),
+        0
+    ),
+    St1 = h3_qpack_enc_step(St0, Chunk),
+    case (h3qpackencstate_err(St1) > 0) of
         true ->
-            acr_quic:quic_close(C, acr_h3_qpack:qpackstreamres_err(R), "QPACK encoder stream error"),
-            Qctx;
+            acr_quic:quic_close(C, h3qpackencstate_err(St1), "QPACK encoder stream error"),
+            h3qpackctx_with_enc_need(h3qpackctx_with_enc_bytes(h3qpackctx_with_enc_chunks(Qctx, nil), 0), 0);
         false ->
-            Dt2 = acr_h3_qpack:qpackstreamres_tbl(R),
+            Dt2 = h3qpackencstate_tbl(St1),
             Ds = h3qpackctx_dec_sid(Qctx),
             Dack0 = h3qpackctx_dec_acked(Qctx),
-            Ub = case al_null(h3qpackctx_blocked(Qctx)) of
-                true -> al_cons(nil, Dack0);
+            Nic = acr_h3_qpack:qpacktable_insert_count(Dt2),
+            Ub = case (al_null(h3qpackctx_blocked(Qctx)) orelse (Nic =:= acr_h3_qpack:qpacktable_insert_count(Dt0))) of
+                true -> al_cons(h3qpackctx_blocked(Qctx), Dack0);
                 false -> h3_qpack_unblock(C, Ds, Dt2, h3qpackctx_blocked(Qctx), nil, Dack0)
             end,
             Rem = al_car(Ub),
             Dack1 = al_cdr(Ub),
-            Nic = acr_h3_qpack:qpacktable_insert_count(Dt2),
             Dack2 = case ((Nic > Dack1) andalso (Ds >= 0)) of
                 true ->
                     acr_quic:quic_stream_send(C, Ds, acr_h3_qpack:qpack_enc_ic_inc(al_wrap((Nic - Dack1))), nil),
@@ -1961,7 +2065,13 @@ h3_qpack_on_enc(C, Qctx, Chunk) ->
             end,
             h3qpackctx_with_dec_acked(
                 h3qpackctx_with_blocked(
-                    h3qpackctx_with_enc_buf(h3qpackctx_with_dec_tbl(Qctx, Dt2), acr_h3_qpack:qpackstreamres_rest(R)),
+                    h3qpackctx_with_enc_need(
+                        h3qpackctx_with_enc_bytes(
+                            h3qpackctx_with_enc_chunks(h3qpackctx_with_dec_tbl(Qctx, Dt2), h3qpackencstate_chunks(St1)),
+                            h3qpackencstate_bytes(St1)
+                        ),
+                        h3qpackencstate_need(St1)
+                    ),
                     Rem
                 ),
                 Dack2

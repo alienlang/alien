@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 89 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -418,6 +418,8 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_vlu_tuple_elem(auto es, auto subst);
 [[nodiscard]] AlVal xa_vlu_tuple_elem_loop(auto es, auto e0, auto subst);
 [[nodiscard]] AlVal xa_vlu_push_chk_elem(auto fam, auto elem, auto empty0, auto tx, auto state, auto dyn);
+[[nodiscard]] AlVal xa_vlu_tp_operands(auto hn, auto argc, auto arg_vals, auto subst);
+[[nodiscard]] AlVal xa_vlu_tp_neg_chk(auto hn, auto tps, auto state, auto dyn);
 
 /// Expands a length slot under `subst` into a bounded work form `(list c0 terms)`
 /// for solving and canonicalization; returns `nil` on budget overflow or unknown `nil`.
@@ -1790,6 +1792,7 @@ inline std::string al_string_downcase(std::string s) {
     );
   } else {
     const auto dyn1 = xa_gtyp_chk_apply_claims(
+      hn,
       al_tail(arg_vals),
       rem_orig,
       al_nth(int64_t{1}, ft0),
@@ -2430,14 +2433,51 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Dispatches the six Wave-T21 length-aware vector builtins in the generic checker.
+/// Dispatches the six Wave-T21 length-aware vector builtins in the generic checker. A `vecp`-refined type parameter
+/// operand (`("tp" a "vec")`, `xa-vlu-tp-operands`) holds elements nothing types here: one whose instance owes a
+/// negative effect obligation is refused as an element read of it is (`xa-vlu-tp-neg-chk`), and under
+/// `--strict-types` the result stays an opaque vector derived from the parameter, as `vec-set` keeps it, rather than a
+/// bare `vec`.
 [[nodiscard]] AlVal xa_vlu_eval_bi(auto hn, auto argc, auto args_orig, auto arg_vals, auto env, auto state, auto dyn) {
-  if (al_equal(hn, "vec-append") && al_equal(argc, int64_t{2})) {
-    return xa_vlu_eval_append(arg_vals, state, dyn);
-  } else if (al_equal(hn, "vec-push") && al_equal(argc, int64_t{2})) {
-    return xa_vlu_eval_push(args_orig, arg_vals, state, dyn);
+  const auto tps = xa_vlu_tp_operands(hn, argc, arg_vals, al_head(dyn));
+  [[maybe_unused]] const auto _ng = xa_vlu_tp_neg_chk(hn, tps, state, dyn);
+  const auto res = [&]() -> AlVal {
+    if (al_equal(hn, "vec-append") && al_equal(argc, int64_t{2})) {
+      return xa_vlu_eval_append(arg_vals, state, dyn);
+    } else if (al_equal(hn, "vec-push") && al_equal(argc, int64_t{2})) {
+      return xa_vlu_eval_push(args_orig, arg_vals, state, dyn);
+    } else {
+      return xa_vlu_eval_slice(hn, argc, args_orig, arg_vals, env, state, dyn);
+    }
+  }();
+  if (al_is_pair(tps) && al_truthy(al_at_c<10>(state)) && (!(al_equal(al_head(res), "__err__")))) {
+    return al_cons(xa_gtyp_tp_derived(al_head(tps), "#vx", "vec"), al_tail(res));
   } else {
-    return xa_vlu_eval_slice(hn, argc, args_orig, arg_vals, env, state, dyn);
+    return res;
+  }
+}
+
+/// The `vecp`-refined type parameter operands (`("tp" a "vec")`) of vector builtin `hn`: its receiver, and the second
+/// vector of `vec-append`.
+[[nodiscard]] AlVal xa_vlu_tp_operands(auto hn, auto argc, auto arg_vals, auto subst) {
+  const auto d0 = xa_gtyp_deref(al_nth(int64_t{0}, arg_vals), subst);
+  const auto d1 = al_if((al_equal(hn, "vec-append") && al_equal(argc, int64_t{2})), [&]() { return xa_gtyp_deref(al_nth(int64_t{1}, arg_vals), subst); }, [&]() { return nullptr; });
+  const auto r1 = al_if(al_truthy(xa_gtyp_vec_tp_p(d1)), [&]() { return al_list(d1); }, [&]() { return nullptr; });
+  if (al_truthy(xa_gtyp_vec_tp_p(d0))) {
+    return al_cons(d0, r1);
+  } else {
+    return r1;
+  }
+}
+
+/// Refuses vector builtin `hn` copying the elements of a type parameter operand of `tps` whose instance owes a negative
+/// effect obligation (`xa-gtyp-vecref-neg-chk`); returns t otherwise.
+[[nodiscard]] AlVal xa_vlu_tp_neg_chk(auto hn, auto tps, auto state, auto dyn) {
+  if (al_is_null(tps)) {
+    return true;
+  } else {
+    [[maybe_unused]] const auto _r = xa_gtyp_vecref_neg_chk(hn, al_head(tps), nullptr, state, al_cons(nullptr, dyn));
+    return xa_vlu_tp_neg_chk(hn, al_tail(tps), state, dyn);
   }
 }
 

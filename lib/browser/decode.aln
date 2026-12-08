@@ -9,7 +9,10 @@
           decode-image-bytes
           decode-font-bytes
           decode-content-encoding
-          decode-brotli-bytes)
+          decode-brotli-bytes
+          decode-zstd-body
+          decode-http-body-limits
+          decode-http-body)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -187,6 +190,42 @@
           ((res/Err e) (res/Err (cat "ERR_BROTLI: static dictionary self-check failed " e)))
           ((res/Ok d) (brotli-outcome-result (br/brotli-decompress-limits d raw eff (BROTLI-MAX-WINDOW)) (len raw) eff))))))
 
+  ;; Zstd sliding-window ceiling (8 MiB) and sequence work ceiling (2M sequences).
+  (def- ZSTD-MAX-WINDOW () -> i64 8388608)
+
+  (def- ZSTD-MAX-SEQUENCES () -> i64 2000000)
+
+  ;; Pre-decompression Zstd output ceiling: min(max-out, 64 MiB, max(256 KiB, 20 * raw-len)), overflow-safe.
+  (def- zstd-pre-cap ((raw-len i64) (max-out i64)) -> i64
+    (let* ((mo (if (fx> max-out 67108864) 67108864 max-out))
+           (r20 (if (fx> raw-len 3355443) 67108864 (fx* raw-len 20)))
+           (rcap (if (fx> r20 262144) r20 262144)))
+      (if (fx< mo rcap) mo rcap)))
+
+  ;; Decode one RFC 8878 Zstandard body under unified pre-decompression bomb cap, 8 MiB window, and 2M sequence cap.
+  (def decode-zstd-body ((raw str) (max-out i64)) -> (res/Result str str)
+    (if (fx< max-out 0)
+      (res/Err "ERR_DECOMPRESS_ZSTD: negative output budget")
+      (let ((cap (zstd-pre-cap (len raw) max-out)))
+        (match (zs/decompress-budgets raw "" cap (ZSTD-MAX-WINDOW) (ZSTD-MAX-SEQUENCES))
+          ((res/Err e)
+           (if (or (fx>= (string-find e "exceeds" 0) 0)
+                   (fx>= (string-find e "limit" 0) 0)
+                   (fx>= (string-find e "budget" 0) 0)
+                   (fx>= (string-find e "refusal" 0) 0)
+                   (fx>= (string-find e "maximum" 0) 0)
+                   (fx>= (string-find e "large" 0) 0))
+             (res/Err (cat "ERR_DECOMPRESS_BOMB: " e))
+             (res/Err (cat "ERR_DECOMPRESS_ZSTD: " e))))
+          ((res/Ok out)
+           (let* ((rl (let ((n (len raw))) (if (fx> n 100000000) 100000000 n)))
+                  (ol (len out))
+                  (olc (if (fx> ol 100000000) 100000000 ol)))
+             (if (or (fx> ol cap)
+                     (not (fx= (vs/sec-zstd-budget-ok rl olc (ZSTD-MAX-WINDOW) (ZSTD-MAX-SEQUENCES)) 1)))
+               (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget")
+               (res/Ok out))))))))
+
   ;; Bounded HTTP Content-Encoding decoder supporting identity, gzip, deflate (zlib + raw), RFC 8878 zstd, and RFC 7932 br.
   ;; Enforces input cap, overflow-safe inflation ratio cap (`max_decompress_ratio`), output byte ceiling, and
   ;; zstd window/sequence work budgets (fail-closed against decompression bombs and stacked/unknown encodings).
@@ -219,10 +258,14 @@
                  ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_DEFLATE: " e)))
                  ((res/Ok out)
                   (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: deflate exceeded budget") (res/Ok out))))))
-            ((equal enc "zstd")
-             (match (zs/decompress-budgets raw-body "" eff-max 8388608 4194304)
-               ((res/Err e) (res/Err (cat "ERR_DECOMPRESS_ZSTD: " e)))
-               ((res/Ok out)
-                (if (fx> (len out) eff-max) (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget") (res/Ok out)))))
+            ((equal enc "zstd") (decode-zstd-body raw-body eff-max))
             ((equal enc "br") (decode-brotli-bytes raw-body eff-max))
-            (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc)))))))))
+            (t (res/Err (cat "ERR_ENCODING: unsupported Content-Encoding " enc))))))))
+
+  ;; Decode an HTTP body under explicit BrowserLimits (case-insensitive identity, gzip, deflate, zstd, br).
+  (def decode-http-body-limits ((encoding str) (raw-body str) (limits lim/BrowserLimits)) -> (res/Result str str)
+    (decode-content-encoding encoding raw-body limits))
+
+  ;; Decode an HTTP body under default BrowserLimits (case-insensitive identity, gzip, deflate, zstd, br).
+  (def decode-http-body ((encoding str) (raw-body str)) -> (res/Result str str)
+    (decode-content-encoding encoding raw-body (lim/browser-default-limits))))

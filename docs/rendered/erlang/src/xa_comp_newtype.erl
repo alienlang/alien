@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 153 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 178 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_imported_names/2, xa_nt_drop_names/3, xa_nt_helper_seed/3, xa_nt_helper_put/3, xa_nt_helper_names/2, xa_nt_defun_name/1, xa_nt_chk_helper_redefs/7, xa_nt_chk_helper_hits/2, xa_nt_helper_clash/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/3, xa_nt_fn_plain_tps/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_bang_of/1, xa_nt_amp_base/1, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_step_p/2, xa_nt_proj_root/2, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
+-export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_imported_names/2, xa_nt_drop_names/3, xa_nt_helper_seed/3, xa_nt_helper_put/3, xa_nt_helper_names/2, xa_nt_defun_name/1, xa_nt_chk_helper_redefs/7, xa_nt_chk_helper_hits/2, xa_nt_helper_clash/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/3, xa_nt_fn_plain_tps/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_cls_overlap_p/2, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_refined_claims/3, xa_nt_gref_var/3, xa_nt_gref_push_g/6, xa_nt_gref_push_pol/3, xa_nt_gref_pol/4, xa_nt_gref_pos/3, xa_nt_gref_neg/3, xa_nt_gref_bare_name_p/1, xa_nt_gref_bare_p/2, xa_nt_gref_leaf/4, xa_nt_gref_hole/4, xa_nt_gref_step/5, xa_nt_gref_zip_g/6, xa_nt_gref_rec_pairs/4, xa_nt_gref_unknown_fields/2, xa_nt_gref_seq/1, xa_nt_gref_elems/4, xa_nt_gref_app_p/2, xa_nt_gref_seq_pairs/3, xa_nt_gref_each/3, xa_nt_gref_to_each/3, xa_nt_gref_zip/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_in/4, xa_nt_gchk_refined_args/4, xa_nt_gchk_refined_unk/3, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_els/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_bang_of/1, xa_nt_amp_base/1, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_step_p/2, xa_nt_proj_root/2, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
 
 %% Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
 xa_nt_err(Msg) ->
@@ -1231,7 +1231,9 @@ xa_nt_fn_plain_tps(Fn, St) ->
         false -> xa_nt_plain_tps(xa_sb_get_val((" ?gfntp:" ++ Fn), St), nil)
     end.
 
-%% Canonical disjointness class of a mono code: `"*"` overlaps every class.
+%% Canonical disjointness class of a mono code: `"*"` overlaps every class (a nullable `"opt:..."` code included, as it
+%% holds `nil` and its base); the generic checker's `"tuple"` is a `vec`, and a singleton symbol keeps its own class,
+%% which `sym` contains (`xa-nt-cls-overlap-p`).
 xa_nt_code_cls_of(C) ->
     case (C =:= 1) of
         true -> "i";
@@ -1239,13 +1241,13 @@ xa_nt_code_cls_of(C) ->
             true -> "*";
             false -> case (C =:= "f64") of
                 true -> "f";
-                false -> case al_truthy(xa_str_in(C, "int", "num", "number")) of
+                false -> case (al_truthy(xa_str_in(C, "int", "num", "number")) orelse al_truthy(xa_typ_is_opt_p(C))) of
                     true -> "*";
                     false -> case al_truthy(xa_str_in(C, "sym", "bool")) of
                         true -> "sym";
                         false -> case al_truthy(xa_str_in(C, "list", "pair")) of
                             true -> "pair";
-                            false -> case (al_truthy(xa_str_in(C, "vec", "pvec")) orelse
+                            false -> case (al_truthy(xa_str_in(C, "vec", "pvec", "tuple")) orelse
                                 al_truthy(xa_typ_is_struct_p(C)) orelse
                                 al_truthy(string_eq_at(C, 0, "tup:")) orelse
                                 al_truthy(string_eq_at(C, 0, "vecn:"))) of
@@ -1306,7 +1308,7 @@ xa_nt_overlap(Ms, Self, Cls, St) ->
                     false -> xa_nt_overlap(al_cdr(Ms), Self, Cls, St)
                 end;
                 false -> Mc = xa_nt_member_cls(al_car(Ms), St),
-                case ((Mc =:= "*") orelse (Cls =:= "*") orelse (Mc =:= Cls)) of
+                case al_truthy(xa_nt_cls_overlap_p(Mc, Cls)) of
                     true -> al_car(Ms);
                     false -> xa_nt_overlap(al_cdr(Ms), Self, Cls, St)
                 end
@@ -1314,10 +1316,35 @@ xa_nt_overlap(Ms, Self, Cls, St) ->
         end
     end.
 
-%% Message 11 check for `(<n>-p e)` given the argument's static code; returns t when admissible.
+%% True when disjointness classes `a` and `b` overlap: equal, either `"*"`, or `sym` beside a singleton symbol.
+xa_nt_cls_overlap_p(A, B) ->
+    case (A =:= "*") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (B =:= "*") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (A =:= B) of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case case (A =:= "sym") of true -> xa_sym_lit_p(B); false -> nil end of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (B =:= "sym") of true -> xa_sym_lit_p(A); false -> nil end
+                            end
+                    end
+            end
+    end.
+
+%% Message 11 check for `(<n>-p e)` given the argument's static code; returns t when admissible. A predicate that is
+%% `t` (`xa-mty-nt-test-all-p`: a record, tuple, length-indexed vector, `bool`, nullable, union or parametric base)
+%% tells nothing apart, so it overlaps every class and is admitted only against the newtype itself, like `(: x N)`.
 xa_nt_chk_pred_call(N, Targ, St) ->
     Self = xa_nt_code(N, St),
-    Cls = xa_nt_member_cls(Self, St),
+    Cls = case al_truthy(xa_mty_nt_test_all_p(xa_nte_name_code(N, St))) of
+        true -> "*";
+        false -> xa_nt_member_cls(Self, St)
+    end,
     Bad = case (Targ =:= 0) of
         true -> 0;
         false -> xa_nt_overlap(xa_nt_members(Targ), Self, Cls, St)
@@ -1576,36 +1603,441 @@ xa_nt_refined_name_p(N, St, Seen) ->
         end
     end.
 
-%% Refined newtype a generic expected term requires (through `(? T)` and unions), or nil.
-xa_nt_grefined_name(D, Dyn, St) ->
-    case (al_truthy(xa_nt_code_p(D)) andalso
-        al_truthy(xa_nt_refined_name_p(xa_nt_code_name(D), St, nil))) of
-        true -> xa_nt_code_name(D);
-        false -> case ((is_list(D) andalso D =/= []) andalso
-            (al_car(D) =:= "g") andalso
-            is_list(al_nth(1, D)) andalso
-            al_truthy(xa_nt_refined_name_p(al_nth(1, D), St, nil))) of
-            true -> al_nth(1, D);
-            false -> case ((is_list(D) andalso D =/= []) andalso (al_car(D) =:= "?") andalso al_pairp(al_cdr(D))) of
-                true -> xa_nt_grefined_name(xa_gtyp_deref(al_nth(1, D), al_car(Dyn)), Dyn, St);
+%% Positive effect-claim table seed (`name -> t`, or `acc` when none) of the refined newtypes among the
+%% `" ?ntmeta:<n>"` records of `keys` in `st0` whose own record carries a predicate (`xa-gtyp-claim-noms`); a newtype
+%% declared over a refined one claims through its base in that table's fixpoint.
+xa_nt_refined_claims(Keys, St0, Acc) ->
+    case (Keys =:= nil orelse Keys =:= []) of
+        true -> Acc;
+        false ->
+            K = al_car(Keys),
+            M = case (is_list(K) andalso (al_len(K) > 9) andalso al_truthy(string_eq_at(K, 0, " ?ntmeta:"))) of
+                true -> maps:get(K, St0, nil);
                 false -> nil
+            end,
+            xa_nt_refined_claims(
+                al_cdr(Keys),
+                St0,
+                case ((is_list(M) andalso M =/= []) andalso (not al_null(al_nth(5, M)))) of
+                    true -> xa_avl_put(al_sub(K, 9, al_len(K)), true, Acc);
+                    false -> Acc
+                end
+            )
+    end.
+
+%% Variance of argument `idx` of a `("g"/"m" name args)` term for the refined-flow walks: the immutable builtin
+%% containers and records are covariant (`'cov`), a `pid` protocol is invariant (`'inv`), and a user generic (struct,
+%% ADT or newtype) reads its field-use variance from `" ?tvar"` (`'cov`, `'contra`, `'inv`, or `'none` for a phantom
+%% parameter); a position the table does not cover is invariant.
+xa_nt_gref_var(Name, Idx, St) ->
+    case (al_truthy(xa_gtrec_name_p(Name)) orelse
+        al_truthy(xa_str_in(Name, "list", "vec", "pvec", "pair", "tuple", "map", "future"))) of
+        true -> cov;
+        false -> case (Name =:= "pid") of
+            true -> inv;
+            false -> Tv = xa_sb_get_val(" ?tvar", St),
+            Vs = case (Tv =:= nil orelse Tv =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(Name, Tv)
+            end,
+            V = xa_nth_safe(Idx, Vs),
+            case (V =:= cov) of
+                true -> cov;
+                false -> case (V =:= contra) of
+                    true -> contra;
+                    false -> case (V =:= none) of
+                        true -> none;
+                        false -> inv
+                    end
+                end
             end
         end
     end.
 
-%% Message 18 in the generic checker: an actual term of static type `any` (unknown) where a refined newtype is
-%% expected; returns t when admissible.
+%% Pushes the arguments `args` of a `("g"/"m" name args)` term onto a polarity worklist of `(term . positive-p)` items
+%% read in polarity `pos`, by each position's variance: an invariant one both ways, a contravariant one flipped, a
+%% phantom one not at all.
+xa_nt_gref_push_g(Name, Args, Idx, Pos, St, Rem) ->
+    case al_null((is_list(Args) andalso Args =/= [])) of
+        true -> Rem;
+        false ->
+            V = xa_nt_gref_var(Name, Idx, St),
+            A = al_car(Args),
+            xa_nt_gref_push_g(
+                Name,
+                al_cdr(Args),
+                (Idx + 1),
+                Pos,
+                St,
+                case (V =:= cov) of
+                    true -> al_cons(al_cons(A, Pos), Rem);
+                    false -> case (V =:= contra) of
+                        true -> al_cons(al_cons(A, (not al_truthy(Pos))), Rem);
+                        false -> case (V =:= none) of
+                            true -> Rem;
+                            false -> [al_cons(A, true) | al_cons([A], Rem)]
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Pushes every term of the list `xs` onto a polarity worklist as an item of polarity `pos`.
+xa_nt_gref_push_pol(Xs, Pos, Rem) ->
+    case al_null((is_list(Xs) andalso Xs =/= [])) of
+        true -> Rem;
+        false -> xa_nt_gref_push_pol(al_cdr(Xs), Pos, al_cons(al_cons(al_car(Xs), Pos), Rem))
+    end.
+
+%% Refined newtype met at a positive item of the worklist `stk` of `(term . positive-p)` items, or nil. A positive
+%% position is one its holder reads a value from (the term itself, `(? T)`, union and `values` members, container
+%% elements and record fields, a function result); a function parameter flips the polarity, since the holder supplies
+%% that value, and a generic argument follows its variance (`xa-nt-gref-push-g`). Seeded positive, the walk finds where
+%% an unknown value would be read as a refined one; seeded negative, where a function inside the term expects one.
+xa_nt_gref_pol(Stk, Subst, St, N) ->
+    case ((Stk =:= nil orelse Stk =:= []) orelse (N > xa_gtyp_size_lim())) of
+        true -> nil;
+        false ->
+            D = xa_gtyp_deref(al_car(al_car(Stk)), Subst),
+            Pos = al_cdr(al_car(Stk)),
+            Rem = al_cdr(Stk),
+            case (al_truthy(Pos) andalso
+                al_truthy(xa_nt_code_p(D)) andalso
+                al_truthy(xa_nt_refined_name_p(xa_nt_code_name(D), St, nil))) of
+                true -> xa_nt_code_name(D);
+                false -> case al_null((is_list(D) andalso D =/= [])) of
+                    true -> xa_nt_gref_pol(Rem, Subst, St, (N + 1));
+                    false -> case (al_truthy(Pos) andalso
+                        al_truthy(xa_str_in(al_car(D), "g", "m")) andalso
+                        is_list(al_nth(1, D)) andalso
+                        al_truthy(xa_nt_refined_name_p(al_nth(1, D), St, nil))) of
+                        true -> al_nth(1, D);
+                        false -> case al_truthy(xa_str_in(al_car(D), "g", "m")) of
+                            true -> xa_nt_gref_pol(
+                                xa_nt_gref_push_g(al_nth(1, D), xa_nth_safe(2, D), 0, Pos, St, Rem),
+                                Subst,
+                                St,
+                                (N + 1)
+                            );
+                            false -> case (al_car(D) =:= "fn") of
+                                true -> xa_nt_gref_pol(
+                                    al_cons(al_cons(xa_nth_safe(2, D), Pos), xa_nt_gref_push_pol(xa_nth_safe(1, D), (not al_truthy(Pos)), Rem)),
+                                    Subst,
+                                    St,
+                                    (N + 1)
+                                );
+                                false -> case al_truthy(xa_str_in(al_car(D), "or", "values")) of
+                                    true -> xa_nt_gref_pol(xa_nt_gref_push_pol(xa_nth_safe(1, D), Pos, Rem), Subst, St, (N + 1));
+                                    false -> case (al_car(D) =:= "h") of
+                                        true -> xa_nt_gref_pol(xa_nt_gref_push_pol(xa_nth_safe(2, D), Pos, Rem), Subst, St, (N + 1));
+                                        false -> case al_truthy(xa_str_in(al_car(D), "?", "u")) of
+                                            true -> xa_nt_gref_pol(xa_nt_gref_push_pol(al_cdr(D), Pos, Rem), Subst, St, (N + 1));
+                                            false -> case (al_car(D) =:= "vn") of
+                                                true -> xa_nt_gref_pol(al_cons(al_cons(xa_nth_safe(2, D), Pos), Rem), Subst, St, (N + 1));
+                                                false -> xa_nt_gref_pol(Rem, Subst, St, (N + 1))
+                                            end
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Refined newtype read at a positive position of term `t0` (an unknown value flowing into `t0` would be read there as a
+%% refined one), or nil.
+xa_nt_gref_pos(T0, Subst, St) ->
+    xa_nt_gref_pol([al_cons(T0, true)], Subst, St, 0).
+
+%% Refined newtype a function held inside term `t0` expects as an argument (once `t0` is widened to `any`, a bare
+%% container or a bare `fn`, any value could be passed there), or nil.
+xa_nt_gref_neg(T0, Subst, St) ->
+    xa_nt_gref_pol([[T0]], Subst, St, 0).
+
+%% True for a bare container or `fn` name, a type that stands for every instance of its shape (its positions unknown).
+xa_nt_gref_bare_name_p(D) ->
+    case is_list(D) of
+        true ->
+            xa_str_in(D, "vec", "list", "pvec", "pair", "tuple", "map", "fn", "future");
+        false -> nil
+    end.
+
+%% True when bare container or `fn` name `da` (an actual standing for every instance, its positions unknown) meets an
+%% expected instance `dk` of a shape it may hold: `vec` or `tuple` against `(vec T)`, `(tuple ...)`, `(vec T N)` or a
+%% vector literal, a bare `pair` or `list` against `(list T)` or `(pair A B)`, `map` against `(map K V)` or a record,
+%% `fn` against a function type.
+xa_nt_gref_bare_p(Da, Dk) ->
+    case (al_truthy(xa_str_in(al_car(Dk), "g", "m")) andalso al_truthy(xa_str_in(Da, "pair", "list"))) of
+        true -> xa_str_in(al_nth(1, Dk), "pair", "list");
+        false -> case (al_truthy(xa_str_in(al_car(Dk), "g", "m")) andalso al_truthy(xa_str_in(Da, "vec", "tuple"))) of
+            true -> xa_str_in(al_nth(1, Dk), "vec", "tuple");
+            false -> case (al_truthy(xa_str_in(al_car(Dk), "g", "m")) andalso (Da =:= "map")) of
+                true -> case (al_nth(1, Dk) =:= "map") of
+                    AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                    _ ->
+                        xa_gtrec_name_p(al_nth(1, Dk))
+                end;
+                false -> case al_truthy(xa_str_in(al_car(Dk), "g", "m")) of
+                    true -> (Da =:= al_nth(1, Dk));
+                    false -> case (al_car(Dk) =:= "fn") of
+                        true -> (Da =:= "fn");
+                        false -> case (al_car(Dk) =:= "vn") of
+                            true -> xa_str_in(Da, "vec", "tuple");
+                            false -> case (al_car(Dk) =:= "h") of
+                                true -> (Da =:= al_nth(1, Dk));
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Refined newtype the flow of actual `da` into expected `dk` exposes at their top, or nil: an unknown actual (`any`,
+%% or a bare name standing for every instance of `dk`'s shape) where `dk` reads a refined value, or a known actual
+%% widened to `any` or a bare name while a function it holds expects a refined argument.
+xa_nt_gref_leaf(Da, Dk, Subst, St) ->
+    case (Da =:= nil orelse Da =:= []) of
+        true -> case (Dk =:= nil orelse Dk =:= []) of
+            true -> nil;
+            false -> xa_nt_gref_pos(Dk, Subst, St)
+        end;
+        false -> case (Dk =:= nil orelse Dk =:= []) of
+            true -> case (is_list(Da) andalso Da =/= []) of
+                true -> xa_nt_gref_neg(Da, Subst, St);
+                false -> nil
+            end;
+            false -> case ((is_list(Da) andalso Da =/= []) andalso al_truthy(xa_nt_gref_bare_name_p(Dk))) of
+                true -> xa_nt_gref_neg(Da, Subst, St);
+                false -> case (is_list(Da) andalso
+                    (is_list(Dk) andalso Dk =/= []) andalso
+                    al_truthy(xa_nt_gref_bare_p(Da, Dk))) of
+                    true -> xa_nt_gref_pos(Dk, Subst, St);
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Refined newtype the flow of actual term `ta` into expected term `tk` lets an unknown value reach, or nil, checked at
+%% the top and at every position the two terms share (`xa-nt-gref-step`), so no unknown value reaches a refined newtype
+%% through a container element, record field, union member, option or function result, nor through the parameter of a
+%% function once the function is widened. Worklist of `(actual . expected)` pairs.
+xa_nt_gref_hole(Stk, Subst, St, N) ->
+    case ((Stk =:= nil orelse Stk =:= []) orelse (N > xa_gtyp_size_lim())) of
+        true -> nil;
+        false ->
+            Da = xa_gtyp_deref(al_car(al_car(Stk)), Subst),
+            Dk = xa_gtyp_deref(al_cdr(al_car(Stk)), Subst),
+            Hit = xa_nt_gref_leaf(Da, Dk, Subst, St),
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> xa_nt_gref_hole(xa_nt_gref_step(Da, Dk, Subst, St, al_cdr(Stk)), Subst, St, (N + 1));
+                false -> Hit
+            end
+    end.
+
+%% Worklist step of `xa-nt-gref-hole` for known terms `da` (actual) and `dk` (expected): pushes the `(actual . expected)`
+%% pairs of the positions they share in the direction values flow. A function parameter and a contravariant generic
+%% argument flow from the expected side into the actual one, so their pairs are swapped; an actual union meets the
+%% expected type with every member, and an expected union every member with the actual (the value may be read as any).
+xa_nt_gref_step(Da, Dk, Subst, St, Rem) ->
+    case al_null((is_list(Dk) andalso Dk =/= [])) of
+        true -> Rem;
+        false -> case (al_car(Dk) =:= "?") of
+            true -> al_cons(al_cons(case ((is_list(Da) andalso Da =/= []) andalso (al_car(Da) =:= "?")) of
+    true -> al_nth(1, Da);
+    false -> Da
+end, al_nth(1, Dk)), Rem);
+            false -> case ((is_list(Da) andalso Da =/= []) andalso (al_car(Da) =:= "or")) of
+                true -> xa_nt_gref_each(al_nth(1, Da), Dk, Rem);
+                false -> case (al_car(Dk) =:= "or") of
+                    true -> xa_nt_gref_to_each(Da, al_nth(1, Dk), Rem);
+                    false -> case al_null((is_list(Da) andalso Da =/= [])) of
+                        true -> Rem;
+                        false -> case (al_car(Da) =:= "?") of
+                            true -> al_cons(al_cons(al_nth(1, Da), Dk), Rem);
+                            false -> case (al_truthy(xa_gtrec_term_p(Da)) andalso al_truthy(xa_gtrec_term_p(Dk))) of
+                                true -> xa_nt_gref_rec_pairs(Da, Dk, Subst, Rem);
+                                false -> case (al_truthy(xa_str_in(al_car(Da), "g", "m")) andalso
+                                    al_truthy(xa_str_in(al_car(Dk), "g", "m")) andalso
+                                    (al_nth(1, Da) =:= al_nth(1, Dk))) of
+                                    true -> xa_nt_gref_zip_g(al_nth(1, Dk), xa_nth_safe(2, Da), xa_nth_safe(2, Dk), 0, St, Rem);
+                                    false -> case ((al_car(Da) =:= "fn") andalso (al_car(Dk) =:= "fn")) of
+                                        true -> al_cons(al_cons(xa_nth_safe(2, Da), xa_nth_safe(2, Dk)), xa_nt_gref_zip(xa_nth_safe(1, Dk), xa_nth_safe(1, Da), Rem));
+                                        false -> case ((al_car(Da) =:= "values") andalso (al_car(Dk) =:= "values")) of
+                                            true -> xa_nt_gref_zip(al_nth(1, Da), al_nth(1, Dk), Rem);
+                                            false -> xa_nt_gref_elems(Da, Dk, Subst, Rem)
+                                        end
+                                    end
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Pushes the argument pairs of two applications of one generic `name` in their flow direction: a covariant argument
+%% `(a . k)`, a contravariant one `(k . a)`, an invariant one both ways, a phantom one neither.
+xa_nt_gref_zip_g(Name, As, Ks, Idx, St, Rem) ->
+    case (al_null((is_list(As) andalso As =/= [])) orelse al_null((is_list(Ks) andalso Ks =/= []))) of
+        true -> Rem;
+        false ->
+            V = xa_nt_gref_var(Name, Idx, St),
+            xa_nt_gref_zip_g(
+                Name,
+                al_cdr(As),
+                al_cdr(Ks),
+                (Idx + 1),
+                St,
+                case (V =:= cov) of
+                    true -> al_cons(al_cons(al_car(As), al_car(Ks)), Rem);
+                    false -> case (V =:= contra) of
+                        true -> al_cons(al_cons(al_car(Ks), al_car(As)), Rem);
+                        false -> case (V =:= none) of
+                            true -> Rem;
+                            false -> [al_cons(al_car(As), al_car(Ks)) | al_cons(al_cons(al_car(Ks), al_car(As)), Rem)]
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Field pairs of two record terms by key, over their flattened views: a shared key pairs its two field types, and a
+%% key only the expected record has meets `any` when the actual record is open (its other fields are unknown).
+xa_nt_gref_rec_pairs(Da, Dk, Subst, Rem) ->
+    Fa = xa_gtrec_flat(Da, Subst),
+    Fk = xa_gtrec_flat(Dk, Subst),
+    C = xa_gtrec_cmp(xa_gtrec_f_fields(Fa), xa_gtrec_f_fields(Fk), true, nil, nil, nil),
+    xa_gtrec_push_pairs(
+        al_nth(1, C),
+        case (al_truthy(al_nth(1, Fa)) andalso al_null(al_nth(2, Fa))) of
+            true -> xa_nt_gref_unknown_fields(al_nth(3, C), Rem);
+            false -> Rem
+        end
+    ).
+
+%% Pushes `(any . T)` for the type `T` of every record field of `fs`.
+xa_nt_gref_unknown_fields(Fs, Rem) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> Rem;
+        false -> xa_nt_gref_unknown_fields(al_cdr(Fs), al_cons(al_cons(nil, al_nth(2, al_car(Fs))), Rem))
+    end.
+
+%% Element view of a sequence term: `("hom" T)` for one element type (`(vec T)`, `(list T)`, `(pvec T)`, a
+%% length-indexed `("vn" kind T n)`), `("pos" T1 ...)` per position (a tuple, a literal `("h" ctor (T1 ...))`), else nil.
+xa_nt_gref_seq(D) ->
+    case (al_car(D) =:= "vn") of
+        true -> ["hom", xa_nth_safe(2, D)];
+        false -> case ((al_car(D) =:= "h") andalso al_pairp(xa_nth_safe(2, D))) of
+            true -> al_cons("pos", al_nth(2, D));
+            false -> case (al_truthy(xa_str_in(al_car(D), "g", "m")) andalso
+                al_truthy(xa_str_in(al_nth(1, D), "vec", "list", "pvec")) andalso
+                al_pairp(xa_nth_safe(2, D))) of
+                true -> ["hom", al_car(al_nth(2, D))];
+                false -> case (al_truthy(xa_str_in(al_car(D), "g", "m")) andalso
+                    (al_nth(1, D) =:= "tuple") andalso
+                    al_pairp(xa_nth_safe(2, D))) of
+                    true -> al_cons("pos", al_nth(2, D));
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% Element pairs of two known terms of different shapes the checker lets meet: a pair's head and tail against a list,
+%% a list against a pair, sequence elements against sequence elements (`xa-nt-gref-seq`: one element type feeds every
+%% slot, slots of equal count pair by position, any other slot meets the one element type), and record fields against
+%% the value type of a map, either way round.
+xa_nt_gref_elems(Da, Dk, Subst, Rem) ->
+    case (al_truthy(xa_nt_gref_app_p(Da, "pair")) andalso al_truthy(xa_nt_gref_app_p(Dk, "list"))) of
+        true -> [al_cons(al_car(al_nth(2, Da)), al_car(al_nth(2, Dk))) | al_cons(al_cons(xa_nth_safe(1, al_nth(2, Da)), Dk), Rem)];
+        false -> case (al_truthy(xa_nt_gref_app_p(Da, "list")) andalso al_truthy(xa_nt_gref_app_p(Dk, "pair"))) of
+            true -> [al_cons(al_car(al_nth(2, Da)), al_car(al_nth(2, Dk))) | al_cons(al_cons(Da, xa_nth_safe(1, al_nth(2, Dk))), Rem)];
+            false -> case (al_truthy(xa_gtrec_term_p(Da)) andalso al_truthy(xa_nt_gref_app_p(Dk, "map"))) of
+                true -> xa_nt_gref_each(
+                    xa_gtrec_field_types(xa_gtrec_f_fields(xa_gtrec_flat(Da, Subst)), nil),
+                    xa_nth_safe(1, al_nth(2, Dk)),
+                    Rem
+                );
+                false -> case (al_truthy(xa_nt_gref_app_p(Da, "map")) andalso al_truthy(xa_gtrec_term_p(Dk))) of
+                    true -> xa_nt_gref_to_each(
+                        xa_nth_safe(1, al_nth(2, Da)),
+                        xa_gtrec_field_types(xa_gtrec_f_fields(xa_gtrec_flat(Dk, Subst)), nil),
+                        Rem
+                    );
+                    false -> xa_nt_gref_seq_pairs(xa_nt_gref_seq(Da), xa_nt_gref_seq(Dk), Rem)
+                end
+            end
+        end
+    end.
+
+%% True for a `("g"/"m" name (args ...))` application of builtin container `name` with at least one argument.
+xa_nt_gref_app_p(D, Name) ->
+    case al_truthy(xa_str_in(al_car(D), "g", "m")) of
+        true ->
+            ((al_nth(1, D) =:= Name) andalso al_pairp(xa_nth_safe(2, D)));
+        false -> nil
+    end.
+
+%% Pairs the element views `sa` (actual) and `sk` (expected) of `xa-nt-gref-elems`.
+xa_nt_gref_seq_pairs(Sa, Sk, Rem) ->
+    case ((Sa =:= nil orelse Sa =:= []) orelse (Sk =:= nil orelse Sk =:= [])) of
+        true -> Rem;
+        false -> case (al_car(Sk) =:= "hom") of
+            true -> xa_nt_gref_each(al_cdr(Sa), al_nth(1, Sk), Rem);
+            false -> case (al_car(Sa) =:= "hom") of
+                true -> xa_nt_gref_to_each(al_nth(1, Sa), al_cdr(Sk), Rem);
+                false -> case (xa_list_len(al_cdr(Sa)) =:= xa_list_len(al_cdr(Sk))) of
+                    true -> xa_nt_gref_zip(al_cdr(Sa), al_cdr(Sk), Rem);
+                    false -> Rem
+                end
+            end
+        end
+    end.
+
+%% Pushes `(a . k)` for every actual term `a` of `as` against expected term `k` onto `rem`.
+xa_nt_gref_each(As, K, Rem) ->
+    case al_null((is_list(As) andalso As =/= [])) of
+        true -> Rem;
+        false -> xa_nt_gref_each(al_cdr(As), K, al_cons(al_cons(al_car(As), K), Rem))
+    end.
+
+%% Pushes `(a . k)` for actual term `a` against every expected term `k` of `ks` onto `rem`.
+xa_nt_gref_to_each(A, Ks, Rem) ->
+    case al_null((is_list(Ks) andalso Ks =/= [])) of
+        true -> Rem;
+        false -> xa_nt_gref_to_each(A, al_cdr(Ks), al_cons(al_cons(A, al_car(Ks)), Rem))
+    end.
+
+%% Pushes the pairs of two term lists, position by position, onto `rem`.
+xa_nt_gref_zip(As, Ks, Rem) ->
+    case (al_null((is_list(As) andalso As =/= [])) orelse al_null((is_list(Ks) andalso Ks =/= []))) of
+        true -> Rem;
+        false -> xa_nt_gref_zip(al_cdr(As), al_cdr(Ks), al_cons(al_cons(al_car(As), al_car(Ks)), Rem))
+    end.
+
+%% Message 18 in the generic checker: an actual term `ta` flowing into expected term `tk` lets a value of static type
+%% `any` reach a refined newtype (`xa-nt-gref-hole`: directly, at a position the terms share, or through the parameter
+%% of a function widened to `any`, a bare `fn` or an `any` parameter); returns t when admissible.
 xa_nt_gchk_refined(Ta, Tk, State, Dyn) ->
-    St = al_at(State, 3),
-    case ((St =:= nil orelse St =:= []) orelse
-        al_null(xa_sb_has_p(" ?nt", St)) orelse
-        (not al_null(xa_gtyp_deref(Ta, al_car(Dyn))))) of
+    xa_nt_gchk_refined_in(Ta, Tk, al_at(State, 3), al_car(Dyn)).
+
+%% `xa-nt-gchk-refined` over symbol table `st` and substitution `subst` (the typed-match analysis holds no state).
+xa_nt_gchk_refined_in(Ta, Tk, St, Subst) ->
+    case ((St =:= nil orelse St =:= []) orelse al_null(xa_sb_has_p(" ?nt", St))) of
         true -> true;
         false ->
-            N = xa_nt_grefined_name(xa_gtyp_deref(Tk, al_car(Dyn)), Dyn, St),
+            N = xa_nt_gref_hole([al_cons(Ta, Tk)], Subst, St, 0),
             case (N =:= nil orelse N =:= []) of
                 true -> true;
-                false -> error(("Type error: a value of type any cannot flow into refined newtype " ++ (N ++ ("; construct it with make-" ++ N))))
+                false ->
+                    Mp = xa_split_mod_prefix(N),
+                    error(("Type error: a value of type any cannot flow into refined newtype " ++ (N ++ ("; construct it with " ++ (al_car(Mp) ++ ("make-" ++ al_cdr(Mp)))))))
             end
     end.
 
@@ -1616,6 +2048,14 @@ xa_nt_gchk_refined_args(Args, Exps, State, Dyn) ->
         true -> true;
         false -> _R = xa_nt_gchk_refined(al_car(Args), al_car(Exps), State, Dyn),
         xa_nt_gchk_refined_args(al_cdr(Args), al_cdr(Exps), State, Dyn)
+    end.
+
+%% `xa-nt-gchk-refined` of every actual term of `args` against an `any` parameter (a call to an all-`any` signature).
+xa_nt_gchk_refined_unk(Args, State, Dyn) ->
+    case al_null((is_list(Args) andalso Args =/= [])) of
+        true -> true;
+        false -> _R = xa_nt_gchk_refined(al_car(Args), nil, State, Dyn),
+        xa_nt_gchk_refined_unk(al_cdr(Args), State, Dyn)
     end.
 
 %% Message 12 for a newtype predicate read as a value (a bare symbol not bound locally); returns t otherwise.
@@ -1734,7 +2174,7 @@ xa_nt_gchk_call(Hn, Argc, ArgVals, State, Dyn) ->
                 xa_nt_geq_code(al_car(ArgVals), Dyn, St),
                 xa_nt_geq_code(al_nth(1, ArgVals), Dyn, St)
             );
-            false -> case ((Argc =:= 2) andalso (Hn =:= "apply")) of
+            false -> case ((Argc =:= 2) andalso ((Hn =:= "apply") orelse (Hn =:= "spawn"))) of
                 true -> xa_nt_gchk_apply(al_car(ArgVals), al_nth(1, ArgVals), State, Dyn);
                 false -> case ((Argc > 0) andalso
                     al_truthy(xa_nt_coll_op_p(Hn)) andalso
@@ -1757,21 +2197,35 @@ xa_nt_gchk_call(Hn, Argc, ArgVals, State, Dyn) ->
         end
     end.
 
-%% Message 18 for `(apply f xs)`: an argument list whose element type is unknown cannot feed a refined newtype
-%% parameter of `f`.
+%% Message 18 for `(apply f xs)` and `(spawn f xs)`: an argument list element of unknown type cannot feed a refined
+%% newtype parameter of `f`. A heterogeneous list type records its distinct element types, not their positions, so
+%% each of them is checked against every parameter; one with no recorded elements holds unknown ones.
 xa_nt_gchk_apply(Ft, Lt, State, Dyn) ->
     Df = xa_gtyp_deref(Ft, al_car(Dyn)),
     Dl = xa_gtyp_deref(Lt, al_car(Dyn)),
-    El = case ((is_list(Dl) andalso Dl =/= []) andalso
+    Els = case ((is_list(Dl) andalso Dl =/= []) andalso
         (al_car(Dl) =:= "g") andalso
         al_pairp(al_cdr(al_cdr(Dl))) andalso
         al_pairp(al_nth(2, Dl))) of
-        true -> al_car(al_nth(2, Dl));
-        false -> nil
+        true -> [al_car(al_nth(2, Dl))];
+        false -> case ((is_list(Dl) andalso Dl =/= []) andalso
+            (al_car(Dl) =:= "h") andalso
+            al_pairp(xa_nth_safe(2, Dl))) of
+            true -> al_nth(2, Dl);
+            false -> [nil]
+        end
     end,
     case ((is_list(Df) andalso Df =/= []) andalso (al_car(Df) =:= "fn") andalso al_pairp(al_cdr(Df))) of
-        true -> xa_nt_gchk_refined_all(El, al_nth(1, Df), State, Dyn);
+        true -> xa_nt_gchk_refined_els(Els, al_nth(1, Df), State, Dyn);
         false -> true
+    end.
+
+%% `xa-nt-gchk-refined-all` of every possible element type of `els` against the parameter types `exps`.
+xa_nt_gchk_refined_els(Els, Exps, State, Dyn) ->
+    case al_null((is_list(Els) andalso Els =/= [])) of
+        true -> true;
+        false -> _R = xa_nt_gchk_refined_all(al_car(Els), Exps, State, Dyn),
+        xa_nt_gchk_refined_els(al_cdr(Els), Exps, State, Dyn)
     end.
 
 %% `xa-nt-gchk-refined` of one actual term against every expected term of a list.

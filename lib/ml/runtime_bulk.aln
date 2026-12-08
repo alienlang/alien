@@ -19,7 +19,7 @@
           DlBuf dlbuf-cap dlbuf-fd rt-dl-buf-alloc rt-dl-buf-free rt-download-multi-into!
           UlBuf ulbuf-fd ulbuf-cap rt-ul-buf-alloc rt-ul-buf-free rt-ul-buf-fd rt-ul-buf-cap rt-ul-buf-live?
           UlSpec make-ulspec ulspec-dtype ulspec-numel ulspec-off ulspec-bytes rt-ul-plan-offsets
-          rt-ul-buf-stage-bytes! rt-ul-buf-stage-u8-vec! rt-ul-buf-stage-f32-vec! rt-ul-buf-stage-i64-vec!
+          rt-ul-buf-stage-bytes! rt-ul-buf-stage-u8-vec! rt-ul-buf-stage-f32-vec! rt-ul-buf-stage-i64-vec! rt-ul-buf-stage-i32-vec!
           rt-upload-multi-from! rt-upload-multi-into-from! rt-upload-multi-into-from-overlap!
           rt-download-multi-into-async! rt-download-multi-into-wait! rt-bulk-pipeline-step!
           rt-plan-run-async! rt-bulk-run-ul-dl! rt-bulk-pipeline-step-async! rt-bulk-pipeline-drain!)
@@ -740,6 +740,19 @@
             ((fx= (fd-pwrite (ulbuf-fd b) (bytes-from-tvec v 0 n) foff) nbytes)
              (r/Ok nbytes))
             (t (r/Err "could not write staged i64-vec into upload buffer")))))))
+
+  ;; Stage a packed i32-vec (native i32 TBE indices / offsets: half the i64 upload bytes) at MLB1 frame byte offset off.
+  (def rt-ul-buf-stage-i32-vec! ((b UlBuf) (off i64) (v i32-vec)) -> (r/Result i64 str) (!fs !fs-ro)
+    (let* ((n (i32-vec-len v))
+           (nbytes (if (fx> n 16777216) (fx+ (frame-cap) 1) (fx* n 4))))
+      (match (ul-check-range b off nbytes)
+        ((r/Err e) (r/Err e))
+        ((r/Ok foff)
+          (cond
+            ((fx= nbytes 0) (r/Ok 0))
+            ((fx= (fd-pwrite (ulbuf-fd b) (bytes-from-tvec v 0 n) foff) nbytes)
+             (r/Ok nbytes))
+            (t (r/Err "could not write staged i32-vec into upload buffer")))))))
 
   ;; Validate staged UlSpec entries against cap and MLB1 alignment, building the descriptor table.
   (def- ul-header-loop ((xs (list UlSpec)) (hs (list i64)) (into bool) (end i64) (cap i64) (acc (list str)))

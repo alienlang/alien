@@ -1,0 +1,259 @@
+;;; lib/os_boot_policy.aln -- AOSI1 validation (Section 9.1) and the bundle policy-join checks (Section 5.3)
+;;;
+;;; A pure leaf linked into host tooling (the release builder) and into the kernel on every profile that boots a
+;;; policy at run time. It judges a decoded InitPolicy against the facts of its release: the AOSU1 app ids, whether
+;;; the profile has A/B slots, the release's trial_deadline_ms and the board's qualified budget F. Every refusal is
+;;; ERR_ARG. Rules that need a companion subsystem's certified rows (the AlienNet update row shape and the
+;;; pre-mount closure over HW-HAL device rows) are not decided here: a non-zero update_grant_id is refused until
+;;; the AOSN1 row check exists, which is fail-closed for v1 (whose native backends require 0).
+
+(module os_boot_policy
+  (import result :as res)
+  (import os_sys :as sys)
+  (import os_boot_codec :as bc)
+  (export PolicyEnv make-policyenv policyenv-app-ids policyenv-ab policyenv-trial-deadline-ms policyenv-board-f-ms
+          bpk-policy-dom-ok-p bpk-policy-critical-chain-ms bpk-policy-wire-size bpk-policy-validate bpk-policy-load bpk-policy-join)
+
+  ;; The release facts a policy is judged against.
+  (struct PolicyEnv (app-ids (list str)) (ab bool) (trial-deadline-ms i64) (board-f-ms i64))
+
+  ;; An ERR_ARG result.
+  (def- refuse ((detail str)) -> (res/Result any str)
+    (res/Err (sys/os-err "ERR_ARG" detail)))
+
+  ;; A service dom_id is drawn from the AlienFS registry 3..13, the desktop ids 14 and 16, or the HW-HAL ids
+  ;; 32..47 (never 15 or a reserved id).
+  (def bpk-policy-dom-ok-p ((d i64)) -> bool
+    (or (and (fx>= d 3) (fx<= d 13)) (fx= d 14) (fx= d 16) (and (fx>= d 32) (fx<= d 47))))
+
+  ;; The service with dom_id d, if any.
+  (def- svc-of ((vs (list bc/ServiceSpec)) (d i64)) -> (? bc/ServiceSpec)
+    (cond
+      ((null vs) nil)
+      ((fx= (bc/servicespec-dom-id (car vs)) d) (car vs))
+      (t (svc-of (cdr vs) d))))
+
+  ;; The service whose name is n, if any.
+  (def- svc-named ((vs (list bc/ServiceSpec)) (n str)) -> (? bc/ServiceSpec)
+    (cond
+      ((null vs) nil)
+      ((equal (bc/servicespec-name (car vs)) n) (car vs))
+      (t (svc-named (cdr vs) n))))
+
+  ;; Number of services whose app_id is a.
+  (def- count-app ((vs (list bc/ServiceSpec)) (a str) (n i64)) -> i64
+    (if (null vs) n (count-app (cdr vs) a (if (equal (bc/servicespec-app-id (car vs)) a) (fx+ n 1) n))))
+
+  ;; True when x is in xs.
+  (def- mem-str-p ((x str) (xs (list str))) -> bool
+    (and (not (null xs)) (or (equal x (car xs)) (mem-str-p x (cdr xs)))))
+
+  ;; True when d is in ds.
+  (def- mem-int-p ((d i64) (ds (list i64))) -> bool
+    (and (not (null ds)) (or (fx= d (car ds)) (mem-int-p d (cdr ds)))))
+
+  ;; The canonical AOSI1 wire size of a policy, computed without encoding it (B.5 row sizes).
+  (def bpk-policy-wire-size ((p bc/InitPolicy)) -> i64
+    (fx+ (fx+ 10 (svc-bytes (bc/initpolicy-services p) 0))
+         (fx+ (fx+ 17 (fsc-bytes (bc/initpolicy-fs-ceilings p) 2))
+              (fx+ (fx+ 2 (fx* 6 (len (bc/initpolicy-net-ceilings p))))
+                   (fx+ (ipcc-bytes (bc/initpolicy-ipc-ceilings p) 2) (fx+ 2 (fx* 8 (len (bc/initpolicy-ks-ceilings p)))))))))
+
+  ;; Bytes of the service rows.
+  (def- svc-bytes ((vs (list bc/ServiceSpec)) (acc i64)) -> i64
+    (if (null vs)
+        acc
+      (svc-bytes (cdr vs) (fx+ acc (fx+ (fx+ 48 (len (bc/servicespec-name (car vs))))
+                                         (fx+ (len (bc/servicespec-app-id (car vs))) (fx* 8 (len (bc/servicespec-requires (car vs))))))))))
+
+  ;; Bytes of the AlienFS ceiling rows (counted list).
+  (def- fsc-bytes ((cs (list bc/FsCeiling)) (acc i64)) -> i64
+    (if (null cs) acc (fsc-bytes (cdr cs) (fx+ acc (fx+ 30 (len (bc/fsceiling-space-name (car cs))))))))
+
+  ;; Bytes of the IPC ceiling rows (counted list).
+  (def- ipcc-bytes ((cs (list bc/IpcCeiling)) (acc i64)) -> i64
+    (if (null cs) acc (ipcc-bytes (cdr cs) (fx+ acc (fx+ 5 (len (bc/ipcceiling-service (car cs))))))))
+
+  ;; True when dom_ids are pairwise distinct (a compile-time policy need not come from the strict decoder).
+  (def- ids-unique-p ((vs (list bc/ServiceSpec))) -> bool
+    (or (null vs)
+        (and (null (svc-of (cdr vs) (bc/servicespec-dom-id (car vs)))) (ids-unique-p (cdr vs)))))
+
+  ;; True when services are strictly ascending by dom_id.
+  (def- ids-ascending-p ((vs (list bc/ServiceSpec)) (prev i64)) -> bool
+    (or (null vs) (and (fx> (bc/servicespec-dom-id (car vs)) prev) (ids-ascending-p (cdr vs) (bc/servicespec-dom-id (car vs))))))
+
+  ;; True when names are pairwise distinct (quadratic; at most a few dozen services).
+  (def- names-unique-p ((vs (list bc/ServiceSpec))) -> bool
+    (or (null vs)
+        (and (null (svc-named (cdr vs) (bc/servicespec-name (car vs)))) (names-unique-p (cdr vs)))))
+
+  ;; The per-service field rules of Section 9.1 (v1 values and the root domains of the supervisor roots).
+  (def- svc-fields-ok-p ((v bc/ServiceSpec)) -> bool
+    (and (bpk-policy-dom-ok-p (bc/servicespec-dom-id v)) (fx>= (len (bc/servicespec-name v)) 1)
+         (bc/bpk-printable-p (bc/servicespec-name v)) (fx= (bc/servicespec-source-kind v) 1)
+         (bc/bpk-app-id-p (bc/servicespec-app-id v)) (in-p (bc/servicespec-policy v) 0 2) (in-p (bc/servicespec-crit v) 0 1)
+         (fx= (bc/servicespec-session-scope v) 0) (in-p (bc/servicespec-isolation v) 0 2)
+         (in-p (bc/servicespec-max-restarts v) 0 1000) (in-p (bc/servicespec-window-ms v) 1 4294967295)
+         (in-p (bc/servicespec-watchdog-ms v) 0 4294967295) (in-p (bc/servicespec-max-frames v) 0 4294967295)
+         (in-p (bc/servicespec-max-caps v) 0 65535) (fx<= (len (bc/servicespec-name v)) 65535)
+         (fx<= (len (bc/servicespec-requires v)) 65535) (strictly-ascending-p (bc/servicespec-requires v) -1)
+         (fx>= (bc/servicespec-backoff-base-ms v) 1) (fx<= (bc/servicespec-backoff-base-ms v) (bc/servicespec-backoff-max-ms v))
+         (fx<= (bc/servicespec-backoff-max-ms v) 4294967295) (in-p (bc/servicespec-ready-deadline-ms v) 1 4294967295)
+         (in-p (bc/servicespec-sinks-cap v) 0 63)))
+
+  ;; True when xs is strictly ascending (a canonical requires list: sorted, no duplicate edge).
+  (def- strictly-ascending-p ((xs (list i64)) (prev i64)) -> bool
+    (or (null xs) (and (fx> (car xs) prev) (strictly-ascending-p (cdr xs) (car xs)))))
+
+  ;; True when lo <= x <= hi.
+  (def- in-p ((x i64) (lo i64) (hi i64)) -> bool
+    (and (fx>= x lo) (fx<= x hi)))
+
+  ;; The first service violating the field rules, if any.
+  (def- bad-field ((vs (list bc/ServiceSpec))) -> (? bc/ServiceSpec)
+    (cond
+      ((null vs) nil)
+      ((svc-fields-ok-p (car vs)) (bad-field (cdr vs)))
+      (t (car vs))))
+
+  ;; True when every requires edge names another service of the policy (closed, no self edge).
+  (def- closed-p ((all (list bc/ServiceSpec)) (vs (list bc/ServiceSpec))) -> bool
+    (or (null vs)
+        (and (reqs-in-p all (bc/servicespec-requires (car vs)) (bc/servicespec-dom-id (car vs))) (closed-p all (cdr vs)))))
+
+  ;; Every required dom of a service is a different service of all.
+  (def- reqs-in-p ((all (list bc/ServiceSpec)) (rs (list i64)) (self i64)) -> bool
+    (or (null rs) (and (not (fx= (car rs) self)) (not (null (svc-of all (car rs)))) (reqs-in-p all (cdr rs) self))))
+
+  ;; The memoized longest ready_deadline_ms sum along a requires chain from dom d: (value . memo), value -1 on a
+  ;; cycle or a missing service. stack holds the doms of the current DFS path; memo holds (dom . value) for every
+  ;; finished dom, so each service is expanded once (O(V * (V + E)) with list lookups, V <= 29 after validation).
+  (def- lp ((all (list bc/ServiceSpec)) (d i64) (stack (list i64)) (memo (list (pair i64 i64)))) -> (pair i64 (list (pair i64 i64)))
+    (let ((hit (memo-get memo d)))
+      (cond
+        ((fx>= hit 0) (cons hit memo))
+        ((mem-int-p d stack) (cons -1 memo))
+        (t (let ((v (svc-of all d)))
+             (if (null v)
+                 (cons -1 memo)
+               (let ((r (lp-reqs all (bc/servicespec-requires v) (cons d stack) memo 0)))
+                 (if (fx< (car r) 0)
+                     r
+                   (let ((val (fx+ (car r) (bc/servicespec-ready-deadline-ms v))))
+                     (cons val (cons (cons d val) (cdr r))))))))))))
+
+  ;; The largest lp over the doms rs: (best . memo), -1 as soon as one chain fails.
+  (def- lp-reqs ((all (list bc/ServiceSpec)) (rs (list i64)) (stack (list i64)) (memo (list (pair i64 i64))) (best i64))
+    -> (pair i64 (list (pair i64 i64)))
+    (if (null rs)
+        (cons best memo)
+      (let ((r (lp all (car rs) stack memo)))
+        (if (fx< (car r) 0) r (lp-reqs all (cdr rs) stack (cdr r) (if (fx> (car r) best) (car r) best))))))
+
+  ;; The memoized value of d, or -1.
+  (def- memo-get ((memo (list (pair i64 i64))) (d i64)) -> i64
+    (cond
+      ((null memo) -1)
+      ((fx= (car (car memo)) d) (cdr (car memo)))
+      (t (memo-get (cdr memo) d))))
+
+  ;; Run lp from every service (shared memo): (largest value over the critical services . all acyclic).
+  (def- graph-scan ((all (list bc/ServiceSpec)) (vs (list bc/ServiceSpec)) (memo (list (pair i64 i64))) (best i64))
+    -> (pair i64 bool)
+    (if (null vs)
+        (cons best t)
+      (let ((r (lp all (bc/servicespec-dom-id (car vs)) nil memo)))
+        (cond
+          ((fx< (car r) 0) (cons -1 nil))
+          ((and (fx= (bc/servicespec-crit (car vs)) 1) (fx> (car r) best)) (graph-scan all (cdr vs) (cdr r) (car r)))
+          (t (graph-scan all (cdr vs) (cdr r) best))))))
+
+  ;; L of the health budget: the largest ready_deadline_ms sum along any requires chain of the critical closure
+  ;; (chains start at critical services and follow requires), or -1 when the graph has a cycle or a missing service.
+  (def bpk-policy-critical-chain-ms ((p bc/InitPolicy)) -> i64
+    (let ((r (graph-scan (bc/initpolicy-services p) (bc/initpolicy-services p) nil 0)))
+      (if (cdr r) (car r) -1)))
+
+  ;; True when some service is critical.
+  (def- any-crit-p ((vs (list bc/ServiceSpec))) -> bool
+    (and (not (null vs)) (or (fx= (bc/servicespec-crit (car vs)) 1) (any-crit-p (cdr vs)))))
+
+  ;; True when every service app_id is a SYSTEM-APP listed in the release.
+  (def- apps-listed-p ((vs (list bc/ServiceSpec)) (ids (list str))) -> bool
+    (or (null vs) (and (mem-str-p (bc/servicespec-app-id (car vs)) ids) (apps-listed-p (cdr vs) ids))))
+
+  ;; Validate a decoded policy (Section 9.1) against its release facts; the policy is returned on success. The
+  ;; per-field rules run first, then the count bound (at most the 29 legal dom ids), id and name uniqueness and
+  ;; closure, and only then the memoized graph scan for cycles and the health-budget bound L.
+  (def bpk-policy-validate ((p bc/InitPolicy) (env PolicyEnv)) -> (res/Result bc/InitPolicy str)
+    (let* ((vs (bc/initpolicy-services p)) (bad (bad-field vs)))
+      (cond
+        ((and (null vs) (policyenv-ab env)) (refuse "an A/B profile needs a critical service"))
+        ((not (null bad)) (refuse (cat "AOSI1 service field out of range: dom " (str (bc/servicespec-dom-id bad)))))
+        ((fx> (len vs) 29) (refuse "AOSI1 has more services than legal dom_ids"))
+        ((fx> (bpk-policy-wire-size p) 65536) (refuse "AOSI1 would exceed its 65,536-byte wire cap"))
+        ((not (ids-unique-p vs)) (refuse "AOSI1 service dom_ids are not unique"))
+        ((not (ids-ascending-p vs -1)) (refuse "AOSI1 services are not in ascending dom_id order (the canonical AOSI1 order)"))
+        ((not (names-unique-p vs)) (refuse "AOSI1 service names are not unique"))
+        ((not (closed-p vs vs)) (refuse "AOSI1 requires is not closed"))
+        (t (validate-graph p env (bpk-policy-critical-chain-ms p))))))
+
+  ;; The rules after the field and closure checks, with L computed (-1 on a cycle).
+  (def- validate-graph ((p bc/InitPolicy) (env PolicyEnv) (l i64)) -> (res/Result bc/InitPolicy str)
+    (let ((vs (bc/initpolicy-services p)))
+      (cond
+        ((fx< l 0) (refuse "AOSI1 requires has a cycle"))
+        ((and (policyenv-ab env) (not (any-crit-p vs))) (refuse "an A/B profile needs a critical service"))
+        ((not (apps-listed-p vs (policyenv-app-ids env))) (refuse "an AOSI1 app_id is not listed in AOSU1.apps"))
+        ((not (fx= (bc/initpolicy-install-classes p) 0)) (refuse "install_classes must be 0 in v1"))
+        ((not (and (null (bc/initpolicy-fs-ceilings p)) (null (bc/initpolicy-net-ceilings p))
+                   (null (bc/initpolicy-ipc-ceilings p)) (null (bc/initpolicy-ks-ceilings p))))
+         (refuse "install ceilings must be empty in v1"))
+        ((not (fx= (bc/initpolicy-update-grant-id p) 0)) (refuse "update_grant_id needs the AOSN1 update-row check"))
+        ((not (and (in-p (policyenv-board-f-ms env) 0 4294967295) (in-p (policyenv-trial-deadline-ms env) 0 4294967295)
+                   (in-p (bc/initpolicy-trial-settle-ms p) 0 4294967295) (in-p (bc/initpolicy-staging-max-bytes p) 0 4503599627370495)))
+         (refuse "board budget, deadline, trial_settle_ms or staging_max_bytes out of range"))
+        ((fx> (fx+ (fx* 2 (fx+ (bc/initpolicy-trial-settle-ms p) l)) (policyenv-board-f-ms env)) (policyenv-trial-deadline-ms env))
+         (refuse "health budget: 2 x (trial_settle_ms + L) + F exceeds trial_deadline_ms"))
+        (t (res/Ok p)))))
+
+  ;; Decode canonical AOSI1 bytes (ERR_CORRUPT on framing) and validate them (ERR_ARG on policy).
+  (def bpk-policy-load ((w str) (env PolicyEnv)) -> (res/Result bc/InitPolicy str)
+    (let ((d (bc/bpk-aosi1-decode w)))
+      (if (res/err-p d) d (bpk-policy-validate (res/ok-val d) env))))
+
+  ;; The policy-join stage for one bundle (Section 5.3 step 2): exactly one service runs the manifest's app_id,
+  ;; its IPC requests are in bijection with that service's requires edges (each request names the service of a
+  ;; required dom), and dom_sinks_cap equals the service's sinks_cap.
+  (def bpk-policy-join ((p bc/InitPolicy) (m bc/AppManifest)) -> (res/Result bc/AppManifest str)
+    (let* ((vs (bc/initpolicy-services p)) (a (bc/appmanifest-app-id m)) (v (svc-app vs a)))
+      (cond
+        ((not (fx= (count-app vs a 0) 1)) (refuse "the manifest app_id is not run by exactly one service"))
+        ((null v) (refuse "the manifest app_id is not run by exactly one service"))
+        ((not (fx= (bc/appmanifest-dom-sinks-cap m) (bc/servicespec-sinks-cap v))) (refuse "dom_sinks_cap differs from sinks_cap"))
+        ((not (fx= (len (bc/appmanifest-ipc m)) (len (bc/servicespec-requires v)))) (refuse "IPC requests and requires edges differ"))
+        ((not (ipc-match-p vs (bc/appmanifest-ipc m) (bc/servicespec-requires v))) (refuse "IPC requests and requires edges differ"))
+        (t (res/Ok m)))))
+
+  ;; The service running app a, if any.
+  (def- svc-app ((vs (list bc/ServiceSpec)) (a str)) -> (? bc/ServiceSpec)
+    (cond
+      ((null vs) nil)
+      ((equal (bc/servicespec-app-id (car vs)) a) (car vs))
+      (t (svc-app (cdr vs) a))))
+
+  ;; Every IPC request names the service of a required dom, each required dom matched at most once (with equal counts
+  ;; this is a bijection even for directly built, non-canonical inputs).
+  (def- ipc-match-p ((vs (list bc/ServiceSpec)) (is (list bc/IpcRequest)) (reqs (list i64))) -> bool
+    (or (null is)
+        (let ((t1 (svc-named vs (bc/ipcrequest-service (car is)))))
+          (and (not (null t1)) (mem-int-p (bc/servicespec-dom-id t1) reqs)
+               (ipc-match-p vs (cdr is) (remove-int (bc/servicespec-dom-id t1) reqs))))))
+
+  ;; reqs without its first occurrence of d.
+  (def- remove-int ((d i64) (reqs (list i64))) -> (list i64)
+    (cond
+      ((null reqs) nil)
+      ((fx= (car reqs) d) (cdr reqs))
+      (t (cons (car reqs) (remove-int d (cdr reqs)))))))
