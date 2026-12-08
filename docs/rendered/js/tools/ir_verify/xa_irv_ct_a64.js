@@ -648,8 +648,8 @@ function xcaStepMov(c, st, ins, idx) {
   if ((d === 31n)) {
     return [c, xcbSet(st, 31n, xcbReg(st, s)), 0n, null];
   } else if (((s === 27n) && al_truthy(xctHpRegP(xcbReg(st, 27n))))) {
-    const [c2, av] = xctHpCopy(c, idx);
-    return [c2, xcbSetVn(st, d, av, xcbFresh(idx)), 0n, null];
+    const [c2, st2] = xcbHpCopy(c, st, d, 27n, idx);
+    return [c2, st2, 0n, null];
   } else {
     return [c, xcbSetVn(st, d, xcbReg(st, s), xcbVn(st, s)), 0n, null];
   }
@@ -1974,7 +1974,7 @@ function xcaEntryState(avs) {
   const regs = xcaEntryPubLoop(0n, new Map());
   const regs2 = xcbBindArgRegs(regs, [0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n], avs);
   return [
-    mapPut(mapPut(mapPut(regs2, 27n, xctHpAv()), 28n, xcaTcAv()), 31n, xctMk(null, 0n, 0n, null, null, null, 0n)),
+    mapPut(mapPut(mapPut(regs2, 27n, xctHpEntryAv()), 28n, xcaTcAv()), 31n, xctMk(null, 0n, 0n, null, null, null, 0n)),
     [null, null, null],
     new Map(),
     new Map()

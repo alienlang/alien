@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 133 fns, 0 structs | 3 effectful]
+% [Alien pure view (erlang) | 135 fns, 0 structs | 3 effectful]
 -module(alien_mod).
--export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_tc_widen/2, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
+-export([xcb_reg/2, xcb_set/3, xcb_set_vn/4, xcb_vn/2, xcb_set_sh3/3, xcb_flags/1, xcb_set_flags/3, xcb_set_flags_x/4, xcb_set_flags_xk/5, xcb_flags_k/1, xcb_small_k/1, xcb_ub_refine/3, xcb_sp/1, xcb_slot/2, xcb_set_slot/3, xcb_set_sp/2, xcb_join_map/2, xcb_keyset/1, xcb_join/2, xcb_ser_map/1, xcb_ser/1, xcb_where/2, xcb_cc/1, xcb_decide/2, xcb_decide_vals/3, xcb_cmp_src/3, xcb_logic_src/1, xcb_arith_src/1, xcb_addr_check/5, xcb_loaded_av/5, xcb_narrow/3, xcb_load/8, xcb_span/2, xcb_span_loop/3, xcb_stack_load/4, xcb_raw_regions_p/2, xcb_idx_nn_p/2, xcb_store/8, xcb_unk_store/3, xcb_taint_slots/2, xcb_stack_store/4, xcb_idx_disp/1, xcb_fresh/1, xcb_so_imm/3, xcb_alu/3, xcb_step_alu/4, xcb_imm_add/2, xcb_off_vn/4, xcb_sgn_refine/2, xcb_vn_map/3, xcb_step_shift_k/4, xcb_step_shift_cl/4, xcb_step_cmp/4, xcb_step_flag_use/4, xcb_step_mov/4, xcb_hp_copy/5, xcb_hp_fresh_norm/5, xcb_movzx8/2, xcb_step_unary/4, xcb_step_rot/4, xcb_step_mem/4, xcb_step_rmw/4, xcb_xmm_load_w/1, xcb_xmm_store_w/1, xcb_ld_x/4, xcb_ld/9, xcb_st/8, xcb_step_stack/4, xcb_tc_key/1, xcb_tc_path_store/3, xcb_tc_path_load/4, xct_tc_widen/2, xcb_seed_tc_args/4, xct_top_like_p/1, xcb_drop_tc/1, xcb_step_global/4, xcb_step_simd/4, xcb_simd_float_p/1, xcb_fma_p/1, xcb_simd_three_p/1, xcb_simd_op_p/1, xcb_arg_avs/1, xcb_clobber/4, xcb_rt_call/4, xcb_rebase/3, xcb_user_call/6, xcb_after_call/2, xcb_add_exit/2, xcb_step_call/4, xcb_tail/4, xcb_pure_tail_p/3, xcb_step_jcc/4, xcb_edge_states/3, xcb_bnd/1, xcb_fall_facts/3, xcb_jcc_out/8, xcb_jtbl_idxs/1, xcb_step_jmp/4, xcb_step_rsp/4, xcb_step/4, xcb_propagate/3, xcb_walk/4, xcb_entry_vns/4, xcb_lbl_p/1, xcb_work_loop/2, xcb_check_pass/1, xcb_index_labels/3, xcb_frame_keys/0, xcb_run_fn/3, xcb_widen_map/1, xcb_call_fn/3, xcb_rounds/4, xcb_entry_state/1, xcb_bind_arg_regs/3, xcb_index_mir/5, xcb_check_mir/8, xcb_nreg/1, xcb_gpr_params_p/1, xcb_seed_extra_args/4, xcb_arch_ctx/2, xcb_digits/3, xcb_raw_kinds/1, xcb_raw_kinds_loop/2, xcb_read_dump/1, xcb_split_dump/1, xcb_check_form/6, xcb_opt_of/1, xcb_secret_desc/2, xcb_kind_note/2, xcb_level_missing/3, xcb_viol_lines/1, xcb_has_any/2, xcb_viol_class/1, xcb_run_dump/6, xcb_run_file/7]).
 
 %% Register accessor (an absent register is fail-closed top).
 % -spec xcb_reg(any(), integer()) -> any().
@@ -924,8 +924,8 @@ end, 0, nil};
 xcb_step_mov(C, St, Ins, Idx) ->
     Op = al_nth(0, Ins),
     case ((Op =:= 1) andalso (al_nth(2, Ins) =:= 12) andalso al_truthy(xct_hp_reg_p(xcb_reg(St, 12)))) of
-        true -> {values, C2, Av} = xct_hp_copy(C, Idx),
-        {values, C2, xcb_set_vn(St, al_nth(1, Ins), Av, xcb_fresh(Idx)), 0, nil};
+        true -> {values, C2, St2} = xcb_hp_copy(C, St, al_nth(1, Ins), 12, Idx),
+        {values, C2, St2, 0, nil};
         false -> case (Op =:= 1) of
             true -> {values, C, xcb_set_vn(St, al_nth(1, Ins), xcb_reg(St, al_nth(2, Ins)), xcb_vn(St, al_nth(2, Ins))), 0, nil};
             false -> case (Op =:= 4) of
@@ -993,6 +993,95 @@ xcb_step_mov(C, St, Ins, Idx) ->
                         end
                     end
                 end
+            end
+        end
+    end.
+
+%% Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
+%% starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
+%% the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
+%% "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+%% value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
+% -spec xcb_hp_copy(xai_cfg_map(), any(), integer(), integer(), integer()) -> any().
+xcb_hp_copy(C, St, D, Hp, Idx) ->
+    V = xcb_reg(St, Hp),
+    Vn = xcb_vn(St, Hp),
+    case (not al_truthy(xct_hp_fresh_p(V))) of
+        true -> {values, C, xcb_set_vn(St, D, xct_with_po(V, nil), Vn)};
+        false ->
+            {values, C2, Av} = xct_hp_copy(C, Idx),
+            St1 = xcb_set_vn(xcb_set_vn(St, D, Av, xcb_fresh(Idx)), Hp, xct_with_po(V, nil), Vn),
+            {values, C2, al_vec([al_at(St1, 0), al_at(St1, 1), al_at(St1, 2), al_put(al_at(St1, 3), "hpc", Vn)])}
+    end.
+
+%% Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
+%% h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
+%% and retires "hpc", as every earlier object lies below it; any other new hp value is stale, so no later copy of it is
+%% field-tracked. A direct call keeps the callee's exit value, whose own steps were judged the same way; an hp value
+%% left without a value number (a call clears the block-local map) gets "c<idx>", so a later bump is still recognized.
+% -spec xcb_hp_fresh_norm(xai_cfg_map(), any(), any(), any(), integer()) -> any().
+xcb_hp_fresh_norm(C, St0, St, Ins, Idx) ->
+    A64P = (maps:get("arch", C, nil) =:= "a64"),
+    Hp = case al_truthy(A64P) of
+        true -> 27;
+        false -> 12
+    end,
+    V0 = maps:get(Hp, al_at(St0, 0), nil),
+    V = case (St =:= nil orelse St =:= []) of
+        true -> nil;
+        false -> maps:get(Hp, al_at(St, 0), nil)
+    end,
+    case ((V =:= nil orelse V =:= []) orelse (not al_truthy(xct_hp_reg_p(V)))) of
+        true -> St;
+        false -> case ((V =:= V0) orelse
+            al_truthy(case al_truthy(A64P) of
+                true -> (al_car(Ins) =:= bl);
+                false -> (al_car(Ins) =:= 9)
+            end)) of
+            true -> case al_null(xcb_vn(St, Hp)) of
+                true -> xcb_set_vn(St, Hp, V, ("c" ++ al_str(Idx)));
+                false -> St
+            end;
+            false -> Vn = xcb_vn(St, Hp),
+            O = case (Vn =:= nil orelse Vn =:= []) of
+                true -> nil;
+                false -> maps:get(("o" ++ al_str(Vn)), al_at(St, 3), nil)
+            end,
+            Src = case ((is_list(O) andalso O =/= []) andalso (al_cdr(O) > 0)) of
+                true -> al_car(O);
+                false -> nil
+            end,
+            Fresh = case (not (Src =:= nil orelse Src =:= [])) of
+                true ->
+                    case (Src =:= maps:get("hpc", al_at(St, 3), nil)) of
+                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                        _ ->
+                            case (not (V0 =:= nil orelse V0 =:= [])) of
+                                true ->
+                                    case al_truthy(xct_hp_fresh_p(V0)) of true -> (Src =:= xcb_vn(St0, Hp)); false -> nil end;
+                                false -> nil
+                            end
+                    end;
+                false -> nil
+            end,
+            St2 = xcb_set_vn(
+                St,
+                Hp,
+                xct_with_po(
+                    V,
+                    case al_truthy(Fresh) of
+                        true -> 0;
+                        false -> nil
+                    end
+                ),
+                case (Vn =:= nil orelse Vn =:= []) of
+                    true -> ("c" ++ al_str(Idx));
+                    false -> Vn
+                end
+            ),
+            case al_truthy(Fresh) of
+                true -> al_vec([al_at(St2, 0), al_at(St2, 1), al_at(St2, 2), maps:remove("hpc", al_at(St2, 3))]);
+                false -> St2
             end
         end
     end.
@@ -2287,10 +2376,11 @@ xcb_walk(C, St, I, Start) ->
                     I,
                     Start
                 );
-                false -> {values, C2, St2, Ctl, Tgt} = case (maps:get("arch", C, nil) =:= "a64") of
+                false -> {values, C2, St1, Ctl, Tgt} = case (maps:get("arch", C, nil) =:= "a64") of
                     true -> xca_step(C, St, al_at(Iv, I), I);
                     false -> xcb_step(C, St, al_at(Iv, I), I)
                 end,
+                St2 = xcb_hp_fresh_norm(C, St, St1, al_at(Iv, I), I),
                 case (Ctl =:= 0) of
                     true -> xcb_walk(C2, St2, al_wrap((I + 1)), Start);
                     false -> case (Ctl =:= 1) of
@@ -2471,7 +2561,7 @@ xcb_entry_state(Avs) ->
     Argr = [7, 6, 2, 1, 8, 9],
     Regs2 = xcb_bind_arg_regs(Regs, Argr, Avs),
     al_vec([
-        al_put(al_put(Regs2, 12, xct_hp_av()), 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)),
+        al_put(al_put(Regs2, 12, xct_hp_entry_av()), 4, xct_mk(nil, 0, 0, nil, nil, nil, 0)),
         al_vec([nil, nil, nil]),
         #{},
         #{}
