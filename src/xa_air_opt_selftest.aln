@@ -2927,7 +2927,7 @@
                        (list '(0 "fn") '(4 0 1) '(21) '(0 70000) '(4 0 7) '(21)))
                 "x64-ddb-ref0-kept"))
             (xa-air-opt-st-srng-binop-checks))
-          (xa-air-opt-su-selftest))))))
+          (append (xa-air-opt-su-selftest) (xa-air-opt-kd-selftest)))))))
 
 ;; W13-C `wproof` revalidation regressions on in-memory AIR-L (clauses cannot be parsed): the certified site stays on
 ;; its twin, and every weakening (another compared value, opposite polarity, another constant or peer, operand

@@ -707,6 +707,7 @@
       (umulh (xa-be-a64-dproc2-word 2613083136 a1 a2 a3))
       (sdiv (xa-be-a64-dproc2-word 2596277248 a1 a2 a3))
       (udiv (xa-be-a64-dproc2-word 2596276224 a1 a2 a3))
+      (udiv32 (xa-be-a64-dproc2-word 448792576 a1 a2 a3))
       (lslv (xa-be-a64-dproc2-word 2596282368 a1 a2 a3))
       (lsrv (xa-be-a64-dproc2-word 2596283392 a1 a2 a3))
       (asrv (xa-be-a64-dproc2-word 2596284416 a1 a2 a3))
