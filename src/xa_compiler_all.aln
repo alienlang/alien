@@ -120732,11 +120732,12 @@ NG U2 ^ !NG0 xA8w
               (cons enm st2))))))))
 
 ;; Obtains or builds the specialized HOF clone for `(hof idx lname lfn nc an)` within clone budgets (<=4/callee, <=24/mod).
-;; Returns `(spec-name . st2)` or nil.
+;; Returns `(spec-name . st2)` or nil. The cache key `<idx>:<nc>:<len hname>:<hname><lname>` is injective (decimal
+;; integers, length-prefixed `hname`), so no function-name text can make two specializations share one clone.
 (def xa-air-ipa-get-hof-spec (hof (idx i64) lname lfn (nc i64) an caller-attrs st)
   (let* ((hname (xa-air-fn-name hof))
          (hcache (nth 2 st))
-         (hkey (cat hname (cat "\x01" (cat (str idx) (cat "\x01" (cat lname (cat "\x01" (str nc))))))))
+         (hkey (cat (str idx) (cat ":" (cat (str nc) (cat ":" (cat (str (len hname)) (cat ":" (cat hname lname))))))))
          (hit (get hcache hkey)))
     (if (not (null hit))
       (cons hit st)
