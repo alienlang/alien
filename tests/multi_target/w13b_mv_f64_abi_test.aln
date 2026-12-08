@@ -938,7 +938,7 @@
                 (cat (vec-ref rz 1) (vec-ref rz 2) " vs " (vec-ref rz2 1) (vec-ref rz2 2))))
          ;; Stack-guard failure in Tier-2 callee
          (cstk (sh/exec-cmd (list alien "--file" ssrc "-O2" "--out-elf" bstk) ""))
-         (rstk (if (fx= (vec-ref cstk 0) 0) (sh/exec-cmd (list bstk) "") (vec 0 "" "stk compile failed")))
+         (rstk (if (fx= (vec-ref cstk 0) 0) (sh/exec-cmd (list "/bin/sh" "-c" (cat "ulimit -s 2048; exec \"" bstk "\"")) "") (vec 0 "" "stk compile failed")))
          (f3c (ck (and (fx= (vec-ref cstk 0) 0) (not (fx= (vec-ref rstk 0) 0))
                        (s/contains (cat (vec-ref rstk 1) (vec-ref rstk 2)) "Stack overflow"))
                 "stack-guard failure in Tier-2 callee raises Stack overflow cleanly"
