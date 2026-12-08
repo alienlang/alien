@@ -360,7 +360,8 @@ xa_air_rt_w1d_aead_aes_sw() ->
                         ],
                         ['set!', r, ['+', r, 1]]
                     ]
-                ]
+                ],
+                ['call-void', "rt_w1d_aead_zero_buf", st, 32]
             ]
         ]
     ].
@@ -477,7 +478,17 @@ xa_air_rt_w1d_aead_gcm_sw() ->
             '->',
             nil,
             [attrs, noguard],
-            ['let', [[i, i64, 0]], [while, ['<', i, n], [store, i64, p, i, 0], ['set!', i, ['+', i, 8]]]]
+            [
+                'let',
+                [[base, i64, ['ptr->i64', p]], [i, i64, 0]],
+                [
+                    while,
+                    ['<', i, n],
+                    ['store-rel', i64, ['i64->ptr', ['+', base, i]], 0, 0],
+                    ['set!', i, ['+', i, 8]]
+                ]
+            ],
+            [fence]
         ],
         [
             routine,
@@ -808,7 +819,7 @@ xa_air_rt_w1d_aead_chacha_sw() ->
                                             [
                                                 'xor',
                                                 [zext, i64, [load, i8, ['i64->ptr', ['+', inp, ['+', pos, k]]], 0]],
-                                                [zext, i64, [load, i8, ks, k]]
+                                                [zext, i8, [load, i8, ks, k]]
                                             ]
                                         ]
                                     ],
@@ -817,7 +828,8 @@ xa_air_rt_w1d_aead_chacha_sw() ->
                                 ['set!', pos, ilen]
                             ]
                         ]
-                    ]
+                    ],
+                    ['call-void', "rt_w1d_aead_zero_buf", ks, 64]
                 ]
             ]
         ]
@@ -1080,7 +1092,9 @@ xa_air_rt_w1d_aead_poly1305() ->
                             [store, i32, tp, 8, [trunc, i32, f2]],
                             [store, i32, tp, 12, [trunc, i32, f3]]
                         ]
-                    ]
+                    ],
+                    ['call-void', "rt_w1d_aead_zero_buf", st, 128],
+                    ['call-void', "rt_w1d_aead_zero_buf", lb, 16]
                 ]
             ]
         ]
@@ -1198,7 +1212,8 @@ xa_air_rt_w1d_aead_aes_builtins() ->
                             'let',
                             [[rk, ptr, [alloca, 176]]],
                             ['call-void', "rt_w1d_aes128_expand_sw", kp, rk],
-                            ['call-void', "rt_w1d_aes_enc_sw", rk, 10, bp, op]
+                            ['call-void', "rt_w1d_aes_enc_sw", rk, 10, bp, op],
+                            ['call-void', "rt_w1d_aead_zero_buf", rk, 176]
                         ]
                     ],
                     [ret, out]
