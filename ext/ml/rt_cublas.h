@@ -531,4 +531,142 @@ static bool rt_cublas_bmm(RtState *st, RtSlot *A, RtSlot *B, RtSlot *C,
     return true;
 }
 
+/* True when two CUDA slots refer to the same slot or overlapping device byte ranges. */
+static bool rt_cublas_slots_overlap(const RtSlot *a, const RtSlot *b) {
+    if (!a || !b) return false;
+    if (a == b) return true;
+    if (!a->is_cuda || !b->is_cuda || !a->dev_ptr || !b->dev_ptr) return false;
+    size_t na = a->nbytes ? a->nbytes : 1u;
+    size_t nb = b->nbytes ? b->nbytes : 1u;
+    if (a->dev_ptr <= b->dev_ptr) return (size_t)(b->dev_ptr - a->dev_ptr) < na;
+    return (size_t)(a->dev_ptr - b->dev_ptr) < nb;
+}
+
+/* Low-level row-major batched GEMM via cublasGemmStridedBatchedEx with explicit output dtype
+ * and FP32 alpha scale (beta = 0). Supports only hardware-valid cuBLAS dtype tuples:
+ *   - (bf16, bf16) -> bf16 | f32  (CUBLAS_COMPUTE_32F, Tensor Core)
+ *   - (f16,  f16)  -> f16  | f32  (CUBLAS_COMPUTE_32F, Tensor Core)
+ *   - (f32,  f32)  -> f32         (CUBLAS_COMPUTE_32F_PEDANTIC, used after lossless A/B widening)
+ * Mixed A/B formats and cross-16-bit outputs are handled explicitly by rt_cuda_op_bmm_ex. */
+static bool rt_cublas_bmm_ex_raw(RtState *st, const RtSlot *A, const RtSlot *B, RtSlot *C,
+                                 int64_t batch, int64_t M, int64_t N, int64_t K,
+                                 bool ta, bool tb, float alpha,
+                                 char *errbuf, size_t errsz) {
+    if (!st || !st->is_cuda || !st->cu.loaded || !st->cublas.loaded) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS not initialized");
+        return false;
+    }
+    if (!st->cublas.cublasGemmStridedBatchedEx) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cublasGemmStridedBatchedEx not available");
+        return false;
+    }
+    if (!A || !B || !C || !A->is_cuda || !B->is_cuda || !C->is_cuda) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX requires CUDA slots");
+        return false;
+    }
+    if (!isfinite(alpha)) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX alpha must be finite");
+        return false;
+    }
+    cudaDataType_t dt_ab = CUDA_R_32F, dt_c = CUDA_R_32F;
+    bool is_half = false;
+    if (A->dtype == DT_BF16 && B->dtype == DT_BF16 && (C->dtype == DT_BF16 || C->dtype == DT_F32)) {
+        dt_ab = CUDA_R_16BF;
+        dt_c = (C->dtype == DT_F32) ? CUDA_R_32F : CUDA_R_16BF;
+        is_half = true;
+    } else if (A->dtype == DT_F16 && B->dtype == DT_F16 && (C->dtype == DT_F16 || C->dtype == DT_F32)) {
+        dt_ab = CUDA_R_16F;
+        dt_c = (C->dtype == DT_F32) ? CUDA_R_32F : CUDA_R_16F;
+        is_half = true;
+    } else if (A->dtype == DT_F32 && B->dtype == DT_F32 && C->dtype == DT_F32) {
+        dt_ab = CUDA_R_32F;
+        dt_c = CUDA_R_32F;
+        is_half = false;
+    } else {
+        if (errbuf && errsz > 0) {
+            snprintf(errbuf, errsz, "unsupported cublasGemmStridedBatchedEx dtype combination");
+        }
+        return false;
+    }
+    if (batch < 0 || M < 0 || N < 0 || K < 0 ||
+        batch > INT_MAX || M > INT_MAX || N > INT_MAX || K > INT_MAX) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX dimensions out of int range");
+        return false;
+    }
+    int64_t mk = 0, bmk = 0, kn = 0, bkn = 0, mn = 0, bmn = 0;
+    if (__builtin_mul_overflow(M, K, &mk) || __builtin_mul_overflow(batch, mk, &bmk) ||
+        __builtin_mul_overflow(K, N, &kn) || __builtin_mul_overflow(batch, kn, &bkn) ||
+        __builtin_mul_overflow(M, N, &mn) || __builtin_mul_overflow(batch, mn, &bmn) ||
+        A->numel < bmk || B->numel < bkn || C->numel < bmn) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX buffer size mismatch");
+        return false;
+    }
+    if (batch == 0 || M == 0 || N == 0) {
+        return true;
+    }
+    if (K > 0 && (rt_cublas_slots_overlap(C, A) || rt_cublas_slots_overlap(C, B))) {
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX output aliases input");
+        return false;
+    }
+    if (K == 0) {
+        size_t elem_bytes = rt_dtype_size(C->dtype);
+        size_t zero_bytes = 0;
+        if (__builtin_mul_overflow((size_t)bmn, elem_bytes, &zero_bytes)) {
+            zero_bytes = C->nbytes;
+        }
+        return rt_cublas_zero_slot(st, C, zero_bytes, errbuf, errsz);
+    }
+
+    /* Row-major C[M,N] = alpha * op(A) @ op(B) is column-major C[N,M] = alpha * op(B) @ op(A). */
+    cublasOperation_t opB = tb ? CUBLAS_OP_T : CUBLAS_OP_N;
+    cublasOperation_t opA = ta ? CUBLAS_OP_T : CUBLAS_OP_N;
+    int m = (int)N;
+    int n = (int)M;
+    int k = (int)K;
+    int ldb = (int)(tb ? K : N);
+    int lda = (int)(ta ? M : K);
+    int ldc = (int)N;
+    long long int strideB = (long long int)kn;
+    long long int strideA = (long long int)mk;
+    long long int strideC = (long long int)mn;
+    float beta = 0.0f;
+
+    CUdeviceptr original = 0, graph_ws = 0;
+    if (!rt_cublas_capture_ws_begin(st, &graph_ws, &original, "BMM_EX", errbuf, errsz)) return false;
+    cublasStatus_t status;
+    if (is_half) {
+        bool entered = rt_cublas_math16_enter(st);
+        status = rt_cublas_math16_leave(st, entered, st->cublas.cublasGemmStridedBatchedEx(
+            st->cublas.handle, opB, opA, m, n, k,
+            &alpha,
+            (const void *)(uintptr_t)B->dev_ptr, dt_ab, ldb, strideB,
+            (const void *)(uintptr_t)A->dev_ptr, dt_ab, lda, strideA,
+            &beta,
+            (void *)(uintptr_t)C->dev_ptr, dt_c, ldc, strideC,
+            (int)batch,
+            CUBLAS_COMPUTE_32F,
+            CUBLAS_GEMM_DEFAULT_TENSOR_OP));
+    } else {
+        status = st->cublas.cublasGemmStridedBatchedEx(
+            st->cublas.handle, opB, opA, m, n, k,
+            &alpha,
+            (const void *)(uintptr_t)B->dev_ptr, CUDA_R_32F, ldb, strideB,
+            (const void *)(uintptr_t)A->dev_ptr, CUDA_R_32F, lda, strideA,
+            &beta,
+            (void *)(uintptr_t)C->dev_ptr, CUDA_R_32F, ldc, strideC,
+            (int)batch,
+            CUBLAS_COMPUTE_32F_PEDANTIC,
+            CUBLAS_GEMM_DEFAULT);
+    }
+    if (!rt_cublas_capture_ws_end(st, graph_ws, original, "BMM_EX", errbuf, errsz)) return false;
+
+    if (status != CUBLAS_STATUS_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
+        if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX failed: status=%d", status);
+        return false;
+    }
+    st->cublas_calls++;
+    return true;
+}
+
 #endif /* ALIEN_ML_RT_CUBLAS_H */
