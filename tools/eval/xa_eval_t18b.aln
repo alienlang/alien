@@ -1784,7 +1784,7 @@
         (if (and (pairp d) (xae-impl-def-head-p (car d)) (pairp (cdr d)) (pairp (cddr d)) (pairp (cdr (cddr d))))
           (let* ((dargs (cdr d))
                  (params (cadr dargs))
-                 (tpset (get-or smap '__all_tparams (map)))
+                 (tpset (xae-implicit-tpset smap))
                  (after (cddr dargs))
                  (has-ret (xae-return-arrow-p after))
                  (rpair (if has-ret (xae-split-ret-refinement (cadr after) smap tpset) (cons nil nil)))
