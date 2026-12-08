@@ -184,7 +184,63 @@
 (def xat-t21a-run (cfg td) (!fs !exec)
   (or (xat-t21a-air-loop (get cfg "cli") (get cfg "compiler") td (xat-t21a-air-pairs) nil)
       (xat-t21a-xif-run cfg td)
-      (xat-t21a-flags-run cfg td)))
+      (xat-t21a-flags-run cfg td)
+      (xat-t21a-helper-run cfg td)))
+
+;; Message of the generated-helper collision diagnostic for helper `h` of newtype `n`.
+(def- xat-t21a-clash-msg ((h str) (n str)) -> str
+  (cat "newtype: helper " h " of newtype " n " collides with another definition of " h " in this unit"))
+
+;; Generated helper names are the newtype's own: the compiler and the evaluator both reject a unit that defines one
+;; again (a user `def` in either order, a struct accessor, an ADT constructor, another newtype's helper, a module
+;; `def`), since erasure rewrites every call of the name to the helper; an affine newtype generates no `<n>-p`.
+(def- xat-t21a-helper-run (cfg td) (!fs !exec)
+  (let* ((cli (get cfg "cli"))
+         (comp (get cfg "compiler"))
+         (ev (get cfg "eval"))
+         (h1 (xat-put-file td "t21a_helper_redef_rej.aln"
+               "(newtype UserId i64)\n(def userid-val ((x UserId)) -> str \"hello\")\n(def main () (len (userid-val (make-userid 5))))\n"))
+         (h2 (xat-put-file td "t21a_helper_redef_first_rej.aln"
+               "(def make-userid ((x i64)) -> str \"hello\")\n(newtype UserId i64)\n(def main () (len (make-userid 5)))\n"))
+         (h3 (xat-put-file td "t21a_helper_struct_clash_rej.aln"
+               "(newtype UserId i64)\n(struct Make (userid str))\n(def main () (make-userid (make-make \"s\")))\n"))
+         (h4 (xat-put-file td "t21a_helper_adt_clash_rej.aln"
+               "(data Shape (Userid-with-val (r i64)))\n(newtype UserId i64)\n(def main () (userid-with-val 5))\n"))
+         (h5 (xat-put-file td "t21a_helper_nt_clash_rej.aln"
+               "(newtype A-B str c)\n(newtype A i64 b-c)\n(def main () (a-b-c (make-a 5)))\n"))
+         (h6 (xat-put-file td "t21a_helper_module_redef_rej.aln"
+               "(module acct (export UserId make-userid userid-p)\n  (newtype UserId i64)\n  (def userid-p ((u UserId)) -> str \"user\"))\n(import acct)\n(def main () (userid-p (make-userid 1)))\n"))
+         (h7 (xat-put-file td "t21a_helper_affine_pred_ok.aln"
+               "(newtype Buf !i64-vec)\n(def buf-p ((x any)) -> str \"user\")\n(def main () (list (buf-p 1) (i64-vec-len (buf-val (make-buf (i64-vec-make 3 7))))))\n")))
+    (xat-checks
+      (:fail (cli "--compiler" comp "--file" h1 "--run" "main") ((xat-t21a-clash-msg "userid-val" "userid"))
+       "Phase21 t21a helper redefinition (compiler)")
+      (:fail (cli "--compiler" comp "--no-typecheck" "-O2" "--file" h1 "--run" "main") ((xat-t21a-clash-msg "userid-val" "userid"))
+       "Phase21 t21a helper redefinition (compiler --no-typecheck -O2)")
+      (:fail (ev "--eval-file" h1 "--call" "main") ((xat-t21a-clash-msg "userid-val" "userid"))
+       "Phase21 t21a helper redefinition (evaluator)")
+      (:fail (cli "--compiler" comp "--file" h2 "--run" "main") ((xat-t21a-clash-msg "make-userid" "userid"))
+       "Phase21 t21a helper defined before its newtype (compiler)")
+      (:fail (ev "--eval-file" h2 "--call" "main") ((xat-t21a-clash-msg "make-userid" "userid"))
+       "Phase21 t21a helper defined before its newtype (evaluator)")
+      (:fail (cli "--compiler" comp "--file" h3 "--run" "main") ((xat-t21a-clash-msg "make-userid" "userid"))
+       "Phase21 t21a struct accessor named like a helper (compiler)")
+      (:fail (ev "--eval-file" h3 "--call" "main") ((xat-t21a-clash-msg "make-userid" "userid"))
+       "Phase21 t21a struct accessor named like a helper (evaluator)")
+      (:fail (cli "--compiler" comp "--file" h4 "--run" "main") ((xat-t21a-clash-msg "userid-with-val" "userid"))
+       "Phase21 t21a ADT constructor named like a helper (compiler)")
+      (:fail (ev "--eval-file" h4 "--call" "main") ((xat-t21a-clash-msg "userid-with-val" "userid"))
+       "Phase21 t21a ADT constructor named like a helper (evaluator)")
+      (:fail (cli "--compiler" comp "--file" h5 "--run" "main") ((xat-t21a-clash-msg "a-b-c" "a"))
+       "Phase21 t21a two newtypes generating one helper (compiler)")
+      (:fail (ev "--eval-file" h5 "--call" "main") ((xat-t21a-clash-msg "a-b-c" "a"))
+       "Phase21 t21a two newtypes generating one helper (evaluator)")
+      (:fail (cli "--compiler" comp "--file" h6 "--run" "main") ((xat-t21a-clash-msg "acct/userid-p" "acct/userid"))
+       "Phase21 t21a module def named like a helper (compiler)")
+      (:fail (ev "--eval-file" h6 "--call" "main") ((xat-t21a-clash-msg "acct/userid-p" "acct/userid"))
+       "Phase21 t21a module def named like a helper (evaluator)")
+      (:ok (cli "--compiler" comp "-O2" "--file" h7 "--run" "main") ("(\"user\" 3)") "Phase21 t21a affine newtype leaves <n>-p free (compiler)")
+      (:ok (ev "--eval-file" h7 "--call" "main") ("(\"user\" 3)") "Phase21 t21a affine newtype leaves <n>-p free (evaluator)"))))
 
 ;; Phase 0 Wave-T21 source guard: compiler modules stay Stage-0 compliant, so no top-level form of the assembled
 ;; compiler may be a `newtype` declaration (Stage-0 rejects a reached one); returns nil or a diagnostic.

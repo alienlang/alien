@@ -493,7 +493,8 @@
            (st3 (if (null tps) st2 (xa-sb-put " ?all_tparams" (xa-str-list-to-avl (xa-nt-plain-tps tps nil) oldall) st2))))
       (xa-nt-seed-typmeta (cdr ms) st3))))
 
-;; Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without one).
+;; Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without one); a generated
+;; helper sharing its name with another definition of the unit is rejected first.
 (def xa-nt-scan-seed (forms mod)
   (let ((ms (xa-nt-meta-forms forms nil)))
     (if (null ms)
@@ -502,8 +503,57 @@
              (ft (if (null tt) nil (car tt)))
              (st (if (null tt) nil (car (cdr tt))))
              (st1 (xa-nt-collect-bases ms st))
+             (_hr (xa-nt-chk-helper-redefs forms st1 nil nil nil nil))
              (st2 (xa-sb-put " ?nt_names" (xa-nt-names ms nil) (xa-nt-seed-typmeta ms st1))))
         (xa-cmod-set-typtbl mod (list ft st2))))))
+
+;; Generated helper names of newtype `n` in emission order: `make-<n>`, `<n>-p` (not for an affine newtype),
+;; `<n>-<field>` and `<n>-with-<field>`, the names `xa-nt-expand-decl` defines and `xa-nte-add-helpers` erases.
+(def xa-nt-helper-names (n st)
+  (let* ((m (xa-sb-get-val (cat " ?ntmeta:" n) st))
+         (rep (xa-nt-rep n st))
+         (fld (nth 4 m))
+         (mp (xa-split-mod-prefix n))
+         (tl (list (cat n (cat "-" fld)) (cat n (cat "-with-" fld))))
+         (mk (cat (car mp) (cat "make-" (cdr mp)))))
+    (if (and (pairp rep) (nth 2 rep)) (cons mk tl) (cons mk (cons (cat n "-p") tl)))))
+
+;; Lowercased name of an expanded top-level `defun` / `defun-local` (module wrapper removed), or nil.
+(def xa-nt-defun-name (f)
+  (if (and (pairp f) (symbolp (car f)) (xa-str-in (str (car f)) "defun" "defun-local") (pairp (cdr f)))
+    (let ((h (xa-def-hdr-name (nth 1 f))))
+      (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
+    nil))
+
+;; Rejects a unit in which a generated newtype helper shares its name with any other definition (a user `def`, or a
+;; struct, ADT or other newtype helper): the checkers would type its calls with that definition while erasure rewrites
+;; them to the helper's guard identity. The helpers of a local record directly follow it (`pend`: the names still
+;; expected, of newtype `own`); `hm` maps each generated name to its newtype and `defs` lists every other name, newest
+;; first, so the first clashing definition in source order is the one reported (as `alien-eval` reports it).
+(def xa-nt-chk-helper-redefs (forms st pend own hm defs)
+  (if (null (pairp forms))
+    (if (null hm) t (xa-nt-chk-helper-hits (reverse defs) hm))
+    (let* ((f (xa-nt-unwrap-top (car forms)))
+           (dn (xa-nt-defun-name f)))
+      (cond
+        ((xa-nt-meta-form-p f) (xa-nt-chk-helper-redefs (cdr forms) st (xa-nt-helper-names (nth 1 f) st) (nth 1 f) hm defs))
+        ((and (stringp dn) (pairp pend) (equal dn (car pend)))
+         (if (xa-sb-has-p dn hm)
+           (xa-nt-helper-clash dn own)
+           (xa-nt-chk-helper-redefs (cdr forms) st (cdr pend) own (xa-sb-put dn own hm) defs)))
+        ((stringp dn) (xa-nt-chk-helper-redefs (cdr forms) st nil nil hm (cons dn defs)))
+        (t (xa-nt-chk-helper-redefs (cdr forms) st nil nil hm defs))))))
+
+;; Final step of `xa-nt-chk-helper-redefs`: the first name of `ds` (source order) that is a generated helper raises.
+(def xa-nt-chk-helper-hits (ds hm)
+  (cond
+    ((null ds) t)
+    ((xa-sb-has-p (car ds) hm) (xa-nt-helper-clash (car ds) (xa-sb-get-val (car ds) hm)))
+    (t (xa-nt-chk-helper-hits (cdr ds) hm))))
+
+;; Raises the helper collision diagnostic for generated name `h` of newtype `n`.
+(def xa-nt-helper-clash (h n)
+  (xa-nt-err (cat "helper " (cat h (cat " of newtype " (cat n (cat " collides with another definition of " (cat h " in this unit"))))))))
 
 ;; Number of generated helper defuns following a newtype record (three for an affine newtype, which has no `-p`).
 (def xa-nt-genfn-count (f mod)
