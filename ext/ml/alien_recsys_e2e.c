@@ -339,6 +339,13 @@ static bool rs_state_test(void) {
         *weight = 0x1.ffp127f;
         ok = ok && !rs_state_valid(tensors);
         *weight = saved;
+        /* Negative NaN bit patterns must never wrap rs_bf16() to finite 0x0000. */
+        uint32_t neg_nans[2] = {0xffff8000u, 0xffffffffu};
+        for (unsigned j = 0; j < 2; ++j) {
+            float nn;
+            memcpy(&nn, &neg_nans[j], sizeof(nn));
+            ok = ok && (rs_bf16(nn) & 0x7f80u) == 0x7f80u && rs_bf16(nn) == 0x7fffu;
+        }
         ((float *)tensors[RS_CK_EMBED_FP32].data)[0] = NAN;
         ok = ok && !rs_state_valid(tensors);
         c.dense_mean = 0.5f;
@@ -365,6 +372,16 @@ static bool rs_paths_test(const char *dir) {
         ok = unlink(alias) == 0 && ok;
         c.ckpt_save = alias;
         ok = !rs_paths_safe(&c) && ok;
+    } else ok = false;
+    /* Non-regular files (FIFOs) must be rejected without blocking in spec/checkpoint load. */
+    char fifo[128];
+    snprintf(fifo, sizeof(fifo), "%s/nonreg.fifo", dir);
+    if (mkfifo(fifo, 0600) == 0) {
+        RsConfig fc = {0};
+        unsigned char dummy = 0;
+        RsTensor ft = {"x", "u8", 1, {1}, &dummy, 1};
+        ok = !rs_cfg_spec(fifo, &fc) && !rs_checkpoint(fifo, false, &ft, 1) && ok;
+        ok = unlink(fifo) == 0 && ok;
     } else ok = false;
     f = fopen(path, "r");
     if (!f) ok = false;
@@ -426,7 +443,9 @@ static bool rs_self_test(void) {
                                  "output path safety", "embedded PTX entry ABI"};
     const bool passed[] = {rs_config_test(), rs_plan_test(), rs_ring_test(), rs_checkpoint_test(dir), rs_state_test(),
                            rs_shard_test(dir), rs_metrics_test(), rs_paths_test(dir), rs_ptx_entries(rs_ptx, rs_kernel_names, RS_KERNELS, ".target sm_80\n") &&
-                                              rs_ptx_entries(rs_fp8_ptx, rs_fp8_names, RS_FP8_KERNELS, ".target sm_89\n")};
+                                              rs_ptx_entries(rs_fp8_ptx, rs_fp8_names, RS_FP8_KERNELS, ".target sm_89\n") &&
+                                              strstr(rs_ptx, "max.NaN.f32") != NULL && strstr(rs_ptx, "min.NaN.f32") != NULL &&
+                                              strstr(rs_ptx, "setp.lt.f32 end,q,0f7f7f8000;") != NULL};
     bool ok = rmdir(dir) == 0;
     for (unsigned i = 0; i < sizeof(passed) / sizeof(*passed); ++i) {
         printf("[%s] %s\n", passed[i] ? "PASS" : "FAIL", names[i]);
