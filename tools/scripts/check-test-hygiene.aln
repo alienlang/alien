@@ -498,7 +498,7 @@
                      1)
                    0))
             (req (list "verify-acr" "verify-ml" "verify-crypto" "verify-mvc"
-                       "verify-domains" "verify-os" "verify-os-extract" "verify-alienboot")))
+                       "verify-domains" "verify-os" "verify-os-extract" "verify-alienboot" "verify-alienhal")))
        (check-verify-req-targets req padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
