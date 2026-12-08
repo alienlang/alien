@@ -1188,7 +1188,8 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_to_i32_vec" ||
                     nm == "rt_b_bytes_to_f32_vec" ||
                     nm == "rt_b_bytes_crc32c" ||
-                    nm == "rt_b_bytes_keccak_absorb") -> {
+                    nm == "rt_b_bytes_keccak_absorb" ||
+                    nm == "rt_b_bytes_blake2b") -> {
                     return 3L
                 }
                 (nm == "rt_b_bytes_find_byte_in" ||
@@ -1199,11 +1200,18 @@ private fun xavAmirRtArityBLo(nm: String, c5: Long): Long {
                     nm == "rt_b_bytes_aes128_gcm_open" ||
                     nm == "rt_b_bytes_aes256_gcm_seal" ||
                     nm == "rt_b_bytes_aes256_gcm_open" ||
+                    nm == "rt_b_bytes_aes128_gcm_seal_iv" ||
+                    nm == "rt_b_bytes_aes128_gcm_open_iv" ||
+                    nm == "rt_b_bytes_aes256_gcm_seal_iv" ||
+                    nm == "rt_b_bytes_aes256_gcm_open_iv" ||
                     nm == "rt_b_bytes_chacha20_poly1305_seal" ||
                     nm == "rt_b_bytes_chacha20_poly1305_open" ||
                     nm == "rt_b_bytes_keccak_sponge" ||
                     nm == "rt_b_bytes_keccak_xof4x") -> {
                     return 4L
+                }
+                nm == "rt_b_bytes_blake2b_param" -> {
+                    return 5L
                 }
                 else -> {
                     return -1L

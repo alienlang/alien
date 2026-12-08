@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 226 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 227 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -540,6 +540,7 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_ecc(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_keccak(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_hmac(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_blake2b(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where);
 [[nodiscard]] AlVal xct_hash_ln(std::string name, auto a3);
 [[nodiscard]] int64_t xct_last_colon(std::string s, int64_t i);
 [[nodiscard]] AlVal xct_parse_idx_list(std::string s, int64_t i, int64_t acc, bool have, std::vector<AlVal> out, XctAmap ovr);
@@ -2104,6 +2105,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     return "keccak";
   } else if (al_equal(name, "rt_b_hmac_sha256")) {
     return "hmac";
+  } else if (al_equal(name, "rt_b_bytes_blake2b") || al_equal(name, "rt_b_bytes_blake2b_param")) {
+    return "blake2b";
   } else if (al_equal(name, "rt_b_strbuf_new")) {
     return "sbnew";
   } else if (al_equal(name, "rt_alloc")) {
@@ -2223,6 +2226,8 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
     return xct_rt_keccak(c, name, args, site, where);
   } else if (al_equal(kind, "hmac")) {
     return xct_rt_hmac(c, name, args, site, where);
+  } else if (al_equal(kind, "blake2b")) {
+    return xct_rt_blake2b(c, name, args, site, where);
   } else if (al_equal(kind, "strcopy")) {
     return xct_rt_strcopy(c, name, args, site, where);
   } else if (al_equal(kind, "vmake")) {
@@ -2625,6 +2630,64 @@ using XctAmap = std::unordered_map<AlVal, AlVal>;
   const auto c2 = al_if(al_truthy(ks), [&]() { return xct_viol(c1, al_cat(where, ": secret key length passed to ", name)); }, [&]() { return c1; });
   const auto c3 = al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret message length passed to ", name)); }, [&]() { return c2; });
   return std::make_tuple(xct_rg_put(c3, site, nullptr, al_or(kc, [&]() -> AlVal { return mc; }), nullptr, "str"), xct_with_ln(xct_ptr_av(site, "str"), al_put(AlMap{}, int64_t{32}, true)));
+}
+
+/// CT summary of `bytes-blake2b` and `bytes-blake2b-param`: all string pointers/lengths and `out-len` must be public
+/// (they fix the block count, padding and allocation); the 12-round compression is data-independent, so content taints
+/// of data, key (and salt/personal for `-param`) join into the fresh digest string.
+[[nodiscard]] std::tuple<AlVal, AlVal> xct_rt_blake2b(XaiCfgMap c, std::string name, std::vector<AlVal> args, std::string site, std::string where) {
+  const auto a0 = xct_arg(args, int64_t{0});
+  const auto a1 = xct_arg(args, int64_t{1});
+  const auto a2 = xct_arg(args, int64_t{2});
+  const auto p5 = al_equal(name, "rt_b_bytes_blake2b_param");
+  const auto a3 = al_if(al_truthy(p5), [&]() { return xct_arg(args, int64_t{3}); }, [&]() { return nullptr; });
+  const auto a4 = al_if(al_truthy(p5), [&]() { return xct_arg(args, int64_t{4}); }, [&]() { return nullptr; });
+  const auto c1 = xct_need_pub(
+    xct_need_pub(
+      xct_need_pub(c, a0, al_cat("data pointer passed to ", name), where),
+      a1,
+      al_cat("output length passed to ", name),
+      where
+    ),
+    a2,
+    al_cat("key pointer passed to ", name),
+    where
+  );
+  const auto c2 = [&]() -> AlVal {
+    if (!al_truthy(p5)) {
+      return c1;
+    } else {
+      return xct_need_pub(
+        xct_need_pub(c1, a3, al_cat("salt pointer passed to ", name), where),
+        a4,
+        al_cat("personal pointer passed to ", name),
+        where
+      );
+    }
+  }();
+  const auto ids0 = xct_base_ids(a0);
+  const auto ids2 = xct_base_ids(a2);
+  const auto ids = al_if(al_truthy(p5), [&]() { return al_append(ids0, al_append(ids2, al_append(xct_base_ids(a3), xct_base_ids(a4)))); }, [&]() { return al_append(ids0, ids2); });
+  const auto ln = [&]() -> AlVal {
+    if (xct_known_p(a1) &&
+      ((xct_ko(a1) & int64_t{7}) == int64_t{0}) &&
+      (al_shr(xct_ko(a1), int64_t{3}) >= int64_t{1}) &&
+      (al_shr(xct_ko(a1), int64_t{3}) <= int64_t{64})) {
+      return al_put(AlMap{}, al_shr(xct_ko(a1), int64_t{3}), true);
+    } else {
+      return nullptr;
+    }
+  }();
+  const auto [ms, mfx] = xct_rg_read_meta(c2, ids);
+  const auto [cs, cfx] = xct_rg_read_loop(c2, ids, int64_t{16}, nullptr, true);
+  return std::make_tuple(xct_rg_put(
+    al_if(al_truthy(ms), [&]() { return xct_viol(c2, al_cat(where, ": secret string length passed to ", name)); }, [&]() { return c2; }),
+    site,
+    nullptr,
+    cs,
+    nullptr,
+    "str"
+  ), xct_with_ln(xct_ptr_av(site, "str"), ln));
 }
 
 /// Length set of a SHA-2 or sponge digest: 64, 48 or 32 bytes, or the sponge's known positive output length (else nil).

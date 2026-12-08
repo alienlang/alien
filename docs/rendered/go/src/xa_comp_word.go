@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 64 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 66 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -114,6 +114,14 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{4, "rt_b_bytes_aes256_gcm_seal", "rt_clo_bytes_aes256_gcm_seal"}
 	} else if alEqual(name, "bytes-aes256-gcm-open") {
 		return []any{4, "rt_b_bytes_aes256_gcm_open", "rt_clo_bytes_aes256_gcm_open"}
+	} else if alEqual(name, "bytes-aes128-gcm-seal-iv") {
+		return []any{4, "rt_b_bytes_aes128_gcm_seal_iv", "rt_clo_bytes_aes128_gcm_seal_iv"}
+	} else if alEqual(name, "bytes-aes128-gcm-open-iv") {
+		return []any{4, "rt_b_bytes_aes128_gcm_open_iv", "rt_clo_bytes_aes128_gcm_open_iv"}
+	} else if alEqual(name, "bytes-aes256-gcm-seal-iv") {
+		return []any{4, "rt_b_bytes_aes256_gcm_seal_iv", "rt_clo_bytes_aes256_gcm_seal_iv"}
+	} else if alEqual(name, "bytes-aes256-gcm-open-iv") {
+		return []any{4, "rt_b_bytes_aes256_gcm_open_iv", "rt_clo_bytes_aes256_gcm_open_iv"}
 	} else if alEqual(name, "bytes-chacha20-poly1305-seal") {
 		return []any{4, "rt_b_bytes_chacha20_poly1305_seal", "rt_clo_bytes_chacha20_poly1305_seal"}
 	} else if alEqual(name, "bytes-chacha20-poly1305-open") {
@@ -124,6 +132,10 @@ func xaWordBuiltinInfo(name any) any {
 		return []any{1, "rt_b_bytes_sha512", "rt_clo_bytes_sha512"}
 	} else if alEqual(name, "bytes-sha384") {
 		return []any{1, "rt_b_bytes_sha384", "rt_clo_bytes_sha384"}
+	} else if alEqual(name, "bytes-blake2b") {
+		return []any{3, "rt_b_bytes_blake2b", "rt_clo_bytes_blake2b"}
+	} else if alEqual(name, "bytes-blake2b-param") {
+		return []any{5, "rt_b_bytes_blake2b_param", "rt_clo_bytes_blake2b_param"}
 	} else if alEqual(name, "bytes-keccak-absorb") {
 		return []any{3, "rt_b_bytes_keccak_absorb", "rt_clo_bytes_keccak_absorb"}
 	} else if alEqual(name, "bytes-keccak-sponge") {
@@ -199,6 +211,10 @@ func xaWordAead4P(hn any) any {
 		"bytes-aes128-gcm-open",
 		"bytes-aes256-gcm-seal",
 		"bytes-aes256-gcm-open",
+		"bytes-aes128-gcm-seal-iv",
+		"bytes-aes128-gcm-open-iv",
+		"bytes-aes256-gcm-seal-iv",
+		"bytes-aes256-gcm-open-iv",
 		"bytes-chacha20-poly1305-seal",
 		"bytes-chacha20-poly1305-open",
 	)
@@ -228,6 +244,17 @@ func xaWordSha512P(hn any) any {
 	return xaStrIn(hn, "bytes-sha512", "bytes-sha384")
 }
 
+// The RFC 7693 BLAKE2b builtins `(bytes-blake2b data out-len key)` and `(bytes-blake2b-param data out-len key salt personal)`.
+func xaWordBlake2bP(hn any, argc any) any {
+	if alEqual(hn, "bytes-blake2b") {
+		return alEqual(argc, 3)
+	} else if alEqual(hn, "bytes-blake2b-param") {
+		return alEqual(argc, 5)
+	} else {
+		return nil
+	}
+}
+
 // Static return type of a wave-2 or wave-3 builtin call (0 when unknown): f64 for the float loads, an f64-vec for
 // f64-vec-make, a vec for vec-make, a string for the ASCII case maps and AEAD seals/ECB, a fixnum for XXH32 and the
 // XXH64 low word, an int for XXH64, and for the IEEE-754 bit casts an int (`f64->bits`, a BigInt from 2^60 up) or an
@@ -250,7 +277,14 @@ func xaWordRetType(hn any, argc any) any {
 			return 1
 		}
 	} else if (alEqual(argc, 4) &&
-		alTruthy(xaStrIn(hn, "bytes-aes128-gcm-seal", "bytes-aes256-gcm-seal", "bytes-chacha20-poly1305-seal"))) {
+		alTruthy(xaStrIn(
+			hn,
+			"bytes-aes128-gcm-seal",
+			"bytes-aes256-gcm-seal",
+			"bytes-aes128-gcm-seal-iv",
+			"bytes-aes256-gcm-seal-iv",
+			"bytes-chacha20-poly1305-seal",
+		))) {
 		return "str"
 	} else if (alEqual(argc, 1) && alEqual(hn, "f64->bits")) {
 		return "int"
@@ -263,6 +297,8 @@ func xaWordRetType(hn any, argc any) any {
 	} else if alTruthy(xaWordKeccakP(hn, argc)) {
 		return "str"
 	} else if (alEqual(argc, 1) && alTruthy(xaWordSha512P(hn))) {
+		return "str"
+	} else if alTruthy(xaWordBlake2bP(hn, argc)) {
 		return "str"
 	} else if (alEqual(argc, 4) && alTruthy(xaStrIn(hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) {
 		return "i64-vec"
@@ -312,6 +348,12 @@ func xaWordArgType(hn any, argc any, idx any) any {
 		}
 	} else if (alEqual(argc, 1) && alTruthy(xaWordSha512P(hn))) {
 		return "str"
+	} else if alTruthy(xaWordBlake2bP(hn, argc)) {
+		if alEqual(idx, 1) {
+			return 1
+		} else {
+			return "str"
+		}
 	} else if (alEqual(argc, 4) && alEqual(hn, "i64-vec-ntt")) {
 		if alEqual(idx, 0) {
 			return "i64-vec"
@@ -382,6 +424,8 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_aes128_ecb_block",
 		"rt_b_bytes_aes128_gcm_seal",
 		"rt_b_bytes_aes256_gcm_seal",
+		"rt_b_bytes_aes128_gcm_seal_iv",
+		"rt_b_bytes_aes256_gcm_seal_iv",
 		"rt_b_bytes_chacha20_poly1305_seal",
 		"rt_b_strbuf_to_str",
 		"rt_fbip_strbuf_to_str",
@@ -390,6 +434,8 @@ func xaWordRtKind(rtn any) any {
 		"rt_b_bytes_keccak_sponge",
 		"rt_b_bytes_sha512",
 		"rt_b_bytes_sha384",
+		"rt_b_bytes_blake2b",
+		"rt_b_bytes_blake2b_param",
 		"rt_b_bytes_keccak_f1600_4x",
 		"rt_b_bytes_keccak_xof4x",
 	)) {
@@ -570,9 +616,14 @@ func xaWordNttRtP(rtn any) any {
 	)
 }
 
-// Runtime labels taking exactly three arguments for the backend ABI descriptors: the Keccak absorb builtin.
+// Runtime labels taking exactly three arguments for the backend ABI descriptors: Keccak absorb and BLAKE2b.
 func xaWordRtArity3P(rtn any) any {
-	return alEqual(rtn, "rt_b_bytes_keccak_absorb")
+	return xaStrIn(rtn, "rt_b_bytes_keccak_absorb", "rt_b_bytes_blake2b")
+}
+
+// Runtime labels taking exactly five arguments for the backend ABI descriptors: parameterized BLAKE2b.
+func xaWordRtArity5P(rtn any) any {
+	return alEqual(rtn, "rt_b_bytes_blake2b_param")
 }
 
 // Runtime labels taking exactly four arguments for the backend ABI descriptors: the range hashes, AEAD seal/open, the
@@ -587,6 +638,10 @@ func xaWordRtArity4P(rtn any) any {
 		"rt_b_bytes_aes128_gcm_open",
 		"rt_b_bytes_aes256_gcm_seal",
 		"rt_b_bytes_aes256_gcm_open",
+		"rt_b_bytes_aes128_gcm_seal_iv",
+		"rt_b_bytes_aes128_gcm_open_iv",
+		"rt_b_bytes_aes256_gcm_seal_iv",
+		"rt_b_bytes_aes256_gcm_open_iv",
 		"rt_b_bytes_chacha20_poly1305_seal",
 		"rt_b_bytes_chacha20_poly1305_open",
 		"rt_b_bytes_keccak_sponge",
@@ -620,7 +675,9 @@ func xaWordAbiSelftest() any {
 		alTruthy(xaWordAbiArityOkP("rt_b_i64_popcnt", 1)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_i64_ctz", 1)) &&
 		alTruthy(xaWordAbiArityOkP("rt_b_i64_clz", 1)) &&
-		alTruthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1))) {
+		alTruthy(xaWordAbiArityOkP("rt_b_i64_bit_raw", 1)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_blake2b", 3)) &&
+		alTruthy(xaWordAbiArityOkP("rt_b_bytes_blake2b_param", 5))) {
 		return true
 	} else {
 		panic("x64 selftest: word builtin runtime arity regression (range hashes 4, float appends 2, bit casts 1)")
