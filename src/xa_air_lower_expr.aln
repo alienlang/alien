@@ -199,9 +199,10 @@
               (thn-b (car brt))
               (bre (xa-air-l-fresh-blk "els_" (cdr brt)))
               (els-b (car bre))
-              (st1 (xa-air-opt-kb-sp-guard tst env thn-b (cdr bre))))
+              (st1 (xa-air-opt-kb-sp-guard tst env thn-b (cdr bre)))
+              (vg (xa-vlin-sv-if-guard tst env fn-sigs st1)))
          (xa-air-l-eval-cond tst env thn-b els-b t t
-           (cons (list 'if-after-test thn-b els-b thn els env in-tail want-mv) kstk)
+           (cons (list 'if-after-test thn-b els-b thn els env in-tail want-mv vg) kstk)
            st1))))
     ((equal hn "cond")
      (if (null args)
@@ -620,8 +621,9 @@
 ;; Lambda lowering state `st-lam` given the enclosing function's uniqueness table, so a `!T`-returning call result
 ;; inside the closure body also updates in place (the closure's own ownership maps start empty).
 (def xa-air-l-st-inherit-uret (st st-lam)
-  (let ((ut (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 5)))
-    (if (null ut) st-lam (xa-air-l-st-set-fbip st-lam (list nil nil nil nil nil ut)))))
+  (let* ((ut (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 5))
+         (km (if (xa-vlin-sv-notc-p st) (xa-sb-put " ?notc" t (map)) nil)))
+    (if (and (null ut) (null km)) st-lam (xa-air-l-st-set-fbip st-lam (list nil nil km nil nil ut)))))
 
 ;; In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
 ;; `strbuf-to-str` gets the consuming `rt_fbip_strbuf_to_str`, which xa-air-sbf-fn keeps only where the builder is
@@ -1361,13 +1363,15 @@
       (cond
         ((and ht hf)
          (let* ((st1 (xa-air-l-open-blk-mut thn-b nil nil st))
-                (ar (xa-air-l-apply-refine thn-b rinfo tenv st1)))
+                (ar0 (xa-air-l-apply-refine thn-b rinfo tenv st1))
+                (ar (xa-vlin-sv-apply-if-guard (xa-air-l-nth-or-nil fr 8) (car ar0) (cdr ar0))))
            (xa-air-l-eval thn (car ar) in-tail want-mv
              (cons (list 'if-after-then els-b els fenv rinfo in-tail want-mv) rem)
              (cdr ar))))
         (ht
          (let* ((st1 (xa-air-l-open-blk-mut thn-b nil nil st))
-                (ar (xa-air-l-apply-refine thn-b rinfo tenv st1)))
+                (ar0 (xa-air-l-apply-refine thn-b rinfo tenv st1))
+                (ar (xa-vlin-sv-apply-if-guard (xa-air-l-nth-or-nil fr 8) (car ar0) (cdr ar0))))
            (xa-air-l-eval thn (car ar) in-tail want-mv rem (cdr ar))))
         (hf
          (let* ((st1 (xa-air-l-open-blk-mut els-b nil nil st))
@@ -2341,7 +2345,7 @@
 (def xa-air-l-s1-km-copy (v nv st)
   (let* ((km (xa-air-l-nth-or-nil (xa-air-l-st-fbip st) 2))
          (hit (if (null km) nil (xa-sb-get-val v km))))
-    (xa-air-l-sacc-copy v nv (if (null hit) st (xa-air-l-st-set-fbip-at st 2 (xa-sb-put nv hit km))))))
+    (xa-vlin-sv-copy-vs v nv (xa-air-l-sacc-copy v nv (if (null hit) st (xa-air-l-st-set-fbip-at st 2 (xa-sb-put nv hit km)))))))
 
 ;; Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:
 ;; the header receives exactly the values `body_0` receives (the same calls feed both), so the facts hold there too.

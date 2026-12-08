@@ -490,6 +490,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 			bre := xaAirLFreshBlk("els_", alTail(brt))
 			elsB := alHead(bre)
 			st1 := xaAirOptKbSpGuard(tst, env, thnB, alTail(bre))
+			vg := xaVlinSvIfGuard(tst, env, fnSigs, st1)
 			return xaAirLEvalCond(
 				tst,
 				env,
@@ -497,7 +498,7 @@ func xaAirLEvalCallControl(hd any, hn any, argc any, args any, env any, fnSigs a
 				elsB,
 				true,
 				true,
-				alCons([]any{alSym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv}, kstk),
+				alCons([]any{alSym("if-after-test"), thnB, elsB, thn, els, env, inTail, wantMv, vg}, kstk),
 				st1,
 			)
 		}
@@ -1195,10 +1196,11 @@ func xaAirLUniqCallBase(hn any, st any) any {
 // inside the closure body also updates in place (the closure's own ownership maps start empty).
 func xaAirLStInheritUret(st any, stLam any) any {
 	ut := xaAirLNthOrNil(xaAirLStFbip(st), 5)
-	if (ut == nil) {
+	km := func() any { if alTruthy(xaVlinSvNotcP(st)) { return xaSbPut(" ?notc", true, map[any]any{}) }; return nil }()
+	if ((ut == nil) && (km == nil)) {
 		return stLam
 	} else {
-		return xaAirLStSetFbip(stLam, []any{nil, nil, nil, nil, nil, ut})
+		return xaAirLStSetFbip(stLam, []any{nil, nil, km, nil, nil, ut})
 	}
 }
 
@@ -2432,7 +2434,8 @@ func xaAirLContIfAfterTest(vres any, fr any, rem any, st any) any {
 		fenv := nth(5, vres)
 		if (alTruthy(ht) && alTruthy(hf)) {
 			st1 := xaAirLOpenBlkMut(thnB, nil, nil, st)
-			ar := xaAirLApplyRefine(thnB, rinfo, tenv, st1)
+			ar0 := xaAirLApplyRefine(thnB, rinfo, tenv, st1)
+			ar := xaVlinSvApplyIfGuard(xaAirLNthOrNil(fr, 8), alHead(ar0), alTail(ar0))
 			return xaAirLEval(
 				thn,
 				alHead(ar),
@@ -2443,7 +2446,8 @@ func xaAirLContIfAfterTest(vres any, fr any, rem any, st any) any {
 			)
 		} else if alTruthy(ht) {
 			st1 := xaAirLOpenBlkMut(thnB, nil, nil, st)
-			ar := xaAirLApplyRefine(thnB, rinfo, tenv, st1)
+			ar0 := xaAirLApplyRefine(thnB, rinfo, tenv, st1)
+			ar := xaVlinSvApplyIfGuard(xaAirLNthOrNil(fr, 8), alHead(ar0), alTail(ar0))
 			return xaAirLEval(thn, alHead(ar), inTail, wantMv, rem, alTail(ar))
 		} else if alTruthy(hf) {
 			st1 := xaAirLOpenBlkMut(elsB, nil, nil, st)
@@ -3874,10 +3878,14 @@ func xaAirLS1Specs(names any, ptys any, facts any, acc any) any {
 func xaAirLS1KmCopy(v any, nv any, st any) any {
 	km := xaAirLNthOrNil(xaAirLStFbip(st), 2)
 	hit := func() any { if (km == nil) { return nil }; return xaSbGetVal(v, km) }()
-	return xaAirLSaccCopy(
+	return xaVlinSvCopyVs(
 		v,
 		nv,
-		func() any { if (hit == nil) { return st }; return xaAirLStSetFbipAt(st, 2, xaSbPut(nv, hit, km)) }(),
+		xaAirLSaccCopy(
+			v,
+			nv,
+			func() any { if (hit == nil) { return st }; return xaAirLStSetFbipAt(st, 2, xaSbPut(nv, hit, km)) }(),
+		),
 	)
 }
 

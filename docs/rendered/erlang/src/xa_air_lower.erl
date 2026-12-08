@@ -895,7 +895,9 @@ xa_air_l_emit_t(St) ->
 %% Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 xa_air_l_emit_int(N, St) ->
     case al_truthy(xa_air_l_fixnum_fits(N)) of
-        true -> xa_air_l_emit1("v", "val", "h.const", [['imm-i', N]], St);
+        true ->
+            R = xa_air_l_emit1("v", "val", "h.const", [['imm-i', N]], St),
+            al_cons(al_car(R), xa_vlin_sv_put_ci(al_car(R), N, al_cdr(R)));
         false ->
             Dr = xa_air_l_intern_data("bi_", "bigint", ("B:" ++ al_str(N)), N, St),
             xa_air_l_emit1_facts(
@@ -1065,14 +1067,15 @@ xa_air_l_emit_pair_data_src(Src, P0, St) ->
 xa_air_l_emit_vec_data_src(Src, V0, St) ->
     V = xa_air_l_materialize_vec_lits(V0),
     Dr = xa_air_l_ident_data("vec_", "vec", Src, V, St),
-    xa_air_l_emit1_facts(
+    R = xa_air_l_emit1_facts(
         "v",
         "val",
         "h.const",
         [['imm-data', al_car(Dr)]],
         [["kind", "vec"]],
         al_cdr(Dr)
-    ).
+    ),
+    al_cons(al_car(R), xa_vlin_sv_put_vs(al_car(R), 104, al_len(V), al_cdr(R))).
 
 %% Emit a constant vector literal keyed by `v0`'s own object identity.
 xa_air_l_emit_vec_data(V0, St) ->

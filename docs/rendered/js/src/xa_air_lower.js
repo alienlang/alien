@@ -1030,7 +1030,8 @@ function xaAirLEmitT(st) {
 /** Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data. */
 function xaAirLEmitInt(n, st) {
   if (al_truthy(xaAirLFixnumFits(n))) {
-    return xaAirLEmit1("v", "val", "h.const", [[sym("imm-i"), n]], st);
+    const r = xaAirLEmit1("v", "val", "h.const", [[sym("imm-i"), n]], st);
+    return cons(head(r), xaVlinSvPutCi(head(r), n, tail(r)));
   } else {
     const dr = xaAirLInternData("bi_", "bigint", ("B:" + numberToString(n)), n, st);
     return xaAirLEmit1Facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "bigint"]], tail(dr));
@@ -1195,7 +1196,8 @@ function xaAirLEmitPairDataSrc(src, p0, st) {
 function xaAirLEmitVecDataSrc(src, v0, st) {
   const v = xaAirLMaterializeVecLits(v0);
   const dr = xaAirLIdentData("vec_", "vec", src, v, st);
-  return xaAirLEmit1Facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr));
+  const r = xaAirLEmit1Facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr));
+  return cons(head(r), xaVlinSvPutVs(head(r), 104n, al_len(v), tail(r)));
 }
 
 /** Emit a constant vector literal keyed by `v0`'s own object identity. */

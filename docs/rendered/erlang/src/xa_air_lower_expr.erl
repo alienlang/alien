@@ -327,6 +327,7 @@ xa_air_l_eval_call_control(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                 Bre = xa_air_l_fresh_blk("els_", al_cdr(Brt)),
                                 ElsB = al_car(Bre),
                                 St1 = xa_air_opt_kb_sp_guard(Tst, Env, ThnB, al_cdr(Bre)),
+                                Vg = xa_vlin_sv_if_guard(Tst, Env, FnSigs, St1),
                                 xa_air_l_eval_cond(
                                     Tst,
                                     Env,
@@ -334,7 +335,7 @@ xa_air_l_eval_call_control(Hd, Hn, Argc, Args, Env, FnSigs, InTail, WantMv, Kstk
                                     ElsB,
                                     true,
                                     true,
-                                    al_cons(['if-after-test', ThnB, ElsB, Thn, Els, Env, InTail, WantMv], Kstk),
+                                    al_cons(['if-after-test', ThnB, ElsB, Thn, Els, Env, InTail, WantMv, Vg], Kstk),
                                     St1
                                 )
                         end;
@@ -1071,9 +1072,13 @@ xa_air_l_uniq_call_base(Hn, St) ->
 %% inside the closure body also updates in place (the closure's own ownership maps start empty).
 xa_air_l_st_inherit_uret(St, StLam) ->
     Ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(St), 5),
-    case (Ut =:= nil orelse Ut =:= []) of
+    Km = case al_truthy(xa_vlin_sv_notc_p(St)) of
+        true -> xa_sb_put(" ?notc", true, #{});
+        false -> nil
+    end,
+    case ((Ut =:= nil orelse Ut =:= []) andalso (Km =:= nil orelse Km =:= [])) of
         true -> StLam;
-        false -> xa_air_l_st_set_fbip(StLam, [nil, nil, nil, nil, nil, Ut])
+        false -> xa_air_l_st_set_fbip(StLam, [nil, nil, Km, nil, nil, Ut])
     end.
 
 %% In-place `rt_fbip_*` routine for an update on a uniquely owned container, else nil. A uniquely owned builder's
@@ -2202,7 +2207,8 @@ xa_air_l_cont_if_after_test(Vres, Fr, Rem, St) ->
             Fenv = al_nth(5, Vres),
             case (al_truthy(Ht) andalso al_truthy(Hf)) of
                 true -> St1 = xa_air_l_open_blk_mut(ThnB, nil, nil, St),
-                Ar = xa_air_l_apply_refine(ThnB, Rinfo, Tenv, St1),
+                Ar0 = xa_air_l_apply_refine(ThnB, Rinfo, Tenv, St1),
+                Ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(Fr, 8), al_car(Ar0), al_cdr(Ar0)),
                 xa_air_l_eval(
                     Thn,
                     al_car(Ar),
@@ -2213,7 +2219,8 @@ xa_air_l_cont_if_after_test(Vres, Fr, Rem, St) ->
                 );
                 false -> case al_truthy(Ht) of
                     true -> St1_1 = xa_air_l_open_blk_mut(ThnB, nil, nil, St),
-                    Ar_1 = xa_air_l_apply_refine(ThnB, Rinfo, Tenv, St1_1),
+                    Ar0_1 = xa_air_l_apply_refine(ThnB, Rinfo, Tenv, St1_1),
+                    Ar_1 = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(Fr, 8), al_car(Ar0_1), al_cdr(Ar0_1)),
                     xa_air_l_eval(Thn, al_car(Ar_1), InTail, WantMv, Rem, al_cdr(Ar_1));
                     false -> case al_truthy(Hf) of
                         true -> St1_2 = xa_air_l_open_blk_mut(ElsB, nil, nil, St),
@@ -3862,13 +3869,17 @@ xa_air_l_s1_km_copy(V, Nv, St) ->
         true -> nil;
         false -> xa_sb_get_val(V, Km)
     end,
-    xa_air_l_sacc_copy(
+    xa_vlin_sv_copy_vs(
         V,
         Nv,
-        case (Hit =:= nil orelse Hit =:= []) of
-            true -> St;
-            false -> xa_air_l_st_set_fbip_at(St, 2, xa_sb_put(Nv, Hit, Km))
-        end
+        xa_air_l_sacc_copy(
+            V,
+            Nv,
+            case (Hit =:= nil orelse Hit =:= []) of
+                true -> St;
+                false -> xa_air_l_st_set_fbip_at(St, 2, xa_sb_put(Nv, Hit, Km))
+            end
+        )
     ).
 
 %% Carry every ownership and known-struct fact of the unguarded parameters' incoming values onto the header's values:

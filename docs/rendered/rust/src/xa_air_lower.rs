@@ -960,7 +960,8 @@ pub fn xa_air_l_emit_t(st: Val) -> Val {
 /// Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 pub fn xa_air_l_emit_int(n: Val, st: Val) -> Val {
     if al_truthy(&(xa_air_l_fixnum_fits(n))) {
-        xa_air_l_emit1("v", "val", "h.const", vec![vec![sym("imm-i"), n]], st)
+        let r = xa_air_l_emit1("v", "val", "h.const", vec![vec![sym("imm-i"), n]], st);
+        cons(head(r), xa_vlin_sv_put_ci(head(r), n, tail(r)))
     } else {
         let dr = xa_air_l_intern_data("bi_", "bigint", concat("B:", number_to_string(n)), n, st);
         xa_air_l_emit1_facts("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], vec![vec!["kind", "bigint"]], tail(dr))
@@ -1115,7 +1116,8 @@ pub fn xa_air_l_emit_pair_data_src(src: Val, p0: Val, st: Val) -> Val {
 pub fn xa_air_l_emit_vec_data_src(src: Val, v0: Val, st: Val) -> Val {
     let v = xa_air_l_materialize_vec_lits(v0);
     let dr = xa_air_l_ident_data("vec_", "vec", src, v, st);
-    xa_air_l_emit1_facts("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], vec![vec!["kind", "vec"]], tail(dr))
+    let r = xa_air_l_emit1_facts("v", "val", "h.const", vec![vec![sym("imm-data"), head(dr)]], vec![vec!["kind", "vec"]], tail(dr));
+    cons(head(r), xa_vlin_sv_put_vs(head(r), 104, v.len(), tail(r)))
 }
 
 /// Emit a constant vector literal keyed by `v0`'s own object identity.

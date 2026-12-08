@@ -872,7 +872,8 @@ def xa_air_l_emit_t(st):
 # Emit an immediate `h.const` for 61-bit fixnums, or intern wider integers as `bigint` module data.
 def xa_air_l_emit_int(n, st):
     if al_truthy(xa_air_l_fixnum_fits(n)):
-        return xa_air_l_emit1("v", "val", "h.const", [[sym("imm-i"), n]], st)
+        r = xa_air_l_emit1("v", "val", "h.const", [[sym("imm-i"), n]], st)
+        return cons(head(r), xa_vlin_sv_put_ci(head(r), n, tail(r)))
     else:
         dr = xa_air_l_intern_data("bi_", "bigint", ("B:" + number_to_string(n)), n, st)
         return xa_air_l_emit1_facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "bigint"]], tail(dr))
@@ -999,7 +1000,8 @@ def xa_air_l_emit_pair_data_src(src, p0, st):
 def xa_air_l_emit_vec_data_src(src, v0, st):
     v = xa_air_l_materialize_vec_lits(v0)
     dr = xa_air_l_ident_data("vec_", "vec", src, v, st)
-    return xa_air_l_emit1_facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr))
+    r = xa_air_l_emit1_facts("v", "val", "h.const", [[sym("imm-data"), head(dr)]], [["kind", "vec"]], tail(dr))
+    return cons(head(r), xa_vlin_sv_put_vs(head(r), 104, al_len(v), tail(r)))
 
 # Emit a constant vector literal keyed by `v0`'s own object identity.
 def xa_air_l_emit_vec_data(v0, st):
