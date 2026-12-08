@@ -1919,7 +1919,7 @@ export namespace acr_tls {
       (al_truthy(tkOn) && ((tlife <= 0n) || (tlife > 604800n))))) {
       return null;
     } else {
-      const tkey = ((!al_truthy(tkOn)) ? "" : ((!(al_equal(tkRaw, ""))) ? hmacSha256(tlsPskTicketKey32(tkRaw), ("alien-tls13-server-scope-v1" + bytesU32Be(tlife) + certDer)) : sysRandomBytes(32n)));
+      const tkey = (((!al_truthy(tkOn)) || (!(roots === null))) ? "" : ((!(al_equal(tkRaw, ""))) ? hmacSha256(tlsPskTicketKey32(tkRaw), ("alien-tls13-server-scope-v2" + bytesU32Be(tlife) + certDer)) : sysRandomBytes(32n)));
       const alpnList = tlsAlpnCsv(alpnS, 0n, null);
       return makeTlsservercfg(
         tlsBuildCert([certDer]),

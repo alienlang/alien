@@ -159,14 +159,14 @@ function acr_grpc_tls__tlsDirRotate(d) {
   return acr_grpc_tls__makeGrpctlsdir(al_at(nx, 0n), al_at(nx, 1n), al_at(nx, 2n), 0n, 0n);
 }
 
-/** XOR the TLS static IV and padded sequence number, both exactly twelve bytes. */
+/** XOR the TLS static IV and padded sequence number into sb without secret-indexed table lookups. */
 // local
-/** @param {string} iv @param {string} seq @param {bigint} i @param {readonly string[]} acc @returns {string} */
-function acr_grpc_tls__tlsNonceXor(iv, seq, i, acc) {
-  if ((i < 0n)) {
-    return bytesConcat(acc);
+/** @param {string} iv @param {string} seq @param {bigint} i @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function acr_grpc_tls__tlsNonceXor(iv, seq, i, sb) {
+  if ((i >= 12n)) {
+    return strbufToStr(sb);
   } else {
-    return acr_grpc_tls__tlsNonceXor(iv, seq, al_wrap((i - 1n)), cons(bytesByte((al_at(iv, i) ^ al_at(seq, i))), acc));
+    return acr_grpc_tls__tlsNonceXor(iv, seq, al_wrap((i + 1n)), strbufPushByteBang(sb, (al_at(iv, i) ^ al_at(seq, i))));
   }
 }
 
@@ -174,7 +174,7 @@ function acr_grpc_tls__tlsNonceXor(iv, seq, i, acc) {
 // local
 /** @param {AcrGrpcTls__GrpcTlsDir} d @returns {string} */
 function acr_grpc_tls__tlsDirNonce(d) {
-  return acr_grpc_tls__tlsNonceXor(acr_grpc_tls__grpctlsdirIv(d), (gc.u32Be(0n) + gc.u32Be(acr_grpc_tls__grpctlsdirSeqHi(d)) + gc.u32Be(acr_grpc_tls__grpctlsdirSeqLo(d))), 11n, null);
+  return acr_grpc_tls__tlsNonceXor(acr_grpc_tls__grpctlsdirIv(d), (gc.u32Be(0n) + gc.u32Be(acr_grpc_tls__grpctlsdirSeqHi(d)) + gc.u32Be(acr_grpc_tls__grpctlsdirSeqLo(d))), 0n, strbufNew(12n));
 }
 
 /** Encrypt one TLSInnerPlaintext using the negotiated cipher's key and the exact outer header as AAD. */

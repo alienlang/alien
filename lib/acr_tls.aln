@@ -1065,10 +1065,10 @@
               (and tk-on (or (fx<= tlife 0) (fx> tlife 604800))))
         nil
         (let* ((tkey (cond
-                      ((not tk-on) "")
+                      ((or (not tk-on) (not (null roots))) "")
                       ((not (equal tk-raw ""))
                        (hmac-sha256 (tls-psk-ticket-key-32 tk-raw)
-                         (cat "alien-tls13-server-scope-v1" (bytes-u32-be tlife) cert-der)))
+                         (cat "alien-tls13-server-scope-v2" (bytes-u32-be tlife) cert-der)))
                       (t (sys-random-bytes 32))))
                (alpn-list (tls-alpn-csv alpn-s 0 nil)))
           (make-tlsservercfg (tls-build-cert (list cert-der))

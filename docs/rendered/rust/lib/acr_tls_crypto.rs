@@ -154,19 +154,21 @@ pub mod acr_tls_crypto {
         }
     }
 
-    /// XOR equal-length byte strings from end to front to produce a forward byte list.
+    /// XOR equal-length byte strings into sb without secret-indexed table lookups.
     // local
-    fn bytes_xor_loop(a: String, b: String, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
+    // !unique: sb: !strbuf
+    fn bytes_xor_loop(a: String, b: String, i: i64, n: i64, sb: Strbuf) -> String {
+        if (i >= n) {
+            strbuf_to_str(sb)
         } else {
-            bytes_xor_loop(a, b, al_wrap((i - 1)), cons(bytes_byte((al_at(a, i) ^ al_at(b, i))), acc))
+            bytes_xor_loop(a, b, al_wrap((i + 1)), n, strbuf_push_byte_bang(sb, (al_at(a, i) ^ al_at(b, i))))
         }
     }
 
     /// XOR equal-length byte strings for the per-record nonce.
     pub fn bytes_xor(a: String, b: String) -> String {
-        bytes_xor_loop(a, b, al_wrap((a.len() - 1)), None)
+        let n = a.len();
+        bytes_xor_loop(a, b, 0, n, strbuf_new(n))
     }
 
     /// Encode 16-bit big-endian.
@@ -447,13 +449,14 @@ pub mod acr_tls_crypto {
         bytes_sha384(msg)
     }
 
-    /// XOR every byte of s with the constant c.
+    /// XOR every byte of s[0..n) with the constant c without secret-indexed table lookups.
     // local
-    fn xor_const_bytes(s: String, c: i64, i: i64, acc: Vec<String>) -> String {
-        if (i < 0) {
-            bytes_concat(acc)
+    // !unique: sb: !strbuf
+    fn xor_const_bytes(s: String, c: i64, i: i64, n: i64, sb: Strbuf) -> String {
+        if (i >= n) {
+            strbuf_to_str(sb)
         } else {
-            xor_const_bytes(s, c, al_wrap((i - 1)), cons(bytes_byte((al_at(s, i) ^ c)), acc))
+            xor_const_bytes(s, c, al_wrap((i + 1)), n, strbuf_push_byte_bang(sb, (al_at(s, i) ^ c)))
         }
     }
 
@@ -461,7 +464,7 @@ pub mod acr_tls_crypto {
     pub fn hmac_sha384_impl(key: String, msg: String) -> String {
         let k = (if (key.len() > 128) { sha384_impl(key) } else { key });
         let kb = concat(k, zero_bytes(al_wrap((128 - k.len()))));
-        sha384_impl(concat(xor_const_bytes(kb, 92, 127, None), sha384_impl(concat(xor_const_bytes(kb, 54, 127, None), msg))))
+        sha384_impl(concat(xor_const_bytes(kb, 92, 0, 128, strbuf_new(128)), sha384_impl(concat(xor_const_bytes(kb, 54, 0, 128, strbuf_new(128)), msg))))
     }
 
     /// Expand Ed25519 secret: returns (cons scalar prefix).

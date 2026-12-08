@@ -743,22 +743,22 @@ pub mod acr_quic_wire {
         }
     }
 
-    /// Insert pn into descending disjoint ranges, merging neighbours; prefix holds ranges already passed.
+    /// Insert pn into descending disjoint ranges, merging neighbours (overflow-safe at hi = 2^60 - 1).
     pub fn ranges_add_loop(rs: Vec<(i64, i64)>, pn: i64, prefix: Vec<(i64, i64)>) -> Vec<(i64, i64)> {
         if rs.is_none() {
             append(reverse(prefix), vec![cons(pn, pn)])
         } else {
             let hi = head(head(rs));
             let lo = tail(head(rs));
-            if (pn > al_wrap((hi + 1))) {
+            if ((pn > hi) && (al_wrap((pn - hi)) > 1)) {
                 append(reverse(prefix), cons(cons(pn, pn), rs))
-            } else if (pn == al_wrap((hi + 1))) {
+            } else if ((pn > hi) && (al_wrap((pn - hi)) == 1)) {
                 append(reverse(prefix), cons(cons(pn, lo), tail(rs)))
             } else if (pn >= lo) {
                 append(reverse(prefix), rs)
-            } else if (pn == al_wrap((lo - 1))) {
+            } else if (al_wrap((lo - pn)) == 1) {
                 let rest = tail(rs);
-                if ((!rest.is_none()) && (head(head(rest)) == al_wrap((pn - 1)))) {
+                if ((!rest.is_none()) && (pn > head(head(rest))) && (al_wrap((pn - head(head(rest)))) == 1)) {
                     append(reverse(prefix), cons(cons(hi, tail(head(rest))), tail(rest)))
                 } else {
                     append(reverse(prefix), cons(cons(hi, pn), rest))
