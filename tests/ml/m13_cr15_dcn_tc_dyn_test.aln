@@ -94,9 +94,13 @@
   (check "fast-p overflow rejected" (not (d/dcn-tc-dyn-index-ok-p 100000 100000)))
   (check "smem bytes == 65536" (fx= (d/dcn-tc-dyn-smem-bytes) 65536))
   (check "block == 128" (fx= (d/dcn-tc-dyn-block) 128))
-  (check "general-grid-y > 65535 rejected" (not (d/dcn-tc-dyn-cfg-ok-p (d/make-dcntcdyncfg 1048577 7 1 'bf16 nil t 'f32))))
-  (check "general-grid-y == 65535 ok" (d/dcn-tc-dyn-cfg-ok-p (d/make-dcntcdyncfg 1048560 7 1 'bf16 nil t 'f32)))
+  (check "general-grid-y > 65535 capped" (fx= (d/dcn-tc-dyn-general-grid-y 1048577) 65535))
+  (check "general-grid-y == 65535 ok" (fx= (d/dcn-tc-dyn-general-grid-y 1048560) 65535))
+  (check "general-grid-y >= 1" (fx= (d/dcn-tc-dyn-general-grid-y 0) 1))
+  (check "odd large B ok via row stride" (d/dcn-tc-dyn-cfg-ok-p (d/make-dcntcdyncfg 1048577 7 1 'bf16 nil t 'f32)))
   (check "bad dt fails closed" (raises-p (lambda () (d/dcn-tc-dyn-fwd-name 'f32 t 'f32))))
+  (check "bad vecw name fails closed" (raises-p (lambda () (d/dcn-tc-dyn-bwd-prep-name 'bf16 nil 4))))
+  (check "bad vecw ptx fails closed" (raises-p (lambda () (d/dcn-tc-dyn-bwd-prep-ptx 'bf16 nil 0))))
   (check "bad cfg fails closed" (raises-p (lambda () (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 0 64 1 'bf16 nil t 'f32)))))
   (let* ((c-inf (d/make-dcntcdyncfg 2048 4096 16 'bf16 nil t 'f32))
          (c-tr (d/make-dcntcdyncfg 2048 4096 16 'f16 t nil 'f16))
@@ -186,7 +190,142 @@
     ((s/ends-with (car names) ".ptx") (list-ptx-files dir (cdr names) (cons (cat dir "/" (car names)) acc)))
     (t (list-ptx-files dir (cdr names) acc))))
 
-;; Runs ptxas -v verification across sm_80/86/90/100 (or prints [SKIP] when ptxas is absent).
+;; Returns the first index of needle in s, or (len s) when absent.
+(def- idx-or-end ((s str) (needle str)) -> i64
+  (let ((i (string-find s needle 0))) (if (fx< i 0) (len s) i)))
+
+;; Verifies that trap; precedes every global/shared/barrier/MMA operation in PTX text.
+(def- check-trap-first ((name str) (ptx str)) -> bool
+  (let ((tpos (string-find ptx "trap;" 0)))
+    (check (cat name ": has trap;") (fx>= tpos 0))
+    (check (cat name ": trap before ld.global") (fx< tpos (idx-or-end ptx "ld.global")))
+    (check (cat name ": trap before st.global") (fx< tpos (idx-or-end ptx "st.global")))
+    (check (cat name ": trap before red.global") (fx< tpos (idx-or-end ptx "red.global")))
+    (check (cat name ": trap before cp.async") (fx< tpos (idx-or-end ptx "cp.async")))
+    (check (cat name ": trap before ldmatrix") (fx< tpos (idx-or-end ptx "ldmatrix")))
+    (check (cat name ": trap before mma.sync") (fx< tpos (idx-or-end ptx "mma.sync")))
+    (check (cat name ": trap before bar.sync") (fx< tpos (idx-or-end ptx "bar.sync")))))
+
+;; Verifies every slice length param in pnames is read inside the pre-trap guard slice.
+(def- check-guard-lens ((name str) (guard str) (pnames (list str))) -> bool
+  (if (null pnames) t
+    (progn
+      (check (cat name ": guard checks " (car pnames)) (s/contains guard (cat "[" (car pnames) "]")))
+      (check-guard-lens name guard (cdr pnames)))))
+
+;; Verifies Gate 1d launch-safety invariants for one fast 128x128x64 TC kernel variant.
+(def- audit-fast-kernel ((name str) (ptx str) (lens (list str)) (f32-bias bool)) -> bool
+  (let* ((tpos (string-find ptx "trap;" 0))
+         (guard (if (fx> tpos 0) (sub ptx 0 tpos) "")))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check-trap-first name ptx)
+    (check (cat name ": guard checks %ntid.x==128") (s/contains guard "%ntid.x"))
+    (check (cat name ": guard checks %dynamic_smem_size>=65536") (s/contains guard "%dynamic_smem_size"))
+    (check (cat name ": guard checks 2^30-1 dim cap") (s/contains guard "1073741823"))
+    (check (cat name ": guard checks %nctaid.x") (s/contains guard "%nctaid.x"))
+    (check (cat name ": guard checks %nctaid.y") (s/contains guard "%nctaid.y"))
+    (check (cat name ": guard checks %nctaid.z") (s/contains guard "%nctaid.z"))
+    (check (cat name ": guard checks 2B element align") (s/contains guard "and.b64 %rd27, %rd28, 1"))
+    (if f32-bias (check (cat name ": guard checks 4B f32 bias align") (s/contains guard "and.b64 %rd27, %rd27, 3")) t)
+    (check-guard-lens name guard lens)
+    (check (cat name ": scalar fallback before cp.async")
+           (fx< (idx-or-end ptx "@%p15 bra L_tc_scalar;") (idx-or-end ptx "cp.async")))
+    (check (cat name ": L_tc_scalar label") (s/contains ptx "L_tc_scalar:"))
+    (check (cat name ": L_ktail stage 0 uninit-SMEM guard") (s/contains ptx "@!%p11 bra L_skb_0;"))
+    (check (cat name ": L_ktail stage 1 uninit-SMEM guard") (s/contains ptx "@!%p11 bra L_skb_1;"))
+    (check (cat name ": L_ktail final-tile exit") (s/contains ptx "@!%p11 bra L_kdone;"))))
+
+;; Verifies Gate 1d launch-safety invariants for one general 16x16 fallback kernel variant.
+(def- audit-general-kernel ((name str) (ptx str) (lens (list str)) (f32-bias bool)) -> bool
+  (let* ((tpos (string-find ptx "trap;" 0))
+         (guard (if (fx> tpos 0) (sub ptx 0 tpos) "")))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check-trap-first name ptx)
+    (check (cat name ": guard checks %ntid.x==256") (s/contains guard "%ntid.x"))
+    (check (cat name ": guard checks %nctaid.z==1") (s/contains guard "%nctaid.z"))
+    (check (cat name ": guard checks %nctaid.y<=65535") (s/contains guard "65535"))
+    (check (cat name ": guard checks %nctaid.x") (s/contains guard "%nctaid.x"))
+    (check (cat name ": guard checks 2^30-1 dim cap") (s/contains guard "1073741823"))
+    (check (cat name ": guard checks 2B element align") (s/contains guard "and.b64 %rd13, %rd14, 1"))
+    (if f32-bias (check (cat name ": guard checks 4B f32 bias align") (s/contains guard "and.b64 %rd13, %rd13, 3")) t)
+    (check-guard-lens name guard lens)
+    (check (cat name ": row-tile stride loop") (s/contains ptx "L_gen_row:"))
+    (check (cat name ": zero vector accesses") (and (not (s/contains ptx ".v4.")) (not (s/contains ptx "cp.async"))))))
+
+;; Verifies Gate 1d launch-safety invariants for one backward prep kernel variant.
+(def- audit-prep-kernel ((name str) (ptx str) (vecw i64)) -> bool
+  (let* ((tpos (string-find ptx "trap;" 0))
+         (guard (if (fx> tpos 0) (sub ptx 0 tpos) ""))
+         (lens (list "p_dout_len" "p_x0_len" "p_yb_len" "p_dy_len" "p_dx0_len" "p_db_len")))
+    (check (cat name ": 0 bra.uni") (not (s/contains ptx "bra.uni")))
+    (check-trap-first name ptx)
+    (check (cat name ": guard checks %ntid.x==256") (s/contains guard "%ntid.x"))
+    (check (cat name ": guard checks %nctaid.z==1") (s/contains guard "%nctaid.z"))
+    (check (cat name ": guard checks %nctaid.y<=65535") (s/contains guard "65535"))
+    (check (cat name ": guard checks %nctaid.x") (s/contains guard "%nctaid.x"))
+    (check (cat name ": guard checks 2^30-1 dim cap") (s/contains guard "1073741823"))
+    (check (cat name ": guard checks 2B half align") (s/contains guard "and.b64 %rd11, %rd10, 1"))
+    (check (cat name ": guard checks 4B db align") (s/contains guard "and.b64 %rd11, %rd11, 3"))
+    (check-guard-lens name guard lens)
+    (check (cat name ": oversized ctaid.x exit") (s/contains ptx "setp.ge.u32 %p0, %r3, %r16;"))
+    (if (fx> vecw 1)
+      (progn
+        (check (cat name ": scalar fallback dispatch") (s/contains ptx "@%p4 bra L_bp_scalar;"))
+        (check (cat name ": L_bp_scalar label") (s/contains ptx "L_bp_scalar:")))
+      (check (cat name ": scalar only") (and (not (s/contains ptx ".v4.")) (not (s/contains ptx "ld.global.b32")))))))
+
+;; Audits all 4 forward/train-forward (fast + general) variants for one (dt, tb, bdt) triple.
+(def- audit-bdt-group ((dt sym) (tb bool) (bdt sym)) -> i64
+  (let ((f-lens (list "p_a_len" "p_b_len" "p_bias_len" "p_x0_len" "p_res_len" "p_out_len"))
+        (t-lens (list "p_a_len" "p_b_len" "p_bias_len" "p_x0_len" "p_res_len" "p_out_len" "p_yb_len"))
+        (f32b (eq bdt 'f32)))
+    (audit-fast-kernel (d/dcn-tc-dyn-fwd-name dt tb bdt)
+                       (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-fwd-ptx dt tb bdt)) t) f-lens f32b)
+    (audit-fast-kernel (d/dcn-tc-dyn-fwd-train-name dt tb bdt)
+                       (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-fwd-train-ptx dt tb bdt)) t) t-lens f32b)
+    (audit-general-kernel (d/dcn-tc-dyn-general-fwd-name dt tb bdt nil)
+                          (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-general-fwd-ptx dt tb bdt nil)) nil) f-lens f32b)
+    (audit-general-kernel (d/dcn-tc-dyn-general-fwd-name dt tb bdt t)
+                          (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-general-fwd-ptx dt tb bdt t)) nil) t-lens f32b)
+    4))
+
+;; Audits all 12 GEMM variants for one (dt, tb) pair.
+(def- audit-tb-group ((dt sym) (tb bool)) -> i64
+  (let ((dx-lens (list "p_a_len" "p_b_len" "p_res_len" "p_out_len"))
+        (dx2-lens (list "p_a_len" "p_b_len" "p_res_len" "p_res2_len" "p_out_len"))
+        (n1 (audit-bdt-group dt tb 'f32))
+        (n2 (audit-bdt-group dt tb dt)))
+    (audit-fast-kernel (d/dcn-tc-dyn-bwd-dx-name dt tb nil)
+                       (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-bwd-dx-ptx dt tb nil)) t) dx-lens nil)
+    (audit-fast-kernel (d/dcn-tc-dyn-bwd-dx-name dt tb t)
+                       (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-bwd-dx-ptx dt tb t)) t) dx2-lens nil)
+    (audit-general-kernel (d/dcn-tc-dyn-general-bwd-dx-name dt tb nil)
+                          (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb nil)) nil) dx-lens nil)
+    (audit-general-kernel (d/dcn-tc-dyn-general-bwd-dx-name dt tb t)
+                          (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-general-bwd-dx-ptx dt tb t)) nil) dx2-lens nil)
+    (fx+ (fx+ n1 n2) 4)))
+
+;; Audits all 6 bwd-prep variants for one dtype dt.
+(def- audit-prep-dt ((dt sym) (acc bool)) -> i64
+  (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 1)
+                     (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-bwd-prep-ptx dt acc 1)) nil) 1)
+  (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 2)
+                     (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-bwd-prep-ptx dt acc 2)) nil) 2)
+  (audit-prep-kernel (d/dcn-tc-dyn-bwd-prep-name dt acc 8)
+                     (d/dcn-tc-dyn-ptx-module (list (d/dcn-tc-dyn-bwd-prep-ptx dt acc 8)) nil) 8)
+  3)
+
+;; Gate 1d: audits launch guards, uninit-SMEM guards, and scalar fallbacks across all 60 CR15-W1 kernels.
+(def- test-gate1d-all-kernels () -> bool !io
+  (let ((n (fx+ (fx+ (audit-tb-group 'bf16 t) (audit-tb-group 'bf16 nil))
+                (fx+ (fx+ (audit-tb-group 'f16 t) (audit-tb-group 'f16 nil))
+                     (fx+ (fx+ (audit-prep-dt 'bf16 nil) (audit-prep-dt 'bf16 t))
+                          (fx+ (audit-prep-dt 'f16 nil) (audit-prep-dt 'f16 t)))))))
+    (check "audited all 60 kernel variants" (fx= n 60))
+    (print "[OK] gate1d_launch_guards (60/60 kernels: fail-closed guards, 2^30 bounds, scalar fallback, 0 uninit SMEM)")
+    t))
+
+;; Runs ptxas -v verification across sm_80/86/89/90/100/120 (or prints [SKIP] when ptxas is absent).
 (def- test-ptxas-matrix ((tmp str)) -> bool (!fs !fs-ro !exec !io !try)
   (let ((ptxas (find-ptxas)))
     (if (equal ptxas "")
@@ -202,8 +341,8 @@
         (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 7 13 2 'bf16 t t 'f32)))
         (write-kspecs pdir (d/dcn-tc-dyn-kernels (d/make-dcntcdyncfg 7 14 2 'f16 t nil 'f16)))
         (let ((files (list-ptx-files pdir (s/sort-strings (sys-readdir pdir)) nil)))
-          (ptxas-check-matrix ptxas (list "sm_80" "sm_86" "sm_90" "sm_100") files (cat tmp "/out.cubin"))
-          (print (cat "[OK] ptxas_matrix (" (str (length files)) " kernels x sm_80/86/90/100: 0 stack, 0 spills, 0 warnings)"))
+          (ptxas-check-matrix ptxas (list "sm_80" "sm_86" "sm_89" "sm_90" "sm_100" "sm_120") files (cat tmp "/out.cubin"))
+          (print (cat "[OK] ptxas_matrix (" (str (length files)) " kernels x sm_80/86/89/90/100/120: 0 stack, 0 spills, 0 warnings)"))
           t)))))
 
 ;; -----------------------------------------------------------------------------
@@ -655,6 +794,7 @@
       "  if (strcmp(mode, \"--sanitize\") == 0) {"
       "    int k_bf_nk = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_nk_bf32\", 128);"
       "    int k_bf_kn = load_ptx_file(st, pdir, \"alien_dcn_tc_dyn_fwd_bf16_kn_bbf16\", 128);"
+      "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 17, 24, 64);"
       "    check_fwd_tile(st, k_bf_nk, 0, 1, 0, 129, 136, 264);"
       "    check_fwd_tile(st, k_bf_kn, 0, 0, 1, 129, 136, 264);"
       "    snprintf(mp, sizeof(mp), \"%s/san_bf16_nk.plan\", mdir);"
@@ -734,24 +874,27 @@
     (let* ((so (cat tmp "/libalien_ml_rt.so"))
            (r (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math"
                                  "-fPIC" "-shared" "-fvisibility=hidden"
-                                 "ext/ml/alien_ml_rt_lib.c" "ext/ml/rt_dw_stream.c"
+                                 "ext/ml/alien_ml_rt_lib.c"
                                  "-o" so "-pthread" "-ldl" "-lm") "")))
       (if (not (fx= (at r 0) 0))
         (cons 'err (cat "build libalien_ml_rt.so failed: " (at r 2)))
         (cons 'ok tmp)))))
 
-;; Runs compute-sanitizer (memcheck + racecheck) when ALIEN_CR15_SANITIZE=1.
+;; Runs compute-sanitizer (memcheck + racecheck + initcheck) when ALIEN_CR15_SANITIZE=1.
 (def- run-sanitizer-checks ((bin str) (pdir str) (mdir str)) -> bool (!fs-ro !exec !io !try)
   (let ((cs (find-compute-sanitizer)))
     (if (equal cs "")
       (progn (print "[SKIP] compute-sanitizer: not found") t)
       (let* ((r1 (sh/exec-cmd (list cs "--tool" "memcheck" "--report-api-errors=no" "--error-exitcode=99" bin pdir mdir "--sanitize") ""))
-             (r2 (sh/exec-cmd (list cs "--tool" "racecheck" "--error-exitcode=99" bin pdir mdir "--sanitize") "")))
+             (r2 (sh/exec-cmd (list cs "--tool" "racecheck" "--error-exitcode=99" bin pdir mdir "--sanitize") ""))
+             (r3 (sh/exec-cmd (list cs "--tool" "initcheck" "--error-exitcode=99" bin pdir mdir "--sanitize") "")))
         (relay-lines "  [memcheck] " (s/split-lines (at r1 1)))
         (check (cat "compute-sanitizer memcheck 0 errors: " (at r1 2)) (fx= (at r1 0) 0))
         (relay-lines "  [racecheck] " (s/split-lines (at r2 1)))
         (check (cat "compute-sanitizer racecheck 0 hazards: " (at r2 2)) (fx= (at r2 0) 0))
-        (print "[OK] compute-sanitizer (memcheck 0 errors, racecheck 0 hazards)")
+        (relay-lines "  [initcheck] " (s/split-lines (at r3 1)))
+        (check (cat "compute-sanitizer initcheck 0 errors: " (at r3 2)) (fx= (at r3 0) 0))
+        (print "[OK] compute-sanitizer (memcheck 0 errors, racecheck 0 hazards, initcheck 0 errors)")
         t))))
 
 ;; Compiles and executes the live GPU parity, trap-guard, benchmark (+ optional sanitizer) suite.
@@ -801,9 +944,10 @@
                   (run-trap-tests bin pdir mdir)
                   (if do-san (run-sanitizer-checks bin pdir mdir) t)))))))))))
 
-;; Entrypoint: runs pure contracts, ptxas 4-arch check, and live GPU parity/trap/bench/sanitizer.
+;; Entrypoint: runs pure contracts, Gate 1d launch-safety audit, ptxas 6-arch check, and live GPU suite.
 (def xa-cli-main () -> i64 (!fs !fs-ro !exec !io !try)
   (test-pure-contracts)
+  (test-gate1d-all-kernels)
   (sh/with-temp-dir "cr15_dcn_tc_dyn"
     (lambda ((tmp str))
       (test-ptxas-matrix tmp)
