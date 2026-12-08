@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 49 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 57 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xal_t21a_ntbase_p/1, xal_t21a_strip_ntbase/1, xal_t21a_flat_field/1, xal_t21a_present_p/2, xal_t21a_desugar/1, xal_t21a_with_ntrefs/3, xal_t21a_rw_ntbase/3, xal_t21a_field_ntref/3, xal_t21a_parse_nt_struct/5, xal_t21a_nt_srec_p/1, xal_t21a_resolve_tenv/2, xal_t21a_nt_guard_pred/1, xal_t21a_nt_kind_p/2, xal_t21a_ref_tenv/3, xal_t21a_emit_nt_aval/3]).
+-export([xal_t21a_ntbase_p/1, xal_t21a_strip_ntbase/1, xal_t21a_flat_field/1, xal_t21a_present_p/2, xal_t21a_desugar/1, xal_t21a_with_ntrefs/3, xal_t21a_rw_ntbase/3, xal_t21a_field_ntref/3, xal_t21a_parse_nt_struct/5, xal_t21a_nt_srec_p/1, xal_t21a_resolve_tenv/2, xal_t21a_nt_guard_pred/1, xal_t21a_nt_kind_p/2, xal_t21a_ref_tenv/3, xal_t21a_emit_nt_aval/3, xal_t21a_nt_base_kind/3, xal_t21a_nt_cmp_kind_p/3, xal_t21a_nt_opt_inner_p/2, xal_t21a_pred_nt/2, xal_t21a_typed_pred/5, xal_t21a_nt_cmp_term/3]).
 
 %% True when `f` is a raw `(newtype ...)` or `(macros/newtype ...)` declaration (or `<alias>/newtype`).
 % local
@@ -939,6 +939,151 @@ xal_t21a_emit_nt_aval(Srec, Smap, Dmap) ->
     ADef = ("@[simp] def " ++ ALname ++ " (v : AVal) : AVal := " ++ AccBody ++ "\n"),
     UDef = ("@[simp] def " ++ ULname ++ " " ++ VParam ++ " (nv : AVal) : AVal := " ++ UBody ++ "\n"),
     (MkDef ++ PDef ++ ADef ++ UDef ++ "\n").
+
+%% True when `k` is the kind of a non-generic newtype `(struct N nil)` declared in `smap`.
+% local
+% -spec xal_t21a_nt_mono_kind_p(any(), any()) -> boolean().
+xal_t21a_nt_mono_kind_p(K, Smap) ->
+    case al_truthy(xal_t21a_nt_kind_p(K, Smap)) of
+        true ->
+            (al_pairp(al_cdr(al_cdr(K))) andalso al_null(al_nth(2, K)));
+        false -> nil
+    end.
+
+%% Peels a newtype chain (`A` over `UserId` over `i64`) down to its erased base: `(cons base-kind field-read-text)`,
+%% reading one field per link (`((x).val).val`); nil for a non-newtype kind or a chain deeper than `depth`.
+% local
+% -spec xal_t21a_nt_peel(any(), any(), any(), any(), integer()) -> any().
+xal_t21a_nt_peel(K, S, Smap, Dmap, Depth) ->
+    case (Depth =< 0) of
+        true -> nil;
+        false -> case (not al_truthy(xal_t21a_nt_mono_kind_p(K, Smap))) of
+            true -> nil;
+            false -> Sr = maps:get(al_car(al_cdr(K)), Smap, nil),
+            Fk = case al_pairp(al_at(Sr, 2)) of
+                true -> xal_type_kind(al_car(al_at(Sr, 2)), Smap, Dmap);
+                false -> nil
+            end,
+            S1 = ("(" ++ S ++ ")." ++ xal_lean_ident(al_car(al_at(Sr, 1)))),
+            case (Fk =:= nil orelse Fk =:= []) of
+                true -> nil;
+                false -> case al_truthy(xal_t21a_nt_mono_kind_p(Fk, Smap)) of
+                    true -> xal_t21a_nt_peel(Fk, S1, Smap, Dmap, al_wrap((Depth - 1)));
+                    false -> al_cons(Fk, S1)
+                end
+            end
+        end
+    end.
+
+%% Erased base kind of the non-generic newtype kind `k` (`'int` for `UserId` over `i64`, also through a chain), or nil.
+xal_t21a_nt_base_kind(K, Smap, Dmap) ->
+    R = xal_t21a_nt_peel(K, "x", Smap, Dmap, 16),
+    case (R =:= nil orelse R =:= []) of
+        true -> nil;
+        false -> al_car(R)
+    end.
+
+%% True when `op` compares two values of the one newtype kind `k` faithfully: comparing the peeled erased bases is
+%% equality of the values, which `=` models for an `i64` base and `equal` for an `i64` or `str` base (a `bool` base
+%% is excluded: an erased `bool` accepts any truthy value, which Lean `Bool` cannot represent).
+% -spec xal_t21a_nt_cmp_kind_p(any(), any(), any()) -> boolean().
+xal_t21a_nt_cmp_kind_p(Op, K, Tenv) ->
+    Bk = xal_t21a_nt_base_kind(K, xal_tenv_smap(Tenv), xal_tenv_dmap(Tenv)),
+    case (Bk =:= nil orelse Bk =:= []) of
+        true -> nil;
+        false -> case (Op =:= '=') of
+            true -> (Bk =:= int);
+            false -> case (Op =:= equal) of
+                true -> ((Bk =:= int) orelse (Bk =:= str));
+                false -> nil
+            end
+        end
+    end.
+
+%% True when the inner kind of a typed `(? N)` is an unrefined non-generic newtype over a symbol-named `i64`, `str`
+%% or `sym` base, so `Option N` models it exactly (a refined base keeps failing closed).
+% -spec xal_t21a_nt_opt_inner_p(any(), any()) -> boolean().
+xal_t21a_nt_opt_inner_p(Ik, Smap) ->
+    case al_truthy(xal_t21a_nt_kind_p(Ik, Smap)) of
+        true ->
+            case al_pairp(al_cdr(al_cdr(Ik))) of
+                true ->
+                    case al_null(al_nth(2, Ik)) of
+                        true ->
+                            begin
+                                Info = al_at(maps:get(al_car(al_cdr(Ik)), Smap, nil), 7),
+                                case (is_list(Info) andalso Info =/= []) of
+                                    true ->
+                                        case is_atom(al_car(Info)) of
+                                            true ->
+                                                case (not al_null(al_car(Info))) of
+                                                    true ->
+                                                        begin
+                                                            Sk = xal_scalar_kind(al_car(Info)),
+                                                            ((Sk =:= int) orelse (Sk =:= str) orelse (Sk =:= sym))
+                                                        end;
+                                                    false -> nil
+                                                end;
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Newtype name symbol whose `<n>-p` predicate is `hd`, or nil.
+xal_t21a_pred_nt(Hd, Smap) ->
+    S = case (is_atom(Hd) andalso (not (Hd =:= nil orelse Hd =:= []))) of
+        true -> al_str(Hd);
+        false -> ""
+    end,
+    N = al_len(S),
+    case ((N < 3) orelse
+        (Smap =:= nil orelse Smap =:= []) orelse
+        (not (al_sub(S, al_wrap((N - 2)), N) =:= "-p"))) of
+        true -> nil;
+        false ->
+            Nm = al_sym(al_sub(S, 0, al_wrap((N - 2)))),
+            case (maps:is_key(Nm, Smap) andalso
+                al_truthy(xal_t21a_nt_srec_p(maps:get(Nm, Smap, nil))) andalso
+                (al_str(xal_struct_op_sym_pred(Nm)) =:= S)) of
+                true -> Nm;
+                false -> nil
+            end
+    end.
+
+%% Typed `(<n>-p e)` with `e` statically of newtype kind `N` (never `(? N)` or a union): the erased representation
+%% test always holds for a guarded `N`, so the result is `true`, applied to the translated operand so Lean still
+%% elaborates every obligation inside `e` (a callee's `requires`); any other operand fails closed (nil).
+xal_t21a_typed_pred(Nm, Args, Vt, Tsigs, Tenv) ->
+    case (not ((is_list(Args) andalso Args =/= []) andalso al_null(al_cdr(Args)))) of
+        true -> nil;
+        false ->
+            R = xal_typed_expr(al_car(Args), Vt, Tsigs, Tenv, nil, nil),
+            case ((not (R =:= nil orelse R =:= [])) andalso
+                al_truthy(xal_t21a_nt_kind_p(al_car(R), xal_tenv_smap(Tenv))) andalso
+                al_pairp(al_cdr(al_cdr(al_car(R)))) andalso
+                al_null(al_nth(2, al_car(R))) andalso
+                (al_str(al_car(al_cdr(al_car(R)))) =:= al_str(Nm))) of
+                true -> al_cons(bool, ("((fun (_ : " ++ xal_kind_lean_type(al_car(R)) ++ ") => true) " ++ al_cdr(R) ++ ")"));
+                false -> nil
+            end
+    end.
+
+%% Operand text of a comparison: a newtype-kind operand is read down to its erased base through every chain link
+%% (`((a).val).val`), so Lean compares base values that `omega` and `simp` see directly; other kinds are unchanged.
+% -spec xal_t21a_nt_cmp_term(any(), any(), any()) -> string().
+xal_t21a_nt_cmp_term(K, S, Tenv) ->
+    R = xal_t21a_nt_peel(K, S, xal_tenv_smap(Tenv), xal_tenv_dmap(Tenv), 16),
+    case (R =:= nil orelse R =:= []) of
+        true -> S;
+        false -> al_cdr(R)
+    end.
 
 %% Alien semantics helpers
 

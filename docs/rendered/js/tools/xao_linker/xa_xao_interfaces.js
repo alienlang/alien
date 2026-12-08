@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 250 fns, 0 structs | 48 effectful]
+// [Alien pure view (js) | 251 fns, 0 structs | 48 effectful]
 // effects: sys-exec=5, spawn=3
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3837,7 +3837,7 @@ function xalXifRefinePlan(idx, mode, pins, imap, ictx, sums, origPaths, paths, h
     );
     const sib = (
       al_truthy(needsSib)
-        ? xalXifMetaTextFor(idx, al_at(sum_2, 5n), al_at(sum_2, 10n), al_at(sum_2, 6n), ictx)
+        ? xalXifMetaTextRefine(idx, al_at(sum_2, 5n), al_at(sum_2, 10n), al_at(sum_2, 6n), ictx)
         : ""
     );
     const items = (al_eq(mode, sym("pin")) ? xalXifItemsWithPins("", pin) : ((al_len(sib) === 0n) ? "" : xalXifItemsWithPins(sib, pin)));
@@ -5133,6 +5133,17 @@ function xalXifUnionKeys(xs, set_2) {
 /** @param {bigint} self @param {string} cbin @param {string} pbin @param {string} ibin @param {readonly unknown[]} ictx @returns {string} */
 function xalXifMetaTextFor(self, cbin, pbin, ibin, ictx) {
   return xalT21aMetaTextFor(al_at(xalXifModsFor(self, cbin, pbin, ibin, ictx), 0n), ictx);
+}
+
+/**
+ * Phase-2 sibling items for module `self`. While some unit's isolated interface still names a sibling newtype without
+ * the t21 marker only its own phase-2 re-derivation adds (`xal-t21a-any-pending-p`), those producers' groups are
+ * marked as this build's own (`xal-t21a-relax-pending`), so mutually dependent units refine in the same round; the
+ * strict producer check still runs on the final interfaces every object compile reads (fail closed).
+ */
+/** @param {bigint} self @param {string} cbin @param {string} pbin @param {string} ibin @param {readonly unknown[]} ictx @returns {string} */
+function xalXifMetaTextRefine(self, cbin, pbin, ibin, ictx) {
+  return xalXifMetaTextFor(self, cbin, pbin, ibin, (al_truthy(xalT21aAnyPendingP(ictx)) ? xalT21aRelaxPending(ictx) : ictx));
 }
 
 /** Interface item text for module `self` (or "" when it references no sibling interface names) */

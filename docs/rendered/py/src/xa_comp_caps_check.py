@@ -1370,7 +1370,7 @@ def xa_uq_eval_call(hn, args, borrow_p, env, dead, uid, kstk, state):
                     uhit = xa_uq_utbl_get(hn, utbl)
                     pu = (None if ((uhit is None) or (tail(uhit) is None)) else head(tail(uhit)))
                     ru = (None if ((uhit is None) or (tail(uhit) is None)) else tail(tail(uhit)))
-                    bs = xa_bor_collect_lent(args, pu, env, None)
+                    bs = xa_bor_collect_lent(xa_nt_unproj_args(args, xa_nth_safe(4, state), None), pu, env, None)
                     k1 = cons([sym("ret-fn"), ru], kstk)
                     return xa_uq_eval_fn_args(args, 0, pu, hn, env, dead, uid, (k1 if (bs is None) else cons([sym("chk-borrows"), bs], k1)), state)
                 else:

@@ -3129,10 +3129,21 @@ function xalEmitParLetTemps(pnames, vstrs, bstr, idx, tnames) {
   }
 }
 
-/** Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`. */
+/**
+ * Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool` (a newtype
+ * `<n>-p` predicate is canonical t/nil and stays `'bool`).
+ */
 function xalTypedExpr(expr, vt, tsigs, tenv, propCtx, expectedK) {
   const ek = xalStripUtd(expectedK);
-  return xalOptCoerceRes(xalTaintResult(expr, tsigs, xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, ek)), ek);
+  const r = xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, ek);
+  return xalOptCoerceRes((
+    (pairp(expr) &&
+      symbolp(head(expr)) &&
+      (!vt.has(head(expr))) &&
+      (!(xalT21aPredNt(head(expr), xalTenvSmap(tenv)) === null)))
+      ? r
+      : xalTaintResult(expr, tsigs, r)
+  ), ek);
 }
 
 /** Verify argument kinds and emit the selected ADT constructor. */
@@ -3875,6 +3886,8 @@ function xalTypedExprCall(hd, args, len_2, vt, tsigs, tenv, propCtx, expectedK, 
     return xalTypedExprAdt(hd, args, len_2, vt, tsigs, tenv, expectedK, vmap, smap, dmap);
   } else if (((!(sop === null)) && sop.has(hd))) {
     return xalTypedExprStruct(hd, args, len_2, vt, tsigs, tenv, expectedK, sop, smap, dmap);
+  } else if (((!vt.has(hd)) && (!(xalT21aPredNt(hd, smap) === null)))) {
+    return xalT21aTypedPred(xalT21aPredNt(hd, smap), args, vt, tsigs, tenv);
   } else if (tsigs.has(hd)) {
     const sig = (tsigs.get(hd) ?? null);
     const rk = al_at(sig, 0n);
@@ -4033,10 +4046,11 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
         const r1 = xalTypedExpr(nth(1n, args), vt, tsigs, tenv, null, null);
         if (((!(r0 === null)) &&
           (!(r1 === null)) &&
-          al_truthy(xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd))))) {
+          (al_truthy(xalIntOperandPairOkP(head(r0), head(r1), xalFxCmpOpP(hd))) ||
+            (al_equal(head(r0), head(r1)) && al_truthy(xalT21aNtCmpKindP(hd, head(r0), tenv)))))) {
           const isFx = xalFxCmpOpP(hd);
-          const s0 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r0) + ")") : tail(r0));
-          const s1 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r1) + ")") : tail(r1));
+          const s0 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r0) + ")") : xalT21aNtCmpTerm(head(r0), tail(r0), tenv));
+          const s1 = (al_truthy(isFx) ? ("(aFxWrap " + tail(r1) + ")") : xalT21aNtCmpTerm(head(r1), tail(r1), tenv));
           const cmp = (s0 + " " + cop + " " + s1);
           return cons(sym("bool"), (al_truthy(propCtx) ? cmp : ("(decide (" + cmp + "))")));
         } else {
@@ -4062,7 +4076,7 @@ function xalTypedExprCore(expr, vt, tsigs, tenv, propCtx, expectedK) {
           (!(r1 === null)) &&
           (al_truthy(xalT12SymCmpOkP(head(r0), head(r1))) ||
             (al_equal(head(r0), head(r1)) && al_truthy(xalComparisonKindP(hd, head(r0), tenv)))))) {
-          const cmp = (tail(r0) + " = " + tail(r1));
+          const cmp = (xalT21aNtCmpTerm(head(r0), tail(r0), tenv) + " = " + xalT21aNtCmpTerm(head(r1), tail(r1), tenv));
           return cons(sym("bool"), (al_truthy(propCtx) ? cmp : ("(decide (" + cmp + "))")));
         } else {
           return null;

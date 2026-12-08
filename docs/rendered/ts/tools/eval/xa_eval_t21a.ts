@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 50 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 51 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -899,7 +899,7 @@ export function xaeT21aValidateQualSym(isAmp: boolean, tail_2: string, smap: unk
     return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level");
   } else if ((al_truthy(isAmp) && al_truthy(intarg))) {
     return xaeRaise(("Type error: unknown type &" + tail_2));
-  } else if ((!(al_truthy(xaeT21aBangNtOkP(tail_2, smap))))) {
+  } else if ((!(al_truthy(xaeT21aQualNtOkP(isAmp, tail_2, smap))))) {
     return xaeT21aRaiseBadQual(isAmp, tail_2, smap);
   } else {
     const ar = xaeLookupTdeclArity(tail_2, smap);
@@ -917,7 +917,7 @@ export function xaeT21aValidateQualApp(isAmp: boolean, tail_2: string, args: unk
     return xaeRaise("Type error: uniqueness annotation ! is only allowed at top level");
   } else if ((al_truthy(isAmp) && al_truthy(intarg))) {
     return xaeRaise(("Type error: unknown parameterized type &" + tail_2));
-  } else if ((!(al_truthy(xaeT21aBangNtOkP(tail_2, smap))))) {
+  } else if ((!(al_truthy(xaeT21aQualNtOkP(isAmp, tail_2, smap))))) {
     return xaeT21aRaiseBadQual(isAmp, tail_2, smap);
   } else {
     const ar = xaeLookupTdeclArity(tail_2, smap);
@@ -1011,6 +1011,22 @@ export function xaeT21aBangNtOkP(s: string, smap: unknown): boolean {
         : null
     );
   }
+}
+
+/**
+ * True when `!N` (an affine container base) or `&N` (any container base with a borrowed form, affine or plain)
+ * is admissible for newtype `s`, matching the compiler's messages 14 and 15.
+ */
+export function xaeT21aQualNtOkP(isAmp: boolean, s: string, smap: unknown): boolean {
+  return (
+    al_truthy(xaeT21aBangNtOkP(s, smap))
+      ? (
+        al_truthy(isAmp)
+          ? isAmp
+          : al_bool((!(al_map_get_or(smap, stringToSymbol(("__nt_affine:" + s)), null) === null)))
+      )
+      : null
+  );
 }
 
 /** True when lowercase name `low` is a declared newtype in `smap`. */

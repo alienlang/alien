@@ -270,7 +270,7 @@
          (def- tg ((m &Tab)) -> i64 (map-get-or (tab-val m) \"a\" 0))
          (def- relend ((n &Names)) -> i64 (+ (nn n) (nn n)))
          (list (relend (make-names (vec \"a\" \"b\"))) (il (make-ids (i64-vec-make 3 0)))
-               (tg (make-tab (put (map) \"a\" 7)))))"
+               (tg (make-tab (put (map) \"a\" 7))))"
         (list 4 3 7)
         env)
       (xae-assert-run "t24-qq-pack-dyn-macro"

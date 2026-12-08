@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 137 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -529,6 +529,8 @@ function xaTrdynCollect(stk, acc, ctx) {
     return xaTrdynCollect(tail(stk), acc, ctx);
   } else if (al_truthy(xaTrdynHeadP(head(stk), "quote"))) {
     return xaTrdynCollect(tail(stk), acc, ctx);
+  } else if (al_truthy(xaTrdynQqFormP(head(stk)))) {
+    return xaTrdynCollect(xaTrdynQqHoles(head(stk), tail(stk)), acc, ctx);
   } else if (al_truthy(xaTrdynDynTyP(head(stk), ctx))) {
     return xaTrdynCollect(tail(stk), cons(nth(1n, head(stk)), acc), ctx);
   } else if (al_truthy(xaTrdynPackFormP(head(stk)))) {
@@ -581,6 +583,23 @@ function xaTrdynPackFormP(x) {
       ? (pairp(tail(x)) && (pairp(tail(tail(x))) && al_bool((tail(tail(tail(x))) === null))))
       : null
   );
+}
+
+/**
+ * Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+ * holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+ */
+function xaTrdynQqFormP(x) {
+  return (
+    al_truthy(xaTrdynHeadP(x, "quasiquote"))
+      ? (pairp(tail(x)) && al_bool((tail(tail(x)) === null)))
+      : null
+  );
+}
+
+/** Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data). */
+function xaTrdynQqHoles(x, rest) {
+  return xaAppendFast(xaChkPushQqUnqRaw([cons(nth(1n, x), 0n)], null), rest);
 }
 
 /**
@@ -755,13 +774,15 @@ function xaTrdynMethodFty(ent, selft, binds, ctx, sigma) {
 
 /**
  * Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
- * `(pack-dyn <nominal> e)`, quoted data excluded.
+ * `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
  */
 function xaTrdynRw(x, ctx) {
   if ((pairp(x) === null)) {
     return x;
   } else if (al_truthy(xaTrdynHeadP(x, "quote"))) {
     return x;
+  } else if (al_truthy(xaTrdynQqFormP(x))) {
+    return [head(x), xaTrdynRwQq(nth(1n, x), 0n, ctx)];
   } else if (al_truthy(xaTrdynDynTyP(x, ctx))) {
     return xaTrdynSpecType(nth(1n, x), ctx);
   } else if (al_truthy(xaTrdynPackFormP(x))) {
@@ -783,6 +804,47 @@ function xaTrdynRwElems(xs, ctx, acc) {
 /** Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion. */
 function xaTrdynRw1(x, ctx) {
   return xaTrdynRw(x, ctx);
+}
+
+/**
+ * Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+ * templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+ */
+function xaTrdynRwQq(x, depth, ctx) {
+  if ((pairp(x) === null)) {
+    return x;
+  } else if (((al_truthy(xaTrdynHeadP(x, "unquote")) || al_truthy(xaTrdynHeadP(x, "unquote-splicing"))) &&
+    pairp(tail(x)) &&
+    (tail(tail(x)) === null))) {
+    return [
+      head(x),
+      (
+        al_equal(depth, 0n)
+          ? xaTrdynRw1(nth(1n, x), ctx)
+          : xaTrdynRwQq1(nth(1n, x), (depth - 1n), ctx)
+      )
+    ];
+  } else if (al_truthy(xaTrdynQqFormP(x))) {
+    return [head(x), xaTrdynRwQq1(nth(1n, x), (depth + 1n), ctx)];
+  } else if (al_truthy(xaTrdynHeadP(x, "__xa_vec_lit"))) {
+    return cons(head(x), xaTrdynRwQqElems(tail(x), depth, ctx, null));
+  } else {
+    return cons(xaTrdynRwQq1(head(x), depth, ctx), xaTrdynRwQq1(tail(x), depth, ctx));
+  }
+}
+
+/** Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written. */
+function xaTrdynRwQqElems(xs, depth, ctx, acc) {
+  if (pairp(xs)) {
+    return xaTrdynRwQqElems(tail(xs), depth, ctx, cons(xaTrdynRwQq1(head(xs), depth, ctx), acc));
+  } else {
+    return xaRevPrepend(acc, xs);
+  }
+}
+
+/** Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion. */
+function xaTrdynRwQq1(x, depth, ctx) {
+  return xaTrdynRwQq(x, depth, ctx);
 }
 
 /**

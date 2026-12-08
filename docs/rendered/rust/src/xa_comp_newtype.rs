@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,7 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
 
 /// Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
 pub fn xa_nt_err(msg: Val) -> Val {
@@ -1679,14 +1680,44 @@ pub fn xa_nt_rw_ref(n: Val, raw: Val, pfx: Val, stbl: Val) -> Val {
     let aff = (if pairp(rep) { nth(2, rep) } else { None });
     if ((pfx == "!") && aff.is_none()) {
         panic!("{}", concat("Type error: !", concat(n, concat(" is not a unique type: newtype ", concat(n, concat(" erases to ", concat(format_sexp(head(rep)), ", which has no unique form")))))));
-    } else if ((pfx == "&") && aff.is_none()) {
-        panic!("{}", concat("Type error: &", concat(n, concat(" is not a borrow type: newtype ", concat(n, concat(" erases to ", concat(format_sexp(head(rep)), ", which has no borrowed form")))))));
+    } else if (pfx == "&") {
+        let amp = (if pairp(rep) { xa_nt_amp_base(head(rep)) } else { None });
+        if amp.is_none() {
+            panic!("{}", concat("Type error: &", concat(n, concat(" is not a borrow type: newtype ", concat(n, concat(" erases to ", concat(format_sexp(head(rep)), ", which has no borrowed form")))))));
+        } else {
+            vec![sym("__xa_ntb"), raw, amp]
+        }
     } else if aff.is_none() {
         raw
-    } else if (pfx == "&") {
-        vec![sym("__xa_ntb"), raw, xa_nt_amp_of(head(rep))]
     } else {
         vec![sym("__xa_ntu"), raw, head(rep)]
+    }
+}
+
+/// The `!` spelling of a plain container base (`f64-vec` -> `!f64-vec`, `(vec str)` -> `(!vec str)`), or nil for a
+/// base that is not a symbol or a proper application headed by one.
+pub fn xa_nt_bang_of(b: Val) -> Val {
+    if (symbolp(b) && (!b.is_none())) {
+        string_to_symbol(concat("!", b.to_string()))
+    } else if (pairp(b) && al_truthy(&(xa_proper_list_p(b))) && symbolp(head(b)) && (!head(b).is_none())) {
+        cons(string_to_symbol(concat("!", head(b).to_string())), tail(b))
+    } else {
+        None
+    }
+}
+
+/// The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
+/// well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
+pub fn xa_nt_amp_base(raw: Val) -> Val {
+    if al_truthy(&(xa_nt_affine_raw_p(raw))) {
+        xa_nt_amp_of(raw)
+    } else {
+        let bang = xa_nt_bang_of(raw);
+        if ((!bang.is_none()) && al_truthy(&(xa_bor_valid_bang_p(bang)))) {
+            xa_nt_amp_of(bang)
+        } else {
+            None
+        }
     }
 }
 
@@ -1899,7 +1930,8 @@ pub fn xa_nt_rw_forms(forms: Val, stbl: Val) -> Val {
     }
 }
 
-/// Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil.
+/// Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
+/// borrowed form) in stypes `st`, else nil.
 pub fn xa_nt_affine_acc_name(hn: Val, ns: Val, st: Val) -> Val {
     if ns.is_none() {
         None
@@ -1908,8 +1940,12 @@ pub fn xa_nt_affine_acc_name(hn: Val, ns: Val, st: Val) -> Val {
         let m = xa_sb_get_val(concat(" ?ntmeta:", n), st);
         let rep = xa_nt_rep(n, st);
         if pairp(rep) {
-            if al_truthy(&(nth(2, rep))) {
-                (pairp(m) && (hn == concat(n, concat("-", nth(4, m)))))
+            if pairp(m) {
+                if (hn == concat(n, concat("-", nth(4, m)))) {
+                    al_or(nth(2, rep), || (!xa_nt_amp_base(head(rep)).is_none()))
+                } else {
+                    None
+                }
             } else {
                 None
             }
@@ -1923,9 +1959,8 @@ pub fn xa_nt_affine_acc_name(hn: Val, ns: Val, st: Val) -> Val {
     }
 }
 
-/// True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
-/// builtin operand) it projects that variable in borrow mode instead of consuming it.
-pub fn xa_nt_proj_call_p(a: Val, st: Val) -> Val {
+/// True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand.
+pub fn xa_nt_proj_step_p(a: Val, st: Val) -> Val {
     (
         pairp(a) &&
         (
@@ -1936,18 +1971,29 @@ pub fn xa_nt_proj_call_p(a: Val, st: Val) -> Val {
                     pairp(tail(a)) &&
                     (
                         tail(tail(a)).is_none() &&
-                        (
-                            symbolp(nth(1, a)) &&
-                            (
-                                (!(nth(1, a)).is_none()) &&
-                                (!(xa_nt_affine_acc_name(head(a).to_string(), xa_sb_get_val(" ?nt_names", st), st)).is_none())
-                            )
-                        )
+                        (!(xa_nt_affine_acc_name(head(a).to_string(), xa_sb_get_val(" ?nt_names", st), st)).is_none())
                     )
                 )
             )
         )
     )
+}
+
+/// Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil.
+pub fn xa_nt_proj_root(a: Val, st: Val) -> Val {
+    if (xa_nt_proj_step_p(a, st)).is_none() {
+        None
+    } else if (symbolp(nth(1, a)) && (!(nth(1, a)).is_none())) {
+        nth(1, a)
+    } else {
+        xa_nt_proj_root(nth(1, a), st)
+    }
+}
+
+/// True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
+/// read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+pub fn xa_nt_proj_call_p(a: Val, st: Val) -> Val {
+    (!(xa_nt_proj_root(a, st)).is_none())
 }
 
 /// Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project.
@@ -1957,7 +2003,7 @@ pub fn xa_nt_unproj_args(args: Val, st: Val, acc: Val) -> Val {
     } else if pairp(args).is_none() {
         xa_rev_prepend(acc, args)
     } else if al_truthy(&(xa_nt_proj_call_p(head(args), st))) {
-        xa_nt_unproj_args(tail(args), st, cons(nth(1, head(args)), acc))
+        xa_nt_unproj_args(tail(args), st, cons(xa_nt_proj_root(head(args), st), acc))
     } else {
         xa_nt_unproj_args(tail(args), st, cons(head(args), acc))
     }

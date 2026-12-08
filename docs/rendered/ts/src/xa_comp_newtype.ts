@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 143 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -1715,14 +1716,48 @@ export function xaNtRwRef(n: unknown, raw: unknown, pfx: unknown, stbl: unknown)
   const aff = (pairp(rep) ? nth(2n, rep) : null);
   if ((al_equal(pfx, "!") && (aff === null))) {
     throw new Error(("Type error: !" + (n + (" is not a unique type: newtype " + (n + (" erases to " + (formatSexp(head(rep)) + ", which has no unique form")))))));
-  } else if ((al_equal(pfx, "&") && (aff === null))) {
-    throw new Error(("Type error: &" + (n + (" is not a borrow type: newtype " + (n + (" erases to " + (formatSexp(head(rep)) + ", which has no borrowed form")))))));
+  } else if (al_equal(pfx, "&")) {
+    const amp = (pairp(rep) ? xaNtAmpBase(head(rep)) : null);
+    if ((amp === null)) {
+      throw new Error(("Type error: &" + (n + (" is not a borrow type: newtype " + (n + (" erases to " + (formatSexp(head(rep)) + ", which has no borrowed form")))))));
+    } else {
+      return [sym("__xa_ntb"), raw, amp];
+    }
   } else if ((aff === null)) {
     return raw;
-  } else if (al_equal(pfx, "&")) {
-    return [sym("__xa_ntb"), raw, xaNtAmpOf(head(rep))];
   } else {
     return [sym("__xa_ntu"), raw, head(rep)];
+  }
+}
+
+/**
+ * The `!` spelling of a plain container base (`f64-vec` -> `!f64-vec`, `(vec str)` -> `(!vec str)`), or nil for a
+ * base that is not a symbol or a proper application headed by one.
+ */
+export function xaNtBangOf(b: unknown): unknown {
+  if ((symbolp(b) && (!(b === null)))) {
+    return stringToSymbol(("!" + al_str(b)));
+  } else if ((pairp(b) && al_truthy(xaProperListP(b)) && symbolp(head(b)) && (!(head(b) === null)))) {
+    return cons(stringToSymbol(("!" + al_str(head(b)))), tail(b));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * The `&` base of a borrowable erased base: the `&` spelling of an affine `!B`, or of a plain `B` whose `!B` is a
+ * well-formed unique type (`vec`, `map`, `record`, `strbuf`, a packed vector); nil for a scalar or other base.
+ */
+export function xaNtAmpBase(raw: unknown): unknown {
+  if (al_truthy(xaNtAffineRawP(raw))) {
+    return xaNtAmpOf(raw);
+  } else {
+    const bang = xaNtBangOf(raw);
+    if (((!(bang === null)) && al_truthy(xaBorValidBangP(bang)))) {
+      return xaNtAmpOf(bang);
+    } else {
+      return null;
+    }
   }
 }
 
@@ -1928,7 +1963,10 @@ export function xaNtRwForms(forms: unknown, stbl: unknown): unknown {
   }
 }
 
-/** Newtype name when `hn` is the field accessor of an affine newtype in stypes `st`, else nil. */
+/**
+ * Newtype name when `hn` is the field accessor of a borrowable newtype (an affine base, or a plain base with a
+ * borrowed form) in stypes `st`, else nil.
+ */
 export function xaNtAffineAccName(hn: unknown, ns: unknown, st: unknown): unknown {
   if ((ns === null)) {
     return null;
@@ -1938,7 +1976,15 @@ export function xaNtAffineAccName(hn: unknown, ns: unknown, st: unknown): unknow
     const rep = xaNtRep(n, st);
     return (
       pairp(rep)
-        ? (al_truthy(nth(2n, rep)) ? (pairp(m) && al_equal(hn, (n + ("-" + nth(4n, m))))) : null)
+        ? (
+          pairp(m)
+            ? (
+              al_equal(hn, (n + ("-" + nth(4n, m))))
+                ? al_or(nth(2n, rep), () => al_bool((!(xaNtAmpBase(head(rep)) === null))))
+                : null
+            )
+            : null
+        )
         : null
     );
   })())) {
@@ -1948,11 +1994,8 @@ export function xaNtAffineAccName(hn: unknown, ns: unknown, st: unknown): unknow
   }
 }
 
-/**
- * True when `a` is an affine newtype field accessor applied to one variable: in a borrow position (a read-only
- * builtin operand) it projects that variable in borrow mode instead of consuming it.
- */
-export function xaNtProjCallP(a: unknown, st: unknown): unknown {
+/** True when `a` is one borrowable newtype field accessor call `(<n>-<field> x)` with exactly one operand. */
+export function xaNtProjStepP(a: unknown, st: unknown): unknown {
   return (
     pairp(a) &&
     (
@@ -1963,18 +2006,31 @@ export function xaNtProjCallP(a: unknown, st: unknown): unknown {
           pairp(tail(a)) &&
           (
             al_bool((tail(tail(a)) === null)) &&
-            (
-              symbolp(nth(1n, a)) &&
-              (
-                al_bool((!(nth(1n, a) === null))) &&
-                al_bool((!(xaNtAffineAccName(al_str(head(a)), xaSbGetVal(" ?nt_names", st), st) === null)))
-              )
-            )
+            al_bool((!(xaNtAffineAccName(al_str(head(a)), xaSbGetVal(" ?nt_names", st), st) === null)))
           )
         )
       )
     )
   );
+}
+
+/** Variable projected by a chain of borrowable newtype field accessors (`(names-val (hi-val h))` -> `h`), or nil. */
+export function xaNtProjRoot(a: unknown, st: unknown): unknown {
+  if ((xaNtProjStepP(a, st) === null)) {
+    return null;
+  } else if ((symbolp(nth(1n, a)) && (!(nth(1n, a) === null)))) {
+    return nth(1n, a);
+  } else {
+    return xaNtProjRoot(nth(1n, a), st);
+  }
+}
+
+/**
+ * True when `a` is a chain of borrowable newtype field accessors over one variable: in a borrow position (a
+ * read-only builtin operand) it projects that variable in borrow mode instead of consuming it.
+ */
+export function xaNtProjCallP(a: unknown, st: unknown): unknown {
+  return al_bool((!(xaNtProjRoot(a, st) === null)));
 }
 
 /** Read-only builtin operands with borrow-projecting accessor calls replaced by the variable they project. */
@@ -1984,7 +2040,7 @@ export function xaNtUnprojArgs(args: unknown, st: unknown, acc: unknown): unknow
   } else if ((pairp(args) === null)) {
     return xaRevPrepend(acc, args);
   } else if (al_truthy(xaNtProjCallP(head(args), st))) {
-    return xaNtUnprojArgs(tail(args), st, cons(nth(1n, head(args)), acc));
+    return xaNtUnprojArgs(tail(args), st, cons(xaNtProjRoot(head(args), st), acc));
   } else {
     return xaNtUnprojArgs(tail(args), st, cons(head(args), acc));
   }

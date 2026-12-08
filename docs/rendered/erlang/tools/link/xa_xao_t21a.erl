@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 39 fns, 0 structs | 4 effectful]
-% effects: pmap=1
+% [Alien pure view (erlang) | 43 fns, 0 structs | 4 effectful]
+% effects: pmap=2
 -module(alien_mod).
--export([xal_t21a_meta_p/2, xal_t21a_dup_key/1, xal_t21a_dup_step/5, xal_t21a_nt_names/1, xal_t21a_meta_needs_t21_p/2, xal_t21a_sig_needs_t21_p/2, xal_t21a_build_info/1, xal_t21a_info_of/1, xal_t21a_run_pipe/1, xal_t21a_chk_producer/2, xal_t21a_any_t21_producer_p/2, xal_t21a_needs_refine_p/3, xal_t21a_meta_text_for/2, xal_t21a_text_of/4, xal_run_self_test_t21a/0]).
+-export([xal_t21a_meta_p/2, xal_t21a_dup_key/1, xal_t21a_dup_step/5, xal_t21a_nt_names/1, xal_t21a_meta_needs_t21_p/2, xal_t21a_sig_needs_t21_p/2, xal_t21a_build_info/1, xal_t21a_info_of/1, xal_t21a_run_pipe/1, xal_t21a_chk_producer/2, xal_t21a_any_pending_p/1, xal_t21a_relax_pending/1, xal_t21a_any_t21_producer_p/2, xal_t21a_needs_refine_p/3, xal_t21a_meta_text_for/2, xal_t21a_text_of/4, xal_run_self_test_t21a/0]).
 
 %% True when every entry of a `__xa_newtype_meta` type-parameter list is a non-empty lowercase string.
 % local
@@ -431,6 +431,59 @@ xal_t21a_chk_producer(Pidx, Ictx) ->
         true -> error(al_at(Pinfo, 2));
         false -> true
     end.
+
+%% True when a producer in `pids` publishes Wave-T21 records without the `t21` marker (its producer check would trap).
+% local
+% -spec xal_t21a_pids_pending_p(xal_intlist(), xal_idxvecmap()) -> boolean().
+xal_t21a_pids_pending_p(Pids, Pmap) ->
+    case (Pids =:= nil orelse Pids =:= []) of
+        true -> nil;
+        false ->
+            Pinfo = maps:get(al_car(Pids), Pmap, nil),
+            case (al_truthy(Pinfo) andalso al_truthy(al_at(Pinfo, 2))) of
+                true -> true;
+                false -> xal_t21a_pids_pending_p(al_cdr(Pids), Pmap)
+            end
+    end.
+
+%% True when some unit's isolated interface names a sibling newtype without the `t21` marker it gains only from its
+%% own phase-2 re-derivation.
+% -spec xal_t21a_any_pending_p(list()) -> boolean().
+xal_t21a_any_pending_p(Ictx) ->
+    Pmap = al_at(xal_t21a_info_of(Ictx), 1),
+    xal_t21a_pids_pending_p(maps:keys(Pmap), Pmap).
+
+%% Marks every pending producer of `pmap` as carrying the marker (status `(vec t needs nil)`).
+% local
+% -spec xal_t21a_relax_pmap(xal_intlist(), xal_idxvecmap()) -> xal_idxvecmap().
+xal_t21a_relax_pmap(Ks, Pmap) ->
+    case (Ks =:= nil orelse Ks =:= []) of
+        true -> Pmap;
+        false ->
+            Pinfo = maps:get(al_car(Ks), Pmap, nil),
+            xal_t21a_relax_pmap(
+                al_cdr(Ks),
+                case (al_truthy(Pinfo) andalso al_truthy(al_at(Pinfo, 2))) of
+                    true -> al_put(Pmap, al_car(Ks), al_vec([true, al_at(Pinfo, 1), nil]));
+                    false -> Pmap
+                end
+            )
+    end.
+
+%% Phase-2-only interface context in which pending producers' groups count as marked: every unit of the build comes
+%% from the same compiler, and the strict context is still used for the final interfaces and every object compile.
+% -spec xal_t21a_relax_pending(list()) -> list().
+xal_t21a_relax_pending(Ictx) ->
+    Info = xal_t21a_info_of(Ictx),
+    al_vec([
+        al_at(Ictx, 0),
+        al_at(Ictx, 1),
+        al_at(Ictx, 2),
+        al_at(Ictx, 3),
+        al_vec_get_or(Ictx, 4, nil),
+        al_vec_get_or(Ictx, 5, nil),
+        al_vec([al_at(Info, 0), xal_t21a_relax_pmap(maps:keys(al_at(Info, 1)), al_at(Info, 1))])
+    ]).
 
 %% True when producer `pidx` carries `(__xa_xif_feat "t21")`.
 % local

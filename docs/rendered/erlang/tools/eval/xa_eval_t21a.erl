@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 50 fns, 0 structs | 1 effectful]
+% [Alien pure view (erlang) | 51 fns, 0 structs | 1 effectful]
 -module(alien_mod).
--export([xae_t21a_ntbase_tag/0, xae_t21a_ntbase_p/1, xae_t21a_carrier_r2_p/1, xae_t21a_carrier_args_p/1, xae_t21a_carrier_p/1, xae_t21a_unwrap_carrier_r2/1, xae_t21a_prescan_carrier/4, xae_t21a_desugar_forms/1, xae_t21a_finalize_prescan/2, xae_t21a_sym_amp_p/1, xae_t21a_qual_nt_head_p/2, xae_t21a_erased_name/2, xae_t21a_validate_qual_sym/4, xae_t21a_validate_qual_app/7, xae_t21a_mod_rw_qual_sym/3, xae_t21a_extract_bind_lhs/2, xae_t21a_bang_nt_ok_p/2, xae_t21a_is_newtype_p/2, xae_t21a_type_pat_test/3, xae_t21a_eval_nt_ok_p/4, xae_t21a_eval_newtype/2]).
+-export([xae_t21a_ntbase_tag/0, xae_t21a_ntbase_p/1, xae_t21a_carrier_r2_p/1, xae_t21a_carrier_args_p/1, xae_t21a_carrier_p/1, xae_t21a_unwrap_carrier_r2/1, xae_t21a_prescan_carrier/4, xae_t21a_desugar_forms/1, xae_t21a_finalize_prescan/2, xae_t21a_sym_amp_p/1, xae_t21a_qual_nt_head_p/2, xae_t21a_erased_name/2, xae_t21a_validate_qual_sym/4, xae_t21a_validate_qual_app/7, xae_t21a_mod_rw_qual_sym/3, xae_t21a_extract_bind_lhs/2, xae_t21a_bang_nt_ok_p/2, xae_t21a_qual_nt_ok_p/3, xae_t21a_is_newtype_p/2, xae_t21a_type_pat_test/3, xae_t21a_eval_nt_ok_p/4, xae_t21a_eval_newtype/2]).
 
 %% Unforgeable marker function tagging the base type of a desugared newtype carrier `(struct Hdr (field (<tag> Base)))`.
 xae_t21a_ntbase_tag() ->
@@ -918,7 +918,7 @@ xae_t21a_validate_qual_sym(IsAmp, Tail, Smap, Intarg) ->
         true -> xae_raise("Type error: uniqueness annotation ! is only allowed at top level");
         false -> case (al_truthy(IsAmp) andalso al_truthy(Intarg)) of
             true -> xae_raise(("Type error: unknown type &" ++ Tail));
-            false -> case (not al_truthy(xae_t21a_bang_nt_ok_p(Tail, Smap))) of
+            false -> case (not al_truthy(xae_t21a_qual_nt_ok_p(IsAmp, Tail, Smap))) of
                 true -> xae_t21a_raise_bad_qual(IsAmp, Tail, Smap);
                 false -> Ar = xae_lookup_tdecl_arity(Tail, Smap),
                 case ((not (Ar =:= nil orelse Ar =:= [])) andalso (Ar =:= 0)) of
@@ -942,7 +942,7 @@ xae_t21a_validate_qual_app(IsAmp, Tail, Args, Smap, Tpset, Effset, Intarg) ->
         true -> xae_raise("Type error: uniqueness annotation ! is only allowed at top level");
         false -> case (al_truthy(IsAmp) andalso al_truthy(Intarg)) of
             true -> xae_raise(("Type error: unknown parameterized type &" ++ Tail));
-            false -> case (not al_truthy(xae_t21a_bang_nt_ok_p(Tail, Smap))) of
+            false -> case (not al_truthy(xae_t21a_qual_nt_ok_p(IsAmp, Tail, Smap))) of
                 true -> xae_t21a_raise_bad_qual(IsAmp, Tail, Smap);
                 false -> Ar = xae_lookup_tdecl_arity(Tail, Smap),
                 N = xae_proper_list_len_loop(Args, 0),
@@ -1061,6 +1061,20 @@ xae_t21a_bang_nt_ok_p(S, Smap) ->
                     end;
                 false -> nil
             end
+    end.
+
+%% True when `!N` (an affine container base) or `&N` (any container base with a borrowed form, affine or plain)
+%% is admissible for newtype `s`, matching the compiler's messages 14 and 15.
+% -spec xae_t21a_qual_nt_ok_p(boolean(), string(), any()) -> boolean().
+xae_t21a_qual_nt_ok_p(IsAmp, S, Smap) ->
+    case al_truthy(xae_t21a_bang_nt_ok_p(S, Smap)) of
+        true ->
+            case IsAmp of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    (not al_null(al_map_get_or(Smap, al_sym(("__nt_affine:" ++ S)), nil)))
+            end;
+        false -> nil
     end.
 
 %% True when lowercase name `low` is a declared newtype in `smap`.

@@ -2061,7 +2061,7 @@ func xaUqEvalCall(hn any, args any, borrowP any, env any, dead any, uid any, kst
 					uhit := xaUqUtblGet(hn, utbl)
 					pu := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alHead(alTail(uhit)) }()
 					ru := func() any { if ((uhit == nil) || (alTail(uhit) == nil)) { return nil }; return alTail(alTail(uhit)) }()
-					bs := xaBorCollectLent(args, pu, env, nil)
+					bs := xaBorCollectLent(xaNtUnprojArgs(args, xaNthSafe(4, state), nil), pu, env, nil)
 					k1 := alCons([]any{alSym("ret-fn"), ru}, kstk)
 					return xaUqEvalFnArgs(
 						args,

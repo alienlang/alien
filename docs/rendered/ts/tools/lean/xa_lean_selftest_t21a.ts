@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 15 fns, 0 structs | 5 effectful]
+// [Alien pure view (ts) | 16 fns, 0 structs | 5 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -34,13 +34,70 @@ const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 
  */
 // local
 function xalStT21aPosSrc(): string {
-  return ("(newtype UserId i64)\n" + "(newtype OrderId i64)\n" + "(newtype Meters f64)\n" + "(newtype Price f64 amount)\n" + "(newtype Name str)\n" + "(newtype (Tagged a) a)\n" + "(struct User (u i64))\n" + "(newtype (Id a) i64)\n" + "(newtype A i64)\n" + "(newtype B A)\n" + "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" + "(struct Server (port Port))\n" + "(struct Pt (x i64))\n" + "(newtype Wrap Pt)\n" + "(newtype Flag bool)\n" + "(data Ep (Tcp (p Port)) (Udp (n i64)))\n" + "(struct carid (val (__xa_ntbase i64)))\n" + "(struct carport (val (__xa_ntbase i64) (and (>= val 1) (<= val 65535))))\n" + "(trait (Tag a) (tag-num ((x a)) -> i64))\n" + "(impl (Tag UserId) (def tag-num ((x UserId)) -> i64 (userid-val x)))\n" + "(impl (Tag OrderId) (def tag-num ((x OrderId)) -> i64 (+ (orderid-val x) 1)))\n" + "(def rt-uid ((x i64)) -> i64 (ensures (= result x)) (userid-val (make-userid x)))\n" + "(def upd-uid ((u UserId) (y i64)) -> i64 (ensures (= result y)) (userid-val (userid-with-val u y)))\n" + "(def id-m ((m Meters)) -> Meters (make-meters (meters-val m)))\n" + "(def id-pr ((p Price)) -> Price (price-with-amount p (price-amount p)))\n" + "(def name-len ((n Name)) -> i64 (ensures (= result (len (name-val n)))) (len (name-val n)))\n" + "(def rt-tag ((x i64)) -> i64 (ensures (= result x)) (tagged-val (make-tagged x)))\n" + "(def mk-ph ((x i64)) -> (Id User) (make-id x))\n" + "(def rt-ph ((x i64)) -> i64 (ensures (= result x)) (id-val (mk-ph x)))\n" + "(def rt-chain ((x i64)) -> i64 (ensures (= result x)) (a-val (b-val (make-b (make-a x)))))\n" + "(def rt-car ((x i64)) -> i64 (ensures (= result x)) (carid-val (make-carid x)))\n" + "(def ok-carport ((p Carport)) -> i64 (ensures (and (>= result 1) (<= result 65535))) (carport-val p))\n" + "(def use-port ((p Port)) -> i64 (ensures (and (>= result 1) (<= result 65535))) (port-val p))\n" + "(def ok-80 () -> i64 (ensures (= result 80)) (port-val (make-port 80)))\n" + "(def mk-srv ((x i64)) -> Server (requires (and (>= x 1) (<= x 65535))) (make-Server (make-port x)))\n" + "(def srv-port ((s Server)) -> i64 (ensures (and (>= result 1) (<= result 65535))) (port-val (Server-port s)))\n" + "(def mk-ep ((p Port)) -> Ep (Tcp p))\n" + "(def ep-ok ((e Ep)) -> (i64 (>= result 1)) (match e ((Tcp p) (port-val p)) ((Udp n) 1)))\n" + "(def tag-u ((u UserId)) -> i64 (ensures (= result (userid-val u))) (tag-num u))\n" + "(def tag-o ((o OrderId)) -> i64 (ensures (= result (+ (orderid-val o) 1))) (tag-num o))\n");
+  return ("(newtype UserId i64)\n" + "(newtype OrderId i64)\n" + "(newtype Meters f64)\n" + "(newtype Price f64 amount)\n" + "(newtype Name str)\n" + "(newtype (Tagged a) a)\n" + "(struct User (u i64))\n" + "(newtype (Id a) i64)\n" + "(newtype A i64)\n" + "(newtype B A)\n" + "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" + "(struct Server (port Port))\n" + "(struct Pt (x i64))\n" + "(newtype Wrap Pt)\n" + "(newtype Flag bool)\n" + "(data Ep (Tcp (p Port)) (Udp (n i64)))\n" + "(struct carid (val (__xa_ntbase i64)))\n" + "(struct carport (val (__xa_ntbase i64) (and (>= val 1) (<= val 65535))))\n" + "(trait (Tag a) (tag-num ((x a)) -> i64))\n" + "(impl (Tag UserId) (def tag-num ((x UserId)) -> i64 (userid-val x)))\n" + "(impl (Tag OrderId) (def tag-num ((x OrderId)) -> i64 (+ (orderid-val x) 1)))\n" + "(def rt-uid ((x i64)) -> i64 (ensures (= result x)) (userid-val (make-userid x)))\n" + "(def upd-uid ((u UserId) (y i64)) -> i64 (ensures (= result y)) (userid-val (userid-with-val u y)))\n" + "(def id-m ((m Meters)) -> Meters (make-meters (meters-val m)))\n" + "(def id-pr ((p Price)) -> Price (price-with-amount p (price-amount p)))\n" + "(def name-len ((n Name)) -> i64 (ensures (= result (len (name-val n)))) (len (name-val n)))\n" + "(def rt-tag ((x i64)) -> i64 (ensures (= result x)) (tagged-val (make-tagged x)))\n" + "(def mk-ph ((x i64)) -> (Id User) (make-id x))\n" + "(def rt-ph ((x i64)) -> i64 (ensures (= result x)) (id-val (mk-ph x)))\n" + "(def rt-chain ((x i64)) -> i64 (ensures (= result x)) (a-val (b-val (make-b (make-a x)))))\n" + "(def rt-car ((x i64)) -> i64 (ensures (= result x)) (carid-val (make-carid x)))\n" + "(def ok-carport ((p Carport)) -> i64 (ensures (and (>= result 1) (<= result 65535))) (carport-val p))\n" + "(def use-port ((p Port)) -> i64 (ensures (and (>= result 1) (<= result 65535))) (port-val p))\n" + "(def ok-80 () -> i64 (ensures (= result 80)) (port-val (make-port 80)))\n" + "(def mk-srv ((x i64)) -> Server (requires (and (>= x 1) (<= x 65535))) (make-Server (make-port x)))\n" + "(def srv-port ((s Server)) -> i64 (ensures (and (>= result 1) (<= result 65535))) (port-val (Server-port s)))\n" + "(def mk-ep ((p Port)) -> Ep (Tcp p))\n" + "(def ep-ok ((e Ep)) -> (i64 (>= result 1)) (match e ((Tcp p) (port-val p)) ((Udp n) 1)))\n" + "(def tag-u ((u UserId)) -> i64 (ensures (= result (userid-val u))) (tag-num u))\n" + "(def tag-o ((o OrderId)) -> i64 (ensures (= result (+ (orderid-val o) 1))) (tag-num o))\n" + "(def eq-uid ((u UserId) (v UserId)) -> bool (ensures (equal result (= (userid-val u) (userid-val v)))) (= u v))\n" + "(def same-uid ((u UserId)) -> UserId (ensures (= result u)) u)\n" + "(def eq-mk ((x i64) (y i64)) -> bool (ensures (equal result (= x y))) (= (make-userid x) (make-userid y)))\n" + "(def eq-name ((a Name) (b Name)) -> bool (ensures (equal result (equal (name-val a) (name-val b)))) (equal a b))\n" + "(def eq-port ((p Port) (q Port)) -> bool (ensures (equal result (= (port-val p) (port-val q)))) (= p q))\n" + "(def uid-p-ok ((u UserId)) -> bool (ensures (eq result t)) (userid-p u))\n" + "(def opt-uid ((u (? UserId))) -> i64 (ensures (>= result 0)) (if (null u) 0 (let ((v (userid-val u))) (if (>= v 0) v 0))))\n" + "(def mk-opt-uid ((x i64)) -> (? UserId) (ensures (if (null result) (< x 0) (= (userid-val result) x)))\n" + "  (if (< x 0) nil (make-userid x)))\n" + "(def use-opt-uid ((x i64)) -> i64 (ensures (>= result 0)) (opt-uid (make-userid x)))\n" + "(def eq-b ((x B) (y B)) -> bool (ensures (equal result (= (a-val (b-val x)) (a-val (b-val y))))) (= x y))\n" + "(def opt-port ((p (? Port))) -> i64 (ensures (>= result 1)) (if (null p) 1 (port-val p)))\n" + "(def req-uid ((x i64)) -> UserId (requires (> x 0)) (make-userid x))\n" + "(def uid-p-req ((x i64)) -> bool (requires (> x 0)) (ensures (eq result t)) (userid-p (req-uid x)))\n");
 }
 
-/** Module-scoped newtype positive program (including carrier form inside a module and affine/borrow newtype). */
+/**
+ * Kernel-rejected Wave-T24 paper cut A negatives: false claims over newtype `=` (chains included), `<n>-p` (whose
+ * operand keeps its callee `requires`), `(? N)` and `(? Port)` invariants, and an unguarded `make-port` under a
+ * nullable return or inside an equality.
+ */
+// local
+function xalStT24Knegs(): unknown {
+  const nts = "(newtype UserId i64)\n(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n";
+  return [
+    [
+      "t24_kneg_eq",
+      "T24KNegEq",
+      (nts + "(def bad ((u UserId) (v UserId)) -> bool (ensures (eq result t)) (= u v))\n")
+    ],
+    [
+      "t24_kneg_eq_mk",
+      "T24KNegEqMk",
+      (nts + "(def bad ((x i64) (y i64)) -> bool (ensures (eq result t)) (= (make-userid x) (make-userid y)))\n")
+    ],
+    [
+      "t24_kneg_pred",
+      "T24KNegPred",
+      (nts + "(def bad ((u UserId)) -> bool (ensures (not result)) (userid-p u))\n")
+    ],
+    [
+      "t24_kneg_opt",
+      "T24KNegOpt",
+      (nts + "(def bad ((u (? UserId))) -> i64 (ensures (>= result 1)) (if (null u) 0 (userid-val u)))\n")
+    ],
+    [
+      "t24_kneg_opt_port",
+      "T24KNegOptPort",
+      (nts + "(def bad ((x i64)) -> (? Port) (if (< x 0) nil (make-port x)))\n")
+    ],
+    [
+      "t24_kneg_eq_port",
+      "T24KNegEqPort",
+      (nts + "(def bad ((x i64)) -> bool (= (make-port x) (make-port 5)))\n")
+    ],
+    [
+      "t24_kneg_pred_req",
+      "T24KNegPredReq",
+      (nts + "(def req-uid ((x i64)) -> UserId (requires (> x 0)) (make-userid x))\n" + "(def bad ((x i64)) -> bool (ensures (eq result t)) (userid-p (req-uid x)))\n")
+    ],
+    [
+      "t24_kneg_opt_port_inv",
+      "T24KNegOptPortInv",
+      (nts + "(def bad ((p (? Port))) -> i64 (ensures (>= result 2)) (if (null p) 2 (port-val p)))\n")
+    ],
+    [
+      "t24_kneg_chain_eq",
+      "T24KNegChainEq",
+      (nts + "(newtype A UserId)\n(def bad ((x A) (y A)) -> bool (ensures (eq result t)) (= x y))\n")
+    ]
+  ];
+}
+
+/** Module-scoped newtype positive program (carrier form inside a module, affine `&Buf` and plain-base `&Ids` borrows). */
 // local
 function xalStT21aModSrc(): string {
-  return ("(module acct (export UserId make-userid userid-val Port make-port port-val)\n" + "  (newtype UserId i64)\n" + "  (struct port (val (__xa_ntbase (i64 p (and (>= p 1) (<= p 65535)))))))\n" + "(import acct)\n" + "(newtype Buf !i64-vec)\n" + "(def peek-buf ((b &Buf)) -> i64 (ensures (>= result 0)) (i64-vec-len (buf-val b)))\n" + "(def ok-mod ((x i64)) -> i64 (ensures (= result x)) (userid-val (make-userid x)))\n" + "(def ok-mport ((p Port)) -> i64 (ensures (>= result 1)) (port-val p))\n");
+  return ("(module acct (export UserId make-userid userid-val Port make-port port-val)\n" + "  (newtype UserId i64)\n" + "  (struct port (val (__xa_ntbase (i64 p (and (>= p 1) (<= p 65535)))))))\n" + "(import acct)\n" + "(newtype Buf !i64-vec)\n" + "(def peek-buf ((b &Buf)) -> i64 (ensures (>= result 0)) (i64-vec-len (buf-val b)))\n" + "(newtype Ids i64-vec)\n" + "(def peek-ids ((m &Ids)) -> i64 (ensures (>= result 0)) (i64-vec-len (ids-val m)))\n" + "(def ok-mod ((x i64)) -> i64 (ensures (= result x)) (userid-val (make-userid x)))\n" + "(def ok-mport ((p Port)) -> i64 (ensures (>= result 1)) (port-val p))\n");
 }
 
 /** Kernel-rejected negative 1: `(make-port 0)` violates refined newtype obligation. */
@@ -108,6 +165,10 @@ function xalStT21aExtractNegs(): unknown {
     ],
     [
       ("(struct Pt (x i64)) (newtype Wrap Pt)\n" + "(def f ((x (? Wrap))) -> bool (ensures (eq result t)) (wrap-p x))\n"),
+      "cannot extract contract for f"
+    ],
+    [
+      ("(newtype Flag bool)\n" + "(def f ((a Flag)) -> bool (ensures (eq result t)) (if (equal a (make-flag nil)) t (equal a (make-flag t))))\n"),
       "cannot extract contract for f"
     ]
   ];
@@ -184,10 +245,46 @@ function xalStT21aModelOkP(c1: string, c2: string): boolean {
                                                                       ? (
                                                                         al_truthy(xalStrContainsP(c1, "theorem tag_u_spec"))
                                                                           ? (
-                                                                            al_truthy(xalStrContainsP(c2, "theorem ok_mod_spec"))
+                                                                            al_truthy(xalStrContainsP(c1, "theorem eq_uid_spec"))
                                                                               ? (
-                                                                                al_truthy(xalStrContainsP(c2, "theorem ok_mport_spec"))
-                                                                                  ? xalStrContainsP(c2, "theorem peek_buf_spec")
+                                                                                al_truthy(xalStrContainsP(c1, "theorem eq_name_spec"))
+                                                                                  ? (
+                                                                                    al_truthy(xalStrContainsP(c1, "theorem uid_p_ok_spec"))
+                                                                                      ? (
+                                                                                        al_truthy(xalStrContainsP(c1, "theorem opt_uid_spec"))
+                                                                                          ? (
+                                                                                            al_truthy(xalStrContainsP(c1, "theorem mk_opt_uid_spec"))
+                                                                                              ? (
+                                                                                                al_truthy(xalStrContainsP(c1, "theorem eq_b_spec"))
+                                                                                                  ? (
+                                                                                                    al_truthy(xalStrContainsP(c1, "theorem opt_port_spec"))
+                                                                                                      ? (
+                                                                                                        al_truthy(xalStrContainsP(c1, "theorem uid_p_req_spec"))
+                                                                                                          ? (
+                                                                                                            al_truthy(xalStrContainsP(c2, "theorem ok_mod_spec"))
+                                                                                                              ? (
+                                                                                                                al_truthy(xalStrContainsP(c2, "theorem ok_mport_spec"))
+                                                                                                                  ? (
+                                                                                                                    al_truthy(xalStrContainsP(c2, "theorem peek_buf_spec"))
+                                                                                                                      ? xalStrContainsP(c2, "theorem peek_ids_spec")
+                                                                                                                      : null
+                                                                                                                  )
+                                                                                                                  : null
+                                                                                                              )
+                                                                                                              : null
+                                                                                                          )
+                                                                                                          : null
+                                                                                                      )
+                                                                                                      : null
+                                                                                                  )
+                                                                                                  : null
+                                                                                              )
+                                                                                              : null
+                                                                                          )
+                                                                                          : null
+                                                                                      )
+                                                                                      : null
+                                                                                  )
                                                                                   : null
                                                                               )
                                                                               : null
@@ -266,7 +363,10 @@ function xalStT21aPrepKnegs(specs: unknown, tmpDir: string, usePre: unknown, acc
   }
 }
 
-/** Checks that every kernel-negative job failed with `unsolved goals` under Lean 4, returning `(cons ok count-or-detail)`. */
+/**
+ * Checks that every kernel-negative job failed under Lean 4 (`unsolved goals`, or an unprovable `requires` auto-param),
+ * returning `(cons ok count-or-detail)`.
+ */
 // local
 /** @caps (!io !exec) */
 function xalStT21aChkKnegs(jobs: unknown, leanBin: unknown, tmpDir: unknown, resMap: unknown, usePre: unknown, n: bigint): unknown {
@@ -276,7 +376,9 @@ function xalStT21aChkKnegs(jobs: unknown, leanBin: unknown, tmpDir: unknown, res
     const j = head(jobs);
     const e = xalStGetLeanRes(leanBin, tmpDir, resMap, nth(0n, j), nth(1n, j), usePre);
     const out = (nth(1n, e) + "\n" + nth(2n, e));
-    if (((!(nth(0n, e) === 0n)) && al_truthy(xalStrContainsP(out, "unsolved goals")))) {
+    if (((!(nth(0n, e) === 0n)) &&
+      (al_truthy(xalStrContainsP(out, "unsolved goals")) ||
+        al_truthy(xalStrContainsP(out, "could not synthesize default value"))))) {
       return xalStT21aChkKnegs(tail(jobs), leanBin, tmpDir, resMap, usePre, al_wrap((n + 1n)));
     } else {
       return cons(null, (nth(0n, j) + " rc=" + al_str(nth(0n, e)) + " out=" + out));
@@ -284,7 +386,7 @@ function xalStT21aChkKnegs(jobs: unknown, leanBin: unknown, tmpDir: unknown, res
   }
 }
 
-/** Prepares Wave-T21A live Lean 4 jobs: whole-file positive, module positive, and 5 kernel-refuted negatives. */
+/** Prepares Wave-T21A live Lean 4 jobs: whole-file positive, module positive, and 14 kernel-refuted negatives. */
 /** @caps !fs */
 export function xalStPrepT21a(leanBin: unknown, tmpDir: unknown, usePre: unknown): unknown {
   const nr = xalStT21aChkNegs(xalStT21aExtractNegs(), 0n);
@@ -305,13 +407,19 @@ export function xalStPrepT21a(leanBin: unknown, tmpDir: unknown, usePre: unknown
       } else if ((ok2 === null)) {
         return [sym("done"), null, ("T21A module positive failed to extract: " + c2)];
       } else {
-        const kr = xalStT21aPrepKnegs([
+        const kr = xalStT21aPrepKnegs(cons(
           ["t21a_kneg_zero", "T21aKNegZero", xalStT21aKnegZero()],
-          ["t21a_kneg_unref", "T21aKNegUnref", xalStT21aKnegUnref()],
-          ["t21a_kneg_forge_any", "T21aKNegForgeAny", xalStT21aKnegForgeAny()],
-          ["t21a_kneg_wrap_p", "T21aKNegWrapP", xalStT21aKnegWrapP()],
-          ["t21a_kneg_flag_p", "T21aKNegFlagP", xalStT21aKnegFlagP()]
-        ], tmpDir, usePre, null);
+          cons(
+            ["t21a_kneg_unref", "T21aKNegUnref", xalStT21aKnegUnref()],
+            cons(
+              ["t21a_kneg_forge_any", "T21aKNegForgeAny", xalStT21aKnegForgeAny()],
+              cons(
+                ["t21a_kneg_wrap_p", "T21aKNegWrapP", xalStT21aKnegWrapP()],
+                cons(["t21a_kneg_flag_p", "T21aKNegFlagP", xalStT21aKnegFlagP()], xalStT24Knegs())
+              )
+            )
+          )
+        ), tmpDir, usePre, null);
         if ((head(kr) === null)) {
           return [sym("done"), null, tail(kr)];
         } else {
@@ -331,7 +439,7 @@ export function xalStPrepT21a(leanBin: unknown, tmpDir: unknown, usePre: unknown
   }
 }
 
-/** Verifies live Lean 4.36.0 results for Wave-T21A (0 sorry, 0 sorryAx, 0 warnings, 5/5 kernel negatives refuted). */
+/** Verifies live Lean 4.36.0 results for Wave-T21A (0 sorry, 0 sorryAx, 0 warnings, 14/14 kernel negatives refuted). */
 /** @caps (!io !exec) */
 export function xalStFinishT21a(leanBin: unknown, tmpDir: unknown, prep: unknown, resMap: unknown, usePre: unknown): unknown {
   const tag = al_at(prep, 0n);

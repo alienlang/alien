@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 132 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 137 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -661,6 +661,8 @@ func xaTrdynCollect(stk any, acc any, ctx any) any {
 		return xaTrdynCollect(alTail(stk), acc, ctx)
 	} else if alTruthy(xaTrdynHeadP(alHead(stk), "quote")) {
 		return xaTrdynCollect(alTail(stk), acc, ctx)
+	} else if alTruthy(xaTrdynQqFormP(alHead(stk))) {
+		return xaTrdynCollect(xaTrdynQqHoles(alHead(stk), alTail(stk)), acc, ctx)
 	} else if alTruthy(xaTrdynDynTyP(alHead(stk), ctx)) {
 		return xaTrdynCollect(alTail(stk), alCons(nth(1, alHead(stk)), acc), ctx)
 	} else if alTruthy(xaTrdynPackFormP(alHead(stk))) {
@@ -718,6 +720,22 @@ func xaTrdynPackFormP(x any) any {
 			return (pairp(alTail(x)) && pairp(alTail(alTail(x))) && (alTail(alTail(alTail(x))) == nil))
 		},
 	)
+}
+
+// Tests whether a form is a one-operand `quasiquote` template: its body is data, and only its depth-0 `,` and `,@`
+// holes are code, so a macro emitting `(pack-dyn Trait ,e)` names no trait of the unit that defines the macro.
+func xaTrdynQqFormP(x any) any {
+	return alAnd(
+		xaTrdynHeadP(x, "quasiquote"),
+		func() any {
+			return (pairp(alTail(x)) && (alTail(alTail(x)) == nil))
+		},
+	)
+}
+
+// Pushes the depth-0 hole expressions of a `quasiquote` template onto a walk stack (the template itself is data).
+func xaTrdynQqHoles(x any, rest any) any {
+	return xaAppendFast(xaChkPushQqUnqRaw([]any{alCons(nth(1, x), 0)}, nil), rest)
 }
 
 // Pushes the elements of a list onto a walk stack (a list's tail is never itself treated as a form, so
@@ -876,12 +894,14 @@ func xaTrdynMethodFty(ent any, selft any, binds any, ctx any, sigma any) any {
 }
 
 // Rewrites every `(dyn spec)` of a form to its nominal type and every `(pack-dyn spec e)` to
-// `(pack-dyn <nominal> e)`, quoted data excluded.
+// `(pack-dyn <nominal> e)`, quoted data and quasiquote templates (outside their holes) excluded.
 func xaTrdynRw(x any, ctx any) any {
 	if (pairp(x) == nil) {
 		return x
 	} else if alTruthy(xaTrdynHeadP(x, "quote")) {
 		return x
+	} else if alTruthy(xaTrdynQqFormP(x)) {
+		return []any{alHead(x), xaTrdynRwQq(nth(1, x), 0, ctx)}
 	} else if alTruthy(xaTrdynDynTyP(x, ctx)) {
 		return xaTrdynSpecType(nth(1, x), ctx)
 	} else if alTruthy(xaTrdynPackFormP(x)) {
@@ -903,6 +923,41 @@ func xaTrdynRwElems(xs any, ctx any, acc any) any {
 // Indirection keeping `xa-trdyn-rw` free of non-tail direct self-recursion.
 func xaTrdynRw1(x any, ctx any) any {
 	return xaTrdynRw(x, ctx)
+}
+
+// Rebuilds a quasiquote template at nesting `depth`, rewriting only its depth-0 `,` / `,@` holes as code; nested
+// templates step the depth exactly as `xa-chk-push-qq-unq-raw` does, and `__xa_vec_lit` elements stay elements.
+func xaTrdynRwQq(x any, depth any, ctx any) any {
+	if (pairp(x) == nil) {
+		return x
+	} else if ((alTruthy(xaTrdynHeadP(x, "unquote")) || alTruthy(xaTrdynHeadP(x, "unquote-splicing"))) &&
+		pairp(alTail(x)) &&
+		(alTail(alTail(x)) == nil)) {
+		return []any{
+			alHead(x),
+			func() any { if alEqual(depth, 0) { return xaTrdynRw1(nth(1, x), ctx) }; return xaTrdynRwQq1(nth(1, x), (depth - 1), ctx) }(),
+		}
+	} else if alTruthy(xaTrdynQqFormP(x)) {
+		return []any{alHead(x), xaTrdynRwQq1(nth(1, x), (depth + 1), ctx)}
+	} else if alTruthy(xaTrdynHeadP(x, "__xa_vec_lit")) {
+		return alCons(alHead(x), xaTrdynRwQqElems(alTail(x), depth, ctx, nil))
+	} else {
+		return alCons(xaTrdynRwQq1(alHead(x), depth, ctx), xaTrdynRwQq1(alTail(x), depth, ctx))
+	}
+}
+
+// Rebuilds each element of a quasiquoted `__xa_vec_lit` element list, keeping a dotted tail as written.
+func xaTrdynRwQqElems(xs any, depth any, ctx any, acc any) any {
+	if pairp(xs) {
+		return xaTrdynRwQqElems(alTail(xs), depth, ctx, alCons(xaTrdynRwQq1(alHead(xs), depth, ctx), acc))
+	} else {
+		return xaRevPrepend(acc, xs)
+	}
+}
+
+// Indirection keeping `xa-trdyn-rw-qq` free of non-tail direct self-recursion.
+func xaTrdynRwQq1(x any, depth any, ctx any) any {
+	return xaTrdynRwQq(x, depth, ctx)
 }
 
 // Pass A entry (Section 4.2): checks object safety for every trait a dyn type or pack-dyn names, prepends one

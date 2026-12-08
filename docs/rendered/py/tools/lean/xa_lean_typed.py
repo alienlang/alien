@@ -2806,10 +2806,19 @@ def xal_emit_par_let_temps(pnames, vstrs, bstr, idx, tnames):
         tn = ("__xal_pb_" + str(idx))
         return ("(let " + tn + " := " + head(vstrs) + "; " + xal_emit_par_let_temps(pnames, tail(vstrs), bstr, al_wrap((idx + 1)), cons(tn, tnames)) + ")")
 
-# Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool`.
+# Translates an expression into native Lean typed syntax and taints untrusted `bool` results into `'tbool` (a newtype
+# `<n>-p` predicate is canonical t/nil and stays `'bool`).
 def xal_typed_expr(expr, vt, tsigs, tenv, prop_ctx, expected_k):
     ek = xal_strip_utd(expected_k)
-    return xal_opt_coerce_res(xal_taint_result(expr, tsigs, xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, ek)), ek)
+    r = xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, ek)
+    return xal_opt_coerce_res((
+        r
+        if (pairp(expr) and
+            symbolp(head(expr)) and
+            (not (head(expr) in vt)) and
+            (not (xal_t21a_pred_nt(head(expr), xal_tenv_smap(tenv)) is None)))
+        else xal_taint_result(expr, tsigs, r)
+    ), ek)
 
 # Verify argument kinds and emit the selected ADT constructor.
 # local
@@ -3478,6 +3487,8 @@ def xal_typed_expr_call(hd, args, len_2, vt, tsigs, tenv, prop_ctx, expected_k, 
         return xal_typed_expr_adt(hd, args, len_2, vt, tsigs, tenv, expected_k, vmap, smap, dmap)
     elif ((not (sop is None)) and (hd in sop)):
         return xal_typed_expr_struct(hd, args, len_2, vt, tsigs, tenv, expected_k, sop, smap, dmap)
+    elif ((not (hd in vt)) and (not (xal_t21a_pred_nt(hd, smap) is None))):
+        return xal_t21a_typed_pred(xal_t21a_pred_nt(hd, smap), args, vt, tsigs, tenv)
     elif (hd in tsigs):
         sig = tsigs.get(hd)
         rk = al_at(sig, 0)
@@ -3625,10 +3636,19 @@ def xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, expected_k):
                 r1 = xal_typed_expr(nth(1, args), vt, tsigs, tenv, None, None)
                 if ((not (r0 is None)) and
                     (not (r1 is None)) and
-                    al_truthy(xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd)))):
+                    (al_truthy(xal_int_operand_pair_ok_p(head(r0), head(r1), xal_fx_cmp_op_p(hd))) or
+                        (al_equal(head(r0), head(r1)) and al_truthy(xal_t21a_nt_cmp_kind_p(hd, head(r0), tenv))))):
                     is_fx = xal_fx_cmp_op_p(hd)
-                    s0 = (("(aFxWrap " + tail(r0) + ")") if al_truthy(is_fx) else tail(r0))
-                    s1 = (("(aFxWrap " + tail(r1) + ")") if al_truthy(is_fx) else tail(r1))
+                    s0 = (
+                        ("(aFxWrap " + tail(r0) + ")")
+                        if al_truthy(is_fx)
+                        else xal_t21a_nt_cmp_term(head(r0), tail(r0), tenv)
+                    )
+                    s1 = (
+                        ("(aFxWrap " + tail(r1) + ")")
+                        if al_truthy(is_fx)
+                        else xal_t21a_nt_cmp_term(head(r1), tail(r1), tenv)
+                    )
                     cmp = (s0 + " " + cop + " " + s1)
                     return cons(sym("bool"), (cmp if al_truthy(prop_ctx) else ("(decide (" + cmp + "))")))
                 else:
@@ -3652,7 +3672,7 @@ def xal_typed_expr_core(expr, vt, tsigs, tenv, prop_ctx, expected_k):
                     (not (r1 is None)) and
                     (al_truthy(xal_t12_sym_cmp_ok_p(head(r0), head(r1))) or
                         (al_equal(head(r0), head(r1)) and al_truthy(xal_comparison_kind_p(hd, head(r0), tenv))))):
-                    cmp = (tail(r0) + " = " + tail(r1))
+                    cmp = (xal_t21a_nt_cmp_term(head(r0), tail(r0), tenv) + " = " + xal_t21a_nt_cmp_term(head(r1), tail(r1), tenv))
                     return cons(sym("bool"), (cmp if al_truthy(prop_ctx) else ("(decide (" + cmp + "))")))
                 else:
                     return None

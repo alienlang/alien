@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 250 fns, 0 structs | 48 effectful]
+# [Alien pure view (python) | 251 fns, 0 structs | 48 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3205,7 +3205,7 @@ def xal_xif_refine_plan(idx, mode, pins, imap, ictx, sums, orig_paths, paths, ha
             else None
         )
         sib = (
-            xal_xif_meta_text_for(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
+            xal_xif_meta_text_refine(idx, al_at(sum_2, 5), al_at(sum_2, 10), al_at(sum_2, 6), ictx)
             if al_truthy(needs_sib)
             else ""
         )
@@ -4209,6 +4209,13 @@ def xal_xif_union_keys(xs: XalStrlist, set_2: XalStrset) -> XalStrset:
 # Only the `(xif-meta ...)` items module `self`'s compile receives grouped by producer (or "" when none), the input of interface phase 2.
 def xal_xif_meta_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
     return xal_t21a_meta_text_for(al_at(xal_xif_mods_for(self, cbin, pbin, ibin, ictx), 0), ictx)
+
+# Phase-2 sibling items for module `self`. While some unit's isolated interface still names a sibling newtype without
+# the t21 marker only its own phase-2 re-derivation adds (`xal-t21a-any-pending-p`), those producers' groups are
+# marked as this build's own (`xal-t21a-relax-pending`), so mutually dependent units refine in the same round; the
+# strict producer check still runs on the final interfaces every object compile reads (fail closed).
+def xal_xif_meta_text_refine(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
+    return xal_xif_meta_text_for(self, cbin, pbin, ibin, (xal_t21a_relax_pending(ictx) if al_truthy(xal_t21a_any_pending_p(ictx)) else ictx))
 
 # Interface item text for module `self` (or "" when it references no sibling interface names)
 def xal_xif_text_for(self: int, cbin: str, pbin: str, ibin: str, ictx: list[Any]) -> str:
