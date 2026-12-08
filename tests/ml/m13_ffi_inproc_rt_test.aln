@@ -1069,6 +1069,17 @@ CUresult cuMemFreeHost(void *p) {
           (job "selftest TSan" san-cc (list "-O1" "-g" "-march=native")
                (list "-fsanitize=thread" "-DALIEN_ML_RT_FFI_SELFTEST") l (sh/path-join tmp "selftest_tsan")))))
 
+;; Compiles the focused native FFI regression with the shared library built by this suite.
+(def- run-native-ffi-driver ((tmp str)) -> i64 (!io !fs !fs-ro !exec !try)
+  (let* ((exe (sh/path-join tmp "ml_ffi_native_driver"))
+         (cr (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--file" "tests/ml/fixtures/ml_ffi_native_driver.aln"
+                               "--link-exe" exe "--link-lib" "alien_ml_rt" "--link-dir" tmp) "")))
+    (if (not (fx= (at cr 0) 0))
+      (progn (relay "  [FFI build] " (cat (at cr 1) (at cr 2))) 1)
+      (let ((r (sh/exec-timeout 60 (list (cons "LD_LIBRARY_PATH" tmp)) (list exe) "")))
+        (relay "  " (cat (at r 1) (at r 2)))
+        (if (and (fx= (at r 0) 0) (s/contains (at r 1) "ML_FFI_NATIVE_OK")) 0 1)))))
+
 ;; Compiles and runs the Alien driver against the daemon and the library twice: the default build (with the
 ;; benchmark and its speedup gate) and an -O1 --gc-size 65536 build (everything but the benchmark).
 ;; Returns the number of failures.
@@ -1170,7 +1181,8 @@ CUresult cuMemFreeHost(void *p) {
          (rt-bin (if (and (stringp env-rt) (fx> (len env-rt) 0)) env-rt (ok "build daemon" (rt/rt-build-daemon "." nil))))
          (rt-abs (sh/abs-path rt-bin))
          (scale-env (sh/getenv "ALIEN_ML_FFI_BENCH_SCALE"))
-         (drv-bad (run-driver tmp (if (stringp rt-abs) rt-abs rt-bin) (if (stringp scale-env) scale-env "1")))
+         (drv-bad (fx+ (run-native-ffi-driver tmp)
+                       (run-driver tmp (if (stringp rt-abs) rt-abs rt-bin) (if (stringp scale-env) scale-env "1"))))
          (py (run-bridge tmp lib))
          (total (fx+ st-bad (fx+ drv-bad (car py)))))
     (print (cat "[SUMMARY] builds ok, self-tests failed=" (str st-bad) ", driver failed=" (str drv-bad)
