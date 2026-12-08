@@ -16,20 +16,20 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
 | **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs) | **107 us** (`9,346 FPS`) | 222 us | 279 us | 1,322 us | 1,623 us | **2.07x** C11, **2.61x** Rust, **12.4x** Bun, **15.2x** Node |
 | **Dirty-Tile Repaint** (1/15 tile, full fidelity) | **11 us** (`90,909 FPS`) | 30 us | 35 us | 106 us | 213 us | **2.73x** C11, **3.18x** Rust, **9.64x** Bun, **19.4x** Node |
 | **Dirty-Tile Repaint** (vs flat fill-only baselines) | **11 us** (full fidelity) | 11 us (flat) | 11 us (flat) | 27 us (flat) | 71 us (flat) | Full fidelity ties flat C11/Rust (`11 us`), **2.45x-6.45x** faster than Bun/Node |
-| **20-Domain Tab Isolation Recycle** (`DRAIN_SLOT` vs proc/VM ctx) | **32 us** | 125 us (`fork`) | 378 us (`Command`) | 124 us (`vm`) | 509 us (`vm`) | **3.88x** Bun, **3.91x** C11, **11.8x** Rust, **15.9x** Node |
-| **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`) | **144 ns** / **70 ns** | 42 ns (native) | 33 ns (native) | 480 ns | 297 ns | **Legacy JS JBC 4.24x** V8 & **6.86x** JSC; **AMLV1 2.06x** V8 & **3.33x** JSC |
+| **20-Domain Tab Isolation Recycle** (`DRAIN_SLOT` vs proc/VM ctx) | **8 us** | 125 us (`fork`) | 378 us (`Command`) | 124 us (`vm`) | 509 us (`vm`) | **15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node |
+| **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`) | **55 ns** / **68 ns** | 42 ns (native) | 33 ns (native) | 480 ns | 297 ns | **AMLV1 5.40x** V8 & **8.73x** JSC; **Legacy JS JBC 4.37x** V8 & **7.06x** JSC |
 
 ## 2. AML (`.amlb` v2 / `AMLP1`) vs Legacy HTML5+CSS4+JS Pipeline
 
 | Stage (200-card / ~1,000-node 720p page) | `.amlb` v2 / `AMLP1` | `.aml` (Text) | Legacy HTML5+CSS4 | Advantage |
 | :--- | :---: | :---: | :---: | :--- |
 | **Wire Size (Raw / Gzip)** | **5,748 B** (`1,246 B` gz) | 18,478 B (`910 B` gz) | 20,041 B (`905 B` gz) | **3.49x** smaller raw wire (`30 B` `AMLP1` live patch) |
-| **Parse + Security Audit** | **38 us** | 352 us | 1,185 us | **31.2x** faster than Legacy HTML5+CSS4 |
-| **2D Grid Layout** | **36 us** | 36 us | 25 us | Sub-40 us full 200-card 2D CSS Grid layout |
-| **720p Full-Fidelity Paint** | **107 us** | 107 us | 84 us | Single-pass glyph run-cache + zero-overdraw band compositor + `PAT64` |
-| **Cold 720p First Frame (E2E)** | **211 us** | 540 us | 1,328 us | **6.29x** faster cold load than Legacy HTML5+CSS4 |
+| **Parse + Security Audit** | **35 us** | 354 us | 1,221 us | **34.9x** faster than Legacy HTML5+CSS4 |
+| **2D Grid Layout** | **34 us** | 34 us | 23 us | Sub-35 us full 200-card 2D CSS Grid layout |
+| **720p Full-Fidelity Paint** | **107 us** | 107 us | 82 us | Single-pass glyph run-cache + zero-overdraw band compositor + `PAT64` |
+| **Cold 720p First Frame (E2E)** | **210 us** | 540 us | 1,348 us | **6.42x** faster cold load than Legacy HTML5+CSS4 |
 | **Live `AMLP1` Diff (`30 B` CRC-32)** | **1 us** layout / **12 us** E2E | - | - | **83,333** live incremental updates/sec |
-| **Reactive Handler (`AMLV1` / `JBC`)** | **144 ns** (`AMLV1`) | - | **70 ns** (`JBC`) / `108,000 ns` (`AST`) | **1,543x** faster JBC vs AST; **4.24x** V8 & **6.86x** JSC |
+| **Reactive Handler (`AMLV1` / `JBC`)** | **55 ns** (`AMLV1`) | - | **68 ns** (`JBC`) / `105,000 ns` (`AST`) | **AMLV1 5.40x** V8 & **8.73x** JSC; **JBC 1,544x** vs AST |
 
 ## 3. Live Loopback QUIC HTTP/3 Transport-to-Pixel & Wasm32 Profiles
 
@@ -43,8 +43,8 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
 
 ## 4. Verification & Reproducing
 
-- **Formal proofs:** **290 public Lean 4.36.0 `0 sorry` theorems** (`23` extracted from `lib/browser/verify_sec.aln` + `267` in `lib/browser/verify_sec_theorems.lean`).
-- **Testing:** **476/476** security assertions, **38/38** real-world corpus pages, **4,500,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
+- **Formal proofs:** **320 public Lean 4.36.0 `0 sorry` theorems** (`28` extracted from `lib/browser/verify_sec.aln` + `292` in `lib/browser/verify_sec_theorems.lean`).
+- **Testing:** **527/527** security assertions, **42/42** real-world corpus pages, **5,000,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
 
 ```sh
 build/alien --lib-dir lib -O2 --file bench/browser/run_browser_bench.aln --bin /tmp/ab_bench

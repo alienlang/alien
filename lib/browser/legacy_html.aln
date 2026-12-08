@@ -134,7 +134,7 @@
   ;; Walk children of an html5 node with depth and node-count caps: strict mode (forg nil) fails closed, forgiving
   ;; mode (forg t) truncates cleanly by dropping the subtree past max_depth and every node past max_nodes.
   (def- walk-h5-children ((doc h5/HtmlDoc) (kids (list i64)) (depth i64) (lims lim/BrowserLimits) (forg bool)
-                          (acc WalkAcc))
+                          (empty-m (map str str)) (acc WalkAcc))
       -> (res/Result WalkAcc str)
     (cond
       ((> depth (lim/browserlimits-max-depth lims))
@@ -149,9 +149,9 @@
            ((eq kind 'text)
             (let ((txt (h5/html-text doc nid)))
               (if (= (len txt) 0)
-                (walk-h5-children doc (cdr kids) depth lims forg acc)
-                (walk-h5-children doc (cdr kids) depth lims forg
-                  (make-walkacc (cons (make-legacynode "#text" (map) txt nil nid) (walkacc-nodes acc))
+                (walk-h5-children doc (cdr kids) depth lims forg empty-m acc)
+                (walk-h5-children doc (cdr kids) depth lims forg empty-m
+                  (make-walkacc (cons (make-legacynode "#text" empty-m txt nil nid) (walkacc-nodes acc))
                     (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc)
                     (walkacc-blocked acc) (walkacc-ext-urls acc) (walkacc-title acc))))))
            ((eq kind 'element)
@@ -159,22 +159,22 @@
                    (raw-attrs (h5/html-attrs doc nid))
                    (has-a (not (null raw-attrs)))
                    (af (if has-a
-                         (filter-attrs-loop raw-attrs tname (map) (walkacc-blocked acc) (walkacc-ext-urls acc))
-                         (vec (map) (walkacc-blocked acc) (walkacc-ext-urls acc))))
-                   (attrs (at af 0))
-                   (b1 (at af 1))
-                   (eu1 (at af 2))
+                         (filter-attrs-loop raw-attrs tname empty-m (walkacc-blocked acc) (walkacc-ext-urls acc))
+                         nil))
+                   (attrs (if (null af) empty-m (at af 0)))
+                   (b1 (if (null af) (walkacc-blocked acc) (at af 1)))
+                   (eu1 (if (null af) (walkacc-ext-urls acc) (at af 2)))
                    (is-meta-refresh (and has-a (equal tname "meta")
                                          (equal (bytes-ascii-downcase (trim-ascii (get-or attrs "http-equiv" ""))) "refresh")))
                    (b2 (if is-meta-refresh (cons "blocked:<meta http-equiv=refresh>" b1) b1)))
               (cond
                 (is-meta-refresh
-                 (walk-h5-children doc (cdr kids) depth lims forg
+                 (walk-h5-children doc (cdr kids) depth lims forg empty-m
                    (make-walkacc (walkacc-nodes acc) (walkacc-cnt acc) (walkacc-styles acc)
                      (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
                 ((equal tname "style")
                  (let ((body (h5/html-text-content doc nid)))
-                   (walk-h5-children doc (cdr kids) depth lims forg
+                   (walk-h5-children doc (cdr kids) depth lims forg empty-m
                      (make-walkacc (walkacc-nodes acc) (+ (walkacc-cnt acc) 1)
                        (cons body (walkacc-styles acc)) (walkacc-scripts acc) b2 eu1 (walkacc-title acc)))))
                 ((equal tname "script")
@@ -185,38 +185,52 @@
                         (sc1 (if (and forg (or skip-js (= (len (trim-ascii body)) 0)))
                                (walkacc-scripts acc)
                                (cons body (walkacc-scripts acc)))))
-                   (walk-h5-children doc (cdr kids) depth lims forg
+                   (walk-h5-children doc (cdr kids) depth lims forg empty-m
                      (make-walkacc (walkacc-nodes acc) (+ (walkacc-cnt acc) 1)
                        (walkacc-styles acc) sc1 b2 eu1 (walkacc-title acc)))))
                 ((or (and forg (forgiving-skip-subtree? tname)) (void-tag? tname))
-                 (walk-h5-children doc (cdr kids) depth lims forg
+                 (walk-h5-children doc (cdr kids) depth lims forg empty-m
                    (make-walkacc (cons (make-legacynode tname attrs "" nil nid) (walkacc-nodes acc))
                      (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
                 ((equal tname "title")
                  (let* ((t0 (h5/html-text-content doc nid))
                         (t1 (if (= (len (walkacc-title acc)) 0) t0 (walkacc-title acc))))
-                   (walk-h5-children doc (cdr kids) depth lims forg
+                   (walk-h5-children doc (cdr kids) depth lims forg empty-m
                      (make-walkacc (cons (make-legacynode "title" attrs t0 nil nid) (walkacc-nodes acc))
                        (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 t1))))
                 (t
                  (let ((sub-kids (h5/html-children doc nid)))
-                   (if (null sub-kids)
-                     (walk-h5-children doc (cdr kids) depth lims forg
-                       (make-walkacc (cons (make-legacynode tname attrs "" nil nid) (walkacc-nodes acc))
-                         (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 (walkacc-title acc)))
-                     (let ((sub-init (make-walkacc nil (+ (walkacc-cnt acc) 1) (walkacc-styles acc)
-                                       (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
-                       (match (walk-h5-children doc sub-kids (+ depth 1) lims forg sub-init)
-                         ((res/Err e) (res/Err e))
-                         ((res/Ok sub)
-                          (let ((nd (make-legacynode tname attrs "" (reverse (walkacc-nodes sub)) nid)))
-                            (walk-h5-children doc (cdr kids) depth lims forg
-                              (make-walkacc (cons nd (walkacc-nodes acc)) (walkacc-cnt sub) (walkacc-styles sub)
-                                (walkacc-scripts sub) (walkacc-blocked sub) (walkacc-ext-urls sub)
-                                (walkacc-title sub)))))))))))))
+                   (cond
+                     ((null sub-kids)
+                      (walk-h5-children doc (cdr kids) depth lims forg empty-m
+                        (make-walkacc (cons (make-legacynode tname attrs "" nil nid) (walkacc-nodes acc))
+                          (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
+                     ((and (null (cdr sub-kids))
+                           (eq (h5/html-node-kind doc (car sub-kids)) 'text)
+                           (<= (+ depth 1) (lim/browserlimits-max-depth lims))
+                           (<= (+ (walkacc-cnt acc) 1) (lim/browserlimits-max-nodes lims)))
+                      (let* ((tid (car sub-kids))
+                             (txt (h5/html-text doc tid))
+                             (tcs (if (= (len txt) 0) nil (list (make-legacynode "#text" empty-m txt nil tid))))
+                             (dc (if (= (len txt) 0) 1 2))
+                             (nd (make-legacynode tname attrs "" tcs nid)))
+                        (walk-h5-children doc (cdr kids) depth lims forg empty-m
+                          (make-walkacc (cons nd (walkacc-nodes acc)) (+ (walkacc-cnt acc) dc) (walkacc-styles acc)
+                            (walkacc-scripts acc) b2 eu1 (walkacc-title acc)))))
+                     (t
+                      (let ((sub-init (make-walkacc nil (+ (walkacc-cnt acc) 1) (walkacc-styles acc)
+                                        (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
+                        (match (walk-h5-children doc sub-kids (+ depth 1) lims forg empty-m sub-init)
+                          ((res/Err e) (res/Err e))
+                          ((res/Ok sub)
+                           (let ((nd (make-legacynode tname attrs "" (reverse (walkacc-nodes sub)) nid)))
+                             (walk-h5-children doc (cdr kids) depth lims forg empty-m
+                               (make-walkacc (cons nd (walkacc-nodes acc)) (walkacc-cnt sub) (walkacc-styles sub)
+                                 (walkacc-scripts sub) (walkacc-blocked sub) (walkacc-ext-urls sub)
+                                 (walkacc-title sub))))))))))))))
            (t
             ;; Skip comments, doctype, and non-element/text nodes cleanly.
-            (walk-h5-children doc (cdr kids) depth lims forg acc)))))))
+            (walk-h5-children doc (cdr kids) depth lims forg empty-m acc)))))))
 
   ;; Parse legacy HTML via full WHATWG html5 parser into a bounded, security-audited LegacyDoc.
   (def legacy-parse-html ((raw str) (limits lim/BrowserLimits)) -> (res/Result LegacyDoc str)
@@ -229,12 +243,13 @@
           (match (h5/html-parse-opts raw hlim)
             ((res/Err e) (res/Err (cat "ERR_HTML5: " e)))
             ((res/Ok hdoc)
-             (let ((doc-id (h5/html-document hdoc)))
-               (match (walk-h5-children hdoc (h5/html-children hdoc doc-id) 1 lims nil
+             (let ((doc-id (h5/html-document hdoc))
+                   (empty-m (map)))
+               (match (walk-h5-children hdoc (h5/html-children hdoc doc-id) 1 lims nil empty-m
                         (make-walkacc nil 0 nil nil nil nil ""))
                  ((res/Err e) (res/Err e))
                  ((res/Ok acc)
-                  (let ((root (make-legacynode "document" (map) "" (reverse (walkacc-nodes acc)) doc-id)))
+                  (let ((root (make-legacynode "document" empty-m "" (reverse (walkacc-nodes acc)) doc-id)))
                     (res/Ok (make-legacydoc (walkacc-title acc) root (reverse (walkacc-styles acc))
                               (reverse (walkacc-scripts acc)) (reverse (walkacc-blocked acc))
                               (reverse (walkacc-ext-urls acc)) hdoc))))))))))))
@@ -379,11 +394,12 @@
            (hdoc (forgiving-h5 raw lims 3)))
       (if (null hdoc)
         (fallback-text-doc raw)
-        (let ((doc-id (h5/html-document hdoc)))
-          (match (walk-h5-children hdoc (h5/html-children hdoc doc-id) 1 lims t (make-walkacc nil 0 nil nil nil nil ""))
+        (let ((doc-id (h5/html-document hdoc))
+              (empty-m (map)))
+          (match (walk-h5-children hdoc (h5/html-children hdoc doc-id) 1 lims t empty-m (make-walkacc nil 0 nil nil nil nil ""))
             ((res/Err _) (fallback-text-doc raw))
             ((res/Ok acc)
-             (let ((root (make-legacynode "document" (map) "" (reverse (walkacc-nodes acc)) doc-id)))
+             (let ((root (make-legacynode "document" empty-m "" (reverse (walkacc-nodes acc)) doc-id)))
                (make-legacydoc (walkacc-title acc) root (reverse (walkacc-styles acc))
                  (reverse (walkacc-scripts acc)) (reverse (walkacc-blocked acc))
                  (reverse (walkacc-ext-urls acc)) hdoc))))))))
