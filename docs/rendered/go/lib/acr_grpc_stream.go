@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 115 fns, 21 structs | 67 effectful]
+// [Alien pure view (go) | 117 fns, 21 structs | 69 effectful]
 // effects: spawn=4
 package acr_grpc_stream
 
@@ -1861,13 +1861,23 @@ func gcResolveStatus(httpStatus int64, hdrs map[string]string, trl map[string]st
 	}
 }
 
+// Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams.
+// local
+// !caps: (!io !actors !try)
+func gcFatal(st GcConn, code int64, detail string) *GcConn {
+	st1 := gcPush(st, h2.acrH2FrameGoaway(0, code, detail))
+	gcFlush(st1)
+	gcShutdown(st1, detail)
+	return nil
+}
+
 // Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
 // local
-// !caps: (!actors !try)
+// !caps: (!io !actors !try)
 func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 	_ = gc.gsHpackDecode(gcconnDec(st), block, 0, 0, 0, 0, nil)
 	if false {
-		return nil
+		return gcFatal(st, 9, detail)
 	}
 	if false {
 		st1 := gcconnWithDec(st, dec1)
@@ -1881,7 +1891,17 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 				hst := alHead(pr)
 				hdrs := gc.mdDecode(alTail(pr))
 				if ((hst >= 100) && (hst < 200)) {
-					return st1
+					if alTruthy(es) {
+						return gcCompleteStream(
+							gcPush(st1, h2.acrH2FrameRstStream(sid, 1)),
+							sid,
+							13,
+							"END_STREAM on informational response",
+							map[any]any{},
+						)
+					} else {
+						return st1
+					}
 				} else if alTruthy(es) {
 					stMsg := gcResolveStatus(hst, hdrs, map[any]any{}, true)
 					s1 := gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs)
@@ -1893,6 +1913,14 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 						gcstreamWithHeaders(gcstreamWithHttpStatus(gcstreamWithHeadersDone(s, true), hst), hdrs),
 					)
 				}
+			} else if (!alTruthy(es)) {
+				return gcCompleteStream(
+					gcPush(st1, h2.acrH2FrameRstStream(sid, 1)),
+					sid,
+					13,
+					"trailers without END_STREAM",
+					map[any]any{},
+				)
 			} else {
 				pr := gcParseRespHdrs(pairs, 0, map[any]any{})
 				trl := gc.mdDecode(alTail(pr))
@@ -1921,7 +1949,7 @@ func gcCreditConn(st GcConn, n int64) GcConn {
 
 // Handle an incoming DATA frame on client stream sid.
 // local
-// !caps: (!actors !try)
+// !caps: (!io !actors !try)
 func gcOnData(st GcConn, frame h2.H2frame) *GcConn {
 	sid := h2.h2frameStreamId(frame)
 	flags := h2.h2frameFlags(frame)
@@ -1930,7 +1958,7 @@ func gcOnData(st GcConn, frame h2.H2frame) *GcConn {
 	es := (!((flags & 1) == 0))
 	cwin := alWrap((gcconnConnRecvWin(st) - n))
 	if (cwin < 0) {
-		return nil
+		return gcFatal(st, 3, "connection receive window exceeded")
 	} else {
 		st0 := gcCreditConn(gcconnWithConnRecvWin(st, cwin), n)
 		ss := gcconnStreams(st0)
@@ -1939,7 +1967,15 @@ func gcOnData(st GcConn, frame h2.H2frame) *GcConn {
 		} else {
 			s := alGet(ss, sid)
 			swin := alWrap((gcstreamRecvWin(s) - n))
-			if (swin < 0) {
+			if (!alTruthy(gcstreamHeadersDone(s))) {
+				return gcCompleteStream(
+					gcPush(st0, h2.acrH2FrameRstStream(sid, 1)),
+					sid,
+					13,
+					"DATA before response HEADERS",
+					map[any]any{},
+				)
+			} else if (swin < 0) {
 				return gcCompleteStream(
 					gcPush(st0, h2.acrH2FrameRstStream(sid, 3)),
 					sid,
@@ -1990,50 +2026,111 @@ func gcOnData(st GcConn, frame h2.H2frame) *GcConn {
 	}
 }
 
-// Adjust every active stream send window by delta when peer SETTINGS_INITIAL_WINDOW_SIZE changes.
+// Adjust every active stream send window by delta, reporting whether any exceeds 2^31 - 1 (RFC 9113 Section 6.9.2).
 // local
-func gcAdjustWins(ss map[int64]GcStream, ks []int64, delta int64) map[int64]GcStream {
+func gcAdjustWins(ss map[int64]GcStream, ks []int64, delta int64, over bool) struct{ Head map[int64]GcStream; Tail bool } {
 	if (ks == nil) {
-		return ss
+		return struct{ Head map[int64]GcStream; Tail bool }{Head: ss, Tail: over}
 	} else {
 		sid := alHead(ks)
 		s := ss[sid]
-		return gcAdjustWins(
-			alPut(ss, sid, gcstreamWithSendWin(s, alWrap((gcstreamSendWin(s) + delta)))),
-			alTail(ks),
-			delta,
-		)
+		if alTruthy(gcstreamDone(s)) {
+			return gcAdjustWins(ss, alTail(ks), delta, over)
+		} else {
+			nw := alWrap((gcstreamSendWin(s) + delta))
+			return gcAdjustWins(
+				alPut(ss, sid, gcstreamWithSendWin(s, nw)),
+				alTail(ks),
+				delta,
+				alOr(over, func() any { return (nw > 2147483647) }),
+			)
+		}
 	}
 }
 
-// Apply peer SETTINGS entries from off.
+// Apply and validate peer SETTINGS entries from off (RFC 9113 Section 6.5.2), returning (cons err-code st).
 // local
-func gcSettingsLoop(st GcConn, p string, off int64) GcConn {
+func gcSettingsLoop(st GcConn, p string, off int64) struct{ Head int64; Tail GcConn } {
 	if (off >= alLen(p)) {
-		return st
+		return struct{ Head int64; Tail GcConn }{Head: 0, Tail: st}
 	} else {
 		id := gc.rdU16(p, off)
 		v := gc.rdU32(p, alWrap((off + 2)))
 		next := alWrap((off + 6))
 		if (id == 1) {
 			return gcSettingsLoop(gcconnWithEnc(st, h2.acrH2HpackSetProtoMax(gcconnEnc(st), v)), p, next)
+		} else if ((id == 2) && (!(v == 0))) {
+			return struct{ Head int64; Tail GcConn }{Head: 1, Tail: st}
 		} else if (id == 3) {
 			return gcSettingsLoop(gcconnWithPeerMaxStreams(st, v), p, next)
 		} else if (id == 4) {
-			delta := alWrap((v - gcconnPeerInitWin(st)))
-			return gcSettingsLoop(
-				gcconnWithPeerInitWin(
-					gcconnWithStreams(st, gcAdjustWins(gcconnStreams(st), mapKeys(gcconnStreams(st)), delta)),
-					v,
-				),
-				p,
-				next,
-			)
-		} else if ((id == 5) && (v >= 16384) && (v <= 16777215)) {
-			return gcSettingsLoop(gcconnWithPeerMaxFrame(st, v), p, next)
+			if (v > 2147483647) {
+				return struct{ Head int64; Tail GcConn }{Head: 3, Tail: st}
+			} else {
+				delta := alWrap((v - gcconnPeerInitWin(st)))
+				ss := gcconnStreams(st)
+				adj := gcAdjustWins(ss, mapKeys(ss), delta, nil)
+				if alTruthy(alTail(adj)) {
+					return struct{ Head int64; Tail GcConn }{Head: 3, Tail: st}
+				} else {
+					return gcSettingsLoop(gcconnWithPeerInitWin(gcconnWithStreams(st, alHead(adj)), v), p, next)
+				}
+			}
+		} else if (id == 5) {
+			if ((v < 16384) || (v > 16777215)) {
+				return struct{ Head int64; Tail GcConn }{Head: 1, Tail: st}
+			} else {
+				return gcSettingsLoop(gcconnWithPeerMaxFrame(st, v), p, next)
+			}
 		} else {
 			return gcSettingsLoop(st, p, next)
 		}
+	}
+}
+
+// Handle WINDOW_UPDATE enforcing RFC 9113 Section 6.9.1 zero-increment and 2^31 - 1 overflow rules.
+// local
+// !caps: (!io !actors !try)
+func gcOnWindowUpdate(st GcConn, sid int64, inc int64) *GcConn {
+	if ((inc == 0) && (sid == 0)) {
+		return gcFatal(st, 1, "zero connection WINDOW_UPDATE")
+	} else if (inc == 0) {
+		if alHas(gcconnStreams(st), sid) {
+			return gcCompleteStream(
+				gcPush(st, h2.acrH2FrameRstStream(sid, 1)),
+				sid,
+				13,
+				"zero stream WINDOW_UPDATE",
+				map[any]any{},
+			)
+		} else if ((sid >= gcconnNextSid(st)) || ((sid & 1) == 0)) {
+			return gcFatal(st, 1, "zero WINDOW_UPDATE on idle stream")
+		} else {
+			return gcPush(st, h2.acrH2FrameRstStream(sid, 1))
+		}
+	} else if (sid == 0) {
+		nw := alWrap((gcconnConnSendWin(st) + inc))
+		if (nw > 2147483647) {
+			return gcFatal(st, 3, "connection window overflow")
+		} else {
+			return gcDrain(gcconnWithConnSendWin(st, nw))
+		}
+	} else if alHas(gcconnStreams(st), sid) {
+		s := alGet(gcconnStreams(st), sid)
+		nw := alWrap((gcstreamSendWin(s) + inc))
+		if (nw > 2147483647) {
+			return gcCompleteStream(
+				gcPush(st, h2.acrH2FrameRstStream(sid, 3)),
+				sid,
+				13,
+				"stream send window overflow",
+				map[any]any{},
+			)
+		} else {
+			return gcDrain(gcPut(st, sid, gcstreamWithSendWin(s, nw)))
+		}
+	} else {
+		return st
 	}
 }
 
@@ -2057,7 +2154,7 @@ func gcFailStreams(st GcConn, ks []int64, lastSid int64, code int64, detail stri
 
 // Dispatch one incoming HTTP/2 frame on the streaming client connection.
 // local
-// !caps: (!actors !try)
+// !caps: (!io !actors !try)
 func gcOnFrame(st GcConn, frame h2.H2frame) *GcConn {
 	ftype := h2.h2frameFtype(frame)
 	flags := h2.h2frameFlags(frame)
@@ -2065,11 +2162,11 @@ func gcOnFrame(st GcConn, frame h2.H2frame) *GcConn {
 	payload := h2.h2framePayload(frame)
 	if (!(gcconnContSid(st) == 0)) {
 		if ((!(ftype == 9)) || (!(sid == gcconnContSid(st)))) {
-			return nil
+			return gcFatal(st, 1, "expected CONTINUATION")
 		} else {
 			chunks := alCons(payload, gcconnContChunks(st))
 			if ((alLen(chunks) > 64) || (gc.chunksLen(chunks, 0) > 262144)) {
-				return nil
+				return gcFatal(st, 11, "header block too large")
 			} else if ((flags & 4) == 0) {
 				return gcconnWithContChunks(st, chunks)
 			} else {
@@ -2115,7 +2212,12 @@ func gcOnFrame(st GcConn, frame h2.H2frame) *GcConn {
 		if (!((flags & 1) == 0)) {
 			return st
 		} else {
-			return gcDrain(gcPush(gcSettingsLoop(st, payload, 0), h2.acrH2FrameSettingsAck()))
+			r := gcSettingsLoop(st, payload, 0)
+			if (alHead(r) == 0) {
+				return gcDrain(gcPush(alTail(r), h2.acrH2FrameSettingsAck()))
+			} else {
+				return gcFatal(st, alHead(r), "invalid SETTINGS")
+			}
 		}
 	} else if (ftype == 6) {
 		if ((flags & 1) == 0) {
@@ -2134,17 +2236,9 @@ func gcOnFrame(st GcConn, frame h2.H2frame) *GcConn {
 			alCat("connection GOAWAY (HTTP/2 error ", alStr(ecode), ")"),
 		)
 	} else if (ftype == 8) {
-		inc := (gc.rdU32(payload, 0) & 2147483647)
-		if (inc == 0) {
-			return st
-		} else if (sid == 0) {
-			return gcDrain(gcconnWithConnSendWin(st, alWrap((gcconnConnSendWin(st) + inc))))
-		} else if alHas(gcconnStreams(st), sid) {
-			s := alGet(gcconnStreams(st), sid)
-			return gcDrain(gcPut(st, sid, gcstreamWithSendWin(s, alWrap((gcstreamSendWin(s) + inc)))))
-		} else {
-			return st
-		}
+		return gcOnWindowUpdate(st, sid, (gc.rdU32(payload, 0) & 2147483647))
+	} else if (ftype == 9) {
+		return gcFatal(st, 1, "unexpected CONTINUATION")
 	} else {
 		return st
 	}
@@ -2301,7 +2395,7 @@ func gcClosedLoop(st GcConn) AlSym {
 // local
 // !caps: (!io !actors !try)
 func gcReaderLoop(tr h2.H2transport, buf string, coord AlPid[GcMsg]) AlSym {
-	__xar_m := h2.acrH2DecodeFrame(buf, 16384)
+	__xar_m := gsDecodeFrameImpl(buf)
 	if false {
 		if (!(alTruthy(gt.grpcSend(coord, GcInFrame{Frame: frame})))) {
 			return alSym("coord-gone")
@@ -2358,13 +2452,7 @@ func gcHandleMsg(st GcConn, reader AlPid[GcReadAck], until int64) *GcConn {
 			frame := __xar_v.Frame
 			_ = frame
 			if alTruthy(gt.grpcSend(reader, GcReadNext{})) {
-				r := gcOnFrame(st, frame)
-				if (r == nil) {
-					gcShutdown(st, "protocol error")
-					return nil
-				} else {
-					return r
-				}
+				return gcOnFrame(st, frame)
 			} else {
 				gcShutdown(st, "reader unavailable")
 				return nil
