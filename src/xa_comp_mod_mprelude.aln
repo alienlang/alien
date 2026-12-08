@@ -1642,26 +1642,30 @@
 (def xa-air-prep-cmod (forms caps-str shk prof pure o2 contracts trace-fn) (!jit !io !try)
   (xa-air-prep-cmod-opts forms caps-str shk prof pure o2 contracts trace-fn nil))
 
-;; Fused per-function AIR-H opt -> H-to-L -> AIR-L opt over a module's functions (module order), so only one
-;; function's intermediate forms are live at a time (no materialized H-opt or H2L module).
-(def xa-air-opt-hl-fns-loop (fns data-kinds acc)
+;; Fused per-function AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over a module's functions.
+(def xa-air-opt-hl-fns-loop (fns data-kinds kd-ctx acc)
   (if (null fns)
     (reverse acc)
-    (xa-air-opt-hl-fns-loop (cdr fns) data-kinds
-      (cons (xa-air-opt-l-fn (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (car fns) data-kinds) data-kinds)) acc))))
+    (xa-air-opt-hl-fns-loop (cdr fns) data-kinds kd-ctx
+      (cons (xa-air-opt-l-fn
+              (xa-air-opt-kd-apply-one
+                (xa-air-h2l-fn-with-data (xa-air-opt-h-fn-dk (car fns) data-kinds) data-kinds)
+                kd-ctx))
+            acc))))
 
-;; Parallel worker running fused AIR-H opt -> H-to-L -> AIR-L opt over one contiguous slice of functions.
+;; Parallel worker running fused AIR-H opt -> H-to-L -> closed-world KD seed -> AIR-L opt over one contiguous slice.
 (def xa-air-opt-hl-par-chunk (task)
-  (xa-air-opt-hl-fns-loop (car task) (cdr task) nil))
+  (let ((sh (cdr task)))
+    (xa-air-opt-hl-fns-loop (car task) (car sh) (cdr sh) nil)))
 
-;; Build contiguous order-preserving chunks of functions paired with shared `data-kinds` for `pmap-vec`.
-(def xa-air-opt-hl-split-loop (fns k nworkers q r data-kinds acc)
+;; Build contiguous order-preserving chunks of functions paired with shared payload `shared` for `pmap-vec`.
+(def xa-air-opt-hl-split-loop (fns k nworkers q r shared acc)
   (if (fx>= k nworkers)
     (xa-air-list-to-vec (reverse acc))
     (let* ((ck (fx+ q (if (fx< k r) 1 0)))
            (pr (xa-take-drop fns ck nil)))
-      (xa-air-opt-hl-split-loop (cdr pr) (fx+ k 1) nworkers q r data-kinds
-        (cons (cons (car pr) data-kinds) acc)))))
+      (xa-air-opt-hl-split-loop (cdr pr) (fx+ k 1) nworkers q r shared
+        (cons (cons (car pr) shared) acc)))))
 
 ;; Flatten ordered chunk result lists back into module function order.
 (def xa-air-opt-hl-merge-loop (res-vec idx n acc-rev)
@@ -1670,18 +1674,19 @@
     (xa-air-opt-hl-merge-loop res-vec (fx+ idx 1) n (xa-rev-prepend (at res-vec idx) acc-rev))))
 
 ;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
-;; module-wide W13-C certifier runs first, before any split.
-(def xa-air-opt-hl-fns (fns0 data-kinds0)
+;; module-wide W13-C certifier and closed-world `mod-local` seed scan run first, before any split.
+(def xa-air-opt-hl-fns (fns0 data-kinds0 mod-data)
   (let* ((wcr (xa-air-wproof-certify-fns fns0 data-kinds0))
          (fns (car wcr))
          (data-kinds (cdr wcr))
+         (kd-ctx (xa-air-opt-kd-collect-seeds fns mod-data))
          (n (xa-list-len fns)))
     (if (fx>= n 24)
       (let* ((nw 8)
-             (tasks (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) data-kinds nil))
+             (tasks (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) (cons data-kinds kd-ctx) nil))
              (res-vec (pmap-vec xa-air-opt-hl-par-chunk tasks)))
         (xa-air-opt-hl-merge-loop res-vec 0 (vec-len res-vec) nil))
-      (xa-air-opt-hl-fns-loop fns data-kinds nil))))
+      (xa-air-opt-hl-fns-loop fns data-kinds kd-ctx nil))))
 
 ;; Run AIR-H optimization, H-to-L lowering, and AIR-L optimization (skipping opt passes when `fast-p` is set).
 ;; The optimizing path fuses the per-function passes and runs the interprocedural effect fixpoint once on the
@@ -1700,7 +1705,7 @@
      (let* ((hmod1 (if no-inline-p hmod (xa-air-opt-h-inline-mod hmod)))
             (data-kinds (xa-air-h2l-build-data-kinds (xa-air-mod-data hmod1) (map)))
             (priv-p (xa-air-v-has-attr-p (xa-air-mod-attrs hmod1) "privileged"))
-            (lfns (xa-air-l-fix-effects-opts (xa-air-opt-hl-fns (xa-air-mod-funcs hmod1) data-kinds) priv-p)))
+            (lfns (xa-air-l-fix-effects-opts (xa-air-opt-hl-fns (xa-air-mod-funcs hmod1) data-kinds (xa-air-mod-data hmod1)) priv-p)))
        (xa-air-mk-mod (xa-air-mod-name hmod1) (xa-air-mod-data hmod1) lfns (xa-air-mod-attrs hmod1))))))
 
 ;; Optimize and lower an AIR-H module to AIR-L with inlining enabled.

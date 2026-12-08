@@ -1502,7 +1502,7 @@
         and-r bic-r orr-r eor-r orn-r
         and-r-lsl and-r-lsr and-r-asr orr-r-lsl orr-r-lsr orr-r-asr eor-r-lsl eor-r-lsr eor-r-asr
         and-bm and-bm0 orr-bm orr-bm0 eor-bm eor-bm0
-        mul smulh umulh madd msub sdiv udiv lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
+        mul smulh umulh madd msub sdiv udiv udiv32 lslv lsrv asrv rorv rorv32 ror-i32 ror-i64
         ubfm sbfm rbit clz rev rev32 cset csel csinc csinv csneg
         adr-lbl adr-lbl-add adr-ldr-x mrs-cntvct
         ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x
@@ -2140,10 +2140,11 @@
 
 ;; Compile one AIR-L function body to peephole-optimized AArch64 IR with resolved NHR call facts `nhr` and optional IPRA state.
 (def- xa-be-a64-compile-air-fn-sv-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nhr ipra)
-  (let* ((ipra-m (if (null ipra) nil (vec-ref ipra 1)))
+  (let* ((air-l-fn0b (if fast-ra-p air-l-fn0 (xa-be-a64-hoist-loop-consts air-l-fn0)))
+         (ipra-m (if (null ipra) nil (vec-ref ipra 1)))
          (ipra-lbl-m (if (null ipra) nil (vec-ref ipra 2)))
-         (rm (xa-be-a64-ra-remat-nhr-ipra air-l-fn0 fast-ra-p check-p target fn-lbl-map
-               (xa-be-a64-nhr-resolve nhr air-l-fn0 cmod fast-ra-p) ipra-m))
+         (rm (xa-be-a64-ra-remat-nhr-ipra air-l-fn0b fast-ra-p check-p target fn-lbl-map
+               (xa-be-a64-nhr-resolve nhr air-l-fn0b cmod fast-ra-p) ipra-m))
          (air-l-fn (nth 0 rm))
          (mir-res (nth 1 rm))
          (mfn (nth 0 mir-res))
