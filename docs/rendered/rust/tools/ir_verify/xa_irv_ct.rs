@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 157 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -372,34 +372,52 @@ pub fn xcb_addr_check(c: XaiCfgMap, st: Val, b: i64, ix: i64, idx: i64) -> XaiCf
 }
 
 /// Abstract value loaded with width w bytes from taint s and range flag fx (signed-p: sign-extending load); raw-p
-/// means the bytes come from raw data or header words, never from a stored pointer.
+/// means the bytes come from raw data or header words, never from a stored pointer. Any other load may carry a
+/// pointer's bytes back (a 16- or 32-byte load in a vector lane, or a sub-word load whose halves reassemble a pointer
+/// to public data that xor with another pointer would re-attribute), so it is unattributed.
 pub fn xcb_loaded_av(s: Val, fx: Val, w: i64, signed_p: bool, raw_p: bool) -> Val {
+    let rs = (if al_truthy(&(raw_p)) { None } else { xct_unk_rs() });
     if (w == 8) {
-        xct_mk(s, 0, 0, None, fx, (if al_truthy(&(raw_p)) { None } else { xct_unk_rs() }), None)
+        xct_mk(s, 0, 0, None, fx, rs, None)
+    } else if (w > 8) {
+        xct_mk(s, 0, 0, None, None, rs, None)
     } else if al_truthy(&(signed_p)) {
-        xct_mk(s, 0, 0, None, true, None, None)
+        xct_mk(s, 0, 0, None, true, rs, None)
     } else {
-        xct_zext(xct_mk(s, 0, 0, None, None, None, None), al_wrap((w * 8)))
+        xct_zext(xct_mk(s, 0, 0, None, None, rs, None), al_wrap((w * 8)))
     }
 }
 
-/// Narrow a stack slot value to a w-byte zero-extending load.
+/// Narrow a stack or thread-context slot value to a w-byte load (signed-p: sign-extending). The low bytes of a
+/// pointer keep its region set (xct-mem-rs), so a pointer reassembled from partial loads still reaches its regions.
 pub fn xcb_narrow(v: Val, w: i64, signed_p: bool) -> Val {
-    if (w == 8) {
+    if (w >= 8) {
         v
     } else if al_truthy(&(signed_p)) {
-        xct_mk(xct_s(v), 0, 0, None, true, None, None)
+        xct_mk(xct_s(v), 0, 0, None, true, xct_mem_rs(v), None)
     } else {
-        xct_zext(v, al_wrap((w * 8)))
+        xct_zext(xct_with_rs(v, xct_mem_rs(v), None), al_wrap((w * 8)))
     }
 }
 
-/// Width- and alignment-aware TCB load: aligned 8-byte accesses consult the path-tracked slot and "gs" map;
-/// unaligned or sub-word accesses join all overlapped aligned TCB slots and narrow sub-word results.
+/// Width- and alignment-aware TCB load: (values c av). A load outside the 128 KiB block fails closed, and so does any
+/// load that overlaps the self-pointer word [0, 8) but the exact word, which reads the TCB address (xcb-tc-self-av).
+/// Otherwise an aligned access within one word narrows the path-tracked slot (or its "gs" fallback, xcb-tc-path-load)
+/// and any other access joins every overlapped aligned slot (xct-tc-load-span) and narrows a sub-word result; both
+/// join the "tcb" region taint.
 pub fn xcb_tc_load_w(c: XaiCfgMap, st: Val, off: i64, w: i64, signed_p: bool, where_: String) -> Val {
-    if (((off & 7) == 0) && (w == 8)) {
+    if (!(al_truthy(&(xct_tc_in_block_p(off, w))))) {
+        (xct_viol(c, concat(where_, ": thread-context load outside the 128 KiB block (fail closed)")), xcb_narrow(xct_top(), w, signed_p))
+    } else if ((off == 0) && (w == 8)) {
+        xcb_tc_self_av(c, st, where_)
+    } else if al_truthy(&(xct_tc_self_overlap_p(off, w))) {
+        (xct_viol(
+            c,
+            concat(where_, ": partial or unaligned load of the TCB self-pointer word [0, 8) (fail closed)")
+        ), xcb_narrow(xct_top(), w, signed_p))
+    } else if (((off & 7) == 0) && (w <= 8)) {
         let (c1, v0) = xcb_tc_path_load(c, st, off, where_);
-        (c1, xca_tc_region_join(c1, v0))
+        (c1, xcb_narrow(xca_tc_region_join(c1, v0), w, signed_p))
     } else {
         let (c1, v0) = xct_tc_load_span(c, off, w, where_);
         let v1 = xca_tc_region_join(c1, v0);
@@ -407,27 +425,67 @@ pub fn xcb_tc_load_w(c: XaiCfgMap, st: Val, off: i64, w: i64, signed_p: bool, wh
     }
 }
 
-/// Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av).
+/// The TCB address read from the self-pointer word [0, 8) (`mov r, gs:[0]`, or any exact load of the word through a
+/// TCB pointer on either ISA): (values c av), the TCB pointer while this path still holds "tcself" (the entry state
+/// seeds it; a store that may overwrite the word drops it, also in a callee whose exit state comes back), else a
+/// violation and top. A sticky secret unattributed store ("unkst") joins the "tcb" region taint, as for every TCB read.
+pub fn xcb_tc_self_av(c: XaiCfgMap, st: Val, where_: String) -> Val {
+    let sv = (al_at(st, 0)).get("tcself");
+    if (sv.is_none() || al_truthy(&(xct_top_like_p(sv)))) {
+        (xct_viol(
+            c,
+            concat(where_, ": TCB self-pointer word [0, 8) read after a store that may have overwritten it (fail closed)")
+        ), xct_top())
+    } else {
+        (c, (if al_truthy(&(c.get("unkst"))) { xca_tc_region_join(c, xca_tc_av()) } else { xca_tc_av() }))
+    }
+}
+
+/// Load w bytes from [b + ix*scale + disp] (ix = -1 for none): (values c av). A frame address in either register is a
+/// stack access (an indexed one is top), and the regions an index register may point into join the base's
+/// (xcb-access-base), so a pointer difference in ix cannot read another region's data as the base's. A load through a
+/// TCB pointer at an unknown offset (indexed, or a computed base) may read any word, inside the block or not (a
+/// secret stack slot, the self-pointer word, a partial word), so it is fail-closed top and never reads "tcb".
 pub fn xcb_load(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, signed_p: bool, idx: i64) -> Val {
     let c1 = xcb_addr_check(c, st, b, ix, idx);
     let base = xcb_reg(st, b);
+    let ixv = (if (ix >= 0) { xcb_reg(st, ix) } else { None });
     let so = xct_so(base);
-    let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(xcb_reg(st, ix)) } else { None }));
+    let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(ixv) } else { None }));
     let tco = (if (al_truthy(&(tc_p)) && (ix < 0)) { xca_tc_off(base, disp) } else { None });
     if ((!so.is_none()) && (ix < 0)) {
         (c1, xcb_stack_load(st, al_wrap((so + disp)), w, signed_p))
-    } else if (!so.is_none()) {
+    } else if ((!so.is_none()) || ((ix >= 0) && (!xct_so(ixv).is_none()))) {
         (c1, xct_top())
     } else if (!tco.is_none()) {
         xcb_tc_load_w(c1, st, tco, w, signed_p, xcb_where(c, idx))
-    } else if (al_truthy(&(tc_p)) && al_truthy(&(xct_tc_any_secret_p(c1)))) {
+    } else if al_truthy(&(tc_p)) {
         (c1, (if (w < 8) { xcb_narrow(xct_top(), w, signed_p) } else { xct_top() }))
     } else {
-        let orel = xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w);
-        let (s, fx) = xct_rg_read_word(c1, xct_base_ids(base), orel, (if (ix < 0) { w } else { 0 }));
-        let v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, base));
-        let fv = (if (ix < 0) { xct_fld_load(c1, xct_base_ids(base), orel, w) } else { None });
-        (c1, (if (!fv.is_none()) { fv } else { (if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, base, orel)))) { xct_meta_av(v, orel) } else { v }) }))
+        let ab = xcb_access_base(base, ixv);
+        let orel = xct_orel_w(xct_objrel(ab, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w);
+        let (s, fx) = xct_rg_read_word(c1, xct_base_ids(ab), orel, (if (ix < 0) { w } else { 0 }));
+        let v = xcb_loaded_av(s, fx, w, signed_p, xcb_raw_regions_p(c1, ab));
+        let fv = (if (ix < 0) { xct_fld_load(c1, xct_base_ids(ab), orel, w) } else { None });
+        (c1, (if (!fv.is_none()) { fv } else { (if ((ix < 0) && al_truthy(&(xct_meta_load_p(c1, ab, orel)))) { xct_meta_av(v, orel) } else { v }) }))
+    }
+}
+
+/// Region-lookup base of an access [b + ix*scale + disp]: the base value itself, or, when the index register may hold a
+/// pointer (a pointer difference in ix moves the address into its regions; a rewritten frame address adds "unk"), a
+/// copy whose region set also holds the index's and whose object position is unknown.
+pub fn xcb_access_base(base: Val, ixv: Val) -> Val {
+    if (ixv.is_none() || xct_mem_rs(ixv).is_none()) {
+        base
+    } else {
+        xct_with_po(
+            xct_with_rs(
+                base,
+                xct_rs_union((if xct_rs(base).is_none() { xct_unk_rs() } else { xct_rs(base) }), xct_mem_rs(ixv)),
+                None
+            ),
+            None
+        )
     }
 }
 
@@ -446,7 +504,9 @@ pub fn xcb_span_loop(a: i64, end: i64, acc: Vec<Val>) -> Vec<Val> {
 }
 
 /// Value of a w-byte stack load at frame offset off: an aligned load within one slot narrows that slot; any other
-/// access joins the taint of every overlapped slot (caller-frame slots read as top).
+/// access joins the taint of every overlapped slot (caller-frame slots read as top). An unaligned 8-byte load is
+/// unattributed; any other keeps the overlapped slots' region sets (xct-span-rs), so a 16- or 32-byte reload of a
+/// spilled pointer to secret data still reaches it once a lane moves back to a general register.
 pub fn xcb_stack_load(st: Val, off: i64, w: i64, signed_p: bool) -> Val {
     let sp = xcb_span(off, w);
     if (((off & 7) == 0) && (w <= 8)) {
@@ -458,10 +518,17 @@ pub fn xcb_stack_load(st: Val, off: i64, w: i64, signed_p: bool) -> Val {
             }),
             sp
         );
+        let rs = xav_list_fold(
+            (|acc, a: i64| {
+                xct_rs_union(acc, xct_mem_rs(xcb_slot(st, a)))
+            }),
+            None,
+            sp
+        );
         if (w == 8) {
             xct_mk(s, 0, 0, None, None, xct_unk_rs(), None)
         } else {
-            xcb_narrow(xct_mk(s, 0, 0, None, None, None, None), w, signed_p)
+            xcb_narrow(xct_mk(s, 0, 0, None, None, xct_span_rs(rs, off), None), w, signed_p)
         }
     }
 }
@@ -496,10 +563,13 @@ pub fn xcb_idx_nn_p(st: Val, ix: i64) -> bool {
 }
 
 /// Store value v with width w bytes to [b + ix*scale + disp]: (values c st). Stack slots are tracked exactly;
-/// heap stores join into every possibly aliased region.
+/// heap stores join into every possibly aliased region, the index register's included (xcb-access-base). A store
+/// through a TCB pointer at an unknown offset (indexed, or a computed base) may land anywhere, outside the block too (a
+/// stack slot, any heap object's field slot), so besides the TCB sink check it is an unattributed store (xcb-unk-store).
 pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: Val, idx: i64) -> Val {
     let c1 = xcb_addr_check(c, st, b, ix, idx);
     let base = xcb_reg(st, b);
+    let ixv = (if (ix >= 0) { xcb_reg(st, ix) } else { None });
     let so = xct_so(base);
     if ((!so.is_none()) && (ix < 0)) {
         let off = al_wrap((so + disp));
@@ -508,59 +578,34 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
         } else {
             (c1, xcb_stack_store(st, off, w, v))
         }
-    } else if (!so.is_none()) {
+    } else if ((!so.is_none()) || ((ix >= 0) && (!xct_so(ixv).is_none()))) {
         (xct_viol(c1, concat(xcb_where(c, idx), ": indexed stack store (unmodeled, fail closed)")), st)
     } else {
-        let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(xcb_reg(st, ix)) } else { None }));
+        let tc_p = al_or(xca_tc_p(base), || (if (ix >= 0) { xca_tc_p(ixv) } else { None }));
         let tco = (if (al_truthy(&(tc_p)) && (ix < 0)) { xca_tc_off(base, disp) } else { None });
-        let fix_ok = if (!tco.is_none()) {
-            if (w == 8) {
-                al_or(
-                    xct_tc_fix_slot_p(tco, v),
-                    || (if al_truthy(&(xct_tc_val_slot_p(tco))) { (!al_truthy(&(xct_s(v)))) } else { None })
-                )
-            } else {
-                None
-            }
-        } else {
-            None
-        };
-        let c1b = if (al_truthy(&(tc_p)) &&
-                (al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c1, v)))) &&
-                (!al_truthy(&(fix_ok)))) {
-            xct_viol(c1, concat(xcb_where(c, idx), ": secret store into the thread control block"))
-        } else {
-            c1
-        };
-        let ids = xct_base_ids(base);
-        let unk = xav_list_any_p(
+        let c1b = (if al_truthy(&(tc_p)) { xcb_tc_store_check(c1, tco, w, v, xcb_where(c, idx)) } else { c1 });
+        let ab = xcb_access_base(base, ixv);
+        let ids0 = xct_base_ids(ab);
+        let unk0 = xav_list_any_p(
             (|id: String| -> bool {
                 (id == "unk")
             }),
-            ids
+            ids0
         );
+        let tcu = (if al_truthy(&(tc_p)) { (tco.is_none() && (!al_truthy(&(unk0)))) } else { None });
+        let ids = (if al_truthy(&(tcu)) { cons("unk", ids0) } else { ids0 });
         let c2 = xct_heap_store(
             c1b,
             ids,
-            xct_orel_w(xct_objrel(base, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w),
+            xct_orel_w(xct_objrel(ab, disp, (ix >= 0), xcb_idx_nn_p(st, ix)), w),
             (if (ix < 0) { w } else { 0 }),
             v,
             xct_store_taint(c1b, v),
             (if (w == 8) { xct_fx(v) } else { None })
         );
-        let c3 = if (!tco.is_none()) {
-            xav_list_fold(
-                (|acc: XaiCfgMap, s: i64| -> XaiCfgMap {
-                    map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), v)))
-                }),
-                c2,
-                xcb_span(tco, w)
-            )
-        } else {
-            c2
-        };
-        let st1 = (if ((!tco.is_none()) && ((tco & 7) == 0) && (w == 8)) { xcb_tc_path_store(st, tco, v) } else { (if al_truthy(&(tc_p)) { xcb_drop_tc(st) } else { st }) });
-        if al_truthy(&(unk)) {
+        let c3 = (if (!tco.is_none()) { xcb_tc_gs_store(c2, tco, w, v) } else { c2 });
+        let st1 = (if al_truthy(&(tc_p)) { xcb_tc_store_path(st, tco, w, v) } else { st });
+        if (al_truthy(&(unk0)) || al_truthy(&(tcu))) {
             xcb_unk_store(c3, st1, v)
         } else {
             (c3, st1)
@@ -569,26 +614,25 @@ pub fn xcb_store(c: XaiCfgMap, st: Val, b: i64, ix: i64, disp: i64, w: i64, v: V
 }
 
 /// A store through an unattributed pointer (which may be a stack pointer whose exact offset was lost) may alias
-/// any stack slot: join its taint into every tracked slot of this frame, and when it is secret set the sticky
-/// "unkst" flag so callers also taint their own frames after every call (the pointer may reach a caller frame).
+/// any stack slot or thread-context word: join its taint into every tracked slot of this frame, forget the
+/// path-tracked thread-context words (xcb-drop-tc, "tcself" included), and record sticky flags that every caller mirrors
+/// after each module call (xcb-after-call), since the pointer may reach a caller frame: "unkwr" for any such store,
+/// "unkptr" when it stores a pointer or a stack address, and "unkst" when it is secret.
 pub fn xcb_unk_store(c: XaiCfgMap, st: Val, v: Val) -> Val {
     let s = xct_store_taint(c, v);
-    let d = xct_mk(
-        s,
-        0,
-        0,
-        None,
-        None,
-        (if ((!xct_rs(v).is_none()) || (!xct_so(v).is_none())) { xct_unk_rs() } else { None }),
-        None
-    );
-    let st2 = xcb_taint_slots(st, d);
-    let c2 = if (al_truthy(&(s)) && (!al_truthy(&(c.get("unkst"))))) {
-        map_put(map_put(c, "unkst", true), "sver", al_wrap((al_map_get_or(c, "sver", 0) + 1)))
+    let ptr = ((!xct_rs(v).is_none()) || (!xct_so(v).is_none()));
+    let d = xct_mk(s, 0, 0, None, None, (if al_truthy(&(ptr)) { xct_unk_rs() } else { None }), None);
+    let st2 = xcb_drop_tc(xcb_taint_slots(st, d));
+    (xcb_sticky(xcb_sticky(xcb_sticky(c, "unkwr", true), "unkptr", ptr), "unkst", s), st2)
+}
+
+/// Set sticky context flag k when p holds, bumping "sver" the first time so the rounds rerun with it set.
+pub fn xcb_sticky(c: XaiCfgMap, k: String, p: Val) -> XaiCfgMap {
+    if (al_truthy(&(p)) && (!al_truthy(&(c.get(k))))) {
+        map_put(map_put(c, k, true), "sver", al_wrap((al_map_get_or(c, "sver", 0) + 1)))
     } else {
         c
-    };
-    (c2, st2)
+    }
 }
 
 /// Join d into every tracked stack slot of st.
@@ -603,9 +647,10 @@ pub fn xcb_taint_slots(st: Val, d: Val) -> Val {
 }
 
 /// Store w bytes of v at frame offset off into every overlapped slot: an aligned 8-byte store replaces its slot, a
-/// wider store fully covering a slot replaces it with v's taint, and a partial overwrite joins v's taint into it.
+/// wider store fully covering a slot replaces it with v's taint and region set (xct-span-rs), and a partial overwrite
+/// joins them into it.
 pub fn xcb_stack_store(st: Val, off: i64, w: i64, v: Val) -> Val {
-    let d = xct_mk(xct_s(v), 0, 0, None, None, xct_rs(v), None);
+    let d = xct_mk(xct_s(v), 0, 0, None, None, xct_span_rs(xct_mem_rs(v), off), None);
     if ((w == 8) && ((off & 7) == 0)) {
         xcb_set_slot(st, off, v)
     } else {
@@ -814,7 +859,8 @@ pub fn xcb_step_cmp(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     }
 }
 
-/// Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags).
+/// Flag consumers that are constant time: adc/sbb (carry into dst), cmovcc (select), setcc (byte from flags). adc/sbb
+/// and setcc keep their operands' region sets (xct-mem-rs): a carry or low-byte rewrite of a pointer still points there.
 pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     let fl = xcb_flags(st);
@@ -831,7 +877,12 @@ pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
                 None
             }
         };
-        (c, xcb_set_flags(xcb_set(st, d, xct_mk(s, 0, 0, None, None, None, None)), s, None), 0, None)
+        let rs = if (al_truthy(&(same)) && (op == 30)) {
+            None
+        } else {
+            xct_rs_union(xct_mem_rs(xcb_reg(st, d)), xct_mem_rs(xcb_reg(st, nth(2, ins))))
+        };
+        (c, xcb_set_flags(xcb_set(st, d, xct_mk(s, 0, 0, None, None, rs, None)), s, None), 0, None)
     } else if (op == 76) {
         let d = nth(2, ins);
         let dec = xcb_decide(nth(1, ins), al_at(fl, 1));
@@ -853,7 +904,7 @@ pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
             (xct_ko(old) & 65280),
             None,
             None,
-            None,
+            xct_mem_rs(old),
             None
         ), vn);
         (c, vec![
@@ -865,7 +916,8 @@ pub fn xcb_step_flag_use(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     }
 }
 
-/// mov/lea/movzx/movsx register forms.
+/// mov/lea/movzx/movsx register forms. A sign extension keeps its source's region set (xct-mem-rs), as AArch64 sbfm
+/// does, so a pointer reassembled from sign-extended halves still reaches its regions.
 pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     if ((op == 1) && (nth(2, ins) == 12) && al_truthy(&(xct_hp_reg_p(xcb_reg(st, 12))))) {
@@ -898,7 +950,8 @@ pub fn xcb_step_mov(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else if (op == 141) {
         (c, xcb_set(st, nth(1, ins), xcb_movzx8(st, nth(1, ins))), 0, None)
     } else if (op == 145) {
-        (c, xcb_set(st, nth(2, ins), xct_mk(xct_s(xcb_reg(st, nth(3, ins))), 0, 0, None, (nth(1, ins) <= 32), None, None)), 0, None)
+        let a = xcb_reg(st, nth(3, ins));
+        (c, xcb_set(st, nth(2, ins), xct_mk(xct_s(a), 0, 0, None, (nth(1, ins) <= 32), xct_mem_rs(a), None)), 0, None)
     } else {
         (c, xcb_set(st, nth(1, ins), xct_data(vec![xcb_reg(st, nth(2, ins))])), 0, None)
     }
@@ -978,13 +1031,14 @@ pub fn xcb_movzx8(st: Val, d: i64) -> Val {
 }
 
 /// Unary and multiply/divide forms: neg, not, mul, imul, div, idiv, cqo, popcnt/bsf/bsr, ror32, bswap32, imul-rri.
+/// neg and not keep their operand's region set (a double negation is the pointer again).
 pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     if (op == 62) {
         (c, xcb_set(st, nth(1, ins), xct_not(xcb_reg(st, nth(1, ins)))), 0, None)
     } else if (op == 61) {
         let a = xcb_reg(st, nth(1, ins));
-        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), xct_lomask(xct_tz(a, 0)), 0, None, None, None, None)), xct_s(a), None), 0, None)
+        (c, xcb_set_flags(xcb_set(st, nth(1, ins), xct_mk(xct_s(a), xct_lomask(xct_tz(a, 0)), 0, None, None, xct_mem_rs(a), None)), xct_s(a), None), 0, None)
     } else if ((op == 63) || (op == 64)) {
         let a = xcb_reg(st, 0);
         let b = xcb_reg(st, nth(1, ins));
@@ -1029,11 +1083,12 @@ pub fn xcb_step_unary(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
 }
 
 /// ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
-/// only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t).
+/// only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t). The result
+/// keeps the operand's region set (xct-mem-rs): two bswap64 are the pointer again.
 pub fn xcb_step_rot(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     let a = xcb_reg(st, nth(1, ins));
-    let st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, (!(op == 207)), None, None));
+    let st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, (!(op == 207)), xct_mem_rs(a), None));
     if ((op == 138) || (op == 207) || ((nth(2, ins) & 31) == 0)) {
         (c, st1, 0, None)
     } else {
@@ -1207,33 +1262,109 @@ pub fn xcb_tc_path_store(st: Val, off: i64, v: Val) -> Val {
     }
 }
 
+/// Join a w-byte store of v at exact thread-context byte offset off into the flow-insensitive "gs" map. An aligned
+/// 8-byte store joins v into its slot; any other store rewrites a slot only in part or with another lane's bytes, so
+/// it joins just v's taint and region set (xct-span-rs) into every overlapped slot, never bits a reload would misread.
+pub fn xcb_tc_gs_store(c: XaiCfgMap, off: i64, w: i64, v: Val) -> XaiCfgMap {
+    let d = if (((off & 7) == 0) && (w == 8)) {
+        v
+    } else {
+        xct_mk(xct_s(v), 0, 0, None, None, xct_span_rs(xct_mem_rs(v), off), None)
+    };
+    xav_list_fold(
+        (|acc: XaiCfgMap, s: i64| -> XaiCfgMap {
+            map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), d)))
+        }),
+        c,
+        xcb_span(off, w)
+    )
+}
+
+/// True when a w-byte thread-context store at byte offset off overlaps the self-pointer word [0, 8), from which x86-64
+/// code (`mov r, gs:[0]`) and the runtime read the TCB address back; no compiled code writes it.
+pub fn xct_tc_self_overlap_p(off: i64, w: i64) -> bool {
+    ((off < 8) && (al_wrap((off + w)) > 0))
+}
+
+/// TCB sink check of a w-byte store of v at exact thread-context offset tco (nil when unknown, which xcb-store also
+/// treats as an unattributed store): no store may leave the 128 KiB block or overlap the self-pointer word; a stack
+/// address may only be the 8-byte multi-value marker at word 224 (the one frame address compiled code stores in the
+/// TCB: anywhere else a reload, or the runtime, would dereference it unseen); and a value that is secret or reaches
+/// secret data (xct-reach-taint) is a sink unless it is an exact 8-byte value-slot write of a tagged fixnum or of a
+/// public value, whose taint the slot keeps for every reader.
+pub fn xcb_tc_store_check(c: XaiCfgMap, tco: Val, w: i64, v: Val, where_: String) -> XaiCfgMap {
+    let c0 = if ((!tco.is_none()) && (!(al_truthy(&(xct_tc_in_block_p(tco, w)))))) {
+        xct_viol(c, concat(where_, ": store outside the 128 KiB thread-context block (fail closed)"))
+    } else {
+        c
+    };
+    let c1 = if ((!tco.is_none()) && al_truthy(&(xct_tc_self_overlap_p(tco, w)))) {
+        xct_viol(c0, concat(where_, ": store overlapping the TCB self-pointer word [0, 8) (fail closed)"))
+    } else {
+        c0
+    };
+    let c2 = if ((!xct_so(v).is_none()) && (!((tco == 224) && (w == 8)))) {
+        xct_viol(
+            c1,
+            concat(where_, ": stack address stored into the thread control block outside the multi-value marker word 224")
+        )
+    } else {
+        c1
+    };
+    let fix_ok = if (!tco.is_none()) {
+        if (w == 8) {
+            al_or(
+                xct_tc_fix_slot_p(tco, v),
+                || (if al_truthy(&(xct_tc_val_slot_p(tco))) { (!al_truthy(&(xct_s(v)))) } else { None })
+            )
+        } else {
+            None
+        }
+    } else {
+        None
+    };
+    if (al_truthy(&(xct_reach_taint(c2, v))) && (!al_truthy(&(fix_ok)))) {
+        xct_viol(c2, concat(where_, ": secret store into the thread control block"))
+    } else {
+        c2
+    }
+}
+
+/// Path-tracked thread-context words after a w-byte store of v through a TCB pointer at exact offset tco (nil when
+/// unknown): an aligned 8-byte store records v, any other store forgets every tracked word (a partial store joins only
+/// into the flow-insensitive map), and a store that may overlap the self-pointer word (an unknown offset may) also
+/// forgets "tcself", so a later `mov r, gs:[0]` fails closed.
+pub fn xcb_tc_store_path(st: Val, tco: Val, w: i64, v: Val) -> Val {
+    if (tco.is_none() || al_truthy(&(xct_tc_self_overlap_p(tco, w)))) {
+        xcb_drop_tc(st)
+    } else if (((tco & 7) == 0) && (w == 8)) {
+        xcb_tc_path_store(st, tco, v)
+    } else {
+        xcb_drop_tc_words(st)
+    }
+}
+
 /// Load thread-context word off: the path-tracked value when this path (or a caller or callee on it) stored it and
 /// the paths agree that it did, else the flow-insensitive "gs" map (xct-tc-load), which joins every store anywhere
-/// (including stores later in execution order, on sibling paths or before a runtime helper call), so a tracked word
-/// read from it is widened to carry no known constant bits that could prune a reachable branch.
+/// (including stores later in execution order, on sibling paths, before a runtime helper call or in another frame),
+/// so every word read from it, tracked or not, is widened (xct-tc-widen).
 pub fn xcb_tc_path_load(c: XaiCfgMap, st: Val, off: i64, where_: String) -> Val {
     let k = xcb_tc_key(off);
     let v = (if k.is_none() { None } else { (al_at(st, 0)).get(k) });
     if ((!v.is_none()) && (!al_truthy(&(xct_top_like_p(v))))) {
         (c, v)
-    } else if k.is_none() {
-        xct_tc_load(c, off, where_)
     } else {
         let (c1, gv) = xct_tc_load(c, off, where_);
-        (c1, xct_tc_widen(gv, xct_tc_val_slot_p(off)))
+        (c1, xct_tc_widen(gv))
     }
 }
 
-/// Flow-insensitive fallback value of a tracked thread-context word: only v's taint, its fixnum tag and range for a
-/// value slot (the tag the GC root scan relies on), and its region set (a frame address becomes unattributed).
-/// Every other known bit, non-negativity and object position is dropped.
-pub fn xct_tc_widen(v: Val, slot_p: bool) -> Val {
-    let rs = (if (!xct_so(v).is_none()) { xct_unk_rs() } else { (if al_truthy(&(slot_p)) { xct_rs(v) } else { None }) });
-    if (al_truthy(&(slot_p)) && al_truthy(&(xct_fixnum_p(v)))) {
-        xct_mk(xct_s(v), 7, 0, None, xct_fx(v), rs, None)
-    } else {
-        xct_mk(xct_s(v), 0, 0, None, (if al_truthy(&(slot_p)) { xct_fx(v) } else { None }), rs, None)
-    }
+/// Flow-insensitive fallback value of a thread-context word: only v's taint and its region set as its bytes carry it
+/// (xct-mem-rs: a frame address stored in another frame is never rebased, so it becomes unattributed). The word may
+/// still hold whatever it held before any store the map joins, so every known bit (a value slot's fixnum tag too), the
+/// range flag, non-negativity and object position is dropped, and no reload of it can prune a reachable branch.
+pub fn xct_tc_widen(v: Val) -> Val {
+    xct_mk(xct_s(v), 0, 0, None, None, xct_mem_rs(v), None)
 }
 
 /// Seed the entry function's extra-argument words into the entry state's path-tracked pseudo registers as well, so
@@ -1260,7 +1391,8 @@ pub fn xct_top_like_p(v: Val) -> bool {
     }
 }
 
-/// Forget every path-tracked thread-context word (a runtime helper may rewrite any of them).
+/// Forget every path-tracked thread-context word, and the self-pointer flag "tcself" with them: the store that calls it
+/// (through an unattributed pointer or a TCB pointer of unknown offset) may rewrite any of them, gs:[0] included.
 pub fn xcb_drop_tc(st: Val) -> Val {
     vec![
         xav_list_fold(
@@ -1280,38 +1412,29 @@ pub fn xcb_drop_tc(st: Val) -> Val {
     ]
 }
 
-/// GS (thread control block) and RIP-relative global accesses.
+/// Forget every path-tracked thread-context word but "tcself": a runtime helper (or a TCB store at a known offset
+/// outside [0, 8)) may rewrite any word except the self-pointer word gs:[0].
+pub fn xcb_drop_tc_words(st: Val) -> Val {
+    let sv = (al_at(st, 0)).get("tcself");
+    let st2 = xcb_drop_tc(st);
+    if sv.is_none() {
+        st2
+    } else {
+        vec![map_put(al_at(st2, 0), "tcself", sv), al_at(st2, 1), al_at(st2, 2), al_at(st2, 3)]
+    }
+}
+
+/// GS (thread control block) and RIP-relative global accesses. Every `mov r, gs:[off]` (the self-pointer word
+/// gs:[0] included) is a TCB load at exact offset off (xcb-tc-load-w).
 pub fn xcb_step_global(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     let op = nth(0, ins);
     if (op == 70) {
-        if (nth(2, ins) == 0) {
-            (c, xcb_set_vn(st, nth(1, ins), (if al_truthy(&(c.get("unkst"))) { xca_tc_region_join(c, xca_tc_av()) } else { xca_tc_av() }), xcb_fresh(idx)), 0, None)
-        } else {
-            let (c1, v) = xcb_tc_load_w(c, st, nth(2, ins), 8, None, xcb_where(c, idx));
-            (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
-        }
-    } else if (op == 71) {
+        let (c1, v) = xcb_tc_load_w(c, st, nth(2, ins), 8, None, xcb_where(c, idx));
+        (c1, xcb_set_vn(st, nth(1, ins), v, xcb_fresh(idx)), 0, None)
+    } else if ((op == 71) || (op == 150)) {
         let off = nth(1, ins);
-        let v = xcb_reg(st, nth(2, ins));
-        let fix_ok = al_or(
-            xct_tc_fix_slot_p(off, v),
-            || (if al_truthy(&(xct_tc_val_slot_p(off))) { (!al_truthy(&(xct_s(v)))) } else { None })
-        );
-        let c1 = if ((al_truthy(&(xct_s(v))) || al_truthy(&(xct_store_taint(c, v)))) && (!al_truthy(&(fix_ok)))) {
-            xct_viol(c, concat(xcb_where(c, idx), ": secret store into the thread control block"))
-        } else {
-            c
-        };
-        let c2 = xav_list_fold(
-            (|acc: XaiCfgMap, s: i64| -> XaiCfgMap {
-                map_put(acc, "gs", map_put(acc.get("gs"), s, xct_join(acc.get("gs").get(s), v)))
-            }),
-            c1,
-            xcb_span(off, 8)
-        );
-        (c2, (if ((off & 7) == 0) { xcb_tc_path_store(st, off, v) } else { xcb_drop_tc(st) }), 0, None)
-    } else if (op == 150) {
-        (map_put(c, "gs", map_put(c.get("gs"), nth(1, ins), xct_join(c.get("gs").get(nth(1, ins)), xct_const(nth(2, ins))))), xcb_tc_path_store(st, nth(1, ins), xct_const(nth(2, ins))), 0, None)
+        let v = (if (op == 71) { xcb_reg(st, nth(2, ins)) } else { xct_const(nth(2, ins)) });
+        (xcb_tc_gs_store(xcb_tc_store_check(c, off, 8, v, xcb_where(c, idx)), off, 8, v), xcb_tc_store_path(st, off, 8, v), 0, None)
     } else if (op == 15) {
         (c, xcb_set(st, nth(1, ins), xct_ptr_av(concat("g:", (nth(2, ins)).to_string()), "obj")), 0, None)
     } else if (op == 16) {
@@ -1537,18 +1660,244 @@ pub fn xcb_clobber(st: Val, mask: i64, base: i64, r: i64) -> Val {
 /// Apply an audited runtime helper call: (values c st-after-or-nil). Unaudited helpers always fail closed at
 /// Level B (no blind whitelist), whatever the apparent register taint.
 pub fn xcb_rt_call(c: XaiCfgMap, st: Val, name: String, idx: i64) -> Val {
-    let (c2, r, handled) = xct_rt_apply(c, name, xcb_arg_avs(st), concat(c.get("fn"), "@", idx.to_string()), xcb_where(c, idx));
+    let where_ = xcb_where(c, idx);
+    let args = xcb_arg_avs(st);
+    let site = concat(c.get("fn"), "@", idx.to_string());
+    let (c2, r, handled) = xct_rt_apply(xcb_rt_self_check(c, st, name, idx), name, args, site, where_);
     if (!al_truthy(&(handled))) {
-        (xct_viol(
-            c2,
-            concat(xcb_where(c, idx), ": call to unaudited runtime helper ", name, " (fail closed)")
-        ), None)
+        (xct_viol(c2, concat(where_, ": call to unaudited runtime helper ", name, " (fail closed)")), None)
     } else if r.is_none() {
         (c2, None)
     } else {
         let (gset, gclr, xset, xclr) = xav_call_clobber_masks(name, c.get("rt"), HashMap::new());
-        let st2 = xcb_clobber(xcb_clobber(xcb_drop_tc(st), gset, 0, 0), xset, 16, 0);
-        (c2, xcb_set_flags(xcb_set(st2, 0, r), true, None))
+        let st2 = xcb_clobber(xcb_clobber(xcb_drop_tc_words(st), gset, 0, 0), xset, 16, 0);
+        let (c3, st3) = xcb_rt_unk_write(c2, st2, name, args, where_);
+        let (c4, st4, r4) = xcb_rt_consume(c3, st3, name, args, r, site, where_);
+        (c4, xcb_set_flags(xcb_set(st4, 0, r4), true, None))
+    }
+}
+
+/// x86-64 runtime helpers read the TCB address back from the self-pointer word gs:[0] for every indexed thread-context
+/// access (GC root scans included), so a helper called after a store that may have overwritten that word ("tcself"
+/// gone, xcb-tc-self-av) fails closed: it would read and write thread state at an address the model never sees.
+pub fn xcb_rt_self_check(c: XaiCfgMap, st: Val, name: String, idx: i64) -> XaiCfgMap {
+    let sv = (al_at(st, 0)).get("tcself");
+    if ((!sv.is_none()) && (!al_truthy(&(xct_top_like_p(sv))))) {
+        c
+    } else {
+        xct_viol(
+            c,
+            concat(xcb_where(c, idx), ": runtime helper ", name, " called after a store that may have overwritten the TCB self-pointer gs:[0] (fail closed)")
+        )
+    }
+}
+
+/// Value a runtime helper writes through its first argument (an element set, a strbuf push, an in-place vector
+/// transform or the in-place `strbuf-to-str` retag), or nil when it writes nothing through it.
+pub fn xcb_rt_write_av(name: String, args: Vec<Val>) -> Val {
+    let kind = xct_rt_kind(name);
+    if (kind == "vset") {
+        xct_arg(args, 2)
+    } else if (kind == "sbpush") {
+        xct_arg(args, 1)
+    } else if (al_truthy(&(xav_str_starts_with_p(name, "rt_fbip_"))) &&
+        ((kind == "vntt") || (kind == "vpqmul") || (kind == "vecc") || (kind == "sbstr"))) {
+        xct_sec()
+    } else {
+        None
+    }
+}
+
+/// A runtime helper that writes through its first argument (xcb-rt-write-av) writes through a TCB pointer or an
+/// unattributed pointer when that argument may be one: (values c st). A TCB pointer makes it a TCB store at an unknown
+/// offset (the sink check), and since the helper picks that offset (an index past the block reaches a stack slot or
+/// any object) also an unattributed store: every region's field slots are dropped and its bits joined (the "unk"
+/// region write) and every stack slot and TCB word ("tcself" included) widened (xcb-unk-store). An unattributed
+/// pointer may alias any stack slot or TCB word as a store through it would (xcb-unk-store).
+pub fn xcb_rt_unk_write(c: XaiCfgMap, st: Val, name: String, args: Vec<Val>, where_: String) -> Val {
+    let v = xcb_rt_write_av(name, args);
+    let a0 = xct_arg(args, 0);
+    if v.is_none() {
+        (c, st)
+    } else if al_truthy(&(xca_tc_p(a0))) {
+        let c1 = xcb_tc_store_check(c, None, 8, v, where_);
+        xcb_unk_store(xct_rg_write_loop(c1, vec!["unk"], None, xct_store_taint(c1, v), None), st, v)
+    } else if al_truthy(&(xav_list_any_p(
+        (|id: String| -> bool {
+            (id == "unk")
+        }),
+        xct_base_ids(a0)
+    ))) {
+        xcb_unk_store(c, st, v)
+    } else {
+        (c, st)
+    }
+}
+
+/// After `rt_fbip_strbuf_to_str` consumed its builder's block in place (xct-rt-sbstr): (values c st r). The block is
+/// now the result string plus a tail the allocator may hand out again (and a collection may move or reuse it), so every
+/// pointer into the builder's regions this frame still holds is retired (xcb-dangle), and so is every one a field slot
+/// holds (xcb-dangle-fld: an object any frame reaches), the regions join "sbfree" so each caller retires its own frame's
+/// pointers too (xcb-user-call), and the result is the fresh string region alone. A builder that may be unattributed
+/// fails closed. Every other helper returns st and r unchanged.
+pub fn xcb_rt_consume(c: XaiCfgMap, st: Val, name: String, args: Vec<Val>, r: Val, site: String, where_: String) -> Val {
+    if (!(name == "rt_fbip_strbuf_to_str")) {
+        (c, st, r)
+    } else {
+        let all = xct_base_ids(xct_arg(args, 0));
+        let ids = xav_list_fold(
+            (|acc: Vec<Val>, id: String| -> Vec<Val> {
+                if ((id == "unk") || (id == "tcb")) {
+                    acc
+                } else {
+                    cons(id, acc)
+                }
+            }),
+            None,
+            all
+        );
+        let rs = xav_list_fold(
+            (|acc, id: String| {
+                if al_truthy(&(xav_list_any_p(
+                    (|d: String| -> bool {
+                        (d == id)
+                    }),
+                    ids
+                ))) {
+                    acc
+                } else {
+                    map_put(acc, id, true)
+                }
+            }),
+            map_put(HashMap::new(), site, true),
+            map_keys(xct_rs(r))
+        );
+        (xcb_dangle_fld(if al_truthy(&(xav_list_any_p(
+                (|id: String| -> bool {
+                    (id == "unk")
+                }),
+                all
+            ))) {
+            xct_viol(c, concat(where_, ": ", name, " consumes a builder of unattributed region (fail closed)"))
+        } else {
+            c
+        }, ids), xcb_sbfree_add(xcb_dangle(st, ids), ids), xct_with_rs(r, rs, None))
+    }
+}
+
+/// Retire every pointer into regions ids that st holds (registers, path-tracked TCB words and frame slots): it gains
+/// the unattributed region, so a load through it reads secret and a store through it may reach anything.
+pub fn xcb_dangle(st: Val, ids: XaiStrList) -> Val {
+    if ids.is_none() {
+        st
+    } else {
+        vec![
+            xcb_dangle_map(al_at(st, 0), ids),
+            al_at(st, 1),
+            xcb_dangle_map(al_at(st, 2), ids),
+            al_at(st, 3)
+        ]
+    }
+}
+
+/// Retire every pointer into regions ids that a live field slot holds (xcb-dangle-map over each tracked object of
+/// c["fld"]: rt_alloc, inline bump and entry struct objects), bumping "sver" when a slot changes so the rounds rerun
+/// every load that read it. The slots are flow-insensitive, so loads before the consumption see the retired value too.
+pub fn xcb_dangle_fld(c: XaiCfgMap, ids: XaiStrList) -> XaiCfgMap {
+    if ids.is_none() {
+        c
+    } else {
+        xav_list_fold(
+            (|acc: XaiCfgMap, id: String| -> XaiCfgMap {
+                if (!(al_truthy(&(xct_fld_live_p(acc, id))))) {
+                    acc
+                } else {
+                    let m = acc.get("fld").get(id);
+                    let m2 = xcb_dangle_map(m, ids);
+                    if (xcb_ser_map(m) == xcb_ser_map(m2)) {
+                        acc
+                    } else {
+                        map_put(map_put(acc, "fld", map_put(acc.get("fld"), id, m2)), "sver", al_wrap((al_map_get_or(acc, "sver", 0) + 1)))
+                    }
+                }
+            }),
+            c,
+            map_keys(c.get("fld"))
+        )
+    }
+}
+
+/// xcb-dangle over one register or slot map ("sbfree" itself is kept); "unk" among ids matches every pointer.
+pub fn xcb_dangle_map(m: XctAmap, ids: XaiStrList) -> XctAmap {
+    xav_list_fold(
+        (|acc: XctAmap, k| -> XctAmap {
+            let v = m.get(k);
+            if ((!(k == "sbfree")) &&
+                (!xct_rs(v).is_none()) &&
+                al_truthy(&(xav_list_any_p(
+                    (|id: String| -> bool {
+                        ((id == "unk") || xct_rs(v).contains_key(id))
+                    }),
+                    ids
+                )))) {
+                map_put(acc, k, xct_with_rs(v, xct_rs_add_unk(xct_rs(v)), xct_so(v)))
+            } else {
+                acc
+            }
+        }),
+        m,
+        map_keys(m)
+    )
+}
+
+/// Empty "sbfree" set (regions whose blocks this activation consumed): the dummy region "-" keeps it a pointer-like
+/// region set, so a join is the union.
+pub fn xcb_sbfree0() -> Val {
+    xct_mk(None, 0, 0, None, None, map_put(HashMap::new(), "-", true), None)
+}
+
+/// The regions of st's "sbfree" set, "-" excluded.
+pub fn xcb_sbfree_ids(st: Val) -> XaiStrList {
+    let v = (al_at(st, 0)).get("sbfree");
+    if v.is_none() {
+        None
+    } else {
+        xav_list_fold(
+            (|acc: Vec<Val>, id: String| -> Vec<Val> {
+                if (id == "-") {
+                    acc
+                } else {
+                    cons(id, acc)
+                }
+            }),
+            None,
+            map_keys(xct_rs(v))
+        )
+    }
+}
+
+/// Add regions ids to st's "sbfree" set.
+pub fn xcb_sbfree_add(st: Val, ids: XaiStrList) -> Val {
+    if ids.is_none() {
+        st
+    } else {
+        let v = al_map_get_or(al_at(st, 0), "sbfree", xcb_sbfree0());
+        vec![
+            map_put(al_at(st, 0), "sbfree", xct_with_rs(
+                v,
+                xav_list_fold(
+                    (|acc, id: String| {
+                        map_put(acc, id, true)
+                    }),
+                    xct_rs(v),
+                    ids
+                ),
+                None
+            )),
+            al_at(st, 1),
+            al_at(st, 2),
+            al_at(st, 3)
+        ]
     }
 }
 
@@ -1574,12 +1923,14 @@ pub fn xcb_rebase(m: XctAmap, delta: i64, floor: Val) -> XctAmap {
 
 /// Call a module MIR function (direct call or tail jump) from state st with the callee entry stack pointer at caller
 /// offset entry-off: (values c caller-state-after-or-nil). The stack pointer register key is the context's "spreg"
-/// (rsp = 4 on x86-64, sp = 31 on AArch64).
+/// (rsp = 4 on x86-64, sp = 31 on AArch64). The callee starts with an empty "sbfree" set; the builders it consumed
+/// (xcb-rt-consume) retire the pointers to them in this frame's slots (its registers come back retired) and join this
+/// activation's set.
 pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p: bool, idx: i64) -> Val {
     let spk = al_map_get_or(c, "spreg", 4);
     let cregs = xcb_rebase(al_at(st, 0), al_wrap((0 - entry_off)), None);
     let cst = vec![
-        map_put(cregs, spk, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(cregs, spk, xct_mk(None, 0, 0, None, None, None, 0)), "sbfree", xcb_sbfree0()),
         vec![true, None, None],
         HashMap::new(),
         HashMap::new()
@@ -1589,16 +1940,26 @@ pub fn xcb_user_call(c: XaiCfgMap, st: Val, lbl: String, entry_off: i64, tail_p:
         (c2, None)
     } else {
         let back = xcb_rebase(al_at(ex, 0), entry_off, (if al_truthy(&(tail_p)) { None } else { xct_so(xcb_reg(st, spk)) }));
-        let regs = (if al_truthy(&(tail_p)) { back } else { map_put(back, spk, xcb_reg(st, spk)) });
-        (c2, xcb_after_call(c2, vec![regs, vec![true, None, None], al_at(st, 2), HashMap::new()]))
+        let regs = map_put((if al_truthy(&(tail_p)) { back } else { map_put(back, spk, xcb_reg(st, spk)) }), "sbfree", al_map_get_or(al_at(st, 0), "sbfree", xcb_sbfree0()));
+        let fr = xcb_sbfree_ids(ex);
+        (c2, xcb_after_call(c2, xcb_sbfree_add(vec![regs, vec![true, None, None], xcb_dangle_map(al_at(st, 2), fr), HashMap::new()], fr)))
     }
 }
 
-/// Caller slots after a module call: once any secret store went through an unattributed pointer, every caller
-/// slot may have been overwritten with secret data.
+/// Caller slots after a module call: once any store went through an unattributed pointer ("unkwr"), a callee may have
+/// overwritten any caller slot, so each is joined with what xcb-unk-store joins into the storing frame: no known bits,
+/// secret taint once such a store was secret ("unkst"), the unattributed region once one stored a pointer ("unkptr").
 pub fn xcb_after_call(c: XaiCfgMap, st: Val) -> Val {
-    if al_truthy(&(c.get("unkst"))) {
-        xcb_taint_slots(st, xct_sec())
+    if (al_truthy(&(c.get("unkwr"))) || al_truthy(&(c.get("unkst")))) {
+        xcb_taint_slots(st, xct_mk(
+            c.get("unkst"),
+            0,
+            0,
+            None,
+            None,
+            (if al_truthy(&(c.get("unkptr"))) { xct_unk_rs() } else { None }),
+            None
+        ))
     } else {
         st
     }
@@ -2188,7 +2549,8 @@ pub fn xcb_mixed_overflow_p(ps: Val, nreg: i64, ng: i64, nf: i64) -> bool {
 }
 
 /// Entry register file: integer arguments in rdi..r9 and FP arguments in xmm0..xmm7 (keys 16..23) according to AIR-L
-/// parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0.
+/// parameter types (positional GPRs when ps is nil), r12 pinned heap, every other register public, rsp at offset 0,
+/// "tcself" (gs:[0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
 pub fn xcb_entry_state(avs: Vec<Val>, ps: Val) -> Val {
     let regs = xav_list_fold(
         (|acc: XctAmap, r: i64| -> XctAmap {
@@ -2233,7 +2595,7 @@ pub fn xcb_entry_state(avs: Vec<Val>, ps: Val) -> Val {
     let fpr = vec![16, 17, 18, 19, 20, 21, 22, 23];
     let regs2 = xcb_bind_typed_args(regs, argr, fpr, ps, avs);
     vec![
-        map_put(map_put(regs2, 12, xct_hp_entry_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)),
+        map_put(map_put(map_put(map_put(regs2, 12, xct_hp_entry_av()), 4, xct_mk(None, 0, 0, None, None, None, 0)), "tcself", xca_tc_av()), "sbfree", xcb_sbfree0()),
         vec![None, None, None],
         HashMap::new(),
         HashMap::new()

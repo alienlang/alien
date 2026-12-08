@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 221 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 226 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -417,6 +417,26 @@ func xctRsAddUnk(rs any) any {
 	return alPut(func() any { if (rs == nil) { return map[any]any{} }; return rs }(), "unk", true)
 }
 
+// Region set of v once its bytes round-trip through memory or a partial rewrite: its own regions, plus the
+// unattributed region for a stack address (the frame offset is lost).
+func xctMemRs(v any) any {
+	if (xctSo(v) == nil) {
+		return xctRs(v)
+	} else {
+		return xctRsAddUnk(xctRs(v))
+	}
+}
+
+// Region set rs of the words a memory access at byte offset off overlaps, as the accessed bytes carry it: an
+// unaligned access mixes the bytes of a pointer with its neighbour's, so any pointer there becomes unattributed.
+func xctSpanRs(rs any, off int64) any {
+	if ((rs == nil) || ((off & 7) == 0)) {
+		return rs
+	} else {
+		return xctRsAddUnk(rs)
+	}
+}
+
 // Join of two region sets at a control-flow merge: a pointer joined with a non-pointer becomes unattributed.
 func xctRsJoin(a any, b any) any {
 	if ((a == nil) && (b == nil)) {
@@ -557,7 +577,7 @@ func xctAnd(a any, b any) any {
 				return alOr(nfx, func() any { return alAnd(xctFx(a), func() any { return xctFx(b) }) })
 			},
 		),
-		xctRsUnion(xctRs(a), xctRs(b)),
+		xctRsUnion(xctMemRs(a), xctMemRs(b)),
 		nil,
 	)
 	if (alTruthy(xctNn(a)) || alTruthy(xctNn(b))) {
@@ -575,7 +595,7 @@ func xctOr(a any, b any) any {
 		(xctKo(a) | xctKo(b)),
 		alAnd(xctHz(a), func() any { return xctHz(b) }),
 		alAnd(xctFx(a), func() any { return xctFx(b) }),
-		xctRsUnion(xctRs(a), xctRs(b)),
+		xctRsUnion(xctMemRs(a), xctMemRs(b)),
 		nil,
 	)
 }
@@ -590,7 +610,7 @@ func xctXor(a any, b any) any {
 		ko,
 		alAnd(xctHz(a), func() any { return xctHz(b) }),
 		alAnd(xctFx(a), func() any { return xctFx(b) }),
-		xctRsUnion(xctRs(a), xctRs(b)),
+		xctRsUnion(xctMemRs(a), xctMemRs(b)),
 		nil,
 	)
 }
@@ -681,7 +701,7 @@ func xctMul(a any, b any) any {
 	za := xctTz(a, 0)
 	zb := xctTz(b, 0)
 	z := func() any { if (alWrap((za + zb)) > 16) { return 16 }; return alWrap((za + zb)) }()
-	rs := xctRsUnion(xctRs(a), xctRs(b))
+	rs := xctRsUnion(xctMemRs(a), xctMemRs(b))
 	if (alTruthy(xctKnownP(a)) && alTruthy(xctKnownP(b))) {
 		return xctWithRs(xctConst((xctKo(a) * xctKo(b))), rs, nil)
 	} else {
@@ -708,7 +728,7 @@ func xctShlK(a any, k int64) any {
 	} else if (alTruthy(xctKnownP(a)) && (k < 32) && (xctRs(a) == nil) && (xctSo(a) == nil)) {
 		return xctConst(alWrap(alShl(xctKo(a), k)))
 	} else if (k >= 16) {
-		return xctMk(xctS(a), 65535, 0, nil, nil, xctRs(a), nil)
+		return xctMk(xctS(a), 65535, 0, nil, nil, xctMemRs(a), nil)
 	} else {
 		hzNn := alAnd(xctHz(a), func() any { return ((xctRs(a) == nil) && (xctSo(a) == nil)) })
 		fxNn := alAnd(
@@ -728,7 +748,7 @@ func xctShlK(a any, k int64) any {
 			(alWrap(alShl(xctKo(a), k)) & 65535),
 			nil,
 			alOr(hzNn, func() any { return alAnd(fxNn, func() any { return xctSm(a) }) }),
-			xctRs(a),
+			xctMemRs(a),
 			nil,
 		)
 		if (alTruthy(hzNn) || alTruthy(fxNn)) {
@@ -753,7 +773,7 @@ func xctShrK(a any, k int64, arithP bool) any {
 			)
 		},
 	)
-	rs := xctRs(a)
+	rs := xctMemRs(a)
 	if (k <= 0) {
 		return a
 	} else if ((k >= 16) && alTruthy(xctHz(a))) {
@@ -779,14 +799,14 @@ func xctShrK(a any, k int64, arithP bool) any {
 
 // Bitwise not.
 func xctNot(a any) any {
-	return xctMk(xctS(a), xctKo(a), xctKz(a), nil, xctFx(a), xctRs(a), nil)
+	return xctMk(xctS(a), xctKo(a), xctKz(a), nil, xctFx(a), xctMemRs(a), nil)
 }
 
 // A data-dependent scalar result of the given operands with no known bits.
 func xctData(avs []any) any {
 	rs := xavListFold(
 		func(acc any, v any) any {
-			return xctRsUnion(acc, xctRs(v))
+			return xctRsUnion(acc, xctMemRs(v))
 		},
 		nil,
 		avs,
@@ -809,7 +829,7 @@ func xctData(avs []any) any {
 
 // Zero-extension from a width in bits (8, 16 or 32; 1 for booleans).
 func xctZext(a any, w int64) any {
-	rs := xctRs(a)
+	rs := xctMemRs(a)
 	if (w <= 1) {
 		return xctMk(xctS(a), (xctKz(a) | 65534), (xctKo(a) & 1), true, true, rs, nil)
 	} else if (w <= 8) {
@@ -935,9 +955,14 @@ func xctViol(c XaiCfgMap, msg string) XaiCfgMap {
 
 // Region record for id: unattributed and unknown regions are fully secret; immutable constants default public,
 // and absent mutable globals ("g:*") default public only while no unattributed secret store ("unkst") occurred.
+// The thread control block ("tcb") always reads as fully secret: its record joins only stores through TCB pointers,
+// while secrets stored at exact offsets live in the "gs" map, and a read through a TCB pointer at an offset a runtime
+// helper picks may leave the 128 KiB block (exact TCB loads read "gs" instead, xcb-tc-load-w).
 func xctRgGet(c XaiCfgMap, id string) any {
 	r := alGet(alGet(c, "store"), id)
-	if (!(r == nil)) {
+	if alEqual(id, "tcb") {
+		return []any{true, true, nil, "obj"}
+	} else if (!(r == nil)) {
 		return r
 	} else if alEqual(id, "const") {
 		return []any{nil, nil, true, "obj"}
@@ -1317,63 +1342,74 @@ func xctTcValSlotP(off int64) bool {
 	return (((off & 7) == 0) && (((off >= 232) && (off < 264)) || ((off >= 512) && (off < 8704))))
 }
 
-// Abstract load of thread-context word off from the "gs" map: (values c av). A value slot no analyzed code has
-// written (and the entry function did not receive) reads as a public tagged fixnum so a caller's later store does not
-// join stale unknown bits into it while the rounds converge, and records a violation: in the final round the map
-// holds every store of the converged analysis, so such a read is a genuinely unwritten slot (fail closed).
+// True when the w bytes at thread-context offset off lie inside the 128 KiB block (docs/ACR.md): the memory around it
+// belongs to other mappings (another thread's block in the ACR pool), which no compiled code reaches through it.
+func xctTcInBlockP(off int64, w int64) bool {
+	return ((off >= 0) && (alWrap((off + w)) <= 131072))
+}
+
+// Initial content of thread-context word off, which the runtime owns: public (it predates the analyzed code, whose
+// secret TCB stores are sinks or set "unkst", which xca-tc-region-join adds), but possibly a pointer: a GC heap
+// address or a stale value in the plain-data words (xav-tc-clean-p, mv-roots and the extra-argument area included),
+// and in every other word also a frame or TCB address (the catch chain, the stack limits, the arena and FFI frames).
+// A pointer derived from it is unattributed, so it reads and writes nothing as another region's data, and outside
+// the plain-data words it may also reach the TCB (xca-tc-p).
+func xctTcInitAv(off int64) any {
+	return xctMk(
+		nil,
+		0,
+		0,
+		nil,
+		nil,
+		func() any { if alTruthy(xavTcCleanP(off, 8)) { return xctUnkRs() }; return alPut(xctUnkRs(), "tcb", true) }(),
+		nil,
+	)
+}
+
+// Abstract load of thread-context word off from the "gs" map: (values c av). The map joins every analyzed store,
+// wherever it ran, and the word may still hold its initial content (xct-tc-init-av) where none reached it first, so
+// the result joins that content too. A value slot no analyzed code has written (and the entry function did not
+// receive) reads as a public tagged fixnum so a caller's later store does not join stale unknown bits into it while
+// the rounds converge, and records a violation: in the final round the map holds every store of the converged
+// analysis, so such a read is a genuinely unwritten slot (fail closed).
 func xctTcLoad(c XaiCfgMap, off int64, where string) any {
 	v := alGet(alGet(c, "gs"), off)
 	if (!(v == nil)) {
-		return alValues(c, v)
+		return alValues(c, xctJoin(v, xctTcInitAv(off)))
 	} else if alTruthy(xctTcValSlotP(off)) {
 		return alValues(xctViol(
 			c,
 			alCat(where, ": read of thread-context value slot ", alStr(off), " that no analyzed code writes (fail closed)"),
 		), xctMk(nil, 7, 0, nil, true, nil, nil))
 	} else {
-		return alValues(c, xctPub())
+		return alValues(c, xctTcInitAv(off))
 	}
 }
 
-// Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
-// Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
-// and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
-func xctTcLoadSpanLoop(c XaiCfgMap, slots []any, where string, acc any) (any, any) {
+// Taint and region-set union of the "gs" slots in slots: (values c s rs). Each slot reads through xct-tc-load (an
+// unwritten value slot fails closed) and contributes its region set as its bytes carry it (xct-mem-rs).
+func xctTcLoadSpanLoop(c XaiCfgMap, slots []any, where string, s any, rs any) (any, any, any) {
 	if (slots == nil) {
-		return c, acc
+		return c, s, rs
 	} else {
 		c1, v := xctTcLoad(c, alHead(slots), where)
 		return xctTcLoadSpanLoop(
 			c1,
 			alTail(slots),
 			where,
-			func() any { if (acc == nil) { return v }; return xctJoin(acc, v) }(),
+			alOr(s, func() any { return (!(xctS(v) == nil)) }),
+			xctRsUnion(rs, xctMemRs(v)),
 		)
 	}
 }
 
+// Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w): (values c av). It
+// joins the taint of every overlapped slot and strips exact bit-level facts (overlapping writes to adjacent aligned
+// slots cannot be laundered, and no flow-insensitive "gs" word is ever read verbatim), but keeps their region sets
+// (xct-span-rs): a 16-byte or unaligned reload of a public pointer to secret data still reaches it.
 func xctTcLoadSpan(c XaiCfgMap, off int64, w int64, where string) (any, any) {
-	if (((off & 7) == 0) && (w == 8)) {
-		return xctTcLoad(c, off, where)
-	} else {
-		c1, v := xctTcLoadSpanLoop(c, xcbSpan(off, w), where, nil)
-		return c1, xctMk(xctS(v), 0, 0, nil, (w <= 4), nil, nil)
-	}
-}
-
-// True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
-func xctTcAnySecretP(c XaiCfgMap) bool {
-	r := alGet(alGet(c, "store"), "tcb")
-	gs := alGet(c, "gs")
-	return (alTruthy(alGet(c, "unkst")) ||
-		((!(r == nil)) && (!(alOr(alAt(r, 0), func() any { return alAt(r, 1) }) == nil))) ||
-		alTruthy(xavListAnyP(
-			func(k any) bool {
-				v := alGet(gs, k)
-				return ((!(v == nil)) && (!(xctS(v) == nil)))
-			},
-			mapKeys(gs),
-		)))
+	c1, s, rs := xctTcLoadSpanLoop(c, xcbSpan(off, w), where, nil, nil)
+	return c1, xctMk(s, 0, 0, nil, (w <= 4), xctSpanRs(rs, off), nil)
 }
 
 // True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
@@ -1693,18 +1729,26 @@ func xctRtWrite(c XaiCfgMap, kind string, name string, args []any, site string, 
 		)
 		return alValues(xctRgWriteLoop(c1, xctBaseIds(a0), 24, xctS(a1), nil), a0)
 	} else {
-		c1 := xctNeedPub(c, a0, alCat("buffer pointer passed to ", name), where)
-		ms, _ := xctRgReadMeta(c1, xctBaseIds(a0))
-		cs, _ := xctRgReadLoop(c1, xctBaseIds(a0), 24, nil, true)
-		return alValues(xctRgPut(
-			func() any { if alTruthy(ms) { return xctViol(c1, alCat(where, ": secret buffer length passed to ", name, " (length-dependent copy)")) }; return c1 }(),
-			site,
-			ms,
-			cs,
-			nil,
-			"str",
-		), xctPtrAv(site, "str"))
+		return xctRtSbstr(c, name, a0, site, where)
 	}
+}
+
+// CT summary of `strbuf-to-str`: the builder pointer and its length must be public (the length fixes the copy), and
+// the result string takes the builder's taints. The copying `rt_b_strbuf_to_str` returns a fresh string; the
+// consuming `rt_fbip_strbuf_to_str` retags the builder's block in place (its header, length and capacity words and the
+// last content word, src/xa_air_rt_w1_data_str.aln) and returns a pointer into it, so it writes the builder's regions
+// (dropping their field slots) and its result also points into them. Level B then retires every pointer to the
+// consumed block (xcb-rt-consume), whose tail the allocator may hand out again.
+func xctRtSbstr(c XaiCfgMap, name string, a0 any, site string, where string) (any, any) {
+	c1 := xctNeedPub(c, a0, alCat("buffer pointer passed to ", name), where)
+	ids := xctBaseIds(a0)
+	fb := alEqual(name, "rt_fbip_strbuf_to_str")
+	ms, _ := xctRgReadMeta(c1, ids)
+	cs, _ := xctRgReadLoop(c1, ids, 24, nil, true)
+	c2 := func() any { if alTruthy(ms) { return xctViol(c1, alCat(where, ": secret buffer length passed to ", name, " (length-dependent copy)")) }; return c1 }()
+	c3 := func() any { if alTruthy(fb) { return xctRgWriteLoop(xctRgWriteLoop(c2, ids, 8, ms, true), ids, 24, cs, nil) }; return c2 }()
+	sv := xctPtrAv(site, "str")
+	return xctRgPut(c3, site, ms, cs, nil, "str"), func() any { if alTruthy(fb) { return xctWithRs(sv, xctRsUnion(xctRs(sv), xctMemRs(a0)), nil) }; return sv }()
 }
 
 // CT summary of two-string `cat` (rt_str_append2) and `sub` (rt_b_substring): the string pointers, their lengths and
@@ -1746,7 +1790,7 @@ func xctRtStrcopy(c XaiCfgMap, name string, args []any, site string, where strin
 	cs, _ := xctRgReadLoop(c2, ids, 16, nil, true)
 	rs := xavListFold(
 		func(acc any, v any) any {
-			return xctRsUnion(acc, xctRs(v))
+			return xctRsUnion(acc, xctMemRs(v))
 		},
 		alPut(alPut(map[any]any{}, site, true), "const", true),
 		srcs,
@@ -2827,10 +2871,20 @@ func xctEvalStore(c XaiCfgMap, op string, args []any) any {
 	}
 }
 
-// Taint a store joins into the target regions: the value's own taint, or secret when it is a pointer to anything
-// secret (pointees of stored pointers are not tracked, so loads through the reloaded pointer must stay secret).
-func xctStoreTaint(c XaiCfgMap, v any) bool {
+// True when v is secret or a pointer to anything secret: the taint of the data a store exposes, which the thread
+// control block sinks check (a frame address is public there only as the multi-value marker, xcb-tc-store-check).
+func xctReachTaint(c XaiCfgMap, v any) bool {
 	return ((!(xctS(v) == nil)) || ((!(xctRs(v) == nil)) && alTruthy(xctReachSecretP(c, v))))
+}
+
+// Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address or a pointer that may
+// reach the thread control block (pointees of stored pointers are not tracked, and a partial, indexed or raw reload
+// drops a frame offset or the "tcb" attribution, after which xor with another pointer re-attributes it, so loads and
+// stores through the reloaded pointer must stay secret; compiled code stores neither into the heap or a global).
+func xctStoreTaint(c XaiCfgMap, v any) bool {
+	return (alTruthy(xctReachTaint(c, v)) ||
+		(!(xctSo(v) == nil)) ||
+		((!(xctRs(v) == nil)) && alHas(xctRs(v), "tcb")))
 }
 
 // Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while

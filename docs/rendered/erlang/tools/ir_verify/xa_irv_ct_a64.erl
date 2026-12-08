@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 75 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_movk_top/2, xca_wide_av/2, xca_wrap64/1, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_ccmp/7, xca_nzcv_decide/2, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/2, xca_entry_pub_loop/2]).
+-export([xca_rz/2, xca_wz/4, xca_sp/1, xca_v/1, xca_tc_av/0, xca_tc_off/2, xca_cc/1, xca_decide/2, xca_logic_src/1, xca_bm_esize/2, xca_bm_bit/4, xca_bm_lo/5, xca_bm_any/5, xca_bm_av/3, xca_pow16/1, xca_movk_top/2, xca_wide_av/2, xca_wrap64/1, xca_keep_rs/2, xca_step_movw/4, xca_shift_av/3, xca_sh_kind/1, xca_alu2/3, xca_alu_fam/1, xca_step_alu/4, xca_step_addi/4, xca_step_bm/4, xca_step_bfm/4, xca_ubfx/2, xca_sext/3, xca_step_bits/4, xca_mul_fix_tag/5, xca_step_mul/4, xca_vshift_k/3, xca_step_mov/4, xca_step_cmp/4, xca_step_ccmp/7, xca_nzcv_decide/2, xca_step_csel/4, xca_mem_shape/1, xca_rt_key/2, xca_st_val/3, xca_ld/10, xca_tc_region_join/2, xca_tc_p/1, xca_st/8, xca_step_mem/4, xca_step_pair/4, xca_ld_pair/8, xca_step_adr/4, xca_float_op_p/1, xca_simd_srcs/1, xca_simd_dst/1, xca_step_simd/4, xca_arg_avs/1, xca_clobber/2, xca_rt_call/4, xca_step_call/4, xca_tail/4, xca_pure_tail_p/3, xca_cond_out/5, xca_test_decide/3, xca_step_cond/4, xca_step_jmp/4, xca_step/4, xca_step_op/4, xca_nop_p/1, xca_alu_op_p/1, xca_addi_op_p/1, xca_mul_op_p/1, xca_cmp_op_p/1, xca_mem_op_p/1, xca_simd_op_p/1, xca_entry_state/2, xca_entry_pub_loop/2]).
 
 %% Value of operand register r where 31 encodes xzr.
 % -spec xca_rz(any(), integer()) -> any().
@@ -227,10 +227,7 @@ xca_wrap64(U) ->
 %% Carry the pointer provenance of source a onto a partial rewrite r (movk, sbfm): a stack pointer whose offset is
 %% lost becomes unattributed, and the exact offset positions are dropped (a TCB pointer then fails closed).
 xca_keep_rs(R, A) ->
-    Rs = case al_null(xct_so(A)) of
-        true -> xct_rs(A);
-        false -> xct_rs_add_unk(xct_rs(A))
-    end,
+    Rs = xct_mem_rs(A),
     case (Rs =:= nil orelse Rs =:= []) of
         true -> R;
         false -> xct_with_po(xct_with_rs(R, Rs, nil), nil)
@@ -278,15 +275,16 @@ xca_step_movw(C, St, Ins, Idx) ->
     end,
     {values, C, xca_wz(St, D, R, xcb_fresh(Idx)), 0, nil}.
 
-%% Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant.
+%% Apply a constant shift kind ("lsl" / "lsr" / "asr") by k to av; a known small constant stays an exact constant. A
+%% shifted stack address loses its offset, so its region set becomes unattributed (xct-mem-rs).
 % -spec xca_shift_av(any(), string(), integer()) -> any().
 xca_shift_av(Av, Kind, K) ->
     case (K =:= 0) of
         true -> Av;
         false -> case (al_truthy(xct_known_p(Av)) andalso (Kind =:= "lsl") andalso (al_wrap((K + 16)) < 60)) of
-            true -> xct_with_rs(xct_const(al_wrap((xct_ko(Av) bsl (K band 63)))), xct_rs(Av), nil);
+            true -> xct_with_rs(xct_const(al_wrap((xct_ko(Av) bsl (K band 63)))), xct_mem_rs(Av), nil);
             false -> case (al_truthy(xct_known_p(Av)) andalso (not (Kind =:= "lsl"))) of
-                true -> xct_with_rs(xct_const((xct_ko(Av) bsr (K band 63))), xct_rs(Av), nil);
+                true -> xct_with_rs(xct_const((xct_ko(Av) bsr (K band 63))), xct_mem_rs(Av), nil);
                 false -> case (Kind =:= "lsl") of
                     true -> xct_shl_k(Av, K);
                     false -> case (Kind =:= "lsr") of
@@ -596,12 +594,13 @@ xca_step_bfm(C, St, Ins, Idx) ->
     false -> St1
 end, 0, nil}.
 
-%% Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60.
+%% Keep the low w bits of a (ubfx / uxtb / uxth / uxtw): non-negative, and a fixnum when w <= 60; a stack address
+%% loses its offset (xct-mem-rs).
 % -spec xca_ubfx(any(), integer()) -> any().
 xca_ubfx(A, W) ->
     R = case (W =< 16) of
         true -> xct_and(A, xct_const(al_wrap((al_wrap((1 bsl (W band 63))) - 1))));
-        false -> xct_mk(xct_s(A), xct_kz(A), xct_ko(A), nil, (W =< 60), xct_rs(A), nil)
+        false -> xct_mk(xct_s(A), xct_kz(A), xct_ko(A), nil, (W =< 60), xct_mem_rs(A), nil)
     end,
     xct_with_nn(R).
 
@@ -1092,8 +1091,9 @@ end, 0, nil};
 end, 0, nil}
     end.
 
-%% An exact TCB slot value joined with the taint of the "tcb" region (and sticky "unkst" for unattributed secret
-%% stores), so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
+%% An exact TCB slot value joined with the taint the "tcb" region record collected from stores through TCB pointers
+%% (read raw here: xct-rg-get reads the region as fully secret) and with sticky "unkst" for unattributed secret
+%% stores, so the "gs" map and region store never disagree or launder an unattributed secret store through TCB.
 % -spec xca_tc_region_join(xai_cfg_map(), any()) -> any().
 xca_tc_region_join(C, V) ->
     R = maps:get("tcb", maps:get("store", C, nil), nil),
@@ -1110,10 +1110,12 @@ xca_tc_p(B) ->
     Rs = xct_rs(B),
     ((not (Rs =:= nil orelse Rs =:= [])) andalso maps:is_key("tcb", Rs)).
 
-%% Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-%% block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
-%% of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
-%% slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
+%% Store w bytes of v to [b + ix + disp]. Any store through a pointer that may reach the thread control block
+%% (exact, indexed via either base or index reg, computed or joined) passes the TCB sink check (xcb-tc-store-check: a
+%% secret value is a sink unless it is an exact 8-byte write of a tagged fixnum or of a public pointer into a GC-scanned
+%% value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
+%% as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots,
+%% and any other offset may land anywhere, so xcb-store treats it as an unattributed store.
 % -spec xca_st(xai_cfg_map(), any(), integer(), integer(), integer(), integer(), integer(), any()) -> any().
 xca_st(C, St, Idx, B, Ix, Disp, W, V) ->
     Base = xcb_reg(St, B),
@@ -1126,36 +1128,13 @@ xca_st(C, St, Idx, B, Ix, Disp, W, V) ->
         _ ->
             case (Ix >= 0) of true -> xca_tc_p(xcb_reg(St, Ix)); false -> nil end
     end,
-    FixOk = case (not (Tco =:= nil orelse Tco =:= [])) of
-        true ->
-            case (W =:= 8) of
-                true ->
-                    case xct_tc_fix_slot_p(Tco, V) of
-                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                        _ ->
-                            case al_truthy(xct_tc_val_slot_p(Tco)) of true -> (not al_truthy(xct_s(V))); false -> nil end
-                    end;
-                false -> nil
-            end;
-        false -> nil
-    end,
-    C1 = case (al_truthy(TcP) andalso
-        (al_truthy(xct_s(V)) orelse al_truthy(xct_store_taint(C, V))) andalso
-        (not al_truthy(FixOk))) of
-        true -> xct_viol(C, (xcb_where(C, Idx) ++ ": secret store into the thread control block"));
+    C1 = case al_truthy(TcP) of
+        true -> xcb_tc_store_check(C, Tco, W, V, xcb_where(C, Idx));
         false -> C
     end,
     case (not (Tco =:= nil orelse Tco =:= [])) of
         true -> C2 = xcb_addr_check(C1, St, B, Ix, Idx),
-        C3 = xav_list_fold(
-            fun(Acc, S) -> al_put(Acc, "gs", al_put(maps:get("gs", Acc, nil), S, xct_join(maps:get(S, maps:get("gs", Acc, nil), nil), V))) end,
-            C2,
-            xcb_span(Tco, W)
-        ),
-        {values, C3, case (((Tco band 7) =:= 0) andalso (W =:= 8)) of
-    true -> xcb_tc_path_store(St, Tco, V);
-    false -> xcb_drop_tc(St)
-end, 0, nil};
+        {values, xcb_tc_gs_store(C2, Tco, W, V), xcb_tc_store_path(St, Tco, W, V), 0, nil};
         false -> {values, C2_1, St2} = xcb_store(C1, St, B, Ix, Disp, W, V, Idx),
         {values, C2_1, case al_truthy(TcP) of
     true -> xcb_drop_tc(St2);
@@ -1395,21 +1374,17 @@ xca_clobber(St, K) ->
 %% Audited runtime helper call: (values c st-after-or-nil). Unaudited helpers fail closed (no blind whitelist).
 % -spec xca_rt_call(xai_cfg_map(), any(), string(), integer()) -> any().
 xca_rt_call(C, St, Name, Idx) ->
-    {values, C2, R, Handled} = xct_rt_apply(
-        C,
-        Name,
-        xca_arg_avs(St),
-        (maps:get("fn", C, nil) ++ "@" ++ al_str(Idx)),
-        xcb_where(C, Idx)
-    ),
+    Where = xcb_where(C, Idx),
+    Args = xca_arg_avs(St),
+    Site = (maps:get("fn", C, nil) ++ "@" ++ al_str(Idx)),
+    {values, C2, R, Handled} = xct_rt_apply(C, Name, Args, Site, Where),
     case (not al_truthy(Handled)) of
-        true -> {values, xct_viol(
-    C2,
-    (xcb_where(C, Idx) ++ ": call to unaudited runtime helper " ++ Name ++ " (fail closed)")
-), nil};
+        true -> {values, xct_viol(C2, (Where ++ ": call to unaudited runtime helper " ++ Name ++ " (fail closed)")), nil};
         false -> case (R =:= nil orelse R =:= []) of
             true -> {values, C2, nil};
-            false -> {values, C2, xcb_drop_tc(xcb_set_flags(xcb_set(xcb_set(xca_clobber(St, 0), 0, R), 30, xct_pub()), true, nil))}
+            false -> {values, C3, St3} = xcb_rt_unk_write(C2, xca_clobber(St, 0), Name, Args, Where),
+            {values, C4, St4, R4} = xcb_rt_consume(C3, St3, Name, Args, R, Site, Where),
+            {values, C4, xcb_drop_tc_words(xcb_set_flags(xcb_set(xcb_set(St4, 0, R4), 30, xct_pub()), true, nil))}
         end
     end.
 
@@ -1670,9 +1645,21 @@ xca_step_jmp(C, St, Ins, Idx) ->
         end
     end.
 
-%% Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed.
+%% Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
+%% does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
+%% writes it), so a helper called after a rewrite would read and write thread state the model never sees.
 % -spec xca_step(xai_cfg_map(), any(), any(), integer()) -> any().
 xca_step(C, St, Ins, Idx) ->
+    {values, C2, St2, Ctl, Tgt} = xca_step_op(C, St, Ins, Idx),
+    case ((St2 =:= nil orelse St2 =:= []) orelse
+        al_truthy(xct_same_p(xcb_reg(St, 28), xcb_reg(St2, 28)))) of
+        true -> {values, C2, St2, Ctl, Tgt};
+        false -> {values, xct_viol(C2, (xcb_where(C, Idx) ++ ": write to the TCB register x28 (fail closed)")), St2, Ctl, Tgt}
+    end.
+
+%% Per-opcode dispatch of xca-step.
+% -spec xca_step_op(xai_cfg_map(), any(), any(), integer()) -> any().
+xca_step_op(C, St, Ins, Idx) ->
     Op = case (is_list(Ins) andalso Ins =/= []) of
         true -> al_car(Ins);
         false -> nil
@@ -1824,13 +1811,14 @@ xca_simd_op_p(Op) ->
     end.
 
 %% Entry register file: integer arguments in x0..x7 and FP arguments in v0..v7 (keys 32..39) according to AIR-L
-%% parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public.
+%% parameter types (positional GPRs when ps is nil); x28 is TC, x27 is pinned heap, sp at offset 0, flags public,
+%% "tcself" ([x28, #0] holds the TCB address, xcb-tc-self-av) and an empty "sbfree" set (xcb-rt-consume).
 % -spec xca_entry_state(list(), any()) -> any().
 xca_entry_state(Avs, Ps) ->
     Regs = xca_entry_pub_loop(0, #{}),
     Regs2 = xcb_bind_typed_args(Regs, [0, 1, 2, 3, 4, 5, 6, 7], [32, 33, 34, 35, 36, 37, 38, 39], Ps, Avs),
     al_vec([
-        al_put(al_put(al_put(Regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(nil, 0, 0, nil, nil, nil, 0)),
+        al_put(al_put(al_put(al_put(al_put(Regs2, 27, xct_hp_entry_av()), 28, xca_tc_av()), 31, xct_mk(nil, 0, 0, nil, nil, nil, 0)), "tcself", xca_tc_av()), "sbfree", xcb_sbfree0()),
         al_vec([nil, nil, nil]),
         #{},
         #{}
