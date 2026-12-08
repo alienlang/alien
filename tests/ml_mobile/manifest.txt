@@ -17,8 +17,8 @@ tests/ml_mobile/harness_hosted.c kernels,builds,format,size
 tests/ml_mobile/nolibc_start.c kernels,builds,format,size
 tests/ml_mobile/test_format.aln format,fmt,size
 tests/ml_mobile/format_harness.c format,size
-tests/ml_mobile/harness_wasm.c kernels,size
-tests/ml_mobile/wasm_harness.js kernels
+tests/ml_mobile/harness_wasm.c kernels,format,size
+tests/ml_mobile/wasm_harness.js kernels,format
 lib/ml_mobile/ref_numerics.aln pure,kernels,fmt
 lib/ml_mobile/ampk_format.aln pure,format,fmt
 lib/ml_mobile/ampk_check.aln pure,format,fmt

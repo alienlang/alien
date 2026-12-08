@@ -27,7 +27,7 @@
 #define AMPK_H_FILE_SIZE 16u
 #define AMPK_H_FLAGS 24u
 #define AMPK_H_RESERVED0 28u
-#define AMPK_H_PACKER 32u /* 24 bytes of ASCII, zero padded */
+#define AMPK_H_PACKER 32u /* 24 bytes: non-NUL ASCII (1 to 127), then zero padding */
 #define AMPK_H_PACKER_BYTES 24u
 #define AMPK_H_HASH 56u /* XXH64 of the file with these 8 bytes read as zero */
 #define AMPK_H_RESERVED1 64u /* through byte 127 */
@@ -190,7 +190,8 @@ enum {
     AMPK_CHK_TENSOR_ALIGN = 65,
     AMPK_CHK_TENSOR_SPAN = 66,
     AMPK_CHK_SPAN_TABLE = 67,
-    AMPK_CHK_TENSOR_RESERVED = 68
+    AMPK_CHK_TENSOR_RESERVED = 68,
+    AMPK_CHK_TENSOR_OVERLAP = 69
 };
 
 /* Little-endian loads of a byte span (unaligned-safe). */
