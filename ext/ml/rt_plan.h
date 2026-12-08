@@ -1660,14 +1660,9 @@ static bool rt_plan_parse_op(RtState *st, char **toks, int ntoks,
     }
     if (strcmp(v, "BMM_EX") == 0) {
         AlienArg alpha_arg;
-        if (ntoks != 11 ||
+        if (!rt_bmm_ex_parse(toks, ntoks, op->dims, &op->dtype, &alpha_arg) ||
             !rt_plan_parse_ref(toks[1], n_inputs, cur_op, last_use, &op->refs[0], errbuf, errsz) ||
-            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz) ||
-            !rt_parse_i64(toks[3], &op->dims[0]) || !rt_parse_i64(toks[4], &op->dims[1]) ||
-            !rt_parse_i64(toks[5], &op->dims[2]) || !rt_parse_i64(toks[6], &op->dims[3]) ||
-            !rt_parse_i64(toks[7], &op->dims[4]) || !rt_parse_i64(toks[8], &op->dims[5]) ||
-            !rt_parse_dtype(toks[9], &op->dtype) ||
-            !rt_parse_scalar_val(DT_F32, toks[10], &alpha_arg)) {
+            !rt_plan_parse_ref(toks[2], n_inputs, cur_op, last_use, &op->refs[1], errbuf, errsz)) {
             if (!errbuf[0]) snprintf(errbuf, errsz, "bad plan BMM_EX");
             return false;
         }
