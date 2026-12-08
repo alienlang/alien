@@ -969,6 +969,88 @@ Java_com_alien_touch_AlienJniBridge_nativeHotReloadDiff(JNIEnv *env, jclass cls,
     slot_release(idx);
     return result;
 }
+
+/* 4c. nativeHotReloadLive (dev only: flagged diff + structural State auto-migration) */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeHotReloadLive(JNIEnv *env, jclass cls,
+                                                        jlong handle, jbyteArray ambc,
+                                                        jbyteArray optViewportAmev, jint flags,
+                                                        jlongArray outMeta, jintArray outReceipts) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    int rc = slot_acquire(handle, &app, &idx);
+    if (rc != AM_OK) {
+        return finish_staged_response(env, NULL, rc, NULL, NULL, outMeta, outReceipts);
+    }
+    uint8_t *bc_buf = NULL;
+    size_t bc_len = 0U;
+    uint8_t vp_stack[256];
+    uint8_t *vp_buf = NULL;
+    size_t vp_len = 0U;
+    AmPatchEnvelope patch;
+    AmMeasureEnvelope measure;
+    AmLiveReloadReport rep;
+    am_memset(&rep, 0, sizeof(rep));
+    rc = copy_in_bytecode(env, app, ambc, &bc_buf, &bc_len);
+    if (rc == AM_OK && optViewportAmev != NULL) {
+        rc = copy_in_bytes_slice(env, optViewportAmev, 0, true, AM_EVENT_BUF_MAX_BYTES,
+                                 vp_stack, sizeof(vp_stack), &vp_buf, &vp_len);
+    }
+    if (rc == AM_OK) {
+        rc = am_app_hot_reload_live(app, bc_buf, bc_len, vp_buf, vp_len,
+                                    (uint32_t)flags, &patch, &measure, &rep);
+    }
+    free_copied_bytes(vp_buf, vp_stack);
+    free(bc_buf);
+
+    jbyteArray result = finish_staged_response(env, app, rc, &patch, &measure, outMeta, outReceipts);
+    slot_release(idx);
+    return result;
+}
+
+/* 4d. nativeApplyDeltaAmdp (dev only: apply AMDP v1 delta bytecode patch to base AMBC) */
+JNIEXPORT jbyteArray JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp(JNIEnv *env, jclass cls,
+                                                         jbyteArray baseAmbc, jbyteArray amdp) {
+    (void)cls;
+    if (baseAmbc == NULL || amdp == NULL) return NULL;
+    jsize blen = (*env)->GetArrayLength(env, baseAmbc);
+    jsize dlen = (*env)->GetArrayLength(env, amdp);
+    if (blen <= 0 || dlen <= 0 || (uint64_t)blen > AM_BC_MAX_BYTES ||
+        (uint64_t)dlen > AM_BC_MAX_BYTES) return NULL;
+    size_t cap = (size_t)blen + (size_t)dlen + 4096U;
+    if (cap > AM_BC_MAX_BYTES) cap = AM_BC_MAX_BYTES;
+    uint8_t *b = (uint8_t *)malloc((size_t)blen);
+    uint8_t *d = (uint8_t *)malloc((size_t)dlen);
+    uint8_t *out = (uint8_t *)malloc(cap);
+    if (b == NULL || d == NULL || out == NULL) {
+        free(b); free(d); free(out);
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, baseAmbc, 0, blen, (jbyte *)b);
+    if ((*env)->ExceptionCheck(env)) {
+        free(b); free(d); free(out);
+        return NULL;
+    }
+    (*env)->GetByteArrayRegion(env, amdp, 0, dlen, (jbyte *)d);
+    if ((*env)->ExceptionCheck(env)) {
+        free(b); free(d); free(out);
+        return NULL;
+    }
+    size_t out_len = 0U;
+    int rc = am_bc_apply_delta(b, (size_t)blen, d, (size_t)dlen, out, cap, &out_len);
+    free(b); free(d);
+    jbyteArray ret = NULL;
+    if (rc == AM_OK && out_len <= cap && out_len <= (size_t)AM_BC_MAX_BYTES) {
+        ret = (*env)->NewByteArray(env, (jsize)out_len);
+        if (ret != NULL) {
+            (*env)->SetByteArrayRegion(env, ret, 0, (jsize)out_len, (const jbyte *)out);
+        }
+    }
+    free(out);
+    return ret;
+}
 #endif /* !ALIEN_TOUCH_RELEASE && AM_JNI_ALLOW_BYTECODE_LOAD */
 
 /* 5. nativeStep */
