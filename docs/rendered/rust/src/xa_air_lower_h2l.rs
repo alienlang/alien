@@ -1278,6 +1278,7 @@ pub fn xa_air_h2l_inst_kind(op: Val, args: Val, facts: Val, kind_map: Val, data_
             (rtn == "rt_b_i64_vec_count_distinct_sel") ||
             (rtn == "rt_b_bytes_find_byte_in") ||
             (rtn == "rt_b_bytes_find_json_special") ||
+            (rtn == "rt_b_bytes_find_html_special") ||
             (rtn == "rt_b_bytes_skip_json_ws") ||
             (rtn == "rt_b_strbuf_len") ||
             al_truthy(&(xa_air_h2l_at_fix_p(rtn, args, kind_map)))) {

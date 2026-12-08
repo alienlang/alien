@@ -397,10 +397,13 @@ pub fn xa_be_x64_rt_nogc_p(rt_name: String) -> bool {
                                 (
                                     (rt_name == "rt_b_bytes_skip_ws") ||
                                     (
-                                        (rt_name == "rt_b_bytes_find_byte_in") ||
+                                        (rt_name == "rt_b_bytes_find_html_special") ||
                                         (
-                                            (rt_name == "rt_b_bytes_scan_atom") ||
-                                            ((rt_name == "rt_b_bytes_find_json_special") || (rt_name == "rt_b_bytes_skip_json_ws"))
+                                            (rt_name == "rt_b_bytes_find_byte_in") ||
+                                            (
+                                                (rt_name == "rt_b_bytes_scan_atom") ||
+                                                ((rt_name == "rt_b_bytes_find_json_special") || (rt_name == "rt_b_bytes_skip_json_ws"))
+                                            )
                                         )
                                     )
                                 )
@@ -682,6 +685,7 @@ pub fn xa_be_x64_rt_fixed_arity_b_lo(rt_name: Val, c5: Val) -> Val {
                 (rt_name == "rt_b_bytes_i64_at") ||
                 (rt_name == "rt_b_bytes_skip_ws") ||
                 (rt_name == "rt_b_bytes_find_non_ascii") ||
+                (rt_name == "rt_b_bytes_find_html_special") ||
                 (rt_name == "rt_b_bytes_scan_atom")) {
                 2
             } else if ((rt_name == "rt_b_bytes_patch_u32") ||

@@ -1065,6 +1065,8 @@ func xaBuiltinInfoB(name any) any {
 		return []any{3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"}
 	} else if alEqual(name, "bytes-find-non-ascii") {
 		return []any{2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"}
+	} else if alEqual(name, "bytes-find-html-special") {
+		return []any{2, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"}
 	} else if alEqual(name, "bytes-find-byte-in") {
 		return []any{4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"}
 	} else if alEqual(name, "bytes-find-json-special") {
@@ -4239,6 +4241,7 @@ func xaTypBuiltinRetFix(hname any, argc any) any {
 				"byte",
 				"bytes-skip-ws",
 				"bytes-scan-atom",
+				"bytes-find-html-special",
 				"slice-ref",
 				"i32-vec-ref",
 				"u8-vec-ref",

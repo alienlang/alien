@@ -1310,7 +1310,7 @@
        (case (at lbl 3)
          (97 (or (equal lbl "rt_add2") (equal lbl "rt_add2_fold") (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow")))
          (98 (or (equal lbl "rt_b_vec_ref") (equal lbl "rt_b_at") (equal lbl "rt_b_cons")
-                 (equal lbl "rt_b_equal") (equal lbl "rt_b_bytes_skip_ws")
+                 (equal lbl "rt_b_equal") (equal lbl "rt_b_bytes_skip_ws") (equal lbl "rt_b_bytes_find_html_special")
                  (equal lbl "rt_b_bytes_scan_atom") (equal lbl "rt_b_bytes_find_byte")
                  (equal lbl "rt_b_map_get") (equal lbl "rt_b_map_put")
                  (equal lbl "rt_b_map_get_raw") (equal lbl "rt_b_map_get_sym_raw")

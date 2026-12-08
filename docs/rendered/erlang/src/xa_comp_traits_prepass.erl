@@ -3415,6 +3415,7 @@ xa_static_fix_expr_p(Expr, Pfix, Funs) ->
                                         "bytes-scan-atom",
                                         "bytes-find-byte",
                                         "bytes-crc32c",
+                                        "bytes-find-html-special",
                                         "slice-len",
                                         "slice-ref",
                                         "f64-vec-len",

@@ -191,6 +191,8 @@ def xae_dispatch_pure_2(bname, arg_vals, genv):
         return xae_b_bytes_find_byte(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-find-non-ascii")):
         return xae_b_bytes_find_non_ascii(arg_vals, genv)
+    elif al_equal(__xar_case_k, sym("bytes-find-html-special")):
+        return xae_b_bytes_find_html_special(arg_vals, genv)
     elif al_equal(__xar_case_k, sym("bytes-find-byte-in")):
         return xae_b_bounded_scan(arg_vals, "bytes-find-byte-in", sym("find"))
     elif al_equal(__xar_case_k, sym("bytes-find-json-special")):
@@ -823,6 +825,7 @@ def xae_make_env_ex(is_child: bool) -> list[Any]:
         sym("bytes-scan-atom"),
         sym("bytes-find-byte"),
         sym("bytes-find-non-ascii"),
+        sym("bytes-find-html-special"),
         sym("bytes-i64-at"),
         sym("bytes-find-byte-in"),
         sym("bytes-find-json-special"),

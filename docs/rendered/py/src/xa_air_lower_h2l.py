@@ -1131,6 +1131,7 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_i64_vec_count_distinct_sel") or
             al_equal(rtn, "rt_b_bytes_find_byte_in") or
             al_equal(rtn, "rt_b_bytes_find_json_special") or
+            al_equal(rtn, "rt_b_bytes_find_html_special") or
             al_equal(rtn, "rt_b_bytes_skip_json_ws") or
             al_equal(rtn, "rt_b_strbuf_len") or
             al_truthy(xa_air_h2l_at_fix_p(rtn, args, kind_map))):

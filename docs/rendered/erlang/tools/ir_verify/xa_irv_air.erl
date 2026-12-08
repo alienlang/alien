@@ -1728,6 +1728,7 @@ xav_air_builtin_clo_names() ->
         "bytes-f64be-at",
         "bytes-find-byte",
         "bytes-find-byte-in",
+        "bytes-find-html-special",
         "bytes-find-json-special",
         "bytes-find-non-ascii",
         "bytes-i64-at",

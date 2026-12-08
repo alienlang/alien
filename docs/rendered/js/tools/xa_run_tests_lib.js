@@ -415,6 +415,7 @@ function xa_run_tests_lib__xrtFmtCheckTestFilesA() {
     "tests/compiler/p12_scalar_fp_los_test.aln",
     "tests/compiler/p12_compile_speed_inliner_test.aln",
     "tests/compiler/u8_vec_blit_2d_test.aln",
+    "tests/compiler/bytes_find_html_special_test.aln",
     "tests/multi_target/p10_a64_codegen_w2_test.aln",
     "tests/multi_target/p10_mt_apple_android_ml_test.aln",
     "tests/multi_target/p11_mt_gpu_fp16_wasm_test.aln",

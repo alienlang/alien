@@ -988,6 +988,7 @@
       ((member h '(string-ref char-code-at byte)) '(str i64))
       ((or (eq h 'substring) (eq h 'sub)) '(str i64 i64))
       ((eq h 'bytes-find-byte-in) '(str i64 i64 i64))
+      ((eq h 'bytes-find-html-special) '(str i64))
       ((or (eq h 'bytes-find-json-special) (eq h 'bytes-skip-json-ws)) '(str i64 i64))
       ((eq h 'bytes-span-eq) '(str i64 str))
       ((eq h 'symbol-to-string) '(sym))

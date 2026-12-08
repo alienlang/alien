@@ -2076,7 +2076,7 @@
 (def xa-air-opt-l-sbpos-rt-pure-p (rtn)
   (or (xa-air-opt-l-sbpos-rt-gated-p rtn)
       (equal rtn "rt_b_bytes_find_json_special") (equal rtn "rt_b_bytes_skip_json_ws")
-      (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_find_byte_in")
+      (equal rtn "rt_b_bytes_find_byte") (equal rtn "rt_b_bytes_find_byte_in") (equal rtn "rt_b_bytes_find_html_special")
       (equal rtn "rt_b_bytes_u32_at") (equal rtn "rt_b_string_eq_at")
       (equal rtn "rt_b_char_code_at")
       (equal rtn "rt_add2") (equal rtn "rt_sub2") (equal rtn "rt_mul2")

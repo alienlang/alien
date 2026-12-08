@@ -463,6 +463,10 @@ export function xaBeA64RtNogcP(rtName: string): boolean {
       {
         return al_equal(rtName, "rt_b_bytes_find_non_ascii");
       }
+      case 28n:
+      {
+        return al_equal(rtName, "rt_b_bytes_find_html_special");
+      }
       default:
       {
         return null;
@@ -945,6 +949,14 @@ function xaBeA64RtFixedArity1G2(rtName: unknown): unknown {
     {
       if (al_equal(rtName, "rt_b_unix_read_line_bounded")) {
         return 3n;
+      } else {
+        return -1n;
+      }
+    }
+    case 28n:
+    {
+      if (al_equal(rtName, "rt_b_bytes_find_html_special")) {
+        return 2n;
       } else {
         return -1n;
       }

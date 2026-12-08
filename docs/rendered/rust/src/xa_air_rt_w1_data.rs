@@ -1035,7 +1035,16 @@ pub fn xa_air_rt_w1d_data() -> Val {
                                                 simd_atom_k,
                                                 cons(
                                                     bit32,
-                                                    cons(hmac_consts, cons(crc32c_s8, cons(mask8_idx, xa_append_fast(strs, xa_air_rt_w1d_aead_data()))))
+                                                    cons(
+                                                        hmac_consts,
+                                                        cons(
+                                                            crc32c_s8,
+                                                            cons(
+                                                                mask8_idx,
+                                                                xa_append_fast(strs, xa_append_fast(xa_air_rt_w1d_html_data(), xa_air_rt_w1d_aead_data()))
+                                                            )
+                                                        )
+                                                    )
                                                 )
                                             )
                                         )
@@ -10962,10 +10971,11 @@ pub fn xa_air_rt_w1d_routines() -> Val {
     let __th_7 = xa_append_fast(xa_air_rt_w1d_u8_2d_routines(), __th_6);
     let __th_8 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), __th_7);
     let __th_9 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), __th_8);
-    let __th_10 = xa_append_fast(xa_air_rt_w1d_beam(), __th_9);
-    let __th_11 = xa_append_fast(xa_air_rt_w1d_rng(), __th_10);
-    let __th_12 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), __th_11);
-    let __th_13 = xa_append_fast(xa_air_rt_w1d_poly_routines(), __th_12);
-    xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_13)
+    let __th_10 = xa_append_fast(xa_air_rt_w1d_html_scan_routines(), __th_9);
+    let __th_11 = xa_append_fast(xa_air_rt_w1d_beam(), __th_10);
+    let __th_12 = xa_append_fast(xa_air_rt_w1d_rng(), __th_11);
+    let __th_13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), __th_12);
+    let __th_14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), __th_13);
+    xa_append_fast(xa_air_rt_w1d_aead_routines(), __th_14)
 }
 

@@ -2015,7 +2015,8 @@ func xaTypBuiltinArgType(hn any, argc any, idx any) any {
 					}
 				}
 			} else if ((alEqual(argc, 4) && alEqual(hn, "bytes-find-byte-in")) ||
-				(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws")))) {
+				(alEqual(argc, 3) && alTruthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))) ||
+				(alEqual(argc, 2) && alEqual(hn, "bytes-find-html-special"))) {
 				if alEqual(idx, 0) {
 					return "str"
 				} else {

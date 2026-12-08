@@ -370,6 +370,8 @@ func xaBeA64RtNogcP(rtName string) bool {
 			return alEqual(rtName, "rt_arena_unwind_to_depth")
 		case 25:
 			return alEqual(rtName, "rt_b_bytes_find_non_ascii")
+		case 28:
+			return alEqual(rtName, "rt_b_bytes_find_html_special")
 		default:
 			return nil
 		}
@@ -809,6 +811,12 @@ func xaBeA64RtFixedArity1G2(rtName any) any {
 	case 27:
 		if alEqual(rtName, "rt_b_unix_read_line_bounded") {
 			return 3
+		} else {
+			return -1
+		}
+	case 28:
+		if alEqual(rtName, "rt_b_bytes_find_html_special") {
+			return 2
 		} else {
 			return -1
 		}

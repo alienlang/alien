@@ -518,6 +518,7 @@ function xaAirRtBcloTableA() {
     ["bytes_scan_atom", 2n],
     ["bytes_find_byte", 3n],
     ["bytes_find_non_ascii", 2n],
+    ["bytes_find_html_special", 2n],
     ["bytes_find_byte_in", 4n],
     ["bytes_find_json_special", 3n],
     ["bytes_skip_json_ws", 3n],

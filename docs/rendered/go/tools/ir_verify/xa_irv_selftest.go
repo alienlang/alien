@@ -1823,6 +1823,11 @@ func xavAirMirPosGroup03() []any {
 						[]any{alSym("g"), alSym("val")},
 						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("u8-vec-blit-2d")}},
 					},
+					[]any{
+						alSym("="),
+						[]any{alSym("h"), alSym("val")},
+						[]any{alSym("h.clo.new"), []any{alSym("sym"), alSym("bytes-find-html-special")}},
+					},
 					[]any{alSym("ret"), alSym("a")},
 				},
 			},

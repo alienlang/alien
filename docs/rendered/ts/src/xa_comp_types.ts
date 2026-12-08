@@ -1837,7 +1837,8 @@ export function xaTypBuiltinArgType(hn: unknown, argc: unknown, idx: unknown): u
             }
           }
         } else if (((al_equal(argc, 4n) && al_equal(hn, "bytes-find-byte-in")) ||
-          (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {
+          (al_equal(argc, 3n) && al_truthy(xaStrIn(hn, "bytes-find-json-special", "bytes-skip-json-ws"))) ||
+          (al_equal(argc, 2n) && al_equal(hn, "bytes-find-html-special")))) {
           if (al_equal(idx, 0n)) {
             return "str";
           } else {

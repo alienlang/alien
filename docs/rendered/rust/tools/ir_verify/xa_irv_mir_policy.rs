@@ -1311,6 +1311,7 @@ fn xav_amir_rt_arity_b_lo(nm: String, c5: i64) -> i64 {
                 (nm == "rt_b_bytes_skip_ws") ||
                 (nm == "rt_b_bytes_find_non_ascii") ||
                 (nm == "rt_b_bytes_scan_atom") ||
+                (nm == "rt_b_bytes_find_html_special") ||
                 (nm == "rt_b_bytes_aes128_ecb_block")) {
                 2
             } else if ((nm == "rt_b_bytes_patch_u32") ||

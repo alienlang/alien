@@ -791,6 +791,8 @@ def xa_builtin_info_b(name):
         return [3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"]
     elif al_equal(name, "bytes-find-non-ascii"):
         return [2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"]
+    elif al_equal(name, "bytes-find-html-special"):
+        return [2, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"]
     elif al_equal(name, "bytes-find-byte-in"):
         return [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"]
     elif al_equal(name, "bytes-find-json-special"):
@@ -3355,7 +3357,7 @@ def xa_typ_builtin_ret_fix(hname, argc):
             return 0
     elif al_equal(argc, 2):
         if (al_truthy(xa_word_pure2_p(hname)) or
-            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"))):
+            al_truthy(xa_str_in(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"))):
             return 1
         else:
             return 0

@@ -1297,6 +1297,7 @@ def xav_rt_strict_noalloc_set() -> XaiStrSet:
         "rt_b_bytes_find_byte_in",
         "rt_b_bytes_find_json_special",
         "rt_b_bytes_skip_json_ws",
+        "rt_b_bytes_find_html_special",
         "rt_w1d_strbuf_writable",
         "rt_w1d_in_nursery",
         "rt_w1d_vec_writable",

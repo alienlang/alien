@@ -2584,6 +2584,7 @@
            (equal bn "cat") (equal bn "sub") (equal bn "byte") (equal bn "char-code") (equal bn "char-code-at")
            (equal bn "substring") (equal bn "reverse") (equal bn "string-append") (equal bn "string-downcase")
            (equal bn "bytes-concat") (equal bn "bytes-skip-ws") (equal bn "bytes-scan-atom") (equal bn "bytes-find-byte")
+           (equal bn "bytes-find-html-special")
            (equal bn "str-range-to-sym") (equal bn "str-range-to-str") (equal bn "slice")
            (equal bn "vec-ref") (equal bn "vec-len") (equal bn "map") (equal bn "make-map")
            (equal bn "map-get") (equal bn "map-put") (equal bn "map-get-or") (equal bn "map-has")

@@ -2131,74 +2131,77 @@ pub fn xa_be_a64_peep_rt_sv_p(lbl: Val) -> Val {
                                                     (
                                                         (lbl == "rt_b_bytes_skip_ws") ||
                                                         (
-                                                            (lbl == "rt_b_bytes_scan_atom") ||
+                                                            (lbl == "rt_b_bytes_find_html_special") ||
                                                             (
-                                                                (lbl == "rt_b_bytes_find_byte") ||
+                                                                (lbl == "rt_b_bytes_scan_atom") ||
                                                                 (
-                                                                    (lbl == "rt_b_map_get") ||
+                                                                    (lbl == "rt_b_bytes_find_byte") ||
                                                                     (
-                                                                        (lbl == "rt_b_map_put") ||
+                                                                        (lbl == "rt_b_map_get") ||
                                                                         (
-                                                                            (lbl == "rt_b_map_get_raw") ||
+                                                                            (lbl == "rt_b_map_put") ||
                                                                             (
-                                                                                (lbl == "rt_b_map_get_sym_raw") ||
+                                                                                (lbl == "rt_b_map_get_raw") ||
                                                                                 (
-                                                                                    (lbl == "rt_b_map_has") ||
+                                                                                    (lbl == "rt_b_map_get_sym_raw") ||
                                                                                     (
-                                                                                        (lbl == "rt_b_map_del") ||
+                                                                                        (lbl == "rt_b_map_has") ||
                                                                                         (
-                                                                                            (lbl == "rt_b_map_keys") ||
+                                                                                            (lbl == "rt_b_map_del") ||
                                                                                             (
-                                                                                                (lbl == "rt_b_make_map") ||
+                                                                                                (lbl == "rt_b_map_keys") ||
                                                                                                 (
-                                                                                                    (lbl == "rt_b_reverse") ||
+                                                                                                    (lbl == "rt_b_make_map") ||
                                                                                                     (
-                                                                                                        (lbl == "rt_b_substring") ||
+                                                                                                        (lbl == "rt_b_reverse") ||
                                                                                                         (
-                                                                                                            (lbl == "rt_b_lt") ||
+                                                                                                            (lbl == "rt_b_substring") ||
                                                                                                             (
-                                                                                                                (lbl == "rt_b_gt") ||
+                                                                                                                (lbl == "rt_b_lt") ||
                                                                                                                 (
-                                                                                                                    (lbl == "rt_b_le") ||
+                                                                                                                    (lbl == "rt_b_gt") ||
                                                                                                                     (
-                                                                                                                        (lbl == "rt_b_ge") ||
+                                                                                                                        (lbl == "rt_b_le") ||
                                                                                                                         (
-                                                                                                                            (lbl == "rt_b_num_eq") ||
+                                                                                                                            (lbl == "rt_b_ge") ||
                                                                                                                             (
-                                                                                                                                (lbl == "rt_b_char_code_at") ||
+                                                                                                                                (lbl == "rt_b_num_eq") ||
                                                                                                                                 (
-                                                                                                                                    (lbl == "rt_b_char_code") ||
+                                                                                                                                    (lbl == "rt_b_char_code_at") ||
                                                                                                                                     (
-                                                                                                                                        (lbl == "rt_b_int") ||
+                                                                                                                                        (lbl == "rt_b_char_code") ||
                                                                                                                                         (
-                                                                                                                                            (lbl == "rt_b_string_ref") ||
+                                                                                                                                            (lbl == "rt_b_int") ||
                                                                                                                                             (
-                                                                                                                                                (lbl == "rt_b_car") ||
+                                                                                                                                                (lbl == "rt_b_string_ref") ||
                                                                                                                                                 (
-                                                                                                                                                    (lbl == "rt_b_cdr") ||
+                                                                                                                                                    (lbl == "rt_b_car") ||
                                                                                                                                                     (
-                                                                                                                                                        (lbl == "rt_b_bytes_concat") ||
+                                                                                                                                                        (lbl == "rt_b_cdr") ||
                                                                                                                                                         (
-                                                                                                                                                            (lbl == "rt_b_string_append") ||
+                                                                                                                                                            (lbl == "rt_b_bytes_concat") ||
                                                                                                                                                             (
-                                                                                                                                                                (lbl == "rt_b_string_downcase") ||
+                                                                                                                                                                (lbl == "rt_b_string_append") ||
                                                                                                                                                                 (
-                                                                                                                                                                    (lbl == "rt_b_format_sexp") ||
+                                                                                                                                                                    (lbl == "rt_b_string_downcase") ||
                                                                                                                                                                     (
-                                                                                                                                                                        (lbl == "rt_b_str") ||
+                                                                                                                                                                        (lbl == "rt_b_format_sexp") ||
                                                                                                                                                                         (
-                                                                                                                                                                            (lbl == "rt_b_sym") ||
+                                                                                                                                                                            (lbl == "rt_b_str") ||
                                                                                                                                                                             (
-                                                                                                                                                                                (lbl == "rt_b_len") ||
+                                                                                                                                                                                (lbl == "rt_b_sym") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                    (lbl == "rt_b_length") ||
+                                                                                                                                                                                    (lbl == "rt_b_len") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                        (lbl == "rt_b_nth") ||
+                                                                                                                                                                                        (lbl == "rt_b_length") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                            (lbl == "rt_b_elt") ||
+                                                                                                                                                                                            (lbl == "rt_b_nth") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                                (lbl == "rt_b_member") ||
-                                                                                                                                                                                                ((lbl == "rt_b_append") || ((lbl == "rt_b_assoc") || (lbl == "rt_b_put")))
+                                                                                                                                                                                                (lbl == "rt_b_elt") ||
+                                                                                                                                                                                                (
+                                                                                                                                                                                                    (lbl == "rt_b_member") ||
+                                                                                                                                                                                                    ((lbl == "rt_b_append") || ((lbl == "rt_b_assoc") || (lbl == "rt_b_put")))
+                                                                                                                                                                                                )
                                                                                                                                                                                             )
                                                                                                                                                                                         )
                                                                                                                                                                                     )

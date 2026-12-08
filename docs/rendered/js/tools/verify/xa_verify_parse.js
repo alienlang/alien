@@ -2276,6 +2276,7 @@ function xanReservedOpP(sym_2) {
                   switch (sym_2) {
                     case sym("u8-vec-copy-str-2d"):
                     case sym("u8-vec-blit-2d"):
+                    case sym("bytes-find-html-special"):
                     case sym("bytes-u16-at"):
                     case sym("bytes-u56-at"):
                     case sym("bytes-u16be-at"):

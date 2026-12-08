@@ -122,6 +122,7 @@ pub fn xa_o2_noalloc_builtin2_p(hn: Val, args: Val, hasraw: Val) -> Val {
                 "byte",
                 "bytes-skip-ws",
                 "bytes-scan-atom",
+                "bytes-find-html-special",
                 "i32-vec-ref",
                 "u8-vec-ref"
             )

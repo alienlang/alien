@@ -4792,6 +4792,7 @@ xa_air_opt_l_sbpos_rt_pure_p(Rtn) ->
                 (Rtn =:= "rt_b_bytes_skip_json_ws") orelse
                 (Rtn =:= "rt_b_bytes_find_byte") orelse
                 (Rtn =:= "rt_b_bytes_find_byte_in") orelse
+                (Rtn =:= "rt_b_bytes_find_html_special") orelse
                 (Rtn =:= "rt_b_bytes_u32_at") orelse
                 (Rtn =:= "rt_b_string_eq_at") orelse
                 (Rtn =:= "rt_b_char_code_at") orelse

@@ -1528,7 +1528,8 @@ def xa_typ_builtin_arg_type(hn, argc, idx):
                         return 1
             elif ((al_equal(argc, 4) and al_equal(hn, "bytes-find-byte-in")) or
                 (al_equal(argc, 3) and
-                    al_truthy(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws")))):
+                    al_truthy(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws"))) or
+                (al_equal(argc, 2) and al_equal(hn, "bytes-find-html-special"))):
                 if al_equal(idx, 0):
                     return "str"
                 else:

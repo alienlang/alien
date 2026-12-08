@@ -2721,7 +2721,8 @@ pub fn xa_o2_cse_bi2_p(hn: Val, args: Val, rtenv: Val, mset: Val, ctxinfo: Val) 
                 "bytes-skip-ws",
                 "bytes-scan-atom",
                 "bytes-u32-at",
-                "bytes-crc32c"
+                "bytes-crc32c",
+                "bytes-find-html-special"
             )
         )
     }

@@ -925,6 +925,8 @@ export function xaBuiltinInfoB(name: unknown): unknown {
     return [3n, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
   } else if (al_equal(name, "bytes-find-non-ascii")) {
     return [2n, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"];
+  } else if (al_equal(name, "bytes-find-html-special")) {
+    return [2n, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"];
   } else if (al_equal(name, "bytes-find-byte-in")) {
     return [4n, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
   } else if (al_equal(name, "bytes-find-json-special")) {
@@ -3943,7 +3945,7 @@ export function xaTypBuiltinRetFix(hname: unknown, argc: unknown): unknown {
     }
   } else if (al_equal(argc, 2n)) {
     if ((al_truthy(xaWordPure2P(hname)) ||
-      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
+      al_truthy(xaStrIn(hname, "fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!")))) {
       return 1n;
     } else {
       return 0n;

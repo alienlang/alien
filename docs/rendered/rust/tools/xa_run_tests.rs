@@ -3055,6 +3055,13 @@ fn xrt_wave1_core_jobs(repo: Val, need_cd: Val, wd: Val, self_exe: Val, script_p
             "u8blit2d",
             xrt_aln_script(repo, "tests/compiler/u8_vec_blit_2d_test.aln", None),
             env_s
+        ]),
+        xrt_mk_job(sym("temp-cmd"), "bytes-find-html-special", "", vec![
+            repo,
+            need_cd,
+            "htmlspc",
+            xrt_aln_script(repo, "tests/compiler/bytes_find_html_special_test.aln", None),
+            env_s
         ])
     ]
 }
