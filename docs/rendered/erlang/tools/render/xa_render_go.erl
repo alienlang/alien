@@ -293,8 +293,13 @@ xar_go_helper_names() ->
         "alBigInt",
         "alNaN",
         "alInf",
+        "alNegZero",
         "alCatchReturn",
         "alReturnVal",
+        "alF64Fma",
+        "alF32Fma",
+        "alF16Widen",
+        "alF16Narrow",
         "alFuture",
         "alForce",
         "alRecv",
@@ -314,6 +319,7 @@ xar_go_internal_names() ->
                 "AlSym",
                 "AlPid",
                 "AlPair",
+                "alMath",
                 "any",
                 "bool",
                 "byte",
@@ -1555,7 +1561,7 @@ xar_go_render_builtin_expr(Expr, Env, Stbl) ->
         N,
         xar_go_m_call(Args, Env, Stbl),
         [((Hn =:= "__xar_t15_call"))(xar_t15_go_render_call(Args, Env, Stbl)), ((Hn =:= "__xar_t15_generic"))(xar_t15_go_render_generic(Args, Env, Stbl)), ((Hn =:= "__xar_t18b_dyn_pack"))(xar_t18b_go_dyn_pack(Args, Env, Stbl)), ((Hn =:= "__xar_t18b_dyn_call"))(xar_t18b_go_dyn_call(Args, Env, Stbl)), ((Hn =:= "__xar_t21_vecop"))(xar_t21_render_go(Args, Env, Stbl)), (((not al_truthy(xar_go_special_head_p(Hn))) andalso
-            (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))))(xar_go_render_user_call(Hn, Args, Env, Stbl)), ((Hn =:= "quote"))(case (is_list(Args) andalso Args =/= []) of
+            (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))))(xar_go_render_user_call(Hn, Args, Env, Stbl)), (xar_fpx_builtin_p(Hn))(xar_go_m_call((xar_fpx_helper(Hn, N, "go") ++ "("), ")", Args, Env, Stbl)), ((Hn =:= "quote"))(case (is_list(Args) andalso Args =/= []) of
             true -> xar_go_render_quote(al_car(Args));
             false -> "nil"
         end), ((Hn =:= "quasiquote"))(case (is_list(Args) andalso Args =/= []) of
@@ -2964,7 +2970,10 @@ al_toplevel() ->
                         true -> xar_l_pick("alInf(1)", "al_inf(1.0)");
                         false -> case (T0 =:= "-inf") of
                             true -> xar_l_pick("alInf(-1)", "al_inf(-1.0)");
-                            false -> T0
+                            false -> case (T0 =:= "-0.0") of
+                                true -> xar_l_pick("alNegZero()", T0);
+                                false -> T0
+                            end
                         end
                     end
                 end

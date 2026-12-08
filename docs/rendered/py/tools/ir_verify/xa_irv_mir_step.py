@@ -2945,7 +2945,7 @@ def xav_amir_has_guard_p(insts: list[Any], min_frame) -> bool:
 # Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 # label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
 # local
-def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool):
+def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool):
     flen = (xav_list_len(fent) if pairp(fent) else -1)
     if (not (al_num_eq(flen, 5) or al_num_eq(flen, 6))):
         return "malformed AIR MIR function entry"
@@ -2970,7 +2970,8 @@ def xav_amir_fn_bounds_err(fent, ll, fn_entries: XaiStrSet, code_lbls: XaiStrSet
                 ({} if (ll is None) else ll),
                 fn_entries,
                 code_lbls,
-                strict_p
+                strict_p,
+                allow_fpx
             )
 
 # Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
@@ -3124,7 +3125,7 @@ def xav_amir_pre_insts(insts, idx: int, fname: str, code_lbls: XaiStrSet, owners
     else:
         ins = head(insts)
         alen = (xav_list_len(ins) if pairp(ins) else -1)
-        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 214))):
+        if (not ((alen > 0) and numberp(head(ins)) and (head(ins) >= 0) and (head(ins) <= 226))):
             return ((fname + "@" + str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..214): " + str(ins)), code_lbls, owners, dup_err, ll)
         elif ((not al_eq(head(ins), 0)) or (alen < 2)):
             return xav_amir_pre_insts(tail(insts), al_wrap((idx + 1)), fname, code_lbls, owners, dup_err, ll)
@@ -3228,6 +3229,8 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
     elif al_equal(xav_air_id(head(form)), "air-module"):
         ok, msg, nf = xav_air_verify_mod(form)
         return (ok, msg, nf, 0, 0)
+    elif (pairp(xav_mir_dump_root_of(form, "x64")) and al_num_eq(xav_list_len(form), 6)):
+        return (None, "rt-air-v1 requires linked-image verification with --image", 0, 0, 0)
     elif pairp(xav_mir_dump_root_of(form, "x64")):
         serr, code_lbls, dup_err, llmaps = xav_amir_dump_pre(form)
         if (not (serr is None)):
@@ -3257,10 +3260,11 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
                 else:
                     fn_entries = xav_amir_collect_entries(mir_fns, {})
                     strict_p = xav_rt_strict_unpriv_p(rt_tbls)
+                    allow_fpx = xav_rt_image_fpx_p(rt_tbls)
                     b_err, fn_amasks, fn_mvmin, icache, env_callers, env_roots, env_ext = (
     (None, {}, {}, {}, {}, {}, {})
     if ((mir_fns is None) or (not (dup_err is None)))
-    else xav_amir_compute_interproc(mir_fns, llmaps, [fn_entries, code_lbls, strict_p])
+    else xav_amir_compute_interproc(mir_fns, llmaps, [fn_entries, code_lbls, strict_p, allow_fpx])
 )
                     mir_nhr = (
                         xav_amir_compute_nhr_set(mir_fns, nth(0, rt_tbls), icache)

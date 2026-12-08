@@ -869,6 +869,8 @@ func xaAirH2lIsF64BoxCandP(op any, args any, origArgs any, dsts any, attrs any, 
 				return true
 			} else if (!(ca == nil)) {
 				return nil
+			} else if alTruthy(xaAirH2lFmaInlineP(cname, args, origArgs, kmap)) {
+				return true
 			} else if ((!(xaAirH2lF64BinLop(cname) == nil)) &&
 				(xaListLen(args) == 3) &&
 				alEqual(xaAirVOpType(nth(1, args), valtbl), "val") &&
@@ -1041,6 +1043,11 @@ func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst 
 			if (alEqual(op, "h.check") &&
 				alTruthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0, args)), nth(1, args), kmap))) {
 				return alSym("skip")
+			} else if (alEqual(op, "call.rt") &&
+				pairp(dsts) &&
+				(xaAirVGetAttr(xaAirInstAttrs(ins), "cap") == nil) &&
+				alTruthy(xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap))) {
+				return alSym("fma")
 			} else {
 				return xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
 			}
@@ -1107,6 +1114,8 @@ func xaAirH2lScanF64UsesInsts(insts any, i any, n any, b any, valtbl any, subst 
 					pbox,
 					xaAirH2lMarkVarsStk(xaAirH2lF64vScRest(ckind, origArgs), subst, mustBox),
 				)
+			} else if alEq(ckind, alSym("fma")) {
+				return xaAirH2lMarkFmaArgs(alTail(args), alTail(origArgs), b, defBlk, kmap, pbox, mustBox)
 			} else if alEq(ckind, alSym("bin")) {
 				mb1 := xaAirH2lMarkF64Arg(
 					nth(1, args),
@@ -5631,17 +5640,19 @@ func xaAirH2lFnWithData(fn0 any, dataMap any) any {
 	st2 := func() any { if pairp(tt) { return xaAirH2lEmitSharedTrapBlks(tt, st1) }; return st1 }()
 	rawBlks := xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)))
 	bi := xaAirLBuildBlksLoop(rawBlks, 0, nil, nil, nil, map[any]any{}, nil, 0, map[any]any{})
-	return xaAirMkFn(
-		xaAirFnName(fn),
-		xaAirWproofStripPs(fparams),
-		xaAirFnRets(fn),
-		xaAirFnEffects(fn),
-		xaAirFnCaps(fn),
-		xaAirListToVec(nth(0, bi)),
-		nth(1, bi),
-		nth(2, bi),
-		nth(3, bi),
-		xaAirFnAttrs(fn),
+	return xaAirH2lContractFn(
+		xaAirMkFn(
+			xaAirFnName(fn),
+			xaAirWproofStripPs(fparams),
+			xaAirFnRets(fn),
+			xaAirFnEffects(fn),
+			xaAirFnCaps(fn),
+			xaAirListToVec(nth(0, bi)),
+			nth(1, bi),
+			nth(2, bi),
+			nth(3, bi),
+			xaAirFnAttrs(fn),
+		),
 	)
 }
 

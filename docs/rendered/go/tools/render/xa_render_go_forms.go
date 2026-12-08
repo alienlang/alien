@@ -1,5 +1,7 @@
-// [Alien pure view (go) | 73 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 74 fns, 0 structs | 0 effectful]
 package alien
+
+import alMath "math"
 
 // Alien semantics helpers used below
 type AlSym string
@@ -323,6 +325,7 @@ func alAssert(ok bool, kind string) { if !ok { panic(kind + " contract failed") 
 func alBigInt(s string) any { panic("Alien integer literal " + s + " exceeds the Go view's 64-bit range") }
 func alNaN() float64 { var z float64; return z / z }
 func alInf(sign float64) float64 { var z float64; return sign / z }
+func alNegZero() float64 { var z float64; return -z }
 func alCatchReturn(fn func() any) (res any) {
 	defer func() {
 		if r := recover(); r != nil {
@@ -340,6 +343,38 @@ func alQuasiquote(x any) any { return x }
 func alUnquote(x any) any { return x }
 func alUnquoteSplice(x any) any { return x }
 func alValues(xs ...any) []any { return xs }
+func alF64Fma(a, b, c float64) float64 { return alMath.FMA(a, b, c) }
+func alF32Fma(a, b, c float64) float64 {
+	a, b, c = float64(float32(a)), float64(float32(b)), float64(float32(c))
+	p := a * b // The binary32 product is exact in binary64.
+	if alMath.Abs(p) < alMath.Abs(c) { p, c = c, p }
+	s := p + c
+	if alMath.IsInf(s, 0) || alMath.IsNaN(s) { return s }
+	err := c - (s - p) // FastTwoSum residual.
+	if err != 0 && alMath.Float64bits(s)&1 == 0 { s = alMath.Nextafter(s, alMath.Copysign(alMath.Inf(1), err)) }
+	return float64(float32(s)) // Round-to-odd above prevents double rounding.
+}
+func alF16Widen(h int64) float64 {
+	sign, exp, frac := (uint64(h)&0x8000)<<48, (uint64(h)>>10)&31, uint64(h)&1023
+	if exp == 0 { return alMath.Float64frombits(sign | alMath.Float64bits(float64(frac) * 0x1p-24)) }
+	if exp == 31 {
+		exp = 2047
+		if frac != 0 { frac |= 512 } // Quiet, preserving sign and payload.
+	} else { exp += 1008 }
+	return alMath.Float64frombits(sign | exp<<52 | frac<<42)
+}
+func alF16Narrow(x float64) int64 {
+	bits := alMath.Float32bits(float32(x))
+	sign, exp, frac := (bits>>16)&0x8000, (bits>>23)&255, bits&0x7fffff
+	if exp == 255 && frac != 0 { return 0x7e00 }
+	if exp >= 143 { return int64(sign | 0x7c00) }
+	if exp < 102 { return int64(sign) }
+	var base, shift, mant uint32 = 0, 126 - exp, frac | 0x800000
+	if exp >= 113 { base, shift, mant = (exp-112)<<10, 13, frac }
+	// Add half minus one, plus the retained bit for ties-to-even.
+	rounded := (mant + ((1<<(shift-1))-1) + ((mant>>shift)&1)) >> shift
+	return int64(sign | (base + rounded))
+}
 func alNarrow[T any](x any) T {
 	var zero T
 	if x == nil { return zero }
@@ -2429,6 +2464,7 @@ func xarGoPreludeRuntime(used map[any]any) string {
 		"alBigInt"("func alBigInt(s string) any { panic(\"Alien integer literal \" + s + \" exceeds the Go view's 64-bit range\") }\n"),
 		"alNaN"("func alNaN() float64 { var z float64; return z / z }\n"),
 		"alInf"("func alInf(sign float64) float64 { var z float64; return sign / z }\n"),
+		"alNegZero"("func alNegZero() float64 { var z float64; return -z }\n"),
 		"alCatchReturn"(
 			"func alCatchReturn(fn func() any) (res any) {\n",
 			"\tdefer func() {\n",
@@ -2453,10 +2489,53 @@ func xarGoPreludeRuntime(used map[any]any) string {
 
 // Emit selected Go helpers in declaration dependency order.
 func xarGoPreludeCode(used any) any {
-	return alCat(xarGoPreludeValues(used), xarGoPreludeVectorAccess(used), xarGoPreludeVectorOps(used), xarGoPreludeRuntime(used), xarT15GoPreludeNarrow(used))
+	return alCat(xarGoPreludeValues(used), xarGoPreludeVectorAccess(used), xarGoPreludeVectorOps(used), xarGoPreludeRuntime(used), xarGoFpxPrelude(used), xarT15GoPreludeNarrow(used))
 }
 
-// Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
+// Emit native binary64 FMA, exact binary32 FMA via round-to-odd, and binary16 bit converters.
+// local
+func xarGoFpxPrelude(used map[any]any) string {
+	return xarCgeMPrelude(
+		used,
+		"alF64Fma"("func alF64Fma(a, b, c float64) float64 { return alMath.FMA(a, b, c) }\n"),
+		"alF32Fma"(
+			"func alF32Fma(a, b, c float64) float64 {\n",
+			"\ta, b, c = float64(float32(a)), float64(float32(b)), float64(float32(c))\n",
+			"\tp := a * b // The binary32 product is exact in binary64.\n",
+			"\tif alMath.Abs(p) < alMath.Abs(c) { p, c = c, p }\n",
+			"\ts := p + c\n",
+			"\tif alMath.IsInf(s, 0) || alMath.IsNaN(s) { return s }\n",
+			"\terr := c - (s - p) // FastTwoSum residual.\n",
+			"\tif err != 0 && alMath.Float64bits(s)&1 == 0 { s = alMath.Nextafter(s, alMath.Copysign(alMath.Inf(1), err)) }\n",
+			"\treturn float64(float32(s)) // Round-to-odd above prevents double rounding.\n}\n",
+		),
+		"alF16Widen"(
+			"func alF16Widen(h int64) float64 {\n",
+			"\tsign, exp, frac := (uint64(h)&0x8000)<<48, (uint64(h)>>10)&31, uint64(h)&1023\n",
+			"\tif exp == 0 { return alMath.Float64frombits(sign | alMath.Float64bits(float64(frac) * 0x1p-24)) }\n",
+			"\tif exp == 31 {\n",
+			"\t\texp = 2047\n",
+			"\t\tif frac != 0 { frac |= 512 } // Quiet, preserving sign and payload.\n",
+			"\t} else { exp += 1008 }\n",
+			"\treturn alMath.Float64frombits(sign | exp<<52 | frac<<42)\n}\n",
+		),
+		"alF16Narrow"(
+			"func alF16Narrow(x float64) int64 {\n",
+			"\tbits := alMath.Float32bits(float32(x))\n",
+			"\tsign, exp, frac := (bits>>16)&0x8000, (bits>>23)&255, bits&0x7fffff\n",
+			"\tif exp == 255 && frac != 0 { return 0x7e00 }\n",
+			"\tif exp >= 143 { return int64(sign | 0x7c00) }\n",
+			"\tif exp < 102 { return int64(sign) }\n",
+			"\tvar base, shift, mant uint32 = 0, 126 - exp, frac | 0x800000\n",
+			"\tif exp >= 113 { base, shift, mant = (exp-112)<<10, 13, frac }\n",
+			"\t// Add half minus one, plus the retained bit for ties-to-even.\n",
+			"\trounded := (mant + ((1<<(shift-1))-1) + ((mant>>shift)&1)) >> shift\n",
+			"\treturn int64(sign | (base + rounded))\n}\n",
+		),
+	)
+}
+
+// Scan rendered Go body text for referenced helpers and types before emitting the selective prelude.
 func xarGoRenderPrelude(body any) any {
 	names := xarHelpersUsedLoop(xarGoHelperNames(), body, nil)
 	u0 := xarListToSet(names)
@@ -2610,7 +2689,7 @@ func xarRenderGoProgramFull(forms0 any, annotate any, cases any, docs any) (any,
 		body := xarGoRenderTopLoop(forms, stbl, annotate, env0, docs, "t:", 0, nil)
 		prelude := xarGoRenderPrelude(body)
 		numpre := xarT11NumPrelude("go", stbl)
-		out := xarGoFixUtf8(func() any { if (alLen(body) == 0) { return banner }; return alCat(banner, prelude, numpre, body) }())
+		out := xarGoFixUtf8(func() any { if (alLen(body) == 0) { return banner }; return alCat(banner, func() any { if alTruthy(xarStrContainsP(prelude, "alMath.")) { return "import alMath \"math\"\n\n" }; return "" }(), prelude, numpre, body) }())
 		return []any{out, alAt(stats, 0), alAt(stats, 1), alAt(stats, 2), xarCountLines(out)}
 	}()
 	return alAt(r, 0), alAt(r, 1), alAt(r, 2), alAt(r, 3), alAt(r, 4)

@@ -1202,6 +1202,8 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
     __xar_case_k = op
     if al_equal(__xar_case_k, sym("v-fmla")):
         return xa_be_a64_dproc2_word((237030400 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    elif al_equal(__xar_case_k, sym("v-fmls")):
+        return xa_be_a64_dproc2_word((245419008 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-fcmeq")):
         return xa_be_a64_dproc2_word((237036544 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     elif al_equal(__xar_case_k, sym("v-cmgt")):
@@ -1384,7 +1386,7 @@ def xa_be_a64_inst_word_g3(op, a1, a2, a3, a4):
     else:
         return xa_be_a64_inst_word_pq(op, a1, a2, a3, a4)
 
-# Integer NEON encodings for the two-lane PQC arithmetic.
+# Extended integer NEON and binary16 conversion encodings.
 # local
 def xa_be_a64_inst_word_pq(op, a1, a2, a3, a4):
     __xar_case_k = op
@@ -1398,6 +1400,28 @@ def xa_be_a64_inst_word_pq(op, a1, a2, a3, a4):
         return xa_be_a64_dproc2_word(782286848, a1, a2, a3)
     elif al_equal(__xar_case_k, sym("v-smull-s2")):
         return xa_be_a64_dproc2_word(245415936, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-smull-s4")):
+        return xa_be_a64_dproc2_word(241221632, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-smull2-s4")):
+        return xa_be_a64_dproc2_word(1314963456, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-smull-h8")):
+        return xa_be_a64_dproc2_word(237027328, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-smull2-h8")):
+        return xa_be_a64_dproc2_word(1310769152, a1, a2, a3)
+    elif al_equal(__xar_case_k, sym("v-saddlp-s4")):
+        return xa_be_a64_dproc2_word(1314924544, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("fcvt-sh")):
+        return xa_be_a64_dproc2_word(518144000, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("fcvt-hs")):
+        return xa_be_a64_dproc2_word(505659392, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-fcvtl-h")):
+        return xa_be_a64_dproc2_word(237074432, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-fcvtl2-h")):
+        return xa_be_a64_dproc2_word(1310816256, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-fcvtn-h")):
+        return xa_be_a64_dproc2_word(237070336, a1, a2, 0)
+    elif al_equal(__xar_case_k, sym("v-fcvtn2-h")):
+        return xa_be_a64_dproc2_word(1310812160, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("v-shll-s2")):
         return xa_be_a64_dproc2_word(782317568, a1, a2, 0)
     elif al_equal(__xar_case_k, sym("v-sshr")):

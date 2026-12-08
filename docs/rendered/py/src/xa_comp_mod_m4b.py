@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 187 fns, 0 structs | 19 effectful]
+# [Alien pure view (python) | 193 fns, 0 structs | 20 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -1990,7 +1990,7 @@ def xa_air_m4b_par_fused_chunk(task):
     chunk_defs = nth(3, task)
     cmodp = nth(4, task)
     fn_sigs = nth(5, task)
-    fn_lbl_map0 = nth(6, task)
+    fn_lbl_map0 = xa_be_x64_fpx_label_map(nth(6, task))
     top_fn = nth(7, task)
     wopts = nth(8, task)
     init_jit_p = nth(0, wopts)
@@ -2272,7 +2272,11 @@ def xa_air_m4b_stage2_rt_prep(u_refs, cmod0b, uses_jit_p, bclo_refs0, has_quos_p
             lambda rt_data0:
                 (
                     lambda def_lbls:
-                        xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None)
+                        xa_air_rt_filter_defined_syms(
+                            xa_air_rt_jit_syms_x64(rt_fn_lbl_map, xa_be_x64_fpx_user_table()),
+                            def_lbls,
+                            None
+                        )
                 )(xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", True, nth(1, sst2))))
         )(xa_air_m4b_rt_data_opts(bclo_refs, None))
         if al_truthy(uses_jit_p)
@@ -2315,20 +2319,22 @@ def xa_air_m4b_stage1_user_mt_opts(forms, caps_str, shk, pure, o2, mt_opts, pree
     cmod00 = (
         xa_air_prep_cmod_opts(forms, caps_str, shk, None, pure, o2, None, None, True)
         if (mt_opts is None)
-        else xa_air_prep_cmod_core(
-            forms,
-            caps_str,
-            shk,
-            None,
-            pure,
-            o2,
-            None,
-            None,
-            True,
-            xa_air_cli_tc_mode(),
-            None,
-            None,
-            mt_opts
+        else xa_xao_cmod_fp_contract(
+            xa_air_prep_cmod_core(
+                forms,
+                caps_str,
+                shk,
+                None,
+                pure,
+                o2,
+                None,
+                None,
+                True,
+                xa_air_cli_tc_mode(),
+                None,
+                None,
+                mt_opts
+            )
         )
     )
     cmod0 = (xa_cmod_with_acr_preempt(cmod00) if al_truthy(preempt_p) else cmod00)
@@ -2535,14 +2541,15 @@ def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contr
 # Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
 # !caps: (!jit !io !try)
 def xa_air_m4b_elf_from_prep(mod1c, mres0, o2, prof):
+    mod = xa_xao_cmod_fp_contract(mod1c)
     if al_truthy(xa_cli_verify_ir_p()):
-        return xa_air_m4b_verified_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
+        return xa_air_m4b_verified_cmod_elf(xa_air_prep_cmod_canon_tail(mod, mres0, o2), prof)
     else:
-        r = xa_try((lambda : xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)))
+        r = xa_try((lambda : xa_air_m4b_overlap_elf(mod, mres0, o2, prof)))
         if al_equal(al_at(r, 0), sym("ok")):
             return al_at(r, 1)
         else:
-            return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
+            return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod, mres0, o2), prof)
 
 # Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
 # sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
@@ -2788,7 +2795,7 @@ def xa_air_m4b_par_fused_hfunc_chunk(task):
     chunk_hfuncs = nth(1, task)
     cmodw = nth(2, task)
     data_kinds = nth(3, task)
-    fn_lbl_map = nth(4, task)
+    fn_lbl_map = xa_be_x64_fpx_label_map(nth(4, task))
     data_map = nth(5, task)
     top_fn = nth(6, task)
     wopts = nth(7, task)
@@ -2943,7 +2950,7 @@ def xa_comp_rt_par_full_worker(task):
         xa_cmod_xcmbigord(mf),
         xa_cmod_xcmquos(mf),
         xa_cmod_xcmdata(mf),
-        xa_air_rt_jit_syms_from(rt_fn_lbl_map)
+        xa_air_rt_jit_syms_x64(rt_fn_lbl_map, xa_be_x64_fpx_user_table())
     ]
 
 # Unified single-wave worker dispatching user def chunks, user AIR-H chunks, the full RT worker, and a deferred
@@ -3765,14 +3772,25 @@ def xa_air_m4b_finish_hmod_ir(cmod0, top_fn, prof, inline_p, no_inl, hmod, verif
     )
 
 # Emit checked functions and top-level initialization in the same order as the stock ELF path.
+# Compile user AIR-L functions with the verified single-threaded IR pipeline, returning `(list modf sstf user-irs pre-init)`.
 # local
-def xa_air_m4b_stage3_verified(funcs, fn_lbl_map, data_map, cmod, top_fn, sst):
+def xa_air_m4b_stage3_verified_irs(funcs, fn_lbl_map, data_map, cmod, top_fn, sst):
     split = xa_air_split_top_fn(funcs, top_fn, xa_cmod_xcmfuns(cmod), None, None)
     tgt = xa_air_ra_target_x64()
     user = xa_obj_x64_compile_fns_td_ir(head(split), fn_lbl_map, data_map, cmod, tgt, None, True, None)
     top = xa_obj_x64_compile_fns_td_ir(tail(split), fn_lbl_map, data_map, head(user), tgt, None, True, None)
     init = xa_air_m4b_compile_init_program(head(top), top_fn, xa_air_stream_irs(tail(user), sst))
-    return cons(head(init), xa_air_stream_irs(tail(top), tail(init)))
+    return [
+        head(init),
+        xa_air_stream_irs(tail(top), tail(init)),
+        xa_append_fast(tail(user), tail(top)),
+        head(top)
+    ]
+
+# local
+def xa_air_m4b_stage3_verified(funcs, fn_lbl_map, data_map, cmod, top_fn, sst):
+    r = xa_air_m4b_stage3_verified_irs(funcs, fn_lbl_map, data_map, cmod, top_fn, sst)
+    return cons(nth(0, r), nth(1, r))
 
 # A distinct native ELF entry prevents older compilers from silently accepting a verified build request.
 # !caps: (!jit !io !fs-ro !try)
@@ -3850,4 +3868,166 @@ def xa_daemon_prefix():
 # !caps: (!jit !io !try)
 def xa_daemon_compile(forms, _pfx):
     return xa_compile_air_m4b_elf_packed(forms)
+
+# Resolve stub `(name . kind)` pairs against the final label table `tbl` into `(name kind start-va nil)`.
+# local
+def xa_m4b_img_stubs(pairs, tbl, acc):
+    if (pairs is None):
+        return acc
+    else:
+        nm = head(head(pairs))
+        va = xa_lbl_get_val(nm, tbl)
+        return xa_m4b_img_stubs(tail(pairs), tbl, (cons([nm, sym("stub"), va, None], acc) if numberp(va) else acc))
+
+# Resolve linked runtime routine names in `[4194496, code-end-va)` against `tbl` and the whole-runtime `fpre` table.
+# local
+def xa_m4b_img_rts(rnames, fpre, tbl, code_end_va, seen, acc):
+    if (rnames is None):
+        return acc
+    else:
+        nm = head(rnames)
+        va = xa_lbl_get_val(nm, tbl)
+        if (numberp(va) and (va >= 4194496) and (va < code_end_va) and (not (nm in seen))):
+            return xa_m4b_img_rts(tail(rnames), fpre, tbl, code_end_va, map_put(seen, nm, True), cons([nm, sym("rt"), va, al_bool((not (xa_sb_get_val(nm, fpre) is None)))], acc))
+        else:
+            return xa_m4b_img_rts(tail(rnames), fpre, tbl, code_end_va, seen, acc)
+
+# Resolve user AIR-L functions against `fn-lbl-map` and `tbl` into `(lbl 'user start-va air-name)`.
+# local
+def xa_m4b_img_users(lfuncs, fn_lbl_map, tbl, seen, acc):
+    if (lfuncs is None):
+        return acc
+    else:
+        nm = xa_air_fn_name(head(lfuncs))
+        ent = fn_lbl_map.get(nm)
+        lbl = (head(ent) if pairp(ent) else None)
+        va = (xa_lbl_get_val(lbl, tbl) if stringp(lbl) else None)
+        if (numberp(va) and (not (lbl in seen))):
+            return xa_m4b_img_users(tail(lfuncs), fn_lbl_map, tbl, map_put(seen, lbl, True), cons([lbl, sym("user"), va, nm], acc))
+        else:
+            return xa_m4b_img_users(tail(lfuncs), fn_lbl_map, tbl, seen, acc)
+
+# Collect all top-level tiled items (stubs, runtime routines, user functions, `xa_init_program`) for `(rt-air-v1 ...)`.
+# local
+def xa_m4b_img_collect_items(tramp_ir, stub_ir, rt_kept_map, lfuncs, fn_lbl_map, fpre, tbl, code_end_va):
+    s0 = xa_m4b_ir_top_labels(tramp_ir, sym("stub"), {}, None)
+    s1 = xa_m4b_ir_top_labels(stub_ir, sym("stub"), head(s0), tail(s0))
+    s2 = (
+        cons(cons("xa_init_program", sym("stub")), tail(s1))
+        if numberp(xa_lbl_get_val("xa_init_program", tbl))
+        else tail(s1)
+    )
+    seen1 = map_put(head(s1), "xa_init_program", True)
+    a0 = xa_m4b_img_stubs(s2, tbl, None)
+    rnames = (None if (rt_kept_map is None) else map_keys(rt_kept_map))
+    a1 = xa_m4b_img_rts(rnames, fpre, tbl, code_end_va, seen1, a0)
+    return xa_m4b_img_users(lfuncs, fn_lbl_map, tbl, seen1, a1)
+
+# Compile `forms` to a verified production M4b x86-64 ELF at `elf-path` and write its matching `(rt-air-v1 ...)`
+# AIR-H/AIR-L/MIR verification dump to `dump-path` for offline `alien-ir-verify --image` verification.
+# !caps: (!fs-rw !jit !io !try)
+def xa_dump_air_m4b_image_to(forms, elf_path, dump_path, o2):
+    cmod0 = xa_xao_cmod_fp_contract(xa_air_prep_cmod_opts(forms, "all", True, None, True, o2, None, None, True))
+    top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod0), 0)
+    fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn)
+    lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, ["module", True, None])
+    hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+    mod_data = xa_air_mod_data(hmod)
+    data_map = xa_air_build_data_map_loop(mod_data, {})
+    lmod = xa_air_opt_compile_hmod(None, hmod)
+    lfuncs = xa_air_mod_funcs(lmod)
+    fn_lbl_map = xa_air_reg_lifted_lams_loop(lfuncs, fn_lbl_map0, 0)
+    cmod0b = xa_air_emit_lam_clos(lfuncs, fn_lbl_map, top_fn, cmod0)
+    _verify = xa_air_m4b_verify_user(lmod)
+    bclo_refs0 = xa_air_rt_collect_bclo_refs(lmod, cmod0b)
+    bclo_tbl = xa_air_rt_bclo_table()
+    index = xa_comp_tmpl_index(xa_air_m4b_tmpl_texts())
+    u_refs = xa_air_rt_shake_scan_mod_fns(lfuncs, None)
+    raw = xa_air_m4b_select_rt_raw_prep(u_refs, cmod0b, None, bclo_refs0, None, bclo_tbl, index, None, al_bool((not al_truthy(o2))))
+    cli_main_p = xa_air_m4b_main_export_p(cmod0b)
+    tramp_ir = xa_air_m4b_trampoline_ir_opts(cli_main_p)
+    stub_ir = xa_air_m4b_nonjit_stubs_ir(nth(4, raw))
+    sst1a = xa_stream_add_ir(tramp_ir, 4194304, xa_stream_new(xa_elf_code_off(), None))
+    sst1 = (sst1a if (stub_ir is None) else xa_stream_add_ir(stub_ir, 4194304, sst1a))
+    rpr = xa_air_par_lower_compile_rt(
+        nth(1, raw),
+        "x86-64",
+        nth(2, raw),
+        bclo_tbl,
+        nth(0, raw),
+        nth(3, raw),
+        None,
+        cmod0b,
+        sst1,
+        index
+    )
+    bclo_refs = (
+        xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_lists(nth(2, rpr), head(nth(5, raw))))
+        if pairp(nth(5, raw))
+        else xa_air_m4b_merge_bclos(bclo_refs0, xa_air_rt_bclo_refs_from_fn_lists(nth(2, rpr), nth(0, raw), None, bclo_tbl))
+    )
+    ipr3 = xa_air_m4b_stage3_verified_irs(lfuncs, fn_lbl_map, data_map, nth(0, rpr), top_fn, nth(1, rpr))
+    modf = nth(0, ipr3)
+    sstf = nth(1, ipr3)
+    user_irs = nth(2, ipr3)
+    pre_init = nth(3, ipr3)
+    init_quos = reverse(xa_cmod_xcmquos(pre_init))
+    init_args = [
+        xa_cmod_xcmid(pre_init),
+        top_fn,
+        al_bool((not (xa_cmod_xcmtops(pre_init) is None))),
+        reverse(xa_cmod_xcmsymord(pre_init)),
+        reverse(xa_cmod_xcmbigord(pre_init)),
+        (None if (init_quos is None) else reverse(xa_cmod_xcmstrord(pre_init))),
+        init_quos
+    ]
+    jtbl_m = xa_m4b_jtbls_to_map(xa_dump_air_mir_extract_jtbls(xa_cmod_xcmdata(modf), None, None, {}, None), {})
+    bclo_refs_f = xa_air_m4b_merge_bclos(bclo_refs, xa_air_rt_collect_bclo_refs(None, modf))
+    rtdata = xa_air_m4b_rt_data_opts(bclo_refs_f, None)
+    udata = xa_build_user_data_pooled(modf)
+    bsssize = 0
+    parts = xa_stream_finish_elf_parts(sstf, rtdata, udata, bsssize, None)
+    elf_bytes = xa_chunks_to_bytes(tail(al_at(parts, 0)))
+    _welf = xa_obj_write_file(elf_path, elf_bytes)
+    tbl3 = al_at(parts, 1)
+    fpre = xa_be_x64_fpx_user_table()
+    raw_items = xa_m4b_img_collect_items(tramp_ir, stub_ir, nth(4, raw), lfuncs, fn_lbl_map, fpre, tbl3, al_wrap((4194304 + al_at(parts, 2))))
+    err_roots = xa_air_m4b_tmpl_err_roots(xa_air_rt_shake_core_roots(), None)
+    ctx = [
+        sym("rt-air-ctx"),
+        elf_bytes,
+        tbl3,
+        al_at(parts, 2),
+        al_at(parts, 3),
+        al_at(parts, 4),
+        al_at(parts, 5),
+        bclo_refs_f,
+        None,
+        rtdata,
+        udata,
+        bsssize,
+        raw_items,
+        xa_air_rt_shake_core_roots(),
+        err_roots,
+        None,
+        nth(2, sstf),
+        user_irs,
+        init_args
+    ]
+    smir = xa_m4b_fmt_user_mir_irs(user_irs, jtbl_m, cons("(\n", None))
+    dump = xa_cat5(
+        xa_cat5(
+            "(",
+            xa_be_x64_mir_dump_root(),
+            (" \"air-m4b-o2\"" if al_truthy(o2) else " \"air-m4b\""),
+            "\n",
+            xa_air_print_mod(hmod)
+        ),
+        "\n",
+        xa_air_print_mod(lmod),
+        "\n",
+        xa_cat3(smir, xa_be_x64_mir_dump_rt_air(ctx), ")\n")
+    )
+    write_file(dump_path, dump)
+    return "OK"
 

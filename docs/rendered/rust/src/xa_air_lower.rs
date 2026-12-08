@@ -3050,8 +3050,7 @@ pub fn xa_air_l_ternary_h_op(hn: Val) -> Val {
     }
 }
 
-/// AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
-/// W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+/// Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
 pub fn xa_air_l_w13_fp_builtin(hn: Val) -> Val {
     if (hn == "f64-fma") {
         vec![3, 3, "rt_b_f64_fma", None]
@@ -3331,7 +3330,7 @@ pub fn xa_air_l_rt_builtin_lo(hn: Val) -> Val {
     } else if (hn == "__xa_str_range_eq") {
         vec![4, 4, "rt_str_range_eq", None]
     } else {
-        None
+        xa_air_l_w13_fp_builtin(hn)
     }
 }
 

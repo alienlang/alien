@@ -1039,7 +1039,8 @@ def xav_amir_interproc_init(fents: list[Any], llmaps: list[Any], bx: list[Any], 
             (head(llmaps) if pairp(llmaps) else None),
             nth(0, bx),
             nth(1, bx),
-            nth(2, bx)
+            nth(2, bx),
+            (nth(3, bx) if (xav_list_len(bx) >= 4) else None)
         )
         if (not (berr is None)):
             return (berr, masks, cfgs, mvmap, edges, icache, xrefs)

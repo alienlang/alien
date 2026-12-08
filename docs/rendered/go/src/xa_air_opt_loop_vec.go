@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 147 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1709,6 +1709,8 @@ func xaAirOptLvMapVop(op any, ety any) any {
 			return "v.min"
 		} else if alEqual(op, "l.fmax") {
 			return "v.max"
+		} else if alEqual(op, "l.fma") {
+			return "v.fma"
 		} else {
 			return nil
 		}
@@ -1801,8 +1803,43 @@ func xaAirOptLvMapLeaf(a any, ety any, kind any, sc int64, tagP any, lp any, iv 
 	}
 }
 
-// Matches an elementwise map expression tree (depth <= 2, e.g. `a[i] op b[i]` or `alpha * a[i] + b[i]`): returns
-// `('bin vop lhs rhs)` or `('axpy a-vec b-vec alpha-sc mul-swap add-swap)`, or nil.
+// Sole argument of an exact typed conversion `a`, or nil; this checks the SSA destination type as well as the opcode.
+func xaAirOptLvCvtArg(a any, op any, ty any, fx any) any {
+	args := func() any {
+		if (alTruthy(xaAirOptLicmVarP(a)) &&
+			alEqual(xaAirOptLicmTypeOf(nth(1, a), alVecRef(fx, 2)), ty) &&
+			alEqual(xaAirOptLoopDefOp(a, fx), op)) {
+			return xaAirOptLoopDefArgs(a, fx)
+		} else {
+			return nil
+		}
+	}()
+	if (pairp(args) && (xaListLen(args) == 1)) {
+		return alHead(args)
+	} else {
+		return nil
+	}
+}
+
+// Peel only the H2L store chain `f32(f64(f32 FMA/FMSUB))`, returning the fused value or nil. The widening is exact
+// and the narrowing returns that f32 lane, with NaNs already quiet by the FMA. No instruction is changed or deleted.
+func xaAirOptLvF32FusedRoot(a any, lp any, fx any) any {
+	w0 := xaAirOptLvCvtArg(a, "l.cvt.f32.f64", "f32", fx)
+	w := func() any { if alTruthy(w0) { return xaAirOptLvFollow1pred(w0, lp, fx) }; return nil }()
+	f0 := func() any { if alTruthy(w) { return xaAirOptLvCvtArg(w, "l.cvt.f64.f32", "f64", fx) }; return nil }()
+	f := func() any { if alTruthy(f0) { return xaAirOptLvFollow1pred(f0, lp, fx) }; return nil }()
+	if (alTruthy(f) &&
+		alTruthy(xaAirOptLicmVarP(f)) &&
+		alEqual(xaAirOptLicmTypeOf(nth(1, f), alVecRef(fx, 2)), "f32") &&
+		(alEqual(xaAirOptLoopDefOp(f, fx), "l.fma") || alEqual(xaAirOptLoopDefOp(f, fx), "l.fmsub"))) {
+		return f
+	} else {
+		return nil
+	}
+}
+
+// Matches an elementwise map expression tree: a binary op, unfused axpy, or an already fused ternary op.
+// A fused op comes from an explicit builtin or fast H2L contraction, never from an unfused vector expression.
 func xaAirOptLvMapExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx any) any {
 	v1 := xaAirOptLvFollow1pred(val, lp, fx)
 	cvP := (alEqual(ety, "f32") && alEqual(xaAirOptLoopDefOp(v1, fx), "l.cvt.f32.f64"))
@@ -1816,11 +1853,26 @@ func xaAirOptLvMapExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx 
 				alEqual(nth(1, xaAirOptLoopDefArgs(ta, fx)), []any{alSym("imm-i"), 3}))
 		},
 	)
-	v0 := func() any { if alTruthy(tagP) { return nth(0, xaAirOptLoopDefArgs(ta, fx)) }; return ta }()
+	fw := func() any { if alTruthy(cvP) { return xaAirOptLvF32FusedRoot(v1, lp, fx) }; return nil }()
+	v0 := func() any {
+		if alTruthy(fw) {
+			return fw
+		} else if alTruthy(tagP) {
+			return nth(0, xaAirOptLoopDefArgs(ta, fx))
+		} else {
+			return ta
+		}
+	}()
 	op := xaAirOptLoopDefOp(v0, fx)
 	vop := xaAirOptLvMapVop(op, ety)
 	args := xaAirOptLoopDefArgs(v0, fx)
-	if ((vop == nil) || (!(xaListLen(args) == 2))) {
+	if ((alEqual(op, "l.fma") || alEqual(op, "l.fmsub")) &&
+		(xaListLen(args) == 3) &&
+		(alEqual(ety, "f64") || (alEqual(ety, "f32") && ((!alTruthy(cvP)) || alTruthy(fw)))) &&
+		alTruthy(xaAirOptLicmVarP(v0)) &&
+		alEqual(xaAirOptLicmTypeOf(nth(1, v0), alVecRef(fx, 2)), ety)) {
+		return xaAirOptLvMapFused(op, args, ety, kind, sc, lp, iv, fx)
+	} else if ((vop == nil) || (!(xaListLen(args) == 2))) {
 		return nil
 	} else if (alEqual(ety, "i32") && alEqual(op, "l.mul") && alTruthy(tagP)) {
 		return xaAirOptLvMatchI32Mul(nth(0, args), nth(1, args), lp, iv, fx)
@@ -1844,6 +1896,75 @@ func xaAirOptLvMapExpr(val any, ety any, kind any, sc int64, lp any, iv any, fx 
 		} else {
 			return nil
 		}
+	}
+}
+
+// Recognize three ordered scalar lanes, requiring at least one contiguous load.
+func xaAirOptLvMapFused(op any, args any, ety any, kind any, sc int64, lp any, iv any, fx any) any {
+	ls := xaAirOptLvMapFusedLeaves(args, ety, kind, sc, lp, iv, fx, nil)
+	if (pairp(ls) && pairp(xaAirOptLvFusedBases(ls, nil))) {
+		return []any{alSym("fused"), op, ls}
+	} else {
+		return nil
+	}
+}
+
+// Load base under the exact H2L f32 operand chain `f32(f64(l.loadx f32))`, or nil.
+// A peeled lane must still quiet a signaling NaN before FMA's operand selection.
+func xaAirOptLvF32FusedLoad(a any, kind any, sc int64, lp any, iv any, fx any) any {
+	w0 := xaAirOptLvCvtArg(a, "l.cvt.f32.f64", "f32", fx)
+	w := func() any { if alTruthy(w0) { return xaAirOptLvFollow1pred(w0, lp, fx) }; return nil }()
+	r0 := func() any { if alTruthy(w) { return xaAirOptLvCvtArg(w, "l.cvt.f64.f32", "f64", fx) }; return nil }()
+	r := func() any { if alTruthy(r0) { return xaAirOptLvFollow1pred(r0, lp, fx) }; return nil }()
+	if alTruthy(r) {
+		return xaAirOptLvLoadxOp(r, "f32", sc, 11, kind, lp, iv, fx)
+	} else {
+		return nil
+	}
+}
+
+// One f32 fused leaf: a raw or exact-chain load, or an invariant f32 value retained as is (so an invariant
+// `l.cvt.f32.f64` keeps scalar rounding and NaN quieting, and is materialized only if its input is invariant).
+func xaAirOptLvF32FusedLeaf(a any, kind any, sc int64, lp any, iv any, fx any) any {
+	base := xaAirOptLvLoadxOp(a, "f32", sc, 11, kind, lp, iv, fx)
+	quietBase := func() any { if alTruthy(base) { return nil }; return xaAirOptLvF32FusedLoad(a, kind, sc, lp, iv, fx) }()
+	if alTruthy(base) {
+		return []any{alSym("vec"), base}
+	} else if alTruthy(quietBase) {
+		return []any{alSym("vec"), quietBase, true}
+	} else if (alTruthy(xaAirOptLicmVarP(a)) &&
+		alEqual(xaAirOptLicmTypeOf(nth(1, a), alVecRef(fx, 2)), "f32") &&
+		alTruthy(xaAirOptLoopInvP(a, lp, fx))) {
+		return []any{alSym("sc"), a, nil}
+	} else {
+		return nil
+	}
+}
+
+// Resolve the operands of an FMA map at its true lane width, preserving operand order.
+func xaAirOptLvMapFusedLeaves(args any, ety any, kind any, sc int64, lp any, iv any, fx any, acc any) any {
+	if (args == nil) {
+		return reverse(acc)
+	} else {
+		a := xaAirOptLvFollow1pred(alHead(args), lp, fx)
+		l := func() any { if alEqual(ety, "f32") { return xaAirOptLvF32FusedLeaf(a, kind, sc, lp, iv, fx) }; return xaAirOptLvMapLeaf(a, ety, kind, sc, nil, lp, iv, fx) }()
+		if (l == nil) {
+			return nil
+		} else {
+			return xaAirOptLvMapFusedLeaves(alTail(args), ety, kind, sc, lp, iv, fx, alCons(l, acc))
+		}
+	}
+}
+
+// Collect fused map load bases in operand order for the ordinary range and alias checks.
+func xaAirOptLvFusedBases(ls any, acc any) any {
+	if (ls == nil) {
+		return reverse(acc)
+	} else {
+		return xaAirOptLvFusedBases(
+			alTail(ls),
+			func() any { if alEq(alHead(alHead(ls)), alSym("vec")) { return alCons(nth(1, alHead(ls)), acc) }; return acc }(),
+		)
 	}
 }
 
@@ -2397,6 +2518,8 @@ func xaAirOptLvSafeMapInstsP(insts any, i int64, n int64) any {
 func xaAirOptLvExprVecs(expr any) any {
 	if alEq(alHead(expr), alSym("axpy")) {
 		return []any{nth(1, expr), nth(2, expr)}
+	} else if alEq(alHead(expr), alSym("fused")) {
+		return xaAirOptLvFusedBases(nth(2, expr), nil)
 	} else if alEq(alHead(expr), alSym("mmt")) {
 		return xaAirOptLvMmtBases(xaAirOptLvMmtLeaves(nth(1, expr), alSym("vec"), nil), nil)
 	} else {
@@ -2736,10 +2859,10 @@ func xaAirOptLvEmitMapBuild(fn any, fx any, lp any, iv any, spec any, dk any, pr
 
 // Lanes of the 256-bit arm of a family 3 map, or 0 for a 128-bit-only map: every lane of the vector op must be exactly
 // the scalar op and have a register-resident AVX2 form (xa-be-x64-v-binop-opc). `f64` takes 4 lanes for an add, sub,
-// mul, div or axpy (`min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or mul (vaddps / vmulps, each lane
-// correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping add, xor or or, and `i32` 8 or `i8`
-// 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking needs per-lane AND and SUB forms, keeps
-// the 128-bit loop.
+// mul, div, axpy or fused FMA (`l.fmsub` and `min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or mul
+// (vaddps / vmulps, each lane correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping add, xor
+// or or, and `i32` 8 or `i8` 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking needs
+// per-lane AND and SUB forms, keeps the 128-bit loop.
 func xaAirOptLvMapWide(spec any) any {
 	ety := alVecRef(spec, 0)
 	expr := alVecRef(spec, 7)
@@ -2747,6 +2870,7 @@ func xaAirOptLvMapWide(spec any) any {
 	bitsP := (alEqual(vop, "v.xor") || alEqual(vop, "v.or"))
 	if alEqual(ety, "f64") {
 		if (alEq(alHead(expr), alSym("axpy")) ||
+			(alEq(alHead(expr), alSym("fused")) && alEqual(nth(1, expr), "l.fma")) ||
 			alEqual(vop, "v.add") ||
 			alEqual(vop, "v.sub") ||
 			alEqual(vop, "v.mul") ||
@@ -2784,6 +2908,43 @@ func xaAirOptLvMapWide(spec any) any {
 	}
 }
 
+// Materialize each invariant scalar leaf of a fused FMA expression once in the dispatch block.
+// local
+func xaAirOptLvFusedMat(ls any, lp any, fx any, am any, ms any, acc any) any {
+	if (ls == nil) {
+		return alCons(reverse(acc), ms)
+	} else if alEq(alHead(alHead(ls)), alSym("vec")) {
+		return xaAirOptLvFusedMat(alTail(ls), lp, fx, am, ms, alCons(nil, acc))
+	} else {
+		r := xaAirOptLoopMat(nth(1, alHead(ls)), lp, fx, am, ms, 0)
+		if (r == nil) {
+			return nil
+		} else {
+			return xaAirOptLvFusedMat(alTail(ls), lp, fx, am, alTail(r), alCons(alHead(r), acc))
+		}
+	}
+}
+
+// Broadcast each materialized scalar of a fused FMA expression at width `vty` in an arm preheader.
+// local
+func xaAirOptLvFusedBcast(scs any, vty any, ms any, fx any, acc any) any {
+	if (scs == nil) {
+		return alCons(reverse(acc), ms)
+	} else if (alHead(scs) == nil) {
+		return xaAirOptLvFusedBcast(alTail(scs), vty, ms, fx, alCons(nil, acc))
+	} else {
+		b := xaAirOptLoopEmit(
+			ms,
+			"lv_vs",
+			vty,
+			"v.broadcast",
+			[]any{[]any{alSym("imm-type"), vty}, alHead(scs)},
+			fx,
+		)
+		return xaAirOptLvFusedBcast(alTail(scs), vty, alTail(b), fx, alCons(alHead(b), acc))
+	}
+}
+
 // One arm of a dual-width map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper` block
 // `vz-nm` when given), a preheader `pre-nm` broadcasting the prepared scalar `msc` (nil: none, see
 // xa-air-opt-lv-map-sc-val) at that width, and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken
@@ -2792,7 +2953,9 @@ func xaAirOptLvMapArm(fx any, lp any, iv any, spec any, w int64, lim any, msc an
 	vty := []any{alSym("vec"), alVecRef(spec, 0), w}
 	vh := xaAirOptLvMkVhdr(lp, iv, fx, lim, nil, vbNm, nil, taken)
 	bc := func() any {
-		if (msc == nil) {
+		if alEq(alHead(alVecRef(spec, 7)), alSym("fused")) {
+			return xaAirOptLvFusedBcast(msc, vty, xaAirOptLoopMs(nth(5, vh)), fx, nil)
+		} else if (msc == nil) {
 			return alCons(nil, xaAirOptLoopMs(nth(5, vh)))
 		} else {
 			return xaAirOptLoopEmit(
@@ -2856,7 +3019,19 @@ func xaAirOptLvMapArm(fx any, lp any, iv any, spec any, w int64, lim any, msc an
 // through `v.zeroupper`) or the 128-bit loop; both leave fewer than one vector of iterations to the original scalar
 // loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
 func xaAirOptLvEmitMapDual(fn any, fx any, lp any, iv any, spec any, dk any, pr any, mdst any, msrcs any, conds any, ms any) any {
-	scv := xaAirOptLvMapScVal(alVecRef(spec, 0), alVecRef(spec, 7), lp, fx, alVecRef(dk, 2), conds, ms)
+	expr := alVecRef(spec, 7)
+	scv := func() any {
+		if alEq(alHead(expr), alSym("fused")) {
+			fm := xaAirOptLvFusedMat(nth(2, expr), lp, fx, alVecRef(dk, 2), ms, nil)
+			if (fm == nil) {
+				return nil
+			} else {
+				return []any{alHead(fm), conds, alTail(fm)}
+			}
+		} else {
+			return xaAirOptLvMapScVal(alVecRef(spec, 0), expr, lp, fx, alVecRef(dk, 2), conds, ms)
+		}
+	}()
 	wide := xaAirOptLvMapWide(spec)
 	if (scv == nil) {
 		return nil
@@ -2953,7 +3128,7 @@ func xaAirOptLvEmitMapW2(fn any, fx any, lp any, iv any, spec any, dk any, pr an
 	vty := []any{alSym("vec"), ety, lanes}
 	expr := alVecRef(spec, 7)
 	ovfK := xaAirOptLvMapOvfKind(ety, expr)
-	scp := xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, alVecRef(dk, 2), conds, ms)
+	scp := func() any { if alEq(alHead(expr), alSym("fused")) { return xaAirOptLvFusedBroadcasts(nth(2, expr), vty, lp, fx, alVecRef(dk, 2), conds, ms, nil) }; return xaAirOptLvMapPrepSc(ety, vty, expr, lp, fx, alVecRef(dk, 2), conds, ms) }()
 	if (scp == nil) {
 		return nil
 	} else {
@@ -3043,6 +3218,136 @@ func xaAirOptLvEmitMapW2(fn any, fx any, lp any, iv any, spec any, dk any, pr an
 	}
 }
 
+// Materialize each invariant fused operand once, leaving a nil slot for each vector load.
+func xaAirOptLvFusedBroadcasts(ls any, vty any, lp any, fx any, am any, conds any, ms any, acc any) any {
+	if (ls == nil) {
+		return []any{reverse(acc), conds, ms}
+	} else if alEq(alHead(alHead(ls)), alSym("vec")) {
+		return xaAirOptLvFusedBroadcasts(alTail(ls), vty, lp, fx, am, conds, ms, alCons(nil, acc))
+	} else {
+		r := xaAirOptLoopMat(nth(1, alHead(ls)), lp, fx, am, ms, 0)
+		if (r == nil) {
+			return nil
+		} else {
+			b := xaAirOptLoopEmit(
+				alTail(r),
+				"lv_vs",
+				vty,
+				"v.broadcast",
+				[]any{[]any{alSym("imm-type"), vty}, alHead(r)},
+				fx,
+			)
+			return xaAirOptLvFusedBroadcasts(alTail(ls), vty, lp, fx, am, conds, alTail(b), alCons(alHead(b), acc))
+		}
+	}
+}
+
+// Multiply peeled lanes by +1 before fusion to preserve the scalar conversions' NaN quieting order.
+// local
+func xaAirOptLvFusedQuiet(r any, vty any, fx any) any {
+	one := xaAirOptLoopEmit(
+		alTail(r),
+		"lv_f1",
+		vty,
+		"v.broadcast",
+		[]any{[]any{alSym("imm-type"), vty}, []any{alSym("imm-f"), "1.0"}},
+		fx,
+	)
+	return xaAirOptLoopEmit(alTail(one), "lv_fq", vty, "v.mul", []any{alHead(r), alHead(one)}, fx)
+}
+
+// Assemble ordered FMA operands from vector loads and preheader broadcasts.
+func xaAirOptLvFusedLoads(srcs any, scs any, leaves any, off any, vty any, ms any, fx any, acc any) any {
+	if (scs == nil) {
+		return alCons(reverse(acc), ms)
+	} else if alTruthy(alHead(scs)) {
+		return xaAirOptLvFusedLoads(
+			srcs,
+			alTail(scs),
+			alTail(leaves),
+			off,
+			vty,
+			ms,
+			fx,
+			alCons(alHead(scs), acc),
+		)
+	} else {
+		r := xaAirOptLoopEmit(
+			ms,
+			"lv_fl",
+			vty,
+			"v.load",
+			[]any{[]any{alSym("imm-type"), vty}, alHead(srcs), off},
+			fx,
+		)
+		q := func() any { if alTruthy(nth(2, alHead(leaves))) { return xaAirOptLvFusedQuiet(r, vty, fx) }; return r }()
+		return xaAirOptLvFusedLoads(
+			alTail(srcs),
+			alTail(scs),
+			alTail(leaves),
+			off,
+			vty,
+			alTail(q),
+			fx,
+			alCons(alHead(q), acc),
+		)
+	}
+}
+
+// Lower a fused negative product per lane: no portable vector FMSUB, and negating a multiplicand changes NaN bits.
+func xaAirOptLvFmsubStores(args any, dst any, off any, vty any, k int64, ms any, fx any) any {
+	if (k == nth(2, vty)) {
+		return ms
+	} else {
+		ety := nth(1, vty)
+		ty := []any{alSym("imm-type"), ety}
+		ix := []any{alSym("imm-i"), k}
+		a := xaAirOptLoopEmit(ms, "lv_fa", ety, "v.extract", []any{ty, nth(0, args), ix}, fx)
+		b := xaAirOptLoopEmit(alTail(a), "lv_fb", ety, "v.extract", []any{ty, nth(1, args), ix}, fx)
+		c := xaAirOptLoopEmit(alTail(b), "lv_fc", ety, "v.extract", []any{ty, nth(2, args), ix}, fx)
+		r := xaAirOptLoopEmit(alTail(c), "lv_fs", ety, "l.fmsub", []any{alHead(a), alHead(b), alHead(c)}, fx)
+		delta := alWrap((k * func() any { if alEqual(ety, "f64") { return 8 }; return 4 }()))
+		st := xaAirMkInst(
+			nil,
+			"l.storex",
+			[]any{ty, dst, off, []any{alSym("imm-i"), 1}, []any{alSym("imm-i"), delta}, alHead(r)},
+			nil,
+			nil,
+			nil,
+		)
+		m := alTail(r)
+		return xaAirOptLvFmsubStores(
+			args,
+			dst,
+			off,
+			vty,
+			alWrap((k + 1)),
+			[]any{alCons(st, alVecRef(m, 0)), alVecRef(m, 1), alVecRef(m, 2)},
+			fx,
+		)
+	}
+}
+
+// Emit a fused map body after alias and bounds proofs, without changing the scalar epilogue.
+func xaAirOptLvFusedMapStore(expr any, msrcs any, vsc any, mdst any, off any, vty any, fx any) any {
+	r := xaAirOptLvFusedLoads(msrcs, vsc, nth(2, expr), alHead(off), vty, alTail(off), fx, nil)
+	if alEqual(nth(1, expr), "l.fmsub") {
+		return xaAirOptLvFmsubStores(alHead(r), mdst, alHead(off), vty, 0, alTail(r), fx)
+	} else {
+		v := xaAirOptLoopEmit(alTail(r), "lv_fm", vty, "v.fma", alHead(r), fx)
+		st := xaAirMkInst(
+			nil,
+			"v.store",
+			[]any{[]any{alSym("imm-type"), vty}, mdst, alHead(off), alHead(v)},
+			nil,
+			nil,
+			nil,
+		)
+		m := alTail(v)
+		return []any{alCons(st, alVecRef(m, 0)), alVecRef(m, 1), alVecRef(m, 2)}
+	}
+}
+
 // Updates `v_ovf` in `i32-vec` add/sub/mul map bodies: returns `(vo2 . state)`.
 func xaAirOptLvMapOvfStep(ovfK any, vo any, o0 any, o1 any, res any, v32k any, vty any, ms any, fx any) any {
 	if alEq(ovfK, alSym("add")) {
@@ -3071,7 +3376,9 @@ func xaAirOptLvMapBody(vbNm any, vhNm any, hvars any, evars any, xv any, mdst an
 	off := xaAirOptLvByteOff(xv, iv, sc, 11, ms0, fx)
 	expr := alVecRef(spec, 7)
 	comp := func() any {
-		if alEq(alHead(expr), alSym("axpy")) {
+		if alEq(alHead(expr), alSym("fused")) {
+			return nil
+		} else if alEq(alHead(expr), alSym("axpy")) {
 			la := xaAirOptLoopEmit(
 				alTail(off),
 				"lv_la",
@@ -3129,19 +3436,25 @@ func xaAirOptLvMapBody(vbNm any, vhNm any, hvars any, evars any, xv any, mdst an
 			return []any{alHead(vr), alHead(o0), alHead(o1), alTail(vr)}
 		}
 	}()
-	stIns := xaAirMkInst(
-		nil,
-		"v.store",
-		[]any{[]any{alSym("imm-type"), vty}, mdst, alHead(off), nth(0, comp)},
-		nil,
-		nil,
-		nil,
-	)
-	ms1 := []any{
-		alCons(stIns, alVecRef(nth(3, comp), 0)),
-		alVecRef(nth(3, comp), 1),
-		alVecRef(nth(3, comp), 2),
-	}
+	ms1 := func() any {
+		if (comp == nil) {
+			return xaAirOptLvFusedMapStore(expr, msrcs, vsc, mdst, off, vty, fx)
+		} else {
+			stIns := xaAirMkInst(
+				nil,
+				"v.store",
+				[]any{[]any{alSym("imm-type"), vty}, mdst, alHead(off), nth(0, comp)},
+				nil,
+				nil,
+				nil,
+			)
+			return []any{
+				alCons(stIns, alVecRef(nth(3, comp), 0)),
+				alVecRef(nth(3, comp), 1),
+				alVecRef(nth(3, comp), 2),
+			}
+		}
+	}()
 	vo2 := func() any {
 		if (!(ovfK == nil)) {
 			return xaAirOptLvMapOvfStep(

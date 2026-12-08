@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 162 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -466,8 +466,13 @@ pub fn xar_infer_arg_ty(arg: Val, stbl: Val) -> Val {
             (hn == "f64*") ||
             (hn == "f64/") ||
             (hn == "f64-sqrt") ||
-            (hn == "f64")) {
+            (hn == "f64") ||
+            (hn == "f64-fma") ||
+            (hn == "f32-fma") ||
+            (hn == "f16-bits->f32")) {
             sym("f64")
+        } else if (hn == "f32->f16-bits") {
+            sym("i64")
         } else if ((hn == "cat") ||
             (hn == "str") ||
             (hn == "sub") ||
@@ -498,6 +503,52 @@ pub fn xar_infer_arg_ty(arg: Val, stbl: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Select the exact scalar float helper in the target's naming convention, rejecting invalid arity.
+pub fn xar_fpx_helper(hn: String, n: i64, lang: String) -> String {
+    let fma = xar_str_eq2(hn, "f64-fma", "f32-fma");
+    if (!(n == (if al_truthy(&(fma)) { 3 } else { 1 }))) {
+        panic!("{}", concat(hn, ": expected ", (if al_truthy(&(fma)) { "three operands" } else { "one operand" })));
+    } else if (lang == "go") {
+        match hn {
+            "f64-fma" => {
+                "alF64Fma"
+            }
+            "f32-fma" => {
+                "alF32Fma"
+            }
+            "f16-bits->f32" => {
+                "alF16Widen"
+            }
+            _ => {
+                "alF16Narrow"
+            }
+        }
+    } else {
+        match hn {
+            "f64-fma" => {
+                "al_f64_fma"
+            }
+            "f32-fma" => {
+                "al_f32_fma"
+            }
+            "f16-bits->f32" => {
+                "al_f16_widen"
+            }
+            _ => {
+                "al_f16_narrow"
+            }
+        }
+    }
+}
+
+/// Keep the exact builtin dispatch separate from ordinary target name mangling.
+pub fn xar_fpx_builtin_p(hn: String) -> bool {
+    al_or(
+        xar_str_eq2(hn, "f64-fma", "f32-fma"),
+        || xar_str_eq2(hn, "f16-bits->f32", "f32->f16-bits")
+    )
 }
 
 /// Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type

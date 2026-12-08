@@ -15,7 +15,7 @@
 ;; whose memory image `memsz` (BSS included) is at least as large.
 (def- xav-elf-load2-p ((s str) (ph i64) (flags i64) (off i64) (filesz i64) (memsz i64)) -> bool
   (let ((addr (fx+ 4194304 off)))
-    (and (fx>= filesz 0) (fx>= memsz filesz) (fx<= off (len s)) (fx<= filesz (fx- (len s) off))
+    (and (fx>= off 0) (fx>= filesz 0) (fx>= memsz filesz) (fx<= off (len s)) (fx<= filesz (fx- (len s) off))
          (fx= (xav-elf-le s ph 4 0 0) 1) (fx= (xav-elf-le s (fx+ ph 4) 4 0 0) flags)
          (fx= (xav-elf-small64 s (fx+ ph 8)) off)
          (fx= (xav-elf-small64 s (fx+ ph 16)) addr) (fx= (xav-elf-small64 s (fx+ ph 24)) addr)
@@ -50,6 +50,7 @@
            (entry (xav-elf-small64 s 24)))
       (if (and (fx> text-end 192) (fx>= data-filesz 0) (fx>= entry (fx+ 4194304 192)) (fx< entry (fx+ 4194304 text-end))
                (xav-elf-load2-p s 64 5 0 text-end text-end) (xav-elf-load2-p s 120 6 data-off data-filesz data-memsz)
+               (xav-elf-zero-p s 8 16) (xav-elf-zero-p s 176 192)
                (xav-elf-zero-p s text-end data-off))
         (vec text-end data-off data-filesz data-memsz entry)
         (vec 0 0 0 0 0)))))
@@ -213,6 +214,7 @@
         (form (if (pairp form0) (list 'xa-air-mir-dump (nth 1 form0) (nth 2 form0) (nth 3 form0)
                                       (xav-mir-dump-strip-ev-fns (nth 4 form0))) form0)))
   (cond
+    ((and (pairp ri) (fx= (xav-list-len form0) 6)) "rt-air-v1 requires linked-image verification, not packed ELF binding")
     ((fx= (car (xav-elf-packed-layout elf)) 0) "unsupported ELF layout (expected closed packed x86-64 ELF)")
     ((not (and (pairp form0) (pairp ri) (xav-mir-dump-len-ok-p ri form0) (equal (nth 0 ri) "x64") (pairp (nth 4 form0))))
      "ELF binding requires a nonempty x86-64 MIR dump")

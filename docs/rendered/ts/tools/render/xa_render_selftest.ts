@@ -1,5 +1,5 @@
-// [Alien pure view (ts) | 92 fns, 0 structs | 69 effectful]
-// effects: sys-exec=19
+// [Alien pure view (ts) | 93 fns, 0 structs | 70 effectful]
+// effects: sys-exec=20
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1986,7 +1986,11 @@ export function xarStFloatLiterals(td: unknown): unknown {
     "float-literals",
     forms,
     xarStFloatSrc(),
-    xarStMRender(forms, py("py")(js("js"), ts("ts"), rs("rust")), xarStFloatCheck(td, py, js, ts, rs))
+    xarStMRender(forms, py("py")(js("js"), ts("ts"), rs("rust")), (() => {
+      const litsOk = xarStFloatCheck(td, py, js, ts, rs);
+      const builtinsOk = xarStFpxCheck(td);
+      return (al_truthy(litsOk) ? builtinsOk : null);
+    })())
   );
 }
 
@@ -2041,8 +2045,63 @@ export function xarStFloatCheck(td: unknown, py: unknown, js: unknown, ts: unkno
   ));
 }
 
+/** Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python. */
+// local
+/** @caps (!io !fs !exec) */
+function xarStFpxCheck(td: unknown): unknown {
+  return xarWithParsed(
+    "float-builtins",
+    forms,
+    ("(def dfma ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n" + "(def sfma ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n" + "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n" + "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n" + "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n"),
+    xarStMRender(forms, py("py")(ts("ts"), js("js"), rs("rust"), cpp("cpp"), go("go")), (() => {
+      const txtOk = (
+        al_truthy(xarHasAll(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)"))
+          ? (
+            al_truthy(xarHasAll(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n"))
+              ? (
+                al_truthy(xarHasAll(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()"))
+                  ? (
+                    al_truthy(xarHasAll(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)"))
+                      ? xarHasAll(
+                        go,
+                        "import alMath \"math\"",
+                        "alMath.FMA",
+                        "alMath.Nextafter",
+                        "alMath.Float32bits",
+                        "alF16Narrow(alNegZero())"
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      );
+      const nodeb = xarWhichCached("node", td);
+      const pyb = xarWhichCached("python3", td);
+      const [jsOk, jsDet] = xarExecExpect("node", nodeb, [nodeb, "-"], (js + "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n" + "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n" + "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n" + "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n"), "true", "float-builtins node execution", xarPathJoin(td, "fpx.js"));
+      const [pyOk, pyDet] = xarExecExpect("python3", pyb, [pyb, "-"], (py + "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n" + "assert math.copysign(1, widen_half(0x18000)) == -1\n" + "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n" + "print('ok')\n"), "ok", "float-builtins python execution", xarPathJoin(td, "fpx.py"));
+      const pyFma = (
+        al_equal(pyb, "")
+          ? ""
+          : (() => {
+            const probe = sysExec([pyb, "-c", "from math import fma"], "");
+            if ((head(probe) === 0n)) {
+              return pyb;
+            } else {
+              return "";
+            }
+          })()
+      );
+      const dfmaOk = xarExecExpectOk("Python 3.13+ with math.fma", pyFma, [pyFma, "-"], (py + "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n"), "ok", "float-builtins Python f64-fma execution", xarPathJoin(td, "fpx-f64.py"));
+      return xarStReport("float-builtins", (al_truthy(txtOk) ? (al_truthy(jsOk) ? (al_truthy(pyOk) ? dfmaOk : null) : null) : null), ("mappings=" + xarStMTf(txtOk) + "; Python=" + pyDet + "; Node=" + jsDet));
+    })())
+  );
+}
+
 /**
- * JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
+ * JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
  * and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
  */
 /** @caps (!io !fs !exec) */

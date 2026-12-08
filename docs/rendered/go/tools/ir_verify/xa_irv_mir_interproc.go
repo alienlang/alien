@@ -1495,6 +1495,7 @@ func xavAmirInterprocInit(fents []any, llmaps []any, bx []any, masks XaiStrIntMa
 			nth(0, bx),
 			nth(1, bx),
 			nth(2, bx),
+			func() any { if (xavListLen(bx) >= 4) { return nth(3, bx) }; return nil }(),
 		)
 		if (!(berr == nil)) {
 			return berr, masks, cfgs, mvmap, edges, icache, xrefs

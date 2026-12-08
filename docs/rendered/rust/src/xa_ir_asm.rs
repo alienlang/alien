@@ -125,17 +125,6 @@ pub fn xa_op_id_bad(op: String) -> i64 {
     panic!("{}", concat("Unknown IR opcode: ", op));
 }
 
-/// True for the twelve x86-64 MIR opcodes 215..226 reserved for Wave 13 track D (FMA negate, int dot, FP16); the
-/// name table maps their mnemonics, but no encoder, sizer or GAS printer accepts them until W13-D lands.
-pub fn xa_x64_mir_w13_reserved_p(op: Val) -> bool {
-    (numberp(op) && ((op >= 215) && (op <= 226)))
-}
-
-/// Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
-pub fn xa_x64_mir_w13_reserved_err(op: Val) -> Val {
-    panic!("{}", concat("Unsupported x86-64 MIR opcode (reserved for W13-D): ", op.to_string()));
-}
-
 /// Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
 /// negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
 pub fn xa_x64_mir_unknown_err(op: Val) -> Val {
@@ -2335,7 +2324,7 @@ pub fn xa_peep_o2_fold_lea(prev: Val, ins: Val, op2: Val, acc: Val, rem: Val) ->
 pub fn xa_peep_op_modifies_reg_p(ins: Val, reg: Val) -> Val {
     let op = head(ins);
     match op {
-        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 => {
+        3 | 10 | 13 | 17 | 22 | 28 | 39 | 41 | 43 | 45 | 188 | 190 | 71 | 75 | 136 | 142 | 144 | 150 | 79 | 81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 92 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 105 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 178 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 196 | 197 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 210 | 211 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             None
         }
         1 | 2 | 4 | 11 | 12 | 14 | 15 | 16 | 23 | 24 | 25 | 26 | 27 | 29 | 30 | 31 | 32 | 33 | 34 | 35 | 36 | 37 | 38 | 40 | 42 | 44 | 187 | 56 | 57 | 58 | 61 | 62 | 67 | 69 | 70 | 77 | 78 | 189 | 80 | 84 | 93 | 120 | 132 | 135 | 137 | 183 | 138 | 207 | 139 | 141 | 143 | 148 | 163 | 177 => {
@@ -3287,7 +3276,7 @@ pub fn xa_gcd_regpos(op: Val) -> Val {
         76 | 145 => {
             vec![2, 3]
         }
-        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 => {
+        81 | 82 | 83 | 85 | 86 | 87 | 88 | 89 | 90 | 91 | 94 | 95 | 96 | 97 | 98 | 99 | 100 | 101 | 102 | 106 | 107 | 108 | 109 | 110 | 111 | 112 | 113 | 114 | 115 | 116 | 117 | 118 | 119 | 121 | 122 | 123 | 124 | 125 | 126 | 127 | 128 | 129 | 130 | 131 | 133 | 134 | 151 | 152 | 153 | 154 | 155 | 156 | 157 | 158 | 159 | 160 | 161 | 162 | 164 | 165 | 166 | 167 | 168 | 169 | 170 | 171 | 172 | 173 | 174 | 175 | 176 | 179 | 180 | 181 | 184 | 185 | 192 | 193 | 194 | 195 | 198 | 199 | 200 | 201 | 202 | 203 | 204 | 205 | 206 | 208 | 209 | 212 | 213 | 214 | 215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
             None
         }
         _ => {
@@ -4468,7 +4457,7 @@ fn xa_gas_inst_mid(op: Val, ins: Val) -> Val {
             xa_gas_yyy("  vmulpd ", nth(1, ins), nth(2, ins), nth(3, ins))
         }
         110 => {
-            xa_gas_yyy("  vfmadd231pd ", nth(1, ins), nth(2, ins), nth(3, ins))
+            xa_gas_packed_fma("  vfmadd231pd ", ins)
         }
         111 => {
             xa_gas_ym("  vbroadcastsd ", "qword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
@@ -4535,7 +4524,7 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
             xa_gas_vsib(ins)
         }
         215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
-            xa_x64_mir_w13_reserved_err(op)
+            xa_gas_fpx(op, ins)
         }
         191 => {
             if pairp(tail(ins)) {
@@ -4578,7 +4567,7 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
             xa_gas_yyy("  vmulps ", nth(1, ins), nth(2, ins), nth(3, ins))
         }
         125 => {
-            xa_gas_yyy("  vfmadd231ps ", nth(1, ins), nth(2, ins), nth(3, ins))
+            xa_gas_packed_fma("  vfmadd231ps ", ins)
         }
         126 => {
             xa_gas_ym("  vbroadcastss ", "dword ptr ", nth(1, ins), nth(2, ins), nth(3, ins))
@@ -4942,6 +4931,61 @@ pub fn xa_gas_yyy(pfx: Val, ydst: Val, ysrc1: Val, ysrc2: Val) -> Val {
 /// Render a scalar three-operand VEX instruction with XMM operands in Intel syntax.
 pub fn xa_gas_xxx(pfx: Val, dst: Val, src1: Val, src2: Val) -> Val {
     xa_cat5(pfx, xa_xmm_name(dst), ", ", xa_xmm_name(src1), xa_cat3(", ", xa_xmm_name(src2), "\n"))
+}
+
+/// Packed FMA defaults to YMM for legacy runtime kernels; an explicit zero selects XMM.
+// local
+fn xa_gas_packed_fma(pfx: Val, ins: Val) -> Val {
+    let d = nth(1, ins);
+    let a = nth(2, ins);
+    let b = nth(3, ins);
+    if (nth(4, ins) == 0) {
+        xa_gas_xxx(pfx, d, a, b)
+    } else {
+        xa_gas_yyy(pfx, d, a, b)
+    }
+}
+
+/// Render the SIMD forms used by signed dot, scalar negated FMA and F16C conversion.
+pub fn xa_gas_fpx(op: Val, ins: Val) -> Val {
+    let d = nth(1, ins);
+    let s = nth(2, ins);
+    let u = nth(3, ins);
+    let pfx = nth(
+        al_wrap((op - 215)),
+        vec![
+            "  vfnmadd231sd ",
+            "  vfnmadd231ss ",
+            "  pmaddwd ",
+            "  punpcklbw ",
+            "  punpckhbw ",
+            "  psraw ",
+            "  shufps ",
+            "  packssdw ",
+            "  cmpps ",
+            "  pandn ",
+            "  vcvtph2ps ",
+            "  vcvtps2ph "
+        ]
+    );
+    match op {
+        215 | 216 => {
+            xa_gas_xxx(pfx, d, s, u)
+        }
+        220 => {
+            xa_cat5(pfx, xa_xmm_name(d), ", ", s.to_string(), "\n")
+        }
+        221 | 223 | 226 => {
+            if ((op == 226) && (!(u == 0))) {
+                panic!("{}", "vcvtps2ph requires the RNE immediate 0");
+            } else {
+                concat(pfx, xa_xmm_name(d), ", ", xa_xmm_name(s), ", ", u.to_string(), "\n")
+            }
+        }
+        _ => {
+            xa_gas_xx(pfx, d, s)
+        }
+    }
 }
 
 /// Format a generic two-operand Intel-syntax GAS ALU instruction line.

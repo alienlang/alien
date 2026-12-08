@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 160 fns, 0 structs | 9 effectful]
+// [Alien pure view (rust) | 161 fns, 0 structs | 9 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -16,6 +16,7 @@ macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t {
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
 fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -687,7 +688,21 @@ pub fn xa_pk_bytes_loop(val: Val, cnt: Val, acc: Val) -> Val {
     }
 }
 
-/// Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
+/// Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order.
+// local
+fn xa_pvec_chunk_bytes_loop(pvec: Val, plen: Val, rvec: Val, rlen: Val, pi: Val, ri: Val, acc: Val) -> Val {
+    if (pi >= plen) {
+        acc
+    } else {
+        let has_rel = ((ri < rlen) && (pi == al_vec_ref(rvec, ri)));
+        let v = (if al_truthy(&(has_rel)) { al_vec_ref(rvec, al_wrap((ri + 1))) } else { al_vec_ref(pvec, pi) });
+        let nri = (if al_truthy(&(has_rel)) { al_wrap((ri + 2)) } else { ri });
+        let acc1 = (if (v < 0) { xa_zero_bytes_loop((0 - v), acc) } else { xa_pk_bytes_loop(v, (v >> 56), acc) });
+        xa_pvec_chunk_bytes_loop(pvec, plen, rvec, rlen, al_wrap((pi + 1)), nri, acc1)
+    }
+}
+
+/// Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
 pub fn xa_chunks_to_bytes_loop(xs: Val, acc: Val) -> Val {
     if xs.is_none() {
         if acc.is_none() {
@@ -699,6 +714,10 @@ pub fn xa_chunks_to_bytes_loop(xs: Val, acc: Val) -> Val {
         let ch = head(xs);
         if stringp(ch) {
             xa_chunks_to_bytes_loop(tail(xs), cons(ch, acc))
+        } else if vecp(ch) {
+            let pvec = al_at(ch, 0);
+            let rvec = al_at(ch, 1);
+            xa_chunks_to_bytes_loop(tail(xs), xa_pvec_chunk_bytes_loop(pvec, pvec.len(), rvec, rvec.len(), 0, 0, acc))
         } else if (ch < 0) {
             xa_chunks_to_bytes_loop(tail(xs), xa_zero_bytes_loop((0 - ch), acc))
         } else {

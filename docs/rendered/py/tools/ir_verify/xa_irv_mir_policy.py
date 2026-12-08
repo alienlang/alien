@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 117 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 119 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -55,6 +55,14 @@ def xav_rt_strict_unpriv_p(rt_tbls: list[Any]) -> bool:
 # Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
 def xav_make_rt_tables_opts(strict_unpriv: bool) -> list[Any]:
     return append(xav_make_rt_tables(), [{}, strict_unpriv])
+
+# Construct `rt-tbls` for linked-image `--image` mode (slot 7 = t allows byte-grounded FMA/F16C MIR ops 215/216/225/226).
+def xav_make_rt_tables_image() -> list[Any]:
+    return append(xav_make_rt_tables(), [{}, None, True])
+
+# Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+def xav_rt_image_fpx_p(rt_tbls: list[Any]) -> bool:
+    return al_bool((not (xav_rt_tbl(rt_tbls, 7, None) is None)))
 
 # Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
 def xav_amir_build_jspan_map(jtbls, acc: XaiStrIntMap) -> XaiStrIntMap:
@@ -426,7 +434,37 @@ def xav_amir_rt_core_allow_p(lbl: str) -> bool:
                             al_equal(lbl, "rt_f64_box") or
                             (
                                 al_equal(lbl, "rt_f64_box_slow") or
-                                (al_equal(lbl, "rt_f64_to_str_raw") or al_equal(lbl, "rt_f64_unbox"))
+                                (
+                                    al_equal(lbl, "rt_f64_to_str_raw") or
+                                    (
+                                        al_equal(lbl, "rt_f64_unbox") or
+                                        (
+                                            al_equal(lbl, "rt_fma_soft_f64") or
+                                            (
+                                                al_equal(lbl, "rt_fma_soft_f32") or
+                                                (
+                                                    al_equal(lbl, "rt_fmsub_soft_f64") or
+                                                    (
+                                                        al_equal(lbl, "rt_fmsub_soft_f32") or
+                                                        (
+                                                            al_equal(lbl, "rt_fma_soft_v2f64") or
+                                                            (
+                                                                al_equal(lbl, "rt_fma_soft_v4f32") or
+                                                                (
+                                                                    al_equal(lbl, "rt_f16_to_f32") or
+                                                                    (
+                                                                        al_equal(lbl, "rt_f32_to_f16") or
+                                                                        (al_equal(lbl, "rt_f16_widen_v") or al_equal(lbl, "rt_f16_narrow_v"))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -1804,7 +1842,16 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_freeze_const_globals") or
         al_equal(tgt, "rt_gc_entry") or
         al_equal(tgt, "rt_prim_oob") or
-        al_equal(tgt, "rt_prim_oob_val")):
+        al_equal(tgt, "rt_prim_oob_val") or
+        al_equal(tgt, "rt_fma_soft_f64") or
+        al_equal(tgt, "rt_fma_soft_f32") or
+        al_equal(tgt, "rt_fmsub_soft_f64") or
+        al_equal(tgt, "rt_fmsub_soft_f32") or
+        al_equal(tgt, "rt_fma_soft_v2f64") or
+        al_equal(tgt, "rt_fma_soft_v4f32") or
+        al_equal(tgt, "rt_f32_to_f16") or
+        al_equal(tgt, "rt_f16_widen_v") or
+        al_equal(tgt, "rt_f16_narrow_v")):
         return 0
     elif (al_equal(tgt, "rt_alloc") or
         al_equal(tgt, "rt_alloc_slow") or
@@ -1821,6 +1868,7 @@ def xav_amir_rt_arity(tgt: str) -> int:
         al_equal(tgt, "rt_val_to_i64") or
         al_equal(tgt, "rt_val_to_raw_i64") or
         al_equal(tgt, "rt_neg") or
+        al_equal(tgt, "rt_f16_to_f32") or
         al_equal(tgt, "rt_fbip_reverse") or
         al_equal(tgt, "rt_sb_longjmp") or
         al_equal(tgt, "rt_aead_hw_probe") or

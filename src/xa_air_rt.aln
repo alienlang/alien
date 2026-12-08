@@ -1307,6 +1307,8 @@
     ((equal kind 'fmsub)
      (xa-air-rt-emit1 "fms_" extra "l.fmsub"
        (list (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals))) st))
+    ((equal kind 'f16)
+     (xa-air-rt-emit1 "hf_" (cdr extra) (car extra) (list (car (nth 0 vals))) st))
     ((equal kind 's-byte-at)
      (xa-air-rt-s-byte-at extra (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)) st))
     ((equal kind 's-load-u64)
@@ -2140,6 +2142,10 @@
      (xa-air-rt-eval-args 'fmsub "f64" (list (nth 1 form) (nth 2 form) (nth 3 form)) nil kstk st))
     ((equal hd "f32-fmsub")
      (xa-air-rt-eval-args 'fmsub "f32" (list (nth 1 form) (nth 2 form) (nth 3 form)) nil kstk st))
+    ((equal hd "f16-widen")
+     (xa-air-rt-eval-args 'f16 (cons "l.f16.widen" "f32") (list (nth 1 form)) nil kstk st))
+    ((equal hd "f16-narrow")
+     (xa-air-rt-eval-args 'f16 (cons "l.f16.narrow" "i64") (list (nth 1 form)) nil kstk st))
     (t (xa-air-rt-step-expr-mem hd form kstk st))))
 
 ;; Lowers the if-expression, slice, load, atomic, call and syscall expression ops of xa-air-rt-step-expr.

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 32 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 32 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1929,7 +1929,7 @@ def xa_air_cli_tc_mode():
 # Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 # !caps: (!jit !io !try)
 def xa_air_prep_cmod_opts(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p):
-    return xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_air_cli_tc_mode(), None)
+    return xa_xao_cmod_fp_contract(xa_air_prep_cmod_tc(forms, caps_str, shk, prof, pure, o2, contracts, trace_fn, no_std_hooks_p, xa_air_cli_tc_mode(), None))
 
 # `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
 # instead of reading process argv (so it needs no `!io`), and a non-nil `pre-p` for pre-macro-expanded forms: `t`, or
@@ -2815,35 +2815,64 @@ def xa_w13_st_raises_p(f, needle: str):
     r = xa_try(f)
     return (xa_w13_st_has_p(str(al_at(r, 1)), needle) if (not al_eq(al_at(r, 0), sym("ok"))) else None)
 
-# Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+# Checks that the W13-D instruction shapes reach the size table, encoder and GAS printer.
+def xa_w13_st_mir_forms_p(forms):
+    if (forms is None):
+        return True
+    else:
+        ins = head(forms)
+        return (
+            (
+                (
+                    (xa_w13_st_mir_forms_p(tail(forms)) if (al_len(xa_gas_inst(ins)) > 0) else None)
+                    if pairp(xa_enc_inst_raw(ins, 0, {}, None))
+                    else None
+                )
+                if (xa_inst_size(ins, 0) > 0)
+                else None
+            )
+            if (xa_be_x64_chk_one_inst(ins, 0, None) is None)
+            else None
+        )
+
+# Check MIR integration and ABI layouts; lowered FP16 and signed dot are covered by the end-to-end fixture.
 # !caps: (!io !try)
 def xa_w13_st_be_checks(bad):
-    lmod = tail(xa_air_parse_str(xa_w13_st_src(0)))
-    b0 = (
-        bad
-        if al_truthy(xa_w13_st_raises_p((lambda : xa_be_x64_compile_mod_opts(lmod, {}, xa_cmod_new(), None, True)), "Unsupported AIR-L instruction"))
-        else cons(sym("x64-reject"), bad)
-    )
-    b1 = (
-        b0
-        if al_truthy(xa_w13_st_raises_p((lambda : xa_be_a64_compile_mod_opts(lmod, {}, xa_cmod_new(), None, True)), "Unsupported AIR-L instruction"))
-        else cons(sym("a64-reject"), b0)
-    )
     b2 = (
-        b1
+        bad
         if (al_equal(xa_op_id("vfnmadd231sd-xxx"), 215) and
             al_equal(xa_op_id("pmaddwd-xx"), 217) and
             al_equal(xa_op_id("shufps-xxi"), 221) and
             al_equal(xa_op_id("cmpps-xxi"), 223) and
             al_equal(xa_op_id("vcvtps2ph-xxi"), 226))
-        else cons(sym("mir-names"), b1)
+        else cons(sym("mir-names"), bad)
     )
+    forms = [
+        [215, 15, 8, 2],
+        [216, 2, 9, 12],
+        [217, 10, 1],
+        [218, 11, 3],
+        [219, 2, 12],
+        [220, 13, 8],
+        [221, 0, 15, 221],
+        [222, 15, 14],
+        [223, 8, 9, 3],
+        [224, 9, 15],
+        [225, 10, 2],
+        [226, 15, 8, 0]
+    ]
     b3 = (
         b2
-        if (al_truthy(xa_w13_st_raises_p((lambda : xa_inst_size([217, 0, 1], 0)), "reserved for W13-D")) and
-            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([226, 0, 1, 0], 0, {}, None)), "reserved for W13-D")) and
-            al_truthy(xa_w13_st_raises_p((lambda : xa_gas_inst([215, 0, 1, 2])), "reserved for W13-D")))
-        else cons(sym("mir-reject"), b2)
+        if (al_truthy(xa_w13_st_mir_forms_p(forms)) and
+            pairp(xa_be_x64_chk_one_inst([215, 0, 1], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([217, 0, 16], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([220, 0, 256], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([221, 0, 1, -1], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([223, 0, 1, 3, 4], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst(cons(225, cons(0, 1)), 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([226, 0, 1, 1], 0, None)) and
+            pairp(xa_be_x64_chk_one_inst([227, 0, 1], 0, None)))
+        else cons(sym("mir-shapes"), b2)
     )
     b4 = (
         b3
@@ -3069,9 +3098,9 @@ def xa_w13_st_nils(n, acc):
     else:
         return xa_w13_st_nils(al_wrap((n - 1)), cons(None, acc))
 
-# W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-# clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
-# closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
+# W13 scaffolding selftest: check AIR typing, fail-closed parsing, x86-64 MIR
+# opcode integration, unknown-opcode rejection, and legacy ABI layout conventions.
+# Returns t or raises with the failing labels.
 # !caps: (!io !try)
 def xa_w13_scaffold_selftest():
     bad = xa_w13_st_be_checks(xa_w13_st_air_checks(None))

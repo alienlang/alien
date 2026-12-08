@@ -77,6 +77,22 @@ function xaeDispatchPureTail(bname: unknown, argVals: unknown, genv: unknown): u
     {
       return xaeBF64sqrt(argVals, genv);
     }
+    case sym("f64-fma"):
+    {
+      return xaeBF64Fma(argVals, genv);
+    }
+    case sym("f32-fma"):
+    {
+      return xaeBF32Fma(argVals, genv);
+    }
+    case sym("f16-bits->f32"):
+    {
+      return xaeBF16Widen(argVals, genv);
+    }
+    case sym("f32->f16-bits"):
+    {
+      return xaeBF16Narrow(argVals, genv);
+    }
     case sym("f64<"):
     {
       return xaeBF64Lt(argVals, genv);
@@ -1317,6 +1333,10 @@ function xaeDispatchBuiltinGo(bname: unknown, argVals: unknown, genv: unknown): 
     case sym("string-to-number"):
     case sym("f64->str"):
     case sym("f64sqrt"):
+    case sym("f64-fma"):
+    case sym("f32-fma"):
+    case sym("f16-bits->f32"):
+    case sym("f32->f16-bits"):
     case sym("f64-vec-from-list"):
     case sym("f64-vec-dot"):
     case sym("f64-vec-add"):
@@ -1620,6 +1640,10 @@ export function xaeMakeEnvEx(isChild: boolean): readonly unknown[] {
     sym("f64<"),
     sym("f64>"),
     sym("f64="),
+    sym("f64-fma"),
+    sym("f32-fma"),
+    sym("f16-bits->f32"),
+    sym("f32->f16-bits"),
     sym("pvec-empty"),
     sym("pvecp"),
     sym("pvec-len"),

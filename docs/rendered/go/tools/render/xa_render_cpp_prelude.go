@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 32 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 33 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1316,6 +1316,42 @@ func xarCppScanAltypesLoop(body any, pos any, n any, tset any, acc any) any {
 	}
 }
 
+// Emit typed IEEE floating-point helpers, using the float overload for the binary32 FMA.
+// local
+func xarCppFpxPrelude(used map[any]any) string {
+	return xarCgeMPrelude(
+		used,
+		"al_f64_fma"("inline double al_f64_fma(double a, double b, double c) { return std::fma(a, b, c); }\n"),
+		"al_f32_fma"(
+			"inline double al_f32_fma(double a, double b, double c) {\n",
+			"  return std::fma(static_cast<float>(a), static_cast<float>(b), static_cast<float>(c));\n}\n",
+		),
+		"al_f16_widen"(
+			"inline double al_f16_widen(int64_t h) {\n",
+			"  uint64_t sign = (static_cast<uint64_t>(h) & 0x8000) << 48;\n",
+			"  uint64_t frac = h & 1023;\n",
+			"  unsigned exp = (h >> 10) & 31;\n",
+			"  if (exp == 0) return (sign ? -1.0 : 1.0) * (static_cast<double>(frac) * 0x1p-24);\n",
+			"  if (exp == 31 && frac != 0) frac |= 512; // Quiet, preserving sign and payload.\n",
+			"  return std::bit_cast<double>(sign | (uint64_t(exp == 31 ? 2047 : exp + 1008) << 52) | (frac << 42));\n}\n",
+		),
+		"al_f16_narrow"(
+			"inline int64_t al_f16_narrow(double x) {\n",
+			"  uint32_t bits = std::bit_cast<uint32_t>(static_cast<float>(x));\n",
+			"  uint32_t sign = (bits >> 16) & 0x8000, exp = (bits >> 23) & 255, frac = bits & 0x7fffff;\n",
+			"  if (exp == 255 && frac != 0) return 0x7e00;\n",
+			"  if (exp >= 143) return sign | 0x7c00;\n",
+			"  if (exp < 102) return sign;\n",
+			"  unsigned shift = exp >= 113 ? 13 : 126 - exp;\n",
+			"  uint32_t mant = exp >= 113 ? frac : frac | 0x800000;\n",
+			"  uint32_t base = exp >= 113 ? (exp - 112) << 10 : 0;\n",
+			"  // Add half minus one, plus the retained bit for ties-to-even.\n",
+			"  uint32_t rounded = (mant + ((1u << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;\n",
+			"  return sign | (base + rounded);\n}\n",
+		),
+	)
+}
+
 // Compute transitive helper/type dependencies via single-pass linear scanning and emit the selective C++20 runtime prelude.
 func xarCppRenderPrelude(body any) any {
 	n := alLen(body)
@@ -1438,7 +1474,7 @@ func xarCppRenderPrelude(body any) any {
 	if ((alLen(mapKeys(u8)) == 0) && (alLen(t21) == 0)) {
 		return ""
 	} else {
-		return alCat("// Alien C++20 lightweight runtime declarations\n", xarCppPreludeCode(u8), t21, "\n")
+		return alCat("// Alien C++20 lightweight runtime declarations\n", xarCppPreludeCode(u8), xarCppFpxPrelude(u8), t21, "\n")
 	}
 }
 
@@ -1450,22 +1486,28 @@ func xarCppHasInEither(prelude any, body any, needle any) any {
 // Emit minimal standard C++20 `#include` headers, probing the small prelude before scanning `body`.
 func xarCppRenderIncludes(prelude any, body any) any {
 	needAny := xarStrContainsP(prelude, "std::any")
+	needBit := xarStrContainsP(prelude, "std::bit_cast")
 	needCmath := alOr(
-		xarStrContainsP(prelude, "std::isnan"),
+		xarStrContainsP(prelude, "std::fma"),
 		func() any {
 			return alOr(
-				xarStrContainsP(prelude, "std::sqrt"),
+				xarStrContainsP(prelude, "std::isnan"),
 				func() any {
 					return alOr(
-						xarStrContainsP(prelude, "std::floor"),
+						xarStrContainsP(prelude, "std::sqrt"),
 						func() any {
 							return alOr(
-								xarStrContainsP(prelude, "std::ceil"),
+								xarStrContainsP(prelude, "std::floor"),
 								func() any {
 									return alOr(
-										xarStrContainsP(prelude, "std::round"),
+										xarStrContainsP(prelude, "std::ceil"),
 										func() any {
-											return xarStrContainsP(prelude, "std::fabs")
+											return alOr(
+												xarStrContainsP(prelude, "std::round"),
+												func() any {
+													return xarStrContainsP(prelude, "std::fabs")
+												},
+											)
 										},
 									)
 								},
@@ -1538,7 +1580,7 @@ func xarCppRenderIncludes(prelude any, body any) any {
 			return xarCppHasInEither(prelude, body, "std::same_as")
 		},
 	)
-	return alCat(func() any { if alTruthy(needAny) { return "#include <any>\n" }; return "" }(), func() any { if alTruthy(needCmath) { return "#include <cmath>\n" }; return "" }(), func() any { if alTruthy(needConcepts) { return "#include <concepts>\n" }; return "" }(), func() any { if alTruthy(needCstddef) { return "#include <cstddef>\n" }; return "" }(), "#include <cstdint>\n", "#include <functional>\n", func() any { if alTruthy(needLimits) { return "#include <limits>\n" }; return "" }(), "#include <memory>\n", "#include <optional>\n", func() any { if alTruthy(needStdexcept) { return "#include <stdexcept>\n" }; return "" }(), "#include <string>\n", func() any { if alTruthy(needSv) { return "#include <string_view>\n" }; return "" }(), func() any { if alTruthy(needTuple) { return "#include <tuple>\n" }; return "" }(), func() any { if alTruthy(needTt) { return "#include <type_traits>\n" }; return "" }(), "#include <unordered_map>\n", "#include <utility>\n", "#include <variant>\n", "#include <vector>\n\n")
+	return alCat(func() any { if alTruthy(needAny) { return "#include <any>\n" }; return "" }(), func() any { if alTruthy(needBit) { return "#include <bit>\n" }; return "" }(), func() any { if alTruthy(needCmath) { return "#include <cmath>\n" }; return "" }(), func() any { if alTruthy(needConcepts) { return "#include <concepts>\n" }; return "" }(), func() any { if alTruthy(needCstddef) { return "#include <cstddef>\n" }; return "" }(), "#include <cstdint>\n", "#include <functional>\n", func() any { if alTruthy(needLimits) { return "#include <limits>\n" }; return "" }(), "#include <memory>\n", "#include <optional>\n", func() any { if alTruthy(needStdexcept) { return "#include <stdexcept>\n" }; return "" }(), "#include <string>\n", func() any { if alTruthy(needSv) { return "#include <string_view>\n" }; return "" }(), func() any { if alTruthy(needTuple) { return "#include <tuple>\n" }; return "" }(), func() any { if alTruthy(needTt) { return "#include <type_traits>\n" }; return "" }(), "#include <unordered_map>\n", "#include <utility>\n", "#include <variant>\n", "#include <vector>\n\n")
 }
 
 // Emit the C++20 view summary header comment and optional file-level effect summary.

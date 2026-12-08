@@ -1832,14 +1832,23 @@ fn xa_air_rt_w1d_pvec_part_06() -> Val {
                                         vec![sym("shl"), sym("start"), 3]
                                     ]
                                 ]
+                            ],
+                            vec![
+                                sym("avx"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0]
                             ]
                         ],
                         vec![
                             sym("if"),
-                            vec![sym("or"), vec![sym("=="), sym("has_avx"), 0], vec![sym("<"), sym("m"), 4]],
-                            vec![sym("tailcall"), "rt_w1x_f64_dot_sse", sym("ca"), sym("cb"), sym("m")]
+                            vec![sym("!="), sym("avx"), 0],
+                            vec![
+                                sym("if"),
+                                vec![sym(">="), sym("m"), 4],
+                                vec![sym("tailcall"), "rt_w1x_f64_dot_avx", sym("ca"), sym("cb"), sym("m")]
+                            ]
                         ],
-                        vec![sym("tailcall"), "rt_w1x_f64_dot_avx", sym("ca"), sym("cb"), sym("m")]
+                        vec![sym("tailcall"), "rt_w1x_f64_dot_sse", sym("ca"), sym("cb"), sym("m")]
                     ]
                 ],
                 vec![
@@ -3056,17 +3065,25 @@ fn xa_air_rt_w1d_pvec_part_08() -> Val {
                     sym("x86-64"),
                     vec![
                         sym("if"),
-                        vec![sym(">"), sym("nf"), 0],
                         vec![
-                            sym("tailcall"),
-                            "rt_w1x_f64_axpy_avx",
-                            sym("dp"),
-                            sym("px"),
-                            sym("py"),
-                            sym("nf"),
-                            sym("nu"),
-                            sym("sc"),
-                            sym("res")
+                            sym("!="),
+                            vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0],
+                            0
+                        ],
+                        vec![
+                            sym("if"),
+                            vec![sym(">"), sym("nf"), 0],
+                            vec![
+                                sym("tailcall"),
+                                "rt_w1x_f64_axpy_avx",
+                                sym("dp"),
+                                sym("px"),
+                                sym("py"),
+                                sym("nf"),
+                                sym("nu"),
+                                sym("sc"),
+                                sym("res")
+                            ]
                         ]
                     ],
                     vec![
@@ -3075,7 +3092,7 @@ fn xa_air_rt_w1d_pvec_part_08() -> Val {
                         sym("dp"),
                         sym("px"),
                         sym("py"),
-                        sym("nu"),
+                        vec![sym("+"), vec![sym("shl"), sym("nf"), 2], sym("nu")],
                         sym("sc"),
                         sym("res")
                     ]
@@ -4306,19 +4323,28 @@ fn xa_air_rt_w1d_pvec_part_12() -> Val {
                                     vec![sym("+"), vec![sym("-"), vec![sym("val->i64"), sym("b")], 5], 16],
                                     vec![sym("shl"), sym("start"), 2]
                                 ]
+                            ],
+                            vec![
+                                sym("avx"),
+                                sym("i64"),
+                                vec![sym("load"), sym("i64"), vec![sym("i64->ptr"), vec![sym("sym-addr"), "rt_has_avx2_fma"]], 0]
                             ]
                         ],
                         vec![
                             sym("if"),
-                            vec![sym("and"), vec![sym("!="), sym("has_avx"), 0], vec![sym(">="), sym("m"), 8]],
+                            vec![sym("!="), sym("avx"), 0],
                             vec![
-                                sym("progn"),
+                                sym("if"),
+                                vec![sym(">="), sym("m"), 8],
                                 vec![
-                                    sym("if"),
-                                    vec![sym("!="), sym("dot"), 0],
-                                    vec![sym("tailcall"), "rt_w1x_f32_dot_avx", sym("ca"), sym("cb"), sym("m")]
-                                ],
-                                vec![sym("tailcall"), "rt_w1x_f32_sum_avx", sym("ca"), sym("m")]
+                                    sym("progn"),
+                                    vec![
+                                        sym("if"),
+                                        vec![sym("!="), sym("dot"), 0],
+                                        vec![sym("tailcall"), "rt_w1x_f32_dot_avx", sym("ca"), sym("cb"), sym("m")]
+                                    ],
+                                    vec![sym("tailcall"), "rt_w1x_f32_sum_avx", sym("ca"), sym("m")]
+                                ]
                             ]
                         ],
                         vec![

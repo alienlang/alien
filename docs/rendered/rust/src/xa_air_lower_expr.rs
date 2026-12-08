@@ -3315,12 +3315,15 @@ pub fn xa_air_l_lower_def(def_item: Val, st: Val) -> Val {
 /// Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 /// (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 pub fn xa_air_l_def_fn_attrs(def_item: Val, retcnt: Val) -> Val {
-    let lo = (if (xa_list_len(def_item) > 14) { nth(14, def_item) } else { None });
+    let tag = (if (xa_list_len(def_item) > 14) { nth(14, def_item) } else { None });
+    let fast = (pairp(tag) && al_eq(head(tag), sym("fp-contract-fast")));
+    let lo = (if al_truthy(&(fast)) { tail(tag) } else { tag });
     let a0 = (if al_eq(lo, sym("no-vec")) { vec!["loop-opt", "no-loop-vec"] } else { (if al_eq(lo, sym("acr-preempt")) { vec!["loop-opt", "acr-preempt"] } else { (if (!lo.is_none()) { vec!["loop-opt"] } else { None }) }) });
+    let a = (if al_truthy(&(fast)) { cons("fp-contract-fast", a0) } else { a0 });
     if (retcnt < 0) {
-        cons("var-results", a0)
+        cons("var-results", a)
     } else {
-        a0
+        a
     }
 }
 

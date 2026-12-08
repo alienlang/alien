@@ -3769,13 +3769,15 @@ export function xaAirLRccHead(e: unknown): unknown {
 }
 
 /**
- * 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+ * Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
  * (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
  * builtins).
  */
 export function xaAirLRccF64OpClass(hn: unknown, fnSigs: unknown): unknown {
   if (al_truthy(xaSbHasP(hn, fnSigs))) {
     return 0n;
+  } else if ((al_equal(hn, "f64-fma") || al_equal(hn, "f32-fma"))) {
+    return 3n;
   } else if ((al_equal(hn, "f64+") ||
     al_equal(hn, "f64-") ||
     al_equal(hn, "f64*") ||
@@ -3815,30 +3817,36 @@ export function xaAirLRccKnownF64P(e: unknown, fpar: unknown, fnSigs: unknown): 
       return (pairp(rg) && (al_bool((tail(rg) === null)) && al_equal(head(rg), "f64")));
     } else {
       return (
-        al_equal(hn, "f64+") ||
+        al_equal(hn, "f64-fma") ||
         (
-          al_equal(hn, "f64-") ||
+          al_equal(hn, "f32-fma") ||
           (
-            al_equal(hn, "f64*") ||
+            al_equal(hn, "f64+") ||
             (
-              al_equal(hn, "f64/") ||
+              al_equal(hn, "f64-") ||
               (
-                al_equal(hn, "f64sqrt") ||
+                al_equal(hn, "f64*") ||
                 (
-                  al_equal(hn, "f64") ||
+                  al_equal(hn, "f64/") ||
                   (
-                    al_equal(hn, "f64-vec-ref") ||
+                    al_equal(hn, "f64sqrt") ||
                     (
-                      al_equal(hn, "f32-vec-ref") ||
+                      al_equal(hn, "f64") ||
                       (
-                        al_equal(hn, "f64-vec-dot") ||
+                        al_equal(hn, "f64-vec-ref") ||
                         (
-                          al_equal(hn, "ffi-read-f64") ||
+                          al_equal(hn, "f32-vec-ref") ||
                           (
-                            al_equal(hn, "ffi-read-f32") ||
+                            al_equal(hn, "f64-vec-dot") ||
                             (
-                              al_equal(hn, "ffi-f64-dot-ptr") ||
-                              (al_equal(hn, "f32-vec-dot") || al_equal(hn, "f32-vec-dot-at"))
+                              al_equal(hn, "ffi-read-f64") ||
+                              (
+                                al_equal(hn, "ffi-read-f32") ||
+                                (
+                                  al_equal(hn, "ffi-f64-dot-ptr") ||
+                                  (al_equal(hn, "f32-vec-dot") || al_equal(hn, "f32-vec-dot-at"))
+                                )
+                              )
                             )
                           )
                         )
@@ -3950,6 +3958,8 @@ export function xaAirLRccPushF64Args(args: unknown, cls: unknown, fpar: unknown,
         stk
       )
     );
+  } else if (((cls === 3n) && (xaListLen(args) === 3n))) {
+    return xaAirLRccPushNoneCtx(args, sym("f64"), stk);
   } else if (((cls === 1n) && pairp(args) && (tail(args) === null))) {
     return cons(cons(head(args), sym("f64")), stk);
   } else {
@@ -4734,11 +4744,22 @@ export function xaAirLScanCmod(cmod0: unknown, topFn: unknown, extSigs: unknown)
  * else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
  */
 export function xaAirLLoopOptApply(sd: unknown, cmod: unknown): unknown {
-  if ((!al_truthy(xaCmodO2P(cmod)))) {
-    return sd;
+  const lo = (
+    al_truthy(xaCmodO2P(cmod))
+      ? (al_truthy(xaCmodAcrPreemptP(cmod)) ? sym("acr-preempt") : true)
+      : null
+  );
+  const fast = al_equal(xaCmodFpContractKey(cmod), "fp-contract=fast");
+  if ((al_truthy(lo) || al_truthy(fast))) {
+    return cons(
+      nth(0n, sd),
+      cons(
+        xaAirLLoopOptDefs(nth(1n, sd), (al_truthy(fast) ? cons(sym("fp-contract-fast"), lo) : lo), null),
+        tail(tail(sd))
+      )
+    );
   } else {
-    const tag = (al_truthy(xaCmodAcrPreemptP(cmod)) ? sym("acr-preempt") : true);
-    return cons(nth(0n, sd), cons(xaAirLLoopOptDefs(nth(1n, sd), tag, null), tail(tail(sd))));
+    return sd;
   }
 }
 

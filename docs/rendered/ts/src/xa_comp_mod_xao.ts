@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 160 fns, 0 structs | 9 effectful]
+// [Alien pure view (ts) | 161 fns, 0 structs | 9 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -45,6 +45,11 @@ function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte coun
 function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROXIMATE: a cut inside a multi-byte character decodes to U+FFFD (JS strings cannot hold raw bytes)
   if (typeof s !== "string") return s.slice(al_idx(i), al_idx(j));
   return new TextDecoder().decode(al_bytes(s).slice(al_idx(i), al_idx(j)));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_mod(a: any, b: any): any { // integer floored modulo: result has the sign of b
   if (typeof a !== "bigint" || typeof b !== "bigint") throw new TypeError("mod expects integer operands");
@@ -722,7 +727,21 @@ export function xaPkBytesLoop(val: unknown, cnt: unknown, acc: unknown): unknown
   }
 }
 
-/** Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string. */
+/** Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order. */
+// local
+function xaPvecChunkBytesLoop(pvec: unknown, plen: unknown, rvec: unknown, rlen: unknown, pi: unknown, ri: unknown, acc: unknown): unknown {
+  if ((pi >= plen)) {
+    return acc;
+  } else {
+    const hasRel = (al_bool((ri < rlen)) && al_bool((pi === al_vec_ref(rvec, ri))));
+    const v = (al_truthy(hasRel) ? al_vec_ref(rvec, al_wrap((ri + 1n))) : al_vec_ref(pvec, pi));
+    const nri = (al_truthy(hasRel) ? al_wrap((ri + 2n)) : ri);
+    const acc1 = ((v < 0n) ? xaZeroBytesLoop((0n - v), acc) : xaPkBytesLoop(v, (v >> 56n), acc));
+    return xaPvecChunkBytesLoop(pvec, plen, rvec, rlen, al_wrap((pi + 1n)), nri, acc1);
+  }
+}
+
+/** Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string. */
 export function xaChunksToBytesLoop(xs: unknown, acc: unknown): unknown {
   if ((xs === null)) {
     if ((acc === null)) {
@@ -734,6 +753,10 @@ export function xaChunksToBytesLoop(xs: unknown, acc: unknown): unknown {
     const ch = head(xs);
     if (stringp(ch)) {
       return xaChunksToBytesLoop(tail(xs), cons(ch, acc));
+    } else if (vecp(ch)) {
+      const pvec = al_at(ch, 0n);
+      const rvec = al_at(ch, 1n);
+      return xaChunksToBytesLoop(tail(xs), xaPvecChunkBytesLoop(pvec, al_len(pvec), rvec, al_len(rvec), 0n, 0n, acc));
     } else if ((ch < 0n)) {
       return xaChunksToBytesLoop(tail(xs), xaZeroBytesLoop((0n - ch), acc));
     } else {

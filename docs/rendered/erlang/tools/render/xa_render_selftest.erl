@@ -1,5 +1,5 @@
-% [Alien pure view (erlang) | 92 fns, 0 structs | 69 effectful]
-% effects: sys-exec=19
+% [Alien pure view (erlang) | 93 fns, 0 structs | 70 effectful]
+% effects: sys-exec=20
 -module(alien_mod).
 -export([xar_st_report/3, xar_exec_file_p/1, xar_trusted_sys_path_p/1, xar_which_loop/2, xar_which_local/1, xar_py310_ok_p/1, xar_which_py_loop/3, xar_which_py/0, xar_which/1, xar_trusted_cached_tool_p/2, xar_cache_dir_safe_p/1, xar_write_tool_cache/3, xar_which_cached/2, xar_td_of/1, xar_skip_td_of/1, xar_skip/3, xar_count_nl/3, xar_skip_count/1, xar_okstr/2, xar_exec_expect/7, xar_exec_expect_ok/7, xar_live_skip_note/2, xar_preflight_td/1, xar_preflight/0, xar_validate_py/1, xar_validate_js/1, xar_validate_ts/1, xar_validate_rust/2, xar_validate_go/1, xar_validate_erl/2, xar_validate_cpp/1, xar_compile_run_cpp/4, xar_st_synthetic_src/0, xar_trim_ws_end/2, xar_trim/1, xar_make_temp_dir/0, xar_rm_temp_dir/1, xar_st_synthetic/1, xar_st_effects_pure_by_default/1, xar_st_mini_alien/1, xar_st_typed_hints/1, xar_st_compact/0, xar_st_contracts/1, xar_st_adt_and_decreases/1, xar_st_security_fixes/1, xar_st_sprint234/1, xar_st_fid_src/0, xar_st_fidelity/1, xar_st_cf_kept/1, xar_st_cf_safe/1, xar_st_compact_fidelity/0, xar_st_mod_scope_and_refinements/1, xar_st_float_src/0, xar_st_float_literals/1, xar_st_float_check/5, xar_st_js_ints/1, xar_st_bytes_case/1, xar_st_shadowing/1, xar_st_thread_last/1, xar_rc_snippets/0, xar_rc_same/2, xar_rc_check/1, xar_rc_check_all/2, xar_rc_corpus_path/0, xar_rc_py_def_names/4, xar_rc_distinct_p/2, xar_st_reader_parity/1, xar_st_render_py/1, xar_st_run_py/5, xar_st_fix3/1, xar_st_sym_case/1, xar_st_docblocks/1, xar_st_go_check_one/3, xar_st_go/1, xar_st_erl/1, xar_st_compact_shadow_kept_p/1, xar_st_containers_and_helpers/1, xar_st_r4_10_match/1, xar_st_render_raises_p/2, xar_st_render_raises_all_p/2, xar_st_else_or_patterns/1, xar_st_r4_11_sem/1, xar_st_rev_parity/1, xar_st_sol_5_compact/0, xar_st_wave2_edge_checks/1]).
 
@@ -2108,7 +2108,11 @@ xar_st_float_literals(Td) ->
         xar_st_m_render(
             forms,
             (py("py"))(js("js"), ts("ts"), rs("rust")),
-            [xar_st_float_check(Td, py, js, ts, rs)]
+            [begin
+                LitsOk = xar_st_float_check(Td, py, js, ts, rs),
+                BuiltinsOk = xar_st_fpx_check(Td),
+                case al_truthy(LitsOk) of true -> BuiltinsOk; false -> nil end
+            end]
         )
     ).
 
@@ -2192,7 +2196,98 @@ xar_st_float_check(Td, Py, Js, Ts, Rs) ->
         end
     ).
 
-%% JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, integer index use, 61-bit fx wrap,
+%% Exercise each float builtin in every supported renderer, and run the double-rounding traps on Node and Python.
+% local
+% !caps: (!io !fs !exec)
+xar_st_fpx_check(Td) ->
+    xar_with_parsed(
+        "float-builtins",
+        forms,
+        ("(def dfma ((a f64) (b f64) (c f64)) -> f64 (f64-fma a b c))\n" ++ "(def sfma ((a f64) (b f64) (c f64)) -> f64 (f32-fma a b c))\n" ++ "(def widen-half ((h i64)) -> f64 (f16-bits->f32 h))\n" ++ "(def narrow-half ((x f64)) -> i64 (f32->f16-bits x))\n" ++ "(def negative-zero-bits () -> i64 (f32->f16-bits -0.0))\n"),
+        xar_st_m_render(
+            forms,
+            (py("py"))(ts("ts"), js("js"), rs("rust"), cpp("cpp"), go("go")),
+            [begin
+                TxtOk = case al_truthy(xar_has_all(py, "from math import fma", "return al_round_f32(s)", "struct.pack('>e', x)")) of
+                    true ->
+                        case al_truthy(xar_has_all(ts, "function al_soft_fma(a: number", "Math.fround", "h: bigint", "return 0x7e00n")) of
+                            true ->
+                                case al_truthy(xar_has_all(rs, "f64::mul_add", "f32::mul_add", "f64::from_bits", "(x as f32).to_bits()")) of
+                                    true ->
+                                        case al_truthy(xar_has_all(cpp, "#include <bit>", "#include <cmath>", "std::fma(static_cast<float>(a)")) of
+                                            true ->
+                                                xar_has_all(
+                                                    go,
+                                                    "import alMath \"math\"",
+                                                    "alMath.FMA",
+                                                    "alMath.Nextafter",
+                                                    "alMath.Float32bits",
+                                                    "alF16Narrow(alNegZero())"
+                                                );
+                                            false -> nil
+                                        end;
+                                    false -> nil
+                                end;
+                            false -> nil
+                        end;
+                    false -> nil
+                end,
+                Nodeb = xar_which_cached("node", Td),
+                Pyb = xar_which_cached("python3", Td),
+                {values, JsOk, JsDet} = xar_exec_expect(
+                    "node",
+                    Nodeb,
+                    [Nodeb, "-"],
+                    (js ++ "\nconsole.log(dfma(1 + 2**-27, 1 - 2**-27, -1) === -(2**-54)\n" ++ "  && sfma(1 + 2**-12, 1 + 2**-12, 2**-80) === 1 + 2**-11 + 2**-23\n" ++ "  && Object.is(widenHalf(0x18000n), -0) && narrowHalf(NaN) === 0x7e00n\n" ++ "  && narrowHalf(1 + 2**-11 + 2**-30) === 0x3c00n);\n"),
+                    "true",
+                    "float-builtins node execution",
+                    xar_path_join(Td, "fpx.js")
+                ),
+                {values, PyOk, PyDet} = xar_exec_expect(
+                    "python3",
+                    Pyb,
+                    [Pyb, "-"],
+                    (py ++ "\nimport math\nassert sfma(1 + 2**-12, 1 + 2**-12, 2**-80) == 1 + 2**-11 + 2**-23\n" ++ "assert math.copysign(1, widen_half(0x18000)) == -1\n" ++ "assert narrow_half(math.nan) == 0x7e00 and narrow_half(1 + 2**-11 + 2**-30) == 0x3c00\n" ++ "print('ok')\n"),
+                    "ok",
+                    "float-builtins python execution",
+                    xar_path_join(Td, "fpx.py")
+                ),
+                PyFma = case (Pyb =:= "") of
+                    true -> "";
+                    false ->
+                        Probe = sys_exec([Pyb, "-c", "from math import fma"], ""),
+                        case (al_car(Probe) =:= 0) of
+                            true -> Pyb;
+                            false -> ""
+                        end
+                end,
+                DfmaOk = xar_exec_expect_ok(
+                    "Python 3.13+ with math.fma",
+                    PyFma,
+                    [PyFma, "-"],
+                    (py ++ "\nassert dfma(1 + 2**-27, 1 - 2**-27, -1) == -2**-54\nprint('ok')\n"),
+                    "ok",
+                    "float-builtins Python f64-fma execution",
+                    xar_path_join(Td, "fpx-f64.py")
+                ),
+                xar_st_report(
+                    "float-builtins",
+                    case al_truthy(TxtOk) of
+                        true ->
+                            case al_truthy(JsOk) of
+                                true ->
+                                    case al_truthy(PyOk) of true -> DfmaOk; false -> nil end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end,
+                    ("mappings=" ++ xar_st_m_tf(TxtOk) ++ "; Python=" ++ PyDet ++ "; Node=" ++ JsDet)
+                )
+            end]
+        )
+    ).
+
+%% JS/TS integers are BigInt: exact beyond 2^53, floored `/` and `mod` on negatives, 61-bit fx wrap,
 %% and mixing an integer with an f64 is an error as in Alien.  Executes the rendered JS with node (SKIP when absent).
 % !caps: (!io !fs !exec)
 xar_st_js_ints(Td) ->

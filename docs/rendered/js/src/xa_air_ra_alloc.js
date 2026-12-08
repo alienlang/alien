@@ -3198,19 +3198,19 @@ function xaAirRaRangesKeepAcross(ps, rs, acc) {
  * raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
  * never stay in registers across a cold safepoint).
  */
-function xaAirRaSaveAssign(ents, gcBase, rawBase, kv, kr, acc) {
+function xaAirRaSaveAssign(ents, countedP, gcBase, rawBase, kv, kr, acc) {
   if ((ents === null)) {
     return [reverse(acc), kv, kr];
   } else {
     const ent = head(ents);
     const loc = nth(1n, ent);
     const rk = nth(2n, ent);
-    if (al_eq(rk, sym("val"))) {
-      return xaAirRaSaveAssign(tail(ents), gcBase, rawBase, al_wrap((kv + 1n)), kr, cons([loc, [sym("gc-slot"), al_wrap((gcBase + kv))], rk], acc));
+    if ((al_eq(rk, sym("val")) && al_truthy(countedP))) {
+      return xaAirRaSaveAssign(tail(ents), countedP, gcBase, rawBase, al_wrap((kv + 1n)), kr, cons([loc, [sym("gc-slot"), al_wrap((gcBase + kv))], rk], acc));
     } else if (al_eq(rk, sym("simd"))) {
       throw new Error(("air-ra: SIMD register live across a cold safepoint: " + loc));
     } else {
-      return xaAirRaSaveAssign(tail(ents), gcBase, rawBase, kv, al_wrap((kr + 1n)), cons([loc, [sym("raw-slot"), al_wrap((rawBase + kr))], rk], acc));
+      return xaAirRaSaveAssign(tail(ents), countedP, gcBase, rawBase, kv, al_wrap((kr + 1n)), cons([loc, [sym("raw-slot"), al_wrap((rawBase + kr))], rk], acc));
     }
   }
 }
@@ -3219,16 +3219,16 @@ function xaAirRaSaveAssign(ents, gcBase, rawBase, kv, kr, acc) {
  * Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
  * `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
  */
-function xaAirRaSavePlanLoop(poss, grp, gcBase, rawBase, kg, kr, acc) {
+function xaAirRaSavePlanLoop(poss, grp, countedP, gcBase, rawBase, kg, kr, acc) {
   if ((poss === null)) {
     return [reverse(acc), kg, kr];
   } else {
     const ents = (grp.get(head(poss)) ?? null);
     if ((ents === null)) {
-      return xaAirRaSavePlanLoop(tail(poss), grp, gcBase, rawBase, kg, kr, acc);
+      return xaAirRaSavePlanLoop(tail(poss), grp, countedP, gcBase, rawBase, kg, kr, acc);
     } else {
-      const r = xaAirRaSaveAssign(reverse(ents), gcBase, rawBase, 0n, 0n, null);
-      return xaAirRaSavePlanLoop(tail(poss), grp, gcBase, rawBase, xaAirRaMax2(kg, nth(1n, r)), xaAirRaMax2(kr, nth(2n, r)), cons(cons(head(poss), nth(0n, r)), acc));
+      const r = xaAirRaSaveAssign(reverse(ents), countedP, gcBase, rawBase, 0n, 0n, null);
+      return xaAirRaSavePlanLoop(tail(poss), grp, countedP, gcBase, rawBase, xaAirRaMax2(kg, nth(1n, r)), xaAirRaMax2(kr, nth(2n, r)), cons(cons(head(poss), nth(0n, r)), acc));
     }
   }
 }
@@ -3237,7 +3237,7 @@ function xaAirRaSavePlanLoop(poss, grp, gcBase, rawBase, kg, kr, acc) {
  * Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
  * first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
  */
-function xaAirRaBuildSavePlan(csps, ivs, locMap, target, gcBase, rawBase) {
+function xaAirRaBuildSavePlan(csps, ivs, locMap, target, countedP, gcBase, rawBase) {
   if ((csps === null)) {
     return [null, 0n, 0n];
   } else {
@@ -3245,7 +3245,7 @@ function xaAirRaBuildSavePlan(csps, ivs, locMap, target, gcBase, rawBase) {
     if ((al_len(grp) === 0n)) {
       return [null, 0n, 0n];
     } else {
-      return xaAirRaSavePlanLoop(csps, grp, gcBase, rawBase, 0n, 0n, null);
+      return xaAirRaSavePlanLoop(csps, grp, countedP, gcBase, rawBase, 0n, 0n, null);
     }
   }
 }
@@ -3289,11 +3289,7 @@ function xaAirRaFinalizeFrameAndResLive(mode, mfn, target, order, ivinfo, ivs, l
       : (
         (!(xaAirRaIvinfoSafepoints(ivinfo) === null))
           ? true
-          : (
-            (!(xaAirRaIvinfoCsps(ivinfo) === null))
-              ? true
-              : (al_truthy(hasCatch) ? hasCatch : al_bool((gcNext > 0n)))
-          )
+          : (al_truthy(hasCatch) ? hasCatch : al_bool((gcNext > 0n)))
       )
   );
   const usedM = (
@@ -3308,7 +3304,7 @@ function xaAirRaFinalizeFrameAndResLive(mode, mfn, target, order, ivinfo, ivs, l
   const kRoots = xaListLen(savedRootNames);
   const countedP = al_bool((!(hasSp === null)));
   const kShift = (al_truthy(countedP) ? kRoots : 0n);
-  const splan = xaAirRaBuildSavePlan(xaAirRaIvinfoCsps(ivinfo), ivs, locMap, target, al_wrap((kShift + gcNext)), rawNext);
+  const splan = xaAirRaBuildSavePlan(xaAirRaIvinfoCsps(ivinfo), ivs, locMap, target, countedP, al_wrap((kShift + gcNext)), rawNext);
   const _splanOk = (
     ((!al_truthy(countedP)) && (nth(1n, splan) > 0n))
       ? (() => { throw new Error("air-ra: cold-safepoint GC save slots need a counted frame"); })()

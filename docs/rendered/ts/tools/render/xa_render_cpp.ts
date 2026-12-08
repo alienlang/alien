@@ -470,6 +470,10 @@ export function xarCppHelperNames(): XarStrlist {
     "al_mod",
     "al_shl",
     "al_shr",
+    "al_f64_fma",
+    "al_f32_fma",
+    "al_f16_widen",
+    "al_f16_narrow",
     "al_fx_add",
     "al_fx_sub",
     "al_fx_mul",
@@ -3666,6 +3670,7 @@ export function xarCppRenderBuiltinExpr(expr: unknown, env: unknown, stbl: unkno
       al_bool((!al_truthy(xarCppSpecialHeadP(hn)))) &&
       al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))
     )(xarCppRenderUserCall(hn, args, env, stbl)),
+    xarFpxBuiltinP(hn)(xarCppMCall((xarFpxHelper(hn, n, "cpp") + "("), ")", args, env, stbl)),
     (al_equal(hn, "quote"))((pairp(args) ? xarCppRenderQuote(head(args)) : "nullptr")),
     (al_equal(hn, "quasiquote"))((pairp(args) ? ("al_quasiquote(" + xarCppRenderQq(head(args), env, stbl, 1n) + ")") : "nullptr")),
     "al_unquote"(1n, "unquote"),

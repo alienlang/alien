@@ -3657,7 +3657,9 @@ func xaAirLLowerDef(defItem any, st any) any {
 // Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 // (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 func xaAirLDefFnAttrs(defItem any, retcnt any) any {
-	lo := func() any { if (xaListLen(defItem) > 14) { return nth(14, defItem) }; return nil }()
+	tag := func() any { if (xaListLen(defItem) > 14) { return nth(14, defItem) }; return nil }()
+	fast := (pairp(tag) && alEq(alHead(tag), alSym("fp-contract-fast")))
+	lo := func() any { if alTruthy(fast) { return alTail(tag) }; return tag }()
 	a0 := func() any {
 		if alEq(lo, alSym("no-vec")) {
 			return []any{"loop-opt", "no-loop-vec"}
@@ -3669,10 +3671,11 @@ func xaAirLDefFnAttrs(defItem any, retcnt any) any {
 			return nil
 		}
 	}()
+	a := func() any { if alTruthy(fast) { return alCons("fp-contract-fast", a0) }; return a0 }()
 	if (retcnt < 0) {
-		return alCons("var-results", a0)
+		return alCons("var-results", a)
 	} else {
-		return a0
+		return a
 	}
 }
 

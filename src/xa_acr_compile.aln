@@ -1207,7 +1207,7 @@
                   (cmod0r (xa-air-preintern-data-loop rt-mod-data cmod0c))
                   ;; Bionic pthread_create start: the machine-level tc-r15 trampoline replaces the AIR placeholder.
                   (pswap (xa-obj-x64-android-pthread-swap t (xa-air-mod-funcs rt-mod)))
-                  (rr (xa-obj-x64-compile-fns-td (car pswap) rt-lbl-map rt-dm cmod0r ra-tgt td1 nil))
+                  (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod0r ra-tgt td1))
                   (cmod1 (car rr))
                   (rt-irs (cdr rr))
                   (opt-dm (xa-air-build-data-map-loop opt-data (map)))

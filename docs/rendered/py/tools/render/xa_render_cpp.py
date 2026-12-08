@@ -407,6 +407,10 @@ def xar_cpp_helper_names() -> XarStrlist:
         "al_mod",
         "al_shl",
         "al_shr",
+        "al_f64_fma",
+        "al_f32_fma",
+        "al_f16_widen",
+        "al_f16_narrow",
         "al_fx_add",
         "al_fx_sub",
         "al_fx_mul",
@@ -3262,6 +3266,7 @@ def xar_cpp_render_builtin_expr(expr, env, stbl):
             al_bool((not al_truthy(xar_cpp_special_head_p(hn)))) and
             al_bool((not (xar_env_rmap(env).get(hn) is None)))
         )(xar_cpp_render_user_call(hn, args, env, stbl)),
+        xar_fpx_builtin_p(hn)(xar_cpp_m_call((xar_fpx_helper(hn, n, "cpp") + "("), ")", args, env, stbl)),
         (al_equal(hn, "quote"))((xar_cpp_render_quote(head(args)) if pairp(args) else "nullptr")),
         (al_equal(hn, "quasiquote"))(
             (

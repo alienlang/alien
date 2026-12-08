@@ -485,7 +485,19 @@
     (t
      (xa-pk-bytes-loop (fxshr val 8) (fx- cnt 1) (cons (bytes-byte (fxand val 255)) acc)))))
 
-;; Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
+;; Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order.
+(def- xa-pvec-chunk-bytes-loop (pvec plen rvec rlen pi ri acc)
+  (if (fx>= pi plen)
+    acc
+    (let* ((has-rel (and (fx< ri rlen) (fx= pi (i64-vec-ref rvec ri))))
+           (v (if has-rel (i64-vec-ref rvec (fx+ ri 1)) (i64-vec-ref pvec pi)))
+           (nri (if has-rel (fx+ ri 2) ri))
+           (acc1 (if (< v 0)
+                   (xa-zero-bytes-loop (- 0 v) acc)
+                   (xa-pk-bytes-loop v (fxshr v 56) acc))))
+      (xa-pvec-chunk-bytes-loop pvec plen rvec rlen (fx+ pi 1) nri acc1))))
+
+;; Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
 (def xa-chunks-to-bytes-loop (xs acc)
   (if (null xs)
     (if (null acc) "" (bytes-concat (reverse acc)))
@@ -493,6 +505,10 @@
       (cond
         ((stringp ch)
          (xa-chunks-to-bytes-loop (cdr xs) (cons ch acc)))
+        ((vecp ch)
+         (let ((pvec (at ch 0)) (rvec (at ch 1)))
+           (xa-chunks-to-bytes-loop (cdr xs)
+             (xa-pvec-chunk-bytes-loop pvec (i64-vec-len pvec) rvec (i64-vec-len rvec) 0 0 acc))))
         ((< ch 0)
          (xa-chunks-to-bytes-loop (cdr xs) (xa-zero-bytes-loop (- 0 ch) acc)))
         (t

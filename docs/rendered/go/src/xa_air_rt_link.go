@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -892,6 +892,10 @@ func xaAirRtBcloTableB(m1 any) any {
 			[]any{"i64_popcnt", 1},
 			[]any{"i64_ctz", 1},
 			[]any{"i64_clz", 1},
+			[]any{"f64_fma", 3},
+			[]any{"f32_fma", 3},
+			[]any{"f16_bits_to_f32", 1},
+			[]any{"f32_to_f16_bits", 1},
 			[]any{"vecx_append", 2},
 			[]any{"vecx_push", 2},
 			[]any{"vecx_sub", 3},
@@ -1176,6 +1180,54 @@ func xaAirRtShakeAddCloRef(cname any, acc any) any {
 	}
 }
 
+// Select the exact software fallback by opcode, floating-point lane type and lane count.
+// Scalar operations use one lane; integer vectors and preconditioned 32-byte FMA need no helper.
+func xaAirFpxSoftHelper(op any, lane any, lanes any) any {
+	if alEqual(op, "l.f16.widen") {
+		return "rt_f16_to_f32"
+	} else if alEqual(op, "l.f16.narrow") {
+		return "rt_f32_to_f16"
+	} else if alEqual(op, "v.f16.widen") {
+		return "rt_f16_widen_v"
+	} else if alEqual(op, "v.f16.narrow") {
+		return "rt_f16_narrow_v"
+	} else if alEqual(op, "l.fma") {
+		if alEqual(lane, "f32") {
+			return "rt_fma_soft_f32"
+		} else {
+			return "rt_fma_soft_f64"
+		}
+	} else if alEqual(op, "l.fmsub") {
+		if alEqual(lane, "f32") {
+			return "rt_fmsub_soft_f32"
+		} else {
+			return "rt_fmsub_soft_f64"
+		}
+	} else if alEqual(op, "v.fma") {
+		if alEqual(lane, "f32") {
+			if alEqual(lanes, 4) {
+				return "rt_fma_soft_v4f32"
+			} else if alEqual(lanes, 8) {
+				return nil
+			} else {
+				return "rt_fma_soft_f32"
+			}
+		} else if alEqual(lane, "f64") {
+			if alEqual(lanes, 2) {
+				return "rt_fma_soft_v2f64"
+			} else if alEqual(lanes, 4) {
+				return nil
+			} else {
+				return "rt_fma_soft_f64"
+			}
+		} else {
+			return nil
+		}
+	} else {
+		return nil
+	}
+}
+
 // Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
 func xaAirRtShakeFnRefsInst(ins any, acc any) any {
 	op0 := xaAirInstOp(ins)
@@ -1225,6 +1277,29 @@ func xaAirRtShakeFnRefsInst(ins any, acc any) any {
 		alEqual(op, "l.srem") ||
 		alEqual(op, "l.urem")) {
 		return alCons("rt_div_zero", acc)
+	} else if alTruthy(xaStrIn(
+		op,
+		"l.fma",
+		"l.fmsub",
+		"v.fma",
+		"l.f16.widen",
+		"l.f16.narrow",
+		"v.f16.widen",
+		"v.f16.narrow",
+	)) {
+		ty := nth(1, alHead(xaAirInstDsts(ins)))
+		lane := func() any { if pairp(ty) { return alStr(nth(1, ty)) }; return ty }()
+		lanes := func() any { if pairp(ty) { return nth(2, ty) }; return 1 }()
+		rt := xaAirFpxSoftHelper(op, lane, lanes)
+		if alEqual(op, "v.f16.widen") {
+			return alCons(rt, alCons("rt_f16_to_f32", acc))
+		} else if alEqual(op, "v.f16.narrow") {
+			return alCons(rt, alCons("rt_f32_to_f16", acc))
+		} else if alTruthy(rt) {
+			return alCons(rt, acc)
+		} else {
+			return acc
+		}
 	} else {
 		return acc
 	}
@@ -1450,6 +1525,36 @@ func xaAirRtRawPushLetInits(bs any, stk any) any {
 	}
 }
 
+// Include calls introduced after Alien-S lowering in the raw runtime and template reachability graphs.
+// local
+func xaAirRtRawFpxRefs(hd any, target any, acc any) any {
+	refs := func() any {
+		if alEqual(hd, "fma") {
+			return []any{"rt_fma_soft_f64"}
+		} else if alEqual(hd, "f32-fma") {
+			return []any{"rt_fma_soft_f32"}
+		} else if alEqual(hd, "fmsub") {
+			return []any{"rt_fmsub_soft_f64"}
+		} else if alEqual(hd, "f32-fmsub") {
+			return []any{"rt_fmsub_soft_f32"}
+		} else if alEqual(hd, "f16-widen") {
+			return []any{"rt_f16_to_f32"}
+		} else if alEqual(hd, "f16-narrow") {
+			return []any{"rt_f32_to_f16"}
+		} else if alEqual(hd, "vfma") {
+			return []any{"rt_fma_soft_v2f64", "rt_fma_soft_v4f32"}
+		} else {
+			return nil
+		}
+	}()
+	chain := func() any { if alTruthy(refs) { return xaAirRtTargetChain(target) }; return nil }()
+	if (alTruthy(xaAirRtInListP("x86-64", chain)) || alTruthy(xaAirRtInListP("wasm32", chain))) {
+		return xaRevPrepend(refs, acc)
+	} else {
+		return acc
+	}
+}
+
 // Scans an unlowered Alien-S v2 routine body for callee, data, closure, div-zero, and trap dependencies.
 func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 	if (stk == nil) {
@@ -1475,22 +1580,23 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 			return xaAirRtRawScanBody(alCons(alHead(form), alCons(alTail(form), rem)), target, bcloTbl, acc)
 		} else {
 			hd := xaAirRtKwStr(alHead(form))
+			acc_2 := xaAirRtRawFpxRefs(hd, target, acc)
 			if alEqual(hd, "impl") {
 				branch := xaAirRtPickImpl(alTail(form), target)
 				return xaAirRtRawScanBody(
 					func() any { if (branch == nil) { return rem }; return xaAirRtRawPushList(branch, rem) }(),
 					target,
 					bcloTbl,
-					acc,
+					acc_2,
 				)
 			} else if (alEqual(hd, "let") || alEqual(hd, "let*")) {
 				stk1 := xaAirRtRawPushList(alTail(alTail(form)), rem)
 				stk2 := xaAirRtRawPushLetInits(nth(1, form), stk1)
-				return xaAirRtRawScanBody(stk2, target, bcloTbl, acc)
+				return xaAirRtRawScanBody(stk2, target, bcloTbl, acc_2)
 			} else if alEqual(hd, "let-mv") {
 				stk1 := xaAirRtRawPushList(alTail(alTail(alTail(form))), rem)
 				stk2 := alCons(nth(2, form), stk1)
-				return xaAirRtRawScanBody(stk2, target, bcloTbl, acc)
+				return xaAirRtRawScanBody(stk2, target, bcloTbl, acc_2)
 			} else if (alEqual(hd, "call") ||
 				alEqual(hd, "call-void") ||
 				alEqual(hd, "call-rt") ||
@@ -1501,19 +1607,24 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					stk1,
 					target,
 					bcloTbl,
-					func() any { if stringp(nm) { return alCons(nm, acc) }; return acc }(),
+					func() any { if stringp(nm) { return alCons(nm, acc_2) }; return acc_2 }(),
 				)
 			} else if (alEqual(hd, "call-ext") ||
 				alEqual(hd, "call-ext-raw") ||
 				alEqual(hd, "call-ext-void") ||
 				alEqual(hd, "call-ext-raw-void")) {
-				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(alTail(alTail(form))), rem), target, bcloTbl, acc)
+				return xaAirRtRawScanBody(
+					xaAirRtRawPushList(alTail(alTail(alTail(form))), rem),
+					target,
+					bcloTbl,
+					acc_2,
+				)
 			} else if (alEqual(hd, "call-ext-ty") || alEqual(hd, "call-ext-raw-ty")) {
 				return xaAirRtRawScanBody(
 					xaAirRtRawPushList(alTail(alTail(alTail(alTail(form)))), rem),
 					target,
 					bcloTbl,
-					acc,
+					acc_2,
 				)
 			} else if (alEqual(hd, "sys") || alEqual(hd, "sys-void")) {
 				stk1 := xaAirRtRawPushList(alTail(alTail(form)), rem)
@@ -1522,10 +1633,10 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 						stk1,
 						target,
 						bcloTbl,
-						alCons(xaAirRtSysPalName(xaAirRtLblStr(nth(1, form))), acc),
+						alCons(xaAirRtSysPalName(xaAirRtLblStr(nth(1, form))), acc_2),
 					)
 				} else {
-					return xaAirRtRawScanBody(stk1, target, bcloTbl, acc)
+					return xaAirRtRawScanBody(stk1, target, bcloTbl, acc_2)
 				}
 			} else if (alEqual(hd, "sym-addr") || alEqual(hd, "data") || alEqual(hd, "sym")) {
 				nm := xaAirRtLblStr(nth(1, form))
@@ -1533,21 +1644,21 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					rem,
 					target,
 					bcloTbl,
-					func() any { if stringp(nm) { return alCons(nm, acc) }; return acc }(),
+					func() any { if stringp(nm) { return alCons(nm, acc_2) }; return acc_2 }(),
 				)
 			} else if (alEqual(hd, "call-clo") || alEqual(hd, "tailcall-clo")) {
 				return xaAirRtRawScanBody(
 					xaAirRtRawPushList(alTail(form), rem),
 					target,
 					bcloTbl,
-					alCons("rt_call_clo", acc),
+					alCons("rt_call_clo", acc_2),
 				)
 			} else if (alEqual(hd, "sdiv") || alEqual(hd, "udiv") || alEqual(hd, "srem") || alEqual(hd, "urem")) {
 				return xaAirRtRawScanBody(
 					xaAirRtRawPushList(alTail(form), rem),
 					target,
 					bcloTbl,
-					alCons("rt_div_zero", acc),
+					alCons("rt_div_zero", acc_2),
 				)
 			} else if (alEqual(hd, "xa-s-byte-at") ||
 				alEqual(hd, "xa-s-load-u64") ||
@@ -1562,7 +1673,7 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					xaAirRtRawPushList(alTail(alTail(form)), rem),
 					target,
 					bcloTbl,
-					alCons("rt_prim_oob", acc),
+					alCons("rt_prim_oob", acc_2),
 				)
 			} else if (alEqual(hd, "xa-s-load-w") || alEqual(hd, "xa-s-put-w")) {
 				mode := xaAirRtKwStr(nth(3, form))
@@ -1572,7 +1683,7 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					xaAirRtRawPushList(argsRem, rem),
 					target,
 					bcloTbl,
-					func() any { if (alEqual(mode, "none") && (alEqual(hd, "xa-s-load-w") || (w == 8))) { return acc }; return alCons("rt_prim_oob", acc) }(),
+					func() any { if (alEqual(mode, "none") && (alEqual(hd, "xa-s-load-w") || (w == 8))) { return acc_2 }; return alCons("rt_prim_oob", acc_2) }(),
 				)
 			} else if (alEqual(hd, "xa-s-call-leaf") || alEqual(hd, "xa-s-call-leaf-sync")) {
 				nm := xaAirRtLblStr(nth(1, form))
@@ -1580,7 +1691,7 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					xaAirRtRawPushList(alTail(alTail(form)), rem),
 					target,
 					bcloTbl,
-					func() any { if stringp(nm) { return alCons(nm, acc) }; return acc }(),
+					func() any { if stringp(nm) { return alCons(nm, acc_2) }; return acc_2 }(),
 				)
 			} else if alEqual(hd, "trap") {
 				kind := xaAirRtKwStr(nth(1, form))
@@ -1588,10 +1699,10 @@ func xaAirRtRawScanBody(stk any, target any, bcloTbl any, acc any) any {
 					rem,
 					target,
 					bcloTbl,
-					alCons(func() any { if alEqual(kind, "user") { return "rt_b_error" }; return xaAirRtTrapLabel(kind) }(), acc),
+					alCons(func() any { if alEqual(kind, "user") { return "rt_b_error" }; return xaAirRtTrapLabel(kind) }(), acc_2),
 				)
 			} else {
-				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, acc)
+				return xaAirRtRawScanBody(xaAirRtRawPushList(alTail(form), rem), target, bcloTbl, acc_2)
 			}
 		}
 	}
@@ -2075,6 +2186,27 @@ func xaAirRtFullRawAndLblMapFor(target any) any {
 // Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
 func xaAirRtFullRawAndLblMap() any {
 	return xaAirRtFullRawAndLblMapFor("x86-64")
+}
+
+// Analyze feature preconditions over the entire x86-64 runtime, never an individually compiled routine.
+func xaAirRtFpreTable() any {
+	return xaBeX64FpxPreconds(alHead(xaAirRtFullModAndLblMap("x86-64")))
+}
+
+// Give raw backend regression fixtures the same exact numeric leaves as the production runtime.
+func xaAirRtLinkFixture(user any) any {
+	rt := xaAirRtFullModAndLblMap("x86-64")
+	fns := xaAirModFuncs(alHead(rt))
+	maps := xaAirRtShakeBuildRtMaps(fns, map[any]any{}, map[any]any{}, nil)
+	roots := xaAirRtShakeScanModFns(xaAirModFuncs(user), nil)
+	live := xaAirRtShakeWorklist(roots, map[any]any{}, nth(1, maps), alHead(maps))
+	kept := xaAirLFixEffectsOpts(xaAirRtShakeFilterFns(fns, live, nil), true)
+	return alCons(xaAirMkMod(
+		xaAirModName(user),
+		xaAirModData(user),
+		xaAppendFast(xaAirModFuncs(user), kept),
+		xaAirModAttrs(user),
+	), alTail(rt))
 }
 
 // Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
@@ -2647,6 +2779,7 @@ func xaAirRtJitSymsFrom(lmap any) any {
 		"rt_rl_stdin_poison",
 		"rt_proc_tab",
 		"rt_has_avx2_fma",
+		"rt_has_f16c",
 		"rt_has_sha_ni",
 		"rt_has_sse42",
 		"rt_mmap_tab",
@@ -2659,6 +2792,26 @@ func xaAirRtJitSymsFrom(lmap any) any {
 // Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
 func xaAirRtJitSyms() any {
 	return xaAirRtJitSymsFrom(xaAirRtFullFnLblMap())
+}
+
+// Exclude closed-entry x64 routines from the JIT address table; only guarded runtime callers may reach them.
+func xaAirRtJitSymsX64(lmap any, p any) any {
+	return xaAirRtJitDropFpre(xaAirRtJitSymsFrom(lmap), p, nil)
+}
+
+// Preserve export ordering while omitting entries that depend on an incoming feature proof.
+// local
+func xaAirRtJitDropFpre(names any, p any, rev any) any {
+	if (names == nil) {
+		return reverse(rev)
+	} else {
+		nm := alHead(names)
+		return xaAirRtJitDropFpre(
+			alTail(names),
+			p,
+			func() any { if alTruthy(xaSbGetVal(nm, p)) { return rev }; return alCons(nm, rev) }(),
+		)
+	}
 }
 
 // Tests whether a symbol references any JIT or sandbox runtime entry point or closure.

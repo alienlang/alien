@@ -2935,6 +2935,16 @@ function xrtWave1CoreJobs(repo, needCd, wd, selfExe, scriptPath, envS, envM5b) {
     xrtMkJob(sym("temp-cmd"), "avx2-wide-map", "", [repo, needCd, "avx2wide", xrtAlnScript(repo, "tests/compiler/avx2_wide_map_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "w13c-wproof-airl", "", [repo, needCd, "w13cwp", xrtAlnScript(repo, "tests/compiler/w13c_wproof_airl_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "w13c-abi-entry", "", [repo, needCd, "w13cae", xrtAlnScript(repo, "tests/compiler/w13c_abi_entry_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13d-sdot", "", [repo, needCd, "w13dsdot", xrtAlnScript(repo, "tests/compiler/w13d_sdot_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13d-builtins", "", [repo, needCd, "w13dbi", xrtAlnScript(repo, "tests/compiler/w13d_builtins_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13d-contract", "", [repo, needCd, "w13dfpc", xrtAlnScript(repo, "tests/compiler/w13d_contract_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "w13d-fpre-verify", "", [
+      repo,
+      needCd,
+      "w13dfpre",
+      xrtAlnScript(repo, "tests/compiler/w13d_fpre_verify_test.aln", null),
+      envS
+    ]),
     xrtMkJob(sym("temp-cmd"), "p12-typefacts", "", [
       repo,
       needCd,

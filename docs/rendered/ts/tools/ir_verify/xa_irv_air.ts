@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 165 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -230,14 +230,22 @@ export function xavAirFnHasAllocEffP(attrs: unknown): boolean {
   }
 }
 
-/** Parse type form -> canonical string ("ptr", "val", "i64", ..., or "vec") */
+/** Parse type forms, preserving lane type and count for vector operations with mixed shapes. */
 export function xavAirTypeStr(ty: unknown): string {
-  if (symbolp(ty)) {
-    return al_str(ty);
-  } else if (stringp(ty)) {
-    return stringDowncase(ty);
-  } else if ((pairp(ty) && (al_equal(xavAirId(head(ty)), "v") || al_equal(xavAirId(head(ty)), "vec")))) {
-    return "vec";
+  if ((symbolp(ty) || stringp(ty))) {
+    const s = (symbolp(ty) ? al_str(ty) : stringDowncase(ty));
+    if (al_truthy(xavAirVecTyP(s))) {
+      return "unknown";
+    } else {
+      return s;
+    }
+  } else if ((pairp(ty) &&
+    (xavListLen(ty) === 3n) &&
+    (al_equal(xavAirId(head(ty)), "v") || al_equal(xavAirId(head(ty)), "vec")) &&
+    al_truthy(xavAirTyInP(xavAirId(nth(1n, ty)), "scalar")) &&
+    al_truthy(fixnump(nth(2n, ty))) &&
+    (nth(2n, ty) > 0n))) {
+    return ("vec:" + xavAirId(nth(1n, ty)) + ":" + al_str(nth(2n, ty)));
   } else {
     return "unknown";
   }
@@ -1565,6 +1573,11 @@ export function xavAirOpRows(): readonly unknown[] {
     ["v.max", 2n, 2n, null],
     ["v.div", 2n, 2n, null],
     ["v.sqrt", 1n, 1n, null],
+    ["v.sdot", 3n, 3n, null],
+    ["v.f16.widen", 2n, 2n, null],
+    ["v.f16.narrow", 2n, 2n, null],
+    ["l.f16.widen", 1n, 1n, null],
+    ["l.f16.narrow", 1n, 1n, null],
     ["v.or", 2n, 2n, null],
     ["v.and", 2n, 2n, null],
     ["v.xor", 2n, 2n, null],
@@ -2134,32 +2147,46 @@ export function xavAirVarOpndP(x: unknown): boolean {
   return (symbolp(x) && (al_bool((!(x === null))) && al_bool((!(al_eq(x, true))))));
 }
 
-/**
- * Canonical AIR value types: the scalars of xa-air-scalar-type-bytes plus "vec", which xav-air-type-str folds every
- * (v ELEM LANES) SIMD type to.
- */
+/** Recognize canonical lane-typed vectors, excluding malformed vector type forms. */
+// local
+function xavAirVecTyP(ty: unknown): boolean {
+  return (stringp(ty) ? xavStrStartsWithP(ty, "vec:") : null);
+}
+
+/** Canonical AIR value types: scalar machine types, boxed values, pointers and lane-typed vectors. */
 export function xavAirValidTyP(ty: unknown): boolean {
   return (
-    stringp(ty) &&
-    (
-      al_equal(ty, "val") ||
-      (
-        al_equal(ty, "ptr") ||
-        (
-          al_equal(ty, "i64") ||
-          (
-            al_equal(ty, "i32") ||
-            (
-              al_equal(ty, "i16") ||
-              (
-                al_equal(ty, "i8") ||
-                (al_equal(ty, "b1") || (al_equal(ty, "f64") || (al_equal(ty, "f32") || al_equal(ty, "vec"))))
+    stringp(ty)
+      ? (
+        al_equal(ty, "val")
+          ? true
+          : (
+            al_equal(ty, "ptr")
+              ? true
+              : (
+                al_equal(ty, "i64")
+                  ? true
+                  : (
+                    al_equal(ty, "i32")
+                      ? true
+                      : (
+                        al_equal(ty, "i16")
+                          ? true
+                          : (
+                            al_equal(ty, "i8")
+                              ? true
+                              : (
+                                al_equal(ty, "b1")
+                                  ? true
+                                  : (al_equal(ty, "f64") ? true : (al_equal(ty, "f32") ? true : xavAirVecTyP(ty)))
+                              )
+                          )
+                      )
+                  )
               )
-            )
           )
-        )
       )
-    )
+      : null
   );
 }
 
@@ -2191,6 +2218,8 @@ export function xavAirBitcastBytes(ty: unknown): bigint {
 export function xavAirTyInP(ty: unknown, cls: string): boolean {
   if ((!stringp(ty))) {
     return null;
+  } else if (al_equal(cls, "vec")) {
+    return xavAirVecTyP(ty);
   } else if (al_equal(cls, "raw-int")) {
     return xavAirRawIntTyP(ty);
   } else if (al_equal(cls, "float")) {
@@ -2745,7 +2774,7 @@ export function xavAirMemValueErr(dsts: XaiStrPairList, op: string, mty: string,
   if (al_truthy(xavAirMemLoadOpP(op))) {
     if ((!(pairp(dsts) && (tail(dsts) === null)))) {
       return (op + " requires exactly 1 destination");
-    } else if ((al_equal(op, "v.load") && (!(al_equal(d0, "vec"))))) {
+    } else if ((al_equal(op, "v.load") && (!al_truthy(xavAirVecTyP(d0))))) {
       return "v.load must produce a vec destination";
     } else if ((!(al_equal(d0, mty)))) {
       return (op + " destination type " + xavAirTyName(d0) + " mismatches (type " + mty + ")");
@@ -2779,7 +2808,7 @@ export function xavAirMemValueErr(dsts: XaiStrPairList, op: string, mty: string,
     return al_or(
       xavAirNoDstErr(dsts, op),
       () => al_or(
-        (al_equal(mty, "vec") ? null : "v.store (type T) must be a vector type"),
+        (al_truthy(xavAirVecTyP(mty)) ? null : "v.store (type T) must be a vector type"),
         () => xavAirOpndInErr(xavAirNthOpnd(rem, 2n), "vec", valTy, "v.store value")
       )
     );
@@ -3249,10 +3278,52 @@ export function xavAirHTypingErr(dsts: XaiStrPairList, op: string, args: unknown
   }
 }
 
-/**
- * Typing of the SIMD ops (xa-air-v-check-inst-typing) with every (v ELEM LANES) type folded to "vec": vector
- * operands and destinations, scalar lanes in and out, and an i64 movemask; no lane is ever a val or ptr.
- */
+/** Check the mixed-shape signed dot and binary16 forms without relying on a compiler-side type check. */
+// local
+function xavAirFpxTypingErr(dsts: XaiStrPairList, op: string, args: unknown, valTy: XaiStrStrMap): string | null {
+  const a = xavAirNthOpnd(args, 0n);
+  const b = xavAirNthOpnd(args, 1n);
+  const ty = xavAirOpndTy(b, valTy);
+  if (al_equal(op, "l.f16.widen")) {
+    return al_or(xavAirDst1Err(dsts, "f32", op), () => xavAirOpndInErr(a, "i64", valTy, op));
+  } else if (al_equal(op, "l.f16.narrow")) {
+    return al_or(xavAirDst1Err(dsts, "i64", op), () => xavAirOpndInErr(a, "f32", valTy, op));
+  } else if (al_equal(op, "v.f16.widen")) {
+    return al_or(
+      xavAirDst1Err(dsts, "vec:f32:4", op),
+      () => al_or(
+        xavAirOpndInErr(a, "vec:i16:8", valTy, op),
+        () => (
+          (al_truthy(xavAirIntImmP(b)) &&
+            (xavListLen(b) === 2n) &&
+            (al_equal(nth(1n, b), 0n) || al_equal(nth(1n, b), 1n)))
+            ? null
+            : "v.f16.widen requires an (i 0) or (i 1) half selector"
+        )
+      )
+    );
+  } else if (al_equal(op, "v.f16.narrow")) {
+    return al_or(
+      xavAirDst1Err(dsts, "vec:i16:8", op),
+      () => xavAirOpndsInErr(args, "vec:f32:4", valTy, op, 0n)
+    );
+  } else {
+    return al_or(
+      xavAirDst1Err(dsts, "vec:i32:4", op),
+      () => al_or(
+        xavAirOpndInErr(a, "vec:i32:4", valTy, op),
+        () => (
+          ((al_equal(ty, "vec:i16:8") || al_equal(ty, "vec:i8:16")) &&
+            al_equal(ty, xavAirOpndTy(xavAirNthOpnd(args, 2n), valTy)))
+            ? null
+            : "v.sdot requires matching i8x16 or i16x8 operands"
+        )
+      )
+    );
+  }
+}
+
+/** Typing of the SIMD ops: vector operands and destinations, scalar lanes in and out, and an i64 movemask. */
 export function xavAirVTypingErr(dsts: XaiStrPairList, op: string, args: unknown, valTy: XaiStrStrMap): string | null {
   const mty = xavAirLeadTy(args);
   const rem = xavAirAfterTy(args);
@@ -3287,7 +3358,7 @@ export function xavAirVTypingErr(dsts: XaiStrPairList, op: string, args: unknown
       () => xavAirOpndInErr(xavAirNthOpnd(rem, 0n), "vec", valTy, "v.movemask operand")
     );
   } else if (al_equal(op, "v.extract")) {
-    if ((!(stringp(mty) && (al_equal(mty, "vec") || al_truthy(xavAirTyInP(mty, "scalar")))))) {
+    if ((!(stringp(mty) && (al_truthy(xavAirVecTyP(mty)) || al_truthy(xavAirTyInP(mty, "scalar")))))) {
       return "v.extract needs a leading lane or vector (type T)";
     } else if ((!(pairp(dsts) && (tail(dsts) === null) && al_equal(d0, mty)))) {
       return "v.extract needs one destination of its (type T)";
@@ -3490,6 +3561,12 @@ export function xavAirOpTypingErr(dsts: XaiStrPairList, op: string, args: unknow
     return xavAirCallTypingErr(dsts, op, args, valTy, sigm);
   } else if (al_equal(op, "h.clo.new")) {
     return al_or(xavAirHTypingErr(dsts, op, args, valTy), () => xavAirCloNewErr(args, valTy, sigm, bclos));
+  } else if ((al_equal(op, "v.sdot") ||
+    al_equal(op, "v.f16.widen") ||
+    al_equal(op, "v.f16.narrow") ||
+    al_equal(op, "l.f16.widen") ||
+    al_equal(op, "l.f16.narrow"))) {
+    return xavAirFpxTypingErr(dsts, op, args, valTy);
   } else if (al_truthy(xavAirOpFamilyP(op, "v."))) {
     return xavAirVTypingErr(dsts, op, args, valTy);
   } else if (al_truthy(xavAirOpFamilyP(op, "h."))) {

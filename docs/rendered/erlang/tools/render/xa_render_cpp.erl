@@ -456,6 +456,10 @@ xar_cpp_helper_names() ->
         "al_mod",
         "al_shl",
         "al_shr",
+        "al_f64_fma",
+        "al_f32_fma",
+        "al_f16_widen",
+        "al_f16_narrow",
         "al_fx_add",
         "al_fx_sub",
         "al_fx_mul",
@@ -4007,6 +4011,7 @@ xar_cpp_render_builtin_expr(Expr, Env, Stbl) ->
         ((Hn =:= "__xar_t21_vecop"))(xar_t21_render_cpp(Args, Env, Stbl)),
         (((not al_truthy(xar_cpp_special_head_p(Hn))) andalso
             (not al_null(maps:get(Hn, xar_env_rmap(Env), nil)))))(xar_cpp_render_user_call(Hn, Args, Env, Stbl)),
+        (xar_fpx_builtin_p(Hn))(xar_cpp_m_call((xar_fpx_helper(Hn, N, "cpp") ++ "("), ")", Args, Env, Stbl)),
         ((Hn =:= "quote"))(case (is_list(Args) andalso Args =/= []) of
             true -> xar_cpp_render_quote(al_car(Args));
             false -> "nullptr"

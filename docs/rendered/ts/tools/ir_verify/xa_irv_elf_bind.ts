@@ -76,28 +76,31 @@ function xavElfSmall64(s: string, off: bigint): bigint {
 function xavElfLoad2P(s: string, ph: bigint, flags: bigint, off: bigint, filesz: bigint, memsz: bigint): boolean {
   const addr = al_wrap((4194304n + off));
   return (
-    al_bool((filesz >= 0n)) &&
+    al_bool((off >= 0n)) &&
     (
-      al_bool((memsz >= filesz)) &&
+      al_bool((filesz >= 0n)) &&
       (
-        al_bool((off <= al_len(s))) &&
+        al_bool((memsz >= filesz)) &&
         (
-          al_bool((filesz <= al_wrap((al_len(s) - off)))) &&
+          al_bool((off <= al_len(s))) &&
           (
-            al_bool((xavElfLe(s, ph, 4n, 0n, 0n) === 1n)) &&
+            al_bool((filesz <= al_wrap((al_len(s) - off)))) &&
             (
-              al_bool((xavElfLe(s, al_wrap((ph + 4n)), 4n, 0n, 0n) === flags)) &&
+              al_bool((xavElfLe(s, ph, 4n, 0n, 0n) === 1n)) &&
               (
-                al_bool((xavElfSmall64(s, al_wrap((ph + 8n))) === off)) &&
+                al_bool((xavElfLe(s, al_wrap((ph + 4n)), 4n, 0n, 0n) === flags)) &&
                 (
-                  al_bool((xavElfSmall64(s, al_wrap((ph + 16n))) === addr)) &&
+                  al_bool((xavElfSmall64(s, al_wrap((ph + 8n))) === off)) &&
                   (
-                    al_bool((xavElfSmall64(s, al_wrap((ph + 24n))) === addr)) &&
+                    al_bool((xavElfSmall64(s, al_wrap((ph + 16n))) === addr)) &&
                     (
-                      al_bool((xavElfSmall64(s, al_wrap((ph + 32n))) === filesz)) &&
+                      al_bool((xavElfSmall64(s, al_wrap((ph + 24n))) === addr)) &&
                       (
-                        al_bool((xavElfSmall64(s, al_wrap((ph + 40n))) === memsz)) &&
-                        al_bool((xavElfSmall64(s, al_wrap((ph + 48n))) === 4096n))
+                        al_bool((xavElfSmall64(s, al_wrap((ph + 32n))) === filesz)) &&
+                        (
+                          al_bool((xavElfSmall64(s, al_wrap((ph + 40n))) === memsz)) &&
+                          al_bool((xavElfSmall64(s, al_wrap((ph + 48n))) === 4096n))
+                        )
                       )
                     )
                   )
@@ -179,6 +182,8 @@ export function xavElfImageLayout(s: string): readonly unknown[] {
       (entry < al_wrap((4194304n + textEnd))) &&
       al_truthy(xavElfLoad2P(s, 64n, 5n, 0n, textEnd, textEnd)) &&
       al_truthy(xavElfLoad2P(s, 120n, 6n, dataOff, dataFilesz, dataMemsz)) &&
+      al_truthy(xavElfZeroP(s, 8n, 16n)) &&
+      al_truthy(xavElfZeroP(s, 176n, 192n)) &&
       al_truthy(xavElfZeroP(s, textEnd, dataOff)))) {
       return [textEnd, dataOff, dataFilesz, dataMemsz, entry];
     } else {
@@ -494,7 +499,9 @@ export function xavElfBindForm(elf: string, form0: unknown, comp: string, td: st
       ]
       : form0
   );
-  if ((head(xavElfPackedLayout(elf)) === 0n)) {
+  if ((pairp(ri) && (xavListLen(form0) === 6n))) {
+    return "rt-air-v1 requires linked-image verification, not packed ELF binding";
+  } else if ((head(xavElfPackedLayout(elf)) === 0n)) {
     return "unsupported ELF layout (expected closed packed x86-64 ELF)";
   } else if ((!(pairp(form0) &&
     pairp(ri) &&

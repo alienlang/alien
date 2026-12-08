@@ -3830,7 +3830,7 @@ def xav_air_neg_expected_group_06() -> XaiStrPairList:
             "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
         ),
         cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..214: 182"),
+        cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..226: 182"),
         cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         cons(
             "air-mir-neg-w10-nhr-wrong-slot",
@@ -5435,22 +5435,26 @@ def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
     else:
         return xav_st_v2_dump_err(rt_tbls)
 
-# Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
-# form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
+# Dump-only mode still checks per-entry evidence, but must not ignore a linked-image extension.
 # local
 def xav_st_v2_dump_err(rt_tbls: list[Any]) -> str | None:
     c = head(xav_sh_unit_cases())
     ent = ["xfn_p", nth(1, c), 80, True, nth(2, c), None]
     eve = ["xfn_p", nth(1, c), 80, True, nth(2, c), None, [sym("ev"), 1, sym("sec")]]
-    good = [sym("xa-air-mir-dump-v2"), "v2", None, None, [eve], [sym("rt-air-v1")]]
-    bad = [sym("xa-air-mir-dump-v2"), "v2", None, None, [ent], [sym("rt-air-v1")]]
+    good = [sym("xa-air-mir-dump-v2"), "v2", None, None, [eve]]
+    bad = [sym("xa-air-mir-dump-v2"), "v2", None, None, [ent]]
+    img = append(good, [[sym("rt-air-v1")]])
     ok1, m1, _a1, _f1, _i1 = xav_verify_air_form_rt(good, rt_tbls)
     ok2, m2, _a2, _f2, _i2 = xav_verify_air_form_rt(bad, rt_tbls)
+    ok3, m3, _a3, _f3, _i3 = xav_verify_air_form_rt(img, rt_tbls)
     if (ok1 is None):
-        return ("6-element -v2 x86-64 MIR dump was rejected: " + m1)
+        return ("-v2 x86-64 MIR dump was rejected: " + m1)
     elif (al_truthy(ok2) or
         (not al_truthy(xav_str_contains_p(m2, "lacks its (ev 1 ...) evidence element")))):
         return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
+    elif (al_truthy(ok3) or
+        (not al_truthy(xav_str_contains_p(m3, "requires linked-image verification")))):
+        return "dump-only verifier ignored the rt-air-v1 extension"
     else:
         return None
 
@@ -6516,6 +6520,8 @@ def xav_run_self_test(comp: str, td: str, verbose, jobs: int):
                                     return (None, "ELF/MIR binding self-test: missing worker result")
                                 elif (not al_truthy(al_at(rmap.get("sip"), 0))):
                                     return (None, ("ELF/MIR binding self-test: " + al_at(rmap.get("sip"), 1)))
+                                elif (not al_equal(xav_fpre_decoder_unit_tests(), "")):
+                                    return (None, ("fpre decoder hardening unit failed: " + xav_fpre_decoder_unit_tests()))
                                 else:
                                     return xav_st_gcd_summary(rmap.get("gcd"), rmap.get("sh"), ("targets=5x2+6xO2 air_fns=" + str(af) + " mir_fns=" + str(mf) + " mir_insts=" + str(mi) + " neg_rejected=" + str(al_at(rn_air, 1)) + "/" + str(al_at(rn_air, 2)) + " a64_neg=" + str(al_at(ra64, 1)) + " " + str(al_at(ra64, 4)) + " ct_leaf_units=" + tail(cl)), (al_at(renc, 1) + " elf_mir_binding=OK"))
 

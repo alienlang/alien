@@ -914,7 +914,10 @@ def xac_fast_eligible_p(opts: XacOpts) -> bool:
                                 al_bool((opts.get("gc-size") is None)) and
                                 (
                                     al_bool((opts.get("verify-ir") is None)) and
-                                    (al_bool((opts.get("profile") is None)) and al_bool((opts.get("debug-info") is None)))
+                                    (
+                                        al_bool((not al_equal(opts.get("fp-contract"), "fast"))) and
+                                        (al_bool((opts.get("profile") is None)) and al_bool((opts.get("debug-info") is None)))
+                                    )
                                 )
                             )
                         )
@@ -1181,11 +1184,13 @@ def xac_stock_obj_compile_argv(opts: XacOpts, compiler: str, obj_path: str) -> X
     )
     lse_f = xac_a64_lse_flag(opts)
     r10a = xac_push_wasm_flags(opts, (cons(lse_f, r10) if (not (lse_f is None)) else r10))
+    fpc = opts.get("fp-contract")
+    r10b = (r10a if (fpc is None) else cons(("--fp-contract=" + fpc), r10a))
     man = opts.get("manifest")
     r11 = (
-        xac_push_opt_kv(r10a, "--aln-manifest", man)
+        xac_push_opt_kv(r10b, "--aln-manifest", man)
         if (not (man is None))
-        else xac_push_opt_kv(r10a, "--file", opts.get("file"))
+        else xac_push_opt_kv(r10b, "--file", opts.get("file"))
     )
     return reverse(xac_debug_obj_flags(opts.get("debug-parts"), r11))
 

@@ -227,6 +227,8 @@
     ("symbol-to-string" "rt_b_symbol_to_string") ("sha256" "rt_b_sha256") ("hmac-sha256" "rt_b_hmac_sha256")
     ("f64+" "rt_b_f64_add") ("f64-" "rt_b_f64_sub") ("f64*" "rt_b_f64_mul") ("f64/" "rt_b_f64_div")
     ("f64<" "rt_b_f64_lt") ("f64>" "rt_b_f64_gt") ("f64=" "rt_b_f64_eq") ("f64sqrt" "rt_b_f64_sqrt")
+    ("f64-fma" "rt_b_f64_fma") ("f32-fma" "rt_b_f32_fma")
+    ("f16-bits->f32" "rt_b_f16_bits_to_f32") ("f32->f16-bits" "rt_b_f32_to_f16_bits")
     ("reverse" "rt_b_reverse")
     (else nil)))
 
@@ -1731,7 +1733,7 @@
                    (if (null ok2) (values nil nenv) (values t (xaire-st-with-pc st fn blk (fx+ pc 1) nenv))))))))))
 
       ((l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fma l.fmsub l.fmin l.fmax l.cvt.i64.f64 l.cvt.f64.i64 l.cvt.f32.f64
-        l.cvt.f64.f32)
+        l.cvt.f64.f32 l.f16.widen l.f16.narrow)
        (let ((d0ty (if (pairp dsts) (nth 1 (car dsts)) "f64")))
          (bind (ok vals) (xaire-eval-ops args env mdata vt)
            (if (null ok)
@@ -1970,7 +1972,7 @@
       l.le l.gt l.ge l.ult l.ule l.ugt l.uge l.select l.zext l.sext l.trunc)
      (xaire-exec-l-int inst st))
     ((l.bitcast l.val.bits l.fix.word l.fadd l.fsub l.fmul l.fdiv l.fsqrt l.fma l.fmsub l.fmin l.fmax l.cvt.i64.f64
-      l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32)
+      l.cvt.f64.i64 l.cvt.f32.f64 l.cvt.f64.f32 l.f16.widen l.f16.narrow)
      (xaire-exec-l-conv inst st))
     ((l.fcmp l.cycles l.clo.self l.cpu.has l.ptr.to.i64 l.i64.to.ptr l.ptr.add l.val.from.i64)
      (xaire-exec-l-word inst st))
@@ -1981,7 +1983,8 @@
       l.store.wb l.memcpy l.memset l.tc.load l.tc.store l.load.acq l.load.sc l.store.rel
       l.store.sc l.cas l.xchg l.xadd)
      (xaire-eval-l-mem inst st))
-    ((v.load v.store v.add v.sub v.mul v.div v.sqrt v.min v.max v.fma v.broadcast v.cmpeq v.cmpgt v.movemask v.reduce
+    ((v.load v.store v.add v.sub v.mul v.div v.sqrt v.min v.max v.fma v.sdot v.f16.widen v.f16.narrow
+      v.broadcast v.cmpeq v.cmpgt v.movemask v.reduce
       v.or v.and v.xor v.widen v.extract v.zeroupper)
      (xaire-eval-simd inst st))
     (else (values nil (list 'trap "user" (cat "unsupported instruction: " (nth 2 inst)))))))

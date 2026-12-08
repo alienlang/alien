@@ -2035,13 +2035,7 @@ function xaAirLPlanBuiltinOpts(fnName, argc, args, env, fnSigs, inTail, wantMv, 
     }
   } else {
     if ((xaBuiltinInfo(fnName) === null)) {
-      return xaAirErr(
-        (
-          al_truthy(xaW13FpBuiltinReservedP(fnName))
-            ? (fnName + ": not available in this build")
-            : ("Unbound variable: " + fnName)
-        )
-      );
+      return xaAirErr(("Unbound variable: " + fnName));
     } else {
       return xaAirErr(("air-lower: unknown function " + fnName));
     }

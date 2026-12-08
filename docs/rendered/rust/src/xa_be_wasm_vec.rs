@@ -1,7 +1,297 @@
-// [Alien pure view (rust) | 1 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 18 fns, 0 structs | 2 effectful]
+// Alien semantics helpers used below
+// al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
+// al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
+// al_vec_ref(v, i): negative i counts from the end, out of range is an error
+// al_map_get_or(m, k, d): lookup preserving nil; al_map_fold(fn, init, m): unordered entry fold; al_vec_get_or(v, i, d): safe indexed get; al_list_head_or(xs, d): head or default
+pub trait AlienTruthy { fn is_alien_truthy(&self) -> bool; } // nil is the only false value
+impl AlienTruthy for bool { fn is_alien_truthy(&self) -> bool { *self } }
+impl<T> AlienTruthy for Option<T> { fn is_alien_truthy(&self) -> bool { self.is_some() } } // nil is spelled None
+impl<T> AlienTruthy for Vec<T> { fn is_alien_truthy(&self) -> bool { true } } // an empty vec is true in Alien
+impl<T> AlienTruthy for [T] { fn is_alien_truthy(&self) -> bool { true } }
+impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> bool { (**self).is_alien_truthy() } }
+macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
+alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
+fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
-/// True once this shard owns the wasm32 SIMD128 vector lowering; nil while src/xa_be_wasm_isel.aln still lowers it.
+/// Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 pub fn xa_be_wasm_vec_ready_p() -> Val {
     None
+}
+
+/// Select the exact fused helper at the AIR precision; subtraction is a distinct operation, not a negation.
+// local
+fn xa_be_wasm_fma_helper(f32p: Val, sub_p: Val) -> Val {
+    if al_truthy(&(sub_p)) {
+        if al_truthy(&(f32p)) {
+            "rt_fmsub_soft_f32"
+        } else {
+            "rt_fmsub_soft_f64"
+        }
+    } else if al_truthy(&(f32p)) {
+        "rt_fma_soft_f32"
+    } else {
+        "rt_fma_soft_f64"
+    }
+}
+
+/// Lower scalar fused add or c - a*b without an intermediate floating-point operation or width change.
+pub fn xa_be_wasm_emit_fma(ins: Val, sub_p: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let d = head(xa_air_inst_dsts(ins));
+    let f32p = (xa_be_wasm_tyname(xa_air_v_dst_type(d)) == "f32");
+    let vt = (if al_truthy(&(f32p)) { 125 } else { 124 });
+    let r = xa_be_wasm_ops(xa_air_inst_args(ins), vec![vt, vt, vt], fx, mc, acc);
+    let a = xa_obj_wasm_call(xa_be_wasm_fidx(xa_be_wasm_fma_helper(f32p, sub_p), tail(r)), head(r));
+    cons(xa_be_wasm_set(xa_air_v_dst_name(d), vt, fx, a), tail(r))
+}
+
+/// Map both FP16 shapes to the same exact bit-conversion ABI.
+// local
+fn xa_be_wasm_f16_helper(widen_p: Val) -> Val {
+    if al_truthy(&(widen_p)) {
+        "rt_f16_to_f32"
+    } else {
+        "rt_f32_to_f16"
+    }
+}
+
+/// Convert a raw half word or a binary32 value without routing through binary64.
+pub fn xa_be_wasm_emit_f16(ins: Val, widen_p: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let d = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    let r = xa_be_wasm_op(
+        head(xa_air_inst_args(ins)),
+        (if al_truthy(&(widen_p)) { 126 } else { 125 }),
+        None,
+        fx,
+        mc,
+        acc
+    );
+    let a = xa_obj_wasm_call(xa_be_wasm_fidx(xa_be_wasm_f16_helper(widen_p), tail(r)), head(r));
+    cons(xa_be_wasm_set(d, (if al_truthy(&(widen_p)) { 125 } else { 126 }), fx, a), tail(r))
+}
+
+/// Push one native-width lane without promoting f32 or altering its bit pattern.
+// local
+fn xa_be_wasm_lane(op: Val, code: Val, k: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let r = xa_be_wasm_op(op, 123, None, fx, mc, acc);
+    cons(xa_obj_wasm_simd_lane(code, k, head(r)), tail(r))
+}
+
+/// Rebuild a fused float vector by applying the exact scalar helper independently to each lane.
+// local
+fn xa_be_wasm_vfma_lanes(args: Val, f32p: Val, k: Val, n: Val, call_idx: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if (k >= n) {
+        cons(acc, mc)
+    } else {
+        let code = (if al_truthy(&(f32p)) { 31 } else { 33 });
+        let ra = xa_be_wasm_lane(nth(0, args), code, k, fx, mc, acc);
+        let rb = xa_be_wasm_lane(nth(1, args), code, k, fx, tail(ra), head(ra));
+        let rc = xa_be_wasm_lane(nth(2, args), code, k, fx, tail(rb), head(rb));
+        let a = xa_obj_wasm_simd_lane(
+            (if al_truthy(&(f32p)) { 32 } else { 34 }),
+            k,
+            xa_obj_wasm_call(call_idx, head(rc))
+        );
+        xa_be_wasm_vfma_lanes(args, f32p, al_wrap((k + 1)), n, call_idx, fx, tail(rc), a)
+    }
+}
+
+/// Lower integer v.fma lanes as a wrapping product and wrapping sum.
+// local
+fn xa_be_wasm_vfma_int(args: Val, ety: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let a = nth(0, args);
+    let b = nth(1, args);
+    let r0 = if (ety == "i8") {
+        xa_be_wasm_emit_v_i8mul(a, b, fx, mc, acc)
+    } else {
+        xa_be_wasm_vpush2(a, b, xa_be_wasm_vbin_code("v.mul", ety), fx, mc, acc)
+    };
+    let r1 = xa_be_wasm_op(nth(2, args), 123, None, fx, tail(r0), head(r0));
+    cons(xa_obj_wasm_simd(xa_be_wasm_vbin_code("v.add", ety), head(r1)), tail(r1))
+}
+
+/// Select lane-wise exact float fusion or the existing wrapping integer behavior for v.fma.
+pub fn xa_be_wasm_emit_vfma(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let d = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    let vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(head(args), fx));
+    let ety = head(vi);
+    let r = if al_truthy(&(xa_be_wasm_vfl_p(ety))) {
+        {
+            let f32p = (ety == "f32");
+            let idx = xa_be_wasm_fidx(xa_be_wasm_fma_helper(f32p, None), mc);
+            let r0 = xa_be_wasm_op(head(args), 123, None, fx, mc, acc);
+            xa_be_wasm_vfma_lanes(args, f32p, 0, nth(1, vi), idx, fx, tail(r0), head(r0))
+        }
+    } else {
+        xa_be_wasm_vfma_int(args, ety, fx, mc, acc)
+    };
+    cons(xa_be_wasm_set(d, 123, fx, head(r)), tail(r))
+}
+
+/// Widen four unsigned half-word patterns from the selected half of the source vector.
+// local
+fn xa_be_wasm_vf16_widen(src: Val, base: Val, k: Val, idx: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if (k >= 4) {
+        cons(acc, mc)
+    } else {
+        let r = xa_be_wasm_lane(src, 25, al_wrap((base + k)), fx, mc, acc);
+        let a = xa_obj_wasm_simd_lane(32, k, xa_obj_wasm_call(idx, cons(173, head(r))));
+        xa_be_wasm_vf16_widen(src, base, al_wrap((k + 1)), idx, fx, tail(r), a)
+    }
+}
+
+/// Round four binary32 lanes and insert the returned half words at the given result offset.
+// local
+fn xa_be_wasm_vf16_narrow(src: Val, base: Val, k: Val, idx: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    if (k >= 4) {
+        cons(acc, mc)
+    } else {
+        let r = xa_be_wasm_lane(src, 31, k, fx, mc, acc);
+        let a = xa_obj_wasm_simd_lane(26, al_wrap((base + k)), cons(167, xa_obj_wasm_call(idx, head(r))));
+        xa_be_wasm_vf16_narrow(src, base, al_wrap((k + 1)), idx, fx, tail(r), a)
+    }
+}
+
+/// Build the FP16 SIMD result entirely on the operand stack, without raw shadow-stack scratch.
+pub fn xa_be_wasm_emit_vf16(ins: Val, widen_p: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let d = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    let idx = xa_be_wasm_fidx(xa_be_wasm_f16_helper(widen_p), mc);
+    let a0 = xa_obj_wasm_simd_bytes(12, xa_be_wasm_vconst_rep(0, 8, 2, None), acc);
+    let r = if al_truthy(&(widen_p)) {
+        xa_be_wasm_vf16_widen(head(args), al_wrap((4 * xa_air_v_op_arg1(nth(1, args)))), 0, idx, fx, mc, a0)
+    } else {
+        {
+            let lo = xa_be_wasm_vf16_narrow(head(args), 0, 0, idx, fx, mc, a0);
+            xa_be_wasm_vf16_narrow(nth(1, args), 4, 0, idx, fx, tail(lo), head(lo))
+        }
+    };
+    cons(xa_be_wasm_set(d, 123, fx, head(r)), tail(r))
+}
+
+/// Push a signed byte dot's four pair sums from the selected half of both inputs.
+// local
+fn xa_be_wasm_sdot_byte_half(a: Val, b: Val, extend: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let ra = xa_be_wasm_op(a, 123, None, fx, mc, acc);
+    let rb = xa_be_wasm_op(b, 123, None, fx, tail(ra), xa_obj_wasm_simd(extend, head(ra)));
+    cons(xa_obj_wasm_simd(186, xa_obj_wasm_simd(extend, head(rb))), tail(rb))
+}
+
+/// Combine the selected pair sums across both halves; recompute the dots to avoid scratch locals.
+// local
+fn xa_be_wasm_sdot_byte_shuffle(a: Val, b: Val, mask: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let lo = xa_be_wasm_sdot_byte_half(a, b, 135, fx, mc, acc);
+    let hi = xa_be_wasm_sdot_byte_half(a, b, 136, fx, tail(lo), head(lo));
+    cons(xa_obj_wasm_simd_bytes(13, mask, head(hi)), tail(hi))
+}
+
+/// Lower signed dot and add the i32x4 accumulator with wrapping SIMD128 addition.
+pub fn xa_be_wasm_emit_vsdot(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
+    let args = xa_air_inst_args(ins);
+    let a = nth(1, args);
+    let b = nth(2, args);
+    let d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
+    let ety = head(xa_be_wasm_vinfo(xa_be_wasm_vop_ty(a, fx)));
+    let r0 = xa_be_wasm_op(head(args), 123, None, fx, mc, acc);
+    let r = if (ety == "i16") {
+        xa_be_wasm_vpush2(a, b, 186, fx, tail(r0), head(r0))
+    } else {
+        {
+            let ev = xa_be_wasm_sdot_byte_shuffle(a, b, vec![0, 1, 2, 3, 8, 9, 10, 11, 16, 17, 18, 19, 24, 25, 26, 27], fx, tail(r0), head(r0));
+            let od = xa_be_wasm_sdot_byte_shuffle(a, b, vec![4, 5, 6, 7, 12, 13, 14, 15, 20, 21, 22, 23, 28, 29, 30, 31], fx, tail(ev), head(ev));
+            cons(xa_obj_wasm_simd(174, head(od)), tail(od))
+        }
+    };
+    cons(xa_be_wasm_set(d0, 123, fx, xa_obj_wasm_simd(174, head(r))), tail(r))
+}
+
+/// Lower one zero-argument AIR-L SIMD test body with the ordinary function encoder and memory-check stub.
+pub fn xa_be_wasm_sdot_fixture_bytes(src: Val) -> Val {
+    let parsed = xa_air_parse_str(src);
+    let m = (if al_truthy(&(xa_air_err_p(parsed))) { panic!("{}", tail(parsed)) } else { tail(parsed) });
+    let ok = xa_air_verify_mod_opts(m, true);
+    let fns = if al_truthy(&(head(ok))) {
+        xa_air_mod_funcs(m)
+    } else {
+        panic!("{}", xa_air_drv_join_errs(nth(1, ok), ""))
+    };
+    let infos = map_put(map_put(map_put(HashMap::new(), "rt_wasm_oob_trap", vec![0]), "rt_wasm_stack_trap", vec![0]), "__wasm_chk16_off", vec![2]);
+    let mc = map_put(map_put(HashMap::new(), "nogc", HashMap::new()), "fns", infos);
+    let chk = nth(1, xa_be_wasm_stub_body("__wasm_chk16_off", mc));
+    xa_obj_wasm_emit(
+        vec![
+            cons(sym("types"), vec![vec![None, vec![126]], vec![None, None], vec![vec![126, 126], vec![127]]]),
+            cons(sym("imports"), vec![vec!["host", "trap", 1], vec!["host", "unused", 1]]),
+            cons(sym("funcs"), vec![vec![2, None, reverse(chk)], xa_be_wasm_simd_fn(head(fns), 0, 0, mc)]),
+            cons(sym("memory"), vec![19, 19]),
+            cons(sym("globals"), xa_be_wasm_globals(1245184, 0, 0, mc)),
+            cons(sym("exports"), vec![vec!["check", 0, 3], vec!["memory", 2, 0]])
+        ]
+    )
+}
+
+/// Use the production shaker and emitter for raw SIMD tests that require exact runtime fallbacks.
+// local
+// !caps: (!io !try !jit)
+fn xa_be_wasm_fpx_fixture_bytes(src: Val) -> Val {
+    let parsed = xa_air_parse_str(src);
+    let raw = (if al_truthy(&(xa_air_err_p(parsed))) { panic!("{}", tail(parsed)) } else { tail(parsed) });
+    let verified = xa_air_m4b_require_verified(xa_air_verify_mod_opts(raw, true));
+    let td = xa_tgt_lookup("wasm32-unknown-unknown");
+    let p = xa_obj_prep_lmod(
+        vec![
+            vec![sym("extern-c"), sym("dummy"), "dummy", None, sym("->"), sym("i64")],
+            vec![sym("def"), sym("noop"), None, sym("!ffi"), vec![sym("dummy")]]
+        ],
+        td,
+        None,
+        "",
+        None,
+        None,
+        "all",
+        true,
+        None,
+        None,
+        None,
+        None
+    );
+    let prepared = nth(1, p);
+    let m = xa_air_mk_mod(
+        "fixture",
+        xa_air_mod_data(prepared),
+        xa_append_fast(xa_air_mod_funcs(raw), xa_air_mod_funcs(prepared)),
+        cons("privileged", xa_air_mod_attrs(prepared))
+    );
+    xa_be_wasm_compile_mod(
+        nth(0, p),
+        m,
+        nth(2, p),
+        nth(3, p),
+        nth(4, p),
+        None,
+        "",
+        None,
+        nth(6, p),
+        td,
+        65536
+    )
+}
+
+/// Write the signed-dot encoding fixture or a full-runtime FP regression fixture.
+// !caps: (!io !fs !try !jit)
+pub fn xa_be_wasm_sdot_fixture_cli() -> Val {
+    let args = xa_obj_cli_after_dd(sys_argv());
+    let src = read_file(head(args));
+    xa_obj_write_file(
+        nth(1, args),
+        if al_truthy(&(nth(2, args))) {
+            xa_be_wasm_fpx_fixture_bytes(src)
+        } else {
+            xa_be_wasm_sdot_fixture_bytes(src)
+        }
+    );
+    0
 }
 

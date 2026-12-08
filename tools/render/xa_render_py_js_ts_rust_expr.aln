@@ -330,6 +330,7 @@
 (def xar-helper-names ()
   (list "al_truthy" "al_bool" "al_num_eq" "al_or" "al_eq" "al_equal" "al_at" "al_vec_ref"
         "al_map_get_or" "al_map_fold" "al_vec_get_or" "al_list_head_or"
+        "al_f64_fma" "al_f32_fma" "al_f16_widen" "al_f16_narrow" "al_soft_fma" "al_round_f32"
         "al_div" "al_mod" "al_wrap" "al_len" "al_sub" "al_bytes" "al_int" "al_idx" "al_str" "sym" "raise_err"))
 
 ;; Scan rendered output for `<helper>(` occurrences to emit only the prelude helpers actually
@@ -606,7 +607,7 @@
                      ((equal lang "js") (xar-prelude-js used nil))
                      ((equal lang "ts") (xar-prelude-js used t))
                      (t (xar-prelude-rust used)))))
-        (cat t15-pre t21-pre cmt "Alien semantics helpers used below\n" code)))))
+        (cat t15-pre t21-pre cmt "Alien semantics helpers used below\n" code (xar-pjtr-fpx-prelude used lang))))))
 
 ;; Parenthesize negative literals or unbracketed compound expressions before attaching method/indexing
 ;; suffixes.
@@ -1494,6 +1495,7 @@
                       vals1))
               (fn (xar-env-lookup-in-opt hn env stbl lang nil)))
          (cat fn "(" (string-join vals ", ") ")")))
+      ((xar-fpx-builtin-p hn) (xar-pjtr-m-call-list (xar-fpx-helper hn n lang) args env stbl lang))
       ((equal hn "quote")
        (if (pairp args) (xar-render-quote (car args) lang) (xar-lit-nil lang)))
       ((equal hn "quasiquote")

@@ -1214,6 +1214,7 @@ xac_emit_air_allowed_key_p(K) ->
         (K =:= "o2") orelse
         (K =:= "o1-set") orelse
         (K =:= "strict-types") orelse
+        (K =:= "fp-contract") orelse
         (K =:= "json") orelse
         (K =:= "assemble")).
 
@@ -1310,9 +1311,14 @@ xac_do_emit_air(Opts, SelfDir, T0) ->
                                         xac_emit_air_args_str(Opts),
                                         "--raw"
                                     ],
-                                    Cmd = case al_truthy(maps:get("strict-types", Opts, nil)) of
+                                    Cmd1 = case al_truthy(maps:get("strict-types", Opts, nil)) of
                                         true -> (Cmd0 ++ ["--strict-types"]);
                                         false -> Cmd0
+                                    end,
+                                    Fpc = maps:get("fp-contract", Opts, nil),
+                                    Cmd = case (Fpc =:= nil orelse Fpc =:= []) of
+                                        true -> Cmd1;
+                                        false -> (Cmd1 ++ ["--", ("--fp-contract=" ++ Fpc)])
                                     end,
                                     Ex = sys_exec(Cmd, ""),
                                     Rc = al_nth(0, Ex),

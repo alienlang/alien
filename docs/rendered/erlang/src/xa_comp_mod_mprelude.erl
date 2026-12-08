@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 172 fns, 0 structs | 32 effectful]
+% [Alien pure view (erlang) | 173 fns, 0 structs | 32 effectful]
 -module(alien_mod).
--export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_str_digits_from_p/3, xa_air_strip_sroa_env/1, xa_air_lam_owner/1, xa_air_lbl_user_fid/2, xa_air_fn_bt_owner/2, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/7, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_m4b_mir_o2_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2, xa_w13_st_src/1, xa_w13_st_fn_attrs/1, xa_w13_st_ret_line/1, xa_w13_st_reject_checks/2, xa_w13_st_air_checks/1, xa_w13_st_ops_ok_p/1, xa_w13_st_all_p/2, xa_w13_st_has_p/2, xa_w13_st_raises_p/2, xa_w13_st_be_checks/1, xa_w13_st_layout_checks/1, xa_w13_st_hook_checks/1, xa_w13_st_cflags_checks/1, xa_w13_st_nils/2, xa_w13_scaffold_selftest/0]).
+-export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_str_digits_from_p/3, xa_air_strip_sroa_env/1, xa_air_lam_owner/1, xa_air_lbl_user_fid/2, xa_air_fn_bt_owner/2, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/7, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_m4b_mir_o2_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2, xa_w13_st_src/1, xa_w13_st_fn_attrs/1, xa_w13_st_ret_line/1, xa_w13_st_reject_checks/2, xa_w13_st_air_checks/1, xa_w13_st_ops_ok_p/1, xa_w13_st_all_p/2, xa_w13_st_has_p/2, xa_w13_st_raises_p/2, xa_w13_st_mir_forms_p/1, xa_w13_st_be_checks/1, xa_w13_st_layout_checks/1, xa_w13_st_hook_checks/1, xa_w13_st_cflags_checks/1, xa_w13_st_nils/2, xa_w13_scaffold_selftest/0]).
 
 %% Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 xa_xao_add_mod_exps(Mname, Syms, Acc) ->
@@ -2534,18 +2534,20 @@ xa_air_cli_tc_mode() ->
 %% Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 % !caps: (!jit !io !try)
 xa_air_prep_cmod_opts(Forms, CapsStr, Shk, Prof, Pure, O2, Contracts, TraceFn, NoStdHooksP) ->
-    xa_air_prep_cmod_tc(
-        Forms,
-        CapsStr,
-        Shk,
-        Prof,
-        Pure,
-        O2,
-        Contracts,
-        TraceFn,
-        NoStdHooksP,
-        xa_air_cli_tc_mode(),
-        nil
+    xa_xao_cmod_fp_contract(
+        xa_air_prep_cmod_tc(
+            Forms,
+            CapsStr,
+            Shk,
+            Prof,
+            Pure,
+            O2,
+            Contracts,
+            TraceFn,
+            NoStdHooksP,
+            xa_air_cli_tc_mode(),
+            nil
+        )
     ).
 
 %% `xa-air-prep-cmod-opts` with an explicit typecheck mode (`nil`, `t` for `--no-typecheck`, or `'strict` for `--strict-types`)
@@ -3721,37 +3723,67 @@ xa_w13_st_raises_p(F, Needle) ->
         false -> nil
     end.
 
-%% Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+%% Checks that the W13-D instruction shapes reach the size table, encoder and GAS printer.
+xa_w13_st_mir_forms_p(Forms) ->
+    case (Forms =:= nil orelse Forms =:= []) of
+        true -> true;
+        false ->
+            Ins = al_car(Forms),
+            case al_null(xa_be_x64_chk_one_inst(Ins, 0, nil)) of
+                true ->
+                    case (xa_inst_size(Ins, 0) > 0) of
+                        true ->
+                            case al_pairp(xa_enc_inst_raw(Ins, 0, #{}, nil)) of
+                                true ->
+                                    case (al_len(xa_gas_inst(Ins)) > 0) of
+                                        true ->
+                                            xa_w13_st_mir_forms_p(al_cdr(Forms));
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Check MIR integration and ABI layouts; lowered FP16 and signed dot are covered by the end-to-end fixture.
 % !caps: (!io !try)
 xa_w13_st_be_checks(Bad) ->
-    Lmod = al_cdr(xa_air_parse_str(xa_w13_st_src(0))),
-    B0 = case al_truthy(xa_w13_st_raises_p(
-        fun() -> xa_be_x64_compile_mod_opts(Lmod, #{}, xa_cmod_new(), nil, true) end,
-        "Unsupported AIR-L instruction"
-    )) of
-        true -> Bad;
-        false -> al_cons('x64-reject', Bad)
-    end,
-    B1 = case al_truthy(xa_w13_st_raises_p(
-        fun() -> xa_be_a64_compile_mod_opts(Lmod, #{}, xa_cmod_new(), nil, true) end,
-        "Unsupported AIR-L instruction"
-    )) of
-        true -> B0;
-        false -> al_cons('a64-reject', B0)
-    end,
     B2 = case ((xa_op_id("vfnmadd231sd-xxx") =:= 215) andalso
         (xa_op_id("pmaddwd-xx") =:= 217) andalso
         (xa_op_id("shufps-xxi") =:= 221) andalso
         (xa_op_id("cmpps-xxi") =:= 223) andalso
         (xa_op_id("vcvtps2ph-xxi") =:= 226)) of
-        true -> B1;
-        false -> al_cons('mir-names', B1)
+        true -> Bad;
+        false -> al_cons('mir-names', Bad)
     end,
-    B3 = case (al_truthy(xa_w13_st_raises_p(fun() -> xa_inst_size([217, 0, 1], 0) end, "reserved for W13-D")) andalso
-        al_truthy(xa_w13_st_raises_p(fun() -> xa_enc_inst_raw([226, 0, 1, 0], 0, #{}, nil) end, "reserved for W13-D")) andalso
-        al_truthy(xa_w13_st_raises_p(fun() -> xa_gas_inst([215, 0, 1, 2]) end, "reserved for W13-D"))) of
+    Forms = [
+        [215, 15, 8, 2],
+        [216, 2, 9, 12],
+        [217, 10, 1],
+        [218, 11, 3],
+        [219, 2, 12],
+        [220, 13, 8],
+        [221, 0, 15, 221],
+        [222, 15, 14],
+        [223, 8, 9, 3],
+        [224, 9, 15],
+        [225, 10, 2],
+        [226, 15, 8, 0]
+    ],
+    B3 = case (al_truthy(xa_w13_st_mir_forms_p(Forms)) andalso
+        al_pairp(xa_be_x64_chk_one_inst([215, 0, 1], 0, nil)) andalso
+        al_pairp(xa_be_x64_chk_one_inst([217, 0, 16], 0, nil)) andalso
+        al_pairp(xa_be_x64_chk_one_inst([220, 0, 256], 0, nil)) andalso
+        al_pairp(xa_be_x64_chk_one_inst([221, 0, 1, -1], 0, nil)) andalso
+        al_pairp(xa_be_x64_chk_one_inst([223, 0, 1, 3, 4], 0, nil)) andalso
+        al_pairp(xa_be_x64_chk_one_inst([225, 0 | 1], 0, nil)) andalso
+        al_pairp(xa_be_x64_chk_one_inst([226, 0, 1, 1], 0, nil)) andalso
+        al_pairp(xa_be_x64_chk_one_inst([227, 0, 1], 0, nil))) of
         true -> B2;
-        false -> al_cons('mir-reject', B2)
+        false -> al_cons('mir-shapes', B2)
     end,
     B4 = case (al_truthy(xa_w13_st_raises_p(fun() -> xa_inst_size([227, 0, 1], 0) end, "Unknown x86-64 MIR opcode: 227")) andalso
         al_truthy(xa_w13_st_raises_p(
@@ -3939,9 +3971,9 @@ xa_w13_st_nils(N, Acc) ->
         false -> xa_w13_st_nils(al_wrap((N - 1)), al_cons(nil, Acc))
     end.
 
-%% W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-%% clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
-%% closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
+%% W13 scaffolding selftest: check AIR typing, fail-closed parsing, x86-64 MIR
+%% opcode integration, unknown-opcode rejection, and legacy ABI layout conventions.
+%% Returns t or raises with the failing labels.
 % !caps: (!io !try)
 xa_w13_scaffold_selftest() ->
     Bad = xa_w13_st_be_checks(xa_w13_st_air_checks(nil)),

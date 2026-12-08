@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 32 effectful]
+// [Alien pure view (go) | 173 fns, 0 structs | 32 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2506,18 +2506,20 @@ func xaAirCliTcMode() any {
 // Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR.
 // !caps: (!jit !io !try)
 func xaAirPrepCmodOpts(forms any, capsStr any, shk any, prof any, pure any, o2 any, contracts any, traceFn any, noStdHooksP any) any {
-	return xaAirPrepCmodTc(
-		forms,
-		capsStr,
-		shk,
-		prof,
-		pure,
-		o2,
-		contracts,
-		traceFn,
-		noStdHooksP,
-		xaAirCliTcMode(),
-		nil,
+	return xaXaoCmodFpContract(
+		xaAirPrepCmodTc(
+			forms,
+			capsStr,
+			shk,
+			prof,
+			pure,
+			o2,
+			contracts,
+			traceFn,
+			noStdHooksP,
+			xaAirCliTcMode(),
+			nil,
+		),
 	)
 }
 
@@ -3644,67 +3646,72 @@ func xaW13StRaisesP(f any, needle string) any {
 	)
 }
 
-// Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+// Checks that the W13-D instruction shapes reach the size table, encoder and GAS printer.
+func xaW13StMirFormsP(forms any) any {
+	if (forms == nil) {
+		return true
+	} else {
+		ins := alHead(forms)
+		return alAnd(
+			(xaBeX64ChkOneInst(ins, 0, nil) == nil),
+			func() any {
+				return alAnd(
+					(xaInstSize(ins, 0) > 0),
+					func() any {
+						return alAnd(
+							pairp(xaEncInstRaw(ins, 0, map[any]any{}, nil)),
+							func() any {
+								return alAnd((alLen(xaGasInst(ins)) > 0), func() any { return xaW13StMirFormsP(alTail(forms)) })
+							},
+						)
+					},
+				)
+			},
+		)
+	}
+}
+
+// Check MIR integration and ABI layouts; lowered FP16 and signed dot are covered by the end-to-end fixture.
 // !caps: (!io !try)
 func xaW13StBeChecks(bad any) any {
-	lmod := alTail(xaAirParseStr(xaW13StSrc(0)))
-	b0 := func() any {
-		if alTruthy(xaW13StRaisesP(
-			func() any {
-				return xaBeX64CompileModOpts(lmod, map[any]any{}, xaCmodNew(), nil, true)
-			},
-			"Unsupported AIR-L instruction",
-		)) {
-			return bad
-		} else {
-			return alCons(alSym("x64-reject"), bad)
-		}
-	}()
-	b1 := func() any {
-		if alTruthy(xaW13StRaisesP(
-			func() any {
-				return xaBeA64CompileModOpts(lmod, map[any]any{}, xaCmodNew(), nil, true)
-			},
-			"Unsupported AIR-L instruction",
-		)) {
-			return b0
-		} else {
-			return alCons(alSym("a64-reject"), b0)
-		}
-	}()
 	b2 := func() any {
 		if (alEqual(xaOpId("vfnmadd231sd-xxx"), 215) &&
 			alEqual(xaOpId("pmaddwd-xx"), 217) &&
 			alEqual(xaOpId("shufps-xxi"), 221) &&
 			alEqual(xaOpId("cmpps-xxi"), 223) &&
 			alEqual(xaOpId("vcvtps2ph-xxi"), 226)) {
-			return b1
+			return bad
 		} else {
-			return alCons(alSym("mir-names"), b1)
+			return alCons(alSym("mir-names"), bad)
 		}
 	}()
+	forms := []any{
+		[]any{215, 15, 8, 2},
+		[]any{216, 2, 9, 12},
+		[]any{217, 10, 1},
+		[]any{218, 11, 3},
+		[]any{219, 2, 12},
+		[]any{220, 13, 8},
+		[]any{221, 0, 15, 221},
+		[]any{222, 15, 14},
+		[]any{223, 8, 9, 3},
+		[]any{224, 9, 15},
+		[]any{225, 10, 2},
+		[]any{226, 15, 8, 0},
+	}
 	b3 := func() any {
-		if (alTruthy(xaW13StRaisesP(
-				func() any {
-					return xaInstSize([]any{217, 0, 1}, 0)
-				},
-				"reserved for W13-D",
-			)) &&
-			alTruthy(xaW13StRaisesP(
-				func() any {
-					return xaEncInstRaw([]any{226, 0, 1, 0}, 0, map[any]any{}, nil)
-				},
-				"reserved for W13-D",
-			)) &&
-			alTruthy(xaW13StRaisesP(
-				func() any {
-					return xaGasInst([]any{215, 0, 1, 2})
-				},
-				"reserved for W13-D",
-			))) {
+		if (alTruthy(xaW13StMirFormsP(forms)) &&
+			pairp(xaBeX64ChkOneInst([]any{215, 0, 1}, 0, nil)) &&
+			pairp(xaBeX64ChkOneInst([]any{217, 0, 16}, 0, nil)) &&
+			pairp(xaBeX64ChkOneInst([]any{220, 0, 256}, 0, nil)) &&
+			pairp(xaBeX64ChkOneInst([]any{221, 0, 1, -1}, 0, nil)) &&
+			pairp(xaBeX64ChkOneInst([]any{223, 0, 1, 3, 4}, 0, nil)) &&
+			pairp(xaBeX64ChkOneInst(alCons(225, alCons(0, 1)), 0, nil)) &&
+			pairp(xaBeX64ChkOneInst([]any{226, 0, 1, 1}, 0, nil)) &&
+			pairp(xaBeX64ChkOneInst([]any{227, 0, 1}, 0, nil))) {
 			return b2
 		} else {
-			return alCons(alSym("mir-reject"), b2)
+			return alCons(alSym("mir-shapes"), b2)
 		}
 	}()
 	b4 := func() any {
@@ -3939,9 +3946,9 @@ func xaW13StNils(n any, acc any) any {
 	}
 }
 
-// W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-// clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
-// closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
+// W13 scaffolding selftest: check AIR typing, fail-closed parsing, x86-64 MIR
+// opcode integration, unknown-opcode rejection, and legacy ABI layout conventions.
+// Returns t or raises with the failing labels.
 // !caps: (!io !try)
 func xaW13ScaffoldSelftest() any {
 	bad := xaW13StBeChecks(xaW13StAirChecks(nil))

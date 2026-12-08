@@ -1868,6 +1868,14 @@
       (vec repo need-cd "w13cwp" (xrt-aln-script repo "tests/compiler/w13c_wproof_airl_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "w13c-abi-entry" ""
       (vec repo need-cd "w13cae" (xrt-aln-script repo "tests/compiler/w13c_abi_entry_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13d-sdot" ""
+      (vec repo need-cd "w13dsdot" (xrt-aln-script repo "tests/compiler/w13d_sdot_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13d-builtins" ""
+      (vec repo need-cd "w13dbi" (xrt-aln-script repo "tests/compiler/w13d_builtins_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13d-contract" ""
+      (vec repo need-cd "w13dfpc" (xrt-aln-script repo "tests/compiler/w13d_contract_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "w13d-fpre-verify" ""
+      (vec repo need-cd "w13dfpre" (xrt-aln-script repo "tests/compiler/w13d_fpre_verify_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p12-typefacts" ""
       (vec repo need-cd "p12tf" (xrt-aln-script repo "tests/compiler/p12_typefacts_debug_compat_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p12-scalar-fp-los" ""

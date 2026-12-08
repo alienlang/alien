@@ -3642,9 +3642,14 @@ xa_air_l_lower_def(DefItem, St) ->
 %% Function attributes of a lowered definition: `var-results` for a callee-forwarded return arity, and `loop-opt`
 %% (plus `no-loop-vec` for a `'no-vec` mark, `acr-preempt` under preemptive ACR) when `-O2` marked field 14.
 xa_air_l_def_fn_attrs(DefItem, Retcnt) ->
-    Lo = case (xa_list_len(DefItem) > 14) of
+    Tag = case (xa_list_len(DefItem) > 14) of
         true -> al_nth(14, DefItem);
         false -> nil
+    end,
+    Fast = ((is_list(Tag) andalso Tag =/= []) andalso (al_car(Tag) =:= 'fp-contract-fast')),
+    Lo = case al_truthy(Fast) of
+        true -> al_cdr(Tag);
+        false -> Tag
     end,
     A0 = case (Lo =:= 'no-vec') of
         true -> ["loop-opt", "no-loop-vec"];
@@ -3656,9 +3661,13 @@ xa_air_l_def_fn_attrs(DefItem, Retcnt) ->
             end
         end
     end,
-    case (Retcnt < 0) of
-        true -> al_cons("var-results", A0);
+    A = case al_truthy(Fast) of
+        true -> al_cons("fp-contract-fast", A0);
         false -> A0
+    end,
+    case (Retcnt < 0) of
+        true -> al_cons("var-results", A);
+        false -> A
     end.
 
 %% Lower all top-level module definitions in order, appending any lifted lambda functions and finalized

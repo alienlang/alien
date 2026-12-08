@@ -273,11 +273,10 @@ func xavMirDumpRootOf(form any, arch string) any {
 	}
 }
 
-// True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
-// `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+// Constrain the root to five elements, except for the x86-64 v2 linked-image extension. Readers must bind it or reject.
 func xavMirDumpLenOkP(ri any, form any) bool {
 	n := xavListLen(form)
-	return ((n == 5) || (pairp(ri) && alEqual(nth(1, ri), 2) && (n == 6)))
+	return ((n == 5) || (pairp(ri) && alEqual(alHead(ri), "x64") && alEqual(nth(1, ri), 2) && (n == 6)))
 }
 
 // `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
@@ -356,6 +355,7 @@ func xavAmirRripRawLblP(lbl any, codeLbls XaiStrSet) bool {
 	return (stringp(lbl) &&
 		(!((!(codeLbls == nil)) && alHas(codeLbls, lbl))) &&
 		(alEqual(lbl, "rt_has_avx2_fma") ||
+			alEqual(lbl, "rt_has_f16c") ||
 			alEqual(lbl, "rt_has_fsgsbase") ||
 			alTruthy(xavStrStartsWithP(lbl, "xpc_"))))
 }
@@ -813,7 +813,7 @@ func xavAmirRtDataLblP(lbl any) bool {
 // minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 // SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 // probe 182); label ops route to `xav-amir-check-inst-labels`.
-func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
+func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, allowFpx bool) any {
 	if (!pairp(ins)) {
 		return alCat(fnName, "@", alStr(idx), ": MIR instruction is not a list")
 	} else {
@@ -821,12 +821,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 214) ||
+			(op > 226) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..214: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..226: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -855,6 +855,15 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid vpmovsxdq-ym operand in op 171")
 				}
+			case 215, 216, 225, 226:
+				return alOr(
+					xavCheckFpxInst(ins, fnName, idx, op, alen),
+					func() any {
+						return func() any { if alTruthy(allowFpx) { return nil }; return alCat(fnName, "@", alStr(idx), ": numeric SIMD opcode requires byte-grounded CPU feature evidence") }()
+					},
+				)
+			case 217, 218, 219, 220, 221, 222, 223, 224:
+				return xavCheckFpxInst(ins, fnName, idx, op, alen)
 			case 172, 174, 175, 176, 212, 213:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
@@ -1227,11 +1236,20 @@ func xavAmirCheckInstLabels[V any](ins []any, fnName string, idx int64, localLbl
 }
 
 // Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool) any {
+func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localLbls map[string]V, fnEntries XaiStrSet, codeLbls XaiStrSet, strictP bool, allowFpx bool) any {
 	if (insts == nil) {
 		return nil
 	} else {
-		e := xavAmirCheckInstBounds(alHead(insts), fnName, idx, localLbls, fnEntries, codeLbls, strictP)
+		e := xavAmirCheckInstBounds(
+			alHead(insts),
+			fnName,
+			idx,
+			localLbls,
+			fnEntries,
+			codeLbls,
+			strictP,
+			allowFpx,
+		)
 		if (!(e == nil)) {
 			return e
 		} else {
@@ -1243,6 +1261,7 @@ func xavAmirCheckBoundsLoop[V any](insts []any, idx int64, fnName string, localL
 				fnEntries,
 				codeLbls,
 				strictP,
+				allowFpx,
 			)
 		}
 	}
@@ -2036,7 +2055,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 214) ||
+			(op > 226) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||

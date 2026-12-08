@@ -2622,7 +2622,7 @@ func xaAirLPlanBuiltinOpts(fnName any, argc any, args any, env any, fnSigs any, 
 		}
 	} else {
 		if (xaBuiltinInfo(fnName) == nil) {
-			return xaAirErr(func() any { if alTruthy(xaW13FpBuiltinReservedP(fnName)) { return alCat(fnName, ": not available in this build") }; return alCat("Unbound variable: ", fnName) }())
+			return xaAirErr(alCat("Unbound variable: ", fnName))
 		} else {
 			return xaAirErr(alCat("air-lower: unknown function ", fnName))
 		}

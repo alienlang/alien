@@ -1264,6 +1264,8 @@ export function xaAirH2lInstKind(op: unknown, args: unknown, facts: unknown, kin
       al_equal(rtn, "rt_b_f64_sub") ||
       al_equal(rtn, "rt_b_f64_mul") ||
       al_equal(rtn, "rt_b_f64_div") ||
+      al_equal(rtn, "rt_b_f64_fma") ||
+      al_equal(rtn, "rt_b_f32_fma") ||
       al_equal(rtn, "rt_b_f64_sqrt") ||
       al_equal(rtn, "rt_b_f64"))) {
       return "f64";

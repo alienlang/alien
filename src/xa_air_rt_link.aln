@@ -388,6 +388,7 @@
         ("bytes_sha512" 1) ("bytes_sha384" 1) ("bytes_keccak_f1600" 1) ("bytes_keccak_absorb" 3) ("bytes_keccak_sponge" 4) ("i64_vec_ntt" 4)
         ("bytes_keccak_f1600_4x" 1) ("bytes_keccak_xof4x" 4) ("i64_vec_pqmul" 4) ("i64_vec_ecc" 4)
         ("strbuf_push_f64" 2) ("strbuf_push_f32" 2) ("f64_to_bits" 1) ("bits_to_f64" 1) ("i64_popcnt" 1) ("i64_ctz" 1) ("i64_clz" 1)
+        ("f64_fma" 3) ("f32_fma" 3) ("f16_bits_to_f32" 1) ("f32_to_f16_bits" 1)
         ("vecx_append" 2) ("vecx_push" 2) ("vecx_sub" 3)
         ("vecx_take" 2) ("vecx_drop" 2) ("vecx_tail" 1)))))
 
@@ -573,6 +574,23 @@
       (cons cname acc)
       (cons (nth 1 bi) (cons (nth 2 bi) acc)))))
 
+;; Select the exact software fallback by opcode, floating-point lane type and lane count.
+;; Scalar operations use one lane; integer vectors and preconditioned 32-byte FMA need no helper.
+(def xa-air-fpx-soft-helper (op lane lanes)
+  (cond
+    ((equal op "l.f16.widen") "rt_f16_to_f32")
+    ((equal op "l.f16.narrow") "rt_f32_to_f16")
+    ((equal op "v.f16.widen") "rt_f16_widen_v")
+    ((equal op "v.f16.narrow") "rt_f16_narrow_v")
+    ((equal op "l.fma") (if (equal lane "f32") "rt_fma_soft_f32" "rt_fma_soft_f64"))
+    ((equal op "l.fmsub") (if (equal lane "f32") "rt_fmsub_soft_f32" "rt_fmsub_soft_f64"))
+    ((equal op "v.fma")
+     (cond
+       ((equal lane "f32") (cond ((equal lanes 4) "rt_fma_soft_v4f32") ((equal lanes 8) nil) (t "rt_fma_soft_f32")))
+       ((equal lane "f64") (cond ((equal lanes 2) "rt_fma_soft_v2f64") ((equal lanes 4) nil) (t "rt_fma_soft_f64")))
+       (t nil)))
+    (t nil)))
+
 ;; Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
 (def xa-air-rt-shake-fn-refs-inst (ins acc)
   (let* ((op0 (xa-air-inst-op ins))
@@ -599,6 +617,17 @@
       ((equal op "l.store.wb") (cons "rt_rem_slot" acc))
       ((or (equal op "l.sdiv") (equal op "l.udiv") (equal op "l.srem") (equal op "l.urem"))
        (cons "rt_div_zero" acc))
+      ((xa-str-in op "l.fma" "l.fmsub" "v.fma" "l.f16.widen" "l.f16.narrow" "v.f16.widen" "v.f16.narrow")
+       (let* ((ty (nth 1 (car (xa-air-inst-dsts ins))))
+              (lane (if (pairp ty) (str (nth 1 ty)) ty))
+              (lanes (if (pairp ty) (nth 2 ty) 1))
+              (rt (xa-air-fpx-soft-helper op lane lanes)))
+         ;; Wasm legalizes vector conversions into per-lane calls, rather than the native scratch ABI.
+         (cond
+           ((equal op "v.f16.widen") (cons rt (cons "rt_f16_to_f32" acc)))
+           ((equal op "v.f16.narrow") (cons rt (cons "rt_f32_to_f16" acc)))
+           (rt (cons rt acc))
+           (t acc))))
       (t acc))))
 
 ;; Extracts direct and implicit runtime routine dependencies from a block terminator (tailcalls, catch-ret, traps).
@@ -745,6 +774,21 @@
         (xa-air-rt-raw-push-let-inits (cdr bs) (cons (nth 2 b) stk))
         (xa-air-rt-raw-push-let-inits (cdr bs) stk)))))
 
+;; Include calls introduced after Alien-S lowering in the raw runtime and template reachability graphs.
+(def- xa-air-rt-raw-fpx-refs (hd target acc)
+  (let* ((refs (cond
+                ((equal hd "fma") '("rt_fma_soft_f64"))
+                ((equal hd "f32-fma") '("rt_fma_soft_f32"))
+                ((equal hd "fmsub") '("rt_fmsub_soft_f64"))
+                ((equal hd "f32-fmsub") '("rt_fmsub_soft_f32"))
+                ((equal hd "f16-widen") '("rt_f16_to_f32"))
+                ((equal hd "f16-narrow") '("rt_f32_to_f16"))
+                ((equal hd "vfma") '("rt_fma_soft_v2f64" "rt_fma_soft_v4f32"))
+                (t nil)))
+         (chain (if refs (xa-air-rt-target-chain target) nil)))
+    (if (or (xa-air-rt-in-list-p "x86-64" chain) (xa-air-rt-in-list-p "wasm32" chain))
+      (xa-rev-prepend refs acc) acc)))
+
 ;; Scans an unlowered Alien-S v2 routine body for callee, data, closure, div-zero, and trap dependencies.
 (def xa-air-rt-raw-scan-body (stk target bclo-tbl acc)
   (if (null stk)
@@ -763,7 +807,8 @@
         ((not (xa-air-proper-list-p form))
          (xa-air-rt-raw-scan-body (cons (car form) (cons (cdr form) rem)) target bclo-tbl acc))
         (t
-         (let ((hd (xa-air-rt-kw-str (car form))))
+         (let* ((hd (xa-air-rt-kw-str (car form)))
+                (acc (xa-air-rt-raw-fpx-refs hd target acc)))
            (cond
              ((equal hd "impl")
               (let ((branch (xa-air-rt-pick-impl (cdr form) target)))
@@ -1067,6 +1112,21 @@
 ;; Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
 (def xa-air-rt-full-raw-and-lbl-map ()
   (xa-air-rt-full-raw-and-lbl-map-for "x86-64"))
+
+;; Analyze feature preconditions over the entire x86-64 runtime, never an individually compiled routine.
+(def xa-air-rt-fpre-table ()
+  (xa-be-x64-fpx-preconds (car (xa-air-rt-full-mod-and-lbl-map "x86-64"))))
+
+;; Give raw backend regression fixtures the same exact numeric leaves as the production runtime.
+(def xa-air-rt-link-fixture (user)
+  (let* ((rt (xa-air-rt-full-mod-and-lbl-map "x86-64")) (fns (xa-air-mod-funcs (car rt)))
+         (maps (xa-air-rt-shake-build-rt-maps fns (map) (map) nil))
+         (roots (xa-air-rt-shake-scan-mod-fns (xa-air-mod-funcs user) nil))
+         (live (xa-air-rt-shake-worklist roots (map) (nth 1 maps) (car maps)))
+         (kept (xa-air-l-fix-effects-opts (xa-air-rt-shake-filter-fns fns live nil) t)))
+    (cons (xa-air-mk-mod (xa-air-mod-name user) (xa-air-mod-data user)
+            (xa-append-fast (xa-air-mod-funcs user) kept)
+            (xa-air-mod-attrs user)) (cdr rt))))
 
 ;; Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
 (def xa-air-rt-rform-names-map (rforms m)
@@ -1405,7 +1465,7 @@
                         "rt_conn_pend" "rt_hs_next" "rt_hs_slots" "rt_ux_fd_lock"
                         "rt_ux_fd_generation" "rt_unix_fd_tab" "rt_shm_generation" "rt_shm_tab"
                         "rt_proc_lock" "rt_proc_generation" "rt_rl_stdin_poison" "rt_proc_tab"
-                        "rt_has_avx2_fma" "rt_has_sha_ni" "rt_has_sse42" "rt_mmap_tab" "rt_uring_tab"))
+                        "rt_has_avx2_fma" "rt_has_f16c" "rt_has_sha_ni" "rt_has_sse42" "rt_mmap_tab" "rt_uring_tab"))
          (all (xa-append-fast (map-keys lmap)
                 (xa-append-fast tramps
                   (xa-append-fast globals (map-keys bclo))))))
@@ -1414,6 +1474,16 @@
 ;; Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
 (def xa-air-rt-jit-syms ()
   (xa-air-rt-jit-syms-from (xa-air-rt-full-fn-lbl-map)))
+
+;; Exclude closed-entry x64 routines from the JIT address table; only guarded runtime callers may reach them.
+(def xa-air-rt-jit-syms-x64 (lmap p)
+  (xa-air-rt-jit-drop-fpre (xa-air-rt-jit-syms-from lmap) p nil))
+
+;; Preserve export ordering while omitting entries that depend on an incoming feature proof.
+(def- xa-air-rt-jit-drop-fpre (names p rev)
+  (if (null names) (reverse rev)
+    (let ((nm (car names)))
+      (xa-air-rt-jit-drop-fpre (cdr names) p (if (xa-sb-get-val nm p) rev (cons nm rev))))))
 
 ;; Tests whether a symbol references any JIT or sandbox runtime entry point or closure.
 (def xa-air-rt-jit-ref-p (sym)

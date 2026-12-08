@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1482,7 +1482,7 @@ func xaAirOptLvMem(ins any, cx any) any {
 
 // Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) for an IV-free operand of that type
 // the dispatch can materialize, ('l vterm root cb sc off pos idx) for a trace load (byte position root + cb), ('o vop
-// x y) for a binary op with a vector form, ('u vop x) for a unary one (`v.sqrt`), else nil.
+// x y) for a binary op, ('u vop x) for square root, ('f vop x y z) for an already fused op, else nil.
 func xaAirOptLvVt(a any, cx any, ety any, lds any, d int64) any {
 	r := xaAirOptLvURes(a, alVecRef(cx, 3), 0)
 	fx := alVecRef(cx, 1)
@@ -1534,28 +1534,44 @@ func xaAirOptLvVt(a any, cx any, ety any, lds any, d int64) any {
 	}
 }
 
-// Unary- and binary-op case of xa-air-opt-lv-vt.
+// Arithmetic node case of xa-air-opt-lv-vt. A negative product can only feed a store because it is emitted per lane.
 func xaAirOptLvVtOp(r any, cx any, ety any, lds any, d int64) any {
 	ins := xaAirOptLoopDef(nth(1, r), alVecRef(cx, 1))
 	op := func() any { if (ins == nil) { return "" }; return xaAirOptLicmOpstr(xaAirInstOp(ins)) }()
 	args := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
-	vop := xaAirOptLvMapVop(op, ety)
+	vop := func() any { if (alEqual(ety, "f64") && alEqual(op, "l.fmsub") && (d == 0)) { return "l.fmsub" }; return xaAirOptLvMapVop(op, ety) }()
 	un := alEqual(vop, "v.sqrt")
+	ternary := (alEqual(vop, "v.fma") || alEqual(vop, "l.fmsub"))
 	site := xaAirOptLicmSite(nth(1, r), alVecRef(alVecRef(cx, 1), 2), alVecRef(alVecRef(cx, 1), 0))
 	if ((vop == nil) ||
-		(!(xaListLen(args) == func() any { if alTruthy(un) { return 1 }; return 2 }())) ||
+		(!(xaListLen(args) == func() any {
+			if alTruthy(un) {
+				return 1
+			} else if alTruthy(ternary) {
+				return 3
+			} else {
+				return 2
+			}
+		}())) ||
 		(site == nil) ||
 		(!(alHas(alVecRef(alVecRef(cx, 0), 1), nth(0, site))))) {
 		return nil
 	} else {
 		x := xaAirOptLvVt(nth(0, args), cx, ety, lds, alWrap((d + 1)))
 		y := func() any { if alTruthy(un) { return nil }; return xaAirOptLvVt(nth(1, args), cx, ety, lds, alWrap((d + 1))) }()
+		z := func() any { if alTruthy(ternary) { return xaAirOptLvVt(nth(2, args), cx, ety, lds, alWrap((d + 1))) }; return nil }()
 		if (x == nil) {
 			return nil
 		} else if alTruthy(un) {
 			return []any{alSym("u"), vop, x}
 		} else if (y == nil) {
 			return nil
+		} else if alTruthy(ternary) {
+			if (z == nil) {
+				return nil
+			} else {
+				return []any{alSym("f"), vop, x, y, z}
+			}
 		} else {
 			return []any{alSym("o"), vop, x, y}
 		}
@@ -1588,10 +1604,11 @@ func xaAirOptLvVtEq(wl any, l int64) any {
 			} else {
 				return nil
 			}
-		} else if alEq(alHead(x), alSym("o")) {
+		} else if (alEq(alHead(x), alSym("o")) || alEq(alHead(x), alSym("f"))) {
 			if alEqual(nth(1, x), nth(1, y)) {
+				rest := func() any { if alEq(alHead(x), alSym("f")) { return alCons(alCons(nth(4, x), nth(4, y)), alTail(wl)) }; return alTail(wl) }()
 				return xaAirOptLvVtEq(
-					alCons(alCons(nth(2, x), nth(2, y)), alCons(alCons(nth(3, x), nth(3, y)), alTail(wl))),
+					alCons(alCons(nth(2, x), nth(2, y)), alCons(alCons(nth(3, x), nth(3, y)), rest)),
 					l,
 				)
 			} else {
@@ -1620,6 +1637,8 @@ func xaAirOptLvVtLeaves(wl any, lds any, invs any) any {
 		return xaAirOptLvVtLeaves(alTail(wl), alCons(alHead(wl), lds), invs)
 	} else if alEq(alHead(alHead(wl)), alSym("i")) {
 		return xaAirOptLvVtLeaves(alTail(wl), lds, alCons(nth(1, alHead(wl)), invs))
+	} else if alEq(alHead(alHead(wl)), alSym("f")) {
+		return xaAirOptLvVtLeaves(append(alTail(alTail(alHead(wl))), alTail(wl)), lds, invs)
 	} else {
 		return xaAirOptLvVtLeaves(
 			alCons(nth(2, alHead(wl)), alCons(nth(3, alHead(wl)), alTail(wl))),
@@ -2084,15 +2103,34 @@ func xaAirOptLvSvOp(r any, cx any, env any, bm any, lds any, vty any, ms any, d 
 	args := func() any { if (ins == nil) { return nil }; return xaAirInstArgs(ins) }()
 	vop := func() any { if (ins == nil) { return nil }; return xaAirOptLvMapVop(xaAirOptLicmOpstr(xaAirInstOp(ins)), nth(1, vty)) }()
 	un := alEqual(vop, "v.sqrt")
+	ternary := alEqual(vop, "v.fma")
 	ok := ((!(vop == nil)) &&
-		(xaListLen(args) == func() any { if alTruthy(un) { return 1 }; return 2 }()))
+		(xaListLen(args) == func() any {
+			if alTruthy(un) {
+				return 1
+			} else if alTruthy(ternary) {
+				return 3
+			} else {
+				return 2
+			}
+		}()))
 	cm := alAnd(
 		ok,
 		func() any {
-			return alAnd((!alTruthy(un)), func() any { return xaAirOptLvSvCommP(nth(0, args), vop, cx, bm, vty) })
+			return alAnd(
+				(!alTruthy(un)),
+				func() any {
+					return alAnd(
+						(!alTruthy(ternary)),
+						func() any {
+							return xaAirOptLvSvCommP(nth(0, args), vop, cx, bm, vty)
+						},
+					)
+				},
+			)
 		},
 	)
-	rb := func() any { if (alTruthy(ok) && (!alTruthy(un)) && (!alTruthy(cm))) { return xaAirOptLvSvRebc(nth(0, args), cx, env, bm, vty, ms) }; return nil }()
+	rb := func() any { if (alTruthy(ok) && (!alTruthy(un)) && (!alTruthy(ternary)) && (!alTruthy(cm))) { return xaAirOptLvSvRebc(nth(0, args), cx, env, bm, vty, ms) }; return nil }()
 	x := func() any {
 		if (!alTruthy(ok)) {
 			return nil
@@ -2113,17 +2151,40 @@ func xaAirOptLvSvOp(r any, cx any, env any, bm any, lds any, vty any, ms any, d 
 			return xaAirOptLvSv(nth(1, args), cx, env, bm, lds, vty, alTail(x), alWrap((d + 1)))
 		}
 	}()
-	if (y == nil) {
+	z := func() any { if (alTruthy(ternary) && alTruthy(y)) { return xaAirOptLvSv(nth(2, args), cx, env, bm, lds, vty, alTail(y), alWrap((d + 1))) }; return y }()
+	if (z == nil) {
 		return nil
 	} else {
 		return xaAirOptLoopEmit(
-			alTail(y),
+			alTail(z),
 			"lv_vo",
 			vty,
 			vop,
-			func() any { if alTruthy(un) { return []any{alHead(x)} }; return []any{alHead(x), alHead(y)} }(),
+			func() any {
+				if alTruthy(un) {
+					return []any{alHead(x)}
+				} else if alTruthy(ternary) {
+					return []any{alHead(x), alHead(y), alHead(z)}
+				} else {
+					return []any{alHead(x), alHead(y)}
+				}
+			}(),
 			alVecRef(cx, 1),
 		)
+	}
+}
+
+// Pack the three vector inputs of a store-root FMSUB for ordered, fused lane stores.
+func xaAirOptLvSvFmsub(args any, cx any, env any, bm any, lds any, vty any, ms any, acc any) any {
+	if (args == nil) {
+		return alCons(alCons(alSym("fmsub"), reverse(acc)), ms)
+	} else {
+		r := xaAirOptLvSv(alHead(args), cx, env, bm, lds, vty, ms, 1)
+		if (r == nil) {
+			return nil
+		} else {
+			return xaAirOptLvSvFmsub(alTail(args), cx, env, bm, lds, vty, alTail(r), alCons(alHead(r), acc))
+		}
 	}
 }
 
@@ -2344,7 +2405,9 @@ func xaAirOptLvSlpGk(gs any, k int64, cx any, env any, bm any, lds any, vty any,
 		return xaAirOptLvSlpGk(alTail(gs), k, cx, env, bm, lds, vty, ms, acc, any_2)
 	} else {
 		e := alGet(alVecRef(alHead(gs), 1), alWrap((k * w)))
-		v := xaAirOptLvSv(nth(8, e), cx, env, bm, lds, vty, ms, 0)
+		a := xaAirOptLvURes(nth(8, e), alVecRef(cx, 3), 0)
+		fx := alVecRef(cx, 1)
+		v := func() any { if alEqual(xaAirOptLoopDefOp(a, fx), "l.fmsub") { return xaAirOptLvSvFmsub(xaAirOptLoopDefArgs(a, fx), cx, env, bm, lds, vty, ms, nil) }; return xaAirOptLvSv(a, cx, env, bm, lds, vty, ms, 0) }()
 		if (v == nil) {
 			return nil
 		} else if alTruthy(alVecRef(alHead(gs), 7)) {
@@ -2386,22 +2449,24 @@ func xaAirOptLvSlpStores(evs any, cx any, env any, vty any, ms any) any {
 		args := xaAirInstArgs(nth(1, e))
 		bo := xaAirOptLvSvBoff(nth(2, args), nth(6, e), nth(7, e), env, alVecRef(cx, 3), ms, alVecRef(cx, 1))
 		db := xaAirOptSubstOp(xaAirOptLvURes(nth(1, args), alVecRef(cx, 3), 0), env)
-		si := xaAirMkInst(
-			nil,
-			"v.store",
-			[]any{[]any{alSym("imm-type"), vty}, db, alHead(bo), alTail(alHead(evs))},
-			nil,
-			nil,
-			nil,
-		)
+		v := alTail(alHead(evs))
 		m1 := alTail(bo)
-		return xaAirOptLvSlpStores(
-			alTail(evs),
-			cx,
-			env,
-			vty,
-			[]any{alCons(si, alVecRef(m1, 0)), alVecRef(m1, 1), alVecRef(m1, 2)},
-		)
+		m2 := func() any {
+			if alEq(alHead(v), alSym("fmsub")) {
+				return xaAirOptLvFmsubStores(alTail(v), db, alHead(bo), vty, 0, m1, alVecRef(cx, 1))
+			} else {
+				si := xaAirMkInst(
+					nil,
+					"v.store",
+					[]any{[]any{alSym("imm-type"), vty}, db, alHead(bo), v},
+					nil,
+					nil,
+					nil,
+				)
+				return []any{alCons(si, alVecRef(m1, 0)), alVecRef(m1, 1), alVecRef(m1, 2)}
+			}
+		}()
+		return xaAirOptLvSlpStores(alTail(evs), cx, env, vty, m2)
 	}
 }
 

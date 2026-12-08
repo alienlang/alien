@@ -1867,6 +1867,8 @@ pub fn xa_air_rt_finish_expr_call(kind: Val, extra: Val, vals: Val, st: Val) -> 
         xa_air_rt_emit1("fm_", extra, "l.fma", vec![head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     } else if (kind == sym("fmsub")) {
         xa_air_rt_emit1("fms_", extra, "l.fmsub", vec![head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    } else if (kind == sym("f16")) {
+        xa_air_rt_emit1("hf_", tail(extra), head(extra), vec![head(nth(0, vals))], st)
     } else if (kind == sym("s-byte-at")) {
         xa_air_rt_s_byte_at(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     } else if (kind == sym("s-load-u64")) {
@@ -2731,6 +2733,10 @@ fn xa_air_rt_step_expr_alu(hd: Val, form: Val, kstk: Val, st: Val) -> Val {
         xa_air_rt_eval_args(sym("fmsub"), "f64", vec![nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     } else if (hd == "f32-fmsub") {
         xa_air_rt_eval_args(sym("fmsub"), "f32", vec![nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
+    } else if (hd == "f16-widen") {
+        xa_air_rt_eval_args(sym("f16"), cons("l.f16.widen", "f32"), vec![nth(1, form)], None, kstk, st)
+    } else if (hd == "f16-narrow") {
+        xa_air_rt_eval_args(sym("f16"), cons("l.f16.narrow", "i64"), vec![nth(1, form)], None, kstk, st)
     } else {
         xa_air_rt_step_expr_mem(hd, form, kstk, st)
     }

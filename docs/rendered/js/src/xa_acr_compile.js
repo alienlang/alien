@@ -2447,7 +2447,7 @@ function xaAcrCompileX64ObjTd(forms, td, o2P, preemptP, libP, libPfx, nurseryByt
       const rtDm = xaAirBuildDataMapLoop(rtModData, new Map());
       const cmod0r = xaAirPreinternDataLoop(rtModData, cmod0c);
       const pswap = xaObjX64AndroidPthreadSwap(true, xaAirModFuncs(rtMod));
-      const rr = xaObjX64CompileFnsTd(head(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1, null);
+      const rr = xaObjX64CompileRtTd(head(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1);
       const cmod1 = head(rr);
       const rtIrs = tail(rr);
       const optDm = xaAirBuildDataMapLoop(optData, new Map());

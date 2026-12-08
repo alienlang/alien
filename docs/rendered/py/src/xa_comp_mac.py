@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 197 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 196 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -931,6 +931,8 @@ def xa_builtin_info_f64(name):
         return [2, "rt_b_f64_div", "rt_clo_f64_div"]
     elif al_equal(name, "f64sqrt"):
         return [1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"]
+    elif al_equal(name, "f64-fma"):
+        return [3, "rt_b_f64_fma", "rt_clo_f64_fma"]
     elif al_equal(name, "f64<"):
         return [2, "rt_b_f64_lt", "rt_clo_f64_lt"]
     elif al_equal(name, "f64>"):
@@ -968,9 +970,11 @@ def xa_builtin_info_f64(name):
     else:
         return xa_word_builtin_info(name)
 
-# Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+# Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 def xa_builtin_info_f32(name):
-    if al_equal(name, "f32-vec-make"):
+    if al_equal(name, "f32-fma"):
+        return [3, "rt_b_f32_fma", "rt_clo_f32_fma"]
+    elif al_equal(name, "f32-vec-make"):
         return [2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"]
     elif al_equal(name, "f32-vec-from-list"):
         return [1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"]
@@ -1003,7 +1007,7 @@ def xa_builtin_info_f32(name):
     elif al_equal(name, "f32-vec-rng-select"):
         return [10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
     else:
-        return None
+        return xa_word_builtin_info(name)
 
 # Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
 def xa_builtin_info_ffi(name):
@@ -1132,6 +1136,8 @@ def xa_builtin_info_f(name):
             return xa_builtin_info_f64(name)
         elif al_equal(__xar_case_k, 51):
             return xa_builtin_info_f32(name)
+        elif al_equal(__xar_case_k, 49):
+            return xa_word_builtin_info(name)
         elif al_equal(__xar_case_k, 117):
             if al_equal(name, "functionp"):
                 return [1, "rt_b_functionp", "rt_clo_functionp"]
@@ -1661,14 +1667,6 @@ def xa_builtin_info_under(name):
         return [1, "rt_b_future", "rt_clo_future"]
     else:
         return None
-
-# Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
-# runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
-def xa_w13_fp_builtin_reserved_p(nm) -> bool:
-    return (
-        al_equal(nm, "f64-fma") or
-        (al_equal(nm, "f32-fma") or (al_equal(nm, "f16-bits->f32") or al_equal(nm, "f32->f16-bits")))
-    )
 
 # First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 def xa_builtin_info(name):

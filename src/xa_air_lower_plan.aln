@@ -1262,7 +1262,7 @@
     (t
      ;; the unknown-function text for a name that is neither a user function nor a builtin; known builtins AIR cannot lower keep the AIR text
      (if (null (xa-builtin-info fn-name))
-       (xa-air-err (if (xa-w13-fp-builtin-reserved-p fn-name) (cat fn-name ": not available in this build") (cat "Unbound variable: " fn-name)))
+       (xa-air-err (cat "Unbound variable: " fn-name))
        (xa-air-err (cat "air-lower: unknown function " fn-name))))))
 
 ;; Plan a builtin call with `pure-clo-ok` disabled.

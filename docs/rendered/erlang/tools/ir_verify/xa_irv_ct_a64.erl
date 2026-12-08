@@ -1281,12 +1281,12 @@ xca_step_adr(C, St, Ins, Idx) ->
 % -spec xca_float_op_p(any()) -> boolean().
 xca_float_op_p(Op) ->
     case Op of
-        AlCase_1 when AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fmsub-d'; AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'scvtf-dx'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fmsub-s'; AlCase_1 =:= 'fcmp-s'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fdiv'; AlCase_1 =:= 'v-fsqrt'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-faddp-d' -> true;
+        AlCase_1 when AlCase_1 =:= 'fadd-d'; AlCase_1 =:= 'fsub-d'; AlCase_1 =:= 'fmul-d'; AlCase_1 =:= 'fdiv-d'; AlCase_1 =:= 'fsqrt-d'; AlCase_1 =:= 'fmadd-d'; AlCase_1 =:= 'fmsub-d'; AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'scvtf-dx'; AlCase_1 =:= 'fcvtzs-xd'; AlCase_1 =:= 'fadd-s'; AlCase_1 =:= 'fsub-s'; AlCase_1 =:= 'fmul-s'; AlCase_1 =:= 'fdiv-s'; AlCase_1 =:= 'fsqrt-s'; AlCase_1 =:= 'fmadd-s'; AlCase_1 =:= 'fmsub-s'; AlCase_1 =:= 'fcmp-s'; AlCase_1 =:= 'fcvt-ds'; AlCase_1 =:= 'fcvt-sd'; AlCase_1 =:= 'fcvt-sh'; AlCase_1 =:= 'fcvt-hs'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fdiv'; AlCase_1 =:= 'v-fsqrt'; AlCase_1 =:= 'v-fmla'; AlCase_1 =:= 'v-fmls'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt'; AlCase_1 =:= 'v-fcvtl'; AlCase_1 =:= 'v-fcvtl2'; AlCase_1 =:= 'v-fcvtl-h'; AlCase_1 =:= 'v-fcvtl2-h'; AlCase_1 =:= 'v-fcvtn-h'; AlCase_1 =:= 'v-fcvtn2-h'; AlCase_1 =:= 'v-faddp-d' -> true;
         _ -> nil
     end.
 
-%% Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
-%% 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+%% Source register keys read by an FP/SIMD instruction (destination included when it accumulates or `v-fcvtn2-h`
+%% inserts into it). v-eor has 5-operand (arr vd vn vm) and 4-operand 16B forms; either reads exactly vn and vm.
 % -spec xca_simd_srcs(list()) -> list().
 xca_simd_srcs(Ins) ->
     Op = al_car(Ins),
@@ -1296,16 +1296,16 @@ xca_simd_srcs(Ins) ->
             false -> [xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))]
         end;
         AlCase_1 when AlCase_1 =:= 'v-add'; AlCase_1 =:= 'v-sub'; AlCase_1 =:= 'v-mul'; AlCase_1 =:= 'v-smin'; AlCase_1 =:= 'v-smax'; AlCase_1 =:= 'v-cmeq'; AlCase_1 =:= 'v-cmgt'; AlCase_1 =:= 'v-orr'; AlCase_1 =:= 'v-and'; AlCase_1 =:= 'v-fadd'; AlCase_1 =:= 'v-fsub'; AlCase_1 =:= 'v-fmul'; AlCase_1 =:= 'v-fdiv'; AlCase_1 =:= 'v-fcmeq'; AlCase_1 =:= 'v-fcmgt' -> [xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
-        AlCase_2 when AlCase_2 =:= 'v-mla'; AlCase_2 =:= 'v-fmla'; AlCase_2 =:= 'v-bsl' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
+        AlCase_2 when AlCase_2 =:= 'v-mla'; AlCase_2 =:= 'v-fmla'; AlCase_2 =:= 'v-fmls'; AlCase_2 =:= 'v-bsl' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
         AlCase_3 when AlCase_3 =:= 'v-ushr'; AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv'; AlCase_3 =:= 'v-dup-elt'; AlCase_3 =:= 'v-fsqrt' -> [xca_v(al_nth(3, Ins))];
         'v-usra' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
         'v-dup-gpr' -> [al_nth(3, Ins)];
         AlCase_4 when AlCase_4 =:= 'v-sha256h'; AlCase_4 =:= 'v-sha256h2'; AlCase_4 =:= 'v-sha256su1' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
-        'v-sha256su0' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins))];
-        AlCase_5 when AlCase_5 =:= 'fadd-d'; AlCase_5 =:= 'fsub-d'; AlCase_5 =:= 'fmul-d'; AlCase_5 =:= 'fdiv-d'; AlCase_5 =:= 'fadd-s'; AlCase_5 =:= 'fsub-s'; AlCase_5 =:= 'fmul-s'; AlCase_5 =:= 'fdiv-s' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
-        AlCase_6 when AlCase_6 =:= 'fmadd-d'; AlCase_6 =:= 'fmsub-d'; AlCase_6 =:= 'fmadd-s'; AlCase_6 =:= 'fmsub-s' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
-        AlCase_7 when AlCase_7 =:= 'fcmp-d'; AlCase_7 =:= 'fcmp-s' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins))];
-        AlCase_8 when AlCase_8 =:= 'fmov-dx'; AlCase_8 =:= 'fmov-sx'; AlCase_8 =:= 'scvtf-dx' -> [al_nth(2, Ins)];
+        AlCase_5 when AlCase_5 =:= 'v-sha256su0'; AlCase_5 =:= 'v-fcvtn2-h' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins))];
+        AlCase_6 when AlCase_6 =:= 'fadd-d'; AlCase_6 =:= 'fsub-d'; AlCase_6 =:= 'fmul-d'; AlCase_6 =:= 'fdiv-d'; AlCase_6 =:= 'fadd-s'; AlCase_6 =:= 'fsub-s'; AlCase_6 =:= 'fmul-s'; AlCase_6 =:= 'fdiv-s' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins))];
+        AlCase_7 when AlCase_7 =:= 'fmadd-d'; AlCase_7 =:= 'fmsub-d'; AlCase_7 =:= 'fmadd-s'; AlCase_7 =:= 'fmsub-s' -> [xca_v(al_nth(2, Ins)), xca_v(al_nth(3, Ins)), xca_v(al_nth(4, Ins))];
+        AlCase_8 when AlCase_8 =:= 'fcmp-d'; AlCase_8 =:= 'fcmp-s' -> [xca_v(al_nth(1, Ins)), xca_v(al_nth(2, Ins))];
+        AlCase_9 when AlCase_9 =:= 'fmov-dx'; AlCase_9 =:= 'fmov-sx'; AlCase_9 =:= 'scvtf-dx' -> [al_nth(2, Ins)];
         'v-movi0' -> nil;
         _ -> [xca_v(al_nth(2, Ins))]
     end.
@@ -1323,7 +1323,7 @@ xca_simd_dst(Ins) ->
         );
         AlCase_1 when AlCase_1 =:= 'fcmp-d'; AlCase_1 =:= 'fcmp-s' -> -1;
         AlCase_2 when AlCase_2 =:= 'fmov-xd'; AlCase_2 =:= 'fmov-xs'; AlCase_2 =:= 'fcvtzs-xd'; AlCase_2 =:= 'v-umov-b'; AlCase_2 =:= 'v-umov-h'; AlCase_2 =:= 'v-umov-s'; AlCase_2 =:= 'v-umov-d'; AlCase_2 =:= 'v-smov-b'; AlCase_2 =:= 'v-smov-h'; AlCase_2 =:= 'v-smov-s' -> al_nth(1, Ins);
-        AlCase_3 when AlCase_3 =:= 'v-add'; AlCase_3 =:= 'v-sub'; AlCase_3 =:= 'v-mul'; AlCase_3 =:= 'v-mla'; AlCase_3 =:= 'v-smin'; AlCase_3 =:= 'v-smax'; AlCase_3 =:= 'v-cmeq'; AlCase_3 =:= 'v-cmgt'; AlCase_3 =:= 'v-orr'; AlCase_3 =:= 'v-and'; AlCase_3 =:= 'v-bsl'; AlCase_3 =:= 'v-fadd'; AlCase_3 =:= 'v-fsub'; AlCase_3 =:= 'v-fmul'; AlCase_3 =:= 'v-fmla'; AlCase_3 =:= 'v-fcmeq'; AlCase_3 =:= 'v-fcmgt'; AlCase_3 =:= 'v-ushr'; AlCase_3 =:= 'v-usra'; AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv'; AlCase_3 =:= 'v-dup-gpr'; AlCase_3 =:= 'v-dup-elt'; AlCase_3 =:= 'v-fdiv'; AlCase_3 =:= 'v-fsqrt' -> xca_v(al_nth(2, Ins));
+        AlCase_3 when AlCase_3 =:= 'v-add'; AlCase_3 =:= 'v-sub'; AlCase_3 =:= 'v-mul'; AlCase_3 =:= 'v-mla'; AlCase_3 =:= 'v-smin'; AlCase_3 =:= 'v-smax'; AlCase_3 =:= 'v-cmeq'; AlCase_3 =:= 'v-cmgt'; AlCase_3 =:= 'v-orr'; AlCase_3 =:= 'v-and'; AlCase_3 =:= 'v-bsl'; AlCase_3 =:= 'v-fadd'; AlCase_3 =:= 'v-fsub'; AlCase_3 =:= 'v-fmul'; AlCase_3 =:= 'v-fmla'; AlCase_3 =:= 'v-fmls'; AlCase_3 =:= 'v-fcmeq'; AlCase_3 =:= 'v-fcmgt'; AlCase_3 =:= 'v-ushr'; AlCase_3 =:= 'v-usra'; AlCase_3 =:= 'v-addv'; AlCase_3 =:= 'v-sminv'; AlCase_3 =:= 'v-smaxv'; AlCase_3 =:= 'v-dup-gpr'; AlCase_3 =:= 'v-dup-elt'; AlCase_3 =:= 'v-fdiv'; AlCase_3 =:= 'v-fsqrt' -> xca_v(al_nth(2, Ins));
         _ -> xca_v(al_nth(1, Ins))
     end.
 

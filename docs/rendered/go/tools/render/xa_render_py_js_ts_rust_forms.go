@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 90 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 95 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -210,6 +210,62 @@ func alDel(m any, k any) map[any]any {
 	return out
 }
 func alValues(xs ...any) []any { return xs }
+
+// Emit the Python float bridge. FastTwoSum and round-to-odd leave only one binary32 rounding.
+// local
+func xarPyFpxPrelude(used map[any]any) string {
+	return alCat(func() any { if (alHas(used, "al_f32_fma") || alHas(used, "al_f16_narrow")) { return alCat("def al_round_f32(x):\n", "    import math, struct\n", "    try:\n        return struct.unpack('>f', struct.pack('>f', x))[0]\n", "    except OverflowError:\n        return math.copysign(math.inf, x)\n") }; return "" }(), xarPjtrMPrelude(
+		used,
+		"al_f64_fma"(alCat("def al_f64_fma(a, b, c):\n", "    from math import fma  # Python 3.13+; no unfused fallback.\n", "    return fma(a, b, c)\n")),
+		"al_f32_fma"(alCat("def al_f32_fma(a, b, c):\n", "    import math, struct\n", "    a, b, c = al_round_f32(a), al_round_f32(b), al_round_f32(c)\n", "    p = a * b  # The binary32 product is exact in binary64.\n", "    if abs(p) < abs(c): p, c = c, p\n", "    s = p + c\n", "    if not math.isfinite(s): return s\n", "    err = c - (s - p)  # FastTwoSum residual.\n", "    if err != 0 and struct.pack('>d', s)[-1] & 1 == 0:\n", "        s = math.nextafter(s, math.copysign(math.inf, err))\n", "    return al_round_f32(s)\n")),
+		"al_f16_widen"(alCat("def al_f16_widen(h):\n", "    import struct\n", "    sign, exp, frac = (h & 0x8000) << 48, (h >> 10) & 31, h & 1023\n", "    if exp == 0: return (-1.0 if sign else 1.0) * (frac * (2.0 ** -24))\n", "    if exp == 31 and frac: frac |= 512  # Quiet, preserving sign and payload.\n", "    bits = sign | ((2047 if exp == 31 else exp + 1008) << 52) | (frac << 42)\n", "    return struct.unpack('>d', struct.pack('>Q', bits))[0]\n")),
+		"al_f16_narrow"(alCat("def al_f16_narrow(x):\n", "    import math, struct\n", "    x = al_round_f32(x)\n", "    if math.isnan(x): return 0x7e00\n", "    try:\n        return int.from_bytes(struct.pack('>e', x), 'big')\n", "    except OverflowError:\n        return 0xfc00 if x < 0.0 else 0x7c00\n")),
+	))
+}
+
+// Emit typed Rust helpers without relying on an unstable f16 type or casting a fused f64 result to f32.
+// local
+func xarRustFpxPrelude(used map[any]any) string {
+	return xarPjtrMPrelude(
+		used,
+		"al_f64_fma"("fn al_f64_fma(a: f64, b: f64, c: f64) -> f64 { f64::mul_add(a, b, c) }\n"),
+		"al_f32_fma"(alCat("fn al_f32_fma(a: f64, b: f64, c: f64) -> f64 {\n", "    f32::mul_add(a as f32, b as f32, c as f32) as f64\n}\n")),
+		"al_f16_widen"(alCat("fn al_f16_widen(h: i64) -> f64 {\n", "    let sign = ((h as u64) & 0x8000) << 48;\n", "    let exp = ((h as u64) >> 10) & 31;\n", "    let mut frac = (h as u64) & 1023;\n", "    if exp == 0 { return f64::from_bits(sign | ((frac as f64) / 16777216.0).to_bits()); }\n", "    if exp == 31 && frac != 0 { frac |= 512; } // Quiet, preserving sign and payload.\n", "    f64::from_bits(sign | ((if exp == 31 { 2047 } else { exp + 1008 }) << 52) | (frac << 42))\n}\n")),
+		"al_f16_narrow"(alCat("fn al_f16_narrow(x: f64) -> i64 {\n", "    let bits = (x as f32).to_bits();\n", "    let (sign, exp, frac) = ((bits >> 16) & 0x8000, (bits >> 23) & 255, bits & 0x7fffff);\n", "    if exp == 255 && frac != 0 { return 0x7e00; }\n", "    if exp >= 143 { return (sign | 0x7c00) as i64; }\n", "    if exp < 102 { return sign as i64; }\n", "    let (base, shift, mant) = if exp >= 113 { ((exp - 112) << 10, 13, frac) }\n", "        else { (0, 126 - exp, frac | 0x800000) };\n", "    // Add half minus one, plus the retained bit for ties-to-even.\n", "    let rounded = (mant + ((1 << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;\n", "    (sign | (base + rounded)) as i64\n}\n")),
+	)
+}
+
+// Align exact signed significands as BigInts and round once to the requested format, including subnormals.
+// local
+func xarJsSoftFma(ts bool) string {
+	num := func() any { if alTruthy(ts) { return ": number" }; return "" }()
+	return alCat("function al_soft_fma(a", num, ", b", num, ", c", num, ", p", num, ", minExp", num, ")", num, " {\n", "  if (!Number.isFinite(a) || !Number.isFinite(b)) return a * b + c;\n", "  if (!Number.isFinite(c)) return c;\n", "  const view = new DataView(new ArrayBuffer(8));\n", "  function unpack(x", num, ")", func() any { if alTruthy(ts) { return ": [bigint, number, boolean]" }; return "" }(), " {\n", "    view.setFloat64(0, x);\n", "    const bits = view.getBigUint64(0), e = Number((bits >> 52n) & 2047n);\n", "    const negative = (bits >> 63n) !== 0n;\n", "    const m = (bits & ((1n << 52n) - 1n)) | (e === 0 ? 0n : 1n << 52n);\n", "    return [negative ? -m : m, Math.max(1, e) - 1075, negative];\n", "  }\n", "  const [am, ae, an] = unpack(a), [bm, be, bn] = unpack(b), [cm, ce, cn] = unpack(c);\n", "  const pe = ae + be, base = Math.min(pe, ce);\n", "  const sum = ((am * bm) << BigInt(pe - base)) + (cm << BigInt(ce - base));\n", "  if (sum === 0n) return an !== bn && cn ? -0 : 0;\n", "  const mag = sum < 0n ? -sum : sum;\n", "  const shift = Math.max(0, mag.toString(2).length - p, minExp - base);\n", "  let q = mag >> BigInt(shift);\n", "  if (shift > 0) {\n", "    const half = 1n << BigInt(shift - 1), rem = mag - (q << BigInt(shift));\n", "    if (rem > half || (rem === half && (q & 1n) !== 0n)) q += 1n;\n", "  }\n", "  const e = base + shift;\n", "  // Construct the scale exactly (including subnormal powers of two).\n", "  view.setBigUint64(0, e < -1022 ? 1n << BigInt(e + 1074) : BigInt(Math.min(e, 1024) + 1023) << 52n);\n", "  const rounded = Number(q) * view.getFloat64(0);\n", "  return sum < 0n ? -rounded : rounded;\n", "}\n")
+}
+
+// Emit JS/TS wrappers over the exact core and half converters using explicit IEEE bit layouts.
+// local
+func xarJsFpxPrelude(used map[any]any, ts bool) string {
+	num := func() any { if alTruthy(ts) { return ": number" }; return "" }()
+	big := func() any { if alTruthy(ts) { return ": bigint" }; return "" }()
+	return alCat(func() any { if (alHas(used, "al_f64_fma") || alHas(used, "al_f32_fma")) { return xarJsSoftFma(ts) }; return "" }(), xarPjtrMPrelude(
+		used,
+		"al_f64_fma"(alCat("function al_f64_fma(a", num, ", b", num, ", c", num, ")", num, " {\n", "  return al_soft_fma(a, b, c, 53, -1074);\n}\n")),
+		"al_f32_fma"(alCat("function al_f32_fma(a", num, ", b", num, ", c", num, ")", num, " {\n", "  return Math.fround(al_soft_fma(Math.fround(a), Math.fround(b), Math.fround(c), 24, -149));\n}\n")),
+		"al_f16_widen"(alCat("function al_f16_widen(h", big, ")", num, " {\n", "  const sign = (h & 0x8000n) << 48n, exp = (h >> 10n) & 31n;\n", "  let frac = h & 1023n;\n", "  if (exp === 0n) return (sign !== 0n ? -1 : 1) * (Number(frac) / 16777216);\n", "  if (exp === 31n && frac !== 0n) frac |= 512n; // Quiet, preserving sign and payload where exposed by the engine.\n", "  const view = new DataView(new ArrayBuffer(8));\n", "  view.setBigUint64(0, sign | ((exp === 31n ? 2047n : exp + 1008n) << 52n) | (frac << 42n));\n", "  return view.getFloat64(0);\n}\n")),
+		"al_f16_narrow"(alCat("function al_f16_narrow(x", num, ")", big, " {\n", "  const view = new DataView(new ArrayBuffer(4));\n", "  view.setFloat32(0, x);\n", "  const bits = view.getUint32(0);\n", "  const sign = (bits >>> 16) & 0x8000, exp = (bits >>> 23) & 255, frac = bits & 0x7fffff;\n", "  if (exp === 255 && frac !== 0) return 0x7e00n;\n", "  if (exp >= 143) return BigInt(sign | 0x7c00);\n", "  if (exp < 102) return BigInt(sign);\n", "  const shift = exp >= 113 ? 13 : 126 - exp;\n", "  const mant = exp >= 113 ? frac : frac | 0x800000;\n", "  const base = exp >= 113 ? (exp - 112) << 10 : 0;\n", "  // Add half minus one, plus the retained bit for ties-to-even.\n", "  const rounded = (mant + ((1 << (shift - 1)) - 1) + ((mant >>> shift) & 1)) >>> shift;\n", "  return BigInt(sign | (base + rounded));\n}\n")),
+	))
+}
+
+// Select the float prelude without adding helpers to files that do not call these builtins.
+func xarPjtrFpxPrelude(used map[any]any, lang string) string {
+	if alEqual(lang, "py") {
+		return xarPyFpxPrelude(used)
+	} else if alEqual(lang, "rust") {
+		return xarRustFpxPrelude(used)
+	} else {
+		return xarJsFpxPrelude(used, alEqual(lang, "ts"))
+	}
+}
 
 // Format paired `(name, optional-type)` lists as `<pfx><name>: <ty|dflt><sfx>` joined by `jsep`.
 // local

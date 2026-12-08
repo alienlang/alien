@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 111 fns, 0 structs | 13 effectful]
+# [Alien pure view (python) | 112 fns, 0 structs | 13 effectful]
 # effects: sys-exec=4
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1772,6 +1772,40 @@ def xav_i64_ok_p(x) -> bool:
         )
     )
 
+# Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+def xav_check_fpx_inst(ins, fn_name: str, idx: int, op: int, alen: int) -> str | None:
+    s = xav_i2(ins)
+    u = xav_i3(ins)
+    ok = (
+        (lambda __xar_k: (((xav_reg_ok_p(u) if al_truthy(xav_reg_ok_p(s)) else None) if al_num_eq(alen, 4) else None) if al_equal(__xar_k, 215) or al_equal(__xar_k, 216) else ((
+            ((al_bool((s >= 0)) and al_bool((s <= 255))) if al_truthy(fixnump(s)) else None)
+            if al_num_eq(alen, 3)
+            else None
+        ) if al_equal(__xar_k, 220) else ((
+            (
+                ((al_bool((u >= 0)) and al_bool((u <= 255))) if al_truthy(fixnump(u)) else None)
+                if al_truthy(xav_reg_ok_p(s))
+                else None
+            )
+            if al_num_eq(alen, 4)
+            else None
+        ) if al_equal(__xar_k, 221) or al_equal(__xar_k, 223) else ((
+            (
+                (al_bool(al_num_eq(u, 0)) if al_truthy(fixnump(u)) else None)
+                if al_truthy(xav_reg_ok_p(s))
+                else None
+            )
+            if al_num_eq(alen, 4)
+            else None
+        ) if al_equal(__xar_k, 226) else (xav_reg_ok_p(s) if al_num_eq(alen, 3) else None))))))(op)
+        if al_truthy(xav_reg_ok_p(xav_i1(ins)))
+        else None
+    )
+    if al_truthy(ok):
+        return None
+    else:
+        return (fn_name + "@" + str(idx) + ": invalid numeric SIMD operand in op " + str(op))
+
 # Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 def xav_lbl_operand_ok_p(x) -> bool:
     return ((stringp(x) and al_bool((al_len(x) > 0))) or numberp(x))
@@ -2500,7 +2534,7 @@ def xav_x64_lower_edge_non_edges() -> list[Any]:
 
 # RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 def xav_x64_lower_edge_data_syms() -> list[Any]:
-    return ["rt_has_fsgsbase", "rt_has_avx2_fma"]
+    return ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"]
 
 # True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
 # local

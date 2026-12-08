@@ -1477,6 +1477,8 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 	switch __xar_case_k {
 	case alSym("v-fmla"):
 		return xaBeA64Dproc2Word((237030400 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
+	case alSym("v-fmls"):
+		return xaBeA64Dproc2Word((245419008 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
 	case alSym("v-fcmeq"):
 		return xaBeA64Dproc2Word((237036544 | xaBeA64VFpArrBits(a1)), a2, a3, a4)
 	case alSym("v-cmgt"):
@@ -1732,7 +1734,7 @@ func xaBeA64InstWordG3(op any, a1 any, a2 any, a3 any, a4 any) any {
 	}
 }
 
-// Integer NEON encodings for the two-lane PQC arithmetic.
+// Extended integer NEON and binary16 conversion encodings.
 // local
 func xaBeA64InstWordPq(op any, a1 any, a2 any, a3 any, a4 any) any {
 	__xar_case_k := op
@@ -1747,6 +1749,28 @@ func xaBeA64InstWordPq(op any, a1 any, a2 any, a3 any, a4 any) any {
 		return xaBeA64Dproc2Word(782286848, a1, a2, a3)
 	case alSym("v-smull-s2"):
 		return xaBeA64Dproc2Word(245415936, a1, a2, a3)
+	case alSym("v-smull-s4"):
+		return xaBeA64Dproc2Word(241221632, a1, a2, a3)
+	case alSym("v-smull2-s4"):
+		return xaBeA64Dproc2Word(1314963456, a1, a2, a3)
+	case alSym("v-smull-h8"):
+		return xaBeA64Dproc2Word(237027328, a1, a2, a3)
+	case alSym("v-smull2-h8"):
+		return xaBeA64Dproc2Word(1310769152, a1, a2, a3)
+	case alSym("v-saddlp-s4"):
+		return xaBeA64Dproc2Word(1314924544, a1, a2, 0)
+	case alSym("fcvt-sh"):
+		return xaBeA64Dproc2Word(518144000, a1, a2, 0)
+	case alSym("fcvt-hs"):
+		return xaBeA64Dproc2Word(505659392, a1, a2, 0)
+	case alSym("v-fcvtl-h"):
+		return xaBeA64Dproc2Word(237074432, a1, a2, 0)
+	case alSym("v-fcvtl2-h"):
+		return xaBeA64Dproc2Word(1310816256, a1, a2, 0)
+	case alSym("v-fcvtn-h"):
+		return xaBeA64Dproc2Word(237070336, a1, a2, 0)
+	case alSym("v-fcvtn2-h"):
+		return xaBeA64Dproc2Word(1310812160, a1, a2, 0)
 	case alSym("v-shll-s2"):
 		return xaBeA64Dproc2Word(782317568, a1, a2, 0)
 	case alSym("v-sshr"):

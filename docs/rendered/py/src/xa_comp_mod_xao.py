@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 9 effectful]
+# [Alien pure view (python) | 161 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -39,6 +39,7 @@ def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by
 def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
     if not isinstance(s, str): return s[i:j]
     return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
+def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Encode a 5-byte relative `jmp`/`call` in an XAO `.text` stream, emitting a 32-bit relocation when `lbl` is external.
@@ -592,7 +593,19 @@ def xa_pk_bytes_loop(val, cnt, acc):
     else:
         return xa_pk_bytes_loop((val >> 8), al_wrap((cnt - 1)), cons(bytes_byte((val & 255)), acc))
 
-# Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
+# Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order.
+# local
+def xa_pvec_chunk_bytes_loop(pvec, plen, rvec, rlen, pi, ri, acc):
+    if (pi >= plen):
+        return acc
+    else:
+        has_rel = (al_bool((ri < rlen)) and al_bool(al_num_eq(pi, al_vec_ref(rvec, ri))))
+        v = (al_vec_ref(rvec, al_wrap((ri + 1))) if al_truthy(has_rel) else al_vec_ref(pvec, pi))
+        nri = (al_wrap((ri + 2)) if al_truthy(has_rel) else ri)
+        acc1 = (xa_zero_bytes_loop((0 - v), acc) if (v < 0) else xa_pk_bytes_loop(v, (v >> 56), acc))
+        return xa_pvec_chunk_bytes_loop(pvec, plen, rvec, rlen, al_wrap((pi + 1)), nri, acc1)
+
+# Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
 def xa_chunks_to_bytes_loop(xs, acc):
     if (xs is None):
         if (acc is None):
@@ -603,6 +616,10 @@ def xa_chunks_to_bytes_loop(xs, acc):
         ch = head(xs)
         if stringp(ch):
             return xa_chunks_to_bytes_loop(tail(xs), cons(ch, acc))
+        elif vecp(ch):
+            pvec = al_at(ch, 0)
+            rvec = al_at(ch, 1)
+            return xa_chunks_to_bytes_loop(tail(xs), xa_pvec_chunk_bytes_loop(pvec, al_len(pvec), rvec, al_len(rvec), 0, 0, acc))
         elif (ch < 0):
             return xa_chunks_to_bytes_loop(tail(xs), xa_zero_bytes_loop((0 - ch), acc))
         else:

@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -614,8 +614,13 @@ func xarInferArgTy(arg any, stbl any) any {
 			alEqual(hn, "f64*") ||
 			alEqual(hn, "f64/") ||
 			alEqual(hn, "f64-sqrt") ||
-			alEqual(hn, "f64")) {
+			alEqual(hn, "f64") ||
+			alEqual(hn, "f64-fma") ||
+			alEqual(hn, "f32-fma") ||
+			alEqual(hn, "f16-bits->f32")) {
 			return alSym("f64")
+		} else if alEqual(hn, "f32->f16-bits") {
+			return alSym("i64")
 		} else if (alEqual(hn, "cat") ||
 			alEqual(hn, "str") ||
 			alEqual(hn, "sub") ||
@@ -646,6 +651,44 @@ func xarInferArgTy(arg any, stbl any) any {
 	} else {
 		return nil
 	}
+}
+
+// Select the exact scalar float helper in the target's naming convention, rejecting invalid arity.
+func xarFpxHelper(hn string, n int64, lang string) string {
+	fma := xarStrEq2(hn, "f64-fma", "f32-fma")
+	if (!(n == func() any { if alTruthy(fma) { return 3 }; return 1 }())) {
+		panic(alCat(hn, ": expected ", func() any { if alTruthy(fma) { return "three operands" }; return "one operand" }()))
+	} else if alEqual(lang, "go") {
+		__xar_case_k := hn
+		switch __xar_case_k {
+		case "f64-fma":
+			return "alF64Fma"
+		case "f32-fma":
+			return "alF32Fma"
+		case "f16-bits->f32":
+			return "alF16Widen"
+		default:
+			return "alF16Narrow"
+		}
+	} else {
+		__xar_case_k := hn
+		switch __xar_case_k {
+		case "f64-fma":
+			return "al_f64_fma"
+		case "f32-fma":
+			return "al_f32_fma"
+		case "f16-bits->f32":
+			return "al_f16_widen"
+		default:
+			return "al_f16_narrow"
+		}
+	}
+}
+
+// Keep the exact builtin dispatch separate from ordinary target name mangling.
+func xarFpxBuiltinP(hn string) bool {
+	return (alTruthy(xarStrEq2(hn, "f64-fma", "f32-fma")) ||
+		alTruthy(xarStrEq2(hn, "f16-bits->f32", "f32->f16-bits")))
 }
 
 // Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 12 effectful]
+// [Alien pure view (rust) | 178 fns, 0 structs | 12 effectful]
 // effects: spawn=1
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
@@ -25,6 +25,10 @@ fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); l
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_mod(a: i64, b: i64) -> i64 { let m = a % b; if m != 0 && ((m < 0) != (b < 0)) { m + b } else { m } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
+fn al_f64_fma(a: f64, b: f64, c: f64) -> f64 { f64::mul_add(a, b, c) }
+fn al_f32_fma(a: f64, b: f64, c: f64) -> f64 {
+    f32::mul_add(a as f32, b as f32, c as f32) as f64
+}
 
 /// Wraps a generated builtin argument expression in the matching xae-expect-* runtime type guard.
 pub fn xae_bmac_wrap_arg(expr: Val, kind: Val, bname: Val) -> Val {
@@ -103,6 +107,28 @@ pub fn xae_bmac_build(fname: Val, bname: Val, caps: Val, op: Val, kinds: Val, as
 // macro
 pub fn xae_def_b(fname: Val, bname: Val, op: Val, kinds: Val) -> Val {
     xae_bmac_build(fname, bname, None, op, kinds, sym("a#"), sym("g#"))
+}
+
+/// Normalize only FMA NaNs so the source and AIR evaluators model the portable Wasm result.
+// local
+fn xae_fma_result(x: f64) -> f64 {
+    if (x == x) {
+        x
+    } else {
+        bits_to_f64(9221120237041090560)
+    }
+}
+
+/// Delegate to the native exact fallback or fused instruction, not a multiply and add.
+// local
+fn xae_fma64(a: f64, b: f64, c: f64) -> f64 {
+    xae_fma_result(al_f64_fma(a, b, c))
+}
+
+/// Round inputs and result at binary32 precision through the public builtin.
+// local
+fn xae_fma32(a: f64, b: f64, c: f64) -> f64 {
+    xae_fma_result(al_f32_fma(a, b, c))
 }
 
 /// Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive.
@@ -2897,6 +2923,10 @@ pub fn xae_mod_rw_param_spec(p: Val, lex: Val, env: Val) -> Val {
 }
 
 pub fn al_toplevel() {
+    xae_def_b(xae_b_f64_fma, "f64-fma", xae_fma64, f64num_f64, f64num_f64, f64num_f64);
+    xae_def_b(xae_b_f32_fma, "f32-fma", xae_fma32, f64num_f64, f64num_f64, f64num_f64);
+    xae_def_b(xae_b_f16_widen, "f16-bits->f32", f16_bits_to_f32, int);
+    xae_def_b(xae_b_f16_narrow, "f32->f16-bits", f32_to_f16_bits, f64num_f64);
     xae_def_b(xae_b_cons, "cons", cons, any, any);
     xae_def_b(xae_b_null, "null", null, any);
     xae_def_b(xae_b_not, "not", not, any);

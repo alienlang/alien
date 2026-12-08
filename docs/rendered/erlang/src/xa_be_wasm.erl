@@ -1665,7 +1665,7 @@ xa_be_wasm_ssync_skip(Blks, Infos, N, Across, Bparams) ->
             xa_be_wasm_ssync_record(Blks, 0, N, Preds, Bparams, Across, Outs, #{})
     end.
 
-%% Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
+%% Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
 xa_be_wasm_rt_helper_routines() ->
     [
         [
@@ -1720,37 +1720,6 @@ xa_be_wasm_rt_helper_routines() ->
                 ['if', ['<', a, 0], ['set!', h, ['-', h, b]]],
                 ['if', ['<', b, 0], ['set!', h, ['-', h, a]]],
                 [ret, h]
-            ]
-        ],
-        [
-            routine,
-            "rt_wasm_fma",
-            [[a, f64], [b, f64], [c, f64]],
-            '->',
-            [f64],
-            [attrs, noguard],
-            [
-                'let*',
-                [
-                    [p, f64, [fmul, a, b]],
-                    [sa, f64, [fmul, a, [f, 134217729.0]]],
-                    [ah, f64, [fsub, sa, [fsub, sa, a]]],
-                    [al, f64, [fsub, a, ah]],
-                    [sb, f64, [fmul, b, [f, 134217729.0]]],
-                    [bh, f64, [fsub, sb, [fsub, sb, b]]],
-                    [bl, f64, [fsub, b, bh]],
-                    [
-                        e,
-                        f64,
-                        [fadd, [fadd, [fadd, [fsub, [fmul, ah, bh], p], [fmul, ah, bl]], [fmul, al, bh]], [fmul, al, bl]]
-                    ],
-                    [s, f64, [fadd, p, c]],
-                    [bb, f64, [fsub, s, p]],
-                    [err, f64, [fadd, [fsub, p, [fsub, s, bb]], [fsub, c, bb]]],
-                    [r, f64, [fadd, s, [fadd, e, err]]]
-                ],
-                ['if', ['f==', [fsub, r, r], [f, 0.0]], ['if', ['f==', [fsub, e, e], [f, 0.0]], [ret, r]]],
-                [ret, [fadd, [fmul, a, b], c]]
             ]
         ],
         [
@@ -4514,7 +4483,7 @@ xa_be_wasm_simd_fn(Fn, Ty, Np, Mc) ->
     [
         Ty,
         al_nth(2, Pp),
-        xa_obj_wasm_pp_fix(al_nth(0, Pp), xa_obj_wasm_pp_imp_map(0, 3, #{}), al_nth(3, Pp), nil)
+        xa_obj_wasm_pp_fix(al_nth(0, Pp), xa_obj_wasm_pp_imp_map(0, 4, #{}), al_nth(3, Pp), nil)
     ].
 
 %% Append the copies and signed-overflow probe with matching export indices after the SIMD op matrix.
@@ -4532,8 +4501,8 @@ xa_be_wasm_simd_copy_encode(Fs, Cases, I, Mc, Bodies, Exports) ->
             )
     end.
 
-%% Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
-%% host.fma (rt_wasm_fma, function 1).
+%% Lower the SIMD128 opcode fixture with host.trap and separate f64/f32 signatures of host.fma.
+%% These host stubs exercise lane assembly, not the precision of the production soft helpers.
 xa_be_wasm_simd_fixture_bytes() ->
     Parsed = xa_air_parse_mod(xa_be_wasm_simd_fixture()),
     M = case al_truthy(xa_air_err_p(Parsed)) of
@@ -4545,21 +4514,28 @@ xa_be_wasm_simd_fixture_bytes() ->
         true -> xa_air_mod_funcs(M);
         false -> error(xa_air_drv_join_errs(al_nth(1, Check), ""))
     end,
-    Infos = al_put(al_put(al_put(#{}, "rt_wasm_fma", [1]), "rt_wasm_oob_trap", [0]), "__wasm_chk16_off", [2]),
+    Infos = al_put(al_put(al_put(al_put(#{}, "rt_fma_soft_f64", [1]), "rt_fma_soft_f32", [2]), "rt_wasm_oob_trap", [0]), "__wasm_chk16_off", [3]),
     Mc = al_put(al_put(#{}, "nogc", #{}), "fns", Infos),
     Chk = al_nth(1, xa_be_wasm_stub_body("__wasm_chk16_off", Mc)),
     Copies = xa_be_wasm_simd_copy_encode(
         al_cdr(Fs),
         xa_be_wasm_simd_copy_cases(),
-        4,
+        5,
         Mc,
         [xa_be_wasm_simd_fn(al_car(Fs), 0, 0, Mc), [3, nil, lists:reverse(Chk)]],
-        [["simd_run", 0, 3], ["memory", 2, 0]]
+        [["simd_run", 0, 4], ["memory", 2, 0]]
     ),
     xa_obj_wasm_emit(
         [
-            [types | [[nil, [126]], [[124, 124, 124], [124]], [nil, nil], [[126, 126], [127]], [[126], [126]]]],
-            [imports | [["host", "trap", 2], ["host", "fma", 1]]],
+            al_cons(types, [
+                [nil, [126]],
+                [[124, 124, 124], [124]],
+                [nil, nil],
+                [[126, 126], [127]],
+                [[126], [126]],
+                [[125, 125, 125], [125]]
+            ]),
+            al_cons(imports, [["host", "trap", 2], ["host", "fma", 1], ["host", "fma", 5]]),
             al_cons(funcs, al_car(Copies)),
             [memory | [1, 1]],
             al_cons(globals, xa_be_wasm_globals(61440, 0, 0, #{})),

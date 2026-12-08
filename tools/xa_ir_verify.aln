@@ -54,7 +54,7 @@
     (print "  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     (print "  --compiler <path>   Compiler binary (default: next to this executable)")
     (print "  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
-    (print "  --image <exe>       Linked executable bound to an x86-64 -v2 dump (reserved for the W13-D fpre check)")
+    (print "  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table")
     (print "  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
     (print "  --verbose, -v       Print per-target verification details")
     (print "  --help, -h          Show this help message")
@@ -476,14 +476,32 @@
   (let* ((rows (xav-x64-lower-edges))
          (err0 (xav-x64-lower-edges-err rows))
          (img (get cfg "image"))
+         (uerr (if (and (equal err0 "") (null img)) (xav-fpre-decoder-unit-tests) ""))
          (lay (if (or (null img) (not (xav-file-exists-p img))) nil (xav-elf-image-layout (read-file img))))
          (err (cond
                 ((not (equal err0 "")) err0)
+                ((not (equal uerr "")) uerr)
                 ((and (not (null img)) (or (null lay) (fx= (at lay 0) 0))) (cat "unsupported linked image layout: " img))
                 (t ""))))
     (print (format-sexp (list 'x64-lower-edges (cons 'rows rows) (cons 'names (xav-x64-lower-edge-names rows nil)))))
     (if (null lay) nil (print (format-sexp (list 'image-layout (at lay 0) (at lay 1) (at lay 2) (at lay 3) (at lay 4)))))
     (xav-finish nil t0 (equal err "") (if (equal err "") (cat "x64-edge-table rows=" (str (xav-list-len rows))) err))))
+
+;; `--air-file <dump> --image <exe>`: verify a linked x86-64 ELF against its `(rt-air-v1 ...)` MIR dump.
+(def- xav-run-image-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs !exec !try)
+  (let ((img (get cfg "image")) (ap (get cfg "air-file")) (comp (get cfg "compiler")))
+    (cond
+      ((null ap) (xav-err "--image requires --air-file <dump> or --x64-edge-table"))
+      ((not (xav-file-exists-p img)) (xav-err (cat "ELF image not found: " img)))
+      ((not (xav-file-exists-p ap)) (xav-err (cat "MIR dump not found: " ap)))
+      ((not (xav-executable-p comp)) (xav-err (cat "encoder compiler not executable: " comp)))
+      (t
+       (let ((td (xav-mktemp-dir)))
+         (if (not (car td))
+           (xav-err (cdr td))
+           (let ((err (xav-fpre-verify-image-files img ap comp (cdr td))))
+             (xav-finish (cdr td) t0 (equal err "")
+               (if (equal err "") (cat "linked image verified: " img) err)))))))))
 
 ;; Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 (def xa-cli-main () (!io !fs !exec !actors !try)
@@ -495,8 +513,11 @@
         (cond
           ((get cfg "help")
            (xav-print-help))
-          ((get cfg "elf-mir") (xav-run-elf-mir-mode cfg t0))
+          ((and (get cfg "x64-edge-table") (or (get cfg "air-file") (get cfg "elf-mir") (get cfg "file")))
+           (xav-err "--x64-edge-table cannot verify a MIR dump or Alien source"))
           ((get cfg "x64-edge-table") (xav-run-x64-edge-table-mode cfg t0))
+          ((get cfg "image") (xav-run-image-mode cfg t0))
+          ((get cfg "elf-mir") (xav-run-elf-mir-mode cfg t0))
           ((not (null (get cfg "ct-leaf")))
            (if (not (xav-file-exists-p (get cfg "ct-leaf")))
              (xav-err (cat "ELF file not found: " (get cfg "ct-leaf")))

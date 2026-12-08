@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 229 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2450,31 +2450,6 @@ pub fn xa_be_wasm_emit_select(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     cons(xa_be_wasm_set(dn, vt, fx, xa_obj_wasm_select(head(r2))), tail(r2))
 }
 
-/// Lower l.fma (`neg-b-p = nil`) or l.fmsub (`neg-b-p = t`, `c - a*b` via `f64.neg` on `b`) through `rt_wasm_fma`.
-pub fn xa_be_wasm_emit_fma_ex(ins: Val, neg_b_p: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    let args = xa_air_inst_args(ins);
-    let d = head(xa_air_inst_dsts(ins));
-    let f32p = (xa_be_wasm_tyname(xa_air_v_dst_type(d)) == "f32");
-    let vt = (if al_truthy(&(f32p)) { 125 } else { 124 });
-    let r0 = xa_be_wasm_op(nth(0, args), vt, None, fx, mc, acc);
-    let a0 = (if al_truthy(&(f32p)) { cons(187, head(r0)) } else { head(r0) });
-    let r1 = xa_be_wasm_op(nth(1, args), vt, None, fx, tail(r0), a0);
-    let a1a = (if al_truthy(&(f32p)) { cons(187, head(r1)) } else { head(r1) });
-    let a1 = (if al_truthy(&(neg_b_p)) { cons(154, a1a) } else { a1a });
-    let r2 = xa_be_wasm_op(nth(2, args), vt, None, fx, tail(r1), a1);
-    let a2 = (if al_truthy(&(f32p)) { cons(187, head(r2)) } else { head(r2) });
-    let a3 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_fma", mc)), a2);
-    cons(
-        xa_be_wasm_set(xa_air_v_dst_name(d), vt, fx, (if al_truthy(&(f32p)) { cons(182, a3) } else { a3 })),
-        tail(r2)
-    )
-}
-
-/// Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
-pub fn xa_be_wasm_emit_fma(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    xa_be_wasm_emit_fma_ex(ins, None, fx, mc, acc)
-}
-
 /// Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address.
 pub fn xa_be_wasm_emit_sym_addr(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
     let lbl = xa_air_v_op_arg1(head(xa_air_inst_args(ins))).to_string();
@@ -2631,8 +2606,10 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
         "l.fsub"(xa_be_wasm_fbin(ins, 161, 147, fx, mc, acc)),
         "l.fmul"(xa_be_wasm_fbin(ins, 162, 148, fx, mc, acc)),
         "l.fdiv"(xa_be_wasm_fbin(ins, 163, 149, fx, mc, acc)),
-        "l.fma"(xa_be_wasm_emit_fma(ins, fx, mc, acc)),
-        "l.fmsub"(xa_be_wasm_emit_fma_ex(ins, true, fx, mc, acc)),
+        "l.fma"(xa_be_wasm_emit_fma(ins, None, fx, mc, acc)),
+        "l.fmsub"(xa_be_wasm_emit_fma(ins, true, fx, mc, acc)),
+        "l.f16.widen"(xa_be_wasm_emit_f16(ins, true, fx, mc, acc)),
+        "l.f16.narrow"(xa_be_wasm_emit_f16(ins, None, fx, mc, acc)),
         "l.fcmp"(xa_be_wasm_fcmp(ins, fx, mc, acc)),
         "l.fmin"("l.fmax")(xa_be_wasm_fminmax(ins, fx, mc, acc)),
         ("l.zext"(
@@ -2685,6 +2662,9 @@ pub fn xa_be_wasm_lower_inst(ins: Val, bi: Val, ii: Val, fx: Val, mc: Val, acc: 
         ("v.add"("v.sub", "v.mul", "v.div", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xa_be_wasm_emit_vbin(ins, op, fx, mc, acc)),
         "v.sqrt"(xa_be_wasm_emit_vsqrt(ins, fx, mc, acc)),
         "v.fma"(xa_be_wasm_emit_vfma(ins, fx, mc, acc)),
+        "v.f16.widen"(xa_be_wasm_emit_vf16(ins, true, fx, mc, acc)),
+        "v.f16.narrow"(xa_be_wasm_emit_vf16(ins, None, fx, mc, acc)),
+        "v.sdot"(xa_be_wasm_emit_vsdot(ins, fx, mc, acc)),
         "v.broadcast"(xa_be_wasm_emit_vbcast(ins, fx, mc, acc)),
         "v.extract"(xa_be_wasm_emit_vextract(ins, fx, mc, acc)),
         "v.movemask"(xa_be_wasm_emit_vmovemask(ins, fx, mc, acc)),
@@ -4419,51 +4399,6 @@ pub fn xa_be_wasm_vlane_i64(op: Val, ety: Val, k: Val, fx: Val, mc: Val, acc: Va
     )
 }
 
-/// Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
-/// (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
-pub fn xa_be_wasm_vfma_lanes(args: Val, ety: Val, k: Val, n: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    if (k >= n) {
-        cons(acc, mc)
-    } else {
-        let f32p = (ety == "f32");
-        let ra = xa_be_wasm_vlane_f64(nth(0, args), ety, k, fx, mc, acc);
-        let rb = xa_be_wasm_vlane_f64(nth(1, args), ety, k, fx, tail(ra), head(ra));
-        let rc = xa_be_wasm_vlane_f64(nth(2, args), ety, k, fx, tail(rb), head(rb));
-        let a1 = xa_obj_wasm_call(nth(0, xa_be_wasm_fn_info("rt_wasm_fma", tail(rc))), head(rc));
-        let a2 = xa_obj_wasm_simd_lane(
-            (if al_truthy(&(f32p)) { 32 } else { 34 }),
-            k,
-            (if al_truthy(&(f32p)) { cons(182, a1) } else { a1 })
-        );
-        xa_be_wasm_vfma_lanes(args, ety, al_wrap((k + 1)), n, fx, tail(rc), a2)
-    }
-}
-
-/// Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane.
-pub fn xa_be_wasm_emit_vfma(ins: Val, fx: Val, mc: Val, acc: Val) -> Val {
-    let args = xa_air_inst_args(ins);
-    let d0 = xa_air_v_dst_name(head(xa_air_inst_dsts(ins)));
-    let vi = xa_be_wasm_vinfo(xa_be_wasm_vop_ty(nth(0, args), fx));
-    let ety = nth(0, vi);
-    let r = if al_truthy(&(xa_be_wasm_vfl_p(ety))) {
-        {
-            let r0 = xa_be_wasm_op(nth(0, args), 123, None, fx, mc, acc);
-            xa_be_wasm_vfma_lanes(args, ety, 0, nth(1, vi), fx, tail(r0), head(r0))
-        }
-    } else {
-        {
-            let r0 = if (ety == "i8") {
-                xa_be_wasm_emit_v_i8mul(nth(0, args), nth(1, args), fx, mc, acc)
-            } else {
-                xa_be_wasm_vpush2(nth(0, args), nth(1, args), xa_be_wasm_vbin_code("v.mul", ety), fx, mc, acc)
-            };
-            let r1 = xa_be_wasm_op(nth(2, args), 123, None, fx, tail(r0), head(r0));
-            cons(xa_obj_wasm_simd(xa_be_wasm_vbin_code("v.add", ety), head(r1)), tail(r1))
-        }
-    };
-    cons(xa_be_wasm_set(d0, 123, fx, head(r)), tail(r))
-}
-
 /// Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes).
 pub fn xa_be_wasm_vconst_rep(v: Val, eb: Val, n: Val, acc: Val) -> Val {
     if (n <= 0) {
@@ -4743,12 +4678,21 @@ pub fn xa_be_wasm_simd_op_p(op: Val) -> Val {
                                             (
                                                 (op == "v.fma") ||
                                                 (
-                                                    (op == "v.broadcast") ||
+                                                    (op == "v.sdot") ||
                                                     (
-                                                        (op == "v.extract") ||
+                                                        (op == "v.broadcast") ||
                                                         (
-                                                            (op == "v.movemask") ||
-                                                            ((op == "v.widen") || ((op == "v.reduce") || ((op == "v.div") || (op == "v.sqrt"))))
+                                                            (op == "v.extract") ||
+                                                            (
+                                                                (op == "v.movemask") ||
+                                                                (
+                                                                    (op == "v.widen") ||
+                                                                    (
+                                                                        (op == "v.reduce") ||
+                                                                        ((op == "v.div") || ((op == "v.sqrt") || ((op == "v.f16.widen") || (op == "v.f16.narrow"))))
+                                                                    )
+                                                                )
+                                                            )
                                                         )
                                                     )
                                                 )

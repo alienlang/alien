@@ -61,28 +61,31 @@ def xav_elf_small64(s: str, off: int) -> int:
 def xav_elf_load2_p(s: str, ph: int, flags: int, off: int, filesz: int, memsz: int) -> bool:
     addr = al_wrap((4194304 + off))
     return (
-        al_bool((filesz >= 0)) and
+        al_bool((off >= 0)) and
         (
-            al_bool((memsz >= filesz)) and
+            al_bool((filesz >= 0)) and
             (
-                al_bool((off <= al_len(s))) and
+                al_bool((memsz >= filesz)) and
                 (
-                    al_bool((filesz <= al_wrap((al_len(s) - off)))) and
+                    al_bool((off <= al_len(s))) and
                     (
-                        al_bool(al_num_eq(xav_elf_le(s, ph, 4, 0, 0), 1)) and
+                        al_bool((filesz <= al_wrap((al_len(s) - off)))) and
                         (
-                            al_bool(al_num_eq(xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0), flags)) and
+                            al_bool(al_num_eq(xav_elf_le(s, ph, 4, 0, 0), 1)) and
                             (
-                                al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 8))), off)) and
+                                al_bool(al_num_eq(xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0), flags)) and
                                 (
-                                    al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 16))), addr)) and
+                                    al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 8))), off)) and
                                     (
-                                        al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 24))), addr)) and
+                                        al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 16))), addr)) and
                                         (
-                                            al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 32))), filesz)) and
+                                            al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 24))), addr)) and
                                             (
-                                                al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 40))), memsz)) and
-                                                al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 48))), 4096))
+                                                al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 32))), filesz)) and
+                                                (
+                                                    al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 40))), memsz)) and
+                                                    al_bool(al_num_eq(xav_elf_small64(s, al_wrap((ph + 48))), 4096))
+                                                )
                                             )
                                         )
                                     )
@@ -157,6 +160,8 @@ def xav_elf_image_layout(s: str) -> list[Any]:
             (entry < al_wrap((4194304 + text_end))) and
             al_truthy(xav_elf_load2_p(s, 64, 5, 0, text_end, text_end)) and
             al_truthy(xav_elf_load2_p(s, 120, 6, data_off, data_filesz, data_memsz)) and
+            al_truthy(xav_elf_zero_p(s, 8, 16)) and
+            al_truthy(xav_elf_zero_p(s, 176, 192)) and
             al_truthy(xav_elf_zero_p(s, text_end, data_off))):
             return [text_end, data_off, data_filesz, data_memsz, entry]
         else:
@@ -429,7 +434,9 @@ def xav_elf_bind_form(elf: str, form0, comp: str, td: str) -> str:
         if pairp(form0)
         else form0
     )
-    if al_num_eq(head(xav_elf_packed_layout(elf)), 0):
+    if (pairp(ri) and al_num_eq(xav_list_len(form0), 6)):
+        return "rt-air-v1 requires linked-image verification, not packed ELF binding"
+    elif al_num_eq(head(xav_elf_packed_layout(elf)), 0):
         return "unsupported ELF layout (expected closed packed x86-64 ELF)"
     elif (not (pairp(form0) and
         pairp(ri) and

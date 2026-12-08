@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 73 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 74 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xar_go_emit_ret_str/4, xar_go_emit_pass/3, xar_go_emit_let_line/5, xar_go_let_prep_loop/5, xar_go_emit_let_bnds/3, xar_go_letstar_emit_loop/5, xar_go_mvlet_bind_loop/5, xar_go_emit_mvlet/6, xar_go_render_if_chain/10, xar_go_render_cond_chain/8, xar_go_switch_keys_list/2, xar_go_render_switch_clauses/8, xar_go_render_case_stmt/7, xar_go_render_match_stmt/7, xar_go_render_recv_match_stmt/6, xar_go_render_stmts/7, xar_go_record_param_types/3, xar_go_fmt_params/4, xar_go_render_defun_env/4, xar_go_pascal_tparams/3, xar_go_fmt_tparams_decl/2, xar_go_trait_name_in/4, xar_go_trait_name/3, xar_go_sig_params/6, xar_go_sig_args/3, xar_go_trait_methods/6, xar_go_render_trait_env/3, xar_go_default_ref/5, xar_go_defaults_name/2, xar_go_trait_defaults/7, xar_go_mod_fn_name_for/4, xar_go_mod_fn_name/4, xar_go_impl_methods/7, xar_go_any_params/3, xar_go_assert_args/6, xar_go_forwarder_clauses/9, xar_go_any_tparams_stbl/2, xar_go_common_ret_type/6, xar_go_trait_forwarders/8, xar_go_impl_ty_label/3, xar_go_render_impl_env/3, xar_go_impl_embeds/9, xar_go_impl_recv_in/4, xar_go_impl_recv/3, xar_go_render_impl_bodies/4, xar_go_fmt_tparams_use/1, xar_go_prep_struct_fields/10, xar_go_struct_field_lines/3, xar_go_ctor_inits/3, xar_go_render_defstruct_env/3, xar_go_render_data_variants/9, xar_go_render_data_env/3, xar_go_render_type_alias_env/3, xar_go_render_import/2, xar_go_render_module_env/6, xar_go_render_top_form/7, xar_go_render_top_loop/8, xar_go_prelude_code/1, xar_go_render_prelude/1, xar_go_render_banner/2, xar_go_extract_param_tys/3, xar_go_prescan_data_variants/9, xar_go_prescan_extras/4, xar_render_go_program_full/4, xar_render_go_program/3, xar_render_go_program_src/3, al_toplevel/0]).
 
@@ -1812,6 +1812,7 @@ xar_go_prelude_runtime(Used) ->
         ("alBigInt")("func alBigInt(s string) any { panic(\"Alien integer literal \" + s + \" exceeds the Go view's 64-bit range\") }\n"),
         ("alNaN")("func alNaN() float64 { var z float64; return z / z }\n"),
         ("alInf")("func alInf(sign float64) float64 { var z float64; return sign / z }\n"),
+        ("alNegZero")("func alNegZero() float64 { var z float64; return -z }\n"),
         ("alCatchReturn")("func alCatchReturn(fn func() any) (res any) {\n", "\tdefer func() {\n", "\t\tif r := recover(); r != nil {\n", "\t\t\tres = r\n", "\t\t}\n", "\t}()\n", "\treturn fn()\n", "}\n"),
         ("alReturnVal")("func alReturnVal(v any) any { panic(v) }\n"),
         ("alFuture")("func alFuture(fn func() any) chan any { ch := make(chan any, 1); go func() { ch <- fn() }(); return ch }\n"),
@@ -1826,9 +1827,21 @@ xar_go_prelude_runtime(Used) ->
 
 %% Emit selected Go helpers in declaration dependency order.
 xar_go_prelude_code(Used) ->
-    (xar_go_prelude_values(Used) ++ xar_go_prelude_vector_access(Used) ++ xar_go_prelude_vector_ops(Used) ++ xar_go_prelude_runtime(Used) ++ xar_t15_go_prelude_narrow(Used)).
+    (xar_go_prelude_values(Used) ++ xar_go_prelude_vector_access(Used) ++ xar_go_prelude_vector_ops(Used) ++ xar_go_prelude_runtime(Used) ++ xar_go_fpx_prelude(Used) ++ xar_t15_go_prelude_narrow(Used)).
 
-%% Scan rendered Go body text for referenced helpers and types, closing transitive dependencies before emitting the zero-import prelude.
+%% Emit native binary64 FMA, exact binary32 FMA via round-to-odd, and binary16 bit converters.
+% local
+% -spec xar_go_fpx_prelude(map()) -> string().
+xar_go_fpx_prelude(Used) ->
+    xar_cge_m_prelude(
+        Used,
+        ("alF64Fma")("func alF64Fma(a, b, c float64) float64 { return alMath.FMA(a, b, c) }\n"),
+        ("alF32Fma")("func alF32Fma(a, b, c float64) float64 {\n", "\ta, b, c = float64(float32(a)), float64(float32(b)), float64(float32(c))\n", "\tp := a * b // The binary32 product is exact in binary64.\n", "\tif alMath.Abs(p) < alMath.Abs(c) { p, c = c, p }\n", "\ts := p + c\n", "\tif alMath.IsInf(s, 0) || alMath.IsNaN(s) { return s }\n", "\terr := c - (s - p) // FastTwoSum residual.\n", "\tif err != 0 && alMath.Float64bits(s)&1 == 0 { s = alMath.Nextafter(s, alMath.Copysign(alMath.Inf(1), err)) }\n", "\treturn float64(float32(s)) // Round-to-odd above prevents double rounding.\n}\n"),
+        ("alF16Widen")("func alF16Widen(h int64) float64 {\n", "\tsign, exp, frac := (uint64(h)&0x8000)<<48, (uint64(h)>>10)&31, uint64(h)&1023\n", "\tif exp == 0 { return alMath.Float64frombits(sign | alMath.Float64bits(float64(frac) * 0x1p-24)) }\n", "\tif exp == 31 {\n", "\t\texp = 2047\n", "\t\tif frac != 0 { frac |= 512 } // Quiet, preserving sign and payload.\n", "\t} else { exp += 1008 }\n", "\treturn alMath.Float64frombits(sign | exp<<52 | frac<<42)\n}\n"),
+        ("alF16Narrow")("func alF16Narrow(x float64) int64 {\n", "\tbits := alMath.Float32bits(float32(x))\n", "\tsign, exp, frac := (bits>>16)&0x8000, (bits>>23)&255, bits&0x7fffff\n", "\tif exp == 255 && frac != 0 { return 0x7e00 }\n", "\tif exp >= 143 { return int64(sign | 0x7c00) }\n", "\tif exp < 102 { return int64(sign) }\n", "\tvar base, shift, mant uint32 = 0, 126 - exp, frac | 0x800000\n", "\tif exp >= 113 { base, shift, mant = (exp-112)<<10, 13, frac }\n", "\t// Add half minus one, plus the retained bit for ties-to-even.\n", "\trounded := (mant + ((1<<(shift-1))-1) + ((mant>>shift)&1)) >> shift\n", "\treturn int64(sign | (base + rounded))\n}\n")
+    ).
+
+%% Scan rendered Go body text for referenced helpers and types before emitting the selective prelude.
 xar_go_render_prelude(Body) ->
     Names = xar_helpers_used_loop(xar_go_helper_names(), Body, nil),
     U0 = xar_list_to_set(Names),
@@ -2024,7 +2037,11 @@ xar_render_go_program_full(Forms0, Annotate, Cases, Docs) ->
         Out = xar_go_fix_utf8(
             case (al_len(Body) =:= 0) of
                 true -> Banner;
-                false -> (Banner ++ Prelude ++ Numpre ++ Body)
+                false ->
+                    (Banner ++ case al_truthy(xar_str_contains_p(Prelude, "alMath.")) of
+                true -> "import alMath \"math\"\n\n";
+                false -> ""
+            end ++ Prelude ++ Numpre ++ Body)
             end
         ),
         al_vec([Out, al_at(Stats, 0), al_at(Stats, 1), al_at(Stats, 2), xar_count_lines(Out)])

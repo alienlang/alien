@@ -107,6 +107,10 @@ def xa_word_builtin_info(name):
         return [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"]
     elif al_equal(name, "bits->f64"):
         return [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"]
+    elif al_equal(name, "f16-bits->f32"):
+        return [1, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"]
+    elif al_equal(name, "f32->f16-bits"):
+        return [1, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"]
     elif al_equal(name, "i64-popcnt"):
         return [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"]
     elif al_equal(name, "i64-ctz"):
@@ -208,7 +212,11 @@ def xa_word_ret_type(hn, argc):
         return "str"
     elif (al_equal(argc, 1) and al_equal(hn, "f64->bits")):
         return "int"
-    elif (al_equal(argc, 1) and al_equal(hn, "bits->f64")):
+    elif (al_equal(argc, 1) and al_truthy(xa_str_in(hn, "bits->f64", "f16-bits->f32"))):
+        return "f64"
+    elif (al_equal(argc, 1) and al_equal(hn, "f32->f16-bits")):
+        return 1
+    elif (al_equal(argc, 3) and al_truthy(xa_str_in(hn, "f64-fma", "f32-fma"))):
         return "f64"
     elif al_truthy(xa_word_keccak_p(hn, argc)):
         return "str"
@@ -247,7 +255,7 @@ def xa_word_arg_type(hn, argc, idx):
             return 1
     elif (al_equal(argc, 4) and al_truthy(xa_word_aead4_p(hn))):
         return "str"
-    elif (al_equal(argc, 1) and al_equal(hn, "bits->f64")):
+    elif (al_equal(argc, 1) and al_truthy(xa_str_in(hn, "bits->f64", "f16-bits->f32"))):
         return "int"
     elif al_truthy(xa_word_keccak_p(hn, argc)):
         if al_equal(idx, 0):

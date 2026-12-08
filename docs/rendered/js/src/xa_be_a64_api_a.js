@@ -884,6 +884,12 @@ function xaBeA64RcsKnownOpP(op) {
     case sym("fmov-xs"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
@@ -910,6 +916,7 @@ function xaBeA64RcsKnownOpP(op) {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -925,6 +932,12 @@ function xaBeA64RcsKnownOpP(op) {
     case sym("crc32ch"):
     case sym("crc32cw"):
     case sym("crc32cx"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -1483,6 +1496,12 @@ function xaBeA64RcsSubstIns(ins, remapM) {
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
@@ -1509,6 +1528,7 @@ function xaBeA64RcsSubstIns(ins, remapM) {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -1520,6 +1540,12 @@ function xaBeA64RcsSubstIns(ins, remapM) {
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
     case sym("v-sha256su1"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):
@@ -1917,6 +1943,12 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
@@ -1943,6 +1975,7 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -1954,6 +1987,12 @@ function xaBeA64RcsUsesFpSpLrP(ins) {
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
     case sym("v-sha256su1"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):

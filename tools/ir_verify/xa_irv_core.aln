@@ -1051,6 +1051,18 @@
 (def xav-i64-ok-p (x) -> bool
   (and (numberp x) (not (f64p x)) (>= x -9223372036854775808) (<= x 18446744073709551615)))
 
+;; Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+(def xav-check-fpx-inst (ins (fn-name str) (idx i64) (op i64) (alen i64)) -> (? str)
+  (let* ((s (xav-i2 ins)) (u (xav-i3 ins))
+         (ok (and (xav-reg-ok-p (xav-i1 ins))
+                  (case op
+                    ((215 216) (and (fx= alen 4) (xav-reg-ok-p s) (xav-reg-ok-p u)))
+                    (220 (and (fx= alen 3) (fixnump s) (fx>= s 0) (fx<= s 255)))
+                    ((221 223) (and (fx= alen 4) (xav-reg-ok-p s) (fixnump u) (fx>= u 0) (fx<= u 255)))
+                    (226 (and (fx= alen 4) (xav-reg-ok-p s) (fixnump u) (fx= u 0)))
+                    (else (and (fx= alen 3) (xav-reg-ok-p s)))))))
+    (if ok nil (cat fn-name "@" (str idx) ": invalid numeric SIMD operand in op " (str op)))))
+
 ;; Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 (def xav-lbl-operand-ok-p (x) -> bool
   (or (and (stringp x) (fx> (len x) 0))
@@ -1545,7 +1557,7 @@
 
 ;; RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 (def xav-x64-lower-edge-data-syms () -> list
-  '("rt_has_fsgsbase" "rt_has_avx2_fma"))
+  '("rt_has_fsgsbase" "rt_has_avx2_fma" "rt_has_f16c"))
 
 ;; True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
 (def- xav-x64-edge-ok-p (e) -> bool

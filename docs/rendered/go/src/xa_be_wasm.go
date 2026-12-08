@@ -2272,7 +2272,7 @@ func xaBeWasmSsyncSkip(blks any, infos any, n any, across any, bparams any) any 
 	}
 }
 
-// Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
+// Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
 func xaBeWasmRtHelperRoutines() any {
 	return []any{
 		[]any{
@@ -2377,92 +2377,6 @@ func xaBeWasmRtHelperRoutines() any {
 					[]any{alSym("set!"), alSym("h"), []any{alSym("-"), alSym("h"), alSym("a")}},
 				},
 				[]any{alSym("ret"), alSym("h")},
-			},
-		},
-		[]any{
-			alSym("routine"),
-			"rt_wasm_fma",
-			[]any{
-				[]any{alSym("a"), alSym("f64")},
-				[]any{alSym("b"), alSym("f64")},
-				[]any{alSym("c"), alSym("f64")},
-			},
-			alSym("->"),
-			[]any{alSym("f64")},
-			[]any{alSym("attrs"), alSym("noguard")},
-			[]any{
-				alSym("let*"),
-				[]any{
-					[]any{alSym("p"), alSym("f64"), []any{alSym("fmul"), alSym("a"), alSym("b")}},
-					[]any{
-						alSym("sa"),
-						alSym("f64"),
-						[]any{alSym("fmul"), alSym("a"), []any{alSym("f"), 134217729.0}},
-					},
-					[]any{
-						alSym("ah"),
-						alSym("f64"),
-						[]any{alSym("fsub"), alSym("sa"), []any{alSym("fsub"), alSym("sa"), alSym("a")}},
-					},
-					[]any{alSym("al"), alSym("f64"), []any{alSym("fsub"), alSym("a"), alSym("ah")}},
-					[]any{
-						alSym("sb"),
-						alSym("f64"),
-						[]any{alSym("fmul"), alSym("b"), []any{alSym("f"), 134217729.0}},
-					},
-					[]any{
-						alSym("bh"),
-						alSym("f64"),
-						[]any{alSym("fsub"), alSym("sb"), []any{alSym("fsub"), alSym("sb"), alSym("b")}},
-					},
-					[]any{alSym("bl"), alSym("f64"), []any{alSym("fsub"), alSym("b"), alSym("bh")}},
-					[]any{
-						alSym("e"),
-						alSym("f64"),
-						[]any{
-							alSym("fadd"),
-							[]any{
-								alSym("fadd"),
-								[]any{
-									alSym("fadd"),
-									[]any{alSym("fsub"), []any{alSym("fmul"), alSym("ah"), alSym("bh")}, alSym("p")},
-									[]any{alSym("fmul"), alSym("ah"), alSym("bl")},
-								},
-								[]any{alSym("fmul"), alSym("al"), alSym("bh")},
-							},
-							[]any{alSym("fmul"), alSym("al"), alSym("bl")},
-						},
-					},
-					[]any{alSym("s"), alSym("f64"), []any{alSym("fadd"), alSym("p"), alSym("c")}},
-					[]any{alSym("bb"), alSym("f64"), []any{alSym("fsub"), alSym("s"), alSym("p")}},
-					[]any{
-						alSym("err"),
-						alSym("f64"),
-						[]any{
-							alSym("fadd"),
-							[]any{alSym("fsub"), alSym("p"), []any{alSym("fsub"), alSym("s"), alSym("bb")}},
-							[]any{alSym("fsub"), alSym("c"), alSym("bb")},
-						},
-					},
-					[]any{
-						alSym("r"),
-						alSym("f64"),
-						[]any{alSym("fadd"), alSym("s"), []any{alSym("fadd"), alSym("e"), alSym("err")}},
-					},
-				},
-				[]any{
-					alSym("if"),
-					[]any{alSym("f=="), []any{alSym("fsub"), alSym("r"), alSym("r")}, []any{alSym("f"), 0.0}},
-					[]any{
-						alSym("if"),
-						[]any{alSym("f=="), []any{alSym("fsub"), alSym("e"), alSym("e")}, []any{alSym("f"), 0.0}},
-						[]any{alSym("ret"), alSym("r")},
-					},
-				},
-				[]any{
-					alSym("ret"),
-					[]any{alSym("fadd"), []any{alSym("fmul"), alSym("a"), alSym("b")}, alSym("c")},
-				},
 			},
 		},
 		[]any{
@@ -6401,7 +6315,7 @@ func xaBeWasmSimdFn(fn any, ty any, np any, mc any) any {
 	return []any{
 		ty,
 		nth(2, pp),
-		xaObjWasmPpFix(nth(0, pp), xaObjWasmPpImpMap(0, 3, map[any]any{}), nth(3, pp), nil),
+		xaObjWasmPpFix(nth(0, pp), xaObjWasmPpImpMap(0, 4, map[any]any{}), nth(3, pp), nil),
 	}
 }
 
@@ -6421,23 +6335,23 @@ func xaBeWasmSimdCopyEncode(fs any, cases any, i any, mc any, bodies any, export
 	}
 }
 
-// Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
-// host.fma (rt_wasm_fma, function 1).
+// Lower the SIMD128 opcode fixture with host.trap and separate f64/f32 signatures of host.fma.
+// These host stubs exercise lane assembly, not the precision of the production soft helpers.
 func xaBeWasmSimdFixtureBytes() any {
 	parsed := xaAirParseMod(xaBeWasmSimdFixture())
 	m := func() any { if alTruthy(xaAirErrP(parsed)) { return func() any { panic(alTail(parsed)) }() }; return alTail(parsed) }()
 	check := xaAirVerifyModOpts(m, true)
 	fs := func() any { if alTruthy(alHead(check)) { return xaAirModFuncs(m) }; return func() any { panic(xaAirDrvJoinErrs(nth(1, check), "")) }() }()
-	infos := alPut(alPut(alPut(map[any]any{}, "rt_wasm_fma", []any{1}), "rt_wasm_oob_trap", []any{0}), "__wasm_chk16_off", []any{2})
+	infos := alPut(alPut(alPut(alPut(map[any]any{}, "rt_fma_soft_f64", []any{1}), "rt_fma_soft_f32", []any{2}), "rt_wasm_oob_trap", []any{0}), "__wasm_chk16_off", []any{3})
 	mc := alPut(alPut(map[any]any{}, "nogc", map[any]any{}), "fns", infos)
 	chk := nth(1, xaBeWasmStubBody("__wasm_chk16_off", mc))
 	copies := xaBeWasmSimdCopyEncode(
 		alTail(fs),
 		xaBeWasmSimdCopyCases(),
-		4,
+		5,
 		mc,
 		[]any{xaBeWasmSimdFn(alHead(fs), 0, 0, mc), []any{3, nil, reverse(chk)}},
-		[]any{[]any{"simd_run", 0, 3}, []any{"memory", 2, 0}},
+		[]any{[]any{"simd_run", 0, 4}, []any{"memory", 2, 0}},
 	)
 	return xaObjWasmEmit(
 		[]any{
@@ -6447,8 +6361,9 @@ func xaBeWasmSimdFixtureBytes() any {
 				[]any{nil, nil},
 				[]any{[]any{126, 126}, []any{127}},
 				[]any{[]any{126}, []any{126}},
+				[]any{[]any{125, 125, 125}, []any{125}},
 			}),
-			alCons(alSym("imports"), []any{[]any{"host", "trap", 2}, []any{"host", "fma", 1}}),
+			alCons(alSym("imports"), []any{[]any{"host", "trap", 2}, []any{"host", "fma", 1}, []any{"host", "fma", 5}}),
 			alCons(alSym("funcs"), alHead(copies)),
 			alCons(alSym("memory"), []any{1, 1}),
 			alCons(alSym("globals"), xaBeWasmGlobals(61440, 0, 0, map[any]any{})),

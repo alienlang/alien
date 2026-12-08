@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 82 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 91 fns, 0 structs | 1 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -518,6 +518,40 @@ def xa_be_a64_emit_fcvt(opc, ety, dst, op, loc_map, vmap, fr, data_map, st):
     rs = (sx if (sx >= 0) else rd)
     s0 = (st if (sx >= 0) else xa_be_a64_load_op_fpr_typed(op, ety, rs, loc_map, vmap, fr, data_map, st))
     return xa_be_a64_store_fpr(dst, rd, fr, xa_be_a64_emit([opc, rd, rs], s0))
+
+# Widen the low 16 input bits with baseline FCVT, which preserves a NaN's sign and quieted payload.
+# local
+def xa_be_a64_emit_f16_widen(dst, op, loc_map, vmap, fr, data_map, st):
+    dx = xa_be_a64_op_fpr_id(dst)
+    rd = (dx if (dx >= 0) else 30)
+    sx = xa_be_a64_op_gpr_reg(op, loc_map, vmap, fr)
+    rs = (sx if (sx >= 0) else 16)
+    s0 = (st if (sx >= 0) else xa_be_a64_load_op_gpr(op, rs, loc_map, vmap, fr, None, data_map, st))
+    __th_1 = s0
+    __th_2 = xa_be_a64_emit([sym("fmov-sx"), rd, rs], __th_1)
+    __th_3 = xa_be_a64_emit([sym("fcvt-sh"), rd, rd], __th_2)
+    return xa_be_a64_store_fpr(dst, rd, fr, __th_3)
+
+# Narrow with one IEEE rounding, replacing every unordered input with the positive canonical half NaN.
+# local
+def xa_be_a64_emit_f16_narrow(dst, op, loc_map, vmap, fr, data_map, st):
+    dx = xa_be_a64_op_gpr_id(dst)
+    rd = (dx if (dx >= 0) else 16)
+    rc = (16 if al_num_eq(rd, 17) else 17)
+    sx = xa_be_a64_op_fpr_reg(op, loc_map, vmap, fr)
+    rs = (sx if (sx >= 0) else 30)
+    s0 = (
+        st
+        if (sx >= 0)
+        else xa_be_a64_load_op_fpr_typed(op, "f32", rs, loc_map, vmap, fr, data_map, st)
+    )
+    __th_1 = s0
+    __th_2 = xa_be_a64_emit([sym("fcmp-s"), rs, rs], __th_1)
+    __th_3 = xa_be_a64_emit([sym("fcvt-hs"), 30, rs], __th_2)
+    __th_4 = xa_be_a64_emit([sym("v-umov-h"), rd, 30, 0], __th_3)
+    __th_5 = xa_be_a64_emit([sym("movz"), rc, 32256, 0], __th_4)
+    __th_6 = xa_be_a64_emit([sym("csel"), rd, rc, rd, "vs"], __th_5)
+    return xa_be_a64_store_gpr(dst, rd, __th_6)
 
 # Emit `fcmp-d` (promoting f32 operands via `fcvt-ds`) into NZCV flags and return the normalized predicate.
 def xa_be_a64_emit_fcmp_flags(args, valtbl, loc_map, vmap, fr, data_map, st):
@@ -1604,6 +1638,52 @@ def xa_be_a64_emit_v_neon_un(mn, arr, d0_xloc, op_a, loc_map, vmap, fr, data_map
     rd = xa_be_a64_v_dst_reg(d0_xloc, 30)
     return xa_be_a64_v_put(d0_xloc, rd, fr, xa_be_a64_emit([mn, arr, rd, head(pa)], tail(pa)))
 
+# Widen the products and reduce adjacent lanes without overflowing an i16 intermediate.
+# local
+def xa_be_a64_vsdot_partials(byte_p, r0, r1, ra, rb, st):
+    s0 = xa_be_a64_emit([(sym("v-smull-h8") if al_truthy(byte_p) else sym("v-smull-s4")), r0, ra, rb], st)
+    s1 = xa_be_a64_emit([(sym("v-smull2-h8") if al_truthy(byte_p) else sym("v-smull2-s4")), r1, ra, rb], s0)
+    s2 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_a64_emit([sym("v-saddlp-s4"), r1, r1], __th_2)
+                )(xa_be_a64_emit([sym("v-saddlp-s4"), r0, r0], __th_1))
+        )(s1)
+        if al_truthy(byte_p)
+        else s1
+    )
+    return xa_be_a64_emit([sym("v-addp-s4"), r0, r0, r1], s2)
+
+# Lower signed byte or halfword dots on baseline NEON, preserving live vectors and permitting dst = acc.
+# local
+def xa_be_a64_emit_vsdot(dst, args, valtbl, loc_map, vmap, fr, data_map, st):
+    acc = head(args)
+    a = nth(1, args)
+    b = nth(2, args)
+    byte_p = al_equal(nth(0, xa_be_a64_vec_info(xa_air_v_op_type(a, valtbl))), "i8")
+    pa = xa_be_a64_v_src(a, 30, loc_map, vmap, fr, data_map, st)
+    pb = xa_be_a64_v_src(b, 31, loc_map, vmap, fr, data_map, tail(pa))
+    rd = xa_be_a64_v_dst_reg(dst, 30)
+    avoid = [rd, head(pa), head(pb), xa_be_a64_op_fpr_reg(acc, loc_map, vmap, fr)]
+    r0 = xa_be_a64_pick_fpr_temp(avoid)
+    r1 = xa_be_a64_pick_fpr_temp(cons(r0, avoid))
+    s0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_be_a64_emit([sym("stp-q-off"), r0, r1, 31, 0], __th_2)
+            )(xa_be_a64_emit([sym("sub-i"), 31, 31, 32], __th_1))
+    )(tail(pb))
+    s1 = xa_be_a64_vsdot_partials(byte_p, r0, r1, head(pa), head(pb), s0)
+    pc = xa_be_a64_v_src(acc, 31, loc_map, vmap, fr, data_map, s1)
+    __th_1 = tail(pc)
+    __th_2 = xa_be_a64_emit([sym("v-add"), sym("s4"), rd, r0, head(pc)], __th_1)
+    __th_3 = xa_be_a64_emit([sym("ldp-q-off"), r0, r1, 31, 0], __th_2)
+    __th_4 = xa_be_a64_emit([sym("add-i"), 31, 31, 32], __th_3)
+    return xa_be_a64_v_put(dst, rd, fr, __th_4)
+
 # Lower `v.fma` (a*b + c: FMLA single-rounding for float lanes, MLA wrapping for integer lanes) accumulating into
 # c's value: in place when the result shares c's register, else in the result register when it aliases neither
 # multiplicand, else in v31. A spilled multiplicand loads into v30; when both are spilled the second borrows a
@@ -1648,6 +1728,73 @@ def xa_be_a64_emit_v_neon_fma(mn, arr, d0_xloc, op_a, op_b, op_c, loc_map, vmap,
         else s3
     )
     return xa_be_a64_v_put(d0_xloc, acc, fr, s4)
+
+# Widen the selected half with baseline NEON, including exact subnormals and quieted NaN payloads.
+# local
+def xa_be_a64_emit_vf16_widen(dst, args, loc_map, vmap, fr, data_map, st):
+    hi_p = al_bool(al_num_eq(xa_air_v_op_arg1(nth(1, args)), 1))
+    ps = xa_be_a64_v_src(head(args), 30, loc_map, vmap, fr, data_map, st)
+    rd = xa_be_a64_v_dst_reg(dst, 30)
+    return xa_be_a64_v_put(dst, rd, fr, xa_be_a64_emit(
+        [(sym("v-fcvtl2-h") if al_truthy(hi_p) else sym("v-fcvtl-h")), rd, head(ps)],
+        tail(ps)
+    ))
+
+# After IEEE half conversion, a lane is NaN iff its sign-cleared bits exceed +infinity.
+# Classifying the packed result handles both halves with one mask and preserves signed zero and infinity.
+# local
+def xa_be_a64_vf16_narrow_nan(rc, st):
+    __th_1 = st
+    __th_2 = xa_be_a64_emit([sym("movz"), 16, 32767, 0], __th_1)
+    __th_3 = xa_be_a64_emit([sym("v-dup-gpr"), sym("h8"), 31, 16], __th_2)
+    __th_4 = xa_be_a64_emit([sym("v-and"), sym("b16"), 31, 30, 31], __th_3)
+    __th_5 = xa_be_a64_emit([sym("movz"), 16, 31744, 0], __th_4)
+    __th_6 = xa_be_a64_emit([sym("v-dup-gpr"), sym("h8"), rc, 16], __th_5)
+    __th_7 = xa_be_a64_emit([sym("v-cmgt"), sym("h8"), 31, 31, rc], __th_6)
+    __th_8 = xa_be_a64_emit([sym("movz"), 16, 32256, 0], __th_7)
+    __th_9 = xa_be_a64_emit([sym("v-dup-gpr"), sym("h8"), rc, 16], __th_8)
+    return xa_be_a64_emit([sym("v-bsl"), sym("b16"), 31, rc, 30], __th_9)
+
+# Pack into v30 before touching the allocated destination (which may alias either input).
+# For a spilled destination borrow and restore one full V register for the NaN mask constants.
+# local
+def xa_be_a64_emit_vf16_narrow(dst, args, loc_map, vmap, fr, data_map, st):
+    lo = xa_be_a64_v_src(head(args), 30, loc_map, vmap, fr, data_map, st)
+    hi = xa_be_a64_v_src(nth(1, args), 31, loc_map, vmap, fr, data_map, tail(lo))
+    dx = xa_be_a64_op_fpr_id(dst)
+    spill_p = al_bool((dx < 0))
+    rc = (xa_be_a64_pick_fpr_temp([30, 31]) if al_truthy(spill_p) else dx)
+    s0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    xa_be_a64_emit([sym("v-fcvtn2-h"), 30, head(hi)], __th_2)
+            )(xa_be_a64_emit([sym("v-fcvtn-h"), 30, head(lo)], __th_1))
+    )(tail(hi))
+    s1 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_a64_emit([sym("str-q"), rc, 31, 0], __th_2)
+                )(xa_be_a64_emit([sym("sub-i"), 31, 31, 16], __th_1))
+        )(s0)
+        if al_truthy(spill_p)
+        else s0
+    )
+    s2 = xa_be_a64_vf16_narrow_nan(rc, s1)
+    s3 = (
+        (
+            lambda __th_1:
+                (
+                    lambda __th_2:
+                        xa_be_a64_emit([sym("add-i"), 31, 31, 16], __th_2)
+                )(xa_be_a64_emit([sym("ldr-q"), rc, 31, 0], __th_1))
+        )(s2)
+        if al_truthy(spill_p)
+        else s2
+    )
+    return xa_be_a64_v_put(dst, 31, fr, s3)
 
 # Lower `v.widen` of the low lanes: f32 -> f64 exactly with FCVTL, i32 -> i64 sign-extended with SXTL.
 def xa_be_a64_emit_v_widen(d0_xloc, d0_ty, src_op, loc_map, vmap, fr, data_map, st):
@@ -2397,8 +2544,27 @@ def xa_be_a64_lower_inst(ins, ipos, air_fn, ctx, st):
     c0 = (al_at(opstr, 0) if (al_len(opstr) > 0) else 0)
     return xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0)
 
-# Dispatch one AIR-L instruction on its pre-decoded opcode string and leading byte without symbol interning.
+# Select the private pre-RA packed negative product, preserving the scalar operand and NaN order.
+# local
+def xa_be_a64_lower_fmls(ins, ctx, st):
+    d = head(xa_air_inst_dsts(ins))
+    args = xa_air_inst_args(ins)
+    lm = al_at(ctx, 2)
+    vm = al_at(ctx, 3)
+    fr = al_at(ctx, 4)
+    dst = xa_be_a64_vreg_loc(xa_air_v_dst_name(d), lm, vm, fr)
+    return xa_be_a64_emit_v_neon_fma(sym("v-fmls"), xa_be_a64_v_arr_of(xa_air_v_dst_type(d)), dst, head(args), nth(1, args), nth(2, args), lm, vm, fr, al_at(ctx, 1), st)
+
+# Dispatch private packed subtraction separately from portable AIR-L operations.
 def xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0):
+    if al_equal(opstr, "v.a64.fmls"):
+        return xa_be_a64_lower_fmls(ins, ctx, st)
+    else:
+        return xa_be_a64_lower_inst_portable(ins, ipos, air_fn, ctx, st, opstr, c0)
+
+# Dispatch one portable AIR-L instruction on its pre-decoded opcode and leading byte.
+# local
+def xa_be_a64_lower_inst_portable(ins, ipos, air_fn, ctx, st, opstr, c0):
     args = xa_air_inst_args(ins)
     dsts = xa_air_inst_dsts(ins)
     fn_lbl_map = al_at(ctx, 0)
@@ -2475,6 +2641,12 @@ def xa_be_a64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0):
                 return xa_be_a64_emit_v_lane_op(opstr, d0_xloc, vty, op_a, op_b, None, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "v.sqrt"):
             return xa_be_a64_emit_v_neon_un(sym("v-fsqrt"), xa_be_a64_v_arr_of(d0_ty), d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "v.sdot"):
+            return xa_be_a64_emit_vsdot(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "v.f16.widen"):
+            return xa_be_a64_emit_vf16_widen(d0_xloc, args, loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "v.f16.narrow"):
+            return xa_be_a64_emit_vf16_narrow(d0_xloc, args, loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "v.fma"):
             op_a = nth(0, args)
             op_b = nth(1, args)
@@ -3147,6 +3319,10 @@ def xa_be_a64_lower_inst_op_g4(ins, st, opstr, args, dsts, data_map, loc_map, vm
             return xa_be_a64_emit_fma(d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "l.fmsub"):
             return xa_be_a64_emit_fma_op(True, d0_xloc, d0_ty, nth(0, args), nth(1, args), nth(2, args), loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "l.f16.widen"):
+            return xa_be_a64_emit_f16_widen(d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
+        elif al_equal(opstr, "l.f16.narrow"):
+            return xa_be_a64_emit_f16_narrow(d0_xloc, head(args), loc_map, vmap, fr, data_map, st)
         elif al_equal(opstr, "l.fcmp"):
             return xa_be_a64_emit_fcmp(d0_xloc, args, valtbl, loc_map, vmap, fr, data_map, st)
         elif (al_equal(opstr, "l.fmin") or al_equal(opstr, "l.fmax")):

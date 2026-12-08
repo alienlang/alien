@@ -2144,43 +2144,43 @@
 ;; Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 ;; raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 ;; never stay in registers across a cold safepoint).
-(def xa-air-ra-save-assign (ents gc-base raw-base kv kr acc)
+(def xa-air-ra-save-assign (ents counted-p gc-base raw-base kv kr acc)
   (if (null ents)
     (list (reverse acc) kv kr)
     (let* ((ent (car ents))
            (loc (nth 1 ent))
            (rk (nth 2 ent)))
       (cond
-        ((eq rk 'val)
-         (xa-air-ra-save-assign (cdr ents) gc-base raw-base (fx+ kv 1) kr
+        ((and (eq rk 'val) counted-p)
+         (xa-air-ra-save-assign (cdr ents) counted-p gc-base raw-base (fx+ kv 1) kr
            (cons (list loc (list 'gc-slot (fx+ gc-base kv)) rk) acc)))
         ((eq rk 'simd) (error (cat "air-ra: SIMD register live across a cold safepoint: " loc)))
         (t
-         (xa-air-ra-save-assign (cdr ents) gc-base raw-base kv (fx+ kr 1)
+         (xa-air-ra-save-assign (cdr ents) counted-p gc-base raw-base kv (fx+ kr 1)
            (cons (list loc (list 'raw-slot (fx+ raw-base kr)) rk) acc)))))))
 
 ;; Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 ;; `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-(def xa-air-ra-save-plan-loop (poss grp gc-base raw-base kg kr acc)
+(def xa-air-ra-save-plan-loop (poss grp counted-p gc-base raw-base kg kr acc)
   (if (null poss)
     (list (reverse acc) kg kr)
     (let ((ents (get grp (car poss))))
       (if (null ents)
-        (xa-air-ra-save-plan-loop (cdr poss) grp gc-base raw-base kg kr acc)
-        (let ((r (xa-air-ra-save-assign (reverse ents) gc-base raw-base 0 0 nil)))
-          (xa-air-ra-save-plan-loop (cdr poss) grp gc-base raw-base
+        (xa-air-ra-save-plan-loop (cdr poss) grp counted-p gc-base raw-base kg kr acc)
+        (let ((r (xa-air-ra-save-assign (reverse ents) counted-p gc-base raw-base 0 0 nil)))
+          (xa-air-ra-save-plan-loop (cdr poss) grp counted-p gc-base raw-base
             (xa-air-ra-max2 kg (nth 1 r)) (xa-air-ra-max2 kr (nth 2 r))
             (cons (cons (car poss) (nth 0 r)) acc)))))))
 
 ;; Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 ;; first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-(def xa-air-ra-build-save-plan (csps ivs loc-map target gc-base raw-base)
+(def xa-air-ra-build-save-plan (csps ivs loc-map target counted-p gc-base raw-base)
   (if (null csps)
     (list nil 0 0)
     (let ((grp (xa-air-ra-save-group ivs csps nil (xa-air-list-to-vec csps) loc-map target (map))))
       (if (fx= (map-len grp) 0)
         (list nil 0 0)
-        (xa-air-ra-save-plan-loop csps grp gc-base raw-base 0 0 nil)))))
+        (xa-air-ra-save-plan-loop csps grp counted-p gc-base raw-base 0 0 nil)))))
 
 ;; Callee-saved registers of `regs` (canonical order kept) set in the linear scan's used-register mask.
 (def xa-air-ra-filter-mask-used (regs idx-m mask acc)
@@ -2209,7 +2209,6 @@
          (has-catch (not (null (vec-ref mfn 5))))
          (has-sp (or (not (null (vec-ref mfn 4)))
                      (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
-                     (not (null (xa-air-ra-ivinfo-csps ivinfo)))
                      has-catch
                      (fx> gc-next 0)))
          (used-m (if (or has-catch (numberp used-mask)) nil (xa-air-ra-collect-used-regs-map vregs 0 nv loc-map (map))))
@@ -2232,7 +2231,7 @@
          (k-roots (xa-list-len saved-root-names))
          (counted-p (not (null has-sp)))
          (k-shift (if counted-p k-roots 0))
-         (splan (xa-air-ra-build-save-plan (xa-air-ra-ivinfo-csps ivinfo) ivs loc-map target (fx+ k-shift gc-next) raw-next))
+         (splan (xa-air-ra-build-save-plan (xa-air-ra-ivinfo-csps ivinfo) ivs loc-map target counted-p (fx+ k-shift gc-next) raw-next))
          (_splan-ok (if (and (not counted-p) (fx> (nth 1 splan) 0))
                       (error "air-ra: cold-safepoint GC save slots need a counted frame")
                       nil))

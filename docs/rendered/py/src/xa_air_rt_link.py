@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 137 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -753,6 +753,10 @@ def xa_air_rt_bclo_table_b(m1):
         ["i64_popcnt", 1],
         ["i64_ctz", 1],
         ["i64_clz", 1],
+        ["f64_fma", 3],
+        ["f32_fma", 3],
+        ["f16_bits_to_f32", 1],
+        ["f32_to_f16_bits", 1],
         ["vecx_append", 2],
         ["vecx_push", 2],
         ["vecx_sub", 3],
@@ -1017,6 +1021,47 @@ def xa_air_rt_shake_add_clo_ref(cname, acc):
     else:
         return cons(nth(1, bi), cons(nth(2, bi), acc))
 
+# Select the exact software fallback by opcode, floating-point lane type and lane count.
+# Scalar operations use one lane; integer vectors and preconditioned 32-byte FMA need no helper.
+def xa_air_fpx_soft_helper(op, lane, lanes):
+    if al_equal(op, "l.f16.widen"):
+        return "rt_f16_to_f32"
+    elif al_equal(op, "l.f16.narrow"):
+        return "rt_f32_to_f16"
+    elif al_equal(op, "v.f16.widen"):
+        return "rt_f16_widen_v"
+    elif al_equal(op, "v.f16.narrow"):
+        return "rt_f16_narrow_v"
+    elif al_equal(op, "l.fma"):
+        if al_equal(lane, "f32"):
+            return "rt_fma_soft_f32"
+        else:
+            return "rt_fma_soft_f64"
+    elif al_equal(op, "l.fmsub"):
+        if al_equal(lane, "f32"):
+            return "rt_fmsub_soft_f32"
+        else:
+            return "rt_fmsub_soft_f64"
+    elif al_equal(op, "v.fma"):
+        if al_equal(lane, "f32"):
+            if al_equal(lanes, 4):
+                return "rt_fma_soft_v4f32"
+            elif al_equal(lanes, 8):
+                return None
+            else:
+                return "rt_fma_soft_f32"
+        elif al_equal(lane, "f64"):
+            if al_equal(lanes, 2):
+                return "rt_fma_soft_v2f64"
+            elif al_equal(lanes, 4):
+                return None
+            else:
+                return "rt_fma_soft_f64"
+        else:
+            return None
+    else:
+        return None
+
 # Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking.
 def xa_air_rt_shake_fn_refs_inst(ins, acc):
     op0 = xa_air_inst_op(ins)
@@ -1051,6 +1096,28 @@ def xa_air_rt_shake_fn_refs_inst(ins, acc):
         al_equal(op, "l.srem") or
         al_equal(op, "l.urem")):
         return cons("rt_div_zero", acc)
+    elif al_truthy(xa_str_in(
+        op,
+        "l.fma",
+        "l.fmsub",
+        "v.fma",
+        "l.f16.widen",
+        "l.f16.narrow",
+        "v.f16.widen",
+        "v.f16.narrow"
+    )):
+        ty = nth(1, head(xa_air_inst_dsts(ins)))
+        lane = (str(nth(1, ty)) if pairp(ty) else ty)
+        lanes = (nth(2, ty) if pairp(ty) else 1)
+        rt = xa_air_fpx_soft_helper(op, lane, lanes)
+        if al_equal(op, "v.f16.widen"):
+            return cons(rt, cons("rt_f16_to_f32", acc))
+        elif al_equal(op, "v.f16.narrow"):
+            return cons(rt, cons("rt_f32_to_f16", acc))
+        elif al_truthy(rt):
+            return cons(rt, acc)
+        else:
+            return acc
     else:
         return acc
 
@@ -1232,6 +1299,17 @@ def xa_air_rt_raw_push_let_inits(bs, stk):
         else:
             return xa_air_rt_raw_push_let_inits(tail(bs), stk)
 
+# Include calls introduced after Alien-S lowering in the raw runtime and template reachability graphs.
+# local
+def xa_air_rt_raw_fpx_refs(hd, target, acc):
+    refs = (["rt_fma_soft_f64"] if al_equal(hd, "fma") else (["rt_fma_soft_f32"] if al_equal(hd, "f32-fma") else (["rt_fmsub_soft_f64"] if al_equal(hd, "fmsub") else (["rt_fmsub_soft_f32"] if al_equal(hd, "f32-fmsub") else (["rt_f16_to_f32"] if al_equal(hd, "f16-widen") else (["rt_f32_to_f16"] if al_equal(hd, "f16-narrow") else (["rt_fma_soft_v2f64", "rt_fma_soft_v4f32"] if al_equal(hd, "vfma") else None)))))))
+    chain = (xa_air_rt_target_chain(target) if al_truthy(refs) else None)
+    if (al_truthy(xa_air_rt_in_list_p("x86-64", chain)) or
+        al_truthy(xa_air_rt_in_list_p("wasm32", chain))):
+        return xa_rev_prepend(refs, acc)
+    else:
+        return acc
+
 # Scans an unlowered Alien-S v2 routine body for callee, data, closure, div-zero, and trap dependencies.
 def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
     if (stk is None):
@@ -1251,44 +1329,45 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
             return xa_air_rt_raw_scan_body(cons(head(form), cons(tail(form), rem)), target, bclo_tbl, acc)
         else:
             hd = xa_air_rt_kw_str(head(form))
+            acc_2 = xa_air_rt_raw_fpx_refs(hd, target, acc)
             if al_equal(hd, "impl"):
                 branch = xa_air_rt_pick_impl(tail(form), target)
-                return xa_air_rt_raw_scan_body((rem if (branch is None) else xa_air_rt_raw_push_list(branch, rem)), target, bclo_tbl, acc)
+                return xa_air_rt_raw_scan_body((rem if (branch is None) else xa_air_rt_raw_push_list(branch, rem)), target, bclo_tbl, acc_2)
             elif (al_equal(hd, "let") or al_equal(hd, "let*")):
                 stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem)
                 stk2 = xa_air_rt_raw_push_let_inits(nth(1, form), stk1)
-                return xa_air_rt_raw_scan_body(stk2, target, bclo_tbl, acc)
+                return xa_air_rt_raw_scan_body(stk2, target, bclo_tbl, acc_2)
             elif al_equal(hd, "let-mv"):
                 stk1 = xa_air_rt_raw_push_list(tail(tail(tail(form))), rem)
                 stk2 = cons(nth(2, form), stk1)
-                return xa_air_rt_raw_scan_body(stk2, target, bclo_tbl, acc)
+                return xa_air_rt_raw_scan_body(stk2, target, bclo_tbl, acc_2)
             elif (al_equal(hd, "call") or
                 al_equal(hd, "call-void") or
                 al_equal(hd, "call-rt") or
                 al_equal(hd, "tailcall")):
                 nm = xa_air_rt_lbl_str(nth(1, form))
                 stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem)
-                return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, (cons(nm, acc) if stringp(nm) else acc))
+                return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, (cons(nm, acc_2) if stringp(nm) else acc_2))
             elif (al_equal(hd, "call-ext") or
                 al_equal(hd, "call-ext-raw") or
                 al_equal(hd, "call-ext-void") or
                 al_equal(hd, "call-ext-raw-void")):
-                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(form))), rem), target, bclo_tbl, acc)
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(form))), rem), target, bclo_tbl, acc_2)
             elif (al_equal(hd, "call-ext-ty") or al_equal(hd, "call-ext-raw-ty")):
-                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(tail(form)))), rem), target, bclo_tbl, acc)
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(tail(tail(form)))), rem), target, bclo_tbl, acc_2)
             elif (al_equal(hd, "sys") or al_equal(hd, "sys-void")):
                 stk1 = xa_air_rt_raw_push_list(tail(tail(form)), rem)
                 if al_truthy(xa_air_rt_target_pal_sys_p(target)):
-                    return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, cons(xa_air_rt_sys_pal_name(xa_air_rt_lbl_str(nth(1, form))), acc))
+                    return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, cons(xa_air_rt_sys_pal_name(xa_air_rt_lbl_str(nth(1, form))), acc_2))
                 else:
-                    return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, acc)
+                    return xa_air_rt_raw_scan_body(stk1, target, bclo_tbl, acc_2)
             elif (al_equal(hd, "sym-addr") or al_equal(hd, "data") or al_equal(hd, "sym")):
                 nm = xa_air_rt_lbl_str(nth(1, form))
-                return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (cons(nm, acc) if stringp(nm) else acc))
+                return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, (cons(nm, acc_2) if stringp(nm) else acc_2))
             elif (al_equal(hd, "call-clo") or al_equal(hd, "tailcall-clo")):
-                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_call_clo", acc))
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_call_clo", acc_2))
             elif (al_equal(hd, "sdiv") or al_equal(hd, "udiv") or al_equal(hd, "srem") or al_equal(hd, "urem")):
-                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc))
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, cons("rt_div_zero", acc_2))
             elif (al_equal(hd, "xa-s-byte-at") or
                 al_equal(hd, "xa-s-load-u64") or
                 al_equal(hd, "xa-s-byte-put") or
@@ -1298,24 +1377,24 @@ def xa_air_rt_raw_scan_body(stk, target, bclo_tbl, acc):
                 al_equal(hd, "xa-s-atomic-store") or
                 al_equal(hd, "xa-s-atomic-cas") or
                 al_equal(hd, "xa-s-atomic-xadd")):
-                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, cons("rt_prim_oob", acc))
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, cons("rt_prim_oob", acc_2))
             elif (al_equal(hd, "xa-s-load-w") or al_equal(hd, "xa-s-put-w")):
                 mode = xa_air_rt_kw_str(nth(3, form))
                 w = nth(1, form)
                 args_rem = tail(tail(tail(tail(form))))
                 return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(args_rem, rem), target, bclo_tbl, (
-                    acc
+                    acc_2
                     if (al_equal(mode, "none") and (al_equal(hd, "xa-s-load-w") or al_num_eq(w, 8)))
-                    else cons("rt_prim_oob", acc)
+                    else cons("rt_prim_oob", acc_2)
                 ))
             elif (al_equal(hd, "xa-s-call-leaf") or al_equal(hd, "xa-s-call-leaf-sync")):
                 nm = xa_air_rt_lbl_str(nth(1, form))
-                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (cons(nm, acc) if stringp(nm) else acc))
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(tail(form)), rem), target, bclo_tbl, (cons(nm, acc_2) if stringp(nm) else acc_2))
             elif al_equal(hd, "trap"):
                 kind = xa_air_rt_kw_str(nth(1, form))
-                return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons(("rt_b_error" if al_equal(kind, "user") else xa_air_rt_trap_label(kind)), acc))
+                return xa_air_rt_raw_scan_body(rem, target, bclo_tbl, cons(("rt_b_error" if al_equal(kind, "user") else xa_air_rt_trap_label(kind)), acc_2))
             else:
-                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, acc)
+                return xa_air_rt_raw_scan_body(xa_air_rt_raw_push_list(tail(form), rem), target, bclo_tbl, acc_2)
 
 # Indexes raw merged runtime routines into body, alias, signature, error-root, and label maps in one pass.
 def xa_air_rt_raw_build_maps_and_lbls(forms, body_m, alias_m, sigs, err_acc, lbl_m):
@@ -1706,6 +1785,28 @@ def xa_air_rt_full_raw_and_lbl_map_for(target):
 # Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker.
 def xa_air_rt_full_raw_and_lbl_map():
     return xa_air_rt_full_raw_and_lbl_map_for("x86-64")
+
+# Analyze feature preconditions over the entire x86-64 runtime, never an individually compiled routine.
+def xa_air_rt_fpre_table():
+    return xa_be_x64_fpx_preconds(head(xa_air_rt_full_mod_and_lbl_map("x86-64")))
+
+# Give raw backend regression fixtures the same exact numeric leaves as the production runtime.
+def xa_air_rt_link_fixture(user):
+    rt = xa_air_rt_full_mod_and_lbl_map("x86-64")
+    fns = xa_air_mod_funcs(head(rt))
+    maps = xa_air_rt_shake_build_rt_maps(fns, {}, {}, None)
+    roots = xa_air_rt_shake_scan_mod_fns(xa_air_mod_funcs(user), None)
+    live = xa_air_rt_shake_worklist(roots, {}, nth(1, maps), head(maps))
+    kept = xa_air_l_fix_effects_opts(xa_air_rt_shake_filter_fns(fns, live, None), True)
+    return cons(
+        xa_air_mk_mod(
+            xa_air_mod_name(user),
+            xa_air_mod_data(user),
+            xa_append_fast(xa_air_mod_funcs(user), kept),
+            xa_air_mod_attrs(user)
+        ),
+        tail(rt)
+    )
 
 # Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups).
 def xa_air_rt_rform_names_map(rforms, m):
@@ -2261,6 +2362,7 @@ def xa_air_rt_jit_syms_from(lmap):
         "rt_rl_stdin_poison",
         "rt_proc_tab",
         "rt_has_avx2_fma",
+        "rt_has_f16c",
         "rt_has_sha_ni",
         "rt_has_sse42",
         "rt_mmap_tab",
@@ -2272,6 +2374,19 @@ def xa_air_rt_jit_syms_from(lmap):
 # Returns the full deduplicated JIT runtime symbol table derived from the full merged label map.
 def xa_air_rt_jit_syms():
     return xa_air_rt_jit_syms_from(xa_air_rt_full_fn_lbl_map())
+
+# Exclude closed-entry x64 routines from the JIT address table; only guarded runtime callers may reach them.
+def xa_air_rt_jit_syms_x64(lmap, p):
+    return xa_air_rt_jit_drop_fpre(xa_air_rt_jit_syms_from(lmap), p, None)
+
+# Preserve export ordering while omitting entries that depend on an incoming feature proof.
+# local
+def xa_air_rt_jit_drop_fpre(names, p, rev):
+    if (names is None):
+        return reverse(rev)
+    else:
+        nm = head(names)
+        return xa_air_rt_jit_drop_fpre(tail(names), p, (rev if al_truthy(xa_sb_get_val(nm, p)) else cons(nm, rev)))
 
 # Tests whether a symbol references any JIT or sandbox runtime entry point or closure.
 def xa_air_rt_jit_ref_p(sym_2):

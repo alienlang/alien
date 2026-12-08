@@ -3485,7 +3485,7 @@ func xaAcrCompileX64ObjTd(forms any, td any, o2P any, preemptP any, libP any, li
 			rtDm := xaAirBuildDataMapLoop(rtModData, map[any]any{})
 			cmod0r := xaAirPreinternDataLoop(rtModData, cmod0c)
 			pswap := xaObjX64AndroidPthreadSwap(true, xaAirModFuncs(rtMod))
-			rr := xaObjX64CompileFnsTd(alHead(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1, nil)
+			rr := xaObjX64CompileRtTd(alHead(pswap), rtLblMap, rtDm, cmod0r, raTgt, td1)
 			cmod1 := alHead(rr)
 			rtIrs := alTail(rr)
 			optDm := xaAirBuildDataMapLoop(optData, map[any]any{})

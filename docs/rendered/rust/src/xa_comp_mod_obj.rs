@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 140 fns, 0 structs | 14 effectful]
+// [Alien pure view (rust) | 141 fns, 0 structs | 14 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -400,22 +400,39 @@ pub fn xa_obj_pick_entry_lbl(fn_lbl_map: Val) -> Val {
 /// Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 /// builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 // local
-fn xa_obj_x64_compile_fns_td_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val, check_p: Val, nogc: Val, nhr_ctx: Val, acc: Val) -> Val {
+fn xa_obj_x64_compile_fns_td_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val, check_p: Val, nogc: Val, nhr_ctx: Val, fpre: Val, acc: Val) -> Val {
     if funcs.is_none() {
         cons(cmod, reverse(acc))
     } else {
-        let res = xa_be_x64_compile_fn_td_nhr(
-            head(funcs),
-            fn_lbl_map,
-            data_map,
-            cmod,
-            None,
-            check_p,
-            ra_tgt,
-            td,
-            nogc,
-            nhr_ctx
-        );
+        let res = if al_truthy(&(fpre)) {
+            xa_be_x64_compile_fn_legalized(
+                xa_be_x64_legalize_fpx(head(funcs), fpre, true),
+                fn_lbl_map,
+                data_map,
+                cmod,
+                None,
+                check_p,
+                ra_tgt,
+                None,
+                td,
+                nogc,
+                nhr_ctx,
+                None
+            )
+        } else {
+            xa_be_x64_compile_fn_td_nhr(
+                head(funcs),
+                fn_lbl_map,
+                data_map,
+                cmod,
+                None,
+                check_p,
+                ra_tgt,
+                td,
+                nogc,
+                nhr_ctx
+            )
+        };
         if al_truthy(&(xa_air_err_p(res))) {
             panic!("{}", tail(res));
         } else {
@@ -429,7 +446,7 @@ fn xa_obj_x64_compile_fns_td_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cm
             if al_truthy(&(e)) {
                 panic!("{}", e);
             } else {
-                xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, cons(ir, acc))
+                xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, fpre, cons(ir, acc))
             }
         }
     }
@@ -442,7 +459,12 @@ pub fn xa_obj_x64_compile_fns_td(funcs: Val, fn_lbl_map: Val, data_map: Val, cmo
 
 /// Compile x86-64 user functions with optional backend IR checks.
 pub fn xa_obj_x64_compile_fns_td_ir(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val, check_p: Val, acc: Val) -> Val {
-    xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), acc)
+    xa_obj_x64_compile_fns_td_loop(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), None, acc)
+}
+
+/// Runtime object bodies inherit requirements derived from the full target runtime, never the shaken subset.
+pub fn xa_obj_x64_compile_rt_td(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val) -> Val {
+    xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), xa_be_x64_fpx_preconds(head(xa_air_rt_full_mod_and_lbl_map(td))), None)
 }
 
 /// Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
@@ -933,7 +955,7 @@ pub fn xa_obj_finish_x64(cmod0: Val, lmod: Val, top_fn: Val, fn_lbl_map: Val, da
     let rt_mod_data = xa_air_mod_data(rt_mod);
     let rt_dm = xa_air_build_data_map_loop(rt_mod_data, HashMap::new());
     let pswap = xa_obj_x64_android_pthread_swap((if (!tgt_desc.is_none()) { xa_tgt_android_p(tgt_desc) } else { None }), xa_air_mod_funcs(rt_mod));
-    let rr = xa_obj_x64_compile_fns_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None);
+    let rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc);
     let cmod3 = head(rr);
     let rt_irs = tail(rr);
     let ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p);
@@ -1384,7 +1406,7 @@ pub fn xa_compile_air_obj_opts(forms: Val, tgt_desc: Val, out_obj_path: Val, lib
 // !caps: (!io !try !jit)
 pub fn xa_obj_prep_lmod(forms: Val, td: Val, lib_p: Val, pfx: Val, minos: Val, sdk: Val, caps_str: Val, shk: Val, o2: Val, contracts: Val, tc_mode: Val, allow_stash: Val) -> Val {
     let mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, true, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p());
-    let cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash);
+    let cmod0 = xa_xao_cmod_fp_contract(xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash));
     let ffi = xa_cmod_ffi(cmod0);
     let exts = (if pairp(ffi) { head(ffi) } else { None });
     let exps = (if pairp(ffi) { tail(ffi) } else { None });
@@ -1675,6 +1697,8 @@ pub fn xa_obj_cli_parse(av: Val, opts: Val) -> Val {
             xa_obj_cli_parse(rest, map_put(opts, "contracts", true))
         } else if (a == "--verify-ir") {
             xa_obj_cli_parse(rest, map_put(opts, "verify-ir", true))
+        } else if ((a == "--fp-contract=fast") || (a == "--fp-contract=off")) {
+            xa_obj_cli_parse(rest, opts)
         } else if (a == "--eval-host") {
             xa_obj_cli_parse(rest, map_put(opts, "eval-host", true))
         } else if ((a == "--a64-lse") || (a == "--no-a64-lse")) {

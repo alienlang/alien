@@ -2193,8 +2193,20 @@
 (def xa-be-x64-compile-fn-ra-sv-td-nhr (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx)
   (xa-be-x64-compile-fn-ra-sv-td-ipra air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx nil))
 
-;; xa-be-x64-compile-fn-ra-sv-td-nhr with interprocedural clobber masks `ipra-m` for raw leaf calls (or nil).
+;; Attach internal proof metadata once per module compilation, never under a user function's string key.
+(def xa-be-x64-fpx-label-map (labels)
+  (let ((m (if (null labels) (map) labels)))
+    (if (has m 'xa-fpx-preconditions) m (put m 'xa-fpx-preconditions (xa-be-x64-fpx-user-table)))))
+
+;; Legalize before RA. Only the private full-runtime XAO label map carries the trusted proof key.
 (def xa-be-x64-compile-fn-ra-sv-td-ipra (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
+  (let* ((rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-runtime-preconditions)))
+         (p (or rt (and fn-lbl-map (get fn-lbl-map 'xa-fpx-preconditions)))))
+    (xa-be-x64-compile-fn-legalized (xa-be-x64-legalize-fpx air-l-fn0 p (not (null rt)))
+      fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)))
+
+;; Shared post-legalization backend. Runtime callers must apply their trusted whole-module context first.
+(def xa-be-x64-compile-fn-legalized (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target0 sv-m td nogc-fns nhr-ctx ipra-m)
   (let* ((fn0-name (xa-air-fn-name air-l-fn0))
          (nhr-tag (if (pairp nhr-ctx) (car nhr-ctx) nhr-ctx))
          (nhr-tgt (if (pairp nhr-ctx) (cdr nhr-ctx) nil))
@@ -2354,7 +2366,7 @@
 ;; Compute the GC and no-heap-regs facts once for all functions supplied to the module backend.
 (def xa-be-x64-compile-mod-loop-tgt-sv (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m acc)
   (let ((nhr-ctx (xa-be-x64-mk-nhr-ctx funcs target)))
-    (xa-be-x64-compile-mod-loop-facts funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m
+    (xa-be-x64-compile-mod-loop-facts funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod fast-ra-p check-p target sv-m
       (xa-be-x64-compute-nogc-fns funcs) nhr-ctx (if fast-ra-p nil (xa-be-x64-ipra-init funcs nhr-ctx)) acc)))
 
 ;; Compile every function in an AIR-L module sequentially using a hoisted target descriptor.
@@ -2405,8 +2417,9 @@
 ;; Compile an AIR-L module form + raw x86-64 driver + data forms into a standalone Linux x86-64 ELF64 binary.
 (def xa-be-x64-emit-air-raw-elf (forms)
   (let* ((pr (xa-air-parse-mod (car forms)))
+         (unit (if (and (car pr) (nth 3 forms)) (xa-air-rt-link-fixture (cdr pr)) (cons (cdr pr) (map))))
          (cr (if (car pr)
-               (xa-be-x64-compile-mod-opts (cdr pr) (map) (xa-cmod-new) nil t)
+               (xa-be-x64-compile-mod-opts (car unit) (cdr unit) (xa-cmod-new) nil t)
                (xa-air-err (cat "parse: " (str (cdr pr)))))))
     (if (xa-air-err-p cr)
       (error (cat "xa-be-x64-emit-air-raw-elf: " (str (cdr cr))))

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 196 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1053,6 +1053,8 @@ pub fn xa_builtin_info_f64(name: Val) -> Val {
         vec![2, "rt_b_f64_div", "rt_clo_f64_div"]
     } else if (name == "f64sqrt") {
         vec![1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"]
+    } else if (name == "f64-fma") {
+        vec![3, "rt_b_f64_fma", "rt_clo_f64_fma"]
     } else if (name == "f64<") {
         vec![2, "rt_b_f64_lt", "rt_clo_f64_lt"]
     } else if (name == "f64>") {
@@ -1092,9 +1094,11 @@ pub fn xa_builtin_info_f64(name: Val) -> Val {
     }
 }
 
-/// Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+/// Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 pub fn xa_builtin_info_f32(name: Val) -> Val {
-    if (name == "f32-vec-make") {
+    if (name == "f32-fma") {
+        vec![3, "rt_b_f32_fma", "rt_clo_f32_fma"]
+    } else if (name == "f32-vec-make") {
         vec![2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"]
     } else if (name == "f32-vec-from-list") {
         vec![1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"]
@@ -1127,7 +1131,7 @@ pub fn xa_builtin_info_f32(name: Val) -> Val {
     } else if (name == "f32-vec-rng-select") {
         vec![10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"]
     } else {
-        None
+        xa_word_builtin_info(name)
     }
 }
 
@@ -1263,6 +1267,9 @@ pub fn xa_builtin_info_f(name: Val) -> Val {
             }
             51 => {
                 xa_builtin_info_f32(name)
+            }
+            49 => {
+                xa_word_builtin_info(name)
             }
             117 => {
                 if (name == "functionp") {
@@ -1846,15 +1853,6 @@ pub fn xa_builtin_info_under(name: Val) -> Val {
     } else {
         None
     }
-}
-
-/// Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
-/// runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
-pub fn xa_w13_fp_builtin_reserved_p(nm: Val) -> bool {
-    (
-        (nm == "f64-fma") ||
-        ((nm == "f32-fma") || ((nm == "f16-bits->f32") || (nm == "f32->f16-bits")))
-    )
 }
 
 /// First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.

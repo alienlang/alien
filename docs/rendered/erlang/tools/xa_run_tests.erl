@@ -3246,6 +3246,54 @@ xrt_wave1_core_jobs(Repo, NeedCd, Wd, SelfExe, ScriptPath, EnvS, EnvM5b) ->
         ),
         xrt_mk_job(
             'temp-cmd',
+            "w13d-sdot",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13dsdot",
+                xrt_aln_script(Repo, "tests/compiler/w13d_sdot_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "w13d-builtins",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13dbi",
+                xrt_aln_script(Repo, "tests/compiler/w13d_builtins_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "w13d-contract",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13dfpc",
+                xrt_aln_script(Repo, "tests/compiler/w13d_contract_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
+            "w13d-fpre-verify",
+            "",
+            al_vec([
+                Repo,
+                NeedCd,
+                "w13dfpre",
+                xrt_aln_script(Repo, "tests/compiler/w13d_fpre_verify_test.aln", nil),
+                EnvS
+            ])
+        ),
+        xrt_mk_job(
+            'temp-cmd',
             "p12-typefacts",
             "",
             al_vec([

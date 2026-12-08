@@ -407,9 +407,11 @@ export function xaCompileRtXaoAirX64Fmt(xao7P: unknown): unknown {
   const rtPr = xaAirRtFullModAndLblMap("x86-64");
   const rtMod = head(rtPr);
   const rtFnLblMap = tail(rtPr);
+  const fpre = xaBeX64FpxPreconds(rtMod);
+  const proofLabels = mapPut(rtFnLblMap, sym("xa-fpx-runtime-preconditions"), fpre);
   const cmod0 = xaCmodUpd(xaCmodNew(), _objpfx, "_rt_");
   const rtDm = xaBeX64BuildDataMapLoop(xaAirModData(rtMod), new Map());
-  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0, null);
+  const rtRes = xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), proofLabels, rtDm, cmod0, null);
   const rtPl = (al_truthy(xaAirErrP(rtRes)) ? (() => { throw new Error(tail(rtRes)); })() : tail(rtRes));
   const rtIrs = nth(0n, rtPl);
   const cmod1 = xaCmodUpd(nth(1n, rtPl), _code, null);
@@ -440,7 +442,7 @@ export function xaCompileRtXaoAirX64Fmt(xao7P: unknown): unknown {
     rtCode,
     xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, null))
   );
-  const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, null);
+  const jitSyms = xaAirRtFilterDefinedSyms(xaAirRtJitSymsX64(rtFnLblMap, fpre), defLbls, null);
   const rtData = xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, jitSyms), extraC);
   const tres = (al_truthy(xao7P) ? xaXaoEncTextBin(rtCode) : xaXaoEncText(rtCode));
   const gres = ((g4 === null) ? [0n, "", null, null] : (al_truthy(xao7P) ? xaXaoEncDataBin(reverse(g4)) : xaXaoEncData(reverse(g4))));

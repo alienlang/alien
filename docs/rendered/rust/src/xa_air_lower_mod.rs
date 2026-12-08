@@ -3641,12 +3641,14 @@ pub fn xa_air_l_rcc_head(e: Val) -> Val {
     }
 }
 
-/// 2 for a binary f64 builtin H->L lowering consumes unboxed (arithmetic, comparison), 1 for a unary one
+/// Arity of an f64 builtin H->L lowering consumes unboxed: ternary fused ops, binary arithmetic/comparison, or unary
 /// (`f64sqrt`, `f64->str`, and the conversions `f64->int`, `int` and `f64->bits`), else 0 (user functions shadow
 /// builtins).
 pub fn xa_air_l_rcc_f64_op_class(hn: Val, fn_sigs: Val) -> Val {
     if al_truthy(&(xa_sb_has_p(hn, fn_sigs))) {
         0
+    } else if ((hn == "f64-fma") || (hn == "f32-fma")) {
+        3
     } else if ((hn == "f64+") ||
         (hn == "f64-") ||
         (hn == "f64*") ||
@@ -3684,28 +3686,34 @@ pub fn xa_air_l_rcc_known_f64_p(e: Val, fpar: Val, fn_sigs: Val) -> Val {
             (pairp(rg) && (tail(rg).is_none() && (head(rg) == "f64")))
         } else {
             (
-                (hn == "f64+") ||
+                (hn == "f64-fma") ||
                 (
-                    (hn == "f64-") ||
+                    (hn == "f32-fma") ||
                     (
-                        (hn == "f64*") ||
+                        (hn == "f64+") ||
                         (
-                            (hn == "f64/") ||
+                            (hn == "f64-") ||
                             (
-                                (hn == "f64sqrt") ||
+                                (hn == "f64*") ||
                                 (
-                                    (hn == "f64") ||
+                                    (hn == "f64/") ||
                                     (
-                                        (hn == "f64-vec-ref") ||
+                                        (hn == "f64sqrt") ||
                                         (
-                                            (hn == "f32-vec-ref") ||
+                                            (hn == "f64") ||
                                             (
-                                                (hn == "f64-vec-dot") ||
+                                                (hn == "f64-vec-ref") ||
                                                 (
-                                                    (hn == "ffi-read-f64") ||
+                                                    (hn == "f32-vec-ref") ||
                                                     (
-                                                        (hn == "ffi-read-f32") ||
-                                                        ((hn == "ffi-f64-dot-ptr") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                                        (hn == "f64-vec-dot") ||
+                                                        (
+                                                            (hn == "ffi-read-f64") ||
+                                                            (
+                                                                (hn == "ffi-read-f32") ||
+                                                                ((hn == "ffi-f64-dot-ptr") || ((hn == "f32-vec-dot") || (hn == "f32-vec-dot-at")))
+                                                            )
+                                                        )
                                                     )
                                                 )
                                             )
@@ -3821,6 +3829,8 @@ pub fn xa_air_l_rcc_push_f64_args(args: Val, cls: Val, fpar: Val, fn_sigs: Val, 
                 stk
             )
         )
+    } else if ((cls == 3) && (xa_list_len(args) == 3)) {
+        xa_air_l_rcc_push_none_ctx(args, sym("f64"), stk)
     } else if ((cls == 1) && pairp(args) && tail(args).is_none()) {
         cons(cons(head(args), sym("f64")), stk)
     } else {
@@ -4590,11 +4600,22 @@ pub fn xa_air_l_scan_cmod(cmod0: Val, top_fn: Val, ext_sigs: Val) -> Val {
 /// Marks every definition of an `-O2` module for the AIR-L loop pass (field 14: `'acr-preempt` under preemptive ACR,
 /// else `t`, wasm32 included via SIMD128); lowering turns it into function attributes.
 pub fn xa_air_l_loop_opt_apply(sd: Val, cmod: Val) -> Val {
-    if (!al_truthy(&(xa_cmod_o2_p(cmod)))) {
-        sd
+    let lo = if al_truthy(&(xa_cmod_o2_p(cmod))) {
+        (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true })
     } else {
-        let tag = (if al_truthy(&(xa_cmod_acr_preempt_p(cmod))) { sym("acr-preempt") } else { true });
-        cons(nth(0, sd), cons(xa_air_l_loop_opt_defs(nth(1, sd), tag, None), tail(tail(sd))))
+        None
+    };
+    let fast = (xa_cmod_fp_contract_key(cmod) == "fp-contract=fast");
+    if (al_truthy(&(lo)) || al_truthy(&(fast))) {
+        cons(
+            nth(0, sd),
+            cons(
+                xa_air_l_loop_opt_defs(nth(1, sd), (if al_truthy(&(fast)) { cons(sym("fp-contract-fast"), lo) } else { lo }), None),
+                tail(tail(sd))
+            )
+        )
+    } else {
+        sd
     }
 }
 

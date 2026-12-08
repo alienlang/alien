@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 160 fns, 0 structs | 9 effectful]
+// [Alien pure view (go) | 161 fns, 0 structs | 9 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -85,6 +85,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -826,7 +827,21 @@ func xaPkBytesLoop(val any, cnt any, acc any) any {
 	}
 }
 
-// Convert mixed string, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
+// Unpack an XAO/template `#(pvec rvec)` chunk into raw byte chunks in reverse order.
+// local
+func xaPvecChunkBytesLoop(pvec any, plen any, rvec any, rlen any, pi any, ri any, acc any) any {
+	if (pi >= plen) {
+		return acc
+	} else {
+		hasRel := ((ri < rlen) && (pi == alVecRef(rvec, ri)))
+		v := func() any { if alTruthy(hasRel) { return alVecRef(rvec, alWrap((ri + 1))) }; return alVecRef(pvec, pi) }()
+		nri := func() any { if alTruthy(hasRel) { return alWrap((ri + 2)) }; return ri }()
+		acc1 := func() any { if (v < 0) { return xaZeroBytesLoop((0 - v), acc) }; return xaPkBytesLoop(v, alShr(v, 56), acc) }()
+		return xaPvecChunkBytesLoop(pvec, plen, rvec, rlen, alWrap((pi + 1)), nri, acc1)
+	}
+}
+
+// Convert mixed string, XAO patch vector, negative zero-run, and packed-word assembler chunks into a flat raw byte string.
 func xaChunksToBytesLoop(xs any, acc any) any {
 	if (xs == nil) {
 		if (acc == nil) {
@@ -838,6 +853,13 @@ func xaChunksToBytesLoop(xs any, acc any) any {
 		ch := alHead(xs)
 		if stringp(ch) {
 			return xaChunksToBytesLoop(alTail(xs), alCons(ch, acc))
+		} else if vecp(ch) {
+			pvec := alAt(ch, 0)
+			rvec := alAt(ch, 1)
+			return xaChunksToBytesLoop(
+				alTail(xs),
+				xaPvecChunkBytesLoop(pvec, alLen(pvec), rvec, alLen(rvec), 0, 0, acc),
+			)
 		} else if (ch < 0) {
 			return xaChunksToBytesLoop(alTail(xs), xaZeroBytesLoop((0 - ch), acc))
 		} else {

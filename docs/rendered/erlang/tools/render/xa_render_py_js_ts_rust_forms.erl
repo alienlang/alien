@@ -1,6 +1,80 @@
-% [Alien pure view (erlang) | 90 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 95 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_emit_ret_str/4, xar_emit_pass/3, xar_unwrap_fn_type/1, xar_fmt_rust_closure_params/3, xar_render_rust_typed_lambda/6, xar_bounds_has_tv_loop/3, xar_rust_rhs_bounded_var_p/2, xar_render_let_rhs/6, xar_render_let_type/5, xar_let_prep_loop/7, xar_emit_let_line/6, xar_emit_let_bnds/4, xar_letstar_emit_loop/6, xar_fill_default_tys/3, xar_mvlet_bind_loop/6, xar_emit_mvlet/6, xar_render_if_chain/10, xar_render_cond_chain/8, xar_py_lit_key_p/1, xar_py_lit_keys_p/1, xar_py_case_match_ok_p/1, xar_py_lit_pat_str/1, xar_py_lit_pat_list/2, xar_render_py_case_match/7, xar_render_case_if/9, xar_case_if_cond/6, xar_js_switch_labels/4, xar_render_js_switch/8, xar_py_case_no_num_key_p/1, xar_py_case_no_num_keys_p/1, xar_py_case_match_safe_p/1, xar_render_case_stmt/7, xar_rust_lit_pat_str/1, xar_rust_lit_pat_list/2, xar_render_rust_case_match/7, xar_render_match_clauses_on_var/8, xar_render_match_stmt/7, xar_render_recv_match_stmt/6, xar_stmts_any_need_block_p/2, xar_monadic_form_p/1, xar_py_monadic_expr/3, xar_stmt_needs_block_p/2, xar_render_stmts/7, xar_rest_elem_ty/3, xar_bind_typed_params_rest/9, xar_bind_typed_params_loop/6, xar_bind_params/4, xar_fmt_py_params_ex/4, xar_fmt_js_params/3, xar_fmt_ts_params_ex/4, xar_fmt_ts_params/3, xar_fmt_rust_params_ex/4, xar_make_ens_env/2, xar_ctx_add_kv_loop/4, xar_env_to_mod_ctx/1, xar_env_add_only/3, xar_env_add_keys/3, xar_add_used_idents/4, xar_ts_bind_only_rmap/5, xar_env_apply_import/4, xar_render_contract_asserts/6, xar_jsdoc_contract_tags/6, xar_js_jsdoc_tags/7, xar_render_decreases_comments/5, xar_render_cap_comment/2, xar_render_uniq_comment/2, xar_bind_defun_params_keep_used/5, xar_outer_tpset/4, xar_render_defun_env_ex/6, xar_render_defun_env/5, xar_prep_struct_fields_in/7, xar_pascal_tparams/3, xar_render_defstruct_env/4, xar_rust_struct_ctor/7, xar_trait_tp_stbl/4]).
+-export([xar_pjtr_fpx_prelude/2, xar_emit_ret_str/4, xar_emit_pass/3, xar_unwrap_fn_type/1, xar_fmt_rust_closure_params/3, xar_render_rust_typed_lambda/6, xar_bounds_has_tv_loop/3, xar_rust_rhs_bounded_var_p/2, xar_render_let_rhs/6, xar_render_let_type/5, xar_let_prep_loop/7, xar_emit_let_line/6, xar_emit_let_bnds/4, xar_letstar_emit_loop/6, xar_fill_default_tys/3, xar_mvlet_bind_loop/6, xar_emit_mvlet/6, xar_render_if_chain/10, xar_render_cond_chain/8, xar_py_lit_key_p/1, xar_py_lit_keys_p/1, xar_py_case_match_ok_p/1, xar_py_lit_pat_str/1, xar_py_lit_pat_list/2, xar_render_py_case_match/7, xar_render_case_if/9, xar_case_if_cond/6, xar_js_switch_labels/4, xar_render_js_switch/8, xar_py_case_no_num_key_p/1, xar_py_case_no_num_keys_p/1, xar_py_case_match_safe_p/1, xar_render_case_stmt/7, xar_rust_lit_pat_str/1, xar_rust_lit_pat_list/2, xar_render_rust_case_match/7, xar_render_match_clauses_on_var/8, xar_render_match_stmt/7, xar_render_recv_match_stmt/6, xar_stmts_any_need_block_p/2, xar_monadic_form_p/1, xar_py_monadic_expr/3, xar_stmt_needs_block_p/2, xar_render_stmts/7, xar_rest_elem_ty/3, xar_bind_typed_params_rest/9, xar_bind_typed_params_loop/6, xar_bind_params/4, xar_fmt_py_params_ex/4, xar_fmt_js_params/3, xar_fmt_ts_params_ex/4, xar_fmt_ts_params/3, xar_fmt_rust_params_ex/4, xar_make_ens_env/2, xar_ctx_add_kv_loop/4, xar_env_to_mod_ctx/1, xar_env_add_only/3, xar_env_add_keys/3, xar_add_used_idents/4, xar_ts_bind_only_rmap/5, xar_env_apply_import/4, xar_render_contract_asserts/6, xar_jsdoc_contract_tags/6, xar_js_jsdoc_tags/7, xar_render_decreases_comments/5, xar_render_cap_comment/2, xar_render_uniq_comment/2, xar_bind_defun_params_keep_used/5, xar_outer_tpset/4, xar_render_defun_env_ex/6, xar_render_defun_env/5, xar_prep_struct_fields_in/7, xar_pascal_tparams/3, xar_render_defstruct_env/4, xar_rust_struct_ctor/7, xar_trait_tp_stbl/4]).
+
+%% Emit the Python float bridge. FastTwoSum and round-to-odd leave only one binary32 rounding.
+% local
+% -spec xar_py_fpx_prelude(map()) -> string().
+xar_py_fpx_prelude(Used) ->
+    (case (maps:is_key("al_f32_fma", Used) orelse maps:is_key("al_f16_narrow", Used)) of
+    true -> ("def al_round_f32(x):\n" ++ "    import math, struct\n" ++ "    try:\n        return struct.unpack('>f', struct.pack('>f', x))[0]\n" ++ "    except OverflowError:\n        return math.copysign(math.inf, x)\n");
+    false -> ""
+end ++ xar_pjtr_m_prelude(
+    Used,
+    ("al_f64_fma")(("def al_f64_fma(a, b, c):\n" ++ "    from math import fma  # Python 3.13+; no unfused fallback.\n" ++ "    return fma(a, b, c)\n")),
+    ("al_f32_fma")(("def al_f32_fma(a, b, c):\n" ++ "    import math, struct\n" ++ "    a, b, c = al_round_f32(a), al_round_f32(b), al_round_f32(c)\n" ++ "    p = a * b  # The binary32 product is exact in binary64.\n" ++ "    if abs(p) < abs(c): p, c = c, p\n" ++ "    s = p + c\n" ++ "    if not math.isfinite(s): return s\n" ++ "    err = c - (s - p)  # FastTwoSum residual.\n" ++ "    if err != 0 and struct.pack('>d', s)[-1] & 1 == 0:\n" ++ "        s = math.nextafter(s, math.copysign(math.inf, err))\n" ++ "    return al_round_f32(s)\n")),
+    ("al_f16_widen")(("def al_f16_widen(h):\n" ++ "    import struct\n" ++ "    sign, exp, frac = (h & 0x8000) << 48, (h >> 10) & 31, h & 1023\n" ++ "    if exp == 0: return (-1.0 if sign else 1.0) * (frac * (2.0 ** -24))\n" ++ "    if exp == 31 and frac: frac |= 512  # Quiet, preserving sign and payload.\n" ++ "    bits = sign | ((2047 if exp == 31 else exp + 1008) << 52) | (frac << 42)\n" ++ "    return struct.unpack('>d', struct.pack('>Q', bits))[0]\n")),
+    ("al_f16_narrow")(("def al_f16_narrow(x):\n" ++ "    import math, struct\n" ++ "    x = al_round_f32(x)\n" ++ "    if math.isnan(x): return 0x7e00\n" ++ "    try:\n        return int.from_bytes(struct.pack('>e', x), 'big')\n" ++ "    except OverflowError:\n        return 0xfc00 if x < 0.0 else 0x7c00\n"))
+)).
+
+%% Emit typed Rust helpers without relying on an unstable f16 type or casting a fused f64 result to f32.
+% local
+% -spec xar_rust_fpx_prelude(map()) -> string().
+xar_rust_fpx_prelude(Used) ->
+    xar_pjtr_m_prelude(
+        Used,
+        ("al_f64_fma")("fn al_f64_fma(a: f64, b: f64, c: f64) -> f64 { f64::mul_add(a, b, c) }\n"),
+        ("al_f32_fma")(("fn al_f32_fma(a: f64, b: f64, c: f64) -> f64 {\n" ++ "    f32::mul_add(a as f32, b as f32, c as f32) as f64\n}\n")),
+        ("al_f16_widen")(("fn al_f16_widen(h: i64) -> f64 {\n" ++ "    let sign = ((h as u64) & 0x8000) << 48;\n" ++ "    let exp = ((h as u64) >> 10) & 31;\n" ++ "    let mut frac = (h as u64) & 1023;\n" ++ "    if exp == 0 { return f64::from_bits(sign | ((frac as f64) / 16777216.0).to_bits()); }\n" ++ "    if exp == 31 && frac != 0 { frac |= 512; } // Quiet, preserving sign and payload.\n" ++ "    f64::from_bits(sign | ((if exp == 31 { 2047 } else { exp + 1008 }) << 52) | (frac << 42))\n}\n")),
+        ("al_f16_narrow")(("fn al_f16_narrow(x: f64) -> i64 {\n" ++ "    let bits = (x as f32).to_bits();\n" ++ "    let (sign, exp, frac) = ((bits >> 16) & 0x8000, (bits >> 23) & 255, bits & 0x7fffff);\n" ++ "    if exp == 255 && frac != 0 { return 0x7e00; }\n" ++ "    if exp >= 143 { return (sign | 0x7c00) as i64; }\n" ++ "    if exp < 102 { return sign as i64; }\n" ++ "    let (base, shift, mant) = if exp >= 113 { ((exp - 112) << 10, 13, frac) }\n" ++ "        else { (0, 126 - exp, frac | 0x800000) };\n" ++ "    // Add half minus one, plus the retained bit for ties-to-even.\n" ++ "    let rounded = (mant + ((1 << (shift - 1)) - 1) + ((mant >> shift) & 1)) >> shift;\n" ++ "    (sign | (base + rounded)) as i64\n}\n"))
+    ).
+
+%% Align exact signed significands as BigInts and round once to the requested format, including subnormals.
+% local
+% -spec xar_js_soft_fma(boolean()) -> string().
+xar_js_soft_fma(Ts) ->
+    Num = case al_truthy(Ts) of
+        true -> ": number";
+        false -> ""
+    end,
+    ("function al_soft_fma(a" ++ Num ++ ", b" ++ Num ++ ", c" ++ Num ++ ", p" ++ Num ++ ", minExp" ++ Num ++ ")" ++ Num ++ " {\n" ++ "  if (!Number.isFinite(a) || !Number.isFinite(b)) return a * b + c;\n" ++ "  if (!Number.isFinite(c)) return c;\n" ++ "  const view = new DataView(new ArrayBuffer(8));\n" ++ "  function unpack(x" ++ Num ++ ")" ++ case al_truthy(Ts) of
+    true -> ": [bigint, number, boolean]";
+    false -> ""
+end ++ " {\n" ++ "    view.setFloat64(0, x);\n" ++ "    const bits = view.getBigUint64(0), e = Number((bits >> 52n) & 2047n);\n" ++ "    const negative = (bits >> 63n) !== 0n;\n" ++ "    const m = (bits & ((1n << 52n) - 1n)) | (e === 0 ? 0n : 1n << 52n);\n" ++ "    return [negative ? -m : m, Math.max(1, e) - 1075, negative];\n" ++ "  }\n" ++ "  const [am, ae, an] = unpack(a), [bm, be, bn] = unpack(b), [cm, ce, cn] = unpack(c);\n" ++ "  const pe = ae + be, base = Math.min(pe, ce);\n" ++ "  const sum = ((am * bm) << BigInt(pe - base)) + (cm << BigInt(ce - base));\n" ++ "  if (sum === 0n) return an !== bn && cn ? -0 : 0;\n" ++ "  const mag = sum < 0n ? -sum : sum;\n" ++ "  const shift = Math.max(0, mag.toString(2).length - p, minExp - base);\n" ++ "  let q = mag >> BigInt(shift);\n" ++ "  if (shift > 0) {\n" ++ "    const half = 1n << BigInt(shift - 1), rem = mag - (q << BigInt(shift));\n" ++ "    if (rem > half || (rem === half && (q & 1n) !== 0n)) q += 1n;\n" ++ "  }\n" ++ "  const e = base + shift;\n" ++ "  // Construct the scale exactly (including subnormal powers of two).\n" ++ "  view.setBigUint64(0, e < -1022 ? 1n << BigInt(e + 1074) : BigInt(Math.min(e, 1024) + 1023) << 52n);\n" ++ "  const rounded = Number(q) * view.getFloat64(0);\n" ++ "  return sum < 0n ? -rounded : rounded;\n" ++ "}\n").
+
+%% Emit JS/TS wrappers over the exact core and half converters using explicit IEEE bit layouts.
+% local
+% -spec xar_js_fpx_prelude(map(), boolean()) -> string().
+xar_js_fpx_prelude(Used, Ts) ->
+    Num = case al_truthy(Ts) of
+        true -> ": number";
+        false -> ""
+    end,
+    Big = case al_truthy(Ts) of
+        true -> ": bigint";
+        false -> ""
+    end,
+    (case (maps:is_key("al_f64_fma", Used) orelse maps:is_key("al_f32_fma", Used)) of
+    true -> xar_js_soft_fma(Ts);
+    false -> ""
+end ++ xar_pjtr_m_prelude(
+    Used,
+    ("al_f64_fma")(("function al_f64_fma(a" ++ Num ++ ", b" ++ Num ++ ", c" ++ Num ++ ")" ++ Num ++ " {\n" ++ "  return al_soft_fma(a, b, c, 53, -1074);\n}\n")),
+    ("al_f32_fma")(("function al_f32_fma(a" ++ Num ++ ", b" ++ Num ++ ", c" ++ Num ++ ")" ++ Num ++ " {\n" ++ "  return Math.fround(al_soft_fma(Math.fround(a), Math.fround(b), Math.fround(c), 24, -149));\n}\n")),
+    ("al_f16_widen")(("function al_f16_widen(h" ++ Big ++ ")" ++ Num ++ " {\n" ++ "  const sign = (h & 0x8000n) << 48n, exp = (h >> 10n) & 31n;\n" ++ "  let frac = h & 1023n;\n" ++ "  if (exp === 0n) return (sign !== 0n ? -1 : 1) * (Number(frac) / 16777216);\n" ++ "  if (exp === 31n && frac !== 0n) frac |= 512n; // Quiet, preserving sign and payload where exposed by the engine.\n" ++ "  const view = new DataView(new ArrayBuffer(8));\n" ++ "  view.setBigUint64(0, sign | ((exp === 31n ? 2047n : exp + 1008n) << 52n) | (frac << 42n));\n" ++ "  return view.getFloat64(0);\n}\n")),
+    ("al_f16_narrow")(("function al_f16_narrow(x" ++ Num ++ ")" ++ Big ++ " {\n" ++ "  const view = new DataView(new ArrayBuffer(4));\n" ++ "  view.setFloat32(0, x);\n" ++ "  const bits = view.getUint32(0);\n" ++ "  const sign = (bits >>> 16) & 0x8000, exp = (bits >>> 23) & 255, frac = bits & 0x7fffff;\n" ++ "  if (exp === 255 && frac !== 0) return 0x7e00n;\n" ++ "  if (exp >= 143) return BigInt(sign | 0x7c00);\n" ++ "  if (exp < 102) return BigInt(sign);\n" ++ "  const shift = exp >= 113 ? 13 : 126 - exp;\n" ++ "  const mant = exp >= 113 ? frac : frac | 0x800000;\n" ++ "  const base = exp >= 113 ? (exp - 112) << 10 : 0;\n" ++ "  // Add half minus one, plus the retained bit for ties-to-even.\n" ++ "  const rounded = (mant + ((1 << (shift - 1)) - 1) + ((mant >>> shift) & 1)) >>> shift;\n" ++ "  return BigInt(sign | (base + rounded));\n}\n"))
+)).
+
+%% Select the float prelude without adding helpers to files that do not call these builtins.
+% -spec xar_pjtr_fpx_prelude(map(), string()) -> string().
+xar_pjtr_fpx_prelude(Used, Lang) ->
+    case (Lang =:= "py") of
+        true -> xar_py_fpx_prelude(Used);
+        false -> case (Lang =:= "rust") of
+            true -> xar_rust_fpx_prelude(Used);
+            false -> xar_js_fpx_prelude(Used, (Lang =:= "ts"))
+        end
+    end.
 
 %% Format paired `(name, optional-type)` lists as `<pfx><name>: <ty|dflt><sfx>` joined by `jsep`.
 % local

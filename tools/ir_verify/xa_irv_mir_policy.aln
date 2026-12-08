@@ -14,6 +14,14 @@
 (def xav-make-rt-tables-opts ((strict-unpriv bool)) -> list
   (append (xav-make-rt-tables) (list (map) strict-unpriv)))
 
+;; Construct `rt-tbls` for linked-image `--image` mode (slot 7 = t allows byte-grounded FMA/F16C MIR ops 215/216/225/226).
+(def xav-make-rt-tables-image () -> list
+  (append (xav-make-rt-tables) (list (map) nil t)))
+
+;; Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+(def xav-rt-image-fpx-p ((rt-tbls list)) -> bool
+  (not (null (xav-rt-tbl rt-tbls 7 nil))))
+
 ;; Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
 (def xav-amir-build-jspan-map (jtbls (acc xai-str-int-map)) -> xai-str-int-map
   (if (not (pairp jtbls))
@@ -271,7 +279,12 @@
       (101 (equal lbl "rt_equal_bool"))
       (102 (or (equal lbl "rt_fx_ovf") (equal lbl "rt_fatal_str") (equal lbl "rt_f64_both")
                (equal lbl "rt_f64_box") (equal lbl "rt_f64_box_slow")
-               (equal lbl "rt_f64_to_str_raw") (equal lbl "rt_f64_unbox")))
+               (equal lbl "rt_f64_to_str_raw") (equal lbl "rt_f64_unbox")
+               (equal lbl "rt_fma_soft_f64") (equal lbl "rt_fma_soft_f32")
+               (equal lbl "rt_fmsub_soft_f64") (equal lbl "rt_fmsub_soft_f32")
+               (equal lbl "rt_fma_soft_v2f64") (equal lbl "rt_fma_soft_v4f32")
+               (equal lbl "rt_f16_to_f32") (equal lbl "rt_f32_to_f16")
+               (equal lbl "rt_f16_widen_v") (equal lbl "rt_f16_narrow_v")))
       (103 (equal lbl "rt_gc_oom"))
       (105 (equal lbl "rt_i64_to_val"))
       (109 (or (equal lbl "rt_mul2") (equal lbl "rt_mul2_fold") (equal lbl "rt_mod2")
@@ -896,13 +909,18 @@
     ((or (equal tgt "rt_arena_enter") (equal tgt "rt_arena_exit_mv")
          (equal tgt "rt_f64_box") (equal tgt "rt_f64_box_slow") (equal tgt "rt_f64_to_str_raw")
          (equal tgt "rt_sandbox_tick") (equal tgt "rt_freeze_const_globals") (equal tgt "rt_gc_entry")
-         (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val"))
+         (equal tgt "rt_prim_oob") (equal tgt "rt_prim_oob_val")
+         (equal tgt "rt_fma_soft_f64") (equal tgt "rt_fma_soft_f32")
+         (equal tgt "rt_fmsub_soft_f64") (equal tgt "rt_fmsub_soft_f32")
+         (equal tgt "rt_fma_soft_v2f64") (equal tgt "rt_fma_soft_v4f32")
+         (equal tgt "rt_f32_to_f16") (equal tgt "rt_f16_widen_v") (equal tgt "rt_f16_narrow_v"))
      0)
     ((or (equal tgt "rt_alloc") (equal tgt "rt_alloc_slow") (equal tgt "rt_arena_exit")
          (equal tgt "rt_unwind_return") (equal tgt "rt_bad_ret") (equal tgt "rt_fatal_str")
          (equal tgt "rt_w1d_in_nursery") (equal tgt "rt_w1d_vec_writable") (equal tgt "rt_w1d_strbuf_writable")
          (equal tgt "rt_f64_unbox") (equal tgt "rt_i64_to_val") (equal tgt "rt_u64_to_val")
          (equal tgt "rt_val_to_i64") (equal tgt "rt_val_to_raw_i64") (equal tgt "rt_neg")
+         (equal tgt "rt_f16_to_f32")
          (equal tgt "rt_fbip_reverse") (equal tgt "rt_sb_longjmp")
          (equal tgt "rt_aead_hw_probe") (equal tgt "rt_aead_aes128_ecb_hw")
          (equal tgt "rt_aead_aes128_gcm_hw") (equal tgt "rt_aead_aes256_gcm_hw")

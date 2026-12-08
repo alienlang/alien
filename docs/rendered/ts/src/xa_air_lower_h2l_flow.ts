@@ -658,6 +658,8 @@ export function xaAirH2lIsF64BoxCandP(op: unknown, args: unknown, origArgs: unkn
         return true;
       } else if ((!(ca === null))) {
         return null;
+      } else if (al_truthy(xaAirH2lFmaInlineP(cname, args, origArgs, kmap))) {
+        return true;
       } else if (((!(xaAirH2lF64BinLop(cname) === null)) &&
         (xaListLen(args) === 3n) &&
         al_equal(xaAirVOpType(nth(1n, args), valtbl), "val") &&
@@ -812,12 +814,11 @@ export function xaAirH2lScanF64UsesInsts(insts: unknown, i: unknown, n: unknown,
     const dsts = xaAirInstDsts(ins);
     const origArgs = xaAirInstArgs(ins);
     const args = xaAirH2lSubstOps(origArgs, subst);
-    const ckind = (
-      (al_equal(op, "h.check") &&
-        al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), kmap)))
-        ? sym("skip")
-        : xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)
-    );
+    const ckind = ((al_equal(op, "h.check") &&
+      al_truthy(xaAirH2lCheckKnownP(xaAirVOpArg1(nth(0n, args)), nth(1n, args), kmap))) ? sym("skip") : ((al_equal(op, "call.rt") &&
+      pairp(dsts) &&
+      (xaAirVGetAttr(xaAirInstAttrs(ins), "cap") === null) &&
+      al_truthy(xaAirH2lFmaInlineP(xaAirVCalleeName(args), args, origArgs, kmap))) ? sym("fma") : xaAirH2lIsF64ConsumerOpP(op, args, dsts, xaAirInstAttrs(ins), valtbl)));
     const nmb = (al_eq(ckind, sym("skip")) ? mustBox : (al_eq(ckind, sym("unbox")) ? xaAirH2lMarkF64Arg(nth(0n, args), nth(0n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("sqrt")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-to-str")) ? xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, null, null, null, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("f64-set")) ? (() => {
       const mb1 = xaAirH2lMarkVarsStk([nth(1n, origArgs), nth(2n, origArgs)], subst, mustBox);
       return xaAirH2lMarkF64Arg(nth(3n, args), nth(3n, origArgs), b, null, null, null, defBlk, kmap, pbox, mb1);
@@ -827,10 +828,10 @@ export function xaAirH2lScanF64UsesInsts(insts: unknown, i: unknown, n: unknown,
     })() : ((al_eq(ckind, sym("f64-sc1")) || al_eq(ckind, sym("f64-sc2"))) ? (() => {
       const si = xaAirH2lF64vScIdx(ckind);
       return xaAirH2lMarkF64Arg(nth(si, args), nth(si, origArgs), b, null, null, null, defBlk, kmap, pbox, xaAirH2lMarkVarsStk(xaAirH2lF64vScRest(ckind, origArgs), subst, mustBox));
-    })() : (al_eq(ckind, sym("bin")) ? (() => {
+    })() : (al_eq(ckind, sym("fma")) ? xaAirH2lMarkFmaArgs(tail(args), tail(origArgs), b, defBlk, kmap, pbox, mustBox) : (al_eq(ckind, sym("bin")) ? (() => {
       const mb1 = xaAirH2lMarkF64Arg(nth(1n, args), nth(1n, origArgs), b, nth(2n, args), nth(2n, origArgs), true, defBlk, kmap, pbox, mustBox);
       return xaAirH2lMarkF64Arg(nth(2n, args), nth(2n, origArgs), b, nth(1n, args), nth(1n, origArgs), true, defBlk, kmap, pbox, mb1);
-    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox)))))))));
+    })() : xaAirH2lMarkVarsStk(origArgs, subst, mustBox))))))))));
     return xaAirH2lScanF64UsesInsts(insts, al_wrap((i + 1n)), n, b, valtbl, subst, defBlk, kmap, pbox, nmb);
   }
 }
@@ -4615,17 +4616,19 @@ export function xaAirH2lFnWithData(fn0: unknown, dataMap: unknown): unknown {
   const st2 = (pairp(tt) ? xaAirH2lEmitSharedTrapBlks(tt, st1) : st1);
   const rawBlks = xaAirWproofStripRaw(reverse(xaAirH2lStFblks(st2)));
   const bi = xaAirLBuildBlksLoop(rawBlks, 0n, null, null, null, new Map(), null, 0n, new Map());
-  return xaAirMkFn(
-    xaAirFnName(fn),
-    xaAirWproofStripPs(fparams),
-    xaAirFnRets(fn),
-    xaAirFnEffects(fn),
-    xaAirFnCaps(fn),
-    xaAirListToVec(nth(0n, bi)),
-    nth(1n, bi),
-    nth(2n, bi),
-    nth(3n, bi),
-    xaAirFnAttrs(fn)
+  return xaAirH2lContractFn(
+    xaAirMkFn(
+      xaAirFnName(fn),
+      xaAirWproofStripPs(fparams),
+      xaAirFnRets(fn),
+      xaAirFnEffects(fn),
+      xaAirFnCaps(fn),
+      xaAirListToVec(nth(0n, bi)),
+      nth(1n, bi),
+      nth(2n, bi),
+      nth(3n, bi),
+      xaAirFnAttrs(fn)
+    )
   );
 }
 

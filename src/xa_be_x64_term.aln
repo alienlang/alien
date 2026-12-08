@@ -2528,8 +2528,8 @@
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 214) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..214 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 226) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..226 at #" (str idx)) errs))
         ((fx= op 191)
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -2625,6 +2625,20 @@
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
        errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))
+    ((and (fx>= op 215) (fx<= op 226))
+     (if (and (xa-proper-list-p ins)
+              (fx= (xa-list-len ins) (case op ((215 216 221 223 226) 4) (else 3)))
+              (not (f64p (nth 1 ins))) (xa-be-x64-chk-reg-p (nth 1 ins))
+              (or (fx= op 220) (and (not (f64p (nth 2 ins))) (xa-be-x64-chk-reg-p (nth 2 ins))))
+              (case op
+                ((215 216) (and (not (f64p (nth 3 ins))) (xa-be-x64-chk-reg-p (nth 3 ins))))
+                ((220 221 223)
+                 (let ((imm (nth (if (fx= op 220) 2 3) ins)))
+                   (and (numberp imm) (not (f64p imm)) (>= imm 0) (<= imm 255))))
+                (226 (equal (nth 3 ins) 0))
+                (else t)))
+       errs
+       (cons (cat "invalid FMA/dot/FP16 operand at #" (str idx)) errs)))
     ((or (fx= op 155) (fx= op 157))
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins))
               (numberp (nth 3 ins)) (>= (nth 3 ins) 0) (<= (nth 3 ins) 255))

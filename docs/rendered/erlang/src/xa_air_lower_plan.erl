@@ -2140,13 +2140,7 @@ xa_air_l_plan_builtin_opts(FnName, Argc, Args, Env, FnSigs, InTail, WantMv, Pure
                                                                                         end
                                                                                     end;
                                                                                     false -> case al_null(xa_builtin_info(FnName)) of
-                                                                                        true ->
-                                                                                            xa_air_err(
-                                                                                                case al_truthy(xa_w13_fp_builtin_reserved_p(FnName)) of
-                                                                                                    true -> (FnName ++ ": not available in this build");
-                                                                                                    false -> ("Unbound variable: " ++ FnName)
-                                                                                                end
-                                                                                            );
+                                                                                        true -> xa_air_err(("Unbound variable: " ++ FnName));
                                                                                         false -> xa_air_err(("air-lower: unknown function " ++ FnName))
                                                                                     end
                                                                                 end
