@@ -69,7 +69,7 @@
   (def- err-codes () -> (list str)
     '("ERR_ARG" "ERR_PATH" "ERR_RIGHTS" "ERR_REVOKED" "ERR_STALE" "ERR_PRINCIPAL" "ERR_STATE" "ERR_MOVED"
       "ERR_PERM" "ERR_ENOENT" "ERR_EXIST" "ERR_CAS" "ERR_QUOTA" "ERR_RO" "ERR_ONESHOT" "ERR_DST" "ERR_SIZE"
-      "ERR_LIMIT" "ERR_NOSYS" "ERR_KIND"))
+      "ERR_LIMIT" "ERR_NOSYS" "ERR_KIND" "ERR_CORRUPT"))
 
   ;; Format a registry error as `CODE: detail`.
   (def os-err ((code str) (detail str)) -> str

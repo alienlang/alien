@@ -26,6 +26,10 @@
 (def- os-lean-modules () -> (list str)
   (list "AlienOSModel" "CapProofs" "FrameProofs" "IpcProofs" "MovePageProofs" "KernelInvariants"))
 
+;; AlienFS Proven Access Lean 4 modules audited separately by `make verify-alienfs` (tests/run_os_access_test.aln).
+(def- alienfs-lean-modules () -> (list str)
+  (list "OsAccessExtracted" "OsAccessSafety" "OsAccessObligations" "AlienOsAccessCert"))
+
 ;; Allowed import targets inside bench/verify/os/*.lean (strict Init-only + local OS proof modules).
 (def- allowed-imports () -> (list str)
   (list "Init" "AlienOSModel" "CapProofs" "FrameProofs" "IpcProofs" "MovePageProofs"))
@@ -692,7 +696,7 @@
          (lines (s/split-lines (at res 1))))
     (if (not (fx= (at res 0) 0))
       (progn (print-err "[FAIL] cannot enumerate bench/verify/os/*.lean") nil)
-      (all-paths-covered-p lines (os-lean-modules)))))
+      (all-paths-covered-p lines (append (os-lean-modules) (alienfs-lean-modules))))))
 
 ;; Check that each non-blank discovered path corresponds to a registered module name.
 (def- all-paths-covered-p ((lines (list str)) (mods (list str))) -> bool !io
