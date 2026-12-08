@@ -1149,9 +1149,9 @@ Pure RFC 7932 Brotli decoder (`--caps none --strict-types`, `wasm32`-clean; depe
 | [`BrotliDict`](../lib/brotli.aln#L19) / [`BrotliOutcome`](../lib/brotli.aln#L22) | Types | `pure` | Opaque validated RFC 7932 static dictionary and typed decode outcome (`BrotliOk`, `BrotliOutputLimit`, `BrotliWindowLimit`, `BrotliWorkBudget`, `BrotliUnsupported`, `BrotliCorrupt`, `BrotliTrailing`). |
 | [`BROTLI-MAX-AUX-ENTRIES`](../lib/brotli.aln#L32) | `(BROTLI-MAX-AUX-ENTRIES)` | `pure` | Peak per-meta-block auxiliary-table + construction scratch entry ceiling (`1,048,576` entries, 8 MiB). |
 | [`brotli-dict-load`](../lib/brotli.aln#L35) | `(brotli-dict-load)` | `pure` | Decode the embedded 122,784-byte static dictionary and verify both dictionary and 121-transform canonical SHA-256 digests, returning `(res/Result BrotliDict str)`. |
-| [`brotli-decompress-limits`](../lib/brotli.aln#L728) | `(brotli-decompress-limits d s max-out max-window)` | `pure` | Decompress RFC 7932 stream `s` using dictionary `d` with explicit output and window limits (`max-empty = 8`). |
-| [`brotli-decompress-budget`](../lib/brotli.aln#L723) | `(brotli-decompress-budget d s max-out max-window max-empty)` | `pure` | Decompress RFC 7932 stream `s` with explicit output, window, and empty/metadata meta-block budgets. |
-| [`brotli-decompress-aux-cap`](../lib/brotli.aln#L697) | `(brotli-decompress-aux-cap d s max-out max-window max-empty max-aux)` | `pure` | Decompress with an explicit lowered peak auxiliary-table + scratch cap (`0 <= max-aux <= BROTLI-MAX-AUX-ENTRIES`). |
+| [`brotli-decompress-limits`](../lib/brotli.aln#L1266) | `(brotli-decompress-limits d s max-out max-window)` | `pure` | Decompress RFC 7932 stream `s` using dictionary `d` with explicit output and window limits (`max-empty = 8`). |
+| [`brotli-decompress-budget`](../lib/brotli.aln#L1261) | `(brotli-decompress-budget d s max-out max-window max-empty)` | `pure` | Decompress RFC 7932 stream `s` with explicit output, window, and empty/metadata meta-block budgets. |
+| [`brotli-decompress-aux-cap`](../lib/brotli.aln#L1236) | `(brotli-decompress-aux-cap d s max-out max-window max-empty max-aux)` | `pure` | Decompress with an explicit lowered peak auxiliary-table + scratch cap (`0 <= max-aux <= BROTLI-MAX-AUX-ENTRIES`). |
 
 ### `inflate_stream` ([`lib/inflate_stream.aln`](../lib/inflate_stream.aln))
 
