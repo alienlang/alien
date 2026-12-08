@@ -209845,7 +209845,7 @@ NG U2 ^ !NG0 xA8w
            (if (and (stringp tgt) (xa-be-a64-str-pfx-p tgt "rt_acr_"))
              nil
              (let ((cand (and (stringp tgt) (not (xa-be-a64-peep-noreturn-trap-p tgt))
-                              (or (xa-be-a64-peep-rt-sv-p tgt)
+                              (or (xa-be-a64-tco-rt-ok-p tgt)
                                   (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt))))))
                (xa-be-a64-tco-fn-ok-p (cdr xs) sv-m (or has-cand cand))))))
         ((add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12)
@@ -209914,7 +209914,7 @@ NG U2 ^ !NG0 xA8w
       (if (and (eq (car ins) 'bl)
                (let ((tgt (nth 1 ins)))
                  (and (stringp tgt) (not (xa-be-a64-peep-noreturn-trap-p tgt))
-                      (or (xa-be-a64-peep-rt-sv-p tgt)
+                      (or (xa-be-a64-tco-rt-ok-p tgt)
                           (and (not (null sv-m)) (not (eq sv-m t)) (has sv-m tgt))))))
         (let ((ep (xa-be-a64-tco-match-epi (cdr xs) 0 nil epi-m nil)))
           (if (null ep)
@@ -209922,6 +209922,13 @@ NG U2 ^ !NG0 xA8w
             (xa-be-a64-tco-rewrite (cdr ep) sv-m epi-m
               (cons (list 'b (nth 1 ins)) (xa-rev-prepend (car ep) acc)))))
         (xa-be-a64-tco-rewrite (cdr xs) sv-m epi-m (cons ins acc))))))
+
+;; Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+;; failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+;; `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+;; whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+(def xa-be-a64-tco-rt-ok-p (lbl)
+  (and (stringp lbl) (or (equal lbl "rt_alloc") (equal lbl "rt_alloc_slow") (equal lbl "rt_b_cons"))))
 
 ;; Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:
 ;; turns `bl sv-callee; [str xzr,[x28,#224]]; <canonical epilogue>; ret` into `<canonical epilogue>; b sv-callee`.
@@ -220341,7 +220348,7 @@ NG U2 ^ !NG0 xA8w
          (tco-ir '((lbl "r6_tco")
                    (stp-pre 29 30 31 -2)
                    (mov-rr 29 31)
-                   (bl "rt_str_range_to_sym")
+                   (bl "rt_b_cons")
                    (str-x 31 28 224)
                    (ldur-x 19 29 -16)
                    (mov-rr 31 29)
@@ -220350,18 +220357,28 @@ NG U2 ^ !NG0 xA8w
          (tco-out (xa-be-a64-peep-sibling-tco tco-ir fr-tco nil nil)))
     (list kt-out tag-out rng-out rng2-out rng-bad-out madd-out sink-out mv-fwd-out mv-bwd-out mv-keep-out fr-tco tco-out)))
 
-;; Runs bindings `tco-esc-ir` through `tco-esc-out` of `xa-be-a64-r6-codegen-selftest` in order and returns `tco-esc-out`.
+;; Runs `tco-esc-ir` (an escaping `x29`) and `tco-raise-ir` (a runtime callee that can raise, whose backtrace needs the
+;; caller's frame) through the sibling TCO for `xa-be-a64-r6-codegen-selftest`, returning both outputs appended.
 (def- xa-be-a64-r6-codegen-selftest-tco-esc-out (fr-tco)
   (let* ((tco-esc-ir '((lbl "r6_tco_esc")
                        (stp-pre 29 30 31 -2)
                        (mov-rr 29 31)
                        (add-i 0 29 16)
-                       (bl "rt_str_range_to_sym")
+                       (bl "rt_b_cons")
                        (mov-rr 31 29)
                        (ldp-post 29 30 31 2)
                        (ret)))
+         (tco-raise-ir '((lbl "r6_tco_raise")
+                         (stp-pre 29 30 31 -2)
+                         (mov-rr 29 31)
+                         (bl "rt_b_vec_ref")
+                         (str-x 31 28 224)
+                         (ldur-x 19 29 -16)
+                         (mov-rr 31 29)
+                         (ldp-post 29 30 31 2)
+                         (ret)))
          (tco-esc-out (xa-be-a64-peep-sibling-tco tco-esc-ir fr-tco nil nil)))
-    tco-esc-out))
+    (xa-append-fast tco-esc-out (xa-be-a64-peep-sibling-tco tco-raise-ir fr-tco nil nil))))
 
 ;; Check segment of `xa-be-a64-r6-codegen-selftest`: Cold-call shrink-wrap (positive frameless hot path + negative cold-setup cs-write guard)
 ;; Evaluates bindings `cc-ok-ir` through `ok-adv` in order and returns the list (ok-kt ok-tag ok-rng ok-rng2 ok-rng-bad ok-madd ok-sink ok-mv ok-tco ok-cc ok-adv) consumed by later checks.
@@ -220477,9 +220494,11 @@ NG U2 ^ !NG0 xA8w
          (ok-mv (and (fx= (xa-be-a64-ir-count-op-loop mv-fwd-out 'str-x 0) 1)
                      (fx= (xa-be-a64-ir-count-op-loop mv-bwd-out 'str-x 0) 1)
                      (fx= (xa-be-a64-ir-count-op-loop mv-keep-out 'str-x 0) 1)))
-         (ok-tco (and (xa-be-a64-ir-has-exact-op-p tco-out (list 'b "rt_str_range_to_sym"))
+         (ok-tco (and (xa-be-a64-ir-has-exact-op-p tco-out (list 'b "rt_b_cons"))
                       (not (xa-be-a64-ir-has-op-p tco-out 'bl))
-                      (xa-be-a64-ir-has-exact-op-p tco-esc-out (list 'bl "rt_str_range_to_sym"))))
+                      (xa-be-a64-ir-has-exact-op-p tco-esc-out (list 'bl "rt_b_cons"))
+                      (xa-be-a64-ir-has-exact-op-p tco-esc-out (list 'bl "rt_b_vec_ref"))
+                      (not (xa-be-a64-ir-has-exact-op-p tco-esc-out (list 'b "rt_b_vec_ref")))))
          (ok-cc (and (not (equal (nth 1 cc-ok-out) '(stp-pre 29 30 31 -2)))
                      (xa-be-a64-ir-has-op-p cc-ok-out 'stp-pre)
                      (equal cc-bad-out cc-bad-ir)))
