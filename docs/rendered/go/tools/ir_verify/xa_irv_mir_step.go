@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 0 structs | 4 effectful]
+// [Alien pure view (go) | 79 fns, 0 structs | 4 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -393,6 +393,45 @@ func xavAmirXidxTaintP(fpm XaiFpMap, rsp int64, framed bool, b int64, i int64) b
 		alTruthy(xavAmirLlblRegP(fpm, i)))
 }
 
+// True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
+// frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
+// word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
+// may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+// local
+func xavAmirLinkLoadP(ins []any, mkind int64, base int64, disp int64, width int64, rsp int64, framed bool, rbpSaved bool, fpm XaiFpMap) bool {
+	if (mkind == 6) {
+		return ((!(xavFpBaseEa(base, rsp, framed, fpm) == nil)) ||
+			(!(xavFpBaseEa(xavI3(ins), rsp, framed, fpm) == nil)))
+	} else if (!((mkind == 1) || (mkind == 2))) {
+		return nil
+	} else {
+		be := xavFpBaseEa(base, rsp, framed, fpm)
+		if (be == nil) {
+			return nil
+		} else if (!numberp(be)) {
+			return true
+		} else {
+			lo := alWrap((be + disp))
+			return ((alWrap((lo + width)) > 8) || (alTruthy(rbpSaved) && (lo < 0) && (alWrap((lo + width)) > -8)))
+		}
+	}
+}
+
+// Frame map after `ins` (`f`, from xav-amir-step-fpm-inline) with the frame-link taint: a GPR load or GPR SIB load that
+// may read a saved frame link (xav-amir-link-load-p) makes its destination a frame address of unknown offset, so the
+// loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
+// local
+func xavAmirLinkTaintFpm(f XaiFpMap, ins []any, op int64, mkind int64, base int64, disp int64, width int64, rsp int64, framed bool, rbpSaved bool, fpm XaiFpMap) XaiFpMap {
+	if (((mkind == 1) || ((mkind == 6) && (!((op == 196) || (op == 197) || (op == 210))))) &&
+		(!(xavI1(ins) == 4)) &&
+		(!(xavI1(ins) == 5)) &&
+		alTruthy(xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm))) {
+		return alNarrow[XaiFpMap](alPut(f, xavI1(ins), alSym("raw")))
+	} else {
+		return f
+	}
+}
+
 // Step one AIR MIR instruction, enforcing CFG, stack balance and R1-R4 invariants: (values ok post-state err), the
 // post-state complete (local code label demotion, and the unsigned bounds and closure CFI words when `need` bits 0
 // and 1 ask for them, all folded into one allocation by xav-amir-mk-stf).
@@ -553,6 +592,9 @@ func xavAmirStepInst(ins []any, prevIns any, prevVk int64, prevAux int64, prevNf
 		(rbpOff < -8) &&
 		(rbpEnd > gcHi)) {
 		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": R2 violation: unboxed float/SIMD write overlaps GC-root slots"))
+	} else if ((mkind == 2) &&
+		alTruthy(xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm))) {
+		return alValues(nil, st, alCat(fnName, "@", alStr(idx), ": saved frame link escapes into an XMM register"))
 	} else {
 		return xavAmirStepRegs(
 			ins,
@@ -1174,7 +1216,19 @@ func xavAmirStepCs(ins []any, prevIns any, prevVk int64, prevAux int64, prevNfx 
 		}()
 		aux0 := func() any { if (wmask == 0) { return aux }; return xavAmirStepAux(ins, prevIns, prevAux, st, wmask) }()
 		aux1 := func() any { if ((op == 2) && alTruthy(framed) && (!(alEq(rslots, 0)))) { return xavAmirFxSlotLoad(aux0, ins, rsp, framed, rslots, fpm) }; return aux0 }()
-		fpm1 := xavAmirStepFpmInline(ins, prevIns, op, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3)
+		fpm1 := xavAmirLinkTaintFpm(
+			xavAmirStepFpmInline(ins, prevIns, op, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3),
+			ins,
+			op,
+			mkind,
+			base,
+			disp,
+			width,
+			rsp,
+			framed,
+			rbpSaved,
+			fpm,
+		)
 		nhrSeed := func() any { if (nhrCs0 == nhrCs3) { return 0 }; return (func() any { if (((nhrCs0 & 1) == 0) && (!((nhrCs3 & 1) == 0))) { return 4096 }; return 0 }() | func() any { if (((nhrCs0 & 2) == 0) && (!((nhrCs3 & 2) == 0))) { return 8192 }; return 0 }()) }()
 		cdIn := alAt(st, 13)
 		cd0 := func() any {

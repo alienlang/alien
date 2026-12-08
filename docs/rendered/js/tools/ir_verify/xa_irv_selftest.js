@@ -1551,7 +1551,7 @@ function xavAirNegExpectedGroup01() {
     ),
     cons(
       "air-mir-neg-hdr-mask-rbp-launder",
-      "xfn_aneg28@11: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg28@10: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-nongc-call-clobbers-r12b",
@@ -1648,7 +1648,7 @@ function xavAirNegExpectedGroup01() {
     cons("air-neg-catch-ptr-param", "block arg arity mismatch to 'hnd' (got 0, want 1)"),
     cons(
       "air-mir-neg-untag-rbp-launder",
-      "xfn_aneg55@12: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg55@11: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-untag-raw-launder",
@@ -1660,7 +1660,7 @@ function xavAirNegExpectedGroup01() {
     ),
     cons(
       "air-mir-neg-untag-rbp-copy",
-      "xfn_aneg58@13: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg58@12: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-untag-r13-copy",
@@ -1706,12 +1706,18 @@ function xavAirNegExpectedGroup01() {
     cons("air-mir-neg-cond-tail-dirty-rbx", "R3 violation: conditional tail jcc to xfn_actgt73"),
     cons("air-mir-neg-cond-tail-not-entry", "xfn_aneg74@2: jcc target"),
     cons("air-mir-neg-funcall-mv-unclamped-rdx", "R1 violation: raw/uninit value live in GC-root slot"),
-    cons("air-mir-neg-r203-rbp0-launder", "R1 violation: raw/uninit value live in GC-root slot"),
+    cons(
+      "air-mir-neg-r203-rbp0-launder",
+      "xfn_aneg76@12: frame-derived address escapes through a memory store"
+    ),
     cons("air-mir-neg-r203-tls16-launder", "R1 violation: raw/uninit value live in GC-root slot"),
     cons("air-mir-neg-r203-uninit-launder", "R1 violation: raw/uninit value live in GC-root slot"),
     cons("air-mir-neg-r203-hdr-word-launder", "R1 violation: raw/uninit value live in GC-root slot"),
     cons("air-mir-neg-r203-retaddr-gc-slot", "R1 violation: raw/uninit value live in GC-root slot"),
-    cons("air-mir-neg-r203-sib-frame-retaddr", "R1 violation: raw/uninit value live in GC-root slot"),
+    cons(
+      "air-mir-neg-r203-sib-frame-retaddr",
+      "xfn_aneg81@9: frame-derived address escapes through a memory store"
+    ),
     cons("air-mir-neg-r203-hdr-gc-slot", "R1 violation: raw/uninit value live in GC-root slot"),
     cons("air-mir-neg-r203-pop-uninit", "R1 violation: raw/uninit value live in GC-root slot"),
     cons("air-mir-neg-shape-bigint-opcode", "xfn_aneg84"),
@@ -1754,11 +1760,26 @@ function xavAirNegExpectedGroup01() {
       "air-mir-neg-r203-rsp-copy-across-frame",
       "R1 violation: raw/uninit value live in GC-root slot"
     ),
-    cons("air-mir-neg-r203-rbp-chain-saved-rbp", "R1 violation: raw/uninit value live in GC-root slot"),
-    cons("air-mir-neg-r203-rbp-cmov-copy", "R1 violation: raw/uninit value live in GC-root slot"),
-    cons("air-mir-neg-r203-rbp-add-rr", "R1 violation: raw/uninit value live in GC-root slot"),
-    cons("air-mir-neg-r203-rbp-and-raw", "R1 violation: raw/uninit value live in GC-root slot"),
-    cons("air-mir-neg-r203-rbp-lea-sib", "R1 violation: raw/uninit value live in GC-root slot"),
+    cons(
+      "air-mir-neg-r203-rbp-chain-saved-rbp",
+      "xfn_aneg105@10: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r203-rbp-cmov-copy",
+      "xfn_aneg106@10: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r203-rbp-add-rr",
+      "xfn_aneg107@10: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r203-rbp-and-raw",
+      "xfn_aneg108@10: frame-derived address escapes through a memory store"
+    ),
+    cons(
+      "air-mir-neg-r203-rbp-lea-sib",
+      "xfn_aneg109@9: frame-derived address escapes through a memory store"
+    ),
     cons(
       "air-mir-neg-r203-unframed-rsp-unaligned",
       "R1 violation: raw/uninit value live in GC-root slot"
@@ -1817,7 +1838,7 @@ function xavAirNegExpectedGroup02() {
     ),
     cons(
       "air-mir-neg-unframed-saved-rbp-launder",
-      "xfn_aneg126@9: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg126@8: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-unframed-stack-launder",
@@ -1853,7 +1874,7 @@ function xavAirNegExpectedGroup02() {
     ),
     cons(
       "air-mir-neg-unframed-caller-arg-launder",
-      "xfn_aneg135@9: R1 violation: raw/uninit value live in GC-root slot"
+      "xfn_aneg135@8: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-fx-guard-vk-other-reg",
@@ -2945,7 +2966,7 @@ function xavAirNegExpectedGroup04() {
     ),
     cons(
       "air-mir-neg-r35-h2-sib-fp-idx-r1",
-      "xfn_r35_440@10: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"
+      "xfn_r35_440@9: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-r35-h3-callr-unwind-rbp",
@@ -4255,7 +4276,7 @@ function xavAirNegExpectedGroup08() {
     ),
     cons(
       "air-mir-neg-adr-xmm95-savedrbp-andrr",
-      "xfn_n3r63_698@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_n3r63_698@7: saved frame link escapes into an XMM register"
     ),
     cons(
       "air-mir-neg-adr-sib44-rspbase-retaddr",
@@ -4299,11 +4320,11 @@ function xavAirNegExpectedGroup08() {
     ),
     cons(
       "air-mir-neg-adr-xmm97-retaddr-andrr",
-      "xfn_n3r63_709@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_n3r63_709@7: saved frame link escapes into an XMM register"
     ),
     cons(
       "air-mir-neg-adr-xmm114-savedrbp-shl3",
-      "xfn_n3r63_710@11: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_n3r63_710@7: saved frame link escapes into an XMM register"
     ),
     cons(
       "air-mir-neg-adr-sib44-retaddr-cmov-andrr",
@@ -4331,7 +4352,7 @@ function xavAirNegExpectedGroup09() {
     ),
     cons(
       "air-mir-neg-r65-cvt92-93-savedrbp-andri",
-      "xfn_n3r65_715@12: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_n3r65_715@8: frame-derived address escapes into an XMM register"
     ),
     cons(
       "air-mir-neg-r65-movq-magic-cvtt-retaddr",
@@ -4355,11 +4376,11 @@ function xavAirNegExpectedGroup09() {
     ),
     cons(
       "air-mir-neg-r65-ymm127-hdr-span-hi",
-      "xfn_n3r65_721@13: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_n3r65_721@7: saved frame link escapes into an XMM register"
     ),
     cons(
       "air-mir-neg-r65-ymm106-hdr-span-lane3",
-      "xfn_n3r65_722@14: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_n3r65_722@7: saved frame link escapes into an XMM register"
     ),
     cons(
       "air-mir-neg-r65-xmm81-adr-upper-lane",
@@ -4571,7 +4592,7 @@ function xavAirNegExpectedGroup09() {
     ),
     cons(
       "air-mir-neg-r71-rmw-xchg-savedrbp",
-      "xfn_n3r71_775@15: R1 violation: raw unboxed value in callee-saved GC root reg"
+      "xfn_n3r71_775@10: frame-derived address escapes through a memory store"
     ),
     cons(
       "air-mir-neg-r71-rmw-xadd-old-adr",

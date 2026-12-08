@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 56 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 63 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1563,7 +1563,8 @@ def xav_a64_neg_b4_cases_b() -> list[Any]:
     ]
 
 # B4 positive fixtures: the real h.catch.enter record head written as one {previous top, x29} pair (rejected as a
-# pointer escape before B4-3) and the verified catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
+# pointer escape before B4-3; it returns nil, as a TC address left in x0 is a refused result) and the verified
+# catch-top spill `stp-pre 9 30` / `ldp-post 9 30` around a call.
 # local
 def xav_a64_b4_pos_cases() -> list[Any]:
     return [
@@ -1598,6 +1599,7 @@ def xav_a64_b4_pos_cases() -> list[Any]:
                 [sym("str-x"), 16, 28, 208],
                 [sym("lbl"), ".Lb4p1h"],
                 [sym("lbl"), ".Lb4p1f"],
+                [sym("movz"), 0, 7, 0],
                 [sym("mov-rr"), 31, 29],
                 [sym("ldp-post"), 29, 30, 31, 2],
                 [sym("ret")]
@@ -6230,6 +6232,832 @@ def xav_a64_isr_x9_neg_cases() -> list[Any]:
         ]
     ]
 
+# Frame-link negatives (R141): a load that may read a saved frame link (the own saved x29 through x29, its sp alias, a
+# pair, a partial or misaligned word, a caller-frame word, a stale word below sp, the caller's frame record through x29
+# of an unframed function or a catch record, a register-offset frame load) is an unknown-offset frame pointer, so the
+# store through it into the caller's frame record (its saved x30 included), its escape and its return are refused, an
+# FP/SIMD load of it is refused outright, and `ret` may not return a frame, stack or TC pointer in x0.
+# local
+def xav_a64_neg_frame_link_cases() -> list[Any]:
+    un = "store through unknown-offset frame/TC pointer x"
+    rx = "ret returns a frame/stack/TC pointer in x0"
+    fp = "saved frame link escapes into an FP/SIMD register"
+    return [
+        [
+            "a64-neg-link-saved-x29-store-x30",
+            True,
+            xav_a64_w6_framed("xfn_lnka01", [[sym("ldr-x"), 9, 29, 0], [sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 9, 8]]),
+            ("xfn_lnka01@6: " + un + "9")
+        ],
+        [
+            "a64-neg-link-saved-x29-sp-alias",
+            True,
+            xav_a64_w6_framed("xfn_lnka02", [[sym("ldr-x"), 9, 31, 32], [sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 9, 8]]),
+            ("xfn_lnka02@6: " + un + "9")
+        ],
+        [
+            "a64-neg-link-below-sp-return",
+            True,
+            xav_a64_w6_framed("xfn_lnka03", [[sym("ldur-x"), 0, 31, -16]]),
+            ("xfn_lnka03@7: " + rx)
+        ],
+        [
+            "a64-neg-link-caller-frame-word",
+            True,
+            xav_a64_w6_framed("xfn_lnka04", [[sym("ldr-x"), 9, 29, 16], [sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 9, 8]]),
+            ("xfn_lnka04@6: " + un + "9")
+        ],
+        [
+            "a64-neg-link-unframed-caller-record",
+            True,
+            xav_a64_dump("xfn_lnka05", [
+                [sym("lbl"), "xfn_lnka05"],
+                [sym("ldr-x"), 9, 29, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 9, 8],
+                [sym("ret")]
+            ]),
+            ("xfn_lnka05@3: " + un + "9")
+        ],
+        [
+            "a64-neg-link-ldp-pair",
+            True,
+            xav_a64_w6_framed("xfn_lnka06", [[sym("ldp-off"), 9, 10, 29, 0], [sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 9, 8]]),
+            ("xfn_lnka06@6: " + un + "9")
+        ],
+        [
+            "a64-neg-link-fp-load-d",
+            True,
+            xav_a64_w6_framed("xfn_lnka07", [
+                [sym("ldr-d"), 0, 29, 0],
+                [sym("fmov-xd"), 9, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 9, 8]
+            ]),
+            ("xfn_lnka07@4: " + fp)
+        ],
+        [
+            "a64-neg-link-fp-load-q",
+            True,
+            xav_a64_w6_framed("xfn_lnka08", [
+                [sym("ldr-q"), 0, 29, 0],
+                [sym("fmov-xd"), 9, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 9, 8]
+            ]),
+            ("xfn_lnka08@4: " + fp)
+        ],
+        [
+            "a64-neg-link-partial-w",
+            True,
+            xav_a64_w6_framed("xfn_lnka09", [[sym("ldr-w"), 9, 29, 0], [sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 9, 8]]),
+            ("xfn_lnka09@6: " + un + "9")
+        ],
+        [
+            "a64-neg-link-two-hop",
+            True,
+            xav_a64_w6_framed("xfn_lnka10", [
+                [sym("ldr-x"), 9, 29, 0],
+                [sym("ldr-x"), 10, 9, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 10, 8]
+            ]),
+            ("xfn_lnka10@7: " + un + "10")
+        ],
+        [
+            "a64-neg-link-copy",
+            True,
+            xav_a64_w6_framed("xfn_lnka11", [
+                [sym("ldr-x"), 9, 29, 0],
+                [sym("mov-rr"), 10, 9],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 10, 8]
+            ]),
+            ("xfn_lnka11@7: " + un + "10")
+        ],
+        [
+            "a64-neg-link-add",
+            True,
+            xav_a64_w6_framed("xfn_lnka12", [
+                [sym("ldr-x"), 9, 29, 0],
+                [sym("add-i"), 10, 9, 8],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 10, 0]
+            ]),
+            ("xfn_lnka12@7: " + un + "10")
+        ],
+        [
+            "a64-neg-link-escape-store",
+            True,
+            xav_a64_w6_framed("xfn_lnka13", [[sym("ldr-x"), 9, 29, 0], [sym("str-x"), 9, 31, 0]]),
+            "xfn_lnka13@5: forbidden store escaping TC/frame/stack pointer to memory"
+        ],
+        [
+            "a64-neg-link-misaligned",
+            True,
+            xav_a64_w6_framed("xfn_lnka14", [[sym("ldur-x"), 9, 29, 4], [sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 9, 8]]),
+            ("xfn_lnka14@6: " + un + "9")
+        ],
+        [
+            "a64-neg-link-unframed-sp-caller-word",
+            True,
+            xav_a64_dump("xfn_lnka15", [
+                [sym("lbl"), "xfn_lnka15"],
+                [sym("ldr-x"), 9, 31, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 9, 8],
+                [sym("ret")]
+            ]),
+            ("xfn_lnka15@3: " + un + "9")
+        ],
+        [
+            "a64-neg-link-catch-record-x29",
+            True,
+            xav_a64_w6_framed("xfn_lnka16", [
+                [sym("ldr-x"), 9, 28, 208],
+                [sym("ldr-x"), 10, 9, 8],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 10, 8]
+            ]),
+            ("xfn_lnka16@7: " + un + "10")
+        ],
+        [
+            "a64-neg-link-reg-offset-return",
+            True,
+            xav_a64_w6_framed("xfn_lnka17", [[sym("movz"), 10, 0, 0], [sym("ldr-rx"), 0, 29, 10, 0]]),
+            ("xfn_lnka17@8: " + rx)
+        ],
+        [
+            "a64-neg-ret-saved-x29",
+            True,
+            xav_a64_dump("xfn_lnka18", [
+                [sym("lbl"), "xfn_lnka18"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("ldr-x"), 0, 29, 0],
+                [sym("mov-rr"), 31, 29],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            ("xfn_lnka18@6: " + rx)
+        ],
+        [
+            "a64-neg-ret-x29",
+            True,
+            xav_a64_dump("xfn_lnka19", [[sym("lbl"), "xfn_lnka19"], [sym("mov-rr"), 0, 29], [sym("ret")]]),
+            ("xfn_lnka19@2: " + rx)
+        ],
+        [
+            "a64-neg-ret-sp",
+            True,
+            xav_a64_dump("xfn_lnka20", [[sym("lbl"), "xfn_lnka20"], [sym("mov-rr"), 0, 31], [sym("ret")]]),
+            ("xfn_lnka20@2: " + rx)
+        ],
+        [
+            "a64-neg-ret-tc",
+            True,
+            xav_a64_dump("xfn_lnka21", [[sym("lbl"), "xfn_lnka21"], [sym("mov-rr"), 0, 28], [sym("ret")]]),
+            ("xfn_lnka21@2: " + rx)
+        ]
+    ]
+
+# Frame-link positives (R141): the saved x30 and own stack words still load, a heap word still spills, a saved x29 only
+# compared with x29 stays harmless, and the compiled multi-value publication of the caller's frame pointer (a load of
+# the saved x29 stored as the multi-value marker [x28 + 224]) still verifies.
+# local
+def xav_a64_frame_link_pos_cases() -> list[Any]:
+    return [
+        [
+            "a64-pos-link-saved-x30-compare",
+            True,
+            xav_a64_w6_framed("xfn_lnkb01", [[sym("ldr-x"), 9, 29, 8], [sym("cmp-i"), 9, 0]])
+        ],
+        [
+            "a64-pos-link-own-slot-reload",
+            True,
+            xav_a64_w6_framed("xfn_lnkb02", [
+                [sym("movz"), 9, 7, 0],
+                [sym("str-x"), 9, 31, 0],
+                [sym("ldr-x"), 10, 31, 0],
+                [sym("mov-rr"), 0, 10]
+            ])
+        ],
+        [
+            "a64-pos-link-heap-load-spill",
+            True,
+            xav_a64_w6_framed("xfn_lnkb03", [[sym("ldr-x"), 9, 0, 0], [sym("str-x"), 9, 31, 0]])
+        ],
+        [
+            "a64-pos-link-saved-x29-compare",
+            True,
+            xav_a64_w6_framed("xfn_lnkb04", [[sym("ldr-x"), 9, 29, 0], [sym("cmp-r"), 9, 29]])
+        ],
+        [
+            "a64-pos-link-mv-marker-caller-fp",
+            True,
+            xav_a64_w6_framed("xfn_lnkb05", [
+                [sym("movz"), 16, 2, 0],
+                [sym("str-x"), 16, 28, 216],
+                [sym("ldr-x"), 16, 29, 0],
+                [sym("str-x"), 16, 28, 224]
+            ])
+        ]
+    ]
+
+# TC-link negatives (R141b): the multi-value marker [x28 + 224] holds the caller's frame pointer (any function may
+# publish its saved x29 there), so every reload of it, and of any other private TC word, is an unknown-offset pointer
+# or refused: an FP/SIMD load whose span leaves the plain-data TC ranges (single, pair, partial, through x28, a TC
+# pointer or a register offset, own x29, the TC base, the unwind record), an acquire or exclusive load through a TC
+# pointer, a register-offset load with x28, a TC pointer or an unknown-offset pointer as base or index, and GPR loads of
+# the xa-try / sandbox unwind record [344, 400) or of spans crossing a plain range's end.
+# local
+def xav_a64_neg_tc_link_cases() -> list[Any]:
+    un = "store through unknown-offset frame/TC pointer x"
+    rx = "ret returns a frame/stack/TC pointer in x0"
+    es = "forbidden store escaping TC/frame/stack pointer to memory"
+    fp = "private thread-context word escapes into an FP/SIMD register"
+    pub = [[sym("ldr-x"), 16, 29, 0], [sym("str-x"), 16, 28, 224]]
+    return [
+        [
+            "a64-neg-tcl-fp-ldr-d-marker",
+            True,
+            xav_a64_w6_framed("xfn_tcla01", append(
+                pub,
+                [
+                    [sym("ldr-d"), 0, 28, 224],
+                    [sym("fmov-xd"), 9, 0],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            ("xfn_tcla01@6: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-ldr-d-marker-ret",
+            True,
+            xav_a64_w6_framed("xfn_tcla02", append(pub, [[sym("ldr-d"), 0, 28, 224], [sym("fmov-xd"), 0, 0]])),
+            ("xfn_tcla02@6: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-ldp-d-span",
+            True,
+            xav_a64_w6_framed("xfn_tcla03", append(
+                pub,
+                [
+                    [sym("ldp-d-off"), 0, 1, 28, 27],
+                    [sym("fmov-xd"), 9, 1],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            ("xfn_tcla03@6: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-ldur-q-span",
+            True,
+            xav_a64_w6_framed("xfn_tcla04", append(
+                pub,
+                [
+                    [sym("ldur-q"), 0, 28, 216],
+                    [sym("v-umov-d"), 9, 0, 1],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            ("xfn_tcla04@6: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-ldur-s-halves",
+            True,
+            xav_a64_w6_framed("xfn_tcla05", append(
+                pub,
+                [
+                    [sym("ldur-s"), 0, 28, 224],
+                    [sym("ldur-s"), 1, 28, 228],
+                    [sym("fmov-xs"), 9, 0],
+                    [sym("fmov-xs"), 10, 1],
+                    [sym("orr-r-lsl"), 0, 9, 10, 32]
+                ]
+            )),
+            ("xfn_tcla05@6: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-tc-alias",
+            True,
+            xav_a64_w6_framed("xfn_tcla06", [
+                [sym("ldr-x"), 16, 29, 0],
+                [sym("add-i"), 11, 28, 224],
+                [sym("str-x"), 16, 11, 0],
+                [sym("ldr-d"), 0, 11, 0],
+                [sym("fmov-xd"), 9, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 9, 8]
+            ]),
+            ("xfn_tcla06@7: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-own-x29",
+            True,
+            xav_a64_w6_framed("xfn_tcla07", [
+                [sym("str-x"), 29, 28, 224],
+                [sym("ldr-d"), 0, 28, 224],
+                [sym("fmov-xd"), 9, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 9, 8]
+            ]),
+            ("xfn_tcla07@5: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-tc-base",
+            True,
+            xav_a64_w6_framed("xfn_tcla08", [
+                [sym("ldr-d"), 0, 28, 0],
+                [sym("fmov-xd"), 9, 0],
+                [sym("movz"), 0, 0, 0],
+                [sym("str-x"), 0, 9, 208]
+            ]),
+            ("xfn_tcla08@4: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-ldp-q-span",
+            True,
+            xav_a64_w6_framed("xfn_tcla09", append(
+                pub,
+                [
+                    [sym("ldp-q-off"), 0, 1, 28, 13],
+                    [sym("fmov-xd"), 9, 1],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            ("xfn_tcla09@6: " + fp)
+        ],
+        [
+            "a64-neg-tcl-fp-unwind-record",
+            True,
+            xav_a64_w6_framed("xfn_tcla10", [
+                [sym("ldr-d"), 0, 28, 344],
+                [sym("fmov-xd"), 9, 0],
+                [sym("movz"), 0, 4096, 0],
+                [sym("str-x"), 0, 9, 8]
+            ]),
+            ("xfn_tcla10@4: " + fp)
+        ],
+        [
+            "a64-neg-tcl-ldar-marker",
+            True,
+            xav_a64_w6_framed("xfn_tclb01", append(
+                pub,
+                [
+                    [sym("add-i"), 10, 28, 224],
+                    [sym("ldar-x"), 9, 10],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            ("xfn_tclb01@9: " + un + "9")
+        ],
+        [
+            "a64-neg-tcl-ldaxr-marker",
+            True,
+            xav_a64_w6_framed("xfn_tclb02", append(
+                pub,
+                [
+                    [sym("add-i"), 10, 28, 224],
+                    [sym("ldaxr-x"), 9, 10],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            ("xfn_tclb02@9: " + un + "9")
+        ],
+        [
+            "a64-neg-tcl-ldar-w-halves",
+            True,
+            xav_a64_w6_framed("xfn_tclb03", append(
+                pub,
+                [
+                    [sym("add-i"), 10, 28, 224],
+                    [sym("ldar-w"), 9, 10],
+                    [sym("add-i"), 11, 28, 228],
+                    [sym("ldar-w"), 12, 11],
+                    [sym("orr-r-lsl"), 9, 9, 12, 32],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 9, 8]
+                ]
+            )),
+            ("xfn_tclb03@12: " + un + "9")
+        ],
+        [
+            "a64-neg-tcl-ldar-ret",
+            True,
+            xav_a64_w6_framed("xfn_tclb04", append(pub, [[sym("add-i"), 10, 28, 224], [sym("ldar-x"), 0, 10]])),
+            ("xfn_tclb04@10: " + rx)
+        ],
+        [
+            "a64-neg-tcl-ldar-tc-base",
+            True,
+            xav_a64_w6_framed("xfn_tclb05", [[sym("ldar-x"), 9, 28], [sym("movz"), 0, 0, 0], [sym("str-x"), 0, 9, 208]]),
+            ("xfn_tclb05@6: " + un + "9")
+        ],
+        [
+            "a64-neg-tcl-ldr-rx-base-ret",
+            True,
+            xav_a64_w6_framed("xfn_tclc01", append(pub, [[sym("movz"), 10, 224, 0], [sym("ldr-rx"), 0, 28, 10, 0]])),
+            ("xfn_tclc01@10: " + rx)
+        ],
+        [
+            "a64-neg-tcl-ldr-rx-index-ret",
+            True,
+            xav_a64_w6_framed("xfn_tclc02", append(pub, [[sym("movz"), 10, 224, 0], [sym("ldr-rx"), 0, 10, 28, 0]])),
+            ("xfn_tclc02@10: " + rx)
+        ],
+        [
+            "a64-neg-tcl-ldr-rx-heap-launder",
+            True,
+            xav_a64_w6_framed("xfn_tclc03", append(
+                pub,
+                [
+                    [sym("movz"), 10, 224, 0],
+                    [sym("ldr-rx"), 9, 28, 10, 0],
+                    [sym("str-x"), 9, 0, 0],
+                    [sym("ldr-x"), 11, 0, 0],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 11, 8]
+                ]
+            )),
+            ("xfn_tclc03@8: " + es)
+        ],
+        [
+            "a64-neg-tcl-ldr-rd-heap-launder",
+            True,
+            xav_a64_w6_framed("xfn_tclc04", append(
+                pub,
+                [
+                    [sym("movz"), 10, 224, 0],
+                    [sym("ldr-rd"), 0, 28, 10, 0],
+                    [sym("fmov-xd"), 9, 0],
+                    [sym("str-x"), 9, 0, 0],
+                    [sym("ldr-x"), 11, 0, 0],
+                    [sym("movz"), 0, 4096, 0],
+                    [sym("str-x"), 0, 11, 8]
+                ]
+            )),
+            ("xfn_tclc04@7: " + fp)
+        ],
+        [
+            "a64-neg-tcl-ldr-rx-tc-alias-ret",
+            True,
+            xav_a64_w6_framed("xfn_tclc05", append(pub, [[sym("add-i"), 11, 28, 200], [sym("movz"), 10, 24, 0], [sym("ldr-rx"), 0, 11, 10, 0]])),
+            ("xfn_tclc05@11: " + rx)
+        ],
+        [
+            "a64-neg-tcl-ldr-rx-unk-index-ret",
+            True,
+            xav_a64_w6_framed("xfn_tclc06", append(pub, [[sym("ldr-x"), 12, 28, 224], [sym("movz"), 10, 0, 0], [sym("ldr-rx"), 0, 10, 12, 0]])),
+            ("xfn_tclc06@11: " + rx)
+        ],
+        [
+            "a64-neg-tcl-unwind-host-x29",
+            True,
+            xav_a64_w6_framed("xfn_tcld01", [[sym("ldr-x"), 9, 28, 344], [sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 9, 8]]),
+            ("xfn_tcld01@6: " + un + "9")
+        ],
+        [
+            "a64-neg-tcl-unwind-host-sp-ret",
+            True,
+            xav_a64_w6_framed("xfn_tcld02", [[sym("ldr-x"), 0, 28, 352]]),
+            ("xfn_tcld02@7: " + rx)
+        ],
+        [
+            "a64-neg-tcl-span-crosses-344",
+            True,
+            xav_a64_w6_framed("xfn_tcld03", [[sym("add-i"), 11, 28, 320], [sym("ldur-x"), 9, 11, 20], [sym("str-x"), 9, 0, 0]]),
+            ("xfn_tcld03@6: " + es)
+        ],
+        [
+            "a64-neg-tcl-span-crosses-8704",
+            True,
+            xav_a64_w6_framed("xfn_tcld04", [
+                [sym("add-i"), 11, 28, 4095],
+                [sym("add-i"), 11, 11, 4095],
+                [sym("add-i"), 11, 11, 510],
+                [sym("ldur-x"), 9, 11, 0],
+                [sym("str-x"), 9, 0, 0]
+            ]),
+            ("xfn_tcld04@8: " + es)
+        ]
+    ]
+
+# TC-link positives (R141b): plain-data TC words still load into GPR and FP/SIMD registers (single, pair, partial and
+# acquire loads, spans ending exactly at a range's end) and spill to the heap, and a GPR reload of the multi-value
+# marker may still be compared.
+# local
+def xav_a64_tc_link_pos_cases() -> list[Any]:
+    return [
+        [
+            "a64-pos-tcl-fp-plain",
+            True,
+            xav_a64_w6_framed("xfn_tclp01", [
+                [sym("ldr-d"), 0, 28, 232],
+                [sym("ldr-q"), 1, 28, 512],
+                [sym("ldp-d-off"), 2, 3, 28, 29],
+                [sym("ldur-s"), 4, 28, 216],
+                [sym("ldr-d"), 5, 28, 328],
+                [sym("ldp-q-off"), 6, 7, 28, 33]
+            ])
+        ],
+        [
+            "a64-pos-tcl-acquire-plain",
+            True,
+            xav_a64_w6_framed("xfn_tclp02", [
+                [sym("add-i"), 10, 28, 232],
+                [sym("ldar-x"), 9, 10],
+                [sym("str-x"), 9, 0, 0],
+                [sym("add-i"), 11, 28, 512],
+                [sym("ldaxr-w"), 12, 11],
+                [sym("str-x"), 12, 0, 8]
+            ])
+        ],
+        [
+            "a64-pos-tcl-gpr-plain",
+            True,
+            xav_a64_w6_framed("xfn_tclp03", [
+                [sym("ldr-x"), 9, 28, 216],
+                [sym("str-x"), 9, 0, 0],
+                [sym("ldr-x"), 10, 28, 336],
+                [sym("str-x"), 10, 0, 8],
+                [sym("ldr-x"), 11, 28, 320],
+                [sym("str-x"), 11, 0, 16],
+                [sym("add-i12"), 13, 28, 15],
+                [sym("ldr-x"), 12, 13, 4056],
+                [sym("str-x"), 12, 0, 24]
+            ])
+        ],
+        [
+            "a64-pos-tcl-span-edges",
+            True,
+            xav_a64_w6_framed("xfn_tclp04", [
+                [sym("ldr-x"), 9, 28, 256],
+                [sym("str-x"), 9, 0, 0],
+                [sym("ldr-x"), 10, 28, 8696],
+                [sym("str-x"), 10, 0, 8],
+                [sym("ldr-x"), 11, 28, 496],
+                [sym("str-x"), 11, 0, 16],
+                [sym("ldr-x"), 12, 28, 168],
+                [sym("str-x"), 12, 0, 24]
+            ])
+        ],
+        [
+            "a64-pos-tcl-marker-compare",
+            True,
+            xav_a64_w6_framed("xfn_tclp05", [[sym("ldr-x"), 16, 28, 224], [sym("cmp-r"), 16, 29]])
+        ]
+    ]
+
+# Negatives (R141c): an `adr-lbl` result holds a symbolic code-address marker, never a byte offset, so adding one
+# label address to x28, x29, sp or an exact stack pointer and subtracting another (both markers cancel in the verifier,
+# not at run time) yields an unknown-offset pointer; and a catch handler starts with x9 (the popped record), x19..x25
+# and every x8..x27 that held a frame, TC or catch pointer before the throw as unknown-offset pointers, and x16 (the
+# handler address) static-address tainted.
+# local
+def xav_a64_neg_r141c_cases() -> list[Any]:
+    un = "store through unknown-offset frame/TC pointer x"
+    rx = "ret returns a frame/stack/TC pointer in x0"
+    es = "forbidden store escaping TC/frame/stack pointer to memory"
+    pub = [[sym("ldr-x"), 16, 29, 0], [sym("str-x"), 16, 28, 224]]
+    lb = [
+        [sym("lbl"), ".L1"],
+        [sym("nop")],
+        [sym("nop")],
+        [sym("lbl"), ".L2"],
+        [sym("adr-lbl"), 11, ".L1"],
+        [sym("adr-lbl"), 12, ".L2"]
+    ]
+    ld = [
+        [sym("str-x"), 9, 0, 0],
+        [sym("ldr-x"), 11, 0, 0],
+        [sym("movz"), 0, 4096, 0],
+        [sym("str-x"), 0, 11, 8]
+    ]
+    return [
+        [
+            "a64-neg-r141c-lbl-tc-marker-ret",
+            True,
+            xav_a64_w6_framed("xfn_r141c01", append(
+                pub,
+                append(lb, [[sym("add-r"), 10, 28, 11], [sym("sub-r"), 10, 10, 12], [sym("ldr-x"), 0, 10, 232]])
+            )),
+            ("xfn_r141c01@17: " + rx)
+        ],
+        [
+            "a64-neg-r141c-lbl-tc-marker-launder",
+            True,
+            xav_a64_w6_framed("xfn_r141c02", append(
+                pub,
+                append(
+                    lb,
+                    append([[sym("add-r"), 10, 28, 11], [sym("sub-r"), 10, 10, 12], [sym("ldr-x"), 9, 10, 232]], ld)
+                )
+            )),
+            ("xfn_r141c02@15: " + es)
+        ],
+        [
+            "a64-neg-r141c-lbl-tc-marker-fp",
+            True,
+            xav_a64_w6_framed("xfn_r141c03", append(
+                pub,
+                append(
+                    lb,
+                    [
+                        [sym("add-r"), 10, 28, 11],
+                        [sym("sub-r"), 10, 10, 12],
+                        [sym("ldr-d"), 0, 10, 232],
+                        [sym("fmov-xd"), 0, 0]
+                    ]
+                )
+            )),
+            "xfn_r141c03@14: saved frame link escapes into an FP/SIMD register"
+        ],
+        [
+            "a64-neg-r141c-lbl-x29-link",
+            True,
+            xav_a64_w6_framed("xfn_r141c04", append(
+                lb,
+                append([[sym("add-r"), 10, 29, 12], [sym("sub-r"), 10, 10, 11], [sym("ldur-x"), 9, 10, -8]], ld)
+            )),
+            ("xfn_r141c04@13: " + es)
+        ],
+        [
+            "a64-neg-r141c-lbl-unwind-record",
+            True,
+            xav_a64_w6_framed("xfn_r141c05", append(
+                lb,
+                append([[sym("add-r"), 10, 28, 12], [sym("sub-r"), 10, 10, 11], [sym("ldr-x"), 9, 10, 336]], ld)
+            )),
+            ("xfn_r141c05@13: " + es)
+        ],
+        [
+            "a64-neg-r141c-lbl-fn-entry",
+            True,
+            xav_a64_dump2("xfn_r141c06", [
+                [sym("lbl"), "xfn_r141c06"],
+                [sym("stp-pre"), 29, 30, 31, -2],
+                [sym("mov-rr"), 29, 31],
+                [sym("ldr-x"), 16, 29, 0],
+                [sym("str-x"), 16, 28, 224],
+                [sym("adr-lbl"), 11, "xfn_w6sib"],
+                [sym("adr-lbl"), 12, "xfn_r141c06"],
+                [sym("add-r"), 10, 28, 11],
+                [sym("sub-r"), 10, 10, 12],
+                [sym("ldr-x"), 0, 10, 232],
+                [sym("ldp-post"), 29, 30, 31, 2],
+                [sym("ret")]
+            ]),
+            ("xfn_r141c06@11: " + rx)
+        ],
+        [
+            "a64-neg-r141c-lbl-sp-ext",
+            True,
+            xav_a64_dump("xfn_r141c07", cons(
+                [sym("lbl"), "xfn_r141c07"],
+                cons(
+                    [sym("sub-i"), 31, 31, 16],
+                    append(
+                        lb,
+                        [
+                            [sym("add-ext"), 10, 31, 12],
+                            [sym("sub-ext"), 10, 10, 11],
+                            [sym("ldr-x"), 0, 10, 8],
+                            [sym("add-i"), 31, 31, 16],
+                            [sym("ret")]
+                        ]
+                    )
+                )
+            )),
+            ("xfn_r141c07@12: " + rx)
+        ],
+        [
+            "a64-neg-r141c-catch-x19-link",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141c08", [[sym("ldr-x"), 19, 29, 0], [sym("b"), "rt_prim_oob"]], [[sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 19, 8]]),
+            ("xfn_r141c08@38: " + un + "19")
+        ],
+        [
+            "a64-neg-r141c-catch-x20-tc",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141c09", [[sym("mov-rr"), 20, 28], [sym("b"), "rt_prim_oob"]], [[sym("movz"), 0, 0, 0], [sym("str-x"), 0, 20, 496]]),
+            ("xfn_r141c09@38: " + un + "20")
+        ],
+        [
+            "a64-neg-r141c-catch-x19-ret",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141c10", [[sym("ldr-x"), 19, 29, 0], [sym("bl"), "rt_b_car"], [sym("ldur-x"), 19, 29, -16]], [[sym("mov-rr"), 0, 19]]),
+            ("xfn_r141c10@50: " + rx)
+        ],
+        [
+            "a64-neg-r141c-catch-x9-record",
+            True,
+            xav_a64_r141c_x9_catch("xfn_r141c11", [[sym("movz"), 0, 0, 0], [sym("str-x"), 0, 9, 24]]),
+            ("xfn_r141c11@38: " + un + "9")
+        ],
+        [
+            "a64-neg-r141c-catch-x22-thrower",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141c16", [[sym("bl"), "rt_b_car"]], [[sym("movz"), 0, 0, 0], [sym("str-x"), 0, 22, 0]]),
+            ("xfn_r141c16@37: " + un + "22")
+        ],
+        [
+            "a64-neg-r141c-catch-x10-scratch",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141c12", [[sym("ldr-x"), 10, 29, 0], [sym("bl"), "rt_b_car"]], [[sym("movz"), 0, 4096, 0], [sym("str-x"), 0, 10, 8]]),
+            ("xfn_r141c12@38: " + un + "10")
+        ],
+        [
+            "a64-neg-r141c-catch-x11-trap",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141c13", [[sym("add-i"), 11, 29, 0], [sym("cbz"), 4, "rt_prim_oob"]], [[sym("movz"), 0, 0, 0], [sym("str-x"), 0, 11, 8]]),
+            ("xfn_r141c13@38: " + un + "11")
+        ],
+        [
+            "a64-neg-r141c-catch-x21-stack",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141c14", [[sym("add-i"), 21, 31, 0], [sym("bl"), "rt_b_car"], [sym("ldur-x"), 21, 29, -32]], [[sym("movz"), 0, 0, 0], [sym("str-x"), 0, 21, 0]]),
+            ("xfn_r141c14@39: " + un + "21")
+        ],
+        [
+            "a64-neg-r141c-catch-x16-label",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141c15", [[sym("bl"), "rt_b_car"]], [[sym("movz"), 0, 0, 0], [sym("str-x"), 0, 16, 0]]),
+            "xfn_r141c15@37: forbidden store through static code/data label address x16"
+        ]
+    ]
+
+# Build `xav-a64-w6-catch-fn` around the protected call `bl rt_b_car` with an x9 write ahead of the prologue, so a
+# handler that reads x9 does not make the function an entry reader of a closure environment.
+# local
+def xav_a64_r141c_x9_catch(fname: str, hnd: list[Any]) -> list[Any]:
+    is_ = nth(4, head(nth(4, xav_a64_w6_catch_fn(fname, [[sym("bl"), "rt_b_car"]], hnd))))
+    return xav_a64_dump(fname, cons(head(is_), cons([sym("movz"), 9, 0, 0], tail(is_))))
+
+# Positives (R141c): non-negative constants still give exact TC and frame offsets, and a handler may use the delivered
+# x0 and rewrite x9 and the callee-saved registers while pre-throw pointers it never reads stay unused.
+# local
+def xav_a64_r141c_pos_cases() -> list[Any]:
+    return [
+        [
+            "a64-pos-r141c-const-offsets",
+            True,
+            xav_a64_w6_framed("xfn_r141cp1", [
+                [sym("movz"), 11, 232, 0],
+                [sym("add-r"), 10, 28, 11],
+                [sym("ldr-x"), 0, 10, 0],
+                [sym("movz"), 11, 16, 0],
+                [sym("add-r"), 10, 31, 11],
+                [sym("str-x"), 0, 10, 0],
+                [sym("movz"), 11, 8, 0],
+                [sym("sub-r"), 10, 29, 11],
+                [sym("str-x"), 0, 10, 0]
+            ])
+        ],
+        [
+            "a64-pos-r141c-catch-handler",
+            True,
+            xav_a64_r141c_x9_catch("xfn_r141cp2", [
+                [sym("mov-rr"), 3, 0],
+                [sym("movz"), 9, 1, 0],
+                [sym("movz"), 19, 0, 0],
+                [sym("orr-r"), 0, 19, 9],
+                [sym("str-x"), 3, 31, 0]
+            ])
+        ],
+        [
+            "a64-pos-r141c-catch-unused-ptrs",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141cp3", [
+                [sym("ldr-x"), 1, 29, 0],
+                [sym("add-i"), 11, 29, 0],
+                [sym("mov-rr"), 12, 28],
+                [sym("bl"), "rt_b_car"]
+            ], [[sym("mov-rr"), 3, 0]])
+        ],
+        [
+            "a64-pos-r141c-catch-mv-receive",
+            True,
+            xav_a64_w6_catch_fn("xfn_r141cp4", [[sym("bl"), "rt_b_car"]], [
+                [sym("ldp-off"), 17, 16, 28, 27],
+                [sym("cmp-r"), 16, 29],
+                [sym("movz"), 16, 7, 0],
+                [sym("ccmp-i"), 17, 1, 4, "eq"],
+                [sym("csel"), 1, 1, 16, "gt"],
+                [sym("ccmp-i"), 17, 2, 4, "gt"],
+                [sym("csel"), 2, 2, 16, "gt"],
+                [sym("str-x"), 31, 28, 224],
+                [sym("stp-off"), 1, 2, 0, 0]
+            ])
+        ]
+    ]
+
 # Run all synthetic positive AArch64 fixtures under Tier A (and Tier B where marked).
 # local
 def xav_a64_run_pos_loop(cases: list[Any], rt_a: list[Any], rt_b: list[Any], cnt: int) -> tuple[bool, int, str | None]:
@@ -6593,7 +7421,16 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                                                                                     xav_a64_neg_r85b_cases(),
                                                                                     append(
                                                                                         xav_a64_neg_w93_entry_cases(),
-                                                                                        append(xav_a64_neg_w93_alloc_cases(), xav_a64_isr_x9_neg_cases())
+                                                                                        append(
+                                                                                            xav_a64_neg_w93_alloc_cases(),
+                                                                                            append(
+                                                                                                xav_a64_isr_x9_neg_cases(),
+                                                                                                append(
+                                                                                                    xav_a64_neg_frame_link_cases(),
+                                                                                                    append(xav_a64_neg_tc_link_cases(), xav_a64_neg_r141c_cases())
+                                                                                                )
+                                                                                            )
+                                                                                        )
                                                                                     )
                                                                                 )
                                                                             )
@@ -6625,7 +7462,19 @@ def xav_run_a64_selftest(comp: str, td: str, rt_a: list[Any], verbose) -> list[A
                     xav_a64_w7_fuel_pos_cases(),
                     append(
                         xav_a64_w8_pos_cases(),
-                        append(xav_a64_w87_pos_cases(), append(xav_a64_w93_pos_cases(), xav_a64_isr_x9_pos_cases()))
+                        append(
+                            xav_a64_w87_pos_cases(),
+                            append(
+                                xav_a64_w93_pos_cases(),
+                                append(
+                                    xav_a64_isr_x9_pos_cases(),
+                                    append(
+                                        xav_a64_frame_link_pos_cases(),
+                                        append(xav_a64_tc_link_pos_cases(), xav_a64_r141c_pos_cases())
+                                    )
+                                )
+                            )
+                        )
                     )
                 )
             )
