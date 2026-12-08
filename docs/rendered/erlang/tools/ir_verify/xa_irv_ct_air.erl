@@ -910,9 +910,12 @@ xct_cls(Kind, Objrel) ->
                     true -> 1;
                     false -> 2
                 end;
-                false -> case (Objrel < xct_meta_end(Kind)) of
-                    true -> 0;
-                    false -> 1
+                false -> case (Objrel < 0) of
+                    true -> 2;
+                    false -> case (Objrel < xct_meta_end(Kind)) of
+                        true -> 0;
+                        false -> 1
+                    end
                 end
             end
         end
@@ -940,10 +943,13 @@ xct_objrel(Base, Disp, IdxP, IdxNn) ->
 xct_orel_w(Objrel, W) ->
     case (not is_number(Objrel)) of
         true -> Objrel;
-        false -> case (((Objrel < 16) andalso (al_wrap((Objrel + W)) > 16)) orelse
-            ((Objrel < 24) andalso (al_wrap((Objrel + W)) > 24))) of
-            true -> [Objrel];
-            false -> Objrel
+        false -> case (Objrel < 0) of
+            true -> nil;
+            false -> case (((Objrel < 16) andalso (al_wrap((Objrel + W)) > 16)) orelse
+                ((Objrel < 24) andalso (al_wrap((Objrel + W)) > 24))) of
+                true -> [Objrel];
+                false -> Objrel
+            end
         end
     end.
 
@@ -952,13 +958,17 @@ xct_orel_w(Objrel, W) ->
 xct_meta_load_p(C, Base, Objrel) ->
     case is_number(Objrel) of
         true ->
-            case (not al_null(xct_rs(Base))) of
+            case (Objrel >= 0) of
                 true ->
-                    xav_list_all_p(
-                        fun(Id) -> K = al_at(xct_rg_get(C, Id), 3),
-                            case al_truthy(xct_meta_kind_p(K)) of true -> (Objrel < xct_meta_end(K)); false -> nil end end,
-                        maps:keys(xct_rs(Base))
-                    );
+                    case (not al_null(xct_rs(Base))) of
+                        true ->
+                            xav_list_all_p(
+                                fun(Id) -> K = al_at(xct_rg_get(C, Id), 3),
+                                    case al_truthy(xct_meta_kind_p(K)) of true -> (Objrel < xct_meta_end(K)); false -> nil end end,
+                                maps:keys(xct_rs(Base))
+                            );
+                        false -> nil
+                    end;
                 false -> nil
             end;
         false -> nil
