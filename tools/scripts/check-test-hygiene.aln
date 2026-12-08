@@ -184,10 +184,13 @@
       (cons -1 -1)
       (let ((end (string-find text "\n\n" at))) (cons at (if (fx< end 0) (len text) end))))))
 
-;; The quoted strings of one top-level definition (nil when absent).
+;; The quoted strings of one top-level definition, its ; comments stripped first so commented-out entries never
+;; count (nil when absent).
 (def- mlm-def-strings ((text str) (head str)) -> (list str)
   (let ((sp (mlm-def-span text head)))
-    (if (fx< (car sp) 0) nil (mlm-quoted (sub text (car sp) (cdr sp)) 0 nil))))
+    (if (fx< (car sp) 0)
+      nil
+      (let ((body (sub text (car sp) (cdr sp)))) (mlm-quoted (mlm-strip body 0 (len body) nil nil 0) 0 nil)))))
 
 ;; The text without one top-level definition.
 (def- mlm-without ((text str) (head str)) -> str
