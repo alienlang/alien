@@ -4,7 +4,7 @@ Pipeline:
   1. TorchDynamo captures FX graph -> aot_module_simplified decomposes into Core ATen ops
      and generates both Forward and Backward FX graphs automatically.
   2. CapabilityBasedPartitioner splits the graph into maximal Alien-supported CUDA subgraphs,
-     cleanly falling back unsupported ops (custom ops, sparse TBE, RNG, CPU ops) to PyTorch.
+     cleanly falling back unsupported ops (custom ops, RNG, CPU ops) to PyTorch.
   3. Each Alien subgraph is lowered per concrete shape/dtype bucket:
        - Zero-copy view elision (view/reshape/unsqueeze/squeeze/alias/transpose-into-GEMM)
        - GEMM / AddMM / BMM + bias/activation/residual epilogue fusion (cuBLASLt / POP_GEMM_EPI)
@@ -18,6 +18,7 @@ from __future__ import annotations
 
 import ctypes
 import hashlib
+import inspect
 import math
 import operator
 import os
@@ -39,6 +40,7 @@ from torch.fx.passes.infra.partitioner import CapabilityBasedPartitioner
 from torch.fx.passes.operator_support import OperatorSupport
 from torch.fx.passes.shape_prop import ShapeProp
 
+from . import _jagged
 from . import ptx_codegen as ptx
 from .runtime import (
     RT_DLPACK_ARG_STATIC,
@@ -52,6 +54,11 @@ from .runtime import (
 )
 
 aten = torch.ops.aten
+# Resolve these through the defining module so lazy imports cannot defer the
+# registration until after Dynamo has to resolve the FX call targets.
+_DENSE_ATTENTION = _jagged.dense_attention._opoverload
+_DENSE_ATTENTION_BACKWARD = _jagged.dense_attention_backward._opoverload
+_JAGGED_DENSE_BMM = _jagged.jagged_dense_bmm._opoverload
 
 
 @dataclass
@@ -63,6 +70,7 @@ class AlienBackendConfig:
     enable_min_cut_remat: bool = True
     verbose: bool = False
     debug_fallback_raise: bool = False
+    enable_jagged_fusion: bool = True
 
 
 _GLOBAL_STATS: Dict[str, int] = {
@@ -70,6 +78,10 @@ _GLOBAL_STATS: Dict[str, int] = {
     "plans_built": 0,
     "plans_reused": 0,
     "fallbacks": 0,
+    "sdpa_fused": 0,
+    "hstu_fused": 0,
+    "jagged_attention_backward": 0,
+    "jagged_bmm_fused": 0,
     "ew_kernels_fused": 0,
     "gemm_epilogues_fused": 0,
 }
@@ -199,6 +211,7 @@ def _is_cuda_tensor_val(v: Any) -> bool:
         isinstance(v, torch.Tensor)
         and v.device.type == "cuda"
         and v.dtype in _SUPPORTED_DTYPES
+        and not v.is_neg()  # Raw plan pointers cannot represent a lazy neg bit.
         and all(isinstance(s, (int, torch.SymInt)) for s in v.shape)
     )
 
@@ -292,7 +305,7 @@ class AlienOperatorSupport(OperatorSupport):
             src = node.args[0]
             if not isinstance(src, fx.Node) or src.op != "call_function":
                 return False
-            if src.target in (
+            if _is_plan_hstu(src) or src.target in (
                 aten.native_layer_norm.default,
                 aten.native_layer_norm_backward.default,
                 aten.split.Tensor,
@@ -309,6 +322,8 @@ class AlienOperatorSupport(OperatorSupport):
             if isinstance(num, int) and num == 0:
                 return False
 
+        if _is_plan_hstu(node):
+            return True
         if t in (aten.mm.default, aten.addmm.default, aten.bmm.default):
             if t == aten.addmm.default:
                 if float(node.kwargs.get("beta", 1.0)) != 1.0 or float(node.kwargs.get("alpha", 1.0)) != 1.0:
@@ -534,6 +549,8 @@ class PlanBuilder:
         self.n_inputs = n_inputs
         self.ops: List[str] = []
         self.reg_numels: Dict[int, int] = {}
+        self.constant_inputs: List[torch.Tensor] = []
+        self.jagged_offsets: Dict[Tuple[int, int], PlanTensor] = {}
         # reg -> (alloc_idx, launch_idx, kid, src_ref, B, H, W, producer_fx_node)
         self.tr64_copy_info: Dict[int, Tuple[int, int, int, str, int, int, int, Optional[fx.Node]]] = {}
 
@@ -620,6 +637,12 @@ class PlanBuilder:
             [f"r:{t.rt_dtype}:{t.ref}", f"w:{out.rt_dtype}:{out.ref}", f"s:i64:{t.numel}"],
         )
         return out
+
+    def constant_input(self, tensor: torch.Tensor) -> PlanTensor:
+        ref = f"p:{self.n_inputs}"
+        self.n_inputs += 1
+        self.constant_inputs.append(tensor)
+        return PlanTensor(ref, tuple(tensor.shape), tuple(tensor.stride()), 0, tensor.dtype)
 
     def build_plan_inline(self, out_regs: Sequence[int]) -> str:
         header = f"INPUTS {self.n_inputs};OUTPUTS {len(out_regs)} " + " ".join(str(r) for r in out_regs)
@@ -1327,6 +1350,10 @@ def _lower_special_op(
         env[node] = PlanTensor(f"r:{reg}", shape, _contig_strides(shape), 0, out_meta.dtype)
         return
 
+    if _is_plan_hstu(node):
+        tuple_env[node] = _lower_hstu_in_plan(pb, node, env)
+        return
+
     if t == aten.cat.default:
         in_nodes = list(node.args[0])
         dim = int(node.args[1]) if len(node.args) > 1 else 0
@@ -1848,12 +1875,15 @@ class _CompiledBucket:
         in_need_contig: List[bool],
         in_is_param: List[bool],
         out_specs: List[Tuple],
+        constant_inputs: List[torch.Tensor],
         enable_cgraph: bool,
         dev_idx: int,
     ) -> None:
         self.sess = sess
         self.plan_id = plan_id
         self.n_in = n_in
+        self.constant_inputs = tuple(constant_inputs)
+        self.n_plan_in = n_in + len(self.constant_inputs)
         self.tensor_arg_indices: List[int] = list(range(n_in))
         self.int_arg_checks: List[Tuple[int, int]] = []
         self.dev_idx = dev_idx
@@ -1864,11 +1894,13 @@ class _CompiledBucket:
         self.in_need_contig = in_need_contig
         self.out_specs = out_specs
         self.n_plan_out = sum(1 for spec in out_specs if spec[0] == "plan")
-        self.in_args = (RtDlPtrArg * max(1, n_in))()
+        self.in_args = (RtDlPtrArg * max(1, self.n_plan_in))()
         for i in range(n_in):
             self.in_args[i].numel = in_numels[i]
             self.in_args[i].dtype = in_dtypes[i]
             self.in_args[i].flags = 0
+        for i, tensor in enumerate(self.constant_inputs, start=n_in):
+            self.in_args[i] = RtDlPtrArg(tensor.data_ptr(), tensor.numel(), TORCH_TO_RT_DTYPE[tensor.dtype], RT_DLPACK_ARG_STATIC)
         self.out_args = (RtDlPtrArg * max(1, self.n_plan_out))()
 
         # Pre-compute 256B-aligned output slab layout grouped by dtype (1 as_strided per output, 0 slices!).
@@ -2036,20 +2068,26 @@ class _CompiledBucket:
                     results.append(t_args[src_i].reshape(shape))
 
         if self.plan_id is not None and self.n_plan_out > 0:
-            cu_stream = torch._C._cuda_getCurrentRawStream(self.dev_idx)
+            if self.constant_inputs:
+                stream = torch.cuda.current_stream(self.dev_idx)
+                for tensor in self.constant_inputs:
+                    tensor.record_stream(stream)
+                cu_stream = stream.cuda_stream
+            else:
+                cu_stream = torch._C._cuda_getCurrentRawStream(self.dev_idx)
             if self._calls <= 1:
                 # Release idle PyTorch CachingAllocator blocks before first-run CUDA Graph capture.
                 if torch.cuda.memory_reserved(self.dev_idx) - torch.cuda.memory_allocated(self.dev_idx) > (256 << 20):
                     torch.cuda.empty_cache()
             try:
                 self.sess.run_plan_ptrs(
-                    self.plan_id, cu_stream, in_arr, self.n_in, out_arr, self.n_plan_out, self.run_flags
+                    self.plan_id, cu_stream, in_arr, self.n_plan_in, out_arr, self.n_plan_out, self.run_flags
                 )
             except RuntimeError as exc:
                 if "ERR_OOM" in str(exc) or "allocation failed" in str(exc):
                     torch.cuda.empty_cache()
                     self.sess.run_plan_ptrs(
-                        self.plan_id, cu_stream, in_arr, self.n_in, out_arr, self.n_plan_out, self.run_flags
+                        self.plan_id, cu_stream, in_arr, self.n_plan_in, out_arr, self.n_plan_out, self.run_flags
                     )
                 else:
                     raise
@@ -2067,6 +2105,7 @@ class AlienSubgraphModule(torch.nn.Module):
         self._last_bucket: Optional[_CompiledBucket] = None
         self._last_n_in: int = -1
         self._eager_fallback = False
+        self._has_hstu = any(_is_plan_hstu(n) for n in gm.graph.nodes if n.op == "call_function")
         _GLOBAL_STATS["subgraphs_compiled"] += 1
 
     def _compile_bucket(self, args: Tuple[Any, ...]) -> _CompiledBucket:
@@ -2210,8 +2249,14 @@ class AlienSubgraphModule(torch.nn.Module):
                     out_specs.append(("input", in_i, pt.shape, pt.dtype))
                 elif not in_need_contig[in_i]:
                     out_specs.append(("view", in_i, pt.shape, pt.strides, pt.offset))
+                elif pt.shape == in_shapes[in_i] and pt.is_contiguous and pt.numel == in_numels[in_i]:
+                    # An identity on a normalized input is still an alias of
+                    # the actual input, not an allocation produced by the plan.
+                    out_specs.append(("view", in_i, pt.shape, in_strides[in_i], 0))
                 else:
                     cpt = pb.ensure_contiguous(pt)
+                    if cpt.ref.startswith("p:"):
+                        cpt = pb.clone_tensor(cpt)
                     reg_i = int(cpt.ref[2:])
                     if reg_i in reg_to_res_idx:
                         out_specs.append(("plan_alias", reg_to_res_idx[reg_i], cpt.shape, cpt.strides, 0))
@@ -2253,6 +2298,7 @@ class AlienSubgraphModule(torch.nn.Module):
             in_need_contig=in_need_contig,
             in_is_param=in_is_param,
             out_specs=out_specs,
+            constant_inputs=pb.constant_inputs,
             enable_cgraph=self.cfg.enable_cgraph,
             dev_idx=dev_idx,
         )
@@ -2263,6 +2309,19 @@ class AlienSubgraphModule(torch.nn.Module):
     def forward(self, *args: Any) -> Any:
         if self._eager_fallback or not args:
             return self.gm(*args)
+        # The plan binds raw pointers, which cannot encode PyTorch's lazy neg bit.
+        # The standalone HSTU adapter resolves it without changing input aliases.
+        if self._has_hstu and any(isinstance(a, torch.Tensor) and a.is_neg() for a in args):
+            return self.gm(*args)
+        # External capture must not use Alien's pooled runtime or publish a
+        # bucket containing graph-private constants. The eager adapter uses
+        # PyTorch kernels in that case, for both cold and warmed buckets.
+        if self._has_hstu:
+            first_tensor = next((a for a in args if isinstance(a, torch.Tensor)), None)
+            if first_tensor is not None and first_tensor.is_cuda:
+                with torch.cuda.device(first_tensor.device):
+                    if torch.cuda.is_current_stream_capturing():
+                        return self.gm(*args)
         b = self._last_bucket
         if b is not None and len(args) == self._last_n_in:
             ok = True
@@ -2754,6 +2813,438 @@ def _rewrite_triton_wrappers(fused_gm: fx.GraphModule) -> None:
         fused_gm.graph.erase_node(node)
 
 
+def _is_plan_hstu(node):
+    return (node.target in (_DENSE_ATTENTION, _DENSE_ATTENTION_BACKWARD)
+            and type(node.args[-2]) is int and node.args[-2] >= 2 and node.args[-1] == 1)
+
+
+def _lower_hstu_in_plan(pb, node, env):
+    backward = node.target is _DENSE_ATTENTION_BACKWARD
+    scale, norm, mode, norm_at = node.args[-4:]
+    q, k, v = (env[n] for n in node.args[int(backward):int(backward) + 3])
+    b, h, lq, d = q.shape
+    _, hk, lk, _ = k.shape
+
+    def pack(t):
+        b, h, l, d = t.shape
+        sb, sh, sl, sd = t.strides
+        p = PlanTensor(t.ref, (b, l, h, d), (sb, sl, sh, sd), t.offset, t.dtype)
+        p = _jagged.pack_plan_bf16(pb, p)
+        return PlanTensor(p.ref, (b * l, h, d), (h * d, d, 1), p.offset, p.dtype)
+
+    def unpack(t):
+        _, ht, d = t.shape
+        l = t.shape[0] // b
+        return PlanTensor(t.ref, (b, ht, l, d), (l * ht * d, d, ht * d, 1), t.offset, t.dtype)
+
+    def offsets(l):
+        key = (b, l)
+        if key not in pb.jagged_offsets:
+            device = torch.device("cuda", pb.sess.device_id)
+            with torch.cuda.device(device):
+                pb.jagged_offsets[key] = pb.constant_input(_jagged._offsets(b, l, device))
+        return pb.jagged_offsets[key]
+
+    pq, pk, pv = (pack(t) for t in (q, k, v))
+    cuq, cuk = offsets(lq), offsets(lk)
+    args = (pq, pk, pv)
+    if backward:
+        args += (pack(env[node.args[0]]), pq, env[node.args[5]])
+    outputs = _jagged.emit_attention(pb, (*args, cuq, cuk), b, h, hk, lq, lk, d,
+                                     scale, norm, mode, norm_at, backward)
+    if backward:
+        return tuple(unpack(t) for t in outputs)
+    return unpack(outputs[0]), outputs[1]
+
+
+# ---------------------------------------------------------------------------
+# Dense attention recognition and jagged custom-op lowering.
+# ---------------------------------------------------------------------------
+
+_SDPA = torch.nn.functional.scaled_dot_product_attention
+_FLASH = aten._scaled_dot_product_flash_attention.default
+_EFFICIENT = aten._scaled_dot_product_efficient_attention.default
+_FLASH_BWD = aten._scaled_dot_product_flash_attention_backward.default
+_EFFICIENT_BWD = aten._scaled_dot_product_efficient_attention_backward.default
+_MATMUL = (operator.matmul, torch.matmul, aten.matmul.default, "matmul")
+_MUL = (operator.mul, torch.mul, aten.mul.Tensor, aten.mul.Scalar, "mul")
+
+
+def _fx_value(arg):
+    if isinstance(arg, fx.Node):
+        return arg.meta.get("val", arg.meta.get("example_value"))
+    return arg
+
+
+def _static_tensor(arg, rank, dtype=None):
+    t = _fx_value(arg)
+    if (isinstance(t, torch.Tensor) and t.ndim == rank and t.layout == torch.strided
+            and t.is_cuda and (dtype is None or t.dtype == dtype)
+            and all(type(s) is int and s > 0 for s in t.shape)):
+        return t
+    return None
+
+
+def _attention_shape(q, k, v, causal, gqa):
+    q, k, v = (_static_tensor(x, 4, torch.bfloat16) for x in (q, k, v))
+    if q is None or k is None or v is None or not (q.device == k.device == v.device):
+        return None
+    b, h, l, d = q.shape
+    bk, hk, lk, dk = k.shape
+    if (d not in (32, 64, 128) or d != dk or k.shape != v.shape or b != bk
+            or (causal and l != lk) or (h != hk and (not gqa or h % hk))
+            or b * max(l, lk) >= 2 ** 31 or b * h >= 2 ** 31 or (max(l, lk) + 31) // 32 > 65535
+            or not _supports_jagged_ptx(q.device)):
+        return None
+    return q.shape
+
+
+def _supports_jagged_ptx(device):
+    return torch.version.hip is None and torch.cuda.get_device_capability(device) >= (8, 0)
+
+
+def _float32_literal(x):
+    return type(x) in (float, int) and -3.402823466e38 <= x <= 3.402823466e38
+
+
+def _bind_fx(n, names, defaults=()):
+    values = dict(defaults)
+    if len(n.args) > len(names) or any(k not in names for k in n.kwargs):
+        return None
+    values.update(n.kwargs)
+    values.update(zip(names, n.args))
+    return tuple(values.get(name) for name in names)
+
+
+def _op_args(n):
+    schema_args = n.target._schema.arguments
+    return _bind_fx(n, [a.name for a in schema_args],
+                    [(a.name, a.default_value) for a in schema_args if a.has_default_value()])
+
+
+def _call(n, targets):
+    return isinstance(n, fx.Node) and n.op in ("call_function", "call_method") and n.target in targets
+
+
+def _unscale(n):
+    if _call(n, _MUL) and len(n.args) == 2 and not n.kwargs:
+        a, b = n.args
+        if isinstance(a, fx.Node) and _float32_literal(b):
+            return a, float(b), True
+        if isinstance(b, fx.Node) and _float32_literal(a):
+            return b, float(a), True
+    return n, 1.0, False
+
+
+def _causal_tril_mask(mask, q, k):
+    # Only fuse a mask whose values are proved by the graph, not a mask input
+    # that happened to be triangular in an example or on one iteration.
+    if not _call(mask, (torch.tril, aten.tril.default, "tril")):
+        return False
+    args = _bind_fx(mask, ("input", "diagonal"), (("diagonal", 0),))
+    if not args or type(args[1]) is not int or args[1] != 0:
+        return False
+    base = args[0]
+    if not _call(base, (torch.ones, aten.ones.default)):
+        return False
+    t = _fx_value(base)
+    return (isinstance(t, torch.Tensor) and t.dtype == torch.bool
+            and t.device == q.device and 2 <= t.ndim <= q.ndim
+            and all(type(s) is int and s == 1 for s in t.shape[:-2])
+            and tuple(t.shape[-2:]) == (q.shape[2], k.shape[2]))
+
+
+def _match_hstu(node):
+    mm, norm, post = _unscale(node)
+    if not _call(mm, _MATMUL) or len(mm.args) != 2 or mm.kwargs:
+        return None
+    if post and len(mm.users) > 1:
+        # Leave the scalar multiply in FX if the unscaled matmul is also live.
+        return None
+    p, v = mm.args
+    p, pre_norm, pre = _unscale(p)
+    if pre and post:
+        return None
+    mask = None
+    if _call(p, (torch.where, aten.where.ScalarOther)):
+        if len(p.args) != 3 or p.kwargs or type(p.args[2]) not in (int, float) or p.args[2] != 0:
+            return None
+        mask, p, _ = p.args
+    if not _call(p, (torch.nn.functional.silu, aten.silu.default)) or len(p.args) != 1:
+        return None
+    if set(p.kwargs) - {"inplace"} or p.kwargs.get("inplace", False) is not False:
+        return None
+    mm_qk, scale, _ = _unscale(p.args[0])
+    if not _call(mm_qk, _MATMUL) or len(mm_qk.args) != 2 or mm_qk.kwargs:
+        return None
+    q, kt = mm_qk.args
+    if not _call(kt, ("transpose", torch.transpose, aten.transpose.int)) or len(kt.args) != 3 or kt.kwargs:
+        return None
+    k, a, b = kt.args
+    if type(a) is not int or type(b) is not int or {a, b} not in ({-2, -1}, {2, 3}, {2, -1}, {-2, 3}):
+        return None
+    if _attention_shape(q, k, v, mask is not None, False) is None:
+        return None
+    if any(_static_tensor(x, 4, torch.bfloat16) is None for x in (node, mm_qk, mm)):
+        return None
+    if mask is not None and not _causal_tril_mask(mask, _fx_value(q), _fx_value(k)):
+        return None
+    return q, k, v, scale, pre_norm if pre else norm, 2 + (mask is not None), 2 if post else 1
+
+
+def _aten_lse(lse, shape):
+    if not math.prod(shape):
+        return lse.new_empty(shape)
+    b, h, padded = shape
+    l = lse.shape[1] // b
+    lse = lse.view(h, b, l).transpose(0, 1)
+    return torch.nn.functional.pad(lse, (0, padded - l), value=float("inf")).contiguous()
+
+
+def _aten_out_layout(out, stride):
+    if out.stride() == stride:
+        return out
+    return torch.empty_strided(out.shape, stride, dtype=out.dtype, device=out.device).copy_(out)
+
+
+def _is_static_bf16_layout(val):
+    return (isinstance(val, torch.Tensor) and val.dtype == torch.bfloat16
+            and all(type(s) is int for s in val.stride()))
+
+
+def _preserve_required_attention_layout(gm, original, out):
+    # Pointwise operations and casts may propagate strides to later consumers.
+    # Preserve eager layout rather than trying to enumerate such operations.
+    return gm.graph.call_function(_aten_out_layout, (out, tuple(_fx_value(original).stride())))
+
+
+_INPLACE_OPERATORS = {
+    "iadd", "iand", "iconcat", "ifloordiv", "ilshift", "imatmul", "imod", "imul",
+    "ior", "ipow", "irshift", "isub", "itruediv", "ixor", "setitem", "delitem",
+}
+
+
+def _has_mutating_op(gm):
+    for n in gm.graph.nodes:
+        if n.op == "call_module":
+            return True
+        if n.op == "call_method" and (
+            n.target in {f"__{name}__" for name in _INPLACE_OPERATORS}
+            or n.target.endswith("_") and not n.target.endswith("__")
+        ):
+            return True
+        if n.op == "call_function":
+            schema = getattr(n.target, "_schema", None)
+            name = getattr(n.target, "__name__", "")
+            if (getattr(schema, "is_mutable", False) or name.strip("_") in _INPLACE_OPERATORS
+                    or (name.endswith("_") and not name.endswith("__"))
+                    or n.kwargs.get("inplace") is not None and n.kwargs["inplace"] is not False
+                    or n.kwargs.get("out") is not None):
+                return True
+            if getattr(n.target, "__module__", None) == "torch.nn.functional" and schema is None:
+                # Catch optional positional inplace arguments before functionalization.
+                try:
+                    signature = inspect.signature(n.target)
+                except (ValueError, TypeError):
+                    continue
+                if "inplace" in signature.parameters:
+                    bound = signature.bind_partial(*n.args, **n.kwargs)
+                    if bound.arguments.get("inplace", False) is not False:
+                        return True
+    return False
+
+
+def _rewrite_attention_forward(gm, explicit_only=False):
+    """Replace eligible Dynamo nodes before AOT so autograd saves the fused LSE.
+
+    The ATen fused variants expose backend-specific auxiliary outputs. We only
+    rewrite when every observable tuple projection is output or LSE; debug,
+    RNG and variable-length metadata are left with their native producer.
+    """
+    # Dynamo graphs precede functionalization. A matched value may have been
+    # mutated through an alias, and dead-code elimination must keep side effects.
+    if not explicit_only and _has_mutating_op(gm):
+        return False
+    changed = False
+    for n in reversed(list(gm.graph.nodes)):
+        if not n.users:
+            continue
+        t = n.target
+        users = None
+        if n.op == "call_function" and t in (_SDPA, aten.scaled_dot_product_attention.default):
+            if explicit_only:
+                continue
+            args = _bind_fx(n, ("query", "key", "value", "attn_mask", "dropout_p", "is_causal", "scale", "enable_gqa"),
+                            (("dropout_p", 0.), ("is_causal", False), ("enable_gqa", False)))
+            if args is None:
+                continue
+            q, k, v, mask, drop, causal, scale, gqa = args
+            if mask is not None:
+                continue
+        elif n.op == "call_function" and t in (_FLASH, _EFFICIENT):
+            users = [u for u in n.users if u.users]
+            if not users or any(u.op != "call_function" or u.target is not operator.getitem
+                                or len(u.args) != 2 or u.args[1] not in (0, 1) for u in users):
+                continue
+            if t is _FLASH:
+                q, k, v, drop, causal, debug, scale = _op_args(n)
+                if debug is not False:
+                    continue
+            else:
+                q, k, v, bias, compute_lse, drop, causal, scale = _op_args(n)
+                if bias is not None or type(compute_lse) is not bool or (torch.is_grad_enabled() and not compute_lse):
+                    continue
+            gqa = True
+        elif not explicit_only:
+            matched = _match_hstu(n)
+            if matched is None or not _is_static_bf16_layout(_fx_value(n)):
+                continue
+            # Match outer multiplication first (reverse topological order).
+            with gm.graph.inserting_before(n):
+                fused = gm.graph.call_function(_DENSE_ATTENTION, matched)
+                out = gm.graph.call_function(operator.getitem, (fused, 0))
+                out = _preserve_required_attention_layout(gm, n, out)
+            n.replace_all_uses_with(out)
+            out.meta = dict(n.meta)
+            gm.graph.erase_node(n)
+            _GLOBAL_STATS["hstu_fused"] += 1
+            changed = True
+            continue
+        else:
+            continue
+        if type(causal) is not bool or type(gqa) is not bool or not _float32_literal(drop) or drop != 0:
+            continue
+        shape = _attention_shape(q, k, v, causal, gqa)
+        if shape is None or (scale is not None and not _float32_literal(scale)):
+            continue
+        b, h, l, d = shape
+        if users is None:
+            try:
+                min_seq = int(os.environ.get("ALIEN_JAGGED_SDPA_MIN_SEQ", "256"))
+            except ValueError:
+                min_seq = 256
+            if l < min_seq:
+                continue
+        val = _fx_value(n)
+        if users is not None:
+            if not isinstance(val, (tuple, list)) or len(val) < 2 or not isinstance(val[1], torch.Tensor):
+                continue
+            lse_shape = tuple(val[1].shape)
+            if not all(type(s) is int for s in lse_shape):
+                continue
+            if math.prod(lse_shape) and (len(lse_shape) != 3 or lse_shape[:2] != (b, h) or lse_shape[2] < l):
+                continue
+        out_val = val if users is None else val[0]
+        if not _is_static_bf16_layout(out_val):
+            continue
+        with gm.graph.inserting_before(n):
+            fused = gm.graph.call_function(_DENSE_ATTENTION,
+                                           (q, k, v, d ** -0.5 if scale is None else float(scale), 1., int(causal), 0))
+            out = gm.graph.call_function(operator.getitem, (fused, 0))
+            if users is not None:
+                out = gm.graph.call_function(_aten_out_layout, (out, tuple(val[0].stride())))
+                lse = gm.graph.call_function(operator.getitem, (fused, 1))
+                lse = gm.graph.call_function(_aten_lse, (lse, lse_shape))
+            else:
+                out = _preserve_required_attention_layout(gm, n, out)
+        if users is None:
+            n.replace_all_uses_with(out)
+            out.meta = dict(n.meta)
+        else:
+            for u in users:
+                u.replace_all_uses_with(out if u.args[1] == 0 else lse)
+                (out if u.args[1] == 0 else lse).meta = dict(u.meta)
+        _GLOBAL_STATS["sdpa_fused"] += 1
+        changed = True
+    if changed:
+        gm.graph.eliminate_dead_code()
+        gm.graph.lint()
+        gm.recompile()
+    return changed
+
+
+def _aten_attention_backward(grad, q, k, v, out, lse, scale, causal, layouts):
+    b, h, l, _ = q.shape
+    packed_lse = lse[..., :l].transpose(0, 1).contiguous().view(h, b * l)
+    grads = _jagged.attention_backward(grad, q, k, v, out, packed_lse, scale, 1., int(causal), 0)
+    return tuple(_aten_out_layout(g, stride) if stride is not None else None
+                 for g, stride in zip(grads, layouts)) + (None,) * (len(layouts) - len(grads))
+
+
+def _lower_jagged_ops(gm):
+    _rewrite_attention_forward(gm, explicit_only=True)
+    changed = False
+    for n in gm.graph.nodes:
+        if n.op != "call_function":
+            continue
+        if n.target is _DENSE_ATTENTION:
+            if not _is_plan_hstu(n):
+                n.target = _jagged.attention_forward
+                changed = True
+        elif n.target is _DENSE_ATTENTION_BACKWARD:
+            if not _is_plan_hstu(n):
+                n.target = _jagged.attention_backward
+                changed = True
+            _GLOBAL_STATS["jagged_attention_backward"] += 1
+        elif n.target in (_FLASH_BWD, _EFFICIENT_BWD):
+            if n.target is _FLASH_BWD:
+                grad, q, k, v, out, lse, cq, ck, mq, mk, drop, causal, _, _, scale = _op_args(n)
+                if cq is not None or ck is not None or type(mq) is not int or type(mk) is not int:
+                    continue
+                mask = None
+            else:
+                grad, q, k, v, bias, out, lse, _, _, drop, mask, causal, scale = _op_args(n)
+                if bias is not None or not isinstance(mask, (list, tuple)) or len(mask) != 4 or any(type(m) is not bool for m in mask) or mask[3]:
+                    continue
+                mask = tuple(mask)
+            if type(causal) is not bool or not _float32_literal(drop) or drop != 0:
+                continue
+            shape = _attention_shape(q, k, v, causal, True)
+            stat, do, o = _static_tensor(lse, 3, torch.float32), _static_tensor(grad, 4, torch.bfloat16), _static_tensor(out, 4, torch.bfloat16)
+            if (shape is None or stat is None or do is None or o is None or do.shape != shape or o.shape != shape
+                    or stat.shape[:2] != shape[:2] or stat.shape[2] < shape[2]
+                    or not (stat.device == do.device == o.device == _fx_value(q).device)
+                    or (scale is not None and not _float32_literal(scale))):
+                continue
+            if n.target is _FLASH_BWD and (mq != shape[2] or mk != _fx_value(k).shape[2]):
+                continue
+            vals = _fx_value(n)
+            expected = (shape, _fx_value(k).shape, _fx_value(v).shape)
+            if (not isinstance(vals, (tuple, list)) or len(vals) != (3 if mask is None else 4)
+                    or (len(vals) == 4 and vals[3] is not None)
+                    or any(t is not None and (not isinstance(t, torch.Tensor)
+                           or t.shape != s or not all(type(x) is int for x in t.stride()))
+                           for t, s in zip(vals, expected))):
+                continue
+            layouts = tuple(tuple(t.stride()) if t is not None else None for t in vals)
+            n.target = _aten_attention_backward
+            n.args = (grad, q, k, v, out, lse, shape[3] ** -0.5 if scale is None else float(scale), causal, layouts)
+            n.kwargs = {}
+            _GLOBAL_STATS["jagged_attention_backward"] += 1
+            changed = True
+        elif n.target is _JAGGED_DENSE_BMM:
+            x, y, offsets, max_len = _op_args(n)
+            xv, yv, ov = _static_tensor(x, 2, torch.bfloat16), _static_tensor(y, 3, torch.bfloat16), _static_tensor(offsets, 1)
+            if (xv is None or yv is None or ov is None or ov.dtype not in (torch.int32, torch.int64)
+                    or not (xv.device == yv.device == ov.device) or xv.shape[1] != yv.shape[1]
+                    or ov.numel() != yv.shape[0] + 1 or xv.shape[0] >= 2 ** 31
+                    or type(max_len) is not int or not (0 < max_len < 2 ** 31)
+                    or not _supports_jagged_ptx(xv.device)):
+                continue
+            grid = _jagged.ptx.jagged_dense_bmm_grid(yv.shape[0], max_len, yv.shape[2])
+            if grid[0] >= 2 ** 31 or grid[1] > 65535:
+                continue
+            n.target = _jagged.fused_jagged_bmm
+            n.args = (x, y, offsets, max_len)
+            n.kwargs = {}
+            _GLOBAL_STATS["jagged_bmm_fused"] += 1
+            changed = True
+    if changed:
+        gm.graph.eliminate_dead_code()
+        gm.graph.lint()
+        gm.recompile()
+
+
 def _compile_fx_partitioned(gm: fx.GraphModule, example_inputs: Sequence[Any], cfg: AlienBackendConfig) -> fx.GraphModule:
     # Only partition if at least one CUDA tensor exists in the graph.
     has_cuda = any(isinstance(x, torch.Tensor) and x.is_cuda for x in example_inputs)
@@ -2818,6 +3309,9 @@ def _compile_fx_partitioned(gm: fx.GraphModule, example_inputs: Sequence[Any], c
             gm.graph.eliminate_dead_code()
             gm.recompile()
 
+    if cfg.enable_jagged_fusion:
+        _lower_jagged_ops(gm)
+
     part = CapabilityBasedPartitioner(
         gm,
         AlienOperatorSupport(),
@@ -2880,17 +3374,15 @@ def alien_backend(
         ),
         verbose=bool(opts.get("verbose", os.environ.get("ALIEN_TORCH_VERBOSE", "0") == "1")),
         debug_fallback_raise=bool(opts.get("debug_fallback_raise", os.environ.get("ALIEN_TORCH_RAISE", "0") == "1")),
+        enable_jagged_fusion=bool(opts.get("enable_jagged_fusion", os.environ.get("ALIEN_TORCH_JAGGED", "1") != "0")),
     )
 
     decomps = _build_decompositions()
 
-    def _has_mutating_op(g: fx.GraphModule) -> bool:
-        for gn in g.graph.nodes:
-            if gn.op == "call_function":
-                schema = getattr(gn.target, "_schema", None)
-                if schema is not None and getattr(schema, "is_mutable", False):
-                    return True
-        return False
+    rewrote_attention = cfg.enable_jagged_fusion and _rewrite_attention_forward(gm)
+    use_aot_attention = rewrote_attention or (cfg.enable_jagged_fusion and any(
+        n.op == "call_function" and n.target in (_FLASH_BWD, _EFFICIENT_BWD) for n in gm.graph.nodes
+    ))
 
     # Fast inference path: bypass AOTAutograd wrapper overhead under torch.no_grad() / inference_mode().
     # Uses tracing_mode="fake" so caller example_inputs and module buffers are never mutated, and
@@ -2905,6 +3397,7 @@ def alien_backend(
 
     if (
         not torch.is_grad_enabled()
+        and not use_aot_attention  # Keep custom-op fake layout and saved-statistic contracts in AOT.
         and os.environ.get("ALIEN_TORCH_FORCE_AOT", "0") != "1"
         and not _has_symint(example_inputs)
     ):
@@ -2962,6 +3455,7 @@ def compile_static(
         enable_min_cut_remat=False,
         verbose=bool(opts.get("verbose", os.environ.get("ALIEN_TORCH_VERBOSE", "0") == "1")),
         debug_fallback_raise=bool(opts.get("debug_fallback_raise", os.environ.get("ALIEN_TORCH_RAISE", "0") == "1")),
+        enable_jagged_fusion=bool(opts.get("enable_jagged_fusion", os.environ.get("ALIEN_TORCH_JAGGED", "1") != "0")),
     )
     if getattr(mod, "training", False):
         raise ValueError("compile_static requires an eval-mode module (call mod.eval() first)")

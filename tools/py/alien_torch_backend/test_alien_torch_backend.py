@@ -517,10 +517,16 @@ def test_zero_copy_eager_pool_and_slice_scatter() -> None:
     h_out2_buf = torch.empty(32, 32, device=dev, dtype=torch.float32)
     ref_op0 = h_b_buf + h_b_buf
     ref_op1 = ref_op0 + h_a_buf
-    h_a = sess.wrap_cuda(h_a_buf)
-    # op0 writes output 0 (aliased to h:A); op1 reads h:A after op0. Direct-output on op0 would clobber h:A!
-    h_plan = sess.compile_plan(f"INPUTS 1;OUTPUTS 2 0 1;NOPS 2;EW_BINARY add p:0 p:0;EW_BINARY add r:0 h:{h_a}")
+    h_a = ctypes.c_uint64(0)
+    assert sess.lib.alien_ml_dlpack_wrap_cuda(
+        sess.handle, TORCH_TO_RT_DTYPE[h_a_buf.dtype], h_a_buf.data_ptr(), h_a_buf.numel(), ctypes.byref(h_a)
+    ) == 0
+    h_plan = None
     try:
+        # op0 writes output 0 (aliased to h:A); op1 must still read the original h:A.
+        h_plan = sess.create_plan(
+            f"INPUTS 1;OUTPUTS 2 0 1;NOPS 2;EW_BINARY add p:0 p:0;EW_BINARY add r:0 h:{h_a.value}"
+        )
         h_in = (RtDlPtrArg * 1)()
         h_in[0] = RtDlPtrArg(h_b_buf.data_ptr(), h_b_buf.numel(), TORCH_TO_RT_DTYPE[torch.float32], 0)
         h_out = (RtDlPtrArg * 2)()
@@ -531,8 +537,9 @@ def test_zero_copy_eager_pool_and_slice_scatter() -> None:
         assert (h_a_buf - ref_op0).abs().max().item() < 1e-5
         assert (h_out2_buf - ref_op1).abs().max().item() < 1e-5
     finally:
-        sess.free_plan(h_plan)
-        sess.free_handle(h_a)
+        if h_plan is not None:
+            sess.free_plan(h_plan)
+        assert sess.lib.alien_ml_ffi_free(sess.handle, h_a.value) == 0
 
     print("[PASS] test_zero_copy_eager_pool_and_slice_scatter")
 
@@ -948,6 +955,278 @@ def test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap() -> None:
     print("[PASS] test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap")
 
 
+def _check_attention_parity(got, ref):
+    g, r = got.float(), ref.float()
+    cos = F.cosine_similarity(g.flatten(), r.flatten(), dim=0).item()
+    err = (g - r).abs().max().item()
+    assert cos > 0.999 and err < 0.03, (cos, err)
+    return cos, err
+
+
+def test_fused_jagged_attention_autograd() -> None:
+    torch.manual_seed(21)
+    prev_min_seq = os.environ.get("ALIEN_JAGGED_SDPA_MIN_SEQ")
+    os.environ["ALIEN_JAGGED_SDPA_MIN_SEQ"] = "1"
+    try:
+      for d in (32, 64, 128):
+        for mode in ("sdpa_full", "sdpa_causal_gqa", "hstu_full", "hstu_causal"):
+            torch._dynamo.reset()
+            atb.reset_stats()
+            inputs = tuple(
+                (torch.randn(2, h, 37, d, device="cuda") * 0.5).to(torch.bfloat16).requires_grad_()
+                for h in ((4, 2, 2) if mode == "sdpa_causal_gqa" else (4, 4, 4))
+            )
+
+            def run(q, k, v):
+                if mode.startswith("sdpa"):
+                    return F.scaled_dot_product_attention(q, k, v, is_causal=mode == "sdpa_causal_gqa",
+                                                          enable_gqa=mode == "sdpa_causal_gqa", scale=0.17)
+                p = F.silu((q @ k.transpose(-1, -2)) * 0.17)
+                if mode == "hstu_causal":
+                    visible = torch.ones((37, 37), device=q.device, dtype=torch.bool).tril()
+                    p = torch.where(visible, p, 0.0)
+                    return (p @ v) * (1.0 / 37)
+                return (p * (1.0 / 37)) @ v
+
+            fn = torch.compile(run, backend="alien", fullgraph=True, dynamic=False,
+                               options={"debug_fallback_raise": True})
+            ref, got = run(*inputs), fn(*inputs)
+            assert got.stride() == ref.stride(), (mode, got.stride(), ref.stride())
+            grad = torch.randn_like(ref) * 0.5
+            rg, gg = (torch.autograd.grad(out, inputs, grad) for out in (ref, got))
+            metrics = [_check_attention_parity(g, r) for g, r in zip((got, *gg), (ref, *rg))]
+            again = torch.autograd.grad(fn(*inputs), inputs, grad)
+            assert all(torch.equal(a, b) for a, b in zip(gg, again)), mode
+            stats = atb.get_stats()
+            assert stats["fallbacks"] == 0 and stats["jagged_attention_backward"] == 1, stats
+            assert stats["sdpa_fused" if mode.startswith("sdpa") else "hstu_fused"] == 1, stats
+            print(f"[PASS] attention {mode} D={d}: min_cos={min(x[0] for x in metrics):.8f} "
+                  f"max_err={max(x[1] for x in metrics):.8f}", flush=True)
+    finally:
+        if prev_min_seq is None:
+            os.environ.pop("ALIEN_JAGGED_SDPA_MIN_SEQ", None)
+        else:
+            os.environ["ALIEN_JAGGED_SDPA_MIN_SEQ"] = prev_min_seq
+
+
+def test_fused_jagged_aten_lse_and_bmm() -> None:
+    torch.manual_seed(38)
+    a = torch.ops.aten
+    q, k, v = tuple((torch.randn(2, 4, 29, 64, device="cuda") * 0.5).bfloat16().requires_grad_()
+                    for _ in range(3))
+    for flash in (True, False):
+        atb.reset_stats()
+
+        def run(q, k, v):
+            if flash:
+                out, lse, *_ = a._scaled_dot_product_flash_attention.default(q, k, v, is_causal=True)
+            else:
+                out, lse, *_ = a._scaled_dot_product_efficient_attention.default(q, k, v, None, True)
+            return out, lse
+
+        ref, lse = run(q, k, v)
+        got, got_lse = torch.compile(run, backend="alien", fullgraph=True)(q, k, v)
+        assert lse.shape == got_lse.shape and ref.stride() == got.stride()
+        torch.testing.assert_close(got_lse[..., :29], lse[..., :29], atol=2e-5, rtol=2e-5)
+        grad = torch.randn_like(ref) * 0.5
+        metrics = [_check_attention_parity(got, ref)]
+        metrics.extend(_check_attention_parity(g, r) for g, r in zip(
+            torch.autograd.grad(got, (q, k, v), grad), torch.autograd.grad(ref, (q, k, v), grad),
+        ))
+        stats = atb.get_stats()
+        assert stats["sdpa_fused"] == stats["jagged_attention_backward"] == 1 and stats["fallbacks"] == 0, stats
+        print(f"[PASS] ATen {'flash' if flash else 'efficient'} LSE and autograd: "
+              f"min_cos={min(x[0] for x in metrics):.8f} max_err={max(x[1] for x in metrics):.8f}", flush=True)
+
+        def direct_backward(grad, q, k, v, out, lse, seed, offset):
+            if flash:
+                return a._scaled_dot_product_flash_attention_backward.default(
+                    grad, q, k, v, out, lse, None, None, 29, 29, 0., True, seed, offset,
+                )
+            return a._scaled_dot_product_efficient_attention_backward.default(
+                grad, q, k, v, None, out, lse, seed, offset, 0., [True, True, True, False],
+            )[:3]
+
+        with torch.no_grad():
+            if flash:
+                raw = a._scaled_dot_product_flash_attention.default(q, k, v, is_causal=True)
+                seed, offset = raw[6:8]
+            else:
+                raw = a._scaled_dot_product_efficient_attention.default(q, k, v, None, True)
+                seed, offset = raw[2:4]
+            args = (grad, q, k, v, raw[0], raw[1], seed, offset)
+            atb.reset_stats()
+            direct = torch.compile(direct_backward, backend="alien", fullgraph=True, dynamic=False)
+            metrics = [_check_attention_parity(g, r) for g, r in zip(direct(*args), direct_backward(*args))]
+            assert atb.get_stats()["jagged_attention_backward"] == 1, atb.get_stats()
+        print(f"[PASS] direct ATen {'flash' if flash else 'efficient'} backward: "
+              f"min_cos={min(x[0] for x in metrics):.8f} max_err={max(x[1] for x in metrics):.8f}", flush=True)
+
+    atb.reset_stats()
+    x = (torch.randn(17, 32, device="cuda") * 0.5).bfloat16()
+    y = (torch.randn(3, 32, 64, device="cuda") * 0.5).bfloat16()
+    offsets = torch.tensor([0, 7, 7, 17], dtype=torch.int64, device="cuda")
+
+    def bmm(x, y, offsets):
+        return torch.ops.alien.jagged_dense_bmm.default(x, y, offsets, 10)
+
+    compiled = torch.compile(bmm, backend="alien", fullgraph=True)
+    expected = torch.cat((x[:7] @ y[0], x[7:] @ y[2]))
+    metrics = _check_attention_parity(compiled(x, y, offsets), expected)
+    stats = atb.get_stats()
+    assert stats["jagged_bmm_fused"] == 1 and stats["fallbacks"] == 0, stats
+    print(f"[PASS] jagged-dense BMM: cos={metrics[0]:.8f} max_err={metrics[1]:.8f}", flush=True)
+
+
+def test_jagged_attention_rejects_runtime_masks() -> None:
+    atb.reset_stats()
+    q = torch.randn(2, 2, 16, 32, device="cuda", dtype=torch.bfloat16)
+    mask = torch.ones((16, 16), device="cuda", dtype=torch.bool).tril()
+
+    def run(x, mask):
+        return torch.where(mask, F.silu(x @ x.transpose(-2, -1)), 0.0) @ x
+
+    compiled = torch.compile(run, backend="alien", fullgraph=True)
+    for m in (mask, ~mask):
+        torch.testing.assert_close(compiled(q, m), run(q, m), atol=0.125, rtol=0.02)
+    assert atb.get_stats()["hstu_fused"] == 0
+
+    def rank_expanding_mask(x):
+        visible = torch.ones((1, 1, 1, 16, 16), device=x.device, dtype=torch.bool).tril()
+        return torch.where(visible, F.silu(x @ x.transpose(-2, -1)), 0.0) @ x
+
+    compiled_rank_expanding = torch.compile(rank_expanding_mask, backend="alien", fullgraph=True)
+    expected = rank_expanding_mask(q)
+    got = compiled_rank_expanding(q)
+    assert got.shape == expected.shape == (1, 2, 2, 16, 32)
+    torch.testing.assert_close(got, expected, atol=0.125, rtol=0.02)
+    def mutated_mask(x):
+        visible = torch.ones((16, 16), device=x.device, dtype=torch.bool).tril()
+        visible.logical_not_()
+        return torch.where(visible, F.silu(x @ x.transpose(-2, -1)), 0.0) @ x
+
+    def mutated_scores(x):
+        p = F.silu((x @ x.transpose(-2, -1)) * 0.125)
+        p.mul_(2.0)
+        return (p * 0.0625) @ x
+
+    def augmented_scores(x):
+        p = F.silu((x @ x.transpose(-2, -1)) * 0.125)
+        alias = p
+        alias *= 2.0
+        return (p * 0.0625) @ x
+
+    def positional_inplace(x):
+        p = F.silu((x @ x.transpose(-2, -1)) * 0.125)
+        F.relu(p, True)
+        return (p * 0.0625) @ x
+
+    for f in (mutated_mask, mutated_scores, augmented_scores, positional_inplace):
+        fn = torch.compile(f, backend="alien", fullgraph=True, dynamic=False)
+        torch.testing.assert_close(fn(q * 0.25), f(q * 0.25), atol=0.002, rtol=0.02)
+    assert atb.get_stats()["hstu_fused"] == 0
+    print("[PASS] HSTU leaves runtime masks, rank-expanding masks and mutations unfused", flush=True)
+
+
+def test_jagged_lazy_negative_inputs() -> None:
+    torch.manual_seed(91)
+    x = torch.randn(17, 32, device="cuda", dtype=torch.bfloat16) * 0.25
+    y = torch.randn(3, 32, 64, device="cuda", dtype=torch.bfloat16) * 0.25
+    offsets = torch.tensor([0, 7, 7, 17], dtype=torch.int32, device="cuda")
+
+    def bmm(x, y, offsets):
+        return torch.ops.alien.jagged_dense_bmm.default(x, y, offsets, 10)
+
+    fn = torch.compile(bmm, backend="alien", fullgraph=True, dynamic=False)
+    for args in ((x, y, offsets), (torch._neg_view(x), y, offsets),
+                 (x, torch._neg_view(y), offsets), (x, y, torch._neg_view(-offsets))):
+        _check_attention_parity(fn(*args), bmm(*args))
+
+    def hstu(q, k, v):
+        return (F.silu((q @ k.transpose(-2, -1)) * 0.125) * (1.0 / 17)) @ v
+
+    q, k, v = (torch.randn(2, 4, 17, 32, device="cuda", dtype=torch.bfloat16) * 0.5 for _ in range(3))
+    fn = torch.compile(hstu, backend="alien", fullgraph=True, dynamic=False,
+                       options={"debug_fallback_raise": True})
+    for q_arg in (q, torch._neg_view(q), q):
+        _check_attention_parity(fn(q_arg, k, v), hstu(q_arg, k, v))
+    print("[PASS] jagged BMM and HSTU respect lazy negative inputs", flush=True)
+
+
+def test_jagged_attention_layout_and_autocast() -> None:
+    torch.manual_seed(39)
+    q = torch.randn(2, 4, 256, 32, device="cuda", dtype=torch.bfloat16) * 0.25
+
+    def hstu(q):
+        p = F.silu(q @ q.transpose(-2, -1)) * (1.0 / q.shape[-2])
+        out = (p @ q) * 2.0
+        return out.clone().view(-1, 32), out.chunk(2, dim=1)[0].clone()
+
+    def sdpa(q):
+        return F.scaled_dot_product_attention(q, q, q)
+
+    for func in (hstu, sdpa):
+        compiled = torch.compile(func, backend="alien", fullgraph=True, dynamic=False)
+        for amp in (False, True):
+            with torch.autocast("cuda", enabled=amp, dtype=torch.float16):
+                ref, got = func(q), compiled(q)
+            refs = ref if isinstance(ref, tuple) else (ref,)
+            gots = got if isinstance(got, tuple) else (got,)
+            for a, b in zip(refs, gots):
+                assert a.dtype == b.dtype and a.stride() == b.stride()
+                torch.testing.assert_close(a, b, atol=0.003, rtol=0.02)
+    print("[PASS] fused attention preserves eager layout and autocast dtype", flush=True)
+
+
+def test_jagged_bmm_long_backward() -> None:
+    x = torch.ones(1024, 4, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    y = torch.ones(2, 4, 8, device="cuda", dtype=torch.bfloat16, requires_grad=True)
+    offsets = torch.tensor([0, 0, 1024], device="cuda", dtype=torch.int32)
+
+    def run(x, y, offsets):
+        return torch.ops.alien.jagged_dense_bmm.default(x, y, offsets, 1024)
+
+    compiled = torch.compile(run, backend="alien", fullgraph=True, dynamic=False)
+    expected = torch.zeros_like(y)
+    expected[1].fill_(1024)
+    for fn in (run, compiled):
+        dx, dy = torch.autograd.grad(fn(x, y, offsets).sum(), (x, y))
+        torch.testing.assert_close(dx, torch.full_like(x, 8), atol=0, rtol=0)
+        torch.testing.assert_close(dy, expected, atol=0, rtol=0)
+    print("[PASS] jagged BMM dense gradient accumulates long segments accurately", flush=True)
+
+
+def test_jagged_hstu_external_cuda_graph() -> None:
+    from torch.fx.experimental.proxy_tensor import make_fx
+    from alien_torch_backend import _jagged
+    from alien_torch_backend.compiler import AlienBackendConfig, AlienSubgraphModule
+
+    q, k, v = (torch.randn(2, 4, 37, 32, device="cuda", dtype=torch.bfloat16) * 0.5 for _ in range(3))
+    scale, norm = 0.125, 1.0 / 37
+
+    def predict(q, k, v):
+        return torch.ops.alien._dense_attention.default(q, k, v, scale, norm, 2, 1)[0]
+
+    fx = make_fx(predict, tracing_mode="fake")(q, k, v)
+    subgraph = AlienSubgraphModule(fx, AlienBackendConfig(enable_cgraph=False, debug_fallback_raise=True))
+    expected = _jagged.attention_forward(q, k, v, scale, norm, 2, 1)[0]
+    stream = torch.cuda.Stream()
+    stream.wait_stream(torch.cuda.current_stream())
+    with torch.cuda.stream(stream):
+        # Warm PyTorch's cuBLAS handle/workspace, not the Alien bucket.
+        _jagged._capture_forward(q, k, v, scale, norm, 2, 1)
+    stream.synchronize()
+    for expected_buckets in (0, 1):
+        graph = torch.cuda.CUDAGraph()
+        with torch.cuda.graph(graph, stream=stream):
+            captured = subgraph(q, k, v)
+        assert len(subgraph._buckets) == expected_buckets
+        graph.replay()
+        _check_attention_parity(captured, expected)
+        _check_attention_parity(subgraph(q, k, v), expected)
+    print("[PASS] cold and warm HSTU buckets respect external CUDA capture", flush=True)
+
+
 if __name__ == "__main__":
     if not torch.cuda.is_available():
         print("[SKIP] CUDA not available")
@@ -959,4 +1238,11 @@ if __name__ == "__main__":
     test_zero_copy_eager_pool_and_slice_scatter()
     test_v3_vec_ew_rmsnorm_zero_aot_and_static()
     test_v4_smem_transpose_pad_mm_reduce_and_triton_wrap()
+    test_fused_jagged_attention_autograd()
+    test_fused_jagged_aten_lse_and_bmm()
+    test_jagged_attention_rejects_runtime_masks()
+    test_jagged_lazy_negative_inputs()
+    test_jagged_attention_layout_and_autocast()
+    test_jagged_bmm_long_backward()
+    test_jagged_hstu_external_cuda_graph()
     print("ALL ALIEN_TORCH_BACKEND OSS TESTS PASSED!")

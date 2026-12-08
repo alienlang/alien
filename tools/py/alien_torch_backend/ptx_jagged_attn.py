@@ -1352,12 +1352,18 @@ def _emit_load_tile_3d(
     return "\n".join(lines) + "\n"
 
 
+def _round_bf16(reg: str) -> str:
+    return f"  cvt.rn.bf16.f32 %h0, {reg}; cvt.f32.bf16 {reg}, %h0;"
+
+
 def emit_jagged_attn_fwd_ptx(
     dt: str = "bf16",
     head_dim: int = 64,
     arch: str = "sm_80",
     out_dt: str | None = None,
     abi: str = "plan",
+    *,
+    hstu_rounding: int = 0,
 ) -> Tuple[str, str]:
     """Fused zero-padding jagged multi-head attention forward (FlashAttention-2 + HSTU SiLU).
 
@@ -1396,6 +1402,11 @@ def emit_jagged_attn_fwd_ptx(
     hdr = _hdr(arch)
     native_fp8 = (arch == "sm_89" and dt in ("e4m3", "e5m2"))
     name = f"alien_jag_attn_fwd_{dt}_{out_dt}_d{head_dim}_{arch}"
+    # The dense BF16 expression materializes the score and each pointwise
+    # result. 1 normalizes probabilities, 2 normalizes the matmul output.
+    if hstu_rounding:
+        name += f"_hstu_round{hstu_rounding}"
+
 
     params = _ptr_params(["q", "k", "v", "cu_q", "cu_k", "out", "lse"], abi) + [
         ".param .s64 p_B", ".param .s64 p_total_q", ".param .s64 p_total_k",
@@ -1466,7 +1477,11 @@ def emit_jagged_attn_fwd_ptx(
             mask_lines.append("  setp.lt.u64 %p_kb, %rd_kc, %rd_klen;")
             mask_lines.append("  add.u64 %rd_kcp, %rd_kc, %rd_qlen;")
             for s_reg, ql_reg in [(f"%s_{nt}_{ci}", "%rd_ql0"), (f"%s_{nt}_{2 + ci}", "%rd_ql1")]:
+                if hstu_rounding:
+                    mask_lines.append(_round_bf16(s_reg))
                 mask_lines.append(f"  mul.f32 {s_reg}, {s_reg}, %f_scale;")
+                if hstu_rounding:
+                    mask_lines.append(_round_bf16(s_reg))
                 mask_lines.append(f"  setp.le.u64 %p_cm, %rd_kcp, {ql_reg};")
                 mask_lines.append("  @!%p_causal setp.eq.u32 %p_cm, 0, 0;")
                 mask_lines.append("  and.pred %p_vis, %p_kb, %p_cm;")
@@ -1521,6 +1536,9 @@ def emit_jagged_attn_fwd_ptx(
                 f"  rcp.approx.f32 %ft0, %ft0;\n"
                 f"  mul.f32 {sr}, {sr}, %ft0;"
             )
+            if hstu_rounding == 1:
+                sm_lines.append(_round_bf16(sr))
+                sm_lines.append(f"  mul.f32 {sr}, {sr}, %f_osc;")
     sm_lines.append("L_PV_START:")
 
     pv_lines: List[str] = []
@@ -1571,8 +1589,9 @@ def emit_jagged_attn_fwd_ptx(
     ep_lines.append("  mov.f32 %f_inv0, 0f00000000; mov.f32 %f_inv1, 0f00000000;")
     ep_lines.append("  @%p_l0v rcp.rn.f32 %f_inv0, %f_l0;")
     ep_lines.append("  @%p_l1v rcp.rn.f32 %f_inv1, %f_l1;")
-    ep_lines.append("  selp.f32 %f_inv0, %f_osc_eff, %f_inv0, %p_hstu;")
-    ep_lines.append("  selp.f32 %f_inv1, %f_osc_eff, %f_inv1, %p_hstu;")
+    hstu_out_scale = "0f3F800000" if hstu_rounding == 1 else "%f_osc_eff"
+    ep_lines.append(f"  selp.f32 %f_inv0, {hstu_out_scale}, %f_inv0, %p_hstu;")
+    ep_lines.append(f"  selp.f32 %f_inv1, {hstu_out_scale}, %f_inv1, %p_hstu;")
     ep_lines.append("  @!%p_hstu mul.f32 %f_inv0, %f_inv0, %f_osc_eff;")
     ep_lines.append("  @!%p_hstu mul.f32 %f_inv1, %f_inv1, %f_osc_eff;")
     ep_lines.append("  setp.eq.u32 %p_c0, %r_csub, 0;")
@@ -1608,6 +1627,8 @@ def emit_jagged_attn_fwd_ptx(
             ("%p_r1", "%rd_ob1", "%f_inv1", 2, 3),
         ]):
             ep_lines.append(f"  @!{pr} bra L_SO_{oi}_{ri};")
+            if hstu_rounding == 2:
+                ep_lines.extend(_round_bf16(f"%o_{oi}_{q}") for q in (q0, q1))
             ep_lines.append(f"  mul.f32 %o_{oi}_{q0}, %o_{oi}_{q0}, {inv_r};")
             ep_lines.append(f"  mul.f32 %o_{oi}_{q1}, %o_{oi}_{q1}, {inv_r};")
             ep_lines.append(f"  add.u32 %r_t0, %r_csub2, {d_off}; cvt.u64.u32 %rd_t0, %r_t0; add.u64 %rd_idx, {ob}, %rd_t0;")
@@ -1913,6 +1934,8 @@ def emit_jagged_attn_bwd_dq_ptx(
     arch: str = "sm_80",
     out_dt: str = "bf16",
     abi: str = "plan",
+    *,
+    hstu_rounding: int = 0,
 ) -> Tuple[str, str]:
     """Deterministic zero-atomic query-owner jagged attention backward dQ kernel (FA2 + HSTU SiLU).
 
@@ -1943,6 +1966,11 @@ def emit_jagged_attn_bwd_dq_ptx(
     hdr = _hdr(arch)
     native_fp8 = (arch == "sm_89" and dt_fwd in ("e4m3", "e5m2") and dt_grad in ("e4m3", "e5m2"))
     name = f"alien_jag_attn_bwd_dq_{dt_fwd}_{dt_grad}_{out_dt}_d{head_dim}_{arch}"
+    # The dense BF16 expression materializes the score and each pointwise
+    # result. 1 normalizes probabilities, 2 normalizes the matmul output.
+    if hstu_rounding:
+        name += f"_hstu_round{hstu_rounding}"
+
 
     params = _ptr_params(["q", "k", "v", "do", "lse", "delta", "cu_q", "cu_k", "dq"], abi) + [
         ".param .s64 p_B", ".param .s64 p_total_q", ".param .s64 p_total_k",
@@ -2007,8 +2035,14 @@ def emit_jagged_attn_bwd_dq_ptx(
             for q, ql_r, lse_r, del_r in [(ci, "%rd_ql0", "%f_lse0", "%f_del0"), (2 + ci, "%rd_ql1", "%f_lse1", "%f_del1")]:
                 sr = f"%s_{nt}_{q}"
                 dpr = f"%dp_{nt}_{q}"
+                if hstu_rounding:
+                    ds_lines.append(_round_bf16(sr))
+                    ds_lines.append(_round_bf16(dpr))
                 ds_lines.append(f"  mul.f32 {sr}, {sr}, %f_qksc;")
                 ds_lines.append(f"  mul.f32 {dpr}, {dpr}, %f_dpsc;")
+                if hstu_rounding:
+                    ds_lines.append(_round_bf16(sr))
+                    ds_lines.append(_round_bf16(dpr))
                 ds_lines.append(f"  setp.le.u64 %p_cm, %rd_kcp, {ql_r};")
                 ds_lines.append("  @!%p_causal setp.eq.u32 %p_cm, 0, 0;")
                 ds_lines.append("  and.pred %p_vis, %p_kb, %p_cm;")
@@ -2021,6 +2055,9 @@ def emit_jagged_attn_bwd_dq_ptx(
                 ds_lines.append(f"L_DSH_{nt}_{q}:")
                 ds_lines.append(f"  mul.f32 %ft0, {sr}, 0fBFB8AA3B; ex2.approx.f32 %ft0, %ft0; add.f32 %ft0, %ft0, 0f3F800000; rcp.approx.f32 %ft0, %ft0;")
                 ds_lines.append(f"  sub.f32 %ft1, 0f3F800000, %ft0; fma.rn.f32 %ft1, {sr}, %ft1, 0f3F800000; mul.f32 %ft0, %ft0, %ft1; mul.f32 {sr}, {dpr}, %ft0;")
+                if hstu_rounding:
+                    ds_lines.append(_round_bf16(sr))
+                    ds_lines.append(f"  mul.f32 {sr}, {sr}, %f_qksc;")
                 ds_lines.append(f"L_DSM_{nt}_{q}:")
                 ds_lines.append(f"  @!%p_vis mov.f32 {sr}, 0f00000000;")
 
@@ -2265,6 +2302,8 @@ def emit_jagged_attn_bwd_dkv_ptx(
     arch: str = "sm_80",
     out_dt: str = "bf16",
     abi: str = "plan",
+    *,
+    hstu_rounding: int = 0,
 ) -> Tuple[str, str]:
     """Deterministic zero-atomic key-owner jagged attention backward dK/dV kernel (FA2 + HSTU SiLU + GQA).
 
@@ -2295,6 +2334,11 @@ def emit_jagged_attn_bwd_dkv_ptx(
     hdr = _hdr(arch)
     native_fp8 = (arch == "sm_89" and dt_fwd in ("e4m3", "e5m2") and dt_grad in ("e4m3", "e5m2"))
     name = f"alien_jag_attn_bwd_dkv_{dt_fwd}_{dt_grad}_{out_dt}_d{head_dim}_{arch}"
+    # The dense BF16 expression materializes the score and each pointwise
+    # result. 1 normalizes probabilities, 2 normalizes the matmul output.
+    if hstu_rounding:
+        name += f"_hstu_round{hstu_rounding}"
+
 
     params = _ptr_params(["q", "k", "v", "do", "lse", "delta", "cu_q", "cu_k", "dk", "dv"], abi) + [
         ".param .s64 p_B", ".param .s64 p_total_q", ".param .s64 p_total_k",
@@ -2370,8 +2414,14 @@ def emit_jagged_attn_bwd_dkv_ptx(
             for q, kj_r in [(ci, "%rd_kj0"), (2 + ci, "%rd_kj1")]:
                 sr = f"%s_{nt}_{q}"
                 dpr = f"%dp_{nt}_{q}"
+                if hstu_rounding:
+                    pds_lines.append(_round_bf16(sr))
+                    pds_lines.append(_round_bf16(dpr))
                 pds_lines.append(f"  mul.f32 {sr}, {sr}, %f_qksc;")
                 pds_lines.append(f"  mul.f32 {dpr}, {dpr}, %f_dpsc;")
+                if hstu_rounding:
+                    pds_lines.append(_round_bf16(sr))
+                    pds_lines.append(_round_bf16(dpr))
                 pds_lines.append(f"  setp.le.u64 %p_cm, {kj_r}, %rd_qcp;")
                 pds_lines.append("  @!%p_causal setp.eq.u32 %p_cm, 0, 0;")
                 pds_lines.append("  and.pred %p_vis, %p_qb, %p_cm;")
@@ -2387,6 +2437,12 @@ def emit_jagged_attn_bwd_dkv_ptx(
                 pds_lines.append(f"  mul.f32 %ft0, {sr}, 0fBFB8AA3B; ex2.approx.f32 %ft0, %ft0; add.f32 %ft0, %ft0, 0f3F800000; rcp.approx.f32 %ft0, %ft0;")
                 pds_lines.append(f"  mul.f32 %ft2, {sr}, %ft0;")  # P^T = SiLU(S)
                 pds_lines.append(f"  sub.f32 %ft1, 0f3F800000, %ft0; fma.rn.f32 %ft1, {sr}, %ft1, 0f3F800000; mul.f32 %ft0, %ft0, %ft1; mul.f32 {sr}, {dpr}, %ft0;")
+                if hstu_rounding:
+                    pds_lines.append(_round_bf16(sr))
+                    pds_lines.append(f"  mul.f32 {sr}, {sr}, %f_qksc;")
+                if hstu_rounding == 1:
+                    pds_lines.append(_round_bf16("%ft2"))
+                    pds_lines.append("  mul.f32 %ft2, %ft2, %f_dpsc;")
                 pds_lines.append(f"  mov.f32 {dpr}, %ft2;")
                 pds_lines.append(f"  @!%p_vis mov.f32 {dpr}, 0f00000000; @!%p_vis mov.f32 {sr}, 0f00000000;")
                 pds_lines.append(f"L_KM_{nt}_{q}:")
@@ -2459,7 +2515,7 @@ def emit_jagged_attn_bwd_dkv_ptx(
         "  ld.param.u64 %rddk, [p_dk];",
         "  ld.param.u64 %rddv, [p_dv];",
         "  ld.param.f32 %f_dksc, [p_dk_scale];",
-        "  ld.param.f32 %f_dvsc, [p_dv_scale];",
+        "  mov.f32 %f_dvsc, 0f3F800000;" if hstu_rounding else "  ld.param.f32 %f_dvsc, [p_dv_scale];",
     ]
     if native_fp8:
         ep_lines.append("  selp.f32 %f_pinv, 0f3F800000, 0f3B800000, %p_hstu;")  # 1.0 or 1/256
