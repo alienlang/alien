@@ -4618,8 +4618,10 @@ static bool rt_cuda_scratch_ensure(RtState *st, RtCudaScratch *sc, size_t need, 
                                    char *errcode, char *errbuf, size_t errsz) {
     *fresh = false;
     if (sc->ptr && sc->bytes >= need) return true;
-    if (st->cu.is_capturing)
+    if (st->cu.is_capturing) {
+        rt_cgraph_mark_failed(st);
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "plan scratch must be reserved before capture");
+    }
     if (sc->ptr) {
         if (rt_cuda_sync(st) != CUDA_SUCCESS)
             return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_CUDA", "plan scratch sync failed");
@@ -5286,6 +5288,7 @@ static RtSlot *rt_pr_tmp_get_ctx(RtPrLtTmp *t, RtDtype dt, int64_t n, const char
     }
     size_t bytes = rt_pr_lt_tmp_bytes(dt, n);
     if (!t->sc->ptr || bytes > t->sc->bytes || t->off > t->sc->bytes - bytes) {
+        if (t->st->cu.is_capturing) rt_cgraph_mark_failed(t->st);
         if (errcode) strcpy(errcode, "ERR_CAPTURE");
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s scratch is cold; run the plan eagerly first", what);
         return NULL;
@@ -5327,6 +5330,7 @@ static bool rt_pr_cast_into_ctx(RtState *st, const RtSlot *src, RtSlot *dst, con
     if (rc == 0) {
         /* The legacy kernels use unconditional vector accesses; slots and scratch views are 256-byte aligned. */
         if (((src->dev_ptr | dst->dev_ptr) & (CUdeviceptr)15) != 0) {
+            if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
             if (errcode) strcpy(errcode, "ERR_UNSUPPORTED");
             if (errbuf && errsz > 0) snprintf(errbuf, errsz, "%s: unaligned legacy cast", what);
             return false;
@@ -5574,8 +5578,9 @@ static bool rt_cuda_op_bmm_ex(RtState *st, RtSlot *a, RtSlot *b,
 
     bool need_f32_ab = (a->dtype != b->dtype);
     bool need_f32_out = (out_dt != DT_F32) && (need_f32_ab || out_dt != a->dtype);
+    bool zero_out = (K == 0 || alpha == 0.0f);
     size_t need = 0;
-    if (bmn > 0 && K > 0 && (need_f32_ab || need_f32_out)) {
+    if (bmn > 0 && !zero_out && (need_f32_ab || need_f32_out)) {
         size_t need_a = 0, need_b = 0, need_c = 0, tmp_sum = 0;
         if ((need_f32_ab && (!rt_bmm_ex_tmp_bytes(DT_F32, bmk, &need_a) ||
                              !rt_bmm_ex_tmp_bytes(DT_F32, bkn, &need_b))) ||
@@ -5591,18 +5596,21 @@ static bool rt_cuda_op_bmm_ex(RtState *st, RtSlot *a, RtSlot *b,
     /* Allocate the output tensor first so DLPack direct-output plans can bind it. */
     int out_slot = rt_alloc_slot_ex(st, out_dt, bmn, false, out_h, errbuf, errsz);
     if (out_slot < 0) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         return rt_cuda_plan_err(errcode, NULL, 0,
                                 st->poisoned ? "ERR_SESSION_POISONED" : "ERR_OOM", "");
     }
     RtSlot *out = &st->slots[out_slot];
     if (bmn == 0) return true;
-    if (K > 0 && (rt_cublas_slots_overlap(out, a) || rt_cublas_slots_overlap(out, b))) {
+    if (rt_cublas_slots_overlap(out, a) || rt_cublas_slots_overlap(out, b)) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         rt_free_slot_idx(st, out_slot);
         *out_h = 0;
         return rt_cuda_plan_err(errcode, errbuf, errsz, "ERR_INVALID_ARG",
                                 "CUDA BMM_EX output aliases input");
     }
-    if (K == 0) {
+    /* BLAS rule: empty K or alpha == 0 yields exact zero without reading A/B (no 0 * NaN). */
+    if (zero_out) {
         if (!rt_cublas_zero_slot(st, out, out->nbytes, errbuf, errsz)) {
             rt_free_slot_idx(st, out_slot);
             *out_h = 0;
