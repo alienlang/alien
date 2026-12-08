@@ -229,7 +229,7 @@
     (sys-mkdir (cat repo "/node_modules/pkg"))
     (write-file (cat repo "/README.md")
       (cat "# Clean Repo\n\n"
-           "See [Docs](docs/README.md).\n\n"
+           "See [Docs](docs/README.md) and `ext/sub/`.\n\n"
            "```text\n"
            "| Col | Fenced |\n"
            "|---|---|\n"
@@ -385,7 +385,7 @@
                 "sync-doc-hygiene rejects Markdown, blockquote, and HTML tables in README.md"
                 (cat (nth 1 r-tbl) tbl-err)))
          (_wr (write-file (cat repo "/README.md")
-                "# Clean Repo\n\nSee [Docs](docs/README.md).\n\n```markdown\n| A | B |\n| --- | --- |\n<table></table>\n```\n"))
+                "# Clean Repo\n\nSee [Docs](docs/README.md) and `ext/sub/`.\n\n```markdown\n| A | B |\n| --- | --- |\n<table></table>\n```\n"))
          (r-end (r13-exec (list runner script "--root" repo "--check")))
          (_8 (r13-assert (fx= (nth 0 r-end) 0)
                "sync-doc-hygiene returns exit 0 once violations are removed"
@@ -549,7 +549,7 @@
          ;; [README-TIMELESS] guard: code spans, link URLs, HTML comments/tags, fenced blocks, 2-phase compounds, and non-README docs pass; prose Wave/Phase/Cycle labels in README.md fail.
          (_w12 (write-file (cat repo "/docs/indexed.md") "# Indexed\n\n## Intro\n\n## Wave 3\n\nWave 13 and Phase 6B are allowed in docs/.\n"))
          (_w13 (write-file (cat repo "/README.md")
-                 (cat "# Top\n\n"
+                 (cat "# Top\n\nUses `ext/sub/`.\n"
                       "See [spec](docs/indexed.md#wave-3), [ref][Wave-3], https://example.com/Phase-2/, `Wave 13`, 2-phase commit, and GC mark phase 1.\n"
                       "[Wave-3]: docs/indexed.md#wave-3\n"
                       "<!-- Wave 1 comment -->\n"
@@ -596,7 +596,7 @@
                "sync-doc-hygiene rejects prose Wave/Phase/Cycle sprint labels in README.md including after empty, unclosed, indented, escaped, or fence-closed HTML comments"
                (cat (nth 1 r-tl-bad) tl-err)))
          ;; [GARBLED-LINK] guard: valid links (incl. multiline, nested badges, multiline/double backticks, HTML attrs, indented code, escaped brackets, comments, fences) pass; unmatched ](target) tails (incl. escaped backslash, titled, angle-bracket, balanced parens, multi-per-line) fail.
-         (_wr-clean (write-file (cat repo "/README.md") "# Demo\n\nClean.\n"))
+         (_wr-clean (write-file (cat repo "/README.md") "# Demo\n\nClean (`ext/sub/`).\n"))
          (_wgl-ok (write-file (cat repo "/docs/indexed.md")
                     (cat "# Intro\n\n"
                          "Valid [link](indexed.md) and [![img](indexed.md)](indexed.md).\n"
@@ -999,6 +999,117 @@
                (cat (nth 1 r-ok) (nth 2 r-ok)))))
     t))
 
+
+;; Verify [TEST-TARGET-DOC] enforces Makefile test-* targets in docs/cli-and-tooling.md across edge cases.
+(def- test-sync-test-target-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_test_targets"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wrm (write-file (cat repo "/README.md") "# Repo\n\nSee [Docs](docs/README.md).\n"))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n\n- [CLI](cli-and-tooling.md)\n"))
+         (_wmk (write-file (cat repo "/Makefile")
+                 (cat "define HELP_DOC\n"
+                      "test-in-define:\n"
+                      "endef\n"
+                      "test-assign := 1\n"
+                      "test-tsvar: FLAG = 1\n"
+                      ".PHONY: test-phony-only\n"
+                      "test-alpha: dep\n"
+                      "\t@echo test-in-recipe:\n"
+                      "all test-beta: dep ; @echo ok # test-in-comment:\n"
+                      "test-subref: $(SRCS:.aln=.out)\n"
+                      "test-dc:: dep\n"
+                      "test-grp&: dep\n"
+                      "test-cont \\\n"
+                      "  test-cont2: dep\n"
+                      "test-ml: dep\n"
+                      "test-ml-cpu: dep\n")))
+         ;; HTML comments (--> and --!>) and prefix superstring (test-ml-cpu for test-ml) MUST NOT satisfy [TEST-TARGET-DOC].
+         (_wc1 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 (cat "# CLI\n\n<!-- test-alpha -->\n<!-- test-subref --!>\n"
+                      "Runs `make test-ml-cpu` only.\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-alpha' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-beta' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-subref' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-dc' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-grp' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-cont' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-cont2' is not documented")
+                              (r13-contains err-bad "[TEST-TARGET-DOC] docs/cli-and-tooling.md: Makefile target 'test-ml' is not documented")
+                              (not (r13-contains err-bad "test-ml-cpu"))
+                              (not (r13-contains err-bad "test-in-define"))
+                              (not (r13-contains err-bad "test-assign"))
+                              (not (r13-contains err-bad "test-tsvar"))
+                              (not (r13-contains err-bad "test-phony-only"))
+                              (not (r13-contains err-bad "test-in-recipe"))
+                              (not (r13-contains err-bad "test-in-comment")))
+               "sync-doc-hygiene catches undocumented test-* targets (incl. subref, double-colon, grouped, continued) and ignores define/assign/recipe/phony/comments"
+               (cat (nth 1 r-bad) err-bad)))
+         (_wc2 (write-file (cat repo "/docs/cli-and-tooling.md")
+                 (cat "# CLI\n\nRuns `make test-alpha`, `make test-beta`, `make test-subref`, "
+                      "`make test-dc`, `make test-grp`, `make test-cont`, `make test-cont2`, `make test-ml`, and `make test-ml-cpu`.\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all Makefile test-* targets are visibly documented"
+               (cat (nth 1 r-ok) (nth 2 r-ok)))))
+    t))
+
+;; Verify [LAYOUT-DIR-DOC] enforces lib/* and ext/* subdirectories in README.md and rejects symlinks/comments.
+(def- test-sync-layout-dir-doc ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (repo (cat work "/hyg_layout_dirs"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_d2 (sys-mkdir (cat repo "/lib")))
+         (_d3 (sys-mkdir (cat repo "/lib/core")))
+         (_d4 (sys-mkdir (cat repo "/lib/core_extra")))
+         (_d5 (sys-mkdir (cat repo "/lib/.hidden")))
+         (_d6 (sys-mkdir (cat repo "/ext")))
+         (_d7 (sys-mkdir (cat repo "/ext/native")))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n"))
+         ;; HTML comments (--> and --!>), wrong prefix (foo/lib/core/), and superstring (lib/core_extra/) must not satisfy lib/core/.
+         (_wrm1 (write-file (cat repo "/README.md")
+                  (cat "# Repo\n\nSee [Docs](docs/README.md).\n"
+                       "<!-- lib/core/ -->\n<!-- ext/native/ --!>\n"
+                       "Mentions `foo/lib/core/`, `a./lib/core/`, and `lib/core_extra/`.\n")))
+         (r-bad (r13-exec (list runner script "--root" repo "--check")))
+         (err-bad (nth 2 r-bad))
+         (_1 (r13-assert (and (fx= (nth 0 r-bad) 1)
+                              (r13-contains err-bad "[LAYOUT-DIR-DOC] README.md: directory 'lib/core/' is not documented")
+                              (r13-contains err-bad "[LAYOUT-DIR-DOC] README.md: directory 'ext/native/' is not documented")
+                              (not (r13-contains err-bad "lib/core_extra/"))
+                              (not (r13-contains err-bad ".hidden")))
+               "sync-doc-hygiene catches undocumented lib/* and ext/* subdirs and rejects comment/prefix bypasses"
+               (cat (nth 1 r-bad) err-bad)))
+         ;; Explicit ./lib/core/ relative prefix is accepted alongside lib/core_extra/ and ext/native/.
+         (_wrm2 (write-file (cat repo "/README.md")
+                  "# Repo\n\nSee [Docs](docs/README.md), `./lib/core/`, [`core_extra/`](lib/core_extra/), and `ext/native/`.\n"))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_2 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene passes once all lib/* and ext/* subdirectories (incl. ./lib/...) are documented in README.md"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         (_sym (r13-exec (list "ln" "-s" (cat repo "/lib/core") (cat repo "/lib/symdir"))))
+         (_sym-ok (r13-assert (fx= (nth 0 _sym) 0) "ln -s setup for lib/symdir" (nth 2 _sym)))
+         (r-sym (r13-exec (list runner script "--root" repo "--check")))
+         (_3 (r13-assert (and (fx= (nth 0 r-sym) 1)
+                              (r13-contains (nth 2 r-sym) "[SYMLINK] lib/symdir:"))
+               "sync-doc-hygiene fails closed on symlinked entries under lib/"
+               (cat (nth 1 r-sym) (nth 2 r-sym))))
+         (_un (sys-unlink (cat repo "/lib/symdir")))
+         (_rm-rm (sys-unlink (cat repo "/README.md")))
+         (r-mrm (r13-exec (list runner script "--root" repo "--check")))
+         (_4 (r13-assert (and (fx= (nth 0 r-mrm) 1)
+                              (r13-contains (nth 2 r-mrm) "[LAYOUT-DIR-DOC] README.md: required documentation file is missing"))
+               "sync-doc-hygiene fails closed when README.md is missing while lib/* or ext/* subdirs exist"
+               (cat (nth 1 r-mrm) (nth 2 r-mrm)))))
+    t))
+
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
 (def- test-ml-runner ((root str)) -> bool (!fs-ro !exec)
   (let* ((runner (cat root "/build/alien-run"))
@@ -1034,6 +1145,8 @@
                  (test-sync-doc-hygiene-edges root work)
                  (test-sync-verify-target-doc root work)
                  (test-sync-verify-target-doc-edges root work)
+                 (test-sync-test-target-doc root work)
+                 (test-sync-layout-dir-doc root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)

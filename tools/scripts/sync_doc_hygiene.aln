@@ -5,14 +5,15 @@
 ;;; outside empty table cells, enforces zero Markdown tables in README.md,
 ;;; verifies paired <!-- BENCH:<NAME>:START/END --> markers, catches unmatched
 ;;; ](target) garbled Markdown link tails, guards against OSS IP leaks, flags
-;;; stale pre-migration CLI paths, and enforces Makefile verify: target doc sync.
+;;; stale pre-migration CLI paths, and enforces Makefile verify:/test-* target and layout-dir doc sync.
 
 (module sync_doc_hygiene
   (export sdh-discover-doc-files sdh-discover-bench-jsons sdh-check-orphan-docs
           sdh-check-md-hygiene sdh-check-md-hygiene-with sdh-check-json-lines
           sdh-check-bench-jsons sdh-check-bench-jsons-with sdh-check-asset-svgs-with
           sdh-parse-extra-tokens sdh-ci-contains sdh-has-local-home-leak-p
-          sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets)
+          sdh-has-local-users-leak-p sdh-step-bench-line sdh-check-verify-targets
+          sdh-check-test-targets sdh-check-layout-dirs)
   (import str :as s)
   (import sh :as sh)
   (import fs_safe :as fs)
@@ -1095,15 +1096,24 @@
   (def- sdh-block-comment-open-p ((line str) (i i64)) -> bool
     (and (fx<= i 3) (sdh-spaces-only-p line 0 i)))
 
+  ;; Returns the index immediately after the earliest "-->" or "--!>" comment close from pos, or -1 if absent.
+  (def- sdh-find-html-comment-end ((line str) (pos i64)) -> i64
+    (let ((c1 (string-find line "-->" pos))
+          (c2 (string-find line "--!>" pos)))
+      (cond
+        ((and (fx>= c1 0) (or (fx< c2 0) (fx<= c1 c2))) (fx+ c1 3))
+        ((fx>= c2 0) (fx+ c2 4))
+        (t -1))))
+
   ;; Scans line[i..n) outside inline code spans to strip HTML comments across line boundaries, returning #(visible-text next-in-comment).
   (def- sdh-strip-html-comments-loop ((line str) (i i64) (n i64) (in-comm bool) (acc (list str))) -> (vec any)
     (cond
       ((fx>= i n) (vec (bytes-concat (reverse acc)) in-comm))
       (in-comm
-       (let ((cl (string-find line "-->" i)))
-         (if (fx< cl 0)
+       (let ((cl-end (sdh-find-html-comment-end line i)))
+         (if (fx< cl-end 0)
            (vec (bytes-concat (reverse acc)) t)
-           (sdh-strip-html-comments-loop line (fx+ cl 3) n nil acc))))
+           (sdh-strip-html-comments-loop line cl-end n nil acc))))
       (t
        (let ((b (byte line i)))
          (cond
@@ -1116,10 +1126,10 @@
                    (nxt (if (fx>= close-bt 0) close-bt end-run)))
               (sdh-strip-html-comments-loop line nxt n nil (cons (sub line i nxt) acc))))
            ((and (fx= b 60) (fx<= (fx+ i 4) n) (string-eq-at line i "<!--"))
-            (let ((cl (string-find line "-->" (fx+ i 2))))
+            (let ((cl-end (sdh-find-html-comment-end line (fx+ i 2))))
               (cond
-                ((fx>= cl 0)
-                 (sdh-strip-html-comments-loop line (fx+ cl 3) n nil (cons " " acc)))
+                ((fx>= cl-end 0)
+                 (sdh-strip-html-comments-loop line cl-end n nil (cons " " acc)))
                 ((sdh-block-comment-open-p line i)
                  (vec (bytes-concat (reverse acc)) t))
                 (t
@@ -1786,4 +1796,263 @@
                    (if (null toks)
                      nil
                      (append (sdh-check-one-verify-doc root "docs/cli-and-tooling.md" toks)
-                             (sdh-check-one-verify-doc root "docs/verification-and-security.md" toks)))))))))))))
+                             (sdh-check-one-verify-doc root "docs/verification-and-security.md" toks))))))))))))
+
+  ;; ===========================================================================
+  ;; Makefile test-* Target Documentation Coverage Guard
+  ;; ===========================================================================
+
+  ;; Returns t when rhs[i..n) contains a top-level '=' (outside $(...) / ${...} expansions), indicating a target-specific assignment.
+  (def- sdh-rhs-has-tsv-assign-p ((rhs str) (i i64) (n i64) (depth i64)) -> bool
+    (if (fx>= i n)
+      nil
+      (let ((b (byte rhs i)))
+        (cond
+          ((and (fx= b 36) (fx< (fx+ i 1) n))
+           (let ((nx (byte rhs (fx+ i 1))))
+             (cond
+               ((fx= nx 36) (sdh-rhs-has-tsv-assign-p rhs (fx+ i 2) n depth))
+               ((or (fx= nx 40) (fx= nx 123)) (sdh-rhs-has-tsv-assign-p rhs (fx+ i 2) n (fx+ depth 1)))
+               (t (sdh-rhs-has-tsv-assign-p rhs (fx+ i 1) n depth)))))
+          ((and (fx> depth 0) (or (fx= b 41) (fx= b 125)))
+           (sdh-rhs-has-tsv-assign-p rhs (fx+ i 1) n (fx- depth 1)))
+          ((and (fx= depth 0) (fx= b 61))
+           t)
+          (t (sdh-rhs-has-tsv-assign-p rhs (fx+ i 1) n depth))))))
+
+  ;; Extracts valid test-* target names from the LHS slice body[i..col) of one Makefile rule (supporting grouped '&:').
+  (def- sdh-extract-lhs-test-toks-loop ((body str) (i i64) (col i64) (acc (list str))) -> (list str)
+    (let ((st (sdh-skip-hws body i col)))
+      (if (fx>= st col)
+        (reverse acc)
+        (let* ((en (sdh-scan-non-ws body st col))
+               (raw-tok (sub body st en))
+               (rl (len raw-tok))
+               (tok (if (and (fx= en col) (fx> rl 0) (fx= (byte raw-tok (fx- rl 1)) 38))
+                      (sub raw-tok 0 (fx- rl 1))
+                      raw-tok))
+               (keep (and (s/starts-with tok "test-")
+                          (fx> (len tok) 5)
+                          (sdh-valid-target-loop tok 0 (len tok)))))
+          (sdh-extract-lhs-test-toks-loop body en col (if keep (cons tok acc) acc))))))
+
+  ;; Returns all valid test-* rule LHS targets on one logical Makefile line, skipping recipes and assignments.
+  (def- sdh-match-test-rule-toks ((logical str)) -> (list str)
+    (let ((n (len logical)))
+      (if (or (fx= n 0) (fx= (byte logical 0) 9))
+        nil
+        (let* ((body (sdh-strip-comment-and-recipe logical))
+               (bn (len body))
+               (col (sdh-find-rule-colon body 0 bn)))
+          (if (fx<= col 0)
+            nil
+            (let ((after-col (fx+ col 1)))
+              (if (and (fx< after-col bn) (fx= (byte body after-col) 61))
+                nil
+                (let* ((rhs-st (if (and (fx< after-col bn) (fx= (byte body after-col) 58))
+                                 (fx+ after-col 1)
+                                 after-col))
+                       (rhs (sub body rhs-st bn)))
+                  (if (sdh-rhs-has-tsv-assign-p rhs 0 (len rhs) 0)
+                    nil
+                    (sdh-extract-lhs-test-toks-loop body 0 col nil))))))))))
+
+  ;; Scans Makefile logical lines outside define/endef blocks and collects all test-* rule targets.
+  (def- sdh-parse-makefile-test-loop ((lines (list str)) (def-depth i64) (acc (list str))) -> (list str)
+    (if (null lines)
+      acc
+      (let* ((lr (sdh-read-make-logical-line (car lines) (cdr lines) nil))
+             (logical (car lr))
+             (rest (cdr lr))
+             (dd (sdh-make-define-delta logical)))
+        (cond
+          ((fx> dd 0) (sdh-parse-makefile-test-loop rest (fx+ def-depth 1) acc))
+          ((and (fx< dd 0) (fx> def-depth 0)) (sdh-parse-makefile-test-loop rest (fx- def-depth 1) acc))
+          ((fx> def-depth 0) (sdh-parse-makefile-test-loop rest def-depth acc))
+          (t
+           (let ((toks (sdh-match-test-rule-toks logical)))
+             (if (null toks)
+               (sdh-parse-makefile-test-loop rest 0 acc)
+               (sdh-parse-makefile-test-loop rest 0 (append toks acc)))))))))
+
+  ;; Accumulates [TEST-TARGET-DOC] errors for Makefile test-* targets missing from doc-rel.
+  (def- sdh-check-doc-test-toks ((doc-rel str) (doc-txt str) (toks (list str))
+                                 (errs-rev (list str))) -> (list str)
+    (if (null toks)
+      (reverse errs-rev)
+      (let* ((tok (car toks))
+             (ok (sdh-doc-mentions-target-loop doc-txt tok 0 (len tok) (len doc-txt)))
+             (e1 (if ok
+                   errs-rev
+                   (cons (cat "[TEST-TARGET-DOC] " doc-rel
+                              ": Makefile target '" tok "' is not documented")
+                         errs-rev))))
+        (sdh-check-doc-test-toks doc-rel doc-txt (cdr toks) e1))))
+
+  ;; Checks one required doc path under root for visible coverage of all Makefile test-* targets.
+  (def- sdh-check-one-test-doc ((root str) (doc-rel str) (toks (list str))) -> (list str) (!fs-ro !try)
+    (let* ((raw-p (path/normalize-lexical (sh/path-join root doc-rel)))
+           (st (sys-lstat raw-p)))
+      (cond
+        ((null st)
+         (list (cat "[TEST-TARGET-DOC] " doc-rel ": required documentation file is missing")))
+        ((fs/symlink-p raw-p)
+         (list (cat "[SYMLINK] " doc-rel ": refusing symlinked doc file")))
+        ((not (sh/file-p raw-p))
+         (list (cat "[ERROR] " doc-rel ": expected a regular doc file")))
+        (t
+         (let ((vr (sdh-verify-direct-file root doc-rel)))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] " doc-rel ": " (cdr vr)))
+             (let ((txt (sdh-read-file-fast raw-p)))
+               (if (null txt)
+                 (list (cat "[ERROR] " doc-rel ": failed to read doc file"))
+                 (sdh-check-doc-test-toks doc-rel (sdh-doc-visible-text txt) toks nil)))))))))
+
+  ;; Verifies that every test-* target defined in Makefile is visibly documented in docs/cli-and-tooling.md.
+  (def sdh-check-test-targets ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((mk-p (path/normalize-lexical (sh/path-join root "Makefile")))
+           (st (sys-lstat mk-p)))
+      (cond
+        ((null st)
+         nil)
+        ((fs/symlink-p mk-p)
+         (list "[SYMLINK] Makefile: refusing symlinked Makefile"))
+        ((not (sh/file-p mk-p))
+         (list "[ERROR] Makefile: expected a regular file"))
+        (t
+         (let ((vr (sdh-verify-direct-file root "Makefile")))
+           (if (not (eq (car vr) 'ok))
+             (list (cat "[SYMLINK] Makefile: " (cdr vr)))
+             (let ((raw (sdh-read-file-fast mk-p)))
+               (if (null raw)
+                 (list "[ERROR] Makefile: failed to read Makefile")
+                 (let ((toks (sdh-dedup-sorted
+                               (s/sort-strings (sdh-parse-makefile-test-loop (s/split-lines raw) 0 nil))
+                               nil
+                               nil)))
+                   (if (null toks)
+                     nil
+                     (sdh-check-one-test-doc root "docs/cli-and-tooling.md" toks)))))))))))
+
+  ;; ===========================================================================
+  ;; Repository Layout Subdirectory Documentation Guard (lib/* and ext/*)
+  ;; ===========================================================================
+
+  ;; Returns t when byte b can precede a relative path token without a separator ([A-Za-z0-9_./-]).
+  (def- sdh-path-prefix-char-p ((b i64)) -> bool
+    (or (sdh-ident-byte-p b) (fx= b 45) (fx= b 46) (fx= b 47)))
+
+  ;; Returns t when the bytes immediately preceding hit in doc-txt form a clean boundary or an explicit "./" prefix.
+  (def- sdh-dir-left-boundary-p ((doc-txt str) (hit i64)) -> bool
+    (cond
+      ((fx= hit 0) t)
+      ((not (sdh-path-prefix-char-p (byte doc-txt (fx- hit 1)))) t)
+      ((and (fx>= hit 2)
+            (fx= (byte doc-txt (fx- hit 1)) 47)
+            (fx= (byte doc-txt (fx- hit 2)) 46)
+            (or (fx= hit 2) (not (sdh-path-prefix-char-p (byte doc-txt (fx- hit 3))))))
+       t)
+      (t nil)))
+
+  ;; Returns t when doc-txt visibly mentions dir-tok (e.g. "lib/foo/" or "./lib/foo/") with a clean left boundary.
+  (def- sdh-doc-mentions-dir-loop ((doc-txt str) (dir-tok str) (pos i64) (tn i64)) -> bool
+    (let ((hit (string-find doc-txt dir-tok pos)))
+      (cond
+        ((fx< hit 0) nil)
+        ((sdh-dir-left-boundary-p doc-txt hit) t)
+        (t (sdh-doc-mentions-dir-loop doc-txt dir-tok (fx+ hit 1) tn)))))
+
+  ;; Collects immediate non-hidden, non-symlink subdirectories of parent under root, flagging symlinked entries.
+  (def- sdh-collect-parent-subdirs-loop ((root str) (parent str) (abs-parent str) (ents (list str))
+                                         (dirs-rev (list str)) (errs-rev (list str)))
+    -> (pair (list str) (list str)) (!fs-ro !try)
+    (if (null ents)
+      (cons dirs-rev errs-rev)
+      (let ((e (car ents)))
+        (if (s/starts-with e ".")
+          (sdh-collect-parent-subdirs-loop root parent abs-parent (cdr ents) dirs-rev errs-rev)
+          (let* ((rel (cat parent "/" e))
+                 (raw-p (path/normalize-lexical (sh/path-join abs-parent e))))
+            (cond
+              ((fs/symlink-p raw-p)
+               (sdh-collect-parent-subdirs-loop root parent abs-parent (cdr ents) dirs-rev
+                 (cons (cat "[SYMLINK] " rel ": refusing symlinked entry under " parent "/") errs-rev)))
+              ((sh/dir-p raw-p)
+               (let ((cr (fs/resolve-canonical root rel)))
+                 (if (or (null (car cr)) (not (equal (cdr cr) raw-p)))
+                   (sdh-collect-parent-subdirs-loop root parent abs-parent (cdr ents) dirs-rev
+                     (cons (cat "[SYMLINK] " rel ": refusing directory traversing symlink") errs-rev))
+                   (sdh-collect-parent-subdirs-loop root parent abs-parent (cdr ents)
+                     (cons (cat rel "/") dirs-rev) errs-rev))))
+              (t
+               (sdh-collect-parent-subdirs-loop root parent abs-parent (cdr ents) dirs-rev errs-rev))))))))
+
+  ;; Scans each present parent directory in parents for immediate subdirectories under root.
+  (def- sdh-collect-layout-dirs ((root str) (parents (list str))
+                                 (dirs-rev (list str)) (errs-rev (list str)))
+    -> (pair (list str) (list str)) (!fs-ro !try)
+    (if (null parents)
+      (cons (s/sort-strings dirs-rev) (reverse errs-rev))
+      (let* ((p (car parents))
+             (abs-p (path/normalize-lexical (sh/path-join root p)))
+             (st (sys-lstat abs-p)))
+        (cond
+          ((null st)
+           (sdh-collect-layout-dirs root (cdr parents) dirs-rev errs-rev))
+          ((fs/symlink-p abs-p)
+           (sdh-collect-layout-dirs root (cdr parents) dirs-rev
+             (cons (cat "[SYMLINK] " p "/: refusing symlinked top-level directory") errs-rev)))
+          ((not (sh/dir-p abs-p))
+           (sdh-collect-layout-dirs root (cdr parents) dirs-rev errs-rev))
+          (t
+           (let ((cr (fs/resolve-canonical root p)))
+             (if (or (null (car cr)) (not (equal (cdr cr) abs-p)))
+               (sdh-collect-layout-dirs root (cdr parents) dirs-rev
+                 (cons (cat "[SYMLINK] " p "/: refusing directory traversing symlink") errs-rev))
+               (let ((ents (sys-readdir abs-p)))
+                 (if (null ents)
+                   (sdh-collect-layout-dirs root (cdr parents) dirs-rev
+                     (cons (cat "[ERROR] " p "/: failed to read directory") errs-rev))
+                   (let ((r (sdh-collect-parent-subdirs-loop root p abs-p ents dirs-rev errs-rev)))
+                     (sdh-collect-layout-dirs root (cdr parents) (car r) (cdr r))))))))))))
+
+  ;; Accumulates [LAYOUT-DIR-DOC] errors for lib/* and ext/* subdirectories missing from doc-rel.
+  (def- sdh-check-doc-layout-dirs ((doc-rel str) (doc-txt str) (dirs (list str))
+                                   (errs-rev (list str))) -> (list str)
+    (if (null dirs)
+      (reverse errs-rev)
+      (let* ((d (car dirs))
+             (ok (sdh-doc-mentions-dir-loop doc-txt d 0 (len d)))
+             (e1 (if ok
+                   errs-rev
+                   (cons (cat "[LAYOUT-DIR-DOC] " doc-rel
+                              ": directory '" d "' is not documented")
+                         errs-rev))))
+        (sdh-check-doc-layout-dirs doc-rel doc-txt (cdr dirs) e1))))
+
+  ;; Verifies that every immediate non-hidden subdirectory of lib/ and ext/ is visibly documented in README.md.
+  (def sdh-check-layout-dirs ((root str)) -> (list str) (!fs-ro !try)
+    (let* ((cr (sdh-collect-layout-dirs root (list "lib" "ext") nil nil))
+           (dirs (car cr))
+           (dir-errs (cdr cr)))
+      (if (null dirs)
+        dir-errs
+        (let* ((raw-p (path/normalize-lexical (sh/path-join root "README.md")))
+               (st (sys-lstat raw-p)))
+          (cond
+            ((null st)
+             (append dir-errs (list "[LAYOUT-DIR-DOC] README.md: required documentation file is missing")))
+            ((fs/symlink-p raw-p)
+             (append dir-errs (list "[SYMLINK] README.md: refusing symlinked doc file")))
+            ((not (sh/file-p raw-p))
+             (append dir-errs (list "[ERROR] README.md: expected a regular doc file")))
+            (t
+             (let ((vr (sdh-verify-direct-file root "README.md")))
+               (if (not (eq (car vr) 'ok))
+                 (append dir-errs (list (cat "[SYMLINK] README.md: " (cdr vr))))
+                 (let ((txt (sdh-read-file-fast raw-p)))
+                   (if (null txt)
+                     (append dir-errs (list "[ERROR] README.md: failed to read doc file"))
+                     (append dir-errs
+                       (sdh-check-doc-layout-dirs "README.md" (sdh-doc-visible-text txt) dirs nil)))))))))))))

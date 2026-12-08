@@ -259,10 +259,10 @@ A separate `strace -f -c` sample of `udp_mshot 16 160 5` counted 11,425 `recvmms
 
 ### Six-language concurrency and HTTP/1.1 benchmark
 
-The [six-language concurrency results](../bench/acr/conc_bench/results.json) on `c71d1dd04` (192 logical CPUs, `W=4`, five rounds) record checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for the language-by-language results.
+The [six-language concurrency results](../bench/acr/conc_bench/results.json) on `e215cd38d` (192 logical CPUs, `W=4`, five rounds) record checksum parity across all six workloads. See the [full concurrency table](concurrency-guide.md#8-measured-benchmark-results) for the language-by-language results.
 
-- **Actor workloads:** Alien leads the primary metrics at matched counts: ping-pong (**70.57 ns/hop**), ring (**130.21 ns/hop**; peak RSS **12,288 KiB**, higher than Go and C), 50,000-actor fan-out (**88.19 ms**, **0.86 KiB/actor**), and churn (**0.44 µs/actor**).
-- **HTTP/1.1 throughput:** Alien leads repeated-request `http_ka` at **669,795.9 req/s** (ahead of C `epoll` **608,307.4 req/s**) and reaches **604,701.4 req/s** on unique-request-ID `http_ka_varied` (within **1.7%** of C `epoll` **615,351.6 req/s**, ahead of Rust **579,696.7**, Go **212,911.1**, Erlang **212,565.3**, and Node.js **126,507.7 req/s**).
+- **Actor workloads:** Alien leads the primary metrics at matched counts: ping-pong (**70.51 ns/hop**), ring (**121.24 ns/hop**; peak RSS **12,288 KiB**, higher than Go and C), 50,000-actor fan-out (**88.62 ms**, **0.89 KiB/actor**), and churn (**0.45 µs/actor**).
+- **HTTP/1.1 throughput:** Alien leads repeated-request `http_ka` at **642,810.4 req/s** (ahead of C `epoll` **562,972.2 req/s**) and leads unique-request-ID `http_ka_varied` at **592,411.9 req/s** (ahead of C `epoll` **526,362.4 req/s**, Rust **455,596.7**, Erlang **214,024.8**, Go **204,153.2**, and Node.js **127,712.7 req/s**).
 
 ### Protocol and actor scale benchmark
 
