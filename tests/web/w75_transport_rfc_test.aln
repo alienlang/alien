@@ -128,6 +128,7 @@
         (bad-get (srv/web-serialize-h1-response (head-len 5) nil t))
         (parts (srv/web-serialize-h1-parts (head-len 9) t t))
         (bad-parts (srv/web-serialize-h1-parts (head-len 9) nil t))
+        (asset-resp (wt/resp-with-header (wt/resp-asset-id 200 "logo.png") "cache-control" "public, max-age=31536000, immutable"))
         (eh (srv/web-serialize-h1-early-hints (wt/resp-with-early-hints (wt/resp-text 200 "x") (hints)))))
     (and (chk "serialize HEAD length" (match ok-len ((res/Ok w) (and (fx>= (string-find w "\r\ncontent-length: 1234\r\n" 0) 0)
                                                                      (string-eq-at w (fx- (len w) 4) "\r\n\r\n")))
@@ -138,6 +139,11 @@
                                                                               (equal (cdr p) "")))
                                                   (_ nil)))
          (chk "parts RespHeadLen on GET fails closed" (res/err-p bad-parts))
+         (chk "serialize RespAssetId on GET/HEAD fails closed"
+           (and (res/err-p (srv/web-serialize-h1-response asset-resp nil t))
+                (res/err-p (srv/web-serialize-h1-response asset-resp t nil))
+                (res/err-p (srv/web-serialize-h1-parts asset-resp nil t))
+                (res/err-p (srv/web-serialize-h1-parts asset-resp t nil))))
          (chk "103 block" (equal eh (cat "HTTP/1.1 103 Early Hints\r\nlink: </app.css>; rel=preload; as=style\r\n"
                                          "link: </app.js>; rel=preload; as=script\r\n\r\n")))
          (chk "no 103 for 404" (equal (srv/web-serialize-h1-early-hints (wt/resp-with-early-hints (wt/resp-text 404 "x") (hints))) ""))
