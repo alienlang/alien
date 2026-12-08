@@ -727,11 +727,19 @@
                           (a64-tiers) nil)
            (run-a64-opts cl lld qemu (cdr opts) dir vec-path)))))
 
+;; Resolve the C compiler make would invoke from $CC (default "cc"), accepting both bare names on PATH and
+;; explicit paths containing "/".
+(def- resolve-cc () -> (? str) (!fs-ro !exec)
+  (let* ((env (sh/getenv "CC"))
+         (ws (if (stringp env) (s/split-ws (s/trim env)) nil))
+         (cmd (if (pairp ws) (car ws) "cc")))
+    (if (s/contains cmd "/") (if (sh/exec-p cmd) cmd nil) (sh/which cmd))))
+
 ;; The vector file through the shipped archive itself: make ml-mobile-runtime builds libampk.a with the compiler
 ;; the environment names (CC, as a consumer would), the harness links against it, and every native tier runs.
 ;; Returns the failure count, or a skip mark without make or a compiler.
 (def- run-archive-vectors ((dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
-  (let ((mk (sh/which "make")) (cc (sh/which (car (s/split-ws (or (sh/getenv "CC") "cc"))))) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+  (let ((mk (sh/which "make")) (cc (resolve-cc)) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
     (cond
       ((or (null mk) (null cc) (null cl)) (skip "bit-exact kernels through libampk.a: make or a C compiler not found"))
       (t (let* ((lib-dir (cat dir "/archive"))
