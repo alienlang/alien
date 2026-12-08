@@ -77,8 +77,8 @@
 ;; Wave-T11 most-specific-impl rule. A value may dispatch to several impl keys; the candidates are listed most
 ;; specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
 ;; starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
-;; nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
-;; xae-trait-cand-ok-p) before it is a pair.
+;; nil is a bool before it is the empty list, a cons is a list (only when it is a proper list, see
+;; xae-trait-cand-ok-p) before it is a pair, and a persistent vector is a pvec before it is a vec.
 (def xae-trait-val-cands (v smap)
   (cond
     ((null v) (list "bool" "list"))
@@ -88,6 +88,7 @@
     ((stringp v) (list "str"))
     ((symbolp v) (list "sym"))
     ((pairp v) (list "list" "pair"))
+    ((pvecp v) (list "pvec" (xae-trait-val-tyname v smap)))
     (t (list (xae-trait-val-tyname v smap)))))
 
 ;; Whether candidate key `c` really applies to the value: the list key takes nil and a cons whose cdr is nil or another
@@ -270,7 +271,8 @@
               (trss (at par 2)))
           (cond
             ((equal kind "list") (xae-trait-desc-chk v (cons 'list 0) names trss tr key smap))
-            ((equal kind "vec") (xae-trait-desc-chk v (cons 'vec 0) names trss tr key smap))
+            ((or (equal kind "vec") (equal kind "pvec")) (xae-trait-desc-chk v (cons 'vec 0) names trss tr key smap))
+            ((equal kind "?") (xae-trait-desc-chk v (cons 'opt 0) names trss tr key smap))
             ((equal kind "pair") (xae-trait-desc-chk v (cons 'pair (cons 0 1)) names trss tr key smap))
             (t (xae-trait-user-par-chk v key names trss tr smap)))))
       (xae-trait-super-par-chk (xae-trait-supers-of tr smap) v smap))))
@@ -1575,11 +1577,12 @@
        (symbolp (cadr h)) (not (null (cadr h)))
        (not (null (xae-lookup-trait (string-downcase (str (car h))) smap)))))
 
-;; Kind and type-argument count of a parameterized impl's type constructor: list, vec and pair are built in, any
-;; other name must be a declared generic struct or data type; (values "" 0) when it is none of them.
+;; Kind and type-argument count of a parameterized impl's type constructor: list, vec, pvec, the option `?` and pair
+;; are built in (the compiler's `xa-tr-ctor-arity`), any other name must be a declared generic struct or data type;
+;; (values "" 0) when it is none of them.
 (def xae-impl-par-ctor ((ctor str) smap)
   (cond
-    ((or (equal ctor "list") (equal ctor "vec")) (values ctor 1))
+    ((or (equal ctor "list") (equal ctor "vec") (equal ctor "pvec") (equal ctor "?")) (values ctor 1))
     ((equal ctor "pair") (values ctor 2))
     ((and (or (not (null (get smap (sym (cat "__stype:" ctor))))) (not (null (get smap (sym (cat "__dtype:" ctor))))))
           (numberp (xae-lookup-tdecl-arity ctor smap)) (fx> (xae-lookup-tdecl-arity ctor smap) 0))
