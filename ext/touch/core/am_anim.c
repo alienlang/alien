@@ -441,7 +441,14 @@ static bool am_step_spring_ode(double *io_pos,
         return true;
     }
 
-    *io_pos = target + x_new;
+    double next_pos = target + x_new;
+    if (!am_isfinite_d(next_pos)) {
+        *io_pos = target;
+        *io_vel = 0.0;
+        return true;
+    }
+
+    *io_pos = next_pos;
     *io_vel = v_new;
     return false;
 }
