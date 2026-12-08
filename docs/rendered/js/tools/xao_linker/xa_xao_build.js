@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 138 fns, 0 structs | 54 effectful]
+// [Alien pure view (js) | 141 fns, 0 structs | 54 effectful]
 // effects: sys-exec=8, spawn=2
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2203,14 +2203,18 @@ function xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob
           nw
         )
       ),
+      sovr(xalStdlibOverrides(sums, gmap0, new Map())),
       ictx(
         xalXifWithPins(
-          xalXifContext(imap, nUser, xalStdlibOverrides(sums, gmap0, new Map())),
+          xalXifContext(imap, nUser, xalSigStdlibOverrides(0n, nUser, imap, gmap0, sovr)),
           xalDbasePins(imap0, nUser)
         )
       ),
-      gmap(xalXifSeedGmap(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), gmap1)),
-      cmap2(xalXifSeedImplCaps(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), cmap)),
+      (() => {
+        const [gmap, umap2, cmap1] = xalSigOverrideSigs(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), al_at(ictx, 4n), sovr, xalXifSeedGmap(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), gmap1), umap, cmap);
+        return null;
+      })(),
+      cmap2(xalXifSeedImplCaps(mapKeys(al_at(ictx, 2n)), al_at(ictx, 2n), cmap1)),
       raws0(
         (() => {
           const m0 = (al_truthy(rtRaw) ? mapPut(new Map(), rtX2, rtRaw) : new Map());
@@ -2222,7 +2226,7 @@ function xalIncrPipeline(userPaths, fstats, srcMap, rtX2, rtHit, rtRaw, rtSeqJob
         })()
       ),
       (() => {
-        const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap, cmap2, secret, ictx, cons(target, tcMode)], raws0);
+        const [userX2s, compJobs, uhits, umisses, rawsMap] = xalPlanAllObjs(userPaths, effPaths, hashes, sizes, sums, [compilerBin, compKey, cacheDir, gmap, umap2, cmap2, secret, ictx, cons(target, tcMode)], raws0);
         return null;
       })(),
       failIf(xalRunCompileJobs(compJobs, nw)),
@@ -3173,6 +3177,51 @@ function xalXifSeedImplCaps(names, smap, cmap) {
         })()
         : cmap
     ));
+  }
+}
+
+/**
+ * Stdlib-override set `acc` plus every XIF1 signature name that user units `i..n-1` publish over a stdlib export. A
+ * generated struct, ADT or newtype helper (`get-or` of `(newtype Get i64 or)`) overrides the stdlib function at link
+ * time like a top-level `def`, but only the `def` reaches the source scan's override set.
+ */
+/** @param {bigint} i @param {bigint} n @param {XalIdxvecmap} imap @param {XalIntmap} std @param {XalStrset} acc @returns {XalStrset} */
+function xalSigStdlibOverrides(i, n, imap, std, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xalSigStdlibOverrides(al_wrap((i + 1n)), n, imap, std, xalSigOverridesOf(al_at((imap.get(i) ?? null), 2n), std, acc));
+  }
+}
+
+/** One unit's signature loop of `xal-sig-stdlib-overrides`. */
+/** @param {XalVeclist} sigs @param {XalIntmap} std @param {XalStrset} acc @returns {XalStrset} */
+function xalSigOverridesOf(sigs, std, acc) {
+  if ((sigs === null)) {
+    return acc;
+  } else {
+    const low = stringDowncase(al_at(head(sigs), 0n));
+    return xalSigOverridesOf(tail(sigs), std, (std.has(low) ? mapPut(acc, low, true) : acc));
+  }
+}
+
+/**
+ * Gives each signature of `smap` that overrides a stdlib function without a scanned `def` (in `ovr`, not in `sovr`) its
+ * own arity and drops the stdlib's unique, capability and borrow masks, as `xal-merge-top-ord-bin` does for a `def`,
+ * so a caller's extern for such a helper is checked against the helper it links to, not the stdlib function.
+ */
+/** @param {XalStrlist} names @param {XalVecmap} smap @param {XalStrset} ovr @param {XalStrset} sovr @param {XalIntmap} gmap @param {XalIntmap} umap @param {XalIntmap} cmap */
+function xalSigOverrideSigs(names, smap, ovr, sovr, gmap, umap, cmap) {
+  if ((names === null)) {
+    return [gmap, umap, cmap];
+  } else {
+    const nm = head(names);
+    const low = stringDowncase(nm);
+    if ((ovr.has(low) && (!sovr.has(low)))) {
+      return xalSigOverrideSigs(tail(names), smap, ovr, sovr, mapPut(gmap, nm, al_at((smap.get(nm) ?? null), 1n)), (umap.has(nm) ? mapDel(umap, nm) : umap), xalT18cDelBor((cmap.has(nm) ? mapDel(cmap, nm) : cmap), nm));
+    } else {
+      return xalSigOverrideSigs(tail(names), smap, ovr, sovr, gmap, umap, cmap);
+    }
   }
 }
 

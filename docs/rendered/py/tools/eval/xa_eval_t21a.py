@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 69 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 75 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -680,7 +680,7 @@ def xae_t21a_base_affine_p(ty, tpset, smap, depth: int) -> bool:
     if (depth > 32):
         return None
     else:
-        ex = xae_t21a_ta_exp(ty, tpset, {}, None, smap, 0)
+        ex = xae_t21a_unwrap_nt(xae_t21a_ta_exp(ty, tpset, {}, None, smap, 0), tpset, smap)
         hd = (ex if (symbolp(ex) and (not (ex is None))) else (head(ex) if (pairp(ex) and symbolp(head(ex)) and (not (head(ex) is None))) else None))
         s = ("" if (hd is None) else string_downcase(str(hd)))
         if (hd is None):
@@ -695,10 +695,29 @@ def xae_t21a_base_affine_p(ty, tpset, smap, depth: int) -> bool:
         else:
             return None
 
+# The nominal `N` for a `(struct N)` the alias expansion wrote for newtype `N`, unless the header parameters `tpset`
+# shadow `N`, as the compiler's `xa-ta-unwrap-nt` gives it back at every use site; any other type is unchanged.
+# local
+def xae_t21a_unwrap_nt(ty, tpset, smap):
+    if (pairp(ty) and
+        symbolp(head(ty)) and
+        al_equal(string_downcase(str(head(ty))), "struct") and
+        pairp(tail(ty)) and
+        (tail(tail(ty)) is None) and
+        symbolp(head(tail(ty))) and
+        (not (head(tail(ty)) is None))):
+        s = string_downcase(str(head(tail(ty))))
+        if ((string_to_symbol(("__nt_base:" + s)) in smap) and (not (s in tpset))):
+            return head(tail(ty))
+        else:
+            return ty
+    else:
+        return ty
+
 # Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
 # (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
-# body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
-# newtype directly stands for its carrier struct, not for the newtype's chain.
+# body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes the capture-free `(struct Name)`, which
+# `xae-t21a-unwrap-nt` turns back into a newtype, so an alias that names a newtype stands for that newtype.
 # local
 def xae_t21a_ta_exp(ty, tpset, sub, inbody: bool, smap, depth: int):
     if (depth > 32):
@@ -1254,13 +1273,88 @@ def xae_t21a_chk_defs(forms, hm, smap) -> bool:
 
 # Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
 # a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
-# name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+# name to the helper while its checker would type the call with the other definition. Every extern-c binding is then
+# checked against all defined functions (`xae-t21a-chk-externs`). `smap` is the finalized prescan.
 def xae_t21a_chk_helper_redefs(forms, smap) -> bool:
     nms = al_map_get_or(smap, sym("__nt_names"), None)
-    if (nms is None):
+    hm = ({} if (nms is None) else xae_t21a_helper_map(reverse(nms), smap, {}, {}))
+    _h = (True if (nms is None) else xae_t21a_chk_defs(forms, hm, smap))
+    return xae_t21a_chk_externs(forms, hm, smap)
+
+# Raises the compiler's `--out-obj` diagnostic for the first extern-c binding (source order) whose name a top-level
+# definition also takes, as FFI validation finds it among the defined functions: a `def`, a struct, ADT or newtype
+# helper (`hm`), or a public function of the embedded stdlib.
+# local
+def xae_t21a_chk_externs(forms, hm, smap) -> bool:
+    ext = al_at(xae_t21a_top_names(forms, smap, [None, hm], None), 0)
+    if (ext is None):
         return True
     else:
-        return xae_t21a_chk_defs(forms, xae_t21a_helper_map(reverse(nms), smap, {}, {}), smap)
+        return xae_t21a_chk_extern_hits(reverse(ext), al_at(xae_t21a_top_names(forms, smap, [None, hm], True), 1))
+
+# Folds top-level `forms` (module wrappers removed, `progn` bodies spliced) into `#(externs defined)`: the extern-c
+# binding names, newest first, and (only when `defs-p`) the set of every other defined function name.
+# local
+def xae_t21a_top_names(forms, smap, acc, defs_p: bool):
+    if (not pairp(forms)):
+        return acc
+    else:
+        f = head(forms)
+        hn = (
+            string_downcase(str(head(f)))
+            if (pairp(f) and symbolp(head(f)) and (not (head(f) is None)) and pairp(tail(f)))
+            else ""
+        )
+        if (al_equal(hn, "__xa_mod_top") and pairp(tail(tail(f)))):
+            return xae_t21a_top_names(cons(nth(2, f), tail(forms)), smap, acc, defs_p)
+        elif (al_equal(hn, "progn") and al_truthy(xae_proper_list_p(f))):
+            return xae_t21a_top_names(append(tail(f), tail(forms)), smap, acc, defs_p)
+        elif (al_equal(hn, "extern-c") and symbolp(head(tail(f))) and (not (head(tail(f)) is None))):
+            return xae_t21a_top_names(tail(forms), smap, [cons(head(tail(f)), al_at(acc, 0)), al_at(acc, 1)], defs_p)
+        elif (not al_truthy(defs_p)):
+            return xae_t21a_top_names(tail(forms), smap, acc, defs_p)
+        else:
+            return xae_t21a_top_names(tail(forms), smap, [al_at(acc, 0), xae_t21a_put_names(xae_t21a_form_names(hn, f, smap), al_at(acc, 1))], defs_p)
+
+# Adds each name of `names` to set `m`.
+# local
+def xae_t21a_put_names(names, m):
+    if (not pairp(names)):
+        return m
+    else:
+        return xae_t21a_put_names(tail(names), map_put(m, head(names), True))
+
+# Raises for the first extern-c binding of `exts` named like a member of `defs` or a public stdlib function.
+# local
+def xae_t21a_chk_extern_hits(exts, defs) -> bool:
+    if (not pairp(exts)):
+        return True
+    elif al_truthy((
+        lambda low:
+            (True if (low in defs) else xae_t21a_std_fn_p(low))
+    )(string_downcase(str(head(exts))))):
+        return xae_raise(("FFI error: extern-c binding " + str(head(exts)) + " collides with a defined function"))
+    else:
+        return xae_t21a_chk_extern_hits(tail(exts), defs)
+
+# True for a public function the compiler's embedded stdlib defines in every unit (the `src/xa_stdlib_embed.aln`
+# defuns without an `xa-` prefix), which FFI validation counts among the defined functions.
+# local
+def xae_t21a_std_fn_p(low: str) -> bool:
+    return xae_t21a_str_in_p(low, [
+        "pvec-empty",
+        "pvecp",
+        "pvec-len",
+        "pvec-ref",
+        "pvec-set",
+        "pvec-push",
+        "map-get-or",
+        "get-or",
+        "vec-get-or",
+        "pvec-get-or",
+        "list-head-or",
+        "try-parse-lisp"
+    ])
 
 # Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
 # helper of the program (FFI validation finds every helper among the defined functions); returns t otherwise.

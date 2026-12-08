@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 69 fns, 0 structs | 1 effectful]
+// [Alien pure view (go) | 75 fns, 0 structs | 1 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -856,7 +856,7 @@ func xaeT21aBaseAffineP(ty any, tpset any, smap any, depth int64) bool {
 	if (depth > 32) {
 		return nil
 	} else {
-		ex := xaeT21aTaExp(ty, tpset, map[any]any{}, nil, smap, 0)
+		ex := xaeT21aUnwrapNt(xaeT21aTaExp(ty, tpset, map[any]any{}, nil, smap, 0), tpset, smap)
 		hd := func() any {
 			if (symbolp(ex) && (!(ex == nil))) {
 				return ex
@@ -887,10 +887,32 @@ func xaeT21aBaseAffineP(ty any, tpset any, smap any, depth int64) bool {
 	}
 }
 
+// The nominal `N` for a `(struct N)` the alias expansion wrote for newtype `N`, unless the header parameters `tpset`
+// shadow `N`, as the compiler's `xa-ta-unwrap-nt` gives it back at every use site; any other type is unchanged.
+// local
+func xaeT21aUnwrapNt(ty any, tpset any, smap any) any {
+	if (pairp(ty) &&
+		symbolp(alHead(ty)) &&
+		alEqual(stringDowncase(alStr(alHead(ty))), "struct") &&
+		pairp(alTail(ty)) &&
+		(alTail(alTail(ty)) == nil) &&
+		symbolp(alHead(alTail(ty))) &&
+		(!(alHead(alTail(ty)) == nil))) {
+		s := stringDowncase(alStr(alHead(alTail(ty))))
+		if (alHas(smap, alSym(alCat("__nt_base:", s))) && (!(alHas(tpset, s)))) {
+			return alHead(alTail(ty))
+		} else {
+			return ty
+		}
+	} else {
+		return ty
+	}
+}
+
 // Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
 // (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
-// body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
-// newtype directly stands for its carrier struct, not for the newtype's chain.
+// body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes the capture-free `(struct Name)`, which
+// `xae-t21a-unwrap-nt` turns back into a newtype, so an alias that names a newtype stands for that newtype.
 // local
 func xaeT21aTaExp(ty any, tpset any, sub any, inbody bool, smap any, depth int64) any {
 	if (depth > 32) {
@@ -1502,14 +1524,107 @@ func xaeT21aChkDefs(forms any, hm any, smap any) bool {
 
 // Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
 // a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
-// name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+// name to the helper while its checker would type the call with the other definition. Every extern-c binding is then
+// checked against all defined functions (`xae-t21a-chk-externs`). `smap` is the finalized prescan.
 func xaeT21aChkHelperRedefs(forms any, smap any) bool {
 	nms := alMapGetOr(smap, alSym("__nt_names"), nil)
-	if (nms == nil) {
+	hm := func() any { if (nms == nil) { return map[any]any{} }; return xaeT21aHelperMap(reverse(nms), smap, map[any]any{}, map[any]any{}) }()
+	_h := func() any { if (nms == nil) { return true }; return xaeT21aChkDefs(forms, hm, smap) }()
+	return xaeT21aChkExterns(forms, hm, smap)
+}
+
+// Raises the compiler's `--out-obj` diagnostic for the first extern-c binding (source order) whose name a top-level
+// definition also takes, as FFI validation finds it among the defined functions: a `def`, a struct, ADT or newtype
+// helper (`hm`), or a public function of the embedded stdlib.
+// local
+func xaeT21aChkExterns(forms any, hm any, smap any) bool {
+	ext := alAt(xaeT21aTopNames(forms, smap, []any{nil, hm}, nil), 0)
+	if (ext == nil) {
 		return true
 	} else {
-		return xaeT21aChkDefs(forms, xaeT21aHelperMap(reverse(nms), smap, map[any]any{}, map[any]any{}), smap)
+		return xaeT21aChkExternHits(reverse(ext), alAt(xaeT21aTopNames(forms, smap, []any{nil, hm}, true), 1))
 	}
+}
+
+// Folds top-level `forms` (module wrappers removed, `progn` bodies spliced) into `#(externs defined)`: the extern-c
+// binding names, newest first, and (only when `defs-p`) the set of every other defined function name.
+// local
+func xaeT21aTopNames(forms any, smap any, acc any, defsP bool) any {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f := alHead(forms)
+		hn := func() any { if (pairp(f) && symbolp(alHead(f)) && (!(alHead(f) == nil)) && pairp(alTail(f))) { return stringDowncase(alStr(alHead(f))) }; return "" }()
+		if (alEqual(hn, "__xa_mod_top") && pairp(alTail(alTail(f)))) {
+			return xaeT21aTopNames(alCons(nth(2, f), alTail(forms)), smap, acc, defsP)
+		} else if (alEqual(hn, "progn") && alTruthy(xaeProperListP(f))) {
+			return xaeT21aTopNames(append(alTail(f), alTail(forms)), smap, acc, defsP)
+		} else if (alEqual(hn, "extern-c") && symbolp(alHead(alTail(f))) && (!(alHead(alTail(f)) == nil))) {
+			return xaeT21aTopNames(
+				alTail(forms),
+				smap,
+				[]any{alCons(alHead(alTail(f)), alAt(acc, 0)), alAt(acc, 1)},
+				defsP,
+			)
+		} else if (!alTruthy(defsP)) {
+			return xaeT21aTopNames(alTail(forms), smap, acc, defsP)
+		} else {
+			return xaeT21aTopNames(
+				alTail(forms),
+				smap,
+				[]any{alAt(acc, 0), xaeT21aPutNames(xaeT21aFormNames(hn, f, smap), alAt(acc, 1))},
+				defsP,
+			)
+		}
+	}
+}
+
+// Adds each name of `names` to set `m`.
+// local
+func xaeT21aPutNames(names any, m any) any {
+	if (!pairp(names)) {
+		return m
+	} else {
+		return xaeT21aPutNames(alTail(names), alPut(m, alHead(names), true))
+	}
+}
+
+// Raises for the first extern-c binding of `exts` named like a member of `defs` or a public stdlib function.
+// local
+func xaeT21aChkExternHits(exts any, defs any) bool {
+	if (!pairp(exts)) {
+		return true
+	} else if alTruthy(func() any {
+		low := stringDowncase(alStr(alHead(exts)))
+		return alOr(alHas(defs, low), func() any { return xaeT21aStdFnP(low) })
+	}()) {
+		return xaeRaise(alCat("FFI error: extern-c binding ", alStr(alHead(exts)), " collides with a defined function"))
+	} else {
+		return xaeT21aChkExternHits(alTail(exts), defs)
+	}
+}
+
+// True for a public function the compiler's embedded stdlib defines in every unit (the `src/xa_stdlib_embed.aln`
+// defuns without an `xa-` prefix), which FFI validation counts among the defined functions.
+// local
+func xaeT21aStdFnP(low string) bool {
+	return xaeT21aStrInP(
+		low,
+		[]any{
+			"pvec-empty",
+			"pvecp",
+			"pvec-len",
+			"pvec-ref",
+			"pvec-set",
+			"pvec-push",
+			"map-get-or",
+			"get-or",
+			"vec-get-or",
+			"pvec-get-or",
+			"list-head-or",
+			"try-parse-lisp",
+		},
+	)
 }
 
 // Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
