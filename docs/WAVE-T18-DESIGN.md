@@ -981,15 +981,21 @@ Layout and invariants of (c):
 
 ### 4.5 Lowering
 
-Per `(trait t, impl type C)` packed in a unit, Pass B emits one private thunk per method `m` (z-encoded names under
-the reserved `__xat_` prefix). Its effect clause is the method's own, `sigma_C(effs(m))` in normal form, not the
-impl's whole effect set:
+Per dyn nominal and impl type `C` packed in a unit, Pass B emits one private thunk per slot method `m` (z-encoded
+names under the reserved `__xat_` prefix). Its effect clause is the method's own, `sigma_C(effs(m))` in normal form,
+not the impl's whole effect set:
 
 ```lisp
 (def- __xat_dyn_<t>_<c>_<m> ((d (dyn (<t> <Eff>))) (x2 A2) ...) -> R <sigma_C(effs(m))>
   (<impl-helper-of-m-for-C> (__xa_uniq nil (__xa_b_vec-ref d 1) nil '(__xa_dynself <C>)) x2 ...))
 ```
 
+- The thunk's first parameter has the packed nominal's type, so the thunk is keyed by that nominal too. The name
+  above is the one for the plain nominal of `m`'s own trait `t`; any other nominal (a subtrait's `(dyn S)` reaching
+  a supertrait method, or a spec that binds associated types) prefixes its z-encoded name,
+  `__xat_dyn__<nominal>_<t>_<c>_<m>`. Without it, packing one receiver into `(dyn S)` and `(dyn t)`, or into
+  `(dyn t)` and `(dyn (t (= (A) i64)))`, shared one thunk whose entry check refused the second nominal's values
+  (`Runtime type error`). A z-encoded component is never empty and never holds `_`, so the two forms cannot meet.
 - `pack-dyn` lowers to `(__xa_uniq nil (__xa_b_vec '|__struct_ dyn:<t>| e __xat_dyn_<t>_<c>_<m1> ...) nil
   '(__xa_dynpack <spec> <C>))`, carrying the receiver type `C` that Pass B inferred. `xa-trdyn-eval-pack` gives the
   checker the `(dyn spec)` result type without the struct-literal path: it evaluates the receiver `e` (slot 2 of the
