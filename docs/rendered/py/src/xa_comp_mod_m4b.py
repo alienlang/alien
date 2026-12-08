@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 184 fns, 0 structs | 18 effectful]
+# [Alien pure view (python) | 186 fns, 0 structs | 19 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -2530,18 +2530,33 @@ def xa_compile_air_m4b_elf_full_prof(forms, caps_str, shk, prof, pure, o2, contr
 # !caps: (!jit !io !try)
 def xa_air_m4b_elf_from_prep(mod1c, mres0, o2, prof):
     if al_truthy(xa_cli_verify_ir_p()):
-        cmod = xa_air_prep_cmod_canon_tail(mod1c, mres0, o2)
-        top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
-        lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, ["module", True, None])
-        hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
-        no_inl = xa_air_m4b_no_inline_p(cmod, prof)
-        return xa_air_m4b_finish_hmod_ir(cmod, top_fn, prof, (al_bool((no_inl is None)) if al_truthy(o2) else None), no_inl, hmod, True)
+        return xa_air_m4b_verified_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
     else:
         r = xa_try((lambda : xa_air_m4b_overlap_elf(mod1c, mres0, o2, prof)))
         if al_equal(al_at(r, 0), sym("ok")):
             return al_at(r, 1)
         else:
             return xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
+
+# Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+# sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
+# !caps: (!jit !try)
+def xa_air_m4b_verified_cmod_elf(cmod, prof):
+    top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
+    no_inl = xa_air_m4b_no_inline_p(cmod, prof)
+    inline_p = (
+        (al_bool((not al_truthy(xa_cmod_sandbox_p(cmod)))) and al_bool((no_inl is None)))
+        if al_truthy(xa_cmod_o2_p(cmod))
+        else None
+    )
+    plan = (xa_air_m4b_inline_plan(cmod) if al_truthy(inline_p) else {})
+    if (al_len(plan) > 0):
+        pk = xa_air_m4b_o2_inline_pick(cmod, plan, top_fn)
+        return xa_air_m4b_finish_hmod_ir(nth(0, pk), top_fn, None, None, True, xa_air_mk_mod("module", nth(2, pk), nth(1, pk), ["target-independent"]), True)
+    else:
+        lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, ["module", True, None])
+        hmod = (raise_err(tail(lr)) if al_truthy(xa_air_err_p(lr)) else tail(lr))
+        return xa_air_m4b_finish_hmod_ir(cmod, top_fn, prof, inline_p, no_inl, hmod, True)
 
 # Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
 # precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
@@ -3435,10 +3450,22 @@ def xa_air_m4b_inline_phases(cmod, fns, ct, plan, kinds):
         return cons(cmod, xa_air_opt_h_inline_m4b_fns(fns, kinds))
 
 # Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-# (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
-# gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+# (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
 def xa_air_m4b_o2_inline_single_pass(cmod, plan0, chk):
     top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0)
+    pk = xa_air_m4b_o2_inline_pick(cmod, plan0, top_fn)
+    final_cmod = nth(0, pk)
+    final_fns = nth(1, pk)
+    data = nth(2, pk)
+    if (xa_list_len(final_fns) >= 128):
+        return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
+    else:
+        _c = xa_air_run_deferred_chk(chk)
+        return xa_air_m4b_finish_hmod(final_cmod, top_fn, None, None, True, xa_air_mk_mod("module", data, final_fns, ["target-independent"]))
+
+# Lower once and apply the `-O2` inline plan, returning `(cmod fns data)`; shared by the stock and checked builds so
+# both inline identically. The plan gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+def xa_air_m4b_o2_inline_pick(cmod, plan0, top_fn):
     sr = xa_air_l_scan_cmod(cmod, top_fn, None)
     sigs = (raise_err(tail(sr)) if al_truthy(xa_air_err_p(sr)) else nth(0, tail(sr)))
     plan = xa_air_m4b_inline_plan_duals(map_keys(plan0), sigs, plan0)
@@ -3454,13 +3481,7 @@ def xa_air_m4b_o2_inline_single_pass(cmod, plan0, chk):
         if al_num_eq(al_len(head(ct)), 0)
         else xa_air_m4b_inline_phases(cmod, fns, ct, plan, kinds)
     )
-    final_cmod = head(picked)
-    final_fns = tail(picked)
-    if (xa_list_len(final_fns) >= 128):
-        return xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
-    else:
-        _c = xa_air_run_deferred_chk(chk)
-        return xa_air_m4b_finish_hmod(final_cmod, top_fn, None, None, True, xa_air_mk_mod("module", data, final_fns, ["target-independent"]))
+    return [head(picked), tail(picked), data]
 
 # Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 # it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.

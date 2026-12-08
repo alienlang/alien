@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 184 fns, 0 structs | 18 effectful]
+// [Alien pure view (rust) | 186 fns, 0 structs | 19 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2715,12 +2715,7 @@ pub fn xa_compile_air_m4b_elf_full_prof(forms: Val, caps_str: Val, shk: Val, pro
 // !caps: (!jit !io !try)
 pub fn xa_air_m4b_elf_from_prep(mod1c: Val, mres0: Val, o2: Val, prof: Val) -> Val {
     if al_truthy(&(xa_cli_verify_ir_p())) {
-        let cmod = xa_air_prep_cmod_canon_tail(mod1c, mres0, o2);
-        let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
-        let lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, vec!["module", true, None]);
-        let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
-        let no_inl = xa_air_m4b_no_inline_p(cmod, prof);
-        xa_air_m4b_finish_hmod_ir(cmod, top_fn, prof, (if al_truthy(&(o2)) { no_inl.is_none() } else { None }), no_inl, hmod, true)
+        xa_air_m4b_verified_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
     } else {
         let r = xa_try(
             (|| {
@@ -2732,6 +2727,28 @@ pub fn xa_air_m4b_elf_from_prep(mod1c: Val, mres0: Val, o2: Val, prof: Val) -> V
         } else {
             xa_compile_air_m4b_cmod_elf(xa_air_prep_cmod_canon_tail(mod1c, mres0, o2), prof)
         }
+    }
+}
+
+/// Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+/// sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
+// !caps: (!jit !try)
+pub fn xa_air_m4b_verified_cmod_elf(cmod: Val, prof: Val) -> Val {
+    let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
+    let no_inl = xa_air_m4b_no_inline_p(cmod, prof);
+    let inline_p = if al_truthy(&(xa_cmod_o2_p(cmod))) {
+        ((!al_truthy(&(xa_cmod_sandbox_p(cmod)))) && no_inl.is_none())
+    } else {
+        None
+    };
+    let plan = (if al_truthy(&(inline_p)) { xa_air_m4b_inline_plan(cmod) } else { HashMap::new() });
+    if (plan.len() > 0) {
+        let pk = xa_air_m4b_o2_inline_pick(cmod, plan, top_fn);
+        xa_air_m4b_finish_hmod_ir(nth(0, pk), top_fn, None, None, true, xa_air_mk_mod("module", nth(2, pk), nth(1, pk), vec!["target-independent"]), true)
+    } else {
+        let lr = xa_air_l_lower_mod_cmod_opts(cmod, top_fn, vec!["module", true, None]);
+        let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
+        xa_air_m4b_finish_hmod_ir(cmod, top_fn, prof, inline_p, no_inl, hmod, true)
     }
 }
 
@@ -3722,10 +3739,24 @@ fn xa_air_m4b_inline_phases(cmod: Val, fns: Val, ct: Val, plan: Val, kinds: Val)
 }
 
 /// Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-/// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
-/// gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+/// (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
 pub fn xa_air_m4b_o2_inline_single_pass(cmod: Val, plan0: Val, chk: Val) -> Val {
     let top_fn = xa_air_pick_top_fn(xa_cmod_xcmfuns(cmod), 0);
+    let pk = xa_air_m4b_o2_inline_pick(cmod, plan0, top_fn);
+    let final_cmod = nth(0, pk);
+    let final_fns = nth(1, pk);
+    let data = nth(2, pk);
+    if (xa_list_len(final_fns) >= 128) {
+        xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
+    } else {
+        let _c = xa_air_run_deferred_chk(chk);
+        xa_air_m4b_finish_hmod(final_cmod, top_fn, None, None, true, xa_air_mk_mod("module", data, final_fns, vec!["target-independent"]))
+    }
+}
+
+/// Lower once and apply the `-O2` inline plan, returning `(cmod fns data)`; shared by the stock and checked builds so
+/// both inline identically. The plan gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+pub fn xa_air_m4b_o2_inline_pick(cmod: Val, plan0: Val, top_fn: Val) -> Val {
     let sr = xa_air_l_scan_cmod(cmod, top_fn, None);
     let sigs = (if al_truthy(&(xa_air_err_p(sr))) { panic!("{}", tail(sr)) } else { nth(0, tail(sr)) });
     let plan = xa_air_m4b_inline_plan_duals(map_keys(plan0), sigs, plan0);
@@ -3741,14 +3772,7 @@ pub fn xa_air_m4b_o2_inline_single_pass(cmod: Val, plan0: Val, chk: Val) -> Val 
     } else {
         xa_air_m4b_inline_phases(cmod, fns, ct, plan, kinds)
     };
-    let final_cmod = head(picked);
-    let final_fns = tail(picked);
-    if (xa_list_len(final_fns) >= 128) {
-        xa_air_m4b_finish_hmod_par(final_cmod, top_fn, None, final_fns, data, chk)
-    } else {
-        let _c = xa_air_run_deferred_chk(chk);
-        xa_air_m4b_finish_hmod(final_cmod, top_fn, None, None, true, xa_air_mk_mod("module", data, final_fns, vec!["target-independent"]))
-    }
+    vec![head(picked), tail(picked), data]
 }
 
 /// Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares

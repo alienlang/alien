@@ -397,7 +397,8 @@ pub fn xa_obj_pick_entry_lbl(fn_lbl_map: Val) -> Val {
     }
 }
 
-/// Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod.
+/// Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
+/// builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 // local
 fn xa_obj_x64_compile_fns_td_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod: Val, ra_tgt: Val, td: Val, check_p: Val, nogc: Val, nhr_ctx: Val, acc: Val) -> Val {
     if funcs.is_none() {
@@ -419,7 +420,17 @@ fn xa_obj_x64_compile_fns_td_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cm
             panic!("{}", tail(res));
         } else {
             let pl = tail(res);
-            xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, cons(xa_peephole_for_mod(nth(0, pl), nth(1, pl)), acc))
+            let ir = xa_peephole_for_mod(nth(0, pl), nth(1, pl));
+            let e = if al_truthy(&(check_p)) {
+                xa_be_x64_final_ir_err(xa_air_fn_name(head(funcs)), ir, nth(2, pl))
+            } else {
+                None
+            };
+            if al_truthy(&(e)) {
+                panic!("{}", e);
+            } else {
+                xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, cons(ir, acc))
+            }
         }
     }
 }
