@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 162 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 163 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1932,12 +1932,21 @@ func xaBeX64BlkMaxStage(insts any, i any, n any, mx any) any {
 	}
 }
 
+// True when `l.cpu.has` arguments `args` name `avx2-fma`, which lowers to one load of a cached runtime flag (no CPUID,
+// so no fixed-register clobbers and no rbx save slot).
+func xaBeX64CpuHasFlagP(args any) any {
+	return (pairp(args) &&
+		pairp(alHead(args)) &&
+		stringp(xaAirVOpArg1(alHead(args))) &&
+		alEqual(stringDowncase(xaAirVOpArg1(alHead(args))), "avx2-fma"))
+}
+
 // Conservatively detect instructions whose lowering may spill a register to [rbp+tmp0..tmp3].
 func xaBeX64InstMayUseTmpP(ins any) any {
 	op := alStr(xaAirInstOp(ins))
 	return (alEqual(op, "l.bswap") ||
 		alEqual(op, "l.rotr32") ||
-		alEqual(op, "l.cpu.has") ||
+		(alEqual(op, "l.cpu.has") && (!alTruthy(xaBeX64CpuHasFlagP(xaAirInstArgs(ins))))) ||
 		alEqual(op, "l.fence") ||
 		alEqual(op, "l.sys") ||
 		alEqual(op, "l.xchg") ||
@@ -3780,7 +3789,7 @@ func xaBeX64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 				return []any{"rax", "rcx"}
 			} else if (alTruthy(allocP) || alTruthy(wbP) || alTruthy(memsetP)) {
 				return allCallerClobs
-			} else if ((c2 == 99) && alEqual(opstr, "l.cpu.has")) {
+			} else if ((c2 == 99) && alEqual(opstr, "l.cpu.has") && (!alTruthy(xaBeX64CpuHasFlagP(rawArgs)))) {
 				return []any{"rax", "rcx", "rdx"}
 			} else if ((ukind == 1) || (con == 16)) {
 				return []any{"rax", "rdx"}

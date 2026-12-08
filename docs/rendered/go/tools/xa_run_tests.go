@@ -3297,6 +3297,18 @@ func xrtWave1CoreJobs(repo any, needCd any, wd any, selfExe any, scriptPath any,
 		),
 		xrtMkJob(
 			alSym("temp-cmd"),
+			"avx2-v4f64",
+			"",
+			[]any{
+				repo,
+				needCd,
+				"avx2v4f64",
+				xrtAlnScript(repo, "tests/compiler/avx2_v4f64_test.aln", nil),
+				envS,
+			},
+		),
+		xrtMkJob(
+			alSym("temp-cmd"),
 			"p12-typefacts",
 			"",
 			[]any{

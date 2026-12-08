@@ -2159,10 +2159,22 @@
 (def xa-be-x64-ra-remat (air-fn0 fast-ra-p check-p target nogc-fns)
   (xa-be-x64-ra-remat-ipra air-fn0 fast-ra-p check-p target nogc-fns nil))
 
-;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
-;; function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn), then its vector offsets fold into
-;; SIB displacements (xa-be-x64-vsib-fold-fn).
+;; xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). A
+;; function holding a dual-width AVX2 select (xa-air-opt-lv-avx2-p) whose allocation leaves a 256-bit instruction
+;; without a register-resident lowering (the fast allocator, or xa-be-x64-wide-unlowered-p: a spilled vector, or a
+;; load / store whose base and offset both spilled) is allocated again with every select sent to its 128-bit arm
+;; (xa-air-opt-lv-avx2-strip-fn), so it never fails to compile.
 (def xa-be-x64-ra-remat-ipra (air-fn00 fast-ra-p check-p target nogc-fns ipra-m)
+  (let* ((dual (xa-air-opt-lv-avx2-p air-fn00))
+         (r (if (and dual fast-ra-p) nil (xa-be-x64-ra-remat-core air-fn00 fast-ra-p check-p target nogc-fns ipra-m))))
+    (if (and dual
+             (or (null r) (xa-be-x64-wide-unlowered-p (nth 0 r) (nth 1 (nth 1 r)) (xa-air-ra-res-loc-map (nth 2 r)))))
+      (xa-be-x64-ra-remat-core (xa-air-opt-lv-avx2-strip-fn air-fn00) fast-ra-p check-p target nogc-fns ipra-m)
+      r)))
+
+;; xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
+;; first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+(def xa-be-x64-ra-remat-core (air-fn00 fast-ra-p check-p target nogc-fns ipra-m)
   (let* ((air-fn0 (xa-be-x64-vsib-fold-fn (xa-air-l-r1w-fn air-fn00)))
          (air-fn (if fast-ra-p air-fn0 (xa-air-ra-remat-presplit air-fn0 target)))
          (mir0 (xa-be-x64-ipra-apply (xa-be-x64-build-mir-nogc air-fn target nogc-fns) air-fn ipra-m))

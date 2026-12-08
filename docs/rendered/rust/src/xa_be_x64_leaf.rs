@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 103 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -15,6 +15,8 @@ impl<T: AlienTruthy + ?Sized> AlienTruthy for &T { fn is_alien_truthy(&self) -> 
 macro_rules! alien_truthy_always { ($($t:ty),+) => { $(impl AlienTruthy for $t { fn is_alien_truthy(&self) -> bool { true } })+ }; }
 alien_truthy_always!(i8, i16, i32, i64, i128, isize, u8, u16, u32, u64, u128, usize, f32, f64, char, str, String);
 fn al_truthy<T: AlienTruthy + ?Sized>(x: &T) -> bool { x.is_alien_truthy() }
+fn al_or<T: AlienTruthy>(a: T, b: impl FnOnce() -> T) -> T { if a.is_alien_truthy() { a } else { b() } } // first non-nil operand
+fn al_vec_ref<T: Clone>(v: impl AsRef<[T]>, i: i64) -> T { let s = v.as_ref(); let k = if i < 0 { (s.len() as i64) + i } else { i }; s[k as usize].clone() }
 fn al_div(a: i64, b: i64) -> i64 { let q = a / b; if a % b != 0 && ((a < 0) != (b < 0)) { q - 1 } else { q } } // floored
 fn al_wrap(x: i64) -> i64 { (x << 3) >> 3 } // fixnum ops wrap at 61 bits
 
@@ -2088,13 +2090,19 @@ pub fn xa_be_x64_v_binop_opc_16(opstr: Val, ety: Val) -> Val {
     }
 }
 
-/// Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
-/// register pair (aliased or not) is exact; nil when either side is spilled.
+/// Register-resident `v.sqrt` of a `(vec f64 2)` or `(vec f64 4)`: one `sqrtpd dst, src` (16 bytes) or AVX `vsqrtpd
+/// ymm_dst, ymm_src` (32 bytes, MIR 214), whose destination is write-only, so every register pair (aliased or not) is
+/// exact; nil when either side is spilled.
 pub fn xa_be_x64_v_fast_sqrt(src_op: Val, d0_xloc: Val, d0_ty: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
     let dx = xa_be_x64_op_xmm_id(d0_xloc);
     let sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr);
-    if ((dx >= 0) && (sx >= 0) && (xa_be_x64_v_bytes(d0_ty) == 16)) {
+    let tb = xa_be_x64_v_bytes(d0_ty);
+    if ((dx < 0) || (sx < 0)) {
+        None
+    } else if (tb == 16) {
         xa_be_x64_emit(vec![209, dx, sx], st)
+    } else if ((tb == 32) && (nth(0, xa_be_x64_vec_info(d0_ty)) == "f64")) {
+        xa_be_x64_emit(vec![214, dx, sx], st)
     } else {
         None
     }
@@ -2120,13 +2128,54 @@ pub fn xa_be_x64_emit_v_sqrt_mem(d0_xloc: Val, src_op: Val, loc_map: Val, vmap: 
     }
 }
 
+/// Address form of `base + off + disp` for a register-resident v.load / v.store from the base and offset GPR ids `bg`
+/// / `og` (-1 outside the general registers), whether the base is a variable (`b-var`), the offset's operand tag
+/// `otag`, the immediate offset with the tail displacement folded in (`oimm`, nil unless `otag` is 'imm-i) and that
+/// displacement `d0`: 'imm (GPR base + disp) or 'imm-r11 (spilled base loaded into r11), 'sib or 'sib-swap (GPR base and
+/// index, swapped for an rsp index), 'b11 or 'b11-swap (spilled base in r11 beside a GPR index), 'o11 (spilled offset in
+/// r11 as the index), or nil when no form applies. The emitter (xa-be-x64-v-mem-addr) and the AVX2 dual-width check
+/// (xa-be-x64-wide-unlowered-p) share this decision, so they cannot disagree.
+pub fn xa_be_x64_v_mem_form(bg: i64, og: i64, b_var: Val, otag: Val, oimm: Val, d0: Val) -> Val {
+    if (!oimm.is_none()) {
+        if (!al_truthy(&(xa_be_x64_i32_fits(oimm)))) {
+            None
+        } else if (bg >= 0) {
+            sym("imm")
+        } else if al_truthy(&(b_var)) {
+            sym("imm-r11")
+        } else {
+            None
+        }
+    } else if (!(al_eq(otag, sym("var")) && al_truthy(&(xa_be_x64_i32_fits(d0))))) {
+        None
+    } else if ((bg >= 0) && (og >= 0)) {
+        if (!(og == 4)) {
+            sym("sib")
+        } else if (!(bg == 4)) {
+            sym("sib-swap")
+        } else {
+            None
+        }
+    } else if ((og >= 0) && al_truthy(&(b_var))) {
+        if (og == 4) {
+            sym("b11-swap")
+        } else {
+            sym("b11")
+        }
+    } else if (bg >= 0) {
+        sym("o11")
+    } else {
+        None
+    }
+}
+
 /// Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
-/// xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)`: an immediate offset folds into disp (idx -1, a
-/// base+disp access), a GPR offset is the SIB index (an rsp index trades places with the base), and one spilled base
-/// or offset loads into scratch r11 first. nil when neither form applies (the memory-staged lowering takes over).
+/// xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)` in the form xa-be-x64-v-mem-form picks: an immediate
+/// offset folds into disp (idx -1, a base+disp access), a GPR offset is the SIB index (an rsp index trades places with
+/// the base), and one spilled base or offset loads into scratch r11 first. nil when neither form applies (the
+/// memory-staged lowering takes over).
 pub fn xa_be_x64_v_mem_addr(op_base: Val, op_off: Val, ext: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
     let d0 = xa_be_x64_v_ext_disp(ext);
-    let b_var = al_eq(xa_air_v_op_tag(op_base), sym("var"));
     let bg = xa_be_x64_sel_op_gpr(op_base, loc_map, vmap, fr);
     let og = xa_be_x64_sel_op_gpr(op_off, loc_map, vmap, fr);
     let oimm = if al_eq(xa_air_v_op_tag(op_off), sym("imm-i")) {
@@ -2134,37 +2183,173 @@ pub fn xa_be_x64_v_mem_addr(op_base: Val, op_off: Val, ext: Val, loc_map: Val, v
     } else {
         None
     };
-    if (!oimm.is_none()) {
-        if (!al_truthy(&(xa_be_x64_i32_fits(oimm)))) {
-            None
-        } else if (bg >= 0) {
-            vec![bg, -1, oimm, 0, st]
-        } else if al_truthy(&(b_var)) {
-            vec![11, -1, oimm, 0, xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, None, st)]
-        } else {
-            None
-        }
-    } else if (!(al_eq(xa_air_v_op_tag(op_off), sym("var")) && al_truthy(&(xa_be_x64_i32_fits(d0))))) {
+    let form = xa_be_x64_v_mem_form(bg, og, al_eq(xa_air_v_op_tag(op_base), sym("var")), xa_air_v_op_tag(op_off), oimm, d0);
+    if form.is_none() {
         None
-    } else if ((bg >= 0) && (og >= 0)) {
-        if (!(og == 4)) {
-            vec![bg, og, d0, 0, st]
-        } else if (!(bg == 4)) {
-            vec![og, bg, d0, 0, st]
-        } else {
-            None
-        }
-    } else if ((og >= 0) && al_truthy(&(b_var))) {
-        let st1 = xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, None, st);
-        if (og == 4) {
-            vec![og, 11, d0, 0, st1]
-        } else {
-            vec![11, og, d0, 0, st1]
-        }
-    } else if (bg >= 0) {
-        vec![bg, 11, d0, 0, xa_be_x64_load_op_gpr(op_off, 11, loc_map, vmap, fr, None, None, st)]
+    } else if al_eq(form, sym("imm")) {
+        vec![bg, -1, oimm, 0, st]
+    } else if al_eq(form, sym("imm-r11")) {
+        vec![11, -1, oimm, 0, xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, None, st)]
+    } else if al_eq(form, sym("sib")) {
+        vec![bg, og, d0, 0, st]
+    } else if al_eq(form, sym("sib-swap")) {
+        vec![og, bg, d0, 0, st]
+    } else if al_eq(form, sym("b11")) {
+        vec![11, og, d0, 0, xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, None, st)]
+    } else if al_eq(form, sym("b11-swap")) {
+        vec![og, 11, d0, 0, xa_be_x64_load_op_gpr(op_base, 11, loc_map, vmap, fr, None, None, st)]
     } else {
+        vec![bg, 11, d0, 0, xa_be_x64_load_op_gpr(op_off, 11, loc_map, vmap, fr, None, None, st)]
+    }
+}
+
+/// GPR id of operand `op` under an allocation (`vmap`: AIR name -> vreg id, `loc-map`: vreg id -> location), -1 for a
+/// constant or a value outside the general registers: xa-be-x64-sel-op-gpr before the frame exists.
+pub fn xa_be_x64_ra_op_gpr(op: Val, vmap: Val, loc_map: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("var")) {
+        let vid = xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op));
+        let loc = (if vid.is_none() { None } else { loc_map.get(vid) });
+        if stringp(loc) {
+            xa_be_x64_gpr_id(loc)
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+}
+
+/// XMM id of operand `op` under an allocation (as xa-be-x64-ra-op-gpr): -1 for a constant or a value placed outside
+/// the vector registers, -2 for a variable with no location at all.
+pub fn xa_be_x64_ra_op_xmm(op: Val, vmap: Val, loc_map: Val) -> Val {
+    if al_eq(xa_air_v_op_tag(op), sym("var")) {
+        let vid = xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op));
+        let loc = (if vid.is_none() { None } else { loc_map.get(vid) });
+        if loc.is_none() {
+            -2
+        } else if stringp(loc) {
+            xa_be_x64_xmm_id(loc)
+        } else {
+            -1
+        }
+    } else {
+        -1
+    }
+}
+
+/// True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
+/// allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
+/// result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
+/// base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
+/// `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
+/// instructions are never reported.
+pub fn xa_be_x64_wide_inst_bad_p(ins: Val, valtbl: Val, vmap: Val, loc_map: Val) -> Val {
+    let opstr = xa_air_inst_op(ins).to_string();
+    let args = xa_air_inst_args(ins);
+    let ds = xa_air_inst_dsts(ins);
+    let d0_ty = (if pairp(ds) { xa_air_v_dst_type(head(ds)) } else { None });
+    let has_ty = (pairp(args) && al_eq(xa_air_v_op_tag(head(args)), sym("imm-type")));
+    let rem = (if al_truthy(&(has_ty)) { tail(args) } else { args });
+    if (!((opstr.len() > 2) && (al_at(opstr, 0) == 118) && (al_at(opstr, 1) == 46))) {
         None
+    } else if (!(al_truthy(&(xa_be_x64_v_wide_inst_p(opstr, args, d0_ty, valtbl))))) {
+        None
+    } else if (pairp(ds) &&
+        (xa_be_x64_ra_op_xmm(vec![sym("var"), xa_air_v_dst_name(head(ds))], vmap, loc_map) == -1)) {
+        true
+    } else if (opstr == "v.load") {
+        xa_be_x64_wide_mem_bad_p(rem, tail(tail(rem)), vmap, loc_map)
+    } else if (opstr == "v.store") {
+        if (!pairp(tail(tail(rem)))) {
+            true
+        } else {
+            if (xa_be_x64_ra_op_xmm(nth(2, rem), vmap, loc_map) < 0) {
+                true
+            } else {
+                xa_be_x64_wide_mem_bad_p(rem, tail(tail(tail(rem))), vmap, loc_map)
+            }
+        }
+    } else if ((opstr == "v.add") || (opstr == "v.sub") || (opstr == "v.mul") || (opstr == "v.div")) {
+        (
+            (!pairp(tail(args))) ||
+            (
+                (xa_be_x64_ra_op_xmm(nth(0, args), vmap, loc_map) < 0) ||
+                (
+                    (xa_be_x64_ra_op_xmm(nth(1, args), vmap, loc_map) < 0) ||
+                    (xa_be_x64_v_binop_opc(opstr, nth(0, xa_be_x64_vec_info(d0_ty)), 32)).is_none()
+                )
+            )
+        )
+    } else if (opstr == "v.sqrt") {
+        ((!pairp(rem)) || (xa_be_x64_ra_op_xmm(head(rem), vmap, loc_map) < 0))
+    } else if (opstr == "v.broadcast") {
+        (!(pairp(rem) &&
+            (nth(0, xa_be_x64_vec_info(d0_ty)) == "f64") &&
+            (al_eq(xa_air_v_op_tag(head(rem)), sym("var")) ||
+                al_eq(xa_air_v_op_tag(head(rem)), sym("imm-f")))))
+    } else {
+        true
+    }
+}
+
+/// True when the base and offset `rem` (then tail `ext`) of a 256-bit v.load / v.store have no address form
+/// (xa-be-x64-v-mem-form) under the allocation.
+pub fn xa_be_x64_wide_mem_bad_p(rem: Val, ext: Val, vmap: Val, loc_map: Val) -> Val {
+    if (!(pairp(rem) && pairp(tail(rem)))) {
+        true
+    } else {
+        let ob = nth(0, rem);
+        let oo = nth(1, rem);
+        let d0 = xa_be_x64_v_ext_disp(ext);
+        let oimm = (if al_eq(xa_air_v_op_tag(oo), sym("imm-i")) { (d0 + xa_air_v_op_arg1(oo)) } else { None });
+        (xa_be_x64_v_mem_form(xa_be_x64_ra_op_gpr(ob, vmap, loc_map), xa_be_x64_ra_op_gpr(oo, vmap, loc_map), al_eq(xa_air_v_op_tag(ob), sym("var")), xa_air_v_op_tag(oo), oimm, d0)).is_none()
+    }
+}
+
+/// True when some 256-bit value of AIR-L function `air-fn` (a block parameter included, which moves on edges as a
+/// "ymmN" register) is placed outside the vector registers, or some 256-bit instruction has no register-resident
+/// lowering (xa-be-x64-wide-inst-bad-p), under the allocation (`vmap`, `loc-map`): a dual-width AVX2 function must then
+/// drop its 256-bit arms (xa-be-x64-ra-remat-ipra) instead of failing to compile.
+pub fn xa_be_x64_wide_unlowered_p(air_fn: Val, vmap: Val, loc_map: Val) -> Val {
+    let blocks = xa_air_fn_blocks(air_fn);
+    let valtbl = xa_air_fn_valtbl(air_fn);
+    al_or(
+        xa_be_x64_wide_spill_loop((if valtbl.is_none() { None } else { map_keys(valtbl) }), valtbl, vmap, loc_map),
+        || xa_be_x64_wide_unlowered_blks(blocks, 0, blocks.len(), valtbl, vmap, loc_map)
+    )
+}
+
+/// True when a 256-bit value among the names `ns` has a location outside the vector registers.
+pub fn xa_be_x64_wide_spill_loop(ns: Val, valtbl: Val, vmap: Val, loc_map: Val) -> Val {
+    if ns.is_none() {
+        None
+    } else if (al_truthy(&(xa_be_x64_wide_ty_p(xa_air_v_val_type(head(ns), valtbl)))) &&
+        (xa_be_x64_ra_op_xmm(vec![sym("var"), head(ns)], vmap, loc_map) == -1)) {
+        true
+    } else {
+        xa_be_x64_wide_spill_loop(tail(ns), valtbl, vmap, loc_map)
+    }
+}
+
+/// Scan of xa-be-x64-wide-unlowered-p over blocks b..nb-1.
+pub fn xa_be_x64_wide_unlowered_blks(blocks: Val, b: i64, nb: i64, valtbl: Val, vmap: Val, loc_map: Val) -> Val {
+    if (b >= nb) {
+        None
+    } else if al_truthy(&(xa_be_x64_wide_unlowered_insts(xa_air_blk_insts(al_vec_ref(blocks, b)), 0, valtbl, vmap, loc_map))) {
+        true
+    } else {
+        xa_be_x64_wide_unlowered_blks(blocks, al_wrap((b + 1)), nb, valtbl, vmap, loc_map)
+    }
+}
+
+/// Scan of xa-be-x64-wide-unlowered-p over the instructions i.. of one block.
+pub fn xa_be_x64_wide_unlowered_insts(insts: Val, i: i64, valtbl: Val, vmap: Val, loc_map: Val) -> Val {
+    if (i >= insts.len()) {
+        None
+    } else if al_truthy(&(xa_be_x64_wide_inst_bad_p(al_vec_ref(insts, i), valtbl, vmap, loc_map))) {
+        true
+    } else {
+        xa_be_x64_wide_unlowered_insts(insts, al_wrap((i + 1)), valtbl, vmap, loc_map)
     }
 }
 

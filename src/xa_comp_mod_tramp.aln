@@ -157,7 +157,9 @@
     (call "rt_sigaction_ign_pipe")
     (call "rt_init_main_stk")
     (call "m4b_detect_cpu_features")
-    ;; ALIEN_GC_STATS=1 / ALIEN_PROFILE_JSON=1 environment telemetry (bit 0 / bit 1 of rt_cli_env_telemetry)
+    ;; ALIEN_GC_STATS=1 / ALIEN_PROFILE_JSON=1 / ALIEN_NO_AVX2=1 environment telemetry (bits 0 / 1 / 2 of
+    ;; rt_cli_env_telemetry); ALIEN_NO_AVX2=1 clears rt_has_avx2_fma, so every runtime and vectorized-loop SSE2
+    ;; fallback runs
     (call "rt_cli_env_telemetry")
     (test-ri 0 1)
     (jcc "e" ".Lm4b_env_nogc")
@@ -170,6 +172,11 @@
     (mov-ripr "m4b_opt_profile" 1)
     (mov-ripr "m4b_opt_profjson" 1)
     (label ".Lm4b_env_noprof")
+    (test-ri 0 4)
+    (jcc "e" ".Lm4b_env_avx2")
+    (mov-ri 1 0)
+    (mov-ripr "rt_has_avx2_fma" 1)
+    (label ".Lm4b_env_avx2")
     (lea-rip 7 "m4b_str_t_raw")
     (mov-ri 6 1)
     (call "rt_intern_buf")

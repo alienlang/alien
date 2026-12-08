@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 245 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 246 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3996,11 +3996,33 @@ function xaBeX64RaRemat(airFn0, fastRaP, checkP, target, nogcFns) {
 }
 
 /**
- * xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). The
- * function's product tags are legalized for GC-root rule R1 first (xa-air-l-r1w-fn), then its vector offsets fold into
- * SIB displacements (xa-be-x64-vsib-fold-fn).
+ * xa-be-x64-ra-remat with the raw leaf call clobbers narrowed by `ipra-m` (callee name -> clobbered GPR mask). A
+ * function holding a dual-width AVX2 select (xa-air-opt-lv-avx2-p) whose allocation leaves a 256-bit instruction
+ * without a register-resident lowering (the fast allocator, or xa-be-x64-wide-unlowered-p: a spilled vector, or a
+ * load / store whose base and offset both spilled) is allocated again with every select sent to its 128-bit arm
+ * (xa-air-opt-lv-avx2-strip-fn), so it never fails to compile.
  */
 function xaBeX64RaRematIpra(airFn00, fastRaP, checkP, target, nogcFns, ipraM) {
+  const dual = xaAirOptLvAvx2P(airFn00);
+  const r = (
+    (al_truthy(dual) && al_truthy(fastRaP))
+      ? null
+      : xaBeX64RaRematCore(airFn00, fastRaP, checkP, target, nogcFns, ipraM)
+  );
+  if ((al_truthy(dual) &&
+    ((r === null) ||
+      al_truthy(xaBeX64WideUnloweredP(nth(0n, r), nth(1n, nth(1n, r)), xaAirRaResLocMap(nth(2n, r))))))) {
+    return xaBeX64RaRematCore(xaAirOptLvAvx2StripFn(airFn00), fastRaP, checkP, target, nogcFns, ipraM);
+  } else {
+    return r;
+  }
+}
+
+/**
+ * xa-be-x64-ra-remat-ipra without the AVX2 retry: the function's product tags are legalized for GC-root rule R1
+ * first (xa-air-l-r1w-fn), then its vector offsets fold into SIB displacements (xa-be-x64-vsib-fold-fn).
+ */
+function xaBeX64RaRematCore(airFn00, fastRaP, checkP, target, nogcFns, ipraM) {
   const airFn0 = xaBeX64VsibFoldFn(xaAirLR1wFn(airFn00));
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
   const mir0 = xaBeX64IpraApply(xaBeX64BuildMirNogc(airFn, target, nogcFns), airFn, ipraM);

@@ -3223,6 +3223,8 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
     case 131n:
     case 161n:
     case 162n:
+    case 212n:
+    case 213n:
     {
       return xaLeanPushVex(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
@@ -3233,8 +3235,9 @@ export function xaLeanInstChecks(ins: unknown, va: unknown, tbl: unknown, acc: u
       return xaLeanPushVeximm(op, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 164n:
+    case 214n:
     {
-      return xaLeanPushVex(164n, nth(1n, ins), nth(2n, ins), nth(2n, ins), acc);
+      return xaLeanPushVex(op, nth(1n, ins), nth(2n, ins), nth(2n, ins), acc);
     }
     case 140n:
     {

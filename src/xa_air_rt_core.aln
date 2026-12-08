@@ -123,6 +123,7 @@
     (data "rt_d_profj_ufffd" "string" "\\ufffd")
     (data "rt_d_env_profjson" "string" "ALIEN_PROFILE_JSON=")
     (data "rt_d_env_gcstats" "string" "ALIEN_GC_STATS=")
+    (data "rt_d_env_noavx2" "string" "ALIEN_NO_AVX2=")
    ))
 
 ;; Core I/O and error-trap routines rt_write_all through rt_fatal_str (part 1 of 4 of xa-air-rt-core-io-err-routines).

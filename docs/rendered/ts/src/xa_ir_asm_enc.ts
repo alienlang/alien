@@ -548,6 +548,9 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     case 176n:
     case 177n:
     case 178n:
+    case 212n:
+    case 213n:
+    case 214n:
     {
       return 5n;
     }
@@ -1618,6 +1621,18 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     case 209n:
     {
       return xaEncXxRaw(102n, 81n, nth(1n, ins), nth(2n, ins), acc);
+    }
+    case 212n:
+    {
+      return xaEncVexYyyRaw(1n, 0n, 92n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 213n:
+    {
+      return xaEncVexYyyRaw(1n, 0n, 94n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+    }
+    case 214n:
+    {
+      return xaEncVexYyPpRaw(1n, 1n, 81n, nth(1n, ins), nth(2n, ins), acc);
     }
     case 186n:
     {

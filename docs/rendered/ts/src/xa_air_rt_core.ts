@@ -135,7 +135,8 @@ export function xaAirRtCoreData(): unknown {
     [sym("data"), "rt_d_profj_esc_bs", "string", "\\\\"],
     [sym("data"), "rt_d_profj_ufffd", "string", "\\ufffd"],
     [sym("data"), "rt_d_env_profjson", "string", "ALIEN_PROFILE_JSON="],
-    [sym("data"), "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="]
+    [sym("data"), "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="],
+    [sym("data"), "rt_d_env_noavx2", "string", "ALIEN_NO_AVX2="]
   ];
 }
 

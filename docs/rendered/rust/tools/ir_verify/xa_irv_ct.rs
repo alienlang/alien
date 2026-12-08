@@ -1274,7 +1274,8 @@ pub fn xcb_step_simd(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (op == 167) ||
         (op == 173) ||
         (op == 112) ||
-        (op == 133)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if al_truthy(&(xcb_fma_p(op))) { vec![
+        (op == 133) ||
+        (op == 214)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if al_truthy(&(xcb_fma_p(op))) { vec![
         xcb_reg(st, d),
         xcb_reg(st, al_wrap((16 + nth(2, ins)))),
         xcb_reg(st, al_wrap((16 + nth(3, ins))))
@@ -1352,6 +1353,9 @@ pub fn xcb_simd_float_p(op: i64) -> bool {
             203,
             208,
             209,
+            212,
+            213,
+            214,
             184,
             185
         ]
@@ -1374,7 +1378,7 @@ pub fn xcb_simd_three_p(op: i64) -> bool {
         (|x: i64| -> bool {
             (x == op)
         }),
-        vec![108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176]
+        vec![108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213]
     )
 }
 
