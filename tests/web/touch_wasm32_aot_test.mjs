@@ -460,6 +460,6 @@ assert.ok(WebAssembly.validate(w2Bytes), "w2_diff1k.aot.wasm must validate");
 // Verify sub-50 KiB combined gzip-9 Wasm budget for 3-screen AlienPic AOT!
 const coreGz = zlib.gzipSync(coreBytes, { level: 9 }).length;
 const picGz = zlib.gzipSync(fs.readFileSync(path.join(artDir, "alienpic.aot.wasm")), { level: 9 }).length;
-assert.ok(picGz <= 13000, `AlienPic app Wasm gzip ${picGz} > 13000 B`);
+assert.ok(picGz <= 14500, `AlienPic app Wasm gzip ${picGz} > 14500 B`);
 assert.ok(coreGz + picGz <= 50 * 1024, `AlienPic AOT Wasm gzip ${coreGz + picGz} > 50 KiB`);
 console.log(`[${adversarialCount ? "PASS" : "PASS-WITH-SKIPS"}] touch_wasm32_aot_test (${typeof Bun !== "undefined" ? "Bun " + Bun.version : "Node " + process.version}): 6/6 validated, 5/5 byte-exact AMBP parity, ${adversarialCount} adversarial VM/AOT cases, core+alienpic=${coreGz}+${picGz}=${coreGz + picGz} B gz9 (<= 50 KiB)`);

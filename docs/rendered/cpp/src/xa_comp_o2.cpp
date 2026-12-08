@@ -5627,18 +5627,18 @@ inline std::string al_string_downcase(std::string s) {
 /// denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
 /// exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
 /// their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
-[[nodiscard]] AlVal xa_gtyp_narrow_pred_num(auto bn, auto cur0, auto truth) {
+[[nodiscard]] AlVal xa_gtyp_narrow_pred_num(auto bn, auto cur0, auto truth, auto st0) {
   const auto cur = xa_gtyp_narrow_canon(cur0, nullptr);
   const auto isopt = (al_is_pair(cur) && al_equal(al_head(cur), "?"));
   const auto inner = al_if(al_truthy(isopt), [&]() { return al_nth(int64_t{1}, cur); }, [&]() { return cur; });
   if ((!(al_equal(inner, "num"))) || al_is_null(xa_gtyp_narrow_pred_bn_p(bn))) {
-    return xa_gtyp_narrow_pred_type(bn, cur, truth);
+    return xa_gtyp_narrow_pred_type(bn, cur, truth, st0);
   } else if (al_is_null(truth)) {
-    return xa_gtyp_narrow_or_pred(bn, al_list("int", "f64"), isopt, nullptr);
+    return xa_gtyp_narrow_or_pred(bn, al_list("int", "f64"), isopt, nullptr, st0);
   } else if (al_equal(bn, "numberp")) {
     return al_cons(true, "int");
   } else {
-    return xa_gtyp_narrow_pred_type(bn, cur, truth);
+    return xa_gtyp_narrow_pred_type(bn, cur, truth, st0);
   }
 }
 
@@ -5657,14 +5657,17 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
-/// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
-/// the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+/// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions, newtypes, which it
+/// reads through their erased base), and `'dead` prunes the branch, only for a type with no f64 value. `nil` is never
+/// an f64, so a nullable `(? T)` is dead exactly when `T` is.
 [[nodiscard]] AlVal xa_gtyp_f64p_kind(auto tp0, auto subst) {
   const auto tp = xa_gtyp_deref(tp0, subst);
   const auto isopt = (al_is_pair(tp) && al_equal(al_head(tp), "?"));
   const auto in = al_if(al_truthy(isopt), [&]() { return xa_gtyp_deref(al_nth(int64_t{1}, tp), subst); }, [&]() { return tp; });
   if (al_truthy(isopt) && al_is_pair(in) && al_equal(al_head(in), "?")) {
     return xa_gtyp_f64p_kind(in, subst);
+  } else if (al_truthy(xa_mty_nt_member_p(in, xa_sb_get_val(" ?st0", subst)))) {
+    return al_sym("keep");
   } else if (al_is_null(in) ||
     al_equal(in, int64_t{0}) ||
     al_truthy(xa_str_in(in, "f64", "float", "any", "__err__", "num"))) {

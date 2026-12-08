@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 15 structs | 57 effectful]
+# [Alien pure view (python) | 158 fns, 16 structs | 57 effectful]
 # effects: spawn=8
 from __future__ import annotations
 from dataclasses import dataclass
@@ -46,7 +46,7 @@ def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum
 
 # module acr_h3
 
-# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+# export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 import acr_net as net
 
@@ -1509,6 +1509,16 @@ class AcrH3__H3QpackBlk:
     blk: str
     ric: int
 
+# Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+# per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+@dataclass(frozen=True)
+class AcrH3__H3QpackEncState:
+    tbl: qp.Qpacktable
+    chunks: list[str]
+    bytes: int
+    need: int
+    err: int
+
 # Per-connection QPACK state owned by server-conn or client-ctl.
 @dataclass(frozen=True)
 class AcrH3__H3QpackCtx:
@@ -1519,7 +1529,9 @@ class AcrH3__H3QpackCtx:
     dec_acked: int
     enc_tbl: qp.Qpacktable
     dec_tbl: qp.Qpacktable
-    enc_buf: str
+    enc_chunks: list[str]
+    enc_bytes: int
+    enc_need: int
     dec_buf: str
     blocked: list[AcrH3__H3QpackBlk]
 
@@ -1534,7 +1546,9 @@ def acr_h3__h3_qpack_new(local_cap: int, local_blk: int, enc_sid: int, dec_sid: 
         0,
         qp.qpack_table_new(0, 0),
         qp.qpack_table_new(local_cap, local_blk),
-        "",
+        None,
+        0,
+        0,
         "",
         None
     )
@@ -1601,32 +1615,101 @@ def acr_h3__h3_qpack_unblock(c: q.Quicconn, dec_sid: int, dt: qp.Qpacktable, ws:
                 send(acr_h3__h3qpackblk_reply(w), AcrH3__H3DecReply(acr_h3__h3qpackblk_tag(w), None, 512))
                 return acr_h3__h3_qpack_unblock(c, dec_sid, dt, tail(ws), keep, dack)
 
-# Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
-# Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+# Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+# local
+def acr_h3__h3_qpack_enc_cap(dt: qp.Qpacktable) -> int:
+    return al_wrap((qp.qpacktable_cap(dt) + 32))
+
+# Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
+# local
+def acr_h3__h3_qpack_enc_store(dt: qp.Qpacktable, rest: str) -> AcrH3__H3QpackEncState:
+    rlen = al_len(rest)
+    if al_num_eq(rlen, 0):
+        return acr_h3__make_h3qpackencstate(dt, None, 0, 0, 0)
+    else:
+        need = qp.qpack_enc_stream_need(dt, rest)
+        if ((need < 0) or (rlen > acr_h3__h3_qpack_enc_cap(dt))):
+            return acr_h3__make_h3qpackencstate(dt, None, 0, 0, 513)
+        else:
+            return acr_h3__make_h3qpackencstate(dt, [rest], rlen, need, 0)
+
+# Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying.
+# local
+def acr_h3__h3_qpack_enc_step(st: AcrH3__H3QpackEncState, chunk: str) -> AcrH3__H3QpackEncState:
+    clen = al_len(chunk)
+    if (acr_h3__h3qpackencstate_err(st) > 0):
+        return st
+    elif al_num_eq(clen, 0):
+        return st
+    else:
+        dt0 = acr_h3__h3qpackencstate_tbl(st)
+        prev = acr_h3__h3qpackencstate_chunks(st)
+        chunks1 = cons(chunk, prev)
+        nbytes = al_wrap((acr_h3__h3qpackencstate_bytes(st) + clen))
+        need = acr_h3__h3qpackencstate_need(st)
+        if ((need > 0) and (nbytes < need)):
+            if (nbytes > acr_h3__h3_qpack_enc_cap(dt0)):
+                return acr_h3__make_h3qpackencstate(dt0, None, 0, 0, 513)
+            else:
+                return acr_h3__make_h3qpackencstate(dt0, chunks1, nbytes, need, 0)
+        else:
+            buf = (chunk if (prev is None) else bytes_concat(reverse(chunks1)))
+            r = qp.qpack_apply_encoder_stream(dt0, buf)
+            if (qp.qpackstreamres_err(r) > 0):
+                return acr_h3__make_h3qpackencstate(dt0, None, 0, 0, qp.qpackstreamres_err(r))
+            else:
+                return acr_h3__h3_qpack_enc_store(qp.qpackstreamres_tbl(r), qp.qpackstreamres_rest(r))
+
+# Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)).
+# local
+def acr_h3__h3_qpack_enc_check_loop(st: AcrH3__H3QpackEncState, chunks: list[str], n: int) -> tuple[int, tuple[int, int]]:
+    if (acr_h3__h3qpackencstate_err(st) > 0):
+        return cons(
+            acr_h3__h3qpackencstate_err(st),
+            cons(qp.qpacktable_insert_count(acr_h3__h3qpackencstate_tbl(st)), n)
+        )
+    elif (chunks is None):
+        return cons(0, cons(qp.qpacktable_insert_count(acr_h3__h3qpackencstate_tbl(st)), n))
+    else:
+        return acr_h3__h3_qpack_enc_check_loop(acr_h3__h3_qpack_enc_step(st, head(chunks)), tail(chunks), al_wrap((n + 1)))
+
+# Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+# returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+def acr_h3__h3_qpack_enc_check(max_cap: int, chunks: list[str]) -> tuple[int, tuple[int, int]]:
+    return acr_h3__h3_qpack_enc_check_loop(acr_h3__make_h3qpackencstate(qp.qpack_table_new(max_cap, 16), None, 0, 0, 0), chunks, 0)
+
+# Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+# waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
 # local
 # !caps: (!io !actors)
 def acr_h3__h3_qpack_on_enc(c: q.Quicconn, qctx: AcrH3__H3QpackCtx, chunk: str) -> AcrH3__H3QpackCtx:
-    buf = (
-        chunk
-        if al_num_eq(al_len(acr_h3__h3qpackctx_enc_buf(qctx)), 0)
-        else (acr_h3__h3qpackctx_enc_buf(qctx) + chunk)
+    dt0 = acr_h3__h3qpackctx_dec_tbl(qctx)
+    st0 = acr_h3__make_h3qpackencstate(
+        dt0,
+        acr_h3__h3qpackctx_enc_chunks(qctx),
+        acr_h3__h3qpackctx_enc_bytes(qctx),
+        acr_h3__h3qpackctx_enc_need(qctx),
+        0
     )
-    r = qp.qpack_apply_encoder_stream(acr_h3__h3qpackctx_dec_tbl(qctx), buf)
-    if (qp.qpackstreamres_err(r) > 0):
-        q.quic_close(c, qp.qpackstreamres_err(r), "QPACK encoder stream error")
-        return qctx
+    st1 = acr_h3__h3_qpack_enc_step(st0, chunk)
+    if (acr_h3__h3qpackencstate_err(st1) > 0):
+        q.quic_close(c, acr_h3__h3qpackencstate_err(st1), "QPACK encoder stream error")
+        return acr_h3__h3qpackctx_with_enc_need(
+            acr_h3__h3qpackctx_with_enc_bytes(acr_h3__h3qpackctx_with_enc_chunks(qctx, None), 0),
+            0
+        )
     else:
-        dt2 = qp.qpackstreamres_tbl(r)
+        dt2 = acr_h3__h3qpackencstate_tbl(st1)
         ds = acr_h3__h3qpackctx_dec_sid(qctx)
         dack0 = acr_h3__h3qpackctx_dec_acked(qctx)
+        nic = qp.qpacktable_insert_count(dt2)
         ub = (
-            cons(None, dack0)
-            if (acr_h3__h3qpackctx_blocked(qctx) is None)
+            cons(acr_h3__h3qpackctx_blocked(qctx), dack0)
+            if ((acr_h3__h3qpackctx_blocked(qctx) is None) or al_num_eq(nic, qp.qpacktable_insert_count(dt0)))
             else acr_h3__h3_qpack_unblock(c, ds, dt2, acr_h3__h3qpackctx_blocked(qctx), None, dack0)
         )
         rem = head(ub)
         dack1 = tail(ub)
-        nic = qp.qpacktable_insert_count(dt2)
         dack2 = (
             (q.quic_stream_send(c, ds, qp.qpack_enc_ic_inc(al_wrap((nic - dack1))), None), nic)[-1]
             if ((nic > dack1) and (ds >= 0))
@@ -1634,9 +1717,15 @@ def acr_h3__h3_qpack_on_enc(c: q.Quicconn, qctx: AcrH3__H3QpackCtx, chunk: str) 
         )
         return acr_h3__h3qpackctx_with_dec_acked(
             acr_h3__h3qpackctx_with_blocked(
-                acr_h3__h3qpackctx_with_enc_buf(
-                    acr_h3__h3qpackctx_with_dec_tbl(qctx, dt2),
-                    qp.qpackstreamres_rest(r)
+                acr_h3__h3qpackctx_with_enc_need(
+                    acr_h3__h3qpackctx_with_enc_bytes(
+                        acr_h3__h3qpackctx_with_enc_chunks(
+                            acr_h3__h3qpackctx_with_dec_tbl(qctx, dt2),
+                            acr_h3__h3qpackencstate_chunks(st1)
+                        ),
+                        acr_h3__h3qpackencstate_bytes(st1)
+                    ),
+                    acr_h3__h3qpackencstate_need(st1)
                 ),
                 rem
             ),

@@ -966,7 +966,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
-/// (`"data:"` / `"adt:"` too) or the head of a `("g" name args)` application; else nil.
+/// (`"data:"` / `"adt:"` too), the nominal code `"nt:<name>:<rk>"` of a newtype, or the head of a `("g" name args)`
+/// application; else nil.
 [[nodiscard]] AlVal xa_gtyp_claim_nom_name(auto t0) {
   if (al_is_str(t0)) {
     const auto n = al_len(t0);
@@ -976,6 +977,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_sub(t0, int64_t{5}, n);
     } else if ((n > int64_t{4}) && al_string_eq_at(t0, int64_t{0}, "adt:")) {
       return al_sub(t0, int64_t{4}, n);
+    } else if (al_truthy(xa_nt_code_p(t0))) {
+      return xa_nt_code_name(t0);
     } else {
       return nullptr;
     }
@@ -1388,14 +1391,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
 /// `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
 /// for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
-/// to a joint fixpoint over the finite set of declarations.
+/// to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
+/// (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
+/// every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
 [[nodiscard]] AlVal xa_gtyp_claim_noms(auto keys, auto st0) {
   const auto decls = xa_gtyp_claim_decls(keys, st0, nullptr);
   const auto tvtbl = xa_sb_get_val(" ?tvar", st0);
+  const auto rtbl = al_if(al_truthy(xa_sb_has_p(" ?nt", st0)), [&]() { return xa_nt_refined_claims(keys, st0, nullptr); }, [&]() { return nullptr; });
   if (al_is_null(decls)) {
-    return al_cons(nullptr, nullptr);
+    return al_cons(rtbl, nullptr);
   } else {
-    return xa_gtyp_claim_fix(decls, nullptr, nullptr, tvtbl);
+    return xa_gtyp_claim_fix(decls, rtbl, nullptr, tvtbl);
   }
 }
 
@@ -4473,7 +4479,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 /// Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 /// upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
 /// rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
-/// `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
+/// `"fn"`, never unifying in reverse or letting a concrete value forge `a`. A container or callable refinement whose
+/// instance owes a negative effect obligation (a generic re-check marks it) meets neither: a bare `fn`, a bare container
+/// or one of `any` elements would drop the obligation.
 [[nodiscard]] AlVal xa_gtyp_compat_one(auto ta, auto tk, auto dyn) {
   const auto subst = al_head(dyn);
   const auto da = xa_gtyp_deref(ta, subst);
@@ -4491,6 +4499,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return ur;
     } else if (al_truthy(xa_gtyp_tp_scalar_ref_p(rk))) {
       return xa_gtyp_unify_one(rk, dk, dyn);
+    } else if (al_truthy(xa_gtyp_eff_claim_neg_p(da, subst))) {
+      return al_cons(nullptr, dyn);
     } else if (al_equal(rk, "fn")) {
       if (al_equal(dk0, "fn")) {
         return al_cons(true, dyn);

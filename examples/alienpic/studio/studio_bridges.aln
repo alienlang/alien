@@ -1,11 +1,20 @@
-;;; examples/alienpic/studio/studio_bridges.aln -- Wave 13E Opt-in AlienPic Studio
-;;; Companion Mobile Pillar Bridge Showcase (touch.bridges -> ml_mobile, mobile-media,
-;;; audio-dsp, db-mobile).
+;;; examples/alienpic/studio/studio_bridges.aln -- Wave 14B Opt-in AlienPic Studio v2
+;;; Companion Mobile Pillar Showcase:
+;;;   1. Validates all 4 touch.bridges descriptors under the 120 Hz (8.33 ms) budget.
+;;;   2. Packs & validates a real vision AMPK v1 container (PLAN + MEMPLAN + Q8_0 weights)
+;;;      using unmodified lib/ml_mobile/ampk_format.aln & lib/ml_mobile/ampk_plan_check.aln,
+;;;      optionally emitting it via --emit-ampk OUT.ampk for studio_ml_host.c C11 validation.
+;;;   3. Persists Studio AI classification tags through unmodified lib/db_mobile/log.aln (ADML v1)
+;;;      and verifies torn-tail crash recovery & fail-closed corruption rejection.
 ;;;
-;;; Strictly opt-in: importing nothing from touch.bridges adds 0 bytes to core
-;;; lib/touch or AM_SLAB_WIDGET. Verified --caps none --strict-types (0 !dyn).
+;;; Strictly opt-in: ext/touch/core & lib/touch carry 0 bytes of ml_mobile or db_mobile code.
 
+(import result :as res)
+(import sh :as sh)
 (import touch.bridges :as br)
+(import ml_mobile.ampk_format :as af)
+(import ml_mobile.ampk_plan_check :as pc)
+(import db_mobile.log :as adml)
 
 (def- need ((ok bool) (msg str)) -> i64 !io
   (if ok
@@ -15,8 +24,8 @@
       (error msg)
       1)))
 
-(def- check-bridge ((label str) (res br/BridgeResult) (want-kind str)) -> i64 !io
-  (match res
+(def- check-bridge ((label str) (r br/BridgeResult) (want-kind str)) -> i64 !io
+  (match r
     ((br/BridgeOk spec)
      (progn
        (need (equal (br/bridgespec-kind spec) want-kind) (cat label " kind mismatch"))
@@ -30,8 +39,70 @@
     ((br/BridgeErr code msg)
      (need nil (cat label " unexpected err " (str code) ": " msg)))))
 
-(def xa-cli-main () -> i64 !io
-  (let* ((ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
+;; Build a real vision (kind=4, IMAGE_ENCODE) AMPK v1 package with Q8_0 classifier weights.
+(def- build-studio-ampk () -> str !io
+  (let* ((base-fields (list (cons 0 4) (cons 4 7) (cons 16 2) (cons 20 2) (cons 24 1) (cons 28 1)
+                            (cons 32 1) (cons 172 4) (cons 36 2) (cons 44 64) (cons 48 128) (cons 52 2)
+                            (cons 56 2) (cons 60 32) (cons 88 196) (cons 96 224) (cons 100 64)
+                            (cons 156 16) (cons 160 3) (cons 176 925353388)))
+         (probe (cat (af/zeros 640) (af/meta-section base-fields 0 "")))
+         (sz-rgb (pc/role-size probe 3))
+         (sz-emb (pc/role-size probe 5))
+         (off-emb (af/align-up sz-rgb 64))
+         (region (af/align-up (fx+ off-emb sz-emb) 64))
+         (bufs (list (af/make-ampkbuffer t 0 sz-rgb 6) (af/make-ampkbuffer t off-emb sz-emb 6)))
+         (roles (list (af/make-ampkrole 3 0) (af/make-ampkrole 5 1)))
+         (plan (af/plan-section (list (af/make-ampkprogram 4 0 1))
+                                (list (af/make-ampkview 0 0 0 4 4 1))
+                                (list (af/make-ampkop 1 0 nil nil 0 0))))
+         (memplan (af/memplan-section region bufs roles))
+         (meta (af/meta-section base-fields region ""))
+         (w-sz (af/tensor-sizes (af/dt-q8-0) 0 (list 64 6)))
+         (w-tensor (af/make-ampktensor (af/dt-q8-0) 0 (list 64 6) 0 (af/zeros (car w-sz)) (af/zeros (cdr w-sz))))
+         (spec (af/make-ampkspec "alienpic studio v2" meta (list w-tensor) plan memplan "" nil))
+         (packed (af/pack-ampk spec)))
+    (need (car packed) (cat "pack-ampk refused vision package: " (cdr packed)))
+    (print (cat "[OK] studio ml_mobile AMPK v1 vision PLAN+MEMPLAN packed: " (str (len (cdr packed))) " B"))
+    (cdr packed)))
+
+;; Verify Studio AI-tag persistence & torn-tail crash recovery through real lib/db_mobile/log.aln (ADML v1).
+(def- verify-studio-adml () -> i64 !io
+  (let* ((salt "STUDIO01")
+         (r-hdr (adml/adml-header-encode 1 salt 1)))
+    (match r-hdr
+      ((res/Err e) (need nil (cat "adml header: " e)))
+      ((res/Ok hdr)
+       (match (adml/adml-frame-encode salt (adml/ADML-OP-WRITE) 1 "tag:photo_1:Mars:q8=8.26")
+         ((res/Err e) (need nil (cat "adml frame 1: " e)))
+         ((res/Ok f1)
+          (match (adml/adml-frame-encode salt (adml/ADML-OP-WRITE) 2 "tag:photo_0:Europa:q8=7.84")
+            ((res/Err e) (need nil (cat "adml frame 2: " e)))
+            ((res/Ok f2)
+             (let* ((wal-clean (cat hdr f1 f2))
+                    (wal-torn (cat wal-clean "TORN_FRAME_BYTES")))
+               ;; 1. Torn-tail crash recovery recovers both committed AI-tag frames and trims tail.
+               (match (adml/adml-scan wal-torn 1 salt 1 0 0 -1 nil 64)
+                 ((res/Err le) (need nil (cat "adml torn recovery failed: " (adml/log-err-msg le))))
+                 ((res/Ok sc)
+                  (let ((frs (adml/scan-frames sc)))
+                    (need (fx= (len frs) 2) "adml recovered 2 AI-tag frames")
+                    (need (fx= (adml/scan-last-lsn sc) 2) "adml recovered last-lsn == 2")
+                    (need (fx= (adml/scan-end-offset sc) (len wal-clean)) "adml trimmed torn tail cleanly")
+                    (need (equal (adml/adml-frame-payload wal-torn (car frs)) "tag:photo_1:Mars:q8=8.26")
+                          "frame 1 payload exact")
+                    (need (equal (adml/adml-frame-payload wal-torn (car (cdr frs))) "tag:photo_0:Europa:q8=7.84")
+                          "frame 2 payload exact")
+                    ;; 2. Bitflip inside required frame 1 MUST fail closed with LogCorrupt!
+                    (let* ((corrupt (cat (sub wal-clean 0 40) "X" (sub wal-clean 41 (len wal-clean))))
+                           (rc-bad (adml/adml-scan corrupt 1 salt 1 0 2 -1 nil 64)))
+                      (need (res/err-p rc-bad) "corrupted required ADML frame must fail closed")
+                      (print (cat "[OK] studio db_mobile ADML v1 WAL: 2 AI-tag commits ("
+                                  (str (len wal-clean)) " B), torn-tail recovery & tamper rejection PASS"))
+                      0)))))))))))))
+
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !try)
+  (let* ((args (cdr (sys-argv)))
+         (ml-res (br/bridge-ml-spec (br/make-mlbridgecfg "alienpic_tagger_q8" "auto" 4000)))
          (aud-res (br/bridge-audio-spec (br/make-audiobridgecfg "shutter_fx" 48000 128)))
          (med-res (br/bridge-media-spec (br/make-mediabridgecfg "studio_preview" "webp" "bloom_hdr")))
          (db-res (br/bridge-db-spec (br/make-dbbridgecfg "alienpic_local" "hnsw" "favorites_v1"))))
@@ -39,5 +110,10 @@
     (check-bridge "audio_dsp" aud-res (br/BRIDGE-KIND-AUDIO))
     (check-bridge "mobile_media" med-res (br/BRIDGE-KIND-MEDIA))
     (check-bridge "db_mobile" db-res (br/BRIDGE-KIND-DB))
-    (print "[PASS] AlienPic Studio: all 4 companion pillar bridge descriptors validated under 120 Hz budget")
-    0))
+    (let ((ampk-bytes (build-studio-ampk)))
+      (if (and (= (len args) 2) (equal (car args) "--emit-ampk"))
+        (need (sh/write-atomic (nth 1 args) ampk-bytes 420) "write studio_tagger.ampk")
+        0)
+      (verify-studio-adml)
+      (print "[PASS] AlienPic Studio v2: 4 bridges + AMPK v1 PLAN/MEMPLAN + ADML v1 WAL verified")
+      0)))

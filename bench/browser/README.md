@@ -37,14 +37,14 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
   - Fresh QUIC/TLS 1.3 handshake + `5,760 B` `.amlb` v2 fetch: **`3,083 us`** (`3.08 ms`); `30 B` `AMLP1` fetch: **`2,974 us`** (`2.97 ms`).
   - End-to-end **cold HTTP/3-to-720p-first-pixel**: **`3.29 ms`** (`3.08 ms` H3 + `207 us` decode/layout/paint).
 - **Zero-Import Stripped `wasm32-web` Profiles (`strip_wasm.aln`):**
-  - **Full Interactive Real Browser (30 exports, stateful HiDPI TrueType + V9 media/CSS/forms/find):** `4,271,910 B` (`4.07 MiB`) raw | `1,703,432 B` (`1.62 MiB`) gzip + `51 KiB` gz SIL OFL 1.1 subsetted TTFs (`sans`, `bold`, `mono`); `8.5 ms` cold 3-TTF boot (`10.75 MB` RAM); `1600x1000` 2x Retina scroll **`0.8-3.0 ms`**; **0.00 MB** drift (`48.69 MB` peak with `rt_wasm_sys_munmap` coalescing) across 100 navigations + 500 scrolls + 100 resizes.
-  - **Slim AML+Paint (3 exports):** `1,088,418 B` (`1.04 MiB`) raw | `430,483 B` (`420 KiB`) gzip.
-  - **Ultra-Slim Binary AML & Security Core (4 exports):** **`546,472 B` (`534 KiB`)** raw | **`225,487 B` (`220 KiB`)** gzip.
+  - **Full Interactive Real Browser (35 exports, stateful HiDPI TrueType + V9 media/CSS/forms/find):** `4,382,031 B` (`4.18 MiB`) raw | `1,748,002 B` (`1.67 MiB`) gzip + `51 KiB` gz SIL OFL 1.1 subsetted TTFs (`sans`, `bold`, `mono`); `8.5 ms` cold 3-TTF boot (`10.75 MB` RAM); `1600x1000` 2x Retina scroll **`0.8-3.0 ms`**; **0.00 MB** drift (`48.69 MB` peak with `rt_wasm_sys_munmap` coalescing) across 100 navigations + 500 scrolls + 100 resizes.
+  - **Slim AML+Paint (3 exports):** `1,086,293 B` (`1.04 MiB`) raw | `428,534 B` (`418 KiB`) gzip.
+  - **Ultra-Slim Binary AML & Security Core (4 exports):** **`546,389 B` (`534 KiB`)** raw | **`225,433 B` (`220 KiB`)** gzip.
 
 ## 4. Verification & Reproducing
 
-- **Formal proofs:** **350 public Lean 4.36.0 `0 sorry` theorems** (`34` extracted from `lib/browser/verify_sec.aln` + `316` in `lib/browser/verify_sec_theorems.lean`).
-- **Testing:** **567/567** security assertions, **46/46** real-world corpus pages, **5,500,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
+- **Formal proofs:** **386 public Lean 4.36.0 `0 sorry` theorems** (`40` extracted from `lib/browser/verify_sec.aln` + `346` in `lib/browser/verify_sec_theorems.lean`).
+- **Testing:** **603/603** security assertions, **52/52** real-world corpus pages, **6,000,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
 
 ```sh
 build/alien --lib-dir lib -O2 --file bench/browser/run_browser_bench.aln --bin /tmp/ab_bench
