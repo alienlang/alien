@@ -131,8 +131,10 @@
     (mvc/make-mvcresp (wt/resp-add-header (mvc/mvcresp-web r) "Vary" "Accept")
       (mvc/mvcresp-session-out r) (mvc/mvcresp-flash-out r)))
 
-  ;; [1..5] The application injects its trusted clock, entropy, allocated nonce and (in epoch-checked mode)
-  ;; an authoritative epoch+revocation lookup. The dispatcher itself never does I/O or retries a seal.
+  ;; [1..5] The application injects its trusted clock, entropy, allocated nonce and (in the epoch-checked modes)
+  ;; an authoritative epoch+revocation lookup. The dispatcher itself never does I/O or retries a seal. session-mode
+  ;; is 'stateless, 'epoch-checked (authenticated sessions are looked up) or 'epoch-checked-all (every cookie
+  ;; session is looked up, anonymous ones included, so the lookup must answer uid 0 with its SID's revocation).
   (struct MvcDispatchCfg (session sess/SessionCfg) (session-mode sym) (jwt (? mw/JwtProfile)))
 
   (def- web-error ((e wt/WebErr)) -> wt/WebResp
@@ -257,13 +259,21 @@
         (mw/jwt-profile-verify profile (sub hdr 7 (len hdr)) now)
         (res/Err "Bearer credentials required"))))
 
-  ;; The lookup reports revocation as WebErrForbidden; infrastructure errors remain distinct.
-  (def- (verify-session-user !e) ((s mvc/SessionData) (mode sym)
+  ;; True iff mode looks sessions up (authenticated ones, or every cookie session).
+  (def- epoch-mode-p ((mode sym)) -> bool (or (eq mode 'epoch-checked) (eq mode 'epoch-checked-all)))
+
+  ;; The lookup reports revocation as WebErrForbidden; infrastructure errors remain distinct. In 'epoch-checked-all
+  ;; mode an anonymous SID read from the request cookie is revocation-checked too (a freshly minted one cannot be
+  ;; revoked), so a revoked anonymous cookie is replaced on a safe request and refused on a mutation.
+  (def- (verify-session-user !e) ((s mvc/SessionData) (mode sym) (from-cookie bool)
       (lookup (fn (mvc/SessionData) (res/Result mvc/AuthUser wt/WebErr) !e))) -> (res/Result (? mvc/AuthUser) wt/WebErr) !e
     (cond
-      ((fx= (mvc/sessiondata-uid s) 0) (res/Ok nil))
+      ((fx= (mvc/sessiondata-uid s) 0)
+       (if (and from-cookie (eq mode 'epoch-checked-all) (not (equal (mvc/sessiondata-sid s) "")))
+         (match (funcall lookup s) ((res/Err e) (res/Err e)) ((res/Ok _) (res/Ok nil)))
+         (res/Ok nil)))
       ((eq mode 'stateless) (res/Ok (mvc/make-authuser (mvc/sessiondata-uid s) 'none (mvc/sessiondata-epoch s))))
-      ((not (eq mode 'epoch-checked)) (res/Err (wt/WebErrInternal "Invalid session mode")))
+      ((not (epoch-mode-p mode)) (res/Err (wt/WebErrInternal "Invalid session mode")))
       (t (match (funcall lookup s)
            ((res/Err e) (res/Err e))
            ((res/Ok u)
@@ -313,13 +323,14 @@
          (res/Err (wt/WebErrInternal "Session could not be rotated"))
          (ready-session-context cfg ctx s nil nil)))))
 
-  ;; Only an authoritative rejection can recover anonymously, and only for safe requests.
-  (def- (session-context !e) ((cfg MvcDispatchCfg) (ctx mvc/MvcCtx) (p PreBody)
+  ;; Only an authoritative rejection can recover anonymously, and only for safe requests. from-cookie is true
+  ;; iff the session was opened from the request cookie rather than minted for this response.
+  (def- (session-context !e) ((cfg MvcDispatchCfg) (ctx mvc/MvcCtx) (p PreBody) (from-cookie bool)
       (lookup (fn (mvc/SessionData) (res/Result mvc/AuthUser wt/WebErr) !e))) -> (res/Result mvc/MvcCtx wt/WebErr) !e
     (let* ((req (mvc/mvcctx-req ctx)) (cfg-s (mvcdispatchcfg-session cfg)) (s (mvc/mvcctx-session ctx))
-           (mode (mvcdispatchcfg-session-mode cfg)) (verified (eq mode 'epoch-checked))
+           (mode (mvcdispatchcfg-session-mode cfg)) (verified (epoch-mode-p mode))
            (mut (or (mutating-p (wt/webreq-method req)) (mutating-p (mvc/mvcctx-effective-method ctx)))))
-      (match (verify-session-user s mode lookup)
+      (match (verify-session-user s mode from-cookie lookup)
         ((res/Err e)
          (match e
            ((wt/WebErrForbidden _) (if mut (res/Err e) (recover-session-context cfg-s ctx)))
@@ -368,7 +379,8 @@
         (match (read-session s-cfg req entropy p now)
           ((res/Err e) (web-error e))
           ((res/Ok spr)
-           (match (session-context cfg (mvc/mvcctx-with-session ctx (cdr spr)) p lookup)
+           ;; read-session reports cookie-exp 0 only for a minted or empty session; an opened cookie's expiry is > now > 0.
+           (match (session-context cfg (mvc/mvcctx-with-session ctx (cdr spr)) p (fx> (car spr) 0) lookup)
              ((res/Err e) (web-error e))
              ((res/Ok ready) (finish-action (funcall action rid ready) s-cfg ready nonce (car spr)))))))))
 

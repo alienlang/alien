@@ -349,6 +349,9 @@ Every request passes through **ONE non-removable, fixed-order framework pipeline
            * Open AEAD session cookie (web.mw/cookie-open) -> verify abs-exp.
            * In default 'epoch-checked mode (for authenticated uid > 0): authoritatively verify BOTH
              user session-epoch == cookie.ep AND sid NOT IN _mvc_revoked_sids (loading live role from DB!).
+           * In 'epoch-checked-all mode (mvc.app's mode) an anonymous (uid = 0) cookie sid is also checked
+             against _mvc_revoked_sids on every method: a revoked one is replaced on GET and refused (403)
+             on mutations.
            * If (orig-method NOT IN {GET, HEAD, OPTIONS}) OR (effective-method NOT IN {GET, HEAD, OPTIONS}):
                1. Enforce AlienWeb 3-check Fetch Metadata / Origin rule (mw-csrf / auth csrf-origin-ok-p):
                   - Reject if BOTH Origin and Sec-Fetch-Site are absent
