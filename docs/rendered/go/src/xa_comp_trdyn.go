@@ -1319,9 +1319,17 @@ func xaTrdynProjBind(aname any, c any, ctx any) any {
 	}
 }
 
-// Name of the thunk serving one slot of a pack of receiver type `c`.
-func xaTrdynThunkName(tlow any, comp any, m any) any {
-	return alCat("__xat_dyn_", alCat(xaTrZenc(tlow), alCat("_", alCat(xaTrZenc(comp), alCat("_", xaTrZenc(xaTrBaseName(m)))))))
+// Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+// The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+// `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+// `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+func xaTrdynThunkName(nm any, tlow any, comp any, m any) any {
+	tail := alCat(xaTrZenc(tlow), alCat("_", alCat(xaTrZenc(comp), alCat("_", xaTrZenc(xaTrBaseName(m))))))
+	if alEqual(nm, xaTrdynNomName(tlow, nil)) {
+		return alCat("__xat_dyn_", tail)
+	} else {
+		return alCat("__xat_dyn__", alCat(xaTrZenc(alSub(nm, 5, alLen(nm))), alCat("_", tail)))
+	}
 }
 
 // Typed thunk parameters `((p1 A1) ...)`.
@@ -1337,12 +1345,12 @@ func xaTrdynThunkPs(tys any, i any, acc any) any {
 	}
 }
 
-// Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-// method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+// Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+// the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
 // receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
 func xaTrdynThunk(ent any, c any, dt any, nm any, binds any, ctx any, st any) any {
 	comp := xaTrmpTupleComp([]any{c}, nil)
-	name := xaTrdynThunkName(alHead(ent), comp, nth(0, alTail(ent)))
+	name := xaTrdynThunkName(nm, alHead(ent), comp, nth(0, alTail(ent)))
 	key := alCat("dth:", name)
 	if alTruthy(xaSbHasP(key, nth(0, st))) {
 		return alCons(name, st)

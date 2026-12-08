@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 226 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 227 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1693,16 +1693,22 @@ def xae_t18b_obj_safe_reason(tname: str, smap, seen):
     elif (tname in seen):
         return None
     else:
-        tps = xae_t15_trec_tps(trec)
-        ntps = xae_proper_list_len_loop(tps, 0)
-        if (not al_num_eq(ntps, 1)):
-            return ("it has " + str(ntps) + " type parameters (dyn needs exactly one)")
+        own = xae_t18b_own_safe_reason(trec, smap)
+        if (not (own is None)):
+            return own
         else:
-            merr = xae_t18b_methods_obj_safe_reason(al_at(trec, 2), head(tps), smap)
-            if (not (merr is None)):
-                return merr
-            else:
-                return xae_t18b_supers_obj_safe_reason(al_at(trec, 3), smap, map_put(seen, tname, True))
+            return xae_t18b_supers_obj_safe_reason(al_at(trec, 3), smap, map_put(seen, tname, True))
+
+# Rules O1 to O3 for one trait record alone (one type parameter, every method dispatching on Self and mentioning it
+# nowhere else), or nil when it passes them.
+# local
+def xae_t18b_own_safe_reason(trec, smap):
+    tps = xae_t15_trec_tps(trec)
+    ntps = xae_proper_list_len_loop(tps, 0)
+    if (not al_num_eq(ntps, 1)):
+        return ("it has " + str(ntps) + " type parameters (dyn needs exactly one)")
+    else:
+        return xae_t18b_methods_obj_safe_reason(al_at(trec, 2), head(tps), smap)
 
 # Checks rules O2 and O3 across every method of a 1-parameter trait, returning the first failure reason or nil.
 # local
@@ -1739,17 +1745,22 @@ def xae_t18b_methods_obj_safe_reason(ms, tp: str, smap):
         else:
             return xae_t18b_methods_obj_safe_reason(tail(ms), tp, smap)
 
-# Checks rule O4 across every direct supertrait of a trait, returning the first failure reason or nil.
+# Checks rule O4 as the compiler does (`xa-trdyn-chk-supers`): every transitive supertrait, breadth-first with first-visit
+# de-duplication, must take no effect parameters and pass O1 to O3 itself; the reason names the first one that fails.
 # local
 def xae_t18b_supers_obj_safe_reason(sups, smap, seen):
     if (not pairp(sups)):
         return None
     else:
         s = head(sups)
-        if (not (xae_t18b_obj_safe_reason(s, smap, seen) is None)):
+        trec = xae_lookup_trait(s, smap)
+        if (s in seen):
+            return xae_t18b_supers_obj_safe_reason(tail(sups), smap, seen)
+        elif (pairp(xae_t18b_trait_eps(s, smap)) or
+            (al_truthy(trec) and (not (xae_t18b_own_safe_reason(trec, smap) is None)))):
             return ("supertrait " + s + " is not object safe")
         else:
-            return xae_t18b_supers_obj_safe_reason(tail(sups), smap, seen)
+            return xae_t18b_supers_obj_safe_reason(append(tail(sups), (None if (trec is None) else al_at(trec, 3))), smap, map_put(seen, s, True))
 
 # Enforces Section 4.2 object safety (O1-O4) on trait `tname`, raising the exact Trait error on failure.
 def xae_t18b_chk_object_safe(tname: str, smap) -> bool:

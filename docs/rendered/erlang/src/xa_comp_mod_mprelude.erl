@@ -3753,7 +3753,24 @@ xa_w13_st_be_checks(Bad) ->
         true -> B2;
         false -> al_cons('mir-reject', B2)
     end,
-    xa_w13_st_hook_checks(xa_w13_st_layout_checks(B3)).
+    B4 = case (al_truthy(xa_w13_st_raises_p(fun() -> xa_inst_size([227, 0, 1], 0) end, "Unknown x86-64 MIR opcode: 227")) andalso
+        al_truthy(xa_w13_st_raises_p(
+            fun() -> xa_enc_inst_raw([227, 0, 1, 0], 0, #{}, nil) end,
+            "Unknown x86-64 MIR opcode"
+        )) andalso
+        al_truthy(xa_w13_st_raises_p(
+            fun() -> xa_enc_inst_raw([146, 0, 1], 0, #{}, nil) end,
+            "Unknown x86-64 MIR opcode"
+        )) andalso
+        al_truthy(xa_w13_st_raises_p(fun() -> xa_enc_inst_raw([-1, 0], 0, #{}, nil) end, "Unknown x86-64 MIR opcode")) andalso
+        al_truthy(xa_w13_st_raises_p(fun() -> xa_gas_inst([227, 0, 1, 2]) end, "Unknown x86-64 MIR opcode")) andalso
+        (xa_inst_size([66, 1], 0) =:= 3) andalso
+        (xa_enc_chunks_len(xa_enc_inst_raw([66, 1], 0, #{}, nil), 0) =:= 3) andalso
+        (xa_gas_inst([37, 1, 2]) =:= "  imul rcx, rdx\n")) of
+        true -> B3;
+        false -> al_cons('mir-unknown', B3)
+    end,
+    xa_w13_st_hook_checks(xa_w13_st_layout_checks(B4)).
 
 %% Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
 xa_w13_st_layout_checks(Bad) ->
@@ -3923,8 +3940,8 @@ xa_w13_st_nils(N, Acc) ->
     end.
 
 %% W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
-%% clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
-%% reproduces today's conventions. Returns t or raises with the failing labels.
+%% clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
+%% closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
 % !caps: (!io !try)
 xa_w13_scaffold_selftest() ->
     Bad = xa_w13_st_be_checks(xa_w13_st_air_checks(nil)),
