@@ -3689,14 +3689,14 @@ private func xavA64X9LiveInP(_ cfg: [Any], _ env: XaiStrSet, _ live: XaiIntSet, 
 /// fails the operand pre-check (xav-a64-verify-fn rejects it then); `tgts` the labels its transfers and `adr-lbl`s name
 /// and `scl` the static closure records its `adr-lbl`s name (xav-a64-addr-tgts), and the whole CFG is reused by
 /// xav-a64-verify-fn instead of indexing the function twice.
-private func xavA64X9Cfg(_ fe: Any?) -> [Any] {
+private func xavA64X9Cfg(_ fe: Any?, _ strictP: Bool) -> [Any] {
     if !(pairp(fe) && xavListLen(fe) >= 5 && stringp(nth(0, fe)) && pairp(nth(4, fe))) {
         return nil
     } else {
         let insts = nth(4, fe)
         let imap = apply(vec, insts)
         let n = Int64(imap.count)
-        if !(xavA64PrecheckLoop(imap, 0, n, nil, nth(0, fe)) == "") {
+        if !(xavA64PrecheckLoop(imap, 0, n, nil, nth(0, fe), strictP) == "") {
             return nil
         } else {
             let ix = xavA64IndexLoop(insts, 0, 0, 0, nil, nil, [:], [:])
@@ -3805,18 +3805,18 @@ private func xavA64EnvRound(_ cfgs: [Any], _ env: XaiStrSet, _ fresh: Any, _ add
 /// walked while it is still cache-hot: (values cfgs env added), `cfgs` the `(name . cfg)` pairs (xav-a64-x9-cfg) of the
 /// dump functions `fents`, `env` the function entries with every function found to read x9 on entry marked
 /// (xav-a64-env-fn-p, as in xav-a64-env-round), and `added` the functions this round marked.
-func xavA64EnvCfgs(_ fents: Any?, _ env: XaiStrSet) -> ([Any], XaiStrSet, XaiStrSet) {
-    return xavA64EnvCfgsLoop((pairp(fents) ? fents : nil), nil, env, [:])
+func xavA64EnvCfgs(_ fents: Any?, _ env: XaiStrSet, _ strictP: Bool) -> ([Any], XaiStrSet, XaiStrSet) {
+    return xavA64EnvCfgsLoop((pairp(fents) ? fents : nil), nil, env, [:], strictP)
 }
 
 /// Loop of xav-a64-env-cfgs over the remaining entries `fents`.
-private func xavA64EnvCfgsLoop(_ fents: [Any], _ cfgs: [Any], _ env: XaiStrSet, _ added: XaiStrSet) -> ([Any], XaiStrSet, XaiStrSet) {
+private func xavA64EnvCfgsLoop(_ fents: [Any], _ cfgs: [Any], _ env: XaiStrSet, _ added: XaiStrSet, _ strictP: Bool) -> ([Any], XaiStrSet, XaiStrSet) {
     if !pairp(fents) {
         return (cfgs, env, added)
     } else {
         let fe = fents.0
         let nm = (pairp(fe) ? fe.0 : nil)
-        let cfg = xavA64X9Cfg(fe)
+        let cfg = xavA64X9Cfg(fe, strictP)
         if (pairp(cfg) &&
             stringp(nm) &&
             !(xavA64EnvFnP(nm, env)) &&
@@ -3825,10 +3825,11 @@ private func xavA64EnvCfgsLoop(_ fents: [Any], _ cfgs: [Any], _ env: XaiStrSet, 
                 fents.1,
                 ((nm, cfg), cfgs),
                 env.merging(["\n" + nm: true]) { _, new in new },
-                added.merging([nm: true]) { _, new in new }
+                added.merging([nm: true]) { _, new in new },
+                strictP
             )
         } else {
-            return xavA64EnvCfgsLoop(fents.1, ((nm, cfg), cfgs), env, added)
+            return xavA64EnvCfgsLoop(fents.1, ((nm, cfg), cfgs), env, added, strictP)
         }
     }
 }

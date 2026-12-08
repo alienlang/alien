@@ -9913,6 +9913,26 @@ template <typename C> inline auto al_reverse(const C& xs) {
       al_list(int64_t{19}, int64_t{5}),
       al_list(int64_t{21})
     ),
+    xav_amir_neg(
+      "air-mir-neg-div32-raw-root",
+      "xfn_div32_1",
+      int64_t{1},
+      true,
+      al_list(int64_t{0}, "xfn_div32_1"),
+      al_list(int64_t{18}, int64_t{5}),
+      al_list(int64_t{1}, int64_t{5}, int64_t{4}),
+      al_list(int64_t{20}, int64_t{1}),
+      al_list(int64_t{12}, int64_t{4}, int64_t{8}),
+      al_list(int64_t{142}, int64_t{5}, int64_t{-16}, int64_t{7}),
+      al_list(int64_t{4}, int64_t{0}, int64_t{8}),
+      al_list(int64_t{163}, int64_t{2}, int64_t{2}),
+      al_list(int64_t{238}, int64_t{11}),
+      al_list(int64_t{3}, int64_t{5}, int64_t{-16}, int64_t{0}),
+      al_list(int64_t{9}, "rt_b_cons"),
+      al_list(int64_t{1}, int64_t{4}, int64_t{5}),
+      al_list(int64_t{19}, int64_t{5}),
+      al_list(int64_t{21})
+    ),
   };
 }
 

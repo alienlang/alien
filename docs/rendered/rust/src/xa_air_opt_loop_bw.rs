@@ -3840,7 +3840,12 @@ fn xa_air_opt_kd_step_inst(ins: Val, valtbl: Val, st: Val) -> Val {
             (opstr == "l.gt") ||
             (opstr == "l.ge") ||
             (opstr == "l.eq") ||
-            (opstr == "l.ne"))) {
+            (opstr == "l.ne")) &&
+        al_truthy(&({
+            let t0 = (xa_air_v_op_type(nth(0, args), valtbl)).to_string();
+            let t1 = (xa_air_v_op_type(nth(1, args), valtbl)).to_string();
+            (((t0 == "i64") || (t0 == "val")) && ((t1 == "i64") || (t1 == "val")))
+        }))) {
         let a0 = nth(0, args);
         let a1 = nth(1, args);
         let ra = xa_air_opt_kd_opnd(a0, loc_rng);
@@ -4605,8 +4610,11 @@ fn xa_air_opt_lh_count_insts(insts: Vec<Val>, i: i64, n: i64, cnt_m: Val, ks: Va
     } else {
         let ins = al_vec_ref(insts, i);
         let op = xa_air_inst_op(ins).to_string();
+        let dsts = xa_air_inst_dsts(ins);
         let args = xa_air_inst_args(ins);
         if (al_truthy(&(xa_air_opt_lh_op_ok_p(op))) &&
+            pairp(dsts) &&
+            (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
             pairp(args) &&
             pairp(tail(args)) &&
             (!((op == "l.add") && (nth(1, args) == vec![sym("imm-i"), 0]))) &&
@@ -4687,17 +4695,24 @@ fn xa_air_opt_lh_rw_insts(insts: Vec<Val>, i: i64, n: i64, km: Val, acc: Val, ch
     } else {
         let ins = al_vec_ref(insts, i);
         let op = xa_air_inst_op(ins).to_string();
+        let dsts = xa_air_inst_dsts(ins);
         let args = xa_air_inst_args(ins);
         let hit = if al_truthy(&(xa_air_opt_lh_op_ok_p(op))) {
             (
-                pairp(args) &&
+                pairp(dsts) &&
                 (
-                    pairp(tail(args)) &&
+                    (xa_air_v_dst_type(head(dsts)).to_string() == "i64") &&
                     (
-                        (!((op == "l.add") && (nth(1, args) == vec![sym("imm-i"), 0]))) &&
+                        pairp(args) &&
                         (
-                            al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
-                            km.contains_key(xa_air_v_op_arg1(nth(1, args)))
+                            pairp(tail(args)) &&
+                            (
+                                (!((op == "l.add") && (nth(1, args) == vec![sym("imm-i"), 0]))) &&
+                                (
+                                    al_eq(xa_air_v_op_tag(nth(1, args)), sym("imm-i")) &&
+                                    km.contains_key(xa_air_v_op_arg1(nth(1, args)))
+                                )
+                            )
                         )
                     )
                 )
