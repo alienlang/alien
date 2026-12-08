@@ -2777,6 +2777,116 @@
                        (result/err-p (pqm/open-footer-bytes fdup foffdup 4000000)))))
     (and ok10k dup-rej)))
 
+;; Regressions for malformed Parquet footer fast==reference parity and HTAP ingest validation/byte-cap edge cases.
+(def- w10-audit-parquet-htap-parity-ok () -> bool
+  (let* ((enc-fmd (lambda ((root thrift_compact/Compact) (leaf thrift_compact/Compact) (cm thrift_compact/Compact))
+                    (let* ((cc (thrift_compact/Fields (map-put (make-map) 3 cm)))
+                           (rg (thrift_compact/Fields
+                                 (map-put (map-put (make-map) 1 (thrift_compact/Seq 9 12 (list cc)))
+                                          3 (thrift_compact/Number 6 1)))))
+                      (match (thrift_compact/encode
+                               (thrift_compact/Fields
+                                 (map-put (map-put (map-put (map-put (make-map)
+                                            1 (thrift_compact/Number 5 1))
+                                            2 (thrift_compact/Seq 9 12 (list root leaf)))
+                                          3 (thrift_compact/Number 6 1))
+                                          4 (thrift_compact/Seq 9 12 (list rg)))))
+                        ((result/Ok b) b) ((result/Err _) "")))))
+         (mk-cm (lambda ((pt i64) (extra-id i64) (extra-v thrift_compact/Compact))
+                  (let ((m0 (map-put (map-put (map-put (map-put (map-put (map-put (map-put (map-put (make-map)
+                              1 (thrift_compact/Number 5 pt))
+                              2 (thrift_compact/Seq 9 5 (list (thrift_compact/Number 5 0))))
+                              3 (thrift_compact/Seq 9 8 (list (thrift_compact/Binary "x"))))
+                              4 (thrift_compact/Number 5 0))
+                              5 (thrift_compact/Number 6 1))
+                              6 (thrift_compact/Number 6 8))
+                              7 (thrift_compact/Number 6 8))
+                              9 (thrift_compact/Number 6 4))))
+                    (thrift_compact/Fields (if (fx> extra-id 0) (map-put m0 extra-id extra-v) m0)))))
+         (no-x (thrift_compact/Missing))
+         (root-ok (thrift_compact/Fields (map-put (map-put (make-map) 4 (thrift_compact/Binary "r")) 5 (thrift_compact/Number 5 1))))
+         (leaf-ok (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))))
+         (cm-ok (mk-cm 2 0 no-x))
+         (both-rej (lambda ((b str))
+                     (and (null (dw.parquet_footer_fast/dw-pq-open-footer-fast b 64))
+                          (result/err-p (pqm/open-footer-bytes b 64 4000000)))))
+         ;; 1. Missing name on root or leaf, pt=8, FLBA without width, negative converted_type, non-struct stats, fake 0x10 STOP, dup field ID.
+         (r-noname (both-rej (enc-fmd (thrift_compact/Fields (map-put (make-map) 5 (thrift_compact/Number 5 1))) leaf-ok cm-ok)))
+         (l-noname (both-rej (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2)) 3 (thrift_compact/Number 5 0))) cm-ok)))
+         (l-pt8 (both-rej (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 8)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))) (mk-cm 8 0 no-x))))
+         (l-flba0 (both-rej (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 7)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))) (mk-cm 7 0 no-x))))
+         (l-negct (both-rej (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 2)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x")) 6 (thrift_compact/Number 5 -5))) cm-ok)))
+         (bad-stats (both-rej (enc-fmd root-ok leaf-ok (mk-cm 2 12 (thrift_compact/Number 5 0)))))
+         (good-f (enc-fmd root-ok leaf-ok cm-ok))
+         (fake-stop (both-rej (cat (sub good-f 0 (fx- (len good-f) 1)) (bytes-byte 16))))
+         ;; Duplicate fid 1 (explicit delta=0, tag=5, zz(1)=2, zz(1)=2) prepended before STOP:
+         (dup-fid (both-rej (cat (sub good-f 0 (fx- (len good-f) 1)) (bytes-byte 5) (bytes-byte 2) (bytes-byte 2) (bytes-byte 0))))
+         ;; Valid FLBA (pt=7, wd=16) + missing RowGroup total_byte_size (-1) + negative dict_page_offset (-1) parity!
+         (flba-f (enc-fmd root-ok (thrift_compact/Fields (map-put (map-put (map-put (map-put (make-map) 1 (thrift_compact/Number 5 7)) 2 (thrift_compact/Number 5 16)) 3 (thrift_compact/Number 5 0)) 4 (thrift_compact/Binary "x"))) (mk-cm 7 11 (thrift_compact/Number 6 -4))))
+         (flba-fast (dw.parquet_footer_fast/dw-pq-open-footer-fast flba-f 64))
+         (flba-ok (and (not (null flba-fast))
+                       (fx= (pqm/leaf-width (vec-ref (pqm/file-leaves flba-fast) 0)) 16)
+                       (fx= (pqm/group-raw-size (vec-ref (pqm/file-groups flba-fast) 0)) -1)
+                       (fx= (pqm/chunk-dict (vec-ref (pqm/group-chunks (vec-ref (pqm/file-groups flba-fast) 0)) 0)) -1)
+                       (match (pqm/open-footer-bytes flba-f 64 4000000)
+                         ((result/Ok ref-f)
+                          (and (fx= (pqm/group-raw-size (vec-ref (pqm/file-groups ref-f) 0)) -1)
+                               (fx= (pqm/chunk-dict (vec-ref (pqm/group-chunks (vec-ref (pqm/file-groups ref-f) 0)) 0)) -1)))
+                         ((result/Err _) nil))))
+         ;; Malformed Thrift bool-typed Statistics fields (tag 1/2) must not desync or forge max_value / null_count.
+         (stats-par-nil (lambda ((hx str))
+                          (match (crypto/hex-decode hx)
+                            ((result/Err _) nil)
+                            ((result/Ok b)
+                             (let ((ff (dw.parquet_footer_fast/dw-pq-open-footer-fast b 64)))
+                               (if (null ff) nil
+                                 (match (pqm/open-footer-bytes b 64 4000000)
+                                   ((result/Err _) nil)
+                                   ((result/Ok rf)
+                                    (let ((fs (pqm/chunk-stats (vec-ref (pqm/group-chunks (vec-ref (pqm/file-groups ff) 0)) 0)))
+                                          (rs (pqm/chunk-stats (vec-ref (pqm/group-chunks (vec-ref (pqm/file-groups rf) 0)) 0))))
+                                      (and (null (pqm/stats-null-count fs)) (null (pqm/stats-min fs)) (null (pqm/stats-max fs))
+                                           (equal (pqm/stats-null-count fs) (pqm/stats-null-count rs))
+                                           (equal (pqm/stats-distinct fs) (pqm/stats-distinct rs))
+                                           (equal (pqm/stats-min fs) (pqm/stats-min rs))
+                                           (equal (pqm/stats-max fs) (pqm/stats-max rs))
+                                           (equal (pqm/stats-legacy fs) (pqm/stats-legacy rs))))))))))))
+         (bool-v1-ok (stats-par-nil "1502192c48017215020015042500180178001602191c191c3c150419150019180178150016021610161026083c1101481817414141414141414141414141414141414141414141414100000026020000"))
+         (bool-v2-ok (stats-par-nil "1502192c480172150200150c2500180178001602191c191c3c150c19150019180178150016021610161026083c12022642000000160816020000"))
+         ;; 2. HTAP ingest validation edge cases (short/wide/type-mismatch/null-on-notnull/dec-scale/oversized-cell).
+         (sc-v (match (dw.schema/dw-make-schema "v"
+                        (dw.schema/dw-pvec-from-list
+                          (list (dw.schema/make-dwcoldef "id" (dw.schema/DwI64) nil)
+                                (dw.schema/make-dwcoldef "s" (dw.schema/DwStrView) nil)
+                                (dw.schema/make-dwcoldef "d" (dw.schema/DwDec64 2) t)))
+                        (pvec-empty))
+                 ((result/Ok s0) s0) ((result/Err _) (error "sc-v"))))
+         (dt-v (dw.htap_delta/dw-delta-open (dw.column/dw-table-from-stripes sc-v (pvec-empty)) 0 10))
+         (short-rej (result/err-p (dw.htap_delta/dw-delta-ingest-rows dt-v 1 (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI64 1)))))))
+         (wide-rej (result/err-p (dw.htap_delta/dw-delta-ingest-rows dt-v 1
+                     (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI64 1) (dw.schema/DwValStr "a") (dw.schema/DwValNull) (dw.schema/DwValI64 0)))))))
+         (type-rej (result/err-p (dw.htap_delta/dw-delta-ingest-rows dt-v 1
+                     (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValStr "bad") (dw.schema/DwValStr "a") (dw.schema/DwValNull)))))))
+         (null-rej (result/err-p (dw.htap_delta/dw-delta-ingest-rows dt-v 1
+                     (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValNull) (dw.schema/DwValStr "a") (dw.schema/DwValNull)))))))
+         (dec-rej (result/err-p (dw.htap_delta/dw-delta-ingest-rows dt-v 1
+                    (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI64 1) (dw.schema/DwValStr "a") (dw.schema/DwValDec64 100 3)))))))
+         (big-n (fx+ (dw.schema/DW-MAX-CELL-BYTES) 1))
+         (big-str (bytes-from-tvec (u8-vec-make big-n 97) 0 big-n))
+         (cell-rej (result/err-p (dw.htap_delta/dw-delta-ingest-rows dt-v 1
+                     (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI64 1) (dw.schema/DwValStr big-str) (dw.schema/DwValNull)))))))
+         (st-null-ch (dw.column/make-dwchunk 1
+                       (dw.schema/dw-pvec-from-list
+                         (list (dw.column/ChunkI64 (i64-vec-make 1 0) (dw.column/dw-valid-make-none 1))
+                               (dw.column/dw-col-make-str-view (pvec-push (pvec-empty) "a") nil)
+                               (dw.column/ChunkI64 (i64-vec-make 1 0) nil)))))
+         (st-null-rej (result/err-p (dw.htap_delta/dw-delta-ingest-stripe dt-v 1
+                        (dw.column/dw-stripe-from-chunks (i64-vec-make 0 0) sc-v (pvec-push (pvec-empty) st-null-ch) 0))))
+         (valid-ok (result/ok-p (dw.htap_delta/dw-delta-ingest-rows dt-v 1
+                     (list (dw.schema/dw-pvec-from-list (list (dw.schema/DwValI64 7) (dw.schema/DwValStr "ok") (dw.schema/DwValNull))))))))
+    (and r-noname l-noname l-pt8 l-flba0 l-negct bad-stats fake-stop dup-fid flba-ok bool-v1-ok bool-v2-ok
+         short-rej wide-rej type-rej null-rej dec-rej cell-rej st-null-rej valid-ok)))
+
 ;; Helper: fill `n` i64 ids `[base .. base+n)` into affine vector `v`.
 (def- w10-fill-ids ((v !i64-vec) (base i64) (i i64) (n i64)) -> i64-vec
   (if (fx>= i n) v (w10-fill-ids (i64-vec-set v i (fx+ base i)) base (fx+ i 1) n)))
@@ -3055,7 +3165,8 @@
     (check "w9-htap-delta-iceberg-22ptx-aql"
            (and ptx-ok htap-ok ice-ok w9a-ok (w10-audit-bitset-htap-ok) (w10-audit-parquet-bounds-ok)
                 (w10-audit-htap-compact-nonrow-ok) (w10-audit-parquet-deflevel-footer-ok)
-                (w10-audit-parquet-wide-footer-ok) (w10-audit-htap-bytecap-ok)))))
+                (w10-audit-parquet-wide-footer-ok) (w10-audit-htap-bytecap-ok)
+                (w10-audit-parquet-htap-parity-ok)))))
 
 ;; W10-1 helpers: exact CountStar / key / row parity (ref == vec == par T=1/4/8) for
 ;; filtered single-key SEMI / ANTI / NULL-AWARE ANTI joins (Q4/Q21 shape).
