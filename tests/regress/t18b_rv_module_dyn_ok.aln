@@ -1,5 +1,6 @@
 ;; regress: modes=o1,o2,gc64k
-;; Wave-T18 B review: dyn types, pack-dyn and parameterized impls with :where inside a module.
+;; Wave-T18 B review: dyn types, pack-dyn and parameterized impls with :where inside a module, plus a trait method
+;; the importer calls directly on a dyn value the module packed.
 
 (module m
   (export Source Store Mem Cached read-key store-get mk total cached-val)
@@ -15,4 +16,4 @@
   (def total ((d (dyn Source))) -> i64 (read-key d))
   (def cached-val () -> i64 (store-get (make-Cached (make-Mem 0)))))
 (import m)
-(def main () -> i64 (+ (total (mk 40)) (cached-val)))
+(def main () -> i64 (+ (total (mk 40)) (cached-val) (- (read-key (mk 5)) 5)))
