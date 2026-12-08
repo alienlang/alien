@@ -445,7 +445,8 @@
                      (t (read-rows s next n sep q msep mq lim nq2 ncr2 nlf2
                           (fx+ count 1) (fx+ cells w) (if (fx= (i64-vec-ref lim 4) 1) w -1) (cons row acc))))))))))))
 
-  ;; Remove only a complete UTF-8 BOM at byte zero, leaving later BOMs untouched.
+  ;; Remove only a complete UTF-8 BOM at byte zero, leaving later BOMs untouched. The formatters quote a first cell
+  ;; that would start the output with one, so it survives this stripping.
   (def- initial-bom? ((s str)) -> bool
     (and (fx>= (len s) 3) (fx= (byte s 0) 239) (fx= (byte s 1) 187) (fx= (byte s 2) 191)))
 
@@ -571,7 +572,8 @@
                         (prefix (and (csvopts-escape-formulas o) (formula? cell))))
                    (if (and prefix (fx= clen max-field))
                      (res/Err "csv: escaped field exceeds max-field-bytes")
-                     (let* ((force-q (or (csvopts-quote-all o) (and prefix (or (fx= sep 39) (fx= q 39)))))
+                     (let* ((force-q (or (csvopts-quote-all o) (and prefix (or (fx= sep 39) (fx= q 39)))
+                                         (and (fx= c 0) (fx= (strbuf-len out) 0) (initial-bom? cell))))
                             (j (if force-q 0 (bare-end-swar cell 0 clen sep q msep mq))))
                        (if (and (not force-q) (fx= j clen))
                          (let ((w (fx+ clen (if prefix 1 0))))
@@ -696,7 +698,7 @@
                                              (or (fx= clen 2)
                                                  (let ((b2 (byte cell 2)))
                                                    (not (or (fx= b2 sep) (fx= b2 q) (fx= b2 10) (fx= b2 13))))))))))))))
-               (if clean
+               (if (and clean (or (fx> c 0) (fx> (strbuf-len out) 0) (not (initial-bom? cell))))
                  (let ((rem1 (fx- rem clen)))
                    (if (fx< rem1 0)
                      (res/Err "csv: output exceeds max-bytes")
@@ -765,7 +767,7 @@
                                              (or (fx= clen 2)
                                                  (let ((b2 (byte cell 2)))
                                                    (or (fx>= b2 45) (not (or (fx= b2 44) (fx= b2 34) (fx= b2 10) (fx= b2 13)))))))))))))))
-               (if clean
+               (if (and clean (or (fx> c 0) (fx> (strbuf-len out) 0) (not (initial-bom? cell))))
                  (let ((rem1 (fx- rem clen)))
                    (if (fx< rem1 0)
                      (res/Err "csv: output exceeds max-bytes")

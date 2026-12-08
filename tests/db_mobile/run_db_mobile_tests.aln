@@ -1,21 +1,12 @@
 #!/usr/bin/env alien-run
 ;;; tests/db_mobile/run_db_mobile_tests.aln -- Parallel runner for the AlienDB Mobile suites in tests/db_mobile/
 ;;; Usage: build/alien-run --lib-dir lib tests/db_mobile/run_db_mobile_tests.aln [--jobs N] [--filter SUBSTR]
-;;; A suite's kind is fixed by its first line: a script suite starts with the `#!/usr/bin/env alien-run` shebang
-;;; and runs with build/alien-run (for checks that must drive the compiler, such as allocation counts); any other
-;;; suite is pure and runs its `main` with --caps none --strict-types -O2. Either way its last printed line must
-;;; be exactly 0. The runner checks this dispatch rule on fixed samples before it runs anything.
-;;; Each suite runs in its own temporary directory (its cwd and TMPDIR). Child [SKIP] lines are preserved, a
-;;; run with skips and no failure is PASSED-WITH-SKIPS, and a [SKIP-SUITE] suite never passes.
+;;; The suite rules (pure versus shebang script suites, per-suite temporary directories, fail-closed result checks,
+;;; skip accounting) live in lib/suite_runner.aln; pure suites here run with --caps none --strict-types -O2.
 
 (import cli :as cli)
 (import sh :as sh)
-(import str :as s)
-(import testkit :as tk)
-
-(type dbm-env (list (pair str str)))
-(type dbm-job (tuple str (list str) (? dbm-env) str i64))
-(type dbm-result (tuple str i64 str str i64))
+(import suite_runner :as sr)
 
 ;; Declare CLI options for the AlienDB Mobile test runner.
 (def- dbm-options ()
@@ -31,144 +22,19 @@
     (t (let ((p (sh/dirname dir)))
          (if (or (equal p dir) (equal p "")) nil (find-root p))))))
 
-;; True iff filename is a runnable suite (a *_test.aln file whose name contains the filter).
-(def- runnable-p ((name str) (filt str)) -> bool
-  (and (s/ends-with name "_test.aln") (or (equal filt "") (s/contains name filt))))
-
-;; Filter and sort the runnable suite filenames.
-(def- collect-files ((names (list str)) (filt str) (acc (list str))) -> (list str)
-  (if (null names)
-    (s/sort-strings acc)
-    (collect-files (cdr names) filt (if (runnable-p (car names) filt) (cons (car names) acc) acc))))
-
-;; True iff source text is a script suite: its first line is exactly the alien-run shebang.
-(def- script-p ((src str)) -> bool
-  (let ((nl (s/index-of src "\n")))
-    (equal (s/trim (if (fx< nl 0) src (sub src 0 nl))) "#!/usr/bin/env alien-run")))
-
-;; The dispatch rule on fixed samples: a shebang script defining both entry points is a script, and a pure suite
-;; mentioning xa-cli-main anywhere is pure.
-(def- dispatch-self-check-p () -> bool
-  (and (script-p "#!/usr/bin/env alien-run\n(export main)\n(def main () -> i64 0)\n(defun xa-cli-main () -> i64 9)\n")
-       (not (script-p ";;; pure suite\n(def xa-cli-main-helper () -> i64 1)\n(def xa-cli-main () -> i64 2)\n"))
-       (not (script-p ";; #!/usr/bin/env alien-run\n(def main () -> i64 0)\n"))))
-
-;; The argv that runs one suite: build/alien-run for a script suite, the pure compile-and-run flags otherwise.
-(def- suite-argv ((root str) (file str)) -> (list str) !fs-ro
-  (if (script-p (read-file file))
-    (list (sh/path-join root "build/alien-run") "--lib-dir" (sh/path-join root "lib") file)
-    (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file" file "--run" "main" "-O2"
-          "--caps" "none" "--strict-types")))
-
-;; Build one job: a private directory (named by the suite's index, so any valid filename fits) as cwd and TMPDIR,
-;; and absolute paths. Returns nil if the directory cannot be created.
-(def- make-job ((root str) (tmp str) (path-env str) (idx i64) (name str)) -> (? dbm-job) (!fs !fs-ro)
-  (let ((dir (sh/path-join tmp (str idx))))
-    (if (not (sh/mkdir-p dir))
-      nil
-      (vec name (suite-argv root (sh/path-join root (cat "tests/db_mobile/" name)))
-           (list (cons "PATH" path-env) (cons "TMPDIR" dir))
-           dir 300))))
-
-;; Build the job list for every discovered suite, or nil if any job directory cannot be created.
-(def- build-jobs ((root str) (tmp str) (path-env str) (idx i64) (names (list str)) (acc (list dbm-job)))
-    -> (? (list dbm-job)) (!fs !fs-ro)
-  (if (null names)
-    (reverse acc)
-    (let ((job (make-job root tmp path-env idx (car names))))
-      (if (null job) nil (build-jobs root tmp path-env (fx+ idx 1) (cdr names) (cons job acc))))))
-
-;; An absolute form of path (joined to the current directory when relative).
-(def- absolute ((path str)) -> str !fs-ro
-  (if (s/starts-with path "/") path (sh/path-join (sh/cwd) path)))
-
-;; Return the last non-empty trimmed line of stdout, or "".
-(def- last-nonempty-line ((lines (list str)) (last str)) -> str
-  (if (null lines)
-    last
-    (let ((tline (s/trim (car lines))))
-      (last-nonempty-line (cdr lines) (if (equal tline "") last tline)))))
-
-;; Validate one suite fail-closed: exit status 0, no [FAIL] line, and a printed `main` result of exactly 0.
-(def- check-output ((rc i64) (out str) (err str)) -> str
-  (let* ((fail-lines (tk/fail-lines (cat out "\n" err)))
-         (last (last-nonempty-line (s/split-lines out) "")))
-    (cond
-      ((or (fx= rc 124) (fx= rc 137)) (cat "timeout or killed (exit " (str rc) ")"))
-      ((not (fx= rc 0)) (cat "exit " (str rc)))
-      ((not (null fail-lines)) (cat "reported failure: " (car fail-lines)))
-      ((not (equal last "0")) (cat "main returned " (if (equal last "") "nothing" last)))
-      (t ""))))
-
-;; Print every skip line of a suite (each already starts with its [SKIP] tag), followed by the suite name.
-(def- print-skips ((name str) (skips (list str))) -> i64 !io
-  (if (null skips)
-    0
-    (progn (print (cat "  " (car skips) " (tests/db_mobile/" name ")")) (print-skips name (cdr skips)))))
-
-;; Report results in sorted order and return #(passed failed skipped-checks).
-(def- report ((results (list dbm-result)) (pass i64) (fail i64) (skips i64)) -> (vec i64) !io
-  (if (null results)
-    (vec pass fail skips)
-    (let* ((r (car results))
-           (name (at r 0))
-           (text (cat (at r 2) "\n" (at r 3)))
-           (why (if (tk/has-skip-suite text) "skipped the whole suite" (check-output (at r 1) (at r 2) (at r 3))))
-           (skip-lines (tk/skip-scan text)))
-      (if (equal why "")
-        (progn
-          (print (cat (if (null skip-lines) "[PASS] " "[PASS-WITH-SKIPS] ") "tests/db_mobile/" name " (" (str (at r 4)) " ms)"))
-          (print-skips name skip-lines)
-          (report (cdr results) (fx+ pass 1) fail (fx+ skips (len skip-lines))))
-        (progn
-          (print (cat "[FAIL] tests/db_mobile/" name " (" why ", " (str (at r 4)) " ms)"))
-          (print (s/rstrip-nl text))
-          (report (cdr results) pass (fx+ fail 1) (fx+ skips (len skip-lines))))))))
-
-;; Summary line: counts, then PASSED-WITH-SKIPS only when nothing failed, or the skip count beside failures.
-(def- summary-line ((tally (vec i64)) (ms i64)) -> str
-  (cat "AlienDB Mobile summary: " (str (at tally 0)) " passed, " (str (at tally 1)) " failed"
-       (cond
-         ((fx= (at tally 2) 0) "")
-         ((fx= (at tally 1) 0) (cat ", PASSED-WITH-SKIPS (" (str (at tally 2)) " skipped checks are NOT verified)"))
-         (t (cat ", " (str (at tally 2)) " skipped checks")))
-       " (" (str ms) " ms)"))
-
-;; Run every discovered suite in parallel, each in its own temporary directory, and return the exit code.
-(def- run-suite ((root str) (jobs i64) (filt str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
-  (sh/with-temp-dir "alien-db-mobile"
-    (lambda ((tmp-dir str)) -> i64
-      (let* ((start (sys-time-ns))
-             (tmp (absolute tmp-dir))
-             (path-env (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
-             (files (collect-files (sys-readdir (sh/path-join root "tests/db_mobile")) filt nil))
-             (job-list (if (null files) nil (build-jobs root tmp path-env 0 files nil))))
-        (cond
-          ((null files) (progn (print-err "[FAIL] AlienDB Mobile: no matching suites in tests/db_mobile/") 1))
-          ((null job-list) (progn (print-err "[FAIL] AlienDB Mobile: cannot create a job directory") 1))
-          (t
-          (let* ((_ (print (cat "AlienDB Mobile: running " (str (len job-list)) " suites (jobs=" (str jobs) ")")))
-                 (tally (report (sh/run-parallel jobs job-list) 0 0 0)))
-            (print (summary-line tally (fx/ (fx- (sys-time-ns) start) 1000000)))
-            (if (fx= (at tally 1) 0) 0 1))))))))
-
-;; CLI entrypoint for the AlienDB Mobile test runner.
+;; CLI entrypoint: resolve the checkout from the selected script first (the working directory only as a fallback).
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
   (let* ((specs (dbm-options))
          (parsed (cli/parse-args (cdr (sys-argv)) specs)))
     (if (not (cli/ok-p parsed))
       (progn (print-err (cdr parsed)) 2)
       (let* ((opts (cdr parsed))
-             (jobs (get opts "jobs"))
              (script (sh/getenv "ALIEN_SCRIPT_PATH"))
              (root (or (if (null script) nil (find-root (sh/dirname script))) (find-root (sh/cwd)))))
         (cond
           ((get opts "help")
            (print (cli/format-usage "run_db_mobile_tests.aln" "Parallel AlienDB Mobile test runner" specs)) 0)
-          ((or (fx< jobs 1) (fx> jobs 16))
-           (print-err "Usage: run_db_mobile_tests.aln [--jobs N(1..16)] [--filter SUBSTR]") 2)
           ((null root)
            (print-err "[FAIL] AlienDB Mobile: run from the Alien checkout") 1)
-          ((not (dispatch-self-check-p))
-           (print-err "[FAIL] AlienDB Mobile: suite dispatch self-check failed") 1)
-          (t (run-suite root jobs (get opts "filter"))))))))
+          (t (sr/run-suite-dir root "tests/db_mobile" "AlienDB Mobile" (get opts "filter") (get opts "jobs")
+                               (list "-O2" "--caps" "none" "--strict-types"))))))))

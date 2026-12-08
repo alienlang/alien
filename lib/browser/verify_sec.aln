@@ -20,7 +20,9 @@
           sec-wasm-viewport-dim-clamp sec-strip-scroll-bounds-ok
           sec-js-str-cap-ok sec-js-fuel-step sec-origin-lock-ok
           sec-css-var-budget-step sec-hidpi-strip-r0 sec-jbc-scalar-dom-fuel-ok
-          sec-css-calc-clamp sec-amlv1-commit-state)
+          sec-css-calc-clamp sec-amlv1-commit-state
+          sec-brotli-budget-ok sec-subresource-css-ok sec-subresource-img-ok
+          sec-img-dim-clamp sec-form-url-ok sec-tab-slot-ok)
 
   ;; Canonical URL scheme identifiers used by verified policy checks.
   (def SCHEME-UNKNOWN () -> i64 0)
@@ -468,4 +470,118 @@
                    (<= -1000 status) (<= status 1000)))
     (ensures (and (or (= status 0) (= result state-before))
                   (or (not (= status 0)) (= result state-after))))
-    (if (= status 0) state-after state-before)))
+    (if (= status 0) state-after state-before))
+
+  ;; Brotli decompression bomb, ratio, and window-size guard (<= 4 MiB window, max(256 KiB, 20x) ratio).
+  (def sec-brotli-budget-ok ((raw-len i64) (out-len i64) (max-out i64) (win-bits i64)) -> i64
+    (requires (and (<= -100000000 raw-len) (<= raw-len 100000000)
+                   (<= -100000000 out-len) (<= out-len 100000000)
+                   (<= 0 max-out) (<= max-out 67108864)
+                   (<= -1000 win-bits) (<= win-bits 1000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 raw-len) (<= 0 out-len) (<= 0 win-bits)
+                           (<= out-len max-out)
+                           (<= win-bits 22)
+                           (or (<= out-len 262144) (<= out-len (* raw-len 20)))))))
+    (let ((cap (if (> (* raw-len 20) 262144) (* raw-len 20) 262144)))
+      (if (and (<= 0 raw-len) (<= 0 out-len) (<= 0 win-bits)
+               (<= out-len max-out)
+               (<= out-len cap)
+               (<= win-bits 22))
+        1
+        0)))
+
+  ;; External CSS subresource budget guard: max 8 stylesheets (< 8 before add) and <= 512 KiB total.
+  (def sec-subresource-css-ok ((count i64) (total-bytes i64) (add-bytes i64)) -> i64
+    (requires (and (<= -1000000 count) (<= count 1000000)
+                   (<= -100000000 total-bytes) (<= total-bytes 100000000)
+                   (<= -100000000 add-bytes) (<= add-bytes 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 count) (< count 8)
+                           (<= 0 total-bytes) (<= 0 add-bytes)
+                           (<= (+ total-bytes add-bytes) 524288)))
+                  (or (= result 1)
+                      (< count 0) (>= count 8)
+                      (< total-bytes 0) (< add-bytes 0)
+                      (> (+ total-bytes add-bytes) 524288))))
+    (if (and (<= 0 count) (< count 8)
+             (<= 0 total-bytes) (<= 0 add-bytes)
+             (<= total-bytes 524288)
+             (<= add-bytes (- 524288 total-bytes)))
+      1
+      0))
+
+  ;; External/decoded image subresource budget guard: max 24 images (< 24 before add) and <= 4M px (16 MiB RGBA).
+  (def sec-subresource-img-ok ((count i64) (total-px i64) (add-px i64)) -> i64
+    (requires (and (<= -1000000 count) (<= count 1000000)
+                   (<= -100000000 total-px) (<= total-px 100000000)
+                   (<= -100000000 add-px) (<= add-px 100000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 0 count) (< count 24)
+                           (<= 0 total-px) (<= 0 add-px)
+                           (<= (+ total-px add-px) 4194304)
+                           (<= (* (+ total-px add-px) 4) 16777216)))
+                  (or (= result 1)
+                      (< count 0) (>= count 24)
+                      (< total-px 0) (< add-px 0)
+                      (> (+ total-px add-px) 4194304))))
+    (if (and (<= 0 count) (< count 24)
+             (<= 0 total-px) (<= 0 add-px)
+             (<= total-px 4194304)
+             (<= add-px (- 4194304 total-px)))
+      1
+      0))
+
+  ;; Image dimension and decoded RGBA allocation guard: 1 <= w,h <= max-dim <= 4096 and w*h <= 4M px (<= 16 MiB RGBA).
+  (def sec-img-dim-clamp ((w i64) (h i64) (max-dim i64)) -> i64
+    (requires (and (<= -1000000000 w) (<= w 1000000000)
+                   (<= -1000000000 h) (<= h 1000000000)
+                   (<= -1000000000 max-dim) (<= max-dim 1000000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 w) (<= w max-dim)
+                           (<= 1 h) (<= h max-dim)
+                           (<= max-dim 4096)
+                           (<= (* w h) 4194304)
+                           (<= (* (* w h) 4) 16777216)))))
+    (cond
+      ((or (< max-dim 1) (> max-dim 4096)) 0)
+      ((or (< w 1) (> w max-dim) (< h 1) (> h max-dim)) 0)
+      ((<= (* w h) 4194304) 1)
+      (t 0)))
+
+  ;; Form submission URL scheme-lock and length guard: permits only HTTP(2)/HTTPS(1) and 1 <= len <= 4096.
+  ;; Blocks javascript:/file:/data:/aml: scheme escalation on form submission.
+  (def sec-form-url-ok ((scheme-code i64) (url-len i64)) -> i64
+    (requires (and (<= -1000 scheme-code) (<= scheme-code 1000)
+                   (<= -1000000000 url-len) (<= url-len 1000000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (or (= scheme-code 1) (= scheme-code 2))
+                           (<= 1 url-len) (<= url-len 4096)))
+                  (or (not (= scheme-code 0)) (= result 0))
+                  (or (not (= scheme-code 3)) (= result 0))
+                  (or (not (= scheme-code 4)) (= result 0))))
+    (if (and (or (= scheme-code 1) (= scheme-code 2))
+             (<= 1 url-len) (<= url-len 4096))
+      1
+      0))
+
+  ;; Multi-tab slot bounds guard: 1 <= tab-count <= 16 and 0 <= slot < tab-count.
+  (def sec-tab-slot-ok ((tab-count i64) (slot i64)) -> i64
+    (requires (and (<= -1000000 tab-count) (<= tab-count 1000000)
+                   (<= -1000000 slot) (<= slot 1000000)))
+    (ensures (and (or (= result 0) (= result 1))
+                  (or (= result 0)
+                      (and (<= 1 tab-count) (<= tab-count 16)
+                           (<= 0 slot) (< slot tab-count) (< slot 16)))
+                  (or (= result 1)
+                      (< tab-count 1) (> tab-count 16)
+                      (< slot 0) (>= slot tab-count))))
+    (if (and (<= 1 tab-count) (<= tab-count 16)
+             (<= 0 slot) (< slot tab-count))
+      1
+      0)))

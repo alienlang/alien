@@ -2,6 +2,8 @@
 // Zero-server AlienBrowser shell: a minimal real-browser chrome around a full-bleed native-HiDPI <canvas>
 // painted by alien_browser.wasm (0 imports). HTML+CSS+JS and AML are parsed, laid out, scripted and
 // rasterized inside Wasm with TrueType fonts; scrolling, hovering and clicking reuse the cached page.
+// V9 adds real tabs, async external CSS and <img> loading (decoded inside Wasm, JPEG transcoded by the host),
+// live form inputs with safe GET submission, and find-in-page with on-canvas highlights.
 
 const TE = new TextEncoder();
 const TD = new TextDecoder();
@@ -10,7 +12,19 @@ const MAX_DOC_BYTES = 4 * 1024 * 1024; // matches max-doc-bytes in browser_wasm.
 const MAX_AML_BYTES = 2 * 1024 * 1024;
 const AML_MAX_SCROLL = 2400;
 const LIVE_DEBOUNCE_MS = 80;
-const ASSET_VER = "8.3";
+const ASSET_VER = "9.0";
+const MAX_TABS = 12;
+const SUB_MAX_CSS = 6; // external stylesheets fetched per page (Wasm admits <= 8, <= 512 KiB total)
+const SUB_MAX_IMGS = 16; // images fetched per page (Wasm admits <= 24, <= 4,194,304 px total)
+const SUB_CONCURRENCY = 4;
+const SUB_DIRECT_MS = 4000;
+const SUB_PROXY_MS = 6000;
+const SUB_CSS_BYTES = 512 * 1024;
+const SUB_IMG_BYTES = 8 * 1024 * 1024;
+const SUB_IMG_MAX_SIDE = 1024; // host transcodes JPEG (and anything Wasm rejects) to PNG at most this large
+const SUB_PAINT_MS = 140;
+const INPUT_PAINT_MS = 90;
+const FIND_DEBOUNCE_MS = 60;
 const DIRECT_TIMEOUT_MS = 7000;
 const PROXY_TIMEOUT_MS = 5500;
 const READER_TIMEOUT_MS = 10000;
@@ -59,7 +73,7 @@ function isAmlSource(src) {
 }
 
 function prefersDark() {
-  return !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
+  return typeof window !== "undefined" && !!(window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches);
 }
 
 // Normalize omnibox text into a URL: keeps explicit schemes (so the Wasm URL audit can block
@@ -94,7 +108,7 @@ function themeColors() {
     : { bg: "#ffffff", fg: "#1f2328", muted: "#59636e", card: "#f6f8fa", border: "#d8dee4", accent: "#0b57d0", btn: "#0b57d0" };
 }
 
-function homeHtml() {
+export function homeHtml() {
   const c = themeColors();
   const link = (href, name, note) =>
     `<a class="tile" href="${href}"><b>${name}</b><span>${note}</span></a>`;
@@ -118,6 +132,9 @@ h2 { font-size: 20px; margin: 32px 0 12px; }
 button { background: ${c.btn}; color: #ffffff; border: 0; border-radius: 8px; padding: 10px 18px; font-size: 16px; }
 .count { font-size: 28px; font-weight: bold; font-family: monospace; }
 .cell { padding: 14px; border-radius: 8px; color: #ffffff; text-align: center; font-weight: bold; }
+.search { margin: 0 0 12px; }
+.search input { padding: 10px 12px; border: 1px solid ${c.border}; border-radius: 8px; background: ${c.bg}; color: ${c.fg}; font-size: 16px; width: 200px; }
+.badges { margin: 8px 0 0; color: ${c.muted}; font-size: 14px; }
 code { font-family: monospace; font-size: 14px; }
 footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 </style>
@@ -125,7 +142,15 @@ footer { color: ${c.muted}; font-size: 13px; margin-top: 40px; }
 <body>
 <main>
 <h1>AlienBrowser</h1>
-<p class="lead">A real browser engine compiled to WebAssembly: HTML, CSS and JavaScript are parsed, laid out, scripted and rasterized in Wasm with TrueType fonts, one physical pixel at a time.</p>
+<p class="lead">A real browser engine compiled to WebAssembly: HTML, CSS and JavaScript are parsed, laid out, scripted and rasterized in Wasm with TrueType fonts, one physical pixel at a time. External stylesheets, images and form inputs load live.</p>
+<form class="search" action="https://lite.duckduckgo.com/lite/">
+<input name="q" id="home-q" placeholder="Search the web (tap to type)">
+<button type="submit">Search</button>
+</form>
+<div class="badges">
+<svg width="200" height="44"><rect x="0" y="0" width="200" height="44" rx="10" fill="#1a7f37"/><circle cx="22" cy="22" r="10" fill="#ffffff"/><path d="M16 22 l4 5 l9 -11" stroke="#1a7f37" stroke-width="3" fill="none"/><rect x="42" y="14" width="140" height="6" rx="3" fill="#ffffff"/><rect x="42" y="26" width="96" height="5" rx="2" fill="#b6e3c2"/></svg>
+</div>
+<p class="badges">New in V9: tabs &middot; external CSS &middot; images &middot; live forms &middot; find in page (Ctrl+F)</p>
 <h2>Visit the web</h2>
 <div class="grid">
 ${link("https://example.com/", "example.com", "The classic reserved domain")}
@@ -134,6 +159,8 @@ ${link("https://en.wikipedia.org/wiki/WebAssembly", "Wikipedia: WebAssembly", "D
 ${link("https://httpbin.org/html", "httpbin.org/html", "Direct CORS HTML5 page")}
 ${link("https://news.ycombinator.com/", "Hacker News", "Classic table layout")}
 ${link("https://text.npr.org/", "text.npr.org", "NPR text edition")}
+${link("https://en.wikipedia.org/wiki/Cat", "Wikipedia: Cat", "Real photos decoded into Wasm")}
+${link("https://lite.duckduckgo.com/lite/?q=webassembly", "DuckDuckGo Lite", "Live search form")}
 </div>
 <h2>Live JavaScript</h2>
 <div class="card">
@@ -824,6 +851,30 @@ export function raceProxyAttempts(attempts, start, onPartial, signal, lastErr = 
   });
 }
 
+// Run async `jobs` (thunks) with at most `n` in flight; stops picking new jobs once `signal` aborts.
+export async function runPool(jobs, n, signal) {
+  let next = 0;
+  const worker = async () => {
+    while (next < jobs.length && !(signal && signal.aborted)) {
+      const job = jobs[next++];
+      try {
+        await job();
+      } catch {}
+    }
+  };
+  await Promise.all(Array.from({ length: Math.max(0, Math.min(n, jobs.length)) }, worker));
+}
+
+// True for JPEG bytes (SOI marker) or a JPEG content type: Wasm32 has no JPEG decoder, so the host transcodes.
+export function isJpeg(bytes, type) {
+  return (bytes.length >= 2 && bytes[0] === 0xff && bytes[1] === 0xd8) || /image\/(?:jpe?g|pjpeg)/i.test(type || "");
+}
+
+// Per-image pixel budget so `total` images fit the Wasm page cap of 4,194,304 px (at most 1 MP each).
+export function imagePxBudget(total) {
+  return Math.max(16384, Math.min(1048576, Math.floor(4194304 / Math.max(1, total))));
+}
+
 // Clip a document to the Wasm input cap without splitting a UTF-8 sequence.
 function capBytes(bytes, cap) {
   if (bytes.length <= cap) return bytes;
@@ -860,6 +911,19 @@ async function boot() {
   const drawerDev = $("drawer-devtools");
   const markup = $("markup");
   const markupKind = $("markup-kind");
+  const tabsEl = $("tabs");
+  const btnNewTab = $("btn-newtab");
+  const btnFind = $("btn-find");
+  const findbar = $("findbar");
+  const findInput = $("find-input");
+  const findCount = $("find-count");
+  const findPrev = $("find-prev");
+  const findNext = $("find-next");
+  const findClose = $("find-close");
+  const fieldPill = $("field-pill");
+  const fieldInput = $("field-input");
+  const fieldArea = $("field-area");
+  const subPill = $("sub-pill");
 
   const fontFiles = [
     `./fonts/sans.ttf?v=${ASSET_VER}`,
@@ -905,7 +969,11 @@ async function boot() {
     recycling = startWasm()
       .then((w) => {
         W = w;
-        if (S.doc) renderDoc();
+        if (S.doc) {
+          renderDoc();
+          restoreFormVals();
+          startSubresources();
+        }
       })
       .catch((e) => console.error(e))
       .finally(() => {
@@ -931,7 +999,20 @@ async function boot() {
     urlAudit: null,
     paintQueued: false,
     hoverQueued: null,
+    formVals: {}, // live form values of the current document ({ control id: value }), restored per tab/history entry
+    sub: null, // in-flight async subresource loader for the current document
+    subTimer: 0,
+    field: null, // open floating form-field editor
+    fieldTimer: 0,
+    find: { open: false, q: "", matches: [], idx: 0, timer: 0 },
+    hasFrame: false,
   };
+
+  // Tabs: each keeps its own document snapshot ({ url, title, src (html), kind (mode), scrollY, formVals }) and
+  // back/forward stacks; the active tab's live state is in S, and one Wasm page cache serves the active tab.
+  const tabs = [];
+  let active = null;
+  let tabSeq = 0;
 
   // ----- chrome UI -----
 
@@ -996,7 +1077,40 @@ async function boot() {
   function blit() {
     const { w, h } = S.phys;
     ctx.putImageData(W.frameImage(w, h), 0, 0);
+    S.hasFrame = true;
+    drawFindOverlay();
     bootMsg.hidden = true;
+  }
+
+  // Translucent highlight rectangles over find-in-page matches (page CSS px mapped to physical canvas pixels).
+  function drawFindOverlay() {
+    const f = S.find;
+    if (!f.open || !f.matches.length || !S.doc || S.doc.kind !== "html") return;
+    const kx = S.phys.w / S.cssW;
+    const ky = S.phys.h / S.cssH;
+    ctx.save();
+    f.matches.forEach((m, i) => {
+      const top = m.y - S.scrollY;
+      if (top + m.h < 0 || top > S.cssH) return;
+      const x = Math.round(m.x * kx);
+      const y = Math.round(top * ky);
+      const w = Math.max(2, Math.round(m.w * kx));
+      const h = Math.max(2, Math.round(m.h * ky));
+      const on = i === f.idx;
+      ctx.fillStyle = on ? "rgba(255, 140, 0, 0.40)" : "rgba(255, 214, 0, 0.30)";
+      ctx.fillRect(x, y, w, h);
+      if (on) {
+        ctx.lineWidth = Math.max(1, Math.round(kx * 1.5));
+        ctx.strokeStyle = "rgba(230, 110, 0, 0.95)";
+        ctx.strokeRect(x + 0.5, y + 0.5, w - 1, h - 1);
+      }
+    });
+    ctx.restore();
+  }
+
+  // Re-blit the last Wasm frame (still in linear memory) so overlays update without a repaint.
+  function redrawOverlay() {
+    if (S.hasFrame && S.doc && W && W.framePtr > 0) blit();
   }
 
   function renderArgsHtml() {
@@ -1066,6 +1180,7 @@ async function boot() {
       bootMsg.textContent = `Render error: ${r.error}`;
     }
     document.title = S.doc && S.doc.title ? `${S.doc.title} - AlienBrowser` : "AlienBrowser";
+    updateTabLabel();
     if (!drawerDev.hidden) updateDevtools();
   }
 
@@ -1084,6 +1199,7 @@ async function boot() {
     if (Math.round(scroller.scrollTop) !== ny) scroller.scrollTop = ny;
     if (ny === S.scrollY) return;
     S.scrollY = ny;
+    positionField();
     requestPaint();
   }
 
@@ -1105,6 +1221,7 @@ async function boot() {
     canvas.height = phys.h;
     canvas.style.width = `${cssW}px`;
     canvas.style.height = `${cssH}px`;
+    S.hasFrame = false;
     if (S.doc) {
       if (S.doc.kind === "html") {
         repaint();
@@ -1133,19 +1250,30 @@ async function boot() {
   // ----- navigation -----
 
   function snapshot() {
-    return S.doc ? { ...S.doc, scrollY: S.scrollY, stateN: S.stateN } : null;
+    return S.doc ? { ...S.doc, scrollY: S.scrollY, stateN: S.stateN, formVals: { ...S.formVals } } : null;
   }
 
+  // Show a new document: cancel the previous page's subresource loads, drop its Wasm-side CSS/image/form caches,
+  // render, restore saved form values, then start loading this page's external CSS and images in the background.
   function show(doc, scrollY = 0, stateN = 0) {
+    abortSubresources();
+    closeField(false);
     S.doc = doc;
+    S.formVals = doc.formVals ? { ...doc.formVals } : {};
     S.scrollY = scrollY;
     S.stateN = stateN;
     S.contentH = S.cssH;
     syncScrollHeight();
     scroller.scrollTop = scrollY;
     setUrlBar(doc.url, doc.via);
+    try {
+      if (W.e.browser_web_clear_subresources) W.e.browser_web_clear_subresources();
+    } catch {}
     renderDoc();
+    restoreFormVals();
     if (scrollY) scrollTo(scrollY);
+    if (!doc.streaming) startSubresources();
+    if (S.find.open) runFind(false);
     if (!drawerMarkup.hidden) syncMarkup(true);
     const qs = new URLSearchParams(location.search);
     qs.delete("proxy");
@@ -1237,6 +1365,8 @@ async function boot() {
         setUrlBar(finalDoc.url, finalDoc.via);
         renderDoc();
         if (keepY) scrollTo(keepY);
+        startSubresources();
+        if (S.find.open) runFind(false);
         if (!drawerMarkup.hidden) syncMarkup(true);
       } else {
         commit(finalDoc);
@@ -1301,23 +1431,26 @@ async function boot() {
     return { x: Math.floor(ev.clientX - r.left), y: Math.floor(ev.clientY - r.top) };
   }
 
-  function followLink(navUrl) {
+  function followLink(navUrl, inNewTab = false) {
     if (!navUrl) return false;
     if (navUrl.startsWith("#")) {
       scrollTo(0);
       return true;
     }
-    navigate(resolveHref(navUrl, S.doc.url));
+    const target = resolveHref(navUrl, S.doc.url);
+    if (inNewTab && tabs.length < MAX_TABS) newTab(target);
+    else navigate(target);
     return true;
   }
 
-  function click(x, y) {
+  function click(x, y, inNewTab = false) {
     const d = S.doc;
     if (!d) return;
     if (d.kind === "html") {
       const r = W.callJson("browser_web_click_json", [x, y, S.scrollY], false);
       if (!r || !r.ok) return;
-      if (followLink(r.nav_url)) return;
+      if (followLink(r.nav_url, inNewTab)) return;
+      if (handleControlClick(r)) return;
       if (r.changed) {
         if (r.title) d.title = r.title;
         S.contentH = Math.max(S.cssH, r.content_h | 0);
@@ -1364,13 +1497,20 @@ async function boot() {
     const ny = Math.round(clamp(scroller.scrollTop, 0, max));
     if (ny !== S.scrollY) {
       S.scrollY = ny;
+      positionField();
       requestPaint();
     }
   }, { passive: true });
 
   canvas.addEventListener("click", (ev) => {
     const p = localPoint(ev);
-    click(p.x, p.y);
+    click(p.x, p.y, ev.ctrlKey || ev.metaKey);
+  });
+  canvas.addEventListener("auxclick", (ev) => {
+    if (ev.button !== 1) return;
+    ev.preventDefault();
+    const p = localPoint(ev);
+    click(p.x, p.y, true);
   });
 
   canvas.addEventListener("pointermove", (ev) => {
@@ -1392,6 +1532,8 @@ async function boot() {
   });
 
   viewport.addEventListener("keydown", (ev) => {
+    // Keys typed into the floating form field must reach it, not scroll the page.
+    if (ev.target === fieldInput || ev.target === fieldArea) return;
     const page = S.cssH * 0.9;
     const keys = { ArrowDown: 40, ArrowUp: -40, PageDown: page, PageUp: -page, " ": ev.shiftKey ? -page : page };
     if (ev.key in keys) {
@@ -1406,6 +1548,15 @@ async function boot() {
       ev.preventDefault();
       urlInput.focus();
       urlInput.select();
+    } else if ((ev.ctrlKey || ev.metaKey) && !ev.altKey && ev.key.toLowerCase() === "f") {
+      ev.preventDefault();
+      openFind();
+    } else if (ev.altKey && ev.key.toLowerCase() === "t") {
+      ev.preventDefault();
+      newTab();
+    } else if (ev.altKey && ev.key.toLowerCase() === "w") {
+      ev.preventDefault();
+      closeTab(active);
     } else if (ev.altKey && ev.key === "ArrowLeft") {
       ev.preventDefault();
       goBack();
@@ -1457,6 +1608,544 @@ async function boot() {
   btnDev.addEventListener("click", () => {
     if (toggleDrawer(drawerDev, btnDev, drawerMarkup, btnMarkup)) updateDevtools();
   });
+
+  // ----- tabs -----
+
+  function makeTab() {
+    return { id: ++tabSeq, doc: null, back: [], fwd: [], title: "New Tab" };
+  }
+
+  function tabTitle(d) {
+    if (!d) return "New Tab";
+    return d.title || String(d.url || "").replace(/^https?:\/\//, "") || "New Tab";
+  }
+
+  // Store the active tab's live state (document snapshot with scroll, AML state and form values).
+  function saveActiveTab() {
+    if (!active) return;
+    const snap = snapshot();
+    if (snap) active.doc = snap;
+    active.back = S.back;
+    active.fwd = S.fwd;
+    active.title = tabTitle(snap || active.doc);
+  }
+
+  function renderTabs() {
+    tabsEl.textContent = "";
+    for (const t of tabs) {
+      const el = document.createElement("div");
+      const on = t === active;
+      el.className = on ? "tab active" : "tab";
+      el.setAttribute("role", "tab");
+      el.setAttribute("aria-selected", String(on));
+      el.dataset.id = String(t.id);
+      const d = on ? S.doc : t.doc;
+      el.title = d ? d.url : "New Tab";
+      const label = document.createElement("span");
+      label.className = "tab-title";
+      label.textContent = on ? tabTitle(S.doc) : t.title;
+      const x = document.createElement("button");
+      x.type = "button";
+      x.className = "tab-close";
+      x.title = "Close tab";
+      x.setAttribute("aria-label", "Close tab");
+      x.textContent = "\u00d7";
+      el.append(label, x);
+      tabsEl.append(el);
+    }
+    btnNewTab.disabled = tabs.length >= MAX_TABS;
+    const a = tabsEl.querySelector(".tab.active");
+    if (a && a.scrollIntoView) a.scrollIntoView({ block: "nearest", inline: "nearest" });
+  }
+
+  // Refresh only the active tab's label (called after every frame, so it must stay cheap).
+  function updateTabLabel() {
+    if (!active) return;
+    const el = tabsEl.querySelector(".tab.active .tab-title");
+    const t = tabTitle(S.doc);
+    if (el && el.textContent !== t) el.textContent = t;
+    if (el && S.doc && el.parentElement.title !== S.doc.url) el.parentElement.title = S.doc.url;
+  }
+
+  // Leave the active tab: stop its fetches, commit an open form field and snapshot it.
+  function leaveTab() {
+    cancelNav();
+    closeField(true);
+    abortSubresources();
+    saveActiveTab();
+  }
+
+  function enterTab(t, url) {
+    active = t;
+    S.back = t.back;
+    S.fwd = t.fwd;
+    updateNavButtons();
+    renderTabs();
+    if (url === undefined && t.doc && !t.doc.streaming) {
+      show(t.doc, t.doc.scrollY || 0, t.doc.stateN || 0);
+    } else {
+      S.doc = null;
+      S.hasFrame = false;
+      navigate(url || (t.doc ? t.doc.url : HOME_URL), { push: false });
+    }
+  }
+
+  function newTab(url = HOME_URL) {
+    if (tabs.length >= MAX_TABS) return;
+    if (active) leaveTab();
+    const t = makeTab();
+    tabs.push(t);
+    enterTab(t, url);
+  }
+
+  function switchTab(t) {
+    if (!t || t === active) return;
+    leaveTab();
+    enterTab(t);
+  }
+
+  function closeTab(t) {
+    const i = tabs.indexOf(t);
+    if (i < 0) return;
+    if (t !== active) {
+      tabs.splice(i, 1);
+      renderTabs();
+      return;
+    }
+    cancelNav();
+    closeField(false);
+    abortSubresources();
+    tabs.splice(i, 1);
+    active = null;
+    if (!tabs.length) newTab(HOME_URL);
+    else enterTab(tabs[Math.min(i, tabs.length - 1)]);
+  }
+
+  tabsEl.addEventListener("click", (ev) => {
+    const el = ev.target.closest(".tab");
+    if (!el) return;
+    const t = tabs.find((x) => String(x.id) === el.dataset.id);
+    if (ev.target.closest(".tab-close")) closeTab(t);
+    else switchTab(t);
+  });
+  tabsEl.addEventListener("auxclick", (ev) => {
+    const el = ev.target.closest(".tab");
+    if (ev.button !== 1 || !el) return;
+    ev.preventDefault();
+    closeTab(tabs.find((x) => String(x.id) === el.dataset.id));
+  });
+  btnNewTab.addEventListener("click", () => newTab());
+
+  // ----- async external CSS + images (never blocks first paint) -----
+
+  function showSubPill(text, hideMs = 0) {
+    clearTimeout(showSubPill.t);
+    if (!text) {
+      subPill.classList.remove("show");
+      return;
+    }
+    subPill.textContent = text;
+    subPill.classList.add("show");
+    if (hideMs) showSubPill.t = setTimeout(() => subPill.classList.remove("show"), hideMs);
+  }
+
+  function subProgress(st) {
+    const parts = [];
+    if (st.cssTotal) parts.push(`${st.cssOk}/${st.cssTotal} css`);
+    if (st.imgTotal) parts.push(`${st.imgOk}/${st.imgTotal} imgs`);
+    return parts.join(" \u00b7 ");
+  }
+
+  function abortSubresources() {
+    if (S.sub) S.sub.ctl.abort();
+    S.sub = null;
+    clearTimeout(S.subTimer);
+    S.subTimer = 0;
+    showSubPill("");
+  }
+
+  // Fetch subresource bytes: direct CORS first, then the raw HTML relay; aborts with the page's controller.
+  async function fetchSubBytes(url, signal, maxBytes) {
+    const tries = [
+      { url, ms: SUB_DIRECT_MS, opts: { mode: "cors" } },
+      { url: PROXIES[0].wrap(url), ms: SUB_PROXY_MS, opts: {} },
+    ];
+    let last = null;
+    for (const t of tries) {
+      if (signal.aborted) throw new DOMException("aborted", "AbortError");
+      const c = childSignal(signal, t.ms);
+      try {
+        const resp = await fetch(t.url, { ...t.opts, signal: c.signal, redirect: "follow", credentials: "omit" });
+        if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+        if ((parseInt(resp.headers.get("content-length") || "0", 10) || 0) > maxBytes) throw new Error("too large");
+        const bytes = new Uint8Array(await resp.arrayBuffer());
+        if (bytes.length > maxBytes || !bytes.length) throw new Error("bad size");
+        return { bytes, type: (resp.headers.get("content-type") || "").toLowerCase() };
+      } catch (err) {
+        if (signal.aborted) throw err;
+        last = err;
+      } finally {
+        c.done();
+      }
+    }
+    throw last || new Error("fetch failed");
+  }
+
+  // Decode any browser-supported image (JPEG, lossy WebP, AVIF...) on the host and re-encode it as PNG, scaled to
+  // `maxPx` pixels and SUB_IMG_MAX_SIDE per side, so Wasm32 can decode it.
+  async function transcodeToPng(bytes, type, maxPx) {
+    if (typeof createImageBitmap !== "function") return null;
+    const bmp = await createImageBitmap(new Blob([bytes], { type: type || "application/octet-stream" }));
+    try {
+      const k = Math.min(1, SUB_IMG_MAX_SIDE / Math.max(bmp.width, bmp.height), Math.sqrt(maxPx / Math.max(1, bmp.width * bmp.height)));
+      const w = Math.max(1, Math.round(bmp.width * k));
+      const h = Math.max(1, Math.round(bmp.height * k));
+      let blob;
+      if (typeof OffscreenCanvas === "function") {
+        const oc = new OffscreenCanvas(w, h);
+        oc.getContext("2d").drawImage(bmp, 0, 0, w, h);
+        blob = await oc.convertToBlob({ type: "image/png" });
+      } else {
+        const cv = document.createElement("canvas");
+        cv.width = w;
+        cv.height = h;
+        cv.getContext("2d").drawImage(bmp, 0, 0, w, h);
+        blob = await new Promise((res) => cv.toBlob(res, "image/png"));
+      }
+      return blob ? new Uint8Array(await blob.arrayBuffer()) : null;
+    } finally {
+      if (bmp.close) bmp.close();
+    }
+  }
+
+  function addImage(url, bytes) {
+    return W.withStrings([url, bytes], (u, b) => Number(W.e.browser_web_add_image(u[0].v, u[1], b[0].v, b[1])));
+  }
+
+  // Hand finished stylesheets to Wasm strictly in document order, so the cascade matches the page.
+  function flushCss(st) {
+    let added = false;
+    while (st.cssNext < st.cssRes.length && st.cssRes[st.cssNext] !== undefined) {
+      const res = st.cssRes[st.cssNext++];
+      if (!res || !st.live()) continue;
+      const css = capBytes(TE.encode(res.text), SUB_CSS_BYTES);
+      const rc = W.withStrings([res.url, css], (u, c) => Number(W.e.browser_web_add_css(u[0].v, u[1], c[0].v, c[1])));
+      if (rc === 0) {
+        st.cssOk++;
+        added = true;
+      }
+    }
+    return added;
+  }
+
+  async function loadCss(st, url, idx) {
+    let res = null;
+    try {
+      const { bytes } = await fetchSubBytes(url, st.ctl.signal, SUB_CSS_BYTES);
+      res = { url, text: TD.decode(bytes) };
+    } catch {}
+    if (!st.live()) return;
+    st.cssRes[idx] = res;
+    if (flushCss(st)) scheduleSubPaint(st);
+    showSubPill(subProgress(st));
+  }
+
+  async function loadImg(st, url) {
+    try {
+      const { bytes, type } = await fetchSubBytes(url, st.ctl.signal, SUB_IMG_BYTES);
+      if (!st.live()) return;
+      const isSvg = /svg/i.test(type || "") || /^\s*(?:<\?xml|<svg)\b/i.test(TD.decode(bytes.subarray(0, 96)));
+      let rc = isJpeg(bytes, type) ? -1 : addImage(url, bytes);
+      if (rc !== 0 && !isSvg) {
+        const png = await transcodeToPng(bytes, type, imagePxBudget(st.imgTotal)).catch(() => null);
+        if (!st.live()) return;
+        if (png) rc = addImage(url, png);
+      }
+      if (rc === 0) {
+        st.imgOk++;
+        scheduleSubPaint(st);
+      }
+    } catch {}
+    if (st.live()) showSubPill(subProgress(st));
+  }
+
+  // After a page finishes streaming, fetch up to SUB_MAX_CSS stylesheets and SUB_MAX_IMGS images (audited
+  // http/https URLs from Wasm) with SUB_CONCURRENCY in flight. Everything is tied to one AbortController that is
+  // cancelled on navigation or tab switch, and results are dropped unless the same document and instance are live.
+  function startSubresources() {
+    abortSubresources();
+    const d = S.doc;
+    if (!d || d.kind !== "html" || d.streaming || d.via === "error" || d.via === "blocked") return;
+    if (!/^https?:/i.test(d.base || d.url) || !W.e.browser_web_subresources_json) return;
+    const list = W.callJson("browser_web_subresources_json", []);
+    if (!list) return;
+    const css = (list.stylesheets || []).slice(0, SUB_MAX_CSS);
+    const imgs = (list.images || []).slice(0, SUB_MAX_IMGS);
+    if (!css.length && !imgs.length) return;
+    const ctl = new AbortController();
+    const inst = W;
+    const st = {
+      ctl, cssTotal: css.length, cssOk: 0, imgTotal: imgs.length, imgOk: 0, cssNext: 0, cssRes: new Array(css.length),
+      live: () => S.sub === st && !ctl.signal.aborted && S.doc === d && W === inst,
+    };
+    S.sub = st;
+    showSubPill(subProgress(st));
+    const jobs = [...css.map((u, i) => () => loadCss(st, u, i)), ...imgs.map((u) => () => loadImg(st, u))];
+    runPool(jobs, SUB_CONCURRENCY, ctl.signal).then(() => {
+      if (!st.live()) return;
+      if (S.subTimer) {
+        clearTimeout(S.subTimer);
+        S.subTimer = 0;
+        subRepaint();
+      }
+      showSubPill(subProgress(st), 1600);
+    });
+  }
+
+  // Debounced repaint as stylesheets and images land (the Wasm page rebuilds lazily on the next paint).
+  function scheduleSubPaint(st) {
+    if (S.subTimer) return;
+    S.subTimer = setTimeout(() => {
+      S.subTimer = 0;
+      if (st.live()) subRepaint();
+    }, SUB_PAINT_MS);
+  }
+
+  function refreshMeta() {
+    const meta = W.callJson("browser_web_meta_json", []);
+    if (!meta || !meta.ok || !S.doc) return;
+    S.contentH = Math.max(S.cssH, meta.content_h | 0);
+    S.doc.meta = meta;
+    if (meta.title) S.doc.title = meta.title;
+    syncScrollHeight();
+  }
+
+  function subRepaint() {
+    if (!S.doc || S.doc.kind !== "html") return;
+    repaint();
+    refreshMeta();
+    if (S.find.open && S.find.q) runFind(false);
+  }
+
+  // ----- form inputs -----
+
+  function setInput(ctl, value, submit) {
+    return W.withStrings([ctl, value], (c, v) => W.callJson("browser_web_set_input_json", [...c, ...v, submit ? 1 : 0]));
+  }
+
+  // Re-apply saved form values after a document is rendered (history entries and tab switches).
+  function restoreFormVals() {
+    const d = S.doc;
+    const ent = Object.entries(S.formVals || {});
+    if (!d || d.kind !== "html" || !ent.length || !W.e.browser_web_set_input_json) return;
+    for (const [ctl, v] of ent) setInput(ctl, v, false);
+    repaint();
+  }
+
+  // Submit the form owning control `ctl`; Wasm builds and verifies the GET URL (javascript: and SSRF are blocked).
+  function submitForm(ctl, value) {
+    const r = setInput(ctl, value, true);
+    if (r && r.ok && r.action === "navigate" && r.url) {
+      closeField(false);
+      navigate(r.url);
+      return true;
+    }
+    showSubPill(r && r.error ? r.error : "Form submission blocked", 1800);
+    return false;
+  }
+
+  function handleControlClick(r) {
+    const info = r.info || {};
+    if (!info.ctl) return false;
+    if (r.kind === "input" || r.kind === "textarea" || r.kind === "password") {
+      openField(info, r.kind);
+      return true;
+    }
+    if (r.kind === "checkbox") {
+      const v = /^(?:1|on|true)$/i.test(info.value || "") ? "" : "1";
+      S.formVals[info.ctl] = v;
+      setInput(info.ctl, v, false);
+      repaint();
+      return true;
+    }
+    if (r.kind === "submit") {
+      closeField(true);
+      submitForm(info.ctl, "");
+      return true;
+    }
+    return false;
+  }
+
+  // Floating 16px editor anchored over the clicked control (16px keeps iOS Safari from zooming).
+  function openField(info, kind) {
+    closeField(true);
+    const el = kind === "textarea" ? fieldArea : fieldInput;
+    (kind === "textarea" ? fieldInput : fieldArea).hidden = true;
+    if (el === fieldInput) fieldInput.type = kind === "password" ? "password" : "text";
+    el.hidden = false;
+    el.value = info.value || "";
+    el.placeholder = info.placeholder || "";
+    S.field = { ctl: info.ctl, kind, info, el };
+    fieldPill.hidden = false;
+    positionField();
+    el.focus({ preventScroll: true });
+    try {
+      el.setSelectionRange(el.value.length, el.value.length);
+    } catch {}
+    setInput(info.ctl, el.value, false);
+    requestPaint();
+  }
+
+  function positionField() {
+    const f = S.field;
+    if (!f) return;
+    const i = f.info;
+    const w = clamp(i.w | 0, 140, Math.max(140, S.cssW - 8));
+    const h = f.kind === "textarea" ? Math.max(72, i.h | 0) : Math.max(36, i.h | 0);
+    const top = (i.y | 0) - S.scrollY;
+    fieldPill.style.left = `${clamp(i.x | 0, 4, Math.max(4, S.cssW - w - 4))}px`;
+    fieldPill.style.top = `${clamp(top, 4, Math.max(4, S.cssH - h - 4))}px`;
+    fieldPill.style.width = `${w}px`;
+    f.el.style.height = `${h}px`;
+  }
+
+  function closeField(commit) {
+    const f = S.field;
+    if (!f) return;
+    S.field = null;
+    clearTimeout(S.fieldTimer);
+    const val = f.el.value;
+    if (f.kind === "password") f.el.value = "";
+    fieldPill.hidden = true;
+    if (commit) {
+      if (f.kind !== "password") S.formVals[f.ctl] = val;
+      setInput(f.ctl, val, false);
+      requestPaint();
+    }
+  }
+
+  function onFieldInput() {
+    const f = S.field;
+    if (!f) return;
+    if (f.kind !== "password") S.formVals[f.ctl] = f.el.value;
+    clearTimeout(S.fieldTimer);
+    S.fieldTimer = setTimeout(() => {
+      if (S.field !== f) return;
+      setInput(f.ctl, f.el.value, false);
+      repaint();
+    }, INPUT_PAINT_MS);
+  }
+
+  function onFieldKey(ev) {
+    const f = S.field;
+    if (!f) return;
+    const submit = ev.key === "Enter" && (f.kind !== "textarea" || ev.ctrlKey || ev.metaKey);
+    if (submit) {
+      ev.preventDefault();
+      const val = f.el.value;
+      if (f.kind !== "password") S.formVals[f.ctl] = val;
+      else f.el.value = "";
+      if (!submitForm(f.ctl, val)) repaint();
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeField(true);
+      viewport.focus({ preventScroll: true });
+    }
+  }
+
+  for (const el of [fieldInput, fieldArea]) {
+    el.addEventListener("input", onFieldInput);
+    el.addEventListener("keydown", onFieldKey);
+    el.addEventListener("blur", () => setTimeout(() => {
+      if (S.field && S.field.el === el && document.activeElement !== el) closeField(true);
+    }, 0));
+  }
+
+  // ----- find in page -----
+
+  function updateFindCount() {
+    const f = S.find;
+    const n = f.matches.length;
+    findCount.textContent = f.amlCount !== undefined ? `${f.amlCount} found` : `${n ? f.idx + 1 : 0} / ${n}${n >= 64 ? "+" : ""}`;
+    findbar.classList.toggle("nomatch", !!f.q && !n && !f.amlCount);
+  }
+
+  function runFind(jump) {
+    const f = S.find;
+    const q = findInput.value.trim();
+    f.q = q;
+    f.matches = [];
+    f.amlCount = undefined;
+    const d = S.doc;
+    if (q && d && d.kind === "html") {
+      const r = W.withStrings([capBytes(TE.encode(q), 256)], (s) => W.callJson("browser_web_find_json", s));
+      f.matches = r && r.ok && Array.isArray(r.matches) ? r.matches : [];
+    } else if (q && d && d.kind === "aml") {
+      const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
+      const r = W.withStrings([src, capBytes(TE.encode(q), 256)], (s, qq) => W.callJson("browser_find_in_page_json", [...s, ...qq]));
+      f.amlCount = r && r.ok ? r.match_count | 0 : 0;
+    }
+    if (f.idx >= f.matches.length) f.idx = 0;
+    updateFindCount();
+    if (jump && f.matches.length) gotoMatch(f.idx);
+    else redrawOverlay();
+  }
+
+  function gotoMatch(i) {
+    const f = S.find;
+    const n = f.matches.length;
+    if (!n) return;
+    f.idx = ((i % n) + n) % n;
+    updateFindCount();
+    const m = f.matches[f.idx];
+    const before = S.scrollY;
+    if (m.y < S.scrollY + 8 || m.y + m.h > S.scrollY + S.cssH - 8) scrollTo(m.y - Math.floor(S.cssH / 3));
+    if (S.scrollY === before) redrawOverlay();
+  }
+
+  function openFind() {
+    if (!S.find.open) {
+      S.find.open = true;
+      findbar.hidden = false;
+      btnFind.setAttribute("aria-pressed", "true");
+    }
+    findInput.focus({ preventScroll: true });
+    findInput.select();
+    if (findInput.value.trim()) runFind(true);
+  }
+
+  function closeFind() {
+    clearTimeout(S.find.timer);
+    S.find = { open: false, q: "", matches: [], idx: 0, timer: 0 };
+    findbar.hidden = true;
+    btnFind.setAttribute("aria-pressed", "false");
+    updateFindCount();
+    redrawOverlay();
+    viewport.focus({ preventScroll: true });
+  }
+
+  btnFind.addEventListener("click", () => (S.find.open ? closeFind() : openFind()));
+  findbar.addEventListener("submit", (ev) => ev.preventDefault());
+  findInput.addEventListener("input", () => {
+    clearTimeout(S.find.timer);
+    S.find.timer = setTimeout(() => {
+      S.find.idx = 0;
+      runFind(true);
+    }, FIND_DEBOUNCE_MS);
+  });
+  findInput.addEventListener("keydown", (ev) => {
+    if (ev.key === "Enter") {
+      ev.preventDefault();
+      if (S.find.q !== findInput.value.trim()) runFind(true);
+      else gotoMatch(S.find.idx + (ev.shiftKey ? -1 : 1));
+    } else if (ev.key === "Escape") {
+      ev.preventDefault();
+      closeFind();
+    }
+  });
+  findPrev.addEventListener("click", () => gotoMatch(S.find.idx - 1));
+  findNext.addEventListener("click", () => gotoMatch(S.find.idx + 1));
+  findClose.addEventListener("click", closeFind);
 
   // ----- live markup -----
 
@@ -1523,7 +2212,7 @@ async function boot() {
         card("boxes", meta.boxes ?? "-"),
         card("hit targets", dt.hit_targets ?? "-"),
         card("scripts ran / skipped", `${meta.scripts_ran ?? 0} / ${meta.scripts_skipped ?? 0}`),
-        card("ignored tags", meta.ignored_tags ?? 0),
+        card("images / controls", `${meta.imgCount ?? 0} / ${meta.controlCount ?? 0}`),
         card("content height", `${meta.content_h ?? 0}px`),
         card("last frame", `${S.lastFrameMs.toFixed(2)} ms`),
       ].join("");
@@ -1535,6 +2224,8 @@ async function boot() {
         url: meta.url, title: meta.title, fetched_via: d.via || (d.url.startsWith("aml:") ? "built-in" : d.live ? "live-edit" : "-"),
         fetch_ms: d.fetchMs ? +d.fetchMs.toFixed(1) : undefined, url_audit: S.urlAudit, security: sec,
         fonts_loaded: meta.fonts_loaded, viewport: viewportInfo, frames_host: frames, source_bytes: dt.source_bytes,
+        ignored_tags: meta.ignored_tags, subresources: { stylesheets: meta.cssCount, images_decoded: meta.imgsLoaded,
+          images_laid_out: meta.imgCount, form_controls: meta.controlCount, form_values: S.formVals },
       }, null, 2);
     } else {
       const src = capBytes(TE.encode(d.src), MAX_AML_BYTES);
@@ -1561,6 +2252,12 @@ async function boot() {
     if (S.doc && S.doc.url.startsWith("aml://") && !S.doc.live) navigate(S.doc.url, { push: false });
   });
 
+  const firstTab = makeTab();
+  tabs.push(firstTab);
+  active = firstTab;
+  S.back = firstTab.back;
+  S.fwd = firstTab.fwd;
+  renderTabs();
   updateNavButtons();
   const start = new URLSearchParams(location.search).get("url") || HOME_URL;
   await navigate(start, { push: false });
