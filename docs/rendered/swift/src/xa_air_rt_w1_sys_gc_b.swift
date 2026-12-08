@@ -106,14 +106,28 @@ private func xaAirRtW1sRtW1sGcScanMinorLoopPairScan() -> Any? {
                                                             ["u>=", "ctot", 56],
                                                             [
                                                                 "let",
-                                                                [["off", "i64", ["-", "ctot", 16]]],
+                                                                [["end", "i64", ["-", "ctot", 32]], ["off", "i64", 8]],
                                                                 [
                                                                     "while",
-                                                                    [">=", "off", 8],
+                                                                    ["<", "off", "end"],
                                                                     ["vstore", ["vec", "i8", 16], "to_p", "off", ["vload", ["vec", "i8", 16], "op", "off"]],
-                                                                    ["set!", "off", ["-", "off", 16]]
+                                                                    [
+                                                                        "vstore",
+                                                                        ["vec", "i8", 16],
+                                                                        "to_p",
+                                                                        ["+", "off", 16],
+                                                                        ["vload", ["vec", "i8", 16], "op", ["+", "off", 16]]
+                                                                    ],
+                                                                    ["set!", "off", ["+", "off", 32]]
                                                                 ],
-                                                                ["vstore", ["vec", "i8", 16], "to_p", 8, ["vload", ["vec", "i8", 16], "op", 8]]
+                                                                ["vstore", ["vec", "i8", 16], "to_p", "end", ["vload", ["vec", "i8", 16], "op", "end"]],
+                                                                [
+                                                                    "vstore",
+                                                                    ["vec", "i8", 16],
+                                                                    "to_p",
+                                                                    ["+", "end", 16],
+                                                                    ["vload", ["vec", "i8", 16], "op", ["+", "end", 16]]
+                                                                ]
                                                             ]
                                                         ]
                                                     ]
@@ -191,14 +205,28 @@ private func xaAirRtW1sRtW1sGcScanMinorLoopPairScan() -> Any? {
                                                             ["u>=", "ctot", 56],
                                                             [
                                                                 "let",
-                                                                [["off", "i64", ["-", "ctot", 16]]],
+                                                                [["end", "i64", ["-", "ctot", 32]], ["off", "i64", 8]],
                                                                 [
                                                                     "while",
-                                                                    [">=", "off", 8],
+                                                                    ["<", "off", "end"],
                                                                     ["vstore", ["vec", "i8", 16], "to_p", "off", ["vload", ["vec", "i8", 16], "op", "off"]],
-                                                                    ["set!", "off", ["-", "off", 16]]
+                                                                    [
+                                                                        "vstore",
+                                                                        ["vec", "i8", 16],
+                                                                        "to_p",
+                                                                        ["+", "off", 16],
+                                                                        ["vload", ["vec", "i8", 16], "op", ["+", "off", 16]]
+                                                                    ],
+                                                                    ["set!", "off", ["+", "off", 32]]
                                                                 ],
-                                                                ["vstore", ["vec", "i8", 16], "to_p", 8, ["vload", ["vec", "i8", 16], "op", 8]]
+                                                                ["vstore", ["vec", "i8", 16], "to_p", "end", ["vload", ["vec", "i8", 16], "op", "end"]],
+                                                                [
+                                                                    "vstore",
+                                                                    ["vec", "i8", 16],
+                                                                    "to_p",
+                                                                    ["+", "end", 16],
+                                                                    ["vload", ["vec", "i8", 16], "op", ["+", "end", 16]]
+                                                                ]
                                                             ]
                                                         ]
                                                     ]
@@ -219,43 +247,39 @@ private func xaAirRtW1sRtW1sGcScanMinorLoopPairScan() -> Any? {
     ]
 }
 
-/// Generic (sub!=8) branch of the minor-loop scanner: picks the slot range `[sb,se)` by object kind then walks it through the same forwarding/copy cascade.
+/// Generic (sub!=8) branch of the minor-loop scanner: skips all pointer-free leaves in one bitmask test (577282104 =
+/// union of non-pair pointer-bearing subtags 24,32,40,104,120,152,168,176,200,232), then scans container slots.
 private func xaAirRtW1sRtW1sGcScanMinorLoopGenericScan() -> Any? {
     return [
         "let",
         [["totb", "i64", ["shr", "hdr", 8]], ["sb", "i64", 0], ["se", "i64", 0]],
         [
             "if",
+            ["==", ["and", ["shr", 577282104, ["shr", "sub", 3]], 1], 0],
+            ["progn", ["set!", "scan", ["+", "scan", "totb"]], ["continue"]]
+        ],
+        [
+            "if",
             ["==", "sub", 232],
             ["progn", ["set!", "sb", ["+", "scan", 16]], ["set!", "se", ["+", "scan", "totb"]]],
             [
                 "if",
-                ["==", "sub", 16],
-                ["progn", ["set!", "scan", ["+", "scan", "totb"]], ["continue"]],
+                ["==", "sub", 104],
+                [
+                    "let",
+                    [["n", "i64", ["load", "i64", ["i64->ptr", "scan"], 8]]],
+                    ["set!", "sb", ["+", "scan", 16]],
+                    ["set!", "se", ["+", ["+", "scan", 16], ["shl", "n", 3]]]
+                ],
                 [
                     "if",
-                    ["==", "sub", 104],
-                    [
-                        "let",
-                        [["n", "i64", ["load", "i64", ["i64->ptr", "scan"], 8]]],
-                        ["set!", "sb", ["+", "scan", 16]],
-                        ["set!", "se", ["+", ["+", "scan", 16], ["shl", "n", 3]]]
-                    ],
+                    ["==", "sub", 168],
+                    ["progn", ["set!", "sb", ["+", "scan", 16]], ["set!", "se", ["+", "scan", 24]]],
                     [
                         "if",
-                        ["==", "sub", 168],
-                        ["progn", ["set!", "sb", ["+", "scan", 16]], ["set!", "se", ["+", "scan", 24]]],
-                        [
-                            "if",
-                            ["==", "sub", 32],
-                            ["progn", ["set!", "sb", ["+", "scan", 32]], ["set!", "se", ["+", "scan", "totb"]]],
-                            [
-                                "if",
-                                ["!=", ["and", ["shr", 38305832, ["shr", "sub", 3]], 1], 0],
-                                ["progn", ["set!", "sb", ["+", "scan", 8]], ["set!", "se", ["+", "scan", 16]]],
-                                ["progn", ["set!", "scan", ["+", "scan", "totb"]], ["continue"]]
-                            ]
-                        ]
+                        ["==", "sub", 32],
+                        ["progn", ["set!", "sb", ["+", "scan", 32]], ["set!", "se", ["+", "scan", "totb"]]],
+                        ["progn", ["set!", "sb", ["+", "scan", 8]], ["set!", "se", ["+", "scan", 16]]]
                     ]
                 ]
             ]
@@ -327,14 +351,28 @@ private func xaAirRtW1sRtW1sGcScanMinorLoopGenericScan() -> Any? {
                                                                     ["u>=", "ctot", 56],
                                                                     [
                                                                         "let",
-                                                                        [["off", "i64", ["-", "ctot", 16]]],
+                                                                        [["end", "i64", ["-", "ctot", 32]], ["off", "i64", 8]],
                                                                         [
                                                                             "while",
-                                                                            [">=", "off", 8],
+                                                                            ["<", "off", "end"],
                                                                             ["vstore", ["vec", "i8", 16], "to_p", "off", ["vload", ["vec", "i8", 16], "op", "off"]],
-                                                                            ["set!", "off", ["-", "off", 16]]
+                                                                            [
+                                                                                "vstore",
+                                                                                ["vec", "i8", 16],
+                                                                                "to_p",
+                                                                                ["+", "off", 16],
+                                                                                ["vload", ["vec", "i8", 16], "op", ["+", "off", 16]]
+                                                                            ],
+                                                                            ["set!", "off", ["+", "off", 32]]
                                                                         ],
-                                                                        ["vstore", ["vec", "i8", 16], "to_p", 8, ["vload", ["vec", "i8", 16], "op", 8]]
+                                                                        ["vstore", ["vec", "i8", 16], "to_p", "end", ["vload", ["vec", "i8", 16], "op", "end"]],
+                                                                        [
+                                                                            "vstore",
+                                                                            ["vec", "i8", 16],
+                                                                            "to_p",
+                                                                            ["+", "end", 16],
+                                                                            ["vload", ["vec", "i8", 16], "op", ["+", "end", 16]]
+                                                                        ]
                                                                     ]
                                                                 ]
                                                             ]
@@ -381,29 +419,49 @@ private func xaAirRtW1sRtGcRunPiece1() -> Any? {
 /// Piece 2 of the oversized `rt_gc_run` routine body forms, concatenated verbatim by xa-air-rt-w1s-rt-gc-run-form-for; constructs the top-level `(let* ...)` with same-shard sub-helpers for the Path A/B/C bodies so each `def-` stays <= 140 LOC.
 private func xaAirRtW1sRtGcRunPiece2(_ acrPoolP: Any?) -> Any? {
     return [
-        ("let*", ([
-            ["tc", "i64", ["tc-load", "base"]],
-            ["ns", "i64", ["tc-load", "nursery-start"]],
-            ["ne", "i64", ["tc-load", "nursery-end"]],
-            ["sz0", "i64", ["tc-load", "nursery-size"]],
+        ("let*", (append(
             [
-                "nsz",
-                "i64",
-                ["if", ["==", "sz0", 0], ["if", ["u>", "ne", "ns"], ["-", "ne", "ns"], 65536], "sz0"]
+                ["tc", "i64", ["tc-load", "base"]],
+                ["ns", "i64", ["tc-load", "nursery-start"]],
+                ["ne", "i64", ["tc-load", "nursery-end"]],
+                ["sz0", "i64", ["tc-load", "nursery-size"]],
+                [
+                    "nsz",
+                    "i64",
+                    ["if", ["==", "sz0", 0], ["if", ["u>", "ne", "ns"], ["-", "ne", "ns"], 65536], "sz0"]
+                ],
+                ["cur_hp", "i64", ["hp-get"]],
+                [
+                    "used_n",
+                    "i64",
+                    ["if", ["and", ["!=", "ns", 0], ["u>=", "cur_hp", "ns"]], ["-", "cur_hp", "ns"], 0]
+                ],
+                ["os", "i64", ["tc-load", "old-start"]],
+                ["oe", "i64", ["tc-load", "old-end"]],
+                ["ob", "i64", ["tc-load", "old-bump"]],
+                ["alt_s", "i64", ["tc-load", "old-alt-start"]],
+                ["alt_e", "i64", ["tc-load", "old-alt-end"]],
+                ["maj_req", "i64", ["tc-load", "is-major"]]
             ],
-            ["cur_hp", "i64", ["hp-get"]],
-            [
-                "used_n",
-                "i64",
-                ["if", ["and", ["!=", "ns", 0], ["u>=", "cur_hp", "ns"]], ["-", "cur_hp", "ns"], 0]
-            ],
-            ["os", "i64", ["tc-load", "old-start"]],
-            ["oe", "i64", ["tc-load", "old-end"]],
-            ["ob", "i64", ["tc-load", "old-bump"]],
-            ["alt_s", "i64", ["tc-load", "old-alt-start"]],
-            ["alt_e", "i64", ["tc-load", "old-alt-end"]],
-            ["maj_req", "i64", ["tc-load", "is-major"]]
-        ], append(
+            ({
+                if acrPoolP != nil {
+                    return [
+                        [
+                            "want_sz",
+                            "i64",
+                            [
+                                "if",
+                                ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 122888]], 0], 0],
+                                ["load", "i64", ["i64->ptr", ["+", "tc", 123000]], 0],
+                                0
+                            ]
+                        ]
+                    ]
+                } else {
+                    return nil
+                }
+            }())
+        ), append(
             xaAirRtW1sRtGcRunPreambleStmts(acrPoolP),
             [
                 xaAirRtW1sRtGcRunPathAForm(),
@@ -486,9 +544,53 @@ private func xaAirRtW1sRtGcRunInitOldStmt(_ acrPoolP: Any?) -> Any? {
     }
 }
 
-/// Preamble statements of `rt_gc_run` body: consume the pending major-GC request, drop a stale ring spare, re-check escalation triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
+/// Preamble statements of `rt_gc_run` body: consume the pending major-GC request, clear any ACR medium-alloc hint
+/// (growing an empty nursery in O(1) without allocating old-gen), drop a stale ring spare, re-check escalation
+/// triggers, bump gc-bytes-alloc, and lazily initialize the 2-gen old-gen on the first GC.
 private func xaAirRtW1sRtGcRunPreambleStmts(_ acrPoolP: Any?) -> Any? {
     return append(
+        ({
+            if acrPoolP != nil {
+                return [
+                    ["if", ["!=", "want_sz", 0], ["store", "i64", ["i64->ptr", ["+", "tc", 123000]], 0, 0]],
+                    [
+                        "if",
+                        [
+                            "and",
+                            ["!=", "want_sz", 0],
+                            ["!=", "ns", 0],
+                            ["==", "maj_req", 0],
+                            ["==", "used_n", 0],
+                            ["==", ["tc-load", "remset-count"], 0],
+                            ["==", "alt_s", 0],
+                            ["u>=", "nsz", 16384],
+                            ["u>=", "want_sz", ["shr", "nsz", 1]],
+                            ["u<=", "want_sz", 131072]
+                        ],
+                        [
+                            "let",
+                            [["next", "i64", ["call", "rt_acr_nursery_grow", "ns", "nsz", "want_sz", 0]]],
+                            [
+                                "if",
+                                ["!=", "next", 0],
+                                [
+                                    "let",
+                                    [["nne", "i64", ["tc-load", "nursery-end"]]],
+                                    ["tc-store", "gc-minor-cnt", ["+", ["tc-load", "gc-minor-cnt"], 1]],
+                                    ["hp-set", "next"],
+                                    ["hl-set", "nne"],
+                                    ["call-void", "rt_w1s_sync_arenas", "tc", "next"],
+                                    ["ret"]
+                                ],
+                                ["progn", ["store", "i64", ["i64->ptr", ["+", "tc", 122992]], 0, "nsz"], ["ret"]]
+                            ]
+                        ]
+                    ]
+                ]
+            } else {
+                return nil
+            }
+        }()),
         [
             ["tc-store", "is-major", 0],
             [
@@ -725,12 +827,13 @@ private func xaAirRtW1sRtGcRunPathBForm(_ acrPoolP: Any?) -> Any? {
 /// the collection promoted (a minor one's, 0 after a major one), rt_acr_nursery_grow's evidence of surviving data.
 private func xaAirRtW1sAcrGrowYoung(_ survExpr: Any?) -> Any? {
     return [
-        "let",
+        "let*",
         [
+            ["req_w", "i64", ["if", ["!=", "want_sz", 0], "want_sz", "maj_req"]],
             [
-                "large",
+                "want",
                 "i64",
-                ["if", ["and", ["u>=", "maj_req", ["shr", "nsz", 1]], ["u<=", "maj_req", 131072]], 1, 0]
+                ["if", ["and", ["u>=", "req_w", ["shr", "nsz", 1]], ["u<=", "req_w", 131072]], "req_w", 0]
             ]
         ],
         [
@@ -739,15 +842,16 @@ private func xaAirRtW1sAcrGrowYoung(_ survExpr: Any?) -> Any? {
                 "and",
                 ["==", "alt_s", 0],
                 ["u>=", "nsz", 16384],
-                ["or", ["u>=", "used_n", ["shr", "nsz", 1]], ["!=", "large", 0]]
+                ["or", ["u>=", "used_n", ["shr", "nsz", 1]], ["!=", "want", 0]]
             ],
             [
                 "let",
-                [["next", "i64", ["call", "rt_acr_nursery_grow", "ns", "nsz", "large", survExpr]]],
+                [["next", "i64", ["call", "rt_acr_nursery_grow", "ns", "nsz", "want", survExpr]]],
                 [
                     "if",
                     ["!=", "next", 0],
-                    ["progn", ["set!", "ns", "next"], ["set!", "ne", ["tc-load", "nursery-end"]]]
+                    ["progn", ["set!", "ns", "next"], ["set!", "ne", ["tc-load", "nursery-end"]]],
+                    ["if", ["!=", "want_sz", 0], ["store", "i64", ["i64->ptr", ["+", "tc", 122992]], 0, "nsz"]]
                 ]
             ]
         ]
@@ -1130,7 +1234,30 @@ private func xaAirRtW1sRtGcRunPathCInner(_ acrPoolP: Any?) -> Any? {
             ],
             ["tc-store", "old-alt-start", 0],
             ["tc-store", "old-alt-end", 0],
-            alUnquoteSplice((acrPoolP != nil ? [xaAirRtW1sAcrGrowYoung(0)] : nil)),
+            alUnquoteSplice(({
+                if acrPoolP != nil {
+                    return [
+                        [
+                            "if",
+                            ["!=", ["load", "i64", ["i64->ptr", ["+", "tc", 122888]], 0], 0],
+                            [
+                                "let",
+                                [["pol", "i64", ["load-acq", "i64", ["i64->ptr", ["sym-addr", "acr_nursery_max"]], 0]]],
+                                [
+                                    "store",
+                                    "i64",
+                                    ["i64->ptr", ["+", "tc", 122992]],
+                                    0,
+                                    ["if", ["<", "pol", 0], ["-", 0, "pol"], "pol"]
+                                ]
+                            ]
+                        ],
+                        xaAirRtW1sAcrGrowYoung(0)
+                    ]
+                } else {
+                    return nil
+                }
+            }())),
             [
                 "if",
                 ["!=", "ns", 0],
@@ -1998,13 +2125,16 @@ private func xaAirRtW1sGcArenaRoutinesBPart01() -> Any? {
                             ["==", "sub", 8],
                             ["progn", ["set!", "sb", ["+", "scan", 8]], ["set!", "se", ["+", "scan", 24]]],
                             [
-                                "if",
-                                ["==", "sub", 232],
-                                ["progn", ["set!", "sb", ["+", "scan", 16]], ["set!", "se", ["+", "scan", "totb"]]],
+                                "progn",
                                 [
                                     "if",
-                                    ["==", "sub", 16],
-                                    ["progn", ["set!", "scan", ["+", "scan", "totb"]], ["continue"]],
+                                    ["==", ["and", ["shr", 577282104, ["shr", "sub", 3]], 1], 0],
+                                    ["progn", ["set!", "scan", ["+", "scan", "totb"]], ["continue"]]
+                                ],
+                                [
+                                    "if",
+                                    ["==", "sub", 232],
+                                    ["progn", ["set!", "sb", ["+", "scan", 16]], ["set!", "se", ["+", "scan", "totb"]]],
                                     [
                                         "if",
                                         ["==", "sub", 104],
@@ -2022,20 +2152,7 @@ private func xaAirRtW1sGcArenaRoutinesBPart01() -> Any? {
                                                 "if",
                                                 ["==", "sub", 32],
                                                 ["progn", ["set!", "sb", ["+", "scan", 32]], ["set!", "se", ["+", "scan", "totb"]]],
-                                                [
-                                                    "if",
-                                                    [
-                                                        "or",
-                                                        ["==", "sub", 24],
-                                                        ["==", "sub", 40],
-                                                        ["==", "sub", 120],
-                                                        ["==", "sub", 152],
-                                                        ["==", "sub", 176],
-                                                        ["==", "sub", 200]
-                                                    ],
-                                                    ["progn", ["set!", "sb", ["+", "scan", 8]], ["set!", "se", ["+", "scan", 16]]],
-                                                    ["progn", ["set!", "scan", ["+", "scan", "totb"]], ["continue"]]
-                                                ]
+                                                ["progn", ["set!", "sb", ["+", "scan", 8]], ["set!", "se", ["+", "scan", 16]]]
                                             ]
                                         ]
                                     ]
@@ -2105,14 +2222,32 @@ private func xaAirRtW1sGcArenaRoutinesBPart01() -> Any? {
                                                                                     ["store", "i64", "to_p", 40, ["load", "i64", "op", 40]]
                                                                                 ],
                                                                                 [
-                                                                                    "let",
-                                                                                    [["end", "i64", ["-", "ctot", 16]], ["off", "i64", 8]],
-                                                                                    ["vstore", ["vec", "i8", 16], "to_p", "end", ["vload", ["vec", "i8", 16], "op", "end"]],
+                                                                                    "if",
+                                                                                    ["u>=", "ctot", 56],
                                                                                     [
-                                                                                        "while",
-                                                                                        ["<", "off", "end"],
-                                                                                        ["vstore", ["vec", "i8", 16], "to_p", "off", ["vload", ["vec", "i8", 16], "op", "off"]],
-                                                                                        ["set!", "off", ["+", "off", 16]]
+                                                                                        "let",
+                                                                                        [["end", "i64", ["-", "ctot", 32]], ["off", "i64", 8]],
+                                                                                        [
+                                                                                            "while",
+                                                                                            ["<", "off", "end"],
+                                                                                            ["vstore", ["vec", "i8", 16], "to_p", "off", ["vload", ["vec", "i8", 16], "op", "off"]],
+                                                                                            [
+                                                                                                "vstore",
+                                                                                                ["vec", "i8", 16],
+                                                                                                "to_p",
+                                                                                                ["+", "off", 16],
+                                                                                                ["vload", ["vec", "i8", 16], "op", ["+", "off", 16]]
+                                                                                            ],
+                                                                                            ["set!", "off", ["+", "off", 32]]
+                                                                                        ],
+                                                                                        ["vstore", ["vec", "i8", 16], "to_p", "end", ["vload", ["vec", "i8", 16], "op", "end"]],
+                                                                                        [
+                                                                                            "vstore",
+                                                                                            ["vec", "i8", 16],
+                                                                                            "to_p",
+                                                                                            ["+", "end", 16],
+                                                                                            ["vload", ["vec", "i8", 16], "op", ["+", "end", 16]]
+                                                                                        ]
                                                                                     ]
                                                                                 ]
                                                                             ]
@@ -2466,14 +2601,28 @@ private func xaAirRtW1sGcArenaRoutinesBPart02() -> Any? {
                                                                             ["u>=", "ctot", 56],
                                                                             [
                                                                                 "let",
-                                                                                [["off", "i64", ["-", "ctot", 16]]],
+                                                                                [["end", "i64", ["-", "ctot", 32]], ["off", "i64", 8]],
                                                                                 [
                                                                                     "while",
-                                                                                    [">=", "off", 8],
+                                                                                    ["<", "off", "end"],
                                                                                     ["vstore", ["vec", "i8", 16], "to_p", "off", ["vload", ["vec", "i8", 16], "op", "off"]],
-                                                                                    ["set!", "off", ["-", "off", 16]]
+                                                                                    [
+                                                                                        "vstore",
+                                                                                        ["vec", "i8", 16],
+                                                                                        "to_p",
+                                                                                        ["+", "off", 16],
+                                                                                        ["vload", ["vec", "i8", 16], "op", ["+", "off", 16]]
+                                                                                    ],
+                                                                                    ["set!", "off", ["+", "off", 32]]
                                                                                 ],
-                                                                                ["vstore", ["vec", "i8", 16], "to_p", 8, ["vload", ["vec", "i8", 16], "op", 8]]
+                                                                                ["vstore", ["vec", "i8", 16], "to_p", "end", ["vload", ["vec", "i8", 16], "op", "end"]],
+                                                                                [
+                                                                                    "vstore",
+                                                                                    ["vec", "i8", 16],
+                                                                                    "to_p",
+                                                                                    ["+", "end", 16],
+                                                                                    ["vload", ["vec", "i8", 16], "op", ["+", "end", 16]]
+                                                                                ]
                                                                             ]
                                                                         ]
                                                                     ]
