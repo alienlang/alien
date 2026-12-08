@@ -476,9 +476,10 @@
                (let ((s5 (emit-op-u (emit-b1 s4 (we/OP-ELSE)) (we/OP-LOCAL-GET) vl)))
                  (WLowOk (push-depth (emit-b1 s5 (we/OP-END)) -1)))))))))))
 
+  ;; An empty `(or)` is nil (AM_NIL), as in bc_emit's LOAD_NIL and aot_c11.
   (def- lower-or ((es (list fe/MirExpr)) (env (list (pair str i64))) (st WFnSt)) -> WLowRes
     (cond
-      ((null es) (WLowOk (emit-i64 st 9)))
+      ((null es) (WLowOk (emit-i64 st 1)))
       ((null (cdr es)) (lower-expr (car es) env st nil))
       (t
        (match (lower-expr (car es) env st nil)
@@ -676,15 +677,25 @@
                  (s5 (emit-b1 (emit-i64 (emit-op-u s4 (we/OP-LOCAL-GET) lb) 3) (we/OP-I64-SHR-S)))
                  (s6 (emit-op-u s5 (we/OP-LOCAL-GET) 1)))
             (WLowOk (emit-err-check (emit-op-u s6 (we/OP-CALL) (FN-LOCAL-VEC-GET))))))))
+      ;; The core export takes a u32 kind while the VM range-checks the full I_MOB value, so a kind outside 0..255
+      ;; (tagged 0..2040) is passed as 0xFFFFFFFF, which am_rt_mk_effect rejects first, never truncated to a valid one.
+      ;; A literal kind in 0..255 (every kind a checked app spells out) needs no clamp.
       ((equal op "make-effect")
        (match (lower-pair (car args) (cadr args) env st)
          ((res/Err ep) (WLowErr (car ep) (cdr ep)))
          ((res/Ok pr)
           (let* ((s1 (car pr)) (la (car (cdr pr))) (lb (cdr (cdr pr)))
+                 (lit-ok (match (car args) ((fe/MEInt v) (and (>= v 0) (<= v 255))) (_ nil)))
                  (s2 (emit-chk-fixnum s1 la))
                  (s3 (emit-op-u s2 (we/OP-LOCAL-GET) 0))
-                 (s4 (emit-b1 (emit-b1 (emit-i64 (emit-op-u s3 (we/OP-LOCAL-GET) la) 3) (we/OP-I64-SHR-S))
-                              (we/OP-I32-WRAP-I64)))
+                 (k32 (emit-b1 (emit-b1 (emit-i64 (emit-op-u s3 (we/OP-LOCAL-GET) la) 3) (we/OP-I64-SHR-S))
+                               (we/OP-I32-WRAP-I64)))
+                 (s4 (if lit-ok
+                       k32
+                       (emit-b1 (emit-b1 (emit-i64 (emit-op-u (emit-op-s k32 (we/OP-I32-CONST) -1) (we/OP-LOCAL-GET) la)
+                                                   2048)
+                                         (we/OP-I64-LT-U))
+                                (we/OP-SELECT))))
                  (s5 (emit-op-u s4 (we/OP-LOCAL-GET) lb))
                  (s6 (emit-op-u s5 (we/OP-LOCAL-GET) 1)))
             (WLowOk (emit-err-nil (emit-op-u s6 (we/OP-CALL) (FN-MK-EFFECT))))))))
