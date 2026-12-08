@@ -2348,8 +2348,45 @@
              (r (exec-kvm vmm spin disk (cat work "/watchdog.script") (list "--timeout" "1") "halt\n"))
              (ms (/ (- (sys-time-ns) t0) 1000000)))
         (if (and (fx= (at r 0) 1) (s/contains (at r 2) "watchdog: guest did not shut down within 1 s") (< ms 10000))
-          (progn (print (cat "[PASS] kvm_boot --script watchdog stops a spinning guest (rc=1 after " (str ms) " ms)")) t)
+          (progn (print (cat "[PASS] kvm_boot --script watchdog stops a spinning guest (rc=1 after " (str ms) " ms)"))
+                 (check-watchdog-race-p work spin disk vmm))
           (progn (print-err (cat "FAIL: kvm_boot --script watchdog: " (str r) " after " (str ms) " ms")) nil))))))
+
+;; LD_PRELOAD shim for check-watchdog-race-p: before the first KVM_RUN syscall it cancels the pending watchdog alarm
+;; and raises SIGALRM synchronously, so the handler runs after vm_run_until's stop check but before the guest entry.
+(def- watchdog-race-shim-src () -> str
+  (cat "#define _GNU_SOURCE\n#include <dlfcn.h>\n#include <linux/kvm.h>\n#include <signal.h>\n#include <stdarg.h>\n"
+       "#include <unistd.h>\nint ioctl(int fd, unsigned long req, ...) {\n"
+       "    static int (*real)(int, unsigned long, ...);\n    static int fired;\n    va_list ap;\n"
+       "    va_start(ap, req);\n    void *arg = va_arg(ap, void *);\n    va_end(ap);\n"
+       "    if (!real) real = (int (*)(int, unsigned long, ...))dlsym(RTLD_NEXT, \"ioctl\");\n"
+       "    if (req == KVM_RUN && !fired) {\n        fired = 1;\n        alarm(0);\n"
+       "        (void)!write(2, \"race-shim: fired\\n\", 17);\n        raise(SIGALRM);\n    }\n"
+       "    return real(fd, req, arg);\n}\n"))
+
+;; A watchdog SIGALRM that lands between the stop check and KVM_RUN (forced by the shim, which also cancels the real
+;; alarm) must still stop the spinning guest: kvm_boot's handler sets kvm_run.immediate_exit, so that KVM_RUN returns
+;; EINTR at once. Without it the guest is entered with the alarm already consumed and spins until the 15 s cap.
+(def- check-watchdog-race-p ((work str) (spin str) (disk str) (vmm str)) -> bool (!fs-ro !fs !io !exec)
+  (let ((cc (sh/which "cc")) (src (cat work "/watchdog-race-shim.c")) (so (cat work "/watchdog-race-shim.so")))
+    (if (null cc) (progn (print-err "FAIL: watchdog race check requires the boot build's cc") nil)
+      (let* ((_ (write-file src (watchdog-race-shim-src)))
+             (b (sh/exec-timeout 60 nil (list cc "-O2" "-Wall" "-Werror" "-shared" "-fPIC" src "-o" so "-ldl") ""))
+             (_s (write-file (cat work "/watchdog-race.script") "halt\n"))
+             (t0 (sys-time-ns))
+             (r (if (fx= (at b 0) 0)
+                  (sh/exec-timeout 15 (list (cons "LD_PRELOAD" so))
+                    (list vmm "--kernel" spin "--disk" disk "--script" (cat work "/watchdog-race.script") "--timeout" "5")
+                    "")
+                  b))
+             (ms (/ (- (sys-time-ns) t0) 1000000)))
+        (if (and (fx= (at b 0) 0) (fx= (at r 0) 1) (s/contains (at r 2) "race-shim: fired")
+                 (s/contains (at r 2) "watchdog: guest did not shut down within 5 s"))
+          (progn (print (cat "[PASS] kvm_boot watchdog alarm between the stop check and KVM_RUN stops the guest at once"
+                             " (immediate_exit, rc=1 after " (str ms) " ms)"))
+                 t)
+          (progn (print-err (cat "FAIL: kvm_boot watchdog race (alarm consumed before KVM_RUN): " (str r) " after "
+                                 (str ms) " ms")) nil))))))
 
 ;; Keep legacy 64 KiB raw-sector fixtures independent from the new dedicated superblock and log; returns
 ;; #(status arch-line) where status is pass, skip-host or fail.
