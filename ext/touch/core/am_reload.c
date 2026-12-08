@@ -134,6 +134,50 @@ static AmVal schema_hex(AmExecCtx *ctx, uint64_t h, int *err) {
     return am_rt_mk_str(ctx, s, 16, err);
 }
 
+static int reload_parse_opt_vp(AmApp *app, const uint8_t *opt_vp, size_t opt_vp_len,
+                               bool allow_wave3_insets, AmEvHdr *vh, bool *out_insets_pair) {
+    am_memset(vh, 0, sizeof(*vh));
+    *out_insets_pair = false;
+    if (opt_vp != NULL && opt_vp_len != 0U) {
+        int rc = am_amev_decode_profile((uint32_t)app->profile, opt_vp, opt_vp_len, vh,
+                                        app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
+        if (rc != AM_OK) return rc;
+        if (vh->flags != 0U && vh->flags != AM_EV_FLAG_REQUEST_RESET) return AM_ERR_INVALID;
+        if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1) {
+            /* §A.5.3: Wave 3 opt_viewport_amev must be an exact [VIEWPORT, INSETS] pair. */
+            if (vh->event_count != 2U ||
+                app->ev_recs[0].kind != AM_EV_VIEWPORT ||
+                app->ev_recs[1].kind != AM_EV_INSETS ||
+                app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
+                app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
+                return AM_ERR_INVALID;
+            }
+            *out_insets_pair = true;
+        } else {
+            bool has_insets = false;
+            for (uint32_t i = 0; i < vh->event_count; ++i) {
+                if (app->ev_recs[i].kind == AM_EV_INSETS) has_insets = true;
+                else if (app->ev_recs[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
+            }
+            if (has_insets) {
+                if (!allow_wave3_insets || app->profile != AM_PROFILE_UI_V1 ||
+                    vh->event_count != 2U ||
+                    app->ev_recs[0].kind != AM_EV_VIEWPORT ||
+                    app->ev_recs[1].kind != AM_EV_INSETS ||
+                    app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
+                    app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
+                    return AM_ERR_INVALID;
+                }
+                *out_insets_pair = true;
+            }
+        }
+    } else if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1 && !app->has_tree) {
+        /* §A.5.3: pre-first-mount Wave 3 reload requires a nonempty VIEWPORT+INSETS pair. */
+        return AM_ERR_INVALID;
+    }
+    return AM_OK;
+}
+
 static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
                         const uint8_t *opt_vp, size_t opt_vp_len,
                         bool allow_wave3_insets, bool allow_diff,
@@ -148,45 +192,9 @@ static int reload_inner(AmApp *app, const uint8_t *ambc, size_t len,
     if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     if (app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     AmEvHdr vh;
-    am_memset(&vh, 0, sizeof(vh));
     bool reload_insets_pair = false;
-    if (opt_vp != NULL && opt_vp_len != 0U) {
-        rc = am_amev_decode_profile((uint32_t)app->profile, opt_vp, opt_vp_len, &vh,
-                                    app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
-        if (rc != AM_OK) return rc;
-        if (vh.flags != 0U && vh.flags != AM_EV_FLAG_REQUEST_RESET) return AM_ERR_INVALID;
-        if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1) {
-            /* §A.5.3: Wave 3 opt_viewport_amev must be an exact [VIEWPORT, INSETS] pair. */
-            if (vh.event_count != 2U ||
-                app->ev_recs[0].kind != AM_EV_VIEWPORT ||
-                app->ev_recs[1].kind != AM_EV_INSETS ||
-                app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
-                app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
-                return AM_ERR_INVALID;
-            }
-            reload_insets_pair = true;
-        } else {
-            bool has_insets = false;
-            for (uint32_t i = 0; i < vh.event_count; ++i) {
-                if (app->ev_recs[i].kind == AM_EV_INSETS) has_insets = true;
-                else if (app->ev_recs[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
-            }
-            if (has_insets) {
-                if (!allow_wave3_insets || app->profile != AM_PROFILE_UI_V1 ||
-                    vh.event_count != 2U ||
-                    app->ev_recs[0].kind != AM_EV_VIEWPORT ||
-                    app->ev_recs[1].kind != AM_EV_INSETS ||
-                    app->ev_recs[0].aux_seq != app->ev_recs[1].aux_seq ||
-                    app->ev_recs[0].timestamp_ms != app->ev_recs[1].timestamp_ms) {
-                    return AM_ERR_INVALID;
-                }
-                reload_insets_pair = true;
-            }
-        }
-    } else if (allow_wave3_insets && app->profile == AM_PROFILE_WAVE3_V1 && !app->has_tree) {
-        /* §A.5.3: pre-first-mount Wave 3 reload requires a nonempty VIEWPORT+INSETS pair. */
-        return AM_ERR_INVALID;
-    }
+    rc = reload_parse_opt_vp(app, opt_vp, opt_vp_len, allow_wave3_insets, &vh, &reload_insets_pair);
+    if (rc != AM_OK) return rc;
     ns->loaded = false;
     rc = am_vm_load_slot(app, ns, ambc, len);
     if (rc != AM_OK) {
@@ -1106,16 +1114,9 @@ static int reload_live_inner(AmApp *app, const uint8_t *ambc, size_t len,
     if (app->next_view_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     if (app->committed_code_epoch >= AM_ROLLOVER_LIMIT) return AM_ERR_EPOCH_EXHAUSTED;
     AmEvHdr vh;
-    am_memset(&vh, 0, sizeof(vh));
-    if (opt_vp != NULL && opt_vp_len != 0U) {
-        rc = am_amev_decode_profile((uint32_t)app->profile, opt_vp, opt_vp_len, &vh,
-                                    app->ev_recs, AM_MAX_EVENTS_PER_BATCH);
-        if (rc != AM_OK) return rc;
-        if (vh.flags != 0U && vh.flags != AM_EV_FLAG_REQUEST_RESET) return AM_ERR_INVALID;
-        for (uint32_t i = 0; i < vh.event_count; ++i) {
-            if (app->ev_recs[i].kind != AM_EV_VIEWPORT) return AM_ERR_INVALID;
-        }
-    }
+    bool reload_insets_pair = false;
+    rc = reload_parse_opt_vp(app, opt_vp, opt_vp_len, true, &vh, &reload_insets_pair);
+    if (rc != AM_OK) return rc;
     ns->loaded = false;
     rc = am_vm_load_slot(app, ns, ambc, len);
     if (rc != AM_OK) {
@@ -1130,8 +1131,12 @@ static int reload_live_inner(AmApp *app, const uint8_t *ambc, size_t len,
     t->is_reload = true;
     t->pending_async_count = 0;
     t->staged_next_effect_id = 1;
-    for (uint32_t i = 0; i < vh.event_count && rc == AM_OK; ++i) {
-        rc = am_viewport_admit(app, &app->ev_recs[i]);
+    if (reload_insets_pair) {
+        rc = am_insets_admit(app, &app->ev_recs[0], &app->ev_recs[1]);
+    } else {
+        for (uint32_t i = 0; i < vh.event_count && rc == AM_OK; ++i) {
+            rc = am_viewport_admit(app, &app->ev_recs[i]);
+        }
     }
 
     bool same_schema = (old->schema_hash == ns->schema_hash && old->desc_len == ns->desc_len &&
@@ -1187,8 +1192,13 @@ static int reload_live_inner(AmApp *app, const uint8_t *ambc, size_t len,
     if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
 
     if (rc != AM_OK && mode == AM_RELOAD_MODE_AUTO_MIGRATED) {
-        /* Structural migration produced an incompatible value: fall back to
-         * a clean init() reset + FULL_RESET patch. */
+        /* Structural migration failed (incompatible value, depth, OOM, or budget):
+         * reclaim transient migration allocations/budgets and fall back to a
+         * clean init() reset + FULL_RESET patch. */
+        am_arena_reset(&app->frame);
+        app->ctx.fuel = AM_MAX_FUEL_INSTR;
+        app->ctx.work = AM_MAX_WORK_UNITS;
+        app->ctx.depth = 0;
         app->ctx.trap = 0;
         rc = am_engine_init(app, ns, &st);
         if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
@@ -1412,6 +1422,10 @@ static int tape_replay_inner(AmApp *app, const AmDevTape *tape,
     }
     if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
     if (rc != AM_OK && mode == AM_RELOAD_MODE_AUTO_MIGRATED) {
+        am_arena_reset(&app->frame);
+        app->ctx.fuel = AM_MAX_FUEL_INSTR;
+        app->ctx.work = AM_MAX_WORK_UNITS;
+        app->ctx.depth = 0;
         app->ctx.trap = 0;
         rc = am_engine_init(app, ns, &st);
         if (rc == AM_OK) rc = am_state_conforms(&app->ctx, st, ns->desc, ns->desc_len);
