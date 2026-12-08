@@ -212,18 +212,13 @@ static inline void rt_park_wake(_Atomic uint32_t *uaddr) {
 #define RT_HANDLE_GEN_MASK ((UINT64_C(1) << (60 - RT_HANDLE_SLOT_BITS)) - 1)
 #define RT_MAX_KERNEL_ARGS 64
 #define RT_MAX_BLOBS 2048
-#define RT_MAX_KERNELS 512
+#define RT_MAX_KERNELS 4096
 #define RT_MAX_PLANS 256
-/* CR5-W1: the device free-list pool must hold one buffer per plan op plus every plan input,
- * because PLAN_RUN's pre-capture warm-up keeps all op outputs live and then frees them into
- * cu_pool so the capture pass allocates nothing. A 2048-entry table silently forced every plan
- * above 2,048 ops (4,000+ op training steps) to run eagerly. RT_MAX_POOL is the table capacity,
- * 9216 == RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO (static-asserted in rt_plan.h; 16 bytes per entry,
- * 144 KiB). Ordinary frees (eager plan expiry included) still park at most RT_POOL_EAGER_MAX
- * blocks; only PLAN_RUN's pre-capture warm-up may park its own outputs above that limit
- * (rt_cu_pool_limit), and PLAN_RUN trims the pool back to RT_POOL_EAGER_MAX entries once the
- * run ends, so a session never keeps more freed VRAM parked than before. */
-#define RT_MAX_POOL 9216
+/* The device free-list must hold one buffer per plan op plus every plan input during
+ * pre-capture warm-up (RT_PLAN_MAX_OPS + RT_PLAN_MAX_IO, asserted in rt_plan.h).
+ * Ordinary frees still park at most RT_POOL_EAGER_MAX blocks. PLAN_RUN trims the pool
+ * back to that limit after capture, so the larger table does not retain more idle VRAM. */
+#define RT_MAX_POOL 20480
 #define RT_POOL_EAGER_MAX 2048
 #define RT_HOST_POOL_MAX 256
 #define RT_HOST_POOL_MAX_BYTES (64ULL * 1024ULL * 1024ULL)
@@ -1039,7 +1034,7 @@ typedef struct {
 
 typedef struct RtCompiledPlan RtCompiledPlan;
 
-#define RT_PLAN_MMAP_MAX_IO_WORDS 16 /* covers RT_PLAN_MAX_IO == 1024 */
+#define RT_PLAN_MMAP_MAX_IO_WORDS 64 /* one bit per input up to RT_PLAN_MAX_IO */
 #define RT_PLAN_MMAP_EXT_INLINE 8
 
 typedef struct {
