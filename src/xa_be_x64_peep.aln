@@ -1938,7 +1938,7 @@
        (fxshl 1 (nth 1 ins)))
       ((76 140 145) (fxshl 1 (nth 2 ins)))
       ((52) 4)
-      ((63 64 65 66) 5)
+      ((63 64 65 66 238) 5)
       (else 65535))))
 
 ;; Clear bit `r` from a 16-bit GPR mask.
