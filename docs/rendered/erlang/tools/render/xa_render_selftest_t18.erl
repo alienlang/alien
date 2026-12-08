@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 55 fns, 0 structs | 26 effectful]
+% [Alien pure view (erlang) | 57 fns, 0 structs | 28 effectful]
 % effects: sys-exec=15
 -module(alien_mod).
 -export([xar_st_t18/1]).
@@ -1224,11 +1224,11 @@ xar_t18_st_review_run(Td, Is312) ->
         xar_st_m_flags(("py")(P), ("js")(J), ("erl")(E))
     ).
 
-%% Positive fixture exercising str-disjoint `sym` type patterns across unions, bool `t`, and i64 newtypes.
+%% Positive fixture exercising str-disjoint `sym` type patterns across unions, i64 newtypes, and non-binder patterns.
 % local
 % -spec xar_t18_st_sk_sym_src() -> string().
 xar_t18_st_sk_sym_src() ->
-    ("(type JobReq (record (:kind str) (:path str) (:timeout :opt i64)))\n" ++ "(type EventPayload (or i64 sym (? JobReq)))\n" ++ "(type BoolOrSym (or bool sym))\n" ++ "(newtype Score i64)\n" ++ "(type ScoreOrSym (or Score sym))\n" ++ "(def describe-payload ((v EventPayload)) -> i64\n" ++ "  (match v (nil 0) ((: n i64) n) ((: tag sym) (len (str tag))) ((record (:path p) &open) 99)))\n" ++ "(def bool-or-sym ((v BoolOrSym)) -> i64\n" ++ "  (match v ((: tag sym) (len (str tag))) (_ 0)))\n" ++ "(def score-or-sym ((v ScoreOrSym)) -> i64\n" ++ "  (match v ((: tag sym) (len (str tag))) (_ 0)))\n").
+    ("(type JobReq (record (:kind str) (:path str) (:timeout :opt i64)))\n" ++ "(type EventPayload (or i64 sym (? JobReq)))\n" ++ "(newtype Score i64)\n" ++ "(type ScoreOrSym (or Score sym))\n" ++ "(def describe-payload ((v EventPayload)) -> i64\n" ++ "  (match v (nil 0) ((: n i64) n) ((: tag sym) (len (str tag))) ((record (:path p) &open) 99)))\n" ++ "(def score-or-sym ((v ScoreOrSym)) -> i64\n" ++ "  (match v ((: tag sym) (len (str tag))) (_ 0)))\n" ++ "(def match-sym-t ((v (or i64 sym))) -> i64\n" ++ "  (match v ((: 't sym) 1) (_ 0)))\n" ++ "(def match-sym-or ((v (or i64 sym))) -> i64\n" ++ "  (match v ((: (or t 'hello) sym) 1) (_ 0)))\n").
 
 %% Compile and execute the str-disjoint `sym` Swift fixture when `swiftc` is present, else emit `[SKIP]`.
 % local
@@ -1243,7 +1243,7 @@ xar_t18_st_run_swift_sym(Td, Code) ->
         false ->
             P = xar_path_join(Td, "t18_swift_sym.swift"),
             Bin = xar_path_join(Td, "t18_swift_sym"),
-            Tail = ("\nprint([describePayload(nil), describePayload(Int64(17)), describePayload(\"hello\"), " ++ "describePayload([\":path\": \"/jobs\"]), boolOrSym(true), boolOrSym(false), " ++ "boolOrSym(\"abc\"), scoreOrSym(\"xy\"), scoreOrSym(Score(val: 7))]" ++ ".map { String($0) }.joined(separator: \"|\"))\n"),
+            Tail = ("\nprint([describePayload(nil), describePayload(Int64(17)), describePayload(\"hello\"), " ++ "describePayload(true), describePayload([\":path\": \"/jobs\"]), scoreOrSym(\"xy\"), " ++ "scoreOrSym(Score(val: 7)), matchSymT(true), matchSymT(\"hello\"), matchSymT(Int64(5)), " ++ "matchSymOr(true), matchSymOr(\"hello\"), matchSymOr(\"other\"), matchSymOr(Int64(5))]" ++ ".map { String($0) }.joined(separator: \"|\"))\n"),
             _W = write_file(P, (Code ++ Tail)),
             R = sys_exec([Swb, P, "-o", Bin], ""),
             Run = case (al_car(R) =:= 0) of
@@ -1252,7 +1252,8 @@ xar_t18_st_run_swift_sym(Td, Code) ->
             end,
             xar_safe_unlink(P),
             xar_safe_unlink(Bin),
-            ((al_car(Run) =:= 0) andalso (xar_trim(al_car(al_cdr(Run))) =:= "0|17|5|99|1|0|3|2|0"))
+            ((al_car(Run) =:= 0) andalso
+                (xar_trim(al_car(al_cdr(Run))) =:= "0|17|5|1|99|2|0|1|0|0|1|1|0|0"))
     end.
 
 %% Compile and execute the str-disjoint `sym` Kotlin fixture when `kotlinc` and `java` are present, else `[SKIP]`.
@@ -1270,7 +1271,7 @@ xar_t18_st_run_kotlin_sym(Td, Code) ->
             true;
             false -> P = xar_path_join(Td, "t18_kotlin_sym.kt"),
             Jar = xar_path_join(Td, "t18_kotlin_sym.jar"),
-            Tail = ("\nfun main() { println(listOf(describePayload(null), describePayload(17L), " ++ "describePayload(\"hello\"), describePayload(mapOf(\":path\" to \"/jobs\")), " ++ "boolOrSym(true), boolOrSym(false), boolOrSym(\"abc\"), " ++ "scoreOrSym(\"xy\"), scoreOrSym(Score(7L))).joinToString(\"|\")) }\n"),
+            Tail = ("\nfun main() { println(listOf(describePayload(null), describePayload(17L), " ++ "describePayload(\"hello\"), describePayload(true), describePayload(mapOf(\":path\" to \"/jobs\")), " ++ "scoreOrSym(\"xy\"), scoreOrSym(Score(7L)), matchSymT(true), matchSymT(\"hello\"), matchSymT(5L), " ++ "matchSymOr(true), matchSymOr(\"hello\"), matchSymOr(\"other\"), matchSymOr(5L))" ++ ".joinToString(\"|\")) }\n"),
             _W = write_file(P, (Code ++ Tail)),
             R = sys_exec([Ktb, P, "-include-runtime", "-d", Jar], ""),
             Run = case (al_car(R) =:= 0) of
@@ -1279,46 +1280,42 @@ xar_t18_st_run_kotlin_sym(Td, Code) ->
             end,
             xar_safe_unlink(P),
             xar_safe_unlink(Jar),
-            ((al_car(Run) =:= 0) andalso (xar_trim(al_car(al_cdr(Run))) =:= "0|17|5|99|1|0|3|2|0"))
+            ((al_car(Run) =:= 0) andalso
+                (xar_trim(al_car(al_cdr(Run))) =:= "0|17|5|1|99|2|0|1|0|0|1|1|0|0"))
         end
     end.
 
-%% Verify fail-closed rejection of `sym` patterns on potentially `str`-inhabited scrutinees in Swift and Kotlin.
+%% Verify non-binder `(: 't sym)` and `(: (or t 'hello) sym)` compare `v` directly without `__xar_t18_sym_as` narrowing.
 % local
 % !caps: !try
-% -spec xar_t18_st_sk_sym_fail_closed() -> boolean().
-xar_t18_st_sk_sym_fail_closed() ->
-    SOr = "(def f ((v (or str sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
-    SUnt = "(def f (v) (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
-    SNt = "(newtype S str)\n(def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
-    SAny = "(def f ((v any)) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
-    STv = "(struct T (x i64))\n(def (f T) ((v (or T sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
-    SSh = "(struct S (x i64))\n(module M (newtype S str) (def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n",
-    SwMsg = "render: type pattern sym is not supported in swift",
-    KtMsg = "render: type pattern sym is not supported in kotlin",
-    case al_truthy(xar_t18_st_diag_all(SOr, ["swift"], SwMsg)) of
+% -spec xar_t18_st_sk_sym_lit_no_narrow() -> boolean().
+xar_t18_st_sk_sym_lit_no_narrow() ->
+    Src = ("(def match-sym-t ((v (or i64 sym))) -> i64 (match v ((: 't sym) 1) (_ 0)))\n" ++ "(def match-sym-or ((v (or i64 sym))) -> i64 (match v ((: (or t 'hello) sym) 1) (_ 0)))\n"),
+    {values, SwOk, SwOut} = xar_t18_st_try_render(Src, "swift"),
+    {values, KtOk, KtOut} = xar_t18_st_try_render(Src, "kotlin"),
+    case al_truthy(SwOk) of
         true ->
-            case al_truthy(xar_t18_st_diag_all(SOr, ["kotlin"], KtMsg)) of
+            case al_truthy(KtOk) of
                 true ->
-                    case al_truthy(xar_t18_st_diag_all(SUnt, ["swift"], SwMsg)) of
+                    case al_truthy(xar_t18_st_no_markers_p(SwOut)) of
                         true ->
-                            case al_truthy(xar_t18_st_diag_all(SUnt, ["kotlin"], KtMsg)) of
+                            case al_truthy(xar_t18_st_no_markers_p(KtOut)) of
                                 true ->
-                                    case al_truthy(xar_t18_st_diag_all(SNt, ["swift"], SwMsg)) of
+                                    case al_truthy(xar_st_sk_balanced_p(SwOut)) of
                                         true ->
-                                            case al_truthy(xar_t18_st_diag_all(SNt, ["kotlin"], KtMsg)) of
+                                            case al_truthy(xar_st_sk_balanced_p(KtOut)) of
                                                 true ->
-                                                    case al_truthy(xar_t18_st_diag_all(SAny, ["swift"], SwMsg)) of
+                                                    case (not al_truthy(xar_str_contains_p(SwOut, "if let b = x as? Bool, b { return \"t\" }"))) of
                                                         true ->
-                                                            case al_truthy(xar_t18_st_diag_all(SAny, ["kotlin"], KtMsg)) of
+                                                            case (not al_truthy(xar_str_contains_p(KtOut, "is String -> _x; true -> \"t\""))) of
                                                                 true ->
-                                                                    case al_truthy(xar_t18_st_diag_all(STv, ["swift"], SwMsg)) of
+                                                                    case al_truthy(xar_str_contains_p(SwOut, ", true)")) of
                                                                         true ->
-                                                                            case al_truthy(xar_t18_st_diag_all(STv, ["kotlin"], KtMsg)) of
+                                                                            case al_truthy(xar_str_contains_p(SwOut, ", \"hello\")")) of
                                                                                 true ->
-                                                                                    case al_truthy(xar_t18_st_diag_all(SSh, ["swift"], SwMsg)) of
+                                                                                    case al_truthy(xar_str_contains_p(KtOut, "== (true as Any?)")) of
                                                                                         true ->
-                                                                                            xar_t18_st_diag_all(SSh, ["kotlin"], KtMsg);
+                                                                                            xar_str_contains_p(KtOut, "== (\"hello\" as Any?)");
                                                                                         false -> nil
                                                                                     end;
                                                                                 false -> nil
@@ -1342,7 +1339,51 @@ xar_t18_st_sk_sym_fail_closed() ->
         false -> nil
     end.
 
-%% Self-test 9: Swift/Kotlin str-disjoint `sym` patterns render cleanly and fail closed whenever `str` is possible.
+%% Assert that every fixture in `srcs` fails closed on `sym` in both Swift and Kotlin.
+% local
+% !caps: !try
+% -spec xar_t18_st_sk_sym_fail_all(any()) -> boolean().
+xar_t18_st_sk_sym_fail_all(Srcs) ->
+    case (Srcs =:= nil orelse Srcs =:= []) of
+        true -> true;
+        false ->
+            case al_truthy(xar_t18_st_diag_all(al_car(Srcs), ["swift"], "render: type pattern sym is not supported in swift")) of
+                true ->
+                    case al_truthy(xar_t18_st_diag_all(al_car(Srcs), ["kotlin"], "render: type pattern sym is not supported in kotlin")) of
+                        true ->
+                            xar_t18_st_sk_sym_fail_all(al_cdr(Srcs));
+                        false -> nil
+                    end;
+                false -> nil
+            end
+    end.
+
+%% Verify fail-closed rejection of `sym` patterns whenever `str`, `bool`, shadowing binders, or type params are possible.
+% local
+% !caps: !try
+% -spec xar_t18_st_sk_sym_fail_closed() -> boolean().
+xar_t18_st_sk_sym_fail_closed() ->
+    xar_t18_st_sk_sym_fail_all(
+        [
+            "(def f ((v (or str sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
+            "(def f ((v (or bool sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
+            "(def f (v) (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
+            "(newtype S str)\n(def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
+            "(def f ((v any)) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
+            "(struct T (x i64))\n(def (f T) ((v (or T sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n",
+            "(struct S (x i64))\n(module M (newtype S str) (def f ((v (or S sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n",
+            "(def f ((v (or i64 sym)) (s any)) -> i64 (match s (v (match v ((: tag sym) (len (str tag))) (_ 0)))))\n",
+            "(data Box (Box (x any)))\n(def f ((v (or i64 sym)) (b any)) -> i64 (match b ((Box v) (match v ((: tag sym) (len (str tag))) (_ 0))) (_ 0)))\n",
+            "(def f ((v (or i64 sym)) (s any)) -> i64 (if-match v s (match v ((: tag sym) (len (str tag))) (_ 0)) 0))\n",
+            "(def f ((v (or i64 sym)) (s any)) (when-match v s (match v ((: tag sym) (len (str tag))) (_ 0))))\n",
+            "(data Box (Box (x any)))\n(def f ((v (or i64 sym)) (b (or Box sym))) -> i64 (match b ((Box v) (match v ((: tag sym) (len (str tag))) (_ 0))) ((: tag sym) (len (str tag))) (_ 0)))\n",
+            "(struct A (x i64))\n(struct (Wrap t) (val t))\n(trait (Show x) (show ((self x) (v (or x sym))) -> i64))\n(impl ((A Show)) (Show (Wrap A)) (def show ((self (Wrap A)) (v (or A sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n",
+            "(struct A (x i64))\n(impl (Show A) (Wrap A) (def show ((self (Wrap A)) (v (or A sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0))))\n",
+            "(struct a (x i64))\n(newtype (Wrap a) a)\n(def f ((v (or (Wrap str) sym))) -> i64 (match v ((: tag sym) (len (str tag))) (_ 0)))\n"
+        ]
+    ).
+
+%% Self-test 9: Swift/Kotlin str-disjoint `sym` patterns render cleanly and fail closed whenever `str` or `bool` is possible.
 % local
 % !caps: (!io !fs !exec !try)
 % -spec xar_t18_st_sk_sym_disjoint(any()) -> boolean().
@@ -1384,6 +1425,7 @@ xar_t18_st_sk_sym_disjoint(Td) ->
             end;
         false -> nil
     end,
+    LitOk = xar_t18_st_sk_sym_lit_no_narrow(),
     SwRun = case al_truthy(SwShape) of
         true -> xar_t18_st_run_swift_sym(Td, SwOut);
         false -> nil
@@ -1397,9 +1439,13 @@ xar_t18_st_sk_sym_disjoint(Td) ->
         true ->
             case al_truthy(KtShape) of
                 true ->
-                    case al_truthy(SwRun) of
+                    case al_truthy(LitOk) of
                         true ->
-                            case al_truthy(KtRun) of true -> FcOk; false -> nil end;
+                            case al_truthy(SwRun) of
+                                true ->
+                                    case al_truthy(KtRun) of true -> FcOk; false -> nil end;
+                                false -> nil
+                            end;
                         false -> nil
                     end;
                 false -> nil
@@ -1410,8 +1456,16 @@ xar_t18_st_sk_sym_disjoint(Td) ->
         "t18-sk-sym-disjoint",
         Ok,
         case al_truthy(Ok) of
-            true -> "Swift/Kotlin str-disjoint sym pattern (EventPayload, bool t, i64 newtype) renders cleanly; str/untyped/newtype-str/any/tvar fail closed";
-            false -> xar_st_m_flags(("sw")(SwShape), ("kt")(KtShape), ("sw-run")(SwRun), ("kt-run")(KtRun), ("fc")(FcOk))
+            true -> "Swift/Kotlin str-disjoint sym pattern (EventPayload, i64 newtype, non-binder 't/or) renders cleanly; str/bool/shadowed/tvar/impl fail closed";
+            false ->
+                xar_st_m_flags(
+                    ("sw")(SwShape),
+                    ("kt")(KtShape),
+                    ("lit")(LitOk),
+                    ("sw-run")(SwRun),
+                    ("kt-run")(KtRun),
+                    ("fc")(FcOk)
+                )
         end
     ).
 
