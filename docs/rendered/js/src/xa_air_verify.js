@@ -3003,9 +3003,15 @@ function xaAirVCheckInstTypingVecA(inst, valtbl, blocks, dataMap, fnMap, privP, 
       ((ndsts === 1n) &&
         al_truthy(xaAirVVecTypeP(d0ty)) &&
         al_equal(al_str(nth(1n, d0ty)), "f64") &&
-        al_equal(nth(2n, d0ty), 2n))
+        (al_equal(nth(2n, d0ty), 2n) || al_equal(nth(2n, d0ty), 4n)))
         ? errs
-        : xaAirVPushErr(errs, fnName, blkName, src, (opstr + " must produce one (vec f64 2) dst"))
+        : xaAirVPushErr(
+          errs,
+          fnName,
+          blkName,
+          src,
+          (opstr + " must produce one (vec f64 2) or (vec f64 4) dst")
+        )
     );
     return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1);
   } else if (al_equal(opstr, "v.broadcast")) {

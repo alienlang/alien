@@ -2865,6 +2865,7 @@ function xrtWave1CoreJobs(repo: unknown, needCd: unknown, wd: unknown, selfExe: 
       envS
     ]),
     xrtMkJob(sym("temp-cmd"), "x64-sib-vec", "", [repo, needCd, "x64sibvec", xrtAlnScript(repo, "tests/compiler/x64_sib_vec_test.aln", null), envS]),
+    xrtMkJob(sym("temp-cmd"), "avx2-v4f64", "", [repo, needCd, "avx2v4f64", xrtAlnScript(repo, "tests/compiler/avx2_v4f64_test.aln", null), envS]),
     xrtMkJob(sym("temp-cmd"), "p12-typefacts", "", [
       repo,
       needCd,

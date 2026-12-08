@@ -2163,11 +2163,13 @@ func xaireSimdReduceLoop(rop string, ety string, elems XaaeAnyList, acc any) any
 	}
 }
 
-// Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+// Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+// sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 func xaireCpuHasP(feat string) bool {
 	f := stringDowncase(feat)
 	return (alEqual(f, "avx2") ||
 		alEqual(f, "fma") ||
+		alEqual(f, "avx2-fma") ||
 		alEqual(f, "sse2") ||
 		alEqual(f, "sse4.2") ||
 		alEqual(f, "lzcnt") ||

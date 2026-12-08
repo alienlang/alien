@@ -433,8 +433,23 @@ xav_gen_r5_ops(Ccs, A0) ->
     _Th34 = xav_gen_cross(174, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th33),
     _Th35 = xav_gen_cross(175, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th34),
     _Th36 = xav_gen_cross(176, [[0, 8, 15], [0, 7, 12], [0, 8, 15]], _Th35),
-    _Th37 = xav_gen_cross(177, [Regs16], _Th36),
-    xav_gen_cross(178, [Regs16], _Th37).
+    _Th37 = xav_gen_cross(212, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th36),
+    _Th38 = xav_gen_cross(213, [[0, 7, 8, 15], [0, 7, 8, 15], [0, 7, 8, 15]], _Th37),
+    _Th39 = xav_gen_rr_ops(
+        [214],
+        [
+            al_cons(0, 1),
+            al_cons(0, 7),
+            al_cons(7, 8),
+            al_cons(8, 12),
+            al_cons(12, 15),
+            al_cons(15, 0),
+            al_cons(9, 9)
+        ],
+        _Th38
+    ),
+    _Th40 = xav_gen_cross(177, [Regs16], _Th39),
+    xav_gen_cross(178, [Regs16], _Th40).
 
 %% Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and
 %% reserved 146, 147, 149) plus indexed-with-displacement forms (40..45, 120, 148).

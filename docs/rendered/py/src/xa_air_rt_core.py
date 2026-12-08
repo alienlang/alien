@@ -138,7 +138,8 @@ def xa_air_rt_core_data():
         [sym("data"), "rt_d_profj_esc_bs", "string", "\\\\"],
         [sym("data"), "rt_d_profj_ufffd", "string", "\\ufffd"],
         [sym("data"), "rt_d_env_profjson", "string", "ALIEN_PROFILE_JSON="],
-        [sym("data"), "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="]
+        [sym("data"), "rt_d_env_gcstats", "string", "ALIEN_GC_STATS="],
+        [sym("data"), "rt_d_env_noavx2", "string", "ALIEN_NO_AVX2="]
     ]
 
 # Core I/O and error-trap routines rt_write_all through rt_fatal_str (part 1 of 4 of xa-air-rt-core-io-err-routines).

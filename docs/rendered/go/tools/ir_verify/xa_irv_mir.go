@@ -722,12 +722,12 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 		alen := xavListLen(ins)
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 211) ||
+			(op > 214) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||
 			(op == 182)) {
-			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..211: ", alStr(op))
+			return alCat(fnName, "@", alStr(idx), ": MIR opcode out of range 0..214: ", alStr(op))
 		} else {
 			__xar_case_k := op
 			switch __xar_case_k {
@@ -741,7 +741,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": forbidden wrgsbase: the GS base is the thread-context pointer")
 				}
-			case 164, 165, 166, 167, 168, 169, 170, 173:
+			case 164, 165, 166, 167, 168, 169, 170, 173, 214:
 				if ((alen == 3) && alTruthy(xavRegOkP(xavI1(ins))) && alTruthy(xavRegOkP(xavI2(ins)))) {
 					return nil
 				} else {
@@ -756,7 +756,7 @@ func xavAmirCheckInstBounds[V any](ins any, fnName string, idx int64, localLbls 
 				} else {
 					return alCat(fnName, "@", alStr(idx), ": invalid vpmovsxdq-ym operand in op 171")
 				}
-			case 172, 174, 175, 176:
+			case 172, 174, 175, 176, 212, 213:
 				if ((alen == 4) &&
 					alTruthy(xavRegOkP(xavI1(ins))) &&
 					alTruthy(xavRegOkP(xavI2(ins))) &&
@@ -1836,7 +1836,7 @@ func xavAmirNhrScanInsts(insts []any, idx int64, blkStart int64, imap any, l2b X
 		}()
 		if ((!numberp(op)) ||
 			(op < 0) ||
-			(op > 211) ||
+			(op > 214) ||
 			(op == 146) ||
 			(op == 147) ||
 			(op == 149) ||

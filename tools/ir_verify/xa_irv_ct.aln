@@ -761,7 +761,8 @@
                 ((or (fx= op 80) (fx= op 84) (fx= op 132) (fx= op 93)) (list (xcb-reg st (fx+ 16 (nth 2 ins)))))
                 ((fx= op 92) (list (xcb-reg st d) (xcb-reg st (nth 2 ins))))
                 ((fx= op 94) (list (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st d)))
-                ((or (fx= op 152) (fx= op 164) (fx= op 165) (fx= op 166) (fx= op 167) (fx= op 173) (fx= op 112) (fx= op 133))
+                ((or (fx= op 152) (fx= op 164) (fx= op 165) (fx= op 166) (fx= op 167) (fx= op 173) (fx= op 112) (fx= op 133)
+                     (fx= op 214))
                  (list (xcb-reg st (fx+ 16 (nth 2 ins)))))
                 ((xcb-fma-p op) (list (xcb-reg st d) (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st (fx+ 16 (nth 3 ins)))))
                 (three (list (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st (fx+ 16 (nth 3 ins)))))
@@ -781,7 +782,7 @@
 (def xcb-simd-float-p ((op i64)) -> bool
   (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                   (list 86 87 88 89 90 91 92 93 99 100 108 109 110 116 117 118 119 123 124 125 161 162 167 169 170 175 176
-                        198 200 201 202 203 208 209
+                        198 200 201 202 203 208 209 212 213 214
                         184 185)))
 
 ;; Fused multiply-add forms, which also read their destination.
@@ -790,7 +791,7 @@
 
 ;; Three-operand AVX forms (dst, src1, src2).
 (def xcb-simd-three-p ((op i64)) -> bool
-  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176)))
+  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 108 109 110 113 123 124 125 129 130 131 161 162 172 174 175 176 212 213)))
 
 ;; Modeled SIMD register opcodes.
 (def xcb-simd-op-p ((op i64)) -> bool

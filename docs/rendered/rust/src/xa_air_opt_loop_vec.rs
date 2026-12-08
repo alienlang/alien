@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 133 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 147 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -481,6 +481,156 @@ pub fn xa_air_opt_lv_red4_i32(vop: Val, rop: Val, ms: Val, fx: Val) -> Val {
     let r0 = xa_air_opt_loop_emit(tail(e3), "lv_r0", "i64", rop, vec![head(e0), head(e1)], fx);
     let r1 = xa_air_opt_loop_emit(tail(r0), "lv_r1", "i64", rop, vec![head(e2), head(e3)], fx);
     xa_air_opt_loop_emit(tail(r1), "lv_r2", "i64", rop, vec![head(r0), head(r1)], fx)
+}
+
+/// Select block `sel-nm` of a dual-width rewrite: `(l.cpu.has (sym avx2-fma))` picks the 256-bit arm `t-nm` or the
+/// 128-bit arm `f-nm`; marked `lv-avx2` for xa-air-opt-lv-avx2-strip-fn. Returns (blk . taken).
+pub fn xa_air_opt_lv_avx2_sel(sel_nm: Val, t_nm: Val, f_nm: Val, taken: Val, fx: Val) -> Val {
+    let e = xa_air_opt_loop_emit(
+        xa_air_opt_loop_ms(taken),
+        "lv_hx",
+        "b1",
+        "l.cpu.has",
+        vec![vec![sym("imm-sym"), "avx2-fma"]],
+        fx
+    );
+    cons(
+        xa_air_mk_blk(
+            -1,
+            sel_nm,
+            None,
+            xa_air_list_to_vec(reverse(tail(e)[0])),
+            xa_air_mk_term(
+                "br",
+                vec![head(e), vec![sym("blk-ref"), t_nm, None], vec![sym("blk-ref"), f_nm, None]],
+                None,
+                None
+            ),
+            vec!["lv-avx2"]
+        ),
+        tail(e)[1]
+    )
+}
+
+/// Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
+/// header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+/// any edge copies run after the upper halves are clean.
+pub fn xa_air_opt_lv_avx2_vz(vz_nm: Val, href_nm: Val, hvars: Val) -> Val {
+    xa_air_mk_blk(
+        -1,
+        vz_nm,
+        None,
+        vec![xa_air_mk_inst(None, "v.zeroupper", None, None, None, None)],
+        xa_air_opt_loop_jump(vec![sym("blk-ref"), href_nm, hvars]),
+        None
+    )
+}
+
+/// Vector header block `b` (a `br c body exit`) with its exit edge redirected to the argument-free block `vz-nm`.
+pub fn xa_air_opt_lv_avx2_hexit(b: Val, vz_nm: Val) -> Val {
+    let ta = xa_air_term_args(xa_air_blk_term(b));
+    xa_air_mk_blk(
+        xa_air_blk_id(b),
+        xa_air_blk_name(b),
+        xa_air_blk_params(b),
+        xa_air_blk_insts(b),
+        xa_air_mk_term("br", vec![nth(0, ta), nth(1, ta), vec![sym("blk-ref"), vz_nm, None]], None, None),
+        xa_air_blk_attrs(b)
+    )
+}
+
+/// Function `fn` (just given a dual-width rewrite) with the `sync` effect bit (128) of its `v.zeroupper` exit added to
+/// its declared effects, which must cover every effect its instructions use.
+pub fn xa_air_opt_lv_avx2_eff(fn_: Val) -> Val {
+    let e = xa_air_fn_effects(fn_);
+    xa_air_mk_fn(
+        xa_air_fn_name(fn_),
+        xa_air_fn_params(fn_),
+        xa_air_fn_rets(fn_),
+        ((if numberp(e) { e } else { 0 }) | 128),
+        xa_air_fn_caps(fn_),
+        xa_air_fn_blocks(fn_),
+        xa_air_fn_valtbl(fn_),
+        xa_air_fn_valord(fn_),
+        xa_air_fn_blkidx(fn_),
+        xa_air_fn_attrs(fn_)
+    )
+}
+
+/// True when AIR-L function `fn` holds a dual-width `lv-avx2` select.
+pub fn xa_air_opt_lv_avx2_p(fn_: Val) -> Val {
+    let blocks = xa_air_fn_blocks(fn_);
+    if vecp(blocks) {
+        xa_air_opt_loop_attr_any_p(blocks, 0, blocks.len(), "lv-avx2")
+    } else {
+        None
+    }
+}
+
+/// The blocks `b..nb-1` with every `lv-avx2` select `br c A F` replaced by an unmarked `jump F` (its 128-bit arm)
+/// keeping its instructions, as a list.
+pub fn xa_air_opt_lv_avx2_unsel(blocks: Val, b: i64, nb: i64, acc: Val) -> Val {
+    if (b >= nb) {
+        reverse(acc)
+    } else {
+        let blk = al_vec_ref(blocks, b);
+        let term = xa_air_blk_term(blk);
+        let targs = (if term.is_none() { None } else { xa_air_term_args(term) });
+        xa_air_opt_lv_avx2_unsel(blocks, al_wrap((b + 1)), nb, cons(
+            if (al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-avx2"))) &&
+                    (!term.is_none()) &&
+                    (xa_air_opt_licm_opstr(xa_air_term_op(term)) == "br") &&
+                    (xa_list_len(targs) == 3)) {
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_blk_insts(blk),
+                    xa_air_opt_loop_jump(nth(2, targs)),
+                    None
+                )
+            } else {
+                blk
+            },
+            acc
+        ))
+    }
+}
+
+/// Function `fn` with every dual-width select statically sent to its 128-bit arm: the 256-bit loops become
+/// unreachable and are removed, and so is the dead CPU test. Run by every backend without 256-bit vectors (AArch64,
+/// wasm32) before lowering, and by x86-64 when a 256-bit value would not stay in a register. A 256-bit arm still
+/// reachable afterwards is a compiler error (fail closed).
+pub fn xa_air_opt_lv_avx2_strip_fn(fn_: Val) -> Val {
+    if (!al_truthy(&(xa_air_opt_lv_avx2_p(fn_)))) {
+        fn_
+    } else {
+        let blocks = xa_air_fn_blocks(fn_);
+        let nb = blocks.len();
+        let rw = xa_air_opt_lv_avx2_names(blocks, 0, nb, HashMap::new());
+        let f1 = xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn_, xa_air_list_to_vec(xa_air_opt_lv_avx2_unsel(blocks, 0, nb, None))));
+        let b1 = xa_air_fn_blocks(f1);
+        let n1 = b1.len();
+        if al_truthy(&(xa_air_opt_loop_attr_any_p(b1, 0, n1, "lv-avx2"))) {
+            panic!("{}", concat("loop-opt: AVX2 select not removable in ", xa_air_fn_name(fn_).to_string()));
+        } else {
+            xa_air_opt_rebuild_fn(
+                f1,
+                xa_air_list_to_vec(xa_air_opt_loop_dce_blks(b1, 0, n1, rw, xa_air_pwf_uses(b1, 0, n1, HashMap::new()), None))
+            )
+        }
+    }
+}
+
+/// Names of the `lv-avx2` blocks of `b..nb-1` as a set.
+pub fn xa_air_opt_lv_avx2_names(blocks: Val, b: i64, nb: i64, m: Val) -> Val {
+    if (b >= nb) {
+        m
+    } else if al_truthy(&(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "lv-avx2"))) {
+        xa_air_opt_lv_avx2_names(blocks, al_wrap((b + 1)), nb, map_put(m, xa_air_blk_name(al_vec_ref(blocks, b)), true))
+    } else {
+        xa_air_opt_lv_avx2_names(blocks, al_wrap((b + 1)), nb, m)
+    }
 }
 
 /// Matches an accumulator increment block `iblk`: computes `acc + step` (8 for tagged `val`, 1 for `i64`) and jumps
@@ -2053,59 +2203,57 @@ pub fn xa_air_opt_lv_map_prep_sc(ety: Val, vty: Val, expr: Val, lp: Val, fx: Val
         let msc = xa_air_opt_loop_mat(nth(0, sc_info), lp, fx, am, ms, 0);
         if msc.is_none() {
             None
-        } else {
-            if (ety == "f32") {
-                let f32s = xa_air_opt_loop_emit(tail(msc), "lv_sf", "f32", "l.cvt.f32.f64", vec![head(msc)], fx);
-                let f64b = xa_air_opt_loop_emit(tail(f32s), "lv_sb", "f64", "l.cvt.f64.f32", vec![head(f32s)], fx);
-                let ceq = xa_air_opt_loop_emit(
-                    tail(f64b),
-                    "lv_se",
-                    "b1",
-                    "l.fcmp",
-                    vec![vec![sym("imm-sym"), "oeq"], head(f64b), head(msc)],
-                    fx
-                );
-                let vsc = xa_air_opt_loop_emit(
-                    tail(ceq),
-                    "lv_vs",
-                    vty,
-                    "v.broadcast",
-                    vec![vec![sym("imm-type"), vty], head(f32s)],
-                    fx
-                );
-                vec![head(vsc), cons(head(ceq), conds), tail(vsc)]
-            } else if (ety == "i32") {
-                let tag_p = nth(1, sc_info);
-                let su = if al_truthy(&(tag_p)) {
-                    xa_air_opt_loop_emit(tail(msc), "lv_su", "i64", "l.sar", vec![head(msc), vec![sym("imm-i"), 3]], fx)
-                } else {
-                    msc
-                };
-                let mul_p = (al_eq(head(expr), sym("bin")) && (nth(1, expr) == "v.mul"));
-                let lo = (if al_truthy(&(mul_p)) { -32768 } else { -2147483648 });
-                let hi = (if al_truthy(&(mul_p)) { 32767 } else { 2147483647 });
-                let cge = xa_air_opt_loop_emit(tail(su), "lv_s1", "b1", "l.ge", vec![head(su), vec![sym("imm-i"), lo]], fx);
-                let cle = xa_air_opt_loop_emit(tail(cge), "lv_s2", "b1", "l.le", vec![head(su), vec![sym("imm-i"), hi]], fx);
-                let vsc = xa_air_opt_loop_emit(
-                    tail(cle),
-                    "lv_vs",
-                    vty,
-                    "v.broadcast",
-                    vec![vec![sym("imm-type"), vty], head(su)],
-                    fx
-                );
-                vec![head(vsc), cons(head(cge), cons(head(cle), conds)), tail(vsc)]
+        } else if (ety == "f32") {
+            let f32s = xa_air_opt_loop_emit(tail(msc), "lv_sf", "f32", "l.cvt.f32.f64", vec![head(msc)], fx);
+            let f64b = xa_air_opt_loop_emit(tail(f32s), "lv_sb", "f64", "l.cvt.f64.f32", vec![head(f32s)], fx);
+            let ceq = xa_air_opt_loop_emit(
+                tail(f64b),
+                "lv_se",
+                "b1",
+                "l.fcmp",
+                vec![vec![sym("imm-sym"), "oeq"], head(f64b), head(msc)],
+                fx
+            );
+            let vsc = xa_air_opt_loop_emit(
+                tail(ceq),
+                "lv_vs",
+                vty,
+                "v.broadcast",
+                vec![vec![sym("imm-type"), vty], head(f32s)],
+                fx
+            );
+            vec![head(vsc), cons(head(ceq), conds), tail(vsc)]
+        } else if (ety == "i32") {
+            let tag_p = nth(1, sc_info);
+            let su = if al_truthy(&(tag_p)) {
+                xa_air_opt_loop_emit(tail(msc), "lv_su", "i64", "l.sar", vec![head(msc), vec![sym("imm-i"), 3]], fx)
             } else {
-                let vsc = xa_air_opt_loop_emit(
-                    tail(msc),
-                    "lv_vs",
-                    vty,
-                    "v.broadcast",
-                    vec![vec![sym("imm-type"), vty], head(msc)],
-                    fx
-                );
-                vec![head(vsc), conds, tail(vsc)]
-            }
+                msc
+            };
+            let mul_p = (al_eq(head(expr), sym("bin")) && (nth(1, expr) == "v.mul"));
+            let lo = (if al_truthy(&(mul_p)) { -32768 } else { -2147483648 });
+            let hi = (if al_truthy(&(mul_p)) { 32767 } else { 2147483647 });
+            let cge = xa_air_opt_loop_emit(tail(su), "lv_s1", "b1", "l.ge", vec![head(su), vec![sym("imm-i"), lo]], fx);
+            let cle = xa_air_opt_loop_emit(tail(cge), "lv_s2", "b1", "l.le", vec![head(su), vec![sym("imm-i"), hi]], fx);
+            let vsc = xa_air_opt_loop_emit(
+                tail(cle),
+                "lv_vs",
+                vty,
+                "v.broadcast",
+                vec![vec![sym("imm-type"), vty], head(su)],
+                fx
+            );
+            vec![head(vsc), cons(head(cge), cons(head(cle), conds)), tail(vsc)]
+        } else {
+            let vsc = xa_air_opt_loop_emit(
+                tail(msc),
+                "lv_vs",
+                vty,
+                "v.broadcast",
+                vec![vec![sym("imm-type"), vty], head(msc)],
+                fx
+            );
+            vec![head(vsc), conds, tail(vsc)]
         }
     }
 }
@@ -2163,8 +2311,150 @@ pub fn xa_air_opt_lv_map_ovf_exit(ve_nm: Val, lp: Val, dps: Val, ovf_kind: Val, 
     )
 }
 
-/// Second half of xa-air-opt-lv-emit-map: broadcasts any scalar operand, builds `vhdr`, `vbody`, optional `vexit`, and `dblk`.
+/// Second half of xa-air-opt-lv-emit-map: a dual-width `f64` map (xa-air-opt-lv-map-w4-p) goes to
+/// xa-air-opt-lv-emit-map-dual; otherwise broadcasts any scalar operand and builds `vhdr`, `vbody`, optional `vexit`, and
+/// `dblk`.
 pub fn xa_air_opt_lv_emit_map_build(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Val, dk: Val, pr: Val, mdst: Val, msrcs: Val, conds: Val, ms: Val) -> Val {
+    if al_truthy(&(xa_air_opt_lv_map_w4_p(spec))) {
+        xa_air_opt_lv_emit_map_dual(fn_, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
+    } else {
+        xa_air_opt_lv_emit_map_w2(fn_, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
+    }
+}
+
+/// True when an `f64` map expression also runs 4 lanes per vector: an elementwise or scalar-broadcast add, sub, mul or
+/// div, or an axpy (`min`/`max` keep the 2-lane form).
+pub fn xa_air_opt_lv_map_w4_p(spec: Val) -> Val {
+    let expr = spec[7];
+    let vop = (if al_eq(head(expr), sym("bin")) { nth(1, expr) } else { "" });
+    (
+        (spec[0] == "f64") &&
+        (
+            al_eq(head(expr), sym("axpy")) ||
+            ((vop == "v.add") || ((vop == "v.sub") || ((vop == "v.mul") || (vop == "v.div"))))
+        )
+    )
+}
+
+/// Loop-invariant scalar operand of a map expression (the axpy multiplier or a `('sc op _)` leaf), or nil.
+pub fn xa_air_opt_lv_map_sc_op(expr: Val) -> Val {
+    if al_eq(head(expr), sym("axpy")) {
+        nth(3, expr)
+    } else if al_eq(head(nth(2, expr)), sym("sc")) {
+        nth(1, nth(2, expr))
+    } else if al_eq(head(nth(3, expr)), sym("sc")) {
+        nth(1, nth(3, expr))
+    } else {
+        None
+    }
+}
+
+/// One arm of a dual-width `f64` map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper`
+/// block `vz-nm` when given), a preheader `pre-nm` broadcasting the materialized scalar `msc` (nil: none) at that width,
+/// and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken hvars).
+pub fn xa_air_opt_lv_map_arm(fx: Val, lp: Val, iv: Val, spec: Val, w: i64, lim: Val, msc: Val, mdst: Val, msrcs: Val, pre_nm: Val, vb_nm: Val, vz_nm: Val, vh_args: Val, taken: Val) -> Val {
+    let vty = vec![sym("vec"), "f64", w];
+    let vh = xa_air_opt_lv_mk_vhdr(lp, iv, fx, lim, None, vb_nm, None, taken);
+    let bc = if msc.is_none() {
+        cons(None, xa_air_opt_loop_ms(nth(5, vh)))
+    } else {
+        xa_air_opt_loop_emit(
+            xa_air_opt_loop_ms(nth(5, vh)),
+            "lv_vs",
+            vty,
+            "v.broadcast",
+            vec![vec![sym("imm-type"), vty], msc],
+            fx
+        )
+    };
+    let spw = vec![spec[0], spec[1], spec[2], w, spec[4], spec[5], spec[6], spec[7]];
+    let body = xa_air_opt_lv_map_body(vb_nm, nth(1, vh), nth(2, vh), nth(3, vh), nth(4, vh), mdst, msrcs, head(bc), None, None, iv, spw, vty, fx, tail(bc)[1]);
+    vec![
+        (if vz_nm.is_none() { nth(0, vh) } else { xa_air_opt_lv_avx2_hexit(nth(0, vh), vz_nm) }),
+        xa_air_mk_blk(
+            -1,
+            pre_nm,
+            None,
+            xa_air_list_to_vec(reverse(tail(bc)[0])),
+            xa_air_opt_loop_jump(vec![sym("blk-ref"), nth(1, vh), vh_args]),
+            None
+        ),
+        head(body),
+        nth(1, vh),
+        tail(body),
+        nth(2, vh)
+    ]
+}
+
+/// Dual-width elementwise `f64` map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
+/// materializes the scalar operand once and the 4-lane limit L - 4 step (exact: the 2-lane conditions give L >= 2 step
+/// >= 0), then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the 4-lane loop (its broadcast in its own preheader,
+/// exit through `v.zeroupper`) or the 2-lane loop; both leave at most 3 or 1 iterations to the original scalar loop.
+/// Returns (new-fn . (vh2-name vh4-name)) or nil.
+pub fn xa_air_opt_lv_emit_map_dual(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Val, dk: Val, pr: Val, mdst: Val, msrcs: Val, conds: Val, ms: Val) -> Val {
+    let sc = xa_air_opt_lv_map_sc_op(spec[7]);
+    let msc = (if sc.is_none() { cons(None, ms) } else { xa_air_opt_loop_mat(sc, lp, fx, dk[2], ms, 0) });
+    if msc.is_none() {
+        None
+    } else {
+        let l4 = xa_air_opt_loop_emit(
+            tail(msc),
+            "lv_v4",
+            "i64",
+            "l.sub",
+            vec![pr[2], vec![sym("imm-i"), al_wrap((4 * iv[5]))]],
+            fx
+        );
+        let all = xa_air_opt_loop_all(conds, tail(l4), fx);
+        let nm = xa_air_opt_lv_u_dual_names(lp, fx, tail(all)[1]);
+        let dps = xa_air_opt_loop_param_vars(dk[1], None);
+        let pwf_idx = spec[6];
+        let vh_args = if (pwf_idx >= 0) {
+            xa_air_opt_lv_set_nth(dps, pwf_idx, vec![sym("imm-i"), 1], 0, None)
+        } else {
+            dps
+        };
+        let arm2 = xa_air_opt_lv_map_arm(fx, lp, iv, spec, 2, pr[1], head(msc), mdst, msrcs, nm[3], nm[5], None, vh_args, nm[7]);
+        let arm4 = xa_air_opt_lv_map_arm(fx, lp, iv, spec, 4, head(l4), head(msc), mdst, msrcs, nm[2], nm[4], nm[6], vh_args, nth(4, arm2));
+        let sel = xa_air_opt_lv_avx2_sel(nm[1], nm[2], nm[3], nth(4, arm4), fx);
+        let dblk = xa_air_opt_loop_disp_blk(
+            dk,
+            tail(all),
+            xa_air_mk_term(
+                "br",
+                vec![head(all), vec![sym("blk-ref"), nm[1], None], vec![sym("blk-ref"), lp[5], dps]],
+                None,
+                None
+            )
+        );
+        let vz = xa_air_opt_lv_avx2_vz(nm[6], lp[5], nth(5, arm4));
+        cons(
+            xa_air_opt_lv_avx2_eff(xa_air_opt_loop_assemble(
+                fn_,
+                fx,
+                lp,
+                HashMap::new(),
+                vec![
+                    dblk,
+                    head(sel),
+                    nth(1, arm4),
+                    nth(0, arm4),
+                    nth(2, arm4),
+                    vz,
+                    nth(1, arm2),
+                    nth(0, arm2),
+                    nth(2, arm2)
+                ],
+                dk[0]
+            )),
+            vec![nth(3, arm2), nth(3, arm4)]
+        )
+    }
+}
+
+/// The 2-lane (or single-width) map build of xa-air-opt-lv-emit-map-build: broadcasts any scalar operand, builds
+/// `vhdr`, `vbody`, optional `vexit`, and `dblk`.
+pub fn xa_air_opt_lv_emit_map_w2(fn_: Val, fx: Val, lp: Val, iv: Val, spec: Val, dk: Val, pr: Val, mdst: Val, msrcs: Val, conds: Val, ms: Val) -> Val {
     let ety = spec[0];
     let lanes = spec[3];
     let vty = vec![sym("vec"), ety, lanes];
@@ -2450,15 +2740,7 @@ pub fn xa_air_opt_lv_emit_i32_sumdot(fn_: Val, fx: Val, lp: Val, iv: Val, spec: 
     let dot_p = al_eq(spec[0], sym("dot"));
     let pr = xa_air_opt_lv_pre_range(lp, iv, fx, dk, 4);
     let msa = (if pr.is_none() { None } else { xa_air_opt_loop_mat(spec[1], lp, fx, am, pr[4], 0) });
-    let msb = if msa.is_none() {
-        None
-    } else {
-        if al_truthy(&(dot_p)) {
-            xa_air_opt_loop_mat(spec[2], lp, fx, am, tail(msa), 0)
-        } else {
-            cons(None, tail(msa))
-        }
-    };
+    let msb = (if msa.is_none() { None } else { (if al_truthy(&(dot_p)) { xa_air_opt_loop_mat(spec[2], lp, fx, am, tail(msa), 0) } else { cons(None, tail(msa)) }) });
     if msb.is_none() {
         None
     } else {
@@ -2839,11 +3121,7 @@ pub fn xa_air_opt_lv_match_int_mm(lp: Val, iv: Val, fx: Val) -> Val {
             } else {
                 xv
             };
-            let a_cmp = if al_truthy(&(xa_air_opt_loop_x_p(nth(1, b), pn, aval, fx))) {
-                nth(1, b)
-            } else {
-                (if al_truthy(&(xa_air_opt_loop_x_p(nth(2, b), pn, aval, fx))) { nth(2, b) } else { None })
-            };
+            let a_cmp = (if al_truthy(&(xa_air_opt_loop_x_p(nth(1, b), pn, aval, fx))) { nth(1, b) } else { (if al_truthy(&(xa_air_opt_loop_x_p(nth(2, b), pn, aval, fx))) { nth(2, b) } else { None }) });
             let dir = if (xb.is_none() || a_cmp.is_none()) {
                 None
             } else {
@@ -2920,15 +3198,7 @@ pub fn xa_air_opt_lv_match_i64_mm_chk61(tblk: Val, lp: Val, iv: Val, fx: Val) ->
                     (xa_air_opt_loop_def_args(nth(3, b), fx) == vec![sh_op])))) {
                 None
             } else {
-                let a_cmp = if al_truthy(&(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), true, fx))) {
-                    nth(1, b)
-                } else {
-                    if al_truthy(&(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), true, fx))) {
-                        nth(2, b)
-                    } else {
-                        None
-                    }
-                };
+                let a_cmp = (if al_truthy(&(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), true, fx))) { nth(1, b) } else { (if al_truthy(&(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), true, fx))) { nth(2, b) } else { None }) });
                 let dir = if a_cmp.is_none() {
                     None
                 } else {
@@ -2989,15 +3259,7 @@ pub fn xa_air_opt_lv_match_i64_mm_chk61(tblk: Val, lp: Val, iv: Val, fx: Val) ->
                     (!(nth(3, b) == vec![sym("var"), nth(0, head(jps))]))) {
                     None
                 } else {
-                    let a_cmp = if al_truthy(&(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), true, fx))) {
-                        nth(1, b)
-                    } else {
-                        if al_truthy(&(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), true, fx))) {
-                            nth(2, b)
-                        } else {
-                            None
-                        }
-                    };
+                    let a_cmp = (if al_truthy(&(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), true, fx))) { nth(1, b) } else { (if al_truthy(&(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), true, fx))) { nth(2, b) } else { None }) });
                     let dir = if a_cmp.is_none() {
                         None
                     } else {
@@ -4439,11 +4701,23 @@ pub fn xa_air_opt_lv_try_hdrs(hdrs: Val, fn_: Val, fx: Val, done: Val) -> Val {
             } else if (r.is_none() || (!al_truthy(&(xa_air_opt_loop_fn_ok_p(head(r)))))) {
                 xa_air_opt_lv_try_hdrs(tail(hdrs), fn_, fx, map_put(done, key, true))
             } else {
-                let vh = tail(r);
-                let d1 = map_put(map_put(map_put(map_put(done, key, true), concat("vec:", vh), true), concat("lsr:", vh), true), concat("unroll:", vh), true);
-                vec![head(r), d1, true]
+                vec![
+                    head(r),
+                    xa_air_opt_lv_done_vhs(map_put(done, key, true), (if pairp(tail(r)) { tail(r) } else { vec![tail(r)] })),
+                    true
+                ]
             }
         }
+    }
+}
+
+/// `done` with the vectorization, strength-reduction and unrolling keys of every new vector header name of `vhs` set,
+/// so later phases leave the vector loops (both arms of a dual-width rewrite) alone.
+pub fn xa_air_opt_lv_done_vhs(done: Val, vhs: Val) -> Val {
+    if vhs.is_none() {
+        done
+    } else {
+        xa_air_opt_lv_done_vhs(map_put(map_put(map_put(done, concat("vec:", head(vhs)), true), concat("lsr:", head(vhs)), true), concat("unroll:", head(vhs)), true), tail(vhs))
     }
 }
 
@@ -4486,13 +4760,17 @@ pub fn xa_air_opt_lv_st_fn(name: Val, body: Val, back: Val) -> Val {
     concat("  (func ", name, " ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64)) -> (val)\n", "    (attrs (effects read write alloc move hp trap div) loop-opt)\n", "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64))\n", "      (jump (hdr d (i 0))))\n", "    (block hdr ((dv val ((kind f64-vec))) (i i64)) (attrs loop-header)\n", "      (= (c b1) (l.lt i n))\n", "      (br c body done))\n", "    (block body ()\n", body, "    (block st ()\n", "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n", "      (= (xm f64) (l.fmul xa k))\n", "      (l.storex (type f64) dv i (i 8) (i 11) xm)\n", "      (jump (lat dv)))\n", "    (block lat ((mv val ((kind f64-vec))))\n", "      (= (i2 i64) (l.add i (i 1)))\n", "      (jump ", back, "))\n", "    (block done ()\n", "      (ret dv)))\n")
 }
 
-/// Carried-`dst` map, cold-call map and second-value min/max checks over the transformed loop self-test module `m`:
-/// nil when all pass, else the failure list.
+/// Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map and second-value
+/// min/max checks over the transformed loop self-test module `m`: nil when all pass, else the failure list.
 pub fn xa_air_opt_lv_st_checks(m: Val) -> Val {
     xa_air_opt_licm_st_fails(
         vec![
             xa_air_opt_licm_st_check(
-                (xa_air_opt_loop_st_n(m, "lp_fcarry", "v.mul") == 1),
+                if (xa_air_opt_loop_st_n(m, "lp_fcarry", "v.mul") == 2) {
+                    xa_air_opt_lv_st_dual_ok(m, "lp_fcarry", 2, 1)
+                } else {
+                    None
+                },
                 "loop-vec-carried-map"
             ),
             xa_air_opt_licm_st_check(

@@ -586,7 +586,9 @@ def xa_be_x64_emit_cpuid_bit(leaf, subleaf, reg_id, mask, need_xgetbv, d0_xloc, 
     )(st2)
     return xa_be_x64_store_gpr(d0_xloc, 11, st3)
 
-# Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt).
+# Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt) by CPUID,
+# and `avx2-fma` (the vectorizer's 256-bit arm select) as one load of the cached startup flag `rt_has_avx2_fma` (AVX2 +
+# FMA + OS-enabled YMM state, see m4b_detect_cpu_features), which clobbers no register beyond the destination.
 def xa_be_x64_emit_cpu_has(d0_xloc, args, fr, st):
     a0 = (head(args) if pairp(args) else None)
     raw = (
@@ -595,7 +597,14 @@ def xa_be_x64_emit_cpu_has(d0_xloc, args, fr, st):
         else ""
     )
     dg = xa_be_x64_op_gpr_id(d0_xloc)
-    if al_equal(raw, "sse2"):
+    if al_equal(raw, "avx2-fma"):
+        if (dg >= 0):
+            return xa_be_x64_emit([16, dg, "rt_has_avx2_fma"], st)
+        else:
+            __th_1 = st
+            __th_2 = xa_be_x64_emit([16, 11, "rt_has_avx2_fma"], __th_1)
+            return xa_be_x64_store_gpr(d0_xloc, 11, __th_2)
+    elif al_equal(raw, "sse2"):
         return xa_be_x64_emit_cpuid_bit(1, 0, 2, 67108864, None, d0_xloc, fr, st)
     elif al_equal(raw, "sse4.2"):
         return xa_be_x64_emit_cpuid_bit(1, 0, 1, 1048576, None, d0_xloc, fr, st)
@@ -2281,6 +2290,11 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
                 return 172
             else:
                 return None
+        elif al_equal(opstr, "v.sub"):
+            if al_equal(ety, "f64"):
+                return 212
+            else:
+                return None
         elif al_equal(opstr, "v.mul"):
             if al_equal(ety, "f64"):
                 return 109
@@ -2288,6 +2302,11 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
                 return 124
             elif al_equal(ety, "i32"):
                 return 130
+            else:
+                return None
+        elif al_equal(opstr, "v.div"):
+            if al_equal(ety, "f64"):
+                return 213
             else:
                 return None
         elif al_equal(opstr, "v.cmpeq"):
@@ -2428,9 +2447,20 @@ def xa_be_x64_v_fast_broadcast(src_op, d0_xloc, d0_ty, loc_map, vmap, fr, st):
     elif (al_num_eq(tb, 32) and (al_equal(ety, "f64") or al_equal(ety, "f32"))):
         sx = xa_be_x64_v_op_xid(src_op, loc_map, vmap, fr)
         opc = (165 if al_equal(ety, "f64") else 166)
+        sl = (
+            xa_be_x64_vreg_loc(xa_air_v_op_arg1(src_op), loc_map, vmap, fr)
+            if al_eq(tag, sym("var"))
+            else None
+        )
         if (sx >= 0):
             return xa_be_x64_emit([opc, dx, sx], st)
+        elif (al_equal(ety, "f64") and pairp(sl) and al_eq(head(sl), sym("mem"))):
+            return xa_be_x64_emit([111, dx, 5, tail(sl)], st)
         elif al_eq(tag, sym("var")):
+            __th_1 = st
+            __th_2 = xa_be_x64_load_op_xmm(src_op, dx, loc_map, vmap, fr, None, __th_1)
+            return xa_be_x64_emit([opc, dx, dx], __th_2)
+        elif (al_equal(ety, "f64") and al_eq(tag, sym("imm-f"))):
             __th_1 = st
             __th_2 = xa_be_x64_load_op_xmm(src_op, dx, loc_map, vmap, fr, None, __th_1)
             return xa_be_x64_emit([opc, dx, dx], __th_2)

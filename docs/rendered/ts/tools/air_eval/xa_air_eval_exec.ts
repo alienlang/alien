@@ -2138,7 +2138,10 @@ export function xaireSimdReduceLoop(rop: string, ety: string, elems: XaaeAnyList
   }
 }
 
-/** Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2). */
+/**
+ * Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+ * sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+ */
 export function xaireCpuHasP(feat: string): boolean {
   const f = stringDowncase(feat);
   return (
@@ -2146,14 +2149,17 @@ export function xaireCpuHasP(feat: string): boolean {
     (
       al_equal(f, "fma") ||
       (
-        al_equal(f, "sse2") ||
+        al_equal(f, "avx2-fma") ||
         (
-          al_equal(f, "sse4.2") ||
+          al_equal(f, "sse2") ||
           (
-            al_equal(f, "lzcnt") ||
+            al_equal(f, "sse4.2") ||
             (
-              al_equal(f, "tzcnt") ||
-              (al_equal(f, "popcnt") || (al_equal(f, "bmi1") || al_equal(f, "bmi2")))
+              al_equal(f, "lzcnt") ||
+              (
+                al_equal(f, "tzcnt") ||
+                (al_equal(f, "popcnt") || (al_equal(f, "bmi1") || al_equal(f, "bmi2")))
+              )
             )
           )
         )

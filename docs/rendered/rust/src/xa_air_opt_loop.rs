@@ -2954,8 +2954,8 @@ pub fn xa_air_opt_loop_wdisp_names(blocks: Val, b: i64, nb: i64, m: Val) -> Val 
     }
 }
 
-/// True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
-/// the ownership probe), so it can go once nothing uses that result.
+/// True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+/// ownership probe or a CPU-feature query), so it can go once nothing uses that result.
 pub fn xa_air_opt_loop_dead_op_p(ins: Val) -> Val {
     let op = xa_air_opt_licm_opstr(xa_air_inst_op(ins));
     let k = xa_air_opt_licm_op_class(op);
@@ -2966,26 +2966,29 @@ pub fn xa_air_opt_loop_dead_op_p(ins: Val) -> Val {
             (
                 al_eq(k, sym("tc-load")) ||
                 (
-                    (op == "l.eq") ||
+                    (op == "l.cpu.has") ||
                     (
-                        (op == "l.ne") ||
+                        (op == "l.eq") ||
                         (
-                            (op == "l.lt") ||
+                            (op == "l.ne") ||
                             (
-                                (op == "l.le") ||
+                                (op == "l.lt") ||
                                 (
-                                    (op == "l.gt") ||
+                                    (op == "l.le") ||
                                     (
-                                        (op == "l.ge") ||
+                                        (op == "l.gt") ||
                                         (
-                                            (op == "l.ult") ||
+                                            (op == "l.ge") ||
                                             (
-                                                (op == "l.ule") ||
+                                                (op == "l.ult") ||
                                                 (
-                                                    (op == "l.ugt") ||
+                                                    (op == "l.ule") ||
                                                     (
-                                                        (op == "l.uge") ||
-                                                        ((op == "call.rt") && (xa_air_v_callee_name(xa_air_inst_args(ins)) == "rt_w1d_vec_writable"))
+                                                        (op == "l.ugt") ||
+                                                        (
+                                                            (op == "l.uge") ||
+                                                            ((op == "call.rt") && (xa_air_v_callee_name(xa_air_inst_args(ins)) == "rt_w1d_vec_writable"))
+                                                        )
                                                     )
                                                 )
                                             )
@@ -4136,7 +4139,14 @@ pub fn xa_air_opt_loop_selftest() -> Val {
                     "loop-nested-len-prop-bce"
                 ),
                 xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lp_rev", "l.ult") == 1), "loop-affine-rev-bce"),
-                xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub") == 1), "loop-vec-fsub"),
+                xa_air_opt_licm_st_check(
+                    if (xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub") == 2) {
+                        xa_air_opt_lv_st_dual_ok(m, "lp_fsub", 2, 1)
+                    } else {
+                        None
+                    },
+                    "loop-vec-fsub"
+                ),
                 xa_air_opt_licm_st_check(
                     xa_air_opt_loop_st_attr_novec(m0, "lp_bce", "no-loop-vec", "v.add"),
                     "loop-novec-red"
