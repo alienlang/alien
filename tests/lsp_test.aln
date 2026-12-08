@@ -871,11 +871,52 @@
          (check (cat "r169 distinct targets (" (str (length ts)) ")") (> (length ts) 15))
          (r169-check-refs ts 0 defs rmsgs))))
 
+;; Round 169: documentSymbol (and --oneshot-index) positions come from one sorted walk over the definition offsets
+;; (poss-map) instead of counting every range from its line start, which was quadratic for many definitions on one
+;; long line. Every range and selectionRange must still equal offset-to-pos of its offsets (UTF-16), children and
+;; multi-byte names on CR, CRLF and long lines included.
+(def- r169-sym-src () -> str
+  (cat "(def a () 1)(def é😀 () \"😀\")(struct S (x i64) (y str))(data D (A (v i64)) (B))(module m (export f) (def f () 3) (def g () 4))\r"
+       "(import result :as r)(def b () |😀|)\r\n(def c () 5)"))
+
+;; Range JSON of the byte span [a, b) in UTF-16 units.
+(def- r169-rng ((text str) (ls (vec i64)) (a i64) (b i64)) -> str
+  (let ((p (lsp/offset-to-pos text ls a 16))
+        (q (lsp/offset-to-pos text ls b 16)))
+    (cat "{\"start\":{\"line\":" (str (car p)) ",\"character\":" (str (cdr p)) "},\"end\":{\"line\":" (str (car q)) ",\"character\":"
+         (str (cdr q)) "}}")))
+
+;; Expected "range" and "selectionRange" JSON text of every named definition, children included.
+(def- r169-sym-exp ((text str) (ls (vec i64)) (ds (list lsp/Def)) (acc (list str))) -> (list str)
+  (if (null ds)
+    acc
+    (let* ((d (car ds))
+           (acc2 (if (= (len (lsp/def-name d)) 0)
+                   acc
+                   (cons (cat "\"range\":" (r169-rng text ls (lsp/def-s d) (lsp/def-e d)) ",\"selectionRange\":"
+                              (r169-rng text ls (lsp/def-ns d) (lsp/def-ne d)))
+                         acc))))
+      (r169-sym-exp text ls (cdr ds) (r169-sym-exp text ls (lsp/def-kids d) acc2)))))
+
+;; True when hay holds every expected text (label names the answer under test).
+(def- r169-all-has ((hay str) (xs (list str)) (label str)) -> bool
+  (or (null xs) (and (check (cat "r169 " label " has " (car xs)) (has-text hay (car xs))) (r169-all-has hay (cdr xs) label))))
+
+;; documentSymbol and oneshot-json ranges against offset-to-pos.
+(def- test-audit-opus-r169-syms () -> bool
+  (let* ((text (r169-sym-src))
+         (exp (r169-sym-exp text (lsp/line-starts text) (lsp/index-defs (lsp/index-source text)) nil))
+         (msgs (run-msgs (cat (init "{}") (open-doc "file:///w/s169.aln" text)
+                              (req 2 "textDocument/documentSymbol" "{\"textDocument\":{\"uri\":\"file:///w/s169.aln\"}}")))))
+    (and (check (cat "r169 named definitions (" (str (length exp)) ")") (>= (length exp) 12))
+         (r169-all-has (answer msgs 2) exp "documentSymbol")
+         (r169-all-has (lsp/oneshot-json "file:///w/s169.aln" text) exp "oneshot-index"))))
+
 ;; Pure suite entry.
 (def main () -> str
   (if (and (test-json) (test-framing) (test-positions) (test-uris) (test-reader) (test-index) (test-protocol) (test-features)
            (test-diagnostics) (test-formatting) (test-api-docs) (test-review) (test-audit-r33) (test-audit-r39) (test-audit-r39-scope)
-           (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169)
+           (test-audit-rev4-r39) (test-audit-sol2-r65) (test-audit-opus-r169) (test-audit-opus-r169-syms)
            (check-eq "check argv"
                      "alien --json --lib-dir /l --strict-types --caps none --file /f.aln --emit-air --out /dev/null"
                      (string-join (lsp/check-argv "alien" "/l" "/f.aln" t "none") " ")))

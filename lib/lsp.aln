@@ -1580,17 +1580,10 @@
   ;; Locations of tokens of d (from i, within [lo, hi]) resolving to key, bound by one scope walk: linear time.
   (def- refs-in ((srv Server) (d Doc) (key str) (name str) (qual str) (lo i64) (hi i64) (i i64) (acc (list Json))) -> (list Json)
     (let* ((idx (doc-idx d))
-           (cs (ref-cands (index-toks idx) name qual lo hi i nil))
-           (q (let ((k (string-find name "/" 0))) (and (fx> k 0) (fx< k (fx- (len name) 1))))))
+           (cs (span-cands (index-toks idx) tok-text tok-s name qual lo hi i nil)))
       (refs-keep srv d key name (res-key (resolve srv d name -1)) cs (span-poss (doc-text d) (doc-ls d) cs tok-s tok-e (server-enc srv))
-        (if q nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) name cs tok-s)) acc)))
-
-  ;; Tokens from index i within [lo, hi] spelled name or ending in qual (alias/name), in order.
-  (def- ref-cands ((toks (vec Tok)) (name str) (qual str) (lo i64) (hi i64) (i i64) (acc (list Tok))) -> (list Tok)
-    (if (or (fx>= i (len toks)) (fx> (tok-s (at toks i)) hi))
-      (reverse acc)
-      (ref-cands toks name qual lo hi (fx+ i 1)
-        (let ((tk (at toks i))) (if (and (fx>= (tok-s tk) lo) (or (equal (tok-text tk) name) (ends-with (tok-text tk) qual))) (cons tk acc) acc)))))
+        (if (qual-name-p name) nil
+          (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) name cs tok-s)) acc)))
 
   ;; Prepends the candidates resolving to key: a name takes its walked binder or else gk, others go through resolve.
   (def- refs-keep ((srv Server) (d Doc) (key str) (name str) (gk str) (cs (list Tok)) (ps (list (pair (pair i64 i64) (pair i64 i64))))
@@ -1745,26 +1738,33 @@
                                      "items" (JArr (cand-items cs (range-json text (doc-ls d) ps off (server-enc srv)) limit nil))))))
         (_ (st-resp srv id (json-obj "isIncomplete" (JBool nil) "items" (JArr nil)))))))
 
-  ;; DocumentSymbol of a definition and its children.
-  (def- doc-symbol ((text str) (ls (vec i64)) (enc i64) (d Def)) -> Json
+  ;; Positions of every range offset of a definition tree (imports fall back to pm-pos counting).
+  (def- def-pm ((text str) (ls (vec i64)) (enc i64) (ds (list Def))) -> (map i64 (pair i64 i64))
+    (poss-map text ls enc (flat-defs ds nil) (list def-s def-e def-ns def-ne)))
+
+  ;; DocumentSymbol of a definition and its children (positions from pm, see poss-map).
+  (def- doc-symbol ((text str) (ls (vec i64)) (enc i64) (pm (map i64 (pair i64 i64))) (d Def)) -> Json
     (jo (append (list (kv "name" (JStr (def-name d))) (kv "detail" (JStr (clip (def-sig d) 200))) (kv "kind" (JInt (def-sk d)))
-                      (kv "range" (range-json text ls (def-s d) (def-e d) enc))
-                      (kv "selectionRange" (range-json text ls (def-ns d) (def-ne d) enc)))
-                (if (null (def-kids d)) nil (list (kv "children" (JArr (doc-symbols text ls enc (def-kids d) nil))))))))
+                      (kv "range" (json-obj "start" (pos-json (pm-pos pm text ls (def-s d) enc))
+                                            "end" (pos-json (pm-pos pm text ls (def-e d) enc))))
+                      (kv "selectionRange" (json-obj "start" (pos-json (pm-pos pm text ls (def-ns d) enc))
+                                                     "end" (pos-json (pm-pos pm text ls (def-ne d) enc)))))
+                (if (null (def-kids d)) nil (list (kv "children" (JArr (doc-symbols text ls enc pm (def-kids d) nil))))))))
 
   ;; DocumentSymbols of definitions with non-empty names.
-  (def- doc-symbols ((text str) (ls (vec i64)) (enc i64) (ds (list Def)) (acc (list Json))) -> (list Json)
+  (def- doc-symbols ((text str) (ls (vec i64)) (enc i64) (pm (map i64 (pair i64 i64))) (ds (list Def)) (acc (list Json))) -> (list Json)
     (cond
       ((null ds) (reverse acc))
-      ((fx= (len (def-name (car ds))) 0) (doc-symbols text ls enc (cdr ds) acc))
-      (t (doc-symbols text ls enc (cdr ds) (cons (doc-symbol text ls enc (car ds)) acc)))))
+      ((fx= (len (def-name (car ds))) 0) (doc-symbols text ls enc pm (cdr ds) acc))
+      (t (doc-symbols text ls enc pm (cdr ds) (cons (doc-symbol text ls enc pm (car ds)) acc)))))
 
   ;; textDocument/documentSymbol.
   (def- on-doc-symbol ((srv Server) (id Json) (p Json)) -> Step
     (if (not (json-str-p (jget (jmember p "textDocument") "uri")))
       (st-err srv id -32602 "Invalid params: expected textDocument.uri")
       (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
-        ((r/Some d) (st-resp srv id (JArr (doc-symbols (doc-text d) (doc-ls d) (server-enc srv) (index-defs (doc-idx d)) nil))))
+        ((r/Some d) (let ((ds (index-defs (doc-idx d))) (enc (server-enc srv)))
+                      (st-resp srv id (JArr (doc-symbols (doc-text d) (doc-ls d) enc (def-pm (doc-text d) (doc-ls d) enc ds) ds nil)))))
         (_ (st-resp srv id (JNull))))))
 
   ;; Flattens a definition tree (children after parents), skipping imports.
@@ -1983,7 +1983,7 @@
                   "readerAgrees" (JBool (fx= (len (index-agree idx)) 0))
                   "module" (JStr (index-mod idx))
                   "imports" (JArr (imports-json (index-imps idx) nil))
-                  "symbols" (JArr (doc-symbols text ls 16 (index-defs idx) nil))))))
+                  "symbols" (JArr (doc-symbols text ls 16 (def-pm text ls 16 (index-defs idx)) (index-defs idx) nil))))))
 
   ;; Import summaries.
   (def- imports-json ((imps (list Imp)) (acc (list Json))) -> (list Json)
