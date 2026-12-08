@@ -906,6 +906,8 @@
         nil "xa-cli-main" "M10_GPU_PLAN_UNIFY_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_formal_gpu_proofs_test" "tests/ml/m10_formal_gpu_proofs_test.aln"
         nil "M10_FORMAL_GPU_PROOFS_ALL_PASSED" (ml-modes))
+      (run-modes repo-dir alien "cuda_mem_plan_test" "tests/ml/cuda_mem_plan_test.aln"
+        (list "--caps" "none") "CUDA_MEM_PLAN_PASSED" (ml-modes))
       (run-modes repo-dir alien "m10_ptx_hygiene_test" "tests/ml/m10_ptx_hygiene_test.aln"
         nil "M10_PTX_HYGIENE_ALL_PASSED" (ml-modes))
       (run-modes-entry repo-dir alien "m10_cuda_fuse_test" "tests/ml/m10_cuda_fuse_test.aln"

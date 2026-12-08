@@ -8,6 +8,7 @@
 (import ml.verify_checkpoint :as vck)
 (import ml.verify_tbe_hstu :as vth)
 (import ml.cuda_mem_plan :as cmp)
+(import ml.cuda_mem_slots :as slots)
 (import ml.cuda_checkpoint :as cck)
 (import ml.tensor :as ten)
 (import ml.ops :as ops)
@@ -93,6 +94,12 @@
     (assert-eq "cuda_mem_plan elided op count matches mp-reuse-ops-ok"
                (len new-ops) (vmp/mp-reuse-ops-ok (len batch) (fx- (len batch) (len new-ops))))
     t))
+
+;; The CUDA facade must call the same pure planner without dropping its existing helpers.
+(def- test-slot-planner-facade () -> bool
+  (let ((lifetimes (list (slots/make-tensorlifetime 16 0 0) (slots/make-tensorlifetime 8 1 1))))
+    (assert-eq "memory planner facade uses the pure implementation"
+      (slots/mem-plan-reuse-slots lifetimes) (cmp/mem-plan-reuse-slots lifetimes))))
 
 ;; ---------------------------------------------------------------------------
 ;; Gate 2: verify_checkpoint (16 Lean 4 theorems) <-> cuda_checkpoint live parity
@@ -267,6 +274,7 @@
 ;; Run all 3 pure M10 formal verification parity gates.
 (def main () -> str
   (test-gate1-mem-plan)
+  (test-slot-planner-facade)
   (test-gate2-checkpoint)
   (test-gate3-tbe-hstu)
   "M10_FORMAL_GPU_PROOFS_ALL_PASSED")
