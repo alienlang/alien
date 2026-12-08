@@ -661,19 +661,14 @@
          (let ((subj (if (null bpv) nil (ctrl/preverified-subject bpv))))
            (make-admit (rate-rejection r req env subj nil) bpv has-ct))))))
 
-  ;; Run the required controller pipeline. A failed action cannot strand a socket or a drain admission.
+  ;; Run the required controller pipeline. A failed action cannot strand a socket or a drain admission. The
+  ;; 'epoch-checked-all controller looks up every cookie session, anonymous ones included, so a revoked anonymous
+  ;; SID is refused on mutations and replaced on safe requests before any action runs.
   (def- dispatch-action ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (entropy mvc/MvcEntropy) (nonce str) (ad Admit))
       -> wt/WebResp (!io !actors !try !fs-ro !fs)
     (ctrl/mvc-dispatch-pure-pre-checked-ct (runtime-ctrl r) (runtime-routes r) req env entropy nonce (admit-pv ad) (admit-has-ct ad)
       (lambda ((s mvc/SessionData)) -> (res/Result mvc/AuthUser wt/WebErr) (lookup-user r s (wt/reqenv-now-unix env)))
-      (lambda ((id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp
-        (let ((s (mvc/mvcctx-session ctx)))
-          (if (and (eq (mvc/routepolicy-auth-mode (mvc/mvcctx-policy ctx)) 'session)
-                   (fx= (mvc/sessiondata-uid s) 0) (not (mw/csrf-safe-method-p (mvc/mvcctx-effective-method ctx))))
-            (match (lookup-user r s (wt/reqenv-now-unix env))
-              ((res/Ok _) (funcall action (runtime-services r) id ctx))
-              ((res/Err err) (mvc/mvc-resp-of (web-error err))))
-            (funcall action (runtime-services r) id ctx))))))
+      (lambda ((id i64) (ctx mvc/MvcCtx)) -> mvc/MvcResp (funcall action (runtime-services r) id ctx))))
 
   ;; Dispatch finite endpoints (the live SSE path is owned by the socket dispatcher).
   (def- finite-response ((action (fn (MvcServices i64 mvc/MvcCtx) mvc/MvcResp (!io !actors !try !fs-ro !fs))) (r Runtime) (req wt/WebReq) (env wt/ReqEnv) (entropy mvc/MvcEntropy) (nonce str) (ad Admit))
@@ -1358,7 +1353,7 @@
     (let* ((id (bootkey-id k)) (tls (trc/mvc-origin-https-p origin))
            (cookie (mw/make-cookiecfg "sid" id (put (map) id (bootkey-cookie-key k)) host tls 3600 "Lax"))
            (session (sess/make-sessioncfg cookie (bootkey-csrf-key k) origin 86400))
-           (ctrl-cfg (ctrl/make-mvcdispatchcfg session 'epoch-checked (mvcappcfg-jwt cfg)))
+           (ctrl-cfg (ctrl/make-mvcdispatchcfg session 'epoch-checked-all (mvcappcfg-jwt cfg)))
            (rate (preflight-rate p))
            (nshards (let ((na (mvcappcfg-acceptors cfg))) (if (fx< na 1) 1 na)))
            (drains (start-drain-shards 0 nshards nil))
@@ -1664,7 +1659,7 @@
            (id (bootkey-id k)) (tls (trc/mvc-origin-https-p origin))
            (cookie (mw/make-cookiecfg "sid" id (put (map) id (bootkey-cookie-key k)) host tls 3600 "Lax"))
            (session (sess/make-sessioncfg cookie (bootkey-csrf-key k) origin 86400))
-           (ctrl-cfg (ctrl/make-mvcdispatchcfg session 'epoch-checked (mvcappcfg-jwt cfg))))
+           (ctrl-cfg (ctrl/make-mvcdispatchcfg session 'epoch-checked-all (mvcappcfg-jwt cfg))))
       (make-boundoriginrt ctrl-cfg host origin tls)))
 
   ;; Assemble immutable Runtime from BootDeferred and BoundOriginRt, rebuilding MvcServices.bind from post-bind facts.
