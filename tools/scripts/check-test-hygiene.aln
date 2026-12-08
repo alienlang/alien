@@ -177,14 +177,22 @@
       (let ((q2 (string-find text "\"" (fx+ q1 1))))
         (if (fx< q2 0) (reverse acc) (mlm-quoted text (fx+ q2 1) (cons (sub text (fx+ q1 1) q2) acc)))))))
 
-;; The quoted strings of one top-level definition: from `head` to the next blank line (nil when absent).
-(def- mlm-def-strings ((text str) (head str)) -> (list str)
+;; The (start . end) of one top-level definition: from `head` to the next blank line; (-1 . -1) when absent.
+(def- mlm-def-span ((text str) (head str)) -> (pair i64 i64)
   (let ((at (string-find text head 0)))
     (if (fx< at 0)
-      nil
-      (let* ((end (string-find text "\n\n" at))
-             (body (sub text at (if (fx< end 0) (len text) end))))
-        (mlm-quoted body 0 nil)))))
+      (cons -1 -1)
+      (let ((end (string-find text "\n\n" at))) (cons at (if (fx< end 0) (len text) end))))))
+
+;; The quoted strings of one top-level definition (nil when absent).
+(def- mlm-def-strings ((text str) (head str)) -> (list str)
+  (let ((sp (mlm-def-span text head)))
+    (if (fx< (car sp) 0) nil (mlm-quoted (sub text (car sp) (cdr sp)) 0 nil))))
+
+;; The text without one top-level definition.
+(def- mlm-without ((text str) (head str)) -> str
+  (let ((sp (mlm-def-span text head)))
+    (if (fx< (car sp) 0) text (cat (sub text 0 (car sp)) (sub text (cdr sp) (len text))))))
 
 ;; The (suite . script) pairs of the runner's suite-script definition.
 (def- mlm-script-pairs ((xs (list str))) -> (list (pair str str))
@@ -231,12 +239,39 @@
              (q (string-find text "\"" start)))
         (if (fx< q 0) acc (mlm-includes text q (cons (cat "tests/ml_mobile/" (sub text start q)) acc)))))))
 
-;; Every file a script suite uses: its own path, the tree paths it quotes, the modules it imports and the
-;; headers its C inputs include.
+;; Every file a script suite uses: its own path, the tree paths of its suite-inputs table (the only place a
+;; suite may name them), the modules it imports and the headers its tabled C files include.
 (def- mlm-suite-inputs ((root str) (script str)) -> (list str) !fs-ro
   (let* ((text (read-file (sh/path-join root script)))
-         (quoted (mlm-tree-paths (mlm-quoted text 0 nil))))
-    (cons script (append quoted (append (mlm-imports text 0 nil) (mlm-headers root quoted nil))))))
+         (tabled (mlm-tree-paths (mlm-def-strings text "(def- suite-inputs"))))
+    (cons script (append tabled (append (mlm-imports text 0 nil) (mlm-headers root tabled nil))))))
+
+;; The group keys of a suite-inputs table (its quoted strings that are not paths).
+(def- mlm-group-keys ((xs (list str))) -> (list str)
+  (cond
+    ((null xs) nil)
+    ((s/contains (car xs) "/") (mlm-group-keys (cdr xs)))
+    (t (cons (car xs) (mlm-group-keys (cdr xs))))))
+
+;; A script suite's structure: it has a suite-inputs table, every group of the table is used through
+;; (inputs-of "group"), and no tests/ml_mobile or lib/ml_mobile path is quoted outside the table, so a file
+;; only mentioned somewhere cannot pass as wired. Returns the failure count.
+(def- mlm-script-structure ((root str) (script str)) -> i64 (!io !fs-ro)
+  (let* ((text (read-file (sh/path-join root script)))
+         (table (mlm-def-strings text "(def- suite-inputs"))
+         (outside (mlm-without text "(def- suite-inputs"))
+         (stray (mlm-tree-paths (mlm-quoted outside 0 nil))))
+    (fx+ (if (null table) (mlm-fail (cat script ": no suite-inputs table")) 0)
+         (fx+ (mlm-unused-groups script outside (mlm-group-keys table))
+              (mlm-missing-list stray nil (cat script ": quotes a test path outside suite-inputs: "))))))
+
+;; Count the groups never used through inputs-of, printing each.
+(def- mlm-unused-groups ((script str) (outside str) (keys (list str))) -> i64 !io
+  (cond
+    ((null keys) 0)
+    ((s/contains outside (cat "(inputs-of \"" (car keys) "\")")) (mlm-unused-groups script outside (cdr keys)))
+    (t (fx+ (mlm-fail (cat script ": input group '" (car keys) "' is never used"))
+            (mlm-unused-groups script outside (cdr keys))))))
 
 ;; Count the strings of `xs` absent from the list `ys`, printing each with `label`.
 (def- mlm-missing-list ((xs (list str)) (ys (list str)) (label str)) -> i64 !io
@@ -308,12 +343,14 @@
      (cons (car (car rows)) (mlm-paths-of (cdr rows) id)))
     (t (mlm-paths-of (cdr rows) id))))
 
-;; Reverse direction: every file a script suite uses must be mapped to that suite. Returns the failure count.
+;; Reverse direction: every file a script suite uses must be mapped to that suite, and the script must keep
+;; its structure. Returns the failure count.
 (def- mlm-scripts-listed ((root str) (rows (list (list str))) (ps (list (pair str str)))) -> i64 (!io !fs-ro)
   (if (null ps)
     0
-    (fx+ (mlm-missing-list (mlm-suite-inputs root (cdr (car ps))) (mlm-paths-of rows (car (car ps)))
-                           (cat "suite '" (car (car ps)) "' uses a file the manifest does not map to it: "))
+    (fx+ (fx+ (mlm-missing-list (mlm-suite-inputs root (cdr (car ps))) (mlm-paths-of rows (car (car ps)))
+                                (cat "suite '" (car (car ps)) "' uses a file the manifest does not map to it: "))
+              (mlm-script-structure root (cdr (car ps))))
          (mlm-scripts-listed root rows (cdr ps)))))
 
 ;; The ml_mobile manifest audit (design Section 10.2): every file under tests/ml_mobile/ and lib/ml_mobile/
