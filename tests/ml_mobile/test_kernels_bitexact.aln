@@ -727,6 +727,43 @@
                           (a64-tiers) nil)
            (run-a64-opts cl lld qemu (cdr opts) dir vec-path)))))
 
+;; The vector file through the shipped archive itself: make ml-mobile-runtime builds libampk.a with the compiler
+;; the environment names (CC, as a consumer would), the harness links against it, and every native tier runs.
+;; Returns the failure count, or a skip mark without make or a compiler.
+(def- run-archive-vectors ((dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((mk (sh/which "make")) (cc (sh/which (car (s/split-ws (or (sh/getenv "CC") "cc"))))) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+    (cond
+      ((or (null mk) (null cc) (null cl)) (skip "bit-exact kernels through libampk.a: make or a C compiler not found"))
+      (t (let* ((lib-dir (cat dir "/archive"))
+                (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") ""))
+                (bin (cat dir "/harness-archive"))
+                (c (if (fx= (at b 0) 0)
+                     (sh/exec-cmd (cons cl (append (base-flags) (append (list "-O2") (append (host-isa nil) (append (inputs-of "harness-hosted")
+                                                                                                         (list (cat lib-dir "/libampk.a") "-o" bin)))))) "")
+                     b)))
+           (run-native-tiers "through libampk.a" c bin vec-path (native-tiers)))))))
+
+;; A clang that targets wasm32: $WASM_CC, else clang on PATH, else the system clang, each proven by compiling an
+;; empty unit for wasm32-unknown-unknown (Apple's clang has no WebAssembly target); nil when none does.
+(def- find-wasm-clang ((dir str)) -> (? str) (!io !fs !fs-ro !exec)
+  (let* ((env (sh/getenv "WASM_CC"))
+         (cands (append (if (and (stringp env) (sh/exec-p env)) (list env) nil)
+                        (append (opt-list (sh/which "clang")) (opt-list (sh/sys-which "clang")))))
+         (probe (cat dir "/wasm-probe.c")))
+    (write-file probe "int ampk_wasm_probe;\n")
+    (first-wasm-clang cands probe (cat probe ".o"))))
+
+;; A one-element list of a present path, else nil.
+(def- opt-list ((p (? str))) -> (list str)
+  (if (null p) nil (list p)))
+
+;; The first candidate that compiles the probe for wasm32.
+(def- first-wasm-clang ((cands (list str)) (probe str) (obj str)) -> (? str) (!io !exec)
+  (cond
+    ((null cands) nil)
+    ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj) "") 0) 0) (car cands))
+    (t (first-wasm-clang (cdr cands) probe obj))))
+
 ;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
 (def- find-wasm-ld () -> (? str) (!fs-ro !exec)
   (let ((env (sh/getenv "WASM_LD")))
@@ -759,10 +796,10 @@
                                     (car objs))) ""))))
 
 ;; The scalar tier compiled to wasm32 over every vector record, under node and under bun, at each level.
-(def- run-wasm ((opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (ld (find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
+(def- run-wasm ((opts (list str)) (dir str) (vec-path (pair str str))) -> i64 (!io !fs !fs-ro !exec)
+  (let ((cl (find-wasm-clang dir)) (ld (find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (skip "bit-exact kernels wasm32: clang not found"))
+      ((null cl) (skip "bit-exact kernels wasm32: no clang that targets wasm32 (set WASM_CC)"))
       ((null ld) (skip "bit-exact kernels wasm32: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
       (t (fx+ (fx+ (if (null nd) (skip "bit-exact kernels wasm32 under node: node not found") 0)
                    (if (null bn) (skip "bit-exact kernels wasm32 under bun: bun not found") 0))
@@ -819,7 +856,8 @@
   (let* ((args (cdr (sys-argv)))
          (full (and (pairp args) (equal (car args) "--full")))
          (rest (if (and (pairp args) (or (equal (car args) "--full") (equal (car args) "--fast"))) (cdr args) args))
-         (dir (if (null rest) "/tmp/ampk-kernels" (car rest)))
+         (dir0 (if (null rest) "/tmp/ampk-kernels" (car rest)))
+         (dir (if (s/starts-with dir0 "/") dir0 (sh/path-join (sh/cwd) dir0)))
          (opts (opt-levels full))
          (_ (sh/mkdir-p dir))
          (vfile (cat dir "/kernel_vectors.txt"))
@@ -837,7 +875,7 @@
                   (fx+ (run-negatives hb dir (bad-vectors) 0) (run-nul-negative hb dir)))))
          (fails (fx+ (fx+ ref-fails native)
                      (fx+ (fx+ neg (run-hostile-native dir vec-path))
-                          (fx+ (fx+ (run-sanitized dir vec-path) (run-wasm opts dir vec-path))
+                          (fx+ (fx+ (fx+ (run-sanitized dir vec-path) (run-archive-vectors dir vec-path)) (run-wasm opts dir vec-path))
                                (fx+ (run-ubsan-trap dir vec-path) (run-aarch64 opts dir vec-path)))))))
     (cond
       ((not (fx= (fxand fails 1048575) 0))
