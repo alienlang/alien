@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 131 fns, 0 structs | 8 effectful]
+// [Alien pure view (go) | 133 fns, 0 structs | 8 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2408,10 +2408,11 @@ func xaM4bFnJtbls(insts any, jtblM any, seen any, acc any) any {
 	}
 }
 
-// Format exact streamed user IR lists `user-irs` as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls)`.
-func xaM4bFmtUserMirIrs(irs any, jtblM any, acc any) any {
+// Build `fn-lbl -> normalized-insts` map across streamed `user-irs` for 1-to-1 `lfuncs`-ordered `--image` dumps.
+// local
+func xaM4bIrsByLbl(irs any, acc any) any {
 	if (irs == nil) {
-		return xaJoinRev(alCons(")\n", acc))
+		return acc
 	} else {
 		ninsts := xaNormInsts(alHead(irs))
 		flbl := func() any {
@@ -2424,26 +2425,51 @@ func xaM4bFmtUserMirIrs(irs any, jtblM any, acc any) any {
 				return ""
 			}
 		}()
-		ngc := xaM4bIrMaxGcSlots(ninsts, 0)
-		jts := xaM4bFnJtbls(ninsts, jtblM, map[any]any{}, nil)
-		return xaM4bFmtUserMirIrs(
+		return xaM4bIrsByLbl(
 			alTail(irs),
+			func() any { if alEqual(flbl, "") { return acc }; return alPut(acc, flbl, ninsts) }(),
+		)
+	}
+}
+
+// Tail loop formatting `lfuncs` in AIR-L order using `ir-m` (`fn-lbl -> ninsts`) and `jtbl-m` with `(ev 1 ...)` evidence.
+// local
+func xaM4bFmtLfuncsMir(lfuncs any, fnLblMap any, irM any, jtblM any, mdata any, acc any) any {
+	if (lfuncs == nil) {
+		return xaJoinRev(alCons(")\n", acc))
+	} else {
+		afn := alHead(lfuncs)
+		flbl := xaBeX64FnLbl(xaAirFnName(afn), fnLblMap)
+		ninsts := func() any { if alHas(irM, flbl) { return alGet(irM, flbl) }; return nil }()
+		return xaM4bFmtLfuncsMir(
+			alTail(lfuncs),
+			fnLblMap,
+			irM,
 			jtblM,
+			mdata,
 			func() any {
-				if alEqual(flbl, "") {
+				if (ninsts == nil) {
 					return acc
 				} else {
+					ngc := xaM4bIrMaxGcSlots(ninsts, 0)
+					jts := xaM4bFnJtbls(ninsts, jtblM, map[any]any{}, nil)
+					evS := xaBeX64Tier2DumpEvData(afn, ninsts, mdata)
 					return alCons(xaCat5(
 						"(",
 						xaIrSexpEsc(flbl),
 						xaCat3(" ", alStr(ngc), " 0 nil\n"),
 						xaIrSexpList(ninsts),
-						xaCat3(" ", xaDumpAirMirJtblsSexp(jts), ")\n"),
+						xaCat4(" ", xaDumpAirMirJtblsSexp(jts), evS, ")\n"),
 					), acc)
 				}
 			}(),
 		)
 	}
+}
+
+// Format exact streamed user IR lists `user-irs` in `lfuncs` order as `USER-MIR` entries `(flbl meta-ngc 0 nil ninsts jtbls ev)`.
+func xaM4bFmtUserMirIrs(irs any, lfuncs any, fnLblMap any, jtblM any, mdata any, acc any) any {
+	return xaM4bFmtLfuncsMir(lfuncs, fnLblMap, xaM4bIrsByLbl(irs, map[any]any{}), jtblM, mdata, acc)
 }
 
 // Record one code edge `(kd . tnm)` from `snm` into `em` if `lbl` resolves to a tiled code item in `items-v`.

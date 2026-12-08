@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 108 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -55,6 +55,7 @@ func alEqual(a, b any) bool { // structural equality
 	}
 }
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
+func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
 func alAt(v any, i int64) any {
 	switch x := v.(type) {
@@ -3259,25 +3260,791 @@ func xaBeX64VsfInsts(insts any, i any, n any, fm any, acc any) any {
 	}
 }
 
+// Maximum Tier-2 outgoing slot count across all instructions of block `insts` from `i` to `n`.
+func xaBeX64Tier2MaxInsts(insts any, i any, n any, tgt any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		m := func() any { if (alEqual(op, "call") || alEqual(op, "call.u")) { return xaAirIntTier2Count(xaAirIntCallLayout(ins, tgt)) }; return 0 }()
+		return xaBeX64Tier2MaxInsts(
+			insts,
+			alWrap((i + 1)),
+			n,
+			tgt,
+			func() any { if (m > acc) { return m }; return acc }(),
+		)
+	}
+}
+
+// Maximum Tier-2 outgoing slot count across all blocks of `blks` from `b` to `nb`.
+func xaBeX64Tier2MaxBlks(blks any, b any, nb any, tgt any, acc any) any {
+	if (b >= nb) {
+		return acc
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blks, b))
+		acc1 := xaBeX64Tier2MaxInsts(insts, 0, alLen(insts), tgt, acc)
+		return xaBeX64Tier2MaxBlks(blks, alWrap((b + 1)), nb, tgt, acc1)
+	}
+}
+
+// Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x` under `tgt`.
+func xaBeX64Tier2OutBytesTgt(x any, tgt any) any {
+	if ((!(pairp(x) && alEq(alHead(x), alSym("air-fn")))) || alTruthy(xaAirIntWin64P(tgt))) {
+		return 0
+	} else {
+		blks := xaAirFnBlocks(x)
+		return xaAirIntTier2Bytes(xaBeX64Tier2MaxBlks(blks, 0, alLen(blks), tgt, 0))
+	}
+}
+
 // Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
-// rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+// rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`).
 func xaBeX64Tier2OutBytes(x any) any {
-	return 0
+	if (pairp(x) &&
+		alEq(alHead(x), alSym("air-fn")) &&
+		alTruthy(xaAirW13bEndsWithP(xaAirFnName(x), "_rmv6"))) {
+		return 0
+	} else {
+		return xaBeX64Tier2OutBytesTgt(x, xaAirRaTargetX64())
+	}
 }
 
-// True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+// True when x86-64 MIR list `xs` loads any incoming Tier-2 parameter from `[rbp + disp]` (`disp >= 16`).
+func xaBeX64IrHasTier2InP(xs any) any {
+	if (xs == nil) {
+		return nil
+	} else {
+		ins := alHead(xs)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
+		if (((op == 2) || (op == 95)) &&
+			pairp(alTail(ins)) &&
+			pairp(alTail(alTail(ins))) &&
+			pairp(alTail(alTail(alTail(ins)))) &&
+			(nth(2, ins) == 5) &&
+			(nth(3, ins) >= 16)) {
+			return true
+		} else {
+			return xaBeX64IrHasTier2InP(alTail(xs))
+		}
+	}
+}
+
+// True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters under `tgt` and must stay framed.
+func xaBeX64Tier2InPTgt(x any, tgt any) any {
+	if (pairp(x) && alEq(alHead(x), alSym("air-fn"))) {
+		return ((!alTruthy(xaAirIntWin64P(tgt))) && (xaAirIntTier2Count(xaAirIntFnLayout(x, tgt)) > 0))
+	} else if pairp(x) {
+		return xaBeX64IrHasTier2InP(x)
+	} else {
+		return nil
+	}
+}
+
+// True when `x` (an AIR function or its MIR list) has incoming Tier-2 parameters and so must stay framed.
 func xaBeX64Tier2InP(x any) any {
-	return nil
+	if (pairp(x) &&
+		alEq(alHead(x), alSym("air-fn")) &&
+		alTruthy(xaAirW13bEndsWithP(xaAirFnName(x), "_rmv6"))) {
+		return nil
+	} else {
+		return xaBeX64Tier2InPTgt(x, xaAirRaTargetX64())
+	}
 }
 
-// Root symbol of x86-64 MIR dumps: `xa-air-mir-dump` until W13-B switches to the `-v2` root with mandatory evidence.
+// Split entry parameters under a `raw-f64-v2` layout `lay` into `(reg-pairs extras has-extra-p t2-loads)`.
+func xaBeX64EntrySplitV2(params any, pos any, lay any, locMap any, vmap any, liveM any, target any, regPairs any, extras any, t2Loads any, hasEx any) any {
+	if (params == nil) {
+		return []any{reverse(regPairs), reverse(extras), hasEx, reverse(t2Loads)}
+	} else {
+		p := alHead(params)
+		pname := xaAirVParamName(p)
+		vid0 := xaAirRaVmapGet(vmap, pname)
+		vid := func() any { if (vid0 == nil) { return -1 }; return vid0 }()
+		liveP := alAnd((vid >= 0), func() any { return xaBeX64LiveVidP(liveM, vid) })
+		loc := func() any { if alTruthy(liveP) { return alGet(locMap, vid) }; return nil }()
+		slot := xaAirIntArgSlot(lay, pos)
+		kind := alHead(slot)
+		targs := xaAirRaTgtArgs(target)
+		if alEq(kind, alSym("gpr")) {
+			return xaBeX64EntrySplitV2(
+				alTail(params),
+				alWrap((pos + 1)),
+				lay,
+				locMap,
+				vmap,
+				liveM,
+				target,
+				func() any { if (loc == nil) { return regPairs }; return alCons(alCons(loc, nth(nth(1, slot), targs)), regPairs) }(),
+				extras,
+				t2Loads,
+				hasEx,
+			)
+		} else if alEq(kind, alSym("fp")) {
+			return xaBeX64EntrySplitV2(
+				alTail(params),
+				alWrap((pos + 1)),
+				lay,
+				locMap,
+				vmap,
+				liveM,
+				target,
+				func() any { if (loc == nil) { return regPairs }; return alCons(alCons(loc, nth(1, slot)), regPairs) }(),
+				extras,
+				t2Loads,
+				hasEx,
+			)
+		} else if alEq(kind, alSym("tier2")) {
+			return xaBeX64EntrySplitV2(
+				alTail(params),
+				alWrap((pos + 1)),
+				lay,
+				locMap,
+				vmap,
+				liveM,
+				target,
+				regPairs,
+				extras,
+				func() any { if (loc == nil) { return t2Loads }; return alCons(alCons(nth(1, slot), loc), t2Loads) }(),
+				hasEx,
+			)
+		} else if alEq(kind, alSym("extra")) {
+			return xaBeX64EntrySplitV2(
+				alTail(params),
+				alWrap((pos + 1)),
+				lay,
+				locMap,
+				vmap,
+				liveM,
+				target,
+				regPairs,
+				func() any { if (loc == nil) { return extras }; return alCons([]any{nth(1, slot), nth(2, slot), loc}, extras) }(),
+				t2Loads,
+				true,
+			)
+		} else {
+			return xaBeX64EntrySplitV2(
+				alTail(params),
+				alWrap((pos + 1)),
+				lay,
+				locMap,
+				vmap,
+				liveM,
+				target,
+				regPairs,
+				extras,
+				t2Loads,
+				hasEx,
+			)
+		}
+	}
+}
+
+// Emit loads for incoming Tier-2 stack parameters from `[rbp + 16 + 8*j]` into their RA locations.
+func xaBeX64LoadTier2Params(t2Loads any, fr any, st any) any {
+	if (t2Loads == nil) {
+		return st
+	} else {
+		it := alHead(t2Loads)
+		j := alHead(it)
+		xloc := xaBeX64ResolveLoc(alTail(it), fr)
+		disp := alWrap((16 + alWrap((8 * j))))
+		st1 := func() any {
+			if alEq(alHead(xloc), alSym("xmm")) {
+				return xaBeX64Emit([]any{95, alTail(xloc), 5, disp}, st)
+			} else if alEq(alHead(xloc), alSym("gpr")) {
+				return xaBeX64Emit([]any{2, alTail(xloc), 5, disp}, st)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeX64Emit([]any{2, 11, 5, disp}, __th_1)
+				return xaBeX64StoreGpr(xloc, 11, __th_2)
+			}
+		}()
+		return xaBeX64LoadTier2Params(alTail(t2Loads), fr, st1)
+	}
+}
+
+// Emit entry parameter copies for a `raw-f64-v2` function (Tier-1 XMM8..14 + Tier-2 `[rbp + 16 + 8*j]`).
+func xaBeX64EmitEntryParamsV2(airFn any, raRes any, locMap any, vmap any, fr any, target any, cloSelfVids any, st any) any {
+	params := xaAirFnParams(airFn)
+	liveM := xaBeX64FrLiveM(fr)
+	lay := xaAirIntFnLayout(airFn, target)
+	sp := xaBeX64EntrySplitV2(params, 0, lay, locMap, vmap, liveM, target, nil, nil, nil, nil)
+	cloPairs := xaBeX64CloSelfPairs(cloSelfVids, locMap, liveM, nil)
+	regPairs := xaAppendFast(nth(0, sp), cloPairs)
+	extras := nth(1, sp)
+	hasExtraP := nth(2, sp)
+	t2Loads := nth(3, sp)
+	movs := func() any { if (regPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(regPairs, fr) }()
+	if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
+		panic(alCat("Entry v2 parcopy error: ", nth(1, movs)))
+	} else {
+		__th_1 := st
+		__th_2 := xaBeX64EmitParcopyMovs(movs, fr, __th_1)
+		__th_3 := xaBeX64LoadExtraParams(hasExtraP, extras, fr, __th_2)
+		return xaBeX64LoadTier2Params(t2Loads, fr, __th_3)
+	}
+}
+
+// Split call arguments `args` under layout `lay` into `(reg-pairs imm-regs extras n-extra-qwords t2-stores)`.
+func xaBeX64SplitCallArgsLay(args any, pos any, lay any, vmap any, locMap any, target any, regPairs any, immRegs any, extras any, maxE any, t2Stores any) any {
+	if (args == nil) {
+		return []any{reverse(regPairs), reverse(immRegs), reverse(extras), maxE, reverse(t2Stores)}
+	} else {
+		op := alHead(args)
+		tag := xaAirVOpTag(op)
+		slot := xaAirIntArgSlot(lay, pos)
+		kind := alHead(slot)
+		targs := xaAirRaTgtArgs(target)
+		if (alEq(kind, alSym("gpr")) || alEq(kind, alSym("fp"))) {
+			dstReg := func() any { if alEq(kind, alSym("gpr")) { return nth(nth(1, slot), targs) }; return nth(1, slot) }()
+			if alEq(tag, alSym("var")) {
+				loc := alGet(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(op)))
+				return xaBeX64SplitCallArgsLay(
+					alTail(args),
+					alWrap((pos + 1)),
+					lay,
+					vmap,
+					locMap,
+					target,
+					alCons(alCons(dstReg, loc), regPairs),
+					immRegs,
+					extras,
+					maxE,
+					t2Stores,
+				)
+			} else {
+				return xaBeX64SplitCallArgsLay(
+					alTail(args),
+					alWrap((pos + 1)),
+					lay,
+					vmap,
+					locMap,
+					target,
+					regPairs,
+					alCons(alCons(dstReg, op), immRegs),
+					extras,
+					maxE,
+					t2Stores,
+				)
+			}
+		} else if alEq(kind, alSym("tier2")) {
+			return xaBeX64SplitCallArgsLay(
+				alTail(args),
+				alWrap((pos + 1)),
+				lay,
+				vmap,
+				locMap,
+				target,
+				regPairs,
+				immRegs,
+				extras,
+				maxE,
+				alCons(alCons(nth(1, slot), op), t2Stores),
+			)
+		} else if alEq(kind, alSym("extra")) {
+			ei := nth(1, slot)
+			rk := nth(2, slot)
+			ne := alWrap((ei + func() any { if alEq(rk, alSym("simd")) { return 2 }; return 1 }()))
+			return xaBeX64SplitCallArgsLay(
+				alTail(args),
+				alWrap((pos + 1)),
+				lay,
+				vmap,
+				locMap,
+				target,
+				regPairs,
+				immRegs,
+				alCons([]any{ei, rk, op}, extras),
+				func() any { if (ne > maxE) { return ne }; return maxE }(),
+				t2Stores,
+			)
+		} else {
+			return xaBeX64SplitCallArgsLay(
+				alTail(args),
+				alWrap((pos + 1)),
+				lay,
+				vmap,
+				locMap,
+				target,
+				regPairs,
+				immRegs,
+				extras,
+				maxE,
+				t2Stores,
+			)
+		}
+	}
+}
+
+// Store Tier-2 call arguments into `[rsp + 8*j]` using only scratch `r11` (before Tier-1/ABI register parcopy).
+func xaBeX64StoreTier2Args(t2Stores any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	if (t2Stores == nil) {
+		return st
+	} else {
+		it := alHead(t2Stores)
+		j := alHead(it)
+		op := alTail(it)
+		disp := alWrap((8 * j))
+		varP := alEq(xaAirVOpTag(op), alSym("var"))
+		xloc := func() any { if alTruthy(varP) { return xaBeX64VregLoc(xaAirVOpArg1(op), locMap, vmap, fr) }; return nil }()
+		st1 := func() any {
+			if (alTruthy(varP) && alEq(alHead(xloc), alSym("xmm"))) {
+				return xaBeX64Emit([]any{96, 4, disp, alTail(xloc)}, st)
+			} else if (alTruthy(varP) && alEq(alHead(xloc), alSym("mem"))) {
+				__th_1 := st
+				__th_2 := xaBeX64Emit([]any{2, 11, 5, alTail(xloc)}, __th_1)
+				return xaBeX64Emit([]any{3, 4, disp, 11}, __th_2)
+			} else if (alTruthy(varP) && alEq(alHead(xloc), alSym("gpr"))) {
+				return xaBeX64Emit([]any{3, 4, disp, alTail(xloc)}, st)
+			} else {
+				__th_1 := st
+				__th_2 := xaBeX64LoadOpGpr(op, 11, locMap, vmap, fr, nil, dataMap, __th_1)
+				return xaBeX64Emit([]any{3, 4, disp, 11}, __th_2)
+			}
+		}()
+		return xaBeX64StoreTier2Args(alTail(t2Stores), locMap, vmap, fr, dataMap, st1)
+	}
+}
+
+// Set up arguments for a direct call or tailcall carrying `(attr abi ...)`: extras -> Tier-2 `[rsp+8j]` -> parcopy.
+func xaBeX64EmitAbiArgsSetup(ins any, args any, extraPairs any, valtbl any, locMap any, vmap any, fr any, dataMap any, td any, isTailP any, st any) any {
+	target := xaAirRaTargetForX64Td(td)
+	lay := xaAirIntCallLayout(ins, target)
+	if (lay == nil) {
+		return xaBeX64EmitFixedArgsSetup(args, extraPairs, valtbl, locMap, vmap, fr, dataMap, st)
+	} else {
+		_chk := func() any { if (alTruthy(isTailP) && (xaAirIntTier2Count(lay) > 0)) { return func() any { panic("x64 Tier-2 tailcall is forbidden (must demote)") }() }; return nil }()
+		sp := xaBeX64SplitCallArgsLay(args, 0, lay, vmap, locMap, target, nil, nil, nil, 0, nil)
+		regPairs := xaAppendFast(nth(0, sp), extraPairs)
+		immRegs := nth(1, sp)
+		extras := nth(2, sp)
+		nQwords := nth(3, sp)
+		t2Stores := nth(4, sp)
+		st1 := func() any {
+			__th_1 := st
+			__th_2 := xaBeX64StoreExtraCallArgs(extras, nQwords, locMap, vmap, fr, dataMap, __th_1)
+			return xaBeX64StoreTier2Args(t2Stores, locMap, vmap, fr, dataMap, __th_2)
+		}()
+		movs := func() any { if (regPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(regPairs, fr) }()
+		if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
+			panic(alCat("ABI call parcopy error: ", nth(1, movs)))
+		} else {
+			__th_1 := st1
+			__th_2 := xaBeX64EmitParcopyMovs(movs, fr, __th_1)
+			return xaBeX64LoadImmCallArgs(immRegs, locMap, vmap, fr, dataMap, __th_2)
+		}
+	}
+}
+
+// Receive `raw-mv` call results directly from `xmm0..xmm7` and `rax/rdx/rcx/r8` via parallel copies (zero TC access,
+// zero `mv-roots`, zero `gs:[224]` clear).
+func xaBeX64EmitRecvRawMv(dsts any, locMap any, vmap any, fr any, st any) any {
+	sp := xaBeX64SplitRecvDsts(dsts, locMap, vmap, fr, 0, nil, nil, nil, nil)
+	gprRa := nth(0, sp)
+	gprLive := nth(2, sp)
+	fpPairs := nth(3, sp)
+	fpMovs := func() any { if (fpPairs == nil) { return nil }; return xaBeX64ResolveParcopyFr(fpPairs, fr) }()
+	st1 := func() any { if (pairp(fpMovs) && alEq(alHead(fpMovs), alSym("err"))) { return func() any { panic(alCat("raw-mv recv FP parcopy error: ", nth(1, fpMovs))) }() }; return xaBeX64EmitParcopyMovs(fpMovs, fr, st) }()
+	pairs := xaBeX64MvBuildParcopy123(gprRa, gprLive, 0, nil)
+	movs := func() any { if (pairs == nil) { return nil }; return xaAirRaResolveParcopy(pairs, "r11") }()
+	if (pairp(movs) && alEq(alHead(movs), alSym("err"))) {
+		panic(alCat("raw-mv recv GPR parcopy error: ", nth(1, movs)))
+	} else {
+		return xaBeX64EmitParcopyMovs(movs, fr, st1)
+	}
+}
+
+// Lower a direct `call` / `call.u` instruction carrying `(attr abi ...)` (`raw-f64-v2` and/or `raw-mv`).
+func xaBeX64LowerAbiCall(ins any, ctx any, st any, args any, dsts any, dataMap any, locMap any, vmap any, fr any, valtbl any) any {
+	rdsts := xaBeX64MvLiveDsts(dsts, alVecRef(ctx, 8))
+	cname := xaAirVCalleeName(args)
+	flbl := xaBeX64FnLbl(cname, alVecRef(ctx, 0))
+	td := func() any { if (alLen(ctx) > 13) { return alVecRef(ctx, 13) }; return nil }()
+	rmvP := xaAirIntCallRawMvP(ins)
+	exactP := ((!alTruthy(rmvP)) &&
+		(xaListLen(rdsts) > 1) &&
+		(!(xaAirVGetAttr(xaAirInstAttrs(ins), "mv-exact") == nil)))
+	st0 := func() any { if ((xaListLen(rdsts) > 1) && (!alTruthy(rmvP)) && (!alTruthy(exactP))) { return xaBeX64Emit([]any{150, 224, 0}, st) }; return st }()
+	st1 := func() any {
+		__th_1 := st0
+		__th_2 := xaBeX64EmitAbiArgsSetup(
+			ins,
+			alTail(args),
+			nil,
+			valtbl,
+			locMap,
+			vmap,
+			fr,
+			dataMap,
+			td,
+			nil,
+			__th_1,
+		)
+		return xaBeX64Emit([]any{9, flbl}, __th_2)
+	}()
+	if alTruthy(rmvP) {
+		return xaBeX64EmitRecvRawMv(rdsts, locMap, vmap, fr, st1)
+	} else if alTruthy(exactP) {
+		return xaBeX64EmitRecvExact(rdsts, locMap, vmap, fr, st1)
+	} else {
+		return xaBeX64MvPostClear(dsts, rdsts, xaBeX64EmitRecvResults(rdsts, locMap, vmap, fr, st1))
+	}
+}
+
+// Win64-aware FP return register ceiling for `raw-mv`: 6 on Win64 (`xmm0..xmm5`), 8 on SysV/Android.
+func xaBeX64RawMvFpLimit(win64P any) any {
+	if alTruthy(win64P) {
+		return 6
+	} else {
+		return 8
+	}
+}
+
+// Root symbol of x86-64 MIR dumps: versioned `-v2` with mandatory `(ev 1 (air-fn ...) (tier2-v1 ...))` evidence.
 func xaBeX64MirDumpRoot() any {
-	return "xa-air-mir-dump"
+	return "xa-air-mir-dump-v2"
 }
 
-// Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts` (the
-// `imap` / `def` / `use` / `calls` binding and `tier2-v1` records); "" while dumps stay `-v1`.
+// Format a list of strings/symbols separated by spaces.
+func xaBeX64T2Join(xs any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		return xaBeX64T2Join(
+			alTail(xs),
+			func() any { if alEqual(acc, "") { return alHead(xs) }; return alCat(acc, alCat(" ", alHead(xs))) }(),
+		)
+	}
+}
+
+// Format `(POS REP CLASS LOC)` entries of layout `lay` for parameter reps `preps`.
+func xaBeX64T2FmtLayout(preps any, lay any, pos any, acc any) any {
+	if (preps == nil) {
+		return xaBeX64T2Join(reverse(acc), "")
+	} else {
+		slot := xaAirIntArgSlot(lay, pos)
+		cls := alStr(alHead(slot))
+		loc := func() any {
+			if alEq(alHead(slot), alSym("extra")) {
+				return alCat("(", alCat(alStr(nth(1, slot)), alCat(" ", alCat(alStr(nth(2, slot)), ")"))))
+			} else if pairp(alTail(slot)) {
+				return alStr(nth(1, slot))
+			} else {
+				return "nil"
+			}
+		}()
+		item := alCat("(", alCat(alStr(pos), alCat(" ", alCat(alStr(alHead(preps)), alCat(" ", alCat(cls, alCat(" ", alCat(loc, ")"))))))))
+		return xaBeX64T2FmtLayout(alTail(preps), lay, alWrap((pos + 1)), alCons(item, acc))
+	}
+}
+
+// Scan x86-64 MIR `ninsts` before the first call for `[rbp + 16 + 8*j]` Tier-2 entry loads: `(start end (j idx) ...)`.
+func xaBeX64T2ScanEntry(xs any, idx any, start any, end any, acc any) any {
+	if (xs == nil) {
+		return []any{start, end, reverse(acc)}
+	} else {
+		ins := alHead(xs)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
+		if ((op == 9) || (op == 59)) {
+			return []any{start, end, reverse(acc)}
+		} else if (((op == 2) || (op == 95)) &&
+			pairp(alTail(alTail(alTail(ins)))) &&
+			(nth(2, ins) == 5) &&
+			(nth(3, ins) >= 16) &&
+			(alMod(alWrap((nth(3, ins) - 16)), 8) == 0)) {
+			j := alWrap(alDiv(alWrap((nth(3, ins) - 16)), 8))
+			return xaBeX64T2ScanEntry(
+				alTail(xs),
+				alWrap((idx + 1)),
+				func() any { if (start < 0) { return idx }; return start }(),
+				alWrap((idx + 1)),
+				alCons([]any{j, idx, nth(1, ins)}, acc),
+			)
+		} else {
+			return xaBeX64T2ScanEntry(alTail(xs), alWrap((idx + 1)), start, end, acc)
+		}
+	}
+}
+
+// Scan x86-64 MIR `ninsts` for Tier-2 call sites: `(call-idx callee (j store-idx) ...)`.
+func xaBeX64T2ScanCalls(xs any, idx any, curStores any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		ins := alHead(xs)
+		op := func() any { if pairp(ins) { return alHead(ins) }; return -1 }()
+		if (((op == 3) || (op == 96)) &&
+			pairp(alTail(alTail(ins))) &&
+			(nth(1, ins) == 4) &&
+			(nth(2, ins) >= 0) &&
+			(alMod(nth(2, ins), 8) == 0)) {
+			j := alWrap(alDiv(nth(2, ins), 8))
+			return xaBeX64T2ScanCalls(alTail(xs), alWrap((idx + 1)), alCons(alCons(j, idx), curStores), acc)
+		} else if ((op == 9) && pairp(alTail(ins))) {
+			return xaBeX64T2ScanCalls(
+				alTail(xs),
+				alWrap((idx + 1)),
+				nil,
+				func() any { if (curStores == nil) { return acc }; return alCons([]any{idx, alStr(nth(1, ins)), reverse(curStores)}, acc) }(),
+			)
+		} else if ((op == 0) || (op == 5) || (op == 7) || (op == 21) || (op == 59) || (op == 60)) {
+			return xaBeX64T2ScanCalls(alTail(xs), alWrap((idx + 1)), nil, acc)
+		} else {
+			return xaBeX64T2ScanCalls(alTail(xs), alWrap((idx + 1)), curStores, acc)
+		}
+	}
+}
+
+// Build map `j -> param-name` for incoming Tier-2 slots of `afn` under layout `lay`.
+func xaBeT2InVidMap(params any, lay any, pos any, acc any) any {
+	if (params == nil) {
+		return acc
+	} else {
+		slot := xaAirIntArgSlot(lay, pos)
+		return xaBeT2InVidMap(
+			alTail(params),
+			lay,
+			alWrap((pos + 1)),
+			func() any { if (pairp(slot) && alEq(alHead(slot), alSym("tier2"))) { return alPut(acc, nth(1, slot), alStr(xaAirVParamName(alHead(params)))) }; return acc }(),
+		)
+	}
+}
+
+// Printable AIR operand identifier (`var` name or `"_imm"` for immediates) for `tier2-v1` call slot bindings.
+func xaBeT2OpVid(op any) any {
+	if alEq(xaAirVOpTag(op), alSym("var")) {
+		return alStr(xaAirVOpArg1(op))
+	} else {
+		return "_imm"
+	}
+}
+
+// Build map `j -> air-vid` for outgoing Tier-2 argument slots of call args `args` under layout `lay`.
+func xaBeT2CallVidMap(args any, lay any, pos any, acc any) any {
+	if (args == nil) {
+		return acc
+	} else {
+		slot := xaAirIntArgSlot(lay, pos)
+		return xaBeT2CallVidMap(
+			alTail(args),
+			lay,
+			alWrap((pos + 1)),
+			func() any { if (pairp(slot) && alEq(alHead(slot), alSym("tier2"))) { return alPut(acc, nth(1, slot), xaBeT2OpVid(alHead(args))) }; return acc }(),
+		)
+	}
+}
+
+// Collect ordered list of Tier-2 call `j -> air-vid` maps across all blocks of `afn` under `tgt`.
+func xaBeT2CollectAirCalls(blks any, b any, nb any, tgt any, acc any) any {
+	if (b >= nb) {
+		return reverse(acc)
+	} else {
+		insts := xaAirBlkInsts(alVecRef(blks, b))
+		acc1 := xaBeT2CollectAirCallsI(insts, 0, alLen(insts), tgt, acc)
+		return xaBeT2CollectAirCalls(blks, alWrap((b + 1)), nb, tgt, acc1)
+	}
+}
+
+// Helper for xa-be-t2-collect-air-calls over one block's instructions.
+func xaBeT2CollectAirCallsI(insts any, i any, n any, tgt any, acc any) any {
+	if (i >= n) {
+		return acc
+	} else {
+		ins := alVecRef(insts, i)
+		op := alStr(xaAirInstOp(ins))
+		lay := func() any { if (alEqual(op, "call") || alEqual(op, "call.u")) { return xaAirIntCallLayout(ins, tgt) }; return nil }()
+		return xaBeT2CollectAirCallsI(
+			insts,
+			alWrap((i + 1)),
+			n,
+			tgt,
+			func() any { if ((!(lay == nil)) && (xaAirIntTier2Count(lay) > 0)) { return alCons(xaBeT2CallVidMap(alTail(xaAirInstArgs(ins)), lay, 0, map[any]any{}), acc) }; return acc }(),
+		)
+	}
+}
+
+// Format `(entry-copy START END (J AIR-VID MACH-IDX LOC) ...)` rows from entry-scan output and `in-vmap`.
+func xaBeX64T2FmtEntryRows(rows any, inVmap any, acc any) any {
+	if (rows == nil) {
+		return xaBeX64T2Join(reverse(acc), "")
+	} else {
+		r := alHead(rows)
+		j := nth(0, r)
+		vid := func() any { if alHas(inVmap, j) { return alGet(inVmap, j) }; return "_" }()
+		return xaBeX64T2FmtEntryRows(
+			alTail(rows),
+			inVmap,
+			alCons(alCat("(", alCat(alStr(j), alCat(" ", alCat(xaIrSexpEsc(vid), alCat(" ", alCat(alStr(nth(1, r)), alCat(" ", alCat(alStr(nth(2, r)), ")")))))))), acc),
+		)
+	}
+}
+
+// Format `(J AIR-VID MACH-IDX)` slot entries of one call using `cvmap`.
+func xaBeX64T2FmtCallSlots(ss any, cvmap any, acc any) any {
+	if (ss == nil) {
+		return xaBeX64T2Join(reverse(acc), "")
+	} else {
+		s := alHead(ss)
+		j := alHead(s)
+		vid := func() any { if ((!(cvmap == nil)) && alHas(cvmap, j)) { return alGet(cvmap, j) }; return "_" }()
+		return xaBeX64T2FmtCallSlots(
+			alTail(ss),
+			cvmap,
+			alCons(alCat("(", alCat(alStr(j), alCat(" ", alCat(xaIrSexpEsc(vid), alCat(" ", alCat(alStr(alTail(s)), ")")))))), acc),
+		)
+	}
+}
+
+// Format call list entries `(BL-INDEX CALLEE M-CALL (J AIR-VID MACH-IDX) ...)` for `tier2-v1`.
+func xaBeX64T2FmtCalls(cs any, airCs any, acc any) any {
+	if (cs == nil) {
+		return xaBeX64T2Join(reverse(acc), "")
+	} else {
+		c := alHead(cs)
+		ss := nth(2, c)
+		cvmap := func() any { if pairp(airCs) { return alHead(airCs) }; return nil }()
+		sstr := xaBeX64T2FmtCallSlots(ss, cvmap, nil)
+		item := alCat("(", alCat(alStr(nth(0, c)), alCat(" \"", alCat(nth(1, c), alCat("\" ", alCat(alStr(xaListLen(ss)), func() any { if alEqual(sstr, "") { return ")" }; return alCat(" ", alCat(sstr, ")")) }()))))))
+		return xaBeX64T2FmtCalls(
+			alTail(cs),
+			func() any { if pairp(airCs) { return alTail(airCs) }; return nil }(),
+			alCons(item, acc),
+		)
+	}
+}
+
+// Build `(tier2-v1 ...)` text for AIR function `afn`, target `tgt`, out-bytes `ob`, entry-scan `ec` and call-scan `cs`.
+func xaBeT2FmtSection(afn any, tgt any, ob any, ec any, cs any) any {
+	preps := reverse(xaAirIntParamTypes(xaAirFnParams(afn), nil))
+	rreps := xaAirFnRets(afn)
+	conv := xaAirIntFnConv(xaAirFnAttrs(afn))
+	lay := xaAirIntFnLayout(afn, tgt)
+	mIn := xaAirIntTier2Count(lay)
+	inVmap := func() any { if (mIn > 0) { return xaBeT2InVidMap(xaAirFnParams(afn), lay, 0, map[any]any{}) }; return map[any]any{} }()
+	blks := xaAirFnBlocks(afn)
+	airCs := func() any { if (ob > 0) { return xaBeT2CollectAirCalls(blks, 0, alLen(blks), tgt, nil) }; return nil }()
+	pstr := xaBeX64T2Join(xaBeT2StrList(preps, nil), "")
+	rstr := xaBeX64T2Join(xaBeT2StrList(rreps, nil), "")
+	lstr := xaBeX64T2FmtLayout(preps, lay, 0, nil)
+	s0 := func() any { if (nth(0, ec) < 0) { return 0 }; return nth(0, ec) }()
+	e0 := nth(1, ec)
+	erows := xaBeX64T2FmtEntryRows(nth(2, ec), inVmap, nil)
+	crows := xaBeX64T2FmtCalls(cs, airCs, nil)
+	return alCat("(tier2-v1 (sig (params", alCat(func() any { if alEqual(pstr, "") { return "" }; return alCat(" ", pstr) }(), alCat(") (rets", alCat(func() any { if alEqual(rstr, "") { return "" }; return alCat(" ", rstr) }(), alCat(") ", alCat(xaStdFormatSexp(conv), alCat(") (layout", alCat(func() any { if alEqual(lstr, "") { return "" }; return alCat(" ", lstr) }(), alCat(") ", alCat(alStr(mIn), alCat(" ", alCat(alStr(ob), alCat(" (entry-copy ", alCat(alStr(s0), alCat(" ", alCat(alStr(e0), alCat(func() any { if alEqual(erows, "") { return "" }; return alCat(" ", erows) }(), alCat(") (calls", alCat(func() any { if alEqual(crows, "") { return "" }; return alCat(" ", crows) }(), "))")))))))))))))))))))
+}
+
+// Convert rep list `xs` into printable strings.
+func xaBeT2StrList(xs any, acc any) any {
+	if (xs == nil) {
+		return reverse(acc)
+	} else {
+		return xaBeT2StrList(alTail(xs), alCons(xaAirFmtType(alHead(xs)), acc))
+	}
+}
+
+// Collect all RIP-relative rodata labels referenced by `movdqu xmm, [rip+lbl]` (op 180) in `ninsts`.
+func xaBeX64T2CollectRoLbls(insts any, acc any) any {
+	if (insts == nil) {
+		return acc
+	} else {
+		ins := alHead(insts)
+		return xaBeX64T2CollectRoLbls(
+			alTail(insts),
+			func() any {
+				if (pairp(ins) &&
+					alEqual(alHead(ins), 180) &&
+					pairp(alTail(ins)) &&
+					pairp(alTail(alTail(ins))) &&
+					stringp(nth(2, ins))) {
+					return alPut(acc, nth(2, ins), true)
+				} else {
+					return acc
+				}
+			}(),
+		)
+	}
+}
+
+// Scan reversed `xcmdata` for immutable 16B rodata pool entries `(50) (0 lbl) (46 lo) (46 hi)` whose `lbl` is in `want`.
+func xaBeX64T2RodataScan(xs any, want any, seen any, acc any) any {
+	if (xs == nil) {
+		return acc
+	} else {
+		d0 := alHead(xs)
+		r1 := alTail(xs)
+		if (pairp(d0) &&
+			alEq(alHead(d0), 46) &&
+			pairp(r1) &&
+			pairp(alHead(r1)) &&
+			alEq(alHead(alHead(r1)), 46) &&
+			numberp(alHead(alTail(alHead(r1))))) {
+			r2 := alTail(r1)
+			if (pairp(r2) &&
+				pairp(alHead(r2)) &&
+				alEq(alHead(alHead(r2)), 0) &&
+				stringp(alHead(alTail(alHead(r2)))) &&
+				alHas(want, alHead(alTail(alHead(r2)))) &&
+				(!(alHas(seen, alHead(alTail(alHead(r2)))))) &&
+				pairp(alTail(r2)) &&
+				alEqual(alHead(alTail(r2)), []any{50})) {
+				lbl := alHead(alTail(alHead(r2)))
+				lo := alHead(alTail(alHead(r1)))
+				row := alCat(" (", alCat(xaIrSexpEsc(lbl), alCat(" ", alCat(alStr(lo), ")"))))
+				return xaBeX64T2RodataScan(alTail(r2), want, alPut(seen, lbl, true), alCat(row, acc))
+			} else {
+				return xaBeX64T2RodataScan(r1, want, seen, acc)
+			}
+		} else {
+			return xaBeX64T2RodataScan(r1, want, seen, acc)
+		}
+	}
+}
+
+// Format optional ` (rodata (LBL BITS) ...)` evidence section for rodata constants referenced in `ninsts`.
+func xaBeX64T2FmtRodata(ninsts any, xcmdata any) any {
+	if (xcmdata == nil) {
+		return ""
+	} else {
+		want := xaBeX64T2CollectRoLbls(ninsts, map[any]any{})
+		if (alLen(want) == 0) {
+			return ""
+		} else {
+			rows := xaBeX64T2RodataScan(xcmdata, want, map[any]any{}, "")
+			if alEqual(rows, "") {
+				return ""
+			} else {
+				return alCat(" (rodata", alCat(rows, ")"))
+			}
+		}
+	}
+}
+
+// Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts`, target `tgt`,
+// and optional `xcmdata` for exact rodata constant pool resolution.
+func xaBeX64Tier2DumpEvTgtData(afn any, ninsts any, tgt any, xcmdata any) any {
+	ob := xaBeX64Tier2OutBytesTgt(afn, tgt)
+	mIn := xaAirIntTier2Count(xaAirIntFnLayout(afn, tgt))
+	ec := func() any { if (mIn > 0) { return xaBeX64T2ScanEntry(ninsts, 0, -1, 0, nil) }; return []any{0, 0, nil} }()
+	cs := func() any { if (ob > 0) { return xaBeX64T2ScanCalls(ninsts, 0, nil, nil) }; return nil }()
+	afnSec := alCat("(air-fn ", alCat(xaIrSexpEsc(xaAirFnName(afn)), ") "))
+	roSec := func() any { if (ob > 0) { return xaBeX64T2FmtRodata(ninsts, xcmdata) }; return "" }()
+	return alCat(" (ev 1 ", alCat(afnSec, alCat(xaBeT2FmtSection(afn, tgt, ob, ec, cs), alCat(roSec, ")"))))
+}
+
+// Text of the evidence element of one x86-64 `-v2` dump entry for AIR function `afn`, MIR `ninsts` and target `tgt`.
+func xaBeX64Tier2DumpEvTgt(afn any, ninsts any, tgt any) any {
+	return xaBeX64Tier2DumpEvTgtData(afn, ninsts, tgt, nil)
+}
+
+// Text of the evidence element of one x86-64 dump entry for AIR function `afn`, final MIR `ninsts` and `xcmdata`.
+func xaBeX64Tier2DumpEvData(afn any, ninsts any, xcmdata any) any {
+	return xaBeX64Tier2DumpEvTgtData(afn, ninsts, xaAirRaTargetX64(), xcmdata)
+}
+
+// Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts`.
 func xaBeX64Tier2DumpEv(afn any, ninsts any) any {
-	return ""
+	return xaBeX64Tier2DumpEvTgtData(afn, ninsts, xaAirRaTargetX64(), nil)
 }
 

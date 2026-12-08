@@ -97,7 +97,8 @@ def xa_air_ipa_origin_name(fn):
     else:
         return xa_air_fn_name(fn)
 
-# Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+# Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+# for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 def xa_air_ipa_strip_clone_attrs(attrs, acc):
     if (attrs is None):
         return reverse(acc)
@@ -110,12 +111,43 @@ def xa_air_ipa_strip_clone_attrs(attrs, acc):
                     True
                     if al_equal(a, "ffi-export")
                     else (
-                        (
-                            lambda k:
-                                (al_equal(k, "entry") or (al_equal(k, "ffi-export") or al_equal(k, "ipa-owner")))
-                        )(str(head(a)))
-                        if pairp(a)
-                        else None
+                        True
+                        if al_equal(a, "raw-mv")
+                        else (
+                            True
+                            if al_equal(a, "raw-f64-v2")
+                            else (
+                                True
+                                if al_equal(a, "closed-world")
+                                else al_or(
+                                    (
+                                        (
+                                            lambda s:
+                                                (al_equal(s, "raw-mv") or (al_equal(s, "raw-f64-v2") or al_equal(s, "closed-world")))
+                                        )(symbol_to_string(a))
+                                        if symbolp(a)
+                                        else None
+                                    ),
+                                    lambda: (
+                                        (
+                                            lambda k:
+                                                (
+                                                    al_equal(k, "entry") or
+                                                    (
+                                                        al_equal(k, "ffi-export") or
+                                                        (
+                                                            al_equal(k, "ipa-owner") or
+                                                            (al_equal(k, "raw-mv") or (al_equal(k, "raw-f64-v2") or al_equal(k, "closed-world")))
+                                                        )
+                                                    )
+                                                )
+                                        )(str(head(a)))
+                                        if pairp(a)
+                                        else None
+                                    )
+                                )
+                            )
+                        )
                     )
                 )
             )
@@ -1023,19 +1055,26 @@ def xa_air_ipa_spec_hof_loop(fs, orig, st, acc, chg):
         nfn = head(r)
         return xa_air_ipa_spec_hof_loop(tail(fs), orig, tail(r), cons(nfn, acc), (chg if al_truthy(chg) else al_bool((not al_eq(nfn, fn)))))
 
-# Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
+# Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
+# then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
 def xa_air_ipa_spec_hof(funcs, data_kinds):
     fm = xa_air_sroa_fn_map(funcs, {})
     st = [fm, {}, {}, {}, 0, 0, None]
     p1 = xa_air_ipa_spec_hof_loop(funcs, funcs, st, None, None)
     r1 = head(p1)
     st1 = tail(p1)
-    if al_eq(r1, funcs):
-        return funcs
-    else:
-        fm2 = xa_air_sroa_fn_map(r1, {})
-        st2 = [fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None]
-        return head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
+    r2 = (
+        funcs
+        if al_eq(r1, funcs)
+        else (
+            lambda fm2:
+                (
+                    lambda st2:
+                        head(xa_air_ipa_spec_hof_loop(r1, r1, st2, None, None))
+                )([fm2, nth(1, st1), nth(2, st1), nth(3, st1), nth(4, st1), nth(5, st1), None])
+        )(xa_air_sroa_fn_map(r1, {}))
+    )
+    return xa_air_w13b_promote_mod(r2, data_kinds)
 
 # The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 # same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and

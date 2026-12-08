@@ -51,7 +51,8 @@ xa_air_ipa_origin_name(Fn) ->
         false -> xa_air_fn_name(Fn)
     end.
 
-%% Strips `entry`, `ffi-export`, and `ipa-owner` attributes from `attrs` for a specialized clone.
+%% Strips `entry`, `ffi-export`, `ipa-owner`, `raw-mv`, `raw-f64-v2`, and `closed-world` attributes from `attrs`
+%% for a specialized clone (IPA clones emit plain calls without `(attr abi ...)`).
 xa_air_ipa_strip_clone_attrs(Attrs, Acc) ->
     case (Attrs =:= nil orelse Attrs =:= []) of
         true -> lists:reverse(Acc);
@@ -63,13 +64,41 @@ xa_air_ipa_strip_clone_attrs(Attrs, Acc) ->
                     case (A =:= "ffi-export") of
                         AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                         _ ->
-                            case (is_list(A) andalso A =/= []) of
-                                true ->
-                                    begin
-                                        K = al_str(al_car(A)),
-                                        ((K =:= "entry") orelse (K =:= "ffi-export") orelse (K =:= "ipa-owner"))
-                                    end;
-                                false -> nil
+                            case (A =:= "raw-mv") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (A =:= "raw-f64-v2") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (A =:= "closed-world") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case case is_atom(A) of
+                                                        true ->
+                                                            begin
+                                                                S = al_str(A),
+                                                                ((S =:= "raw-mv") orelse (S =:= "raw-f64-v2") orelse (S =:= "closed-world"))
+                                                            end;
+                                                        false -> nil
+                                                    end of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case (is_list(A) andalso A =/= []) of
+                                                                true ->
+                                                                    begin
+                                                                        K = al_str(al_car(A)),
+                                                                        ((K =:= "entry") orelse
+                                                                            (K =:= "ffi-export") orelse
+                                                                            (K =:= "ipa-owner") orelse
+                                                                            (K =:= "raw-mv") orelse
+                                                                            (K =:= "raw-f64-v2") orelse
+                                                                            (K =:= "closed-world"))
+                                                                    end;
+                                                                false -> nil
+                                                            end
+                                                    end
+                                            end
+                                    end
                             end
                     end
             end
@@ -1390,20 +1419,22 @@ xa_air_ipa_spec_hof_loop(Fs, Orig, St, Acc, Chg) ->
             )
     end.
 
-%% Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total).
+%% Pass A entry point: specializes HOF call sites in `-O2` (`loop-opt`) callers (up to 2 rounds, <= 24 HOF clones total),
+%% then runs W13-B closed-world `raw-f64-v2` / `raw-mv` ABI promotion.
 xa_air_ipa_spec_hof(Funcs, DataKinds) ->
     Fm = xa_air_sroa_fn_map(Funcs, #{}),
     St = [Fm, #{}, #{}, #{}, 0, 0, nil],
     P1 = xa_air_ipa_spec_hof_loop(Funcs, Funcs, St, nil, nil),
     R1 = al_car(P1),
     St1 = al_cdr(P1),
-    case (R1 =:= Funcs) of
+    R2 = case (R1 =:= Funcs) of
         true -> Funcs;
         false ->
             Fm2 = xa_air_sroa_fn_map(R1, #{}),
             St2 = [Fm2, al_nth(1, St1), al_nth(2, St1), al_nth(3, St1), al_nth(4, St1), al_nth(5, St1), nil],
             al_car(xa_air_ipa_spec_hof_loop(R1, R1, St2, nil, nil))
-    end.
+    end,
+    xa_air_w13b_promote_mod(R2, DataKinds).
 
 %% The callee map of xa-air-opt-h-inline-build-cands over `new`, given the map `cands` it returned for the same-length,
 %% same-order `old` list: a pass that keeps a function `eq` keeps its candidacy (callee-ok-p reads only the function and

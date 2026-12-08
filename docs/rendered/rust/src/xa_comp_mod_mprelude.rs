@@ -2869,7 +2869,12 @@ pub fn xa_dump_air_mir_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 tot_bytes.to_string(),
                 (if al_truthy(&(noguard_p)) { " t\n" } else { " nil\n" }),
                 xa_ir_sexp_list(ninsts),
-                xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), xa_be_x64_tier2_dump_ev(afn, ninsts), ")\n")
+                xa_cat4(
+                    " ",
+                    xa_dump_air_mir_jtbls_sexp(jtbls),
+                    xa_be_x64_tier2_dump_ev_data(afn, ninsts, xa_cmod_xcmdata(new_cmod)),
+                    ")\n"
+                )
             );
             xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, facts, xa_be_x64_ipra_record(ipra, afn, ir_list), cons(entry, acc))
         }
@@ -3002,7 +3007,12 @@ pub fn xa_dump_air_a64_fns_loop(funcs: Val, fn_lbl_map: Val, data_map: Val, cmod
                 tot_bytes.to_string(),
                 (if al_truthy(&(noguard_p)) { " t\n" } else { " nil\n" }),
                 xa_dump_air_a64_insts(ir_list),
-                xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), xa_be_a64_mir_dump_ev(afn, ir_list), ")\n")
+                xa_cat4(
+                    " ",
+                    xa_dump_air_mir_jtbls_sexp(jtbls),
+                    xa_be_a64_mir_dump_ev_data(afn, ir_list, xa_cmod_xcmdata(new_cmod)),
+                    ")\n"
+                )
             );
             xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc))
         }

@@ -2022,7 +2022,6 @@ def xav_a64_vbit(r) -> int:
 
 # Return the bitmask of FP/SIMD destination registers v0..v31 written by `ins` (scalar FP ops, FP loads, NEON lane and
 # vector ops, `fmov-dx`/`scvtf-dx`/`v-dup-gpr` from a GPR); `bl`/`blr` count none here.
-# local
 def xav_a64_fp_dest_mask(ins: list[Any]) -> int:
     __xar_case_k = head(ins)
     if al_equal(__xar_case_k, sym("add-i")) or al_equal(__xar_case_k, sym("mov-rr")) or al_equal(__xar_case_k, sym("stp-off")) or al_equal(__xar_case_k, sym("movz")) or al_equal(__xar_case_k, sym("stur-x")) or al_equal(__xar_case_k, sym("adr-lbl-add")) or al_equal(__xar_case_k, sym("str-x")) or al_equal(__xar_case_k, sym("lbl")) or al_equal(__xar_case_k, sym("sub-i")) or al_equal(__xar_case_k, sym("ldur-x")) or al_equal(__xar_case_k, sym("bl")) or al_equal(__xar_case_k, sym("bcond")) or al_equal(__xar_case_k, sym("ldp-off")) or al_equal(__xar_case_k, sym("cmp-i")) or al_equal(__xar_case_k, sym("b")) or al_equal(__xar_case_k, sym("ldr-x")) or al_equal(__xar_case_k, sym("cmp-r")) or al_equal(__xar_case_k, sym("and-bm")):
@@ -2491,7 +2490,7 @@ def xav_a64_check_exit(st: list[Any], fn_name: str, idx: int, what: str) -> str:
 # provenance `(ctop-m, ccand-m, crec-m)` using a strict whitelist: ANY non-whitelisted op reading a pointer value
 # taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
 # local
-def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, sp_off: int, fp_off: int) -> tuple[XaiIntIntMap, XaiIntIntMap, int, int, int, int]:
+def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, sp_off: int, fp_off: int, t2_in_b: int) -> tuple[XaiIntIntMap, XaiIntIntMap, int, int, int, int]:
     op = head(ins)
     keep = (wmask ^ 2147483647)
     tc_in = al_at(st, 14)
@@ -2538,7 +2537,7 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
             (not al_num_eq(((ctop_in | crec_in) & xav_bit(xav_i2(ins))), 0))):
             return (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
         elif (not al_truthy(is_tc)):
-            return (tc0, stk0, (unk0 | xav_a64_link_taint_mask(ins, st, wmask)), ctop0, ccand0, crec0)
+            return (tc0, stk0, (unk0 | xav_a64_link_taint_mask(ins, st, wmask, t2_in_b)), ctop0, ccand0, crec0)
         elif (al_eq(op, sym("ldr-x")) and al_num_eq(al_wrap((toff + xav_i3(ins))), 208)):
             return (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
         elif al_truthy(xav_a64_tc_plain_load_p(ins, toff)):
@@ -2638,7 +2637,11 @@ def xav_a64_step_ptrs(ins: list[Any], st: list[Any], wmask: int, framed: bool, s
     else:
         pm = (xav_a64_all_ptr_mask(st) | xav_bit(31))
         reads_ptr = al_bool((not al_num_eq((xav_a64_gpr_val_read_mask(ins) & pm), 0)))
-        return (tc0, stk0, (unk0 | ((wmask & 2147483647) if al_truthy(reads_ptr) else xav_a64_link_taint_mask(ins, st, wmask))), ctop0, ccand0, crec0)
+        return (tc0, stk0, (unk0 | (
+            (wmask & 2147483647)
+            if al_truthy(reads_ptr)
+            else xav_a64_link_taint_mask(ins, st, wmask, t2_in_b)
+        )), ctop0, ccand0, crec0)
 
 # Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
 # whenever `x27` or `x26` is modified so stale pre-bump sums cannot re-lift `hp-rem`.
@@ -3449,7 +3452,7 @@ def xav_a64_env_wr_p(st: list[Any], r) -> bool:
 
 # Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
 # local
-def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int, next_brk: bool, in_pat: bool) -> tuple[bool, list[Any], str]:
+def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: str, idx: int, next_brk: bool, in_pat: bool, t2_in_b: int) -> tuple[bool, list[Any], str]:
     op = head(ins)
     wmask = xav_a64_gpr_write_mask(ins)
     e_sa = xav_a64_sa_store_err(ins, st, fn_name, idx)
@@ -3459,7 +3462,7 @@ def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, loca
     else:
         e_res, nhp_rem = xav_a64_check_reserved_writes(ins, st, wmask, strict_p, fn_name, idx)
         e_pol = (
-            xav_a64_inst_policy_err(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx)
+            xav_a64_inst_policy_err(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx, t2_in_b)
             if al_equal(e_res, "")
             else e_res
         )
@@ -3474,7 +3477,7 @@ def xav_a64_step_inst(ins: list[Any], st: list[Any], fn_entries: XaiStrSet, loca
                 ndirty, nsaves1 = xav_a64_step_cs_fp(ins, st, ndirty0, nsaves0)
                 nsaves = ({} if (al_truthy(al_at(st, 2)) and (not al_truthy(nfps))) else nsaves1)
                 nub, num = xav_a64_step_ubnds(ins, al_at(st, 6), al_at(st, 7), wmask)
-                ntc, nstk, nunk, nctop, nccand, ncrec = xav_a64_step_ptrs(ins, st, wmask, nfr, nsp, nfpo)
+                ntc, nstk, nunk, nctop, nccand, ncrec = xav_a64_step_ptrs(ins, st, wmask, nfr, nsp, nfpo, t2_in_b)
                 nconsts = xav_a64_step_consts(ins, al_at(st, 13), wmask, fn_entries, strict_p, fn_name)
                 nhp_pre = xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), wmask)
                 keep = (wmask ^ 2147483647)
@@ -3971,7 +3974,7 @@ def xav_a64_term_throw_edges(ins0: list[Any], st: list[Any], fn_name: str, idx: 
 # extra edges lead from potential throw points to the function's own catch handlers and `dead` marks a block cut short
 # by a call to a noreturn trap / unwind label (xav-a64-trap-lbl-p), whose fallthrough never executes.
 # local
-def xav_a64_step_blk_body(imap: list[Any], s: int, i: int, lim: int, st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, l2b: XaiStrIntMap, strict_p: bool, fn_name: str, acc: list[Any]) -> tuple[bool, list[Any], str, list[Any], bool]:
+def xav_a64_step_blk_body(imap: list[Any], s: int, i: int, lim: int, st: list[Any], fn_entries: XaiStrSet, local_lbls: XaiStrSet, l2b: XaiStrIntMap, strict_p: bool, fn_name: str, acc: list[Any], t2_in_b: int) -> tuple[bool, list[Any], str, list[Any], bool]:
     if (i >= lim):
         return (True, st, "", acc, None)
     else:
@@ -3981,7 +3984,7 @@ def xav_a64_step_blk_body(imap: list[Any], s: int, i: int, lim: int, st: list[An
             al_equal(al_at(imap, al_wrap((i + 1))), [sym("brk"), 0])
         )
         k = xav_a64_catch_enter_k(imap, s, lim, i)
-        ok, nst, err = xav_a64_step_inst(ins, st, fn_entries, local_lbls, strict_p, fn_name, i, next_brk, al_bool((k >= 0)))
+        ok, nst, err = xav_a64_step_inst(ins, st, fn_entries, local_lbls, strict_p, fn_name, i, next_brk, al_bool((k >= 0)), t2_in_b)
         if ((not al_truthy(ok)) or (not al_equal(xav_a64_fuel_tick_err(imap, s, i, st, fn_name), ""))):
             return (None, st, (err if (not al_truthy(ok)) else xav_a64_fuel_tick_err(imap, s, i, st, fn_name)), acc, None)
         else:
@@ -3992,7 +3995,7 @@ def xav_a64_step_blk_body(imap: list[Any], s: int, i: int, lim: int, st: list[An
             elif (al_eq(head(ins), sym("bl")) and al_truthy(xav_a64_trap_lbl_p(xav_i1(ins)))):
                 return (True, nst2, "", acc1, True)
             else:
-                return xav_a64_step_blk_body(imap, s, al_wrap((i + 1)), lim, nst2, fn_entries, local_lbls, l2b, strict_p, fn_name, acc1)
+                return xav_a64_step_blk_body(imap, s, al_wrap((i + 1)), lim, nst2, fn_entries, local_lbls, l2b, strict_p, fn_name, acc1, t2_in_b)
 
 # Validate a block terminator and return its outgoing `(dst-blk . dst-st)` edge list.
 # local
@@ -4142,7 +4145,7 @@ def xav_a64_push_edges_env(edges: list[Any], in_map: dict[int, list[Any]], wl: l
 
 # Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
 # local
-def xav_a64_wl_loop(wl: list[Any], in_map: dict[int, list[Any]], bmap: list[Any], imap: list[Any], l2b: XaiStrIntMap, llbls: XaiStrSet, jtbl_m: dict[str, list[Any]], fn_entries: XaiStrSet, strict_p: bool, fn_name: str, steps: int, max_steps: int) -> tuple[bool, str]:
+def xav_a64_wl_loop(wl: list[Any], in_map: dict[int, list[Any]], bmap: list[Any], imap: list[Any], l2b: XaiStrIntMap, llbls: XaiStrSet, jtbl_m: dict[str, list[Any]], fn_entries: XaiStrSet, strict_p: bool, fn_name: str, steps: int, max_steps: int, t2_in_b: int) -> tuple[bool, str]:
     if (wl is None):
         return (True, "OK")
     elif (steps > max_steps):
@@ -4158,7 +4161,7 @@ def xav_a64_wl_loop(wl: list[Any], in_map: dict[int, list[Any]], bmap: list[Any]
         is_catch_tail = al_bool((tail_n > 0))
         last_op = head(al_at(imap, al_wrap((e - 1))))
         body_end = (al_wrap((e - tail_n)) if al_truthy(is_catch_tail) else (al_wrap((e - 1)) if al_truthy(xav_a64_term_op_p(last_op)) else e))
-        okb, st1, eb, xedges, dead = xav_a64_step_blk_body(imap, s, s, body_end, st0, fn_entries, llbls, l2b, strict_p, fn_name, None)
+        okb, st1, eb, xedges, dead = xav_a64_step_blk_body(imap, s, s, body_end, st0, fn_entries, llbls, l2b, strict_p, fn_name, None, t2_in_b)
         if (not al_truthy(okb)):
             return (None, eb)
         elif al_truthy(dead):
@@ -4166,7 +4169,7 @@ def xav_a64_wl_loop(wl: list[Any], in_map: dict[int, list[Any]], bmap: list[Any]
             if (not al_truthy(okp)):
                 return (None, ep)
             else:
-                return xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+                return xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps, t2_in_b)
         elif al_truthy(is_catch_tail):
             if (not ((not al_num_eq((al_at(st1, 20) & 2), 0)) and (not al_num_eq((al_at(st1, 17) & xav_bit(9)), 0)))):
                 return (None, (fn_name + "@" + str(al_wrap((e - tail_n))) + ": catch unwind tail without verified non-null catch-top in x9"))
@@ -4177,7 +4180,7 @@ def xav_a64_wl_loop(wl: list[Any], in_map: dict[int, list[Any]], bmap: list[Any]
                 if (not al_truthy(okp)):
                     return (None, ep)
                 else:
-                    return xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+                    return xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps, t2_in_b)
         else:
             okt, edges, et = xav_a64_step_term(imap, b, nb, s, e, st1, l2b, jtbl_m, fn_entries, strict_p, fn_name)
             okw, wedges, ew = (
@@ -4194,7 +4197,7 @@ def xav_a64_wl_loop(wl: list[Any], in_map: dict[int, list[Any]], bmap: list[Any]
                 if (not al_truthy(okp)):
                     return (None, ep)
                 else:
-                    return xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+                    return xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps, t2_in_b)
 
 # Build a map `xjtbl-lbl -> ordered slot target list` from a function's 6th-element jump-table manifest.
 # local
@@ -4286,10 +4289,9 @@ def xav_a64_verify_fn_cfg(fent: list[Any], fn_entries: XaiStrSet, strict_p: bool
                         if al_truthy(xav_a64_env_fn_p(fn_name, fn_entries))
                         else xav_a64_entry_st()
                     ))
-                    ok, msg = xav_a64_wl_loop([0], in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))))
+                    ok, msg = xav_a64_wl_loop([0], in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))), xav_t2_fn_in_bytes(fent, lmod))
                     ok1, msg1 = (xav_a64_csp_check(fent, imap, cfg, lmod) if al_truthy(ok) else (ok, msg))
-                    ok2, msg2 = (xav_a64_tier2_check(fent, imap, cfg, lmod) if al_truthy(ok1) else (ok1, msg1))
-                    return (ok2, msg2, n)
+                    return (ok1, msg1, n)
 
 # Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
 # that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
@@ -4373,7 +4375,12 @@ def xav_a64_verify_form_rt(form, rt_tbls: list[Any]) -> tuple[bool, str, int, in
                     if (not al_truthy(ok_m)):
                         return (None, ("[" + mode + " A64-MIR] " + msg_m), al_wrap((nf_h + nf_l)), mf, mi)
                     else:
-                        return (True, "OK", al_wrap((nf_h + nf_l)), mf, mi)
+                        v2_p = al_equal(nth(1, xav_mir_dump_root_of(form, "a64")), 2)
+                        ok_t2, msg_t2 = xav_a64_tier2_verify_mod(mir_fns, lmod, v2_p)
+                        if (not al_truthy(ok_t2)):
+                            return (None, ("[" + mode + " A64-MIR-T2] " + msg_t2), al_wrap((nf_h + nf_l)), mf, mi)
+                        else:
+                            return (True, "OK", al_wrap((nf_h + nf_l)), mf, mi)
 
 # Verify a parsed dump file containing either an AArch64 MIR dump or a standard AIR/x86-64 MIR dump.
 # !caps: (!fs-ro !try)

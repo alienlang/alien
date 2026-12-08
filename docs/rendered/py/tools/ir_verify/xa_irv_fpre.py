@@ -3142,37 +3142,34 @@ def xav_fp_mir_max_ngc(insts: list[Any], mx: int) -> int:
         else:
             return xav_fp_mir_max_ngc(tail(insts), mx)
 
-# Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps.
+# Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps, preserving optional `(ev 1 ...)` evidence.
 # local
 def xav_fp_norm_mir_fns(fns: list[Any], o2_p: bool, acc: list[Any]) -> list[Any]:
     if (fns is None):
         return reverse(acc)
     else:
         fe = head(fns)
+        flen = xav_list_len(fe)
         ngc0 = nth(1, fe)
         ngc = (
             xav_fp_mir_max_ngc(nth(4, fe), 0)
             if (al_truthy(o2_p) and al_truthy(fixnump(ngc0)) and al_num_eq(ngc0, 0))
             else ngc0
         )
-        return xav_fp_norm_mir_fns(tail(fns), o2_p, cons(
-            [
-                nth(0, fe),
-                ngc,
-                nth(2, fe),
-                nth(3, fe),
-                nth(4, fe),
-                (nth(5, fe) if (xav_list_len(fe) >= 6) else None)
-            ],
-            acc
-        ))
+        jts = (nth(5, fe) if (flen >= 6) else None)
+        nfe = (
+            [nth(0, fe), ngc, nth(2, fe), nth(3, fe), nth(4, fe), jts, nth(6, fe)]
+            if (flen >= 7)
+            else [nth(0, fe), ngc, nth(2, fe), nth(3, fe), nth(4, fe), jts]
+        )
+        return xav_fp_norm_mir_fns(tail(fns), o2_p, cons(nfe, acc))
 
 # Verify AIR-H, AIR-L (unprivileged), and post-RA USER-MIR before byte binding.
 # local
 def xav_fp_verify_user_ir(form0) -> str:
     o2_p = al_equal(nth(1, form0), "air-m4b-o2")
     mir_fns = xav_fp_norm_mir_fns(nth(4, form0), o2_p, None)
-    form5 = [sym("xa-air-mir-dump"), nth(1, form0), nth(2, form0), nth(3, form0), mir_fns]
+    form5 = [head(form0), nth(1, form0), nth(2, form0), nth(3, form0), mir_fns]
     ok, msg, _af, _mf, _mi = xav_verify_air_form_rt(form5, xav_make_rt_tables_image())
     if al_truthy(ok):
         return ""

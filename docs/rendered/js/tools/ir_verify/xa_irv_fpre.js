@@ -3562,7 +3562,7 @@ function xavFpMirMaxNgc(insts, mx) {
   }
 }
 
-/** Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps. */
+/** Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps, preserving optional `(ev 1 ...)` evidence. */
 // local
 /** @param {readonly unknown[]} fns @param {boolean} o2P @param {readonly unknown[]} acc @returns {readonly unknown[]} */
 function xavFpNormMirFns(fns, o2P, acc) {
@@ -3570,23 +3570,20 @@ function xavFpNormMirFns(fns, o2P, acc) {
     return reverse(acc);
   } else {
     const fe = head(fns);
+    const flen = xavListLen(fe);
     const ngc0 = nth(1n, fe);
     const ngc = (
       (al_truthy(o2P) && al_truthy(fixnump(ngc0)) && (ngc0 === 0n))
         ? xavFpMirMaxNgc(nth(4n, fe), 0n)
         : ngc0
     );
-    return xavFpNormMirFns(tail(fns), o2P, cons(
-      [
-        nth(0n, fe),
-        ngc,
-        nth(2n, fe),
-        nth(3n, fe),
-        nth(4n, fe),
-        ((xavListLen(fe) >= 6n) ? nth(5n, fe) : null)
-      ],
-      acc
-    ));
+    const jts = ((flen >= 6n) ? nth(5n, fe) : null);
+    const nfe = (
+      (flen >= 7n)
+        ? [nth(0n, fe), ngc, nth(2n, fe), nth(3n, fe), nth(4n, fe), jts, nth(6n, fe)]
+        : [nth(0n, fe), ngc, nth(2n, fe), nth(3n, fe), nth(4n, fe), jts]
+    );
+    return xavFpNormMirFns(tail(fns), o2P, cons(nfe, acc));
   }
 }
 
@@ -3596,7 +3593,7 @@ function xavFpNormMirFns(fns, o2P, acc) {
 function xavFpVerifyUserIr(form0) {
   const o2P = al_equal(nth(1n, form0), "air-m4b-o2");
   const mirFns = xavFpNormMirFns(nth(4n, form0), o2P, null);
-  const form5 = [sym("xa-air-mir-dump"), nth(1n, form0), nth(2n, form0), nth(3n, form0), mirFns];
+  const form5 = [head(form0), nth(1n, form0), nth(2n, form0), nth(3n, form0), mirFns];
   const [ok, msg, _af, _mf, _mi] = xavVerifyAirFormRt(form5, xavMakeRtTablesImage());
   if (al_truthy(ok)) {
     return "";

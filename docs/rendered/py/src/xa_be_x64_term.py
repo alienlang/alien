@@ -315,14 +315,19 @@ def xa_be_x64_emit_ret(args, air_fn, ctx, st):
     data_map = al_at(ctx, 1)
     valtbl = xa_air_fn_valtbl(air_fn)
     no_tc_p = xa_be_x64_fn_no_tc_p(air_fn)
+    raw_mv_p = xa_air_int_fn_raw_mv_p(air_fn)
+    win64_p = (
+        (xa_tgt_win64_abi_p(al_at(ctx, 13)) if (not (al_at(ctx, 13) is None)) else None)
+        if (al_len(ctx) > 13)
+        else None
+    )
     part = xa_be_x64_partition_ret_args(args, xa_air_fn_rets(air_fn), valtbl, None, None)
     gpr_items = head(part)
     fp_items = tail(part)
-    _fp_chk = (
-        None
-        if al_truthy(xa_be_x64_fp_ret_count_ok_p(xa_list_len(fp_items)))
-        else raise_err(("x64 ret FP overflow: max 8 FP/SIMD return regs, got " + str(xa_list_len(fp_items))))
-    )
+    nf = xa_list_len(fp_items)
+    ng = xa_list_len(gpr_items)
+    _fp_chk = (raise_err(("x64 raw-mv ret overflow: ng=" + (str(ng) + (" nf=" + str(nf))))) if (al_truthy(raw_mv_p) and
+        ((nf > xa_be_x64_raw_mv_fp_limit(win64_p)) or (ng > 4) or (al_wrap((ng + nf)) > 8))) else (raise_err(("x64 ret FP overflow: max 8 FP/SIMD return regs, got " + str(nf))) if (not al_truthy(xa_be_x64_fp_ret_count_ok_p(nf))) else None))
     tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"]
     fp_sp = (
         cons(None, None)
@@ -341,10 +346,9 @@ def xa_be_x64_emit_ret(args, air_fn, ctx, st):
                 )(xa_be_x64_emit_parcopy_movs(fp_movs, fr, __th_1))
         )(st)
     )
-    ng = xa_list_len(gpr_items)
     if al_num_eq(ng, 0):
         st1 = xa_be_x64_emit([4, 0, 7], st_fp)
-        __th_1 = (st1 if al_truthy(no_tc_p) else xa_be_x64_emit([150, 224, 0], st1))
+        __th_1 = (st1 if (al_truthy(no_tc_p) or al_truthy(raw_mv_p)) else xa_be_x64_emit([150, 224, 0], st1))
         __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1)
         __th_3 = xa_be_x64_emit_epilogue(fr, __th_2)
         return xa_be_x64_emit([21], __th_3)
@@ -353,12 +357,16 @@ def xa_be_x64_emit_ret(args, air_fn, ctx, st):
         a0 = head(it0)
         box0 = al_equal(str(tail(it0)), "val")
         st1 = xa_be_x64_load_op_gpr(a0, 0, loc_map, vmap, fr, box0, data_map, st_fp)
-        __th_1 = (st1 if al_truthy(no_tc_p) else xa_be_x64_emit([150, 224, 0], st1))
+        __th_1 = (st1 if (al_truthy(no_tc_p) or al_truthy(raw_mv_p)) else xa_be_x64_emit([150, 224, 0], st1))
         __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1)
         __th_3 = xa_be_x64_emit_epilogue(fr, __th_2)
         return xa_be_x64_emit([21], __th_3)
     else:
-        st1 = xa_be_x64_store_mv_extra_typed(gpr_items, 0, loc_map, vmap, fr, data_map, st_fp)
+        st1 = (
+            st_fp
+            if al_truthy(raw_mv_p)
+            else xa_be_x64_store_mv_extra_typed(gpr_items, 0, loc_map, vmap, fr, data_map, st_fp)
+        )
         mv_pairs = xa_be_x64_typed_reg_pairs(gpr_items, ["rax", "rdx", "rcx", "r8"], None, vmap, loc_map, None, None)
         reg_pairs = head(mv_pairs)
         imm_items = tail(mv_pairs)
@@ -370,7 +378,7 @@ def xa_be_x64_emit_ret(args, air_fn, ctx, st):
         )
         st3 = xa_be_x64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2)
         frameless_p = xa_be_x64_fr_frameless_p(fr)
-        st4 = (
+        st4 = (st3 if al_truthy(no_tc_p) else (xa_be_x64_emit([70, 11, 224], st3) if al_truthy(raw_mv_p) else (
             lambda __th_1:
                 (
                     lambda __th_2:
@@ -382,7 +390,7 @@ def xa_be_x64_emit_ret(args, air_fn, ctx, st):
                                 )(xa_be_x64_emit(([14, 11, 4, 8] if al_truthy(frameless_p) else [14, 11, 5, 16]), __th_3))
                         )(xa_be_x64_emit([71, 216, 11], __th_2))
                 )(xa_be_x64_emit([4, 11, ng], __th_1))
-        )(st3)
+        )(st3)))
         __th_1 = st4
         __th_2 = xa_be_x64_emit_prof_exit(fr, __th_1)
         __th_3 = xa_be_x64_emit_epilogue(fr, __th_2)
@@ -2076,13 +2084,28 @@ def xa_be_x64_lower_term(bid, term, next_bid, air_fn, ctx, st):
             cname = xa_air_v_callee_name(args)
             flbl = xa_be_x64_fn_lbl(cname, fn_lbl_map)
             tg = xa_be_x64_retguard_code(xa_air_term_attrs(term))
+            td = (ctx[13] if (al_len(ctx) > 13) else None)
+            st0 = (
+                xa_be_x64_emit_abi_args_setup(
+                    term,
+                    tail(args),
+                    None,
+                    valtbl,
+                    loc_map,
+                    vmap,
+                    fr,
+                    data_map,
+                    td,
+                    True,
+                    st
+                )
+                if (not (xa_air_int_abi_attr(term) is None))
+                else xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, st)
+            )
             st1 = (
                 lambda __th_1:
-                    (
-                        lambda __th_2:
-                            (lambda __th_3: xa_be_x64_emit_epilogue(fr, __th_3))(xa_be_x64_emit_prof_exit(fr, __th_2))
-                    )(xa_be_x64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1))
-            )(st)
+                    (lambda __th_2: xa_be_x64_emit_epilogue(fr, __th_2))(xa_be_x64_emit_prof_exit(fr, __th_1))
+            )(st0)
             if (tg is None):
                 return xa_be_x64_emit([7, flbl], st1)
             else:
