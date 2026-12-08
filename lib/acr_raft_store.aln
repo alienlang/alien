@@ -137,13 +137,11 @@
           (fxor (fxshl (byte s (fx+ off 1)) 16)
                 (fxor (fxshl (byte s (fx+ off 2)) 8) (byte s (fx+ off 3))))))
 
-  ;; Decode a non-negative 64-bit big-endian integer (or -1 sentinel) at off.
-  (def- dec-i64 ((s str) (off i64)) -> i64
+  ;; Decode an unsigned 60-bit big-endian integer at off, returning -1 if >= 2^60.
+  (def- dec-u60 ((s str) (off i64)) -> i64
     (let ((hi (dec-u32 s off))
           (lo (dec-u32 s (fx+ off 4))))
-      (if (and (fx= hi 4294967295) (fx= lo 4294967295))
-        -1
-        (fxor (fxshl hi 32) lo))))
+      (if (fx>= hi 268435456) -1 (fxor (fxshl hi 32) lo))))
 
   ;; Encode a length-prefixed (u32) byte string.
   (def- enc-str ((s str)) -> str
@@ -168,13 +166,15 @@
   (def- enc-voters ((vs (list i64))) -> str
     (cat (enc-u32 (len vs)) (enc-i64-list vs nil)))
 
-  ;; Decode count i64 voter IDs starting at off.
+  ;; Decode count non-negative 60-bit voter IDs starting at off.
   (def- dec-voters-loop ((s str) (off i64) (end i64) (rem i64) (acc (list i64)))
       -> (? (pair (list i64) i64))
     (cond
       ((fx= rem 0) (cons (reverse acc) off))
       ((fx> (fx+ off 8) end) nil)
-      (t (dec-voters-loop s (fx+ off 8) end (fx- rem 1) (cons (dec-i64 s off) acc)))))
+      (t
+       (let ((vid (dec-u60 s off)))
+         (if (fx< vid 0) nil (dec-voters-loop s (fx+ off 8) end (fx- rem 1) (cons vid acc)))))))
 
   ;; Decode a count-prefixed voter list at off.
   (def- dec-voters ((s str) (off i64) (end i64)) -> (? (pair (list i64) i64))
@@ -204,15 +204,15 @@
       ((equal s "cfg-rem") 'cfg-rem)
       (t (sym s))))
 
-  ;; Decode one WalEntry at off within [off, end).
+  ;; Decode one WalEntry at off within [off, end), enforcing non-negative term and index >= 1.
   (def- dec-wal-entry ((s str) (off i64) (end i64)) -> (? (pair WalEntry i64))
     (if (fx> (fx+ off 18) end)
       nil
-      (let* ((tm (dec-i64 s off))
-             (idx (dec-i64 s (fx+ off 8)))
+      (let* ((tm (dec-u60 s off))
+             (idx (dec-u60 s (fx+ off 8)))
              (tlen (dec-u16 s (fx+ off 16)))
              (t-end (fx+ (fx+ off 18) tlen)))
-        (if (fx> t-end end)
+        (if (or (fx< tm 0) (fx< idx 1) (fx> t-end end))
           nil
           (let ((kr (dec-str s t-end end)))
             (if (null kr) nil
@@ -272,11 +272,11 @@
   (def- dec-meta-body ((s str) (off i64) (end i64)) -> (? (tuple i64 (? i64) (list i64) i64))
     (if (fx> (fx+ off 17) end)
       nil
-      (let* ((tm (dec-i64 s off))
+      (let* ((tm (dec-u60 s off))
              (hv (byte s (fx+ off 8)))
-             (vf (dec-i64 s (fx+ off 9)))
+             (vf (dec-u60 s (fx+ off 9)))
              (vr (dec-voters s (fx+ off 17) end)))
-        (if (or (null vr) (fx> hv 1)) nil
+        (if (or (null vr) (fx< tm 0) (fx> hv 1) (and (fx= hv 1) (fx< vf 0))) nil
           (vec tm (if (fx= hv 1) vf nil) (car vr) (cdr vr))))))
 
   ;; Encode meta.bin v2 bytes with magic, version 2, hard state, immutable base-voters, and CRC32C trailer.
@@ -416,10 +416,23 @@
     (log (map i64 WalEntry))
     (last-idx i64))
 
-  ;; Drop entries with index > keep-idx from log map.
-  (def- drop-after-loop ((m (map i64 WalEntry)) (idx i64) (hi i64)) -> (map i64 WalEntry)
+  ;; Drop entries with index > keep-idx from log map in O(|m|) time for sparse/gapped logs.
+  (def- drop-after-keys ((ks (list i64)) (m (map i64 WalEntry)) (keep i64)) -> (map i64 WalEntry)
+    (if (null ks) m
+      (let ((k (car ks)))
+        (drop-after-keys (cdr ks) (if (fx> k keep) (del m k) m) keep))))
+
+  ;; Drop entries in [idx, hi] from log map directly when the span is small relative to |m|.
+  (def- drop-after-dense ((m (map i64 WalEntry)) (idx i64) (hi i64)) -> (map i64 WalEntry)
     (if (fx> idx hi) m
-      (drop-after-loop (if (has m idx) (del m idx) m) (fx+ idx 1) hi)))
+      (drop-after-dense (if (has m idx) (del m idx) m) (fx+ idx 1) hi)))
+
+  ;; Drop entries with index > keep from m in O(min(hi - keep, |m|)) time.
+  (def- drop-after ((m (map i64 WalEntry)) (keep i64) (hi i64)) -> (map i64 WalEntry)
+    (cond
+      ((fx<= hi keep) m)
+      ((fx<= (fx- hi keep) (len m)) (drop-after-dense m (fx+ keep 1) hi))
+      (t (drop-after-keys (map-keys m) m keep))))
 
   ;; Insert WalEntry list into log map, tracking max index.
   (def- put-entries-loop ((es (list WalEntry)) (m (map i64 WalEntry)) (hi i64))
@@ -449,10 +462,11 @@
                      (replayacc-with-last-idx (replayacc-with-log acc (car ins)) (cdr ins)))))))
             ((fx= typ 3)
              (if (not (fx= n 9)) nil
-               (let* ((keep (dec-i64 body 1))
-                      (m1 (drop-after-loop (replayacc-log acc) (fx+ keep 1) (replayacc-last-idx acc))))
-                 (replayacc-with-last-idx (replayacc-with-log acc m1)
-                   (if (fx< keep (replayacc-last-idx acc)) keep (replayacc-last-idx acc))))))
+               (let ((keep (dec-u60 body 1)))
+                 (if (fx< keep 0) nil
+                   (let ((m1 (drop-after (replayacc-log acc) keep (replayacc-last-idx acc))))
+                     (replayacc-with-last-idx (replayacc-with-log acc m1)
+                       (if (fx< keep (replayacc-last-idx acc)) keep (replayacc-last-idx acc))))))))
             (t nil))))))
 
   ;; O(1) structural pre-filter checking whether data at pos can begin a valid WAL frame within [pos, n).
@@ -493,7 +507,7 @@
                (let* ((cnt (dec-u32 body 1))
                       (er (if (fx> cnt 1048576) nil (dec-entries-loop body 5 n cnt nil))))
                  (and (not (null er)) (fx= (cdr er) n)))))
-            ((fx= typ 3) (fx= n 9))
+            ((fx= typ 3) (and (fx= n 9) (fx>= (dec-u60 body 1) 0)))
             (t nil))))))
 
   ;; Verify a contiguous chain of chained-CRC, structurally valid WAL frames from pos to exact EOF n.
@@ -582,11 +596,51 @@
                       (Err (cat "corrupted wal record body at offset " (str off))))
                     (replay-wal-loop data rec-end n rcrc acc1)))))))))))
 
-  ;; Collect chronological WalEntry list for indices in (snap-idx, last-idx].
-  (def- collect-post-snap ((m (map i64 WalEntry)) (idx i64) (hi i64) (acc (list WalEntry))) -> (list WalEntry)
+  ;; Collect map keys strictly greater than snap-idx.
+  (def- post-snap-keys ((ks (list i64)) (snap-idx i64) (acc (list i64))) -> (list i64)
+    (if (null ks) acc
+      (let ((k (car ks)))
+        (post-snap-keys (cdr ks) snap-idx (if (fx> k snap-idx) (cons k acc) acc)))))
+
+  ;; Reverse-append xs onto tail.
+  (def- rev-append-i64s ((xs (list i64)) (tail (list i64))) -> (list i64)
+    (if (null xs) tail (rev-append-i64s (cdr xs) (cons (car xs) tail))))
+
+  ;; Split list xs into two halves (a . b) for O(n log n) merge sort.
+  (def- split-i64s ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs) (cons a b) (split-i64s (cdr xs) b (cons (car xs) a))))
+
+  ;; Merge two ascending i64 lists tail-recursively.
+  (def- merge-i64s ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-append-i64s acc b))
+      ((null b) (rev-append-i64s acc a))
+      ((fx<= (car a) (car b)) (merge-i64s (cdr a) b (cons (car a) acc)))
+      (t (merge-i64s a (cdr b) (cons (car b) acc)))))
+
+  ;; Sort an i64 list in ascending order in O(n log n).
+  (def- sort-i64s ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs))) xs
+      (let ((sp (split-i64s xs nil nil)))
+        (merge-i64s (sort-i64s (car sp)) (sort-i64s (cdr sp)) nil))))
+
+  ;; Gather WalEntry records for sorted ascending indices ks.
+  (def- collect-by-keys ((m (map i64 WalEntry)) (ks (list i64)) (acc (list WalEntry))) -> (list WalEntry)
+    (if (null ks) (reverse acc)
+      (collect-by-keys m (cdr ks) (cons (get m (car ks)) acc))))
+
+  ;; Collect chronological WalEntry list for dense contiguous indices in [idx, hi] without sorting.
+  (def- collect-post-snap-dense ((m (map i64 WalEntry)) (idx i64) (hi i64) (acc (list WalEntry))) -> (list WalEntry)
     (if (fx> idx hi)
       (reverse acc)
-      (collect-post-snap m (fx+ idx 1) hi (if (has m idx) (cons (get m idx) acc) acc))))
+      (collect-post-snap-dense m (fx+ idx 1) hi (if (has m idx) (cons (get m idx) acc) acc))))
+
+  ;; Collect chronological WalEntry list for indices > snap-idx: O(n) dense fast path, O(|m| log |m|) sparse fallback.
+  (def- collect-post-snap ((m (map i64 WalEntry)) (snap-idx i64) (hi i64)) -> (list WalEntry)
+    (cond
+      ((or (fx<= hi snap-idx) (fx= (len m) 0)) nil)
+      ((fx<= (fx- hi snap-idx) (fx* 2 (len m))) (collect-post-snap-dense m (fx+ snap-idx 1) hi nil))
+      (t (collect-by-keys m (sort-i64s (post-snap-keys (map-keys m) snap-idx nil)) nil))))
 
   ;; Decode snap.bin bytes into #(snap-idx snap-term snap-voters snap-kv) or Err.
   (def- decode-snap-file ((blob str)) -> (Result (tuple i64 i64 (list i64) (map str str)) str)
@@ -594,10 +648,10 @@
       (if (or (fx< n 28) (not (equal (sub blob 0 4) "RSN1")) (not (verify-crc blob)))
         (Err "corrupted snap.bin header or crc")
         (let* ((end (fx- n 4))
-               (sidx (dec-i64 blob 4))
-               (stm (dec-i64 blob 12))
+               (sidx (dec-u60 blob 4))
+               (stm (dec-u60 blob 12))
                (vr (dec-voters blob 20 end)))
-          (if (or (null vr) (fx> (fx+ (cdr vr) 4) end))
+          (if (or (fx< sidx 0) (fx< stm 0) (null vr) (fx> (fx+ (cdr vr) 4) end))
             (Err "corrupted snap.bin voters")
             (let* ((kcnt (dec-u32 blob (cdr vr)))
                    (kvr (dec-kv-loop blob (fx+ (cdr vr) 4) end kcnt (map))))
@@ -698,7 +752,7 @@
                  (match tr-ok
                    ((Err e) (Err e))
                    ((Ok _)
-                    (let ((es (collect-post-snap (replayacc-log acc1) (fx+ (at sp 0) 1) (replayacc-last-idx acc1) nil)))
+                    (let ((es (collect-post-snap (replayacc-log acc1) (at sp 0) (replayacc-last-idx acc1))))
                       (Ok (cons (make-raftrecovered (replayacc-term acc1) (replayacc-voted-for acc1)
                                   (replayacc-voters acc1) (at sp 0) (at sp 1) (at sp 2) (at sp 3) es trunc-p)
                                 last-crc))))))))))))))

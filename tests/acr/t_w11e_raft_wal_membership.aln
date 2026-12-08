@@ -567,6 +567,90 @@
     (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" exdir) ""))))
   t)
 
+;; Encode a big-endian 64-bit integer from explicit (hi, lo) u32 halves for raw WAL crafting.
+(def- enc-u64-halves ((hi i64) (lo i64)) -> str
+  (cat (enc-u32 hi) (enc-u32 lo)))
+
+;; Encode a big-endian 64-bit non-negative integer.
+(def- enc-i64-be ((v i64)) -> str
+  (enc-u64-halves (fxand (fxshr v 32) 4294967295) (fxand v 4294967295)))
+
+;; Encode a chained RWL2 WAL frame from prev-crc, returning (cons frame-bytes frame-crc).
+(def- chain-wal-frame ((prev-crc i64) (body str)) -> (pair str i64)
+  (let* ((lbe (enc-u32 (len body)))
+         (buf (cat "RWLF" (enc-u32 prev-crc) lbe body))
+         (crc (bytes-crc32c buf 0 (len buf))))
+    (cons (cat lbe (enc-u32 crc) body) crc)))
+
+;; Encode a single minimal WalEntry (tag "noop", empty key/v1/v2) at (term, idx).
+(def- enc-noop-wal-entry ((tm i64) (idx i64)) -> str
+  (cat (enc-i64-be tm) (enc-i64-be idx) (bytes-byte 0) (bytes-byte 4) "noop" (enc-u32 0) (enc-u32 0) (enc-u32 0)))
+
+;; Verify WAL recovery handles large index gaps in O(|m| log |m|) without O(index-gap) CPU hangs,
+;; and rejects wrapped high-bit u64 / zero-index fields in WAL-APPEND and WAL-TRUNCATE.
+(def- test-wal-index-gap-and-u60-hardening ((base-dir str)) -> bool (!io !fs !exec !try)
+  (let* ((icrc 1381452850)
+         (hdr (cat "RWL2" (enc-u32 2)))
+         (e1 (enc-noop-wal-entry 1 1))
+         (ehi (enc-noop-wal-entry 1 500000000))
+         (f1 (chain-wal-frame icrc (cat (bytes-byte 2) (enc-u32 2) e1 ehi)))
+         (f-tr (chain-wal-frame (cdr f1) (cat (bytes-byte 3) (enc-i64-be 1)))))
+    ;; Case 5a: WAL-APPEND with 500M index gap + WAL-TRUNCATE(keep=1) must finish in O(|m|) (< 500ms).
+    (let* ((d1 (cat base-dir "/gap_trunc"))
+           (_ (xa-try (lambda () (sys-mkdir d1))))
+           (fd (fd-open (cat d1 "/wal.bin") 86 420)))
+      (fd-pwrite fd (cat hdr (car f1) (car f-tr)) 0) (fd-fdatasync fd) (fd-close fd)
+      (let* ((t0 (sys-time-ns))
+             (r (rs/raft-store-recover-dir d1 (list 0)))
+             (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check "wal-gap-trunc fast (< 500ms)" (fx< ms 500))
+        (match r
+          ((Ok rec)
+           (check "wal-gap-trunc kept 1 entry" (fx= (len (rs/raftrecovered-entries rec)) 1))
+           (check "wal-gap-trunc entry idx == 1" (fx= (rs/walentry-index (car (rs/raftrecovered-entries rec))) 1)))
+          ((Err e) (error (cat "FAIL wal-gap-trunc: " e))))))
+    ;; Case 5b: WAL-APPEND with 500M index gap (no truncate) -> collect-post-snap in O(|m| log |m|).
+    (let* ((d2 (cat base-dir "/gap_collect"))
+           (_ (xa-try (lambda () (sys-mkdir d2))))
+           (fd (fd-open (cat d2 "/wal.bin") 86 420)))
+      (fd-pwrite fd (cat hdr (car f1)) 0) (fd-fdatasync fd) (fd-close fd)
+      (let* ((t0 (sys-time-ns))
+             (r (rs/raft-store-recover-dir d2 (list 0)))
+             (ms (fx/ (fx- (sys-time-ns) t0) 1000000)))
+        (check "wal-gap-collect fast (< 500ms)" (fx< ms 500))
+        (match r
+          ((Ok rec)
+           (let ((es (rs/raftrecovered-entries rec)))
+             (check "wal-gap-collect count == 2" (fx= (len es) 2))
+             (check "wal-gap-collect ascending order"
+               (and (fx= (rs/walentry-index (car es)) 1)
+                    (fx= (rs/walentry-index (car (cdr es))) 500000000)))))
+          ((Err e) (error (cat "FAIL wal-gap-collect: " e))))))
+    ;; Case 5c: mid-WAL WAL-TRUNCATE with high-bit u64 (0x8000000000000000) followed by valid frame -> Err.
+    (let* ((d3 (cat base-dir "/bad_u60_trunc"))
+           (_ (xa-try (lambda () (sys-mkdir d3))))
+           (f-bad (chain-wal-frame icrc (cat (bytes-byte 3) (enc-u64-halves 2147483648 0))))
+           (f-next (chain-wal-frame (cdr f-bad) (cat (bytes-byte 2) (enc-u32 1) e1)))
+           (fd (fd-open (cat d3 "/wal.bin") 86 420)))
+      (fd-pwrite fd (cat hdr (car f-bad) (car f-next)) 0) (fd-fdatasync fd) (fd-close fd)
+      (match (rs/raft-store-recover-dir d3 (list 0))
+        ((Ok _) (error "FAIL wal bad-u60 truncate silently accepted!"))
+        ((Err _) t)))
+    ;; Case 5d: mid-WAL WAL-APPEND with index == 0 followed by valid frame -> Err.
+    (let* ((d4 (cat base-dir "/bad_idx0"))
+           (_ (xa-try (lambda () (sys-mkdir d4))))
+           (e0 (enc-noop-wal-entry 1 0))
+           (f-bad (chain-wal-frame icrc (cat (bytes-byte 2) (enc-u32 1) e0)))
+           (f-next (chain-wal-frame (cdr f-bad) (cat (bytes-byte 2) (enc-u32 1) e1)))
+           (fd (fd-open (cat d4 "/wal.bin") 86 420)))
+      (fd-pwrite fd (cat hdr (car f-bad) (car f-next)) 0) (fd-fdatasync fd) (fd-close fd)
+      (match (rs/raft-store-recover-dir d4 (list 0))
+        ((Ok _) (error "FAIL wal index=0 entry silently accepted!"))
+        ((Err _) t)))
+    (xa-try (lambda () (sys-exec (list "rm" "-rf" "--" (cat base-dir "/gap_trunc") (cat base-dir "/gap_collect")
+                                       (cat base-dir "/bad_u60_trunc") (cat base-dir "/bad_idx0")) "")))
+    t))
+
 ;; Entry point.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
   (let* ((base (cat "/tmp/alien_w11e_raft_" (str (sys-time-ns))))
@@ -575,6 +659,7 @@
     (test-h2-mid-wal-len-and-enoent base)
     (test-n2-torn-forged-frame-and-rwl2 base)
     (test-r3-wal-chain-and-scale base)
+    (test-wal-index-gap-and-u60-hardening base)
     (test-h1-durability-errors base)
     (test-h3-rollback-across-restart base)
     (test-m4-removed-server-no-disruption)
