@@ -58,6 +58,8 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make test-web` | Runs the AlienWeb test suite (`tests/web/run_web_tests.aln $(WEB_TEST_ARGS)`). |
 | `make test-mvc` | Runs the AlienMVC core, full-stack, and `alien-mvc` CLI test suites (`tests/mvc/`). |
 | `make ml-runtime` | Builds the native Alien-ML host-device runtime (`alien-ml-rt` and `libalien_ml_rt.so`). |
+| `make build-aln-tools` | Builds the opt-in native [checkpoint, scorecard, and recommender CLIs](../tools/aln/README.md) under `build/aln/`. |
+| `make test-aln-tools` | Runs the native utilities on synthetic fixtures and runs the recommender engine's CPU self-test. The engine build requires a C11 compiler, but no CUDA SDK or GPU. |
 | `make alien-serve` | Builds the standalone ACR OpenAI-compatible ML serving binary (`build/alien-serve` from `tools/ml/alien_serve.aln`). |
 | `make ptx-check` | Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify-ptx-repro.aln` and `audit-all-ptx-sass.aln --fail-on-spill`). |
 | `make test-ml-vulkan` | Runs the Alien-ML Vulkan compute and runtime tests (`m13_vulkan_ml_test.aln`, `p8_vulkan_rt_test.aln`). |

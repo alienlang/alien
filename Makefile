@@ -1207,6 +1207,29 @@ check: all stage0-smoke
 fuzz: all
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-runner fuzz
 
+# Native ML utilities are opt-in and do not change the core tools build.
+ALN_TOOLS_COMPILER ?= build/alien
+ALN_TOOLS_BACKEND ?=
+ALN_TOOL_NAMES := aln_ckpt_tool aln_scorecard_report aln_recsys_runner
+ALN_TOOL_BINS := $(addprefix build/aln/,$(ALN_TOOL_NAMES))
+ALN_TOOL_LIBS := $(wildcard lib/*.aln) lib/ml/math_pure.aln
+ALN_TOOLS_RECSYS ?= $(ML_RT_BUILD)/alien-recsys-e2e
+
+.PHONY: build-aln-tools test-aln-tools
+build-aln-tools: $(ALN_TOOL_BINS)
+
+build/aln/%: tools/aln/%.aln $(ALN_TOOLS_COMPILER) $(ALN_TOOLS_BACKEND) $(ALN_TOOL_LIBS) | build
+	@mkdir -p build/aln
+	"$(ALN_TOOLS_COMPILER)" $(if $(ALN_TOOLS_BACKEND),--compiler "$(abspath $(ALN_TOOLS_BACKEND))") -O2 --lib-dir lib --file "$<" --bin "$@"
+
+$(ML_RT_BUILD)/alien-recsys-e2e: $(ML_RT_DIR)/alien_recsys_e2e.c $(ML_RT_HEADERS)
+	@command -v "$(firstword $(CC))" >/dev/null 2>&1 || { printf '[SKIP] test-aln-tools: %s not found\n' '$(firstword $(CC))'; exit 1; }
+	@mkdir -p $(ML_RT_BUILD)
+	$(CC) -O3 -std=c11 -Wall -Wextra -Werror -pthread "$<" -lm -ldl -o "$@"
+
+test-aln-tools: build-aln-tools $(ALN_TOOLS_RECSYS)
+	sh tools/aln/test_aln_tools.sh build/aln "$(ALN_TOOLS_RECSYS)"
+
 # Fast (<1s) check that compiler/web/multi_target tests and Lean proofs are wired with zero orphans or verify: duplicates.
 check-test-hygiene: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tools/scripts/check-test-hygiene.aln
