@@ -47255,8 +47255,9 @@ static inline CUresult rt_cuda_jag_dense_bmm(
     int64_t B, int64_t total_L, int64_t max_L, int64_t K, int64_t N,
     float ab_scale, float out_inv_scale
 ) {
-    if (!st || !js || !js->initialized) return RT_JAG_CUDA_EINVAL;
-    if (B <= 0 || total_L <= 0 || max_L <= 0 || K <= 0 || N <= 0) return CUDA_SUCCESS;
+    if (!st || !js || !js->initialized || K < 0) return RT_JAG_CUDA_EINVAL;
+    /* K == 0 still launches: an empty reduction must write zero rows, not leave out_jag stale. */
+    if (B <= 0 || total_L <= 0 || max_L <= 0 || N <= 0) return CUDA_SUCCESS;
     CUfunction fn = NULL;
     if (in_dt == RT_JAG_DT_BF16 && out_dt == RT_JAG_DT_BF16) {
         if (silu_epilogue && !trans_y) fn = js->fn_jdbmm_bf16_silu;
