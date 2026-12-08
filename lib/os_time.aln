@@ -49,7 +49,7 @@
     TimePageSlot make-timepageslot timepageslot-p timepageslot-page-class timepageslot-seq
     timepageslot-seq-hi timepageslot-bytes timepageslot-retired timepageslot-in-update
     time-page-from-broker time-page-from-broker-64 time-page-encode time-page-decode time-page-slot-init
-    time-page-begin-write time-page-finish-write time-page-publish time-page-read-once
+    time-page-begin-write time-page-finish-write time-page-publish time-page-recover time-page-read-once
     time-page-read-with-trace
     ;; TimeCap requests and consent
     TimeCapReq make-timecapreq timecapreq-p timecapreq-cap-active timecapreq-cap-holder
@@ -187,27 +187,29 @@
   (def- counter-mask ((src ht/ClockSource)) -> i64
     (fx- (fxshl 1 (min2 (ht/clocksource-counter-bits src) 52)) 1))
 
-  ;; Initialize a monotonic clock from a non-wall ClockSource and explicit init-raw baseline; unqualified counters zero raw TimePage fields.
+  ;; Initialize a monotonic clock from a non-wall ClockSource and explicit init-raw baseline; qualified clocks bind counter-base == init-raw.
   (def time-mono-init ((src ht/ClockSource) (init-mono-us i64) (counter-base i64) (mult-q32 i64) (shift i64) (init-raw i64))
       -> (res/Result MonoClock str)
     (cond ((or (not (hc/hal-clock-ok-p src)) (ht/clocksource-wall src)) (res/Err "ERR_ARG"))
           ((not (and (natp init-mono-us) (natp counter-base) (natp mult-q32) (inr shift 0 63)
                      (inr init-raw 0 (counter-mask src))))
            (res/Err "ERR_ARG"))
+          ((and (ht/clocksource-qualified src) (not (fx= counter-base init-raw))) (res/Err "ERR_ARG"))
           (t (let ((q (ht/clocksource-qualified src)))
                (res/Ok (make-monoclock src init-mono-us (ht/clocksource-err-us src) q
-                                       (if q counter-base 0) (if q mult-q32 0) (if q shift 0) init-raw 0))))))
+                                       (if q init-raw 0) (if q mult-q32 0) (if q shift 0) init-raw 0))))))
 
-  ;; Advance a monotonic clock to new-mono-us; refuses regression or overflow past 52 bits.
+  ;; Advance a host-monotonic clock to new-mono-us; refuses hardware counter clocks (prevents double-counting), regression or overflow.
   (def time-mono-advance ((mc MonoClock) (new-mono-us i64)) -> (res/Result MonoClock str)
-    (cond ((not (natp new-mono-us)) (res/Err "ERR_LIMIT"))
+    (cond ((not (fx= (ht/clocksource-kind (monoclock-source mc)) (CLK-HOST-MONO))) (res/Err "ERR_STATE"))
+          ((not (natp new-mono-us)) (res/Err "ERR_LIMIT"))
           ((fx< new-mono-us (monoclock-mono-us mc)) (res/Err "ERR_ROLLBACK"))
           (t (res/Ok (make-monoclock (monoclock-source mc) new-mono-us (monoclock-err-us mc)
                                      (monoclock-qualified mc) (monoclock-counter-base mc)
                                      (monoclock-mult-q32 mc) (monoclock-shift mc) (monoclock-last-raw mc)
                                      (monoclock-rem-ticks mc))))))
 
-  ;; Extend a hardware counter reading (24..52 bits) into monotonic microseconds with exact remainder carry and overflow refusal.
+  ;; Extend a hardware counter reading (24..52 bits) into monotonic microseconds, keeping counter-base bound to raw-val.
   (def time-mono-extend-counter ((mc MonoClock) (raw-val i64)) -> (res/Result MonoClock str)
     (let* ((src (monoclock-source mc)) (mask (counter-mask src)) (freq (ht/clocksource-freq-hz src)))
       (cond ((or (fx< raw-val 0) (fx> raw-val mask)) (res/Err "ERR_ARG"))
@@ -224,7 +226,8 @@
                      (if (fx> du2 (fx- max-add du1))
                        (res/Err "ERR_LIMIT")
                        (res/Ok (make-monoclock src (fx+ cur (fx+ du1 du2)) (monoclock-err-us mc)
-                                               (monoclock-qualified mc) (monoclock-counter-base mc)
+                                               (monoclock-qualified mc)
+                                               (if (monoclock-qualified mc) raw-val 0)
                                                (monoclock-mult-q32 mc) (monoclock-shift mc) raw-val nrem))))))))))
 
   ;; AlienFS lease timestamp max(1, floor(mono_us / 1000)), never wall time.
@@ -301,96 +304,134 @@
   (def time-pl031-source ((err-us i64) (drift-ppm i64)) -> ht/ClockSource
     (ht/make-clocksource (CLK-RTC) 1 32 err-us nil t 1 drift-ppm pl031-read-begin pl031-step))
 
-  ;; Issue one CMOS register select (preserving NMI-disable bit 0x80 on index port) and data read with tag.
-  (def- cmos-read-ops ((reg i64) (tag i64)) -> (list ht/BusOp)
-    (list (ht/MmioWr 0 0 1 (fxor (fxand reg 127) 128) 0) (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd 0 1 1 tag)))
+  ;; Issue one CMOS register select preserving caller NMI policy bit (0 or 0x80) on index port and data read with tag.
+  (def- cmos-read-ops ((reg i64) (tag i64) (nmi-bit i64)) -> (list ht/BusOp)
+    (list (ht/MmioWr 0 0 1 (fxor (fxand reg 127) nmi-bit) 0) (ht/Fence (ht/FENCE-FULL)) (ht/MmioRd 0 1 1 tag)))
 
-  ;; Decode raw CMOS bytes in words [retries, regB, sec, min, hour, day, month, year] with strict 12/24h validation.
+  ;; Decode raw CMOS bytes in words [retries, regB, sec, min, hour, day, month, year, cent, nmi-bit, cent-reg].
   (def- cmos-decode-ms ((ws (vec i64))) -> i64
-    (let* ((regb (at ws 1)) (binp (fx= (fxand regb 4) 4)) (h24p (fx= (fxand regb 2) 2))
-           (rsec (at ws 2)) (rmin (at ws 3)) (rhr (at ws 4))
-           (rday (at ws 5)) (rmon (at ws 6)) (ryr (at ws 7))
-           (pm (fx= (fxand rhr 128) 128)) (hr-raw (fxand rhr 127))
-           (sec (if binp rsec (bcd-to-bin rsec))) (minute (if binp rmin (bcd-to-bin rmin)))
-           (hr0 (if binp hr-raw (bcd-to-bin hr-raw))) (day (if binp rday (bcd-to-bin rday)))
-           (mon (if binp rmon (bcd-to-bin rmon))) (yr0 (if binp ryr (bcd-to-bin ryr))))
-      (cond ((or (fx< sec 0) (fx< minute 0) (fx< hr0 0) (fx< day 0) (fx< mon 0) (fx< yr0 0)) -1)
+    (let* ((regb (at ws 1))
+           (binp (fx= (fxand regb 4) 4))
+           (h24p (fx= (fxand regb 2) 2))
+           (rsec (at ws 2))
+           (rmin (at ws 3))
+           (rhr (at ws 4))
+           (rday (at ws 5))
+           (rmon (at ws 6))
+           (ryr (at ws 7))
+           (rcent (at ws 8))
+           (creg (at ws 10))
+           (pm (fx= (fxand rhr 128) 128))
+           (hr-raw (fxand rhr 127))
+           (sec (if binp rsec (bcd-to-bin rsec)))
+           (minute (if binp rmin (bcd-to-bin rmin)))
+           (hr0 (if binp hr-raw (bcd-to-bin hr-raw)))
+           (day (if binp rday (bcd-to-bin rday)))
+           (mon (if binp rmon (bcd-to-bin rmon)))
+           (yr0 (if binp ryr (bcd-to-bin ryr)))
+           (cent
+             (cond
+               ((fx= creg 0) 20)
+               (binp rcent)
+               (t (bcd-to-bin rcent)))))
+      (cond ((or (fx< sec 0) (fx< minute 0) (fx< hr0 0) (fx< day 0) (fx< mon 0) (fx< yr0 0) (fx< cent 0)) -1)
             ((and h24p (or pm (not (inr hr0 0 23)))) -1)
             ((and (not h24p) (not (inr hr0 1 12))) -1)
             (t (let ((hour (if h24p hr0 (fx+ (fxmod hr0 12) (if pm 12 0)))))
-                 (time-gregorian-to-unix-ms (fx+ 2000 yr0) mon day hour minute sec))))))
+                 (time-gregorian-to-unix-ms (fx+ (fx* cent 100) yr0) mon day hour minute sec))))))
 
-  ;; Retry a CMOS read from UIP poll phase 1, or fail ERR_DEV_TIMEOUT after 8 retries.
-  (def- cmos-retry ((st ht/DrvState) (retries i64) (delayp bool)) -> ht/DrvStep
-    (if (fx>= retries 8) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_TIMEOUT" 0))
-      (let ((ops (cmos-read-ops 10 1)))
-        (ht/drv-continue (ht/make-drvstate 1 (vec (fx+ retries 1) 0 0 0 0 0 0 0) "")
-                         (if delayp (append (list (ht/DelayUs 500)) ops) ops)))))
+  ;; Retry a CMOS read from UIP poll phase 1 preserving NMI and century policy, or fail ERR_DEV_TIMEOUT after 8 retries.
+  (def- cmos-retry ((st ht/DrvState) (ws (vec i64)) (delayp bool)) -> ht/DrvStep
+    (let ((retries (at ws 0)) (nmi (at ws 9)) (creg (at ws 10)))
+      (if (fx>= retries 8) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_TIMEOUT" 0))
+        (let ((ops (cmos-read-ops 10 1 nmi)))
+          (ht/drv-continue (ht/make-drvstate 1 (vec (fx+ retries 1) 0 0 0 0 0 0 0 20 nmi creg) "")
+                           (if delayp (append (list (ht/DelayUs 500)) ops) ops))))))
 
-  ;; Handle one CMOS EvRead across phases 1..15: UIP=0, snapshot A (regB, sec..yr), UIP=0, coherent snapshot B (sec..yr).
+  ;; Finish CMOS read after coherent snapshot B (verifying century register when configured).
+  (def- cmos-finish ((st ht/DrvState) (ws (vec i64))) -> ht/DrvStep
+    (let ((ms (cmos-decode-ms ws)))
+      (if (fx< ms 0) (ht/drv-finish st (hc/hal-err 1 "ERR_CORRUPT" 0))
+        (ht/drv-finish (ht/drvstate-with-phase st 20) (hc/hal-ok (ht/DvInt ms) 0)))))
+
+  ;; Handle one CMOS EvRead across snapshot A (regB, sec..yr, optional century) and coherent snapshot B (regB, sec..yr, optional century).
   (def- cmos-on-read ((st ht/DrvState) (tg i64) (lo i64)) -> ht/DrvStep
-    (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (retries (at ws 0)))
+    (let* ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)) (retries (at ws 0))
+           (nmi (at ws 9)) (creg (at ws 10)))
       (cond
         ((and (fx= ph 1) (fx= tg 1))
-         (if (fx= (fxand lo 128) 128) (cmos-retry st retries t)
-           (ht/drv-continue (ht/drvstate-with-phase st 2) (cmos-read-ops 11 2))))
+         (if (fx= (fxand lo 128) 128) (cmos-retry st ws t)
+           (ht/drv-continue (ht/drvstate-with-phase st 2) (cmos-read-ops 11 2 nmi))))
         ((and (fx= ph 2) (fx= tg 2))
-         (ht/drv-continue (ht/make-drvstate 3 (vec retries lo 0 0 0 0 0 0) "") (cmos-read-ops 0 3)))
+         (ht/drv-continue (ht/make-drvstate 3 (vec retries lo 0 0 0 0 0 0 20 nmi creg) "") (cmos-read-ops 0 3 nmi)))
         ((and (fx= ph 3) (fx= tg 3))
-         (ht/drv-continue (ht/make-drvstate 4 (vec retries (at ws 1) lo 0 0 0 0 0) "") (cmos-read-ops 2 4)))
+         (ht/drv-continue (ht/make-drvstate 4 (vec retries (at ws 1) lo 0 0 0 0 0 20 nmi creg) "") (cmos-read-ops 2 4 nmi)))
         ((and (fx= ph 4) (fx= tg 4))
-         (ht/drv-continue (ht/make-drvstate 5 (vec retries (at ws 1) (at ws 2) lo 0 0 0 0) "") (cmos-read-ops 4 5)))
+         (ht/drv-continue (ht/make-drvstate 5 (vec retries (at ws 1) (at ws 2) lo 0 0 0 0 20 nmi creg) "") (cmos-read-ops 4 5 nmi)))
         ((and (fx= ph 5) (fx= tg 5))
-         (ht/drv-continue (ht/make-drvstate 6 (vec retries (at ws 1) (at ws 2) (at ws 3) lo 0 0 0) "") (cmos-read-ops 7 6)))
+         (ht/drv-continue (ht/make-drvstate 6 (vec retries (at ws 1) (at ws 2) (at ws 3) lo 0 0 0 20 nmi creg) "") (cmos-read-ops 7 6 nmi)))
         ((and (fx= ph 6) (fx= tg 6))
-         (ht/drv-continue (ht/make-drvstate 7 (vec retries (at ws 1) (at ws 2) (at ws 3) (at ws 4) lo 0 0) "") (cmos-read-ops 8 7)))
+         (ht/drv-continue (ht/make-drvstate 7 (vec retries (at ws 1) (at ws 2) (at ws 3) (at ws 4) lo 0 0 20 nmi creg) "") (cmos-read-ops 8 7 nmi)))
         ((and (fx= ph 7) (fx= tg 7))
-         (ht/drv-continue (ht/make-drvstate 8 (vec retries (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) lo 0) "") (cmos-read-ops 9 8)))
+         (ht/drv-continue (ht/make-drvstate 8 (vec retries (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) lo 0 20 nmi creg) "") (cmos-read-ops 9 8 nmi)))
         ((and (fx= ph 8) (fx= tg 8))
-         (ht/drv-continue (ht/make-drvstate 9 (vec retries (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) lo) "") (cmos-read-ops 10 9)))
+         (let ((ws1 (vec retries (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) lo 20 nmi creg)))
+           (if (fx> creg 0)
+             (ht/drv-continue (ht/make-drvstate 16 ws1 "") (cmos-read-ops creg 16 nmi))
+             (ht/drv-continue (ht/make-drvstate 9 ws1 "") (cmos-read-ops 10 9 nmi)))))
+        ((and (fx= ph 16) (fx= tg 16))
+         (let ((ws1 (vec retries (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) (at ws 7) lo nmi creg)))
+           (ht/drv-continue (ht/make-drvstate 9 ws1 "") (cmos-read-ops 10 9 nmi))))
         ((and (fx= ph 9) (fx= tg 9))
-         (if (fx= (fxand lo 128) 128) (cmos-retry st retries t)
-           (ht/drv-continue (ht/drvstate-with-phase st 10) (cmos-read-ops 0 10))))
+         (if (fx= (fxand lo 128) 128) (cmos-retry st ws t)
+           (ht/drv-continue (ht/drvstate-with-phase st 17) (cmos-read-ops 11 17 nmi))))
+        ((and (fx= ph 17) (fx= tg 17))
+         (if (fx= lo (at ws 1)) (ht/drv-continue (ht/drvstate-with-phase st 10) (cmos-read-ops 0 10 nmi)) (cmos-retry st ws nil)))
         ((and (fx= ph 10) (fx= tg 10))
-         (if (fx= lo (at ws 2)) (ht/drv-continue (ht/drvstate-with-phase st 11) (cmos-read-ops 2 11)) (cmos-retry st retries nil)))
+         (if (fx= lo (at ws 2)) (ht/drv-continue (ht/drvstate-with-phase st 11) (cmos-read-ops 2 11 nmi)) (cmos-retry st ws nil)))
         ((and (fx= ph 11) (fx= tg 11))
-         (if (fx= lo (at ws 3)) (ht/drv-continue (ht/drvstate-with-phase st 12) (cmos-read-ops 4 12)) (cmos-retry st retries nil)))
+         (if (fx= lo (at ws 3)) (ht/drv-continue (ht/drvstate-with-phase st 12) (cmos-read-ops 4 12 nmi)) (cmos-retry st ws nil)))
         ((and (fx= ph 12) (fx= tg 12))
-         (if (fx= lo (at ws 4)) (ht/drv-continue (ht/drvstate-with-phase st 13) (cmos-read-ops 7 13)) (cmos-retry st retries nil)))
+         (if (fx= lo (at ws 4)) (ht/drv-continue (ht/drvstate-with-phase st 13) (cmos-read-ops 7 13 nmi)) (cmos-retry st ws nil)))
         ((and (fx= ph 13) (fx= tg 13))
-         (if (fx= lo (at ws 5)) (ht/drv-continue (ht/drvstate-with-phase st 14) (cmos-read-ops 8 14)) (cmos-retry st retries nil)))
+         (if (fx= lo (at ws 5)) (ht/drv-continue (ht/drvstate-with-phase st 14) (cmos-read-ops 8 14 nmi)) (cmos-retry st ws nil)))
         ((and (fx= ph 14) (fx= tg 14))
-         (if (fx= lo (at ws 6)) (ht/drv-continue (ht/drvstate-with-phase st 15) (cmos-read-ops 9 15)) (cmos-retry st retries nil)))
+         (if (fx= lo (at ws 6)) (ht/drv-continue (ht/drvstate-with-phase st 15) (cmos-read-ops 9 15 nmi)) (cmos-retry st ws nil)))
         ((and (fx= ph 15) (fx= tg 15))
-         (if (not (fx= lo (at ws 7))) (cmos-retry st retries nil)
-           (let ((ms (cmos-decode-ms ws)))
-             (if (fx< ms 0) (ht/drv-finish st (hc/hal-err 1 "ERR_CORRUPT" 0))
-               (ht/drv-finish (ht/drvstate-with-phase st 16) (hc/hal-ok (ht/DvInt ms) 0))))))
+         (cond ((not (fx= lo (at ws 7))) (cmos-retry st ws nil))
+               ((fx> creg 0) (ht/drv-continue (ht/drvstate-with-phase st 18) (cmos-read-ops creg 18 nmi)))
+               (t (cmos-finish st ws))))
+        ((and (fx= ph 18) (fx= tg 18))
+         (if (fx= lo (at ws 8)) (cmos-finish st ws) (cmos-retry st ws nil)))
         (t (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))))
 
-  ;; CMOS MC146818 RTC transducer: polls UIP, reads fields, re-reads seconds for stability.
+  ;; CMOS MC146818 RTC transducer: preserves NMI policy bit, validates regB/century coherence across two snapshots.
   (def- cmos-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
     (match ev
       ((ht/EvStart)
        (if (fx= (ht/drvstate-phase st) 0)
-         (ht/drv-continue (ht/make-drvstate 1 (vec 0 0 0 0 0 0 0 0) "") (cmos-read-ops 10 1))
+         (let ((ws (ht/drvstate-words st)))
+           (ht/drv-continue (ht/make-drvstate 1 ws "") (cmos-read-ops 10 1 (at ws 9))))
          (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))
       ((ht/EvRead tg lo _hi) (cmos-on-read st tg lo))
       ((ht/EvTimeout _) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_TIMEOUT" 0)))
       ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" c)))
       (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0)))))
 
-  ;; Start state for a CMOS MC146818 RTC read.
-  (def- cmos-read-begin () -> ht/DrvState
-    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0) ""))
+  ;; Build a CMOS MC146818 RTC ClockSource preserving nmi-disable policy and century-reg (0 = 2000..2099 policy, 1..127 = register index).
+  (def time-cmos-rtc-source ((err-us i64) (drift-ppm i64) (nmi-disable bool) (century-reg i64))
+      -> (res/Result ht/ClockSource str)
+    (if (not (and (inr err-us 0 1000000) (inr drift-ppm 0 (TIME-MAX-DRIFT-PPM)) (inr century-reg 0 127)))
+      (res/Err "ERR_ARG")
+      (let ((nmi-bit (if nmi-disable 128 0)))
+        (res/Ok (ht/make-clocksource (CLK-RTC) 1 32 err-us nil t 1 drift-ppm
+                                     (lambda () -> ht/DrvState
+                                       (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 20 nmi-bit century-reg) ""))
+                                     cmos-step)))))
 
-  ;; Build a CMOS MC146818 RTC ClockSource (UNAUTH, quality-cap 1).
-  (def time-cmos-rtc-source ((err-us i64) (drift-ppm i64)) -> ht/ClockSource
-    (ht/make-clocksource (CLK-RTC) 1 32 err-us nil t 1 drift-ppm cmos-read-begin cmos-step))
-
-  ;; HPET 64-bit main counter transducer: verifies COUNT_SIZE_CAP + COUNTER_CLK_PERIOD (0x00) and ENABLE_CNF (0x10) before 0xF0.
+  ;; HPET 64-bit main counter transducer: verifies COUNT_SIZE_CAP, COUNTER_CLK_PERIOD == freq-hz, and ENABLE_CNF before 0xF0.
   (def- hpet-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
-    (let ((ph (ht/drvstate-phase st)))
+    (let ((ph (ht/drvstate-phase st)) (ws (ht/drvstate-words st)))
       (match ev
         ((ht/EvStart)
          (if (fx= ph 0)
@@ -399,9 +440,12 @@
         ((ht/EvRead tg lo hi)
          (cond
            ((and (fx= ph 1) (fx= tg 1))
-            (if (and (fx= (fxand lo 8192) 8192) (inr hi 1 100000000))
-              (ht/drv-continue (ht/drvstate-with-phase st 2) (list (ht/MmioRd 0 16 8 2)))
-              (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" 0))))
+            (let* ((exp-f (at ws 0))
+                   (der-f (if (inr hi 1 100000000) (fx/ 1000000000000000 hi) 0))
+                   (diff (if (fx>= der-f exp-f) (fx- der-f exp-f) (fx- exp-f der-f))))
+              (if (and (fx= (fxand lo 8192) 8192) (inr hi 1 100000000) (fx<= diff 1))
+                (ht/drv-continue (ht/drvstate-with-phase st 2) (list (ht/MmioRd 0 16 8 2)))
+                (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" 0)))))
            ((and (fx= ph 2) (fx= tg 2))
             (if (fx= (fxand lo 1) 1)
               (ht/drv-continue (ht/drvstate-with-phase st 3) (list (ht/MmioRd 0 240 8 3)))
@@ -414,13 +458,13 @@
         ((ht/EvFault c) (ht/drv-finish st (hc/hal-err 1 "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (hc/hal-err 1 "ERR_STATE" 0))))))
 
-  ;; Start state for an HPET counter read.
-  (def- hpet-read-begin () -> ht/DrvState
-    (ht/make-drvstate 0 (vec) ""))
-
-  ;; Build an HPET monotonic ClockSource (non-wall, unqualified for raw user TimePage counter).
-  (def time-hpet-source ((freq-hz i64) (err-us i64) (drift-ppm i64)) -> ht/ClockSource
-    (ht/make-clocksource (CLK-HPET) freq-hz 64 err-us nil nil 0 drift-ppm hpet-read-begin hpet-step))
+  ;; Build an HPET monotonic ClockSource binding configured freq-hz (10 MHz..1 GHz) to hardware COUNTER_CLK_PERIOD.
+  (def time-hpet-source ((freq-hz i64) (err-us i64) (drift-ppm i64)) -> (res/Result ht/ClockSource str)
+    (if (not (and (inr freq-hz 10000000 1000000000) (inr err-us 0 1000000) (inr drift-ppm 0 (TIME-MAX-DRIFT-PPM))))
+      (res/Err "ERR_ARG")
+      (res/Ok (ht/make-clocksource (CLK-HPET) freq-hz 64 err-us nil nil 0 drift-ppm
+                                   (lambda () -> ht/DrvState (ht/make-drvstate 0 (vec freq-hz) ""))
+                                   hpet-step))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Wall-time state, floor policy, Roots 9-13 widening/merging, holdover
@@ -460,7 +504,7 @@
                        (inr (timeconfig-drift-ppm cfg) 0 (TIME-MAX-DRIFT-PPM))
                        (natp persisted-floor) (natp persisted-anchor) (natp fl) (natp anc)))
              (res/Err "ERR_ARG"))
-            ((and wr (fx> fl (min2 (acc/os-dev-max) (fx+ anc jump))))
+            ((and wr (or (fx> anc fl) (fx> fl (min2 (acc/os-dev-max) (fx+ anc jump)))))
              (res/Err "ERR_CORRUPT"))
             (t (let ((st (make-timestate (timeconfig-boot-id cfg) (TQ-FLOOR) init-mono-us
                                          fl (acc/os-dev-max) fl (timeconfig-drift-ppm cfg) 1)))
@@ -532,15 +576,15 @@
                                           (time-mono-coarse-us new-mono-us) (timebroker-used-consents tb))))
                (res/Ok (time-check-holdover tb1 new-mono-us))))))
 
-  ;; Compute updated (floor, anchor, last-persist-us, persisted-floor, persisted-anchor, persist-count) after an accepted sample.
-  (def- update-floor ((tb TimeBroker) (src-q i64) (quorum-ok i64) (new-lo i64) (m-us i64) (move-anchor bool)) -> (vec i64)
+  ;; Compute updated (floor, anchor, last-persist-us, persisted-floor, persisted-anchor, persist-count); anchor moves only on distinct-operator AUTH verdict.
+  (def- update-floor ((tb TimeBroker) (src-q i64) (quorum-ok i64) (new-lo i64) (m-us i64) (anchor-distinct-ops-ok bool)) -> (vec i64)
     (let* ((cfg (timebroker-cfg tb)) (st (timebroker-state tb))
            (cur-fl (timestate-floor-ms st)) (cur-anc (timebroker-anchor-floor-ms tb))
            (lp-us (timebroker-last-persist-mono-us tb)) (pfl (timebroker-persisted-floor-ms tb))
            (panc (timebroker-persisted-anchor-ms tb)) (pcnt (timebroker-persist-count tb)))
       (if (or (fx< src-q (TQ-HOST-TRUSTED)) (not (timeconfig-floor-writable cfg)))
         (vec cur-fl cur-anc lp-us pfl panc pcnt)
-        (let* ((can-anc (and move-anchor (fx= src-q (TQ-AUTH)) (fx= quorum-ok 1)))
+        (let* ((can-anc (and anchor-distinct-ops-ok (fx= src-q (TQ-AUTH)) (fx= quorum-ok 1)))
                (nanc (if can-anc (max2 cur-anc new-lo) cur-anc))
                (cap-fl (min2 (acc/os-dev-max) (fx+ nanc (timeconfig-floor-jump-max-ms cfg))))
                (nfl (min2 (max2 cur-fl new-lo) cap-fl))
@@ -550,9 +594,9 @@
             (vec nfl nanc m-us nfl nanc (fx+ pcnt 1))
             (vec nfl nanc lp-us pfl panc pcnt))))))
 
-  ;; Advance-then-merge one wall-time sample through Roots 9-13, rejecting invalid raw inputs and stale AUTH rounds before widening.
+  ;; Advance-then-merge one wall-time sample through Roots 9-13; anchor-distinct-ops-ok is the separate distinct-operator verdict.
   (def time-apply-sample ((tb TimeBroker) (sample-mono-us i64) (src-q i64) (s-lo i64) (s-hi i64)
-                          (quorum-ok i64) (move-anchor bool)) -> (res/Result TimeBroker str)
+                          (quorum-ok i64) (anchor-distinct-ops-ok bool)) -> (res/Result TimeBroker str)
     (cond ((not (and (natp sample-mono-us) (natp s-lo) (natp s-hi) (fx<= s-lo s-hi)
                      (inr src-q 1 3) (or (fx= quorum-ok 0) (fx= quorum-ok 1))))
            (res/Err "ERR_ARG"))
@@ -583,7 +627,7 @@
                                       (mhi (acc/os-time-merge-hi cur-q chi src-q ahi)))
                                   (if (or (fx< mlo 0) (fx< mhi 0) (fx> mlo mhi))
                                     (res/Err "ERR_STATE")
-                                    (let* ((fv (update-floor tb0 src-q quorum-ok mlo m move-anchor))
+                                    (let* ((fv (update-floor tb0 src-q quorum-ok mlo m anchor-distinct-ops-ok))
                                            (nst (make-timestate (timestate-boot-id st) src-q m mlo mhi (at fv 0)
                                                                 (timestate-drift-ppm st) (fx+ (timestate-epoch st) 1)))
                                            (lauth (if (fx= src-q (TQ-AUTH)) sample-mono-us (timebroker-last-auth-mono-us tb0))))
@@ -591,12 +635,18 @@
                                                                lauth m (time-mono-coarse-us m)
                                                                (timebroker-used-consents tb0)))))))))))))))))))
 
+  ;; Conservative backward displacement in ms for sub-ms coarse rounding back-us + err-us including upper-side drift ppm_hi.
+  (def- coarse-back-ms ((back-us i64) (err-us i64) (ppm i64)) -> i64
+    (let* ((e-us (fx+ (max2 0 back-us) err-us))
+           (num (fx* e-us (fx+ 1000000 (time-ppm-hi ppm)))))
+      (fx/ (fx+ num 999999999) 1000000000)))
+
   ;; Query the fine wall-time interval at the broker's current monotonic instant (checking holdover).
   (def time-query-wall ((tb TimeBroker)) -> (res/Result (pair i64 i64) str)
     (let ((tb1 (time-check-holdover tb (timebroker-mono-us tb))))
       (time-widen-interval (timebroker-state tb1) (timebroker-cfg tb1) (timebroker-mono-us tb1))))
 
-  ;; Query the 1 ms coarse wall-time interval at coarse_now_us without exposing sub-ms sample anchor timing.
+  ;; Query the 1 ms coarse wall-time interval at coarse_now_us with conservative drift-aware backward translation.
   (def time-query-wall-coarse ((tb TimeBroker)) -> (res/Result (pair i64 i64) str)
     (let* ((tb1 (time-check-holdover tb (timebroker-mono-us tb)))
            (cfg (timebroker-cfg tb1)) (st (timebroker-state tb1))
@@ -605,7 +655,7 @@
       (cond ((fx= q (TQ-FLOOR)) (res/Ok (cons (timestate-floor-ms st) (acc/os-dev-max))))
             ((fx>= c-us b-us) (time-widen-interval st cfg c-us))
             (t (let* ((eff-fl (time-effective-floor cfg st q))
-                      (back-ms (fx/ (fx+ (fx+ (fx- b-us c-us) (timeconfig-err-us cfg)) 999) 1000))
+                      (back-ms (coarse-back-ms (fx- b-us c-us) (timeconfig-err-us cfg) (timestate-drift-ppm st)))
                       (nlo (max2 eff-fl (fx- (timestate-utc-lo-ms st) back-ms)))
                       (nhi (acc/os-time-hi-at (timestate-utc-hi-ms st)
                                               (fx/ (fx+ (timeconfig-err-us cfg) 999) 1000)
@@ -677,32 +727,46 @@
                   (fx= (fxmod (timepage-coarse-now-us p) (TP-COARSE-QUANTUM-US)) 0))
              (fx= (timepage-coarse-now-us p) 0)))))
 
-  ;; Build a class-conforming TimePage with explicit 64-bit sequence limbs, enforcing AUTH holdover, coarsening and counter anchor.
+  ;; Overflow-safe AUTH holdover expiry in monotonic microseconds.
+  (def- auth-expiry-us ((tb TimeBroker)) -> i64
+    (let* ((ho (timeconfig-holdover-ms (timebroker-cfg tb)))
+           (la (timebroker-last-auth-mono-us tb))
+           (mx (acc/os-dev-max)))
+      (if (fx> ho (fx/ (fx- mx la) 1000)) mx (fx+ la (fx* ho 1000)))))
+
+  ;; Build a class-conforming TimePage with 64-bit seq limbs, binding counter_base to last-raw and translating coarse bounds with drift.
   (def time-page-from-broker-64 ((page-class i64) (seq-lo i64) (seq-hi i64) (tb TimeBroker) (mc MonoClock) (valid-until-us i64))
       -> (res/Result TimePage str)
     (if (not (and (inr page-class 0 3) (inr seq-lo 0 (TP-SEQ-HI-MAX)) (inr seq-hi 0 (TP-SEQ-HI-MAX)) (natp valid-until-us)))
       (res/Err "ERR_ARG")
-      (let* ((st (timebroker-state tb)) (cfg (timebroker-cfg tb))
+      (let* ((st (timebroker-state tb)) (cfg (timebroker-cfg tb)) (q (timestate-quality st))
              (wallp (or (fx= page-class (TP-CLASS-WALL)) (fx= page-class (TP-CLASS-COARSE-WALL))))
              (coarsep (or (fx= page-class (TP-CLASS-COARSE-MONO)) (fx= page-class (TP-CLASS-COARSE-WALL))))
              (flags (fxor (if wallp (TP-FLAG-WALL) 0) (if coarsep (TP-FLAG-COARSE) 0)))
              (raw-ok (and (not coarsep) (monoclock-qualified mc)))
-             (auth-exp-us (fx+ (timebroker-last-auth-mono-us tb) (fx* (timeconfig-holdover-ms cfg) 1000)))
+             (auth-exp-us (auth-expiry-us tb))
              (eff-vu (if coarsep (time-mono-coarse-us valid-until-us) valid-until-us))
-             (base-us (if coarsep (time-mono-coarse-us (timestate-base-mono-us st)) (timestate-base-mono-us st))))
-        (cond ((and wallp (fx= (timestate-quality st) (TQ-AUTH)) (fx> valid-until-us auth-exp-us))
+             (orig-base (timestate-base-mono-us st))
+             (base-us (if coarsep (time-mono-coarse-us orig-base) orig-base))
+             (c-lo (if (and wallp coarsep (not (fx= q (TQ-FLOOR))) (fx< base-us orig-base))
+                     (max2 (time-effective-floor cfg st q)
+                           (fx- (timestate-utc-lo-ms st)
+                                (coarse-back-ms (fx- orig-base base-us) (timeconfig-err-us cfg) (timestate-drift-ppm st))))
+                     (timestate-utc-lo-ms st))))
+        (cond ((and wallp (fx= q (TQ-AUTH)) (or (fx> valid-until-us auth-exp-us) (fx> eff-vu auth-exp-us)))
                (res/Err "ERR_ARG"))
-              ((and raw-ok (not (fx= (monoclock-mono-us mc) (timestate-base-mono-us st))))
+              ((and raw-ok (or (not (fx= (monoclock-mono-us mc) orig-base))
+                               (not (fx= (monoclock-counter-base mc) (monoclock-last-raw mc)))))
                (res/Err "ERR_ARG"))
               (t (let ((pg (make-timepage seq-lo seq-hi (timestate-boot-id st) base-us
-                                          (if raw-ok (monoclock-counter-base mc) 0)
+                                          (if raw-ok (monoclock-last-raw mc) 0)
                                           (if raw-ok (monoclock-mult-q32 mc) 0)
                                           (if raw-ok (monoclock-shift mc) 0) flags
-                                          (if wallp (timestate-utc-lo-ms st) 0)
+                                          (if wallp c-lo 0)
                                           (if wallp (timestate-utc-hi-ms st) 0)
                                           (if wallp (timestate-floor-ms st) 0)
                                           (if wallp (timestate-drift-ppm st) 0)
-                                          (if wallp (timestate-quality st) 0)
+                                          (if wallp q 0)
                                           (if wallp (timestate-epoch st) 0)
                                           eff-vu (TP-COARSE-QUANTUM-US) 0
                                           (if coarsep (timebroker-coarse-now-us tb) 0))))
@@ -792,11 +856,15 @@
                  (res/Ok (make-timepageslot (timepageslot-page-class slot) (car nxt) (cdr nxt)
                                             (patch-seq (timepageslot-bytes slot) (car nxt) (cdr nxt)) nil t)))))))
 
-  ;; Writer step 2: write the full page with matching permission class and even seq = odd + 1, clearing in-update.
-  (def time-page-finish-write ((slot TimePageSlot) (pg TimePage)) -> (res/Result TimePageSlot str)
-    (let ((exp (seq-inc (timepageslot-seq slot) (timepageslot-seq-hi slot))))
+  ;; Writer step 2: write the full page enforcing class binding, broker boot-id, AUTH holdover horizon and even seq = odd + 1.
+  (def time-page-finish-write ((slot TimePageSlot) (tb TimeBroker) (pg TimePage)) -> (res/Result TimePageSlot str)
+    (let* ((exp (seq-inc (timepageslot-seq slot) (timepageslot-seq-hi slot)))
+           (wallp (fx= (fxand (timepage-flags pg) (TP-FLAG-WALL)) (TP-FLAG-WALL))))
       (cond ((or (timepageslot-retired slot) (not (timepageslot-in-update slot))) (res/Err "ERR_STATE"))
             ((not (fx= (timepage-flags pg) (timepageslot-page-class slot))) (res/Err "ERR_PERM"))
+            ((not (fx= (timepage-boot-id pg) (timestate-boot-id (timebroker-state tb)))) (res/Err "ERR_STALE"))
+            ((and wallp (fx= (timepage-quality pg) (TQ-AUTH)) (fx> (timepage-valid-until-mono-us pg) (auth-expiry-us tb)))
+             (res/Err "ERR_ARG"))
             ((not (and (fx= (timepage-seq pg) (car exp)) (fx= (timepage-seq-hi pg) (cdr exp)))) (res/Err "ERR_ARG"))
             (t (match (time-page-encode pg)
                  ((res/Err e) (res/Err e))
@@ -814,12 +882,22 @@
          (let ((ev (seq-inc (timepageslot-seq s1) (timepageslot-seq-hi s1))))
            (match (time-page-from-broker-64 (timepageslot-page-class s1) (car ev) (cdr ev) tb mc valid-until-us)
              ((res/Err e) (res/Err e))
-             ((res/Ok pg) (time-page-finish-write s1 pg))))))))
+             ((res/Ok pg) (time-page-finish-write s1 tb pg))))))))
 
-  ;; Check whether a decoded TimePage is stale against now-us (or coarse_now_us on coarse pages).
+  ;; Recover a slot interrupted mid-update (odd seq, in-update = t) by completing a fresh coherent write at seq + 1.
+  (def time-page-recover ((slot TimePageSlot) (tb TimeBroker) (mc MonoClock) (valid-until-us i64))
+      -> (res/Result TimePageSlot str)
+    (cond ((or (timepageslot-retired slot) (not (timepageslot-in-update slot))) (res/Err "ERR_STATE"))
+          (t (let ((ev (seq-inc (timepageslot-seq slot) (timepageslot-seq-hi slot))))
+               (match (time-page-from-broker-64 (timepageslot-page-class slot) (car ev) (cdr ev) tb mc valid-until-us)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok pg) (time-page-finish-write slot tb pg)))))))
+
+  ;; Check whether a decoded TimePage is stale against the live kernel clock now-us (and coarse_now_us on coarse pages).
   (def- page-stale-p ((pg TimePage) (now-us i64)) -> bool
-    (let ((coarsep (fx= (fxand (timepage-flags pg) (TP-FLAG-COARSE)) (TP-FLAG-COARSE))))
-      (fx> (if coarsep (timepage-coarse-now-us pg) now-us) (timepage-valid-until-mono-us pg))))
+    (let ((coarsep (fx= (fxand (timepage-flags pg) (TP-FLAG-COARSE)) (TP-FLAG-COARSE)))
+          (vu (timepage-valid-until-mono-us pg)))
+      (or (fx> now-us vu) (and coarsep (fx> (timepage-coarse-now-us pg) vu)))))
 
   ;; Read one non-retired, non-updating TimePageSlot at now-us; validates class binding, even seq and freshness.
   (def time-page-read-once ((slot TimePageSlot) (now-us i64)) -> (res/Result TimePage str)
