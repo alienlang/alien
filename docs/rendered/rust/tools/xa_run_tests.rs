@@ -1987,24 +1987,41 @@ pub fn xrt_run_verify_cmd(repo_root: String, need_cd: bool, script_path: String,
     }
 }
 
-/// Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing).
+/// Build the pure-Alien raw-socket TCP wire/auth harness (tests/act_tcp_check.aln or tests/act_auth_check.aln) with
+/// build/alien --acr into a private temp dir and run it for target be; the harness prints its own [SKIP] lines.
 // !caps: (!fs-ro !exec)
 pub fn xrt_tcp_check(repo_root: String, need_cd: bool, script_path: String, kind: String, be: String) -> XrtCmdRes {
     let is_wire = (kind == "wire");
     let label_base = (if al_truthy(&(is_wire)) { "tcp-wire-and-mailbox-cap" } else { "tcp-handshake-negative-auth" });
-    let sh_rel = (if al_truthy(&(is_wire)) { "tests/act_tcp_check.sh" } else { "tests/act_auth_check.sh" });
+    let src_rel = (if al_truthy(&(is_wire)) { "tests/act_tcp_check.aln" } else { "tests/act_auth_check.aln" });
     let pfx = (if al_truthy(&(is_wire)) { "acttcp" } else { "actauth" });
-    if ((!(be == "aarch64")) && (xrt_which_in_path("python3", script_path)).is_none()) {
-        vec![0, concat("[SKIP] ", label_base, " (", be, "): python3 not found\n"), ""]
+    let td = sh::mktemp_dir(pfx);
+    if td.is_none() {
+        vec![1, "", concat(label_base, ": failed to create temp dir\n")]
     } else {
-        let td = sh::mktemp_dir(pfx);
-        if td.is_none() {
-            vec![1, "", concat(label_base, ": failed to create temp dir\n")]
+        let bin = sh::path_join(td, "harness");
+        let envp = vec![cons("PATH", script_path), cons("TARGET", be)];
+        let cres = xrt_exec_in_repo(repo_root, need_cd, envp, vec![
+            sh::path_join(repo_root, "build/alien"),
+            "--acr",
+            "--lib-dir",
+            "lib",
+            "--file",
+            src_rel,
+            "--out-elf",
+            bin
+        ]);
+        let res = if (al_at(cres, 0) == 0) {
+            xrt_exec_in_repo(repo_root, need_cd, envp, vec![bin, "--target", be, td])
         } else {
-            let res = xrt_exec_in_repo(repo_root, need_cd, vec![cons("PATH", script_path), cons("TARGET", be)], xrt_sh_script(sh_rel, vec![td]));
-            sh::rm_rf(td);
-            res
-        }
+            vec![
+                al_at(cres, 0),
+                al_at(cres, 1),
+                concat(label_base, " (", be, "): failed to build ", src_rel, "\n", al_at(cres, 2))
+            ]
+        };
+        sh::rm_rf(td);
+        res
     }
 }
 
