@@ -828,7 +828,7 @@
       (ts-path-expr (cdr parts) ks
         (cons (match (car parts)
                 ((PLit t0) (json/quote-str t0))
-                ((PVar v) (cat "encodeURIComponent(String(params[" (json/quote-str (ts-path-key ks v)) "]))")))
+                ((PVar v) (cat "this.encodePathParam(params[" (json/quote-str (ts-path-key ks v)) "])")))
               acc))))
 
   ;; TS statements copying query and header params (read by their unique key, sent under their wire name).
@@ -931,7 +931,7 @@
   ;; Class member names the generated ApiClient already owns.
   (def- ts-member-seed ((shaped bool)) -> (map str bool)
     (let* (((e (map str bool)) (map))
-           (base (put (put (put (put (put (put e "constructor" t) "request" t) "opts" t) "baseUrl" t) "fetchImpl" t) "__proto__" t)))
+           (base (put (put (put (put (put (put (put e "constructor" t) "request" t) "encodePathParam" t) "opts" t) "baseUrl" t) "fetchImpl" t) "__proto__" t)))
       (if shaped (put base "requestWithHeaders" t) base)))
 
   ;; Fixed TS prelude: error type, options, and (when shaped) ApiResponse<T> exposing status, ETag, and headers.
@@ -977,9 +977,14 @@
          "  private readonly fetchImpl: typeof fetch;\n\n  constructor(opts: ApiClientOptions) {\n    this.opts = opts;\n"
          "    this.baseUrl = opts.baseUrl.replace(/\\/+$/, \"\");\n"
          "    this.fetchImpl = opts.fetch ?? globalThis.fetch.bind(globalThis);\n  }\n\n"
+         "  private encodePathParam(value: unknown): string {\n    const s = String(value);\n"
+         "    if (s === \".\" || s === \"..\") {\n      throw new Error(\"Invalid path parameter segment\");\n    }\n"
+         "    return encodeURIComponent(s);\n  }\n\n"
          (if shaped
            "  private async requestWithHeaders<T>(method: string, path: string, query: URLSearchParams,\n                                      headers: Record<string, string>, body: unknown, expected: string): Promise<ApiResponse<T>> {\n"
            "  private async request<T>(method: string, path: string, query: URLSearchParams,\n                           headers: Record<string, string>, body: unknown): Promise<T> {\n")
+         "    if (/(?:^|\\/)(?:\\.|%2e){1,2}(?:\\/|$)/i.test(path)) {\n"
+         "      throw new Error(\"Invalid dot segment in request path\");\n    }\n"
          "    const qs = query.toString();\n    const init: RequestInit = { method, headers"
          (if cookies ", credentials: \"same-origin\"" "") " };\n"
          "    if (body !== undefined) {\n      headers[\"content-type\"] = \"application/json\";\n"
@@ -1136,7 +1141,7 @@
       (aln-path-expr (cdr parts) as
         (cons (match (car parts)
                 ((PLit t0) (aln-lit t0))
-                ((PVar v) (cat "(api--enc " (aln-path-arg as v) ")")))
+                ((PVar v) (cat "(api--path-seg " (aln-path-arg as v) ")")))
               acc))))
 
   ;; Argument symbol of path variable v.
@@ -1242,8 +1247,8 @@
     (let (((e (map str bool)) (map)))
       (seed-struct "apirequest" (list "method" "url" "headers" "body")
         (seed-struct "apiclient" (list "base-url" "token" "api-key")
-          (put (put (put (put (put (put (put (put (put e "result" t) "option" t)
-            "api--enc" t) "api--opt-pair" t) "api--query-join" t) "api--with-query" t)
+          (put (put (put (put (put (put (put (put (put (put e "result" t) "option" t)
+            "api--enc" t) "api--path-seg" t) "api--opt-pair" t) "api--query-join" t) "api--with-query" t)
             "api--json-headers" t) "api--bearer" t) "api--json-body" t)))))
 
   ;; Every symbol the generated module defines besides ops: ApiClient, ApiRequest and each schema struct.
@@ -1287,6 +1292,10 @@
          "  (struct ApiRequest (method str) (url str) (headers (list (pair str str))) (body (? str)))\n\n"
          "  ;; Percent-encode one path or query component (empty on invalid input, failing closed).\n"
          "  (def- api--enc ((s str)) -> str\n    (match (webauth/pct-encode s) ((res/Ok e) e) ((res/Err _) \"\")))\n\n"
+         "  ;; Percent-encode one path parameter segment, failing closed on dot segments (\".\" and \"..\") or invalid bytes.\n"
+         "  (def- api--path-seg ((s str)) -> str\n    (if (or (equal s \".\") (equal s \"..\"))\n"
+         "      (error \"invalid path parameter segment\")\n"
+         "      (match (webauth/pct-encode s) ((res/Ok e) e) ((res/Err _) (error \"invalid path parameter segment\")))))\n\n"
          "  ;; Prepend (k . v) when v is present.\n"
          "  (def- api--opt-pair ((k str) (v (? str)) (acc (list (pair str str)))) -> (list (pair str str))\n"
          "    (if (null v) acc (cons (cons k v) acc)))\n\n"
