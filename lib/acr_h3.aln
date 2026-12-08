@@ -19,7 +19,7 @@
     h3-encode-frame h3-encode-frames h3-decode-frames h3-header-get h3-parse-request h3-parse-response
     h3-parse-response-with
     h3-control-check h3-control-check-client h3-request-frame-check h3-uni-check h3-scan-data-bytes
-    h3-qpack-enc-check
+    h3-qpack-enc-check h3-qpack-parse-probe
     acr-h3-start acr-h3-start-opts acr-h3-start-qpack acr-h3-port acr-h3-stop acr-h3-stop-deadline
     acr-h3-connect acr-h3-connect-qpack acr-h3-qpack-stats acr-h3-client-with-authority
     acr-h3-request acr-h3-request-cap acr-h3-request-cap-result acr-h3-goaway acr-h3-client-polling acr-h3-close)
@@ -1075,13 +1075,19 @@
     (let ((blk (qpack-rpc-enc-opt owner sid fields)))
       (if (null blk) (qpack-encode-field-section fields) blk)))
 
-  ;; RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout.
-  (def- qpack-rpc-dec ((owner (pid H3Ctl)) (sid i64) (blk str)) -> (? (list (pair str str))) (!io !actors)
-    (let ((tag (sys-time-ns)))
-      (send owner (H3QpackDecReq (self) tag sid blk))
-      (recv-match
-        ((H3DecReply tg fs _) :when (fx= tg tag) fs)
-        ((:after 5000) (progn (send owner (H3QpackCancel sid)) nil)))))
+  ;; RPC helper: decode HEADERS block via owner's QPACK decoder table, canceling blocked slot on timeout. A wait lasts
+  ;; at most 5 s and never past dl (absolute sys-time-ns, 0 for none), so a peer that unblocks one interim field
+  ;; section after another cannot hold the caller past its message deadline; nil once dl has passed.
+  (def- qpack-rpc-dec ((owner (pid H3Ctl)) (sid i64) (blk str) (dl i64)) -> (? (list (pair str str))) (!io !actors)
+    (let* ((tag (sys-time-ns))
+           (left (if (fx<= dl 0) 5000 (fx/ (fx- dl tag) 1000000)))
+           (wait (if (fx> left 5000) 5000 left)))
+      (if (fx<= wait 0) nil
+        (progn
+          (send owner (H3QpackDecReq (self) tag sid blk))
+          (recv-match
+            ((H3DecReply tg fs _) :when (fx= tg tag) fs)
+            ((:after wait) (progn (send owner (H3QpackCancel sid)) nil)))))))
 
   ;; ==========================================================================
   ;; 7. Server
@@ -1140,10 +1146,34 @@
         (let ((r (q/quic-stream-recv c sid (if (fx< left 5000) left 5000))))
           (if (or (null r) (cdr r)) 'drained (drain-until c sid deadline))))))
 
-  ;; Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes.
-  (def- parse-message-opt ((wire str) (sid i64) (owner (pid H3Ctl)) (response bool) (qpack-on bool)) -> H3Parsed (!io !actors)
+  ;; Parse a stream with optional dynamic QPACK, using the same bounded frame walk in both modes. Dynamic decodes
+  ;; (each interim response, the final response and its trailers) share the deadline dl (absolute sys-time-ns, 0 for none).
+  (def- parse-message-opt ((wire str) (sid i64) (owner (pid H3Ctl)) (response bool) (qpack-on bool) (dl i64))
+      -> H3Parsed (!io !actors)
     (message-loop wire 0 (ignorable-frame-limit) 0 response
-      (lambda ((blk str)) (if qpack-on (qpack-rpc-dec owner sid blk) (qpack-decode-field-section blk))) nil 0 (strbuf-new 0) nil))
+      (lambda ((blk str)) (if qpack-on (qpack-rpc-dec owner sid blk dl) (qpack-decode-field-section blk))) nil 0 (strbuf-new 0) nil))
+
+  ;; Stand-in QPACK owner for h3-qpack-parse-probe: answers each decode request with the static decoding after
+  ;; delay-ms, and answers H3QpackStats with the number of decode requests it answered, then exits.
+  (def- probe-owner-loop ((delay-ms i64) (n i64)) -> bool (!actors)
+    (recv-match
+      ((H3QpackDecReq r tag _ blk)
+       (recv-match ((:after delay-ms) nil))
+       (send r (H3DecReply tag (qpack-decode-field-section blk) 0))
+       (probe-owner-loop delay-ms (fx+ n 1)))
+      ((H3QpackStats r tag) (send r (H3Pair tag n 0)) t)
+      ((H3QpackCancel _) (probe-owner-loop delay-ms n))
+      ((:after 30000) t)))
+
+  ;; Test hook: parse a response stream through the dynamic-QPACK decode path against a stand-in owner that answers
+  ;; every field section after delay-ms, under a deadline dl-ms from now (0 for none); (response . decodes answered).
+  (def h3-qpack-parse-probe ((wire str) (delay-ms i64) (dl-ms i64)) -> (pair (? H3Response) i64) (!io !actors)
+    (let* (((owner (pid H3Ctl)) (spawn (lambda () (probe-owner-loop delay-ms 0)) nil))
+           (dl (if (fx<= dl-ms 0) 0 (fx+ (sys-time-ns) (fx* dl-ms 1000000))))
+           (pr (parsed-response (parse-message-opt wire 0 owner t t dl) nil))
+           (tag (sys-time-ns)))
+      (send owner (H3QpackStats (self) tag))
+      (cons pr (recv-match ((H3Pair tg n _) :when (fx= tg tag) n) ((:after 30000) -1)))))
 
   ;; Serve one HTTP/3 request stream: consume pre-delivered bytes (or read within the connection budget),
   ;; release any reservation, run the handler and write the response with FIN asynchronously.
@@ -1166,7 +1196,7 @@
                       (t (read-request c sid owner (list init) ilen grant deadline)))))
                  (t (read-request c sid owner nil 0 0 deadline))))
            (wire (h3body-wire rd))
-           (parsed (if (null wire) (make-h3parsed 0 nil -1 "") (parse-message-opt wire sid owner nil qpack-on)))
+           (parsed (if (null wire) (make-h3parsed 0 nil -1 "") (parse-message-opt wire sid owner nil qpack-on deadline)))
            (code (h3parsed-code parsed))
            (req (parsed-request parsed))
            (_rel (if (fx> (h3body-held rd) 0) (send owner (H3Charge (self) 0 (fx- 0 (h3body-held rd)))) nil)))
@@ -1714,7 +1744,7 @@
              (let ((sid (car r0)) (first (car (cdr r0))))
                (finish-response cl sid (read-response c sid (list first) (len first) (scan-chunk sc0 first 0) (cdr (cdr r0))
                                          max-bytes deadline)
-                 (equal method "HEAD"))))))
+                 (equal method "HEAD") deadline)))))
         ((fx>= (acr-h3-goaway cl) 0) (res/Err 'transport))
         (t
          (let ((sid (q/quic-open-stream c t)))
@@ -1722,12 +1752,15 @@
              (let* ((hblk (qpack-rpc-enc (h3client-ctl cl) sid fields))
                     (wire (h3-encode-frames (cons (H3Headers hblk) (data-frames body 0 nil))))
                     (_s (q/quic-stream-send-async c sid wire t)))
-               (finish-response cl sid (read-response c sid (list "") 0 sc0 nil max-bytes deadline) (equal method "HEAD")))))))))
+               (finish-response cl sid (read-response c sid (list "") 0 sc0 nil max-bytes deadline) (equal method "HEAD")
+                 deadline))))))))
 
-  ;; Parse the response or return a stream-local error. Only framing violations close the connection.
-  (def- finish-response ((cl H3Client) (sid i64) (rr (pair sym str)) (head bool)) -> (res/Result H3Response sym) (!io !actors)
+  ;; Parse the response or return a stream-local error. Only framing violations close the connection. Dynamic-QPACK
+  ;; decodes share the request deadline, and a parse cut short by it reports 'timeout.
+  (def- finish-response ((cl H3Client) (sid i64) (rr (pair sym str)) (head bool) (deadline i64))
+      -> (res/Result H3Response sym) (!io !actors)
     (let* ((c (h3client-conn cl)) (qon (h3client-qpack cl)) (tag (car rr))
-           (parsed (if (eq tag 'ok) (parse-message-opt (cdr rr) sid (h3client-ctl cl) t qon) (make-h3parsed 0 nil -1 "")))
+           (parsed (if (eq tag 'ok) (parse-message-opt (cdr rr) sid (h3client-ctl cl) t qon deadline) (make-h3parsed 0 nil -1 "")))
            (code (h3parsed-code parsed))
            (pr (parsed-response parsed head)))
       (cond
@@ -1738,7 +1771,7 @@
              ((eq tag 'frame-budget) (cancel-stream c sid 263))
              ((or (eq tag 'too-large) (eq tag 'timeout)) (cancel-stream c sid 268))
              (t nil))
-           (res/Err (if (eq tag 'ok) 'invalid-response tag))))))
+           (res/Err (cond ((not (eq tag 'ok)) tag) ((and qon (fx>= (sys-time-ns) deadline)) 'timeout) (t 'invalid-response)))))))
 
   ;; Close the client: GOAWAY on the control stream, then CONNECTION_CLOSE with H3_NO_ERROR.
   (def acr-h3-close ((cl H3Client)) -> bool (!io !actors)
