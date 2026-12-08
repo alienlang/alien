@@ -43,7 +43,7 @@
         "fe" "bc_emit" "inc_compile" "aot_c11_emit" "aot_c11"
         "aot_arm64_enc" "aot_arm64_emit" "aot_arm64_mir" "aot_arm64_opt" "aot_arm64_stubs" "aot_arm64"
         "aot_wasm32_enc" "aot_wasm32_opt" "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
-        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim"))
+        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -595,6 +595,7 @@
       "tests/touch/test_r60_view_order_regress.aln"
       "tests/touch/test_r79_aot_branch_work.aln"
       "tests/touch/test_ui_v1_dsl.aln"
+      "tests/touch/test_touch_primitives.aln"
       "tests/touch/test_r79_aot_const_str.aln"
       "tests/touch/test_r79_vnode_admission.aln"
       "tests/touch/test_r79_aot_str_pool.aln"
@@ -649,6 +650,7 @@
   (list (list "ext/touch/core/am_anim.c")
         (list "ext/touch/core/am_codec.c")
         (list "ext/touch/core/am_layout.c")
+        (list "ext/touch/core/am_primitives.c")
         (list "ext/touch/core/am_reconcile.c")
         (list "ext/touch/core/am_reload.c")
         (list "ext/touch/core/am_runtime.c")
@@ -987,6 +989,48 @@
     (+ a (+ b (+ c d)))))
 
 ;; Run every Wave 1 and Wave 2 gate while retaining all diagnostics.
+;; Use one strict invocation for both regression and differential modes.
+(def- primitives-alien () -> (list str)
+  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_touch_primitives.aln"))
+
+;; Compare complete parity rows and surface both sides on any mismatch or command error.
+(def- primitives-compare ((bin str)) -> i64 (!io !exec)
+  (let ((a (sh/exec-cmd (append (primitives-alien) (list "--parity")) ""))
+        (b (sh/exec-cmd (list bin "--parity") "")))
+    (if (and (= (at a 0) 0) (= (at b 0) 0) (> (len (at a 1)) 0) (equal (at a 1) (at b 1)))
+      (progn (print "[PASS] Touch primitives: Pure-Alien == C11 differential vectors") 0)
+      (progn
+        (print-err (cat "[FAIL] Touch primitives parity\nAlien:\n" (at a 1) (at a 2) "\nC11:\n" (at b 1) (at b 2)))
+        1))))
+
+;; Mount the actual AlienPic app and run both auditors over the same normalized view tree.
+(def- primitives-pic ((bin str) (dir str)) -> i64 (!io !exec)
+  (let* ((app (cat dir "/consumer-alienpic.ambc")) (snapshot (cat dir "/consumer-alienpic.snapshot"))
+         (emit (run "Emit consumer AlienPic bytecode"
+                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "examples/touch/emit_bytecode.aln"
+                       "examples/alienpic/alienpic.aln" app))))
+    (if (not (= emit 0)) emit
+      (let ((mount (run "Capture mounted AlienPic and C11 audit" (list bin "--alienpic" app snapshot))))
+        (if (not (= mount 0)) mount
+          (run "Touch primitives and mounted AlienPic accessibility audit"
+            (append (primitives-alien) (list "--alienpic" snapshot))))))))
+
+;; Check new primitives without requiring optional host tooling for the pure regressions.
+(def- primitives-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn
+        (print "[SKIP] Touch primitives C11 parity and mounted AlienPic: clang/cc not found")
+        (run "Pure touch primitives" (primitives-alien)))
+      (let* ((bin (cat dir "/test-touch-primitives"))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
+             (srcs (append (core-srcs) (list "ext/touch/core/am_primitives.c" "ext/touch/ios/am_ios_reconciler.c"
+                                            "ext/touch/ios/AMUIKitMockRuntime.c" "tests/touch/test_touch_primitives.c")))
+             (compile (run "Compile C11 touch primitives and host audit" (append cpp (append srcs (list "-o" bin))))))
+        (if (= compile 0) (+ (primitives-compare bin) (primitives-pic bin dir))
+          (+ compile (run "Pure touch primitives" (primitives-alien))))))))
+
+;; Run every AlienTouch gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
          (phase0-dir (cat root "/phase0"))
@@ -1078,8 +1122,9 @@
          (f30 (run "Mobile pillar bridge contracts (touch.bridges)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_bridges.aln")))
          (f31 (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
-                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln"))))
-    (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln")))
+         (f32 (primitives-suite root)))
+    (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
