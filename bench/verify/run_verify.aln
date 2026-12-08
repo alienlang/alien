@@ -3562,7 +3562,24 @@
          (rv-os-access-roots) (rv-os-access-heads))
     (vec "OsAccessSafety" 'proof "bench/verify/os/OsAccessSafety.lean" nil nil)
     (vec "OsAccessObligations" 'proof "bench/verify/os/OsAccessObligations.lean" nil nil)
-    (vec "AlienOsAccessCert" 'proof "bench/verify/os/AlienOsAccessCert.lean" nil nil)))
+    (vec "AlienOsAccessCert" 'proof "bench/verify/os/AlienOsAccessCert.lean" nil nil)
+    (vec "OsDevAccessExtracted" 'extracted "bench/verify/os/OsDevAccessExtracted.lean" "lib/os_dev_access.aln"
+         (rv-os-dev-access-roots))
+    (vec "OsDevAccessSafety" 'proof "bench/verify/os/OsDevAccessSafety.lean" nil nil)))
+
+;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
+;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
+(def rv-os-dev-access-roots ()
+  (cat "os_dev_access/os-dev-chain-alive,os_dev_access/os-dev-lifecycle-ok,os_dev_access/os-dev-mmio-map-ok,"
+       "os_dev_access/os-dev-irq-allowed-core,os_dev_access/os-dev-dma-map-allowed-core,"
+       "os_dev_access/os-dev-derive-allowed-core,os_dev_access/os-dev-blk-range-ok,"
+       "os_dev_access/os-dev-input-route-ok,os_dev_access/os-time-sample-ok,os_dev_access/os-time-merge-lo,"
+       "os_dev_access/os-time-merge-hi,os_dev_access/os-time-lo-at,os_dev_access/os-time-hi-at,"
+       "os_dev_access/os-time-cert-ok,os_dev_access/os-rng-rct-next,os_dev_access/os-rng-apt-next,"
+       "os_dev_access/os-rng-release-ok,os_dev_access/os-wdt-client-alive,os_dev_access/os-wdt-pet-ok,"
+       "os_dev_access/os-power-admit-ok,os_dev_access/os-power-commit-ok,os_dev_access/os-flash-op-ok,"
+       "os_dev_access/os-flash-outcome,os_dev_access/os-ej-blank-cert,os_dev_access/os-ej-cert-next,"
+       "os_dev_access/os-otp-advance-ok,os_dev_access/os-sensor-on-ok,os_dev_access/os-consent-ok"))
 
 ;; alien-lean roots of OsAccessExtracted: the 17 pure Proven Access decision roots in lib/os_access.aln.
 (def rv-os-access-roots ()
@@ -8377,6 +8394,27 @@
           "manifest_alienpic_logs_isolated_and_fast" "manifest_other_apps_denied_alienpic_logs"
           "manifest_files_cannot_delegate_system" "manifest_all_boot_grants_untrusted_confined")))
 
+;; Required HW-HAL safety theorem stems checked in OsDevAccessSafety.lean (and, prefixed Obl_, in
+;; OsDevAccessObligations.lean): the 27 universal statements H1..H27 of the HW-HAL design Section 4.5.
+(def rv-alienhal-safety-stems ()
+  (list "H1_dev_lifecycle_deny" "H2_chain_alive_exact" "H3_mmio_map_confinement" "H4_irq_remap_required"
+        "H5_dma_frame_confinement" "H6_dma_provenance" "H7_dev_derive_monotonic" "H8_blk_range_confinement"
+        "H9_input_trusted_path" "H10_time_no_downgrade" "H11_time_merge_sound" "H12_time_widen_sound"
+        "H13_cert_conservative" "H14_rct_exact" "H15_apt_exact" "H16_rng_release_gate" "H17_wdt_alive_exact"
+        "H18_wdt_no_zombie_pet" "H19_power_admit" "H20_power_commit" "H21_flash_discipline"
+        "H22_outcome_classification" "H23_blank_cert_conservative" "H24_journal_step" "H25_otp_monotone"
+        "H26_sensor_indicator" "H27_consent_bound"))
+
+;; Strict per-module local-only import allowlist for HW-HAL proof files (rejects Std, crypto, etc.).
+(def rv-alienhal-allowed-imports (label)
+  (cond
+    ((equal label "OsDevAccessExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsDevAccessSafety.lean") (list "Init" "AlienPrelude" "OsDevAccessExtracted"))
+    ((equal label "OsDevAccessObligations.lean")
+     (list "Init" "AlienPrelude" "OsDevAccessExtracted" "OsDevAccessSafety"))
+    ((equal label "AlienOsDevCert.lean") (list "Init" "AlienPrelude" "OsDevAccessExtracted" "OsDevAccessSafety"))
+    (t nil)))
+
 ;; Strict per-module local-only import allowlist for AlienFS proof files (rejects Std, crypto, etc.).
 (def rv-alienfs-allowed-imports (label)
   (cond
@@ -8393,15 +8431,17 @@
     ((null (member (car names) allowed)) (car names))
     (t (rv-first-disallowed-import (cdr names) allowed))))
 
-;; Enforce strict per-module import allowlist on the parsed import list of AlienFS modules.
+;; Enforce strict per-module import allowlist on the parsed import list of AlienFS and HW-HAL modules.
 (def rv-check-module-imports (raw label)
-  (let ((allowed (rv-alienfs-allowed-imports label)))
+  (let* ((fs (rv-alienfs-allowed-imports label))
+         (allowed (if (null fs) (rv-alienhal-allowed-imports label) fs))
+         (who (if (null fs) "HW-HAL" "AlienFS")))
     (if (null allowed)
       (cons 'ok nil)
       (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
         (if (null bad)
           (cons 'ok nil)
-          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienFS local-only allowlist")))))))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict " who " local-only allowlist")))))))
 
 (def rv-required-theorems (label)
   (cond
@@ -8413,6 +8453,7 @@
     ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
+    ((equal label "OsDevAccessSafety.lean") (rv-prefix-names "OsDevAccessSafety." (rv-alienhal-safety-stems)))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
@@ -8511,9 +8552,10 @@
     (cond
       ((not (eq (car r) 'ok)) r)
       ((not (equal (cdr r) raw))
-       (let ((cmd (if (s/starts-with (at entry 2) "bench/verify/os/")
-                    "./bench/verify/run_verify.aln --alienfs-extract"
-                    "make crypto-extract")))
+       (let ((cmd (cond
+                    ((s/starts-with (at entry 2) "bench/verify/os/OsDev") "./bench/verify/run_verify.aln --alienhal-extract")
+                    ((s/starts-with (at entry 2) "bench/verify/os/") "./bench/verify/run_verify.aln --alienfs-extract")
+                    (t "make crypto-extract"))))
          (cons 'err (cat (at entry 0) ".lean is stale or hand-edited: it differs from a fresh alien-lean extraction"
                          (if (null (at entry 3)) "" (cat " of " (at entry 3))) " (run " cmd ")"))))
       (t (cons 'ok nil)))))
@@ -8812,7 +8854,8 @@
       ((not (null (get opts "check-crypto-extraction")))
        (rv-run-crypto-extraction-check root (get opts "check-crypto-extraction")))
       ((get opts "crypto-extract") (rv-run-extract-prefix root (rv-crypto-modules) ""))
-      ((get opts "alienfs-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/"))
+      ((get opts "alienfs-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsAccess"))
+      ((get opts "alienhal-extract") (rv-run-extract-prefix root (rv-crypto-modules) "bench/verify/os/OsDev"))
       (t 1))))
 
 ;; Main CLI entrypoint for run_verify.aln: parses flags, runs --summary-selftest or full Workload 5 verification.
@@ -8827,6 +8870,7 @@
                   (list "verify-acr-file" 'str nil nil "Verify one ACR proof file for make verify-acr: the static gate, then lean -DwarningAsError=true with exit 0 and no output but the file's own axiom reports")
                   (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
                   (list "alienfs-extract" 'flag nil nil "Regenerate the checked-in extracted AlienFS Proven Access module bench/verify/os/OsAccessExtracted.lean from lib/os_access.aln")
+                  (list "alienhal-extract" 'flag nil nil "Regenerate the checked-in extracted HW-HAL Proven Device Access module bench/verify/os/OsDevAccessExtracted.lean from lib/os_dev_access.aln")
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
                   (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors / --gen-w8-vectors)")
@@ -8877,11 +8921,17 @@
            ((and (get opts "alienfs-extract")
                  (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
                      (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (get opts "alienhal-extract")
                      (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
             (progn (print-err "ERROR: --alienfs-extract cannot be combined with other mode flags") 2))
+           ((and (get opts "alienhal-extract")
+                 (or (get opts "crypto-extract") (get opts "gen-w7-vectors") (get opts "gen-w8-vectors") (get opts "check")
+                     (get opts "summary-selftest") (not (null (get opts "check-crypto-extraction")))
+                     (not (null acr-file)) (not (null audit-file)) (not (null scan-file))))
+            (progn (print-err "ERROR: --alienhal-extract cannot be combined with other mode flags") 2))
            ((or (not (null audit-file)) (not (null scan-file)) (get opts "gen-w7-vectors") (get opts "gen-w8-vectors")
                 (not (null (get opts "check-crypto-extraction")))
-                (get opts "crypto-extract") (get opts "alienfs-extract") (not (null acr-file)))
+                (get opts "crypto-extract") (get opts "alienfs-extract") (get opts "alienhal-extract") (not (null acr-file)))
             (rv-dispatch-single-mode self-exe opts audit-file scan-file acr-file lean-opt))
            ((get opts "summary-selftest")
             (rv-run-summary-selftest self-exe))
