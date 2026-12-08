@@ -810,7 +810,7 @@
       ((and (stringp t0) (xa-typ-is-struct-p t0))
        (let ((tm (xa-sb-get-val (cat " ?typmeta:" (sub t0 7 (len t0))) st0)))
          (if (and (not (null tm)) (null (nth 3 tm)) (<= idx (xa-list-len (nth 2 tm))))
-           (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) nil st0 nil) dyn1)
+           (cons (xa-gtyp-raw-eval (nth (- idx 1) (nth 2 tm)) (xa-gtyp-tm-own-tmap tm) st0 nil) dyn1)
            (xa-gtyp-nom-at-type t0 idx tm st0 dyn1))))
       (t (xa-gtyp-vecref-neg-chk hn t0 idx state (xa-gtyp-eval-vecref-prim t0 dyn1))))))
 
