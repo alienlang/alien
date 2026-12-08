@@ -213,6 +213,306 @@ def _emit_activation(op: str, dst: str, x: str, t0: str, t1: str, t2: str, t3: s
 # 1. Dynamic Fused Elementwise DAG PTX Generator
 # ---------------------------------------------------------------------------
 
+def _u32_magic(d: int) -> Tuple[int, int]:
+    """Exact unsigned magic multiplier (m, p) such that ((x * m) >> (32 + p)) == x // d
+    for all 0 <= x < 2^31 and non-power-of-two 2 <= d < 2^31."""
+    p = d.bit_length() - 1
+    m = ((1 << (32 + p)) + d - 1) // d
+    return m, p
+
+
+def _emit_u32_div_const(dst_q: str, src_x: str, d: int, tmp: str) -> str:
+    if d == 1:
+        return f"  mov.u32 {dst_q}, {src_x};\n" if dst_q != src_x else ""
+    if (d & (d - 1)) == 0:
+        return f"  shr.u32 {dst_q}, {src_x}, {d.bit_length() - 1};\n"
+    m, p = _u32_magic(d)
+    if p == 0:
+        return f"  mul.hi.u32 {dst_q}, {src_x}, {m};\n"
+    return f"  mul.hi.u32 {tmp}, {src_x}, {m};\n  shr.u32 {dst_q}, {tmp}, {p};\n"
+
+
+def _emit_u32_divrem_const(dst_q: str, dst_r: str, src_x: str, d: int, tmp: str) -> str:
+    if d == 1:
+        s = f"  mov.u32 {dst_q}, {src_x};\n" if dst_q != src_x else ""
+        return s + f"  mov.u32 {dst_r}, 0;\n"
+    if (d & (d - 1)) == 0:
+        return f"  and.b32 {dst_r}, {src_x}, {d - 1};\n  shr.u32 {dst_q}, {src_x}, {d.bit_length() - 1};\n"
+    m, p = _u32_magic(d)
+    out = [f"  mul.hi.u32 {tmp}, {src_x}, {m};"]
+    if p > 0:
+        out.append(f"  shr.u32 {tmp}, {tmp}, {p};")
+    out.append(f"  mul.lo.u32 {dst_r}, {tmp}, {d};")
+    out.append(f"  sub.u32 {dst_r}, {src_x}, {dst_r};")
+    if dst_q != tmp:
+        out.append(f"  mov.u32 {dst_q}, {tmp};")
+    return "\n".join(out) + "\n"
+
+
+def _emit_ew_compute_op(op: Tuple, v_fn) -> str:
+    """Emits one SSA f32 compute op (const/unary/binary/ternary) using register mapper v_fn(id)."""
+    kind = op[0]
+    dst = v_fn(op[1])
+    if kind == "const":
+        return f"  mov.f32 {dst}, {f32_hex(op[2])};"
+    if kind == "unary":
+        op_name, src_id, extra = op[2], op[3], op[4]
+        src = v_fn(src_id)
+        if op_name == "leaky_relu":
+            slope = f32_hex(extra[0])
+            return (
+                f"  setp.gt.f32 %p1, {src}, 0f00000000;\n"
+                f"  mul.f32 %ft0, {src}, {slope};\n"
+                f"  selp.f32 {dst}, {src}, %ft0, %p1;"
+            )
+        if op_name == "clamp":
+            lo, hi = extra
+            parts: List[str] = []
+            cur = src
+            if lo is not None:
+                parts.append(f"  max.f32 {dst}, {cur}, {f32_hex(lo)};")
+                cur = dst
+            if hi is not None:
+                parts.append(f"  min.f32 {dst}, {cur}, {f32_hex(hi)};")
+                cur = dst
+            if cur != dst:
+                parts.append(f"  mov.f32 {dst}, {cur};")
+            return "\n".join(parts)
+        if op_name == "cast":
+            target_dt = extra[0]
+            if target_dt == "bf16":
+                return (
+                    f"  cvt.rn.bf16.f32 %bh0, {src};\n"
+                    f"  cvt.u32.u16 %r6, %bh0;\n"
+                    f"  shl.b32 %r6, %r6, 16;\n"
+                    f"  mov.b32 {dst}, %r6;"
+                )
+            if target_dt == "f16":
+                return f"  cvt.rn.f16.f32 %bh0, {src};\n  cvt.f32.f16 {dst}, %bh0;"
+            if target_dt == "bool":
+                return f"  setp.neu.f32 %p1, {src}, 0f00000000;\n  selp.f32 {dst}, 0f3F800000, 0f00000000, %p1;"
+            if target_dt == "i32":
+                return f"  cvt.rzi.s32.f32 %rs0, {src};\n  cvt.rn.f32.s32 {dst}, %rs0;"
+            if target_dt == "i64":
+                return f"  cvt.rzi.s64.f32 %rd_st, {src};\n  cvt.rn.f32.s64 {dst}, %rd_st;"
+            if target_dt == "u8":
+                return f"  cvt.rzi.s32.f32 %rs0, {src};\n  and.b32 %r6, %rs0, 255;\n  cvt.rn.f32.u32 {dst}, %r6;"
+            return f"  mov.f32 {dst}, {src};" if dst != src else ""
+        return _emit_activation(op_name, dst, src, "%ft0", "%ft1", "%ft2", "%ft3", "%p1").rstrip("\n")
+    if kind == "binary":
+        op_name, lhs_id, rhs_id, extra = op[2], op[3], op[4], op[5]
+        a, b = v_fn(lhs_id), v_fn(rhs_id)
+        if op_name == "add":
+            return f"  add.f32 {dst}, {a}, {b};"
+        if op_name == "sub":
+            return f"  sub.f32 {dst}, {a}, {b};"
+        if op_name == "mul":
+            return f"  mul.f32 {dst}, {a}, {b};"
+        if op_name == "div":
+            return f"  div.rn.f32 {dst}, {a}, {b};"
+        if op_name == "maximum":
+            return f"  max.f32 {dst}, {a}, {b};"
+        if op_name == "minimum":
+            return f"  min.f32 {dst}, {a}, {b};"
+        if op_name == "pow":
+            return (
+                f"  abs.f32 %ft0, {a};\n"
+                f"  lg2.approx.f32 %ft0, %ft0;\n"
+                f"  mul.f32 %ft0, %ft0, {b};\n"
+                f"  ex2.approx.f32 %ft0, %ft0;\n"
+                f"  setp.lt.f32 %p1, {a}, 0f00000000;\n"
+                f"  cvt.rzi.f32.f32 %ft1, {b};\n"
+                f"  setp.eq.f32 %p2, %ft1, {b};\n"
+                f"  cvt.rzi.s32.f32 %rs0, %ft1;\n"
+                f"  and.b32 %r6, %rs0, 1;\n"
+                f"  setp.ne.u32 %p3, %r6, 0;\n"
+                f"  neg.f32 %ft2, %ft0;\n"
+                f"  selp.f32 %ft2, %ft2, %ft0, %p3;\n"
+                f"  selp.f32 %ft2, %ft2, 0f7FC00000, %p2;\n"
+                f"  selp.f32 %ft0, %ft2, %ft0, %p1;\n"
+                f"  setp.eq.f32 %p1, {a}, 0f00000000;\n"
+                f"  setp.gt.f32 %p2, {b}, 0f00000000;\n"
+                f"  selp.f32 %ft3, 0f00000000, 0f7F800000, %p2;\n"
+                f"  selp.f32 %ft0, %ft3, %ft0, %p1;\n"
+                f"  setp.eq.f32 %p1, {b}, 0f00000000;\n"
+                f"  selp.f32 {dst}, 0f3F800000, %ft0, %p1;"
+            )
+        if op_name in ("eq", "ne", "lt", "le", "gt", "ge"):
+            ptx_cmp = {"eq": "eq", "ne": "neu", "lt": "lt", "le": "le", "gt": "gt", "ge": "ge"}[op_name]
+            return f"  setp.{ptx_cmp}.f32 %p1, {a}, {b};\n  selp.f32 {dst}, 0f3F800000, 0f00000000, %p1;"
+        if op_name == "threshold_backward":
+            thr = f32_hex(extra[0])
+            return f"  setp.gt.f32 %p1, {b}, {thr};\n  selp.f32 {dst}, {a}, 0f00000000, %p1;"
+        if op_name == "leaky_relu_backward":
+            slope = f32_hex(extra[0])
+            return (
+                f"  setp.gt.f32 %p1, {b}, 0f00000000;\n"
+                f"  mul.f32 %ft0, {a}, {slope};\n"
+                f"  selp.f32 {dst}, {a}, %ft0, %p1;"
+            )
+        if op_name == "sigmoid_backward":
+            return (
+                f"  sub.f32 %ft0, 0f3F800000, {b};\n"
+                f"  mul.f32 %ft0, {b}, %ft0;\n"
+                f"  mul.f32 {dst}, {a}, %ft0;"
+            )
+        if op_name == "tanh_backward":
+            return (
+                f"  mul.f32 %ft0, {b}, {b};\n"
+                f"  sub.f32 %ft0, 0f3F800000, %ft0;\n"
+                f"  mul.f32 {dst}, {a}, %ft0;"
+            )
+        if op_name == "silu_backward":
+            return (
+                f"  mul.f32 %ft0, {b}, 0fBFB8AA3B;\n"
+                f"  ex2.approx.f32 %ft0, %ft0;\n"
+                f"  add.f32 %ft0, %ft0, 0f3F800000;\n"
+                f"  rcp.rn.f32 %ft0, %ft0;\n"
+                f"  sub.f32 %ft1, 0f3F800000, %ft0;\n"
+                f"  fma.rn.f32 %ft1, {b}, %ft1, 0f3F800000;\n"
+                f"  mul.f32 %ft0, %ft0, %ft1;\n"
+                f"  mul.f32 {dst}, {a}, %ft0;"
+            )
+        if op_name == "gelu_backward":
+            return (
+                f"  abs.f32 %ft0, {b};\n"
+                f"  mul.f32 %ft0, %ft0, 0f3F3504F3;\n"
+                f"  fma.rn.f32 %ft1, %ft0, 0f3EA7BA05, 0f3F800000;\n"
+                f"  rcp.rn.f32 %ft1, %ft1;\n"
+                f"  mov.f32 %ft2, 0f3F87DC22;\n"
+                f"  fma.rn.f32 %ft2, %ft2, %ft1, 0fBFBA00E3;\n"
+                f"  fma.rn.f32 %ft2, %ft2, %ft1, 0f3FB5F0E3;\n"
+                f"  fma.rn.f32 %ft2, %ft2, %ft1, 0fBE91A98E;\n"
+                f"  fma.rn.f32 %ft2, %ft2, %ft1, 0f3E827906;\n"
+                f"  mul.f32 %ft2, %ft2, %ft1;\n"
+                f"  mul.f32 %ft3, %ft0, %ft0;\n"
+                f"  mul.f32 %ft3, %ft3, 0fBFB8AA3B;\n"
+                f"  ex2.approx.f32 %ft3, %ft3;\n"
+                f"  mul.f32 %ft2, %ft2, %ft3;\n"
+                f"  sub.f32 %ft2, 0f3F800000, %ft2;\n"
+                f"  setp.lt.f32 %p1, {b}, 0f00000000;\n"
+                f"  neg.f32 %ft4, %ft2;\n"
+                f"  selp.f32 %ft2, %ft4, %ft2, %p1;\n"
+                f"  add.f32 %ft2, %ft2, 0f3F800000;\n"
+                f"  mul.f32 %ft2, %ft2, 0f3F000000;\n"
+                f"  mul.f32 %ft4, {b}, 0f3ECC422A;\n"
+                f"  fma.rn.f32 %ft2, %ft4, %ft3, %ft2;\n"
+                f"  mul.f32 {dst}, {a}, %ft2;"
+            )
+        if op_name == "gelu_tanh_backward":
+            return (
+                f"  mul.f32 %ft0, {b}, {b};\n"
+                f"  mul.f32 %ft1, %ft0, {b};\n"
+                f"  fma.rn.f32 %ft1, %ft1, 0f3D372713, {b};\n"
+                f"  mul.f32 %ft1, %ft1, 0f3F4C422A;\n"
+                f"  tanh.approx.f32 %ft1, %ft1;\n"
+                f"  mul.f32 %ft2, %ft1, %ft1;\n"
+                f"  sub.f32 %ft2, 0f3F800000, %ft2;\n"
+                f"  fma.rn.f32 %ft3, %ft0, 0f3E09986E, 0f3F800000;\n"
+                f"  mul.f32 %ft3, %ft3, 0f3ECC422A;\n"
+                f"  mul.f32 %ft3, %ft3, {b};\n"
+                f"  add.f32 %ft4, %ft1, 0f3F800000;\n"
+                f"  mul.f32 %ft4, %ft4, 0f3F000000;\n"
+                f"  fma.rn.f32 %ft4, %ft3, %ft2, %ft4;\n"
+                f"  mul.f32 {dst}, {a}, %ft4;"
+            )
+        raise ValueError(f"Unsupported binary op: {op_name}")
+    if kind == "ternary":
+        op_name, a_id, b_id, c_id = op[2], op[3], op[4], op[5]
+        a, b, c = v_fn(a_id), v_fn(b_id), v_fn(c_id)
+        if op_name == "where":
+            return f"  setp.neu.f32 %p1, {a}, 0f00000000;\n  selp.f32 {dst}, {b}, {c}, %p1;"
+        if op_name == "lerp":
+            return f"  sub.f32 %ft0, {b}, {a};\n  fma.rn.f32 {dst}, {c}, %ft0, {a};"
+        if op_name == "addcmul":
+            return f"  fma.rn.f32 {dst}, {b}, {c}, {a};"
+        raise ValueError(f"Unsupported ternary op: {op_name}")
+    raise ValueError(f"Unknown fused EW op kind: {kind}")
+
+
+def _plan_ew_vec(
+    in_specs: Sequence[Tuple[str, Tuple[int, ...]]],
+    out_specs: Sequence[Tuple[str, int]],
+    ops: Sequence[Tuple],
+    out_shape: Tuple[int, ...],
+) -> Tuple[int, str, List[str]]:
+    """Chooses (vec_w, mode, in_kinds) for emit_fused_ew_ptx.
+    mode in ("none", "parallel", "seq_spillfree").
+    in_kinds[i] in ("scalar", "contig", "inner_contig", "inner_bcast", "strided").
+    """
+    ndim = len(out_shape)
+    total_elems = 1
+    for d in out_shape:
+        total_elems *= d
+    if not out_specs:
+        return 0, "none", []
+    out_dts = [dt for dt, _ in out_specs]
+    if not all(dt in ("bf16", "f32") for dt in out_dts):
+        return 0, "none", []
+    max_vreg = 0
+    for op in ops:
+        if op[1] > max_vreg:
+            max_vreg = op[1]
+    for _, v in out_specs:
+        if v > max_vreg:
+            max_vreg = v
+    n_vregs = max_vreg + 1
+    contig_strides: List[int] = [1] * ndim
+    acc = 1
+    for d in range(ndim - 1, -1, -1):
+        contig_strides[d] = acc
+        acc *= max(1, out_shape[d])
+
+    def _classify_strict(dt: str, strides: Tuple[int, ...], v: int) -> Optional[str]:
+        if dt not in ("bf16", "f32") or any(s < 0 for s in strides):
+            return None
+        if all(s == 0 for s in strides):
+            return "scalar"
+        if ndim == 0 or list(strides) == contig_strides:
+            return "contig"
+        if ndim >= 1 and out_shape[-1] > 0 and (out_shape[-1] % v) == 0:
+            if strides[-1] == 0:
+                return "inner_bcast"
+            if strides[-1] == 1 and all((strides[d] % v) == 0 for d in range(ndim - 1)):
+                return "inner_contig"
+        return None
+
+    def _classify_general(dt: str, strides: Tuple[int, ...], v: int) -> str:
+        if all(s == 0 for s in strides):
+            return "scalar"
+        if dt in ("bf16", "f32", "bool") and all(s >= 0 for s in strides):
+            if ndim == 0 or list(strides) == contig_strides:
+                return "contig"
+            if ndim >= 1 and out_shape[-1] > 0 and (out_shape[-1] % v) == 0:
+                if strides[-1] == 0:
+                    return "inner_bcast"
+                if strides[-1] == 1 and all((strides[d] % v) == 0 for d in range(ndim - 1)):
+                    return "inner_contig"
+        elif ndim >= 1 and out_shape[-1] > 0 and (out_shape[-1] % v) == 0 and strides[-1] == 0 and all(s >= 0 for s in strides):
+            return "inner_bcast"
+        return "strided"
+
+    all_bf16_out = all(dt == "bf16" for dt in out_dts)
+    all_bf16_io = all_bf16_out and all(
+        dt == "bf16" or all(s == 0 for s in st) for dt, st in in_specs
+    )
+    cand_ws: List[int] = []
+    if all_bf16_io and n_vregs <= 12:
+        cand_ws.append(8)
+    if n_vregs <= 24:
+        cand_ws.append(4)
+    for cw in cand_ws:
+        ks = [_classify_strict(dt, st, cw) for dt, st in in_specs]
+        if all(k is not None for k in ks):
+            return cw, "parallel", [k for k in ks if k is not None]
+
+    if len(in_specs) <= 16 and len(out_specs) <= 8:
+        cw = 8 if all_bf16_out else 4
+        ks = [_classify_general(dt, st, cw) for dt, st in in_specs]
+        return cw, "seq_spillfree", ks
+    return 0, "none", []
+
+
 def emit_fused_ew_ptx(
     name: str,
     in_specs: Sequence[Tuple[str, Tuple[int, ...]]],
@@ -222,15 +522,10 @@ def emit_fused_ew_ptx(
 ) -> str:
     """Emits a single fused PTX kernel for an elementwise DAG with N-D broadcasting.
 
-    in_specs: list of (dtype_name, element_strides_matching_out_shape).
-              Stride 0 broadcasts that dimension; all-zero strides mean scalar.
-    out_specs: list of (dtype_name, val_reg_id).
-    ops: list of tuples describing SSA f32 registers:
-         - ("load", dst_id, in_idx)
-         - ("const", dst_id, float_val)
-         - ("unary", dst_id, op_name, src_id, extra_params_tuple)
-         - ("binary", dst_id, op_name, lhs_id, rhs_id, extra_params_tuple)
-         - ("ternary", dst_id, op_name, a_id, b_id, c_id)
+    Supports both parallel-ILP 128-bit vectorization (V=8 BF16 / V=4 FP32) and a universal
+    zero-spill V=8/V=4 vectorized path covering arbitrary DAG depth, bool masks, and mixed
+    contiguous + non-pow2 strided/broadcast inputs, with runtime alignment guard and
+    compile-time Granlund-Montgomery magic-multiplier u32 indexing.
     """
     n_in = len(in_specs)
     n_out = len(out_specs)
@@ -248,6 +543,15 @@ def emit_fused_ew_ptx(
             max_vreg = v
     n_vregs = max_vreg + 1
 
+    contig_strides: List[int] = [1] * ndim
+    acc = 1
+    for d in range(ndim - 1, -1, -1):
+        contig_strides[d] = acc
+        acc *= max(1, out_shape[d])
+
+    use_u32 = total_elems < (1 << 31)
+    vec_w, vec_mode, in_kinds = _plan_ew_vec(in_specs, out_specs, ops, out_shape)
+
     params: List[str] = []
     for i in range(n_in):
         params.append(f"  .param .u64 p_in{i}, .param .s64 n_in{i}")
@@ -260,75 +564,82 @@ def emit_fused_ew_ptx(
         f".visible .entry {name}(\n" + ",\n".join(params) + "\n)\n{",
         "  .reg .pred %p<6>;",
         "  .reg .b16 %bh<4>;",
-        "  .reg .u32 %r<12>;",
+        "  .reg .u32 %r<16>;",
         "  .reg .s32 %rs<3>;",
-        "  .reg .u64 %rd<12>;",
+        "  .reg .u64 %rd<16>;",
         "  .reg .s64 %rd_st;",
         f"  .reg .u64 %pin<{max(1, n_in)}>;",
         f"  .reg .u64 %pout<{max(1, n_out)}>;",
         f"  .reg .f32 %v<{max(1, n_vregs)}>;",
         "  .reg .f32 %ft<8>;",
     ]
+    if vec_mode == "parallel":
+        lines.append(f"  .reg .f32 %vv<{max(1, vec_w * n_vregs)}>;")
+        lines.append("  .reg .b32 %rw<8>;")
+    elif vec_mode == "seq_spillfree":
+        lines.append("  .reg .b32 %rw<8>;")
+        lines.append(f"  .reg .f32 %vo<{max(1, n_out * vec_w)}>;")
+        lines.append(f"  .reg .f32 %vsc<{max(1, n_in)}>;")
+        for i, (dt, _) in enumerate(in_specs):
+            ik = in_kinds[i]
+            if ik in ("contig", "inner_contig"):
+                if dt == "bf16":
+                    lines.append(f"  .reg .b32 %pib_{i}_<{vec_w // 2}>;")
+                elif dt == "f32":
+                    lines.append(f"  .reg .f32 %pif_{i}_<{vec_w}>;")
+                elif dt == "bool":
+                    lines.append(f"  .reg .u64 %piu_{i};")
+
     for i in range(n_in):
         lines.append(f"  ld.param.u64 %pin{i}, [p_in{i}];")
     for j in range(n_out):
         lines.append(f"  ld.param.u64 %pout{j}, [p_out{j}];")
     lines.append("  ld.param.u64 %rd0, [p_total];")
 
-    # Compute grid-stride loop indices: %rd1 = idx, %rd2 = stride
     lines.extend([
         "  mov.u32 %r0, %ctaid.x;",
         "  mov.u32 %r1, %ntid.x;",
         "  mov.u32 %r2, %tid.x;",
         "  mad.lo.u32 %r3, %r0, %r1, %r2;",
-        "  cvt.u64.u32 %rd1, %r3;",
+        "  cvt.u64.u32 %rd10, %r3;",
         "  mov.u32 %r4, %nctaid.x;",
         "  mul.lo.u32 %r5, %r4, %r1;",
         "  cvt.u64.u32 %rd2, %r5;",
-        "L_LOOP:",
-        "  setp.ge.u64 %p0, %rd1, %rd0;",
-        "  @%p0 bra L_DONE;",
     ])
 
-    # Pre-check if we need per-dimension coordinates for general strided broadcast.
-    # Fast cases: contiguous (exact idx), scalar (idx 0), last-dim broadcast (idx % D), row broadcast (idx / D).
-    contig_strides: List[int] = [1] * ndim
-    acc = 1
-    for d in range(ndim - 1, -1, -1):
-        contig_strides[d] = acc
-        acc *= max(1, out_shape[d])
-
-    use_u32 = total_elems < (1 << 31)
-
-    def _emit_in_index(strides: Tuple[int, ...]) -> str:
-        # Output offset into %rd3
+    def _emit_in_index(strides: Tuple[int, ...], idx_reg: str = "%rd1") -> str:
         if all(s == 0 for s in strides):
             return "  mov.u64 %rd3, 0;\n"
         if ndim == 0 or list(strides) == contig_strides:
-            return "  mov.u64 %rd3, %rd1;\n"
-        # Fast 2D col-vector broadcast [1, ..., D]: strides == [0, ..., 0, 1]
+            return f"  mov.u64 %rd3, {idx_reg};\n"
         if ndim >= 2 and all(s == 0 for s in strides[:-1]) and strides[-1] == 1 and out_shape[-1] > 0:
             d_last = out_shape[-1]
             if d_last == 1:
                 return "  mov.u64 %rd3, 0;\n"
             if (d_last & (d_last - 1)) == 0:
-                return f"  and.b64 %rd3, %rd1, {d_last - 1};\n"
+                return f"  and.b64 %rd3, {idx_reg}, {d_last - 1};\n"
             if use_u32:
-                return f"  cvt.u32.u64 %r8, %rd1;\n  rem.u32 %r9, %r8, {d_last};\n  cvt.u64.u32 %rd3, %r9;\n"
-            return f"  rem.u64 %rd3, %rd1, {d_last};\n"
-        # Fast 2D row-vector broadcast [M, 1]: strides == [1, 0]
+                return (
+                    f"  cvt.u32.u64 %r8, {idx_reg};\n"
+                    + _emit_u32_divrem_const("%r10", "%r9", "%r8", d_last, "%r11")
+                    + "  cvt.u64.u32 %rd3, %r9;\n"
+                )
+            return f"  rem.u64 %rd3, {idx_reg}, {d_last};\n"
         if ndim == 2 and strides == (1, 0) and out_shape[1] > 0:
             d1 = out_shape[1]
             if d1 == 1:
-                return "  mov.u64 %rd3, %rd1;\n"
+                return f"  mov.u64 %rd3, {idx_reg};\n"
             if (d1 & (d1 - 1)) == 0:
-                return f"  shr.u64 %rd3, %rd1, {d1.bit_length() - 1};\n"
+                return f"  shr.u64 %rd3, {idx_reg}, {d1.bit_length() - 1};\n"
             if use_u32:
-                return f"  cvt.u32.u64 %r8, %rd1;\n  div.u32 %r9, %r8, {d1};\n  cvt.u64.u32 %rd3, %r9;\n"
-            return f"  div.u64 %rd3, %rd1, {d1};\n"
-        # General N-D decomposition from linear index %rd1 (32-bit + pow2 bitmask/shift fast path)
+                return (
+                    f"  cvt.u32.u64 %r8, {idx_reg};\n"
+                    + _emit_u32_div_const("%r9", "%r8", d1, "%r11")
+                    + "  cvt.u64.u32 %rd3, %r9;\n"
+                )
+            return f"  div.u64 %rd3, {idx_reg}, {d1};\n"
         if use_u32:
-            code = ["  cvt.u32.u64 %r8, %rd1;", "  mov.u64 %rd3, 0;"]
+            code = [f"  cvt.u32.u64 %r8, {idx_reg};", "  mov.u64 %rd3, 0;"]
             for d in range(ndim - 1, -1, -1):
                 dim = max(1, out_shape[d])
                 st = strides[d]
@@ -338,20 +649,14 @@ def emit_fused_ew_ptx(
                         code.append(f"  mad.lo.u64 %rd3, %rd5, {st}, %rd3;")
                 elif dim == 1:
                     continue
-                elif (dim & (dim - 1)) == 0:
-                    if st != 0:
-                        code.append(f"  and.b32 %r9, %r8, {dim - 1};")
-                        code.append("  cvt.u64.u32 %rd5, %r9;")
-                        code.append(f"  mad.lo.u64 %rd3, %rd5, {st}, %rd3;")
-                    code.append(f"  shr.u32 %r8, %r8, {dim.bit_length() - 1};")
+                elif st != 0:
+                    code.append(_emit_u32_divrem_const("%r8", "%r9", "%r8", dim, "%r11").rstrip("\n"))
+                    code.append("  cvt.u64.u32 %rd5, %r9;")
+                    code.append(f"  mad.lo.u64 %rd3, %rd5, {st}, %rd3;")
                 else:
-                    if st != 0:
-                        code.append(f"  rem.u32 %r9, %r8, {dim};")
-                        code.append("  cvt.u64.u32 %rd5, %r9;")
-                        code.append(f"  mad.lo.u64 %rd3, %rd5, {st}, %rd3;")
-                    code.append(f"  div.u32 %r8, %r8, {dim};")
+                    code.append(_emit_u32_div_const("%r8", "%r8", dim, "%r11").rstrip("\n"))
             return "\n".join(code) + "\n"
-        code = ["  mov.u64 %rd4, %rd1;", "  mov.u64 %rd3, 0;"]
+        code = [f"  mov.u64 %rd4, {idx_reg};", "  mov.u64 %rd3, 0;"]
         for d in range(ndim - 1, -1, -1):
             dim = max(1, out_shape[d])
             st = strides[d]
@@ -372,203 +677,273 @@ def emit_fused_ew_ptx(
                 code.append(f"  div.u64 %rd4, %rd4, {dim};")
         return "\n".join(code) + "\n"
 
+    if vec_w > 0:
+        align_mask = 0
+        align_ptrs: List[str] = []
+        for i, (dt, _) in enumerate(in_specs):
+            if in_kinds[i] in ("contig", "inner_contig"):
+                ab = min(16, vec_w * DTYPE_BYTES[dt])
+                align_ptrs.append(f"%pin{i}")
+                align_mask = max(align_mask, ab - 1)
+        for j, (dt, _) in enumerate(out_specs):
+            ab = min(16, vec_w * DTYPE_BYTES[dt])
+            align_ptrs.append(f"%pout{j}")
+            align_mask = max(align_mask, ab - 1)
+        if align_ptrs:
+            lines.append("  mov.u64 %rd7, 0;")
+            for p_reg in align_ptrs:
+                lines.append(f"  or.b64 %rd7, %rd7, {p_reg};")
+            lines.append(f"  and.b64 %rd7, %rd7, {align_mask};")
+            lines.append("  setp.ne.u64 %p0, %rd7, 0;")
+            lines.append("  @%p0 bra L_SCALAR_ENTRY;")
+
+        v_sh = vec_w.bit_length() - 1
+        if vec_mode == "parallel":
+            lines.extend([
+                f"  shr.u64 %rd8, %rd0, {v_sh};",
+                "  mov.u64 %rd9, %rd10;",
+                "L_VEC_LOOP:",
+                "  setp.ge.u64 %p0, %rd9, %rd8;",
+                "  @%p0 bra L_VEC_TAIL;",
+                f"  shl.b64 %rd1, %rd9, {vec_w.bit_length() - 1};",
+            ])
+
+            def _vv(lane: int, vid: int) -> str:
+                return f"%vv{lane * n_vregs + vid}"
+
+            for op in ops:
+                if op[0] == "load":
+                    dst_id, in_i = op[1], op[2]
+                    dt, strides = in_specs[in_i]
+                    ik = in_kinds[in_i]
+                    if ik == "scalar":
+                        lines.append(_emit_load_as_f32("%ft7", f"%pin{in_i}", "0", dt, "%rd6", "%r6", "%bh0").rstrip("\n"))
+                        for l in range(vec_w):
+                            lines.append(f"  mov.f32 {_vv(l, dst_id)}, %ft7;")
+                    elif ik == "inner_bcast":
+                        lines.append(_emit_in_index(strides, "%rd1").rstrip("\n"))
+                        lines.append(_emit_load_as_f32("%ft7", f"%pin{in_i}", "%rd3", dt, "%rd6", "%r6", "%bh0").rstrip("\n"))
+                        for l in range(vec_w):
+                            lines.append(f"  mov.f32 {_vv(l, dst_id)}, %ft7;")
+                    else:
+                        if ik == "contig":
+                            off_reg = "%rd1"
+                        else:
+                            lines.append(_emit_in_index(strides, "%rd1").rstrip("\n"))
+                            off_reg = "%rd3"
+                        if dt == "bf16" and vec_w == 8:
+                            lines.extend([
+                                f"  shl.b64 %rd6, {off_reg}, 1;",
+                                f"  add.u64 %rd6, %pin{in_i}, %rd6;",
+                                "  ld.global.v4.b32 {%rw0, %rw1, %rw2, %rw3}, [%rd6];",
+                            ])
+                            for w in range(4):
+                                lines.extend([
+                                    f"  shl.b32 %rw4, %rw{w}, 16;",
+                                    f"  mov.b32 {_vv(2 * w, dst_id)}, %rw4;",
+                                    f"  and.b32 %rw5, %rw{w}, 0xFFFF0000;",
+                                    f"  mov.b32 {_vv(2 * w + 1, dst_id)}, %rw5;",
+                                ])
+                        elif dt == "bf16" and vec_w == 4:
+                            lines.extend([
+                                f"  shl.b64 %rd6, {off_reg}, 1;",
+                                f"  add.u64 %rd6, %pin{in_i}, %rd6;",
+                                "  ld.global.v2.b32 {%rw0, %rw1}, [%rd6];",
+                            ])
+                            for w in range(2):
+                                lines.extend([
+                                    f"  shl.b32 %rw4, %rw{w}, 16;",
+                                    f"  mov.b32 {_vv(2 * w, dst_id)}, %rw4;",
+                                    f"  and.b32 %rw5, %rw{w}, 0xFFFF0000;",
+                                    f"  mov.b32 {_vv(2 * w + 1, dst_id)}, %rw5;",
+                                ])
+                        else:
+                            lines.extend([
+                                f"  shl.b64 %rd6, {off_reg}, 2;",
+                                f"  add.u64 %rd6, %pin{in_i}, %rd6;",
+                                f"  ld.global.v4.f32 {{{_vv(0, dst_id)}, {_vv(1, dst_id)}, {_vv(2, dst_id)}, {_vv(3, dst_id)}}}, [%rd6];",
+                            ])
+                else:
+                    for l in range(vec_w):
+                        code_l = _emit_ew_compute_op(op, lambda vid, _l=l: _vv(_l, vid))
+                        if code_l:
+                            lines.append(code_l)
+
+            for j, (dt, val_id) in enumerate(out_specs):
+                if dt == "bf16" and vec_w == 8:
+                    for w in range(4):
+                        lines.append(f"  cvt.rn.bf16x2.f32 %rw{w}, {_vv(2 * w + 1, val_id)}, {_vv(2 * w, val_id)};")
+                    lines.extend([
+                        "  shl.b64 %rd6, %rd1, 1;",
+                        f"  add.u64 %rd6, %pout{j}, %rd6;",
+                        "  st.global.v4.b32 [%rd6], {%rw0, %rw1, %rw2, %rw3};",
+                    ])
+                elif dt == "bf16" and vec_w == 4:
+                    for w in range(2):
+                        lines.append(f"  cvt.rn.bf16x2.f32 %rw{w}, {_vv(2 * w + 1, val_id)}, {_vv(2 * w, val_id)};")
+                    lines.extend([
+                        "  shl.b64 %rd6, %rd1, 1;",
+                        f"  add.u64 %rd6, %pout{j}, %rd6;",
+                        "  st.global.v2.b32 [%rd6], {%rw0, %rw1};",
+                    ])
+                else:
+                    lines.extend([
+                        "  shl.b64 %rd6, %rd1, 2;",
+                        f"  add.u64 %rd6, %pout{j}, %rd6;",
+                        f"  st.global.v4.f32 [%rd6], {{{_vv(0, val_id)}, {_vv(1, val_id)}, {_vv(2, val_id)}, {_vv(3, val_id)}}};",
+                    ])
+        else:
+            lines.extend(["  setp.eq.u64 %p0, %rd0, 0;", "  @%p0 bra L_DONE;"])
+            for i, (dt, _) in enumerate(in_specs):
+                if in_kinds[i] == "scalar":
+                    lines.append(_emit_load_as_f32(f"%vsc{i}", f"%pin{i}", "0", dt, "%rd6", "%r6", "%bh0").rstrip("\n"))
+
+            lines.extend([
+                f"  shr.u64 %rd8, %rd0, {v_sh};",
+                "  mov.u64 %rd9, %rd10;",
+                "L_VEC_LOOP:",
+                "  setp.ge.u64 %p0, %rd9, %rd8;",
+                "  @%p0 bra L_VEC_TAIL;",
+                f"  shl.b64 %rd11, %rd9, {v_sh};",
+            ])
+
+            for i, (dt, strides) in enumerate(in_specs):
+                ik = in_kinds[i]
+                if ik == "inner_bcast":
+                    lines.append(_emit_in_index(strides, "%rd11").rstrip("\n"))
+                    lines.append(_emit_load_as_f32(f"%vsc{i}", f"%pin{i}", "%rd3", dt, "%rd6", "%r6", "%bh0").rstrip("\n"))
+                elif ik in ("contig", "inner_contig"):
+                    if ik == "contig":
+                        off_reg = "%rd11"
+                    else:
+                        lines.append(_emit_in_index(strides, "%rd11").rstrip("\n"))
+                        off_reg = "%rd3"
+                    if dt == "bf16" and vec_w == 8:
+                        lines.extend([
+                            f"  shl.b64 %rd6, {off_reg}, 1;",
+                            f"  add.u64 %rd6, %pin{i}, %rd6;",
+                            f"  ld.global.v4.b32 {{%pib_{i}_0, %pib_{i}_1, %pib_{i}_2, %pib_{i}_3}}, [%rd6];",
+                        ])
+                    elif dt == "bf16" and vec_w == 4:
+                        lines.extend([
+                            f"  shl.b64 %rd6, {off_reg}, 1;",
+                            f"  add.u64 %rd6, %pin{i}, %rd6;",
+                            f"  ld.global.v2.b32 {{%pib_{i}_0, %pib_{i}_1}}, [%rd6];",
+                        ])
+                    elif dt == "f32" and vec_w == 8:
+                        lines.extend([
+                            f"  shl.b64 %rd6, {off_reg}, 2;",
+                            f"  add.u64 %rd6, %pin{i}, %rd6;",
+                            f"  ld.global.v4.f32 {{%pif_{i}_0, %pif_{i}_1, %pif_{i}_2, %pif_{i}_3}}, [%rd6];",
+                            f"  ld.global.v4.f32 {{%pif_{i}_4, %pif_{i}_5, %pif_{i}_6, %pif_{i}_7}}, [%rd6 + 16];",
+                        ])
+                    elif dt == "f32" and vec_w == 4:
+                        lines.extend([
+                            f"  shl.b64 %rd6, {off_reg}, 2;",
+                            f"  add.u64 %rd6, %pin{i}, %rd6;",
+                            f"  ld.global.v4.f32 {{%pif_{i}_0, %pif_{i}_1, %pif_{i}_2, %pif_{i}_3}}, [%rd6];",
+                        ])
+                    elif dt == "bool" and vec_w == 8:
+                        lines.extend([
+                            f"  add.u64 %rd6, %pin{i}, {off_reg};",
+                            f"  ld.global.u64 %piu_{i}, [%rd6];",
+                        ])
+                    elif dt == "bool" and vec_w == 4:
+                        lines.extend([
+                            f"  add.u64 %rd6, %pin{i}, {off_reg};",
+                            "  ld.global.u32 %r6, [%rd6];",
+                            f"  cvt.u64.u32 %piu_{i}, %r6;",
+                        ])
+
+            for l in range(vec_w):
+                if any(ik == "strided" for ik in in_kinds):
+                    lines.append(f"  add.u64 %rd12, %rd11, {l};" if l > 0 else "  mov.u64 %rd12, %rd11;")
+                for op in ops:
+                    if op[0] == "load":
+                        dst = f"%v{op[1]}"
+                        in_i = op[2]
+                        dt, strides = in_specs[in_i]
+                        ik = in_kinds[in_i]
+                        if ik in ("scalar", "inner_bcast"):
+                            lines.append(f"  mov.f32 {dst}, %vsc{in_i};")
+                        elif ik in ("contig", "inner_contig"):
+                            if dt == "bf16":
+                                w_i = l // 2
+                                if (l & 1) == 0:
+                                    lines.append(f"  shl.b32 %rw4, %pib_{in_i}_{w_i}, 16;\n  mov.b32 {dst}, %rw4;")
+                                else:
+                                    lines.append(f"  and.b32 %rw5, %pib_{in_i}_{w_i}, 0xFFFF0000;\n  mov.b32 {dst}, %rw5;")
+                            elif dt == "f32":
+                                lines.append(f"  mov.f32 {dst}, %pif_{in_i}_{l};")
+                            elif dt == "bool":
+                                sh = l * 8
+                                if sh > 0:
+                                    lines.append(f"  shr.u64 %rd6, %piu_{in_i}, {sh};\n  and.b64 %rd6, %rd6, 255;")
+                                else:
+                                    lines.append(f"  and.b64 %rd6, %piu_{in_i}, 255;")
+                                lines.append(f"  setp.ne.u64 %p1, %rd6, 0;\n  selp.f32 {dst}, 0f3F800000, 0f00000000, %p1;")
+                        else:
+                            lines.append(_emit_in_index(strides, "%rd12").rstrip("\n"))
+                            lines.append(_emit_load_as_f32(dst, f"%pin{in_i}", "%rd3", dt, "%rd6", "%r6", "%bh0").rstrip("\n"))
+                    else:
+                        code_s = _emit_ew_compute_op(op, lambda vid: f"%v{vid}")
+                        if code_s:
+                            lines.append(code_s)
+                for j, (_, val_id) in enumerate(out_specs):
+                    lines.append(f"  mov.f32 %vo{j * vec_w + l}, %v{val_id};")
+
+            for j, (dt, _) in enumerate(out_specs):
+                if dt == "bf16" and vec_w == 8:
+                    for w in range(4):
+                        lines.append(f"  cvt.rn.bf16x2.f32 %rw{w}, %vo{j * 8 + 2 * w + 1}, %vo{j * 8 + 2 * w};")
+                    lines.extend([
+                        "  shl.b64 %rd6, %rd11, 1;",
+                        f"  add.u64 %rd6, %pout{j}, %rd6;",
+                        "  st.global.v4.b32 [%rd6], {%rw0, %rw1, %rw2, %rw3};",
+                    ])
+                elif dt == "bf16" and vec_w == 4:
+                    for w in range(2):
+                        lines.append(f"  cvt.rn.bf16x2.f32 %rw{w}, %vo{j * 4 + 2 * w + 1}, %vo{j * 4 + 2 * w};")
+                    lines.extend([
+                        "  shl.b64 %rd6, %rd11, 1;",
+                        f"  add.u64 %rd6, %pout{j}, %rd6;",
+                        "  st.global.v2.b32 [%rd6], {%rw0, %rw1};",
+                    ])
+                else:
+                    lines.extend([
+                        "  shl.b64 %rd6, %rd11, 2;",
+                        f"  add.u64 %rd6, %pout{j}, %rd6;",
+                        f"  st.global.v4.f32 [%rd6], {{%vo{j * 4}, %vo{j * 4 + 1}, %vo{j * 4 + 2}, %vo{j * 4 + 3}}};",
+                    ])
+
+        lines.extend([
+            "  add.u64 %rd9, %rd9, %rd2;",
+            "  bra L_VEC_LOOP;",
+            "L_VEC_TAIL:",
+            f"  shl.b64 %rd13, %rd8, {v_sh};",
+            "  add.u64 %rd1, %rd10, %rd13;",
+            "  bra L_LOOP;",
+            "L_SCALAR_ENTRY:",
+        ])
+
+    lines.extend([
+        "  mov.u64 %rd1, %rd10;",
+        "L_LOOP:",
+        "  setp.ge.u64 %p0, %rd1, %rd0;",
+        "  @%p0 bra L_DONE;",
+    ])
+
     for op in ops:
-        kind = op[0]
-        dst = f"%v{op[1]}"
-        if kind == "load":
+        if op[0] == "load":
+            dst = f"%v{op[1]}"
             in_i = op[2]
             dt, strides = in_specs[in_i]
-            lines.append(_emit_in_index(strides).rstrip("\n"))
+            lines.append(_emit_in_index(strides, "%rd1").rstrip("\n"))
             lines.append(_emit_load_as_f32(dst, f"%pin{in_i}", "%rd3", dt, "%rd6", "%r6", "%bh0").rstrip("\n"))
-        elif kind == "const":
-            lines.append(f"  mov.f32 {dst}, {f32_hex(op[2])};")
-        elif kind == "unary":
-            op_name, src_id, extra = op[2], op[3], op[4]
-            src = f"%v{src_id}"
-            if op_name == "leaky_relu":
-                slope = f32_hex(extra[0])
-                lines.append(
-                    f"  setp.gt.f32 %p1, {src}, 0f00000000;\n"
-                    f"  mul.f32 %ft0, {src}, {slope};\n"
-                    f"  selp.f32 {dst}, {src}, %ft0, %p1;"
-                )
-            elif op_name == "clamp":
-                lo, hi = extra
-                cur = src
-                if lo is not None:
-                    lines.append(f"  max.f32 {dst}, {cur}, {f32_hex(lo)};")
-                    cur = dst
-                if hi is not None:
-                    lines.append(f"  min.f32 {dst}, {cur}, {f32_hex(hi)};")
-                    cur = dst
-                if cur != dst:
-                    lines.append(f"  mov.f32 {dst}, {cur};")
-            elif op_name == "cast":
-                target_dt = extra[0]
-                if target_dt == "bf16":
-                    lines.append(
-                        f"  cvt.rn.bf16.f32 %bh0, {src};\n"
-                        f"  cvt.u32.u16 %r6, %bh0;\n"
-                        f"  shl.b32 %r6, %r6, 16;\n"
-                        f"  mov.b32 {dst}, %r6;"
-                    )
-                elif target_dt == "f16":
-                    lines.append(f"  cvt.rn.f16.f32 %bh0, {src};\n  cvt.f32.f16 {dst}, %bh0;")
-                elif target_dt == "bool":
-                    lines.append(f"  setp.neu.f32 %p1, {src}, 0f00000000;\n  selp.f32 {dst}, 0f3F800000, 0f00000000, %p1;")
-                elif target_dt == "i32":
-                    lines.append(f"  cvt.rzi.s32.f32 %rs0, {src};\n  cvt.rn.f32.s32 {dst}, %rs0;")
-                elif target_dt == "i64":
-                    lines.append(f"  cvt.rzi.s64.f32 %rd_st, {src};\n  cvt.rn.f32.s64 {dst}, %rd_st;")
-                elif target_dt == "u8":
-                    lines.append(f"  cvt.rzi.s32.f32 %rs0, {src};\n  and.b32 %r6, %rs0, 255;\n  cvt.rn.f32.u32 {dst}, %r6;")
-                else:
-                    if dst != src:
-                        lines.append(f"  mov.f32 {dst}, {src};")
-            else:
-                lines.append(_emit_activation(op_name, dst, src, "%ft0", "%ft1", "%ft2", "%ft3", "%p1").rstrip("\n"))
-        elif kind == "binary":
-            op_name, lhs_id, rhs_id, extra = op[2], op[3], op[4], op[5]
-            a, b = f"%v{lhs_id}", f"%v{rhs_id}"
-            if op_name == "add":
-                lines.append(f"  add.f32 {dst}, {a}, {b};")
-            elif op_name == "sub":
-                lines.append(f"  sub.f32 {dst}, {a}, {b};")
-            elif op_name == "mul":
-                lines.append(f"  mul.f32 {dst}, {a}, {b};")
-            elif op_name == "div":
-                lines.append(f"  div.rn.f32 {dst}, {a}, {b};")
-            elif op_name == "maximum":
-                lines.append(f"  max.f32 {dst}, {a}, {b};")
-            elif op_name == "minimum":
-                lines.append(f"  min.f32 {dst}, {a}, {b};")
-            elif op_name == "pow":
-                # IEEE-safe pow(a, b): b==0 -> 1; a==0 -> (0 if b>0 else +inf);
-                # a<0 -> (-1)^b * |a|^b if integer b else NaN; a>0 -> exp2(b * log2(a)).
-                lines.append(
-                    f"  abs.f32 %ft0, {a};\n"
-                    f"  lg2.approx.f32 %ft0, %ft0;\n"
-                    f"  mul.f32 %ft0, %ft0, {b};\n"
-                    f"  ex2.approx.f32 %ft0, %ft0;\n"
-                    f"  setp.lt.f32 %p1, {a}, 0f00000000;\n"
-                    f"  cvt.rzi.f32.f32 %ft1, {b};\n"
-                    f"  setp.eq.f32 %p2, %ft1, {b};\n"
-                    f"  cvt.rzi.s32.f32 %rs0, %ft1;\n"
-                    f"  and.b32 %r6, %rs0, 1;\n"
-                    f"  setp.ne.u32 %p3, %r6, 0;\n"
-                    f"  neg.f32 %ft2, %ft0;\n"
-                    f"  selp.f32 %ft2, %ft2, %ft0, %p3;\n"
-                    f"  selp.f32 %ft2, %ft2, 0f7FC00000, %p2;\n"
-                    f"  selp.f32 %ft0, %ft2, %ft0, %p1;\n"
-                    f"  setp.eq.f32 %p1, {a}, 0f00000000;\n"
-                    f"  setp.gt.f32 %p2, {b}, 0f00000000;\n"
-                    f"  selp.f32 %ft3, 0f00000000, 0f7F800000, %p2;\n"
-                    f"  selp.f32 %ft0, %ft3, %ft0, %p1;\n"
-                    f"  setp.eq.f32 %p1, {b}, 0f00000000;\n"
-                    f"  selp.f32 {dst}, 0f3F800000, %ft0, %p1;"
-                )
-            elif op_name in ("eq", "ne", "lt", "le", "gt", "ge"):
-                ptx_cmp = {"eq": "eq", "ne": "neu", "lt": "lt", "le": "le", "gt": "gt", "ge": "ge"}[op_name]
-                lines.append(f"  setp.{ptx_cmp}.f32 %p1, {a}, {b};\n  selp.f32 {dst}, 0f3F800000, 0f00000000, %p1;")
-            elif op_name == "threshold_backward":
-                # (grad_out, self, threshold) -> grad_out if self > threshold else 0
-                thr = f32_hex(extra[0])
-                lines.append(f"  setp.gt.f32 %p1, {b}, {thr};\n  selp.f32 {dst}, {a}, 0f00000000, %p1;")
-            elif op_name == "leaky_relu_backward":
-                slope = f32_hex(extra[0])
-                lines.append(
-                    f"  setp.gt.f32 %p1, {b}, 0f00000000;\n"
-                    f"  mul.f32 %ft0, {a}, {slope};\n"
-                    f"  selp.f32 {dst}, {a}, %ft0, %p1;"
-                )
-            elif op_name == "sigmoid_backward":
-                # grad_out * y * (1 - y)
-                lines.append(
-                    f"  sub.f32 %ft0, 0f3F800000, {b};\n"
-                    f"  mul.f32 %ft0, {b}, %ft0;\n"
-                    f"  mul.f32 {dst}, {a}, %ft0;"
-                )
-            elif op_name == "tanh_backward":
-                # grad_out * (1 - y * y)
-                lines.append(
-                    f"  mul.f32 %ft0, {b}, {b};\n"
-                    f"  sub.f32 %ft0, 0f3F800000, %ft0;\n"
-                    f"  mul.f32 {dst}, {a}, %ft0;"
-                )
-            elif op_name == "silu_backward":
-                # grad_out * sig(x) * (1 + x * (1 - sig(x)))
-                lines.append(
-                    f"  mul.f32 %ft0, {b}, 0fBFB8AA3B;\n"
-                    f"  ex2.approx.f32 %ft0, %ft0;\n"
-                    f"  add.f32 %ft0, %ft0, 0f3F800000;\n"
-                    f"  rcp.rn.f32 %ft0, %ft0;\n"
-                    f"  sub.f32 %ft1, 0f3F800000, %ft0;\n"
-                    f"  fma.rn.f32 %ft1, {b}, %ft1, 0f3F800000;\n"
-                    f"  mul.f32 %ft0, %ft0, %ft1;\n"
-                    f"  mul.f32 {dst}, {a}, %ft0;"
-                )
-            elif op_name == "gelu_backward":
-                # Exact GELU backward: grad * (0.5*(1+erf(x/sqrt(2))) + x * exp(-0.5*x^2) / sqrt(2*pi))
-                lines.append(
-                    f"  abs.f32 %ft0, {b};\n"
-                    f"  mul.f32 %ft0, %ft0, 0f3F3504F3;\n"
-                    f"  fma.rn.f32 %ft1, %ft0, 0f3EA7BA05, 0f3F800000;\n"
-                    f"  rcp.rn.f32 %ft1, %ft1;\n"
-                    f"  mov.f32 %ft2, 0f3F87DC22;\n"
-                    f"  fma.rn.f32 %ft2, %ft2, %ft1, 0fBFBA00E3;\n"
-                    f"  fma.rn.f32 %ft2, %ft2, %ft1, 0f3FB5F0E3;\n"
-                    f"  fma.rn.f32 %ft2, %ft2, %ft1, 0fBE91A98E;\n"
-                    f"  fma.rn.f32 %ft2, %ft2, %ft1, 0f3E827906;\n"
-                    f"  mul.f32 %ft2, %ft2, %ft1;\n"
-                    f"  mul.f32 %ft3, %ft0, %ft0;\n"
-                    f"  mul.f32 %ft3, %ft3, 0fBFB8AA3B;\n"
-                    f"  ex2.approx.f32 %ft3, %ft3;\n"
-                    f"  mul.f32 %ft2, %ft2, %ft3;\n"
-                    f"  sub.f32 %ft2, 0f3F800000, %ft2;\n"
-                    f"  setp.lt.f32 %p1, {b}, 0f00000000;\n"
-                    f"  neg.f32 %ft4, %ft2;\n"
-                    f"  selp.f32 %ft2, %ft4, %ft2, %p1;\n"
-                    f"  add.f32 %ft2, %ft2, 0f3F800000;\n"
-                    f"  mul.f32 %ft2, %ft2, 0f3F000000;\n"
-                    f"  mul.f32 %ft4, {b}, 0f3ECC422A;\n"
-                    f"  fma.rn.f32 %ft2, %ft4, %ft3, %ft2;\n"
-                    f"  mul.f32 {dst}, {a}, %ft2;"
-                )
-            elif op_name == "gelu_tanh_backward":
-                # k = sqrt(2/pi) = 0.7978845608 (0f3F4C422A), c = 0.044715 (0f3D372713)
-                # inner = k * (x + c * x^3); t = tanh(inner); sech2 = 1 - t^2
-                # d = 0.5*(1+t) + 0.5*x*sech2*k*(1 + 3*c*x^2)
-                lines.append(
-                    f"  mul.f32 %ft0, {b}, {b};\n"
-                    f"  mul.f32 %ft1, %ft0, {b};\n"
-                    f"  fma.rn.f32 %ft1, %ft1, 0f3D372713, {b};\n"
-                    f"  mul.f32 %ft1, %ft1, 0f3F4C422A;\n"
-                    f"  tanh.approx.f32 %ft1, %ft1;\n"
-                    f"  mul.f32 %ft2, %ft1, %ft1;\n"
-                    f"  sub.f32 %ft2, 0f3F800000, %ft2;\n"
-                    f"  fma.rn.f32 %ft3, %ft0, 0f3E09986E, 0f3F800000;\n"
-                    f"  mul.f32 %ft3, %ft3, 0f3ECC422A;\n"
-                    f"  mul.f32 %ft3, %ft3, {b};\n"
-                    f"  add.f32 %ft4, %ft1, 0f3F800000;\n"
-                    f"  mul.f32 %ft4, %ft4, 0f3F000000;\n"
-                    f"  fma.rn.f32 %ft4, %ft3, %ft2, %ft4;\n"
-                    f"  mul.f32 {dst}, {a}, %ft4;"
-                )
-            else:
-                raise ValueError(f"Unsupported binary op: {op_name}")
-        elif kind == "ternary":
-            op_name, a_id, b_id, c_id = op[2], op[3], op[4], op[5]
-            a, b, c = f"%v{a_id}", f"%v{b_id}", f"%v{c_id}"
-            if op_name == "where":
-                lines.append(f"  setp.neu.f32 %p1, {a}, 0f00000000;\n  selp.f32 {dst}, {b}, {c}, %p1;")
-            elif op_name == "lerp":
-                lines.append(f"  sub.f32 %ft0, {b}, {a};\n  fma.rn.f32 {dst}, {c}, %ft0, {a};")
-            elif op_name == "addcmul":
-                lines.append(f"  fma.rn.f32 {dst}, {b}, {c}, {a};")
-            else:
-                raise ValueError(f"Unsupported ternary op: {op_name}")
         else:
-            raise ValueError(f"Unknown fused EW op kind: {kind}")
+            code_s = _emit_ew_compute_op(op, lambda vid: f"%v{vid}")
+            if code_s:
+                lines.append(code_s)
 
     for j, (dt, val_id) in enumerate(out_specs):
         lines.append(_emit_store_from_f32(f"%v{val_id}", f"%pout{j}", "%rd1", dt, "%rd6", "%r6", "%bh0", "%p2").rstrip("\n"))
@@ -2166,3 +2541,225 @@ L_DONE:
 }}
 """
     return name, ptx
+
+
+
+def ew_vec_width(
+    in_specs: Sequence[Tuple[str, Tuple[int, ...]]],
+    out_specs: Sequence[Tuple[str, int]],
+    ops: Sequence[Tuple],
+    out_shape: Tuple[int, ...],
+) -> int:
+    """Returns the vector width (8, 4, or 1) that emit_fused_ew_ptx will use."""
+    vw, _, _ = _plan_ew_vec(in_specs, out_specs, ops, out_shape)
+    return vw if vw > 0 else 1
+
+
+def emit_rmsnorm_fwd_ptx(
+    in_dt: str,
+    out_dt: str,
+    has_weight: bool,
+    w_dt: str,
+    save_rstd: bool,
+    N: int,
+) -> Tuple[str, str]:
+    """Emits a fused 1-pass 128-bit vectorized RMSNorm forward PTX kernel (bx=256, 1 CTA/row)."""
+    use_v8 = (in_dt == "bf16" and out_dt == "bf16" and (not has_weight or w_dt == "bf16") and N > 0 and (N % 8) == 0)
+    cache_iters = ((N + 2047) // 2048) if (use_v8 and N <= 4096) else 0
+    kname = f"alien_rmsnorm_fwd_{in_dt}_{out_dt}_w{int(has_weight)}{w_dt if has_weight else ''}_r{int(save_rstd)}_n{N if cache_iters else 0}"
+    params = ["  .param .u64 p_x, .param .s64 n_x"]
+    if has_weight:
+        params.append("  .param .u64 p_w, .param .s64 n_w")
+    params.append("  .param .u64 p_y, .param .s64 n_y")
+    if save_rstd:
+        params.append("  .param .u64 p_rs, .param .s64 n_rs")
+    params.extend(["  .param .s64 p_M", "  .param .s64 p_N", "  .param .f32 p_eps"])
+
+    lines = [
+        PTX_HEADER,
+        f".visible .entry {kname}(\n" + ",\n".join(params) + "\n)\n{",
+        "  .shared .align 4 .b8 smem[64];",
+        "  .reg .pred %p<6>;",
+        "  .reg .b16 %bh<4>;",
+        "  .reg .u32 %r<16>;",
+        "  .reg .u32 %r_smb;",
+        "  .reg .b32 %rw<8>;",
+        "  .reg .u64 %rd<16>;",
+        "  .reg .f32 %f<16>;",
+    ]
+    if cache_iters > 0:
+        lines.append(f"  .reg .f32 %xc<{cache_iters * 8}>;")
+    lines.extend([
+        "  ld.param.u64 %rd0, [p_x];",
+        "  ld.param.u64 %rd1, [p_y];",
+        "  ld.param.u64 %rd4, [p_M];",
+        "  ld.param.u64 %rd5, [p_N];",
+        "  ld.param.f32 %f0, [p_eps];",
+    ])
+    if has_weight:
+        lines.append("  ld.param.u64 %rd2, [p_w];")
+    if save_rstd:
+        lines.append("  ld.param.u64 %rd3, [p_rs];")
+
+    lines.extend([
+        "  mov.u32 %r0, %ctaid.x;",
+        "  cvt.u64.u32 %rd6, %r0;",
+        "  setp.ge.u64 %p0, %rd6, %rd4;",
+        "  @%p0 bra L_DONE;",
+        "  mov.u32 %r1, %tid.x;",
+        "  and.b32 %r2, %r1, 31;",
+        "  shr.u32 %r3, %r1, 5;",
+        "  mul.lo.u64 %rd7, %rd6, %rd5;",
+        "  mov.f32 %f1, 0f00000000;",
+    ])
+
+    if cache_iters > 0:
+        lines.extend([
+            "  or.b64 %rd14, %rd0, %rd1;",
+            ("  or.b64 %rd14, %rd14, %rd2;" if has_weight else "  // no w"),
+            "  and.b64 %rd14, %rd14, 15;",
+            "  setp.ne.u64 %p5, %rd14, 0;",
+            "  @%p5 bra L_SCALAR;",
+            "  shl.b64 %rd8, %rd7, 1;",
+            "  add.u64 %rd9, %rd0, %rd8;",
+            "  add.u64 %rd10, %rd1, %rd8;",
+        ])
+        for it in range(cache_iters):
+            base_c = it * 2048
+            lines.extend([
+                "  shl.b32 %r4, %r1, 3;",
+                f"  add.u32 %r4, %r4, {base_c};",
+                f"  setp.ge.u32 %p1, %r4, {N};",
+                f"  @%p1 bra L_LOAD_END_{it};",
+                "  cvt.u64.u32 %rd11, %r4;",
+                "  shl.b64 %rd11, %rd11, 1;",
+                "  add.u64 %rd12, %rd9, %rd11;",
+                "  ld.global.v4.b32 {%rw0, %rw1, %rw2, %rw3}, [%rd12];",
+            ])
+            for w in range(4):
+                c0 = it * 8 + 2 * w
+                c1 = c0 + 1
+                lines.extend([
+                    f"  shl.b32 %rw4, %rw{w}, 16;",
+                    f"  mov.b32 %xc{c0}, %rw4;",
+                    f"  fma.rn.f32 %f1, %xc{c0}, %xc{c0}, %f1;",
+                    f"  and.b32 %rw5, %rw{w}, 0xFFFF0000;",
+                    f"  mov.b32 %xc{c1}, %rw5;",
+                    f"  fma.rn.f32 %f1, %xc{c1}, %xc{c1}, %f1;",
+                ])
+            lines.append(f"L_LOAD_END_{it}:")
+        lines.append(_block_reduce_sum_256("%f1", "%f2", "smem", "%r1", "%r2", "%r3", "%f3", "%r5", "%p2").rstrip("\n"))
+        lines.extend([
+            f"  mov.f32 %f3, {f32_hex(1.0 / N)};",
+            "  fma.rn.f32 %f4, %f2, %f3, %f0;",
+            "  sqrt.rn.f32 %f6, %f4;",
+            "  rcp.rn.f32 %f5, %f6;",
+        ])
+        if save_rstd:
+            lines.extend([
+                "  setp.eq.u32 %p2, %r1, 0;",
+                "  shl.b64 %rd13, %rd6, 2;",
+                "  add.u64 %rd13, %rd3, %rd13;",
+                "  @%p2 st.global.f32 [%rd13], %f5;",
+            ])
+        for it in range(cache_iters):
+            base_c = it * 2048
+            lines.extend([
+                "  shl.b32 %r4, %r1, 3;",
+                f"  add.u32 %r4, %r4, {base_c};",
+                f"  setp.ge.u32 %p1, %r4, {N};",
+                f"  @%p1 bra L_STORE_END_{it};",
+                "  cvt.u64.u32 %rd11, %r4;",
+                "  shl.b64 %rd11, %rd11, 1;",
+            ])
+            if has_weight:
+                lines.extend([
+                    "  add.u64 %rd12, %rd2, %rd11;",
+                    "  ld.global.v4.b32 {%rw0, %rw1, %rw2, %rw3}, [%rd12];",
+                ])
+            for w in range(4):
+                c0 = it * 8 + 2 * w
+                c1 = c0 + 1
+                lines.extend([
+                    f"  mul.f32 %f8, %xc{c0}, %f5;",
+                    f"  mul.f32 %f9, %xc{c1}, %f5;",
+                ])
+                if has_weight:
+                    lines.extend([
+                        f"  shl.b32 %rw4, %rw{w}, 16;",
+                        "  mov.b32 %f10, %rw4;",
+                        "  mul.f32 %f8, %f8, %f10;",
+                        f"  and.b32 %rw5, %rw{w}, 0xFFFF0000;",
+                        "  mov.b32 %f11, %rw5;",
+                        "  mul.f32 %f9, %f9, %f11;",
+                    ])
+                lines.append(f"  cvt.rn.bf16x2.f32 %rw{w}, %f9, %f8;")
+            lines.extend([
+                "  add.u64 %rd12, %rd10, %rd11;",
+                "  st.global.v4.b32 [%rd12], {%rw0, %rw1, %rw2, %rw3};",
+                f"L_STORE_END_{it}:",
+            ])
+        lines.append("  bra L_DONE;")
+
+    lines.extend([
+        "L_SCALAR:",
+        "  mov.f32 %f1, 0f00000000;",
+        "  cvt.u64.u32 %rd8, %r1;",
+        "L_S1:",
+        "  setp.ge.u64 %p1, %rd8, %rd5;",
+        "  @%p1 bra L_S1_END;",
+        "  add.u64 %rd9, %rd7, %rd8;",
+        _emit_load_as_f32("%f8", "%rd0", "%rd9", in_dt, "%rd11", "%r6", "%bh0").rstrip("\n"),
+        "  fma.rn.f32 %f1, %f8, %f8, %f1;",
+        "  add.u64 %rd8, %rd8, 256;",
+        "  bra L_S1;",
+        "L_S1_END:",
+        _block_reduce_sum_256("%f1", "%f2", "smem", "%r1", "%r2", "%r3", "%f3", "%r5", "%p2").rstrip("\n"),
+        "  cvt.rn.f32.u64 %f3, %rd5;",
+        "  div.rn.f32 %f4, %f2, %f3;",
+        "  add.f32 %f4, %f4, %f0;",
+        "  sqrt.rn.f32 %f6, %f4;",
+        "  rcp.rn.f32 %f5, %f6;",
+    ])
+    if save_rstd:
+        lines.extend([
+            "  setp.eq.u32 %p2, %r1, 0;",
+            "  shl.b64 %rd13, %rd6, 2;",
+            "  add.u64 %rd13, %rd3, %rd13;",
+            "  @%p2 st.global.f32 [%rd13], %f5;",
+        ])
+    lines.extend([
+        "  cvt.u64.u32 %rd8, %r1;",
+        "L_S2:",
+        "  setp.ge.u64 %p1, %rd8, %rd5;",
+        "  @%p1 bra L_DONE;",
+        "  add.u64 %rd9, %rd7, %rd8;",
+        _emit_load_as_f32("%f8", "%rd0", "%rd9", in_dt, "%rd11", "%r6", "%bh0").rstrip("\n"),
+        "  mul.f32 %f8, %f8, %f5;",
+    ])
+    if has_weight:
+        lines.append(_emit_load_as_f32("%f9", "%rd2", "%rd8", w_dt, "%rd11", "%r6", "%bh0").rstrip("\n"))
+        lines.append("  mul.f32 %f8, %f8, %f9;")
+    lines.extend([
+        _emit_store_from_f32("%f8", "%rd1", "%rd9", out_dt, "%rd11", "%r6", "%bh0", "%p3").rstrip("\n"),
+        "  add.u64 %rd8, %rd8, 256;",
+        "  bra L_S2;",
+        "L_DONE:",
+        "  ret;",
+        "}",
+    ])
+    return kname, "\n".join(lines) + "\n"
+
+# 128-bit vectorized BF16 LayerNorm / Reduction / Concat / Strided-Copy PTX emitters
+from .ptx_norm_red import (  # noqa: E402, F401
+    emit_concat_multi_ptx,
+    emit_layernorm_bwd_dwdb_ptx,
+    emit_layernorm_bwd_dwdb_split_ptx,
+    emit_layernorm_bwd_dx_ptx,
+    emit_layernorm_fwd_ptx,
+    emit_reduce_col_ptx,
+    emit_reduce_col_split_ptx,
+    emit_reduce_last_ptx,
+    emit_strided_copy_ptx,
+    layernorm_row_grid,
+)
