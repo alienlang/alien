@@ -1017,6 +1017,7 @@ export async function bootPlayground() {
   }
 
   await mountVm(currentAmbc);
+  engine.setUiBase?.(defaultUiSrc, currentAmbc, currentSchemaHash);
   win.addEventListener("resize", () => host?.viewport());
   await refreshSsr(24);
 
@@ -1075,6 +1076,8 @@ export async function bootPlayground() {
   async function applyUiSource(source) {
     setStatus("busy", "Compiling alienpic.aln in Wasm...");
     const prevAmbc = currentAmbc;
+    const prevSrc = lastAppliedUiSrc;
+    const prevSchemaHash = currentSchemaHash;
     const res = engine.compileUi(source);
     if (!res.ok) {
       setStatus("err", `UI compile error: ${res.error}`, `${res.ms.toFixed(1)} ms`);
@@ -1095,8 +1098,11 @@ export async function bootPlayground() {
         deltaUsed = true;
       }
     }
-    currentAmbc = nextAmbc;
-    lastAppliedUiSrc = source;
+    if (!nextAmbc || nextAmbc.length === 0) {
+      engine.setUiBase?.(prevSrc, prevAmbc, prevSchemaHash);
+      setStatus("err", "UI compile produced empty AMBC payload", `${res.ms.toFixed(1)} ms`);
+      return false;
+    }
     const liveFlags = RELOAD_FLAG_DIFF | RELOAD_FLAG_AUTO_MIGRATE;
     if (host) {
       const tapeTurns = gestureTapeCount(host);
@@ -1105,7 +1111,10 @@ export async function bootPlayground() {
         : hotReloadLive(host, nextAmbc, liveFlags);
       if (rc >= 0) {
         const schemaChanged = Boolean(res.schemaHash && currentSchemaHash && res.schemaHash !== currentSchemaHash);
+        currentAmbc = nextAmbc;
+        lastAppliedUiSrc = source;
         if (res.schemaHash) currentSchemaHash = res.schemaHash;
+        engine.setUiBase?.(source, nextAmbc, currentSchemaHash);
         const label = tapeTurns > 0
           ? `Replayed ${tapeTurns} gesture turns on live edit!`
           : schemaChanged
@@ -1120,16 +1129,35 @@ export async function bootPlayground() {
           `${res.ms.toFixed(2)} ms · ${wireStat} · schema ${(res.schemaHash || "").slice(0, 8)}`);
         return true;
       }
+      if (tapeTurns > 0) {
+        engine.setUiBase?.(prevSrc, prevAmbc, prevSchemaHash);
+        const failTurn = host.devReplayFailedTurn >= 0 ? ` at turn ${host.devReplayFailedTurn}` : "";
+        setStatus("err", `Gesture tape replay rolled back${failTurn} (rc=${rc}); prior frame preserved`,
+          `${res.ms.toFixed(2)} ms`);
+        return false;
+      }
+      if (rc !== -1 && rc !== -14) {
+        engine.setUiBase?.(prevSrc, prevAmbc, prevSchemaHash);
+        setStatus("err", `Live hot-reload rolled back (rc=${rc}); prior frame preserved`,
+          `${res.ms.toFixed(2)} ms`);
+        return false;
+      }
       if (res.schemaHash && res.schemaHash === currentSchemaHash) {
         const fb = hotReload(host, nextAmbc);
         if (fb >= 0) {
+          currentAmbc = nextAmbc;
+          lastAppliedUiSrc = source;
+          engine.setUiBase?.(source, nextAmbc, currentSchemaHash);
           setStatus("ok", "Hot-reloaded alienpic.aln (state preserved!)",
             `${res.ms.toFixed(1)} ms · ${nextAmbc.length} B AMBC · schema ${res.schemaHash.slice(0, 8)}`);
           return true;
         }
       }
     }
+    currentAmbc = nextAmbc;
+    lastAppliedUiSrc = source;
     currentSchemaHash = res.schemaHash;
+    engine.setUiBase?.(source, nextAmbc, currentSchemaHash);
     await mountVm(nextAmbc);
     setStatus("ok", "Recompiled & remounted alienpic.aln (new State schema)",
       `${res.ms.toFixed(1)} ms · ${nextAmbc.length} B AMBC · schema ${(res.schemaHash || "").slice(0, 8)}`);
