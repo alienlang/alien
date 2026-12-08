@@ -84,6 +84,21 @@
     (print "[PASS] Tier-1 sandbox monotonic clock")
     0))
 
+;; Non-Linux PAL targets never call the Linux vDSO resolver, but Apple ACR objects still AIR-verify every PAL routine
+;; and --verify-ir verifies the whole build: each object must build without carrying the vDSO symbol names.
+(def- clock-pal-objects ((dir str) (src str) (builds (list (list str))) (i i64)) -> i64 (!io !fs !exec)
+  (if (null builds)
+    0
+    (let* ((tgt (at (car builds) 0))
+           (mode (at (car builds) 1))
+           (obj (cat dir "/clock-pal-" (str i) ".o")))
+      (clock-run (list "./build/alien" mode "--target" tgt "--file" src "--out-obj" obj "-O2"))
+      (let ((bytes (read-file obj)))
+        (if (or (s/contains bytes "__vdso_clock_gettime") (s/contains bytes "__kernel_clock_gettime"))
+          (error (cat "The Linux vDSO resolver leaked into the " tgt " " mode " object"))
+          (print (cat "[PASS] " tgt " " mode " object verifies without the Linux vDSO resolver"))))
+      (clock-pal-objects dir src (cdr builds) (+ i 1)))))
+
 ;; Discover host tools without embedding developer-specific paths.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)
   (let ((host (s/trim (at (clock-run (list "uname" "-sm")) 1))))
@@ -98,4 +113,9 @@
             (clock-native dir src (sh/which "strace"))
             (clock-qemu dir src (clock-find-qemu))
             (if (null cc) (error "C compiler (cc) required for --lib clock smoke") (clock-lib dir cc))
-            (clock-sandbox dir)))))))
+            (clock-sandbox dir)
+            (clock-pal-objects dir src
+              (list (list "aarch64-apple-darwin" "--acr") (list "aarch64-apple-ios" "--acr")
+                    (list "aarch64-apple-ios-sim" "--acr") (list "aarch64-apple-darwin" "--verify-ir")
+                    (list "x86-64-pc-windows-msvc" "--verify-ir"))
+              0)))))))

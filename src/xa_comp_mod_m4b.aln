@@ -1715,16 +1715,26 @@
 ;; Verified builds materialize a whole user module and never retry with the unchecked fused pipeline.
 (def xa-air-m4b-elf-from-prep (mod1c mres0 o2 prof) (!jit !io !try)
   (if (xa-cli-verify-ir-p)
-    (let* ((cmod (xa-air-prep-cmod-canon-tail mod1c mres0 o2))
-           (top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
-           (lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil)))
-           (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr)))
-           (no-inl (xa-air-m4b-no-inline-p cmod prof)))
-      (xa-air-m4b-finish-hmod-ir cmod top-fn prof (and o2 (null no-inl)) no-inl hmod t))
+    (xa-air-m4b-verified-cmod-elf (xa-air-prep-cmod-canon-tail mod1c mres0 o2) prof)
     (let ((r (xa-try (lambda () (xa-air-m4b-overlap-elf mod1c mres0 o2 prof)))))
       (if (equal (at r 0) 'ok)
         (at r 1)
         (xa-compile-air-m4b-cmod-elf (xa-air-prep-cmod-canon-tail mod1c mres0 o2) prof)))))
+
+;; Checked twin of `xa-compile-air-m4b-cmod-elf-chk`: the same `-O2` inline plan and inlining decisions, then one
+;; sequential finish that verifies the optimized user AIR and every function's backend IR before emission.
+(def xa-air-m4b-verified-cmod-elf (cmod prof) (!jit !try)
+  (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
+         (no-inl (xa-air-m4b-no-inline-p cmod prof))
+         (inline-p (and (xa-cmod-o2-p cmod) (not (xa-cmod-sandbox-p cmod)) (null no-inl)))
+         (plan (if inline-p (xa-air-m4b-inline-plan cmod) (map))))
+    (if (fx> (map-len plan) 0)
+      (let ((pk (xa-air-m4b-o2-inline-pick cmod plan top-fn)))
+        (xa-air-m4b-finish-hmod-ir (nth 0 pk) top-fn nil nil t
+          (xa-air-mk-mod "module" (nth 2 pk) (nth 1 pk) (list "target-independent")) t))
+      (let* ((lr (xa-air-l-lower-mod-cmod-opts cmod top-fn (list "module" t nil)))
+             (hmod (if (xa-air-err-p lr) (error (cdr lr)) (cdr lr))))
+        (xa-air-m4b-finish-hmod-ir cmod top-fn prof inline-p no-inl hmod t)))))
 
 ;; Overlapped back half of `xa-compile-air-m4b-elf-full-prof`: the pure validating type check (the `-O2` declared-type
 ;; precheck when it applies, else the final pass's generic checker) is deferred into the parallel codegen wave as one
@@ -2321,11 +2331,23 @@
       (t (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))))))
 
 ;; Single-pass `-O2` inlining driver: lowers once, applies AIR-H private inlining + 1% AIR-H size guard, and compiles once
-;; (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen). The plan
-;; gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+;; (a pending deferred type check `chk` rides the parallel codegen wave, else runs before sequential codegen).
 (def xa-air-m4b-o2-inline-single-pass (cmod plan0 chk)
   (let* ((top-fn (xa-air-pick-top-fn (xa-cmod-xcmfuns cmod) 0))
-         (sr (xa-air-l-scan-cmod cmod top-fn nil))
+         (pk (xa-air-m4b-o2-inline-pick cmod plan0 top-fn))
+         (final-cmod (nth 0 pk))
+         (final-fns (nth 1 pk))
+         (data (nth 2 pk)))
+    (if (fx>= (xa-list-len final-fns) 128)
+      (xa-air-m4b-finish-hmod-par final-cmod top-fn nil final-fns data chk)
+      (let ((_c (xa-air-run-deferred-chk chk)))
+        (xa-air-m4b-finish-hmod final-cmod top-fn nil nil t
+          (xa-air-mk-mod "module" data final-fns (list "target-independent")))))))
+
+;; Lower once and apply the `-O2` inline plan, returning `(cmod fns data)`; shared by the stock and checked builds so
+;; both inline identically. The plan gains the raw worker of each dual-entry candidate (xa-air-m4b-inline-plan-duals).
+(def xa-air-m4b-o2-inline-pick (cmod plan0 top-fn)
+  (let* ((sr (xa-air-l-scan-cmod cmod top-fn nil))
          (sigs (if (xa-air-err-p sr) (error (cdr sr)) (nth 0 (cdr sr))))
          (plan (xa-air-m4b-inline-plan-duals (map-keys plan0) sigs plan0))
          (defs (nth 1 (cdr sr)))
@@ -2338,14 +2360,8 @@
                (xa-air-m4b-inline-air-candidates fns plan sigs kinds (xa-air-l-build-fn-map fns (map)) (map)) plan))
          (picked (if (fx= (map-len (car ct)) 0)
                    (cons cmod (xa-air-opt-h-inline-m4b-fns fns kinds))
-                   (xa-air-m4b-inline-phases cmod fns ct plan kinds)))
-         (final-cmod (car picked))
-         (final-fns (cdr picked)))
-    (if (fx>= (xa-list-len final-fns) 128)
-      (xa-air-m4b-finish-hmod-par final-cmod top-fn nil final-fns data chk)
-      (let ((_c (xa-air-run-deferred-chk chk)))
-        (xa-air-m4b-finish-hmod final-cmod top-fn nil nil t
-          (xa-air-mk-mod "module" data final-fns (list "target-independent")))))))
+                   (xa-air-m4b-inline-phases cmod fns ct plan kinds))))
+    (list (car picked) (cdr picked) data)))
 
 ;; Back end of `xa-compile-air-m4b-elf-full-prof` on an already prepared module `cmod0` (the warm compile daemon prepares
 ;; it with a per-request `--no-typecheck`), returning the packed ELF64; `prof` enables per-function profiler fids.

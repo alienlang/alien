@@ -2272,7 +2272,20 @@
           (xa-air-ok
             (list ir-list
                   new-cmod
-                  (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)))))))))
+                  (list n-vregs n-gc-slots tot-bytes (xa-air-ra-res-mode ra-res)
+                        ;; The post-emission check's frame facts, so a checked caller can re-check its peepholed IR.
+                        (if check-p (list (xa-be-x64-fr-counted-p fr) n-gc-min noguard-p min-guard) nil)))))))))
+
+;; Re-run the post-emission check on a checked function's peepholed IR, the instructions the assembler encodes, with
+;; the frame facts its compile meta carries; nil when it passes, else the diagnostic (also when the facts are absent).
+(def xa-be-x64-final-ir-err (fname ir meta)
+  (let* ((ca (xa-nth-safe 4 meta))
+         (chk (if (pairp ca)
+                (xa-be-x64-check-ir-full ir (nth 0 ca) (nth 1 ca) (nth 2 ca) (nth 3 ca))
+                (cons nil (list "no post-emission frame facts")))))
+    (if (car chk)
+      nil
+      (cat "Post-peephole IR check failed in " (cat fname (cat ": " (xa-be-x64-join-errs (cdr chk))))))))
 
 ;; Lower one ABI-checked AIR-L function with optional module-wide single-value map `sv-m` and target descriptor `td`.
 (def xa-be-x64-compile-fn-ra-sv-td (air-l-fn0 fn-lbl-map data-map cmod fast-ra-p check-p target sv-m td nogc-fns)
@@ -2313,7 +2326,8 @@
     (xa-cmod-add-quote (xa-be-x64-norm-qval payload) cm)))
 
 ;; Compile each function with the same module facts, while threading updated intern tables and, for raw-ABI leaves,
-;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse.
+;; the interprocedural clobber facts (`ipra`, see xa-be-x64-ipra-init) that later call sites in the module reuse. The
+;; caller peepholes the returned IR, so checked builds also check that peepholed form (xa-be-x64-final-ir-err).
 (def- xa-be-x64-compile-mod-loop-facts (funcs fn-lbl-map data-map cmod fast-ra-p check-p target sv-m nogc-fns nhr-ctx ipra acc)
   (if (null funcs)
     (xa-air-ok (list (reverse acc) cmod))
@@ -2323,9 +2337,14 @@
         res
         (let* ((payload (cdr res))
                (fn-ir (nth 0 payload))
-               (cmod1 (nth 1 payload)))
-          (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
-            nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc)))))))
+               (cmod1 (nth 1 payload))
+               (e (if check-p
+                    (xa-be-x64-final-ir-err (xa-air-fn-name (car funcs)) (xa-peephole-for-mod fn-ir cmod1) (nth 2 payload))
+                    nil)))
+          (if e
+            (xa-air-err e)
+            (xa-be-x64-compile-mod-loop-facts (cdr funcs) fn-lbl-map data-map cmod1 fast-ra-p check-p target sv-m nogc-fns
+              nhr-ctx (xa-be-x64-ipra-record ipra (car funcs) fn-ir) (cons (xa-be-x64-ipra-align ipra (car funcs) fn-ir) acc))))))))
 
 ;; Starts each raw module leaf that other module functions call on a 32-byte boundary (`align32`, op 191): small hot
 ;; leaves at a 48 mod 64 start measurably starve the front end; entry points called only from outside stay packed.
