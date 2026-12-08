@@ -340,6 +340,11 @@ public final class AlienTouchHost implements AutoCloseable {
         }
     }
 
+    /** Dev-only live reload flags mirroring ext/touch/core/am_runtime.h AM_RELOAD_FLAG_*. */
+    public static final int RELOAD_FLAG_DIFF = 1;
+    public static final int RELOAD_FLAG_AUTO_MIGRATE = 2;
+    public static final int RELOAD_FLAG_FORCE_RESET = 4;
+
     /** Dev-only differential hot reload (preserves live views when State schema is unchanged). */
     public int hotReloadDiff(byte[] ambc) {
         return hotReloadDiff(ambc, null);
@@ -358,6 +363,31 @@ public final class AlienTouchHost implements AutoCloseable {
         } finally {
             finishTurnCleanup();
         }
+    }
+
+    /** Dev-only live hot reload supporting diff + structural field-name State auto-migration. */
+    public int hotReloadLive(byte[] ambc, int flags) {
+        return hotReloadLive(ambc, null, flags);
+    }
+
+    public int hotReloadLive(byte[] ambc, byte[] optViewportAmev, int flags) {
+        checkOwnerAndOpen();
+        if (turnInProgress) return AmProtocol.AM_ERR_BUSY;
+        turnInProgress = true;
+        try {
+            byte[] payload = AlienJniBridge.nativeHotReloadLive(
+                handle, ambc, optViewportAmev, flags, scratchMeta, scratchReceipts);
+            int payloadLen = (payload != null) ? payload.length : 0;
+            scratchMeta[AlienJniBridge.META_PAYLOAD_LEN] = payloadLen;
+            return finishTransactionScratch(payload, payloadLen, committedScaleQ4, hostMeasureEnvGen);
+        } finally {
+            finishTurnCleanup();
+        }
+    }
+
+    /** Dev-only AMDP v1 delta applicator returning rebuilt full AMBC bytes, or null on error. */
+    public static byte[] applyDeltaAmdp(byte[] baseAmbc, byte[] amdp) {
+        return AlienJniBridge.nativeApplyDeltaAmdp(baseAmbc, amdp);
     }
 
     /**

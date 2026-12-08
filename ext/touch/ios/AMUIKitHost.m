@@ -2236,8 +2236,67 @@ AMUIKitOps am_uikit_host_ops(void) {
 - (int)hotReloadDiffWithBytecodeData:(NSData *)d {
   if (!_alienHost || !d.length) return AM_ERR_INVALID;
   int rc = am_ios_host_hot_reload_diff(_alienHost, d.bytes, d.length, NULL, 0);
-  if (rc == AM_OK) [self dispatchCommittedEffects];
+  if (rc == AM_OK) {
+    [self clearDevErrorHud];
+    [self dispatchCommittedEffects];
+  }
   return rc;
+}
+- (int)hotReloadLiveWithBytecodeData:(NSData *)d flags:(uint32_t)flags {
+  if (!_alienHost || !d.length) return AM_ERR_INVALID;
+  AmLiveReloadReport rep;
+  int rc = am_ios_host_hot_reload_live(_alienHost, d.bytes, d.length, flags, &rep);
+  if (rc == AM_OK) {
+    [self clearDevErrorHud];
+    [self dispatchCommittedEffects];
+  }
+  return rc;
+}
+- (int)hotReloadDeltaAmdp:(NSData *)amdp
+                 baseAmbc:(NSData *)baseAmbc
+                    flags:(uint32_t)flags
+                  outAmbc:(NSData **)outAmbc {
+  if (!_alienHost || !amdp.length || !baseAmbc.length) return AM_ERR_INVALID;
+  if (baseAmbc.length > AM_BC_MAX_BYTES || amdp.length > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
+  size_t cap = baseAmbc.length + amdp.length + 4096U;
+  if (cap > AM_BC_MAX_BYTES) cap = AM_BC_MAX_BYTES;
+  NSMutableData *patched = [NSMutableData dataWithLength:cap];
+  if (!patched) return AM_ERR_OOM;
+  size_t patchedLen = 0;
+  int rc = am_bc_apply_delta(baseAmbc.bytes, baseAmbc.length,
+                             amdp.bytes, amdp.length,
+                             patched.mutableBytes, cap, &patchedLen);
+  if (rc != AM_OK) return rc;
+  patched.length = patchedLen;
+  rc = [self hotReloadLiveWithBytecodeData:patched flags:flags];
+  if (rc == AM_OK && outAmbc != NULL) *outAmbc = [patched copy];
+  return rc;
+}
+- (void)showDevErrorHud:(NSString *)message {
+  static const NSInteger kAlienDevHudTag = 90142;
+  UIView *existing = [self.view viewWithTag:kAlienDevHudTag];
+  UILabel *lbl = [existing isKindOfClass:[UILabel class]] ? (UILabel *)existing : nil;
+  if (!lbl) {
+    lbl = [[UILabel alloc] initWithFrame:CGRectZero];
+    lbl.tag = kAlienDevHudTag;
+    lbl.numberOfLines = 3;
+    lbl.font = [UIFont monospacedSystemFontOfSize:11.0 weight:UIFontWeightSemibold];
+    lbl.textColor = [UIColor whiteColor];
+    lbl.backgroundColor = [UIColor colorWithRed:0.65 green:0.10 blue:0.12 alpha:0.94];
+    lbl.layer.cornerRadius = 10.0;
+    lbl.layer.masksToBounds = YES;
+    lbl.textAlignment = NSTextAlignmentLeft;
+    [self.view addSubview:lbl];
+  }
+  lbl.text = [NSString stringWithFormat:@"  AlienTouch: %@", message ?: @"compile error"];
+  CGFloat top = self.view.safeAreaInsets.top + 8.0;
+  CGFloat w = MAX(120.0, self.view.bounds.size.width - 24.0);
+  lbl.frame = CGRectMake(12.0, top, w, 46.0);
+  [self.view bringSubviewToFront:lbl];
+}
+- (void)clearDevErrorHud {
+  UIView *existing = [self.view viewWithTag:90142];
+  if (existing) [existing removeFromSuperview];
 }
 #endif
 - (void)gestureLongPress:(UILongPressGestureRecognizer *)g {
