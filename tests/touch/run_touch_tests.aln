@@ -33,12 +33,15 @@
     "ext/touch/android/src/main/java/com/alien/touch/AmProtocol.java"
     "ext/touch/android/src/main/java/com/alien/touch/HeadlessAndroidBackend.java"))
 
-;; All thirteen lib/touch modules are capability-free and are compiled
-;; independently under strict types.
+;; All pure lib/touch modules are capability-free and are compiled
+;; independently under strict types. The three reconcile_* sibling modules
+;; carry pure helpers extracted so lib/touch/reconcile.aln stays below the
+;; 1,550 LOC comfort cap (Wave 9 Track 5 LOC split).
 (def- pure-touch-modules () -> (list str)
-  (list "proto_ids" "ui" "dsl" "layout" "reconcile" "codec" "app" "fe_sexpr"
-        "fe_builtins" "fe" "bc_emit" "aot_c11" "aot_arm64" "mvc" "verify_touch"
-        "dev_server"))
+  (list "proto_ids" "ui" "dsl" "layout" "reconcile_wire" "reconcile_dryrun"
+        "reconcile_props" "reconcile" "codec" "app" "fe_sexpr" "fe_builtins"
+        "fe" "bc_emit" "aot_c11" "aot_arm64" "mvc" "verify_touch"
+        "dev_server" "offline_sync"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
