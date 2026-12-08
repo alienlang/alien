@@ -12,7 +12,7 @@
           split-on ls-lf ls-any line-of line-content-end units walk-units pct-loop dot-seg-p pct-enc-loop
           mod-name-loop dot-split delim-end unescape comment-end docblock first-line json-line between dir-of
           safe-caps completion-kind prefix-start Cand make-cand cand-label cand-kind cand-detail cand-doc cand-group
-          cand-add cands-locals enc-name json-max-depth rev-onto span-poss)
+          cand-add cands-locals enc-name json-max-depth rev-onto span-poss poss-map pm-pos qual-name-p span-cands)
 
   ;; True for an ASCII decimal digit byte.
   (def digit-p ((b i64)) -> bool
@@ -410,6 +410,66 @@
       (cons off (cons ln (if (and (fx= ln (car (cdr st))) (fx>= off (car st)))
                            (units s (car st) off enc (cdr (cdr st)))
                            (units s (at ls ln) off enc 0))))))
+
+  ;; Map from every offset (each accessor of fs on each item of xs) to its LSP position: the offsets are sorted and
+  ;; walked once, carrying the position along each line as span-poss does, so many ranges on one long line (a
+  ;; documentSymbol answer for a minified file) cost time linear in the line instead of quadratic.
+  (def (poss-map a) ((s str) (ls (vec i64)) (enc i64) (xs (list a)) (fs (list (fn (a) i64)))) -> (map i64 (pair i64 i64))
+    (pm-walk s ls enc (sort-offs (items-offs xs fs fs nil)) (cons 0 (cons 0 0)) (map)))
+
+  ;; LSP position of off: from pm when present, else counted from its line start exactly as offset-to-pos.
+  (def pm-pos ((pm (map i64 (pair i64 i64))) (s str) (ls (vec i64)) (off i64) (enc i64)) -> (pair i64 i64)
+    (match (r/map-get-opt pm off)
+      ((r/Some p) p)
+      (_ (let* ((o (clamp off 0 (len s))) (ln (line-of ls o))) (cons ln (units s (at ls ln) o enc 0))))))
+
+  ;; Items of xs (ascending by start s-of, from index i) starting within [lo, hi] whose text is name or ends in qual
+  ;; (alias/name), in order: the candidate tokens of a references search.
+  (def (span-cands a) ((xs (vec a)) (text-of (fn (a) str)) (s-of (fn (a) i64)) (name str) (qual str) (lo i64) (hi i64) (i i64)
+                       (acc (list a))) -> (list a)
+    (if (or (fx>= i (len xs)) (fx> (funcall s-of (at xs i)) hi))
+      (reverse acc)
+      (span-cands xs text-of s-of name qual lo hi (fx+ i 1)
+        (let ((x (at xs i)))
+          (if (and (fx>= (funcall s-of x) lo) (or (equal (funcall text-of x) name) (ends-with (funcall text-of x) qual))) (cons x acc) acc)))))
+
+  ;; True when name is module-qualified (a '/' strictly inside it), as resolve treats it.
+  (def qual-name-p ((name str)) -> bool
+    (let ((k (string-find name "/" 0))) (and (fx> k 0) (fx< k (fx- (len name) 1)))))
+
+  ;; Every offset fs gives for the items, consed onto acc (all fs for one item, then the next item).
+  (def- (items-offs a) ((xs (list a)) (fs (list (fn (a) i64))) (gs (list (fn (a) i64))) (acc (list i64))) -> (list i64)
+    (cond
+      ((null xs) acc)
+      ((null gs) (items-offs (cdr xs) fs fs acc))
+      (t (items-offs xs fs (cdr gs) (cons (funcall (car gs) (car xs)) acc)))))
+
+  ;; The offsets in ascending order (merge sort).
+  (def- sort-offs ((xs (list i64))) -> (list i64)
+    (if (or (null xs) (null (cdr xs)))
+      xs
+      (let ((h (offs-halves xs nil nil)))
+        (merge-offs (sort-offs (car h)) (sort-offs (cdr h)) nil))))
+
+  ;; The offsets dealt alternately into two lists.
+  (def- offs-halves ((xs (list i64)) (a (list i64)) (b (list i64))) -> (pair (list i64) (list i64))
+    (if (null xs) (cons a b) (offs-halves (cdr xs) b (cons (car xs) a))))
+
+  ;; Two ascending lists merged into one.
+  (def- merge-offs ((a (list i64)) (b (list i64)) (acc (list i64))) -> (list i64)
+    (cond
+      ((null a) (rev-onto acc b))
+      ((null b) (rev-onto acc a))
+      ((fx<= (car a) (car b)) (merge-offs (cdr a) b (cons (car a) acc)))
+      (t (merge-offs a (cdr b) (cons (car b) acc)))))
+
+  ;; poss-map over the sorted offsets; st is (offset . (line . character)) of the last position computed.
+  (def- pm-walk ((s str) (ls (vec i64)) (enc i64) (offs (list i64)) (st (pair i64 (pair i64 i64))) (pm (map i64 (pair i64 i64))))
+    -> (map i64 (pair i64 i64))
+    (if (null offs)
+      pm
+      (let ((nx (span-pos-step s ls (car offs) enc st)))
+        (pm-walk s ls enc (cdr offs) nx (put pm (car offs) (cdr nx))))))
 
   ;; Byte offset after want code units from i, stopping at e; a target inside a code point floors to its start.
   (def walk-units ((s str) (i i64) (e i64) (enc i64) (want i64)) -> i64
