@@ -466,18 +466,23 @@ async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapP
     const dec = new TextDecoder("utf-8", { fatal: false });
     let acc = "";
     let received = 0;
-    let lastEmit = performance.now();
+    let lastEmit = 0;
     let emitCount = 0;
+    let hasNonWs = false;
     try {
       while (true) {
         const { done, value } = await reader.read();
         if (done) break;
         if (value && value.byteLength) {
           received += value.byteLength;
-          acc += dec.decode(value, { stream: true });
+          const piece = dec.decode(value, { stream: true });
+          if (!hasNonWs && /\S/.test(piece)) hasNonWs = true;
+          acc += piece;
           const now = performance.now();
           const minGap = Math.max(120, Math.min(600, acc.length >> 7));
-          if (onChunk && emitCount < 6 && (acc.length >= 1024 || (emitCount === 0 && acc.length >= 320)) && now - lastEmit >= minGap) {
+          if (onChunk && emitCount < 6 && hasNonWs &&
+              (acc.length >= 1024 || (emitCount === 0 && acc.length >= 320)) &&
+              (emitCount === 0 || now - lastEmit >= minGap)) {
             emitCount++;
             lastEmit = now;
             onChunk(fmt(acc), received, total);
@@ -488,11 +493,13 @@ async function fetchTextStream(url, signal, ms, opts = {}, onChunk = null, wrapP
           }
         }
       }
-      acc += dec.decode();
+      const tail = dec.decode();
+      if (!hasNonWs && /\S/.test(tail)) hasNonWs = true;
+      acc += tail;
     } finally {
       try { reader.releaseLock(); } catch {}
     }
-    if (!acc.trim()) throw new Error("empty response");
+    if (!hasNonWs) throw new Error("empty response");
     return fmt(acc);
   } finally {
     c.done();
@@ -752,6 +759,10 @@ async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
     });
   }
 
+  if (proxyAttempts.length === 0) {
+    throw lastErr || new Error("network error");
+  }
+
   let claimed = null;
   let settled = false;
   const ctls = proxyAttempts.map(() => new AbortController());
@@ -781,26 +792,20 @@ async function fetchUrlHtml(rawUrl, signal, onPartial = null) {
         const emit = onPartial
           ? (info) => {
               if (settled) return;
-              if (claimed === null) {
-                claimed = idx;
-                ctls.forEach((c, j) => { if (j !== idx) c.abort(); });
-              }
+              if (claimed === null) claimed = idx;
               if (claimed === idx) onPartial(info);
             }
           : null;
         runAttempt(a, u, ctls[idx].signal, emit).then(
           (res) => {
-            if (claimed === null || claimed === idx) {
-              claimed = idx;
-              doneOk(res);
-            }
+            if (settled) return;
+            claimed = idx;
+            doneOk(res);
           },
           (err) => {
-            if (claimed === idx) {
-              doneErr(err);
-              return;
-            }
-            if (claimed === null) errOut = err;
+            if (settled) return;
+            if (claimed === idx) claimed = null;
+            errOut = err;
             remaining--;
             if (remaining === 0) doneErr(errOut);
           },
@@ -1311,6 +1316,11 @@ async function boot() {
         if (r.title) d.title = r.title;
         S.contentH = Math.max(S.cssH, r.content_h | 0);
         syncScrollHeight();
+        const maxY = Math.max(0, S.contentH - S.cssH);
+        if (S.scrollY > maxY) {
+          S.scrollY = maxY;
+          scroller.scrollTop = maxY;
+        }
         repaint();
       }
     } else {
