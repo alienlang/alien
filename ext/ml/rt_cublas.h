@@ -232,6 +232,7 @@ static bool rt_cublas_zero_slot(RtState *st, RtSlot *C, size_t zero_bytes,
     if (zero_bytes == 0) return true;
     CUresult r = st->cu.cuMemsetD8Async(C->dev_ptr, 0, zero_bytes, st->cu.stream);
     if (r != CUDA_SUCCESS) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuMemsetD8Async zeroing C failed: %d", r);
         return false;
     }
@@ -604,11 +605,13 @@ static bool rt_cublas_bmm_ex_raw(RtState *st, const RtSlot *A, const RtSlot *B, 
     if (batch == 0 || M == 0 || N == 0) {
         return true;
     }
-    if (K > 0 && (rt_cublas_slots_overlap(C, A) || rt_cublas_slots_overlap(C, B))) {
+    if (rt_cublas_slots_overlap(C, A) || rt_cublas_slots_overlap(C, B)) {
+        if (st->cu.is_capturing) rt_cgraph_mark_failed(st);
         if (errbuf && errsz > 0) snprintf(errbuf, errsz, "cuBLAS BMM_EX output aliases input");
         return false;
     }
-    if (K == 0) {
+    /* BLAS rule: empty K or alpha == 0 yields exact zero without reading A/B (no 0 * NaN). */
+    if (K == 0 || alpha == 0.0f) {
         size_t elem_bytes = rt_dtype_size(C->dtype);
         size_t zero_bytes = 0;
         if (__builtin_mul_overflow((size_t)bmn, elem_bytes, &zero_bytes)) {
