@@ -16,9 +16,11 @@
 ;;;      (`dst != src`).
 ;;;   4-5. `i32-vec` sum / exact dot-product reductions and `min`/`max` reductions (4-wide `v4i32`, `v4f32`, 2-wide).
 ;;;   6. Min/max tree maps (clamps, scalar-broadcast and elementwise min/max over `i32`/`f32`/`f64`, section 5b).
-;;; Every target lowers the emitted `v.*` ops (x86-64 SSE2/AVX2, AArch64 NEON, wasm32 SIMD128). An `f64` add/sub/mul/
-;;; div/axpy map of family 3 also gets an x86-64 256-bit `(vec f64 4)` arm behind an `lv-avx2` CPU select (section 0b,
-;;; xa-air-opt-lv-emit-map-dual), which every other backend strips back to the 128-bit loop.
+;;; Every target lowers the emitted `v.*` ops (x86-64 SSE2/AVX2, AArch64 NEON, wasm32 SIMD128). A family 3 map whose
+;;; lane op has an exact AVX2 form (`f64` add/sub/mul/div/axpy, `f32` add/mul, `i64` add/xor/or, `i32` and `u8` xor/or,
+;;; xa-air-opt-lv-map-wide) also gets an x86-64 256-bit arm (`(vec f64 4)`, `(vec f32 8)`, `(vec i64 4)`, `(vec i32 8)`,
+;;; `(vec i8 32)`) behind an `lv-avx2` CPU select (section 0b, xa-air-opt-lv-emit-map-dual), which every other backend
+;;; strips back to the 128-bit loop.
 ;;; Loops no family here covers (source-unrolled two-latch loops, offset-indexed or deeper single-latch maps) go to
 ;;; the hot-path trace / SLP family of xa_air_opt_loop_slp.aln (xa-air-opt-lv-u-try, xa-air-opt-lv-s-try).
 ;;; Every vectorized main loop jumps to the untouched original scalar loop as its remainder epilogue so every trip
@@ -294,14 +296,14 @@
     (xa-air-opt-loop-emit (cdr r1) "lv_r2" "i64" rop (list (car r0) (car r1)) fx)))
 
 ;;; ============================================================================
-;;; 0b. AVX2 Dual-Width Arms (x86-64 256-bit `(vec f64 4)` loops behind a CPU select)
+;;; 0b. AVX2 Dual-Width Arms (x86-64 256-bit loops behind a CPU select)
 ;;; ============================================================================
-;;; An `f64` map or SLP rewrite whose lanes also fit 4-wide vectors emits two vector loops after its dispatch: an
-;;; `lv-avx2` select block branches on `(l.cpu.has (sym avx2-fma))` (x86-64: the cached `rt_has_avx2_fma` startup flag,
-;;; AVX2 + FMA + OS-enabled YMM state) to a 256-bit loop, whose own preheader holds its `(vec f64 4)` broadcasts and
-;;; whose header exits through a `v.zeroupper` block, or to the unchanged 128-bit loop. Each lane of `v.add`, `v.sub`,
-;;; `v.mul`, `v.div` and `v.sqrt` is exactly the scalar op at either width (no FMA contraction), so both arms and the
-;;; scalar loop agree bit for bit. 256-bit vectors are x86-64 only: every other backend first statically rewrites each
+;;; A map or SLP rewrite whose lanes also fit 256-bit vectors (`f64` SLP plans and maps, `f32` / `i64` / `i32` / `u8`
+;;; maps) emits two vector loops after its dispatch: an `lv-avx2` select block branches on `(l.cpu.has (sym avx2-fma))`
+;;; (x86-64: the cached `rt_has_avx2_fma` startup flag, AVX2 + FMA + OS-enabled YMM state) to a 256-bit loop, whose own
+;;; preheader holds its 256-bit broadcasts and whose header exits through a `v.zeroupper` block, or to the unchanged
+;;; 128-bit loop. Each lane of the vector ops used (`v.add`, `v.sub`, `v.mul`, `v.div`, `v.sqrt`, `v.xor`, `v.or`) is
+;;; exactly the scalar op at either width (no FMA contraction), so both arms and the scalar loop agree bit for bit. 256-bit vectors are x86-64 only: every other backend first statically rewrites each
 ;;; select to its 128-bit target (xa-air-opt-lv-avx2-strip-fn), and the x86-64 backend does the same for a function
 ;;; whose allocation would spill a 256-bit value (only register-resident YMM operands have a lowering).
 
@@ -1270,37 +1272,46 @@
 ;; Prepares and broadcasts a scalar operand for a map expression, adding exact-f32 or i32-range preheader guards:
 ;; returns `(list vsc conds state)` or nil.
 (def xa-air-opt-lv-map-prep-sc (ety vty expr lp fx am conds ms)
+  (let ((sv (xa-air-opt-lv-map-sc-val ety expr lp fx am conds ms)))
+    (cond
+      ((null sv) nil)
+      ((null (nth 0 sv)) sv)
+      (t
+       (let ((vsc (xa-air-opt-loop-emit (nth 2 sv) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) (nth 0 sv)) fx)))
+         (list (car vsc) (nth 1 sv) (cdr vsc)))))))
+
+;; The loop-invariant scalar operand of map expression `expr` (an axpy multiplier or a `('sc op tag-p)` leaf)
+;; materialized in the preheader as the lane value every width broadcasts: an `f32` lane takes the scalar narrowed to
+;; `f32` (guarded by an exact round trip, so the scalar op is the lane op), an `i32` lane the untagged scalar (guarded
+;; to the `i32` range, or to 16 bits for a multiply), any other lane the scalar itself. Returns
+;; `(list scalar-or-nil conds state)`, the guards consed onto `conds`, or nil when it cannot be materialized.
+(def xa-air-opt-lv-map-sc-val (ety expr lp fx am conds ms)
   (let* ((sc-info (cond
                     ((eq (car expr) 'axpy) (list (nth 3 expr) nil))
                     ((eq (car (nth 2 expr)) 'sc) (list (nth 1 (nth 2 expr)) (nth 2 (nth 2 expr))))
                     ((eq (car (nth 3 expr)) 'sc) (list (nth 1 (nth 3 expr)) (nth 2 (nth 3 expr))))
-                    (t nil))))
-    (if (null sc-info)
-      (list nil conds ms)
-      (let ((msc (xa-air-opt-loop-mat (nth 0 sc-info) lp fx am ms 0)))
-        (cond
-          ((null msc) nil)
-          ((equal ety "f32")
-           (let* ((f32s (xa-air-opt-loop-emit (cdr msc) "lv_sf" "f32" "l.cvt.f32.f64" (list (car msc)) fx))
-                  (f64b (xa-air-opt-loop-emit (cdr f32s) "lv_sb" "f64" "l.cvt.f64.f32" (list (car f32s)) fx))
-                  (ceq (xa-air-opt-loop-emit (cdr f64b) "lv_se" "b1" "l.fcmp" (list (list 'imm-sym "oeq") (car f64b) (car msc)) fx))
-                  (vsc (xa-air-opt-loop-emit (cdr ceq) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) (car f32s)) fx)))
-             (list (car vsc) (cons (car ceq) conds) (cdr vsc))))
-          ((equal ety "i32")
-           (let* ((tag-p (nth 1 sc-info))
-                  (su (if tag-p
-                        (xa-air-opt-loop-emit (cdr msc) "lv_su" "i64" "l.sar" (list (car msc) (list 'imm-i 3)) fx)
-                        msc))
-                  (mul-p (and (eq (car expr) 'bin) (equal (nth 1 expr) "v.mul")))
-                  (lo (if mul-p -32768 -2147483648))
-                  (hi (if mul-p 32767 2147483647))
-                  (cge (xa-air-opt-loop-emit (cdr su) "lv_s1" "b1" "l.ge" (list (car su) (list 'imm-i lo)) fx))
-                  (cle (xa-air-opt-loop-emit (cdr cge) "lv_s2" "b1" "l.le" (list (car su) (list 'imm-i hi)) fx))
-                  (vsc (xa-air-opt-loop-emit (cdr cle) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) (car su)) fx)))
-             (list (car vsc) (cons (car cge) (cons (car cle) conds)) (cdr vsc))))
-          (t
-           (let ((vsc (xa-air-opt-loop-emit (cdr msc) "lv_vs" vty "v.broadcast" (list (list 'imm-type vty) (car msc)) fx)))
-             (list (car vsc) conds (cdr vsc)))))))))
+                    (t nil)))
+         (msc (if (null sc-info) nil (xa-air-opt-loop-mat (nth 0 sc-info) lp fx am ms 0))))
+    (cond
+      ((null sc-info) (list nil conds ms))
+      ((null msc) nil)
+      ((equal ety "f32")
+       (let* ((f32s (xa-air-opt-loop-emit (cdr msc) "lv_sf" "f32" "l.cvt.f32.f64" (list (car msc)) fx))
+              (f64b (xa-air-opt-loop-emit (cdr f32s) "lv_sb" "f64" "l.cvt.f64.f32" (list (car f32s)) fx))
+              (ceq (xa-air-opt-loop-emit (cdr f64b) "lv_se" "b1" "l.fcmp" (list (list 'imm-sym "oeq") (car f64b) (car msc)) fx)))
+         (list (car f32s) (cons (car ceq) conds) (cdr ceq))))
+      ((equal ety "i32")
+       (let* ((tag-p (nth 1 sc-info))
+              (su (if tag-p
+                    (xa-air-opt-loop-emit (cdr msc) "lv_su" "i64" "l.sar" (list (car msc) (list 'imm-i 3)) fx)
+                    msc))
+              (mul-p (and (eq (car expr) 'bin) (equal (nth 1 expr) "v.mul")))
+              (lo (if mul-p -32768 -2147483648))
+              (hi (if mul-p 32767 2147483647))
+              (cge (xa-air-opt-loop-emit (cdr su) "lv_s1" "b1" "l.ge" (list (car su) (list 'imm-i lo)) fx))
+              (cle (xa-air-opt-loop-emit (cdr cge) "lv_s2" "b1" "l.le" (list (car su) (list 'imm-i hi)) fx)))
+         (list (car su) (cons (car cge) (cons (car cle) conds)) (cdr cle))))
+      (t (list (car msc) conds (cdr msc))))))
 
 ;; Returns the `i32` overflow tracking kind for a map (`'add`, `'sub`, `'mul`), or nil when no overflow check is needed.
 (def xa-air-opt-lv-map-ovf-kind (ety expr)
@@ -1329,36 +1340,40 @@
       (xa-air-mk-term "br" (list (car ok) (list 'blk-ref (vec-ref lp 5) hvs) (list 'blk-ref (vec-ref lp 5) dps)) nil nil)
       nil)))
 
-;; Second half of xa-air-opt-lv-emit-map: a dual-width `f64` map (xa-air-opt-lv-map-w4-p) goes to
+;; Second half of xa-air-opt-lv-emit-map: a map that also runs on 256-bit vectors (xa-air-opt-lv-map-wide) goes to
 ;; xa-air-opt-lv-emit-map-dual; otherwise broadcasts any scalar operand and builds `vhdr`, `vbody`, optional `vexit`, and
 ;; `dblk`.
 (def xa-air-opt-lv-emit-map-build (fn fx lp iv spec dk pr mdst msrcs conds ms)
-  (if (xa-air-opt-lv-map-w4-p spec)
+  (if (fx> (xa-air-opt-lv-map-wide spec) 0)
     (xa-air-opt-lv-emit-map-dual fn fx lp iv spec dk pr mdst msrcs conds ms)
     (xa-air-opt-lv-emit-map-w2 fn fx lp iv spec dk pr mdst msrcs conds ms)))
 
-;; True when an `f64` map expression also runs 4 lanes per vector: an elementwise or scalar-broadcast add, sub, mul or
-;; div, or an axpy (`min`/`max` keep the 2-lane form).
-(def xa-air-opt-lv-map-w4-p (spec)
-  (let* ((expr (vec-ref spec 7))
-         (vop (if (eq (car expr) 'bin) (nth 1 expr) "")))
-    (and (equal (vec-ref spec 0) "f64")
-         (or (eq (car expr) 'axpy)
-             (equal vop "v.add") (equal vop "v.sub") (equal vop "v.mul") (equal vop "v.div")))))
+;; Lanes of the 256-bit arm of a family 3 map, or 0 for a 128-bit-only map: every lane of the vector op must be exactly
+;; the scalar op and have a register-resident AVX2 form (xa-be-x64-v-binop-opc). `f64` takes 4 lanes for an add, sub,
+;; mul, div or axpy (`min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or mul (vaddps / vmulps, each lane
+;; correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping add, xor or or, and `i32` 8 or `i8`
+;; 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking needs per-lane AND and SUB forms, keeps
+;; the 128-bit loop.
+(def xa-air-opt-lv-map-wide (spec)
+  (let* ((ety (vec-ref spec 0))
+         (expr (vec-ref spec 7))
+         (vop (if (eq (car expr) 'bin) (nth 1 expr) ""))
+         (bits-p (or (equal vop "v.xor") (equal vop "v.or"))))
+    (cond
+      ((equal ety "f64")
+       (if (or (eq (car expr) 'axpy) (equal vop "v.add") (equal vop "v.sub") (equal vop "v.mul") (equal vop "v.div")) 4 0))
+      ((equal ety "f32") (if (or (equal vop "v.add") (equal vop "v.mul")) 8 0))
+      ((equal ety "i64") (if (or bits-p (equal vop "v.add")) 4 0))
+      ((equal ety "i32") (if bits-p 8 0))
+      ((equal ety "i8") (if bits-p 32 0))
+      (t 0))))
 
-;; Loop-invariant scalar operand of a map expression (the axpy multiplier or a `('sc op _)` leaf), or nil.
-(def xa-air-opt-lv-map-sc-op (expr)
-  (cond
-    ((eq (car expr) 'axpy) (nth 3 expr))
-    ((eq (car (nth 2 expr)) 'sc) (nth 1 (nth 2 expr)))
-    ((eq (car (nth 3 expr)) 'sc) (nth 1 (nth 3 expr)))
-    (t nil)))
-
-;; One arm of a dual-width `f64` map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper`
-;; block `vz-nm` when given), a preheader `pre-nm` broadcasting the materialized scalar `msc` (nil: none) at that width,
-;; and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken hvars).
+;; One arm of a dual-width map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper` block
+;; `vz-nm` when given), a preheader `pre-nm` broadcasting the prepared scalar `msc` (nil: none, see
+;; xa-air-opt-lv-map-sc-val) at that width, and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken
+;; hvars).
 (def xa-air-opt-lv-map-arm (fx lp iv spec (w i64) lim msc mdst msrcs pre-nm vb-nm vz-nm vh-args taken)
-  (let* ((vty (list 'vec "f64" w))
+  (let* ((vty (list 'vec (vec-ref spec 0) w))
          (vh (xa-air-opt-lv-mk-vhdr lp iv fx lim nil vb-nm nil taken))
          (bc (if (null msc)
                (cons nil (xa-air-opt-loop-ms (nth 5 vh)))
@@ -1372,26 +1387,27 @@
             (xa-air-opt-loop-jump (list 'blk-ref (nth 1 vh) vh-args)) nil)
           (car body) (nth 1 vh) (cdr body) (nth 2 vh))))
 
-;; Dual-width elementwise `f64` map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
-;; materializes the scalar operand once and the 4-lane limit L - 4 step (exact: the 2-lane conditions give L >= 2 step
-;; >= 0), then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the 4-lane loop (its broadcast in its own preheader,
-;; exit through `v.zeroupper`) or the 2-lane loop; both leave at most 3 or 1 iterations to the original scalar loop.
-;; Returns (new-fn . (vh2-name vh4-name)) or nil.
+;; Dual-width elementwise map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
+;; prepares the scalar operand once (xa-air-opt-lv-map-sc-val, its guards joining the dispatch conditions) and the wide
+;; limit L - W step for the W = xa-air-opt-lv-map-wide lanes (exact: the 128-bit conditions give L >= W/2 step >= 0),
+;; then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the W-lane loop (its broadcast in its own preheader, exit
+;; through `v.zeroupper`) or the 128-bit loop; both leave fewer than one vector of iterations to the original scalar
+;; loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
 (def xa-air-opt-lv-emit-map-dual (fn fx lp iv spec dk pr mdst msrcs conds ms)
-  (let* ((sc (xa-air-opt-lv-map-sc-op (vec-ref spec 7)))
-         (msc (if (null sc) (cons nil ms) (xa-air-opt-loop-mat sc lp fx (vec-ref dk 2) ms 0))))
-    (if (null msc)
+  (let ((scv (xa-air-opt-lv-map-sc-val (vec-ref spec 0) (vec-ref spec 7) lp fx (vec-ref dk 2) conds ms))
+        (wide (xa-air-opt-lv-map-wide spec)))
+    (if (null scv)
       nil
-      (let* ((l4 (xa-air-opt-loop-emit (cdr msc) "lv_v4" "i64" "l.sub"
-                   (list (vec-ref pr 2) (list 'imm-i (fx* 4 (vec-ref iv 5)))) fx))
-             (all (xa-air-opt-loop-all conds (cdr l4) fx))
+      (let* ((l4 (xa-air-opt-loop-emit (nth 2 scv) "lv_v4" "i64" "l.sub"
+                   (list (vec-ref pr 2) (list 'imm-i (fx* wide (vec-ref iv 5)))) fx))
+             (all (xa-air-opt-loop-all (nth 1 scv) (cdr l4) fx))
              (nm (xa-air-opt-lv-u-dual-names lp fx (vec-ref (cdr all) 1)))
              (dps (xa-air-opt-loop-param-vars (vec-ref dk 1) nil))
              (pwf-idx (vec-ref spec 6))
              (vh-args (if (fx>= pwf-idx 0) (xa-air-opt-lv-set-nth dps pwf-idx (list 'imm-i 1) 0 nil) dps))
-             (arm2 (xa-air-opt-lv-map-arm fx lp iv spec 2 (vec-ref pr 1) (car msc) mdst msrcs (vec-ref nm 3) (vec-ref nm 5) nil
-                     vh-args (vec-ref nm 7)))
-             (arm4 (xa-air-opt-lv-map-arm fx lp iv spec 4 (car l4) (car msc) mdst msrcs (vec-ref nm 2) (vec-ref nm 4)
+             (arm2 (xa-air-opt-lv-map-arm fx lp iv spec (vec-ref spec 3) (vec-ref pr 1) (nth 0 scv) mdst msrcs (vec-ref nm 3)
+                     (vec-ref nm 5) nil vh-args (vec-ref nm 7)))
+             (arm4 (xa-air-opt-lv-map-arm fx lp iv spec wide (car l4) (nth 0 scv) mdst msrcs (vec-ref nm 2) (vec-ref nm 4)
                      (vec-ref nm 6) vh-args (nth 4 arm2)))
              (sel (xa-air-opt-lv-avx2-sel (vec-ref nm 1) (vec-ref nm 2) (vec-ref nm 3) (nth 4 arm4) fx))
              (dblk (xa-air-opt-loop-disp-blk dk (cdr all)

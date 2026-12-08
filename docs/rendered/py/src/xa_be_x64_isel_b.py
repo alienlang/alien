@@ -2275,8 +2275,9 @@ def xa_be_x64_v_bytes(vty):
     else:
         return 0
 
-# Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
-# for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
+# Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2; the bitwise `v.or` /
+# integer-lane `v.xor` are vpor / vpxor for every lane width) and 2-address SSE2/SSE for 16-byte vectors; nil for a
+# lane type without a native form (the lane-emulation lowering handles it).
 def xa_be_x64_v_binop_opc(opstr, ety, tb):
     if al_num_eq(tb, 32):
         if al_equal(opstr, "v.add"):
@@ -2327,6 +2328,11 @@ def xa_be_x64_v_binop_opc(opstr, ety, tb):
                 return None
         elif al_equal(opstr, "v.or"):
             return 174
+        elif al_equal(opstr, "v.xor"):
+            if al_truthy(xa_be_x64_v_float_p(ety)):
+                return None
+            else:
+                return 113
         else:
             return None
     elif al_num_eq(tb, 16):
@@ -2423,8 +2429,10 @@ def xa_be_x64_v_fast_fma(args, d0_xloc, d0_ty, loc_map, vmap, fr, st):
 
 # Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
 # vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
-# destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
-# pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+# destination register itself) and 32-byte i32/i64 splats `movq xmm, gpr` (a spilled scalar or literal through r11)
+# then vbroadcastss/vbroadcastsd, which copy the low lane bits unchanged; a 16-byte i8 splat multiplies the low byte by
+# 0x01010101 in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil
+# (xa-be-x64-wide-bcast-bad-p mirrors the 32-byte cases).
 def xa_be_x64_v_fast_broadcast(src_op, d0_xloc, d0_ty, loc_map, vmap, fr, st):
     vi = xa_be_x64_vec_info(d0_ty)
     ety = nth(0, vi)
@@ -2474,17 +2482,18 @@ def xa_be_x64_v_fast_broadcast(src_op, d0_xloc, d0_ty, loc_map, vmap, fr, st):
             __th_1 = st
             __th_2 = xa_be_x64_emit([79, dx, sg], __th_1)
             return xa_be_x64_emit([133, dx, dx], __th_2)
-    elif (al_num_eq(tb, 32) and al_equal(ety, "i32")):
+    elif (al_num_eq(tb, 32) and (al_equal(ety, "i32") or al_equal(ety, "i64"))):
         sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr)
+        bop = (166 if al_equal(ety, "i32") else 165)
         if (sg >= 0):
             __th_1 = st
             __th_2 = xa_be_x64_emit([79, dx, sg], __th_1)
-            return xa_be_x64_emit([166, dx, dx], __th_2)
+            return xa_be_x64_emit([bop, dx, dx], __th_2)
         elif (al_eq(tag, sym("var")) or al_eq(tag, sym("imm-i"))):
             __th_1 = st
             __th_2 = xa_be_x64_load_op_gpr(src_op, 11, loc_map, vmap, fr, None, None, __th_1)
             __th_3 = xa_be_x64_emit([79, dx, 11], __th_2)
-            return xa_be_x64_emit([166, dx, dx], __th_3)
+            return xa_be_x64_emit([bop, dx, dx], __th_3)
         else:
             return None
     elif al_num_eq(tb, 16):

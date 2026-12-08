@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -727,20 +727,9 @@ pub fn xa_air_opt_lv_u_noflags(fs: Val, ms: Val, fx: Val, conds: Val) -> Val {
     if fs.is_none() {
         cons(conds, ms)
     } else {
-        let z = xa_air_opt_loop_zexts(fs, ms, fx, None);
-        let o = xa_air_opt_lv_u_ors(tail(head(z)), head(head(z)), tail(z), fx);
+        let o = xa_air_opt_loop_fold("l.or", fs, ms, fx);
         let e = xa_air_opt_loop_emit(tail(o), "lv_nf", "b1", "l.eq", vec![head(o), vec![sym("imm-i"), 0]], fx);
         cons(cons(head(e), conds), tail(e))
-    }
-}
-
-/// Bitwise or of `i64` operands onto an accumulator operand: returns (operand . state).
-pub fn xa_air_opt_lv_u_ors(zs: Val, acc: Val, ms: Val, fx: Val) -> Val {
-    if zs.is_none() {
-        cons(acc, ms)
-    } else {
-        let e = xa_air_opt_loop_emit(ms, "lv_or", "i64", "l.or", vec![acc, head(zs)], fx);
-        xa_air_opt_lv_u_ors(tail(zs), head(e), tail(e), fx)
     }
 }
 
@@ -2095,9 +2084,9 @@ pub fn xa_air_opt_lv_u_fold(its: Val, adds: Val, acc: Val) -> Val {
 }
 
 /// Vector-loop body block: the SLP form of the codegen walk `wc` under `plan` at `w` lanes per vector (kept integer
-/// items, sub-group vector values, stores) or, with no plan, every renamed trace item; then the jump to the vector
-/// header `vh` with the renamed latch arguments, or, for a single-latch plan ('s), the header values with the IV
-/// advanced by `u` steps. Returns (block . taken) or nil.
+/// items, sub-group vector values, stores, then the kept items only the latch uses, xa-air-opt-lv-u-sink) or, with no
+/// plan, every renamed trace item; then the jump to the vector header `vh` with the renamed latch arguments, or, for a
+/// single-latch plan ('s), the header values with the IV advanced by `u` steps. Returns (block . taken) or nil.
 pub fn xa_air_opt_lv_u_body(vb_nm: Val, vh: Val, wc: Val, plan: Val, cx: Val, bm: Val, iv: Val, w: i64) -> Val {
     let fx = cx[1];
     let ms = if plan.is_none() {
@@ -2122,7 +2111,116 @@ pub fn xa_air_opt_lv_u_body(vb_nm: Val, vh: Val, wc: Val, plan: Val, cx: Val, bm
     } else if ms2.is_none() {
         None
     } else {
-        cons(xa_air_mk_blk(-1, vb_nm, None, xa_air_list_to_vec(reverse(ms2[0])), term, None), ms2[1])
+        cons(
+            xa_air_mk_blk(
+                -1,
+                vb_nm,
+                None,
+                xa_air_list_to_vec(xa_air_opt_lv_u_sink(reverse(ms2[0]), args)),
+                term,
+                None
+            ),
+            ms2[1]
+        )
+    }
+}
+
+/// SLP body instructions `insts` (in order) with every pure integer instruction whose results only the latch jump
+/// arguments `jargs` or other such instructions use (the trace's IV increment and its re-tagging, typically) moved, in
+/// order, behind all the others. The next IV value then becomes live only after the last vector access that reads the
+/// current one, so the allocator updates the IV register in place instead of copying a second register on the back
+/// edge. Moving pure, single-block, trap-free values later keeps every definition before its uses.
+pub fn xa_air_opt_lv_u_sink(insts: Val, jargs: Val) -> Val {
+    let lat = xa_air_opt_lv_u_sink_scan(reverse(insts), xa_air_opt_lv_u_sink_names(jargs, HashMap::new()), HashMap::new(), HashMap::new());
+    if (lat.len() == 0) {
+        insts
+    } else {
+        append(
+            xa_air_opt_lv_u_sink_pick(insts, lat, None, None),
+            xa_air_opt_lv_u_sink_pick(insts, lat, true, None)
+        )
+    }
+}
+
+/// The map `m` with the variable names among operands `as` added.
+pub fn xa_air_opt_lv_u_sink_names(as_: Val, m: Val) -> Val {
+    if as_.is_none() {
+        m
+    } else if al_truthy(&(xa_air_opt_licm_var_p(head(as_)))) {
+        xa_air_opt_lv_u_sink_names(tail(as_), map_put(m, nth(1, head(as_)), true))
+    } else {
+        xa_air_opt_lv_u_sink_names(tail(as_), m)
+    }
+}
+
+/// Backward scan of xa-air-opt-lv-u-sink over the reversed instructions `rv`: `luse` holds the names the latch jump or a
+/// latch-only instruction reads, `nuse` the names any other instruction reads. An instruction is latch-only when it is a
+/// movable integer op (xa-air-opt-lv-u-sink-op-p) whose destinations some latch use reads and no other use does.
+/// Returns the map of the latch-only instructions' first destination names.
+pub fn xa_air_opt_lv_u_sink_scan(rv: Val, luse: Val, nuse: Val, lat: Val) -> Val {
+    if rv.is_none() {
+        lat
+    } else {
+        let ins = head(rv);
+        let ds = xa_air_inst_dsts(ins);
+        let nm = (if pairp(ds) { nth(0, head(ds)) } else { None });
+        let ok = if stringp(nm) {
+            if tail(ds).is_none() {
+                if luse.contains_key(nm) {
+                    if (!nuse.contains_key(nm)) {
+                        xa_air_opt_lv_u_sink_op_p(xa_air_opt_licm_opstr(xa_air_inst_op(ins)))
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if al_truthy(&(ok)) {
+            xa_air_opt_lv_u_sink_scan(tail(rv), xa_air_opt_lv_u_sink_names(xa_air_inst_args(ins), luse), nuse, map_put(lat, nm, true))
+        } else {
+            xa_air_opt_lv_u_sink_scan(tail(rv), luse, xa_air_opt_lv_u_sink_names(xa_air_inst_args(ins), nuse), lat)
+        }
+    }
+}
+
+/// True for the pure, trap-free integer ops an SLP body may move toward its latch.
+pub fn xa_air_opt_lv_u_sink_op_p(op: Val) -> Val {
+    (
+        (op == "l.add") ||
+        (
+            (op == "l.sub") ||
+            (
+                (op == "l.shl") ||
+                (
+                    (op == "l.sar") ||
+                    (
+                        (op == "l.and") ||
+                        ((op == "l.or") || ((op == "l.xor") || ((op == "l.fix.word") || (op == "l.val.bits"))))
+                    )
+                )
+            )
+        )
+    )
+}
+
+/// Instructions of `insts` in order whose first destination is (`moved` true) or is not (`moved` nil) in `lat`.
+pub fn xa_air_opt_lv_u_sink_pick(insts: Val, lat: Val, moved: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        reverse(acc)
+    } else {
+        let ds = xa_air_inst_dsts(head(insts));
+        let in_p = (pairp(ds) && lat.contains_key(nth(0, head(ds))));
+        xa_air_opt_lv_u_sink_pick(tail(insts), lat, moved, if al_eq((if al_truthy(&(in_p)) { true } else { None }), moved) {
+            cons(head(insts), acc)
+        } else {
+            acc
+        })
     }
 }
 
@@ -2580,13 +2678,50 @@ pub fn xa_air_opt_lv_u_slp(fn_: Val, fx: Val, lp: Val, iv: Val, dk: Val, cx: Val
     }
 }
 
-/// The plan of a two-latch trace when it also runs 4 lanes per vector (`f64` lanes, every lane group a multiple of 4
-/// lanes, so a 256-bit sub-group never straddles two groups), else nil.
+/// The plan of a two-latch trace when it also runs 4 lanes per vector (lanes with a 256-bit form for every value-tree
+/// op, xa-air-opt-lv-w4-ety-p, and every lane group a multiple of 4 lanes, so a 256-bit sub-group never straddles two
+/// groups), else nil.
 pub fn xa_air_opt_lv_w4_plan(plan: Val) -> Val {
-    if ((!plan.is_none()) && (plan[0] == "f64") && al_truthy(&(xa_air_opt_lv_w4_gs_p(plan[2])))) {
+    if ((!plan.is_none()) &&
+        al_truthy(&(xa_air_opt_lv_w4_ety_p(plan[0], plan[2]))) &&
+        al_truthy(&(xa_air_opt_lv_w4_gs_p(plan[2])))) {
         plan
     } else {
         None
+    }
+}
+
+/// True when lane groups `gs` of element type `ety` have a register-resident 256-bit form for every value-tree op: any
+/// `f64` tree (vaddpd / vsubpd / vmulpd / vdivpd / vsqrtpd), or `i64` trees whose ops are all adds, xors or ors
+/// (vpaddq / vpxor / vpor, each lane exactly the wrapping scalar op; AVX2 has no 4-lane 64-bit multiply, and the
+/// 256-bit `i64` sub and and forms are not lowered).
+pub fn xa_air_opt_lv_w4_ety_p(ety: Val, gs: Val) -> Val {
+    if (ety == "f64") {
+        true
+    } else if (ety == "i64") {
+        xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None))
+    } else {
+        None
+    }
+}
+
+/// True when every op node of the value trees in worklist `wl` is an add, xor or or (no unary node).
+pub fn xa_air_opt_lv_w4_ops_p(wl: Val) -> Val {
+    if wl.is_none() {
+        true
+    } else if head(wl).is_none() {
+        xa_air_opt_lv_w4_ops_p(tail(wl))
+    } else if al_eq(head(head(wl)), sym("o")) {
+        let op = nth(1, head(wl));
+        if ((op == "v.add") || (op == "v.xor") || (op == "v.or")) {
+            xa_air_opt_lv_w4_ops_p(cons(nth(2, head(wl)), cons(nth(3, head(wl)), tail(wl))))
+        } else {
+            None
+        }
+    } else if al_eq(head(head(wl)), sym("u")) {
+        None
+    } else {
+        xa_air_opt_lv_w4_ops_p(tail(wl))
     }
 }
 
@@ -2902,9 +3037,9 @@ pub fn xa_air_opt_lv_s_plan(ws: Val, cx: Val, c: i64, u: i64) -> Val {
 
 /// Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
 /// (offset indices, deeper `+ - * /` and `f64` sqrt trees, in-place maps): two iterations per 128-bit vector iteration
-/// under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]; an `f64` plan whose alias
-/// screen also holds for four iterations per vector adds the dual-width 256-bit arm (xa-air-opt-lv-u-dual). Returns
-/// (new-fn . vhdr-name) or nil.
+/// under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]; a plan with 256-bit lane
+/// ops (xa-air-opt-lv-w4-ety-p: `f64`, or `i64` adds / xors / ors and fills) whose alias screen also holds for four
+/// iterations per vector adds the dual-width 256-bit arm (xa-air-opt-lv-u-dual). Returns (new-fn . vhdr-name) or nil.
 pub fn xa_air_opt_lv_s_try(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
     let c = iv[5];
     let wa = if al_eq(iv[8], sym("add")) {
@@ -2941,7 +3076,7 @@ pub fn xa_air_opt_lv_s_try(fn_: Val, fx: Val, lp: Val, iv: Val) -> Val {
         } else {
             None
         };
-        let plan4 = if ((!plan.is_none()) && (plan[0] == "f64")) {
+        let plan4 = if ((!plan.is_none()) && al_truthy(&(xa_air_opt_lv_w4_ety_p(plan[0], plan[2])))) {
             xa_air_opt_lv_s_plan(wa, cx, c, 4)
         } else {
             None

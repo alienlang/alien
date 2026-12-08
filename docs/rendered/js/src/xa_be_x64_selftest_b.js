@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 78 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2684,7 +2684,7 @@ function xaBeX64StAvx2FormsOk(cs) {
  */
 // local
 function xaBeX64StAvx2AllocSrc() {
-  return "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (ret))))";
+  return "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec f64 4)) (v.min a c))\n         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))\n         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))\n         (ret))))";
 }
 
 /** Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order. */
@@ -2699,8 +2699,8 @@ function xaBeX64StAvx2Vmap(ns, i, m) {
 }
 
 /**
- * Location map (vreg id -> location) of the fixture's values p q o k a b c h n (ids 0..8) from `locs`, nil entries
- * left unallocated.
+ * Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+ * entries left unallocated.
  */
 // local
 /** @param {bigint} i */
@@ -2715,27 +2715,32 @@ function xaBeX64StAvx2Locs(locs, i, m) {
 }
 
 /**
- * Which fixture instructions (indexes 0..5) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+ * Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
  * of booleans.
  */
 // local
 function xaBeX64StAvx2Bad(insts, valtbl, vmap, locs) {
-  const lm = xaBeX64StAvx2Locs(locs, 0n, new Map());
-  return [
-    xaBeX64WideInstBadP(al_vec_ref(insts, 0n), valtbl, vmap, lm),
-    xaBeX64WideInstBadP(al_vec_ref(insts, 1n), valtbl, vmap, lm),
-    xaBeX64WideInstBadP(al_vec_ref(insts, 2n), valtbl, vmap, lm),
-    xaBeX64WideInstBadP(al_vec_ref(insts, 3n), valtbl, vmap, lm),
-    xaBeX64WideInstBadP(al_vec_ref(insts, 4n), valtbl, vmap, lm),
-    xaBeX64WideInstBadP(al_vec_ref(insts, 5n), valtbl, vmap, lm)
-  ];
+  return xaBeX64StAvx2BadGo(insts, valtbl, vmap, xaBeX64StAvx2Locs(locs, 0n, new Map()), 8n, null);
+}
+
+/** Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order. */
+// local
+/** @param {bigint} k */
+function xaBeX64StAvx2BadGo(insts, valtbl, vmap, lm, k, acc) {
+  if ((k < 0n)) {
+    return acc;
+  } else {
+    return xaBeX64StAvx2BadGo(insts, valtbl, vmap, lm, al_wrap((k - 1n)), cons(xaBeX64WideInstBadP(al_vec_ref(insts, k), valtbl, vmap, lm), acc));
+  }
 }
 
 /**
  * Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
- * registers only the integer broadcast (no dual-width arm emits one) is reported; a load whose base and offset both
- * sit in stack slots is reported while one spilled address operand (loaded into r11) is not; a spilled 256-bit result
- * or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the failure list.
+ * registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+ * whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+ * not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+ * 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+ * failure list.
  */
 // local
 function xaBeX64StAvx2Unlowered() {
@@ -2743,8 +2748,8 @@ function xaBeX64StAvx2Unlowered() {
   const fn = (al_truthy(head(pr)) ? head(xaAirModFuncs(tail(pr))) : null);
   const insts = ((fn === null) ? null : xaAirBlkInsts(al_vec_ref(xaAirFnBlocks(fn), 0n)));
   const vt = ((fn === null) ? null : xaAirFnValtbl(fn));
-  const vm = xaBeX64StAvx2Vmap(["p", "q", "o", "k", "a", "b", "c", "h", "n"], 0n, new Map());
-  const rs = ["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"];
+  const vm = xaBeX64StAvx2Vmap(["p", "q", "o", "k", "a", "b", "c", "h", "n", "m", "g", "e"], 0n, new Map());
+  const rs = ["rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"];
   const sl0 = [sym("raw-slot"), 0n];
   const sl1 = [sym("raw-slot"), 1n];
   const sl2 = [sym("raw-slot"), 2n, sym("simd")];
@@ -2758,7 +2763,7 @@ function xaBeX64StAvx2Unlowered() {
     );
     const __th_3 = cons(
       (
-        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, rs), [null, null, null, null, null, true])
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, rs), [null, null, null, null, null, true, null, null, true])
           ? null
           : [sym("avx2-alloc-regs")]
       ),
@@ -2766,7 +2771,7 @@ function xaBeX64StAvx2Unlowered() {
     );
     const __th_4 = cons(
       (
-        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, [sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"]), [true, null, null, null, null, true])
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, [sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]), [true, null, null, null, null, true, null, true, true])
           ? null
           : [sym("avx2-alloc-both-spilled")]
       ),
@@ -2774,7 +2779,7 @@ function xaBeX64StAvx2Unlowered() {
     );
     const __th_5 = cons(
       (
-        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, [sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"]), [null, null, null, null, null, true])
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, [sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]), [null, null, null, null, null, true, null, null, true])
           ? null
           : [sym("avx2-alloc-base-spilled")]
       ),
@@ -2782,7 +2787,7 @@ function xaBeX64StAvx2Unlowered() {
     );
     return cons(
       (
-        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, ["rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", null, "xmm4", "xmm5"]), [true, null, true, true, null, true])
+        al_equal(xaBeX64StAvx2Bad(insts, vt, vm, ["rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", null, "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"]), [true, null, true, true, null, true, null, null, true])
           ? null
           : [sym("avx2-alloc-vector-spilled")]
       ),

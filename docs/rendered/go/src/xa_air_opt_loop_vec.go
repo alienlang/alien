@@ -2566,6 +2566,30 @@ func xaAirOptLvEmitMap(fn any, fx any, lp any, iv any, spec any) any {
 // Prepares and broadcasts a scalar operand for a map expression, adding exact-f32 or i32-range preheader guards:
 // returns `(list vsc conds state)` or nil.
 func xaAirOptLvMapPrepSc(ety any, vty any, expr any, lp any, fx any, am any, conds any, ms any) any {
+	sv := xaAirOptLvMapScVal(ety, expr, lp, fx, am, conds, ms)
+	if (sv == nil) {
+		return nil
+	} else if (nth(0, sv) == nil) {
+		return sv
+	} else {
+		vsc := xaAirOptLoopEmit(
+			nth(2, sv),
+			"lv_vs",
+			vty,
+			"v.broadcast",
+			[]any{[]any{alSym("imm-type"), vty}, nth(0, sv)},
+			fx,
+		)
+		return []any{alHead(vsc), nth(1, sv), alTail(vsc)}
+	}
+}
+
+// The loop-invariant scalar operand of map expression `expr` (an axpy multiplier or a `('sc op tag-p)` leaf)
+// materialized in the preheader as the lane value every width broadcasts: an `f32` lane takes the scalar narrowed to
+// `f32` (guarded by an exact round trip, so the scalar op is the lane op), an `i32` lane the untagged scalar (guarded
+// to the `i32` range, or to 16 bits for a multiply), any other lane the scalar itself. Returns
+// `(list scalar-or-nil conds state)`, the guards consed onto `conds`, or nil when it cannot be materialized.
+func xaAirOptLvMapScVal(ety any, expr any, lp any, fx any, am any, conds any, ms any) any {
 	scInfo := func() any {
 		if alEq(alHead(expr), alSym("axpy")) {
 			return []any{nth(3, expr), nil}
@@ -2577,87 +2601,61 @@ func xaAirOptLvMapPrepSc(ety any, vty any, expr any, lp any, fx any, am any, con
 			return nil
 		}
 	}()
+	msc := func() any { if (scInfo == nil) { return nil }; return xaAirOptLoopMat(nth(0, scInfo), lp, fx, am, ms, 0) }()
 	if (scInfo == nil) {
 		return []any{nil, conds, ms}
+	} else if (msc == nil) {
+		return nil
+	} else if alEqual(ety, "f32") {
+		f32s := xaAirOptLoopEmit(alTail(msc), "lv_sf", "f32", "l.cvt.f32.f64", []any{alHead(msc)}, fx)
+		f64b := xaAirOptLoopEmit(alTail(f32s), "lv_sb", "f64", "l.cvt.f64.f32", []any{alHead(f32s)}, fx)
+		ceq := xaAirOptLoopEmit(
+			alTail(f64b),
+			"lv_se",
+			"b1",
+			"l.fcmp",
+			[]any{[]any{alSym("imm-sym"), "oeq"}, alHead(f64b), alHead(msc)},
+			fx,
+		)
+		return []any{alHead(f32s), alCons(alHead(ceq), conds), alTail(ceq)}
+	} else if alEqual(ety, "i32") {
+		tagP := nth(1, scInfo)
+		su := func() any {
+			if alTruthy(tagP) {
+				return xaAirOptLoopEmit(
+					alTail(msc),
+					"lv_su",
+					"i64",
+					"l.sar",
+					[]any{alHead(msc), []any{alSym("imm-i"), 3}},
+					fx,
+				)
+			} else {
+				return msc
+			}
+		}()
+		mulP := (alEq(alHead(expr), alSym("bin")) && alEqual(nth(1, expr), "v.mul"))
+		lo := func() any { if alTruthy(mulP) { return -32768 }; return -2147483648 }()
+		hi := func() any { if alTruthy(mulP) { return 32767 }; return 2147483647 }()
+		cge := xaAirOptLoopEmit(
+			alTail(su),
+			"lv_s1",
+			"b1",
+			"l.ge",
+			[]any{alHead(su), []any{alSym("imm-i"), lo}},
+			fx,
+		)
+		cle := xaAirOptLoopEmit(
+			alTail(cge),
+			"lv_s2",
+			"b1",
+			"l.le",
+			[]any{alHead(su), []any{alSym("imm-i"), hi}},
+			fx,
+		)
+		return []any{alHead(su), alCons(alHead(cge), alCons(alHead(cle), conds)), alTail(cle)}
 	} else {
-		msc := xaAirOptLoopMat(nth(0, scInfo), lp, fx, am, ms, 0)
-		if (msc == nil) {
-			return nil
-		} else if alEqual(ety, "f32") {
-			f32s := xaAirOptLoopEmit(alTail(msc), "lv_sf", "f32", "l.cvt.f32.f64", []any{alHead(msc)}, fx)
-			f64b := xaAirOptLoopEmit(alTail(f32s), "lv_sb", "f64", "l.cvt.f64.f32", []any{alHead(f32s)}, fx)
-			ceq := xaAirOptLoopEmit(
-				alTail(f64b),
-				"lv_se",
-				"b1",
-				"l.fcmp",
-				[]any{[]any{alSym("imm-sym"), "oeq"}, alHead(f64b), alHead(msc)},
-				fx,
-			)
-			vsc := xaAirOptLoopEmit(
-				alTail(ceq),
-				"lv_vs",
-				vty,
-				"v.broadcast",
-				[]any{[]any{alSym("imm-type"), vty}, alHead(f32s)},
-				fx,
-			)
-			return []any{alHead(vsc), alCons(alHead(ceq), conds), alTail(vsc)}
-		} else if alEqual(ety, "i32") {
-			tagP := nth(1, scInfo)
-			su := func() any {
-				if alTruthy(tagP) {
-					return xaAirOptLoopEmit(
-						alTail(msc),
-						"lv_su",
-						"i64",
-						"l.sar",
-						[]any{alHead(msc), []any{alSym("imm-i"), 3}},
-						fx,
-					)
-				} else {
-					return msc
-				}
-			}()
-			mulP := (alEq(alHead(expr), alSym("bin")) && alEqual(nth(1, expr), "v.mul"))
-			lo := func() any { if alTruthy(mulP) { return -32768 }; return -2147483648 }()
-			hi := func() any { if alTruthy(mulP) { return 32767 }; return 2147483647 }()
-			cge := xaAirOptLoopEmit(
-				alTail(su),
-				"lv_s1",
-				"b1",
-				"l.ge",
-				[]any{alHead(su), []any{alSym("imm-i"), lo}},
-				fx,
-			)
-			cle := xaAirOptLoopEmit(
-				alTail(cge),
-				"lv_s2",
-				"b1",
-				"l.le",
-				[]any{alHead(su), []any{alSym("imm-i"), hi}},
-				fx,
-			)
-			vsc := xaAirOptLoopEmit(
-				alTail(cle),
-				"lv_vs",
-				vty,
-				"v.broadcast",
-				[]any{[]any{alSym("imm-type"), vty}, alHead(su)},
-				fx,
-			)
-			return []any{alHead(vsc), alCons(alHead(cge), alCons(alHead(cle), conds)), alTail(vsc)}
-		} else {
-			vsc := xaAirOptLoopEmit(
-				alTail(msc),
-				"lv_vs",
-				vty,
-				"v.broadcast",
-				[]any{[]any{alSym("imm-type"), vty}, alHead(msc)},
-				fx,
-			)
-			return []any{alHead(vsc), conds, alTail(vsc)}
-		}
+		return []any{alHead(msc), conds, alTail(msc)}
 	}
 }
 
@@ -2725,48 +2723,73 @@ func xaAirOptLvMapOvfExit(veNm any, lp any, dps any, ovfKind any, fx any, taken 
 	)
 }
 
-// Second half of xa-air-opt-lv-emit-map: a dual-width `f64` map (xa-air-opt-lv-map-w4-p) goes to
+// Second half of xa-air-opt-lv-emit-map: a map that also runs on 256-bit vectors (xa-air-opt-lv-map-wide) goes to
 // xa-air-opt-lv-emit-map-dual; otherwise broadcasts any scalar operand and builds `vhdr`, `vbody`, optional `vexit`, and
 // `dblk`.
 func xaAirOptLvEmitMapBuild(fn any, fx any, lp any, iv any, spec any, dk any, pr any, mdst any, msrcs any, conds any, ms any) any {
-	if alTruthy(xaAirOptLvMapW4P(spec)) {
+	if (xaAirOptLvMapWide(spec) > 0) {
 		return xaAirOptLvEmitMapDual(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
 	} else {
 		return xaAirOptLvEmitMapW2(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
 	}
 }
 
-// True when an `f64` map expression also runs 4 lanes per vector: an elementwise or scalar-broadcast add, sub, mul or
-// div, or an axpy (`min`/`max` keep the 2-lane form).
-func xaAirOptLvMapW4P(spec any) any {
+// Lanes of the 256-bit arm of a family 3 map, or 0 for a 128-bit-only map: every lane of the vector op must be exactly
+// the scalar op and have a register-resident AVX2 form (xa-be-x64-v-binop-opc). `f64` takes 4 lanes for an add, sub,
+// mul, div or axpy (`min`/`max` keep the 2-lane form), `f32` 8 lanes for an add or mul (vaddps / vmulps, each lane
+// correctly rounded like the scalar op it replaces), `i64` 4 lanes for a wrapping add, xor or or, and `i32` 8 or `i8`
+// 32 lanes for an xor or or. An `i32` add, sub or mul, whose overflow tracking needs per-lane AND and SUB forms, keeps
+// the 128-bit loop.
+func xaAirOptLvMapWide(spec any) any {
+	ety := alVecRef(spec, 0)
 	expr := alVecRef(spec, 7)
 	vop := func() any { if alEq(alHead(expr), alSym("bin")) { return nth(1, expr) }; return "" }()
-	return (alEqual(alVecRef(spec, 0), "f64") &&
-		(alEq(alHead(expr), alSym("axpy")) ||
+	bitsP := (alEqual(vop, "v.xor") || alEqual(vop, "v.or"))
+	if alEqual(ety, "f64") {
+		if (alEq(alHead(expr), alSym("axpy")) ||
 			alEqual(vop, "v.add") ||
 			alEqual(vop, "v.sub") ||
 			alEqual(vop, "v.mul") ||
-			alEqual(vop, "v.div")))
-}
-
-// Loop-invariant scalar operand of a map expression (the axpy multiplier or a `('sc op _)` leaf), or nil.
-func xaAirOptLvMapScOp(expr any) any {
-	if alEq(alHead(expr), alSym("axpy")) {
-		return nth(3, expr)
-	} else if alEq(alHead(nth(2, expr)), alSym("sc")) {
-		return nth(1, nth(2, expr))
-	} else if alEq(alHead(nth(3, expr)), alSym("sc")) {
-		return nth(1, nth(3, expr))
+			alEqual(vop, "v.div")) {
+			return 4
+		} else {
+			return 0
+		}
+	} else if alEqual(ety, "f32") {
+		if (alEqual(vop, "v.add") || alEqual(vop, "v.mul")) {
+			return 8
+		} else {
+			return 0
+		}
+	} else if alEqual(ety, "i64") {
+		if (alTruthy(bitsP) || alEqual(vop, "v.add")) {
+			return 4
+		} else {
+			return 0
+		}
+	} else if alEqual(ety, "i32") {
+		if alTruthy(bitsP) {
+			return 8
+		} else {
+			return 0
+		}
+	} else if alEqual(ety, "i8") {
+		if alTruthy(bitsP) {
+			return 32
+		} else {
+			return 0
+		}
 	} else {
-		return nil
+		return 0
 	}
 }
 
-// One arm of a dual-width `f64` map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper`
-// block `vz-nm` when given), a preheader `pre-nm` broadcasting the materialized scalar `msc` (nil: none) at that width,
-// and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken hvars).
+// One arm of a dual-width map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper` block
+// `vz-nm` when given), a preheader `pre-nm` broadcasting the prepared scalar `msc` (nil: none, see
+// xa-air-opt-lv-map-sc-val) at that width, and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken
+// hvars).
 func xaAirOptLvMapArm(fx any, lp any, iv any, spec any, w int64, lim any, msc any, mdst any, msrcs any, preNm any, vbNm any, vzNm any, vhArgs any, taken any) any {
-	vty := []any{alSym("vec"), "f64", w}
+	vty := []any{alSym("vec"), alVecRef(spec, 0), w}
 	vh := xaAirOptLvMkVhdr(lp, iv, fx, lim, nil, vbNm, nil, taken)
 	bc := func() any {
 		if (msc == nil) {
@@ -2826,26 +2849,27 @@ func xaAirOptLvMapArm(fx any, lp any, iv any, spec any, w int64, lim any, msc an
 	}
 }
 
-// Dual-width elementwise `f64` map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
-// materializes the scalar operand once and the 4-lane limit L - 4 step (exact: the 2-lane conditions give L >= 2 step
-// >= 0), then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the 4-lane loop (its broadcast in its own preheader,
-// exit through `v.zeroupper`) or the 2-lane loop; both leave at most 3 or 1 iterations to the original scalar loop.
-// Returns (new-fn . (vh2-name vh4-name)) or nil.
+// Dual-width elementwise map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
+// prepares the scalar operand once (xa-air-opt-lv-map-sc-val, its guards joining the dispatch conditions) and the wide
+// limit L - W step for the W = xa-air-opt-lv-map-wide lanes (exact: the 128-bit conditions give L >= W/2 step >= 0),
+// then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the W-lane loop (its broadcast in its own preheader, exit
+// through `v.zeroupper`) or the 128-bit loop; both leave fewer than one vector of iterations to the original scalar
+// loop. Returns (new-fn . (vh2-name vh4-name)) or nil.
 func xaAirOptLvEmitMapDual(fn any, fx any, lp any, iv any, spec any, dk any, pr any, mdst any, msrcs any, conds any, ms any) any {
-	sc := xaAirOptLvMapScOp(alVecRef(spec, 7))
-	msc := func() any { if (sc == nil) { return alCons(nil, ms) }; return xaAirOptLoopMat(sc, lp, fx, alVecRef(dk, 2), ms, 0) }()
-	if (msc == nil) {
+	scv := xaAirOptLvMapScVal(alVecRef(spec, 0), alVecRef(spec, 7), lp, fx, alVecRef(dk, 2), conds, ms)
+	wide := xaAirOptLvMapWide(spec)
+	if (scv == nil) {
 		return nil
 	} else {
 		l4 := xaAirOptLoopEmit(
-			alTail(msc),
+			nth(2, scv),
 			"lv_v4",
 			"i64",
 			"l.sub",
-			[]any{alVecRef(pr, 2), []any{alSym("imm-i"), alWrap((4 * alVecRef(iv, 5)))}},
+			[]any{alVecRef(pr, 2), []any{alSym("imm-i"), alWrap((wide * alVecRef(iv, 5)))}},
 			fx,
 		)
-		all := xaAirOptLoopAll(conds, alTail(l4), fx)
+		all := xaAirOptLoopAll(nth(1, scv), alTail(l4), fx)
 		nm := xaAirOptLvUDualNames(lp, fx, alVecRef(alTail(all), 1))
 		dps := xaAirOptLoopParamVars(alVecRef(dk, 1), nil)
 		pwfIdx := alVecRef(spec, 6)
@@ -2855,9 +2879,9 @@ func xaAirOptLvEmitMapDual(fn any, fx any, lp any, iv any, spec any, dk any, pr 
 			lp,
 			iv,
 			spec,
-			2,
+			alVecRef(spec, 3),
 			alVecRef(pr, 1),
-			alHead(msc),
+			nth(0, scv),
 			mdst,
 			msrcs,
 			alVecRef(nm, 3),
@@ -2871,9 +2895,9 @@ func xaAirOptLvEmitMapDual(fn any, fx any, lp any, iv any, spec any, dk any, pr 
 			lp,
 			iv,
 			spec,
-			4,
+			wide,
 			alHead(l4),
-			alHead(msc),
+			nth(0, scv),
 			mdst,
 			msrcs,
 			alVecRef(nm, 2),

@@ -1516,8 +1516,9 @@
 (def xa-be-x64-v-bytes (vty)
   (if (and (pairp vty) (eq (car vty) 'vec)) (nth 3 (xa-be-x64-vec-info vty)) 0))
 
-;; Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
-;; for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
+;; Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2; the bitwise `v.or` /
+;; integer-lane `v.xor` are vpor / vpxor for every lane width) and 2-address SSE2/SSE for 16-byte vectors; nil for a
+;; lane type without a native form (the lane-emulation lowering handles it).
 (def xa-be-x64-v-binop-opc (opstr ety tb)
   (cond
     ((fx= tb 32)
@@ -1531,6 +1532,7 @@
        ((equal opstr "v.cmpeq") (cond ((equal ety "i8") 131) ((equal ety "f64") 'vcmpeqpd) (t nil)))
        ((equal opstr "v.cmpgt") (cond ((equal ety "i8") 'vpcmpgtb) ((equal ety "i32") 'vpcmpgtd) ((equal ety "f64") 'vcmpgtpd) (t nil)))
        ((equal opstr "v.or") 174)
+       ((equal opstr "v.xor") (if (xa-be-x64-v-float-p ety) nil 113))
        (t nil)))
     ((fx= tb 16) (xa-be-x64-v-binop-opc-16 opstr ety))
     (t nil)))
@@ -1599,8 +1601,10 @@
 
 ;; Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
 ;; vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
-;; destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
-;; pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+;; destination register itself) and 32-byte i32/i64 splats `movq xmm, gpr` (a spilled scalar or literal through r11)
+;; then vbroadcastss/vbroadcastsd, which copy the low lane bits unchanged; a 16-byte i8 splat multiplies the low byte by
+;; 0x01010101 in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil
+;; (xa-be-x64-wide-bcast-bad-p mirrors the 32-byte cases).
 (def xa-be-x64-v-fast-broadcast (src-op d0-xloc d0-ty loc-map vmap fr st)
   (let* ((vi (xa-be-x64-vec-info d0-ty))
          (ety (nth 0 vi))
@@ -1640,16 +1644,17 @@
       ((and (fx= tb 32) (equal ety "i8"))
        (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
          (if (fx< sg 0) nil (->> st (xa-be-x64-emit (list 79 dx sg)) (xa-be-x64-emit (list 133 dx dx))))))
-      ((and (fx= tb 32) (equal ety "i32"))
-       (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr)))
+      ((and (fx= tb 32) (or (equal ety "i32") (equal ety "i64")))
+       (let ((sg (xa-be-x64-sel-op-gpr src-op loc-map vmap fr))
+             (bop (if (equal ety "i32") 166 165)))
          (cond
            ((fx>= sg 0)
-            (->> st (xa-be-x64-emit (list 79 dx sg)) (xa-be-x64-emit (list 166 dx dx))))
+            (->> st (xa-be-x64-emit (list 79 dx sg)) (xa-be-x64-emit (list bop dx dx))))
            ((or (eq tag 'var) (eq tag 'imm-i))
             (->> st
               (xa-be-x64-load-op-gpr src-op 11 loc-map vmap fr nil nil)
               (xa-be-x64-emit (list 79 dx 11))
-              (xa-be-x64-emit (list 166 dx dx))))
+              (xa-be-x64-emit (list bop dx dx))))
            (t nil))))
       ((fx= tb 16) (xa-be-x64-v-fast-broadcast-16 ety src-op dx loc-map vmap fr st))
       (t nil))))

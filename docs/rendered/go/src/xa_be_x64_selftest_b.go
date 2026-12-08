@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 77 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 78 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2863,7 +2863,7 @@ func xaBeX64StAvx2FormsOk(cs any) any {
 // and store, a 128-bit load and a 256-bit `i64` broadcast.
 // local
 func xaBeX64StAvx2AllocSrc() any {
-	return "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (ret))))"
+	return "(air-module avx2_alloc (attrs privileged)\n     (func t_al ((p ptr) (q ptr) (o i64) (k f64)) -> ()\n       (attrs (effects read write) noguard)\n       (block b0 ((p ptr) (q ptr) (o i64) (k f64))\n         (= (a (vec f64 4)) (v.load (type (vec f64 4)) p o))\n         (= (b (vec f64 4)) (v.broadcast (type (vec f64 4)) k))\n         (= (c (vec f64 4)) (v.add a b))\n         (v.store (type (vec f64 4)) q o c)\n         (= (h (vec f64 2)) (v.load (type (vec f64 2)) p o))\n         (= (n (vec f64 4)) (v.min a c))\n         (= (m (vec i64 4)) (v.broadcast (type (vec i64 4)) o))\n         (= (g (vec i8 32)) (v.broadcast (type (vec i8 32)) o))\n         (= (e (vec f32 8)) (v.broadcast (type (vec f32 8)) (f 1.5)))\n         (ret))))"
 }
 
 // Name -> vreg id map giving the names of `ns` the ids i, i + 1, ... in order.
@@ -2876,8 +2876,8 @@ func xaBeX64StAvx2Vmap(ns any, i int64, m any) any {
 	}
 }
 
-// Location map (vreg id -> location) of the fixture's values p q o k a b c h n (ids 0..8) from `locs`, nil entries
-// left unallocated.
+// Location map (vreg id -> location) of the fixture's values p q o k a b c h n m g e (ids 0..11) from `locs`, nil
+// entries left unallocated.
 // local
 func xaBeX64StAvx2Locs(locs any, i int64, m any) any {
 	if (locs == nil) {
@@ -2889,33 +2889,61 @@ func xaBeX64StAvx2Locs(locs any, i int64, m any) any {
 	}
 }
 
-// Which fixture instructions (indexes 0..5) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
+// Which fixture instructions (indexes 0..8) xa-be-x64-wide-inst-bad-p reports under the locations `locs`, as a list
 // of booleans.
 // local
 func xaBeX64StAvx2Bad(insts any, valtbl any, vmap any, locs any) any {
-	lm := xaBeX64StAvx2Locs(locs, 0, map[any]any{})
-	return []any{
-		xaBeX64WideInstBadP(alVecRef(insts, 0), valtbl, vmap, lm),
-		xaBeX64WideInstBadP(alVecRef(insts, 1), valtbl, vmap, lm),
-		xaBeX64WideInstBadP(alVecRef(insts, 2), valtbl, vmap, lm),
-		xaBeX64WideInstBadP(alVecRef(insts, 3), valtbl, vmap, lm),
-		xaBeX64WideInstBadP(alVecRef(insts, 4), valtbl, vmap, lm),
-		xaBeX64WideInstBadP(alVecRef(insts, 5), valtbl, vmap, lm),
+	return xaBeX64StAvx2BadGo(insts, valtbl, vmap, xaBeX64StAvx2Locs(locs, 0, map[any]any{}), 8, nil)
+}
+
+// Reports of fixture instructions 0..k under the location map `lm`, consed onto `acc` in index order.
+// local
+func xaBeX64StAvx2BadGo(insts any, valtbl any, vmap any, lm any, k int64, acc any) any {
+	if (k < 0) {
+		return acc
+	} else {
+		return xaBeX64StAvx2BadGo(
+			insts,
+			valtbl,
+			vmap,
+			lm,
+			alWrap((k - 1)),
+			alCons(xaBeX64WideInstBadP(alVecRef(insts, k), valtbl, vmap, lm), acc),
+		)
 	}
 }
 
 // Synthetic-allocation checks of the AVX2 dual-width fallback test (xa-be-x64-wide-inst-bad-p): with everything in
-// registers only the integer broadcast (no dual-width arm emits one) is reported; a load whose base and offset both
-// sit in stack slots is reported while one spilled address operand (loaded into r11) is not; a spilled 256-bit result
-// or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the failure list.
+// registers only the 256-bit min (no dual-width arm emits one) and the `f32` splat of a literal are reported; a load
+// whose base and offset both sit in stack slots is reported while one spilled address operand (loaded into r11) is
+// not; an `i64` splat lowers from a register or a slot (through r11) but a `u8` splat only from a register; a spilled
+// 256-bit result or operand and an unallocated stored value are reported; a 128-bit load never is. Returns the
+// failure list.
 // local
 func xaBeX64StAvx2Unlowered() any {
 	pr := xaAirParseStr(xaBeX64StAvx2AllocSrc())
 	fn := func() any { if alTruthy(alHead(pr)) { return alHead(xaAirModFuncs(alTail(pr))) }; return nil }()
 	insts := func() any { if (fn == nil) { return nil }; return xaAirBlkInsts(alVecRef(xaAirFnBlocks(fn), 0)) }()
 	vt := func() any { if (fn == nil) { return nil }; return xaAirFnValtbl(fn) }()
-	vm := xaBeX64StAvx2Vmap([]any{"p", "q", "o", "k", "a", "b", "c", "h", "n"}, 0, map[any]any{})
-	rs := []any{"rdi", "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"}
+	vm := xaBeX64StAvx2Vmap(
+		[]any{"p", "q", "o", "k", "a", "b", "c", "h", "n", "m", "g", "e"},
+		0,
+		map[any]any{},
+	)
+	rs := []any{
+		"rdi",
+		"rsi",
+		"rdx",
+		"xmm0",
+		"xmm1",
+		"xmm2",
+		"xmm3",
+		"xmm4",
+		"xmm5",
+		"xmm6",
+		"xmm7",
+		"xmm8",
+	}
 	sl0 := []any{alSym("raw-slot"), 0}
 	sl1 := []any{alSym("raw-slot"), 1}
 	sl2 := []any{alSym("raw-slot"), 2, alSym("simd")}
@@ -2924,14 +2952,14 @@ func xaBeX64StAvx2Unlowered() any {
 	} else {
 		__th_1 := nil
 		__th_2 := alCons(func() any { if alTruthy(xaBeX64StAvx2FormsOk(xaBeX64StAvx2Forms())) { return nil }; return []any{alSym("avx2-mem-forms")} }(), __th_1)
-		__th_3 := alCons(func() any { if alEqual(xaBeX64StAvx2Bad(insts, vt, vm, rs), []any{nil, nil, nil, nil, nil, true}) { return nil }; return []any{alSym("avx2-alloc-regs")} }(), __th_2)
+		__th_3 := alCons(func() any { if alEqual(xaBeX64StAvx2Bad(insts, vt, vm, rs), []any{nil, nil, nil, nil, nil, true, nil, nil, true}) { return nil }; return []any{alSym("avx2-alloc-regs")} }(), __th_2)
 		__th_4 := alCons(func() any {
 			if alEqual(xaBeX64StAvx2Bad(
 				insts,
 				vt,
 				vm,
-				[]any{sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"},
-			), []any{true, nil, nil, nil, nil, true}) {
+				[]any{sl0, "rsi", sl1, "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"},
+			), []any{true, nil, nil, nil, nil, true, nil, true, true}) {
 				return nil
 			} else {
 				return []any{alSym("avx2-alloc-both-spilled")}
@@ -2942,8 +2970,8 @@ func xaBeX64StAvx2Unlowered() any {
 				insts,
 				vt,
 				vm,
-				[]any{sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5"},
-			), []any{nil, nil, nil, nil, nil, true}) {
+				[]any{sl0, "rsi", "rdx", "xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"},
+			), []any{nil, nil, nil, nil, nil, true, nil, nil, true}) {
 				return nil
 			} else {
 				return []any{alSym("avx2-alloc-base-spilled")}
@@ -2954,8 +2982,8 @@ func xaBeX64StAvx2Unlowered() any {
 				insts,
 				vt,
 				vm,
-				[]any{"rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", nil, "xmm4", "xmm5"},
-			), []any{true, nil, true, true, nil, true}) {
+				[]any{"rdi", "rsi", "rdx", "xmm0", sl2, "xmm2", nil, "xmm4", "xmm5", "xmm6", "xmm7", "xmm8"},
+			), []any{true, nil, true, true, nil, true, nil, nil, true}) {
 				return nil
 			} else {
 				return []any{alSym("avx2-alloc-vector-spilled")}

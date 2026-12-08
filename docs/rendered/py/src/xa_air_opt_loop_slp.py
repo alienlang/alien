@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -658,18 +658,9 @@ def xa_air_opt_lv_u_noflags(fs, ms, fx, conds):
     if (fs is None):
         return cons(conds, ms)
     else:
-        z = xa_air_opt_loop_zexts(fs, ms, fx, None)
-        o = xa_air_opt_lv_u_ors(tail(head(z)), head(head(z)), tail(z), fx)
+        o = xa_air_opt_loop_fold("l.or", fs, ms, fx)
         e = xa_air_opt_loop_emit(tail(o), "lv_nf", "b1", "l.eq", [head(o), [sym("imm-i"), 0]], fx)
         return cons(cons(head(e), conds), tail(e))
-
-# Bitwise or of `i64` operands onto an accumulator operand: returns (operand . state).
-def xa_air_opt_lv_u_ors(zs, acc, ms, fx):
-    if (zs is None):
-        return cons(acc, ms)
-    else:
-        e = xa_air_opt_loop_emit(ms, "lv_or", "i64", "l.or", [acc, head(zs)], fx)
-        return xa_air_opt_lv_u_ors(tail(zs), head(e), tail(e), fx)
 
 # Structural key of main-arm operand `a`: immediates as is, outside values and parameters by name, pure ops and
 # length words of the main arm as (op keys...), anything else by name. Equal keys compute equal values (the ops are
@@ -1834,9 +1825,9 @@ def xa_air_opt_lv_u_fold(its, adds, acc):
         return xa_air_opt_lv_u_fold(tail(its), (adds if (ak is None) else map_put(adds, nth(0, head(xa_air_inst_dsts(ins))), ak)), cons(ni, acc))
 
 # Vector-loop body block: the SLP form of the codegen walk `wc` under `plan` at `w` lanes per vector (kept integer
-# items, sub-group vector values, stores) or, with no plan, every renamed trace item; then the jump to the vector
-# header `vh` with the renamed latch arguments, or, for a single-latch plan ('s), the header values with the IV
-# advanced by `u` steps. Returns (block . taken) or nil.
+# items, sub-group vector values, stores, then the kept items only the latch uses, xa-air-opt-lv-u-sink) or, with no
+# plan, every renamed trace item; then the jump to the vector header `vh` with the renamed latch arguments, or, for a
+# single-latch plan ('s), the header values with the IV advanced by `u` steps. Returns (block . taken) or nil.
 def xa_air_opt_lv_u_body(vb_nm, vh, wc, plan, cx, bm, iv, w: int):
     fx = cx[1]
     ms = (
@@ -1857,7 +1848,105 @@ def xa_air_opt_lv_u_body(vb_nm, vh, wc, plan, cx, bm, iv, w: int):
     elif (ms2 is None):
         return None
     else:
-        return cons(xa_air_mk_blk(-1, vb_nm, None, xa_air_list_to_vec(reverse(ms2[0])), term, None), ms2[1])
+        return cons(
+            xa_air_mk_blk(
+                -1,
+                vb_nm,
+                None,
+                xa_air_list_to_vec(xa_air_opt_lv_u_sink(reverse(ms2[0]), args)),
+                term,
+                None
+            ),
+            ms2[1]
+        )
+
+# SLP body instructions `insts` (in order) with every pure integer instruction whose results only the latch jump
+# arguments `jargs` or other such instructions use (the trace's IV increment and its re-tagging, typically) moved, in
+# order, behind all the others. The next IV value then becomes live only after the last vector access that reads the
+# current one, so the allocator updates the IV register in place instead of copying a second register on the back
+# edge. Moving pure, single-block, trap-free values later keeps every definition before its uses.
+def xa_air_opt_lv_u_sink(insts, jargs):
+    lat = xa_air_opt_lv_u_sink_scan(reverse(insts), xa_air_opt_lv_u_sink_names(jargs, {}), {}, {})
+    if al_num_eq(al_len(lat), 0):
+        return insts
+    else:
+        return append(
+            xa_air_opt_lv_u_sink_pick(insts, lat, None, None),
+            xa_air_opt_lv_u_sink_pick(insts, lat, True, None)
+        )
+
+# The map `m` with the variable names among operands `as` added.
+def xa_air_opt_lv_u_sink_names(as_, m):
+    if (as_ is None):
+        return m
+    elif al_truthy(xa_air_opt_licm_var_p(head(as_))):
+        return xa_air_opt_lv_u_sink_names(tail(as_), map_put(m, nth(1, head(as_)), True))
+    else:
+        return xa_air_opt_lv_u_sink_names(tail(as_), m)
+
+# Backward scan of xa-air-opt-lv-u-sink over the reversed instructions `rv`: `luse` holds the names the latch jump or a
+# latch-only instruction reads, `nuse` the names any other instruction reads. An instruction is latch-only when it is a
+# movable integer op (xa-air-opt-lv-u-sink-op-p) whose destinations some latch use reads and no other use does.
+# Returns the map of the latch-only instructions' first destination names.
+def xa_air_opt_lv_u_sink_scan(rv, luse, nuse, lat):
+    if (rv is None):
+        return lat
+    else:
+        ins = head(rv)
+        ds = xa_air_inst_dsts(ins)
+        nm = (nth(0, head(ds)) if pairp(ds) else None)
+        ok = (
+            (
+                (
+                    (
+                        xa_air_opt_lv_u_sink_op_p(xa_air_opt_licm_opstr(xa_air_inst_op(ins)))
+                        if (not (nm in nuse))
+                        else None
+                    )
+                    if (nm in luse)
+                    else None
+                )
+                if (tail(ds) is None)
+                else None
+            )
+            if stringp(nm)
+            else None
+        )
+        if al_truthy(ok):
+            return xa_air_opt_lv_u_sink_scan(tail(rv), xa_air_opt_lv_u_sink_names(xa_air_inst_args(ins), luse), nuse, map_put(lat, nm, True))
+        else:
+            return xa_air_opt_lv_u_sink_scan(tail(rv), luse, xa_air_opt_lv_u_sink_names(xa_air_inst_args(ins), nuse), lat)
+
+# True for the pure, trap-free integer ops an SLP body may move toward its latch.
+def xa_air_opt_lv_u_sink_op_p(op):
+    return (
+        al_equal(op, "l.add") or
+        (
+            al_equal(op, "l.sub") or
+            (
+                al_equal(op, "l.shl") or
+                (
+                    al_equal(op, "l.sar") or
+                    (
+                        al_equal(op, "l.and") or
+                        (
+                            al_equal(op, "l.or") or
+                            (al_equal(op, "l.xor") or (al_equal(op, "l.fix.word") or al_equal(op, "l.val.bits")))
+                        )
+                    )
+                )
+            )
+        )
+    )
+
+# Instructions of `insts` in order whose first destination is (`moved` true) or is not (`moved` nil) in `lat`.
+def xa_air_opt_lv_u_sink_pick(insts, lat, moved, acc):
+    if (insts is None):
+        return reverse(acc)
+    else:
+        ds = xa_air_inst_dsts(head(insts))
+        in_p = (pairp(ds) and al_bool((nth(0, head(ds)) in lat)))
+        return xa_air_opt_lv_u_sink_pick(tail(insts), lat, moved, (cons(head(insts), acc) if al_eq((True if al_truthy(in_p) else None), moved) else acc))
 
 # First dispatch stage of a trace or SLP rewrite: X0 (the IV's raw entry bits), L0 (the materialized guard limit),
 # XL = L0 - k by a flag-free `l.sub.ovf`, and the branch to the second stage when XL did not wrap and at least `m`
@@ -2259,15 +2348,46 @@ def xa_air_opt_lv_u_slp(fn, fx, lp, iv, dk, cx, plan, wa, plan4):
         else:
             return r
 
-# The plan of a two-latch trace when it also runs 4 lanes per vector (`f64` lanes, every lane group a multiple of 4
-# lanes, so a 256-bit sub-group never straddles two groups), else nil.
+# The plan of a two-latch trace when it also runs 4 lanes per vector (lanes with a 256-bit form for every value-tree
+# op, xa-air-opt-lv-w4-ety-p, and every lane group a multiple of 4 lanes, so a 256-bit sub-group never straddles two
+# groups), else nil.
 def xa_air_opt_lv_w4_plan(plan):
     if ((not (plan is None)) and
-        al_equal(plan[0], "f64") and
+        al_truthy(xa_air_opt_lv_w4_ety_p(plan[0], plan[2])) and
         al_truthy(xa_air_opt_lv_w4_gs_p(plan[2]))):
         return plan
     else:
         return None
+
+# True when lane groups `gs` of element type `ety` have a register-resident 256-bit form for every value-tree op: any
+# `f64` tree (vaddpd / vsubpd / vmulpd / vdivpd / vsqrtpd), or `i64` trees whose ops are all adds, xors or ors
+# (vpaddq / vpxor / vpor, each lane exactly the wrapping scalar op; AVX2 has no 4-lane 64-bit multiply, and the
+# 256-bit `i64` sub and and forms are not lowered).
+def xa_air_opt_lv_w4_ety_p(ety, gs):
+    if al_equal(ety, "f64"):
+        return True
+    elif al_equal(ety, "i64"):
+        return xa_air_opt_lv_w4_ops_p(xa_air_opt_lv_ms_trees(gs, None))
+    else:
+        return None
+
+# True when every op node of the value trees in worklist `wl` is an add, xor or or (no unary node).
+def xa_air_opt_lv_w4_ops_p(wl):
+    if (wl is None):
+        return True
+    elif (head(wl) is None):
+        return xa_air_opt_lv_w4_ops_p(tail(wl))
+    elif al_eq(head(head(wl)), sym("o")):
+        op = nth(1, head(wl))
+        return (
+            xa_air_opt_lv_w4_ops_p(cons(nth(2, head(wl)), cons(nth(3, head(wl)), tail(wl))))
+            if (al_equal(op, "v.add") or al_equal(op, "v.xor") or al_equal(op, "v.or"))
+            else None
+        )
+    elif al_eq(head(head(wl)), sym("u")):
+        return None
+    else:
+        return xa_air_opt_lv_w4_ops_p(tail(wl))
 
 # True when every lane group of `gs` holds a multiple of 4 lanes.
 def xa_air_opt_lv_w4_gs_p(gs):
@@ -2532,9 +2652,9 @@ def xa_air_opt_lv_s_plan(ws, cx, c: int, u: int):
 
 # Attempts the iteration-lane SLP rewrite of a canonical single-latch loop (`lp`, `iv`) the other families miss
 # (offset indices, deeper `+ - * /` and `f64` sqrt trees, in-place maps): two iterations per 128-bit vector iteration
-# under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]; an `f64` plan whose alias
-# screen also holds for four iterations per vector adds the dual-width 256-bit arm (xa-air-opt-lv-u-dual). Returns
-# (new-fn . vhdr-name) or nil.
+# under the guard `X <= L - 2 step`, checks left in the body hoisted over [X0, XL + step]; a plan with 256-bit lane
+# ops (xa-air-opt-lv-w4-ety-p: `f64`, or `i64` adds / xors / ors and fills) whose alias screen also holds for four
+# iterations per vector adds the dual-width 256-bit arm (xa-air-opt-lv-u-dual). Returns (new-fn . vhdr-name) or nil.
 def xa_air_opt_lv_s_try(fn, fx, lp, iv):
     c = iv[5]
     wa = (xa_air_opt_lv_u_run(lp, iv, fx, {}, {}) if al_eq(iv[8], sym("add")) else None)
@@ -2569,7 +2689,7 @@ def xa_air_opt_lv_s_try(fn, fx, lp, iv):
         )
         plan4 = (
             xa_air_opt_lv_s_plan(wa, cx, c, 4)
-            if ((not (plan is None)) and al_equal(plan[0], "f64"))
+            if ((not (plan is None)) and al_truthy(xa_air_opt_lv_w4_ety_p(plan[0], plan[2])))
             else None
         )
         if (plan is None):

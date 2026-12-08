@@ -2067,8 +2067,9 @@ pub fn xa_be_x64_v_bytes(vty: Val) -> Val {
     }
 }
 
-/// Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
-/// for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
+/// Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2; the bitwise `v.or` /
+/// integer-lane `v.xor` are vpor / vpxor for every lane width) and 2-address SSE2/SSE for 16-byte vectors; nil for a
+/// lane type without a native form (the lane-emulation lowering handles it).
 pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
     if (tb == 32) {
         if (opstr == "v.add") {
@@ -2125,6 +2126,12 @@ pub fn xa_be_x64_v_binop_opc(opstr: Val, ety: Val, tb: Val) -> Val {
             }
         } else if (opstr == "v.or") {
             174
+        } else if (opstr == "v.xor") {
+            if al_truthy(&(xa_be_x64_v_float_p(ety))) {
+                None
+            } else {
+                113
+            }
         } else {
             None
         }
@@ -2228,8 +2235,10 @@ pub fn xa_be_x64_v_fast_fma(args: Val, d0_xloc: Val, d0_ty: Val, loc_map: Val, v
 
 /// Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
 /// vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
-/// destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
-/// pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+/// destination register itself) and 32-byte i32/i64 splats `movq xmm, gpr` (a spilled scalar or literal through r11)
+/// then vbroadcastss/vbroadcastsd, which copy the low lane bits unchanged; a 16-byte i8 splat multiplies the low byte by
+/// 0x01010101 in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil
+/// (xa-be-x64-wide-bcast-bad-p mirrors the 32-byte cases).
 pub fn xa_be_x64_v_fast_broadcast(src_op: Val, d0_xloc: Val, d0_ty: Val, loc_map: Val, vmap: Val, fr: Val, st: Val) -> Val {
     let vi = xa_be_x64_vec_info(d0_ty);
     let ety = nth(0, vi);
@@ -2282,17 +2291,18 @@ pub fn xa_be_x64_v_fast_broadcast(src_op: Val, d0_xloc: Val, d0_ty: Val, loc_map
             let __th_2 = xa_be_x64_emit(vec![79, dx, sg], __th_1);
             xa_be_x64_emit(vec![133, dx, dx], __th_2)
         }
-    } else if ((tb == 32) && (ety == "i32")) {
+    } else if ((tb == 32) && ((ety == "i32") || (ety == "i64"))) {
         let sg = xa_be_x64_sel_op_gpr(src_op, loc_map, vmap, fr);
+        let bop = (if (ety == "i32") { 166 } else { 165 });
         if (sg >= 0) {
             let __th_1 = st;
             let __th_2 = xa_be_x64_emit(vec![79, dx, sg], __th_1);
-            xa_be_x64_emit(vec![166, dx, dx], __th_2)
+            xa_be_x64_emit(vec![bop, dx, dx], __th_2)
         } else if (al_eq(tag, sym("var")) || al_eq(tag, sym("imm-i"))) {
             let __th_1 = st;
             let __th_2 = xa_be_x64_load_op_gpr(src_op, 11, loc_map, vmap, fr, None, None, __th_1);
             let __th_3 = xa_be_x64_emit(vec![79, dx, 11], __th_2);
-            xa_be_x64_emit(vec![166, dx, dx], __th_3)
+            xa_be_x64_emit(vec![bop, dx, dx], __th_3)
         } else {
             None
         }

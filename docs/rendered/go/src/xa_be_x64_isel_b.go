@@ -2347,8 +2347,9 @@ func xaBeX64VBytes(vty any) any {
 	}
 }
 
-// Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2) and 2-address SSE2/SSE
-// for 16-byte vectors; nil for a lane type without a native form (the lane-emulation lowering handles it).
+// Opcode of a register-resident vector binop: 3-operand VEX for 32-byte vectors (AVX/AVX2; the bitwise `v.or` /
+// integer-lane `v.xor` are vpor / vpxor for every lane width) and 2-address SSE2/SSE for 16-byte vectors; nil for a
+// lane type without a native form (the lane-emulation lowering handles it).
 func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 	if (tb == 32) {
 		if alEqual(opstr, "v.add") {
@@ -2405,6 +2406,12 @@ func xaBeX64VBinopOpc(opstr any, ety any, tb any) any {
 			}
 		} else if alEqual(opstr, "v.or") {
 			return 174
+		} else if alEqual(opstr, "v.xor") {
+			if alTruthy(xaBeX64VFloatP(ety)) {
+				return nil
+			} else {
+				return 113
+			}
 		} else {
 			return nil
 		}
@@ -2516,8 +2523,10 @@ func xaBeX64VFastFma(args any, d0Xloc any, d0Ty any, locMap any, vmap any, fr an
 
 // Register-resident `v.broadcast`: a zero splat is the xor idiom; 32-byte f64/f32/i8 splats are AVX2
 // vbroadcastsd/vbroadcastss/vpbroadcastb from a register (a spilled f64/f32 scalar is first loaded into the
-// destination register itself); a 16-byte i8 splat multiplies the low byte by 0x01010101 in r11 and
-// pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil.
+// destination register itself) and 32-byte i32/i64 splats `movq xmm, gpr` (a spilled scalar or literal through r11)
+// then vbroadcastss/vbroadcastsd, which copy the low lane bits unchanged; a 16-byte i8 splat multiplies the low byte by
+// 0x01010101 in r11 and pshufd-replicates the dword; a 16-byte f64 splat is unpcklpd. Other forms return nil
+// (xa-be-x64-wide-bcast-bad-p mirrors the 32-byte cases).
 func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any, fr any, st any) any {
 	vi := xaBeX64VecInfo(d0Ty)
 	ety := nth(0, vi)
@@ -2564,17 +2573,18 @@ func xaBeX64VFastBroadcast(srcOp any, d0Xloc any, d0Ty any, locMap any, vmap any
 			__th_2 := xaBeX64Emit([]any{79, dx, sg}, __th_1)
 			return xaBeX64Emit([]any{133, dx, dx}, __th_2)
 		}
-	} else if ((tb == 32) && alEqual(ety, "i32")) {
+	} else if ((tb == 32) && (alEqual(ety, "i32") || alEqual(ety, "i64"))) {
 		sg := xaBeX64SelOpGpr(srcOp, locMap, vmap, fr)
+		bop := func() any { if alEqual(ety, "i32") { return 166 }; return 165 }()
 		if (sg >= 0) {
 			__th_1 := st
 			__th_2 := xaBeX64Emit([]any{79, dx, sg}, __th_1)
-			return xaBeX64Emit([]any{166, dx, dx}, __th_2)
+			return xaBeX64Emit([]any{bop, dx, dx}, __th_2)
 		} else if (alEq(tag, alSym("var")) || alEq(tag, alSym("imm-i"))) {
 			__th_1 := st
 			__th_2 := xaBeX64LoadOpGpr(srcOp, 11, locMap, vmap, fr, nil, nil, __th_1)
 			__th_3 := xaBeX64Emit([]any{79, dx, 11}, __th_2)
-			return xaBeX64Emit([]any{166, dx, dx}, __th_3)
+			return xaBeX64Emit([]any{bop, dx, dx}, __th_3)
 		} else {
 			return nil
 		}
