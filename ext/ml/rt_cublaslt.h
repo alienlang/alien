@@ -118,6 +118,11 @@ typedef struct {
 #define RT_LT_PLAIN_DRAIN_NS UINT64_C(200000000)
 #define RT_LT_PLAIN_TUNE_TRIES 3
 enum { RT_LT_EVENT_NOT_READY = 600 };
+/* CR11-W8: cublasLtReductionScheme_t bits, cublasLtMatmulAlgoConfigAttributes_t ids, and the heuristic list size of
+ * a bf16 / f16 epilogue prepare (f32 keeps 8). */
+enum { RT_LT_RED_INPLACE = 1, RT_LT_RED_COMPUTE_TYPE = 2, RT_LT_RED_OUTPUT_TYPE = 4, RT_LT_RED_ALL = 7 };
+enum { RT_LT_ALGO_SPLITK_NUM = 2, RT_LT_ALGO_REDUCTION_SCHEME = 3 };
+#define RT_LT_PREPARE_CANDIDATES_16 16
 
 typedef struct RtLtScratch {
     CUdeviceptr ptr;
@@ -138,7 +143,9 @@ typedef struct {
 struct RtCublasLt {
     void *lib;
     RtLtHandle handle;
-    RtLtPreference pref, no_workspace_pref;
+    /* pref (and no_workspace_pref) allow only COMPUTE_TYPE split-K; CR11-W8 pref16 allows every reduction
+     * scheme for bf16 / f16 heuristics (NULL when the library refuses it). */
+    RtLtPreference pref, no_workspace_pref, pref16;
     RtLtTransform transpose;
     RtLtStreamBufs bufs[RT_CUBLAS_MAX_WORKSPACES];
     int n_bufs;
@@ -190,6 +197,9 @@ struct RtCublasLt {
      * symbolic GEMM module with the zero-stall telemetry. */
     cublasStatus_t (*algo_check)(RtLtHandle, RtLtOp, RtLtLayout, RtLtLayout, RtLtLayout, RtLtLayout,
                                  const RtLtAlgo *, RtLtHeuristic *);
+    /* CR11-W8: optional algorithm config accessors (ALIEN_ML_GEMM_FP32_REDUCTION rewrites split-K schemes). */
+    cublasStatus_t (*algo_cfg_get)(const RtLtAlgo *, int, void *, size_t, size_t *);
+    cublasStatus_t (*algo_cfg_set)(RtLtAlgo *, int, const void *, size_t);
     RtSymGemm sym;
 };
 
@@ -285,16 +295,19 @@ static void rt_cublaslt_on_stream_free(RtState *st, CUstream stream) {
 
 /* Release a complete or partially initialized library before trying the next one. */
 static void rt_lt_close_library(struct RtCublasLt *lt) {
+    if (lt->pref16) lt->pref_destroy(lt->pref16);
     if (lt->no_workspace_pref) lt->pref_destroy(lt->no_workspace_pref);
     if (lt->pref) lt->pref_destroy(lt->pref);
     if (lt->transpose) lt->transform_destroy(lt->transpose);
     if (lt->handle) lt->destroy(lt->handle);
     if (lt->lib) dlclose(lt->lib);
-    lt->no_workspace_pref = lt->pref = NULL;
+    lt->pref16 = lt->no_workspace_pref = lt->pref = NULL;
     lt->transpose = NULL;
     lt->handle = NULL;
     lt->lib = NULL;
     lt->algo_check = NULL;
+    lt->algo_cfg_get = NULL;
+    lt->algo_cfg_set = NULL;
 }
 
 static void rt_cublaslt_shutdown(RtState *st) {
@@ -319,6 +332,23 @@ static void rt_cublaslt_shutdown(RtState *st) {
     free(lt->retired);
     free(lt);
     st->cublaslt = NULL;
+}
+
+/* CR11-W8: the bf16 / f16 preference. Restricting 16-bit heuristics to COMPUTE_TYPE split-K (pref) hides the
+ * INPLACE split-K Tensor Core kernels cuBLAS itself runs on huge-K and unaligned (align1 / align2) shapes, which
+ * left 16x16-tile kernels about 30x slower than cublasGemmEx. Optional: without it 16-bit keeps pref. */
+static void rt_lt_create_pref16(struct RtCublasLt *lt) {
+    const uint64_t workspace = RT_LT_WORKSPACE_BYTES;
+    const uint32_t all = RT_LT_RED_ALL;
+    if (lt->pref_create(&lt->pref16) != CUBLAS_STATUS_SUCCESS) {
+        lt->pref16 = NULL;
+        return;
+    }
+    if (lt->pref_set(lt->pref16, RT_LT_PREF_MAX_WORKSPACE_BYTES, &workspace, sizeof(workspace)) != CUBLAS_STATUS_SUCCESS ||
+        lt->pref_set(lt->pref16, RT_LT_PREF_REDUCTION_SCHEME_MASK, &all, sizeof(all)) != CUBLAS_STATUS_SUCCESS) {
+        lt->pref_destroy(lt->pref16);
+        lt->pref16 = NULL;
+    }
 }
 
 /* dlopen alone cannot establish compatibility: creation and preferences may fail. */
@@ -351,6 +381,8 @@ static bool rt_lt_open_library(struct RtCublasLt *lt, const char *name, char *er
     RT_LT_LOAD(matmul, "Matmul")
 #undef RT_LT_LOAD
     lt->algo_check = dlsym(lt->lib, "cublasLtMatmulAlgoCheck"); /* optional */
+    lt->algo_cfg_get = dlsym(lt->lib, "cublasLtMatmulAlgoConfigGetAttribute"); /* optional */
+    lt->algo_cfg_set = dlsym(lt->lib, "cublasLtMatmulAlgoConfigSetAttribute"); /* optional */
     const uint64_t workspace = RT_LT_WORKSPACE_BYTES, no_workspace = 0;
     /* Keep split-K intermediates in the FP32 compute type. */
     const uint32_t reduction = 2; /* CUBLASLT_REDUCTION_SCHEME_COMPUTE_TYPE */
@@ -373,6 +405,7 @@ static bool rt_lt_open_library(struct RtCublasLt *lt, const char *name, char *er
         snprintf(errbuf, errsz, "cuBLASLt initialization failed: status=%d", status);
         goto fail;
     }
+    rt_lt_create_pref16(lt);
     return true;
 
 fail:
@@ -505,6 +538,85 @@ static cublasStatus_t rt_lt_matmul_raw(RtState *st, const RtLtStreamBufs *bufs, 
     return lt->matmul(lt->handle, e->op, &alpha, first, e->first,
                       (const void *)(uintptr_t)a->dev_ptr, e->second, &beta, out, e->out,
                       out, e->out, algo, (void *)(uintptr_t)bufs->workspace, workspace_size, st->cu.stream);
+}
+
+/* CR11-W8: true for the bf16 / f16 keys whose heuristics may use every split-K reduction scheme. */
+static bool rt_lt_key_16bit(RtLtKey key) { return key.dtype == DT_BF16 || key.dtype == DT_F16; }
+
+/* ALIEN_ML_GEMM_FP32_REDUCTION=1: rewrites a split-K candidate that reduces in the 16-bit output type (INPLACE or
+ * OUTPUT_TYPE) into a COMPUTE_TYPE (FP32) reduction, lowering the split count until the FP32 partials fit the
+ * workspace; cublasLtMatmulAlgoCheck validates the result. False when the candidate must be dropped. */
+static bool rt_lt_fp32_reduce(struct RtCublasLt *lt, const RtLtEntry *e, RtLtHeuristic *h) {
+    uint32_t red = 0, compute = RT_LT_RED_COMPUTE_TYPE;
+    int32_t splits = 1;
+    size_t got = 0;
+    if (!lt->algo_cfg_get || lt->algo_cfg_get(&h->algo, RT_LT_ALGO_REDUCTION_SCHEME, &red, sizeof(red), &got) !=
+            CUBLAS_STATUS_SUCCESS) return false;
+    if (!(red & (RT_LT_RED_INPLACE | RT_LT_RED_OUTPUT_TYPE))) return true;
+    RtLtAlgo algo = h->algo;
+    if (!lt->algo_cfg_set || !lt->algo_check ||
+        lt->algo_cfg_get(&algo, RT_LT_ALGO_SPLITK_NUM, &splits, sizeof(splits), &got) != CUBLAS_STATUS_SUCCESS ||
+        lt->algo_cfg_set(&algo, RT_LT_ALGO_REDUCTION_SCHEME, &compute, sizeof(compute)) != CUBLAS_STATUS_SUCCESS)
+        return false;
+    uint64_t partial = (uint64_t)e->key.m * (uint64_t)e->key.n * sizeof(float);
+    for (int pass = 0; pass < 2; ++pass) {
+        if (pass) {
+            uint64_t fit = RT_LT_WORKSPACE_BYTES / partial;
+            if (fit >= (uint64_t)splits) fit = (uint64_t)splits - 1;
+            splits = (int32_t)fit;
+            if (splits < 2 || lt->algo_cfg_set(&algo, RT_LT_ALGO_SPLITK_NUM, &splits, sizeof(splits)) !=
+                                  CUBLAS_STATUS_SUCCESS) return false;
+        }
+        RtLtHeuristic res;
+        memset(&res, 0, sizeof(res));
+        if (lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, &algo, &res) ==
+                CUBLAS_STATUS_SUCCESS && res.state == CUBLAS_STATUS_SUCCESS && res.workspace_size <= RT_LT_WORKSPACE_BYTES) {
+            h->algo = algo;
+            h->workspace_size = res.workspace_size;
+            return true;
+        }
+    }
+    return false;
+}
+
+/* Appends the candidates of extra that out[0..*count) lacks, up to cap. */
+static void rt_lt_merge_heuristics(RtLtHeuristic *out, int *count, int cap, const RtLtHeuristic *extra, int n) {
+    for (int i = 0; i < n && *count < cap; ++i) {
+        bool dup = false;
+        for (int j = 0; j < *count && !dup; ++j) dup = memcmp(&out[j].algo, &extra[i].algo, sizeof(extra[i].algo)) == 0;
+        if (!dup) out[(*count)++] = extra[i];
+    }
+}
+
+/* CR11-W8: the heuristic candidates (best first) of a descriptor set. f32 queries pref unchanged. bf16 / f16 list
+ * pref16's candidates (every reduction scheme, the kernels cublasGemmEx and PyTorch run) first, then pref's
+ * distinct COMPUTE_TYPE-only ones so empirical tuning compares both; ALIEN_ML_GEMM_FP32_REDUCTION=1 then rewrites
+ * (or drops) every candidate that would reduce split-K partials in the 16-bit output type. */
+static cublasStatus_t rt_lt_heuristics(struct RtCublasLt *lt, const RtLtEntry *e, RtLtHeuristic *out, int cap,
+                                       int *count) {
+    *count = 0;
+    bool fp32 = rt_gemm_fp32_reduction();
+    if (!rt_lt_key_16bit(e->key) || !lt->pref16 ||
+        (fp32 && (!lt->algo_cfg_get || !lt->algo_cfg_set || !lt->algo_check)))
+        return lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out, lt->pref, cap, out, count);
+    RtLtHeuristic extra[RT_LT_PREPARE_CANDIDATES_16];
+    if (cap > RT_LT_PREPARE_CANDIDATES_16) cap = RT_LT_PREPARE_CANDIDATES_16;
+    int n16 = 0, n = 0, first = cap >= 4 ? cap - cap / 4 : cap;
+    cublasStatus_t s16 = lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out, lt->pref16,
+                                       first, out, &n16);
+    *count = s16 == CUBLAS_STATUS_SUCCESS ? n16 : 0;
+    cublasStatus_t s = cap > 1 || !*count
+        ? lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out, lt->pref, cap, extra, &n)
+        : CUBLAS_STATUS_SUCCESS;
+    if (s == CUBLAS_STATUS_SUCCESS) rt_lt_merge_heuristics(out, count, cap, extra, n);
+    if (fp32) {
+        int kept = 0;
+        for (int i = 0; i < *count; ++i) {
+            if (out[i].state == CUBLAS_STATUS_SUCCESS && rt_lt_fp32_reduce(lt, e, &out[i])) out[kept++] = out[i];
+        }
+        *count = kept;
+    }
+    return *count ? CUBLAS_STATUS_SUCCESS : s16 != CUBLAS_STATUS_SUCCESS ? s16 : s;
 }
 
 /* Tuning must not overwrite the events used for enclosing BATCH_RUN timing. */
@@ -684,8 +796,7 @@ static void rt_lt_search_plain(RtState *st, RtLtStreamBufs *bufs, RtLtEntry *e, 
     RtLtHeuristic candidates[RT_LT_PLAIN_CANDIDATES];
     int count = 0;
     if (!rt_lt_budget_left(deadline) ||
-        lt->heuristic(lt->handle, e->op, e->first, e->second, e->out, e->out,
-                      lt->pref, RT_LT_PLAIN_CANDIDATES, candidates, &count) != CUBLAS_STATUS_SUCCESS) return;
+        rt_lt_heuristics(lt, e, candidates, RT_LT_PLAIN_CANDIDATES, &count) != CUBLAS_STATUS_SUCCESS) return;
     for (int i = 0; i < count && !st->poisoned && rt_lt_budget_left(deadline); ++i) {
         const RtLtHeuristic *cand = &candidates[i];
         if (cand->state != CUBLAS_STATUS_SUCCESS || cand->workspace_size > RT_LT_WORKSPACE_BYTES ||
@@ -811,7 +922,7 @@ static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLt
     uint32_t epilogue = rt_lt_native_epilogue(key.ep);
     cublasStatus_t status = rt_lt_entry_descs(lt, &fresh, key, bias, aux, aux_ld);
 
-    RtLtHeuristic candidates[8];
+    RtLtHeuristic candidates[RT_LT_PREPARE_CANDIDATES_16];
     int count = 0;
     if (status != CUBLAS_STATUS_SUCCESS) {
         strcpy(errcode, "ERR_CUDA");
@@ -819,9 +930,11 @@ static bool rt_lt_entry_prepare_ex(RtState *st, const RtLtStreamBufs *bufs, RtLt
         rt_lt_entry_destroy(lt, &fresh);
         return false;
     }
-    int requested = plain_out ? 1 : (int)(sizeof(candidates) / sizeof(candidates[0]));
-    status = lt->heuristic(lt->handle, fresh.op, fresh.first, fresh.second, fresh.out, fresh.out,
-                           lt->pref, requested, candidates, &count);
+    /* CR11-W8: plain GEMMs take the best heuristic (a few, when FP32 reductions may drop some); epilogue prepares
+     * time 8 (f32) or 16 (bf16 / f16) candidates. */
+    bool wide = rt_lt_key_16bit(key);
+    int requested = plain_out ? (wide && rt_gemm_fp32_reduction() ? 4 : 1) : wide ? RT_LT_PREPARE_CANDIDATES_16 : 8;
+    status = rt_lt_heuristics(lt, &fresh, candidates, requested, &count);
     if (status == CUBLAS_STATUS_SUCCESS) {
         for (int i = 0; i < count; ++i) {
             if (candidates[i].state == CUBLAS_STATUS_SUCCESS &&

@@ -17,7 +17,10 @@
 ;;;   * a fresh ALIEN_ML_PLAN_CGRAPH=1 daemon captures an LT_GEMM plan on its very first run (captures=1, no
 ;;;     eager fallback) and every replay is bit-identical to the first result;
 ;;;   * ml-plan-compile! fuses DAG chains (fewer plan ops than with LT fusion off) and matches the CPU daemon;
-;;;   * the Flagship BF16 infer stack fuses 10 ops -> 8 and matches the unfused plan; zero leaked handles.
+;;;   * the Flagship BF16 infer stack fuses 10 ops -> 8 and matches the unfused plan; zero leaked handles;
+;;;   * CR11-W8 huge-K / unaligned (align1, align2) bf16 / f16 weight-gradient GEMM and LT_GEMM: within tolerance of
+;;;     the strict f32 GEMM, bit-identical repeats and CUDA Graph replays, 2x faster than f32 (split-K reductions),
+;;;     FP32 split-K partials under ALIEN_ML_GEMM_FP32_REDUCTION=1, and strict IEEE f32 (no TF32) against f64.
 ;;;
 ;;; Run from the repo root: build/alien -O1 --lib-dir lib --file tests/ml/m13_cr10_plan_lt_gemm_test.aln --bin /tmp/t
 ;;; then /tmp/t --call main (ALIEN_ML_RT_BIN selects a prebuilt daemon; otherwise rt-build-daemon builds one).
@@ -693,9 +696,150 @@
          (_s4 (rt/rt-stop c1))
          (cg (ok "cgraph daemon" (rt/rt-start (launcher! dir bin "cuda-cgraph" "ALIEN_ML_PLAN_CGRAPH=1") "cuda")))
          (_g (gate-graph! cg cpu))
-         (_s2 (rt/rt-stop cg)))
+         (_s2 (rt/rt-stop cg))
+         (_h (gate-hugek! dir bin gpu)))
     (check (cat "GPU handle leak: " (str h0) " -> " (str h1)) (fx= h0 h1))
     (print "[PASS] GPU gate: zero leaked handles")
+    t))
+
+;; ---------------------------------------------------------------------------
+;; Gate 2b (CR11-W8): huge-K and unaligned bf16 / f16 weight-gradient GEMMs (cuBLASLt split-K reductions)
+;; ---------------------------------------------------------------------------
+
+;; rows x cols operand of dt built on the device: silu(U @ V) of uploaded random rank-16 factors (no huge upload).
+(def- dev-operand! ((sess rt/RtSession) (rows i64) (cols i64) (seed i64) (dt sym)) -> i64 (!io !fs !fs-ro !net !try)
+  (let* ((u (up! sess 'f32 (rnd seed (fx* rows 16) 1.0))) (v (up! sess 'f32 (rnd (fx+ seed 1) (fx* 16 cols) 1.0)))
+         (lines (cons (cat "GEMM p:0 p:1 " (str rows) " " (str cols) " 16 0 0")
+                      (cons "EW_UNARY silu r:0" (if (eq dt 'f32) nil (list (cat "CAST " (str dt) " r:1"))))))
+         (y (run-plan! sess 2 (list (if (eq dt 'f32) 1 2)) lines (list u v))))
+    (free-all! sess (list u v))
+    y))
+
+;; (max |a - b| / max |b|, cosine similarity) of a result against its reference.
+(def- parity ((a f32-vec) (b f32-vec)) -> (list f64)
+  (if (not (fx= (len a) (len b))) (list 1.0e30 0.0) (parity-loop a b 0 0.0 0.0 0.0 0.0 0.0)))
+
+;; Tail loop of parity.
+(def- parity-loop ((a f32-vec) (b f32-vec) (i i64) (md f64) (mr f64) (ab f64) (aa f64) (bb f64)) -> (list f64)
+  (if (fx>= i (len b))
+    (list (if (f64> mr 0.0) (f64/ md mr) 1.0e30) (f64/ ab (f64sqrt (f64* aa bb))))
+    (let* ((x (f64 (at a i))) (y (f64 (at b i))) (d0 (f64- x y)) (d (if (f64< d0 0.0) (f64- 0.0 d0) d0)) (ay (if (f64< y 0.0) (f64- 0.0 y) y)))
+      (parity-loop a b (fx+ i 1) (if (or (f64> d md) (not (f64= d d))) (if (f64= d d) d 1.0e30) md) (if (f64> ay mr) ay mr)
+                   (f64+ ab (f64* x y)) (f64+ aa (f64* x x)) (f64+ bb (f64* y y))))))
+
+;; Runs reps GEMMs after four warm-up calls (lazy setup and the hot-call tuning window) and returns their mean wall
+;; milliseconds between two SYNCs.
+(def- gemm-ms! ((sess rt/RtSession) (a i64) (b i64) (m i64) (n i64) (k i64) (ta bool) (reps i64)) -> f64 (!io !net !try)
+  (let* ((_w (gemm-loop! sess a b m n k ta 4)) (_s (ok "SYNC" (rt/rt-sync sess))) (t0 (sys-time-ns)) (_l (gemm-loop! sess a b m n k ta reps))
+         (_e (ok "SYNC" (rt/rt-sync sess))))
+    (f64/ (f64 (fx- (sys-time-ns) t0)) (f64* 1.0e6 (f64 reps)))))
+
+;; Tail loop of gemm-ms!.
+(def- gemm-loop! ((sess rt/RtSession) (a i64) (b i64) (m i64) (n i64) (k i64) (ta bool) (i i64)) -> bool (!io !net !try)
+  (if (fx<= i 0) t
+    (let ((c (ok "GEMM" (rt/rt-gemm sess a b m n k ta nil)))) (ok "free" (rt/rt-free sess c)) (gemm-loop! sess a b m n k ta (fx- i 1)))))
+
+;; One plain dt GEMM op(A)[M,K] @ B[K,N] (ta: A stored [K,M], the weight-gradient layout) against the strict f32
+;; GEMM of the same rounded operands: within tol, cosine > 0.9999, bit-identical repeats after the hot-call tuning
+;; window and, with speed, at least 2x faster than the f32 GEMM (the 16x16-tile kernels of a COMPUTE_TYPE-only
+;; cuBLASLt search were up to 12x slower than strict f32 on these shapes).
+(def- hugek-case! ((gpu rt/RtSession) (label str) (dt sym) (m i64) (n i64) (k i64) (ta bool) (tol f64) (speed bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (if ta (dev-operand! gpu k m 11 dt) (dev-operand! gpu m k 11 dt))) (b (dev-operand! gpu k n 23 dt))
+         (af (ok "CAST f32 A" (rt/rt-cast gpu "f32" a))) (bf (ok "CAST f32 B" (rt/rt-cast gpu "f32" b)))
+         (ms (gemm-ms! gpu a b m n k ta 6)) (ms32 (if speed (gemm-ms! gpu af bf m n k ta 3) 0.0))
+         (y1 (ok "GEMM" (rt/rt-gemm gpu a b m n k ta nil))) (y2 (ok "GEMM" (rt/rt-gemm gpu a b m n k ta nil)))
+         (r (ok "f32 GEMM" (rt/rt-gemm gpu af bf m n k ta nil)))
+         (v1 (dn! gpu dt y1)) (p (parity v1 (dn! gpu 'f32 r)))
+         (tag (cat label " " (str dt) " " (str m) "x" (str n) "x" (str k) (if ta " ta=1" " ta=0") ": " (str ms) " ms (f32 "
+                   (str ms32) " ms), norm err " (str (car p)) ", cos " (str (at p 1)))))
+    (check (cat tag " within tolerance") (and (f64< (car p) tol) (f64> (at p 1) 0.9999)))
+    (check (cat tag " deterministic") (equal v1 (dn! gpu dt y2)))
+    (check (cat tag " faster than strict f32") (or (not speed) (f64< (f64* 2.0 ms) ms32)))
+    (free-all! gpu (list a b af bf y1 y2 r))
+    (print (cat "[PASS] " tag))
+    t))
+
+;; The LT_GEMM epilogue route (heuristic prepare over every reduction scheme) on a huge-K weight-gradient shape
+;; against the strict f32 GEMM of the same rounded operands.
+(def- lt-hugek-case! ((gpu rt/RtSession) (dt sym) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (dev-operand! gpu k m 41 dt)) (b (dev-operand! gpu k n 43 dt))
+         (af (ok "CAST f32 A" (rt/rt-cast gpu "f32" a))) (bf (ok "CAST f32 B" (rt/rt-cast gpu "f32" b)))
+         (line (plf/lt-line "none" "p:0" "p:1" "" m n k t nil ""))
+         (y (run-plan! gpu 2 '(0) (list line) (list a b))) (r (ok "f32 GEMM" (rt/rt-gemm gpu af bf m n k t nil)))
+         (p (parity (dn! gpu dt y) (dn! gpu 'f32 r))))
+    (check (cat line ": norm err " (str (car p)) " cos " (str (at p 1)))
+           (and (f64< (car p) (if (eq dt 'bf16) 2.0e-2 4.0e-3)) (f64> (at p 1) 0.9999)))
+    (free-all! gpu (list a b af bf y r))
+    (print (cat "[PASS] huge-K " (str dt) " " line ": norm err " (str (car p)) ", cos " (str (at p 1))))
+    t))
+
+;; An ALIEN_ML_PLAN_CGRAPH=1 daemon captures a huge-K bf16 LT_GEMM plan (split-K kernels with workspace counters)
+;; on its first run; every replay is bit-identical to the first result and within tolerance of strict f32.
+(def- lt-hugek-graph! ((cg rt/RtSession) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((a (dev-operand! cg k m 51 'bf16)) (b (dev-operand! cg k n 53 'bf16))
+         (af (ok "CAST f32 A" (rt/rt-cast cg "f32" a))) (bf (ok "CAST f32 B" (rt/rt-cast cg "f32" b)))
+         (p (ok "PLAN_CREATE" (rt/rt-plan-create cg 2 '(0) (list (plf/lt-line "none" "p:0" "p:1" "" m n k t nil "")))))
+         (y1 (car (ok "run 1" (rt/rt-plan-run cg p (list a b) nil)))) (v1 (dn! cg 'bf16 y1))
+         (_c (check (cat "huge-K LT_GEMM plan captured on its first run: " (format-sexp (rt/rt-plan-info cg p)))
+                    (and (fx= (plan-field cg p "captures") 1) (fx= (plan-field cg p "cgraph") 1))))
+         (y2 (car (ok "run 2" (rt/rt-plan-run cg p (list a b) nil)))) (y3 (car (ok "run 3" (rt/rt-plan-run cg p (list a b) nil))))
+         (r (ok "f32 GEMM" (rt/rt-gemm cg af bf m n k t nil))) (q (parity v1 (dn! cg 'f32 r))))
+    (check "huge-K LT_GEMM graph replays bit-identical" (and (equal v1 (dn! cg 'bf16 y2)) (equal v1 (dn! cg 'bf16 y3))))
+    (check (cat "huge-K LT_GEMM graph norm err " (str (car q))) (and (f64< (car q) 2.0e-2) (f64> (at q 1) 0.9999)))
+    (ok "PLAN_FREE" (rt/rt-plan-free cg p))
+    (free-all! cg (list a b af bf y1 y2 y3 r))
+    (print (cat "[PASS] CUDA Graph: huge-K bf16 LT_GEMM " (str m) "x" (str n) "x" (str k)
+                " captured on the first run, 2 replays bit-identical, norm err " (str (car q))))
+    t))
+
+;; Widens (or, with narrow, rounds) one vector to the other float width; the tail loops of widen / narrow.
+(def- widen ((v f32-vec)) -> f64-vec (widen-loop v (f64-vec-make (len v) 0.0) 0))
+
+;; Tail loop of widen.
+(def- widen-loop ((v f32-vec) (out !f64-vec) (i i64)) -> f64-vec
+  (if (fx>= i (len v)) out (widen-loop v (put out i (f64 (at v i))) (fx+ i 1))))
+
+;; Rounds an f64 vector to f32.
+(def- narrow ((v f64-vec)) -> f32-vec (narrow-loop v (f32-vec-make (len v) 0.0) 0))
+
+;; Tail loop of narrow.
+(def- narrow-loop ((v f64-vec) (out !f32-vec) (i i64)) -> f32-vec
+  (if (fx>= i (len v)) out (narrow-loop v (put out i (at v i)) (fx+ i 1))))
+
+;; Strict FP32 keeps IEEE products (no TF32): the f32 GEMM of zero-mean data against the f64 GEMM of the same values.
+(def- strict-f32-case! ((gpu rt/RtSession) (label str) (m i64) (n i64) (k i64)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((av (rnd 31 (fx* k m) 1.0)) (bv (rnd 37 (fx* k n) 1.0))
+         (a (up! gpu 'f32 av)) (b (up! gpu 'f32 bv))
+         (ad (ok "upload f64 A" (rt/rt-upload-f64 gpu (widen av)))) (bd (ok "upload f64 B" (rt/rt-upload-f64 gpu (widen bv))))
+         (y (ok "f32 GEMM" (rt/rt-gemm gpu a b m n k t nil))) (yd (ok "f64 GEMM" (rt/rt-gemm gpu ad bd m n k t nil)))
+         (p (parity (dn! gpu 'f32 y) (narrow (ok "download f64" (rt/rt-download-f64 gpu yd))))))
+    (check (cat label " strict f32 vs f64 norm err " (str (car p))) (f64< (car p) 1.0e-5))
+    (free-all! gpu (list a b ad bd y yd))
+    (print (cat "[PASS] " label " strict f32 " (str m) "x" (str n) "x" (str k) " ta=1 vs f64: norm err " (str (car p))))
+    t))
+
+;; Default daemon: PyTorch-equivalent split-K reductions (bf16 partials) on huge-K align2 / align1 shapes; an
+;; ALIEN_ML_GEMM_FP32_REDUCTION=1 daemon keeps every partial in FP32 (single-rounding accuracy) and stays fast.
+(def- gate-hugek! ((dir str) (bin str) (gpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !exec !try)
+  (let ((h0 (live gpu)))
+    (hugek-case! gpu "huge-K align2" 'bf16 96 6270 131072 t 2.0e-2 t)
+    (hugek-case! gpu "huge-K align1" 'bf16 95 6271 65536 t 2.0e-2 nil)
+    (hugek-case! gpu "huge-K align1" 'f16 95 6271 65536 t 4.0e-3 nil)
+    (hugek-case! gpu "huge-K" 'bf16 160 6400 32768 t 2.0e-2 nil)
+    (hugek-case! gpu "standard" 'bf16 2048 1024 4096 nil 2.0e-2 nil)
+    (lt-hugek-case! gpu 'bf16 96 6270 131072)
+    (lt-hugek-case! gpu 'f16 95 6271 65536)
+    (strict-f32-case! gpu "default" 96 640 4096)
+    (check (cat "huge-K handle leak: " (str h0) " -> " (str (live gpu))) (fx= h0 (live gpu)))
+    (let ((cg (ok "cgraph daemon" (rt/rt-start (launcher! dir bin "cuda-cgraph-hugek" "ALIEN_ML_PLAN_CGRAPH=1") "cuda"))))
+      (lt-hugek-graph! cg 96 6270 131072)
+      (rt/rt-stop cg))
+    (let ((f (ok "FP32 reduction daemon" (rt/rt-start (launcher! dir bin "cuda-fp32red" "ALIEN_ML_GEMM_FP32_REDUCTION=1") "cuda"))))
+      (hugek-case! f "ALIEN_ML_GEMM_FP32_REDUCTION=1" 'bf16 96 6270 131072 t 6.0e-3 t)
+      (hugek-case! f "ALIEN_ML_GEMM_FP32_REDUCTION=1" 'bf16 95 6271 65536 t 6.0e-3 nil)
+      (strict-f32-case! f "ALIEN_ML_GEMM_FP32_REDUCTION=1" 96 640 4096)
+      (rt/rt-stop f))
+    (print "[PASS] huge-K gate: zero leaked handles")
     t))
 
 ;; Resolves a caller-supplied daemon binary or the source-fingerprinted build cache.
