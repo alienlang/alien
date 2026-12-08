@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 122 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3416,7 +3416,145 @@ def xa_air_v_operands_typed_p(args, ty, valtbl, data_map):
 def xa_air_v_extern_clo_sig(name, fn_map):
     return xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
 
-# Require a known local target, or a capture-free registered builtin or XAO sibling.
+# Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+# local
+def xa_air_v_acr_clo_target_p(name):
+    return (
+        (
+            lambda s:
+                (
+                    al_equal(s, "self") or
+                    (
+                        al_equal(s, "spawn") or
+                        (
+                            al_equal(s, "send") or
+                            (
+                                al_equal(s, "recv") or
+                                (
+                                    al_equal(s, "recv_timeout") or
+                                    (
+                                        al_equal(s, "recv_mbox_raw") or
+                                        (
+                                            al_equal(s, "monitor") or
+                                            (
+                                                al_equal(s, "read_file") or
+                                                (
+                                                    al_equal(s, "write_file") or
+                                                    (
+                                                        al_equal(s, "append_file") or
+                                                        (
+                                                            al_equal(s, "bytes_write_file") or
+                                                            (
+                                                                al_equal(s, "fd_flock") or
+                                                                (
+                                                                    al_equal(s, "fd_fdatasync") or
+                                                                    (
+                                                                        al_equal(s, "fd_fsync_dir") or
+                                                                        (
+                                                                            al_equal(s, "sys_stat") or
+                                                                            (
+                                                                                al_equal(s, "sys_mkdir") or
+                                                                                (
+                                                                                    al_equal(s, "sys_rename") or
+                                                                                    (
+                                                                                        al_equal(s, "sys_unlink") or
+                                                                                        (
+                                                                                            al_equal(s, "read_line") or
+                                                                                            (
+                                                                                                al_equal(s, "sys_exec") or
+                                                                                                (
+                                                                                                    al_equal(s, "proc_spawn") or
+                                                                                                    (
+                                                                                                        al_equal(s, "proc_write") or
+                                                                                                        (
+                                                                                                            al_equal(s, "proc_read_line") or
+                                                                                                            (
+                                                                                                                al_equal(s, "proc_wait") or
+                                                                                                                (
+                                                                                                                    al_equal(s, "sys_lstat") or
+                                                                                                                    (
+                                                                                                                        al_equal(s, "sys_readlink") or
+                                                                                                                        (
+                                                                                                                            al_equal(s, "sys_getcwd") or
+                                                                                                                            (
+                                                                                                                                al_equal(s, "sys_readdir") or
+                                                                                                                                (
+                                                                                                                                    al_equal(s, "unix_listen") or
+                                                                                                                                    (
+                                                                                                                                        al_equal(s, "unix_connect") or
+                                                                                                                                        (
+                                                                                                                                            al_equal(s, "unix_accept") or
+                                                                                                                                            (
+                                                                                                                                                al_equal(s, "unix_read_line") or
+                                                                                                                                                (
+                                                                                                                                                    al_equal(s, "unix_read_line_bounded") or
+                                                                                                                                                    (
+                                                                                                                                                        al_equal(s, "unix_write") or
+                                                                                                                                                        (
+                                                                                                                                                            al_equal(s, "unix_write_bounded") or
+                                                                                                                                                            (
+                                                                                                                                                                al_equal(s, "unix_close") or
+                                                                                                                                                                (
+                                                                                                                                                                    al_equal(s, "future") or
+                                                                                                                                                                    (
+                                                                                                                                                                        al_equal(s, "force") or
+                                                                                                                                                                        (
+                                                                                                                                                                            al_equal(s, "pmap") or
+                                                                                                                                                                            (
+                                                                                                                                                                                al_equal(s, "pmap_vec") or
+                                                                                                                                                                                (
+                                                                                                                                                                                    al_equal(s, "pfold") or
+                                                                                                                                                                                    (
+                                                                                                                                                                                        al_equal(s, "par_run") or
+                                                                                                                                                                                        (al_equal(s, "node_listen") or (al_equal(s, "node_connect") or al_equal(s, "shm_ring_call")))
+                                                                                                                                                                                    )
+                                                                                                                                                                                )
+                                                                                                                                                                            )
+                                                                                                                                                                        )
+                                                                                                                                                                    )
+                                                                                                                                                                )
+                                                                                                                                                            )
+                                                                                                                                                        )
+                                                                                                                                                    )
+                                                                                                                                                )
+                                                                                                                                            )
+                                                                                                                                        )
+                                                                                                                                    )
+                                                                                                                                )
+                                                                                                                            )
+                                                                                                                        )
+                                                                                                                    )
+                                                                                                                )
+                                                                                                            )
+                                                                                                        )
+                                                                                                    )
+                                                                                                )
+                                                                                            )
+                                                                                        )
+                                                                                    )
+                                                                                )
+                                                                            )
+                                                                        )
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+        )(al_sub(name, 8, al_len(name)))
+        if al_truthy(string_eq_at(name, 0, "__acr_b_"))
+        else None
+    )
+
+# Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
 def xa_air_v_boxed_clo_target_p(args, fn_map):
     name = xa_air_v_op_arg1(head(args))
     if (not stringp(name)):
@@ -3426,13 +3564,16 @@ def xa_air_v_boxed_clo_target_p(args, fn_map):
         fn = (None if al_truthy(alias) else xa_sb_get_val(name, fn_map))
         if (fn is None):
             return (
-                (
-                    True
-                    if ((alias is None) and (not (xa_air_v_extern_clo_sig(name, fn_map) is None)))
-                    else (
-                        lambda bi:
-                            (pairp(bi) and al_bool((not (nth(2, bi) is None))))
-                    )(xa_builtin_info((al_sub(name, 7, al_len(name)) if al_truthy(alias) else name)))
+                al_or(
+                    xa_air_v_acr_clo_target_p(name),
+                    lambda: (
+                        True
+                        if ((alias is None) and (not (xa_air_v_extern_clo_sig(name, fn_map) is None)))
+                        else (
+                            lambda bi:
+                                (pairp(bi) and al_bool((not (nth(2, bi) is None))))
+                        )(xa_builtin_info((al_sub(name, 7, al_len(name)) if al_truthy(alias) else name)))
+                    )
                 )
                 if (tail(args) is None)
                 else None

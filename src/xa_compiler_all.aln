@@ -18224,7 +18224,27 @@
 (def- xa-air-v-extern-clo-sig (name fn-map)
   (xa-sb-get-val name (xa-sb-get-val 'xa-verify-extern-sigs fn-map)))
 
-;; Require a known local target, or a capture-free registered builtin or XAO sibling.
+;; Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+(def- xa-air-v-acr-clo-target-p (name)
+  (and (string-eq-at name 0 "__acr_b_")
+    (let ((s (sub name 8 (len name))))
+      (or (equal s "self") (equal s "spawn") (equal s "send") (equal s "recv")
+          (equal s "recv_timeout") (equal s "recv_mbox_raw") (equal s "monitor")
+          (equal s "read_file") (equal s "write_file") (equal s "append_file")
+          (equal s "bytes_write_file") (equal s "fd_flock") (equal s "fd_fdatasync")
+          (equal s "fd_fsync_dir") (equal s "sys_stat") (equal s "sys_mkdir")
+          (equal s "sys_rename") (equal s "sys_unlink") (equal s "read_line")
+          (equal s "sys_exec") (equal s "proc_spawn") (equal s "proc_write")
+          (equal s "proc_read_line") (equal s "proc_wait") (equal s "sys_lstat")
+          (equal s "sys_readlink") (equal s "sys_getcwd") (equal s "sys_readdir")
+          (equal s "unix_listen") (equal s "unix_connect") (equal s "unix_accept")
+          (equal s "unix_read_line") (equal s "unix_read_line_bounded")
+          (equal s "unix_write") (equal s "unix_write_bounded") (equal s "unix_close")
+          (equal s "future") (equal s "force") (equal s "pmap") (equal s "pmap_vec")
+          (equal s "pfold") (equal s "par_run") (equal s "node_listen")
+          (equal s "node_connect") (equal s "shm_ring_call")))))
+
+;; Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
 (def xa-air-v-boxed-clo-target-p (args fn-map)
   (let ((name (xa-air-v-op-arg1 (car args))))
     (if (not (stringp name))
@@ -18233,7 +18253,8 @@
              (fn (if alias nil (xa-sb-get-val name fn-map))))
         (if (null fn)
           (and (null (cdr args))
-            (or (and (null alias) (not (null (xa-air-v-extern-clo-sig name fn-map))))
+            (or (xa-air-v-acr-clo-target-p name)
+                (and (null alias) (not (null (xa-air-v-extern-clo-sig name fn-map))))
                 (let ((bi (xa-builtin-info (if alias (sub name 7 (len name)) name))))
                   (and (pairp bi) (not (null (nth 2 bi)))))))
           t)))))
