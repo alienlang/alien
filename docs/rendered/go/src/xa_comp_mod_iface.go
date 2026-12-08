@@ -3231,12 +3231,12 @@ func xaLeanInstChecks(ins any, va any, tbl any, acc any) any {
 	case 77:
 		a1 := xaLeanPushRegreg(77, nth(1, ins), nth(2, ins), acc)
 		return xaLeanPushAluimm(77, nth(1, ins), nth(3, ins), a1)
-	case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162:
+	case 108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 212, 213:
 		return xaLeanPushVex(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
 	case 112, 155, 157:
 		return xaLeanPushVeximm(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
-	case 164:
-		return xaLeanPushVex(164, nth(1, ins), nth(2, ins), nth(2, ins), acc)
+	case 164, 214:
+		return xaLeanPushVex(op, nth(1, ins), nth(2, ins), nth(2, ins), acc)
 	case 140:
 		return xaLeanPushRegreg(140, nth(2, ins), nth(2, ins), acc)
 	case 141:

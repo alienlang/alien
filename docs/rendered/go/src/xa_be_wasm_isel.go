@@ -4365,10 +4365,12 @@ func xaBeWasmEmitBody(fn any, fx any, mc any) any {
 	return alCons(xaObjWasmUnreachable(a2), alTail(r))
 }
 
-// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Every dual-width
+// AVX2 select first goes to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: SIMD128 has no 256-bit vectors); under
 // --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
-func xaBeWasmCompileFn(fn0 any, dm any, flm any, rtP any, mc any) any {
+func xaBeWasmCompileFn(fn00 any, dm any, flm any, rtP any, mc any) any {
 	ns := xaBeWasmO(mc, "no-simd")
+	fn0 := xaAirOptLvAvx2StripFn(fn00)
 	fn := func() any { if alTruthy(ns) { return xaBeWasmNosimdFn(fn0) }; return fn0 }()
 	nm := xaAirFnName(fn)
 	pv := xaBeWasmParamVts(xaAirFnParams(fn), nil)

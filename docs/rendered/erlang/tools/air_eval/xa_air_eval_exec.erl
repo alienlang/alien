@@ -2059,12 +2059,14 @@ xaire_simd_reduce_loop(Rop, Ety, Elems, Acc) ->
             xaire_simd_reduce_loop(Rop, Ety, al_cdr(Elems), Nxt)
     end.
 
-%% Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+%% Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+%% sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 % -spec xaire_cpu_has_p(string()) -> boolean().
 xaire_cpu_has_p(Feat) ->
     F = string:lowercase(Feat),
     ((F =:= "avx2") orelse
         (F =:= "fma") orelse
+        (F =:= "avx2-fma") orelse
         (F =:= "sse2") orelse
         (F =:= "sse4.2") orelse
         (F =:= "lzcnt") orelse

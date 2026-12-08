@@ -3393,9 +3393,10 @@ fn xa_be_a64_post_peep(ir: Val, call_use_m: Val, single_ret_p: Val) -> Val {
 }
 
 /// MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
-/// after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+/// after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
+/// vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
 pub fn xa_be_a64_ra_remat_nhr_ipra(air_fn00: Val, fast_ra_p: Val, check_p: Val, target: Val, fn_lbl_map: Val, nhr_m: Val, ipra_m: Val) -> Val {
-    let air_fn0 = xa_air_l_r1w_fn(air_fn00);
+    let air_fn0 = xa_air_l_r1w_fn(xa_air_opt_lv_avx2_strip_fn(air_fn00));
     let air_fn = (if al_truthy(&(fast_ra_p)) { air_fn0 } else { xa_air_ra_remat_presplit(air_fn0, target) });
     let mir0 = xa_be_a64_ipra_apply(xa_be_a64_build_mir_with_scan_nhr(air_fn, target, fn_lbl_map, nhr_m), air_fn, ipra_m);
     let ra0 = if al_truthy(&(fast_ra_p)) {

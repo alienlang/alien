@@ -3537,14 +3537,15 @@ xa_air_opt_loop_wdisp_names(Blocks, B, Nb, M) ->
         end
     end.
 
-%% True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
-%% the ownership probe), so it can go once nothing uses that result.
+%% True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+%% ownership probe or a CPU-feature query), so it can go once nothing uses that result.
 xa_air_opt_loop_dead_op_p(Ins) ->
     Op = xa_air_opt_licm_opstr(xa_air_inst_op(Ins)),
     K = xa_air_opt_licm_op_class(Op),
     ((K =:= pure) orelse
         (K =:= load) orelse
         (K =:= 'tc-load') orelse
+        (Op =:= "l.cpu.has") orelse
         (Op =:= "l.eq") orelse
         (Op =:= "l.ne") orelse
         (Op =:= "l.lt") orelse
@@ -4957,7 +4958,14 @@ xa_air_opt_loop_selftest() ->
                         "loop-nested-len-prop-bce"
                     ),
                     xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lp_rev", "l.ult") =:= 1), "loop-affine-rev-bce"),
-                    xa_air_opt_licm_st_check((xa_air_opt_loop_st_n(M, "lp_fsub", "v.sub") =:= 1), "loop-vec-fsub"),
+                    xa_air_opt_licm_st_check(
+                        case (xa_air_opt_loop_st_n(M, "lp_fsub", "v.sub") =:= 2) of
+                            true ->
+                                xa_air_opt_lv_st_dual_ok(M, "lp_fsub", 2, 1);
+                            false -> nil
+                        end,
+                        "loop-vec-fsub"
+                    ),
                     xa_air_opt_licm_st_check(
                         xa_air_opt_loop_st_attr_novec(M0, "lp_bce", "no-loop-vec", "v.add"),
                         "loop-novec-red"

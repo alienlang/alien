@@ -439,8 +439,11 @@ pub fn xav_gen_r5_ops(ccs: XaiStrList, a0: Vec<Val>) -> Vec<Val> {
     let __th_34 = xav_gen_cross(174, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_33);
     let __th_35 = xav_gen_cross(175, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_34);
     let __th_36 = xav_gen_cross(176, vec![vec![0, 8, 15], vec![0, 7, 12], vec![0, 8, 15]], __th_35);
-    let __th_37 = xav_gen_cross(177, vec![regs16], __th_36);
-    xav_gen_cross(178, vec![regs16], __th_37)
+    let __th_37 = xav_gen_cross(212, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_36);
+    let __th_38 = xav_gen_cross(213, vec![vec![0, 7, 8, 15], vec![0, 7, 8, 15], vec![0, 7, 8, 15]], __th_37);
+    let __th_39 = xav_gen_rr_ops(vec![214], vec![cons(0, 1), cons(0, 7), cons(7, 8), cons(8, 12), cons(12, 15), cons(15, 0), cons(9, 9)], __th_38);
+    let __th_40 = xav_gen_cross(177, vec![regs16], __th_39);
+    xav_gen_cross(178, vec![regs16], __th_40)
 }
 
 /// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and

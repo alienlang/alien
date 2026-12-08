@@ -467,6 +467,12 @@ export function xaOpIdV(op: string): bigint {
     return 112n;
   } else if (al_equal(op, "vpxor-yyy")) {
     return 113n;
+  } else if (al_equal(op, "vsubpd-yyy")) {
+    return 212n;
+  } else if (al_equal(op, "vdivpd-yyy")) {
+    return 213n;
+  } else if (al_equal(op, "vsqrtpd-yy")) {
+    return 214n;
   } else {
     return xaOpIdV2(op);
   }
@@ -2659,6 +2665,9 @@ export function xaPeepOpModifiesRegP(ins: unknown, reg: unknown): unknown {
     case 209n:
     case 210n:
     case 211n:
+    case 212n:
+    case 213n:
+    case 214n:
     {
       return null;
     }
@@ -4080,6 +4089,9 @@ export function xaGcdRegpos(op: unknown): unknown {
     case 206n:
     case 208n:
     case 209n:
+    case 212n:
+    case 213n:
+    case 214n:
     {
       return null;
     }
@@ -5911,6 +5923,18 @@ function xaGasInstHigh(op: unknown, ins: unknown): unknown {
     case 209n:
     {
       return xaGasXx("  sqrtpd ", nth(1n, ins), nth(2n, ins));
+    }
+    case 212n:
+    {
+      return xaGasYyy("  vsubpd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 213n:
+    {
+      return xaGasYyy("  vdivpd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+    }
+    case 214n:
+    {
+      return xaCat5("  vsqrtpd ", xaYmmName(nth(1n, ins)), ", ", xaYmmName(nth(2n, ins)), "\n");
     }
     case 186n:
     {
