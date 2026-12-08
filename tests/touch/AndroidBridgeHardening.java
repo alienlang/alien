@@ -104,6 +104,22 @@ public final class AndroidBridgeHardening {
         expect(AlienViewReconciler.PatchValidationException.class, () -> rec.applyValidated(sibling, backend));
         check(backend.getMutationCount() == mutations, "replayed patches cannot touch backend");
 
+        // Non-empty sibling patches: applying sibling must also release opPool borrowed by first.
+        byte[] oneOp = Arrays.copyOf(reset, 26);
+        AmProtocol.wrU32(oneOp, 16, 1);
+        oneOp[20] = AmProtocol.OP_CREATE;
+        AmProtocol.wrU32(oneOp, 21, 1);
+        oneOp[25] = AmProtocol.VIEW_BOX;
+        AlienViewReconciler.ValidatedPatch pooledFirst = rec.validatePatch(oneOp);
+        AlienViewReconciler.ValidatedPatch freshSibling = rec.validatePatch(oneOp);
+        rec.applyValidated(freshSibling, backend);
+        expect(AlienViewReconciler.PatchValidationException.class, () -> rec.applyValidated(pooledFirst, backend));
+        AmProtocol.wrU32(oneOp, 8, 2);
+        AlienViewReconciler.ValidatedPatch afterSibling = rec.validatePatch(oneOp);
+        check(afterSibling.ops == pooledFirst.ops, "opPool reused after sibling commit");
+        rec.applyValidated(afterSibling, backend);
+        rec.resetShadow();
+
         AmProtocol.wrU32(reset, 16, AmProtocol.AM_MAX_PATCH_OPS);
         expect(AlienViewReconciler.PatchValidationException.class, () -> rec.validatePatch(reset));
         byte[] badId = Arrays.copyOf(reset, 26);

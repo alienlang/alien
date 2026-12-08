@@ -242,12 +242,8 @@ static int32_t dlp_cg_replay(RtState *st, RtCompiledPlan *pl, CUstream caller_st
     if (!dlp_cg_check_outputs(pl, n_out, outputs, out_nbytes, errbuf, sizeof(errbuf))) {
         return ffi_fail(RT_FFI_E_INVAL, "ERR_INVALID_ARG %s", errbuf);
     }
-    if (pl->cg_async_pending && pl->cg_async_stream != caller_stream) {
-        if (!dlp_sync_stream(st, pl->cg_async_stream)) {
-            return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED stream sync before replay failed");
-        }
-        pl->cg_async_pending = false;
-        pl->cg_async_stream = NULL;
+    if (pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, caller_stream)) {
+        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before replay failed");
     }
     CUstream saved = st->cu.stream;
     st->cu.stream = caller_stream;
@@ -270,6 +266,7 @@ static int32_t dlp_cg_replay(RtState *st, RtCompiledPlan *pl, CUstream caller_st
         }
         pl->cg_async_pending = false;
         pl->cg_async_stream = NULL;
+        pl->cg_async_ev_recorded = false;
     }
     pl->cg_replays++;
     rt_plan_cg_track_ptrs(pl, in_ptrs, pl->cg_n_in);
@@ -695,6 +692,80 @@ static bool dlp_trim_pool_to_cap(RtState *st, size_t cap_bytes) {
     return true;
 }
 
+typedef struct {
+    uint64_t handle;
+    uint64_t dev_ptr;
+    size_t nbytes;
+} RtDlpRefRange;
+
+/* Appends handle's live CUDA range to out[0..*n) if not already recorded; sets *overflow on cap hit. */
+static void dlp_add_ref_range(RtState *st, uint64_t handle, RtDlpRefRange *out, int cap, int *n, bool *overflow) {
+    if (*overflow) return;
+    for (int i = 0; i < *n; ++i) {
+        if (out[i].handle == handle) return;
+    }
+    const RtSlot *hs = rt_lookup_handle(st, handle);
+    if (!hs || !hs->is_cuda || hs->nbytes == 0 || hs->dev_ptr == 0) return;
+    if (*n >= cap) {
+        *overflow = true;
+        return;
+    }
+    out[*n].handle = handle;
+    out[*n].dev_ptr = (uint64_t)hs->dev_ptr;
+    out[*n].nbytes = hs->nbytes;
+    (*n)++;
+}
+
+/* Collects deduplicated live CUDA REF_HANDLE ranges referenced by pl once per eager call. */
+static int dlp_collect_plan_ref_handles(RtState *st, const RtCompiledPlan *pl,
+                                        RtDlpRefRange *out, int cap, bool *overflow) {
+    int n = 0;
+    *overflow = false;
+    for (int i = 0; i < pl->n_ops && !*overflow; ++i) {
+        const RtPlanOp *op = &pl->ops[i];
+        for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])) && !*overflow; ++r) {
+            if (op->refs[r].kind == REF_HANDLE) {
+                dlp_add_ref_range(st, op->refs[r].handle, out, cap, &n, overflow);
+            }
+        }
+        if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
+            for (int a = 0; a < op->klaunch->nargs && !*overflow; ++a) {
+                const RtPlanKernelArg *pa = &op->klaunch->args[a];
+                if ((pa->arg_kind == 1 || pa->arg_kind == 2) && pa->ref.kind == REF_HANDLE) {
+                    dlp_add_ref_range(st, pa->ref.handle, out, cap, &n, overflow);
+                }
+            }
+        }
+    }
+    return n;
+}
+
+/* Fallback full scan when a plan references more than 256 distinct live CUDA REF_HANDLE slots. */
+static bool dlp_overlaps_plan_ref_handles(RtState *st, const RtCompiledPlan *pl,
+                                          uint64_t dev_ptr, size_t nbytes) {
+    for (int i = 0; i < pl->n_ops; ++i) {
+        const RtPlanOp *op = &pl->ops[i];
+        for (int r = 0; r < (int)(sizeof(op->refs) / sizeof(op->refs[0])); ++r) {
+            if (op->refs[r].kind != REF_HANDLE) continue;
+            const RtSlot *hs = rt_lookup_handle(st, op->refs[r].handle);
+            if (hs && hs->is_cuda && dlp_ranges_overlap(dev_ptr, nbytes, (uint64_t)hs->dev_ptr, hs->nbytes)) {
+                return true;
+            }
+        }
+        if (op->kind == POP_KERNEL_LAUNCH && op->klaunch) {
+            for (int a = 0; a < op->klaunch->nargs; ++a) {
+                const RtPlanKernelArg *pa = &op->klaunch->args[a];
+                if ((pa->arg_kind != 1 && pa->arg_kind != 2) || pa->ref.kind != REF_HANDLE) continue;
+                const RtSlot *hs = rt_lookup_handle(st, pa->ref.handle);
+                if (hs && hs->is_cuda && dlp_ranges_overlap(dev_ptr, nbytes, (uint64_t)hs->dev_ptr, hs->nbytes)) {
+                    return true;
+                }
+            }
+        }
+    }
+    return false;
+}
+
 /* Executes pl eagerly on caller_stream (CUDA) or host (CPU), writing non-overlapping 256B-aligned
  * CUDA plan outputs directly into caller device pointers with zero D2D copy and bounded cu_pool. */
 static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_stream,
@@ -703,19 +774,16 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
     static uint64_t reg_h[RT_PLAN_MAX_OPS];
     static int32_t reg_to_out[RT_PLAN_MAX_OPS];
     memset(reg_h, 0, (size_t)pl->n_ops * sizeof(uint64_t));
-    if (st->is_cuda && pl->cg_async_pending && pl->cg_async_stream != caller_stream) {
-        if (!dlp_sync_stream(st, pl->cg_async_stream)) {
-            return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before eager failed");
-        }
-        pl->cg_async_pending = false;
-        pl->cg_async_stream = NULL;
+    if (st->is_cuda && pl->cg_async_pending && !rt_plan_async_wait_stream(st, pl, caller_stream)) {
+        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED async join before eager failed");
     }
-    if (st->is_cuda && st->dlpack_pool_ev_pending && st->dlpack_pool_stream != caller_stream) {
-        if (!rt_dlpack_pool_sync(st)) {
-            return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool event join before eager failed");
-        }
+    if (st->is_cuda && st->dlpack_pool_ev_pending && !rt_dlpack_pool_wait_stream(st, caller_stream)) {
+        return ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool event join before eager failed");
     }
     if (st->is_cuda) {
+        RtDlpRefRange ref_ranges[256];
+        bool ref_overflow = false;
+        int n_refs = (n_out > 0) ? dlp_collect_plan_ref_handles(st, pl, ref_ranges, 256, &ref_overflow) : 0;
         for (int i = 0; i < pl->n_ops; ++i) reg_to_out[i] = -1;
         for (int32_t j = 0; j < n_out; ++j) {
             int ri = pl->out_regs[j];
@@ -735,6 +803,18 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
                 if (m != j && dlp_ranges_overlap(outputs[j].dev_ptr, out_nbytes[j],
                                                  outputs[m].dev_ptr, out_nbytes[m])) {
                     overlaps = true;
+                }
+            }
+            if (!overlaps) {
+                if (ref_overflow) {
+                    overlaps = dlp_overlaps_plan_ref_handles(st, pl, outputs[j].dev_ptr, out_nbytes[j]);
+                } else {
+                    for (int h = 0; h < n_refs && !overlaps; ++h) {
+                        if (dlp_ranges_overlap(outputs[j].dev_ptr, out_nbytes[j],
+                                               ref_ranges[h].dev_ptr, ref_ranges[h].nbytes)) {
+                            overlaps = true;
+                        }
+                    }
                 }
             }
             if (!overlaps) reg_to_out[ri] = j;
@@ -804,7 +884,14 @@ static int32_t dlp_exec_eager(RtState *st, RtCompiledPlan *pl, CUstream caller_s
             if (!dlp_sync_stream(st, caller_stream) && rc == RT_FFI_OK) {
                 rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED eager stream sync failed");
             }
-            if (!st->poisoned) st->dlpack_pool_ev_pending = false;
+            if (!st->poisoned) {
+                st->dlpack_pool_ev_pending = false;
+                if (pl->cg_async_pending && pl->cg_async_stream == caller_stream) {
+                    pl->cg_async_pending = false;
+                    pl->cg_async_stream = NULL;
+                    pl->cg_async_ev_recorded = false;
+                }
+            }
         } else if (st->cu_pool_len > 0) {
             if (!dlp_mark_pool_event(st, caller_stream)) {
                 rc = ffi_fail(RT_FFI_E_POISONED, "ERR_SESSION_POISONED pool event record failed");
