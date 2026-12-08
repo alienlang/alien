@@ -235,16 +235,27 @@
       (t (let ((e (atom-end s i n)))
            (strip-css-comments-go s e n nil (strbuf-push-slice! sb s i e))))))
 
-  ;; s without its CSS comments.
+  ;; s without its CSS comments (zero allocation when no '/' is present).
   (def- strip-css-comments ((s str)) -> str
-    (strip-css-comments-go s 0 (len s) nil (strbuf-new (len s))))
+    (if (fx< (bytes-find-byte s 0 47) 0) s (strip-css-comments-go s 0 (len s) nil (strbuf-new (len s)))))
 
-  ;; Find first index of byte ch in [i, n), or -1.
+  ;; Find first index of byte ch in [i, n) via bytes-find-byte, or -1.
   (def- find-b ((s str) (i i64) (n i64) (ch i64)) -> i64
+    (if (fx>= i n)
+      -1
+      (let ((p (bytes-find-byte s i ch)))
+        (if (and (fx>= p 0) (fx< p n)) p -1))))
+
+  ;; True when s contains any ASCII uppercase byte.
+  (def- has-upper? ((s str) (i i64) (n i64)) -> bool
     (cond
-      ((>= i n) -1)
-      ((= (byte s i) ch) i)
-      (t (find-b s (+ i 1) n ch))))
+      ((fx>= i n) nil)
+      ((and (fx>= (byte s i) 65) (fx<= (byte s i) 90)) t)
+      (t (has-upper? s (fx+ i 1) n))))
+
+  ;; ASCII lowercase without allocation when already lowercase.
+  (def- fast-lo ((s str)) -> str
+    (if (has-upper? s 0 (len s)) (bytes-ascii-downcase s) s))
 
   ;; Saturating specificity key a * 10^12 + b * 10^6 + c, each count clamped to [0, 999999]: keys order exactly as
   ;; the (a, b, c) triples do (Selectors 4 compares them lexicographically, so no number of classes outranks one id)
@@ -382,13 +393,13 @@
              (col (find-b raw 0 (len raw) 58)))
         (if (<= col 0)
           (parse-decls-loop (cdr items) decls urls)
-          (let* ((prop (bytes-ascii-downcase (trim (sub raw 0 col))))
+          (let* ((prop (fast-lo (trim (sub raw 0 col))))
                  (v0 (trim (sub raw (+ col 1) (len raw))))
-                 (vl (bytes-ascii-downcase v0))
-                 (vn (len vl))
-                 (imp (and (>= vn 10) (equal (sub vl (- vn 10) vn) "!important")))
+                 (vn (len v0))
+                 (has-bang (and (fx>= vn 10) (fx>= (bytes-find-byte v0 0 33) 0)))
+                 (imp (and has-bang (equal (bytes-ascii-downcase (sub v0 (- vn 10) vn)) "!important")))
                  (val (if imp (trim (sub v0 0 (- vn 10))) v0))
-                 (us (if (fx< (find-b val 0 (len val) 40) 0) nil (extract-all-urls val))))
+                 (us (if (fx< (bytes-find-byte val 0 40) 0) nil (extract-all-urls val))))
             (parse-decls-loop (cdr items) (cons (make-cssdecl prop val imp) decls) (if (null us) urls (append (reverse us) urls))))))))
 
   ;; Declarations and URLs of an inline `style="..."` attribute, comments stripped first as for a stylesheet.
@@ -620,19 +631,60 @@
         ((and (>= n 3) (equal (sub s (- n 2) n) "em")) (* (extract-first-px s 0 (- n 2)) 256))
         (t -1))))
 
-  ;; Resolve var(--name[, fallback]) with cycle/depth cap <= 8.
+  ;; Find matching ')' for '(' at i-1 with paren nesting, or -1.
+  (def- match-rparen ((s str) (i i64) (n i64) (d i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 40) (match-rparen s (fx+ i 1) n (fx+ d 1)))
+      ((fx= (byte s i) 41) (if (fx= d 1) i (match-rparen s (fx+ i 1) n (fx- d 1))))
+      (t (match-rparen s (fx+ i 1) n d))))
+
+  ;; Find first top-level comma (depth 0) in s[i, n), or -1.
+  (def- find-top-comma ((s str) (i i64) (n i64) (d i64)) -> i64
+    (cond
+      ((fx>= i n) -1)
+      ((fx= (byte s i) 40) (find-top-comma s (fx+ i 1) n (fx+ d 1)))
+      ((fx= (byte s i) 41) (find-top-comma s (fx+ i 1) n (if (fx> d 0) (fx- d 1) 0)))
+      ((and (fx= d 0) (fx= (byte s i) 44)) i)
+      (t (find-top-comma s (fx+ i 1) n d))))
+
+  ;; Resolve nested and embedded var(--name[, fallback]) with cycle/depth cap <= 8 and output cap <= 1024 B.
+  (def- resolve-var-scan ((s str) (i i64) (n i64) (vars (map str str)) (depth i64) (rem i64) (sb !strbuf))
+      -> (pair str i64)
+    (if (or (fx>= i n) (fx>= (strbuf-len sb) 1024) (fx<= rem 0))
+      (cons (strbuf-to-str sb) rem)
+      (let ((lp (bytes-find-byte s i 40)))
+        (cond
+          ((fx< lp 0) (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) rem))
+          ((and (fx>= lp (fx+ i 3))
+                (let ((b0 (byte s (fx- lp 3))) (b1 (byte s (fx- lp 2))) (b2 (byte s (fx- lp 1))))
+                  (and (or (fx= b0 118) (fx= b0 86)) (or (fx= b1 97) (fx= b1 65)) (or (fx= b2 114) (fx= b2 82))))
+                (or (fx= lp (fx+ i 3)) (not (ident-byte? (byte s (fx- lp 4))))))
+           (let* ((vs (fx- lp 3))
+                  (rp (match-rparen s (fx+ lp 1) n 1)))
+             (if (fx< rp 0)
+               (cons (strbuf-to-str (strbuf-push-slice! sb s i n)) rem)
+               (let* (((sb1 !strbuf) (if (fx> vs i) (strbuf-push-slice! sb s i vs) sb))
+                      (inner (trim (sub s (fx+ lp 1) rp)))
+                      (comma (find-top-comma inner 0 (len inner) 0))
+                      (vname (if (fx< comma 0) inner (trim (sub inner 0 comma))))
+                      (fb (if (fx< comma 0) "" (trim (sub inner (fx+ comma 1) (len inner)))))
+                      (pr (if (has vars vname)
+                            (resolve-css-var-b (get vars vname) vars (fx+ depth 1) (fx- rem 1))
+                            (resolve-css-var-b fb vars (fx+ depth 1) (fx- rem 1)))))
+                 (resolve-var-scan s (fx+ rp 1) n vars depth (cdr pr) (strbuf-push-str! sb1 (car pr)))))))
+          (t
+           (resolve-var-scan s (fx+ lp 1) n vars depth rem (strbuf-push-slice! sb s i (fx+ lp 1))))))))
+
+  ;; Bounded nested var() resolver threading remaining expansion budget (stops exponential k^8 empty bombs).
+  (def- resolve-css-var-b ((val str) (vars (map str str)) (depth i64) (rem i64)) -> (pair str i64)
+    (if (or (fx>= depth 8) (fx<= rem 0) (fx< (len val) 6) (fx< (bytes-find-byte val 0 40) 0))
+      (cons val rem)
+      (resolve-var-scan val 0 (len val) vars depth rem (strbuf-new (len val)))))
+
+  ;; Resolve var(--name[, fallback]) with cycle/depth <= 8 and shared budget <= 32 expansions.
   (def- resolve-css-var ((val str) (vars (map str str)) (depth i64)) -> str
-    (let* ((s (trim val)) (n (len s)))
-      (if (or (>= depth 8) (< n 6) (not (equal (bytes-ascii-downcase (sub s 0 4)) "var("))
-              (not (= (byte s (- n 1)) 41)))
-        s
-        (let* ((inner (trim (sub s 4 (- n 1))))
-               (comma (find-b inner 0 (len inner) 44))
-               (vname (if (< comma 0) inner (trim (sub inner 0 comma))))
-               (fb (if (< comma 0) "" (trim (sub inner (+ comma 1) (len inner))))))
-          (if (has vars vname)
-            (resolve-css-var (get vars vname) vars (+ depth 1))
-            (resolve-css-var fb vars (+ depth 1)))))))
+    (car (resolve-css-var-b val vars depth 32)))
 
   ;; Set only top or left margin/offset without clobbering all 4 margins (fixes top/left CSS override!).
   (def- style-with-margin-t ((st ast/ComputedStyle) (mt i64)) -> ast/ComputedStyle
@@ -908,10 +960,25 @@
   (def- frac-milli ((s str) (i i64) (e i64) (acc i64) (scale i64)) -> i64
     (if (or (>= i e) (= scale 0)) acc (frac-milli s (+ i 1) e (+ acc (* (- (byte s i) 48) scale)) (/ scale 10))))
 
-  ;; Resolved length in whole pixels of one CSS length token: px, em (font-px), rem (16px root), % (of rel-px),
-  ;; vw/vh (of rel-px), pt, and unitless 0; `css-len-none` for auto/none/calc()/unknown units.
-  (def css-len-px ((raw str) (font-px i64) (rel-px i64)) -> i64
-    (let* ((s (bytes-ascii-downcase (trim raw))) (n (len s)) (nv (num-milli s 0 n)) (v (car nv)) (e (cdr nv))
+  ;; Evaluate simple binary `calc(a + b)` or `calc(a - b)` (bounded, never crashes on malformed expressions).
+  (def- eval-calc-px ((inner str) (font-px i64) (rel-px i64)) -> i64
+    (let ((ts (value-tokens inner 0 (len inner) 0 0 nil)))
+      (cond
+        ((= (len ts) 1) (css-len-px-simple (at ts 0) font-px rel-px))
+        ((= (len ts) 3)
+         (let ((a (css-len-px-simple (at ts 0) font-px rel-px))
+               (op (at ts 1))
+               (b (css-len-px-simple (at ts 2) font-px rel-px)))
+           (cond
+             ((or (= a (css-len-none)) (= b (css-len-none))) (css-len-none))
+             ((equal op "+") (+ a b))
+             ((equal op "-") (- a b))
+             (t (css-len-none)))))
+        (t (css-len-none)))))
+
+  ;; Resolved length in whole pixels of one non-calc CSS length token.
+  (def- css-len-px-simple ((s str) (font-px i64) (rel-px i64)) -> i64
+    (let* ((n (len s)) (nv (num-milli s 0 n)) (v (car nv)) (e (cdr nv))
            (unit (sub s e n)))
       (cond
         ((= e 0) (css-len-none))
@@ -925,6 +992,14 @@
         ((equal unit "pt") (/ (* v 4) 3000))
         ((equal unit "ch") (/ (* v font-px) 2000))
         (t (css-len-none)))))
+
+  ;; Resolved length in whole pixels of one CSS length token: px, em, rem, %, vw/vh, pt, ch, simple calc(),
+  ;; and unitless 0; `css-len-none` for auto/none/unknown units or complex calc().
+  (def css-len-px ((raw str) (font-px i64) (rel-px i64)) -> i64
+    (let* ((s (fast-lo (trim raw))) (n (len s)))
+      (if (and (fx> n 6) (equal (sub s 0 5) "calc(") (fx= (byte s (fx- n 1)) 41))
+        (eval-calc-px (trim (sub s 5 (fx- n 1))) font-px rel-px)
+        (css-len-px-simple s font-px rel-px))))
 
   ;; Whitespace-separated top-level tokens of a CSS value (parentheses kept whole: `rgb(1, 2, 3) 4px`).
   (def- value-tokens ((s str) (i i64) (n i64) (st0 i64) (depth i64) (acc (list str))) -> (list str)

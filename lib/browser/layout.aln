@@ -569,29 +569,34 @@
         (if (style-is-plain? (at styles i)) (fxor mask (fxshl 1 i)) mask))))
 
   ;; Plain-style NK-TEXT leaf (k is always NK-TEXT, so the semantic font size is the style size): wraps text into lines at avail-w with zero padding/margins (small dedicated frame).
-  (def- layout-text-leaf ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (env LayoutEnv)
-                          (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
+  (def- text-leaf-box ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (env LayoutEnv)
+                       (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> LayoutBox
     (let* ((fs (let ((f (ast/computedstyle-font-size-q4 st))) (if (fx<= f 0) 256 f)))
            (line-h (qadd fs (fx/ fs 3)))
            (disp (ast/amlnode-text nd))
            (lines (wrap-text-lines disp avail-w fs (layoutenv-font env)))
            (final-h (if (or (null lines) (null (cdr lines))) line-h (fx* (len lines) line-h))))
-      (make-boxstep
-        (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st disp lines
-          (ast/amlnode-action-id nd) "" nil final-h)
-        (fx+ nid 1))))
+      (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st disp lines
+        (ast/amlnode-action-id nd) "" nil final-h)))
+
+  ;; BoxStep wrapper of text-leaf-box (a leaf consumes exactly one node id).
+  (def- layout-text-leaf ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (env LayoutEnv)
+                          (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
+    (make-boxstep (text-leaf-box nd k st env x0 y0 avail-w nid) (fx+ nid 1)))
 
   ;; Plain-style 1-child container (heading/paragraph wrapping one child), inlining the plain text-leaf child.
   (def- layout-plain-container ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (lc LCtx)
                                 (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
     (let* ((c (car (ast/amlnode-children nd)))
            (csid (ast/amlnode-style-id c))
-           (s1 (if (and (fx= (ast/amlnode-kind c) (ast/NK-TEXT)) (fx>= csid 0) (fx< csid 60)
-                        (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
-                        (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0))
-                 (layout-text-leaf c (ast/NK-TEXT) (at (lctx-styles lc) csid) (lctx-env lc) x0 y0 avail-w (fx+ nid 1))
-                 (layout-node-at c lc x0 y0 avail-w (fx+ nid 1))))
-           (b1 (boxstep-box s1))
+           (leaf? (and (fx= (ast/amlnode-kind c) (ast/NK-TEXT)) (fx>= csid 0) (fx< csid 60)
+                       (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
+                       (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0)))
+           (s1 (if leaf? nil (layout-node-at c lc x0 y0 avail-w (fx+ nid 1))))
+           (b1 (if (null s1)
+                 (text-leaf-box c (ast/NK-TEXT) (at (lctx-styles lc) csid) (lctx-env lc) x0 y0 avail-w (fx+ nid 1))
+                 (boxstep-box s1)))
+           (next-id (if (null s1) (fx+ nid 2) (boxstep-next-id s1)))
            (bh (rectq4-h (layoutbox-rect b1)))
            (fs (effective-font-size-q4 k st))
            (line-h (qadd fs (fx/ fs 3)))
@@ -600,7 +605,7 @@
       (make-boxstep
         (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st txt nil (ast/amlnode-action-id nd)
           (if (fx= k (ast/NK-LINK)) txt "") (list b1) final-h)
-        (boxstep-next-id s1))))
+        next-id)))
 
   ;; Layout a single AmlNode at (x0, y0) within avail-w, returning BoxStep.
   ;; Includes O(1) bitmask fast paths for plain-style NK-TEXT leaves and 1-child flow containers.
@@ -787,9 +792,11 @@
         (if can-reuse
           (let* ((ob (car old-bs))
                  (bh (rectq4-h (layoutbox-rect ob)))
-                 (cnt (if (not (null (cdr old-bs)))
-                        (fx- (layoutbox-node-id (car (cdr old-bs))) nid)
-                        (count-box-list (layoutbox-children ob) 1))))
+                 (cnt (cond
+                        ((not (null (cdr old-bs))) (fx- (layoutbox-node-id (car (cdr old-bs))) nid))
+                        ;; Last new child: the advanced id only feeds the final next-id, which no caller reads.
+                        ((null (cdr new-cs)) 0)
+                        (t (count-box-list (layoutbox-children ob) 1)))))
             (layout-vstack-incr (cdr old-cs) (cdr old-bs) (cdr new-cs) lc x (qadd y0 bh) w gap
                                 (fx+ nid cnt) nil vm-same (cons ob acc)))
           (let* ((st (layout-node-at nc lc x y0 w nid))

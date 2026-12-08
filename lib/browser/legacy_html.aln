@@ -107,9 +107,29 @@
       (or (= (len ty) 0) (equal ty "text/javascript") (equal ty "application/javascript")
           (equal ty "module") (equal ty "text/ecmascript") (equal ty "application/ecmascript"))))
 
-  ;; Non-visual container tags whose subtrees are skipped in forgiving mode to avoid walking huge SVG/template trees.
+  ;; Non-visual container tags whose subtrees are skipped in forgiving mode to avoid walking huge SVG/MathML/template trees.
   (def- forgiving-skip-subtree? ((tname str)) -> bool
-    (or (equal tname "svg") (equal tname "noscript") (equal tname "template") (equal tname "iframe")))
+    (or (equal tname "svg") (equal tname "math") (equal tname "noscript") (equal tname "template") (equal tname "iframe")))
+
+  ;; HTML5 void elements that never have child nodes (avoids allocating a child WalkAcc on every img/br/meta/link/input).
+  (def- void-tag? ((tg str)) -> bool
+    (if (fx= (len tg) 0)
+      nil
+      (let ((b0 (byte tg 0)))
+        (cond
+          ((fx= b0 105) (or (equal tg "img") (equal tg "input")))
+          ((fx= b0 98) (or (equal tg "br") (equal tg "base")))
+          ((fx= b0 109) (equal tg "meta"))
+          ((fx= b0 108) (equal tg "link"))
+          ((fx= b0 104) (equal tg "hr"))
+          ((fx= b0 115) (equal tg "source"))
+          ((fx= b0 119) (equal tg "wbr"))
+          ((fx= b0 99) (equal tg "col"))
+          ((fx= b0 97) (equal tg "area"))
+          ((fx= b0 101) (equal tg "embed"))
+          ((fx= b0 112) (equal tg "param"))
+          ((fx= b0 116) (equal tg "track"))
+          (t nil)))))
 
   ;; Walk children of an html5 node with depth and node-count caps: strict mode (forg nil) fails closed, forgiving
   ;; mode (forg t) truncates cleanly by dropping the subtree past max_depth and every node past max_nodes.
@@ -136,12 +156,15 @@
                     (walkacc-blocked acc) (walkacc-ext-urls acc) (walkacc-title acc))))))
            ((eq kind 'element)
             (let* ((tname (fast-downcase (h5/html-tag-name doc nid)))
-                   (af (filter-attrs-loop (h5/html-attrs doc nid) tname (map)
-                         (walkacc-blocked acc) (walkacc-ext-urls acc)))
+                   (raw-attrs (h5/html-attrs doc nid))
+                   (has-a (not (null raw-attrs)))
+                   (af (if has-a
+                         (filter-attrs-loop raw-attrs tname (map) (walkacc-blocked acc) (walkacc-ext-urls acc))
+                         (vec (map) (walkacc-blocked acc) (walkacc-ext-urls acc))))
                    (attrs (at af 0))
                    (b1 (at af 1))
                    (eu1 (at af 2))
-                   (is-meta-refresh (and (equal tname "meta")
+                   (is-meta-refresh (and has-a (equal tname "meta")
                                          (equal (bytes-ascii-downcase (trim-ascii (get-or attrs "http-equiv" ""))) "refresh")))
                    (b2 (if is-meta-refresh (cons "blocked:<meta http-equiv=refresh>" b1) b1)))
               (cond
@@ -156,8 +179,8 @@
                        (cons body (walkacc-styles acc)) (walkacc-scripts acc) b2 eu1 (walkacc-title acc)))))
                 ((equal tname "script")
                  (let* ((skip-js (and forg
-                                      (or (> (len (trim-ascii (get-or attrs "src" ""))) 0)
-                                          (not (script-is-js-type? (get-or attrs "type" ""))))))
+                                      (or (and has-a (> (len (trim-ascii (get-or attrs "src" ""))) 0))
+                                          (and has-a (not (script-is-js-type? (get-or attrs "type" "")))))))
                         (body (if skip-js "" (h5/html-text-content doc nid)))
                         (sc1 (if (and forg (or skip-js (= (len (trim-ascii body)) 0)))
                                (walkacc-scripts acc)
@@ -165,7 +188,7 @@
                    (walk-h5-children doc (cdr kids) depth lims forg
                      (make-walkacc (walkacc-nodes acc) (+ (walkacc-cnt acc) 1)
                        (walkacc-styles acc) sc1 b2 eu1 (walkacc-title acc)))))
-                ((and forg (forgiving-skip-subtree? tname))
+                ((or (and forg (forgiving-skip-subtree? tname)) (void-tag? tname))
                  (walk-h5-children doc (cdr kids) depth lims forg
                    (make-walkacc (cons (make-legacynode tname attrs "" nil nid) (walkacc-nodes acc))
                      (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
@@ -176,16 +199,21 @@
                      (make-walkacc (cons (make-legacynode "title" attrs t0 nil nid) (walkacc-nodes acc))
                        (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 t1))))
                 (t
-                 (let ((sub-init (make-walkacc nil (+ (walkacc-cnt acc) 1) (walkacc-styles acc)
-                                   (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
-                   (match (walk-h5-children doc (h5/html-children doc nid) (+ depth 1) lims forg sub-init)
-                     ((res/Err e) (res/Err e))
-                     ((res/Ok sub)
-                      (let ((nd (make-legacynode tname attrs "" (reverse (walkacc-nodes sub)) nid)))
-                        (walk-h5-children doc (cdr kids) depth lims forg
-                          (make-walkacc (cons nd (walkacc-nodes acc)) (walkacc-cnt sub) (walkacc-styles sub)
-                            (walkacc-scripts sub) (walkacc-blocked sub) (walkacc-ext-urls sub)
-                            (walkacc-title sub)))))))))))
+                 (let ((sub-kids (h5/html-children doc nid)))
+                   (if (null sub-kids)
+                     (walk-h5-children doc (cdr kids) depth lims forg
+                       (make-walkacc (cons (make-legacynode tname attrs "" nil nid) (walkacc-nodes acc))
+                         (+ (walkacc-cnt acc) 1) (walkacc-styles acc) (walkacc-scripts acc) b2 eu1 (walkacc-title acc)))
+                     (let ((sub-init (make-walkacc nil (+ (walkacc-cnt acc) 1) (walkacc-styles acc)
+                                       (walkacc-scripts acc) b2 eu1 (walkacc-title acc))))
+                       (match (walk-h5-children doc sub-kids (+ depth 1) lims forg sub-init)
+                         ((res/Err e) (res/Err e))
+                         ((res/Ok sub)
+                          (let ((nd (make-legacynode tname attrs "" (reverse (walkacc-nodes sub)) nid)))
+                            (walk-h5-children doc (cdr kids) depth lims forg
+                              (make-walkacc (cons nd (walkacc-nodes acc)) (walkacc-cnt sub) (walkacc-styles sub)
+                                (walkacc-scripts sub) (walkacc-blocked sub) (walkacc-ext-urls sub)
+                                (walkacc-title sub)))))))))))))
            (t
             ;; Skip comments, doctype, and non-element/text nodes cleanly.
             (walk-h5-children doc (cdr kids) depth lims forg acc)))))))
@@ -305,19 +333,20 @@
                                 ((and (fx>= (len tg) 7) (equal (sub tg 0 7) "<script")) (find-sub-ci s "</script" e n))
                                 ((and (fx>= (len tg) 6) (equal (sub tg 0 6) "<style")) (find-sub-ci s "</style" e n))
                                 ((and (fx>= (len tg) 4) (equal (sub tg 0 4) "<svg")) (find-sub-ci s "</svg" e n))
+                                ((and (fx>= (len tg) 5) (equal (sub tg 0 5) "<math")) (find-sub-ci s "</math" e n))
                                 ((and (fx>= (len tg) 9) (equal (sub tg 0 9) "<noscript")) (find-sub-ci s "</noscript" e n))
                                 ((and (fx>= (len tg) 9) (equal (sub tg 0 9) "<template")) (find-sub-ci s "</template" e n))
                                 ((and (fx>= (len tg) 7) (equal (sub tg 0 7) "<iframe")) (find-sub-ci s "</iframe" e n))
                                 (t e))))
                 (strip-tags-go s (if (fx< skip-to 0) n skip-to) n (strbuf-push-byte! sb1 32)))))))))
 
-  ;; First index >= i of the lowercase ASCII needle nd in s (ASCII case-insensitive), or -1.
+  ;; First index >= i of the lowercase ASCII needle nd (starting with '<') in s (ASCII case-insensitive), or -1.
   (def- find-sub-ci ((s str) (nd str) (i i64) (n i64)) -> i64
-    (cond
-      ((> (+ i (len nd)) n) -1)
-      ((not (= (byte s i) 60)) (find-sub-ci s nd (+ i 1) n))
-      ((equal (bytes-ascii-downcase (sub s i (+ i (len nd)))) nd) i)
-      (t (find-sub-ci s nd (+ i 1) n))))
+    (let ((p (bytes-find-byte s i 60)))
+      (cond
+        ((or (fx< p 0) (fx> (fx+ p (len nd)) n)) -1)
+        ((equal (bytes-ascii-downcase (sub s p (fx+ p (len nd)))) nd) p)
+        (t (find-sub-ci s nd (fx+ p 1) n)))))
 
   ;; Fallback LegacyDoc holding one body text node (entities decoded) for input the html5 parser rejects.
   (def- fallback-text-doc ((raw str)) -> LegacyDoc
@@ -607,11 +636,12 @@
                   ((s4 !strbuf) (strbuf-push-str! s3 v)))
              (form-enc-pairs-go (cdr ps) nil (fx+ cnt 1) s4 next-len)))))))
 
+  ;; Find first index of byte ch in s[i, n) via SIMD/native bytes-find-byte, or -1.
   (def- find-char ((s str) (i i64) (n i64) (ch i64)) -> i64
-    (cond
-      ((fx>= i n) -1)
-      ((fx= (byte s i) ch) i)
-      (t (find-char s (fx+ i 1) n ch))))
+    (if (fx>= i n)
+      -1
+      (let ((p (bytes-find-byte s i ch)))
+        (if (and (fx>= p 0) (fx< p n)) p -1))))
 
   ;; Build a capability-checked, sec_url-validated, mixed-content-safe GET or POST form submission request.
   (def legacy-form-build-request ((action-url str) (base-url u/SafeUrl) (raw-method str)
