@@ -307,13 +307,17 @@
          (redir-pol (core/make-ssrfpolicy t (list 80 443) nil 2 t))
          (bad-redirs (list "" "https://127.0.0.1/v1" "https://169.254.169.254/latest"
                            "http://hooks.example.com/v1/in" "//127.0.0.1/v1" "//evil.example.com/v1"
-                           "https://hooks.example.com:8443/v1" "/v2, /v3" "/v2#frag"
+                           "https://hooks.example.com:8443/v1" "/v2, /v3" "/v2#bad frag"
+                           "https://evil.example.com/v2#frag" "http://hooks.example.com/v2#frag"
                            (cat "/v2\r\nEvil: 1") (cat "/" (rep "a" 4365))))
          (c4 (check-bad-redirs redir-pol base bad-redirs 0))
          ;; Extra blocked CIDRs must block both raw IPv4 and IPv4-mapped IPv6 forms.
          (extra-cidr (match (cidr/cidr-parse "93.184.216.0/24") ((res/Ok x) x) ((res/Err _) (error "FAIL: cidr"))))
          (extra-pol (core/make-ssrfpolicy nil (list 443) (list extra-cidr) 0 nil)))
     (chk "redir-same-origin-ok" (res/ok-p (core/webhook-redirect-url redir-pol base "/v2/next?x=1")))
+    (chk "redir-same-origin-frag-stripped"
+      (match (core/webhook-redirect-url redir-pol base "/v2#frag")
+        ((res/Ok u) (equal (core/webhookurl-target u) "/v2")) (_ nil)))
     (chk "extra-cidr-blocks-v4" (res/err-p (core/webhook-validate-resolved-ips extra-pol (list "93.184.216.34"))))
     (chk "extra-cidr-blocks-mapped" (res/err-p (core/webhook-validate-resolved-ips extra-pol (list "::ffff:93.184.216.34"))))
     (chk "extra-cidr-allows-other" (res/ok-p (core/webhook-validate-resolved-ips extra-pol (list "93.184.217.34"))))
@@ -323,7 +327,7 @@
                         ((res/Err (core/WebhookErrDnsFailed)) t) (_ nil)))
     (chk "dns-100-err" (match (core/webhook-validate-resolved-ips pol (dup-list "93.184.216.34" 100 nil))
                          ((res/Err (core/WebhookErrDnsFailed)) t) (_ nil)))
-    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 8))))))
+    (fx+ c1 (fx+ c2 (fx+ c3 (fx+ c4 9))))))
 
 ;; Verify every redirect Location in xs is rejected by webhook-redirect-url.
 (def- check-bad-redirs ((pol core/SsrfPolicy) (from core/WebhookUrl) (xs (list str)) (n i64)) -> i64

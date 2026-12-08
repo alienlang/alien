@@ -191,11 +191,20 @@
                (r3 (wt/resp-add-header r2 "vary" "Origin")))
           (if cred (wt/resp-with-header r3 "access-control-allow-credentials" "true") r3)))))
 
+  ;; Zero-allocation scan for a singleton header matching lowercase lk of length lkn: returns value or nil if absent/duplicated.
+  (def- hdr-single-scan ((hs (list (pair str str))) (lk str) (lkn i64) (found (? str))) -> (? str)
+    (if (null hs)
+      found
+      (let ((k (car (car hs))))
+        (if (and (fx= (len k) lkn) (or (equal k lk) (equal (wt/ascii-lower k) lk)))
+          (if (not (null found)) nil (hdr-single-scan (cdr hs) lk lkn (cdr (car hs))))
+          (hdr-single-scan (cdr hs) lk lkn found)))))
+
   ;; Apply validated CORS policy with Vary merging, fail-closed wildcard+credentials recheck, and OPTIONS preflight.
   (def (mw-cors !e) ((cfg CorsCfg)) -> (PureMiddleware !e) !e
     (lambda ((next (WebHandler !e))) -> (WebHandler !e)
       (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-        (let* ((origin0 (wt/req-header-get req "origin"))
+        (let* ((origin0 (hdr-single-scan (wt/webreq-headers req) "origin" 6 nil))
                (has-orig (not (null origin0)))
                (origin-s (if (null origin0) "" origin0))
                (origins (corscfg-origins cfg))
@@ -366,9 +375,9 @@
                        ((fx= (len sub-v) 0) (res/Err "jwt: sub claim is mandatory"))
                        (t (res/Ok sub-v)))))))))))))
 
-  ;; Extract Bearer token from Authorization header, or nil if absent/malformed.
+  ;; Extract Bearer token from a single Authorization header, or nil if absent, duplicated, or malformed.
   (def- extract-bearer ((req wt/WebReq)) -> (? str)
-    (let ((auth (wt/req-header-get req "authorization")))
+    (let ((auth (hdr-single-scan (wt/webreq-headers req) "authorization" 13 nil)))
       (if (and (not (null auth)) (fx> (len auth) 7) (equal (wt/ascii-lower (sub auth 0 7)) "bearer "))
         (sub auth 7 (len auth))
         nil)))
@@ -505,8 +514,8 @@
       nil
       (let* ((semi0 (bytes-find-byte s pos 59))
              (end (if (fx< semi0 0) n semi0))
-             (eq0 (bytes-find-byte s pos 61)))
-        (if (and (fx>= eq0 pos) (fx< eq0 end))
+             (eq0 (bytes-find-byte-in s pos end 61)))
+        (if (fx>= eq0 pos)
           (let* ((k (trim-ows (sub s pos eq0)))
                  (v (trim-ows (sub s (fx+ eq0 1) end))))
             (if (equal k want) v (cookie-scan s (fx+ end 1) n want)))
@@ -604,27 +613,44 @@
   (def csrf-safe-method-p ((method str)) -> bool
     (or (equal method "GET") (equal method "HEAD") (equal method "OPTIONS")))
 
-  ;; Enforce all 3 CSRF checks on every non-safe request: Sec-Fetch-Site same-origin, exact Origin, & masked token.
+  ;; Zero-allocation single-pass CSRF header check: validates singleton Origin (non-null) and Sec-Fetch-Site, and captures singleton X-CSRF-Token.
+  ;; Returns (values origin-ok tok-or-nil).
+  (def- csrf-hdrs-scan ((hs (list (pair str str))) (exp-orig str) (seen-o bool) (seen-s bool)
+                        (tok (? str)) (dup-tok bool)) -> (values bool (? str))
+    (if (null hs)
+      (values (or seen-o seen-s) (if dup-tok nil tok))
+      (let* ((k (car (car hs))) (v (cdr (car hs))) (kn (len k)))
+        (cond
+          ((and (fx= kn 6) (or (equal k "origin") (and (not (equal k "cookie")) (not (equal k "accept")) (equal (wt/ascii-lower k) "origin"))))
+           (if (or seen-o (equal v "null") (not (equal v exp-orig)))
+             (values nil nil)
+             (csrf-hdrs-scan (cdr hs) exp-orig t seen-s tok dup-tok)))
+          ((and (fx= kn 14) (or (equal k "sec-fetch-site") (and (not (equal k "content-length")) (equal (wt/ascii-lower k) "sec-fetch-site"))))
+           (if (or seen-s (not (equal v "same-origin")))
+             (values nil nil)
+             (csrf-hdrs-scan (cdr hs) exp-orig seen-o t tok dup-tok)))
+          ((and (fx= kn 12) (or (equal k "x-csrf-token") (and (not (equal k "content-type")) (equal (wt/ascii-lower k) "x-csrf-token"))))
+           (if (not (null tok))
+             (csrf-hdrs-scan (cdr hs) exp-orig seen-o seen-s tok t)
+             (csrf-hdrs-scan (cdr hs) exp-orig seen-o seen-s v dup-tok)))
+          (t (csrf-hdrs-scan (cdr hs) exp-orig seen-o seen-s tok dup-tok))))))
+
+  ;; Enforce all 3 CSRF checks on every non-safe request: singleton Sec-Fetch-Site/Origin, non-null Origin, & masked token.
   (def (mw-csrf !e) ((secret str) (expected-origin str) (session-fn (fn (wt/WebReq) (? str) !pure))) -> (PureMiddleware !e) !e
     (lambda ((next (WebHandler !e))) -> (WebHandler !e)
       (lambda ((req wt/WebReq) (env wt/ReqEnv)) -> wt/WebResp
-        (if (csrf-safe-method-p (wt/webreq-method req))
-          (funcall next req env)
-          (let* ((sfs (wt/req-header-get req "sec-fetch-site"))
-                 (orig (wt/req-header-get req "origin"))
-                 (hdr-ok (cond
-                           ((fx= (len expected-origin) 0) nil)
-                           ((and (null sfs) (null orig)) nil)
-                           ((and (not (null sfs)) (not (equal sfs "same-origin"))) nil)
-                           ((and (not (null orig)) (not (equal orig expected-origin))) nil)
-                           (t t))))
-            (if (not hdr-ok)
-              (wt/resp-text 403 "Forbidden: CSRF origin check failed")
-              (let ((sid (funcall session-fn req))
-                    (tok (wt/req-header-get req "x-csrf-token")))
-                (if (and (not (null sid)) (not (null tok)) (csrf-verify-token secret sid tok))
-                  (funcall next req env)
-                  (wt/resp-text 403 "Forbidden: CSRF token verification failed")))))))))
+        (cond
+          ((csrf-safe-method-p (wt/webreq-method req)) (funcall next req env))
+          ((or (fx= (len expected-origin) 0) (equal expected-origin "null"))
+           (wt/resp-text 403 "Forbidden: CSRF origin check failed"))
+          (t
+           (bind ((hdr-ok bool) (tok (? str))) (csrf-hdrs-scan (wt/webreq-headers req) expected-origin nil nil nil nil)
+             (if (not hdr-ok)
+               (wt/resp-text 403 "Forbidden: CSRF origin check failed")
+               (let ((sid (funcall session-fn req)))
+                 (if (and (not (null sid)) (not (null tok)) (csrf-verify-token secret sid tok))
+                   (funcall next req env)
+                   (wt/resp-text 403 "Forbidden: CSRF token verification failed"))))))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Non-Overridable BREACH Guard & Opt-In Gzip Middleware
@@ -693,21 +719,33 @@
              ((fx> (parse-qvalue (sub wpart 2 (len wpart))) 0) 1)
              (t 0)))))))
 
-  ;; Scan the comma-separated Accept-Encoding list: any refused gzip member wins (fail-safe identity), else any enabled one.
-  (def- ae-scan-gzip ((s str) (pos i64) (n i64) (seen bool)) -> bool
+  ;; Scan one comma-separated Accept-Encoding header: 0 = refused (wins), 1 = enabled, -1 = not mentioned.
+  (def- ae-scan-gzip ((s str) (pos i64) (n i64) (state i64)) -> i64
     (if (fx>= pos n)
-      seen
+      state
       (let* ((c0 (bytes-find-byte s pos 44))
              (end (if (fx< c0 0) n c0))
              (cls (ae-token-gzip-class (sub s pos end))))
         (if (fx= cls 0)
-          nil
-          (ae-scan-gzip s (fx+ end 1) n (or seen (fx= cls 1)))))))
+          0
+          (ae-scan-gzip s (fx+ end 1) n (if (fx= cls 1) 1 state))))))
 
-  ;; True iff Accept-Encoding advertises gzip with q > 0.
+  ;; Scan all request headers directly for Accept-Encoding lines (zero intermediate list allocation).
+  (def- ae-scan-req-hdrs ((hs (list (pair str str))) (seen bool)) -> bool
+    (if (null hs)
+      seen
+      (let ((k (car (car hs))))
+        (if (and (fx= (len k) 15) (or (equal k "accept-encoding") (equal (wt/ascii-lower k) "accept-encoding")))
+          (let* ((h (cdr (car hs)))
+                 (res (ae-scan-gzip h 0 (len h) -1)))
+            (if (fx= res 0)
+              nil
+              (ae-scan-req-hdrs (cdr hs) (or seen (fx= res 1)))))
+          (ae-scan-req-hdrs (cdr hs) seen)))))
+
+  ;; True iff Accept-Encoding headers advertise gzip with q > 0 and no line refuses it.
   (def- accepts-gzip-p ((req wt/WebReq)) -> bool
-    (let ((ae (wt/req-header-get req "accept-encoding")))
-      (and (not (null ae)) (ae-scan-gzip ae 0 (len ae) nil))))
+    (ae-scan-req-hdrs (wt/webreq-headers req) nil))
 
   ;; True iff the response carries a header named lk (case-insensitive).
   (def- resp-has-hdr-p ((hs (list (pair str str))) (lk str)) -> bool

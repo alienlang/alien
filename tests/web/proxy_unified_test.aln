@@ -119,7 +119,26 @@
          (ci-bh2 (proxy/proxy-extract-client r-bad-host2 cfg))
          (r-fwd (mk-req (wt/ProtoH1) "127.0.0.1" "internal"
                   (list (cons "Forwarded" "for=\"[2001:db8::42]:443\";proto=https;host=\"[2001:db8::42]:8443\", for=10.0.0.7"))))
-         (ci-fwd (proxy/proxy-extract-client r-fwd cfg)))
+         (ci-fwd (proxy/proxy-extract-client r-fwd cfg))
+         ;; IPv4-mapped IPv6 intermediate trusted proxy is unwrapped consistently with ip-trusted-p.
+         (r-mapped (mk-req (wt/ProtoH1) "127.0.0.1" "internal"
+                     (list (cons "X-Forwarded-For" "203.0.113.5, ::ffff:10.0.0.9")
+                           (cons "X-Forwarded-Proto" "https")
+                           (cons "X-Forwarded-Host" "mapped.example.com"))))
+         (ci-mapped (proxy/proxy-extract-client r-mapped cfg))
+         ;; Quoted ';' or ',' inside RFC 7239 Forwarded parameters must not smuggle host=/proto=/for=.
+         (r-fwd-qsemi (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                        (list (cons "Forwarded" "by=\"edge;host=evil.test;x=1\";for=203.0.113.5"))))
+         (ci-fwd-qsemi (proxy/proxy-extract-client r-fwd-qsemi cfg))
+         (r-fwd-qcomma (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                         (list (cons "Forwarded" "ext=\"a,for=10.0.0.1;proto=https,b\";for=203.0.113.5"))))
+         (ci-fwd-qcomma (proxy/proxy-extract-client r-fwd-qcomma cfg))
+         (r-fwd-dup (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                      (list (cons "Forwarded" "for=203.0.113.5;host=good.test;host=evil.test"))))
+         (ci-fwd-dup (proxy/proxy-extract-client r-fwd-dup cfg))
+         (r-fwd-unterm (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                         (list (cons "Forwarded" "for=\"203.0.113.5;proto=https"))))
+         (ci-fwd-unterm (proxy/proxy-extract-client r-fwd-unterm cfg)))
     (chk "multi-trusted-p" (proxy/clientinfo-trusted-p ci-multi))
     (chk "multi-rtl-stops-first-untrusted" (equal (proxy/clientinfo-client-ip ci-multi) "203.0.113.5"))
     (chk "multi-xfp-https" (equal (proxy/clientinfo-proto ci-multi) "https"))
@@ -139,11 +158,160 @@
     (chk "rfc7239-fwd-ipv6" (equal (proxy/clientinfo-client-ip ci-fwd) "2001:db8::42"))
     (chk "rfc7239-fwd-proto" (equal (proxy/clientinfo-proto ci-fwd) "https"))
     (chk "rfc7239-fwd-host" (equal (proxy/clientinfo-host ci-fwd) "[2001:db8::42]:8443"))
+    (chk "mapped-v6-proxy-walk-client" (equal (proxy/clientinfo-client-ip ci-mapped) "203.0.113.5"))
+    (chk "mapped-v6-proxy-walk-proto" (equal (proxy/clientinfo-proto ci-mapped) "https"))
+    (chk "mapped-v6-proxy-walk-host" (equal (proxy/clientinfo-host ci-mapped) "mapped.example.com"))
+    (chk "fwd-quoted-semi-no-host-spoof" (equal (proxy/clientinfo-host ci-fwd-qsemi) "safe.example.com"))
+    (chk "fwd-quoted-semi-keeps-for" (equal (proxy/clientinfo-client-ip ci-fwd-qsemi) "203.0.113.5"))
+    (chk "fwd-quoted-comma-no-proto-spoof" (equal (proxy/clientinfo-proto ci-fwd-qcomma) "http"))
+    (chk "fwd-quoted-comma-keeps-for" (equal (proxy/clientinfo-client-ip ci-fwd-qcomma) "203.0.113.5"))
+    (chk "fwd-dup-host-fail-closed" (equal (proxy/clientinfo-host ci-fwd-dup) "safe.example.com"))
+    (chk "fwd-unterminated-quote-fail-closed"
+      (and (equal (proxy/clientinfo-client-ip ci-fwd-unterm) "127.0.0.1")
+           (equal (proxy/clientinfo-proto ci-fwd-unterm) "http")))
     (chk "auth-valid-ipv6" (proxy/proxy-valid-authority-p "[::1]:8443"))
     (chk "auth-reject-port0" (not (proxy/proxy-valid-authority-p "a.test:0")))
     (chk "auth-reject-port65536" (not (proxy/proxy-valid-authority-p "a.test:65536")))
     (chk "auth-reject-leading-zero-port" (not (proxy/proxy-valid-authority-p "a.test:080")))
-    23))
+    32))
+
+;; Repeat fragment frag k times into sb in O(k * len(frag)) time.
+(def- repeat-strbuf! ((sb !strbuf) (frag str) (k i64)) -> !strbuf
+  (if (fx<= k 0)
+    sb
+    (repeat-strbuf! (strbuf-push-str! sb frag) frag (fx- k 1))))
+
+;; Build prefix + (frag repeated k times) + suffix for large linear-time Forwarded regressions.
+(def- make-repeated-str ((pfx str) (frag str) (k i64) (sfx str)) -> str
+  (let* (((sb0 !strbuf) (strbuf-new (fx+ (fx+ (len pfx) (len sfx)) (fx* (len frag) k))))
+         ((sb1 !strbuf) (strbuf-push-str! sb0 pfx))
+         ((sb2 !strbuf) (repeat-strbuf! sb1 frag k))
+         ((sb3 !strbuf) (strbuf-push-str! sb2 sfx)))
+    (strbuf-to-str sb3)))
+
+;; Verify client-injected unbalanced quotes in Forwarded never hide or steer proxy-appended right-hand elements
+;; (including when the proxy element itself contains quoted values with escaped quotes/commas),
+;; and verify 64 KB escape-run / quoted-span inputs stay strictly linear-time.
+(def- test-fwd-unbalanced-quotes () -> i64 !io
+  (let* ((cfg (proxy/trusted-proxy-private-cfg 4))
+         ;; Separate headers: attacker sends unbalanced quote, trusted proxy appends client IP.
+         (r-multi (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                    (list (cons "Forwarded" "for=\"x")
+                          (cons "Forwarded" "for=203.0.113.7"))))
+         (ci-multi (proxy/proxy-extract-client r-multi cfg))
+         ;; Single merged line with client unbalanced quote before proxy-appended element.
+         (r-merged (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                     (list (cons "Forwarded" "for=\"x, for=203.0.113.7"))))
+         (ci-merged (proxy/proxy-extract-client r-merged cfg))
+         ;; Trailing stray quote before comma + proto on proxy element.
+         (r-stray (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                    (list (cons "Forwarded" "a=b\", for=203.0.113.7;proto=http"))))
+         (ci-stray (proxy/proxy-extract-client r-stray cfg))
+         ;; Unbalanced quote ending with backslash before comma.
+         (r-bs (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                 (list (cons "Forwarded" "x=\"\\, for=203.0.113.7"))))
+         (ci-bs (proxy/proxy-extract-client r-bs cfg))
+         ;; IPv6 proxy-appended element after client unbalanced quote (single-line and multi-header).
+         (r-v6-1 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                   (list (cons "Forwarded" "x=\", for=\"[2001:db8::7]:1234\""))))
+         (ci-v6-1 (proxy/proxy-extract-client r-v6-1 cfg))
+         (r-v6-2 (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                   (list (cons "Forwarded" "for=\"x")
+                         (cons "Forwarded" "for=\"[2001:db8::7]:1234\""))))
+         (ci-v6-2 (proxy/proxy-extract-client r-v6-2 cfg))
+         ;; Balanced escaped-quote smuggling remains blocked.
+         (r-esc (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                  (list (cons "Forwarded" "by=\"x\\\";host=evil.test;y=\\\"z\";for=203.0.113.5"))))
+         (ci-esc (proxy/proxy-extract-client r-esc cfg))
+         ;; MED-A regressions: client unbalanced quote on same line before proxy-appended quoted value.
+         (r-ma-spoof (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                       (list (cons "Forwarded"
+                               "x=\", for=203.0.113.7;host=\"evil, for=6.6.6.6;proto=https;host=evil.test;x=\\\"\""))))
+         (ci-ma-spoof (proxy/proxy-extract-client r-ma-spoof cfg))
+         (r-ma-priv (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                      (list (cons "Forwarded"
+                              "x=\", for=203.0.113.7;host=\"evil, for=10.0.0.9;x=\\\"\""))))
+         (ci-ma-priv (proxy/proxy-extract-client r-ma-priv cfg))
+         (r-ma-ab (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                    (list (cons "Forwarded" "x=\", for=203.0.113.7;host=\"a\\\"b\""))))
+         (ci-ma-ab (proxy/proxy-extract-client r-ma-ab cfg))
+         (r-ma-vec1 (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                      (list (cons "Forwarded"
+                              "x=\", ext=\"a,for=10.0.0.1;proto=https,b\";for=203.0.113.5"))))
+         (ci-ma-vec1 (proxy/proxy-extract-client r-ma-vec1 cfg))
+         (r-ma-vec2 (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                      (list (cons "Forwarded"
+                              "\", ext=\"a,for=10.0.0.1;proto=https,b\";for=203.0.113.5"))))
+         (ci-ma-vec2 (proxy/proxy-extract-client r-ma-vec2 cfg))
+         (r-ma-vec3 (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                      (list (cons "Forwarded"
+                              "x=\\\", ext=\"a,for=10.0.0.1;proto=https,b\";for=203.0.113.5"))))
+         (ci-ma-vec3 (proxy/proxy-extract-client r-ma-vec3 cfg))
+         (r-ma-by (mk-req (wt/ProtoH1) "127.0.0.1" "safe.example.com"
+                    (list (cons "Forwarded"
+                            "x=\", for=203.0.113.5;by=\"x\\\";host=evil.test;y=\\\"z\""))))
+         (ci-ma-by (proxy/proxy-extract-client r-ma-by cfg))
+         (r-ma-2hop (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                      (list (cons "Forwarded" "x=\", for=203.0.113.7;host=\"a\\\"b\", for=10.0.0.9"))))
+         (ci-ma-2hop (proxy/proxy-extract-client r-ma-2hop cfg))
+         (r-ma-mal (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com"
+                     (list (cons "Forwarded" "for=6.6.6.6, for=\"203.0.113.5;proto=https"))))
+         (ci-ma-mal (proxy/proxy-extract-client r-ma-mal cfg))
+         ;; MED-B regressions: 64 KB hostile escape-run & repeated quoted-span inputs stay strictly O(N).
+         (big-esc (make-repeated-str "for=\"" "\\a" 32700 "\""))
+         (big-qsp (make-repeated-str "" "\"a\"" 21800 ""))
+         (big-pfx (cat big-esc ", for=203.0.113.7"))
+         (r-big-esc (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com" (list (cons "Forwarded" big-esc))))
+         (r-big-qsp (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com" (list (cons "Forwarded" big-qsp))))
+         (r-big-pfx (mk-req (wt/ProtoH1) "10.0.0.1" "safe.example.com" (list (cons "Forwarded" big-pfx))))
+         (t0 (net/acr-monotonic-ns))
+         (ci-big-esc (proxy/proxy-extract-client r-big-esc cfg))
+         (ci-big-qsp (proxy/proxy-extract-client r-big-qsp cfg))
+         (ci-big-pfx (proxy/proxy-extract-client r-big-pfx cfg))
+         (big-ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000)))
+    (chk "fwd-unbal-multi-hdr-ipv4" (equal (proxy/clientinfo-client-ip ci-multi) "203.0.113.7"))
+    (chk "fwd-unbal-single-line-ipv4" (equal (proxy/clientinfo-client-ip ci-merged) "203.0.113.7"))
+    (chk "fwd-unbal-stray-quote-ipv4"
+      (and (equal (proxy/clientinfo-client-ip ci-stray) "203.0.113.7")
+           (equal (proxy/clientinfo-proto ci-stray) "http")))
+    (chk "fwd-unbal-backslash-comma-ipv4" (equal (proxy/clientinfo-client-ip ci-bs) "203.0.113.7"))
+    (chk "fwd-unbal-single-line-ipv6" (equal (proxy/clientinfo-client-ip ci-v6-1) "2001:db8::7"))
+    (chk "fwd-unbal-multi-hdr-ipv6" (equal (proxy/clientinfo-client-ip ci-v6-2) "2001:db8::7"))
+    (chk "fwd-escaped-quote-no-host-spoof"
+      (and (equal (proxy/clientinfo-client-ip ci-esc) "203.0.113.5")
+           (equal (proxy/clientinfo-host ci-esc) "safe.example.com")))
+    (chk "fwd-rtl-quote-prefix-no-spoof-6666"
+      (and (equal (proxy/clientinfo-client-ip ci-ma-spoof) "203.0.113.7")
+           (equal (proxy/clientinfo-proto ci-ma-spoof) "http")
+           (equal (proxy/clientinfo-host ci-ma-spoof) "safe.example.com")))
+    (chk "fwd-rtl-quote-prefix-no-spoof-10009"
+      (equal (proxy/clientinfo-client-ip ci-ma-priv) "203.0.113.7"))
+    (chk "fwd-rtl-quote-prefix-escaped-ab"
+      (and (equal (proxy/clientinfo-client-ip ci-ma-ab) "203.0.113.7")
+           (equal (proxy/clientinfo-host ci-ma-ab) "safe.example.com")))
+    (chk "fwd-rtl-quote-prefix-ext-vec1"
+      (and (equal (proxy/clientinfo-client-ip ci-ma-vec1) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-ma-vec1) "http")))
+    (chk "fwd-rtl-quote-prefix-ext-vec2"
+      (and (equal (proxy/clientinfo-client-ip ci-ma-vec2) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-ma-vec2) "http")))
+    (chk "fwd-rtl-quote-prefix-ext-vec3"
+      (and (equal (proxy/clientinfo-client-ip ci-ma-vec3) "203.0.113.5")
+           (equal (proxy/clientinfo-proto ci-ma-vec3) "http")))
+    (chk "fwd-rtl-quote-prefix-by-escaped"
+      (and (equal (proxy/clientinfo-client-ip ci-ma-by) "203.0.113.5")
+           (equal (proxy/clientinfo-host ci-ma-by) "safe.example.com")))
+    (chk "fwd-rtl-quote-prefix-2hop"
+      (equal (proxy/clientinfo-client-ip ci-ma-2hop) "203.0.113.7"))
+    (chk "fwd-rtl-malformed-rightmost-fails-closed"
+      (and (equal (proxy/clientinfo-client-ip ci-ma-mal) "10.0.0.1")
+           (equal (proxy/clientinfo-proto ci-ma-mal) "http")))
+    (chk "fwd-64kb-escape-run-linear-fail-closed"
+      (and (equal (proxy/clientinfo-client-ip ci-big-esc) "10.0.0.1")
+           (equal (proxy/clientinfo-client-ip ci-big-qsp) "10.0.0.1")
+           (equal (proxy/clientinfo-client-ip ci-big-pfx) "203.0.113.7")
+           (fx< big-ms 500)))
+    17))
 
 ;; Verify RFC 9110 7.6.1 hop-by-hop stripping (including Connection-nominated headers) and sanitized upstream headers.
 (def- test-hop-by-hop-and-prep () -> i64
@@ -889,7 +1057,8 @@
          (n13 (test-pool-lease-monitor))
          (n14 (test-unified-host-validation))
          (n15 (test-shutdown-order-and-drain))
+         (n16 (test-fwd-unbalanced-quotes))
          (tot (fx+ (fx+ (fx+ (fx+ n1 n2) (fx+ n3 n4)) (fx+ (fx+ n5 n6) (fx+ n7 n8)))
-                   (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) n15)))))
+                   (fx+ (fx+ (fx+ n9 n10) (fx+ n11 n12)) (fx+ (fx+ n13 n14) (fx+ n15 n16))))))
     (print (cat "PASS proxy_unified_test (" (str tot) " checks)"))
     0))
