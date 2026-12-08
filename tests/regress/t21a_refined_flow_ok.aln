@@ -58,6 +58,15 @@
 (def (keep a) ((x a) (y a)) -> a y)
 (def- p8 () -> Port (keep (make-port 1) (make-port 25)))
 (def- p9 ((v (tuple Port i64))) -> (tuple Port i64) (let ((w v)) w))
+;; A precise type pattern over a function taking a refined parameter (alone or in a union), a bare type pattern over a
+;; list of refined values, `apply` with a `(list ...)` literal of mixed element types and a refined value handed over
+;; by `catch-return` stay accepted: only widening a function's refined parameter to an unknown one is refused.
+(def- q-use ((p Port)) -> i64 (port-val p))
+(def- q1 () -> i64 (match q-use ((: g (fn (Port) i64)) (funcall g (make-port 30)))))
+(def- q2 ((x (or (fn (Port) i64) i64))) -> i64 (match x ((: g (fn (Port) i64)) (funcall g (make-port 31))) ((: n i64) n)))
+(def- q3 ((x (list Port))) -> i64 (match x ((: xs list) (len xs))))
+(def- q4 ((n i64) (p Port)) -> i64 (+ n (port-val p)))
+(def- q5 () -> i64 (let ((v (catch-return (progn (return-val (make-port 34)) (make-port 35))))) (if (null v) 0 1)))
 (def main ()
   (list
     (list (port-val (car (l1))) (port-val (car (l2))) (port-val (car (l3 nil))) (port-val (vec-ref (v1) 0))
@@ -73,4 +82,5 @@
       (let ((x (p3 (make-port 26)))) (if (null x) 0 (port-val x))) (p4 (map ':a 1))
       (p5 (lambda ((cb (fn (Port) i64))) -> i64 (funcall cb (make-port 27)))) (len (p6 nil))
       (match (p7 (map ':p (make-port 28) ':q 2)) ((record (:p q) &open) (port-val q))) (port-val (p8))
-      (port-val (at (p9 (vec (make-port 29) 3)) 0)))))
+      (port-val (at (p9 (vec (make-port 29) 3)) 0)))
+    (list (q1) (q2 q-use) (q2 5) (q3 (l1)) (apply q4 (list 1 (make-port 32))) (q5))))
