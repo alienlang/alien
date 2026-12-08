@@ -688,6 +688,13 @@
       (join-mk-cont (cat (sub tln 0 (fx- (len tln) 1)) (cat " " (clean-mk-line (car rest)))) (cdr rest))
       tln)))
 
+;; Advance past the continuation lines consumed by `join-mk-cont` for `ln`.
+(def- skip-mk-cont ((ln str) (rest (list str))) -> (list str)
+  (let ((tln (s/trim (clean-mk-line ln))))
+    (if (and (s/ends-with tln "\\") (pairp rest))
+      (skip-mk-cont (car rest) (cdr rest))
+      rest)))
+
 ;; Verify every required domain target appears in the space-padded Makefile verify: prerequisite line.
 (def- check-verify-req-targets ((req (list str)) (padded str) (fails i64)) -> i64 !io
   (if (null req)
@@ -718,11 +725,14 @@
        (check-verify-req-targets req padded dup)))
     (t (check-verify-prereqs (cdr lines)))))
 
-;; The recipe lines that follow the target line `name:` in the Makefile lines, joined (empty when absent).
+;; The recipe lines that follow the target line `name:` in the Makefile lines, joined (empty when absent or when the
+;; target header itself carries an inline `;` recipe).
 (def- recipe-of ((lines (list str)) (name str)) -> str
   (cond
     ((null lines) "")
-    ((s/starts-with (car lines) (cat name ":")) (recipe-lines (cdr lines) ""))
+    ((s/starts-with (car lines) (cat name ":"))
+     (let ((hdr (join-mk-cont (car lines) (cdr lines))))
+       (if (s/contains hdr ";") "" (recipe-lines (skip-mk-cont (car lines) (cdr lines)) ""))))
     (t (recipe-of (cdr lines) name))))
 
 ;; Join the tab-indented recipe lines at the head of lines.
@@ -731,17 +741,20 @@
     (recipe-lines (cdr lines) (cat acc " " (car lines)))
     acc))
 
-;; The number of non-comment, non-recipe Makefile lines that name target before their first `:` (a rule, a
-;; double-colon rule or a target-specific variable). make keeps the last recipe given for a target with only a
-;; warning, so a second rule would silently replace a pinned one.
+;; The number of non-comment, non-recipe Makefile logical lines (backslash continuations joined via `join-mk-cont`)
+;; that name target before their first `:` (a rule, a double-colon rule or a target-specific variable). make keeps the
+;; last recipe given for a target with only a warning, so a second rule would silently replace a pinned one.
 (def- target-rule-count ((lines (list str)) (target str) (n i64)) -> i64
   (if (null lines)
     n
-    (let* ((l (car lines))
-           (c (string-find l ":" 0))
-           (named (and (fx>= c 0) (not (s/starts-with l "\t")) (not (s/starts-with l "#"))
-                       (not (null (member target (s/split-ws (sub l 0 c))))))))
-      (target-rule-count (cdr lines) target (if named (fx+ n 1) n)))))
+    (let ((l (car lines)))
+      (if (s/starts-with l "\t")
+        (target-rule-count (cdr lines) target n)
+        (let* ((joined (join-mk-cont l (cdr lines)))
+               (rest (skip-mk-cont l (cdr lines)))
+               (c (string-find joined ":" 0))
+               (named (and (fx>= c 0) (not (null (member target (s/split-ws (sub joined 0 c))))))))
+          (target-rule-count rest target (if named (fx+ n 1) n)))))))
 
 ;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: exactly one rule names the
 ;; target, and its recipe is exactly the pinned one, which ends with the unconditional runner invocation under
