@@ -3,8 +3,13 @@
 ;; map literal, a `cond` test-only clause, a bare container or `fn` in a union or record, a union with several members
 ;; of one head, a record pattern default, a function parameter (an `(fn (any) R)` slot, a widening to `fn` or `any`,
 ;; an untyped parameter, a nested callback), a tuple literal, record width, a generic argument or body, a struct or
-;; ADT cast, or a function stored in a struct or a mixed vector. Each case compiles one program with ./build/alien and
-;; must fail with the diagnostic named beside it (lib/rational's RatLimits included, which forged 10^12 before).
+;; ADT cast, or a function stored in a struct or a mixed vector. Nor does a function taking a refined newtype (or
+;; trusting a pure callback) lose its parameter types through an exact type pattern binder in `match` or `if-match`
+;; (`fn`, a bare container, `(or fn str)`, `(record (:f any))`, a struct read as `vec`, a nested pattern), through the
+;; `#(ok val)` vector of `xa-try`, or through `catch-return` / `return-val`; and `spawn` checks a refined parameter of
+;; the spawned function in every mode, against `any`, a bare list, a pair chain or a raw `i64`. Each case compiles one
+;; program with ./build/alien and must fail with the diagnostic named beside it (lib/rational's RatLimits included,
+;; which forged 10^12 before); the accepted cases must build and print their value.
 
 ;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
 (def- tf-expect ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
@@ -17,6 +22,19 @@
          (_u1 (xa-try (lambda () (sys-unlink fp))))
          (_u2 (xa-try (lambda () (sys-unlink bp)))))
     (and (not (fx= (car r) 0)) (fx>= (string-find comb want 0) 0))))
+
+;; Compiles `src` (as `dir/tag.aln`) with ./build/alien and runs its `main`, returning t when the build succeeds and
+;; the run prints `want`.
+(def- tf-accept ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
+  (let* ((fp (cat dir (cat "/" (cat tag ".aln"))))
+         (bp (cat dir (cat "/" (cat tag ".bin"))))
+         (_w (write-file fp src))
+         (r (sys-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache" "--lib-dir" "lib"
+                        "--file" fp "--bin" bp) ""))
+         (o (if (fx= (car r) 0) (sys-exec (list bp "--call" "main") "") (list 1 "" "")))
+         (_u1 (xa-try (lambda () (sys-unlink fp))))
+         (_u2 (xa-try (lambda () (sys-unlink bp)))))
+    (and (fx= (car o) 0) (equal (cadr o) (cat want "\n")))))
 
 ;; The `(tag source want)` cases over `Port`; `m18` is message 18 for it.
 (def- tf-port-cases ((m18 str)) -> (list (list str))
@@ -78,6 +96,132 @@
         (cat q "(def (sneak a) ((x a) (y any)) -> a y)\n(def main () (q/ratlimits-max-digits (sneak (q/rat-limits-default) 1000000000000)))\n")
         "Type error in sneak: return expected a, got any"))))
 
+;; The `(tag source want)` cases of an exact type pattern binder widening a function that takes `Port` (message 18), or
+;; one trusting a pure callback, to the pattern type.
+(def- tf-match-cases ((m18 str)) -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n"))
+        (h "(struct H (f (fn (Port) i64)))\n"))
+    (list
+      (list "match_fn" (cat p "(def main () -> i64 (match use ((: g fn) (funcall g -5))))\n") m18)
+      (list "ifmatch_fn" (cat p "(def main () -> i64 (if-match (: g fn) use (funcall g -5) 0))\n") m18)
+      (list "match_union_scrut"
+        (cat p "(def- pick ((x (or (fn (Port) i64) i64))) -> i64 (match x ((: g fn) (funcall g -5)) ((: n i64) n)))\n") m18)
+      (list "match_union_pat"
+        (cat p (cat "(def- pick ((x (or (fn (Port) i64) i64))) -> i64\n"
+                 "  (match x ((: g (or fn str)) (if (functionp g) (funcall g -5) 0)) ((: n i64) n)))\n")) m18)
+      (list "match_list" (cat p "(def- pick ((x (list (fn (Port) i64)))) -> i64 (match x ((: xs list) (funcall (car xs) -5))))\n") m18)
+      (list "match_vec" (cat p "(def- pick ((x (vec (fn (Port) i64)))) -> i64 (match x ((: v vec) (funcall (vec-ref v 0) -5))))\n") m18)
+      (list "match_map"
+        (cat p "(def- pick ((x (map str (fn (Port) i64)))) -> i64 (match x ((: m map) (funcall (get m \"a\") -5))))\n") m18)
+      (list "match_pair" (cat p "(def- pick ((x (pair (fn (Port) i64) i64))) -> i64 (match x ((: q pair) (funcall (car q) -5))))\n") m18)
+      (list "match_future"
+        (cat p "(def- pick ((x (future (fn (Port) i64)))) -> i64 (match x ((: g future) (funcall (force g) -5))))\n") m18)
+      (list "match_tuple"
+        (cat p "(def- pick ((x (tuple (fn (Port) i64) i64))) -> i64 (match x ((: v vec) (funcall (vec-ref v 0) -5))))\n") m18)
+      (list "match_struct_vec" (cat p (cat h "(def- pick ((x H)) -> i64 (match x ((: v vec) (funcall (vec-ref v 1) -5))))\n"))
+        "type pattern vec would widen struct:h")
+      (list "match_record_any"
+        (cat p (cat "(def- pick ((r (record (:f (fn (Port) i64))))) -> i64\n"
+                 "  (match r ((: r2 (record (:f any))) (match r2 ((record (:f g)) (funcall g -5)))) (_ 0)))\n")) m18)
+      (list "match_nested" (cat p (cat h "(def main () (match (make-h use) ((H (: g fn)) (funcall g -5))))\n")) m18)
+      (list "match_cons_nested" (cat p "(def main () (match (cons use 1) ((cons (: g fn) _) (funcall g -5))))\n") m18)
+      (list "match_or_alt"
+        (cat p (cat "(def- pick ((x (or (fn (Port) i64) str))) -> i64\n"
+                 "  (match x ((or (: g fn) (: g str)) (if (functionp g) (funcall g -5) 0))))\n")) m18)
+      (list "match_record_field"
+        (cat p "(def- pick ((r (record (:f (fn (Port) i64))))) -> i64 (match r ((record (:f (: g fn))) (funcall g -5))))\n") m18)
+      (list "when_match_fn" (cat p "(def main () (when-match (: g fn) use (funcall g -5)))\n") m18)
+      (list "match_pure_cb"
+        (cat "(def- g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))\n"
+          "(def main () -> i64 (match g ((: h fn) (funcall h (lambda ((n i64)) -> i64 n)))))\n")
+        "type pattern fn would widen (fn ((fn (i64) i64)) i64)"))))
+
+;; The `(tag source want)` cases of a function taking `Port` (or a pure callback) escaping through the `#(ok val)`
+;; vector of `xa-try` or the `any` result of `catch-return`.
+(def- tf-escape-cases ((m18 str)) -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n")))
+    (list
+      (list "try_fn" (cat p "(def main () -> i64 (!try) (funcall (vec-ref (xa-try (lambda () -> (fn (Port) i64) use)) 1) -5))\n") m18)
+      (list "try_untyped" (cat p "(def main () -> i64 (!try) (funcall (vec-ref (xa-try (lambda () use)) 1) -5))\n") m18)
+      (list "try_named"
+        (cat p "(def- mk () -> (fn (Port) i64) use)\n(def main () -> i64 (!try) (funcall (vec-ref (xa-try mk) 1) -5))\n") m18)
+      (list "try_vec" (cat p "(def main () -> i64 (!try) (funcall (vec-ref (vec-ref (xa-try (lambda () (vec use))) 1) 0) -5))\n") m18)
+      (list "try_struct"
+        (cat p (cat "(struct H (f (fn (Port) i64)))\n"
+                 "(def main () -> i64 (!try) (funcall (vec-ref (vec-ref (xa-try (lambda () (make-h use))) 1) 1) -5))\n"))
+        "argument to xa-try expected any, got (fn () struct:h)")
+      (list "try_pure_cb"
+        (cat "(def- g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))\n"
+          "(def main () -> i64 (!try) (vec-len (xa-try (lambda () g))))\n")
+        "argument to xa-try expected any, got (fn () (fn ((fn (i64) i64)) i64))")
+      (list "catch_return_val"
+        (cat p "(def main () -> i64 (funcall (catch-return (progn (return-val use) (lambda ((n i64)) -> i64 n))) -5))\n") m18)
+      (list "catch_return_body" (cat p "(def main () -> i64 (funcall (catch-return use) -5))\n") m18)
+      (list "catch_return_nested" (cat p "(def main () (funcall (catch-return (catch-return (return-val use))) -5))\n") m18)
+      (list "return_val_callee" (cat p "(def- f () -> i64 (return-val use) 1)\n(def main () (funcall (catch-return (f)) -5))\n") m18))))
+
+;; The `(tag source want)` cases of `spawn` feeding the `Port` parameter of the spawned function from `any`, a bare
+;; list, a pair chain, a raw `i64`, through a function-typed variable or into an unknown callee.
+(def- tf-spawn-cases ((m18 str)) -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n"
+             "(def- worker ((parent pid) (p Port)) -> nil (!actors) (send parent (port-val p)))\n"))
+        (bad "argument to spawn expected port, got i64"))
+    (list
+      (list "spawn_any" (cat p "(def- forge ((x any)) -> i64 (!actors) (let* ((_ (spawn worker (list (self) x)))) (recv)))\n") m18)
+      (list "spawn_i64" (cat p "(def main () (!actors) (let* ((_ (spawn worker (list (self) -5)))) (recv)))\n") bad)
+      (list "spawn_bare_list" (cat p "(def- forge ((xs list)) -> i64 (!actors) (let* ((_ (spawn worker xs))) (recv)))\n") m18)
+      (list "spawn_pair"
+        (cat p "(def- forge ((x any)) -> i64 (!actors) (let* ((_ (spawn worker (cons (self) (cons x nil))))) (recv)))\n") m18)
+      (list "spawn_lambda"
+        (cat p "(def main () (!actors) (let* ((_ (spawn (lambda ((parent pid) (q Port)) (send parent (port-val q))) (list (self) -5)))) (recv)))\n")
+        bad)
+      (list "spawn_fn_var"
+        (cat p "(def- forge ((f (fn (pid Port) i64)) (x any)) -> i64 (!actors !dyn) (let* ((_ (spawn f (list (self) x)))) (recv)))\n") m18)
+      (list "spawn_unk_callee"
+        (cat p (cat "(def- use ((q Port)) -> i64 (port-val q))\n"
+                 "(def- forge ((f fn)) -> i64 (!actors !dyn) (let* ((_ (spawn f (list (self) use)))) (recv)))\n")) m18))))
+
+;; The lib/rational RatLimits forgeries of the three channels above.
+(def- tf-rat-channel-cases () -> (list (list str))
+  (let ((q (cat "(import rational :as q)\n" "(def- use ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))\n"))
+        (m18 "a value of type any cannot flow into refined newtype rational/ratlimits; construct it with rational/make-ratlimits"))
+    (list
+      (list "rat_match_fn" (cat q "(def main () (match use ((: g fn) (funcall g 1000000000000))))\n") m18)
+      (list "rat_try" (cat q "(def main () (!try) (funcall (vec-ref (xa-try (lambda () use)) 1) 1000000000000))\n") m18)
+      (list "rat_catch_return" (cat q "(def main () (funcall (catch-return use) 1000000000000))\n") m18)
+      (list "rat_spawn_any"
+        (cat q (cat "(def- worker ((parent pid) (lim q/RatLimits)) -> nil (!actors) (send parent (q/ratlimits-max-digits lim)))\n"
+                 "(def- forge ((x any)) -> i64 (!actors) (let* ((_ (spawn worker (list (self) x)))) (recv)))\n")) m18))))
+
+;; The `(tag source printed)` programs the seals keep accepting: a precise type pattern, a pure callback matched at its
+;; own type, an `xa-try` thunk returning a `Port`, `spawn` and `apply` with a `(list ...)` literal of mixed element
+;; types, and `spawn` with an argument list of plain types held in a variable.
+(def- tf-ok-cases () -> (list (list str))
+  (let ((p (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" "(def- use ((p Port)) -> i64 (port-val p))\n")))
+    (list
+      (list "ok_precise_pat" (cat p "(def main () -> i64 (match use ((: g (fn (Port) i64)) (funcall g (make-port 80)))))\n") "80")
+      (list "ok_pure_cb_pat"
+        (cat "(def- g ((cb (fn (i64) i64 !pure))) -> i64 (funcall cb 1))\n"
+          "(def main () -> i64 (match g ((: h (fn ((fn (i64) i64 !pure)) i64)) (funcall h (lambda ((n i64)) -> i64 (+ n 1))))))\n")
+        "2")
+      (list "ok_try_port" (cat p "(def main () -> i64 (!try) (let ((r (xa-try (lambda () (make-port 5))))) (if (vec-ref r 0) 1 0)))\n") "1")
+      (list "ok_spawn_lit"
+        (cat p (cat "(def- worker ((parent pid) (q Port)) -> nil (!actors) (send parent (port-val q)))\n"
+                 "(def main () (!actors) (let* ((_ (spawn worker (list (self) (make-port 7))))) (recv)))\n"))
+        "7")
+      (list "ok_apply_mixed" (cat p "(def- f ((n i64) (q Port)) -> i64 (+ n (port-val q)))\n(def main () -> i64 (apply f (list 1 (make-port 2))))\n") "3")
+      (list "ok_spawn_plain"
+        (cat "(def- w ((parent pid) (n i64) (s str)) -> nil (!actors) (send parent (+ n (len s))))\n"
+          "(def main () (!actors) (let* ((args (list (self) 3 \"ab\")) (_ (spawn w args))) (recv)))\n")
+        "5"))))
+
+;; Runs every accepted case of `cs`, prepending one boolean per case onto `acc` (results in reverse case order).
+(def- tf-accept-all ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
+  (if (null cs)
+    acc
+    (let ((c (car cs)))
+      (tf-accept-all dir (cdr cs) (cons (tf-accept dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
+
 ;; Runs every case of `cs`, prepending one boolean per case onto `acc` (results in reverse case order).
 (def- tf-run-all ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
   (if (null cs)
@@ -85,11 +229,14 @@
     (let ((c (car cs)))
       (tf-run-all dir (cdr cs) (cons (tf-expect dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
 
-;; Runs the Port and RatLimits cases; every element of the result is t.
+;; Runs the Port and RatLimits cases, then the accepted ones; every element of the result is t.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t21a_forge_live_" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
          (m18 "a value of type any cannot flow into refined newtype port; construct it with make-port")
-         (res (reverse (tf-run-all dir (append (tf-port-cases m18) (tf-rat-cases)) nil)))
+         (cs (append (append (tf-port-cases m18) (tf-rat-cases))
+               (append (append (tf-match-cases m18) (tf-escape-cases m18)) (append (tf-spawn-cases m18) (tf-rat-channel-cases)))))
+         (rej (tf-run-all dir cs nil))
+         (res (reverse (tf-accept-all dir (tf-ok-cases) rej)))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     res))
