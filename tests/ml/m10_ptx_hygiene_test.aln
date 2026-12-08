@@ -4,9 +4,13 @@
 ;;;   2. Dynamic discovery of every embedded `.version` + `.target` PTX module in `ext/ml/*.h` and
 ;;;      `ext/ml/alien_ml_rt.c` (regardless of symbol naming convention) plus dynamically emitted
 ;;;      paged-attention and quantized-KV decode variants, faithful C11 preprocessor extraction,
-;;;      kernel count check, and `ptxas` sm_80/sm_89/sm_90 0-spill / 0-stack check.
+;;;      kernel count check, and `ptxas` sm_80/sm_89/sm_90 0-spill / 0-stack check. Headers outside
+;;;      the `#include "..."` closure of `alien_ml_rt.c` (standalone C ABIs and tools) are
+;;;      extracted by one self-contained C11 translation unit per header, so their PTX is audited too.
 ;;;   3. Wave-T9A `--strict-types --caps none` regression gate on all 13 pure foundational ML modules,
 ;;;      plus a `--strict-types` external caller of ml.featprep dense fitting.
+;;;   4. `-Wall -Wextra -Werror` builds and CPU self-tests of the standalone ALDW streaming, Shampoo
+;;;      and RecSys e2e C ABI harnesses (their live CUDA parts run only where a GPU is present).
 ;;; Run from repo root:
 ;;;   build/alien -O1 --lib-dir lib --file tests/ml/m10_ptx_hygiene_test.aln --run main
 
@@ -95,7 +99,7 @@
         (scan-ml-hygiene-loop dir (cdr entries) count)))))
 
 ;; Gate 1: Verify 0 non-comment `!dyn` and 0 em dashes across all lib/ml/*.aln files.
-(def- test-gate1-ml-hygiene () -> bool (!io !fs-ro)
+(def- test-gate1-ml-hygiene () -> bool (!io !fs-ro !try)
   ;; Self-test the !dyn buffer scanner and spill parser against adversarial edge cases
   (assert-true "multiline string containing !dyn ignored"
                (fx= (buf-find-code-dyn-loop "(def x \"line1\n!dyn\nline3\")" 0 26 1 nil nil nil) 0))
@@ -125,6 +129,21 @@
                       (not (null (member "rt_llama3_tp4_ptx" found)))
                       (not (null (member "RT_TRAIN_OPT_MODULE" found)))
                       (not (null (member "ht_ptx" found))))))
+  (assert-true "include scanner keeps quoted includes and skips system, commented and string lines"
+               (let ((incs (local-includes-lines
+                             (list "#include \"rt_a.h\""
+                                   "  #  include \"rt_b.h\" /* trailing */"
+                                   "#include <stdio.h>"
+                                   "// #include \"rt_c.h\""
+                                   "    \"#include \\\"rt_d.h\\\"\\n\""
+                                   "#include \"\"")
+                             nil)))
+                 (and (fx= (length incs) 2) (equal (car incs) "rt_a.h") (equal (car (cdr incs)) "rt_b.h"))))
+  (assert-true "standalone PTX array name clash fails closed"
+               (not (eq (at (xa-try (lambda () (check-unique-groups (list (cons "rt_x_ptx.h" (list "RT_A_PTX")))
+                                                                    (list "RT_A_PTX"))))
+                            0)
+                        'ok)))
   (let* ((entries (sys-readdir "lib/ml"))
          (cnt (scan-ml-hygiene-loop "lib/ml" entries 0)))
     (assert-true "lib/ml has >= 75 .aln modules" (fx>= cnt 75))
@@ -189,6 +208,72 @@
                                          (extract-c-char-arrays-lines (s/split-lines txt) acc)))
         (discover-char-array-syms-loop dir (cdr entries) acc)))))
 
+;; Return the header name of a quoted `#include "name"` directive line, or nil for any other line.
+(def- local-include-name ((ln str)) -> (? str)
+  (let ((tl (s/trim ln)))
+    (if (not (s/starts-with tl "#"))
+      nil
+      (let ((rest (s/trim (sub tl 1 (len tl)))))
+        (if (not (s/starts-with rest "include"))
+          nil
+          (let* ((arg (s/trim (sub rest 7 (len rest))))
+                 (close (if (s/starts-with arg "\"") (string-find arg "\"" 1) -1)))
+            (if (fx> close 1) (sub arg 1 close) nil)))))))
+
+;; Collect the quoted include names of all source lines in order.
+(def- local-includes-lines ((lines (list str)) (acc (list str))) -> (list str)
+  (if (null lines)
+    (reverse acc)
+    (let ((nm (local-include-name (car lines))))
+      (local-includes-lines (cdr lines) (if (null nm) acc (cons nm acc))))))
+
+;; Return every ext/ml file reachable from the worklist through quoted includes.
+(def- reachable-includes-loop ((dir str) (work (list str)) (seen (list str))) -> (list str) (!fs-ro)
+  (if (null work)
+    seen
+    (let* ((name (car work))
+           (path (sh/path-join dir name)))
+      (if (or (not (null (member name seen))) (not (sh/file-p path)))
+        (reachable-includes-loop dir (cdr work) seen)
+        (reachable-includes-loop dir (append (local-includes-lines (s/split-lines (read-file path)) nil)
+                                             (cdr work))
+                                 (cons name seen))))))
+
+;; Keep the directory entries that appear in reach, preserving order.
+(def- reachable-entries ((entries (list str)) (reach (list str)) (acc (list str))) -> (list str)
+  (cond
+    ((null entries) (reverse acc))
+    ((null (member (car entries) reach)) (reachable-entries (cdr entries) reach acc))
+    (t (reachable-entries (cdr entries) reach (cons (car entries) acc)))))
+
+;; Group the file-scope char arrays of each header outside the alien_ml_rt.c include closure
+;; by header name. The runtime extractor cannot see those standalone headers, so each gets its own.
+(def- standalone-array-groups ((dir str) (entries (list str)) (reach (list str))
+                               (acc (list (pair str (list str))))) -> (list (pair str (list str))) (!fs-ro)
+  (if (null entries)
+    (reverse acc)
+    (let ((name (car entries)))
+      (if (or (not (s/ends-with name ".h")) (not (null (member name reach))))
+        (standalone-array-groups dir (cdr entries) reach acc)
+        (let ((syms (reverse (extract-c-char-arrays-lines
+                               (s/split-lines (read-file (sh/path-join dir name))) nil))))
+          (standalone-array-groups dir (cdr entries) reach
+                                   (if (null syms) acc (cons (cons name syms) acc))))))))
+
+;; Fail closed when a standalone array reuses an already-seen name, since dumps are keyed by symbol.
+(def- check-unique-syms ((header str) (syms (list str)) (seen (list str))) -> (list str)
+  (cond
+    ((null syms) seen)
+    ((not (null (member (car syms) seen)))
+     (error (cat "PTX ARRAY NAME CLASH: " (car syms) " in " header " duplicates another ext/ml array")))
+    (t (check-unique-syms header (cdr syms) (cons (car syms) seen)))))
+
+;; Check every standalone group against the runtime symbols and against each other.
+(def- check-unique-groups ((groups (list (pair str (list str)))) (seen (list str))) -> bool
+  (if (null groups)
+    t
+    (check-unique-groups (cdr groups) (check-unique-syms (car (car groups)) (cdr (car groups)) seen))))
+
 ;; Format C11 dump_if_ptx(...) calls for every discovered file-scope static const char array.
 (def- format-dump-calls ((syms (list str)) (acc (list str))) -> str
   (if (null syms)
@@ -244,15 +329,7 @@
        "#include \"alien_ml_rt.c\"\n"
        "#undef main\n\n"
        "static void dump_if_ptx(const char *dir, const char *name, const char *ptx) {\n"
-       "  if (!ptx || !strstr(ptx, \".version\") || !strstr(ptx, \".target\")) return;\n"
-       "  char path[512];\n"
-       "  snprintf(path, sizeof(path), \"%s/%s.ptx\", dir, name);\n"
-       "  FILE *f = fopen(path, \"wb\");\n"
-       "  if (!f) { fprintf(stderr, \"fopen failed: %s\\n\", path); exit(1); }\n"
-       "  fwrite(ptx, 1, strlen(ptx), f);\n"
-       "  fclose(f);\n"
-       "  printf(\"%s\\n\", name);\n"
-       "}\n\n"
+       (dump-if-ptx-body-c-src)
        (decode-variants-c-src)
        "int main(int argc, char **argv) {\n"
        "  if (argc < 2) return 2;\n"
@@ -268,6 +345,52 @@
     (reverse acc)
     (let ((nm (s/trim (car lines))))
       (parse-dumped-names (cdr lines) (if (fx> (len nm) 0) (cons nm acc) acc)))))
+
+;; Return the body of the C11 dump_if_ptx helper after its signature line; it writes one array to
+;; <dir>/<name>.ptx when the array is a PTX module. Both extractor kinds share it.
+(def- dump-if-ptx-body-c-src () -> str
+  (cat "  if (!ptx || !strstr(ptx, \".version\") || !strstr(ptx, \".target\")) return;\n"
+       "  char path[512];\n"
+       "  snprintf(path, sizeof(path), \"%s/%s.ptx\", dir, name);\n"
+       "  FILE *f = fopen(path, \"wb\");\n"
+       "  if (!f) { fprintf(stderr, \"fopen failed: %s\\n\", path); exit(1); }\n"
+       "  fwrite(ptx, 1, strlen(ptx), f);\n"
+       "  fclose(f);\n"
+       "  printf(\"%s\\n\", name);\n"
+       "}\n\n"))
+
+;; Build the C11 extractor for one standalone header, which must compile on its own.
+(def- build-standalone-dumper-c-src ((header str) (syms (list str))) -> str
+  (cat "#include <stdio.h>\n#include <stdlib.h>\n#include <string.h>\n"
+       "#include \"" header "\"\n\n"
+       "static void dump_if_ptx(const char *dir, const char *name, const char *ptx) {\n"
+       (dump-if-ptx-body-c-src)
+       "int main(int argc, char **argv) {\n"
+       "  if (argc < 2) return 2;\n"
+       "  const char *d = argv[1];\n"
+       (format-dump-calls syms nil) "\n"
+       "  return 0;\n"
+       "}\n"))
+
+;; Compile and run one extractor per standalone header group in td, returning all dumped module names.
+(def- dump-standalone-groups ((cc str) (td str) (groups (list (pair str (list str)))) (acc (list str)))
+  -> (list str) (!fs !exec !try)
+  (if (null groups)
+    acc
+    (let* ((header (car (car groups)))
+           (stem (sub header 0 (fx- (len header) 2)))
+           (c-path (sh/path-join td (cat "dump_" stem ".c")))
+           (bin-path (sh/path-join td (cat "dump_" stem)))
+           (_w (sh/write-atomic c-path (build-standalone-dumper-c-src header (cdr (car groups))) 384))
+           (comp (sh/exec-cmd (list cc "-std=c11" "-O0" "-Iext/ml" c-path "-o" bin-path) "")))
+      (if (not (fx= (at comp 0) 0))
+        (error (cat "C11 standalone dumper compile failed for " header " (headers outside the "
+                    "alien_ml_rt.c include closure must be self-contained): " (at comp 2)))
+        (let ((run (sh/exec-cmd (list bin-path td) "")))
+          (if (not (fx= (at run 0) 0))
+            (error (cat "standalone dumper execution failed for " header ": " (at run 2)))
+            (dump-standalone-groups cc td (cdr groups)
+                                    (append acc (parse-dumped-names (s/split-lines (at run 1)) nil)))))))))
 
 ;; Count `.visible .entry` (or bare `.entry`) kernel declarations in PTX text.
 (def- count-ptx-entries ((lines (list str)) (acc i64)) -> i64
@@ -455,7 +578,11 @@
 
 ;; Gate 2: Extract every embedded + generated PTX module via C11 and verify sm_80/sm_89/sm_90 0-spill and 0-stack.
 (def- test-gate2-builtin-ptx () -> bool (!io !fs !fs-ro !exec !try)
-  (let* ((cands (discover-char-array-syms-loop "ext/ml" (sys-readdir "ext/ml") nil))
+  (let* ((entries (s/sort-strings (sys-readdir "ext/ml")))
+         (reach (reachable-includes-loop "ext/ml" (list "alien_ml_rt.c") nil))
+         (cands (discover-char-array-syms-loop "ext/ml" (reachable-entries entries reach nil) nil))
+         (standalone (standalone-array-groups "ext/ml" entries reach nil))
+         (_u (check-unique-groups standalone cands))
          (cc (find-cc-exe)))
     (assert-true "discovered >= 30 file-scope static const char candidates in ext/ml" (fx>= (length cands) 30))
     (if (null cc)
@@ -476,7 +603,8 @@
                         (if (not (fx= (at run 0) 0))
                           (error (cat "dump_ptx execution failed: " (at run 2)))
                           nil)
-                        (let* ((dumped (parse-dumped-names (s/split-lines (at run 1)) nil))
+                        (let* ((dumped (append (parse-dumped-names (s/split-lines (at run 1)) nil)
+                                               (dump-standalone-groups cc td standalone nil)))
                                (n-mods (length dumped))
                                (ptxas (find-ptxas-exe))
                                (info (collect-ptx-jobs td dumped 0 nil))
@@ -566,9 +694,60 @@
           (at r 1)
           (error (str (at r 1))))))))
 
-;; Run all 3 M10 hygiene, built-in PTX, and --strict-types verification gates.
+;; ---------------------------------------------------------------------------
+;; Gate 4: CPU self-tests of the standalone ext/ml C ABIs whose PTX Gate 2 extracts standalone
+;; ---------------------------------------------------------------------------
+
+;; Return the (label source run-arg) C harnesses of the standalone ALDW streaming, Shampoo and
+;; RecSys e2e ABIs. No other suite builds or runs them; each skips its live CUDA part without a GPU.
+(def- standalone-c-harnesses () -> (list (list str))
+  (list (list "dw_stream" "ext/ml/test_rt_dw_stream.c" "")
+        (list "shampoo" "ext/ml/test_rt_cuda_shampoo.c" "")
+        (list "recsys_e2e" "ext/ml/alien_recsys_e2e.c" "--self-test-cpu")))
+
+;; Build one harness into td with the ml-runtime warning flags and run it, raising on any failure.
+(def- run-c-harness ((cc str) (td str) (h (list str))) -> bool (!fs !exec !try)
+  (let* ((label (car h))
+         (src (car (cdr h)))
+         (arg (car (cdr (cdr h))))
+         (bin (sh/path-join td (cat "harness_" label)))
+         (comp (sh/exec-cmd (list cc "-std=c11" "-O2" "-ffp-contract=off" "-fno-fast-math" "-Wall" "-Wextra"
+                                  "-Werror" "-Iext/ml" src "-o" bin "-pthread" "-ldl" "-lm") "")))
+    (if (not (fx= (at comp 0) 0))
+      (error (cat "C HARNESS BUILD FAIL (" src "): " (at comp 2)))
+      (let ((run (sh/exec-cmd (if (fx= (len arg) 0) (list bin) (list bin arg)) "")))
+        (if (fx= (at run 0) 0)
+          t
+          (error (cat "C HARNESS FAIL (" (string-join (cons src (if (fx= (len arg) 0) nil (list arg))) " ")
+                      " rc=" (str (at run 0)) "): " (at run 1) "\n" (at run 2))))))))
+
+;; Build and run every harness in order, returning how many passed.
+(def- run-c-harnesses ((cc str) (td str) (hs (list (list str))) (n i64)) -> i64 (!fs !exec !try)
+  (if (null hs)
+    n
+    (progn
+      (run-c-harness cc td (car hs))
+      (run-c-harnesses cc td (cdr hs) (fx+ n 1)))))
+
+;; Gate 4: Verify the standalone C ABI harnesses build warning-free and pass their CPU self-tests.
+(def- test-gate4-standalone-c-abi () -> bool (!io !fs !fs-ro !exec !try)
+  (let ((cc (find-cc-exe)))
+    (if (null cc)
+      (progn (print "[SKIP] gate4_standalone_c_abi: C11 compiler not found") t)
+      (let* ((td (sh/mktemp-dir "alien_m10_cabi_"))
+             (r (xa-try (lambda () (run-c-harnesses cc td (standalone-c-harnesses) 0))))
+             (_rm (sh/rm-rf td)))
+        (if (eq (at r 0) 'ok)
+          (progn
+            (print (cat "[PASS] gate4_standalone_c_abi: " (str (at r 1))
+                        " C ABI harness self-tests (-Wall -Wextra -Werror)"))
+            t)
+          (error (str (at r 1))))))))
+
+;; Run all 4 M10 hygiene, built-in PTX, --strict-types, and standalone C ABI verification gates.
 (def main () -> str (!io !fs !fs-ro !exec !try)
   (test-gate1-ml-hygiene)
   (test-gate2-builtin-ptx)
   (test-gate3-strict-types)
+  (test-gate4-standalone-c-abi)
   "M10_PTX_HYGIENE_ALL_PASSED")
