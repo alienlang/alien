@@ -3739,7 +3739,8 @@ xa_air_rt_w1n_fmx_ret(Ty, FromBits, A, B, C, Frac, Neg, Mode) ->
         ]
     ].
 
-%% Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place.
+%% Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+%% `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
 % local
 xa_air_rt_w1n_fmx_vector(Name, Helper, Ty, Lanes, Width) ->
     [
@@ -3747,7 +3748,7 @@ xa_air_rt_w1n_fmx_vector(Name, Helper, Ty, Lanes, Width) ->
         Name,
         [[buf, i64]],
         '->',
-        nil,
+        [i64],
         [attrs, noguard],
         [
             'let',
@@ -3775,7 +3776,7 @@ xa_air_rt_w1n_fmx_vector(Name, Helper, Ty, Lanes, Width) ->
                 ]
             ]
         ],
-        [ret]
+        [ret, buf]
     ].
 
 %% Collect the scalar and vector ABI adapters and the shared integer FMA routines.
@@ -3901,7 +3902,7 @@ xa_air_rt_w1n_f16_routines() ->
             "rt_f16_widen_v",
             [[buf, i64], [half, i64]],
             '->',
-            nil,
+            [i64],
             [attrs, noguard],
             [
                 'let',
@@ -3922,14 +3923,14 @@ xa_air_rt_w1n_f16_routines() ->
                     ]
                 ]
             ],
-            [ret]
+            [ret, buf]
         ],
         [
             routine,
             "rt_f16_narrow_v",
             [[buf, i64]],
             '->',
-            nil,
+            [i64],
             [attrs, noguard],
             [
                 'let',
@@ -3948,7 +3949,7 @@ xa_air_rt_w1n_f16_routines() ->
                     ]
                 ]
             ],
-            [ret]
+            [ret, buf]
         ]
     ].
 

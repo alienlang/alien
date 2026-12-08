@@ -184,8 +184,9 @@
 (def xa-air-m4b-tmpl-link-at (s i n)
   (if (and (fx< i n) (fx= (char-code-at s i) 61)) i -1))
 
-;; Read the optional feature-precondition lines between link metadata and machine records.
-(def- xa-air-m4b-tmpl-read-fpre (text i n p)
+;; Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+;; emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+(def xa-air-m4b-tmpl-read-fpre (text i n p)
   (if (or (fx>= i n) (not (string-eq-at text i "(fpre ")))
     (cons i p)
     (let* ((start (fx+ i 6)) (e (string-find text " " start)) (eol (string-find text "\n" start))
