@@ -1,7 +1,7 @@
 ;;; audio_rt.ir -- the ADSP IR (docs/ALIEN-AUDIO-DSP-DESIGN.md section 5): value and element types, slab
 ;;; regions, index expressions, the step dialect, steps, and the kernel declaration. Pure data and small
 ;;; queries; the checks live in audio_rt.layout and audio_rt.bounds (and, in later slices, audio_rt.check and
-;;; audio_rt.work). Integer constants are limited to the 61-bit fixnum range; f64 constants are f64 values.
+;;; audio_rt.work). Integer constants are exact integers (any i64 value); f64 constants are f64 values.
 (module audio_rt.ir
   (export
     Ty TF32 TF64 TI32 TI64 TMask TF32x4 TF64x2 TI32x4 TI16x8 TMask4 TMask2 TMask8
@@ -14,12 +14,12 @@
     FBin FAdd FSub FMul FDiv FPmin FPmax
     FUn FNeg FAbs FSqrt FCanon FFlush
     FCmp FLt FLe FEq
-    IBin IAddW ISubW IMulW IAnd IOr IXor IShl IShrU IShrS IDivS IRemS IAddSatS ISubSatS IMulhiS IMulhiU
+    IBin IAddW ISubW IMulW IAnd IOr IXor IShl IShrU IShrS IDivS IRemS IAddSatS ISubSatS IMulhiS IMulhiU IMul64S IMul64U
     IUn ISat16 IClz INot
     ICmp ILtS ILtU ILeS ILeU IEqI
     Cvt CvtF32F64 CvtF64F32 CvtFI32 CvtS CvtU BitsFI BitsIF
     Expr XF32 XF64 XInt XVar XLoad XIdx XFBin XFUn XFma XFCmp XIBin XIUn XICmp XSelect XGuard XCvt XSplat
-    XExtract XHadd XIn XDelayRead XBlockIn
+    XExtract XInsert XHadd XIn XDelayRead XBlockIn
     Stmt SLet SSet SStore SIf SFor SLoopExit SOut SDelayWrite
     StepKind SKFrame SKBlock SKControl SKEvent stepkind-name
     Step make-step step-node step-kind step-body
@@ -137,9 +137,10 @@
   ;; Ordered float comparisons, producing masks.
   (data FCmp (FLt) (FLe) (FEq))
 
-  ;; Integer binary operations (section 5.3): wrapping arithmetic, total division, saturation, high products.
+  ;; Integer binary operations (section 5.3): wrapping arithmetic, total division, saturation, high products, and
+  ;; the exact signed and unsigned 32 x 32 -> 64 products (`mul32x32to64_s`, `mul32x32to64_u`).
   (data IBin (IAddW) (ISubW) (IMulW) (IAnd) (IOr) (IXor) (IShl) (IShrU) (IShrS) (IDivS) (IRemS) (IAddSatS) (ISubSatS)
-    (IMulhiS) (IMulhiU))
+    (IMulhiS) (IMulhiU) (IMul64S) (IMul64U))
 
   ;; Integer unary operations.
   (data IUn (ISat16) (IClz) (INot))
@@ -156,7 +157,7 @@
   (data Expr
     (XF32 (bits i64))
     (XF64 (v f64))
-    (XInt (ty Ty) (v i64))
+    (XInt (ty Ty) (v int))
     (XVar (name str))
     (XLoad (ty Ty) (region str) (idx IExpr))
     (XIdx (idx IExpr))
@@ -172,6 +173,7 @@
     (XCvt (op Cvt) (from Ty) (to Ty) (a Expr))
     (XSplat (ty Ty) (a Expr))
     (XExtract (ty Ty) (lane i64) (a Expr))
+    (XInsert (ty Ty) (lane i64) (a Expr) (v Expr))
     (XHadd (ty Ty) (a Expr))
     (XIn (port i64))
     (XDelayRead (line str) (d Expr))

@@ -32,7 +32,18 @@
        (range-err (ir/IMulc 1073741824 (ir/IVar "j")))
        (range-err (ir/IMulc -2147483648 (ir/IAdd (ir/IVar "j") (ir/IConst -1))))
        (range-is (ir/IMulc -2147483648 (ir/IConst 1)) -2147483648 -2147483648)
-       (range-err (ir/IVar "q"))))
+       (range-err (ir/IVar "q"))
+       (range-is (ir/IAdd (ir/IVar "i") (ir/IMulc -1 (ir/IVar "i"))) 0 0)
+       (range-is (ir/IAdd (ir/IMulc 3 (ir/IVar "i")) (ir/IMulc -2 (ir/IVar "i"))) 0 7)
+       (range-err (ir/IAdd (ir/IMulc 1073741824 (ir/IVar "i")) (ir/IMulc -1073741824 (ir/IVar "i"))))
+       (range-is (ir/IMulc 1073741824 (ir/IAdd (ir/IClamp 1073741824 1073741824 (ir/IVar "p"))
+                                                (ir/IMulc -1 (ir/IClamp 1073741823 1073741823 (ir/IVar "p"))))) 1073741824 1073741824)
+       (match (bd/iexpr-range (list (bd/make-varinfo "h" 1152921504606846975 nil)) (ir/IAdd (ir/IVar "h") (ir/IVar "h")))
+         ((res/Ok _) nil) ((res/Err _) t))
+       (match (bd/iexpr-range (list (bd/make-varinfo "z" 0 nil)) (ir/IMulc -1 (ir/IVar "z"))) ((res/Ok _) nil) ((res/Err _) t))
+       (range-err (ir/IConst -2147483649))
+       (range-err (ir/IAdd (ir/IConst -2147483648) (ir/IMulc -1 (ir/IVar "j"))))
+       (range-err (ir/IMulc 2147483648 (ir/IConst 0)))))
 
 ;; Group 2: modular nodes give their ranges for any operand, may name data integers, and validate their
 ;; parameters and inner expressions; a data integer outside them is rejected.
@@ -50,7 +61,8 @@
        (range-err (ir/IClamp 0 2147483648 (ir/IVar "p")))
        (range-err (ir/IMask 3 (ir/IVar "nope")))
        (range-err (ir/IMask 3 (ir/IMask 40 (ir/IVar "p"))))
-       (range-err (ir/IMask 3 (ir/IConst 4294967296)))))
+       (range-err (ir/IMask 3 (ir/IConst 4294967296)))
+       (range-err (ir/IClamp -2147483649 0 (ir/IVar "p")))))
 
 ;; Group 3: strides and proven alignment.
 (def- t-align () -> bool
@@ -61,15 +73,21 @@
        (fx= (bd/iexpr-stride (ir/IMulc 8 (ir/IMask 3 (ir/IVar "p")))) 8)
        (fx= (bd/access-align 16 4 (ir/IMulc 4 (ir/IVar "i"))) 16)
        (fx= (bd/access-align 16 4 (ir/IVar "i")) 4)
-       (fx= (bd/access-align 128 8 (ir/IConst 0)) 128)))
+       (fx= (bd/access-align 128 8 (ir/IConst 0)) 128)
+       (fx= (bd/iexpr-stride (ir/IMulc 0 (ir/IConst 0))) 1073741824)
+       (fx= (bd/iexpr-stride (ir/IMulc 1073741824 (ir/IConst 0))) 1073741824)
+       (fx= (bd/access-align 16 4 (ir/IMulc 0 (ir/IConst 0))) 16)))
 
-;; A kernel with an 8-word state array, a 2-word parameter region, an 8-entry table, and an i16 table.
+;; A kernel with an 8-word state array, a 12-word ring-like state array, a 2-word parameter region, an
+;; 8-entry table, an i16 table, and a region just past the 2^27-byte extent.
 (def- kern ((steps (list ir/Step))) -> ir/Kernel
   (ir/make-kernel "t" 256 1 1 (list 48000) 6 16 4
                   (list (ir/make-region "st" (ir/EF32) 8 16 (ir/KState) "n")
+                        (ir/make-region "ring12" (ir/EF32) 12 16 (ir/KState) "n")
                         (ir/make-region "gain" (ir/EF32) 2 4 (ir/KParam) "")
                         (ir/make-region "tab" (ir/EF32) 8 16 (ir/KTable) "")
-                        (ir/make-region "q15" (ir/EI16) 8 16 (ir/KTable) ""))
+                        (ir/make-region "q15" (ir/EI16) 8 16 (ir/KTable) "")
+                        (ir/make-region "huge" (ir/EF32) 33554433 16 (ir/KTable) ""))
                   steps))
 
 ;; The number of bounds violations of one step of kind k with body b.
@@ -92,7 +110,30 @@
          (fx= (nv fr (list (ir/SFor "i" 2 (list (ir/SStore (ir/TF32x4) "st" (ir/IMulc 4 (ir/IVar "i")) (ir/XSplat (ir/TF32x4) (ir/XF32 0))))))) 0)
          (fx= (nv fr (list (ir/SFor "i" 3 (list (ir/SStore (ir/TF32x4) "st" (ir/IMulc 4 (ir/IVar "i")) (ir/XSplat (ir/TF32x4) (ir/XF32 0))))))) 1)
          (fx= (nv fr (list (ir/SFor "i" 2 (list (ir/SStore (ir/TF32x4) "st" (ir/IAdd (ir/IMulc 4 (ir/IVar "i")) (ir/IConst 1)) (ir/XSplat (ir/TF32x4) (ir/XF32 0))))))) 1)
-         (fx= (nv fr (list (ir/SOut 0 (ld (ir/TF32) "nope" (ir/IConst 0))))) 1))))
+         (fx= (nv fr (list (ir/SOut 0 (ld (ir/TF32) "nope" (ir/IConst 0))))) 1)
+         (fx= (nv fr (list (ir/SOut 0 (ld (ir/TF32x4) "gain" (ir/IConst 0))))) 1)
+         (fx= (nv fr (list (ir/SOut 0 (ld (ir/TF32) "huge" (ir/IConst 33554431))))) 0)
+         (fx= (nv fr (list (ir/SOut 0 (ld (ir/TF32) "huge" (ir/IConst 33554432))))) 1)
+         (fx= (nv fr (list (ir/SLet "y" (ir/TF32) (ld (ir/TF32) "st" (ir/IAdd (ir/IVar "i") (ir/IConst 0)))))) 1)
+         (fx= (nv fr (list (ir/SStore (ir/TF32) "st" (ir/IConst 0) (ld (ir/TF32) "gain" (ir/IConst 5))))) 1)
+         (fx= (nv fr (list (ir/SLet "q" (ir/TI32) (ir/XIdx (ir/IConst 2147483648))))) 1)
+         (fx= (nv (ir/SKBlock 4) (list (ir/SOut 0 (ir/XBlockIn 0 (ir/IConst -1))))) 1))))
+
+;; A four-lane f32 store into region r at index e.
+(def- vst ((r str) (e ir/IExpr)) -> ir/Stmt (ir/SStore (ir/TF32x4) r e (ir/XSplat (ir/TF32x4) (ir/XF32 0))))
+
+;; Group 8: a vector access at a masked index must be c * mask(k, e) + d with 0 <= d and d + w <= c, so it never
+;; straddles the wrap; scalar masked accesses are not restricted.
+(def- t-straddle () -> bool
+  (let ((fr (ir/SKFrame))
+        (p (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 3)))))
+    (and (fx= (nv fr (list p (vst "st" (ir/IMulc 4 (ir/IMask 1 (ir/IVar "p")))))) 0)
+         (fx= (nv fr (list p (vst "ring12" (ir/IAdd (ir/IMulc 4 (ir/IMask 1 (ir/IVar "p"))) (ir/IConst 1))))) 1)
+         (fx= (nv fr (list p (vst "ring12" (ir/IMask 3 (ir/IVar "p"))))) 1)
+         (fx= (nv fr (list p (vst "st" (ir/IAdd (ir/IConst 0) (ir/IMulc 4 (ir/IMask 1 (ir/IVar "p"))))))) 0)
+         (fx= (nv fr (list p (vst "ring12" (ir/IClamp 0 8 (ir/IMask 3 (ir/IVar "p")))))) 1)
+         (fx= (nv fr (list p (vst "st" (ir/IClamp 0 4 (ir/IVar "p"))))) 0)
+         (fx= (nv fr (list p (ir/SStore (ir/TF32) "st" (ir/IMask 3 (ir/IVar "p")) (ir/XF32 0)))) 0))))
 
 ;; Group 5: data integers reach indexes only through mask or clamp_s, and the modular range must fit.
 (def- t-data () -> bool
@@ -126,7 +167,13 @@
        (fx= (nv (ir/SKFrame) (list (ir/SLoopExit "i" 8 (ir/XICmp (ir/IEqI) (ir/TI32) (ir/XIdx (ir/IVar "i")) (ir/XInt (ir/TI32) 3))
                                                   (list (ir/SStore (ir/TF32) "st" (ir/IVar "i") (ir/XF32 0)))))) 0)
        (fx= (nv (ir/SKFrame) (list (ir/SIf (ir/XFCmp (ir/FLt) (ir/TF32) (ir/XIn 0) (ir/XF32 0))
-                                            (list (ir/SStore (ir/TF32) "st" (ir/IConst 8) (ir/XF32 0))) nil))) 1)))
+                                            (list (ir/SStore (ir/TF32) "st" (ir/IConst 8) (ir/XF32 0))) nil))) 1)
+       (fx= (nv (ir/SKFrame) (list (ir/SFor "i" 4 (list (ir/SSet "i" (ir/XInt (ir/TI32) 100))
+                                                         (ir/SStore (ir/TF32) "st" (ir/IVar "i") (ir/XF32 0)))))) 1)
+       (fx= (nv (ir/SKFrame) (list (ir/SLoopExit "i" 8 (ir/XFCmp (ir/FLt) (ir/TF32) (ld (ir/TF32) "st" (ir/IAdd (ir/IVar "i") (ir/IConst 1))) (ir/XF32 0)) nil))) 1)
+       (fx= (nv (ir/SKFrame) (list (ir/SFor "i" 2147483648 nil))) 1)
+       (fx= (nv (ir/SKFrame) (list (ir/SLet "p" (ir/TI32) (ir/XIdx (ir/IConst 0))) (ir/SFor "p" 2 nil))) 1)
+       (fx= (nv (ir/SKFrame) (list (ir/SLet "v" (ir/TF32x4) (ir/XInsert (ir/TF32x4) 0 (ir/XSplat (ir/TF32x4) (ir/XF32 0)) (ld (ir/TF32) "st" (ir/IConst 9)))))) 1)))
 
 ;; Return the 1-based index of the first false result, or 0 when all are true.
 (def- first-fail ((rs (list bool)) (i i64)) -> i64
@@ -136,4 +183,4 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops)) 1))
+  (first-fail (list (t-exact) (t-modular) (t-align) (t-access) (t-data) (t-elem) (t-block-loops) (t-straddle)) 1))

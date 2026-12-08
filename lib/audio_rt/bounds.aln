@@ -2,13 +2,20 @@
 ;;; section 6.2). Pure.
 ;;; Exact domain: constants, constant-trip loop counters (`0 <= v < trips`), sums, and constant multiples; every
 ;;; node's value must lie in the signed 32-bit range, so wrapping machine evaluation equals mathematical
-;;; evaluation (the Lean model's `exact_eval_eq_word_eval`). Loop counters are independent and each node is a
-;;; linear form, so interval arithmetic gives the exact range. Modular domain: `mask k e` (0 <= k <= 30) lies in
+;;; evaluation (the Lean model's `exact_eval_eq_word_eval`). Each node is kept as an affine form over the loop
+;;; counters, whose coefficients combine when a counter occurs more than once, and over the modular nodes (each
+;;; occurrence its own variable over its range); counters are independent, so the form's range is the node's
+;;; exact range when every modular node occurs once, and a sound one otherwise. The arithmetic uses exact
+;;; integers, so no intermediate product can overflow. Modular domain: `mask k e` (0 <= k <= 30) lies in
 ;;; [0, 2^k - 1] and `clamp_s lo hi e` in [lo, hi] for every 32-bit `e`, which may wrap freely and may name data
-;;; integers (i32 locals); a data integer anywhere else is rejected. An access of `w` elements at index `i` into
-;;; a region of `count` elements needs `0 < w <= count`, `0 <= i`, and `i + w <= count`, and its byte extent
-;;; stays below 2^27. The proven alignment of an access is the region's placement alignment combined with the
-;;; index's power-of-two stride.
+;;; integers (i32 locals); a data integer anywhere else is rejected. Constants and multipliers are 32-bit words
+;;; everywhere, a subset of the Lean grammar, whose theorems therefore cover every accepted expression.
+;;; An access of `w` elements at index `i` into a region of `count` elements needs `0 < w <= count`, `0 <= i`,
+;;; and `i + w <= count`, and every byte it touches lies below offset 2^27. A vector access at a masked index must have the
+;;; form `c * mask(k, e) + d` with `0 <= d` and `d + w <= c`, so it never straddles the wrap of a circular
+;;; buffer (the mirrored read-only table exception of section 6.2 is not expressible yet, so it is rejected).
+;;; Loop counters are never assigned. The proven alignment of an access is the region's placement alignment
+;;; combined with a power of two that divides every value of the index.
 (module audio_rt.bounds
   (export
     INT32-MIN INT32-MAX BYTE-LIMIT
@@ -25,7 +32,7 @@
   ;; The largest signed 32-bit integer.
   (def INT32-MAX () -> i64 2147483647)
 
-  ;; Byte extents of accesses stay below 2^27.
+  ;; Every byte an access touches lies below offset 2^27 within its region.
   (def BYTE-LIMIT () -> i64 134217728)
 
   ;; An index variable in scope: a constant-trip loop counter with its trip count, or a data integer (an i32
@@ -47,11 +54,8 @@
           ((equal (varinfo-name (car env)) n) (car env))
           (t (lookup (cdr env) n))))
 
-  ;; c * x when it is a signed 32-bit value, else nil; the test divides first, so no product leaves 2^31.
-  (def- mul32 ((c i64) (x i64)) -> (? i64)
-    (cond ((or (fx= c 0) (fx= x 0)) 0)
-          ((fx> (iabs c) (fx/ 2147483648 (iabs x))) nil)
-          (t (let ((p (fx* c x))) (if (in32-p p) p nil)))))
+  ;; True when trips is a valid trip count: 1 to 2^31 - 1.
+  (def- trips-ok-p ((trips i64)) -> bool (and (fx>= trips 1) (fx<= trips (INT32-MAX))))
 
   ;; Whether e is well formed inside a modular node: every constant is a 32-bit value, every variable is in
   ;; scope, and nested modular nodes have valid parameters. Inner exact nodes may wrap. "" when well formed.
@@ -66,55 +70,116 @@
        (if (and (in32-p lo) (in32-p hi) (fx<= lo hi)) (modular-error env a)
          (cat "clamp bounds " (str lo) " " (str hi) " are not 32-bit values with lo <= hi")))))
 
-  ;; The exact range of an index expression, or why it is outside the grammar or the 32-bit range.
-  (def iexpr-range ((env (list VarInfo)) (e ir/IExpr)) -> (res/Result Range str)
+  ;; One term of an affine form: a key (a loop counter's name, or "#n" for the n-th modular node), its
+  ;; coefficient, and the range of the value it multiplies.
+  (struct Term (key str) (coeff int) (lo int) (hi int))
+
+  ;; An affine form: a constant plus terms with distinct keys and nonzero coefficients.
+  (struct Aff (c int) (terms (list Term)))
+
+  ;; A node's affine form and the next free modular-node number.
+  (struct AffR (aff Aff) (next i64))
+
+  ;; The smaller and larger of two exact integers.
+  (def- bmin ((a int) (b int)) -> int (if (< a b) a b))
+  (def- bmax ((a int) (b int)) -> int (if (< a b) b a))
+
+  ;; The range of an affine form: [c + sum of each term's minimum, c + sum of each term's maximum].
+  (def- aff-lo ((c int) (ts (list Term))) -> int
+    (if (null ts) c
+      (let ((x (car ts))) (aff-lo (+ c (bmin (* (term-coeff x) (term-lo x)) (* (term-coeff x) (term-hi x)))) (cdr ts)))))
+
+  ;; See aff-lo.
+  (def- aff-hi ((c int) (ts (list Term))) -> int
+    (if (null ts) c
+      (let ((x (car ts))) (aff-hi (+ c (bmax (* (term-coeff x) (term-lo x)) (* (term-coeff x) (term-hi x)))) (cdr ts)))))
+
+  ;; True when an exact integer is a signed 32-bit value.
+  (def- in32b-p ((x int)) -> bool (and (<= -2147483648 x) (<= x 2147483647)))
+
+  ;; Accept a node's form when its exact range is inside the signed 32-bit range.
+  (def- node-ok ((r AffR)) -> (res/Result AffR str)
+    (let* ((f (affr-aff r)) (lo (aff-lo (aff-c f) (aff-terms f))) (hi (aff-hi (aff-c f) (aff-terms f))))
+      (if (and (in32b-p lo) (in32b-p hi)) (res/Ok r)
+        (res/Err (cat "a node ranges over [" (str lo) ", " (str hi) "], outside the 32-bit range")))))
+
+  ;; Add term x into ts, combining it with a term of the same key and dropping a zero coefficient.
+  (def- add-term ((ts (list Term)) (x Term)) -> (list Term)
+    (cond ((null ts) (if (= (term-coeff x) 0) nil (list x)))
+          ((equal (term-key (car ts)) (term-key x))
+           (let ((cc (+ (term-coeff (car ts)) (term-coeff x))))
+             (if (= cc 0) (cdr ts) (cons (make-term (term-key x) cc (term-lo x) (term-hi x)) (cdr ts)))))
+          (t (cons (car ts) (add-term (cdr ts) x)))))
+
+  ;; The sum of two affine forms.
+  (def- aff-add ((a Aff) (b Aff)) -> Aff (make-aff (+ (aff-c a) (aff-c b)) (add-terms (aff-terms a) (aff-terms b))))
+
+  ;; Add every term of xs into ts.
+  (def- add-terms ((ts (list Term)) (xs (list Term))) -> (list Term)
+    (if (null xs) ts (add-terms (add-term ts (car xs)) (cdr xs))))
+
+  ;; A constant multiple of an affine form.
+  (def- aff-scale ((c int) (a Aff)) -> Aff
+    (if (= c 0) (make-aff 0 nil) (make-aff (* c (aff-c a)) (scale-terms c (aff-terms a) nil))))
+
+  ;; Scale every term's coefficient by c (nonzero).
+  (def- scale-terms ((c int) (ts (list Term)) (acc (list Term))) -> (list Term)
+    (if (null ts) (reverse acc)
+      (let ((x (car ts))) (scale-terms c (cdr ts) (cons (make-term (term-key x) (* c (term-coeff x)) (term-lo x) (term-hi x)) acc)))))
+
+  ;; The affine form of a well-formed exact-domain node and its operands, each checked against the signed 32-bit
+  ;; range; n numbers the modular nodes met so far.
+  (def- affine ((env (list VarInfo)) (e ir/IExpr) (n i64)) -> (res/Result AffR str)
     (match e
-      ((ir/IConst c) (if (in32-p c) (res/Ok (make-range c c)) (res/Err (cat "constant " (str c) " is not a 32-bit value"))))
-      ((ir/IVar n)
-       (let ((v (lookup env n)))
-         (cond ((null v) (res/Err (cat "unknown index variable '" n "'")))
-               ((varinfo-data-p v) (res/Err (cat "data integer '" n "' is used outside mask or clamp_s")))
-               (t (res/Ok (make-range 0 (fx- (varinfo-trips v) 1)))))))
-      ((ir/IAdd a b) (add-range (iexpr-range env a) (iexpr-range env b)))
-      ((ir/IMulc c a) (if (in32-p c) (scale-range c (iexpr-range env a))
-                        (res/Err (cat "constant " (str c) " is not a 32-bit value"))))
-      ((ir/IMask k a)
-       (let ((err (modular-error env e)))
-         (if (equal err "") (res/Ok (make-range 0 (fx- (fxshl 1 k) 1))) (res/Err err))))
-      ((ir/IClamp lo hi a)
-       (let ((err (modular-error env e)))
-         (if (equal err "") (res/Ok (make-range lo hi)) (res/Err err))))))
-
-  ;; The range of a sum, checked against the 32-bit range.
-  (def- add-range ((ra (res/Result Range str)) (rb (res/Result Range str))) -> (res/Result Range str)
-    (match ra
-      ((res/Err m) (res/Err m))
-      ((res/Ok a)
-       (match rb
+      ((ir/IConst c) (if (in32-p c) (res/Ok (make-affr (make-aff c nil) n)) (res/Err (cat "constant " (str c) " is not a 32-bit value"))))
+      ((ir/IVar v)
+       (let ((vi (lookup env v)))
+         (cond ((null vi) (res/Err (cat "unknown index variable '" v "'")))
+               ((varinfo-data-p vi) (res/Err (cat "data integer '" v "' is used outside mask or clamp_s")))
+               ((not (trips-ok-p (varinfo-trips vi))) (res/Err (cat "loop counter '" v "' has an invalid trip count")))
+               ((fx= (varinfo-trips vi) 1) (res/Ok (make-affr (make-aff 0 nil) n)))
+               (t (res/Ok (make-affr (make-aff 0 (list (make-term v 1 0 (fx- (varinfo-trips vi) 1)))) n))))))
+      ((ir/IAdd a b)
+       (match (affine env a n)
          ((res/Err m) (res/Err m))
-         ((res/Ok b)
-          (let ((lo (fx+ (range-lo a) (range-lo b))) (hi (fx+ (range-hi a) (range-hi b))))
-            (if (and (in32-p lo) (in32-p hi)) (res/Ok (make-range lo hi))
-              (res/Err (cat "a sum ranges over [" (str lo) ", " (str hi) "], outside the 32-bit range")))))))))
+         ((res/Ok ra) (match (affine env b (affr-next ra))
+                        ((res/Err m) (res/Err m))
+                        ((res/Ok rb) (node-ok (make-affr (aff-add (affr-aff ra) (affr-aff rb)) (affr-next rb))))))))
+      ((ir/IMulc c a)
+       (if (not (in32-p c)) (res/Err (cat "constant " (str c) " is not a 32-bit value"))
+         (match (affine env a n)
+           ((res/Err m) (res/Err m))
+           ((res/Ok ra) (node-ok (make-affr (aff-scale c (affr-aff ra)) (affr-next ra)))))))
+      ((ir/IMask k a) (modular-node env e 0 (fx- (fxshl 1 (if (and (fx>= k 0) (fx<= k 30)) k 0)) 1) n))
+      ((ir/IClamp lo hi a) (modular-node env e lo hi n))))
 
-  ;; The range of a constant multiple, checked against the 32-bit range.
-  (def- scale-range ((c i64) (ra (res/Result Range str))) -> (res/Result Range str)
-    (match ra
+  ;; A modular node as a fresh variable over [lo, hi], once its parameters and operand are well formed.
+  (def- modular-node ((env (list VarInfo)) (e ir/IExpr) (lo i64) (hi i64) (n i64)) -> (res/Result AffR str)
+    (let ((err (modular-error env e)))
+      (if (equal err "")
+        (res/Ok (make-affr (make-aff 0 (list (make-term (cat "#" (str n)) 1 lo hi))) (fx+ n 1)))
+        (res/Err err))))
+
+  ;; The narrowed fixnum of an exact integer known to be a 32-bit value.
+  (def- small ((x int)) -> i64 (if (fixnump x) x 0))
+
+  ;; The range of an index expression (exact when each modular node occurs once), or why it is outside the
+  ;; grammar or the 32-bit range at some node.
+  (def iexpr-range ((env (list VarInfo)) (e ir/IExpr)) -> (res/Result Range str)
+    (match (affine env e 0)
       ((res/Err m) (res/Err m))
-      ((res/Ok a)
-       (let ((x (mul32 c (range-lo a))) (y (mul32 c (range-hi a))))
-         (cond ((or (null x) (null y)) (res/Err (cat "a multiple by " (str c) " leaves the 32-bit range")))
-               ((fx<= x y) (res/Ok (make-range x y)))
-               (t (res/Ok (make-range y x))))))))
+      ((res/Ok r) (let ((f (affr-aff r)))
+                    (res/Ok (make-range (small (aff-lo (aff-c f) (aff-terms f))) (small (aff-hi (aff-c f) (aff-terms f)))))))))
 
-  ;; The largest power of two that divides every value of e (capped at 2^30; a modular node or a loop counter
-  ;; gives 1).
+  ;; A power of two that divides every value of e, at most 2^30 (conservative: a modular node or a loop counter
+  ;; gives 1, and a sum the smaller of its operands' powers).
   (def iexpr-stride ((e ir/IExpr)) -> i64
     (match e
       ((ir/IConst c) (pow2-divisor c))
       ((ir/IVar _) 1)
       ((ir/IAdd a b) (let ((x (iexpr-stride a)) (y (iexpr-stride b))) (if (fx< x y) x y)))
-      ((ir/IMulc c a) (let ((p (fx* (pow2-divisor c) (iexpr-stride a)))) (if (fx> p 1073741824) 1073741824 p)))
+      ((ir/IMulc c a)
+       (let ((x (pow2-divisor c)) (y (iexpr-stride a))) (if (fx>= y (fx/ 1073741824 x)) 1073741824 (fx* x y))))
       ((ir/IMask _ _) 1)
       ((ir/IClamp _ _ _) 1)))
 
@@ -152,6 +217,8 @@
             ((not (elem-ok-p ty (ir/region-elem r)))
              (list (cat ctx ": a " (ir/ty-name ty) " access to " (ir/elem-name (ir/region-elem r)) " region '" rname "'")))
             ((fx> w count) (list (cat ctx ": a " (str w) "-lane access to " (str count) "-element region '" rname "'")))
+            ((not (equal (straddle-error idx w) ""))
+             (list (cat ctx ": vector access to '" rname "': " (straddle-error idx w))))
             (t (match (iexpr-range env idx)
                  ((res/Err m) (list (cat ctx ": index into '" rname "': " m)))
                  ((res/Ok rg)
@@ -161,9 +228,39 @@
                     ((fx> (fx+ (range-hi rg) w) count)
                      (list (cat ctx ": index into '" rname "' can reach " (str (range-hi rg)) " with " (str w)
                                 " lanes, past its " (str count) " elements")))
-                    ((fx>= (fx* (fx+ (range-hi rg) w) eb) (BYTE-LIMIT))
-                     (list (cat ctx ": access to '" rname "' reaches 2^27 bytes")))
+                    ((fx> (fx* (fx+ (range-hi rg) w) eb) (BYTE-LIMIT))
+                     (list (cat ctx ": access to '" rname "' touches a byte at offset 2^27 or above")))
                     (t nil))))))))))
+
+  ;; True when an index expression contains a mask node.
+  (def- has-mask-p ((e ir/IExpr)) -> bool
+    (match e
+      ((ir/IMask _ _) t)
+      ((ir/IAdd a b) (or (has-mask-p a) (has-mask-p b)))
+      ((ir/IMulc _ a) (has-mask-p a))
+      ((ir/IClamp _ _ a) (has-mask-p a))
+      (_ nil)))
+
+  ;; Why a w-lane access at a masked index could straddle the wrap, or "": the index must be `c * mask(k, e) + d`
+  ;; (or `mask(k, e)` scaled or offset alone) with 0 <= d and d + w <= c. Scalar accesses and unmasked indexes
+  ;; are not restricted here.
+  (def- straddle-error ((idx ir/IExpr) (w i64)) -> str
+    (if (or (fx<= w 1) (not (has-mask-p idx)))
+      ""
+      (let ((cd (mask-form idx)))
+        (if (and (fx>= (cdr cd) 0) (fx> (car cd) 0) (fx<= (fx+ (cdr cd) w) (car cd)))
+          ""
+          (cat "a masked vector index must be c * mask(k, e) + d with 0 <= d and d + " (str w) " <= c")))))
+
+  ;; The scale c and offset d of an index of the form c * mask(k, e) + d (either operand order, c or d may be
+  ;; omitted, e free of further masks), or (0 . -1) for any other form.
+  (def- mask-form ((idx ir/IExpr)) -> (pair i64 i64)
+    (match idx
+      ((ir/IMask _ e) (if (has-mask-p e) (cons 0 -1) (cons 1 0)))
+      ((ir/IMulc c (ir/IMask _ e)) (if (has-mask-p e) (cons 0 -1) (cons c 0)))
+      ((ir/IAdd a (ir/IConst d)) (let ((m (mask-form a))) (if (fx= (cdr m) 0) (cons (car m) d) (cons 0 -1))))
+      ((ir/IAdd (ir/IConst d) b) (let ((m (mask-form b))) (if (fx= (cdr m) 0) (cons (car m) d) (cons 0 -1))))
+      (_ (cons 0 -1))))
 
   ;; The violations of the accesses in an expression.
   (def- expr-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (e ir/Expr)) -> (list str)
@@ -185,6 +282,7 @@
       ((ir/XCvt _ _ _ a) (expr-violations k env ctx blk a))
       ((ir/XSplat _ a) (expr-violations k env ctx blk a))
       ((ir/XExtract _ _ a) (expr-violations k env ctx blk a))
+      ((ir/XInsert _ _ a v) (append (expr-violations k env ctx blk a) (expr-violations k env ctx blk v)))
       ((ir/XHadd _ a) (expr-violations k env ctx blk a))
       ((ir/XDelayRead _ d) (expr-violations k env ctx blk d))
       (_ nil)))
@@ -212,7 +310,7 @@
                            (stmts-violations k (if (equal ty (ir/TI32)) (cons (make-varinfo n 0 t) env) env) ctx blk (cdr ss)))))
           ((ir/SFor v trips body) (append (loop-violations k env ctx blk v trips body) (stmts-violations k env ctx blk (cdr ss))))
           ((ir/SLoopExit v m ex body)
-           (append (expr-violations k (cons (make-varinfo v m nil) env) ctx blk ex)
+           (append (if (and (trips-ok-p m) (null (lookup env v))) (expr-violations k (cons (make-varinfo v m nil) env) ctx blk ex) nil)
                    (append (loop-violations k env ctx blk v m body) (stmts-violations k env ctx blk (cdr ss)))))
           (_ (append (stmt-violations k env ctx blk s) (stmts-violations k env ctx blk (cdr ss))))))))
 
@@ -227,7 +325,10 @@
   ;; The violations of a statement that declares nothing.
   (def- stmt-violations ((k ir/Kernel) (env (list VarInfo)) (ctx str) (blk i64) (s ir/Stmt)) -> (list str)
     (match s
-      ((ir/SSet _ e) (expr-violations k env ctx blk e))
+      ((ir/SSet n e)
+       (let ((vi (lookup env n)))
+         (append (if (and (not (null vi)) (not (varinfo-data-p vi))) (list (cat ctx ": loop counter '" n "' is assigned")) nil)
+                 (expr-violations k env ctx blk e))))
       ((ir/SStore ty rn idx v) (append (access-violations k env ctx ty rn idx) (expr-violations k env ctx blk v)))
       ((ir/SIf c th el) (append (expr-violations k env ctx blk c)
                                 (append (stmts-violations k env ctx blk th) (stmts-violations k env ctx blk el))))

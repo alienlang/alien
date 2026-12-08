@@ -19,15 +19,16 @@
 (def- small () -> (list ir/Region)
   (list (st "gst" 8) (shared "gain" (ir/EF32) 2 4 (ir/KParam)) (shared "win" (ir/EF32) 16 4 (ir/KConst))))
 
-;; Group 1: the header words sit where section 5.2 puts them, each on its own 128-byte line as required.
+;; Group 1: the header words sit exactly where section 5.2 puts them: identification words on line 0, the
+;; producer index alone on line 1, the consumer index and pos on line 2, each naturally aligned and disjoint.
 (def- t-header () -> bool
   (and (fx= (lay/HDR-MAGIC) 1347634241)
+       (fx= (lay/HDR-MAGIC-OFF) 0) (fx= (lay/HDR-INIT-OFF) 4) (fx= (lay/HDR-HASH-OFF) 8) (fx= (lay/HDR-SIZE-OFF) 16)
+       (fx= (lay/HDR-PROD-OFF) 128) (fx= (lay/HDR-CONS-OFF) 256) (fx= (lay/HDR-POS-OFF) 260)
        (fx= (lay/HDR-BYTES) 384)
-       (fx= (fx/ (lay/HDR-PROD-OFF) 128) 1)
-       (fx= (fx/ (lay/HDR-CONS-OFF) 128) 2)
-       (fx= (fx/ (lay/HDR-POS-OFF) 128) 2)
-       (fx< (fx+ (lay/HDR-SIZE-OFF) 4) 128)
-       (fx= (fxand (lay/HDR-HASH-OFF) 7) 0)))
+       (fx= (fxand (lay/HDR-HASH-OFF) 7) 0) (fx= (fxand (lay/HDR-POS-OFF) 3) 0)
+       (fx>= (lay/HDR-POS-OFF) (fx+ (lay/HDR-CONS-OFF) 4))
+       (fx< (fx+ (lay/HDR-POS-OFF) 4) 384)))
 
 ;; Group 2: placement after the header in order, 16-byte minimum alignment, the slab rounded to its alignment,
 ;; and constant tables in their own area.
@@ -66,7 +67,11 @@
        (fx= (nviol (list (st "x" 1) (st "x" 2))) 1)
        (fx= (nviol (list (st "big" 16777216))) 1)
        (fx= (nviol (list (shared "k" (ir/EF64) 2097153 8 (ir/KConst)))) 1)
-       (fx= (nviol (list (st "fits" 16777000))) 0)))
+       (fx= (nviol (list (st "fits" 16777000))) 0)
+       (fx= (nviol (list (st "" 1))) 1)
+       (fx= (nviol (list (st "x" -1))) 1)
+       (fx= (nviol (list (ir/make-region "x" (ir/EF32) 1 0 (ir/KState) "g"))) 1)
+       (fx= (nviol (list (ir/make-region "x" (ir/EF32) 1 16 (ir/KScratch) ""))) 1)))
 
 ;; Group 5: the layout hash is a deterministic 60-bit value that changes with any region attribute or order.
 (def- t-hash () -> bool
@@ -81,24 +86,61 @@
          (fx>= h 0) (fx<= h 1152921504606846975)
          (not (fx= h h2)) (not (fx= h h3)) (not (fx= h h4)))))
 
-;; Group 6: the placement check finds an overlap, a misaligned region, a region inside the header, and one that
-;; ends past the slab, in hand-built layouts.
+;; A hand-built layout with a correct hash.
+(def- mk ((ps (list lay/Placed)) (slab i64) (align i64) (cbytes i64) (calign i64)) -> lay/Layout
+  (lay/layout-rehash (lay/make-layout ps slab align cbytes calign 0)))
+
+;; The number of violations of a hand-built layout of the regions rs.
+(def- nbad ((rs (list ir/Region)) (l lay/Layout)) -> i64 (len (lay/layout-violations rs l)))
+
+;; Group 6: the placement check finds an overlap, a misaligned region, a region inside the header, one that
+;; ends past the slab, a slab alignment below a region's, and a stale hash, in hand-built layouts.
 (def- t-check () -> bool
   (let* ((a (st "a" 8))
          (b (st "b" 8))
+         (c (ir/make-region "c" (ir/EF32) 8 256 (ir/KState) "g"))
+         (rs (list a b)))
+    (and (fx= (nbad rs (mk (list (lay/make-placed a 384 nil) (lay/make-placed b 400 nil)) 512 128 0 16)) 1)
+         (fx= (nbad rs (mk (list (lay/make-placed a 392 nil) (lay/make-placed b 448 nil)) 512 128 0 16)) 1)
+         (fx= (nbad rs (mk (list (lay/make-placed a 256 nil) (lay/make-placed b 448 nil)) 512 128 0 16)) 1)
+         (fx= (nbad rs (mk (list (lay/make-placed a 384 nil) (lay/make-placed b 496 nil)) 512 128 0 16)) 1)
+         (fx= (nbad rs (mk (list (lay/make-placed a 384 nil) (lay/make-placed b 448 nil)) 512 64 0 16)) 1)
+         (fx= (nbad rs (mk (list (lay/make-placed a 384 nil) (lay/make-placed b 1152921504606846000 nil)) 512 128 0 16)) 1)
+         (fx= (nbad (list a c) (mk (list (lay/make-placed a 384 nil) (lay/make-placed c 512 nil)) 768 128 0 16)) 1)
+         (fx= (nbad rs (lay/make-layout (list (lay/make-placed a 384 nil) (lay/make-placed b 448 nil)) 512 128 0 16 7)) 1)
+         (null (lay/layout-violations rs (mk (list (lay/make-placed a 384 nil) (lay/make-placed b 448 nil)) 512 128 0 16))))))
+
+;; Group 7: placements match the declarations one to one: a missing, duplicated, undeclared, changed, or
+;; wrong-area placement is rejected, and so is a slab too small for the header.
+(def- t-match () -> bool
+  (let* ((a (st "a" 8))
+         (b (st "b" 8))
          (rs (list a b))
-         (bad1 (lay/make-layout (list (lay/make-placed a 384 nil) (lay/make-placed b 400 nil)) 512 128 0 0))
-         (bad2 (lay/make-layout (list (lay/make-placed a 392 nil) (lay/make-placed b 448 nil)) 512 128 0 0))
-         (bad3 (lay/make-layout (list (lay/make-placed a 256 nil) (lay/make-placed b 448 nil)) 512 128 0 0))
-         (bad4 (lay/make-layout (list (lay/make-placed a 384 nil) (lay/make-placed b 496 nil)) 512 128 0 0))
-         (bad5 (lay/make-layout (list (lay/make-placed a 384 nil) (lay/make-placed b 448 nil)) 512 64 0 0))
-         (good (lay/make-layout (list (lay/make-placed a 384 nil) (lay/make-placed b 448 nil)) 512 128 0 0)))
-    (and (fx= (len (lay/layout-violations rs bad1)) 1)
-         (fx= (len (lay/layout-violations rs bad2)) 1)
-         (fx= (len (lay/layout-violations rs bad3)) 1)
-         (fx= (len (lay/layout-violations rs bad4)) 1)
-         (fx= (len (lay/layout-violations rs bad5)) 1)
-         (null (lay/layout-violations rs good)))))
+         (pa (lay/make-placed a 384 nil))
+         (pb (lay/make-placed b 448 nil)))
+    (and (fx>= (nbad rs (mk (list pa) 512 128 0 16)) 1)
+         (fx>= (nbad rs (mk (list pa pb (lay/make-placed b 480 nil)) 512 128 0 16)) 1)
+         (fx>= (nbad rs (mk (list pa pb (lay/make-placed (st "z" 1) 480 nil)) 512 128 0 16)) 1)
+         (fx>= (nbad rs (mk (list pa (lay/make-placed (st "b" 1) 448 nil)) 512 128 0 16)) 1)
+         (fx>= (nbad rs (mk (list pa (lay/make-placed b 0 t)) 512 128 32 16)) 1)
+         (fx>= (nbad nil (mk nil 0 128 0 16)) 1)
+         (fx>= (nbad nil (mk nil 400 128 0 16)) 1)
+         (fx>= (nbad nil (mk nil 384 96 0 16)) 1)
+         (fx>= (nbad nil (mk nil 384 128 -1 16)) 1)
+         (fx>= (nbad (list (ir/make-region "w" (ir/EF32) 4 16 (ir/KConst) ""))
+                     (mk (list (lay/make-placed (ir/make-region "w" (ir/EF32) 4 16 (ir/KConst) "") 8 t)) 384 128 24 16)) 1)
+         (fx>= (nbad (list (ir/make-region "w" (ir/EF32) 4 64 (ir/KConst) ""))
+                     (mk (list (lay/make-placed (ir/make-region "w" (ir/EF32) 4 64 (ir/KConst) "") 0 t)) 384 128 16 16)) 1)
+         (null (lay/layout-violations nil (lay/layout-of nil))))))
+
+;; Group 8: an element count whose byte size would overflow, or exceed its area, is rejected before anything
+;; multiplies, so a wrapped size can never place a huge region.
+(def- t-overflow () -> bool
+  (and (fx= (nviol (list (ir/make-region "big" (ir/EF64) 288230376151711744 16 (ir/KState) "n"))) 1)
+       (fx= (nviol (list (ir/make-region "neg" (ir/EI16) 576460752303423488 16 (ir/KState) "n"))) 1)
+       (fx= (nviol (list (ir/make-region "k" (ir/EF32) 4194305 16 (ir/KConst) ""))) 1)
+       (fx= (nviol (list (ir/make-region "k" (ir/EF32) 4194304 16 (ir/KConst) ""))) 0)
+       (fx= (nviol (list (ir/make-region "o" (ir/EF32) 1 16 (ir/KState) "bad owner"))) 1)))
 
 ;; Return the 1-based index of the first false result, or 0 when all are true.
 (def- first-fail ((rs (list bool)) (i i64)) -> i64
@@ -108,4 +150,4 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check)) 1))
+  (first-fail (list (t-header) (t-place) (t-align) (t-decl) (t-hash) (t-check) (t-match) (t-overflow)) 1))
