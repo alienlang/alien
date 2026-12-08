@@ -980,7 +980,7 @@ class AcrQuic__QPend {
  * queued PATH_RESPONSE frames so a PATH_CHALLENGE flood cannot grow the send queue.
  */
 class AcrQuic__QConn {
-  constructor(client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, newStreams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, lastRx, errCode, errReason, peerCode, localCode, closeReq, closeCode, closeReason, closeDgram, closeResends, closeDue, linger, discard, announced, born, rxBytes, txBytes, validated, pathResps, path, cids, rd, ku, kuPrevExp, gso, appGoaway) {
+  constructor(client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, newStreams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, lastRx, errCode, errReason, peerCode, localCode, closeReq, closeCode, closeReason, closeDgram, closeResends, closeDue, linger, discard, announced, born, rxBytes, txBytes, validated, pathResps, path, cids, rd, ku, kuPrevExp, kuNextRx, gso, appGoaway) {
     this.client = client;
     this.fd = fd;
     this.ip = ip;
@@ -1029,6 +1029,7 @@ class AcrQuic__QConn {
     this.rd = rd;
     this.ku = ku;
     this.kuPrevExp = kuPrevExp;
+    this.kuNextRx = kuNextRx;
     this.gso = gso;
     this.appGoaway = appGoaway;
     Object.freeze(this);
@@ -1137,6 +1138,7 @@ function acr_quic__newConn(client, fd, ip, port, dcid, scid, odcid, cfg, seed, n
     rd,
     qtx.kuEmpty(),
     -1n,
+    acr_quic__noKeys(),
     qtx.makeQgso(true, null, 0n, 0n),
     -1n
   );
@@ -1383,10 +1385,16 @@ function acr_quic__hsMsg(c, i, mt, body, raw) {
     const c4 = ((al_len(qtx.hsstepresC1(r)) > 0n) ? acr_quic__queueCrypto(c3, 1n, qtx.hsstepresC1(r)) : c3);
     const c5 = (
       (al_len(qtx.hsstepresApTx(r)) > 0n)
-        ? acr_quic__qconnWithKu(
-          acr_quic__installKeys(c4, 2n, acr_quic__quicDeriveKeysFor(cipher, qtx.hsstepresApTx(r)), acr_quic__quicDeriveKeysFor(cipher, qtx.hsstepresApRx(r))),
-          qtx.kuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r))
-        )
+        ? (() => {
+          const nxt = qtx.kuPrecomputeNextRx(cipher, qtx.hsstepresApRx(r));
+          return acr_quic__qconnWithKuNextRx(
+            acr_quic__qconnWithKu(
+              acr_quic__installKeys(c4, 2n, acr_quic__quicDeriveKeysFor(cipher, qtx.hsstepresApTx(r)), acr_quic__quicDeriveKeysFor(cipher, qtx.hsstepresApRx(r))),
+              qtx.kuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r))
+            ),
+            acr_quic__makeQkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
+          );
+        })()
         : c4
     );
     const c6 = (
@@ -2209,9 +2217,13 @@ function acr_quic__commit1rttKu(c, sp, rx, res, st, ku2, now) {
   } else {
     const nrx = acr_quic__makeQkeys(qtx.kuopenresRxKey(res), qtx.kuopenresRxIv(res), acr_quic__qkeysHp(rx));
     const exp = al_wrap((now + al_wrap((3n * qtx.ptoDeadlineVal(0n, true, acr_quic__qconnCc(c), 2n)))));
-    const c1 = acr_quic__qconnWithKuPrevExp(
-      acr_quic__qconnWithKu(acr_quic__cset(c, 2n, acr_quic__qspaceWithRx(sp, nrx)), ku2),
-      exp
+    const nxt = qtx.kuPrecomputeNextRx(qhsCipher(acr_quic__qconnHs(c)), qtx.qkeyupRxSec(ku2));
+    const c1 = acr_quic__qconnWithKuNextRx(
+      acr_quic__qconnWithKuPrevExp(
+        acr_quic__qconnWithKu(acr_quic__cset(c, 2n, acr_quic__qspaceWithRx(sp, nrx)), ku2),
+        exp
+      ),
+      acr_quic__makeQkeys(head(tail(nxt)), tail(tail(nxt)), head(nxt))
     );
     if (al_truthy(qtx.kuopenresRotateTx(res))) {
       return acr_quic__rotateTxKeys(c1);
@@ -2243,7 +2255,8 @@ function acr_quic__on1rttPacket(c0, pkt, h, now) {
   const c = acr_quic__expirePrevKu(c0, now);
   const sp = acr_quic__qconnSp2(c);
   const rx = acr_quic__qspaceRx(sp);
-  const res = qtx.kuUnprotect1rtt(
+  const nrxC = acr_quic__qconnKuNextRx(c);
+  const res = qtx.kuUnprotect1rttCached(
     acr_quic__qconnKu(c),
     qhsCipher(acr_quic__qconnHs(c)),
     pkt,
@@ -2252,7 +2265,10 @@ function acr_quic__on1rttPacket(c0, pkt, h, now) {
     acr_quic__qkeysKey(rx),
     acr_quic__qkeysIv(rx),
     acr_quic__qkeysHp(rx),
-    acr_quic__qspaceLargestRx(sp)
+    acr_quic__qspaceLargestRx(sp),
+    acr_quic__qkeysHp(nrxC),
+    acr_quic__qkeysKey(nrxC),
+    acr_quic__qkeysIv(nrxC)
   );
   const st = qtx.kuopenresStatus(res);
   const ku2 = qtx.kuopenresKu(res);
@@ -2421,7 +2437,8 @@ function acr_quic__onMigDgram(c, d, ip, port, now) {
       const cEx = acr_quic__expirePrevKu(c, now);
       const sp2 = acr_quic__qconnSp2(cEx);
       const rx = acr_quic__qspaceRx(sp2);
-      const res = qtx.kuUnprotect1rtt(
+      const nrxC = acr_quic__qconnKuNextRx(cEx);
+      const res = qtx.kuUnprotect1rttCached(
         acr_quic__qconnKu(cEx),
         qhsCipher(acr_quic__qconnHs(cEx)),
         d,
@@ -2430,7 +2447,10 @@ function acr_quic__onMigDgram(c, d, ip, port, now) {
         acr_quic__qkeysKey(rx),
         acr_quic__qkeysIv(rx),
         acr_quic__qkeysHp(rx),
-        acr_quic__qspaceLargestRx(sp2)
+        acr_quic__qspaceLargestRx(sp2),
+        acr_quic__qkeysHp(nrxC),
+        acr_quic__qkeysKey(nrxC),
+        acr_quic__qkeysIv(nrxC)
       );
       const st = qtx.kuopenresStatus(res);
       const ku2 = qtx.kuopenresKu(res);

@@ -40,7 +40,7 @@
 %% Complete connection actor state; born, rx-bytes, tx-bytes and validated drive the server
 %% handshake timeout and the RFC 9000 Section 8.1 anti-amplification limit, and path-resps counts
 %% queued PATH_RESPONSE frames so a PATH_CHALLENGE flood cannot grow the send queue.
--record(qconn, {client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd, ku, ku_prev_exp, gso, app_goaway}).
+-record(qconn, {client, fd, ip, port, dcid, scid, odcid, cfg, state, sp0, sp1, sp2, streams, sendq, new_streams, flow, cc, cnt, hs, reads, accepts, readys, endpoint, early, last_rx, err_code, err_reason, peer_code, local_code, close_req, close_code, close_reason, close_dgram, close_resends, close_due, linger, discard, announced, born, rx_bytes, tx_bytes, validated, path_resps, path, cids, rd, ku, ku_prev_exp, ku_next_rx, gso, app_goaway}).
 
 %% Result of a read attempt: status 0 nothing yet, 1 data/FIN delivered, 2 error.
 -record(rdres, {c, status, data, fin}).
@@ -711,7 +711,7 @@ qpend_with_deadline(Rec, Val) -> Rec#qpend{deadline = Val}.
 qpend_rpc(#qpend{rpc = Val}) -> Val.
 qpend_with_rpc(Rec, Val) -> Rec#qpend{rpc = Val}.
 
-make_qconn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, State, Sp0, Sp1, Sp2, Streams, Sendq, NewStreams, Flow, Cc, Cnt, Hs, Reads, Accepts, Readys, Endpoint, Early, LastRx, ErrCode, ErrReason, PeerCode, LocalCode, CloseReq, CloseCode, CloseReason, CloseDgram, CloseResends, CloseDue, Linger, Discard, Announced, Born, RxBytes, TxBytes, Validated, PathResps, Path, Cids, Rd, Ku, KuPrevExp, Gso, AppGoaway) -> #qconn{client = Client, fd = Fd, ip = Ip, port = Port, dcid = Dcid, scid = Scid, odcid = Odcid, cfg = Cfg, state = State, sp0 = Sp0, sp1 = Sp1, sp2 = Sp2, streams = Streams, sendq = Sendq, new_streams = NewStreams, flow = Flow, cc = Cc, cnt = Cnt, hs = Hs, reads = Reads, accepts = Accepts, readys = Readys, endpoint = Endpoint, early = Early, last_rx = LastRx, err_code = ErrCode, err_reason = ErrReason, peer_code = PeerCode, local_code = LocalCode, close_req = CloseReq, close_code = CloseCode, close_reason = CloseReason, close_dgram = CloseDgram, close_resends = CloseResends, close_due = CloseDue, linger = Linger, discard = Discard, announced = Announced, born = Born, rx_bytes = RxBytes, tx_bytes = TxBytes, validated = Validated, path_resps = PathResps, path = Path, cids = Cids, rd = Rd, ku = Ku, ku_prev_exp = KuPrevExp, gso = Gso, app_goaway = AppGoaway}.
+make_qconn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, State, Sp0, Sp1, Sp2, Streams, Sendq, NewStreams, Flow, Cc, Cnt, Hs, Reads, Accepts, Readys, Endpoint, Early, LastRx, ErrCode, ErrReason, PeerCode, LocalCode, CloseReq, CloseCode, CloseReason, CloseDgram, CloseResends, CloseDue, Linger, Discard, Announced, Born, RxBytes, TxBytes, Validated, PathResps, Path, Cids, Rd, Ku, KuPrevExp, KuNextRx, Gso, AppGoaway) -> #qconn{client = Client, fd = Fd, ip = Ip, port = Port, dcid = Dcid, scid = Scid, odcid = Odcid, cfg = Cfg, state = State, sp0 = Sp0, sp1 = Sp1, sp2 = Sp2, streams = Streams, sendq = Sendq, new_streams = NewStreams, flow = Flow, cc = Cc, cnt = Cnt, hs = Hs, reads = Reads, accepts = Accepts, readys = Readys, endpoint = Endpoint, early = Early, last_rx = LastRx, err_code = ErrCode, err_reason = ErrReason, peer_code = PeerCode, local_code = LocalCode, close_req = CloseReq, close_code = CloseCode, close_reason = CloseReason, close_dgram = CloseDgram, close_resends = CloseResends, close_due = CloseDue, linger = Linger, discard = Discard, announced = Announced, born = Born, rx_bytes = RxBytes, tx_bytes = TxBytes, validated = Validated, path_resps = PathResps, path = Path, cids = Cids, rd = Rd, ku = Ku, ku_prev_exp = KuPrevExp, ku_next_rx = KuNextRx, gso = Gso, app_goaway = AppGoaway}.
 qconn_p(X) -> is_record(X, qconn).
 qconn_client(#qconn{client = Val}) -> Val.
 qconn_with_client(Rec, Val) -> Rec#qconn{client = Val}.
@@ -809,6 +809,8 @@ qconn_ku(#qconn{ku = Val}) -> Val.
 qconn_with_ku(Rec, Val) -> Rec#qconn{ku = Val}.
 qconn_ku_prev_exp(#qconn{ku_prev_exp = Val}) -> Val.
 qconn_with_ku_prev_exp(Rec, Val) -> Rec#qconn{ku_prev_exp = Val}.
+qconn_ku_next_rx(#qconn{ku_next_rx = Val}) -> Val.
+qconn_with_ku_next_rx(Rec, Val) -> Rec#qconn{ku_next_rx = Val}.
 qconn_gso(#qconn{gso = Val}) -> Val.
 qconn_with_gso(Rec, Val) -> Rec#qconn{gso = Val}.
 qconn_app_goaway(#qconn{app_goaway = Val}) -> Val.
@@ -921,6 +923,7 @@ new_conn(Client, Fd, Ip, Port, Dcid, Scid, Odcid, Cfg, Seed, Now, Endpoint, Ciph
         Rd,
         acr_quic_tx:ku_empty(),
         -1,
+        no_keys(),
         acr_quic_tx:make_qgso(true, nil, 0, 0),
         -1
     ).
@@ -1167,14 +1170,18 @@ hs_msg(C, I, Mt, Body, Raw) ->
             end,
             C5 = case (al_len(acr_quic_tx:hsstepres_ap_tx(R)) > 0) of
                 true ->
-                    qconn_with_ku(
-                        install_keys(
-                            C4,
-                            2,
-                            quic_derive_keys_for(Cipher, acr_quic_tx:hsstepres_ap_tx(R)),
-                            quic_derive_keys_for(Cipher, acr_quic_tx:hsstepres_ap_rx(R))
+                    Nxt = acr_quic_tx:ku_precompute_next_rx(Cipher, acr_quic_tx:hsstepres_ap_rx(R)),
+                    qconn_with_ku_next_rx(
+                        qconn_with_ku(
+                            install_keys(
+                                C4,
+                                2,
+                                quic_derive_keys_for(Cipher, acr_quic_tx:hsstepres_ap_tx(R)),
+                                quic_derive_keys_for(Cipher, acr_quic_tx:hsstepres_ap_rx(R))
+                            ),
+                            acr_quic_tx:ku_init(Cipher, acr_quic_tx:hsstepres_ap_tx(R), acr_quic_tx:hsstepres_ap_rx(R))
                         ),
-                        acr_quic_tx:ku_init(Cipher, acr_quic_tx:hsstepres_ap_tx(R), acr_quic_tx:hsstepres_ap_rx(R))
+                        make_qkeys(al_car(al_cdr(Nxt)), al_cdr(al_cdr(Nxt)), al_car(Nxt))
                     );
                 false -> C4
             end,
@@ -1867,7 +1874,11 @@ commit_1rtt_ku(C, Sp, Rx, Res, St, Ku2, Now) ->
         false ->
             Nrx = make_qkeys(acr_quic_tx:kuopenres_rx_key(Res), acr_quic_tx:kuopenres_rx_iv(Res), qkeys_hp(Rx)),
             Exp = al_wrap((Now + al_wrap((3 * acr_quic_tx:pto_deadline_val(0, true, qconn_cc(C), 2))))),
-            C1 = qconn_with_ku_prev_exp(qconn_with_ku(cset(C, 2, qspace_with_rx(Sp, Nrx)), Ku2), Exp),
+            Nxt = acr_quic_tx:ku_precompute_next_rx(qhs_cipher(qconn_hs(C)), acr_quic_tx:qkeyup_rx_sec(Ku2)),
+            C1 = qconn_with_ku_next_rx(
+                qconn_with_ku_prev_exp(qconn_with_ku(cset(C, 2, qspace_with_rx(Sp, Nrx)), Ku2), Exp),
+                make_qkeys(al_car(al_cdr(Nxt)), al_cdr(al_cdr(Nxt)), al_car(Nxt))
+            ),
             case al_truthy(acr_quic_tx:kuopenres_rotate_tx(Res)) of
                 true -> rotate_tx_keys(C1);
                 false -> C1
@@ -1892,7 +1903,8 @@ on_1rtt_packet(C0, Pkt, H, Now) ->
     C = expire_prev_ku(C0, Now),
     Sp = qconn_sp2(C),
     Rx = qspace_rx(Sp),
-    Res = acr_quic_tx:ku_unprotect_1rtt(
+    NrxC = qconn_ku_next_rx(C),
+    Res = acr_quic_tx:ku_unprotect_1rtt_cached(
         qconn_ku(C),
         qhs_cipher(qconn_hs(C)),
         Pkt,
@@ -1901,7 +1913,10 @@ on_1rtt_packet(C0, Pkt, H, Now) ->
         qkeys_key(Rx),
         qkeys_iv(Rx),
         qkeys_hp(Rx),
-        qspace_largest_rx(Sp)
+        qspace_largest_rx(Sp),
+        qkeys_hp(NrxC),
+        qkeys_key(NrxC),
+        qkeys_iv(NrxC)
     ),
     St = acr_quic_tx:kuopenres_status(Res),
     Ku2 = acr_quic_tx:kuopenres_ku(Res),
@@ -2075,7 +2090,8 @@ on_mig_dgram(C, D, Ip, Port, Now) ->
                     CEx = expire_prev_ku(C, Now),
                     Sp2 = qconn_sp2(CEx),
                     Rx = qspace_rx(Sp2),
-                    Res = acr_quic_tx:ku_unprotect_1rtt(
+                    NrxC = qconn_ku_next_rx(CEx),
+                    Res = acr_quic_tx:ku_unprotect_1rtt_cached(
                         qconn_ku(CEx),
                         qhs_cipher(qconn_hs(CEx)),
                         D,
@@ -2084,7 +2100,10 @@ on_mig_dgram(C, D, Ip, Port, Now) ->
                         qkeys_key(Rx),
                         qkeys_iv(Rx),
                         qkeys_hp(Rx),
-                        qspace_largest_rx(Sp2)
+                        qspace_largest_rx(Sp2),
+                        qkeys_hp(NrxC),
+                        qkeys_key(NrxC),
+                        qkeys_iv(NrxC)
                     ),
                     St = acr_quic_tx:kuopenres_status(Res),
                     Ku2 = acr_quic_tx:kuopenres_ku(Res),

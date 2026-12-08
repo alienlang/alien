@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 57 fns, 8 structs | 9 effectful]
+% [Alien pure view (erlang) | 60 fns, 8 structs | 9 effectful]
 -module(acr_quic_tx).
--export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_clear_prev/1, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_unprotect_1rtt/9, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/5, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, stream_reset_tx/1, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7]).
+-export([tx_gso_send/5, gro_drain/3, ku_empty/0, ku_init/3, ku_can_initiate/2, ku_clear_prev/1, ku_derive_key_iv/2, ku_rotate_tx/3, ku_inc_tx_pkts/1, ku_precompute_next_rx/2, ku_unprotect_1rtt_cached/12, ku_unprotect_1rtt/9, hs_step_msg/13, stream_part_check/8, mig_build_probe/10, ack_fold/5, stream_gc_ready/3, pull_rx_chunks/4, stream_append_tx/3, stream_reset_tx/1, fill_one_stream/4, split_send_chunks/2, pto_deadline_val/4, chunk_dgrams/1, recv_dgram_batch/2, stop_reader_generic/2, close_after_reader_generic/2, kill_all_generic/1, close_all_generic/3, app_frame_room/2, ku_next_deadline/13, close_space_idx/4, mig_finish_probe/10, protect_space_pkt/12, bind_any_udp/1, initial_secrets_raw/1, conn_idle_expired/7]).
 
 %% Per-connection UDP GSO/GRO runtime state and transmit telemetry.
 -record(qgso, {ok, gro, bursts, pkts}).
@@ -283,10 +283,22 @@ ku_fail(Ku) ->
         nil
     ).
 
+%% Pre-derive the next-phase 1-RTT receive (secret . (key . iv)) once per epoch so forged flipped-phase packets do 0 HKDF work.
+% -spec ku_precompute_next_rx(integer(), string()) -> {string(), {string(), string()}}.
+ku_precompute_next_rx(Cipher, RxSec) ->
+    case (not al_truthy(acr_quic_crypto:quic_secret_len_ok(RxSec))) of
+        true -> ["" | al_cons("", "")];
+        false ->
+            Ns = acr_quic_crypto:quic_next_app_secret(RxSec),
+            Kv = ku_derive_key_iv(Cipher, Ns),
+            al_cons(Ns, Kv)
+    end.
+
 %% Unprotect a 1-RTT short header packet with RFC 9001 Section 6 Key Update and Section 6.4 out-of-order
 %% previous-phase key retention; AEAD authentication MUST succeed before any key update is committed.
-% -spec ku_unprotect_1rtt(qkeyup(), integer(), string(), integer(), integer(), string(), string(), string(), integer()) -> kuopenres().
-ku_unprotect_1rtt(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest) ->
+%% Uses precomputed next-phase (n-sec, n-key, n-iv) when provided so unauthenticated packets never trigger HKDF.
+% -spec ku_unprotect_1rtt_cached(qkeyup(), integer(), string(), integer(), integer(), string(), string(), string(), integer(), string(), string(), string()) -> kuopenres().
+ku_unprotect_1rtt_cached(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest, NSec, NKey, NIv) ->
     U = acr_quic_crypto:unmask_short_cipher(Cipher, Pkt, Pnoff, End, Hp, Largest),
     case (U =:= nil orelse U =:= []) of
         true -> ku_fail(Ku);
@@ -325,9 +337,20 @@ ku_unprotect_1rtt(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest) ->
                     end;
                     false -> case (not al_truthy(acr_quic_crypto:quic_secret_len_ok(qkeyup_rx_sec(Ku)))) of
                         true -> ku_fail(Ku);
-                        false -> Ns = acr_quic_crypto:quic_next_app_secret(qkeyup_rx_sec(Ku)),
-                        Kv = ku_derive_key_iv(Cipher, Ns),
-                        Pt_2 = acr_quic_crypto:open_short_unmasked(Cipher, Pkt, U, End, al_car(Kv), al_cdr(Kv)),
+                        false -> UseCache = ((al_len(NSec) > 0) andalso (al_len(NKey) > 0) andalso (al_len(NIv) > 0)),
+                        Ns = case al_truthy(UseCache) of
+                            true -> NSec;
+                            false -> acr_quic_crypto:quic_next_app_secret(qkeyup_rx_sec(Ku))
+                        end,
+                        Nk = case al_truthy(UseCache) of
+                            true -> NKey;
+                            false -> al_car(ku_derive_key_iv(Cipher, Ns))
+                        end,
+                        Niv = case al_truthy(UseCache) of
+                            true -> NIv;
+                            false -> al_cdr(ku_derive_key_iv(Cipher, Ns))
+                        end,
+                        Pt_2 = acr_quic_crypto:open_short_unmasked(Cipher, Pkt, U, End, Nk, Niv),
                         case (Pt_2 =:= nil orelse Pt_2 =:= []) of
                             true -> ku_fail(Ku);
                             false ->
@@ -347,12 +370,17 @@ ku_unprotect_1rtt(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest) ->
                                     qkeyup_integ_limit(Ku),
                                     qkeyup_conf_limit(Ku)
                                 ),
-                                make_kuopenres(2, Pn, Pt_2, B0, Ku2_1, al_car(Kv), al_cdr(Kv), RotTx)
+                                make_kuopenres(2, Pn, Pt_2, B0, Ku2_1, Nk, Niv, RotTx)
                         end
                     end
                 end
             end
     end.
+
+%% Unprotect a 1-RTT short header packet without a precomputed next-phase key cache (derives on demand).
+% -spec ku_unprotect_1rtt(qkeyup(), integer(), string(), integer(), integer(), string(), string(), string(), integer()) -> kuopenres().
+ku_unprotect_1rtt(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest) ->
+    ku_unprotect_1rtt_cached(Ku, Cipher, Pkt, Pnoff, End, CurKey, CurIv, Hp, Largest, "", "", "").
 
 make_hsstepres(Err, Reason, Hs, Flow, C0, C1, HsTx, HsRx, ApTx, ApRx, Est, Discard) -> #hsstepres{err = Err, reason = Reason, hs = Hs, flow = Flow, c0 = C0, c1 = C1, hs_tx = HsTx, hs_rx = HsRx, ap_tx = ApTx, ap_rx = ApRx, est = Est, discard = Discard}.
 hsstepres_p(X) -> is_record(X, hsstepres).
@@ -393,6 +421,25 @@ hs_err(Code, Reason, Hs, Fl) ->
 hs_ok(Hs, Fl) ->
     make_hsstepres(-1, "", Hs, Fl, "", "", "", "", "", "", nil, 0).
 
+%% Drop ephemeral private material, handshake secrets, and transcript once handshake completes so live QHs cannot
+%% reconstruct initial 1-RTT secrets after key updates.
+% local
+% -spec qhs_scrub(acr_quic_wire:qhs(), integer()) -> acr_quic_wire:qhs().
+qhs_scrub(Hs, Step) ->
+    acr_quic_wire:make_qhs(
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        "",
+        acr_quic_wire:qhs_peer_key(Hs),
+        Step,
+        acr_quic_wire:qhs_cipher(Hs),
+        acr_quic_wire:qhs_cipher_pref(Hs)
+    ).
+
 %% Client: ServerHello -> cipher suite, X25519/X25519MLKEM768 secret, handshake traffic secrets.
 % local
 % -spec hs_cli_sh(acr_quic_wire:qhs(), acr_quic_wire:qflow(), string(), string()) -> hsstepres().
@@ -408,18 +455,21 @@ hs_cli_sh(Hs, Fl, Body, Raw) ->
                 false ->
                     Tr = (acr_quic_wire:qhs_transcript(Hs) ++ Raw),
                     Sec = acr_quic_wire:hs_secrets(Shared, acr_tls_crypto:tls_th(Cipher, Tr)),
-                    Hs2 = acr_quic_wire:qhs_with_cipher(
-                        acr_quic_wire:qhs_with_step(
-                            acr_quic_wire:qhs_with_s_hs(
-                                acr_quic_wire:qhs_with_c_hs(
-                                    acr_quic_wire:qhs_with_hs_secret(acr_quic_wire:qhs_with_transcript(Hs, Tr), al_nth(0, Sec)),
-                                    al_nth(1, Sec)
+                    Hs2 = acr_quic_wire:qhs_with_priv(
+                        acr_quic_wire:qhs_with_cipher(
+                            acr_quic_wire:qhs_with_step(
+                                acr_quic_wire:qhs_with_s_hs(
+                                    acr_quic_wire:qhs_with_c_hs(
+                                        acr_quic_wire:qhs_with_hs_secret(acr_quic_wire:qhs_with_transcript(Hs, Tr), al_nth(0, Sec)),
+                                        al_nth(1, Sec)
+                                    ),
+                                    al_nth(2, Sec)
                                 ),
-                                al_nth(2, Sec)
+                                1
                             ),
-                            1
+                            Cipher
                         ),
-                        Cipher
+                        ""
                     ),
                     make_hsstepres(-1, "", Hs2, Fl, "", "", al_nth(1, Sec), al_nth(2, Sec), "", "", nil, 0)
             end
@@ -514,7 +564,7 @@ hs_cli_fin(Hs, Fl, Body, Raw) ->
             Th = acr_tls_crypto:tls_th(acr_quic_wire:qhs_cipher(Hs), Tr),
             Aps = acr_quic_wire:ap_secrets(acr_quic_wire:qhs_hs_secret(Hs), Th),
             Cfin = acr_quic_wire:hs_wrap(20, acr_quic_wire:finished_mac(acr_quic_wire:qhs_c_hs(Hs), Th)),
-            Hs2 = acr_quic_wire:qhs_with_step(acr_quic_wire:qhs_with_transcript(Hs, Tr), 5),
+            Hs2 = qhs_scrub(Hs, 5),
             make_hsstepres(-1, "", Hs2, Fl, "", Cfin, "", "", al_car(Aps), al_cdr(Aps), true, 1)
     end.
 
@@ -563,18 +613,21 @@ hs_srv_ch(Hs, Fl, Alpn, Seed, Pub, Dcid, Odcid, LocalTp, Body, Raw) ->
                                 ),
                                 Tr4 = (Tr3 ++ Sfin),
                                 Aps = acr_quic_wire:ap_secrets(al_nth(0, Sec), acr_tls_crypto:tls_th(Cipher, Tr4)),
-                                Hs2 = acr_quic_wire:qhs_with_cipher(
-                                    acr_quic_wire:qhs_with_step(
-                                        acr_quic_wire:qhs_with_s_hs(
-                                            acr_quic_wire:qhs_with_c_hs(
-                                                acr_quic_wire:qhs_with_hs_secret(acr_quic_wire:qhs_with_transcript(Hs, Tr4), al_nth(0, Sec)),
-                                                al_nth(1, Sec)
+                                Hs2 = acr_quic_wire:qhs_with_priv(
+                                    acr_quic_wire:qhs_with_cipher(
+                                        acr_quic_wire:qhs_with_step(
+                                            acr_quic_wire:qhs_with_s_hs(
+                                                acr_quic_wire:qhs_with_c_hs(
+                                                    acr_quic_wire:qhs_with_hs_secret(acr_quic_wire:qhs_with_transcript(Hs, Tr4), al_nth(0, Sec)),
+                                                    al_nth(1, Sec)
+                                                ),
+                                                al_nth(2, Sec)
                                             ),
-                                            al_nth(2, Sec)
+                                            11
                                         ),
-                                        11
+                                        Cipher
                                     ),
-                                    Cipher
+                                    ""
                                 ),
                                 make_hsstepres(
                                     -1,
@@ -596,7 +649,7 @@ hs_srv_ch(Hs, Fl, Alpn, Seed, Pub, Dcid, Odcid, LocalTp, Body, Raw) ->
             end
     end.
 
-%% Server: client Finished -> verify MAC and mark handshake established.
+%% Server: client Finished -> verify MAC, scrub handshake secrets, and mark handshake established.
 % local
 % -spec hs_srv_fin(acr_quic_wire:qhs(), acr_quic_wire:qflow(), string()) -> hsstepres().
 hs_srv_fin(Hs, Fl, Body) ->
@@ -606,7 +659,7 @@ hs_srv_fin(Hs, Fl, Body) ->
     ),
     case (not al_truthy(acr_quic_wire:ct_eq(Body, Expect))) of
         true -> hs_err(307, "client Finished mismatch", Hs, Fl);
-        false -> make_hsstepres(-1, "", acr_quic_wire:qhs_with_step(Hs, 12), Fl, "", "", "", "", "", "", true, 2)
+        false -> make_hsstepres(-1, "", qhs_scrub(Hs, 12), Fl, "", "", "", "", "", "", true, 2)
     end.
 
 %% Dispatch one complete TLS 1.3 handshake message by role, space, and expected step.
