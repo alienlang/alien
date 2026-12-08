@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 19 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 21 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -16,6 +16,14 @@ function al_equal(a: any, b: any): any { // equal: structural; returns true or n
     return (ka.length === kb.length && ka.every((k) => Object.prototype.hasOwnProperty.call(b, k) && al_equal(a[k], b[k]) === true)) ? true : null;
   }
   return null;
+}
+function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
+  if (typeof a === "bigint" && typeof b === "bigint") {
+    if (b === 0n) throw new Error("division by zero");
+    const q = a / b; return (a % b !== 0n && (a < 0n) !== (b < 0n)) ? q - 1n : q;
+  }
+  if (typeof a === "number" && typeof b === "number") return a / b;
+  throw new TypeError("Cannot mix integer and float operands");
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -286,9 +294,11 @@ export function xaBeWasmSdotFixtureCli(): unknown {
 
 /**
  * Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+ * The maximum must hold the static image plus the startup heap (xa-be-wasm-init-heap-pages), and an imported memory
+ * owns the `env.memory` import name, which no function import of `imports` may reuse (the module could never link).
  * Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
  */
-export function xaBeWasmMemPlan(imagePages: unknown, wasi: unknown, mc: unknown): unknown {
+export function xaBeWasmMemPlan(imagePages: unknown, wasi: unknown, imports: unknown, mc: unknown): unknown {
   const rawMax = xaBeWasmO(mc, "max-pages");
   const maxPages = (numberp(rawMax) ? rawMax : xaBeWasmMaxPages());
   const _mchk = (
@@ -302,6 +312,11 @@ export function xaBeWasmMemPlan(imagePages: unknown, wasi: unknown, mc: unknown)
       ? (() => { throw new Error("xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)"); })()
       : true
   );
+  const _cchk = (
+    (al_truthy(impMem) && al_truthy(xaBeWasmEnvImportP(imports, "memory")))
+      ? (() => { throw new Error(("xa-be-wasm: --wasm-import-memory reserves the env.memory import, but extern-c symbol " + "\"memory\" also imports env.memory (rename the extern-c symbol)")); })()
+      : true
+  );
   const rawMin = xaBeWasmO(mc, "min-pages");
   const minPages = (numberp(rawMin) ? rawMin : ((maxPages < 128n) ? maxPages : 128n));
   const _nchk = (
@@ -310,10 +325,33 @@ export function xaBeWasmMemPlan(imagePages: unknown, wasi: unknown, mc: unknown)
       : true
   );
   const initPages = ((imagePages > minPages) ? imagePages : minPages);
+  const needPages = al_wrap((imagePages + xaBeWasmInitHeapPages(mc)));
   if ((imagePages >= maxPages)) {
     throw new Error(("xa-be-wasm: static image (" + al_str(imagePages) + " pages) meets or exceeds wasm32 memory maximum (" + al_str(maxPages) + " pages)"));
+  } else if ((needPages > maxPages)) {
+    throw new Error(("xa-be-wasm: wasm32 memory maximum (" + al_str(maxPages) + " pages) cannot hold the static image (" + al_str(imagePages) + " pages) plus the runtime startup heap; it needs at least " + al_str(needPages) + " pages"));
   } else {
     return [initPages, maxPages, impMem];
+  }
+}
+
+/**
+ * Whole 64 KiB pages the runtime maps above the static image while it starts (rt_init_main_tc): the --gc-size
+ * nursery and the 135168-byte symbol table. A smaller maximum builds a module whose initialization always fails.
+ */
+export function xaBeWasmInitHeapPages(mc: unknown): unknown {
+  const nb = xaBeWasmMg(mc, "nursery");
+  return al_div(al_wrap((al_wrap(((numberp(nb) ? nb : 4194304n) + 135168n)) + 65535n)), 65536n);
+}
+
+/** True when an import entry of `imps` (`(module field ...)`) is `env.<field>`. */
+export function xaBeWasmEnvImportP(imps: unknown, field: unknown): unknown {
+  if ((imps === null)) {
+    return null;
+  } else if ((al_equal(nth(0n, head(imps)), "env") && al_equal(nth(1n, head(imps)), field))) {
+    return true;
+  } else {
+    return xaBeWasmEnvImportP(tail(imps), field);
   }
 }
 

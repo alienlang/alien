@@ -246,55 +246,59 @@ def xav_a64_sysreg_writable_p(enc: int) -> bool:
     else:
         return None
 
-# Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
-def xav_a64_chk_d4a_op(ins: list[Any], fn_name: str, idx: int) -> str:
-    op = head(ins)
-    n = xav_list_len(ins)
-    __xar_case_k = op
-    if al_equal(__xar_case_k, sym("mrs-sysreg")):
-        if (not (al_num_eq(n, 3) and
-            al_truthy(xav_a64_gpr30_p(xav_i1(ins))) and
-            al_truthy(xav_a64_fx_p(xav_i2(ins))) and
-            (xav_i2(ins) >= 0) and
-            (xav_i2(ins) <= 65535))):
-            return (fn_name + "@" + str(idx) + ": invalid mrs-sysreg operands")
-        elif (not al_truthy(xav_a64_sysreg_readable_p(xav_i2(ins)))):
-            return (fn_name + "@" + str(idx) + ": disallowed mrs-sysreg encoding: " + str(xav_i2(ins)))
-        else:
-            return ""
-    elif al_equal(__xar_case_k, sym("msr-sysreg")):
-        if (not (al_num_eq(n, 3) and
-            al_truthy(xav_a64_reg31_p(xav_i1(ins))) and
-            al_truthy(xav_a64_fx_p(xav_i2(ins))) and
-            (xav_i2(ins) >= 0) and
-            (xav_i2(ins) <= 65535))):
-            return (fn_name + "@" + str(idx) + ": invalid msr-sysreg operands")
-        elif al_num_eq(xav_i1(ins), 28):
-            return (fn_name + "@" + str(idx) + ": forbidden msr-sysreg from x28")
-        elif (not al_truthy(xav_a64_sysreg_writable_p(xav_i2(ins)))):
-            return (fn_name + "@" + str(idx) + ": disallowed msr-sysreg encoding: " + str(xav_i2(ins)))
-        else:
-            return ""
-    elif al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")):
-        if (al_num_eq(n, 2) and
-            al_truthy(xav_a64_fx_p(xav_i1(ins))) and
-            (xav_i1(ins) >= 0) and
-            (xav_i1(ins) <= 65535)):
-            return ""
-        else:
-            return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " immediate")
-    elif al_equal(__xar_case_k, sym("wfi")):
-        if al_num_eq(n, 1):
-            return ""
-        else:
-            return (fn_name + "@" + str(idx) + ": unexpected operand on wfi")
-    elif al_equal(__xar_case_k, sym("dc-cvac")) or al_equal(__xar_case_k, sym("dc-civac")) or al_equal(__xar_case_k, sym("dc-ivac")) or al_equal(__xar_case_k, sym("ic-ivau")):
-        if (al_num_eq(n, 2) and al_truthy(xav_a64_gpr30_p(xav_i1(ins)))):
-            return ""
-        else:
-            return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " register operand")
+# Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
+# reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+def xav_a64_chk_d4a_op(ins: list[Any], fn_name: str, idx: int, strict_p: bool) -> str:
+    if al_truthy(strict_p):
+        return (fn_name + "@" + str(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + str(head(ins)))
     else:
-        return (fn_name + "@" + str(idx) + ": unknown D4a privileged opcode: " + str(op))
+        op = head(ins)
+        n = xav_list_len(ins)
+        __xar_case_k = op
+        if al_equal(__xar_case_k, sym("mrs-sysreg")):
+            if (not (al_num_eq(n, 3) and
+                al_truthy(xav_a64_gpr30_p(xav_i1(ins))) and
+                al_truthy(xav_a64_fx_p(xav_i2(ins))) and
+                (xav_i2(ins) >= 0) and
+                (xav_i2(ins) <= 65535))):
+                return (fn_name + "@" + str(idx) + ": invalid mrs-sysreg operands")
+            elif (not al_truthy(xav_a64_sysreg_readable_p(xav_i2(ins)))):
+                return (fn_name + "@" + str(idx) + ": disallowed mrs-sysreg encoding: " + str(xav_i2(ins)))
+            else:
+                return ""
+        elif al_equal(__xar_case_k, sym("msr-sysreg")):
+            if (not (al_num_eq(n, 3) and
+                al_truthy(xav_a64_reg31_p(xav_i1(ins))) and
+                al_truthy(xav_a64_fx_p(xav_i2(ins))) and
+                (xav_i2(ins) >= 0) and
+                (xav_i2(ins) <= 65535))):
+                return (fn_name + "@" + str(idx) + ": invalid msr-sysreg operands")
+            elif al_num_eq(xav_i1(ins), 28):
+                return (fn_name + "@" + str(idx) + ": forbidden msr-sysreg from x28")
+            elif (not al_truthy(xav_a64_sysreg_writable_p(xav_i2(ins)))):
+                return (fn_name + "@" + str(idx) + ": disallowed msr-sysreg encoding: " + str(xav_i2(ins)))
+            else:
+                return ""
+        elif al_equal(__xar_case_k, sym("hvc")) or al_equal(__xar_case_k, sym("smc")):
+            if (al_num_eq(n, 2) and
+                al_truthy(xav_a64_fx_p(xav_i1(ins))) and
+                (xav_i1(ins) >= 0) and
+                (xav_i1(ins) <= 65535)):
+                return ""
+            else:
+                return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " immediate")
+        elif al_equal(__xar_case_k, sym("wfi")):
+            if al_num_eq(n, 1):
+                return ""
+            else:
+                return (fn_name + "@" + str(idx) + ": unexpected operand on wfi")
+        elif al_equal(__xar_case_k, sym("dc-cvac")) or al_equal(__xar_case_k, sym("dc-civac")) or al_equal(__xar_case_k, sym("dc-ivac")) or al_equal(__xar_case_k, sym("ic-ivau")):
+            if (al_num_eq(n, 2) and al_truthy(xav_a64_gpr30_p(xav_i1(ins)))):
+                return ""
+            else:
+                return (fn_name + "@" + str(idx) + ": invalid " + str(op) + " register operand")
+        else:
+            return (fn_name + "@" + str(idx) + ": unknown D4a privileged opcode: " + str(op))
 
 # Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD
 # load that may read a saved frame link or a private TC word, then run `xav-a64-check-inst-policy`. "" or why.

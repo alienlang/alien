@@ -6007,8 +6007,8 @@ template <typename C> inline auto al_reverse(const C& xs) {
     [[maybe_unused]] const auto _x_th_1 = st;
     [[maybe_unused]] const auto _x_th_2 = xa_be_a64_emit(al_list(al_sym("mrs-sysreg"), int64_t{16}, enc), _x_th_1);
     [[maybe_unused]] const auto _x_th_3 = xa_be_a64_emit(al_list(al_sym("cset"), int64_t{17}, "ne"), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = xa_be_a64_store_gpr(d0, int64_t{16}, _x_th_3);
-    return xa_be_a64_store_gpr(d1, int64_t{17}, _x_th_4);
+    [[maybe_unused]] const auto _x_th_4 = xa_be_a64_store_gpr(d1, int64_t{17}, _x_th_3);
+    return xa_be_a64_store_gpr(d0, int64_t{16}, _x_th_4);
   } else if (al_equal(kind, "a64-hvc0")) {
     return xa_be_a64_lower_isa_smccc(al_sym("hvc"), dsts, args, loc_map, vmap, fr, data_map, st);
   } else if (al_equal(kind, "a64-smc0")) {
