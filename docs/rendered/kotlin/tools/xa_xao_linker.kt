@@ -3,7 +3,7 @@
 
 // Return the single-line CLI usage string for alien-link.
 fun xalUsageLine(): String {
-    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help"
+    return "Usage: alien-link --manifest <file> --out-elf <path> --compiler <path> [--cache-dir <dir>] [--target x86_64-linux|aarch64-linux] [--workers 0..64] [--bss-size N] [--strict-types|--no-typecheck] [-O2] [--acr|--acr-coop] [--verify-ir] [--fp-contract=fast|off] [--json] | --self-test | --help"
 }
 
 // Check whether the leading CLI argument requests help (--help or -h).
@@ -69,7 +69,13 @@ fun xaCliMain(): Long {
                 val workers = opts[4]
                 val bssSz = opts[5]
                 val asJson = opts[6]
-                val mode = xalCompilerBuildMode(opts[9], opts[10], vecGetOr(opts, 11L, ""))
+                val mode = xalCompilerBuildModeEx(
+                    opts[9],
+                    opts[10],
+                    vecGetOr(opts, 11L, ""),
+                    vecGetOr(opts, 12L, null),
+                    vecGetOr(opts, 13L, "")
+                )
                 val target = opts[8]
                 when {
                     (man == "" || outElf == "" || comp == "") -> {

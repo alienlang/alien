@@ -1072,6 +1072,7 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
             (Nm =:= "rt_b_bytes_keccak_f1600") orelse
             (Nm =:= "rt_b_bytes_sha512") orelse
             (Nm =:= "rt_b_bytes_sha384") orelse
+            (Nm =:= "rt_b_bytes_sha1") orelse
             (Nm =:= "rt_b_bytes_keccak_f1600_4x")) of
             true -> 1;
             false -> case ((Nm =:= "rt_b_bytes_u32_at") orelse
@@ -1088,7 +1089,8 @@ xav_amir_rt_arity_b_lo(Nm, C5) ->
                 (Nm =:= "rt_b_bytes_find_non_ascii") orelse
                 (Nm =:= "rt_b_bytes_scan_atom") orelse
                 (Nm =:= "rt_b_bytes_find_html_special") orelse
-                (Nm =:= "rt_b_bytes_aes128_ecb_block")) of
+                (Nm =:= "rt_b_bytes_aes128_ecb_block") orelse
+                (Nm =:= "rt_b_bytes_hmac_sha1")) of
                 true -> 2;
                 false -> case ((Nm =:= "rt_b_bytes_patch_u32") orelse
                     (Nm =:= "rt_b_bytes_write_file") orelse
