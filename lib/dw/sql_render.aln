@@ -1,6 +1,6 @@
 ;;; lib/dw/sql_render.aln -- Pure Parameterized SQL Renderer for External Export ONLY
 ;;; 100% pure (--caps none --strict-types). Mirrors lib/db/sql_render.aln 1:1:
-;;;   - AlienDW executes AlienQL (AQL) ONLY — never parses or executes SQL strings!
+;;;   - AlienDW executes AlienQL (AQL) ONLY, never parses or executes SQL strings!
 ;;;   - Projects closed typed DwSchema DDL & DwPlan queries into clean, SQLi-immune
 ;;;     PostgreSQL / DuckDB / SQLite SQL with numbered placeholders ($1 / ?1) and strict
 ;;;     identifier quoting (control-byte rejection + reserved-word quoting).

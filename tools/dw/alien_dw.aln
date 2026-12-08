@@ -63,7 +63,7 @@
                 (pr (run-forms-lp sess (split-aql-forms script 0 (len script) 0 0 nil nil))))
            (cdr pr)))))
     ((or (equal (car args) "-h") (equal (car args) "--help"))
-     (progn (print "AlienDW AlienQL (AQL) CLI/REPL — Usage: alien-dw --call main [-- -e \"(query ...)\" | -f file.aql]") 0))
+     (progn (print "AlienDW AlienQL (AQL) CLI/REPL -- Usage: alien-dw --call main [-- -e \"(query ...)\" | -f file.aql]") 0))
     (t (parse-args-loop (cdr args) sess))))
 
 (def main () -> i64 (!io !fs !fs-ro !actors !try)
