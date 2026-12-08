@@ -1,0 +1,382 @@
+;;; lib/os_hal_dma.aln -- Kernel DMA without an IOMMU (cache-line-aligned exclusive bounce buffers)
+;;;
+;;; Pure (--caps none) control-plane transducers (DrvState, DevEvent) -> DrvStep emitting only frozen BusOps
+;;; for embedded DMA engines without an IOMMU (Section 6.1). Validates every descriptor before starting:
+;;; cache-line-aligned exclusive kernel bounce buffers, board-descriptor FIFO addresses, bounded length, and
+;;; zero overlap with page tables or kernel text. Enforces non-coherent cache maintenance: clean before
+;;; device reads (DMA-TO-DEVICE), invalidate both before and after device writes (DMA-FROM-DEVICE), and
+;;; both for memory-to-memory transfers (DMA-BIDIR), with fences and control readback.
+;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.2, 3.3, 4.2, 6.1, 7.1, A.1).
+
+(module os_hal_dma
+  (export
+    DMA-MAX-XFER DMA-POLL-MAX
+    DMA-REG-CTRL DMA-REG-STATUS DMA-REG-SRC-LO DMA-REG-SRC-HI
+    DMA-REG-DST-LO DMA-REG-DST-HI DMA-REG-LEN DMA-REG-CLR
+    DMA-CTRL-EN DMA-CTRL-START DMA-CTRL-ABORT
+    DMA-STAT-BUSY DMA-STAT-DONE DMA-STAT-ERR
+    DmaRange make-dmarange dmarange-p dmarange-base dmarange-size
+    DmaCfg make-dmacfg dmacfg-p dmacfg-win dmacfg-cache-line dmacfg-max-xfer
+    dmacfg-poll-us dmacfg-max-polls dmacfg-bounces dmacfg-fifos dmacfg-forbidden
+    DmaDesc make-dmadesc dmadesc-p dmadesc-src dmadesc-dst dmadesc-len dmadesc-dir
+    DmaRegSpec make-dmaregspec dmaregspec-p dmaregspec-off dmaregspec-width
+    dmaregspec-rw dmaregspec-readback
+    dma-cfg-ok-p dma-desc-ok-p dma-reg-table dma-xfer-begin dma-abort-begin dma-step)
+
+  (import result :as res)
+  (import os_hal_core :as core)
+  (import os_hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. Constants, configuration and frozen register table (Section 7.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; Maximum DMA transfer length in bytes (16 MiB).
+  (def DMA-MAX-XFER () -> i64 16777216)
+  ;; Maximum poll iterations per DMA completion wait.
+  (def DMA-POLL-MAX () -> i64 4096)
+  ;; Upper bound on 52-bit physical addresses (2^52 - 1).
+  (def- MAX-PHYS () -> i64 4503599627370495)
+
+  ;; DMA channel Control Register offset (readback required).
+  (def DMA-REG-CTRL () -> i64 0)
+  ;; DMA channel Status Register offset (RO).
+  (def DMA-REG-STATUS () -> i64 4)
+  ;; DMA channel Source Address Low 32-bit Register offset.
+  (def DMA-REG-SRC-LO () -> i64 8)
+  ;; DMA channel Source Address High 32-bit Register offset.
+  (def DMA-REG-SRC-HI () -> i64 12)
+  ;; DMA channel Destination Address Low 32-bit Register offset.
+  (def DMA-REG-DST-LO () -> i64 16)
+  ;; DMA channel Destination Address High 32-bit Register offset.
+  (def DMA-REG-DST-HI () -> i64 20)
+  ;; DMA channel Transfer Length Register offset.
+  (def DMA-REG-LEN () -> i64 24)
+  ;; DMA channel Status Clear Register offset (WO).
+  (def DMA-REG-CLR () -> i64 28)
+
+  ;; Control bit 0: channel enable.
+  (def DMA-CTRL-EN () -> i64 1)
+  ;; Control bit 1: start transfer.
+  (def DMA-CTRL-START () -> i64 2)
+  ;; Control bit 8: abort active transfer.
+  (def DMA-CTRL-ABORT () -> i64 256)
+  ;; Status bit 0: transfer active.
+  (def DMA-STAT-BUSY () -> i64 1)
+  ;; Status bit 1: transfer completed.
+  (def DMA-STAT-DONE () -> i64 2)
+  ;; Status bit 2: channel bus error.
+  (def DMA-STAT-ERR () -> i64 4)
+
+  ;; A physical memory range [base, base + size).
+  (struct DmaRange (base i64) (size i64))
+
+  ;; Non-IOMMU DMA channel configuration: window 0..5, cache-line size (power of 2, 32..256),
+  ;; max transfer bytes, bounded polling, exclusive kernel bounce buffers, board FIFO addresses,
+  ;; and forbidden ranges (kernel text, page tables).
+  (struct DmaCfg
+    (win i64) (cache-line i64) (max-xfer i64) (poll-us i64) (max-polls i64)
+    (bounces (list DmaRange)) (fifos (list i64)) (forbidden (list DmaRange)))
+
+  ;; One DMA transfer descriptor: source, destination, byte length and direction (DMA-TO/FROM/BIDIR).
+  (struct DmaDesc (src i64) (dst i64) (len i64) (dir i64))
+
+  ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
+  (struct DmaRegSpec (off i64) (width i64) (rw i64) (readback bool))
+
+  ;; Frozen register table for the non-IOMMU DMA channel.
+  (def dma-reg-table () -> (list DmaRegSpec)
+    (list (make-dmaregspec (DMA-REG-CTRL) 4 3 t)
+          (make-dmaregspec (DMA-REG-STATUS) 4 1 nil)
+          (make-dmaregspec (DMA-REG-SRC-LO) 4 3 nil)
+          (make-dmaregspec (DMA-REG-SRC-HI) 4 3 nil)
+          (make-dmaregspec (DMA-REG-DST-LO) 4 3 nil)
+          (make-dmaregspec (DMA-REG-DST-HI) 4 3 nil)
+          (make-dmaregspec (DMA-REG-LEN) 4 3 nil)
+          (make-dmaregspec (DMA-REG-CLR) 4 2 nil)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Bounce-buffer exclusivity and descriptor validation (Section 6.1)
+  ;; ---------------------------------------------------------------------------
+
+  ;; True iff x is a power of two in [32, 256].
+  (def- cache-line-ok-p ((cl i64)) -> bool
+    (and (fx>= cl 32) (fx<= cl 256) (fx= (fxand cl (fx- cl 1)) 0)))
+
+  ;; True iff range r is non-empty and fits within 52-bit physical address space.
+  (def- range-ok-p ((r DmaRange)) -> bool
+    (let ((b (dmarange-base r)) (sz (dmarange-size r)))
+      (and (fx>= b 0) (fx>= sz 1) (fx<= b (fx- (MAX-PHYS) sz)))))
+
+  ;; True iff [a, a + la) and [b, b + lb) overlap.
+  (def- overlap-p ((a i64) (la i64) (b i64) (lb i64)) -> bool
+    (and (fx< a (fx+ b lb)) (fx< b (fx+ a la))))
+
+  ;; True iff [base, base + sz) overlaps any range in rs.
+  (def- overlaps-any-p ((base i64) (sz i64) (rs (list DmaRange))) -> bool
+    (cond
+      ((null rs) nil)
+      ((overlap-p base sz (dmarange-base (car rs)) (dmarange-size (car rs))) t)
+      (t (overlaps-any-p base sz (cdr rs)))))
+
+  ;; True iff every bounce buffer is cache-line aligned, exclusive (pairwise disjoint), and avoids forbidden.
+  (def- bounces-ok-p ((bs (list DmaRange)) (cl i64) (forb (list DmaRange))) -> bool
+    (if (null bs)
+      t
+      (let* ((r (car bs)) (b (dmarange-base r)) (sz (dmarange-size r)) (mask (fx- cl 1)))
+        (and (range-ok-p r) (fx>= sz cl)
+             (fx= (fxand b mask) 0) (fx= (fxand sz mask) 0)
+             (not (overlaps-any-p b sz (cdr bs)))
+             (not (overlaps-any-p b sz forb))
+             (bounces-ok-p (cdr bs) cl forb)))))
+
+  ;; True iff every forbidden range is well-formed.
+  (def- forbidden-ok-p ((rs (list DmaRange))) -> bool
+    (cond ((null rs) t) ((range-ok-p (car rs)) (forbidden-ok-p (cdr rs))) (t nil)))
+
+  ;; True iff every board FIFO address is 4-byte aligned, in 52-bit range, and outside bounces and forbidden.
+  (def- fifos-ok-p ((fs (list i64)) (bs (list DmaRange)) (forb (list DmaRange))) -> bool
+    (if (null fs)
+      t
+      (let ((a (car fs)))
+        (and (fx>= a 4) (fx<= a (fx- (MAX-PHYS) 4)) (fx= (fxand a 3) 0)
+             (not (overlaps-any-p a 4 bs))
+             (not (overlaps-any-p a 4 forb))
+             (fifos-ok-p (cdr fs) bs forb)))))
+
+  ;; True iff cfg satisfies window, cache-line, poll, bounce exclusivity, FIFO and forbidden-range invariants.
+  (def dma-cfg-ok-p ((cfg DmaCfg)) -> bool
+    (let ((w (dmacfg-win cfg)) (cl (dmacfg-cache-line cfg)) (mx (dmacfg-max-xfer cfg))
+          (pu (dmacfg-poll-us cfg)) (mp (dmacfg-max-polls cfg)))
+      (and (fx>= w 0) (fx<= w 5)
+           (cache-line-ok-p cl)
+           (fx>= mx 1) (fx<= mx (DMA-MAX-XFER))
+           (fx>= pu 1) (fx<= pu 1000000)
+           (fx>= mp 1) (fx<= mp (DMA-POLL-MAX))
+           (forbidden-ok-p (dmacfg-forbidden cfg))
+           (bounces-ok-p (dmacfg-bounces cfg) cl (dmacfg-forbidden cfg))
+           (fifos-ok-p (dmacfg-fifos cfg) (dmacfg-bounces cfg) (dmacfg-forbidden cfg)))))
+
+  ;; True iff [addr, addr + sz) lies completely inside some bounce buffer in bs.
+  (def- in-bounce-p ((addr i64) (sz i64) (bs (list DmaRange))) -> bool
+    (if (null bs)
+      nil
+      (let ((b (dmarange-base (car bs))) (bsz (dmarange-size (car bs))))
+        (if (and (fx>= addr b) (fx<= (fx+ addr sz) (fx+ b bsz)))
+          t
+          (in-bounce-p addr sz (cdr bs))))))
+
+  ;; True iff addr is a declared board-descriptor FIFO address.
+  (def- in-fifo-p ((addr i64) (fs (list i64))) -> bool
+    (cond ((null fs) nil) ((fx= addr (car fs)) t) (t (in-fifo-p addr (cdr fs)))))
+
+  ;; Validate DMA descriptor desc against cfg (os-dev-dma-desc-ok contract); returns Ok t or Err token.
+  (def dma-desc-ok-p ((cfg DmaCfg) (desc DmaDesc)) -> (res/Result bool str)
+    (let ((src (dmadesc-src desc)) (dst (dmadesc-dst desc))
+          (sz (dmadesc-len desc)) (dir (dmadesc-dir desc))
+          (bs (dmacfg-bounces cfg)) (fs (dmacfg-fifos cfg)) (forb (dmacfg-forbidden cfg)))
+      (cond
+        ((not (dma-cfg-ok-p cfg)) (res/Err "ERR_ARG"))
+        ((not (and (fx>= dir 1) (fx<= dir 3))) (res/Err "ERR_ARG"))
+        ((or (fx<= sz 0) (fx> sz (dmacfg-max-xfer cfg))) (res/Err "ERR_LIMIT"))
+        ((or (fx< src 0) (fx< dst 0) (fx> src (fx- (MAX-PHYS) sz)) (fx> dst (fx- (MAX-PHYS) sz)))
+         (res/Err "ERR_ARG"))
+        ((fx= dir (ht/DMA-TO-DEVICE))
+         (cond
+           ((overlaps-any-p src sz forb) (res/Err "ERR_RIGHTS"))
+           ((not (in-bounce-p src sz bs)) (res/Err "ERR_RIGHTS"))
+           ((not (in-fifo-p dst fs)) (res/Err "ERR_RIGHTS"))
+           (t (res/Ok t))))
+        ((fx= dir (ht/DMA-FROM-DEVICE))
+         (cond
+           ((overlaps-any-p dst sz forb) (res/Err "ERR_RIGHTS"))
+           ((not (in-fifo-p src fs)) (res/Err "ERR_RIGHTS"))
+           ((not (in-bounce-p dst sz bs)) (res/Err "ERR_RIGHTS"))
+           (t (res/Ok t))))
+        (t
+         (cond
+           ((or (overlaps-any-p src sz forb) (overlaps-any-p dst sz forb)) (res/Err "ERR_RIGHTS"))
+           ((or (not (in-bounce-p src sz bs)) (not (in-bounce-p dst sz bs))) (res/Err "ERR_RIGHTS"))
+           ((overlap-p src sz dst sz) (res/Err "ERR_ARG"))
+           (t (res/Ok t)))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. State constructors (*-begin) and cache-line alignment helpers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Round addr down to a cache-line boundary cl.
+  (def- align-down ((addr i64) (cl i64)) -> i64
+    (fxand addr (fx- 0 cl)))
+
+  ;; Compute cache-line-aligned span covering [addr, addr + sz).
+  (def- align-span ((addr i64) (sz i64) (cl i64)) -> i64
+    (let* ((lo (align-down addr cl))
+           (end (fx+ addr sz))
+           (mask (fx- cl 1))
+           (hi (fxand (fx+ end mask) (fx- 0 cl))))
+      (fx- hi lo)))
+
+  ;; Build a refused initial state (code-id 1 ERR_ARG, 2 ERR_RIGHTS, 3 ERR_LIMIT).
+  (def- bad-state ((code-id i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 code-id) ""))
+
+  ;; Map refusal token string to numeric code-id.
+  (def- err-id ((tok str)) -> i64
+    (cond ((equal tok "ERR_RIGHTS") 2) ((equal tok "ERR_LIMIT") 3) (t 1)))
+
+  ;; Begin a validated non-IOMMU DMA transfer; invalid descriptors fail cleanly with zero BusOps.
+  (def dma-xfer-begin ((cfg DmaCfg) (desc DmaDesc)) -> ht/DrvState
+    (match (dma-desc-ok-p cfg desc)
+      ((res/Err tok) (bad-state (err-id tok)))
+      ((res/Ok _)
+       (ht/make-drvstate 0
+                         (vec 1 (dmacfg-win cfg) (dmacfg-cache-line cfg) (dmadesc-src desc)
+                              (dmadesc-dst desc) (dmadesc-len desc) (dmadesc-dir desc)
+                              (dmacfg-poll-us cfg) (dmacfg-max-polls cfg) 0)
+                         ""))))
+
+  ;; Begin aborting an active DMA channel with readback and bounded busy wait.
+  (def dma-abort-begin ((cfg DmaCfg)) -> ht/DrvState
+    (if (not (dma-cfg-ok-p cfg))
+      (bad-state 1)
+      (ht/make-drvstate 0
+                        (vec 2 (dmacfg-win cfg) (dmacfg-cache-line cfg) 0 0 0 0
+                             (dmacfg-poll-us cfg) (dmacfg-max-polls cfg) 0)
+                        "")))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 4. Transducer step handlers
+  ;; ---------------------------------------------------------------------------
+
+  ;; Build updated DrvState with new phase and poll count.
+  (def- next-st ((ph i64) (ws (vec i64)) (polls i64)) -> ht/DrvState
+    (ht/make-drvstate ph
+                      (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4)
+                           (at ws 5) (at ws 6) (at ws 7) (at ws 8) polls)
+                      ""))
+
+  ;; Pre-start cache maintenance and fence ops per Section 6.1 non-coherent DMA rules.
+  (def- pre-sync-ops ((cl i64) (src i64) (dst i64) (sz i64) (dir i64)) -> (list ht/BusOp)
+    (cond
+      ((fx= dir (ht/DMA-TO-DEVICE))
+       (list (ht/DmaSync (align-down src cl) (align-span src sz cl) (ht/DMA-TO-DEVICE))
+             (ht/Fence (ht/FENCE-WRITE))))
+      ((fx= dir (ht/DMA-FROM-DEVICE))
+       (list (ht/DmaSync (align-down dst cl) (align-span dst sz cl) (ht/DMA-FROM-DEVICE))
+             (ht/Fence (ht/FENCE-FULL))))
+      (t
+       (list (ht/DmaSync (align-down src cl) (align-span src sz cl) (ht/DMA-TO-DEVICE))
+             (ht/DmaSync (align-down dst cl) (align-span dst sz cl) (ht/DMA-FROM-DEVICE))
+             (ht/Fence (ht/FENCE-FULL))))))
+
+  ;; Program channel descriptor registers, start transfer and read back control register.
+  (def- start-reg-ops ((w i64) (src i64) (dst i64) (sz i64) (dir i64)) -> (list ht/BusOp)
+    (let ((ctrl (fxor (fxor (DMA-CTRL-EN) (DMA-CTRL-START)) (fxshl dir 2))))
+      (list (ht/MmioWr w (DMA-REG-CLR) 4 1 0)
+            (ht/MmioWr w (DMA-REG-SRC-LO) 4 (fxand src 4294967295) 0)
+            (ht/MmioWr w (DMA-REG-SRC-HI) 4 (fxshr src 32) 0)
+            (ht/MmioWr w (DMA-REG-DST-LO) 4 (fxand dst 4294967295) 0)
+            (ht/MmioWr w (DMA-REG-DST-HI) 4 (fxshr dst 32) 0)
+            (ht/MmioWr w (DMA-REG-LEN) 4 sz 0)
+            (ht/MmioWr w (DMA-REG-CTRL) 4 ctrl 0)
+            (ht/Fence (ht/FENCE-WRITE))
+            (ht/MmioRd w (DMA-REG-CTRL) 4 1))))
+
+  ;; Post-completion cache invalidation ops for directions where the device wrote memory.
+  (def- post-sync-ops ((w i64) (cl i64) (dst i64) (sz i64) (dir i64)) -> (list ht/BusOp)
+    (if (fx= dir (ht/DMA-TO-DEVICE))
+      (list (ht/MmioWr w (DMA-REG-CLR) 4 1 0)
+            (ht/MmioRd w (DMA-REG-STATUS) 4 3))
+      (list (ht/Fence (ht/FENCE-READ))
+            (ht/DmaSync (align-down dst cl) (align-span dst sz cl) (ht/DMA-FROM-DEVICE))
+            (ht/Fence (ht/FENCE-READ))
+            (ht/MmioWr w (DMA-REG-CLR) 4 1 0)
+            (ht/MmioRd w (DMA-REG-STATUS) 4 3))))
+
+  ;; Step DMA transfer: pre-sync, program+start, poll status, post-sync (invalidate after device write).
+  (def- step-xfer ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st)) (w (at ws 1)) (cl (at ws 2)) (src (at ws 3))
+          (dst (at ws 4)) (sz (at ws 5)) (dir (at ws 6))
+          (pu (at ws 7)) (mp (at ws 8)) (polls (at ws 9)))
+      (match ev
+        ((ht/EvStart)
+         (if (not (fx= ph 0))
+           (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
+           (ht/drv-continue (next-st 1 ws 0)
+                            (append (pre-sync-ops cl src dst sz dir)
+                                    (start-reg-ops w src dst sz dir)))))
+        ((ht/EvRead tg lo _)
+         (cond
+           ((and (fx= ph 1) (fx= tg 1))
+            (ht/drv-continue (next-st 2 ws 0) (list (ht/MmioRd w (DMA-REG-STATUS) 4 2))))
+           ((and (fx= ph 2) (fx= tg 2))
+            (cond
+              ((not (fx= (fxand lo (DMA-STAT-ERR)) 0))
+               (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
+              ((not (fx= (fxand lo (DMA-STAT-DONE)) 0))
+               (ht/drv-continue (next-st 3 ws polls) (post-sync-ops w cl dst sz dir)))
+              ((fx>= polls mp)
+               (ht/drv-finish st (core/hal-err 3 "ERR_DEV_TIMEOUT" polls)))
+              (t
+               (ht/drv-continue (next-st 2 ws (fx+ polls 1))
+                                (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                      (ht/MmioRd w (DMA-REG-STATUS) 4 2))))))
+           ((and (fx= ph 3) (fx= tg 3))
+            (ht/drv-finish (next-st 99 ws polls) (core/hal-ok (ht/DvInt sz) 0)))
+           (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
+
+  ;; Step DMA abort: write ABORT, readback CTRL, poll STATUS until !BUSY.
+  (def- step-abort ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ph (ht/drvstate-phase st))
+          (w (at ws 1))
+          (pu (at ws 7))
+          (mp (at ws 8))
+          (polls (at ws 9)))
+      (match ev
+        ((ht/EvStart)
+         (if (not (fx= ph 0))
+           (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
+           (ht/drv-continue (next-st 10 ws 0)
+                            (list (ht/MmioWr w (DMA-REG-CTRL) 4 (DMA-CTRL-ABORT) 0)
+                                  (ht/Fence (ht/FENCE-WRITE))
+                                  (ht/MmioRd w (DMA-REG-CTRL) 4 10)))))
+        ((ht/EvRead tg lo _)
+          (cond
+            ((and (fx= ph 10) (fx= tg 10))
+             (ht/drv-continue (next-st 11 ws 0) (list (ht/MmioRd w (DMA-REG-STATUS) 4 11))))
+            ((and (fx= ph 11) (fx= tg 11))
+             (cond
+               ((fx= (fxand lo (DMA-STAT-BUSY)) 0)
+                (ht/drv-finish (next-st 99 ws polls) (core/hal-ok (ht/DvNone) 0)))
+               ((fx>= polls mp)
+                (ht/drv-finish st (core/hal-err 3 "ERR_DEV_TIMEOUT" polls)))
+               (t
+                (ht/drv-continue (next-st 11 ws (fx+ polls 1))
+                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                       (ht/MmioRd w (DMA-REG-STATUS) 4 11))))))
+            (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg)))))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
+        (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
+
+  ;; Total DMA control-plane transducer (DrvState, DevEvent) -> DrvStep.
+  (def dma-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
+    (let ((ws (ht/drvstate-words st)))
+      (if (fx< (len ws) 10)
+        (ht/drv-finish st (core/hal-err 3 "ERR_STATE" 0))
+        (let ((op (at ws 0)))
+          (cond
+            ((fx= op 0)
+             (let ((cid (at ws 9)))
+               (ht/drv-finish st
+                              (core/hal-err 1
+                                            (cond ((fx= cid 2) "ERR_RIGHTS")
+                                                  ((fx= cid 3) "ERR_LIMIT")
+                                                  (t "ERR_ARG"))
+                                            0))))
+            ((fx= op 1) (step-xfer st ws ev))
+            ((fx= op 2) (step-abort st ws ev))
+            (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" op)))))))))
