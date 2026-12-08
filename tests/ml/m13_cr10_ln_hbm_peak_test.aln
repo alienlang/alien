@@ -16,6 +16,8 @@
 
 (import ml.runtime :as rt)
 (import ml.cuda_ln_warp :as lw)
+(import ml.cuda_fuse_recsys :as cr)
+(import ml.graph :as gr)
 (import ml.fuse_rt_util :as fru)
 (import ml.gpu_ir :as ir)
 (import ml.ptx_emit :as pe)
@@ -200,6 +202,18 @@
          (and (equal (lw/ln-warp-fwd-ast-for t 'bf16 130) (lw/ln-cr9-fwd-ast-dt t 'bf16))
               (equal (lw/ln-warp-fwd-ast-for nil 'f16 1026) (lw/ln-cr9-fwd-ast-dt nil 'f16))
               (equal (lw/ln-warp-fwd-ast-for t 'f32 256) (lw/ln-warp-fwd-ast t))))
+  (check "layernorm-launch-spec-dt matches layernorm-ast-dt width contract (rejects 16-bit cols % 4 = 2)"
+         (let ((mk (lambda ((dt sym) (cols i64)) -> any
+                     (let* ((nx (gr/make-mlnode 0 0 0 'input 'input dt (list 16 cols) (list cols 1) 0 nil nil nil))
+                            (nw (gr/make-mlnode 1 0 0 'input 'input dt (list cols) '(1) 0 nil nil nil))
+                            (nl (gr/make-mlnode 2 0 0 'op 'layer-norm dt (list 16 cols) (list cols 1) 0 '(0 1) '(1.0e-5) nil)))
+                       (cr/layernorm-launch-spec-dt nl (vec nx nw nl))))))
+           (and (not (null (mk 'bf16 64)))
+                (null (mk 'bf16 130))
+                (null (mk 'bf16 63))
+                (not (null (mk 'f16 128)))
+                (null (mk 'f16 1026))
+                (not (null (mk 'f32 63))))))
   (print "[PASS] generator invariants: f32 AST fingerprint, width predicate, dispatch and rows-per-block contract")
   (caps-none! dir)
   (let* ((p0 (sh/which "ptxas"))
