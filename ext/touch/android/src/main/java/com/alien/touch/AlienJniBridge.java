@@ -301,4 +301,12 @@ public final class AlienJniBridge {
     public static native int     nativeAnimTick(long handle, int dtUs, int[] outRecords);
     public static native int     nativeSheetAnchor(int detent, int viewport, int keyboard,
                                                    int peek, int top);
+
+    /* Wave 13B: Universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
+    public static native int     nativeAmbsAdmitDirect(long handle, byte[] ambp, long[] outEpochSeq);
+    public static native int     nativeAmbsCommitDirect(long handle, long epoch, long seq);
+    public static native int     nativeAmbsFeedChunk(long handle, byte[] chunk, long[] outEpochSeq);
+    public static native byte[]  nativeAmbsTakeCompleted(long handle);
+    public static native int     nativeAmbsCommitCompleted(long handle, long epoch, long seq);
+    public static native void    nativeAmbsAbortInflight(long handle);
 }

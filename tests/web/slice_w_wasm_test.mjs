@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { decodeAmbp } from '../../ext/touch/web/am_web_codec.mjs';
-import { AlienWebPhysics } from '../../ext/touch/web/am_web_anim.mjs';
+import { AlienWebPhysics, AlienWebAmbsTransport } from '../../ext/touch/web/am_web_anim.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const runner = join(root, 'build/alien-run');
@@ -24,6 +24,7 @@ const exportNames = [
   'read_effects', 'ack_effects', 'committed_view_epoch', 'committed_code_epoch', 'committed_frame_seq',
   'anim_start_spring', 'anim_retarget_spring', 'anim_cancel',
   'anim_active_count', 'anim_tick', 'anim_out_ptr',
+  'ambs_admit_direct', 'ambs_commit_direct', 'ambs_feed', 'ambs_commit', 'ambs_abort',
 ];
 const devExportNames = ['hot_reload', 'hot_reload_live', 'apply_delta', 'tape_start', 'tape_stop', 'tape_count',
   'tape_replay_reload'];
@@ -759,8 +760,8 @@ try {
     const metrics = log.match(/raw=(\d+) gzip=(\d+) stack=(\d+) bytes/u);
     assert(metrics, log);
     assert.equal(Number(metrics[1]), bytes.length);
-    assert(Number(metrics[2]) <= (dev ? 56 : 48) * 1024);
-    assert(gzipSync(bytes, { level: 6 }).length <= (dev ? 56 : 48) * 1024);
+    assert(Number(metrics[2]) <= (dev ? 60 : 48) * 1024);
+    assert(gzipSync(bytes, { level: 6 }).length <= (dev ? 60 : 48) * 1024);
     assert(Number(metrics[3]) > 0 && Number(metrics[3]) <= 192 * 1024);
     const { module: mod, instance } = await WebAssembly.instantiate(bytes, {});
     const expected = exportNames.map(n => [`am_wasm_${n}`, 'function']);
@@ -923,6 +924,78 @@ try {
     exerciseDepth(await fresh(), vmOverflow, STACK);
     exercisePoison(await fresh());
     if (dev) exerciseTape(await fresh(), counter, double, divTrap);
+    // Wave 13B: Universal monotonic AMBS v2 chunk + gated direct AMBP transport verification!
+    {
+      const ambsInst = await WebAssembly.instantiate(mod, {});
+      const aw = ambsInst.exports;
+      assert.equal(aw.am_wasm_init(UI, 0, WIDGET), 0);
+      const applied = [];
+      let failNext = false;
+      const xport = new AlienWebAmbsTransport(ambsInst, (bp) => {
+        if (failNext) { failNext = false; return false; }
+        applied.push(Buffer.from(bp));
+        return true;
+      });
+      const mkBp = (flags, epoch, seq) => {
+        const b = Buffer.alloc(20);
+        b.write('AMBP', 0, 4, 'ascii');
+        b.writeUInt16LE(1, 4);
+        b.writeUInt16LE(flags, 6);
+        b.writeUInt32LE(epoch, 8);
+        b.writeUInt32LE(seq, 12);
+        b.writeUInt32LE(0, 16);
+        return new Uint8Array(b);
+      };
+      const mkChunk = (flags, epoch, seq, idx, total, payload) => {
+        const b = Buffer.alloc(28 + payload.length);
+        b.write('AMBS', 0, 4, 'ascii');
+        b.writeUInt16LE(2, 4);
+        b.writeUInt16LE(flags, 6);
+        b.writeUInt32LE(epoch, 8);
+        b.writeUInt32LE(seq, 12);
+        b.writeUInt16LE(idx, 16);
+        b.writeUInt16LE(total, 18);
+        b.writeUInt32LE(0, 20);
+        b.writeUInt32LE(payload.length, 24);
+        Buffer.from(payload).copy(b, 28);
+        return new Uint8Array(b);
+      };
+      // 1. Apply direct (7, 10)
+      assert.equal(xport.applyDirectGated(mkBp(1, 7, 10)), 0);
+      assert.equal(applied.length, 1);
+      // 2. Same-epoch lower-seq FULL_RESET (7, 5) MUST fail closed (-29 = AM_ERR_RELOAD_SEQ)
+      assert.equal(xport.applyDirectGated(mkBp(1, 7, 5)), -29);
+      assert.equal(applied.length, 1);
+      // 3. Start AMBS (7, 12) chunk 0 of 2 (CONTINUES=2)
+      const bp12 = mkBp(0, 7, 12);
+      assert.equal(xport.applyChunk(mkChunk(2, 7, 12, 0, 2, bp12.subarray(0, 10))), 2);
+      // 4. Direct (7, 11) while (7, 12) in flight MUST fail closed without disturbing (7, 12)!
+      assert.equal(xport.applyDirectGated(mkBp(0, 7, 11)), -29);
+      assert.equal(applied.length, 1);
+      // 5. Complete (7, 12) chunk 1 of 2 -> succeeds!
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 12, 1, 2, bp12.subarray(10))), 0);
+      assert.equal(applied.length, 2);
+      // 6. Start AMBS (7, 14) chunk 0, then apply direct (7, 15) -> invalidates (7, 14)!
+      const bp14 = mkBp(0, 7, 14);
+      assert.equal(xport.applyChunk(mkChunk(2, 7, 14, 0, 2, bp14.subarray(0, 10))), 2);
+      assert.equal(xport.applyDirectGated(mkBp(0, 7, 15)), 0);
+      assert.equal(applied.length, 3);
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 14, 1, 2, bp14.subarray(10))), -29);
+      assert.equal(applied.length, 3);
+      // 7. Envelope-vs-AMBP header mismatch MUST fail closed (-1 = AM_ERR_INVALID)
+      const badBp = mkBp(0, 7, 16);
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 17, 0, 1, badBp)), -1);
+      assert.equal(applied.length, 3);
+      // 8. Reconciler failure aborts without advancing applied watermark
+      failNext = true;
+      assert.equal(xport.applyChunk(mkChunk(0, 7, 18, 0, 1, mkBp(0, 7, 18))), -1);
+      assert.equal(applied.length, 3);
+      // 9. New epoch FULL_RESET (8, 0) succeeds and blocks delayed (7, 18)
+      assert.equal(xport.applyChunk(mkChunk(1, 8, 0, 0, 1, mkBp(1, 8, 0))), 0);
+      assert.equal(applied.length, 4);
+      assert.equal(xport.applyDirectGated(mkBp(0, 7, 18)), -29);
+      aw.am_wasm_destroy();
+    }
     process.stdout.write(log);
   }
   nativeParity(tmp, firstRelease);
