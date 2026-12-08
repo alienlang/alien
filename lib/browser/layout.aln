@@ -94,20 +94,19 @@
       ((fx= (byte s (fx- end 1)) 32) (fx- end 1))
       (t (find-space-before s start (fx- end 1)))))
 
-  ;; Fast monospace word-wrap loop when font is nil: precomputes char-w and est once with zero sub/measure overhead.
-  (def- wrap-mono-loop ((s str) (pos i64) (n i64) (avail-w i64) (char-w i64) (est i64)
-                        (acc (list str)) (guard i64)) -> (list str)
+  ;; Fast monospace word-wrap when font is nil: precomputes char-w and est once with zero measure overhead and
+  ;; builds the line list front-to-back (depth bounded by the 256-line guard) so no final reverse is needed.
+  (def- wrap-mono-loop ((s str) (pos i64) (n i64) (avail-w i64) (char-w i64) (est i64) (guard i64)) -> (list str)
     (cond
-      ((or (fx>= pos n) (fx<= guard 0)) (reverse acc))
+      ((or (fx>= pos n) (fx<= guard 0)) nil)
       ((or (fx<= avail-w 0) (fx<= (fx* (fx- n pos) char-w) avail-w))
-       (let ((tail (if (fx= pos 0) s (sub s pos n))))
-         (if (null acc) (list tail) (reverse (cons tail acc)))))
+       (list (if (fx= pos 0) s (sub s pos n))))
       (t
        (let* ((cut0 (qmin n (fx+ pos est)))
               (sp (find-space-before s pos cut0))
               (cut (if (fx> sp pos) sp cut0))
               (nxt (if (and (fx< cut n) (fx= (byte s cut) 32)) (fx+ cut 1) cut)))
-         (wrap-mono-loop s nxt n avail-w char-w est (cons (sub s pos cut) acc) (fx- guard 1))))))
+         (cons (sub s pos cut) (wrap-mono-loop s nxt n avail-w char-w est (fx- guard 1)))))))
 
   ;; Word-wrap using TrueType font metrics when a font is loaded.
   (def- wrap-ttf-loop ((s str) (pos i64) (n i64) (avail-w-q4 i64) (font-sz-q4 i64)
@@ -138,7 +137,7 @@
              (list s)
              (let* ((char-w (if (fx> cw 16) cw 16))
                     (est (qmax 1 (fx/ avail-w-q4 char-w))))
-               (wrap-mono-loop s 0 n avail-w-q4 cw est nil 256)))))
+               (wrap-mono-loop s 0 n avail-w-q4 cw est 256)))))
         (t (wrap-ttf-loop s 0 n avail-w-q4 font-sz-q4 font nil 256)))))
 
   ;; Evaluate media predicates on a node's PROPS list against viewport width and dark-mode.
@@ -152,18 +151,18 @@
           ((and (fx= k (ast/PK-MEDIA-DARK)) (not (eq (fx= v 1) dark))) nil)
           (t (media-matches-props? (cdr ps) vw-q4 dark))))))
 
-  ;; Default semantic font-size in Q4 when ComputedStyle uses the 256 Q4 (16 px) default.
-  (def- effective-font-size-q4 ((kind i64) (st ast/ComputedStyle)) -> i64
-    (let ((fs (ast/computedstyle-font-size-q4 st)))
-      (cond
-        ((not (fx= fs 256)) (if (fx<= fs 0) 256 fs))
-        ((fx= kind (ast/NK-H1)) 512)
-        ((fx= kind (ast/NK-H2)) 384)
-        ((fx= kind (ast/NK-H3)) 320)
-        ((fx= kind (ast/NK-H4)) 288)
-        ((fx= kind (ast/NK-CODE)) 224)
-        ((fx= kind (ast/NK-PRE)) 224)
-        (t 256))))
+  ;; Default semantic font-size in Q4 when ComputedStyle uses the 256 Q4 (16 px) default (inlined at every call site).
+  (defmacro effective-font-size-q4 (kind st)
+    `(let ((k# ,kind) (fs# (ast/computedstyle-font-size-q4 ,st)))
+       (cond
+         ((not (fx= fs# 256)) (if (fx<= fs# 0) 256 fs#))
+         ((fx= k# (ast/NK-H1)) 512)
+         ((fx= k# (ast/NK-H2)) 384)
+         ((fx= k# (ast/NK-H3)) 320)
+         ((fx= k# (ast/NK-H4)) 288)
+         ((fx= k# (ast/NK-CODE)) 224)
+         ((fx= k# (ast/NK-PRE)) 224)
+         (t 256))))
 
   ;; Resolve dynamic text for NK-BIND-TEXT against VmState, or return static node text.
   (def- resolve-node-text ((nd ast/AmlNode) (actn (? ast/AmlActn)) (env LayoutEnv)) -> str
@@ -326,49 +325,62 @@
   (def- rev-append-boxes ((xs (list LayoutBox)) (acc (list LayoutBox))) -> (list LayoutBox)
     (if (null xs) acc (rev-append-boxes (cdr xs) (cons (car xs) acc))))
 
+  ;; Prepend xs onto acc in order (xs ++ acc) with one cons per element; recursion depth is capped at `budget`,
+  ;; past which the tail-recursive reverse + rev-append path takes over (rows longer than 256 items).
+  (def- append-boxes ((xs (list LayoutBox)) (acc (list LayoutBox)) (budget i64)) -> (list LayoutBox)
+    (cond
+      ((null xs) acc)
+      ((fx<= budget 0) (rev-append-boxes (reverse xs) acc))
+      (t (cons (car xs) (append-boxes (cdr xs) acc (fx- budget 1))))))
+
   ;; Flush one completed grid row into reversed output accumulator, stretching only when heights differed.
   (def- flush-grid-row ((row-rev (list LayoutBox)) (row-h i64) (mixed? bool) (acc (list LayoutBox))) -> (list LayoutBox)
     (if mixed?
       (rev-append-boxes (stretch-row-boxes row-rev row-h nil) acc)
-      (rev-append-boxes (reverse row-rev) acc)))
+      (append-boxes row-rev acc 256)))
+
+  ;; Invariant per-pass layout context (styles table, default style, plain-style mask, actions, env) passed as one arg.
+  (struct LCtx (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64) (actn (? ast/AmlActn)) (env LayoutEnv))
+
+  ;; Resolve a node style_id against the context style table (out-of-range ids use the default style).
+  (def- lctx-style ((lc LCtx) (sid i64)) -> ast/ComputedStyle
+    (let ((ss (lctx-styles lc)))
+      (if (and (fx>= sid 0) (fx< sid (len ss))) (at ss sid) (lctx-def-st lc))))
 
   ;; Layout children stacked vertically (Block / Flow / VStack / Page / Section / Card).
-  (def- layout-vstack-children ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
-                                (actn (? ast/AmlActn)) (env LayoutEnv) (x i64) (y i64) (w i64) (gap i64) (nid i64)
+  (def- layout-vstack-children ((cs (list ast/AmlNode)) (lc LCtx) (x i64) (y i64) (w i64) (gap i64) (nid i64)
                                 (first bool) (acc (list LayoutBox))) -> ListBoxStep
     (if (null cs)
       (make-listboxstep (reverse acc) y nid)
       (let* ((y0 (if first y (qadd y gap)))
-             (st (layout-node-at (car cs) styles def-st pmask actn env x y0 w nid))
+             (st (layout-node-at (car cs) lc x y0 w nid))
              (bx (boxstep-box st))
              (bh (rectq4-h (layoutbox-rect bx))))
-        (layout-vstack-children (cdr cs) styles def-st pmask actn env x (qadd y0 bh) w gap (boxstep-next-id st)
+        (layout-vstack-children (cdr cs) lc x (qadd y0 bh) w gap (boxstep-next-id st)
                                 nil (cons bx acc)))))
 
   ;; Layout children horizontally (HStack / Flex Row).
-  (def- layout-hstack-children ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
-                                (actn (? ast/AmlActn)) (env LayoutEnv) (x i64) (y i64) (avail-w i64) (gap i64) (nid i64)
+  (def- layout-hstack-children ((cs (list ast/AmlNode)) (lc LCtx) (x i64) (y i64) (avail-w i64) (gap i64) (nid i64)
                                 (max-h i64) (first bool) (acc (list LayoutBox))) -> RowBoxStep
     (if (null cs)
       (make-rowboxstep (reverse acc) x max-h nid)
       (let* ((x0 (if first x (qadd x gap)))
              (rem-w (qmax 0 (qsub avail-w (qsub x0 x))))
-             (st (layout-node-at (car cs) styles def-st pmask actn env x0 y rem-w nid))
+             (st (layout-node-at (car cs) lc x0 y rem-w nid))
              (bx (boxstep-box st))
              (bw (rectq4-w (layoutbox-rect bx)))
              (bh (rectq4-h (layoutbox-rect bx))))
-        (layout-hstack-children (cdr cs) styles def-st pmask actn env (qadd x0 bw) y avail-w gap (boxstep-next-id st)
+        (layout-hstack-children (cdr cs) lc (qadd x0 bw) y avail-w gap (boxstep-next-id st)
                                 (qmax max-h bh) nil (cons bx acc)))))
 
   ;; Layout children horizontally with flex-wrap: wrap (text-weight-flags bit 3 == 8).
-  (def- layout-hstack-wrap-children ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
-                                     (actn (? ast/AmlActn)) (env LayoutEnv) (x-base i64) (x i64) (y i64) (avail-w i64)
+  (def- layout-hstack-wrap-children ((cs (list ast/AmlNode)) (lc LCtx) (x-base i64) (x i64) (y i64) (avail-w i64)
                                      (gap i64) (nid i64) (row-h i64) (first-in-row bool) (acc (list LayoutBox))) -> ListBoxStep
     (if (null cs)
       (make-listboxstep (reverse acc) (qadd y row-h) nid)
       (let* ((nd (car cs))
              (sid (ast/amlnode-style-id nd))
-             (cst (if (and (fx>= sid 0) (fx< sid (len styles))) (at styles sid) def-st))
+             (cst (lctx-style lc sid))
              (est-w (let ((cw (ast/computedstyle-w-q4 cst))) (if (fx>= cw 0) cw avail-w)))
              (x-try (if first-in-row x (qadd x gap)))
              (wrap? (and (not first-in-row) (fx> (qsub (qadd x-try est-w) x-base) avail-w)))
@@ -376,16 +388,15 @@
              (y0 (if wrap? (qadd (qadd y row-h) gap) y))
              (rh0 (if wrap? 0 row-h))
              (rem-w (qmax 0 (qsub avail-w (qsub x0 x-base))))
-             (st (layout-node-at nd styles def-st pmask actn env x0 y0 rem-w nid))
+             (st (layout-node-at nd lc x0 y0 rem-w nid))
              (bx (boxstep-box st))
              (bw (rectq4-w (layoutbox-rect bx)))
              (bh (rectq4-h (layoutbox-rect bx))))
-        (layout-hstack-wrap-children (cdr cs) styles def-st pmask actn env x-base (qadd x0 bw) y0 avail-w gap
+        (layout-hstack-wrap-children (cdr cs) lc x-base (qadd x0 bw) y0 avail-w gap
                                      (boxstep-next-id st) (qmax rh0 bh) nil (cons bx acc)))))
 
   ;; Fast 2D CSS Grid layout for uniform-width columns with span support and equal row heights per grid row.
-  (def- layout-grid-uniform ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
-                             (actn (? ast/AmlActn)) (env LayoutEnv) (x0 i64) (y0 i64) (col i64) (ncols i64)
+  (def- layout-grid-uniform ((cs (list ast/AmlNode)) (lc LCtx) (x0 i64) (y0 i64) (col i64) (ncols i64)
                              (col-w i64) (col-step i64) (gap i64) (row-h i64) (row-mixed? bool) (nid i64)
                              (row-acc (list LayoutBox)) (acc (list LayoutBox))) -> ListBoxStep
     (if (null cs)
@@ -404,7 +415,7 @@
              (rm0 (if wrap? nil row-mixed?))
              (cx (qadd x0 (fx* c0 col-step)))
              (item-w (if (fx= span 1) col-w (qadd (fx* span col-w) (fx* (fx- span 1) gap))))
-             (st (layout-node-at nd styles def-st pmask actn env cx y1 item-w nid))
+             (st (layout-node-at nd lc cx y1 item-w nid))
              (bx (boxstep-box st))
              (bh (rectq4-h (layoutbox-rect bx)))
              (rm1 (or rm0 (and (not (null row0)) (not (fx= bh rh0)))))
@@ -412,14 +423,13 @@
              (nxt-col (fx+ c0 span))
              (row1 (cons bx row0)))
         (if (fx>= nxt-col ncols)
-          (layout-grid-uniform (cdr cs) styles def-st pmask actn env x0 (qadd (qadd y1 rh1) gap) 0 ncols
+          (layout-grid-uniform (cdr cs) lc x0 (qadd (qadd y1 rh1) gap) 0 ncols
             col-w col-step gap 0 nil (boxstep-next-id st) nil (flush-grid-row row1 rh1 rm1 acc0))
-          (layout-grid-uniform (cdr cs) styles def-st pmask actn env x0 y1 nxt-col ncols
+          (layout-grid-uniform (cdr cs) lc x0 y1 nxt-col ncols
             col-w col-step gap rh1 rm1 (boxstep-next-id st) row1 acc0)))))
 
   ;; General 2D CSS Grid layout for explicit heterogeneous column tracks (col-xs, col-ws), span K, and equal row heights.
-  (def- layout-grid-tracks ((cs (list ast/AmlNode)) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
-                            (actn (? ast/AmlActn)) (env LayoutEnv) (col-xs (vec i64)) (col-ws (vec i64))
+  (def- layout-grid-tracks ((cs (list ast/AmlNode)) (lc LCtx) (col-xs (vec i64)) (col-ws (vec i64))
                             (y0 i64) (col i64) (ncols i64) (gap i64) (row-h i64) (row-mixed? bool) (nid i64)
                             (row-acc (list LayoutBox)) (acc (list LayoutBox))) -> ListBoxStep
     (if (null cs)
@@ -439,7 +449,7 @@
              (cx (at col-xs c0))
              (end-c (fx- (fx+ c0 span) 1))
              (item-w (qmax 64 (qsub (qadd (at col-xs end-c) (at col-ws end-c)) cx)))
-             (st (layout-node-at nd styles def-st pmask actn env cx y1 item-w nid))
+             (st (layout-node-at nd lc cx y1 item-w nid))
              (bx (boxstep-box st))
              (bh (rectq4-h (layoutbox-rect bx)))
              (rm1 (or rm0 (and (not (null row0)) (not (fx= bh rh0)))))
@@ -447,14 +457,13 @@
              (nxt-col (fx+ c0 span))
              (row1 (cons bx row0)))
         (if (fx>= nxt-col ncols)
-          (layout-grid-tracks (cdr cs) styles def-st pmask actn env col-xs col-ws (qadd (qadd y1 rh1) gap) 0 ncols
+          (layout-grid-tracks (cdr cs) lc col-xs col-ws (qadd (qadd y1 rh1) gap) 0 ncols
             gap 0 nil (boxstep-next-id st) nil (flush-grid-row row1 rh1 rm1 acc0))
-          (layout-grid-tracks (cdr cs) styles def-st pmask actn env col-xs col-ws y1 nxt-col ncols
+          (layout-grid-tracks (cdr cs) lc col-xs col-ws y1 nxt-col ncols
             gap rh1 rm1 (boxstep-next-id st) row1 acc0)))))
 
   ;; Layout a 2D CSS Grid container (NK-GRID): repeat(N, <track>), explicit tracks, auto-fit, span K, equal row heights.
-  (def- layout-grid-node ((nd ast/AmlNode) (st ast/ComputedStyle) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
-                          (actn (? ast/AmlActn)) (env LayoutEnv) (bx i64) (by i64) (box-w i64)
+  (def- layout-grid-node ((nd ast/AmlNode) (st ast/ComputedStyle) (lc LCtx) (bx i64) (by i64) (box-w i64)
                           (cx i64) (cy i64) (cw i64) (pb i64) (mb i64) (nid i64)) -> BoxStep
     (let* ((gap (ast/computedstyle-gap-q4 st))
            (ps (ast/amlnode-props nd))
@@ -468,14 +477,14 @@
                       (rem-w (qmax 0 (qsub cw (qadd (car sums) (qmul-pos (fx- ncols 1) gap)))))
                       (cws (resolve-track-ws ts rem-w (cdr sums) nil))
                       (cxs (build-col-xs cws 0 ncols cx gap nil)))
-                 (layout-grid-tracks (ast/amlnode-children nd) styles def-st pmask actn env cxs cws cy 0 ncols
+                 (layout-grid-tracks (ast/amlnode-children nd) lc cxs cws cy 0 ncols
                    gap 0 nil (fx+ nid 1) nil nil))
                (let* ((gc0 (ast/computedstyle-grid-cols st))
                       (gc (if (fx> spec-i 0) spec-i gc0))
                       (min-c (qmax 1280 (if (fx> (ast/computedstyle-min-w-q4 st) 0) (ast/computedstyle-min-w-q4 st) 3840)))
                       (ncols (if (fx> gc 0) gc (qmax 1 (fx/ (qadd cw gap) (qadd min-c gap)))))
                       (col-w (qmax 64 (fx/ (qmax 0 (qsub cw (qmul-pos (fx- ncols 1) gap))) ncols))))
-                 (layout-grid-uniform (ast/amlnode-children nd) styles def-st pmask actn env cx cy 0 ncols
+                 (layout-grid-uniform (ast/amlnode-children nd) lc cx cy 0 ncols
                    col-w (qadd col-w gap) gap 0 nil (fx+ nid 1) nil nil))))
            (auto-h (qadd (qsub (listboxstep-end-y gr) by) pb))
            (final-h (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
@@ -485,8 +494,7 @@
         (listboxstep-next-id gr))))
 
   ;; Layout default Block / Flow / VStack / Link / Heading / Paragraph container with 0/1/2-child fast paths.
-  (def- layout-flow-node ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
-                          (actn (? ast/AmlActn)) (env LayoutEnv) (bx i64) (by i64) (box-w i64)
+  (def- layout-flow-node ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (lc LCtx) (bx i64) (by i64) (box-w i64)
                           (cx i64) (cy i64) (cw i64) (pt i64) (pb i64) (mb i64) (nid i64)) -> BoxStep
     (let* ((cs (ast/amlnode-children nd))
            (fs (effective-font-size-q4 k st))
@@ -503,7 +511,7 @@
              (make-layoutbox nid k (make-rectq4 bx by box-w final-h) st txt nil aid link-url nil (qadd final-h mb))
              (fx+ nid 1))))
         ((null (cdr cs))
-         (let* ((s1 (layout-node-at (car cs) styles def-st pmask actn env cx cy cw (fx+ nid 1)))
+         (let* ((s1 (layout-node-at (car cs) lc cx cy cw (fx+ nid 1)))
                 (b1 (boxstep-box s1))
                 (end-y (qadd cy (rectq4-h (layoutbox-rect b1))))
                 (auto-h (qadd (qsub end-y by) pb))
@@ -514,10 +522,10 @@
              (boxstep-next-id s1))))
         ((null (cdr (cdr cs)))
          (let* ((gap (ast/computedstyle-gap-q4 st))
-                (s1 (layout-node-at (car cs) styles def-st pmask actn env cx cy cw (fx+ nid 1)))
+                (s1 (layout-node-at (car cs) lc cx cy cw (fx+ nid 1)))
                 (b1 (boxstep-box s1))
                 (y2 (qadd (qadd cy (rectq4-h (layoutbox-rect b1))) gap))
-                (s2 (layout-node-at (car (cdr cs)) styles def-st pmask actn env cx y2 cw (boxstep-next-id s1)))
+                (s2 (layout-node-at (car (cdr cs)) lc cx y2 cw (boxstep-next-id s1)))
                 (b2 (boxstep-box s2))
                 (end-y (qadd y2 (rectq4-h (layoutbox-rect b2))))
                 (auto-h (qadd (qsub end-y by) pb))
@@ -528,7 +536,7 @@
              (boxstep-next-id s2))))
         (t
          (let* ((gap (ast/computedstyle-gap-q4 st))
-                (lr (layout-vstack-children cs styles def-st pmask actn env cx cy cw gap (fx+ nid 1) t nil))
+                (lr (layout-vstack-children cs lc cx cy cw gap (fx+ nid 1) t nil))
                 (auto-h (qadd (qsub (listboxstep-end-y lr) by) pb))
                 (final-h (if (fx>= h0 0) h0 (qmax line-h auto-h))))
            (make-boxstep
@@ -560,174 +568,183 @@
       (build-plain-mask styles (fx+ i 1) n
         (if (style-is-plain? (at styles i)) (fxor mask (fxshl 1 i)) mask))))
 
-  ;; Ultra-fast layout for plain-style (zero pad/margin, auto w/h) NK-TEXT leaves and 1-child flow containers.
-  (def- layout-plain-node ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (styles (vec ast/ComputedStyle))
-                           (def-st ast/ComputedStyle) (pmask i64) (actn (? ast/AmlActn)) (env LayoutEnv)
-                           (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
-    (cond
-      ((fx= k (ast/NK-TEXT))
-       (let* ((fs (effective-font-size-q4 k st))
-              (line-h (qadd fs (fx/ fs 3)))
-              (disp (ast/amlnode-text nd))
-              (lines (wrap-text-lines disp avail-w fs (layoutenv-font env)))
-              (nlines (len lines))
-              (final-h (if (fx<= nlines 1) line-h (fx* nlines line-h))))
-         (make-boxstep
-           (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st disp lines
-             (ast/amlnode-action-id nd) "" nil final-h)
-           (fx+ nid 1))))
-      (t
-       (let* ((cs (ast/amlnode-children nd))
-              (fs (effective-font-size-q4 k st))
-              (line-h (qadd fs (fx/ fs 3)))
-              (txt (ast/amlnode-text nd))
-              (link-url (if (fx= k (ast/NK-LINK)) txt ""))
-              (aid (ast/amlnode-action-id nd)))
-         (if (and (not (null cs)) (null (cdr cs)))
-           (let* ((s1 (layout-node-at (car cs) styles def-st pmask actn env x0 y0 avail-w (fx+ nid 1)))
-                  (b1 (boxstep-box s1))
-                  (bh (rectq4-h (layoutbox-rect b1)))
-                  (final-h (if (fx> line-h bh) line-h bh)))
-             (make-boxstep
-               (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st txt nil aid link-url (list b1) final-h)
-               (boxstep-next-id s1)))
-           (layout-flow-node nd k st styles def-st pmask actn env x0 y0 avail-w x0 y0 avail-w 0 0 0 nid))))))
+  ;; Plain-style NK-TEXT leaf (k is always NK-TEXT, so the semantic font size is the style size): wraps text into lines at avail-w with zero padding/margins (small dedicated frame).
+  (def- layout-text-leaf ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (env LayoutEnv)
+                          (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
+    (let* ((fs (let ((f (ast/computedstyle-font-size-q4 st))) (if (fx<= f 0) 256 f)))
+           (line-h (qadd fs (fx/ fs 3)))
+           (disp (ast/amlnode-text nd))
+           (lines (wrap-text-lines disp avail-w fs (layoutenv-font env)))
+           (final-h (if (or (null lines) (null (cdr lines))) line-h (fx* (len lines) line-h))))
+      (make-boxstep
+        (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st disp lines
+          (ast/amlnode-action-id nd) "" nil final-h)
+        (fx+ nid 1))))
+
+  ;; Plain-style 1-child container (heading/paragraph wrapping one child), inlining the plain text-leaf child.
+  (def- layout-plain-container ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (lc LCtx)
+                                (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
+    (let* ((c (car (ast/amlnode-children nd)))
+           (csid (ast/amlnode-style-id c))
+           (s1 (if (and (fx= (ast/amlnode-kind c) (ast/NK-TEXT)) (fx>= csid 0) (fx< csid 60)
+                        (not (fx= (fxand (lctx-pmask lc) (fxshl 1 csid)) 0))
+                        (fx= (fxand (ast/amlnode-flags c) (ast/NFLAG-MEDIA-COND)) 0))
+                 (layout-text-leaf c (ast/NK-TEXT) (at (lctx-styles lc) csid) (lctx-env lc) x0 y0 avail-w (fx+ nid 1))
+                 (layout-node-at c lc x0 y0 avail-w (fx+ nid 1))))
+           (b1 (boxstep-box s1))
+           (bh (rectq4-h (layoutbox-rect b1)))
+           (fs (effective-font-size-q4 k st))
+           (line-h (qadd fs (fx/ fs 3)))
+           (txt (ast/amlnode-text nd))
+           (final-h (if (fx> line-h bh) line-h bh)))
+      (make-boxstep
+        (make-layoutbox nid k (make-rectq4 x0 y0 avail-w final-h) st txt nil (ast/amlnode-action-id nd)
+          (if (fx= k (ast/NK-LINK)) txt "") (list b1) final-h)
+        (boxstep-next-id s1))))
 
   ;; Layout a single AmlNode at (x0, y0) within avail-w, returning BoxStep.
   ;; Includes O(1) bitmask fast paths for plain-style NK-TEXT leaves and 1-child flow containers.
-  (def- layout-node-at ((nd ast/AmlNode) (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64)
-                        (actn (? ast/AmlActn)) (env LayoutEnv) (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
+  (def- layout-node-at ((nd ast/AmlNode) (lc LCtx) (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
     (let* ((sid (ast/amlnode-style-id nd))
-           (st (if (and (fx>= sid 0) (fx< sid (len styles))) (at styles sid) def-st))
+           (ss (lctx-styles lc))
+           (st (if (and (fx>= sid 0) (fx< sid (len ss))) (at ss sid) (lctx-def-st lc)))
            (k (ast/amlnode-kind nd)))
       (cond
         ((and (not (fx= (fxand (ast/amlnode-flags nd) (ast/NFLAG-MEDIA-COND)) 0))
-              (not (media-matches-props? (ast/amlnode-props nd) (layoutenv-viewport-w-q4 env) (layoutenv-dark-mode env))))
+              (not (media-matches-props? (ast/amlnode-props nd) (layoutenv-viewport-w-q4 (lctx-env lc)) (layoutenv-dark-mode (lctx-env lc)))))
          (make-boxstep (make-layoutbox nid k (make-rectq4 x0 y0 0 0) st "" nil (ast/SENTINEL-ACTION-NONE) "" nil 0) (fx+ nid 1)))
         ((and (fx>= avail-w 0)
               (fx>= sid 0) (fx< sid 60)
-              (not (fx= (fxand pmask (fxshl 1 sid)) 0))
+              (not (fx= (fxand (lctx-pmask lc) (fxshl 1 sid)) 0))
               (or (fx= k (ast/NK-TEXT))
                   (and (fx>= k (ast/NK-H1)) (fx<= k (ast/NK-P)))))
-         (layout-plain-node nd k st styles def-st pmask actn env x0 y0 avail-w nid))
+         (let ((cs (ast/amlnode-children nd)))
+           (cond
+             ((fx= k (ast/NK-TEXT)) (layout-text-leaf nd k st (lctx-env lc) x0 y0 avail-w nid))
+             ((and (not (null cs)) (null (cdr cs))) (layout-plain-container nd k st lc x0 y0 avail-w nid))
+             (t (layout-flow-node nd k st lc x0 y0 avail-w x0 y0 avail-w 0 0 0 nid)))))
+        (t (layout-boxed-node nd k st lc x0 y0 avail-w nid)))))
+
+  ;; General box-model path (margins, padding, explicit sizes) split out so plain nodes skip its large frame.
+  (def- layout-boxed-node ((nd ast/AmlNode) (k i64) (st ast/ComputedStyle) (lc LCtx)
+                           (x0 i64) (y0 i64) (avail-w i64) (nid i64)) -> BoxStep
+    (let* ((ml0 (ast/computedstyle-margin-l-q4 st))
+           (mr0 (ast/computedstyle-margin-r-q4 st))
+           (mt0 (ast/computedstyle-margin-t-q4 st))
+           (mb0 (ast/computedstyle-margin-b-q4 st))
+           (auto-ml? (fx= ml0 -1))
+           (auto-mr? (fx= mr0 -1))
+           (ml (if auto-ml? 0 ml0))
+           (mr (if auto-mr? 0 mr0))
+           (mt (if (fx= mt0 -1) 0 mt0))
+           (mb (if (fx= mb0 -1) 0 mb0))
+           (inner-avail (qmax 0 (qsub avail-w (qadd ml mr))))
+           (box-w (resolve-box-w st inner-avail))
+           (bx (cond
+                 ((and auto-ml? auto-mr?) (qadd x0 (fxshr (qmax 0 (qsub avail-w box-w)) 1)))
+                 (auto-ml? (qadd x0 (qmax 0 (qsub (qsub avail-w mr) box-w))))
+                 (t (qadd x0 ml))))
+           (twf (ast/computedstyle-text-weight-flags st))
+           (by0 (qadd y0 mt))
+           (by (if (not (fx= (fxand twf 32) 0)) (qmax 0 by0) by0))
+           (pl (ast/computedstyle-pad-l-q4 st))
+           (pr (ast/computedstyle-pad-r-q4 st))
+           (pt (ast/computedstyle-pad-t-q4 st))
+           (pb (ast/computedstyle-pad-b-q4 st))
+           (cx (qadd bx pl))
+           (cy (qadd by pt))
+           (cw (qmax 0 (qsub box-w (qadd pl pr)))))
+      (cond
+        ;; Ultra-fast NK-TEXT leaf path (~40% of all nodes).
+        ((fx= k (ast/NK-TEXT))
+         (let* ((fs (effective-font-size-q4 k st))
+                (line-h (qadd fs (fx/ fs 3)))
+                (disp (ast/amlnode-text nd))
+                (lines (wrap-text-lines disp cw fs (layoutenv-font (lctx-env lc))))
+                (nlines (len lines))
+                (text-h (if (fx<= nlines 1) line-h (fx* nlines line-h)))
+                (h0 (ast/computedstyle-h-q4 st))
+                (final-h (if (fx>= h0 0) h0 (qadd (qadd text-h pt) pb))))
+           (make-boxstep
+             (make-layoutbox nid k (make-rectq4 bx by box-w final-h) st disp lines
+               (ast/amlnode-action-id nd) "" nil (qadd final-h mb))
+             (fx+ nid 1))))
+        ;; BindText / Button / Input / HR leaf nodes
+        ((or (fx= k (ast/NK-BIND-TEXT)) (fx= k (ast/NK-BTN)) (fx= k (ast/NK-INPUT)) (fx= k (ast/NK-HR)))
+         (let* ((fs (effective-font-size-q4 k st))
+                (line-h (qadd fs (fx/ fs 3)))
+                (txt (resolve-node-text nd (lctx-actn lc) (lctx-env lc)))
+                (disp (if (fx= k (ast/NK-HR)) "" txt))
+                (lines (wrap-text-lines disp cw fs (layoutenv-font (lctx-env lc))))
+                (text-h (if (fx= k (ast/NK-HR)) 32 (qmax line-h (fx* (len lines) line-h))))
+                (btn-pad (if (or (fx= k (ast/NK-BTN)) (fx= k (ast/NK-INPUT))) 192 0))
+                (auto-h (qadd (qadd (qadd text-h pt) pb) btn-pad))
+                (final-h (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h))
+                (final-w (if (and (fx< (ast/computedstyle-w-q4 st) 0) (fx= k (ast/NK-BTN)))
+                           (qmin box-w (qadd (qadd (measure-text-q4 disp fs (layoutenv-font (lctx-env lc))) (qadd pl pr)) 384))
+                           box-w)))
+           (make-boxstep
+             (make-layoutbox nid k (make-rectq4 bx by final-w final-h) st disp lines
+               (ast/amlnode-action-id nd) "" nil (qadd final-h mb))
+             (fx+ nid 1))))
+        ;; Image / SVG / Embed fixed-aspect or style-sized leaf nodes
+        ((or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG)) (fx= k (ast/NK-EMBED)))
+         (let* ((aw (if (fx> (ast/amlnode-aux-a nd) 0) (ast/amlnode-aux-a nd) (qmin box-w 3840)))
+                (ah (if (fx> (ast/amlnode-aux-b nd) 0) (ast/amlnode-aux-b nd) 2560))
+                (fw (if (fx>= (ast/computedstyle-w-q4 st) 0) (ast/computedstyle-w-q4 st) (qmin box-w aw)))
+                (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) ah)))
+           (make-boxstep
+             (make-layoutbox nid k (make-rectq4 bx by fw fh) st (ast/amlnode-text nd) nil
+               (ast/amlnode-action-id nd) "" nil (qadd fh mb))
+             (fx+ nid 1))))
+        ;; Nested Scroll container (NK-SCROLL)
+        ((fx= k (ast/NK-SCROLL))
+         (let* ((gap (ast/computedstyle-gap-q4 st))
+                (lr (layout-vstack-children (ast/amlnode-children nd) lc cx cy cw gap (fx+ nid 1) t nil))
+                (content-h (qadd (qsub (listboxstep-end-y lr) by) pb))
+                (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st)
+                      (qmin content-h (layoutenv-viewport-h-q4 (lctx-env lc))))))
+           (make-boxstep
+             (make-layoutbox nid k (make-rectq4 bx by box-w fh) st "" nil (ast/amlnode-action-id nd) ""
+               (listboxstep-boxes lr) (qadd content-h mb))
+             (listboxstep-next-id lr))))
+        ;; Virtualized LazyList
+        ((fx= k (ast/NK-LAZY-LIST))
+         (let* ((gap (ast/computedstyle-gap-q4 st))
+                (ih (qmax 256 (ast/amlnode-aux-a nd)))
+                (tot (qmax 0 (ast/amlnode-aux-b nd)))
+                (content-h (if (fx> tot (fx/ 536870911 ih)) 536870911 (fx* tot ih)))
+                (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st)
+                      (qmin content-h (layoutenv-viewport-h-q4 (lctx-env lc)))))
+                (lr (layout-vstack-children (ast/amlnode-children nd) lc cx cy cw gap (fx+ nid 1) t nil)))
+           (make-boxstep
+             (make-layoutbox nid k (make-rectq4 bx by box-w fh) st "" nil (ast/amlnode-action-id nd) ""
+               (listboxstep-boxes lr) content-h)
+             (listboxstep-next-id lr))))
+        ;; Real 2D CSS Grid container (repeat(N, 1fr), explicit tracks, auto-fit, span K, equal row heights)
+        ((fx= k (ast/NK-GRID))
+         (layout-grid-node nd st lc bx by box-w cx cy cw pb mb nid))
+        ;; Horizontal Flex row (HStack / Table Row), with optional flex-wrap (bit 3 == 8)
+        ((or (fx= k (ast/NK-HSTACK)) (fx= k (ast/NK-TR)))
+         (let ((gap (ast/computedstyle-gap-q4 st)))
+           (if (and (fx= k (ast/NK-HSTACK)) (fx> (fxand twf 8) 0))
+             (let* ((wr (layout-hstack-wrap-children (ast/amlnode-children nd) lc cx cx cy cw gap (fx+ nid 1) 0 t nil))
+                    (auto-h (qadd (qsub (listboxstep-end-y wr) by) pb))
+                    (final-h (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
+               (make-boxstep
+                 (make-layoutbox nid k (make-rectq4 bx by box-w final-h) st "" nil (ast/amlnode-action-id nd) ""
+                   (listboxstep-boxes wr) (qadd final-h mb))
+                 (listboxstep-next-id wr)))
+             (let* ((hr (layout-hstack-children (ast/amlnode-children nd) lc cx cy cw gap (fx+ nid 1) 0 t nil))
+                    (auto-h (qadd (qadd (rowboxstep-max-h hr) pt) pb))
+                    (final-h (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
+               (make-boxstep
+                 (make-layoutbox nid k (make-rectq4 bx by box-w final-h) st "" nil (ast/amlnode-action-id nd) ""
+                   (rowboxstep-boxes hr) (qadd final-h mb))
+                 (rowboxstep-next-id hr))))))
+        ;; Default Block / Flow / VStack / Link / Heading / Paragraph containers
         (t
-        (let* ((ml0 (ast/computedstyle-margin-l-q4 st))
-               (mr0 (ast/computedstyle-margin-r-q4 st))
-               (mt0 (ast/computedstyle-margin-t-q4 st))
-               (mb0 (ast/computedstyle-margin-b-q4 st))
-               (auto-ml? (fx= ml0 -1))
-               (auto-mr? (fx= mr0 -1))
-               (ml (if auto-ml? 0 ml0))
-               (mr (if auto-mr? 0 mr0))
-               (mt (if (fx= mt0 -1) 0 mt0))
-               (mb (if (fx= mb0 -1) 0 mb0))
-               (inner-avail (qmax 0 (qsub avail-w (qadd ml mr))))
-               (box-w (resolve-box-w st inner-avail))
-               (bx (cond
-                     ((and auto-ml? auto-mr?) (qadd x0 (fxshr (qmax 0 (qsub avail-w box-w)) 1)))
-                     (auto-ml? (qadd x0 (qmax 0 (qsub (qsub avail-w mr) box-w))))
-                     (t (qadd x0 ml))))
-               (twf (ast/computedstyle-text-weight-flags st))
-               (by0 (qadd y0 mt))
-               (by (if (not (fx= (fxand twf 32) 0)) (qmax 0 by0) by0))
-               (pl (ast/computedstyle-pad-l-q4 st))
-               (pr (ast/computedstyle-pad-r-q4 st))
-               (pt (ast/computedstyle-pad-t-q4 st))
-               (pb (ast/computedstyle-pad-b-q4 st))
-               (cx (qadd bx pl))
-               (cy (qadd by pt))
-               (cw (qmax 0 (qsub box-w (qadd pl pr)))))
-          (cond
-            ;; Ultra-fast NK-TEXT leaf path (~40% of all nodes).
-            ((fx= k (ast/NK-TEXT))
-             (let* ((fs (effective-font-size-q4 k st))
-                    (line-h (qadd fs (fx/ fs 3)))
-                    (disp (ast/amlnode-text nd))
-                    (lines (wrap-text-lines disp cw fs (layoutenv-font env)))
-                    (nlines (len lines))
-                    (text-h (if (fx<= nlines 1) line-h (fx* nlines line-h)))
-                    (h0 (ast/computedstyle-h-q4 st))
-                    (final-h (if (fx>= h0 0) h0 (qadd (qadd text-h pt) pb))))
-               (make-boxstep
-                 (make-layoutbox nid k (make-rectq4 bx by box-w final-h) st disp lines
-                   (ast/amlnode-action-id nd) "" nil (qadd final-h mb))
-                 (fx+ nid 1))))
-            ;; BindText / Button / Input / HR leaf nodes
-            ((or (fx= k (ast/NK-BIND-TEXT)) (fx= k (ast/NK-BTN)) (fx= k (ast/NK-INPUT)) (fx= k (ast/NK-HR)))
-             (let* ((fs (effective-font-size-q4 k st))
-                    (line-h (qadd fs (fx/ fs 3)))
-                    (txt (resolve-node-text nd actn env))
-                    (disp (if (fx= k (ast/NK-HR)) "" txt))
-                    (lines (wrap-text-lines disp cw fs (layoutenv-font env)))
-                    (text-h (if (fx= k (ast/NK-HR)) 32 (qmax line-h (fx* (len lines) line-h))))
-                    (btn-pad (if (or (fx= k (ast/NK-BTN)) (fx= k (ast/NK-INPUT))) 192 0))
-                    (auto-h (qadd (qadd (qadd text-h pt) pb) btn-pad))
-                    (final-h (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h))
-                    (final-w (if (and (fx< (ast/computedstyle-w-q4 st) 0) (fx= k (ast/NK-BTN)))
-                               (qmin box-w (qadd (qadd (measure-text-q4 disp fs (layoutenv-font env)) (qadd pl pr)) 384))
-                               box-w)))
-               (make-boxstep
-                 (make-layoutbox nid k (make-rectq4 bx by final-w final-h) st disp lines
-                   (ast/amlnode-action-id nd) "" nil (qadd final-h mb))
-                 (fx+ nid 1))))
-            ;; Image / SVG / Embed fixed-aspect or style-sized leaf nodes
-            ((or (fx= k (ast/NK-IMG)) (fx= k (ast/NK-SVG)) (fx= k (ast/NK-EMBED)))
-             (let* ((aw (if (fx> (ast/amlnode-aux-a nd) 0) (ast/amlnode-aux-a nd) (qmin box-w 3840)))
-                    (ah (if (fx> (ast/amlnode-aux-b nd) 0) (ast/amlnode-aux-b nd) 2560))
-                    (fw (if (fx>= (ast/computedstyle-w-q4 st) 0) (ast/computedstyle-w-q4 st) (qmin box-w aw)))
-                    (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) ah)))
-               (make-boxstep
-                 (make-layoutbox nid k (make-rectq4 bx by fw fh) st (ast/amlnode-text nd) nil
-                   (ast/amlnode-action-id nd) "" nil (qadd fh mb))
-                 (fx+ nid 1))))
-            ;; Nested Scroll container (NK-SCROLL)
-            ((fx= k (ast/NK-SCROLL))
-             (let* ((gap (ast/computedstyle-gap-q4 st))
-                    (lr (layout-vstack-children (ast/amlnode-children nd) styles def-st pmask actn env cx cy cw gap (fx+ nid 1) t nil))
-                    (content-h (qadd (qsub (listboxstep-end-y lr) by) pb))
-                    (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st)
-                          (qmin content-h (layoutenv-viewport-h-q4 env)))))
-               (make-boxstep
-                 (make-layoutbox nid k (make-rectq4 bx by box-w fh) st "" nil (ast/amlnode-action-id nd) ""
-                   (listboxstep-boxes lr) (qadd content-h mb))
-                 (listboxstep-next-id lr))))
-            ;; Virtualized LazyList
-            ((fx= k (ast/NK-LAZY-LIST))
-             (let* ((gap (ast/computedstyle-gap-q4 st))
-                    (ih (qmax 256 (ast/amlnode-aux-a nd)))
-                    (tot (qmax 0 (ast/amlnode-aux-b nd)))
-                    (content-h (if (fx> tot (fx/ 536870911 ih)) 536870911 (fx* tot ih)))
-                    (fh (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st)
-                          (qmin content-h (layoutenv-viewport-h-q4 env))))
-                    (lr (layout-vstack-children (ast/amlnode-children nd) styles def-st pmask actn env cx cy cw gap (fx+ nid 1) t nil)))
-               (make-boxstep
-                 (make-layoutbox nid k (make-rectq4 bx by box-w fh) st "" nil (ast/amlnode-action-id nd) ""
-                   (listboxstep-boxes lr) content-h)
-                 (listboxstep-next-id lr))))
-            ;; Real 2D CSS Grid container (repeat(N, 1fr), explicit tracks, auto-fit, span K, equal row heights)
-            ((fx= k (ast/NK-GRID))
-             (layout-grid-node nd st styles def-st pmask actn env bx by box-w cx cy cw pb mb nid))
-            ;; Horizontal Flex row (HStack / Table Row), with optional flex-wrap (bit 3 == 8)
-            ((or (fx= k (ast/NK-HSTACK)) (fx= k (ast/NK-TR)))
-             (let ((gap (ast/computedstyle-gap-q4 st)))
-               (if (and (fx= k (ast/NK-HSTACK)) (fx> (fxand twf 8) 0))
-                 (let* ((wr (layout-hstack-wrap-children (ast/amlnode-children nd) styles def-st pmask actn env cx cx cy cw gap (fx+ nid 1) 0 t nil))
-                        (auto-h (qadd (qsub (listboxstep-end-y wr) by) pb))
-                        (final-h (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
-                   (make-boxstep
-                     (make-layoutbox nid k (make-rectq4 bx by box-w final-h) st "" nil (ast/amlnode-action-id nd) ""
-                       (listboxstep-boxes wr) (qadd final-h mb))
-                     (listboxstep-next-id wr)))
-                 (let* ((hr (layout-hstack-children (ast/amlnode-children nd) styles def-st pmask actn env cx cy cw gap (fx+ nid 1) 0 t nil))
-                        (auto-h (qadd (qadd (rowboxstep-max-h hr) pt) pb))
-                        (final-h (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) auto-h)))
-                   (make-boxstep
-                     (make-layoutbox nid k (make-rectq4 bx by box-w final-h) st "" nil (ast/amlnode-action-id nd) ""
-                       (rowboxstep-boxes hr) (qadd final-h mb))
-                     (rowboxstep-next-id hr))))))
-            ;; Default Block / Flow / VStack / Link / Heading / Paragraph containers
-            (t
-             (layout-flow-node nd k st styles def-st pmask actn env bx by box-w cx cy cw pt pb mb nid))))))))
+         (layout-flow-node nd k st lc bx by box-w cx cy cw pt pb mb nid)))))
 
   ;; Count nodes in a LayoutBox subtree (used to advance sequential node-id on O(1) incremental reuse).
   (def- count-box-list ((bs (list LayoutBox)) (acc i64)) -> i64
@@ -749,8 +766,7 @@
   ;; Incrementally relayout children of a vertical container, reusing unchanged subtrees O(1) when
   ;; node AST (O(1) pointer eq fast path or structural equal), origin (x, y0), width, and node-id match identically!
   (def- layout-vstack-incr ((old-cs (list ast/AmlNode)) (old-bs (list LayoutBox)) (new-cs (list ast/AmlNode))
-                            (styles (vec ast/ComputedStyle)) (def-st ast/ComputedStyle) (pmask i64) (actn (? ast/AmlActn))
-                            (env LayoutEnv) (x i64) (y i64) (w i64) (gap i64) (nid i64)
+                            (lc LCtx) (x i64) (y i64) (w i64) (gap i64) (nid i64)
                             (first bool) (vm-same bool) (acc (list LayoutBox))) -> ListBoxStep
     (if (null new-cs)
       (make-listboxstep (reverse acc) y nid)
@@ -762,7 +778,7 @@
                                     (or (eq oc nc) (equal oc nc))
                                     (or vm-same (not (subtree-has-bind? nc)))
                                     (let* ((sid (ast/amlnode-style-id nc))
-                                           (st (if (and (fx>= sid 0) (fx< sid (len styles))) (at styles sid) def-st))
+                                           (st (lctx-style lc sid))
                                            (sticky? (not (fx= (fxand (ast/computedstyle-text-weight-flags st) 32) 0)))
                                            (mt0 (ast/computedstyle-margin-t-q4 st))
                                            (by0 (qadd y0 (if (fx= mt0 -1) 0 mt0)))
@@ -774,17 +790,17 @@
                  (cnt (if (not (null (cdr old-bs)))
                         (fx- (layoutbox-node-id (car (cdr old-bs))) nid)
                         (count-box-list (layoutbox-children ob) 1))))
-            (layout-vstack-incr (cdr old-cs) (cdr old-bs) (cdr new-cs) styles def-st pmask actn env x (qadd y0 bh) w gap
+            (layout-vstack-incr (cdr old-cs) (cdr old-bs) (cdr new-cs) lc x (qadd y0 bh) w gap
                                 (fx+ nid cnt) nil vm-same (cons ob acc)))
-          (let* ((st (layout-node-at nc styles def-st pmask actn env x y0 w nid))
+          (let* ((st (layout-node-at nc lc x y0 w nid))
                  (bx (boxstep-box st))
                  (bh (rectq4-h (layoutbox-rect bx))))
             (layout-vstack-incr (if (null old-cs) nil (cdr old-cs)) (if (null old-bs) nil (cdr old-bs))
-                                (cdr new-cs) styles def-st pmask actn env x (qadd y0 bh) w gap (boxstep-next-id st)
+                                (cdr new-cs) lc x (qadd y0 bh) w gap (boxstep-next-id st)
                                 nil vm-same (cons bx acc)))))))
 
-  ;; Incremental subtree relayout: reuses unchanged top-level subtrees when root, env, and styles match.
-  ;; Checks full LayoutEnv equality (O(1) pointer eq fast path; falls back to full layout on any env mismatch).
+  ;; Incremental subtree relayout: reuses unchanged top-level subtrees when root, (lctx-env lc), and (lctx-styles lc) match.
+  ;; Checks full LayoutEnv equality (O(1) pointer eq fast path; falls back to full layout on any (lctx-env lc) mismatch).
   (def layout-aml-doc-incremental ((prev-doc ast/AmlDoc) (prev-env LayoutEnv) (prev-root LayoutBox)
                                    (new-doc ast/AmlDoc) (env LayoutEnv)) -> LayoutBox
     (let* ((pr (ast/amldoc-root prev-doc))
@@ -856,7 +872,7 @@
                (aid (ast/amlnode-action-id nr))
                (pmask (build-plain-mask styles 0 (let ((sn (len styles))) (if (fx< sn 60) sn 60)) 0))
                (lr (layout-vstack-incr (ast/amlnode-children pr) (layoutbox-children prev-root)
-                     (ast/amlnode-children nr) styles def-st pmask actn env cx cy cw gap 1 t vm-same nil))
+                     (ast/amlnode-children nr) (make-lctx styles def-st pmask actn env) cx cy cw gap 1 t vm-same nil))
                (auto-h (qadd (qsub (listboxstep-end-y lr) by) pb))
                (final-h (if (fx>= (ast/computedstyle-h-q4 st) 0) (ast/computedstyle-h-q4 st) (qmax line-h auto-h))))
           (make-layoutbox 0 k (make-rectq4 bx by box-w final-h) st txt nil aid link-url
@@ -866,7 +882,7 @@
   ;; Layout a single AmlNode tree root.
   (def layout-aml-node ((nd ast/AmlNode) (styles (vec ast/ComputedStyle)) (actn (? ast/AmlActn)) (env LayoutEnv)) -> LayoutBox
     (let ((pmask (build-plain-mask styles 0 (let ((sn (len styles))) (if (fx< sn 60) sn 60)) 0)))
-      (boxstep-box (layout-node-at nd styles (ast/default-computed-style) pmask actn env 0 (qsub 0 (layoutenv-scroll-y-q4 env))
+      (boxstep-box (layout-node-at nd (make-lctx styles (ast/default-computed-style) pmask actn env) 0 (qsub 0 (layoutenv-scroll-y-q4 env))
                                    (layoutenv-viewport-w-q4 env) 0))))
 
   ;; Layout an entire AmlDoc within LayoutEnv.

@@ -2651,6 +2651,374 @@
                    "v8-r1-web-load-narrow-short-viewport-dims" p)))
     p))
 
+;; Helper: true when string s contains no raw ASCII control bytes (< 32).
+(def- no-raw-ctrl-bytes? ((s str) (i i64) (n i64)) -> bool
+  (cond ((>= i n) t)
+        ((< (byte s i) 32) nil)
+        (t (no-raw-ctrl-bytes? s (+ i 1) n))))
+
+;; Helper: true when string s contains no NUL byte (0).
+(def- no-nul-byte? ((s str) (i i64) (n i64)) -> bool
+  (cond ((>= i n) t)
+        ((= (byte s i) 0) nil)
+        (t (no-nul-byte? s (+ i 1) n))))
+
+;; Helper: repeat string s n times into a single string.
+(def- repeat-str ((s str) (n i64) (sb !strbuf)) -> str
+  (if (<= n 0) (strbuf-to-str sb) (repeat-str s (- n 1) (strbuf-push-str! sb s))))
+
+;; Helper: find center (x . y) of first WebBox carrying a non-empty href.
+(def- find-link-center ((bs (vec we/WebBox)) (i i64) (n i64)) -> (pair i64 i64)
+  (cond
+    ((>= i n) (cons -1 -1))
+    ((not (equal (we/webbox-href (at bs i)) ""))
+     (let ((b (at bs i))) (cons (+ (we/webbox-x b) (/ (we/webbox-w b) 2)) (+ (we/webbox-y b) (/ (we/webbox-h b) 2)))))
+    (t (find-link-center bs (+ i 1) n))))
+
+;; Helper: compare two u8-vec buffers for exact byte-for-byte equality.
+(def- u8-buf-eq? ((a u8-vec) (b u8-vec) (i i64) (n i64)) -> bool
+  (cond ((>= i n) t)
+        ((not (= (u8-vec-ref a i) (u8-vec-ref b i))) nil)
+        (t (u8-buf-eq? a b (+ i 1) n))))
+
+;; Helper: cycle EvTabNew + EvTabClose on BrowserShell n times to verify zero slot leaks and monotonic slot-gen.
+(def- shell-recycle-loop ((s sh/BrowserShell) (i i64) (n i64) (prev-gen i64)) -> (pair sh/BrowserShell bool)
+  (if (>= i n)
+    (cons s t)
+    (match (sh/shell-step s (sh/EvTabNew (cat "C" (str i))))
+      ((res/Err _) (cons s nil))
+      ((res/Ok s1)
+       (let ((g1 (sh/browsertab-slot-gen (at (sh/browsershell-tabs s1) 1))))
+         (if (<= g1 prev-gen)
+           (cons s1 nil)
+           (match (sh/shell-step s1 (sh/EvTabClose 1))
+             ((res/Err _) (cons s1 nil))
+             ((res/Ok s2) (shell-recycle-loop s2 (+ i 1) n g1)))))))))
+
+;; Helper: lower an NK-GRID with explicit cols spec on 4 children and return row count (or -1 on error).
+(def- touch-grid-row-count ((cols i64) (lims lim/BrowserLimits)) -> i64
+  (let* ((kid (ast/make-amlnode (ast/NK-TEXT) 0 0 65535 "x" 0 0 nil nil))
+         (nd (ast/make-amlnode (ast/NK-GRID) 0 0 65535 "" 0 0
+               (list (ast/make-amlprop (ast/PK-COLS-SPEC) (ast/VK-I64-Q4) cols ""))
+               (list kid kid kid kid)))
+         (doc (ast/make-amldoc 1 (ast/make-amlmeta "G" "en" "") (ast/empty-cap-manifest)
+                (vec (ast/default-computed-style)) nd nil 0)))
+    (match (tb/aml-doc-to-touch-vnode doc lims)
+      ((res/Err _) -1)
+      ((res/Ok vn) (if (= (tui/vnode-kind vn) (tp/AM-VIEW-VSTACK)) (len (tui/vnode-children vn)) -1)))))
+
+;; Group 18E Part 1: V8.1 deep hardening for web_engine and paint_fx (17 assertions).
+(def- test-group18e-web-paintfx ((p0 i64) (lims lim/BrowserLimits)) -> i64 !io
+  (let* ((p p0)
+         ;; 1. Unclosed <script> does not crash and earlier heading survives
+         (pg-us (we/web-load-page "https://v81.test/" "<html><body><h1>Before</h1><script>let x = 1; <p>Hidden" 640 360 nil nil nil nil nil nil nil lims))
+         (p (check (boxes-have-text? (we/webpage-boxes pg-us) 0 (len (we/webpage-boxes pg-us)) "Before")
+                   "v81-web-unclosed-script-safe" p))
+         ;; 2. Unclosed <style> does not crash and loads with bounded boxes
+         (pg-st (we/web-load-page "https://v81.test/" "<html><head><style>body{color:red</head><body><p>Body</p></body></html>" 640 360 nil nil nil nil nil nil nil lims))
+         (p (check (and (>= (we/webpage-vw pg-st) 200) (<= (len (we/webpage-boxes pg-st)) 4096))
+                   "v81-web-unclosed-style-safe" p))
+         ;; 3. Bogus numeric entities (&#0;, &#x110000;, &#999999999;) never emit raw NUL and preserve text
+         (ent-d (lh/legacy-decode-entities "A&#0;B&#x110000;C&#999999999;D"))
+         (p (check (and (no-nul-byte? ent-d 0 (len ent-d)) (str-has? ent-d "A") (str-has? ent-d "D"))
+                   "v81-web-bogus-numeric-entities" p))
+         ;; 4. Negative and huge 61-bit i64 scroll/click/hover coords return clean miss
+         (pg-lk (we/web-load-page "https://v81.test/" "<html><body><p><a href=\"https://alien.dev/docs\">Docs</a></p></body></html>" 640 360 nil nil nil nil nil nil nil lims))
+         (hv-neg (we/web-hover-url pg-lk -999999 -999999 -1000))
+         (hv-big (we/web-hover-url pg-lk 1152921504606846975 1152921504606000000 1000))
+         (ck-neg (we/web-click-page pg-lk -999999 -999999 -1000 nil nil nil nil nil nil lims))
+         (p (check (and (not (cdr hv-neg)) (equal (car hv-neg) "")
+                        (not (cdr hv-big)) (equal (car hv-big) "")
+                        (equal (at ck-neg 1) "") (not (at ck-neg 3)))
+                   "v81-web-neg-and-huge-coords" p))
+         ;; 5. Empty HTML loads cleanly without crashing (title falls back to base-url)
+         (pg-em (we/web-load-page "https://v81.test/" "" 640 360 nil nil nil nil nil nil nil lims))
+         (p (check (and (= (we/webpage-vw pg-em) 640) (= (we/webpage-vh pg-em) 360)
+                        (equal (we/webpage-title pg-em) "https://v81.test/") (>= (we/webpage-content-h pg-em) 0))
+                   "v81-web-empty-html-safe" p))
+         ;; 6. Giant attribute (>max-doc-bytes) rejected by strict parser and bounded by forgiving web-load-page
+         (tight-lims (lim/make-browserlimits 4096 4096 50 5 32 2048 256 8 1024 65536
+                       1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                       2000 4000 100000 512 65536 500 8 32 4000 4 4 262144))
+         (giant-h (cat "<div data-huge=\"" (repeat-str "AAAAAAAA" 1024 (strbuf-new 8192)) "\"><p>Hi</p></div>"))
+         (pg-gh (we/web-load-page "https://v81.test/" giant-h 640 360 nil nil nil nil nil nil nil tight-lims))
+         (p (check (and (is-err? (lh/legacy-parse-html giant-h tight-lims))
+                        (<= (len (we/webpage-boxes pg-gh)) 4096))
+                   "v81-web-giant-attr-bounded" p))
+         ;; 7. web-hover-url hit vs miss on a real link
+         (lpos (find-link-center (we/webpage-boxes pg-lk) 0 (len (we/webpage-boxes pg-lk))))
+         (hv-hit (we/web-hover-url pg-lk (car lpos) (cdr lpos) 0))
+         (hv-mis (we/web-hover-url pg-lk 0 5000 0))
+         (p (check (and (cdr hv-hit) (equal (car hv-hit) "https://alien.dev/docs")
+                        (not (cdr hv-mis)) (equal (car hv-mis) ""))
+                   "v81-web-hover-url-hit-vs-miss" p))
+         ;; 8. Dark mode vs light mode distinct background and readable WCAG contrast
+         (pg-dk (we/web-load-page "https://v81.test/" "<html><body><h1>Contrast</h1><p>Readable text.</p></body></html>" 640 360 t nil nil nil nil nil nil lims))
+         (pg-lt (we/web-load-page "https://v81.test/" "<html><body><h1>Contrast</h1><p>Readable text.</p></body></html>" 640 360 nil nil nil nil nil nil nil lims))
+         (fg-dk (find-text-fg (we/webpage-boxes pg-dk) 0 (len (we/webpage-boxes pg-dk)) "Readable"))
+         (p (check (and (not (= (we/webpage-bg-rgba pg-dk) (we/webpage-bg-rgba pg-lt)))
+                        (>= (a11y/a11y-contrast-ratio-x100 fg-dk (we/webpage-bg-rgba pg-dk)) 450))
+                   "v81-web-dark-mode-contrast" p))
+         ;; 9. web-relayout-page clamps min viewport (10x10 -> 200x10)
+         (pg-min (we/web-relayout-page pg-dk 10 10 t nil nil nil nil nil nil lims))
+         (p (check (and (= (we/webpage-vw pg-min) 200) (= (we/webpage-vh pg-min) 10))
+                   "v81-web-relayout-min-viewport-clamp" p))
+         ;; 10. web-relayout-page clamps max viewport width (9999 -> 4096) and stays bounded
+         (pg-max (we/web-relayout-page pg-dk 9999 9999 t nil nil nil nil nil nil lims))
+         (p (check (and (= (we/webpage-vw pg-max) 4096) (>= (we/webpage-vh pg-max) 4096))
+                   "v81-web-relayout-max-viewport-clamp" p))
+         ;; 11. paint-alpha-rect! opacity 0 is exact no-op
+         (cl32 (r/make-cliprect 0 0 32 32))
+         (base32 (u8-vec-make (* 32 32 4) 77))
+         ((a0 !u8-vec) (pfx/paint-alpha-rect! (u8-vec-make (* 32 32 4) 77) 32 32 cl32 4 4 20 20 287454207 0))
+         (p (check (u8-buf-eq? a0 base32 0 (* 32 32 4)) "v81-pfx-alpha-rect-zero-noop" p))
+         ;; 12. paint-alpha-rect! opacity 255 exact overwrite inside rect, untouched outside
+         ((a255 !u8-vec) (pfx/paint-alpha-rect! (u8-vec-make (* 32 32 4) 77) 32 32 cl32 4 4 12 12 287454207 255))
+         (in-off (* (+ (* 6 32) 6) 4))
+         (out-off (* (+ (* 1 32) 1) 4))
+         (p (check (and (= (u8-vec-ref a255 in-off) 17) (= (u8-vec-ref a255 (+ in-off 1)) 34)
+                        (= (u8-vec-ref a255 (+ in-off 2)) 51) (= (u8-vec-ref a255 (+ in-off 3)) 255)
+                        (= (u8-vec-ref a255 out-off) 77))
+                   "v81-pfx-alpha-rect-255-overwrite" p))
+         ;; 13. paint-linear-gradient! horizontal ramps red monotonically left-to-right
+         ((gh !u8-vec) (pfx/paint-linear-gradient! (u8-vec-make (* 32 16 4) 0) 32 16 (r/make-cliprect 0 0 32 16)
+                         0 0 32 16 255 4278190335 nil))
+         (r-l (u8-vec-ref gh 0))
+         (r-m (u8-vec-ref gh (* 16 4)))
+         (r-r (u8-vec-ref gh (* 31 4)))
+         (p (check (and (< r-l r-m) (< r-m r-r) (= r-l 0) (= r-r 255))
+                   "v81-pfx-linear-grad-horizontal" p))
+         ;; 14. paint-linear-gradient! vertical ramps green top-to-bottom + zero-size no-op
+         ((gv !u8-vec) (pfx/paint-linear-gradient! (u8-vec-make (* 16 32 4) 0) 16 32 (r/make-cliprect 0 0 16 32)
+                         0 0 16 32 255 16711935 t))
+         ((gz !u8-vec) (pfx/paint-linear-gradient! (u8-vec-make (* 16 16 4) 55) 16 16 (r/make-cliprect 0 0 16 16)
+                         8 8 8 8 255 4278190335 t))
+         (g-t (u8-vec-ref gv 1))
+         (g-m (u8-vec-ref gv (+ (* (* 16 16) 4) 1)))
+         (g-b (u8-vec-ref gv (+ (* (* 31 16) 4) 1)))
+         (p (check (and (< g-t g-m) (< g-m g-b) (= g-t 0) (= g-b 255) (= (u8-vec-ref gz 0) 55))
+                   "v81-pfx-linear-grad-vertical-and-zero-size" p))
+         ;; 15. paint-rounded-rect-aa! partial clip only paints inside clip rect
+         ((rc !u8-vec) (pfx/paint-rounded-rect-aa! (u8-vec-make (* 32 32 4) 0) 32 32 (r/make-cliprect 0 0 16 32)
+                         4 4 28 28 4 4278190335 0))
+         (p (check (and (= (u8-vec-ref rc (* (+ (* 16 32) 10) 4)) 255)
+                        (= (u8-vec-ref rc (* (+ (* 16 32) 20) 4)) 0))
+                   "v81-pfx-rounded-rect-aa-clipped-partial" p))
+         ;; 16. paint-rounded-rect-aa! zero radius fills sharp corner pixel (4, 4)
+         ((rz !u8-vec) (pfx/paint-rounded-rect-aa! (u8-vec-make (* 32 32 4) 0) 32 32 cl32
+                         4 4 24 24 0 4278190335 0))
+         (p (check (= (u8-vec-ref rz (* (+ (* 4 32) 4) 4)) 255)
+                   "v81-pfx-rounded-rect-aa-zero-radius" p))
+         ;; 17. paint-box-shadow! negative offset (-4, -4) and zero blur paints above/left of box
+         ((bs !u8-vec) (pfx/paint-box-shadow! (u8-vec-make (* 32 32 4) 0) 32 32 cl32
+                         10 10 24 24 2 -4 -4 0 0 4278190260))
+         (p (check (> (u8-vec-ref bs (* (+ (* 8 32) 8) 4)) 0)
+                   "v81-pfx-box-shadow-neg-offset-zero-blur" p)))
+    p))
+
+;; Group 18E Part 2: V8.1 deep hardening for devtools, wasm_plugin, browser_shell, touch_bridge (17 assertions).
+(def- test-group18e-dt-wasm-shell-touch ((p0 i64) (lims lim/BrowserLimits)) -> i64 !io
+  (let* ((p p0)
+         ;; 18. DevTools JSON escaping of quotes, backslashes, newlines, tabs
+         (pg-esc (we/web-load-page "https://dt.test/a\"b\\c" "<html><head><title>T \"q\" \\s\n\t</title></head><body><p>ok</p></body></html>" 320 200 nil nil nil nil nil nil nil lims))
+         (j-esc (dt/devtools-summary-json (dt/devtools-inspect-page pg-esc nil)))
+         (p (check (and (json-valid? j-esc) (str-has? j-esc "\\\"") (str-has? j-esc "\\\\"))
+                   "v81-dt-json-escape-quotes-backslash-newlines" p))
+         ;; 19. DevTools JSON escaping of raw control chars (\x00, \x01, \x1f) leaves zero raw bytes < 32
+         (ctrl-s (cat "bad" (bytes-byte 0) (bytes-byte 1) (bytes-byte 31) "end"))
+         (j-ctrl (dt/devtools-summary-json (dt/devtools-error-report (cat "https://dt.test/" ctrl-s) ctrl-s 12)))
+         (p (check (and (json-valid? j-ctrl) (no-raw-ctrl-bytes? j-ctrl 0 (len j-ctrl)))
+                   "v81-dt-json-escape-control-chars" p))
+         ;; 20. DevTools console logs containing quotes and backslashes escape cleanly
+         (pg-log (we/web-load-page "https://dt.test/log" "<html><body><p>L</p><script>console.log(\"hi \\\"q\\\" \\\\s\");</script></body></html>" 320 200 nil nil nil nil nil nil nil lims))
+         (r-log (dt/devtools-inspect-page pg-log (list 40)))
+         (j-log (dt/devtools-summary-json r-log))
+         (p (check (and (>= (dt/devtoolsreport-console-total r-log) 1) (json-valid? j-log))
+                   "v81-dt-console-logs-escaped" p))
+         ;; 21. DevTools empty page vs populated page metrics
+         (r-emp (dt/devtools-inspect-page (we/web-load-page "https://dt.test/e" "" 320 200 nil nil nil nil nil nil nil lims) nil))
+         (r-pop (dt/devtools-inspect-page (we/web-load-page "https://dt.test/p" "<html><body><h1>Title</h1><p>Para</p><a href=\"https://alien.dev\">Link</a></body></html>" 320 200 nil nil nil nil nil nil nil lims) nil))
+         (p (check (and (> (dt/devtoolsreport-boxes r-pop) (dt/devtoolsreport-boxes r-emp))
+                        (> (dt/devtoolsreport-links r-pop) (dt/devtoolsreport-links r-emp))
+                        (> (dt/devtoolsreport-text-boxes r-pop) (dt/devtoolsreport-text-boxes r-emp)))
+                   "v81-dt-empty-vs-populated-metrics" p))
+         ;; 22. DevTools AML inspection counts (nodes, interactive hit-targets, text nodes, handlers)
+         (aml-m "(aml 1 (head (title \"M\") (caps none)) (state (n i64 0)) (update (on (Inc) (set n (+ n 1)))) (view (page (h1 \"H\") (p \"P\") (btn :on-tap (Inc) \"B\"))))")
+         (r-aml (dt/devtools-inspect-aml aml-m "https://alien.dev/m" 640 360 (list 90)))
+         (p (check (and (>= (dt/devtoolsreport-boxes r-aml) 4)
+                        (>= (dt/devtoolsreport-hit-targets r-aml) 1)
+                        (>= (dt/devtoolsreport-text-boxes r-aml) 3)
+                        (>= (dt/devtoolsreport-scripts-ran r-aml) 1))
+                   "v81-dt-aml-inspection-counts" p))
+         ;; 23..28. Wasm plugin v2 byte-slice sandbox
+         (wasm-xf (pack-bytes (list 0 97 115 109 1 0 0 0
+                                    1 9 1 96 4 127 127 127 127 1 127
+                                    3 2 1 0 5 3 1 0 1 7 6 1 2 120 102 0 0
+                                    10 56 1 54 1 1 127
+                                    2 64 3 64
+                                    32 4 32 1 79 13 1
+                                    32 4 32 3 79 13 1
+                                    32 2 32 4 106 32 0 32 4 106 45 0 0 65 1 115 58 0 0
+                                    32 4 65 1 106 33 4 12 0
+                                    11 11 32 4 11) (strbuf-new 128)))
+         (wasm-imp (pack-bytes (list 0 97 115 109 1 0 0 0 1 4 1 96 0 0 2 12 1 3 101 110 118 4 101 118 105 108 0 0) (strbuf-new 64)))
+         (wasm-spin (pack-bytes (list 0 97 115 109 1 0 0 0 1 9 1 96 4 127 127 127 127 1 127
+                                      3 2 1 0 5 3 1 0 1 7 6 1 2 120 102 0 0
+                                      10 11 1 9 0 3 64 12 0 11 65 0 11) (strbuf-new 64)))
+         (wasm-oob (pack-bytes (list 0 97 115 109 1 0 0 0 1 9 1 96 4 127 127 127 127 1 127
+                                     3 2 1 0 5 3 1 0 1 7 6 1 2 120 102 0 0
+                                     10 7 1 5 0 65 200 1 11) (strbuf-new 64)))
+         (low-lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
+                     1048576 65536 1048576 4194304 65536 65536 16 256 65536 4096 8
+                     2000 4000 200 512 65536 500 8 32 4000 4 4 262144))
+         ;; 23. Valid byte transform
+         (p (check (match (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-xf "xf" "Hello!" 0 256 32 lims)
+                     ((res/Ok sr) (and (equal (wp/wasmsliceresult-out-bytes sr) "Idmmn ")
+                                       (> (wp/wasmsliceresult-fuel-used sr) 0)
+                                       (= (wp/wasmsliceresult-mem-bytes sr) 65536)))
+                     ((res/Err _) nil))
+                   "v81-wasm-bytes-valid-transform" p))
+         ;; 24. Rejects ambient imports
+         (p (check (is-err? (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-imp "evil" "x" 0 256 16 lims))
+                   "v81-wasm-bytes-rejects-imports" p))
+         ;; 25. Rejects malformed magic & truncated header
+         (p (check (and (is-err? (wp/wasm-plugin-run-bytes (nc/CAP-WASM) "WASM\x01\x00\x00\x00" "xf" "x" 0 256 16 lims))
+                        (is-err? (wp/wasm-plugin-run-bytes (nc/CAP-WASM) "\x00as" "xf" "x" 0 256 16 lims)))
+                   "v81-wasm-bytes-rejects-malformed-magic" p))
+         ;; 26. Rejects OOB input & output slices
+         (p (check (and (is-err? (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-xf "xf" "0123456789" 65532 256 16 lims))
+                        (is-err? (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-xf "xf" "abcd" 0 65530 16 lims)))
+                   "v81-wasm-bytes-rejects-oob-slice" p))
+         ;; 27. Enforces fuel cap
+         (p (check (is-err? (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-spin "xf" "ab" 0 256 16 low-lims))
+                   "v81-wasm-bytes-enforces-fuel-cap" p))
+         ;; 28. Enforces output cap (request > 262144 and return > out-cap)
+         (p (check (and (is-err? (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-xf "xf" "ab" 0 256 300000 lims))
+                        (is-err? (wp/wasm-plugin-run-bytes (nc/CAP-WASM) wasm-oob "xf" "ab" 0 256 16 lims)))
+                   "v81-wasm-bytes-enforces-out-cap" p))
+         ;; 29. BrowserShell 200-cycle tab create/recycle/close stress with zero slot leak
+         (sh0 (sh/shell-new 640 360 t (sv/audit-default-policy)))
+         (rc200 (shell-recycle-loop sh0 0 200 0))
+         (sh200 (car rc200))
+         (p (check (and (cdr rc200)
+                        (= (sh/shell-tab-count sh200) 1)
+                        (>= (sh/browsershell-drain-count sh200) 200))
+                   "v81-shell-200-cycle-tab-recycle-zero-leak" p))
+         ;; 30. BrowserShell shell-devtools-json validity after 200-cycle stress
+         (shj200 (sh/shell-devtools-json sh200))
+         (p (check (and (json-valid? shj200) (str-has? shj200 "\"drain_count\":200"))
+                   "v81-shell-devtools-json-post-stress" p))
+         ;; 31. touch_bridge NK-GRID explicit col counts 1, 2, 3, 4
+         (p (check (and (= (touch-grid-row-count 1 lims) 4)
+                        (= (touch-grid-row-count 2 lims) 2)
+                        (= (touch-grid-row-count 3 lims) 2)
+                        (= (touch-grid-row-count 4 lims) 1))
+                   "v81-touch-grid-explicit-cols-1-2-3-4" p))
+         ;; 32. touch_bridge NK-GRID invalid/zero cols fallback
+         (p (check (and (> (touch-grid-row-count 0 lims) 0)
+                        (> (touch-grid-row-count -3 lims) 0))
+                   "v81-touch-grid-invalid-zero-cols-fallback" p))
+         ;; 33..34. touch_bridge dispatch no-op action 0/-1 & out-of-range action clean Err
+         (ts-doc (match (ap/aml-parse-opts aml-m lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (ts0 (match (tb/touch-bridge-new ts-doc lims) ((res/Ok s) s) ((res/Err e) (error e))))
+         (p (check (and (match (tb/touch-bridge-dispatch ts0 (tb/TouchTap 0))
+                          ((res/Ok dr) (and (not (tb/touchdispatchresult-dirty dr))
+                                            (= (tb/touchbridgesession-rev (tb/touchdispatchresult-session dr)) 1)))
+                          ((res/Err _) nil))
+                        (match (tb/touch-bridge-dispatch ts0 (tb/TouchTap -1))
+                          ((res/Ok dr) (not (tb/touchdispatchresult-dirty dr)))
+                          ((res/Err _) nil)))
+                   "v81-touch-dispatch-noop-action-zero" p))
+         (p (check (is-err? (tb/touch-bridge-dispatch ts0 (tb/TouchTap 999)))
+                   "v81-touch-dispatch-oob-action-clean-err" p)))
+    p))
+
+;; Group 18E: V8.1 deep-hardening suite (+34 assertions across web_engine, paint_fx, devtools, wasm_plugin, shell, touch_bridge).
+(def test-group18e-v81-deep-hardening ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (p1 (test-group18e-web-paintfx p0 lims)))
+    (test-group18e-dt-wasm-shell-touch p1 lims)))
+
+(def- make-rep-cards-cmds ((i i64) (n i64) (acc (list pt/DisplayCmd))) -> (list pt/DisplayCmd)
+  (if (>= i n)
+    (reverse acc)
+    (let* ((col (mod i 4))
+           (row (/ i 4))
+           (x (* (+ 20 (* col 300)) 16))
+           (y (* (+ 20 (* row 70)) 16))
+           (c0 (pt/DFillRect (lay/make-rectq4 x y (* 280 16) (* 56 16)) 4143512319))
+           (c1 (pt/DDrawText (+ x (* 12 16)) (+ y (* 28 16)) (* 12 16) 255 "RepeatedTitle"))
+           (c2 (pt/DDrawText (+ x (* 12 16)) (+ y (* 44 16)) (* 12 16) 255 "SharedSubtitle")))
+      (make-rep-cards-cmds (+ i 1) n (cons c2 (cons c1 (cons c0 acc)))))))
+
+(def- test-group18f-v81-review-regressions ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (p p0)
+         ;; 1. Tailwind escaped ancestor selector `.md\:x .t` matches (Bloom filter bailout on backslash)
+         (pg-esc (we/web-load-page "https://r2.test/" "<style>.md\\:x .t{color:#ff0000}</style><div class=\"md:x\"><p class=\"t\">Hi</p></div>" 800 600 nil nil nil nil nil nil nil lims))
+         (p (check (= (find-text-fg (we/webpage-boxes pg-esc) 0 (len (we/webpage-boxes pg-esc)) "Hi") 4278190335)
+                   "v81-r1-bloom-escaped-tailwind-ancestor" p))
+         ;; 2. Quoted attribute with unbalanced ] `[data-x="]"] .foo p` matches (Bloom filter bailout on quotes)
+         (pg-q (we/web-load-page "https://r2.test/" "<style>[data-x=\"]\"] .foo p{color:#00ff00}</style><div data-x=\"]\"><div class=\"foo\"><p>Qu</p></div></div>" 800 600 nil nil nil nil nil nil nil lims))
+         (p (check (= (find-text-fg (we/webpage-boxes pg-q) 0 (len (we/webpage-boxes pg-q)) "Qu") 16711935)
+                   "v81-r1-bloom-quoted-attr-bracket" p))
+         ;; 3. Conditional ternary `a?.5:1` with leading decimal dot does NOT lex as `?.`
+         (rw0 (jc/js-install-builtins (js/js-realm-new-web (map))))
+         (p (check (match (js/js-exec-source "var a = 1; var b = 0; var r1 = a?.5:1; var r2 = b?.5:1; var ok = (r1 === 0.5 && r2 === 1) ? 1 : 0;" rw0 lims)
+                     ((res/Ok pr) (match (get-or (js/jsrealm-vars (cdr pr)) "ok" (js/JNum 0.0)) ((js/JNum v) (f64= v 1.0)) (_ nil)))
+                     ((res/Err _) nil))
+                   "v81-r1-ternary-dot-five-not-optchain" p))
+         ;; 4. `"".repeat(65536)` short-circuits in O(1) without fuel amplification
+         (p (check (match (js/js-exec-source "var k = 0; for (var i = 0; i < 50; i++) { var z = ''.repeat(65536); k = k + z.length; }" rw0 lims)
+                     ((res/Ok pr) (match (get-or (js/jsrealm-vars (cdr pr)) "k" (js/JNum -1.0)) ((js/JNum v) (f64= v 0.0)) (_ nil)))
+                     ((res/Err _) nil))
+                   "v81-r1-empty-repeat-o1-no-fuel-amp" p))
+         ;; 5. Oversize `replaceAll` inside catch loop triggers uncatchable ERR_LIMIT immediately
+         (p (check (match (js/js-exec-source "var s = 'a'.repeat(120); var r = 'x'.repeat(1200); while (1) { try { s.replaceAll('a', r); } catch (e) {} }" rw0 lims)
+                     ((res/Err e) (str-has? e "ERR_LIMIT"))
+                     ((res/Ok _) nil))
+                   "v81-r1-replaceall-oversize-fatal-uncatchable" p))
+         ;; 6. Optional chaining `o?.a` and nullish coalescing `x ?? 42`
+         (p (check (match (js/js-exec-source "var u = null; var o = { a: 7 }; var r = (u?.a ?? 40) + (o?.a ?? 0);" rw0 lims)
+                     ((res/Ok pr) (match (get-or (js/jsrealm-vars (cdr pr)) "r" (js/JNum 0.0)) ((js/JNum v) (f64= v 47.0)) (_ nil)))
+                     ((res/Err _) nil))
+                   "v81-r1-optchain-and-nullish" p))
+         ;; 7. `const` without initializer errors cleanly & `var x;` does not clobber existing `x`
+         (p (check (match (js/js-exec-source "const bad;" rw0 lims) ((res/Err _) t) ((res/Ok _) nil))
+                   "v81-r1-const-requires-init" p))
+         (p (check (match (js/js-exec-source "var x = 9; var x;" rw0 lims)
+                     ((res/Ok pr) (match (get-or (js/jsrealm-vars (cdr pr)) "x" (js/JNum 0.0)) ((js/JNum v) (f64= v 9.0)) (_ nil)))
+                     ((res/Err _) nil))
+                   "v81-r1-var-redecl-no-clobber" p))
+         ;; 8. Arrow callback in addEventListener with `e.preventDefault()`
+         (h-arr "<html><body><p id=\"o\">init</p><button id=\"b\">Go</button><script>document.getElementById('b').addEventListener('click', (e) => { e.preventDefault(); document.getElementById('o').textContent = 'arrow-ok'; });</script></body></html>")
+         (pga0 (we/web-load-page "https://r2.test/" h-arr 800 600 nil nil nil nil nil nil nil lims))
+         (ap (find-btn-center (we/webpage-boxes pga0) 0 (len (we/webpage-boxes pga0))))
+         (acr (we/web-click-page pga0 (car ap) (cdr ap) 0 nil nil nil nil nil nil lims))
+         (p (check (and (at acr 3) (boxes-have-text? (we/webpage-boxes (at acr 0)) 0 (len (we/webpage-boxes (at acr 0))) "arrow-ok"))
+                   "v81-r1-arrow-listener-preventdefault" p))
+         ;; 9. Array push(a,b), pop(), indexOf(v, fromIndex), and String trim/split
+         (p (check (match (js/js-exec-source "var a = [1, 2, 1]; a.push(3, 4); var last = a.pop(); var idx = a.indexOf(1, 1); var s = '  hi,yo  '.trim().split(',').length; var ok = (last === 4 && idx === 2 && s === 2) ? 1 : 0;" rw0 lims)
+                     ((res/Ok pr) (match (get-or (js/jsrealm-vars (cdr pr)) "ok" (js/JNum 0.0)) ((js/JNum v) (f64= v 1.0)) (_ nil)))
+                     ((res/Err _) nil))
+                   "v81-r1-array-push-pop-indexof-string-trim-split" p))
+         ;; 10. Full-viewport 1280x720 pixel-equivalence: fast band+run-cache path == reference rasterizer byte-for-byte
+         (rcmds (make-rep-cards-cmds 0 16 nil))
+         (rvp (lay/make-rectq4 0 0 (* 1280 16) (* 720 16)))
+         (rfr (match (pt/compositor-validate-display-list "peq" 1 1 rvp rcmds (map) 0 lims) ((res/Ok f) f) ((res/Err e) (error e))))
+         ((bf0 !u8-vec) (r/buf-make 1280 720))
+         ((bf1 !u8-vec) (pt/compositor-paint-into-buf! bf0 rfr 1280 720 236000767 nil (map) lims))
+         ((br0 !u8-vec) (r/buf-make 1280 720))
+         ((br1 !u8-vec) (pt/compositor-paint-into-buf-ref! br0 rfr 1280 720 236000767 nil (map) lims))
+         (p (check (equal (r/buf-to-png bf1 1280 720) (r/buf-to-png br1 1280 720))
+                   "v81-r1-full-720p-run-cache-pixel-identical" p))
+         ;; 11. O(1) JBC loop fusion preserved via js-exec-fast
+         (p (check (match (jc/js-exec-fast "var s = 0; for (var i = 0; i < 100; i = i + 1) { s = s + 1; }" rw0 lims)
+                     ((res/Ok r2) (match (get-or (js/jsrealm-vars (cdr r2)) "s" (js/JNum 0.0)) ((js/JNum v) (f64= v 100.0)) (_ nil)))
+                     ((res/Err _) nil))
+                   "v81-r1-jbc-fast-loop-fusion-preserved" p)))
+    p))
+
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((p0 0)
          (p1 (test-group1-url p0))
@@ -2674,7 +3042,9 @@
          (p19 (test-group18a-web-engine p18))
          (p20 (test-group18b-paintfx-layout p19))
          (p21 (test-group18c-devtools-wasm-touch-shell p20))
-         (p22 (test-group18d-v8-review-regressions p21)))
-    (if (< p22 0)
+         (p22 (test-group18d-v8-review-regressions p21))
+         (p23 (test-group18e-v81-deep-hardening p22))
+         (p24 (test-group18f-v81-review-regressions p23)))
+    (if (< p24 0)
       (error "FAIL: test_browser_security failed")
-      (progn (print (cat "[PASS] test_browser_security: " (str p22) "/" (str p22) " security assertions PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_security: " (str p24) "/" (str p24) " security assertions PASSED\n")) 0))))
