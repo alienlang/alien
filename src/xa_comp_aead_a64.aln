@@ -238,8 +238,37 @@
       (cons (list 'ldr-x 11 15 0)))
     nr))
 
-;; Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x2..x9.
-(def- xa-a64ae-gcm-setup (acc nr)
+;; Compute J0 in big-endian byte order into v9 (12-byte fast path or SP 800-38D §7.1 GHASH over arbitrary IV).
+;; Keeps x15 = ctx and v11..v15 intact; uses [sp + 240..255] scratch.
+(def- xa-a64ae-gcm-j0 (acc p)
+  (let* ((a0 (->> acc
+               (cons (list 'ldr-x 2 15 8))
+               (cons (list 'ldr-x 3 15 80))
+               (cons (list 'cmp-i 3 12))
+               (cons (list 'bcond "ne" (cat p "_j0_iv")))
+               (cons (list 'ldr-x 10 2 0))
+               (cons (list 'ldr-w 11 2 8))
+               (cons (list 'str-x 10 31 240))
+               (cons (list 'str-w 11 31 248))
+               (cons (list 'movz 12 256 1))
+               (cons (list 'str-w 12 31 252))
+               (cons (list 'ldr-q 9 31 240))
+               (cons (list 'b (cat p "_j0_done")))
+               (cons (list 'lbl (cat p "_j0_iv")))
+               (cons (list 'v-movi0 8))))
+         (a1 (->> (xa-a64ae-hash-buf a0 (cat p "_iv") 2 3)
+               (cons (list 'str-x 31 31 240))
+               (cons (list 'ldr-x 14 15 80))
+               (cons (list 'ubfm 14 14 61 60))
+               (cons (list 'rev 14 14))
+               (cons (list 'str-x 14 31 248))
+               (cons (list 'ldr-q 0 31 240)))))
+    (->> (xa-a64ae-hash1 a1)
+      (cons (list 'v-rbit 9 8))
+      (cons (list 'lbl (cat p "_j0_done"))))))
+
+;; Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
+(def- xa-a64ae-gcm-setup (acc nr p)
   (let* ((a0 (->> (xa-a64ae-enc1
                     (->> acc
                       (cons (list 'movz 9 135 0))
@@ -251,16 +280,7 @@
          (a1 (xa-a64ae-reduce (xa-a64ae-mul a0 0 11 t) 12))
          (a2 (xa-a64ae-reduce (xa-a64ae-mul (cons (list 'v-mov 0 12) a1) 0 11 t) 13))
          (a3 (xa-a64ae-reduce (xa-a64ae-mul (cons (list 'v-mov 0 13) a2) 0 11 t) 14))
-         (a4 (->> a3
-               (cons (list 'ldr-x 2 15 8))
-               (cons (list 'ldr-x 10 2 0))
-               (cons (list 'ldr-w 11 2 8))
-               (cons (list 'str-x 10 31 240))
-               (cons (list 'str-w 11 31 248))
-               (cons (list 'movz 12 256 1))
-               (cons (list 'str-w 12 31 252))
-               (cons (list 'ldr-q 9 31 240))
-               (cons (list 'v-mov 0 9)))))
+         (a4 (cons (list 'v-mov 0 9) (xa-a64ae-gcm-j0 a3 p))))
     (->> (xa-a64ae-enc1 a4 0 nr)
       (cons (list 'str-q 0 31 256))
       (cons (list 'v-rev32 9 9))
@@ -417,7 +437,7 @@
 ;; Emit a complete AES-GCM leaf at label `lbl` for `nr` rounds with local label prefix `p`.
 ;; Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
 (def- xa-a64ae-gcm-ir (lbl nr p)
-  (let* ((a0 (xa-a64ae-gcm-setup (xa-a64ae-gcm-prologue (list (list 'lbl lbl)) nr) nr))
+  (let* ((a0 (xa-a64ae-gcm-setup (xa-a64ae-gcm-prologue (list (list 'lbl lbl)) nr) nr p))
          (a1 (cons (list 'cbz 9 (cat p "_ctr")) (xa-a64ae-hash-buf a0 (cat p "_aad") 3 4)))
          (a2 (->> a1
                (cons (list 'mov-rr 10 5))
