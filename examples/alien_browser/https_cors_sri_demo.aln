@@ -1,5 +1,6 @@
 ;;; examples/alien_browser/https_cors_sri_demo.aln -- Live Gate 15: ACR Wave 13E Pinned TLS 1.3 Pool,
-;;; RFC 8878 Zstd Decompression + Zip-Bomb Defense, W3C SRI sha256, CORS/CORP & ETag/304 Cache E2E
+;;; RFC 8878 Zstd Decompression + Zip-Bomb Defense, RFC 7932 Brotli (Content-Encoding: br) + br bomb
+;;; defense, W3C SRI sha256, CORS/CORP & ETag/304 Cache E2E
 ;;; Build & run:
 ;;;   build/alien --acr --lib-dir lib -O2 --file examples/alien_browser/https_cors_sri_demo.aln \
 ;;;     --bin /tmp/ab_g15 && /tmp/ab_g15 --call main
@@ -22,6 +23,38 @@
 ;; Build a repeated string of `n` bytes of `'A'` for gzip decompression-bomb testing.
 (def- repeat-a ((n i64) (sb !strbuf)) -> str
   (if (fx<= n 0) (strbuf-to-str sb) (repeat-a (fx- n 1) (strbuf-push-byte! sb 65))))
+
+;; Decode one lowercase ASCII hex nibble (0..15).
+(def- hex-nib ((b i64)) -> i64
+  (cond ((and (fx>= b 48) (fx<= b 57)) (fx- b 48))
+        ((and (fx>= b 97) (fx<= b 102)) (fx- b 87))
+        (t 0)))
+
+;; Decode a lowercase hex fixture into raw bytes.
+(def- hex-loop ((s str) (i i64) (n i64) (sb !strbuf)) -> str
+  (if (fx>= i n)
+    (strbuf-to-str sb)
+    (hex-loop s (fx+ i 2) n (strbuf-push-byte! sb (fxor (fxshl (hex-nib (byte s i)) 4) (hex-nib (byte s (fx+ i 1))))))))
+
+;; Convert a lowercase hex fixture string into raw bytes.
+(def- hx ((s str)) -> str (hex-loop s 0 (len s) (strbuf-new (fxshr (len s) 1))))
+
+;; Repeat string s k times (Brotli reference plaintext builder).
+(def- rep-str ((s str) (k i64) (sb !strbuf)) -> str
+  (if (fx<= k 0) (strbuf-to-str sb) (rep-str s (fx- k 1) (strbuf-push-str! sb s))))
+
+;; 1,740-byte plaintext of the reference q=11 Brotli fixture below.
+(def- br-plain () -> str
+  (rep-str "AlienWeb Wave 8 pure RFC 7932 Brotli static and request body compression test payload! " 20 (strbuf-new 1740)))
+
+;; Reference-encoded q=11 RFC 7932 Brotli bytes of `br-plain` (84 bytes on the wire).
+(def- br-body () -> str
+  (hx (cat "17cb0620c4f296ea7da804446cd61599edc36f3fccbe800d38705a029c701a0006e76163ecbc40e8"
+           "792ab20aefc16b0d4d54d0d95b4548dea1bc632af8271415e0dacab0c077fe2a7f914006")))
+
+;; 17-byte Brotli bomb: WBITS 22, a 4-byte uncompressed block, then one 2 MiB compressed meta-block whose
+;; single-symbol prefix codes emit zero-bit copy commands (2 MiB + 4 bytes of output, far past the cap).
+(def- br-bomb () -> str (hx "8b018041424344f9ffff01002228000800"))
 
 ;; Extract request target path from raw HTTP/1.1 request head.
 (def- parse-req-path ((req str)) -> str
@@ -56,6 +89,14 @@
        (http-wire "200 OK"
          "Content-Type: text/plain\r\nContent-Encoding: gzip\r\nAccess-Control-Allow-Origin: *\r\n"
          (z/gzip-compress (repeat-a 262144 (strbuf-new 262144)))))
+      ((equal path "/br")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: br\r\nAccess-Control-Allow-Origin: *\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
+         (br-body)))
+      ((equal path "/br-bomb")
+       (http-wire "200 OK"
+         "Content-Type: text/plain\r\nContent-Encoding: br\r\nAccess-Control-Allow-Origin: *\r\n"
+         (br-bomb)))
       ((equal path "/cors-ok")
        (http-wire "200 OK"
          "Content-Type: application/json\r\nAccess-Control-Allow-Origin: https://app.example\r\nAccess-Control-Allow-Credentials: true\r\nCross-Origin-Resource-Policy: cross-origin\r\n"
@@ -177,7 +218,19 @@
                              ((res/Err _) t)
                              ((res/Ok _) nil)))
 
-                         ;; 5. Cross-origin CORS CRED-INCLUDE allow, wildcard+creds deny, and CORP same-origin deny.
+                         ;; 5. Live RFC 7932 Brotli decode (static dictionary + context modeling) + SRI + br bomb defense.
+                         (check "3d. Content-Encoding: br decoded + SRI sha256 verified"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/br") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) (cors/sri-sha256-b64 (br-plain)) c2 3000 good-tls upol lims 3000)
+                             ((res/Ok p5) (equal (nl/livefetchresp-body (nl/pooledfetchoutcome-resp (car p5))) (br-plain)))
+                             ((res/Err e) (error (cat "3d br err: " e)))))
+                         (check "3e. 2 MiB Brotli bomb fails closed"
+                           (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/br-bomb") "https"
+                                    (cors/CORS-CORS) (cors/CRED-OMIT) "" c2 3000 good-tls upol lims 3000)
+                             ((res/Err e) (fx>= (string-find e "ERR_DECOMPRESS_BOMB" 0) 0))
+                             ((res/Ok _) nil)))
+
+                         ;; 6. Cross-origin CORS CRED-INCLUDE allow, wildcard+creds deny, and CORP same-origin deny.
                          (check "4a. cross-origin CRED-INCLUDE CORS exact ACAO + ACAC:true allowed"
                            (match (nl/net-live-fetch-verified sp3 x-orig (cat base "/cors-ok") "https"
                                     (cors/CORS-CORS) (cors/CRED-INCLUDE) "" c2 4000 good-tls upol lims 3000)
@@ -195,5 +248,5 @@
                              ((res/Ok _) nil)))
                          (nl/site-pool-close-all sp3)))))))))))
         (net/acr-tcp-close lfd)
-        (print "[PASS] Gate 15: Live ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + SRI + CORS/CORP + ETag/304 E2E OK\n")
+        (print "[PASS] Gate 15: Live ACR Wave 13E Pinned TLS 1.3 Pool + Zip-Bomb + Brotli + SRI + CORS/CORP + ETag/304 E2E OK\n")
         0))))

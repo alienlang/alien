@@ -2,14 +2,16 @@
 ;;; 100% pure (--caps none --strict-types), zero !dyn.
 ;;; Plans and validates subresource fetches (images, stylesheets, fonts) from AML/HTML documents strictly
 ;;; against UrlPolicy, mixed-content rules, directional CAP_NET / CAP_IMG capabilities, and BrowserLimits,
-;;; and ingests decoded image bitmaps safely into an active BrowserSession.
+;;; ingests decoded image bitmaps safely into an active BrowserSession, extracts bounded stylesheet/image
+;;; descriptors from raw HTML, and verifies stylesheet bytes against byte caps and W3C SRI sha256.
 
 (module browser.subresource
   (export SubKind SUB-IMAGE SUB-STYLE SUB-FONT
           SubPlan make-subplan subplan-p subplan-kind subplan-url subplan-asset-id
           SubReport make-subreport subreport-p subreport-allowed subreport-blocked
           subresource-plan-urls subresource-ingest-image
-          sri-sha256-b64 sri-token-valid? sri-verify-bytes subresource-ingest-image-sri)
+          sri-sha256-b64 sri-token-valid? sri-verify-bytes subresource-ingest-image-sri
+          subresource-plan-html subresource-verify-css-sri)
 
   (import result :as res)
   (import browser.verify_sec :as vs)
@@ -119,4 +121,265 @@
       -> (res/Result sess/BrowserSession str)
     (match (cors/sri-verify-bytes integrity raw-bytes)
       ((res/Err e) (res/Err e))
-      ((res/Ok _) (subresource-ingest-image s asset-id raw-bytes)))))
+      ((res/Ok _) (subresource-ingest-image s asset-id raw-bytes))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; HTML stylesheet / image descriptor extraction
+  ;; ---------------------------------------------------------------------------
+
+  ;; Hard ceilings for HTML descriptor planning (stylesheets, images, scanned candidates, scanned bytes).
+  (def- HTML-MAX-CSS () -> i64 8)
+  (def- HTML-MAX-IMGS () -> i64 24)
+  (def- HTML-MAX-CANDIDATES () -> i64 256)
+  (def- HTML-MAX-SCAN-BYTES () -> i64 16777216)
+  (def- CSS-MAX-BYTES () -> i64 524288)
+
+  ;; Attributes captured from one start tag; `seen` bits (1 rel, 2 href, 4 src) keep the first occurrence.
+  (struct HAttrs
+    (rel str)
+    (href str)
+    (src str)
+    (seen i64)
+    (end i64))
+
+  ;; Clamp an integer into [lo, hi].
+  (def- clamp-cap ((x i64) (lo i64) (hi i64)) -> i64
+    (cond ((fx< x lo) lo) ((fx> x hi) hi) (t x)))
+
+  ;; HTML ASCII whitespace (space, tab, LF, FF, CR).
+  (def- html-ws? ((b i64)) -> bool
+    (or (fx= b 32) (fx= b 9) (fx= b 10) (fx= b 12) (fx= b 13)))
+
+  ;; Skip HTML ASCII whitespace starting at i.
+  (def- html-skip-ws ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (html-ws? (byte s i))) (html-skip-ws s (fx+ i 1) n) i))
+
+  ;; End index of a tag or attribute name (stops at whitespace, `/`, `>`, or `=`).
+  (def- html-name-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n)
+             (let ((b (byte s i))) (not (or (html-ws? b) (fx= b 47) (fx= b 62) (fx= b 61)))))
+      (html-name-end s (fx+ i 1) n)
+      i))
+
+  ;; End index of an unquoted attribute value (stops at whitespace or `>`).
+  (def- html-unq-end ((s str) (i i64) (n i64)) -> i64
+    (if (and (fx< i n) (let ((b (byte s i))) (not (or (html-ws? b) (fx= b 62)))))
+      (html-unq-end s (fx+ i 1) n)
+      i))
+
+  ;; ASCII letter test for start-tag recognition.
+  (def- html-alpha? ((b i64)) -> bool
+    (or (and (fx>= b 65) (fx<= b 90)) (and (fx>= b 97) (fx<= b 122))))
+
+  ;; Decode the common named character references (&amp; &quot; &apos; &#39; &lt; &gt;) in an attribute value.
+  (def- html-unescape-loop ((v str) (i i64) (n i64) (sb !strbuf)) -> str
+    (cond
+      ((fx>= i n) (strbuf-to-str sb))
+      ((not (fx= (byte v i) 38)) (html-unescape-loop v (fx+ i 1) n (strbuf-push-byte! sb (byte v i))))
+      ((string-eq-at v i "&amp;") (html-unescape-loop v (fx+ i 5) n (strbuf-push-byte! sb 38)))
+      ((string-eq-at v i "&quot;") (html-unescape-loop v (fx+ i 6) n (strbuf-push-byte! sb 34)))
+      ((string-eq-at v i "&apos;") (html-unescape-loop v (fx+ i 6) n (strbuf-push-byte! sb 39)))
+      ((string-eq-at v i "&#39;") (html-unescape-loop v (fx+ i 5) n (strbuf-push-byte! sb 39)))
+      ((string-eq-at v i "&lt;") (html-unescape-loop v (fx+ i 4) n (strbuf-push-byte! sb 60)))
+      ((string-eq-at v i "&gt;") (html-unescape-loop v (fx+ i 4) n (strbuf-push-byte! sb 62)))
+      (t (html-unescape-loop v (fx+ i 1) n (strbuf-push-byte! sb 38)))))
+
+  ;; Unescape and trim HTML whitespace from a URL-bearing attribute value.
+  (def- html-attr-url ((v str)) -> str
+    (let* ((u (html-unescape-loop v 0 (len v) (strbuf-new (len v))))
+           (n (len u))
+           (lo (html-skip-ws u 0 n)))
+      (sub u lo (html-trim-hi u lo n))))
+
+  ;; Trim trailing ASCII whitespace index in s[lo..hi).
+  (def- html-trim-hi ((s str) (lo i64) (hi i64)) -> i64
+    (if (and (fx> hi lo) (html-ws? (byte s (fx- hi 1)))) (html-trim-hi s lo (fx- hi 1)) hi))
+
+  ;; Record attribute `name` = `v` into `a` when it is rel/href/src and has not been seen yet.
+  (def- hattrs-record ((a HAttrs) (name str) (v str) (end i64)) -> HAttrs
+    (let ((seen (hattrs-seen a)))
+      (cond
+        ((and (equal name "rel") (fx= (fxand seen 1) 0))
+         (make-hattrs v (hattrs-href a) (hattrs-src a) (fxor seen 1) end))
+        ((and (equal name "href") (fx= (fxand seen 2) 0))
+         (make-hattrs (hattrs-rel a) v (hattrs-src a) (fxor seen 2) end))
+        ((and (equal name "src") (fx= (fxand seen 4) 0))
+         (make-hattrs (hattrs-rel a) (hattrs-href a) v (fxor seen 4) end))
+        (t (make-hattrs (hattrs-rel a) (hattrs-href a) (hattrs-src a) seen end)))))
+
+  ;; Parse one attribute value starting at `vs` (quoted or unquoted) and continue the attribute loop.
+  (def- html-attr-value ((s str) (lo str) (vs i64) (n i64) (name str) (a HAttrs)) -> HAttrs
+    (if (fx>= vs n)
+      (hattrs-record a name "" n)
+      (let ((q (byte s vs)))
+        (if (or (fx= q 34) (fx= q 39))
+          (let ((close (string-find s (if (fx= q 34) "\"" "'") (fx+ vs 1))))
+            (if (fx< close 0)
+              (hattrs-record a name (sub s (fx+ vs 1) n) n)
+              (html-attr-loop s lo (fx+ close 1) n (hattrs-record a name (sub s (fx+ vs 1) close) close))))
+          (let ((e (html-unq-end s vs n)))
+            (html-attr-loop s lo e n (hattrs-record a name (sub s vs e) e)))))))
+
+  ;; Walk start-tag attributes until `>` (or end of input), capturing rel/href/src in `a`.
+  (def- html-attr-loop ((s str) (lo str) (i0 i64) (n i64) (a HAttrs)) -> HAttrs
+    (let ((i (html-skip-ws s i0 n)))
+      (cond
+        ((fx>= i n) (make-hattrs (hattrs-rel a) (hattrs-href a) (hattrs-src a) (hattrs-seen a) n))
+        ((fx= (byte s i) 62) (make-hattrs (hattrs-rel a) (hattrs-href a) (hattrs-src a) (hattrs-seen a) (fx+ i 1)))
+        ((fx= (byte s i) 47) (html-attr-loop s lo (fx+ i 1) n a))
+        (t
+         (let ((k (html-name-end s i n)))
+           (if (fx= k i)
+             (html-attr-loop s lo (fx+ i 1) n a)
+             (let* ((name (sub lo i k))
+                    (j (html-skip-ws s k n)))
+               (if (and (fx< j n) (fx= (byte s j) 61))
+                 (html-attr-value s lo (html-skip-ws s (fx+ j 1) n) n name a)
+                 (html-attr-loop s lo j n (hattrs-record a name "" j))))))))))
+
+  ;; True when a whitespace-separated, already-lowercased `rel` token list contains token `want`.
+  (def- rel-has-token? ((rel str) (want str) (i0 i64) (n i64)) -> bool
+    (let ((i (html-skip-ws rel i0 n)))
+      (if (fx>= i n)
+        nil
+        (let ((e (html-unq-end rel i n)))
+          (if (equal (sub rel i e) want) t (rel-has-token? rel want e n))))))
+
+  ;; A `<link>` loads a stylesheet by default only for rel=stylesheet without the `alternate` keyword.
+  (def- rel-stylesheet? ((raw-rel str)) -> bool
+    (let* ((rel (bytes-ascii-downcase raw-rel)) (n (len rel)))
+      (and (rel-has-token? rel "stylesheet" 0 n) (not (rel-has-token? rel "alternate" 0 n)))))
+
+  ;; Skip raw-text element content (script/style/textarea/title/xmp/noscript) up to its closing tag.
+  (def- html-skip-raw ((lo str) (name str) (i i64) (n i64)) -> i64
+    (let ((e (string-find lo (cat "</" name) i)))
+      (if (fx< e 0) n e)))
+
+  ;; Raw-text elements whose contents never produce descriptors.
+  (def- html-raw-text? ((name str)) -> bool
+    (or (equal name "script") (equal name "style") (equal name "textarea")
+        (equal name "title") (equal name "xmp") (equal name "noscript")))
+
+  ;; Descriptor `(kind . url)` for a `<link>` / `<img>` start tag, or kind -1 when the tag loads nothing.
+  (def- tag-candidate ((name str) (a HAttrs)) -> (pair i64 str)
+    (let ((seen (hattrs-seen a)))
+      (cond
+        ((and (equal name "link") (fx= (fxand seen 3) 3) (rel-stylesheet? (hattrs-rel a)))
+         (let ((u (html-attr-url (hattrs-href a)))) (cons (if (fx= (len u) 0) -1 (SUB-STYLE)) u)))
+        ((and (equal name "img") (not (fx= (fxand seen 4) 0)))
+         (let ((u (html-attr-url (hattrs-src a)))) (cons (if (fx= (len u) 0) -1 (SUB-IMAGE)) u)))
+        (t (cons -1 "")))))
+
+  ;; Scan raw HTML for `<link rel=stylesheet href>` and `<img src>` descriptors in document order.
+  ;; Comments and raw-text elements are skipped; at most HTML-MAX-CANDIDATES descriptors are collected.
+  (def- html-scan-loop ((s str) (lo str) (i i64) (n i64) (cnt i64) (acc (list (pair i64 str))))
+      -> (list (pair i64 str))
+    (let ((p (if (fx>= cnt (HTML-MAX-CANDIDATES)) -1 (string-find s "<" i))))
+      (cond
+        ((or (fx< p 0) (fx>= (fx+ p 1) n)) (reverse acc))
+        ((string-eq-at s p "<!--")
+         (let ((e (string-find s "-->" (fx+ p 4))))
+           (if (fx< e 0) (reverse acc) (html-scan-loop s lo (fx+ e 3) n cnt acc))))
+        ((not (html-alpha? (byte s (fx+ p 1)))) (html-scan-loop s lo (fx+ p 1) n cnt acc))
+        (t
+         (let* ((k (html-name-end s (fx+ p 1) n))
+                (name (sub lo (fx+ p 1) k))
+                (a (html-attr-loop s lo k n (make-hattrs "" "" "" 0 k)))
+                (end (hattrs-end a))
+                (c (tag-candidate name a))
+                (hit (fx>= (car c) 0))
+                (next (if (html-raw-text? name) (html-skip-raw lo name end n) end)))
+           (html-scan-loop s lo (if (fx> next p) next (fx+ p 1)) n
+             (if hit (fx+ cnt 1) cnt) (if hit (cons c acc) acc)))))))
+
+  ;; True when `canon` was already admitted for the same descriptor kind.
+  (def- seen-url? ((kind i64) (canon str) (xs (list SubPlan))) -> bool
+    (cond
+      ((null xs) nil)
+      ((and (fx= (subplan-kind (car xs)) kind) (equal (u/safeurl-canonical (subplan-url (car xs))) canon)) t)
+      (t (seen-url? kind canon (cdr xs)))))
+
+  ;; Capability gate for HTML descriptors: stylesheets need CAP_NET; images need CAP_IMG, plus CAP_NET
+  ;; unless the image is an inline `data:` URL already admitted by UrlPolicy.
+  (def- html-cap-ok? ((kind i64) (su u/SafeUrl) (cap-net bool) (cap-img bool)) -> bool
+    (cond
+      ((fx= kind (SUB-STYLE)) cap-net)
+      ((fx= kind (SUB-IMAGE))
+       (and cap-img (or cap-net (fx= (u/safeurl-scheme-id su) (vs/SCHEME-DATA-IMG)))))
+      (t nil)))
+
+  ;; Admission counters and caps threaded through the HTML plan loop.
+  (struct HPlanSt
+    (n-css i64)
+    (n-img i64)
+    (max-css i64)
+    (max-img i64)
+    (next-id i64))
+
+  ;; Admit one resolved descriptor: dedupe, then enforce the per-kind cap and advance the counters.
+  (def- html-admit ((kind i64) (raw str) (su u/SafeUrl) (st HPlanSt) (ok (list SubPlan)) (bad (list (pair str str))))
+      -> (pair HPlanSt (pair (list SubPlan) (list (pair str str))))
+    (let ((css? (fx= kind (SUB-STYLE))))
+      (cond
+        ((seen-url? kind (u/safeurl-canonical su) ok) (cons st (cons ok bad)))
+        ((and css? (fx>= (hplanst-n-css st) (hplanst-max-css st)))
+         (cons st (cons ok (cons (cons raw "ERR_LIMIT: max stylesheets exceeded") bad))))
+        ((and (not css?) (fx>= (hplanst-n-img st) (hplanst-max-img st)))
+         (cons st (cons ok (cons (cons raw "ERR_LIMIT: max images exceeded") bad))))
+        (t
+         (cons (make-hplanst (if css? (fx+ (hplanst-n-css st) 1) (hplanst-n-css st))
+                             (if css? (hplanst-n-img st) (fx+ (hplanst-n-img st) 1))
+                             (hplanst-max-css st) (hplanst-max-img st) (fx+ (hplanst-next-id st) 1))
+               (cons (cons (make-subplan kind su (hplanst-next-id st)) ok) bad))))))
+
+  ;; Classify one descriptor as admitted, deduplicated, or blocked (URL, mixed-content, or capability).
+  (def- html-plan-one ((kind i64) (raw str) (base u/SafeUrl) (pol u/UrlPolicy) (cap-net bool) (cap-img bool)
+                       (st HPlanSt) (ok (list SubPlan)) (bad (list (pair str str))))
+      -> (pair HPlanSt (pair (list SubPlan) (list (pair str str))))
+    (match (u/sec-url-resolve base raw pol)
+      ((res/Err e) (cons st (cons ok (cons (cons raw e) bad))))
+      ((res/Ok su)
+       (match (u/sec-url-check-subresource (u/safeurl-origin base) su pol)
+         ((res/Err e) (cons st (cons ok (cons (cons raw e) bad))))
+         ((res/Ok _)
+          (if (html-cap-ok? kind su cap-net cap-img)
+            (html-admit kind raw su st ok bad)
+            (cons st (cons ok (cons (cons raw "ERR_CAP_SUBRESOURCE: missing CAP_NET/CAP_IMG capability") bad)))))))))
+
+  ;; Fold every extracted descriptor through `html-plan-one` and build the final SubReport.
+  (def- html-plan-loop ((items (list (pair i64 str))) (base u/SafeUrl) (pol u/UrlPolicy) (cap-net bool) (cap-img bool)
+                        (st HPlanSt) (ok (list SubPlan)) (bad (list (pair str str)))) -> SubReport
+    (if (null items)
+      (make-subreport (reverse ok) (reverse bad))
+      (let ((r (html-plan-one (car (car items)) (cdr (car items)) base pol cap-net cap-img st ok bad)))
+        (html-plan-loop (cdr items) base pol cap-net cap-img (car r) (car (cdr r)) (cdr (cdr r))))))
+
+  ;; Plan stylesheet and image fetches from raw HTML loaded at `base-url`: resolves relative URLs, applies
+  ;; SSRF/mixed-content policy and CAP_NET/CAP_IMG gating, deduplicates, and caps at 8 stylesheets / 24 images.
+  (def subresource-plan-html ((base-url str) (raw-html str) (pol u/UrlPolicy) (cap-net bool) (cap-img bool)
+                              (max-css i64) (max-imgs i64)) -> SubReport
+    (match (u/sec-url-parse base-url pol)
+      ((res/Err e) (make-subreport nil (list (cons base-url e))))
+      ((res/Ok base)
+       (if (fx> (len raw-html) (HTML-MAX-SCAN-BYTES))
+         (make-subreport nil (list (cons base-url "ERR_LIMIT: HTML document exceeds subresource scan budget")))
+         (let* ((n (len raw-html))
+                (items (html-scan-loop raw-html (bytes-ascii-downcase raw-html) 0 n 0 nil))
+                (st (make-hplanst 0 0 (clamp-cap max-css 0 (HTML-MAX-CSS)) (clamp-cap max-imgs 0 (HTML-MAX-IMGS)) 1)))
+           (html-plan-loop items base pol cap-net cap-img st nil nil))))))
+
+  ;; Verify fetched stylesheet bytes against a byte cap (at most 512 KiB) and an optional W3C SRI attribute.
+  ;; An empty (whitespace-only) integrity attribute skips SRI; any present attribute must match sha256.
+  (def subresource-verify-css-sri ((css-bytes str) (integrity str) (max-bytes i64)) -> (res/Result str str)
+    (let* ((cap (clamp-cap max-bytes 0 (CSS-MAX-BYTES)))
+           (ni (len integrity))
+           (ilo (html-skip-ws integrity 0 ni))
+           (ihi (html-trim-hi integrity ilo ni)))
+      (cond
+        ((fx> (len css-bytes) cap) (res/Err "ERR_LIMIT: stylesheet exceeds max CSS bytes"))
+        ((fx= ilo ihi) (res/Ok css-bytes))
+        (t
+         (match (cors/sri-verify-bytes (sub integrity ilo ihi) css-bytes)
+           ((res/Err e) (res/Err e))
+           ((res/Ok _) (res/Ok css-bytes)))))))
+)
