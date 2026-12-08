@@ -1292,7 +1292,8 @@
     (cons "air-mir-neg-r34-h1-acr-dirty-io-job" "xfn_r34_383@5: store through frame-derived address of unknown offset")
     (cons "air-mir-neg-r34-h1-jit-root-range" "xfn_r34_384@5: store through frame-derived address of unknown offset")
     (cons "air-mir-neg-r34-h1-ffi-host-gs" "xfn_r34_385@5: store through frame-derived address of unknown offset")
-    (cons "air-mir-neg-r34-h1-acr-actor-two-hop" "xfn_r34_386@6: store through frame-derived address of unknown offset")
+    (cons "air-mir-neg-r34-h1-acr-actor-two-hop"
+      "xfn_r34_386@5: R4 violation: load through a frame address of unknown offset in no-heap-regs function")
     (cons "air-mir-neg-r34-h1-unaligned-past-clean" "xfn_r34_387@5: store through frame-derived address of unknown offset")
     (cons "air-mir-neg-r34-h2-tail-rbp" "xfn_r34_388@26: catch-return value rdi is a frame or thread-context pointer or a raw word")
     (cons "air-mir-neg-r34-h2-tail-tcb" "xfn_r34_389@26: catch-return value rdi is a frame or thread-context pointer or a raw word")
