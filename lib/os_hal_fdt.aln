@@ -25,8 +25,8 @@
     FdtPsci make-fdtpsci fdtpsci-p fdtpsci-compatible fdtpsci-method fdtpsci-cpu-suspend fdtpsci-cpu-off
     fdtpsci-cpu-on fdtpsci-migrate fdt-parse fdt-parse-header fdt-node-by-path fdt-node-by-phandle fdt-node-prop
     fdt-prop-u32 fdt-prop-u32-vec fdt-prop-str fdt-prop-str-list fdt-node-compatible fdt-node-compatible-p
-    fdt-find-by-compatible fdt-node-reg fdt-node-reg-translated fdt-translate-addr fdt-translate-pci-addr
-    fdt-check-apertures fdt-effective-irq-parent fdt-decode-gicv3-irq fdt-node-interrupts fdt-resolve-pci-intx
+    fdt-find-by-compatible fdt-node-reg fdt-node-reg-tagged fdt-node-reg-translated fdt-translate-addr
+    fdt-translate-pci-addr fdt-check-apertures fdt-effective-irq-parent fdt-decode-gicv3-irq fdt-node-interrupts fdt-resolve-pci-intx
     fdt-memory-ranges fdt-chosen fdt-psci)
 
   (import result :as res)
@@ -522,8 +522,8 @@
            (t (res/Ok (fxor (fxshl hi 32) lo))))))
       (t (res/Err "ERR_CORRUPT: fdt: cell count exceeds 4"))))
 
-  ;; Decode raw reg entries with optional 3-cell PCI space code (-1 for non-PCI buses).
-  (def- node-reg-tagged ((tree FdtTree) (nd FdtNode)) -> (res/Result (vec (pair i64 FdtRange)) str)
+  ;; Decode raw reg entries with optional 3-cell phys.hi tag (-1 for non-3-cell buses).
+  (def fdt-node-reg-tagged ((tree FdtTree) (nd FdtNode)) -> (res/Result (vec (pair i64 FdtRange)) str)
     (match (fdt-node-prop nd "reg")
       ((res/None) (res/Ok (vec)))
       ((res/Some raw)
@@ -540,12 +540,12 @@
                 (res/Err "ERR_CORRUPT: fdt: reg length not aligned to parent cells")
                 (decode-reg-loop cells 0 ac sc (vec))))))))))
 
-  ;; Loop decoding (pci-space, FdtRange) pairs from reg cells.
+  ;; Loop decoding (phys.hi or -1, FdtRange) pairs from reg cells.
   (def- decode-reg-loop ((cells (vec i64)) (pos i64) (ac i64) (sc i64) (acc (vec (pair i64 FdtRange))))
         -> (res/Result (vec (pair i64 FdtRange)) str)
     (if (fx>= pos (len cells))
       (res/Ok acc)
-      (let ((pci-sp (if (fx= ac 3) (fxand (fxshr (at cells pos) 24) 3) -1)))
+      (let ((hi (if (fx= ac 3) (at cells pos) -1)))
         (match (cells-to-u64 cells pos ac (fx= ac 3))
           ((res/Err e) (res/Err e))
           ((res/Ok base)
@@ -556,15 +556,15 @@
                 ((res/Err e) (res/Err e))
                 ((res/Ok _end)
                  (decode-reg-loop cells (fx+ pos (fx+ ac sc)) ac sc
-                   (vec-push acc (cons pci-sp (make-fdtrange base sz)))))))))))))
+                   (vec-push acc (cons hi (make-fdtrange base sz)))))))))))))
 
   ;; Strip PCI space tags from tagged reg entries.
   (def- untag-ranges ((xs (vec (pair i64 FdtRange))) (i i64) (acc (vec FdtRange))) -> (vec FdtRange)
     (if (fx>= i (len xs)) acc (untag-ranges xs (fx+ i 1) (vec-push acc (cdr (at xs i))))))
 
-  ;; Decode a node's raw (untranslated) reg entries using its parent's #address-cells and #size-cells.
+  ;; Decode raw reg entries for non-PCI buses (strips phys.hi; use fdt-node-reg-tagged on 3-cell PCI buses).
   (def fdt-node-reg ((tree FdtTree) (nd FdtNode)) -> (res/Result (vec FdtRange) str)
-    (match (node-reg-tagged tree nd)
+    (match (fdt-node-reg-tagged tree nd)
       ((res/Err e) (res/Err e))
       ((res/Ok xs) (res/Ok (untag-ranges xs 0 (vec))))))
 
@@ -577,69 +577,79 @@
           t
           (tagged-overlaps-p sp lo hi seen (fx+ i 1))))))
 
-  ;; Translate one range through a single bus node's ranges property, validating all entries for overlap.
-  (def- translate-one-bus ((bus FdtNode) (grand FdtNode) (space i64) (rng FdtRange)) -> (res/Result FdtRange str)
+  ;; Translate one range through a single bus node's ranges property, returning (next-pci-space . range).
+  (def- translate-one-bus ((bus FdtNode) (grand FdtNode) (space i64) (rng FdtRange))
+        -> (res/Result (pair i64 FdtRange) str)
     (match (add-bounded (fdtrange-base rng) (fdtrange-size rng) (MAX-I64))
       ((res/Err e) (res/Err e))
       ((res/Ok rend)
        (match (fdt-node-prop bus "ranges")
          ((res/None) (res/Err "ERR_CORRUPT: fdt: parent bus has no ranges property"))
          ((res/Some raw)
-          (if (fx= (len raw) 0)
-            (res/Ok rng)
-            (let* ((cac (fdtnode-addr-cells bus)) (csc (fdtnode-size-cells bus))
-                   (pac (fdtnode-addr-cells grand)) (stride (fx+ (fx+ cac pac) csc)))
-              (if (fx= stride 0)
-                (res/Err "ERR_CORRUPT: fdt: ranges with zero stride")
-                (match (fdt-prop-u32-vec raw)
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok cells)
-                   (if (not (fx= (fxmod (len cells) stride) 0))
-                     (res/Err "ERR_CORRUPT: fdt: ranges length not aligned to cell stride")
-                     (scan-ranges cells 0 cac pac csc space rng rend (vec) (res/None)))))))))))))
+          (let* ((cac (fdtnode-addr-cells bus)) (csc (fdtnode-size-cells bus))
+                 (pac (fdtnode-addr-cells grand)) (psc (fdtnode-size-cells grand)))
+            (if (fx= (len raw) 0)
+              (cond
+                ((or (fx<= cac 0) (not (fx= cac pac)) (fx> csc psc))
+                 (res/Err "ERR_CORRUPT: fdt: empty ranges with mismatched bus cell format"))
+                ((and (fx= pac 1) (fx> rend 4294967296))
+                 (res/Err "ERR_CORRUPT: fdt: range exceeds 1-cell parent address space"))
+                (t (res/Ok (cons (if (fx= pac 3) space -1) rng))))
+              (let ((stride (fx+ (fx+ cac pac) csc)))
+                (if (fx= stride 0)
+                  (res/Err "ERR_CORRUPT: fdt: ranges with zero stride")
+                  (match (fdt-prop-u32-vec raw)
+                    ((res/Err e) (res/Err e))
+                    ((res/Ok cells)
+                     (if (not (fx= (fxmod (len cells) stride) 0))
+                       (res/Err "ERR_CORRUPT: fdt: ranges length not aligned to cell stride")
+                       (scan-ranges cells 0 cac pac csc space rng rend (vec) (res/None))))))))))))))
 
-  ;; Walk all ranges entries, rejecting overlapping child windows or ambiguous matches.
+  ;; Walk all ranges entries, rejecting zero-length, overlapping child windows, or ambiguous matches.
   (def- scan-ranges ((cells (vec i64)) (pos i64) (cac i64) (pac i64) (csc i64) (space i64)
                      (rng FdtRange) (rend i64) (seen (vec (pair i64 FdtRange)))
-                     (hit (res/Option FdtRange))) -> (res/Result FdtRange str)
+                     (hit (res/Option (pair i64 FdtRange)))) -> (res/Result (pair i64 FdtRange) str)
     (if (fx>= pos (len cells))
       (match hit
         ((res/None) (res/Err "ERR_CORRUPT: fdt: address not covered by parent ranges"))
         ((res/Some r) (res/Ok r)))
       (let* ((c0 (at cells pos)) (esp (if (fx= cac 3) (fxand (fxshr c0 24) 3) -1))
+             (psp (if (fx= pac 3) (fxand (fxshr (at cells (fx+ pos cac)) 24) 3) -1))
              (next (fx+ pos (fx+ (fx+ cac pac) csc))))
         (match (cells-to-u64 cells pos cac (fx= cac 3))
           ((res/Err e) (res/Err e))
           ((res/Ok cbase)
-           (match (cells-to-u64 cells (fx+ pos cac) pac nil)
+           (match (cells-to-u64 cells (fx+ pos cac) pac (fx= pac 3))
              ((res/Err e) (res/Err e))
              ((res/Ok pbase)
               (match (cells-to-u64 cells (fx+ pos (fx+ cac pac)) csc nil)
                 ((res/Err e) (res/Err e))
                 ((res/Ok rlen)
-                 (match (add-bounded cbase rlen (MAX-I64))
-                   ((res/Err e) (res/Err e))
-                   ((res/Ok cend)
-                    (match (add-bounded pbase rlen (MAX-I64))
-                      ((res/Err e) (res/Err e))
-                      ((res/Ok _pend)
-                       (if (and (fx> rlen 0) (tagged-overlaps-p esp cbase cend seen 0))
-                         (res/Err "ERR_CORRUPT: fdt: overlapping ranges child windows")
-                         (let* ((seen1 (vec-push seen (cons esp (make-fdtrange cbase rlen))))
-                                (sp-ok (if (fx= cac 3) (if (fx< space 0) (fx= c0 0) (fx= esp space)) t))
-                                (base (fdtrange-base rng)) (sz (fdtrange-size rng)))
-                           (if (and sp-ok (fx>= base cbase) (fx<= rend cend))
-                             (if (res/some-p hit)
-                               (res/Err "ERR_CORRUPT: fdt: ambiguous ranges match")
-                               (match (add-bounded pbase (fx- base cbase) (MAX-I64))
-                                 ((res/Err e) (res/Err e))
-                                 ((res/Ok tbase)
-                                  (match (add-bounded tbase sz (MAX-I64))
-                                    ((res/Err e) (res/Err e))
-                                    ((res/Ok _tend)
-                                     (scan-ranges cells next cac pac csc space rng rend seen1
-                                       (res/Some (make-fdtrange tbase sz))))))))
-                             (scan-ranges cells next cac pac csc space rng rend seen1 hit)))))))))))))))))
+                 (if (fx<= rlen 0)
+                   (res/Err "ERR_CORRUPT: fdt: ranges entry has zero length")
+                   (match (add-bounded cbase rlen (MAX-I64))
+                     ((res/Err e) (res/Err e))
+                     ((res/Ok cend)
+                      (match (add-bounded pbase rlen (MAX-I64))
+                        ((res/Err e) (res/Err e))
+                        ((res/Ok _pend)
+                         (if (tagged-overlaps-p esp cbase cend seen 0)
+                           (res/Err "ERR_CORRUPT: fdt: overlapping ranges child windows")
+                           (let* ((seen1 (vec-push seen (cons esp (make-fdtrange cbase rlen))))
+                                  (sp-ok (if (fx= cac 3) (if (fx< space 0) (fx= c0 0) (fx= esp space)) t))
+                                  (base (fdtrange-base rng)) (sz (fdtrange-size rng)))
+                             (if (and sp-ok (fx>= base cbase) (fx< base cend) (fx<= rend cend))
+                               (if (res/some-p hit)
+                                 (res/Err "ERR_CORRUPT: fdt: ambiguous ranges match")
+                                 (match (add-bounded pbase (fx- base cbase) (MAX-I64))
+                                   ((res/Err e) (res/Err e))
+                                   ((res/Ok tbase)
+                                    (match (add-bounded tbase sz (MAX-I64))
+                                      ((res/Err e) (res/Err e))
+                                      ((res/Ok _tend)
+                                       (scan-ranges cells next cac pac csc space rng rend seen1
+                                         (res/Some (cons psp (make-fdtrange tbase sz)))))))))
+                               (scan-ranges cells next cac pac csc space rng rend seen1 hit))))))))))))))))))
 
   ;; Translate a child-bus range of node nd up through all ancestor ranges properties to root space.
   (def fdt-translate-addr ((tree FdtTree) (nd FdtNode) (rng FdtRange)) -> (res/Result FdtRange str)
@@ -664,11 +674,11 @@
           (res/Ok rng)
           (match (translate-one-bus bus (at nodes gid) space rng)
             ((res/Err e) (res/Err e))
-            ((res/Ok rng1) (translate-up nodes gid -1 rng1)))))))
+            ((res/Ok next-pr) (translate-up nodes gid (car next-pr) (cdr next-pr))))))))
 
   ;; Decode and translate every reg entry of node nd into root physical addresses.
   (def fdt-node-reg-translated ((tree FdtTree) (nd FdtNode)) -> (res/Result (vec FdtRange) str)
-    (match (node-reg-tagged tree nd)
+    (match (fdt-node-reg-tagged tree nd)
       ((res/Err e) (res/Err e))
       ((res/Ok raw-regs) (translate-reg-list tree nd raw-regs 0 (vec)))))
 
@@ -677,8 +687,8 @@
         -> (res/Result (vec FdtRange) str)
     (if (fx>= i (len rs))
       (res/Ok acc)
-      (let ((e (at rs i)))
-        (match (translate-up (fdttree-nodes tree) (fdtnode-parent nd) (car e) (cdr e))
+      (let* ((e (at rs i)) (hi (car e)) (sp (if (fx< hi 0) -1 (fxand (fxshr hi 24) 3))))
+        (match (translate-up (fdttree-nodes tree) (fdtnode-parent nd) sp (cdr e))
           ((res/Err e2) (res/Err e2))
           ((res/Ok tr) (translate-reg-list tree nd rs (fx+ i 1) (vec-push acc tr)))))))
 
