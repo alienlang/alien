@@ -999,23 +999,71 @@
   (def- obj-vals ((m (map str js/JsVal)) (ks (list str)) (acc (list js/JsVal))) -> (list js/JsVal)
     (if (null ks) (reverse acc) (obj-vals m (cdr ks) (cons (get m (car ks)) acc))))
 
-  ;; Global natives: Number, String, Boolean, parseInt, parseFloat, isNaN, Array.isArray, Object.keys/values,
-  ;; Date.now (a fixed epoch: the VM has no clock); nil when unsupported.
-  (def- global-call ((key str) (xs (list js/JsVal))) -> (? js/JsVal)
-    (let ((a0 (if (null xs) (js/JUndef) (car xs))))
+  ;; Shallow byte size of a native argument list (for catchable-error fuel charging without walking container DAGs).
+  (def- shallow-list-bytes ((xs (list js/JsVal)) (acc i64)) -> i64
+    (if (null xs)
+      acc
+      (shallow-list-bytes (cdr xs)
+        (+ acc (match (car xs) ((js/JStr s) (+ 8 (len s))) ((js/JArr ys) (+ 16 (* 8 (len ys))))
+                 ((js/JObj m) (+ 16 (* 16 (len m)))) (_ 8))))))
+
+  ;; Check remaining `(fuel, heap)` and return a budgeted native result or uncatchable limit error.
+  (def- budget-result ((v js/JsVal) (df i64) (db i64) (fuel i64) (heap i64)) -> (tuple (res/Result js/JsVal str) i64 i64)
+    (cond
+      ((> df fuel) (vec (res/Err "ERR_VM_FUEL: JS fuel exhausted (uncatchable)") 0 0))
+      ((> db heap) (vec (res/Err "ERR_VM_HEAP_BYTES: JS heap bytes exhausted (uncatchable)") 0 0))
+      (t (vec (res/Ok v) df db))))
+
+  ;; Return a catchable native error charged by shallow argument bytes, or uncatchable fuel exhaustion.
+  (def- budget-err ((e str) (xs (list js/JsVal)) (fuel i64)) -> (tuple (res/Result js/JsVal str) i64 i64)
+    (let ((df (+ 1 (/ (shallow-list-bytes xs 0) 16))))
+      (if (> df fuel)
+        (vec (res/Err "ERR_VM_FUEL: JS fuel exhausted (uncatchable)") 0 0)
+        (vec (res/Err e) df 0))))
+
+  ;; Global natives with exact `(fuel, heap)` budgeting so Object.values shares existing values and Array.isArray /
+  ;; String never walk container DAGs.
+  (def- global-budget-call ((key str) (xs (list js/JsVal)) (fuel i64) (heap i64))
+      -> (tuple (res/Result js/JsVal str) i64 i64)
+    (let* ((a0 (if (null xs) (js/JUndef) (car xs)))
+           (s0-len (match a0 ((js/JStr s) (len s)) (_ 0))))
       (cond
-        ((equal key "Number") (js/JNum (nat-num a0)))
-        ((equal key "String") (js/JStr (if (null xs) "" (js/js-val-to-str a0))))
-        ((equal key "Boolean") (js/JBool (match a0 ((js/JBool b) b) ((js/JNum x) (and (f64= x x) (not (f64= x 0.0))))
-                                           ((js/JStr s) (> (len s) 0)) ((js/JNull) nil) ((js/JUndef) nil) (_ t))))
-        ((equal key "parseFloat") (js/JNum (car (bi/num-prefix (arg-s xs 0) 0 (len (arg-s xs 0))))))
+        ((equal key "Number")
+         (let ((df (+ 1 (/ s0-len 16))))
+           (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
+             (vec (res/Ok (js/JNum (nat-num a0))) df 8))))
+        ((equal key "String")
+         (let* ((o (if (null xs) "" (js/js-val-to-str a0)))
+                (db (match a0 ((js/JStr _) 8) (_ (+ 8 (len o))))))
+           (budget-result (js/JStr o) 1 db fuel heap)))
+        ((equal key "Boolean")
+         (budget-result (js/JBool (match a0 ((js/JBool b) b) ((js/JNum x) (and (f64= x x) (not (f64= x 0.0))))
+                                    ((js/JStr s) (> (len s) 0)) ((js/JNull) nil) ((js/JUndef) nil) (_ t)))
+                        1 8 fuel heap))
+        ((equal key "parseFloat")
+         (let* ((s (arg-s xs 0)) (df (+ 1 (/ (len s) 16))))
+           (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
+             (vec (res/Ok (js/JNum (car (bi/num-prefix s 0 (len s))))) df 8))))
         ((equal key "parseInt")
-         (let ((x (car (bi/num-prefix (arg-s xs 0) 0 (len (arg-s xs 0)))))) (js/JNum (if (f64< x 0.0) (bi/nat-ceil x) (bi/nat-floor x)))))
-        ((equal key "isNaN") (js/JBool (let ((x (nat-num a0))) (not (f64= x x)))))
-        ((equal key "Array.isArray") (js/JBool (match a0 ((js/JArr _) t) (_ nil))))
-        ((equal key "Object.values") (js/JArr (apply vec (match a0 ((js/JObj m) (obj-vals m (map-keys m) nil)) (_ nil)))))
-        ((equal key "Date.now") (js/JNum 1700000000000.0))
-        (t nil))))
+         (let* ((s (arg-s xs 0)) (df (+ 1 (/ (len s) 16))))
+           (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
+             (let ((x (car (bi/num-prefix s 0 (len s)))))
+               (vec (res/Ok (js/JNum (if (f64< x 0.0) (bi/nat-ceil x) (bi/nat-floor x)))) df 8)))))
+        ((equal key "isNaN")
+         (let ((df (+ 1 (/ s0-len 16))))
+           (if (or (> df fuel) (> 8 heap)) (budget-result (js/JUndef) df 8 fuel heap)
+             (vec (res/Ok (js/JBool (let ((x (nat-num a0))) (not (f64= x x))))) df 8))))
+        ((equal key "Array.isArray")
+         (budget-result (js/JBool (match a0 ((js/JArr _) t) (_ nil))) 1 8 fuel heap))
+        ((equal key "Object.values")
+         (let* ((n (match a0 ((js/JObj m) (len m)) (_ 0)))
+                (df (+ 1 n)) (db (+ 16 (* 16 n))))
+           (if (or (> df fuel) (> db heap))
+             (budget-result (js/JUndef) df db fuel heap)
+             (let ((vs (match a0 ((js/JObj m) (obj-vals m (map-keys m) nil)) (_ nil))))
+               (vec (res/Ok (js/JArr (apply vec vs))) df db)))))
+        ((equal key "Date.now") (budget-result (js/JNum 1700000000000.0) 1 8 fuel heap))
+        (t (budget-err (cat "TypeError: " key " failed or is unsupported") xs fuel)))))
 
   ;; One JSON value at i0 (nesting depth d <= 16): (value . end).
   (def- jp-value ((s str) (i0 i64) (n i64) (d i64)) -> (res/Result (pair js/JsVal i64) str)
@@ -1240,22 +1288,29 @@
   (def js-val-to-source ((v js/JsVal)) -> str
     (let ((out (strbuf-to-str (ser-go v 0 t 1048576 (strbuf-new 64))))) (if (> (len out) 1048576) "undefined" out)))
 
-  ;; Dispatch shallow Math and global natives; JSON uses the separate budgeted native path.
-  (def- native-call ((key str) (xs (list js/JsVal))) -> (res/Result js/JsVal str)
+  ;; Dispatch budgeted Math and global natives; JSON uses its own preflighted budgeted native path.
+  (def- native-budget-call ((key str) (xs (list js/JsVal)) (fuel i64) (heap i64))
+      -> (tuple (res/Result js/JsVal str) i64 i64)
     (let* ((dot (string-find key "." 0))
            (ns (if (< dot 0) key (sub key 0 dot)))
-           (m (if (< dot 0) "" (sub key (+ dot 1) (len key))))
-           (v (cond
-                ((equal ns "Math") (math-call m xs))
-                (t (global-call key xs)))))
-      (if (null v) (res/Err (cat "TypeError: " key " failed or is unsupported")) (res/Ok v))))
+           (m (if (< dot 0) "" (sub key (+ dot 1) (len key)))))
+      (if (equal ns "Math")
+        (let ((df (+ 1 (len xs))))
+          (if (or (> df fuel) (> 8 heap))
+            (budget-result (js/JUndef) df 8 fuel heap)
+            (let ((v (math-call m xs)))
+              (if (null v) (budget-err (cat "TypeError: " key " failed or is unsupported") xs fuel)
+                (vec (res/Ok v) df 8)))))
+        (global-budget-call key xs fuel heap))))
 
-  ;; JNative value bound to a native key.
+  ;; JBudgetNative (or Object.keys JNative) value bound to a native key.
   (def- native ((key str)) -> js/JsVal
     (cond ((equal key "Object.keys") (js/JNative js/js-object-keys))
           ((equal key "JSON.parse") (js/JBudgetNative json-parse-native))
           ((equal key "JSON.stringify") (js/JBudgetNative json-stringify-native))
-          (t (js/JNative (lambda ((xs (list js/JsVal))) -> (res/Result js/JsVal str) (native-call key xs))))))
+          (t (js/JBudgetNative (lambda ((xs (list js/JsVal)) (fuel i64) (heap i64))
+                                 -> (tuple (res/Result js/JsVal str) i64 i64)
+                                 (native-budget-call key xs fuel heap))))))
 
   ;; Namespace object {m: native("ns.m"), ...} plus constant members.
   (def- ns-obj ((ns str) (ms (list str)) (acc (map str js/JsVal))) -> js/JsVal
@@ -1405,23 +1460,25 @@
   ;; `for (let x of e) {` / `for (k in e) {` header at i (just after `for`) rewritten into an indexed loop over e (or
   ;; Object.keys(e)) binding x first in the body: (header . index after the `{`), or ("" . -1) when not that form.
   (def- forof-head ((s str) (i i64) (n i64) (k i64) (dp i64)) -> (pair str i64)
-    (let* ((j (skip-wsc s i n))
-           (j2 (skip-wsc s (+ j 1) n))
-           (w1 (sub s j2 (word-end s j2 n)))
-           (decl? (or (equal w1 "let") (equal w1 "const") (equal w1 "var")))
-           (j3 (if decl? (skip-wsc s (+ j2 (len w1)) n) j2))
-           (nm (sub s j3 (word-end s j3 n)))
-           (j4 (skip-wsc s (+ j3 (len nm)) n))
-           (kw (sub s j4 (word-end s j4 n)))
-           (pe (if (and (< j n) (= (byte s j) 40)) (subst-end-paren s (+ j 1) n 0 dp) -1))
-           (bi (if (< pe 0) n (skip-wsc s (+ pe 1) n))))
-      (if (or (= (len nm) 0) (not (or (equal kw "of") (equal kw "in"))) (< pe 0) (>= bi n) (not (= (byte s bi) 123)))
+    (let ((j (skip-wsc s i n)))
+      (if (or (>= j n) (not (= (byte s j) 40)))
         (cons "" -1)
-        (let* ((ks (str k)) (iv (cat "__i" ks)) (av (cat "__a" ks))
-               (ex (rw-src (sub s (+ j4 2) pe) (+ dp 1)))
-               (coll (if (equal kw "in") (cat "Object.keys(" ex ")") (cat "(" ex ")"))))
-          (cons (cat "for (var " iv " = 0, " av " = " coll "; " iv " < " av ".length; " iv "++) { var " nm " = " av "[" iv "];")
-                (+ bi 1))))))
+        (let* ((j2 (skip-wsc s (+ j 1) n))
+               (w1 (sub s j2 (word-end s j2 n)))
+               (decl? (or (equal w1 "let") (equal w1 "const") (equal w1 "var")))
+               (j3 (if decl? (skip-wsc s (+ j2 (len w1)) n) j2))
+               (nm (sub s j3 (word-end s j3 n)))
+               (j4 (skip-wsc s (+ j3 (len nm)) n))
+               (kw (sub s j4 (word-end s j4 n)))
+               (pe (subst-end-paren s (+ j 1) n 0 dp))
+               (bi (if (< pe 0) n (skip-wsc s (+ pe 1) n))))
+          (if (or (= (len nm) 0) (not (or (equal kw "of") (equal kw "in"))) (< pe 0) (>= bi n) (not (= (byte s bi) 123)))
+            (cons "" -1)
+            (let* ((ks (str k)) (iv (cat "__i" ks)) (av (cat "__a" ks))
+                   (ex (rw-src (sub s (+ j4 2) pe) (+ dp 1)))
+                   (coll (if (equal kw "in") (cat "Object.keys(" ex ")") (cat "(" ex ")"))))
+              (cons (cat "for (var " iv " = 0, " av " = " coll "; " iv " < " av ".length; " iv "++) { var " nm " = " av "[" iv "];")
+                    (+ bi 1))))))))
 
   ;; Index of the `)` closing the parenthesis opened before i (strings and templates skipped), or -1.
   (def- subst-end-paren ((s str) (i i64) (n i64) (d i64) (dp i64)) -> i64
@@ -1575,8 +1632,18 @@
     (let ((vars (js/jsrealm-vars realm)) (ls (js/jsrealm-listeners realm)))
       (snap-ls ls (map-keys ls) (snap-vars vars (map-keys vars) (map)))))
 
-  ;; Restore snapshot entries into r: variables are re-evaluated from source (a failing entry is dropped), listener
-  ;; handlers are re-registered in index order.
+  ;; Parse a non-empty unsigned decimal integer in s[i, n) (capped at 1000000), or -1 on invalid bytes.
+  (def- parse-uint-strict ((s str) (i i64) (n i64) (acc i64)) -> i64
+    (if (>= i n)
+      acc
+      (let ((b (byte s i)))
+        (if (bi/fg-dig? b)
+          (let ((nxt (+ (* acc 10) (- b 48))))
+            (parse-uint-strict s (+ i 1) n (if (> nxt 1000000) 1000000 nxt)))
+          -1))))
+
+  ;; Restore snapshot entries into r: variables are re-evaluated from source (internal leading-space and forbidden
+  ;; keys skipped, failing entries dropped), listener handlers are re-registered in index order.
   (def- restore-go ((snap (map str str)) (ks (list str)) (r js/JsRealm) (ls (map str (list str))) (lims lim/BrowserLimits))
       -> js/JsRealm
     (if (null ks)
@@ -1584,18 +1651,24 @@
       (let* ((k (car ks)) (src (get snap k)))
         (cond
           ((and (> (len k) 2) (equal (sub k 0 2) "v:"))
-           (match (js/js-exec-source (cat "(" src ")") r lims)
-             ((res/Ok pr)
-              (let ((r1 (cdr pr)))
-                (restore-go snap (cdr ks)
-                  (js/make-jsrealm (put (js/jsrealm-vars r1) (sub k 2 (len k)) (car pr)) (js/jsrealm-dom r1) (js/jsrealm-logs r1)
-                    (js/jsrealm-effects r1) (js/jsrealm-fuel-used r1) (js/jsrealm-heap-bytes r1) (js/jsrealm-dom-mutations r1)
-                    (js/jsrealm-listeners r1))
-                  ls lims)))
-             ((res/Err _) (restore-go snap (cdr ks) r ls lims))))
+           (let ((vn (sub k 2 (len k))))
+             (if (or (= (len vn) 0) (<= (byte vn 0) 32) (equal vn "__proto__") (equal vn "constructor") (equal vn "prototype"))
+               (restore-go snap (cdr ks) r ls lims)
+               (match (js/js-exec-source (cat "(" src ")") r lims)
+                 ((res/Ok pr)
+                  (let ((r1 (cdr pr)))
+                    (restore-go snap (cdr ks)
+                      (js/make-jsrealm (put (js/jsrealm-vars r1) vn (car pr)) (js/jsrealm-dom r1) (js/jsrealm-logs r1)
+                        (js/jsrealm-effects r1) (js/jsrealm-fuel-used r1) (js/jsrealm-heap-bytes r1) (js/jsrealm-dom-mutations r1)
+                        (js/jsrealm-listeners r1))
+                      ls lims)))
+                 ((res/Err _) (restore-go snap (cdr ks) r ls lims))))))
           ((and (> (len k) 2) (equal (sub k 0 2) "l:"))
-           (let* ((c (string-find k ":" 2)) (lk (if (< c 0) "" (sub k (+ c 1) (len k)))))
-             (restore-go snap (cdr ks) r (if (equal lk "") ls (put ls lk (insert-h (get-or ls lk nil) (l-idx (int (sub k 2 c))) src))) lims)))
+           (let* ((c (string-find k ":" 2))
+                  (lk (if (< c 0) "" (sub k (+ c 1) (len k))))
+                  (idx (if (or (< c 0) (<= c 2)) -1 (parse-uint-strict k 2 c 0))))
+             (restore-go snap (cdr ks) r
+               (if (or (equal lk "") (< idx 0)) ls (put ls lk (insert-h (get-or ls lk nil) (l-idx idx) src))) lims)))
           (t (restore-go snap (cdr ks) r ls lims))))))
 
   ;; Listener index of a snapshot key field (10000-offset fixed-width form, or a legacy plain index).

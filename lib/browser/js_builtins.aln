@@ -13,7 +13,7 @@
           member-dot? member-args function-end
           fg-dig? fg-ws? fg-skip-ws fg-trim num-prefix nat-floor nat-ceil nat-pow jp-str jp-ws jp-number jp-slots quote-go
           template-end template-piece-end substitution-end decode-template template-check-work repeat-count-valid?
-          StringResult Text Texts Count Flag Oversize string-method number-method relative-index)
+          StringResult Text Texts Count Flag ScanFlag Oversize string-method number-method relative-index bounded-index)
 
   ;; True when x is finite with magnitude below 2^53, so `(int x)` (truncating toward zero) is exact and cannot raise:
   ;; f64->int refuses NaN, infinities and values past the 64-bit range, which a 20-digit literal or 1e300 * 10 reach.
@@ -583,6 +583,10 @@
     (let ((pp (parse-params toks (+ pos 1) nil)))
       (and (>= (cdr pp) 0) (equal (tok-sym toks (cdr pp)) "=>"))))
 
+  ;; True when s[i, e) contains at least one ASCII digit.
+  (def- has-digit? ((s str) (i i64) (e i64)) -> bool
+    (cond ((>= i e) nil) ((jdigit? (byte s i)) t) (t (has-digit? s (+ i 1) e))))
+
   ;; Leading decimal number of s after optional whitespace and sign (`parseFloat` semantics), or NaN.
   (def str-to-num ((s0 str)) -> f64
     (let* ((n (len s0))
@@ -590,7 +594,7 @@
            (neg (and (< i0 n) (= (byte s0 i0) 45)))
            (i (if (and (< i0 n) (or (= (byte s0 i0) 45) (= (byte s0 i0) 43))) (+ i0 1) i0))
            (e (scan-num s0 i n)))
-      (if (= e i)
+      (if (or (= e i) (not (has-digit? s0 i e)))
         (if (= i0 n) 0.0 (f64/ 0.0 0.0))
         (let ((x (parse-js-num (sub s0 i e)))) (if neg (f64- 0.0 x) x)))))
 
@@ -712,15 +716,16 @@
         (equal vl "clearTimeout") (equal vl "clearInterval") (equal vl "requestAnimationFrame")
         (equal vl "addEventListener") (equal vl "window") (equal vl "globalThis")))
 
-  ;; End of an if/else body at i: a block, an if/else chain, or a single statement.
+  ;; End of an if/else body at i: a block, an if/else chain, or a single statement; -1 if a `{` block is unterminated.
   (def body-end ((toks (vec JTok)) (i i64)) -> i64
     (cond
       ((tok-punc? toks i "{") (skip-block toks (+ i 1) 1))
       ((tok-id? toks i "if")
-       (let ((e1 (body-end toks (paren-end toks (+ i 1))))) (if (tok-id? toks e1 "else") (body-end toks (+ e1 1)) e1)))
+       (let ((e1 (body-end toks (paren-end toks (+ i 1)))))
+         (if (and (>= e1 0) (tok-id? toks e1 "else")) (body-end toks (+ e1 1)) e1)))
       (t (generic-end toks i i 0))))
 
-  ;; Scan a block; only punctuation braces nest. Set checked for function bodies that must close before EOF.
+  ;; Scan a block; only punctuation braces nest. Set checked to return -1 on missing close brace before EOF.
   (def- block-end ((toks (vec JTok)) (pos i64) (depth i64) (checked bool)) -> i64
     (let* ((tk (tok-at toks pos)) (v (if (equal (jtok-kind tk) "punc") (jtok-val tk) "")))
       (cond ((equal (jtok-kind tk) "eof") (if checked -1 pos))
@@ -728,8 +733,8 @@
             ((equal v "}") (if (= depth 1) (+ pos 1) (block-end toks (+ pos 1) (- depth 1) checked)))
             (t (block-end toks (+ pos 1) depth checked)))))
 
-  ;; Skip a block in an untaken branch, or stop at EOF.
-  (def skip-block ((toks (vec JTok)) (pos i64) (depth i64)) -> i64 (block-end toks pos depth nil))
+  ;; Skip a balanced `{ ... }` block, returning -1 when EOF is reached before its matching `}` closes.
+  (def skip-block ((toks (vec JTok)) (pos i64) (depth i64)) -> i64 (block-end toks pos depth t))
 
   ;; End of a complete braced function body, or -1 on missing close brace.
   (def function-end ((toks (vec JTok)) (pos i64)) -> i64 (block-end toks pos 1 t))
@@ -925,10 +930,10 @@
     (or (null x) (not (f64= x x)) (and (f64> x -1.0) (not (f64> x 1.7976931348623157e308)))))
 
   ;; String methods return typed primitives without depending on JsVal's nominal identity.
-  (data StringResult (Text (v str)) (Texts (vs (list str))) (Count (n i64)) (Flag (b bool)) (Oversize))
+  (data StringResult (Text (v str)) (Texts (vs (list str))) (Count (n i64)) (Flag (b bool)) (ScanFlag (b bool) (sc i64)) (Oversize))
 
   ;; Truncate and bound a numeric offset before any f64-to-i64 conversion.
-  (def- bounded-index ((x (? f64)) (fallback i64) (lo i64) (hi i64)) -> i64
+  (def bounded-index ((x (? f64)) (fallback i64) (lo i64) (hi i64)) -> i64
     (cond ((null x) fallback) ((not (f64= x x)) 0)
           ((f64< x (f64 lo)) lo) ((f64> x (f64 hi)) hi) (t (int x))))
 
@@ -948,8 +953,10 @@
         ((equal m "toLowerCase") (Text (bytes-ascii-downcase s)))
         ((equal m "toUpperCase") (Text (bytes-ascii-upcase s)))
         ((or (equal m "includes") (equal m "indexOf"))
-         (let* ((i (bounded-index x1 0 0 n)) (hit (if (equal a0 "") i (string-find s a0 i))))
-           (if (equal m "includes") (Flag (>= hit 0)) (Count hit))))
+         (let* ((i (bounded-index x1 0 0 n))
+                (hit (if (equal a0 "") i (string-find s a0 i)))
+                (sc (if (>= hit 0) (+ (- hit i) (len a0)) (- n i))))
+           (if (equal m "includes") (ScanFlag (>= hit 0) sc) (Count hit))))
         ((equal m "startsWith")
          (let ((i (bounded-index x1 0 0 n))) (Flag (and (<= (len a0) (- n i)) (string-eq-at s i a0)))))
         ((equal m "endsWith")
@@ -966,7 +973,7 @@
          (let ((limit (bounded-index x1 4096 0 4096)))
            (Texts (cond ((= limit 0) nil) (missing0 (list s)) (t (js-split s a0 0 nil limit))))))
         ((or (equal m "replace") (equal m "replaceAll"))
-         (let ((o (str-replace s a0 a1 (equal m "replaceAll") 65536))) (if (null o) (Oversize) (Text o))))
+         (let ((o (str-replace s a0 a1 (equal m "replaceAll") (+ n 65536)))) (if (null o) (Oversize) (Text o))))
         ((equal m "repeat")
          (cond ((not (repeat-count-valid? x0)) nil)
                ((or (= n 0) (null x0) (not (f64= x0 x0)) (f64< x0 1.0)) (Text ""))
