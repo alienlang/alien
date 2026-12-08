@@ -3181,6 +3181,7 @@ func xaStaticFixExprP(expr any, pfix any, funs any) any {
 							"bytes-scan-atom",
 							"bytes-find-byte",
 							"bytes-crc32c",
+							"bytes-find-html-special",
 							"slice-len",
 							"slice-ref",
 							"f64-vec-len",

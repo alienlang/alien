@@ -1453,14 +1453,17 @@ function xaBeX64PeepRtSvP(lbl) {
                                     (
                                       al_equal(lbl, "rt_b_bytes_skip_ws") ||
                                       (
-                                        al_equal(lbl, "rt_b_bytes_scan_atom") ||
+                                        al_equal(lbl, "rt_b_bytes_find_html_special") ||
                                         (
-                                          al_equal(lbl, "rt_b_bytes_find_byte") ||
+                                          al_equal(lbl, "rt_b_bytes_scan_atom") ||
                                           (
-                                            al_equal(lbl, "rt_b_map_get") ||
+                                            al_equal(lbl, "rt_b_bytes_find_byte") ||
                                             (
-                                              al_equal(lbl, "rt_b_map_put") ||
-                                              (al_equal(lbl, "rt_b_reverse") || al_equal(lbl, "rt_b_substring"))
+                                              al_equal(lbl, "rt_b_map_get") ||
+                                              (
+                                                al_equal(lbl, "rt_b_map_put") ||
+                                                (al_equal(lbl, "rt_b_reverse") || al_equal(lbl, "rt_b_substring"))
+                                              )
                                             )
                                           )
                                         )

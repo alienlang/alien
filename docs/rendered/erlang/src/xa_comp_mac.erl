@@ -823,29 +823,32 @@ xa_builtin_info_b(Name) ->
                                                     true -> [3, "rt_b_bytes_find_byte", "rt_clo_bytes_find_byte"];
                                                     false -> case (Name =:= "bytes-find-non-ascii") of
                                                         true -> [2, "rt_b_bytes_find_non_ascii", "rt_clo_bytes_find_non_ascii"];
-                                                        false -> case (Name =:= "bytes-find-byte-in") of
-                                                            true -> [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
-                                                            false -> case (Name =:= "bytes-find-json-special") of
-                                                                true -> [3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
-                                                                false -> case (Name =:= "bytes-skip-json-ws") of
-                                                                    true -> [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
-                                                                    false -> case (Name =:= "bytes-span-eq") of
-                                                                        true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
-                                                                        false -> case (Name =:= "bytes-crc32c") of
-                                                                            true -> [3, "rt_b_bytes_crc32c", "rt_clo_bytes_crc32c"];
-                                                                            false -> case (Name =:= "bytes-to-i64-vec") of
-                                                                                true -> [3, "rt_b_bytes_to_i64_vec", "rt_clo_bytes_to_i64_vec"];
-                                                                                false -> case (Name =:= "bytes-to-f64-vec") of
-                                                                                    true -> [3, "rt_b_bytes_to_f64_vec", "rt_clo_bytes_to_f64_vec"];
-                                                                                    false -> case (Name =:= "bytes-to-i32-vec") of
-                                                                                        true -> [3, "rt_b_bytes_to_i32_vec", "rt_clo_bytes_to_i32_vec"];
-                                                                                        false -> case (Name =:= "bytes-to-f32-vec") of
-                                                                                            true -> [3, "rt_b_bytes_to_f32_vec", "rt_clo_bytes_to_f32_vec"];
-                                                                                            false -> case (Name =:= "bytes-from-tvec") of
-                                                                                                true -> [3, "rt_b_bytes_from_tvec", "rt_clo_bytes_from_tvec"];
-                                                                                                false -> case (Name =:= "bytes-i64-at") of
-                                                                                                    true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
-                                                                                                    false -> xa_word_builtin_info(Name)
+                                                        false -> case (Name =:= "bytes-find-html-special") of
+                                                            true -> [2, "rt_b_bytes_find_html_special", "rt_clo_bytes_find_html_special"];
+                                                            false -> case (Name =:= "bytes-find-byte-in") of
+                                                                true -> [4, "rt_b_bytes_find_byte_in", "rt_clo_bytes_find_byte_in"];
+                                                                false -> case (Name =:= "bytes-find-json-special") of
+                                                                    true -> [3, "rt_b_bytes_find_json_special", "rt_clo_bytes_find_json_special"];
+                                                                    false -> case (Name =:= "bytes-skip-json-ws") of
+                                                                        true -> [3, "rt_b_bytes_skip_json_ws", "rt_clo_bytes_skip_json_ws"];
+                                                                        false -> case (Name =:= "bytes-span-eq") of
+                                                                            true -> [3, "rt_b_string_eq_at", "rt_clo_string_eq_at"];
+                                                                            false -> case (Name =:= "bytes-crc32c") of
+                                                                                true -> [3, "rt_b_bytes_crc32c", "rt_clo_bytes_crc32c"];
+                                                                                false -> case (Name =:= "bytes-to-i64-vec") of
+                                                                                    true -> [3, "rt_b_bytes_to_i64_vec", "rt_clo_bytes_to_i64_vec"];
+                                                                                    false -> case (Name =:= "bytes-to-f64-vec") of
+                                                                                        true -> [3, "rt_b_bytes_to_f64_vec", "rt_clo_bytes_to_f64_vec"];
+                                                                                        false -> case (Name =:= "bytes-to-i32-vec") of
+                                                                                            true -> [3, "rt_b_bytes_to_i32_vec", "rt_clo_bytes_to_i32_vec"];
+                                                                                            false -> case (Name =:= "bytes-to-f32-vec") of
+                                                                                                true -> [3, "rt_b_bytes_to_f32_vec", "rt_clo_bytes_to_f32_vec"];
+                                                                                                false -> case (Name =:= "bytes-from-tvec") of
+                                                                                                    true -> [3, "rt_b_bytes_from_tvec", "rt_clo_bytes_from_tvec"];
+                                                                                                    false -> case (Name =:= "bytes-i64-at") of
+                                                                                                        true -> [2, "rt_b_bytes_i64_at", "rt_clo_bytes_i64_at"];
+                                                                                                        false -> xa_word_builtin_info(Name)
+                                                                                                    end
                                                                                                 end
                                                                                             end
                                                                                         end
@@ -4293,7 +4296,7 @@ xa_typ_builtin_ret_fix(Hname, Argc) ->
                 true -> case (al_truthy(xa_word_pure2_p(Hname)) orelse
                     al_truthy(xa_str_in(
                         Hname,
-                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"]
+                        ["fx-", "fx+", "fx*", "fx/", "fxmod", "fxand", "fxor", "fxxor", "fxshl", "fxshr", "char-code-at", "byte", "bytes-skip-ws", "bytes-scan-atom", "bytes-find-html-special", "slice-ref", "i32-vec-ref", "u8-vec-ref", "i64-vec-count-distinct-sel", "ffi-ptr-add", "ffi-read-i64", "ffi-read-i64-fx", "ffi-read-i32", "ffi-read-u32", "ffi-read-u32-be", "ffi-read-u8", "ffi-zeroize!"]
                     ))) of
                     true -> 1;
                     false -> 0

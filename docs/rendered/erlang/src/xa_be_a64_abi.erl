@@ -182,6 +182,7 @@ xa_be_a64_rt_nogc_p(RtName) ->
                 22 -> (RtName =:= "rt_sha256_blocks_shani");
                 24 -> (RtName =:= "rt_arena_unwind_to_depth");
                 25 -> (RtName =:= "rt_b_bytes_find_non_ascii");
+                28 -> (RtName =:= "rt_b_bytes_find_html_special");
                 _ -> nil
             end
     end.
@@ -617,6 +618,10 @@ xa_be_a64_rt_fixed_arity_1_g2(RtName) ->
         end;
         27 -> case (RtName =:= "rt_b_unix_read_line_bounded") of
             true -> 3;
+            false -> -1
+        end;
+        28 -> case (RtName =:= "rt_b_bytes_find_html_special") of
+            true -> 2;
             false -> -1
         end;
         _ -> -1

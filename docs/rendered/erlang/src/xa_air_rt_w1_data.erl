@@ -726,7 +726,7 @@ xa_air_rt_w1d_data() ->
         [data, "rt_d_fmt_esc_cr", "string", "\\r"],
         [data, "rt_d_w1d_io", "string", "File I/O error\n"]
     ],
-    [EmptyMapRaw | [ByteStrs | [ShaH0 | [ShaK | [ShaK64 | [LutWs | [LutDelim | [SimdWs | [SimdHmask | [SimdDelim | [SimdAtomK | [Bit32 | [HmacConsts | [Crc32cS8 | al_cons(Mask8Idx, xa_append_fast(Strs, xa_air_rt_w1d_aead_data()))]]]]]]]]]]]]]].
+    [EmptyMapRaw | [ByteStrs | [ShaH0 | [ShaK | [ShaK64 | [LutWs | [LutDelim | [SimdWs | [SimdHmask | [SimdDelim | [SimdAtomK | [Bit32 | [HmacConsts | [Crc32cS8 | al_cons(Mask8Idx, xa_append_fast(Strs, xa_append_fast(xa_air_rt_w1d_html_data(), xa_air_rt_w1d_aead_data())))]]]]]]]]]]]]]].
 
 %% Part 1 of the Group A helper routine bundle assembled by xa-air-rt-w1d-helper-routines:
 %% `rt_err_not_map` .. `rt_w1d_err_len_type_val` (28 routines), verbatim in template order.
@@ -6116,11 +6116,12 @@ xa_air_rt_w1d_routines() ->
     _Th7 = xa_append_fast(xa_air_rt_w1d_u8_2d_routines(), _Th6),
     _Th8 = xa_append_fast(xa_air_rt_w1d_x64_simd_routines(), _Th7),
     _Th9 = xa_append_fast(xa_air_rt_w1d_bytes_routines(), _Th8),
-    _Th10 = xa_append_fast(xa_air_rt_w1d_beam(), _Th9),
-    _Th11 = xa_append_fast(xa_air_rt_w1d_rng(), _Th10),
-    _Th12 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th11),
-    _Th13 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th12),
-    xa_append_fast(xa_air_rt_w1d_aead_routines(), _Th13).
+    _Th10 = xa_append_fast(xa_air_rt_w1d_html_scan_routines(), _Th9),
+    _Th11 = xa_append_fast(xa_air_rt_w1d_beam(), _Th10),
+    _Th12 = xa_append_fast(xa_air_rt_w1d_rng(), _Th11),
+    _Th13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _Th12),
+    _Th14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _Th13),
+    xa_append_fast(xa_air_rt_w1d_aead_routines(), _Th14).
 
 %% Alien semantics helpers
 

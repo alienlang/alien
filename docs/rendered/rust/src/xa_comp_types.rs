@@ -1758,7 +1758,8 @@ pub fn xa_typ_builtin_arg_type(hn: Val, argc: Val, idx: Val) -> Val {
                         }
                     }
                 } else if (((argc == 4) && (hn == "bytes-find-byte-in")) ||
-                    ((argc == 3) && al_truthy(&(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws"))))) {
+                    ((argc == 3) && al_truthy(&(xa_str_in(hn, "bytes-find-json-special", "bytes-skip-json-ws")))) ||
+                    ((argc == 2) && (hn == "bytes-find-html-special"))) {
                     if (idx == 0) {
                         "str"
                     } else {

@@ -404,6 +404,7 @@
              (= (e val) (h.clo.new (sym ffi-memcpy)))
              (= (f val) (h.clo.new (sym u8-vec-copy-str-2d)))
              (= (g val) (h.clo.new (sym u8-vec-blit-2d)))
+             (= (h val) (h.clo.new (sym bytes-find-html-special)))
              (ret a)))))
     ;; R61 MED-1 positive controls: non-address proven fixnum index through lea-sib scale 3 and shl 3 stays valid.
     (xav-amir-pos "air-mir-pos-r61-leasib-scale3-fx" "xfn_n3r61_pos_1" 2 t

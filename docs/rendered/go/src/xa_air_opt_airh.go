@@ -524,6 +524,7 @@ func xaAirOptHRtProvenFact(rtn any) any {
 		alEqual(rtn, "rt_b_bytes_skip_json_ws") ||
 		alEqual(rtn, "rt_b_bytes_find_byte_in") ||
 		alEqual(rtn, "rt_b_bytes_find_non_ascii") ||
+		alEqual(rtn, "rt_b_bytes_find_html_special") ||
 		alEqual(rtn, "rt_ffi_read_u8") ||
 		alEqual(rtn, "rt_ffi_read_i64_fx") ||
 		alEqual(rtn, "rt_ffi_read_i32") ||

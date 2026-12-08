@@ -2372,7 +2372,8 @@ def xa_o2_cse_bi2_p(hn, args, rtenv, mset, ctxinfo):
                 "bytes-skip-ws",
                 "bytes-scan-atom",
                 "bytes-u32-at",
-                "bytes-crc32c"
+                "bytes-crc32c",
+                "bytes-find-html-special"
             )
         )
 

@@ -1364,6 +1364,7 @@ function xalUnmodeledBytesP(op: string): boolean {
                 switch (op) {
                   case sym("u8-vec-copy-str-2d"):
                   case sym("u8-vec-blit-2d"):
+                  case sym("bytes-find-html-special"):
                   case sym("bytes-f64-at"):
                   case sym("bytes-f32-at"):
                   case sym("bytes-f64be-at"):

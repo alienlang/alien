@@ -3537,6 +3537,8 @@ func xaireByteOp(key string) any {
 		return []any{"rt_b_bytes_find_byte", 3, alSym("find")}
 	case "bytes-find-non-ascii", "rt_b_bytes_find_non_ascii":
 		return []any{"rt_b_bytes_find_non_ascii", 2, alSym("non-ascii")}
+	case "bytes-find-html-special", "rt_b_bytes_find_html_special":
+		return []any{"rt_b_bytes_find_html_special", 2, alSym("html")}
 	case "bytes-find-byte-in", "rt_b_bytes_find_byte_in":
 		return []any{"rt_b_bytes_find_byte_in", 4, alSym("find-in")}
 	case "bytes-find-json-special", "rt_b_bytes_find_json_special":
@@ -3626,6 +3628,8 @@ func xaireByteIndexed(op AlSym, width any, text string, args XaaeAnyList, dgen X
 		return alValues(true, []any{bytesSkipWs(text, i)})
 	} else if alEq(op, alSym("atom")) {
 		return alValues(true, []any{bytesScanAtom(text, i)})
+	} else if alEq(op, alSym("html")) {
+		return alValues(true, []any{bytesFindHtmlSpecial(text, i)})
 	} else if alEq(op, alSym("non-ascii")) {
 		if ((i < 0) || (i > alLen(text))) {
 			return alValues(nil, []any{alSym("trap"), "bounds", "Index out of bounds"})

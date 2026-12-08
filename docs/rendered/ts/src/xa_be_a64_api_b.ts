@@ -4952,58 +4952,61 @@ export function xaBeA64AstSvBuiltinP(bn: unknown): unknown {
                                                                                                                                         (
                                                                                                                                           al_equal(bn, "bytes-find-byte") ||
                                                                                                                                           (
-                                                                                                                                            al_equal(bn, "str-range-to-sym") ||
+                                                                                                                                            al_equal(bn, "bytes-find-html-special") ||
                                                                                                                                             (
-                                                                                                                                              al_equal(bn, "str-range-to-str") ||
+                                                                                                                                              al_equal(bn, "str-range-to-sym") ||
                                                                                                                                               (
-                                                                                                                                                al_equal(bn, "slice") ||
+                                                                                                                                                al_equal(bn, "str-range-to-str") ||
                                                                                                                                                 (
-                                                                                                                                                  al_equal(bn, "vec-ref") ||
+                                                                                                                                                  al_equal(bn, "slice") ||
                                                                                                                                                   (
-                                                                                                                                                    al_equal(bn, "vec-len") ||
+                                                                                                                                                    al_equal(bn, "vec-ref") ||
                                                                                                                                                     (
-                                                                                                                                                      al_equal(bn, "map") ||
+                                                                                                                                                      al_equal(bn, "vec-len") ||
                                                                                                                                                       (
-                                                                                                                                                        al_equal(bn, "make-map") ||
+                                                                                                                                                        al_equal(bn, "map") ||
                                                                                                                                                         (
-                                                                                                                                                          al_equal(bn, "map-get") ||
+                                                                                                                                                          al_equal(bn, "make-map") ||
                                                                                                                                                           (
-                                                                                                                                                            al_equal(bn, "map-put") ||
+                                                                                                                                                            al_equal(bn, "map-get") ||
                                                                                                                                                             (
-                                                                                                                                                              al_equal(bn, "map-get-or") ||
+                                                                                                                                                              al_equal(bn, "map-put") ||
                                                                                                                                                               (
-                                                                                                                                                                al_equal(bn, "map-has") ||
+                                                                                                                                                                al_equal(bn, "map-get-or") ||
                                                                                                                                                                 (
-                                                                                                                                                                  al_equal(bn, "map-del") ||
+                                                                                                                                                                  al_equal(bn, "map-has") ||
                                                                                                                                                                   (
-                                                                                                                                                                    al_equal(bn, "map-keys") ||
+                                                                                                                                                                    al_equal(bn, "map-del") ||
                                                                                                                                                                     (
-                                                                                                                                                                      al_equal(bn, "map-len") ||
+                                                                                                                                                                      al_equal(bn, "map-keys") ||
                                                                                                                                                                       (
-                                                                                                                                                                        al_equal(bn, "int") ||
+                                                                                                                                                                        al_equal(bn, "map-len") ||
                                                                                                                                                                         (
-                                                                                                                                                                          al_equal(bn, "str") ||
+                                                                                                                                                                          al_equal(bn, "int") ||
                                                                                                                                                                           (
-                                                                                                                                                                            al_equal(bn, "sym") ||
+                                                                                                                                                                            al_equal(bn, "str") ||
                                                                                                                                                                             (
-                                                                                                                                                                              al_equal(bn, "format-sexp") ||
+                                                                                                                                                                              al_equal(bn, "sym") ||
                                                                                                                                                                               (
-                                                                                                                                                                                al_equal(bn, "string-to-symbol") ||
+                                                                                                                                                                                al_equal(bn, "format-sexp") ||
                                                                                                                                                                                 (
-                                                                                                                                                                                  al_equal(bn, "symbol-to-string") ||
+                                                                                                                                                                                  al_equal(bn, "string-to-symbol") ||
                                                                                                                                                                                   (
-                                                                                                                                                                                    al_equal(bn, "string-to-number") ||
+                                                                                                                                                                                    al_equal(bn, "symbol-to-string") ||
                                                                                                                                                                                     (
-                                                                                                                                                                                      al_equal(bn, "number-to-string") ||
+                                                                                                                                                                                      al_equal(bn, "string-to-number") ||
                                                                                                                                                                                       (
-                                                                                                                                                                                        al_equal(bn, "error") ||
+                                                                                                                                                                                        al_equal(bn, "number-to-string") ||
                                                                                                                                                                                         (
-                                                                                                                                                                                          al_equal(bn, "string-ref") ||
+                                                                                                                                                                                          al_equal(bn, "error") ||
                                                                                                                                                                                           (
-                                                                                                                                                                                            al_equal(bn, "append") ||
+                                                                                                                                                                                            al_equal(bn, "string-ref") ||
                                                                                                                                                                                             (
-                                                                                                                                                                                              al_equal(bn, "assoc") ||
-                                                                                                                                                                                              (al_equal(bn, "nth") || (al_equal(bn, "elt") || al_equal(bn, "member")))
+                                                                                                                                                                                              al_equal(bn, "append") ||
+                                                                                                                                                                                              (
+                                                                                                                                                                                                al_equal(bn, "assoc") ||
+                                                                                                                                                                                                (al_equal(bn, "nth") || (al_equal(bn, "elt") || al_equal(bn, "member")))
+                                                                                                                                                                                              )
                                                                                                                                                                                             )
                                                                                                                                                                                           )
                                                                                                                                                                                         )

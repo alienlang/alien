@@ -323,6 +323,8 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBBytesFindByte(argVals, genv)
 	case alSym("bytes-find-non-ascii"):
 		return xaeBBytesFindNonAscii(argVals, genv)
+	case alSym("bytes-find-html-special"):
+		return xaeBBytesFindHtmlSpecial(argVals, genv)
 	case alSym("bytes-find-byte-in"):
 		return xaeBBoundedScan(argVals, "bytes-find-byte-in", alSym("find"))
 	case alSym("bytes-find-json-special"):
@@ -999,6 +1001,7 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("bytes-scan-atom"),
 			alSym("bytes-find-byte"),
 			alSym("bytes-find-non-ascii"),
+			alSym("bytes-find-html-special"),
 			alSym("bytes-i64-at"),
 			alSym("bytes-find-byte-in"),
 			alSym("bytes-find-json-special"),
