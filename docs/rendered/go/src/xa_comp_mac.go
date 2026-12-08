@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 194 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2911,6 +2911,25 @@ func xaAllTparamsHasP(low any, stbl any, isstypes any) any {
 	}
 }
 
+// Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+// mention of it in a type position is that declared type.
+func xaTparamShadowedP(low any, stbl any, isstypes any) any {
+	td := xaLookupTdeclInfo(low, stbl, isstypes)
+	return ((!(td == nil)) && alEqual(nth(1, td), 0))
+}
+
+// `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+// outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+// `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+func xaAllTparamsTypeP(low any, stbl any, isstypes any) any {
+	return alAnd(
+		xaAllTparamsHasP(low, stbl, isstypes),
+		func() any {
+			return (xaTparamShadowedP(low, stbl, isstypes) == nil)
+		},
+	)
+}
+
 // Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 func xaPushTargsTag(xs any, tag any, stk any) any {
 	if (xs == nil) {
@@ -3024,7 +3043,7 @@ func xaIsTypeExprLoop(stk any, stbl any, isstypes any, tpset any, allow_alltp an
 				}
 			} else if ((!(tpset == nil)) && (!(xaSbHasP(s, tpset) == nil))) {
 				return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
-			} else if (alTruthy(allow_alltp) && alTruthy(xaAllTparamsHasP(s, stbl, isstypes))) {
+			} else if (alTruthy(allow_alltp) && alTruthy(xaAllTparamsTypeP(s, stbl, isstypes))) {
 				return xaIsTypeExprLoop(rem, stbl, isstypes, tpset, allow_alltp, strict)
 			} else {
 				td := xaLookupTdeclInfo(s, stbl, isstypes)
@@ -3293,7 +3312,7 @@ func xaNormTypeValidateCore(stk any, stbl any, isstypes any, tpset any, allow_al
 					return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 				}
 			} else if (((!(tpset == nil)) && (!(xaSbHasP(s, tpset) == nil))) ||
-				(alTruthy(allow_alltp) && alTruthy(xaAllTparamsHasP(s, stbl, isstypes)))) {
+				(alTruthy(allow_alltp) && alTruthy(xaAllTparamsTypeP(s, stbl, isstypes)))) {
 				return xaNormTypeValidateCore(rem, stbl, isstypes, tpset, allow_alltp, partial, pending)
 			} else {
 				td := xaLookupTdeclInfo(s, stbl, isstypes)
@@ -3717,6 +3736,15 @@ func xaNormOrTypeIn(ms any, stbl any, isstypes any, tpset any, allow_alltp any) 
 	return xaNormOrMembers(ms, stbl, isstypes, tpset, allow_alltp, alCons(nil, nil))
 }
 
+// Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+// same-named newtype must not capture inside that header's scope.
+func xaNormOwnTparamP(typ any, tpset any) any {
+	return (symbolp(typ) &&
+		(!(typ == nil)) &&
+		(!(tpset == nil)) &&
+		(!(xaSbHasP(stringDowncase(alStr(typ)), tpset) == nil)))
+}
+
 // Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) any {
 	resolved := alOr(
@@ -3733,7 +3761,7 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 		return xaNormTypeIn(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
 	} else if (alTruthy(xaNtNtuP(typ)) || alTruthy(xaNtNtbP(typ))) {
 		return xaNormTypeIn(nth(1, typ), stbl, isstypes, tpset, allow_alltp)
-	} else if (!(xaNtCodeOfRaw(typ, stbl) == nil)) {
+	} else if ((!(xaNtCodeOfRaw(typ, stbl) == nil)) && (xaNormOwnTparamP(typ, tpset) == nil)) {
 		return xaNtNormCode(typ, stbl)
 	} else if alTruthy(xaBorTypeP(typ)) {
 		return xaNormTypeIn(xaBorErase(typ), stbl, isstypes, tpset, allow_alltp)
@@ -3760,7 +3788,7 @@ func xaNormTypeIn(typ any, stbl any, isstypes any, tpset any, allow_alltp any) a
 	} else if symbolp(typ) {
 		s := stringDowncase(alStr(typ))
 		if (((!(tpset == nil)) && (!(xaSbHasP(s, tpset) == nil))) ||
-			(alTruthy(allow_alltp) && alTruthy(xaAllTparamsHasP(s, stbl, isstypes)))) {
+			(alTruthy(allow_alltp) && alTruthy(xaAllTparamsTypeP(s, stbl, isstypes)))) {
 			return 0
 		} else if (alTruthy(xaNumPrimNameP(s)) &&
 			((!(xaLookupTdeclInfo(s, stbl, isstypes) == nil)) || alTruthy(xaTdeclAnyP(s, stbl)))) {

@@ -157,7 +157,7 @@ xae_xat_prescan_def(F, Smap) ->
                     Low = string:lowercase(al_str(Fname)),
                     Tpset = case (is_list(Hdr) andalso Hdr =/= []) of
                         true -> xae_xat_hdr_tpset_loop(al_cdr(Hdr), #{});
-                        false -> al_map_get_or(Smap, '__all_tparams', #{})
+                        false -> xae_implicit_tpset(Smap)
                     end,
                     After = al_cdr(al_cdr(al_cdr(F))),
                     HasRet = ((is_list(After) andalso After =/= []) andalso
@@ -283,7 +283,7 @@ xae_xat_audit_top_def(F, Smap) ->
             Hinfo = xae_parse_fn_hdr(al_car(Args)),
             Tpset = case al_pairp(al_car(Args)) of
                 true -> al_at(Hinfo, 2);
-                false -> al_map_get_or(Smap, '__all_tparams', #{})
+                false -> xae_implicit_tpset(Smap)
             end,
             Effset = al_at(Hinfo, 4),
             Params = al_car(al_cdr(Args)),
@@ -852,7 +852,7 @@ xae_eval_def_form(Args, Lenv, Genv) ->
             _Wcns = xae_t18b_validate_where_cons(Wcons, al_str(Fname), al_at(Hinfo, 2), al_at(Hinfo, 4), Smap),
             Tpset = case al_pairp(al_car(Args)) of
                 true -> al_at(Hinfo, 2);
-                false -> al_map_get_or(Smap, '__all_tparams', #{})
+                false -> xae_implicit_tpset(Smap)
             end,
             Effset = al_at(Hinfo, 4),
             Pinfo = xae_parse_params_with_reqs(al_car(al_cdr(Args)), "defun", Smap, Tpset, Effset),

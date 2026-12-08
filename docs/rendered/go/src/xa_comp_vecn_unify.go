@@ -327,7 +327,7 @@ func xaVluTmapNamesLoop(ks any, tmap any, acc any) any {
 		return xaVluTmapNamesLoop(
 			alTail(ks),
 			tmap,
-			func() any { if alTruthy(xaVecnLenVarP(v)) { return xaAvlPut(xaGtypUvKey(nth(1, v)), nm, acc) }; return acc }(),
+			func() any { if alTruthy(xaVecnLenVarP(v)) { return xaAvlPut(xaGtypUvKey(nth(1, v)), xaGtypLrPlain(nm), acc) }; return acc }(),
 		)
 	}
 }

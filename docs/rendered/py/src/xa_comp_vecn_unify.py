@@ -206,7 +206,11 @@ def xa_vlu_tmap_names_loop(ks, tmap, acc):
     else:
         nm = head(ks)
         v = tmap.get(nm)
-        return xa_vlu_tmap_names_loop(tail(ks), tmap, (xa_avl_put(xa_gtyp_uv_key(nth(1, v)), nm, acc) if al_truthy(xa_vecn_len_var_p(v)) else acc))
+        return xa_vlu_tmap_names_loop(tail(ks), tmap, (
+            xa_avl_put(xa_gtyp_uv_key(nth(1, v)), xa_gtyp_lr_plain(nm), acc)
+            if al_truthy(xa_vecn_len_var_p(v))
+            else acc
+        ))
 
 # Merges `tmap` length display names into `subst`'s `" ?vlnames"` map when `tmap` is non-empty.
 def xa_vlu_note_tmap_names(tmap, subst):

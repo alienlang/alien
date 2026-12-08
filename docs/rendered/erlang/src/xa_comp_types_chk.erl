@@ -2220,7 +2220,7 @@ xa_gtyp_build_mono(Ks, Gidx, Tpidx, Efidx, Alltp, St0, Acc) ->
                         al_put(Acc, Fn, al_vec([xa_list_len(Rawps), Rawps, nil, nil, nil, true]))
                     );
                     false -> case ((not (Alltp =:= nil orelse Alltp =:= [])) andalso
-                        (not al_null(al_car(xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, nil, 0))))) of
+                        (not al_null(al_car(xa_gtyp_fresh_tmap_loop([Rawps, Rawret], Alltp, nil, 0, St0))))) of
                         true -> xa_gtyp_build_mono(al_cdr(Ks), Gidx, Tpidx, Efidx, Alltp, St0, Acc);
                         false -> Iptypes = xa_gtyp_raw_list(Rawps, nil, St0, nil),
                         Hasret = (not (Rawret =:= nil orelse Rawret =:= [])),

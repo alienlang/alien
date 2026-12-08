@@ -218,7 +218,7 @@ pub fn xa_vlu_tmap_names_loop(ks: Val, tmap: Val, acc: Val) -> Val {
         let nm = head(ks);
         let v = tmap.get(nm);
         xa_vlu_tmap_names_loop(tail(ks), tmap, if al_truthy(&(xa_vecn_len_var_p(v))) {
-            xa_avl_put(xa_gtyp_uv_key(nth(1, v)), nm, acc)
+            xa_avl_put(xa_gtyp_uv_key(nth(1, v)), xa_gtyp_lr_plain(nm), acc)
         } else {
             acc
         })

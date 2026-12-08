@@ -746,7 +746,7 @@ xa_vecn_fresh_len(L, Tmap, Uvmap, Gid) ->
     case al_truthy(xa_vlin_p(L)) of
         true -> xa_vlu_fresh_len(L, Tmap, Uvmap, Gid);
         false -> case (al_truthy(xa_vecn_len_rigid_p(L)) andalso (not (Tmap =:= nil orelse Tmap =:= []))) of
-            true -> Th = xa_avl_get(al_nth(1, L), Tmap),
+            true -> Th = xa_gtyp_lr_get(al_nth(1, L), Tmap),
             [
                 case (Th =:= nil orelse Th =:= []) of
                     true -> L;

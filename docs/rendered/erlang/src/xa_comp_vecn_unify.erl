@@ -196,7 +196,7 @@ xa_vlu_tmap_names_loop(Ks, Tmap, Acc) ->
                 al_cdr(Ks),
                 Tmap,
                 case al_truthy(xa_vecn_len_var_p(V)) of
-                    true -> xa_avl_put(xa_gtyp_uv_key(al_nth(1, V)), Nm, Acc);
+                    true -> xa_avl_put(xa_gtyp_uv_key(al_nth(1, V)), xa_gtyp_lr_plain(Nm), Acc);
                     false -> Acc
                 end
             )

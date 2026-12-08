@@ -388,7 +388,7 @@ pub fn xae_t15_validate_record(texpr: Val, smap: Val, tpset: Val, effset: Val, i
         let rec = xae_t15_parse_record(texpr);
         let fields = al_at(rec, 1);
         let rvar = al_at(rec, 2);
-        if ((!rvar.is_none()) && (!tpset.contains_key(rvar))) {
+        if ((!rvar.is_none()) && (!(al_truthy(&(xae_lr_tp_p(tpset, rvar)))))) {
             xae_raise(concat("Type error: row variable ", rvar, " is not declared in the header"))
         } else {
             xae_t15_validate_rec_fields(fields, smap, tpset, effset, depth)
