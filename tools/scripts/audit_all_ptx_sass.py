@@ -25,6 +25,11 @@ import tempfile
 from pathlib import Path
 
 
+def find_cc():
+    """Return the first executable C compiler (gcc or cc) in PATH, else None."""
+    return shutil.which("gcc") or shutil.which("cc")
+
+
 def find_ptxas(explicit=None):
     """Return the first executable ptxas from --ptxas, $PTXAS, PATH or the standard CUDA prefixes, else None.
 
@@ -156,7 +161,8 @@ def preprocess(path: Path) -> str:
     the include-free expansion."""
     def run(source, keep_markers):
         """Run gcc -E on source, with line markers when keep_markers."""
-        argv = ["gcc", "-E", "-x", "c", "-I", str(path.parent), "-"]
+        cc_bin = find_cc() or "gcc"
+        argv = [cc_bin, "-E", "-x", "c", "-I", str(path.parent), "-"]
         if not keep_markers:
             argv.insert(2, "-P")
         return subprocess.run(argv, input=source, capture_output=True, text=True)
@@ -259,7 +265,7 @@ int main(int argc, char **argv) {
         exe = os.path.join(td, "dump_pa")
         with open(src, "w") as f:
             f.write(c_code)
-        cc_cmd = ["gcc", "-std=c11", "-O2", "-I", str(ext_ml_dir)]
+        cc_cmd = [find_cc() or "gcc", "-std=c11", "-O2", "-I", str(ext_ml_dir)]
         if have_pa:
             cc_cmd.append("-DHAVE_RT_PA=1")
         if have_kvq:
@@ -650,6 +656,7 @@ def main():
     ap.add_argument("--md-out", default="", help="Optional path to write Markdown summary table")
     ap.add_argument("--jobs", type=int, default=min(4, os.cpu_count() or 1), help="Parallel modules")
     ap.add_argument("--fail-on-spill", action="store_true", help="Exit non-zero on any compile error or any kernel with spills/stack>0")
+    ap.add_argument("--strict", action="store_true", help="Exit non-zero if optional host tools (ptxas, gcc/cc) are missing")
     args = ap.parse_args()
     if args.jobs < 1:
         ap.error("--jobs must be positive")
@@ -657,12 +664,20 @@ def main():
     ext_ml_dir = Path(args.repo).resolve() / "ext" / "ml"
     ptxas_bin = find_ptxas(args.ptxas)
     if ptxas_bin is None:
+        if args.strict:
+            print("[FAIL] PTX/SASS audit: ptxas not found (--strict)")
+            sys.exit(1)
         print("[SKIP] PTX/SASS audit: ptxas not found")
+        return
+    cc_bin = find_cc()
+    if cc_bin is None:
+        if args.strict:
+            print("[FAIL] PTX/SASS audit: gcc/cc not found (--strict)")
+            sys.exit(1)
+        print("[SKIP] PTX/SASS audit: gcc/cc not found")
         return
     ver = subprocess.run([ptxas_bin, "--version"], capture_output=True, text=True).stdout.strip().splitlines()[-1]
     print(f"ptxas: {ptxas_bin} ({ver})")
-    if not shutil.which("gcc"):
-        raise SystemExit("PTX/SASS audit requires gcc to extract embedded and generated modules")
     modules = discover_all_ptx_modules(ext_ml_dir)
     if not modules:
         raise SystemExit("No PTX modules discovered")
