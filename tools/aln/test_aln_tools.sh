@@ -407,7 +407,7 @@ predict() {
 }
 
 start_server "$tmp/srv" --model "demo=$tmp/demo.json" --model "logit=$fixtures/serve_mlp_sigmoid.json" \
-    --port 0 --max-batch-rows 4 --max-batch-delay-ms 300 --max-queue-rows 64 --request-timeout-ms 1500 \
+    --backend=cpu --port 0 --max-batch-rows 4 --max-batch-delay-ms 300 --max-queue-rows 64 --request-timeout-ms 1500 \
     --engine-timeout-ms 3000
 expect_http 200 "$tmp/health.out" --path /health
 grep -Fq '"status":"ok"' "$tmp/health.out"
@@ -562,7 +562,7 @@ expect_status 2 "$serve" --model "demo=$tmp/missing.json" --port 0 > /dev/null 2
 expect_status 2 "$serve" --model "demo=$fixtures/serve_mlp_v1.json" --engine /bin/false --port 0 > /dev/null 2>&1
 expect_status 2 "$serve" --port 0 > /dev/null 2>&1
 cuda_status=0
-timeout 300 "$serve" --model "demo=$fixtures/serve_mlp_v1.json" --device cuda --port 0 > "$tmp/cuda.out" 2> "$tmp/cuda.err" &
+timeout 300 "$serve" --model "demo=$fixtures/serve_mlp_v1.json" --backend=cuda --port 0 > "$tmp/cuda.out" 2> "$tmp/cuda.err" &
 cuda_pid=$!
 daemon_pids="$daemon_pids $cuda_pid"
 i=0
