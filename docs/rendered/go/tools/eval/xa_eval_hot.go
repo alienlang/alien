@@ -1420,7 +1420,7 @@ func xaeEvalCatchReturnD(args any, lenv any, genv any, d int64) (any, any) {
 
 // Declare an extern-c binding whose body reports unsupported foreign execution. Every declaration of one binding must
 // name the same C symbol and parameter and return types (the compiler's `xa-ffi-validate-externs-loop` rule), recorded
-// under `__xae_ffi:<name>`.
+// under `__xae_ffi:<name>`, and may not take a generated newtype helper's name.
 // local
 func xaeEvalExternC(args any, genv any) (any, any) {
 	if (!(pairp(args) && symbolp(alHead(args)) && pairp(alTail(args)) && stringp(alHead(alTail(args))))) {
@@ -1439,6 +1439,7 @@ func xaeEvalExternC(args any, genv any) (any, any) {
 		}
 		prev := alMapGetOr(xaeGenvStructs(genv), alSym(key), nil)
 		_dup := func() any { if ((prev == nil) || alEqual(prev, sig)) { return true }; return xaeRaise(alCat("FFI error: duplicate extern-c binding ", alStr(aname), " with a different C symbol or signature")) }()
+		_nth := xaeT21aChkExternName(aname, xaeGenvStructs(genv))
 		msg := alCat("FFI error: cannot execute extern-c function '", alStr(aname), "' (\"", csym, "\") in alien-eval interpreter (compile with --out-obj)")
 		clo := xaeMakeCloTr(
 			[]any{alSym("_ffi_args")},

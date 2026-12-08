@@ -2082,6 +2082,7 @@ def xae_eval_program(forms0, genv):
     smap1 = xae_t15_prescan_assocs(expanded, xae_prescan_type_decls_loop(expanded, xae_genv_structs(genv)))
     _smv = xae_smv_program(expanded, smap1)
     _tchk = xae_validate_top_types(expanded, smap1)
+    _t21h = xae_t21a_chk_helper_redefs(expanded, smap1)
     _t12 = xae_t12_static_program(expanded, smap1, privmap)
     expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1)
     smap1d = xae_xat_prescan_defs(expanded_t15, smap1)
