@@ -15,6 +15,12 @@
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
+;; Match Android CMakeLists.txt by linking freestanding am_anim and am_primitives into the JNI DSO.
+(def- jni-core-srcs () -> (list str)
+  (append (core-srcs)
+    (list "ext/touch/core/am_anim.c"
+          "ext/touch/core/am_primitives.c")))
+
 ;; Return the Java host sources in deterministic compiler order.
 (def- java-srcs () -> (list str)
   (list
@@ -372,11 +378,11 @@
                  "ext/touch/android/am_jni_bridge.c"))
          (f1 (run "Android DEV JNI compile"
                (append jni-common
-                 (append (core-srcs) (list "-pthread" "-o" dev-so)))))
+                 (append (jni-core-srcs) (list "-pthread" "-o" dev-so)))))
          (f2 (run "Android RELEASE JNI compile"
                (append jni-common
                  (append (list "-DALIEN_TOUCH_RELEASE")
-                   (append (core-srcs) (list "-pthread" "-o" rel-so))))))
+                   (append (jni-core-srcs) (list "-pthread" "-o" rel-so))))))
          (f3 (if (= f2 0)
                (audit-no-reload "Android release zero-reload-symbol audit" rel-so t)
                1))
@@ -417,7 +423,7 @@
          (_ (sh/mkdir-p cross-dir))
          (f9 (cross-loop "Android aarch64 PIC cross-compile"
                "aarch64-linux-android29" "-DALIEN_TOUCH_ANDROID_SHIM" t
-               (cons "ext/touch/android/am_jni_bridge.c" (core-srcs))
+               (cons "ext/touch/android/am_jni_bridge.c" (jni-core-srcs))
                cross-dir 0 0))
          (bridge-obj (cat cross-dir "/obj-0.o"))
          (f10 (if (= f9 0)
@@ -483,14 +489,14 @@
          (g3 (run "Android Wave 3 shell JNI compile (-fvisibility=hidden)"
                (append jni-common
                  (append (list "-fvisibility=hidden" "-DALIEN_TOUCH_WAVE3_SHELL" "-DALIEN_TOUCH_RELEASE")
-                   (append (core-srcs) (list "-pthread" "-o" w3-so))))))
+                   (append (jni-core-srcs) (list "-pthread" "-o" w3-so))))))
          (g4 (if (= g3 0)
                (audit-no-wave3-mutable-registry "Android Wave 3 shell unstripped symbol audit" w3-so nil)
                1))
          (g5 (run "Android AOT-only JNI compile (-fvisibility=hidden)"
                (append jni-common
                  (append (list "-fvisibility=hidden" "-DALIEN_TOUCH_AOT_ONLY")
-                   (append (core-srcs) (list "-pthread" "-o" aot-so))))))
+                   (append (jni-core-srcs) (list "-pthread" "-o" aot-so))))))
          (g6 (if (= g5 0)
                (audit-no-wave3-mutable-registry "Android AOT-only unstripped symbol audit" aot-so t)
                1))
