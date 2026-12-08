@@ -405,7 +405,7 @@ In addition to the core language, concurrency, and CPU ML charts above, `update-
 </p>
 
 - **AlienTouch Live iOS 26.2 & Android 15 Iteration Suite**:
-  - 60 FPS live captures comparing 1-line hot reload (`13.42 ms` iOS / `2.19 ms` edit-to-patch & `10.4 ms` over `adb` Android vs `3.12 s` `swiftc` / `10.50 s` Android SDK), 10K scroll (`284.3 us` iOS / `540.0 us` Android p50), and touch-to-frame latency (`106.8 us` iOS / `245.5 us` Android p50).
+  - 60 FPS live captures comparing 1-line 104 B `AMDP v1` live push edits (`13.33 ms` iOS / `1.28 ms` Android vs `2.98 s` SwiftUI rebuild/install/relaunch (`1.57 s` warm `swiftc`) / `5.91 s` Android SDK rebuild/install/relaunch), 10K scroll (`244.5 us` iOS / `452.5 us` Android p50), and touch-to-frame latency (`131.5 us` iOS / `277.0 us` Android p50).
   - Raw timings: [`iteration_timings_ios.json`](../bench/touch/iteration_timings_ios.json), [`iteration_timings_android.json`](../bench/touch/iteration_timings_android.json).
   - Visuals & docs: [combined side-by-side capture GIF](assets/touch-iteration-combined.gif), [AlienTouch §10](TOUCH.md#10-live-60-fps-alienpic-showcase--high-fps-capture-pipeline).
 - **AlienWeb TechEmpower-Style 5-Endpoint HTTP + AlienDB Suite**:
@@ -460,7 +460,7 @@ Measured on a single pinned AMD EPYC Genoa x86-64 core (`taskset -c 7`, 5 interl
   - SHA-256 **1,435 MB/s**, SHA3-256 **374 MB/s**, SHA-512 **633 MB/s**.
   - AES-128-GCM **5,621 MB/s**, AES-256-GCM **5,082 MB/s**, ChaCha20-Poly1305 **1,165 MB/s**.
   - X25519 **16,302 ops/s** (**1.11x** OpenSSL, **1.47x** Go). Ed25519 signs at **34,360 ops/s** and verifies at **15,227 ops/s**, ahead of OpenSSL but behind Go. P-256 signs at **26,848 ops/s** and verifies at **9,897 ops/s**, behind both baselines.
-- **Security disclaimer (new & still hardening):** Alien's built-in cryptography stack is new and still hardening. It is internally verified with **2,006** public (**2,136** total; `1,870` / `2,000` in the pre-Wave-T21C Audit Scope v2.0 baseline) Lean 4 `0 sorry` proofs, **86,487** live OpenSSL differential checks, and two-level constant-time taint analysis (`make verify-crypto`), but it has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
+- **Security disclaimer (new & still hardening):** Alien's built-in cryptography stack is new and still hardening. It is internally verified with **1,328** deduplicated public (**1,579** total across `AlienPrelude.lean` + 26 crypto files) Lean 4 `0 sorry` proofs, **86,437** differential and reference-oracle checks in the OpenSSL 3.5.9 audit baseline, and two-level constant-time taint analysis (`make verify-crypto`), but it has **not yet undergone an independent external cryptographic audit** and is **not FIPS 140-3 validated** ([`docs/CRYPTOGRAPHY.md`](CRYPTOGRAPHY.md), [`docs/CRYPTO-AUDIT-SCOPE.md`](CRYPTO-AUDIT-SCOPE.md)).
 
 ---
 
