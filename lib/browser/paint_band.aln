@@ -82,25 +82,41 @@
              (s4 (strbuf-push-byte! s3 (fxand rgba 255))))
         (double-span (strbuf-to-str s4) (fxshl npx 2)))))
 
-  ;; Contiguous 16x/4x/1x full-width row blit (validates exact `s4` and `s1` byte lengths before writing).
+  ;; Inner contiguous 16x/4x/1x row blit loop (lengths pre-validated by copy-contig-rows!).
+  (def- copy-contig-go! ((buf !u8-vec) (off i64) (rem i64) (row-bytes i64) (r4 i64)
+                         (s4 str) (s1 str)) -> !u8-vec
+    (cond
+      ((fx>= rem 16)
+       (let* (((b1 !u8-vec) (u8-vec-copy-str buf off s4))
+              (o1 (fx+ off r4))
+              ((b2 !u8-vec) (u8-vec-copy-str b1 o1 s4))
+              (o2 (fx+ o1 r4))
+              ((b3 !u8-vec) (u8-vec-copy-str b2 o2 s4))
+              (o3 (fx+ o2 r4))
+              ((b4 !u8-vec) (u8-vec-copy-str b3 o3 s4)))
+         (copy-contig-go! b4 (fx+ o3 r4) (fx- rem 16) row-bytes r4 s4 s1)))
+      ((fx>= rem 4)
+       (copy-contig-go! (u8-vec-copy-str buf off s4) (fx+ off r4) (fx- rem 4) row-bytes r4 s4 s1))
+      ((fx> rem 0)
+       (copy-contig-go! (u8-vec-copy-str buf off s1) (fx+ off row-bytes) (fx- rem 1) row-bytes r4 s4 s1))
+      (t buf)))
+
+  ;; Inner contiguous 1x fallback loop when only s1 is valid.
+  (def- copy-contig-1x! ((buf !u8-vec) (off i64) (rem i64) (row-bytes i64) (s1 str)) -> !u8-vec
+    (if (fx<= rem 0)
+      buf
+      (copy-contig-1x! (u8-vec-copy-str buf off s1) (fx+ off row-bytes) (fx- rem 1) row-bytes s1)))
+
+  ;; Contiguous 16x/4x/1x full-width row blit (validates exact `s4` and `s1` byte lengths once before looping).
   (def copy-contig-rows! ((buf !u8-vec) (off i64) (rem i64) (row-bytes i64)
                           (s4 str) (s1 str)) -> !u8-vec
     (let ((r4 (fxshl row-bytes 2)))
       (cond
         ((fx<= rem 0) buf)
-        ((and (fx>= rem 16) (fx= (len s4) r4))
-         (let* (((b1 !u8-vec) (u8-vec-copy-str buf off s4))
-                (o1 (fx+ off r4))
-                ((b2 !u8-vec) (u8-vec-copy-str b1 o1 s4))
-                (o2 (fx+ o1 r4))
-                ((b3 !u8-vec) (u8-vec-copy-str b2 o2 s4))
-                (o3 (fx+ o2 r4))
-                ((b4 !u8-vec) (u8-vec-copy-str b3 o3 s4)))
-           (copy-contig-rows! b4 (fx+ o3 r4) (fx- rem 16) row-bytes s4 s1)))
-        ((and (fx>= rem 4) (fx= (len s4) r4))
-         (copy-contig-rows! (u8-vec-copy-str buf off s4) (fx+ off r4) (fx- rem 4) row-bytes s4 s1))
+        ((and (fx= (len s4) r4) (fx= (len s1) row-bytes))
+         (copy-contig-go! buf off rem row-bytes r4 s4 s1))
         ((fx= (len s1) row-bytes)
-         (copy-contig-rows! (u8-vec-copy-str buf off s1) (fx+ off row-bytes) (fx- rem 1) row-bytes s4 s1))
+         (copy-contig-1x! buf off rem row-bytes s1))
         (t buf))))
 
   ;; 16x/8x/1x unrolled strided row blit for clipped sub-rectangles / 256x256 dirty tiles.

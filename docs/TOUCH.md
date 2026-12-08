@@ -816,7 +816,7 @@ Verification gate asserts all named theorem symbols exist, inspects `#print axio
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-1-light.svg"><img src="assets/bench/touch-1-light.svg" alt="AlienTouch Live Device Hot Reload (ms)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-2-light.svg"><img src="assets/bench/touch-2-light.svg" alt="AlienTouch Live 10K Feed Latency (us p50)" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-3-light.svg"><img src="assets/bench/touch-3-light.svg" alt="Direct ARM64 AOT Milestone 4 on Apple M1 (us)" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-3-light.svg"><img src="assets/bench/touch-3-light.svg" alt="Direct ARM64 AOT Milestone 7 on Apple M1 (us)" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/bench/touch-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/bench/touch-4-light.svg"><img src="assets/bench/touch-4-light.svg" alt="AlienTouch W1-W5 Engine Latency vs V8 JIT" width="390"></picture>
 </p>
 
@@ -884,9 +884,10 @@ All work runs in `<worktree>` (`feat/exp-touch`) with strict contract-first phas
 ## 9. Post-Prototype Status & Remaining Roadmap
 
 - **Landed since prototype**:
-  - Real Apple Silicon Xcode/UIKit SDK link and iOS 26.2 Simulator 60 FPS certification plus real Android 15 NDK/Gradle APK and Emulator certification (§10).
-  - Direct ARM64 AOT codegen and Mach-O/ELF64 object writers in `lib/touch/aot_arm64.aln` (`4ad0585bc`, Milestone 1).
-  - Wave 3 Core AMEV/insets/deep-link admission (`392532337`), Wave 3 Android View Host (`c2bfa5657`, see [TOUCH-WAVE3.md](TOUCH-WAVE3.md)), and smooth compositor/host transitions across Web/Wasm, iOS, and Android (`d1f11fde4`).
+  - Real Apple Silicon Xcode/UIKit SDK link and iOS 26.2 Simulator 60 FPS certification plus real Android 15 NDK/Gradle APK and Emulator certification with live differential hot reload (`hotReloadDiffWithBytecodeData:` / `hotReloadDiff`, §10).
+  - Direct ARM64 AOT Milestones 1-7 (`lib/touch/aot_arm64*.aln`, `a19168251`): zero-clang Mach-O/ELF64 codegen with bounded leaf inlining, Granlund-Montgomery `SMULH` const div/mod, and 64B `LDP`/`STP` copy loops achieving a **6/6 clean sweep vs Clang C11 `-O2`** on live Apple Silicon M1 (`224.3 KB` iOS dylib, `210.8 KB` Android `.so`).
+  - Direct Wasm32 AOT v3 (`lib/touch/aot_wasm32*.aln`, `1b2bbfc3f`): pure-Alien zero-clang Wasm32 backend with inlined stubs, constant folding, and reachable-call DCE (`12.4 KiB` / `12,702 B` gz9 `alienpic.aot.wasm`, `75.9 KiB` / `77,681 B` total cold PWA shell, live on GitHub Pages `/alienpic/` and `/touch/`).
+  - Wave 3 Core AMEV/insets/deep-link admission (`392532337`), Wave 3 Android View Host (`c2bfa5657`, see [TOUCH-WAVE3.md](TOUCH-WAVE3.md)), smooth compositor/host transitions (`d1f11fde4`), `ALIEN_TOUCH_AOT_ONLY` slab trim (`629 KB` widget slab, `a01c72446`), hardened offline-first sync (`lib/touch/offline_sync.aln`), pure-Alien AlienPic build/install scripts (`0` `.sh`/`.py` remaining), and **77/77 zero-sorry Init-only Lean 4 v4.36.0** theorems (`lib/touch/verify_touch_theorems.lean`, `00bf21a87`).
 - **Remaining roadmap**:
   - Physical iPhone / Pixel 120 Hz head-to-head device measurements against matched release SwiftUI, Jetpack Compose, and React Native Fabric/Hermes builds.
   - Core `src/xa_be_a64.aln` `libSystem`/`bionic` runtime backend integration for full standalone shared-library emission; multi-chunk `AMBP` (`CONTINUES`), variable-height `LazyList` (prefix-sum/Fenwick + scroll-anchor correction), multi-line `flex-wrap`, RTL bidi layout, and DWARF/dSYM crash symbolication.

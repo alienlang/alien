@@ -1762,7 +1762,7 @@ xa_acr_rt_abi_spawn_publish() ->
                     ['if', ['u>', amsg, 15], ['call-void', "rt_w2p_msg_free", amsg]],
                     [
                         'if',
-                        ['<', cap_b, 0],
+                        ['and', ['<', cap_b, 0], ['!=', cap_b, -3]],
                         ['call-void', "rt_fatal_str", [data, "acr_d_msg_cap_err"]],
                         ['call-void', "rt_gc_oom"]
                     ],

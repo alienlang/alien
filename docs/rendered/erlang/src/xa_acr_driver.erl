@@ -2209,7 +2209,6 @@ xa_acr_st_fill_forms(I, N, Acc) ->
 % !caps: (!jit !io !try)
 xa_acr_st_front_run(Forms, O2P, FastP) ->
     Cmod0 = xa_air_prep_cmod_opts(Forms, "all", true, nil, true, O2P, nil, nil, true),
-    _Bchk = xa_borp_acr_reject(Cmod0),
     TopFn = xa_air_pick_top_fn(xa_cmod_xcmfuns(Cmod0), 0),
     Lm = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     case al_truthy(FastP) of

@@ -2267,7 +2267,7 @@ def xa_acr_rt_abi_spawn_publish():
                     [sym("if"), [sym("u>"), sym("amsg"), 15], [sym("call-void"), "rt_w2p_msg_free", sym("amsg")]],
                     [
                         sym("if"),
-                        [sym("<"), sym("cap_b"), 0],
+                        [sym("and"), [sym("<"), sym("cap_b"), 0], [sym("!="), sym("cap_b"), -3]],
                         [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_cap_err"]],
                         [sym("call-void"), "rt_gc_oom"]
                     ],

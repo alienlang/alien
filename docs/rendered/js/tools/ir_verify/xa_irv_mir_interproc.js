@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 158 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 159 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3887,8 +3887,8 @@ function xavA64X9BlkEff(imap, i, e, env, x10e, entryP) {
 
 /**
  * CFG successors of block `b` (of `nb`, `bmap` holding `(s . e)` ranges) for the x9 liveness pre-pass: its local branch
- * targets and fallthrough, the jump-table arms `jt` after a `br` (a `br` outside a verified dispatch leaves the
- * function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
+ * targets and fallthrough, the jump-table arms after a `br` (xav-a64-br-arms; a `br` outside a verified dispatch
+ * leaves the function), and the address-taken blocks `addr` (catch handlers, entered by the unwinder from any throw point).
  */
 // local
 /** @param {readonly unknown[]} imap @param {readonly unknown[]} bmap @param {bigint} b @param {bigint} nb @param {XaiStrIntMap} l2b @param {readonly unknown[]} addr @param {readonly unknown[]} jt @returns {readonly unknown[]} */
@@ -3938,7 +3938,7 @@ function xavA64X9Succs(imap, bmap, b, nb, l2b, addr, jt) {
         }
         case sym("br"):
         {
-          return jt;
+          return xavA64BrArms(imap, head(al_at(bmap, b)), al_wrap((tail(al_at(bmap, b)) - 1n)), jt);
         }
         case sym("ret"):
         case sym("brk"):
@@ -3954,15 +3954,40 @@ function xavA64X9Succs(imap, bmap, b, nb, l2b, addr, jt) {
   );
 }
 
-/** Blocks of the jump-table arm labels of the function's table metadata `jtbls` (`(xjtbl_* lbl ...)` lists). */
+/**
+ * Successor blocks of the `br` at `imap[i0]` (its block starts at `s`) under the arms `jt` (xav-a64-jt-blks): a
+ * dispatch through table T (xav-a64-match-jtbl-br; xav-a64-verify-fn proves its index inside T's span) reaches only
+ * T's own arms, and any other `br` keeps every arm of every table.
+ */
 // local
-/** @param {XaiStrIntMap} l2b @param {readonly unknown[]} acc @returns {readonly unknown[]} */
-function xavA64JtBlks(jtbls, l2b, acc) {
-  if ((!pairp(jtbls))) {
-    return acc;
+/** @param {readonly unknown[]} imap @param {bigint} s @param {bigint} i0 @param {readonly unknown[]} jt @returns {readonly unknown[]} */
+function xavA64BrArms(imap, s, i0, jt) {
+  const r = xavI1(al_at(imap, i0));
+  if ((!al_truthy(fixnump(r)))) {
+    return al_at(jt, 0n);
   } else {
-    return xavA64JtBlks(tail(jtbls), l2b, (
-      pairp(head(jtbls))
+    const [isJt, tlbl, _ir] = xavA64MatchJtblBr(imap, s, i0, r);
+    if ((al_truthy(isJt) && (al_at(jt, 1n)).has(tlbl))) {
+      return ((al_at(jt, 1n)).get(tlbl) ?? null);
+    } else {
+      return al_at(jt, 0n);
+    }
+  }
+}
+
+/**
+ * Arm blocks of the function's jump-table metadata `jtbls` (`(xjtbl_* lbl ...)` lists) as `#(all by)`: `all` those of
+ * every table and `by` each table label's own (the union over repeated metadata entries of one label).
+ */
+// local
+/** @param {XaiStrIntMap} l2b @param {readonly unknown[]} all @returns {readonly unknown[]} */
+function xavA64JtBlks(jtbls, l2b, all, by) {
+  if ((!pairp(jtbls))) {
+    return [all, by];
+  } else {
+    const tb = head(jtbls);
+    const bs = (
+      pairp(tb)
         ? xavListFold(
           ((a, l) => {
             if (l2b.has(xavLblKey(l))) {
@@ -3971,10 +3996,15 @@ function xavA64JtBlks(jtbls, l2b, acc) {
               return a;
             }
           }),
-          acc,
-          tail(head(jtbls))
+          null,
+          tail(tb)
         )
-        : acc
+        : null
+    );
+    return xavA64JtBlks(tail(jtbls), l2b, append(bs, all), (
+      (pairp(tb) && stringp(head(tb)))
+        ? mapPut(by, head(tb), append(bs, al_map_get_or(by, head(tb), null)))
+        : by
     ));
   }
 }
@@ -4070,7 +4100,7 @@ function xavA64X9Cfg(fe) {
         al_len(bmap),
         l2b,
         addr,
-        xavA64JtBlks(((xavListLen(fe) >= 6n) ? nth(5n, fe) : null), l2b, null),
+        xavA64JtBlks(((xavListLen(fe) >= 6n) ? nth(5n, fe) : null), l2b, null, new Map()),
         tgts,
         nth(2n, ix),
         reverse(scl)
