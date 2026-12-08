@@ -76,7 +76,7 @@ ACR keeps scheduler workers responsive under blocking I/O through two dedicated 
 
 ## 3. Pure Deterministic Parallelism
 
-Use pure fork-join constructs for CPU-bound work with deterministic results and, except for `pmap`, no capability tags. Stock builds use the stock worker pool; `--acr` uses green actors for `pmap`, `pmap-vec`, `pfold`, `par-let`, `par-run`, and `future`/`force`. Use stock for a standalone batch job unless it also needs the green-actor runtime.
+Use pure fork-join constructs for CPU-bound work with deterministic results and, except for `pmap`, no capability tags. Stock builds use the stock worker pool; `--acr` uses green actors for `pmap`, `pmap-vec`, `pfold`, `par-let`, `par-run`, and `future`/`force`; `wasm32-wasi` and `wasm32-web` lower `pmap-vec`, `pfold`, `par-let`/`par-run`, and `future`/`force` directly to single-threaded, zero-syscall serial routines (tree-shaking out the native OS thread pool) with fresh `with-arena` budgets and bit-identical results and reduction trees (`pmap` still requires `!actors`, which `wasm32` rejects, and `wasm32` futures evaluate lazily on first `force` with memoization thereafter, including inside `with-arena`). Use stock for a standalone batch job unless it also needs the green-actor runtime.
 
 ### Structured Fork-Join: `par-let`, `pmap-vec`, `pfold`, `par-run`, `future`/`force`
 
