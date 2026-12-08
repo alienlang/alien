@@ -1367,7 +1367,7 @@
           (let ((ik (xal-type-kind-in (car targs) tp-env smap dmap nil)))
             (if (and (not (null ik))
                      (or (eq ik 'int) (eq ik 'str) (eq ik 'float)
-                         (eq ik 'sym) (xal-t12-symset-kind-p ik)))
+                         (eq ik 'sym) (xal-t12-symset-kind-p ik) (xal-t21a-nt-opt-inner-p ik smap)))
               (list 'opt ik)
               nil)))
          ((or (and (equal hs "vec") (or (fx= tlen 1) (fx= tlen 2)))

@@ -92,14 +92,16 @@
     (t nil)))
 
 ;; Checks whether `eq`, `equal` or a numeric comparison is faithfully modelled by Lean's relation on a kind; `equal`
-;; on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05).
+;; on lists/structs/ADTs is excluded (unchecked elements and payloads can make it non-reflexive, V-01/V-05), except a
+;; newtype over an `i64`, `str` or `bool` base (`xal-t21a-nt-cmp-kind-p`).
 (def xal-comparison-kind-p (op kind tenv)
   (case op
     (eq (eq kind 'bool))
-    (equal (and (or (eq kind 'int) (eq kind 'str) (eq kind 'bool)
-                    (eq kind 'i64vec) (eq kind 'i32vec) (eq kind 'u8vec))
-                (xal-kind-decidable-eq-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv))
-                (xal-kind-avalfree-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv))))
+    (equal (or (and (or (eq kind 'int) (eq kind 'str) (eq kind 'bool)
+                        (eq kind 'i64vec) (eq kind 'i32vec) (eq kind 'u8vec))
+                    (xal-kind-decidable-eq-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv))
+                    (xal-kind-avalfree-p kind (xal-tenv-smap tenv) (xal-tenv-dmap tenv)))
+               (xal-t21a-nt-cmp-kind-p 'equal kind tenv)))
     (else (eq kind 'int))))
 
 ;; Maps Alien comparison and equality operators to Lean `Prop` relation symbols (`≤`, `<`, `≥`, `>`, `=`).
@@ -955,10 +957,11 @@
                          (or (xal-t12-sym-cmp-ok-p (car r0) (car r1))
                              (and (equal (car r0) (car r1))
                                   (xal-comparison-kind-p hd (car r0) tenv)))
-                         (xal-int-operand-pair-ok-p (car r0) (car r1) (xal-fx-cmp-op-p hd))))
+                         (or (xal-int-operand-pair-ok-p (car r0) (car r1) (xal-fx-cmp-op-p hd))
+                             (and (equal (car r0) (car r1)) (xal-t21a-nt-cmp-kind-p hd (car r0) tenv)))))
                 (let* ((is-fx (xal-fx-cmp-op-p hd))
-                       (s0 (if is-fx (cat "(aFxWrap " (cdr r0) ")") (cdr r0)))
-                       (s1 (if is-fx (cat "(aFxWrap " (cdr r1) ")") (cdr r1))))
+                       (s0 (if is-fx (cat "(aFxWrap " (cdr r0) ")") (xal-t21a-nt-cmp-term (car r0) (cdr r0) tenv)))
+                       (s1 (if is-fx (cat "(aFxWrap " (cdr r1) ")") (xal-t21a-nt-cmp-term (car r1) (cdr r1) tenv))))
                   (cat s0 " " cop " " s1))
                 nil))))
          ((and (or (eq hd 'let) (eq hd 'par-let) (eq hd 'let*)) (fx>= len 2) (xal-proper-list-p (car args)))

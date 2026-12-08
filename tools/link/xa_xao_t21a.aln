@@ -244,6 +244,19 @@
       (error (at pinfo 2))
       t)))
 
+;; True when a producer in `pids` publishes Wave-T21 records without the `t21` marker (its producer check would trap).
+(def- xal-t21a-pids-pending-p ((pids xal-IntList) (pmap xal-IdxVecMap)) -> bool
+  (if (null pids)
+    nil
+    (let ((pinfo (get pmap (car pids))))
+      (if (and pinfo (at pinfo 2)) t (xal-t21a-pids-pending-p (cdr pids) pmap)))))
+
+;; True when some unit's isolated interface names a sibling newtype without the `t21` marker it gains only from its
+;; own phase-2 re-derivation, so dependents' phase-2 items wait a refinement round.
+(def xal-t21a-any-pending-p ((ictx vec)) -> bool
+  (let ((pmap (at (xal-t21a-info-of ictx) 1)))
+    (xal-t21a-pids-pending-p (map-keys pmap) pmap)))
+
 ;; True when producer `pidx` carries `(__xa_xif_feat "t21")`.
 (def- xal-t21a-prod-has-marker-p ((pidx i64) (ictx vec)) -> bool
   (let ((pinfo (get (at (xal-t21a-info-of ictx) 1) pidx)))
