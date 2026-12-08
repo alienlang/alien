@@ -50,7 +50,7 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
     <td valign="middle">
       <strong><a href="#3-web-alienweb">3. Web (AlienWeb)</a></strong> (<a href="docs/ALIEN-WEB-GUIDE.md">Web</a> · <a href="docs/ALIEN-MVC-GUIDE.md">MVC</a> · <a href="https://yariv.github.io/alien/playground/">Live Playground</a>)<br>
       • A zero-C, green-actor web stack and compile-time full-stack MVC framework.<br>
-      • <strong>474.6k req/s</strong> JSON API (2.21x Go), <strong>33.2k req/s</strong> full-stack SSR (6.91x Go, 5.8x less RAM than Bun), <strong>925</strong> public Lean proofs.
+      • <strong>474.6k req/s</strong> JSON API (2.21x Go), <strong>49.5k req/s</strong> full-stack SSR (10.2x Go, 5.7x less RAM than Bun), <strong>161.1k req/s</strong> MVCC writes (1.15x Go), <strong>925</strong> public Lean proofs.
     </td>
   </tr>
   <tr>
@@ -432,9 +432,10 @@ $$;
   - **58** AlienMVC modules with SSE/WebSocket live views and `wasm32` browser RPC
   - **143** public Lean 4 MVC proofs ([`AlienMvcSafety.lean`](bench/verify/mvc/AlienMvcSafety.lean))
   - Full-stack board app in **211 LOC** (**2.4x-2.5x** smaller than Go/Raw)
-  - **33.2k req/s** full-stack SSR (**6.91x** Go; **5.8x** lower RAM & p99 than Bun at `26.7 MB`)
-  - **152.1k req/s** Bearer JSON (**1.18x** Bun, **2.37x** Go)
-  - **122.0k req/s** MVCC writes (**1.93x** lower p99 than Go)
+  - **49.5k req/s** full-stack SSR (**10.2x** Go, **1.48x** Bun; **5.7x** lower RAM & **7.4x** lower p99 than Bun at `28.8 MB`)
+  - **167.6k req/s** Bearer JSON (**1.24x** Bun, **2.61x** Go; `377 us` p99 at `22.4 MB`)
+  - **161.1k req/s** MVCC writes (**1.15x** Go at **2.26x** lower p99, `442 us`)
+  - **259.0k req/s** `422` SSR re-renders (**2.38x** Bun, **2.55x** Go; `315 us` p99 at `18.2 MB`)
 - **Core API, RPC, SSR, CDC & TLS 1.3 throughput ([benchmarks](bench/web/README.md)):**
   - **474.6k req/s** JSON API (**2.21x** Go, **3.66x** Node)
   - **574.8k RPC/s** typed binary RPC (**4.1%** faster than C, **1.17x** Go)
