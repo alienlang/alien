@@ -244,6 +244,10 @@
        "if(!check_frame(c2,1,104,p4,64)){return 26;}\n"
        "e=(ns_now()-t0)/1000;if(pus>maxp){maxp=pus;}if(e>maxe){maxe=e;}\n"
        "if(!wr_all(pin[1],\"P 5 105 0\\n\",10)||!rd_line(pout[0],line,sizeof(line),1000)||sscanf(line,\"OK %d %lld\",&sent,&pus)!=2||sent!=1||!check_frame(c2,5,105,NULL,0)){return 27;}\n"
+       "int c3=dial(port);if(c3<0){return 29;}\n"
+       "uint8_t spam[20480];memset(spam,'X',sizeof(spam));(void)send(c3,spam,sizeof(spam),MSG_NOSIGNAL);nanosleep(&sl,NULL);\n"
+       "if(!wr_all(pin[1],\"P 5 106 0\\n\",10)||!rd_line(pout[0],line,sizeof(line),1000)||sscanf(line,\"OK %d %lld\",&sent,&pus)!=2||sent!=1||!check_frame(c2,5,106,NULL,0)){close(c3);return 30;}\n"
+       "close(c3);\n"
        "wr_all(pin[1],\"Q\\n\",2);close(pin[1]);close(pout[0]);close(c2);int st=0;waitpid(pid,&st,0);\n"
        "if(!WIFEXITED(st)||WEXITSTATUS(st)!=0||maxp>=5000||maxe>=15000){fprintf(stderr,\"perf/exit fail st=%d maxp=%lld maxe=%lld\\n\",st,maxp,maxe);return 28;}\n"
        "printf(\"PASS wake_direct_us=%lld wake_atomic_us=%lld max_push_us=%lld max_e2e_us=%lld\\n\",(long long)wd,(long long)wa,maxp,maxe);return 0;}\n"))
@@ -348,7 +352,13 @@
                         "dv.setUint32(0, 0x56444D41, true); f2[4] = 3; dv.setUint32(5, 3, true); dv.setUint32(13, msg.length, true); f2.set(msg, 17);\n"
                         "s.onmessage({ data: f2.buffer }); const h2 = doc.querySelector('[data-alien-dev-hud=\"1\"]'); assert(h2 && h2.textContent.includes('amdv err'));\n"
                         "const f3 = new Uint8Array(17 + 4); const dv3 = new DataView(f3.buffer); dv3.setUint32(0, 0x56444D41, true); f3[4] = 1; dv3.setUint32(5, 3, true); dv3.setUint32(13, 4, true);\n"
-                        "s.onmessage({ data: f3.buffer }); assert.equal(doc.querySelector('[data-alien-dev-hud=\"1\"]'), null); assert.equal(errs.length, 2); c.close();\n"
+                        "s.onmessage({ data: f3.buffer }); assert.equal(doc.querySelector('[data-alien-dev-hud=\"1\"]'), null); assert.equal(errs.length, 2);\n"
+                        "const f4 = new Uint8Array(17 + 4); const dv4 = new DataView(f4.buffer); dv4.setUint32(0, 0x56444D41, true); f4[4] = 1; dv4.setBigUint64(5, (1n << 53n) + 1n, true); dv4.setUint32(13, 4, true);\n"
+                        "const f5 = new Uint8Array(17 + 4); const dv5 = new DataView(f5.buffer); dv5.setUint32(0, 0x56444D41, true); f5[4] = 1; dv5.setBigUint64(5, (1n << 53n) + 2n, true); dv5.setUint32(13, 4, true);\n"
+                        "s.onmessage({ data: f4.buffer }); s.onmessage({ data: f5.buffer });\n"
+                        "assert.equal(c.state.applied.length, 4);\n"
+                        "const f6 = new Uint8Array(8); new DataView(f6.buffer).setUint32(0, 3, true); s.onmessage({ data: f6.buffer });\n"
+                        "assert.equal(c.state.applied.length, 5); c.close();\n"
                         "console.log('PASS_WEB_HUD');\n"))
              (r (sh/exec-cmd (list node "--input-type=module" "-e" code) "")))
         (result "Web am_web_dev_client.mjs DIAG_ERR HUD (JSON + binary AMDV) + auto-dismiss"

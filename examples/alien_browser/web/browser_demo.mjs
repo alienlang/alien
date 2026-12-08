@@ -699,7 +699,8 @@ async function runAttempt(a, u, signal, onPartial) {
         }
       }
     : null;
-  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || {}, onChunk, a.kind !== "jina");
+  const wrapPlain = a.kind !== "jina" && !/\.aml(?:\?|#|$)/i.test(a.pageUrl || u.href);
+  const raw = await fetchTextStream(a.url, signal, a.ms, a.opts || {}, onChunk, wrapPlain);
   if (a.kind === "jina") {
     if (isJinaErrorEnvelope(raw)) throw new Error("upstream TLS/connection error");
     return { html: jinaReaderToHtml(raw, a.pageUrl || u.href), via: a.via, themed: true, effectiveUrl: a.downgradedUrl || null };
