@@ -1888,9 +1888,8 @@ public final class AlienViewReconciler {
             publishCommitted(patch);
         } finally {
             applying = false;
-            if (patch.ops == opPool) {
-                releaseAllScratch();
-            }
+            /* shadowRevision++ invalidated every earlier ValidatedPatch (including any sibling that borrowed opPool). */
+            releaseAllScratch();
         }
     }
 

@@ -546,6 +546,43 @@ async function main() {
   assert.equal(s2.state().cursor, 2, "monotonic cursor advanced to 2");
   assert.equal(s2.ack("op-gap", 5), false, "fail-closed cursor gap latches resync=true");
   assert.equal(s2.state().resync, true);
+  // Fail-closed: while resync is latched, replay() and ack() must preserve pending outbox ops!
+  assert.equal(s2.enqueue("op-after-gap", { k: "like", p: 2 }), true);
+  const resyncApplied = [];
+  assert.equal(s2.replay((x) => { resyncApplied.push(x.id); return true; }), 1, "replay fails closed while resync=true");
+  assert.deepEqual(resyncApplied, [], "replay must not invoke callback while resync=true");
+  assert.equal(s2.ack("op-after-gap", 3), false, "ack fails closed while resync=true");
+  assert.equal(s2.state().outbox.length, 1, "outbox preserved while resync=true");
+  // Recovery transition (MED-5): invalid/regressing resynced() stays latched; valid cursor clears resync & drains outbox
+  assert.equal(s2.resynced(1), false, "regressing cursor rejected by resynced()");
+  assert.equal(s2.resynced(NaN), false, "NaN cursor rejected by resynced()");
+  assert.equal(s2.state().resync, true, "resync remains latched after invalid resynced()");
+  assert.equal(s2.resynced(5), true, "valid non-regressing cursor clears resync");
+  assert.equal(s2.state().resync, false, "resync cleared after recovery");
+  assert.equal(s2.state().cursor, 5, "cursor updated to server resync cursor");
+  assert.equal(s2.replay(() => true), 0, "pending outbox drains after resynced()");
+  const s2Reload = createOfflineStore(fakeLS);
+  assert.equal(s2Reload.state().resync, false, "cleared resync persists across cold reload");
+  assert.equal(s2Reload.state().outbox.length, 0, "drained outbox persists across cold reload");
+  // Malformed ack sequence on healthy store rejects without latching resync or dropping op
+  const healthMap = new Map();
+  const sH = createOfflineStore({ getItem: (k) => healthMap.get(k) ?? null, setItem: (k, v) => healthMap.set(k, String(v)) });
+  sH.enqueue("h1", 1); sH.enqueue("h2", 2);
+  assert.equal(sH.ack("h1", undefined), false, "malformed undefined sq rejected");
+  assert.equal(sH.state().resync, false, "malformed sq does not latch resync");
+  assert.equal(sH.ack("h2", 1), true, "healthy store still accepts next valid ack");
+  assert.equal(sH.state().outbox.length, 1, "unacked h1 preserved while h2 drained");
+  // Hydration guard: cursor > 2^31-1 must not wrap negative via |0; corrupted cursor preserves outbox & latches resync
+  const bigStore = new Map([["alienpic:offline:v1", JSON.stringify({ v: 1, c: 2147483648, r: 0, q: [] })]]);
+  const sBig = createOfflineStore({ getItem: (k) => bigStore.get(k) ?? null, setItem: (k, v) => bigStore.set(k, String(v)) });
+  assert.equal(sBig.state().cursor, 2147483648, "safe integer cursor >= 2^31 does not wrap negative");
+  for (const badC of [2.5, "7", 2 ** 53, -1]) {
+    const badMap = new Map([["alienpic:offline:v1", JSON.stringify({ v: 1, c: badC, r: 0, q: [{ id: "keep-me", ev: 1 }] })]]);
+    const sBad = createOfflineStore({ getItem: (k) => badMap.get(k) ?? null, setItem: (k, v) => badMap.set(k, String(v)) });
+    assert.equal(sBad.state().cursor, 0, `corrupted cursor ${String(badC)} resets to 0`);
+    assert.equal(sBad.state().resync, true, `corrupted cursor ${String(badC)} latches resync`);
+    assert.equal(sBad.state().outbox.length, 1, `corrupted cursor ${String(badC)} preserves pending outbox`);
+  }
   console.log("[PASS] Offline-first AlienPic outbox persistence, idempotency, cold reload & fail-closed cursor");
 
   assert.equal(faults.length, 0, "Zero host faults across all 18 flows");
