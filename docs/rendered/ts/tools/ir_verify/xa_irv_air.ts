@@ -1678,9 +1678,9 @@ export function xavAirTcSlotRow(name: string, rows: readonly unknown[]): unknown
 }
 
 /**
- * Static builtin closure names: every xa-builtin-info entry with a closure label (src/xa_comp_analysis.aln, the
- * ffi-* and shm-ring-* builtins included) plus the xa-air-l-builtin-sym-p helper tables (src/xa_air_lower.aln);
- * every entry is a 0-capture runtime closure taking and returning tagged vals.
+ * Static builtin closure names, covering every xa-builtin-info entry (src/xa_comp_mac.aln) whose closure label
+ * xa-air-rt-bclo-table (src/xa_air_rt_link.aln) defines, plus the xa-air-l-builtin-sym-p helper tables
+ * (src/xa_air_lower.aln); every entry is a 0-capture runtime closure taking and returning tagged vals.
  */
 export function xavAirBuiltinCloNames(): XaiStrList {
   return [
@@ -2061,7 +2061,55 @@ export function xavAirBuiltinCloNames(): XaiStrList {
     "xa-jit-sandbox-isolated",
     "xa-jit-sandbox-stats",
     "xa-try",
-    "xa-write-elf-raw"
+    "xa-write-elf-raw",
+    "bytes-crc32c",
+    "bytes-from-tvec",
+    "bytes-to-f32-vec",
+    "bytes-to-f64-vec",
+    "bytes-to-i32-vec",
+    "bytes-to-i64-vec",
+    "f32-beam-search",
+    "f32-beam-step",
+    "f32-vec-dot-at",
+    "f32-vec-dot-batch",
+    "f32-vec-dot-rows",
+    "f32-vec-rng-select",
+    "f64-beam-merge",
+    "f64-beam-pop",
+    "f64-beam-reset",
+    "f64-beam-sort",
+    "f64-vec-dot-sel",
+    "f64-vec-filter-sel",
+    "f64-vec-mask-dot",
+    "f64-vec-mask-filter",
+    "f64-vec-mul-add1",
+    "f64-vec-scatter-add",
+    "f64-vec-scatter-add2",
+    "fd-mmap-read-f32-vec",
+    "fd-mmap-read-i32-vec",
+    "i32-vec-filter-range",
+    "i32-vec-filter-sel",
+    "i32-vec-hist",
+    "i32-vec-mask-range",
+    "i32-vec-pack-cond",
+    "i64-vec-count-distinct-sel",
+    "i64-vec-ecc",
+    "i64-vec-hash-sum",
+    "i64-vec-ntt",
+    "i64-vec-pqmul",
+    "i64-vec-radix-part8",
+    "u8-vec-adc-rows",
+    "u8-vec-hamming-rows",
+    "uring-close",
+    "uring-open",
+    "uring-ring-pread-u8",
+    "uring-ring-pwrite-sync",
+    "vec-append",
+    "vec-drop",
+    "vec-push",
+    "vec-sub",
+    "vec-tail",
+    "vec-take"
   ];
 }
 
