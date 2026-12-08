@@ -24,6 +24,7 @@
         (cons "ext/ml_mobile/ampk_tiers.c" "")
         (cons "ext/ml_mobile/ampk_cpu.c" "")
         (cons "ext/ml_mobile/ampk_validate.c" "")
+        (cons "ext/ml_mobile/ampk_plan.c" "")
         (cons "ext/ml_mobile/ampk_fenv.c" "")))
 
 ;; The production architecture flags of a unit with these features on a HOST_ARCH condition, read from the
@@ -814,7 +815,7 @@
 ;; keeps every unit it is charged for.
 (def- wasm-exports () -> (list str)
   (append (wasm-kernel-exports)
-          (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_fenv_call" "--export=ampk_fenv_enter"
+          (list "--export=ampk_validate_prefix" "--export=ampk_validate_tensors" "--export=ampk_validate_plan" "--export=ampk_fenv_call" "--export=ampk_fenv_enter"
                 "--export=ampk_fenv_leave" "--export=ampk_fenv_read")))
 
 ;; Link the wasm32 objects with every kernel exported, or a SKIP line when wasm-ld is missing.
@@ -1012,7 +1013,7 @@
                           (fenv-report "dispatch test aarch64 max" dc (list qemu "-cpu" "max" dbin "dotprod" "1" "1"))))))))))
 
 ;; The component budgets of Section 7.11 (bytes, Apple full profile) that are not landed yet, as (name . bytes);
-;; the landed units are measured instead. Core is only partly landed (the structural validator and the
+;; the landed units are measured instead. Core is only partly landed (the structural and plan validators and the
 ;; environment wrapper), so its whole reservation stays counted as well (conservative).
 (def- unlanded-components ((full bool)) -> (list (pair str i64))
   (append (list (cons "core" 36000) (cons "attention and norms" 14000) (cons "sampler and tokenizer" 14000))
@@ -1021,12 +1022,12 @@
 ;; The text kernels' budget: the kernels of every tier and dispatch.
 (def- kernel-budget () -> i64 64000)
 
-;; The core budget the landed core units (the structural validator and the environment wrapper, Section 7.11) are
-;; held to.
+;; The core budget the landed core units (the structural and plan validators and the environment wrapper, Section
+;; 7.11) are held to.
 (def- core-budget () -> i64 36000)
 
 ;; The landed units that belong to core rather than to the text kernels.
-(def- core-unit-p ((path str)) -> bool (or (s/contains path "ampk_validate") (s/contains path "ampk_fenv")))
+(def- core-unit-p ((path str)) -> bool (or (s/contains path "ampk_validate") (s/contains path "ampk_plan") (s/contains path "ampk_fenv")))
 
 ;; The units of the text kernels (every unit outside core).
 (def- kernel-units ((us (list (pair str str)))) -> (list (pair str str))

@@ -99,9 +99,9 @@
                       "[PASS] fenv")
           (mlm-fenv-checks wd t0 (cdr tiers)))))
 
-;; The ml_mobile structural validator with the harness that replays the container fixtures (Section 10.2).
+;; The ml_mobile structural and plan validators with the harness that replays the container fixtures (Section 10.2).
 (def- mlm-format-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_validate.c" "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
+  (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" "tests/ml_mobile/format_harness.c" "tests/ml_mobile/harness_hosted.c"))
 
 ;; Write the container fixtures and their expected verdicts into wd/mlm-format with the format suite's --emit
 ;; mode; returns 0, or 1 after a [FAIL] line when that fails.
