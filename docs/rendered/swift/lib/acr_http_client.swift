@@ -484,7 +484,10 @@ enum AcrHttpClient {
         let te = (stringp(te0) ? te0 : "")
         let cl0 = (hasCl != nil ? hm["content-length"] : "")
         let cl = (stringp(cl0) ? httpParseNonnegInt(cl0) : -1)
-        let noBody = (method == "HEAD" || status == 204 || status == 304)
+        let noBody = (method == "HEAD" ||
+            status == 204 ||
+            status == 304 ||
+            (method == "CONNECT" && status >= 200 && status < 300))
         let br = ({
             if noBody != nil {
                 return makeDlres("ok", "", rest, s)
@@ -510,6 +513,7 @@ enum AcrHttpClient {
             return exFail(br, nil, "body-too-large")
         } else {
             return HttpReadEx(tag: "ok", why: "", resp: HttpRespEx(status: status, version: ver, headerList: hl, headBytes: hb, body: dlresData(br), keepAlive: (!(noBody != nil) &&
+                !(method == "CONNECT") &&
                 (hasTe != nil || hasCl != nil) &&
                 Int64(dlresRest(br).count) == 0 &&
                 !(hasTe != nil && ver == "HTTP/1.0") &&

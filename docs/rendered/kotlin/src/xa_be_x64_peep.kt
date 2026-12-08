@@ -5074,6 +5074,7 @@ private fun xaBeX64SpMentionsRegP(ins: Any?, r: Any?): Any? {
             op == 64L ||
             op == 65L ||
             op == 66L ||
+            op == 238L ||
             op == 67L ||
             op == 70L ||
             op == 137L ||

@@ -864,7 +864,7 @@ def xav_inst_rw_masks(ins):
         return (xav_bitm(xav_i1(ins)), 0, 0, 0)
     elif al_equal(__xar_case_k, 63) or al_equal(__xar_case_k, 64):
         return ((1 | xav_bitm(xav_i1(ins))), 5, 0, 0)
-    elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66):
+    elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 238):
         return ((5 | xav_bitm(xav_i1(ins))), 5, 0, 0)
     elif al_equal(__xar_case_k, 68):
         return (0, 5, 0, 0)
@@ -1304,7 +1304,7 @@ def xav_update_vkind(ins: list[Any], prev_ins, prev_vk: int, prev_nfx: int, rsp:
         return (xav_vk_set(vk, dst, k), rslots, nnfx)
     elif al_equal(__xar_case_k, 52):
         return (xav_vk_set(vk, 2, 2), rslots, xav_nfx_clr(nfx, 2))
-    elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 233):
+    elif al_equal(__xar_case_k, 65) or al_equal(__xar_case_k, 66) or al_equal(__xar_case_k, 68) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 238):
         return (xav_vk_set(xav_vk_set(vk, 0, 2), 2, 2), rslots, xav_nfx_clr(xav_nfx_clr(nfx, 0), 2))
     elif al_equal(__xar_case_k, 77):
         dst = xav_i1(ins)

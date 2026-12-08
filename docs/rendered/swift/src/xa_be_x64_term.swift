@@ -3529,8 +3529,8 @@ func xaBeX64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
         let op = ins.0
         if !numberp(op) {
             return ("non-integer opcode at #" + String(idx), errs)
-        } else if (op < 0 || op > 237 || op == 146 || op == 147 || op == 149 || op == 182) {
-            return ("opcode out of range 0..237 at #" + String(idx), errs)
+        } else if (op < 0 || op > 238 || op == 146 || op == 147 || op == 149 || op == 182) {
+            return ("opcode out of range 0..238 at #" + String(idx), errs)
         } else if op == 191 {
             if (ins.1 == nil ||
                 (ins.1.1 == nil &&
@@ -3622,7 +3622,8 @@ func xaBeX64ChkOneInst(_ ins: Any?, _ idx: Any?, _ errs: Any?) -> Any? {
             op == 66 ||
             op == 67 ||
             op == 138 ||
-            op == 207) {
+            op == 207 ||
+            op == 238) {
             if xaBeX64ChkRegP(nth(1, ins)) != nil {
                 return errs
             } else {

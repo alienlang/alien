@@ -867,7 +867,10 @@ func respExBody(s Dlsrc, rest string, method string, dl int64, maxBody int64, ve
 	te := func() any { if stringp(te0) { return te0 }; return "" }()
 	cl0 := func() any { if alTruthy(hasCl) { return alGet(hm, "content-length") }; return "" }()
 	cl := func() any { if stringp(cl0) { return httpParseNonnegInt(cl0) }; return -1 }()
-	noBody := (alEqual(method, "HEAD") || (status == 204) || (status == 304))
+	noBody := (alEqual(method, "HEAD") ||
+		(status == 204) ||
+		(status == 304) ||
+		(alEqual(method, "CONNECT") && (status >= 200) && (status < 300)))
 	br := func() any {
 		if alTruthy(noBody) {
 			return makeDlres(alSym("ok"), "", rest, s)
@@ -911,24 +914,29 @@ func respExBody(s Dlsrc, rest string, method string, dl int64, maxBody int64, ve
 					(!alTruthy(noBody)),
 					func() any {
 						return alAnd(
-							alOr(hasTe, func() any { return hasCl }),
+							(!(alEqual(method, "CONNECT"))),
 							func() any {
 								return alAnd(
-									(alLen(dlresRest(br)) == 0),
+									alOr(hasTe, func() any { return hasCl }),
 									func() any {
 										return alAnd(
-											(!(alTruthy(hasTe) && alEqual(ver, "HTTP/1.0"))),
+											(alLen(dlresRest(br)) == 0),
 											func() any {
 												return alAnd(
+													(!(alTruthy(hasTe) && alEqual(ver, "HTTP/1.0"))),
 													func() any {
-														_ = dlresSrc(br)
-														if false {
-															return (alLen(tls.acrTlsReadAhead(c)) == 0)
-														}
-														return true
-													}(),
-													func() any {
-														return httpShouldKeepAliveP(ver, hm)
+														return alAnd(
+															func() any {
+																_ = dlresSrc(br)
+																if false {
+																	return (alLen(tls.acrTlsReadAhead(c)) == 0)
+																}
+																return true
+															}(),
+															func() any {
+																return httpShouldKeepAliveP(ver, hm)
+															},
+														)
 													},
 												)
 											},

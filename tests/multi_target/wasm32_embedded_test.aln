@@ -586,7 +586,7 @@
        "const log = [];\n"
        "let mem = null;\n"
        "const env = {};\n"
-       "if (mode === 'ports' || mode === 'noimp' || mode === 'fixed' || mode === 'imp2g') {\n"
+       "if (mode === 'ports' || mode === 'noimp' || mode === 'fixed' || mode === 'floor' || mode === 'imp2g') {\n"
        "  mem = new WebAssembly.Memory({ initial: Number(minP), maximum: Number(maxP) });\n"
        "  env.memory = mem;\n"
        "}\n"
@@ -603,11 +603,11 @@
        "  let grewPast = false; try { mem.grow(Number(maxP) + 1); grewPast = true; } catch (_) {}\n"
        "  if (grewPast) throw new Error('memory grew past max');\n"
        "  console.log('ports=' + r + ' calls=' + log.join(',') + ' capfail=ok');\n"
-       "} else if (mode === 'fixed') {\n"
+       "} else if (mode === 'fixed' || mode === 'floor') {\n"
        "  const r = e.work(120n);\n"
        "  let grew = false; try { mem.grow(1); grew = true; } catch (_) {}\n"
        "  if (grew) throw new Error('fixed memory grew');\n"
-       "  console.log('fixed=' + r + ' capfail=ok');\n"
+       "  console.log(mode + '=' + r + ' capfail=ok');\n"
        "} else {\n"
        "  const m = mem || e.memory;\n"
        "  const before = m.buffer.byteLength / 65536;\n"
@@ -618,6 +618,48 @@
        "  if (g < 0 || before < Number(minP) || after !== before + 4 || grewPast) throw new Error('grow check failed');\n"
        "  console.log(mode + '=' + r + ' grow=+4 capfail=ok');\n"
        "}\n"))
+
+;; Value of the decimal digits of `s` starting at `i` (`acc` stays -1 when there are none).
+(def- digits-at ((s str) (i i64) (acc i64)) -> i64
+  (if (and (fx< i (len s)) (fx>= (at s i) 48) (fx<= (at s i) 57))
+    (digits-at s (fx+ i 1) (fx+ (fx* (if (fx< acc 0) 0 acc) 10) (fx- (at s i) 48)))
+    acc))
+
+;; Decimal number right after the first `key` in the combined output of a failing `argv`, or -1.
+(def- reject-num ((argv (list str)) (key str)) -> i64 !exec
+  (let* ((r (sys-exec argv "")) (txt (cat (nth 1 r) (nth 2 r))) (p (string-find txt key 0)))
+    (if (or (equal (car r) 0) (fx< p 0)) -1 (digits-at txt (fx+ p (len key)) -1))))
+
+;; TC1 limits that only a whole build can check: an extern-c symbol named `memory` cannot share the imported
+;; env.memory (the module could never link), and --wasm-max-pages must hold the static image plus the runtime startup
+;; heap; the reported minimum is rejected one page lower and built as a fixed-size imported memory for the live run.
+;; Returns (passes minimum-pages floor.wasm).
+(def- tc1-floor ((nsrc str) (dir str)) -> list (!fs !exec !io)
+  (let* ((msrc (cat dir "/tc1_memsym.aln"))
+         (_w (write-file msrc (cat "(extern-c host-mem \"memory\" ((x i64)) -> i64)\n"
+                                   "(def run-mem ((x i64)) -> i64 !ffi (host-mem x))\n"
+                                   "(export-c \"run_mem\" run-mem ((x i64)) -> i64)\n")))
+         (cw (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"))
+         (r1 (emb-reject "--wasm-import-memory rejects an extern-c symbol named memory" "reserves the env.memory import"
+               (append cw (list "--wasm-import-memory" "--file" msrc "--out-obj" (cat dir "/tc1_memsym.wasm")))))
+         (r2 (emb-reject "--gc-size 256 MiB nursery beyond --wasm-max-pages 4096 rejected" "plus the runtime startup heap"
+               (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--gc-size" "268435456" "--wasm-max-pages" "4096"
+                     "--file" nsrc "--out-obj" (cat dir "/tc1_gc256.wasm"))))
+         (img (reject-num (append cw (list "--wasm-max-pages" "1" "--file" nsrc "--out-obj" (cat dir "/tc1_f.wasm")))
+                "static image ("))
+         (need (reject-num (append cw (list "--wasm-max-pages" (str (fx+ img 1)) "--file" nsrc "--out-obj"
+                                            (cat dir "/tc1_f.wasm")))
+                 "needs at least "))
+         (_n (if (and (fx> img 0) (fx> need (fx+ img 1)))
+               (print (cat "[PASS] tc1 startup-heap floor reported (image " (str img) " pages, minimum " (str need) ")"))
+               (error (cat "tc1 floor: image " (str img) " pages, minimum " (str need)))))
+         (r3 (emb-reject "--wasm-max-pages one page below the reported minimum rejected" "plus the runtime startup heap"
+               (append cw (list "--wasm-max-pages" (str (fx- need 1)) "--file" nsrc "--out-obj" (cat dir "/tc1_f.wasm")))))
+         (fw (cat dir "/tc1_floor.wasm"))
+         (_b (emb-run "build tc1 floor"
+               (append cw (list "--wasm-import-memory" "--wasm-min-pages" (str need) "--wasm-max-pages" (str need)
+                                "--file" nsrc "--out-obj" fw)))))
+    (list (+ r1 r2 r3 1) need fw)))
 
 ;; Run TC1 imported-memory + >256 MiB max-pages binary decode and live engine checks; returns pass count.
 (def- run-tc1 ((dir str)) -> i64 (!fs !fs-ro !exec !io)
@@ -680,6 +722,8 @@
          (_b7 (emb-run "build tc1 hi2g"
                 (list "./build/alien" "--target" "wasm32-web" "--lib" "-O2" "--wasm-compact"
                       "--wasm-max-pages" "36864" "--file" hsrc "--out-obj" hi2g)))
+         ;; 5b. env.memory reservation and the startup-heap floor of --wasm-max-pages (exact minimum built below)
+         (fl (tc1-floor nsrc dir))
          ;; 6. xa-obj-wasm encoder unit selftest (includes memory-import encoding cases)
          (pp (emb-run "xa-obj-wasm-pp-selftest-cli"
                (list "./build/alien-compiler" "--call" "xa-obj-wasm-pp-selftest-cli")))
@@ -692,9 +736,10 @@
                       (list "def1g" k1g "128" "16384" "def1g=3192 grow=+4 capfail=ok")
                       (list "imp2g" imp2g "128" "32768" "imp2g=3192 grow=+4 capfail=ok")
                       (list "fixed" fix64 "64" "64" "fixed=2532 capfail=ok")
+                      (list "floor" (nth 2 fl) (str (nth 1 fl)) (str (nth 1 fl)) "floor=2532 capfail=ok")
                       (list "hi2g" hi2g "128" "36864" "hi2g=ok neg=1 cstr=16 bridge=123456789")))
          (n-live (+ (run-tc1-engine "node" js cases 0) (run-tc1-engine "bun" js cases 0))))
-    (+ 5 n-live)))
+    (+ 5 (nth 0 fl) n-live)))
 
 ;; Run every TC1 live case on one JavaScript engine (SKIP when absent).
 (def- run-tc1-engine ((name str) (js str) (cases list) (acc i64)) -> i64 (!fs-ro !exec !io)

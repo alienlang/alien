@@ -974,6 +974,7 @@ xa_be_x64_rcs_can_strip_frame_p(Xs, SeenPro) ->
                                     (Op =:= 64) orelse
                                     (Op =:= 65) orelse
                                     (Op =:= 66) orelse
+                                    (Op =:= 238) orelse
                                     (Op =:= 67) orelse
                                     (Op =:= 80) orelse
                                     (Op =:= 84) orelse

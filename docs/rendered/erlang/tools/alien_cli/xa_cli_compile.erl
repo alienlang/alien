@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 154 fns, 0 structs | 65 effectful]
+% [Alien pure view (erlang) | 155 fns, 0 structs | 66 effectful]
 % effects: sys-exec=14
 -module(alien_mod).
 -export([xac_input_flags/1, xac_build_summary/4, xac_emit_build_ok/5, xac_build_staging_dir/1, xac_finish_build/6, xac_emit_build_fail/6, xac_build_xao/6, xac_air_full_prof_args/1, xac_air_dbg_args/2, xac_debug_info_err/1, xac_debug_bad_map/1, xac_debug_info_mode_err/1, xac_debug_maps/2, xac_abs_paths/3, xac_debug_import_paths/3, xac_debug_pair_paths/4, xac_str_insert/2, xac_str_lt_p/3, xac_debug_rt_names/3, xac_debug_rt_sources/3, xac_lisp_str_list/2, xac_debug_parts/2, xac_lisp_pair_list/2, xac_debug_spec/2, xac_debug_obj_flags/2, xac_debug_map_strs/2, xac_debug_push_each/3, xac_acr_opts_entry_p/1, xac_acr_opts_args/1, xac_run_elf_compile/3, xac_patch_elf_gc_size/2, xac_build_elf_as/6, xac_build_elf/5, xac_fast_eligible_p/1, xac_current_dir/0, xac_caller_path/2, xac_try_build_fast/3, xac_resolve_ext_bin/1, xac_run_built/5, xac_acr_obj_target_p/1, xac_acr_obj_kind/1, xac_apple_acr_obj_argv/3, xac_obj_compile_argv/3, xac_stock_obj_compile_argv/3, xac_prefix_link_args_loop/3, xac_find_host_bin/1, xac_android_clang_name/1, xac_ndk_env_probe/2, xac_find_android_clang/1, xac_find_win_linker/0, xac_llvm_ar_path_p/1, xac_find_apple_ar/0, xac_link_mode/1, xac_argv_quote_loop/2, xac_argv_to_cmdline/1, xac_preflight_link_tool/1, xac_wrap_link_args_loop/4, xac_build_win_link_argv/4, xac_build_host_link_argv/4, xac_link_soname/1, xac_soname_err/1, xac_staged_obj_name/1, xac_echo_cross_link_cmd/2, xac_do_compile_obj/3, xac_do_compile_with/4, xac_cleanup_opt_pair/1, xac_run_egraph_opt/3, xac_run_lean_on/5, xac_do_lean/3, xac_run_render_on/5, xac_do_render/3, xac_path_not_regular_p/1, xac_replace_all_loop/5, xac_replace_all/3, xac_do_fmt/3, xac_ensure_bundle_cached/2, xac_acr_no_needles_p/2, xac_acr_source_actor_free_p/1, xac_do_compile_file/5, xac_output_alias_st_p/3, xac_output_alias_p/2, xac_manifest_output_alias_loop/5, xac_build_output_alias_p/3, xac_dup_def_name/1, xac_dup_scan_forms/4, xac_dup_scan_files/3, xac_manifest_dup_paths/4, xac_manifest_dup_err/2, xac_top_def_name/1, xac_export_names_p/2, xac_run_shadow_scan/3, xac_run_shadowed_p/2, xac_validate_out_path/4, xac_validate_obj_outputs/2, xac_do_compile/3, xac_eval_limit_ok_p/1, xac_do_eval_fast/3, xac_probe_lean_exe/0, xac_count_byte_loop/4, xac_count_substr_loop/5, xac_count_substr/2, xac_count_lines/1, xac_lean_ident_start_p/1, xac_lean_ident_char_p/1, xac_lean_skip_char/3, xac_lean_forbidden_tok_p/1, xac_has_lean_warning_loop/3, xac_has_lean_warning_p/1, xac_lean_skip_line_comment/3, xac_lean_skip_block_comment/4, xac_lean_skip_str/3, xac_lean_skip_interp_str/3, xac_lean_count_hashes/4, xac_lean_match_hashes_p/4, xac_lean_skip_raw_str/4, xac_lean_scan_ident_end/3, xac_lc_first/1, xac_parse_lisp/1, xac_is_ws/1, xac_is_delim/1, xac_skip_comment/3, xac_skip_str_bytes/3, xac_push_wasm_flags/2]).
@@ -215,10 +215,20 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                         false -> R1
                                     end,
                                     R3 = xac_push_opt_flag(R2, "--verify-ir", maps:get("verify-ir", Opts, nil)),
+                                    R4 = xac_push_opt_flag(R3, "--strict-types", maps:get("strict-types", Opts, nil)),
+                                    R5 = xac_push_opt_flag(R4, "--no-typecheck", maps:get("no-typecheck", Opts, nil)),
+                                    R6 = xac_push_opt_flag(R5, "-O2", maps:get("o2", Opts, nil)),
+                                    R7 = case al_truthy(maps:get("acr-coop", Opts, nil)) of
+                                        true -> al_cons("--acr-coop", R6);
+                                        false -> case al_truthy(maps:get("acr", Opts, nil)) of
+                                            true -> al_cons("--acr", R6);
+                                            false -> R6
+                                        end
+                                    end,
                                     Fpc = maps:get("fp-contract", Opts, nil),
                                     Cmd = lists:reverse(case (Fpc =:= nil orelse Fpc =:= []) of
-                                    true -> R3;
-                                    false -> al_cons(("--fp-contract=" ++ Fpc), R3)
+                                    true -> R7;
+                                    false -> al_cons(("--fp-contract=" ++ Fpc), R7)
                                 end),
                                     Ex = sys_exec(Cmd, ""),
                                     Rc = al_nth(0, Ex),
@@ -228,7 +238,11 @@ xac_build_xao(Opts, Compiler, SelfDir, BinPath, T0, EmitOk) ->
                                     case ((not (Rc =:= 0)) andalso
                                         al_truthy(maps:get("xao-nan-fallback", Opts, nil)) andalso
                                         (ManOpt =:= nil orelse ManOpt =:= []) andalso
-                                        (string_find((Out ++ Err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) of
+                                        al_truthy(begin
+                                            Comb = (Out ++ Err),
+                                            ((string_find(Comb, "Cannot serialize f64 NaN as Alien source", 0) >= 0) orelse
+                                                (string_find(Comb, "defined in a separately compiled unit", 0) >= 0))
+                                        end)) of
                                         true -> -2;
                                         false -> case (not (Rc =:= 0)) of
                                             true -> xac_emit_build_fail(Opts, Out, Err, Rc, "xao linker failed", T0);
@@ -2165,14 +2179,14 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                             end
                         end
                     end,
-                    Res = case (al_truthy(maps:get("acr", Opts, nil)) andalso al_null(maps:get("acr-fastpath", Opts, nil))) of
-                        true -> Bname = case al_truthy(xac_a64_target_p(Opts)) of
-                            true -> "acr-a64";
-                            false -> "acr"
-                        end,
-                        al_cons(xac_build_elf_as(Opts, Compiler, Staged, Bname, T0, EmitOk), Bname);
-                        false -> case al_truthy(maps:get("xao-cache", Opts, nil)) of
-                            true -> al_cons(xac_build_xao(Opts, Compiler, SelfDir, Staged, T0, EmitOk), "xao");
+                    Res = case al_truthy(maps:get("xao-cache", Opts, nil)) of
+                        true -> al_cons(xac_build_xao(Opts, Compiler, SelfDir, Staged, T0, EmitOk), "xao");
+                        false -> case (al_truthy(maps:get("acr", Opts, nil)) andalso al_null(maps:get("acr-fastpath", Opts, nil))) of
+                            true -> Bname = case al_truthy(xac_a64_target_p(Opts)) of
+                                true -> "acr-a64";
+                                false -> "acr"
+                            end,
+                            al_cons(xac_build_elf_as(Opts, Compiler, Staged, Bname, T0, EmitOk), Bname);
                             false -> case al_truthy(xac_a64_target_p(Opts)) of
                                 true -> al_cons(xac_build_elf_as(Opts, Compiler, Staged, "aarch64", T0, EmitOk), "aarch64");
                                 false -> case (al_truthy(xac_fast_eligible_p(Opts)) andalso
@@ -2188,7 +2202,8 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                     case (Brc =:= -2) of
                         true ->
                             Xfiles = maps:get("xao-files", Opts, nil),
-                            FbFile = case (is_list(Xfiles) andalso Xfiles =/= []) of
+                            MultiX = ((is_list(Xfiles) andalso Xfiles =/= []) andalso al_pairp(al_cdr(Xfiles))),
+                            FbFile = case ((is_list(Xfiles) andalso Xfiles =/= []) andalso (not al_truthy(MultiX))) of
                                 true -> al_car(Xfiles);
                                 false -> maps:get("file", Opts, nil)
                             end,
@@ -2201,7 +2216,10 @@ xac_do_compile_with(Opts, Compiler, SelfDir, T0) ->
                                     false -> nil
                                 end
                             end,
-                            xac_do_compile_with(FbOpts, Compiler, SelfDir, T0);
+                            case al_truthy(MultiX) of
+                                true -> xac_do_compile_file(FbOpts, FbFile, Compiler, SelfDir, T0);
+                                false -> xac_do_compile_with(FbOpts, Compiler, SelfDir, T0)
+                            end;
                         false ->
                             RunPath = case Destination of
                                 AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
@@ -2815,26 +2833,48 @@ xac_acr_source_actor_free_p(Path) ->
             )
     end.
 
+%% Extract canonical manifest-safe file paths from resolved `(path . src)` pairs, returning nil if any path has CR/LF.
+% local
+% !caps: (!fs-ro !exec !try)
+% -spec xac_xao_pair_paths_loop(list(xac_strpair()), xac_strlist()) -> any().
+xac_xao_pair_paths_loop(Pairs, Acc) ->
+    case (Pairs =:= nil orelse Pairs =:= []) of
+        true -> lists:reverse(Acc);
+        false ->
+            Raw = al_car(al_car(Pairs)),
+            P = case xac_realpath(Raw) of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> Raw end,
+            case ((string_find(P, "\n", 0) >= 0) orelse (string_find(P, "\r", 0) >= 0)) of
+                true -> nil;
+                false -> xac_xao_pair_paths_loop(al_cdr(Pairs), al_cons(P, Acc))
+            end
+    end.
+
 %% Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 % local
 % !caps: (!io !fs !net !exec !try)
 % -spec xac_do_compile_file_ex(xac_opts(), string(), string(), string(), integer(), boolean()) -> integer().
 xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
+    WantXao = ((not al_null(maps:get("xao-cache", Opts, nil))) orelse
+        (not al_null(maps:get("auto-xao", Opts, nil)))),
     AcrFp = case al_truthy(maps:get("acr", Opts, nil)) of
         true ->
-            case al_null(maps:get("acr-coop", Opts, nil)) of
+            case (not al_truthy(WantXao)) of
                 true ->
-                    case al_null(maps:get("acr-rt-qos", Opts, nil)) of
+                    case al_null(maps:get("acr-coop", Opts, nil)) of
                         true ->
-                            case al_null(maps:get("acr-workers", Opts, nil)) of
+                            case al_null(maps:get("acr-rt-qos", Opts, nil)) of
                                 true ->
-                                    case al_null(maps:get("no-actor-fastpath", Opts, nil)) of
+                                    case al_null(maps:get("acr-workers", Opts, nil)) of
                                         true ->
-                                            case (not al_truthy(xac_a64_target_p(Opts))) of
+                                            case al_null(maps:get("no-actor-fastpath", Opts, nil)) of
                                                 true ->
-                                                    case (not al_truthy(xac_apple_target_p(Opts))) of
+                                                    case (not al_truthy(xac_a64_target_p(Opts))) of
                                                         true ->
-                                                            xac_acr_source_actor_free_p(FileP);
+                                                            case (not al_truthy(xac_apple_target_p(Opts))) of
+                                                                true ->
+                                                                    xac_acr_source_actor_free_p(FileP);
+                                                                false -> nil
+                                                            end;
                                                         false -> nil
                                                     end;
                                                 false -> nil
@@ -2875,23 +2915,39 @@ xac_do_compile_file_ex(Opts, FileP, Compiler, SelfDir, T0, LibOk) ->
                     case (al_car(Dres) =:= err) of
                         true -> xac_err_opts(EffOpts, "compile", al_cdr(Dres), 1, T0);
                         false -> case (al_car(Dres) =:= direct) of
-                            true -> xac_do_compile_with(
-                                al_put(al_put(EffOpts, "xao-files", [FileP]), "xao-nan-fallback", true),
+                            true -> AbsF = case xac_realpath(FileP) of
+                                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                                _ ->
+                                    FileP
+                            end,
+                            xac_do_compile_with(
+                                al_put(al_put(EffOpts, "xao-files", [AbsF]), "xao-nan-fallback", true),
                                 Compiler,
                                 SelfDir,
                                 T0
                             );
-                            false -> Bsrc = xac_concat_pair_contents_loop(al_cdr(Dres), nil),
-                            xac_let_ok_with(
-                                e(xac_err_opts(EffOpts, "compile", e, 1, T0)),
-                                (cached(xac_ensure_bundle_cached(XaoDir, Bsrc)))(),
-                                xac_do_compile_with(
-                                    al_put(al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "xao-files", [cached]), "xao-nan-fallback", true),
-                                    Compiler,
-                                    SelfDir,
-                                    T0
-                                )
-                            )
+                            false -> Xpaths = xac_xao_pair_paths_loop(al_cdr(Dres), nil),
+                            case (not (Xpaths =:= nil orelse Xpaths =:= [])) of
+                                true ->
+                                    xac_do_compile_with(
+                                        al_put(al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "xao-files", Xpaths), "xao-nan-fallback", true),
+                                        Compiler,
+                                        SelfDir,
+                                        T0
+                                    );
+                                false ->
+                                    Bsrc = xac_concat_pair_contents_loop(al_cdr(Dres), nil),
+                                    xac_let_ok_with(
+                                        e(xac_err_opts(EffOpts, "compile", e, 1, T0)),
+                                        (cached(xac_ensure_bundle_cached(XaoDir, Bsrc)))(),
+                                        xac_do_compile_with(
+                                            al_put(al_put(al_put(EffOpts, "orig-file", xac_orig_label(EffOpts, "file")), "xao-files", [cached]), "xao-nan-fallback", true),
+                                            Compiler,
+                                            SelfDir,
+                                            T0
+                                        )
+                                    )
+                            end
                         end
                     end
             end;

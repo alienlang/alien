@@ -748,7 +748,39 @@
          (_6 (r13-assert (and (fx= (nth 0 r-stale) 1)
                               (r13-contains (nth 2 r-stale) "[STALE]"))
                "update-bench-docs --check catches tampered SVG"
-               (cat (nth 1 r-stale) (nth 2 r-stale)))))
+               (cat (nth 1 r-stale) (nth 2 r-stale))))
+         ;; Optional HIGHLIGHTS_SPEED block: when present, updates cleanly; half-marker or missing required HEADLINE_TABLE fails closed.
+         (_r0 (r13-exec (list runner script "--root" copy-root)))
+         (rm-orig (read-file (cat copy-root "/README.md")))
+         (_wh1 (write-file (cat copy-root "/README.md")
+                 (cat rm-orig "\n<!-- BENCH:HIGHLIGHTS_SPEED:START -->\nstale\n<!-- BENCH:HIGHLIGHTS_SPEED:END -->\n")))
+         (r-opt-upd (r13-exec (list runner script "--root" copy-root)))
+         (rm-opt (read-file (cat copy-root "/README.md")))
+         (_7 (r13-assert (and (fx= (nth 0 r-opt-upd) 0)
+                              (not (r13-contains rm-opt "\nstale\n"))
+                              (r13-contains rm-opt "Fast Compilation & Native Speed"))
+               "update-bench-docs updates optional HIGHLIGHTS_SPEED when present"
+               (cat (nth 1 r-opt-upd) (nth 2 r-opt-upd))))
+         (_wh2 (write-file (cat copy-root "/README.md")
+                 (cat rm-orig "\n<!-- BENCH:HIGHLIGHTS_CONC:END -->\n")))
+         (r-opt-stray (r13-exec (list runner script "--root" copy-root "--check")))
+         (_8 (r13-assert (and (fx= (nth 0 r-opt-stray) 1)
+                              (r13-contains (nth 2 r-opt-stray) "stray <!-- BENCH:HIGHLIGHTS_CONC:END -->"))
+               "update-bench-docs rejects stray END for optional HIGHLIGHTS_CONC"
+               (cat (nth 1 r-opt-stray) (nth 2 r-opt-stray))))
+         (_wh3 (write-file (cat copy-root "/README.md")
+                 (cat rm-orig "\n<!-- BENCH:HIGHLIGHTS_TOKENS:START -->\n")))
+         (r-opt-open (r13-exec (list runner script "--root" copy-root "--check")))
+         (_9 (r13-assert (and (fx= (nth 0 r-opt-open) 1)
+                              (r13-contains (nth 2 r-opt-open) "missing marker block <!-- BENCH:HIGHLIGHTS_TOKENS:START -->"))
+               "update-bench-docs rejects unclosed START for optional HIGHLIGHTS_TOKENS"
+               (cat (nth 1 r-opt-open) (nth 2 r-opt-open))))
+         (_wh4 (write-file (cat copy-root "/README.md") "# README without HEADLINE_TABLE\n"))
+         (r-req-miss (r13-exec (list runner script "--root" copy-root "--check")))
+         (_10 (r13-assert (and (fx= (nth 0 r-req-miss) 1)
+                               (r13-contains (nth 2 r-req-miss) "missing marker block <!-- BENCH:HEADLINE_TABLE:START -->"))
+                "update-bench-docs still fails closed when required HEADLINE_TABLE is missing"
+                (cat (nth 1 r-req-miss) (nth 2 r-req-miss)))))
     t))
 
 ;; Run render-src over a one-source tree whose render wrapper rewrites the source (same size, mtime reset) mid-render.

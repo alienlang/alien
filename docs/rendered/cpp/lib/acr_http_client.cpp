@@ -1222,7 +1222,10 @@ template <typename K = AlVal, typename U = AlVal>
   const auto te = al_if(al_is_str(te0), [&]() { return te0; }, [&]() { return ""; });
   const auto cl0 = al_if(al_truthy(has_cl), [&]() { return al_get(hm, "content-length"); }, [&]() { return ""; });
   const auto cl = al_if(al_is_str(cl0), [&]() { return http_parse_nonneg_int(cl0); }, [&]() { return int64_t{-1}; });
-  const auto no_body = (al_equal(method, "HEAD") || (status == int64_t{204}) || (status == int64_t{304}));
+  const auto no_body = (al_equal(method, "HEAD") ||
+    (status == int64_t{204}) ||
+    (status == int64_t{304}) ||
+    (al_equal(method, "CONNECT") && (status >= int64_t{200}) && (status < int64_t{300})));
   const auto br = [&]() -> AlVal {
     if (al_truthy(no_body)) {
       return make_dlres(al_sym("ok"), "", rest, s);
@@ -1266,24 +1269,29 @@ template <typename K = AlVal, typename U = AlVal>
           (!al_truthy(no_body)),
           [&]() -> AlVal {
             return al_and(
-              al_or(has_te, [&]() -> AlVal { return has_cl; }),
+              (!(al_equal(method, "CONNECT"))),
               [&]() -> AlVal {
                 return al_and(
-                  (al_len(dlres_rest(br)) == int64_t{0}),
+                  al_or(has_te, [&]() -> AlVal { return has_cl; }),
                   [&]() -> AlVal {
                     return al_and(
-                      (!(al_truthy(has_te) && al_equal(ver, "HTTP/1.0"))),
+                      (al_len(dlres_rest(br)) == int64_t{0}),
                       [&]() -> AlVal {
                         return al_and(
+                          (!(al_truthy(has_te) && al_equal(ver, "HTTP/1.0"))),
                           [&]() -> AlVal {
-                            (void)(dlres_src(br));
-                            if (false) {
-                              return (al_len(tls::acr_tls_read_ahead(c)) == int64_t{0});
-                            }
-                            return true;
-                          }(),
-                          [&]() -> AlVal {
-                            return http_should_keep_alive_p(ver, hm);
+                            return al_and(
+                              [&]() -> AlVal {
+                                (void)(dlres_src(br));
+                                if (false) {
+                                  return (al_len(tls::acr_tls_read_ahead(c)) == int64_t{0});
+                                }
+                                return true;
+                              }(),
+                              [&]() -> AlVal {
+                                return http_should_keep_alive_p(ver, hm);
+                              }
+                            );
                           }
                         );
                       }

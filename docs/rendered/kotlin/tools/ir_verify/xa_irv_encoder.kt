@@ -611,6 +611,7 @@ private fun xavGenFpxOps(acc: List<Any?>): List<Any?> {
     val __th_13 = xavGenCross(226L, listOf(r, r, listOf(0L)), __th_12)
     val __th_14 = xavGenCross(235L, listOf(listOf(0L, 3L, 7L, 8L, 11L, 15L)), __th_13)
     val __th_15 = xavGenCross(236L, listOf(listOf(0L, 3L, 7L, 8L, 11L, 15L)), __th_14)
+    val __th_16 = xavGenCross(238L, listOf(listOf(0L, 3L, 6L, 7L, 8L, 11L, 15L)), __th_15)
     return append(
         listOf(
             listOf(227L),
@@ -623,7 +624,7 @@ private fun xavGenFpxOps(acc: List<Any?>): List<Any?> {
             listOf(234L),
             listOf(237L)
         ),
-        __th_15
+        __th_16
     )
 }
 
@@ -734,7 +735,9 @@ fun xavBuildEncCodeIr(): List<Any?> {
         65L(6L),
         65L(11L),
         66L(7L),
-        66L(15L)
+        66L(15L),
+        238L(6L),
+        238L(11L)
     )
     val a_35 = xavPushInsts(a_34, 68L(), 75L())
     val a_36 = xavGenRrOps(listOf(69L, 78L, 139L, 189L), rrPairs, a_35)

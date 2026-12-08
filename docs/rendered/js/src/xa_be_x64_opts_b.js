@@ -1757,6 +1757,7 @@ function xaBeX64RcsCanStripFrameP(xs, seenPro) {
         (op === 64n) ||
         (op === 65n) ||
         (op === 66n) ||
+        (op === 238n) ||
         (op === 67n) ||
         (op === 80n) ||
         (op === 84n) ||

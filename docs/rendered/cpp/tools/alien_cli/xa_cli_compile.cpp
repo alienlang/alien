@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 154 fns, 0 structs | 65 effectful]
+// [Alien pure view (cpp) | 155 fns, 0 structs | 66 effectful]
 // effects: sys-exec=14
 
 #include <any>
@@ -537,6 +537,7 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
 [[nodiscard]] XacStrlist xac_darwin_link_arch_args(XacOpts opts);
 [[nodiscard]] int64_t xac_do_compile_obj_at(XacOpts opts, std::string compiler, int64_t t0);
 [[nodiscard]] int64_t xac_emit_check_ok(XacOpts opts, int64_t t0);
+[[nodiscard]] int64_t xac_do_compile_file(XacOpts opts, std::string file_p, std::string compiler, std::string self_dir, int64_t t0);
 [[nodiscard]] bool xac_output_alias_p(AlVal output, AlVal input);
 [[nodiscard]] XacStrlist xac_manifest_dup_paths(std::string text, int64_t pos, std::string man_dir, XacStrlist acc);
 [[nodiscard]] XacResult<AlVal> xac_parse_lisp(std::string src);
@@ -729,8 +730,20 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
               const auto r1 = al_if(al_truthy(xac_pos_uint_str(workers_s)), [&]() { return xac_push_opt_kv(r0, "--workers", workers_s); }, [&]() { return r0; });
               const auto r2 = al_if(al_truthy(xac_a64_target_p(opts)), [&]() { return xac_push_opt_kv(r1, "--target", "aarch64-linux"); }, [&]() { return r1; });
               const auto r3 = xac_push_opt_flag(r2, "--verify-ir", al_get(opts, "verify-ir"));
+              const auto r4 = xac_push_opt_flag(r3, "--strict-types", al_get(opts, "strict-types"));
+              const auto r5 = xac_push_opt_flag(r4, "--no-typecheck", al_get(opts, "no-typecheck"));
+              const auto r6 = xac_push_opt_flag(r5, "-O2", al_get(opts, "o2"));
+              const auto r7 = [&]() -> AlVal {
+                if (al_truthy(al_get(opts, "acr-coop"))) {
+                  return al_cons("--acr-coop", r6);
+                } else if (al_truthy(al_get(opts, "acr"))) {
+                  return al_cons("--acr", r6);
+                } else {
+                  return r6;
+                }
+              }();
               const auto fpc = al_get(opts, "fp-contract");
-              const auto cmd = al_reverse(al_if(al_is_null(fpc), [&]() { return r3; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r3); }));
+              const auto cmd = al_reverse(al_if(al_is_null(fpc), [&]() { return r7; }, [&]() { return al_cons(al_cat("--fp-contract=", fpc), r7); }));
               const auto ex = al_sys_exec(cmd, "");
               const auto rc = al_nth(int64_t{0}, ex);
               const auto out = al_nth(int64_t{1}, ex);
@@ -739,7 +752,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
               if ((!(rc == int64_t{0})) &&
                 al_truthy(al_get(opts, "xao-nan-fallback")) &&
                 al_is_null(man_opt) &&
-                (al_string_find(al_cat(out, err), "Cannot serialize f64 NaN as Alien source", int64_t{0}) >= int64_t{0})) {
+                al_truthy([&]() -> AlVal {
+                  const auto comb = al_cat(out, err);
+                  return ((al_string_find(comb, "Cannot serialize f64 NaN as Alien source", int64_t{0}) >= int64_t{0}) ||
+                    (al_string_find(comb, "defined in a separately compiled unit", int64_t{0}) >= int64_t{0}));
+                }())) {
                 return int64_t{-2};
               } else if (!(rc == int64_t{0})) {
                 return xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0);
@@ -2475,11 +2492,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
           }
         }();
         const auto res = [&]() -> AlVal {
-          if (al_truthy(al_get(opts, "acr")) && al_is_null(al_get(opts, "acr-fastpath"))) {
+          if (al_truthy(al_get(opts, "xao-cache"))) {
+            return al_cons(xac_build_xao(opts, compiler, self_dir, staged, t0, al_truthy(emit_ok)), "xao");
+          } else if (al_truthy(al_get(opts, "acr")) && al_is_null(al_get(opts, "acr-fastpath"))) {
             const auto bname = (al_truthy(xac_a64_target_p(opts)) ? "acr-a64" : "acr");
             return al_cons(xac_build_elf_as(opts, compiler, staged, bname, t0, al_truthy(emit_ok)), bname);
-          } else if (al_truthy(al_get(opts, "xao-cache"))) {
-            return al_cons(xac_build_xao(opts, compiler, self_dir, staged, t0, al_truthy(emit_ok)), "xao");
           } else if (al_truthy(xac_a64_target_p(opts))) {
             return al_cons(xac_build_elf_as(opts, compiler, staged, "aarch64", t0, al_truthy(emit_ok)), "aarch64");
           } else if (xac_fast_eligible_p(opts) && xac_try_build_fast(opts, compiler, fast_staged)) {
@@ -2492,7 +2509,8 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
         const auto used_backend = al_tail(res);
         if (brc == int64_t{-2}) {
           const auto xfiles = al_get(opts, "xao-files");
-          const auto fb_file = al_if(al_is_pair(xfiles), [&]() { return al_head(xfiles); }, [&]() { return al_get(opts, "file"); });
+          const auto multi_x = (al_is_pair(xfiles) && al_is_pair(al_tail(xfiles)));
+          const auto fb_file = al_if((al_is_pair(xfiles) && (!al_truthy(multi_x))), [&]() { return al_head(xfiles); }, [&]() { return al_get(opts, "file"); });
           const auto fb_opts = al_put(al_del(al_del(al_del(al_del(opts, "xao-cache"), "auto-xao"), "xao-files"), "xao-nan-fallback"), "file", fb_file);
           if (!al_is_null(tmp_dir)) {
             (void)(xac_rm_temp_dir(tmp_dir));
@@ -2504,7 +2522,11 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
           } else {
             (void)(nullptr);
           }
-          return xac_do_compile_with(fb_opts, compiler, self_dir, t0);
+          if (al_truthy(multi_x)) {
+            return xac_do_compile_file(fb_opts, fb_file, compiler, self_dir, t0);
+          } else {
+            return xac_do_compile_with(fb_opts, compiler, self_dir, t0);
+          }
         } else {
           const auto run_path = al_or(
             destination,
@@ -3040,14 +3062,34 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
   }
 }
 
+/// Extract canonical manifest-safe file paths from resolved `(path . src)` pairs, returning nil if any path has CR/LF.
+// local
+// effects: (!fs-ro !exec !try)
+[[nodiscard]] AlVal xac_xao_pair_paths_loop(std::vector<XacStrpair> pairs, XacStrlist acc) {
+  if (al_list_empty(pairs)) {
+    return al_reverse(acc);
+  } else {
+    const auto raw = al_head(al_head(pairs));
+    const auto p = al_or(xac_realpath(raw), [&]() -> AlVal { return raw; });
+    if ((al_string_find(p, "\n", int64_t{0}) >= int64_t{0}) ||
+      (al_string_find(p, "\r", int64_t{0}) >= int64_t{0})) {
+      return nullptr;
+    } else {
+      return xac_xao_pair_paths_loop(al_tail(pairs), al_cons(p, acc));
+    }
+  }
+}
+
 /// Compile a single --file input, routing through XAO dependency caching or import bundling + optional macro/E-Graph passes.
 // local
 // effects: (!io !fs !net !exec !try)
 [[nodiscard]] int64_t xac_do_compile_file_ex(XacOpts opts, std::string file_p, std::string compiler, std::string self_dir, int64_t t0, bool lib_ok) {
+  const auto want_xao = ((!(al_is_null(al_get(opts, "xao-cache")))) || (!(al_is_null(al_get(opts, "auto-xao")))));
   const auto acr_fp = al_and(
     al_get(opts, "acr"),
     [&]() -> AlVal {
-      return (al_is_null(al_get(opts, "acr-coop")) &&
+      return ((!al_truthy(want_xao)) &&
+        al_is_null(al_get(opts, "acr-coop")) &&
         al_is_null(al_get(opts, "acr-rt-qos")) &&
         al_is_null(al_get(opts, "acr-workers")) &&
         al_is_null(al_get(opts, "no-actor-fastpath")) &&
@@ -3072,24 +3114,35 @@ inline int64_t al_sys_unlink(const std::string&) { return 0; }
       if (al_eq(al_head(dres), al_sym("err"))) {
         return xac_err_opts(eff_opts, "compile", al_tail(dres), int64_t{1}, t0);
       } else if (al_eq(al_head(dres), al_sym("direct"))) {
+        const auto abs_f = al_or(xac_realpath(file_p), [&]() -> AlVal { return file_p; });
         return xac_do_compile_with(
-          al_put(al_put(eff_opts, "xao-files", al_list(file_p)), "xao-nan-fallback", true),
+          al_put(al_put(eff_opts, "xao-files", al_list(abs_f)), "xao-nan-fallback", true),
           compiler,
           self_dir,
           t0
         );
       } else {
-        const auto bsrc = xac_concat_pair_contents_loop(al_tail(dres), nullptr);
-        return xac_let_ok_with(
-          e(xac_err_opts(eff_opts, "compile", e, int64_t{1}, t0)),
-          (cached(xac_ensure_bundle_cached(xao_dir, bsrc)))(),
-          xac_do_compile_with(
-            al_put(al_put(al_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "xao-files", al_list(cached)), "xao-nan-fallback", true),
+        const auto xpaths = xac_xao_pair_paths_loop(al_tail(dres), nullptr);
+        if (!al_is_null(xpaths)) {
+          return xac_do_compile_with(
+            al_put(al_put(al_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "xao-files", xpaths), "xao-nan-fallback", true),
             compiler,
             self_dir,
             t0
-          )
-        );
+          );
+        } else {
+          const auto bsrc = xac_concat_pair_contents_loop(al_tail(dres), nullptr);
+          return xac_let_ok_with(
+            e(xac_err_opts(eff_opts, "compile", e, int64_t{1}, t0)),
+            (cached(xac_ensure_bundle_cached(xao_dir, bsrc)))(),
+            xac_do_compile_with(
+              al_put(al_put(al_put(eff_opts, "orig-file", xac_orig_label(eff_opts, "file")), "xao-files", al_list(cached)), "xao-nan-fallback", true),
+              compiler,
+              self_dir,
+              t0
+            )
+          );
+        }
       }
     }
   } else {

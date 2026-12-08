@@ -282,9 +282,9 @@ object AcrGrpcStream {
         return 16777216L
     }
 
-    // Total unread request bytes held in a streaming input buffer and its decoded message queue.
+    // Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
     fun grpcInBuffered(buf: GrpcInput, mq: MsgQueue): Long {
-        return (buf.prefix.length + buf.buffered) + mq.bytes
+        return (buf.prefix.length + buf.buffered) + (mq.bytes + (mq.count * 64L))
     }
 
     // Subtract released bytes from a connection buffer counter, clamping at zero.

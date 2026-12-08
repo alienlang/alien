@@ -4681,7 +4681,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
         int64_t{0},
         nullptr
       )) &&
-      al_is_pair(xa_be_x64_chk_one_inst(sexp(int64_t{227}, int64_t{0}, int64_t{1}), int64_t{0}, nullptr))) {
+      al_is_pair(xa_be_x64_chk_one_inst(sexp(int64_t{999}, int64_t{0}, int64_t{1}), int64_t{0}, nullptr))) {
       return b2;
     } else {
       return al_cons(al_sym("mir-shapes"), b2);
@@ -4690,14 +4690,14 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
   const auto b4 = [&]() -> AlVal {
     if (al_truthy(xa_w13_st_raises_p(
         [=]() -> AlVal {
-          return xa_inst_size(al_list(int64_t{227}, int64_t{0}, int64_t{1}), int64_t{0});
+          return xa_inst_size(al_list(int64_t{999}, int64_t{0}, int64_t{1}), int64_t{0});
         },
-        "Unknown x86-64 MIR opcode: 227"
+        "Unknown x86-64 MIR opcode: 999"
       )) &&
       al_truthy(xa_w13_st_raises_p(
         [=]() -> AlVal {
           return xa_enc_inst_raw(
-            al_list(int64_t{227}, int64_t{0}, int64_t{1}, int64_t{0}),
+            al_list(int64_t{999}, int64_t{0}, int64_t{1}, int64_t{0}),
             int64_t{0},
             AlMap{},
             nullptr
@@ -4724,7 +4724,7 @@ inline std::vector<AlVal> al_pmap(const AlVal&, const AlVal&) { return {}; }
       )) &&
       al_truthy(xa_w13_st_raises_p(
         [=]() -> AlVal {
-          return xa_gas_inst(al_list(int64_t{227}, int64_t{0}, int64_t{1}, int64_t{2}));
+          return xa_gas_inst(al_list(int64_t{999}, int64_t{0}, int64_t{1}, int64_t{2}));
         },
         "Unknown x86-64 MIR opcode"
       )) &&
