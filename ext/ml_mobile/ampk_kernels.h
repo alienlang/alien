@@ -9,9 +9,10 @@
 
 #include "ampk_numerics.h"
 
-/* Quantize k binary32 activations (k a multiple of 32) to k / 32 A8_32 blocks (Section 5.4).
- * Returns AMPK_OK, AMPK_ERR_NONFINITE (a NaN or infinite input) or AMPK_ERR_RANGE (scale overflow);
- * on an error the output is unspecified. */
+/* Quantize k binary32 activations to k / 32 A8_32 blocks (Section 5.4), block by block in order.
+ * Returns AMPK_OK, or the status of the first failing block: AMPK_ERR_NONFINITE (a NaN or infinite
+ * input) or AMPK_ERR_RANGE (scale overflow); AMPK_ERR_ARG when k is not a multiple of 32. On an
+ * error the output is unspecified. */
 typedef int (*ampk_quant_a8_32_fn)(const float *x, size_t k, uint8_t *out);
 
 /* Dot product of one row of nb Q8_0 (or Q4_0) blocks with nb A8_32 blocks (Section 5.5). */
@@ -24,5 +25,19 @@ int ampk_quant_a8_32_scalar(const float *x, size_t k, uint8_t *out);
 float ampk_dot_q8_0_a8_32_scalar(const uint8_t *w, const uint8_t *a, size_t nb);
 float ampk_dot_q4_0_a8_32_scalar(const uint8_t *w, const uint8_t *a, size_t nb);
 float ampk_dot_f32_scalar(const float *x, const float *y, size_t n);
+
+/* One CPU tier: its name and its kernel entry points (Section 8 dispatch picks one per process). */
+typedef struct {
+    const char *name;
+    ampk_quant_a8_32_fn quant_a8_32;
+    ampk_dot_qa8_fn dot_q8_0;
+    ampk_dot_qa8_fn dot_q4_0;
+    ampk_dot_f32_fn dot_f32;
+} ampk_tier;
+
+extern const ampk_tier ampk_tier_scalar;
+
+/* The compiled-in tier with this name, or a null pointer (ampk_tiers.c). */
+const ampk_tier *ampk_find_tier(const char *name);
 
 #endif /* AMPK_KERNELS_H */
