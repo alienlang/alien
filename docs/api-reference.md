@@ -974,7 +974,7 @@ The [`lib/`](../lib/README.md) opt-in package tier contains **390+ top-level `.a
 **Overview by domain** (all opt-in via `--lib-dir lib`):
 - **Data, text, parsing & formats**: JSON (`json`, `sjson`), JSONL (`jsonl`), JSON-RPC 2.0 (`jsonrpc`), SSE (`sse`), PEG, regex, SQL, GraphQL, Markdown, YAML, TOML, XML, CSV, Unicode, BPE, Rope.
 - **Wire protocols & RPC**: HTTP/2, HPACK, WebSocket, Protobuf, CBOR, MessagePack, FlatBuffers, Thrift.
-- **Compression & archives**: bzip2, LZMA/XZ, Zstandard, LZ4, DEFLATE/zlib/gzip, TAR/ZIP.
+- **Compression & archives**: Brotli (`brotli`, `brotli_huff`, `brotli_dict`, `brotli_xform`), resumable streaming DEFLATE (`inflate_stream`), bzip2, LZMA/XZ, Zstandard, LZ4, DEFLATE/zlib/gzip, TAR/ZIP.
 - **Audio, images, documents & 2D physics**: WAV, FLAC, PNG/BMP/JPEG/SVG/TrueType rasterizer, PDF, Excel OOXML (XLSX), 2D physics & GJK, geometry & R-tree.
 - **Search, time-series & sketches**: BM25, HNSW, FST/FM-index automata, TSDB/PromQL, HyperLogLog/CMS/DDSketch.
 - **Scientific computing, optimization & classical ML**: Kalman filters, timeseries, FFT, statistics, dense/sparse linear algebra, ODE/interpolation/quadrature, L-BFGS/CG/Nelder-Mead/LP simplex, MILP, SAT, flow/min-cost-flow, Hungarian assignment, GBDT/trees/k-means/KD-tree.
@@ -1107,6 +1107,48 @@ Pure, strict JSON-RPC 2.0 frame parser, validator, dispatcher, and single-line/b
 | [`encode-error`](../lib/jsonrpc.aln#L443) / [`try-encode-error`](../lib/jsonrpc.aln#L358) | `(encode-error id code message)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame, coercing any invalid `id` to `null` (`try-encode-*` returns `(cons t str)` or `(cons nil err-msg)`). |
 | [`encode-error-data`](../lib/jsonrpc.aln#L449) / [`try-encode-error-data`](../lib/jsonrpc.aln#L370) | `(encode-error-data id code message data)` | `pure` | Encode a single-line JSON-RPC 2.0 error response frame with an additional `"data"` payload (`try-encode-*` enforces `data` depth `<= 126` and returns `(cons t str)` or `(cons nil err-msg)`). |
 | [`encode-batch`](../lib/jsonrpc.aln#L455) / [`try-encode-batch`](../lib/jsonrpc.aln#L409) | `(encode-batch frames)` | `pure` | Encode a list of single-line JSON-RPC 2.0 object frame strings into a JSON array (`nil` when empty per JSON-RPC 2.0 section 6; `try-encode-batch` returns `(cons t str-or-nil)` or `(cons nil err-msg)`). |
+
+### `brotli` ([`lib/brotli.aln`](../lib/brotli.aln))
+
+Pure RFC 7932 Brotli decoder (`--caps none --strict-types`, `wasm32`-clean; depends on `result`, `brotli_huff`, `brotli_dict`, and `brotli_xform`). Enforces output (`<= 64 MiB`), window (`1 KiB..16 MiB`, `WBITS 10..24`), peak auxiliary-table + scratch (`1,048,576` entries / 8 MiB), empty/metadata block (`0..64`), and unified work (`8 * len(s) + 4 * max-out + 65536`) budgets. Large-window streams (`0x11` + reserved bit 0 + 6-bit window `10..30`) return `BrotliUnsupported "large-window"`; malformed headers (including reserved bit 1) return `BrotliCorrupt`.
+
+| Function / Type | Signature | Cap | Description |
+|---|---|---|---|
+| [`BrotliDict`](../lib/brotli.aln#L19) / [`BrotliOutcome`](../lib/brotli.aln#L22) | Types | `pure` | Opaque validated RFC 7932 static dictionary and typed decode outcome (`BrotliOk`, `BrotliOutputLimit`, `BrotliWindowLimit`, `BrotliWorkBudget`, `BrotliUnsupported`, `BrotliCorrupt`, `BrotliTrailing`). |
+| [`BROTLI-MAX-AUX-ENTRIES`](../lib/brotli.aln#L32) | `(BROTLI-MAX-AUX-ENTRIES)` | `pure` | Peak per-meta-block auxiliary-table + construction scratch entry ceiling (`1,048,576` entries, 8 MiB). |
+| [`brotli-dict-load`](../lib/brotli.aln#L35) | `(brotli-dict-load)` | `pure` | Decode the embedded 122,784-byte static dictionary and verify both dictionary and 121-transform canonical SHA-256 digests, returning `(res/Result BrotliDict str)`. |
+| [`brotli-decompress-limits`](../lib/brotli.aln#L728) | `(brotli-decompress-limits d s max-out max-window)` | `pure` | Decompress RFC 7932 stream `s` using dictionary `d` with explicit output and window limits (`max-empty = 8`). |
+| [`brotli-decompress-budget`](../lib/brotli.aln#L723) | `(brotli-decompress-budget d s max-out max-window max-empty)` | `pure` | Decompress RFC 7932 stream `s` with explicit output, window, and empty/metadata meta-block budgets. |
+| [`brotli-decompress-aux-cap`](../lib/brotli.aln#L697) | `(brotli-decompress-aux-cap d s max-out max-window max-empty max-aux)` | `pure` | Decompress with an explicit lowered peak auxiliary-table + scratch cap (`0 <= max-aux <= BROTLI-MAX-AUX-ENTRIES`). |
+
+### `inflate_stream` ([`lib/inflate_stream.aln`](../lib/inflate_stream.aln))
+
+Pure, resumable O(1)-memory RFC 1951 DEFLATE inflater (`--caps none --strict-types`, `wasm32`-clean; affine `!record` handle holding a 32 KiB sliding window and active block tables).
+
+| Function / Type | Signature | Cap | Description |
+|---|---|---|---|
+| [`InflateStep`](../lib/inflate_stream.aln#L15) / [`InflateStream`](../lib/inflate_stream.aln#L50) | Types | `pure` | Step outcome `(InflateStep bytes consumed done)` and affine `!record` streaming inflater handle. |
+| [`inflate-stream-new`](../lib/inflate_stream.aln#L260) / [`inflate-stream-init`](../lib/inflate_stream.aln#L272) | `(inflate-stream-new max-out max-work max-empty)` | `pure` | Create an affine streaming inflater enforcing cumulative output, unified work, and zero-output block limits. |
+| [`inflate-stream-step!`](../lib/inflate_stream.aln#L663) | `(inflate-stream-step! s input off max-chunk)` | `pure` | Consume `s` and advance decoding from `input[off..]` up to `max-chunk` (`<= 65536`) output bytes, returning the updated handle. |
+| [`inflate-stream-out`](../lib/inflate_stream.aln#L276) / [`inflate-stream-tail`](../lib/inflate_stream.aln#L281) / [`inflate-stream-done-p`](../lib/inflate_stream.aln#L285) | Borrowed accessors | `pure` | Read the last `(res/Result InflateStep DeflateErr)`, unread byte-aligned tail bytes after stream completion, or completion flag without consuming the handle. |
+
+### `web.compress_stream` & `web.compress_stream_io` ([`lib/web/compress_stream.aln`](../lib/web/compress_stream.aln), [`lib/web/compress_stream_io.aln`](../lib/web/compress_stream_io.aln))
+
+Bounded-chunk streaming gzip/zlib compression (`web.compress_stream`, `--caps none --strict-types`, `wasm32`-clean) and O(1)-memory atomic sidecar generation and boot-time admission (`web.compress_stream_io`, `!fs-ro !fs !try`).
+
+| Function / Type | Signature | Cap | Description |
+|---|---|---|---|
+| [`StreamCoding`](../lib/web/compress_stream.aln#L24) / [`CStream`](../lib/web/compress_stream.aln#L41) | Types | `pure` | Container coding (`StreamGzip`, `StreamZlib`) and affine `!record` streaming encoder handle carrying 0..7 pending bits between 0..65,535-byte pushes. |
+| [`cstream-new`](../lib/web/compress_stream.aln#L74) / [`cstream-init`](../lib/web/compress_stream.aln#L80) | `(cstream-new coding level)` | `pure` | Create an affine `CStream` at compression level `0..9` (invalid levels return a closed handle with `:out Err`). |
+| [`cstream-push!`](../lib/web/compress_stream.aln#L100) / [`cstream-finish!`](../lib/web/compress_stream.aln#L120) | `(cstream-push! s chunk)`, `(cstream-finish! s)` | `pure` | Consume `s` to compress a `0..65,535`-byte chunk (`""` is a no-op emitting zero blocks) or emit the final block and CRC-32/ISIZE (or Adler-32) trailer. |
+| [`cstream-out`](../lib/web/compress_stream.aln#L84) / [`cstream-total-in`](../lib/web/compress_stream.aln#L88) / [`cstream-finished-p`](../lib/web/compress_stream.aln#L92) | Borrowed accessors | `pure` | Inspect the last `(res/Result str str)`, total uncompressed input byte count, or finished flag without consuming the handle. |
+| [`http-chunk-frame`](../lib/web/compress_stream.aln#L150) / [`http-chunk-last`](../lib/web/compress_stream.aln#L155) | `(http-chunk-frame bytes)`, `(http-chunk-last)` | `pure` | Format RFC 9112 section 7.1 HTTP/1.1 chunked-transfer frames and terminal `0\r\n\r\n`. |
+| [`compress-stream-decide`](../lib/web/compress_stream.aln#L158) | `(compress-stream-decide plan policy req env head)` | `pure` | Admit dynamic streaming compression only for `CompressPublic` routes passing the Wave 7 BREACH Tier-1 floor. |
+| [`sidecar-digest-new`](../lib/web/compress_stream.aln#L176) / [`sidecar-digest-update`](../lib/web/compress_stream.aln#L199) / [`sidecar-digest-finish`](../lib/web/compress_stream.aln#L203) / [`sidecar-digest-hex`](../lib/web/compress_stream.aln#L224) / [`sidecar-digest-bytes`](../lib/web/compress_stream.aln#L228) | Chained 64 KiB SHA-256 | `pure` | Compute the O(1)-memory E4 chained 64 KiB SHA-256 identity digest and helpers (`sidecar-bytes->hex`, `sidecar-gzip-header`, `sidecar-max-size`). |
+| [`SidecarInfo`](../lib/web/compress_stream_io.aln#L25) / [`SidecarPolicy`](../lib/web/compress_stream_io.aln#L34) / [`sidecar-policy-default`](../lib/web/compress_stream_io.aln#L39) | Policy & metadata | `pure` | Sidecar generation metadata and admission policy (`public-prefixes`, `max-identity-bytes`, default 64 MiB). |
+| [`compress-stream-file`](../lib/web/compress_stream_io.aln#L187) | `(compress-stream-file root rel coding level max-in)` | `!fs-ro !fs !try` | Atomically generate a content-addressed gzip or zlib sidecar from `root+rel` in 65,535-byte pieces (`finish` write, `fdatasync`, `rename`, `fsync-dir`) while cleaning stale `.aw8-*.tmp` files. |
+| [`compress-stream-register-sidecar`](../lib/web/compress_stream_io.aln#L439) / [`compress-stream-register-sidecar-routes`](../lib/web/compress_stream_io.aln#L445) / [`compress-stream-register-sidecar-ex`](../lib/web/compress_stream_io.aln#L367) | Boot-time admission | `!fs-ro !fs !try` | Verify and admit a disk-backed gzip sidecar into `StaticBundle` only when under `SidecarPolicy.public-prefixes`, backed by a `CompressPublic` route policy, compressible without `no-transform`, and proven byte-for-byte equal to identity via bounded streaming `inflate_stream`. |
+| [`sidecar-server-assets`](../lib/web/compress_stream_io.aln#L466) | `(sidecar-server-assets bundle)` | `pure` | Return the verified `StaticBundle.assets` map for `WebServerOpts.assets` after confirming every registered manifest variant key is present. |
 
 ### Scripting Extensions
 
