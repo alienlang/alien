@@ -810,6 +810,8 @@ inline std::string al_string_downcase(std::string s) {
     return int64_t{4};
   } else if (al_truthy(xa_word_rt_arity3_p(rt_name))) {
     return int64_t{3};
+  } else if (al_truthy(xa_word_rt_arity5_p(rt_name))) {
+    return int64_t{5};
   } else {
     const auto xar_case_k = al_len(rt_name);
     if (al_is_int(xar_case_k)) {
