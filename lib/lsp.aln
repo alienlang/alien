@@ -92,8 +92,7 @@
   ;; Diagnostic over byte offsets with LSP severity, source, code and message.
   (struct Diag (s i64) (e i64) (sev i64) (src str) (code str) (msg str))
 
-  ;; Open document: URI, decoded path ("" for non-file URIs), version, text, line starts, index, syntax and
-  ;; compiler diagnostics.
+  ;; Open document: URI, decoded path ("" for non-file URIs), version, text, line starts, index, syntax/compiler diags.
   (struct Doc (uri str) (path str) (ver i64) (text str) (ls (vec i64)) (idx Index) (syn (list Diag))
     (ext (list Diag)))
 
@@ -1212,10 +1211,6 @@
       ((RModule m _) (cat "module:" m))
       ((RNone) "")))
 
-  ;; True for definition kinds that carry effects.
-  (def- fn-kind-p ((k str)) -> bool
-    (or (equal k "def") (equal k "def-") (equal k "defun") (equal k "defun-local") (equal k "extern-c")))
-
   ;; Hover markdown of a resolution (empty when there is nothing to show).
   (def- hover-md ((d Doc) (x Res)) -> str
     (match x
@@ -1578,27 +1573,39 @@
            (_ (st-resp srv id (JNull)))))
         (_ (st-resp srv id (JNull))))))
 
-  ;; Locations of tokens in d (from index i) that resolve to key; locals only scan the binder's scope.
-  (def- refs-in ((srv Server) (d Doc) (key str) (name str) (qual str) (lo i64) (hi i64) (i i64) (acc (list Json))) -> (list Json)
-    (let ((toks (index-toks (doc-idx d))))
-      (if (fx>= i (len toks))
-        acc
-        (let ((tk (at toks i)))
-          (cond
-            ((fx> (tok-s tk) hi) acc)
-            ((and (fx>= (tok-s tk) lo)
-                  (or (equal (tok-text tk) name) (ends-with (tok-text tk) qual))
-                  (equal (res-key (resolve srv d (tok-text tk) (tok-s tk))) key))
-             (refs-in srv d key name qual lo hi (fx+ i 1)
-               (cons (json-obj "uri" (JStr (doc-uri d)) "range" (range-json (doc-text d) (doc-ls d) (tok-s tk) (tok-e tk) (server-enc srv)))
-                     acc)))
-            (t (refs-in srv d key name qual lo hi (fx+ i 1) acc)))))))
-
-  ;; References across every open document and loaded module (modules shadowed by an open document are skipped).
-  (def- refs-all ((srv Server) (docs (list Doc)) (key str) (name str) (acc (list Json))) -> (list Json)
+  ;; Locations in docs of tokens within [lo, hi] (hi < 0: to the end) resolving to key, consed onto acc in linear time.
+  (def- refs-all ((srv Server) (docs (list Doc)) (key str) (name str) (lo i64) (hi i64) (acc (list Json))) -> (list Json)
     (if (null docs)
       acc
-      (refs-all srv (cdr docs) key name (refs-in srv (car docs) key name (cat "/" name) 0 (len (doc-text (car docs))) 0 acc))))
+      (let* ((d (car docs)) (idx (doc-idx d)) (toks (index-toks idx))
+             (cs (tok-cands toks name lo (if (fx< hi 0) (len (doc-text d)) hi) (tok-bs toks lo 0 (len toks)) nil)))
+        (refs-all srv (cdr docs) key name lo hi
+          (if (null cs) acc
+            (refs-keep srv d key name (res-key (resolve srv d name -1)) cs (span-poss (doc-text d) (doc-ls d) cs tok-s tok-e (server-enc srv))
+              (if (qual-name-p name) nil (forms-binders (index-forms idx) (patctx-fn (make-patctx (index-names idx) srv (index-imps idx))) name cs tok-s)) acc))))))
+
+  ;; Tokens from index i starting within [lo, hi] spelled name or alias/name (no bare "/name"), in order; monomorphic.
+  (def- tok-cands ((toks (vec Tok)) (name str) (lo i64) (hi i64) (i i64) (acc (list Tok))) -> (list Tok)
+    (if (fx>= i (len toks))
+      (reverse acc)
+      (let* ((tk (at toks i)) (s (tok-s tk)) (tx (tok-text tk)) (n (len tx)) (m (len name)))
+        (cond
+          ((fx> s hi) (reverse acc))
+          ((and (fx>= s lo) (if (fx= n m) (string-eq-at tx 0 name) (and (fx> n (fx+ m 1)) (fx= (byte tx (fx- (fx- n m) 1)) 47) (string-eq-at tx (fx- n m) name))))
+           (tok-cands toks name lo hi (fx+ i 1) (cons tk acc)))
+          (t (tok-cands toks name lo hi (fx+ i 1) acc))))))
+
+  ;; Prepends the candidates resolving to key: a name takes its walked binder or else gk, others go through resolve.
+  (def- refs-keep ((srv Server) (d Doc) (key str) (name str) (gk str) (cs (list Tok)) (ps (list (pair (pair i64 i64) (pair i64 i64))))
+                    (bs (list LB)) (acc (list Json))) -> (list Json)
+    (if (null cs)
+      acc
+      (let* ((tk (car cs))
+             (k (cond ((or (null bs) (not (equal (tok-text tk) name))) (res-key (resolve srv d (tok-text tk) (tok-s tk))))
+                      ((lb-found (car bs)) (res-key (RLocal (car bs) name)))
+                      (t gk))))
+        (refs-keep srv d key name gk (cdr cs) (cdr ps) (if (null bs) nil (cdr bs))
+          (if (equal k key) (cons (json-obj "uri" (JStr (doc-uri d)) "range" (json-obj "start" (pos-json (car (car ps))) "end" (pos-json (cdr (car ps))))) acc) acc)))))
 
   ;; Documents searched for references: open documents plus loaded modules that are not open.
   (def- search-docs ((srv Server)) -> (list Doc)
@@ -1641,9 +1648,9 @@
                      (key (res-key x))
                      (incl (jget-bool (jmember p "context") "includeDeclaration" t))
                      (locs (match x
-                             ((RLocal lb nm) (reverse (refs-in srv d key nm (cat "/" nm) (lb-ss lb) (lb-se lb) 0 nil)))
-                             ((RDef df _ _) (reverse (refs-all srv (search-docs srv) key (def-name df) nil)))
-                             ((RBuiltin b) (reverse (refs-all srv (doc-list srv (map-keys (server-docs srv)) nil) key (bdoc-name b) nil)))
+                             ((RLocal lb nm) (reverse (refs-all srv (list d) key nm (lb-ss lb) (lb-se lb) nil)))
+                             ((RDef df _ _) (reverse (refs-all srv (search-docs srv) key (def-name df) 0 -1 nil)))
+                             ((RBuiltin b) (reverse (refs-all srv (doc-list srv (map-keys (server-docs srv)) nil) key (bdoc-name b) 0 -1 nil)))
                              (_ nil)))
                      (decl (res-location srv d x)))
                 (st-resp srv id (JArr (if (or incl (match decl ((JNull) t) (_ nil)))
@@ -1735,26 +1742,28 @@
                                      "items" (JArr (cand-items cs (range-json text (doc-ls d) ps off (server-enc srv)) limit nil))))))
         (_ (st-resp srv id (json-obj "isIncomplete" (JBool nil) "items" (JArr nil)))))))
 
-  ;; DocumentSymbol of a definition and its children.
-  (def- doc-symbol ((text str) (ls (vec i64)) (enc i64) (d Def)) -> Json
-    (jo (append (list (kv "name" (JStr (def-name d))) (kv "detail" (JStr (clip (def-sig d) 200))) (kv "kind" (JInt (def-sk d)))
-                      (kv "range" (range-json text ls (def-s d) (def-e d) enc))
-                      (kv "selectionRange" (range-json text ls (def-ns d) (def-ne d) enc)))
-                (if (null (def-kids d)) nil (list (kv "children" (JArr (doc-symbols text ls enc (def-kids d) nil))))))))
-
-  ;; DocumentSymbols of definitions with non-empty names.
-  (def- doc-symbols ((text str) (ls (vec i64)) (enc i64) (ds (list Def)) (acc (list Json))) -> (list Json)
+  ;; DocumentSymbols of the named definitions and the cursor after them (one cursor walks the tree in source order).
+  (def- doc-symbols ((text str) (ls (vec i64)) (enc i64) (st (pair i64 (pair i64 i64))) (ds (list Def)) (acc (list Json)))
+    -> (pair (list Json) (pair i64 (pair i64 i64)))
     (cond
-      ((null ds) (reverse acc))
-      ((fx= (len (def-name (car ds))) 0) (doc-symbols text ls enc (cdr ds) acc))
-      (t (doc-symbols text ls enc (cdr ds) (cons (doc-symbol text ls enc (car ds)) acc)))))
+      ((null ds) (cons (reverse acc) st))
+      ((fx= (len (def-name (car ds))) 0) (doc-symbols text ls enc st (cdr ds) acc))
+      (t (let* ((d (car ds)) (s (span-pos-step text ls (def-s d) enc st)) (ns (span-pos-step text ls (def-ns d) enc s))
+                (ne (span-pos-step text ls (def-ne d) enc ns)) (ks (doc-symbols text ls enc ne (def-kids d) nil))
+                (e (span-pos-step text ls (def-e d) enc (cdr ks))))
+           (doc-symbols text ls enc e (cdr ds)
+             (cons (jo (append (list (kv "name" (JStr (def-name d))) (kv "detail" (JStr (clip (def-sig d) 200))) (kv "kind" (JInt (def-sk d)))
+                                     (kv "range" (json-obj "start" (pos-json (cdr s)) "end" (pos-json (cdr e))))
+                                     (kv "selectionRange" (json-obj "start" (pos-json (cdr ns)) "end" (pos-json (cdr ne)))))
+                               (if (null (def-kids d)) nil (list (kv "children" (JArr (car ks)))))))
+                   acc))))))
 
   ;; textDocument/documentSymbol.
   (def- on-doc-symbol ((srv Server) (id Json) (p Json)) -> Step
     (if (not (json-str-p (jget (jmember p "textDocument") "uri")))
       (st-err srv id -32602 "Invalid params: expected textDocument.uri")
       (match (doc-get srv (jget-str (jmember p "textDocument") "uri" ""))
-        ((r/Some d) (st-resp srv id (JArr (doc-symbols (doc-text d) (doc-ls d) (server-enc srv) (index-defs (doc-idx d)) nil))))
+        ((r/Some d) (st-resp srv id (JArr (car (doc-symbols (doc-text d) (doc-ls d) (server-enc srv) (cons 0 (cons 0 0)) (index-defs (doc-idx d)) nil)))))
         (_ (st-resp srv id (JNull))))))
 
   ;; Flattens a definition tree (children after parents), skipping imports.
@@ -1973,7 +1982,7 @@
                   "readerAgrees" (JBool (fx= (len (index-agree idx)) 0))
                   "module" (JStr (index-mod idx))
                   "imports" (JArr (imports-json (index-imps idx) nil))
-                  "symbols" (JArr (doc-symbols text ls 16 (index-defs idx) nil))))))
+                  "symbols" (JArr (car (doc-symbols text ls 16 (cons 0 (cons 0 0)) (index-defs idx) nil)))))))
 
   ;; Import summaries.
   (def- imports-json ((imps (list Imp)) (acc (list Json))) -> (list Json)
