@@ -1220,6 +1220,51 @@ test("dev client: hotReload drives the full transaction through a Dev core", asy
   r.host.busy = true; eq(D.hotReload(r.host, new Uint8Array(1)), -21); r.host.busy = false;
 });
 
+test("dev client: AMDV REPLAY_AMBC replays the gesture tape, else live-reloads; DELTA_AMDP rebuilds from the base", () => {
+  const amdv = (kind, seq, body) => {
+    const b = new Uint8Array(17 + body.length), v = new DataView(b.buffer);
+    v.setUint32(0, 0x56444D41, true); b[4] = kind; v.setUint32(5, seq, true); v.setUint32(13, body.length, true); b.set(body, 17);
+    return { data: b.buffer };
+  };
+  const calls = [], st = { tape: 0, rc: 2 };
+  const fn = () => {};
+  const x = { am_wasm_hot_reload: fn, am_wasm_hot_reload_live: fn, am_wasm_apply_delta: fn, am_wasm_tape_start: fn,
+    am_wasm_tape_stop: fn, am_wasm_tape_count: fn, am_wasm_tape_replay_reload: fn };
+  const host = { x, state: "READY", busy: false, guard: (f) => f(), drain() {}, pump: (rc) => rc, transact() { calls.push("transact"); },
+    write: (k, b) => { calls.push(`write${k}:${b.length}`); return true; }, out: () => ({ status: 0 }), span: () => new Uint8Array([7, 7, 7]),
+    call: (n, ...a) => {
+      calls.push([n.replace("am_wasm_", ""), ...a].join(":"));
+      if (n === "am_wasm_tape_count") return st.tape;
+      if (n === "am_wasm_tape_start") { st.tape = 0; return 0; }
+      if (n === "am_wasm_tape_stop" || n === "am_wasm_apply_delta") return 0;
+      return st.rc;
+    } };
+  const socks = [], timers = fakeTimers();
+  class WS { constructor() { socks.push(this); } close() {} }
+  const doc = { getElementById: (id) => (id === "aw-dev-cfg" ? { textContent: '{"path":"/__alien_dev/ws"}' } : null) };
+  const win = { location: { hostname: "127.0.0.1", search: "?dev=1", protocol: "http:", host: "127.0.0.1:8080" }, document: doc, setTimeout: timers.setTimeout };
+  const c = D.connectDevClient({ host, win, WS, bc: new Uint8Array([1, 2]) }), s = socks[0];
+  for (const k of ["startGestureTape", "stopGestureTape", "gestureTapeCount", "hotReloadReplayTape", "hotReloadLive", "applyDeltaAmdp"]) eq(typeof host[k], "function", k);
+  eq(host.startGestureTape(), 0); eq(host.gestureTapeCount(), 0);
+  s.onmessage(amdv(4, 1, new Uint8Array(5)));
+  deq(calls.splice(0), ["tape_start", "tape_count", "tape_count", "write0:5", "hot_reload_live:5:0:3", "transact"], "empty tape falls back to live reload");
+  st.tape = 2;
+  s.onmessage(amdv(4, 2, new Uint8Array(6)));
+  deq(calls.splice(0), ["tape_count", "write0:6", "tape_replay_reload:6:3", "transact"], "recorded tape replays");
+  s.onmessage(amdv(1, 3, new Uint8Array(4)));
+  deq(calls.splice(0), ["write0:4", "hot_reload:4:0", "transact"], "FULL_AMBC keeps the full-reset path");
+  s.onmessage(amdv(2, 4, new Uint8Array(3)));
+  deq(calls.splice(0), ["write1:7", "apply_delta:4:3", "write0:3", "hot_reload_live:3:0:3", "transact"], "delta rebuilds from the last applied AMBC");
+  deq(Array.from(c.state.lastBc), [7, 7, 7]);
+  st.rc = -3; host.mem = { buffer: new Uint8Array(32).fill(0).buffer }; host.outPtr = 0;
+  new DataView(host.mem.buffer).setUint32(28, 2, true);
+  const hud = []; win.document.body = { appendChild: (n) => hud.push(n) }; win.document.createElement = () => ({ style: {}, setAttribute() {} });
+  s.onmessage(amdv(4, 5, new Uint8Array(2)));
+  eq(host.devReplayFailedTurn, 1); eq(c.state.diagError, "gesture replay trapped at turn 1 (rc=-3)");
+  eq(host.stopGestureTape(), 0); host.busy = true; eq(host.gestureTapeCount(), 0, "busy host reports no tape"); eq(host.applyDeltaAmdp(new Uint8Array(1), new Uint8Array(1)), null);
+  c.close();
+});
+
 // ========================================================== 9. sw.js state machine
 const SCOPE = "https://ex.test/alienpic/";
 const sha = (b) => createHash("sha256").update(b).digest("hex");

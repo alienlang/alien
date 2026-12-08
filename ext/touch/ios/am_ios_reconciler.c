@@ -119,6 +119,16 @@ struct AmIosHost {
   PendingScroll *pending_scrolls;
   uint32_t pending_scroll_count, pending_scroll_cap;
   bool apply_in_progress, bulk_update_in_progress, deferred_destroy, needs_full_reset;
+#ifndef ALIEN_TOUCH_RELEASE
+  /* Dev-only AmDevTape (heap-owned, ~130 KiB, lazily allocated by
+   * am_ios_host_tape_start, freed in destroy_now). tape_pending borrows the
+   * raw AMEV buffer of the step_raw turn in flight so finish_turn records it
+   * only once the turn has committed. */
+  AmDevTape *dev_tape;
+  bool dev_tape_recording;
+  const uint8_t *tape_pending;
+  size_t tape_pending_len;
+#endif
 #ifdef IOS_HAS_OWNER_THREAD
   pthread_t owner_thread;
 #endif
@@ -1246,6 +1256,9 @@ static void destroy_now(AmIosHost *h) {
   tree_clear(&h->live);
   ios_free(h->pending_scrolls);
   ios_free(h->decoded_ops);
+#ifndef ALIEN_TOUCH_RELEASE
+  ios_free(h->dev_tape);
+#endif
   if (h->app)
     am_app_destroy(h->app);
   ios_free(h);
@@ -1535,12 +1548,33 @@ static int finish_turn_locked(AmIosHost *h, int rc, AmPatchEnvelope *p,
  * abort/error/EBUSY/destroy path the flag is guaranteed to reset to false
  * before this helper returns, so a subsequent event step is never
  * misdiagnosed as still-bulk. */
+#ifndef ALIEN_TOUCH_RELEASE
+/* Append the committed step_raw turn to the gesture tape. Only a step that
+ * staged a turn (rc PATCH/MEASURE pending) which then committed counts: a
+ * batch the core dropped as stale returns AM_OK without changing State. A
+ * full tape stops recording so it never claims a trajectory it missed. */
+static void tape_note_turn(AmIosHost *h, int rc, int out) {
+  const uint8_t *b = h->tape_pending;
+  size_t n = h->tape_pending_len;
+  h->tape_pending = NULL;
+  h->tape_pending_len = 0U;
+  if (b == NULL || out != AM_OK || !h->dev_tape_recording || h->dev_tape == NULL ||
+      (rc != AM_STATUS_PATCH_PENDING && rc != AM_STATUS_MEASURE_PENDING))
+    return;
+  if (am_dev_tape_record(h->dev_tape, b, n) != AM_OK)
+    h->dev_tape_recording = false;
+}
+#endif
+
 static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
                        AmMeasureEnvelope *m, const AmEvRec *origin, bool bulk) {
   h->apply_in_progress = true;
   if (bulk)
     h->bulk_update_in_progress = true;
   int out = finish_turn_locked(h, rc, p, m);
+#ifndef ALIEN_TOUCH_RELEASE
+  tape_note_turn(h, rc, out);
+#endif
   /* Record successful local revisions before a callback's deferred destroy.
    * IDs are only stable within the epoch where the edit was accepted. */
   if (out == AM_OK && origin && origin->kind == AM_EV_TEXT_CHANGE &&
@@ -1573,6 +1607,12 @@ static int step_raw(AmIosHost *h, const uint8_t *b, size_t n,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
+#ifndef ALIEN_TOUCH_RELEASE
+  if (h->dev_tape_recording) {
+    h->tape_pending = b;
+    h->tape_pending_len = n;
+  }
+#endif
   return finish_turn(h, am_app_step(h->app, b, n, &p, &m), &p, &m, origin,
                      false);
 }
@@ -1661,6 +1701,75 @@ int am_ios_host_hot_reload_live(AmIosHost *h, const uint8_t *b, size_t n,
   return finish_turn(
       h, am_app_hot_reload_live(h->app, b, n, NULL, 0, flags, &p, &m, rep), &p,
       &m, NULL, true);
+}
+
+/* Dev-only AmDevTape: checkpoint the committed State, then record every
+ * committed raw AMEV turn until stopped or the 64-turn tape is full. */
+int am_ios_host_tape_start(AmIosHost *h) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (!h->app)
+    return AM_ERR_INVALID;
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
+  h->dev_tape_recording = false;
+  if (h->dev_tape == NULL) {
+    h->dev_tape = (AmDevTape *)ios_calloc(1, sizeof(AmDevTape));
+    if (h->dev_tape == NULL)
+      return AM_ERR_OOM;
+  }
+  am_dev_tape_init(h->dev_tape);
+  int rc = am_dev_tape_checkpoint(h->dev_tape, h->app);
+  if (rc != AM_OK) {
+    am_dev_tape_init(h->dev_tape);
+    return rc;
+  }
+  h->dev_tape_recording = true;
+  return AM_OK;
+}
+int am_ios_host_tape_stop(AmIosHost *h) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
+  h->dev_tape_recording = false;
+  return AM_OK;
+}
+uint32_t am_ios_host_tape_count(const AmIosHost *h) {
+  if (!h || !on_owner_thread(h) || h->dev_tape == NULL)
+    return 0U;
+  return h->dev_tape->turn_count;
+}
+bool am_ios_host_tape_recording(const AmIosHost *h) {
+  return h && on_owner_thread(h) && h->dev_tape_recording;
+}
+int am_ios_host_tape_replay_reload(AmIosHost *h, const uint8_t *b, size_t n,
+                                   uint32_t flags, AmTapeReplayReport *rep) {
+  if (rep != NULL) {
+    am_memset(rep, 0, sizeof(*rep));
+    rep->failed_turn_idx = -1;
+  }
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (!h->app || !b || !n)
+    return AM_ERR_INVALID;
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
+  if (h->dev_tape == NULL || !h->dev_tape->has_ckpt)
+    return AM_ERR_INVALID;
+  AmPatchEnvelope p;
+  AmMeasureEnvelope m;
+  am_memset(&p, 0, sizeof(p));
+  am_memset(&m, 0, sizeof(m));
+  /* The replayed turns are already on the tape: finish_turn records only
+   * step_raw turns, so a replay never re-appends its own history. */
+  return finish_turn(h,
+                     am_dev_tape_replay_reload(h->app, h->dev_tape, b, n, flags,
+                                               &p, &m, rep),
+                     &p, &m, NULL, true);
 }
 #endif
 
