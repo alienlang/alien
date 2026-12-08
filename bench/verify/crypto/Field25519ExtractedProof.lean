@@ -27,6 +27,7 @@ import Field25519Proofs
 
 namespace Field25519ExtractedProof
 
+open AlienPrelude
 open Field25519Extracted
 open Field25519Proofs (FieldI fxWrap fxAdd fxSub fxMul fxMulHi fxShr fxShl fxAnd fxOr fxXor toU fromU fxCarry fxFpAdd
   fxFpSub fxFpWide fxWideLo fxWideHi fxSumL fxSumFrom termIdx skipTerm fxTermX fxTermY fxLimb pairIdx WideMode fpMask

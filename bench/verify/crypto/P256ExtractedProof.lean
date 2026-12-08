@@ -7,6 +7,7 @@ The field multiplication and squaring proofs cover lazy inputs and the loose out
 -/
 import P256Extracted
 namespace P256ExtractedProof
+open AlienPrelude
 open P256Extracted
 
 theorem wrap_id (x : Int) (h1 : -(2 ^ 60 : Int) ≤ x) (h2 : x < 2 ^ 60) : aFxWrap x = x := by
