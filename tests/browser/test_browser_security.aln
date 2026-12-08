@@ -3324,6 +3324,113 @@
                    "w2-r1-jbc-try-scalar-dom-fuel-enforced" p)))
     p))
 
+;; Recompute the IEEE CRC-32 header field at bytes [16..20) of an AMLB buffer.
+(def amlb-rehash-crc ((buf str)) -> str
+  (let* ((pre (sub buf 0 16))
+         (tail (sub buf 20 (len buf)))
+         (crc (z/crc32-update (z/crc32 pre) tail)))
+    (cat pre (bytes-u32 crc) tail)))
+
+;; Replace byte `idx` inside AMLB buffer `buf` with `b` and recompute CRC-32.
+(def amlb-patch-byte ((buf str) (idx i64) (b i64)) -> str
+  (amlb-rehash-crc (cat (sub buf 0 idx) (bytes-byte b) (sub buf (+ idx 1) (len buf)))))
+
+;; Replace the NODE section (dir entry 4) in a 5-section AMLB v2 buffer with `new-node` and recompute offsets/CRC.
+(def amlb-v2-with-node ((buf str) (new-node str)) -> str
+  (let* ((noff (bytes-u32-at buf (+ 24 (* 4 12) 4)))
+         (nlen (len new-node))
+         (pad-len (- (fxand (+ nlen 3) -4) nlen))
+         (pad
+           (cond
+             ((= pad-len 0) "")
+             ((= pad-len 1) (bytes-byte 0))
+             ((= pad-len 2) (cat (bytes-byte 0) (bytes-byte 0)))
+             (t (cat (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)))))
+         (total (+ noff nlen pad-len))
+         (prefix (cat (sub buf 0 8) (bytes-u32 total) (sub buf 12 (+ 24 (* 4 12) 8))
+                      (bytes-u32 nlen) (sub buf (+ 24 (* 5 12)) noff)))
+         (raw (cat prefix new-node pad)))
+    (amlb-rehash-crc raw)))
+
+;; Build tight BrowserLimits with custom max_strings and max_string_bytes for AMLB v2 limit enforcement checks.
+(def make-tight-str-limits ((max-strs i64) (max-str-bytes i64)) -> lim/BrowserLimits
+  (lim/make-browserlimits
+    4194304 16777216 50 5 64 50000 2048 8 max-strs max-str-bytes
+    3686400 8388608 4194304 33554432 524288 4194304 64
+    4096 8388608 100000 8 500000 1000000 20000000
+    16384 8388608 10000 32 256 200000 4 4 67108864))
+
+;; Group 18i: AMLB v2 decoder hardening regressions (STRS limits, PROPS closed schema, mandatory str_id sentinel).
+(def test-group18i-v81-amlb-v2-hardening ((p0 i64)) -> i64 !io
+  (let* ((lims (lim/browser-default-limits))
+         (big-txt (repeat-str "abcdefghij" 130 (strbuf-new 1300)))
+         (src-big (cat "(aml 1 (head (title \"T\") (caps none)) (view (page (p \"" big-txt "\") (p \"s1\") (p \"s2\") (p \"s3\"))))"))
+         (doc-big (match (ap/aml-parse-opts src-big lims) ((res/Ok d) d) ((res/Err e) (error e))))
+         (bin-big (match (ab/aml-encode-bin-v2 doc-big 0) ((res/Ok b) b) ((res/Err e) (error e))))
+         ;; 1. STRS v2 enforces max_strings (not max_nodes)
+         (p (check (match (ab/aml-decode-bin-opts bin-big (make-tight-str-limits 2 4194304))
+                     ((res/Err e) (str-has? e "ERR_LIMIT"))
+                     ((res/Ok _) nil))
+                   "v81-amlb-v2-max-strings-enforced" p0))
+         ;; 2. STRS v2 enforces max_string_bytes
+         (p (check (match (ab/aml-decode-bin-opts bin-big (make-tight-str-limits 32768 1024))
+                     ((res/Err e) (str-has? e "ERR_LIMIT"))
+                     ((res/Ok _) nil))
+                   "v81-amlb-v2-max-string-bytes-enforced" p))
+         ;; 3. PROPS v2 closed-schema validation: reject key_id=14, mismatched val_kind for PK-MEDIA-DARK, and val_kind=3
+         (nd-txt (ast/make-amlnode (ast/NK-TEXT) 0 0 (ast/SENTINEL-ACTION-NONE) "ok" 0 0 nil nil))
+         (nd-p (ast/make-amlnode (ast/NK-P) (ast/NFLAG-MEDIA-COND) 0 (ast/SENTINEL-ACTION-NONE) "" 0 0
+                 (list (ast/make-amlprop (ast/PK-MEDIA-DARK) (ast/VK-BOOL) 1 "")) (list nd-txt)))
+         (nd-root (ast/make-amlnode (ast/NK-PAGE) 0 0 (ast/SENTINEL-ACTION-NONE) "" 0 0 nil (list nd-p)))
+         (doc-prop (ast/make-amldoc 1 (ast/make-amlmeta "P" "en" "") (ast/empty-cap-manifest)
+                     (vec (ast/default-computed-style)) nd-root nil 0))
+         (bin-prop (match (ab/aml-encode-bin-v2 doc-prop 0) ((res/Ok b) b) ((res/Err e) (error e))))
+         (p (check (match (ab/aml-decode-bin-opts bin-prop lims) ((res/Ok _) t) ((res/Err _) nil))
+                   "v81-amlb-v2-valid-media-dark-decodes" p))
+         ;; NODE v2 bytes for (page (p :media-dark t "ok")):
+         ;; [0]=3(nc) [1]=64(page+kids) [2]=0(sid) [3]=1(cc)
+         ;; [4]=205(p|kids|ext) [5]=0(sid) [6]=17(em=flags|props) [7]=1(fl) [8]=1(pc) [9]=4(kid) [10]=2(vk) [11]=1(va) [12]=1(cc)
+         ;; [13]=34(NK-TEXT) [14]=0(sid) [15]=str_id
+         (noff (bytes-u32-at bin-prop (+ 24 (* 4 12) 4)))
+         (nlen (bytes-u32-at bin-prop (+ 24 (* 4 12) 8)))
+         (node-raw (sub bin-prop noff (+ noff nlen)))
+         (p (check (and (= (byte node-raw 9) 4) (= (byte node-raw 10) 2) (= (byte node-raw 13) 34))
+                   "v81-amlb-v2-node-layout-matches" p))
+         (bad-kid14 (amlb-patch-byte bin-prop (+ noff 9) 14))
+         (bad-vk-mismatch (amlb-patch-byte bin-prop (+ noff 10) 0))
+         (bad-vk3 (amlb-patch-byte bin-prop (+ noff 10) 3))
+         (p (check (is-err? (ab/aml-decode-bin-opts bad-kid14 lims))
+                   "v81-amlb-v2-props-key-id-14-rejected" p))
+         (p (check (is-err? (ab/aml-decode-bin-opts bad-vk-mismatch lims))
+                   "v81-amlb-v2-props-val-kind-mismatch-rejected" p))
+         (p (check (is-err? (ab/aml-decode-bin-opts bad-vk3 lims))
+                   "v81-amlb-v2-props-invalid-val-kind-3-rejected" p))
+         ;; 4. Mandatory str_id == SENTINEL-STR-NONE (0xFFFFFFFF as canonical 5-byte uvarint FF FF FF FF 0F) rejected on NK-TEXT
+         ;;    in both decode-node-v2-simple (no ext) and decode-node-v2-general (ext with test-id prop)
+         (uvar-none (cat (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 255) (bytes-byte 15)))
+         (node-sent-simple (cat (sub node-raw 0 15) uvar-none))
+         (bin-sent-simple (amlb-v2-with-node bin-prop node-sent-simple))
+         (p (check (is-err? (ab/aml-decode-bin-opts bin-sent-simple lims))
+                   "v81-amlb-v2-mandatory-str-sentinel-simple-rejected" p))
+         ;; General path: NK-TEXT with has_ext (34|128=162), sid=0, str_id=0xFFFFFFFF, ext_mask=16(props), pc=1, kid=10(test-id), vk=1, va=0
+         (node-sent-gen (cat (sub node-raw 0 13) (bytes-byte 162) (bytes-byte 0) uvar-none
+                             (bytes-byte 16) (bytes-byte 1) (bytes-byte 10) (bytes-byte 1) (bytes-byte 0)))
+         (bin-sent-gen (amlb-v2-with-node bin-prop node-sent-gen))
+         (p (check (is-err? (ab/aml-decode-bin-opts bin-sent-gen lims))
+                   "v81-amlb-v2-mandatory-str-sentinel-general-rejected" p))
+         ;; Positive control for the rebuilt container: same general-path layout with str_id 3 ("ok") must decode,
+         ;; so the two rejections above and below cannot pass on a malformed buffer.
+         (node-gen-ok (cat (sub node-raw 0 13) (bytes-byte 162) (bytes-byte 0) (bytes-byte 3)
+                           (bytes-byte 16) (bytes-byte 1) (bytes-byte 10) (bytes-byte 1) (bytes-byte 0)))
+         (p (check (not (is-err? (ab/aml-decode-bin-opts (amlb-v2-with-node bin-prop node-gen-ok) lims)))
+                   "v81-amlb-v2-general-path-control-decodes" p))
+         ;; key_id 14 on a non-media (test-id slot) prop with no media flag: rejected only by the closed schema.
+         (node-kid14 (cat (sub node-raw 0 13) (bytes-byte 162) (bytes-byte 0) (bytes-byte 3)
+                          (bytes-byte 16) (bytes-byte 1) (bytes-byte 14) (bytes-byte 1) (bytes-byte 0)))
+         (p (check (is-err? (ab/aml-decode-bin-opts (amlb-v2-with-node bin-prop node-kid14) lims))
+                   "v81-amlb-v2-props-key-id-14-nonmedia-rejected" p)))
+    p))
+
 (def main () -> i64 (!io !fs-ro !try)
   (let* ((p0 0)
          (p1 (test-group1-url p0))
@@ -3351,7 +3458,8 @@
          (p23 (test-group18e-v81-deep-hardening p22))
          (p24 (test-group18f-v81-review-regressions p23))
          (p25 (test-group18g-v81-adversarial p24))
-         (p26 (test-group18h-w2-integration p25)))
-    (if (< p26 0)
+         (p26 (test-group18h-w2-integration p25))
+         (p27 (test-group18i-v81-amlb-v2-hardening p26)))
+    (if (< p27 0)
       (error "FAIL: test_browser_security failed")
-      (progn (print (cat "[PASS] test_browser_security: " (str p26) "/" (str p26) " security assertions PASSED\n")) 0))))
+      (progn (print (cat "[PASS] test_browser_security: " (str p27) "/" (str p27) " security assertions PASSED\n")) 0))))
