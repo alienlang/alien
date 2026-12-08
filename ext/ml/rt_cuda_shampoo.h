@@ -112,6 +112,14 @@ static inline float rt_shampoo_moments(float g, float *m, float *v, const rt_sha
     return *v;
 }
 
+static inline float rt_shampoo_fmin_nan(float a, float b) {
+    return (isnan(a) || isnan(b)) ? (a + b) : fminf(a, b);
+}
+
+static inline float rt_shampoo_fmax_nan(float a, float b) {
+    return (isnan(a) || isnan(b)) ? (a + b) : fmaxf(a, b);
+}
+
 /* v_max is the running maximum of the uncorrected second moment. Clippy
  * bounds the adaptive step using the pre-decay weight; decoupled decay is
  * separate. v_max and shadow may independently be NULL/0. All buffers are
@@ -126,10 +134,10 @@ static inline rt_shampoo_status_t rt_cpu_adam_clippy_step(float *weights, uint16
     for (uint32_t i = 0; i < count; ++i) {
         float w = weights[i], g = p.scale * rt_shampoo_read(grad, i, dtype);
         float vv = rt_shampoo_moments(g, m + i, v + i, &p);
-        if (v_max) vv = v_max[i] = fmaxf(v_max[i], vv);
+        if (v_max) vv = v_max[i] = rt_shampoo_fmax_nan(v_max[i], vv);
         float step = p.lr * ((m[i] / p.bc1) / (sqrtf(vv / p.bc2) + p.eps));
         float limit = fmaf(p.gamma1, fabsf(w), p.gamma2);
-        weights[i] = fmaf(-p.decay, w, w) - fmaxf(-limit, fminf(limit, step));
+        weights[i] = fmaf(-p.decay, w, w) - rt_shampoo_fmax_nan(-limit, rt_shampoo_fmin_nan(limit, step));
         if (shadow) shadow[i] = rt_shampoo_narrow(weights[i], RT_SHAMPOO_BF16);
     }
     return RT_SHAMPOO_OK;
@@ -210,7 +218,14 @@ static inline rt_shampoo_status_t rt_shampoo_cpu_root(float *out, const void *a,
     }
     norm = sqrt(norm);
     if (!(norm > 0) || !isfinite(norm)) return RT_SHAMPOO_NO_CONVERGENCE;
-    for (size_t i = 0; i < nn; ++i) m[i] /= norm;
+    /* Symmetrize initial normalized M to match rt_shampoo_gpu_root. */
+    double inv_norm = 0.5 / norm;
+    for (unsigned i = 0; i < n; ++i) {
+        for (unsigned k = i; k < n; ++k) {
+            double s = (m[(size_t)i * n + k] + m[(size_t)k * n + i]) * inv_norm;
+            m[(size_t)i * n + k] = m[(size_t)k * n + i] = s;
+        }
+    }
     if (!limit) limit = RT_SHAMPOO_MAX_ITERATIONS;
     for (unsigned iter = 1; iter <= limit; ++iter) {
         for (unsigned i = 0; i < n; ++i) {

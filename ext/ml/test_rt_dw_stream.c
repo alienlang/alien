@@ -371,6 +371,21 @@ static void check_invalid(void) {
     c.sparse_offset_dtype = RT_FFI_I32;
     CHECK(rt_dw_stream_create(&st, src, &c) == RT_DW_LIMIT && !st);
     src.close(src.ctx);
+    /* Zero-optional-dimension config with minimal 124-byte frame (1 leading sparse offset). */
+    rt_dw_stream_config_t zc = {.batch_size = 2, .backend = RT_DW_CPU, .sparse_offset_dtype = RT_FFI_I32,
+                                .max_frame_bytes = RT_DW_HEADER_BYTES + 4};
+    uint8_t zframe[RT_DW_HEADER_BYTES + 4] = {0};
+    frame_hdr(zframe, &zc, RT_DW_OFFSET_I32, 0, 0);
+    put_le(zframe + 56, sizeof(zframe), 8);
+    mark(zframe, RT_DW_DENSE, RT_DW_HEADER_BYTES);
+    mark(zframe, RT_DW_SPARSE_OFFSETS, RT_DW_HEADER_BYTES);
+    for (unsigned col = RT_DW_SPARSE_IDS; col < RT_DW_COLUMNS; ++col) mark(zframe, col, sizeof(zframe));
+    rt_dw_stream_t *zst = open_stream(rt_dw_source_mem_open(zframe, sizeof(zframe)), zc);
+    rt_dw_gpu_slab_t zv;
+    CHECK(next(zst, 0, &zv) == RT_DW_OK && zv.sequence == 0 && zv.args[RT_DW_ARG_SPARSE_OFFSETS].numel == 1);
+    CHECK(rt_dw_stream_release_gpu_batch(zst, &zv) == RT_DW_OK);
+    CHECK(next(zst, 0, &zv) == RT_DW_EOF);
+    CHECK(rt_dw_stream_destroy(zst) == RT_DW_OK);
 }
 
 typedef struct {

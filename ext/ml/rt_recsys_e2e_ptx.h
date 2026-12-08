@@ -99,7 +99,7 @@ static const char rs_ptx[] =
     "STEP: add.u32 j,j,32; bra REDUCE;\n"
     "SUM: " RS_PTX_SUM_PAIR
     " mul.f32 s,s,inv; mul.f32 t,t,inv; @back bra PREP_OUT;\n"
-    " mov.f32 m,s; neg.f32 q,m; fma.rn.f32 t,m,q,t; max.f32 t,t,0f00000000;\n"
+    " mov.f32 m,s; neg.f32 q,m; fma.rn.f32 t,m,q,t; max.NaN.f32 t,t,0f00000000;\n"
     " add.f32 t,t,0f3727c5ac; rsqrt.approx.f32 r,t; setp.eq.u32 end,lane,0;\n"
     " @end st.global.f32 [S],m; @end st.global.f32 [S+4],r;\n"
     "PREP_OUT: mov.u32 j,lane;\n"
@@ -129,7 +129,7 @@ static const char rs_ptx[] =
     " mul.f32 w,w,a; setp.ne.u32 b,k,0; @b bra SIG;\n"
     " abs.f32 s,v; setp.gt.f32 c,s,0f4101999a; @c mov.f32 w,0f00000000;\n"
     " sub.f32 g,0f3f800000,t; mul.f32 g,g,0f3f57dbf5; mul.f32 w,w,0f401a680a;\n"
-    " max.f32 v,v,0fc101999a; min.f32 v,v,0f4101999a;\n"
+    " max.NaN.f32 v,v,0fc101999a; min.NaN.f32 v,v,0f4101999a;\n"
     "SIG: " RS_PTX_SIGMOID("s", "v")
     " @b sub.f32 s,s,t; @!b add.f32 g,g,t; @!b neg.f32 t,t; @!b fma.rn.f32 s,s,g,t;\n"
     " mul.f32 s,s,w; " RS_PTX_STB("s", "Y", "l")
@@ -139,7 +139,7 @@ static const char rs_ptx[] =
     " add.u32 l,base,2; " RS_PTX_LDF("g", "X", "l")
     " mov.u32 k,3;\n"
     "MAXIMUM: add.u32 l,base,k; " RS_PTX_LDF("v", "X", "l")
-    " max.f32 g,g,v; add.u32 k,k,1; setp.lt.u32 b,k,9; @b bra MAXIMUM;\n"
+    " max.NaN.f32 g,g,v; add.u32 k,k,1; setp.lt.u32 b,k,9; @b bra MAXIMUM;\n"
     " mov.f32 s,0f00000000; mov.u32 k,2;\n"
     "SUM: add.u32 l,base,k; " RS_PTX_LDF("v", "X", "l")
     " sub.f32 v,v,g; " RS_PTX_EXP("v", "v")
@@ -165,7 +165,7 @@ static const char rs_ptx[] =
     RS_PTX_LDF("c", "X", "i") RS_PTX_LDF("x", "W", "i")
     " testp.finite.f32 end,d; @!end bra ERROR; max.f32 d,d,0fbf800000; min.f32 d,d,0f3f800000;\n"
     " mul.f32 a,a,0f3f666666; fma.rn.f32 a,d,0f3dcccccd,a;\n"
-    " mul.f32 d,d,d; mul.f32 b,b,0f3f7fbe77; fma.rn.f32 b,d,0f3a83126f,b; max.f32 c,c,b;\n"
+    " mul.f32 d,d,d; mul.f32 b,b,0f3f7fbe77; fma.rn.f32 b,d,0f3a83126f,b; max.NaN.f32 c,c,b;\n"
     " ld.global.f32 b1,[P]; ld.global.f32 b2,[P+4]; sub.f32 b1,0f3f800000,b1; sub.f32 b2,0f3f800000,b2;\n"
     " div.rn.f32 y,a,b1; div.rn.f32 z,c,b2; sqrt.rn.f32 z,z; add.f32 z,z,0f322bcc77;\n"
     " neg.f32 y,y; div.rn.f32 y,y,z; fma.rn.f32 x,R,y,x; abs.f32 y,x;\n"
@@ -231,9 +231,20 @@ static const char rs_ptx[] =
     "BROADCAST: shfl.sync.idx.b32 a,a,0,31,0xffffffff; testp.finite.f32 end,a; @!end bra ERROR;\n"
     " mov.u32 c,lane; neg.f32 R,R;\n"
     "WRITE: setp.ge.u32 end,c,D; @end ret; add.u32 k,j,c; " RS_PTX_LDF("d", "G", "k") RS_PTX_LDF("b", "F", "k")
-    " div.rn.f32 d,d,a; fma.rn.f32 b,R,d,b; abs.f32 q,b; setp.le.f32 end,q,0f7f7f0000; @!end bra ERROR;\n"
+    " div.rn.f32 d,d,a; fma.rn.f32 b,R,d,b; abs.f32 q,b; setp.lt.f32 end,q,0f7f7f8000; @!end bra ERROR;\n"
     RS_PTX_STF("b", "F", "k") RS_PTX_STB("b", "W", "k")
     " add.u32 c,c,32; bra WRITE;\n"
     "ERROR: ld.param.u64 p,[error]; red.global.or.b32 [p],1; ret; }\n";
+
+#undef RS_PTX_SUM_PAIR
+#undef RS_PTX_REDUCE_PAIR
+#undef RS_PTX_REDUCE_STEP
+#undef RS_PTX_SIGMOID
+#undef RS_PTX_EXP
+#undef RS_PTX_STB
+#undef RS_PTX_LDB
+#undef RS_PTX_STF
+#undef RS_PTX_LDF
+#undef RS_PTX_INDEX
 
 #endif
