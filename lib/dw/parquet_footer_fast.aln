@@ -20,11 +20,14 @@
   ;; ---------------------------------------------------------------------------
   ;; 1. Zero-Allocation Thrift Compact Streaming Primitives
   ;; ---------------------------------------------------------------------------
-  ;; Read one unsigned LEB128 varint (<= 9 bytes / 63 bits).
+  ;; Read one unsigned LEB128 varint fitting non-negative 60-bit fixnum range (<= 9 bytes, value < 2^60).
   (def- rd-uvar ((s str) (p i64) (end i64) (sh i64) (acc i64)) -> (values i64 i64)
     (if (or (fx>= p end) (fx> sh 56)) (values -1 0)
-      (let* ((b (byte s p)) (lo (fxand b 127)) (v (fxor acc (fxshl lo sh))))
-        (if (fx< b 128) (values (fx+ p 1) v) (rd-uvar s (fx+ p 1) end (fx+ sh 7) v)))))
+      (let ((b (byte s p)))
+        (cond
+          ((and (fx= sh 56) (fx>= b 16)) (values -1 0))
+          ((fx< b 128) (values (fx+ p 1) (fxor acc (fxshl b sh))))
+          (t (rd-uvar s (fx+ p 1) end (fx+ sh 7) (fxor acc (fxshl (fxand b 127) sh))))))))
 
   ;; Read one unsigned 32-bit LEB128 varint (<= 5 bytes, value <= 4294967295).
   (def- rd-uvar32 ((s str) (p i64) (end i64) (sh i64) (acc i64)) -> (values i64 i64)
@@ -124,10 +127,11 @@
          (let* ((h (byte s p)) (et (fxand h 15)) (sz (fxshr h 4)) (q0 (fx+ p 1)))
            (if (not (valid-tag-p et)) -1
              (bind ((q i64) (n i64)) (if (fx= sz 15) (rd-uvar32 s q0 end 0 0) (values q0 sz))
-               (if (or (fx< q 0) (fx< n 0)) -1 (skip-seq s q end et n (fx- depth 1)))))))
+               (if (or (fx< q 0) (fx< n 0) (fx> n (fx- end q))) -1 (skip-seq s q end et n (fx- depth 1)))))))
         ((11)
          (bind ((q i64) (n i64)) (rd-uvar32 s p end 0 0)
-           (cond ((fx< q 0) -1) ((fx= n 0) q) ((fx>= q end) -1)
+           (cond ((fx< q 0) -1) ((fx= n 0) q)
+                 ((or (fx>= q end) (fx> n (fxshr (fx- end (fx+ q 1)) 1))) -1)
                  (t (let* ((kv (byte s q)) (kt (fxshr kv 4)) (vt (fxand kv 15)))
                       (if (and (valid-tag-p kt) (valid-tag-p vt))
                         (skip-map s (fx+ q 1) end kt vt n (fx- depth 1))
@@ -318,7 +322,7 @@
       (let* ((h (byte s p)) (et (fxand h 15)) (sz (fxshr h 4)) (q0 (fx+ p 1)))
         (if (not (fx= et 5)) -1
           (bind ((q i64) (n i64)) (if (fx= sz 15) (rd-uvar32 s q0 end 0 0) (values q0 sz))
-            (if (or (fx< q 0) (fx< n 0)) -1 (skip-i32-varints s q end n)))))))
+            (if (or (fx< q 0) (fx< n 0) (fx> n (fx- end q))) -1 (skip-i32-varints s q end n)))))))
 
   ;; Verify Thrift Compact binary list at `p` has length 1 equal to `want` without allocation; returns next pos or -1.
   (def- check-path1-eq ((s str) (p i64) (end i64) (want str)) -> i64
@@ -505,7 +509,7 @@
               (let* ((h (byte s q)) (et (fxand h 15)) (sz (fxshr h 4)) (q0 (fx+ q 1)))
                 (if (not (fx= et 12)) nil
                   (bind ((q1 i64) (n i64)) (if (fx= sz 15) (rd-uvar32 s q0 end 0 0) (values q0 sz))
-                    (if (or (fx< q1 0) (fx< n 0)) nil
+                    (if (or (fx< q1 0) (fx< n 0) (fx> n (fx- end q1))) nil
                       (bind ((q2 i64) (t1 i64) (g0 (list m/Group))) (parse-rgs-lp s q1 end n ls nl foff 0 nil)
                         (if (fx< q2 0) nil (parse-fmd-fast s q2 end fid foff ver frows root ls nl g0 t t1 cb)))))))))
            ((6)
@@ -555,7 +559,7 @@
         ((and (fx= fid 1) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-ph1 s q2 end fid v raw csz nv enc de has-crc)))
         ((and (fx= fid 2) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-ph1 s q2 end fid kind v csz nv enc de has-crc)))
         ((and (fx= fid 3) (fx= tag 5)) (bind ((q2 i64) (v i64)) (rd-zz32 s q end) (parse-ph1 s q2 end fid kind raw v nv enc de has-crc)))
-        ((fx= fid 4) (parse-ph1 s (skip-val s q end tag 4) end fid kind raw csz nv enc de t))
+        ((fx= fid 4) (values -1 -1 -1 -1 -1 -1 -1 t))
         ((and (fx= fid 5) (fx= tag 12))
          (bind ((q2 i64) (nv1 i64) (e1 i64) (d1 i64) (_r1 i64)) (parse-dph1 s q end 0 -1 -1 -1 -1)
            (if (fx< q2 0) (values -1 -1 -1 -1 -1 -1 -1 t)
@@ -597,7 +601,7 @@
       ((fx<= rem 0) (fx= p end))
       ((fx>= p end) nil)
       (t
-       (bind ((q i64) (hdr i64)) (rd-uvar buf p end 0 0)
+       (bind ((q i64) (hdr i64)) (rd-uvar32 buf p end 0 0)
          (cond
            ((fx< q 0) nil)
            ((fx= (fxand hdr 1) 0)
@@ -623,7 +627,7 @@
                       ((and (fx= pty 2) (match ty (s/DwI64 t) (_ nil))) 8)
                       ((and (fx= pty 5) (match ty (s/DwF64 t) (_ nil))) 8)
                       (t 0))))
-      (if (or (fx= elem-sz 0) (fx< rows 0) (fx> rows 134217728)
+      (if (or (fx= elem-sz 0) (fx< rows 0) (fx> rows 33554431)
               (not (fx= (m/leaf-rep leaf) 0)) (fx>= (m/chunk-dict ch) 0))
         nil
         (bind ((q i64) (kind i64) (raw i64) (csz i64) (nv i64) (enc i64) (de i64) (has-crc bool))
