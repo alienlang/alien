@@ -1291,6 +1291,8 @@ test-os-hal: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; tmp=$$(mktemp -d); trap 'rm -rf "$$tmp"' EXIT; \
 	build/alien --caps none --strict-types --lib-dir lib --file lib/os_hal_types.aln --bin "$$tmp/os_hal_types.bin"; \
 	build/alien --caps none --lib-dir lib --file lib/os_hal_core.aln --bin "$$tmp/os_hal_core.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_gic.aln --bin "$$tmp/os_hal_gic.bin"; \
+	build/alien --caps none --lib-dir lib --file lib/os_hal_psci.aln --bin "$$tmp/os_hal_psci.bin"; \
 	build/alien-run --lib-dir lib tests/run_os_hal_core_test.aln; \
 	build/alien-run --lib-dir lib tests/run_os_hal_modularity_test.aln; \
 	build/alien-run --lib-dir lib tests/run_alienhal_platform_test.aln
