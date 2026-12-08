@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 221 fns, 0 structs | 2 effectful]
+# [Alien pure view (python) | 226 fns, 0 structs | 2 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1991,11 +1991,32 @@ def xae_t18b_norm_dyn(typ, smap) -> str:
     else:
         return "vec"
 
-# Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag `|__struct_ dyn:<tname>|`.
+# Tag text after `__struct_ dyn:` of a dyn over trait `tname`, the compiler's nominal (`xa-trdyn-nom-name`): a plain
+# name (non-empty, not `|`-led, no `|(`) as is, any other length-prefixed as `|<len>:<tname>`, so a printed dyn value
+# is identical in both engines.
+def xae_t18b_dyn_nom(tname: str) -> str:
+    if ((al_len(tname) > 0) and
+        (not al_num_eq(al_at(tname, 0), 124)) and
+        (string_find(tname, "|(", 0) < 0)):
+        return tname
+    else:
+        return ("|" + str(al_len(tname)) + ":" + tname)
+
+# Trait name of the tag text after `__struct_ dyn:` (`xae-t18b-dyn-nom` inverted).
+def xae_t18b_dyn_unnom(s: str) -> str:
+    c = (string_find(s, ":", 1) if ((al_len(s) > 2) and al_num_eq(al_at(s, 0), 124)) else -1)
+    n = (xae_parse_uint_loop(s, 1, c, 0) if (c > 1) else -1)
+    if ((n >= 0) and (al_wrap((c + al_wrap((1 + n)))) <= al_len(s))):
+        return al_sub(s, al_wrap((c + 1)), al_wrap((c + al_wrap((1 + n)))))
+    else:
+        return s
+
+# Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag
+# `|__struct_ dyn:<nom>|`, `<nom>` the `xae-t18b-dyn-nom` spelling of `tname`.
 def xae_t18b_dyn_ok_p(pt: str, v, smap) -> bool:
     tname = al_sub(pt, 4, al_len(pt))
     slots = xae_t18b_dyn_slots(tname, smap)
-    tag = string_to_symbol(("__struct_ dyn:" + tname))
+    tag = string_to_symbol(("__struct_ dyn:" + xae_t18b_dyn_nom(tname)))
     return (
         (
             al_bool(al_num_eq(al_len(v), al_wrap((xae_proper_list_len_loop(slots, 0) + 2)))) and
@@ -2025,7 +2046,7 @@ def xae_t18b_dyn_val_p(v) -> bool:
 # !caps: (!io !fs !net !exec !actors !jit !try)
 def xae_t18b_disp_dyn(dval, tr: str, m: str, arg_vals, smap, genv, d: int):
     tags = string_downcase(str(al_at(dval, 0)))
-    dyn_tr = al_sub(tags, 14, al_len(tags))
+    dyn_tr = xae_t18b_dyn_unnom(al_sub(tags, 14, al_len(tags)))
     sidx = xae_t18b_dyn_method_slot(dyn_tr, tr, m, smap)
     if (sidx < 0):
         return xae_raise(("Type error: type (dyn " + dyn_tr + ") does not implement trait " + tr + " (calling trait method " + m + ")"))
@@ -2150,7 +2171,7 @@ def xae_t18b_eval_pack_dyn_d(args, lenv, genv, d: int):
             slots = xae_t18b_dyn_slots(tname, smap1)
             thunks = xae_t18b_build_thunks(slots, tname, self_val, smap1, ng1, None)
             _rc = xae_t18b_rt_chk_pack(tname, spec, eargs, abinds, self_val, smap1)
-            tag = string_to_symbol(("__struct_ dyn:" + tname))
+            tag = string_to_symbol(("__struct_ dyn:" + xae_t18b_dyn_nom(tname)))
             return (vec(*(cons(tag, cons(self_val, thunks)))), ng1)
 
 # Checks impl effect list `got-nfs` against required `req-es` per effect parameter and variance for `pack-dyn`.
@@ -2610,8 +2631,18 @@ def xae_t18b_infer_ty(e, env, tpset, ctx):
 def xae_t18b_infer_call(h: str, args, env, tpset, ctx):
     smap = al_at(ctx, 0)
     if al_equal(h, "quote"):
-        if (pairp(args) and symbolp(head(args)) and (not (head(args) is None))):
+        if (not pairp(args)):
+            return None
+        elif al_eq(head(args), True):
+            return sym("bool")
+        elif (symbolp(head(args)) and (not (head(args) is None))):
             return sym("sym")
+        elif f64p(head(args)):
+            return sym("f64")
+        elif stringp(head(args)):
+            return sym("str")
+        elif (numberp(head(args)) and al_truthy(xae_fix61p(head(args)))):
+            return sym("i64")
         else:
             return None
     elif (al_equal(h, "pack-dyn") and pairp(args)):
@@ -2672,12 +2703,92 @@ def xae_t18b_infer_call(h: str, args, env, tpset, ctx):
         return xae_t18b_infer_acc((al_at(ctx, 3)).get(h), args, env, tpset, ctx)
     elif (h in al_at(ctx, 1)):
         return xae_t18b_infer_fn_call((al_at(ctx, 1)).get(h), args, env, tpset, ctx)
-    elif (al_equal(h, "cat") or al_equal(h, "str") or al_equal(h, "sub") or al_equal(h, "format-sexp")):
-        return sym("str")
-    elif (al_equal(h, "len") or al_equal(h, "fx+") or al_equal(h, "fx-") or al_equal(h, "fx*")):
+    else:
+        return xae_t18b_infer_bi(h, args, env, tpset, ctx)
+
+# Result type of an unshadowed builtin call, the table of the compiler's `xa-tr-builtin-ty` (trait Pass B), so a
+# `pack-dyn` operand such as `(+ n 1)` or `(< a b)` (one a macro template often splices in) resolves the same
+# receiver in both engines; nil for any other builtin.
+# local
+def xae_t18b_infer_bi(h: str, args, env, tpset, ctx):
+    if (xae_str_index(h, ["len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"], 0) >= 0):
         return sym("i64")
-    elif (al_equal(h, "f64+") or al_equal(h, "f64-") or al_equal(h, "f64*")):
+    elif (xae_str_index(h, ["cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"], 0) >= 0):
+        return sym("str")
+    elif al_equal(h, "sym"):
+        return sym("sym")
+    elif (xae_str_index(
+        h,
+        [
+            "null",
+            "pairp",
+            "vecp",
+            "mapp",
+            "numberp",
+            "stringp",
+            "symbolp",
+            "f64p",
+            "not",
+            "equal",
+            "eq",
+            "<",
+            ">",
+            "<=",
+            ">=",
+            "=",
+            "fx<",
+            "fx>",
+            "fx<=",
+            "fx>=",
+            "fx=",
+            "f64<",
+            "f64>",
+            "f64="
+        ],
+        0
+    ) >= 0):
+        return sym("bool")
+    elif (xae_str_index(h, ["f64+", "f64-", "f64*", "f64/", "float"], 0) >= 0):
         return sym("f64")
+    elif al_equal(h, "list"):
+        return xae_t18b_uniform_list_ty(xae_t18b_infer_list(args, env, tpset, ctx, None), None)
+    elif (xae_str_index(h, ["+", "-", "*"], 0) >= 0):
+        tys = xae_t18b_infer_list(args, env, tpset, ctx, None)
+        if al_truthy(xae_t18b_all_named_p(tys, "i64")):
+            return sym("i64")
+        elif al_truthy(xae_t18b_all_named_p(tys, "f64")):
+            return sym("f64")
+        else:
+            return None
+    else:
+        return None
+
+# True when every inferred type of `tys` is the named type `want` (case-insensitive), as `xa-tr-all-ty-p`.
+# local
+def xae_t18b_all_named_p(tys, want: str) -> bool:
+    if (tys is None):
+        return True
+    elif (symbolp(head(tys)) and
+        (not (head(tys) is None)) and
+        al_equal(string_downcase(str(head(tys))), want)):
+        return xae_t18b_all_named_p(tail(tys), want)
+    else:
+        return None
+
+# `(list T)` when every element type of `tys` is known and they all agree, else nil, as `xa-tr-uniform-ty`.
+# local
+def xae_t18b_uniform_list_ty(tys, first):
+    if (tys is None):
+        if (first is None):
+            return None
+        else:
+            return [sym("list"), first]
+    elif (head(tys) is None):
+        return None
+    elif (first is None):
+        return xae_t18b_uniform_list_ty(tail(tys), head(tys))
+    elif al_equal(string_downcase(xae_format_sexp(head(tys))), string_downcase(xae_format_sexp(first))):
+        return xae_t18b_uniform_list_ty(tail(tys), first)
     else:
         return None
 

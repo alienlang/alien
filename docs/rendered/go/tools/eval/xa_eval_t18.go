@@ -2575,13 +2575,13 @@ func xaeT18bChkPatOpaque(pat any, sty any, armIdx int64, smap any, tpset any, ct
 			if ((!(dynTn == nil)) && alTruthy(xaeT18bTyVecLikeP(rty, smap, tpset, 0))) {
 				return xaeT18bOpaqueErr(dynTn, ctx)
 			} else if ((!(pureTn == nil)) && alTruthy(xaeT18bTyRecOrMapP(rty, smap, tpset))) {
-				return xaeRaise(alCat("Type error", func() any { if (fnm == nil) { return "" }; return alCat(" in ", fnm) }(), ": match arm ", alStr(armIdx), " (", xaeFormatSexp(pat), ") can never match struct: dyn:", pureTn))
+				return xaeRaise(alCat("Type error", func() any { if (fnm == nil) { return "" }; return alCat(" in ", fnm) }(), ": match arm ", alStr(armIdx), " (", xaeFormatSexp(pat), ") can never match struct: dyn:", xaeT18bDynNom(pureTn)))
 			} else {
 				return xaeT18bChkPatOpaque(sub, sty, armIdx, smap, tpset, ctx)
 			}
 		} else if alEqual(hn, "record") {
 			if (!(pureTn == nil)) {
-				return xaeRaise(alCat("Type error", func() any { if (fnm == nil) { return "" }; return alCat(" in ", fnm) }(), ": match arm ", alStr(armIdx), " (", xaeFormatSexp(pat), ") can never match struct: dyn:", pureTn))
+				return xaeRaise(alCat("Type error", func() any { if (fnm == nil) { return "" }; return alCat(" in ", fnm) }(), ": match arm ", alStr(armIdx), " (", xaeFormatSexp(pat), ") can never match struct: dyn:", xaeT18bDynNom(pureTn)))
 			} else {
 				return xaeT18bChkRecSubpats(alTail(pat), sty, armIdx, smap, tpset, ctx)
 			}

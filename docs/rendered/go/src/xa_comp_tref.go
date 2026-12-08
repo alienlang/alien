@@ -1105,13 +1105,9 @@ func xaTrefReg(tlow any, trec any, pimpl any, ident any, comp any, ie any, ctx a
 	if (xaTrefTrecEps(trec) == nil) {
 		return ctx
 	} else if alTruthy(pimpl) {
-		return xaAvlPut(
-			alCat("pe:", alCat(tlow, alCat("|", comp))),
-			[]any{nth(2, ie), nth(1, ie), nth(3, ie)},
-			ctx,
-		)
+		return xaAvlPut(alCat("pe:", xaTrK2(tlow, comp)), []any{nth(2, ie), nth(1, ie), nth(3, ie)}, ctx)
 	} else {
-		return xaAvlPut(alCat("ie:", alCat(tlow, alCat("|", ident))), nth(1, ie), ctx)
+		return xaAvlPut(alCat("ie:", xaTrK2(tlow, ident)), nth(1, ie), ctx)
 	}
 }
 
@@ -1122,13 +1118,13 @@ func xaTrefInstEffs(tlow any, tys any, ctx any, d any) any {
 	trec := xaTrmpTrec(tlow, ctx)
 	n := xaListLen(xaTrefTrecEps(trec))
 	ident := xaTrmpTupleIdent(tys)
-	ie := func() any { if (alTruthy(ident) && (n > 0)) { return xaAvlGet(alCat("ie:", alCat(tlow, alCat("|", ident))), ctx) }; return nil }()
+	ie := func() any { if (alTruthy(ident) && (n > 0)) { return xaAvlGet(alCat("ie:", xaTrK2(tlow, ident)), ctx) }; return nil }()
 	if alEqual(n, 0) {
 		return nil
 	} else if (!(ie == nil)) {
 		return alTail(ie)
 	} else if ((d > xaTrDepthCap()) ||
-		(alTruthy(ident) && alTruthy(xaSbHasP(alCat("i:", alCat(tlow, alCat("|", ident))), ctx)))) {
+		(alTruthy(ident) && alTruthy(xaSbHasP(alCat("i:", xaTrK2(tlow, ident)), ctx)))) {
 		return xaTrefPad(nil, n, nil)
 	} else {
 		return xaTrefPimplEffs(tlow, tys, n, ctx, d)
@@ -1138,16 +1134,7 @@ func xaTrefInstEffs(tlow any, tys any, ctx any, d any) any {
 // The parameterized-impl case of `xa-tref-inst-effs`.
 func xaTrefPimplEffs(tlow any, tys any, n any, ctx any, d any) any {
 	pm := xaTrmpMatchPimpl(tys, xaTrmpPpOf(tlow, ctx))
-	pe := func() any {
-		if (pm == nil) {
-			return nil
-		} else {
-			return xaAvlGet(
-				alCat("pe:", alCat(tlow, alCat("|", xaTrmpPatternsComp(alHead(alHead(pm)), nil)))),
-				ctx,
-			)
-		}
-	}()
+	pe := func() any { if (pm == nil) { return nil }; return xaAvlGet(alCat("pe:", xaTrK2(tlow, xaTrmpPatternsComp(alHead(alHead(pm)), nil))), ctx) }()
 	if (pe == nil) {
 		return xaTrefPad(nil, n, nil)
 	} else {
@@ -2191,7 +2178,7 @@ func xaTrefSeedImpl(f any, tlow any, trec any, pats any, tys any, ctx any) any {
 		return ctx
 	} else if pairp(nth(4, f)) {
 		return xaAvlPut(
-			alCat("pe:", alCat(tlow, alCat("|", xaTrmpPatternsComp(pats, nil)))),
+			alCat("pe:", xaTrK2(tlow, xaTrmpPatternsComp(pats, nil))),
 			[]any{
 				nth(1, s),
 				xaTrefPad(xaTrefUnpubSets(nth(2, s), nil), n, nil),
@@ -2201,7 +2188,7 @@ func xaTrefSeedImpl(f any, tlow any, trec any, pats any, tys any, ctx any) any {
 		)
 	} else {
 		return xaAvlPut(
-			alCat("ie:", alCat(tlow, alCat("|", xaTrmpTupleIdent(tys)))),
+			alCat("ie:", xaTrK2(tlow, xaTrmpTupleIdent(tys))),
 			xaTrefPad(xaTrefUnpubSets(nth(2, s), nil), n, nil),
 			ctx,
 		)

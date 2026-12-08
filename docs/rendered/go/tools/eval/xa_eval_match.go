@@ -3076,14 +3076,16 @@ func init() {
 	xaeDefB(xaeBFuturep, "futurep", xaeFuturep, any)
 }
 
-// Maps a callable across vector elements under the task barrier, returning a new immutable vector.
+// Maps a callable across vector elements under the task barrier, returning a new immutable vector. Each element call
+// is non-tail (`xae-apply-task-nt`, like `pmap`): a typed callee's `-> T` checks its own element result, never the
+// enclosing definition's pending typed tail return (that is the result vector).
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaePmapVecLoop(fn any, v any, i any, n any, genv any, acc any) (any, any) {
 	if (i >= n) {
 		return alApply(vec, reverse(acc)), genv
 	} else {
-		val, ng := xaeApplyTask(fn, []any{alAt(v, i)}, genv)
-		return xaePmapVecLoop(fn, v, alWrap((i + 1)), n, ng, alCons(xaeSingle(val), acc))
+		val, ng := xaeApplyTaskNt(fn, []any{alAt(v, i)}, genv)
+		return xaePmapVecLoop(fn, v, alWrap((i + 1)), n, ng, alCons(val, acc))
 	}
 }
 
@@ -3102,12 +3104,13 @@ func xaeBPmapVec(args any, genv any) any {
 	}
 }
 
-// Evaluates one pfold element by applying fn then combine under the task barrier.
+// Evaluates one pfold element by applying fn then combine under the task barrier, both non-tail so a typed callee's
+// `-> T` checks its own result rather than joining the caller's pending typed tail return.
 // !caps: (!io !fs !net !exec !actors !jit !try)
 func xaePfoldStep(fn any, combine any, el any, acc any, genv any) (any, any) {
-	mapped, ng1 := xaeApplyTask(fn, []any{el}, genv)
-	nacc, ng2 := xaeApplyTask(combine, []any{acc, xaeSingle(mapped)}, ng1)
-	return xaeSingle(nacc), ng2
+	mapped, ng1 := xaeApplyTaskNt(fn, []any{el}, genv)
+	nacc, ng2 := xaeApplyTaskNt(combine, []any{acc, mapped}, ng1)
+	return nacc, ng2
 }
 
 // Folds a proper list left-to-right with xae-pfold-step under the task barrier.
@@ -3176,8 +3179,8 @@ func xaePfoldChunks(fn any, combine any, init any, coll any, kind any, n any, k 
 		if (j == 0) {
 			return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, r, g1)
 		} else {
-			nt, g2 := xaeApplyTask(combine, []any{total, xaeSingle(r)}, g1)
-			return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, xaeSingle(nt), g2)
+			nt, g2 := xaeApplyTaskNt(combine, []any{total, xaeSingle(r)}, g1)
+			return xaePfoldChunks(fn, combine, init, coll, kind, n, k, (j + 1), hi, nt, g2)
 		}
 	}
 }

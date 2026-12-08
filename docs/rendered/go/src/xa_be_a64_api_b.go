@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 168 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -833,7 +833,7 @@ func xaBeA64TcoFnOkP(xs any, svM any, hasCand any) any {
 							(!alTruthy(xaBeA64PeepNoreturnTrapP(tgt))),
 							func() any {
 								return alOr(
-									xaBeA64PeepRtSvP(tgt),
+									xaBeA64TcoRtOkP(tgt),
 									func() any {
 										return ((!(svM == nil)) && (!(alEq(svM, true))) && alHas(svM, tgt))
 									},
@@ -973,7 +973,7 @@ func xaBeA64TcoRewrite(xs any, svM any, epiM any, acc any) any {
 							(!alTruthy(xaBeA64PeepNoreturnTrapP(tgt))),
 							func() any {
 								return alOr(
-									xaBeA64PeepRtSvP(tgt),
+									xaBeA64TcoRtOkP(tgt),
 									func() any {
 										return ((!(svM == nil)) && (!(alEq(svM, true))) && alHas(svM, tgt))
 									},
@@ -998,6 +998,15 @@ func xaBeA64TcoRewrite(xs any, svM any, epiM any, acc any) any {
 			return xaBeA64TcoRewrite(alTail(xs), svM, epiM, alCons(ins, acc))
 		}
 	}
+}
+
+// Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+// failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+// `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+// whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+func xaBeA64TcoRtOkP(lbl any) any {
+	return (stringp(lbl) &&
+		(alEqual(lbl, "rt_alloc") || alEqual(lbl, "rt_alloc_slow") || alEqual(lbl, "rt_b_cons")))
 }
 
 // Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:

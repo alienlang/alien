@@ -482,15 +482,18 @@ func xaTrxuPpRecs(tlow any, recs any, acc any) any {
 	}
 }
 
-// Adds one Wave-T11 `p:<trait>|<ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
+// Adds one Wave-T11 `p:<xa-tr-k2 trait ctor>` record (a Wave-T15 trait's `p:` twin of a `pp:` record is skipped).
 func xaTrxuPRec(k any, rec any, ctx any, acc any) any {
-	bar := stringFind(k, "|", 0)
-	tlow := func() any { if (bar > 2) { return alSub(k, 2, bar) }; return "" }()
+	parts := xaTrK2Split(k, 2)
+	tlow := func() any { if (parts == nil) { return "" }; return alHead(parts) }()
 	trec := xaTrmpTrec(tlow, ctx)
-	if ((bar < 0) || (trec == nil) || alTruthy(xaTrmpMpTrecP(trec)) || (pairp(nth(2, rec)) == nil)) {
+	if ((parts == nil) ||
+		(trec == nil) ||
+		alTruthy(xaTrmpMpTrecP(trec)) ||
+		(pairp(nth(2, rec)) == nil)) {
 		return acc
 	} else {
-		return alCons([]any{tlow, xaTrZenc(alSub(k, (bar + 1), alLen(k))), []any{nth(2, rec)}, nth(0, rec)}, acc)
+		return alCons([]any{tlow, xaTrZenc(alTail(parts)), []any{nth(2, rec)}, nth(0, rec)}, acc)
 	}
 }
 
@@ -700,7 +703,7 @@ func xaTrxuPlanXu(forms any, dtab any, privmap any, ctx any, ts any, fs any) any
 // Seeds one sibling default-method record into Pass A's trait table: `td:<trait>|<method>` -> `(template owner)`,
 // or for a refusal `tdn:<trait>|<method>` -> reason, read by `xa-trxu-inherit-x`.
 func xaTrxuSeedTdef(f any, ctx any) any {
-	k := alCat(nth(1, f), alCat("|", nth(2, f)))
+	k := xaTrK2(nth(1, f), nth(2, f))
 	if alEqual(xaTrxuHead(f), "__xa_tdef_meta") {
 		return xaAvlPut(alCat("td:", k), []any{xaTrxuTdefName(nth(1, f), nth(2, f)), nth(3, f)}, ctx)
 	} else {
@@ -713,7 +716,7 @@ func xaTrxuSeedTdef(f any, ctx any) any {
 // own parameters, so Pass B instantiates the template at the impl's types and every instance is checked like local
 // code. A refused default and a defaulted method no record covers are errors.
 func xaTrxuInheritX(mrec any, tlow any, tp any, tdisp any, tycomp any, tydisp any, tysym any, hps any, ctx any) any {
-	k := alCat(tlow, alCat("|", xaTrBaseName(nth(0, mrec))))
+	k := xaTrK2(tlow, xaTrBaseName(nth(0, mrec)))
 	hit := xaAvlGet(alCat("td:", k), ctx)
 	nh := func() any { if (hit == nil) { return xaAvlGet(alCat("tdn:", k), ctx) }; return nil }()
 	if alTruthy(hit) {
@@ -750,7 +753,7 @@ func xaTrxuParamSyms(ps any, acc any) any {
 
 // Tests whether a defaulted method of a seeded trait is covered by a sibling default-method record.
 func xaTrxuTdefKnownP(tlow any, m any, ctx any) any {
-	return xaSbHasP(alCat("td:", alCat(tlow, alCat("|", xaTrBaseName(m)))), ctx)
+	return xaSbHasP(alCat("td:", xaTrK2(tlow, xaTrBaseName(m))), ctx)
 }
 
 // Rewrites a list of Wave-T14/T18E records into the Wave-T14 import shape `(__xa_tgen_meta <name> t <def> <links>
@@ -809,7 +812,7 @@ func xaTrxuSeedB(recs any, ctx any) any {
 				if alEqual(h, "__xa_pimpl_meta") {
 					return xaTrxuOwners(nth(6, r), nth(5, r), xaTrxuSeedPimpl(r, ctx))
 				} else if alEqual(h, "__xa_pimpl_none") {
-					return xaAvlPut(alCat("pn:", alCat(nth(1, r), alCat("|", nth(2, r)))), nth(3, r), ctx)
+					return xaAvlPut(alCat("pn:", xaTrK2(nth(1, r), nth(2, r))), nth(3, r), ctx)
 				} else if (alEqual(h, "__xa_tdef_meta") && (alLen(nth(3, r)) > 0)) {
 					return xaAvlPut(alCat("io:", xaTgxDefName(nth(4, r))), nth(3, r), ctx)
 				} else {
@@ -846,7 +849,7 @@ func xaTrxuSeedPimpl(r any, ctx any) any {
 func xaTrxuSeedP1(tlow any, targets any, ivars any, ctx any) any {
 	tysym := alHead(targets)
 	chead := xaTrTyHead(tysym)
-	pkey := alCat("p:", alCat(tlow, alCat("|", func() any { if (chead == nil) { return "" }; return chead }())))
+	pkey := alCat("p:", xaTrK2(tlow, func() any { if (chead == nil) { return "" }; return chead }()))
 	if ((chead == nil) ||
 		(pairp(tysym) == nil) ||
 		(xaTrxuSymListP(alTail(tysym)) == nil) ||
@@ -960,7 +963,7 @@ func xaTrxuSplitPp(recs any, comp any, hit any, acc any) any {
 
 // The refusal reason a sibling recorded for its parameterized impl of a trait at a component, or nil.
 func xaTrxuPimplRefusal(tlow any, comp any, ctx any) any {
-	h := xaAvlGet(alCat("pn:", alCat(tlow, alCat("|", comp))), ctx)
+	h := xaAvlGet(alCat("pn:", xaTrK2(tlow, comp)), ctx)
 	if (h == nil) {
 		return nil
 	} else {

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 221 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 226 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xae_t18b_dyn_form_p/1, xae_t18b_eff_atom_p/1, xae_t18b_eff_arg_p/1, xae_t18b_hdr_tp_count/1, xae_t18b_strip_eff_syms/1, xae_t18b_split_eff_args/1, xae_t18b_strip_eff_args/1, xae_t18b_unary_wcon_tp/2, xae_t18b_norm_eff/2, xae_t18b_fmt_eff/1, xae_t18b_eff_var_ok_p/3, xae_t18b_trait_eff_rec/2, xae_t18b_trait_eps/2, xae_t18b_trait_vars/2, xae_t18b_trait_sup_effs/2, xae_t18b_trait_has_eff_p/1, xae_t18b_chk_method_eff/4, xae_t18b_eval_trait/2, xae_t18b_chk_hdr_shorthand/3, xae_t18b_validate_where_cons/5, xae_t18b_impl_needs_p/2, xae_t18b_eval_impl/2, xae_t18b_parse_dyn_spec/1, xae_t18b_try_parse_dyn_spec/1, xae_t18b_validate_dyn_bangs/2, xae_t18b_dyn_has_unique_p/1, xae_t18b_dyn_type_expr_p/3, xae_t18b_alias_refs_dyn/4, xae_t18b_expand_dyn_in/6, xae_t18b_mod_rw_dyn_spec/3, xae_t18b_mod_rw_dyn_type/3, xae_t18b_mod_rw_pack_dyn/4, xae_t18b_chk_object_safe/2, xae_t18b_dyn_slots/2, xae_t18b_dyn_method_slot/4, xae_t18b_chk_dyn_assocs/3, xae_t18b_validate_dyn_type/4, xae_t18b_validate_pack_dyn_expr/4, xae_t18b_norm_dyn/2, xae_t18b_dyn_ok_p/3, xae_t18b_dyn_val_p/1, xae_t18b_disp_dyn/7, xae_t18b_eval_pack_dyn_d/4, xae_t18b_zip_binds/3, xae_t18b_eff_of/4, xae_t18b_audit_top_impl/2, xae_t18b_has_forged_dyn_p/1, xae_t18b_infer_ty/4, xae_t18b_rec_fty/3, xae_t18b_reg_struct_ctor/2, xae_t18b_infer_t15_gctor/4, xae_t18b_audit_program/2, xae_t18b_caps_wspec/4, xae_t18b_param_of_type/3, xae_t18b_caps_wspec_ub/3, xae_t18b_caps_lists_concrete_p/1, xae_t18b_caps_names_p/1, xae_t18b_caps_lists_mask/2, xae_t18b_caps_names_mask/2, xae_t18b_trait_caps_ub/2, xae_t18b_impl_effs_ub/4, xae_t18b_caps_raw_mask/2]).
+-export([xae_t18b_dyn_form_p/1, xae_t18b_eff_atom_p/1, xae_t18b_eff_arg_p/1, xae_t18b_hdr_tp_count/1, xae_t18b_strip_eff_syms/1, xae_t18b_split_eff_args/1, xae_t18b_strip_eff_args/1, xae_t18b_unary_wcon_tp/2, xae_t18b_norm_eff/2, xae_t18b_fmt_eff/1, xae_t18b_eff_var_ok_p/3, xae_t18b_trait_eff_rec/2, xae_t18b_trait_eps/2, xae_t18b_trait_vars/2, xae_t18b_trait_sup_effs/2, xae_t18b_trait_has_eff_p/1, xae_t18b_chk_method_eff/4, xae_t18b_eval_trait/2, xae_t18b_chk_hdr_shorthand/3, xae_t18b_validate_where_cons/5, xae_t18b_impl_needs_p/2, xae_t18b_eval_impl/2, xae_t18b_parse_dyn_spec/1, xae_t18b_try_parse_dyn_spec/1, xae_t18b_validate_dyn_bangs/2, xae_t18b_dyn_has_unique_p/1, xae_t18b_dyn_type_expr_p/3, xae_t18b_alias_refs_dyn/4, xae_t18b_expand_dyn_in/6, xae_t18b_mod_rw_dyn_spec/3, xae_t18b_mod_rw_dyn_type/3, xae_t18b_mod_rw_pack_dyn/4, xae_t18b_chk_object_safe/2, xae_t18b_dyn_slots/2, xae_t18b_dyn_method_slot/4, xae_t18b_chk_dyn_assocs/3, xae_t18b_validate_dyn_type/4, xae_t18b_validate_pack_dyn_expr/4, xae_t18b_norm_dyn/2, xae_t18b_dyn_nom/1, xae_t18b_dyn_unnom/1, xae_t18b_dyn_ok_p/3, xae_t18b_dyn_val_p/1, xae_t18b_disp_dyn/7, xae_t18b_eval_pack_dyn_d/4, xae_t18b_zip_binds/3, xae_t18b_eff_of/4, xae_t18b_audit_top_impl/2, xae_t18b_has_forged_dyn_p/1, xae_t18b_infer_ty/4, xae_t18b_rec_fty/3, xae_t18b_reg_struct_ctor/2, xae_t18b_infer_t15_gctor/4, xae_t18b_audit_program/2, xae_t18b_caps_wspec/4, xae_t18b_param_of_type/3, xae_t18b_caps_wspec_ub/3, xae_t18b_caps_lists_concrete_p/1, xae_t18b_caps_names_p/1, xae_t18b_caps_lists_mask/2, xae_t18b_caps_names_mask/2, xae_t18b_trait_caps_ub/2, xae_t18b_impl_effs_ub/4, xae_t18b_caps_raw_mask/2]).
 
 %% True when `texpr` is a `(dyn ...)` proper list form.
 % -spec xae_t18b_dyn_form_p(any()) -> boolean().
@@ -2575,12 +2575,41 @@ xae_t18b_norm_dyn(Typ, Smap) ->
         false -> "vec"
     end.
 
-%% Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag `|__struct_ dyn:<tname>|`.
+%% Tag text after `__struct_ dyn:` of a dyn over trait `tname`, the compiler's nominal (`xa-trdyn-nom-name`): a plain
+%% name (non-empty, not `|`-led, no `|(`) as is, any other length-prefixed as `|<len>:<tname>`, so a printed dyn value
+%% is identical in both engines.
+% -spec xae_t18b_dyn_nom(string()) -> string().
+xae_t18b_dyn_nom(Tname) ->
+    case ((al_len(Tname) > 0) andalso
+        (not (al_at(Tname, 0) =:= 124)) andalso
+        (string_find(Tname, "|(", 0) < 0)) of
+        true -> Tname;
+        false -> ("|" ++ al_str(al_len(Tname)) ++ ":" ++ Tname)
+    end.
+
+%% Trait name of the tag text after `__struct_ dyn:` (`xae-t18b-dyn-nom` inverted).
+% -spec xae_t18b_dyn_unnom(string()) -> string().
+xae_t18b_dyn_unnom(S) ->
+    C = case ((al_len(S) > 2) andalso (al_at(S, 0) =:= 124)) of
+        true -> string_find(S, ":", 1);
+        false -> -1
+    end,
+    N = case (C > 1) of
+        true -> xae_parse_uint_loop(S, 1, C, 0);
+        false -> -1
+    end,
+    case ((N >= 0) andalso (al_wrap((C + al_wrap((1 + N)))) =< al_len(S))) of
+        true -> al_sub(S, al_wrap((C + 1)), al_wrap((C + al_wrap((1 + N)))));
+        false -> S
+    end.
+
+%% Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag
+%% `|__struct_ dyn:<nom>|`, `<nom>` the `xae-t18b-dyn-nom` spelling of `tname`.
 % -spec xae_t18b_dyn_ok_p(string(), any(), any()) -> boolean().
 xae_t18b_dyn_ok_p(Pt, V, Smap) ->
     Tname = al_sub(Pt, 4, al_len(Pt)),
     Slots = xae_t18b_dyn_slots(Tname, Smap),
-    Tag = al_sym(("__struct_ dyn:" ++ Tname)),
+    Tag = al_sym(("__struct_ dyn:" ++ xae_t18b_dyn_nom(Tname))),
     case al_truthy(xae_plain_vec_p(V)) of
         true ->
             ((al_len(V) =:= al_wrap((xae_proper_list_len_loop(Slots, 0) + 2))) andalso
@@ -2610,7 +2639,7 @@ xae_t18b_dyn_val_p(V) ->
 % -spec xae_t18b_disp_dyn(any(), string(), string(), any(), any(), any(), integer()) -> any().
 xae_t18b_disp_dyn(Dval, Tr, M, ArgVals, Smap, Genv, D) ->
     Tags = string:lowercase(al_str(al_at(Dval, 0))),
-    DynTr = al_sub(Tags, 14, al_len(Tags)),
+    DynTr = xae_t18b_dyn_unnom(al_sub(Tags, 14, al_len(Tags))),
     Sidx = xae_t18b_dyn_method_slot(DynTr, Tr, M, Smap),
     case (Sidx < 0) of
         true -> xae_raise(("Type error: type (dyn " ++ DynTr ++ ") does not implement trait " ++ Tr ++ " (calling trait method " ++ M ++ ")"));
@@ -2760,7 +2789,7 @@ xae_t18b_eval_pack_dyn_d(Args, Lenv, Genv, D) ->
                     Slots = xae_t18b_dyn_slots(Tname, Smap1),
                     Thunks = xae_t18b_build_thunks(Slots, Tname, SelfVal, Smap1, Ng1, nil),
                     _Rc = xae_t18b_rt_chk_pack(Tname, Spec, Eargs, Abinds, SelfVal, Smap1),
-                    Tag = al_sym(("__struct_ dyn:" ++ Tname)),
+                    Tag = al_sym(("__struct_ dyn:" ++ xae_t18b_dyn_nom(Tname))),
                     {values, al_apply(vec, [Tag | al_cons(SelfVal, Thunks)]), Ng1}
             end
     end.
@@ -3431,11 +3460,24 @@ xae_t18b_infer_ty(E, Env, Tpset, Ctx) ->
 xae_t18b_infer_call(H, Args, Env, Tpset, Ctx) ->
     Smap = al_at(Ctx, 0),
     case (H =:= "quote") of
-        true -> case ((is_list(Args) andalso Args =/= []) andalso
-            is_atom(al_car(Args)) andalso
-            (not al_null(al_car(Args)))) of
-            true -> sym;
-            false -> nil
+        true -> case (not (is_list(Args) andalso Args =/= [])) of
+            true -> nil;
+            false -> case (al_car(Args) =:= true) of
+                true -> bool;
+                false -> case (is_atom(al_car(Args)) andalso (not al_null(al_car(Args)))) of
+                    true -> sym;
+                    false -> case is_float(al_car(Args)) of
+                        true -> f64;
+                        false -> case is_list(al_car(Args)) of
+                            true -> str;
+                            false -> case (is_number(al_car(Args)) andalso al_truthy(xae_fix61p(al_car(Args)))) of
+                                true -> i64;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
         end;
         false -> case ((H =:= "pack-dyn") andalso (is_list(Args) andalso Args =/= [])) of
             true -> [dyn, al_car(Args)];
@@ -3503,22 +3545,112 @@ xae_t18b_infer_call(H, Args, Env, Tpset, Ctx) ->
                                         true -> xae_t18b_infer_acc(maps:get(H, al_at(Ctx, 3), nil), Args, Env, Tpset, Ctx);
                                         false -> case maps:is_key(H, al_at(Ctx, 1)) of
                                             true -> xae_t18b_infer_fn_call(maps:get(H, al_at(Ctx, 1), nil), Args, Env, Tpset, Ctx);
-                                            false -> case ((H =:= "cat") orelse (H =:= "str") orelse (H =:= "sub") orelse (H =:= "format-sexp")) of
-                                                true -> str;
-                                                false -> case ((H =:= "len") orelse (H =:= "fx+") orelse (H =:= "fx-") orelse (H =:= "fx*")) of
-                                                    true -> i64;
-                                                    false -> case ((H =:= "f64+") orelse (H =:= "f64-") orelse (H =:= "f64*")) of
-                                                        true -> f64;
-                                                        false -> nil
-                                                    end
-                                                end
-                                            end
+                                            false -> xae_t18b_infer_bi(H, Args, Env, Tpset, Ctx)
                                         end
                                     end
                                 end
                             end
                         end
                     end
+                end
+            end
+        end
+    end.
+
+%% Result type of an unshadowed builtin call, the table of the compiler's `xa-tr-builtin-ty` (trait Pass B), so a
+%% `pack-dyn` operand such as `(+ n 1)` or `(< a b)` (one a macro template often splices in) resolves the same
+%% receiver in both engines; nil for any other builtin.
+% local
+% -spec xae_t18b_infer_bi(string(), any(), any(), any(), any()) -> any().
+xae_t18b_infer_bi(H, Args, Env, Tpset, Ctx) ->
+    case (xae_str_index(H, ["len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"], 0) >= 0) of
+        true -> i64;
+        false -> case (xae_str_index(H, ["cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"], 0) >= 0) of
+            true -> str;
+            false -> case (H =:= "sym") of
+                true -> sym;
+                false -> case (xae_str_index(
+                    H,
+                    [
+                        "null",
+                        "pairp",
+                        "vecp",
+                        "mapp",
+                        "numberp",
+                        "stringp",
+                        "symbolp",
+                        "f64p",
+                        "not",
+                        "equal",
+                        "eq",
+                        "<",
+                        ">",
+                        "<=",
+                        ">=",
+                        "=",
+                        "fx<",
+                        "fx>",
+                        "fx<=",
+                        "fx>=",
+                        "fx=",
+                        "f64<",
+                        "f64>",
+                        "f64="
+                    ],
+                    0
+                ) >= 0) of
+                    true -> bool;
+                    false -> case (xae_str_index(H, ["f64+", "f64-", "f64*", "f64/", "float"], 0) >= 0) of
+                        true -> f64;
+                        false -> case (H =:= "list") of
+                            true -> xae_t18b_uniform_list_ty(xae_t18b_infer_list(Args, Env, Tpset, Ctx, nil), nil);
+                            false -> case (xae_str_index(H, ["+", "-", "*"], 0) >= 0) of
+                                true -> Tys = xae_t18b_infer_list(Args, Env, Tpset, Ctx, nil),
+                                case al_truthy(xae_t18b_all_named_p(Tys, "i64")) of
+                                    true -> i64;
+                                    false -> case al_truthy(xae_t18b_all_named_p(Tys, "f64")) of
+                                        true -> f64;
+                                        false -> nil
+                                    end
+                                end;
+                                false -> nil
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when every inferred type of `tys` is the named type `want` (case-insensitive), as `xa-tr-all-ty-p`.
+% local
+% -spec xae_t18b_all_named_p(any(), string()) -> boolean().
+xae_t18b_all_named_p(Tys, Want) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> true;
+        false -> case (is_atom(al_car(Tys)) andalso
+            (not al_null(al_car(Tys))) andalso
+            (string:lowercase(al_str(al_car(Tys))) =:= Want)) of
+            true -> xae_t18b_all_named_p(al_cdr(Tys), Want);
+            false -> nil
+        end
+    end.
+
+%% `(list T)` when every element type of `tys` is known and they all agree, else nil, as `xa-tr-uniform-ty`.
+% local
+xae_t18b_uniform_list_ty(Tys, First) ->
+    case (Tys =:= nil orelse Tys =:= []) of
+        true -> case (First =:= nil orelse First =:= []) of
+            true -> nil;
+            false -> [list, First]
+        end;
+        false -> case al_null(al_car(Tys)) of
+            true -> nil;
+            false -> case (First =:= nil orelse First =:= []) of
+                true -> xae_t18b_uniform_list_ty(al_cdr(Tys), al_car(Tys));
+                false -> case (string:lowercase(xae_format_sexp(al_car(Tys))) =:= string:lowercase(xae_format_sexp(First))) of
+                    true -> xae_t18b_uniform_list_ty(al_cdr(Tys), First);
+                    false -> nil
                 end
             end
         end

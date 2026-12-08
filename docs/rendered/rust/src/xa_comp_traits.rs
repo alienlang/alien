@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 253 fns, 0 structs | 3 effectful]
+// [Alien pure view (rust) | 258 fns, 0 structs | 3 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1798,7 +1798,7 @@ pub fn xa_tr_reg_impl_methods(recs: Val, tlow: Val, tyident: Val, tycomp: Val, c
         ctx
     } else {
         let m = nth(0, head(recs));
-        let owner = concat(tlow, concat("|", concat(tyident, concat("|", m))));
+        let owner = xa_tr_k3(tlow, tyident, m);
         let mangled = xa_tr_impl_name_c(tlow, tycomp, m);
         let ctx1 = xa_tr_chk_impl_name_uniq(mangled, owner, ctx);
         xa_tr_reg_impl_methods(tail(recs), tlow, tyident, tycomp, xa_avl_put(concat("im:", owner), mangled, ctx1))
@@ -1851,7 +1851,7 @@ pub fn xa_tr_lower_impl(f: Val, ctx: Val) -> Val {
         panic!("{}", concat("Impl error: invalid target type ", concat(tydisp, concat(" for trait ", concat(tdisp, "; a structured target is implemented by (impl ((a Trait) ...) (Trait (C a ...)) ...)")))))
     };
     let tycomp = xa_tr_zenc(tylow);
-    let ikey = concat("i:", concat(tlow, concat("|", tylow)));
+    let ikey = concat("i:", xa_tr_k2(tlow, tylow));
     let _dup = if al_truthy(&(xa_sb_has_p(ikey, ctx))) {
         panic!("{}", concat("Impl error: duplicate impl of trait ", concat(tdisp, concat(" for ", tydisp))))
     } else {
@@ -1998,7 +1998,7 @@ pub fn xa_tr_lower_pimpl(f: Val, ctx: Val) -> Val {
         panic!("{}", concat("Impl error: target ", concat(tydisp, concat(" of trait ", concat(tdisp, " must apply its constructor to each declared type parameter exactly once")))))
     };
     let _ca = xa_tr_chk_ctor(chead, xa_list_len(targs), tdisp, tydisp, ctx);
-    let pkey = concat("p:", concat(tlow, concat("|", chead)));
+    let pkey = concat("p:", xa_tr_k2(tlow, chead));
     let _dup = if al_truthy(&(xa_sb_has_p(pkey, ctx))) {
         panic!("{}", concat("Impl error: overlapping impls of trait ", concat(tdisp, concat(" for ", concat(tydisp, " and for an earlier target of the same constructor")))))
     } else {
@@ -2341,14 +2341,10 @@ pub fn xa_tr_has_any_impl_p(tlow: Val, ty: Val, ctx: Val) -> Val {
     let ident = xa_tr_ty_ident(ty);
     let head_2 = xa_tr_ty_head(ty);
     al_or(
-        if al_truthy(&(ident)) {
-            xa_sb_has_p(concat("i:", concat(tlow, concat("|", ident))), ctx)
-        } else {
-            None
-        },
+        (if al_truthy(&(ident)) { xa_sb_has_p(concat("i:", xa_tr_k2(tlow, ident)), ctx) } else { None }),
         || if pairp(ty) {
             if al_truthy(&(head_2)) {
-                xa_sb_has_p(concat("p:", concat(tlow, concat("|", head_2))), ctx)
+                xa_sb_has_p(concat("p:", xa_tr_k2(tlow, head_2)), ctx)
             } else {
                 None
             }
@@ -2389,13 +2385,8 @@ pub fn xa_tr_super_ok_p(slow: Val, rec: Val, ctx: Val) -> Val {
 pub fn xa_tr_psuper_ok_p(slow: Val, ty: Val, cps: Val, ctx: Val) -> Val {
     let ident = xa_tr_ty_ident(ty);
     let head_2 = (if (pairp(ty) && al_truthy(&(xa_proper_list_p(ty)))) { xa_tr_ty_head(ty) } else { None });
-    let hit = if head_2.is_none() {
-        None
-    } else {
-        xa_avl_get(concat("p:", concat(slow, concat("|", head_2))), ctx)
-    };
-    if (al_truthy(&(ident)) &&
-        al_truthy(&(xa_sb_has_p(concat("i:", concat(slow, concat("|", ident))), ctx)))) {
+    let hit = (if head_2.is_none() { None } else { xa_avl_get(concat("p:", xa_tr_k2(slow, head_2)), ctx) });
+    if (al_truthy(&(ident)) && al_truthy(&(xa_sb_has_p(concat("i:", xa_tr_k2(slow, ident)), ctx)))) {
         true
     } else if hit.is_none() {
         None
@@ -2694,7 +2685,7 @@ pub fn xa_tr_seed_impl(f: Val, ctx: Val) -> Val {
         xa_trmp_seed_note_old(
             f,
             tail(trhit),
-            xa_tr_reg_impl_methods(nth(2, tail(trhit)), nth(1, f), nth(2, f), xa_tr_zenc(nth(2, f)), xa_avl_put(concat("i:", concat(nth(1, f), concat("|", nth(2, f)))), nth(2, f), ctx))
+            xa_tr_reg_impl_methods(nth(2, tail(trhit)), nth(1, f), nth(2, f), xa_tr_zenc(nth(2, f)), xa_avl_put(concat("i:", xa_tr_k2(nth(1, f), nth(2, f))), nth(2, f), ctx))
         )
     }
 }
@@ -4165,6 +4156,50 @@ pub fn xa_tgx_link_sig_one(ls: Val, seen: Val, acc: Val) -> Val {
         xa_tgx_link_sig_one(tail(ls), seen, acc)
     } else {
         xa_tgx_link_sig_one(tail(ls), xa_avl_put(nth(0, head(ls)), true, seen), cons(vec![sym("xif-sig"), nth(0, head(ls)), nth(1, head(ls)), nth(5, head(ls))], acc))
+    }
+}
+
+/// Key part `<len>:<s>`, whose byte-length prefix delimits `s` whatever bytes it holds.
+pub fn xa_tr_klen(s: Val) -> Val {
+    concat(s.len().to_string(), concat(":", s))
+}
+
+/// Injective trait-table key of two components, `<len a>:<a>|<b>`. `|` is legal inside a symbol (`a|b` reads as one
+/// name), so the old `<a>|<b>` spelling let trait `a|b` at type `c` and trait `a` at type `b|c` share one key (a false
+/// duplicate impl, or one impl's method helper answering another impl's call); the length prefix rules that out.
+pub fn xa_tr_k2(a: Val, b: Val) -> Val {
+    concat(xa_tr_klen(a), concat("|", b))
+}
+
+/// Injective key of three components (`im:` method helpers, `normalize|` paths): `xa-tr-k2` nested on the last two.
+pub fn xa_tr_k3(a: Val, b: Val, c: Val) -> Val {
+    xa_tr_k2(a, xa_tr_k2(b, c))
+}
+
+/// Decimal value of the bytes of `k` in [i, e), or -1 when one of them is not a digit.
+pub fn xa_tr_k_num(k: Val, i: Val, e: Val, acc: Val) -> Val {
+    if (i >= e) {
+        acc
+    } else if ((al_at(k, i) >= 48) && (al_at(k, i) <= 57)) {
+        xa_tr_k_num(k, (i + 1), e, ((acc * 10) + (al_at(k, i) - 48)))
+    } else {
+        -1
+    }
+}
+
+/// Components `(a . b)` of the `xa-tr-k2` key that starts at byte `off` of `k` (after its table tag), or nil when the
+/// text there is not one.
+pub fn xa_tr_k2_split(k: Val, off: Val) -> Val {
+    let c = string_find(k, ":", off);
+    let n = (if (c > off) { xa_tr_k_num(k, off, c, 0) } else { -1 });
+    let e = (c + (1 + n));
+    if ((n < 0) || (e >= k.len()) || (!(al_at(k, e) == 124))) {
+        None
+    } else {
+        cons(
+            (&k[(c + 1)..e] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+            (&k[(e + 1)..k.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        )
     }
 }
 

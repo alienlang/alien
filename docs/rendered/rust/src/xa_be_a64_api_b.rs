@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 168 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -509,7 +509,7 @@ pub fn xa_be_a64_tco_fn_ok_p(xs: Val, sv_m: Val, has_cand: Val) -> Val {
                 let cand = if stringp(tgt) {
                     if (!al_truthy(&(xa_be_a64_peep_noreturn_trap_p(tgt)))) {
                         al_or(
-                            xa_be_a64_peep_rt_sv_p(tgt),
+                            xa_be_a64_tco_rt_ok_p(tgt),
                             || ((!sv_m.is_none()) && ((!(al_eq(sv_m, true))) && sv_m.contains_key(tgt)))
                         )
                     } else {
@@ -642,7 +642,7 @@ pub fn xa_be_a64_tco_rewrite(xs: Val, sv_m: Val, epi_m: Val, acc: Val) -> Val {
                 if stringp(tgt) {
                     if (!al_truthy(&(xa_be_a64_peep_noreturn_trap_p(tgt)))) {
                         al_or(
-                            xa_be_a64_peep_rt_sv_p(tgt),
+                            xa_be_a64_tco_rt_ok_p(tgt),
                             || ((!sv_m.is_none()) && ((!(al_eq(sv_m, true))) && sv_m.contains_key(tgt)))
                         )
                     } else {
@@ -662,6 +662,14 @@ pub fn xa_be_a64_tco_rewrite(xs: Val, sv_m: Val, epi_m: Val, acc: Val) -> Val {
             xa_be_a64_tco_rewrite(tail(xs), sv_m, epi_m, cons(ins, acc))
         }
     }
+}
+
+/// Runtime helpers the sibling TCO may tail-jump to: single-value allocators (`xa-be-a64-peep-rt-sv-p`) whose only
+/// failure, out of memory, is a fatal exit. Every other helper can raise a catchable error (`vec-ref` out of bounds,
+/// `car` of a non-pair, a non-fixnum `+`), whose backtrace would lose the frame of the function that tail-jumped, the one
+/// whose operation failed; x86-64 keeps that call a call, so both targets print the same frames.
+pub fn xa_be_a64_tco_rt_ok_p(lbl: Val) -> Val {
+    (stringp(lbl) && ((lbl == "rt_alloc") || ((lbl == "rt_alloc_slow") || (lbl == "rt_b_cons"))))
 }
 
 /// Sibling tail-call optimization for framed non-profiled functions without escaping `x29` or stack args:

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 221 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 226 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -2306,11 +2306,34 @@ pub fn xae_t18b_norm_dyn(typ: Val, smap: Val) -> String {
     }
 }
 
-/// Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag `|__struct_ dyn:<tname>|`.
+/// Tag text after `__struct_ dyn:` of a dyn over trait `tname`, the compiler's nominal (`xa-trdyn-nom-name`): a plain
+/// name (non-empty, not `|`-led, no `|(`) as is, any other length-prefixed as `|<len>:<tname>`, so a printed dyn value
+/// is identical in both engines.
+pub fn xae_t18b_dyn_nom(tname: String) -> String {
+    if ((tname.len() > 0) && (!(al_at(tname, 0) == 124)) && (string_find(tname, "|(", 0) < 0)) {
+        tname
+    } else {
+        concat("|", tname.len().to_string(), ":", tname)
+    }
+}
+
+/// Trait name of the tag text after `__struct_ dyn:` (`xae-t18b-dyn-nom` inverted).
+pub fn xae_t18b_dyn_unnom(s: String) -> String {
+    let c = (if ((s.len() > 2) && (al_at(s, 0) == 124)) { string_find(s, ":", 1) } else { -1 });
+    let n = (if (c > 1) { xae_parse_uint_loop(s, 1, c, 0) } else { -1 });
+    if ((n >= 0) && (al_wrap((c + al_wrap((1 + n)))) <= s.len())) {
+        (&s[al_wrap((c + 1))..al_wrap((c + al_wrap((1 + n))))] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    } else {
+        s
+    }
+}
+
+/// Runtime guard for `"dyn:<tname>"`: plain vector of length `N + 2` with exact slot-0 tag
+/// `|__struct_ dyn:<nom>|`, `<nom>` the `xae-t18b-dyn-nom` spelling of `tname`.
 pub fn xae_t18b_dyn_ok_p(pt: String, v: Val, smap: Val) -> bool {
     let tname = (&pt[4..pt.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
     let slots = xae_t18b_dyn_slots(tname, smap);
-    let tag = string_to_symbol(concat("__struct_ dyn:", tname));
+    let tag = string_to_symbol(concat("__struct_ dyn:", xae_t18b_dyn_nom(tname)));
     if al_truthy(&(xae_plain_vec_p(v))) {
         ((v.len() == al_wrap((xae_proper_list_len_loop(slots, 0) + 2))) && al_eq(al_at(v, 0), tag))
     } else {
@@ -2339,7 +2362,7 @@ pub fn xae_t18b_dyn_val_p(v: Val) -> bool {
 // !caps: (!io !fs !net !exec !actors !jit !try)
 pub fn xae_t18b_disp_dyn(dval: Val, tr: String, m: String, arg_vals: Val, smap: Val, genv: Val, d: i64) -> Val {
     let tags = string_downcase((al_at(dval, 0)).to_string());
-    let dyn_tr = (&tags[14..tags.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+    let dyn_tr = xae_t18b_dyn_unnom((&tags[14..tags.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */));
     let sidx = xae_t18b_dyn_method_slot(dyn_tr, tr, m, smap);
     if (sidx < 0) {
         xae_raise(concat("Type error: type (dyn ", dyn_tr, ") does not implement trait ", tr, " (calling trait method ", m, ")"))
@@ -2490,7 +2513,7 @@ pub fn xae_t18b_eval_pack_dyn_d(args: Val, lenv: Val, genv: Val, d: i64) -> Val 
             let slots = xae_t18b_dyn_slots(tname, smap1);
             let thunks = xae_t18b_build_thunks(slots, tname, self_val, smap1, ng1, None);
             let _rc = xae_t18b_rt_chk_pack(tname, spec, eargs, abinds, self_val, smap1);
-            let tag = string_to_symbol(concat("__struct_ dyn:", tname));
+            let tag = string_to_symbol(concat("__struct_ dyn:", xae_t18b_dyn_nom(tname)));
             (apply(vec, cons(tag, cons(self_val, thunks))), ng1)
         }
     }
@@ -3033,8 +3056,18 @@ pub fn xae_t18b_infer_ty(e: Val, env: Val, tpset: Val, ctx: Val) -> Val {
 fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> Val {
     let smap = al_at(ctx, 0);
     if (h == "quote") {
-        if (pairp(args) && symbolp(head(args)) && (!head(args).is_none())) {
+        if (!pairp(args)) {
+            None
+        } else if al_eq(head(args), true) {
+            sym("bool")
+        } else if (symbolp(head(args)) && (!head(args).is_none())) {
             sym("sym")
+        } else if f64p(head(args)) {
+            sym("f64")
+        } else if stringp(head(args)) {
+            sym("str")
+        } else if (numberp(head(args)) && al_truthy(&(xae_fix61p(head(args))))) {
+            sym("i64")
         } else {
             None
         }
@@ -3099,12 +3132,100 @@ fn xae_t18b_infer_call(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> 
         xae_t18b_infer_acc((al_at(ctx, 3)).get(h), args, env, tpset, ctx)
     } else if (al_at(ctx, 1)).contains_key(h) {
         xae_t18b_infer_fn_call((al_at(ctx, 1)).get(h), args, env, tpset, ctx)
-    } else if ((h == "cat") || (h == "str") || (h == "sub") || (h == "format-sexp")) {
-        sym("str")
-    } else if ((h == "len") || (h == "fx+") || (h == "fx-") || (h == "fx*")) {
+    } else {
+        xae_t18b_infer_bi(h, args, env, tpset, ctx)
+    }
+}
+
+/// Result type of an unshadowed builtin call, the table of the compiler's `xa-tr-builtin-ty` (trait Pass B), so a
+/// `pack-dyn` operand such as `(+ n 1)` or `(< a b)` (one a macro template often splices in) resolves the same
+/// receiver in both engines; nil for any other builtin.
+// local
+fn xae_t18b_infer_bi(h: String, args: Val, env: Val, tpset: Val, ctx: Val) -> Val {
+    if (xae_str_index(h, vec!["len", "fx+", "fx-", "fx*", "fx/", "string-find", "int", "byte"], 0) >= 0) {
         sym("i64")
-    } else if ((h == "f64+") || (h == "f64-") || (h == "f64*")) {
+    } else if (xae_str_index(h, vec!["cat", "str", "sub", "string-downcase", "string-upcase", "format-sexp"], 0) >= 0) {
+        sym("str")
+    } else if (h == "sym") {
+        sym("sym")
+    } else if (xae_str_index(
+        h,
+        vec![
+            "null",
+            "pairp",
+            "vecp",
+            "mapp",
+            "numberp",
+            "stringp",
+            "symbolp",
+            "f64p",
+            "not",
+            "equal",
+            "eq",
+            "<",
+            ">",
+            "<=",
+            ">=",
+            "=",
+            "fx<",
+            "fx>",
+            "fx<=",
+            "fx>=",
+            "fx=",
+            "f64<",
+            "f64>",
+            "f64="
+        ],
+        0
+    ) >= 0) {
+        sym("bool")
+    } else if (xae_str_index(h, vec!["f64+", "f64-", "f64*", "f64/", "float"], 0) >= 0) {
         sym("f64")
+    } else if (h == "list") {
+        xae_t18b_uniform_list_ty(xae_t18b_infer_list(args, env, tpset, ctx, None), None)
+    } else if (xae_str_index(h, vec!["+", "-", "*"], 0) >= 0) {
+        let tys = xae_t18b_infer_list(args, env, tpset, ctx, None);
+        if al_truthy(&(xae_t18b_all_named_p(tys, "i64"))) {
+            sym("i64")
+        } else if al_truthy(&(xae_t18b_all_named_p(tys, "f64"))) {
+            sym("f64")
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when every inferred type of `tys` is the named type `want` (case-insensitive), as `xa-tr-all-ty-p`.
+// local
+fn xae_t18b_all_named_p(tys: Val, want: String) -> bool {
+    if tys.is_none() {
+        true
+    } else if (symbolp(head(tys)) &&
+        (!head(tys).is_none()) &&
+        (string_downcase(head(tys).to_string()) == want)) {
+        xae_t18b_all_named_p(tail(tys), want)
+    } else {
+        None
+    }
+}
+
+/// `(list T)` when every element type of `tys` is known and they all agree, else nil, as `xa-tr-uniform-ty`.
+// local
+fn xae_t18b_uniform_list_ty(tys: Val, first: Val) -> Val {
+    if tys.is_none() {
+        if first.is_none() {
+            None
+        } else {
+            vec![sym("list"), first]
+        }
+    } else if head(tys).is_none() {
+        None
+    } else if first.is_none() {
+        xae_t18b_uniform_list_ty(tail(tys), head(tys))
+    } else if (string_downcase(xae_format_sexp(head(tys))) == string_downcase(xae_format_sexp(first))) {
+        xae_t18b_uniform_list_ty(tail(tys), first)
     } else {
         None
     }

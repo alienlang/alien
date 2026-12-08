@@ -1946,12 +1946,12 @@ def xae_t18b_chk_pat_opaque(pat, sty, arm_idx: int, smap, tpset, ctx) -> bool:
             if ((not (dyn_tn is None)) and al_truthy(xae_t18b_ty_vec_like_p(rty, smap, tpset, 0))):
                 return xae_t18b_opaque_err(dyn_tn, ctx)
             elif ((not (pure_tn is None)) and al_truthy(xae_t18b_ty_rec_or_map_p(rty, smap, tpset))):
-                return xae_raise(("Type error" + ("" if (fnm is None) else (" in " + fnm)) + ": match arm " + str(arm_idx) + " (" + xae_format_sexp(pat) + ") can never match struct: dyn:" + pure_tn))
+                return xae_raise(("Type error" + ("" if (fnm is None) else (" in " + fnm)) + ": match arm " + str(arm_idx) + " (" + xae_format_sexp(pat) + ") can never match struct: dyn:" + xae_t18b_dyn_nom(pure_tn)))
             else:
                 return xae_t18b_chk_pat_opaque(sub, sty, arm_idx, smap, tpset, ctx)
         elif al_equal(hn, "record"):
             if (not (pure_tn is None)):
-                return xae_raise(("Type error" + ("" if (fnm is None) else (" in " + fnm)) + ": match arm " + str(arm_idx) + " (" + xae_format_sexp(pat) + ") can never match struct: dyn:" + pure_tn))
+                return xae_raise(("Type error" + ("" if (fnm is None) else (" in " + fnm)) + ": match arm " + str(arm_idx) + " (" + xae_format_sexp(pat) + ") can never match struct: dyn:" + xae_t18b_dyn_nom(pure_tn)))
             else:
                 return xae_t18b_chk_rec_subpats(tail(pat), sty, arm_idx, smap, tpset, ctx)
         else:

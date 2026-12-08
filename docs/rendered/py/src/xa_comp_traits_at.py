@@ -514,7 +514,7 @@ def xa_trat_norm_proj(p, ctx, self, bud, path):
     tlow = xa_trat_owner(alow, ctx)
     trec = xa_trmp_trec(tlow, ctx)
     _ar = xa_trmp_chk_arity(str(head(p)), xa_trmp_trec_n(trec), xa_list_len(tail(p)))
-    key = ("normalize|" + (tlow + ("|" + (format_sexp(xa_trmp_keys(tail(p), None)) + ("|" + alow)))))
+    key = ("normalize|" + xa_tr_k3(tlow, format_sexp(xa_trmp_keys(tail(p), None)), alow))
     _b = (xa_trat_budget_err(tlow, ctx) if (bud <= 0) else True)
     _c = (
         raise_err(("Type error: trait resolution for " + (xa_tr_trait_disp(tlow, ctx) + " is cyclic")))
@@ -535,12 +535,12 @@ def xa_trat_lookup(alow, tlow, tys, ctx, self):
         else sym("fail")
     )
     ident = (xa_trmp_tuple_ident(tys) if al_truthy(xa_trmp_closed_tuple_p(tys)) else None)
-    ab = (None if (ident is None) else xa_avl_get(("ab:" + (tlow + ("|" + ident))), ctx))
+    ab = (None if (ident is None) else xa_avl_get(("ab:" + xa_tr_k2(tlow, ident)), ctx))
     if (al_eq(sh, sym("fail")) is None):
         return xa_trat_bound_in(alow, nth(2, self), sh)
     elif (not (ab is None)):
         return xa_trat_must_bind(alow, tlow, tys, xa_trat_bound_in(alow, tail(ab), None), ctx)
-    elif (al_truthy(ident) and al_truthy(xa_sb_has_p(("i:" + (tlow + ("|" + ident))), ctx))):
+    elif (al_truthy(ident) and al_truthy(xa_sb_has_p(("i:" + xa_tr_k2(tlow, ident)), ctx))):
         return xa_trat_must_bind(alow, tlow, tys, None, ctx)
     else:
         return xa_trat_lookup_pp(alow, tys, xa_trmp_pp_of(tlow, ctx), ctx)

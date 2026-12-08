@@ -706,7 +706,7 @@ func xaTratNormProj(p any, ctx any, self any, bud any, path any) any {
 	tlow := xaTratOwner(alow, ctx)
 	trec := xaTrmpTrec(tlow, ctx)
 	_ar := xaTrmpChkArity(alStr(alHead(p)), xaTrmpTrecN(trec), xaListLen(alTail(p)))
-	key := alCat("normalize|", alCat(tlow, alCat("|", alCat(formatSexp(xaTrmpKeys(alTail(p), nil)), alCat("|", alow)))))
+	key := alCat("normalize|", xaTrK3(tlow, formatSexp(xaTrmpKeys(alTail(p), nil)), alow))
 	_b := func() any { if (bud <= 0) { return xaTratBudgetErr(tlow, ctx) }; return true }()
 	_c := func() any { if alTruthy(xaStrInListP(key, path)) { return func() any { panic(alCat("Type error: trait resolution for ", alCat(xaTrTraitDisp(tlow, ctx), " is cyclic"))) }() }; return true }()
 	hit := xaTratLookup(alow, tlow, alTail(p), ctx, self)
@@ -721,12 +721,12 @@ func xaTratNormProj(p any, ctx any, self any, bud any, path any) any {
 func xaTratLookup(alow any, tlow any, tys any, ctx any, self any) any {
 	sh := func() any { if (alTruthy(self) && alEqual(nth(0, self), tlow)) { return xaTrmpPatsMatch(nth(1, self), tys, nil) }; return alSym("fail") }()
 	ident := func() any { if alTruthy(xaTrmpClosedTupleP(tys)) { return xaTrmpTupleIdent(tys) }; return nil }()
-	ab := func() any { if (ident == nil) { return nil }; return xaAvlGet(alCat("ab:", alCat(tlow, alCat("|", ident))), ctx) }()
+	ab := func() any { if (ident == nil) { return nil }; return xaAvlGet(alCat("ab:", xaTrK2(tlow, ident)), ctx) }()
 	if (alEq(sh, alSym("fail")) == nil) {
 		return xaTratBoundIn(alow, nth(2, self), sh)
 	} else if (!(ab == nil)) {
 		return xaTratMustBind(alow, tlow, tys, xaTratBoundIn(alow, alTail(ab), nil), ctx)
-	} else if (alTruthy(ident) && alTruthy(xaSbHasP(alCat("i:", alCat(tlow, alCat("|", ident))), ctx))) {
+	} else if (alTruthy(ident) && alTruthy(xaSbHasP(alCat("i:", xaTrK2(tlow, ident)), ctx))) {
 		return xaTratMustBind(alow, tlow, tys, nil, ctx)
 	} else {
 		return xaTratLookupPp(alow, tys, xaTrmpPpOf(tlow, ctx), ctx)
