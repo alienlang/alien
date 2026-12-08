@@ -1137,6 +1137,33 @@
                   1)))
         (+ e1 (+ e2 (+ e3 (+ e4 (+ cmp r)))))))))
 
+(def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
+  (let* ((a-ok (run "AlienPic Studio opt-in companion pillar bridges"
+                 (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
+                       "examples/alienpic/studio/studio_bridges.aln")))
+         (cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] AlienPic Studio ml_mobile E2E host: clang/cc not found") a-ok)
+      (let* ((bc (cat dir "/studio_app.ambc"))
+             (bin (cat dir "/studio-ml-host"))
+             (emit (run "Emit AlienPic Studio app AMBC"
+                     (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                           "examples/touch/emit_bytecode.aln"
+                           "examples/alienpic/studio/studio_app.aln" bc)))
+             (srcs (append (core-srcs)
+                           (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
+                                 "ext/ml_mobile/ampk_cpu.c"
+                                 "examples/alienpic/studio/studio_ml_host.c")))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                        "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile"))
+             (cmp (run "Compile AlienPic Studio + ext/ml_mobile host"
+                    (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
+             (r (if (= (+ emit cmp) 0)
+                  (run "AlienPic Studio + ext/ml_mobile E2E" (list bin bc))
+                  1)))
+        (+ a-ok (+ emit (+ cmp r)))))))
+
 (def- ambp-stream-alien () -> (list str)
   (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
 
@@ -1271,8 +1298,9 @@
          (f35 (run "DevTools inspector, telemetry & AmDevTape regression export (touch.devtools)"
                 (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
                       "tests/touch/test_touch_devtools.aln")))
-         (f36 (layout-v2-e2e-suite root)))
-    (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))))))))))
+         (f36 (layout-v2-e2e-suite root))
+         (f37 (studio-bridge-suite root)))
+    (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.

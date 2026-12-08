@@ -57,3 +57,7 @@ To see AlienPic sharing **one pure AlienMVC schema** ([`mvc/alienpic_schema.aln`
 ```sh
 ./build/alien --lib-dir lib --call main --file examples/alienpic/mvc/test_universal_alienpic.aln --out-elf /tmp/ap_e2e && /tmp/ap_e2e
 ```
+
+## 4. AlienPic Studio (Opt-In Companion Mobile Pillar Bridges)
+
+See [`studio/README.md`](./studio/README.md) for the opt-in **AlienPic Studio** showcase connecting `touch.bridges` (`touch.bridge.{ml,audio,media,db}.v1`) to live `ext/ml_mobile/` bit-exact quantization and dot-product kernels with zero core `lib/touch` bloat.
