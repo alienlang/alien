@@ -29,6 +29,7 @@
 (import png :as png)
 (import gif :as gif)
 (import bmp :as bmp)
+(import audio :as aud)
 (import pdf :as pdf)
 (import browser.js_compile :as jc)
 (import browser.glyph_atlas :as ga)
@@ -3949,7 +3950,7 @@
 
 ;; ============================================================================
 ;; GROUP 20: AlienBrowser V10 OS-Integrated Media, Zstd, AOSN1/AOSD1, PDF, WAV,
-;; Hover/Selection Password Safety, Interactive Controls & JS-DOM (36 checks)
+;; Hover/Selection Password Safety, Interactive Controls & JS-DOM (38 checks)
 ;; ============================================================================
 
 ;; Fill signed 16-bit interleaved PCM samples for V10 WAV test fixture.
@@ -4026,6 +4027,12 @@
          ((sb !strbuf) (strbuf-push-byte! sb (/ hdr 65536)))
          ((sb !strbuf) (strbuf-push-byte! sb 65)))
     (strbuf-to-str sb)))
+
+;; Return 4-byte JPEG SOI+APP0 magic prefix for corrupt-JPEG fail-closed test.
+(def- v10-jpeg-magic () -> str
+  (let* (((s0 !strbuf) (strbuf-new 4)) ((s1 !strbuf) (strbuf-push-byte! s0 255))
+         ((s2 !strbuf) (strbuf-push-byte! s1 216)) ((s3 !strbuf) (strbuf-push-byte! s2 255)))
+    (strbuf-to-str (strbuf-push-byte! s3 224))))
 
 ;; Build a minimal valid PDF 1.4 fixture for zero-cap viewer tests.
 (def- v10-make-minimal-pdf () -> str
@@ -4110,7 +4117,7 @@ endstream endobj
     p))
 
 ;; Group 20b: V10 PDF viewer, WAV PCM audio, hover/selection password safety, controls, and JS-DOM checks.
-(def- test-group20b-v10-media-dom ((passed i64)) -> i64 !io
+(def- test-group20b-v10-media-dom ((passed i64)) -> i64 (!io !fs-ro !try)
   (let* ((lims (lim/browser-default-limits))
          ;; 14. Built-in zero-cap PDF viewer renders valid minimal PDF into WebPage
          (pg-pdf (w10/web-load-pdf-page-v10 "https://docs.example.com/spec.pdf" (v10-make-minimal-pdf)
@@ -4262,7 +4269,48 @@ endstream endobj
          (de-big (jd10/make-domentry "n1" "div" (put (map) "title" big-attr) nil))
          (mr (jd10/dom-query-css-metered (put (map) "n1" de-big) ".nomatch" t))
          (p (check (and (null (car mr)) (>= (cdr mr) 4096))
-                   "v10-r1-css-selector-metered-bytes-reported" p)))
+                   "v10-r1-css-selector-metered-bytes-reported" p))
+         ;; 37. [V10.1 R6] Pure-Alien JPEG decode in web_media.aln (baseline + EXIF) & fail-closed on corrupt JPEG
+         (jpg-raw (read-file "tests/data/image/jpg_exif6_le.jpg"))
+         (jpg-ok (match (wm/web-decode-image-entry jpg-raw 1024 lims)
+                   ((res/Ok bm) (and (> (pt/bitmapasset-w bm) 0) (> (pt/bitmapasset-h bm) 0)))
+                   ((res/Err _) nil)))
+         (jpg-bad (match (wm/web-decode-image-entry (cat (v10-jpeg-magic) "corrupt-jpeg") 1024 lims)
+                    ((res/Err e) (>= (string-find e "ERR_DECODE_JPEG" 0) 0))
+                    ((res/Ok _) nil)))
+         (p (check (and jpg-ok jpg-bad)
+                   "v10-r6-pure-alien-jpeg-decode-and-fail-closed" p))
+         ;; 38. [V10.1 R6] Pure-Alien RFC 9639 FLAC decode in web_v10.aln -> exact s16le PCM & fail-closed on corrupt FLAC
+         (fl-enc (aud/wav-to-flac (v10-make-wav-bytes 22050 1 32) 0))
+         (fl-ok (match fl-enc
+                  ((res/Ok flb)
+                   (let ((fj (w10/web-decode-audio-wav-json flb)))
+                     (and (>= (string-find fj "\"format\":\"flac\"" 0) 0)
+                          (match (w10/web-decode-audio-wav-pcm flb)
+                            ((res/Ok pcm) (= (len pcm) 64))
+                            ((res/Err _) nil)))))
+                  ((res/Err _) nil)))
+         ;; Craft a valid 42-byte FLAC STREAMINFO header with max 20-bit sample rate 1,048,575 Hz (> 1,000,000 Lean requires)
+         (fl-hi-rate (let* (((b0 !strbuf) (strbuf-new 42))
+                            ((b1 !strbuf) (strbuf-push-str! b0 "fLaC"))
+                            ((b2 !strbuf) (strbuf-push-byte! b1 128)) ((b3 !strbuf) (strbuf-push-byte! b2 0))
+                            ((b4 !strbuf) (strbuf-push-byte! b3 0)) ((b5 !strbuf) (strbuf-push-byte! b4 34))
+                            ((b6 !strbuf) (strbuf-push-u32! b5 1048592)) ((b7 !strbuf) (strbuf-push-u32! b6 0))
+                            ((b8 !strbuf) (strbuf-push-u16! b7 0))
+                            ((b9 !strbuf) (strbuf-push-byte! b8 255)) ((b10 !strbuf) (strbuf-push-byte! b9 255))
+                            ((b11 !strbuf) (strbuf-push-byte! b10 240)) ((b12 !strbuf) (strbuf-push-byte! b11 240))
+                            ((b13 !strbuf) (strbuf-push-u32! b12 32))
+                            ((b14 !strbuf) (strbuf-push-u32! b13 0)) ((b15 !strbuf) (strbuf-push-u32! b14 0))
+                            ((b16 !strbuf) (strbuf-push-u32! b15 0)) ((b17 !strbuf) (strbuf-push-u32! b16 0)))
+                       (strbuf-to-str b17)))
+         (fl-bad (and (match (w10/web-decode-audio-wav-pcm "fLaCcorrupt-flac-frame")
+                        ((res/Err e) (>= (string-find e "ERR_AUDIO_FLAC" 0) 0))
+                        ((res/Ok _) nil))
+                      (match (w10/web-decode-audio-wav-pcm fl-hi-rate)
+                        ((res/Err e) (>= (string-find e "ERR_AUDIO_LIMIT" 0) 0))
+                        ((res/Ok _) nil))))
+         (p (check (and fl-ok fl-bad)
+                   "v10-r6-pure-alien-flac-decode-and-fail-closed" p)))
     p))
 
 (def main () -> i64 (!io !fs-ro !try)
