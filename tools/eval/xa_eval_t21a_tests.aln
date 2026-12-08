@@ -325,9 +325,49 @@
         "Invalid ->> step"
         env))))
 
+;; Part 4: trait calls on newtype receivers resolve at the static newtype like compiled code (T21A.6), although the
+;; values stay erased: direct calls, generics, inherited defaults, parameterized impls, pack-dyn and ->> steps.
+(def- xae-test-t21a-traits () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env))
+        (hdr "(newtype UserId i64) (newtype (Id a) i64)
+              (trait (W a) (w ((x a)) -> i64) (def w2 ((x a)) -> i64 (* 2 (w x))))
+              (impl (W UserId) (def w ((x UserId)) -> i64 (+ (userid-val x) 10)))
+              (impl (W i64) (def w ((x i64)) -> i64 (+ x 100)))
+              (impl ((a W)) (W (list a)) (def w ((xs (list a))) -> i64 (if (null xs) 0 (+ (w (car xs)) (w (cdr xs))))))
+              (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ (id-val x) 1000)))
+              (def (g (a W)) ((x a)) -> i64 (w x))
+              (def (sum-w (a W)) ((xs (list a)) (acc i64)) -> i64 (if (null xs) acc (sum-w (cdr xs) (+ acc (w (car xs))))))
+              (def via-dyn ((d (dyn W))) -> i64 (w d))
+              (struct Acct (owner UserId))
+              (type Uid UserId)
+              (def by-alias ((u Uid)) -> i64 (w u)) "))
+    (and
+      (xae-assert-run "t21a-trait-newtype-receivers"
+        (cat hdr "(let* ((u (make-userid 7)) ((i (Id i64)) (make-id 3)))
+                    (list (w u) (w 7) (w (acct-owner (make-acct u))) (w (userid-with-val u 8)) (w2 u) (w2 7)
+                          (g u) (g 7) (sum-w (list u (make-userid 1)) 0) (sum-w (list 1) 0)
+                          (w (list u (make-userid 2))) (w (list 1)) (w2 (list u)) (w i) (via-dyn (pack-dyn W u)) (via-dyn (pack-dyn W 7))
+                          (->> u w) (->> u (w)) (by-alias u)
+                          (let ((u 5)) (w u)) (let ((w (lambda ((z i64)) -> i64 z))) (w 4))))")
+        (list 17 107 17 18 34 214 17 107 28 101 29 101 34 1003 17 107 17 17 17 105 4)
+        env)
+      (xae-assert-err-msg "t21a-trait-newtype-missing-impl"
+        "(newtype UserId i64) (trait (W a) (w ((x a)) -> i64))
+         (impl (W i64) (def w ((x i64)) -> i64 x)) (struct Acct (owner UserId))
+         (w (acct-owner (make-acct (make-userid 7))))"
+        "Type error: type userid does not implement trait w (calling trait method w)"
+        env)
+      (xae-assert-err-msg "t21a-trait-newtype-key-marker-forged"
+        "(newtype UserId i64) (trait (W a) (w ((x a)) -> i64))
+         (impl (W UserId) (def w ((x UserId)) -> i64 1)) (impl (W i64) (def w ((x i64)) -> i64 2))
+         (w (pack-dyn W 7 __xae_b_ntkey:userid))"
+        "Forbidden internal compiler op in user code: __xae_b_ntkey:userid"
+        env))))
+
 ;; Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
 (def xae-test-t21a () (!io !fs !net !exec !actors !jit !try)
   (and
     (xae-test-t21a-core)
     (xae-test-t21a-guards-and-contracts)
-    (xae-test-t21a-diagnostics)))
+    (xae-test-t21a-diagnostics)
+    (xae-test-t21a-traits)))
