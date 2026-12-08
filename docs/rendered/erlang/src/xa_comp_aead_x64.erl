@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 248 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 249 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xa_rt_aead_needed_p/1, xa_rt_aead_x64_ir/0, xa_rt_ecc_needed_p/1, xa_rt_ecc_x64_ir/0]).
 
@@ -1852,7 +1852,56 @@ xa_aead_gcm_tail_onto(Acc, Nr, P) ->
     ),
     xa_aead_ghash_block(A6, 0).
 
-%% Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+%% Build J0 in big-endian byte order into xmm11 (clobbers rax, rcx, rdx, rsi, r10, xmm0, xmm10, xmm12..15; keeps r8 = ctx).
+%% Fast path when ctx[80] == 12: J0 = nonce(12) || 0x00000001; else NIST SP 800-38D §7.1 GHASH(H, iv || pad || len).
+% local
+xa_aead_gcm_j0_onto(Acc, P) ->
+    A0 = xa_asm(
+        Acc,
+        mov_rm(6, 8, 8),
+        mov_rm(1, 8, 80),
+        cmp_ri(1, 12),
+        jcc("ne", (P ++ "_j0_iv")),
+        mov_rm(0, 6, 0),
+        mov_mr(4, 256, 0),
+        mov_rm32(0, 6, 8),
+        mov_mr32(4, 264, 0),
+        mov_ri(0, 16777216),
+        mov_mr32(4, 268, 0),
+        movdqu_xm(11, 4, 256),
+        jmp((P ++ "_j0_done")),
+        label((P ++ "_j0_iv")),
+        pxor_xx(10, 10),
+        label((P ++ "_iv_lp")),
+        cmp_ri(1, 16),
+        jcc("b", (P ++ "_iv_rem")),
+        movdqu_xm(0, 6, 0)
+    ),
+    A1 = xa_aead_ghash_block(A0, 0),
+    A2 = xa_asm(
+        A1,
+        add_ri(6, 16),
+        sub_ri(1, 16),
+        jmp((P ++ "_iv_lp")),
+        label((P ++ "_iv_rem")),
+        cmp_ri(1, 0),
+        jcc("e", (P ++ "_iv_len"))
+    ),
+    A3 = xa_asm(
+        xa_aead_ghash_partial(A2, (P ++ "_iv")),
+        label((P ++ "_iv_len")),
+        mov_rm(0, 8, 80),
+        shl_ri(0, 3),
+        mov_mr(4, 256, 0),
+        xor_rr(0, 0),
+        mov_mr(4, 264, 0),
+        movdqu_xm(0, 4, 256),
+        pxor_xx(10, 0)
+    ),
+    A4 = xa_aead_ghash_mul(A3),
+    xa_asm(A4, movdqa_xx(11, 10), pshufb_xx(11, 6), label((P ++ "_j0_done"))).
+
+%% Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
 %% Leaves r8 = ctx.
 % local
 xa_aead_gcm_setup_onto(Acc, Nr, P) ->
@@ -1862,22 +1911,11 @@ xa_aead_gcm_setup_onto(Acc, Nr, P) ->
     A1d = xa_aead_load_xmm128(A1c, 7, 0, 256, [0, 3254779904, 0, 0]),
     A3 = xa_aead_enc1(xa_asm(A1d, pxor_xx(8, 8)), 8, Nr),
     A4 = xa_aead_gcm_hpowers_onto(xa_aead_ghash_init_h(xa_asm(A3, pshufb_xx(8, 6)))),
-    A5 = xa_asm(
-        A4,
-        mov_rm(8, 4, 272),
-        mov_rm(6, 8, 8),
-        mov_rm(0, 6, 0),
-        mov_mr(4, 256, 0),
-        mov_rm32(0, 6, 8),
-        mov_mr32(4, 264, 0),
-        mov_ri(0, 16777216),
-        mov_mr32(4, 268, 0),
-        movdqu_xm(11, 4, 256),
-        movdqa_xx(0, 11)
-    ),
+    A4b = xa_aead_vaes_setup(xa_asm(A4, mov_rm(8, 4, 272)), Nr, P),
+    A5 = xa_asm(xa_aead_gcm_j0_onto(A4b, P), movdqa_xx(0, 11)),
     A6 = xa_aead_enc1(A5, 0, Nr),
     A7 = xa_asm(
-        xa_aead_vaes_setup(A6, Nr, P),
+        A6,
         movdqu_mx(4, 240, 0),
         pshufb_xx(11, 6),
         pxor_xx(10, 10),
@@ -3966,6 +4004,10 @@ xa_rt_aead_needed_p(RtNames) ->
         (not al_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_open", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_seal", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_seal_iv", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes128_gcm_open_iv", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_seal_iv", RtNames))) orelse
+        (not al_null(xa_sb_has_p("rt_b_bytes_aes256_gcm_open_iv", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_seal", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_chacha20_poly1305_open", RtNames))) orelse
         (not al_null(xa_sb_has_p("rt_b_bytes_sha512", RtNames))) orelse
