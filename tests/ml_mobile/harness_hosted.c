@@ -82,22 +82,32 @@ long hx_read_file(const char *path, char **out) {
 void *hx_guarded(size_t bytes) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) return 0;
-    size_t pg = (size_t)page, data = (bytes + pg - 1) / pg * pg;
+    size_t pg = (size_t)page;
+    if (bytes > ~(size_t)0 - 2 * pg) return 0;
+    size_t data = (bytes + pg - 1) / pg * pg;
     if (data == 0) data = pg;
     unsigned char *base = mmap(0, data + pg, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return 0;
-    if (mprotect(base + data, pg, PROT_NONE) != 0) return 0;
+    if (mprotect(base + data, pg, PROT_NONE) != 0) {
+        munmap(base, data + pg);
+        return 0;
+    }
     return base + data - bytes;
 }
 
 void *hx_guarded_lead(size_t bytes) {
     long page = sysconf(_SC_PAGESIZE);
     if (page <= 0) return 0;
-    size_t pg = (size_t)page, data = (bytes + pg - 1) / pg * pg;
+    size_t pg = (size_t)page;
+    if (bytes > ~(size_t)0 - 2 * pg) return 0;
+    size_t data = (bytes + pg - 1) / pg * pg;
     if (data == 0) data = pg;
     unsigned char *base = mmap(0, pg + data, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
     if (base == MAP_FAILED) return 0;
-    if (mprotect(base, pg, PROT_NONE) != 0) return 0;
+    if (mprotect(base, pg, PROT_NONE) != 0) {
+        munmap(base, pg + data);
+        return 0;
+    }
     return base + pg;
 }
 
