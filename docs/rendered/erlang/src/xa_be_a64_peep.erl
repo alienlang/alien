@@ -786,6 +786,7 @@ xa_be_a64_elide_pure_leaf_frame(Ir, NoTcP, NoguardP, CountedP, HasFp) ->
         al_truthy(NoguardP) andalso
         (not al_truthy(CountedP)) andalso
         (not al_truthy(HasFp)) andalso
+        (not al_truthy(xa_be_a64_tier2_in_p(Ir))) andalso
         al_truthy(xa_be_a64_pure_leaf_scan(Ir, 0))) of
         true -> xa_be_a64_pure_leaf_strip(Ir, nil);
         false -> Ir

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 196 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 198 fns, 0 structs | 15 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -216,14 +216,19 @@ def xa_cli_strict_types_p():
     else:
         return None
 
-# Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+# Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 def xa_cflags_with_tc(cflags, no_tc, strict_tc):
     pend = xa_nth_safe(7, cflags)
     mt = xa_nth_safe(9, cflags)
     acr = xa_nth_safe(10, cflags)
     if ((no_tc is None) and (strict_tc is None)):
         return cflags
-    elif (not (acr is None)):
+    else:
+        return xa_cflags_keep11(xa_cflags_tc_core(cflags, no_tc, strict_tc, pend, mt, acr), cflags)
+
+# Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+def xa_cflags_tc_core(cflags, no_tc, strict_tc, pend, mt, acr):
+    if (not (acr is None)):
         return [
             xa_nth_safe(0, cflags),
             xa_nth_safe(1, cflags),
@@ -285,6 +290,15 @@ def xa_cflags_with_tc(cflags, no_tc, strict_tc):
             True
         ]
 
+# `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+# `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+def xa_cflags_keep11(ncf, cf):
+    k = xa_nth_safe(11, cf)
+    if (k is None):
+        return ncf
+    else:
+        return xa_xao_cflags_put11(ncf, 0, k, None)
+
 # Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 def xa_cmod_no_typecheck_p(mod):
     return al_bool((not (xa_nth_safe(6, xa_cmod_cflags(mod)) is None)))
@@ -344,14 +358,14 @@ def xa_cmod_sdk_ver(mod):
     else:
         return 0
 
-# Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+# Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 def xa_cflags_with_mt(cflags, mt_opts):
     if (mt_opts is None):
         return cflags
     else:
         acr = xa_nth_safe(10, cflags)
-        if (not (acr is None)):
-            return [
+        return xa_cflags_keep11((
+            [
                 xa_nth_safe(0, cflags),
                 xa_nth_safe(1, cflags),
                 xa_nth_safe(2, cflags),
@@ -364,8 +378,8 @@ def xa_cflags_with_mt(cflags, mt_opts):
                 mt_opts,
                 acr
             ]
-        else:
-            return [
+            if (not (acr is None))
+            else [
                 xa_nth_safe(0, cflags),
                 xa_nth_safe(1, cflags),
                 xa_nth_safe(2, cflags),
@@ -377,17 +391,18 @@ def xa_cflags_with_mt(cflags, mt_opts):
                 xa_nth_safe(8, cflags),
                 mt_opts
             ]
+        ), cflags)
 
 # Report whether ACR preemption is active on `mod` (`cflags` slot 10).
 def xa_cmod_acr_preempt_p(mod):
     return al_bool((not (xa_nth_safe(10, xa_cmod_cflags(mod)) is None)))
 
-# Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+# Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 def xa_cmod_with_acr_preempt(mod):
     cf = xa_cmod_cflags(mod)
     return xa_cmod_set_cflags(
         mod,
-        [
+        xa_cflags_keep11([
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -399,7 +414,7 @@ def xa_cmod_with_acr_preempt(mod):
             xa_nth_safe(8, cf),
             xa_nth_safe(9, cf),
             True
-        ]
+        ], cf)
     )
 
 # Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
@@ -410,7 +425,7 @@ def xa_trace_cache_retcounts(mod):
         cf = xa_cmod_cflags(mod)
         return xa_cmod_set_cflags(
             mod,
-            xa_cflags_with_tc([
+            xa_cflags_keep11(xa_cflags_with_tc([
                 nth(0, cf),
                 nth(1, cf),
                 nth(2, cf),
@@ -419,7 +434,7 @@ def xa_trace_cache_retcounts(mod):
                 xa_nth_safe(5, cf),
                 None,
                 xa_nth_safe(7, cf)
-            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf))
+            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf)), cf)
         )
 
 # Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).

@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 32 fns, 0 structs | 15 effectful]
+% [Alien pure view (erlang) | 33 fns, 0 structs | 16 effectful]
 % effects: sys-exec=1
 -module(alien_mod).
 -export([xav_self_test_usage/0, xav_print_help/0, xav_last_slash/2, xav_self_dir/0, xav_default_path/2, xav_fill_defaults/1, xav_default_cfg/0, xav_parse_pos_int_loop/4, xav_parse_args_loop/2, xav_finish/4, xav_sym_name/1, xav_mod_names/3, xav_names_missing_p/2, xav_str_in_list_p/2, xav_file_imports_p/1, xav_sibling_cli/1, xav_lib_dir/1, xav_resolve_file_cfg/2, xav_file_label/1, xav_run_file_mode/3, xav_run_file_modes/3, xav_run_ct_mode/2, xa_cli_main/0]).
@@ -46,6 +46,9 @@ xav_print_help() ->
     print("  --selftest          Alias for --self-test"),
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)"),
     print("  --compiler <path>   Compiler binary (default: next to this executable)"),
+    print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)"),
+    print("  --image <exe>       Linked executable bound to an x86-64 -v2 dump (reserved for the W13-D fpre check)"),
+    print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed"),
     print("  --verbose, -v       Print per-target verification details"),
     print("  --help, -h          Show this help message"),
     0.
@@ -260,7 +263,19 @@ xav_parse_args_loop(Args, Cfg) ->
                                                                                                     true -> al_cons(nil, "missing value for --compiler");
                                                                                                     false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "compiler", al_car(Rem)))
                                                                                                 end;
-                                                                                                false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                                false -> case (A =:= "--legacy-dump") of
+                                                                                                    true -> xav_parse_args_loop(Rem, al_put(Cfg, "legacy-dump", true));
+                                                                                                    false -> case (A =:= "--image") of
+                                                                                                        true -> case ((Rem =:= nil orelse Rem =:= []) orelse al_truthy(maps:get("image", Cfg, nil))) of
+                                                                                                            true -> al_cons(nil, "expected one --image <exe>");
+                                                                                                            false -> xav_parse_args_loop(al_cdr(Rem), al_put(Cfg, "image", al_car(Rem)))
+                                                                                                        end;
+                                                                                                        false -> case (A =:= "--x64-edge-table") of
+                                                                                                            true -> xav_parse_args_loop(Rem, al_put(Cfg, "x64-edge-table", true));
+                                                                                                            false -> al_cons(nil, ("unknown argument: " ++ A))
+                                                                                                        end
+                                                                                                    end
+                                                                                                end
                                                                                             end
                                                                                         end
                                                                                     end
@@ -803,6 +818,43 @@ xav_run_elf_mir_mode(Cfg, T0) ->
         end
     end.
 
+%% `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
+%% (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
+%% `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
+% local
+% !caps: (!io !fs-ro !exec)
+% -spec xav_run_x64_edge_table_mode(xai_cfg_map(), any()) -> integer().
+xav_run_x64_edge_table_mode(Cfg, T0) ->
+    Rows = xav_x64_lower_edges(),
+    Err0 = xav_x64_lower_edges_err(Rows),
+    Img = maps:get("image", Cfg, nil),
+    Lay = case ((Img =:= nil orelse Img =:= []) orelse (not al_truthy(xav_file_exists_p(Img)))) of
+        true -> nil;
+        false -> xav_elf_image_layout(read_file(Img))
+    end,
+    Err = case (not (Err0 =:= "")) of
+        true -> Err0;
+        false -> case ((not (Img =:= nil orelse Img =:= [])) andalso
+            ((Lay =:= nil orelse Lay =:= []) orelse (al_at(Lay, 0) =:= 0))) of
+            true -> ("unsupported linked image layout: " ++ Img);
+            false -> ""
+        end
+    end,
+    print(format_sexp(['x64-lower-edges', al_cons(rows, Rows), al_cons(names, xav_x64_lower_edge_names(Rows, nil))])),
+    case (Lay =:= nil orelse Lay =:= []) of
+        true -> nil;
+        false -> print(format_sexp(['image-layout', al_at(Lay, 0), al_at(Lay, 1), al_at(Lay, 2), al_at(Lay, 3), al_at(Lay, 4)]))
+    end,
+    xav_finish(
+        nil,
+        T0,
+        (Err =:= ""),
+        case (Err =:= "") of
+            true -> ("x64-edge-table rows=" ++ al_str(xav_list_len(Rows)));
+            false -> Err
+        end
+    ).
+
 %% Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 % !caps: (!io !fs !exec !actors !try)
 xa_cli_main() ->
@@ -816,72 +868,75 @@ xa_cli_main() ->
                 true -> xav_print_help();
                 false -> case al_truthy(maps:get("elf-mir", Cfg, nil)) of
                     true -> xav_run_elf_mir_mode(Cfg, T0);
-                    false -> case (not al_null(maps:get("ct-leaf", Cfg, nil))) of
-                        true -> case (not al_truthy(xav_file_exists_p(maps:get("ct-leaf", Cfg, nil)))) of
-                            true -> xav_err(("ELF file not found: " ++ maps:get("ct-leaf", Cfg, nil)));
-                            false ->
-                                xav_finish(
+                    false -> case al_truthy(maps:get("x64-edge-table", Cfg, nil)) of
+                        true -> xav_run_x64_edge_table_mode(Cfg, T0);
+                        false -> case (not al_null(maps:get("ct-leaf", Cfg, nil))) of
+                            true -> case (not al_truthy(xav_file_exists_p(maps:get("ct-leaf", Cfg, nil)))) of
+                                true -> xav_err(("ELF file not found: " ++ maps:get("ct-leaf", Cfg, nil)));
+                                false ->
+                                    xav_finish(
+                                        nil,
+                                        T0,
+                                        xcl_run_elf(maps:get("ct-leaf", Cfg, nil), maps:get("leaves", Cfg, nil)),
+                                        ("ct-leaf " ++ maps:get("ct-leaf", Cfg, nil))
+                                    )
+                            end;
+                            false -> case (not al_null(maps:get("ct-leaf-hex", Cfg, nil))) of
+                                true -> xav_finish(
                                     nil,
                                     T0,
-                                    xcl_run_elf(maps:get("ct-leaf", Cfg, nil), maps:get("leaves", Cfg, nil)),
-                                    ("ct-leaf " ++ maps:get("ct-leaf", Cfg, nil))
-                                )
-                        end;
-                        false -> case (not al_null(maps:get("ct-leaf-hex", Cfg, nil))) of
-                            true -> xav_finish(
-                                nil,
-                                T0,
-                                xcl_run_hex(
-                                    maps:get("ct-leaf-hex", Cfg, nil),
-                                    maps:get("arch", Cfg, nil),
-                                    case al_null(maps:get("leaves", Cfg, nil)) of
-                                        true -> nil;
-                                        false -> al_car(maps:get("leaves", Cfg, nil))
-                                    end
-                                ),
-                                "ct-leaf-hex"
-                            );
-                            false -> case (al_truthy(maps:get("ct-all", Cfg, nil)) orelse (not al_null(maps:get("ct-specs", Cfg, nil)))) of
-                                true -> xav_run_ct_mode(Cfg, T0);
-                                false -> case (not al_null(maps:get("air-file", Cfg, nil))) of
-                                    true -> Ap = maps:get("air-file", Cfg, nil),
-                                    RtTbls = xav_make_rt_tables_opts(maps:get("strict-unpriv", Cfg, nil)),
-                                    {values, Ok, Msg, Af, Mf, Mi} = xav_a64_verify_air_file_rt(Ap, RtTbls),
-                                    case al_truthy(Ok) of
-                                        true ->
-                                            xav_finish(
-                                                nil,
-                                                T0,
-                                                true,
-                                                ("air-file=" ++ Ap ++ " air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi))
-                                            );
-                                        false -> xav_finish(nil, T0, nil, (Ap ++ ": " ++ Msg))
-                                    end;
-                                    false -> case (al_truthy(maps:get("self-test", Cfg, nil)) orelse
-                                        al_truthy(maps:get("check-encoder", Cfg, nil)) orelse
-                                        (not al_null(maps:get("file", Cfg, nil)))) of
-                                        true -> Comp = maps:get("compiler", Cfg, nil),
-                                        case (not al_truthy(xav_file_exists_p(Comp))) of
-                                            true -> xav_err(("compiler not found: " ++ Comp));
-                                            false ->
-                                                TdRes = xav_mktemp_dir(),
-                                                case al_null(al_car(TdRes)) of
-                                                    true -> xav_err(al_cdr(TdRes));
-                                                    false ->
-                                                        Td = al_cdr(TdRes),
-                                                        case al_truthy(maps:get("self-test", Cfg, nil)) of
-                                                            true -> {values, Ok_1, Msg_1} = xav_run_self_test(Comp, Td, maps:get("verbose", Cfg, nil), maps:get("jobs", Cfg, nil)),
-                                                            xav_finish(Td, T0, Ok_1, Msg_1);
-                                                            false -> case al_truthy(maps:get("check-encoder", Cfg, nil)) of
-                                                                true -> {values, Ok_2, Msg_2} = xav_run_check_encoder(Comp, Td),
-                                                                xav_finish(Td, T0, Ok_2, Msg_2);
-                                                                false -> xav_run_file_modes(Cfg, Td, T0)
-                                                            end
-                                                        end
-                                                end
+                                    xcl_run_hex(
+                                        maps:get("ct-leaf-hex", Cfg, nil),
+                                        maps:get("arch", Cfg, nil),
+                                        case al_null(maps:get("leaves", Cfg, nil)) of
+                                            true -> nil;
+                                            false -> al_car(maps:get("leaves", Cfg, nil))
+                                        end
+                                    ),
+                                    "ct-leaf-hex"
+                                );
+                                false -> case (al_truthy(maps:get("ct-all", Cfg, nil)) orelse (not al_null(maps:get("ct-specs", Cfg, nil)))) of
+                                    true -> xav_run_ct_mode(Cfg, T0);
+                                    false -> case (not al_null(maps:get("air-file", Cfg, nil))) of
+                                        true -> Ap = maps:get("air-file", Cfg, nil),
+                                        RtTbls = xav_make_rt_tables_opts(maps:get("strict-unpriv", Cfg, nil)),
+                                        {values, Ok, Msg, Af, Mf, Mi} = xav_a64_verify_air_file_rt(Ap, RtTbls),
+                                        case al_truthy(Ok) of
+                                            true ->
+                                                xav_finish(
+                                                    nil,
+                                                    T0,
+                                                    true,
+                                                    ("air-file=" ++ Ap ++ " air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi))
+                                                );
+                                            false -> xav_finish(nil, T0, nil, (Ap ++ ": " ++ Msg))
                                         end;
-                                        false -> xav_print_help(),
-                                        1
+                                        false -> case (al_truthy(maps:get("self-test", Cfg, nil)) orelse
+                                            al_truthy(maps:get("check-encoder", Cfg, nil)) orelse
+                                            (not al_null(maps:get("file", Cfg, nil)))) of
+                                            true -> Comp = maps:get("compiler", Cfg, nil),
+                                            case (not al_truthy(xav_file_exists_p(Comp))) of
+                                                true -> xav_err(("compiler not found: " ++ Comp));
+                                                false ->
+                                                    TdRes = xav_mktemp_dir(),
+                                                    case al_null(al_car(TdRes)) of
+                                                        true -> xav_err(al_cdr(TdRes));
+                                                        false ->
+                                                            Td = al_cdr(TdRes),
+                                                            case al_truthy(maps:get("self-test", Cfg, nil)) of
+                                                                true -> {values, Ok_1, Msg_1} = xav_run_self_test(Comp, Td, maps:get("verbose", Cfg, nil), maps:get("jobs", Cfg, nil)),
+                                                                xav_finish(Td, T0, Ok_1, Msg_1);
+                                                                false -> case al_truthy(maps:get("check-encoder", Cfg, nil)) of
+                                                                    true -> {values, Ok_2, Msg_2} = xav_run_check_encoder(Comp, Td),
+                                                                    xav_finish(Td, T0, Ok_2, Msg_2);
+                                                                    false -> xav_run_file_modes(Cfg, Td, T0)
+                                                                end
+                                                            end
+                                                    end
+                                            end;
+                                            false -> xav_print_help(),
+                                            1
+                                        end
                                     end
                                 end
                             end

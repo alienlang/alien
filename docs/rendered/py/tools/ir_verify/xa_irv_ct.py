@@ -1987,16 +1987,20 @@ def xcb_read_dump(path: str):
                 return (True, head(al_at(pr, 1)), None)
 
 # Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
-# (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
+# (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model. A
+# `-v2` root (xav-mir-dump-root-info) must carry the evidence element on every entry, which is then stripped.
 def xcb_split_dump(form):
+    ri = (xav_mir_dump_root_info(head(form)) if pairp(form) else None)
     if (not pairp(form)):
         return (None, None, None, "dump root must be a list", "x64")
     elif al_equal(xav_air_id(head(form)), "air-module"):
         return (True, form, None, None, "x64")
-    elif (al_equal(xav_air_id(head(form)), "xa-air-mir-dump") and al_num_eq(xav_list_len(form), 5)):
-        return (True, nth(3, form), nth(4, form), None, "x64")
-    elif (al_equal(xav_air_id(head(form)), "xa-air-a64-mir-dump") and al_num_eq(xav_list_len(form), 5)):
-        return (True, nth(3, form), nth(4, form), None, "a64")
+    elif (pairp(ri) and al_truthy(xav_mir_dump_len_ok_p(ri, form))):
+        ee = xav_mir_dump_ev_err(nth(1, ri), nth(4, form))
+        if (ee is None):
+            return (True, nth(3, form), xav_mir_dump_strip_ev_fns(nth(4, form)), None, nth(0, ri))
+        else:
+            return (None, None, None, ee, nth(0, ri))
     else:
         return (None, None, None, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64")
 

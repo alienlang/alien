@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 21 effectful]
+// [Alien pure view (rust) | 166 fns, 0 structs | 21 effectful]
 // effects: spawn=2, pmap=2
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -3442,6 +3442,12 @@ pub fn xal_check_obj_uniq_rels(rbin: String, pos: i64, n: i64, oi: i64, obj_uchk
     }
 }
 
+/// Full XIF1 `abi-entry` link check (worker alias owners and the shape of every relocation against one), owned by the
+/// W13-C shard xa-xao-abi-entry-verify-links; returns the first diagnostic or nil.
+pub fn xal_verify_abi_rels(iobjs: Vec<XalIdxobjpair>, is_a64: bool) -> Val {
+    xa_xao_abi_entry_verify_links(iobjs, is_a64)
+}
+
 /// Verify !unique contract consistency for every object's external relocations.
 pub fn xal_verify_uniq_links_loop(iobjs: Vec<XalIdxobjpair>, all_uexp: XalOwnermaskmap) -> Val {
     if iobjs.is_none() {
@@ -3622,7 +3628,10 @@ pub fn xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: String
                         xal_check_dup_syms(iobjs),
                         || al_or(
                             xal_verify_uniq_links(iobjs),
-                            || al_or(xal_verify_borrow_links(iobjs), || xal_verify_cap_links(iobjs))
+                            || al_or(
+                                xal_verify_abi_rels(iobjs, is_a64),
+                                || al_or(xal_verify_borrow_links(iobjs), || xal_verify_cap_links(iobjs))
+                            )
                         )
                     )
                 ),

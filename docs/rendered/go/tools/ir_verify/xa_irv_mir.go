@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -189,6 +189,105 @@ func alNarrow[T any](x any) T {
 		if f, ok := x.(float64); ok { return any(&f).(T) }
 	}
 	return x.(T)
+}
+
+// `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
+// `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
+func xavMirDumpRootInfo(root any) any {
+	id := xavAirId(root)
+	if alEqual(id, "xa-air-mir-dump") {
+		return []any{"x64", 1}
+	} else if alEqual(id, "xa-air-mir-dump-v2") {
+		return []any{"x64", 2}
+	} else if alEqual(id, "xa-air-a64-mir-dump") {
+		return []any{"a64", 1}
+	} else if alEqual(id, "xa-air-a64-mir-dump-v2") {
+		return []any{"a64", 2}
+	} else {
+		return nil
+	}
+}
+
+// True for a function entry's evidence element `(ev 1 SECTION ...)` (Section 5.5 of the W13 design).
+func xavMirEvElemP(x any) bool {
+	return (pairp(x) &&
+		(xavListLen(x) >= 2) &&
+		alEqual(xavAirId(alHead(x)), "ev") &&
+		alEqual(nth(1, x), 1))
+}
+
+// MIR function entry without its evidence element: a 7-element entry ending in `(ev ...)` keeps its first six
+// elements (models that do not read the evidence see a `-v1` entry); any other entry is returned unchanged.
+func xavMirDumpStripEv(fe any) any {
+	if (pairp(fe) && (xavListLen(fe) == 7) && alTruthy(xavMirEvElemP(nth(6, fe)))) {
+		return []any{nth(0, fe), nth(1, fe), nth(2, fe), nth(3, fe), nth(4, fe), nth(5, fe)}
+	} else {
+		return fe
+	}
+}
+
+// Every entry of a MIR function list with its evidence element stripped (xav-mir-dump-strip-ev); a dotted or empty
+// list is returned as is so the callers' shape checks still see it.
+func xavMirDumpStripEvFns(fents any) any {
+	if (pairp(fents) && (xavListLen(fents) >= 0)) {
+		return xavMirDumpStripEvLoop(fents, nil)
+	} else {
+		return fents
+	}
+}
+
+// Tail loop of xav-mir-dump-strip-ev-fns over a proper entry list.
+// local
+func xavMirDumpStripEvLoop(fents any, acc any) any {
+	if pairp(fents) {
+		return xavMirDumpStripEvLoop(alTail(fents), alCons(xavMirDumpStripEv(alHead(fents)), acc))
+	} else {
+		return reverse(acc)
+	}
+}
+
+// First diagnostic for an entry of a `-v2` dump (`version` 2) that lacks the evidence element, or nil; `-v1` dumps
+// carry none and always pass.
+func xavMirDumpEvErr(version any, fents any) *string {
+	if (!(alEqual(version, 2))) {
+		return nil
+	} else if (!pairp(fents)) {
+		return nil
+	} else if (!(pairp(alHead(fents)) &&
+		(xavListLen(alHead(fents)) == 7) &&
+		alTruthy(xavMirEvElemP(nth(6, alHead(fents)))))) {
+		return alCat("-v2 MIR dump entry lacks its (ev 1 ...) evidence element: ", func() any { if (pairp(alHead(fents)) && stringp(alHead(alHead(fents)))) { return alHead(alHead(fents)) }; return "?" }())
+	} else {
+		return xavMirDumpEvErr(version, alTail(fents))
+	}
+}
+
+// `(arch version)` (xav-mir-dump-root-info) of dump form `form` when its root is a `-v1` or `-v2` root of `arch`
+// ("x64" or "a64"), else nil.
+func xavMirDumpRootOf(form any, arch string) any {
+	ri := func() any { if pairp(form) { return xavMirDumpRootInfo(alHead(form)) }; return nil }()
+	if (pairp(ri) && alEqual(alHead(ri), arch)) {
+		return ri
+	} else {
+		return nil
+	}
+}
+
+// True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
+// `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+func xavMirDumpLenOkP(ri any, form any) bool {
+	n := xavListLen(form)
+	return ((n == 5) || (pairp(ri) && alEqual(nth(1, ri), 2) && (n == 6)))
+}
+
+// `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
+func xavMirDumpFormEvErr(form any, arch string) *string {
+	ri := xavMirDumpRootOf(form, arch)
+	if pairp(ri) {
+		return xavMirDumpEvErr(nth(1, ri), nth(4, form))
+	} else {
+		panic("non-exhaustive")
+	}
 }
 
 // True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides

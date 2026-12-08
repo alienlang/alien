@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 218 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -125,6 +125,17 @@ pub fn xa_op_id_bad(op: String) -> i64 {
     panic!("{}", concat("Unknown IR opcode: ", op));
 }
 
+/// True for the twelve x86-64 MIR opcodes 215..226 reserved for Wave 13 track D (FMA negate, int dot, FP16); the
+/// name table maps their mnemonics, but no encoder, sizer or GAS printer accepts them until W13-D lands.
+pub fn xa_x64_mir_w13_reserved_p(op: Val) -> bool {
+    (numberp(op) && ((op >= 215) && (op <= 226)))
+}
+
+/// Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
+pub fn xa_x64_mir_w13_reserved_err(op: Val) -> Val {
+    panic!("{}", concat("Unsupported x86-64 MIR opcode (reserved for W13-D): ", op.to_string()));
+}
+
 /// Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 pub fn xa_op_id_a(op: String) -> i64 {
     if (op == "add-ri") {
@@ -180,6 +191,8 @@ pub fn xa_op_id_c(op: String) -> i64 {
         116
     } else if (op == "cvtsd2ss-xx") {
         117
+    } else if (op == "cmpps-xxi") {
+        223
     } else {
         xa_op_id_bad(op)
     }
@@ -349,6 +362,18 @@ pub fn xa_op_id_p(op: String) -> i64 {
         157
     } else if (op == "pxor-xx") {
         168
+    } else if (op == "pmaddwd-xx") {
+        217
+    } else if (op == "punpcklbw-xx") {
+        218
+    } else if (op == "punpckhbw-xx") {
+        219
+    } else if (op == "psraw-xi") {
+        220
+    } else if (op == "packssdw-xx") {
+        222
+    } else if (op == "pandn-xx") {
+        224
     } else {
         xa_op_id_bad(op)
     }
@@ -394,6 +419,8 @@ pub fn xa_op_id_s(op: String) -> i64 {
         159
     } else if (op == "sha256msg2-xx") {
         160
+    } else if (op == "shufps-xxi") {
+        221
     } else {
         xa_op_id_bad(op)
     }
@@ -427,6 +454,14 @@ pub fn xa_op_id_v(op: String) -> i64 {
         213
     } else if (op == "vsqrtpd-yy") {
         214
+    } else if (op == "vfnmadd231sd-xxx") {
+        215
+    } else if (op == "vfnmadd231ss-xxx") {
+        216
+    } else if (op == "vcvtph2ps-xx") {
+        225
+    } else if (op == "vcvtps2ph-xxi") {
+        226
     } else {
         xa_op_id_v2(op)
     }
@@ -4489,6 +4524,9 @@ fn xa_gas_inst_high(op: Val, ins: Val) -> Val {
         }
         210 | 211 => {
             xa_gas_vsib(ins)
+        }
+        215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
+            xa_x64_mir_w13_reserved_err(op)
         }
         191 => {
             if pairp(tail(ins)) {

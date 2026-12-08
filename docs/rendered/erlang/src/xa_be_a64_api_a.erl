@@ -188,6 +188,7 @@ xa_be_a64_trim_frame(IrList, Fr) ->
     OldTot = xa_be_a64_fr_tot_below(Fr),
     case (al_truthy(xa_be_a64_fr_frameless_p(Fr)) orelse
         (xa_be_a64_fr_alloca_base(Fr) < 0) orelse
+        (xa_be_a64_fr_tier2_out_bytes(Fr) > 0) orelse
         (PosProf =:= nil orelse PosProf =:= []) orelse
         (OldTot > 4095)) of
         true -> IrList;
@@ -1479,25 +1480,28 @@ xa_be_a64_rcs_can_strip_frame_p(Xs, SeenPro) ->
         true -> SeenPro;
         false ->
             Ins = al_car(Xs),
-            case (Ins =:= ['cmp-sp', 31, 16]) of
-                true -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
-                false -> case ((not al_truthy(SeenPro)) andalso
-                    (Ins =:= ['stp-pre', 29, 30, 31, -2]) andalso
-                    al_pairp(al_cdr(Xs)) andalso
-                    (al_nth(1, Xs) =:= ['mov-rr', 29, 31])) of
-                    true -> AfterSp = xa_be_a64_rcs_skip_subsp(al_cdr(al_cdr(Xs))),
-                    case ((is_list(AfterSp) andalso AfterSp =/= []) andalso (al_car(AfterSp) =:= ['stur-x', 31, 29, -8])) of
-                        true -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(AfterSp), true);
-                        false -> nil
-                    end;
-                    false -> case (al_truthy(SeenPro) andalso
-                        (Ins =:= ['mov-rr', 31, 29]) andalso
+            case ((not al_truthy(SeenPro)) andalso al_truthy(xa_be_a64_tier2_in_p(Xs))) of
+                true -> nil;
+                false -> case (Ins =:= ['cmp-sp', 31, 16]) of
+                    true -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
+                    false -> case ((not al_truthy(SeenPro)) andalso
+                        (Ins =:= ['stp-pre', 29, 30, 31, -2]) andalso
                         al_pairp(al_cdr(Xs)) andalso
-                        (al_nth(1, Xs) =:= ['ldp-post', 29, 30, 31, 2])) of
-                        true -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(al_cdr(Xs)), true);
-                        false -> case al_truthy(xa_be_a64_rcs_uses_fp_sp_lr_p(Ins)) of
-                            true -> nil;
-                            false -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
+                        (al_nth(1, Xs) =:= ['mov-rr', 29, 31])) of
+                        true -> AfterSp = xa_be_a64_rcs_skip_subsp(al_cdr(al_cdr(Xs))),
+                        case ((is_list(AfterSp) andalso AfterSp =/= []) andalso (al_car(AfterSp) =:= ['stur-x', 31, 29, -8])) of
+                            true -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(AfterSp), true);
+                            false -> nil
+                        end;
+                        false -> case (al_truthy(SeenPro) andalso
+                            (Ins =:= ['mov-rr', 31, 29]) andalso
+                            al_pairp(al_cdr(Xs)) andalso
+                            (al_nth(1, Xs) =:= ['ldp-post', 29, 30, 31, 2])) of
+                            true -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(al_cdr(Xs)), true);
+                            false -> case al_truthy(xa_be_a64_rcs_uses_fp_sp_lr_p(Ins)) of
+                                true -> nil;
+                                false -> xa_be_a64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
+                            end
                         end
                     end
                 end

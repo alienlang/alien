@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 103 fns, 0 structs | 13 effectful]
+// [Alien pure view (js) | 111 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -3012,6 +3012,268 @@ function xavBlockSuccs(b, nb, bmap, imap, llist, l2b, fnName) {
     } else {
       return [fall, null, null];
     }
+  }
+}
+
+/**
+ * Rows `(KEY PRED (add EDGE ...) (remove EDGE ...))`: KEY an AIR-L op or terminator, or `(fn KIND)` for a
+ * function-level emission owned by no occurrence; PRED names the backend predicate under which the row applies.
+ */
+/** @returns {readonly unknown[]} */
+function xavX64LowerEdges() {
+  return [
+    ["l.sdiv", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+    ["l.udiv", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+    ["l.srem", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+    ["l.urem", sym("always"), [sym("add"), [sym("call"), "rt_div_zero"]], [sym("remove")]],
+    ["l.alloc", sym("always"), [sym("add"), [sym("call"), "rt_alloc"]], [sym("remove")]],
+    [
+      "l.alloc.fill",
+      sym("always"),
+      [sym("add"), [sym("call"), "rt_alloc"], [sym("call"), "rt_rem_slot"]],
+      [sym("remove")]
+    ],
+    ["l.store.wb", sym("always"), [sym("add"), [sym("call"), "rt_rem_slot"]], [sym("remove")]],
+    [
+      "h.clo.new",
+      sym("always"),
+      [sym("add"), [sym("call"), "rt_alloc_clo"], [sym("call"), "rt_rem_slot"]],
+      [sym("remove")]
+    ],
+    ["call.clo", sym("always"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+    ["h.mv.call", sym("always"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+    ["h.arena.enter", sym("always"), [sym("add"), [sym("call"), "rt_arena_enter"]], [sym("remove")]],
+    ["h.arena.exit", sym("one-value"), [sym("add"), [sym("call"), "rt_arena_exit"]], [sym("remove")]],
+    [
+      "h.arena.exit",
+      sym("multi-value"),
+      [sym("add"), [sym("call"), "rt_arena_exit_mv"]],
+      [sym("remove")]
+    ],
+    ["h.catch.enter", sym("always"), [sym("add"), [sym("call"), "rt_err_catch_depth"]], [sym("remove")]],
+    [
+      "call.rt",
+      sym("rt-in-nursery-1x1"),
+      [sym("add")],
+      [sym("remove"), [sym("call"), "rt_w1d_in_nursery"]]
+    ],
+    [
+      "call.rt",
+      sym("rt-vec-writable-1x1"),
+      [sym("add")],
+      [sym("remove"), [sym("call"), "rt_w1d_vec_writable"]]
+    ],
+    [
+      "br",
+      sym("fused-writable-probe"),
+      [sym("add")],
+      [sym("remove"), [sym("call"), "rt_w1d_in_nursery"], [sym("call"), "rt_w1d_vec_writable"]]
+    ],
+    ["tailcall.clo", sym("unguarded"), [sym("add"), [sym("call"), "rt_call_clo"]], [sym("remove")]],
+    [
+      "tailcall.clo",
+      sym("guarded"),
+      [
+        sym("add"),
+        [sym("call"), "rt_call_clo"],
+        [sym("tail"), "rt_tail_guard"],
+        [sym("call"), "rt_tail_guard_chk"]
+      ],
+      [sym("remove")]
+    ],
+    ["tailcall", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+    [
+      "tailcall",
+      sym("guarded"),
+      [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+      [sym("remove"), [sym("tail"), "F"]]
+    ],
+    ["tailcall.u", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+    [
+      "tailcall.u",
+      sym("guarded"),
+      [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+      [sym("remove"), [sym("tail"), "F"]]
+    ],
+    ["tailcall.rt", sym("self-unguarded"), [sym("add")], [sym("remove"), [sym("tail"), "F"]]],
+    [
+      "tailcall.rt",
+      sym("guarded"),
+      [sym("add"), [sym("addr"), "F"], [sym("tail"), "rt_tail_guard"]],
+      [sym("remove"), [sym("tail"), "F"]]
+    ],
+    [
+      "tailcall.rt",
+      sym("variadic"),
+      [sym("add"), [sym("call"), "F"], [sym("call"), "rt_tail_guard_chk"]],
+      [sym("remove"), [sym("tail"), "F"]]
+    ],
+    ["trap", sym("type"), [sym("add"), [sym("call"), "rt_err_type"]], [sym("remove")]],
+    ["trap", sym("pair"), [sym("add"), [sym("call"), "rt_err_pair"]], [sym("remove")]],
+    ["trap", sym("int"), [sym("add"), [sym("call"), "rt_err_not_num"]], [sym("remove")]],
+    ["trap", sym("i64"), [sym("add"), [sym("call"), "rt_err_i64_val"]], [sym("remove")]],
+    ["trap", sym("bounds"), [sym("add"), [sym("call"), "rt_prim_oob"]], [sym("remove")]],
+    ["trap", sym("arity"), [sym("add"), [sym("call"), "rt_err_arity"]], [sym("remove")]],
+    ["trap", sym("overflow"), [sym("add"), [sym("call"), "rt_err_i64raw_ovf"]], [sym("remove")]],
+    ["trap", sym("cap"), [sym("add"), [sym("call"), "rt_sb_cap_err"]], [sym("remove")]],
+    ["trap", sym("stack"), [sym("add"), [sym("call"), "rt_sb_stack_err"]], [sym("remove")]],
+    ["trap", sym("fuel"), [sym("add"), [sym("call"), "rt_sandbox_fuel_err"]], [sym("remove")]],
+    ["trap", sym("oom"), [sym("add"), [sym("call"), "rt_gc_oom"]], [sym("remove")]],
+    ["trap", sym("user"), [sym("add"), [sym("call"), "rt_b_error"]], [sym("remove")]],
+    ["unreachable", sym("always"), [sym("add"), [sym("call"), "rt_err_type"]], [sym("remove")]],
+    ["h.catch-ret", sym("values-0-1"), [sym("add"), [sym("tail"), "rt_unwind_return"]], [sym("remove")]],
+    [
+      "h.catch-ret",
+      sym("values-n"),
+      [sym("add"), [sym("cjmp"), "rt_unwind_return"], [sym("call"), "rt_arena_unwind_to"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("prologue")],
+      sym("stack-guard"),
+      [sym("add"), [sym("cjmp"), "rt_sb_stack_err"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("prologue")],
+      sym("frame-above-i32"),
+      [sym("add"), [sym("tail"), "rt_sb_stack_err"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("prologue")],
+      sym("sandbox-fuel"),
+      [sym("add"), [sym("cjmp"), "rt_sandbox_fuel_err"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("loop-header")],
+      sym("sandbox-fuel-frameless"),
+      [sym("add"), [sym("cjmp"), "rt_sandbox_fuel_err"]],
+      [sym("remove")]
+    ],
+    [
+      [sym("fn"), sym("loop-header")],
+      sym("sandbox-fuel-framed"),
+      [sym("add"), [sym("call"), "rt_sandbox_fuel_err"]],
+      [sym("remove")]
+    ]
+  ];
+}
+
+/**
+ * Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
+ * `nhr` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
+ */
+/** @returns {readonly unknown[]} */
+function xavX64LowerEdgeNonEdges() {
+  return [
+    "rt_sigaction",
+    "rt_err_",
+    "rt_arena_",
+    "rt_fatal_str",
+    "rt_prim_oob_val",
+    "rt_map_get_str_range",
+    "rt_ffi_memset",
+    "rt_equal_bool",
+    "rt_b_recv_stash_put",
+    "rt_b_map_has_sym_raw",
+    "rt_b_map_has_raw",
+    "rt_b_map_has",
+    "rt_b_map_get_sym_raw",
+    "rt_b_map_get_raw",
+    "rt_b_map_get",
+    "rt_b_fx_sub",
+    "rt_b_fx_mul",
+    "rt_b_fx_mod",
+    "rt_b_fx_div",
+    "rt_b_fx_add",
+    "rt_b_equal",
+    "rt_w1d_strbuf_writable",
+    "rt_w2s_jit_init_freeze"
+  ];
+}
+
+/** RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges. */
+/** @returns {readonly unknown[]} */
+function xavX64LowerEdgeDataSyms() {
+  return ["rt_has_fsgsbase", "rt_has_avx2_fma"];
+}
+
+/** True for a well-formed edge `(KIND CALLEE)` of the lowering edge table. */
+// local
+/** @returns {boolean} */
+function xavX64EdgeOkP(e) {
+  return (
+    pairp(e) &&
+    (
+      al_bool((xavListLen(e) === 2n)) &&
+      (
+        stringp(nth(1n, e)) &&
+        (
+          al_eq(head(e), sym("call")) ||
+          (al_eq(head(e), sym("tail")) || (al_eq(head(e), sym("cjmp")) || al_eq(head(e), sym("addr"))))
+        )
+      )
+    )
+  );
+}
+
+/** True when every element of `es` is a well-formed edge. */
+// local
+/** @returns {boolean} */
+function xavX64EdgesOkP(es) {
+  if ((es === null)) {
+    return true;
+  } else if (al_truthy(xavX64EdgeOkP(head(es)))) {
+    return xavX64EdgesOkP(tail(es));
+  } else {
+    return null;
+  }
+}
+
+/** First malformed row of the lowering edge table as a diagnostic, or "" when every row is well formed. */
+/** @param {readonly unknown[]} rows @returns {string} */
+function xavX64LowerEdgesErr(rows) {
+  if ((rows === null)) {
+    return "";
+  } else {
+    const r = head(rows);
+    if ((pairp(r) &&
+      (xavListLen(r) === 4n) &&
+      (stringp(nth(0n, r)) || pairp(nth(0n, r))) &&
+      symbolp(nth(1n, r)) &&
+      pairp(nth(2n, r)) &&
+      al_eq(head(nth(2n, r)), sym("add")) &&
+      al_truthy(xavX64EdgesOkP(tail(nth(2n, r)))) &&
+      pairp(nth(3n, r)) &&
+      al_eq(head(nth(3n, r)), sym("remove")) &&
+      al_truthy(xavX64EdgesOkP(tail(nth(3n, r)))) &&
+      (pairp(tail(nth(2n, r))) || pairp(tail(nth(3n, r)))))) {
+      return xavX64LowerEdgesErr(tail(rows));
+    } else {
+      return ("malformed x86-64 lowering edge row: " + al_str(r));
+    }
+  }
+}
+
+/** Callee names of every edge in `es` onto `acc`. */
+// local
+function xavX64EdgeNames(es, acc) {
+  if ((es === null)) {
+    return acc;
+  } else {
+    return xavX64EdgeNames(tail(es), cons(nth(1n, head(es)), acc));
+  }
+}
+
+/** Every runtime name the table accounts for (row add / remove callees, non-edges, data symbols), for the static scan. */
+/** @param {readonly unknown[]} rows @returns {readonly unknown[]} */
+function xavX64LowerEdgeNames(rows, acc) {
+  if ((rows === null)) {
+    return append(acc, xavX64LowerEdgeNonEdges(), xavX64LowerEdgeDataSyms());
+  } else {
+    return xavX64LowerEdgeNames(tail(rows), xavX64EdgeNames(tail(nth(2n, head(rows))), xavX64EdgeNames(tail(nth(3n, head(rows))), acc)));
   }
 }
 

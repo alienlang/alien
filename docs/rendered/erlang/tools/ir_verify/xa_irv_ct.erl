@@ -2865,18 +2865,24 @@ xcb_read_dump(Path) ->
     end.
 
 %% Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
-%% (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
+%% (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model. A
+%% `-v2` root (xav-mir-dump-root-info) must carry the evidence element on every entry, which is then stripped.
 xcb_split_dump(Form) ->
+    Ri = case (is_list(Form) andalso Form =/= []) of
+        true -> xav_mir_dump_root_info(al_car(Form));
+        false -> nil
+    end,
     case (not (is_list(Form) andalso Form =/= [])) of
         true -> {values, nil, nil, nil, "dump root must be a list", "x64"};
         false -> case (xav_air_id(al_car(Form)) =:= "air-module") of
             true -> {values, true, Form, nil, nil, "x64"};
-            false -> case ((xav_air_id(al_car(Form)) =:= "xa-air-mir-dump") andalso (xav_list_len(Form) =:= 5)) of
-                true -> {values, true, al_nth(3, Form), al_nth(4, Form), nil, "x64"};
-                false -> case ((xav_air_id(al_car(Form)) =:= "xa-air-a64-mir-dump") andalso (xav_list_len(Form) =:= 5)) of
-                    true -> {values, true, al_nth(3, Form), al_nth(4, Form), nil, "a64"};
-                    false -> {values, nil, nil, nil, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64"}
-                end
+            false -> case ((is_list(Ri) andalso Ri =/= []) andalso al_truthy(xav_mir_dump_len_ok_p(Ri, Form))) of
+                true -> Ee = xav_mir_dump_ev_err(al_nth(1, Ri), al_nth(4, Form)),
+                case (Ee =:= nil orelse Ee =:= []) of
+                    true -> {values, true, al_nth(3, Form), xav_mir_dump_strip_ev_fns(al_nth(4, Form)), nil, al_nth(0, Ri)};
+                    false -> {values, nil, nil, nil, Ee, al_nth(0, Ri)}
+                end;
+                false -> {values, nil, nil, nil, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64"}
             end
         end
     end.

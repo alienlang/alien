@@ -1126,6 +1126,11 @@
     ((equal name "__xa_future") (list 1 "rt_b_future" "rt_clo_future"))
     (t nil)))
 
+;; Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
+;; runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
+(def xa-w13-fp-builtin-reserved-p (nm) -> bool
+  (or (equal nm "f64-fma") (equal nm "f32-fma") (equal nm "f16-bits->f32") (equal nm "f32->f16-bits")))
+
 ;; First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 (def xa-builtin-info (name)
   (if (fx= (len name) 0)

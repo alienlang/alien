@@ -3,6 +3,62 @@
 ;;; Section 9: AIR-Lowered x86-64 MIR CFG & R1-R4 Frame/GC-Root Verifier
 ;;; ============================================================================
 
+;; `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
+;; `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
+(def xav-mir-dump-root-info (root) -> any
+  (let ((id (xav-air-id root)))
+    (cond
+      ((equal id "xa-air-mir-dump") (list "x64" 1))
+      ((equal id "xa-air-mir-dump-v2") (list "x64" 2))
+      ((equal id "xa-air-a64-mir-dump") (list "a64" 1))
+      ((equal id "xa-air-a64-mir-dump-v2") (list "a64" 2))
+      (t nil))))
+
+;; True for a function entry's evidence element `(ev 1 SECTION ...)` (Section 5.5 of the W13 design).
+(def xav-mir-ev-elem-p (x) -> bool
+  (and (pairp x) (fx>= (xav-list-len x) 2) (equal (xav-air-id (car x)) "ev") (equal (nth 1 x) 1)))
+
+;; MIR function entry without its evidence element: a 7-element entry ending in `(ev ...)` keeps its first six
+;; elements (models that do not read the evidence see a `-v1` entry); any other entry is returned unchanged.
+(def xav-mir-dump-strip-ev (fe) -> any
+  (if (and (pairp fe) (fx= (xav-list-len fe) 7) (xav-mir-ev-elem-p (nth 6 fe)))
+    (list (nth 0 fe) (nth 1 fe) (nth 2 fe) (nth 3 fe) (nth 4 fe) (nth 5 fe))
+    fe))
+
+;; Every entry of a MIR function list with its evidence element stripped (xav-mir-dump-strip-ev); a dotted or empty
+;; list is returned as is so the callers' shape checks still see it.
+(def xav-mir-dump-strip-ev-fns (fents) -> any
+  (if (and (pairp fents) (fx>= (xav-list-len fents) 0)) (xav-mir-dump-strip-ev-loop fents nil) fents))
+
+;; Tail loop of xav-mir-dump-strip-ev-fns over a proper entry list.
+(def- xav-mir-dump-strip-ev-loop (fents acc)
+  (if (pairp fents) (xav-mir-dump-strip-ev-loop (cdr fents) (cons (xav-mir-dump-strip-ev (car fents)) acc)) (reverse acc)))
+
+;; First diagnostic for an entry of a `-v2` dump (`version` 2) that lacks the evidence element, or nil; `-v1` dumps
+;; carry none and always pass.
+(def xav-mir-dump-ev-err (version fents) -> (? str)
+  (cond
+    ((not (equal version 2)) nil)
+    ((not (pairp fents)) nil)
+    ((not (and (pairp (car fents)) (fx= (xav-list-len (car fents)) 7) (xav-mir-ev-elem-p (nth 6 (car fents)))))
+     (cat "-v2 MIR dump entry lacks its (ev 1 ...) evidence element: "
+          (if (and (pairp (car fents)) (stringp (car (car fents)))) (car (car fents)) "?")))
+    (t (xav-mir-dump-ev-err version (cdr fents)))))
+
+;; `(arch version)` (xav-mir-dump-root-info) of dump form `form` when its root is a `-v1` or `-v2` root of `arch`
+;; ("x64" or "a64"), else nil.
+(def xav-mir-dump-root-of (form (arch str)) -> any
+  (let ((ri (if (pairp form) (xav-mir-dump-root-info (car form)) nil))) (if (and (pairp ri) (equal (car ri) arch)) ri nil)))
+
+;; True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
+;; `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+(def xav-mir-dump-len-ok-p (ri form) -> bool
+  (let ((n (xav-list-len form))) (or (fx= n 5) (and (pairp ri) (equal (nth 1 ri) 2) (fx= n 6)))))
+
+;; `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
+(def xav-mir-dump-form-ev-err (form (arch str)) -> (? str)
+  (let ((ri (xav-mir-dump-root-of form arch))) (if (pairp ri) (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form)) nil)))
+
 ;; True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 ;; `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the
 ;; trampoline dot-labels `.Lm4b_*`, `.Lrt_*` and `.Lxa_*`, the C `main` wrapper and JIT veneer labels `.Lx64_*`

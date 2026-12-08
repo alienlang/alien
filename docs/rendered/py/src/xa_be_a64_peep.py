@@ -688,6 +688,7 @@ def xa_be_a64_elide_pure_leaf_frame(ir, no_tc_p, noguard_p, counted_p, has_fp):
         al_truthy(noguard_p) and
         (not al_truthy(counted_p)) and
         (not al_truthy(has_fp)) and
+        (not al_truthy(xa_be_a64_tier2_in_p(ir))) and
         al_truthy(xa_be_a64_pure_leaf_scan(ir, 0))):
         return xa_be_a64_pure_leaf_strip(ir, None)
     else:

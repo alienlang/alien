@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 186 fns, 0 structs | 19 effectful]
+// [Alien pure view (ts) | 187 fns, 0 structs | 19 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2594,7 +2594,13 @@ export function xaAirM4bStage1UserMtOpts(forms: unknown, capsStr: unknown, shk: 
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const sb = xaCmodSandboxP(cmod0);
   const verifyP = (al_truthy(sb) ? sb : al_bool((!(xaCmodCaps(cmod0) === null))));
-  const parP = (al_bool((sb === null)) && (al_bool((verifyP === null)) && al_bool((nF0 >= 160n))));
+  const parP = (
+    al_bool((sb === null)) &&
+    (
+      al_bool((verifyP === null)) &&
+      (al_bool((nF0 >= 160n)) && al_bool((xaAirWproofModuleProposalsP(cmod0) === null)))
+    )
+  );
   const resPr = (
     al_truthy(parP)
       ? (() => {
@@ -3470,9 +3476,10 @@ export function xaAirM4bFinishHmodPar(cmod0: unknown, topFn: unknown, prof: unkn
   const fnLblMap = xaAirRegLiftedLamsLoop(hfuncs, fnLblMap0, 0n);
   const cmod0b = xaAirEmitLamClos(hfuncs, fnLblMap, topFn, cmod0);
   const dataMap = xaAirBuildDataMapLoop(modData, new Map());
-  const dataKinds = xaAirH2lBuildDataKinds(modData, new Map());
+  const wcr = xaAirWproofCertifyFns(hfuncs, xaAirH2lBuildDataKinds(modData, new Map()));
+  const dataKinds = tail(wcr);
   const cmodp = xaAirPreinternDataLoop(modData, cmod0b);
-  const fSp = xaAirSplitTopFn(hfuncs, topFn, xaCmodXcmfuns(cmodp), null, null);
+  const fSp = xaAirSplitTopFn(head(wcr), topFn, xaCmodXcmfuns(cmodp), null, null);
   const uHfns = head(fSp);
   const topHfns = tail(fSp);
   const hjit = xaAirM4bHfuncsJitP(hfuncs);
@@ -3814,7 +3821,8 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
   const sb = xaCmodSandboxP(cmod0);
   const noInl = xaAirM4bNoInlineP(cmod0, prof);
   const inlineP = (al_truthy(xaCmodO2P(cmod0)) ? (al_bool((noInl === null)) && al_bool((sb === null))) : null);
-  const parFusedP = (al_bool((sb === null)) && al_bool((nF0 >= 64n)));
+  const wpP = ((sb === null) ? ((nF0 >= 64n) ? xaAirWproofModuleProposalsP(cmod0) : null) : null);
+  const parFusedP = (al_bool((sb === null)) && (al_bool((nF0 >= 64n)) && al_bool((wpP === null))));
   if (al_truthy(parFusedP)) {
     const sr = xaAirLScanCmod(cmod0, topFn, null);
     const fnLblMap0 = xaAirAddScanDefLbls(sr, xaAirBuildFnLblMap(cmod0, topFn));
@@ -3952,12 +3960,25 @@ export function xaCompileAirM4bCmodElfPlan(cmod0: unknown, prof: unknown, chk: u
         return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
       }
     }
+  } else if (al_truthy(wpP)) {
+    return xaAirM4bWproofRoute(cmod0, topFn, prof, chk);
   } else {
     const _c = xaAirRunDeferredChk(chk);
     const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
     const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
     return xaAirM4bFinishHmod(cmod0, topFn, prof, inlineP, noInl, hmod);
   }
+}
+
+/**
+ * Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
+ * chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
+ */
+export function xaAirM4bWproofRoute(cmod: unknown, topFn: unknown, prof: unknown, chk: unknown): unknown {
+  const sr = xaAirLScanCmod(cmod, topFn, null);
+  const sigs = (al_truthy(xaAirErrP(sr)) ? (() => { throw new Error(tail(sr)); })() : nth(0n, tail(sr)));
+  const hd = xaAirM4bLowerDefsPar(nth(1n, tail(sr)), sigs, topFn, xaAirLCmodPureCloP(cmod, true));
+  return xaAirM4bFinishHmodPar(cmod, topFn, prof, head(hd), tail(hd), chk);
 }
 
 /** Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data. */

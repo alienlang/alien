@@ -2064,9 +2064,10 @@
                   (values (if (null ie) je ie) cl1 dup1 nil)
                   (xav-amir-pre-fns (cdr fents) cl1 own1 dup1 (cons ll lls)))))))))))
 
-;; Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it, fused with the
-;; MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or the diagnostic
-;; for a wrong element count or a malformed MIR function entry / instruction stream, dup-err nil or the first label
+;; Structural pre-check of an (xa-air-mir-dump[-v2] mode air-h air-l mir-fns [rt-air]) form before any pass reads it,
+;; fused with the MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or
+;; the diagnostic for a wrong element count (5, or 6 for `-v2`), a `-v2` entry without its evidence element, or a
+;; malformed MIR function entry / instruction stream, dup-err nil or the first label
 ;; defined twice (xav-amir-dup-jtbl-fns records every metadata jump table first; a dotted function list, which
 ;; xav-verify-air-form-rt rejects before any duplicate is reported, skips it). Every label of a dump must name
 ;; exactly one place: the direct ELF assembler keeps one label table for the whole program and lets a later definition
@@ -2074,16 +2075,19 @@
 ;; words to code this verifier only checked elsewhere or never.
 (def xav-amir-dump-pre (form)
   (cond
-    ((not (fx= (xav-list-len form) 5))
-     (values "malformed xa-air-mir-dump (expected 5 elements)" (map) nil nil))
+    ((not (xav-mir-dump-len-ok-p (xav-mir-dump-root-of form "x64") form))
+     (values "malformed xa-air-mir-dump (expected 5 elements, or 6 for -v2)" (map) nil nil))
     ((and (null (nth 2 form)) (null (nth 3 form)) (null (nth 4 form)))
      (values "empty xa-air-mir-dump (no AIR or MIR input)" (map) nil nil))
+    ((not (null (xav-mir-dump-form-ev-err form "x64")))
+     (values (cat "[" (str (nth 1 form)) " MIR] " (str (xav-mir-dump-form-ev-err form "x64"))) (map) nil nil))
     (t
-     (bind (owners0 jerr) (if (fx< (xav-list-len (nth 4 form)) 0) (values (map) nil) (xav-amir-dup-jtbl-fns (nth 4 form) (map)))
-       (bind (e code-lbls dup-err llmaps) (xav-amir-pre-fns (nth 4 form) (map) owners0 jerr nil)
+     (bind (owners0 jerr) (if (fx< (xav-list-len (nth 4 form)) 0) (values (map) nil)
+                            (xav-amir-dup-jtbl-fns (xav-mir-dump-strip-ev-fns (nth 4 form)) (map)))
+       (bind (e code-lbls dup-err llmaps) (xav-amir-pre-fns (xav-mir-dump-strip-ev-fns (nth 4 form)) (map) owners0 jerr nil)
          (values (if (null e) nil (cat "[" (str (nth 1 form)) " MIR] " e)) code-lbls dup-err llmaps))))))
 
-;; Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+;; Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
 (def xav-verify-air-form-rt (form (rt-tbls list))
   (cond
     ((not (pairp form))
@@ -2091,14 +2095,14 @@
     ((equal (xav-air-id (car form)) "air-module")
      (bind (ok msg nf) (xav-air-verify-mod form)
        (values ok msg nf 0 0)))
-    ((equal (xav-air-id (car form)) "xa-air-mir-dump")
+    ((pairp (xav-mir-dump-root-of form "x64"))
      (bind (serr code-lbls dup-err llmaps) (xav-amir-dump-pre form)
        (if (not (null serr))
          (values nil serr 0 0 0)
          (let ((mode (nth 1 form))
                (hmod (nth 2 form))
                (lmod (nth 3 form))
-               (mir-fns (nth 4 form)))
+               (mir-fns (xav-mir-dump-strip-ev-fns (nth 4 form))))
            (bind (ok-h msg-h nf-h)
              (if (null hmod) (values t "OK" 0) (xav-air-verify-mod-opts hmod (null mir-fns)))
              (if (null ok-h)

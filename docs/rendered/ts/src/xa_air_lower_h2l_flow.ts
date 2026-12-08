@@ -4645,8 +4645,8 @@ export function xaAirH2lFnsLoop(fns: unknown, dataMap: unknown, acc: unknown): u
  * lowered functions.
  */
 export function xaAirH2lMod(hmod: unknown): unknown {
-  const dataMap = xaAirH2lBuildDataKinds(xaAirModData(hmod), new Map());
-  const fns1 = xaAirH2lFnsLoop(xaAirModFuncs(hmod), dataMap, null);
+  const wcr = xaAirWproofCertifyFns(xaAirModFuncs(hmod), xaAirH2lBuildDataKinds(xaAirModData(hmod), new Map()));
+  const fns1 = xaAirH2lFnsLoop(head(wcr), tail(wcr), null);
   const privP = xaAirVHasAttrP(xaAirModAttrs(hmod), "privileged");
   const fns = xaAirLFixEffectsOpts(fns1, privP);
   return xaAirOk(xaAirMkMod(xaAirModName(hmod), xaAirModData(hmod), fns, xaAirModAttrs(hmod)));

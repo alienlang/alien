@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 89 fns, 0 structs | 26 effectful]
+# [Alien pure view (python) | 90 fns, 0 structs | 26 effectful]
 # effects: sys-exec=1, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -5413,6 +5413,25 @@ def xav_st_shape_errors(rt_tbls: list[Any]) -> str | None:
         return "empty AIR/MIR dump was not rejected"
     elif (okv is None):
         return errv
+    else:
+        return xav_st_v2_dump_err(rt_tbls)
+
+# Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
+# form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
+# local
+def xav_st_v2_dump_err(rt_tbls: list[Any]) -> str | None:
+    c = head(xav_sh_unit_cases())
+    ent = ["xfn_p", nth(1, c), 80, True, nth(2, c), None]
+    eve = ["xfn_p", nth(1, c), 80, True, nth(2, c), None, [sym("ev"), 1, sym("sec")]]
+    good = [sym("xa-air-mir-dump-v2"), "v2", None, None, [eve], [sym("rt-air-v1")]]
+    bad = [sym("xa-air-mir-dump-v2"), "v2", None, None, [ent], [sym("rt-air-v1")]]
+    ok1, m1, _a1, _f1, _i1 = xav_verify_air_form_rt(good, rt_tbls)
+    ok2, m2, _a2, _f2, _i2 = xav_verify_air_form_rt(bad, rt_tbls)
+    if (ok1 is None):
+        return ("6-element -v2 x86-64 MIR dump was rejected: " + m1)
+    elif (al_truthy(ok2) or
+        (not al_truthy(xav_str_contains_p(m2, "lacks its (ev 1 ...) evidence element")))):
+        return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
     else:
         return None
 

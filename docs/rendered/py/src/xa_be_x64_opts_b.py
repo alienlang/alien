@@ -454,6 +454,7 @@ def xa_be_x64_trim_frame(ir_list, fr):
     top_used = xa_be_x64_fr_top_used(fr)
     if (al_truthy(xa_be_x64_fr_frameless_p(fr)) or
         (xa_be_x64_fr_alloca_base(fr) < 0) or
+        (xa_be_x64_fr_tier2_out_bytes(fr) > 0) or
         (pos_prof is None) or
         (top_used is None)):
         return ir_list
@@ -816,7 +817,9 @@ def xa_be_x64_rcs_can_strip_frame_p(xs, seen_pro):
     else:
         ins = head(xs)
         op = head(ins)
-        if al_equal(ins, [22, 4, 11]):
+        if ((not al_truthy(seen_pro)) and al_truthy(xa_be_x64_tier2_in_p(xs))):
+            return None
+        elif al_equal(ins, [22, 4, 11]):
             return xa_be_x64_rcs_can_strip_frame_p(tail(xs), seen_pro)
         elif ((not al_truthy(seen_pro)) and
             al_equal(ins, [18, 5]) and
@@ -3841,6 +3844,8 @@ def xa_be_x64_compact_raw_frame(ir, air_fn, fr, noguard_p, has_fp_get_p):
     if ((ir1 is None) or
         (not al_truthy(noguard_p)) or
         al_truthy(has_fp_get_p) or
+        (xa_be_x64_fr_tier2_out_bytes(fr) > 0) or
+        al_truthy(xa_be_x64_tier2_in_p(air_fn)) or
         al_truthy(xa_be_x64_fr_counted_p(fr)) or
         al_truthy(xa_be_x64_fr_frameless_p(fr)) or
         (not al_truthy(no_tc_p))):

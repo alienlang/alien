@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 116 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 118 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_parse_type/1, xa_air_parse_fact/1, xa_air_parse_facts_loop/2, xa_air_parse_param/1, xa_air_parse_params_loop/2, xa_air_check_dup_params_loop/2, xa_air_parse_rets_loop/2, xa_air_parse_effs_loop/2, xa_air_parse_caps_loop/2, xa_air_special_float_str/1, xa_air_parse_operand_f/1, xa_air_parse_simple_operand/1, xa_air_parse_blk_ref_args/2, xa_air_parse_blk_ref/1, xa_air_parse_operand/1, xa_air_clause_head_p/1, xa_air_reserved_attr_key_p/1, xa_air_attr_has_key_p/2, xa_air_split_tail_clauses_loop/2, xa_air_parse_clauses_loop/4, xa_air_parse_op_list_loop/2, xa_air_op_takes_type0_p/1, xa_air_op_takes_sym0_p/1, xa_air_op_takes_kind0_p/1, xa_air_type_form_p/1, xa_air_parse_type_arg0/1, xa_air_parse_sym_arg0/1, xa_air_guard_kind_p/1, xa_air_parse_kind_arg0/1, xa_air_parse_fact_arg/1, xa_air_parse_sw_key/1, xa_air_parse_sw_arm/1, xa_air_parse_sw_arms_loop/2, xa_air_grouped_sw_arm_elem_p/1, xa_air_all_sw_arms_p/1, xa_air_grouped_sw_arms_p/1, xa_air_default_clause_p/1, xa_air_operand_tag_hd_p/1, xa_air_parse_hcase_flat_loop/2, xa_air_parse_hcase_tail/1, xa_air_parse_typed0_and_rest/2, xa_air_parse_sym0_and_rest/2, xa_air_parse_tc_args/4, xa_air_parse_opt_width_op_p/1, xa_air_parse_op_args/2, xa_air_parse_dst_spec/1, xa_air_parse_dsts_loop/2, xa_air_single_typed_dst_p/1, xa_air_parse_dsts/1, xa_air_parse_inst/1, xa_air_parse_jump_term/1, xa_air_parse_br_term/1, xa_air_split_switch_flat/2, xa_air_parse_switch_term/1, xa_air_finish_term/3, xa_air_parse_term/1, xa_air_term_op_p/1, xa_air_parse_str_attrs_loop/2, xa_air_parse_blk_insts_loop/2, xa_air_parse_block/2, xa_air_reg_params_valtbl/5, xa_air_reg_dsts_valtbl/8, xa_air_reg_insts_valtbl/7, xa_air_parse_blocks_loop/7, xa_air_entry_attr_valid_p/1, xa_air_entry_aliases_ok_p/1, xa_air_parse_fn_attrs_loop/4, xa_air_parse_func/1, xa_air_v_byte_int_p/1, xa_air_v_byte_list_ok_p/1, xa_air_v_byte_vec_ok_loop/3, xa_air_v_byte_vec_ok_p/1, xa_air_v_data_payload_ok_p/2, xa_air_data_kind_valid_p/1, xa_air_parse_data/1, xa_air_parse_mod_items/4, xa_air_parse_mod/1, xa_air_parse_str/1, xa_air_fmt_type/1, xa_air_fmt_fact/1, xa_air_fmt_facts_loop/2, xa_air_fmt_param/1, xa_air_fmt_params_loop/2, xa_air_fmt_rets_loop/2, xa_air_fmt_imm_f/1, xa_air_fmt_simple_operand/1, xa_air_fmt_simple_op_list_loop/2, xa_air_fmt_blk_ref_list/1, xa_air_fmt_blk_ref_br/1, xa_air_fmt_sw_key/1, xa_air_fmt_sw_arm/1, xa_air_fmt_operand/1, xa_air_fmt_op_list_loop/2, xa_air_fmt_attr/1, xa_air_fmt_attrs_clauses/2, xa_air_fmt_tail_clauses/3, xa_air_fmt_dst/1, xa_air_fmt_dsts_loop/2, xa_air_fmt_dsts/1, xa_air_split_hcase_args/4, xa_air_fmt_hcase_parts/1, xa_air_fmt_call_str/2, xa_air_fmt_inst/1, xa_air_fmt_switch_arms/2, xa_air_fmt_term/1, xa_air_fmt_sym_list/2, xa_air_fmt_blk_insts/4, xa_air_fmt_block/2, xa_air_fmt_fn_blocks/4, xa_air_fmt_fn_extra_attrs/2, xa_air_fmt_fn_attrs/1, xa_air_fmt_fn_into/2, xa_air_print_fn/1, xa_air_fmt_mod_data/2, xa_air_fmt_mod_funcs/2, xa_air_print_mod/1]).
+-export([xa_air_parse_type/1, xa_air_parse_fact/1, xa_air_parse_facts_loop/2, xa_air_parse_param/1, xa_air_parse_params_loop/2, xa_air_check_dup_params_loop/2, xa_air_parse_rets_loop/2, xa_air_parse_effs_loop/2, xa_air_parse_caps_loop/2, xa_air_special_float_str/1, xa_air_parse_operand_f/1, xa_air_parse_simple_operand/1, xa_air_parse_blk_ref_args/2, xa_air_parse_blk_ref/1, xa_air_parse_operand/1, xa_air_clause_head_p/1, xa_air_reserved_clause_p/1, xa_air_reserved_fn_attr_p/1, xa_air_reserved_attr_key_p/1, xa_air_attr_has_key_p/2, xa_air_split_tail_clauses_loop/2, xa_air_parse_clauses_loop/4, xa_air_parse_op_list_loop/2, xa_air_op_takes_type0_p/1, xa_air_op_takes_sym0_p/1, xa_air_op_takes_kind0_p/1, xa_air_type_form_p/1, xa_air_parse_type_arg0/1, xa_air_parse_sym_arg0/1, xa_air_guard_kind_p/1, xa_air_parse_kind_arg0/1, xa_air_parse_fact_arg/1, xa_air_parse_sw_key/1, xa_air_parse_sw_arm/1, xa_air_parse_sw_arms_loop/2, xa_air_grouped_sw_arm_elem_p/1, xa_air_all_sw_arms_p/1, xa_air_grouped_sw_arms_p/1, xa_air_default_clause_p/1, xa_air_operand_tag_hd_p/1, xa_air_parse_hcase_flat_loop/2, xa_air_parse_hcase_tail/1, xa_air_parse_typed0_and_rest/2, xa_air_parse_sym0_and_rest/2, xa_air_parse_tc_args/4, xa_air_parse_opt_width_op_p/1, xa_air_parse_op_args/2, xa_air_parse_dst_spec/1, xa_air_parse_dsts_loop/2, xa_air_single_typed_dst_p/1, xa_air_parse_dsts/1, xa_air_parse_inst/1, xa_air_parse_jump_term/1, xa_air_parse_br_term/1, xa_air_split_switch_flat/2, xa_air_parse_switch_term/1, xa_air_finish_term/3, xa_air_parse_term/1, xa_air_term_op_p/1, xa_air_parse_str_attrs_loop/2, xa_air_parse_blk_insts_loop/2, xa_air_parse_block/2, xa_air_reg_params_valtbl/5, xa_air_reg_dsts_valtbl/8, xa_air_reg_insts_valtbl/7, xa_air_parse_blocks_loop/7, xa_air_entry_attr_valid_p/1, xa_air_entry_aliases_ok_p/1, xa_air_parse_fn_attrs_loop/4, xa_air_parse_func/1, xa_air_v_byte_int_p/1, xa_air_v_byte_list_ok_p/1, xa_air_v_byte_vec_ok_loop/3, xa_air_v_byte_vec_ok_p/1, xa_air_v_data_payload_ok_p/2, xa_air_data_kind_valid_p/1, xa_air_parse_data/1, xa_air_parse_mod_items/4, xa_air_parse_mod/1, xa_air_parse_str/1, xa_air_fmt_type/1, xa_air_fmt_fact/1, xa_air_fmt_facts_loop/2, xa_air_fmt_param/1, xa_air_fmt_params_loop/2, xa_air_fmt_rets_loop/2, xa_air_fmt_imm_f/1, xa_air_fmt_simple_operand/1, xa_air_fmt_simple_op_list_loop/2, xa_air_fmt_blk_ref_list/1, xa_air_fmt_blk_ref_br/1, xa_air_fmt_sw_key/1, xa_air_fmt_sw_arm/1, xa_air_fmt_operand/1, xa_air_fmt_op_list_loop/2, xa_air_fmt_attr/1, xa_air_fmt_attrs_clauses/2, xa_air_fmt_tail_clauses/3, xa_air_fmt_dst/1, xa_air_fmt_dsts_loop/2, xa_air_fmt_dsts/1, xa_air_split_hcase_args/4, xa_air_fmt_hcase_parts/1, xa_air_fmt_call_str/2, xa_air_fmt_inst/1, xa_air_fmt_switch_arms/2, xa_air_fmt_term/1, xa_air_fmt_sym_list/2, xa_air_fmt_blk_insts/4, xa_air_fmt_block/2, xa_air_fmt_fn_blocks/4, xa_air_fmt_fn_extra_attrs/2, xa_air_fmt_fn_attrs/1, xa_air_fmt_fn_into/2, xa_air_print_fn/1, xa_air_fmt_mod_data/2, xa_air_fmt_mod_funcs/2, xa_air_print_mod/1]).
 
 %% Parses an S-expression scalar or (v/vec elem lanes) vector type into canonical AIR representation.
 xa_air_parse_type(Form) ->
@@ -439,24 +439,88 @@ xa_air_clause_head_p(X) ->
     case ((is_list(X) andalso X =/= []) andalso al_truthy(xa_air_proper_list_p(X))) of
         true ->
             Hd = xa_air_ident_str(al_car(X)),
-            ((Hd =:= "facts") orelse
-                (Hd =:= "src") orelse
-                (Hd =:= "ord") orelse
-                (Hd =:= "reuse") orelse
-                (Hd =:= "cap") orelse
-                (Hd =:= "eff") orelse
-                (Hd =:= "attr"));
+            case (Hd =:= "facts") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Hd =:= "src") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (Hd =:= "ord") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (Hd =:= "reuse") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (Hd =:= "cap") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case (Hd =:= "eff") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case (Hd =:= "attr") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    xa_air_reserved_clause_p(Hd)
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end;
         false -> nil
     end.
 
+%% Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+% -spec xa_air_reserved_clause_p(any()) -> boolean().
+xa_air_reserved_clause_p(Hd) ->
+    ((Hd =:= "wproof") orelse
+        (Hd =:= "wproof-body") orelse
+        (Hd =:= "abi") orelse
+        (Hd =:= "fma3") orelse
+        (Hd =:= "f16c") orelse
+        (Hd =:= "fpre")).
+
+%% Wave-13 internal function attributes (`wproof-body`, `fpre`, `h-final`), rejected in parsed input as atoms and as
+%% list heads since `xa-air-v-has-tag-p` matches both shapes.
+% -spec xa_air_reserved_fn_attr_p(any()) -> boolean().
+xa_air_reserved_fn_attr_p(X) ->
+    K = case ((is_list(X) andalso X =/= []) andalso al_truthy(xa_air_proper_list_p(X))) of
+        true -> xa_air_ident_str(al_car(X));
+        false -> case (is_atom(X) orelse is_list(X)) of
+            true -> xa_air_ident_str(X);
+            false -> nil
+        end
+    end,
+    ((K =:= "h-final") orelse (K =:= "wproof-body") orelse (K =:= "fpre")).
+
 %% Rejects (attr k v) keys that have dedicated first-class clause syntax.
 xa_air_reserved_attr_key_p(K) ->
-    ((K =:= "ord") orelse
-        (K =:= "reuse") orelse
-        (K =:= "cap") orelse
-        (K =:= "eff") orelse
-        (K =:= "facts") orelse
-        (K =:= "src")).
+    case (K =:= "ord") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            case (K =:= "reuse") of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    case (K =:= "cap") of
+                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                        _ ->
+                            case (K =:= "eff") of
+                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                _ ->
+                                    case (K =:= "facts") of
+                                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                        _ ->
+                                            case (K =:= "src") of
+                                                AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                _ ->
+                                                    xa_air_reserved_clause_p(K)
+                                            end
+                                    end
+                            end
+                    end
+            end
+    end.
 
 %% Checks whether an attribute alist already contains a key to detect duplicate clauses.
 xa_air_attr_has_key_p(Attrs, K) ->
@@ -486,90 +550,93 @@ xa_air_parse_clauses_loop(Xs, Facts, Src, Attrs) ->
                 false ->
                     Hd = xa_air_ident_str(al_car(Cl)),
                     N = xa_list_len(Cl),
-                    case (Hd =:= "facts") of
-                        true -> Fr = xa_air_parse_facts_loop(al_cdr(Cl), nil),
-                        case al_truthy(xa_air_err_p(Fr)) of
-                            true -> Fr;
-                            false -> xa_air_parse_clauses_loop(al_cdr(Xs), xa_append_fast(Facts, al_cdr(Fr)), Src, Attrs)
-                        end;
-                        false -> case ((Hd =:= "src") andalso (N =:= 2)) of
-                            true -> V = al_nth(1, Cl),
-                            case ((V =:= nil orelse V =:= []) orelse
-                                (is_number(V) andalso (V >= 0) andalso (V =< 2305843009213693951))) of
-                                true -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, V, Attrs);
-                                false -> xa_air_err("air-parse: (src ...) expects non-negative fixnum or nil")
+                    case al_truthy(xa_air_reserved_clause_p(Hd)) of
+                        true -> xa_air_err(xa_cat3("air-parse: reserved (", Hd, " ...) clause"));
+                        false -> case (Hd =:= "facts") of
+                            true -> Fr = xa_air_parse_facts_loop(al_cdr(Cl), nil),
+                            case al_truthy(xa_air_err_p(Fr)) of
+                                true -> Fr;
+                                false -> xa_air_parse_clauses_loop(al_cdr(Xs), xa_append_fast(Facts, al_cdr(Fr)), Src, Attrs)
                             end;
-                            false -> case ((Hd =:= "ord") andalso (N =:= 2)) of
-                                true -> O = xa_air_ident_str(al_nth(1, Cl)),
-                                case ((not is_list(O)) orelse (not al_truthy(xa_air_ord_valid_p(O)))) of
-                                    true -> xa_air_err("air-parse: invalid (ord ...) clause");
-                                    false -> case al_truthy(xa_air_attr_has_key_p(Attrs, "ord")) of
-                                        true -> xa_air_err("air-parse: duplicate (ord ...) clause");
-                                        false -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, Src, al_cons(["ord", O], Attrs))
-                                    end
+                            false -> case ((Hd =:= "src") andalso (N =:= 2)) of
+                                true -> V = al_nth(1, Cl),
+                                case ((V =:= nil orelse V =:= []) orelse
+                                    (is_number(V) andalso (V >= 0) andalso (V =< 2305843009213693951))) of
+                                    true -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, V, Attrs);
+                                    false -> xa_air_err("air-parse: (src ...) expects non-negative fixnum or nil")
                                 end;
-                                false -> case ((Hd =:= "reuse") andalso (N =< 2)) of
-                                    true -> Rv = case (N =:= 2) of
-                                        true -> al_nth(1, Cl);
-                                        false -> true
-                                    end,
-                                    case ((not (Rv =:= nil orelse Rv =:= [])) andalso (not (Rv =:= true))) of
-                                        true -> xa_air_err("air-parse: (reuse ...) expects boolean or no args");
-                                        false -> case al_truthy(xa_air_attr_has_key_p(Attrs, "reuse")) of
-                                            true -> xa_air_err("air-parse: duplicate (reuse ...) clause");
-                                            false -> xa_air_parse_clauses_loop(
-                                                al_cdr(Xs),
-                                                Facts,
-                                                Src,
-                                                al_cons([
-                                                    "reuse",
-                                                    case (Rv =:= nil orelse Rv =:= []) of
-                                                        true -> nil;
-                                                        false -> true
-                                                    end
-                                                ], Attrs)
-                                            )
+                                false -> case ((Hd =:= "ord") andalso (N =:= 2)) of
+                                    true -> O = xa_air_ident_str(al_nth(1, Cl)),
+                                    case ((not is_list(O)) orelse (not al_truthy(xa_air_ord_valid_p(O)))) of
+                                        true -> xa_air_err("air-parse: invalid (ord ...) clause");
+                                        false -> case al_truthy(xa_air_attr_has_key_p(Attrs, "ord")) of
+                                            true -> xa_air_err("air-parse: duplicate (ord ...) clause");
+                                            false -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, Src, al_cons(["ord", O], Attrs))
                                         end
                                     end;
-                                    false -> case ((Hd =:= "cap") andalso (N =:= 2)) of
-                                        true -> Cp = xa_air_ident_str(al_nth(1, Cl)),
-                                        case ((not is_list(Cp)) orelse (xa_air_cap_bit(Cp) =:= 0)) of
-                                            true -> xa_air_err(
-                                                ("air-parse: invalid (cap ...) clause " ++ case is_list(Cp) of
-                                                    true -> Cp;
-                                                    false -> ""
-                                                end)
-                                            );
-                                            false -> case al_truthy(xa_air_attr_has_key_p(Attrs, "cap")) of
-                                                true -> xa_air_err("air-parse: duplicate (cap ...) clause");
-                                                false -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, Src, al_cons(["cap", Cp], Attrs))
+                                    false -> case ((Hd =:= "reuse") andalso (N =< 2)) of
+                                        true -> Rv = case (N =:= 2) of
+                                            true -> al_nth(1, Cl);
+                                            false -> true
+                                        end,
+                                        case ((not (Rv =:= nil orelse Rv =:= [])) andalso (not (Rv =:= true))) of
+                                            true -> xa_air_err("air-parse: (reuse ...) expects boolean or no args");
+                                            false -> case al_truthy(xa_air_attr_has_key_p(Attrs, "reuse")) of
+                                                true -> xa_air_err("air-parse: duplicate (reuse ...) clause");
+                                                false -> xa_air_parse_clauses_loop(
+                                                    al_cdr(Xs),
+                                                    Facts,
+                                                    Src,
+                                                    al_cons([
+                                                        "reuse",
+                                                        case (Rv =:= nil orelse Rv =:= []) of
+                                                            true -> nil;
+                                                            false -> true
+                                                        end
+                                                    ], Attrs)
+                                                )
                                             end
                                         end;
-                                        false -> case ((Hd =:= "eff") andalso (N >= 2)) of
-                                            true -> case al_truthy(xa_air_attr_has_key_p(Attrs, "eff")) of
-                                                true -> xa_air_err("air-parse: duplicate (eff ...) clause");
-                                                false ->
-                                                    Er = xa_air_parse_effs_loop(al_cdr(Cl), 0),
-                                                    case al_truthy(xa_air_err_p(Er)) of
-                                                        true -> Er;
-                                                        false -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, Src, al_cons(["eff", al_cdr(Er)], Attrs))
-                                                    end
-                                            end;
-                                            false -> case ((Hd =:= "attr") andalso (N =:= 3)) of
-                                                true -> Ak = xa_air_ident_str(al_nth(1, Cl)),
-                                                case (not is_list(Ak)) of
-                                                    true -> xa_air_err("air-parse: invalid (attr ...) key");
-                                                    false -> case al_truthy(xa_air_reserved_attr_key_p(Ak)) of
-                                                        true -> xa_air_err(("air-parse: reserved attr key " ++ Ak));
-                                                        false -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, Src, al_cons([Ak, al_nth(2, Cl)], Attrs))
-                                                    end
-                                                end;
-                                                false -> xa_air_err(
-                                                    ("air-parse: invalid or unknown clause " ++ case is_list(Hd) of
-                                                        true -> Hd;
+                                        false -> case ((Hd =:= "cap") andalso (N =:= 2)) of
+                                            true -> Cp = xa_air_ident_str(al_nth(1, Cl)),
+                                            case ((not is_list(Cp)) orelse (xa_air_cap_bit(Cp) =:= 0)) of
+                                                true -> xa_air_err(
+                                                    ("air-parse: invalid (cap ...) clause " ++ case is_list(Cp) of
+                                                        true -> Cp;
                                                         false -> ""
                                                     end)
-                                                )
+                                                );
+                                                false -> case al_truthy(xa_air_attr_has_key_p(Attrs, "cap")) of
+                                                    true -> xa_air_err("air-parse: duplicate (cap ...) clause");
+                                                    false -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, Src, al_cons(["cap", Cp], Attrs))
+                                                end
+                                            end;
+                                            false -> case ((Hd =:= "eff") andalso (N >= 2)) of
+                                                true -> case al_truthy(xa_air_attr_has_key_p(Attrs, "eff")) of
+                                                    true -> xa_air_err("air-parse: duplicate (eff ...) clause");
+                                                    false ->
+                                                        Er = xa_air_parse_effs_loop(al_cdr(Cl), 0),
+                                                        case al_truthy(xa_air_err_p(Er)) of
+                                                            true -> Er;
+                                                            false -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, Src, al_cons(["eff", al_cdr(Er)], Attrs))
+                                                        end
+                                                end;
+                                                false -> case ((Hd =:= "attr") andalso (N =:= 3)) of
+                                                    true -> Ak = xa_air_ident_str(al_nth(1, Cl)),
+                                                    case (not is_list(Ak)) of
+                                                        true -> xa_air_err("air-parse: invalid (attr ...) key");
+                                                        false -> case al_truthy(xa_air_reserved_attr_key_p(Ak)) of
+                                                            true -> xa_air_err(("air-parse: reserved attr key " ++ Ak));
+                                                            false -> xa_air_parse_clauses_loop(al_cdr(Xs), Facts, Src, al_cons([Ak, al_nth(2, Cl)], Attrs))
+                                                        end
+                                                    end;
+                                                    false -> xa_air_err(
+                                                        ("air-parse: invalid or unknown clause " ++ case is_list(Hd) of
+                                                            true -> Hd;
+                                                            false -> ""
+                                                        end)
+                                                    )
+                                                end
                                             end
                                         end
                                     end
@@ -1677,38 +1744,52 @@ xa_air_parse_fn_attrs_loop(Xs, Effs, Caps, Attrs) ->
         true -> xa_air_ok([Effs, Caps, lists:reverse(Attrs)]);
         false ->
             X = al_car(Xs),
-            case ((is_list(X) andalso X =/= []) andalso
-                al_truthy(xa_air_proper_list_p(X)) andalso
-                (xa_air_ident_str(al_car(X)) =:= "effects")) of
-                true -> Er = xa_air_parse_effs_loop(al_cdr(X), Effs),
-                case al_truthy(xa_air_err_p(Er)) of
-                    true -> Er;
-                    false -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), al_cdr(Er), Caps, Attrs)
-                end;
+            case al_truthy(xa_air_reserved_fn_attr_p(X)) of
+                true -> xa_air_err(
+                    xa_cat3(
+                        "air-parse: reserved (",
+                        xa_air_ident_str(
+                            case (is_list(X) andalso X =/= []) of
+                                true -> al_car(X);
+                                false -> X
+                            end
+                        ),
+                        " ...) clause"
+                    )
+                );
                 false -> case ((is_list(X) andalso X =/= []) andalso
                     al_truthy(xa_air_proper_list_p(X)) andalso
-                    (xa_air_ident_str(al_car(X)) =:= "caps")) of
-                    true -> Cr = xa_air_parse_caps_loop(al_cdr(X), Caps),
-                    case al_truthy(xa_air_err_p(Cr)) of
-                        true -> Cr;
-                        false -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), Effs, al_cdr(Cr), Attrs)
+                    (xa_air_ident_str(al_car(X)) =:= "effects")) of
+                    true -> Er = xa_air_parse_effs_loop(al_cdr(X), Effs),
+                    case al_truthy(xa_air_err_p(Er)) of
+                        true -> Er;
+                        false -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), al_cdr(Er), Caps, Attrs)
                     end;
                     false -> case ((is_list(X) andalso X =/= []) andalso
                         al_truthy(xa_air_proper_list_p(X)) andalso
-                        (xa_air_ident_str(al_car(X)) =:= "entry")) of
-                        true -> case al_truthy(xa_air_entry_attr_valid_p(al_cdr(X))) of
-                            true -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), Effs, Caps, al_cons(al_cons(entry, al_cdr(X)), Attrs));
-                            false -> xa_air_err("air-parse: (entry ...) requires non-empty string or symbol aliases")
+                        (xa_air_ident_str(al_car(X)) =:= "caps")) of
+                        true -> Cr = xa_air_parse_caps_loop(al_cdr(X), Caps),
+                        case al_truthy(xa_air_err_p(Cr)) of
+                            true -> Cr;
+                            false -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), Effs, al_cdr(Cr), Attrs)
                         end;
-                        false -> case (is_atom(X) orelse is_list(X)) of
-                            true -> S = xa_air_ident_str(X),
-                            case is_list(S) of
-                                true -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), Effs, Caps, al_cons(S, Attrs));
-                                false -> xa_air_err("air-parse: empty function attr")
+                        false -> case ((is_list(X) andalso X =/= []) andalso
+                            al_truthy(xa_air_proper_list_p(X)) andalso
+                            (xa_air_ident_str(al_car(X)) =:= "entry")) of
+                            true -> case al_truthy(xa_air_entry_attr_valid_p(al_cdr(X))) of
+                                true -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), Effs, Caps, al_cons(al_cons(entry, al_cdr(X)), Attrs));
+                                false -> xa_air_err("air-parse: (entry ...) requires non-empty string or symbol aliases")
                             end;
-                            false -> case ((is_list(X) andalso X =/= []) andalso al_truthy(xa_air_proper_list_p(X))) of
-                                true -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), Effs, Caps, al_cons(X, Attrs));
-                                false -> xa_air_err("air-parse: invalid function attr")
+                            false -> case (is_atom(X) orelse is_list(X)) of
+                                true -> S = xa_air_ident_str(X),
+                                case is_list(S) of
+                                    true -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), Effs, Caps, al_cons(S, Attrs));
+                                    false -> xa_air_err("air-parse: empty function attr")
+                                end;
+                                false -> case ((is_list(X) andalso X =/= []) andalso al_truthy(xa_air_proper_list_p(X))) of
+                                    true -> xa_air_parse_fn_attrs_loop(al_cdr(Xs), Effs, Caps, al_cons(X, Attrs));
+                                    false -> xa_air_err("air-parse: invalid function attr")
+                                end
                             end
                         end
                     end

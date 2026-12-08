@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 89 fns, 0 structs | 26 effectful]
+// [Alien pure view (ts) | 90 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -5540,6 +5540,28 @@ function xavStShapeErrors(rtTbls: readonly unknown[]): string | null {
     return "empty AIR/MIR dump was not rejected";
   } else if ((okv === null)) {
     return errv;
+  } else {
+    return xavStV2DumpErr(rtTbls);
+  }
+}
+
+/**
+ * Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
+ * form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
+ */
+// local
+function xavStV2DumpErr(rtTbls: readonly unknown[]): string | null {
+  const c = head(xavShUnitCases());
+  const ent = ["xfn_p", nth(1n, c), 80n, true, nth(2n, c), null];
+  const eve = ["xfn_p", nth(1n, c), 80n, true, nth(2n, c), null, [sym("ev"), 1n, sym("sec")]];
+  const good = [sym("xa-air-mir-dump-v2"), "v2", null, null, [eve], [sym("rt-air-v1")]];
+  const bad = [sym("xa-air-mir-dump-v2"), "v2", null, null, [ent], [sym("rt-air-v1")]];
+  const [ok1, m1, _a1, _f1, _i1] = xavVerifyAirFormRt(good, rtTbls);
+  const [ok2, m2, _a2, _f2, _i2] = xavVerifyAirFormRt(bad, rtTbls);
+  if ((ok1 === null)) {
+    return ("6-element -v2 x86-64 MIR dump was rejected: " + m1);
+  } else if ((al_truthy(ok2) || (!(al_truthy(xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element")))))) {
+    return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected";
   } else {
     return null;
   }

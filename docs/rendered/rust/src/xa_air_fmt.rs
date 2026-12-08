@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 116 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 118 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -468,24 +468,77 @@ pub fn xa_air_parse_operand(form: Val) -> Val {
 pub fn xa_air_clause_head_p(x: Val) -> Val {
     if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x)))) {
         let hd = xa_air_ident_str(head(x));
-        (
-            (hd == "facts") ||
-            (
-                (hd == "src") ||
-                ((hd == "ord") || ((hd == "reuse") || ((hd == "cap") || ((hd == "eff") || (hd == "attr")))))
-            )
-        )
+        if (hd == "facts") {
+            true
+        } else {
+            if (hd == "src") {
+                true
+            } else {
+                if (hd == "ord") {
+                    true
+                } else {
+                    if (hd == "reuse") {
+                        true
+                    } else {
+                        if (hd == "cap") {
+                            true
+                        } else {
+                            if (hd == "eff") {
+                                true
+                            } else {
+                                (if (hd == "attr") { true } else { xa_air_reserved_clause_p(hd) })
+                            }
+                        }
+                    }
+                }
+            }
+        }
     } else {
         None
     }
 }
 
+/// Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+pub fn xa_air_reserved_clause_p(hd: Val) -> bool {
+    (
+        (hd == "wproof") ||
+        (
+            (hd == "wproof-body") ||
+            ((hd == "abi") || ((hd == "fma3") || ((hd == "f16c") || (hd == "fpre"))))
+        )
+    )
+}
+
+/// Wave-13 internal function attributes (`wproof-body`, `fpre`, `h-final`), rejected in parsed input as atoms and as
+/// list heads since `xa-air-v-has-tag-p` matches both shapes.
+pub fn xa_air_reserved_fn_attr_p(x: Val) -> bool {
+    let k = (if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x)))) { xa_air_ident_str(head(x)) } else { (if (symbolp(x) || stringp(x)) { xa_air_ident_str(x) } else { None }) });
+    ((k == "h-final") || ((k == "wproof-body") || (k == "fpre")))
+}
+
 /// Rejects (attr k v) keys that have dedicated first-class clause syntax.
 pub fn xa_air_reserved_attr_key_p(k: Val) -> Val {
-    (
-        (k == "ord") ||
-        ((k == "reuse") || ((k == "cap") || ((k == "eff") || ((k == "facts") || (k == "src")))))
-    )
+    if (k == "ord") {
+        true
+    } else {
+        if (k == "reuse") {
+            true
+        } else {
+            if (k == "cap") {
+                true
+            } else {
+                if (k == "eff") {
+                    true
+                } else {
+                    if (k == "facts") {
+                        true
+                    } else {
+                        (if (k == "src") { true } else { xa_air_reserved_clause_p(k) })
+                    }
+                }
+            }
+        }
+    }
 }
 
 /// Checks whether an attribute alist already contains a key to detect duplicate clauses.
@@ -519,7 +572,9 @@ pub fn xa_air_parse_clauses_loop(xs: Val, facts: Val, src: Val, attrs: Val) -> V
         } else {
             let hd = xa_air_ident_str(head(cl));
             let n = xa_list_len(cl);
-            if (hd == "facts") {
+            if al_truthy(&(xa_air_reserved_clause_p(hd))) {
+                xa_air_err(xa_cat3("air-parse: reserved (", hd, " ...) clause"))
+            } else if (hd == "facts") {
                 let fr = xa_air_parse_facts_loop(tail(cl), None);
                 if al_truthy(&(xa_air_err_p(fr))) {
                     fr
@@ -1713,7 +1768,15 @@ pub fn xa_air_parse_fn_attrs_loop(xs: Val, effs: Val, caps: Val, attrs: Val) -> 
         xa_air_ok(vec![effs, caps, reverse(attrs)])
     } else {
         let x = head(xs);
-        if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x))) && (xa_air_ident_str(head(x)) == "effects")) {
+        if al_truthy(&(xa_air_reserved_fn_attr_p(x))) {
+            xa_air_err(
+                xa_cat3(
+                    "air-parse: reserved (",
+                    xa_air_ident_str((if pairp(x) { head(x) } else { x })),
+                    " ...) clause"
+                )
+            )
+        } else if (pairp(x) && al_truthy(&(xa_air_proper_list_p(x))) && (xa_air_ident_str(head(x)) == "effects")) {
             let er = xa_air_parse_effs_loop(tail(x), effs);
             if al_truthy(&(xa_air_err_p(er))) {
                 er

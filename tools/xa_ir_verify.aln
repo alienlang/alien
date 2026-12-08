@@ -53,6 +53,9 @@
     (print "  --selftest          Alias for --self-test")
     (print "  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     (print "  --compiler <path>   Compiler binary (default: next to this executable)")
+    (print "  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
+    (print "  --image <exe>       Linked executable bound to an x86-64 -v2 dump (reserved for the W13-D fpre check)")
+    (print "  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
     (print "  --verbose, -v       Print per-target verification details")
     (print "  --help, -h          Show this help message")
     0))
@@ -193,6 +196,11 @@
         ((equal a "--compiler")
          (if (null rem) (cons nil "missing value for --compiler")
            (xav-parse-args-loop (cdr rem) (put cfg "compiler" (car rem)))))
+        ((equal a "--legacy-dump") (xav-parse-args-loop rem (put cfg "legacy-dump" t)))
+        ((equal a "--image")
+         (if (or (null rem) (get cfg "image")) (cons nil "expected one --image <exe>")
+           (xav-parse-args-loop (cdr rem) (put cfg "image" (car rem)))))
+        ((equal a "--x64-edge-table") (xav-parse-args-loop rem (put cfg "x64-edge-table" t)))
         (t
          (cons nil (cat "unknown argument: " a)))))))
 
@@ -461,6 +469,22 @@
              (xav-finish (cdr td) t0 (equal err "")
                (if (equal err "") "packed ELF text and jump-table bytes match verified MIR" err)))))))))
 
+;; `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
+;; (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
+;; `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
+(def- xav-run-x64-edge-table-mode ((cfg xai-cfg-map) t0) -> i64 (!io !fs-ro !exec)
+  (let* ((rows (xav-x64-lower-edges))
+         (err0 (xav-x64-lower-edges-err rows))
+         (img (get cfg "image"))
+         (lay (if (or (null img) (not (xav-file-exists-p img))) nil (xav-elf-image-layout (read-file img))))
+         (err (cond
+                ((not (equal err0 "")) err0)
+                ((and (not (null img)) (or (null lay) (fx= (at lay 0) 0))) (cat "unsupported linked image layout: " img))
+                (t ""))))
+    (print (format-sexp (list 'x64-lower-edges (cons 'rows rows) (cons 'names (xav-x64-lower-edge-names rows nil)))))
+    (if (null lay) nil (print (format-sexp (list 'image-layout (at lay 0) (at lay 1) (at lay 2) (at lay 3) (at lay 4)))))
+    (xav-finish nil t0 (equal err "") (if (equal err "") (cat "x64-edge-table rows=" (str (xav-list-len rows))) err))))
+
 ;; Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 (def xa-cli-main () (!io !fs !exec !actors !try)
   (let ((t0 (sys-time-ns))
@@ -472,6 +496,7 @@
           ((get cfg "help")
            (xav-print-help))
           ((get cfg "elf-mir") (xav-run-elf-mir-mode cfg t0))
+          ((get cfg "x64-edge-table") (xav-run-x64-edge-table-mode cfg t0))
           ((not (null (get cfg "ct-leaf")))
            (if (not (xav-file-exists-p (get cfg "ct-leaf")))
              (xav-err (cat "ELF file not found: " (get cfg "ct-leaf")))

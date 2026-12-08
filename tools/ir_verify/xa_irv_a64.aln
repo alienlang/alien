@@ -2813,18 +2813,20 @@
 
 ;; Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 (def xav-a64-verify-fn ((fent list) (fn-entries xai-str-set) (strict-p bool)) -> (values bool str i64)
-  (xav-a64-verify-fn-cfg fent fn-entries strict-p nil))
+  (xav-a64-verify-fn-cfg fent fn-entries strict-p nil nil))
 
 ;; xav-a64-verify-fn with the function's liveness CFG `cfg` (xav-a64-x9-cfg, nil when absent): a CFG that exists already
 ;; passed the operand pre-check over the same instruction vector, so its vector, blocks and label maps are reused.
-(def- xav-a64-verify-fn-cfg ((fent list) (fn-entries xai-str-set) (strict-p bool) cfg) -> (values bool str i64)
+;; A verified body is then handed to the W13 cold-safepoint and Tier-2 shards with the dump's AIR-L module `lmod`.
+(def- xav-a64-verify-fn-cfg ((fent list) (fn-entries xai-str-set) (strict-p bool) cfg lmod) -> (values bool str i64)
   (let ((flen (xav-list-len fent)))
-    (if (not (and (or (fx= flen 5) (fx= flen 6)) (stringp (nth 0 fent)) (fixnump (nth 1 fent))
+    (if (not (and (or (fx= flen 5) (fx= flen 6) (and (fx= flen 7) (xav-mir-ev-elem-p (nth 6 fent))))
+                  (stringp (nth 0 fent)) (fixnump (nth 1 fent))
                   (fixnump (nth 2 fent)) (pairp (nth 4 fent))))
       (values nil "malformed AArch64 MIR function entry shape" 0)
       (let* ((fn-name (nth 0 fent))
              (insts (nth 4 fent))
-             (jtbls (if (fx= flen 6) (nth 5 fent) nil))
+             (jtbls (if (fx>= flen 6) (nth 5 fent) nil))
              (n (xav-list-len insts)))
         (if (fx<= n 0)
           (values nil (cat fn-name ": empty or dotted AArch64 instruction list") 0)
@@ -2850,18 +2852,21 @@
                     (bind (ok msg)
                       (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
                         fn-name 0 (fx+ 256 (fx* nb 32)))
-                      (values ok msg n))))))))))))
+                      (bind (ok1 msg1) (if ok (xav-a64-csp-check fent imap cfg lmod) (values ok msg))
+                        (bind (ok2 msg2) (if ok1 (xav-a64-tier2-check fent imap cfg lmod) (values ok1 msg1))
+                          (values ok2 msg2 n))))))))))))))
 
 ;; Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
 ;; that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
 ;; record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
 ;; CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 (def- xav-a64-verify-fns-loop (fents (fn-entries xai-str-set) (strict-p bool) (roots map) (cfgm map)
-                               (nf i64) (ni i64)) -> (values bool str i64 i64)
+                               (nf i64) (ni i64) lmod) -> (values bool str i64 i64)
   (if (null fents)
     (values t "OK" nf ni)
     (bind (ok msg cnt) (xav-a64-verify-fn-cfg (car fents) fn-entries strict-p
-                         (if (and (pairp (car fents)) (stringp (nth 0 (car fents)))) (get-or cfgm (nth 0 (car fents)) nil) nil))
+                         (if (and (pairp (car fents)) (stringp (nth 0 (car fents)))) (get-or cfgm (nth 0 (car fents)) nil) nil)
+                         lmod)
       (cond
         ((not ok) (values nil msg nf ni))
         ((and (fx> (map-len roots) 0) (stringp (get-or roots (nth 0 (car fents)) nil)))
@@ -2882,17 +2887,18 @@
                      " verified caller in this dump passes it one (no function that does not read x9 itself reaches it"
                      " through direct transfers or entry addresses)")))
              nf ni)))
-        (t (xav-a64-verify-fns-loop (cdr fents) fn-entries strict-p roots cfgm (fx+ nf 1) (fx+ ni cnt)))))))
+        (t (xav-a64-verify-fns-loop (cdr fents) fn-entries strict-p roots cfgm (fx+ nf 1) (fx+ ni cnt) lmod))))))
 
-;; Verify a `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression form.
+;; Verify a `(xa-air-a64-mir-dump[-v2] <mode> <air-h> <air-l> <mir-fns>)` form (`-v2` entries carry their evidence).
 (def xav-a64-verify-form-rt (form (rt-tbls list)) -> (values bool str i64 i64 i64)
   (cond
-    ((not (and (pairp form) (fx= (xav-list-len form) 5)
-               (equal (xav-air-id (car form)) "xa-air-a64-mir-dump")
+    ((not (and (pairp (xav-mir-dump-root-of form "a64")) (xav-mir-dump-len-ok-p (xav-mir-dump-root-of form "a64") form)
                (stringp (nth 1 form))))
      (values nil "malformed xa-air-a64-mir-dump root form" 0 0 0))
     ((and (null (nth 2 form)) (null (nth 3 form)) (null (nth 4 form)))
      (values nil "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)" 0 0 0))
+    ((not (null (xav-mir-dump-form-ev-err form "a64")))
+     (values nil (cat "[" (nth 1 form) " A64-MIR] " (str (xav-mir-dump-form-ev-err form "a64"))) 0 0 0))
     (t
      (let ((mode (nth 1 form))
            (hmod (nth 2 form))
@@ -2922,7 +2928,7 @@
                         (xav-a64-verify-fns-loop mir-fns entries strict-p roots
                           (xav-list-fold (lambda ((acc map) c) -> map (if (pairp (cdr c)) (put acc (car c) (cdr c)) acc))
                             (map) cfgs)
-                          0 0)
+                          0 0 lmod)
                         (if (not ok-m)
                           (values nil (cat "[" mode " A64-MIR] " msg-m) (fx+ nf-h nf-l) mf mi)
                           (values t "OK" (fx+ nf-h nf-l) mf mi))))))))))))))))
@@ -2942,7 +2948,7 @@
                 ((null forms) (values nil (cat "empty AIR file: " air-path) 0 0 0))
                 ((not (null (cdr forms)))
                  (values nil (cat "unexpected top-level forms after the AIR dump in " air-path) 0 0 0))
-                ((and (pairp (car forms)) (equal (xav-air-id (car (car forms))) "xa-air-a64-mir-dump"))
+                ((pairp (xav-mir-dump-root-of (car forms) "a64"))
                  (xav-a64-verify-form-rt (car forms) rt-tbls))
                 (t (xav-verify-air-forms-rt forms rt-tbls air-path))))))))))
 

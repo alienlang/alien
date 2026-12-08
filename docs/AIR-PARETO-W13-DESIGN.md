@@ -53,13 +53,13 @@ Related specifications: [AIR](AIR.md) (the IR contract this program extends), [W
 
 | # | Item | Decision |
 |---|---|---|
-| G1 | AIR growth | Hard cap `+20%` (`+28,017` LOC, `+39` opcodes); target `<= +6%` (`<= 8,000` net LOC in `src/xa_air_*.aln`, enforced **cumulatively from the program base through W14-Z**, `<= +8` new portable opcodes, so `<= 205`). This plan estimates **+4,081 net LOC (+2.91%)** and spends **+5 portable AIR opcodes (197 to 202, +2.5%)**. x86-64 MIR opcodes `0..209` are used on `origin/main`; W13-D reserves **`210..221`** (or the replacement block of Section 1.7). LOC numbers are estimates until the measured ledger of Section 2.1 replaces them. |
+| G1 | AIR growth | Hard cap `+20%` (`+28,017` LOC, `+39` opcodes); target `<= +6%` (`<= 8,000` net LOC in `src/xa_air_*.aln`, enforced **cumulatively from the program base through W14-Z**, `<= +8` new portable opcodes, so `<= 205`). This plan estimates **+4,081 net LOC (+2.91%)** and spends **+5 portable AIR opcodes (197 to 202, +2.5%)**. x86-64 MIR opcodes `0..209` are used on `origin/main`; W13-D reserves **`215..226`** (or the replacement block of Section 1.7). LOC numbers are estimates until the measured ledger of Section 2.1 replaces them. |
 | G2 | Size policy | Every touched file stays `<= 3,000` LOC and every definition `<= 150` LOC. One new Stage-0 module (`src/xa_be_wasm_vec.aln`), four new `tools/ir_verify` shards, one new `tools/xao_linker` shard, zero `tools/size_ratchet.sexp` edits. Every file a track touches is listed with its headroom (Section 2.2). |
 | G3 | Parallelism | Each wave opens with one byte-identical scaffolding commit (W13-0, W14-0) that pre-registers every module, shard, opcode, fact form, flag, builtin name and cross-track hook, and moves the shared code clusters named in Section 4.1. After it the four tracks of a wave edit pairwise-disjoint file sets. |
 | A | W13-A | Port cold-block **direct safepoint** calls (`call`, `call.u`, `call.rt` whose MIR safepoint bit is still set after `xa-be-a64-nhr-demote-call`) to MIR flag `256` on AArch64, plus loop-exit call marking. `nogc` calls, `call.clo`, catch, handler, arena, NHR-demoted, sandbox and ACR cases stay on the ordinary path in A1. A **mandatory, versioned** AArch64 dump (`xa-air-a64-mir-dump-v2`) binds every lowering path of every AIR-L instruction (hot ranges in the blocks, cold ranges in the appended out-of-line tail), every definition (by instruction and result position) and every use to machine instruction ranges and operands through checked, connected lowering patterns, so `alien-ir-verify --arch aarch64` derives the expected cold-site inventory, safepoint status and live-across set from the bound AIR function itself (both directions: every site is an eligible call and every eligible call is a site) and checks value provenance through stores, reloads and joins over the exact GC-slot footprint `[x29 - 8*(N+1), x29 - 8)`. |
 | B | W13-B | A **direct-only, statically typed raw multi-value protocol** for closed-world `def-` (separate from the dynamic `mv-count` / `mv-marker` protocol), a Tier-1 register extension and a framed-callee Tier-2 stack convention (SysV and AArch64; no Tier-2 tail calls, no Win64 Tier 2), all driven by **one signature-derived layout helper** `xa-air-int-arg-layout` that returns the exact argument **and** result layout to every MIR builder (call-result defs included), splitter, RA preference, tail-demotion and verifier consumer, and preserves every legacy path (typed FP/SIMD `extra-args` overflow included) unchanged. Box-at-sink materializes at the sink use only. Cross-object raw-f64 workers resolve only through verified direct-call relocations to a hidden global alias pinned to the verified provider object, checked against an emitter-produced ABI descriptor with ordered reps. Zero AIR opcodes. |
 | C | W13-C | Two fact forms, `(len-lin K (C PEER) ...)` and `(shape NAME)`, zero opcodes, no newtype fact. **Facts are never proof.** A module certifier runs **module-wide on final AIR-H before any chunk partitioning** and publishes a certificate table that the single H2L funnel `xa-air-h2l-fn-with-data` checks on **every** production path; chunk-local lowering paths are taken only by modules without proposals. Parameter-fact folds live only in a demotable twin with the checked partner's exact reps. Certified AIR-L call sites carry the reserved `(wproof ...)` clause, bound to exact operand SSA IDs and witness predicates, rejected in any parsed input and revalidated after AIR-L by re-deriving the same fact on the same operands. Full `len-lin` reuses the landed Wave-T21 Pillar C arithmetic and, as its explicit follow-on, supersedes three named T21 4.7 rules. |
-| D | W13-D | Five new portable opcodes: `v.sdot`, `v.f16.widen`, `v.f16.narrow`, `l.f16.widen`, `l.f16.narrow`, and twelve x86-64 MIR opcodes `210..221`. Runtime kernels whose feature test is in a caller get a computed, checked interprocedural precondition. Exact **integer-only** soft FMA for binary64 and binary32, dedicated `rt_fmsub_soft_*` helpers (no `l.fneg` + FMA), legalization restricted by lane type and width, and an explicit shaker implication so helpers survive tree shaking and template generation. Pinned NaN, signed-zero, subnormal and FP environment (including `FPCR.AHP = 0`, `FZ16 = 0`). Replacing the unfused SSE2 fallback is a deliberate contract upgrade. Fusion is never implicit. |
+| D | W13-D | Five new portable opcodes: `v.sdot`, `v.f16.widen`, `v.f16.narrow`, `l.f16.widen`, `l.f16.narrow`, and twelve x86-64 MIR opcodes `215..226`. Runtime kernels whose feature test is in a caller get a computed, checked interprocedural precondition. Exact **integer-only** soft FMA for binary64 and binary32, dedicated `rt_fmsub_soft_*` helpers (no `l.fneg` + FMA), legalization restricted by lane type and width, and an explicit shaker implication so helpers survive tree shaking and template generation. Pinned NaN, signed-zero, subnormal and FP environment (including `FPCR.AHP = 0`, `FZ16 = 0`). Replacing the unfused SSE2 fallback is a deliberate contract upgrade. Fusion is never implicit. |
 | E | W14-A | `-O2` parallel finish threshold `128 -> 64`, LPT-balanced H/L buckets, a block cap at the return-SROA candidate site only, an independent compiler worker-count control for determinism tests, and `--time-phases`. |
 | F | W14-B | One AIR-L trap-merge pass at the end of `xa-air-opt-l-fn` (all targets), plus per-chunk frameless trap pads on x86-64 SysV and AArch64 with a verified pad ABI, a kept noreturn sentinel, **sentinel-PC unwind rows inside the calling function**, exact per-PC CFA and register rows at every pad instruction, and a bounded structural (template plus stack-depth) authorization of the deliberately misaligned x86-64 pad entry. Win64 keeps today's inline trap framing. |
 | H | W14-C | `-g` for Android ELF64, Apple Mach-O, Win64 COFF and `wasm32`, from one shared finalized address/range model built from a concrete `layout-v1` handoff by each container writer. Zero byte change without `-g`. |
@@ -368,9 +368,10 @@ Related specifications: [AIR](AIR.md) (the IR contract this program extends), [W
   `tools/ir_verify/xa_irv_mir_step.aln` 1,994 -> 2,159, `tools/ir_verify/xa_irv_ct.aln` (`xcb-split-dump` now at
   `:1156`), `src/xa_comp_mac.aln` 2,536 -> 2,538 and `src/xa_acr_pass.aln` 1,775 -> 1,885 (ACR foreign-pointer
   rematerialization, `54a6eda`; its `xa-air-par-vhl-list` and chunk call sites are now at `:1226` and `:1321`).
-- **x86-64 MIR opcodes**: `0..209` are used on main (`207 = bswap64`, `208 = divpd-xx`, `209 = sqrtpd-xx`). Every new x86-64 MIR opcode of this program starts at **`210`** (Section 2.1). If any
-  number in `210..221` is claimed on `origin/main` before W13-0 lands, W13-0 takes the next free contiguous block
-  above `221`, and this ledger is updated in the same commit.
+- **x86-64 MIR opcodes**: `0..209` are used on main (`207 = bswap64`, `208 = divpd-xx`, `209 = sqrtpd-xx`), and
+  `210..214` are claimed on `origin/main` (`210` / `211` the SIB vector load and store, `212..214` the AVX2 `v4f64`
+  work). W13-0 therefore reserved the next free contiguous block, **`215..226`** (Section 2.1), and every new x86-64
+  MIR opcode of this program lives there.
 - W13-0 is cut from an `origin/main` at or after `1e7523e` (at `c5753d2` the file `src/xa_air_opt_sroa.aln` was exactly
   at the 3,000-line cap and could not take the W13-0 `h-final` guard, and before `9f39139` the Pillar C sizes of
   Section 2.2 do not hold).
@@ -399,7 +400,7 @@ Summary:
 
 - Portable AIR opcodes: **197 -> 202** (`+5`, `+2.5%`). Planning cap `+8` (`<= 205`); hard cap `+20%` = `+39`
   (`<= 236`). Facts: 12 -> 14 (no opcode).
-- x86-64 MIR opcodes (backend-private, not AIR): **`210..221`** (`+12`, all W13-D, reserved by W13-0; if Section 1.7
+- x86-64 MIR opcodes (backend-private, not AIR): **`215..226`** (`+12`, all W13-D, reserved by W13-0; if Section 1.7
   moves the block, every reference in this document, including the Section 13 gate, means the replacement block). No
   other track adds an x86-64 MIR opcode. AArch64 MIR uses symbolic forms and WASM uses its own opcode space (Section 8.3).
 - Net AIR LOC (estimate): **+4,081** (`+2.91%` of 140,085): +3,859 in Wave 13 and +222 in Wave 14; of this, +74 is the
@@ -422,18 +423,18 @@ x86-64 MIR opcodes (W13-0 registers the names in `src/xa_ir_asm.aln`, encoders r
 
 | # | MIR name | Use |
 |---|---|---|
-| 210 | `vfnmadd231sd-xxx` | `l.fmsub` f64 hot path |
-| 211 | `vfnmadd231ss-xxx` | `l.fmsub` f32 hot path |
-| 212 | `pmaddwd-xx` | `v.sdot` |
-| 213 | `punpcklbw-xx` | `v.sdot` i8 widening |
-| 214 | `punpckhbw-xx` | `v.sdot` i8 widening |
-| 215 | `psraw-xi` | `v.sdot` i8 sign extension |
-| 216 | `shufps-xxi` | `v.sdot` i8 lane regrouping |
-| 217 | `packssdw-xx` | FP16 NaN mask packing |
-| 218 | `cmpps-xxi` | FP16 NaN mask (`unord`, imm 3) |
-| 219 | `pandn-xx` | FP16 NaN blend |
-| 220 | `vcvtph2ps-xx` | F16C widen |
-| 221 | `vcvtps2ph-xxi` | F16C narrow |
+| 215 | `vfnmadd231sd-xxx` | `l.fmsub` f64 hot path |
+| 216 | `vfnmadd231ss-xxx` | `l.fmsub` f32 hot path |
+| 217 | `pmaddwd-xx` | `v.sdot` |
+| 218 | `punpcklbw-xx` | `v.sdot` i8 widening |
+| 219 | `punpckhbw-xx` | `v.sdot` i8 widening |
+| 220 | `psraw-xi` | `v.sdot` i8 sign extension |
+| 221 | `shufps-xxi` | `v.sdot` i8 lane regrouping |
+| 222 | `packssdw-xx` | FP16 NaN mask packing |
+| 223 | `cmpps-xxi` | FP16 NaN mask (`unord`, imm 3) |
+| 224 | `pandn-xx` | FP16 NaN blend |
+| 225 | `vcvtph2ps-xx` | F16C widen |
+| 226 | `vcvtps2ph-xxi` | F16C narrow |
 
 Considered and **not** added (reusing existing ops instead): `v.fma.f64x2` / `v.fma.f32x4` (existing `v.fma` is
 lane-typed), `v.f16.load` / `v.f16.store` (existing `v.load` / `v.store` on `(vec i16 8)`), `v.fadd.8h` and other
@@ -588,7 +589,7 @@ definition with its before and after length.
 | `src/xa_be_wasm_isel.aln` | W13-D, W14-C (`-g` source-row markers at instruction and terminator emission) | 2,875 -> about 2,298 after W13-D (SIMD moved out), `<= 2,323` after W14-C |
 | `src/xa_be_wasm_vec.aln` | W13-0 (stub), W13-D | new -> about 820 |
 | `src/xa_ir_asm_enc.aln` | W13-D | 2,868 -> `<= 2,948` (`+80` cap) |
-| `src/xa_ir_asm.aln` | W13-0 (12 names), W13-D | 2,774 -> about 2,819 (name table, def/use lists, GAS printer for `210..221`) |
+| `src/xa_ir_asm.aln` | W13-0 (12 names), W13-D | 2,774 -> about 2,819 (name table, def/use lists, GAS printer for `215..226`) |
 | `src/xa_obj_elf.aln` | W14-D | 893 -> about 953 |
 | `src/xa_obj_macho.aln` | W14-C | 998 -> about 1,250 |
 | `src/xa_obj_coff.aln` | W14-C | 531 -> about 730 |
@@ -630,7 +631,7 @@ definition with its before and after length.
 | `tools/ir_verify/xa_irv_a64_csp.aln` | W13-0 (stub), W13-A | new -> about 1,480 (evidence parser, per-path hot and cold range tiling, lowering-pattern table with connected-pattern and result-position checks, AIR-L liveness and eligibility, provenance dataflow) |
 | `tools/ir_verify/xa_irv_a64_tier2.aln` | W13-0 (stub), W13-B | new -> about 350 |
 | `tools/ir_verify/xa_irv_air.aln` | W13-D | 2,264 -> about 2,302 (independent typing of the 5 new ops) |
-| `tools/ir_verify/xa_irv_core.aln`, `tools/ir_verify/xa_irv_ct.aln` | W13-0 (`ct`: `-v2` root migration), W13-D | 1,474 -> about 1,850 (including the `fpre` closed-entry-set check over every tiled routine and stub with its byte-offset machine CFG, flag-guard reaching definitions and the least closure `P'`, the image-rooted closure, its target relation T1 to T3, the full executable-segment tiling and the data-word scan), 1,227 -> about 1,256 (def/use and constant-time classes of `210..221`) |
+| `tools/ir_verify/xa_irv_core.aln`, `tools/ir_verify/xa_irv_ct.aln` | W13-0 (`ct`: `-v2` root migration), W13-D | 1,474 -> about 1,850 (including the `fpre` closed-entry-set check over every tiled routine and stub with its byte-offset machine CFG, flag-guard reaching definitions and the least closure `P'`, the image-rooted closure, its target relation T1 to T3, the full executable-segment tiling and the data-word scan), 1,227 -> about 1,256 (def/use and constant-time classes of `215..226`) |
 | `tools/ir_verify/xa_irv_mir.aln` | W13-0 (`xav-mir-dump-root-info`, `xav-mir-dump-strip-ev`), W13-D (`rt_has_f16c` allowlist) | 2,489 -> about 2,523 |
 | `tools/ir_verify/xa_irv_elf_bind.aln` | W13-0 (`-v2` root migration; the linked-image layout helper `xav-elf-image-layout` over the generalized `xav-elf-load2-p` with separate `p_filesz` / `p_memsz`, and `xav-elf-jmap` exported as `def` for the `--image` jump-table binding; `xav-elf-packed-layout` is unchanged) | 201 -> about 240 |
 | `tools/ir_verify/xa_irv_a64_bp.aln` | W14-0 (stub), W14-D | new -> about 550 |
@@ -640,8 +641,7 @@ definition with its before and after length.
 | `tools/ir_verify/xa_irv_tests_a64.aln` | W13-A | 2,436 -> about 2,640 |
 | `tools/ir_verify/xa_irv_encoder.aln` | W13-D | 875 -> about 1,031 |
 | `tools/xao_linker/xa_xao_interfaces.aln` | W13-0 (hook only) | 2,939 -> 2,942 |
-| `tools/xao_linker/xa_xao_elf.aln` | W13-0 (hook only) | 2,660 -> about 2,680 (`xal-check-obj-abi-rels` over every linked object's final packed relocation tables, beside `xal-check-obj-uniq-rels`) |
-| `tools/xao_linker/xa_xao_build.aln` | W13-0 (hook only) | 1,916 -> 1,920 (`xal-dup-syms-bin` records the owner of every `__air_w_` definition) |
+| `tools/xao_linker/xa_xao_elf.aln` | W13-0 (hook only) | 2,660 -> about 2,665 (`xal-verify-abi-rels` delegates the whole check, with every object and the target, to the shard) |
 | `tools/xao_linker/xa_xao_abi_entry.aln` | W13-0 (stub), W13-C | new -> about 480 (including the whole-`.text` linear decode with its exact guarantee and the AArch64 kind check) |
 | `tools/air_eval/xa_air_eval_core.aln` | W13-C (`--check-facts`) | 2,130 -> about 2,210 |
 | `tools/air_eval/xa_air_eval_exec.aln`, `tools/air_eval/xa_air_eval_builtins.aln` | W13-D | 1,563 -> about 1,763, 2,782 -> `<= 2,850` |
@@ -757,13 +757,13 @@ ops, facts, records or flags yet):
    `tools/ir_verify/xa_irv_a64_tier2.aln` (`xav-a64-tier2-check` returning ok, **B**), each with a one-line hook in
    `xav-a64-verify-fn-cfg` (`tools/ir_verify/xa_irv_a64.aln:2820`) that passes it the parsed function entry, its
    instruction vector and CFG, and the dump's AIR-L module; stub `tools/xao_linker/xa_xao_abi_entry.aln`
-   (`xa-xao-abi-entry-check`, `xa-xao-abi-entry-rel-ok-p` and `xa-xao-abi-entry-owner-ok-p` returning ok, C) with a
-   one-line hook in `xa_xao_interfaces.aln`; the per-object pass `xal-check-obj-abi-rels`
-   (`tools/xao_linker/xa_xao_elf.aln`, one call beside `xal-check-obj-uniq-rels` at `:2355`) runs over the final
-   packed relocation tables of every linked object, fresh or decoded from XAO7 / XAO8, and asks the shard about
-   every `__air_w_` name (Section 7.4); `xal-dup-syms-bin`
-   (`tools/xao_linker/xa_xao_build.aln`) gains one hook call that records the defining object of every `__air_w_`
-   definition. The object format is unchanged (no new XAO line, slot or magic): the x86-64 check of Section 7.4
+   (`xa-xao-abi-entry-check` and `xa-xao-abi-entry-rel-ok-p` returning ok, plus the whole link pass
+   `xa-xao-abi-entry-verify-links`, C) with a one-line hook in `xa_xao_interfaces.aln`; `xal-verify-abi-rels`
+   (`tools/xao_linker/xa_xao_elf.aln`, beside `xal-verify-uniq-links`) hands every linked object (fresh or decoded
+   from XAO7 / XAO8) and the target to `xa-xao-abi-entry-verify-links`, which pins every `__air_w_` definition to its
+   one defining object (the owners map) and asks `xa-xao-abi-entry-rel-ok-p` about every relocation against such a
+   name with all objects, the target and the owners at hand (Section 7.4), so C never edits `xa_xao_elf.aln` or
+   `xa_xao_build.aln`. The object format is unchanged (no new XAO line, slot or magic): the x86-64 check of Section 7.4
    decodes each object's whole `.text` itself, so every object stays a byte-identical `XAO7` / `XAO8`.
 2. Op table and facts: the five op-table arms (`xa-air-op-info-v`, `xa-air-op-info-l-fl`), their verifier typing, the
    `len-lin` and `shape` arms of `xa-air-fact-valid-p` / `xa-air-fact-dyn-p`, and `xa-air-fact-peer-p`. Every backend
@@ -838,7 +838,7 @@ ops, facts, records or flags yet):
    table, so every fact is inert and no site is retargeted. `xa-air-opt-h-fn-dk` (`src/xa_air_opt_sroa.aln:2775`) returns a
    function carrying the internal `h-final` attribute unchanged. (The AIR-L revalidation call at the end of
    `xa-air-opt-l-fn` is added by C, which owns `src/xa_air_opt_airl_b.aln`.)
-10. x86-64 MIR opcode reservation: the twelve names `210..221` of Section 2.1 enter the `src/xa_ir_asm.aln` name
+10. x86-64 MIR opcode reservation: the twelve names `215..226` of Section 2.1 enter the `src/xa_ir_asm.aln` name
     table; the encoder, GAS printer and `tools/ir_verify` def/use tables reject them until W13-D.
 11. Reserved clauses and attributes, in **both** AIR parsers: the trailing-clause parser `xa-air-parse-clauses-loop`
     (`src/xa_air_fmt.aln:333`) rejects `(wproof ...)`, `(wproof-body ...)`, `(abi ...)`, `(fma3)`, `(f16c)` and
@@ -846,9 +846,16 @@ ops, facts, records or flags yet):
     otherwise preserves any list-valued or symbol attribute verbatim, rejects `(wproof-body ...)`, `(fpre ...)` and
     the internal `h-final` before its generic arms; both report `air-parse: reserved (<name> ...) clause` in every
     parsed input, and the printer prints them (dumps only).
-12. XAO hooks in `src/xa_comp_mod_xao.aln`: `xa-xao-abi-desc-emit` (stub returning no record; B implements it through
-    `xa-air-dual-abi-desc`) and `xa-xao-abi-entry-stale-rebuild` (stub; C implements it in
-    `src/xa_comp_mod_iface.aln`).
+12. XAO hooks in `src/xa_comp_mod_xao.aln`, called by both XAO unit compilers (x86-64 in `src/xa_comp_mod_iface.aln`,
+    AArch64 in `src/xa_comp_mod_xao.aln`): `xa-xao-abi-desc-emit` receives the formatted object and returns it
+    extended by B's `xa-air-dual-abi-desc` (`src/xa_air_lower_dual.aln`, stub returning the object unchanged), and
+    `xa-xao-abi-entry-stale-rebuild`, applied in `xa-xao-unpack-extforms` to the interface items every unit compiles
+    against, delegates to C's `xa-xif-abi-entry-stale-items` (`src/xa_comp_mod_iface.aln`, stub keeping every item),
+    which drops each stale `abi-entry` record so the rebuilt importer calls the checked entry. `--fp-contract` reaches
+    the XAO path too: `alien-link --fp-contract=fast|off` adds the `+fp-contract=fast` build-mode suffix (part of the
+    compiler cache key) and forwards the flag after `--`, and `xa-xao-cmod-fp-contract` records
+    `xa-xao-fp-contract-key` in the unit's `cmod` (slot 11 of its compiler flags, read by `xa-cmod-fp-contract-key`);
+    the default `off` changes no key and no byte.
 
 **W14-0** (coordinator, byte-identical):
 
@@ -896,12 +903,12 @@ ops, facts, records or flags yet):
 - **W13-D**: `src/xa_air_opt_loop_vec.aln`, `src/xa_air_opt_loop_slp.aln`, `src/xa_air_rt.aln`,
   `src/xa_air_rt_w1_num.aln`, `src/xa_air_lower_h2l_ops.aln`, `src/xa_air_rt_link.aln`, `src/xa_be_x64.aln`,
   `src/xa_be_x64_isel_b.aln`, `src/xa_be_a64_isel_b.aln`, `src/xa_be_a64_asm_b.aln`, `src/xa_ir_asm_enc.aln`,
-  `src/xa_ir_asm.aln` (names, def/use lists, GAS printer of `210..221`), `src/xa_comp_mod_tramp.aln`
+  `src/xa_ir_asm.aln` (names, def/use lists, GAS printer of `215..226`), `src/xa_comp_mod_tramp.aln`
   (`rt_has_f16c` detection), `src/xa_comp_mod_mir.aln` (`rt_has_f16c` data word),
   `src/xa_be_wasm.aln`, `src/xa_be_wasm_isel.aln`, `src/xa_be_wasm_vec.aln`, `src/xa_comp_mac.aln`,
   `src/xa_comp_word.aln`, `tools/ir_verify/xa_irv_encoder.aln`, `tools/ir_verify/xa_irv_air.aln` (independent AIR
   typing of the five ops), `tools/ir_verify/xa_irv_core.aln` and `tools/ir_verify/xa_irv_ct.aln` (MIR def/use and
-  constant-time classes of `210..221`), `tools/ir_verify/xa_irv_mir.aln` (adds `rt_has_f16c` to
+  constant-time classes of `215..226`), `tools/ir_verify/xa_irv_mir.aln` (adds `rt_has_f16c` to
   `xav-amir-rrip-raw-lbl-p`, so user MIR that tests the new flag RIP-relatively verifies),
   `tools/air_eval/xa_air_eval_exec.aln`,
   `tools/air_eval/xa_air_eval_builtins.aln`, `tools/eval/xa_eval_builtins.aln`, `tools/render/*` (mapping tables
@@ -1914,8 +1921,8 @@ REP ::= val | i64 | f64
     decoded from a packed XAO7 / XAO8 file (`tools/xao_linker/xa_xao_objects.aln:1484`, which never passes through
     `xal-intern-rels-loop`), reach the patch loops `xal-patch-text-loop`, `xal-patch-text-a64-loop` and
     `xal-patch-cdata-loop` (`tools/xao_linker/xa_xao_elf.aln:1860`, `:1885`, `:1950`) as `rbin`. W13-0 adds one
-    per-object pass `xal-check-obj-abi-rels` beside the existing `xal-check-obj-uniq-rels`
-    (`tools/xao_linker/xa_xao_elf.aln:2327`, called at `:2355` over the same `rbin` and symbol names) that sends every
+    pass `xal-verify-abi-rels` beside the existing `xal-verify-uniq-links` (`tools/xao_linker/xa_xao_elf.aln`), which
+    delegates to the shard's per-object pass `xa-xao-abi-entry-obj-rels` over the same `rbin` and symbol names; it sends every
     relocation against a `__air_w_` name, with its kind, object, offset and symbol, to `xa-xao-abi-entry-rel-ok-p`,
     and the link stops before any patch loop runs if it fails. `xal-intern-rels-loop` is unchanged. A relocation
     from a packed input therefore meets exactly the same check as one from a fresh object.
@@ -1984,7 +1991,7 @@ REP ::= val | i64 | f64
       an emitter property, established from the closed text-stream opcode set and covered by the encoder selftest
       below; it is not a claim the linker check proves. The
       shard's length decoder is cross-checked in W13-0 by a selftest that encodes every x86-64 MIR opcode the
-      encoder `src/xa_ir_asm_enc.aln` accepts (`0..209`, and from W13-D `210..221`), every opcode-`46` quad shape
+      encoder `src/xa_ir_asm_enc.aln` accepts (`0..211`, and from W13-D `215..226`), every opcode-`46` quad shape
       and every `align16` padding length, and requires the decoded lengths to tile the encoded bytes exactly.
       **Emitter rule, distinct from the linker check: a future emitter change that places any intentional inline
       data in `.text`**, whether or not those bytes happen to decode as valid x86-64 instructions, must first add a
@@ -1996,9 +2003,8 @@ REP ::= val | i64 | f64
     - A `cdata-rel64`, RIP-relative `lea` / load, or indirect form is rejected on both targets.
     - Byte identity: the check reads objects and writes nothing, and the object format is unchanged (no new XAO
       line, slot or magic), so every object is byte-identical to the wave base.
-  - `xal-dup-syms-bin` (`tools/xao_linker/xa_xao_build.aln`) reports every `__air_w_` definition to
-    `xa-xao-abi-entry-owner-ok-p`, which records its defining object and rejects a second definition (no COMDAT
-    merge applies to the prefix). Resolution is therefore **pinned**: at link the shard requires the recorded owner of
+  - `xa-xao-abi-entry-verify-links` (`tools/xao_linker/xa_xao_abi_entry.aln`) records the defining object of every
+    `__air_w_` definition and rejects a second definition (no COMDAT merge applies to the prefix). Resolution is therefore **pinned**: at link the shard requires the recorded owner of
     the name to be the provider object whose payload hash is the record's `obj`, so a name-equal definition in any
     other object can never satisfy the reference.
 - **Emitter-produced ABI descriptor.** B's `xa-air-dual-abi-desc`, called through the W13-0 hook
@@ -2271,7 +2277,7 @@ Until a function's checker run succeeds, its callers keep calling the checked en
     chunk worker produces the checked code and no `wproof` site exists; a caller added after certification (a
     lifted lambda) stops with the changed-after-certification error;
   - **relocation stream**: an importer delivered as a packed XAO7 and as a packed XAO8 file whose `__air_w_`
-    relocation sits in data or on a RIP-relative `lea` (rejected by `xal-check-obj-abi-rels`, exactly as for a fresh
+    relocation sits in data or on a RIP-relative `lea` (rejected by `xa-xao-abi-entry-obj-rels`, exactly as for a fresh
     object); an x86-64 text relocation whose preceding byte is `E8` but which lies inside the immediate of a
     `mov r64, imm64` (rejected: no boundary of the linear decode at `off - 1`), also with a forged global symbol that
     starts exactly at that `E8` byte (rejected: the symbol is not on a decoded boundary); an importer whose `.text`
@@ -2341,7 +2347,7 @@ contract.
   - x86-64 `vfmadd231` / `vfnmadd231` (operand encoding order: accumulator `c`, then `a`, then `b`; signaling before
     quiet; default NaN `0xFFF8...` / `0xFFC00000`). The negation of `vfnmadd231` applies to the product, not to a NaN
     operand, so an input NaN keeps its sign. Today's `l.fmsub` lowering flips the sign bit of `b` first (`neg-b-p`,
-    Section 1.5), which also flips a NaN `b`; W13-D replaces it by `vfnmadd231sd/ss` (MIR `210`, `211`).
+    Section 1.5), which also flips a NaN `b`; W13-D replaces it by `vfnmadd231sd/ss` (MIR `215`, `216`).
   - AArch64 `fmadd` / `fmla` (`FPProcessNaNs3` order addend, op1, op2, signaling before quiet; default NaN
     `0x7FF8...` / `0x7FC00000`, including `0 * inf + qNaN`). `l.fmsub` is `fmsub Dd, Dn = a, Dm = b, Da = c`; the Arm
     pseudocode applies `FPNeg` to `Dn` **before** NaN processing when `FPCR.AH = 0`, so a NaN `a` comes out with its
@@ -3071,13 +3077,13 @@ binary16 operation because `24 >= 2*11 + 2`; FMA is excluded.
 | Op | x86-64 | AArch64 | `wasm32` |
 |---|---|---|---|
 | `l.fma` f64, f32 | `vfmadd231sd/ss` (hot, `(fma3)`), `rt_fma_soft_f64/f32` (cold) | `fmadd d` / `s` (ARMv8.0 baseline) | `rt_fma_soft_f64/f32` (exact, replaces the compensated `rt_wasm_fma` and the `f32` double rounding) |
-| `l.fmsub` f64, f32 | `vfnmadd231sd/ss` (MIR `210`/`211`, hot), `rt_fmsub_soft_f64/f32` (cold) | `fmsub d` / `s`, `Dn = a` | `rt_fmsub_soft_f64/f32` |
+| `l.fmsub` f64, f32 | `vfnmadd231sd/ss` (MIR `215`/`216`, hot), `rt_fmsub_soft_f64/f32` (cold) | `fmsub d` / `s`, `Dn = a` | `rt_fmsub_soft_f64/f32` |
 | `v.fma` f64x2 / f32x4 | today's FMA3 form (hot, `(fma3)`), `rt_fma_soft_v2f64/v4f32` via scratch (cold) | `fmla v.2d` / `v.4s` | per-lane `rt_fma_soft_*`; `relaxed_madd` never used |
 | `v.fma` integer lanes, 32-byte FP | unchanged (Section 8.2 legalization table) | unchanged | unchanged (`wasm32` already rejects non-16-byte vectors) |
-| `v.sdot` i16 | `pmaddwd t, a, b` (MIR `212`) + `paddd dst, acc, t` | `smull p0.4s, a.4h, b.4h`; `smull2 p1.4s, a.8h, b.8h`; `addp r.4s, p0.4s, p1.4s`; `add dst.4s, acc.4s, r.4s` | `i32x4.dot_i16x8_s` + `i32x4.add` |
+| `v.sdot` i16 | `pmaddwd t, a, b` (MIR `217`) + `paddd dst, acc, t` | `smull p0.4s, a.4h, b.4h`; `smull2 p1.4s, a.8h, b.8h`; `addp r.4s, p0.4s, p1.4s`; `add dst.4s, acc.4s, r.4s` | `i32x4.dot_i16x8_s` + `i32x4.add` |
 | `v.sdot` i8 | Section 8.3 sequence S8-X | `sdot dst.4s, a.16b, b.16b` (dst tied to `acc`) with `+dotprod`, else sequence S8-A | Section 8.3 sequence S8-W |
-| `v.f16.widen` | F16C: `vcvtph2ps` (MIR `220`) on the selected 64-bit half (`pshufd 0xEE` first for `H = 1`); else cold `rt_f16_widen_v` | `fcvtl` / `fcvtl2` | `rt_f16_widen_v` |
-| `v.f16.narrow` | F16C: `vcvtps2ph t0, lo, 0`, `vcvtps2ph t1, hi, 0` (MIR `221`, each yields 4 lanes in the low 64 bits), `punpcklqdq t0, t1`, then NaN canonicalization: `cmpps m0, lo, lo, 3` / `cmpps m1, hi, hi, 3` (MIR `218`, unordered), `packssdw m0, m1` (MIR `217`), `pand c, m0, k7e00`, `pandn m0, t0` (MIR `219`), `por dst, c, m0`; else cold `rt_f16_narrow_v` | `fcvtn` + `fcvtn2` + `fcmeq`/`bsl` NaN canonicalization | `rt_f16_narrow_v` |
+| `v.f16.widen` | F16C: `vcvtph2ps` (MIR `225`) on the selected 64-bit half (`pshufd 0xEE` first for `H = 1`); else cold `rt_f16_widen_v` | `fcvtl` / `fcvtl2` | `rt_f16_widen_v` |
+| `v.f16.narrow` | F16C: `vcvtps2ph t0, lo, 0`, `vcvtps2ph t1, hi, 0` (MIR `226`, each yields 4 lanes in the low 64 bits), `punpcklqdq t0, t1`, then NaN canonicalization: `cmpps m0, lo, lo, 3` / `cmpps m1, hi, hi, 3` (MIR `223`, unordered), `packssdw m0, m1` (MIR `222`), `pand c, m0, k7e00`, `pandn m0, t0` (MIR `224`), `por dst, c, m0`; else cold `rt_f16_narrow_v` | `fcvtn` + `fcvtn2` + `fcmeq`/`bsl` NaN canonicalization | `rt_f16_narrow_v` |
 | `l.f16.widen` / `l.f16.narrow` | F16C one-lane form (hot, `(f16c)`), cold `rt_f16_widen_s` / `rt_f16_narrow_s` | `fcvt s, h` / `fcvt h, s` + NaN fixup | `rt_f16_widen_s` / `rt_f16_narrow_s` |
 
 </details>
@@ -3102,13 +3108,13 @@ S8-A  (AArch64 without +dotprod; t0..t7, r are early-clobber vector temps disjoi
   add    dst.4s, acc.4s, r.4s ; accumulate; dst may share acc's register
 
 S8-X  (x86-64 SSE2; t0..t3 are temps disjoint from acc, a, b)
-  movdqa t0, a ; punpcklbw t0, t0 ; psraw t0, 8      ; a[0..7]  sign-extended to i16 (MIR 213, 215)
-  movdqa t1, a ; punpckhbw t1, t1 ; psraw t1, 8      ; a[8..15]                       (MIR 214, 215)
+  movdqa t0, a ; punpcklbw t0, t0 ; psraw t0, 8      ; a[0..7]  sign-extended to i16 (MIR 218, 220)
+  movdqa t1, a ; punpckhbw t1, t1 ; psraw t1, 8      ; a[8..15]                       (MIR 219, 220)
   movdqa t2, b ; punpcklbw t2, t2 ; psraw t2, 8
   movdqa t3, b ; punpckhbw t3, t3 ; psraw t3, 8
-  pmaddwd t0, t2                                    ; i32 lanes: pairs (0,1) (2,3) (4,5) (6,7)   (MIR 212)
+  pmaddwd t0, t2                                    ; i32 lanes: pairs (0,1) (2,3) (4,5) (6,7)   (MIR 217)
   pmaddwd t1, t3                                    ; pairs (8,9) (10,11) (12,13) (14,15)
-  movdqa t2, t0 ; shufps t2, t1, 0x88               ; [p0 p2 q0 q2]                              (MIR 216)
+  movdqa t2, t0 ; shufps t2, t1, 0x88               ; [p0 p2 q0 q2]                              (MIR 221)
   shufps t0, t1, 0xDD                               ; [p1 p3 q1 q3]
   paddd  t0, t2                                     ; lanes (0..3) (4..7) (8..11) (12..15)
   paddd  t0, acc ; movdqa dst, t0                   ; accumulate
@@ -3151,7 +3157,7 @@ The R2 `pshufd + paddd` x86-64 regrouping was incomplete (`pshufd` permutes one 
   `xa-air-m4b-rt-data` (`src/xa_comp_mod_mir.aln:883`), its name to the x86-64 MIR verifier's RIP-relative
   feature-flag allowlist `xav-amir-rrip-raw-lbl-p` (`tools/ir_verify/xa_irv_mir.aln:48`; a negative checks that a
   RIP-relative read of an unlisted `rt_has_*` word is still rejected), and the GAS printer and name table of `src/xa_ir_asm.aln`
-  learn MIR `210..221`. W13-D enumerates at track start every caller of `m4b_detect_cpu_features` (the executable
+  learn MIR `215..226`. W13-D enumerates at track start every caller of `m4b_detect_cpu_features` (the executable
   `_start` path at `src/xa_comp_mod_tramp.aln:159` and every `--lib` and JIT host initialization that sets
   `rt_has_avx2_fma`) and adds a forced-off test per path.
 
@@ -3211,7 +3217,7 @@ intermediate `f32` values have no other use into one `.8h` op, bit-identical by 
   zeros, subnormal results, overflow); every NaN combination of `a`, `b`, `c` (signaling and quiet, both signs) against
   the per-target table and against hardware where present; 10^7 random triples soft vs hardware (`[SKIP]` without FMA3
   or an AArch64 host); forced fallback on FMA3 hosts.
-- **Encoders**: exact-byte fixtures for every new x86-64 MIR opcode `210..221` (`vfnmadd231sd/ss`, `pmaddwd`,
+- **Encoders**: exact-byte fixtures for every new x86-64 MIR opcode `215..226` (`vfnmadd231sd/ss`, `pmaddwd`,
   `punpcklbw/hbw`, `psraw` imm, `shufps` imm, `packssdw`, `cmpps` imm, `pandn`, `vcvtph2ps`, `vcvtps2ph` imm) including
   `xmm8..xmm15` REX.R/REX.B, VEX.R/VEX.B and `vvvv` extended registers, added to `xa_irv_encoder.aln` fixtures and the
   `elf_vs_gas` corpus (`[SKIP]` without `as`/`objdump`), plus a negative that MIR numbers `208`/`209` are not reused;
@@ -4007,7 +4013,7 @@ lines that appear in the summary; they never count as PASS.
 | Post-RA checker | A, B | clean |
 | BT gate (Section 3.4) | all | backtrace text identical on linked executables |
 | Size policy (Phase 0) | all | green, no ratchet edit, every changed definition listed with its length |
-| AIR budget (Section 2.1) | all | measured `program-base..head` ledger within the track ceiling and within 8,000 cumulatively through W14-Z; portable opcode count `<= 205`; x86-64 MIR opcodes only in the block W13-0 reserved (`210..221`, or the replacement block recorded in Sections 1.7 and 2.1; the gate reads the block from the W13-0 ledger entry, never a hard-coded range) |
+| AIR budget (Section 2.1) | all | measured `program-base..head` ledger within the track ceiling and within 8,000 cumulatively through W14-Z; portable opcode count `<= 205`; x86-64 MIR opcodes only in the block W13-0 reserved (`215..226`, or the replacement block recorded in Sections 1.7 and 2.1; the gate reads the block from the W13-0 ledger entry, never a hard-coded range) |
 | `make templates-check` | any change reaching x86-64 runtime lowering | fresh; the shard `(fpre ...)` record set equals `xa-air-rt-fpre-table` |
 | Lean 4 (`make verify`) | all | unchanged counts, `0 sorry`, `0 sorryAx` |
 | Encoders | D, W14-D | exact-byte x86-64 and AArch64 fixtures; `elf_vs_gas` (x86-64), AArch64 assembler cross-check and WASM validation as available |
@@ -4539,7 +4545,7 @@ rule that review relied on.
 | RB10 | MEDIUM | 7.1 names the T21 4.7 / C5 rules W13-C supersedes (parameter relations, cross-call publication), extends (backedge witnesses) and keeps; T21-absent SpMV fixture is baseline-valid source with a runtime relation plus an AIR-H fixture (1.6, 7.1, 7.6). |
 | RB11 | MEDIUM | `wall` / `sum` / `fused` timer columns for the fused M4b workers; `o2-finish` path assertion at 63, 64 and 127 functions in both unified-JIT modes (9.4). |
 | RB12 | LOW | Contract change stated as such; `nogc` admission resolved as in RA3 (1.5, 3.3, 5.1, 8.2). |
-| Live | n/a | x86-64 MIR opcodes `0..209` are claimed on `origin/main`; W13-D reserves `210..221` in W13-0 (1.5, 1.7, 2.1, 4.1 item 10, 8.3, 8.7). |
+| Live | n/a | x86-64 MIR opcodes `0..214` are claimed on `origin/main`; W13-D reserves `215..226` in W13-0 (1.5, 1.7, 2.1, 4.1 item 10, 8.3, 8.7). |
 
 </details>
 

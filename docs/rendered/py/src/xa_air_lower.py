@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 236 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 237 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2672,6 +2672,20 @@ def xa_air_l_ternary_h_op(hn):
         return "h.vec.set"
     elif al_equal(hn, "map-put"):
         return "h.map.put"
+    else:
+        return None
+
+# AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
+# W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+def xa_air_l_w13_fp_builtin(hn):
+    if al_equal(hn, "f64-fma"):
+        return [3, 3, "rt_b_f64_fma", None]
+    elif al_equal(hn, "f32-fma"):
+        return [3, 3, "rt_b_f32_fma", None]
+    elif al_equal(hn, "f16-bits->f32"):
+        return [1, 1, "rt_b_f16_bits_to_f32", None]
+    elif al_equal(hn, "f32->f16-bits"):
+        return [1, 1, "rt_b_f32_to_f16_bits", None]
     else:
         return None
 

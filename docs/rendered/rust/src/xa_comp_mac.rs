@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 194 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1841,6 +1841,15 @@ pub fn xa_builtin_info_under(name: Val) -> Val {
     } else {
         None
     }
+}
+
+/// Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
+/// runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
+pub fn xa_w13_fp_builtin_reserved_p(nm: Val) -> bool {
+    (
+        (nm == "f64-fma") ||
+        ((nm == "f32-fma") || ((nm == "f16-bits->f32") || (nm == "f32->f16-bits")))
+    )
 }
 
 /// First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.

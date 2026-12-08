@@ -3,11 +3,12 @@
 ;;; 11. CLI Argument Parsing & Exported Entry Point (xa-cli-main)
 ;;; ============================================================================
 
-;;; Options vec (11 slots):
+;;; Options vec (12 slots):
 ;;; 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+;;; 11:fp-contract ("", "off" or "fast")
 ;; Construct the default CLI options vector expected by xal-parse-cli.
 (def- xal-default-cli-opts () -> vec
-  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil))
+  (vec "" "" "" "" 4 180224 nil nil "x86_64-linux" "" nil ""))
 
 ;; Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
 (def xal-parse-cli ((args xal-StrList) (opts vec))
@@ -28,6 +29,10 @@
           (xal-parse-cli rem (put opts 6 t)))
          ((equal flag "--verify-ir")
           (xal-parse-cli rem (put opts 10 t)))
+         ((or (equal flag "--fp-contract=fast") (equal flag "--fp-contract=off"))
+          (if (fx< (len opts) 12)
+            (values nil "Internal error: --fp-contract requires a 12-slot options vector")
+            (xal-parse-cli rem (put opts 11 (sub flag 14 (len flag))))))
          ((equal flag "--strict-types")
           (if (equal (at opts 9) "notc")
             (values nil "CLI error: --strict-types cannot be combined with --no-typecheck")

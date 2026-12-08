@@ -220,6 +220,7 @@ export function xaBeA64TrimFrame(irList: unknown, fr: unknown): unknown {
   const oldTot = xaBeA64FrTotBelow(fr);
   if ((al_truthy(xaBeA64FrFramelessP(fr)) ||
     (xaBeA64FrAllocaBase(fr) < 0n) ||
+    (xaBeA64FrTier2OutBytes(fr) > 0n) ||
     (posProf === null) ||
     (oldTot > 4095n))) {
     return irList;
@@ -2303,7 +2304,9 @@ export function xaBeA64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
     return seenPro;
   } else {
     const ins = head(xs);
-    if (al_equal(ins, [sym("cmp-sp"), 31n, 16n])) {
+    if (((!al_truthy(seenPro)) && al_truthy(xaBeA64Tier2InP(xs)))) {
+      return null;
+    } else if (al_equal(ins, [sym("cmp-sp"), 31n, 16n])) {
       return xaBeA64RcsCanStripFrameP(tail(xs), seenPro);
     } else if (((!al_truthy(seenPro)) &&
       al_equal(ins, [sym("stp-pre"), 29n, 30n, 31n, -2n]) &&

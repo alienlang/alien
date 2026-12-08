@@ -1103,7 +1103,8 @@ xa_be_a64_build_elf_from_cmod_tgt(Cmod0, Prof) ->
     BcloTbl = xa_air_rt_bclo_table(),
     case ((VerifyIr =:= nil orelse VerifyIr =:= []) andalso
         (Sb =:= nil orelse Sb =:= []) andalso
-        (NF0 >= 64)) of
+        (NF0 >= 64) andalso
+        al_null(xa_air_wproof_module_proposals_p(Cmod0))) of
         true ->
             Sr = xa_air_l_scan_cmod(Cmod0, TopFn, nil),
             case al_truthy(xa_air_err_p(Sr)) of

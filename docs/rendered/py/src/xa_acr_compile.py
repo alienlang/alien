@@ -510,7 +510,10 @@ def xa_acr_front_opts(forms, o2_p, preempt_p, jit_msg, caps_str, contracts, dbg)
         n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))))
         par_p = (
             al_bool((xa_cmod_sandbox_p(cmod0) is None)) and
-            (al_bool((xa_cmod_caps(cmod0) is None)) and al_bool((n_f0 >= 160)))
+            (
+                al_bool((xa_cmod_caps(cmod0) is None)) and
+                (al_bool((n_f0 >= 160)) and al_bool((xa_air_wproof_module_proposals_p(cmod0) is None)))
+            )
         )
         lw = xa_acr_c_front_lower(cmod0, top_fn, xa_air_build_fn_lbl_map(cmod0, top_fn), par_p)
         cmod0b = nth(1, lw)

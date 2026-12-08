@@ -2083,7 +2083,13 @@ pub fn xa_acr_front(forms: Val, o2_p: Val, preempt_p: Val, jit_msg: Val) -> Val 
     let n_f0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(cmod0)) + xa_list_len(xa_cmod_xcmtops(cmod0))));
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let sb = xa_cmod_sandbox_p(cmod0);
-    let par_p = (sb.is_none() && (xa_cmod_caps(cmod0).is_none() && (n_f0 >= 160)));
+    let par_p = (
+        sb.is_none() &&
+        (
+            xa_cmod_caps(cmod0).is_none() &&
+            ((n_f0 >= 160) && xa_air_wproof_module_proposals_p(cmod0).is_none())
+        )
+    );
     if (!al_truthy(&(par_p))) {
         xa_acr_fr_seq(cmod0, top_fn, fn_lbl_map0, None, preempt_p, jit_msg)
     } else {

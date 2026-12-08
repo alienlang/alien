@@ -2293,7 +2293,10 @@ xa_acr_front(Forms, O2P, PreemptP, JitMsg) ->
     NF0 = al_wrap((xa_list_len(xa_cmod_xcmfunord(Cmod0)) + xa_list_len(xa_cmod_xcmtops(Cmod0)))),
     FnLblMap0 = xa_air_build_fn_lbl_map(Cmod0, TopFn),
     Sb = xa_cmod_sandbox_p(Cmod0),
-    ParP = ((Sb =:= nil orelse Sb =:= []) andalso al_null(xa_cmod_caps(Cmod0)) andalso (NF0 >= 160)),
+    ParP = ((Sb =:= nil orelse Sb =:= []) andalso
+        al_null(xa_cmod_caps(Cmod0)) andalso
+        (NF0 >= 160) andalso
+        al_null(xa_air_wproof_module_proposals_p(Cmod0))),
     case (not al_truthy(ParP)) of
         true -> xa_acr_fr_seq(Cmod0, TopFn, FnLblMap0, nil, PreemptP, JitMsg);
         false ->

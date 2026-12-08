@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 193 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 194 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1880,6 +1880,18 @@ function xaBuiltinInfoUnder(name) {
   } else {
     return null;
   }
+}
+
+/**
+ * Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
+ * runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
+ */
+/** @returns {boolean} */
+function xaW13FpBuiltinReservedP(nm) {
+  return (
+    al_equal(nm, "f64-fma") ||
+    (al_equal(nm, "f32-fma") || (al_equal(nm, "f16-bits->f32") || al_equal(nm, "f32->f16-bits")))
+  );
 }
 
 /** First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil. */

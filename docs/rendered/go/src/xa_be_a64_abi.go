@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -897,11 +897,11 @@ func xaBeA64FprId(rname any) any {
 	}
 }
 
-// Frame descriptor (26-element vector, indices 0..25):
+// Frame descriptor (27-element vector, indices 0..26):
 // (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 //      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
 //      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-//      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map)
+//      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes)
 // Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
 func xaBeA64FrCountedP(fr any) any {
 	return alAt(fr, 1)
@@ -1025,6 +1025,16 @@ func xaBeA64FrPosAfterProf(fr any) any {
 // Frame accessor: pre-resolved `vname -> xloc` operand map built once per function.
 func xaBeA64FrXlocMap(fr any) any {
 	return alAt(fr, 25)
+}
+
+// Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+// frame trimming never shrinks it.
+func xaBeA64FrTier2OutBytes(fr any) any {
+	if (alLen(fr) > 26) {
+		return alAt(fr, 26)
+	} else {
+		return 0
+	}
 }
 
 // Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
@@ -1638,7 +1648,10 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 	allocaOffsMap := alTail(allocaScan)
 	hasAlloca := (totalAllocaBytes > 0)
 	isrP := xaAirVHasAttrP(xaAirFnAttrs(airFn), "isr")
+	t2Out := xaBeA64Tier2OutBytes(airFn)
 	canFramelessBase := ((!alTruthy(forceFrameP)) &&
+		(t2Out == 0) &&
+		(!alTruthy(xaBeA64Tier2InP(airFn))) &&
 		(!alTruthy(effCounted)) &&
 		(!alTruthy(isrP)) &&
 		(!alTruthy(hasCall)) &&
@@ -1723,9 +1736,9 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 		if alTruthy(framelessP) {
 			return 0
 		} else if alTruthy(hasAlloca) {
-			return allocaEndPos
+			return alWrap((allocaEndPos + t2Out))
 		} else {
-			return xaBeA64AlignUp(alWrap((tmpBase + 64)), 16)
+			return alWrap((xaBeA64AlignUp(alWrap((tmpBase + 64)), 16) + t2Out))
 		}
 	}()
 	fr := []any{
@@ -1755,6 +1768,7 @@ func xaBeA64BuildFrameWithScan(airFn any, mfn any, raRes any, vrepM any, fscan a
 		allocaOffsMap,
 		posAfterProf,
 		nil,
+		t2Out,
 	}
 	return alPut(fr, 25, xaBeA64BuildXlocs(vregs, 0, nv, locMap, fr, nil))
 }
@@ -2554,12 +2568,12 @@ func xaBeA64MirUseKind(opstr any) any {
 }
 
 // Bundle per-instruction AArch64 RA use-constraint parameters (op name, arg/ret regs, FP regs, call flag).
-func xaBeA64MirMkUseCfg(opstr any, target any, fixedCallP any, retP any) any {
+func xaBeA64MirMkUseCfg(opstr any, target any, fixedCallP any, retP any, lay any) any {
 	ukind := func() any { if alTruthy(fixedCallP) { return 0 }; return xaBeA64MirUseKind(opstr) }()
 	argRegs := func() any { if alTruthy(fixedCallP) { return func() any { if alTruthy(retP) { return xaAirRaTgtRets(target) }; return xaAirRaTgtArgs(target) }() }; return nil }()
 	nTargs := func() any { if (argRegs == nil) { return 0 }; return xaListLen(argRegs) }()
 	tfp := func() any { if alTruthy(fixedCallP) { return xaAirRaTgtFp(target) }; return nil }()
-	return []any{ukind, argRegs, tfp, fixedCallP, nTargs}
+	return []any{ukind, argRegs, tfp, fixedCallP, nTargs, lay, retP}
 }
 
 // Fast O(1) first-byte check whether a normalized RA representation string is `"f64"`, `"f32"`, or `"simd"`.
@@ -2661,7 +2675,7 @@ func xaBeA64MirAddUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ucfg any
 				conRaw := func() any {
 					if alTruthy(fixedCallP) {
 						if alTruthy(fpOrSimd) {
-							if (fidx < 8) {
+							if alTruthy(func() any { if alTruthy(nth(6, ucfg)) { return xaAirIntFpRetRegP(nth(5, ucfg), fidx) }; return xaAirIntFpArgRegP(nth(5, ucfg), fidx) }()) {
 								return []any{alSym("fixed"), nth(fidx, tfp)}
 							} else {
 								return alSym("fp")
@@ -2706,7 +2720,7 @@ func xaBeA64MirAddUsesRaw(rawArgs any, rawIdx any, vmap any, vrepM any, ucfg any
 }
 
 // Attach AArch64 RA definition constraints (x0 for `l.sys`, x0..x7 / d0..d7 for calls/rets) to instruction defs.
-func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any, nTrets any, tfp any, callOrRet any, gidx any, fidx any, acc any) any {
+func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any, nTrets any, tfp any, callOrRet any, gidx any, fidx any, acc any, lay any) any {
 	if (dvids == nil) {
 		return reverse(acc)
 	} else {
@@ -2717,7 +2731,7 @@ func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any,
 				return []any{alSym("fixed"), "x0"}
 			} else if alTruthy(callOrRet) {
 				if alTruthy(fpOrSimd) {
-					if (fidx < 8) {
+					if alTruthy(xaAirIntFpRetRegP(lay, fidx)) {
 						return []any{alSym("fixed"), nth(fidx, tfp)}
 					} else {
 						return alSym("fp")
@@ -2749,18 +2763,33 @@ func xaBeA64MirBuildDefsLoop(dvids any, idx any, vrepM any, sysP any, trets any,
 			gidx1,
 			fidx1,
 			alCons(xaAirRaMkDef(vid, con), acc),
+			lay,
 		)
 	}
 }
 
-// Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers.
-func xaBeA64MirBuildDefs(dvids any, idx any, vrepM any, opstr any, target any, callP any, retP any, gidx any, fidx any, acc any) any {
+// Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers (the
+// result half of the call's layout `lay`, nil for today's convention).
+func xaBeA64MirBuildDefs(dvids any, idx any, vrepM any, opstr any, target any, callP any, retP any, gidx any, fidx any, acc any, lay any) any {
 	callOrRet := alOr(callP, func() any { return retP })
 	sysP := ((!alTruthy(callOrRet)) && alEqual(opstr, "l.sys"))
 	trets := func() any { if alTruthy(callOrRet) { return xaAirRaTgtRets(target) }; return nil }()
 	nTrets := func() any { if alTruthy(callOrRet) { return xaListLen(trets) }; return 0 }()
 	tfp := func() any { if alTruthy(callOrRet) { return xaAirRaTgtFp(target) }; return nil }()
-	return xaBeA64MirBuildDefsLoop(dvids, idx, vrepM, sysP, trets, nTrets, tfp, callOrRet, gidx, fidx, acc)
+	return xaBeA64MirBuildDefsLoop(
+		dvids,
+		idx,
+		vrepM,
+		sysP,
+		trets,
+		nTrets,
+		tfp,
+		callOrRet,
+		gidx,
+		fidx,
+		acc,
+		lay,
+	)
 }
 
 // Check whether any vreg in a function carries an FP or SIMD representation so integer-only functions skip `vrep-m` lookups.
@@ -2816,7 +2845,7 @@ func xaBeA64MirPlainDefs(defVids any, vrepM any) any {
 	} else if ((vrepM == nil) && (alTail(defVids) == nil)) {
 		return []any{xaAirRaMkDef(alHead(defVids), alSym("any"))}
 	} else {
-		return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, nil, nil, 0, nil, nil, 0, 0, nil)
+		return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, nil, nil, 0, nil, nil, 0, 0, nil, nil)
 	}
 }
 
@@ -2867,7 +2896,7 @@ func xaBeA64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 			return xaAirRaMkMinst(opstr, uses, nil, clobbers, 0)
 		} else if ((c2 == 115) && alEqual(opstr, "l.sys")) {
 			uses := xaBeA64MirAddUsesRaw(rawArgs, 0, vmap, vrepM, []any{2, nil, nil, nil, 0}, 0, 0, nil, nil)
-			defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, true, nil, 0, nil, nil, 0, 0, nil) }()
+			defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefsLoop(defVids, 0, vrepM, true, nil, 0, nil, nil, 0, 0, nil, nil) }()
 			return xaAirRaMkMinst(opstr, uses, defs, []any{"x0", "x1", "x2", "x3", "x4", "x5", "x8"}, 0)
 		} else {
 			uses := xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
@@ -2881,13 +2910,13 @@ func xaBeA64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 	} else if ((c0 == 99) && alEqual(opstr, "call.ext")) {
 		cargs := func() any { if (pairp(rawArgs) && pairp(alTail(rawArgs))) { return alTail(alTail(rawArgs)) }; return nil }()
 		uses := xaBeA64MirAddUsesNofixed(cargs, vmap, vrepM, nil)
-		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, true, nil, 0, 0, nil) }()
+		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, true, nil, 0, 0, nil, nil) }()
 		clobs := xaAppendFast(allCallerClobs, xaAirRaTgtRoot(target))
 		return xaAirRaMkMinst(opstr, uses, defs, clobs, 3)
 	} else if ((c0 == 99) && alEqual(opstr, "call.ext.raw")) {
 		cargs := func() any { if (pairp(rawArgs) && pairp(alTail(rawArgs))) { return alTail(alTail(rawArgs)) }; return nil }()
 		uses := xaBeA64MirAddUsesNofixed(cargs, vmap, vrepM, nil)
-		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, true, nil, 0, 0, nil) }()
+		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, true, nil, 0, 0, nil, nil) }()
 		return xaAirRaMkMinst(opstr, uses, defs, allCallerClobs, 2)
 	} else {
 		attrs := xaAirInstAttrs(ins)
@@ -2970,16 +2999,17 @@ func xaBeA64MirInstOp(ins any, opstr any, c0 any, vmap any, vrepM any, target an
 				return alAnd((!(rtCallee == nil)), func() any { return xaBeA64RtVariadicP(rtCallee) })
 			},
 		)
+		lay := func() any { if alTruthy(callP) { return xaAirIntCallLayout(ins, target) }; return nil }()
 		fixedCallP := alAnd(callP, func() any { return ((!alTruthy(cloCallP)) && (!alTruthy(varRtP))) })
 		uses := func() any {
 			if alTruthy(fixedCallP) {
-				ucfg := xaBeA64MirMkUseCfg(opstr, target, true, nil)
+				ucfg := xaBeA64MirMkUseCfg(opstr, target, true, nil, lay)
 				return xaBeA64MirAddUsesRaw(rawArgs, 0, vmap, vrepM, ucfg, 0, 0, nil, nil)
 			} else {
 				return xaBeA64MirAddUsesNofixed(rawArgs, vmap, vrepM, nil)
 			}
 		}()
-		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, callP, nil, 0, 0, nil) }()
+		defs := func() any { if (defVids == nil) { return nil }; return xaBeA64MirBuildDefs(defVids, 0, vrepM, opstr, target, callP, nil, 0, 0, nil, lay) }()
 		return xaAirRaMkMinst(opstr, uses, defs, clobbers, flags)
 	}
 }
@@ -3067,7 +3097,7 @@ func xaBeA64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any
 // Lower all AIR blocks and terminators into RA MIR blocks while collecting `l.clo.self` vreg ids,
 // `h.case` hints, frame-retaining tailcall safepoints, and abnormal catch edges in a single pass.
 // local
-func xaBeA64MirBlocksLoopCs(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, blkAcc any, spP any, catchP any, csAcc any) any {
+func xaBeA64MirBlocksLoopCs(blocks any, i any, n any, bmap any, bpvids any, vmap any, vrepM any, abnEdgesM any, target any, allCallerClobs any, blkAcc any, spP any, catchP any, csAcc any, fnLay any) any {
 	if (i >= n) {
 		csVids := func() any { if (csAcc == nil) { return nil }; return reverse(csAcc) }()
 		mblks0 := xaAirListToVec(reverse(blkAcc))
@@ -3117,7 +3147,7 @@ func xaBeA64MirBlocksLoopCs(blocks any, i any, n any, bmap any, bpvids any, vmap
 		)
 		tmUses := func() any {
 			if alTruthy(tmFixedCallP) {
-				tmUcfg := xaBeA64MirMkUseCfg(tmOp, target, true, retP)
+				tmUcfg := xaBeA64MirMkUseCfg(tmOp, target, true, retP, xaAirIntTermLayout(tm, tmOp, fnLay, target))
 				return xaBeA64MirAddUsesRaw(tmArgs, 0, vmap, vrepM, tmUcfg, 0, 0, nil, nil)
 			} else {
 				return xaBeA64MirAddUsesNofixed(tmArgs, vmap, vrepM, nil)
@@ -3157,6 +3187,7 @@ func xaBeA64MirBlocksLoopCs(blocks any, i any, n any, bmap any, bpvids any, vmap
 			alOr(spP, func() any { return blkSp }),
 			alOr(catchP, func() any { return blkCatch }),
 			csAcc1,
+			fnLay,
 		)
 	}
 }
@@ -3178,6 +3209,7 @@ func xaBeA64MirBlocksLoop(blocks any, i any, n any, bmap any, bpvids any, vmap a
 		blkAcc,
 		spP,
 		catchP,
+		nil,
 		nil,
 	)
 	mblks0 := nth(0, res)
@@ -3453,7 +3485,7 @@ func xaBeA64MirScanInst(ins any, op any, c0 any, valtbl any, fnLblMap any, sc an
 }
 
 // Compact 7-arg fused MIR + frame/callee-mask instruction loop
-// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
+// (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay)`).
 // local
 func xaBeA64MirInstsRevScan(insts any, i any, n any, menv any, acc any, fmask any, csSc any) any {
 	if (i >= n) {
@@ -3564,7 +3596,13 @@ func xaBeA64MirBlocksLoopScan(i any, n any, menv any, blkAcc any, bflags any, cs
 		)
 		tmUses := func() any {
 			if alTruthy(tmFixedCallP) {
-				tmUcfg := xaBeA64MirMkUseCfg(tmOp, target, true, retP)
+				tmUcfg := xaBeA64MirMkUseCfg(
+					tmOp,
+					target,
+					true,
+					retP,
+					xaAirIntTermLayout(tm, tmOp, alAt(menv, 11), target),
+				)
 				return xaBeA64MirAddUsesRaw(tmArgs, 0, vmap, vrepM, tmUcfg, 0, 0, nil, nil)
 			} else {
 				return xaBeA64MirAddUsesNofixed(tmArgs, vmap, vrepM, nil)
@@ -3693,6 +3731,7 @@ func xaBeA64BuildMirWithScanNhr(airFn any, target any, fnLblMap any, nhrM any) a
 		valtbl,
 		fnLblMap,
 		nhrM,
+		xaAirIntFnLayout(airFn, target),
 	}
 	bres := xaBeA64MirBlocksLoopScan(0, nblks, menv, nil, 0, nil, []any{0, nil, nil, map[any]any{}})
 	return []any{
@@ -3756,6 +3795,7 @@ func xaBeA64BuildMir(airFn any, target any) any {
 		nil,
 		nil,
 		nil,
+		xaAirIntFnLayout(airFn, target),
 	)
 	return []any{
 		xaAirRaMkMfn(
@@ -3771,5 +3811,71 @@ func xaBeA64BuildMir(airFn any, target any) any {
 		bmap,
 		nth(3, bres),
 	}
+}
+
+// Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`); direct calls stage arguments and
+// receive results only through the B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+func xaBeA64LowerInstOpC(ins any, ctx any, st any, opstr any, args any, dsts any, valtbl any) any {
+	fnLblMap := alAt(ctx, 0)
+	dataMap := alAt(ctx, 1)
+	locMap := alAt(ctx, 2)
+	vmap := alAt(ctx, 3)
+	fr := alAt(ctx, 4)
+	if (alEqual(opstr, "call") || alEqual(opstr, "call.u")) {
+		cname := xaAirVCalleeName(args)
+		flbl := xaBeA64FnLbl(cname, fnLblMap)
+		useCntM := alAt(ctx, 8)
+		st0 := func() any { if alTruthy(xaBeA64DstsNeedMvP(dsts, useCntM, nil)) { return xaBeA64Emit([]any{alSym("str-x"), 31, 28, 224}, st) }; return st }()
+		st1 := func() any {
+			__th_1 := st0
+			__th_2 := xaBeA64CallStageArgs(ins, args, valtbl, locMap, vmap, fr, dataMap, __th_1)
+			return xaBeA64Emit([]any{alSym("bl"), flbl}, __th_2)
+		}()
+		return xaBeA64CallRecv(ins, dsts, locMap, vmap, fr, useCntM, st1)
+	} else if alEqual(opstr, "call.rt") {
+		return xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, alAt(ctx, 8), st)
+	} else if (alEqual(opstr, "call.ext") || alEqual(opstr, "call.ext.raw")) {
+		cmodC := func() any { if (alLen(ctx) > 13) { return alAt(ctx, 13) }; return nil }()
+		td := func() any { if (cmodC == nil) { return nil }; return xaCmodTargetDesc(cmodC) }()
+		return xaBeA64EmitCallExt(
+			alEqual(opstr, "call.ext.raw"),
+			dsts,
+			args,
+			locMap,
+			vmap,
+			fr,
+			valtbl,
+			dataMap,
+			cmodC,
+			td,
+			st,
+		)
+	} else if alEqual(opstr, "call.clo") {
+		return xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, alAt(ctx, 8), st)
+	} else {
+		panic(alCat("Unsupported AIR-L instruction in xa_be_a64: ", opstr))
+	}
+}
+
+// Root symbol of AArch64 MIR dumps: `xa-air-a64-mir-dump` until W13-A switches to `xa-air-a64-mir-dump-v2`.
+func xaBeA64MirDumpRoot() any {
+	return "xa-air-a64-mir-dump"
+}
+
+// Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
+// ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+func xaBeA64MirDumpEv(afn any, irList any) any {
+	t2 := xaBeA64Tier2DumpEv(afn, irList)
+	if alEqual(t2, "") {
+		return ""
+	} else {
+		return alCat(" (ev 1 ", alCat(t2, ")"))
+	}
+}
+
+// Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
+// the `-v2` root with the verified AIR-L module `air-l`).
+func xaBeA64MirDumpHead(mode any, airH any, airL any) any {
+	return alCat("(", alCat(xaBeA64MirDumpRoot(), alCat(" \"", alCat(mode, "\" nil nil\n"))))
 }
 

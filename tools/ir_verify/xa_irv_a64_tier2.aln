@@ -1,0 +1,8 @@
+;;; tools/ir_verify/xa_irv_a64_tier2.aln -- AArch64 Tier-2 raw f64 argument checks (W13-B shard; W13-0 stub).
+;;; Track W13-B replaces the stub with the AArch64 rules of Section 6.2 of docs/AIR-PARETO-W13-DESIGN.md: the
+;;; `tier2-v1` evidence, the recomputed layouts, reaching out-slot stores and incoming-slot entry copies.
+
+;; Check one verified AArch64 MIR entry `fent` (instruction vector `imap`, liveness CFG `cfg` or nil) against the Tier-2
+;; argument rules, given the dump's AIR-L module `lmod`: (values ok msg). The stub accepts every entry.
+(def xav-a64-tier2-check ((fent list) imap cfg lmod) -> (values bool str)
+  (values t "OK"))

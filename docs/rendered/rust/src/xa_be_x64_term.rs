@@ -2997,38 +2997,7 @@ pub fn xa_be_x64_lower_blk_insts(insts: Val, i: Val, n: Val, bstart: Val, air_fn
                     } else {
                         let ipos = al_wrap((bstart + al_wrap((2 * al_wrap((i + 1))))));
                         let st1 = if ((c0 == 108) && (c2 == 102) && ((opstr == "l.fma") || (opstr == "l.fmsub"))) {
-                            {
-                                let args = xa_air_inst_args(ins);
-                                let d0 = head(xa_air_inst_dsts(ins));
-                                let d0_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4));
-                                if (opstr == "l.fmsub") {
-                                    xa_be_x64_emit_fmsub(
-                                        d0_xloc,
-                                        xa_air_v_dst_type(d0),
-                                        nth(0, args),
-                                        nth(1, args),
-                                        nth(2, args),
-                                        al_at(ctx, 2),
-                                        al_at(ctx, 3),
-                                        al_at(ctx, 4),
-                                        al_at(ctx, 1),
-                                        st
-                                    )
-                                } else {
-                                    xa_be_x64_emit_fma(
-                                        d0_xloc,
-                                        xa_air_v_dst_type(d0),
-                                        nth(0, args),
-                                        nth(1, args),
-                                        nth(2, args),
-                                        al_at(ctx, 2),
-                                        al_at(ctx, 3),
-                                        al_at(ctx, 4),
-                                        al_at(ctx, 1),
-                                        st
-                                    )
-                                }
-                            }
+                            xa_be_x64_lower_fma_op(ins, opstr, ctx, st)
                         } else {
                             xa_be_x64_lower_inst_op(ins, ipos, air_fn, ctx, st, opstr, c0, c2)
                         };

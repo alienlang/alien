@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 24 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 28 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -695,4 +695,23 @@ def xa_air_h2l_emit_packed_set(ek, args, known_v, known_i, known_x, dst, st):
     )
     s10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), [head(ret)], src), tail(ret))
     return xa_air_h2l_open_blk(head(join), [[dst, "val", None]], None, s10)
+
+# Drop the entry guards a guard-eliding worker may skip; B calls this where `__air_lam_<name>_f64` is built.
+# The stub drops nothing and returns the function unchanged.
+def xa_air_l_worker_drop_guards(fn):
+    return fn
+
+# Module-wide certifier on final AIR-H, run before any chunk split; returns `(fns . data-kinds)`. With no
+# proposals in the module (always, until W13-C) both inputs come back unchanged.
+def xa_air_wproof_certify_fns(fns, data_kinds):
+    return cons(fns, data_kinds)
+
+# AIR-L revalidation of `wproof` call sites at the end of `xa-air-opt-l-fn`; the stub returns the function.
+def xa_air_wproof_l_check(lfn):
+    return lfn
+
+# Sound over-approximation of "this module may carry W13-C proof proposals", which keeps chunk-local workers
+# (that never see a certificate table) off such modules. The stub reports none.
+def xa_air_wproof_module_proposals_p(cmod):
+    return None
 

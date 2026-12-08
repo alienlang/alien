@@ -50,14 +50,15 @@ function al_sub(s, i, j) { // sub: byte-string slice. APPROXIMATE: a cut inside 
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
 /**
- * Options vec (11 slots):
+ * Options vec (12 slots):
  * 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+ * 11:fp-contract ("", "off" or "fast")
  * Construct the default CLI options vector expected by xal-parse-cli.
  */
 // local
 /** @returns {readonly unknown[]} */
 function xalDefaultCliOpts() {
-  return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", "", null];
+  return ["", "", "", "", 4n, 180224n, null, null, "x86_64-linux", "", null, ""];
 }
 
 /** Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode. */
@@ -78,6 +79,12 @@ function xalParseCli(args, opts) {
       return xalParseCli(rem, mapPut(opts, 6n, true));
     } else if (al_equal(flag, "--verify-ir")) {
       return xalParseCli(rem, mapPut(opts, 10n, true));
+    } else if ((al_equal(flag, "--fp-contract=fast") || al_equal(flag, "--fp-contract=off"))) {
+      if ((al_len(opts) < 12n)) {
+        return [null, "Internal error: --fp-contract requires a 12-slot options vector"];
+      } else {
+        return xalParseCli(rem, mapPut(opts, 11n, al_sub(flag, 14n, al_len(flag))));
+      }
     } else if (al_equal(flag, "--strict-types")) {
       if (al_equal(al_at(opts, 9n), "notc")) {
         return [null, "CLI error: --strict-types cannot be combined with --no-typecheck"];

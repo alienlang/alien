@@ -181,6 +181,9 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         196 | 197 | 210 | 211 => {
             xa_xidx_size(ins)
         }
+        215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
+            xa_x64_mir_w13_reserved_err(head(ins))
+        }
         46 | 47 => {
             8
         }
@@ -1196,6 +1199,9 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         }
         210 | 211 => {
             xa_enc_vsib_raw(ins, acc)
+        }
+        215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
+            xa_x64_mir_w13_reserved_err(op)
         }
         189 => {
             xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)

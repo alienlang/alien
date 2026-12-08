@@ -5911,8 +5911,11 @@ xa_air_h2l_fns_loop(Fns, DataMap, Acc) ->
 %% Legalize an entire AIR-H module into AIR-L and recompute exact interprocedural effect summaries on the
 %% lowered functions.
 xa_air_h2l_mod(Hmod) ->
-    DataMap = xa_air_h2l_build_data_kinds(xa_air_mod_data(Hmod), #{}),
-    Fns1 = xa_air_h2l_fns_loop(xa_air_mod_funcs(Hmod), DataMap, nil),
+    Wcr = xa_air_wproof_certify_fns(
+        xa_air_mod_funcs(Hmod),
+        xa_air_h2l_build_data_kinds(xa_air_mod_data(Hmod), #{})
+    ),
+    Fns1 = xa_air_h2l_fns_loop(al_car(Wcr), al_cdr(Wcr), nil),
     PrivP = xa_air_v_has_attr_p(xa_air_mod_attrs(Hmod), "privileged"),
     Fns = xa_air_l_fix_effects_opts(Fns1, PrivP),
     xa_air_ok(xa_air_mk_mod(xa_air_mod_name(Hmod), xa_air_mod_data(Hmod), Fns, xa_air_mod_attrs(Hmod))).

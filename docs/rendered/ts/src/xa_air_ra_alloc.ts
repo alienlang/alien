@@ -1727,10 +1727,10 @@ export function xaAirRaVidRep(vregs: unknown, vid: unknown): unknown {
 
 /**
  * Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
- * argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
- * A parameter whose representation is unknown stops the mapping (no guesses past it).
+ * argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+ * entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
  */
-export function xaAirRaParamPrefs(params: unknown, vregs: unknown, target: unknown, gidx: unknown, fidx: unknown, m: unknown): unknown {
+export function xaAirRaParamPrefs(params: unknown, vregs: unknown, target: unknown, lay: unknown, gidx: unknown, fidx: unknown, m: unknown): unknown {
   if ((params === null)) {
     return m;
   } else {
@@ -1742,8 +1742,8 @@ export function xaAirRaParamPrefs(params: unknown, vregs: unknown, target: unkno
       const rk = xaAirRaRepKind(rep);
       const fpP = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
       const args = xaAirRaTgtArgs(target);
-      const reg = (al_truthy(fpP) ? ((fidx < 8n) ? nth(fidx, xaAirRaTgtFp(target)) : null) : ((gidx < xaListLen(args)) ? nth(gidx, args) : null));
-      return xaAirRaParamPrefs(tail(params), vregs, target, (al_truthy(fpP) ? gidx : al_wrap((gidx + 1n))), (al_truthy(fpP) ? al_wrap((fidx + 1n)) : fidx), ((reg === null) ? m : mapPut(m, vid, reg)));
+      const reg = (al_truthy(fpP) ? (al_truthy(xaAirIntFpArgRegP(lay, fidx)) ? nth(fidx, xaAirRaTgtFp(target)) : null) : ((gidx < xaListLen(args)) ? nth(gidx, args) : null));
+      return xaAirRaParamPrefs(tail(params), vregs, target, lay, (al_truthy(fpP) ? gidx : al_wrap((gidx + 1n))), (al_truthy(fpP) ? al_wrap((fidx + 1n)) : fidx), ((reg === null) ? m : mapPut(m, vid, reg)));
     }
   }
 }
@@ -1773,7 +1773,7 @@ export function xaAirRaPreferEntryParams(ivs: unknown, mfn: unknown, target: unk
   const prefM = (
     (params === null)
       ? null
-      : xaAirRaParamPrefs(params, al_vec_ref(mfn, 2n), target, 0n, 0n, new Map())
+      : xaAirRaParamPrefs(params, al_vec_ref(mfn, 2n), target, xaAirIntFnLayout(mfn, target), 0n, 0n, new Map())
   );
   if (((prefM === null) || (al_len(prefM) === 0n))) {
     return ivs;

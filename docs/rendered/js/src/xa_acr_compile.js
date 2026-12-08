@@ -610,7 +610,10 @@ function xaAcrFrontOpts(forms, o2P, preemptP, jitMsg, capsStr, contracts, dbg) {
     const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
     const parP = (
       al_bool((xaCmodSandboxP(cmod0) === null)) &&
-      (al_bool((xaCmodCaps(cmod0) === null)) && al_bool((nF0 >= 160n)))
+      (
+        al_bool((xaCmodCaps(cmod0) === null)) &&
+        (al_bool((nF0 >= 160n)) && al_bool((xaAirWproofModuleProposalsP(cmod0) === null)))
+      )
     );
     const lw = xaAcrCFrontLower(cmod0, topFn, xaAirBuildFnLblMap(cmod0, topFn), parP);
     const cmod0b = nth(1n, lw);

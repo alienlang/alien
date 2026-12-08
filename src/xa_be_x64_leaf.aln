@@ -1581,3 +1581,21 @@
                      (xa-air-inst-src ins) (xa-air-inst-attrs ins))
                    acc))))
         (t (xa-be-x64-vsf-insts insts (fx+ i 1) n fm (cons ins acc)))))))
+
+;;; ============================================================================
+;;; Wave 13 track B hooks (stubs): Tier-2 raw f64 frame area and `-v2` dump evidence
+;;; ============================================================================
+
+;; Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+;; rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+(def xa-be-x64-tier2-out-bytes (x) 0)
+
+;; True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet.
+(def xa-be-x64-tier2-in-p (x) nil)
+
+;; Root symbol of x86-64 MIR dumps: `xa-air-mir-dump` until W13-B switches to the `-v2` root with mandatory evidence.
+(def xa-be-x64-mir-dump-root () "xa-air-mir-dump")
+
+;; Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts` (the
+;; `imap` / `def` / `use` / `calls` binding and `tier2-v1` records); "" while dumps stay `-v1`.
+(def xa-be-x64-tier2-dump-ev (afn ninsts) "")

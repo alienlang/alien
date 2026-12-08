@@ -156,12 +156,13 @@ func alPut(m any, k, v any) any {
 }
 func alValues(xs ...any) []any { return xs }
 
-// Options vec (11 slots):
+// Options vec (12 slots):
 // 0:manifest 1:out-elf 2:compiler 3:cache-dir 4:workers 5:bss-size 6:json 7:self-test 8:target 9:tc-mode 10:verify-ir
+// 11:fp-contract ("", "off" or "fast")
 // Construct the default CLI options vector expected by xal-parse-cli.
 // local
 func xalDefaultCliOpts() []any {
-	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil}
+	return []any{"", "", "", "", 4, 180224, nil, nil, "x86_64-linux", "", nil, ""}
 }
 
 // Parse alien-link CLI flags, validating target, worker count (0..64), BSS size, and typecheck mode.
@@ -181,6 +182,12 @@ func xalParseCli(args XalStrlist, opts []any) any {
 			return xalParseCli(rem, alPut(opts, 6, true))
 		} else if alEqual(flag, "--verify-ir") {
 			return xalParseCli(rem, alPut(opts, 10, true))
+		} else if (alEqual(flag, "--fp-contract=fast") || alEqual(flag, "--fp-contract=off")) {
+			if (alLen(opts) < 12) {
+				return alValues(nil, "Internal error: --fp-contract requires a 12-slot options vector")
+			} else {
+				return xalParseCli(rem, alPut(opts, 11, alSub(flag, 14, alLen(flag))))
+			}
 		} else if alEqual(flag, "--strict-types") {
 			if alEqual(alAt(opts, 9), "notc") {
 				return alValues(nil, "CLI error: --strict-types cannot be combined with --no-typecheck")

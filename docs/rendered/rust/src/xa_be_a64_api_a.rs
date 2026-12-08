@@ -194,6 +194,7 @@ pub fn xa_be_a64_trim_frame(ir_list: Val, fr: Val) -> Val {
     let old_tot = xa_be_a64_fr_tot_below(fr);
     if (al_truthy(&(xa_be_a64_fr_frameless_p(fr))) ||
         (xa_be_a64_fr_alloca_base(fr) < 0) ||
+        (xa_be_a64_fr_tier2_out_bytes(fr) > 0) ||
         pos_prof.is_none() ||
         (old_tot > 4095)) {
         ir_list
@@ -1167,7 +1168,9 @@ pub fn xa_be_a64_rcs_can_strip_frame_p(xs: Val, seen_pro: Val) -> Val {
         seen_pro
     } else {
         let ins = head(xs);
-        if (ins == vec![sym("cmp-sp"), 31, 16]) {
+        if ((!al_truthy(&(seen_pro))) && al_truthy(&(xa_be_a64_tier2_in_p(xs)))) {
+            None
+        } else if (ins == vec![sym("cmp-sp"), 31, 16]) {
             xa_be_a64_rcs_can_strip_frame_p(tail(xs), seen_pro)
         } else if ((!al_truthy(&(seen_pro))) &&
             (ins == vec![sym("stp-pre"), 29, 30, 31, -2]) &&

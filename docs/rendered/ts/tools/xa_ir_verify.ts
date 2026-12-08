@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 32 fns, 0 structs | 15 effectful]
+// [Alien pure view (ts) | 33 fns, 0 structs | 16 effectful]
 // effects: sys-exec=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -93,6 +93,9 @@ export function xavPrintHelp(): unknown {
   print("  --selftest          Alias for --self-test");
   print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
   print("  --compiler <path>   Compiler binary (default: next to this executable)");
+  print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)");
+  print("  --image <exe>       Linked executable bound to an x86-64 -v2 dump (reserved for the W13-D fpre check)");
+  print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed");
   print("  --verbose, -v       Print per-target verification details");
   print("  --help, -h          Show this help message");
   return 0n;
@@ -311,6 +314,16 @@ export function xavParseArgsLoop(args: XaiStrList, cfg: XaiCfgMap): [boolean, un
       } else {
         return xavParseArgsLoop(tail(rem), mapPut(cfg, "compiler", head(rem)));
       }
+    } else if (al_equal(a, "--legacy-dump")) {
+      return xavParseArgsLoop(rem, mapPut(cfg, "legacy-dump", true));
+    } else if (al_equal(a, "--image")) {
+      if (((rem === null) || al_truthy((cfg.get("image") ?? null)))) {
+        return cons(null, "expected one --image <exe>");
+      } else {
+        return xavParseArgsLoop(tail(rem), mapPut(cfg, "image", head(rem)));
+      }
+    } else if (al_equal(a, "--x64-edge-table")) {
+      return xavParseArgsLoop(rem, mapPut(cfg, "x64-edge-table", true));
     } else {
       return cons(null, ("unknown argument: " + a));
     }
@@ -784,6 +797,51 @@ function xavRunElfMirMode(cfg: XaiCfgMap, t0: unknown): bigint {
   }
 }
 
+/**
+ * `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
+ * (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
+ * `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
+ */
+// local
+/** @caps (!io !fs-ro !exec) */
+function xavRunX64EdgeTableMode(cfg: XaiCfgMap, t0: unknown): bigint {
+  const rows = xavX64LowerEdges();
+  const err0 = xavX64LowerEdgesErr(rows);
+  const img = (cfg.get("image") ?? null);
+  const lay = (
+    ((img === null) || (!al_truthy(xavFileExistsP(img))))
+      ? null
+      : xavElfImageLayout(readFile(img))
+  );
+  const err = ((!(al_equal(err0, ""))) ? err0 : (((!(img === null)) && ((lay === null) || (al_at(lay, 0n) === 0n))) ? ("unsupported linked image layout: " + img) : ""));
+  print(
+    formatSexp(
+      [
+        sym("x64-lower-edges"),
+        cons(sym("rows"), rows),
+        cons(sym("names"), xavX64LowerEdgeNames(rows, null))
+      ]
+    )
+  );
+  if ((lay === null)) {
+    null;
+  } else {
+    print(
+      formatSexp(
+        [
+          sym("image-layout"),
+          al_at(lay, 0n),
+          al_at(lay, 1n),
+          al_at(lay, 2n),
+          al_at(lay, 3n),
+          al_at(lay, 4n)
+        ]
+      )
+    );
+  }
+  return xavFinish(null, t0, al_equal(err, ""), (al_equal(err, "") ? ("x64-edge-table rows=" + al_str(xavListLen(rows))) : err));
+}
+
 /** Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes. */
 /** @caps (!io !fs !exec !actors !try) */
 export function xaCliMain(): unknown {
@@ -797,6 +855,8 @@ export function xaCliMain(): unknown {
       return xavPrintHelp();
     } else if (al_truthy((cfg.get("elf-mir") ?? null))) {
       return xavRunElfMirMode(cfg, t0);
+    } else if (al_truthy((cfg.get("x64-edge-table") ?? null))) {
+      return xavRunX64EdgeTableMode(cfg, t0);
     } else if ((!((cfg.get("ct-leaf") ?? null) === null))) {
       if ((!(al_truthy(xavFileExistsP((cfg.get("ct-leaf") ?? null)))))) {
         return xavErr(("ELF file not found: " + (cfg.get("ct-leaf") ?? null)));
