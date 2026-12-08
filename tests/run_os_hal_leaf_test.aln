@@ -3,15 +3,17 @@
 ;;;
 ;;; Verifies lib/os_hal_leaf.aln (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3.3, 5.4, 7.1, Appendix A.1):
 ;;;   1. Pure BusOp packet codec (hal-busop-pack / hal-busop-unpack-result) for all 7 BusOp variants.
-;;;   2. Unprivileged MMIO/fence/BusOp/watchdog leaves (18 fns): zero-safepoint AIR, exact volatile
-;;;      readback order, and alien-ir-verify --strict-unpriv on both x86-64 and AArch64.
-;;;   3. Privileged x86-64 (23 fns) and AArch64 (23 fns) leaves: xa-air-verify-mod-opts (allow-priv PASS,
-;;;      non-priv REJECT), cross-arch and wasm32 lowering rejection, alien-ir-verify --air-file PASS, and
-;;;      --strict-unpriv REJECT.
+;;;   2. Unprivileged MMIO/fence/BusOp/watchdog leaves (15 fns): zero-safepoint AIR, exact volatile
+;;;      readback order, SBSA 32-bit WCV_LO/WCV_HI + fence-seq, and alien-ir-verify --strict-unpriv on x86-64
+;;;      and AArch64.
+;;;   3. Privileged x86-64 (20 fns) and AArch64 (20 fns) leaves: xa-air-verify-mod-opts (allow-priv PASS,
+;;;      non-priv REJECT), zero-safepoint AIR, serialized rdtsc and outer-shareable coherent DMA barrier,
+;;;      cross-arch and wasm32 lowering rejection, alien-ir-verify --air-file PASS, and --strict-unpriv REJECT.
 ;;;   4. Live native ELF execution against in-memory register slices on x86-64 and AArch64 (under
-;;;      qemu-aarch64, [SKIP] if absent): exact widths 1/2/4/8, readback order, alignment/bounds/value
-;;;      traps, all 4 watchdogs (SBSA, SP805, BCM2835-PM, i6300ESB), and user-space-safe D4a counter /
-;;;      BusOp legs (x64-rdtsc + FwCall refusal on x86-64; CNTVCT_EL0/CNTFRQ_EL0 + coherent DmaSync on AArch64).
+;;;      qemu-aarch64, [SKIP] if absent): exact widths 1/2/4/8, readback order, BusOp MMIO range/alignment
+;;;      error returns, direct-leaf alignment/bounds/value traps, all 3 MMIO watchdogs (SBSA, SP805, BCM2835-PM;
+;;;      i6300ESB refused with EXEC-ERR-NOSYS), and user-space-safe D4a counter / PIO-validation / FwCall-
+;;;      validation / DMA-window translation + non-coherent dc cvac/civac legs.
 ;;; Usage: [COMPILER=build/alien-compiler] ./tests/run_os_hal_leaf_test.aln [work-dir]
 
 (import str :as s)
@@ -48,7 +50,11 @@
           (bytes-byte (fxand (fxshr hi 16) 255)) (bytes-byte (fxand (fxshr hi 24) 255))
           (bytes-byte 0) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0))))
 
-;; Run pure BusOp packet codec and LeafExecResult decoding checks across all 7 BusOp variants.
+;; Overwrite one byte at offset idx in a byte string.
+(def- pkt-set-byte ((pkt str) (idx i64) (b i64)) -> str
+  (bytes-concat (list (sub pkt 0 idx) (bytes-byte b) (sub pkt (fx+ idx 1) (len pkt)))))
+
+;; Run pure BusOp packet codec, DMA window packer, watchdog support and LeafExecResult decoding checks.
 (def- check-pure-codec () -> bool !io
   (let* ((op-rd (ht/MmioRd 0 16 8 42))
          (op-rd4 (ht/MmioRd 1 8 4 7))
@@ -79,23 +85,55 @@
                        (res/err-p (lf/hal-busop-pack (ht/MmioRd 0 3 4 1) 0))
                        (res/err-p (lf/hal-busop-pack op-rd -1))
                        (res/err-p (lf/hal-busop-pack op-rd 65536))))
-         (ev-rd (lf/hal-busop-unpack-result op-rd (lf/EXEC-EVENT-READ) (pkt-with-res p-rd 3735928559 3405691582)))
+         (p-rd-ok (pkt-with-res p-rd 3735928559 3405691582))
+         (ev-rd (lf/hal-busop-unpack-result op-rd (lf/EXEC-EVENT-READ) p-rd-ok))
          (ev-fw (lf/hal-busop-unpack-result op-fw (lf/EXEC-EVENT-READ) (pkt-with-res p-fw 4294967295 4294967295)))
          (ev-wt (lf/hal-busop-unpack-result op-wt (lf/EXEC-WAIT) p-wt))
          (ev-wr (lf/hal-busop-unpack-result op-wr (lf/EXEC-OK) p-wr))
          (ev-nosys (lf/hal-busop-unpack-result op-fw (lf/EXEC-ERR-NOSYS) p-fw))
          (ev-bad-hi (lf/hal-busop-unpack-result op-rd4 (lf/EXEC-EVENT-READ) (pkt-with-res p-rd4 1 1)))
          (ev-bad-len (lf/hal-busop-unpack-result op-wr (lf/EXEC-OK) "short"))
+         ;; L3 regressions: wrong rc for op, non-zero upper res_lo/res_hi bytes, arbitrary negative rc.
+         (ev-rd-ok (lf/hal-busop-unpack-result op-rd (lf/EXEC-OK) p-rd))
+         (ev-fw-ok (lf/hal-busop-unpack-result op-fw (lf/EXEC-OK) p-fw))
+         (ev-wt-ok (lf/hal-busop-unpack-result op-wt (lf/EXEC-OK) p-wt))
+         (ev-wr-rd (lf/hal-busop-unpack-result op-wr (lf/EXEC-EVENT-READ) p-wr))
+         (ev-pad-lo (lf/hal-busop-unpack-result op-rd (lf/EXEC-EVENT-READ) (pkt-set-byte p-rd-ok 60 1)))
+         (ev-pad-hi (lf/hal-busop-unpack-result op-rd (lf/EXEC-EVENT-READ) (pkt-set-byte p-rd-ok 68 1)))
+         (ev-neg99 (lf/hal-busop-unpack-result op-wr -99 p-wr))
          (ok-dec (and (match ev-rd ((lf/LeafEvent (ht/EvRead tg lo hi)) (and (fx= tg 42) (fx= lo 3735928559) (fx= hi 3405691582))) (_ nil))
                       (match ev-fw ((lf/LeafEvent (ht/EvRead tg lo hi)) (and (fx= tg 99) (fx= lo 4294967295) (fx= hi 4294967295))) (_ nil))
                       (match ev-wt ((lf/LeafWait k dl) (and (fx= k 1) (fx= dl 5000))) (_ nil))
                       (match ev-wr ((lf/LeafDone) t) (_ nil))
                       (match ev-nosys ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-NOSYS))) (_ nil))
                       (match ev-bad-hi ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
-                      (match ev-bad-len ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil)))))
-    (if (and ok-pack ok-dec)
-      (progn (print "[OK] pure BusOp packet codec and LeafExecResult decoding") t)
-      (progn (print-err (cat "FAIL: pure BusOp codec ok-pack=" (str ok-pack) " ok-dec=" (str ok-dec))) nil))))
+                      (match ev-bad-len ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
+                      (match ev-rd-ok ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
+                      (match ev-fw-ok ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
+                      (match ev-wt-ok ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
+                      (match ev-wr-rd ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
+                      (match ev-pad-lo ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
+                      (match ev-pad-hi ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))
+                      (match ev-neg99 ((lf/LeafErr c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil))))
+         ;; M1 pure DMA window packer + M2 watchdog support checks.
+         (dw-ok (lf/hal-dma-win-pack 4096 0 4294934528 65536 t 64))
+         (ok-aux (and (res/ok-p dw-ok)
+                      (fx= (len (res/result-unwrap-or dw-ok "")) (lf/DMA-WIN-BYTES))
+                      (res/ok-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 64))
+                      (res/err-p (lf/hal-dma-win-pack 4096 4096 0 65536 nil 48))
+                      (res/err-p (lf/hal-dma-win-pack 4096 0 0 65536 t 64))
+                      (res/err-p (lf/hal-dma-win-pack 4096 4294967232 4294967295 128 t 64))
+                      (res/err-p (lf/hal-dma-win-pack 4503599627370490 4096 0 16 t 64))
+                      (res/ok-p (lf/hal-wdt-leaf-supported (lf/WDT-KIND-SBSA)))
+                      (res/ok-p (lf/hal-wdt-leaf-supported (lf/WDT-KIND-SP805)))
+                      (res/ok-p (lf/hal-wdt-leaf-supported (lf/WDT-KIND-BCM)))
+                      (match (lf/hal-wdt-leaf-supported (lf/WDT-KIND-ESB))
+                        ((res/Err c) (fx= c (lf/EXEC-ERR-NOSYS))) (_ nil))
+                      (match (lf/hal-wdt-leaf-supported 99)
+                        ((res/Err c) (fx= c (lf/EXEC-ERR-ARG))) (_ nil)))))
+    (if (and ok-pack ok-dec ok-aux)
+      (progn (print "[OK] pure BusOp packet codec, DMA window pack, WDT support and LeafExecResult decoding") t)
+      (progn (print-err (cat "FAIL: pure codec ok-pack=" (str ok-pack) " ok-dec=" (str ok-dec) " ok-aux=" (str ok-aux))) nil))))
 
 ;; Typed Alien-S E2E harness appended to hal-leaf-mmio-src to test MMIO, BusOp, and all 4 watchdogs.
 (def- e2e-harness-src () -> list
@@ -149,27 +187,42 @@
       (if (!= (call-leaf hal_busop_exec_mmio regs pkt) -2) (return 16))
       (field-put! HalBusOpPkt kind pkt 0 6)
       (if (!= (call-leaf hal_busop_exec_mmio regs pkt) -2) (return 17))
-      ;; 5. Watchdogs: SBSA, SP805, BCM2835-PM, i6300ESB.
-      (if (!= (call-leaf hal_mmio_wr regs 16 8 9876543210) 0) (return 18))
+      ;; 4b. L4 regression: BusOp MMIO executor returns -1 on OOB/misaligned offset (no trap).
+      (field-put! HalBusOpPkt kind pkt 0 0)
+      (field-put! HalBusOpPkt a0 pkt 0 4096)
+      (field-put! HalBusOpPkt a1 pkt 0 4)
+      (if (!= (call-leaf hal_busop_exec_mmio regs pkt) -1) (return 32))
+      (field-put! HalBusOpPkt a0 pkt 0 4094)
+      (if (!= (call-leaf hal_busop_exec_mmio regs pkt) -1) (return 33))
+      (field-put! HalBusOpPkt a0 pkt 0 -4)
+      (if (!= (call-leaf hal_busop_exec_mmio regs pkt) -1) (return 34))
+      (field-put! HalBusOpPkt a0 pkt 0 2)
+      (if (!= (call-leaf hal_busop_exec_mmio regs pkt) -1) (return 35))
+      (field-put! HalBusOpPkt kind pkt 0 1)
+      (field-put! HalBusOpPkt a0 pkt 0 4096)
+      (field-put! HalBusOpPkt a1 pkt 0 4)
+      (field-put! HalBusOpPkt a2 pkt 0 1)
+      (field-put! HalBusOpPkt a3 pkt 0 0)
+      (if (!= (call-leaf hal_busop_exec_mmio regs pkt) -1) (return 36))
+      ;; 5. Watchdogs: SBSA (32-bit WCV_LO/WCV_HI + fence-seq), SP805 (incl. WDOGINTCLR on arm), BCM2835-PM.
+      (if (!= (call-leaf hal_mmio_wr regs 16 4 1286608618) 0) (return 18))
+      (if (!= (call-leaf hal_mmio_wr regs 20 4 2) 0) (return 18))
       (if (!= (call-leaf hal_wdt_sbsa_arm regs 60000) 9876543210) (return 18))
       (if (or (!= (call-leaf hal_mmio_rd regs 8 4) 60000) (!= (call-leaf hal_mmio_rd regs 0 4) 1)) (return 19))
       (if (!= (call-leaf hal_wdt_sbsa_pet ref regs) 9876543210) (return 20))
       (if (!= (call-leaf hal_wdt_sbsa_readback regs) 9876543210) (return 21))
       (if (!= (call-leaf hal_wdt_sbsa_arm regs 0) -1) (return 22))
       (if (!= (call-leaf hal_mmio_wr regs 4 4 123456) 0) (return 23))
+      (if (!= (call-leaf hal_mmio_wr regs 12 4 0) 0) (return 23))
       (if (!= (call-leaf hal_wdt_sp805_arm regs 500000) 123456) (return 23))
       (if (or (!= (call-leaf hal_mmio_rd regs 0 4) 500000) (!= (call-leaf hal_mmio_rd regs 8 4) 3)
-              (!= (call-leaf hal_mmio_rd regs 3072 4) 0))
+              (!= (call-leaf hal_mmio_rd regs 12 4) 1) (!= (call-leaf hal_mmio_rd regs 3072 4) 0))
         (return 24))
       (if (!= (call-leaf hal_wdt_sp805_pet regs 400000) 123456) (return 25))
       (if (or (!= (call-leaf hal_mmio_rd regs 12 4) 1) (!= (call-leaf hal_wdt_sp805_readback regs) 123456)) (return 26))
       (if (!= (call-leaf hal_wdt_bcm_arm regs 77777) 77777) (return 27))
       (if (!= (call-leaf hal_wdt_bcm_pet regs 88888) 88888) (return 28))
       (if (or (!= (call-leaf hal_wdt_bcm_readback regs) 88888) (!= (call-leaf hal_wdt_bcm_arm regs 1048576) -1)) (return 29))
-      (if (!= (call-leaf hal_wdt_esb_arm regs 33333) 33333) (return 30))
-      (if (or (!= (call-leaf hal_mmio_rd regs 4 4) 33333) (!= (call-leaf hal_wdt_esb_pet regs) 256)
-              (!= (call-leaf hal_wdt_esb_readback regs) 33333))
-        (return 31))
       (return 42))))
 
 ;; Typed Alien-S trap probe appended to hal-leaf-mmio-src to test alignment, bounds, and value traps.
@@ -200,13 +253,40 @@
         (if (= mode 2) (let ((v i64 (call-leaf hal_mmio_wr_rb regs off w val off))) (return (if (= v val) 42 22))))
         (return 20)))))
 
-;; Typed Alien-S user-space-safe live harness for privileged x86-64 leaves (rdtsc DelayUs + BusOp FwCall refusal).
+;; Typed Alien-S user-space-safe live harness for privileged x86-64 leaves (rdtsc, PIO validation, BusOp).
 (def- priv-x64-live-src () -> list
   '((def hl_priv_x64_live ((regs (slice u8 mut)) (pkt (slice u8 mut))) -> i64
       (if (!= (call-leaf hal_x64_delay_us 5 1000000000) 0) (return 1))
       (if (!= (call-leaf hal_x64_delay_us 0 1000000000) -1) (return 2))
       (if (!= (call-leaf hal_x64_delay_us 1000001 1000000000) -1) (return 3))
       (if (!= (call-leaf hal_x64_delay_us 5 0) -1) (return 4))
+      ;; L6 regression: x86-64 PIO validation paths (-1 returns without ring-0 in/out).
+      (if (or (!= (call-leaf hal_x64_pio_rd -1 1) -1) (!= (call-leaf hal_x64_pio_rd 65536 1) -1)
+              (!= (call-leaf hal_x64_pio_rd 1016 8) -1) (!= (call-leaf hal_x64_pio_rd 1016 3) -1)
+              (!= (call-leaf hal_x64_pio_wr -1 1 0) -1) (!= (call-leaf hal_x64_pio_wr 65536 1 0) -1)
+              (!= (call-leaf hal_x64_pio_wr 1016 1 -1) -1) (!= (call-leaf hal_x64_pio_wr 1016 1 256) -1)
+              (!= (call-leaf hal_x64_pio_wr 1016 2 65536) -1) (!= (call-leaf hal_x64_pio_wr 1016 4 4294967296) -1)
+              (!= (call-leaf hal_x64_pio_wr 1016 8 0) -1) (!= (call-leaf hal_x64_pio_wr_rb 1016 1 0 65536) -1)
+              (!= (call-leaf hal_x64_pio_wr_rb 1016 8 0 1016) -1))
+        (return 10))
+      ;; BusOp PIO executor validation paths (port overflow, invalid width, misalignment, hi!=0, bad win_kind).
+      (field-put! HalBusOpPkt kind pkt 0 0)
+      (field-put! HalBusOpPkt a0 pkt 0 16)
+      (field-put! HalBusOpPkt a1 pkt 0 2)
+      (field-put! HalBusOpPkt aux pkt 0 65530)
+      (if (!= (call-leaf hal_busop_exec_x64 regs pkt 1 1000000000) -1) (return 11))
+      (field-put! HalBusOpPkt aux pkt 0 1016)
+      (field-put! HalBusOpPkt a0 pkt 0 1)
+      (if (!= (call-leaf hal_busop_exec_x64 regs pkt 1 1000000000) -1) (return 12))
+      (field-put! HalBusOpPkt a0 pkt 0 0)
+      (field-put! HalBusOpPkt a1 pkt 0 8)
+      (if (!= (call-leaf hal_busop_exec_x64 regs pkt 1 1000000000) -1) (return 13))
+      (field-put! HalBusOpPkt kind pkt 0 1)
+      (field-put! HalBusOpPkt a1 pkt 0 4)
+      (field-put! HalBusOpPkt a2 pkt 0 1)
+      (field-put! HalBusOpPkt a3 pkt 0 1)
+      (if (!= (call-leaf hal_busop_exec_x64 regs pkt 1 1000000000) -1) (return 14))
+      (if (!= (call-leaf hal_busop_exec_x64 regs pkt 2 1000000000) -1) (return 15))
       (field-put! HalBusOpPkt kind pkt 0 6)
       (field-put! HalBusOpPkt a0 pkt 0 1)
       (if (!= (call-leaf hal_busop_exec_x64 regs pkt 0 1000000000) -2) (return 5))
@@ -224,34 +304,81 @@
       (if (!= (field-get HalBusOpPkt res_lo pkt 0) 305419896) (return 9))
       (return 42))))
 
-;; Typed Alien-S user-space-safe live harness for privileged AArch64 leaves (CNTVCT DelayUs + coherent DmaSync).
+;; Typed Alien-S user-space-safe live harness for privileged AArch64 leaves (CNTVCT, DMA window, FwCall checks).
 (def- priv-a64-live-src () -> list
-  '((def hl_priv_a64_live ((regs (slice u8 mut)) (pkt (slice u8 mut))) -> i64
-      (if (!= (call-leaf hal_a64_delay_us 5) 0) (return 1))
-      (if (!= (call-leaf hal_a64_delay_us 0) -1) (return 2))
-      (if (!= (call-leaf hal_a64_delay_us 1000001) -1) (return 3))
-      (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 64 1) 0) (return 4))
-      (if (!= (call-leaf hal_a64_dma_sync 4096 64 2 64 1) 0) (return 5))
-      (if (!= (call-leaf hal_a64_dma_sync 4096 64 3 64 1) 0) (return 6))
-      (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 48 0) -1) (return 7))
-      (field-put! HalBusOpPkt kind pkt 0 4)
-      (field-put! HalBusOpPkt a0 pkt 0 2)
-      (if (!= (call-leaf hal_busop_exec_a64 regs pkt 1 64) 0) (return 8))
-      (field-put! HalBusOpPkt kind pkt 0 5)
-      (field-put! HalBusOpPkt a0 pkt 0 4096)
-      (field-put! HalBusOpPkt a1 pkt 0 64)
-      (field-put! HalBusOpPkt a2 pkt 0 3)
-      (if (!= (call-leaf hal_busop_exec_a64 regs pkt 1 64) 0) (return 9))
-      (field-put! HalBusOpPkt kind pkt 0 1)
-      (field-put! HalBusOpPkt a0 pkt 0 8)
-      (field-put! HalBusOpPkt a1 pkt 0 4)
-      (field-put! HalBusOpPkt a2 pkt 0 305419896)
-      (field-put! HalBusOpPkt a3 pkt 0 0)
-      (if (!= (call-leaf hal_busop_exec_a64 regs pkt 1 64) 0) (return 10))
-      (field-put! HalBusOpPkt kind pkt 0 0)
-      (if (!= (call-leaf hal_busop_exec_a64 regs pkt 1 64) 1) (return 11))
-      (if (!= (field-get HalBusOpPkt res_lo pkt 0) 305419896) (return 12))
-      (return 42))))
+  '((def hl_priv_a64_short ((short_win (slice u8 mut))) -> i64
+      (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 short_win) -1) (return 1))
+      (if (!= (call-leaf hal_a64_fw_call short_win) -1) (return 2))
+      (return 0))
+    (def hl_priv_a64_live ((regs (slice u8 mut)) (pkt (slice u8 mut)) (dma_win (slice u8 mut))) -> i64
+      (let ((dma_buf_va i64 (field-get HalDmaWin va_base dma_win 0)))
+        (if (!= (call-leaf hal_a64_delay_us 5) 0) (return 1))
+        (if (!= (call-leaf hal_a64_delay_us 0) -1) (return 2))
+        (if (!= (call-leaf hal_a64_delay_us 1000001) -1) (return 3))
+        ;; M1: validated HalDmaWin translation (coherent high-half VA, out-of-window, wrap, VA=0).
+        (field-put! HalDmaWin iova_base dma_win 0 4096)
+        (field-put! HalDmaWin va_base dma_win 0 -140737488355328)
+        (field-put! HalDmaWin win_len dma_win 0 4096)
+        (field-put! HalDmaWin coherent dma_win 0 1)
+        (field-put! HalDmaWin line_sz dma_win 0 64)
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win) 0) (return 4))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 2 dma_win) 0) (return 5))
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 3 dma_win) 0) (return 6))
+        ;; Refusal paths: IOVA below base, IOVA at/above end, span past end, va_base=0, va_base+len wrap.
+        (if (!= (call-leaf hal_a64_dma_sync 4032 64 1 dma_win) -1) (return 13))
+        (if (!= (call-leaf hal_a64_dma_sync 8192 64 1 dma_win) -1) (return 14))
+        (if (!= (call-leaf hal_a64_dma_sync 8160 64 1 dma_win) -1) (return 15))
+        (field-put! HalDmaWin va_base dma_win 0 0)
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win) -1) (return 16))
+        (field-put! HalDmaWin va_base dma_win 0 -64)
+        (field-put! HalDmaWin win_len dma_win 0 128)
+        (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win) -1) (return 17))
+        ;; Non-coherent DMA sync against real 64B-aligned user buffer: bad line_sz, unaligned dir 2/3, live dc cvac/civac.
+        (let ((aligned_va i64 (bit-and (+ dma_buf_va 63) (bit-not 63))))
+          (field-put! HalDmaWin iova_base dma_win 0 4096)
+          (field-put! HalDmaWin va_base dma_win 0 aligned_va)
+          (field-put! HalDmaWin win_len dma_win 0 192)
+          (field-put! HalDmaWin coherent dma_win 0 0)
+          (field-put! HalDmaWin line_sz dma_win 0 48)
+          (if (!= (call-leaf hal_a64_dma_sync 4096 64 1 dma_win) -1) (return 7))
+          (field-put! HalDmaWin line_sz dma_win 0 64)
+          (if (!= (call-leaf hal_a64_dma_sync 4112 64 2 dma_win) -1) (return 18))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 32 2 dma_win) -1) (return 19))
+          (if (!= (call-leaf hal_a64_dma_sync 4112 64 3 dma_win) -1) (return 20))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 32 3 dma_win) -1) (return 21))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 128 1 dma_win) 0) (return 22))
+          (if (!= (call-leaf hal_a64_dma_sync 4096 128 3 dma_win) 0) (return 23)))
+        ;; L6: FwCall validation paths (invalid fid, invalid conduit) without executing hvc/smc.
+        (field-put! HalBusOpPkt kind pkt 0 6)
+        (field-put! HalBusOpPkt a0 pkt 0 0)
+        (field-put! HalBusOpPkt a1 pkt 0 1)
+        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) -1) (return 24))
+        (field-put! HalBusOpPkt a0 pkt 0 1)
+        (field-put! HalBusOpPkt a1 pkt 0 -1)
+        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) -1) (return 25))
+        (field-put! HalBusOpPkt a1 pkt 0 4294967296)
+        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) -1) (return 26))
+        ;; BusOp executor: DelayUs, DmaSync (via HalDmaWin), MmioWr, MmioRd.
+        (field-put! HalBusOpPkt kind pkt 0 4)
+        (field-put! HalBusOpPkt a0 pkt 0 2)
+        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) 0) (return 8))
+        (field-put! HalBusOpPkt kind pkt 0 5)
+        (field-put! HalBusOpPkt a0 pkt 0 4096)
+        (field-put! HalBusOpPkt a1 pkt 0 64)
+        (field-put! HalBusOpPkt a2 pkt 0 3)
+        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) 0) (return 9))
+        (field-put! HalBusOpPkt a0 pkt 0 16384)
+        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) -1) (return 27))
+        (field-put! HalBusOpPkt kind pkt 0 1)
+        (field-put! HalBusOpPkt a0 pkt 0 8)
+        (field-put! HalBusOpPkt a1 pkt 0 4)
+        (field-put! HalBusOpPkt a2 pkt 0 305419896)
+        (field-put! HalBusOpPkt a3 pkt 0 0)
+        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) 0) (return 10))
+        (field-put! HalBusOpPkt kind pkt 0 0)
+        (if (!= (call-leaf hal_busop_exec_a64 regs pkt dma_win) 1) (return 11))
+        (if (!= (field-get HalBusOpPkt res_lo pkt 0) 305419896) (return 12))
+        (return 42)))))
 
 ;; Emit compiler-driver helper source that verifies AIR, dumps MIRs, and builds x86-64/AArch64 test ELFs.
 (def- driver-extra-src ((mmio-s str) (x64-s str) (a64-s str) (e2e-s str) (trap-s str) (px64-s str) (pa64-s str)) -> str
@@ -277,26 +404,63 @@
     "  (if (fx>= i n) acc\n"
     "    (let ((op (str (xa-air-inst-op (vec-ref insts i)))))\n"
     "      (xa-hl-ops-blk insts (fx+ i 1) n\n"
-    "        (if (or (equal op \"call.rt\") (equal op \"l.fence\")) (cons op acc) acc)))))\n"
+    "        (if (or (equal op \"call.rt\") (equal op \"l.fence\") (equal op \"l.load.vol\")\n"
+    "                (equal op \"l.store.vol\") (equal op \"l.isa\") (equal op \"l.isa.void\"))\n"
+    "          (cons op acc) acc)))))\n"
     "(def xa-hl-ops-fn (fn)\n"
-    "  (let* ((blks (xa-air-fn-blocks fn)) (n (xa-air-v-nblks blks)) (i 0) (acc nil))\n"
+    "  (let* ((blks (xa-air-fn-blocks fn)) (n (xa-air-v-nblks blks)))\n"
     "    (xa-hl-ops-blks blks 0 n nil)))\n"
     "(def xa-hl-ops-blks (blks i n acc)\n"
     "  (if (fx>= i n) (reverse acc)\n"
     "    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))\n"
     "      (xa-hl-ops-blks blks (fx+ i 1) n (xa-hl-ops-blk insts 0 (vec-len insts) acc)))))\n"
+    "(def xa-hl-fn-map (fns m)\n"
+    "  (if (null fns) m\n"
+    "    (xa-hl-fn-map (cdr fns) (xa-sb-put (str (xa-air-fn-name (car fns))) (car fns) m))))\n"
+    "(def xa-hl-no-sp-blk (tag fnm insts i n fm)\n"
+    "  (if (fx>= i n) t\n"
+    "    (let ((ins (vec-ref insts i)))\n"
+    "      (xa-hl-assert (not (xa-air-v-is-safepoint-p ins fm t))\n"
+    "        (cat tag \": safepoint in \" fnm \" op=\" (str (xa-air-inst-op ins))))\n"
+    "      (xa-hl-no-sp-blk tag fnm insts (fx+ i 1) n fm))))\n"
+    "(def xa-hl-no-sp-blks (tag fnm blks i n fm)\n"
+    "  (if (fx>= i n) t\n"
+    "    (let ((insts (xa-air-blk-insts (xa-air-v-blk-at blks i))))\n"
+    "      (xa-hl-no-sp-blk tag fnm insts 0 (vec-len insts) fm)\n"
+    "      (xa-hl-no-sp-blks tag fnm blks (fx+ i 1) n fm))))\n"
+    "(def xa-hl-no-sp-fns (tag fns fm)\n"
+    "  (if (null fns) t\n"
+    "    (let* ((fn (car fns)) (blks (xa-air-fn-blocks fn)))\n"
+    "      (xa-hl-no-sp-blks tag (str (xa-air-fn-name fn)) blks 0 (xa-air-v-nblks blks) fm)\n"
+    "      (xa-hl-no-sp-fns tag (cdr fns) fm))))\n"
+    "(def xa-hl-check-no-sp (tag m)\n"
+    "  (let* ((fns (xa-air-mod-funcs m)) (fm (xa-hl-fn-map fns nil)))\n"
+    "    (xa-hl-no-sp-fns tag fns fm)))\n"
     "(def xa-hl-check-and-dump (dir) (!fs-rw !try)\n"
     "  (xa-os-s-dump-target-mirs (xa-hl-mmio-src) (cat dir \"/hl_mmio\"))\n"
     "  (let* ((rm (xa-air-rt-s-expand-mod (xa-hl-mmio-src)))\n"
     "         (mmx (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify rm \"x86-64\"))))\n"
-    "         (rb-ops (xa-hl-ops-fn (xa-hl-find-fn (xa-air-mod-funcs mmx) \"hal_mmio_wr_rb\"))))\n"
-    "    (xa-hl-assert (equal rb-ops '(\"call.rt\" \"l.fence\" \"call.rt\")) (cat \"wr_rb order: \" (str rb-ops))))\n"
+    "         (rb-ops (xa-hl-ops-fn (xa-hl-find-fn (xa-air-mod-funcs mmx) \"hal_mmio_wr_rb\")))\n"
+    "         (sbsa-rb-ops (xa-hl-ops-fn (xa-hl-find-fn (xa-air-mod-funcs mmx) \"hal_wdt_sbsa_readback\")))\n"
+    "         (sbsa-pet-ops (xa-hl-ops-fn (xa-hl-find-fn (xa-air-mod-funcs mmx) \"hal_wdt_sbsa_pet\"))))\n"
+    "    (xa-hl-check-no-sp \"mmio\" mmx)\n"
+    "    (xa-hl-assert (equal rb-ops '(\"call.rt\" \"l.fence\" \"call.rt\")) (cat \"wr_rb order: \" (str rb-ops)))\n"
+    "    (xa-hl-assert (equal sbsa-rb-ops '(\"l.load.vol\" \"l.load.vol\")) (cat \"sbsa_rb ops: \" (str sbsa-rb-ops)))\n"
+    "    (xa-hl-assert (equal sbsa-pet-ops '(\"l.store.vol\" \"l.fence\" \"call.rt\")) (cat \"sbsa_pet ops: \" (str sbsa-pet-ops))))\n"
     "  (let* ((rx (xa-air-rt-s-expand-mod (xa-hl-x64-src)))\n"
     "         (lx (xa-os-s-build-labels rx (map)))\n"
     "         (mx (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify rx \"x86-64\"))))\n"
     "         (ra (xa-air-rt-s-expand-mod (xa-hl-a64-src)))\n"
     "         (la (xa-os-s-build-labels ra (map)))\n"
-    "         (ma (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify ra \"aarch64\")))))\n"
+    "         (ma (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify ra \"aarch64\"))))\n"
+    "         (dly-ops (xa-hl-ops-fn (xa-hl-find-fn (xa-air-mod-funcs mx) \"hal_x64_delay_us\")))\n"
+    "         (dma-fn (xa-hl-find-fn (xa-air-mod-funcs ma) \"hal_a64_dma_sync\"))\n"
+    "         (dma-txt (format-sexp dma-fn)))\n"
+    "    (xa-hl-check-no-sp \"x64-priv\" mx)\n"
+    "    (xa-hl-check-no-sp \"a64-priv\" ma)\n"
+    "    (xa-hl-assert (equal dly-ops '(\"l.fence\" \"l.isa\" \"l.fence\" \"l.isa\")) (cat \"x64 delay ops: \" (str dly-ops)))\n"
+    "    (xa-hl-assert (fx< (string-find dma-txt \"a64-dsb-ishst\" 0) 0) \"a64 dma_sync must not use inner-shareable dsb ishst\")\n"
+    "    (xa-hl-assert (fx>= (string-find dma-txt \"l.fence\" 0) 0) \"a64 dma_sync coherent path must use outer-shareable l.fence\")\n"
     "    (xa-hl-assert (car (xa-air-verify-mod-opts mx t)) \"x64 priv AIR verify allow-priv\")\n"
     "    (xa-hl-assert (not (car (xa-air-verify-mod-opts mx nil))) \"x64 priv AIR reject non-priv\")\n"
     "    (xa-hl-assert (car (xa-air-verify-mod-opts ma t)) \"a64 priv AIR verify allow-priv\")\n"
@@ -375,7 +539,9 @@
     "         (m (cdr (xa-air-opt-l-mod (xa-os-s-lower-and-verify rs tgt))))\n"
     "         (labels (xa-os-s-build-labels rs (map)))\n"
     "         (data (list (list 51) (list 0 \"hl_regs\") (list 49 256)\n"
-    "                     (list 51) (list 0 \"hl_pkt\") (list 49 128)))\n"
+    "                     (list 51) (list 0 \"hl_pkt\") (list 49 128)\n"
+    "                     (list 51) (list 0 \"hl_dma_win\") (list 49 64)\n"
+    "                     (list 51) (list 0 \"hl_dma_buf\") (list 49 256)))\n"
     "         (packed (if (equal tgt \"x86-64\")\n"
     "                   (let* ((res (xa-be-x64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
     "                          (ir (xa-os-s-flatten (nth 0 (cdr res)) nil))\n"
@@ -388,9 +554,17 @@
     "                   (let* ((res (xa-be-a64-compile-mod-opts m labels (xa-cmod-new) nil t))\n"
     "                          (ir (xa-os-s-flatten (nth 0 (cdr res)) nil))\n"
     "                          (ent (list (list 'lbl \"_start\") (list 'movz 28 0 0)\n"
+    "                                     (list 'adr-lbl 0 \"hl_dma_win\") (list 'movz 1 16 0)\n"
+    "                                     (list 'bl \"hl_priv_a64_short\")\n"
+    "                                     (list 'cbnz 0 \"_fail\")\n"
+    "                                     (list 'adr-lbl 4 \"hl_dma_win\") (list 'adr-lbl 6 \"hl_dma_buf\")\n"
+    "                                     (list 'str-x 6 4 8)\n"
     "                                     (list 'adr-lbl 0 \"hl_regs\") (list 'movz 1 256 0)\n"
     "                                     (list 'adr-lbl 2 \"hl_pkt\") (list 'movz 3 72 0)\n"
-    "                                     (list 'bl fn) (list 'movz 8 93 0) (list 'svc 0)))\n"
+    "                                     (list 'movz 5 40 0)\n"
+    "                                     (list 'bl fn)\n"
+    "                                     (list 'lbl \"_fail\")\n"
+    "                                     (list 'movz 8 93 0) (list 'svc 0)))\n"
     "                          (trap '((lbl \"rt_prim_oob\") (movz 0 99 0) (movz 8 93 0) (svc 0))))\n"
     "                     (xa-be-a64-emit-elf (append ent ir trap) (xa-be-a64-x86data-to-a64-loop data nil) 0)))))\n"
     "    (xa-write-elf-raw out packed) \"ok\"))\n"))
@@ -548,10 +722,10 @@
            (progn (print-err (cat "FAIL: compile driver: " (at build-r 1) (at build-r 2)))
                   (if own-work (sh/rm-rf work)) 1)
            (let* ((ok-mir (and (run-driver-ok st-bin "xa-hl-check-and-dump" (cat "(" (format-sexp work) ")"))
-                               (verify-strict-mir verifier (cat work "/hl_mmio_x64.mir") 18)
-                               (verify-strict-mir verifier (cat work "/hl_mmio_a64.mir") 18)
-                               (verify-priv-mir verifier (cat work "/hl_priv_x64.mir") 23)
-                               (verify-priv-mir verifier (cat work "/hl_priv_a64.mir") 23)))
+                               (verify-strict-mir verifier (cat work "/hl_mmio_x64.mir") 15)
+                               (verify-strict-mir verifier (cat work "/hl_mmio_a64.mir") 15)
+                               (verify-priv-mir verifier (cat work "/hl_priv_x64.mir") 20)
+                               (verify-priv-mir verifier (cat work "/hl_priv_a64.mir") 20)))
                   (ok-x64 (and ok-mir (run-arch-exec st-bin work "x86-64" nil)))
                   (ok-a64 (cond ((not ok-mir) nil)
                                 ((null qemu)
@@ -562,4 +736,4 @@
              (if own-work (sh/rm-rf work))
              (cond ((not (and ok-mir ok-x64 ok-a64)) 1)
                    ((null qemu) (progn (print "[PASS] run_os_hal_leaf_test: x86-64 exec + AArch64 codegen/MIR") 0))
-                   (t (progn (print "[PASS] run_os_hal_leaf_test: x86-64 + AArch64 (MMIO 18/18 strict-unpriv, priv 23/23)") 0))))))))))
+                   (t (progn (print "[PASS] run_os_hal_leaf_test: x86-64 + AArch64 (MMIO 15/15 strict-unpriv, priv 20/20)") 0))))))))))

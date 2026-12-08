@@ -5,29 +5,29 @@
 ;;; frozen BusOp and DevEvent values (lib/os_hal_types.aln) to the leaf ABI.
 ;;;   - Unprivileged MMIO/fence/watchdog leaves (hal-leaf-mmio-src): exact-width 1/2/4/8-byte checked MMIO
 ;;;     reads/writes with readback-after-control-write, hardware fences, coherent DMA sync, the unprivileged
-;;;     BusOp executor, and hardware watchdog arm/pet/readback leaves (SBSA, SP805, BCM2835-PM, i6300ESB).
+;;;     BusOp executor, and hardware MMIO watchdog arm/pet/readback leaves (SBSA, SP805, BCM2835-PM; PCI
+;;;     i6300ESB is refused with EXEC-ERR-NOSYS because its enable bit lives in PCI config space in os_hal_pci).
 ;;;     Passes alien-ir-verify --strict-unpriv on x86-64 and AArch64.
 ;;;   - Privileged x86-64 leaves (hal-leaf-x64-priv-src): exact-width port I/O (1/2/4 B) with readback,
-;;;     calibrated-TSC DelayUs, and the full x86-64 BusOp executor (refusing FwCall with EXEC-ERR-NOSYS).
-;;;   - Privileged AArch64 leaves (hal-leaf-a64-priv-src): CNTVCT_EL0/CNTFRQ_EL0 DelayUs, non-coherent DMA
-;;;     cache maintenance by VA (dc cvac/ivac/civac + dsb sy), SMCCC FwCall (hvc #0 / smc #0), wfi, and the
+;;;     serialized calibrated-TSC DelayUs, and the full x86-64 BusOp executor (refusing FwCall with EXEC-ERR-NOSYS).
+;;;   - Privileged AArch64 leaves (hal-leaf-a64-priv-src): CNTVCT_EL0/CNTFRQ_EL0 DelayUs, DMA-window-validated
+;;;     IOVA-to-VA cache maintenance (dc cvac/ivac/civac + dsb sy), SMCCC FwCall (hvc #0 / smc #0), wfi, and the
 ;;;     full AArch64 BusOp executor.
 ;;; Pure (--caps none), imports ONLY result and os_hal_types.
 
 (module os_hal_leaf
   (export
     ;; Architecture, window and BusOp execution ABI constants
-    LEAF-ARCH-X64 LEAF-ARCH-A64 WIN-MMIO WIN-PIO BUSOP-PKT-BYTES
+    LEAF-ARCH-X64 LEAF-ARCH-A64 WIN-MMIO WIN-PIO BUSOP-PKT-BYTES DMA-WIN-BYTES
     EXEC-OK EXEC-EVENT-READ EXEC-WAIT EXEC-ERR-ARG EXEC-ERR-NOSYS
-    ;; Watchdog hardware kinds (matching WatchdogOps.kind) and register offsets
+    ;; Watchdog hardware kinds (matching WatchdogOps.kind) and MMIO register offsets
     WDT-KIND-SBSA WDT-KIND-SP805 WDT-KIND-BCM WDT-KIND-ESB
-    SBSA-WCS SBSA-WOR SBSA-WCV-LO SBSA-WCV-HI SBSA-WRR
+    SBSA-WCS SBSA-WCS-EN SBSA-WCS-WS0 SBSA-WCS-WS1 SBSA-WOR SBSA-WCV-LO SBSA-WCV-HI SBSA-WRR
     SP805-WDOGLOAD SP805-WDOGVALUE SP805-WDOGCONTROL SP805-WDOGINTCLR SP805-WDOGLOCK SP805-UNLOCK-MAGIC
     BCM-PM-RSTC BCM-PM-WDOG BCM-PM-PASSWORD
-    ESB-TIMER1 ESB-TIMER2 ESB-RELOAD ESB-UNLOCK1 ESB-UNLOCK2 ESB-RELOAD-BIT
-    ;; Pure BusOp packet codec and execution result ADT
+    ;; Pure BusOp packet codec, DMA window packer, watchdog support check and execution result ADT
     LeafExecResult LeafDone LeafEvent LeafWait LeafErr
-    hal-busop-pack hal-busop-unpack-result
+    hal-busop-pack hal-busop-unpack-result hal-dma-win-pack hal-wdt-leaf-supported
     ;; Typed Alien-S leaf module sources (expanded by xa-air-rt-s-expand-mod)
     hal-leaf-pkt-layout-src hal-leaf-mmio-core-src hal-leaf-wdt-src hal-leaf-mmio-src
     hal-leaf-x64-priv-src hal-leaf-x64-full-src
@@ -50,6 +50,8 @@
   (def WIN-PIO () -> i64 1)
   ;; Fixed byte size of the HalBusOpPkt transfer buffer (9 x 8 bytes).
   (def BUSOP-PKT-BYTES () -> i64 72)
+  ;; Fixed byte size of the HalDmaWin descriptor buffer (5 x 8 bytes).
+  (def DMA-WIN-BYTES () -> i64 40)
 
   ;; BusOp leaf status: completed with no event to deliver.
   (def EXEC-OK () -> i64 0)
@@ -57,9 +59,10 @@
   (def EXEC-EVENT-READ () -> i64 1)
   ;; BusOp leaf status: WaitEvent returned to the effect adapter.
   (def EXEC-WAIT () -> i64 2)
-  ;; BusOp leaf status: invalid argument, width, alignment, aperture or range.
+  ;; BusOp leaf status: invalid argument, width, alignment, aperture, DMA window or offset range in BusOp
+  ;; executors (direct hal_mmio_rd/hal_mmio_wr and misaligned slice bases trap via rt_prim_oob).
   (def EXEC-ERR-ARG () -> i64 -1)
-  ;; BusOp leaf status: operation unsupported on this architecture or privilege level.
+  ;; BusOp leaf status: operation unsupported on this architecture, privilege level or leaf module.
   (def EXEC-ERR-NOSYS () -> i64 -2)
 
   ;; Watchdog hardware kind codes (Section 5.4 / WatchdogOps.kind).
@@ -68,11 +71,17 @@
   (def WDT-KIND-SP805 () -> i64 2)
   ;; BCM2835 PM watchdog kind.
   (def WDT-KIND-BCM () -> i64 3)
-  ;; Intel i6300ESB PCI watchdog kind.
+  ;; Intel i6300ESB PCI watchdog kind (refused by os_hal_leaf; PCI config-space enable lives in os_hal_pci).
   (def WDT-KIND-ESB () -> i64 4)
 
   ;; SBSA Generic Watchdog control-frame WCS offset.
   (def SBSA-WCS () -> i64 0)
+  ;; SBSA Generic Watchdog WCS enable bit (bit 0).
+  (def SBSA-WCS-EN () -> i64 1)
+  ;; SBSA Generic Watchdog WCS WS0 status bit (bit 1, first-stage expiry).
+  (def SBSA-WCS-WS0 () -> i64 2)
+  ;; SBSA Generic Watchdog WCS WS1 status bit (bit 2, second-stage reset expiry).
+  (def SBSA-WCS-WS1 () -> i64 4)
   ;; SBSA Generic Watchdog control-frame WOR offset.
   (def SBSA-WOR () -> i64 8)
   ;; SBSA Generic Watchdog control-frame WCV low-word offset.
@@ -101,19 +110,6 @@
   (def BCM-PM-WDOG () -> i64 36)
   ;; BCM2835 PM register password mask (0x5A000000).
   (def BCM-PM-PASSWORD () -> i64 1509949440)
-
-  ;; Intel i6300ESB TIMER1 preload register offset.
-  (def ESB-TIMER1 () -> i64 0)
-  ;; Intel i6300ESB TIMER2 preload register offset.
-  (def ESB-TIMER2 () -> i64 4)
-  ;; Intel i6300ESB 16-bit RELOAD register offset (0x0C).
-  (def ESB-RELOAD () -> i64 12)
-  ;; Intel i6300ESB first unlock byte (0x80).
-  (def ESB-UNLOCK1 () -> i64 128)
-  ;; Intel i6300ESB second unlock byte (0x86).
-  (def ESB-UNLOCK2 () -> i64 134)
-  ;; Intel i6300ESB reload bit (0x100).
-  (def ESB-RELOAD-BIT () -> i64 256)
 
   ;; ---------------------------------------------------------------------------
   ;; 2. Pure BusOp Packet Codec and Execution Result ADT
@@ -184,14 +180,27 @@
       ((ht/FwCall _ _ _ _ _ _) t)
       (_ nil)))
 
+  ;; True iff op is a WaitEvent BusOp.
+  (def- op-wait-p ((op ht/BusOp)) -> bool
+    (match op
+      ((ht/WaitEvent _ _) t)
+      (_ nil)))
+
   ;; Decode a BusOp leaf return code and 72-byte packet buffer into a typed LeafExecResult.
+  ;; Requires EXEC-EVENT-READ for read ops, EXEC-WAIT for WaitEvent, EXEC-OK for others, zero upper
+  ;; padding in res_lo/res_hi, and negative rc strictly in {EXEC-ERR-ARG, EXEC-ERR-NOSYS}.
   (def hal-busop-unpack-result ((op ht/BusOp) (rc i64) (pkt str)) -> LeafExecResult
     (cond
       ((not (fx= (len pkt) (BUSOP-PKT-BYTES))) (LeafErr (EXEC-ERR-ARG)))
-      ((fx= rc (EXEC-OK)) (LeafDone))
+      ((fx= rc (EXEC-OK))
+       (if (or (fx>= (op-read-tag op) 0) (op-wait-p op))
+         (LeafErr (EXEC-ERR-ARG))
+         (LeafDone)))
       ((fx= rc (EXEC-EVENT-READ))
        (let ((tg (op-read-tag op)))
-         (if (fx< tg 0)
+         (if (or (fx< tg 0)
+                 (not (fx= (rd-u32-le pkt 60) 0))
+                 (not (fx= (rd-u32-le pkt 68) 0)))
            (LeafErr (EXEC-ERR-ARG))
            (let* ((lo (rd-u32-le pkt 56))
                   (hi (rd-u32-le pkt 64))
@@ -203,18 +212,68 @@
        (match op
          ((ht/WaitEvent k dl) (LeafWait k dl))
          (_ (LeafErr (EXEC-ERR-ARG)))))
-      ((fx< rc 0) (LeafErr rc))
+      ((or (fx= rc (EXEC-ERR-ARG)) (fx= rc (EXEC-ERR-NOSYS))) (LeafErr rc))
       (t (LeafErr (EXEC-ERR-ARG)))))
+
+  ;; Encode a 32-bit unsigned word as 4 little-endian bytes.
+  (def- u32-le ((v i64)) -> str
+    (bytes-concat
+      (list (bytes-byte (fxand v 255))
+            (bytes-byte (fxand (fxshr v 8) 255))
+            (bytes-byte (fxand (fxshr v 16) 255))
+            (bytes-byte (fxand (fxshr v 24) 255)))))
+
+  ;; True iff line-sz is a valid power-of-two cache line size in [16, 2048].
+  (def- valid-line-sz-p ((line-sz i64)) -> bool
+    (and (fx>= line-sz 16) (fx<= line-sz 2048) (fx= (fxand line-sz (fx- line-sz 1)) 0)))
+
+  ;; Validate and encode a 40-byte HalDmaWin descriptor (iova_base, va_base=(va_lo,va_hi), win_len,
+  ;; coherent, line_sz) with wrap-free 52-bit IOVA and 64-bit VA bounds checks.
+  (def hal-dma-win-pack ((iova-base i64) (va-lo i64) (va-hi i64) (win-len i64) (coherent bool) (line-sz i64)) -> (res/Result str i64)
+    (let ((max52 4503599627370495)
+          (u32m 4294967295))
+      (if (or (fx< iova-base 0) (fx> iova-base max52)
+              (fx< win-len 1) (fx> win-len max52)
+              (fx> win-len (fx- max52 iova-base))
+              (fx< va-lo 0) (fx> va-lo u32m) (fx< va-hi 0) (fx> va-hi u32m)
+              (and (fx= va-lo 0) (fx= va-hi 0))
+              (and (not coherent) (not (valid-line-sz-p line-sz)))
+              (and coherent (not (fx= line-sz 0)) (not (valid-line-sz-p line-sz))))
+        (res/Err (EXEC-ERR-ARG))
+        (let* ((wl-lo (fxand win-len u32m))
+               (wl-hi (fxshr win-len 32))
+               (sum-lo (fx+ va-lo wl-lo))
+               (sum-hi (fx+ (fx+ va-hi wl-hi) (fxshr sum-lo 32))))
+          (if (fx> sum-hi u32m)
+            (res/Err (EXEC-ERR-ARG))
+            (res/Ok
+              (bytes-concat
+                (list (u64-le iova-base)
+                      (u32-le va-lo) (u32-le va-hi)
+                      (u64-le win-len)
+                      (u64-le (if coherent 1 0))
+                      (u64-le line-sz)))))))))
+
+  ;; Validate whether watchdog hardware kind is served by os_hal_leaf MMIO leaves.
+  ;; Refuses WDT-KIND-ESB with EXEC-ERR-NOSYS because i6300ESB enable lives in PCI config space (os_hal_pci).
+  (def hal-wdt-leaf-supported ((kind i64)) -> (res/Result i64 i64)
+    (cond
+      ((or (fx= kind (WDT-KIND-SBSA)) (fx= kind (WDT-KIND-SP805)) (fx= kind (WDT-KIND-BCM)))
+       (res/Ok kind))
+      ((fx= kind (WDT-KIND-ESB)) (res/Err (EXEC-ERR-NOSYS)))
+      (t (res/Err (EXEC-ERR-ARG)))))
 
   ;; ---------------------------------------------------------------------------
   ;; 3. Unprivileged Typed Alien-S Leaves (strict-unpriv on x86-64 and AArch64)
   ;; ---------------------------------------------------------------------------
 
-  ;; Typed Alien-S struct-layout for the 72-byte BusOp packet exchanged with layer-1 leaves.
+  ;; Typed Alien-S struct-layouts for the 72-byte BusOp packet and 40-byte DMA window descriptor.
   (def hal-leaf-pkt-layout-src () -> list
     '((struct-layout HalBusOpPkt
         (kind u64) (a0 u64) (a1 u64) (a2 u64) (a3 u64)
-        (a4 u64) (aux u64) (res_lo u64) (res_hi u64))))
+        (a4 u64) (aux u64) (res_lo u64) (res_hi u64))
+      (struct-layout HalDmaWin
+        (iova_base u64) (va_base u64) (win_len u64) (coherent u64) (line_sz u64))))
 
   ;; Core unprivileged MMIO, readback, fence, coherent DMA sync and BusOp executor leaves.
   (def hal-leaf-mmio-core-src () -> list
@@ -253,11 +312,13 @@
 
       (def hal_busop_exec_mmio ((regs (slice u8 mut)) (pkt (slice u8 mut))) -> i64
         (if (< (len pkt) (sizeof HalBusOpPkt)) (return -1))
-        (let ((kind i64 (field-get HalBusOpPkt kind pkt 0)))
+        (let ((kind i64 (field-get HalBusOpPkt kind pkt 0))
+              (rlen i64 (len regs)))
           (if (= kind 0)
             (let* ((off i64 (field-get HalBusOpPkt a0 pkt 0))
                    (w i64 (field-get HalBusOpPkt a1 pkt 0)))
               (if (and (!= w 1) (!= w 2) (!= w 4) (!= w 8)) (return -1))
+              (if (or (< off 0) (< rlen w) (> off (- rlen w)) (!= (bit-and off (- w 1)) 0)) (return -1))
               (let ((v i64 (call-leaf hal_mmio_rd regs off w)))
                 (field-put! HalBusOpPkt res_lo pkt 0 (bit-and v 4294967295))
                 (field-put! HalBusOpPkt res_hi pkt 0 (if (= w 8) (bit-and (shr v 32) 4294967295) 0))
@@ -272,6 +333,7 @@
               (if (and (= w 1) (> lo 255)) (return -1))
               (if (and (= w 2) (> lo 65535)) (return -1))
               (if (and (!= w 1) (!= w 2) (!= w 4) (!= w 8)) (return -1))
+              (if (or (< off 0) (< rlen w) (> off (- rlen w)) (!= (bit-and off (- w 1)) 0)) (return -1))
               (let ((v i64 (if (= w 8) (bit-or lo (shl hi 32)) lo)))
                 (return (call-leaf hal_mmio_wr regs off w v)))))
           (if (= kind 2) (return (call-leaf hal_fence (field-get HalBusOpPkt a0 pkt 0))))
@@ -288,28 +350,34 @@
           (if (or (= kind 4) (= kind 6)) (return -2))
           (return -1)))))
 
-  ;; Unprivileged hardware watchdog register leaves (Section 5.4: SBSA, SP805, BCM2835-PM, i6300ESB).
+  ;; Unprivileged hardware MMIO watchdog register leaves (Section 5.4: SBSA, SP805, BCM2835-PM).
+  ;; SBSA (WS0 then WS1) and SP805 (interrupt then reset) are two-stage watchdogs whose reset fires at 2x the
+  ;; programmed tick count; callers must pass half the desired total reset timeout. Intel i6300ESB is omitted
+  ;; here (refused via hal-wdt-leaf-supported with EXEC-ERR-NOSYS) because its enable lives in PCI config space.
   (def hal-leaf-wdt-src () -> list
-    '((def hal_wdt_sbsa_arm ((ctrl (slice u8 mut)) (wor_ticks i64)) -> i64
+    '((def hal_wdt_sbsa_readback ((ctrl (slice u8))) -> i64
+        (let* ((lo i64 (mmio-load-u32 ctrl 16))
+               (hi i64 (mmio-load-u32 ctrl 20)))
+          (return (bit-or lo (shl hi 32)))))
+
+      (def hal_wdt_sbsa_arm ((ctrl (slice u8 mut)) (wor_ticks i64)) -> i64
         (if (or (<= wor_ticks 0) (> wor_ticks 4294967295)) (return -1))
         (mmio-put-u32! ctrl 8 wor_ticks)
         (fence-rel)
         (mmio-put-u32! ctrl 0 1)
-        (fence-acq)
-        (return (mmio-load-u64 ctrl 16)))
+        (fence-seq)
+        (return (call-leaf hal_wdt_sbsa_readback ctrl)))
 
       (def hal_wdt_sbsa_pet ((refresh (slice u8 mut)) (ctrl (slice u8))) -> i64
         (mmio-put-u32! refresh 0 0)
-        (fence-acq)
-        (return (mmio-load-u64 ctrl 16)))
-
-      (def hal_wdt_sbsa_readback ((ctrl (slice u8))) -> i64
-        (return (mmio-load-u64 ctrl 16)))
+        (fence-seq)
+        (return (call-leaf hal_wdt_sbsa_readback ctrl)))
 
       (def hal_wdt_sp805_arm ((regs (slice u8 mut)) (ticks i64)) -> i64
         (if (or (<= ticks 0) (> ticks 4294967295)) (return -1))
         (mmio-put-u32! regs 3072 449635665)
         (mmio-put-u32! regs 0 ticks)
+        (mmio-put-u32! regs 12 1)
         (fence-rel)
         (mmio-put-u32! regs 8 3)
         (let ((rb i64 (mmio-load-u32 regs 4)))
@@ -344,31 +412,7 @@
         (return (bit-and (mmio-load-u32 regs 36) 1048575)))
 
       (def hal_wdt_bcm_readback ((regs (slice u8))) -> i64
-        (return (bit-and (mmio-load-u32 regs 36) 1048575)))
-
-      (def hal_wdt_esb_arm ((regs (slice u8 mut)) (ticks i64)) -> i64
-        (if (or (<= ticks 0) (> ticks 1048575)) (return -1))
-        (mmio-put-u16! regs 12 128)
-        (mmio-put-u16! regs 12 134)
-        (mmio-put-u32! regs 0 ticks)
-        (mmio-put-u16! regs 12 128)
-        (mmio-put-u16! regs 12 134)
-        (mmio-put-u32! regs 4 ticks)
-        (mmio-put-u16! regs 12 128)
-        (mmio-put-u16! regs 12 134)
-        (fence-rel)
-        (mmio-put-u16! regs 12 256)
-        (return (mmio-load-u32 regs 0)))
-
-      (def hal_wdt_esb_pet ((regs (slice u8 mut))) -> i64
-        (mmio-put-u16! regs 12 128)
-        (mmio-put-u16! regs 12 134)
-        (fence-rel)
-        (mmio-put-u16! regs 12 256)
-        (return (mmio-load-u16 regs 12)))
-
-      (def hal_wdt_esb_readback ((regs (slice u8))) -> i64
-        (return (mmio-load-u32 regs 0)))))
+        (return (bit-and (mmio-load-u32 regs 36) 1048575)))))
 
   ;; Complete unprivileged MMIO/fence/BusOp/watchdog Typed Alien-S module (strict-unpriv on x86-64 + AArch64).
   (def hal-leaf-mmio-src () -> list
@@ -402,12 +446,15 @@
       (def hal_x64_delay_us ((us i64) (tsc_hz i64)) -> i64
         (if (or (< us 1) (> us 1000000) (< tsc_hz 1) (> tsc_hz 4000000000000)) (return -1))
         (let* ((prod i64 (+ (* us tsc_hz) 999999))
-               (ticks i64 (shr (umulh prod 4835703278458516699) 18))
-               (start i64 (x64-rdtsc))
-               (now i64 start))
-          (while (u< (- now start) ticks)
-            (set! now (x64-rdtsc)))
-          (return 0)))
+               (ticks i64 (shr (umulh prod 4835703278458516699) 18)))
+          (fence-acq)
+          (let ((start i64 (x64-rdtsc))
+                (now i64 0))
+            (set! now start)
+            (while (u< (- now start) ticks)
+              (fence-acq)
+              (set! now (x64-rdtsc)))
+            (return 0))))
 
       (def hal_busop_exec_x64 ((regs (slice u8 mut)) (pkt (slice u8 mut)) (win_kind i64) (tsc_hz i64)) -> i64
         (if (< (len pkt) (sizeof HalBusOpPkt)) (return -1))
@@ -465,30 +512,52 @@
                 (set! now (a64-mrs CNTVCT_EL0)))
               (return 0)))))
 
-      (def hal_a64_dma_sync ((va i64) (nbytes i64) (dir i64) (line_sz i64) (coherent i64)) -> i64
-        (if (or (< nbytes 1) (> nbytes 4503599627370495) (< dir 1) (> dir 3)) (return -1))
-        (if (!= coherent 0)
-          (progn
-            (if (= dir 1) (progn (a64-dsb-ishst) (return 0)))
-            (if (= dir 2) (progn (fence-acq) (return 0)))
-            (a64-dsb-sy)
-            (return 0)))
-        (if (or (< line_sz 16) (> line_sz 2048) (!= (bit-and line_sz (- line_sz 1)) 0)) (return -1))
-        (let ((end i64 (+ va nbytes)))
-          (if (u<= end va) (return -1))
-          (let* ((mask i64 (bit-not (- line_sz 1)))
-                 (cur i64 (bit-and va mask))
-                 (last_line i64 (bit-and (- end 1) mask)))
-            (while (u< cur last_line)
-              (if (= dir 1) (a64-dc-cvac cur))
-              (if (= dir 2) (a64-dc-ivac cur))
-              (if (= dir 3) (a64-dc-civac cur))
-              (set! cur (+ cur line_sz)))
-            (if (= dir 1) (a64-dc-cvac last_line))
-            (if (= dir 2) (a64-dc-ivac last_line))
-            (if (= dir 3) (a64-dc-civac last_line))
-            (a64-dsb-sy)
-            (return 0))))
+      (def hal_a64_dma_sync ((iova i64) (nbytes i64) (dir i64) (dma_win (slice u8))) -> i64
+        (if (< (len dma_win) (sizeof HalDmaWin)) (return -1))
+        (if (or (< iova 0) (> iova 4503599627370495)
+                (< nbytes 1) (> nbytes 4503599627370495)
+                (< dir 1) (> dir 3))
+          (return -1))
+        (let* ((iova_base i64 (field-get HalDmaWin iova_base dma_win 0))
+               (va_base i64 (field-get HalDmaWin va_base dma_win 0))
+               (win_len i64 (field-get HalDmaWin win_len dma_win 0))
+               (coherent i64 (field-get HalDmaWin coherent dma_win 0))
+               (line_sz i64 (field-get HalDmaWin line_sz dma_win 0)))
+          (if (or (< iova_base 0) (> iova_base 4503599627370495)
+                  (< win_len 1) (> win_len 4503599627370495)
+                  (> win_len (- 4503599627370495 iova_base))
+                  (= va_base 0) (u<= (+ va_base win_len) va_base))
+            (return -1))
+          (if (< iova iova_base) (return -1))
+          (let ((off i64 (- iova iova_base)))
+            (if (or (>= off win_len) (> nbytes (- win_len off))) (return -1))
+            (let* ((va i64 (+ va_base off))
+                   (end i64 (+ va nbytes)))
+              (if (u<= end va) (return -1))
+              (if (!= coherent 0)
+                (progn
+                  (if (= dir 1) (progn (fence-rel) (return 0)))
+                  (if (= dir 2) (progn (fence-acq) (return 0)))
+                  (fence-seq)
+                  (return 0)))
+              (if (or (< line_sz 16) (> line_sz 2048) (!= (bit-and line_sz (- line_sz 1)) 0)) (return -1))
+              (let ((lmask i64 (- line_sz 1)))
+                (if (and (or (= dir 2) (= dir 3))
+                         (or (!= (bit-and va lmask) 0) (!= (bit-and end lmask) 0)))
+                  (return -1))
+                (let* ((mask i64 (bit-not lmask))
+                       (cur i64 (bit-and va mask))
+                       (last_line i64 (bit-and (- end 1) mask)))
+                  (while (u< cur last_line)
+                    (if (= dir 1) (a64-dc-cvac cur))
+                    (if (= dir 2) (a64-dc-ivac cur))
+                    (if (= dir 3) (a64-dc-civac cur))
+                    (set! cur (+ cur line_sz)))
+                  (if (= dir 1) (a64-dc-cvac last_line))
+                  (if (= dir 2) (a64-dc-ivac last_line))
+                  (if (= dir 3) (a64-dc-civac last_line))
+                  (a64-dsb-sy)
+                  (return 0)))))))
 
       (def hal_a64_fw_call ((pkt (slice u8 mut))) -> i64
         (if (< (len pkt) (sizeof HalBusOpPkt)) (return -1))
@@ -515,7 +584,7 @@
         (a64-wfi)
         (return 0))
 
-      (def hal_busop_exec_a64 ((regs (slice u8 mut)) (pkt (slice u8 mut)) (coherent i64) (line_sz i64)) -> i64
+      (def hal_busop_exec_a64 ((regs (slice u8 mut)) (pkt (slice u8 mut)) (dma_win (slice u8))) -> i64
         (if (< (len pkt) (sizeof HalBusOpPkt)) (return -1))
         (let ((kind i64 (field-get HalBusOpPkt kind pkt 0)))
           (if (= kind 4) (return (call-leaf hal_a64_delay_us (field-get HalBusOpPkt a0 pkt 0))))
@@ -524,7 +593,7 @@
                       (field-get HalBusOpPkt a0 pkt 0)
                       (field-get HalBusOpPkt a1 pkt 0)
                       (field-get HalBusOpPkt a2 pkt 0)
-                      line_sz coherent)))
+                      dma_win)))
           (if (= kind 6) (return (call-leaf hal_a64_fw_call pkt)))
           (return (call-leaf hal_busop_exec_mmio regs pkt))))))
 
