@@ -65,7 +65,7 @@
         (let* ((s (f64+ p c))
                (bb (f64- s p))
                (e (f64+ (f64- p (f64- s bb)) (f64- c bb))))
-          (if (and (not (f64= e 0.0)) (= (mod (f64->bits s) 2) 0))
+          (if (and (finite-p s) (not (f64= e 0.0)) (= (mod (f64->bits s) 2) 0))
             (f32-round (step-toward s e))
             (f32-round s))))))
 
