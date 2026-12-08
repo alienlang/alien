@@ -7,6 +7,7 @@ export class AlienWebPhysics {
     this._raf = raf || globalThis.requestAnimationFrame || ((f) => setTimeout(() => f(Date.now()), 8));
     this._cbs = new Map();
     this._pending = 0;
+    this._scheduled = false;
     this._lastTs = 0;
   }
 
@@ -49,12 +50,13 @@ export class AlienWebPhysics {
       const batch = new Array(n);
       for (let i = 0; i < n; i++) {
         const o = i * 12;
-        batch[i] = [dv.getUint8(o + 7), dv.getInt32(o + 8, true), dv.getUint8(o + 6) !== 0];
+        const slot = dv.getUint8(o + 7);
+        const settled = dv.getUint8(o + 6) !== 0;
+        batch[i] = [this._cbs.get(slot), dv.getInt32(o + 8, true), settled];
+        if (settled) this._cbs.delete(slot);
       }
       for (let i = 0; i < n; i++) {
-        const [slot, val, settled] = batch[i];
-        const cb = this._cbs.get(slot);
-        if (settled) this._cbs.delete(slot);
+        const [cb, val, settled] = batch[i];
         if (cb) cb(val, settled);
       }
     }
@@ -62,7 +64,8 @@ export class AlienWebPhysics {
   }
 
   _schedule() {
-    if (this._pending) return;
+    if (this._scheduled) return;
+    this._scheduled = true;
     const step = (ts) => {
       this._pending = 0;
       let dtUs = 8333;
@@ -72,13 +75,28 @@ export class AlienWebPhysics {
         }
         this._lastTs = ts;
       }
-      this.tick(dtUs);
-      if (this.activeCount() > 0) {
-        this._pending = this._raf(step);
-      } else {
-        this._lastTs = 0;
+      try {
+        this.tick(dtUs);
+      } finally {
+        if (this.activeCount() > 0) {
+          try {
+            this._pending = this._raf(step);
+          } catch (e) {
+            this._scheduled = false;
+            this._lastTs = 0;
+            throw e;
+          }
+        } else {
+          this._scheduled = false;
+          this._lastTs = 0;
+        }
       }
     };
-    this._pending = this._raf(step);
+    try {
+      this._pending = this._raf(step);
+    } catch (e) {
+      this._scheduled = false;
+      throw e;
+    }
   }
 }

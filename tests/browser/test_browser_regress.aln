@@ -1019,8 +1019,14 @@
                    "blit2d-fill-vline-opaque-negative-stride-safe" p))
          (fr-neg (pt/make-validatedframe "tab-neg" 1 1 (lay/make-rectq4 0 0 1600 1600) nil nil))
          (tg-neg (pt/compositor-build-tile-grid fr-neg -512 -512))
-         (p (check (and (= (pt/tilegrid-nx tg-neg) 0) (= (pt/tilegrid-ny tg-neg) 0))
-                   "blit2d-tilegrid-negative-dims-empty" p)))
+         (tg-huge1 (pt/compositor-build-tile-grid fr-neg 34359738368 256))
+         (tg-huge2 (pt/compositor-build-tile-grid fr-neg 16385 256))
+         (tg-huge3 (pt/compositor-build-tile-grid fr-neg 256 1152921504606846975))
+         (p (check (and (= (pt/tilegrid-nx tg-neg) 0) (= (pt/tilegrid-ny tg-neg) 0)
+                        (= (pt/tilegrid-nx tg-huge1) 0) (= (pt/tilegrid-ny tg-huge1) 0)
+                        (= (pt/tilegrid-nx tg-huge2) 0) (= (pt/tilegrid-ny tg-huge2) 0)
+                        (= (pt/tilegrid-nx tg-huge3) 0) (= (pt/tilegrid-ny tg-huge3) 0))
+                   "blit2d-tilegrid-negative-and-huge-dims-empty" p)))
     p))
 
 ;; main.

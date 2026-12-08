@@ -2764,10 +2764,12 @@ AMUIKitOps am_uikit_host_ops(void) {
           v.layer.cornerRadius = (r < 0.0) ? 0.0 : r;
           break;
         }
-        case AM_ANIM_PROP_SCALE_Q8:
-          node.scaleQ8 = outs[i].value;
+        case AM_ANIM_PROP_SCALE_Q8: {
+          int32_t sc = outs[i].value;
+          node.scaleQ8 = (sc < 1) ? 1 : sc;
           v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
           break;
+        }
         case AM_ANIM_PROP_TRANSLATE_X_Q4:
           node.translateXQ4 = outs[i].value;
           v.transform = am_uikit_build_transform(node.translateXQ4, node.translateYQ4, node.rotateQ4, node.scaleQ8);
@@ -2791,8 +2793,11 @@ AMUIKitOps am_uikit_host_ops(void) {
               double p = (double)outs[i].value / 256.0;
               hr = am_anim_hero_eval(&_animHeroFrom[si], &_animHeroTo[si], p);
             }
-            v.frame = CGRectMake(hr.x, hr.y, hr.w, hr.h);
-            v.layer.cornerRadius = hr.radius;
+            CGFloat hw = MAX(0.0, (CGFloat)hr.w);
+            CGFloat hh = MAX(0.0, (CGFloat)hr.h);
+            v.bounds = CGRectMake(0.0, 0.0, hw, hh);
+            v.center = CGPointMake((CGFloat)hr.x + hw * 0.5, (CGFloat)hr.y + hh * 0.5);
+            v.layer.cornerRadius = MAX(0.0, (CGFloat)hr.radius);
             v.alpha = MAX(0.0, MIN(1.0, (CGFloat)hr.opacity));
           }
           break;
@@ -2815,6 +2820,7 @@ AMUIKitOps am_uikit_host_ops(void) {
                                   to:(double)target
                            stiffness:(double)stiffness
                              damping:(double)damping {
+  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
   if (valueFormat != AM_ANIM_FMT_Q4 && valueFormat != AM_ANIM_FMT_Q8) {
     return AM_ANIM_INVALID_HANDLE;
   }
@@ -2833,6 +2839,7 @@ AMUIKitOps am_uikit_host_ops(void) {
                                 to:(AmHeroRect)toRect
                          stiffness:(double)stiffness
                            damping:(double)damping {
+  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
   if (_animEngine.next_gen == 0U) am_anim_init(&_animEngine);
   AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_HERO_POS_EPS, AM_ANIM_HERO_VEL_EPS};
   AmAnimHandle h = am_anim_hero_start(&_animEngine, nodeId, fromRect, toRect, 0.0, 0.0, 1.0, cfg);
@@ -2846,9 +2853,11 @@ AMUIKitOps am_uikit_host_ops(void) {
   return h;
 }
 - (BOOL)retargetSpring:(AmAnimHandle)handle to:(double)newTarget {
+  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
   return am_anim_spring_retarget(&_animEngine, handle, newTarget) ? YES : NO;
 }
 - (void)cancelPhysicsAnimation:(AmAnimHandle)handle {
+  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
   if (am_anim_cancel(&_animEngine, handle) && handle.slot < AM_ANIM_MAX_SLOTS) {
     _animSlotHandles[handle.slot] = AM_ANIM_INVALID_HANDLE;
     _animHeroMask &= ~(1ULL << handle.slot);
@@ -2858,6 +2867,7 @@ AMUIKitOps am_uikit_host_ops(void) {
   }
 }
 - (uint32_t)activePhysicsAnimations {
+  NSCAssert([NSThread isMainThread], @"Alien physics animation off main thread");
   return am_anim_active_count(&_animEngine);
 }
 - (void)dealloc {
