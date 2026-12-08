@@ -13,9 +13,9 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
 
 | Workload | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) | Speedup |
 | :--- | :---: | :---: | :---: | :---: | :---: | :--- |
-| **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs) | **107 us** (`9,346 FPS`) | 222 us | 279 us | 1,322 us | 1,623 us | **2.07x** C11, **2.61x** Rust, **12.4x** Bun, **15.2x** Node |
-| **Dirty-Tile Repaint** (1/15 tile, full fidelity) | **11 us** (`90,909 FPS`) | 30 us | 35 us | 106 us | 213 us | **2.73x** C11, **3.18x** Rust, **9.64x** Bun, **19.4x** Node |
-| **Dirty-Tile Repaint** (vs flat fill-only baselines) | **11 us** (full fidelity) | 11 us (flat) | 11 us (flat) | 27 us (flat) | 71 us (flat) | Full fidelity ties flat C11/Rust (`11 us`), **2.45x-6.45x** faster than Bun/Node |
+| **Full-Fidelity 720p Paint** (200 cards, rounded corners + glyphs) | **104 us** (`9,615 FPS`) | 222 us | 279 us | 1,322 us | 1,623 us | **2.13x** C11, **2.68x** Rust, **12.7x** Bun, **15.6x** Node |
+| **Dirty-Tile Repaint** (1/15 tile, full fidelity) | **8 us** (`125,000 FPS`) | 30 us | 35 us | 106 us | 213 us | **3.75x** C11, **4.38x** Rust, **13.3x** Bun, **26.6x** Node |
+| **Dirty-Tile Repaint** (vs flat fill-only baselines) | **8 us** (full fidelity) | 11 us (flat) | 11 us (flat) | 27 us (flat) | 71 us (flat) | **#1:** Full fidelity beats flat C11/Rust by **1.38x** (`8 vs 11 us`), Bun/Node by **3.38x-8.88x** |
 | **20-Domain Tab Isolation Recycle** (`DRAIN_SLOT` vs proc/VM ctx) | **8 us** | 125 us (`fork`) | 378 us (`Command`) | 124 us (`vm`) | 509 us (`vm`) | **15.5x** Bun, **15.6x** C11, **47.3x** Rust, **63.6x** Node |
 | **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`) | **55 ns** / **68 ns** | 42 ns (native) | 33 ns (native) | 480 ns | 297 ns | **AMLV1 5.40x** V8 & **8.73x** JSC; **Legacy JS JBC 4.37x** V8 & **7.06x** JSC |
 
@@ -25,10 +25,10 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
 | :--- | :---: | :---: | :---: | :--- |
 | **Wire Size (Raw / Gzip)** | **5,748 B** (`1,246 B` gz) | 18,478 B (`910 B` gz) | 20,041 B (`905 B` gz) | **3.49x** smaller raw wire (`30 B` `AMLP1` live patch) |
 | **Parse + Security Audit** | **35 us** | 354 us | 1,221 us | **34.9x** faster than Legacy HTML5+CSS4 |
-| **2D Grid Layout** | **34 us** | 34 us | 23 us | Sub-35 us full 200-card 2D CSS Grid layout |
-| **720p Full-Fidelity Paint** | **107 us** | 107 us | 82 us | Single-pass glyph run-cache + zero-overdraw band compositor + `PAT64` |
+| **2D Grid Layout** | **33 us** | 33 us | 23 us | Sub-35 us full 200-card 2D CSS Grid layout |
+| **720p Full-Fidelity Paint** | **104 us** | 104 us | 82 us | Native `u8-vec-copy-str-2d` + `u8-vec-blit-2d` 10-row run-cache + zero-overdraw band compositor |
 | **Cold 720p First Frame (E2E)** | **210 us** | 540 us | 1,348 us | **6.42x** faster cold load than Legacy HTML5+CSS4 |
-| **Live `AMLP1` Diff (`30 B` CRC-32)** | **1 us** layout / **12 us** E2E | - | - | **83,333** live incremental updates/sec |
+| **Live `AMLP1` Diff (`30 B` CRC-32)** | **1 us** layout / **9 us** E2E | - | - | **111,111** live incremental updates/sec |
 | **Reactive Handler (`AMLV1` / `JBC`)** | **55 ns** (`AMLV1`) | - | **68 ns** (`JBC`) / `105,000 ns` (`AST`) | **AMLV1 5.40x** V8 & **8.73x** JSC; **JBC 1,544x** vs AST |
 
 ## 3. Live Loopback QUIC HTTP/3 Transport-to-Pixel & Wasm32 Profiles
@@ -37,14 +37,14 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
   - Fresh QUIC/TLS 1.3 handshake + `5,760 B` `.amlb` v2 fetch: **`3,083 us`** (`3.08 ms`); `30 B` `AMLP1` fetch: **`2,974 us`** (`2.97 ms`).
   - End-to-end **cold HTTP/3-to-720p-first-pixel**: **`3.29 ms`** (`3.08 ms` H3 + `207 us` decode/layout/paint).
 - **Zero-Import Stripped `wasm32-web` Profiles (`strip_wasm.aln`):**
-  - **Full Interactive Real Browser (24 exports, stateful HiDPI TrueType):** `3,531,781 B` (`3.37 MB`) raw | `1,395,024 B` (`1.33 MB`) gzip + `51 KiB` gz SIL OFL 1.1 subsetted TTFs (`sans`, `bold`, `mono`); `8.4 ms` cold 3-TTF boot (`10.8 MB` RAM); `1600x1000` 2x Retina scroll **`0.8-3.0 ms`**; **0.00 MB** drift across 100 navigations + 500 scrolls.
-  - **Slim AML+Paint (3 exports):** `1,114,261 B` (`1.06 MB`) raw | `440,850 B` (`431 KiB`) gzip.
-  - **Ultra-Slim Binary AML & Security Core (4 exports):** **`581,744 B` (`568 KiB`)** raw | **`234,464 B` (`229 KiB`)** gzip.
+  - **Full Interactive Real Browser (24 exports, stateful HiDPI TrueType):** `3,685,701 B` (`3.51 MiB`) raw | `1,460,568 B` (`1.39 MiB`) gzip + `51 KiB` gz SIL OFL 1.1 subsetted TTFs (`sans`, `bold`, `mono`); `8.5 ms` cold 3-TTF boot (`10.75 MB` RAM); `1600x1000` 2x Retina scroll **`0.8-3.0 ms`**; **0.00 MB** drift (`48.69 MB` peak with `rt_wasm_sys_munmap` coalescing) across 100 navigations + 500 scrolls + 100 resizes.
+  - **Slim AML+Paint (3 exports):** `1,087,313 B` (`1.04 MiB`) raw | `430,248 B` (`420 KiB`) gzip.
+  - **Ultra-Slim Binary AML & Security Core (4 exports):** **`546,416 B` (`534 KiB`)** raw | **`225,450 B` (`220 KiB`)** gzip.
 
 ## 4. Verification & Reproducing
 
 - **Formal proofs:** **320 public Lean 4.36.0 `0 sorry` theorems** (`28` extracted from `lib/browser/verify_sec.aln` + `292` in `lib/browser/verify_sec_theorems.lean`).
-- **Testing:** **543/543** security assertions, **42/42** real-world corpus pages, **5,000,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
+- **Testing:** **550/550** security assertions, **42/42** real-world corpus pages, **5,000,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
 
 ```sh
 build/alien --lib-dir lib -O2 --file bench/browser/run_browser_bench.aln --bin /tmp/ab_bench
