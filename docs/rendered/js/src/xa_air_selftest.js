@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 134 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 139 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3630,6 +3630,159 @@ function xaAirM4aTailcallStage(errs) {
 }
 
 /**
+ * Effective capability masks: a call or closure of a module function charges what its body transitively uses (the
+ * frontend's rule), so an over-declared pure helper verifies, while a transitive or mutually recursive print, a closure
+ * of a printing function, a declared !dyn and a call out of the module still charge their callers.
+ */
+function xaAirM4aEffCapsStage(errs) {
+  const e = "(attrs (effects read write alloc move hp trap div) (caps io))";
+  const pr = "(= (r0 val) (call.rt (sym rt_b_print) x) (cap io))";
+  const gp = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) " + pr + " (ret x)))");
+  const gq = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) (ret x)))");
+  const gm = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) (= (r val) (call (sym f) x)) (ret r)))");
+  const gmp = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) " + pr + " (= (r val) (call (sym f) x)) (ret r)))");
+  const f = ("(func f ((x val)) -> (val) " + e + " (block entry ((x val)) (tailcall (sym g) x)))");
+  const m0 = "(func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry () ";
+  const cf = (m0 + "(= (v val) (h.const (i 3))) (tailcall (sym f) v)))");
+  const cg = (m0 + "(= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))");
+  const fd = "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps io dyn)) (block entry ((x val)) (ret x)))";
+  const fx = ("(func f ((x val)) -> (val) " + e + " (block entry ((x val)) (= (r val) (call (sym ext_fn) x)) (ret r)))");
+  return xaAirM4aCheckPassAll([
+    ["effcap-overdeclared-call", ("(air-module m " + gq + " " + f + " " + cf + ")")],
+    ["effcap-overdeclared-closure", ("(air-module m " + gq + " " + cg + ")")],
+    ["effcap-overdeclared-mutual", ("(air-module m " + gm + " " + f + " " + cf + ")")]
+  ], null, xaAirM4aCheckRejectMsg([
+    [
+      "effcap-transitive-print",
+      ("(air-module m " + gp + " " + f + " " + cf + ")"),
+      "tailcall f: requires 1"
+    ],
+    ["effcap-closure-print", ("(air-module m " + gp + " " + cg + ")"), "h.clo.new g: requires 1"],
+    [
+      "effcap-mutual-print",
+      ("(air-module m " + gmp + " " + f + " " + cf + ")"),
+      "tailcall f: requires 1"
+    ],
+    ["effcap-declared-dyn", ("(air-module m " + fd + " " + cf + ")"), "tailcall f: requires 256"],
+    ["effcap-outside-call", ("(air-module m " + fx + " " + cf + ")"), "tailcall f: requires 1"]
+  ], null, errs));
+}
+
+/** Verify AIR text as an unprivileged module given the compiler's sibling closure signatures `ext` (name -> sig). */
+function xaAirM4aVerifyExt(src, ext) {
+  const pr = xaAirParseStr(src);
+  if (al_truthy(head(pr))) {
+    return xaAirVerifyModExtOpts(tail(pr), null, ext);
+  } else {
+    return [null, ["parse failed"]];
+  }
+}
+
+/**
+ * Effective-mask closures stay sealed: a `__xa_b_*` or `__acr_b_*` closure is the builtin's even beside a same-named
+ * decoy (pure, or declaring the cap it never uses), the caps attrs of a module function's closure may only name valid
+ * caps the creator holds or the target declares (bits beyond the target's are charged to the creator's own mask), and a
+ * sibling (dyn Trait) thunk charges nothing.
+ */
+function xaAirM4aEffCapsCloStage(errs) {
+  const e = "(attrs (effects read write alloc move hp trap div) (caps";
+  const xp = (" ((a val) (b val)) -> (val) " + e + " exec)) (block entry ((a val) (b val)) (ret a)))");
+  const dp = ("(func __xa_b_print ((x val)) -> (val) " + e + ")) (block entry ((x val)) (ret x)))");
+  const m2 = ("(func main ((a val) (b val)) -> (val) " + e + ")) (block entry ((a val) (b val)) " + "(= (c val) (h.clo.new (sym ");
+  const m2e = ")) (cap exec)) (= (r val) (call.clo c a b) (attr pure t)) (ret r)))";
+  const g0 = ("(func g ((x val)) -> (val) " + e + ")) (block entry ((x val)) (ret x)))");
+  const gq = ("(func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) (ret x)))");
+  const m0 = ("(func main () -> (val) " + e + ")) (block entry () (= (c val) (h.clo.new (sym ");
+  const cn = "(= (c val) (h.clo.new (sym g)) (cap net)) (ret c)))";
+  const mn = ("(func main () -> (val) " + e + " net)) (block entry () " + cn);
+  const mk = ("(func mk () -> (val) " + e + " io)) (block entry () (= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))");
+  const mkn = ("(func mk () -> (val) " + e + " net)) (block entry () " + cn);
+  const mm = ("(func main () -> (val) " + e + ")) (block entry () (= (r val) (call (sym mk))) (ret r)))");
+  const sigs = xaSbPut("__xat_dyn_t_u", [0n, 1n, 1n], xaSbPut("sib_io", [0n, 1n, 1n], new Map()));
+  const vt = xaAirM4aVerifyExt(("(air-module m (func mk () -> (val) " + e + ")) (block entry () (= (c val) " + "(h.clo.new (sym __xat_dyn_t_u))) (ret c))) " + mm + ")"), sigs);
+  const vs = xaAirM4aVerifyExt(("(air-module m (func mk () -> (val) " + e + " io)) (block entry () (= (c val) " + "(h.clo.new (sym sib_io))) (ret c))) " + mm + ")"), sigs);
+  const e1 = ((!al_truthy(head(vt))) ? cons(("effcap-ext-dyn-thunk: expected pass, got " + al_str(nth(1n, vt))), errs) : ((al_truthy(head(vs)) || (!(al_truthy(xaAirM4aErrsHaveP(nth(1n, vs), "call mk: requires 1"))))) ? cons(("effcap-ext-sibling: expected call mk: requires 1, got " + al_str(nth(1n, vs))), errs) : errs));
+  return xaAirM4aCheckPassAll([
+    ["effcap-clo-attr-held", ("(air-module m " + g0 + " " + mn + ")")],
+    ["effcap-clo-attr-forgiven", ("(air-module m " + gq + " " + mk + " " + mm + ")")]
+  ], null, xaAirM4aCheckRejectMsg([
+    [
+      "effcap-alias-decoy-exec",
+      ("(air-module m (func __xa_b_sys-exec" + xp + " " + m2 + "__xa_b_sys-exec" + m2e + ")"),
+      "h.clo.new: requires exec"
+    ],
+    [
+      "effcap-acr-decoy-exec",
+      ("(air-module m (func __acr_b_sys_exec" + xp + " " + m2 + "__acr_b_sys_exec" + m2e + ")"),
+      "h.clo.new: requires exec"
+    ],
+    [
+      "effcap-alias-decoy-print",
+      ("(air-module m " + dp + " " + m0 + "__xa_b_print)) (cap io)) (ret c)))" + ")"),
+      "h.clo.new: requires io"
+    ],
+    [
+      "effcap-clo-attr-excess",
+      ("(air-module m " + g0 + " " + m0 + "g)) (cap net)) (ret c))))"),
+      "h.clo.new: requires net"
+    ],
+    [
+      "effcap-clo-attr-unknown",
+      ("(air-module m " + g0 + " " + m0 + "g)) (attr caps bogus)) (ret c))))"),
+      "Unknown capability bogus"
+    ],
+    [
+      "effcap-clo-attr-unknown-forgiven",
+      ("(air-module m " + gq + " " + m0 + "g)) (cap io) (attr caps bogus)) (ret c))))"),
+      "Unknown capability bogus"
+    ],
+    [
+      "effcap-clo-attr-beyond-target",
+      ("(air-module m " + gq + " " + m0 + "g)) (attr caps 9)) (ret c))))"),
+      "h.clo.new: requires (9)"
+    ],
+    [
+      "effcap-clo-attr-charged",
+      ("(air-module m " + g0 + " " + mkn + " " + mm + ")"),
+      "call mk: requires 8"
+    ]
+  ], null, e1));
+}
+
+/** AIR text of trivial pure filler functions f_<i>..f_<n-1>, padding a module to the parallel verifier's size. */
+function xaAirM4aAirFill(i, n, acc) {
+  if ((i >= n)) {
+    return acc;
+  } else {
+    return xaAirM4aAirFill(al_wrap((i + 1n)), n, (acc + " (func f_" + numberToString(i) + " ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) " + "(caps)) (block entry ((x val)) (ret x)))"));
+  }
+}
+
+/**
+ * The ACR pass's parallel module verifier (xa-acr-verify-mod-par) returns exactly the sequential result, effective
+ * masks included: at its parallel size a pure caller of an over-declared helper passes, and a printing one fails alike.
+ */
+function xaAirM4aEffCapsParStage(errs) {
+  const e = "(attrs (effects read write alloc move hp trap div) (caps";
+  const fill = xaAirM4aAirFill(0n, xaAcrPgMinFns(), "");
+  const main = ("(func main () -> (val) " + e + ")) (block entry () (= (v val) (h.const (i 3))) (tailcall (sym g) v)))");
+  const pq = xaAirParseStr(("(air-module m" + fill + " (func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) " + "(ret x))) " + main + ")"));
+  const pp = xaAirParseStr(("(air-module m" + fill + " (func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) " + "(= (r val) (call.rt (sym rt_b_print) x) (cap io)) (ret x))) " + main + ")"));
+  const ok = (al_truthy(head(pq)) ? (al_truthy(head(pp)) ? xaAcrPgP(xaAirModFuncs(tail(pq))) : null) : null);
+  const vq = (al_truthy(ok) ? xaAcrVerifyModPar(tail(pq), null) : null);
+  const vp = (al_truthy(ok) ? xaAcrVerifyModPar(tail(pp), null) : null);
+  if ((!al_truthy(ok))) {
+    return cons("effcap-par: parity modules did not parse at the parallel size", errs);
+  } else if ((!(al_equal(vq, [true, null]) && al_equal(vq, xaAirVerifyModOpts(tail(pq), null))))) {
+    return cons(("effcap-par-overdeclared: expected (t nil), got " + al_str(vq)), errs);
+  } else if ((!((head(vp) === null) && al_equal(vp, xaAirVerifyModOpts(tail(pp), null))))) {
+    return cons(("effcap-par-print: parallel and sequential results differ: " + al_str(vp)), errs);
+  } else {
+    return errs;
+  }
+}
+
+/**
  * End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
  * and tail-call return signatures.
  */
@@ -3653,7 +3806,7 @@ function xaAirM4aSelftest() {
     ["efw", 66560n]
   ], null);
   const e8 = xaAirM4aOwStage(xaAirM4aR1Stage(xaAirM4aDataStage(xaAirM4aPrivNegStage(xaAirM4aUnprivStage(xaAirM4aPrivStage(e0))))));
-  const e9 = xaAirM4aTailcallStage(xaAirM4aMmioStage(e8));
+  const e9 = xaAirM4aEffCapsParStage(xaAirM4aEffCapsCloStage(xaAirM4aEffCapsStage(xaAirM4aTailcallStage(xaAirM4aMmioStage(e8)))));
   if ((e9 === null)) {
     return [true, "xa-air-m4a-selftest"];
   } else {

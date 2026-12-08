@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 235 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 255 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ok/1, xa_air_err/1, xa_air_err_p/1, xa_air_list_to_vec/1, xa_air_list_to_vec_long/2, xa_air_map_list_loop/3, xa_air_proper_list_p/1, xa_air_ident_str/1, xa_air_val_ident_str/1, xa_air_sym_repr/1, xa_air_hex_char_p/1, xa_air_hex_digits_loop/3, xa_air_hex_imm_p/1, xa_air_join_sp_loop/2, xa_air_join_sp/1, xa_air_mk_mod/4, xa_air_mod_name/1, xa_air_mod_data/1, xa_air_mod_funcs/1, xa_air_mod_attrs/1, xa_air_mk_fn/10, xa_air_fn_name/1, xa_air_fn_params/1, xa_air_fn_rets/1, xa_air_fn_effects/1, xa_air_fn_caps/1, xa_air_fn_blocks/1, xa_air_fn_valtbl/1, xa_air_fn_valord/1, xa_air_fn_blkidx/1, xa_air_fn_attrs/1, xa_air_mk_blk/6, xa_air_blk_id/1, xa_air_blk_name/1, xa_air_blk_params/1, xa_air_blk_insts/1, xa_air_blk_term/1, xa_air_blk_attrs/1, xa_air_mk_inst/6, xa_air_inst_dsts/1, xa_air_inst_op/1, xa_air_inst_args/1, xa_air_inst_facts/1, xa_air_inst_src/1, xa_air_inst_attrs/1, xa_air_mk_term/4, xa_air_term_op/1, xa_air_term_args/1, xa_air_term_src/1, xa_air_term_attrs/1, xa_air_young_max/0, xa_air_scalar_type_bytes/1, xa_air_vec_elem_type_p/1, xa_air_type_valid_p/1, xa_air_type_eq_p/2, xa_air_type_bytes/1, xa_air_eff_bit/1, xa_air_eff_names/1, xa_air_cap_bit/1, xa_air_cap_names/1, xa_air_cap_allowed_p/2, xa_tgt_cap_deny_ios/0, xa_tgt_cap_deny_win64/0, xa_tgt_cap_deny_android/0, xa_tgt_cap_deny_wasm_unknown/0, xa_tgt_cap_deny_wasm_wasi/0, xa_tgt_lookup/1, xa_tgt_name/1, xa_tgt_isa/1, xa_tgt_os/1, xa_tgt_obj_fmt/1, xa_tgt_sym_pfx/1, xa_tgt_macho_plat/1, xa_tgt_caps_deny/1, xa_tgt_impl_chain/1, xa_tgt_apple_p/1, xa_tgt_darwin_p/1, xa_tgt_ios_p/1, xa_tgt_linux_p/1, xa_tgt_android_p/1, xa_tgt_linux_kernel_p/1, xa_tgt_windows_p/1, xa_tgt_win64_abi_p/1, xa_tgt_tc_r15_p/1, xa_tgt_wasm_p/1, xa_tgt_wasi_p/1, xa_tgt_elf_p/1, xa_tgt_coff_p/1, xa_tgt_x64_p/1, xa_tgt_a64_p/1, xa_air_trap_valid_p/1, xa_air_io_ord_p/1, xa_air_ord_valid_p/1, xa_air_kind_info_lo/1, xa_air_kind_info_hi/1, xa_air_kind_info/1, xa_air_tc_slot_info_lo/1, xa_air_tc_slot_info_mid/1, xa_air_tc_slot_info_hi/1, xa_air_tc_slot_info/1, xa_air_tc_slot_public_p/1, xa_air_tc_slot_qwords/1, xa_air_fact_valid_p/1, xa_air_fact_dyn_p/1, xa_air_op_info_h_fx/1, xa_air_op_info_h_c/1, xa_air_op_info_h_am/1, xa_air_op_info_h_nz/1, xa_air_op_info_h/1, xa_air_op_info_l_ae/1, xa_air_op_info_l_fl/1, xa_air_op_info_l_mp/1, xa_air_op_info_l_rs/1, xa_air_op_info_l_tz/1, xa_air_op_info_l/1, xa_air_op_info_v/1, xa_air_op_info_call/1, xa_air_op_info_term/1, xa_air_op_info/1, xa_air_v_err_fmt/4, xa_air_v_push_err/5, xa_air_v_nblks/1, xa_air_v_blk_at/2, xa_air_v_ninsts/1, xa_air_v_inst_at/2, xa_air_v_param_name/1, xa_air_v_param_type/1, xa_air_v_param_facts/1, xa_air_v_dst_name/1, xa_air_v_dst_type/1, xa_air_v_op_tag/1, xa_air_v_op_arg1/1, xa_air_v_op_arg2/1, xa_air_v_in_list_p/2, xa_air_v_dedup_ints_loop/3, xa_air_v_dedup_ints/1, xa_air_v_has_tag_p/2, xa_air_v_get_tag_val/2, xa_air_v_count_tag/3, xa_air_v_has_attr_p/2, xa_air_v_get_attr/2, xa_air_v_has_fact_p/2, xa_air_v_get_fact/2, xa_air_v_set_del/2, xa_air_v_set_del_params/2, xa_air_v_set_del_dsts/2, xa_air_v_set_union/3, xa_air_v_set_keys_sub_p/2, xa_air_v_set_inter_loop/4, xa_air_v_set_inter/3, xa_air_v_set_eq_p/3, xa_air_v_set_grew_p/2, xa_air_v_wl_push/3, xa_air_v_wl_push_list/3, xa_air_v_wl_init_loop/3, xa_air_v_collect_all_vars_dsts/3, xa_air_v_collect_all_vars_params/3, xa_air_v_collect_all_vars_insts/5, xa_air_v_collect_all_vars_blks/5, xa_air_v_ordered_vars/1, xa_air_v_val_entry/2, xa_air_v_val_type/2, xa_air_v_val_facts/2, xa_air_v_op_type/2, xa_air_v_type_is_p/2, xa_air_v_data_kind_val_p/1, xa_air_v_op_is_val_p/3, xa_air_v_raw_int_type_p/1, xa_air_v_float_type_p/1, xa_air_v_vec_type_p/1, xa_air_v_extract_part_bytes_ok_p/1, xa_air_v_fp_type_p/1, xa_air_v_check_mv_counts/7, xa_air_v_count_mv_types/3, xa_air_v_count_mv_ops/4, xa_air_v_count_mv_dsts/3, xa_air_v_extra_qwords_params/4, xa_air_v_extra_qwords_ops/5, xa_air_v_check_extra_args/6, xa_air_v_collect_vars_wl/2, xa_air_v_inst_vars/1, xa_air_v_term_vars/1, xa_air_v_op_flags/1, xa_air_v_op_eff/1, xa_air_v_op_extra_cap/1, xa_air_v_callee_name/1, xa_air_v_call_op_p/1, xa_air_v_any_call_op_p/1, xa_air_v_tailcall_op_p/1, xa_air_v_attr_eff_mask/3, xa_air_v_safepoint_op_p/5, xa_air_v_is_safepoint_p/3, xa_air_v_consuming_op_p/3, xa_air_v_is_consuming_p/1, xa_air_v_refine_info/3, xa_air_v_chain_get_fact_loop/6, xa_air_v_chain_has_fact_loop/6, xa_air_v_val_const_origin_loop/5, xa_air_v_val_immutable_p/3, xa_air_v_refine_root/5, xa_air_v_has_imm_data_arg_p/1, xa_air_rot_half/2, xa_air_rot_comb/3, xa_air_rotl_match/4, xa_air_v_term_edges_loop/3, xa_air_v_inst_handler_edges_args/3, xa_air_v_catch_edges_insts/6, xa_air_v_edges_to_succs/2, xa_air_v_add_preds/3, xa_air_v_add_in_edges/3, xa_air_v_rev_map_lists/3, xa_air_v_build_cfg_loop/9, xa_air_v_build_cfg_opts/10, xa_air_v_dfs_rpo_loop/4, xa_air_v_build_rpo_num/3, xa_air_v_chk_up/4, xa_air_v_chk_intersect/4, xa_air_v_chk_first_pred/2, xa_air_v_chk_merge_preds/4, xa_air_v_chk_pass/5, xa_air_v_compute_idom_loop/4, xa_air_v_dom_p/3, xa_air_v_check_var_dom/10, xa_air_v_check_dom_insts/10, xa_air_v_check_dom_blks/9, xa_air_v_check_unique_edge_params/9, xa_air_v_check_unique_edges_loop/8, xa_air_v_check_unique_blks_uses/8, xa_air_v_check_unique_blks/7, xa_air_l_ident_find/3, xa_air_l_ident_bkey/2, xa_air_l_ident_data/5, xa_air_ffi_nogc_p/1]).
+-export([xa_air_ok/1, xa_air_err/1, xa_air_err_p/1, xa_air_list_to_vec/1, xa_air_list_to_vec_long/2, xa_air_map_list_loop/3, xa_air_proper_list_p/1, xa_air_ident_str/1, xa_air_val_ident_str/1, xa_air_sym_repr/1, xa_air_hex_char_p/1, xa_air_hex_digits_loop/3, xa_air_hex_imm_p/1, xa_air_join_sp_loop/2, xa_air_join_sp/1, xa_air_mk_mod/4, xa_air_mod_name/1, xa_air_mod_data/1, xa_air_mod_funcs/1, xa_air_mod_attrs/1, xa_air_mk_fn/10, xa_air_fn_name/1, xa_air_fn_params/1, xa_air_fn_rets/1, xa_air_fn_effects/1, xa_air_fn_caps/1, xa_air_fn_blocks/1, xa_air_fn_valtbl/1, xa_air_fn_valord/1, xa_air_fn_blkidx/1, xa_air_fn_attrs/1, xa_air_mk_blk/6, xa_air_blk_id/1, xa_air_blk_name/1, xa_air_blk_params/1, xa_air_blk_insts/1, xa_air_blk_term/1, xa_air_blk_attrs/1, xa_air_mk_inst/6, xa_air_inst_dsts/1, xa_air_inst_op/1, xa_air_inst_args/1, xa_air_inst_facts/1, xa_air_inst_src/1, xa_air_inst_attrs/1, xa_air_mk_term/4, xa_air_term_op/1, xa_air_term_args/1, xa_air_term_src/1, xa_air_term_attrs/1, xa_air_young_max/0, xa_air_scalar_type_bytes/1, xa_air_vec_elem_type_p/1, xa_air_type_valid_p/1, xa_air_type_eq_p/2, xa_air_type_bytes/1, xa_air_eff_bit/1, xa_air_eff_names/1, xa_air_cap_bit/1, xa_air_cap_names/1, xa_air_cap_allowed_p/2, xa_tgt_cap_deny_ios/0, xa_tgt_cap_deny_win64/0, xa_tgt_cap_deny_android/0, xa_tgt_cap_deny_wasm_unknown/0, xa_tgt_cap_deny_wasm_wasi/0, xa_tgt_lookup/1, xa_tgt_name/1, xa_tgt_isa/1, xa_tgt_os/1, xa_tgt_obj_fmt/1, xa_tgt_sym_pfx/1, xa_tgt_macho_plat/1, xa_tgt_caps_deny/1, xa_tgt_impl_chain/1, xa_tgt_apple_p/1, xa_tgt_darwin_p/1, xa_tgt_ios_p/1, xa_tgt_linux_p/1, xa_tgt_android_p/1, xa_tgt_linux_kernel_p/1, xa_tgt_windows_p/1, xa_tgt_win64_abi_p/1, xa_tgt_tc_r15_p/1, xa_tgt_wasm_p/1, xa_tgt_wasi_p/1, xa_tgt_elf_p/1, xa_tgt_coff_p/1, xa_tgt_x64_p/1, xa_tgt_a64_p/1, xa_air_trap_valid_p/1, xa_air_io_ord_p/1, xa_air_ord_valid_p/1, xa_air_kind_info_lo/1, xa_air_kind_info_hi/1, xa_air_kind_info/1, xa_air_tc_slot_info_lo/1, xa_air_tc_slot_info_mid/1, xa_air_tc_slot_info_hi/1, xa_air_tc_slot_info/1, xa_air_tc_slot_public_p/1, xa_air_tc_slot_qwords/1, xa_air_fact_valid_p/1, xa_air_fact_dyn_p/1, xa_air_op_info_h_fx/1, xa_air_op_info_h_c/1, xa_air_op_info_h_am/1, xa_air_op_info_h_nz/1, xa_air_op_info_h/1, xa_air_op_info_l_ae/1, xa_air_op_info_l_fl/1, xa_air_op_info_l_mp/1, xa_air_op_info_l_rs/1, xa_air_op_info_l_tz/1, xa_air_op_info_l/1, xa_air_op_info_v/1, xa_air_op_info_call/1, xa_air_op_info_term/1, xa_air_op_info/1, xa_air_v_err_fmt/4, xa_air_v_push_err/5, xa_air_v_nblks/1, xa_air_v_blk_at/2, xa_air_v_ninsts/1, xa_air_v_inst_at/2, xa_air_v_param_name/1, xa_air_v_param_type/1, xa_air_v_param_facts/1, xa_air_v_dst_name/1, xa_air_v_dst_type/1, xa_air_v_op_tag/1, xa_air_v_op_arg1/1, xa_air_v_op_arg2/1, xa_air_v_in_list_p/2, xa_air_v_dedup_ints_loop/3, xa_air_v_dedup_ints/1, xa_air_v_has_tag_p/2, xa_air_v_get_tag_val/2, xa_air_v_count_tag/3, xa_air_v_has_attr_p/2, xa_air_v_get_attr/2, xa_air_v_has_fact_p/2, xa_air_v_get_fact/2, xa_air_v_set_del/2, xa_air_v_set_del_params/2, xa_air_v_set_del_dsts/2, xa_air_v_set_union/3, xa_air_v_set_keys_sub_p/2, xa_air_v_set_inter_loop/4, xa_air_v_set_inter/3, xa_air_v_set_eq_p/3, xa_air_v_set_grew_p/2, xa_air_v_wl_push/3, xa_air_v_wl_push_list/3, xa_air_v_wl_init_loop/3, xa_air_v_collect_all_vars_dsts/3, xa_air_v_collect_all_vars_params/3, xa_air_v_collect_all_vars_insts/5, xa_air_v_collect_all_vars_blks/5, xa_air_v_ordered_vars/1, xa_air_v_val_entry/2, xa_air_v_val_type/2, xa_air_v_val_facts/2, xa_air_v_op_type/2, xa_air_v_type_is_p/2, xa_air_v_data_kind_val_p/1, xa_air_v_op_is_val_p/3, xa_air_v_raw_int_type_p/1, xa_air_v_float_type_p/1, xa_air_v_vec_type_p/1, xa_air_v_extract_part_bytes_ok_p/1, xa_air_v_fp_type_p/1, xa_air_v_check_mv_counts/7, xa_air_v_count_mv_types/3, xa_air_v_count_mv_ops/4, xa_air_v_count_mv_dsts/3, xa_air_v_extra_qwords_params/4, xa_air_v_extra_qwords_ops/5, xa_air_v_check_extra_args/6, xa_air_v_collect_vars_wl/2, xa_air_v_inst_vars/1, xa_air_v_term_vars/1, xa_air_v_op_flags/1, xa_air_v_op_eff/1, xa_air_v_op_extra_cap/1, xa_air_v_callee_name/1, xa_air_v_call_op_p/1, xa_air_v_eff_dep/3, xa_air_v_clo_builtin_name_p/1, xa_air_v_clo_local/2, xa_air_v_clo_ext/2, xa_air_v_dyn_thunk_p/1, xa_air_v_cap_mask_p/1, xa_air_v_clo_decl_mask/3, xa_air_v_attr_allowed/4, xa_air_v_cap_minus/2, xa_air_v_attach_eff_caps/3, xa_air_v_req_mask/2, xa_air_v_cap_atom_mask/1, xa_air_v_attrs_req_mask/2, xa_air_v_eff_seed/2, xa_air_v_eff_fp/2, xa_air_v_eff_sweep/3, xa_air_v_eff_deps_or/3, xa_air_v_eff_summs/3, xa_air_v_eff_caps_map/2, xa_air_v_fn_eff_caps/3, xa_air_v_any_call_op_p/1, xa_air_v_tailcall_op_p/1, xa_air_v_attr_eff_mask/3, xa_air_v_safepoint_op_p/5, xa_air_v_is_safepoint_p/3, xa_air_v_consuming_op_p/3, xa_air_v_is_consuming_p/1, xa_air_v_refine_info/3, xa_air_v_chain_get_fact_loop/6, xa_air_v_chain_has_fact_loop/6, xa_air_v_val_const_origin_loop/5, xa_air_v_val_immutable_p/3, xa_air_v_refine_root/5, xa_air_v_has_imm_data_arg_p/1, xa_air_rot_half/2, xa_air_rot_comb/3, xa_air_rotl_match/4, xa_air_v_term_edges_loop/3, xa_air_v_inst_handler_edges_args/3, xa_air_v_catch_edges_insts/6, xa_air_v_edges_to_succs/2, xa_air_v_add_preds/3, xa_air_v_add_in_edges/3, xa_air_v_rev_map_lists/3, xa_air_v_build_cfg_loop/9, xa_air_v_build_cfg_opts/10, xa_air_v_dfs_rpo_loop/4, xa_air_v_build_rpo_num/3, xa_air_v_chk_up/4, xa_air_v_chk_intersect/4, xa_air_v_chk_first_pred/2, xa_air_v_chk_merge_preds/4, xa_air_v_chk_pass/5, xa_air_v_compute_idom_loop/4, xa_air_v_dom_p/3, xa_air_v_check_var_dom/10, xa_air_v_check_dom_insts/10, xa_air_v_check_dom_blks/9, xa_air_v_check_unique_edge_params/9, xa_air_v_check_unique_edges_loop/8, xa_air_v_check_unique_blks_uses/8, xa_air_v_check_unique_blks/7, xa_air_l_ident_find/3, xa_air_l_ident_bkey/2, xa_air_l_ident_data/5, xa_air_ffi_nogc_p/1]).
 -export_type([xa_air_str_list/0, xa_air_int_list/0, xa_air_str_map/0, xa_air_id_map/0, xa_air_set/0, xa_air_int_set/0, xa_air_int_pair/0, xa_air_res/0, xa_air_mapper/2]).
 
 %% List of AIR identifiers, names, tokens, or verifier diagnostic messages.
@@ -3114,6 +3114,251 @@ xa_air_v_call_op_p(Opstr) ->
         (Opstr =:= "tailcall") orelse
         (Opstr =:= "tailcall.u")).
 
+%% Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+%% packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+xa_air_v_eff_dep(Opstr, Args, FnMap) ->
+    Clo = (Opstr =:= "h.clo.new"),
+    Cn = case (al_truthy(Clo) orelse al_truthy(xa_air_v_call_op_p(Opstr))) of
+        true -> xa_air_v_callee_name(Args);
+        false -> nil
+    end,
+    case (is_list(Cn) andalso
+        (not (al_truthy(Clo) andalso al_truthy(xa_air_v_dyn_thunk_p(Cn)))) andalso
+        (not al_null(case al_truthy(Clo) of
+            true -> xa_air_v_clo_local(Cn, FnMap);
+            false -> xa_sb_get_val(Cn, FnMap)
+        end))) of
+        true -> Cn;
+        false -> nil
+    end.
+
+%% True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+%% backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+%% map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+xa_air_v_clo_builtin_name_p(Name) ->
+    case string_eq_at(Name, 0, "__xa_b_") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            string_eq_at(Name, 0, "__acr_b_")
+    end.
+
+%% Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+%% closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+xa_air_v_clo_local(Name, FnMap) ->
+    case (is_list(Name) andalso (not al_truthy(xa_air_v_clo_builtin_name_p(Name)))) of
+        true -> xa_sb_get_val(Name, FnMap);
+        false -> nil
+    end.
+
+%% Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+%% function nor a builtin closure, or nil.
+xa_air_v_clo_ext(Name, FnMap) ->
+    case (is_list(Name) andalso
+        (not al_truthy(xa_air_v_clo_builtin_name_p(Name))) andalso
+        al_null(xa_sb_get_val(Name, FnMap))) of
+        true -> xa_sb_get_val(Name, xa_sb_get_val('xa-verify-extern-sigs', FnMap));
+        false -> nil
+    end.
+
+%% True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+%% and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+xa_air_v_dyn_thunk_p(Nm) ->
+    (is_list(Nm) andalso (al_len(Nm) > 10) andalso (al_sub(Nm, 0, 10) =:= "__xat_dyn_")).
+
+%% True for a capability mask, a fixnum in 0..1023.
+xa_air_v_cap_mask_p(M) ->
+    (is_number(M) andalso (M >= 0) andalso (M =< 1023)).
+
+%% Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+%% copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+xa_air_v_clo_decl_mask(Opstr, Args, FnMap) ->
+    Dep = case (Opstr =:= "h.clo.new") of
+        true -> xa_air_v_eff_dep(Opstr, Args, FnMap);
+        false -> nil
+    end,
+    D = case (Dep =:= nil orelse Dep =:= []) of
+        true -> nil;
+        false -> xa_air_fn_caps(xa_sb_get_val(Dep, FnMap))
+    end,
+    case al_truthy(xa_air_v_cap_mask_p(D)) of
+        true -> D;
+        false -> 0
+    end.
+
+%% Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+%% masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+%% Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+xa_air_v_attr_allowed(Opstr, Args, FnCaps, FnMap) ->
+    case ((Opstr =:= "h.clo.new") andalso
+        al_truthy(xa_air_v_cap_mask_p(FnCaps)) andalso
+        (not al_null(xa_sb_get_val('xa-verify-eff-caps', FnMap)))) of
+        true -> (FnCaps bor xa_air_v_clo_decl_mask(Opstr, Args, FnMap));
+        false -> FnCaps
+    end.
+
+%% Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+xa_air_v_cap_minus(Req, Allowed) ->
+    al_wrap((Req - (Req band case ((Allowed band 4) =:= 0) of
+    true -> Allowed;
+    false -> (Allowed bor 2)
+end))).
+
+%% The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+%% (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+xa_air_v_attach_eff_caps(Funcs, FnMap, PrivP) ->
+    case al_truthy(PrivP) of
+        true -> FnMap;
+        false -> al_put(FnMap, 'xa-verify-eff-caps', xa_air_v_eff_caps_map(Funcs, FnMap))
+    end.
+
+%% Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+xa_air_v_req_mask(Req, Acc) ->
+    case (Req =:= nil orelse Req =:= []) of
+        true -> Acc;
+        false -> case (is_list(Req) andalso Req =/= []) of
+            true -> xa_air_v_req_mask(al_cdr(Req), (Acc bor xa_air_v_cap_atom_mask(al_car(Req))));
+            false -> (Acc bor xa_air_v_cap_atom_mask(Req))
+        end
+    end.
+
+%% Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+%% rejects, charges all 10 bits.
+xa_air_v_cap_atom_mask(R) ->
+    case is_number(R) of
+        true -> R;
+        false -> case (is_list(R) andalso R =/= []) of
+            true -> 1023;
+            false -> B = xa_air_cap_bit(al_str(R)),
+            case (B =:= 0) of
+                true -> 1023;
+                false -> B
+            end
+        end
+    end.
+
+%% Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+xa_air_v_attrs_req_mask(Attrs, Acc) ->
+    case (Attrs =:= nil orelse Attrs =:= []) of
+        true -> Acc;
+        false ->
+            A = al_car(Attrs),
+            xa_air_v_attrs_req_mask(
+                al_cdr(Attrs),
+                case (not (is_list(A) andalso A =/= [])) of
+                    true -> Acc;
+                    false -> case ((al_str(al_car(A)) =:= "cap") andalso al_pairp(al_cdr(A))) of
+                        true -> xa_air_v_req_mask(al_nth(1, A), Acc);
+                        false -> case (al_str(al_car(A)) =:= "caps") of
+                            true -> xa_air_v_req_mask(al_cdr(A), Acc);
+                            false -> Acc
+                        end
+                    end
+                end
+            )
+    end.
+
+%% Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+%% name repeats).
+xa_air_v_eff_seed(Ss, Em) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> Em;
+        false ->
+            S = al_car(Ss),
+            xa_air_v_eff_seed(
+                al_cdr(Ss),
+                al_put(Em, al_car(S), (case maps:is_key(al_car(S), Em) of
+                    true -> maps:get(al_car(S), Em, nil);
+                    false -> 0
+                end bor al_nth(1, S)))
+            )
+    end.
+
+%% Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+%% sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+xa_air_v_eff_fp(Ss, Em) ->
+    R = xa_air_v_eff_sweep(Ss, Em, nil),
+    case al_truthy(al_cdr(R)) of
+        true -> xa_air_v_eff_fp(Ss, al_car(R));
+        false -> al_car(R)
+    end.
+
+%% One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+xa_air_v_eff_sweep(Ss, Em, Chg) ->
+    case (Ss =:= nil orelse Ss =:= []) of
+        true -> al_cons(Em, Chg);
+        false ->
+            S = al_car(Ss),
+            Old = maps:get(al_car(S), Em, nil),
+            New = xa_air_v_eff_deps_or(al_cdr(al_cdr(S)), Em, Old),
+            case (New =:= Old) of
+                true -> xa_air_v_eff_sweep(al_cdr(Ss), Em, Chg);
+                false -> xa_air_v_eff_sweep(al_cdr(Ss), al_put(Em, al_car(S), New), true)
+            end
+    end.
+
+%% `acc` OR'ed with the masks in `em` of the names `deps`.
+xa_air_v_eff_deps_or(Deps, Em, Acc) ->
+    case (Deps =:= nil orelse Deps =:= []) of
+        true -> Acc;
+        false ->
+            xa_air_v_eff_deps_or(
+                al_cdr(Deps),
+                Em,
+                (Acc bor case maps:is_key(al_car(Deps), Em) of
+                    true -> maps:get(al_car(Deps), Em, nil);
+                    false -> 1023
+                end)
+            )
+    end.
+
+%% `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+%% caps alone (every bit when not a mask) for a body with a direct call out of the module.
+xa_air_v_eff_summs(Funcs, FnMap, Acc) ->
+    case (Funcs =:= nil orelse Funcs =:= []) of
+        true -> Acc;
+        false ->
+            F = al_car(Funcs),
+            D = xa_air_fn_caps(F),
+            Bs = xa_air_fn_blocks(F),
+            S = case is_number(D) of
+                true -> xa_air_v_eff_blks(Bs, 0, xa_air_v_nblks(Bs), FnMap, [(D band 256)]);
+                false -> unk
+            end,
+            xa_air_v_eff_summs(
+                al_cdr(Funcs),
+                FnMap,
+                al_cons(al_cons(xa_air_fn_name(F), case (S =:= unk) of
+                    true ->
+                        [
+                            case is_number(D) of
+                                true -> D;
+                                false -> 1023
+                            end
+                        ];
+                    false -> S
+                end), Acc)
+            )
+    end.
+
+%% Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+%% (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+xa_air_v_eff_caps_map(Funcs, FnMap) ->
+    Ss = xa_air_v_eff_summs(Funcs, FnMap, nil),
+    xa_air_v_eff_fp(Ss, xa_air_v_eff_seed(Ss, #{})).
+
+%% Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+%% xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+xa_air_v_fn_eff_caps(Name, F, FnMap) ->
+    Em = xa_sb_get_val('xa-verify-eff-caps', FnMap),
+    M = case ((not (Em =:= nil orelse Em =:= [])) andalso maps:is_key(Name, Em)) of
+        true -> maps:get(Name, Em, nil);
+        false -> nil
+    end,
+    case is_number(M) of
+        true -> M;
+        false -> xa_air_fn_caps(F)
+    end.
+
 %% Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 xa_air_v_any_call_op_p(Opstr) ->
     ((Opstr =:= "call") orelse
@@ -4280,6 +4525,9 @@ al_len({al_vec, L}) -> length(L);
 al_len(M) when is_map(M) -> map_size(M);
 al_len(L) when is_list(L) -> length(L);
 al_len(B) when is_binary(B) -> byte_size(B).
+
+al_sub({al_vec, L}, I, J) -> {al_vec, lists:sublist(L, I + 1, J - I)};
+al_sub(L, I, J) when is_list(L) -> lists:sublist(L, I + 1, J - I).
 
 al_nth(I, L) when is_list(L), I >= 0 ->
     case I < length(L) of
