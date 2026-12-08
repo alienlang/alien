@@ -7,7 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { decodeAmbp } from '../../ext/touch/web/am_web_codec.mjs';
-import { AlienWebPhysics, AlienWebAmbsTransport } from '../../ext/touch/web/am_web_anim.mjs';
+import { AlienWebPhysics, AlienWebAmbsTransport, AlienWebVarList } from '../../ext/touch/web/am_web_anim.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const runner = join(root, 'build/alien-run');
@@ -25,6 +25,8 @@ const exportNames = [
   'anim_start_spring', 'anim_retarget_spring', 'anim_cancel',
   'anim_active_count', 'anim_tick', 'anim_out_ptr',
   'ambs_admit_direct', 'ambs_commit_direct', 'ambs_feed', 'ambs_commit', 'ambs_abort',
+  'varlist_out_ptr', 'varlist_init', 'varlist_set_height_anchored', 'varlist_window',
+  'prim_sticky_header', 'prim_pull_step', 'prim_sheet_step', 'prim_swipe_step',
 ];
 const devExportNames = ['hot_reload', 'hot_reload_live', 'apply_delta', 'tape_start', 'tape_stop', 'tape_count',
   'tape_replay_reload'];
@@ -994,6 +996,60 @@ try {
       assert.equal(xport.applyChunk(mkChunk(1, 8, 0, 0, 1, mkBp(1, 8, 0))), 0);
       assert.equal(applied.length, 4);
       assert.equal(xport.applyDirectGated(mkBp(0, 7, 18)), -29);
+
+      // Wave 14C: Variable-Height LazyList (AmVarList) + Sticky Headers + Gesture Reducers!
+      const vl = new AlienWebVarList(ambsInst);
+      // 1. Sticky header works BEFORE varlist_init (uses always-valid .bss wasm_varlist_out)!
+      const sh0 = vl.stickyHeader([
+        { id: 10, top: 1000, height: 400 },
+        { id: 20, top: 2000, height: 400 },
+        { id: 21, top: 2000, height: 400 },
+      ], 2100);
+      assert.equal(sh0.ok, true);
+      assert.equal(sh0.pinned, true);
+      assert.equal(sh0.id, 21n);
+      assert.equal(sh0.yOffsetQ4, 0n);
+      // Push-up offset & unsorted rejection
+      const shPush = vl.stickyHeader([
+        { id: 10, top: 1000, height: 400 },
+        { id: 20, top: 2000, height: 400 },
+      ], 1800);
+      assert.equal(shPush.id, 10n);
+      assert.equal(shPush.yOffsetQ4, -200n);
+      assert.equal(vl.stickyHeader([{ id: 1, top: 500, height: 100 }, { id: 2, top: 400, height: 100 }], 450).ok, false);
+      // 2. VarList init, anchored height update, window query & AM_ERR_VIEWPORT_ROWS clearing all 6 out fields!
+      assert.equal(vl.init(0, 1600), -1);
+      assert.equal(vl.init(4097, 1600), -1);
+      assert.equal(vl.init(1000, 1600), 0);
+      const pagesAfterInit1 = aw.memory.buffer.byteLength / 65536;
+      const upd = vl.setHeightAnchored(2, 2400, 5, 8000, 4800);
+      assert.equal(upd.ok, true);
+      assert.equal(upd.delta, 800n);
+      assert.equal(upd.newScrollQ4, 8800n);
+      const win = vl.window(8800, 4800, 1);
+      assert.equal(win.ok, true);
+      assert.equal(win.firstIdx, 4);
+      assert.equal(win.endIdx, 9);
+      assert.equal(win.contentHQ4, 1600800n);
+      // Over-budget visible rows (> 256 = AM_MAX_LAZY_ROWS) -> fails closed & zeroes all 6 wasm_varlist_out fields!
+      assert.equal(vl.init(300, 16), 0);
+      assert.equal(aw.memory.buffer.byteLength / 65536, pagesAfterInit1, 'same-tier re-init reuses dedicated 64 KiB page');
+      const winBad = vl.window(0, 4800, 2);
+      assert.equal(winBad.ok, false);
+      const rawOut = new BigInt64Array(aw.memory.buffer, aw.am_wasm_varlist_out_ptr(), 6);
+      assert.deepEqual(Array.from(rawOut), [0n, 0n, 0n, 0n, 0n, 0n], 'error zeroes all 6 out fields');
+      // 3. Gesture reducers (AM_PRIM_DRAG=0, RELEASE=1, CANCEL=2, FINISH=3, SETTLED=4, OPEN=5, INSETS=6, RESET=7)
+      const p1 = vl.pullStep(0n, 0, 2048);
+      assert.equal(p1 & 7n, 2n);
+      assert.equal(p1 / 8n, 1024n);
+      assert.equal(vl.swipeStep(vl.swipeStep(0n, 0, 220, 400, 100), 7, 0, 400, 100), 0n);
+      const shOpen = vl.sheetStep(0n, 5, 0, 0, 1000, 0, 200, 100, false);
+      assert.equal(shOpen / 8n, 800n);
+      // 4. Destroy -> re-init same tier reuses dedicated 64 KiB page with zero additional memory.grow!
+      aw.am_wasm_destroy();
+      assert.equal(aw.am_wasm_init(2, 0xffffffff, 0), 0);
+      assert.equal(vl.init(50, 1600), 0);
+      assert.equal(aw.memory.buffer.byteLength / 65536, pagesAfterInit1, 'init->destroy->init reuses 64 KiB page without growing');
       aw.am_wasm_destroy();
     }
     process.stdout.write(log);
