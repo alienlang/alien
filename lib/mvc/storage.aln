@@ -25,7 +25,7 @@
     (MemGet (ref i64) (key sc/ObjectKey) (reply (pid MemReply)))
     (MemDel (ref i64) (key sc/ObjectKey) (reply (pid MemReply))) (MemStop))
   (data StorageBackend
-    (LocalFsStore (root str) (max-read-bytes i64) (active active/ActiveUploads))
+    (LocalFsStore (root str) (max-read-bytes i64) (max-range-bytes i64) (active active/ActiveUploads))
     (MemoryStore (max-total-bytes i64) (max-read-bytes i64) (actor-pid (pid MemStoreCmd)) (active active/ActiveUploads))
     (S3SigV4Store (cfg sc/S3SigningCfg) (ca str) (timeout-ms i64) (max-read-bytes i64) (active active/ActiveUploads)))
   (struct StoredBlob (key sc/ObjectKey) (filename str) (mime str))
@@ -44,7 +44,7 @@
 
   ;; Extract the common upload and reader registry.
   (def- registry ((b StorageBackend)) -> active/ActiveUploads
-    (match b ((LocalFsStore _ _ a) a) ((MemoryStore _ _ _ a) a) ((S3SigV4Store _ _ _ _ a) a)))
+    (match b ((LocalFsStore _ _ _ a) a) ((MemoryStore _ _ _ a) a) ((S3SigV4Store _ _ _ _ a) a)))
 
   ;; Return an lstat mode without following the leaf or accepting malformed metadata.
   (def- local-mode ((p str)) -> i64 (!fs-ro !try)
@@ -81,7 +81,7 @@
   (def storage-local-init ((root str) (max-read-bytes i64)) -> (res/Result StorageBackend sc/StorageErr) (!fs-ro !try !actors)
     (let ((r (canonical-root root)))
       (if (and r (local-directory-p r) (fx> max-read-bytes 0) (fx<= max-read-bytes 16777216))
-        (res/Ok (LocalFsStore r max-read-bytes (active/active-start)))
+        (res/Ok (LocalFsStore r max-read-bytes max-read-bytes (active/active-start)))
         (fail 500 "invalid trusted storage root or read cap"))))
 
   ;; Thread the pure quota state through the memory actor; no actor receives a closure or mutable buffer.
@@ -103,12 +103,13 @@
   (def storage-s3-init ((cfg sc/S3SigningCfg) (ca str) (timeout-ms i64)) -> StorageBackend !actors
     (S3SigV4Store cfg ca timeout-ms (wt/WEB-HARD-BODY-BYTES) (active/active-start)))
 
-  ;; Derive a handle sharing b's backing actors/registry with a bounded per-range read cap (1..WEB-HARD-BODY-BYTES).
+  ;; Derive a handle sharing b's backing actors/registry with a bounded per-range read cap (1..WEB-HARD-BODY-BYTES),
+  ;; keeping LocalFsStore's full-blob max-read-bytes intact so full downloads and If-Range fallbacks match Memory/S3.
   ;; Call storage-stop only once on the underlying backend, not on both the original and capped view.
   (def storage-with-range-cap ((b StorageBackend) (cap i64)) -> (res/Result StorageBackend sc/StorageErr)
     (if (and (fx> cap 0) (fx<= cap (wt/WEB-HARD-BODY-BYTES)))
       (res/Ok (match b
-                ((LocalFsStore root _ a) (LocalFsStore root cap a))
+                ((LocalFsStore root max-read _ a) (LocalFsStore root max-read cap a))
                 ((MemoryStore max-tot _ p a) (MemoryStore max-tot cap p a))
                 ((S3SigV4Store cfg ca timeout _ a) (S3SigV4Store cfg ca timeout cap a))))
       (fail 500 "invalid range read cap")))
@@ -254,7 +255,7 @@
   (def- put! ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey) (bytes str))
       -> (res/Result bool sc/StorageErr) (!io !fs !fs-ro !actors !try)
     (match b
-      ((LocalFsStore root cap _) (if (fx<= (len bytes) cap) (local-put root key bytes) (fail 413 "blob exceeds local read cap")))
+      ((LocalFsStore root cap _ _) (if (fx<= (len bytes) cap) (local-put root key bytes) (fail 413 "blob exceeds local read cap")))
       ((MemoryStore _ _ p _)
        (let ((r (net/acr-monotonic-ns)) ((me (pid MemReply)) (self))) (send p (MemPut r key bytes me)) (mem-await r)))
       ((S3SigV4Store cfg ca timeout _ _)
@@ -265,7 +266,7 @@
   ;; Read bytes from a backend only after the caller has checked authoritatively committed metadata.
   (def- get! ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey)) -> (? str) (!io !fs !fs-ro !try !actors)
     (match b
-      ((LocalFsStore root cap _) (local-read root key cap))
+      ((LocalFsStore root cap _ _) (local-read root key cap))
       ((MemoryStore _ _ p _)
        (let ((r (net/acr-monotonic-ns)) ((me (pid MemReply)) (self)))
          (send p (MemGet r key me)) (recv-match ((MemBytes ref s) :when (fx= ref r) s) ((:after 2000) nil))))
@@ -409,7 +410,7 @@
                 ((or (fx<= cap 0) (fx> cap 16777216) (fx> length cap)) (fail 413 "upload exceeds stream limit"))
                 ((or (fx<= length 0) (fx> (len prefix) length) (not (fx= remaining (fx- length (len prefix)))))
                  (fail 400 "invalid upload framing"))
-                ((not (match b ((LocalFsStore _ _ _) t) (_ nil))) (fail 400 "stream handoff requires LocalFsStore"))
+                ((not (match b ((LocalFsStore _ _ _ _) t) (_ nil))) (fail 400 "stream handoff requires LocalFsStore"))
                 (t (let ((ref (active/reserve! a length)))
                      (if (null ref) (fail 503 "staged upload budget unavailable")
                        (let ((tried (res/from-try (xa-try (lambda () (stream-publish! repo b tenant policy field fd ct prefix remaining deadline))))))
@@ -468,7 +469,7 @@
   ;; when missing.
   (def- blob-size ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey)) -> i64 (!io !fs !fs-ro !try !actors)
     (match b
-      ((LocalFsStore root _ _) (local-size root key))
+      ((LocalFsStore root _ _ _) (local-size root key))
       ((MemoryStore _ _ _ _) (let ((bytes (get! repo b key))) (if (null bytes) -1 (len bytes))))
       ((S3SigV4Store cfg ca timeout _ _)
        (let ((r (s3-request repo cfg ca timeout "HEAD" key "")))
@@ -521,7 +522,7 @@
   (def- range-read ((repo mdl/MvcRepo) (b StorageBackend) (key sc/ObjectKey) (spec hc/RangeSpec))
       -> (? RangeRead) (!io !fs !fs-ro !try !actors)
     (match b
-      ((LocalFsStore root cap _) (local-range root key cap spec))
+      ((LocalFsStore root _ cap _) (local-range root key cap spec))
       ((MemoryStore _ cap _ _)
        (let ((capped (sc/storage-range-spec-cap spec cap)) (bytes (get! repo b key)))
          (if (or (null capped) (null bytes) (not (equal (digest bytes) (sc/objectkey-sha256-hex key)))) nil
@@ -604,7 +605,7 @@
       (if (fx<= attempts 0) (fail 503 "blob tombstoned; physical deletion deferred")
         (recv-match ((:after 10) (remove-bytes! repo b key (fx- attempts 1)))))
       (match b
-        ((LocalFsStore root _ _) (if (local-unlink root key) (res/Ok t) (fail 503 "blob tombstoned; local cleanup deferred")))
+        ((LocalFsStore root _ _ _) (if (local-unlink root key) (res/Ok t) (fail 503 "blob tombstoned; local cleanup deferred")))
         ((MemoryStore _ _ p _)
          (let ((r (net/acr-monotonic-ns)) ((me (pid MemReply)) (self))) (send p (MemDel r key me)) (mem-await r)))
         ((S3SigV4Store cfg ca timeout _ _)
@@ -719,7 +720,7 @@
   (def storage-local-sweep-page! ((repo mdl/MvcRepo) (b StorageBackend) (tenant i64) (limit i64) (cursor (? StorageSweepCursor)))
       -> (res/Result (pair i64 (? StorageSweepCursor)) sc/StorageErr) (!fs !fs-ro !try !actors !io)
     (match b
-      ((LocalFsStore root _ a)
+      ((LocalFsStore root _ _ a)
        (let* ((ns (sc/storage-tenant-namespace tenant)) (dir (child root ns)))
          (cond ((fx<= tenant 0) (fail 403 "invalid tenant for sweep"))
                ((or (fx< limit 1) (fx> limit 1024)) (fail 400 "invalid sweep page limit"))
