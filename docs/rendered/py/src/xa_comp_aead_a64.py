@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 95 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 96 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -326,9 +326,79 @@ def xa_a64ae_gcm_prologue(acc, nr):
             )(cons([sym("sub-i"), 31, 31, 352], __th_1))
     )(acc), nr)
 
-# Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x2..x9.
+# Compute J0 in big-endian byte order into v9 (12-byte fast path or SP 800-38D §7.1 GHASH over arbitrary IV).
+# Keeps x15 = ctx and v11..v15 intact; uses [sp + 240..255] scratch.
 # local
-def xa_a64ae_gcm_setup(acc, nr):
+def xa_a64ae_gcm_j0(acc, p):
+    a0 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    (
+                                                        lambda __th_7:
+                                                            (
+                                                                lambda __th_8:
+                                                                    (
+                                                                        lambda __th_9:
+                                                                            (
+                                                                                lambda __th_10:
+                                                                                    (
+                                                                                        lambda __th_11:
+                                                                                            (
+                                                                                                lambda __th_12:
+                                                                                                    (
+                                                                                                        lambda __th_13:
+                                                                                                            (
+                                                                                                                lambda __th_14:
+                                                                                                                    cons([sym("v-movi0"), 8], __th_14)
+                                                                                                            )(cons([sym("lbl"), (p + "_j0_iv")], __th_13))
+                                                                                                    )(cons([sym("b"), (p + "_j0_done")], __th_12))
+                                                                                            )(cons([sym("ldr-q"), 9, 31, 240], __th_11))
+                                                                                    )(cons([sym("str-w"), 12, 31, 252], __th_10))
+                                                                            )(cons([sym("movz"), 12, 256, 1], __th_9))
+                                                                    )(cons([sym("str-w"), 11, 31, 248], __th_8))
+                                                            )(cons([sym("str-x"), 10, 31, 240], __th_7))
+                                                    )(cons([sym("ldr-w"), 11, 2, 8], __th_6))
+                                            )(cons([sym("ldr-x"), 10, 2, 0], __th_5))
+                                    )(cons([sym("bcond"), "ne", (p + "_j0_iv")], __th_4))
+                            )(cons([sym("cmp-i"), 3, 12], __th_3))
+                    )(cons([sym("ldr-x"), 3, 15, 80], __th_2))
+            )(cons([sym("ldr-x"), 2, 15, 8], __th_1))
+    )(acc)
+    a1 = (
+        lambda __th_1:
+            (
+                lambda __th_2:
+                    (
+                        lambda __th_3:
+                            (
+                                lambda __th_4:
+                                    (
+                                        lambda __th_5:
+                                            (
+                                                lambda __th_6:
+                                                    cons([sym("ldr-q"), 0, 31, 240], __th_6)
+                                            )(cons([sym("str-x"), 14, 31, 248], __th_5))
+                                    )(cons([sym("rev"), 14, 14], __th_4))
+                            )(cons([sym("ubfm"), 14, 14, 61, 60], __th_3))
+                    )(cons([sym("ldr-x"), 14, 15, 80], __th_2))
+            )(cons([sym("str-x"), 31, 31, 240], __th_1))
+    )(xa_a64ae_hash_buf(a0, (p + "_iv"), 2, 3))
+    __th_1 = xa_a64ae_hash1(a1)
+    __th_2 = cons([sym("v-rbit"), 9, 8], __th_1)
+    return cons([sym("lbl"), (p + "_j0_done")], __th_2)
+
+# Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
+# local
+def xa_a64ae_gcm_setup(acc, nr, p):
     a0 = (
         lambda __th_1:
             (lambda __th_2: cons([sym("v-mov"), 0, 11], __th_2))(cons([sym("v-rbit"), 11, 0], __th_1))
@@ -345,31 +415,7 @@ def xa_a64ae_gcm_setup(acc, nr):
     a1 = xa_a64ae_reduce(xa_a64ae_mul(a0, 0, 11, True), 12)
     a2 = xa_a64ae_reduce(xa_a64ae_mul(cons([sym("v-mov"), 0, 12], a1), 0, 11, True), 13)
     a3 = xa_a64ae_reduce(xa_a64ae_mul(cons([sym("v-mov"), 0, 13], a2), 0, 11, True), 14)
-    a4 = (
-        lambda __th_1:
-            (
-                lambda __th_2:
-                    (
-                        lambda __th_3:
-                            (
-                                lambda __th_4:
-                                    (
-                                        lambda __th_5:
-                                            (
-                                                lambda __th_6:
-                                                    (
-                                                        lambda __th_7:
-                                                            (
-                                                                lambda __th_8:
-                                                                    (lambda __th_9: cons([sym("v-mov"), 0, 9], __th_9))(cons([sym("ldr-q"), 9, 31, 240], __th_8))
-                                                            )(cons([sym("str-w"), 12, 31, 252], __th_7))
-                                                    )(cons([sym("movz"), 12, 256, 1], __th_6))
-                                            )(cons([sym("str-w"), 11, 31, 248], __th_5))
-                                    )(cons([sym("str-x"), 10, 31, 240], __th_4))
-                            )(cons([sym("ldr-w"), 11, 2, 8], __th_3))
-                    )(cons([sym("ldr-x"), 10, 2, 0], __th_2))
-            )(cons([sym("ldr-x"), 2, 15, 8], __th_1))
-    )(a3)
+    a4 = cons([sym("v-mov"), 0, 9], xa_a64ae_gcm_j0(a3, p))
     __th_1 = xa_a64ae_enc1(a4, 0, nr)
     __th_2 = cons([sym("str-q"), 0, 31, 256], __th_1)
     __th_3 = cons([sym("v-rev32"), 9, 9], __th_2)
@@ -658,7 +704,7 @@ def xa_a64ae_gcm_final(acc, p):
 # Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
 # local
 def xa_a64ae_gcm_ir(lbl, nr, p):
-    a0 = xa_a64ae_gcm_setup(xa_a64ae_gcm_prologue([[sym("lbl"), lbl]], nr), nr)
+    a0 = xa_a64ae_gcm_setup(xa_a64ae_gcm_prologue([[sym("lbl"), lbl]], nr), nr, p)
     a1 = cons([sym("cbz"), 9, (p + "_ctr")], xa_a64ae_hash_buf(a0, (p + "_aad"), 3, 4))
     a2 = (
         lambda __th_1:

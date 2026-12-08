@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 248 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 249 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1540,7 +1540,59 @@ function xaAeadGcmTailOnto(acc, nr, p) {
 }
 
 /**
- * Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, J0 and E(K, J0), zero X, then GHASH the AAD.
+ * Build J0 in big-endian byte order into xmm11 (clobbers rax, rcx, rdx, rsi, r10, xmm0, xmm10, xmm12..15; keeps r8 = ctx).
+ * Fast path when ctx[80] == 12: J0 = nonce(12) || 0x00000001; else NIST SP 800-38D §7.1 GHASH(H, iv || pad || len).
+ */
+// local
+function xaAeadGcmJ0Onto(acc, p) {
+  const a0 = xaAsm(
+    acc,
+    movRm(6n, 8n, 8n),
+    movRm(1n, 8n, 80n),
+    cmpRi(1n, 12n),
+    jcc("ne", (p + "_j0_iv")),
+    movRm(0n, 6n, 0n),
+    movMr(4n, 256n, 0n),
+    movRm32(0n, 6n, 8n),
+    movMr32(4n, 264n, 0n),
+    movRi(0n, 16777216n),
+    movMr32(4n, 268n, 0n),
+    movdquXm(11n, 4n, 256n),
+    jmp((p + "_j0_done")),
+    label((p + "_j0_iv")),
+    pxorXx(10n, 10n),
+    label((p + "_iv_lp")),
+    cmpRi(1n, 16n),
+    jcc("b", (p + "_iv_rem")),
+    movdquXm(0n, 6n, 0n)
+  );
+  const a1 = xaAeadGhashBlock(a0, 0n);
+  const a2 = xaAsm(
+    a1,
+    addRi(6n, 16n),
+    subRi(1n, 16n),
+    jmp((p + "_iv_lp")),
+    label((p + "_iv_rem")),
+    cmpRi(1n, 0n),
+    jcc("e", (p + "_iv_len"))
+  );
+  const a3 = xaAsm(
+    xaAeadGhashPartial(a2, (p + "_iv")),
+    label((p + "_iv_len")),
+    movRm(0n, 8n, 80n),
+    shlRi(0n, 3n),
+    movMr(4n, 256n, 0n),
+    xorRr(0n, 0n),
+    movMr(4n, 264n, 0n),
+    movdquXm(0n, 4n, 256n),
+    pxorXx(10n, 0n)
+  );
+  const a4 = xaAeadGhashMul(a3);
+  return xaAsm(a4, movdqaXx(11n, 10n), pshufbXx(11n, 6n), label((p + "_j0_done")));
+}
+
+/**
+ * Emit GCM setup for `nr` rounds: key schedule, constants, H^1..H^4, VAES setup, J0 and E(K, J0), zero X, then GHASH AAD.
  * Leaves r8 = ctx.
  */
 // local
@@ -1551,22 +1603,11 @@ function xaAeadGcmSetupOnto(acc, nr, p) {
   const a1d = xaAeadLoadXmm128(a1c, 7n, 0n, 256n, [0n, 3254779904n, 0n, 0n]);
   const a3 = xaAeadEnc1(xaAsm(a1d, pxorXx(8n, 8n)), 8n, nr);
   const a4 = xaAeadGcmHpowersOnto(xaAeadGhashInitH(xaAsm(a3, pshufbXx(8n, 6n))));
-  const a5 = xaAsm(
-    a4,
-    movRm(8n, 4n, 272n),
-    movRm(6n, 8n, 8n),
-    movRm(0n, 6n, 0n),
-    movMr(4n, 256n, 0n),
-    movRm32(0n, 6n, 8n),
-    movMr32(4n, 264n, 0n),
-    movRi(0n, 16777216n),
-    movMr32(4n, 268n, 0n),
-    movdquXm(11n, 4n, 256n),
-    movdqaXx(0n, 11n)
-  );
+  const a4b = xaAeadVaesSetup(xaAsm(a4, movRm(8n, 4n, 272n)), nr, p);
+  const a5 = xaAsm(xaAeadGcmJ0Onto(a4b, p), movdqaXx(0n, 11n));
   const a6 = xaAeadEnc1(a5, 0n, nr);
   const a7 = xaAsm(
-    xaAeadVaesSetup(a6, nr, p),
+    a6,
     movdquMx(4n, 240n, 0n),
     pshufbXx(11n, 6n),
     pxorXx(10n, 10n),
@@ -3216,14 +3257,26 @@ function xaRtAeadNeededP(rtNames) {
           (
             al_bool((!(xaSbHasP("rt_b_bytes_aes256_gcm_open", rtNames) === null))) ||
             (
-              al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) === null))) ||
+              al_bool((!(xaSbHasP("rt_b_bytes_aes128_gcm_seal_iv", rtNames) === null))) ||
               (
-                al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) === null))) ||
+                al_bool((!(xaSbHasP("rt_b_bytes_aes128_gcm_open_iv", rtNames) === null))) ||
                 (
-                  al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
+                  al_bool((!(xaSbHasP("rt_b_bytes_aes256_gcm_seal_iv", rtNames) === null))) ||
                   (
-                    al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
-                    al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                    al_bool((!(xaSbHasP("rt_b_bytes_aes256_gcm_open_iv", rtNames) === null))) ||
+                    (
+                      al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_seal", rtNames) === null))) ||
+                      (
+                        al_bool((!(xaSbHasP("rt_b_bytes_chacha20_poly1305_open", rtNames) === null))) ||
+                        (
+                          al_bool((!(xaSbHasP("rt_b_bytes_sha512", rtNames) === null))) ||
+                          (
+                            al_bool((!(xaSbHasP("rt_b_bytes_sha384", rtNames) === null))) ||
+                            al_bool((!(xaSbHasP("rt_w1d_pqc_hw_flags", rtNames) === null)))
+                          )
+                        )
+                      )
+                    )
                   )
                 )
               )

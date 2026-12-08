@@ -1667,7 +1667,10 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
   return al_cons(empty_map_raw, al_cons(byte_strs, al_cons(sha_h0, al_cons(sha_k, al_cons(sha_k64, al_cons(lut_ws, al_cons(lut_delim, al_cons(simd_ws, al_cons(simd_hmask, al_cons(simd_delim, al_cons(simd_atom_k, al_cons(bit32, al_cons(hmac_consts, al_cons(crc32c_s8, al_cons(mask8_idx, xa_append_fast(
     strs,
-    xa_append_fast(xa_air_rt_w1d_html_data(), xa_air_rt_w1d_aead_data())
+    xa_append_fast(
+      xa_air_rt_w1d_html_data(),
+      xa_append_fast(xa_air_rt_w1d_aead_data(), xa_air_rt_w1d_blake2b_data())
+    )
   ))))))))))))))));
 }
 
@@ -15713,6 +15716,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
   [[maybe_unused]] const auto _x_th_12 = xa_append_fast(xa_air_rt_w1d_rng(), _x_th_11);
   [[maybe_unused]] const auto _x_th_13 = xa_append_fast(xa_air_rt_w1d_crypto_routines(), _x_th_12);
   [[maybe_unused]] const auto _x_th_14 = xa_append_fast(xa_air_rt_w1d_poly_routines(), _x_th_13);
-  return xa_append_fast(xa_air_rt_w1d_aead_routines(), _x_th_14);
+  [[maybe_unused]] const auto _x_th_15 = xa_append_fast(xa_air_rt_w1d_aead_routines(), _x_th_14);
+  return xa_append_fast(xa_air_rt_w1d_blake2b_routines(), _x_th_15);
 }
 

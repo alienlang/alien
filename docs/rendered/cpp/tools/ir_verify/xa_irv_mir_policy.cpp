@@ -1872,7 +1872,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_to_i32_vec") ||
         al_equal(nm, "rt_b_bytes_to_f32_vec") ||
         al_equal(nm, "rt_b_bytes_crc32c") ||
-        al_equal(nm, "rt_b_bytes_keccak_absorb")) {
+        al_equal(nm, "rt_b_bytes_keccak_absorb") ||
+        al_equal(nm, "rt_b_bytes_blake2b")) {
         return int64_t{3};
       } else if (al_equal(nm, "rt_b_bytes_find_byte_in") ||
         al_equal(nm, "rt_b_bytes_xxh32") ||
@@ -1882,11 +1883,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_equal(nm, "rt_b_bytes_aes128_gcm_open") ||
         al_equal(nm, "rt_b_bytes_aes256_gcm_seal") ||
         al_equal(nm, "rt_b_bytes_aes256_gcm_open") ||
+        al_equal(nm, "rt_b_bytes_aes128_gcm_seal_iv") ||
+        al_equal(nm, "rt_b_bytes_aes128_gcm_open_iv") ||
+        al_equal(nm, "rt_b_bytes_aes256_gcm_seal_iv") ||
+        al_equal(nm, "rt_b_bytes_aes256_gcm_open_iv") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_seal") ||
         al_equal(nm, "rt_b_bytes_chacha20_poly1305_open") ||
         al_equal(nm, "rt_b_bytes_keccak_sponge") ||
         al_equal(nm, "rt_b_bytes_keccak_xof4x")) {
         return int64_t{4};
+      } else if (al_equal(nm, "rt_b_bytes_blake2b_param")) {
+        return int64_t{5};
       } else {
         return int64_t{-1};
       }
