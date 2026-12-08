@@ -409,20 +409,20 @@
 
   ;; One lane of the per-evaluation constant vector of a one-lag model: omega, alpha, gamma, beta, nu+1 and nu-2, the
   ;; c/ctrl-fast-log series coefficients 1/17 down to 1/3 and its unit offset, the inline range (1/16, 16), the cascade
-  ;; cut points sqrt(2) and sqrt(1/2), the density's one half, and combined alpha+gamma (-1.0 for positive models).
+  ;; cut points sqrt(2) and sqrt(1/2), and the density's one half.
   ;; Reads stay unboxed and need no bounds check once the loop has checked the vector's length.
   (defmacro lane (kv name)
     `(f64-vec-ref ,kv ,(case name (om 0) (a 1) (g 2) (b 3) (n1 4) (df 5) (c8 6) (c7 7) (c6 8) (c5 9) (c4 10) (c3 11)
-                         (c2 12) (c1 13) (one 14) (lo 15) (hi 16) (r2 17) (rh 18) (half 19) (ag 20) (else -1))))
+                         (c2 12) (c1 13) (one 14) (lo 15) (hi 16) (r2 17) (rh 18) (half 19) (else -1))))
 
   ;; Lane count of one-lag-lanes, checked by every loop before its unchecked lane reads.
-  (defmacro lanes-ok? (kv) `(fx>= (len ,kv) 21))
+  (defmacro lanes-ok? (kv) `(fx>= (len ,kv) 20))
 
   ;; Builds the constant vector of one evaluation in lane order.
-  (def- one-lag-lanes ((om f64) (a f64) (g f64) (b f64) (nu f64) (ag f64)) -> f64-vec
+  (def- one-lag-lanes ((om f64) (a f64) (g f64) (b f64) (nu f64)) -> f64-vec
     (f64-vec-from-list (list om a g b (f64+ nu 1.0) (f64- nu 2.0) 0.058823529411764705 0.06666666666666667
       0.07692307692307693 0.09090909090909091 0.1111111111111111 0.14285714285714285 0.2 0.3333333333333333 1.0
-      0.0625 16.0 1.4142135623730951 0.7071067811865476 0.5 ag)))
+      0.0625 16.0 1.4142135623730951 0.7071067811865476 0.5)))
 
   ;; The odd atanh series 2u*p(u*u) of c/ctrl-fast-log at a reduced argument, evaluated with the same operations and
   ;; rounding. Products and sums are commuted, which IEEE arithmetic leaves exact, and 2u is the exact u+u.
@@ -480,13 +480,11 @@
   ;; True when a positive finite x lies in the open inline range (1/16, 16); false for NaN.
   (defmacro near? (x kv) `(let ((lo# (lane ,kv lo)) (hi# (lane ,kv hi))) (and (f64> ,x lo#) (f64< ,x hi#))))
 
-  ;; Next one-lag conditional variance: bit-exact general order when ag < 0, combined (alpha+gamma) + 0*Inf guard otherwise.
+  ;; Next one-lag conditional variance in bit-exact general order (positive alpha and nonnegative gamma).
   (defmacro one-lag-next (kv e v h)
-    `(let ((om# (lane ,kv om)) (a# (lane ,kv a)) (b# (lane ,kv b)) (ag# (lane ,kv ag)))
-       (if (f64< ag# 0.0)
-         (f64+ (f64+ (f64+ om# (f64* a# ,v)) (f64* (lane ,kv g) (if (f64< ,e 0.0) ,v 0.0))) (f64* b# ,h))
-         (let ((c# (if (f64< ,e 0.0) ag# a#)))
-           (f64+ (f64+ om# (if (f64= c# 0.0) 0.0 (f64* c# ,v))) (f64* b# ,h))))))
+    `(f64+ (f64+ (f64+ (lane ,kv om) (f64* (lane ,kv a) ,v))
+             (f64* (lane ,kv g) (if (f64< ,e 0.0) ,v 0.0)))
+       (f64* (lane ,kv b) ,h)))
 
   ;; Observation t0 of a one-lag model by the general formulas of log-density, for a variance or Student argument
   ;; outside the inline range; the run then resumes in the loop of its family.
@@ -608,8 +606,8 @@
              (hi1 (if (f64> h hi) h hi)))
         (fill-h! y (f64-vec-set hs j h) off (fx+ j 1) m om a g b hn lo1 hi1 (f64+ fin (f64- h h))))))
 
-  ;; Combined-coefficient variant of fill-h! for gamma < 0 or alpha == 0, selecting ag = alpha + gamma on e < 0
-  ;; and skipping 0*Inf while keeping one-lag models on the 128-lane SIMD fast path.
+  ;; Combined-coefficient variant of fill-h! for gamma < 0 or alpha == 0, selecting ag = alpha + gamma on e < 0.
+  ;; Any 0*Inf yields NaN in hs[128] and automatically routes the chunk to chunk-fallback-comb.
   (def- fill-h-comb! ((y f64-vec) (hs !f64-vec) (off i64) (j i64) (m i64)
                       (om f64) (a f64) (ag f64) (b f64) (h f64) (lo f64) (hi f64) (fin f64)) -> !f64-vec
     (if (fx>= j m)
@@ -617,7 +615,7 @@
         (f64-vec-set (f64-vec-set (f64-vec-set hs 128 (if ok h (f64/ 0.0 0.0))) 129 lo) 130 hi))
       (let* ((e (f64-vec-ref y (fx+ off j)))
              (c (if (f64< e 0.0) ag a))
-             (hn (f64+ (f64+ om (if (f64= c 0.0) 0.0 (f64* c (f64* e e)))) (f64* b h)))
+             (hn (f64+ (f64+ om (f64* c (f64* e e))) (f64* b h)))
              (lo1 (if (f64< h lo) h lo))
              (hi1 (if (f64> h hi) h hi)))
         (fill-h-comb! y (f64-vec-set hs j h) off (fx+ j 1) m om a ag b hn lo1 hi1 (f64+ fin (f64- h h))))))
@@ -641,6 +639,7 @@
           (f64+ fin (f64- h h)) sn (f64- (f64- sn s) z)))))
 
   ;; Combined-coefficient variant of fill-h-kahan! for gamma < 0 or alpha == 0, factoring ag = alpha + gamma on e < 0.
+  ;; Any 0*Inf yields NaN in hs[128] and automatically routes the chunk to chunk-fallback-comb.
   (def- fill-h-kahan-comb! ((y f64-vec) (ds &f64-vec) (hs !f64-vec) (off i64) (j i64) (m i64)
                             (om f64) (a f64) (ag f64) (b f64) (h f64) (lo f64) (hi f64) (fin f64) (s f64) (sc f64)) -> !f64-vec
     (if (fx>= j m)
@@ -649,7 +648,7 @@
         (f64-vec-set (f64-vec-set h1 131 s) 132 sc))
       (let* ((e (f64-vec-ref y (fx+ off j)))
              (c (if (f64< e 0.0) ag a))
-             (hn (f64+ (f64+ om (if (f64= c 0.0) 0.0 (f64* c (f64* e e)))) (f64* b h)))
+             (hn (f64+ (f64+ om (f64* c (f64* e e))) (f64* b h)))
              (lo1 (if (f64< h lo) h lo))
              (hi1 (if (f64> h hi) h hi))
              (z (f64- (f64-vec-ref ds j) sc))
@@ -837,9 +836,8 @@
       (let* ((z (f64- (f64-vec-ref ds j) sc)) (sn (f64+ s z)))
         (kahan-chunk! ds (fx+ j 1) m sn (f64- (f64- sn s) z)))))
 
-  ;; Scalar fallback for one chunk [off..off+m) when an extreme variance or u >= 16 occurs.
-  ;; When comb is set, g holds pre-combined alpha + gamma and zero coefficients skip 0*Inf.
-  (def- chunk-fallback ((y f64-vec) (off i64) (end i64) (gauss bool) (om f64) (a f64) (g f64) (b f64) (comb bool)
+  ;; Scalar fallback for one chunk [off..end) on standard positive-alpha, nonnegative-gamma models.
+  (def- chunk-fallback ((y f64-vec) (off i64) (end i64) (gauss bool) (om f64) (a f64) (g f64) (b f64)
                         (nu f64) (norm f64) (h f64) (s f64) (sc f64)) -> (values f64 f64 f64)
     (cond
       ((fx>= off end) (values h s sc))
@@ -847,13 +845,25 @@
        (values (f64/ 0.0 0.0) (f64/ 0.0 0.0) sc))
       (t
        (let* ((e (f64-vec-ref y off)) (v (f64* e e))
-              (hn (if comb
-                    (let ((c (if (f64< e 0.0) g a)))
-                      (f64+ (f64+ om (if (f64= c 0.0) 0.0 (f64* c v))) (f64* b h)))
-                    (f64+ (f64+ (f64+ om (f64* a v)) (f64* g (if (f64< e 0.0) v 0.0))) (f64* b h))))
+              (hn (f64+ (f64+ (f64+ om (f64* a v)) (f64* g (if (f64< e 0.0) v 0.0))) (f64* b h)))
               (d (log-density e h (if gauss 0.0 nu) norm))
               (z (f64- d sc)) (sn (f64+ s z)))
-         (chunk-fallback y (fx+ off 1) end gauss om a g b comb nu norm hn sn (f64- (f64- sn s) z))))))
+         (chunk-fallback y (fx+ off 1) end gauss om a g b nu norm hn sn (f64- (f64- sn s) z))))))
+
+  ;; Combined-coefficient scalar fallback for one chunk [off..end) when alpha == 0 or gamma < 0; ag holds alpha + gamma
+  ;; and zero coefficients skip 0*Inf.
+  (def- chunk-fallback-comb ((y f64-vec) (off i64) (end i64) (gauss bool) (om f64) (a f64) (ag f64) (b f64)
+                             (nu f64) (norm f64) (h f64) (s f64) (sc f64)) -> (values f64 f64 f64)
+    (cond
+      ((fx>= off end) (values h s sc))
+      ((not (and (f64> h 0.0) (f64= (f64- h h) 0.0)))
+       (values (f64/ 0.0 0.0) (f64/ 0.0 0.0) sc))
+      (t
+       (let* ((e (f64-vec-ref y off)) (v (f64* e e)) (c (if (f64< e 0.0) ag a))
+              (hn (f64+ (f64+ om (if (f64= c 0.0) 0.0 (f64* c v))) (f64* b h)))
+              (d (log-density e h (if gauss 0.0 nu) norm))
+              (z (f64- d sc)) (sn (f64+ s z)))
+         (chunk-fallback-comb y (fx+ off 1) end gauss om a ag b nu norm hn sn (f64- (f64- sn s) z))))))
 
   ;; Chunked 128-lane SIMD driver for Student-t one-lag GARCH with pipelined fill-h + Kahan overlap.
   (def- student-simd ((y f64-vec) (t0 i64) (n i64) (om f64) (a f64) (g f64) (b f64) (comb bool) (nu f64) (norm f64)
@@ -864,7 +874,8 @@
         (let* (((lh0 !f64-vec) (if (fx> pm 0) (kahan-chunk! lh 0 pm s sc) lh))
                (s0 (if (fx> pm 0) (f64-vec-ref lh0 128) s))
                (sc0 (if (fx> pm 0) (f64-vec-ref lh0 129) sc)))
-          (bind (_h sf _sc) (chunk-fallback y t0 n nil om a g b comb nu norm h s0 sc0) sf))
+          (bind (_h sf _sc) (if comb (chunk-fallback-comb y t0 n nil om a g b nu norm h s0 sc0)
+                              (chunk-fallback y t0 n nil om a g b nu norm h s0 sc0)) sf))
         (let* ((m (if (fx>= left 128) 128 left)) (df (f64- nu 2.0)) (n1 (f64+ nu 1.0))
                (ov (and (fx> pm 0) (fx= m pm)))
                ((lh0 !f64-vec) (if (and (fx> pm 0) (not ov)) (kahan-chunk! lh 0 pm s sc) lh))
@@ -878,7 +889,8 @@
                (hn (f64-vec-ref hs1 128)) (lo (f64-vec-ref hs1 129)) (hi (f64-vec-ref hs1 130))
                (s1 (if ov (f64-vec-ref hs1 131) s0)) (sc1 (if ov (f64-vec-ref hs1 132) sc0)))
           (if (not (f64= (f64- hn hn) 0.0))
-            (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) nil om a g b comb nu norm h s1 sc1)
+            (bind (hf sf scf) (if comb (chunk-fallback-comb y t0 (fx+ t0 m) nil om a g b nu norm h s1 sc1)
+                                (chunk-fallback y t0 (fx+ t0 m) nil om a g b nu norm h s1 sc1))
               (if (not (f64= (f64- sf sf) 0.0)) sf
                 (student-simd y (fx+ t0 m) n om a g b comb nu norm hf sf scf 0 hs1 ws us me lh0 lu)))
             (let* (((ws1 !f64-vec) (simd-w! y hs1 ws t0 0 m df))
@@ -897,7 +909,8 @@
                    ((me2 !f64-vec) (reduce-u-near! us1 me1 0 m 0))
                    (flag (f64-vec-ref me2 256)))
               (if (f64= flag 2.0)
-                (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) nil om a g b comb nu norm h s1 sc1)
+                (bind (hf sf scf) (if comb (chunk-fallback-comb y t0 (fx+ t0 m) nil om a g b nu norm h s1 sc1)
+                                    (chunk-fallback y t0 (fx+ t0 m) nil om a g b nu norm h s1 sc1))
                   (if (not (f64= (f64- sf sf) 0.0)) sf
                     (student-simd y (fx+ t0 m) n om a g b comb nu norm hf sf scf 0 hs2 ws1 us1 me2 lh1 lu)))
                 (let* (((hs3 !f64-vec) (simd-log-u! me2 hs2 0 m))
@@ -917,7 +930,8 @@
         (let* (((lh0 !f64-vec) (if (fx> pm 0) (kahan-chunk! lh 0 pm s sc) lh))
                (s0 (if (fx> pm 0) (f64-vec-ref lh0 128) s))
                (sc0 (if (fx> pm 0) (f64-vec-ref lh0 129) sc)))
-          (bind (_h sf _sc) (chunk-fallback y t0 n t om a g b comb 0.0 norm h s0 sc0) sf))
+          (bind (_h sf _sc) (if comb (chunk-fallback-comb y t0 n t om a g b 0.0 norm h s0 sc0)
+                              (chunk-fallback y t0 n t om a g b 0.0 norm h s0 sc0)) sf))
         (let* ((m (if (fx>= left 128) 128 left))
                (ov (and (fx> pm 0) (fx= m pm)))
                ((lh0 !f64-vec) (if (and (fx> pm 0) (not ov)) (kahan-chunk! lh 0 pm s sc) lh))
@@ -931,7 +945,8 @@
                (hn (f64-vec-ref hs1 128)) (lo (f64-vec-ref hs1 129)) (hi (f64-vec-ref hs1 130))
                (s1 (if ov (f64-vec-ref hs1 131) s0)) (sc1 (if ov (f64-vec-ref hs1 132) sc0)))
           (if (not (f64= (f64- hn hn) 0.0))
-            (bind (hf sf scf) (chunk-fallback y t0 (fx+ t0 m) t om a g b comb 0.0 norm h s1 sc1)
+            (bind (hf sf scf) (if comb (chunk-fallback-comb y t0 (fx+ t0 m) t om a g b 0.0 norm h s1 sc1)
+                                (chunk-fallback y t0 (fx+ t0 m) t om a g b 0.0 norm h s1 sc1))
               (if (not (f64= (f64- sf sf) 0.0)) sf
                 (gauss-simd y (fx+ t0 m) n om a g b comb norm hf sf scf 0 hs1 me uv lh0)))
             (let* ((oct (uniform-octave lo hi)) (tab (red-bytes))
@@ -974,16 +989,18 @@
                                    (let ((c0 (f64+ aa (f64* 0.5 gg))))
                                      (f64+ (f64+ om (if (f64= c0 0.0) 0.0 (f64* c0 back))) (f64* bbe back)))
                                    (f64+ (f64+ (f64+ om (f64* aa back)) (f64* gg (f64* 0.5 back))) (f64* bbe back)))))
-                        (if (and (fx>= n 128) (fx>= cap 1024))
-                          (if (f64= nu 0.0)
-                            (gauss-simd y 0 n om aa ag bbe comb norm h0 0.0 0.0 0
-                              (f64-vec-make 133 0.0) (f64-vec-make 257 0.0) (f64-vec-make 128 0.0)
-                              (f64-vec-make 130 0.0))
-                            (student-simd y 0 n om aa ag bbe comb nu norm h0 0.0 0.0 0
-                              (f64-vec-make 133 0.0) (f64-vec-make 128 0.0) (f64-vec-make 128 0.0)
-                              (f64-vec-make 257 0.0) (f64-vec-make 130 0.0) (f64-vec-make 128 0.0)))
-                          (let ((kv (one-lag-lanes om aa gg bbe nu (if comb ag -1.0))))
-                            (if (f64= nu 0.0) (gauss-start y kv 0 norm h0 0.0 0.0) (student-start y kv 0 norm h0 0.0 0.0))))))
+                        (cond
+                          ((and (fx>= n 128) (fx>= cap 1024))
+                           (if (f64= nu 0.0)
+                             (gauss-simd y 0 n om aa ag bbe comb norm h0 0.0 0.0 0
+                               (f64-vec-make 133 0.0) (f64-vec-make 257 0.0) (f64-vec-make 128 0.0)
+                               (f64-vec-make 130 0.0))
+                             (student-simd y 0 n om aa ag bbe comb nu norm h0 0.0 0.0 0
+                               (f64-vec-make 133 0.0) (f64-vec-make 128 0.0) (f64-vec-make 128 0.0)
+                               (f64-vec-make 257 0.0) (f64-vec-make 130 0.0) (f64-vec-make 128 0.0))))
+                          (comb (bind (_h sf _sc) (chunk-fallback-comb y 0 n (f64= nu 0.0) om aa ag bbe nu norm h0 0.0 0.0) sf))
+                          (t (let ((kv (one-lag-lanes om aa gg bbe nu)))
+                               (if (f64= nu 0.0) (gauss-start y kv 0 norm h0 0.0 0.0) (student-start y kv 0 norm h0 0.0 0.0)))))))
                      ((safe-arch-needed? z 1 a g)
                       (loglik-loop-safe z y (f64-vec-make (kernel-ring k) 0.0) back a g end nu norm 0 0.0 0.0))
                      (t

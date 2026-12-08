@@ -35,13 +35,31 @@
           "bs-value agrees with bs-price")
     "overflow-leg"))
 
-;; Both legs overflow: a finite price is computed and an overflowing price is an Err, never 0.
+;; Both legs overflow: a finite price is computed, sign-determined OTM cases return 0.0, and an overflowing or
+;; indeterminate price is an Err, never 0.
 (def check-overflow-both () -> str
   (progn
     (want (rel? (okv (qt/bs-price 'put 1.7976931348623157e308 1.797693134862314e308 0.25 50.0 -0.05 1.0e150) "put")
                 6.6993788234586922e302 1.0e-12)
           "put with both legs overflowing")
     (want (err? (qt/bs-price 'call 50.0 50.0 30.0 -50.0 -700.0 0.5)) "a price beyond binary64 is an Err")
+    (want (f64= (okv (qt/bs-price 'call 100.0 100.0 2.0 -1.7e308 -800.0 0.2) "otm call") 0.0)
+          "OTM call with finite la, lnfk=-inf and sd<1e153 is 0.0")
+    (want (f64= (okv (qt/bs-price 'put 100.0 100.0 2.0 -800.0 -1.7e308 0.2) "otm put") 0.0)
+          "OTM put with finite lb, lnfk=+inf and sd<1e153 is 0.0")
+    (want (f64= (okv (qt/bs-price 'call 1.0 100.0 1.0e10 -1.0e300 -1.0e300 0.0) "flat otm call") 0.0)
+          "flat OTM call with both legs overflowing and lnfk<0 is 0.0")
+    (want (f64= (okv (qt/bs-price 'put 100.0 1.0 1.0e10 -1.0e300 -1.0e300 0.0) "flat otm put") 0.0)
+          "flat OTM put with both legs overflowing and lnfk>0 is 0.0")
+    (want (err? (qt/bs-price 'call 100.0 1.0 1.0e10 -1.0e300 -1.0e300 0.0))
+          "flat ITM call with both legs overflowing fails closed")
+    (want (err? (qt/bs-price 'put 1.0 100.0 1.0e10 -1.0e300 -1.0e300 0.0))
+          "flat ITM put with both legs overflowing fails closed")
+    (want (err? (qt/bs-price 'call 100.0 100.0 2.0 -1.7e308 -800.0 1.0e154))
+          "OTM call with sd>=1e153 fails closed")
+    (want (not (f64= (bs/bs-value t 100.0 100.0 2.0 -1.7e308 -800.0 (f64/ 0.0 0.0))
+                     (bs/bs-value t 100.0 100.0 2.0 -1.7e308 -800.0 (f64/ 0.0 0.0))))
+          "bs-value propagates NaN volatility even when log legs overflow")
     "overflow-both"))
 
 ;; sigma sqrt(T) overflowing to +inf gives the infinite-volatility limits S e^(-qT) and K e^(-rT).

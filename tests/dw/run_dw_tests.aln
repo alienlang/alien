@@ -92,6 +92,10 @@
       (print "FAIL:" name)
       0)))
 
+;; Build a unique per-process temporary path using OS CSPRNG bytes and timestamp so concurrent runs never collide.
+(def- dw-tmp-path ((prefix str) (suffix str)) -> str (!io !fs-ro)
+  (cat "/tmp/" prefix "_" (crypto/hex-encode (sys-random-bytes 8)) "_" (str (sys-time-ns)) suffix))
+
 ;; 1. SBBF golden vectors + Castagnoli CRC32C.
 (def test-sbbf-and-crc () -> i64 (!io)
   (let* ((tbl (dw.schema/dw-sbbf-make-table))
@@ -245,7 +249,7 @@
 
 ;; 5. Hermetic Format, ALNDVD1 PK verification, Storage MVCC, Lock Contention & Fault Injection (M1 + M2).
 (def test-format-storage-faults () -> i64 (!io !fs !fs-ro !try)
-  (let* ((wh (cat "/tmp/alien_dw_test_wh_" (str (sys-time-ns))))
+  (let* ((wh (dw-tmp-path "alien_dw_test_wh" ""))
          (_ (sys-mkdir wh))
          (cr1 (dw.storage/dw-create-table! wh "t_m1" (ev-schema) (dw.format/LOCK-MODE-M1)))
          (cr2 (dw.storage/dw-create-table! wh "t_m2" (ev-schema) (dw.format/LOCK-MODE-M2)))
@@ -801,7 +805,7 @@
                       (f64= (f64-vec-ref dv3-rt 0) 3.141592653589793) (f64= (f64-vec-ref dv3-rt 2) 1e200)
                       (fx= (i64-vec-ref lv3-rt 0) -1000000000000) (fx= (i32-vec-len (bytes-to-i32-vec "" 0 0)) 0)))
          ;; 3. fd-mmap-read-i32-vec & fd-mmap-read-f32-vec on real file.
-         (mp "/tmp/alien_dw_m1c_mmap_test.bin")
+         (mp (dw-tmp-path "alien_dw_m1c_mmap" ".bin"))
          (_w (write-file mp (cat (bytes-from-tvec iv3 0 3) (bytes-from-tvec fv3 0 3))))
          (mfd (fd-open mp 0 0))
          (mmh (fd-mmap-ro mfd 24 0))
@@ -809,6 +813,7 @@
          (mf32 (fd-mmap-read-f32-vec mmh 12 3))
          (_mu (fd-munmap mmh))
          (_mc (fd-close mfd))
+         (_rm-mp (xa-try (lambda () (sys-unlink mp))))
          (mmap-ok (and (fx= (i32-vec-ref mi32 0) -2147483648) (fx= (i32-vec-ref mi32 2) 2147483647)
                        (f64= (f32-vec-ref mf32 0) -1.5) (f64= (f32-vec-ref mf32 2) 2.25)))
          ;; 4. AVX2 i32-vec-filter-range (1-pass <=16384 AND 2-pass >16384 + INT32_MIN/MAX).
@@ -956,7 +961,7 @@
 ;; persistent io_uring streaming queries, and live Zero-ETL AlienDB HTAP durable CDC actor).
 (def- test-m2a-multiwriter-vacuum-stream-htap () -> i64 (!io !fs !fs-ro !actors !try)
   (let* ((sbbf-t (dw.schema/dw-sbbf-make-table))
-         (wdir (cat "/tmp/alien_dw_m2a_" (str (sys-time-ns))))
+         (wdir (dw-tmp-path "alien_dw_m2a" ""))
          (_mk (sys-mkdir wdir))
          (sc (match (dw.schema/dw-make-schema "m2a_ev"
                       (dw.schema/dw-pvec-from-list
@@ -1256,7 +1261,7 @@
          (st2 (pvec-ref (dw.column/dwtable-stripes
                           (dw.column/dw-build-table-from-rows sbbf-t sc (make-w5b-q1-rows 0 64 (pvec-empty)) 0))
                         0))
-         (wdir (cat "/tmp/alien_dw_w5b_oob_" (str (sys-time-ns))))
+         (wdir (dw-tmp-path "alien_dw_w5b_oob" ""))
          (_mk (sys-mkdir wdir))
          (tdir (cat wdir "/w5b_oob"))
          (_cr (dw.storage/dw-create-table! wdir "w5b_oob" sc (dw.format/LOCK-MODE-M1)))
@@ -1764,7 +1769,7 @@
          (hreq "POST /query/aql HTTP/1.1\r\nHost: 127.0.0.1\r\nAuthorization: Bearer secret-token-123456\r\nContent-Length: 49\r\n\r\n(query :from sales :select ((count *) (sum amt)))")
          (http-ok (fx>= (string-find (cdr (dw.server_wire/dw-http-handle-request wcat hreq)) "3,60.0" 0) 0))
          ;; 2. External Disk-Spilling HashAgg (0 leaked spill files!)
-         (spdir "/tmp/alien-dw-w7-test-spill")
+         (spdir (dw-tmp-path "alien_dw_w7_spill" ""))
          (_mk (xa-try (lambda () (sys-mkdir spdir))))
          (lpr (w6d-fill-join-lp 0 200 (i64-vec-make 200 0) (f64-vec-make 200 0.0)))
          (hagg-ok (match (dw.exec_spill/dw-spill-hash-agg-i64-f64 spdir 8 (car lpr) (cdr lpr))
@@ -1875,7 +1880,7 @@
                        (result/err-p (dw.iceberg_ext/dw-iceberg-rest-parse-commit-req
                                        "{\"expected-snapshot-id\": 1, \"snapshot-id\": 2, \"manifest-list\": \"../escape.json\"}"))))
          ;; 6. External Disk-Spilling Grace Hash-Join (200x100 across 8 exclusive O_EXCL|O_NOFOLLOW files -> 0 leftovers!)
-         (spdir (cat "/tmp/dw_w6d_sp_" (str (fxand (sys-time-ns) 1048575))))
+         (spdir (dw-tmp-path "dw_w6d_sp" ""))
          (_mkd (xa-try (lambda () (sys-mkdir spdir))))
          (lpr (w6d-fill-join-lp 0 200 (i64-vec-make 200 0) (f64-vec-make 200 0.0)))
          (rpr (w6d-fill-join-lp 0 100 (i64-vec-make 100 0) (f64-vec-make 100 0.0)))
@@ -2103,7 +2108,7 @@
          (tbl (dw.column/dw-build-table-from-rows (dw.schema/dw-sbbf-make-table) sc (w8b-r63-rows 0 600 (pvec-empty)) 0))
          (pq (match (dw.codec_parquet/dw-table->parquet tbl (dw.codec_parquet/PQ-CODEC-NONE) 200)
                ((result/Ok b) b) ((result/Err _) (error "w8b r63 encode"))))
-         (fp (cat "/tmp/dw_w8b_r63_proj_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (fp (dw-tmp-path "dw_w8b_r63_proj" ".parquet"))
          (_w (write-file fp pq))
          (agg-ok (and (w8b-r63-same-p cfg fp tbl "(query :from t :where (> a 10) :select ((min sv)))")
                       (w8b-r63-same-p cfg fp tbl "(query :from t :where (> a 10) :select ((count-distinct f)))")
@@ -2137,7 +2142,7 @@
          (at10 (w8b-r63-find-le8 pq0 4 10))
          (big (bytes-from-tvec (u8-vec-set (u8-vec-make 8 0) 7 64) 0 8))
          (pq1 (cat (sub pq0 0 at10) big (sub pq0 (fx+ at10 8) (len pq0))))
-         (fp (cat "/tmp/dw_w8b_r63_hostile_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (fp (dw-tmp-path "dw_w8b_r63_hostile" ".parquet"))
          (_w (write-file fp pq1))
          (over? (lambda ((r (result/Result dw.aql/DwAqlResult dw.schema/DwErr))) -> bool
                   (match r ((result/Err (dw.schema/DwErrOverflow _)) t) (_ nil))))
@@ -2213,7 +2218,7 @@
          (tbl (dw.column/dw-build-table-from-rows (dw.schema/dw-sbbf-make-table) sc (w8b-r63-rows 0 400 (pvec-empty)) 0))
          (pq (match (dw.codec_parquet/dw-table->parquet tbl (dw.codec_parquet/PQ-CODEC-NONE) 100)
                ((result/Ok b) b) ((result/Err _) (error "w8b r63 dict encode"))))
-         (fp (cat "/tmp/dw_w8b_r63_dict_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (fp (dw-tmp-path "dw_w8b_r63_dict" ".parquet"))
          (_w (write-file fp (w8b-r63-lie-dict-only pq)))
          (promoted (match (dw.parquet_scan/dw-parquet-open-footer-io fp)
                      ((result/Ok pr)
@@ -2322,7 +2327,7 @@
          (tbl (dw.column/dw-build-table-from-rows sbbf-t sc (w8b-gen-rows 0 1200 (pvec-empty)) 0))
          (pq-bs (match (dw.codec_parquet/dw-table->parquet tbl (dw.codec_parquet/PQ-CODEC-SNAPPY) 200)
                   ((result/Ok b) b) ((result/Err _) (error "w8b pq encode"))))
-         (fp (cat "/tmp/dw_w8b_test_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (fp (dw-tmp-path "dw_w8b_test" ".parquet"))
          (_w (write-file fp pq-bs))
          ;; 1. Footer-only metadata query: 0/6 RGs read, 0/6 cols read, footer_only=t, exact COUNT/MIN/MAX!
          (meta-ok (match (dw.parquet_scan/dw-parquet-query-file-stats 4 cfg fp "li"
@@ -3024,8 +3029,8 @@
          (tb-b (dw.column/dw-build-table-from-rows sbbf-t sc2 (w8b-gen-rows 200 400 (pvec-empty)) 0))
          (pq-a (match (dw.codec_parquet/dw-table->parquet tb-a (dw.codec_parquet/PQ-CODEC-SNAPPY) 100) ((result/Ok b) b) ((result/Err _) "")))
          (pq-b (match (dw.codec_parquet/dw-table->parquet tb-b (dw.codec_parquet/PQ-CODEC-SNAPPY) 100) ((result/Ok b) b) ((result/Err _) "")))
-         (fp-a (cat "/tmp/dw_w9_ice_a_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
-         (fp-b (cat "/tmp/dw_w9_ice_b_" (str (fxand (sys-time-ns) 1048575)) ".parquet"))
+         (fp-a (dw-tmp-path "dw_w9_ice_a" ".parquet"))
+         (fp-b (dw-tmp-path "dw_w9_ice_b" ".parquet"))
          (_wa (write-file fp-a pq-a)) (_wb (write-file fp-b pq-b))
          (ice-ok (match (dw.parquet_scan/dw-iceberg-query-files 4 cfg (list fp-a fp-b) "li"
                           "(query :from li :where (and (>= dt 150) (< dt 250)) :select ((count *)))")
@@ -3996,4 +4001,6 @@
          (p32 (test-w12-jagged-ptx-kernels))
          (passed (fx+ tot (fx+ p28 (fx+ p29 (fx+ p30 (fx+ p31 p32)))))))
     (print "ALIEN-DW M1a-W12 TEST SUITE:" passed "/ 32 PASS")
-    (if (fx= passed 32) 0 1)))
+    (if (fx= passed 32)
+      0
+      (error (cat "ALIEN-DW M1a-W12 TEST SUITE FAILED: " (str passed) " / 32 PASS")))))
