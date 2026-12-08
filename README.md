@@ -45,7 +45,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
 - **Highlights:**
   - **9.7x-53.8x** faster compiles (**~45 ms** cold, **1.5x** Go)
   - **1.3x-6.3x** faster native runtime than C `-O2` & Rust `-O`
-  - **669.8k req/s** HTTP/1.1 keep-alive (ahead of C, Rust, Go, Erlang & Node; [ACR benchmarks](bench/acr/conc_bench/README.md))
+  - **642.8k req/s** HTTP/1.1 keep-alive (ahead of C, Rust, Go, Erlang & Node; [ACR benchmarks](bench/acr/conc_bench/README.md))
   - **355-380 KB** static binaries (**15x** smaller than Go, **28x** smaller than Rust)
   - **0** static hazards (vs **146** Rust, **968** C11)
   - Built-in verified post-quantum crypto (**1.8x-3.3x** OpenSSL, new & hardening)
@@ -108,7 +108,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
     - **110.4k pages/s** SSR (**1.23x** C, **18.0x** Go)
     - TLS 1.3 + H2 **1.28x** Go at **2.64x** less RAM
   - XSS-immune `SafeHtml` by construction
-  - **921** public Lean 4 proofs
+  - **925** public Lean 4 proofs
 
 <br>
 
@@ -129,7 +129,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
     - **2.1 ms** cold / **0.76 ms** warm (`0.12 ms` same-theme) live **104 B** `AMDP` delta edits (**9.1 ms** in full 60 FPS video capture, **333x-3,971x** vs `swiftc`) with preserved 2.4x pinch-zoom & likes
   - **Android 15:**
     - **0.28 ms** touch-to-frame (**30x** under the **8.33 ms** 120 Hz budget), **3.64x** faster cold start (`203 ms` vs `738 ms`), **37.9%** less peak RAM (`56.1` vs `90.3 MiB`), and **89.8 KB** zero-VM ARM64 `.so` (`171.3 KB` with embedded `AlienPic` AOT)
-    - **4,613x** faster live **104 B** `AMDP` delta push edits (**1.3 ms** total vs `5.91 s` Android SDK, **0.46 ms** incremental compile even at **25k LOC**, **0.015 ms** across 10 modules) with structural `State` migration & **135** Lean 4 proofs
+    - **4,613x** faster live **104 B** `AMDP` delta push edits (**1.3 ms** total vs `5.91 s` Android SDK, **0.46 ms** incremental compile even at **25k LOC**, **0.015 ms** across 10 modules) with structural `State` migration & **157** Lean 4 proofs
 
 <br>
 
@@ -197,7 +197,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - Ring-0 `/dev/kvm` syscalls up to **8.4%** faster than GCC `-O3`
   - Zero ambient authority with a **538 KiB** zero-import Wasm32 kernel
   - **215** public Lean 4 proofs
-  - **1,429** negative exploit tests
+  - **1,498** negative exploit tests
 
 <br>
 
@@ -251,10 +251,10 @@ Green actors, gradual-to-strict types, machine-checked proofs, and 9-language re
 <!-- BENCH:HIGHLIGHTS_TOKENS:END -->
 <!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
-  - **669.8k req/s** HTTP/1.1 keep-alive
-  - **0.86 KB/actor** at 50k actors
-  - **70.6 ns/hop** actor ping-pong
-  - Beats Go **1.2x–3.3x**, Erlang **2.8x–7.7x**, and Node **1.1x–5.6x**
+  - **642.8k req/s** HTTP/1.1 keep-alive
+  - **0.89 KB/actor** at 50k actors
+  - **70.5 ns/hop** actor ping-pong
+  - Beats Go **1.2x–3.1x**, Erlang **2.6x–7.7x**, and Node **1.1x–5.3x**
 <!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Compact Standalone Native Binaries:**
   - Emits **355-380 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
@@ -559,7 +559,7 @@ $$;
   - Native TLS 1.3 + HTTP/2 (**1.28x** Go at **2.64x** less RAM)
 - **Injection-proof & verified:**
   - Closed `SafeHtml` tree (zero raw-HTML escape hatch, URL allowlists) covering escaping, smuggling, TLS 1.3, RPC, CDC, and auth.
-  - **921 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [transport/webhook/mailer proofs](bench/verify/web/AlienWebWave6Safety.lean) + **235** in [compression/cache/rate-limit/OpenAPI proofs](bench/verify/web/AlienWebWave7Safety.lean) + **49** in [HEAD/range/Early Hints proofs](bench/verify/web/AlienWebWave75Safety.lean) + **290** in [AlienLive/auth/admin/client/Brotli proofs](bench/verify/web/AlienWebWave8Safety.lean)).
+  - **925 public proofs** (**153** in [`AlienWebSafety.lean`](bench/verify/web/AlienWebSafety.lean) + **194** in [transport/webhook/mailer proofs](bench/verify/web/AlienWebWave6Safety.lean) + **235** in [compression/cache/rate-limit/OpenAPI proofs](bench/verify/web/AlienWebWave7Safety.lean) + **49** in [HEAD/range/Early Hints proofs](bench/verify/web/AlienWebWave75Safety.lean) + **294** in [AlienLive/auth/admin/client/Brotli proofs](bench/verify/web/AlienWebWave8Safety.lean)).
 
 <p align="center">
   <picture><source media="(prefers-color-scheme: dark)" srcset="docs/assets/bench/web-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="docs/assets/bench/web-1-light.svg"><img src="docs/assets/bench/web-1-light.svg" alt="AlienWeb W1: Dynamic JSON API (req/s)" width="390"></picture>
@@ -656,7 +656,7 @@ def app_routes() -> res.Result[route.Router, web.Weberr]:
   - **App-level production shootout (`AlienPic` Zero-VM AOT & Release vs Native SDKs):**
     - **iOS 26 (M1 iPhone 17 Pro):** **119.5 ms** zero-VM AOT (`156.0 ms` VM) vs `178.1 ms` Apple SwiftUI cold-start TTFF (**1.49x** faster), **19.4 MiB** zero-VM AOT (`38.1 MiB` VM) vs `49.2 MiB` SwiftUI peak RAM (**60.6%** less), **0.23 ms** vs `0.75 ms` 240-frame p50 (**3.34x** faster), **0.00%** vs `0.83%` 120 Hz jank, and **2.12 ms** cold / **0.76 ms** warm (`0.12 ms` same-theme) `104 B AMDP` reload.
     - **Android 15 (SDK 35):** **203 ms** vs `738 ms` cold-start TTFF (**3.64x** faster), **56.1 MiB** vs `90.3 MiB` peak PSS (**37.9%** less), **89.8 KB** zero-VM ARM64 `.so` (`171.3 KB` with all 42 `AlienPic` AOT functions, 0 VM/reload symbols), `0.43 ms` p50 / `7.83 ms` p99 UI-thread frames (under 120 Hz budget even at p99).
-  - **120 Hz physics, Layout v2, DevTools & 139 Lean 4 proofs:** freestanding `am_anim` runs **64 simultaneous springs/decays/heroes in `9.99 us`** (`0.15%` of 120 Hz budget) wired live onto iOS `CADisplayLink`, Android JNI, and Wasm32 `requestAnimationFrame`; `touch.layout_v2` adds `O(log N)` Fenwick variable-height `LazyList` with scroll-anchor stability, multi-line `flex-wrap`, and RTL mirroring; `touch.ambp_stream` adds fail-closed multi-chunk `AMBS v2` (`CONTINUES`) streaming and 16 B/site AOT crash line maps; `touch.primitives` adds virtualized 10K 2D grid/masonry, sticky headers, multiline UTF-8/emoji wrapping, 0-alloc gesture reducers & VoiceOver/TalkBack/ARIA auditing; `touch.devtools` (`--inspect`) emits self-contained live DevTools + 64-turn `AmDevTape` scrubber; `touch.bridges` offers opt-in 0-bloat mobile pillar hooks; **139/139** Init-only zero-sorry Lean 4 proofs.
+  - **120 Hz physics, Layout v2, DevTools & 157 Lean 4 proofs:** freestanding `am_anim` runs **64 simultaneous springs/decays/heroes in `9.99 us`** (`0.15%` of 120 Hz budget) wired live onto iOS `CADisplayLink`, Android JNI, and Wasm32 `requestAnimationFrame`; `touch.layout_v2` adds `O(log N)` Fenwick variable-height `LazyList` with scroll-anchor stability, multi-line `flex-wrap`, and RTL mirroring; `touch.ambp_stream` adds fail-closed multi-chunk `AMBS v2` (`CONTINUES`) streaming and 16 B/site AOT crash line maps; `touch.primitives` adds virtualized 10K 2D grid/masonry, sticky headers, multiline UTF-8/emoji wrapping, 0-alloc gesture reducers & VoiceOver/TalkBack/ARIA auditing; `touch.devtools` (`--inspect`) emits self-contained live DevTools + 64-turn `AmDevTape` scrubber; `touch.bridges` offers opt-in 0-bloat mobile pillar hooks; **157** public (**165** total) Init-only zero-sorry Lean 4 proofs.
   - **Scales to 25,000 LOC & live browser Playground:** incremental per-`def` + multi-file compiler (`lib/touch/inc_compile.aln`) compiles 1-function edits in **0.015 ms** (10-module app), **0.03 ms** (`AlienPic`), **0.22 ms** (10k LOC), and **0.46 ms** (25k LOC, **186.5x** vs cold), with structural `State` auto-migration (`0` view resets) and deterministic `AmDevTape` gesture-tape replay on iOS, Android, and Web (`https://yariv.github.io/alien/playground/`).
 - **Compact, deterministic & safe:**
   - **<= 512 KiB** widget slab, integer fixed-point flexbox, zero JS bridge, and checked `--strict-types --caps none` frontend.
@@ -781,7 +781,7 @@ fun view(s: State): Any? {
 
 ## 5. Machine Learning (Alien-ML)
 
-**Alien-ML (`lib/ml/`, 213 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
+**Alien-ML (`lib/ml/`, 216 modules; `ext/ml/`)** unifies pure models, higher-order autodiff, direct PTX 7.x GPU kernels (zero LLVM/CUDA SDK), Metal/Vulkan compute, distributed training, and LLM serving with zero core bloat.
 
 - **Single-GPU Llama-3 1B/3B/8B inference (A100-80GB):**
   - Faster than PyTorch `gpt-fast` across 60 configs (**0** PyTorch wins, 7 ties within 3%; full numerical parity).
@@ -971,7 +971,7 @@ ORDER BY region ASC;
   - **215 public (389 total)** Init-only Lean 4.36.0 microkernel proofs ([Formal Proofs](docs/ALIEN-OS-FORMAL.md))
   - **178** extracted S1 refinement & SMP proofs ([Extracted & SMP Proofs](docs/ALIEN-OS-FORMAL-EXTRACT.md))
   - **106** extracted declarations (**0 `sorry`**)
-  - **1,429** negative MIR exploit tests
+  - **1,498** negative MIR exploit tests
   - **200k-step** differential fuzzer
 
 <p align="center">
@@ -1159,8 +1159,8 @@ See **[Language Intro: Quickstart](docs/language-intro.md#quickstart)** for dail
   - Plus `alien-eval`, `alien-air-eval`, `alien-fuzz`, `alien-test`, `alien-run`, `alien-runner`, `alien-mvc`.
   - Also holds [`tools/scripts/`](tools/scripts/), sharded tool sources, [`tools/ci/`](tools/ci/), and the C11 bootstrapper ([`tools/bootstrap/`](tools/bootstrap/)).
 - [`lib/`](lib/): Core libraries ([`macros.aln`](lib/macros.aln), [`result.aln`](lib/result.aln), [`result_io.aln`](lib/result_io.aln)) and 53 ACR modules (`lib/acr_*.aln`).
-  - [`lib/`](lib/README.md) (`1,400+` `.aln` modules): [`db/`](lib/db/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/).
-- [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`) and AlienTouch (`ext/touch/`).
+  - [`lib/`](lib/README.md) (`1,400+` `.aln` modules): [`db/`](lib/db/), [`db_mobile/`](lib/db_mobile/), [`web/`](lib/web/), [`mvc/`](lib/mvc/), [`touch/`](lib/touch/), [`ml/`](lib/ml/), [`ml_mobile/`](lib/ml_mobile/), [`dw/`](lib/dw/), [`browser/`](lib/browser/), [`privacy/`](lib/privacy/).
+- [`ext/`](ext/): Native host runtime adapters for Alien-ML (`ext/ml/`, `ext/ml_mobile/`) and AlienTouch (`ext/touch/`).
 - [`examples/`](examples/): 6 core demos (`make examples`), 16 Alien-ML, 11 AlienTouch, AlienWeb, and AlienOS (`examples/alien_os/`).
   - Plus AlienBrowser ([`examples/alien_browser/`](examples/alien_browser/README.md)) and [`AlienPic`](examples/alienpic/README.md) (`examples/alienpic/`).
 - [`docs/`](docs/): Stack guides, references, architecture specs, benchmark SVG/GIF assets ([`docs/assets/`](docs/assets/)), and rendered views ([`docs/rendered/`](docs/rendered/)).
