@@ -749,7 +749,7 @@
           (vec "examples/alien_os/README.md" inventory)
           (vec "docs/cli-and-tooling.md" (cat m " modules, " p " public / " tot " total theorems"))
           (vec "docs/verification-and-security.md" (cat "| " m " | " p " | " tot " | `make verify-os`"))
-          (vec "README.md" (cat "**" p "** public Lean 4 proofs"))
+          (vec "README.md" (cat "<strong>" p "</strong> public Lean proofs"))
           (vec "README.md" (cat "**" p " public (" tot " total)**"))
           (vec "README.md" (cat "[" p " Lean proofs](docs/ALIEN-OS-FORMAL.md)"))
           (vec "docs/README.md" (cat "(" p " public / " tot " total theorems"))
