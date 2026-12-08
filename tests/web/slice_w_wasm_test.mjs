@@ -7,6 +7,7 @@ import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { gzipSync } from 'node:zlib';
 import { decodeAmbp } from '../../ext/touch/web/am_web_codec.mjs';
+import { AlienWebPhysics } from '../../ext/touch/web/am_web_anim.mjs';
 
 const root = fileURLToPath(new URL('../../', import.meta.url));
 const runner = join(root, 'build/alien-run');
@@ -21,6 +22,8 @@ const exportNames = [
   'init', 'destroy', 'turn_state', 'instance_gen', 'out_ptr', 'buf_ptr', 'buf_cap',
   'load_bytecode', 'step', 'provide_measures', 'commit', 'abort', 'emit_recovery_reset',
   'read_effects', 'ack_effects', 'committed_view_epoch', 'committed_code_epoch', 'committed_frame_seq',
+  'anim_start_spring', 'anim_retarget_spring', 'anim_cancel',
+  'anim_active_count', 'anim_tick', 'anim_out_ptr',
 ];
 const devExportNames = ['hot_reload', 'hot_reload_live', 'apply_delta', 'tape_start', 'tape_stop', 'tape_count',
   'tape_replay_reload'];
@@ -766,6 +769,16 @@ try {
     assert.deepEqual(WebAssembly.Module.imports(mod), []);
     assert.deepEqual(WebAssembly.Module.exports(mod).map(e => [e.name, e.kind]).sort(), expected.sort());
     const first = exerciseCounter(instance.exports, counter, dev);
+    // Wave 12A: verify freestanding 120 Hz am_anim Wasm32 physics exports + AlienWebPhysics controller!
+    const phys = new AlienWebPhysics(instance.exports, { raf: () => 0 });
+    let lastVal = 0, settled = false;
+    const ah = phys.startSpring(7, 23, 1, 1.0, 0.0, 2.4, 300.0, 26.0, (v, done) => { lastVal = v; if (done) settled = true; });
+    assert(ah !== 0, 'am_wasm_anim_start_spring handle');
+    assert.equal(phys.activeCount(), 1);
+    assert.equal(phys.retargetSpring(ah, 2.0), true);
+    for (let t = 0; t < 240 && !settled; t++) phys.tick(8333);
+    assert(settled && lastVal === 512, `Wasm32 120 Hz spring settles cleanly to target 2.0 (got ${lastVal})`);
+    assert.equal(phys.activeCount(), 0);
     exerciseProfileEvents(instance.exports, LEGACY);
     if (dev) assert.deepEqual(first, firstRelease);
     else {
