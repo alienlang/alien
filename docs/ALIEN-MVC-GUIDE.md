@@ -8,7 +8,7 @@
 
 # AlienMVC User Guide (`mvc`)
 
-**AlienMVC (`lib/mvc/`, 48 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
+**AlienMVC (`lib/mvc/`, 58 modules)** is a compile-time universal MVC framework across Web, AlienTouch (iOS/Android/Web PWA), Native Desktop, and AlienOS. It builds directly on [AlienWeb](ALIEN-WEB-GUIDE.md), [AlienDB](ALIEN-DB-GUIDE.md), [AlienTouch](TOUCH.md), [AlienOS](ALIEN-OS-API.md), and [ACR](ACR.md):
 
 - **Compile-time macros**: hygienic macros (`defschema`, `defmodel`, `defmigration`, `defview`, `deflayout`, `defcontroller`, `defroutes`, `defapp`, `defadmin`) expand into monomorphic `--strict-types` Alien code with zero runtime reflection, zero raw-HTML escape hatches, and zero external dependencies.
 - **Compact application code**: on the matched feature-parity Multi-User Board benchmark (`bench/web/mvc/`), AlienMVC expresses the complete application in **211 LOC**, **2.5x smaller** than manual Raw AlienWeb (`530 LOC`), **2.4x smaller** than Go (`509 LOC`), and **1.9x smaller** than Bun/Node.js (`396 LOC`) and Python (`393 LOC`).
@@ -768,9 +768,35 @@ Wave 7 integrates production compression, caching, conditional writes, and bound
 
 - **Wave 7.5 `HEAD` framing:** `private-response` no longer empties a `HEAD` body to `RespEmpty`. It converts the body with `wt/resp-head-body` into `RespHeadLen`: the exact `GET` byte count for bytes and HTML (`0` for an empty body), and `-1` (no `Content-Length`) for a deferred table page. Every transport now frames an MVC `HEAD` per RFC 9110 §8.6 and never sends a bogus `Content-Length: 0`. The Wave 7 rules are unchanged: an uncertified bodyless `HEAD` still gets no generated `ETag`, no `Content-Encoding` and `200` on conditional requests, and a `head-certified` route still keeps its handler `ETag`. [`tests/mvc/mvc_w75_range_head_test.aln`](../tests/mvc/mvc_w75_range_head_test.aln) covers the live framing, the Wave 7 parity and every `storage-download-range!` case.
 
+## 12.6 Wave 8 Turnkey SaaS Auth Flows (`mvc.auth_*`)
+
+Wave 8 Track D part 1 adds passkeys, TOTP MFA with recovery codes and OIDC social login as strictly opt-in modules (see [the Wave 8 design](ALIEN-WEB-WAVE8-DESIGN.md#5-pillar-2-track-d-wave-8b-turnkey-saas-auth-flows-and-admin-console), §5). Apps that do not import them are unchanged, and no shared file was edited.
+
+- **Modules:**
+  - [`mvc.auth_cbor`](../lib/mvc/auth_cbor.aln) (pure, wasm32): the closed CTAP2 CBOR subset reader (majors 0..5, `false`/`true`/`null`, shortest heads, `+-2^53`, depth `<= 4`, `<= 64` items per container, `<= 256` per document).
+  - [`mvc.auth_core`](../lib/mvc/auth_core.aln) (pure, wasm32): the key schedule (six HKDF subkeys, all-zero and short keys refused), the `AW8E` AES-256-GCM-SIV envelope with a `[current, prev]` key window, challenge slots and binding tags, WebAuthn registration and assertion verification (ES256, EdDSA) and the single assurance table `auth-transition` with `pair-ok`.
+  - [`mvc.auth_mfa_core`](../lib/mvc/auth_mfa_core.aln) (pure, wasm32): RFC 6238 SHA-256 TOTP with the per-step replay rule, the rolling-origin GCRA lockout, recovery codes, the auth table layouts and the batch planner (exact counter shards, old-sid-pinned rotation, standalone revocation).
+  - [`mvc.auth_oidc`](../lib/mvc/auth_oidc.aln) (pure, wasm32): provider validation, the sealed v3 flow blob, PKCE S256 start and callback checks over `web.oidc`, client authentication and the linking table.
+  - [`mvc.auth_session`](../lib/mvc/auth_session.aln) (`--acr`): Writer-snapshot reads, challenges, the sid fence, rotation and revocation batches, the privilege-change barrier, the maintenance actor and the single-flight JWKS cache.
+  - [`mvc.auth_flows`](../lib/mvc/auth_flows.aln) (`--acr`): `AuthCfg`, `auth-keys`, `auth-flows-start` (plain-data `AuthSvc`), `auth-rt`, `defauth-tables`, `defauth`, every `/auth` action and the app helpers; [`lib/web/alien_passkey.js`](../lib/web/alien_passkey.js) is the byte-equal browser helper (`passkey-client-js`, 2,003 bytes).
+- **Wiring (a finite host such as `mvc-boot-local` or `mvc-serve-prod-wrapped`):**
+  - Declare the tables with `(af/defauth-tables AuthTables :base-table-id 900)`, add `(AuthTables-migration 1)` and `(AuthTables-table-metas)` to `MvcAppCfg`, and generate the controller with `(af/defauth AuthCtrl (:deps (d AppDeps)) (:services appdeps-svc) (:auth appdeps-auth))`.
+  - Route the actions in `defroutes` with `(:effects !io !actors !try !fs-ro)`, for example `(:post "/auth/passkey/login/begin" (AuthCtrl passkey-login-begin) :as pk-login-begin :format :json)` and `(:get "/auth/oidc/:provider/callback" (AuthCtrl oidc-callback) :as oidc-callback :format :json)`.
+  - Before boot derive `(af/auth-keys acfg)`; after boot call `(af/auth-flows-start acfg keys (app/mvc-app-repo h) (self))`, and in each request dispatch with `(make-appdeps svc (af/auth-rt acfg keys auth-svc))`. Keys live only in `AuthKeys` and the per-request `AuthRt`, never in a message.
+  - The test suites below boot exactly this way, on `mvc-boot-local` and on `mvc-serve-prod-wrapped`.
+- **Hooks are actors:** an effectful closure stored in a configuration struct needs `!dyn` in Alien, so the `on-revoke` hooks and the app's `email-owner` / `create-account` hooks are actor pids speaking the plain-data `AuthRevokeMsg` and `AuthAppMsg` protocols (`af/auth-cfg-add-revoke-hook`, `af/auth-cfg-with-hooks`). `(af/auth-hook-start (lambda (uid sid ep) (live/live-revoke-hook reg uid sid ep)) (self))` wraps a call-site lambda (here AlienLive's revocation) in such an actor without `!dyn`. `login-tenant` stays a pure function wrapped in `AuthTenantHook`.
+- **Security properties:**
+  - Every challenge is single use per incarnation: the finish recomputes the binding tag with `ct-eq` and deletes exactly the row it read (`st-consume-obs`, no re-read) under a pinned `(row-ver, bind-tag)` precondition, so a superseded incarnation can never consume or delete its replacement.
+  - Every rotation (login completion, step-up, signup, privilege change) is one batch that pins the old sid's `auth_session` slot non-revoked, revokes it and establishes the new sid; a logout that committed first makes it answer `401`, also for a slotless anonymous sid.
+  - A TOTP or recovery attempt commits its GCRA charge before evaluation, so parallel guesses evaluate at most the burst of 5; a code is accepted once per step. A success write that loses its CAS to another guess re-checks the attempt's fence and retries once without any refund.
+  - Every privilege change repairs an earlier dirty generation before it reads the user row, commits its factor change (including an unsuspend's credential write) inside the pinned Batch A, and returns fresh recovery codes only once Batch A committed them. `enroll-only` is cleared only when `factor-count` becomes positive, and the guard admits exactly the six enrollment, session and logout routes.
+  - OIDC is never a step-up factor; an unverified or non-authoritative email never links; the dedicated client follows no redirect (`max-redirects = 0`, 10 s, 64 KiB).
+  - Sensitive batches carry `OpAssertNotExpired` on the step-up marker, so the Writer refuses a batch whose marker expired while it waited.
+- **Tests:** [`mvc_w8_cbor_pure_test`](../tests/mvc/mvc_w8_cbor_pure_test.aln) and [`mvc_w8_auth_pure_test`](../tests/mvc/mvc_w8_auth_pure_test.aln) (`--caps none --strict-types`, `-O2`, `-O1`, GC64K), [`mvc_w8_auth_acr_test`](../tests/mvc/mvc_w8_auth_acr_test.aln) and [`mvc_w8_oidc_acr_test`](../tests/mvc/mvc_w8_oidc_acr_test.aln) (`--acr --strict-types`, `-O2`, `-O1`; the OIDC suite runs a loopback IdP and needs `ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1`), all wired into `make test-mvc`.
+
 ---
 
-## 12.6 Wave 8 Auto-Generated Admin Console (`mvc.admin`)
+## 12.7 Wave 8 Auto-Generated Admin Console (`mvc.admin`)
 
 `defadmin` turns `defschema` tables into an operator-only console (design: [Wave 8 §5.9](ALIEN-WEB-WAVE8-DESIGN.md#59-part-d2-auto-generated-defmodel-admin-console)). The pure core [`mvc.admin_core`](../lib/mvc/admin_core.aln) (`--caps none --strict-types`, also `--target wasm32`) owns the registry, projection, field allowlist, fixed texts, write planning and keyset cursors; the `--acr` shell [`mvc.admin`](../lib/mvc/admin.aln) owns the macro, the generated controller and the repository calls.
 
