@@ -4055,8 +4055,8 @@ pub fn xa_be_x64_mir_insts_loop(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: V
 
 /// Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 /// Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
-/// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
-/// unlock needs an uncounted frame, which a cold safepoint's save plan would count).
+/// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
+/// calls cold safepoints: their saves use raw slots, so the frame stays uncounted for the `r12`/`r13` unlock.
 // local
 fn xa_be_x64_mir_insts_rev(insts: Val, i: Val, n: Val, vmap: Val, vrep_m: Val, target: Val, all_caller_clobs: Val, nogc_fns: Val, acc: Val, fmask: Val, clo_rev: Val) -> Val {
     if (i >= n) {
@@ -4560,8 +4560,9 @@ fn xa_be_x64_fpx_fresh(prefix: Val, n: Val, fn_: Val) -> Val {
 }
 
 /// Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate.
+/// The result reloads through the buffer address the wrapper returns (`ret`), so no frame address lives across the call.
 // local
-fn xa_be_x64_fpx_scratch(ins: Val, ds: Val, ptr: Val, raw: Val, nm: Val) -> Val {
+fn xa_be_x64_fpx_scratch(ins: Val, ds: Val, ptr: Val, raw: Val, ret: Val, nm: Val) -> Val {
     let op = xa_air_inst_op(ins);
     let args = xa_air_inst_args(ins);
     let w = (op == "v.f16.widen");
@@ -4590,7 +4591,7 @@ fn xa_be_x64_fpx_scratch(ins: Val, ds: Val, ptr: Val, raw: Val, nm: Val) -> Val 
         },
         vec![
             xa_air_mk_inst(
-                None,
+                vec![vec![head(ret), "i64"]],
                 "call.rt",
                 cons(vec![sym("imm-sym"), nm], (if al_truthy(&(w)) { vec![r, nth(1, args)] } else { vec![r] })),
                 None,
@@ -4598,9 +4599,17 @@ fn xa_be_x64_fpx_scratch(ins: Val, ds: Val, ptr: Val, raw: Val, nm: Val) -> Val 
                 vec![vec!["nogc", true]]
             ),
             xa_air_mk_inst(
+                vec![vec![tail(ret), "ptr"]],
+                "l.i64.to.ptr",
+                vec![vec![sym("var"), head(ret)]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(
                 ds,
                 "v.load",
-                vec![vec![sym("imm-type"), ty], p, vec![sym("imm-i"), 0]],
+                vec![vec![sym("imm-type"), ty], vec![sym("var"), tail(ret)], vec![sym("imm-i"), 0]],
                 None,
                 None,
                 None
@@ -4638,7 +4647,7 @@ fn xa_be_x64_fpx_soft_nogc_p(nm: Val) -> Val {
 
 /// Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect.
 // local
-fn xa_be_x64_fpx_cold(ins: Val, ds: Val, ptr: Val, raw: Val) -> Val {
+fn xa_be_x64_fpx_cold(ins: Val, ds: Val, ptr: Val, raw: Val, ret: Val) -> Val {
     let op = xa_air_inst_op(ins);
     let ty = xa_air_v_dst_type(head(ds));
     let packed = xa_air_v_vec_type_p(ty);
@@ -4653,7 +4662,7 @@ fn xa_be_x64_fpx_cold(ins: Val, ds: Val, ptr: Val, raw: Val) -> Val {
         panic!("{}", concat("no x64 FP software helper for ", op))
     };
     if al_truthy(&(packed)) {
-        xa_be_x64_fpx_scratch(ins, ds, ptr, raw, nm)
+        xa_be_x64_fpx_scratch(ins, ds, ptr, raw, ret, nm)
     } else {
         vec![
             xa_air_mk_inst(
@@ -4674,9 +4683,10 @@ fn xa_be_x64_fpx_jump(join: Val, value: Val) -> Val {
     xa_air_mk_term("jump", vec![vec![sym("blk-ref"), join, vec![vec![sym("var"), value]]]], None, None)
 }
 
-/// Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata.
+/// Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. The
+/// guard reads `feature`'s cached flag right before its test, so no call separates them (byte-grounded guard dataflow).
 // local
-fn xa_be_x64_fpx_split(ins: Val, marker: Val, fn_: Val, n: Val, blk: Val, rev: Val, out: Val, flag: Val) -> Val {
+fn xa_be_x64_fpx_split(ins: Val, marker: Val, fn_: Val, n: Val, blk: Val, rev: Val, out: Val, feature: Val) -> Val {
     let r = xa_be_x64_fpx_fresh("w13f_", n, fn_);
     let h = xa_be_x64_fpx_fresh("w13h_", tail(r), fn_);
     let c = xa_be_x64_fpx_fresh("w13c_", tail(h), fn_);
@@ -4685,7 +4695,10 @@ fn xa_be_x64_fpx_split(ins: Val, marker: Val, fn_: Val, n: Val, blk: Val, rev: V
     let cv = xa_be_x64_fpx_fresh("w13cv_", tail(hv), fn_);
     let p = xa_be_x64_fpx_fresh("w13p_", tail(cv), fn_);
     let raw = xa_be_x64_fpx_fresh("w13raw_", tail(p), fn_);
-    let n1 = tail(raw);
+    let g = xa_be_x64_fpx_fresh("w13g_", tail(raw), fn_);
+    let q = xa_be_x64_fpx_fresh("w13q_", tail(g), fn_);
+    let qp = xa_be_x64_fpx_fresh("w13qp_", tail(q), fn_);
+    let n1 = tail(qp);
     let ds = xa_air_inst_dsts(ins);
     let ty = xa_air_v_dst_type(head(ds));
     let ha = vec![vec![head(hv), ty]];
@@ -4695,7 +4708,7 @@ fn xa_be_x64_fpx_split(ins: Val, marker: Val, fn_: Val, n: Val, blk: Val, rev: V
     let test = xa_air_mk_inst(
         vec![vec![head(r), "b1"]],
         "l.ne",
-        vec![vec![sym("var"), flag], vec![sym("imm-i"), 0]],
+        vec![vec![sym("var"), head(g)], vec![sym("imm-i"), 0]],
         None,
         None,
         None
@@ -4714,7 +4727,7 @@ fn xa_be_x64_fpx_split(ins: Val, marker: Val, fn_: Val, n: Val, blk: Val, rev: V
         -1,
         xa_air_blk_name(blk),
         xa_air_blk_params(blk),
-        xa_air_list_to_vec(reverse(cons(test, rev))),
+        xa_air_list_to_vec(reverse(cons(test, cons(xa_be_x64_fpx_read(head(g), feature), rev)))),
         tm,
         attrs
     );
@@ -4730,7 +4743,7 @@ fn xa_be_x64_fpx_split(ins: Val, marker: Val, fn_: Val, n: Val, blk: Val, rev: V
         -1,
         head(c),
         None,
-        xa_air_list_to_vec(xa_be_x64_fpx_cold(ins, ca, head(p), head(raw))),
+        xa_air_list_to_vec(xa_be_x64_fpx_cold(ins, ca, head(p), head(raw), cons(head(q), head(qp)))),
         xa_be_x64_fpx_jump(head(j), head(cv)),
         vec!["cold"]
     );
@@ -4745,11 +4758,11 @@ fn xa_be_x64_fpx_split(ins: Val, marker: Val, fn_: Val, n: Val, blk: Val, rev: V
     vec![join, n1, cons(cold, cons(hot, cons(entry, out)))]
 }
 
-/// Scalarize sub-128-bit FP vectors through a padded frame slot, exposing each fused lane to legalization.
+/// Scalarize sub-128-bit FP vectors, exposing each fused lane to legalization: `(vec n lane-insts stores)`, reversed.
 // local
-fn xa_be_x64_fpx_lanes(ins: Val, fn_: Val, lane: Val, ety: Val, nb: Val, p: Val, n: Val, rev: Val) -> Val {
+fn xa_be_x64_fpx_lanes(ins: Val, fn_: Val, lane: Val, ety: Val, nb: Val, p: Val, n: Val, rev: Val, stores: Val) -> Val {
     if (al_wrap((lane * nb)) >= xa_be_x64_fpx_width(ins)) {
-        cons(n, rev)
+        vec![n, rev, stores]
     } else {
         let a = xa_be_x64_fpx_fresh("w13a_", n, fn_);
         let b = xa_be_x64_fpx_fresh("w13b_", tail(a), fn_);
@@ -4778,11 +4791,12 @@ fn xa_be_x64_fpx_lanes(ins: Val, fn_: Val, lane: Val, ety: Val, nb: Val, p: Val,
             None,
             None
         );
-        xa_be_x64_fpx_lanes(ins, fn_, al_wrap((lane + 1)), ety, nb, p, tail(r), cons(s, cons(f, cons(ic, cons(ib, cons(ia, rev))))))
+        xa_be_x64_fpx_lanes(ins, fn_, al_wrap((lane + 1)), ety, nb, p, tail(r), cons(f, cons(ic, cons(ib, cons(ia, rev)))), cons(s, stores))
     }
 }
 
-/// Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result.
+/// Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. The slot
+/// is taken after every lane is fused, so its address never lives across a lane's software fallback call.
 // local
 fn xa_be_x64_fpx_scalarize(ins: Val, fn_: Val, n: Val) -> Val {
     let ds = xa_air_inst_dsts(ins);
@@ -4798,7 +4812,7 @@ fn xa_be_x64_fpx_scalarize(ins: Val, fn_: Val, n: Val) -> Val {
         None,
         None
     );
-    let r = xa_be_x64_fpx_lanes(ins, fn_, 0, ety, (if (ety == "f32") { 4 } else { 8 }), v, tail(p), vec![alloc]);
+    let r = xa_be_x64_fpx_lanes(ins, fn_, 0, ety, (if (ety == "f32") { 4 } else { 8 }), v, tail(p), None, None);
     let ld = xa_air_mk_inst(
         ds,
         "v.load",
@@ -4807,7 +4821,10 @@ fn xa_be_x64_fpx_scalarize(ins: Val, fn_: Val, n: Val) -> Val {
         None,
         None
     );
-    cons(head(r), reverse(cons(ld, tail(r))))
+    cons(
+        al_at(r, 0),
+        xa_append_fast(reverse(al_at(r, 1)), cons(alloc, xa_append_fast(reverse(al_at(r, 2)), vec![ld])))
+    )
 }
 
 /// Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
@@ -5197,16 +5214,16 @@ pub fn xa_be_x64_fpx_preconds(rt_mod: Val) -> Val {
     p
 }
 
-/// Rebuild split blocks in original order, keeping one shared SSA load per dispatch feature per function.
+/// Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 // local
-fn xa_be_x64_fpx_rewrite_blocks(bs: Val, b: Val, fn_: Val, flags: Val, n: Val, start: Val, rev: Val) -> Val {
+fn xa_be_x64_fpx_rewrite_blocks(bs: Val, b: Val, fn_: Val, flags: Val, n: Val, rev: Val) -> Val {
     if (b >= xa_air_v_nblks(bs)) {
         xa_air_list_to_vec(reverse(rev))
     } else {
         let blk = xa_air_v_blk_at(bs, b);
         let is = xa_air_blk_insts(blk);
-        let r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is), fn_, blk, flags, n, (if (b == 0) { start } else { None }), rev);
-        xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn_, flags, al_at(r, 0), None, al_at(r, 1))
+        let r = xa_be_x64_fpx_rewrite(xa_be_x64_vec_to_list(is), fn_, blk, flags, n, None, rev);
+        xa_be_x64_fpx_rewrite_blocks(bs, al_wrap((b + 1)), fn_, flags, al_at(r, 0), al_at(r, 1))
     }
 }
 
@@ -5277,13 +5294,9 @@ pub fn xa_be_x64_legalize_fpx(orig: Val, p: Val, runtime: Val) -> Val {
     if (mask == 0) {
         marked
     } else {
-        let f = xa_be_x64_fpx_fresh("w13fma_", 0, fn_);
-        let h = xa_be_x64_fpx_fresh("w13f16_", 0, fn_);
-        let start = (if ((mask & 1) == 0) { None } else { vec![xa_be_x64_fpx_read(head(f), "avx2-fma")] });
-        let reads = (if ((mask & 2) == 0) { start } else { cons(xa_be_x64_fpx_read(head(h), "f16c"), start) });
         xa_air_opt_rebuild_fn(
             marked,
-            xa_be_x64_fpx_rewrite_blocks(bs, 0, fn_, vec![head(f), head(h)], 1, reads, None)
+            xa_be_x64_fpx_rewrite_blocks(bs, 0, fn_, vec!["avx2-fma", "f16c"], 1, None)
         )
     }
 }
@@ -5355,9 +5368,9 @@ fn xa_be_x64_sdot_save(xs: Val, off: Val, store_p: Val, st: Val) -> Val {
     }
 }
 
-/// Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel.
-// local
-fn xa_be_x64_sdot_temp(avoid: Val) -> Val {
+/// Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
+/// the FP16 narrowing in src/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
+pub fn xa_be_x64_sdot_temp(avoid: Val) -> Val {
     xa_be_x64_pick_temp_loop(vec![15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13], avoid)
 }
 

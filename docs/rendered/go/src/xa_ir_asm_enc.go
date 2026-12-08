@@ -2263,8 +2263,8 @@ func xaPass1Loop(insts any, pos any, vbase any, tbl any) any {
 }
 
 // Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
-// position and label table, returning `(numeric-insts size . labels)` for pass 2.
-// local
+// position and label table, returning `(numeric-insts size . labels)` for pass 2. Public: src/xa_comp_mod_mir.aln
+// sizes its data the same way, so a per-module XAO build must link it.
 func xaPass1Data(insts any, pos any, vbase any, tbl any) any {
 	p1 := xaPass1Loop(insts, pos, vbase, tbl)
 	if (p1 == nil) {
