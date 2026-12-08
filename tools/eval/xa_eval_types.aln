@@ -1781,6 +1781,20 @@
       (let ((cur (get-or smap '__all_tparams (map))))
         (put smap '__all_tparams (xae-tparam-set vtps cur))))))
 
+;; The implicit type-parameter scope of a definition without a generic header: every generic struct and ADT parameter
+;; (`__all_tparams`) except a name the program also declares as a nullary type (struct, ADT, newtype or alias), which
+;; keeps its declared meaning outside its own header, as in the compiler (`xa-all-tparams-type-p`).
+(def xae-implicit-tpset ((smap xae-sym-map)) -> xae-str-set
+  (let ((all (get-or smap '__all_tparams (map))))
+    (xae-implicit-tpset-loop (map-keys all) smap all)))
+
+;; Removes from `acc` each name of `ks` that `smap` declares as a nullary type.
+(def xae-implicit-tpset-loop (ks (smap xae-sym-map) (acc xae-str-set)) -> xae-str-set
+  (cond
+    ((null ks) acc)
+    ((equal (get smap (sym (cat "__typ_decl:" (car ks)))) 0) (xae-implicit-tpset-loop (cdr ks) smap (del acc (car ks))))
+    (t (xae-implicit-tpset-loop (cdr ks) smap acc))))
+
 ;; Builds a lookup set map from a list of keys to erase generic type parameters during normalization.
 (def (xae-tparam-set k) ((tps (list k)) (acc (map k bool))) -> (map k bool)
   (if (null tps) acc (xae-tparam-set (cdr tps) (put acc (car tps) t))))

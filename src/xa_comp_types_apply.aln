@@ -350,10 +350,11 @@
 (def xa-gtyp-tmap-names (tmap)
   (if (null tmap) nil (map-keys tmap)))
 
-;; The type-parameter names a polymorphic function's signature may use: module-wide data/struct parameters plus its
-;; own explicit `(def (name tp ...) ...)` parameters.
-(def xa-gtyp-fn-tparam-set (fn st0)
-  (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) (xa-sb-get-val " ?all_tparams" st0)))
+;; Fresh variables for the type parameters a polymorphic function's signature `raw` mentions: its own explicit
+;; `(def (name tp ...) ...)` parameters, then the module-wide data/struct parameters no declared nullary type shadows.
+(def xa-gtyp-fn-tparam-tmap (fn raw st0)
+  (let ((fr (xa-gtyp-fresh-tmap-loop (list raw) (xa-str-list-to-avl (xa-sb-get-val (cat " ?gfntp:" fn) st0) nil) nil 0 nil)))
+    (car (xa-gtyp-fresh-tmap-loop (list raw) (xa-sb-get-val " ?all_tparams" st0) (car fr) (cdr fr) st0))))
 
 ;; Probes a polymorphic body's result with selected parameters overridden to bottom, reusing its mutability facts. The
 ;; probe's substitution carries `" ?probe"`: it only computes bottom flags, so bottom sink checks stay off there.
@@ -454,8 +455,7 @@
                (t nil))))
       (if (or (null ghit) (null raw) (null (nth 3 (get funs fn))))
         (xa-gtyp-flag-cands-idx (cdr names) funs st0 gidx grtbl decl acc)
-        (let* ((alltp (xa-gtyp-fn-tparam-set fn st0))
-               (qs (xa-gtyp-tmap-names (car (xa-gtyp-fresh-tmap-loop (list raw) alltp nil 0))))
+        (let* ((qs (xa-gtyp-tmap-names (xa-gtyp-fn-tparam-tmap fn raw st0)))
                (c (if (null qs)
                     nil
                     (let* ((tm (xa-gtyp-marker-tmap qs nil))
@@ -561,7 +561,7 @@
                (alltp (vec-ref spec 6))
                (st0 (vec-ref spec 11))
                (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
-               (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+               (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
                (tmap1 (car fr))
                (dyn1 (cons (car dyn) (cdr fr)))
                (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
@@ -598,7 +598,7 @@
            (dm (xa-gtyp-deref (car ms) (car dyn)))
            (av (list dm))
            (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
-           (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+           (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
            (tmap1 (car fr))
            (dyn1 (cons (car dyn) (cdr fr)))
            (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
@@ -859,7 +859,7 @@
              (fneff (xa-sb-get-val (cat " ?gfneff:" hn) st0))
              (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
              (alltp (xa-sb-get-val " ?all_tparams" st0))
-             (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+             (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
              (tmap1 (car fr))
              (dyn1 (cons (car dyn) (cdr fr)))
              (iptypes0 (xa-gtyp-raw-list rawps tmap1 st0 nil))
