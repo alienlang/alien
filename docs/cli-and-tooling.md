@@ -59,7 +59,7 @@ If you already have a native `build/alien-compiler` (or set `BOOTSTRAP_BIN=/path
 | `make test-mvc` | Runs the AlienMVC core, full-stack, and `alien-mvc` CLI test suites (`tests/mvc/`). |
 | `make ml-runtime` | Builds the native Alien-ML host-device runtime (`alien-ml-rt` and `libalien_ml_rt.so`). |
 | `make alien-serve` | Builds the standalone ACR OpenAI-compatible ML serving binary (`build/alien-serve` from `tools/ml/alien_serve.aln`). |
-| `make ptx-check` | Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify_ptx_repro.py` and `audit_all_ptx_sass.py --fail-on-spill`). |
+| `make ptx-check` | Runs the optional CUDA PTX reproducibility and SASS register-spill audit (`verify-ptx-repro.aln` and `audit-all-ptx-sass.aln --fail-on-spill`). |
 | `make test-ml-vulkan` | Runs the Alien-ML Vulkan compute and runtime tests (`m13_vulkan_ml_test.aln`, `p8_vulkan_rt_test.aln`). |
 | `make test-acr` | Runs the [656-check strict x86-64 ACR suite](../tests/acr/run-acr-tests.aln), including green-actor scheduling, supervision, structured parallelism, HTTP/SSE, UDP/IPv6/DNS, non-blocking I/O, distributed nodes, TLS 1.3/HTTPS, WebSockets, gRPC/H2/QUIC, QoS, hot reload, stock parity, fail-closed CLI rejections, and scale. |
 | `make test-acr-a64` | Runs the [169-check AArch64 ACR suite](../tests/acr/run-acr-a64-tests.aln). The runner finds `qemu-aarch64` in `/usr/bin`, `/bin`, `/usr/local/bin`, then `PATH`; override with `make test-acr-a64 QEMU_AARCH64=<path>` (or `--qemu <path>`). |
