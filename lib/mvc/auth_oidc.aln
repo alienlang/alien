@@ -51,16 +51,28 @@
   (def- endpoint-ok-p ((pol whc/SsrfPolicy) (url str)) -> bool
     (match (whc/webhook-validate-url pol url) ((res/Ok _) t) ((res/Err _) nil)))
 
+  ;; True iff alg is one of the asymmetric JWKS signing algorithms accepted by web.oidc (never "none" or HMAC).
+  (def- asymmetric-alg-p ((alg str)) -> bool
+    (or (equal alg "RS256") (equal alg "RS384") (equal alg "RS512") (equal alg "PS256") (equal alg "PS384")
+        (equal alg "PS512") (equal alg "ES256") (equal alg "ES384") (equal alg "ES512") (equal alg "EdDSA")))
+
+  ;; True iff every algorithm in algs is an approved asymmetric JWKS algorithm.
+  (def- algs-ok-p ((algs (list str))) -> bool
+    (or (null algs) (and (asymmetric-alg-p (car algs)) (algs-ok-p (cdr algs)))))
+
   ;; Boot validation of one provider (nil when acceptable): id, exact per-provider redirect_uri, endpoints, algs.
   (def oidc-provider-error ((p OidcProvider) (origin str) (pol whc/SsrfPolicy)) -> (? str)
-    (let ((d (oidcprovider-disc p)) (id (oidcprovider-id p)))
+    (let ((d (oidcprovider-disc p)) (id (oidcprovider-id p)) (algs (oidcprovider-allowed-algs p)))
       (cond
         ((not (oidc-provider-id-ok-p id)) "oidc: provider id must match ^[a-z0-9_]{1,16}$")
         ((not (equal (oidc/oidcclientcfg-redirect-uri (oidcprovider-client p)) (cat origin "/auth/oidc/" id "/callback")))
          "oidc: redirect_uri must be <origin>/auth/oidc/<id>/callback")
+        ((not (endpoint-ok-p pol (oidc/oidcdiscovery-authorization-endpoint d)))
+         "oidc: authorization_endpoint refused by the SSRF policy")
         ((not (endpoint-ok-p pol (oidc/oidcdiscovery-token-endpoint d))) "oidc: token_endpoint refused by the SSRF policy")
         ((not (endpoint-ok-p pol (oidc/oidcdiscovery-jwks-uri d))) "oidc: jwks_uri refused by the SSRF policy")
-        ((null (oidcprovider-allowed-algs p)) "oidc: allowed-algs must be non-empty")
+        ((null algs) "oidc: allowed-algs must be non-empty")
+        ((not (algs-ok-p algs)) "oidc: allowed-algs must contain only asymmetric JWKS algorithms")
         (t nil))))
 
   ;; Provider with id, or nil.
