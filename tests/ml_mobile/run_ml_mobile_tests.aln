@@ -30,8 +30,9 @@
      (list (list "unit lists") (list "shipped-object audit") (list "isa audit") (list "x86-64 fma audit") (list "wasm32")
            (list "footprint") (list "fp environment") (list "dispatch") (list "guard") (list "decoded") (list "kernel builds:")))
     ((equal id "format")
-     (list (list "format expectations") (list "format checkers clang" "agree clang-o2") (list "format checkers gcc" "agree gcc-o2")
-           (list "trapping ubsan") (list "aarch64") (list "format:")))
+     (list (list "format expectations") (list "format constants") (list "format golden package") (list "format packer")
+           (list "format checkers clang" "agree clang-o2") (list "format checkers gcc" "agree gcc-o2") (list "trapping ubsan")
+           (list "asan+ubsan") (list "aarch64") (list "wasm32") (list "mutation self-check") (list "format:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.

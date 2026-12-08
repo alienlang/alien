@@ -38,7 +38,7 @@ static int check_header(const uint8_t *p, uint64_t observed, int wasm32, ampk_di
     uint32_t i = 0;
     while (i < AMPK_H_PACKER_BYTES && p[AMPK_H_PACKER + i] != 0) {
         uint8_t c = p[AMPK_H_PACKER + i];
-        if (c < 0x20 || c > 0x7E) return reject(d, AMPK_CHK_PACKER_ID, AMPK_H_PACKER + i);
+        if (c > 0x7F) return reject(d, AMPK_CHK_PACKER_ID, AMPK_H_PACKER + i);
         i++;
     }
     if (!all_zero(p + AMPK_H_PACKER + i, AMPK_H_PACKER_BYTES - i)) return reject(d, AMPK_CHK_PACKER_ID, AMPK_H_PACKER + i);
@@ -63,17 +63,19 @@ static int check_slots(const uint8_t *p, ampk_prefix_info *pi, ampk_diag *d) {
         sec->size = ampk_le64(s + AMPK_S_SIZE);
         sec->align = ampk_le32(s + AMPK_S_ALIGN);
         int known = sec->kind >= AMPK_SEC_META && sec->kind <= AMPK_SEC_TOKENIZER;
+        int required = sec->kind >= AMPK_SEC_META && sec->kind <= AMPK_SEC_MEMPLAN;
         if (ampk_le32(s + AMPK_S_RESERVED) != 0) return reject(d, AMPK_CHK_SLOT_RESERVED, i);
-        if ((sec->flags & ~AMPK_SEC_FLAG_OPTIONAL) != 0 || (known && sec->flags != 0)) return reject(d, AMPK_CHK_SLOT_FLAGS, i);
+        if ((sec->flags & ~AMPK_SEC_FLAG_OPTIONAL) != 0 || (required && sec->flags != 0)) return reject(d, AMPK_CHK_SLOT_FLAGS, i);
         if (sec->align < AMPK_ALIGN_MIN || sec->align > AMPK_ALIGN_MAX ||
             (sec->kind == AMPK_SEC_META && sec->align > 7) || (sec->kind == AMPK_SEC_WEIGHTS && sec->align != 16)) {
             return reject(d, AMPK_CHK_SLOT_ALIGN, i);
         }
-        if (!known && (sec->flags & AMPK_SEC_FLAG_OPTIONAL) == 0) return reject(d, AMPK_CHK_KIND_UNKNOWN, i);
-        if (known) {
-            if (pi->idx[sec->kind] >= 0) return reject(d, AMPK_CHK_KIND_DUPLICATE, i);
-            pi->idx[sec->kind] = (int)i;
+        /* Kind 0 marks an unused slot and is never a section; another unknown kind needs the optional flag. */
+        if (sec->kind == 0 || (!known && (sec->flags & AMPK_SEC_FLAG_OPTIONAL) == 0)) return reject(d, AMPK_CHK_KIND_UNKNOWN, i);
+        for (uint32_t j = 0; j < i; j++) {
+            if (pi->sec[j].kind == sec->kind) return reject(d, AMPK_CHK_KIND_DUPLICATE, i); /* every kind at most once */
         }
+        if (known) pi->idx[sec->kind] = (int)i;
     }
     for (uint32_t k = AMPK_SEC_META; k <= AMPK_SEC_MEMPLAN; k++) {
         if (pi->idx[k] < 0) return reject(d, AMPK_CHK_KIND_MISSING, k);
@@ -321,18 +323,21 @@ static void tensor_sizes(uint32_t dt, uint32_t layout, uint64_t d0, uint64_t row
     }
 }
 
-/* The span table: 16 KiB multiples, sizes in 1..1 GiB, in order and disjoint, inside WEIGHTS. */
+/* The span table divides WEIGHTS (Section 4.3): spans are 16 KiB multiples of 1..1 GiB, the first at offset 0 and
+ * each next one at the previous end (so every span starts on a 16 KiB boundary), inside WEIGHTS, and the tail
+ * after the last span (the padding that makes the WEIGHTS size a multiple of 64 KiB) is shorter than 64 KiB. */
 static int check_spans(const uint8_t *sec, uint32_t ntensors, uint32_t nspans, uint64_t wsize, ampk_diag *d) {
     uint64_t prev_end = 0;
     for (uint32_t i = 0; i < nspans; i++) {
         const uint8_t *e = sec + AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * ntensors + (uint64_t)AMPK_SPAN_ENTRY * i;
         uint64_t off = ampk_le64(e), size = ampk_le64(e + 8);
-        if (off % AMPK_SPAN_ALIGN != 0 || size % AMPK_SPAN_ALIGN != 0 || size == 0 || size > AMPK_SPAN_SIZE_MAX ||
-            size > wsize || off > wsize - size || off < prev_end) {
+        if (size % AMPK_SPAN_ALIGN != 0 || size == 0 || size > AMPK_SPAN_SIZE_MAX ||
+            size > wsize || off > wsize - size || off != prev_end) {
             return reject(d, AMPK_CHK_SPAN_TABLE, i);
         }
         prev_end = off + size;
     }
+    if (wsize - prev_end >= 65536u) return reject(d, AMPK_CHK_SPAN_TABLE, nspans);
     return AMPK_OK;
 }
 
@@ -359,7 +364,7 @@ static int check_tensor(const uint8_t *sec, uint32_t i, uint32_t nt, uint32_t ns
         if (k > 0) rows = mul48(rows, dim);
     }
     uint64_t d0 = ampk_le32(e + 16), want_q, want_s;
-    if (rows == UINT64_MAX || mul48(rows, d0) == UINT64_MAX) return reject(d, AMPK_CHK_TENSOR_DIMS, i);
+    if (mul48(rows, d0) == UINT64_MAX) return reject(d, AMPK_CHK_TENSOR_DIMS, i); /* rows at 2^48 or more too */
     tensor_sizes(dt, layout, d0, rows, &want_q, &want_s);
     if (want_q == UINT64_MAX || want_s == UINT64_MAX || qsize != want_q || ssize != want_s ||
         (want_s == 0 && soff != 0)) {
@@ -372,13 +377,17 @@ static int check_tensor(const uint8_t *sec, uint32_t i, uint32_t nt, uint32_t ns
     if (!inside(qoff, qsize, s_off, s_size) || (ssize != 0 && !inside(soff, ssize, s_off, s_size))) {
         return reject(d, AMPK_CHK_TENSOR_SPAN, i);
     }
+    /* A tensor's two arrays are separate (Section 4.3): nonempty ranges must not overlap. */
+    if (ssize != 0 && qoff < soff + ssize && soff < qoff + qsize) return reject(d, AMPK_CHK_TENSOR_OVERLAP, i);
     return AMPK_OK;
 }
 
 int ampk_validate_tensors(const uint8_t *sec, uint64_t len, const ampk_prefix_info *pi, ampk_diag *d) {
     d->check = AMPK_CHK_OK;
     d->where = 0;
-    if (len < AMPK_TENSORS_HEADER) return reject(d, AMPK_CHK_TENSORS_LENGTH, 0);
+    if (len != pi->sec[pi->idx[AMPK_SEC_TENSORS]].size || len < AMPK_TENSORS_HEADER) {
+        return reject(d, AMPK_CHK_TENSORS_LENGTH, 0);
+    }
     uint32_t nt = ampk_le32(sec), ns = ampk_le32(sec + 4);
     if (nt < 1 || nt > AMPK_TENSOR_COUNT_MAX || ns < 1 || ns > AMPK_SPAN_COUNT_MAX ||
         len != AMPK_TENSORS_HEADER + (uint64_t)AMPK_TENSOR_ENTRY * nt + (uint64_t)AMPK_SPAN_ENTRY * ns) {
