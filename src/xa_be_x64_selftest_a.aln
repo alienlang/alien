@@ -392,7 +392,8 @@
             'far (nth 0 far)))))
 
 ;; Regression checks for the AIR SIMD backend fixes: memory-staged v.or/v.widen/v.extract, vfmadd213 aliasing,
-;; the post-emission opcode range, and fail-closed 256-bit function boundaries and operands. Returns t or failures.
+;; the post-emission opcode range, fail-closed 256-bit function boundaries and operands, and the AVX2 dual-width loop
+;; lowering (xa-be-x64-avx2-dual-selftest). Returns t or failures.
 (def xa-be-x64-simd-selftest ()
   (let* ((pos-src
            "(air-module simd_pos (attrs privileged)
@@ -498,7 +499,7 @@
              (cons (if (and (xa-be-a64-v-wide-ty-p v4) (not (xa-be-a64-v-wide-ty-p v2))) nil (list 'a64-wide)))
              (cons (if (and (equal lg-ir (list (list 2 0 5 -64))) (equal sg-ir (list (list 3 5 -48 2)))) nil
                      (list 'gpr-slot-moves lg-ir sg-ir)))))
-         (bad (xa-be-x64-simd-st-nonnil fails nil)))
+         (bad (xa-be-x64-simd-st-nonnil (append fails (xa-be-x64-avx2-dual-selftest)) nil)))
     (if (null bad) t bad)))
 
 ;; Collects the non-nil entries of a failure list.

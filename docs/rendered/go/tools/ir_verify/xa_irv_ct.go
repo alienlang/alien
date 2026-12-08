@@ -1617,7 +1617,8 @@ func xcbStepSimd(c XaiCfgMap, st any, ins any, idx int64) any {
 			(op == 167) ||
 			(op == 173) ||
 			(op == 112) ||
-			(op == 133)) {
+			(op == 133) ||
+			(op == 214)) {
 			return []any{xcbReg(st, alWrap((16 + nth(2, ins))))}
 		} else if alTruthy(xcbFmaP(op)) {
 			return []any{
@@ -1699,6 +1700,9 @@ func xcbSimdFloatP(op int64) bool {
 			203,
 			208,
 			209,
+			212,
+			213,
+			214,
 			184,
 			185,
 		},
@@ -1721,7 +1725,7 @@ func xcbSimdThreeP(op int64) bool {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176},
+		[]any{108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213},
 	)
 }
 

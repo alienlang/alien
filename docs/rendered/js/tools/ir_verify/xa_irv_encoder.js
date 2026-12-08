@@ -507,8 +507,19 @@ function xavGenR5Ops(ccs, a0) {
   const __th_34 = xavGenCross(174n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_33);
   const __th_35 = xavGenCross(175n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_34);
   const __th_36 = xavGenCross(176n, [[0n, 8n, 15n], [0n, 7n, 12n], [0n, 8n, 15n]], __th_35);
-  const __th_37 = xavGenCross(177n, [regs16], __th_36);
-  return xavGenCross(178n, [regs16], __th_37);
+  const __th_37 = xavGenCross(212n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_36);
+  const __th_38 = xavGenCross(213n, [[0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n], [0n, 7n, 8n, 15n]], __th_37);
+  const __th_39 = xavGenRrOps([214n], [
+    cons(0n, 1n),
+    cons(0n, 7n),
+    cons(7n, 8n),
+    cons(8n, 12n),
+    cons(12n, 15n),
+    cons(15n, 0n),
+    cons(9n, 9n)
+  ], __th_38);
+  const __th_40 = xavGenCross(177n, [regs16], __th_39);
+  return xavGenCross(178n, [regs16], __th_40);
 }
 
 /**

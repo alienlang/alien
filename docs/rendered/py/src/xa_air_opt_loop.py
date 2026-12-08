@@ -2515,8 +2515,8 @@ def xa_air_opt_loop_wdisp_names(blocks, b: int, nb: int, m):
     else:
         return xa_air_opt_loop_wdisp_names(blocks, al_wrap((b + 1)), nb, m)
 
-# True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read or
-# the ownership probe), so it can go once nothing uses that result.
+# True when instruction `ins` only computes its result (a pure op, a comparison, a load, a thread-context read, the
+# ownership probe or a CPU-feature query), so it can go once nothing uses that result.
 def xa_air_opt_loop_dead_op_p(ins):
     op = xa_air_opt_licm_opstr(xa_air_inst_op(ins))
     k = xa_air_opt_licm_op_class(op)
@@ -2527,28 +2527,31 @@ def xa_air_opt_loop_dead_op_p(ins):
             (
                 al_eq(k, sym("tc-load")) or
                 (
-                    al_equal(op, "l.eq") or
+                    al_equal(op, "l.cpu.has") or
                     (
-                        al_equal(op, "l.ne") or
+                        al_equal(op, "l.eq") or
                         (
-                            al_equal(op, "l.lt") or
+                            al_equal(op, "l.ne") or
                             (
-                                al_equal(op, "l.le") or
+                                al_equal(op, "l.lt") or
                                 (
-                                    al_equal(op, "l.gt") or
+                                    al_equal(op, "l.le") or
                                     (
-                                        al_equal(op, "l.ge") or
+                                        al_equal(op, "l.gt") or
                                         (
-                                            al_equal(op, "l.ult") or
+                                            al_equal(op, "l.ge") or
                                             (
-                                                al_equal(op, "l.ule") or
+                                                al_equal(op, "l.ult") or
                                                 (
-                                                    al_equal(op, "l.ugt") or
+                                                    al_equal(op, "l.ule") or
                                                     (
-                                                        al_equal(op, "l.uge") or
+                                                        al_equal(op, "l.ugt") or
                                                         (
-                                                            al_equal(op, "call.rt") and
-                                                            al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_w1d_vec_writable")
+                                                            al_equal(op, "l.uge") or
+                                                            (
+                                                                al_equal(op, "call.rt") and
+                                                                al_equal(xa_air_v_callee_name(xa_air_inst_args(ins)), "rt_w1d_vec_writable")
+                                                            )
                                                         )
                                                     )
                                                 )
@@ -3583,7 +3586,11 @@ def xa_air_opt_loop_selftest():
                     "loop-affine-rev-bce"
                 ),
                 xa_air_opt_licm_st_check(
-                    al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub"), 1)),
+                    (
+                        xa_air_opt_lv_st_dual_ok(m, "lp_fsub", 2, 1)
+                        if al_num_eq(xa_air_opt_loop_st_n(m, "lp_fsub", "v.sub"), 2)
+                        else None
+                    ),
                     "loop-vec-fsub"
                 ),
                 xa_air_opt_licm_st_check(

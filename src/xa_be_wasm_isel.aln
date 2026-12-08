@@ -2549,10 +2549,12 @@
          (a2 (if back (xa-obj-wasm-end (car r)) (car r))))
     (cons (xa-obj-wasm-unreachable a2) (cdr r))))
 
-;; Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+;; Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Every dual-width
+;; AVX2 select first goes to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: SIMD128 has no 256-bit vectors); under
 ;; --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
-(def xa-be-wasm-compile-fn (fn0 dm flm rt-p mc)
+(def xa-be-wasm-compile-fn (fn00 dm flm rt-p mc)
   (let* ((ns (xa-be-wasm-o mc "no-simd"))
+         (fn0 (xa-air-opt-lv-avx2-strip-fn fn00))
          (fn (if ns (xa-be-wasm-nosimd-fn fn0) fn0))
          (nm (xa-air-fn-name fn))
          (pv (xa-be-wasm-param-vts (xa-air-fn-params fn) nil))

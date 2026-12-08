@@ -1451,7 +1451,8 @@ def xaire_simd_reduce_loop(rop: str, ety: str, elems: XaaeAnyList, acc: Any):
         )))))))
         return xaire_simd_reduce_loop(rop, ety, tail(elems), nxt)
 
-# Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+# Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+# sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 def xaire_cpu_has_p(feat: str) -> bool:
     f = string_downcase(feat)
     return (
@@ -1459,14 +1460,17 @@ def xaire_cpu_has_p(feat: str) -> bool:
         (
             al_equal(f, "fma") or
             (
-                al_equal(f, "sse2") or
+                al_equal(f, "avx2-fma") or
                 (
-                    al_equal(f, "sse4.2") or
+                    al_equal(f, "sse2") or
                     (
-                        al_equal(f, "lzcnt") or
+                        al_equal(f, "sse4.2") or
                         (
-                            al_equal(f, "tzcnt") or
-                            (al_equal(f, "popcnt") or (al_equal(f, "bmi1") or al_equal(f, "bmi2")))
+                            al_equal(f, "lzcnt") or
+                            (
+                                al_equal(f, "tzcnt") or
+                                (al_equal(f, "popcnt") or (al_equal(f, "bmi1") or al_equal(f, "bmi2")))
+                            )
                         )
                     )
                 )

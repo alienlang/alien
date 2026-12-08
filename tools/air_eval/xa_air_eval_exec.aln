@@ -1055,10 +1055,11 @@
                   (xaire-int-wrap (+ acc x) (xaire-type-bits ety)))))))
       (xaire-simd-reduce-loop rop ety (cdr elems) nxt))))
 
-;; Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+;; Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+;; sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 (def xaire-cpu-has-p ((feat str)) -> bool
   (let ((f (string-downcase feat)))
-    (or (equal f "avx2") (equal f "fma") (equal f "sse2") (equal f "sse4.2")
+    (or (equal f "avx2") (equal f "fma") (equal f "avx2-fma") (equal f "sse2") (equal f "sse4.2")
         (equal f "lzcnt") (equal f "tzcnt") (equal f "popcnt") (equal f "bmi1")
         (equal f "bmi2"))))
 

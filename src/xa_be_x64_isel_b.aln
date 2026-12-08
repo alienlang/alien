@@ -399,7 +399,9 @@
                 (xa-be-x64-emit (list 2 3 5 tmp0)))))
     (xa-be-x64-store-gpr d0-xloc 11 st3)))
 
-;; Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt).
+;; Lower l.cpu.has for named x86-64 ISA features (sse2, sse4.2, popcnt, fma, avx2, bmi1/tzcnt, bmi2, lzcnt) by CPUID,
+;; and `avx2-fma` (the vectorizer's 256-bit arm select) as one load of the cached startup flag `rt_has_avx2_fma` (AVX2 +
+;; FMA + OS-enabled YMM state, see m4b_detect_cpu_features), which clobbers no register beyond the destination.
 (def xa-be-x64-emit-cpu-has (d0-xloc args fr st)
   (let* ((a0 (if (pairp args) (car args) nil))
          (raw (if (and (not (null a0)) (stringp (xa-air-v-op-arg1 a0)))
@@ -407,6 +409,10 @@
                 ""))
          (dg (xa-be-x64-op-gpr-id d0-xloc)))
     (cond
+      ((equal raw "avx2-fma")
+       (if (fx>= dg 0)
+         (xa-be-x64-emit (list 16 dg "rt_has_avx2_fma") st)
+         (->> st (xa-be-x64-emit (list 16 11 "rt_has_avx2_fma")) (xa-be-x64-store-gpr d0-xloc 11))))
       ((equal raw "sse2") (xa-be-x64-emit-cpuid-bit 1 0 2 67108864 nil d0-xloc fr st))
       ((equal raw "sse4.2") (xa-be-x64-emit-cpuid-bit 1 0 1 1048576 nil d0-xloc fr st))
       ((equal raw "popcnt") (xa-be-x64-emit-cpuid-bit 1 0 1 8388608 nil d0-xloc fr st))
@@ -1518,8 +1524,10 @@
      (cond
        ((equal opstr "v.add")
         (cond ((equal ety "f64") 108) ((equal ety "f32") 123) ((equal ety "i32") 129) ((equal ety "i64") 172) (t nil)))
+       ((equal opstr "v.sub") (if (equal ety "f64") 212 nil))
        ((equal opstr "v.mul")
         (cond ((equal ety "f64") 109) ((equal ety "f32") 124) ((equal ety "i32") 130) (t nil)))
+       ((equal opstr "v.div") (if (equal ety "f64") 213 nil))
        ((equal opstr "v.cmpeq") (cond ((equal ety "i8") 131) ((equal ety "f64") 'vcmpeqpd) (t nil)))
        ((equal opstr "v.cmpgt") (cond ((equal ety "i8") 'vpcmpgtb) ((equal ety "i32") 'vpcmpgtd) ((equal ety "f64") 'vcmpgtpd) (t nil)))
        ((equal opstr "v.or") 174)
@@ -1610,12 +1618,21 @@
          (t nil)))
       ((and (fx= tb 32) (or (equal ety "f64") (equal ety "f32")))
        (let ((sx (xa-be-x64-v-op-xid src-op loc-map vmap fr))
-             (opc (if (equal ety "f64") 165 166)))
+             (opc (if (equal ety "f64") 165 166))
+             (sl (if (eq tag 'var) (xa-be-x64-vreg-loc (xa-air-v-op-arg1 src-op) loc-map vmap fr) nil)))
          (cond
            ((fx>= sx 0) (xa-be-x64-emit (list opc dx sx) st))
+           ;; A spilled f64 scalar splats straight from its slot with VEX `vbroadcastsd ymm, qword ptr [rbp + off]`
+           ;; (MIR 111), so no legacy-SSE load runs inside a 256-bit region.
+           ((and (equal ety "f64") (pairp sl) (eq (car sl) 'mem)) (xa-be-x64-emit (list 111 dx 5 (cdr sl)) st))
            ;; Win64 passes a fifth f64 argument on the stack and allocates only xmm0..xmm5, so the scalar may be
            ;; spilled: splat it from the destination register after loading it there (no scratch register).
            ((eq tag 'var)
+            (->> st
+              (xa-be-x64-load-op-xmm src-op dx loc-map vmap fr nil)
+              (xa-be-x64-emit (list opc dx dx))))
+           ;; An f64 literal is materialized through r11 into the destination register, then splatted.
+           ((and (equal ety "f64") (eq tag 'imm-f))
             (->> st
               (xa-be-x64-load-op-xmm src-op dx loc-map vmap fr nil)
               (xa-be-x64-emit (list opc dx dx))))

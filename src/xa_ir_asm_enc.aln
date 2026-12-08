@@ -116,7 +116,7 @@
     ((152 153 154 158 159 160 179 181 184 185 192 193 194 195 199 201 203 204 205 206 208 209)
       (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     (180 (if (fx>= (nth 1 ins) 8) 9 8))
-    ((164 165 166 167 172 173 174 175 176 177 178) 5)
+    ((164 165 166 167 172 173 174 175 176 177 178 212 213 214) 5)
     (168 (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 5 4))
     ((169 170 198 200 202) (if (or (fx>= (nth 1 ins) 8) (fx>= (nth 2 ins) 8)) 4 3))
     (171 (fx+ 4 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
@@ -431,6 +431,11 @@
     ;; divpd / sqrtpd xmm, xmm (66 [REX] 0F 5E / 51 /r): the lane-wise IEEE-754 v.div / v.sqrt of (vec f64 2).
     (208 (xa-enc-xx-raw 102 94 (nth 1 ins) (nth 2 ins) acc))
     (209 (xa-enc-xx-raw 102 81 (nth 1 ins) (nth 2 ins) acc))
+    ;; vsubpd / vdivpd ymm, ymm, ymm (VEX.256.66.0F 5C / 5E /r) and vsqrtpd ymm, ymm (VEX.256.66.0F 51 /r, vvvv
+    ;; 1111): the lane-wise IEEE-754 v.sub / v.div / v.sqrt of (vec f64 4), each lane exactly the scalar op.
+    (212 (xa-enc-vex-yyy-raw 1 0 92 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (213 (xa-enc-vex-yyy-raw 1 0 94 (nth 1 ins) (nth 2 ins) (nth 3 ins) acc))
+    (214 (xa-enc-vex-yy-pp-raw 1 1 81 (nth 1 ins) (nth 2 ins) acc))
     (186 (xa-enc-fence-raw (nth 1 ins) acc))
     (187 (xa-enc-idxop-disp-raw 1 139 (nth 1 ins) (nth 2 ins) (nth 3 ins) 0 (xa-idx-disp ins) acc))
     (188 (xa-enc-idxop-disp-raw 1 137 (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (xa-idx-disp ins) acc))

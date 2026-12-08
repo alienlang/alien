@@ -1123,7 +1123,8 @@ def xcb_step_simd(c: XaiCfgMap, st, ins, idx: int):
         al_num_eq(op, 167) or
         al_num_eq(op, 173) or
         al_num_eq(op, 112) or
-        al_num_eq(op, 133)) else ([xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(xcb_fma_p(op)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(three) else ([d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] if al_num_eq(op, 158) else [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))]))))))))
+        al_num_eq(op, 133) or
+        al_num_eq(op, 214)) else ([xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(xcb_fma_p(op)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(three) else ([d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] if al_num_eq(op, 158) else [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))]))))))))
     avs2 = xav_list_fold(
         (lambda acc, v: (cons(xcb_reg(st, v), acc) if numberp(v) else cons(v, acc))),
         None,
@@ -1188,6 +1189,9 @@ def xcb_simd_float_p(op: int) -> bool:
             203,
             208,
             209,
+            212,
+            213,
+            214,
             184,
             185
         ]
@@ -1201,7 +1205,7 @@ def xcb_fma_p(op: int) -> bool:
 def xcb_simd_three_p(op: int) -> bool:
     return xav_list_any_p(
         (lambda x: al_bool(al_num_eq(x, op))),
-        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176]
+        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213]
     )
 
 # Modeled SIMD register opcodes.

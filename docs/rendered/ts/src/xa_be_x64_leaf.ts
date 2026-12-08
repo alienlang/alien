@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 94 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -6,6 +6,7 @@ const sym = (s: string): symbol => Symbol.for(s); // an Alien symbol: interned b
 const al_str = (x: any): string => (typeof x === "symbol" ? (Symbol.keyFor(x) ?? x.description ?? "") : (x === null ? "nil" : (x === true ? "t" : (x === false ? "nil" : String(x))))); // str: symbols by name, nil/bool as nil/t, integers without n
 const al_truthy = (x: any) => x !== null && x !== undefined && x !== false; // only nil is false (0, "", [] are true)
 const al_bool = (x: any): any => (x ? true : null); // Alien predicates return true or null (nil)
+const al_or = (a: any, b: any) => (al_truthy(a) ? a : b()); // Alien `or`: first non-nil operand
 const al_eq = (a: any, b: any): any => (a === b ? true : null); // eq: identity (numbers by value; returns true or null)
 function al_equal(a: any, b: any): any { // equal: structural; returns true or null
   if (a === b) return true;
@@ -27,8 +28,24 @@ function al_bytes(s: any): any { // UTF-8 bytes of a string; a lone surrogate U+
   }
   return Uint8Array.from(out);
 }
+function al_idx(i: any): number { // integer index (BigInt) -> JS Number for array/string access; a float index is an error as in Alien
+  if (typeof i !== "bigint") throw new TypeError("index must be an integer");
+  return Number(i);
+}
+function al_at(v: any, i: any): any { // at: string -> byte code; negative i counts from the end (out of range raises as for vec; a list `at` yields nil)
+  if (v === null) return null;
+  const b = typeof v === "string" ? al_bytes(v) : v; // strings are byte strings (UTF-8)
+  const k = i < 0 ? b.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= b.length) throw new Error("Index out of bounds");
+  return (b instanceof Uint8Array || b instanceof Int32Array) ? BigInt(b[k]) : b[k]; // integer-typed arrays hold Numbers: widen to BigInt
+}
 function al_len(v: any): any { // len: strings are byte strings (UTF-8 byte count), vectors by element count (BigInt)
   return BigInt(typeof v === "string" ? al_bytes(v).length : (v instanceof Map ? v.size : v.length));
+}
+function al_vec_ref(v: any, i: any): any { // negative i counts from the end; out of range is an error
+  const k = i < 0 ? v.length + al_idx(i) : al_idx(i);
+  if (k < 0 || k >= v.length) throw new Error("Index out of bounds");
+  return (v instanceof Uint8Array || v instanceof Int32Array) ? BigInt(v[k]) : v[k]; // integer-typed arrays hold Numbers: widen to BigInt
 }
 function al_div(a: any, b: any): any { // integers (BigInt): floored division (rounds toward -infinity); f64: true division; mixing is an error
   if (typeof a === "bigint" && typeof b === "bigint") {
@@ -2128,14 +2145,20 @@ export function xaBeX64VBinopOpc16(opstr: unknown, ety: unknown): unknown {
 }
 
 /**
- * Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
- * register pair (aliased or not) is exact; nil when either side is spilled.
+ * Register-resident `v.sqrt` of a `(vec f64 2)` or `(vec f64 4)`: one `sqrtpd dst, src` (16 bytes) or AVX `vsqrtpd
+ * ymm_dst, ymm_src` (32 bytes, MIR 214), whose destination is write-only, so every register pair (aliased or not) is
+ * exact; nil when either side is spilled.
  */
 export function xaBeX64VFastSqrt(srcOp: unknown, d0Xloc: unknown, d0Ty: unknown, locMap: unknown, vmap: unknown, fr: unknown, st: unknown): unknown {
   const dx = xaBeX64OpXmmId(d0Xloc);
   const sx = xaBeX64VOpXid(srcOp, locMap, vmap, fr);
-  if (((dx >= 0n) && (sx >= 0n) && (xaBeX64VBytes(d0Ty) === 16n))) {
+  const tb = xaBeX64VBytes(d0Ty);
+  if (((dx < 0n) || (sx < 0n))) {
+    return null;
+  } else if ((tb === 16n)) {
     return xaBeX64Emit([209n, dx, sx], st);
+  } else if (((tb === 32n) && al_equal(nth(0n, xaBeX64VecInfo(d0Ty)), "f64"))) {
+    return xaBeX64Emit([214n, dx, sx], st);
   } else {
     return null;
   }
@@ -2164,48 +2187,238 @@ export function xaBeX64EmitVSqrtMem(d0Xloc: unknown, srcOp: unknown, locMap: unk
 }
 
 /**
- * Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
- * xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)`: an immediate offset folds into disp (idx -1, a
- * base+disp access), a GPR offset is the SIB index (an rsp index trades places with the base), and one spilled base
- * or offset loads into scratch r11 first. nil when neither form applies (the memory-staged lowering takes over).
+ * Address form of `base + off + disp` for a register-resident v.load / v.store from the base and offset GPR ids `bg`
+ * / `og` (-1 outside the general registers), whether the base is a variable (`b-var`), the offset's operand tag
+ * `otag`, the immediate offset with the tail displacement folded in (`oimm`, nil unless `otag` is 'imm-i) and that
+ * displacement `d0`: 'imm (GPR base + disp) or 'imm-r11 (spilled base loaded into r11), 'sib or 'sib-swap (GPR base and
+ * index, swapped for an rsp index), 'b11 or 'b11-swap (spilled base in r11 beside a GPR index), 'o11 (spilled offset in
+ * r11 as the index), or nil when no form applies. The emitter (xa-be-x64-v-mem-addr) and the AVX2 dual-width check
+ * (xa-be-x64-wide-unlowered-p) share this decision, so they cannot disagree.
  */
-export function xaBeX64VMemAddr(opBase: unknown, opOff: unknown, ext: unknown, locMap: unknown, vmap: unknown, fr: unknown, st: unknown): unknown {
-  const d0 = xaBeX64VExtDisp(ext);
-  const bVar = al_eq(xaAirVOpTag(opBase), sym("var"));
-  const bg = xaBeX64SelOpGpr(opBase, locMap, vmap, fr);
-  const og = xaBeX64SelOpGpr(opOff, locMap, vmap, fr);
-  const oimm = (al_eq(xaAirVOpTag(opOff), sym("imm-i")) ? (d0 + xaAirVOpArg1(opOff)) : null);
+export function xaBeX64VMemForm(bg: bigint, og: bigint, bVar: unknown, otag: unknown, oimm: unknown, d0: unknown): unknown {
   if ((!(oimm === null))) {
     if ((!al_truthy(xaBeX64I32Fits(oimm)))) {
       return null;
     } else if ((bg >= 0n)) {
-      return [bg, -1n, oimm, 0n, st];
+      return sym("imm");
     } else if (al_truthy(bVar)) {
-      return [11n, -1n, oimm, 0n, xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, null, st)];
+      return sym("imm-r11");
     } else {
       return null;
     }
-  } else if ((!(al_eq(xaAirVOpTag(opOff), sym("var")) && al_truthy(xaBeX64I32Fits(d0))))) {
+  } else if ((!(al_eq(otag, sym("var")) && al_truthy(xaBeX64I32Fits(d0))))) {
     return null;
   } else if (((bg >= 0n) && (og >= 0n))) {
     if ((!(og === 4n))) {
-      return [bg, og, d0, 0n, st];
+      return sym("sib");
     } else if ((!(bg === 4n))) {
-      return [og, bg, d0, 0n, st];
+      return sym("sib-swap");
     } else {
       return null;
     }
   } else if (((og >= 0n) && al_truthy(bVar))) {
-    const st1 = xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, null, st);
     if ((og === 4n)) {
-      return [og, 11n, d0, 0n, st1];
+      return sym("b11-swap");
     } else {
-      return [11n, og, d0, 0n, st1];
+      return sym("b11");
     }
   } else if ((bg >= 0n)) {
-    return [bg, 11n, d0, 0n, xaBeX64LoadOpGpr(opOff, 11n, locMap, vmap, fr, null, null, st)];
+    return sym("o11");
   } else {
     return null;
+  }
+}
+
+/**
+ * Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
+ * xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)` in the form xa-be-x64-v-mem-form picks: an immediate
+ * offset folds into disp (idx -1, a base+disp access), a GPR offset is the SIB index (an rsp index trades places with
+ * the base), and one spilled base or offset loads into scratch r11 first. nil when neither form applies (the
+ * memory-staged lowering takes over).
+ */
+export function xaBeX64VMemAddr(opBase: unknown, opOff: unknown, ext: unknown, locMap: unknown, vmap: unknown, fr: unknown, st: unknown): unknown {
+  const d0 = xaBeX64VExtDisp(ext);
+  const bg = xaBeX64SelOpGpr(opBase, locMap, vmap, fr);
+  const og = xaBeX64SelOpGpr(opOff, locMap, vmap, fr);
+  const oimm = (al_eq(xaAirVOpTag(opOff), sym("imm-i")) ? (d0 + xaAirVOpArg1(opOff)) : null);
+  const form = xaBeX64VMemForm(bg, og, al_eq(xaAirVOpTag(opBase), sym("var")), xaAirVOpTag(opOff), oimm, d0);
+  if ((form === null)) {
+    return null;
+  } else if (al_eq(form, sym("imm"))) {
+    return [bg, -1n, oimm, 0n, st];
+  } else if (al_eq(form, sym("imm-r11"))) {
+    return [11n, -1n, oimm, 0n, xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, null, st)];
+  } else if (al_eq(form, sym("sib"))) {
+    return [bg, og, d0, 0n, st];
+  } else if (al_eq(form, sym("sib-swap"))) {
+    return [og, bg, d0, 0n, st];
+  } else if (al_eq(form, sym("b11"))) {
+    return [11n, og, d0, 0n, xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, null, st)];
+  } else if (al_eq(form, sym("b11-swap"))) {
+    return [og, 11n, d0, 0n, xaBeX64LoadOpGpr(opBase, 11n, locMap, vmap, fr, null, null, st)];
+  } else {
+    return [bg, 11n, d0, 0n, xaBeX64LoadOpGpr(opOff, 11n, locMap, vmap, fr, null, null, st)];
+  }
+}
+
+/**
+ * GPR id of operand `op` under an allocation (`vmap`: AIR name -> vreg id, `loc-map`: vreg id -> location), -1 for a
+ * constant or a value outside the general registers: xa-be-x64-sel-op-gpr before the frame exists.
+ */
+export function xaBeX64RaOpGpr(op: unknown, vmap: unknown, locMap: unknown): unknown {
+  if (al_eq(xaAirVOpTag(op), sym("var"))) {
+    const vid = xaAirRaVmapGet(vmap, xaAirVOpArg1(op));
+    const loc = ((vid === null) ? null : (locMap.get(vid) ?? null));
+    if (stringp(loc)) {
+      return xaBeX64GprId(loc);
+    } else {
+      return -1n;
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * XMM id of operand `op` under an allocation (as xa-be-x64-ra-op-gpr): -1 for a constant or a value placed outside
+ * the vector registers, -2 for a variable with no location at all.
+ */
+export function xaBeX64RaOpXmm(op: unknown, vmap: unknown, locMap: unknown): unknown {
+  if (al_eq(xaAirVOpTag(op), sym("var"))) {
+    const vid = xaAirRaVmapGet(vmap, xaAirVOpArg1(op));
+    const loc = ((vid === null) ? null : (locMap.get(vid) ?? null));
+    if ((loc === null)) {
+      return -2n;
+    } else if (stringp(loc)) {
+      return xaBeX64XmmId(loc);
+    } else {
+      return -1n;
+    }
+  } else {
+    return -1n;
+  }
+}
+
+/**
+ * True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
+ * allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
+ * result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
+ * base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
+ * `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
+ * instructions are never reported.
+ */
+export function xaBeX64WideInstBadP(ins: unknown, valtbl: unknown, vmap: unknown, locMap: unknown): unknown {
+  const opstr = al_str(xaAirInstOp(ins));
+  const args = xaAirInstArgs(ins);
+  const ds = xaAirInstDsts(ins);
+  const d0Ty = (pairp(ds) ? xaAirVDstType(head(ds)) : null);
+  const hasTy = (pairp(args) && al_eq(xaAirVOpTag(head(args)), sym("imm-type")));
+  const rem = (al_truthy(hasTy) ? tail(args) : args);
+  if ((!((al_len(opstr) > 2n) && (al_at(opstr, 0n) === 118n) && (al_at(opstr, 1n) === 46n)))) {
+    return null;
+  } else if ((!(al_truthy(xaBeX64VWideInstP(opstr, args, d0Ty, valtbl))))) {
+    return null;
+  } else if ((pairp(ds) && (xaBeX64RaOpXmm([sym("var"), xaAirVDstName(head(ds))], vmap, locMap) === -1n))) {
+    return true;
+  } else if (al_equal(opstr, "v.load")) {
+    return xaBeX64WideMemBadP(rem, tail(tail(rem)), vmap, locMap);
+  } else if (al_equal(opstr, "v.store")) {
+    return (
+      (!pairp(tail(tail(rem))))
+        ? true
+        : (
+          (xaBeX64RaOpXmm(nth(2n, rem), vmap, locMap) < 0n)
+            ? true
+            : xaBeX64WideMemBadP(rem, tail(tail(tail(rem))), vmap, locMap)
+        )
+    );
+  } else if ((al_equal(opstr, "v.add") ||
+    al_equal(opstr, "v.sub") ||
+    al_equal(opstr, "v.mul") ||
+    al_equal(opstr, "v.div"))) {
+    return (
+      al_bool((!pairp(tail(args)))) ||
+      (
+        al_bool((xaBeX64RaOpXmm(nth(0n, args), vmap, locMap) < 0n)) ||
+        (
+          al_bool((xaBeX64RaOpXmm(nth(1n, args), vmap, locMap) < 0n)) ||
+          al_bool((xaBeX64VBinopOpc(opstr, nth(0n, xaBeX64VecInfo(d0Ty)), 32n) === null))
+        )
+      )
+    );
+  } else if (al_equal(opstr, "v.sqrt")) {
+    return (al_bool((!pairp(rem))) || al_bool((xaBeX64RaOpXmm(head(rem), vmap, locMap) < 0n)));
+  } else if (al_equal(opstr, "v.broadcast")) {
+    return al_bool((!(pairp(rem) &&
+      al_equal(nth(0n, xaBeX64VecInfo(d0Ty)), "f64") &&
+      (al_eq(xaAirVOpTag(head(rem)), sym("var")) || al_eq(xaAirVOpTag(head(rem)), sym("imm-f"))))));
+  } else {
+    return true;
+  }
+}
+
+/**
+ * True when the base and offset `rem` (then tail `ext`) of a 256-bit v.load / v.store have no address form
+ * (xa-be-x64-v-mem-form) under the allocation.
+ */
+export function xaBeX64WideMemBadP(rem: unknown, ext: unknown, vmap: unknown, locMap: unknown): unknown {
+  if ((!(pairp(rem) && pairp(tail(rem))))) {
+    return true;
+  } else {
+    const ob = nth(0n, rem);
+    const oo = nth(1n, rem);
+    const d0 = xaBeX64VExtDisp(ext);
+    const oimm = (al_eq(xaAirVOpTag(oo), sym("imm-i")) ? (d0 + xaAirVOpArg1(oo)) : null);
+    return al_bool((xaBeX64VMemForm(xaBeX64RaOpGpr(ob, vmap, locMap), xaBeX64RaOpGpr(oo, vmap, locMap), al_eq(xaAirVOpTag(ob), sym("var")), xaAirVOpTag(oo), oimm, d0) === null));
+  }
+}
+
+/**
+ * True when some 256-bit value of AIR-L function `air-fn` (a block parameter included, which moves on edges as a
+ * "ymmN" register) is placed outside the vector registers, or some 256-bit instruction has no register-resident
+ * lowering (xa-be-x64-wide-inst-bad-p), under the allocation (`vmap`, `loc-map`): a dual-width AVX2 function must then
+ * drop its 256-bit arms (xa-be-x64-ra-remat-ipra) instead of failing to compile.
+ */
+export function xaBeX64WideUnloweredP(airFn: unknown, vmap: unknown, locMap: unknown): unknown {
+  const blocks = xaAirFnBlocks(airFn);
+  const valtbl = xaAirFnValtbl(airFn);
+  return al_or(
+    xaBeX64WideSpillLoop(((valtbl === null) ? null : mapKeys(valtbl)), valtbl, vmap, locMap),
+    () => xaBeX64WideUnloweredBlks(blocks, 0n, al_len(blocks), valtbl, vmap, locMap)
+  );
+}
+
+/** True when a 256-bit value among the names `ns` has a location outside the vector registers. */
+export function xaBeX64WideSpillLoop(ns: unknown, valtbl: unknown, vmap: unknown, locMap: unknown): unknown {
+  if ((ns === null)) {
+    return null;
+  } else if ((al_truthy(xaBeX64WideTyP(xaAirVValType(head(ns), valtbl))) &&
+    (xaBeX64RaOpXmm([sym("var"), head(ns)], vmap, locMap) === -1n))) {
+    return true;
+  } else {
+    return xaBeX64WideSpillLoop(tail(ns), valtbl, vmap, locMap);
+  }
+}
+
+/** Scan of xa-be-x64-wide-unlowered-p over blocks b..nb-1. */
+export function xaBeX64WideUnloweredBlks(blocks: unknown, b: bigint, nb: bigint, valtbl: unknown, vmap: unknown, locMap: unknown): unknown {
+  if ((b >= nb)) {
+    return null;
+  } else if (al_truthy(xaBeX64WideUnloweredInsts(xaAirBlkInsts(al_vec_ref(blocks, b)), 0n, valtbl, vmap, locMap))) {
+    return true;
+  } else {
+    return xaBeX64WideUnloweredBlks(blocks, al_wrap((b + 1n)), nb, valtbl, vmap, locMap);
+  }
+}
+
+/** Scan of xa-be-x64-wide-unlowered-p over the instructions i.. of one block. */
+export function xaBeX64WideUnloweredInsts(insts: unknown, i: bigint, valtbl: unknown, vmap: unknown, locMap: unknown): unknown {
+  if ((i >= al_len(insts))) {
+    return null;
+  } else if (al_truthy(xaBeX64WideInstBadP(al_vec_ref(insts, i), valtbl, vmap, locMap))) {
+    return true;
+  } else {
+    return xaBeX64WideUnloweredInsts(insts, al_wrap((i + 1n)), valtbl, vmap, locMap);
   }
 }
 

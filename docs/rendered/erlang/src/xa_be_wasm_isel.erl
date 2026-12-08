@@ -4501,10 +4501,12 @@ xa_be_wasm_emit_body(Fn, Fx, Mc) ->
     end,
     al_cons(xa_obj_wasm_unreachable(A2), al_cdr(R)).
 
-%% Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+%% Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Every dual-width
+%% AVX2 select first goes to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: SIMD128 has no 256-bit vectors); under
 %% --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
-xa_be_wasm_compile_fn(Fn0, Dm, Flm, RtP, Mc) ->
+xa_be_wasm_compile_fn(Fn00, Dm, Flm, RtP, Mc) ->
     Ns = xa_be_wasm_o(Mc, "no-simd"),
+    Fn0 = xa_air_opt_lv_avx2_strip_fn(Fn00),
     Fn = case al_truthy(Ns) of
         true -> xa_be_wasm_nosimd_fn(Fn0);
         false -> Fn0

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 94 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 103 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_addr/7, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5]).
+-export([xa_be_x64_leaf_int_fty_p/1, xa_be_x64_leaf_sig_ok_p/3, xa_be_x64_leaf_fix_regs/3, xa_be_x64_leaf_in_p/2, xa_be_x64_leaf_air_op_ok_p/1, xa_be_x64_leaf_add_defs/2, xa_be_x64_leaf_names/2, xa_be_x64_leaf_inst_rule/4, xa_be_x64_leaf_air_insts/5, xa_be_x64_leaf_bref_p/1, xa_be_x64_leaf_air_blks/5, xa_be_x64_leaf_zip_srcs/3, xa_be_x64_leaf_edge_srcs/3, xa_be_x64_leaf_bparam_rules/3, xa_be_x64_leaf_param_rules/3, xa_be_x64_leaf_fix_opnd_p/2, xa_be_x64_leaf_all_fix_p/2, xa_be_x64_leaf_fm_init/2, xa_be_x64_leaf_fm_sweep/3, xa_be_x64_leaf_fm_fix/3, xa_be_x64_leaf_all_val_p/1, xa_be_x64_leaf_air_ok_p/3, xa_be_x64_leaf_reg_ok_p/1, xa_be_x64_leaf_mins_ok_p/2, xa_be_x64_leaf_flags_use_p/1, xa_be_x64_leaf_all_flags/0, xa_be_x64_leaf_flags_def/1, xa_be_x64_leaf_minus/3, xa_be_x64_leaf_label_tails/2, xa_be_x64_leaf_flags_dead_p/4, xa_be_x64_leaf_reads_reg_p/2, xa_be_x64_leaf_any_reads_p/2, xa_be_x64_leaf_stack_chk_p/1, xa_be_x64_leaf_tag_chk_p/2, xa_be_x64_leaf_drop_reg/3, xa_be_x64_leaf_strip_head/5, xa_be_x64_leaf_strip_gs224/2, xa_be_x64_leaf_label_map/5, xa_be_x64_leaf_refs_p/2, xa_be_x64_leaf_split/4, xa_be_x64_leaf_blk_map/2, xa_be_x64_leaf_next_map/2, xa_be_x64_leaf_blk_succs/3, xa_be_x64_leaf_reach/5, xa_be_x64_leaf_ret_conv/1, xa_be_x64_leaf_emit_insts/5, xa_be_x64_leaf_emit_blks/5, xa_be_x64_leaf_ends_p/1, xa_be_x64_leaf_clone_ir/6, xa_be_x64_emit_export_c_tramp_leaf/5, xa_be_x64_leaf_target_p/1, xa_be_x64_leaf_index/3, xa_be_x64_leaf_tramp_try/3, xa_be_x64_emit_export_c_tramps_loop/6, xa_be_x64_emit_export_c_tramps_td/7, xa_be_x64_leaf_st_clone/3, xa_be_x64_leaf_st_air/3, xa_be_x64_leaf_st_ir/1, xa_be_x64_leaf_st_loop_src/2, xa_be_x64_leaf_st_redef_fn/0, xa_be_x64_leaf_st_dup_blk_fn/0, xa_be_x64_leaf_st_loop/2, xa_be_x64_leaf_selftest/0, xa_be_x64_leaf_selftest_cases_m/4, xa_be_x64_leaf_selftest_cases_a/6, xa_be_x64_win64_life_wrap0/2, xa_be_x64_emit_tc_r15_lib_helpers/0, xa_be_x64_emit_lib_lifecycle_wrappers_td/2, xa_be_x64_emit_x64_c_main_td/3, xa_be_x64_resolve_cb_lbl/2, xa_be_x64_cb_norm_params/2, xa_be_x64_emit_callback_tramps_loop/4, xa_be_x64_emit_callback_tramps/3, xa_be_x64_v_binop_opc_16/2, xa_be_x64_v_fast_sqrt/7, xa_be_x64_emit_v_sqrt_mem/7, xa_be_x64_v_mem_form/6, xa_be_x64_v_mem_addr/7, xa_be_x64_ra_op_gpr/3, xa_be_x64_ra_op_xmm/3, xa_be_x64_wide_inst_bad_p/4, xa_be_x64_wide_mem_bad_p/4, xa_be_x64_wide_unlowered_p/3, xa_be_x64_wide_spill_loop/4, xa_be_x64_wide_unlowered_blks/6, xa_be_x64_wide_unlowered_insts/5, xa_be_x64_v_kind/2, xa_be_x64_v_ext_disp/1, xa_be_x64_v_mem_emit/5, xa_be_x64_v_addr/7, xa_be_x64_v_fast_i32_mul/5, xa_be_x64_v_fast_i32_minmax/6, xa_be_x64_v_fast_broadcast_16/7, xa_be_x64_simd_int_minmax/3, xa_be_x64_simd_flt_lane_opc/2, xa_be_x64_simd_flt_lane_binop/7, xa_be_x64_vsib_fold_fn/1, xa_be_x64_vsf_blks/7, xa_be_x64_vsf_cand/2, xa_be_x64_vsf_off_var/1, xa_be_x64_vsf_pick/7, xa_be_x64_vsf_keep/5, xa_be_x64_vsf_insts/5]).
 
 %% Report whether an FFI scalar type is one the leaf entry tags in place: i64/int and u64/c-ptr after a 61-bit range
 %% check, i32/u32 always.
@@ -2235,14 +2235,22 @@ xa_be_x64_v_binop_opc_16(Opstr, Ety) ->
         end
     end.
 
-%% Register-resident `v.sqrt` of a `(vec f64 2)`: one `sqrtpd dst, src`, whose destination is write-only, so every
-%% register pair (aliased or not) is exact; nil when either side is spilled.
+%% Register-resident `v.sqrt` of a `(vec f64 2)` or `(vec f64 4)`: one `sqrtpd dst, src` (16 bytes) or AVX `vsqrtpd
+%% ymm_dst, ymm_src` (32 bytes, MIR 214), whose destination is write-only, so every register pair (aliased or not) is
+%% exact; nil when either side is spilled.
 xa_be_x64_v_fast_sqrt(SrcOp, D0Xloc, D0Ty, LocMap, Vmap, Fr, St) ->
     Dx = xa_be_x64_op_xmm_id(D0Xloc),
     Sx = xa_be_x64_v_op_xid(SrcOp, LocMap, Vmap, Fr),
-    case ((Dx >= 0) andalso (Sx >= 0) andalso (xa_be_x64_v_bytes(D0Ty) =:= 16)) of
-        true -> xa_be_x64_emit([209, Dx, Sx], St);
-        false -> nil
+    Tb = xa_be_x64_v_bytes(D0Ty),
+    case ((Dx < 0) orelse (Sx < 0)) of
+        true -> nil;
+        false -> case (Tb =:= 16) of
+            true -> xa_be_x64_emit([209, Dx, Sx], St);
+            false -> case ((Tb =:= 32) andalso (al_nth(0, xa_be_x64_vec_info(D0Ty)) =:= "f64")) of
+                true -> xa_be_x64_emit([214, Dx, Sx], St);
+                false -> nil
+            end
+        end
     end.
 
 %% Memory-staged `v.sqrt` of a `(vec f64 2)` in any location: the source loads all 128 bits into the destination
@@ -2269,52 +2277,261 @@ xa_be_x64_emit_v_sqrt_mem(D0Xloc, SrcOp, LocMap, Vmap, Fr, DataMap, St) ->
         false -> S1
     end.
 
+%% Address form of `base + off + disp` for a register-resident v.load / v.store from the base and offset GPR ids `bg`
+%% / `og` (-1 outside the general registers), whether the base is a variable (`b-var`), the offset's operand tag
+%% `otag`, the immediate offset with the tail displacement folded in (`oimm`, nil unless `otag` is 'imm-i) and that
+%% displacement `d0`: 'imm (GPR base + disp) or 'imm-r11 (spilled base loaded into r11), 'sib or 'sib-swap (GPR base and
+%% index, swapped for an rsp index), 'b11 or 'b11-swap (spilled base in r11 beside a GPR index), 'o11 (spilled offset in
+%% r11 as the index), or nil when no form applies. The emitter (xa-be-x64-v-mem-addr) and the AVX2 dual-width check
+%% (xa-be-x64-wide-unlowered-p) share this decision, so they cannot disagree.
+% -spec xa_be_x64_v_mem_form(integer(), integer(), any(), any(), any(), any()) -> any().
+xa_be_x64_v_mem_form(Bg, Og, BVar, Otag, Oimm, D0) ->
+    case (not (Oimm =:= nil orelse Oimm =:= [])) of
+        true -> case (not al_truthy(xa_be_x64_i32_fits(Oimm))) of
+            true -> nil;
+            false -> case (Bg >= 0) of
+                true -> imm;
+                false -> case al_truthy(BVar) of
+                    true -> 'imm-r11';
+                    false -> nil
+                end
+            end
+        end;
+        false -> case (not ((Otag =:= var) andalso al_truthy(xa_be_x64_i32_fits(D0)))) of
+            true -> nil;
+            false -> case ((Bg >= 0) andalso (Og >= 0)) of
+                true -> case (not (Og =:= 4)) of
+                    true -> sib;
+                    false -> case (not (Bg =:= 4)) of
+                        true -> 'sib-swap';
+                        false -> nil
+                    end
+                end;
+                false -> case ((Og >= 0) andalso al_truthy(BVar)) of
+                    true -> case (Og =:= 4) of
+                        true -> 'b11-swap';
+                        false -> b11
+                    end;
+                    false -> case (Bg >= 0) of
+                        true -> o11;
+                        false -> nil
+                    end
+                end
+            end
+        end
+    end.
+
 %% Address `base + off + disp` of a register-resident v.load / v.store (`ext`: nil or the `((imm-i disp))` tail
-%% xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)`: an immediate offset folds into disp (idx -1, a
-%% base+disp access), a GPR offset is the SIB index (an rsp index trades places with the base), and one spilled base
-%% or offset loads into scratch r11 first. nil when neither form applies (the memory-staged lowering takes over).
+%% xa-be-x64-vsib-fold-fn appends) as `(list base idx disp sc st)` in the form xa-be-x64-v-mem-form picks: an immediate
+%% offset folds into disp (idx -1, a base+disp access), a GPR offset is the SIB index (an rsp index trades places with
+%% the base), and one spilled base or offset loads into scratch r11 first. nil when neither form applies (the
+%% memory-staged lowering takes over).
 xa_be_x64_v_mem_addr(OpBase, OpOff, Ext, LocMap, Vmap, Fr, St) ->
     D0 = xa_be_x64_v_ext_disp(Ext),
-    BVar = (xa_air_v_op_tag(OpBase) =:= var),
     Bg = xa_be_x64_sel_op_gpr(OpBase, LocMap, Vmap, Fr),
     Og = xa_be_x64_sel_op_gpr(OpOff, LocMap, Vmap, Fr),
     Oimm = case (xa_air_v_op_tag(OpOff) =:= 'imm-i') of
         true -> (D0 + xa_air_v_op_arg1(OpOff));
         false -> nil
     end,
-    case (not (Oimm =:= nil orelse Oimm =:= [])) of
-        true -> case (not al_truthy(xa_be_x64_i32_fits(Oimm))) of
-            true -> nil;
-            false -> case (Bg >= 0) of
-                true -> [Bg, -1, Oimm, 0, St];
-                false -> case al_truthy(BVar) of
-                    true -> [11, -1, Oimm, 0, xa_be_x64_load_op_gpr(OpBase, 11, LocMap, Vmap, Fr, nil, nil, St)];
-                    false -> nil
-                end
-            end
-        end;
-        false -> case (not ((xa_air_v_op_tag(OpOff) =:= var) andalso al_truthy(xa_be_x64_i32_fits(D0)))) of
-            true -> nil;
-            false -> case ((Bg >= 0) andalso (Og >= 0)) of
-                true -> case (not (Og =:= 4)) of
+    Form = xa_be_x64_v_mem_form(Bg, Og, (xa_air_v_op_tag(OpBase) =:= var), xa_air_v_op_tag(OpOff), Oimm, D0),
+    case (Form =:= nil orelse Form =:= []) of
+        true -> nil;
+        false -> case (Form =:= imm) of
+            true -> [Bg, -1, Oimm, 0, St];
+            false -> case (Form =:= 'imm-r11') of
+                true -> [11, -1, Oimm, 0, xa_be_x64_load_op_gpr(OpBase, 11, LocMap, Vmap, Fr, nil, nil, St)];
+                false -> case (Form =:= sib) of
                     true -> [Bg, Og, D0, 0, St];
-                    false -> case (not (Bg =:= 4)) of
+                    false -> case (Form =:= 'sib-swap') of
                         true -> [Og, Bg, D0, 0, St];
-                        false -> nil
-                    end
-                end;
-                false -> case ((Og >= 0) andalso al_truthy(BVar)) of
-                    true -> St1 = xa_be_x64_load_op_gpr(OpBase, 11, LocMap, Vmap, Fr, nil, nil, St),
-                    case (Og =:= 4) of
-                        true -> [Og, 11, D0, 0, St1];
-                        false -> [11, Og, D0, 0, St1]
-                    end;
-                    false -> case (Bg >= 0) of
-                        true -> [Bg, 11, D0, 0, xa_be_x64_load_op_gpr(OpOff, 11, LocMap, Vmap, Fr, nil, nil, St)];
-                        false -> nil
+                        false -> case (Form =:= b11) of
+                            true -> [11, Og, D0, 0, xa_be_x64_load_op_gpr(OpBase, 11, LocMap, Vmap, Fr, nil, nil, St)];
+                            false -> case (Form =:= 'b11-swap') of
+                                true -> [Og, 11, D0, 0, xa_be_x64_load_op_gpr(OpBase, 11, LocMap, Vmap, Fr, nil, nil, St)];
+                                false -> [Bg, 11, D0, 0, xa_be_x64_load_op_gpr(OpOff, 11, LocMap, Vmap, Fr, nil, nil, St)]
+                            end
+                        end
                     end
                 end
             end
+        end
+    end.
+
+%% GPR id of operand `op` under an allocation (`vmap`: AIR name -> vreg id, `loc-map`: vreg id -> location), -1 for a
+%% constant or a value outside the general registers: xa-be-x64-sel-op-gpr before the frame exists.
+xa_be_x64_ra_op_gpr(Op, Vmap, LocMap) ->
+    case (xa_air_v_op_tag(Op) =:= var) of
+        true ->
+            Vid = xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Op)),
+            Loc = case (Vid =:= nil orelse Vid =:= []) of
+                true -> nil;
+                false -> maps:get(Vid, LocMap, nil)
+            end,
+            case is_list(Loc) of
+                true -> xa_be_x64_gpr_id(Loc);
+                false -> -1
+            end;
+        false -> -1
+    end.
+
+%% XMM id of operand `op` under an allocation (as xa-be-x64-ra-op-gpr): -1 for a constant or a value placed outside
+%% the vector registers, -2 for a variable with no location at all.
+xa_be_x64_ra_op_xmm(Op, Vmap, LocMap) ->
+    case (xa_air_v_op_tag(Op) =:= var) of
+        true ->
+            Vid = xa_air_ra_vmap_get(Vmap, xa_air_v_op_arg1(Op)),
+            Loc = case (Vid =:= nil orelse Vid =:= []) of
+                true -> nil;
+                false -> maps:get(Vid, LocMap, nil)
+            end,
+            case (Loc =:= nil orelse Loc =:= []) of
+                true -> -2;
+                false -> case is_list(Loc) of
+                    true -> xa_be_x64_xmm_id(Loc);
+                    false -> -1
+                end
+            end;
+        false -> -1
+    end.
+
+%% True when 256-bit instruction `ins` of AIR-L function data `valtbl` has no register-resident lowering under the
+%% allocation (`vmap`, `loc-map`), mirroring the fast path's failure tests (xa-be-x64-emit-v-fast): a vector operand or
+%% result outside the vector registers, a v.load / v.store without an address form (xa-be-x64-v-mem-form: both its
+%% base and its variable offset outside the general registers, say), a broadcast of neither an `f64` variable nor an
+%% `f64` literal, or any other 256-bit op (none occurs in a dual-width arm, so it fails safe). Non-256-bit
+%% instructions are never reported.
+xa_be_x64_wide_inst_bad_p(Ins, Valtbl, Vmap, LocMap) ->
+    Opstr = al_str(xa_air_inst_op(Ins)),
+    Args = xa_air_inst_args(Ins),
+    Ds = xa_air_inst_dsts(Ins),
+    D0Ty = case (is_list(Ds) andalso Ds =/= []) of
+        true -> xa_air_v_dst_type(al_car(Ds));
+        false -> nil
+    end,
+    HasTy = ((is_list(Args) andalso Args =/= []) andalso (xa_air_v_op_tag(al_car(Args)) =:= 'imm-type')),
+    Rem = case al_truthy(HasTy) of
+        true -> al_cdr(Args);
+        false -> Args
+    end,
+    case (not ((al_len(Opstr) > 2) andalso (al_at(Opstr, 0) =:= 118) andalso (al_at(Opstr, 1) =:= 46))) of
+        true -> nil;
+        false -> case (not al_truthy(xa_be_x64_v_wide_inst_p(Opstr, Args, D0Ty, Valtbl))) of
+            true -> nil;
+            false -> case ((is_list(Ds) andalso Ds =/= []) andalso
+                (xa_be_x64_ra_op_xmm([var, xa_air_v_dst_name(al_car(Ds))], Vmap, LocMap) =:= -1)) of
+                true -> true;
+                false -> case (Opstr =:= "v.load") of
+                    true -> xa_be_x64_wide_mem_bad_p(Rem, al_cdr(al_cdr(Rem)), Vmap, LocMap);
+                    false -> case (Opstr =:= "v.store") of
+                        true -> case (not al_pairp(al_cdr(al_cdr(Rem)))) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case (xa_be_x64_ra_op_xmm(al_nth(2, Rem), Vmap, LocMap) < 0) of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        xa_be_x64_wide_mem_bad_p(Rem, al_cdr(al_cdr(al_cdr(Rem))), Vmap, LocMap)
+                                end
+                        end;
+                        false -> case ((Opstr =:= "v.add") orelse
+                            (Opstr =:= "v.sub") orelse
+                            (Opstr =:= "v.mul") orelse
+                            (Opstr =:= "v.div")) of
+                            true -> ((not al_pairp(al_cdr(Args))) orelse
+                                (xa_be_x64_ra_op_xmm(al_nth(0, Args), Vmap, LocMap) < 0) orelse
+                                (xa_be_x64_ra_op_xmm(al_nth(1, Args), Vmap, LocMap) < 0) orelse
+                                al_null(xa_be_x64_v_binop_opc(Opstr, al_nth(0, xa_be_x64_vec_info(D0Ty)), 32)));
+                            false -> case (Opstr =:= "v.sqrt") of
+                                true -> ((not (is_list(Rem) andalso Rem =/= [])) orelse
+                                    (xa_be_x64_ra_op_xmm(al_car(Rem), Vmap, LocMap) < 0));
+                                false -> case (Opstr =:= "v.broadcast") of
+                                    true -> (not ((is_list(Rem) andalso Rem =/= []) andalso
+    (al_nth(0, xa_be_x64_vec_info(D0Ty)) =:= "f64") andalso
+    ((xa_air_v_op_tag(al_car(Rem)) =:= var) orelse (xa_air_v_op_tag(al_car(Rem)) =:= 'imm-f'))));
+                                    false -> true
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+        end
+    end.
+
+%% True when the base and offset `rem` (then tail `ext`) of a 256-bit v.load / v.store have no address form
+%% (xa-be-x64-v-mem-form) under the allocation.
+xa_be_x64_wide_mem_bad_p(Rem, Ext, Vmap, LocMap) ->
+    case (not ((is_list(Rem) andalso Rem =/= []) andalso al_pairp(al_cdr(Rem)))) of
+        true -> true;
+        false ->
+            Ob = al_nth(0, Rem),
+            Oo = al_nth(1, Rem),
+            D0 = xa_be_x64_v_ext_disp(Ext),
+            Oimm = case (xa_air_v_op_tag(Oo) =:= 'imm-i') of
+                true -> (D0 + xa_air_v_op_arg1(Oo));
+                false -> nil
+            end,
+            al_null(xa_be_x64_v_mem_form(
+    xa_be_x64_ra_op_gpr(Ob, Vmap, LocMap),
+    xa_be_x64_ra_op_gpr(Oo, Vmap, LocMap),
+    (xa_air_v_op_tag(Ob) =:= var),
+    xa_air_v_op_tag(Oo),
+    Oimm,
+    D0
+))
+    end.
+
+%% True when some 256-bit value of AIR-L function `air-fn` (a block parameter included, which moves on edges as a
+%% "ymmN" register) is placed outside the vector registers, or some 256-bit instruction has no register-resident
+%% lowering (xa-be-x64-wide-inst-bad-p), under the allocation (`vmap`, `loc-map`): a dual-width AVX2 function must then
+%% drop its 256-bit arms (xa-be-x64-ra-remat-ipra) instead of failing to compile.
+xa_be_x64_wide_unlowered_p(AirFn, Vmap, LocMap) ->
+    Blocks = xa_air_fn_blocks(AirFn),
+    Valtbl = xa_air_fn_valtbl(AirFn),
+    case xa_be_x64_wide_spill_loop(
+        case (Valtbl =:= nil orelse Valtbl =:= []) of
+            true -> nil;
+            false -> maps:keys(Valtbl)
+        end,
+        Valtbl,
+        Vmap,
+        LocMap
+    ) of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xa_be_x64_wide_unlowered_blks(Blocks, 0, al_len(Blocks), Valtbl, Vmap, LocMap)
+    end.
+
+%% True when a 256-bit value among the names `ns` has a location outside the vector registers.
+xa_be_x64_wide_spill_loop(Ns, Valtbl, Vmap, LocMap) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> nil;
+        false -> case (al_truthy(xa_be_x64_wide_ty_p(xa_air_v_val_type(al_car(Ns), Valtbl))) andalso
+            (xa_be_x64_ra_op_xmm([var, al_car(Ns)], Vmap, LocMap) =:= -1)) of
+            true -> true;
+            false -> xa_be_x64_wide_spill_loop(al_cdr(Ns), Valtbl, Vmap, LocMap)
+        end
+    end.
+
+%% Scan of xa-be-x64-wide-unlowered-p over blocks b..nb-1.
+% -spec xa_be_x64_wide_unlowered_blks(any(), integer(), integer(), any(), any(), any()) -> any().
+xa_be_x64_wide_unlowered_blks(Blocks, B, Nb, Valtbl, Vmap, LocMap) ->
+    case (B >= Nb) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_wide_unlowered_insts(xa_air_blk_insts(al_at(Blocks, B)), 0, Valtbl, Vmap, LocMap)) of
+            true -> true;
+            false -> xa_be_x64_wide_unlowered_blks(Blocks, al_wrap((B + 1)), Nb, Valtbl, Vmap, LocMap)
+        end
+    end.
+
+%% Scan of xa-be-x64-wide-unlowered-p over the instructions i.. of one block.
+% -spec xa_be_x64_wide_unlowered_insts(any(), integer(), any(), any(), any()) -> any().
+xa_be_x64_wide_unlowered_insts(Insts, I, Valtbl, Vmap, LocMap) ->
+    case (I >= al_len(Insts)) of
+        true -> nil;
+        false -> case al_truthy(xa_be_x64_wide_inst_bad_p(al_at(Insts, I), Valtbl, Vmap, LocMap)) of
+            true -> true;
+            false -> xa_be_x64_wide_unlowered_insts(Insts, al_wrap((I + 1)), Valtbl, Vmap, LocMap)
         end
     end.
 
@@ -2864,6 +3081,16 @@ al_div(A, B) when is_float(A), is_float(B) ->
 
 al_wrap(X) when is_integer(X) ->
     ((X + (1 bsl 60)) band ((1 bsl 61) - 1)) - (1 bsl 60).
+
+al_at(nil, _) -> nil;
+al_at({al_vec, L}, I) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L);
+al_at(L, I) when is_list(L) ->
+    Len = length(L),
+    K = case I < 0 of true -> Len + I; false -> I end,
+    lists:nth(K + 1, L).
 
 al_put(M, K, V) when is_map(M) -> maps:put(K, V, M);
 al_put({al_vec, L}, I, V) ->

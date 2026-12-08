@@ -3003,9 +3003,16 @@ xa_air_v_check_inst_typing_vec_a(Inst, Valtbl, Blocks, DataMap, FnMap, PrivP, Fn
                     true -> E1_3 = case ((Ndsts =:= 1) andalso
                         al_truthy(xa_air_v_vec_type_p(D0ty)) andalso
                         (al_str(al_nth(1, D0ty)) =:= "f64") andalso
-                        (al_nth(2, D0ty) =:= 2)) of
+                        ((al_nth(2, D0ty) =:= 2) orelse (al_nth(2, D0ty) =:= 4))) of
                         true -> Errs;
-                        false -> xa_air_v_push_err(Errs, FnName, BlkName, Src, (Opstr ++ " must produce one (vec f64 2) dst"))
+                        false ->
+                            xa_air_v_push_err(
+                                Errs,
+                                FnName,
+                                BlkName,
+                                Src,
+                                (Opstr ++ " must produce one (vec f64 2) or (vec f64 4) dst")
+                            )
                     end,
                     xa_air_v_check_all_args_type(Args, D0ty, Valtbl, FnName, BlkName, Src, Opstr, E1_3);
                     false -> case (Opstr =:= "v.broadcast") of

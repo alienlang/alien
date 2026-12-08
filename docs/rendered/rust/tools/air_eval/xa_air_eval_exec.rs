@@ -1913,7 +1913,8 @@ pub fn xaire_simd_reduce_loop(rop: String, ety: String, elems: XaaeAnyList, acc:
     }
 }
 
-/// Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, sse2, sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
+/// Models baseline x86-64 ISA capabilities reported by `l.cpu.has` (avx2, fma, the vectorizer's `avx2-fma` select, sse2,
+/// sse4.2, lzcnt, tzcnt, popcnt, bmi1/2).
 pub fn xaire_cpu_has_p(feat: String) -> bool {
     let f = string_downcase(feat);
     (
@@ -1921,10 +1922,13 @@ pub fn xaire_cpu_has_p(feat: String) -> bool {
         (
             (f == "fma") ||
             (
-                (f == "sse2") ||
+                (f == "avx2-fma") ||
                 (
-                    (f == "sse4.2") ||
-                    ((f == "lzcnt") || ((f == "tzcnt") || ((f == "popcnt") || ((f == "bmi1") || (f == "bmi2")))))
+                    (f == "sse2") ||
+                    (
+                        (f == "sse4.2") ||
+                        ((f == "lzcnt") || ((f == "tzcnt") || ((f == "popcnt") || ((f == "bmi1") || (f == "bmi2")))))
+                    )
                 )
             )
         )

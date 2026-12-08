@@ -1664,7 +1664,8 @@ xcb_step_simd(C, St, Ins, Idx) ->
                         (Op =:= 167) orelse
                         (Op =:= 173) orelse
                         (Op =:= 112) orelse
-                        (Op =:= 133)) of
+                        (Op =:= 133) orelse
+                        (Op =:= 214)) of
                         true -> [xcb_reg(St, al_wrap((16 + al_nth(2, Ins))))];
                         false -> case al_truthy(xcb_fma_p(Op)) of
                             true -> [
@@ -1753,6 +1754,9 @@ xcb_simd_float_p(Op) ->
             203,
             208,
             209,
+            212,
+            213,
+            214,
             184,
             185
         ]
@@ -1768,7 +1772,7 @@ xcb_fma_p(Op) ->
 xcb_simd_three_p(Op) ->
     xav_list_any_p(
         fun(X) -> (X =:= Op) end,
-        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176]
+        [108, 109, 110, 113, 123, 124, 125, 129, 130, 131, 161, 162, 172, 174, 175, 176, 212, 213]
     ).
 
 %% Modeled SIMD register opcodes.

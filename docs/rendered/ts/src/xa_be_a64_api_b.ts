@@ -4006,10 +4006,11 @@ function xaBeA64PostPeep(ir: unknown, callUseM: unknown, singleRetP: unknown): u
 
 /**
  * MIR build plus allocation `(air-fn mir-res ra-res)` with optional NHR non-safepoint map and AArch64 IPRA leaf clobbers,
- * after the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
+ * after every dual-width AVX2 select is sent to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: AArch64 has no 256-bit
+ * vectors) and the GC-root rule R1 product tag legalization (xa-air-l-r1w-fn).
  */
 export function xaBeA64RaRematNhrIpra(airFn00: unknown, fastRaP: unknown, checkP: unknown, target: unknown, fnLblMap: unknown, nhrM: unknown, ipraM: unknown): unknown {
-  const airFn0 = xaAirLR1wFn(airFn00);
+  const airFn0 = xaAirLR1wFn(xaAirOptLvAvx2StripFn(airFn00));
   const airFn = (al_truthy(fastRaP) ? airFn0 : xaAirRaRematPresplit(airFn0, target));
   const mir0 = xaBeA64IpraApply(xaBeA64BuildMirWithScanNhr(airFn, target, fnLblMap, nhrM), airFn, ipraM);
   const ra0 = (

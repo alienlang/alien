@@ -6431,6 +6431,21 @@ func xaAirRtCoreVecIoPart5() any {
 									},
 									[]any{alSym("set!"), alSym("flags"), []any{alSym("or"), alSym("flags"), 2}},
 								},
+								[]any{
+									alSym("if"),
+									[]any{
+										alSym("!="),
+										[]any{
+											alSym("call"),
+											"rt_cli_env_prefix_eq1",
+											alSym("ent"),
+											[]any{alSym("data"), "rt_d_env_noavx2"},
+											14,
+										},
+										0,
+									},
+									[]any{alSym("set!"), alSym("flags"), []any{alSym("or"), alSym("flags"), 4}},
+								},
 							},
 						},
 						[]any{alSym("set!"), alSym("idx"), []any{alSym("+"), alSym("idx"), 1}},

@@ -1395,7 +1395,8 @@ function xcbStepSimd(c, st, ins, idx) {
     (op === 167n) ||
     (op === 173n) ||
     (op === 112n) ||
-    (op === 133n)) ? [xcbReg(st, al_wrap((16n + nth(2n, ins))))] : (al_truthy(xcbFmaP(op)) ? [
+    (op === 133n) ||
+    (op === 214n)) ? [xcbReg(st, al_wrap((16n + nth(2n, ins))))] : (al_truthy(xcbFmaP(op)) ? [
     xcbReg(st, d),
     xcbReg(st, al_wrap((16n + nth(2n, ins)))),
     xcbReg(st, al_wrap((16n + nth(3n, ins))))
@@ -1471,6 +1472,9 @@ function xcbSimdFloatP(op) {
       203n,
       208n,
       209n,
+      212n,
+      213n,
+      214n,
       184n,
       185n
     ]
@@ -1495,7 +1499,26 @@ function xcbSimdThreeP(op) {
     ((x) => {
       return al_bool((x === op));
     }),
-    [108n, 109n, 110n, 113n, 123n, 124n, 125n, 129n, 130n, 131n, 161n, 162n, 172n, 174n, 175n, 176n]
+    [
+      108n,
+      109n,
+      110n,
+      113n,
+      123n,
+      124n,
+      125n,
+      129n,
+      130n,
+      131n,
+      161n,
+      162n,
+      172n,
+      174n,
+      175n,
+      176n,
+      212n,
+      213n
+    ]
   );
 }
 

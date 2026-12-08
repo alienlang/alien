@@ -188,7 +188,7 @@ end + xa_mem_tail_len(al_nth(1, Ins), al_nth(2, Ins))));
             true -> 9;
             false -> 8
         end;
-        AlCase_25 when AlCase_25 =:= 164; AlCase_25 =:= 165; AlCase_25 =:= 166; AlCase_25 =:= 167; AlCase_25 =:= 172; AlCase_25 =:= 173; AlCase_25 =:= 174; AlCase_25 =:= 175; AlCase_25 =:= 176; AlCase_25 =:= 177; AlCase_25 =:= 178 -> 5;
+        AlCase_25 when AlCase_25 =:= 164; AlCase_25 =:= 165; AlCase_25 =:= 166; AlCase_25 =:= 167; AlCase_25 =:= 172; AlCase_25 =:= 173; AlCase_25 =:= 174; AlCase_25 =:= 175; AlCase_25 =:= 176; AlCase_25 =:= 177; AlCase_25 =:= 178; AlCase_25 =:= 212; AlCase_25 =:= 213; AlCase_25 =:= 214 -> 5;
         168 -> case ((al_nth(1, Ins) >= 8) orelse (al_nth(2, Ins) >= 8)) of
             true -> 5;
             false -> 4
@@ -637,6 +637,9 @@ xa_enc_inst_raw_high(Ins, Vaddr, Lbls, Acc) ->
         206 -> xa_enc_xx_raw(102, 98, al_nth(1, Ins), al_nth(2, Ins), Acc);
         208 -> xa_enc_xx_raw(102, 94, al_nth(1, Ins), al_nth(2, Ins), Acc);
         209 -> xa_enc_xx_raw(102, 81, al_nth(1, Ins), al_nth(2, Ins), Acc);
+        212 -> xa_enc_vex_yyy_raw(1, 0, 92, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        213 -> xa_enc_vex_yyy_raw(1, 0, 94, al_nth(1, Ins), al_nth(2, Ins), al_nth(3, Ins), Acc);
+        214 -> xa_enc_vex_yy_pp_raw(1, 1, 81, al_nth(1, Ins), al_nth(2, Ins), Acc);
         186 -> xa_enc_fence_raw(al_nth(1, Ins), Acc);
         187 -> xa_enc_idxop_disp_raw(
             1,

@@ -1502,7 +1502,9 @@
                 (if (!= (call "rt_cli_env_prefix_eq1" ent (data "rt_d_env_gcstats") 15) 0)
                   (set! flags (or flags 1)))
                 (if (!= (call "rt_cli_env_prefix_eq1" ent (data "rt_d_env_profjson") 19) 0)
-                  (set! flags (or flags 2)))))
+                  (set! flags (or flags 2)))
+                (if (!= (call "rt_cli_env_prefix_eq1" ent (data "rt_d_env_noavx2") 14) 0)
+                  (set! flags (or flags 4)))))
             (set! idx (+ idx 1))))
         (ret flags)))))
 

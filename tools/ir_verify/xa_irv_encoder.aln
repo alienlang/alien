@@ -301,6 +301,11 @@
       (xav-gen-cross 174 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 175 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
       (xav-gen-cross 176 (list (list 0 8 15) (list 0 7 12) (list 0 8 15)))
+      ;; 256-bit f64 vsubpd / vdivpd ymm, ymm, ymm (212, 213) and vsqrtpd ymm, ymm (214): every operand crosses the VEX
+      ;; ~R / ~vvvv / ~B extension boundary independently
+      (xav-gen-cross 212 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-cross 213 (list (list 0 7 8 15) (list 0 7 8 15) (list 0 7 8 15)))
+      (xav-gen-rr-ops (list 214) (list (cons 0 1) (cons 0 7) (cons 7 8) (cons 8 12) (cons 12 15) (cons 15 0) (cons 9 9)))
       ;; FSGSBASE opcodes 177..178 (rdgsbase/wrgsbase across all 16 GPRs)
       (xav-gen-cross 177 (list regs16))
       (xav-gen-cross 178 (list regs16)))))

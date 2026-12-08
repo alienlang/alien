@@ -3025,14 +3025,14 @@ pub fn xa_lean_inst_checks(ins: Val, va: Val, tbl: Val, acc: Val) -> Val {
             let a1 = xa_lean_push_regreg(77, nth(1, ins), nth(2, ins), acc);
             xa_lean_push_aluimm(77, nth(1, ins), nth(3, ins), a1)
         }
-        108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 | 161 | 162 => {
+        108 | 109 | 110 | 113 | 123 | 124 | 125 | 129 | 130 | 131 | 161 | 162 | 212 | 213 => {
             xa_lean_push_vex(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         112 | 155 | 157 => {
             xa_lean_push_veximm(op, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
-        164 => {
-            xa_lean_push_vex(164, nth(1, ins), nth(2, ins), nth(2, ins), acc)
+        164 | 214 => {
+            xa_lean_push_vex(op, nth(1, ins), nth(2, ins), nth(2, ins), acc)
         }
         140 => {
             xa_lean_push_regreg(140, nth(2, ins), nth(2, ins), acc)

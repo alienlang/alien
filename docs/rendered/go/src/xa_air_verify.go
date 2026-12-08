@@ -2711,10 +2711,16 @@ func xaAirVCheckInstTypingVecA(inst any, valtbl any, blocks any, dataMap any, fn
 			if ((ndsts == 1) &&
 				alTruthy(xaAirVVecTypeP(d0ty)) &&
 				alEqual(alStr(nth(1, d0ty)), "f64") &&
-				alEqual(nth(2, d0ty), 2)) {
+				(alEqual(nth(2, d0ty), 2) || alEqual(nth(2, d0ty), 4))) {
 				return errs
 			} else {
-				return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " must produce one (vec f64 2) dst"))
+				return xaAirVPushErr(
+					errs,
+					fnName,
+					blkName,
+					src,
+					alCat(opstr, " must produce one (vec f64 2) or (vec f64 4) dst"),
+				)
 			}
 		}()
 		return xaAirVCheckAllArgsType(args, d0ty, valtbl, fnName, blkName, src, opstr, e1)

@@ -266,7 +266,7 @@ def xa_inst_size(ins, pos):
             return 9
         else:
             return 8
-    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 178):
+    elif al_equal(__xar_case_k, 164) or al_equal(__xar_case_k, 165) or al_equal(__xar_case_k, 166) or al_equal(__xar_case_k, 167) or al_equal(__xar_case_k, 172) or al_equal(__xar_case_k, 173) or al_equal(__xar_case_k, 174) or al_equal(__xar_case_k, 175) or al_equal(__xar_case_k, 176) or al_equal(__xar_case_k, 177) or al_equal(__xar_case_k, 178) or al_equal(__xar_case_k, 212) or al_equal(__xar_case_k, 213) or al_equal(__xar_case_k, 214):
         return 5
     elif al_equal(__xar_case_k, 168):
         if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
@@ -846,6 +846,12 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
         return xa_enc_xx_raw(102, 94, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 209):
         return xa_enc_xx_raw(102, 81, nth(1, ins), nth(2, ins), acc)
+    elif al_equal(__xar_case_k, 212):
+        return xa_enc_vex_yyy_raw(1, 0, 92, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 213):
+        return xa_enc_vex_yyy_raw(1, 0, 94, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+    elif al_equal(__xar_case_k, 214):
+        return xa_enc_vex_yy_pp_raw(1, 1, 81, nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 186):
         return xa_enc_fence_raw(nth(1, ins), acc)
     elif al_equal(__xar_case_k, 187):

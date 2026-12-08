@@ -331,7 +331,7 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
                 8
             }
         }
-        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 => {
+        164 | 165 | 166 | 167 | 172 | 173 | 174 | 175 | 176 | 177 | 178 | 212 | 213 | 214 => {
             5
         }
         168 => {
@@ -1169,6 +1169,15 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
         }
         209 => {
             xa_enc_xx_raw(102, 81, nth(1, ins), nth(2, ins), acc)
+        }
+        212 => {
+            xa_enc_vex_yyy_raw(1, 0, 92, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        213 => {
+            xa_enc_vex_yyy_raw(1, 0, 94, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        }
+        214 => {
+            xa_enc_vex_yy_pp_raw(1, 1, 81, nth(1, ins), nth(2, ins), acc)
         }
         186 => {
             xa_enc_fence_raw(nth(1, ins), acc)

@@ -1853,6 +1853,8 @@
       (vec repo need-cd "p13sle" (xrt-aln-script repo "tests/compiler/p13_simd_lane_emul_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "x64-sib-vec" ""
       (vec repo need-cd "x64sibvec" (xrt-aln-script repo "tests/compiler/x64_sib_vec_test.aln" nil) env-s))
+    (xrt-mk-job 'temp-cmd "avx2-v4f64" ""
+      (vec repo need-cd "avx2v4f64" (xrt-aln-script repo "tests/compiler/avx2_v4f64_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p12-typefacts" ""
       (vec repo need-cd "p12tf" (xrt-aln-script repo "tests/compiler/p12_typefacts_debug_compat_test.aln" nil) env-s))
     (xrt-mk-job 'temp-cmd "p12-scalar-fp-los" ""

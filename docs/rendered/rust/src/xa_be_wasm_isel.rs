@@ -4060,10 +4060,12 @@ pub fn xa_be_wasm_emit_body(fn_: Val, fx: Val, mc: Val) -> Val {
     cons(xa_obj_wasm_unreachable(a2), tail(r))
 }
 
-/// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Under
+/// Compile one AIR function to (list name type-params type-results locals body-rev), threading mc. Every dual-width
+/// AVX2 select first goes to its 128-bit arm (xa-air-opt-lv-avx2-strip-fn: SIMD128 has no 256-bit vectors); under
 /// --wasm-no-simd 128-bit copies are scalarized first and any v128 local, parameter or result left fails closed.
-pub fn xa_be_wasm_compile_fn(fn0: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val {
+pub fn xa_be_wasm_compile_fn(fn00: Val, dm: Val, flm: Val, rt_p: Val, mc: Val) -> Val {
     let ns = xa_be_wasm_o(mc, "no-simd");
+    let fn0 = xa_air_opt_lv_avx2_strip_fn(fn00);
     let fn_ = (if al_truthy(&(ns)) { xa_be_wasm_nosimd_fn(fn0) } else { fn0 });
     let nm = xa_air_fn_name(fn_);
     let pv = xa_be_wasm_param_vts(xa_air_fn_params(fn_), None);

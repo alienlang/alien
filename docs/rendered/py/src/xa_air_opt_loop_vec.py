@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 133 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 147 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -409,6 +409,140 @@ def xa_air_opt_lv_red4_i32(vop, rop, ms, fx):
     r0 = xa_air_opt_loop_emit(tail(e3), "lv_r0", "i64", rop, [head(e0), head(e1)], fx)
     r1 = xa_air_opt_loop_emit(tail(r0), "lv_r1", "i64", rop, [head(e2), head(e3)], fx)
     return xa_air_opt_loop_emit(tail(r1), "lv_r2", "i64", rop, [head(r0), head(r1)], fx)
+
+# Select block `sel-nm` of a dual-width rewrite: `(l.cpu.has (sym avx2-fma))` picks the 256-bit arm `t-nm` or the
+# 128-bit arm `f-nm`; marked `lv-avx2` for xa-air-opt-lv-avx2-strip-fn. Returns (blk . taken).
+def xa_air_opt_lv_avx2_sel(sel_nm, t_nm, f_nm, taken, fx):
+    e = xa_air_opt_loop_emit(
+        xa_air_opt_loop_ms(taken),
+        "lv_hx",
+        "b1",
+        "l.cpu.has",
+        [[sym("imm-sym"), "avx2-fma"]],
+        fx
+    )
+    return cons(
+        xa_air_mk_blk(
+            -1,
+            sel_nm,
+            None,
+            xa_air_list_to_vec(reverse(tail(e)[0])),
+            xa_air_mk_term(
+                "br",
+                [head(e), [sym("blk-ref"), t_nm, None], [sym("blk-ref"), f_nm, None]],
+                None,
+                None
+            ),
+            ["lv-avx2"]
+        ),
+        tail(e)[1]
+    )
+
+# Exit block `vz-nm` of a 256-bit arm: `v.zeroupper` (no YMM value is live past the loop), then the original loop
+# header `href-nm` with the vector header's own parameters `hvars` (in scope: the header is the only predecessor), so
+# any edge copies run after the upper halves are clean.
+def xa_air_opt_lv_avx2_vz(vz_nm, href_nm, hvars):
+    return xa_air_mk_blk(
+        -1,
+        vz_nm,
+        None,
+        [xa_air_mk_inst(None, "v.zeroupper", None, None, None, None)],
+        xa_air_opt_loop_jump([sym("blk-ref"), href_nm, hvars]),
+        None
+    )
+
+# Vector header block `b` (a `br c body exit`) with its exit edge redirected to the argument-free block `vz-nm`.
+def xa_air_opt_lv_avx2_hexit(b, vz_nm):
+    ta = xa_air_term_args(xa_air_blk_term(b))
+    return xa_air_mk_blk(
+        xa_air_blk_id(b),
+        xa_air_blk_name(b),
+        xa_air_blk_params(b),
+        xa_air_blk_insts(b),
+        xa_air_mk_term("br", [nth(0, ta), nth(1, ta), [sym("blk-ref"), vz_nm, None]], None, None),
+        xa_air_blk_attrs(b)
+    )
+
+# Function `fn` (just given a dual-width rewrite) with the `sync` effect bit (128) of its `v.zeroupper` exit added to
+# its declared effects, which must cover every effect its instructions use.
+def xa_air_opt_lv_avx2_eff(fn):
+    e = xa_air_fn_effects(fn)
+    return xa_air_mk_fn(
+        xa_air_fn_name(fn),
+        xa_air_fn_params(fn),
+        xa_air_fn_rets(fn),
+        ((e if numberp(e) else 0) | 128),
+        xa_air_fn_caps(fn),
+        xa_air_fn_blocks(fn),
+        xa_air_fn_valtbl(fn),
+        xa_air_fn_valord(fn),
+        xa_air_fn_blkidx(fn),
+        xa_air_fn_attrs(fn)
+    )
+
+# True when AIR-L function `fn` holds a dual-width `lv-avx2` select.
+def xa_air_opt_lv_avx2_p(fn):
+    blocks = xa_air_fn_blocks(fn)
+    return (xa_air_opt_loop_attr_any_p(blocks, 0, al_len(blocks), "lv-avx2") if vecp(blocks) else None)
+
+# The blocks `b..nb-1` with every `lv-avx2` select `br c A F` replaced by an unmarked `jump F` (its 128-bit arm)
+# keeping its instructions, as a list.
+def xa_air_opt_lv_avx2_unsel(blocks, b: int, nb: int, acc):
+    if (b >= nb):
+        return reverse(acc)
+    else:
+        blk = al_vec_ref(blocks, b)
+        term = xa_air_blk_term(blk)
+        targs = (None if (term is None) else xa_air_term_args(term))
+        return xa_air_opt_lv_avx2_unsel(blocks, al_wrap((b + 1)), nb, cons(
+            (
+                xa_air_mk_blk(
+                    xa_air_blk_id(blk),
+                    xa_air_blk_name(blk),
+                    xa_air_blk_params(blk),
+                    xa_air_blk_insts(blk),
+                    xa_air_opt_loop_jump(nth(2, targs)),
+                    None
+                )
+                if (al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(blk), "lv-avx2")) and
+                    (not (term is None)) and
+                    al_equal(xa_air_opt_licm_opstr(xa_air_term_op(term)), "br") and
+                    al_num_eq(xa_list_len(targs), 3))
+                else blk
+            ),
+            acc
+        ))
+
+# Function `fn` with every dual-width select statically sent to its 128-bit arm: the 256-bit loops become
+# unreachable and are removed, and so is the dead CPU test. Run by every backend without 256-bit vectors (AArch64,
+# wasm32) before lowering, and by x86-64 when a 256-bit value would not stay in a register. A 256-bit arm still
+# reachable afterwards is a compiler error (fail closed).
+def xa_air_opt_lv_avx2_strip_fn(fn):
+    if (not al_truthy(xa_air_opt_lv_avx2_p(fn))):
+        return fn
+    else:
+        blocks = xa_air_fn_blocks(fn)
+        nb = al_len(blocks)
+        rw = xa_air_opt_lv_avx2_names(blocks, 0, nb, {})
+        f1 = xa_air_opt_l_cfg_dce(xa_air_opt_rebuild_fn(fn, xa_air_list_to_vec(xa_air_opt_lv_avx2_unsel(blocks, 0, nb, None))))
+        b1 = xa_air_fn_blocks(f1)
+        n1 = al_len(b1)
+        if al_truthy(xa_air_opt_loop_attr_any_p(b1, 0, n1, "lv-avx2")):
+            raise RuntimeError(("loop-opt: AVX2 select not removable in " + str(xa_air_fn_name(fn))))
+        else:
+            return xa_air_opt_rebuild_fn(
+                f1,
+                xa_air_list_to_vec(xa_air_opt_loop_dce_blks(b1, 0, n1, rw, xa_air_pwf_uses(b1, 0, n1, {}), None))
+            )
+
+# Names of the `lv-avx2` blocks of `b..nb-1` as a set.
+def xa_air_opt_lv_avx2_names(blocks, b: int, nb: int, m):
+    if (b >= nb):
+        return m
+    elif al_truthy(xa_air_opt_licm_tag_p(xa_air_blk_attrs(al_vec_ref(blocks, b)), "lv-avx2")):
+        return xa_air_opt_lv_avx2_names(blocks, al_wrap((b + 1)), nb, map_put(m, xa_air_blk_name(al_vec_ref(blocks, b)), True))
+    else:
+        return xa_air_opt_lv_avx2_names(blocks, al_wrap((b + 1)), nb, m)
 
 # Matches an accumulator increment block `iblk`: computes `acc + step` (8 for tagged `val`, 1 for `i64`) and jumps
 # to `jname` with that single result. Returns `acc-val-p` (t or nil) or 'no.
@@ -1824,51 +1958,50 @@ def xa_air_opt_lv_map_prep_sc(ety, vty, expr, lp, fx, am, conds, ms):
         msc = xa_air_opt_loop_mat(nth(0, sc_info), lp, fx, am, ms, 0)
         if (msc is None):
             return None
+        elif al_equal(ety, "f32"):
+            f32s = xa_air_opt_loop_emit(tail(msc), "lv_sf", "f32", "l.cvt.f32.f64", [head(msc)], fx)
+            f64b = xa_air_opt_loop_emit(tail(f32s), "lv_sb", "f64", "l.cvt.f64.f32", [head(f32s)], fx)
+            ceq = xa_air_opt_loop_emit(
+                tail(f64b),
+                "lv_se",
+                "b1",
+                "l.fcmp",
+                [[sym("imm-sym"), "oeq"], head(f64b), head(msc)],
+                fx
+            )
+            vsc = xa_air_opt_loop_emit(
+                tail(ceq),
+                "lv_vs",
+                vty,
+                "v.broadcast",
+                [[sym("imm-type"), vty], head(f32s)],
+                fx
+            )
+            return [head(vsc), cons(head(ceq), conds), tail(vsc)]
+        elif al_equal(ety, "i32"):
+            tag_p = nth(1, sc_info)
+            su = (
+                xa_air_opt_loop_emit(tail(msc), "lv_su", "i64", "l.sar", [head(msc), [sym("imm-i"), 3]], fx)
+                if al_truthy(tag_p)
+                else msc
+            )
+            mul_p = (al_eq(head(expr), sym("bin")) and al_equal(nth(1, expr), "v.mul"))
+            lo = (-32768 if al_truthy(mul_p) else -2147483648)
+            hi = (32767 if al_truthy(mul_p) else 2147483647)
+            cge = xa_air_opt_loop_emit(tail(su), "lv_s1", "b1", "l.ge", [head(su), [sym("imm-i"), lo]], fx)
+            cle = xa_air_opt_loop_emit(tail(cge), "lv_s2", "b1", "l.le", [head(su), [sym("imm-i"), hi]], fx)
+            vsc = xa_air_opt_loop_emit(tail(cle), "lv_vs", vty, "v.broadcast", [[sym("imm-type"), vty], head(su)], fx)
+            return [head(vsc), cons(head(cge), cons(head(cle), conds)), tail(vsc)]
         else:
-            if al_equal(ety, "f32"):
-                f32s = xa_air_opt_loop_emit(tail(msc), "lv_sf", "f32", "l.cvt.f32.f64", [head(msc)], fx)
-                f64b = xa_air_opt_loop_emit(tail(f32s), "lv_sb", "f64", "l.cvt.f64.f32", [head(f32s)], fx)
-                ceq = xa_air_opt_loop_emit(
-                    tail(f64b),
-                    "lv_se",
-                    "b1",
-                    "l.fcmp",
-                    [[sym("imm-sym"), "oeq"], head(f64b), head(msc)],
-                    fx
-                )
-                vsc = xa_air_opt_loop_emit(
-                    tail(ceq),
-                    "lv_vs",
-                    vty,
-                    "v.broadcast",
-                    [[sym("imm-type"), vty], head(f32s)],
-                    fx
-                )
-                return [head(vsc), cons(head(ceq), conds), tail(vsc)]
-            elif al_equal(ety, "i32"):
-                tag_p = nth(1, sc_info)
-                su = (
-                    xa_air_opt_loop_emit(tail(msc), "lv_su", "i64", "l.sar", [head(msc), [sym("imm-i"), 3]], fx)
-                    if al_truthy(tag_p)
-                    else msc
-                )
-                mul_p = (al_eq(head(expr), sym("bin")) and al_equal(nth(1, expr), "v.mul"))
-                lo = (-32768 if al_truthy(mul_p) else -2147483648)
-                hi = (32767 if al_truthy(mul_p) else 2147483647)
-                cge = xa_air_opt_loop_emit(tail(su), "lv_s1", "b1", "l.ge", [head(su), [sym("imm-i"), lo]], fx)
-                cle = xa_air_opt_loop_emit(tail(cge), "lv_s2", "b1", "l.le", [head(su), [sym("imm-i"), hi]], fx)
-                vsc = xa_air_opt_loop_emit(tail(cle), "lv_vs", vty, "v.broadcast", [[sym("imm-type"), vty], head(su)], fx)
-                return [head(vsc), cons(head(cge), cons(head(cle), conds)), tail(vsc)]
-            else:
-                vsc = xa_air_opt_loop_emit(
-                    tail(msc),
-                    "lv_vs",
-                    vty,
-                    "v.broadcast",
-                    [[sym("imm-type"), vty], head(msc)],
-                    fx
-                )
-                return [head(vsc), conds, tail(vsc)]
+            vsc = xa_air_opt_loop_emit(
+                tail(msc),
+                "lv_vs",
+                vty,
+                "v.broadcast",
+                [[sym("imm-type"), vty], head(msc)],
+                fx
+            )
+            return [head(vsc), conds, tail(vsc)]
 
 # Returns the `i32` overflow tracking kind for a map (`'add`, `'sub`, `'mul`), or nil when no overflow check is needed.
 def xa_air_opt_lv_map_ovf_kind(ety, expr):
@@ -1912,8 +2045,141 @@ def xa_air_opt_lv_map_ovf_exit(ve_nm, lp, dps, ovf_kind, fx, taken):
         None
     )
 
-# Second half of xa-air-opt-lv-emit-map: broadcasts any scalar operand, builds `vhdr`, `vbody`, optional `vexit`, and `dblk`.
+# Second half of xa-air-opt-lv-emit-map: a dual-width `f64` map (xa-air-opt-lv-map-w4-p) goes to
+# xa-air-opt-lv-emit-map-dual; otherwise broadcasts any scalar operand and builds `vhdr`, `vbody`, optional `vexit`, and
+# `dblk`.
 def xa_air_opt_lv_emit_map_build(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms):
+    if al_truthy(xa_air_opt_lv_map_w4_p(spec)):
+        return xa_air_opt_lv_emit_map_dual(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
+    else:
+        return xa_air_opt_lv_emit_map_w2(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms)
+
+# True when an `f64` map expression also runs 4 lanes per vector: an elementwise or scalar-broadcast add, sub, mul or
+# div, or an axpy (`min`/`max` keep the 2-lane form).
+def xa_air_opt_lv_map_w4_p(spec):
+    expr = spec[7]
+    vop = (nth(1, expr) if al_eq(head(expr), sym("bin")) else "")
+    return (
+        al_equal(spec[0], "f64") and
+        (
+            al_eq(head(expr), sym("axpy")) or
+            (
+                al_equal(vop, "v.add") or
+                (al_equal(vop, "v.sub") or (al_equal(vop, "v.mul") or al_equal(vop, "v.div")))
+            )
+        )
+    )
+
+# Loop-invariant scalar operand of a map expression (the axpy multiplier or a `('sc op _)` leaf), or nil.
+def xa_air_opt_lv_map_sc_op(expr):
+    if al_eq(head(expr), sym("axpy")):
+        return nth(3, expr)
+    elif al_eq(head(nth(2, expr)), sym("sc")):
+        return nth(1, nth(2, expr))
+    elif al_eq(head(nth(3, expr)), sym("sc")):
+        return nth(1, nth(3, expr))
+    else:
+        return None
+
+# One arm of a dual-width `f64` map at `w` lanes: the vector header `X <= lim` (exit redirected to the `v.zeroupper`
+# block `vz-nm` when given), a preheader `pre-nm` broadcasting the materialized scalar `msc` (nil: none) at that width,
+# and the map body. Returns (list vhdr-blk pre-blk body-blk vh-name taken hvars).
+def xa_air_opt_lv_map_arm(fx, lp, iv, spec, w: int, lim, msc, mdst, msrcs, pre_nm, vb_nm, vz_nm, vh_args, taken):
+    vty = [sym("vec"), "f64", w]
+    vh = xa_air_opt_lv_mk_vhdr(lp, iv, fx, lim, None, vb_nm, None, taken)
+    bc = (
+        cons(None, xa_air_opt_loop_ms(nth(5, vh)))
+        if (msc is None)
+        else xa_air_opt_loop_emit(
+            xa_air_opt_loop_ms(nth(5, vh)),
+            "lv_vs",
+            vty,
+            "v.broadcast",
+            [[sym("imm-type"), vty], msc],
+            fx
+        )
+    )
+    spw = [spec[0], spec[1], spec[2], w, spec[4], spec[5], spec[6], spec[7]]
+    body = xa_air_opt_lv_map_body(vb_nm, nth(1, vh), nth(2, vh), nth(3, vh), nth(4, vh), mdst, msrcs, head(bc), None, None, iv, spw, vty, fx, tail(bc)[1])
+    return [
+        (nth(0, vh) if (vz_nm is None) else xa_air_opt_lv_avx2_hexit(nth(0, vh), vz_nm)),
+        xa_air_mk_blk(
+            -1,
+            pre_nm,
+            None,
+            xa_air_list_to_vec(reverse(tail(bc)[0])),
+            xa_air_opt_loop_jump([sym("blk-ref"), nth(1, vh), vh_args]),
+            None
+        ),
+        head(body),
+        nth(1, vh),
+        tail(body),
+        nth(2, vh)
+    ]
+
+# Dual-width elementwise `f64` map: the dispatch of xa-air-opt-lv-emit-map (bounds, writability and disjointness) also
+# materializes the scalar operand once and the 4-lane limit L - 4 step (exact: the 2-lane conditions give L >= 2 step
+# >= 0), then an `lv-avx2` select (xa-air-opt-lv-avx2-sel) picks the 4-lane loop (its broadcast in its own preheader,
+# exit through `v.zeroupper`) or the 2-lane loop; both leave at most 3 or 1 iterations to the original scalar loop.
+# Returns (new-fn . (vh2-name vh4-name)) or nil.
+def xa_air_opt_lv_emit_map_dual(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms):
+    sc = xa_air_opt_lv_map_sc_op(spec[7])
+    msc = (cons(None, ms) if (sc is None) else xa_air_opt_loop_mat(sc, lp, fx, dk[2], ms, 0))
+    if (msc is None):
+        return None
+    else:
+        l4 = xa_air_opt_loop_emit(
+            tail(msc),
+            "lv_v4",
+            "i64",
+            "l.sub",
+            [pr[2], [sym("imm-i"), al_wrap((4 * iv[5]))]],
+            fx
+        )
+        all = xa_air_opt_loop_all(conds, tail(l4), fx)
+        nm = xa_air_opt_lv_u_dual_names(lp, fx, tail(all)[1])
+        dps = xa_air_opt_loop_param_vars(dk[1], None)
+        pwf_idx = spec[6]
+        vh_args = (xa_air_opt_lv_set_nth(dps, pwf_idx, [sym("imm-i"), 1], 0, None) if (pwf_idx >= 0) else dps)
+        arm2 = xa_air_opt_lv_map_arm(fx, lp, iv, spec, 2, pr[1], head(msc), mdst, msrcs, nm[3], nm[5], None, vh_args, nm[7])
+        arm4 = xa_air_opt_lv_map_arm(fx, lp, iv, spec, 4, head(l4), head(msc), mdst, msrcs, nm[2], nm[4], nm[6], vh_args, nth(4, arm2))
+        sel = xa_air_opt_lv_avx2_sel(nm[1], nm[2], nm[3], nth(4, arm4), fx)
+        dblk = xa_air_opt_loop_disp_blk(
+            dk,
+            tail(all),
+            xa_air_mk_term(
+                "br",
+                [head(all), [sym("blk-ref"), nm[1], None], [sym("blk-ref"), lp[5], dps]],
+                None,
+                None
+            )
+        )
+        vz = xa_air_opt_lv_avx2_vz(nm[6], lp[5], nth(5, arm4))
+        return cons(
+            xa_air_opt_lv_avx2_eff(xa_air_opt_loop_assemble(
+                fn,
+                fx,
+                lp,
+                {},
+                [
+                    dblk,
+                    head(sel),
+                    nth(1, arm4),
+                    nth(0, arm4),
+                    nth(2, arm4),
+                    vz,
+                    nth(1, arm2),
+                    nth(0, arm2),
+                    nth(2, arm2)
+                ],
+                dk[0]
+            )),
+            [nth(3, arm2), nth(3, arm4)]
+        )
+
+# The 2-lane (or single-width) map build of xa-air-opt-lv-emit-map-build: broadcasts any scalar operand, builds
+# `vhdr`, `vbody`, optional `vexit`, and `dblk`.
+def xa_air_opt_lv_emit_map_w2(fn, fx, lp, iv, spec, dk, pr, mdst, msrcs, conds, ms):
     ety = spec[0]
     lanes = spec[3]
     vty = [sym("vec"), ety, lanes]
@@ -2194,15 +2460,7 @@ def xa_air_opt_lv_emit_i32_sumdot(fn, fx, lp, iv, spec):
     dot_p = al_eq(spec[0], sym("dot"))
     pr = xa_air_opt_lv_pre_range(lp, iv, fx, dk, 4)
     msa = (None if (pr is None) else xa_air_opt_loop_mat(spec[1], lp, fx, am, pr[4], 0))
-    msb = (
-        None
-        if (msa is None)
-        else (
-            xa_air_opt_loop_mat(spec[2], lp, fx, am, tail(msa), 0)
-            if al_truthy(dot_p)
-            else cons(None, tail(msa))
-        )
-    )
+    msb = (None if (msa is None) else (xa_air_opt_loop_mat(spec[2], lp, fx, am, tail(msa), 0) if al_truthy(dot_p) else cons(None, tail(msa))))
     if (msb is None):
         return None
     else:
@@ -2543,11 +2801,7 @@ def xa_air_opt_lv_match_int_mm(lp, iv, fx):
                 if al_truthy(aval)
                 else xv
             )
-            a_cmp = (
-                nth(1, b)
-                if al_truthy(xa_air_opt_loop_x_p(nth(1, b), pn, aval, fx))
-                else (nth(2, b) if al_truthy(xa_air_opt_loop_x_p(nth(2, b), pn, aval, fx)) else None)
-            )
+            a_cmp = (nth(1, b) if al_truthy(xa_air_opt_loop_x_p(nth(1, b), pn, aval, fx)) else (nth(2, b) if al_truthy(xa_air_opt_loop_x_p(nth(2, b), pn, aval, fx)) else None))
             dir = (
                 None
                 if ((xb is None) or (a_cmp is None))
@@ -2616,11 +2870,7 @@ def xa_air_opt_lv_match_i64_mm_chk61(tblk, lp, iv, fx):
                     al_equal(xa_air_opt_loop_def_args(nth(3, b), fx), [sh_op])))):
                 return None
             else:
-                a_cmp = (
-                    nth(1, b)
-                    if al_truthy(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), True, fx))
-                    else (nth(2, b) if al_truthy(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), True, fx)) else None)
-                )
+                a_cmp = (nth(1, b) if al_truthy(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), True, fx)) else (nth(2, b) if al_truthy(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), True, fx)) else None))
                 dir = (
                     None
                     if (a_cmp is None)
@@ -2679,11 +2929,7 @@ def xa_air_opt_lv_match_i64_mm_chk61(tblk, lp, iv, fx):
                     (not al_equal(nth(3, b), [sym("var"), nth(0, head(jps))]))):
                     return None
                 else:
-                    a_cmp = (
-                        nth(1, b)
-                        if al_truthy(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), True, fx))
-                        else (nth(2, b) if al_truthy(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), True, fx)) else None)
-                    )
+                    a_cmp = (nth(1, b) if al_truthy(xa_air_opt_loop_x_p(nth(1, b), nth(7, b), True, fx)) else (nth(2, b) if al_truthy(xa_air_opt_loop_x_p(nth(2, b), nth(7, b), True, fx)) else None))
                     dir = (
                         None
                         if (a_cmp is None)
@@ -3952,9 +4198,19 @@ def xa_air_opt_lv_try_hdrs(hdrs, fn, fx, done):
             elif ((r is None) or (not al_truthy(xa_air_opt_loop_fn_ok_p(head(r))))):
                 return xa_air_opt_lv_try_hdrs(tail(hdrs), fn, fx, map_put(done, key, True))
             else:
-                vh = tail(r)
-                d1 = map_put(map_put(map_put(map_put(done, key, True), ("vec:" + vh), True), ("lsr:" + vh), True), ("unroll:" + vh), True)
-                return [head(r), d1, True]
+                return [
+                    head(r),
+                    xa_air_opt_lv_done_vhs(map_put(done, key, True), (tail(r) if pairp(tail(r)) else [tail(r)])),
+                    True
+                ]
+
+# `done` with the vectorization, strength-reduction and unrolling keys of every new vector header name of `vhs` set,
+# so later phases leave the vector loops (both arms of a dual-width rewrite) alone.
+def xa_air_opt_lv_done_vhs(done, vhs):
+    if (vhs is None):
+        return done
+    else:
+        return xa_air_opt_lv_done_vhs(map_put(map_put(map_put(done, ("vec:" + head(vhs)), True), ("lsr:" + head(vhs)), True), ("unroll:" + head(vhs)), True), tail(vhs))
 
 # Runs the 128-bit SIMD auto-vectorization phase until no candidate loop remains or budget `left` is spent:
 # returns `(fn done count)`.
@@ -3985,13 +4241,17 @@ def xa_air_opt_lv_st_fmm(name, win, exit):
 def xa_air_opt_lv_st_fn(name, body, back):
     return ("  (func " + name + " ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64)) -> (val)\n" + "    (attrs (effects read write alloc move hp trap div) loop-opt)\n" + "    (block entry ((d val ((kind f64-vec))) (a val ((kind f64-vec))) (e val ((kind vec))) (n i64) (k f64))\n" + "      (jump (hdr d (i 0))))\n" + "    (block hdr ((dv val ((kind f64-vec))) (i i64)) (attrs loop-header)\n" + "      (= (c b1) (l.lt i n))\n" + "      (br c body done))\n" + "    (block body ()\n" + body + "    (block st ()\n" + "      (= (xa f64) (l.loadx (type f64) a i (i 8) (i 11)))\n" + "      (= (xm f64) (l.fmul xa k))\n" + "      (l.storex (type f64) dv i (i 8) (i 11) xm)\n" + "      (jump (lat dv)))\n" + "    (block lat ((mv val ((kind f64-vec))))\n" + "      (= (i2 i64) (l.add i (i 1)))\n" + "      (jump " + back + "))\n" + "    (block done ()\n" + "      (ret dv)))\n")
 
-# Carried-`dst` map, cold-call map and second-value min/max checks over the transformed loop self-test module `m`:
-# nil when all pass, else the failure list.
+# Carried-`dst` map (a dual-width `f64` map whose stripped form is the 2-lane loop), cold-call map and second-value
+# min/max checks over the transformed loop self-test module `m`: nil when all pass, else the failure list.
 def xa_air_opt_lv_st_checks(m):
     return xa_air_opt_licm_st_fails(
         [
             xa_air_opt_licm_st_check(
-                al_bool(al_num_eq(xa_air_opt_loop_st_n(m, "lp_fcarry", "v.mul"), 1)),
+                (
+                    xa_air_opt_lv_st_dual_ok(m, "lp_fcarry", 2, 1)
+                    if al_num_eq(xa_air_opt_loop_st_n(m, "lp_fcarry", "v.mul"), 2)
+                    else None
+                ),
                 "loop-vec-carried-map"
             ),
             xa_air_opt_licm_st_check(
