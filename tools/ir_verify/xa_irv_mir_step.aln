@@ -1870,7 +1870,7 @@
 
 ;; Analysis 1 checks of one MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])`: its own entry
 ;; label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
-(def- xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool))
+(def- xav-amir-fn-bounds-err (fent ll (fn-entries xai-str-set) (code-lbls xai-str-set) (strict-p bool) (allow-fpx bool))
   (let ((flen (if (pairp fent) (xav-list-len fent) -1)))
     (if (not (or (fx= flen 5) (fx= flen 6)))
       "malformed AIR MIR function entry"
@@ -1887,7 +1887,7 @@
            (cat fn-name ": AIR MIR function must start with (0 fn-lbl)"))
           ((and (null (nth 3 fent)) (not (xav-amir-has-guard-p insts req-frame)))
            (cat fn-name ": missing entry stack guard (gs:[504])"))
-          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p)))))))
+          (t (xav-amir-check-bounds-loop insts 0 fn-name (if (null ll) (map) ll) fn-entries code-lbls strict-p allow-fpx)))))))
 
 ;; Verify one AIR-lowered x86-64 MIR function entry `(fn-lbl meta-ngc tot-bytes noguard-p insts [jtbls])` that already
 ;; passed the module-wide Analysis 1 pre-pass (xav-amir-fn-bounds-err in xav-amir-compute-interproc). A function
@@ -2013,7 +2013,7 @@
      (let* ((ins (car insts))
             (alen (if (pairp ins) (xav-list-len ins) -1)))
        (cond
-         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 214)))
+         ((not (and (fx> alen 0) (numberp (car ins)) (>= (car ins) 0) (<= (car ins) 226)))
           (values (cat fname "@" (str idx) ": malformed IR instruction (expected a proper list headed by an opcode 0..214): "
                        (str ins))
                   code-lbls owners dup-err ll))
@@ -2109,6 +2109,8 @@
     ((equal (xav-air-id (car form)) "air-module")
      (bind (ok msg nf) (xav-air-verify-mod form)
        (values ok msg nf 0 0)))
+    ((and (pairp (xav-mir-dump-root-of form "x64")) (fx= (xav-list-len form) 6))
+     (values nil "rt-air-v1 requires linked-image verification with --image" 0 0 0))
     ((pairp (xav-mir-dump-root-of form "x64"))
      (bind (serr code-lbls dup-err llmaps) (xav-amir-dump-pre form)
        (if (not (null serr))
@@ -2130,11 +2132,12 @@
                     (values nil (cat "[" (str mode) " MIR] malformed mir-fns list (dotted tail)") (fx+ nf-h nf-l) 0 0))
                    (t
                     (let* ((fn-entries (xav-amir-collect-entries mir-fns (map)))
-                           (strict-p (xav-rt-strict-unpriv-p rt-tbls)))
+                           (strict-p (xav-rt-strict-unpriv-p rt-tbls))
+                           (allow-fpx (xav-rt-image-fpx-p rt-tbls)))
                       (bind (b-err fn-amasks fn-mvmin icache env-callers env-roots env-ext)
                         (if (or (null mir-fns) (not (null dup-err)))
                           (values nil (map) (map) (map) (map) (map) (map))
-                          (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p)))
+                          (xav-amir-compute-interproc mir-fns llmaps (list fn-entries code-lbls strict-p allow-fpx)))
                        (let* ((mir-nhr (if (and (not (null mir-fns)) (null dup-err) (null b-err))
                                          (xav-amir-compute-nhr-set mir-fns (nth 0 rt-tbls) icache)
                                          (map)))

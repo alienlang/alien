@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1307,6 +1307,28 @@ def xa_air_ra_chk_precise_blks(ord, blks, blk_spans, live_in, live_out, cstk_in,
             errs1 = xa_air_ra_chk_param_interf(blk[3], r[1], r[2], loc_map, ccm, {}, head(bs), r[0])
             return xa_air_ra_chk_precise_blks(tail(ord), blks, blk_spans, live_in, live_out, cstk_in, loc_map, vrep_m, target, counted_p, plan_m, ccm, r[3], errs1)
 
+# Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+def xa_air_ra_chk_csp_insts(minsts, i, n, blk_start, m):
+    if (i >= n):
+        return m
+    else:
+        fl = (al_vec_ref(minsts, i))[4]
+        return xa_air_ra_chk_csp_insts(minsts, al_wrap((i + 1)), n, blk_start, (
+            m
+            if al_num_eq((fl & 256), 0)
+            else map_put(m, al_wrap((blk_start + al_wrap((2 * al_wrap((i + 1)))))), al_bool((not al_num_eq((fl & 1), 0))))
+        ))
+
+# Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+def xa_air_ra_chk_csp_map(ord, blks, blk_spans, m):
+    if (ord is None):
+        return m
+    else:
+        bid = head(ord)
+        bs = blk_spans.get(bid)
+        minsts = (al_vec_ref(blks, bid))[4]
+        return xa_air_ra_chk_csp_map(tail(ord), blks, blk_spans, (m if (bs is None) else xa_air_ra_chk_csp_insts(minsts, 0, al_len(minsts), head(bs), m)))
+
 # Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 # (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 # two saves of one position, every saved register caller-saved.
@@ -1316,12 +1338,13 @@ def xa_air_ra_chk_save_plan(plan, prev, csp_m, gc_floor, n_gc_slots, owned_m, ta
     else:
         ent = head(plan)
         pos = head(ent)
+        gc_cap_p = csp_m.get(pos)
         __th_1 = (cons(("save plan position out of order: " + str(pos)), errs) if (pos <= prev) else (cons(("save plan position is no cold safepoint: " + str(pos)), errs) if (not (pos in csp_m)) else errs))
-        __th_2 = xa_air_ra_chk_save_slots(tail(ent), gc_floor, n_gc_slots, owned_m, target, {}, pos, __th_1)
+        __th_2 = xa_air_ra_chk_save_slots(tail(ent), gc_floor, n_gc_slots, gc_cap_p, owned_m, target, {}, pos, __th_1)
         return xa_air_ra_chk_save_plan(tail(plan), pos, csp_m, gc_floor, n_gc_slots, owned_m, target, __th_2)
 
 # Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-def xa_air_ra_chk_save_slots(pairs, gc_floor, n_gc_slots, owned_m, target, seen, pos, errs):
+def xa_air_ra_chk_save_slots(pairs, gc_floor, n_gc_slots, gc_cap_p, owned_m, target, seen, pos, errs):
     if (pairs is None):
         return errs
     else:
@@ -1334,8 +1357,8 @@ def xa_air_ra_chk_save_slots(pairs, gc_floor, n_gc_slots, owned_m, target, seen,
             None
             if (al_truthy(xa_air_ra_gc_slot_p(sl)) and (nth(1, sl) >= gc_floor) and (nth(1, sl) < n_gc_slots))
             else "val save outside the GC save area"
-        ) if al_eq(rk, sym("val")) else (None if (al_truthy(xa_air_ra_raw_slot_p(sl)) and (nth(1, sl) >= 0)) else "raw save not in a raw slot")))))
-        return xa_air_ra_chk_save_slots(tail(pairs), gc_floor, n_gc_slots, owned_m, target, map_put(seen, sl, True), pos, (errs if (bad is None) else cons((bad + (" at pos " + str(pos))), errs)))
+        ) if (al_eq(rk, sym("val")) and (al_truthy(gc_cap_p) or (n_gc_slots > 0))) else (None if (al_truthy(xa_air_ra_raw_slot_p(sl)) and (nth(1, sl) >= 0)) else "raw save not in a raw slot")))))
+        return xa_air_ra_chk_save_slots(tail(pairs), gc_floor, n_gc_slots, gc_cap_p, owned_m, target, map_put(seen, sl, True), pos, (errs if (bad is None) else cons((bad + (" at pos " + str(pos))), errs)))
 
 # Adds the raw save slots of a save plan (8 bytes each) to the checker's raw slot size map so the raw area must
 # cover them too.
@@ -1426,11 +1449,7 @@ def xa_air_ra_check_result_core(mfn, target, res, pr):
     has_sp = (
         True
         if (not (mfn[4] is None))
-        else (
-            True
-            if (not (xa_air_ra_ivinfo_safepoints(ivinfo) is None))
-            else (True if (not (xa_air_ra_ivinfo_csps(ivinfo) is None)) else has_catch)
-        )
+        else (True if (not (xa_air_ra_ivinfo_safepoints(ivinfo) is None)) else has_catch)
     )
     errs1 = (xa_air_ra_chk_saved_root_slots_order(saved_roots, 0, errs0) if al_truthy(counted_p) else (cons("uncounted frame must have n-gc-slots = 0", errs0) if (not al_num_eq(n_gc_slots, 0)) else errs0))
     errs2 = (
@@ -1515,10 +1534,7 @@ def xa_air_ra_check_result_core(mfn, target, res, pr):
         if al_num_eq(al_len(acfg_id_map), 0)
         else xa_air_ra_chk_arena_cfg_blks(order, xa_air_ra_mfn_blks(mfn), al_len(xa_air_ra_mfn_blks(mfn)), acfg_id_map, acfg_arena_in, acfg_cstk_in, errs16a)
     )
-    errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_wl_set_loop(
-        xa_air_ra_csp_positions(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), None),
-        {}
-    ), gc_floor, n_gc_slots, owned_m, target, errs16)
+    errs18 = xa_air_ra_chk_save_plan(plan, -1, xa_air_ra_chk_csp_map(order, mfn[3], xa_air_ra_ivinfo_blk_spans(ivinfo), {}), gc_floor, n_gc_slots, owned_m, target, errs16)
     final_errs = reverse(errs18)
     return [al_bool((final_errs is None)), final_errs]
 

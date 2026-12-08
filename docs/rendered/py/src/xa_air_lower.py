@@ -2675,8 +2675,7 @@ def xa_air_l_ternary_h_op(hn):
     else:
         return None
 
-# AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
-# W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+# Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points.
 def xa_air_l_w13_fp_builtin(hn):
     if al_equal(hn, "f64-fma"):
         return [3, 3, "rt_b_f64_fma", None]
@@ -2954,7 +2953,7 @@ def xa_air_l_rt_builtin_lo(hn):
     elif al_equal(hn, "__xa_str_range_eq"):
         return [4, 4, "rt_str_range_eq", None]
     else:
-        return None
+        return xa_air_l_w13_fp_builtin(hn)
 
 # Returns `(list min-args max-args rt-name cap-or-nil)` for builtins with first byte in `109..114` (`m`..`r`), else nil.
 def xa_air_l_rt_builtin_mid(hn):

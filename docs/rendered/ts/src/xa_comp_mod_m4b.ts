@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 187 fns, 0 structs | 19 effectful]
+// [Alien pure view (ts) | 193 fns, 0 structs | 20 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2235,7 +2235,7 @@ export function xaAirM4bParFusedChunk(task: unknown): unknown {
   const chunkDefs = nth(3n, task);
   const cmodp = nth(4n, task);
   const fnSigs = nth(5n, task);
-  const fnLblMap0 = nth(6n, task);
+  const fnLblMap0 = xaBeX64FpxLabelMap(nth(6n, task));
   const topFn = nth(7n, task);
   const wopts = nth(8n, task);
   const initJitP = nth(0n, wopts);
@@ -2526,7 +2526,7 @@ export function xaAirM4bStage2RtPrep(uRefs: unknown, cmod0b: unknown, usesJitP: 
       ? (() => {
         const rtData0 = xaAirM4bRtDataOpts(bcloRefs, null);
         const defLbls = xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nth(1n, sst2)));
-        return xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, null);
+        return xaAirRtFilterDefinedSyms(xaAirRtJitSymsX64(rtFnLblMap, xaBeX64FpxUserTable()), defLbls, null);
       })()
       : null
   );
@@ -2572,20 +2572,22 @@ export function xaAirM4bStage1UserMtOpts(forms: unknown, capsStr: unknown, shk: 
   const cmod00 = (
     (mtOpts === null)
       ? xaAirPrepCmodOpts(forms, capsStr, shk, null, pure, o2, null, null, true)
-      : xaAirPrepCmodCore(
-        forms,
-        capsStr,
-        shk,
-        null,
-        pure,
-        o2,
-        null,
-        null,
-        true,
-        xaAirCliTcMode(),
-        null,
-        null,
-        mtOpts
+      : xaXaoCmodFpContract(
+        xaAirPrepCmodCore(
+          forms,
+          capsStr,
+          shk,
+          null,
+          pure,
+          o2,
+          null,
+          null,
+          true,
+          xaAirCliTcMode(),
+          null,
+          null,
+          mtOpts
+        )
       )
   );
   const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod00) : cmod00);
@@ -2760,18 +2762,19 @@ export function xaCompileAirM4bElfFullProf(forms: unknown, capsStr: unknown, shk
 /** Verified builds materialize a whole user module and never retry with the unchecked fused pipeline. */
 /** @caps (!jit !io !try) */
 export function xaAirM4bElfFromPrep(mod1c: unknown, mres0: unknown, o2: unknown, prof: unknown): unknown {
+  const mod = xaXaoCmodFpContract(mod1c);
   if (al_truthy(xaCliVerifyIrP())) {
-    return xaAirM4bVerifiedCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof);
+    return xaAirM4bVerifiedCmodElf(xaAirPrepCmodCanonTail(mod, mres0, o2), prof);
   } else {
     const r = xaTry(
       (() => {
-        return xaAirM4bOverlapElf(mod1c, mres0, o2, prof);
+        return xaAirM4bOverlapElf(mod, mres0, o2, prof);
       })
     );
     if (al_equal(al_at(r, 0n), sym("ok"))) {
       return al_at(r, 1n);
     } else {
-      return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod1c, mres0, o2), prof);
+      return xaCompileAirM4bCmodElf(xaAirPrepCmodCanonTail(mod, mres0, o2), prof);
     }
   }
 }
@@ -3068,7 +3071,7 @@ export function xaAirM4bParFusedHfuncChunk(task: unknown): unknown {
   const chunkHfuncs = nth(1n, task);
   const cmodw = nth(2n, task);
   const dataKinds = nth(3n, task);
-  const fnLblMap = nth(4n, task);
+  const fnLblMap = xaBeX64FpxLabelMap(nth(4n, task));
   const dataMap = nth(5n, task);
   const topFn = nth(6n, task);
   const wopts = nth(7n, task);
@@ -3214,7 +3217,7 @@ export function xaCompRtParFullWorker(task: unknown): unknown {
     xaCmodXcmbigord(mf),
     xaCmodXcmquos(mf),
     xaCmodXcmdata(mf),
-    xaAirRtJitSymsFrom(rtFnLblMap)
+    xaAirRtJitSymsX64(rtFnLblMap, xaBeX64FpxUserTable())
   ];
 }
 
@@ -4042,15 +4045,24 @@ export function xaAirM4bFinishHmodIr(cmod0: unknown, topFn: unknown, prof: unkno
   return xaDwarfFinishElf(modf, sstf, rtdata, udata, (al_truthy(jitNoteP) ? ("M4B_X64_" + "JIT_V01") : null));
 }
 
-/** Emit checked functions and top-level initialization in the same order as the stock ELF path. */
+/**
+ * Emit checked functions and top-level initialization in the same order as the stock ELF path.
+ * Compile user AIR-L functions with the verified single-threaded IR pipeline, returning `(list modf sstf user-irs pre-init)`.
+ */
 // local
-function xaAirM4bStage3Verified(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, topFn: unknown, sst: unknown): unknown {
+function xaAirM4bStage3VerifiedIrs(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, topFn: unknown, sst: unknown): unknown {
   const split = xaAirSplitTopFn(funcs, topFn, xaCmodXcmfuns(cmod), null, null);
   const tgt = xaAirRaTargetX64();
   const user = xaObjX64CompileFnsTdIr(head(split), fnLblMap, dataMap, cmod, tgt, null, true, null);
   const top = xaObjX64CompileFnsTdIr(tail(split), fnLblMap, dataMap, head(user), tgt, null, true, null);
   const init = xaAirM4bCompileInitProgram(head(top), topFn, xaAirStreamIrs(tail(user), sst));
-  return cons(head(init), xaAirStreamIrs(tail(top), tail(init)));
+  return [head(init), xaAirStreamIrs(tail(top), tail(init)), xaAppendFast(tail(user), tail(top)), head(top)];
+}
+
+// local
+function xaAirM4bStage3Verified(funcs: unknown, fnLblMap: unknown, dataMap: unknown, cmod: unknown, topFn: unknown, sst: unknown): unknown {
+  const r = xaAirM4bStage3VerifiedIrs(funcs, fnLblMap, dataMap, cmod, topFn, sst);
+  return cons(nth(0n, r), nth(1n, r));
 }
 
 /** A distinct native ELF entry prevents older compilers from silently accepting a verified build request. */
@@ -4131,5 +4143,182 @@ export function xaDaemonPrefix(): unknown {
 /** @caps (!jit !io !try) */
 export function xaDaemonCompile(forms: unknown, _pfx: unknown): unknown {
   return xaCompileAirM4bElfPacked(forms);
+}
+
+/** Resolve stub `(name . kind)` pairs against the final label table `tbl` into `(name kind start-va nil)`. */
+// local
+function xaM4bImgStubs(pairs: unknown, tbl: unknown, acc: unknown): unknown {
+  if ((pairs === null)) {
+    return acc;
+  } else {
+    const nm = head(head(pairs));
+    const va = xaLblGetVal(nm, tbl);
+    return xaM4bImgStubs(tail(pairs), tbl, (numberp(va) ? cons([nm, sym("stub"), va, null], acc) : acc));
+  }
+}
+
+/** Resolve linked runtime routine names in `[4194496, code-end-va)` against `tbl` and the whole-runtime `fpre` table. */
+// local
+function xaM4bImgRts(rnames: unknown, fpre: unknown, tbl: unknown, codeEndVa: unknown, seen: unknown, acc: unknown): unknown {
+  if ((rnames === null)) {
+    return acc;
+  } else {
+    const nm = head(rnames);
+    const va = xaLblGetVal(nm, tbl);
+    if ((numberp(va) && (va >= 4194496n) && (va < codeEndVa) && (!seen.has(nm)))) {
+      return xaM4bImgRts(tail(rnames), fpre, tbl, codeEndVa, mapPut(seen, nm, true), cons([nm, sym("rt"), va, al_bool((!(xaSbGetVal(nm, fpre) === null)))], acc));
+    } else {
+      return xaM4bImgRts(tail(rnames), fpre, tbl, codeEndVa, seen, acc);
+    }
+  }
+}
+
+/** Resolve user AIR-L functions against `fn-lbl-map` and `tbl` into `(lbl 'user start-va air-name)`. */
+// local
+function xaM4bImgUsers(lfuncs: unknown, fnLblMap: unknown, tbl: unknown, seen: unknown, acc: unknown): unknown {
+  if ((lfuncs === null)) {
+    return acc;
+  } else {
+    const nm = xaAirFnName(head(lfuncs));
+    const ent = (fnLblMap.get(nm) ?? null);
+    const lbl = (pairp(ent) ? head(ent) : null);
+    const va = (stringp(lbl) ? xaLblGetVal(lbl, tbl) : null);
+    if ((numberp(va) && (!seen.has(lbl)))) {
+      return xaM4bImgUsers(tail(lfuncs), fnLblMap, tbl, mapPut(seen, lbl, true), cons([lbl, sym("user"), va, nm], acc));
+    } else {
+      return xaM4bImgUsers(tail(lfuncs), fnLblMap, tbl, seen, acc);
+    }
+  }
+}
+
+/** Collect all top-level tiled items (stubs, runtime routines, user functions, `xa_init_program`) for `(rt-air-v1 ...)`. */
+// local
+function xaM4bImgCollectItems(trampIr: unknown, stubIr: unknown, rtKeptMap: unknown, lfuncs: unknown, fnLblMap: unknown, fpre: unknown, tbl: unknown, codeEndVa: unknown): unknown {
+  const s0 = xaM4bIrTopLabels(trampIr, sym("stub"), new Map(), null);
+  const s1 = xaM4bIrTopLabels(stubIr, sym("stub"), head(s0), tail(s0));
+  const s2 = (
+    numberp(xaLblGetVal("xa_init_program", tbl))
+      ? cons(cons("xa_init_program", sym("stub")), tail(s1))
+      : tail(s1)
+  );
+  const seen1 = mapPut(head(s1), "xa_init_program", true);
+  const a0 = xaM4bImgStubs(s2, tbl, null);
+  const rnames = ((rtKeptMap === null) ? null : mapKeys(rtKeptMap));
+  const a1 = xaM4bImgRts(rnames, fpre, tbl, codeEndVa, seen1, a0);
+  return xaM4bImgUsers(lfuncs, fnLblMap, tbl, seen1, a1);
+}
+
+/**
+ * Compile `forms` to a verified production M4b x86-64 ELF at `elf-path` and write its matching `(rt-air-v1 ...)`
+ * AIR-H/AIR-L/MIR verification dump to `dump-path` for offline `alien-ir-verify --image` verification.
+ */
+/** @caps (!fs-rw !jit !io !try) */
+export function xaDumpAirM4bImageTo(forms: unknown, elfPath: unknown, dumpPath: unknown, o2: unknown): unknown {
+  const cmod0 = xaXaoCmodFpContract(xaAirPrepCmodOpts(forms, "all", true, null, true, o2, null, null, true));
+  const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);
+  const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
+  const lr = xaAirLLowerModCmodOpts(cmod0, topFn, ["module", true, null]);
+  const hmod = (al_truthy(xaAirErrP(lr)) ? (() => { throw new Error(tail(lr)); })() : tail(lr));
+  const modData = xaAirModData(hmod);
+  const dataMap = xaAirBuildDataMapLoop(modData, new Map());
+  const lmod = xaAirOptCompileHmod(null, hmod);
+  const lfuncs = xaAirModFuncs(lmod);
+  const fnLblMap = xaAirRegLiftedLamsLoop(lfuncs, fnLblMap0, 0n);
+  const cmod0b = xaAirEmitLamClos(lfuncs, fnLblMap, topFn, cmod0);
+  const _verify = xaAirM4bVerifyUser(lmod);
+  const bcloRefs0 = xaAirRtCollectBcloRefs(lmod, cmod0b);
+  const bcloTbl = xaAirRtBcloTable();
+  const index = xaCompTmplIndex(xaAirM4bTmplTexts());
+  const uRefs = xaAirRtShakeScanModFns(lfuncs, null);
+  const raw = xaAirM4bSelectRtRawPrep(uRefs, cmod0b, null, bcloRefs0, null, bcloTbl, index, null, al_bool((!al_truthy(o2))));
+  const cliMainP = xaAirM4bMainExportP(cmod0b);
+  const trampIr = xaAirM4bTrampolineIrOpts(cliMainP);
+  const stubIr = xaAirM4bNonjitStubsIr(nth(4n, raw));
+  const sst1a = xaStreamAddIr(trampIr, 4194304n, xaStreamNew(xaElfCodeOff(), null));
+  const sst1 = ((stubIr === null) ? sst1a : xaStreamAddIr(stubIr, 4194304n, sst1a));
+  const rpr = xaAirParLowerCompileRt(
+    nth(1n, raw),
+    "x86-64",
+    nth(2n, raw),
+    bcloTbl,
+    nth(0n, raw),
+    nth(3n, raw),
+    null,
+    cmod0b,
+    sst1,
+    index
+  );
+  const bcloRefs = (
+    pairp(nth(5n, raw))
+      ? xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromLists(nth(2n, rpr), head(nth(5n, raw))))
+      : xaAirM4bMergeBclos(bcloRefs0, xaAirRtBcloRefsFromFnLists(nth(2n, rpr), nth(0n, raw), null, bcloTbl))
+  );
+  const ipr3 = xaAirM4bStage3VerifiedIrs(lfuncs, fnLblMap, dataMap, nth(0n, rpr), topFn, nth(1n, rpr));
+  const modf = nth(0n, ipr3);
+  const sstf = nth(1n, ipr3);
+  const userIrs = nth(2n, ipr3);
+  const preInit = nth(3n, ipr3);
+  const initQuos = reverse(xaCmodXcmquos(preInit));
+  const initArgs = [
+    xaCmodXcmid(preInit),
+    topFn,
+    al_bool((!(xaCmodXcmtops(preInit) === null))),
+    reverse(xaCmodXcmsymord(preInit)),
+    reverse(xaCmodXcmbigord(preInit)),
+    ((initQuos === null) ? null : reverse(xaCmodXcmstrord(preInit))),
+    initQuos
+  ];
+  const jtblM = xaM4bJtblsToMap(
+    xaDumpAirMirExtractJtbls(xaCmodXcmdata(modf), null, null, new Map(), null),
+    new Map()
+  );
+  const bcloRefsF = xaAirM4bMergeBclos(bcloRefs, xaAirRtCollectBcloRefs(null, modf));
+  const rtdata = xaAirM4bRtDataOpts(bcloRefsF, null);
+  const udata = xaBuildUserDataPooled(modf);
+  const bsssize = 0n;
+  const parts = xaStreamFinishElfParts(sstf, rtdata, udata, bsssize, null);
+  const elfBytes = xaChunksToBytes(tail(al_at(parts, 0n)));
+  const _welf = xaObjWriteFile(elfPath, elfBytes);
+  const tbl3 = al_at(parts, 1n);
+  const fpre = xaBeX64FpxUserTable();
+  const rawItems = xaM4bImgCollectItems(trampIr, stubIr, nth(4n, raw), lfuncs, fnLblMap, fpre, tbl3, al_wrap((4194304n + al_at(parts, 2n))));
+  const errRoots = xaAirM4bTmplErrRoots(xaAirRtShakeCoreRoots(), null);
+  const ctx = [
+    sym("rt-air-ctx"),
+    elfBytes,
+    tbl3,
+    al_at(parts, 2n),
+    al_at(parts, 3n),
+    al_at(parts, 4n),
+    al_at(parts, 5n),
+    bcloRefsF,
+    null,
+    rtdata,
+    udata,
+    bsssize,
+    rawItems,
+    xaAirRtShakeCoreRoots(),
+    errRoots,
+    null,
+    nth(2n, sstf),
+    userIrs,
+    initArgs
+  ];
+  const smir = xaM4bFmtUserMirIrs(userIrs, jtblM, cons("(\n", null));
+  const dump = xaCat5(
+    xaCat5(
+      "(",
+      xaBeX64MirDumpRoot(),
+      (al_truthy(o2) ? " \"air-m4b-o2\"" : " \"air-m4b\""),
+      "\n",
+      xaAirPrintMod(hmod)
+    ),
+    "\n",
+    xaAirPrintMod(lmod),
+    "\n",
+    xaCat3(smir, xaBeX64MirDumpRtAir(ctx), ")\n")
+  );
+  writeFile(dumpPath, dump);
+  return "OK";
 }
 

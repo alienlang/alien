@@ -1083,10 +1083,11 @@ xa_air_rt_w1d_pvec_part_06() ->
                         'let',
                         [
                             [ca, ptr, ['i64->ptr', ['+', ['+', ['-', ['val->i64', a], 5], 16], [shl, start, 3]]]],
-                            [cb, ptr, ['i64->ptr', ['+', ['+', ['-', ['val->i64', b], 5], 16], [shl, start, 3]]]]
+                            [cb, ptr, ['i64->ptr', ['+', ['+', ['-', ['val->i64', b], 5], 16], [shl, start, 3]]]],
+                            [avx, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0]]
                         ],
-                        ['if', ['or', ['==', has_avx, 0], ['<', m, 4]], [tailcall, "rt_w1x_f64_dot_sse", ca, cb, m]],
-                        [tailcall, "rt_w1x_f64_dot_avx", ca, cb, m]
+                        ['if', ['!=', avx, 0], ['if', ['>=', m, 4], [tailcall, "rt_w1x_f64_dot_avx", ca, cb, m]]],
+                        [tailcall, "rt_w1x_f64_dot_sse", ca, cb, m]
                     ]
                 ],
                 [
@@ -1596,8 +1597,12 @@ xa_air_rt_w1d_pvec_part_08() ->
                 impl,
                 [
                     'x86-64',
-                    ['if', ['>', nf, 0], [tailcall, "rt_w1x_f64_axpy_avx", dp, px, py, nf, nu, sc, res]],
-                    [tailcall, "rt_w1x_f64_axpy_sse", dp, px, py, nu, sc, res]
+                    [
+                        'if',
+                        ['!=', [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0], 0],
+                        ['if', ['>', nf, 0], [tailcall, "rt_w1x_f64_axpy_avx", dp, px, py, nf, nu, sc, res]]
+                    ],
+                    [tailcall, "rt_w1x_f64_axpy_sse", dp, px, py, ['+', [shl, nf, 2], nu], sc, res]
                 ],
                 [
                     aarch64,
@@ -2297,15 +2302,20 @@ xa_air_rt_w1d_pvec_part_12() ->
                         'let',
                         [
                             [ca, i64, ['+', ['+', ['-', ['val->i64', a], 5], 16], [shl, start, 2]]],
-                            [cb, i64, ['+', ['+', ['-', ['val->i64', b], 5], 16], [shl, start, 2]]]
+                            [cb, i64, ['+', ['+', ['-', ['val->i64', b], 5], 16], [shl, start, 2]]],
+                            [avx, i64, [load, i64, ['i64->ptr', ['sym-addr', "rt_has_avx2_fma"]], 0]]
                         ],
                         [
                             'if',
-                            ['and', ['!=', has_avx, 0], ['>=', m, 8]],
+                            ['!=', avx, 0],
                             [
-                                progn,
-                                ['if', ['!=', dot, 0], [tailcall, "rt_w1x_f32_dot_avx", ca, cb, m]],
-                                [tailcall, "rt_w1x_f32_sum_avx", ca, m]
+                                'if',
+                                ['>=', m, 8],
+                                [
+                                    progn,
+                                    ['if', ['!=', dot, 0], [tailcall, "rt_w1x_f32_dot_avx", ca, cb, m]],
+                                    [tailcall, "rt_w1x_f32_sum_avx", ca, m]
+                                ]
                             ]
                         ],
                         [

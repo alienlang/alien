@@ -1186,7 +1186,9 @@ def xcb_step_simd(c: XaiCfgMap, st, ins, idx: int):
         al_num_eq(op, 173) or
         al_num_eq(op, 112) or
         al_num_eq(op, 133) or
-        al_num_eq(op, 214)) else ([xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(xcb_fma_p(op)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(three) else ([d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] if al_num_eq(op, 158) else [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))]))))))))
+        al_num_eq(op, 214) or
+        al_num_eq(op, 225) or
+        al_num_eq(op, 226)) else ([xcb_reg(st, d)] if al_num_eq(op, 220) else ([xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(xcb_fma_p(op)) else ([xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] if al_truthy(three) else ([d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] if al_num_eq(op, 158) else [xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))])))))))))
     avs2 = xav_list_fold(
         (lambda acc, v: (cons(xcb_reg(st, v), acc) if numberp(v) else cons(v, acc))),
         None,
@@ -1255,6 +1257,11 @@ def xcb_simd_float_p(op: int) -> bool:
             212,
             213,
             214,
+            215,
+            216,
+            223,
+            225,
+            226,
             184,
             185
         ]
@@ -1262,7 +1269,7 @@ def xcb_simd_float_p(op: int) -> bool:
 
 # Fused multiply-add forms, which also read their destination.
 def xcb_fma_p(op: int) -> bool:
-    return xav_list_any_p((lambda x: al_bool(al_num_eq(x, op))), [110, 125, 161, 162, 175, 176])
+    return xav_list_any_p((lambda x: al_bool(al_num_eq(x, op))), [110, 125, 161, 162, 175, 176, 215, 216])
 
 # Three-operand AVX forms (dst, src1, src2).
 def xcb_simd_three_p(op: int) -> bool:
@@ -1314,7 +1321,14 @@ def xcb_simd_op_p(op: int) -> bool:
                     199,
                     204,
                     205,
-                    206
+                    206,
+                    217,
+                    218,
+                    219,
+                    220,
+                    221,
+                    222,
+                    224
                 ]
             )
         )
@@ -2057,6 +2071,8 @@ def xcb_split_dump(form):
         return (None, None, None, "dump root must be a list", "x64")
     elif al_equal(xav_air_id(head(form)), "air-module"):
         return (True, form, None, None, "x64")
+    elif (pairp(ri) and al_equal(head(ri), "x64") and al_num_eq(xav_list_len(form), 6)):
+        return (None, None, None, "rt-air-v1 requires linked-image verification with --image", "x64")
     elif (pairp(ri) and al_truthy(xav_mir_dump_len_ok_p(ri, form))):
         ee = xav_mir_dump_ev_err(nth(1, ri), nth(4, form))
         if (ee is None):

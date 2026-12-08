@@ -915,6 +915,7 @@
 (def- xa-be-a64-inst-word-g3 (op a1 a2 a3 a4)
   (case op
     (v-fmla (xa-be-a64-dproc2-word (fxor 237030400 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
+    (v-fmls (xa-be-a64-dproc2-word (fxor 245419008 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-fcmeq (xa-be-a64-dproc2-word (fxor 237036544 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
     (v-cmgt (xa-be-a64-dproc2-word (fxor 236991488 (xa-be-a64-v-arr-bits a1 t)) a2 a3 a4))
     (v-fcmgt (xa-be-a64-dproc2-word (fxor 782296064 (xa-be-a64-v-fp-arr-bits a1)) a2 a3 a4))
@@ -1052,7 +1053,7 @@
     (adc (xa-be-a64-dproc2-word 2583691264 a1 a2 a3))
     (else (xa-be-a64-inst-word-pq op a1 a2 a3 a4))))
 
-;; Integer NEON encodings for the two-lane PQC arithmetic.
+;; Extended integer NEON and binary16 conversion encodings.
 (def- xa-be-a64-inst-word-pq (op a1 a2 a3 a4)
   (case op
     (v-uzp1-s4 (xa-be-a64-dproc2-word 1317017600 a1 a2 a3))
@@ -1060,6 +1061,18 @@
     (v-addp-s4 (xa-be-a64-dproc2-word 1319156736 a1 a2 a3))
     (v-umull-s2 (xa-be-a64-dproc2-word 782286848 a1 a2 a3))
     (v-smull-s2 (xa-be-a64-dproc2-word 245415936 a1 a2 a3))
+    (v-smull-s4 (xa-be-a64-dproc2-word 241221632 a1 a2 a3))
+    (v-smull2-s4 (xa-be-a64-dproc2-word 1314963456 a1 a2 a3))
+    (v-smull-h8 (xa-be-a64-dproc2-word 237027328 a1 a2 a3))
+    (v-smull2-h8 (xa-be-a64-dproc2-word 1310769152 a1 a2 a3))
+    (v-saddlp-s4 (xa-be-a64-dproc2-word 1314924544 a1 a2 0))
+    ;; ARMv8.0 binary16 conversions (distinct from the FEAT_FP16 half arithmetic instructions).
+    (fcvt-sh (xa-be-a64-dproc2-word 518144000 a1 a2 0))
+    (fcvt-hs (xa-be-a64-dproc2-word 505659392 a1 a2 0))
+    (v-fcvtl-h (xa-be-a64-dproc2-word 237074432 a1 a2 0))
+    (v-fcvtl2-h (xa-be-a64-dproc2-word 1310816256 a1 a2 0))
+    (v-fcvtn-h (xa-be-a64-dproc2-word 237070336 a1 a2 0))
+    (v-fcvtn2-h (xa-be-a64-dproc2-word 1310812160 a1 a2 0))
     (v-shll-s2 (xa-be-a64-dproc2-word 782317568 a1 a2 0))
     (v-sshr (xa-be-a64-v-shr-word 251659264 a1 a2 a3 a4))
     (v-shl-d2 (xa-be-a64-dproc2-word (fxor 1329615872 (fxshl (xa-be-a64-chk-u a3 63 "shl imm") 16)) a1 a2 0))

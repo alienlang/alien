@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 175 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 180 fns, 0 structs | 2 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -770,9 +770,9 @@ pub fn xaire_bits32_to_f64(u32: Val) -> f64 {
     let rem1 = al_mod(u, p31);
     let exp = al_div(rem1, p23);
     let frac = al_mod(rem1, p23);
-    let mag = (if (exp == 255) { (if (frac == 0) { xaire_f64_inf() } else { xaire_f64_nan() }) } else { (if (exp == 0) { (if (frac == 0) { f64(0) } else { xaire_f64_ldexp(f64(frac), -149) }) } else { xaire_f64_ldexp(f64((p23 + frac)), (exp - 150)) }) });
-    if al_truthy(&(xaire_f64_nan_p(mag))) {
-        mag
+    let mag = (if (exp == 255) { xaire_f64_inf() } else { (if (exp == 0) { (if (frac == 0) { f64(0) } else { xaire_f64_ldexp(f64(frac), -149) }) } else { xaire_f64_ldexp(f64((p23 + frac)), (exp - 150)) }) });
+    if (exp == 255) {
+        xaire_bits_to_f64(((sign * 9223372036854775808i128) + 9218868437227405312 + (frac * 536870912)))
     } else if (sign == 1) {
         (mag * f64(-1))
     } else {
@@ -783,7 +783,10 @@ pub fn xaire_bits32_to_f64(u32: Val) -> f64 {
 /// Rounds an f64 to IEEE-754 binary32 bits using exact round-to-nearest-even across normal and subnormal ranges.
 pub fn xaire_f64_to_bits32(x: f64) -> i64 {
     if al_truthy(&(xaire_f64_nan_p(x))) {
-        2143289344
+        let u = xaire_f64_to_bits(x);
+        let sign = al_div(u, 9223372036854775808i128);
+        let payload = al_div(al_mod(u, 4503599627370496), 536870912);
+        ((sign * 2147483648) + 2139095040 + (if (payload == 0) { 4194304 } else { payload }))
     } else if (x == xaire_f64_inf()) {
         2139095040
     } else if (x == xaire_f64_ninf()) {
@@ -831,6 +834,51 @@ pub fn xaire_f64_to_bits32(x: f64) -> i64 {
                 }
             }
         }
+    }
+}
+
+/// Normalize the nonzero binary16 subnormal significand before rebiasing it to binary32.
+// local
+fn xaire_f16_subnormal(frac: i64, exp: i64) -> i64 {
+    if (frac < 1024) {
+        xaire_f16_subnormal(al_wrap((frac << 1)), al_wrap((exp - 1)))
+    } else {
+        (al_wrap((exp << 23)) | al_wrap(((frac & 1023) << 13)))
+    }
+}
+
+/// Widen raw binary16 bits to binary32, preserving NaN sign/payload and setting the quiet bit.
+pub fn xaire_f16_widen_bits(bits: i64) -> i64 {
+    let sign = al_wrap(((bits & 32768) << 16));
+    let exp = ((bits >> 10) & 31);
+    let frac = (bits & 1023);
+    let mant = al_wrap((frac << 13));
+    (sign | (if (exp == 0) { (if (frac == 0) { 0 } else { xaire_f16_subnormal(frac, 113) }) } else { (if (exp == 31) { (2139095040 | (if (frac == 0) { 0 } else { (mant | 4194304) })) } else { (al_wrap((al_wrap((exp + 112)) << 23)) | mant) }) }))
+}
+
+/// Drop low significand bits without using the host floating-point rounding mode.
+// local
+fn xaire_f16_rne(mant: i64, shift: i64) -> i64 {
+    let q = (mant >> (shift & 63));
+    let den = al_wrap((1 << (shift & 63)));
+    let r = (mant & al_wrap((den - 1)));
+    let half = (den >> 1);
+    if ((r > half) || ((r == half) && ((q & 1) == 1))) {
+        al_wrap((q + 1))
+    } else {
+        q
+    }
+}
+
+/// Narrow raw binary32 to binary16 with one RNE step and a positive canonical NaN.
+pub fn xaire_f16_narrow_bits(bits: i64) -> i64 {
+    let sign = ((bits >> 16) & 32768);
+    let exp = ((bits >> 23) & 255);
+    let frac = (bits & 8388607);
+    if ((exp == 255) && (!(frac == 0))) {
+        32256
+    } else {
+        (sign | (if (exp >= 143) { 31744 } else { (if (exp >= 113) { al_wrap((al_wrap((al_wrap((exp - 112)) << 10)) + xaire_f16_rne(frac, 13))) } else { (if (exp >= 102) { xaire_f16_rne((frac | 8388608), al_wrap((126 - exp))) } else { 0 }) }) }))
     }
 }
 
@@ -1012,25 +1060,31 @@ pub fn xaire_f64_unpack_fin(x: f64) -> XaaeIntList {
     }
 }
 
+/// Use the portable FMA NaN rather than relying on the host's invalid-operation sign and payload.
+// local
+fn xaire_fma_nan() -> f64 {
+    xaire_bits_to_f64(9221120237041090560)
+}
+
 /// Computes single-rounding IEEE-754 fused multiply-add (a*b + c) for f64/f32 using exact BigInt arithmetic and sticky bits.
 pub fn xaire_fma_core(a: f64, b: f64, c: f64, is_f32: bool) -> f64 {
     if (al_truthy(&(xaire_f64_nan_p(a))) ||
         al_truthy(&(xaire_f64_nan_p(b))) ||
         al_truthy(&(xaire_f64_nan_p(c)))) {
-        xaire_f64_nan()
+        xaire_fma_nan()
     } else if ((a == xaire_f64_inf()) ||
         (a == xaire_f64_ninf()) ||
         (b == xaire_f64_inf()) ||
         (b == xaire_f64_ninf())) {
         if ((a == f64(0)) || (b == f64(0))) {
-            xaire_f64_nan()
+            xaire_fma_nan()
         } else {
             let p = (a * b);
             let pneg = (p < f64(0));
             if ((c == xaire_f64_inf()) && al_truthy(&(pneg))) {
-                xaire_f64_nan()
+                xaire_fma_nan()
             } else if ((c == xaire_f64_ninf()) && (!al_truthy(&(pneg)))) {
-                xaire_f64_nan()
+                xaire_fma_nan()
             } else {
                 p
             }

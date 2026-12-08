@@ -473,6 +473,12 @@ def xar_helper_names():
         "al_map_fold",
         "al_vec_get_or",
         "al_list_head_or",
+        "al_f64_fma",
+        "al_f32_fma",
+        "al_f16_widen",
+        "al_f16_narrow",
+        "al_soft_fma",
+        "al_round_f32",
         "al_div",
         "al_mod",
         "al_wrap",
@@ -673,7 +679,7 @@ def xar_render_prelude(body, lang):
         )
         cmt = ("# " if al_equal(lang, "py") else "// ")
         code = (xar_prelude_py(used) if al_equal(lang, "py") else (xar_prelude_js(used, None) if al_equal(lang, "js") else (xar_prelude_js(used, True) if al_equal(lang, "ts") else xar_prelude_rust(used))))
-        return (t15_pre + t21_pre + cmt + "Alien semantics helpers used below\n" + code)
+        return (t15_pre + t21_pre + cmt + "Alien semantics helpers used below\n" + code + xar_pjtr_fpx_prelude(used, lang))
 
 # Parenthesize negative literals or unbracketed compound expressions before attaching method/indexing
 # suffixes.
@@ -1886,6 +1892,8 @@ def xar_render_builtin_expr(expr, env, stbl, lang):
         )
         fn = xar_env_lookup_in_opt(hn, env, stbl, lang, None)
         return (fn + "(" + string_join(vals, ", ") + ")")
+    elif al_truthy(xar_fpx_builtin_p(hn)):
+        return xar_pjtr_m_call_list(xar_fpx_helper(hn, n, lang), args, env, stbl, lang)
     elif al_equal(hn, "quote"):
         if pairp(args):
             return xar_render_quote(head(args), lang)

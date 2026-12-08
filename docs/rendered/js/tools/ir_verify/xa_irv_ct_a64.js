@@ -1038,16 +1038,23 @@ function xcaFloatOpP(op) {
     case sym("fcmp-s"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("v-faddp-d"):
     {
       return true;
@@ -1060,8 +1067,8 @@ function xcaFloatOpP(op) {
 }
 
 /**
- * Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
- * 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+ * Source register keys read by an FP/SIMD instruction (destination included when it accumulates or `v-fcvtn2-h`
+ * inserts into it). v-eor has 5-operand (arr vd vn vm) and 4-operand 16B forms; either reads exactly vn and vm.
  */
 /** @param {readonly unknown[]} ins @returns {readonly unknown[]} */
 function xcaSimdSrcs(ins) {
@@ -1095,6 +1102,7 @@ function xcaSimdSrcs(ins) {
     }
     case sym("v-mla"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-bsl"):
     {
       return [xcaV(nth(2n, ins)), xcaV(nth(3n, ins)), xcaV(nth(4n, ins))];
@@ -1123,6 +1131,7 @@ function xcaSimdSrcs(ins) {
       return [xcaV(nth(1n, ins)), xcaV(nth(2n, ins)), xcaV(nth(3n, ins))];
     }
     case sym("v-sha256su0"):
+    case sym("v-fcvtn2-h"):
     {
       return [xcaV(nth(1n, ins)), xcaV(nth(2n, ins))];
     }
@@ -1208,6 +1217,7 @@ function xcaSimdDst(ins) {
     case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-ushr"):

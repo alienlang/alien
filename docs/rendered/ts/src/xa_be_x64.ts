@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 166 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 215 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -454,6 +454,8 @@ export function xaBeX64RtNogcP(rtName: string): boolean {
   if ((al_len(rtName) < 6n)) {
     return null;
   } else if ((al_equal(rtName, "rt_w1d_in_nursery") || al_equal(rtName, "rt_w1d_vec_writable"))) {
+    return true;
+  } else if (al_truthy(xaBeX64FpxSoftNogcP(rtName))) {
     return true;
   } else if (al_truthy(xaWordRtNogcP(rtName))) {
     return true;
@@ -2209,14 +2211,20 @@ export function xaBeX64BlkMaxStage(insts: unknown, i: unknown, n: unknown, mx: u
  */
 export function xaBeX64CpuHasFlagP(args: unknown): unknown {
   return (
-    pairp(args) &&
-    (
-      pairp(head(args)) &&
-      (
-        stringp(xaAirVOpArg1(head(args))) &&
-        al_equal(stringDowncase(xaAirVOpArg1(head(args))), "avx2-fma")
+    pairp(args)
+      ? (
+        pairp(head(args))
+          ? (
+            stringp(xaAirVOpArg1(head(args)))
+              ? (() => {
+                const f = stringDowncase(xaAirVOpArg1(head(args)));
+                return (al_equal(f, "avx2-fma") || al_equal(f, "f16c"));
+              })()
+              : null
+          )
+          : null
       )
-    )
+      : null
   );
 }
 
@@ -4279,7 +4287,7 @@ function xaBeX64MirInstsRev(insts: unknown, i: unknown, n: unknown, vmap: unknow
     const op = (stringp(op0) ? op0 : al_str(op0));
     const c0 = ((al_len(op) > 0n) ? al_at(op, 0n) : 0n);
     const mi0 = xaBeX64MirInstOp(ins, op, c0, vmap, vrepM, target, allCallerClobs, nogcFns);
-    const mi = (((fmask & 5120n) === 1024n) ? xaBeX64MirColdCall(op, mi0) : mi0);
+    const mi = (((fmask & 13312n) === 1024n) ? xaBeX64MirColdCall(op, mi0, null) : (((fmask & 13312n) === 9216n) ? xaBeX64MirColdCall(op, mi0, true) : mi0));
     const extra = (((c0 === 104n) && al_equal(op, "h.case")) ? 512n : (((c0 === 99n) &&
       ((fmask & 3072n) === 0n) &&
       (al_equal(op, "call.rt") || al_equal(op, "call") || al_equal(op, "call.u")) &&
@@ -4329,10 +4337,11 @@ export function xaBeX64InstsOpenRegionP(insts: unknown, i: unknown, n: unknown):
  * live across it keep their registers through the hot path, and the backend saves and reloads the caller-saved ones
  * around the call itself (RA save plan), instead of the allocator spilling them for their whole lifetime.
  */
-export function xaBeX64MirColdCall(op: unknown, mi: unknown): unknown {
+export function xaBeX64MirColdCall(op: unknown, mi: unknown, nogcOnlyP: unknown): unknown {
   const fl = xaAirRaMinstFlags(mi);
   if (((!((fl & 2n) === 0n)) &&
     ((fl & 256n) === 0n) &&
+    ((!al_truthy(nogcOnlyP)) || ((fl & 1n) === 0n)) &&
     (al_equal(op, "call.rt") ||
       al_equal(op, "call") ||
       al_equal(op, "call.u") ||
@@ -4493,12 +4502,7 @@ export function xaBeX64BuildMirNogc(airFn: unknown, target: unknown, nogcFns: un
       )
   );
   const mirVrepM = (al_truthy(xaBeX64VregsHasFpP(vregs, 0n, al_len(vregs))) ? vrepM : null);
-  const cspOff = (
-    (al_truthy(xaAirRaTgtIsPinnedP(target, "r12")) &&
-      al_truthy(xaBeX64ColdCspOkP(blocks, 0n, nblks)))
-      ? 0n
-      : 4096n
-  );
+  const cspOff = ((!(al_truthy(xaBeX64ColdCspOkP(blocks, 0n, nblks)))) ? 4096n : (al_truthy(xaAirRaTgtIsPinnedP(target, "r12")) ? 0n : 8192n));
   const bres = xaBeX64MirBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, mirVrepM, abnEdgesM, target, allCallerClobs, nogcFns, null, null, null, null, cspOff, xaAirIntFnLayout(airFn, target));
   return [
     xaAirRaMkMfn(
@@ -4521,6 +4525,900 @@ export function xaBeX64BuildMir(airFn: unknown, target: unknown): unknown {
   return xaBeX64BuildMirNogc(airFn, target, null);
 }
 
+/** Map the only two reserved feature words to their cached-flag selectors. */
+// local
+function xaBeX64FpxFeature(label: unknown): unknown {
+  if (al_equal(label, "rt_has_avx2_fma")) {
+    return "avx2-fma";
+  } else if (al_equal(label, "rt_has_f16c")) {
+    return "f16c";
+  } else {
+    return null;
+  }
+}
+
+/** Recover the SSA name of an operand, without mistaking a symbolic immediate for a use. */
+// local
+function xaBeX64FpxVar(op: unknown): unknown {
+  if (al_eq(xaAirVOpTag(op), sym("var"))) {
+    return xaAirVOpArg1(op);
+  } else {
+    return null;
+  }
+}
+
+/** Index the two permitted intermediates in separate passes, allowing shared casts and loads after CSE. */
+// local
+function xaBeX64FpxChain(ins: unknown, phase: unknown, addrs: unknown, acc: unknown): unknown {
+  const op = xaAirInstOp(ins);
+  const args = xaAirInstArgs(ins);
+  const ds = xaAirInstDsts(ins);
+  const d = head(ds);
+  const one = (pairp(ds) && (al_bool((tail(ds) === null)) && (pairp(args) && al_bool((tail(args) === null)))));
+  const feature = ((phase === 0n) ? (
+    (al_truthy(one) &&
+      al_equal(op, "l.sym.addr") &&
+      al_equal(xaAirVDstType(d), "i64") &&
+      al_eq(xaAirVOpTag(head(args)), sym("imm-sym")))
+      ? xaBeX64FpxFeature(xaAirVOpArg1(head(args)))
+      : null
+  ) : ((al_truthy(one) && al_equal(op, "l.i64.to.ptr") && al_equal(xaAirVDstType(d), "ptr")) ? xaSbGetVal(xaBeX64FpxVar(head(args)), addrs) : null));
+  if (al_truthy(feature)) {
+    return xaSbPut(xaAirVDstName(d), feature, acc);
+  } else {
+    return acc;
+  }
+}
+
+/** Walk all definitions, including cold and unreachable blocks, so an invalid address use cannot survive selection. */
+// local
+function xaBeX64FpxChainWalk(bs: unknown, b: unknown, i: unknown, phase: unknown, addrs: unknown, acc: unknown): unknown {
+  if ((b >= xaAirVNblks(bs))) {
+    return acc;
+  } else {
+    const is = xaAirBlkInsts(xaAirVBlkAt(bs, b));
+    if ((i >= xaAirVNinsts(is))) {
+      return xaBeX64FpxChainWalk(bs, al_wrap((b + 1n)), 0n, phase, addrs, acc);
+    } else {
+      return xaBeX64FpxChainWalk(bs, b, al_wrap((i + 1n)), phase, addrs, xaBeX64FpxChain(xaAirVInstAt(is, i), phase, addrs, acc));
+    }
+  }
+}
+
+/** Reject any address/cast use outside the matching chain, including nested block arguments. */
+// local
+function xaBeX64FpxCheckUses(vars: unknown, except: unknown, addrs: unknown, casts: unknown): unknown {
+  if ((vars === null)) {
+    return true;
+  } else if (((!(al_equal(head(vars), except))) &&
+    (al_truthy(xaSbGetVal(head(vars), addrs)) || al_truthy(xaSbGetVal(head(vars), casts))))) {
+    throw new Error("x64 FP feature flag address escapes its offset-zero i64 load");
+  } else {
+    return xaBeX64FpxCheckUses(tail(vars), except, addrs, casts);
+  }
+}
+
+/** Reserved words may not be materialized by alternate symbolic address operands either. */
+// local
+function xaBeX64FpxCheckSymbols(args: unknown): unknown {
+  if ((args === null)) {
+    return true;
+  } else {
+    const a = head(args);
+    const tag = xaAirVOpTag(a);
+    if (((al_eq(tag, sym("imm-data")) || al_eq(tag, sym("imm-sym"))) &&
+      al_truthy(xaBeX64FpxFeature(xaAirVOpArg1(a))))) {
+      throw new Error("x64 FP feature word must be read through l.sym.addr / l.i64.to.ptr / l.load");
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaBeX64FpxCheckSymbols(xaAppendFast(xaAirVOpArg2(a), tail(args)));
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      return xaBeX64FpxCheckSymbols(cons(xaAirVOpArg2(a), tail(args)));
+    } else {
+      return xaBeX64FpxCheckSymbols(tail(args));
+    }
+  }
+}
+
+/** Fold every checked read to the existing cached RIP-load selector and discard its address definitions. */
+// local
+function xaBeX64FpxFoldInst(ins: unknown, addrs: unknown, casts: unknown): unknown {
+  const op = xaAirInstOp(ins);
+  const a = xaAirInstArgs(ins);
+  const ds = xaAirInstDsts(ins);
+  const dn = (pairp(ds) ? xaAirVDstName(head(ds)) : null);
+  const addr = (al_truthy(dn) ? xaSbGetVal(dn, addrs) : null);
+  const cast = (al_truthy(dn) ? xaSbGetVal(dn, casts) : null);
+  const base = xaBeX64FpxVar(nth(1n, a));
+  const load = (
+    al_equal(op, "l.load")
+      ? (
+        al_truthy(base)
+          ? (
+            al_equal(nth(0n, a), [sym("imm-type"), "i64"])
+              ? (
+                (xaListLen(a) === 3n)
+                  ? (
+                    al_equal(nth(2n, a), [sym("imm-i"), 0n])
+                      ? (
+                        (tail(ds) === null)
+                          ? (al_equal(xaAirVDstType(head(ds)), "i64") ? xaSbGetVal(base, casts) : null)
+                          : null
+                      )
+                      : null
+                  )
+                  : null
+              )
+              : null
+          )
+          : null
+      )
+      : null
+  );
+  const _sym = (al_truthy(addr) ? true : xaBeX64FpxCheckSymbols(a));
+  const _use = (
+    al_truthy(addrs)
+      ? xaBeX64FpxCheckUses(xaAirVInstVars(ins), (al_truthy(cast) ? xaBeX64FpxVar(head(a)) : (al_truthy(load) ? base : null)), addrs, casts)
+      : true
+  );
+  if ((al_truthy(addr) || al_truthy(cast))) {
+    return null;
+  } else if (al_truthy(load)) {
+    return xaAirMkInst(ds, "l.cpu.has", [[sym("imm-sym"), load]], null, xaAirInstSrc(ins), null);
+  } else {
+    return ins;
+  }
+}
+
+/** Rewrite one instruction vector without retaining dead flag address vregs. */
+// local
+function xaBeX64FpxFoldInsts(is: unknown, i: unknown, addrs: unknown, casts: unknown, rev: unknown, changed: unknown): unknown {
+  if ((i >= xaAirVNinsts(is))) {
+    if (al_truthy(changed)) {
+      return xaAirListToVec(reverse(rev));
+    } else {
+      return is;
+    }
+  } else {
+    const old = xaAirVInstAt(is, i);
+    const new_ = xaBeX64FpxFoldInst(old, addrs, casts);
+    return xaBeX64FpxFoldInsts(is, al_wrap((i + 1n)), addrs, casts, ((al_truthy(addrs) && al_truthy(new_)) ? cons(new_, rev) : rev), (al_truthy(changed) ? changed : al_bool((!(al_eq(old, new_))))));
+  }
+}
+
+/** Preserve block identity when nothing folded, but validate every terminator's value and symbolic operands. */
+// local
+function xaBeX64FpxFoldBlocks(bs: unknown, b: unknown, addrs: unknown, casts: unknown, rev: unknown, changed: unknown): unknown {
+  if ((b >= xaAirVNblks(bs))) {
+    if (al_truthy(changed)) {
+      return xaAirListToVec(reverse(rev));
+    } else {
+      return null;
+    }
+  } else {
+    const blk = xaAirVBlkAt(bs, b);
+    const tm = xaAirBlkTerm(blk);
+    const is = xaAirBlkInsts(blk);
+    const _sym = xaBeX64FpxCheckSymbols(xaAirTermArgs(tm));
+    const _use = (al_truthy(addrs) ? xaBeX64FpxCheckUses(xaAirVTermVars(tm), null, addrs, casts) : true);
+    const out = xaBeX64FpxFoldInsts(is, 0n, addrs, casts, null, null);
+    const same = al_eq(is, out);
+    return xaBeX64FpxFoldBlocks(bs, al_wrap((b + 1n)), addrs, casts, (
+      al_truthy(addrs)
+        ? cons(
+          (
+            al_truthy(same)
+              ? blk
+              : xaAirMkBlk(b, xaAirBlkName(blk), xaAirBlkParams(blk), out, tm, xaAirBlkAttrs(blk))
+          ),
+          rev
+        )
+        : null
+    ), (al_truthy(changed) ? changed : al_bool((!al_truthy(same)))));
+  }
+}
+
+/** Share the same canonical interpretation of cached feature reads between analysis and code generation. */
+// local
+function xaBeX64FpxFold(fn: unknown): unknown {
+  const bs = xaAirFnBlocks(fn);
+  const a = xaBeX64FpxChainWalk(bs, 0n, 0n, 0n, null, null);
+  const c = (al_truthy(a) ? xaBeX64FpxChainWalk(bs, 0n, 0n, 1n, a, null) : null);
+  const out = xaBeX64FpxFoldBlocks(bs, 0n, a, c, null, null);
+  if (al_truthy(out)) {
+    return xaAirOptRebuildFn(fn, out);
+  } else {
+    return fn;
+  }
+}
+
+/** Classify FP v.fma by result width; non-FP vectors retain their legacy integer lane operations. */
+// local
+function xaBeX64FpxWidth(ins: unknown): unknown {
+  const ty = xaAirVDstType(head(xaAirInstDsts(ins)));
+  if ((al_equal(xaAirInstOp(ins), "v.fma") &&
+    al_truthy(xaAirVVecTypeP(ty)) &&
+    al_truthy(xaAirVFloatTypeP(nth(1n, ty))))) {
+    return al_wrap(((al_equal(al_str(nth(1n, ty)), "f32") ? 4n : 8n) * nth(2n, ty)));
+  } else {
+    return 0n;
+  }
+}
+
+/** Identify native operations that require a backend-generated dispatch diamond. */
+// local
+function xaBeX64FpxMarker(op: unknown, width: unknown): unknown {
+  if ((al_equal(op, "l.fma") || al_equal(op, "l.fmsub") || (width === 16n))) {
+    return "fma3";
+  } else if ((al_equal(op, "l.f16.widen") ||
+    al_equal(op, "l.f16.narrow") ||
+    al_equal(op, "v.f16.widen") ||
+    al_equal(op, "v.f16.narrow"))) {
+    return "f16c";
+  } else {
+    return null;
+  }
+}
+
+/** Allocate a name guaranteed not to collide with original SSA or block names. */
+// local
+function xaBeX64FpxFresh(prefix: unknown, n: unknown, fn: unknown): unknown {
+  const s = (prefix + al_str(n));
+  if ((al_truthy(xaSbGetVal(s, xaAirFnValtbl(fn))) || al_truthy(xaSbGetVal(s, xaAirFnBlkidx(fn))))) {
+    return xaBeX64FpxFresh(prefix, al_wrap((n + 1n)), fn);
+  } else {
+    return cons(s, al_wrap((n + 1n)));
+  }
+}
+
+/** Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate. */
+// local
+function xaBeX64FpxScratch(ins: unknown, ds: unknown, ptr: unknown, raw: unknown, nm: unknown): unknown {
+  const op = xaAirInstOp(ins);
+  const args = xaAirInstArgs(ins);
+  const w = al_equal(op, "v.f16.widen");
+  const f = al_equal(op, "v.fma");
+  const size = (al_truthy(w) ? 16n : (al_truthy(f) ? 48n : 32n));
+  const ty = xaAirVDstType(head(ds));
+  const stype = (al_truthy(f) ? ty : (al_truthy(w) ? [sym("vec"), "i16", 8n] : [sym("vec"), "f32", 4n]));
+  const p = [sym("var"), ptr];
+  const r = [sym("var"), raw];
+  const mt = [sym("imm-type"), stype];
+  return append(
+    [
+      xaAirMkInst([[ptr, "ptr"]], "l.alloca", [[sym("imm-i"), size]], null, null, null),
+      xaAirMkInst([[raw, "i64"]], "l.ptr.to.i64", [p], null, null, null),
+      xaAirMkInst(null, "v.store", [mt, p, [sym("imm-i"), 0n], head(args)], null, null, null)
+    ],
+    (
+      al_truthy(w)
+        ? null
+        : [xaAirMkInst(null, "v.store", [mt, p, [sym("imm-i"), 16n], nth(1n, args)], null, null, null)]
+    ),
+    (
+      al_truthy(f)
+        ? [xaAirMkInst(null, "v.store", [mt, p, [sym("imm-i"), 32n], nth(2n, args)], null, null, null)]
+        : null
+    ),
+    [
+      xaAirMkInst(
+        null,
+        "call.rt",
+        cons([sym("imm-sym"), nm], (al_truthy(w) ? [r, nth(1n, args)] : [r])),
+        null,
+        xaAirInstSrc(ins),
+        [["nogc", true]]
+      ),
+      xaAirMkInst(ds, "v.load", [[sym("imm-type"), ty], p, [sym("imm-i"), 0n]], null, null, null)
+    ]
+  );
+}
+
+/** Exact software helpers neither allocate nor use the moving heap. */
+// local
+function xaBeX64FpxSoftNogcP(nm: unknown): unknown {
+  return (
+    al_equal(nm, "rt_fma_soft_f64") ||
+    (
+      al_equal(nm, "rt_fma_soft_f32") ||
+      (
+        al_equal(nm, "rt_fmsub_soft_f64") ||
+        (
+          al_equal(nm, "rt_fmsub_soft_f32") ||
+          (
+            al_equal(nm, "rt_fma_soft_v2f64") ||
+            (
+              al_equal(nm, "rt_fma_soft_v4f32") ||
+              (
+                al_equal(nm, "rt_f16_to_f32") ||
+                (
+                  al_equal(nm, "rt_f32_to_f16") ||
+                  (al_equal(nm, "rt_f16_widen_v") || al_equal(nm, "rt_f16_narrow_v"))
+                )
+              )
+            )
+          )
+        )
+      )
+    )
+  );
+}
+
+/** Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect. */
+// local
+function xaBeX64FpxCold(ins: unknown, ds: unknown, ptr: unknown, raw: unknown): unknown {
+  const op = xaAirInstOp(ins);
+  const ty = xaAirVDstType(head(ds));
+  const packed = xaAirVVecTypeP(ty);
+  const nm = xaAirFpxSoftHelper(
+    op,
+    (al_truthy(packed) ? al_str(nth(1n, ty)) : al_str(ty)),
+    (al_truthy(packed) ? nth(2n, ty) : 1n)
+  );
+  const _ok = (al_truthy(nm) ? true : (() => { throw new Error(("no x64 FP software helper for " + op)); })());
+  if (al_truthy(packed)) {
+    return xaBeX64FpxScratch(ins, ds, ptr, raw, nm);
+  } else {
+    return [
+      xaAirMkInst(
+        ds,
+        "call.rt",
+        cons([sym("imm-sym"), nm], xaAirInstArgs(ins)),
+        null,
+        xaAirInstSrc(ins),
+        [["nogc", true]]
+      )
+    ];
+  }
+}
+
+/** Pass a dispatch-arm result to the original SSA destination, now a parameter of the join block. */
+// local
+function xaBeX64FpxJump(join: unknown, value: unknown): unknown {
+  return xaAirMkTerm("jump", [[sym("blk-ref"), join, [[sym("var"), value]]]], null, null);
+}
+
+/** Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. */
+// local
+function xaBeX64FpxSplit(ins: unknown, marker: unknown, fn: unknown, n: unknown, blk: unknown, rev: unknown, out: unknown, flag: unknown): unknown {
+  const r = xaBeX64FpxFresh("w13f_", n, fn);
+  const h = xaBeX64FpxFresh("w13h_", tail(r), fn);
+  const c = xaBeX64FpxFresh("w13c_", tail(h), fn);
+  const j = xaBeX64FpxFresh("w13j_", tail(c), fn);
+  const hv = xaBeX64FpxFresh("w13hv_", tail(j), fn);
+  const cv = xaBeX64FpxFresh("w13cv_", tail(hv), fn);
+  const p = xaBeX64FpxFresh("w13p_", tail(cv), fn);
+  const raw = xaBeX64FpxFresh("w13raw_", tail(p), fn);
+  const n1 = tail(raw);
+  const ds = xaAirInstDsts(ins);
+  const ty = xaAirVDstType(head(ds));
+  const ha = [[head(hv), ty]];
+  const ca = [[head(cv), ty]];
+  const src = xaAirInstSrc(ins);
+  const attrs = xaAirBlkAttrs(blk);
+  const test = xaAirMkInst([[head(r), "b1"]], "l.ne", [[sym("var"), flag], [sym("imm-i"), 0n]], null, null, null);
+  const tm = xaAirMkTerm(
+    "br",
+    [[sym("var"), head(r)], [sym("blk-ref"), head(h), null], [sym("blk-ref"), head(c), null]],
+    src,
+    null
+  );
+  const entry = xaAirMkBlk(
+    -1n,
+    xaAirBlkName(blk),
+    xaAirBlkParams(blk),
+    xaAirListToVec(reverse(cons(test, rev))),
+    tm,
+    attrs
+  );
+  const hot = xaAirMkBlk(
+    -1n,
+    head(h),
+    null,
+    [xaAirMkInst(ha, xaAirInstOp(ins), xaAirInstArgs(ins), null, src, [[marker]])],
+    xaBeX64FpxJump(head(j), head(hv)),
+    null
+  );
+  const cold = xaAirMkBlk(
+    -1n,
+    head(c),
+    null,
+    xaAirListToVec(xaBeX64FpxCold(ins, ca, head(p), head(raw))),
+    xaBeX64FpxJump(head(j), head(cv)),
+    ["cold"]
+  );
+  const join = xaAirMkBlk(
+    -1n,
+    head(j),
+    ds,
+    null,
+    xaAirBlkTerm(blk),
+    (al_truthy(xaAirVHasAttrP(attrs, "cold")) ? ["cold"] : null)
+  );
+  return [join, n1, cons(cold, cons(hot, cons(entry, out)))];
+}
+
+/** Scalarize sub-128-bit FP vectors through a padded frame slot, exposing each fused lane to legalization. */
+// local
+function xaBeX64FpxLanes(ins: unknown, fn: unknown, lane: unknown, ety: unknown, nb: unknown, p: unknown, n: unknown, rev: unknown): unknown {
+  if ((al_wrap((lane * nb)) >= xaBeX64FpxWidth(ins))) {
+    return cons(n, rev);
+  } else {
+    const a = xaBeX64FpxFresh("w13a_", n, fn);
+    const b = xaBeX64FpxFresh("w13b_", tail(a), fn);
+    const c = xaBeX64FpxFresh("w13d_", tail(b), fn);
+    const r = xaBeX64FpxFresh("w13r_", tail(c), fn);
+    const args = xaAirInstArgs(ins);
+    const ty = [sym("imm-type"), ety];
+    const idx = [sym("imm-i"), lane];
+    const ia = xaAirMkInst([[head(a), ety]], "v.extract", [ty, head(args), idx], null, null, null);
+    const ib = xaAirMkInst([[head(b), ety]], "v.extract", [ty, nth(1n, args), idx], null, null, null);
+    const ic = xaAirMkInst([[head(c), ety]], "v.extract", [ty, nth(2n, args), idx], null, null, null);
+    const rv = [sym("var"), head(r)];
+    const f = xaAirMkInst(
+      [[head(r), ety]],
+      "l.fma",
+      [[sym("var"), head(a)], [sym("var"), head(b)], [sym("var"), head(c)]],
+      null,
+      xaAirInstSrc(ins),
+      null
+    );
+    const s = xaAirMkInst(null, "l.store", [ty, p, [sym("imm-i"), al_wrap((lane * nb))], rv], null, null, null);
+    return xaBeX64FpxLanes(ins, fn, al_wrap((lane + 1n)), ety, nb, p, tail(r), cons(s, cons(f, cons(ic, cons(ib, cons(ia, rev))))));
+  }
+}
+
+/** Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. */
+// local
+function xaBeX64FpxScalarize(ins: unknown, fn: unknown, n: unknown): unknown {
+  const ds = xaAirInstDsts(ins);
+  const ty = xaAirVDstType(head(ds));
+  const ety = al_str(nth(1n, ty));
+  const p = xaBeX64FpxFresh("w13p_", n, fn);
+  const v = [sym("var"), head(p)];
+  const alloc = xaAirMkInst([[head(p), "ptr"]], "l.alloca", [[sym("imm-i"), 16n]], null, null, null);
+  const r = xaBeX64FpxLanes(ins, fn, 0n, ety, (al_equal(ety, "f32") ? 4n : 8n), v, tail(p), [alloc]);
+  const ld = xaAirMkInst(ds, "v.load", [[sym("imm-type"), ty], v, [sym("imm-i"), 0n]], null, null, null);
+  return cons(head(r), reverse(cons(ld, tail(r))));
+}
+
+/** Consume one original block's instructions, splicing in cold calls and SSA joins as necessary. */
+// local
+function xaBeX64FpxRewrite(is: unknown, fn: unknown, blk: unknown, flags: unknown, n: unknown, rev: unknown, out: unknown): unknown {
+  if ((is === null)) {
+    return [
+      n,
+      cons(
+        xaAirMkBlk(
+          -1n,
+          xaAirBlkName(blk),
+          xaAirBlkParams(blk),
+          xaAirListToVec(reverse(rev)),
+          xaAirBlkTerm(blk),
+          xaAirBlkAttrs(blk)
+        ),
+        out
+      )
+    ];
+  } else {
+    const ins = head(is);
+    const op = xaAirInstOp(ins);
+    const w = xaBeX64FpxWidth(ins);
+    const marker = xaBeX64FpxMarker(op, w);
+    if (al_truthy(marker)) {
+      const r = xaBeX64FpxSplit(ins, marker, fn, n, blk, rev, out, al_at(flags, (al_equal(marker, "f16c") ? 1n : 0n)));
+      return xaBeX64FpxRewrite(tail(is), fn, al_at(r, 0n), flags, al_at(r, 1n), null, al_at(r, 2n));
+    } else if (((w > 0n) && (w < 16n))) {
+      const r = xaBeX64FpxScalarize(ins, fn, n);
+      return xaBeX64FpxRewrite(xaAppendFast(tail(r), tail(is)), fn, blk, flags, head(r), rev, out);
+    } else if (((w > 0n) && (!(w === 32n)))) {
+      throw new Error("x64 FP FMA vector width is not representable");
+    } else {
+      return xaBeX64FpxRewrite(tail(is), fn, blk, flags, n, cons(ins, rev), out);
+    }
+  }
+}
+
+/** Cache definitions needed to recognize both direct CPU queries and compares with a folded offset-zero load. */
+// local
+function xaBeX64FpxDefs(bs: unknown, b: unknown, i: unknown, defs: unknown, mask: unknown): unknown {
+  if ((b >= xaAirVNblks(bs))) {
+    return cons(defs, mask);
+  } else {
+    const is = xaAirBlkInsts(xaAirVBlkAt(bs, b));
+    if ((i >= xaAirVNinsts(is))) {
+      return xaBeX64FpxDefs(bs, al_wrap((b + 1n)), 0n, defs, mask);
+    } else {
+      const in_ = xaAirVInstAt(is, i);
+      const op = xaAirInstOp(in_);
+      const w = xaBeX64FpxWidth(in_);
+      const marker = xaBeX64FpxMarker(op, w);
+      const d = (
+        (al_equal(op, "l.ne") || al_equal(op, "l.eq") || al_equal(op, "l.cpu.has"))
+          ? xaSbPut(xaAirVDstName(head(xaAirInstDsts(in_))), in_, defs)
+          : defs
+      );
+      const bit = (al_equal(marker, "f16c") ? 2n : ((al_truthy(marker) || ((w > 0n) && (w < 16n))) ? 1n : ((al_equal(op, "l.cpu.has") && al_truthy(xaBeX64CpuHasFlagP(xaAirInstArgs(in_)))) ? 4n : 0n)));
+      return xaBeX64FpxDefs(bs, b, al_wrap((i + 1n)), d, (mask | (bit & (mask | 7n))));
+    }
+  }
+}
+
+/** Is this SSA operand the result of the canonical AVX2/FMA flag read? */
+// local
+function xaBeX64FpxAvxReadP(a: unknown, defs: unknown): unknown {
+  const v = xaBeX64FpxVar(a);
+  if ((v === null)) {
+    return null;
+  } else {
+    const in_ = xaSbGetVal(v, defs);
+    return (
+      al_truthy(in_)
+        ? (
+          al_equal(xaAirInstOp(in_), "l.cpu.has")
+            ? (() => {
+              const f = xaAirVOpArg1(head(xaAirInstArgs(in_)));
+              return (stringp(f) && al_equal(stringDowncase(f), "avx2-fma"));
+            })()
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Return the proven edge's position in a branch, allowing either operand order in the zero comparison. */
+// local
+function xaBeX64FpxGuardEdge(tm: unknown, defs: unknown): unknown {
+  const a = xaAirTermArgs(tm);
+  const v = xaBeX64FpxVar(head(a));
+  if (((v === null) || (!(al_equal(xaAirTermOp(tm), "br"))))) {
+    return null;
+  } else {
+    const in_ = xaSbGetVal(v, defs);
+    const op = (al_truthy(in_) ? xaAirInstOp(in_) : null);
+    const as = (al_truthy(in_) ? xaAirInstArgs(in_) : null);
+    if (al_truthy(xaBeX64FpxAvxReadP(head(a), defs))) {
+      return 1n;
+    } else if (((al_equal(op, "l.eq") || al_equal(op, "l.ne")) &&
+      ((al_equal(head(as), [sym("imm-i"), 0n]) && al_truthy(xaBeX64FpxAvxReadP(nth(1n, as), defs))) ||
+        (al_equal(nth(1n, as), [sym("imm-i"), 0n]) && al_truthy(xaBeX64FpxAvxReadP(head(as), defs)))))) {
+      if (al_equal(op, "l.ne")) {
+        return 1n;
+      } else {
+        return 2n;
+      }
+    } else {
+      return null;
+    }
+  }
+}
+
+/** Compute reachability after removing feature-true edges. Handler entries are independent conservative roots. */
+// local
+function xaBeX64FpxUnproven(wl: unknown, seen: unknown, bs: unknown, bi: unknown, defs: unknown): unknown {
+  if ((wl === null)) {
+    return seen;
+  } else {
+    const b = head(wl);
+    if (al_truthy(xaSbGetVal(b, seen))) {
+      return xaBeX64FpxUnproven(tail(wl), seen, bs, bi, defs);
+    } else {
+      const blk = xaAirVBlkAt(bs, b);
+      const tm = xaAirBlkTerm(blk);
+      const edge = xaBeX64FpxGuardEdge(tm, defs);
+      const succ = (
+        al_truthy(edge)
+          ? (() => {
+            const r = nth(al_wrap((3n - edge)), xaAirTermArgs(tm));
+            const k = xaSbGetVal(xaAirVOpArg1(r), bi);
+            const is = xaAirBlkInsts(blk);
+            const old = ((k === null) ? null : [k]);
+            return xaAirOptBlkSuccsInsts(is, 0n, xaAirVNinsts(is), bi, old, null, (al_truthy(old) ? 1n : 0n));
+          })()
+          : xaAirOptBlkSuccs(blk, bi)
+      );
+      return xaBeX64FpxUnproven(xaAppendFast(succ, tail(wl)), xaSbPut(b, true, seen), bs, bi, defs);
+    }
+  }
+}
+
+/** Seed all exceptional entries, even if their only normal predecessor holds a proof. */
+// local
+function xaBeX64FpxEntries(bs: unknown, b: unknown, rev: unknown): unknown {
+  if ((b >= xaAirVNblks(bs))) {
+    return rev;
+  } else {
+    return xaBeX64FpxEntries(bs, al_wrap((b + 1n)), (al_truthy(xaAirVHasAttrP(xaAirBlkAttrs(xaAirVBlkAt(bs, b)), "handler")) ? cons(b, rev) : rev));
+  }
+}
+
+/** Record potential address references, independent of guard dominance. */
+// local
+function xaBeX64FpxSymbolRefs(a: unknown, rev: unknown): unknown {
+  if ((a === null)) {
+    return rev;
+  } else {
+    const o = head(a);
+    const tag = xaAirVOpTag(o);
+    if ((al_eq(tag, sym("imm-sym")) || al_eq(tag, sym("imm-data")))) {
+      return xaBeX64FpxSymbolRefs(tail(a), cons(xaAirVOpArg1(o), rev));
+    } else if (al_eq(tag, sym("blk-ref"))) {
+      return xaBeX64FpxSymbolRefs(xaAppendFast(xaAirVOpArg2(o), tail(a)), rev);
+    } else if (al_eq(tag, sym("sw-arm"))) {
+      return xaBeX64FpxSymbolRefs(cons(xaAirVOpArg2(o), tail(a)), rev);
+    } else {
+      return xaBeX64FpxSymbolRefs(tail(a), rev);
+    }
+  }
+}
+
+/** Collect seeds, unproven direct calls, and forbidden address references from one program point. */
+// local
+function xaBeX64FpxSummaryOp(op: unknown, a: unknown, ins: unknown, unproven: unknown, runtime: unknown, r: unknown): unknown {
+  const rt = (al_equal(op, "call.rt") || al_equal(op, "tailcall.rt"));
+  const direct = (
+    al_truthy(rt)
+      ? rt
+      : (
+        al_equal(op, "call") ||
+        (al_equal(op, "call.u") || (al_equal(op, "tailcall") || al_equal(op, "tailcall.u")))
+      )
+  );
+  const target = (al_truthy(direct) ? xaAirVCalleeName(a) : null);
+  const seed = (al_truthy(unproven) ? (al_truthy(ins) ? al_bool((xaBeX64FpxWidth(ins) === 32n)) : null) : null);
+  const cl = (al_truthy(unproven) ? (al_truthy((al_truthy(rt) ? rt : runtime)) ? target : null) : null);
+  const refs = xaBeX64FpxSymbolRefs((al_truthy(target) ? tail(a) : a), al_at(r, 2n));
+  if ((al_truthy(seed) || al_truthy(cl) || (!(al_eq(refs, al_at(r, 2n)))))) {
+    return [al_or(al_at(r, 0n), () => seed), (al_truthy(cl) ? cons(target, al_at(r, 1n)) : al_at(r, 1n)), refs];
+  } else {
+    return r;
+  }
+}
+
+/** Build the precondition summary without trusting labels, routine suffixes or already attached fpre attributes. */
+// local
+function xaBeX64FpxSummaryWalk(bs: unknown, b: unknown, i: unknown, unproven: unknown, reachable: unknown, runtime: unknown, r: unknown): unknown {
+  if ((b >= xaAirVNblks(bs))) {
+    return r;
+  } else {
+    const blk = xaAirVBlkAt(bs, b);
+    const is = xaAirBlkInsts(blk);
+    const u = (
+      (reachable === null)
+        ? true
+        : al_or(xaSbGetVal(b, unproven), () => al_bool((!(al_truthy(xaSbGetVal(b, reachable))))))
+    );
+    if ((i >= xaAirVNinsts(is))) {
+      const tm = xaAirBlkTerm(blk);
+      return xaBeX64FpxSummaryWalk(bs, al_wrap((b + 1n)), 0n, unproven, reachable, runtime, xaBeX64FpxSummaryOp(xaAirTermOp(tm), xaAirTermArgs(tm), null, u, runtime, r));
+    } else {
+      const in_ = xaAirVInstAt(is, i);
+      return xaBeX64FpxSummaryWalk(bs, b, al_wrap((i + 1n)), unproven, reachable, runtime, xaBeX64FpxSummaryOp(xaAirInstOp(in_), xaAirInstArgs(in_), in_, u, runtime, r));
+    }
+  }
+}
+
+/** Derive a conservative feature requirement even for dead code, which is still selected and may be emitted. */
+// local
+function xaBeX64FpxSummary(fn: unknown, info: unknown, runtime: unknown): unknown {
+  const bs = xaAirFnBlocks(fn);
+  const initial = [null, null, null];
+  if (((tail(info) & 4n) === 0n)) {
+    return xaBeX64FpxSummaryWalk(bs, 0n, 0n, null, null, runtime, initial);
+  } else {
+    const bi = xaAirFnBlkidx(fn);
+    const entries = xaBeX64FpxEntries(bs, 0n, [0n]);
+    const reachable = xaBeX64FpxUnproven(entries, new Map(), bs, bi, null);
+    const u = xaBeX64FpxUnproven(entries, new Map(), bs, bi, head(info));
+    return xaBeX64FpxSummaryWalk(bs, 0n, 0n, u, reachable, runtime, initial);
+  }
+}
+
+/** Summarize all internal runtime bodies before computing the backwards closure of unguarded calls. */
+// local
+function xaBeX64FpxSummaries(fns: unknown, rev: unknown): unknown {
+  if ((fns === null)) {
+    return rev;
+  } else {
+    const orig = head(fns);
+    const fn = xaBeX64FpxFold(orig);
+    const info = xaBeX64FpxDefs(xaAirFnBlocks(fn), 0n, 0n, null, 0n);
+    return xaBeX64FpxSummaries(tail(fns), cons(cons(orig, xaBeX64FpxSummary(fn, info, true)), rev));
+  }
+}
+
+/** Find a referenced member of the current closure, or nil. */
+// local
+function xaBeX64FpxMember(xs: unknown, members: unknown): unknown {
+  if ((xs === null)) {
+    return null;
+  } else if (al_truthy(xaSbGetVal(head(xs), members))) {
+    return head(xs);
+  } else {
+    return xaBeX64FpxMember(tail(xs), members);
+  }
+}
+
+/** One monotone pass adds direct FMA seeds and callers whose unproven paths already reach a seed. */
+// local
+function xaBeX64FpxGrow(rows: unknown, p: unknown): unknown {
+  if ((rows === null)) {
+    return p;
+  } else {
+    const r = tail(head(rows));
+    const nm = xaAirFnName(head(head(rows)));
+    return xaBeX64FpxGrow(tail(rows), (
+      (al_truthy(al_at(r, 0n)) || al_truthy(xaBeX64FpxMember(al_at(r, 1n), p)))
+        ? xaSbPut(nm, true, p)
+        : p
+    ));
+  }
+}
+
+/** Finish the closure; an address use or alternate/external entry invalidates a computed precondition. */
+// local
+function xaBeX64FpxClose(rows: unknown, p: unknown): unknown {
+  const next = xaBeX64FpxGrow(rows, p);
+  if ((al_len(p) === al_len(next))) {
+    return next;
+  } else {
+    return xaBeX64FpxClose(rows, next);
+  }
+}
+
+/** Refuse any address reference to a restricted entry, including pointers held in runtime data. */
+// local
+function xaBeX64FpxDataCheck(tree: unknown, p: unknown, stk: unknown): unknown {
+  if (pairp(tree)) {
+    return xaBeX64FpxDataCheck(head(tree), p, cons(tail(tree), stk));
+  } else if (((stringp(tree) || symbolp(tree)) && al_truthy(xaSbGetVal(al_str(tree), p)))) {
+    throw new Error(("address taken for restricted x64 runtime entry: " + al_str(tree)));
+  } else if ((stk === null)) {
+    return true;
+  } else {
+    return xaBeX64FpxDataCheck(head(stk), p, tail(stk));
+  }
+}
+
+/** Public entry families are ineligible for a caller-only proof, even if not currently referenced by a wrapper. */
+// local
+function xaBeX64FpxPrivateLabelP(nm: unknown): unknown {
+  return (
+    stringp(nm)
+      ? (
+        al_truthy(stringEqAt(nm, 0n, "rt_"))
+          ? al_bool((!(al_truthy(stringEqAt(nm, 0n, "rt_b_")) ||
+            al_truthy(stringEqAt(nm, 0n, "rt_fbip_")) ||
+            al_truthy(stringEqAt(nm, 0n, "rt_lib_")) ||
+            al_truthy(stringEqAt(nm, 0n, "rt_clo_")))))
+          : null
+      )
+      : null
+  );
+}
+
+/** Delay whole-runtime lookup for user functions that cannot reference any eligible internal label. */
+// local
+function xaBeX64FpxAnyPrivateP(xs: unknown): unknown {
+  return (
+    pairp(xs)
+      ? al_or(xaBeX64FpxPrivateLabelP(head(xs)), () => xaBeX64FpxAnyPrivateP(tail(xs)))
+      : null
+  );
+}
+
+/** Check alternate entry aliases and all references that could bypass the proven direct-call closure. */
+// local
+function xaBeX64FpxCheckRows(rows: unknown, p: unknown): unknown {
+  if ((rows === null)) {
+    return true;
+  } else {
+    const fn = head(head(rows));
+    const r = tail(head(rows));
+    const attrs = xaAirFnAttrs(fn);
+    const nm = xaAirFnName(fn);
+    const bad = xaBeX64FpxMember(al_at(r, 2n), p);
+    if ((al_truthy(bad) ||
+      (al_truthy(xaSbGetVal(nm, p)) &&
+        (al_truthy(xaAirVHasAttrP(attrs, "entry")) ||
+          al_truthy(xaAirVHasAttrP(attrs, "export")) ||
+          al_truthy(xaAirVHasAttrP(attrs, "export-c")) ||
+          (!al_truthy(xaBeX64FpxPrivateLabelP(nm))))))) {
+      throw new Error(("external or address-taken restricted x64 runtime entry: " + (al_truthy(bad) ? bad : nm)));
+    } else {
+      return xaBeX64FpxCheckRows(tail(rows), p);
+    }
+  }
+}
+
+/** Compute allowed internal preconditions once over the complete lowered runtime, never one template at a time. */
+export function xaBeX64FpxPreconds(rtMod: unknown): unknown {
+  const rows = xaBeX64FpxSummaries(xaAirModFuncs(rtMod), null);
+  const p = xaBeX64FpxClose(rows, new Map());
+  const root = xaBeX64FpxMember(xaAppendFast(xaAirRtShakeCoreRoots(), xaAirRtCompactLibCoreRoots()), p);
+  const _r = (
+    al_truthy(root)
+      ? (() => { throw new Error(("unguarded x64 runtime root: " + root)); })()
+      : xaBeX64FpxCheckRows(rows, p)
+  );
+  const _d = xaBeX64FpxDataCheck(xaAirModData(rtMod), p, null);
+  return p;
+}
+
+/** Rebuild split blocks in original order, keeping one shared SSA load per dispatch feature per function. */
+// local
+function xaBeX64FpxRewriteBlocks(bs: unknown, b: unknown, fn: unknown, flags: unknown, n: unknown, start: unknown, rev: unknown): unknown {
+  if ((b >= xaAirVNblks(bs))) {
+    return xaAirListToVec(reverse(rev));
+  } else {
+    const blk = xaAirVBlkAt(bs, b);
+    const is = xaAirBlkInsts(blk);
+    const r = xaBeX64FpxRewrite(xaBeX64VecToList(is), fn, blk, flags, n, ((b === 0n) ? start : null), rev);
+    return xaBeX64FpxRewriteBlocks(bs, al_wrap((b + 1n)), fn, flags, al_at(r, 0n), null, al_at(r, 1n));
+  }
+}
+
+/** Generate a canonical RIP read, in an internal selector shared with the folded runtime reads. */
+// local
+function xaBeX64FpxRead(dst: unknown, feature: unknown): unknown {
+  return xaAirMkInst([[dst, "i64"]], "l.cpu.has", [[sym("imm-sym"), feature]], null, null, null);
+}
+
+/** Reuse the checked whole-runtime result embedded in generated shards; a template-free build derives it live. */
+export function xaBeX64FpxUserTable(): unknown {
+  const p = xaAirM4bTmplFpreOnly(xaAirM4bTmplTexts(), new Map());
+  if ((al_len(p) === 0n)) {
+    return xaAirRtFpreTable();
+  } else {
+    return p;
+  }
+}
+
+/** Legalize final x86 AIR before MIR. Only trusted runtime compilation can inherit a computed precondition. */
+export function xaBeX64LegalizeFpx(orig: unknown, p: unknown, runtime: unknown): unknown {
+  const fn = xaBeX64FpxFold(orig);
+  const bs = xaAirFnBlocks(fn);
+  const d = xaBeX64FpxDefs(bs, 0n, 0n, null, 0n);
+  const mask = (tail(d) & 3n);
+  const r = xaBeX64FpxSummary(fn, d, runtime);
+  const nm = xaAirFnName(fn);
+  const fp = ((al_truthy(p) || al_truthy(runtime)) ? p : ((al_truthy(xaBeX64FpxAnyPrivateP(al_at(r, 1n))) ||
+    al_truthy(xaBeX64FpxAnyPrivateP(al_at(r, 2n)))) ? xaBeX64FpxUserTable() : null));
+  const own = (al_truthy(runtime) ? (al_truthy(fp) ? xaSbGetVal(nm, fp) : null) : null);
+  const bad = (al_truthy(fp) ? xaBeX64FpxMember(al_at(r, 2n), fp) : null);
+  const need = al_or(al_at(r, 0n), () => (al_truthy(fp) ? xaBeX64FpxMember(al_at(r, 1n), fp) : null));
+  const _check = (
+    (al_truthy(bad) || (al_truthy(need) && (!al_truthy(own))))
+      ? (() => { throw new Error(("unproven x64 FP feature in " + nm)); })()
+      : true
+  );
+  const marked = (
+    al_truthy(own)
+      ? xaAirMkFn(
+        nm,
+        xaAirFnParams(fn),
+        xaAirFnRets(fn),
+        xaAirFnEffects(fn),
+        xaAirFnCaps(fn),
+        bs,
+        xaAirFnValtbl(fn),
+        xaAirFnValord(fn),
+        xaAirFnBlkidx(fn),
+        cons(["fpre", "avx2-fma"], xaAirFnAttrs(fn))
+      )
+      : fn
+  );
+  if ((mask === 0n)) {
+    return marked;
+  } else {
+    const f = xaBeX64FpxFresh("w13fma_", 0n, fn);
+    const h = xaBeX64FpxFresh("w13f16_", 0n, fn);
+    const start = (((mask & 1n) === 0n) ? null : [xaBeX64FpxRead(head(f), "avx2-fma")]);
+    const reads = (((mask & 2n) === 0n) ? start : cons(xaBeX64FpxRead(head(h), "f16c"), start));
+    return xaAirOptRebuildFn(marked, xaBeX64FpxRewriteBlocks(bs, 0n, fn, [head(f), head(h)], 1n, reads, null));
+  }
+}
+
 /**
  * Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
  * context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
@@ -4529,40 +5427,113 @@ export function xaBeX64LowerFmaOp(ins: unknown, opstr: unknown, ctx: unknown, st
   const args = xaAirInstArgs(ins);
   const d0 = head(xaAirInstDsts(ins));
   const d0Xloc = xaBeX64VregLoc(xaAirVDstName(d0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
-  if (al_equal(opstr, "l.fmsub")) {
-    return xaBeX64EmitFmsub(
-      d0Xloc,
-      xaAirVDstType(d0),
-      nth(0n, args),
-      nth(1n, args),
-      nth(2n, args),
-      al_at(ctx, 2n),
-      al_at(ctx, 3n),
-      al_at(ctx, 4n),
-      al_at(ctx, 1n),
-      st
-    );
+  xaBeX64FpxRequire(ins, "fma3");
+  return xaBeX64EmitHwFmaEx(
+    null,
+    al_equal(opstr, "l.fmsub"),
+    al_str(xaAirVDstType(d0)),
+    d0Xloc,
+    head(args),
+    nth(1n, args),
+    nth(2n, args),
+    al_at(ctx, 2n),
+    al_at(ctx, 3n),
+    al_at(ctx, 4n),
+    al_at(ctx, 1n),
+    st
+  );
+}
+
+/** Fail closed if a native op reaches isel without the backend's dispatch marker. */
+export function xaBeX64FpxRequire(ins: unknown, marker: unknown): unknown {
+  if (al_truthy(xaAirVHasAttrP(xaAirInstAttrs(ins), marker))) {
+    return true;
   } else {
-    return xaBeX64EmitFma(
-      d0Xloc,
-      xaAirVDstType(d0),
-      nth(0n, args),
-      nth(1n, args),
-      nth(2n, args),
-      al_at(ctx, 2n),
-      al_at(ctx, 3n),
-      al_at(ctx, 4n),
-      al_at(ctx, 1n),
-      st
-    );
+    throw new Error(("unlegalized x64 FP operation: " + xaAirInstOp(ins)));
   }
 }
 
-/**
- * Text of the `(rt-air-v1 ...)` section appended to an x86-64 MIR dump of the AIR-L module `lmod` (Section 8.2): the
- * linked runtime routines, code stubs, roots and code-pointer data words. The stub appends nothing ("").
- */
+/** Widen a half of the signed-byte inputs in SSE2, then sum adjacent pairs as wrapping i32 lanes. */
+// local
+function xaBeX64SdotI8Half(unpack: unknown, a: unknown, b: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([unpack, a, a], __th_1);
+  const __th_3 = xaBeX64Emit([unpack, b, b], __th_2);
+  const __th_4 = xaBeX64Emit([220n, a, 8n], __th_3);
+  const __th_5 = xaBeX64Emit([220n, b, 8n], __th_4);
+  return xaBeX64Emit([217n, a, b], __th_5);
+}
+
+/** Regroup four signed-byte products per output lane using two cross-register shuffles. */
+// local
+function xaBeX64SdotI8(a: unknown, b: unknown, hiA: unknown, hiB: unknown, st: unknown): unknown {
+  const __th_1 = st;
+  const __th_2 = xaBeX64Emit([152n, hiA, a], __th_1);
+  const __th_3 = xaBeX64Emit([152n, hiB, b], __th_2);
+  const __th_4 = xaBeX64SdotI8Half(218n, a, b, __th_3);
+  const __th_5 = xaBeX64SdotI8Half(219n, hiA, hiB, __th_4);
+  const __th_6 = xaBeX64Emit([152n, b, a], __th_5);
+  const __th_7 = xaBeX64Emit([221n, b, hiA, 136n], __th_6);
+  const __th_8 = xaBeX64Emit([221n, a, hiA, 221n], __th_7);
+  return xaBeX64Emit([154n, a, b], __th_8);
+}
+
+/** Preserve the low 128 bits of borrowed registers; legacy SSE instructions preserve their high halves. */
+// local
+function xaBeX64SdotSave(xs: unknown, off: unknown, storeP: unknown, st: unknown): unknown {
+  if ((xs === null)) {
+    return st;
+  } else {
+    return xaBeX64SdotSave(tail(xs), al_wrap((off + 16n)), storeP, xaBeX64Emit((al_truthy(storeP) ? [98n, 4n, off, head(xs)] : [97n, head(xs), 4n, off]), st));
+  }
+}
+
+/** Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. */
+// local
+function xaBeX64SdotTemp(avoid: unknown): unknown {
+  return xaBeX64PickTempLoop([15n, 14n, 0n, 1n, 2n, 3n, 4n, 5n, 6n, 7n, 8n, 9n, 10n, 11n, 12n, 13n], avoid);
+}
+
+/** Lower a signed dot without clobbering a live input, even when the destination aliases the accumulator. */
+export function xaBeX64EmitVsdot(dst: unknown, args: unknown, valtbl: unknown, lm: unknown, vm: unknown, fr: unknown, dm: unknown, st: unknown): unknown {
+  const acc = head(args);
+  const a = nth(1n, args);
+  const b = nth(2n, args);
+  const i8P = al_equal(nth(0n, xaBeX64VecInfo(xaAirVOpType(a, valtbl))), "i8");
+  const avoid = [
+    xaBeX64OpXmmId(dst),
+    xaBeX64VOpXid(acc, lm, vm, fr),
+    xaBeX64VOpXid(a, lm, vm, fr),
+    xaBeX64VOpXid(b, lm, vm, fr)
+  ];
+  const ra = xaBeX64SdotTemp(avoid);
+  const rb = xaBeX64SdotTemp(cons(ra, avoid));
+  const ha = (al_truthy(i8P) ? xaBeX64SdotTemp(cons(rb, cons(ra, avoid))) : null);
+  const hb = (al_truthy(i8P) ? xaBeX64SdotTemp(cons(ha, cons(rb, cons(ra, avoid)))) : null);
+  const temps = (al_truthy(i8P) ? [ra, rb, ha, hb] : [ra, rb]);
+  const nb = (al_truthy(i8P) ? 64n : 32n);
+  const s0 = (() => {
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([12n, 4n, nb], __th_1);
+    const __th_3 = xaBeX64SdotSave(temps, 0n, true, __th_2);
+    const __th_4 = xaBeX64LoadOpXmm(a, ra, lm, vm, fr, dm, __th_3);
+    return xaBeX64LoadOpXmm(b, rb, lm, vm, fr, dm, __th_4);
+  })();
+  const s1 = (al_truthy(i8P) ? xaBeX64SdotI8(ra, rb, ha, hb, s0) : xaBeX64Emit([217n, ra, rb], s0));
+  const __th_1 = s1;
+  const __th_2 = xaBeX64LoadOpXmm(acc, rb, lm, vm, fr, dm, __th_1);
+  const __th_3 = xaBeX64Emit([154n, ra, rb], __th_2);
+  const __th_4 = xaBeX64StoreXmm(dst, ra, fr, __th_3);
+  const __th_5 = xaBeX64SdotSave(temps, 0n, null, __th_4);
+  return xaBeX64Emit([11n, 4n, nb], __th_5);
+}
+
+/** Text of `(rt-air-v1 ...)` appended to an x86-64 MIR dump, or "" for dump-only mode without a linked image. */
 export function xaBeX64MirDumpRtAir(lmod: unknown): unknown {
-  return "";
+  if ((vecp(lmod) && (al_len(lmod) > 0n) && al_eq(al_at(lmod, 0n), sym("rt-air-ctx")))) {
+    return xaM4bBuildRtAirV1(lmod);
+  } else {
+    return "";
+  }
 }
 

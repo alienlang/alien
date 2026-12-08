@@ -1664,6 +1664,8 @@ def xa_air_rt_finish_expr_call(kind, extra, vals, st):
         return xa_air_rt_emit1("fm_", extra, "l.fma", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
     elif al_equal(kind, sym("fmsub")):
         return xa_air_rt_emit1("fms_", extra, "l.fmsub", [head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals))], st)
+    elif al_equal(kind, sym("f16")):
+        return xa_air_rt_emit1("hf_", tail(extra), head(extra), [head(nth(0, vals))], st)
     elif al_equal(kind, sym("s-byte-at")):
         return xa_air_rt_s_byte_at(extra, head(nth(0, vals)), head(nth(1, vals)), head(nth(2, vals)), st)
     elif al_equal(kind, sym("s-load-u64")):
@@ -2436,6 +2438,10 @@ def xa_air_rt_step_expr_alu(hd, form, kstk, st):
         return xa_air_rt_eval_args(sym("fmsub"), "f64", [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
     elif al_equal(hd, "f32-fmsub"):
         return xa_air_rt_eval_args(sym("fmsub"), "f32", [nth(1, form), nth(2, form), nth(3, form)], None, kstk, st)
+    elif al_equal(hd, "f16-widen"):
+        return xa_air_rt_eval_args(sym("f16"), cons("l.f16.widen", "f32"), [nth(1, form)], None, kstk, st)
+    elif al_equal(hd, "f16-narrow"):
+        return xa_air_rt_eval_args(sym("f16"), cons("l.f16.narrow", "i64"), [nth(1, form)], None, kstk, st)
     else:
         return xa_air_rt_step_expr_mem(hd, form, kstk, st)
 

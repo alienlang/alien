@@ -1564,14 +1564,22 @@ def xac_do_jit_sandboxed(opts: XacOpts, self_dir: str, safe_jit: bool, t0: int) 
             )(read_file(jit_path))
         )
 
-# Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route
-# --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+# Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route --sandbox/--safe-jit to the
+# sandboxed driver or direct JIT; --fp-contract=fast is rejected for every JIT mode (no JIT frontend stamps it; off is its behavior).
 # !caps: (!io !fs !exec !try)
 def xac_do_jit(opts: XacOpts, self_dir: str, t0: int) -> int:
     safe_jit = al_bool((not (opts.get("safe-jit") is None)))
     sandbox = al_bool((not (opts.get("sandbox") is None)))
     a64 = xac_a64_target_p(opts)
-    if (not (opts.get("bench") is None)):
+    if al_equal(opts.get("fp-contract"), "fast"):
+        return xac_err_opts(
+            opts,
+            "jit",
+            "--jit-aln does not support --fp-contract=fast (including --sandbox, --safe-jit, and --target aarch64-linux); use --fp-contract=off, or compile an ELF, XAO, or object build",
+            1,
+            t0
+        )
+    elif (not (opts.get("bench") is None)):
         return xac_err_opts(opts, "jit", "--jit-aln does not support --bench", 1, t0)
     elif al_truthy(opts.get("profile")):
         return xac_err_opts(opts, "jit", "--jit-aln does not support --profile / --profile-json", 1, t0)

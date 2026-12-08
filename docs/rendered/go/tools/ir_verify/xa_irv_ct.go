@@ -1712,8 +1712,12 @@ func xcbStepSimd(c XaiCfgMap, st any, ins any, idx int64) any {
 			(op == 173) ||
 			(op == 112) ||
 			(op == 133) ||
-			(op == 214)) {
+			(op == 214) ||
+			(op == 225) ||
+			(op == 226)) {
 			return []any{xcbReg(st, alWrap((16 + nth(2, ins))))}
+		} else if (op == 220) {
+			return []any{xcbReg(st, d)}
 		} else if alTruthy(xcbFmaP(op)) {
 			return []any{
 				xcbReg(st, d),
@@ -1798,6 +1802,11 @@ func xcbSimdFloatP(op int64) bool {
 			212,
 			213,
 			214,
+			215,
+			216,
+			223,
+			225,
+			226,
 			184,
 			185,
 		},
@@ -1810,7 +1819,7 @@ func xcbFmaP(op int64) bool {
 		func(x int64) bool {
 			return (x == op)
 		},
-		[]any{110, 125, 161, 162, 175, 176},
+		[]any{110, 125, 161, 162, 175, 176, 215, 216},
 	)
 }
 
@@ -1868,6 +1877,13 @@ func xcbSimdOpP(op int64) bool {
 				204,
 				205,
 				206,
+				217,
+				218,
+				219,
+				220,
+				221,
+				222,
+				224,
 			},
 		)))
 }
@@ -2875,6 +2891,8 @@ func xcbSplitDump(form any) any {
 		return alValues(nil, nil, nil, "dump root must be a list", "x64")
 	} else if alEqual(xavAirId(alHead(form)), "air-module") {
 		return alValues(true, form, nil, nil, "x64")
+	} else if (pairp(ri) && alEqual(alHead(ri), "x64") && (xavListLen(form) == 6)) {
+		return alValues(nil, nil, nil, "rt-air-v1 requires linked-image verification with --image", "x64")
 	} else if (pairp(ri) && alTruthy(xavMirDumpLenOkP(ri, form))) {
 		ee := xavMirDumpEvErr(nth(1, ri), nth(4, form))
 		if (ee == nil) {

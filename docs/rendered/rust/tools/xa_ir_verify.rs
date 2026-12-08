@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 33 fns, 0 structs | 16 effectful]
+// [Alien pure view (rust) | 34 fns, 0 structs | 17 effectful]
 // effects: sys-exec=1
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -62,7 +62,7 @@ pub fn xav_print_help() -> Val {
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)");
     print("  --compiler <path>   Compiler binary (default: next to this executable)");
     print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)");
-    print("  --image <exe>       Linked executable bound to an x86-64 -v2 dump (reserved for the W13-D fpre check)");
+    print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table");
     print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed");
     print("  --verbose, -v       Print per-target verification details");
     print("  --help, -h          Show this help message");
@@ -764,12 +764,13 @@ fn xav_run_x64_edge_table_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
     let rows = xav_x64_lower_edges();
     let err0 = xav_x64_lower_edges_err(rows);
     let img = cfg.get("image");
+    let uerr = (if ((err0 == "") && img.is_none()) { xav_fpre_decoder_unit_tests() } else { "" });
     let lay = if (img.is_none() || (!al_truthy(&(xav_file_exists_p(img))))) {
         None
     } else {
         xav_elf_image_layout(read_file(img))
     };
-    let err = (if (!(err0 == "")) { err0 } else { (if ((!img.is_none()) && (lay.is_none() || (al_at(lay, 0) == 0))) { concat("unsupported linked image layout: ", img) } else { "" }) });
+    let err = (if (!(err0 == "")) { err0 } else { (if (!(uerr == "")) { uerr } else { (if ((!img.is_none()) && (lay.is_none() || (al_at(lay, 0) == 0))) { concat("unsupported linked image layout: ", img) } else { "" }) }) });
     print(
         format_sexp(
             vec![
@@ -787,6 +788,32 @@ fn xav_run_x64_edge_table_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
     xav_finish(None, t0, (err == ""), (if (err == "") { concat("x64-edge-table rows=", xav_list_len(rows).to_string()) } else { err }))
 }
 
+/// `--air-file <dump> --image <exe>`: verify a linked x86-64 ELF against its `(rt-air-v1 ...)` MIR dump.
+// local
+// !caps: (!io !fs !exec !try)
+fn xav_run_image_mode(cfg: XaiCfgMap, t0: Val) -> i64 {
+    let img = cfg.get("image");
+    let ap = cfg.get("air-file");
+    let comp = cfg.get("compiler");
+    if ap.is_none() {
+        xav_err("--image requires --air-file <dump> or --x64-edge-table")
+    } else if (!al_truthy(&(xav_file_exists_p(img)))) {
+        xav_err(concat("ELF image not found: ", img))
+    } else if (!al_truthy(&(xav_file_exists_p(ap)))) {
+        xav_err(concat("MIR dump not found: ", ap))
+    } else if (!al_truthy(&(xav_executable_p(comp)))) {
+        xav_err(concat("encoder compiler not executable: ", comp))
+    } else {
+        let td = xav_mktemp_dir();
+        if (!al_truthy(&(head(td)))) {
+            xav_err(tail(td))
+        } else {
+            let err = xav_fpre_verify_image_files(img, ap, comp, tail(td));
+            xav_finish(tail(td), t0, (err == ""), (if (err == "") { concat("linked image verified: ", img) } else { err }))
+        }
+    }
+}
+
 /// Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 pub fn xa_cli_main() -> Val {
@@ -798,10 +825,17 @@ pub fn xa_cli_main() -> Val {
         let cfg = xav_fill_defaults(tail(pres));
         if al_truthy(&(cfg.get("help"))) {
             xav_print_help()
-        } else if al_truthy(&(cfg.get("elf-mir"))) {
-            xav_run_elf_mir_mode(cfg, t0)
+        } else if (al_truthy(&(cfg.get("x64-edge-table"))) &&
+            (al_truthy(&(cfg.get("air-file"))) ||
+                al_truthy(&(cfg.get("elf-mir"))) ||
+                al_truthy(&(cfg.get("file"))))) {
+            xav_err("--x64-edge-table cannot verify a MIR dump or Alien source")
         } else if al_truthy(&(cfg.get("x64-edge-table"))) {
             xav_run_x64_edge_table_mode(cfg, t0)
+        } else if al_truthy(&(cfg.get("image"))) {
+            xav_run_image_mode(cfg, t0)
+        } else if al_truthy(&(cfg.get("elf-mir"))) {
+            xav_run_elf_mir_mode(cfg, t0)
         } else if (!cfg.get("ct-leaf").is_none()) {
             if (!al_truthy(&(xav_file_exists_p(cfg.get("ct-leaf"))))) {
                 xav_err(concat("ELF file not found: ", cfg.get("ct-leaf")))

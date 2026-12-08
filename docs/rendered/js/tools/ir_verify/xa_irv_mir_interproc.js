@@ -1288,7 +1288,8 @@ function xavAmirInterprocInit(fents, llmaps, bx, masks, cfgs, mvmap, edges, icac
       (pairp(llmaps) ? head(llmaps) : null),
       nth(0n, bx),
       nth(1n, bx),
-      nth(2n, bx)
+      nth(2n, bx),
+      ((xavListLen(bx) >= 4n) ? nth(3n, bx) : null)
     );
     if ((!(berr === null))) {
       return [berr, masks, cfgs, mvmap, edges, icache, xrefs];

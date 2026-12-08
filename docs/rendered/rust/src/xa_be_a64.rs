@@ -1350,6 +1350,8 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
     let __xar_case_k = op;
     if __xar_case_k == sym("v-fmla") {
         xa_be_a64_dproc2_word((237030400 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
+    } else if __xar_case_k == sym("v-fmls") {
+        xa_be_a64_dproc2_word((245419008 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else if __xar_case_k == sym("v-fcmeq") {
         xa_be_a64_dproc2_word((237036544 | xa_be_a64_v_fp_arr_bits(a1)), a2, a3, a4)
     } else if __xar_case_k == sym("v-cmgt") {
@@ -1571,7 +1573,7 @@ fn xa_be_a64_inst_word_g3(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
     }
 }
 
-/// Integer NEON encodings for the two-lane PQC arithmetic.
+/// Extended integer NEON and binary16 conversion encodings.
 // local
 fn xa_be_a64_inst_word_pq(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
     let __xar_case_k = op;
@@ -1585,6 +1587,28 @@ fn xa_be_a64_inst_word_pq(op: Val, a1: Val, a2: Val, a3: Val, a4: Val) -> Val {
         xa_be_a64_dproc2_word(782286848, a1, a2, a3)
     } else if __xar_case_k == sym("v-smull-s2") {
         xa_be_a64_dproc2_word(245415936, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull-s4") {
+        xa_be_a64_dproc2_word(241221632, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull2-s4") {
+        xa_be_a64_dproc2_word(1314963456, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull-h8") {
+        xa_be_a64_dproc2_word(237027328, a1, a2, a3)
+    } else if __xar_case_k == sym("v-smull2-h8") {
+        xa_be_a64_dproc2_word(1310769152, a1, a2, a3)
+    } else if __xar_case_k == sym("v-saddlp-s4") {
+        xa_be_a64_dproc2_word(1314924544, a1, a2, 0)
+    } else if __xar_case_k == sym("fcvt-sh") {
+        xa_be_a64_dproc2_word(518144000, a1, a2, 0)
+    } else if __xar_case_k == sym("fcvt-hs") {
+        xa_be_a64_dproc2_word(505659392, a1, a2, 0)
+    } else if __xar_case_k == sym("v-fcvtl-h") {
+        xa_be_a64_dproc2_word(237074432, a1, a2, 0)
+    } else if __xar_case_k == sym("v-fcvtl2-h") {
+        xa_be_a64_dproc2_word(1310816256, a1, a2, 0)
+    } else if __xar_case_k == sym("v-fcvtn-h") {
+        xa_be_a64_dproc2_word(237070336, a1, a2, 0)
+    } else if __xar_case_k == sym("v-fcvtn2-h") {
+        xa_be_a64_dproc2_word(1310812160, a1, a2, 0)
     } else if __xar_case_k == sym("v-shll-s2") {
         xa_be_a64_dproc2_word(782317568, a1, a2, 0)
     } else if __xar_case_k == sym("v-sshr") {

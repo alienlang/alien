@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 138 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 140 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1517,6 +1517,32 @@ export function xaAirRaChkPreciseBlks(ord: unknown, blks: unknown, blkSpans: unk
   }
 }
 
+/** Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc. */
+export function xaAirRaChkCspInsts(minsts: unknown, i: unknown, n: unknown, blkStart: unknown, m: unknown): unknown {
+  if ((i >= n)) {
+    return m;
+  } else {
+    const fl = al_vec_ref(al_vec_ref(minsts, i), 4n);
+    return xaAirRaChkCspInsts(minsts, al_wrap((i + 1n)), n, blkStart, (
+      ((fl & 256n) === 0n)
+        ? m
+        : mapPut(m, al_wrap((blkStart + al_wrap((2n * al_wrap((i + 1n)))))), al_bool((!((fl & 1n) === 0n))))
+    ));
+  }
+}
+
+/** Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`. */
+export function xaAirRaChkCspMap(ord: unknown, blks: unknown, blkSpans: unknown, m: unknown): unknown {
+  if ((ord === null)) {
+    return m;
+  } else {
+    const bid = head(ord);
+    const bs = (blkSpans.get(bid) ?? null);
+    const minsts = al_vec_ref(al_vec_ref(blks, bid), 4n);
+    return xaAirRaChkCspMap(tail(ord), blks, blkSpans, ((bs === null) ? m : xaAirRaChkCspInsts(minsts, 0n, al_len(minsts), head(bs), m)));
+  }
+}
+
 /**
  * Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
  * (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
@@ -1528,14 +1554,15 @@ export function xaAirRaChkSavePlan(plan: unknown, prev: unknown, cspM: unknown, 
   } else {
     const ent = head(plan);
     const pos = head(ent);
+    const gcCapP = (cspM.get(pos) ?? null);
     const __th_1 = ((pos <= prev) ? cons(("save plan position out of order: " + al_str(pos)), errs) : ((!cspM.has(pos)) ? cons(("save plan position is no cold safepoint: " + al_str(pos)), errs) : errs));
-    const __th_2 = xaAirRaChkSaveSlots(tail(ent), gcFloor, nGcSlots, ownedM, target, new Map(), pos, __th_1);
+    const __th_2 = xaAirRaChkSaveSlots(tail(ent), gcFloor, nGcSlots, gcCapP, ownedM, target, new Map(), pos, __th_1);
     return xaAirRaChkSavePlan(tail(plan), pos, cspM, gcFloor, nGcSlots, ownedM, target, __th_2);
   }
 }
 
 /** Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan). */
-export function xaAirRaChkSaveSlots(pairs: unknown, gcFloor: unknown, nGcSlots: unknown, ownedM: unknown, target: unknown, seen: unknown, pos: unknown, errs: unknown): unknown {
+export function xaAirRaChkSaveSlots(pairs: unknown, gcFloor: unknown, nGcSlots: unknown, gcCapP: unknown, ownedM: unknown, target: unknown, seen: unknown, pos: unknown, errs: unknown): unknown {
   if ((pairs === null)) {
     return errs;
   } else {
@@ -1543,12 +1570,12 @@ export function xaAirRaChkSaveSlots(pairs: unknown, gcFloor: unknown, nGcSlots: 
     const sl = nth(1n, head(pairs));
     const rk = nth(2n, head(pairs));
     const bad = ((!(stringp(reg) &&
-      (al_truthy(xaAirRaTgtIsScratchP(target, reg)) || al_truthy(xaAirRaTgtIsFpP(target, reg))))) ? "saved register not caller-saved" : (seen.has(sl) ? "shared save slot" : (ownedM.has(sl) ? "save slot owned by a vreg" : (al_eq(rk, sym("val")) ? (
+      (al_truthy(xaAirRaTgtIsScratchP(target, reg)) || al_truthy(xaAirRaTgtIsFpP(target, reg))))) ? "saved register not caller-saved" : (seen.has(sl) ? "shared save slot" : (ownedM.has(sl) ? "save slot owned by a vreg" : ((al_eq(rk, sym("val")) && (al_truthy(gcCapP) || (nGcSlots > 0n))) ? (
       (al_truthy(xaAirRaGcSlotP(sl)) && (nth(1n, sl) >= gcFloor) && (nth(1n, sl) < nGcSlots))
         ? null
         : "val save outside the GC save area"
     ) : ((al_truthy(xaAirRaRawSlotP(sl)) && (nth(1n, sl) >= 0n)) ? null : "raw save not in a raw slot")))));
-    return xaAirRaChkSaveSlots(tail(pairs), gcFloor, nGcSlots, ownedM, target, mapPut(seen, sl, true), pos, ((bad === null) ? errs : cons((bad + (" at pos " + al_str(pos))), errs)));
+    return xaAirRaChkSaveSlots(tail(pairs), gcFloor, nGcSlots, gcCapP, ownedM, target, mapPut(seen, sl, true), pos, ((bad === null) ? errs : cons((bad + (" at pos " + al_str(pos))), errs)));
   }
 }
 
@@ -1656,11 +1683,7 @@ export function xaAirRaCheckResultCore(mfn: unknown, target: unknown, res: unkno
   const hasSp = (
     (!(al_vec_ref(mfn, 4n) === null))
       ? true
-      : (
-        (!(xaAirRaIvinfoSafepoints(ivinfo) === null))
-          ? true
-          : ((!(xaAirRaIvinfoCsps(ivinfo) === null)) ? true : hasCatch)
-      )
+      : ((!(xaAirRaIvinfoSafepoints(ivinfo) === null)) ? true : hasCatch)
   );
   const errs1 = (al_truthy(countedP) ? xaAirRaChkSavedRootSlotsOrder(savedRoots, 0n, errs0) : ((!(nGcSlots === 0n)) ? cons("uncounted frame must have n-gc-slots = 0", errs0) : errs0));
   const errs2 = (
@@ -1741,10 +1764,7 @@ export function xaAirRaCheckResultCore(mfn: unknown, target: unknown, res: unkno
       ? errs16a
       : xaAirRaChkArenaCfgBlks(order, xaAirRaMfnBlks(mfn), al_len(xaAirRaMfnBlks(mfn)), acfgIdMap, acfgArenaIn, acfgCstkIn, errs16a)
   );
-  const errs18 = xaAirRaChkSavePlan(plan, -1n, xaAirRaWlSetLoop(
-    xaAirRaCspPositions(order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo), null),
-    new Map()
-  ), gcFloor, nGcSlots, ownedM, target, errs16);
+  const errs18 = xaAirRaChkSavePlan(plan, -1n, xaAirRaChkCspMap(order, al_vec_ref(mfn, 3n), xaAirRaIvinfoBlkSpans(ivinfo), new Map()), gcFloor, nGcSlots, ownedM, target, errs16);
   const finalErrs = reverse(errs18);
   return [al_bool((finalErrs === null)), finalErrs];
 }

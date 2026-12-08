@@ -443,7 +443,7 @@
                                 ldr-rd ldr-rs ldr-rq str-rd str-rs str-rq) t) (else nil))
                      (or (equal r3 29) (equal r3 30))))))
          ((fmov-di v-movi0 fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
-           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd)
+           fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd fcvt-sh fcvt-hs)
           nil)
          ((ldr-d ldur-d str-d stur-d ldr-s ldur-s str-s stur-s ldr-q ldur-q str-q stur-q)
           (or (equal (nth 2 ins) 29) (equal (nth 2 ins) 30)))

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 245 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 246 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -287,18 +287,35 @@ export function xaInstSize(ins: unknown, pos: unknown): unknown {
     }
     case 215n:
     case 216n:
+    case 225n:
+    {
+      return 5n;
+    }
+    case 226n:
+    {
+      return 6n;
+    }
     case 217n:
     case 218n:
     case 219n:
-    case 220n:
-    case 221n:
     case 222n:
-    case 223n:
     case 224n:
-    case 225n:
-    case 226n:
+    case 221n:
+    case 223n:
     {
-      return xaX64MirW13ReservedErr(head(ins));
+      if (((nth(1n, ins) >= 8n) || (nth(2n, ins) >= 8n))) {
+        return 5n;
+      } else {
+        return 4n;
+      }
+    }
+    case 220n:
+    {
+      if ((nth(1n, ins) >= 8n)) {
+        return 6n;
+      } else {
+        return 5n;
+      }
     }
     case 46n:
     case 47n:
@@ -1305,7 +1322,7 @@ function xaEncInstRawMid(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     }
     case 110n:
     {
-      return xaEncVexYyyRaw(2n, 1n, 184n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      return xaEncVexRrrPpRaw(2n, 1n, 1n, (al_equal(nth(4n, ins), 0n) ? 0n : 1n), 184n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 111n:
     {
@@ -1365,7 +1382,7 @@ function xaEncInstRawMid(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkno
     }
     case 125n:
     {
-      return xaEncVexYyyPpRaw(2n, 1n, 0n, 184n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
+      return xaEncVexRrrPpRaw(2n, 1n, 0n, (al_equal(nth(4n, ins), 0n) ? 0n : 1n), 184n, nth(1n, ins), nth(2n, ins), nth(3n, ins), acc);
     }
     case 126n:
     {
@@ -1721,7 +1738,7 @@ function xaEncInstRawHigh(ins: unknown, vaddr: unknown, lbls: unknown, acc: unkn
     case 225n:
     case 226n:
     {
-      return xaX64MirW13ReservedErr(op);
+      return xaEncFpxRaw(op, ins, acc);
     }
     case 189n:
     {
@@ -2219,6 +2236,89 @@ export function xaEncVexYyPpRaw(m5: unknown, pp: unknown, opc: unknown, dst: unk
   const b2 = xaVexB2Pp(0n, 0n, 1n, pp);
   const mrm = xaModrm(3n, xaRegLo(dst), xaRegLo(src));
   return cons(xaPk5(196n, b1, b2, opc, mrm), acc);
+}
+
+/** Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands. */
+export function xaEncFpxRaw(op: unknown, ins: unknown, acc: unknown): unknown {
+  const d = xaChkReg16(nth(1n, ins), "fpx");
+  const s = nth(2n, ins);
+  const u = nth(3n, ins);
+  switch (op) {
+    case 215n:
+    case 216n:
+    {
+      return xaEncVexRrrPpRaw(2n, 1n, ((op === 215n) ? 1n : 0n), 0n, 189n, d, xaChkReg16(s, "vfnmadd231"), xaChkReg16(u, "vfnmadd231"), acc);
+    }
+    case 217n:
+    case 218n:
+    case 219n:
+    case 222n:
+    case 224n:
+    {
+      return xaEncXxRaw(102n, (() => {
+        switch (op) {
+          case 217n:
+          {
+            return 245n;
+          }
+          case 218n:
+          {
+            return 96n;
+          }
+          case 219n:
+          {
+            return 104n;
+          }
+          case 222n:
+          {
+            return 107n;
+          }
+          default:
+          {
+            return 223n;
+          }
+        }
+      })(), d, s, acc);
+    }
+    case 220n:
+    {
+      const imm = xaChkU8(s, "psraw");
+      const m = xaModrm(3n, 4n, xaRegLo(d));
+      if ((d >= 8n)) {
+        return cons(xaPk6(102n, 65n, 15n, 113n, m, imm), acc);
+      } else {
+        return cons(xaPk5(102n, 15n, 113n, m, imm), acc);
+      }
+    }
+    case 221n:
+    case 223n:
+    {
+      const r = xaChkReg16(s, "shufps/cmpps");
+      const imm = xaChkU8(u, "shufps/cmpps");
+      const opc = ((op === 221n) ? 198n : 194n);
+      const m = xaModrm(3n, xaRegLo(d), xaRegLo(r));
+      if (((d >= 8n) || (r >= 8n))) {
+        return cons(xaPk5(xaRex(0n, xaRegHi(d), 0n, xaRegHi(r)), 15n, opc, m, imm), acc);
+      } else {
+        return cons(xaPk4(15n, opc, m, imm), acc);
+      }
+    }
+    case 225n:
+    {
+      return xaEncVexRrrPpRaw(2n, 1n, 0n, 0n, 19n, d, 0n, xaChkReg16(s, "vcvtph2ps"), acc);
+    }
+    default:
+    {
+      const r = xaChkReg16(s, "vcvtps2ph");
+      const b1 = xaVexB1(xaRegHi(r), xaRegHi(d), 3n);
+      const m = xaModrm(3n, xaRegLo(r), xaRegLo(d));
+      if (al_equal(u, 0n)) {
+        return cons(xaPk6(196n, b1, 121n, 29n, m, 0n), acc);
+      } else {
+        throw new Error("vcvtps2ph requires the RNE immediate 0");
+      }
+    }
+  }
 }
 
 /** Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19). */

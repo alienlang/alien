@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 111 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 112 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1968,6 +1968,64 @@ pub fn xav_i64_ok_p(x: Val) -> bool {
     (numberp(x) && ((!f64p(x)) && ((x >= -9223372036854775808) && (x <= 18446744073709551615i128))))
 }
 
+/// Check exact arity and register/immediate classes for the W13-D numeric MIR forms.
+pub fn xav_check_fpx_inst(ins: Val, fn_name: String, idx: i64, op: i64, alen: i64) -> Option<String> {
+    let s = xav_i2(ins);
+    let u = xav_i3(ins);
+    let ok = if al_truthy(&(xav_reg_ok_p(xav_i1(ins)))) {
+        {
+            match op {
+                215 | 216 => {
+                    if (alen == 4) {
+                        (if al_truthy(&(xav_reg_ok_p(s))) { xav_reg_ok_p(u) } else { None })
+                    } else {
+                        None
+                    }
+                }
+                220 => {
+                    if (alen == 3) {
+                        (if al_truthy(&(fixnump(s))) { ((s >= 0) && (s <= 255)) } else { None })
+                    } else {
+                        None
+                    }
+                }
+                221 | 223 => {
+                    if (alen == 4) {
+                        if al_truthy(&(xav_reg_ok_p(s))) {
+                            (if al_truthy(&(fixnump(u))) { ((u >= 0) && (u <= 255)) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                226 => {
+                    if (alen == 4) {
+                        if al_truthy(&(xav_reg_ok_p(s))) {
+                            (if al_truthy(&(fixnump(u))) { (u == 0) } else { None })
+                        } else {
+                            None
+                        }
+                    } else {
+                        None
+                    }
+                }
+                _ => {
+                    (if (alen == 3) { xav_reg_ok_p(s) } else { None })
+                }
+            }
+        }
+    } else {
+        None
+    };
+    if al_truthy(&(ok)) {
+        None
+    } else {
+        concat(fn_name, "@", idx.to_string(), ": invalid numeric SIMD operand in op ", op.to_string())
+    }
+}
+
 /// Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID.
 pub fn xav_lbl_operand_ok_p(x: Val) -> bool {
     ((stringp(x) && (x.len() > 0)) || numberp(x))
@@ -2912,7 +2970,7 @@ pub fn xav_x64_lower_edge_non_edges() -> Vec<Val> {
 
 /// RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
 pub fn xav_x64_lower_edge_data_syms() -> Vec<Val> {
-    vec!["rt_has_fsgsbase", "rt_has_avx2_fma"]
+    vec!["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"]
 }
 
 /// True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.

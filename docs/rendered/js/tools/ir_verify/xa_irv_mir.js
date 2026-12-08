@@ -155,14 +155,14 @@ function xavMirDumpRootOf(form, arch) {
   }
 }
 
-/**
- * True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
- * `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
- */
+/** Constrain the root to five elements, except for the x86-64 v2 linked-image extension. Readers must bind it or reject. */
 /** @returns {boolean} */
 function xavMirDumpLenOkP(ri, form) {
   const n = xavListLen(form);
-  return (al_bool((n === 5n)) || (pairp(ri) && (al_equal(nth(1n, ri), 2n) && al_bool((n === 6n)))));
+  return (
+    al_bool((n === 5n)) ||
+    (pairp(ri) && (al_equal(head(ri), "x64") && (al_equal(nth(1n, ri), 2n) && al_bool((n === 6n)))))
+  );
 }
 
 /** `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil. */
@@ -308,7 +308,11 @@ function xavAmirRripRawLblP(lbl, codeLbls) {
           ? (
             al_equal(lbl, "rt_has_avx2_fma")
               ? true
-              : (al_equal(lbl, "rt_has_fsgsbase") ? true : xavStrStartsWithP(lbl, "xpc_"))
+              : (
+                al_equal(lbl, "rt_has_f16c")
+                  ? true
+                  : (al_equal(lbl, "rt_has_fsgsbase") ? true : xavStrStartsWithP(lbl, "xpc_"))
+              )
           )
           : null
       )
@@ -1043,8 +1047,8 @@ function xavAmirRtDataLblP(lbl) {
  * SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
  * probe 182); label ops route to `xav-amir-check-inst-labels`.
  */
-/** @template V @param {string} fnName @param {bigint} idx @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
-function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP) {
+/** @template V @param {string} fnName @param {bigint} idx @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP @param {boolean} allowFpx */
+function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls, strictP, allowFpx) {
   if ((!pairp(ins))) {
     return (fnName + "@" + al_str(idx) + ": MIR instruction is not a list");
   } else {
@@ -1052,12 +1056,12 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
     const alen = xavListLen(ins);
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 214n) ||
+      (op > 226n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||
       (op === 182n))) {
-      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..214: " + al_str(op));
+      return (fnName + "@" + al_str(idx) + ": MIR opcode out of range 0..226: " + al_str(op));
     } else {
       switch (op) {
         case 0n:
@@ -1111,6 +1115,31 @@ function xavAmirCheckInstBounds(ins, fnName, idx, localLbls, fnEntries, codeLbls
           } else {
             return (fnName + "@" + al_str(idx) + ": invalid vpmovsxdq-ym operand in op 171");
           }
+        }
+        case 215n:
+        case 216n:
+        case 225n:
+        case 226n:
+        {
+          return al_or(
+            xavCheckFpxInst(ins, fnName, idx, op, alen),
+            () => (
+              al_truthy(allowFpx)
+                ? null
+                : (fnName + "@" + al_str(idx) + ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
+            )
+          );
+        }
+        case 217n:
+        case 218n:
+        case 219n:
+        case 220n:
+        case 221n:
+        case 222n:
+        case 223n:
+        case 224n:
+        {
+          return xavCheckFpxInst(ins, fnName, idx, op, alen);
         }
         case 172n:
         case 174n:
@@ -1598,16 +1627,16 @@ function xavAmirCheckInstLabels(ins, fnName, idx, localLbls, fnEntries, codeLbls
 }
 
 /** Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function. */
-/** @template V @param {readonly unknown[]} insts @param {bigint} idx @param {string} fnName @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
-function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries, codeLbls, strictP) {
+/** @template V @param {readonly unknown[]} insts @param {bigint} idx @param {string} fnName @param {ReadonlyMap<string, V>} localLbls @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP @param {boolean} allowFpx */
+function xavAmirCheckBoundsLoop(insts, idx, fnName, localLbls, fnEntries, codeLbls, strictP, allowFpx) {
   if ((insts === null)) {
     return null;
   } else {
-    const e = xavAmirCheckInstBounds(head(insts), fnName, idx, localLbls, fnEntries, codeLbls, strictP);
+    const e = xavAmirCheckInstBounds(head(insts), fnName, idx, localLbls, fnEntries, codeLbls, strictP, allowFpx);
     if ((!(e === null))) {
       return e;
     } else {
-      return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries, codeLbls, strictP);
+      return xavAmirCheckBoundsLoop(tail(insts), al_wrap((idx + 1n)), fnName, localLbls, fnEntries, codeLbls, strictP, allowFpx);
     }
   }
 }
@@ -2687,7 +2716,7 @@ function xavAmirNhrScanInsts(insts, idx, blkStart, imap, l2b, strictNoalloc, all
     );
     if (((!numberp(op)) ||
       (op < 0n) ||
-      (op > 214n) ||
+      (op > 226n) ||
       (op === 146n) ||
       (op === 147n) ||
       (op === 149n) ||

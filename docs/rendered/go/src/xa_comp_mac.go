@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 196 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1213,6 +1213,8 @@ func xaBuiltinInfoF64(name any) any {
 		return []any{2, "rt_b_f64_div", "rt_clo_f64_div"}
 	} else if alEqual(name, "f64sqrt") {
 		return []any{1, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"}
+	} else if alEqual(name, "f64-fma") {
+		return []any{3, "rt_b_f64_fma", "rt_clo_f64_fma"}
 	} else if alEqual(name, "f64<") {
 		return []any{2, "rt_b_f64_lt", "rt_clo_f64_lt"}
 	} else if alEqual(name, "f64>") {
@@ -1252,9 +1254,11 @@ func xaBuiltinInfoF64(name any) any {
 	}
 }
 
-// Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+// Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 func xaBuiltinInfoF32(name any) any {
-	if alEqual(name, "f32-vec-make") {
+	if alEqual(name, "f32-fma") {
+		return []any{3, "rt_b_f32_fma", "rt_clo_f32_fma"}
+	} else if alEqual(name, "f32-vec-make") {
 		return []any{2, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"}
 	} else if alEqual(name, "f32-vec-from-list") {
 		return []any{1, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"}
@@ -1287,7 +1291,7 @@ func xaBuiltinInfoF32(name any) any {
 	} else if alEqual(name, "f32-vec-rng-select") {
 		return []any{10, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"}
 	} else {
-		return nil
+		return xaWordBuiltinInfo(name)
 	}
 }
 
@@ -1421,6 +1425,8 @@ func xaBuiltinInfoF(name any) any {
 			return xaBuiltinInfoF64(name)
 		case 51:
 			return xaBuiltinInfoF32(name)
+		case 49:
+			return xaWordBuiltinInfo(name)
 		case 117:
 			if alEqual(name, "functionp") {
 				return []any{1, "rt_b_functionp", "rt_clo_functionp"}
@@ -1991,15 +1997,6 @@ func xaBuiltinInfoUnder(name any) any {
 	} else {
 		return nil
 	}
-}
-
-// Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
-// runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
-func xaW13FpBuiltinReservedP(nm any) bool {
-	return (alEqual(nm, "f64-fma") ||
-		alEqual(nm, "f32-fma") ||
-		alEqual(nm, "f16-bits->f32") ||
-		alEqual(nm, "f32->f16-bits"))
 }
 
 // First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.

@@ -1784,6 +1784,12 @@ function xaBeA64PeepRunR6G6(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("fcvt-sd"):
     case sym("fmov-ss"):
     case sym("fmov-sx"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
@@ -1801,6 +1807,12 @@ function xaBeA64PeepRunR6G6(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
     case sym("v-sha256su1"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     {
       const qsm1 = ((qslotM === null) ? null : xaBeA64PeepAlDelSlotReg(nth(1n, ins), qslotM, null));
       return xaBeA64PeepRunR6(r1, cfg, safeSlotMin, fpdEnv, fpd1, copyM, andM, slotM, qsm1, extM, kt, cmpSig, mvclrP, edgeM, cons(ins, acc));
@@ -1819,6 +1831,7 @@ function xaBeA64PeepRunR6G6(cfg, safeSlotMin, fpdEnv, copyM, andM, extM, kt, cmp
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -2793,6 +2806,12 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
@@ -2819,6 +2838,7 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -2830,6 +2850,12 @@ function xaBeA64PeepLiveUd(ins, blUse, trapLive, callUseM) {
     case sym("v-sha256h2"):
     case sym("v-sha256su0"):
     case sym("v-sha256su1"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-ushr"):
     case sym("v-usra"):
     case sym("v-addv"):

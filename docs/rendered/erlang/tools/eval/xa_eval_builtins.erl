@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 175 fns, 0 structs | 12 effectful]
+% [Alien pure view (erlang) | 178 fns, 0 structs | 12 effectful]
 % effects: spawn=1
 -module(alien_mod).
 -export([xae_bmac_wrap_arg/3, xae_bmac_build/7, xae_safe_car/2, xae_safe_cdr/2, xae_b_car/2, xae_b_cdr/2, xae_b_cadr/2, xae_b_cddr/2, xae_b_caar/2, xae_b_cdar/2, xae_b_list/2, xae_b_fixnump/2, xae_b_functionp/2, xae_push_eq_vec/5, xae_map_find_eq_key_loop/4, xae_map_find_eq_key/3, xae_f64_vec_has_nan_p/3, xae_f32_vec_has_nan_p/3, xae_host_map_vals_have_nan_p/2, xae_host_map_get_eq/4, xae_map_get_eq/4, xae_map_has_eq/3, xae_host_map_put_eq/4, xae_map_put_eq/4, xae_host_map_del_eq/3, xae_map_del_eq/3, xae_equal_map_get/3, xae_equal_map_key_order/3, xae_equal_map_entries/8, xae_equal_depth_hit/1, xae_memq/2, xae_equal_loop/5, xae_equal/2, xae_b_equal/2, xae_append_check_prefix/1, xae_append_chk_long_rev/1, xae_b_append/2, xae_length_val/1, xae_nth_walk/2, xae_b_nth/2, xae_b_elt/2, xae_assoc_loop/2, xae_member_loop/2, xae_expect_f64/2, xae_add_loop/2, xae_f64_add_loop/2, xae_b_add/2, xae_sub_loop/2, xae_f64_sub_loop/2, xae_b_sub/2, xae_mul_loop/2, xae_f64_mul_loop/2, xae_b_mul/2, xae_b_div/2, xae_b_mod/2, xae_b_string_append/2, xae_b_symbol_to_string/2, xae_b_string_eq_at/2, xae_b_string_find/2, xae_check_join_list/1, xae_b_string_join/2, xae_b_funcall/2, xae_b_apply/2, xae_b_read_file/2, xae_b_parse_lisp/2, xae_b_try_parse_lisp/2, xae_b_xa_std_parse_lisp_try/2, xae_fmt_print_items/3, xae_b_print/2, xae_b_print_err/2, xae_b_error/2, xae_b_vec/2, xae_vec_len_val/1, xae_vec_ref_val/2, xae_b_vec_set/2, xae_b_map_get/2, xae_val_has_raw_loop/2, xae_unwrap_raw_vec/5, xae_unwrap_raw_map/4, xae_unwrap_raw_entries/3, xae_unwrap_raw_go/2, xae_unwrap_raw_deep/1, xae_deco_keys_loop/2, xae_raw_ms_merge/3, xae_raw_ms_pass/2, xae_raw_ms_loop/1, xae_raw_undeco/2, xae_raw_singles/2, xae_prepend_entry_keys/2, xae_map_keys/2, xae_b_bytes_concat/2, xae_b_bytes_patch_u32/2, xae_b_fx_sub/2, xae_check_spawn_args/1, xae_b_spawn/2, xae_b_make_pid/2, xae_b_send/2, xae_b_recv/2, xae_b_recv_timeout/2, xae_b_node_listen/2, xae_b_node_connect/2, xae_mod_alpha_p/1, xae_mod_rest_p/1, xae_mod_valid_seg_loop/3, xae_mod_valid_seg_p/1, xae_mod_valid_name_loop/5, xae_mod_valid_name_p/1, xae_mod_last_slash/3, xae_base_name/1, xae_name_mod/1, xae_qual_name_ok_p/1, xae_mod_has_forms_p/1, xae_mod_check_no_slash_sym/2, xae_mod_add_struct_defs/3, xae_mod_add_data_var_defs/3, xae_mod_add_data_vars/4, xae_mod_add_exports_loop/3, xae_mod_field_texpr_p/3, xae_mod_raw_struct_fields/3, xae_mod_sym_list_len/2, xae_mod_try_type_hdr/1, xae_mod_prescan_types_safe/2, xae_mod_prescan_exp_syms/2, xae_mod_prescan_mod_exports/2, xae_mod_filter_exp_types/4, xae_mod_prescan_mod_exptyps/2, xae_mod_scan_imp_opts/4, xae_mod_put_imp_types/5, xae_mod_scan_imp_types/3, xae_mod_prescan_types/2, xae_mod_scan_body/8, xae_mod_trait_decl_name/2, xae_mod_trait_method_names/3, xae_mod_trait_method_names_l/3, xae_mod_add_trait_defs/2, xae_mod_trait_exp_map/3, xae_mod_add_trait_exports/3, xae_mod_verify_exports/4, xae_mod_macro_names/2, xae_mod_collect_loop/7, xae_mod_parse_only_list/4, xae_mod_parse_imp_opts/6, xae_mod_bind_unqual_keys/6, xae_mod_process_import/6, xae_mod_is_exported_type_p/3, xae_mod_is_adt_ctor_p/3, xae_mod_rw_sym/4, xae_mod_env_tpset/1, xae_mod_env_with_tpset/2, xae_mod_rw_type/3, xae_mod_rw_type_list/4, xae_mod_pat_eval/4, xae_mod_subpat_eval/5, xae_mod_pat_list/5, xae_mod_add_syms_lex/2, xae_mod_rw_bnd_pair/3, xae_mod_rw_bnd_names/2, xae_mod_rw_let_bnds/6, xae_mod_rw_cond_cls/4, xae_mod_rw_case_cls/4, xae_mod_rw_match_cls/5, xae_mod_rw_params/3, xae_mod_params_binders/2, xae_mod_rw_params_loop/4, xae_mod_rw_param_spec/3, al_toplevel/0]).
@@ -68,6 +68,27 @@ xae_bmac_build(Fname, Bname, Caps, Op, Kinds, Asym, Gsym) ->
 % @macro
 xae_def_b(Fname, Bname, Op, Kinds) ->
     xae_bmac_build(Fname, Bname, nil, Op, Kinds, 'a#', 'g#').
+
+%% Normalize only FMA NaNs so the source and AIR evaluators model the portable Wasm result.
+% local
+% -spec xae_fma_result(float()) -> float().
+xae_fma_result(X) ->
+    case (X == X) of
+        true -> X;
+        false -> bits_to_f64(9221120237041090560)
+    end.
+
+%% Delegate to the native exact fallback or fused instruction, not a multiply and add.
+% local
+% -spec xae_fma64(float(), float(), float()) -> float().
+xae_fma64(A, B, C) ->
+    xae_fma_result(f64_fma(A, B, C)).
+
+%% Round inputs and result at binary32 precision through the public builtin.
+% local
+% -spec xae_fma32(float(), float(), float()) -> float().
+xae_fma32(A, B, C) ->
+    xae_fma_result(f32_fma(A, B, C)).
 
 %% Defines a capability-annotated 0-to-3-arg builtin handler delegating to a native Alien primitive.
 % @macro
@@ -3107,6 +3128,10 @@ xae_mod_rw_param_spec(P, Lex, Env) ->
     end.
 
 al_toplevel() ->
+    xae_def_b('xae-b-f64-fma', "f64-fma", fun xae_fma64/3, ['f64num-f64', 'f64num-f64', 'f64num-f64']),
+    xae_def_b('xae-b-f32-fma', "f32-fma", fun xae_fma32/3, ['f64num-f64', 'f64num-f64', 'f64num-f64']),
+    xae_def_b('xae-b-f16-widen', "f16-bits->f32", 'f16-bits->f32', [int]),
+    xae_def_b('xae-b-f16-narrow', "f32->f16-bits", 'f32->f16-bits', ['f64num-f64']),
     xae_def_b('xae-b-cons', "cons", cons, [any, any]),
     xae_def_b('xae-b-null', "null", null, [any]),
     xae_def_b('xae-b-not', "not", 'not', [any]),

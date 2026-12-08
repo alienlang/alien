@@ -2547,7 +2547,7 @@ xav_air_neg_expected_group_06() ->
         al_cons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
         al_cons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..214: 182"),
+        al_cons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..226: 182"),
         al_cons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
         al_cons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
         al_cons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -3251,24 +3251,29 @@ xav_st_shape_errors(RtTbls) ->
         end
     end.
 
-%% Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
-%% form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
+%% Dump-only mode still checks per-entry evidence, but must not ignore a linked-image extension.
 % local
 % -spec xav_st_v2_dump_err(list()) -> string() | nil.
 xav_st_v2_dump_err(RtTbls) ->
     C = al_car(xav_sh_unit_cases()),
     Ent = ["xfn_p", al_nth(1, C), 80, true, al_nth(2, C), nil],
     Eve = ["xfn_p", al_nth(1, C), 80, true, al_nth(2, C), nil, [ev, 1, sec]],
-    Good = ['xa-air-mir-dump-v2', "v2", nil, nil, [Eve], ['rt-air-v1']],
-    Bad = ['xa-air-mir-dump-v2', "v2", nil, nil, [Ent], ['rt-air-v1']],
+    Good = ['xa-air-mir-dump-v2', "v2", nil, nil, [Eve]],
+    Bad = ['xa-air-mir-dump-v2', "v2", nil, nil, [Ent]],
+    Img = (Good ++ [['rt-air-v1']]),
     {values, Ok1, M1, _A1, _F1, _I1} = xav_verify_air_form_rt(Good, RtTbls),
     {values, Ok2, M2, _A2, _F2, _I2} = xav_verify_air_form_rt(Bad, RtTbls),
+    {values, Ok3, M3, _A3, _F3, _I3} = xav_verify_air_form_rt(Img, RtTbls),
     case (Ok1 =:= nil orelse Ok1 =:= []) of
-        true -> ("6-element -v2 x86-64 MIR dump was rejected: " ++ M1);
+        true -> ("-v2 x86-64 MIR dump was rejected: " ++ M1);
         false -> case (al_truthy(Ok2) orelse
             (not al_truthy(xav_str_contains_p(M2, "lacks its (ev 1 ...) evidence element")))) of
             true -> "-v2 x86-64 MIR dump entry without (ev ...) was not rejected";
-            false -> nil
+            false -> case (al_truthy(Ok3) orelse
+                (not al_truthy(xav_str_contains_p(M3, "requires linked-image verification")))) of
+                true -> "dump-only verifier ignored the rt-air-v1 extension";
+                false -> nil
+            end
         end
     end.
 
@@ -4515,12 +4520,15 @@ xav_run_self_test(Comp, Td, Verbose, Jobs) ->
                                                                             true -> {values, nil, "ELF/MIR binding self-test: missing worker result"};
                                                                             false -> case (not al_truthy(al_at(maps:get("sip", Rmap, nil), 0))) of
                                                                                 true -> {values, nil, ("ELF/MIR binding self-test: " ++ al_at(maps:get("sip", Rmap, nil), 1))};
-                                                                                false -> xav_st_gcd_summary(
-                                                                                    maps:get("gcd", Rmap, nil),
-                                                                                    maps:get("sh", Rmap, nil),
-                                                                                    ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4)) ++ " ct_leaf_units=" ++ al_cdr(Cl)),
-                                                                                    (al_at(Renc, 1) ++ " elf_mir_binding=OK")
-                                                                                )
+                                                                                false -> case (not (xav_fpre_decoder_unit_tests() =:= "")) of
+                                                                                    true -> {values, nil, ("fpre decoder hardening unit failed: " ++ xav_fpre_decoder_unit_tests())};
+                                                                                    false -> xav_st_gcd_summary(
+                                                                                        maps:get("gcd", Rmap, nil),
+                                                                                        maps:get("sh", Rmap, nil),
+                                                                                        ("targets=5x2+6xO2 air_fns=" ++ al_str(Af) ++ " mir_fns=" ++ al_str(Mf) ++ " mir_insts=" ++ al_str(Mi) ++ " neg_rejected=" ++ al_str(al_at(RnAir, 1)) ++ "/" ++ al_str(al_at(RnAir, 2)) ++ " a64_neg=" ++ al_str(al_at(Ra64, 1)) ++ " " ++ al_str(al_at(Ra64, 4)) ++ " ct_leaf_units=" ++ al_cdr(Cl)),
+                                                                                        (al_at(Renc, 1) ++ " elf_mir_binding=OK")
+                                                                                    )
+                                                                                end
                                                                             end
                                                                         end
                                                                     end

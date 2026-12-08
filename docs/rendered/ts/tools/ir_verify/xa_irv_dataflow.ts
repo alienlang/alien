@@ -1264,6 +1264,8 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 125n:
     case 161n:
     case 162n:
+    case 215n:
+    case 216n:
     {
       return [0n, 0n, (xavBitm(xavI1(ins)) | (xavBitm(xavI2(ins)) | xavBitm(xavI3(ins)))), xavBitm(xavI1(ins))];
     }
@@ -1288,6 +1290,8 @@ export function xavInstRwMasks(ins: unknown): unknown {
     case 167n:
     case 173n:
     case 214n:
+    case 225n:
+    case 226n:
     {
       return [0n, 0n, xavBitm(xavI2(ins)), xavBitm(xavI1(ins))];
     }
@@ -1301,8 +1305,19 @@ export function xavInstRwMasks(ins: unknown): unknown {
         return [0n, 0n, (xavBitm(d) | xavBitm(s)), xavBitm(d)];
       }
     }
+    case 220n:
+    {
+      return [0n, 0n, xavBitm(xavI1(ins)), xavBitm(xavI1(ins))];
+    }
     case 169n:
     case 170n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
     {
       const d = xavI1(ins);
       const s = xavI2(ins);
@@ -2465,6 +2480,18 @@ export function xavGprWriteSuperset(ins: readonly unknown[]): bigint {
     case 212n:
     case 213n:
     case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return 0n;
     }

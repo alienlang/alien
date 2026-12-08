@@ -3586,16 +3586,17 @@ func xaAirRaRangesKeepAcross(ps any, rs any, acc any) any {
 // Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 // raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 // never stay in registers across a cold safepoint).
-func xaAirRaSaveAssign(ents any, gcBase any, rawBase any, kv any, kr any, acc any) any {
+func xaAirRaSaveAssign(ents any, countedP any, gcBase any, rawBase any, kv any, kr any, acc any) any {
 	if (ents == nil) {
 		return []any{reverse(acc), kv, kr}
 	} else {
 		ent := alHead(ents)
 		loc := nth(1, ent)
 		rk := nth(2, ent)
-		if alEq(rk, alSym("val")) {
+		if (alEq(rk, alSym("val")) && alTruthy(countedP)) {
 			return xaAirRaSaveAssign(
 				alTail(ents),
+				countedP,
 				gcBase,
 				rawBase,
 				alWrap((kv + 1)),
@@ -3607,6 +3608,7 @@ func xaAirRaSaveAssign(ents any, gcBase any, rawBase any, kv any, kr any, acc an
 		} else {
 			return xaAirRaSaveAssign(
 				alTail(ents),
+				countedP,
 				gcBase,
 				rawBase,
 				kv,
@@ -3619,18 +3621,19 @@ func xaAirRaSaveAssign(ents any, gcBase any, rawBase any, kv any, kr any, acc an
 
 // Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 // `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-func xaAirRaSavePlanLoop(poss any, grp any, gcBase any, rawBase any, kg any, kr any, acc any) any {
+func xaAirRaSavePlanLoop(poss any, grp any, countedP any, gcBase any, rawBase any, kg any, kr any, acc any) any {
 	if (poss == nil) {
 		return []any{reverse(acc), kg, kr}
 	} else {
 		ents := alGet(grp, alHead(poss))
 		if (ents == nil) {
-			return xaAirRaSavePlanLoop(alTail(poss), grp, gcBase, rawBase, kg, kr, acc)
+			return xaAirRaSavePlanLoop(alTail(poss), grp, countedP, gcBase, rawBase, kg, kr, acc)
 		} else {
-			r := xaAirRaSaveAssign(reverse(ents), gcBase, rawBase, 0, 0, nil)
+			r := xaAirRaSaveAssign(reverse(ents), countedP, gcBase, rawBase, 0, 0, nil)
 			return xaAirRaSavePlanLoop(
 				alTail(poss),
 				grp,
+				countedP,
 				gcBase,
 				rawBase,
 				xaAirRaMax2(kg, nth(1, r)),
@@ -3643,7 +3646,7 @@ func xaAirRaSavePlanLoop(poss any, grp any, gcBase any, rawBase any, kg any, kr 
 
 // Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 // first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-func xaAirRaBuildSavePlan(csps any, ivs any, locMap any, target any, gcBase any, rawBase any) any {
+func xaAirRaBuildSavePlan(csps any, ivs any, locMap any, target any, countedP any, gcBase any, rawBase any) any {
 	if (csps == nil) {
 		return []any{nil, 0, 0}
 	} else {
@@ -3651,7 +3654,7 @@ func xaAirRaBuildSavePlan(csps any, ivs any, locMap any, target any, gcBase any,
 		if (alLen(grp) == 0) {
 			return []any{nil, 0, 0}
 		} else {
-			return xaAirRaSavePlanLoop(csps, grp, gcBase, rawBase, 0, 0, nil)
+			return xaAirRaSavePlanLoop(csps, grp, countedP, gcBase, rawBase, 0, 0, nil)
 		}
 	}
 }
@@ -3723,12 +3726,7 @@ func xaAirRaFinalizeFrameAndResLive(mode any, mfn any, target any, order any, iv
 			return alOr(
 				(!(xaAirRaIvinfoSafepoints(ivinfo) == nil)),
 				func() any {
-					return alOr(
-						(!(xaAirRaIvinfoCsps(ivinfo) == nil)),
-						func() any {
-							return alOr(hasCatch, func() any { return (gcNext > 0) })
-						},
-					)
+					return alOr(hasCatch, func() any { return (gcNext > 0) })
 				},
 			)
 		},
@@ -3770,6 +3768,7 @@ func xaAirRaFinalizeFrameAndResLive(mode any, mfn any, target any, order any, iv
 		ivs,
 		locMap,
 		target,
+		countedP,
 		alWrap((kShift + gcNext)),
 		rawNext,
 	)

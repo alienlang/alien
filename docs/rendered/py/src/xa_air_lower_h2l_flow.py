@@ -562,6 +562,8 @@ def xa_air_h2l_is_f64_box_cand_p(op, args, orig_args, dsts, attrs, valtbl, block
                 return True
             elif (not (ca is None)):
                 return None
+            elif al_truthy(xa_air_h2l_fma_inline_p(cname, args, orig_args, kmap)):
+                return True
             elif ((not (xa_air_h2l_f64_bin_lop(cname) is None)) and
                 al_num_eq(xa_list_len(args), 3) and
                 al_equal(xa_air_v_op_type(nth(1, args), valtbl), "val") and
@@ -692,12 +694,11 @@ def xa_air_h2l_scan_f64_uses_insts(insts, i, n, b, valtbl, subst, def_blk, kmap,
         dsts = xa_air_inst_dsts(ins)
         orig_args = xa_air_inst_args(ins)
         args = xa_air_h2l_subst_ops(orig_args, subst)
-        ckind = (
-            sym("skip")
-            if (al_equal(op, "h.check") and
-                al_truthy(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))
-            else xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl)
-        )
+        ckind = (sym("skip") if (al_equal(op, "h.check") and
+            al_truthy(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap))) else (sym("fma") if (al_equal(op, "call.rt") and
+            pairp(dsts) and
+            (xa_air_v_get_attr(xa_air_inst_attrs(ins), "cap") is None) and
+            al_truthy(xa_air_h2l_fma_inline_p(xa_air_v_callee_name(args), args, orig_args, kmap))) else xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl)))
         nmb = (must_box if al_eq(ckind, sym("skip")) else (xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("unbox")) else (xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("sqrt")) else (xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("f64-to-str")) else ((
             lambda mb1:
                 xa_air_h2l_mark_f64_arg(nth(3, args), nth(3, orig_args), b, None, None, None, def_blk, kmap, pbox, mb1)
@@ -707,10 +708,10 @@ def xa_air_h2l_scan_f64_uses_insts(insts, i, n, b, valtbl, subst, def_blk, kmap,
         )(xa_air_h2l_mark_vars_stk([nth(1, orig_args)], subst, must_box)) if al_eq(ckind, sym("f64-push")) else ((
             lambda si:
                 xa_air_h2l_mark_f64_arg(nth(si, args), nth(si, orig_args), b, None, None, None, def_blk, kmap, pbox, xa_air_h2l_mark_vars_stk(xa_air_h2l_f64v_sc_rest(ckind, orig_args), subst, must_box))
-        )(xa_air_h2l_f64v_sc_idx(ckind)) if (al_eq(ckind, sym("f64-sc1")) or al_eq(ckind, sym("f64-sc2"))) else ((
+        )(xa_air_h2l_f64v_sc_idx(ckind)) if (al_eq(ckind, sym("f64-sc1")) or al_eq(ckind, sym("f64-sc2"))) else (xa_air_h2l_mark_fma_args(tail(args), tail(orig_args), b, def_blk, kmap, pbox, must_box) if al_eq(ckind, sym("fma")) else ((
             lambda mb1:
                 xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), True, def_blk, kmap, pbox, mb1)
-        )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("bin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box)))))))))
+        )(xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), True, def_blk, kmap, pbox, must_box)) if al_eq(ckind, sym("bin")) else xa_air_h2l_mark_vars_stk(orig_args, subst, must_box))))))))))
         return xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
 
 # Mark the edge arguments of one `blk-ref` as `must-box`, except an argument defined in this block `b` that flows into
@@ -3937,17 +3938,19 @@ def xa_air_h2l_fn_with_data(fn0, data_map):
     st2 = (xa_air_h2l_emit_shared_trap_blks(tt, st1) if pairp(tt) else st1)
     raw_blks = xa_air_wproof_strip_raw(reverse(xa_air_h2l_st_fblks(st2)))
     bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, {}, None, 0, {})
-    return xa_air_mk_fn(
-        xa_air_fn_name(fn),
-        xa_air_wproof_strip_ps(fparams),
-        xa_air_fn_rets(fn),
-        xa_air_fn_effects(fn),
-        xa_air_fn_caps(fn),
-        xa_air_list_to_vec(nth(0, bi)),
-        nth(1, bi),
-        nth(2, bi),
-        nth(3, bi),
-        xa_air_fn_attrs(fn)
+    return xa_air_h2l_contract_fn(
+        xa_air_mk_fn(
+            xa_air_fn_name(fn),
+            xa_air_wproof_strip_ps(fparams),
+            xa_air_fn_rets(fn),
+            xa_air_fn_effects(fn),
+            xa_air_fn_caps(fn),
+            xa_air_list_to_vec(nth(0, bi)),
+            nth(1, bi),
+            nth(2, bi),
+            nth(3, bi),
+            xa_air_fn_attrs(fn)
+        )
     )
 
 # Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.

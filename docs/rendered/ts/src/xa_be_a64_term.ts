@@ -3455,6 +3455,8 @@ export function xaBeA64ChkOneInst(ins: unknown, idx: unknown, errs: unknown): un
       case sym("fmov-xs"):
       case sym("fcvt-ds"):
       case sym("fcvt-sd"):
+      case sym("fcvt-sh"):
+      case sym("fcvt-hs"):
       case sym("cnt-8b"):
       case sym("addv-8b"):
       case sym("ldar-x"):
@@ -4023,6 +4025,7 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
     case sym("v-fmul"):
     case sym("v-fdiv"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -4039,14 +4042,33 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
         return cons(("invalid NEON 3-reg operand at #" + al_str(idx)), errs);
       }
     }
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    {
+      if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) &&
+        al_truthy(xaBeA64ChkReg31P(nth(2n, ins))) &&
+        al_truthy(xaBeA64ChkReg31P(nth(3n, ins))))) {
+        return errs;
+      } else {
+        return cons(("invalid signed-dot 3-reg operand at #" + al_str(idx)), errs);
+      }
+    }
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("v-sxtl"):
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
     case sym("v-rev32"):
     case sym("v-sha256su0"):
+    case sym("v-saddlp-s4"):
     {
       if ((al_truthy(xaBeA64ChkReg31P(nth(1n, ins))) && al_truthy(xaBeA64ChkReg31P(nth(2n, ins))))) {
         return errs;
@@ -4166,6 +4188,10 @@ function xaBeA64ChkOneInstG2(ins: unknown, idx: unknown, errs: unknown, op: unkn
  */
 export function xaBeA64ChkVArrP(op: unknown, arr: unknown): unknown {
   switch (op) {
+    case sym("v-fmls"):
+    {
+      return (al_eq(arr, sym("s4")) || al_eq(arr, sym("d2")));
+    }
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):

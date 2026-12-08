@@ -1052,6 +1052,18 @@ function xaBeX64RcsDefMask(ins, lblToBid) {
     case 212n:
     case 213n:
     case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return 0n;
     }
@@ -1364,6 +1376,18 @@ function xaBeX64RcsSubstIns(ins, remapM) {
     case 212n:
     case 213n:
     case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return ins;
     }
@@ -1712,9 +1736,7 @@ function xaBeX64RcsCanStripFrameP(xs, seenPro) {
         ((op >= 198n) && (op <= 206n)) ||
         (op === 208n) ||
         (op === 209n) ||
-        (op === 212n) ||
-        (op === 213n) ||
-        (op === 214n))) {
+        ((op >= 212n) && (op <= 226n)))) {
         return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
       } else if (((op === 57n) ||
         (op === 58n) ||

@@ -2285,6 +2285,20 @@ pub fn xa_be_x64_wide_inst_bad_p(ins: Val, valtbl: Val, vmap: Val, loc_map: Val)
                 )
             )
         )
+    } else if (opstr == "v.fma") {
+        (
+            (!pairp(tail(tail(args)))) ||
+            (
+                (xa_be_x64_ra_op_xmm(nth(0, args), vmap, loc_map) < 0) ||
+                (
+                    (xa_be_x64_ra_op_xmm(nth(1, args), vmap, loc_map) < 0) ||
+                    (
+                        (xa_be_x64_ra_op_xmm(nth(2, args), vmap, loc_map) < 0) ||
+                        (!((nth(0, xa_be_x64_vec_info(d0_ty)) == "f64") || (nth(0, xa_be_x64_vec_info(d0_ty)) == "f32")))
+                    )
+                )
+            )
+        )
     } else if (opstr == "v.sqrt") {
         ((!pairp(rem)) || (xa_be_x64_ra_op_xmm(head(rem), vmap, loc_map) < 0))
     } else if (opstr == "v.broadcast") {

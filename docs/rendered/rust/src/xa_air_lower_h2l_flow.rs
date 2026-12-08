@@ -614,6 +614,8 @@ pub fn xa_air_h2l_is_f64_box_cand_p(op: Val, args: Val, orig_args: Val, dsts: Va
                 true
             } else if (!ca.is_none()) {
                 None
+            } else if al_truthy(&(xa_air_h2l_fma_inline_p(cname, args, orig_args, kmap))) {
+                true
             } else if ((!xa_air_h2l_f64_bin_lop(cname).is_none()) &&
                 (xa_list_len(args) == 3) &&
                 (xa_air_v_op_type(nth(1, args), valtbl) == "val") &&
@@ -762,12 +764,11 @@ pub fn xa_air_h2l_scan_f64_uses_insts(insts: Val, i: Val, n: Val, b: Val, valtbl
         let dsts = xa_air_inst_dsts(ins);
         let orig_args = xa_air_inst_args(ins);
         let args = xa_air_h2l_subst_ops(orig_args, subst);
-        let ckind = if ((op == "h.check") &&
-                al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))) {
-            sym("skip")
-        } else {
-            xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl)
-        };
+        let ckind = (if ((op == "h.check") &&
+            al_truthy(&(xa_air_h2l_check_known_p(xa_air_v_op_arg1(nth(0, args)), nth(1, args), kmap)))) { sym("skip") } else { (if ((op == "call.rt") &&
+            pairp(dsts) &&
+            (xa_air_v_get_attr(xa_air_inst_attrs(ins), "cap")).is_none() &&
+            al_truthy(&(xa_air_h2l_fma_inline_p(xa_air_v_callee_name(args), args, orig_args, kmap)))) { sym("fma") } else { xa_air_h2l_is_f64_consumer_op_p(op, args, dsts, xa_air_inst_attrs(ins), valtbl) }) });
         let nmb = (if al_eq(ckind, sym("skip")) { must_box } else { (if al_eq(ckind, sym("unbox")) { xa_air_h2l_mark_f64_arg(nth(0, args), nth(0, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("sqrt")) { xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("f64-to-str")) { xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, None, None, None, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("f64-set")) { {
             let mb1 = xa_air_h2l_mark_vars_stk(vec![nth(1, orig_args), nth(2, orig_args)], subst, must_box);
             xa_air_h2l_mark_f64_arg(nth(3, args), nth(3, orig_args), b, None, None, None, def_blk, kmap, pbox, mb1)
@@ -777,10 +778,10 @@ pub fn xa_air_h2l_scan_f64_uses_insts(insts: Val, i: Val, n: Val, b: Val, valtbl
         } } else { (if (al_eq(ckind, sym("f64-sc1")) || al_eq(ckind, sym("f64-sc2"))) { {
             let si = xa_air_h2l_f64v_sc_idx(ckind);
             xa_air_h2l_mark_f64_arg(nth(si, args), nth(si, orig_args), b, None, None, None, def_blk, kmap, pbox, xa_air_h2l_mark_vars_stk(xa_air_h2l_f64v_sc_rest(ckind, orig_args), subst, must_box))
-        } } else { (if al_eq(ckind, sym("bin")) { {
+        } } else { (if al_eq(ckind, sym("fma")) { xa_air_h2l_mark_fma_args(tail(args), tail(orig_args), b, def_blk, kmap, pbox, must_box) } else { (if al_eq(ckind, sym("bin")) { {
             let mb1 = xa_air_h2l_mark_f64_arg(nth(1, args), nth(1, orig_args), b, nth(2, args), nth(2, orig_args), true, def_blk, kmap, pbox, must_box);
             xa_air_h2l_mark_f64_arg(nth(2, args), nth(2, orig_args), b, nth(1, args), nth(1, orig_args), true, def_blk, kmap, pbox, mb1)
-        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) }) });
+        } } else { xa_air_h2l_mark_vars_stk(orig_args, subst, must_box) }) }) }) }) }) }) }) }) });
         xa_air_h2l_scan_f64_uses_insts(insts, al_wrap((i + 1)), n, b, valtbl, subst, def_blk, kmap, pbox, nmb)
     }
 }
@@ -4588,17 +4589,19 @@ pub fn xa_air_h2l_fn_with_data(fn0: Val, data_map: Val) -> Val {
     let st2 = (if pairp(tt) { xa_air_h2l_emit_shared_trap_blks(tt, st1) } else { st1 });
     let raw_blks = xa_air_wproof_strip_raw(reverse(xa_air_h2l_st_fblks(st2)));
     let bi = xa_air_l_build_blks_loop(raw_blks, 0, None, None, None, HashMap::new(), None, 0, HashMap::new());
-    xa_air_mk_fn(
-        xa_air_fn_name(fn_),
-        xa_air_wproof_strip_ps(fparams),
-        xa_air_fn_rets(fn_),
-        xa_air_fn_effects(fn_),
-        xa_air_fn_caps(fn_),
-        xa_air_list_to_vec(nth(0, bi)),
-        nth(1, bi),
-        nth(2, bi),
-        nth(3, bi),
-        xa_air_fn_attrs(fn_)
+    xa_air_h2l_contract_fn(
+        xa_air_mk_fn(
+            xa_air_fn_name(fn_),
+            xa_air_wproof_strip_ps(fparams),
+            xa_air_fn_rets(fn_),
+            xa_air_fn_effects(fn_),
+            xa_air_fn_caps(fn_),
+            xa_air_list_to_vec(nth(0, bi)),
+            nth(1, bi),
+            nth(2, bi),
+            nth(3, bi),
+            xa_air_fn_attrs(fn_)
+        )
     )
 }
 

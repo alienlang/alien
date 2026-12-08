@@ -976,6 +976,8 @@ function xaBeA64PeepLeafUnsafeP(ins: unknown): unknown {
       case sym("fmov-ss"):
       case sym("fcvt-ds"):
       case sym("fcvt-sd"):
+      case sym("fcvt-sh"):
+      case sym("fcvt-hs"):
       {
         return null;
       }

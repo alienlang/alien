@@ -3077,10 +3077,7 @@ export function xaAirLTernaryHOp(hn: unknown): unknown {
   }
 }
 
-/**
- * AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
- * W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
- */
+/** Map explicit fused arithmetic and binary16 conversions to their pure boxed entry points. */
 export function xaAirLW13FpBuiltin(hn: unknown): unknown {
   if (al_equal(hn, "f64-fma")) {
     return [3n, 3n, "rt_b_f64_fma", null];
@@ -3360,7 +3357,7 @@ export function xaAirLRtBuiltinLo(hn: unknown): unknown {
   } else if (al_equal(hn, "__xa_str_range_eq")) {
     return [4n, 4n, "rt_str_range_eq", null];
   } else {
-    return null;
+    return xaAirLW13FpBuiltin(hn);
   }
 }
 

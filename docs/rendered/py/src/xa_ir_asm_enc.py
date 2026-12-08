@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 245 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 246 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -161,8 +161,20 @@ def xa_inst_size(ins, pos):
         return al_wrap((2 + xa_idx_disp_tail_len(nth(2, ins), xa_idx_disp(ins))))
     elif al_equal(__xar_case_k, 196) or al_equal(__xar_case_k, 197) or al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211):
         return xa_xidx_size(ins)
-    elif al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226):
-        return xa_x64_mir_w13_reserved_err(head(ins))
+    elif al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 225):
+        return 5
+    elif al_equal(__xar_case_k, 226):
+        return 6
+    elif al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 223):
+        if ((nth(1, ins) >= 8) or (nth(2, ins) >= 8)):
+            return 5
+        else:
+            return 4
+    elif al_equal(__xar_case_k, 220):
+        if (nth(1, ins) >= 8):
+            return 6
+        else:
+            return 5
     elif al_equal(__xar_case_k, 46) or al_equal(__xar_case_k, 47):
         return 8
     elif al_equal(__xar_case_k, 48):
@@ -667,7 +679,7 @@ def xa_enc_inst_raw_mid(ins, vaddr, lbls, acc):
     elif al_equal(__xar_case_k, 109):
         return xa_enc_vex_yyy_raw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 110):
-        return xa_enc_vex_yyy_raw(2, 1, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        return xa_enc_vex_rrr_pp_raw(2, 1, 1, (0 if al_equal(nth(4, ins), 0) else 1), 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 111):
         return xa_enc_vex_ymem_raw(2, 25, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 112):
@@ -697,7 +709,7 @@ def xa_enc_inst_raw_mid(ins, vaddr, lbls, acc):
     elif al_equal(__xar_case_k, 124):
         return xa_enc_vex_yyy_pp_raw(1, 0, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 125):
-        return xa_enc_vex_yyy_pp_raw(2, 1, 0, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+        return xa_enc_vex_rrr_pp_raw(2, 1, 0, (0 if al_equal(nth(4, ins), 0) else 1), 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 126):
         return xa_enc_vex_ymem_pp_raw(2, 1, 24, nth(1, ins), nth(2, ins), nth(3, ins), acc)
     elif al_equal(__xar_case_k, 127):
@@ -871,7 +883,7 @@ def xa_enc_inst_raw_high(ins, vaddr, lbls, acc):
     elif al_equal(__xar_case_k, 210) or al_equal(__xar_case_k, 211):
         return xa_enc_vsib_raw(ins, acc)
     elif al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216) or al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 220) or al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 223) or al_equal(__xar_case_k, 224) or al_equal(__xar_case_k, 225) or al_equal(__xar_case_k, 226):
-        return xa_x64_mir_w13_reserved_err(op)
+        return xa_enc_fpx_raw(op, ins, acc)
     elif al_equal(__xar_case_k, 189):
         return xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
     elif al_equal(__xar_case_k, 191):
@@ -1277,6 +1289,43 @@ def xa_enc_vex_yy_pp_raw(m5, pp, opc, dst, src, acc):
     b2 = xa_vex_b2_pp(0, 0, 1, pp)
     mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src))
     return cons(xa_pk5(196, b1, b2, opc, mrm), acc)
+
+# Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
+def xa_enc_fpx_raw(op, ins, acc):
+    d = xa_chk_reg16(nth(1, ins), "fpx")
+    s = nth(2, ins)
+    u = nth(3, ins)
+    __xar_case_k = op
+    if al_equal(__xar_case_k, 215) or al_equal(__xar_case_k, 216):
+        return xa_enc_vex_rrr_pp_raw(2, 1, (1 if al_num_eq(op, 215) else 0), 0, 189, d, xa_chk_reg16(s, "vfnmadd231"), xa_chk_reg16(u, "vfnmadd231"), acc)
+    elif al_equal(__xar_case_k, 217) or al_equal(__xar_case_k, 218) or al_equal(__xar_case_k, 219) or al_equal(__xar_case_k, 222) or al_equal(__xar_case_k, 224):
+        return xa_enc_xx_raw(102, (lambda __xar_k: (245 if al_equal(__xar_k, 217) else (96 if al_equal(__xar_k, 218) else (104 if al_equal(__xar_k, 219) else (107 if al_equal(__xar_k, 222) else 223)))))(op), d, s, acc)
+    elif al_equal(__xar_case_k, 220):
+        imm = xa_chk_u8(s, "psraw")
+        m = xa_modrm(3, 4, xa_reg_lo(d))
+        if (d >= 8):
+            return cons(xa_pk6(102, 65, 15, 113, m, imm), acc)
+        else:
+            return cons(xa_pk5(102, 15, 113, m, imm), acc)
+    elif al_equal(__xar_case_k, 221) or al_equal(__xar_case_k, 223):
+        r = xa_chk_reg16(s, "shufps/cmpps")
+        imm = xa_chk_u8(u, "shufps/cmpps")
+        opc = (198 if al_num_eq(op, 221) else 194)
+        m = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(r))
+        if ((d >= 8) or (r >= 8)):
+            return cons(xa_pk5(xa_rex(0, xa_reg_hi(d), 0, xa_reg_hi(r)), 15, opc, m, imm), acc)
+        else:
+            return cons(xa_pk4(15, opc, m, imm), acc)
+    elif al_equal(__xar_case_k, 225):
+        return xa_enc_vex_rrr_pp_raw(2, 1, 0, 0, 19, d, 0, xa_chk_reg16(s, "vcvtph2ps"), acc)
+    else:
+        r = xa_chk_reg16(s, "vcvtps2ph")
+        b1 = xa_vex_b1(xa_reg_hi(r), xa_reg_hi(d), 3)
+        m = xa_modrm(3, xa_reg_lo(r), xa_reg_lo(d))
+        if al_equal(u, 0):
+            return cons(xa_pk6(196, b1, 121, 29, m, 0), acc)
+        else:
+            raise RuntimeError("vcvtps2ph requires the RNE immediate 0")
 
 # Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).
 def xa_enc_vextractf128_raw(xdst, ysrc, imm8, acc):

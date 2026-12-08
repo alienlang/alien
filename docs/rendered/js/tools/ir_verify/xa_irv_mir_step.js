@@ -3211,8 +3211,8 @@ function xavAmirHasGuardP(insts, minFrame) {
  * label first, the entry stack guard, and every instruction's structure, operand and label bounds. nil or the error.
  */
 // local
-/** @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP */
-function xavAmirFnBoundsErr(fent, ll, fnEntries, codeLbls, strictP) {
+/** @param {XaiStrSet} fnEntries @param {XaiStrSet} codeLbls @param {boolean} strictP @param {boolean} allowFpx */
+function xavAmirFnBoundsErr(fent, ll, fnEntries, codeLbls, strictP, allowFpx) {
   const flen = (pairp(fent) ? xavListLen(fent) : -1n);
   if ((!((flen === 5n) || (flen === 6n)))) {
     return "malformed AIR MIR function entry";
@@ -3237,7 +3237,8 @@ function xavAmirFnBoundsErr(fent, ll, fnEntries, codeLbls, strictP) {
         ((ll === null) ? new Map() : ll),
         fnEntries,
         codeLbls,
-        strictP
+        strictP,
+        allowFpx
       );
     }
   }
@@ -3433,7 +3434,7 @@ function xavAmirPreInsts(insts, idx, fname, codeLbls, owners, dupErr, ll) {
   } else {
     const ins = head(insts);
     const alen = (pairp(ins) ? xavListLen(ins) : -1n);
-    if ((!((alen > 0n) && numberp(head(ins)) && (head(ins) >= 0n) && (head(ins) <= 214n)))) {
+    if ((!((alen > 0n) && numberp(head(ins)) && (head(ins) >= 0n) && (head(ins) <= 226n)))) {
       return [(fname + "@" + al_str(idx) + ": malformed IR instruction (expected a proper list headed by an opcode 0..214): " + al_str(ins)), codeLbls, owners, dupErr, ll];
     } else if (((!(al_eq(head(ins), 0n))) || (alen < 2n))) {
       return xavAmirPreInsts(tail(insts), al_wrap((idx + 1n)), fname, codeLbls, owners, dupErr, ll);
@@ -3562,6 +3563,8 @@ function xavVerifyAirFormRt(form, rtTbls) {
   } else if (al_equal(xavAirId(head(form)), "air-module")) {
     const [ok, msg, nf] = xavAirVerifyMod(form);
     return [ok, msg, nf, 0n, 0n];
+  } else if ((pairp(xavMirDumpRootOf(form, "x64")) && (xavListLen(form) === 6n))) {
+    return [null, "rt-air-v1 requires linked-image verification with --image", 0n, 0n, 0n];
   } else if (pairp(xavMirDumpRootOf(form, "x64"))) {
     const [serr, codeLbls, dupErr, llmaps] = xavAmirDumpPre(form);
     if ((!(serr === null))) {
@@ -3583,10 +3586,11 @@ function xavVerifyAirFormRt(form, rtTbls) {
         } else {
           const fnEntries = xavAmirCollectEntries(mirFns, new Map());
           const strictP = xavRtStrictUnprivP(rtTbls);
+          const allowFpx = xavRtImageFpxP(rtTbls);
           const [bErr, fnAmasks, fnMvmin, icache, envCallers, envRoots, envExt] = (
   ((mirFns === null) || (!(dupErr === null)))
     ? [null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map()]
-    : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP])
+    : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, allowFpx])
 );
           const mirNhr = (
             ((!(mirFns === null)) && (dupErr === null) && (bErr === null))

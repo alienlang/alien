@@ -98,11 +98,10 @@ pub fn xav_mir_dump_root_of(form: Val, arch: String) -> Val {
     }
 }
 
-/// True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
-/// `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+/// Constrain the root to five elements, except for the x86-64 v2 linked-image extension. Readers must bind it or reject.
 pub fn xav_mir_dump_len_ok_p(ri: Val, form: Val) -> bool {
     let n = xav_list_len(form);
-    ((n == 5) || (pairp(ri) && ((nth(1, ri) == 2) && (n == 6))))
+    ((n == 5) || (pairp(ri) && ((head(ri) == "x64") && ((nth(1, ri) == 2) && (n == 6)))))
 }
 
 /// `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
@@ -233,7 +232,11 @@ fn xav_amir_rrip_raw_lbl_p(lbl: Val, code_lbls: XaiStrSet) -> bool {
             if (lbl == "rt_has_avx2_fma") {
                 true
             } else {
-                (if (lbl == "rt_has_fsgsbase") { true } else { xav_str_starts_with_p(lbl, "xpc_") })
+                if (lbl == "rt_has_f16c") {
+                    true
+                } else {
+                    (if (lbl == "rt_has_fsgsbase") { true } else { xav_str_starts_with_p(lbl, "xpc_") })
+                }
             }
         } else {
             None
@@ -856,7 +859,7 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
 /// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 /// SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 /// probe 182); label ops route to `xav-amir-check-inst-labels`.
-pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
+pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool) -> Val {
     if (!pairp(ins)) {
         concat(fn_name, "@", idx.to_string(), ": MIR instruction is not a list")
     } else {
@@ -864,12 +867,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 214) ||
+            (op > 226) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..214: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..226: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -902,6 +905,19 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                     } else {
                         concat(fn_name, "@", idx.to_string(), ": invalid vpmovsxdq-ym operand in op 171")
                     }
+                }
+                215 | 216 | 225 | 226 => {
+                    al_or(
+                        xav_check_fpx_inst(ins, fn_name, idx, op, alen),
+                        || if al_truthy(&(allow_fpx)) {
+                            None
+                        } else {
+                            concat(fn_name, "@", idx.to_string(), ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
+                        }
+                    )
+                }
+                217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 => {
+                    xav_check_fpx_inst(ins, fn_name, idx, op, alen)
                 }
                 172 | 174 | 175 | 176 | 212 | 213 => {
                     if ((alen == 4) &&
@@ -1332,15 +1348,15 @@ fn xav_amir_check_inst_labels<V>(ins: Vec<Val>, fn_name: String, idx: i64, local
 }
 
 /// Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool) -> Val {
+pub fn xav_amir_check_bounds_loop<V>(insts: Vec<Val>, idx: i64, fn_name: String, local_lbls: HashMap<String, V>, fn_entries: XaiStrSet, code_lbls: XaiStrSet, strict_p: bool, allow_fpx: bool) -> Val {
     if insts.is_none() {
         None
     } else {
-        let e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p);
+        let e = xav_amir_check_inst_bounds(head(insts), fn_name, idx, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx);
         if (!e.is_none()) {
             e
         } else {
-            xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p)
+            xav_amir_check_bounds_loop(tail(insts), al_wrap((idx + 1)), fn_name, local_lbls, fn_entries, code_lbls, strict_p, allow_fpx)
         }
     }
 }
@@ -2213,7 +2229,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 214) ||
+            (op > 226) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||

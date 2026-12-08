@@ -660,7 +660,7 @@
       (equal k "file") (equal k "orig-file")
       (equal k "compiler") (equal k "lib-dir")
       (equal k "caps") (equal k "shake") (equal k "no-shake")
-      (equal k "o2") (equal k "o1-set") (equal k "strict-types")
+      (equal k "o2") (equal k "o1-set") (equal k "strict-types") (equal k "fp-contract")
       (equal k "json") (equal k "assemble")))
 
 ;; Find the first active CLI option key incompatible with --emit-air / --emit-air-l.
@@ -722,7 +722,9 @@
                                   "--aln-file-arg" work-path
                                   "--args" (xac-emit-air-args-str opts)
                                   "--raw"))
-                      (cmd (if (get opts "strict-types") (append cmd0 (list "--strict-types")) cmd0))
+                      (cmd1 (if (get opts "strict-types") (append cmd0 (list "--strict-types")) cmd0))
+                      (fpc (get opts "fp-contract"))
+                      (cmd (if (null fpc) cmd1 (append cmd1 (list "--" (cat "--fp-contract=" fpc)))))
                       (ex (sys-exec cmd ""))
                       (rc (nth 0 ex))
                       (out (nth 1 ex))

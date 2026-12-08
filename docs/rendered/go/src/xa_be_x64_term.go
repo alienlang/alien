@@ -3973,8 +3973,8 @@ func xaBeX64ChkOneInst(ins any, idx any, errs any) any {
 		op := alHead(ins)
 		if (!numberp(op)) {
 			return alCons(alCat("non-integer opcode at #", alStr(idx)), errs)
-		} else if ((op < 0) || (op > 214) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-			return alCons(alCat("opcode out of range 0..214 at #", alStr(idx)), errs)
+		} else if ((op < 0) || (op > 226) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+			return alCons(alCat("opcode out of range 0..226 at #", alStr(idx)), errs)
 		} else if (op == 191) {
 			if ((alTail(ins) == nil) ||
 				((alTail(alTail(ins)) == nil) &&
@@ -4189,6 +4189,38 @@ func xaBeX64ChkOneInstExt(ins any, op any, idx any, errs any) any {
 			return errs
 		} else {
 			return alCons(alCat("invalid reg operand at #", alStr(idx)), errs)
+		}
+	} else if ((op >= 215) && (op <= 226)) {
+		if (alTruthy(xaProperListP(ins)) &&
+			(xaListLen(ins) == func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 215, 216, 221, 223, 226:
+					return 4
+				default:
+					return 3
+				}
+			}()) &&
+			(!(f64p(nth(1, ins)))) &&
+			alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&
+			((op == 220) || ((!(f64p(nth(2, ins)))) && alTruthy(xaBeX64ChkRegP(nth(2, ins))))) &&
+			alTruthy(func() any {
+				__xar_case_k := op
+				switch __xar_case_k {
+				case 215, 216:
+					return alAnd((!(f64p(nth(3, ins)))), func() any { return xaBeX64ChkRegP(nth(3, ins)) })
+				case 220, 221, 223:
+					imm := nth(func() any { if (op == 220) { return 2 }; return 3 }(), ins)
+					return (numberp(imm) && (!f64p(imm)) && (imm >= 0) && (imm <= 255))
+				case 226:
+					return alEqual(nth(3, ins), 0)
+				default:
+					return true
+				}
+			}())) {
+			return errs
+		} else {
+			return alCons(alCat("invalid FMA/dot/FP16 operand at #", alStr(idx)), errs)
 		}
 	} else if ((op == 155) || (op == 157)) {
 		if (alTruthy(xaBeX64ChkRegP(nth(1, ins))) &&

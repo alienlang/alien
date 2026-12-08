@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 172 fns, 0 structs | 32 effectful]
+// [Alien pure view (js) | 173 fns, 0 structs | 32 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2229,7 +2229,7 @@ function xaAirCliTcMode() {
 /** Run the shared frontend (macro expand, conditional stdlib embed, scan, uniqueness/caps, shake, `-O2` precheck/transforms, types) for AIR. */
 /** @caps (!jit !io !try) */
 function xaAirPrepCmodOpts(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP) {
-  return xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, xaAirCliTcMode(), null);
+  return xaXaoCmodFpContract(xaAirPrepCmodTc(forms, capsStr, shk, prof, pure, o2, contracts, traceFn, noStdHooksP, xaAirCliTcMode(), null));
 }
 
 /**
@@ -3262,45 +3262,66 @@ function xaW13StRaisesP(f, needle) {
   return ((!(al_eq(al_at(r, 0n), sym("ok")))) ? xaW13StHasP(al_str(al_at(r, 1n)), needle) : null);
 }
 
-/** Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`. */
+/** Checks that the W13-D instruction shapes reach the size table, encoder and GAS printer. */
+function xaW13StMirFormsP(forms) {
+  if ((forms === null)) {
+    return true;
+  } else {
+    const ins = head(forms);
+    return (
+      (xaBeX64ChkOneInst(ins, 0n, null) === null)
+        ? (
+          (xaInstSize(ins, 0n) > 0n)
+            ? (
+              pairp(xaEncInstRaw(ins, 0n, new Map(), null))
+                ? ((al_len(xaGasInst(ins)) > 0n) ? xaW13StMirFormsP(tail(forms)) : null)
+                : null
+            )
+            : null
+        )
+        : null
+    );
+  }
+}
+
+/** Check MIR integration and ABI layouts; lowered FP16 and signed dot are covered by the end-to-end fixture. */
 /** @caps (!io !try) */
 function xaW13StBeChecks(bad) {
-  const lmod = tail(xaAirParseStr(xaW13StSrc(0n)));
-  const b0 = (
-    al_truthy(xaW13StRaisesP((() => {
-      return xaBeX64CompileModOpts(lmod, new Map(), xaCmodNew(), null, true);
-    }), "Unsupported AIR-L instruction"))
-      ? bad
-      : cons(sym("x64-reject"), bad)
-  );
-  const b1 = (
-    al_truthy(xaW13StRaisesP((() => {
-      return xaBeA64CompileModOpts(lmod, new Map(), xaCmodNew(), null, true);
-    }), "Unsupported AIR-L instruction"))
-      ? b0
-      : cons(sym("a64-reject"), b0)
-  );
   const b2 = (
     (al_equal(xaOpId("vfnmadd231sd-xxx"), 215n) &&
       al_equal(xaOpId("pmaddwd-xx"), 217n) &&
       al_equal(xaOpId("shufps-xxi"), 221n) &&
       al_equal(xaOpId("cmpps-xxi"), 223n) &&
       al_equal(xaOpId("vcvtps2ph-xxi"), 226n))
-      ? b1
-      : cons(sym("mir-names"), b1)
+      ? bad
+      : cons(sym("mir-names"), bad)
   );
+  const forms = [
+    [215n, 15n, 8n, 2n],
+    [216n, 2n, 9n, 12n],
+    [217n, 10n, 1n],
+    [218n, 11n, 3n],
+    [219n, 2n, 12n],
+    [220n, 13n, 8n],
+    [221n, 0n, 15n, 221n],
+    [222n, 15n, 14n],
+    [223n, 8n, 9n, 3n],
+    [224n, 9n, 15n],
+    [225n, 10n, 2n],
+    [226n, 15n, 8n, 0n]
+  ];
   const b3 = (
-    (al_truthy(xaW13StRaisesP((() => {
-        return xaInstSize([217n, 0n, 1n], 0n);
-      }), "reserved for W13-D")) &&
-      al_truthy(xaW13StRaisesP((() => {
-        return xaEncInstRaw([226n, 0n, 1n, 0n], 0n, new Map(), null);
-      }), "reserved for W13-D")) &&
-      al_truthy(xaW13StRaisesP((() => {
-        return xaGasInst([215n, 0n, 1n, 2n]);
-      }), "reserved for W13-D")))
+    (al_truthy(xaW13StMirFormsP(forms)) &&
+      pairp(xaBeX64ChkOneInst([215n, 0n, 1n], 0n, null)) &&
+      pairp(xaBeX64ChkOneInst([217n, 0n, 16n], 0n, null)) &&
+      pairp(xaBeX64ChkOneInst([220n, 0n, 256n], 0n, null)) &&
+      pairp(xaBeX64ChkOneInst([221n, 0n, 1n, -1n], 0n, null)) &&
+      pairp(xaBeX64ChkOneInst([223n, 0n, 1n, 3n, 4n], 0n, null)) &&
+      pairp(xaBeX64ChkOneInst(cons(225n, cons(0n, 1n)), 0n, null)) &&
+      pairp(xaBeX64ChkOneInst([226n, 0n, 1n, 1n], 0n, null)) &&
+      pairp(xaBeX64ChkOneInst([227n, 0n, 1n], 0n, null)))
       ? b2
-      : cons(sym("mir-reject"), b2)
+      : cons(sym("mir-shapes"), b2)
   );
   const b4 = (
     (al_truthy(xaW13StRaisesP((() => {
@@ -3549,9 +3570,9 @@ function xaW13StNils(n, acc) {
 }
 
 /**
- * W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
- * clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, an unassigned MIR opcode fails
- * closed, and the ABI layout stub reproduces today's conventions. Returns t or raises with the failing labels.
+ * W13 scaffolding selftest: check AIR typing, fail-closed parsing, x86-64 MIR
+ * opcode integration, unknown-opcode rejection, and legacy ABI layout conventions.
+ * Returns t or raises with the failing labels.
  */
 /** @caps (!io !try) */
 function xaW13ScaffoldSelftest() {

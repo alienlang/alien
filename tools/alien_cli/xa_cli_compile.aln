@@ -624,6 +624,8 @@
        (null (get opts "xao-cache"))
        (null (get opts "gc-size"))
        (null (get opts "verify-ir"))
+       ;; The daemon protocol has no FP-contraction slot; use the cold path for this mode.
+       (not (equal (get opts "fp-contract") "fast"))
        (null (get opts "profile"))
        (null (get opts "debug-info"))))
 
@@ -805,10 +807,12 @@
                 "--verify-ir" (get opts "verify-ir")))
          (lse-f (xac-a64-lse-flag opts))
          (r10a (xac-push-wasm-flags opts (if (not (null lse-f)) (cons lse-f r10) r10)))
+         (fpc (get opts "fp-contract"))
+         (r10b (if (null fpc) r10a (cons (cat "--fp-contract=" fpc) r10a)))
          (man (get opts "manifest"))
          (r11 (if (not (null man))
-                (xac-push-opt-kv r10a "--aln-manifest" man)
-                (xac-push-opt-kv r10a "--file" (get opts "file")))))
+                (xac-push-opt-kv r10b "--aln-manifest" man)
+                (xac-push-opt-kv r10b "--file" (get opts "file")))))
     (reverse (xac-debug-obj-flags (get opts "debug-parts") r11))))
 
 ;; Prefix each item in a reversed list with pfx in original CLI order (e.g. "-L" or "-l").

@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 159 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 160 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -1187,7 +1187,7 @@ pub fn xa_air_opt_lv_mem(ins: Val, cx: Val) -> Val {
 
 /// Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) for an IV-free operand of that type
 /// the dispatch can materialize, ('l vterm root cb sc off pos idx) for a trace load (byte position root + cb), ('o vop
-/// x y) for a binary op with a vector form, ('u vop x) for a unary one (`v.sqrt`), else nil.
+/// x y) for a binary op, ('u vop x) for square root, ('f vop x y z) for an already fused op, else nil.
 pub fn xa_air_opt_lv_vt(a: Val, cx: Val, ety: Val, lds: Val, d: i64) -> Val {
     let r = xa_air_opt_lv_u_res(a, cx[3], 0);
     let fx = cx[1];
@@ -1229,16 +1229,21 @@ pub fn xa_air_opt_lv_vt(a: Val, cx: Val, ety: Val, lds: Val, d: i64) -> Val {
     }
 }
 
-/// Unary- and binary-op case of xa-air-opt-lv-vt.
+/// Arithmetic node case of xa-air-opt-lv-vt. A negative product can only feed a store because it is emitted per lane.
 pub fn xa_air_opt_lv_vt_op(r: Val, cx: Val, ety: Val, lds: Val, d: i64) -> Val {
     let ins = xa_air_opt_loop_def(nth(1, r), cx[1]);
     let op = (if ins.is_none() { "" } else { xa_air_opt_licm_opstr(xa_air_inst_op(ins)) });
     let args = (if ins.is_none() { None } else { xa_air_inst_args(ins) });
-    let vop = xa_air_opt_lv_map_vop(op, ety);
+    let vop = if ((ety == "f64") && (op == "l.fmsub") && (d == 0)) {
+        "l.fmsub"
+    } else {
+        xa_air_opt_lv_map_vop(op, ety)
+    };
     let un = (vop == "v.sqrt");
+    let ternary = ((vop == "v.fma") || (vop == "l.fmsub"));
     let site = xa_air_opt_licm_site(nth(1, r), cx[1][2], cx[1][0]);
     if (vop.is_none() ||
-        (!(xa_list_len(args) == (if al_truthy(&(un)) { 1 } else { 2 }))) ||
+        (!(xa_list_len(args) == (if al_truthy(&(un)) { 1 } else { (if al_truthy(&(ternary)) { 3 } else { 2 }) }))) ||
         site.is_none() ||
         (!(cx[0][1].contains_key(nth(0, site))))) {
         None
@@ -1249,12 +1254,23 @@ pub fn xa_air_opt_lv_vt_op(r: Val, cx: Val, ety: Val, lds: Val, d: i64) -> Val {
         } else {
             xa_air_opt_lv_vt(nth(1, args), cx, ety, lds, al_wrap((d + 1)))
         };
+        let z = if al_truthy(&(ternary)) {
+            xa_air_opt_lv_vt(nth(2, args), cx, ety, lds, al_wrap((d + 1)))
+        } else {
+            None
+        };
         if x.is_none() {
             None
         } else if al_truthy(&(un)) {
             vec![sym("u"), vop, x]
         } else if y.is_none() {
             None
+        } else if al_truthy(&(ternary)) {
+            if z.is_none() {
+                None
+            } else {
+                vec![sym("f"), vop, x, y, z]
+            }
         } else {
             vec![sym("o"), vop, x, y]
         }
@@ -1287,9 +1303,10 @@ pub fn xa_air_opt_lv_vt_eq(wl: Val, l: i64) -> Val {
             } else {
                 None
             }
-        } else if al_eq(head(x), sym("o")) {
+        } else if (al_eq(head(x), sym("o")) || al_eq(head(x), sym("f"))) {
             if (nth(1, x) == nth(1, y)) {
-                xa_air_opt_lv_vt_eq(cons(cons(nth(2, x), nth(2, y)), cons(cons(nth(3, x), nth(3, y)), tail(wl))), l)
+                let rest = (if al_eq(head(x), sym("f")) { cons(cons(nth(4, x), nth(4, y)), tail(wl)) } else { tail(wl) });
+                xa_air_opt_lv_vt_eq(cons(cons(nth(2, x), nth(2, y)), cons(cons(nth(3, x), nth(3, y)), rest)), l)
             } else {
                 None
             }
@@ -1316,6 +1333,8 @@ pub fn xa_air_opt_lv_vt_leaves(wl: Val, lds: Val, invs: Val) -> Val {
         xa_air_opt_lv_vt_leaves(tail(wl), cons(head(wl), lds), invs)
     } else if al_eq(head(head(wl)), sym("i")) {
         xa_air_opt_lv_vt_leaves(tail(wl), lds, cons(nth(1, head(wl)), invs))
+    } else if al_eq(head(head(wl)), sym("f")) {
+        xa_air_opt_lv_vt_leaves(append(tail(tail(head(wl))), tail(wl)), lds, invs)
     } else {
         xa_air_opt_lv_vt_leaves(cons(nth(2, head(wl)), cons(nth(3, head(wl)), tail(wl))), lds, invs)
     }
@@ -1736,34 +1755,61 @@ pub fn xa_air_opt_lv_sv_op(r: Val, cx: Val, env: Val, bm: Val, lds: Val, vty: Va
         xa_air_opt_lv_map_vop(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), nth(1, vty))
     };
     let un = (vop == "v.sqrt");
-    let ok = ((!vop.is_none()) && (xa_list_len(args) == (if al_truthy(&(un)) { 1 } else { 2 })));
+    let ternary = (vop == "v.fma");
+    let ok = (
+        (!vop.is_none()) &&
+        (xa_list_len(args) == (if al_truthy(&(un)) { 1 } else { (if al_truthy(&(ternary)) { 3 } else { 2 }) }))
+    );
     let cm = if al_truthy(&(ok)) {
         if (!al_truthy(&(un))) {
-            xa_air_opt_lv_sv_comm_p(nth(0, args), vop, cx, bm, vty)
+            if (!al_truthy(&(ternary))) {
+                xa_air_opt_lv_sv_comm_p(nth(0, args), vop, cx, bm, vty)
+            } else {
+                None
+            }
         } else {
             None
         }
     } else {
         None
     };
-    let rb = if (al_truthy(&(ok)) && (!al_truthy(&(un))) && (!al_truthy(&(cm)))) {
+    let rb = if (al_truthy(&(ok)) && (!al_truthy(&(un))) && (!al_truthy(&(ternary))) && (!al_truthy(&(cm)))) {
         xa_air_opt_lv_sv_rebc(nth(0, args), cx, env, bm, vty, ms)
     } else {
         None
     };
     let x = (if (!al_truthy(&(ok))) { None } else { (if al_truthy(&(cm)) { xa_air_opt_lv_sv(nth(1, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1))) } else { (if (!rb.is_none()) { rb } else { xa_air_opt_lv_sv(nth(0, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1))) }) }) });
     let y = (if (x.is_none() || al_truthy(&(un))) { x } else { (if al_truthy(&(cm)) { xa_air_opt_lv_sv(nth(0, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1))) } else { xa_air_opt_lv_sv(nth(1, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1))) }) });
-    if y.is_none() {
+    let z = if (al_truthy(&(ternary)) && al_truthy(&(y))) {
+        xa_air_opt_lv_sv(nth(2, args), cx, env, bm, lds, vty, tail(y), al_wrap((d + 1)))
+    } else {
+        y
+    };
+    if z.is_none() {
         None
     } else {
         xa_air_opt_loop_emit(
-            tail(y),
+            tail(z),
             "lv_vo",
             vty,
             vop,
-            (if al_truthy(&(un)) { vec![head(x)] } else { vec![head(x), head(y)] }),
+            (if al_truthy(&(un)) { vec![head(x)] } else { (if al_truthy(&(ternary)) { vec![head(x), head(y), head(z)] } else { vec![head(x), head(y)] }) }),
             cx[1]
         )
+    }
+}
+
+/// Pack the three vector inputs of a store-root FMSUB for ordered, fused lane stores.
+pub fn xa_air_opt_lv_sv_fmsub(args: Val, cx: Val, env: Val, bm: Val, lds: Val, vty: Val, ms: Val, acc: Val) -> Val {
+    if args.is_none() {
+        cons(cons(sym("fmsub"), reverse(acc)), ms)
+    } else {
+        let r = xa_air_opt_lv_sv(head(args), cx, env, bm, lds, vty, ms, 1);
+        if r.is_none() {
+            None
+        } else {
+            xa_air_opt_lv_sv_fmsub(tail(args), cx, env, bm, lds, vty, tail(r), cons(head(r), acc))
+        }
     }
 }
 
@@ -1970,7 +2016,13 @@ pub fn xa_air_opt_lv_slp_gk(gs: Val, k: i64, cx: Val, env: Val, bm: Val, lds: Va
         xa_air_opt_lv_slp_gk(tail(gs), k, cx, env, bm, lds, vty, ms, acc, any)
     } else {
         let e = head(gs)[1].get(al_wrap((k * w)));
-        let v = xa_air_opt_lv_sv(nth(8, e), cx, env, bm, lds, vty, ms, 0);
+        let a = xa_air_opt_lv_u_res(nth(8, e), cx[3], 0);
+        let fx = cx[1];
+        let v = if (xa_air_opt_loop_def_op(a, fx) == "l.fmsub") {
+            xa_air_opt_lv_sv_fmsub(xa_air_opt_loop_def_args(a, fx), cx, env, bm, lds, vty, ms, None)
+        } else {
+            xa_air_opt_lv_sv(a, cx, env, bm, lds, vty, ms, 0)
+        };
         if v.is_none() {
             None
         } else if al_truthy(&(head(gs)[7])) {
@@ -1990,16 +2042,17 @@ pub fn xa_air_opt_lv_slp_stores(evs: Val, cx: Val, env: Val, vty: Val, ms: Val) 
         let args = xa_air_inst_args(nth(1, e));
         let bo = xa_air_opt_lv_sv_boff(nth(2, args), nth(6, e), nth(7, e), env, cx[3], ms, cx[1]);
         let db = xa_air_opt_subst_op(xa_air_opt_lv_u_res(nth(1, args), cx[3], 0), env);
-        let si = xa_air_mk_inst(
-            None,
-            "v.store",
-            vec![vec![sym("imm-type"), vty], db, head(bo), tail(head(evs))],
-            None,
-            None,
-            None
-        );
+        let v = tail(head(evs));
         let m1 = tail(bo);
-        xa_air_opt_lv_slp_stores(tail(evs), cx, env, vty, vec![cons(si, m1[0]), m1[1], m1[2]])
+        let m2 = if al_eq(head(v), sym("fmsub")) {
+            xa_air_opt_lv_fmsub_stores(tail(v), db, head(bo), vty, 0, m1, cx[1])
+        } else {
+            {
+                let si = xa_air_mk_inst(None, "v.store", vec![vec![sym("imm-type"), vty], db, head(bo), v], None, None, None);
+                vec![cons(si, m1[0]), m1[1], m1[2]]
+            }
+        };
+        xa_air_opt_lv_slp_stores(tail(evs), cx, env, vty, m2)
     }
 }
 

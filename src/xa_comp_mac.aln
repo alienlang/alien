@@ -672,6 +672,7 @@
     ((equal name "f64*") (list 2 "rt_b_f64_mul" "rt_clo_f64_mul"))
     ((equal name "f64/") (list 2 "rt_b_f64_div" "rt_clo_f64_div"))
     ((equal name "f64sqrt") (list 1 "rt_b_f64_sqrt" "rt_clo_f64_sqrt"))
+    ((equal name "f64-fma") (list 3 "rt_b_f64_fma" "rt_clo_f64_fma"))
     ((equal name "f64<") (list 2 "rt_b_f64_lt" "rt_clo_f64_lt"))
     ((equal name "f64>") (list 2 "rt_b_f64_gt" "rt_clo_f64_gt"))
     ((equal name "f64=") (list 2 "rt_b_f64_eq" "rt_clo_f64_eq"))
@@ -691,9 +692,10 @@
     ((equal name "f64-beam-sort") (list 3 "rt_b_f64_beam_sort" "rt_clo_f64_beam_sort"))
     (t (xa-word-builtin-info name))))
 
-;; Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions.
+;; Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations.
 (def xa-builtin-info-f32 (name)
   (cond
+    ((equal name "f32-fma") (list 3 "rt_b_f32_fma" "rt_clo_f32_fma"))
     ((equal name "f32-vec-make") (list 2 "rt_b_f32_vec_make" "rt_clo_f32_vec_make"))
     ((equal name "f32-vec-from-list") (list 1 "rt_b_f32_vec_from_list" "rt_clo_f32_vec_from_list"))
     ((equal name "f32-vecp") (list 1 "rt_b_f32_vecp" "rt_clo_f32_vecp"))
@@ -710,7 +712,7 @@
     ((equal name "f32-beam-step") (list 10 "rt_b_f32_beam_step" "rt_clo_f32_beam_step"))
     ((equal name "f32-beam-search") (list 10 "rt_b_f32_beam_search" "rt_clo_f32_beam_search"))
     ((equal name "f32-vec-rng-select") (list 10 "rt_b_f32_vec_rng_select" "rt_clo_f32_vec_rng_select"))
-    (t nil)))
+    (t (xa-word-builtin-info name))))
 
 ;; Builtin table partition (`ffi-*`): foreign memory and null-pointer primitives.
 (def xa-builtin-info-ffi (name)
@@ -776,6 +778,7 @@
       (120 (xa-builtin-info-fx name))
       (54 (xa-builtin-info-f64 name))
       (51 (xa-builtin-info-f32 name))
+      (49 (xa-word-builtin-info name))
       (117
         (cond
           ((equal name "functionp")
@@ -1128,11 +1131,6 @@
     ((equal name "__xa_par_ref") (list 2 "rt_b_vec_ref" "rt_clo_vec_ref"))
     ((equal name "__xa_future") (list 1 "rt_b_future" "rt_clo_future"))
     (t nil)))
-
-;; Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
-;; runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
-(def xa-w13-fp-builtin-reserved-p (nm) -> bool
-  (or (equal nm "f64-fma") (equal nm "f32-fma") (equal nm "f16-bits->f32") (equal nm "f32->f16-bits")))
 
 ;; First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 (def xa-builtin-info (name)

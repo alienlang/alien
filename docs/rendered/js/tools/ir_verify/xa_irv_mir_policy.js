@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 119 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -75,6 +75,18 @@ function xavRtStrictUnprivP(rtTbls) {
 /** @param {boolean} strictUnpriv @returns {readonly unknown[]} */
 function xavMakeRtTablesOpts(strictUnpriv) {
   return append(xavMakeRtTables(), [new Map(), strictUnpriv]);
+}
+
+/** Construct `rt-tbls` for linked-image `--image` mode (slot 7 = t allows byte-grounded FMA/F16C MIR ops 215/216/225/226). */
+/** @returns {readonly unknown[]} */
+function xavMakeRtTablesImage() {
+  return append(xavMakeRtTables(), [new Map(), null, true]);
+}
+
+/** Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7). */
+/** @param {readonly unknown[]} rtTbls @returns {boolean} */
+function xavRtImageFpxP(rtTbls) {
+  return al_bool((!(xavRtTbl(rtTbls, 7n, null) === null)));
 }
 
 /** Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests. */
@@ -564,7 +576,37 @@ function xavAmirRtCoreAllowP(lbl) {
                 al_equal(lbl, "rt_f64_box") ||
                 (
                   al_equal(lbl, "rt_f64_box_slow") ||
-                  (al_equal(lbl, "rt_f64_to_str_raw") || al_equal(lbl, "rt_f64_unbox"))
+                  (
+                    al_equal(lbl, "rt_f64_to_str_raw") ||
+                    (
+                      al_equal(lbl, "rt_f64_unbox") ||
+                      (
+                        al_equal(lbl, "rt_fma_soft_f64") ||
+                        (
+                          al_equal(lbl, "rt_fma_soft_f32") ||
+                          (
+                            al_equal(lbl, "rt_fmsub_soft_f64") ||
+                            (
+                              al_equal(lbl, "rt_fmsub_soft_f32") ||
+                              (
+                                al_equal(lbl, "rt_fma_soft_v2f64") ||
+                                (
+                                  al_equal(lbl, "rt_fma_soft_v4f32") ||
+                                  (
+                                    al_equal(lbl, "rt_f16_to_f32") ||
+                                    (
+                                      al_equal(lbl, "rt_f32_to_f16") ||
+                                      (al_equal(lbl, "rt_f16_widen_v") || al_equal(lbl, "rt_f16_narrow_v"))
+                                    )
+                                  )
+                                )
+                              )
+                            )
+                          )
+                        )
+                      )
+                    )
+                  )
                 )
               )
             )
@@ -2252,7 +2294,16 @@ function xavAmirRtArity(tgt) {
     al_equal(tgt, "rt_freeze_const_globals") ||
     al_equal(tgt, "rt_gc_entry") ||
     al_equal(tgt, "rt_prim_oob") ||
-    al_equal(tgt, "rt_prim_oob_val"))) {
+    al_equal(tgt, "rt_prim_oob_val") ||
+    al_equal(tgt, "rt_fma_soft_f64") ||
+    al_equal(tgt, "rt_fma_soft_f32") ||
+    al_equal(tgt, "rt_fmsub_soft_f64") ||
+    al_equal(tgt, "rt_fmsub_soft_f32") ||
+    al_equal(tgt, "rt_fma_soft_v2f64") ||
+    al_equal(tgt, "rt_fma_soft_v4f32") ||
+    al_equal(tgt, "rt_f32_to_f16") ||
+    al_equal(tgt, "rt_f16_widen_v") ||
+    al_equal(tgt, "rt_f16_narrow_v"))) {
     return 0n;
   } else if ((al_equal(tgt, "rt_alloc") ||
     al_equal(tgt, "rt_alloc_slow") ||
@@ -2269,6 +2320,7 @@ function xavAmirRtArity(tgt) {
     al_equal(tgt, "rt_val_to_i64") ||
     al_equal(tgt, "rt_val_to_raw_i64") ||
     al_equal(tgt, "rt_neg") ||
+    al_equal(tgt, "rt_f16_to_f32") ||
     al_equal(tgt, "rt_fbip_reverse") ||
     al_equal(tgt, "rt_sb_longjmp") ||
     al_equal(tgt, "rt_aead_hw_probe") ||

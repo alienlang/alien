@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 58 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -184,11 +184,6 @@ pub fn xa_air_m4b_tramp_start_prefix_ir_b(acc: Val) -> Val {
         mov_ripr("m4b_opt_profile", 1),
         mov_ripr("m4b_opt_profjson", 1),
         label(".Lm4b_env_noprof"),
-        test_ri(0, 4),
-        jcc("e", ".Lm4b_env_avx2"),
-        mov_ri(1, 0),
-        mov_ripr("rt_has_avx2_fma", 1),
-        label(".Lm4b_env_avx2"),
         lea_rip(7, "m4b_str_t_raw"),
         mov_ri(6, 1),
         call("rt_intern_buf"),
@@ -290,23 +285,30 @@ pub fn xa_air_m4b_tramp_cli_helpers_ir(acc: Val) -> Val {
     xa_air_m4b_tramp_cli_helpers_ir_c(__th_3)
 }
 
-/// Segment A of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_detect_cpu_features`, `m4b_cstr_eq`.
+/// Emit the startup feature detector and the C-string equality helper.
 pub fn xa_air_m4b_tramp_cli_helpers_ir_a(acc: Val) -> Val {
-    xa_asm(
+    let a = xa_asm(
         acc,
         label("m4b_detect_cpu_features"),
         call("m4b_detect_sse42"),
         push(3),
         mov_ri(0, 0),
         mov_ripr("rt_has_avx2_fma", 0),
+        mov_ripr("rt_has_f16c", 0),
         mov_ripr("rt_has_sha_ni", 0),
         cpuid(),
         mov_rr(8, 0),
-        cmp_ri(8, 7),
+        cmp_ri(8, 1),
         jcc("b", ".Lm4b_cpu_done"),
         mov_ri(0, 1),
         cpuid(),
-        mov_rr(9, 1),
+        mov_rr(9, 1)
+    );
+    let b = xa_air_m4b_tramp_detect_f16c(a);
+    let c = xa_asm(
+        b,
+        cmp_ri(8, 7),
+        jcc("b", ".Lm4b_cpu_done"),
         mov_rr(10, 9),
         and_ri(10, 402657280),
         cmp_ri(10, 402657280),
@@ -320,7 +322,12 @@ pub fn xa_air_m4b_tramp_cli_helpers_ir_a(acc: Val) -> Val {
         xor_rr(1, 1),
         cpuid(),
         test_ri(3, 32),
-        jcc("e", ".Lm4b_cpu_chk_shani"),
+        jcc("e", ".Lm4b_cpu_chk_shani")
+    );
+    let d = xa_air_m4b_tramp_fpx_override("m4b_env_force_no_fma3", ".Lm4b_no_fma3", ".Lm4b_cpu_chk_shani", c);
+    let e = xa_air_m4b_tramp_fpx_override("m4b_env_no_avx2", ".Lm4b_no_avx2", ".Lm4b_cpu_chk_shani", d);
+    xa_asm(
+        e,
         mov_ri(0, 1),
         mov_ripr("rt_has_avx2_fma", 0),
         label(".Lm4b_cpu_chk_shani"),
@@ -2855,6 +2862,57 @@ pub fn xa_rt_ffi_bmi2_x64_ir() -> Val {
             xa_rt_ffi_bmi2_enc_one_onto(__th_5)
         }
     )
+}
+
+/// Skip a feature's set-to-one block if the environment contains an exact override string.
+/// Keep r8 (maximum CPUID leaf) and r9 (CPUID.1 ECX) live across the scan.
+// local
+fn xa_air_m4b_tramp_fpx_override(word: Val, prefix: Val, disabled: Val, acc: Val) -> Val {
+    let lp = concat(prefix, "_next");
+    let cmp = concat(prefix, "_cmp");
+    let done = concat(prefix, "_done");
+    xa_asm(
+        acc,
+        mov_rrip(11, "rt_cli_envp"),
+        cmp_ri(11, 0),
+        jcc("e", done),
+        label(lp),
+        mov_rm(1, 11, 0),
+        add_ri(11, 8),
+        cmp_ri(1, 0),
+        jcc("e", done),
+        lea_rip(10, word),
+        label(cmp),
+        movzx_rm8(0, 1, 0),
+        movzx_rm8(2, 10, 0),
+        cmp_rr(0, 2),
+        jcc("ne", lp),
+        cmp_ri(0, 0),
+        jcc("e", disabled),
+        add_ri(1, 1),
+        add_ri(10, 1),
+        jmp(cmp),
+        label(done)
+    )
+}
+
+/// Detect F16C independently of AVX2 or FMA, including operating system support for XMM/YMM state.
+// local
+fn xa_air_m4b_tramp_detect_f16c(acc: Val) -> Val {
+    let a = xa_asm(
+        acc,
+        mov_rr(10, 9),
+        and_ri(10, 939524096),
+        cmp_ri(10, 939524096),
+        jcc("ne", ".Lm4b_cpu_chk_avx2"),
+        xor_rr(1, 1),
+        xgetbv(),
+        and_ri(0, 6),
+        cmp_ri(0, 6),
+        jcc("ne", ".Lm4b_cpu_chk_avx2")
+    );
+    let b = xa_air_m4b_tramp_fpx_override("m4b_env_force_no_f16c", ".Lm4b_no_f16c", ".Lm4b_cpu_chk_avx2", a);
+    xa_asm(b, mov_ri(0, 1), mov_ripr("rt_has_f16c", 0), label(".Lm4b_cpu_chk_avx2"))
 }
 
 /// Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each
