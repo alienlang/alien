@@ -11,6 +11,7 @@
 
 (module ml_mobile.ampk_format
   (import compress_xxh :as xx)
+  (import ml_mobile.ampk_defs :as ad)
   (import ml_mobile.ampk_check :as ac)
   (import ml_mobile.ampk_plan_check :as pc)
   (export AmpkTensor make-ampktensor ampktensor-dtype ampktensor-layout ampktensor-dims ampktensor-span
@@ -60,45 +61,43 @@
   (struct Sec (kind i64) (flags i64) (align i64) (bytes str) (off i64))
 
   ;; Section kinds (Appendix A.2).
-  (def sec-meta () -> i64 1)
+  (def sec-meta () -> i64 (ad/sec-meta))
   ;; TENSORS.
-  (def sec-tensors () -> i64 2)
+  (def sec-tensors () -> i64 (ad/sec-tensors))
   ;; WEIGHTS.
-  (def sec-weights () -> i64 3)
+  (def sec-weights () -> i64 (ad/sec-weights))
   ;; PLAN.
-  (def sec-plan () -> i64 4)
+  (def sec-plan () -> i64 (ad/sec-plan))
   ;; MEMPLAN.
-  (def sec-memplan () -> i64 5)
+  (def sec-memplan () -> i64 (ad/sec-memplan))
   ;; TOKENIZER.
-  (def sec-tokenizer () -> i64 6)
+  (def sec-tokenizer () -> i64 (ad/sec-tokenizer))
 
   ;; The offset of META, right after the header and the section table.
-  (def meta-offset () -> i64 640)
+  (def meta-offset () -> i64 (ad/meta-offset))
   ;; The prefix the executor reads before it allocates: header, table and META's 512-byte fixed prefix.
-  (def prefix-bytes () -> i64 1152)
+  (def prefix-bytes () -> i64 (ad/prefix-bytes))
   ;; The header size.
-  (def header-bytes () -> i64 128)
+  (def header-bytes () -> i64 (ad/header-bytes))
 
   ;; GGUF type ids of the supported data types.
-  (def dt-f32 () -> i64 0)
+  (def dt-f32 () -> i64 (ad/dt-f32))
   ;; F16.
-  (def dt-f16 () -> i64 1)
+  (def dt-f16 () -> i64 (ad/dt-f16))
   ;; Q4_0.
-  (def dt-q4-0 () -> i64 2)
+  (def dt-q4-0 () -> i64 (ad/dt-q4-0))
   ;; Q8_0.
-  (def dt-q8-0 () -> i64 8)
+  (def dt-q8-0 () -> i64 (ad/dt-q8-0))
   ;; Q4_K.
-  (def dt-q4-k () -> i64 12)
+  (def dt-q4-k () -> i64 (ad/dt-q4-k))
   ;; Q6_K.
-  (def dt-q6-k () -> i64 14)
+  (def dt-q6-k () -> i64 (ad/dt-q6-k))
 
   ;; Elements per block of a data type (1 for the plain types).
-  (def block-elems ((dt i64)) -> i64
-    (cond ((or (fx= dt 0) (fx= dt 1)) 1) ((or (fx= dt 2) (fx= dt 8)) 32) (t 256)))
+  (def block-elems ((dt i64)) -> i64 (ad/block-elems dt))
 
   ;; Bytes per GGUF block of a data type.
-  (def block-bytes ((dt i64)) -> i64
-    (cond ((fx= dt 0) 4) ((fx= dt 1) 2) ((fx= dt 2) 18) ((fx= dt 8) 34) ((fx= dt 12) 144) (t 210)))
+  (def block-bytes ((dt i64)) -> i64 (ad/block-bytes dt))
 
   ;; The product of the dimensions after the first: the number of rows.
   (def- rows-of ((dims (list i64))) -> i64
@@ -124,25 +123,19 @@
         (t (cons (fx* (fx* rows nb) (if (fx= dt 12) 128 192)) (fx* (fx* rows nb) (if (fx= dt 12) 16 18)))))))
 
   ;; n zero bytes, built by doubling.
-  (def zeros ((n i64)) -> str
-    (cond
-      ((fx<= n 0) "")
-      ((fx= n 1) (bytes-byte 0))
-      (t (let ((half (zeros (fx/ n 2)))) (cat half (cat half (if (fx= (fxand n 1) 1) (bytes-byte 0) "")))))))
+  (def zeros ((n i64)) -> str (ad/zeros n))
 
   ;; A little-endian u16.
-  (def le16 ((v i64)) -> str
-    (cat (bytes-byte (fxand v 255)) (bytes-byte (fxand (fxshr v 8) 255))))
+  (def le16 ((v i64)) -> str (ad/le16 v))
 
   ;; A little-endian u32.
-  (def le32 ((v i64)) -> str (bytes-u32 v))
+  (def le32 ((v i64)) -> str (ad/le32 v))
 
   ;; A little-endian u64 (below 2^61).
-  (def le64 ((v i64)) -> str (bytes-u64 v))
+  (def le64 ((v i64)) -> str (ad/le64 v))
 
   ;; v rounded up to a multiple of the power of two a.
-  (def align-up ((v i64) (a i64)) -> i64
-    (fxand (fx+ v (fx- a 1)) (fx- 0 a)))
+  (def align-up ((v i64) (a i64)) -> i64 (ad/align-up v a))
 
   ;; The META section: the 512-byte fixed prefix from (offset . u32 value) fields plus the u64 static region
   ;; size at offset 8, then the variable tail; "" when meta-error refuses the fields (a META shorter than its
@@ -444,13 +437,10 @@
     (cond ((fx>= i (len id)) t) ((or (fx= (byte id i) 0) (fx> (byte id i) 127)) nil) (t (ascii-id-p id (fx+ i 1)))))
 
   ;; Whether a GGUF type id is supported.
-  (def- dtype-p ((dt i64)) -> bool
-    (or (fx= dt 0) (fx= dt 1) (fx= dt 2) (fx= dt 8) (fx= dt 12) (fx= dt 14)))
+  (def- dtype-p ((dt i64)) -> bool (not (null (ad/block-geometry dt))))
 
   ;; Whether a layout is allowed for a supported type (Appendix A.4).
-  (def- layout-p ((dt i64) (layout i64)) -> bool
-    (cond ((or (fx= dt 0) (fx= dt 1)) (fx= layout 0)) ((or (fx= dt 2) (fx= dt 8)) (and (fx>= layout 0) (fx<= layout 2)))
-          (t (or (fx= layout 0) (fx= layout 3)))))
+  (def- layout-p ((dt i64) (layout i64)) -> bool (ad/layout-ok dt layout))
 
   ;; Whether every dimension is in 1 .. 2^31 - 1.
   (def- dims-p ((ds (list i64))) -> bool
@@ -502,14 +492,10 @@
       (t (let* ((x (car xs)) (k (ampkextra-kind x)) (a (ampkextra-align x)) (t1 (fx+ total (len (ampkextra-bytes x)))))
            (cond
              ((or (fx< k 7) (fx> k 4294967295)) "unknown optional sections take kinds 7 to 2^32 - 1")
-             ((member-i k seen) "every section kind appears at most once")
+             ((ad/member-p k seen) "every section kind appears at most once")
              ((or (fx< a 6) (fx> a 16)) "alignment exponents are 6 to 16")
              ((fx> t1 16777216) "unknown optional sections total at most 16 MiB")
              (t (extras-error (cdr xs) (cons k seen) t1)))))))
-
-  ;; Whether x is in xs.
-  (def- member-i ((x i64) (xs (list i64))) -> bool
-    (cond ((null xs) nil) ((fx= (car xs) x) t) (t (member-i x (cdr xs)))))
 
   ;; The number of unknown optional sections.
   (def- count-extras ((xs (list AmpkExtra)) (acc i64)) -> i64 (if (null xs) acc (count-extras (cdr xs) (fx+ acc 1))))
@@ -569,26 +555,26 @@
   (def pack-ampk ((spec AmpkSpec)) -> (pair bool str)
     (let ((e (pack-error spec)))
       (if (null e)
-        (let* ((b (pack-bytes spec)) (v0 (ac/check-package b nil)) (v (if (fx= (ac/verdict-status v0) 0) (plan-verdict b) v0)))
-          (if (fx= (ac/verdict-status v) 0)
+        (let* ((b (pack-bytes spec)) (v0 (ac/check-package b nil)) (v (if (ad/v-ok-p v0) (plan-verdict b) v0)))
+          (if (ad/v-ok-p v)
             (cons t b)
-            (cons nil (cat "the structural checker rejects it: rule " (cat (str (ac/verdict-check v)) (cat " at " (str (ac/verdict-where v))))))))
+            (cons nil (cat "the structural checker rejects it: rule " (cat (str (ad/verdict-check v)) (cat " at " (str (ad/verdict-where v))))))))
         (cons nil e))))
 
   ;; The plan checker's verdict on a package whose prefix and TENSORS were accepted.
-  (def- plan-verdict ((b str)) -> ac/Verdict
+  (def- plan-verdict ((b str)) -> ad/Verdict
     (pc/check-plan (sub b 0 1152) (section-of b 2) (section-of b 4) (section-of b 5)))
 
   ;; The bytes of the first section of a kind in a package the prefix check accepted.
   (def- section-of ((b str) (kind i64)) -> str
-    (section-loop b kind 0 (bytes-u32-at b 12)))
+    (section-loop b kind 0 (ad/u32 b 12)))
 
   ;; Look the kind up from slot i.
   (def- section-loop ((b str) (kind i64) (i i64) (count i64)) -> str
     (cond
       ((fx>= i count) "")
-      ((fx= (bytes-u32-at b (fx+ 128 (fx* 32 i))) kind)
-       (let ((off (ac/u64-at b (fx+ 128 (fx+ (fx* 32 i) 8)))) (size (ac/u64-at b (fx+ 128 (fx+ (fx* 32 i) 16))))) (sub b off (fx+ off size))))
+      ((fx= (ad/u32 b (ad/slot-off i 0)) kind)
+       (let ((off (ad/u64-at b (ad/slot-off i 8))) (size (ad/u64-at b (ad/slot-off i 16)))) (sub b off (fx+ off size))))
       (t (section-loop b kind (fx+ i 1) count))))
 
   ;; The bytes of a checked specification.

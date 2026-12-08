@@ -2,9 +2,11 @@
 # tools/scripts/check-test-hygiene.aln. The suites: line lists the runner's suite ids. Every other line
 # maps one file under tests/ml_mobile/ or lib/ml_mobile/ to the comma-separated suites that exercise it,
 # and every such file appears exactly once.
-suites: manifest pure fmt size kernels builds format
+suites: manifest pure fmt size kernels builds format plan
 tests/ml_mobile/manifest.txt manifest
 tests/ml_mobile/run_ml_mobile_tests.aln manifest,fmt,size
+tests/ml_mobile/mlm_test_common.aln kernels,builds,format,plan,fmt,size
+tests/ml_mobile/mlm_fixture_lib.aln format,plan,fmt,size
 tests/ml_mobile/test_kernels_bitexact.aln kernels,fmt,size
 tests/ml_mobile/test_kernel_builds.aln builds,fmt,size
 tests/ml_mobile/kernels_harness.c kernels,size
@@ -12,14 +14,16 @@ tests/ml_mobile/fenv_test.c builds,size
 tests/ml_mobile/dispatch_test.c builds,size
 tests/ml_mobile/guard_test.c builds,size
 tests/ml_mobile/fenv_hostile.h kernels,builds,size
-tests/ml_mobile/harness_io.h kernels,builds,format,size
-tests/ml_mobile/harness_hosted.c kernels,builds,format,size
-tests/ml_mobile/nolibc_start.c kernels,builds,format,size
+tests/ml_mobile/harness_io.h kernels,builds,format,plan,size
+tests/ml_mobile/harness_hosted.c kernels,builds,format,plan,size
+tests/ml_mobile/nolibc_start.c kernels,builds,format,plan,size
 tests/ml_mobile/test_format.aln format,fmt,size
-tests/ml_mobile/format_harness.c format,size
-tests/ml_mobile/harness_wasm.c kernels,format,size
-tests/ml_mobile/wasm_harness.js kernels,format
+tests/ml_mobile/test_plan.aln plan,fmt,size
+tests/ml_mobile/format_harness.c format,plan,size
+tests/ml_mobile/harness_wasm.c kernels,format,plan,size
+tests/ml_mobile/wasm_harness.js kernels,format,plan
 lib/ml_mobile/ref_numerics.aln pure,kernels,fmt
-lib/ml_mobile/ampk_format.aln pure,format,fmt
-lib/ml_mobile/ampk_check.aln pure,format,fmt
-lib/ml_mobile/ampk_plan_check.aln pure,format,fmt
+lib/ml_mobile/ampk_defs.aln pure,format,plan,fmt
+lib/ml_mobile/ampk_format.aln pure,format,plan,fmt
+lib/ml_mobile/ampk_check.aln pure,format,plan,fmt
+lib/ml_mobile/ampk_plan_check.aln pure,format,plan,fmt
