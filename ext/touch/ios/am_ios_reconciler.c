@@ -1643,6 +1643,25 @@ int am_ios_host_hot_reload_authenticated(AmIosHost *h, AmReloadAuth *a,
       h, am_app_hot_reload_authenticated(h->app, a, r, rn, vp, vn, &p, &m, mac),
       &p, &m, NULL, true);
 }
+int am_ios_host_hot_reload_live(AmIosHost *h, const uint8_t *b, size_t n,
+                                uint32_t flags, AmLiveReloadReport *rep) {
+  int guard = owner_status(h);
+  if (guard != AM_OK)
+    return guard;
+  if (!h->app || !b)
+    return AM_ERR_INVALID;
+  if (h->apply_in_progress)
+    return AM_ERR_BUSY;
+  AmPatchEnvelope p;
+  AmMeasureEnvelope m;
+  am_memset(&p, 0, sizeof(p));
+  am_memset(&m, 0, sizeof(m));
+  if (rep != NULL)
+    am_memset(rep, 0, sizeof(*rep));
+  return finish_turn(
+      h, am_app_hot_reload_live(h->app, b, n, NULL, 0, flags, &p, &m, rep), &p,
+      &m, NULL, true);
+}
 #endif
 
 bool am_ios_host_is_bulk_update(const AmIosHost *h) {
