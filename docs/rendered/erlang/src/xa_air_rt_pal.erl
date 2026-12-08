@@ -2583,7 +2583,7 @@ xa_air_rt_pal_vdso_resolver() ->
         ]
     ].
 
-%% Emit stock clock dispatch and its compiler-visible builtin override. Keep all other targets on their old paths.
+%% Emit stock clock dispatch and its compiler-visible builtin overrides. Keep all other targets on their old paths.
 % local
 xa_air_rt_pal_vdso_clock() ->
     [
@@ -2610,6 +2610,75 @@ xa_air_rt_pal_vdso_clock() ->
         ],
         [
             routine,
+            "rt_pal_vdso_gettime",
+            [[clk, i64], [ts_i, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [static, [tailcall, "rt_pal_vdso_gettime_raw", clk, ts_i]],
+                [
+                    'linux-glibc',
+                    [
+                        'if',
+                        ['==', [sext, i64, [trunc, i32, ['call-ext-raw', "clock_gettime", 0, clk, ts_i]]], 0],
+                        [ret, 0]
+                    ],
+                    [ret, [sys, clock_gettime, clk, ts_i]]
+                ],
+                [linux, [tailcall, "rt_pal_vdso_gettime_raw", clk, ts_i]],
+                [portable, [ret, [sys, clock_gettime, clk, ts_i]]]
+            ]
+        ],
+        [
+            routine,
+            "rt_pal_vdso_gettime_raw",
+            [[clk, i64], [ts_i, i64]],
+            '->',
+            [i64],
+            [attrs, noguard],
+            [
+                impl,
+                [
+                    linux,
+                    [
+                        'let*',
+                        [
+                            [clo, i64, ['val->i64', [data, "rt_vdso_clock_clo"]]],
+                            [entry, i64, ['+', clo, 8]],
+                            [fn, i64, ['load-acq', i64, ['i64->ptr', entry], 0]]
+                        ],
+                        ['if', ['==', fn, 0], ['set!', fn, [call, "rt_pal_vdso_probe", entry]]],
+                        [
+                            'if',
+                            [
+                                'and',
+                                ['>', fn, 0],
+                                [
+                                    '==',
+                                    [
+                                        sext,
+                                        i64,
+                                        [
+                                            trunc,
+                                            i32,
+                                            ['val->i64', ['call-clo', ['i64->val', ['or', clo, 4]], ['i64->val', clk], ['i64->val', ts_i]]]
+                                        ]
+                                    ],
+                                    0
+                                ]
+                            ],
+                            [ret, 0]
+                        ],
+                        [ret, [sys, clock_gettime, clk, ts_i]]
+                    ]
+                ],
+                [portable, [ret, [sys, clock_gettime, clk, ts_i]]]
+            ]
+        ],
+        [
+            routine,
             "rt_b_sys_time_ns",
             nil,
             '->',
@@ -2624,38 +2693,12 @@ xa_air_rt_pal_vdso_clock() ->
                     [
                         linux,
                         [
-                            'let*',
+                            'let',
+                            [['ts-i', i64, ['ptr->i64', [alloca, 16]]]],
+                            ['if', ['!=', [call, "rt_pal_vdso_gettime", 1, 'ts-i'], 0], [ret, ['fix-word', 0]]],
                             [
-                                ['ts-i', i64, ['ptr->i64', [alloca, 16]]],
-                                [clo, i64, ['val->i64', [data, "rt_vdso_clock_clo"]]],
-                                [entry, i64, ['+', clo, 8]],
-                                [fn, i64, ['load-acq', i64, ['i64->ptr', entry], 0]]
-                            ],
-                            ['if', ['==', fn, 0], ['set!', fn, [call, "rt_pal_vdso_probe", entry]]],
-                            [
-                                'if',
-                                [
-                                    'or',
-                                    ['<=', fn, 0],
-                                    [
-                                        '!=',
-                                        [
-                                            sext,
-                                            i64,
-                                            [
-                                                trunc,
-                                                i32,
-                                                ['val->i64', ['call-clo', ['i64->val', ['or', clo, 4]], ['i64->val', 1], ['i64->val', 'ts-i']]]
-                                            ]
-                                        ],
-                                        0
-                                    ]
-                                ],
-                                ['if', ['!=', [sys, clock_gettime, 1, 'ts-i'], 0], [ret, ['fix-word', 0]]]
-                            ],
-                            [
-                                'let*',
-                                [[ts, ptr, ['i64->ptr', 'ts-i']], [sec, i64, [load, i64, ts, 0]], [ns, i64, [load, i64, ts, 8]]],
+                                'let',
+                                [[sec, i64, [load, i64, ['i64->ptr', 'ts-i'], 0]], [ns, i64, [load, i64, ['i64->ptr', 'ts-i'], 8]]],
                                 [
                                     'if',
                                     [
@@ -2685,6 +2728,31 @@ xa_air_rt_pal_vdso_clock() ->
                     [ret, ['fix-word', [shl, tot, 3]]]
                 ],
                 [ret, ['call-rt', "rt_u64_to_val", tot]]
+            ]
+        ],
+        [
+            routine,
+            "rt_b_sys_wall_seconds",
+            nil,
+            '->',
+            [val],
+            ['call-void', "rt_w1s_chk_cap", 1],
+            [
+                'let',
+                [['ts-i', i64, ['ptr->i64', [alloca, 16]]]],
+                [store, i64, ['i64->ptr', 'ts-i'], 0, 0],
+                [store, i64, ['i64->ptr', 'ts-i'], 8, 0],
+                ['if', ['<', [call, "rt_pal_vdso_gettime", 0, 'ts-i'], 0], [ret, ['fix-word', -8]]],
+                [
+                    'let',
+                    [[sec, i64, [load, i64, ['i64->ptr', 'ts-i'], 0]]],
+                    [
+                        'if',
+                        ['and', ['>=', sec, 0], ['==', [sar, [shl, sec, 3], 3], sec]],
+                        [ret, ['fix-word', [shl, sec, 3]]]
+                    ],
+                    [ret, ['fix-word', -8]]
+                ]
             ]
         ]
     ].

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 153 fns, 15 structs | 57 effectful]
+// [Alien pure view (js) | 158 fns, 16 structs | 57 effectful]
 // effects: spawn=8
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -69,7 +69,7 @@ const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigI
 
 // module acr_h3
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // import acr_net as net
 
@@ -1814,9 +1814,24 @@ class AcrH3__H3QpackBlk {
   }
 }
 
+/**
+ * Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+ * per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+ */
+class AcrH3__H3QpackEncState {
+  constructor(tbl, chunks, bytes, need, err) {
+    this.tbl = tbl;
+    this.chunks = chunks;
+    this.bytes = bytes;
+    this.need = need;
+    this.err = err;
+    Object.freeze(this);
+  }
+}
+
 /** Per-connection QPACK state owned by server-conn or client-ctl. */
 class AcrH3__H3QpackCtx {
-  constructor(localCap, localBlk, encSid, decSid, decAcked, encTbl, decTbl, encBuf, decBuf, blocked) {
+  constructor(localCap, localBlk, encSid, decSid, decAcked, encTbl, decTbl, encChunks, encBytes, encNeed, decBuf, blocked) {
     this.localCap = localCap;
     this.localBlk = localBlk;
     this.encSid = encSid;
@@ -1824,7 +1839,9 @@ class AcrH3__H3QpackCtx {
     this.decAcked = decAcked;
     this.encTbl = encTbl;
     this.decTbl = decTbl;
-    this.encBuf = encBuf;
+    this.encChunks = encChunks;
+    this.encBytes = encBytes;
+    this.encNeed = encNeed;
     this.decBuf = decBuf;
     this.blocked = blocked;
     Object.freeze(this);
@@ -1843,7 +1860,9 @@ function acr_h3__h3QpackNew(localCap, localBlk, encSid, decSid) {
     0n,
     qp.qpackTableNew(0n, 0n),
     qp.qpackTableNew(localCap, localBlk),
-    "",
+    null,
+    0n,
+    0n,
     "",
     null
   );
@@ -1931,34 +1950,122 @@ function acr_h3__h3QpackUnblock(c, decSid, dt, ws, keep, dack) {
   }
 }
 
+/** Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead). */
+// local
+/** @param {qp.Qpacktable} dt @returns {bigint} */
+function acr_h3__h3QpackEncCap(dt) {
+  return al_wrap((qp.qpacktableCap(dt) + 32n));
+}
+
+/** Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513. */
+// local
+/** @param {qp.Qpacktable} dt @param {string} rest @returns {AcrH3__H3QpackEncState} */
+function acr_h3__h3QpackEncStore(dt, rest) {
+  const rlen = al_len(rest);
+  if ((rlen === 0n)) {
+    return acr_h3__makeH3qpackencstate(dt, null, 0n, 0n, 0n);
+  } else {
+    const need = qp.qpackEncStreamNeed(dt, rest);
+    if (((need < 0n) || (rlen > acr_h3__h3QpackEncCap(dt)))) {
+      return acr_h3__makeH3qpackencstate(dt, null, 0n, 0n, 513n);
+    } else {
+      return acr_h3__makeH3qpackencstate(dt, [rest], rlen, need, 0n);
+    }
+  }
+}
+
+/** Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying. */
+// local
+/** @param {AcrH3__H3QpackEncState} st @param {string} chunk @returns {AcrH3__H3QpackEncState} */
+function acr_h3__h3QpackEncStep(st, chunk) {
+  const clen = al_len(chunk);
+  if ((acr_h3__h3qpackencstateErr(st) > 0n)) {
+    return st;
+  } else if ((clen === 0n)) {
+    return st;
+  } else {
+    const dt0 = acr_h3__h3qpackencstateTbl(st);
+    const prev = acr_h3__h3qpackencstateChunks(st);
+    const chunks1 = cons(chunk, prev);
+    const nbytes = al_wrap((acr_h3__h3qpackencstateBytes(st) + clen));
+    const need = acr_h3__h3qpackencstateNeed(st);
+    if (((need > 0n) && (nbytes < need))) {
+      if ((nbytes > acr_h3__h3QpackEncCap(dt0))) {
+        return acr_h3__makeH3qpackencstate(dt0, null, 0n, 0n, 513n);
+      } else {
+        return acr_h3__makeH3qpackencstate(dt0, chunks1, nbytes, need, 0n);
+      }
+    } else {
+      const buf = ((prev === null) ? chunk : bytesConcat(reverse(chunks1)));
+      const r = qp.qpackApplyEncoderStream(dt0, buf);
+      if ((qp.qpackstreamresErr(r) > 0n)) {
+        return acr_h3__makeH3qpackencstate(dt0, null, 0n, 0n, qp.qpackstreamresErr(r));
+      } else {
+        return acr_h3__h3QpackEncStore(qp.qpackstreamresTbl(r), qp.qpackstreamresRest(r));
+      }
+    }
+  }
+}
+
+/** Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)). */
+// local
+/** @param {AcrH3__H3QpackEncState} st @param {readonly string[]} chunks @param {bigint} n @returns {[bigint, [bigint, bigint]]} */
+function acr_h3__h3QpackEncCheckLoop(st, chunks, n) {
+  if ((acr_h3__h3qpackencstateErr(st) > 0n)) {
+    return cons(
+      acr_h3__h3qpackencstateErr(st),
+      cons(qp.qpacktableInsertCount(acr_h3__h3qpackencstateTbl(st)), n)
+    );
+  } else if ((chunks === null)) {
+    return cons(0n, cons(qp.qpacktableInsertCount(acr_h3__h3qpackencstateTbl(st)), n));
+  } else {
+    return acr_h3__h3QpackEncCheckLoop(acr_h3__h3QpackEncStep(st, head(chunks)), tail(chunks), al_wrap((n + 1n)));
+  }
+}
+
 /**
- * Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
- * Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+ * Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+ * returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+ */
+/** @param {bigint} maxCap @param {readonly string[]} chunks @returns {[bigint, [bigint, bigint]]} */
+function acr_h3__h3QpackEncCheck(maxCap, chunks) {
+  return acr_h3__h3QpackEncCheckLoop(acr_h3__makeH3qpackencstate(qp.qpackTableNew(maxCap, 16n), null, 0n, 0n, 0n), chunks, 0n);
+}
+
+/**
+ * Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+ * waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
  */
 // local
 /** @param {q.Quicconn} c @param {AcrH3__H3QpackCtx} qctx @param {string} chunk @caps (!io !actors) @returns {AcrH3__H3QpackCtx} */
 function acr_h3__h3QpackOnEnc(c, qctx, chunk) {
-  const buf = (
-    (al_len(acr_h3__h3qpackctxEncBuf(qctx)) === 0n)
-      ? chunk
-      : (acr_h3__h3qpackctxEncBuf(qctx) + chunk)
+  const dt0 = acr_h3__h3qpackctxDecTbl(qctx);
+  const st0 = acr_h3__makeH3qpackencstate(
+    dt0,
+    acr_h3__h3qpackctxEncChunks(qctx),
+    acr_h3__h3qpackctxEncBytes(qctx),
+    acr_h3__h3qpackctxEncNeed(qctx),
+    0n
   );
-  const r = qp.qpackApplyEncoderStream(acr_h3__h3qpackctxDecTbl(qctx), buf);
-  if ((qp.qpackstreamresErr(r) > 0n)) {
-    q.quicClose(c, qp.qpackstreamresErr(r), "QPACK encoder stream error");
-    return qctx;
+  const st1 = acr_h3__h3QpackEncStep(st0, chunk);
+  if ((acr_h3__h3qpackencstateErr(st1) > 0n)) {
+    q.quicClose(c, acr_h3__h3qpackencstateErr(st1), "QPACK encoder stream error");
+    return acr_h3__h3qpackctxWithEncNeed(
+      acr_h3__h3qpackctxWithEncBytes(acr_h3__h3qpackctxWithEncChunks(qctx, null), 0n),
+      0n
+    );
   } else {
-    const dt2 = qp.qpackstreamresTbl(r);
+    const dt2 = acr_h3__h3qpackencstateTbl(st1);
     const ds = acr_h3__h3qpackctxDecSid(qctx);
     const dack0 = acr_h3__h3qpackctxDecAcked(qctx);
+    const nic = qp.qpacktableInsertCount(dt2);
     const ub = (
-      (acr_h3__h3qpackctxBlocked(qctx) === null)
-        ? cons(null, dack0)
+      ((acr_h3__h3qpackctxBlocked(qctx) === null) || (nic === qp.qpacktableInsertCount(dt0)))
+        ? cons(acr_h3__h3qpackctxBlocked(qctx), dack0)
         : acr_h3__h3QpackUnblock(c, ds, dt2, acr_h3__h3qpackctxBlocked(qctx), null, dack0)
     );
     const rem = head(ub);
     const dack1 = tail(ub);
-    const nic = qp.qpacktableInsertCount(dt2);
     const dack2 = (
       ((nic > dack1) && (ds >= 0n))
         ? (() => {
@@ -1969,7 +2076,16 @@ function acr_h3__h3QpackOnEnc(c, qctx, chunk) {
     );
     return acr_h3__h3qpackctxWithDecAcked(
       acr_h3__h3qpackctxWithBlocked(
-        acr_h3__h3qpackctxWithEncBuf(acr_h3__h3qpackctxWithDecTbl(qctx, dt2), qp.qpackstreamresRest(r)),
+        acr_h3__h3qpackctxWithEncNeed(
+          acr_h3__h3qpackctxWithEncBytes(
+            acr_h3__h3qpackctxWithEncChunks(
+              acr_h3__h3qpackctxWithDecTbl(qctx, dt2),
+              acr_h3__h3qpackencstateChunks(st1)
+            ),
+            acr_h3__h3qpackencstateBytes(st1)
+          ),
+          acr_h3__h3qpackencstateNeed(st1)
+        ),
         rem
       ),
       dack2

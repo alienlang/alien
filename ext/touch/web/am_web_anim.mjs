@@ -161,3 +161,76 @@ export class AlienWebAmbsTransport {
     return this._e.am_wasm_ambs_commit(o.meta0, o.meta1);
   }
 }
+
+/* Wave 14C: Opt-in O(log N) Variable-Height LazyList + Sticky Header + Gesture Reducers. */
+export class AlienWebVarList {
+  constructor(wasmInstance) {
+    this._e = wasmInstance.exports;
+  }
+
+  _out64() {
+    return new BigInt64Array(this._e.memory.buffer, this._e.am_wasm_varlist_out_ptr(), 6);
+  }
+
+  init(count, defaultHeightQ4) {
+    return this._e.am_wasm_varlist_init(count >>> 0, defaultHeightQ4 | 0);
+  }
+
+  setHeightAnchored(idx, newHeightQ4, anchorIdx, oldScrollQ4, viewportHQ4) {
+    const rc = this._e.am_wasm_varlist_set_height_anchored(
+      idx >>> 0, newHeightQ4 | 0, anchorIdx >>> 0, BigInt(oldScrollQ4), BigInt(viewportHQ4));
+    if (rc !== 0) return { ok: false, status: rc, delta: 0n, newScrollQ4: 0n };
+    const out = this._out64();
+    return { ok: true, status: 0, delta: out[0], newScrollQ4: out[1] };
+  }
+
+  window(scrollYQ4, viewportHQ4, overscan = 2) {
+    const rc = this._e.am_wasm_varlist_window(BigInt(scrollYQ4), BigInt(viewportHQ4), overscan >>> 0);
+    if (rc !== 0) return { ok: false, status: rc };
+    const out = this._out64();
+    return {
+      ok: true,
+      status: 0,
+      firstIdx: Number(out[0]),
+      endIdx: Number(out[1]),
+      originYQ4: out[2],
+      contentHQ4: out[3],
+      maxScrollQ4: out[4],
+      clampedScrollQ4: out[5],
+    };
+  }
+
+  stickyHeader(sections, scrollYQ4) {
+    const n = sections.length;
+    if (n > 256) return { ok: false, status: -1, pinned: false };
+    const cap = this._e.am_wasm_buf_cap(1);
+    if (n * 24 > cap) return { ok: false, status: -1, pinned: false };
+    const ptr = this._e.am_wasm_buf_ptr(1);
+    const dv = new DataView(this._e.memory.buffer, ptr, n * 24);
+    for (let i = 0; i < n; i++) {
+      dv.setBigInt64(i * 24, BigInt(sections[i].id), true);
+      dv.setBigInt64(i * 24 + 8, BigInt(sections[i].top), true);
+      dv.setBigInt64(i * 24 + 16, BigInt(sections[i].height), true);
+    }
+    const rc = this._e.am_wasm_prim_sticky_header(n >>> 0, BigInt(scrollYQ4));
+    if (rc < 0) return { ok: false, status: rc, pinned: false };
+    if (rc === 0) return { ok: true, status: 0, pinned: false };
+    const out = this._out64();
+    return { ok: true, status: 1, pinned: true, id: out[0], yOffsetQ4: out[1] };
+  }
+
+  pullStep(state, ev, dragQ4) {
+    return this._e.am_wasm_prim_pull_step(BigInt(state), ev | 0, BigInt(dragQ4));
+  }
+
+  sheetStep(state, ev, yQ4, velQ4, vpHQ4, kbQ4, peekQ4, topQ4, dismiss = false) {
+    return this._e.am_wasm_prim_sheet_step(
+      BigInt(state), ev | 0, BigInt(yQ4), BigInt(velQ4), BigInt(vpHQ4),
+      BigInt(kbQ4), BigInt(peekQ4), BigInt(topQ4), dismiss ? 1 : 0);
+  }
+
+  swipeStep(state, ev, travelQ4, rowWQ4, actionWQ4) {
+    return this._e.am_wasm_prim_swipe_step(
+      BigInt(state), ev | 0, BigInt(travelQ4), BigInt(rowWQ4), BigInt(actionWQ4));
+  }
+}
