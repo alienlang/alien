@@ -19,6 +19,7 @@
     h3-encode-frame h3-encode-frames h3-decode-frames h3-header-get h3-parse-request h3-parse-response
     h3-parse-response-with
     h3-control-check h3-control-check-client h3-request-frame-check h3-uni-check h3-scan-data-bytes
+    h3-qpack-enc-check
     acr-h3-start acr-h3-start-opts acr-h3-start-qpack acr-h3-port acr-h3-stop acr-h3-stop-deadline
     acr-h3-connect acr-h3-connect-qpack acr-h3-qpack-stats acr-h3-client-with-authority
     acr-h3-request acr-h3-request-cap acr-h3-request-cap-result acr-h3-goaway acr-h3-client-polling acr-h3-close)
@@ -841,16 +842,21 @@
   ;; One stream blocked awaiting Required Insert Count <= decoder insert-count.
   (struct H3QpackBlk (reply (pid H3Ack)) (tag i64) (sid i64) (blk str) (ric i64))
 
+  ;; Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+  ;; per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+  (struct H3QpackEncState (tbl qp/QpackTable) (chunks (list str)) (bytes i64) (need i64) (err i64))
+
   ;; Per-connection QPACK state owned by server-conn or client-ctl.
   (struct H3QpackCtx
     (local-cap i64) (local-blk i64) (enc-sid i64) (dec-sid i64) (dec-acked i64)
-    (enc-tbl qp/QpackTable) (dec-tbl qp/QpackTable) (enc-buf str) (dec-buf str)
+    (enc-tbl qp/QpackTable) (dec-tbl qp/QpackTable)
+    (enc-chunks (list str)) (enc-bytes i64) (enc-need i64) (dec-buf str)
     (blocked (list H3QpackBlk)))
 
   ;; Build initial QPACK connection context (enc-tbl stays cap=0 until peer SETTINGS advertises > 0).
   (def- h3-qpack-new ((local-cap i64) (local-blk i64) (enc-sid i64) (dec-sid i64)) -> H3QpackCtx
     (make-h3qpackctx local-cap local-blk enc-sid dec-sid 0
-      (qp/qpack-table-new 0 0) (qp/qpack-table-new local-cap local-blk) "" "" nil))
+      (qp/qpack-table-new 0 0) (qp/qpack-table-new local-cap local-blk) nil 0 0 "" nil))
 
   ;; Open local QPACK encoder (0x02) and decoder (0x03) uni streams when local-cap > 0; returns (enc . dec).
   (def- open-qpack-streams ((c q/QuicConn) (local-cap i64)) -> (pair i64 i64) (!io !actors)
@@ -901,27 +907,88 @@
                (send (h3qpackblk-reply w) (H3DecReply (h3qpackblk-tag w) nil 512))
                (h3-qpack-unblock c dec-sid dt (cdr ws) keep dack))))))))
 
-  ;; Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
-  ;; Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+  ;; Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+  (def- h3-qpack-enc-cap ((dt qp/QpackTable)) -> i64
+    (fx+ (qp/qpacktable-cap dt) 32))
+
+  ;; Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
+  (def- h3-qpack-enc-store ((dt qp/QpackTable) (rest str)) -> H3QpackEncState
+    (let ((rlen (len rest)))
+      (if (fx= rlen 0)
+        (make-h3qpackencstate dt nil 0 0 0)
+        (let ((need (qp/qpack-enc-stream-need dt rest)))
+          (if (or (fx< need 0) (fx> rlen (h3-qpack-enc-cap dt)))
+            (make-h3qpackencstate dt nil 0 0 513)
+            (make-h3qpackencstate dt (list rest) rlen need 0))))))
+
+  ;; Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying.
+  (def- h3-qpack-enc-step ((st H3QpackEncState) (chunk str)) -> H3QpackEncState
+    (let ((clen (len chunk)))
+      (cond
+        ((fx> (h3qpackencstate-err st) 0) st)
+        ((fx= clen 0) st)
+        (t
+         (let* ((dt0 (h3qpackencstate-tbl st))
+                (prev (h3qpackencstate-chunks st))
+                (chunks1 (cons chunk prev))
+                (nbytes (fx+ (h3qpackencstate-bytes st) clen))
+                (need (h3qpackencstate-need st)))
+           (if (and (fx> need 0) (fx< nbytes need))
+             (if (fx> nbytes (h3-qpack-enc-cap dt0))
+               (make-h3qpackencstate dt0 nil 0 0 513)
+               (make-h3qpackencstate dt0 chunks1 nbytes need 0))
+             (let* ((buf (if (null prev) chunk (bytes-concat (reverse chunks1))))
+                    (r (qp/qpack-apply-encoder-stream dt0 buf)))
+               (if (fx> (qp/qpackstreamres-err r) 0)
+                 (make-h3qpackencstate dt0 nil 0 0 (qp/qpackstreamres-err r))
+                 (h3-qpack-enc-store (qp/qpackstreamres-tbl r) (qp/qpackstreamres-rest r))))))))))
+
+  ;; Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)).
+  (def- h3-qpack-enc-check-loop ((st H3QpackEncState) (chunks (list str)) (n i64)) -> (pair i64 (pair i64 i64))
+    (cond
+      ((fx> (h3qpackencstate-err st) 0)
+       (cons (h3qpackencstate-err st) (cons (qp/qpacktable-insert-count (h3qpackencstate-tbl st)) n)))
+      ((null chunks)
+       (cons 0 (cons (qp/qpacktable-insert-count (h3qpackencstate-tbl st)) n)))
+      (t (h3-qpack-enc-check-loop (h3-qpack-enc-step st (car chunks)) (cdr chunks) (fx+ n 1)))))
+
+  ;; Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+  ;; returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+  (def h3-qpack-enc-check ((max-cap i64) (chunks (list str))) -> (pair i64 (pair i64 i64))
+    (h3-qpack-enc-check-loop (make-h3qpackencstate (qp/qpack-table-new max-cap 16) nil 0 0 0) chunks 0))
+
+  ;; Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+  ;; waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
   (def- h3-qpack-on-enc ((c q/QuicConn) (qctx H3QpackCtx) (chunk str)) -> H3QpackCtx (!io !actors)
-    (let* ((buf (if (fx= (len (h3qpackctx-enc-buf qctx)) 0) chunk (cat (h3qpackctx-enc-buf qctx) chunk)))
-           (r (qp/qpack-apply-encoder-stream (h3qpackctx-dec-tbl qctx) buf)))
-      (if (fx> (qp/qpackstreamres-err r) 0)
-        (progn (q/quic-close c (qp/qpackstreamres-err r) "QPACK encoder stream error") qctx)
-        (let* ((dt2 (qp/qpackstreamres-tbl r))
+    (let* ((dt0 (h3qpackctx-dec-tbl qctx))
+           (st0 (make-h3qpackencstate dt0 (h3qpackctx-enc-chunks qctx)
+                  (h3qpackctx-enc-bytes qctx) (h3qpackctx-enc-need qctx) 0))
+           (st1 (h3-qpack-enc-step st0 chunk)))
+      (if (fx> (h3qpackencstate-err st1) 0)
+        (progn
+          (q/quic-close c (h3qpackencstate-err st1) "QPACK encoder stream error")
+          (h3qpackctx-with-enc-need (h3qpackctx-with-enc-bytes (h3qpackctx-with-enc-chunks qctx nil) 0) 0))
+        (let* ((dt2 (h3qpackencstate-tbl st1))
                (ds (h3qpackctx-dec-sid qctx))
                (dack0 (h3qpackctx-dec-acked qctx))
-               (ub (if (null (h3qpackctx-blocked qctx)) (cons nil dack0)
+               (nic (qp/qpacktable-insert-count dt2))
+               (ub (if (or (null (h3qpackctx-blocked qctx)) (fx= nic (qp/qpacktable-insert-count dt0)))
+                     (cons (h3qpackctx-blocked qctx) dack0)
                      (h3-qpack-unblock c ds dt2 (h3qpackctx-blocked qctx) nil dack0)))
                (rem (car ub))
                (dack1 (cdr ub))
-               (nic (qp/qpacktable-insert-count dt2))
                (dack2 (if (and (fx> nic dack1) (fx>= ds 0))
                         (progn (q/quic-stream-send c ds (qp/qpack-enc-ic-inc (fx- nic dack1)) nil) nic)
                         dack1)))
           (h3qpackctx-with-dec-acked
-            (h3qpackctx-with-blocked (h3qpackctx-with-enc-buf (h3qpackctx-with-dec-tbl qctx dt2)
-                                       (qp/qpackstreamres-rest r)) rem)
+            (h3qpackctx-with-blocked
+              (h3qpackctx-with-enc-need
+                (h3qpackctx-with-enc-bytes
+                  (h3qpackctx-with-enc-chunks (h3qpackctx-with-dec-tbl qctx dt2)
+                    (h3qpackencstate-chunks st1))
+                  (h3qpackencstate-bytes st1))
+                (h3qpackencstate-need st1))
+              rem)
             dack2)))))
 
   ;; Apply incoming peer QPACK decoder stream bytes (0x03).
