@@ -2600,3 +2600,43 @@
     (xav-amir-neg "air-mir-neg-sibvec-tc-store" "xfn_sibvec_1032" 0 t
       (list 0 "xfn_sibvec_1032") (list 18 5) (list 1 5 4) (list 20 0)
       (list 70 2 0) (list 4 1 0) (list 211 2 1 7 0 3 3) (list 1 4 5) (list 19 5) (list 21))))
+
+;; Group 51 of fault-injected MIR negative tests: closure stack-slot spill/reload guards (`st-p`, pre-spill must-equality,
+;; and guarded-register spill) never accept forged, aliased, partial-path, post-call, modified-reg, or unscanned slots.
+(def- xav-air-neg-group-51 () -> list
+  (list
+    ;; 1033. forged ALU value spilled to [rbp-16], then destructive and/cmp tag-4 guard, reloaded into call-r
+    (xav-amir-neg "air-mir-neg-r142-spill-and-guard-forged" "xfn_r142_1" 1 t
+      (list 0 "xfn_r142_1") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 11 7 8) (list 3 5 -16 7)
+      (list 31 7 7) (list 10 7 4) (list 5 "ne" ".Lr142x") (list 2 10 5 -16) (list 2 11 10 4) (list 59 11)
+      (list 0 ".Lr142x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 1034. valid spill-then-and-guard on [rbp-16], then overwritten before reload into call-r
+    (xav-amir-neg "air-mir-neg-r142-spill-and-guard-overwrite" "xfn_r142_2" 1 t
+      (list 0 "xfn_r142_2") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7)
+      (list 31 7 7) (list 10 7 4) (list 5 "ne" ".Lr142x") (list 11 6 8) (list 3 5 -16 6) (list 2 10 5 -16)
+      (list 2 11 10 4) (list 59 11) (list 0 ".Lr142x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 1035. pre-spill [rbp-16] overwritten through an aliased pointer before reg tag-4 guard on rdi
+    (xav-amir-neg "air-mir-neg-r142-prespill-alias-clobber" "xfn_r142_3" 1 t
+      (list 0 "xfn_r142_3") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7)
+      (list 14 0 5 -16) (list 3 0 0 6) (list 4 0 7) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr142x")
+      (list 1 7 6) (list 2 10 5 -16) (list 2 11 10 4) (list 59 11) (list 0 ".Lr142x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 1036. pre-spill [rbp-16] occurs on only one CFG branch before join and reg tag-4 guard on rdi
+    (xav-amir-neg "air-mir-neg-r142-prespill-one-branch" "xfn_r142_4" 1 t
+      (list 0 "xfn_r142_4") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7) (list 10 6 0) (list 5 "e" ".Lr142j")
+      (list 3 5 -16 7) (list 0 ".Lr142j") (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr142x")
+      (list 1 7 6) (list 2 10 5 -16) (list 2 11 10 4) (list 59 11) (list 0 ".Lr142x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 1037. pre-spill [rbp-16] followed by a call (kills slot equality) before reg tag-4 guard on rdi
+    (xav-amir-neg "air-mir-neg-r142-prespill-after-call" "xfn_r142_5" 1 t
+      (list 0 "xfn_r142_5") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7)
+      (list 9 "rt_b_car") (list 1 7 0) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr142x")
+      (list 2 10 5 -16) (list 2 11 10 4) (list 59 11) (list 0 ".Lr142x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 1038. pre-spill [rbp-16] then rdi overwritten with rsi before guarding rdi (slot holds old unguarded rdi)
+    (xav-amir-neg "air-mir-neg-r142-prespill-reg-modified" "xfn_r142_6" 1 t
+      (list 0 "xfn_r142_6") (list 18 5) (list 1 5 4) (list 20 1) (list 12 4 8) (list 3 5 -16 7)
+      (list 1 7 6) (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr142x")
+      (list 2 10 5 -16) (list 2 11 10 4) (list 59 11) (list 0 ".Lr142x") (list 1 4 5) (list 19 5) (list 21))
+    ;; 1039. guarded rdi spilled to unscanned slot [rbp-24] (meta-ngc=1) across a GC call before reload
+    (xav-amir-neg "air-mir-neg-r142-guard-spill-unscanned-gc" "xfn_r142_7" 1 t
+      (list 0 "xfn_r142_7") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7) (list 12 4 16)
+      (list 14 11 7 -4) (list 13 11 7) (list 5 "ne" ".Lr142x") (list 3 5 -24 7) (list 9 "rt_b_cons")
+      (list 2 10 5 -24) (list 2 11 10 4) (list 59 11) (list 0 ".Lr142x") (list 1 4 5) (list 19 5) (list 21))))
