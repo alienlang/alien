@@ -58,10 +58,21 @@
     (if (and (fixnump n) (fx>= n 0) (fx<= n 33554432))
       (tabulate-loop f 0 n (f64-vec-make n 0.0)) (f64-vec-make 0 0.0)))
 
+  ;; Handles nonfinite and non-positive 1+x edge cases for tsa-log1p off the hot path.
+  (def- log1p-edge ((x f64) (u f64)) -> f64
+    (cond
+      ((not (f64= (f64- u u) 0.0)) (if (f64> x 0.0) x (f64/ 0.0 0.0)))
+      ((f64= u 0.0) (f64/ -1.0 0.0))
+      (t (f64/ 0.0 0.0))))
+
   ;; Stabilize log(1+x) near zero by restoring the discarded low bits of 1+x.
   (def tsa-log1p ((x f64)) -> f64
     (let ((u (f64+ 1.0 x)))
-      (if (f64= u 1.0) x (f64* (c/ctrl-fast-log u) (f64/ x (f64- u 1.0))))))
+      (cond
+        ((f64= u 1.0) x)
+        ((and (f64> u 0.0) (f64= (f64- u u) 0.0))
+         (f64* (c/ctrl-fast-log u) (f64/ x (f64- u 1.0))))
+        (t (log1p-edge x u)))))
 
   ;; Compute a column scale from the triangular factor, not from squared normal equations.
   (def- col-scale ((a f64-vec) (k i64) (j i64) (i i64) (v f64)) -> f64
@@ -283,5 +294,4 @@
     (if (and (fixnump n) (fx> n 0) (fx<= n 64) (fx= (fx* n n) (len a)) (c/ctrl-vec-finite? a))
       (match (c/chol-factor a n)
         ((r/Err _) (chol-equilibrate a n)) ((r/Ok ch) (r/Ok ch)))
-      (r/Err "tsa: invalid covariance shape or lanes")))
-)
+      (r/Err "tsa: invalid covariance shape or lanes"))))
