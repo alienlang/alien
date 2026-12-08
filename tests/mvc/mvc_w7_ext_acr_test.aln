@@ -1257,6 +1257,30 @@
           (_ nil))))
     t))
 
+;; Send `n` back-to-back calls to a single-slot MVC rate gate and count spurious denials/503s.
+(def- mvc-rl-single-slot-burst ((gate (pid app/MvcRateMsg)) (i i64) (n i64) (denied i64)) -> i64 (!io !actors !try)
+  (if (fx>= i n)
+    denied
+    (let ((res (app/mvc-rate-gate-call gate "t1" "127.0.0.1" "127.0.0.1" t "" 1 'none "/x")))
+      (mvc-rl-single-slot-burst gate (fx+ i 1) n (if (null res) denied (fx+ denied 1))))))
+
+;; Verify single-slot back-to-back burst never hits a reply-before-slot-return race (0 spurious denials in 300 calls).
+(def- test-rate-gate-single-slot-back-to-back () -> bool (!io !actors !fs-ro !try)
+  (let* ((salt "0123456789abcdef0123456789abcdef")
+         (tcfg (rlc/make-ratetablecfg 50 16 8 16 salt))
+         (cfg (mrl/make-mvcratecfg
+                (list (rlc/make-ratepolicy "p1" 500 60000 500 1 32))
+                tcfg
+                (rlc/rate-key-cfg-default)
+                (list (wrl/make-rateroute "/x" "p1" "p1"))
+                1 1 50 salt))
+         (h (match (mrl/mvc-rate-gate-start-handle cfg) ((res/Ok x) x) ((res/Err e) (error e))))
+         (denied (mvc-rl-single-slot-burst (mrl/mvc-rate-gate-pid h) 0 300 0))
+         (stopped (mrl/mvc-rate-gate-stop (mrl/mvc-rate-gate-pid h) (fx+ (net/acr-monotonic-ns) 2000000000))))
+    (chk "single-slot MVC rate-gate back-to-back burst has 0 spurious denials" (fx= denied 0))
+    (chk "single-slot MVC rate-gate stopped cleanly" stopped)
+    t))
+
 ;; Run all Wave 7 Lane C2 extension seam, pinned-write, allocator, and HTTP cache tests.
 (def main () -> i64 (!io !actors !fs !fs-ro !try)
   (test-ext-core-guards)
@@ -1270,4 +1294,5 @@
   (test-mvc-ext-and-rate-gate)
   (test-killed-caller-live-bind)
   (test-m2-m3-rate-gate-and-bind-info)
+  (test-rate-gate-single-slot-back-to-back)
   42)

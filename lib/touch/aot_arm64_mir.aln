@@ -401,9 +401,10 @@
          (em/LowOk (em/bind-lbl s1 done-lbl))
          (lower-and-loop (cdr es) env (em/emit-br-falsy s1 done-lbl) done-lbl)))))
 
+  ;; Empty `(or)` evaluates to AM_NIL (1), matching bytecode LOAD_NIL, aot_c11, and aot_wasm32.
   (def- lower-or ((es (list fe/MirExpr)) (env (list (pair str em/VarLoc))) (st em/FnEmit)) -> em/LowRes
     (cond
-      ((null es) (em/LowOk (em/emit-w st (enc/ins-movz 0 9 0))))
+      ((null es) (em/LowOk (em/emit-w st (enc/ins-movz 0 1 0))))
       ((null (cdr es)) (lower-expr (car es) env st nil))
       (t
        (let ((r1 (em/alloc-lbl st)))
