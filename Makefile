@@ -297,7 +297,7 @@ fi
 endef
 endif
 
-.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu verify-web-core verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains
+.PHONY: all check deps compiler compiler-fast tools render-src test test-mt test-lib test-lib-fast test-web test-mvc test-mvc-fast test-acr test-acr-a64 verify-acr verify-mvc verify-os verify-os-extract verify-ml crypto-extract verify-crypto-lean verify-crypto bench-acr fuzz verify examples bench update-bench-docs sync-doc-links bootstrap stage0-smoke assemble air-m2-selftest air-m3-selftest air-m4b-selftest air-m4b-jit-selftest air-m5a-selftest air-m5b-selftest air-m6-selftest air-m6-selfhost check-deps check-test-hygiene setup-deps setup-git-merge clean clean-cache test-db test-dw test-touch test-browser test-ml-cpu test-sanitizers verify-web-core verify-db verify-dw verify-touch verify-browser verify-contracts verify-domains
 
 all: build/alien-compiler tools
 ifeq ($(NO_RENDER),0)
@@ -910,6 +910,11 @@ test-browser: build/alien-compiler build/alien build/alien-run
 ML_TEST_JOBS ?= 8
 test-ml-cpu: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
+
+# Run C11 sanitizer gate (-Wall -Wextra -Werror + ASan+UBSan, trapping UBSan, and Valgrind on stage0_vm.c & AlienTouch core).
+SAN_STRICT_FLAG ?=
+test-sanitizers: build/alien-compiler build/alien build/alien-run
+	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" build/alien-run --lib-dir lib tests/run_sanitizers_test.aln $(SAN_STRICT_FLAG)
 
 # Run the opt-in ACR (Alien Concurrent Runtime) x86-64 test, fairness ablation, parity & scale suite.
 # Override ACR_STRICT_FLAG=--strict to also fail on optional host-tool sub-check skips (e.g. gdb, OpenSSL 3.5+).

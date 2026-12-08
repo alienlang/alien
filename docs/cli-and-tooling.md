@@ -774,6 +774,7 @@ All major subsystem and formal-verification runners support parallel execution a
 | `make test-touch` | `tests/touch/run_touch_tests.aln` (consolidated mobile VM/AOT/Wasm32/MVC suite) | none |
 | `make test-browser` | `tests/browser/run_browser_tests.aln` (security, corpus, fuzz, wasm32, live loopback) | none |
 | `make test-ml-cpu` | `tests/ml/run_ml_tests.aln --fast cpu` (`m0,m1a,m1b,m2b,m3a,m3b,m4`; pass `ML_TEST_ARGS=--full` for `m2a,m8` + 3-mode matrix) | `ML_TEST_JOBS=8`, `ML_TEST_ARGS='--fast\|--full --jobs N'` |
+| `make test-sanitizers` | `tests/run_sanitizers_test.aln` (`-Wall -Wextra -Werror` + ASan+UBSan, trapping UBSan, and Valgrind on `stage0_vm.c` and AlienTouch C11 core) | `SAN_STRICT_FLAG=--strict` |
 | `make verify` (`verify-{acr,ml,crypto,mvc,domains,os,os-extract}`) | Lean 4 formal proof gates (`verify-acr`, `verify-ml`, `verify-domains`, and `verify-os` run in parallel) | `VERIFY_JOBS=16` |
 
 - **`build/alien-test`**: supports `--jobs N` (`1..64`, default `16`) and `--skip-bootstrap` (omits Phase 2 Stage-2==Stage-3 rebuild with an explicit `[SKIP]` when `make compiler` already verified the fixed point).

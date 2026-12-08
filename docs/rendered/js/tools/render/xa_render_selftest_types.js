@@ -1,5 +1,5 @@
-// [Alien pure view (js) | 97 fns, 0 structs | 33 effectful]
-// effects: sys-exec=12, spawn=1
+// [Alien pure view (js) | 99 fns, 0 structs | 34 effectful]
+// effects: sys-exec=9, spawn=1
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 function cons(a, b) { return [a, b]; }
@@ -575,16 +575,16 @@ function xarStT9bTypesAllLangs(td) {
             ),
             (() => {
               const nodeb = xarWhichCached("node", td);
-              const jr = (
-                al_equal(nodeb, "")
-                  ? (() => {
-                    xarSkip("node", "t9b-types node", (td + "/x"));
-                    return [0n, "15", ""];
-                  })()
-                  : sysExec([nodeb, "-"], (js + "\n" + xarStT9bJsTail()))
+              const jsRun = xarExecExpectOk(
+                "node",
+                nodeb,
+                [nodeb, "-"],
+                (js + "\n" + xarStT9bJsTail()),
+                "15",
+                "t9b-types node",
+                (td + "/x")
               );
               const pyRun = xarStRunPy(td, "t9b-types python", py, xarStT9bPyTail(), "15");
-              const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), "15"));
               const pyChk = xarStT9bPyOk(py);
               const jsChk = xarStT9bJsOk(js);
               const tsChk = xarStT9bTsOk(ts);
@@ -665,7 +665,7 @@ function xarStT9bTypesAllLangs(td) {
                       "rs"(rsOk, rsErr),
                       "erl"(erlOk, erlErr),
                       "cpp"(cppOk, cppErr)
-                    ) + " py-run=" + xarStMTf(pyRun) + " js-run=" + (al_truthy(jsRun) ? "t" : ("nil(" + head(tail(jr)) + "|" + nth(2n, jr) + ")")) + xarStMFlags(
+                    ) + " py-run=" + xarStMTf(pyRun) + " js-run=" + xarStMTf(jsRun) + xarStMFlags(
                       "py"(pyChk),
                       "js"(jsChk),
                       "ts-c"(tsChk),
@@ -1049,16 +1049,16 @@ function xarStT9cTraitsAllLangs(td) {
           ),
           (() => {
             const nodeb = xarWhichCached("node", td);
-            const jr = (
-              al_equal(nodeb, "")
-                ? (() => {
-                  xarSkip("node", "t9c-traits node", (td + "/x"));
-                  return [0n, "8:1", ""];
-                })()
-                : sysExec([nodeb, "-"], (js + "\n" + xarStT9cJsTail()))
+            const jsRun = xarExecExpectOk(
+              "node",
+              nodeb,
+              [nodeb, "-"],
+              (js + "\n" + xarStT9cJsTail()),
+              "8:1",
+              "t9c-traits node",
+              (td + "/x")
             );
             const pyRun = xarStRunPy(td, "t9c-traits python", py, xarStT9cPyTail(), "8:1");
-            const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), "8:1"));
             const pyChk = xarStT9cPyOk(py);
             const jsChk = xarStT9cJsOk(js);
             const tsChk = xarStT9cTsOk(ts);
@@ -1369,16 +1369,16 @@ function xarStW10CCheck(td) {
             xarSafeUnlink(fe2);
             xarSafeUnlink(xarPathJoin(td, "alien_mod.beam"));
             const nodeb = xarWhichCached("node", td);
-            const jr = (
-              al_equal(nodeb, "")
-                ? (() => {
-                  xarSkip("node", "w10-c2 node", (td + "/x"));
-                  return [0n, "1120", ""];
-                })()
-                : sysExec([nodeb, "-"], (c2Js + "\nconsole.log(String(main()));\n"))
+            const jsRun = xarExecExpectOk(
+              "node",
+              nodeb,
+              [nodeb, "-"],
+              (c2Js + "\nconsole.log(String(main()));\n"),
+              "1120",
+              "w10-c2 node",
+              (td + "/x")
             );
             const pyRun = xarStRunPy(td, "w10-c2 python", c2Py, "print(main())\n", "1120");
-            const jsRun = (al_bool((head(jr) === 0n)) && al_equal(xarTrim(head(tail(jr))), "1120"));
             const c1Txt = (
               al_truthy(xarStMChk(
                 c1Go,
@@ -3076,7 +3076,21 @@ function xarStT12SymVecnRefine(td) {
   );
 }
 
-/** Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses. */
+/**
+ * Create and return a `sub` directory under the case dir so a co-scheduled multi-tool suite never collides with the
+ * sibling case's fixture files; `[SKIP]` entries still land in the enclosing `c_<idx>/skips.log`.
+ */
+/** @caps !fs */
+function xarStSubdir(td, sub) {
+  const d = (td + "/" + sub);
+  sysMkdir(d);
+  return d;
+}
+
+/**
+ * Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
+ * Cases 50 and 51 also carry the multi-tool t21c and t21b borrow suites so they run in the worker pool.
+ */
 /** @caps (!io !fs !exec !try) */
 function xarStRunOne(idx, td) {
   switch (idx) {
@@ -3278,11 +3292,15 @@ function xarStRunOne(idx, td) {
     }
     case 50n:
     {
-      return xarStSwift(td);
+      const a = xarStSwift(td);
+      const b = xarStT21c(xarStSubdir(td, "t21c"));
+      return (al_truthy(a) ? b : null);
     }
     case 51n:
     {
-      return xarStKotlin(td);
+      const a = xarStKotlin(td);
+      const b = xarStT18cBorrows(xarStSubdir(td, "t18c"));
+      return (al_truthy(a) ? b : null);
     }
     case 52n:
     {
@@ -3421,8 +3439,22 @@ function xarStCollect(i, n, td, rmap, allOk, nskip) {
 }
 
 /**
- * Orchestrate all 51 built-in `--self-test` cases (55 reported checks), report optional-tool skip counts and elapsed
- * time, clean up the temp dir, and return exit code 0 or 1.
+ * Final verdict line: `ALL PASSED` only with zero skips, `PASSED WITH N SKIP(S)` when optional tools were absent,
+ * else `FAILED`; skipped checks are never folded into the pass count.
+ */
+function xarStVerdict(allOk, nskip) {
+  if ((!al_truthy(allOk))) {
+    return "FAILED";
+  } else if ((nskip === 0n)) {
+    return "ALL PASSED";
+  } else {
+    return ("PASSED WITH " + al_str(nskip) + ((nskip === 1n) ? " SKIP" : " SKIPS"));
+  }
+}
+
+/**
+ * Orchestrate all 52 `--self-test` pool cases on 6 `--st-case` workers, merge the root and per-case skip logs,
+ * print the summary and elapsed time, clean up the temp dir, and return exit code 0 (no failures) or 1.
  */
 /** @caps (!io !fs !exec !actors !try) */
 function xarRunSelfTest() {
@@ -3434,14 +3466,12 @@ function xarRunSelfTest() {
   } else {
     const _pf = xarPreflightTd(td);
     const t0 = sysTimeNs();
-    const t18cOk = xarStT18cBorrows(td);
-    const t21cDir = (td + "/t21c");
-    const _mk21 = sysMkdir(t21cDir);
-    const t21cOk = xarStT21c(t21cDir);
     const argv0 = head(sysArgv());
     const selfExe = ((stringp(argv0) && (stringFind(argv0, "/", 0n) >= 0n)) ? argv0 : "/proc/self/exe");
     const order = [
       52n,
+      51n,
+      50n,
       15n,
       46n,
       49n,
@@ -3490,20 +3520,17 @@ function xarRunSelfTest() {
       26n,
       27n,
       5n,
-      11n,
-      50n,
-      51n
+      11n
     ];
     const pids = xarStSpawnWorkers(self(), selfExe, td, 6n, null);
     const [rem, pend, active] = xarStDispatchInit(pids, order, 0n, new Map());
     const rmap = xarStPoolLoop(rem, pend, 6n, new Map(), active);
-    const [allOk0, nskip0] = xarStCollect(1n, 52n, td, rmap, true, 0n);
+    const [allOk, nskip0] = xarStCollect(1n, 52n, td, rmap, true, 0n);
     const ms = xarFormatMs((sysTimeNs() - t0));
-    const nskip = al_wrap((nskip0 + xarSkipCount(t21cDir)));
-    const allOk = (al_truthy(allOk0) ? (al_truthy(t18cOk) ? t21cOk : null) : null);
+    const nskip = al_wrap((nskip0 + xarSkipCount(td)));
     print(("SUMMARY: " + (al_truthy(allOk) ? "all checks PASS" : "FAIL present") + "; SKIP=" + al_str(nskip) + " optional-tool checks skipped (not counted as PASS)"));
     xarRmTempDir(td);
-    print(("SELF-TEST " + (al_truthy(allOk) ? "ALL PASSED" : "FAILED") + " in " + ms + " ms"));
+    print(("SELF-TEST " + xarStVerdict(allOk, nskip) + " in " + ms + " ms"));
     if (al_truthy(allOk)) {
       return 0n;
     } else {

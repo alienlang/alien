@@ -1,7 +1,7 @@
-% [Alien pure view (erlang) | 97 fns, 0 structs | 33 effectful]
-% effects: sys-exec=12, spawn=1
+% [Alien pure view (erlang) | 99 fns, 0 structs | 34 effectful]
+% effects: sys-exec=9, spawn=1
 -module(alien_mod).
--export([xar_st_t9b_rs_src/0, xar_st_t9b_py_tail/0, xar_st_t9b_js_tail/0, xar_st_t9b_py_ok/1, xar_st_t9b_js_ok/1, xar_st_t9b_ts_ok/1, xar_st_t9b_rs_ok/2, xar_st_t9b_go_ok/1, xar_st_t9b_erl_ok/1, xar_st_t9b_cpp_ok/1, xar_st_t9b_cmp_ok/2, xar_st_t9b_ext_src/0, xar_st_t9b_ext_view/3, xar_st_t9b_ext_ok/0, xar_st_t9b_types_all_langs/1, xar_st_t9c_src/0, xar_st_t9c_py_tail/0, xar_st_t9c_js_tail/0, xar_st_t9c_py_ok/1, xar_st_t9c_js_ok/1, xar_st_t9c_ts_ok/1, xar_st_t9c_rs_ok/1, xar_st_t9c_go_ok/1, xar_st_t9c_erl_ok/1, xar_st_t9c_cpp_ok/1, xar_st_t9c_cmp_ok/2, xar_st_t9c_edge_src/0, xar_st_t9c_edge_ok/4, xar_st_t9c_edge_check/1, xar_st_t9c_traits_all_langs/1, xar_st_w10_a_src/0, xar_st_w10_b1_src/0, xar_st_w10_b2_src/0, xar_st_w10_c1_src/0, xar_st_w10_c2_src/0, xar_st_w10_c3_src/0, xar_st_w10_ab_check/1, xar_st_w10_c_check/1, xar_st_w10_render_gaps/1, xar_st_run_js/5, xar_st_run_ts/5, xar_st_run_cpp_one/5, xar_st_t10_run5/11, xar_st_t10_multi_impl_traits/1, xar_st_run_go_ex/5, xar_st_run_go/4, xar_st_t9c_same_struct/1, xar_st_t9c_mod_traits/1, xar_st_t11_run_src/0, xar_st_t11_typed_src/0, xar_st_t11_mod_src/0, xar_st_t11_col_src/0, xar_st_t11_rs_tail/0, xar_st_t11_cpp_tail/0, xar_st_run_rust/5, xar_st_go_build/3, xar_st_t11_py_ok/1, xar_st_t11_js_ok/1, xar_st_t11_ts_ok/1, xar_st_t11_rs_ok/1, xar_st_t11_go_ok/1, xar_st_t11_erl_ok/1, xar_st_t11_cpp_ok/1, xar_st_t11_cmp_ok/2, xar_st_t11_run_check/1, xar_st_t11_typed_check/1, xar_st_t11_mod_check/1, xar_st_t11_col_check/1, xar_st_t11_int_num_traits_v2/1, xar_st_t11_fix_scope_src/0, xar_st_t11_fix_mod_trait_scope/1, xar_st_t11_fix_or_src/0, xar_st_t11_fix_or_defaults/1, xar_st_t12_src/0, xar_st_t12_go_src/0, xar_st_t12_rs_tail/0, xar_st_t12_cpp_tail/0, xar_st_t12_py_ok/1, xar_st_t12_js_ok/1, xar_st_t12_ts_ok/1, xar_st_t12_rs_ok/1, xar_st_t12_go_ok/1, xar_st_t12_erl_ok/1, xar_st_t12_cpp_ok/1, xar_st_t12_cmp_ok/2, xar_st_t12_run_check/1, xar_st_t12_sym_vecn_refine/1, xar_st_run_one/2, xar_st_worker/3, xar_st_spawn_workers/5, xar_st_dispatch_init/4, xar_st_pool_loop/5, xar_strip_nl1/1, xar_st_collect/6, xar_run_self_test/0]).
+-export([xar_st_t9b_rs_src/0, xar_st_t9b_py_tail/0, xar_st_t9b_js_tail/0, xar_st_t9b_py_ok/1, xar_st_t9b_js_ok/1, xar_st_t9b_ts_ok/1, xar_st_t9b_rs_ok/2, xar_st_t9b_go_ok/1, xar_st_t9b_erl_ok/1, xar_st_t9b_cpp_ok/1, xar_st_t9b_cmp_ok/2, xar_st_t9b_ext_src/0, xar_st_t9b_ext_view/3, xar_st_t9b_ext_ok/0, xar_st_t9b_types_all_langs/1, xar_st_t9c_src/0, xar_st_t9c_py_tail/0, xar_st_t9c_js_tail/0, xar_st_t9c_py_ok/1, xar_st_t9c_js_ok/1, xar_st_t9c_ts_ok/1, xar_st_t9c_rs_ok/1, xar_st_t9c_go_ok/1, xar_st_t9c_erl_ok/1, xar_st_t9c_cpp_ok/1, xar_st_t9c_cmp_ok/2, xar_st_t9c_edge_src/0, xar_st_t9c_edge_ok/4, xar_st_t9c_edge_check/1, xar_st_t9c_traits_all_langs/1, xar_st_w10_a_src/0, xar_st_w10_b1_src/0, xar_st_w10_b2_src/0, xar_st_w10_c1_src/0, xar_st_w10_c2_src/0, xar_st_w10_c3_src/0, xar_st_w10_ab_check/1, xar_st_w10_c_check/1, xar_st_w10_render_gaps/1, xar_st_run_js/5, xar_st_run_ts/5, xar_st_run_cpp_one/5, xar_st_t10_run5/11, xar_st_t10_multi_impl_traits/1, xar_st_run_go_ex/5, xar_st_run_go/4, xar_st_t9c_same_struct/1, xar_st_t9c_mod_traits/1, xar_st_t11_run_src/0, xar_st_t11_typed_src/0, xar_st_t11_mod_src/0, xar_st_t11_col_src/0, xar_st_t11_rs_tail/0, xar_st_t11_cpp_tail/0, xar_st_run_rust/5, xar_st_go_build/3, xar_st_t11_py_ok/1, xar_st_t11_js_ok/1, xar_st_t11_ts_ok/1, xar_st_t11_rs_ok/1, xar_st_t11_go_ok/1, xar_st_t11_erl_ok/1, xar_st_t11_cpp_ok/1, xar_st_t11_cmp_ok/2, xar_st_t11_run_check/1, xar_st_t11_typed_check/1, xar_st_t11_mod_check/1, xar_st_t11_col_check/1, xar_st_t11_int_num_traits_v2/1, xar_st_t11_fix_scope_src/0, xar_st_t11_fix_mod_trait_scope/1, xar_st_t11_fix_or_src/0, xar_st_t11_fix_or_defaults/1, xar_st_t12_src/0, xar_st_t12_go_src/0, xar_st_t12_rs_tail/0, xar_st_t12_cpp_tail/0, xar_st_t12_py_ok/1, xar_st_t12_js_ok/1, xar_st_t12_ts_ok/1, xar_st_t12_rs_ok/1, xar_st_t12_go_ok/1, xar_st_t12_erl_ok/1, xar_st_t12_cpp_ok/1, xar_st_t12_cmp_ok/2, xar_st_t12_run_check/1, xar_st_t12_sym_vecn_refine/1, xar_st_subdir/2, xar_st_run_one/2, xar_st_worker/3, xar_st_spawn_workers/5, xar_st_dispatch_init/4, xar_st_pool_loop/5, xar_strip_nl1/1, xar_st_collect/6, xar_st_verdict/2, xar_run_self_test/0]).
 
 %% Type-only Wave-T9B source whose Rust view is self-contained, so `rustc` type-checks the erased
 %% effect parameters and the `[T; N]` length-indexed arrays for real.
@@ -483,14 +483,16 @@ xar_st_t9b_types_all_langs(Td) ->
                             (ts_ok('ts-err', "t9b_typing.ts", ts, "ts"))(go_ok('go-err', "t9b_typing.go", 'go-out', "go"), rs_ok('rs-err', "t9b_typing.rs", RsLive, "rust"), erl_ok('erl-err', "alien_mod.erl", 'erl-out', "erl"), cpp_ok('cpp-err', "t9b_cpp.cpp", CppOut, "cpp")),
                             begin
                                 Nodeb = xar_which_cached("node", Td),
-                                Jr = case (Nodeb =:= "") of
-                                    true ->
-                                        xar_skip("node", "t9b-types node", (Td ++ "/x")),
-                                        [0, "15", ""];
-                                    false -> sys_exec([Nodeb, "-"], (js ++ "\n" ++ xar_st_t9b_js_tail()))
-                                end,
+                                JsRun = xar_exec_expect_ok(
+                                    "node",
+                                    Nodeb,
+                                    [Nodeb, "-"],
+                                    (js ++ "\n" ++ xar_st_t9b_js_tail()),
+                                    "15",
+                                    "t9b-types node",
+                                    (Td ++ "/x")
+                                ),
                                 PyRun = xar_st_run_py(Td, "t9b-types python", py, xar_st_t9b_py_tail(), "15"),
-                                JsRun = ((al_car(Jr) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr))) =:= "15")),
                                 PyChk = xar_st_t9b_py_ok(py),
                                 JsChk = xar_st_t9b_js_ok(js),
                                 TsChk = xar_st_t9b_ts_ok(ts),
@@ -579,10 +581,7 @@ xar_st_t9b_types_all_langs(Td) ->
                                         ("rs")('rs-ok', 'rs-err'),
                                         ("erl")('erl-ok', 'erl-err'),
                                         ("cpp")('cpp-ok', 'cpp-err')
-                                    ) ++ " py-run=" ++ xar_st_m_tf(PyRun) ++ " js-run=" ++ case al_truthy(JsRun) of
-                                        true -> "t";
-                                        false -> ("nil(" ++ al_car(al_cdr(Jr)) ++ "|" ++ al_nth(2, Jr) ++ ")")
-                                    end ++ xar_st_m_flags(
+                                    ) ++ " py-run=" ++ xar_st_m_tf(PyRun) ++ " js-run=" ++ xar_st_m_tf(JsRun) ++ xar_st_m_flags(
                                         ("py")(PyChk),
                                         ("js")(JsChk),
                                         ("ts-c")(TsChk),
@@ -924,14 +923,16 @@ xar_st_t9c_traits_all_langs(Td) ->
                         (ts_ok('ts-err', "t9c_traits.ts", ts, "ts"))(go_ok('go-err', "t9c_traits.go", 'go-out', "go"), rs_ok('rs-err', "t9c_traits.rs", rs, "rust"), erl_ok('erl-err', "alien_mod.erl", 'erl-out', "erl"), cpp_ok('cpp-err', "t9c_cpp.cpp", 'cpp-out', "cpp")),
                         begin
                             Nodeb = xar_which_cached("node", Td),
-                            Jr = case (Nodeb =:= "") of
-                                true ->
-                                    xar_skip("node", "t9c-traits node", (Td ++ "/x")),
-                                    [0, "8:1", ""];
-                                false -> sys_exec([Nodeb, "-"], (js ++ "\n" ++ xar_st_t9c_js_tail()))
-                            end,
+                            JsRun = xar_exec_expect_ok(
+                                "node",
+                                Nodeb,
+                                [Nodeb, "-"],
+                                (js ++ "\n" ++ xar_st_t9c_js_tail()),
+                                "8:1",
+                                "t9c-traits node",
+                                (Td ++ "/x")
+                            ),
                             PyRun = xar_st_run_py(Td, "t9c-traits python", py, xar_st_t9c_py_tail(), "8:1"),
-                            JsRun = ((al_car(Jr) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr))) =:= "8:1")),
                             PyChk = xar_st_t9c_py_ok(py),
                             JsChk = xar_st_t9c_js_ok(js),
                             TsChk = xar_st_t9c_ts_ok(ts),
@@ -1232,14 +1233,16 @@ xar_st_w10_c_check(Td) ->
                             xar_safe_unlink(Fe2),
                             xar_safe_unlink(xar_path_join(Td, "alien_mod.beam")),
                             Nodeb = xar_which_cached("node", Td),
-                            Jr = case (Nodeb =:= "") of
-                                true ->
-                                    xar_skip("node", "w10-c2 node", (Td ++ "/x")),
-                                    [0, "1120", ""];
-                                false -> sys_exec([Nodeb, "-"], ('c2-js' ++ "\nconsole.log(String(main()));\n"))
-                            end,
+                            JsRun = xar_exec_expect_ok(
+                                "node",
+                                Nodeb,
+                                [Nodeb, "-"],
+                                ('c2-js' ++ "\nconsole.log(String(main()));\n"),
+                                "1120",
+                                "w10-c2 node",
+                                (Td ++ "/x")
+                            ),
                             PyRun = xar_st_run_py(Td, "w10-c2 python", 'c2-py', "print(main())\n", "1120"),
-                            JsRun = ((al_car(Jr) =:= 0) andalso (xar_trim(al_car(al_cdr(Jr))) =:= "1120")),
                             C1Txt = case al_truthy(xar_st_m_chk(
                                 'c1-go',
                                 a__has(
@@ -3202,7 +3205,16 @@ xar_st_t12_sym_vecn_refine(Td) ->
         end
     ).
 
+%% Create and return a `sub` directory under the case dir so a co-scheduled multi-tool suite never collides with the
+%% sibling case's fixture files; `[SKIP]` entries still land in the enclosing `c_<idx>/skips.log`.
+% !caps: !fs
+xar_st_subdir(Td, Sub) ->
+    D = (Td ++ "/" ++ Sub),
+    sys_mkdir(D),
+    D.
+
 %% Dispatch one numbered self-test case (1..52) in an isolated temp directory for `--st-case` worker subprocesses.
+%% Cases 50 and 51 also carry the multi-tool t21c and t21b borrow suites so they run in the worker pool.
 % !caps: (!io !fs !exec !try)
 xar_st_run_one(Idx, Td) ->
     case Idx of
@@ -3255,8 +3267,12 @@ xar_st_run_one(Idx, Td) ->
         47 -> xar_st_t11_fix_mod_trait_scope(Td);
         48 -> xar_st_t11_fix_or_defaults(Td);
         49 -> xar_st_t12_sym_vecn_refine(Td);
-        50 -> xar_st_swift(Td);
-        51 -> xar_st_kotlin(Td);
+        50 -> A = xar_st_swift(Td),
+        B = xar_st_t21c(xar_st_subdir(Td, "t21c")),
+        case al_truthy(A) of true -> B; false -> nil end;
+        51 -> A_1 = xar_st_kotlin(Td),
+        B_1 = xar_st_t18c_borrows(xar_st_subdir(Td, "t18c")),
+        case al_truthy(A_1) of true -> B_1; false -> nil end;
         52 -> xar_st_t18(Td);
         _ -> nil
     end.
@@ -3402,8 +3418,22 @@ xar_st_collect(I, N, Td, Rmap, AllOk, Nskip) ->
             end
     end.
 
-%% Orchestrate all 51 built-in `--self-test` cases (55 reported checks), report optional-tool skip counts and elapsed
-%% time, clean up the temp dir, and return exit code 0 or 1.
+%% Final verdict line: `ALL PASSED` only with zero skips, `PASSED WITH N SKIP(S)` when optional tools were absent,
+%% else `FAILED`; skipped checks are never folded into the pass count.
+xar_st_verdict(AllOk, Nskip) ->
+    case (not al_truthy(AllOk)) of
+        true -> "FAILED";
+        false -> case (Nskip =:= 0) of
+            true -> "ALL PASSED";
+            false -> ("PASSED WITH " ++ al_str(Nskip) ++ case (Nskip =:= 1) of
+    true -> " SKIP";
+    false -> " SKIPS"
+end)
+        end
+    end.
+
+%% Orchestrate all 52 `--self-test` pool cases on 6 `--st-case` workers, merge the root and per-case skip logs,
+%% print the summary and elapsed time, clean up the temp dir, and return exit code 0 (no failures) or 1.
 % !caps: (!io !fs !exec !actors !try)
 xar_run_self_test() ->
     Td = xar_make_temp_dir(),
@@ -3415,10 +3445,6 @@ xar_run_self_test() ->
         false ->
             _Pf = xar_preflight_td(Td),
             T0 = sys_time_ns(),
-            T18cOk = xar_st_t18c_borrows(Td),
-            T21cDir = (Td ++ "/t21c"),
-            _Mk21 = sys_mkdir(T21cDir),
-            T21cOk = xar_st_t21c(T21cDir),
             Argv0 = al_car(sys_argv()),
             SelfExe = case (is_list(Argv0) andalso (string_find(Argv0, "/", 0) >= 0)) of
                 true -> Argv0;
@@ -3426,6 +3452,8 @@ xar_run_self_test() ->
             end,
             Order = [
                 52,
+                51,
+                50,
                 15,
                 46,
                 49,
@@ -3474,21 +3502,14 @@ xar_run_self_test() ->
                 26,
                 27,
                 5,
-                11,
-                50,
-                51
+                11
             ],
             Pids = xar_st_spawn_workers(self(), SelfExe, Td, 6, nil),
             {values, Rem, Pend, Active} = xar_st_dispatch_init(Pids, Order, 0, #{}),
             Rmap = xar_st_pool_loop(Rem, Pend, 6, #{}, Active),
-            {values, AllOk0, Nskip0} = xar_st_collect(1, 52, Td, Rmap, true, 0),
+            {values, AllOk, Nskip0} = xar_st_collect(1, 52, Td, Rmap, true, 0),
             Ms = xar_format_ms((sys_time_ns() - T0)),
-            Nskip = al_wrap((Nskip0 + xar_skip_count(T21cDir))),
-            AllOk = case al_truthy(AllOk0) of
-                true ->
-                    case al_truthy(T18cOk) of true -> T21cOk; false -> nil end;
-                false -> nil
-            end,
+            Nskip = al_wrap((Nskip0 + xar_skip_count(Td))),
             print(
                 ("SUMMARY: " ++ case al_truthy(AllOk) of
                     true -> "all checks PASS";
@@ -3496,12 +3517,7 @@ xar_run_self_test() ->
                 end ++ "; SKIP=" ++ al_str(Nskip) ++ " optional-tool checks skipped (not counted as PASS)")
             ),
             xar_rm_temp_dir(Td),
-            print(
-                ("SELF-TEST " ++ case al_truthy(AllOk) of
-                    true -> "ALL PASSED";
-                    false -> "FAILED"
-                end ++ " in " ++ Ms ++ " ms")
-            ),
+            print(("SELF-TEST " ++ xar_st_verdict(AllOk, Nskip) ++ " in " ++ Ms ++ " ms")),
             case al_truthy(AllOk) of
                 true -> 0;
                 false -> 1
