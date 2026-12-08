@@ -585,7 +585,27 @@ pub fn xa_air_rt_w1d_sha256_block_routine() -> Val {
                                 ]
                             ]
                         ]
-                    ]
+                    ],
+                    vec![
+                        sym("let"),
+                        vec![
+                            vec![sym("wbase"), sym("i64"), vec![sym("ptr->i64"), sym("wbuf")]],
+                            vec![sym("wi"), sym("i64"), 0]
+                        ],
+                        vec![
+                            sym("while"),
+                            vec![sym("<"), sym("wi"), 264],
+                            vec![
+                                sym("store-rel"),
+                                sym("i64"),
+                                vec![sym("i64->ptr"), vec![sym("+"), sym("wbase"), sym("wi")]],
+                                0,
+                                0
+                            ],
+                            vec![sym("set!"), sym("wi"), vec![sym("+"), sym("wi"), 8]]
+                        ]
+                    ],
+                    vec![sym("fence")]
                 ]
             ]
         ]
