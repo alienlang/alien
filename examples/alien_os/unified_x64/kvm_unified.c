@@ -39,7 +39,10 @@ struct hvm_memmap_entry {
 };
 typedef struct {
     int cpus, pin[MAX_CPUS], net_echo, timeout, quiet, blk_delay_ms;
-    const char *kernel, *disk, *script_path, *script_text;
+    const char *kernel, *disk, *script_path, *script_text, *scanout_ppm;
+    uint16_t inp_type, inp_code;
+    uint32_t inp_val;
+    int has_inp_ev;
 } Opts;
 typedef struct {
     pthread_mutex_t lock;
@@ -76,12 +79,28 @@ typedef struct {
     uint8_t pend[2048];
     uint64_t tx, rx, drops;
 } Net;
+typedef struct {
+    Vdev dev;
+    uint64_t res_pa[4];
+    uint32_t res_len[4], res_w[4], res_h[4], scanout_res;
+    uint32_t scanout[VGPU_W * VGPU_H];
+    uint64_t flushes;
+} Gpu;
+typedef struct {
+    Vdev dev;
+    uint16_t ev_type, ev_code;
+    uint32_t ev_val;
+    int pending;
+    uint64_t delivered;
+} Inp;
 
 static Vm vm;
 static Com1 com1;
 static Opts opt;
 static Blk blk;
 static Net net;
+static Gpu gpu;
+static Inp inp;
 static atomic_ullong echoed;
 
 static void on_kick(int sig) { (void)sig; }
@@ -452,6 +471,153 @@ static void *echo_thread(void *arg) {
     }
     return NULL;
 }
+static void gpu_write_ppm(const char *path, const uint32_t *px) {
+    FILE *f = fopen(path, "wb");
+    if (!f) return;
+    fprintf(f, "P6\n%u %u\n255\n", VGPU_W, VGPU_H);
+    for (uint32_t i = 0; i < VGPU_W * VGPU_H; ++i) {
+        uint8_t rgb[3] = {(uint8_t)(px[i] >> 16), (uint8_t)(px[i] >> 8), (uint8_t)(px[i])};
+        fwrite(rgb, 1, 3, f);
+    }
+    fclose(f);
+}
+
+static void gpu_notify(Vdev *v, unsigned qi) {
+    Gpu *g = (Gpu *)v;
+    if (qi != 0) return;
+    Vq *q = &v->q[0];
+    int head, done = 0;
+    while ((head = vd_pop(v, q)) >= 0) {
+        uint64_t ca, ra;
+        uint32_t cl, rl;
+        uint16_t cf, cn, rf, rn;
+        if (vd_desc(v, q, (uint32_t)head, &ca, &cl, &cf, &cn) != 0 || !(cf & VD_DESC_NEXT) || (cf & VD_DESC_WRITE) ||
+            vd_desc(v, q, cn, &ra, &rl, &rf, &rn) != 0 || (rf & VD_DESC_NEXT) || !(rf & VD_DESC_WRITE) ||
+            cl < 24 || rl < 24) {
+            vd_fail(v, "bad virtio-gpu descriptor chain");
+            return;
+        }
+        uint8_t *cmd = vd_gpa(v, ca, cl), *resp = vd_gpa(v, ra, rl);
+        if (!cmd || !resp) {
+            vd_fail(v, "virtio-gpu descriptor out of DMA aperture");
+            return;
+        }
+        memset(resp, 0, rl);
+        uint32_t ty = 0, rtype = VGPU_RESP_OK_NODATA, used = 24;
+        memcpy(&ty, cmd, 4);
+        if (ty == VGPU_CMD_GET_DISPLAY_INFO) {
+            /* Standard virtio_gpu_resp_display_info = 24-byte header + 16 x 24-byte pmodes = 408 bytes. */
+            if (rl >= 408) {
+                rtype = VGPU_RESP_OK_DISPLAY_INFO;
+                uint32_t w = VGPU_W, h = VGPU_H, en = 1;
+                memcpy(resp + 32, &w, 4);
+                memcpy(resp + 36, &h, 4);
+                memcpy(resp + 40, &en, 4);
+                used = 408;
+            } else {
+                rtype = VGPU_RESP_ERR_INVALID_PARAMETER;
+            }
+        } else if (ty == VGPU_CMD_RESOURCE_CREATE_2D && cl >= 40) {
+            uint32_t rid, w, h;
+            memcpy(&rid, cmd + 24, 4);
+            memcpy(&w, cmd + 32, 4);
+            memcpy(&h, cmd + 36, 4);
+            if (rid >= 1 && rid < 4 && w <= VGPU_W && h <= VGPU_H) {
+                g->res_w[rid] = w;
+                g->res_h[rid] = h;
+            } else rtype = VGPU_RESP_ERR_INVALID_PARAMETER;
+        } else if (ty == VGPU_CMD_RESOURCE_ATTACH_BACKING && cl >= 48) {
+            uint32_t rid, nent, blen;
+            uint64_t bpa;
+            memcpy(&rid, cmd + 24, 4);
+            memcpy(&nent, cmd + 28, 4);
+            memcpy(&bpa, cmd + 32, 8);
+            memcpy(&blen, cmd + 40, 4);
+            if (rid >= 1 && rid < 4 && nent == 1 && vd_gpa(v, bpa, blen)) {
+                g->res_pa[rid] = bpa;
+                g->res_len[rid] = blen;
+            } else rtype = VGPU_RESP_ERR_INVALID_PARAMETER;
+        } else if (ty == VGPU_CMD_SET_SCANOUT && cl >= 48) {
+            uint32_t rid;
+            memcpy(&rid, cmd + 44, 4);
+            if (rid < 4) g->scanout_res = rid;
+            else rtype = VGPU_RESP_ERR_INVALID_PARAMETER;
+        } else if (ty == VGPU_CMD_TRANSFER_TO_HOST_2D && cl >= 56) {
+            uint32_t rx, ry, rw, rh, rid;
+            memcpy(&rx, cmd + 24, 4);
+            memcpy(&ry, cmd + 28, 4);
+            memcpy(&rw, cmd + 32, 4);
+            memcpy(&rh, cmd + 36, 4);
+            memcpy(&rid, cmd + 48, 4);
+            uint64_t need = (rid >= 1 && rid < 4) ? (uint64_t)g->res_w[rid] * g->res_h[rid] * 4ull : 0ull;
+            uint8_t *src = (rid >= 1 && rid < 4 && need > 0 && g->res_pa[rid] && g->res_len[rid] >= need)
+                               ? vd_gpa(v, g->res_pa[rid], need)
+                               : NULL;
+            if (!src || rw == 0 || rh == 0 || rx >= g->res_w[rid] || rw > g->res_w[rid] - rx ||
+                ry >= g->res_h[rid] || rh > g->res_h[rid] - ry) {
+                rtype = VGPU_RESP_ERR_INVALID_PARAMETER;
+            } else if (rid == VGPU_RES_CLIENT) {
+                /* Enforce kernel overlay isolation: client resource may never overwrite rows >= VGPU_CLIENT_H. */
+                uint32_t max_y = ry + rh > VGPU_CLIENT_H ? VGPU_CLIENT_H : ry + rh;
+                for (uint32_t y = ry; y < max_y; ++y)
+                    memcpy(g->scanout + y * VGPU_W + rx, src + (y * g->res_w[rid] + rx) * 4, rw * 4);
+            } else if (rid == VGPU_RES_OVERLAY) {
+                uint32_t max_y = ry + rh > VGPU_OVL_H ? VGPU_OVL_H : ry + rh;
+                for (uint32_t y = ry; y < max_y; ++y)
+                    memcpy(g->scanout + (VGPU_CLIENT_H + y) * VGPU_W + rx, src + (y * g->res_w[rid] + rx) * 4, rw * 4);
+            }
+        } else if (ty == VGPU_CMD_RESOURCE_FLUSH && cl >= 48) {
+            ++g->flushes;
+            if (opt.scanout_ppm) gpu_write_ppm(opt.scanout_ppm, g->scanout);
+        } else {
+            rtype = VGPU_RESP_ERR_INVALID_PARAMETER;
+        }
+        memcpy(resp, &rtype, 4);
+        vd_push_used(v, q, (uint32_t)head, used);
+        ++v->requests;
+        ++done;
+    }
+    if (done) vd_interrupt(v);
+}
+
+static void gpu_reset(Vdev *v) {
+    Gpu *g = (Gpu *)v;
+    memset(g->res_pa, 0, sizeof g->res_pa);
+    memset(g->res_len, 0, sizeof g->res_len);
+    memset(g->res_w, 0, sizeof g->res_w);
+    memset(g->res_h, 0, sizeof g->res_h);
+    g->scanout_res = 0;
+    memset(g->scanout, 0, sizeof g->scanout);
+}
+
+static void inp_deliver(Inp *in) {
+    if (!in->pending || !vd_live(&in->dev, 0)) return;
+    Vq *q = &in->dev.q[0];
+    int head = vd_pop(&in->dev, q);
+    if (head < 0) return;
+    uint64_t a;
+    uint32_t l;
+    uint16_t fl, nx;
+    uint8_t *dst = NULL;
+    if (vd_desc(&in->dev, q, (uint32_t)head, &a, &l, &fl, &nx) == 0 && fl == VD_DESC_WRITE && l >= 8)
+        dst = vd_gpa(&in->dev, a, 8);
+    if (!dst) {
+        vd_fail(&in->dev, "bad virtio-input descriptor");
+        return;
+    }
+    memcpy(dst, &in->ev_type, 2);
+    memcpy(dst + 2, &in->ev_code, 2);
+    memcpy(dst + 4, &in->ev_val, 4);
+    in->pending = 0;
+    ++in->delivered;
+    vd_push_used(&in->dev, q, (uint32_t)head, 8);
+    vd_interrupt(&in->dev);
+}
+static void inp_notify(Vdev *v, unsigned qi) {
+    if (qi == 0) inp_deliver((Inp *)v);
+}
+static void inp_reset(Vdev *v) { ((Inp *)v)->pending = 1; }
+
 static void vdev_setup(Vdev *v, const char *name, uint32_t id, uint32_t nq, int gsi) {
     pthread_mutex_init(&v->lock, NULL);
     v->name = name;
@@ -512,10 +678,12 @@ static int handle_io(int i) {
 static int handle_mmio(int i) {
     struct kvm_run *run = vm.run[i];
     uint64_t a = run->mmio.phys_addr;
-    Vdev *v = a >= G_VBLK_MMIO && a < G_VBLK_MMIO + G_VDEV_MMIO_SIZE ? &blk.dev
-              : a >= G_VNET_MMIO && a < G_VNET_MMIO + G_VDEV_MMIO_SIZE ? &net.dev
-                                                                          : NULL;
-    uint64_t base = v == &blk.dev ? G_VBLK_MMIO : G_VNET_MMIO;
+    Vdev *v = NULL;
+    uint64_t base = 0;
+    if (a >= G_VBLK_MMIO && a < G_VBLK_MMIO + G_VDEV_MMIO_SIZE) { v = &blk.dev; base = G_VBLK_MMIO; }
+    else if (a >= G_VNET_MMIO && a < G_VNET_MMIO + G_VDEV_MMIO_SIZE) { v = &net.dev; base = G_VNET_MMIO; }
+    else if (a >= G_VGPU_MMIO && a < G_VGPU_MMIO + G_VDEV_MMIO_SIZE) { v = &gpu.dev; base = G_VGPU_MMIO; }
+    else if (a >= G_VINP_MMIO && a < G_VINP_MMIO + G_VDEV_MMIO_SIZE) { v = &inp.dev; base = G_VINP_MMIO; }
     if (v && v->device_id && vd_mmio(v, a - base, run->mmio.is_write, run->mmio.data, run->mmio.len) == 0) return 0;
     if (v && !v->device_id && !run->mmio.is_write) { /* absent device: reads as zero */
         memset(run->mmio.data, 0, sizeof run->mmio.data);
@@ -686,7 +854,16 @@ static void parse_args(int argc, char **argv) {
         else if (!strcmp(a, "--script-text")) opt.script_text = v, ++i;
         else if (!strcmp(a, "--timeout")) opt.timeout = atoi(v), ++i;
         else if (!strcmp(a, "--blk-delay-ms")) opt.blk_delay_ms = atoi(v), ++i;
-        else if (!strcmp(a, "--pin")) {
+        else if (!strcmp(a, "--scanout-ppm")) opt.scanout_ppm = v, ++i;
+        else if (!strcmp(a, "--input-event")) {
+            unsigned et = 1, ec = 28, ev = 1;
+            if (sscanf(v, "%u:%u:%u", &et, &ec, &ev) != 3) usage();
+            opt.inp_type = (uint16_t)et;
+            opt.inp_code = (uint16_t)ec;
+            opt.inp_val = ev;
+            opt.has_inp_ev = 1;
+            ++i;
+        } else if (!strcmp(a, "--pin")) {
             const char *s = v;
             for (int k = 0; k < MAX_CPUS && *s; ++k) {
                 opt.pin[k] = atoi(s);
@@ -717,6 +894,16 @@ static int devices_create(int sv[2]) {
     memcpy(net.dev.config, mac, 6);
     net.dev.notify = net_notify;
     net.dev.reset = net_reset;
+    vdev_setup(&gpu.dev, "virtio-gpu", 16, 1, GSI_GPU);
+    gpu.dev.notify = gpu_notify;
+    gpu.dev.reset = gpu_reset;
+    vdev_setup(&inp.dev, "virtio-input", 18, 1, GSI_INP);
+    inp.ev_type = opt.has_inp_ev ? opt.inp_type : 1u;
+    inp.ev_code = opt.has_inp_ev ? opt.inp_code : 28u;
+    inp.ev_val = opt.has_inp_ev ? opt.inp_val : 1u;
+    inp.pending = 1;
+    inp.dev.notify = inp_notify;
+    inp.dev.reset = inp_reset;
     return 0;
 }
 
@@ -755,6 +942,8 @@ int main(int argc, char **argv) {
         usleep(2000);
         if (atomic_load(&blk.dev.broken)) vm_finish(1, blk.dev.err);
         if (atomic_load(&net.dev.broken)) vm_finish(1, net.dev.err);
+        if (atomic_load(&gpu.dev.broken)) vm_finish(1, gpu.dev.err);
+        if (atomic_load(&inp.dev.broken)) vm_finish(1, inp.dev.err);
         if (now_ns() - t0 > (uint64_t)opt.timeout * 1000000000ull) vm_finish(1, "timeout");
     }
     for (int i = 0; i < vm.ncpu; ++i) pthread_join(vm.thread[i], NULL);
