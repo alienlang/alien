@@ -115,10 +115,12 @@
 (def- some-glob ((p str) (ns (list any))) -> str
   (cond ((null ns) "") ((glob p (car ns)) (car ns)) (t (some-glob p (cdr ns)))))
 
-;; Module prefixes (before the last "/") of names, deduplicated in first-seen order.
+;; Module prefixes (before the last "/", stripping compiler __air_lam_ lambda-lift prefix) of names, deduplicated in first-seen order.
 (def- modules-of ((ns (list any)) (seen (map str bool)) (acc (list any))) -> (list any)
   (if (null ns) (reverse acc)
-    (let* ((nm (car ns)) (slash (s/last-index-of nm "/")) (m (if (fx> slash 0) (sub nm 0 slash) "")))
+    (let* ((nm (car ns)) (slash (s/last-index-of nm "/"))
+           (m0 (if (fx> slash 0) (sub nm 0 slash) ""))
+           (m (if (s/starts-with m0 "__air_lam_") (sub m0 10 (len m0)) m0)))
       (if (or (equal m "") (has seen m)) (modules-of (cdr ns) seen acc) (modules-of (cdr ns) (put seen m t) (cons m acc))))))
 
 ;; ---------------------------------------------------------------------------
