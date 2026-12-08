@@ -4,7 +4,7 @@ This native, zero-WebView AlienTouch example adopts Wave 13B/13D Layout Engine v
 
 The standalone app uses the checked AlienTouch DSL and requires no capabilities. Separately, [`browser-shell-to-touch-vnode`](../../../lib/browser/touch_bridge.aln) and [`browser-shell-to-touch-vnode-v10`](../../../lib/browser/touch_bridge.aln) project a live `BrowserShell` into native AlienTouch nodes (`--caps none --strict-types`). The V10 bridge renders the multi-tab strip, URL/omni bar, AlienOS Shield badge (`AOSN1 + AOSD1`, TLS 1.3 + Zstd/Brotli), audio/PDF indicator pill, Find bar, and clamped scrollable page body, enforcing fail-closed tab bounds (`vs/sec-tab-slot-ok`) and `os_ui_access` sub-surface confinement (`KIND-SUB`, `LAYER-APP`, `c_in_mask = 0`) before any active-tab access.
 
-The Shield's verification badges refer to the V10 AlienBrowser formal verification and security target (**386** public Lean 4 theorems and **603** security assertions across the V10 suite; see [Lean 4 verification inventory](../../../docs/verification-and-security.md#complete-lean-4-verification-inventory)), not to proofs of the native hosts or this standalone demo.
+The Shield's verification badges refer to the V10 AlienBrowser formal verification and security target (**386** public Lean 4 theorems and **605** security assertions across the V10 suite; see [Lean 4 verification inventory](../../../docs/verification-and-security.md#complete-lean-4-verification-inventory)), not to proofs of the native hosts or this standalone demo.
 
 ## Build all targets (AMBC, AOT C11, `--aot-only`, Direct ARM64)
 
@@ -199,4 +199,4 @@ build/alien --lib-dir lib -O1 --file tests/browser/test_browser_security.aln --b
 "$scratch/browser_security" --call main
 ```
 
-Expect `[PASS]` and a printed return value of `0` for each native test. The full V10 security suite passes **603/603 assertions**, and `touch_browser_demo` passed all AML-to-AlienTouch lowering, grid, dispatch, and A11y checks.
+Expect `[PASS]` and a printed return value of `0` for each native test. The full V10 security suite passes **605/605 assertions**, and `touch_browser_demo` passed all AML-to-AlienTouch lowering, grid, dispatch, and A11y checks.
