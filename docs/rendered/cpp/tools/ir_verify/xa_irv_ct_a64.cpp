@@ -1091,7 +1091,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
   const auto a = xca_rz(st, rn);
   const auto b = xca_rz(st, rm);
   const auto acc = al_if((al_eq(op, al_sym("madd")) || al_eq(op, al_sym("msub"))), [&]() { return xca_rz(st, al_nth(int64_t{4}, ins)); }, [&]() { return nullptr; });
-  const auto div = (al_eq(op, al_sym("sdiv")) || al_eq(op, al_sym("udiv")));
+  const auto div = (al_eq(op, al_sym("sdiv")) || al_eq(op, al_sym("udiv")) || al_eq(op, al_sym("udiv32")));
   const auto vsh = (al_eq(op, al_sym("lslv")) ||
     al_eq(op, al_sym("lsrv")) ||
     al_eq(op, al_sym("asrv")) ||
@@ -1129,7 +1129,9 @@ template <typename M> inline auto al_map_keys(const M& m) {
         a,
         (xct_ko(b) & (al_eq(op, al_sym("rorv32")) ? int64_t{31} : int64_t{63}))
       );
-    } else if (al_eq(op, al_sym("rorv32")) || al_truthy(xav_str_starts_with_p(al_str(op), "crc32c"))) {
+    } else if (al_eq(op, al_sym("udiv32")) ||
+      al_eq(op, al_sym("rorv32")) ||
+      al_truthy(xav_str_starts_with_p(al_str(op), "crc32c"))) {
       return xct_zext(xct_data(al_list(a, b)), int64_t{32});
     } else {
       return xct_data(al_list(a, b));
@@ -2243,7 +2245,7 @@ template <typename M> inline auto al_map_keys(const M& m) {
 /// Multiply/divide/variable-shift/CRC mnemonics handled by xca-step-mul.
 [[nodiscard]] bool xca_mul_op_p(auto op) {
   const auto xar_case_k = op;
-  if (al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("madd")) || al_equal(xar_case_k, al_sym("msub")) || al_equal(xar_case_k, al_sym("smulh")) || al_equal(xar_case_k, al_sym("umulh")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("lslv")) || al_equal(xar_case_k, al_sym("lsrv")) || al_equal(xar_case_k, al_sym("asrv")) || al_equal(xar_case_k, al_sym("rorv")) || al_equal(xar_case_k, al_sym("rorv32")) || al_equal(xar_case_k, al_sym("crc32cb")) || al_equal(xar_case_k, al_sym("crc32ch")) || al_equal(xar_case_k, al_sym("crc32cw")) || al_equal(xar_case_k, al_sym("crc32cx"))) {
+  if (al_equal(xar_case_k, al_sym("mul")) || al_equal(xar_case_k, al_sym("madd")) || al_equal(xar_case_k, al_sym("msub")) || al_equal(xar_case_k, al_sym("smulh")) || al_equal(xar_case_k, al_sym("umulh")) || al_equal(xar_case_k, al_sym("sdiv")) || al_equal(xar_case_k, al_sym("udiv")) || al_equal(xar_case_k, al_sym("udiv32")) || al_equal(xar_case_k, al_sym("lslv")) || al_equal(xar_case_k, al_sym("lsrv")) || al_equal(xar_case_k, al_sym("asrv")) || al_equal(xar_case_k, al_sym("rorv")) || al_equal(xar_case_k, al_sym("rorv32")) || al_equal(xar_case_k, al_sym("crc32cb")) || al_equal(xar_case_k, al_sym("crc32ch")) || al_equal(xar_case_k, al_sym("crc32cw")) || al_equal(xar_case_k, al_sym("crc32cx"))) {
     return true;
   } else {
     return false;
