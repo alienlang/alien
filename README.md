@@ -339,7 +339,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 73 modules, 46,997 LOC)** scales from a zero-runtime embedded library (**89.75 KiB** gzip lite `wasm32`, or **191.0 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 74 modules, 47,076 LOC)** scales from a zero-runtime embedded library (**89.75 KiB** gzip lite `wasm32`, or **191.0 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
@@ -360,7 +360,7 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
   - Copy-on-write `branch` forks with time travel and 3-way merge, plus encrypted backups (ChaCha20-Poly1305 or AES-256-GCM-SIV, **~150 MB/s**).
   - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN indexing, and live push streams (**1.53x-2.40x** PostgreSQL `LISTEN/NOTIFY`).
 - **Built for anything from mobile apps to web-scale services:**
-  - **Mobile & browser core:** **25-module** lite profile (**89.75 KiB** gzip `wasm32`, zero JS glue; **191.0 KiB** gzip arm64 C-ABI) with crash-safe browser Wasm WAL persistence.
+  - **Mobile & browser core:** **26-module** lite profile (**89.75 KiB** gzip `wasm32`, zero JS glue; **191.0 KiB** gzip arm64 C-ABI) with crash-safe browser Wasm WAL persistence.
   - **Opt-in extensions:** **48** modular extensions (`embed_wasm_wal`, `wasm_release`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_join`, `acr_dist_stream`, `ai_memory`, `jsonb_gin`, `aql_multi`).
   - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, distributed AQL (**10.2x-15.2x** on 8 shards), distributed joins, and live change streams.
 

@@ -153,7 +153,7 @@
   (list "db.types" "db.btree" "db.cidx" "db.store" "db.dense"
         "db.dsl" "db.ssi" "db.wal" "db.storage" "db.pager"
         "db.pager_wb" "db.pager_gap" "db.pager_inline" "db.pager_mmap" "db.pager_schema" "db.wal_fast" "db.aql" "db.aql_opt"
-        "db.pitr" "db.embed_c" "db.embed_reactive"
+        "db.pitr" "db.embed_c" "db.embed_reactive" "db.embed_reactive_core"
         "db.embed_wasm_accounts" "db.embed_lite_wasm" "db.embed_lite_c" "db.acr_alnr_srv"))
 
 ;; True when string list xs contains target.
