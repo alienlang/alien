@@ -5035,7 +5035,7 @@ func xaAirRtPalVdsoResolver() any {
 	}
 }
 
-// Emit stock clock dispatch and its compiler-visible builtin override. Keep all other targets on their old paths.
+// Emit stock clock dispatch and its compiler-visible builtin overrides. Keep all other targets on their old paths.
 // local
 func xaAirRtPalVdsoClock() any {
 	return []any{
@@ -5078,6 +5078,119 @@ func xaAirRtPalVdsoClock() any {
 		},
 		[]any{
 			alSym("routine"),
+			"rt_pal_vdso_gettime",
+			[]any{[]any{alSym("clk"), alSym("i64")}, []any{alSym("ts_i"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("static"),
+					[]any{alSym("tailcall"), "rt_pal_vdso_gettime_raw", alSym("clk"), alSym("ts_i")},
+				},
+				[]any{
+					alSym("linux-glibc"),
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("=="),
+							[]any{
+								alSym("sext"),
+								alSym("i64"),
+								[]any{
+									alSym("trunc"),
+									alSym("i32"),
+									[]any{alSym("call-ext-raw"), "clock_gettime", 0, alSym("clk"), alSym("ts_i")},
+								},
+							},
+							0,
+						},
+						[]any{alSym("ret"), 0},
+					},
+					[]any{alSym("ret"), []any{alSym("sys"), alSym("clock_gettime"), alSym("clk"), alSym("ts_i")}},
+				},
+				[]any{
+					alSym("linux"),
+					[]any{alSym("tailcall"), "rt_pal_vdso_gettime_raw", alSym("clk"), alSym("ts_i")},
+				},
+				[]any{
+					alSym("portable"),
+					[]any{alSym("ret"), []any{alSym("sys"), alSym("clock_gettime"), alSym("clk"), alSym("ts_i")}},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_pal_vdso_gettime_raw",
+			[]any{[]any{alSym("clk"), alSym("i64")}, []any{alSym("ts_i"), alSym("i64")}},
+			alSym("->"),
+			[]any{alSym("i64")},
+			[]any{alSym("attrs"), alSym("noguard")},
+			[]any{
+				alSym("impl"),
+				[]any{
+					alSym("linux"),
+					[]any{
+						alSym("let*"),
+						[]any{
+							[]any{
+								alSym("clo"),
+								alSym("i64"),
+								[]any{alSym("val->i64"), []any{alSym("data"), "rt_vdso_clock_clo"}},
+							},
+							[]any{alSym("entry"), alSym("i64"), []any{alSym("+"), alSym("clo"), 8}},
+							[]any{
+								alSym("fn"),
+								alSym("i64"),
+								[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("entry")}, 0},
+							},
+						},
+						[]any{
+							alSym("if"),
+							[]any{alSym("=="), alSym("fn"), 0},
+							[]any{alSym("set!"), alSym("fn"), []any{alSym("call"), "rt_pal_vdso_probe", alSym("entry")}},
+						},
+						[]any{
+							alSym("if"),
+							[]any{
+								alSym("and"),
+								[]any{alSym(">"), alSym("fn"), 0},
+								[]any{
+									alSym("=="),
+									[]any{
+										alSym("sext"),
+										alSym("i64"),
+										[]any{
+											alSym("trunc"),
+											alSym("i32"),
+											[]any{
+												alSym("val->i64"),
+												[]any{
+													alSym("call-clo"),
+													[]any{alSym("i64->val"), []any{alSym("or"), alSym("clo"), 4}},
+													[]any{alSym("i64->val"), alSym("clk")},
+													[]any{alSym("i64->val"), alSym("ts_i")},
+												},
+											},
+										},
+									},
+									0,
+								},
+							},
+							[]any{alSym("ret"), 0},
+						},
+						[]any{alSym("ret"), []any{alSym("sys"), alSym("clock_gettime"), alSym("clk"), alSym("ts_i")}},
+					},
+				},
+				[]any{
+					alSym("portable"),
+					[]any{alSym("ret"), []any{alSym("sys"), alSym("clock_gettime"), alSym("clk"), alSym("ts_i")}},
+				},
+			},
+		},
+		[]any{
+			alSym("routine"),
 			"rt_b_sys_time_ns",
 			nil,
 			alSym("->"),
@@ -5095,65 +5208,26 @@ func xaAirRtPalVdsoClock() any {
 					[]any{
 						alSym("linux"),
 						[]any{
-							alSym("let*"),
-							[]any{
-								[]any{alSym("ts-i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}},
-								[]any{
-									alSym("clo"),
-									alSym("i64"),
-									[]any{alSym("val->i64"), []any{alSym("data"), "rt_vdso_clock_clo"}},
-								},
-								[]any{alSym("entry"), alSym("i64"), []any{alSym("+"), alSym("clo"), 8}},
-								[]any{
-									alSym("fn"),
-									alSym("i64"),
-									[]any{alSym("load-acq"), alSym("i64"), []any{alSym("i64->ptr"), alSym("entry")}, 0},
-								},
-							},
+							alSym("let"),
+							[]any{[]any{alSym("ts-i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}}},
 							[]any{
 								alSym("if"),
-								[]any{alSym("=="), alSym("fn"), 0},
-								[]any{alSym("set!"), alSym("fn"), []any{alSym("call"), "rt_pal_vdso_probe", alSym("entry")}},
+								[]any{alSym("!="), []any{alSym("call"), "rt_pal_vdso_gettime", 1, alSym("ts-i")}, 0},
+								[]any{alSym("ret"), []any{alSym("fix-word"), 0}},
 							},
 							[]any{
-								alSym("if"),
+								alSym("let"),
 								[]any{
-									alSym("or"),
-									[]any{alSym("<="), alSym("fn"), 0},
 									[]any{
-										alSym("!="),
-										[]any{
-											alSym("sext"),
-											alSym("i64"),
-											[]any{
-												alSym("trunc"),
-												alSym("i32"),
-												[]any{
-													alSym("val->i64"),
-													[]any{
-														alSym("call-clo"),
-														[]any{alSym("i64->val"), []any{alSym("or"), alSym("clo"), 4}},
-														[]any{alSym("i64->val"), 1},
-														[]any{alSym("i64->val"), alSym("ts-i")},
-													},
-												},
-											},
-										},
-										0,
+										alSym("sec"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 0},
 									},
-								},
-								[]any{
-									alSym("if"),
-									[]any{alSym("!="), []any{alSym("sys"), alSym("clock_gettime"), 1, alSym("ts-i")}, 0},
-									[]any{alSym("ret"), []any{alSym("fix-word"), 0}},
-								},
-							},
-							[]any{
-								alSym("let*"),
-								[]any{
-									[]any{alSym("ts"), alSym("ptr"), []any{alSym("i64->ptr"), alSym("ts-i")}},
-									[]any{alSym("sec"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ts"), 0}},
-									[]any{alSym("ns"), alSym("i64"), []any{alSym("load"), alSym("i64"), alSym("ts"), 8}},
+									[]any{
+										alSym("ns"),
+										alSym("i64"),
+										[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 8},
+									},
 								},
 								[]any{
 									alSym("if"),
@@ -5211,6 +5285,45 @@ func xaAirRtPalVdsoClock() any {
 					[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("tot"), 3}}},
 				},
 				[]any{alSym("ret"), []any{alSym("call-rt"), "rt_u64_to_val", alSym("tot")}},
+			},
+		},
+		[]any{
+			alSym("routine"),
+			"rt_b_sys_wall_seconds",
+			nil,
+			alSym("->"),
+			[]any{alSym("val")},
+			[]any{alSym("call-void"), "rt_w1s_chk_cap", 1},
+			[]any{
+				alSym("let"),
+				[]any{[]any{alSym("ts-i"), alSym("i64"), []any{alSym("ptr->i64"), []any{alSym("alloca"), 16}}}},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 0, 0},
+				[]any{alSym("store"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 8, 0},
+				[]any{
+					alSym("if"),
+					[]any{alSym("<"), []any{alSym("call"), "rt_pal_vdso_gettime", 0, alSym("ts-i")}, 0},
+					[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+				},
+				[]any{
+					alSym("let"),
+					[]any{
+						[]any{
+							alSym("sec"),
+							alSym("i64"),
+							[]any{alSym("load"), alSym("i64"), []any{alSym("i64->ptr"), alSym("ts-i")}, 0},
+						},
+					},
+					[]any{
+						alSym("if"),
+						[]any{
+							alSym("and"),
+							[]any{alSym(">="), alSym("sec"), 0},
+							[]any{alSym("=="), []any{alSym("sar"), []any{alSym("shl"), alSym("sec"), 3}, 3}, alSym("sec")},
+						},
+						[]any{alSym("ret"), []any{alSym("fix-word"), []any{alSym("shl"), alSym("sec"), 3}}},
+					},
+					[]any{alSym("ret"), []any{alSym("fix-word"), -8}},
+				},
 			},
 		},
 	}

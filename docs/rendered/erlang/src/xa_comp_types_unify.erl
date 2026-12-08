@@ -438,7 +438,8 @@ xa_gtyp_absorb_deep_loop(Stk, Subst, N) ->
     end.
 
 %% Name of the user nominal a resolved term refers to: the `"struct:<name>"` string a struct or ADT evaluates to
-%% (`"data:"` / `"adt:"` too) or the head of a `("g" name args)` application; else nil.
+%% (`"data:"` / `"adt:"` too), the nominal code `"nt:<name>:<rk>"` of a newtype, or the head of a `("g" name args)`
+%% application; else nil.
 xa_gtyp_claim_nom_name(T0) ->
     case is_list(T0) of
         true -> N = al_len(T0),
@@ -448,7 +449,10 @@ xa_gtyp_claim_nom_name(T0) ->
                 true -> al_sub(T0, 5, N);
                 false -> case ((N > 4) andalso al_truthy(string_eq_at(T0, 0, "adt:"))) of
                     true -> al_sub(T0, 4, N);
-                    false -> nil
+                    false -> case al_truthy(xa_nt_code_p(T0)) of
+                        true -> xa_nt_code_name(T0);
+                        false -> nil
+                    end
                 end
             end
         end;
@@ -823,13 +827,19 @@ xa_gtyp_with_claim_noms(Keys, St0) ->
 %% (`xa-gtyp-eff-claim-p`), or owe one in the negative reading (`xa-gtyp-eff-claim-neg-p`, as a field
 %% `(fn ((fn (i64) i64 !pure)) i64)` does), with its own type parameters rigid and its effect parameters standing
 %% for `!dyn` (its type arguments cover those), directly or through a field of another qualifying nominal; iterated
-%% to a joint fixpoint over the finite set of declarations.
+%% to a joint fixpoint over the finite set of declarations. A refined newtype claims positively from the start
+%% (`xa-nt-refined-claims`): its predicate is erased like an effect, so no unknown value may be cast into it, and
+%% every nominal, generic instantiation or function type holding one inherits the claim through the same guards.
 xa_gtyp_claim_noms(Keys, St0) ->
     Decls = xa_gtyp_claim_decls(Keys, St0, nil),
     Tvtbl = xa_sb_get_val(" ?tvar", St0),
+    Rtbl = case al_truthy(xa_sb_has_p(" ?nt", St0)) of
+        true -> xa_nt_refined_claims(Keys, St0, nil);
+        false -> nil
+    end,
     case (Decls =:= nil orelse Decls =:= []) of
-        true -> [nil];
-        false -> xa_gtyp_claim_fix(Decls, nil, nil, Tvtbl)
+        true -> [Rtbl];
+        false -> xa_gtyp_claim_fix(Decls, Rtbl, nil, Tvtbl)
     end.
 
 %% `(name . field-types)` for every user nominal recorded under `" ?typmeta:<name>"` among `keys` of `st0` (an
@@ -3655,7 +3665,9 @@ xa_gtyp_unify_one(T1, T2, Dyn) ->
 %% Directionally checks that actual type `ta` satisfies expected type `tk`: scalar/safe-struct refined rigid parameters
 %% upcast to `rk`, polymorphic container refinements (`pair`/`vec`/`map`/`pvec`/`future`) unify through an opaque
 %% rigid-element structural view (preventing `any` erasure and concrete element forging), and `"fn"` matches only bare
-%% `"fn"`, never unifying in reverse or letting a concrete value forge `a`.
+%% `"fn"`, never unifying in reverse or letting a concrete value forge `a`. A container or callable refinement whose
+%% instance owes a negative effect obligation (a generic re-check marks it) meets neither: a bare `fn`, a bare container
+%% or one of `any` elements would drop the obligation.
 xa_gtyp_compat_one(Ta, Tk, Dyn) ->
     Subst = al_car(Dyn),
     Da = xa_gtyp_deref(Ta, Subst),
@@ -3676,18 +3688,21 @@ xa_gtyp_compat_one(Ta, Tk, Dyn) ->
             true -> Ur;
             false -> case al_truthy(xa_gtyp_tp_scalar_ref_p(Rk)) of
                 true -> xa_gtyp_unify_one(Rk, Dk, Dyn);
-                false -> case (Rk =:= "fn") of
-                    true -> case (Dk0 =:= "fn") of
-                        true -> al_cons(true, Dyn);
-                        false -> al_cons(nil, Dyn)
-                    end;
-                    false -> case al_truthy(xa_gtyp_tp_poly_ref_p(Rk)) of
-                        true -> Vw = xa_gtyp_tp_poly_view(Da, Dk0, xa_gtyp_subst_strict_p(Subst)),
-                        case (Vw =:= nil orelse Vw =:= []) of
-                            true -> al_cons(nil, Dyn);
-                            false -> xa_gtyp_unify_one(Vw, Dk, Dyn)
+                false -> case al_truthy(xa_gtyp_eff_claim_neg_p(Da, Subst)) of
+                    true -> al_cons(nil, Dyn);
+                    false -> case (Rk =:= "fn") of
+                        true -> case (Dk0 =:= "fn") of
+                            true -> al_cons(true, Dyn);
+                            false -> al_cons(nil, Dyn)
                         end;
-                        false -> al_cons(nil, Dyn)
+                        false -> case al_truthy(xa_gtyp_tp_poly_ref_p(Rk)) of
+                            true -> Vw = xa_gtyp_tp_poly_view(Da, Dk0, xa_gtyp_subst_strict_p(Subst)),
+                            case (Vw =:= nil orelse Vw =:= []) of
+                                true -> al_cons(nil, Dyn);
+                                false -> xa_gtyp_unify_one(Vw, Dk, Dyn)
+                            end;
+                            false -> al_cons(nil, Dyn)
+                        end
                     end
                 end
             end

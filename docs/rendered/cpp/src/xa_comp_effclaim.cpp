@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 27 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -384,6 +384,7 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_gtyp_any_neg_p(auto ts, auto subst);
 [[nodiscard]] AlVal xa_gtyp_adt_held_slots(auto vars, auto idx, auto tmap, auto st0, auto acc);
 [[nodiscard]] AlVal xa_gtyp_any_params(auto n, auto acc);
+[[nodiscard]] AlVal xa_gtyp_join_any_keep(auto d, auto subst);
 [[nodiscard]] AlVal xa_gtyp_chk_any_args_loop(auto hn, auto args, auto state, auto dyn);
 
 /// True when `t0` claims in the NEGATIVE reading: its holder must SUPPLY a value carrying a definite effect contract, so letting it flow into `any` or a bare `fn` hands that obligation to code nothing checks. A bare
@@ -701,20 +702,23 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
-/// filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a
-/// negative effect obligation, so `(apply f (list pure-g))` is refused as `(id-untyped pure-g)` is.
+/// At `(apply f a1 ... an xs)` or `(spawn f xs)` with `f` of unknown or bare `fn` type, or a `functionp`-refined type
+/// parameter, checks every argument and spread element as one filling an `any` parameter (`xa-gtyp-chk-apply-claims`):
+/// nothing checks what such a callee does with a value owing a negative effect obligation, so `(apply f (list
+/// pure-g))` is refused as `(id-untyped pure-g)` is.
 [[nodiscard]] AlVal xa_gtyp_chk_apply_unk_callee(auto hn, auto arg_vals, auto args_orig, auto env, auto state, auto dyn) {
-  if (al_equal(hn, "apply") &&
+  if ((al_equal(hn, "apply") ||
+      (al_equal(hn, "spawn") && al_equal(xa_list_len(arg_vals), int64_t{2}))) &&
     al_is_pair(arg_vals) &&
     al_is_pair(al_tail(arg_vals)) &&
     al_truthy([&]() -> AlVal {
       const auto ft0 = xa_gtyp_deref(al_head(arg_vals), al_head(dyn));
-      return (al_is_null(ft0) || al_equal(ft0, "fn"));
+      return (al_is_null(ft0) || al_equal(ft0, "fn") || al_equal(xa_gtyp_tp_ref_kind(ft0), "fn"));
     }())) {
     const auto lo = al_if(al_is_pair(args_orig), [&]() { return al_head(al_reverse(args_orig)); }, [&]() { return nullptr; });
     const auto n = (xa_list_len(arg_vals) + al_if((al_is_pair(lo) && al_truthy(xa_proper_list_p(lo))), [&]() { return xa_list_len(lo); }, [&]() { return int64_t{1}; }));
     return xa_gtyp_chk_apply_claims(
+      hn,
       al_tail(arg_vals),
       al_if(al_is_pair(args_orig), [&]() { return al_tail(args_orig); }, [&]() { return nullptr; }),
       xa_gtyp_any_params(n, nullptr),
@@ -739,11 +743,49 @@ inline std::string al_string_downcase(std::string s) {
 /// Join of a gradual `any` with the other branch's type: the claiming side when that side owes an effect obligation (widening it away would drop it), else `any` as before.
 [[nodiscard]] AlVal xa_gtyp_join_any_claim(auto d1, auto d2, auto subst) {
   if (al_is_null(d1) && al_truthy(xa_gtyp_eff_claim_neg_p(d2, subst))) {
-    return d2;
+    return xa_gtyp_join_any_keep(d2, subst);
   } else if (al_is_null(d2) && al_truthy(xa_gtyp_eff_claim_neg_p(d1, subst))) {
-    return d1;
+    return xa_gtyp_join_any_keep(d1, subst);
   } else {
     return nullptr;
+  }
+}
+
+/// The claiming side `d` a join with `any` keeps, once message 18 admits the unknown side flowing into it
+/// (`xa-nt-gchk-refined-in`): the joined value may be the unknown one, so `(if c x use2)`, with `use2` taking and
+/// returning a `Port`, must not read `x`'s result as a `Port`. A `d` that also makes a positive effect claim or holds
+/// bottom (`xa-gtyp-eff-cast-bad-p`, a `(Router !pure)` field beside a `Port`-taking one) is refused: keeping it would
+/// cast the unknown side into that claim, and widening it to `any` would drop the obligation.
+[[nodiscard]] AlVal xa_gtyp_join_any_keep(auto d, auto subst) {
+  [[maybe_unused]] const auto _r = xa_nt_gchk_refined_in(nullptr, d, xa_sb_get_val(" ?st0", subst), subst);
+  if (al_truthy(xa_gtyp_eff_cast_bad_p(d, subst))) {
+    throw std::runtime_error(al_str(al_cat("Type error: a value of type any cannot be joined with ", al_cat(xa_gtyp_fmt_eval(d, subst, nullptr), ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)"))));
+  } else {
+    return d;
+  }
+}
+
+/// Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
+/// it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
+/// positive claim or holds bottom (the unknown side may be returned), else `d`.
+[[nodiscard]] AlVal xa_gtyp_fold_unk_join(auto d, auto subst) {
+  if (al_truthy(xa_gtyp_eff_claim_neg_p(d, subst))) {
+    return xa_gtyp_join_any_claim(nullptr, d, subst);
+  } else if (al_truthy(xa_gtyp_claim_bot_p(al_list(d), subst))) {
+    return nullptr;
+  } else {
+    return d;
+  }
+}
+
+/// Refuses calling (`funcall`, `apply`, `spawn` or a direct call, named `hn`) the `functionp`-refined type parameter
+/// `ft` once a generic re-check marks it as owing a negative effect obligation: its instance takes a refined newtype or
+/// trusts a pure callback, while neither the arguments nor the result are typed here. Returns t otherwise.
+[[nodiscard]] AlVal xa_gtyp_tp_fn_neg_chk(auto hn, auto ft, auto state, auto subst) {
+  if (al_truthy(xa_gtyp_eff_claim_neg_p(ft, subst))) {
+    throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": ", al_cat(hn, al_cat(" cannot call functionp-refined type parameter of type ", al_cat(xa_gtyp_fmt_eval(ft, subst, nullptr), ", whose instance owes an effect obligation (give the parameter a precise function type)"))))))));
+  } else {
+    return true;
   }
 }
 
@@ -815,11 +857,12 @@ inline std::string al_string_downcase(std::string s) {
   );
 }
 
-/// Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots; a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
+/// Checks call arguments passed to an all-`any` signature: every actual must owe no negative effect obligation (`xa-gtyp-eff-claim-neg-p`), matching `xa-gtyp-chk-arg-pairs` on expected `nil` slots, and no function taking a refined newtype may meet the `any` parameter (message 18, `xa-nt-gchk-refined-unk`); a generated struct or ADT predicate is exempt (`xa-gtyp-gen-pred-call-p`).
 [[nodiscard]] AlVal xa_gtyp_chk_any_args(auto hn, auto args, auto state, auto dyn) {
   if (al_truthy(xa_gtyp_gen_pred_call_p(hn, xa_list_len(args), state))) {
     return dyn;
   } else {
+    [[maybe_unused]] const auto _nt = xa_nt_gchk_refined_unk(args, state, dyn);
     return xa_gtyp_chk_any_args_loop(hn, args, state, dyn);
   }
 }

@@ -7,11 +7,11 @@
   <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
   <title>AlienBrowser (WebAssembly)</title>
-  <link rel="preload" href="./alien_browser.wasm?v=9.0" as="fetch" type="application/wasm" crossorigin />
-  <link rel="preload" href="./fonts/sans.ttf?v=9.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/bold.ttf?v=9.0" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/mono.ttf?v=9.0" as="fetch" crossorigin />
-  <link rel="stylesheet" href="browser_demo.css?v=9.0" />
+  <link rel="preload" href="./alien_browser.wasm?v=10.0" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=10.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/bold.ttf?v=10.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/mono.ttf?v=10.0" as="fetch" crossorigin />
+  <link rel="stylesheet" href="browser_demo.css?v=10.0" />
 </head>
 <body>
   <nav id="tabbar" class="tabbar" aria-label="Tabs">
@@ -41,6 +41,8 @@
              list="url-suggest" />
       <datalist id="url-suggest">
         <option value="aml://home"></option>
+        <option value="about:pdf"></option>
+        <option value="about:audio"></option>
         <option value="aml://html-js-demo"></option>
         <option value="aml://aml-demo"></option>
         <option value="example.com"></option>
@@ -54,6 +56,7 @@
       <span id="url-spinner" class="spinner" aria-hidden="true"></span>
     </form>
 
+    <button id="shield-badge" class="shield" type="button" title="AlienOS V10 Shield: AOSN1 + AOSD1 + 386 Lean 4 Proofs">AOSN1 &middot; AOSD1</button>
     <span id="speed-badge" class="speed" title="Last frame time inside alien_browser.wasm">Wasm32</span>
 
     <div class="tools">
@@ -100,6 +103,20 @@
                enterkeyhint="go" aria-label="Form field" />
         <textarea id="field-area" spellcheck="false" aria-label="Form text area" hidden></textarea>
       </div>
+      <div id="audio-pill" class="audio-pill" role="region" aria-label="Pure Alien WAV PCM audio player" hidden>
+        <button id="audio-play" class="audio-btn" type="button" aria-label="Play or pause WAV audio">&#9654;</button>
+        <div class="audio-info">
+          <div class="audio-row">
+            <span id="audio-title" class="audio-title">WAV Audio</span>
+            <span id="audio-time" class="audio-time">0:00</span>
+          </div>
+          <div class="audio-meta">
+            <span class="audio-tag">Pure Alien WAV PCM</span>
+            <span id="audio-spec" class="audio-spec"></span>
+          </div>
+        </div>
+        <button id="audio-close" class="audio-close" type="button" title="Close audio player" aria-label="Close audio player">&times;</button>
+      </div>
       <div id="sub-pill" class="sub-pill" aria-live="off"></div>
       <div id="hover-pill" class="hover-pill" aria-live="off"></div>
       <div id="boot-msg" class="boot-msg">Loading alien_browser.wasm&hellip;</div>
@@ -120,6 +137,7 @@
         <span>Inspector</span>
         <span id="tier-pill" class="pill">Tier -</span>
       </div>
+      <div id="dt-shield" class="dt-shield"></div>
       <div id="dt-cards" class="dt-cards"></div>
       <div class="dt-section">Console</div>
       <pre id="dt-console" class="dt-pre"></pre>
@@ -128,6 +146,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs?v=9.0"></script>
+  <script type="module" src="browser_demo.mjs?v=10.0"></script>
 </body>
 </html>

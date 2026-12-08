@@ -22,10 +22,17 @@
 (type art-job (tuple str (list str) (? art-env) str i64))
 (type art-result (tuple str i64 str str i64))
 
-;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
-(def- suites () -> (list str)
+;; Pure suites run with --caps none --strict-types -O2; effect suites invoke host toolchains.
+(def- pure-suites () -> (list str)
   (list "cert_test.aln" "ir_test.aln" "layout_test.aln" "bounds_test.aln" "check_test.aln" "work_test.aln"
-        "f32_exact_test.aln" "eval_test.aln"))
+        "f32_exact_test.aln" "eval_test.aln" "sched_test.aln" "c11_test.aln"))
+
+;; Effectful suites (toolchain audits and differential oracles).
+(def- effect-suites () -> (list str)
+  (list "c11_oracle_test.aln"))
+
+;; The suite manifest: every tests/audio_rt/*_test.aln, in run order.
+(def- suites () -> (list str) (append (pure-suites) (effect-suites)))
 
 ;; Declare CLI options for the audio_rt test runner.
 (def- art-options ()
@@ -58,24 +65,24 @@
         ((sh/file-p (sh/path-join root (cat "tests/audio_rt/" (car names)))) (missing root (cdr names) acc))
         (t (missing root (cdr names) (cons (car names) acc)))))
 
-;; Build one pure-suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
-(def- make-job ((root str) (tmp str) (path-env str) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)
-  (let ((dir (sh/path-join tmp (str idx))))
-    (if (not (sh/mkdir-p dir))
-      nil
-      (vec name
-           (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file"
-                 (sh/path-join root (cat "tests/audio_rt/" name)) "--run" "main" "-O2" "--caps" "none" "--strict-types")
-           (list (cons "PATH" path-env) (cons "TMPDIR" dir))
-           dir 300))))
+;; Build one suite job in its own directory (cwd and TMPDIR), or nil when the directory cannot be made.
+(def- make-job ((root str) (tmp str) (path-env str) (home str) (idx i64) (name str)) -> (? art-job) (!fs !fs-ro)
+  (let* ((dir (sh/path-join tmp (str idx)))
+         (eff (not (null (member name (effect-suites)))))
+         (base-cmd (list (sh/path-join root "build/alien") "--lib-dir" (sh/path-join root "lib") "--file"
+                         (sh/path-join root (cat "tests/audio_rt/" name)) "--run" "main" "-O2"))
+         (cmd (if eff base-cmd (append base-cmd (list "--caps" "none" "--strict-types"))))
+         (env (list (cons "PATH" path-env) (cons "TMPDIR" dir) (cons "HOME" home)
+                    (cons "ALIEN_AUDIO_RT_ROOT" root))))
+    (if (not (sh/mkdir-p dir)) nil (vec name cmd env dir 300))))
 
 ;; Build the jobs for the selected suites, or nil when a job directory cannot be made.
-(def- build-jobs ((root str) (tmp str) (path-env str) (idx i64) (names (list str)) (acc (list art-job)))
+(def- build-jobs ((root str) (tmp str) (path-env str) (home str) (idx i64) (names (list str)) (acc (list art-job)))
     -> (? (list art-job)) (!fs !fs-ro)
   (if (null names)
     (reverse acc)
-    (let ((job (make-job root tmp path-env idx (car names))))
-      (if (null job) nil (build-jobs root tmp path-env (fx+ idx 1) (cdr names) (cons job acc))))))
+    (let ((job (make-job root tmp path-env home idx (car names))))
+      (if (null job) nil (build-jobs root tmp path-env home (fx+ idx 1) (cdr names) (cons job acc))))))
 
 ;; Return the last non-empty trimmed line of the lines, or "".
 (def- last-nonempty-line ((lines (list str)) (last str)) -> str
@@ -131,8 +138,9 @@
     (lambda ((tmp-dir str)) -> (vec i64)
       (let* ((tmp (if (s/starts-with tmp-dir "/") tmp-dir (sh/path-join (sh/cwd) tmp-dir)))
              (path-env (cat (sh/path-join root "build") ":" (or (sh/getenv "PATH") "/usr/bin:/bin")))
+             (home (or (sh/getenv "HOME") ""))
              (names (select (suites) filt nil))
-             (job-list (if (null names) nil (build-jobs root tmp path-env 0 names nil))))
+             (job-list (if (null names) nil (build-jobs root tmp path-env home 0 names nil))))
         (cond
           ((null names) (progn (print-err "[FAIL] audio_rt: no suite matches the filter (use --lean-only for the gate alone)") (vec 0 1 0)))
           ((null job-list) (progn (print-err "[FAIL] audio_rt: cannot create a job directory") (vec 0 1 0)))

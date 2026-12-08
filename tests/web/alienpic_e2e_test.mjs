@@ -585,9 +585,77 @@ async function main() {
   }
   console.log("[PASS] Offline-first AlienPic outbox persistence, idempotency, cold reload & fail-closed cursor");
 
-  assert.equal(faults.length, 0, "Zero host faults across all 18 flows");
+  // Flow 19: Live Layout Engine v2 LTR <-> RTL toggle & flex-wrap chip bar in Direct Wasm32 AOT!
+  const rtlBtn = findBtn(env.mount, "LTR");
+  assert.ok(rtlBtn, "Header renders LTR toggle button");
+  const eurBeforeX = parseFloat(findBtn(env.mount, "Europa").style.left || "0");
+  const [rtlId] = findNodeId(host, (_id, r) => r.el === rtlBtn);
+  host.enqueue({ kind: 2, target: rtlId, handler: 10, arg3: host.epoch() });
+  await flushAll();
+  const rtlBtnAfter = findBtn(env.mount, "RTL");
+  assert.ok(rtlBtnAfter, "Tapped LTR -> now displays RTL");
+  const eurAfterX = parseFloat(findBtn(env.mount, "Europa").style.left || "0");
+  assert.notEqual(eurAfterX, eurBeforeX, "RTL toggle mirrored chip bar horizontally via Layout v2 layout_flags");
+  const [rtlId2] = findNodeId(host, (_id, r) => r.el === rtlBtnAfter);
+  host.enqueue({ kind: 2, target: rtlId2, handler: 10, arg3: host.epoch() });
+  await flushAll();
+  assert.ok(findBtn(env.mount, "LTR"), "Toggled back to LTR cleanly");
+  console.log("[PASS] Live Layout v2 LTR <-> RTL mirroring & flex-wrap chip bar verified in Direct Wasm32 AOT");
+
+  // Flow 20: Live alienpic_db.wasm (real AlienDB db.store + ADML v1 WAL) hydration, write-through & cold restart!
+  const dbWasmBytes = fs.readFileSync(path.join(vDir, "alienpic_db.wasm"));
+  assert.ok(WebAssembly.validate(dbWasmBytes), "alienpic_db.wasm validates");
+  const { attachAlienPicDb } = await import(pathToFileURL(path.join(vDir, "db.mjs")).href);
+  const dbStoreMap = new Map();
+  const dbLS = {
+    getItem: (k) => (dbStoreMap.has(k) ? dbStoreMap.get(k) : null),
+    setItem: (k, v) => dbStoreMap.set(k, String(v)),
+  };
+  const dbSess1 = await attachAlienPicDb({ host, wasmBytes: dbWasmBytes, storage: dbLS });
+  await flushAll();
+  assert.equal(dbSess1.state().ok, true);
+  assert.equal(dbSess1.state().photos, 24, "AlienDB seeded 24 catalog photos");
+  assert.equal(dbSess1.photos(0, 5).length, 5, "AlienDB direct catalog query returns 5 photos");
+  // Trigger a live Like inside AlienPic UI -> writes through touch.bridge.db.v1 -> AlienDB + ADML v1 WAL!
+  const likeBtnDb = findNodeId(host, (_id, r) => r.node?.b?.[2] >= 100000 && r.node?.b?.[2] < 200000);
+  assert.ok(likeBtnDb, "Feed Like button present for AlienDB write-through");
+  const likedPid = likeBtnDb[1].node.b[2] - 100000;
+  host.enqueue({ kind: 2, target: likeBtnDb[0], handler: likeBtnDb[1].node.b[2], arg3: host.epoch() });
+  await flushAll();
+  await new Promise((r) => setTimeout(r, 15));
+  await flushAll();
+  assert.ok(dbSess1.state().tx >= 1, "Like committed to AlienDB + ADML v1 WAL (tx >= 1)");
+  assert.ok(allTexts().some((t) => t.includes("AlienDB") && t.includes("ADML v1")),
+    "alienpic.db_bridge status strip updated live with AlienDB + ADML v1 telemetry");
+  const walAfterLike = dbLS.getItem("alienpic:adml:v1");
+  assert.ok(walAfterLike && walAfterLike.length > 72, "ADML v1 WAL persisted to storage");
+  // Simulate torn tail + full cold restart of a second AlienPic host reading from AlienDB!
+  dbLS.setItem("alienpic:adml:v1", walAfterLike + "deadbeef01020304");
+  const env2 = makeFakeEnv();
+  const wasm2 = await instantiateAlienPicAot(coreBytes, appBytes);
+  const raf2 = [];
+  const host2 = createAlienPicHost({
+    wasm: wasm2, mount: env2.mount, win: env2.win, doc: env2.doc,
+    navigator: env2.nav, history: env2.history, assetBase: assetsRel,
+    measurer: new TextMeasurer({ ctx: { font: "", measureText: (s) => ({ width: s.length * 7.5 }) }, segmenter: fakeSeg }),
+    raf: (fn) => { raf2.push(fn); return raf2.length; },
+    timers: { setTimeout: () => 1, clearTimeout() {} },
+  });
+  assert.equal(host2.start(new Uint8Array(0)), 0, "Cold restart host2 booted");
+  const dbSess2 = await attachAlienPicDb({ host: host2, wasmBytes: dbWasmBytes, storage: dbLS });
+  while (raf2.length) raf2.shift()(16);
+  assert.equal(dbSess2.state().ok, true, "Torn-tail ADML v1 WAL recovered cleanly on cold restart");
+  assert.equal(dbSess2.state().tx, dbSess1.state().tx, "Recovered tx count matches pre-crash");
+  assert.equal(dbSess2.walHex(), walAfterLike, "Torn tail bytes cleanly truncated by adml-scan");
+  assert.deepEqual(dbSess2.state().likes, dbSess1.state().likes, "Recovered likes match pre-crash AlienDB snapshot");
+  assert.ok(walkEls(env2.mount).some((e) => (e.textContent || "").includes(`tx #${dbSess2.state().tx}`)),
+    `Host2 hydrated live AlienDB tx #${dbSess2.state().tx} on cold boot (likedPid=${likedPid})`);
+  host2.destroy();
+  console.log(`[PASS] Live AlienDB + ADML v1 WAL (tx=${dbSess2.state().tx}, ${dbSess2.state().wal_bytes} B) write-through & torn-tail cold restart verified`);
+
+  assert.equal(faults.length, 0, "Zero host faults across all 20 flows");
   host.destroy();
-  console.log("[PASS] ALL 18 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
+  console.log("[PASS] ALL 20 ALIENPIC END-TO-END FLOWS PASSED WITH 0 FAULTS!");
 }
 
 main().catch((e) => { console.error(e); process.exit(1); });

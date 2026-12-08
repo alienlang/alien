@@ -265,6 +265,7 @@
            ((tr) (case child ((td th) t) (else nil)))
            ((select) (case child ((option optgroup) t) (else nil)))
            ((optgroup) (eq child 'option))
+           ((option) nil)
            (else (not (or (live-void-tag-p parent) (html/html-rcdata-tag-p parent)))))))
 
   ;; True iff non-whitespace text directly under tag would be foster-parented or dropped by the parser.
