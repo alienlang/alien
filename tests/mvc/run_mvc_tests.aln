@@ -311,6 +311,11 @@
   (mk-alien-job env (cat name " " opt) 'ret42 "42" nil
     (list "--caps" "none" "--strict-types" opt "--file" (cat "tests/mvc/" name) "--run" "main")))
 
+;; Build a parallel job for a pure strict-typed native MVC suite at -O2 under a 64 KiB GC nursery.
+(def- mk-gc-job ((env runner) (name str)) -> mvc-job
+  (mk-alien-job env (cat name " -O2 GC64K") 'ret42 "42" nil
+    (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" (cat "tests/mvc/" name) "--run" "main")))
+
 ;; Build a parallel job for an ACR MVC suite with its own isolated ALIEN_MVC_TEST_DIR.
 (def- mk-acr-job ((env runner) (dir str) (name str) (opt str) (extra-env (list (pair str str)))) -> mvc-job !fs
   (let* ((root (sh/path-join dir (cat "acr-" opt "-" name)))
@@ -363,7 +368,6 @@
                  (t nil))))
       (report-par-mvc (cdr results) (report label ok (vec rc out err) failed)))))
 
-
 ;; Build an AlienPic MVC platform job with its own isolated ALIEN_MVC_TEST_DIR subdirectory.
 (def- mk-ap-job ((env runner) (dir str) (sub str) (label str) (kind sym) (expect str) (flags (list str))) -> mvc-job !fs
   (let* ((root (sh/path-join dir sub))
@@ -391,11 +395,11 @@
                       (list "-O2" "--file" "tests/mvc/mvc_warehouse_os_test.aln" "--run" "main"))
                     (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O2")
                     (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O2")
-                    (mk-alien-job env "mvc_w8_admin_pure_test.aln -O2 GC64K" 'ret42 "42" nil
-                      (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" "tests/mvc/mvc_w8_admin_pure_test.aln" "--run" "main"))
+                    (mk-gc-job env "mvc_w8_admin_pure_test.aln")
                     (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O2")
-                    (mk-alien-job env "mvc_w8_live_pure_test.aln -O2 GC64K" 'ret42 "42" nil
-                      (list "--caps" "none" "--strict-types" "-O2" "--gc-size" "65536" "--file" "tests/mvc/mvc_w8_live_pure_test.aln" "--run" "main"))
+                    (mk-gc-job env "mvc_w8_live_pure_test.aln")
+                    (mk-suite-job env "mvc_w8_cbor_pure_test.aln" "-O2") (mk-suite-job env "mvc_w8_auth_pure_test.aln" "-O2")
+                    (mk-gc-job env "mvc_w8_cbor_pure_test.aln") (mk-gc-job env "mvc_w8_auth_pure_test.aln")
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2" 'ret42 "42" nil
                       (list "-O2" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
                     (mk-alien-job env "privacy_r63_regress_test.aln -O2 GC64K" 'ret42 "42" nil
@@ -411,13 +415,14 @@
                       (mk-suite-job env "mvc_w6_mail_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w8_admin_pure_test.aln" "-O1")
                       (mk-suite-job env "mvc_w8_live_pure_test.aln" "-O1")
+                      (mk-suite-job env "mvc_w8_cbor_pure_test.aln" "-O1") (mk-suite-job env "mvc_w8_auth_pure_test.aln" "-O1")
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1" 'ret42 "42" nil
                         (list "-O1" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main"))
                       (mk-alien-job env "privacy_r63_regress_test.aln -O1 GC64K" 'ret42 "42" nil
                         (list "-O1" "--gc-size" "65536" "--file" "tests/mvc/privacy_r63_regress_test.aln" "--run" "main")))))
          (negs (mk-neg-jobs env dir (negative-cases) 0 nil))
          (wasms (append (mk-wasm-jobs env dir (list "core" "changeset" "schema" "router" "universal" "sync" "privacy" "openapi" "ext_core" "admin_core"
-                                                    "live_core" "live_diff") nil)
+                                                    "live_core" "live_diff" "auth_cbor" "auth_core" "auth_mfa_core" "auth_oidc") nil)
                         (list (mk-alien-job env "wasm32-web privacy/policy.aln" 'wasm (sh/path-join dir "privacy_policy.wasm") nil
                                 (list "--target" "wasm32-web" "--caps" "none" "--strict-types"
                                       "--file" "lib/privacy/policy.aln" "--out-obj" (sh/path-join dir "privacy_policy.wasm"))))))
@@ -442,7 +447,9 @@
                    (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O2" nil)
                    (mk-acr-job env dir "mvc_w8_live_acr_test" "-O2" nil)
                    (mk-alien-job env "examples/mvc/alienmvc_live.aln -O2" 'ret42 "42" nil
-                     (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_live.aln" "--run" "main"))))
+                     (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_live.aln" "--run" "main"))
+                   (mk-acr-job env dir "mvc_w8_auth_acr_test" "-O2" nil)
+                   (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))))
          (acr-o1 (if fast nil
                    (list
                      (mk-acr-job env dir "mvc_fullstack_test" "-O1" nil)
@@ -454,7 +461,9 @@
                      (mk-acr-job env dir "mvc_w75_range_head_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_w8_foundations_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_live_acr_test" "-O1" nil))))
+                     (mk-acr-job env dir "mvc_w8_live_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_auth_acr_test" "-O1" nil)
+                     (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1"))))))
          (ap-jobs (list
                     (mk-ap-job env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln" "--run" "main"))

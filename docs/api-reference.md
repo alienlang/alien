@@ -770,7 +770,7 @@ Under ACR, `monitor` of a remote PID returns a reference and delivers `(:DOWN re
 
 ### AlienMVC admin console modules
 
-Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports, not additional builtins; the user guide is [AlienMVC §12.6](ALIEN-MVC-GUIDE.md#126-wave-8-auto-generated-admin-console-mvcadmin).
+Compile with `--lib-dir lib` (`mvc.admin` also needs `--acr`). These are imports, not additional builtins; the user guide is [AlienMVC §12.7](ALIEN-MVC-GUIDE.md#127-wave-8-auto-generated-admin-console-mvcadmin).
 
 - [`mvc.admin_core`](../lib/mvc/admin_core.aln) (pure, `--caps none --strict-types`, `--target wasm32`):
   - Types: `TenantScope` (`TenantOnly id`, `TenantGlobal`, `TenantNone`), `AdminTableSpec`, `AdminTable`, `AdminRegistry`, `AdminAuditEntry`, `AdminPin`, `AdminOp` (`AdmAssert`, `AdmPut`, `AdmDel`), `AdminWritePlan`, `AdminActor`, `AdminStepUp` (`StepUpNone`, `StepUpRefused`, `StepUpPins`), `AdminEdit`, `AdminMutReq`, `AdminCheck`, `AdminPlanOut`, `AdminRead` and `AdminPage`.
@@ -1183,6 +1183,27 @@ Server-driven reactive views over `defview` `SafeHtml` and the live-ns `mvc.stre
 - **[`mvc.live_diff`](../lib/mvc/live_diff.aln)** (`pure`, wasm32): `(live-diff-snaps old new)` (bounded keyed patch: per-op, collapsed per region, one top update, or `LivePatchResync`), `(live-diff old tree schema cap)`, `live-patch-ops`, `live-patch-op-count`, `live-html-children`, `live-element-key`.
 - **[`mvc.live_registry`](../lib/mvc/live_registry.aln)** (`!io !actors !try !fs-ro`): `LiveCfg` with `live-cfg-default`, `live-cfg-validate`, `(live-cfg-check-view cfg state-cap render-cap)`; `(live-registry-start cfg broker)`, `live-registry-start-lane`, `live-registry-drain`, `live-registry-stop`, `live-registry-revoke-sid!`, `live-registry-revoke-uid!`, `live-revoke` / `live-revoke-hook` (the on-revoke body), `live-registry-stats`; the data-only protocols `LiveRegCmd`, `LsMsg`, `LiveReply`, `LaneMsg`.
 - **[`mvc.live`](../lib/mvc/live.aln)** (`!io !actors !try !fs-ro !fs`): the `deflive` macro; `(live-serve-routes app-cfg routes live-cfg dispatch)` returning `LiveApp` and `live-app-stop`; `live-stream-cfg`, `live-assets`, `live-client-js`, `live-client-ev-js`; the `BootCell` helpers `boot-cell-start`, `boot-cell-get`, `boot-cell-ready!`, `boot-cell-stop` (`BootMsg`, `BootReply`); the generated-action bodies `live-mount`, `live-event`, `live-render`, `live-grant`, `live-guard-halt`, `live-fence`.
+### `mvc.auth_*` Wave 8 Turnkey Auth Flows ([`lib/mvc/auth_flows.aln`](../lib/mvc/auth_flows.aln))
+
+Opt-in WebAuthn passkeys, TOTP MFA with recovery codes and OIDC PKCE login for AlienMVC apps ([Wave 8 design](ALIEN-WEB-WAVE8-DESIGN.md), §5; usage in the [AlienMVC guide](ALIEN-MVC-GUIDE.md#126-wave-8-turnkey-saas-auth-flows-mvcauth_)). The four pure cores compile under `--caps none --strict-types` and `--target wasm32`; `mvc.auth_session` and `mvc.auth_flows` need `--acr`. Every cryptographic call goes through the public APIs of the design's §5.8 co-sign table.
+
+| Module / Export | Cap | Description |
+|---|---|---|
+| [`mvc.auth_cbor`](../lib/mvc/auth_cbor.aln): `cbor-sub-decode`, `cbor-sub-decode-prefix`, `CborV` | `pure` | Closed CTAP2 CBOR subset reader (exact or prefix consumption, `<= 64 KiB`, typed accessors `cbor-sub-get-int`, `cbor-sub-get-text`, `cbor-sub-int-keys-p`). |
+| [`mvc.auth_core`](../lib/mvc/auth_core.aln): `auth-keys-derive`, `auth-live-key-derive`, `auth-env-seal` / `-open`, `auth-totp-seal` / `-open`, `auth-oidc-seal` / `-open` | `pure` | Key schedule (six 32-byte HKDF subkeys, `[current, prev]` window) and the versioned `AW8E` AES-256-GCM-SIV envelope. |
+| `auth-chal-pk`, `auth-chal-owner`, `auth-chal-bind`, `auth-chal-bind-ok-p`, `auth-id-hash`, `auth-cred-hash` | `pure` | Challenge slot keys, owner and binding tags (`ct-eq`), length-prefixed identity and credential index keys. |
+| `wa-parse-body`, `wa-check-client-data`, `wa-check-registration`, `wa-check-assertion`, `wa-sign-count-outcome`, `wa-creation-options-json`, `wa-request-options-json` | `pure` | WebAuthn ceremony verification (ES256 and EdDSA) and options JSON. |
+| `auth-transition`, `auth-a1`, `auth-second-p`, `auth-pair-ok-p`, `Factor`, `AuthPolicy` | `pure` | The single executable assurance table of §5.7. |
+| [`mvc.auth_mfa_core`](../lib/mvc/auth_mfa_core.aln): `totp-enroll-uri`, `totp-match-step`, `lockout-charge`, `lockout-refund`, `rc-normalize`, `rc-digest`, `rc-match` | `pure` | TOTP (SHA-256, per-step replay rule), rolling-origin GCRA lockout and recovery codes. |
+| `plan-rotation`, `plan-revocation`, `plan-consume`, `plan-insert-chal`, `plan-finish` | `pure` | Batch planner with exact counter shards (bands 1..16, 17..32, 33..48). |
+| [`mvc.auth_oidc`](../lib/mvc/auth_oidc.aln): `OidcProvider`, `oidc-provider-error`, `oidc-start-url`, `oidc-callback-check`, `oidc-token-request`, `oidc-verify-claims`, `oidc-email-claims`, `oidc-link-decision` | `pure` | OIDC provider validation, PKCE flow, token request, ID token verification and linking decisions. |
+| [`mvc.auth_session`](../lib/mvc/auth_session.aln): `st-begin`, `st-consume`, `st-consume-obs`, `st-rotate`, `st-revoke-sid`, `st-sens-pins`, `st-sens-pins-of`, `st-sens-status`, `LkRetry`, `AuthRevokeMsg`, `AuthAppMsg` | `!io !actors` | Repository-backed challenges (pinned consume of a read incarnation), rotation and revocation batches with the lockout no-refund retry, the maintenance actor and the JWKS cache; hook actor protocols. |
+| [`mvc.auth_flows`](../lib/mvc/auth_flows.aln): `defauth-tables`, `defauth` | macros | The seven auth tables (`Name-table-metas`, `Name-migration`) and the generated controller over the single dependency struct. |
+| `AuthCfg`, `auth-cfg-default`, `auth-cfg-with-policy`, `auth-cfg-with-oidc`, `auth-cfg-with-caps`, `auth-cfg-with-hooks`, `auth-cfg-add-revoke-hook`, `auth-live-key`, `auth-keys`, `auth-rt` | `pure` | Configuration, key derivation before boot and the per-request `AuthRt`. |
+| `auth-hook-start` | `!actors !try !e` | Spawn an on-revoke hook actor around a call-site lambda (for example AlienLive's `live-revoke-hook`). |
+| `auth-flows-start`, `auth-flows-stop`, `auth-jwks-probe` | `!io !actors !fs-ro !try` | Start or stop the maintenance actor, the OIDC client and the JWKS cache; `AuthSvc` is plain data. |
+| `auth-compress-routes`, `auth-log-redact` | `pure` | The `CompressNever` Wave 7 route for `/auth` and access-log redaction of `/auth` query strings. |
+| `auth-act-*` (17 actions), `auth-begin-pending`, `auth-stepup-with-password`, `auth-account-created!`, `auth-set-role!`, `auth-revoke-sid!`, `auth-assurance-guard`, `auth-step-up-fresh-p`, `auth-step-up-class`, `auth-step-up-pins-a2`, `passkey-client-js` | `!io !actors !try !fs-ro` | The `/auth` routes and the app helpers of §5.7. |
 
 ### Scripting Extensions
 
