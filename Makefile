@@ -948,7 +948,7 @@ MLM_ISA := -mcpu=generic -march=armv8-a
 MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
 endif
 MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
-MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu
+MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu ampk_validate
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
 .PHONY: ml-mobile-runtime test-ml-mobile

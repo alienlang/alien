@@ -11,7 +11,7 @@
 
 ;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
 (def- suite-ids () -> (list str)
-  (list "manifest" "pure" "fmt" "size" "kernels" "builds"))
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds" "format"))
 
 ;; The results each suite must report: every entry is a family of checks, satisfied by a [PASS...] or [SKIP] line
 ;; containing one of its alternatives (case-insensitive), so a child that exits 0 without doing its work, or that
@@ -29,6 +29,9 @@
     ((equal id "builds")
      (list (list "unit lists") (list "shipped-object audit") (list "isa audit") (list "x86-64 fma audit") (list "wasm32")
            (list "footprint") (list "fp environment") (list "dispatch") (list "guard") (list "decoded") (list "kernel builds:")))
+    ((equal id "format")
+     (list (list "format expectations") (list "format checkers clang" "agree clang-o2") (list "format checkers gcc" "agree gcc-o2")
+           (list "trapping ubsan") (list "aarch64") (list "format:")))
     (t (list (list "no such suite")))))
 
 ;; The lowercased [PASS...] and [SKIP] lines of a suite's output.
@@ -65,6 +68,7 @@
   (cond
     ((equal id "kernels") "tests/ml_mobile/test_kernels_bitexact.aln")
     ((equal id "builds") "tests/ml_mobile/test_kernel_builds.aln")
+    ((equal id "format") "tests/ml_mobile/test_format.aln")
     (t nil)))
 
 ;; The directories this program owns (Section 13); the fmt and size suites walk them.
