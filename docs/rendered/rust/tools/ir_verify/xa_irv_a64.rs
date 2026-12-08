@@ -2307,8 +2307,7 @@ fn xav_a64_vbit(r: Val) -> i64 {
 
 /// Return the bitmask of FP/SIMD destination registers v0..v31 written by `ins` (scalar FP ops, FP loads, NEON lane and
 /// vector ops, `fmov-dx`/`scvtf-dx`/`v-dup-gpr` from a GPR); `bl`/`blr` count none here.
-// local
-fn xav_a64_fp_dest_mask(ins: Vec<Val>) -> i64 {
+pub fn xav_a64_fp_dest_mask(ins: Vec<Val>) -> i64 {
     let __xar_case_k = head(ins);
     if __xar_case_k == sym("add-i") || __xar_case_k == sym("mov-rr") || __xar_case_k == sym("stp-off") || __xar_case_k == sym("movz") || __xar_case_k == sym("stur-x") || __xar_case_k == sym("adr-lbl-add") || __xar_case_k == sym("str-x") || __xar_case_k == sym("lbl") || __xar_case_k == sym("sub-i") || __xar_case_k == sym("ldur-x") || __xar_case_k == sym("bl") || __xar_case_k == sym("bcond") || __xar_case_k == sym("ldp-off") || __xar_case_k == sym("cmp-i") || __xar_case_k == sym("b") || __xar_case_k == sym("ldr-x") || __xar_case_k == sym("cmp-r") || __xar_case_k == sym("and-bm") {
         0
@@ -2843,7 +2842,7 @@ fn xav_a64_check_exit(st: Vec<Val>, fn_name: String, idx: i64, what: String) -> 
 /// provenance `(ctop-m, ccand-m, crec-m)` using a strict whitelist: ANY non-whitelisted op reading a pointer value
 /// taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
 // local
-fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_off: i64, fp_off: i64) -> (XaiIntIntMap, XaiIntIntMap, i64, i64, i64, i64) {
+fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_off: i64, fp_off: i64, t2_in_b: i64) -> (XaiIntIntMap, XaiIntIntMap, i64, i64, i64, i64) {
     let op = head(ins);
     let keep = (wmask ^ 2147483647);
     let tc_in = al_at(st, 14);
@@ -2890,7 +2889,7 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
             (!(((ctop_in | crec_in) & xav_bit(xav_i2(ins))) == 0))) {
             (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
         } else if (!al_truthy(&(is_tc))) {
-            (tc0, stk0, (unk0 | xav_a64_link_taint_mask(ins, st, wmask)), ctop0, ccand0, crec0)
+            (tc0, stk0, (unk0 | xav_a64_link_taint_mask(ins, st, wmask, t2_in_b)), ctop0, ccand0, crec0)
         } else if (al_eq(op, sym("ldr-x")) && (al_wrap((toff + xav_i3(ins))) == 208)) {
             (tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0)
         } else if al_truthy(&(xav_a64_tc_plain_load_p(ins, toff))) {
@@ -2999,7 +2998,7 @@ fn xav_a64_step_ptrs(ins: Vec<Val>, st: Vec<Val>, wmask: i64, framed: bool, sp_o
         (tc0, stk0, (unk0 | if al_truthy(&(reads_ptr)) {
             (wmask & 2147483647)
         } else {
-            xav_a64_link_taint_mask(ins, st, wmask)
+            xav_a64_link_taint_mask(ins, st, wmask, t2_in_b)
         }), ctop0, ccand0, crec0)
     }
 }
@@ -3889,7 +3888,7 @@ fn xav_a64_env_wr_p(st: Vec<Val>, r: Val) -> bool {
 
 /// Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
 // local
-fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String, idx: i64, next_brk: bool, in_pat: bool) -> (bool, Vec<Val>, String) {
+fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, strict_p: bool, fn_name: String, idx: i64, next_brk: bool, in_pat: bool, t2_in_b: i64) -> (bool, Vec<Val>, String) {
     let op = head(ins);
     let wmask = xav_a64_gpr_write_mask(ins);
     let e_sa = xav_a64_sa_store_err(ins, st, fn_name, idx);
@@ -3899,7 +3898,7 @@ fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_l
     } else {
         let (e_res, nhp_rem) = xav_a64_check_reserved_writes(ins, st, wmask, strict_p, fn_name, idx);
         let e_pol = if (e_res == "") {
-            xav_a64_inst_policy_err(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx)
+            xav_a64_inst_policy_err(ins, st, fn_entries, local_lbls, strict_p, fn_name, idx, t2_in_b)
         } else {
             e_res
         };
@@ -3914,7 +3913,7 @@ fn xav_a64_step_inst(ins: Vec<Val>, st: Vec<Val>, fn_entries: XaiStrSet, local_l
                 let (ndirty, nsaves1) = xav_a64_step_cs_fp(ins, st, ndirty0, nsaves0);
                 let nsaves = (if (al_truthy(&(al_at(st, 2))) && (!al_truthy(&(nfps)))) { HashMap::new() } else { nsaves1 });
                 let (nub, num) = xav_a64_step_ubnds(ins, al_at(st, 6), al_at(st, 7), wmask);
-                let (ntc, nstk, nunk, nctop, nccand, ncrec) = xav_a64_step_ptrs(ins, st, wmask, nfr, nsp, nfpo);
+                let (ntc, nstk, nunk, nctop, nccand, ncrec) = xav_a64_step_ptrs(ins, st, wmask, nfr, nsp, nfpo, t2_in_b);
                 let nconsts = xav_a64_step_consts(ins, al_at(st, 13), wmask, fn_entries, strict_p, fn_name);
                 let nhp_pre = xav_a64_step_hp_pre(ins, al_at(st, 8), al_at(st, 13), wmask);
                 let keep = (wmask ^ 2147483647);
@@ -4474,14 +4473,14 @@ fn xav_a64_term_throw_edges(ins0: Vec<Val>, st: Vec<Val>, fn_name: String, idx: 
 /// extra edges lead from potential throw points to the function's own catch handlers and `dead` marks a block cut short
 /// by a call to a noreturn trap / unwind label (xav-a64-trap-lbl-p), whose fallthrough never executes.
 // local
-fn xav_a64_step_blk_body(imap: Vec<Val>, s: i64, i: i64, lim: i64, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, l2b: XaiStrIntMap, strict_p: bool, fn_name: String, acc: Vec<Val>) -> (bool, Vec<Val>, String, Vec<Val>, bool) {
+fn xav_a64_step_blk_body(imap: Vec<Val>, s: i64, i: i64, lim: i64, st: Vec<Val>, fn_entries: XaiStrSet, local_lbls: XaiStrSet, l2b: XaiStrIntMap, strict_p: bool, fn_name: String, acc: Vec<Val>, t2_in_b: i64) -> (bool, Vec<Val>, String, Vec<Val>, bool) {
     if (i >= lim) {
         (true, st, "", acc, None)
     } else {
         let ins = al_at(imap, i);
         let next_brk = ((al_wrap((i + 1)) < imap.len()) && (al_at(imap, al_wrap((i + 1))) == vec![sym("brk"), 0]));
         let k = xav_a64_catch_enter_k(imap, s, lim, i);
-        let (ok, nst, err) = xav_a64_step_inst(ins, st, fn_entries, local_lbls, strict_p, fn_name, i, next_brk, (k >= 0));
+        let (ok, nst, err) = xav_a64_step_inst(ins, st, fn_entries, local_lbls, strict_p, fn_name, i, next_brk, (k >= 0), t2_in_b);
         if ((!al_truthy(&(ok))) || (!(xav_a64_fuel_tick_err(imap, s, i, st, fn_name) == ""))) {
             (None, st, (if (!al_truthy(&(ok))) { err } else { xav_a64_fuel_tick_err(imap, s, i, st, fn_name) }), acc, None)
         } else {
@@ -4492,7 +4491,7 @@ fn xav_a64_step_blk_body(imap: Vec<Val>, s: i64, i: i64, lim: i64, st: Vec<Val>,
             } else if (al_eq(head(ins), sym("bl")) && al_truthy(&(xav_a64_trap_lbl_p(xav_i1(ins))))) {
                 (true, nst2, "", acc1, true)
             } else {
-                xav_a64_step_blk_body(imap, s, al_wrap((i + 1)), lim, nst2, fn_entries, local_lbls, l2b, strict_p, fn_name, acc1)
+                xav_a64_step_blk_body(imap, s, al_wrap((i + 1)), lim, nst2, fn_entries, local_lbls, l2b, strict_p, fn_name, acc1, t2_in_b)
             }
         }
     }
@@ -4668,7 +4667,7 @@ fn xav_a64_push_edges_env(edges: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, wl: V
 
 /// Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
 // local
-fn xav_a64_wl_loop(wl: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, bmap: Vec<Val>, imap: Vec<Val>, l2b: XaiStrIntMap, llbls: XaiStrSet, jtbl_m: HashMap<String, Vec<Val>>, fn_entries: XaiStrSet, strict_p: bool, fn_name: String, steps: i64, max_steps: i64) -> (bool, String) {
+fn xav_a64_wl_loop(wl: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, bmap: Vec<Val>, imap: Vec<Val>, l2b: XaiStrIntMap, llbls: XaiStrSet, jtbl_m: HashMap<String, Vec<Val>>, fn_entries: XaiStrSet, strict_p: bool, fn_name: String, steps: i64, max_steps: i64, t2_in_b: i64) -> (bool, String) {
     if wl.is_none() {
         (true, "OK")
     } else if (steps > max_steps) {
@@ -4684,7 +4683,7 @@ fn xav_a64_wl_loop(wl: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, bmap: Vec<Val>,
         let is_catch_tail = (tail_n > 0);
         let last_op = head(al_at(imap, al_wrap((e - 1))));
         let body_end = (if al_truthy(&(is_catch_tail)) { al_wrap((e - tail_n)) } else { (if al_truthy(&(xav_a64_term_op_p(last_op))) { al_wrap((e - 1)) } else { e }) });
-        let (okb, st1, eb, xedges, dead) = xav_a64_step_blk_body(imap, s, s, body_end, st0, fn_entries, llbls, l2b, strict_p, fn_name, None);
+        let (okb, st1, eb, xedges, dead) = xav_a64_step_blk_body(imap, s, s, body_end, st0, fn_entries, llbls, l2b, strict_p, fn_name, None, t2_in_b);
         if (!al_truthy(&(okb))) {
             (None, eb)
         } else if al_truthy(&(dead)) {
@@ -4692,7 +4691,7 @@ fn xav_a64_wl_loop(wl: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, bmap: Vec<Val>,
             if (!al_truthy(&(okp))) {
                 (None, ep)
             } else {
-                xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+                xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps, t2_in_b)
             }
         } else if al_truthy(&(is_catch_tail)) {
             if (!((!((al_at(st1, 20) & 2) == 0)) && (!((al_at(st1, 17) & xav_bit(9)) == 0)))) {
@@ -4704,7 +4703,7 @@ fn xav_a64_wl_loop(wl: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, bmap: Vec<Val>,
                 if (!al_truthy(&(okp))) {
                     (None, ep)
                 } else {
-                    xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+                    xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps, t2_in_b)
                 }
             }
         } else {
@@ -4723,7 +4722,7 @@ fn xav_a64_wl_loop(wl: Vec<Val>, in_map: HashMap<i64, Vec<Val>>, bmap: Vec<Val>,
                 if (!al_truthy(&(okp))) {
                     (None, ep)
                 } else {
-                    xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps)
+                    xav_a64_wl_loop(nwl, nim, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, al_wrap((steps + 1)), max_steps, t2_in_b)
                 }
             }
         }
@@ -4830,10 +4829,9 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
                     } else {
                         xav_a64_entry_st()
                     });
-                    let (ok, msg) = xav_a64_wl_loop(vec![0], in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))));
+                    let (ok, msg) = xav_a64_wl_loop(vec![0], in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))), xav_t2_fn_in_bytes(fent, lmod));
                     let (ok1, msg1) = (if al_truthy(&(ok)) { xav_a64_csp_check(fent, imap, cfg, lmod) } else { (ok, msg) });
-                    let (ok2, msg2) = (if al_truthy(&(ok1)) { xav_a64_tier2_check(fent, imap, cfg, lmod) } else { (ok1, msg1) });
-                    (ok2, msg2, n)
+                    (ok1, msg1, n)
                 }
             }
         }
@@ -4931,7 +4929,13 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
                     if (!al_truthy(&(ok_m))) {
                         (None, concat("[", mode, " A64-MIR] ", msg_m), al_wrap((nf_h + nf_l)), mf, mi)
                     } else {
-                        (true, "OK", al_wrap((nf_h + nf_l)), mf, mi)
+                        let v2_p = (nth(1, xav_mir_dump_root_of(form, "a64")) == 2);
+                        let (ok_t2, msg_t2) = xav_a64_tier2_verify_mod(mir_fns, lmod, v2_p);
+                        if (!al_truthy(&(ok_t2))) {
+                            (None, concat("[", mode, " A64-MIR-T2] ", msg_t2), al_wrap((nf_h + nf_l)), mf, mi)
+                        } else {
+                            (true, "OK", al_wrap((nf_h + nf_l)), mf, mi)
+                        }
                     }
                 }
             }

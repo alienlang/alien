@@ -3305,7 +3305,12 @@ xa_dump_air_mir_fns_loop(Funcs, FnLblMap, DataMap, Cmod, Facts, Ipra, Acc) ->
                             false -> " nil\n"
                         end,
                         xa_ir_sexp_list(Ninsts),
-                        xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(Jtbls), xa_be_x64_tier2_dump_ev(Afn, Ninsts), ")\n")
+                        xa_cat4(
+                            " ",
+                            xa_dump_air_mir_jtbls_sexp(Jtbls),
+                            xa_be_x64_tier2_dump_ev_data(Afn, Ninsts, xa_cmod_xcmdata(NewCmod)),
+                            ")\n"
+                        )
                     ),
                     xa_dump_air_mir_fns_loop(
                         al_cdr(Funcs),
@@ -3461,7 +3466,12 @@ xa_dump_air_a64_fns_loop(Funcs, FnLblMap, DataMap, Cmod, Target, SvM, Nhr, Acc) 
                             false -> " nil\n"
                         end,
                         xa_dump_air_a64_insts(IrList),
-                        xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(Jtbls), xa_be_a64_mir_dump_ev(Afn, IrList), ")\n")
+                        xa_cat4(
+                            " ",
+                            xa_dump_air_mir_jtbls_sexp(Jtbls),
+                            xa_be_a64_mir_dump_ev_data(Afn, IrList, xa_cmod_xcmdata(NewCmod)),
+                            ")\n"
+                        )
                     ),
                     xa_dump_air_a64_fns_loop(
                         al_cdr(Funcs),

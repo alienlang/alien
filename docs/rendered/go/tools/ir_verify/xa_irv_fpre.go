@@ -3805,27 +3805,19 @@ func xavFpMirMaxNgc(insts []any, mx int64) int64 {
 	}
 }
 
-// Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps.
+// Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps, preserving optional `(ev 1 ...)` evidence.
 // local
 func xavFpNormMirFns(fns []any, o2P bool, acc []any) []any {
 	if (fns == nil) {
 		return reverse(acc)
 	} else {
 		fe := alHead(fns)
+		flen := xavListLen(fe)
 		ngc0 := nth(1, fe)
 		ngc := func() any { if (alTruthy(o2P) && alTruthy(fixnump(ngc0)) && (ngc0 == 0)) { return xavFpMirMaxNgc(nth(4, fe), 0) }; return ngc0 }()
-		return xavFpNormMirFns(
-			alTail(fns),
-			o2P,
-			alCons([]any{
-				nth(0, fe),
-				ngc,
-				nth(2, fe),
-				nth(3, fe),
-				nth(4, fe),
-				func() any { if (xavListLen(fe) >= 6) { return nth(5, fe) }; return nil }(),
-			}, acc),
-		)
+		jts := func() any { if (flen >= 6) { return nth(5, fe) }; return nil }()
+		nfe := func() any { if (flen >= 7) { return []any{nth(0, fe), ngc, nth(2, fe), nth(3, fe), nth(4, fe), jts, nth(6, fe)} }; return []any{nth(0, fe), ngc, nth(2, fe), nth(3, fe), nth(4, fe), jts} }()
+		return xavFpNormMirFns(alTail(fns), o2P, alCons(nfe, acc))
 	}
 }
 
@@ -3834,7 +3826,7 @@ func xavFpNormMirFns(fns []any, o2P bool, acc []any) []any {
 func xavFpVerifyUserIr(form0 any) string {
 	o2P := alEqual(nth(1, form0), "air-m4b-o2")
 	mirFns := xavFpNormMirFns(nth(4, form0), o2P, nil)
-	form5 := []any{alSym("xa-air-mir-dump"), nth(1, form0), nth(2, form0), nth(3, form0), mirFns}
+	form5 := []any{alHead(form0), nth(1, form0), nth(2, form0), nth(3, form0), mirFns}
 	ok, msg, _, _, _ := xavVerifyAirFormRt(form5, xavMakeRtTablesImage())
 	if alTruthy(ok) {
 		return ""

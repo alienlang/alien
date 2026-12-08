@@ -3239,7 +3239,12 @@ func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, facts a
 				alStr(totBytes),
 				func() any { if alTruthy(noguardP) { return " t\n" }; return " nil\n" }(),
 				xaIrSexpList(ninsts),
-				xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), xaBeX64Tier2DumpEv(afn, ninsts), ")\n"),
+				xaCat4(
+					" ",
+					xaDumpAirMirJtblsSexp(jtbls),
+					xaBeX64Tier2DumpEvData(afn, ninsts, xaCmodXcmdata(newCmod)),
+					")\n",
+				),
 			)
 			return xaDumpAirMirFnsLoop(
 				alTail(funcs),
@@ -3392,7 +3397,12 @@ func xaDumpAirA64FnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, target 
 				alStr(totBytes),
 				func() any { if alTruthy(noguardP) { return " t\n" }; return " nil\n" }(),
 				xaDumpAirA64Insts(irList),
-				xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), xaBeA64MirDumpEv(afn, irList), ")\n"),
+				xaCat4(
+					" ",
+					xaDumpAirMirJtblsSexp(jtbls),
+					xaBeA64MirDumpEvData(afn, irList, xaCmodXcmdata(newCmod)),
+					")\n",
+				),
 			)
 			return xaDumpAirA64FnsLoop(
 				alTail(funcs),

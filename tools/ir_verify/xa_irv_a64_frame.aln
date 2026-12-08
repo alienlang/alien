@@ -38,14 +38,35 @@
   (let ((lo (fx+ toff (xav-a64-load-off ins))))
     (xav-a64-tc-plain-span-p lo (fx+ lo (xav-a64-load-width (car ins))))))
 
+;; Return incoming Tier-2 stack-argument byte count `8 * M-IN` for MIR entry `fent` when `lmod` is present (so
+;; `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
+;; or 0 otherwise.
+(def xav-t2-fn-in-bytes (fent lmod) -> i64
+  (if (or (null lmod) (not (and (pairp fent) (fx= (xav-list-len fent) 7))))
+    0
+    (let ((t2 (xav-t2-find-section (nth 6 fent))))
+      (if (and (pairp t2) (fx= (xav-list-len t2) 7) (fixnump (nth 3 t2)) (fx> (nth 3 t2) 0) (fx<= (nth 3 t2) 4096))
+        (fx* 8 (nth 3 t2))
+        0))))
+
+;; Build `fn-name -> t2-in-bytes` map across MIR entries `fents` when `lmod` is present (empty map otherwise).
+(def xav-t2-in-bytes-map (fents lmod acc)
+  (if (or (null lmod) (not (pairp fents)))
+    acc
+    (let* ((fe (car fents))
+           (nb (xav-t2-fn-in-bytes fe lmod)))
+      (xav-t2-in-bytes-map (cdr fents) lmod
+        (if (and (fx> nb 0) (stringp (nth 0 fe))) (put acc (nth 0 fe) nb) acc)))))
+
 ;; Why load `ins` (GPR or FP/SIMD, single, pair, register-offset or acquire) may read an address that no register map
 ;; follows: 1 a saved frame link (the own saved x29 `[fp, fp+8)` while the frame record is pushed, any word of the
-;; caller's frame at or above the entry sp, a stale word below sp, where a returned callee's frame record holds this
-;; function's x29, any word through x29 of an unframed function, the caller's frame record, or through an unknown-offset
-;; frame, TC or catch-record pointer, or a register-offset load with a frame base or index); 2 a private thread-context
-;; word (TC bytes outside the plain-data ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224]
-;; that holds the caller's frame pointer, or a register-offset load with an x28 or TC pointer base or index); 0 neither.
-(def- xav-a64-link-load-kind ((ins list) (st vec)) -> i64
+;; caller's frame at or above the entry sp outside the verified `[0, t2-in-b)` Tier-2 incoming stack-argument window,
+;; a stale word below sp, where a returned callee's frame record holds this function's x29, any word through x29 of an
+;; unframed function, the caller's frame record, or through an unknown-offset frame, TC or catch-record pointer, or a
+;; register-offset load with a frame base or index); 2 a private thread-context word (TC bytes outside the plain-data
+;; ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224] that holds the caller's frame pointer,
+;; or a register-offset load with an x28 or TC pointer base or index); 0 neither.
+(def- xav-a64-link-load-kind ((ins list) (st vec) (t2-in-b i64)) -> i64
   (let* ((op (car ins))
          (w (xav-a64-load-width op))
          (di (xav-a64-dyn-index ins)))
@@ -66,21 +87,23 @@
                (is-stk
                 (let* ((lo (fx+ boff off))
                        (hi (fx+ lo w)))
-                  (if (or (fx> hi 0) (fx< lo (at st 0)) (and (at st 2) (fx< lo (fx+ (at st 3) 8)) (fx> hi (at st 3)))) 1 0)))
+                  (if (or (and (fx> hi 0) (or (fx< lo 0) (fx> hi t2-in-b))) (fx< lo (at st 0))
+                          (and (at st 2) (fx< lo (fx+ (at st 3) 8)) (fx> hi (at st 3))))
+                    1 0)))
                (is-tc (if (xav-a64-tc-plain-load-p ins toff) 0 2))
                ((or (fx= b 29) (xav-a64-unk-ptr-reg-p b st)) 1)
                (t 0)))))))))
 
 ;; True when load `ins` may read a saved frame link or a private thread-context word (xav-a64-link-load-kind), a stack,
 ;; frame or TC address that no register map follows.
-(def xav-a64-link-load-p ((ins list) (st vec)) -> bool
-  (not (fx= (xav-a64-link-load-kind ins st) 0)))
+(def xav-a64-link-load-p ((ins list) (st vec) (t2-in-b i64)) -> bool
+  (not (fx= (xav-a64-link-load-kind ins st t2-in-b) 0)))
 
 ;; GPR mask (x0..x28) that the frame-link taint marks as unknown-offset frame pointers after `ins`, or 0: every GPR a
 ;; load that may read a saved frame link or a private TC word (xav-a64-link-load-p) writes, so the loaded word can be
 ;; neither written through, stored, moved into an FP/SIMD register nor returned.
-(def xav-a64-link-taint-mask ((ins list) (st vec) (wmask i64)) -> i64
-  (if (and (not (fx= (fxand wmask 536870911) 0)) (xav-a64-link-load-p ins st)) (fxand wmask 536870911) 0))
+(def xav-a64-link-taint-mask ((ins list) (st vec) (wmask i64) (t2-in-b i64)) -> i64
+  (if (and (not (fx= (fxand wmask 536870911) 0)) (xav-a64-link-load-p ins st t2-in-b)) (fxand wmask 536870911) 0))
 
 ;; True when `op` loads an FP/SIMD register (single, pair or register-offset).
 (def- xav-a64-fp-load-op-p (op) -> bool
@@ -92,8 +115,8 @@
 ;; is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
 ;; (xav-a64-check-inst-policy). "" or why.
 (def xav-a64-inst-policy-err ((ins list) (st vec) (fn-entries xai-str-set) (local-lbls xai-str-set) (strict-p bool)
-                              (fn-name str) (idx i64)) -> str
-  (let ((k (if (xav-a64-fp-load-op-p (car ins)) (xav-a64-link-load-kind ins st) 0)))
+                              (fn-name str) (idx i64) (t2-in-b i64)) -> str
+  (let ((k (if (xav-a64-fp-load-op-p (car ins)) (xav-a64-link-load-kind ins st t2-in-b) 0)))
     (cond
       ((fx= k 1) (cat fn-name "@" (str idx) ": saved frame link escapes into an FP/SIMD register"))
       ((fx= k 2) (cat fn-name "@" (str idx) ": private thread-context word escapes into an FP/SIMD register"))

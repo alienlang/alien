@@ -2251,11 +2251,58 @@
 ;; Root symbol of AArch64 MIR dumps: `xa-air-a64-mir-dump` until W13-A switches to `xa-air-a64-mir-dump-v2`.
 (def xa-be-a64-mir-dump-root () "xa-air-a64-mir-dump")
 
+;; Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`.
+(def xa-be-a64-t2-collect-ro-lbls (insts acc)
+  (if (null insts)
+    acc
+    (let* ((ins (car insts))
+           (op (if (pairp ins) (car ins) nil))
+           (lbl (cond
+                  ((and (or (eq op 'adr-lbl) (eq op 'adrp)) (fx>= (xa-list-len ins) 3) (stringp (nth 2 ins)))
+                   (nth 2 ins))
+                  ((and (eq op 'add-lo12) (fx>= (xa-list-len ins) 4) (stringp (nth 3 ins)))
+                   (nth 3 ins))
+                  (t nil))))
+      (xa-be-a64-t2-collect-ro-lbls (cdr insts) (if (stringp lbl) (put acc lbl t) acc)))))
+
+;; Scan reversed `xcmdata` for immutable 8B AArch64 pool entries `(50) (0 lbl) (46 bits)` whose `lbl` is in `want`.
+(def xa-be-a64-t2-rodata-scan (xs want seen acc)
+  (if (null xs)
+    acc
+    (let ((d0 (car xs)) (r1 (cdr xs)))
+      (if (and (pairp d0) (eq (car d0) 46) (numberp (cadr d0))
+               (pairp r1) (pairp (car r1)) (eq (car (car r1)) 0) (stringp (cadr (car r1)))
+               (has want (cadr (car r1))) (not (has seen (cadr (car r1))))
+               (pairp (cdr r1)) (equal (car (cdr r1)) '(50)))
+        (let* ((lbl (cadr (car r1)))
+               (bits (cadr d0))
+               (row (cat " (" (cat (xa-ir-sexp-esc lbl) (cat " " (cat (str bits) ")"))))))
+          (xa-be-a64-t2-rodata-scan (cdr r1) want (put seen lbl t) (cat row acc)))
+        (xa-be-a64-t2-rodata-scan r1 want seen acc)))))
+
+;; Format optional ` (rodata (LBL BITS) ...)` evidence section for AArch64 rodata constants referenced in `ir-list`.
+(def xa-be-a64-t2-fmt-rodata (ir-list xcmdata)
+  (if (null xcmdata)
+    ""
+    (let ((want (xa-be-a64-t2-collect-ro-lbls ir-list (map))))
+      (if (fx= (map-len want) 0)
+        ""
+        (let ((rows (xa-be-a64-t2-rodata-scan xcmdata want (map) "")))
+          (if (equal rows "") "" (cat " (rodata" (cat rows ")"))))))))
+
+;; Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: includes `(rodata ...)`
+;; when `ir-list` loads rodata pool constants for Tier-2 out-slot calls.
+(def xa-be-a64-mir-dump-ev-data (afn ir-list xcmdata)
+  (let ((t2 (xa-be-a64-tier2-dump-ev afn ir-list)))
+    (if (equal t2 "")
+      ""
+      (let ((ro (if (fx> (xa-be-a64-tier2-out-bytes afn) 0) (xa-be-a64-t2-fmt-rodata ir-list xcmdata) "")))
+        (cat " (ev 1 " (cat t2 (cat ro ")")))))))
+
 ;; Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
 ;; ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
 (def xa-be-a64-mir-dump-ev (afn ir-list)
-  (let ((t2 (xa-be-a64-tier2-dump-ev afn ir-list)))
-    (if (equal t2 "") "" (cat " (ev 1 " (cat t2 ")")))))
+  (xa-be-a64-mir-dump-ev-data afn ir-list nil))
 
 ;; Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
 ;; the `-v2` root with the verified AIR-L module `air-l`).

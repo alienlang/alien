@@ -2179,7 +2179,6 @@ func xavA64Vbit(r any) int64 {
 
 // Return the bitmask of FP/SIMD destination registers v0..v31 written by `ins` (scalar FP ops, FP loads, NEON lane and
 // vector ops, `fmov-dx`/`scvtf-dx`/`v-dup-gpr` from a GPR); `bl`/`blr` count none here.
-// local
 func xavA64FpDestMask(ins []any) int64 {
 	__xar_case_k := alHead(ins)
 	switch __xar_case_k {
@@ -2705,7 +2704,7 @@ func xavA64CheckExit(st []any, fnName string, idx int64, what string) string {
 // provenance `(ctop-m, ccand-m, crec-m)` using a strict whitelist: ANY non-whitelisted op reading a pointer value
 // taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
 // local
-func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, fpOff int64) (XaiIntIntMap, XaiIntIntMap, int64, int64, int64, int64) {
+func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, fpOff int64, t2InB int64) (XaiIntIntMap, XaiIntIntMap, int64, int64, int64, int64) {
 	op := alHead(ins)
 	keep := (wmask ^ 2147483647)
 	tcIn := alAt(st, 14)
@@ -2752,7 +2751,7 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 			(!(((ctopIn | crecIn) & xavBit(xavI2(ins))) == 0))) {
 			return tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0
 		} else if (!alTruthy(isTc)) {
-			return tc0, stk0, (unk0 | xavA64LinkTaintMask(ins, st, wmask)), ctop0, ccand0, crec0
+			return tc0, stk0, (unk0 | xavA64LinkTaintMask(ins, st, wmask, t2InB)), ctop0, ccand0, crec0
 		} else if (alEq(op, alSym("ldr-x")) && (alWrap((toff + xavI3(ins))) == 208)) {
 			return tc0, stk0, (unk0 | rbit), (ctop0 | rbit), ccand0, crec0
 		} else if alTruthy(xavA64TcPlainLoadP(ins, toff)) {
@@ -2865,7 +2864,7 @@ func xavA64StepPtrs(ins []any, st []any, wmask int64, framed bool, spOff int64, 
 	} else {
 		pm := (xavA64AllPtrMask(st) | xavBit(31))
 		readsPtr := (!((xavA64GprValReadMask(ins) & pm) == 0))
-		return tc0, stk0, (unk0 | func() any { if alTruthy(readsPtr) { return (wmask & 2147483647) }; return xavA64LinkTaintMask(ins, st, wmask) }()), ctop0, ccand0, crec0
+		return tc0, stk0, (unk0 | func() any { if alTruthy(readsPtr) { return (wmask & 2147483647) }; return xavA64LinkTaintMask(ins, st, wmask, t2InB) }()), ctop0, ccand0, crec0
 	}
 }
 
@@ -3757,7 +3756,7 @@ func xavA64EnvWrP(st []any, r any) bool {
 
 // Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
 // local
-func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSet, strictP bool, fnName string, idx int64, nextBrk bool, inPat bool) (bool, []any, string) {
+func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSet, strictP bool, fnName string, idx int64, nextBrk bool, inPat bool, t2InB int64) (bool, []any, string) {
 	op := alHead(ins)
 	wmask := xavA64GprWriteMask(ins)
 	eSa := xavA64SaStoreErr(ins, st, fnName, idx)
@@ -3766,7 +3765,7 @@ func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSe
 		return nil, st, eSt
 	} else {
 		eRes, nhpRem := xavA64CheckReservedWrites(ins, st, wmask, strictP, fnName, idx)
-		ePol := func() any { if alEqual(eRes, "") { return xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx) }; return eRes }()
+		ePol := func() any { if alEqual(eRes, "") { return xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx, t2InB) }; return eRes }()
 		if (!(alEqual(ePol, ""))) {
 			return nil, st, ePol
 		} else {
@@ -3778,7 +3777,7 @@ func xavA64StepInst(ins []any, st []any, fnEntries XaiStrSet, localLbls XaiStrSe
 				ndirty, nsaves1 := xavA64StepCsFp(ins, st, ndirty0, nsaves0)
 				nsaves := func() any { if (alTruthy(alAt(st, 2)) && (!alTruthy(nfps))) { return map[any]any{} }; return nsaves1 }()
 				nub, num := xavA64StepUbnds(ins, alAt(st, 6), alAt(st, 7), wmask)
-				ntc, nstk, nunk, nctop, nccand, ncrec := xavA64StepPtrs(ins, st, wmask, nfr, nsp, nfpo)
+				ntc, nstk, nunk, nctop, nccand, ncrec := xavA64StepPtrs(ins, st, wmask, nfr, nsp, nfpo, t2InB)
 				nconsts := xavA64StepConsts(ins, alAt(st, 13), wmask, fnEntries, strictP, fnName)
 				nhpPre := xavA64StepHpPre(ins, alAt(st, 8), alAt(st, 13), wmask)
 				keep := (wmask ^ 2147483647)
@@ -4381,7 +4380,7 @@ func xavA64TermThrowEdges(ins0 []any, st []any, fnName string, idx int64) (bool,
 // extra edges lead from potential throw points to the function's own catch handlers and `dead` marks a block cut short
 // by a call to a noreturn trap / unwind label (xav-a64-trap-lbl-p), whose fallthrough never executes.
 // local
-func xavA64StepBlkBody(imap []any, s int64, i int64, lim int64, st []any, fnEntries XaiStrSet, localLbls XaiStrSet, l2b XaiStrIntMap, strictP bool, fnName string, acc []any) (bool, []any, string, []any, bool) {
+func xavA64StepBlkBody(imap []any, s int64, i int64, lim int64, st []any, fnEntries XaiStrSet, localLbls XaiStrSet, l2b XaiStrIntMap, strictP bool, fnName string, acc []any, t2InB int64) (bool, []any, string, []any, bool) {
 	if (i >= lim) {
 		return true, st, "", acc, nil
 	} else {
@@ -4389,7 +4388,7 @@ func xavA64StepBlkBody(imap []any, s int64, i int64, lim int64, st []any, fnEntr
 		nextBrk := ((alWrap((i + 1)) < alLen(imap)) &&
 			alEqual(alAt(imap, alWrap((i + 1))), []any{alSym("brk"), 0}))
 		k := xavA64CatchEnterK(imap, s, lim, i)
-		ok, nst, err := xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, i, nextBrk, (k >= 0))
+		ok, nst, err := xavA64StepInst(ins, st, fnEntries, localLbls, strictP, fnName, i, nextBrk, (k >= 0), t2InB)
 		if ((!alTruthy(ok)) || (!(alEqual(xavA64FuelTickErr(imap, s, i, st, fnName), "")))) {
 			return nil, st, func() any { if (!alTruthy(ok)) { return err }; return xavA64FuelTickErr(imap, s, i, st, fnName) }(), acc, nil
 		} else {
@@ -4412,6 +4411,7 @@ func xavA64StepBlkBody(imap []any, s int64, i int64, lim int64, st []any, fnEntr
 					strictP,
 					fnName,
 					acc1,
+					t2InB,
 				)
 			}
 		}
@@ -4585,7 +4585,7 @@ func xavA64PushEdgesEnv(edges []any, inMap map[int64][]any, wl []any, fnName str
 
 // Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
 // local
-func xavA64WlLoop(wl []any, inMap map[int64][]any, bmap []any, imap []any, l2b XaiStrIntMap, llbls XaiStrSet, jtblM map[string][]any, fnEntries XaiStrSet, strictP bool, fnName string, steps int64, maxSteps int64) (bool, string) {
+func xavA64WlLoop(wl []any, inMap map[int64][]any, bmap []any, imap []any, l2b XaiStrIntMap, llbls XaiStrSet, jtblM map[string][]any, fnEntries XaiStrSet, strictP bool, fnName string, steps int64, maxSteps int64, t2InB int64) (bool, string) {
 	if (wl == nil) {
 		return true, "OK"
 	} else if (steps > maxSteps) {
@@ -4609,7 +4609,7 @@ func xavA64WlLoop(wl []any, inMap map[int64][]any, bmap []any, imap []any, l2b X
 				return e
 			}
 		}()
-		okb, st1, eb, xedges, dead := xavA64StepBlkBody(imap, s, s, bodyEnd, st0, fnEntries, llbls, l2b, strictP, fnName, nil)
+		okb, st1, eb, xedges, dead := xavA64StepBlkBody(imap, s, s, bodyEnd, st0, fnEntries, llbls, l2b, strictP, fnName, nil, t2InB)
 		if (!alTruthy(okb)) {
 			return nil, eb
 		} else if alTruthy(dead) {
@@ -4630,6 +4630,7 @@ func xavA64WlLoop(wl []any, inMap map[int64][]any, bmap []any, imap []any, l2b X
 					fnName,
 					alWrap((steps + 1)),
 					maxSteps,
+					t2InB,
 				)
 			}
 		} else if alTruthy(isCatchTail) {
@@ -4655,6 +4656,7 @@ func xavA64WlLoop(wl []any, inMap map[int64][]any, bmap []any, imap []any, l2b X
 						fnName,
 						alWrap((steps + 1)),
 						maxSteps,
+						t2InB,
 					)
 				}
 			}
@@ -4690,6 +4692,7 @@ func xavA64WlLoop(wl []any, inMap map[int64][]any, bmap []any, imap []any, l2b X
 						fnName,
 						alWrap((steps + 1)),
 						maxSteps,
+						t2InB,
 					)
 				}
 			}
@@ -4802,10 +4805,10 @@ func xavA64VerifyFnCfg(fent []any, fnEntries XaiStrSet, strictP bool, cfg any, l
 	fnName,
 	0,
 	alWrap((256 + alWrap((nb * 32)))),
+	xavT2FnInBytes(fent, lmod),
 )
 					ok1, msg1 := func() any { if alTruthy(ok) { return xavA64CspCheck(fent, imap, cfg, lmod) }; return alValues(ok, msg) }()
-					ok2, msg2 := func() any { if alTruthy(ok1) { return xavA64Tier2Check(fent, imap, cfg, lmod) }; return alValues(ok1, msg1) }()
-					return ok2, msg2, n
+					return ok1, msg1, n
 				}
 			}
 		}
@@ -4927,7 +4930,13 @@ func xavA64VerifyFormRt(form any, rtTbls []any) (bool, string, int64, int64, int
 					if (!alTruthy(okM)) {
 						return nil, alCat("[", mode, " A64-MIR] ", msgM), alWrap((nfH + nfL)), mf, mi
 					} else {
-						return true, "OK", alWrap((nfH + nfL)), mf, mi
+						v2P := alEqual(nth(1, xavMirDumpRootOf(form, "a64")), 2)
+						okT2, msgT2 := xavA64Tier2VerifyMod(mirFns, lmod, v2P)
+						if (!alTruthy(okT2)) {
+							return nil, alCat("[", mode, " A64-MIR-T2] ", msgT2), alWrap((nfH + nfL)), mf, mi
+						} else {
+							return true, "OK", alWrap((nfH + nfL)), mf, mi
+						}
 					}
 				}
 			}

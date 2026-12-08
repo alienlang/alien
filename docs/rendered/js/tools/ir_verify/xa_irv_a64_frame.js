@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 11 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 13 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -133,17 +133,52 @@ function xavA64TcPlainLoadP(ins, toff) {
 }
 
 /**
+ * Return incoming Tier-2 stack-argument byte count `8 * M-IN` for MIR entry `fent` when `lmod` is present (so
+ * `xav-tier2-verify-mod` validates `M-IN` against the bound AIR-L signature and every caller's out-slot stores),
+ * or 0 otherwise.
+ */
+/** @returns {bigint} */
+function xavT2FnInBytes(fent, lmod) {
+  if (((lmod === null) || (!(pairp(fent) && (xavListLen(fent) === 7n))))) {
+    return 0n;
+  } else {
+    const t2 = xavT2FindSection(nth(6n, fent));
+    if ((pairp(t2) &&
+      (xavListLen(t2) === 7n) &&
+      al_truthy(fixnump(nth(3n, t2))) &&
+      (nth(3n, t2) > 0n) &&
+      (nth(3n, t2) <= 4096n))) {
+      return al_wrap((8n * nth(3n, t2)));
+    } else {
+      return 0n;
+    }
+  }
+}
+
+/** Build `fn-name -> t2-in-bytes` map across MIR entries `fents` when `lmod` is present (empty map otherwise). */
+function xavT2InBytesMap(fents, lmod, acc) {
+  if (((lmod === null) || (!pairp(fents)))) {
+    return acc;
+  } else {
+    const fe = head(fents);
+    const nb = xavT2FnInBytes(fe, lmod);
+    return xavT2InBytesMap(tail(fents), lmod, (((nb > 0n) && stringp(nth(0n, fe))) ? mapPut(acc, nth(0n, fe), nb) : acc));
+  }
+}
+
+/**
  * Why load `ins` (GPR or FP/SIMD, single, pair, register-offset or acquire) may read an address that no register map
  * follows: 1 a saved frame link (the own saved x29 `[fp, fp+8)` while the frame record is pushed, any word of the
- * caller's frame at or above the entry sp, a stale word below sp, where a returned callee's frame record holds this
- * function's x29, any word through x29 of an unframed function, the caller's frame record, or through an unknown-offset
- * frame, TC or catch-record pointer, or a register-offset load with a frame base or index); 2 a private thread-context
- * word (TC bytes outside the plain-data ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224]
- * that holds the caller's frame pointer, or a register-offset load with an x28 or TC pointer base or index); 0 neither.
+ * caller's frame at or above the entry sp outside the verified `[0, t2-in-b)` Tier-2 incoming stack-argument window,
+ * a stale word below sp, where a returned callee's frame record holds this function's x29, any word through x29 of an
+ * unframed function, the caller's frame record, or through an unknown-offset frame, TC or catch-record pointer, or a
+ * register-offset load with a frame base or index); 2 a private thread-context word (TC bytes outside the plain-data
+ * ranges of xav-a64-tc-plain-span-p, such as the multi-value marker [x28 + 224] that holds the caller's frame pointer,
+ * or a register-offset load with an x28 or TC pointer base or index); 0 neither.
  */
 // local
-/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @returns {bigint} */
-function xavA64LinkLoadKind(ins, st) {
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {bigint} t2InB @returns {bigint} */
+function xavA64LinkLoadKind(ins, st, t2InB) {
   const op = head(ins);
   const w = xavA64LoadWidth(op);
   const di = xavA64DynIndex(ins);
@@ -175,7 +210,7 @@ function xavA64LinkLoadKind(ins, st) {
     if (al_truthy(isStk)) {
       const lo = al_wrap((boff + off));
       const hi = al_wrap((lo + w));
-      if (((hi > 0n) ||
+      if ((((hi > 0n) && ((lo < 0n) || (hi > t2InB))) ||
         (lo < al_at(st, 0n)) ||
         (al_truthy(al_at(st, 2n)) && (lo < al_wrap((al_at(st, 3n) + 8n))) && (hi > al_at(st, 3n))))) {
         return 1n;
@@ -200,9 +235,9 @@ function xavA64LinkLoadKind(ins, st) {
  * True when load `ins` may read a saved frame link or a private thread-context word (xav-a64-link-load-kind), a stack,
  * frame or TC address that no register map follows.
  */
-/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @returns {boolean} */
-function xavA64LinkLoadP(ins, st) {
-  return al_bool((!(xavA64LinkLoadKind(ins, st) === 0n)));
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {bigint} t2InB @returns {boolean} */
+function xavA64LinkLoadP(ins, st, t2InB) {
+  return al_bool((!(xavA64LinkLoadKind(ins, st, t2InB) === 0n)));
 }
 
 /**
@@ -210,9 +245,9 @@ function xavA64LinkLoadP(ins, st) {
  * load that may read a saved frame link or a private TC word (xav-a64-link-load-p) writes, so the loaded word can be
  * neither written through, stored, moved into an FP/SIMD register nor returned.
  */
-/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {bigint} wmask @returns {bigint} */
-function xavA64LinkTaintMask(ins, st, wmask) {
-  if (((!((wmask & 536870911n) === 0n)) && al_truthy(xavA64LinkLoadP(ins, st)))) {
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {bigint} wmask @param {bigint} t2InB @returns {bigint} */
+function xavA64LinkTaintMask(ins, st, wmask, t2InB) {
+  if (((!((wmask & 536870911n) === 0n)) && al_truthy(xavA64LinkLoadP(ins, st, t2InB)))) {
     return (wmask & 536870911n);
   } else {
     return 0n;
@@ -250,9 +285,9 @@ function xavA64FpLoadOpP(op) {
  * is refused (no register map follows an FP/SIMD register), then the call, indirect call, label and FP/SIMD move policy
  * (xav-a64-check-inst-policy). "" or why.
  */
-/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {XaiStrSet} fnEntries @param {XaiStrSet} localLbls @param {boolean} strictP @param {string} fnName @param {bigint} idx @returns {string} */
-function xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx) {
-  const k = (al_truthy(xavA64FpLoadOpP(head(ins))) ? xavA64LinkLoadKind(ins, st) : 0n);
+/** @param {readonly unknown[]} ins @param {readonly unknown[]} st @param {XaiStrSet} fnEntries @param {XaiStrSet} localLbls @param {boolean} strictP @param {string} fnName @param {bigint} idx @param {bigint} t2InB @returns {string} */
+function xavA64InstPolicyErr(ins, st, fnEntries, localLbls, strictP, fnName, idx, t2InB) {
+  const k = (al_truthy(xavA64FpLoadOpP(head(ins))) ? xavA64LinkLoadKind(ins, st, t2InB) : 0n);
   if ((k === 1n)) {
     return (fnName + "@" + al_str(idx) + ": saved frame link escapes into an FP/SIMD register");
   } else if ((k === 2n)) {

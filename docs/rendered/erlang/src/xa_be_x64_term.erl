@@ -414,12 +414,28 @@ xa_be_x64_emit_ret(Args, AirFn, Ctx, St) ->
     DataMap = al_at(Ctx, 1),
     Valtbl = xa_air_fn_valtbl(AirFn),
     NoTcP = xa_be_x64_fn_no_tc_p(AirFn),
+    RawMvP = xa_air_int_fn_raw_mv_p(AirFn),
+    Win64P = case (al_len(Ctx) > 13) of
+        true ->
+            case (not al_null(al_at(Ctx, 13))) of
+                true ->
+                    xa_tgt_win64_abi_p(al_at(Ctx, 13));
+                false -> nil
+            end;
+        false -> nil
+    end,
     Part = xa_be_x64_partition_ret_args(Args, xa_air_fn_rets(AirFn), Valtbl, nil, nil),
     GprItems = al_car(Part),
     FpItems = al_cdr(Part),
-    _FpChk = case al_truthy(xa_be_x64_fp_ret_count_ok_p(xa_list_len(FpItems))) of
-        true -> nil;
-        false -> error(("x64 ret FP overflow: max 8 FP/SIMD return regs, got " ++ al_str(xa_list_len(FpItems))))
+    Nf = xa_list_len(FpItems),
+    Ng = xa_list_len(GprItems),
+    _FpChk = case (al_truthy(RawMvP) andalso
+        ((Nf > xa_be_x64_raw_mv_fp_limit(Win64P)) orelse (Ng > 4) orelse (al_wrap((Ng + Nf)) > 8))) of
+        true -> error(("x64 raw-mv ret overflow: ng=" ++ (al_str(Ng) ++ (" nf=" ++ al_str(Nf)))));
+        false -> case (not al_truthy(xa_be_x64_fp_ret_count_ok_p(Nf))) of
+            true -> error(("x64 ret FP overflow: max 8 FP/SIMD return regs, got " ++ al_str(Nf)));
+            false -> nil
+        end
     end,
     Tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"],
     FpSp = case (FpItems =:= nil orelse FpItems =:= []) of
@@ -437,10 +453,9 @@ xa_be_x64_emit_ret(Args, AirFn, Ctx, St) ->
             _Th2 = xa_be_x64_emit_parcopy_movs(FpMovs, Fr, _Th1),
             xa_be_x64_load_imm_typed_args(al_cdr(FpSp), LocMap, Vmap, Fr, DataMap, _Th2)
     end,
-    Ng = xa_list_len(GprItems),
     case (Ng =:= 0) of
         true -> St1 = xa_be_x64_emit([4, 0, 7], StFp),
-        _Th1_1 = case al_truthy(NoTcP) of
+        _Th1_1 = case (al_truthy(NoTcP) orelse al_truthy(RawMvP)) of
             true -> St1;
             false -> xa_be_x64_emit([150, 224, 0], St1)
         end,
@@ -452,14 +467,17 @@ xa_be_x64_emit_ret(Args, AirFn, Ctx, St) ->
             A0 = al_car(It0),
             Box0 = (al_str(al_cdr(It0)) =:= "val"),
             St1_1 = xa_be_x64_load_op_gpr(A0, 0, LocMap, Vmap, Fr, Box0, DataMap, StFp),
-            _Th1_2 = case al_truthy(NoTcP) of
+            _Th1_2 = case (al_truthy(NoTcP) orelse al_truthy(RawMvP)) of
                 true -> St1_1;
                 false -> xa_be_x64_emit([150, 224, 0], St1_1)
             end,
             _Th2_2 = xa_be_x64_emit_prof_exit(Fr, _Th1_2),
             _Th3_1 = xa_be_x64_emit_epilogue(Fr, _Th2_2),
             xa_be_x64_emit([21], _Th3_1);
-            false -> St1_2 = xa_be_x64_store_mv_extra_typed(GprItems, 0, LocMap, Vmap, Fr, DataMap, StFp),
+            false -> St1_2 = case al_truthy(RawMvP) of
+                true -> StFp;
+                false -> xa_be_x64_store_mv_extra_typed(GprItems, 0, LocMap, Vmap, Fr, DataMap, StFp)
+            end,
             MvPairs = xa_be_x64_typed_reg_pairs(GprItems, ["rax", "rdx", "rcx", "r8"], nil, Vmap, LocMap, nil, nil),
             RegPairs = al_car(MvPairs),
             ImmItems = al_cdr(MvPairs),
@@ -473,18 +491,22 @@ xa_be_x64_emit_ret(Args, AirFn, Ctx, St) ->
             end,
             St3 = xa_be_x64_load_imm_typed_args(ImmItems, LocMap, Vmap, Fr, DataMap, St2),
             FramelessP = xa_be_x64_fr_frameless_p(Fr),
-            St4 = begin
-                _Th1_3 = St3,
-                _Th2_3 = xa_be_x64_emit([4, 11, Ng], _Th1_3),
-                _Th3_2 = xa_be_x64_emit([71, 216, 11], _Th2_3),
-                _Th4 = xa_be_x64_emit(
-                    case al_truthy(FramelessP) of
-                        true -> [14, 11, 4, 8];
-                        false -> [14, 11, 5, 16]
-                    end,
-                    _Th3_2
-                ),
-                xa_be_x64_emit([71, 224, 11], _Th4)
+            St4 = case al_truthy(NoTcP) of
+                true -> St3;
+                false -> case al_truthy(RawMvP) of
+                    true -> xa_be_x64_emit([70, 11, 224], St3);
+                    false -> _Th1_3 = St3,
+                    _Th2_3 = xa_be_x64_emit([4, 11, Ng], _Th1_3),
+                    _Th3_2 = xa_be_x64_emit([71, 216, 11], _Th2_3),
+                    _Th4 = xa_be_x64_emit(
+                        case al_truthy(FramelessP) of
+                            true -> [14, 11, 4, 8];
+                            false -> [14, 11, 5, 16]
+                        end,
+                        _Th3_2
+                    ),
+                    xa_be_x64_emit([71, 224, 11], _Th4)
+                end
             end,
             _Th1_4 = St4,
             _Th2_4 = xa_be_x64_emit_prof_exit(Fr, _Th1_4),
@@ -2567,19 +2589,39 @@ xa_be_x64_lower_term(Bid, Term, NextBid, AirFn, Ctx, St) ->
                                 true -> Cname = xa_air_v_callee_name(Args),
                                 Flbl = xa_be_x64_fn_lbl(Cname, FnLblMap),
                                 Tg = xa_be_x64_retguard_code(xa_air_term_attrs(Term)),
+                                Td = case (al_len(Ctx) > 13) of
+                                    true -> al_at(Ctx, 13);
+                                    false -> nil
+                                end,
+                                St0 = case (not al_null(xa_air_int_abi_attr(Term))) of
+                                    true ->
+                                        xa_be_x64_emit_abi_args_setup(
+                                            Term,
+                                            al_cdr(Args),
+                                            nil,
+                                            Valtbl,
+                                            LocMap,
+                                            Vmap,
+                                            Fr,
+                                            DataMap,
+                                            Td,
+                                            true,
+                                            St
+                                        );
+                                    false -> xa_be_x64_emit_fixed_args_setup(al_cdr(Args), nil, Valtbl, LocMap, Vmap, Fr, DataMap, St)
+                                end,
                                 St1 = begin
-                                    _Th1_1 = St,
-                                    _Th2_1 = xa_be_x64_emit_fixed_args_setup(al_cdr(Args), nil, Valtbl, LocMap, Vmap, Fr, DataMap, _Th1_1),
-                                    _Th3 = xa_be_x64_emit_prof_exit(Fr, _Th2_1),
-                                    xa_be_x64_emit_epilogue(Fr, _Th3)
+                                    _Th1_1 = St0,
+                                    _Th2_1 = xa_be_x64_emit_prof_exit(Fr, _Th1_1),
+                                    xa_be_x64_emit_epilogue(Fr, _Th2_1)
                                 end,
                                 case (Tg =:= nil orelse Tg =:= []) of
                                     true -> xa_be_x64_emit([7, Flbl], St1);
                                     false ->
                                         _Th1_2 = St1,
                                         _Th2_2 = xa_be_x64_emit([15, 11, Flbl], _Th1_2),
-                                        _Th3_1 = xa_be_x64_emit([4, 0, Tg], _Th2_2),
-                                        xa_be_x64_emit([7, "rt_tail_guard"], _Th3_1)
+                                        _Th3 = xa_be_x64_emit([4, 0, Tg], _Th2_2),
+                                        xa_be_x64_emit([7, "rt_tail_guard"], _Th3)
                                 end;
                                 false -> case (Opstr =:= "tailcall.clo") of
                                     true -> xa_be_x64_emit_tailcall_clo(Args, xa_air_term_attrs(Term), AirFn, Ctx, St);

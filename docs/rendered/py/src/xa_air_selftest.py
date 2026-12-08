@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 143 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -39,6 +39,9 @@ def al_div(a, b):  # integers: floored division; floats: IEEE 754 division; mixi
     raise TypeError("Cannot mix integer and float operands")
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
 # Counts the number of active arena frames currently nested on a LIFO region stack.
@@ -3456,4 +3459,194 @@ def xa_air_m4a_selftest():
         return [True, "xa-air-m4a-selftest"]
     else:
         return [None, "xa-air-m4a-selftest", reverse(e9)]
+
+# Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,
+# and confirm non-sinks (`rt_add2`, `rt_b_cons`) fail the body audit.
+def xa_air_w13b_audit_sinks(sinks, errs):
+    rm = xa_air_rt_core_mod("x86-64")
+    if al_truthy(xa_air_err_p(rm)):
+        return cons("b3-rt-core-mod-err", errs)
+    else:
+        rt_m = (rm if (pairp(rm) and al_eq(head(rm), sym("air-mod"))) else tail(rm))
+        rt_fm = xa_air_sroa_fn_map(xa_air_mod_funcs(rt_m), {})
+        e1 = xa_air_w13b_audit_sink_list(sinks, rt_fm, errs)
+        e2 = (
+            cons("b3-non-sink-rt_add2-passed", e1)
+            if (("rt_add2" in rt_fm) and al_truthy(xa_air_w13b_audit_sink_fn(rt_fm.get("rt_add2"))))
+            else e1
+        )
+        if (("rt_b_cons" in rt_fm) and al_truthy(xa_air_w13b_audit_sink_fn(rt_fm.get("rt_b_cons")))):
+            return cons("b3-non-sink-rt_b_cons-passed", e2)
+        else:
+            return e2
+
+# Build a list of `n` copies of `v`.
+def xa_air_w13b_rep_n(n, v, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_air_w13b_rep_n(al_wrap((n - 1)), v, cons(v, acc))
+
+# W13-B unit selftest: layout engine (x64 SysV, AArch64, Win64; Tier-1, Tier-2, raw-mv, standalone raw-mv, legacy
+# SIMD overflow), real AIR-body B3 sink audit & placement, `xa-air-dual-abi-desc` (XAO1 & XAO7), and ABI verifier.
+def xa_air_w13b_selftest():
+    x64 = xa_air_ra_target_x64()
+    a64 = xa_air_ra_target_a64()
+    w64 = xa_air_ra_target_win64()
+    f17 = xa_air_w13b_rep_n(17, "f64", None)
+    f33 = xa_air_w13b_rep_n(33, "f64", None)
+    lx17 = xa_air_int_arg_layout(x64, sym("raw-f64-v2"), f17, ["f64"])
+    la17 = xa_air_int_arg_layout(a64, sym("raw-f64-v2"), f17, ["f64"])
+    lw17 = xa_air_int_arg_layout(w64, sym("raw-f64-v2"), f17, ["f64"])
+    lx33 = xa_air_int_arg_layout(x64, sym("raw-f64-v2"), f33, ["f64"])
+    lmv = xa_air_int_arg_layout(x64, sym("raw-mv"), ["val", "val"], ["i64", "f64", "val", "f64"])
+    lmvw = xa_air_int_arg_layout(
+        w64,
+        sym("raw-mv"),
+        ["val"],
+        ["f64", "f64", "f64", "f64", "f64", "f64", "f64"]
+    )
+    e0 = xa_air_w13b_audit_sinks(xa_air_dual_b3_sinks(), None)
+    e1 = (
+        e0
+        if (al_equal(xa_air_int_arg_slot(lx17, 8), [sym("fp"), "xmm8"]) and
+            al_equal(xa_air_int_arg_slot(lx17, 14), [sym("fp"), "xmm14"]) and
+            al_equal(xa_air_int_arg_slot(lx17, 15), [sym("tier2"), 0]) and
+            al_equal(xa_air_int_arg_slot(lx17, 16), [sym("tier2"), 1]) and
+            al_num_eq(xa_air_int_tier2_count(lx17), 2))
+        else cons("x64-v2-17", e0)
+    )
+    e2 = (
+        e1
+        if (al_equal(xa_air_int_arg_slot(la17, 8), [sym("fp"), "d16"]) and
+            al_equal(xa_air_int_arg_slot(la17, 15), [sym("fp"), "d23"]) and
+            al_equal(xa_air_int_arg_slot(la17, 16), [sym("tier2"), 0]) and
+            al_num_eq(xa_air_int_tier2_count(la17), 1))
+        else cons("a64-v2-17", e1)
+    )
+    e3 = (
+        e2
+        if (al_equal(xa_air_int_arg_slot(lw17, 5), [sym("fp"), "xmm5"]) and
+            al_equal(xa_air_int_arg_slot(lw17, 6), [sym("extra"), 0, sym("fp")]) and
+            al_num_eq(xa_air_int_tier2_count(lw17), 0))
+        else cons("win64-v2-unchanged", e2)
+    )
+    e4 = (
+        e3
+        if (al_equal(xa_air_int_arg_slot(lx33, 31), [sym("tier2"), 16]) and
+            al_equal(xa_air_int_arg_slot(lx33, 32), [sym("boxed")]) and
+            al_num_eq(xa_air_int_tier2_count(lx33), 17))
+        else cons("x64-v2-33-boxed", e3)
+    )
+    e5 = (
+        e4
+        if (al_equal(xa_air_int_arg_slot(lmv, 0), [sym("gpr"), 0]) and
+            al_equal(xa_air_int_ret_slot(lmv, 0), [sym("gpr"), "rax"]) and
+            al_equal(xa_air_int_ret_slot(lmv, 1), [sym("fp"), "xmm0"]) and
+            al_equal(xa_air_int_ret_slot(lmv, 2), [sym("gpr"), "rdx"]) and
+            al_equal(xa_air_int_ret_slot(lmv, 3), [sym("fp"), "xmm1"]) and
+            al_equal(xa_air_int_ret_slot(lmvw, 5), [sym("fp"), "xmm5"]) and
+            al_equal(xa_air_int_ret_slot(lmvw, 6), [sym("fp-overflow"), 6]))
+        else cons("raw-mv-layout", e4)
+    )
+    b3_blk = xa_air_mk_blk(
+        0,
+        "cold_err",
+        None,
+        [
+            xa_air_mk_inst(
+                [["p0", "ptr"]],
+                "l.alloc",
+                [[sym("imm-i"), 16], [sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(None, "call.rt", [[sym("imm-sym"), "rt_err_type"]], None, None, None),
+            xa_air_mk_inst(
+                None,
+                "call.rt",
+                [[sym("imm-sym"), "rt_err_len_type"], [sym("var"), "x"]],
+                None,
+                None,
+                None
+            )
+        ],
+        xa_air_mk_term("unreachable", None, None, None),
+        ["cold"]
+    )
+    b3_rw = xa_air_h2l_b3_box_at_sink(b3_blk, map_put({}, "x", True))
+    b3_is = xa_air_blk_insts(b3_rw)
+    e6 = (
+        e5
+        if (al_num_eq(al_len(b3_is), 4) and
+            al_equal(str(xa_air_inst_op(b3_is[0])), "l.alloc") and
+            al_equal(str(xa_air_inst_op(b3_is[1])), "call.rt") and
+            al_equal(str(xa_air_inst_op(b3_is[2])), "h.f64.box") and
+            al_equal(str(xa_air_inst_op(b3_is[3])), "call.rt"))
+        else cons("b3-box-placement", e5)
+    )
+    wmod = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")))
+    umod = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")))
+    xao7_min = bytes_concat(["XAO7", bytes_u32(0), xa_air_st_zeros(88, None)])
+    d1 = ("" if al_truthy(xa_air_err_p(wmod)) else xa_air_dual_abi_desc(None, tail(wmod), None, "OBJ"))
+    d7 = (
+        ""
+        if al_truthy(xa_air_err_p(wmod))
+        else xa_air_dual_abi_desc(None, tail(wmod), True, xao7_min)
+    )
+    du = ("" if al_truthy(xa_air_err_p(umod)) else xa_air_dual_abi_desc(None, tail(umod), None, "OBJ"))
+    p1 = xa_air_dual_abi_desc_extract(None, d1)
+    recs = (head(xa_std_parse_lisp(p1)) if stringp(p1) else None)
+    rec0 = (head(recs) if pairp(recs) else None)
+    wsym = (nth(1, rec0) if (pairp(rec0) and al_num_eq(xa_list_len(rec0), 5)) else "")
+    e7 = (cons(["b4-p1-nil", d1], e6) if (not stringp(p1)) else (cons("b4-xao7-modified", e6) if (not al_equal(d7, xao7_min)) else (cons(["b4-user-name-spoof", du], e6) if (not al_equal(du, "OBJ")) else (cons(["b4-shape", rec0], e6) if (not (pairp(rec0) and
+        al_num_eq(xa_list_len(rec0), 5) and
+        al_eq(nth(0, rec0), sym("abi-desc")) and
+        stringp(wsym) and
+        (al_len(wsym) > 24) and
+        al_truthy(string_eq_at(wsym, 0, "__air_w_")) and
+        al_equal(al_sub(wsym, al_wrap((al_len(wsym) - 5)), al_len(wsym)), "_pt-x") and
+        al_equal(nth(2, rec0), [sym("params"), [0, "f64", sym("fp"), "xmm0"]]) and
+        al_equal(nth(3, rec0), [sym("rets"), [0, "f64", sym("fp"), "xmm0"]]) and
+        al_equal(nth(4, rec0), [sym("dropped-guards")]))) else e6))))
+    w64_fn = xa_air_mk_fn(
+        "__air_lam_w64_f7",
+        [
+            ["a0", "f64", None],
+            ["a1", "f64", None],
+            ["a2", "f64", None],
+            ["a3", "f64", None],
+            ["a4", "f64", None],
+            ["a5", "f64", None],
+            ["a6", "f64", None]
+        ],
+        ["f64"],
+        0,
+        0,
+        [],
+        {},
+        None,
+        {},
+        ["raw-f64-v2"]
+    )
+    w64_ev = xa_be_x64_tier2_dump_ev_tgt(w64_fn, None, w64)
+    e8 = (
+        e7
+        if ((string_find(w64_ev, "(5 f64 fp xmm5)", 0) >= 0) and
+            (string_find(w64_ev, "(6 f64 extra (0 fp))", 0) >= 0) and
+            (string_find(w64_ev, "xmm6", 0) < 0))
+        else cons("win64-mir-dump-ev", e7)
+    )
+    if (e8 is None):
+        return [True, "xa-air-w13b-selftest"]
+    else:
+        return [None, "xa-air-w13b-selftest", reverse(e8)]
+
+# Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.
+def xa_air_st_zeros(n, acc):
+    if (n <= 0):
+        return bytes_concat(acc)
+    else:
+        return xa_air_st_zeros(al_wrap((n - 1)), cons(bytes_byte(0), acc))
 

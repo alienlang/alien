@@ -5027,7 +5027,7 @@ xa_dump_air_m4b_image_to(Forms, ElfPath, DumpPath, O2) ->
         UserIrs,
         InitArgs
     ]),
-    Smir = xa_m4b_fmt_user_mir_irs(UserIrs, JtblM, ["(\n"]),
+    Smir = xa_m4b_fmt_user_mir_irs(UserIrs, Lfuncs, FnLblMap, JtblM, xa_cmod_xcmdata(Modf), ["(\n"]),
     Dump = xa_cat5(
         xa_cat5(
             "(",
