@@ -436,6 +436,13 @@
     (chk (cat "a rotation of a slotless sid commits: " (str rot)) (ok-p rot))
     (chk "S2 of a slotless sid has its slot but no login record" (and (not (null slot)) (null (mf/slotobs-first slot))))))
 
+;; Row 3 is for a newly created account: a signup of uid 7, which has a second factor, is refused with no rotation and
+;; no session (it used to authenticate at assurance 1, skipping the enrolled factor).
+(def- test-signup-existing ((e Env)) -> bool (!io !actors !try !fs-ro !fs)
+  (let ((su (post e (browser e) "/signup" "{\"uid\":\"7\"}")))
+    (chk (cat "signup of an account with a second factor is refused: " (bd su))
+      (and (fx= (st su) 401) (has-p (bd su) "409") (not (has-p (bd su) "rotated")) (fx= (uid-of e (car su)) 0)))))
+
 ;; Logout racing rotations: a stale session can never rotate after its revocation (401, never a session).
 (def- test-logout-races ((e Env) (rt af/AuthRt)) -> bool (!io !actors !try !fs-ro !fs)
   (let* ((s (af/authrt-store rt)) (now (now-s e)) (ent (must "entropy" (mvc/mvc-entropy-make "bm9uY2Utbm9uY2Utbm9uY2U" (b64 (sub (crypto/sha256 "fresh") 0 16)) (crypto/sha256 "m"))))
@@ -795,6 +802,7 @@
       (test-unsuspend e (nth 3 (cdr tt)) (nth 4 (cdr tt)))
       (test-regen e (nth 2 (cdr tt)))
       (test-no-record e rt (cdr pk))
+      (test-signup-existing e)
       (test-codes-commit e)
       (test-lockout-retry e rt)
       (test-shard-retry e rt)
