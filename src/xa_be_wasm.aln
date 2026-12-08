@@ -63,7 +63,7 @@
 ;; Initial extent of the non-moving host FFI exchange arena after static data (4 MiB, 64 KiB under --wasm-compact).
 (def xa-be-wasm-ffi-size (mc) (if (xa-be-wasm-o mc "compact") 65536 4194304))
 
-;; Maximum linear memory pages (256 MiB ceiling).
+;; Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB).
 (def xa-be-wasm-max-pages () 4096)
 
 ;; Global index of the heap pointer ($hp).
@@ -1618,8 +1618,9 @@
     ((null rvt) (->> acc (xa-obj-wasm-i32-const 1) (xa-obj-wasm-global-set (xa-be-wasm-g-mvn)) (xa-obj-wasm-i64-const 7)))
     (t (xa-be-wasm-conv rvt 126 acc))))
 
-;;; The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
-;;; instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+;;; The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+;;; instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+;;; Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
 ;; Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
 (def xa-be-wasm-rt-ffi-routines ()
   '(
@@ -1654,7 +1655,7 @@
                 (progn (set! h last) (set! link last-link))))))
         (let* ((need i64 (and (+ h sz 65535) -65536))
                (top i64 (shl (call "rt_wasm_memory_size") 16)))
-          ;; The memory section enforces the 4096-page maximum. Failure changes no allocator state.
+          ;; The memory section or import enforces the configured max-pages limit. Failure changes no allocator state.
           (if (u> need top)
             (if (< (call "rt_wasm_memory_grow" (shr (- need top) 16)) 0) (ret 0)))
           (if (!= brk end)
@@ -2063,7 +2064,7 @@
   (if (null ps) (reverse acc) (xa-be-wasm-ffi-pvts (cdr ps) (cons (xa-be-wasm-ffi-vt (cdr (car ps))) acc))))
 
 ;; Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
-;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
+;; ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
 (def xa-be-wasm-o (mc k) (let ((o (get mc "wo"))) (if (null o) nil (get o k))))
 
 ;; Wrap a host helper body under the activation protocol of export-c wrappers: recover a trapped previous activation,
@@ -2641,8 +2642,8 @@
          (imp-r (xa-be-wasm-import-types imports mc5 nil))
          (mc6 (cdr imp-r))
          (image-pages (/ mmap-base 65536))
-         (min-pages (let ((n (xa-be-wasm-o mc6 "min-pages"))) (if (numberp n) n 128)))
-         (init-pages (if (fx> image-pages min-pages) image-pages min-pages))
+         (mplan (xa-be-wasm-mem-plan image-pages wasi mc6))
+         (init-pages (nth 0 mplan)) (max-pages (nth 1 mplan)) (imp-mem (nth 2 mplan))
          (nthunk (get mc6 "nthunk"))
          (gen-names (xa-be-wasm-rec-names (xa-append-fast gens helpers) nil))
          (exports0 (cons (list "memory" 2 0)
@@ -2657,7 +2658,8 @@
                      (cons 'imports (nth 1 types))
                      (cons 'funcs (nth 2 types))
                      (cons 'table (list (fx+ nthunk 1) (fx+ nthunk 1)))
-                     (cons 'memory (list init-pages (xa-be-wasm-max-pages)))
+                     (cons 'memory (if imp-mem nil (list init-pages max-pages)))
+                     (cons 'mem-import (if imp-mem (list "env" "memory" init-pages max-pages) nil))
                      (cons 'tags (if (xa-be-wasm-o mc6 "no-eh") nil (list (xa-be-wasm-void-type) (xa-be-wasm-void-type))))
                      (cons 'globals (xa-be-wasm-globals (- (* init-pages 65536) 4096) ffi-base ffi-limit mc6))
                      (cons 'exports exports)
@@ -2667,9 +2669,7 @@
                      (cons 'names (if (xa-be-wasm-o mc6 "strip") nil
                                     (xa-be-wasm-keep-names (xa-append-fast (xa-be-wasm-import-names imports nil) (nth 2 fin))
                                       0 remap nil))))))
-    (if (fx>= init-pages (xa-be-wasm-max-pages))
-      (error "xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling")
-      (xa-obj-wasm-emit spec))))
+    (xa-obj-wasm-emit spec)))
 
 ;; Encoder import entries with interned type indices.
 (def xa-be-wasm-import-types (imps mc acc)
