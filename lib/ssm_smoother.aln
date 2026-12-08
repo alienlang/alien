@@ -17,17 +17,121 @@
       (copy (f64-vec-set dst (fx+ off i) (f64-vec-ref src i)) src off (fx+ i 1) n)))
 
   ;; Copies a private packed range whose shape was checked at the SSM boundary.
-  (def- slice-into ((x f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
+  (def- slice-into ((x &f64-vec) (off i64) (out !f64-vec) (i i64) (n i64)) -> f64-vec
     (if (fx= i n) out
       (slice-into x off (f64-vec-set out i (f64-vec-ref x (fx+ off i))) (fx+ i 1) n)))
 
   ;; Makes a contiguous matrix or vector block from a checked trajectory.
-  (def- slice-lanes ((x f64-vec) (at0 i64) (n i64)) -> f64-vec
+  (def- slice-lanes ((x &f64-vec) (at0 i64) (n i64)) -> f64-vec
     (slice-into x at0 (f64-vec-make n 0.0) 0 n))
 
   ;; Computes X' N X, with rows indexed by the information state.
   (def- quadratic ((x f64-vec) (info f64-vec) (rows i64) (cols i64)) -> f64-vec
     (d/mat-t-mul x (d/mat-mul info x rows rows cols) cols rows cols))
+
+  ;; True when any off-diagonal pair violates 2x2 Cauchy-Schwarz (c[i,j]^2 > c[i,i]*c[j,j], proving non-PSD).
+  (def- cs-fail-vec? ((cov f64-vec) (n i64) (i i64) (j i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx>= j n) (cs-fail-vec? cov n (fx+ i 1) (fx+ i 2)))
+      (t (let ((cij (f64-vec-ref cov (fx+ (fx* i n) j)))
+               (cii (f64-vec-ref cov (fx* i (fx+ n 1))))
+               (cjj (f64-vec-ref cov (fx* j (fx+ n 1)))))
+           (if (f64> (f64* cij cij) (f64* cii cjj)) t
+             (cs-fail-vec? cov n i (fx+ j 1)))))))
+
+  ;; Workspace variant of cs-fail-vec? for an n x n block at offset cov.
+  (def- cs-fail-ws? ((w &f64-vec) (cov i64) (n i64) (i i64) (j i64)) -> bool
+    (cond
+      ((fx>= i n) nil)
+      ((fx>= j n) (cs-fail-ws? w cov n (fx+ i 1) (fx+ i 2)))
+      (t (let ((cij (f64-vec-ref w (fx+ cov (fx+ (fx* i n) j))))
+               (cii (f64-vec-ref w (fx+ cov (fx* i (fx+ n 1)))))
+               (cjj (f64-vec-ref w (fx+ cov (fx* j (fx+ n 1))))))
+           (if (f64> (f64* cij cij) (f64* cii cjj)) t
+             (cs-fail-ws? w cov n i (fx+ j 1)))))))
+
+  ;; True when a symmetric covariance has a negative diagonal, exceeds its reference diagonal, loses >= 7 digits
+  ;; of variance, or loses >= 2 digits and violates 2x2 Cauchy-Schwarz PSD.
+  (def- cov-degraded-vec? ((ref f64-vec) (cov f64-vec) (n i64) (j i64) (mild bool)) -> bool
+    (if (fx>= j n) (and mild (cs-fail-vec? cov n 0 1))
+      (let* ((d (fx* j (fx+ n 1))) (cv (f64-vec-ref cov d)) (vv (f64-vec-ref ref d)))
+        (if (or (f64< cv 0.0)
+                (and (f64> vv 0.0) (or (f64< cv (f64* 1.0e-7 vv)) (f64> cv (f64* 1.000000001 vv))))
+                (and (f64= vv 0.0) (f64> cv 0.0)))
+          t
+          (cov-degraded-vec? ref cov n (fx+ j 1)
+            (or mild (and (f64> vv 0.0) (f64< cv (f64* 0.02 vv)))))))))
+
+  ;; Workspace variant of cov-degraded-vec? checking block cov against filtered variance block vb.
+  (def- cov-degraded-ws? ((w &f64-vec) (vb i64) (cov i64) (n i64) (j i64) (mild bool)) -> bool
+    (if (fx>= j n) (and mild (cs-fail-ws? w cov n 0 1))
+      (let* ((d (fx* j (fx+ n 1))) (cv (f64-vec-ref w (fx+ cov d))) (vv (f64-vec-ref w (fx+ vb d))))
+        (if (or (f64< cv 0.0)
+                (and (f64> vv 0.0) (or (f64< cv (f64* 1.0e-7 vv)) (f64> cv (f64* 1.000000001 vv))))
+                (and (f64= vv 0.0) (f64> cv 0.0)))
+          t
+          (cov-degraded-ws? w vb cov n (fx+ j 1)
+            (or mild (and (f64> vv 0.0) (f64< cv (f64* 0.02 vv)))))))))
+
+  ;; Builds correlation matrix of a symmetric positive-diagonal matrix for scale-invariant Cholesky factoring.
+  (def- corr-mat ((a f64-vec) (n i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx> j i) (corr-mat a n (fx+ i 1) 0 out))
+      (t (let* ((k (fx+ (fx* i n) j)) (kt (fx+ (fx* j n) i))
+                (di (f64-vec-ref a (fx* i (fx+ n 1)))) (dj (f64-vec-ref a (fx* j (fx+ n 1))))
+                (x (f64-vec-ref a k))
+                (z (cond ((f64= x 0.0) 0.0) ((fx= i j) 1.0)
+                     (t (f64/ (f64/ x (f64sqrt (d/ctrl-max-f di dj))) (f64sqrt (d/ctrl-min-f di dj)))))))
+           (corr-mat a n i (fx+ j 1) (f64-vec-set (f64-vec-set out k z) kt z))))))
+
+  ;; Rescales correlation Cholesky factor back to original state units.
+  (def- unscale-chol ((a f64-vec) (c f64-vec) (n i64) (i i64) (j i64) (out !f64-vec)) -> f64-vec
+    (cond
+      ((fx= i n) out)
+      ((fx> j i) (unscale-chol a c n (fx+ i 1) 0 out))
+      (t (let* ((k (fx+ (fx* i n) j)) (sig (f64sqrt (f64-vec-ref a (fx* i (fx+ n 1))))))
+           (unscale-chol a c n i (fx+ j 1) (f64-vec-set out k (f64* sig (f64-vec-ref c k))))))))
+
+  ;; True when every diagonal entry of an n x n matrix is strictly positive and finite.
+  (def- pos-diags? ((a f64-vec) (n i64) (i i64)) -> bool
+    (or (fx= i n)
+      (let ((d (f64-vec-ref a (fx* i (fx+ n 1)))))
+        (and (d/ctrl-finite? d) (f64> d 0.0) (pos-diags? a n (fx+ i 1))))))
+
+  ;; Equilibrated Cholesky factor of P_{t+1} for Joseph-form RTS fallback when (r, N) loses PSD or cancels.
+  (def- equil-chol ((a f64-vec) (n i64)) -> (r/Option f64-vec)
+    (if (not (pos-diags? a n 0)) (r/None)
+      (let ((cr (corr-mat a n 0 0 (f64-vec-make (fx* n n) 0.0))))
+        (if (not (d/ctrl-vec-finite? cr)) (r/None)
+          (match (d/chol-factor cr n)
+            ((r/Err _) (r/None))
+            ((r/Ok c)
+             (let ((l (unscale-chol a c n 0 0 (f64-vec-make (fx* n n) 0.0))))
+               (if (d/ctrl-vec-finite? l) (r/Some l) (r/None)))))))))
+
+  ;; Forms X M X^T in fixed row-major order for guaranteed-PSD Joseph RTS terms.
+  (def- cong ((x f64-vec) (m f64-vec) (rows i64) (cols i64)) -> f64-vec
+    (d/mat-mul-t (d/mat-mul x m rows cols cols) x rows cols rows))
+
+  ;; Joseph-form RTS smoother fallback for frame i < last: computes mean, guaranteed-PSD covariance
+  ;; (I - J F) V (I - J F)^T + J Q J^T + J V_{next|T} J^T, and lag-one covariance V_{next|T} J^T.
+  (def- joseph-rts-step ((f f64-vec) (q f64-vec) (b f64-vec) (v f64-vec) (anext f64-vec) (pnext f64-vec)
+                         (xnext f64-vec) (vnext f64-vec) (n i64)) -> (r/Option (tuple f64-vec f64-vec f64-vec))
+    (match (equil-chol pnext n)
+      ((r/None) (r/None))
+      ((r/Some chol)
+       (let* ((fv (d/mat-mul f v n n n))
+              (jt (d/chol-solve-mat chol fv n n))
+              (j (d/mat-trans jt n n))
+              (mean (f64-vec-add b (d/mat-vec j (d/mat-sub xnext anext) n n)))
+              (e (d/mat-sub (d/mat-eye n) (d/mat-mul j f n n n)))
+              (cov (d/mat-symmetrize (f64-vec-add (f64-vec-add (cong e v n n) (cong j q n n)) (cong j vnext n n)) n))
+              (lag (d/mat-mul vnext jt n n n)))
+         (if (and (d/ctrl-vec-finite? mean) (d/ctrl-vec-finite? cov) (d/ctrl-vec-finite? lag))
+           (let (((z (tuple f64-vec f64-vec f64-vec)) (vec mean cov lag))) (r/Some z))
+           (r/None))))))
 
   ;; Packed finite state results, with lag index t representing Cov(x[t+1], x[t] | Y).
   (def- states ((m k/SsmData) (tape f64-vec) (width i64) (i i64) (last i64) (ll f64)
@@ -43,9 +147,19 @@
              (n0 (d/mat-symmetrize (f64-vec-add u (quadratic l info n n)) n))
              (fac (d/mat-sub (d/mat-eye n) (d/mat-mul p0 n0 n n n)))
              (fv (d/mat-mul (at m 2) v n n n))
-             (mean (if (fx= i last) b (f64-vec-add b (d/mat-t-vec fv score n n))))
-             (cov (if (fx= i last) v (d/mat-symmetrize (d/mat-sub v (quadratic fv info n n)) n)))
-             (lag (if (fx= i last) (f64-vec-make 0 0.0) (d/mat-mul left fv n n n))))
+             (mean0 (if (fx= i last) b (f64-vec-add b (d/mat-t-vec fv score n n))))
+             (cov0 (if (fx= i last) v (d/mat-symmetrize (d/mat-sub v (quadratic fv info n n)) n)))
+             (lag0 (if (fx= i last) (f64-vec-make 0 0.0) (d/mat-mul left fv n n n)))
+             (fix (if (and (fx< i last) (cov-degraded-vec? v cov0 n 0 nil))
+                    (let* ((noff (fx* (fx+ i 1) width))
+                           (anext (slice-lanes tape noff n)) (pnext (slice-lanes tape (fx+ noff n) nn))
+                           (xnext (slice-lanes means (fx* (fx+ i 1) n) n))
+                           (vnext (slice-lanes covs (fx* (fx+ i 1) nn) nn)))
+                      (joseph-rts-step (at m 2) (at m 4) b v anext pnext xnext vnext n))
+                    (r/None)))
+             (mean (match fix ((r/Some z) (at z 0)) ((r/None) mean0)))
+             (cov (match fix ((r/Some z) (at z 1)) ((r/None) cov0)))
+             (lag (match fix ((r/Some z) (at z 2)) ((r/None) lag0))))
         (if (and (d/ctrl-vec-finite? mean) (d/ctrl-vec-finite? cov) (d/ctrl-vec-finite? lag)
               (d/ctrl-vec-finite? r0) (d/ctrl-vec-finite? n0) (d/ctrl-vec-finite? fac))
           (states m tape width (fx- i 1) last ll r0 n0 fac (copy means mean (fx* i n) 0 n)
@@ -450,26 +564,58 @@
           (mmt (vsubsym-run w6 vb (blk q2 nn) (blk cov nn) (blk q2 nn) n 0 nn 0) lf (blk fvt nn) (blk lag nn) n n n 0 0)))))
 
   ;; Backward loop of the allocation-free smoother; loads only P, b, V (2*nn + n lanes) per frame and reads L, g, u
-  ;; directly from tape.
-  (def- smooth-loop ((tape f64-vec) (width i64) (n i64) (i i64) (last i64) (ll f64) (cur i64) (w !f64-vec)
+  ;; directly from tape, invoking Joseph-RTS fallback only when (r, N) loses positivity or >= 7 digits of variance.
+  (def- smooth-loop ((m k/SsmData) (tape f64-vec) (width i64) (n i64) (i i64) (last i64) (ll f64) (cur i64) (w !f64-vec)
                      (means !f64-vec) (covs !f64-vec) (lags !f64-vec)) -> (r/Result SsmSmooth str)
     (if (fx< i 0) (let (((z SsmSmooth) (vec ll means covs lags))) (r/Ok z))
       (let* ((nn (fx* n n)) (seg (fx+ (fx* 2 nn) n)) (tbase (fx+ (fx* i width) n)) (fin (fx= i last))
              ((w1 !f64-vec) (smooth-step (vload w tape tbase (blk row nn) 0 seg) tape tbase n cur fin))
-             (mean (if fin (fx+ (blk row nn) nn) (blk mean nn))) (cov (if fin (fx+ (blk row nn) (fx+ nn n)) (blk cov nn)))
+             (pb (fx+ (blk row nn) nn)) (vb (fx+ pb n))
+             (mean (if fin pb (blk mean nn))) (cov (if fin vb (blk cov nn)))
              (nxt (fx- 1 cur)))
         (if (and (span-finite? w1 mean 0 n) (span-finite? w1 cov 0 nn) (or fin (span-finite? w1 (blk lag nn) 0 nn))
               (span-finite? w1 (if (fx= nxt 0) (blk s0 nn) (blk s1 nn)) 0 n)
               (span-finite? w1 (if (fx= nxt 0) (blk i0 nn) (blk i1 nn)) 0 nn)
               (span-finite? w1 (if (fx= nxt 0) (blk l0 nn) (blk l1 nn)) 0 nn))
-          (let* (((m1 !f64-vec) (vstore w1 mean (fx* i n) 0 n means)) ((c1 !f64-vec) (vstore w1 cov (fx* i nn) 0 nn covs))
-                 ((g1 !f64-vec) (if fin lags (vstore w1 (blk lag nn) (fx* i nn) 0 nn lags))))
-            (smooth-loop tape width n (fx- i 1) last ll nxt w1 m1 c1 g1))
+          (if (and (not fin) (cov-degraded-ws? w1 vb cov n 0 nil))
+            (let* ((noff (fx* (fx+ i 1) width))
+                   (fix (joseph-rts-step (at m 2) (at m 4)
+                          (slice-lanes tape (fx+ tbase nn) n) (slice-lanes tape (fx+ tbase (fx+ nn n)) nn)
+                          (slice-lanes tape noff n) (slice-lanes tape (fx+ noff n) nn)
+                          (slice-lanes means (fx* (fx+ i 1) n) n) (slice-lanes covs (fx* (fx+ i 1) nn) nn) n)))
+              (match fix
+                ((r/Some z)
+                 (smooth-loop m tape width n (fx- i 1) last ll nxt w1
+                   (copy means (at z 0) (fx* i n) 0 n) (copy covs (at z 1) (fx* i nn) 0 nn)
+                   (copy lags (at z 2) (fx* i nn) 0 nn)))
+                ((r/None)
+                 (let* (((m1 !f64-vec) (vstore w1 mean (fx* i n) 0 n means)) ((c1 !f64-vec) (vstore w1 cov (fx* i nn) 0 nn covs))
+                        ((g1 !f64-vec) (vstore w1 (blk lag nn) (fx* i nn) 0 nn lags)))
+                   (smooth-loop m tape width n (fx- i 1) last ll nxt w1 m1 c1 g1)))))
+            (let* (((m1 !f64-vec) (vstore w1 mean (fx* i n) 0 n means)) ((c1 !f64-vec) (vstore w1 cov (fx* i nn) 0 nn covs))
+                   ((g1 !f64-vec) (if fin lags (vstore w1 (blk lag nn) (fx* i nn) 0 nn lags))))
+              (smooth-loop m tape width n (fx- i 1) last ll nxt w1 m1 c1 g1)))
           (r/Err "ssm: state smoother overflow")))))
 
   ;; Slices the tape after the forward pass has validated the full packed length.
   (def- tape-width ((n i64) (p i64)) -> i64
     (fx+ (fx* 3 n) (fx+ (fx* 4 (fx* n n)) (fx+ (fx* n p) (fx+ (fx* p p) p)))))
+
+  ;; Runs the RTS backward pass on a checked forward filter tape (shared by ssm-rts-smooth and disturbance refinement).
+  (def- (rts-smooth-from-filter l) ((m k/SsmData) (ll f64) (tape f64-vec) (t0 i64) (limits l)) -> (r/Result SsmSmooth str)
+    (match (k/ssm-budget limits)
+      ((r/Err e) (r/Err e))
+      ((r/Ok b)
+       (let* ((n (at m 0)) (nn (fx* n n)) (last (fx- t0 1)) (width (tape-width n (at m 1))))
+         (if (and (fx> t0 0) (fx>= (d/ctrl-checked-mul 24 nn (at b 0)) 0))
+           (let (((w !f64-vec) (vident (vload (f64-vec-make (blk end nn) 0.0) (at m 2) 0 (blk f nn) 0 nn) (blk pn nn)
+                                 (blk l0 nn) n 0)))
+             (smooth-loop m tape width n last last ll 0 w (f64-vec-make (fx* t0 n) 0.0)
+               (f64-vec-make (fx* t0 nn) 0.0) (f64-vec-make (fx* last nn) 0.0)))
+           (states m tape width last last ll
+             (f64-vec-make n 0.0) (f64-vec-make nn 0.0) (d/mat-eye n)
+             (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
+             (f64-vec-make (fx* (if (fx> t0 0) last 0) nn) 0.0)))))))
 
   ;; Returns the RTS posterior using the equivalent De Jong-Koopman r,N recursion (the allocation-free backward pass
   ;; whenever its workspace fits the lane policy).
@@ -479,26 +625,71 @@
       ((r/Ok f)
        (match (k/ssm-model-data model limits)
          ((r/Err e) (r/Err e))
-         ((r/Ok m)
-          (match (k/ssm-budget limits)
-            ((r/Err e) (r/Err e))
-            ((r/Ok b)
-             (let* ((n (at m 0)) (nn (fx* n n)) (t0 (d/ctrl-lane steps)) (last (fx- t0 1)) (width (tape-width n (at m 1))))
-               (if (and (fx> t0 0) (fx>= (d/ctrl-checked-mul 24 nn (at b 0)) 0))
-                 (let (((w !f64-vec) (vident (vload (f64-vec-make (blk end nn) 0.0) (at m 2) 0 (blk f nn) 0 nn) (blk pn nn)
-                                       (blk l0 nn) n 0)))
-                   (smooth-loop (at f 1) width n last last (at f 0) 0 w (f64-vec-make (fx* t0 n) 0.0)
-                     (f64-vec-make (fx* t0 nn) 0.0) (f64-vec-make (fx* last nn) 0.0)))
-                 (states m (at f 1) width last last (at f 0)
-                   (f64-vec-make n 0.0) (f64-vec-make nn 0.0) (d/mat-eye n)
-                   (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
-                   (f64-vec-make (fx* (if (fx> t0 0) last 0) nn) 0.0)))))))))))
+         ((r/Ok m) (rts-smooth-from-filter m (at f 0) (at f 1) (d/ctrl-lane steps) limits))))))
+
+  ;; True when all p channels at frame i are observed in mask.
+  (def- frame-observed? ((mask u8-vec) (off i64) (j i64) (p i64)) -> bool
+    (or (fx= j p)
+      (let ((x (u8-vec-ref mask (fx+ off j))))
+        (and (fixnump x) (fx= x 1) (frame-observed? mask off (fx+ j 1) p)))))
+
+  ;; True when every diagonal of a symmetric n x n covariance is nonnegative and finite.
+  (def- nonneg-diags? ((a f64-vec) (n i64) (i i64)) -> bool
+    (or (fx= i n)
+      (let ((d (f64-vec-ref a (fx* i (fx+ n 1)))))
+        (and (d/ctrl-finite? d) (not (f64< d 0.0)) (nonneg-diags? a n (fx+ i 1))))))
+
+  ;; Non-subtractive, guaranteed-PSD process disturbance covariance for frame i < t0 - 1:
+  ;; Var(w_t|Y) = (F J_t) Q (F J_t)^T + (G_t F) V_t (G_t F)^T + G_t V_{t+1|T} G_t^T,
+  ;; where G_t = Q P_{t+1}^{-1} and J_t = V_t F^T P_{t+1}^{-1} are solved directly without 1 - 1 cancellation.
+  (def- psd-process-cov ((f f64-vec) (q f64-vec) (vfilt f64-vec) (pnext f64-vec) (vnext f64-vec) (n i64))
+      -> (r/Option f64-vec)
+    (match (equil-chol pnext n)
+      ((r/None) (r/None))
+      ((r/Some chol)
+       (let* ((gt (d/chol-solve-mat chol q n n))
+              (gg (d/mat-trans gt n n))
+              (fv (d/mat-mul f vfilt n n n))
+              (jt (d/chol-solve-mat chol fv n n))
+              (fj (d/mat-mul-t f jt n n n))
+              (gf (d/mat-mul gg f n n n))
+              (cand (d/mat-symmetrize
+                      (f64-vec-add (f64-vec-add (cong fj q n n) (cong gf vfilt n n)) (cong gg vnext n n)) n)))
+         (if (and (d/ctrl-vec-finite? cand) (nonneg-diags? cand n 0)) (r/Some cand) (r/None))))))
+
+  ;; Refines cancellation-degraded disturbance covariances using non-subtractive PSD congruences:
+  ;; Var(v_t|Y) = H V_{t|T} H^T on fully observed frames, and psd-process-cov for Var(w_t|Y).
+  (def- refine-dist-loop ((m k/SsmData) (tape f64-vec) (width i64) (mask u8-vec) (sm-covs f64-vec) (i i64) (t0 i64)
+                          (wc !f64-vec) (vc !f64-vec)) -> (pair f64-vec f64-vec)
+    (if (fx>= i t0) (cons wc vc)
+      (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n)) (pp (fx* p p))
+             (q (at m 4)) (rr (at m 5)) (f (at m 2)) (h (at m 3))
+             (vt (slice-lanes sm-covs (fx* i nn) nn))
+             (wc-cur (slice-lanes wc (fx* i nn) nn))
+             (vc-cur (slice-lanes vc (fx* i pp) pp))
+             ((wc1 !f64-vec)
+              (if (and (fx< (fx+ i 1) t0) (cov-degraded-vec? q wc-cur n 0 nil))
+                (let* ((vfilt (slice-lanes tape (fx+ (fx* i width) (fx+ (fx* 2 n) nn)) nn))
+                       (pnext (slice-lanes tape (fx+ (fx* (fx+ i 1) width) n) nn))
+                       (vnext (slice-lanes sm-covs (fx* (fx+ i 1) nn) nn)))
+                  (match (psd-process-cov f q vfilt pnext vnext n)
+                    ((r/Some cand) (copy wc cand (fx* i nn) 0 nn))
+                    ((r/None) wc)))
+                wc))
+             ((vc1 !f64-vec)
+              (if (and (frame-observed? mask (fx* i p) 0 p) (cov-degraded-vec? rr vc-cur p 0 nil))
+                (let ((cand (d/mat-symmetrize (cong h vt p n) p)))
+                  (if (and (d/ctrl-vec-finite? cand) (nonneg-diags? cand p 0))
+                    (copy vc cand (fx* i pp) 0 pp) vc))
+                vc)))
+        (refine-dist-loop m tape width mask sm-covs (fx+ i 1) t0 wc1 vc1))))
 
   ;; At time t, r_next and N_next describe future observations conditional on x[t+1].
   ;; The full R maps precision embedded in observed lanes into both observed and missing channels.
   (def- shocks ((m k/SsmData) (tape f64-vec) (width i64) (i i64) (score f64-vec) (info f64-vec)
-                (wm !f64-vec) (wc !f64-vec) (vm !f64-vec) (vc !f64-vec) (cross !f64-vec)) -> (r/Result SsmDisturbance str)
-    (if (fx< i 0) (let (((z SsmDisturbance) (vec wm wc vm vc cross))) (r/Ok z))
+                (wm !f64-vec) (wc !f64-vec) (vm !f64-vec) (vc !f64-vec) (cross !f64-vec) (degraded bool))
+      -> (r/Result (pair SsmDisturbance bool) str)
+    (if (fx< i 0) (let (((z SsmDisturbance) (vec wm wc vm vc cross))) (r/Ok (cons z degraded)))
       (let* ((n (at m 0)) (p (at m 1)) (q (at m 4)) (rr (at m 5)) (nn (fx* n n)) (pp (fx* p p))
              (loff (fx+ (fx* i width) (fx+ (fx* 2 n) (fx* 2 nn))))
              (goff (fx+ loff nn)) (uoff (fx+ goff n)) (koff (fx+ uoff nn)) (woff (fx+ koff (fx* n p)))
@@ -512,11 +703,12 @@
              (v (slice-lanes tape (fx- loff nn) nn)) (fv (d/mat-mul (at m 2) v n n n))
              (vx (d/mat-mul rr (d/mat-sub (d/mat-t-mul kp (d/mat-mul info fv n n n) p n n)
                                                   (d/mat-trans (slice-lanes tape koff (fx* n p)) n p)) p p n))
-             (r0 (f64-vec-add g (d/mat-t-vec l score n n))) (n0 (d/mat-symmetrize (f64-vec-add u (quadratic l info n n)) n)))
+             (r0 (f64-vec-add g (d/mat-t-vec l score n n))) (n0 (d/mat-symmetrize (f64-vec-add u (quadratic l info n n)) n))
+             (deg1 (or degraded (cov-degraded-vec? q vw n 0 nil) (cov-degraded-vec? rr vv p 0 nil))))
         (if (and (d/ctrl-vec-finite? wt) (d/ctrl-vec-finite? vw) (d/ctrl-vec-finite? vt) (d/ctrl-vec-finite? vv)
               (d/ctrl-vec-finite? vx) (d/ctrl-vec-finite? r0) (d/ctrl-vec-finite? n0))
           (shocks m tape width (fx- i 1) r0 n0 (copy wm wt (fx* i n) 0 n) (copy wc vw (fx* i nn) 0 nn)
-            (copy vm vt (fx* i p) 0 p) (copy vc vv (fx* i pp) 0 pp) (copy cross vx (fx* i (fx* p n)) 0 (fx* p n)))
+            (copy vm vt (fx* i p) 0 p) (copy vc vv (fx* i pp) 0 pp) (copy cross vx (fx* i (fx* p n)) 0 (fx* p n)) deg1)
           (r/Err "ssm: disturbance smoother overflow")))))
 
   ;; Returns E[w[t] | Y], Var[w[t] | Y], E[v[t] | Y] and Var[v[t] | Y].
@@ -528,8 +720,21 @@
        (match (k/ssm-model-data model limits)
          ((r/Err e) (r/Err e))
          ((r/Ok m)
-          (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n)) (pp (fx* p p)) (t0 (d/ctrl-lane steps)))
-            (shocks m (at f 1) (tape-width n p) (fx- t0 1) (f64-vec-make n 0.0) (f64-vec-make nn 0.0)
-              (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
-              (f64-vec-make (fx* t0 p) 0.0) (f64-vec-make (fx* t0 pp) 0.0)
-              (f64-vec-make (fx* t0 (fx* p n)) 0.0)))))))))
+          (let* ((n (at m 0)) (p (at m 1)) (nn (fx* n n)) (pp (fx* p p)) (t0 (d/ctrl-lane steps))
+                 (width (tape-width n p)) (tape (at f 1)))
+            (match (shocks m tape width (fx- t0 1) (f64-vec-make n 0.0) (f64-vec-make nn 0.0)
+                     (f64-vec-make (fx* t0 n) 0.0) (f64-vec-make (fx* t0 nn) 0.0)
+                     (f64-vec-make (fx* t0 p) 0.0) (f64-vec-make (fx* t0 pp) 0.0)
+                     (f64-vec-make (fx* t0 (fx* p n)) 0.0) nil)
+              ((r/Err e) (r/Err e))
+              ((r/Ok res)
+               (let ((ds (car res)))
+                 (if (not (cdr res)) (r/Ok ds)
+                   (match (rts-smooth-from-filter m (at f 0) tape t0 limits)
+                     ((r/Err _) (r/Ok ds))
+                     ((r/Ok sm)
+                      (let* (((wc0 !f64-vec) (copy (f64-vec-make (fx* t0 nn) 0.0) (at ds 1) 0 0 (fx* t0 nn)))
+                             ((vc0 !f64-vec) (copy (f64-vec-make (fx* t0 pp) 0.0) (at ds 3) 0 0 (fx* t0 pp)))
+                             (ref (refine-dist-loop m tape width mask (at sm 2) 0 t0 wc0 vc0))
+                             ((z SsmDisturbance) (vec (at ds 0) (car ref) (at ds 2) (cdr ref) (at ds 4))))
+                        (r/Ok z)))))))))))))))
