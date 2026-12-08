@@ -35,7 +35,7 @@
     live-key-valid-p live-mount-id live-mount-valid-p live-name-valid-p live-hex16-p live-target
     live-tag-ok-p live-void-tag-p live-container-tag-p live-child-ok-p live-p-closing-p live-attr-ok-p live-raw-attr-ok-p
     live-body-scan
-    live-render-slot live-render-shell live-render-region live-render-root live-tree-validate live-snapshot
+    live-render-slot live-render-shell live-render-region live-render-root live-tree-validate live-snapshot live-snapshot-from
     live-region-content-frag live-shell-frag
     live-event-parse live-event-check live-event-admit live-ev-str live-ev-int live-ev-bool
     live-channel live-channel-ok-p live-gcra live-op->stream-op live-op-target
@@ -104,16 +104,16 @@
   ;; Authoritative binding of a session, re-checked at mount, event, render, grant and attach.
   (struct LiveBinding (tenant str) (uid i64) (auth-epoch i64) (inst str))
 
-  ;; One rendered slot: key, tag, wrapper attributes, canonical shell bytes, body bytes, element and fragment.
+  ;; Rendered slot and the inputs that validated it. Keep the source SafeHtml, not just its bytes, for reuse:
+  ;; SafeHtml carries composition metadata that can affect the builder's embed checks.
   (struct SnapSlot (key str) (tag sym) (attrs (list LiveAttr)) (shell str) (body str) (doc html/SafeHtml)
-    (frag html/SafeHtmlFragment))
+    (frag html/SafeHtmlFragment) (parent sym) (source html/SafeHtml) (source-bounded bool) (ids (list str)))
 
   ;; One rendered region: key, tag, attributes, canonical shell bytes, rendered slots and the region element.
   (struct SnapRegion (key str) (tag sym) (attrs (list LiveAttr)) (shell str) (slots (list SnapSlot)) (doc html/SafeHtml))
 
-  ;; Server-side memory of the last committed tree: rendered regions, total render bytes and the top container's
-  ;; children (the render reply and top-container update payload).
-  (struct LiveSnap (regions (list SnapRegion)) (bytes i64) (root html/SafeHtml))
+  ;; Committed regions and their total bytes. The root is assembled on demand; the schema guards slot reuse.
+  (struct LiveSnap (regions (list SnapRegion)) (bytes i64) (schema (? LiveSchema)))
 
   ;; Framework envelope kept beside the app's typed state in the session actor; aids holds the last <= 16 committed
   ;; action ids with their (ev, seq), newest first.
@@ -455,27 +455,30 @@
         ((res/Err e) (res/Err (LiveErrTree (cat "embed: " e))))
         ((res/Ok b1) (embed-all b1 (cdr docs))))))
 
+  ;; Embed validated slot documents in order without allocating an intermediate list of documents.
+  (def- embed-slots ((b html/SafeHtmlBuilder) (slots (list SnapSlot))) -> (res/Result html/SafeHtmlBuilder LiveErr)
+    (if (null slots) (res/Ok b)
+      (match (html/html-sb-embed-checked b (snapslot-doc (car slots)))
+        ((res/Err e) (res/Err (LiveErrTree (cat "embed: " e))))
+        ((res/Ok b1) (embed-slots b1 (cdr slots))))))
+
   ;; Region element: <tag id attrs>[<tbody>]slot docs[</tbody>]</tag> within the region byte cap.
-  (def- region-doc ((tag sym) (key str) (attrs (list LiveAttr)) (slots (list html/SafeHtml))) -> (res/Result html/SafeHtml LiveErr)
+  (def- region-doc ((tag sym) (key str) (attrs (list LiveAttr)) (slots (list SnapSlot))) -> (res/Result html/SafeHtml LiveErr)
     (let* ((b0 (open-keyed (html/html-builder-new-with-limit (LIVE-MAX-REGION-BYTES)) tag key attrs))
            (b1 (if (eq tag 'table) (html/html-sb-end-open (html/html-sb-open b0 'tbody)) b0)))
-      (match (embed-all b1 slots)
+      (match (embed-slots b1 slots)
         ((res/Err e) (res/Err e))
         ((res/Ok b2) (finish b2 (cat "region " key))))))
 
   ;; The content of a region update: its slot elements concatenated (a table region's rows).
   (def live-region-content-frag ((r SnapRegion)) -> (res/Result html/SafeHtmlFragment LiveErr)
-    (match (embed-all (html/html-builder-new-with-limit (LIVE-MAX-REGION-BYTES)) (slot-docs (snapregion-slots r) nil))
+    (match (embed-slots (html/html-builder-new-with-limit (LIVE-MAX-REGION-BYTES)) (snapregion-slots r))
       ((res/Err e) (res/Err e))
       ((res/Ok b) (match (finish b "region content") ((res/Err e) (res/Err e)) ((res/Ok d) (to-frag d))))))
 
   ;; Fragment of the shell of tag/key/attrs.
   (def live-shell-frag ((tag sym) (key str) (attrs (list LiveAttr))) -> (res/Result html/SafeHtmlFragment LiveErr)
     (match (live-render-shell tag key attrs) ((res/Err e) (res/Err e)) ((res/Ok d) (to-frag d))))
-
-  ;; Documents of rendered slots, in order.
-  (def- slot-docs ((ss (list SnapSlot)) (acc (list html/SafeHtml))) -> (list html/SafeHtml)
-    (if (null ss) (reverse acc) (slot-docs (cdr ss) (cons (snapslot-doc (car ss)) acc))))
 
   ;; True iff action name a is in schema s.
   (def- action-in-p ((as (list LiveActionSpec)) (a str)) -> bool
@@ -499,8 +502,9 @@
            "attribute names an action or field outside the schema")
           (t (attrs-why tag (cdr as) s))))))
 
-  ;; Validation and render accumulator: keys seen, app ids seen, slot count and total render bytes.
-  (struct VAcc (keys (map str bool)) (ids (map str bool)) (slots i64) (bytes i64))
+  ;; Claims for this render, with an index of old slots only if the positional lookup has missed.
+  (struct VAcc (keys (map str bool)) (ids (map str bool)) (slots i64) (bytes i64)
+    (old-index (? (map str SnapSlot))))
 
   ;; acc with every app id of ids added, or nil when one repeats.
   (def- add-ids ((acc VAcc) (ids (list str))) -> (? VAcc)
@@ -511,56 +515,129 @@
   (def- add-key ((acc VAcc) (k str)) -> (? VAcc)
     (if (or (not (live-key-valid-p k)) (has (vacc-keys acc) k)) nil (vacc-with-keys acc (put (vacc-keys acc) k t))))
 
-  ;; Render a slot already checked by snap-slot: its element, shell and fragment.
-  (def- snap-slot-render ((f LiveFragment) (body str) (acc VAcc)) -> (res/Result (pair SnapSlot VAcc) LiveErr)
-    (let ((tag (livefragment-tag f)) (k (livefragment-key f)))
-      (match (live-render-slot f)
+  ;; Capture the shell from the slot's render, whose checked body was embedded verbatim between the two tags.
+  (def- slot-shell ((d html/SafeHtml) (tag sym) (body str)) -> str
+    (let ((bytes (html/safehtml-bytes d)))
+      (if (fx= (len body) 0) bytes
+        (let* ((end (len bytes)) (close (fx- end (fx+ 3 (len (str tag))))))
+          (cat (sub bytes 0 (fx- close (len body))) (sub bytes close end))))))
+
+  ;; Render a validated slot once and retain its app ids for the next render's uniqueness check.
+  (def- snap-slot-render ((f LiveFragment) (parent sym) (body str) (ids (list str))) -> (res/Result SnapSlot LiveErr)
+    (match (live-render-slot f)
+      ((res/Err e) (res/Err e))
+      ((res/Ok d)
+       (match (to-frag d)
+         ((res/Err e) (res/Err e))
+         ((res/Ok fr)
+          (let ((tag (livefragment-tag f)) (src (livefragment-body f)))
+            ;; A checked live body has no script ids or deferred page. Its only potentially deep field is chunks.
+            (res/Ok (make-snapslot (livefragment-key f) tag (livefragment-attrs f) (slot-shell d tag body)
+                                  body d fr parent src (fx<= (len (html/safehtml-chunks-list src)) 500) ids))))))))
+
+  ;; Check local grammar before claiming app ids or rendering a new slot.
+  (def- check-slot ((f LiveFragment) (parent sym) (s LiveSchema) (body str)) -> (res/Result (list str) LiveErr)
+    (let* ((tag (livefragment-tag f)) (k (livefragment-key f)) (why (attrs-why tag (livefragment-attrs f) s)))
+      (cond
+        ((or (not (live-tag-ok-p tag)) (live-void-tag-p tag) (html/html-rcdata-tag-p tag) (not (live-child-ok-p parent tag)))
+         (res/Err (LiveErrTree (cat "slot tag " (str tag) " refused under " (str parent)))))
+        ((not (equal why "")) (res/Err (LiveErrTree (cat "slot " k ": " why))))
+        ((fx> (len body) (LIVE-MAX-SLOT-BYTES)) (res/Err (LiveErrTree (cat "slot " k " too large"))))
+        (t (match (live-body-scan tag body)
+             ((res/Err e) (res/Err (LiveErrTree (cat "slot " k ": " e))))
+             ((res/Ok ids) (res/Ok ids)))))))
+
+  ;; Compare the fixed-size fields of a wrapper attribute without a generic structural comparison.
+  (def- same-attr-p ((a LiveAttr) (b LiveAttr)) -> bool
+    (or (eq a b)
+        (match a
+          ((LAttr n v) (match b ((LAttr m w) (and (eq n m) (equal v w))) (_ nil)))
+          ((LUrl n v) (match b ((LUrl m w) (and (eq n m) (equal v w))) (_ nil)))
+          ((LData n v) (match b ((LData m w) (and (equal n m) (equal v w))) (_ nil)))
+          ((LAria n v) (match b ((LAria m w) (and (equal n m) (equal v w))) (_ nil)))
+          ((LFlag n v) (match b ((LFlag m w) (and (eq n m) (eq v w))) (_ nil)))
+          ((LOn n v) (match b ((LOn m w) (and (eq n m) (equal v w))) (_ nil)))
+          ((LField n v) (match b ((LField m w) (and (equal n m) (equal v w))) (_ nil))))))
+
+  ;; Walk the attribute list explicitly so even very long lists of non-emitting attributes are safe to compare.
+  (def- same-attrs-p ((as (list LiveAttr)) (bs (list LiveAttr))) -> bool
+    (or (eq as bs) (and (not (null as)) (not (null bs)) (same-attr-p (car as) (car bs)) (same-attrs-p (cdr as) (cdr bs)))))
+
+  ;; Match a key from the same schema only if its render and validation inputs still agree.
+  (def- reuse-slot-p ((o SnapSlot) (f LiveFragment) (parent sym)) -> bool
+    (let ((body (livefragment-body f)) (old-body (snapslot-source o)))
+      (and (eq parent (snapslot-parent o)) (eq (livefragment-tag f) (snapslot-tag o))
+           (same-attrs-p (livefragment-attrs f) (snapslot-attrs o))
+           (or (eq body old-body) (and (snapslot-source-bounded o) (equal body old-body))))))
+
+  ;; Same-key reuse still claims all keys and ids in the new tree and counts against its slot limit.
+  (def- snap-slot ((f LiveFragment) (parent sym) (s LiveSchema) (o (? SnapSlot)) (acc VAcc))
+      -> (res/Result (pair SnapSlot VAcc) LiveErr)
+    (let ((k (livefragment-key f)) (keys (vacc-keys acc)))
+      (cond
+        ((fx>= (vacc-slots acc) (LIVE-MAX-SLOTS)) (res/Err (LiveErrTree "more than 512 slots")))
+        ((and (null o) (not (live-key-valid-p k))) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
+        (t (let ((next-keys (put keys k t)))
+             ;; Every processed region or slot claims exactly one key. An overwrite does not grow the map.
+             (if (fx= (len keys) (len next-keys)) (res/Err (LiveErrTree (cat "invalid or duplicate key " k)))
+               (let ((acc1 (make-vacc next-keys (vacc-ids acc) (fx+ (vacc-slots acc) 1)
+                                      (vacc-bytes acc) (vacc-old-index acc))))
+                 (if (and (not (null o)) (reuse-slot-p o f parent))
+                   (let ((acc2 (add-ids acc1 (snapslot-ids o))))
+                     (if (null acc2) (res/Err (LiveErrTree "duplicate u- id")) (res/Ok (cons o acc2))))
+                   (new-slot f parent s acc1)))))))))
+
+  ;; A changed slot must pass its local grammar, claim its app ids, and render within the slot byte cap.
+  (def- new-slot ((f LiveFragment) (parent sym) (s LiveSchema) (acc VAcc)) -> (res/Result (pair SnapSlot VAcc) LiveErr)
+    (let ((body (html/safehtml-bytes (livefragment-body f))))
+      (match (check-slot f parent s body)
         ((res/Err e) (res/Err e))
-        ((res/Ok d)
-         (match (live-render-shell tag k (livefragment-attrs f))
-           ((res/Err e) (res/Err e))
-           ((res/Ok sh)
-            (match (to-frag d)
-              ((res/Err e) (res/Err e))
-              ((res/Ok fr) (res/Ok (cons (make-snapslot k tag (livefragment-attrs f) (html/safehtml-bytes sh) body d fr)
-                                         (vacc-with-slots acc (fx+ (vacc-slots acc) 1))))))))))))
+        ((res/Ok ids)
+         (let ((acc1 (add-ids acc ids)))
+           (if (null acc1) (res/Err (LiveErrTree "duplicate u- id"))
+             (match (snap-slot-render f parent body ids)
+               ((res/Err e) (res/Err e))
+               ((res/Ok sl) (res/Ok (cons sl acc1))))))))))
 
-  ;; Validate and render one slot of a region whose content node is parent.
-  (def- snap-slot ((f LiveFragment) (parent sym) (s LiveSchema) (acc VAcc)) -> (res/Result (pair SnapSlot VAcc) LiveErr)
-    (if (fx>= (vacc-slots acc) (LIVE-MAX-SLOTS)) (res/Err (LiveErrTree "more than 512 slots"))
-      (let* ((tag (livefragment-tag f)) (k (livefragment-key f)) (acc1 (add-key acc k)) (body (html/safehtml-bytes (livefragment-body f)))
-             (why (attrs-why tag (livefragment-attrs f) s)))
-        (cond
-          ((null acc1) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
-          ((or (not (live-tag-ok-p tag)) (live-void-tag-p tag) (html/html-rcdata-tag-p tag) (not (live-child-ok-p parent tag)))
-           (res/Err (LiveErrTree (cat "slot tag " (str tag) " refused under " (str parent)))))
-          ((not (equal why "")) (res/Err (LiveErrTree (cat "slot " k ": " why))))
-          ((fx> (len body) (LIVE-MAX-SLOT-BYTES)) (res/Err (LiveErrTree (cat "slot " k " too large"))))
-          (t (match (live-body-scan tag body)
-               ((res/Err e) (res/Err (LiveErrTree (cat "slot " k ": " e))))
-               ((res/Ok ids)
-                (let ((acc2 (add-ids acc1 ids)))
-                  (if (null acc2) (res/Err (LiveErrTree "duplicate u- id")) (snap-slot-render f body acc2))))))))))
+  ;; Index rendered slots by globally unique key for reuse after an insertion, reorder or move.
+  (def- index-slots ((ss (list SnapSlot)) (m (map str SnapSlot))) -> (map str SnapSlot)
+    (if (null ss) m (index-slots (cdr ss) (put m (snapslot-key (car ss)) (car ss)))))
 
-  ;; Validate and render slots in order.
-  (def- snap-slots ((fs (list LiveFragment)) (parent sym) (s LiveSchema) (acc VAcc) (out (list SnapSlot)))
+  ;; Build the fallback index only when the old slot cursor misses.
+  (def- index-regions ((rs (list SnapRegion)) (m (map str SnapSlot))) -> (map str SnapSlot)
+    (if (null rs) m (index-regions (cdr rs) (index-slots (snapregion-slots (car rs)) m))))
+
+  ;; The old region's ordered slots are the cheap lookup for the common stable layout.
+  (def- prior-slots ((rs (list SnapRegion)) (k str)) -> (list SnapSlot)
+    (cond ((null rs) nil) ((equal k (snapregion-key (car rs))) (snapregion-slots (car rs)))
+          (t (prior-slots (cdr rs) k))))
+
+  ;; Validate slots in order. A positional miss switches to the shared index, not a quadratic search.
+  (def- snap-slots ((fs (list LiveFragment)) (parent sym) (s LiveSchema) (prior (list SnapRegion))
+                   (os (list SnapSlot)) (acc VAcc) (out (list SnapSlot)))
       -> (res/Result (pair (list SnapSlot) VAcc) LiveErr)
     (if (null fs) (res/Ok (cons (reverse out) acc))
-      (match (snap-slot (car fs) parent s acc)
-        ((res/Err e) (res/Err e))
-        ((res/Ok r) (snap-slots (cdr fs) parent s (cdr r) (cons (car r) out))))))
+      (let* ((f (car fs)) (k (livefragment-key f))
+             (aligned (and (not (null os)) (or (eq k (snapslot-key (car os))) (equal k (snapslot-key (car os)))))))
+        (if (and (not aligned) (not (null prior)) (null (vacc-old-index acc)))
+          (snap-slots fs parent s nil nil (vacc-with-old-index acc (index-regions prior (map))) out)
+          (let* ((idx (vacc-old-index acc)) ((old (? SnapSlot)) (cond (aligned (car os)) ((not (null idx)) (get idx k)) (t nil))))
+            (match (snap-slot f parent s old acc)
+              ((res/Err e) (res/Err e))
+              ((res/Ok r) (snap-slots (cdr fs) parent s prior (if aligned (cdr os) nil) (cdr r) (cons (car r) out)))))))))
 
   ;; Validate and render one region, failing early if the cumulative render exceeds lim.
-  (def- snap-region ((r LiveRegion) (s LiveSchema) (lim i64) (acc VAcc)) -> (res/Result (pair SnapRegion VAcc) LiveErr)
+  (def- snap-region ((r LiveRegion) (s LiveSchema) (lim i64) (prior (list SnapRegion)) (acc VAcc))
+      -> (res/Result (pair SnapRegion VAcc) LiveErr)
     (let* ((tag (liveregion-tag r)) (k (liveregion-key r)) (acc1 (add-key acc k)) (why (attrs-why tag (liveregion-attrs r) s)))
       (cond
         ((null acc1) (res/Err (LiveErrTree (cat "invalid or duplicate key " k))))
         ((not (live-container-tag-p tag)) (res/Err (LiveErrTree (cat "region tag " (str tag) " refused"))))
         ((not (equal why "")) (res/Err (LiveErrTree (cat "region " k ": " why))))
-        (t (match (snap-slots (liveregion-slots r) (if (eq tag 'table) 'tbody tag) s acc1 nil)
+        (t (match (snap-slots (liveregion-slots r) (if (eq tag 'table) 'tbody tag) s prior (prior-slots prior k) acc1 nil)
              ((res/Err e) (res/Err e))
              ((res/Ok sr)
-              (match (region-doc tag k (liveregion-attrs r) (slot-docs (car sr) nil))
+              (match (region-doc tag k (liveregion-attrs r) (car sr))
                 ((res/Err e) (res/Err e))
                 ((res/Ok d)
                  (let* ((acc2 (cdr sr)) (nb (fx+ (vacc-bytes acc2) (html/safehtml-byte-len d))))
@@ -572,33 +649,54 @@
                                       (vacc-with-bytes acc2 nb)))))))))))))))
 
   ;; Validate and render regions in order.
-  (def- snap-regions ((rs (list LiveRegion)) (s LiveSchema) (lim i64) (acc VAcc) (out (list SnapRegion)))
+  (def- snap-regions ((rs (list LiveRegion)) (s LiveSchema) (lim i64) (prior (list SnapRegion)) (acc VAcc) (out (list SnapRegion)))
       -> (res/Result (pair (list SnapRegion) VAcc) LiveErr)
     (if (null rs) (res/Ok (cons (reverse out) acc))
-      (match (snap-region (car rs) s lim acc)
+      (match (snap-region (car rs) s lim prior acc)
         ((res/Err e) (res/Err e))
-        ((res/Ok r) (snap-regions (cdr rs) s lim (cdr r) (cons (car r) out))))))
+        ((res/Ok r) (snap-regions (cdr rs) s lim prior (cdr r) (cons (car r) out))))))
 
   ;; Documents of rendered regions, in order.
   (def- region-docs ((rs (list SnapRegion)) (acc (list html/SafeHtml))) -> (list html/SafeHtml)
     (if (null rs) (reverse acc) (region-docs (cdr rs) (cons (snapregion-doc (car rs)) acc))))
 
-  ;; Validate t against the live grammar and schema s and render it once: keys valid and unique, <= 16 regions and
-  ;; <= 512 slots, slot, region and total render caps (cap clamped to LIVE-MAX-RENDER-BYTES), the slot-body scan,
-  ;; structural-id placement and app-id uniqueness.
-  (def live-snapshot ((t0 LiveTree) (s LiveSchema) (cap i64)) -> (res/Result LiveSnap LiveErr)
+  ;; Validate and render every region with the current tree's budgets and uniqueness claims.
+  (def- snapshot ((prior (list SnapRegion)) (t0 LiveTree) (s LiveSchema) (cap i64)) -> (res/Result LiveSnap LiveErr)
     (let ((rs (livetree-regions t0)) (lim (if (or (fx< cap 1) (fx> cap (LIVE-MAX-RENDER-BYTES))) (LIVE-MAX-RENDER-BYTES) cap)))
       (if (fx> (len rs) (LIVE-MAX-REGIONS)) (res/Err (LiveErrTree "more than 16 regions"))
-        (match (snap-regions rs s lim (make-vacc (map) (map) 0 0) nil)
+        (match (snap-regions rs s lim prior (make-vacc (map) (map) 0 0 nil) nil)
           ((res/Err e) (res/Err e))
-          ((res/Ok r)
-           (cond
-             ((fx> (vacc-slots (cdr r)) (LIVE-MAX-SLOTS)) (res/Err (LiveErrTree "more than 512 slots")))
-             ((fx> (vacc-bytes (cdr r)) lim) (res/Err (LiveErrTree "render larger than the mount's cap")))
-             (t (match (embed-all (html/html-builder-new-with-limit (fx+ lim 1)) (region-docs (car r) nil))
-                  ((res/Err e) (res/Err e))
-                  ((res/Ok b) (match (finish b "root") ((res/Err e) (res/Err e))
-                                ((res/Ok d) (res/Ok (make-livesnap (car r) (html/safehtml-byte-len d) d)))))))))))))
+          ((res/Ok r) (res/Ok (make-livesnap (car r) (vacc-bytes (cdr r)) s)))))))
+
+  ;; Validate the grammar and schema, enforce all caps and uniqueness, and render a fresh snapshot.
+  (def live-snapshot ((t0 LiveTree) (s LiveSchema) (cap i64)) -> (res/Result LiveSnap LiveErr)
+    (snapshot nil t0 s cap))
+
+  ;; The wrapper grammar only depends on field names, not the types of the event payloads.
+  (def- same-field-names-p ((as (list (pair str LiveFieldTy))) (bs (list (pair str LiveFieldTy)))) -> bool
+    (or (eq as bs) (and (not (null as)) (not (null bs)) (equal (car (car as)) (car (car bs)))
+                        (same-field-names-p (cdr as) (cdr bs)))))
+
+  ;; Reuse across independently built schemas with the same ordered action and field names.
+  (def- same-action-names-p ((as (list LiveActionSpec)) (bs (list LiveActionSpec))) -> bool
+    (or (eq as bs) (and (not (null as)) (not (null bs))
+                        (equal (liveactionspec-name (car as)) (liveactionspec-name (car bs)))
+                        (same-field-names-p (liveactionspec-fields (car as)) (liveactionspec-fields (car bs)))
+                        (same-action-names-p (cdr as) (cdr bs)))))
+
+  ;; Reuse locally validated slots from a same-schema snapshot, with fresh global validation for the new tree.
+  (def live-snapshot-from ((prior LiveSnap) (t0 LiveTree) (s LiveSchema) (cap i64)) -> (res/Result LiveSnap LiveErr)
+    (let* ((old-schema (livesnap-schema prior))
+           (same (or (eq old-schema s) (and (not (null old-schema))
+                                            (same-action-names-p (liveschema-actions old-schema) (liveschema-actions s))))))
+      (snapshot (if same (livesnap-regions prior) nil) t0 s cap)))
+
+  ;; Materialize the top container's children only for a render or a top update. Region docs already fit in sum
+  ;; and contain no doc/live roots or script ids, because every embedded slot passed the live scan and to-frag.
+  (def livesnap-root ((s LiveSnap)) -> html/SafeHtml
+    (match (embed-all (html/html-builder-new-with-limit (fx+ (livesnap-bytes s) 1)) (region-docs (livesnap-regions s) nil))
+      ((res/Err _) (error "invalid live snapshot root"))
+      ((res/Ok b) (html/html-sb-finish b))))
 
   ;; live-snapshot at the default render cap, returning the tree.
   (def live-tree-validate ((t0 LiveTree) (s LiveSchema)) -> (res/Result LiveTree LiveErr)
@@ -612,7 +710,7 @@
     (match (live-snapshot t0 s (LIVE-DEFAULT-RENDER-BYTES)) ((res/Err e) (res/Err e)) ((res/Ok sn) (res/Ok (livesnap-root sn)))))
 
   ;; The empty snapshot (no regions).
-  (def live-snap-empty () -> LiveSnap (make-livesnap nil 0 (html/html-sb-finish (html/html-builder-new-with-limit 16))))
+  (def live-snap-empty () -> LiveSnap (make-livesnap nil 0 nil))
 
   ;; Serialized top container children of a snapshot.
   (def livesnap-html ((s LiveSnap)) -> str (html/safehtml-bytes (livesnap-root s)))
