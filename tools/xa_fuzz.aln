@@ -2520,6 +2520,7 @@
     (print "  --lean <path>         Lean extractor binary (default: next to this executable: alien-lean)")
     (print "  --lean-bin <path>     Lean 4 binary (fails closed if non-executable; auto-detects when omitted)")
     (print "  --lean-oracle         Require Lean 4 differential oracle (fails closed if lean/alien-lean unavailable)")
+    (print "  --keep-workspace      Preserve temporary workspace directory on failure (also ALIEN_FUZZ_KEEP_WORK=1)")
     (print "  --self-test           Run deterministic curated + random + batch JIT fuzz suite")
     (print "  --help, -h            Show this help message")
     0))
@@ -2588,6 +2589,7 @@
          (m (put m "lean" nil))
          (m (put m "lean-bin" nil))
          (m (put m "lean-oracle" nil))
+         (m (put m "keep-workspace" nil))
          (m (put m "self-test" nil))
          (m (put m "help" nil)))
     m))
@@ -2636,6 +2638,8 @@
          (xaf-parse-args-loop rem (put cfg "ir-verify-mode" 'off)))
         ((equal a "--lean-oracle")
          (xaf-parse-args-loop rem (put cfg "lean-oracle" t)))
+        ((equal a "--keep-workspace")
+         (xaf-parse-args-loop rem (put cfg "keep-workspace" t)))
         ((equal a "--self-test")
          (xaf-parse-args-loop rem (put cfg "self-test" t)))
         (t
@@ -2683,29 +2687,34 @@
                     (cons nil "failed to create private temporary directory"))))))
           (cons nil "failed to create private temporary directory"))))))
 
-;; Remove the temporary fuzz workspace on pass, or preserve it on failure so failing reproducers stay on disk.
-(def xaf-cleanup-and-exit ((td (? str)) (t0 any) (ok-p any) (msg str)) -> i64 (!io !exec)
-  (let ((ms (xaf-ms-since t0)))
+;; Remove the temporary fuzz workspace unless keep-work is set on failure, then print the final pass/fail banner.
+(def- xaf-cleanup-and-exit-opt ((td (? str)) (t0 any) (ok-p any) (msg str) (keep-work bool)) -> i64 (!io !exec)
+  (let ((ms (xaf-ms-since t0))
+        (preserve (and (not ok-p) keep-work)))
+    (if (and (not preserve) (not (null td)) (fx> (len td) 0) (fx= (at td 0) 47))
+      (sys-exec (list "/bin/rm" "-rf" "--" td) "")
+      nil)
     (if ok-p
       (progn
-        (if (and (not (null td)) (fx> (len td) 0) (fx= (at td 0) 47))
-          (sys-exec (list "/bin/rm" "-rf" "--" td) "")
-          nil)
         (if (stringp ok-p)
           (print (cat "FUZZ PASSED WITH SKIPPED CHECKS (" ok-p ") (" (str ms) " ms): " msg))
           (print (cat "FUZZ PASS (" (str ms) " ms): " msg)))
         0)
       (progn
         (print (cat "FUZZ FAIL (" (str ms) " ms): " msg))
-        (if (and (not (null td)) (fx> (len td) 0))
+        (if (and preserve (not (null td)) (fx> (len td) 0))
           (print (cat "  reproducer workspace preserved at: " td))
           nil)
         1))))
 
+;; Default workspace cleanup/exit honoring ALIEN_FUZZ_KEEP_WORK=1 on failure (zero leak by default).
+(def xaf-cleanup-and-exit ((td (? str)) (t0 any) (ok-p any) (msg str)) -> i64 (!io !fs-ro !exec !try)
+  (xaf-cleanup-and-exit-opt td t0 ok-p msg (equal (xaf-getenv "ALIEN_FUZZ_KEEP_WORK") "1")))
+
 ;; Finalize a completed fuzz run: fail closed when explicit --lean-oracle executed 0 checks, surface IR skips, and print summary.
 (def- xaf-finish-run ((td str) (t0 any) (cfg xafz-cfg) (self-test bool) (count i64) (jit-n i64)
                       (exp-lean-oracle bool) (lean-skip bool) (lean-skip-why str) (ir-skip bool)
-                      (skip-banner any) (rv (vec any))) -> i64 (!io !exec)
+                      (skip-banner any) (keep-work bool) (rv (vec any))) -> i64 (!io !exec)
   (let* ((run-err (at rv 0))
          (lean-c1 (at rv 1))
          (ir-c1 (at rv 2))
@@ -2716,11 +2725,12 @@
          (seed-s (str (get cfg "seed"))))
     (cond
       ((not (null run-err))
-       (xaf-cleanup-and-exit td t0 nil (cat run-err " (seed=" seed-s ")")))
+       (xaf-cleanup-and-exit-opt td t0 nil (cat run-err " (seed=" seed-s ")") keep-work))
       ((and exp-lean-oracle (fx<= lean-c1 0))
-       (xaf-cleanup-and-exit td t0 nil
+       (xaf-cleanup-and-exit-opt td t0 nil
          (cat "[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed="
-              seed-s " count=" (str count) ")")))
+              seed-s " count=" (str count) ")")
+         keep-work))
       (t
        (let* ((cur-n (if self-test (xaf-list-len (xaf-curated-cases)) 0))
               (tot (fx+ (fx+ cur-n count) jit-n))
@@ -2728,7 +2738,7 @@
               (banner (if (fx> ir-sk 0)
                         (if (stringp skip-banner) (cat skip-banner "; " ir-sk-note) ir-sk-note)
                         skip-banner)))
-         (xaf-cleanup-and-exit td t0 banner
+         (xaf-cleanup-and-exit-opt td t0 banner
            (cat "cases=" (str tot)
                 " curated=" (str cur-n)
                 " random=" (str count)
@@ -2742,7 +2752,8 @@
                 " jit_batch=" (str jit-n)
                 " tier2_seccomp=" (str t2-n)
                 " jit_eval=" (str je-n)
-                " mismatches=0 crashes=0")))))))
+                " mismatches=0 crashes=0")
+           keep-work))))))
 
 ;; Standalone alien-fuzz entrypoint: parse flags, preflight tools (failing closed on explicit --lean-bin/--lean/--lean-oracle), run serial/parallel suites, and report results.
 (def xa-cli-main () -> i64 (!io !fs !exec !actors !try)
@@ -2838,6 +2849,8 @@
                       (cfg1 (put cfg0 "lean-bin" lean-bin))
                       (cfg2 (put cfg1 "lean-oracle" want-lean))
                       (cfg (put cfg2 "ir-verify" want-ir))
+                      (keep-work (or (not (null (get cfg0 "keep-workspace")))
+                                     (equal (xaf-getenv "ALIEN_FUZZ_KEEP_WORK") "1")))
                       (td-res (xaf-mktemp-dir)))
                  (if (null (car td-res))
                    (progn (print (cat "alien-fuzz: " (cdr td-res))) 1)
@@ -2850,5 +2863,5 @@
                                       (xaf-run-parallel cfg td self-test count jit-n jobs))
                                     (vec run-err lean-c1 ir-c1 air-c1 t2-n je-n ir-sk))))))
                      (if (not (and (vecp tr) (eq (at tr 0) 'ok)))
-                       (xaf-cleanup-and-exit td t0 nil (cat "fuzz runtime error: " (str (vec-get-or tr 1 nil)) " (seed=" (str (get cfg "seed")) ")"))
-                       (xaf-finish-run td t0 cfg self-test count jit-n exp-lean-oracle lean-skip lean-skip-why ir-skip skip-banner (at tr 1))))))))))))))))
+                       (xaf-cleanup-and-exit-opt td t0 nil (cat "fuzz runtime error: " (str (vec-get-or tr 1 nil)) " (seed=" (str (get cfg "seed")) ")") keep-work)
+                       (xaf-finish-run td t0 cfg self-test count jit-n exp-lean-oracle lean-skip lean-skip-why ir-skip skip-banner keep-work (at tr 1))))))))))))))))

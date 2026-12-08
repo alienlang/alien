@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 122 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 123 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3164,7 +3164,65 @@ func xaAirVExternCloSig(name any, fnMap any) any {
 	return xaSbGetVal(name, xaSbGetVal(alSym("xa-verify-extern-sigs"), fnMap))
 }
 
-// Require a known local target, or a capture-free registered builtin or XAO sibling.
+// Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
+// local
+func xaAirVAcrCloTargetP(name any) any {
+	return alAnd(
+		stringEqAt(name, 0, "__acr_b_"),
+		func() any {
+			return func() any {
+				s := alSub(name, 8, alLen(name))
+				return (alEqual(s, "self") ||
+					alEqual(s, "spawn") ||
+					alEqual(s, "send") ||
+					alEqual(s, "recv") ||
+					alEqual(s, "recv_timeout") ||
+					alEqual(s, "recv_mbox_raw") ||
+					alEqual(s, "monitor") ||
+					alEqual(s, "read_file") ||
+					alEqual(s, "write_file") ||
+					alEqual(s, "append_file") ||
+					alEqual(s, "bytes_write_file") ||
+					alEqual(s, "fd_flock") ||
+					alEqual(s, "fd_fdatasync") ||
+					alEqual(s, "fd_fsync_dir") ||
+					alEqual(s, "sys_stat") ||
+					alEqual(s, "sys_mkdir") ||
+					alEqual(s, "sys_rename") ||
+					alEqual(s, "sys_unlink") ||
+					alEqual(s, "read_line") ||
+					alEqual(s, "sys_exec") ||
+					alEqual(s, "proc_spawn") ||
+					alEqual(s, "proc_write") ||
+					alEqual(s, "proc_read_line") ||
+					alEqual(s, "proc_wait") ||
+					alEqual(s, "sys_lstat") ||
+					alEqual(s, "sys_readlink") ||
+					alEqual(s, "sys_getcwd") ||
+					alEqual(s, "sys_readdir") ||
+					alEqual(s, "unix_listen") ||
+					alEqual(s, "unix_connect") ||
+					alEqual(s, "unix_accept") ||
+					alEqual(s, "unix_read_line") ||
+					alEqual(s, "unix_read_line_bounded") ||
+					alEqual(s, "unix_write") ||
+					alEqual(s, "unix_write_bounded") ||
+					alEqual(s, "unix_close") ||
+					alEqual(s, "future") ||
+					alEqual(s, "force") ||
+					alEqual(s, "pmap") ||
+					alEqual(s, "pmap_vec") ||
+					alEqual(s, "pfold") ||
+					alEqual(s, "par_run") ||
+					alEqual(s, "node_listen") ||
+					alEqual(s, "node_connect") ||
+					alEqual(s, "shm_ring_call"))
+			}()
+		},
+	)
+}
+
+// Require a known local target, or a capture-free registered builtin, ACR builtin, or XAO sibling.
 func xaAirVBoxedCloTargetP(args any, fnMap any) any {
 	name := xaAirVOpArg1(alHead(args))
 	if (!stringp(name)) {
@@ -3177,12 +3235,17 @@ func xaAirVBoxedCloTargetP(args any, fnMap any) any {
 				(alTail(args) == nil),
 				func() any {
 					return alOr(
-						((alias == nil) && (!(xaAirVExternCloSig(name, fnMap) == nil))),
+						xaAirVAcrCloTargetP(name),
 						func() any {
-							return func() any {
-								bi := xaBuiltinInfo(func() any { if alTruthy(alias) { return alSub(name, 7, alLen(name)) }; return name }())
-								return (pairp(bi) && (!(nth(2, bi) == nil)))
-							}()
+							return alOr(
+								((alias == nil) && (!(xaAirVExternCloSig(name, fnMap) == nil))),
+								func() any {
+									return func() any {
+										bi := xaBuiltinInfo(func() any { if alTruthy(alias) { return alSub(name, 7, alLen(name)) }; return name }())
+										return (pairp(bi) && (!(nth(2, bi) == nil)))
+									}()
+								},
+							)
 						},
 					)
 				},

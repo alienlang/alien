@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 166 fns, 0 structs | 50 effectful]
+# [Alien pure view (python) | 167 fns, 0 structs | 51 effectful]
 # effects: sys-exec=13, spawn=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -2846,6 +2846,7 @@ def xaf_print_help() -> int:
     print("  --lean <path>         Lean extractor binary (default: next to this executable: alien-lean)")
     print("  --lean-bin <path>     Lean 4 binary (fails closed if non-executable; auto-detects when omitted)")
     print("  --lean-oracle         Require Lean 4 differential oracle (fails closed if lean/alien-lean unavailable)")
+    print("  --keep-workspace      Preserve temporary workspace directory on failure (also ALIEN_FUZZ_KEEP_WORK=1)")
     print("  --self-test           Run deterministic curated + random + batch JIT fuzz suite")
     print("  --help, -h            Show this help message")
     return 0
@@ -2935,9 +2936,10 @@ def xaf_default_cfg() -> XafzCfg:
     m_13 = map_put(m_12, "lean", None)
     m_14 = map_put(m_13, "lean-bin", None)
     m_15 = map_put(m_14, "lean-oracle", None)
-    m_16 = map_put(m_15, "self-test", None)
-    m_17 = map_put(m_16, "help", None)
-    return m_17
+    m_16 = map_put(m_15, "keep-workspace", None)
+    m_17 = map_put(m_16, "self-test", None)
+    m_18 = map_put(m_17, "help", None)
+    return m_18
 
 # Map a numeric flag to its (max-value . error-prefix) validation spec, or nil for any other argument;
 # --jobs alone also rejects 0.
@@ -2994,6 +2996,8 @@ def xaf_parse_args_loop(args: XafzStrList, cfg: XafzCfg) -> XafzOkAny:
             return xaf_parse_args_loop(rem, map_put(cfg, "ir-verify-mode", sym("off")))
         elif al_equal(a, "--lean-oracle"):
             return xaf_parse_args_loop(rem, map_put(cfg, "lean-oracle", True))
+        elif al_equal(a, "--keep-workspace"):
+            return xaf_parse_args_loop(rem, map_put(cfg, "keep-workspace", True))
         elif al_equal(a, "--self-test"):
             return xaf_parse_args_loop(rem, map_put(cfg, "self-test", True))
         else:
@@ -3053,13 +3057,18 @@ def xaf_mktemp_dir() -> XafzOkStr:
         else:
             return cons(None, "failed to create private temporary directory")
 
-# Remove the temporary fuzz workspace on pass, or preserve it on failure so failing reproducers stay on disk.
+# Remove the temporary fuzz workspace unless keep-work is set on failure, then print the final pass/fail banner.
+# local
 # !caps: (!io !exec)
-def xaf_cleanup_and_exit(td: str | None, t0: Any, ok_p: Any, msg: str) -> int:
+def xaf_cleanup_and_exit_opt(td: str | None, t0: Any, ok_p: Any, msg: str, keep_work: bool) -> int:
     ms = xaf_ms_since(t0)
+    preserve = (keep_work if (not al_truthy(ok_p)) else None)
+    if ((not al_truthy(preserve)) and
+        (not (td is None)) and
+        (al_len(td) > 0) and
+        al_num_eq(al_at(td, 0), 47)):
+        sys_exec(["/bin/rm", "-rf", "--", td], "")
     if al_truthy(ok_p):
-        if ((not (td is None)) and (al_len(td) > 0) and al_num_eq(al_at(td, 0), 47)):
-            sys_exec(["/bin/rm", "-rf", "--", td], "")
         if stringp(ok_p):
             print(("FUZZ PASSED WITH SKIPPED CHECKS (" + ok_p + ") (" + str(ms) + " ms): " + msg))
         else:
@@ -3067,14 +3076,19 @@ def xaf_cleanup_and_exit(td: str | None, t0: Any, ok_p: Any, msg: str) -> int:
         return 0
     else:
         print(("FUZZ FAIL (" + str(ms) + " ms): " + msg))
-        if ((not (td is None)) and (al_len(td) > 0)):
+        if (al_truthy(preserve) and (not (td is None)) and (al_len(td) > 0)):
             print(("  reproducer workspace preserved at: " + td))
         return 1
+
+# Default workspace cleanup/exit honoring ALIEN_FUZZ_KEEP_WORK=1 on failure (zero leak by default).
+# !caps: (!io !fs-ro !exec !try)
+def xaf_cleanup_and_exit(td: str | None, t0: Any, ok_p: Any, msg: str) -> int:
+    return xaf_cleanup_and_exit_opt(td, t0, ok_p, msg, al_equal(xaf_getenv("ALIEN_FUZZ_KEEP_WORK"), "1"))
 
 # Finalize a completed fuzz run: fail closed when explicit --lean-oracle executed 0 checks, surface IR skips, and print summary.
 # local
 # !caps: (!io !exec)
-def xaf_finish_run(td: str, t0: Any, cfg: XafzCfg, self_test: bool, count: int, jit_n: int, exp_lean_oracle: bool, lean_skip: bool, lean_skip_why: str, ir_skip: bool, skip_banner: Any, rv: list[Any]) -> int:
+def xaf_finish_run(td: str, t0: Any, cfg: XafzCfg, self_test: bool, count: int, jit_n: int, exp_lean_oracle: bool, lean_skip: bool, lean_skip_why: str, ir_skip: bool, skip_banner: Any, keep_work: bool, rv: list[Any]) -> int:
     run_err = al_at(rv, 0)
     lean_c1 = al_at(rv, 1)
     ir_c1 = al_at(rv, 2)
@@ -3084,9 +3098,9 @@ def xaf_finish_run(td: str, t0: Any, cfg: XafzCfg, self_test: bool, count: int, 
     ir_sk = al_at(rv, 6)
     seed_s = str(cfg.get("seed"))
     if (not (run_err is None)):
-        return xaf_cleanup_and_exit(td, t0, None, (run_err + " (seed=" + seed_s + ")"))
+        return xaf_cleanup_and_exit_opt(td, t0, None, (run_err + " (seed=" + seed_s + ")"), keep_work)
     elif (al_truthy(exp_lean_oracle) and (lean_c1 <= 0)):
-        return xaf_cleanup_and_exit(td, t0, None, ("[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed=" + seed_s + " count=" + str(count) + ")"))
+        return xaf_cleanup_and_exit_opt(td, t0, None, ("[FAIL] --lean-oracle requested but 0 Lean oracle comparisons executed (seed=" + seed_s + " count=" + str(count) + ")"), keep_work)
     else:
         cur_n = (xaf_list_len(xaf_curated_cases()) if al_truthy(self_test) else 0)
         tot = al_wrap((al_wrap((cur_n + count)) + jit_n))
@@ -3096,7 +3110,7 @@ def xaf_finish_run(td: str, t0: Any, cfg: XafzCfg, self_test: bool, count: int, 
             if (ir_sk > 0)
             else skip_banner
         )
-        return xaf_cleanup_and_exit(td, t0, banner, ("cases=" + str(tot) + " curated=" + str(cur_n) + " random=" + str(count) + " seed=" + seed_s + " lean_oracles=" + str(lean_c1) + (("(SKIPPED: " + lean_skip_why + ")") if al_truthy(lean_skip) else "") + " air_eval=" + str(air_c1) + " ir_verified=" + str(ir_c1) + ("(SKIPPED: alien-ir-verify not found)" if al_truthy(ir_skip) else "") + " ir_skips=" + str(ir_sk) + " jit_batch=" + str(jit_n) + " tier2_seccomp=" + str(t2_n) + " jit_eval=" + str(je_n) + " mismatches=0 crashes=0"))
+        return xaf_cleanup_and_exit_opt(td, t0, banner, ("cases=" + str(tot) + " curated=" + str(cur_n) + " random=" + str(count) + " seed=" + seed_s + " lean_oracles=" + str(lean_c1) + (("(SKIPPED: " + lean_skip_why + ")") if al_truthy(lean_skip) else "") + " air_eval=" + str(air_c1) + " ir_verified=" + str(ir_c1) + ("(SKIPPED: alien-ir-verify not found)" if al_truthy(ir_skip) else "") + " ir_skips=" + str(ir_sk) + " jit_batch=" + str(jit_n) + " tier2_seccomp=" + str(t2_n) + " jit_eval=" + str(je_n) + " mismatches=0 crashes=0"), keep_work)
 
 # Standalone alien-fuzz entrypoint: parse flags, preflight tools (failing closed on explicit --lean-bin/--lean/--lean-oracle), run serial/parallel suites, and report results.
 # !caps: (!io !fs !exec !actors !try)
@@ -3222,6 +3236,10 @@ def xa_cli_main() -> int:
                     cfg1 = map_put(cfg0, "lean-bin", lean_bin)
                     cfg2 = map_put(cfg1, "lean-oracle", want_lean)
                     cfg = map_put(cfg2, "ir-verify", want_ir)
+                    keep_work = (
+                        al_bool((not (cfg0.get("keep-workspace") is None))) or
+                        al_equal(xaf_getenv("ALIEN_FUZZ_KEEP_WORK"), "1")
+                    )
                     td_res = xaf_mktemp_dir()
                     if (head(td_res) is None):
                         print(("alien-fuzz: " + tail(td_res)))
@@ -3239,7 +3257,7 @@ def xa_cli_main() -> int:
                                 ))))
                         )
                         if (not (vecp(tr) and al_eq(al_at(tr, 0), sym("ok")))):
-                            return xaf_cleanup_and_exit(td, t0, None, ("fuzz runtime error: " + str(al_vec_get_or(tr, 1, None)) + " (seed=" + str(cfg.get("seed")) + ")"))
+                            return xaf_cleanup_and_exit_opt(td, t0, None, ("fuzz runtime error: " + str(al_vec_get_or(tr, 1, None)) + " (seed=" + str(cfg.get("seed")) + ")"), keep_work)
                         else:
-                            return xaf_finish_run(td, t0, cfg, self_test, count, jit_n, exp_lean_oracle, lean_skip, lean_skip_why, ir_skip, skip_banner, al_at(tr, 1))
+                            return xaf_finish_run(td, t0, cfg, self_test, count, jit_n, exp_lean_oracle, lean_skip, lean_skip_why, ir_skip, skip_banner, keep_work, al_at(tr, 1))
 

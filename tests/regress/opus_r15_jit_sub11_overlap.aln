@@ -123,7 +123,7 @@
       (r15o-same-err "unb" "(def- dead (x) (no-such-function x 2))" "Unbound variable: no-such-function")
       (r15o-same-err "v9" v9 "values: more than 8 return values")
       (r15o-same-err "map" "(def- dead (x) (map 1 2 3))" "map literal requires even number of args")
-      (r15o-same-err "ffi" (cat ext "(def- dead () !ffi (c-abs -5))") "Unknown x86-64 JIT symbol: rt_ffi_val_to_i64")
+      (r15o-same-err "ffi" (cat ext "(def- dead () !ffi (c-abs -5))") "FFI error: extern-c requires --out-obj")
       (r15o-same-err "qmap" "(def- dead () '(__xa_map_lit 1 . 2))" "Expected pair")
       (r15o-same-err "uqv9" (cat v9 uq) "Uniqueness error")
       (r15o-same-err "gtv9" (cat v9 gt) "Type error in dead-g")
