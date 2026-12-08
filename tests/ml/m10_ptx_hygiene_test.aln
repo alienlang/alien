@@ -238,11 +238,16 @@
        "          }\n"
        "}\n\n"))
 
-;; Build the C11 extractor source that includes ext/ml/alien_ml_rt.c and writes every embedded and generated PTX module.
+;; Build the C11 extractor source that includes ext/ml/alien_ml_rt.c plus standalone PTX headers
+;; and writes every embedded and generated PTX module.
 (def- build-dumper-c-src ((syms (list str))) -> str
   (cat "#define main alien_ml_rt_disabled_main\n"
        "#include \"alien_ml_rt.c\"\n"
-       "#undef main\n\n"
+       "#undef main\n"
+       "#include \"rt_cuda_shampoo_ptx.h\"\n"
+       "#include \"rt_dw_stream_ptx.h\"\n"
+       "#include \"rt_recsys_e2e_ptx.h\"\n"
+       "#include \"rt_recsys_e2e_fp8.h\"\n\n"
        "static void dump_if_ptx(const char *dir, const char *name, const char *ptx) {\n"
        "  if (!ptx || !strstr(ptx, \".version\") || !strstr(ptx, \".target\")) return;\n"
        "  char path[512];\n"

@@ -14,6 +14,7 @@
  * Save syncs the temporary file before same-directory rename. Directory
  * entries are not synced, so replacement is atomic but not crash-durable.
  */
+#include <fcntl.h>
 #include <inttypes.h>
 #include <stdbool.h>
 #include <stddef.h>
@@ -21,6 +22,7 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <sys/stat.h>
 #include <unistd.h>
 
 typedef struct {
@@ -200,8 +202,12 @@ static inline bool rs_checkpoint(const char *path, bool save,
         file = fdopen(fd, "wb");
         if (!file) { close(fd); unlink(tmp); free(tmp); return false; }
     } else {
-        file = fopen(path, "rb");
-        if (!file) return false;
+        int fd = open(path, O_RDONLY | O_NONBLOCK | O_CLOEXEC);
+        if (fd < 0) return false;
+        struct stat st;
+        file = NULL;
+        if (fstat(fd, &st) == 0 && S_ISREG(st.st_mode)) file = fdopen(fd, "rb");
+        if (!file) { close(fd); return false; }
     }
 
     RsCkStream s = {file, save, rs_ck_sha_init()};
