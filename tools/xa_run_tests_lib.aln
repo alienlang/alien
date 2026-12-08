@@ -86,6 +86,8 @@
       "bench/physics3d/scene.aln" "bench/physics3d/run.aln"
       "bench/gif_webp/run.aln"
       "bench/gif_webp/alien_arm.aln"
+      "bench/media/run.aln" "bench/media/alien_arm.aln" "bench/media/gen_fixtures.aln"
+      "bench/media/gen_divergences.aln" "bench/media/classify.aln" "bench/media/gen_charts.aln"
       "bench/raft/run.aln" "bench/raft/driver.aln"
       "bench/ecc_qr/alien_arm.aln" "bench/ecc_qr/run.aln"
       "bench/crypto_proto/alien_arm.aln"
@@ -345,6 +347,8 @@
       "tests/x509_test.aln" "tests/x509_hostile_test.aln" "tests/x509_oracle_test.aln"
       "tests/x509_regress_test.aln"
       "tests/gif_webp_test.aln" "tests/gif_webp_hostile_test.aln" "tests/gif_oracle_test.aln"
+      "tests/media/run_media_tests.aln" "tests/media/golden_test.aln" "tests/media/png_mutants_test.aln"
+      "tests/media/vp8l_mutants_test.aln"
       "tests/raft_test.aln" "tests/raft_hostile_test.aln"
       "tests/rope_crdt_test.aln" "tests/rope_crdt_hostile_test.aln"
       "tests/rope_crdt_oracle_test.aln"
@@ -554,6 +558,7 @@
       (pkg-job "lib-robo-test" (list "robo"))
       (pkg-job "lib-x509-test" (list "x509"))
       (pkg-job "lib-gif-test" (list "gif"))
+      (pkg-job "lib-media-test" (list "media"))
       (pkg-job "lib-automata-test" (list "automata"))
       (pkg-job "lib-bio-test" (list "bio"))
       (pkg-job "lib-raft-test" (list "raft"))
