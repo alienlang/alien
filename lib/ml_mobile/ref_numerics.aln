@@ -10,11 +10,13 @@
   (import ml.num :as num)
   (export r32 r32-add r32-mul r32-div
           f16-bits-to-f32 f32-to-f16-bits f32-bits f32-from-bits
-          err-ok err-nonfinite err-range fmax32 fmin32 relu32
+          err-ok err-arg err-nonfinite err-range fmax32 fmin32 relu32
           quant-a8-32 dot-q8-0-a8-32 dot-q4-0-a8-32 dot-f32)
 
   ;; Success status, shared with ext/ml_mobile/ampk_numerics.h (AMPK_OK).
   (def err-ok () -> i64 0)
+  ;; Status of an input length that is not a multiple of the block size (AMPK_ERR_ARG).
+  (def err-arg () -> i64 1)
   ;; Status of a NaN or infinite input (AMPK_ERR_NONFINITE).
   (def err-nonfinite () -> i64 5)
   ;; Status of a scale outside the format's domain (AMPK_ERR_RANGE).
@@ -82,7 +84,7 @@
     (if (null xs)
       acc
       (let ((a (num/f64-abs (car xs))))
-        (amax-of (cdr xs) (if (f64> a acc) a acc)))))
+        (amax-of (cdr xs) (fmax32 acc a)))))
 
   ;; Quantize every value with id, returning (quants . sum) in input order.
   (def- quantize-all ((xs (list f64)) (id f64) (acc (list i64)) (sum i64)) -> (pair (list i64) i64)
@@ -134,9 +136,10 @@
           (quant-blocks (drop-n xs 32) (append acc (cdr r)))
           r))))
 
-  ;; Quantize k binary32 values (k a multiple of 32) to A8_32 blocks: (status . bytes).
+  ;; Quantize k binary32 values to A8_32 blocks block by block: (status . bytes), the status of the first
+  ;; failing block on an error, and err-arg when k is not a multiple of 32.
   (def quant-a8-32 ((xs (list f64))) -> (pair i64 (list i64))
-    (quant-blocks xs nil))
+    (if (fx= (fxmod (len xs) 32) 0) (quant-blocks xs nil) (cons (err-arg) nil)))
 
   ;; The first n bytes of a byte list.
   (def- take-b ((xs (list i64)) (n i64)) -> (list i64)

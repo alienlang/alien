@@ -48,11 +48,16 @@
         (list "test_r79_vnode_admission" "0 mismatches")
         (list "test_wave3_amev_validation" "[PASS]")))
 
-;; The ml_mobile executor units plus the FP-environment test that drives them (docs/ALIEN-ML-MOBILE-DESIGN.md).
+;; The ml_mobile executor units plus the FP-environment test that drives them (docs/ALIEN-ML-MOBILE-DESIGN.md); the
+;; FP wrapper ampk_fenv.c is compiled on its own with -frounding-math, as in production.
 (def- mlm-srcs () -> (list str)
   (list "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tier_neon.c" "ext/ml_mobile/ampk_tier_dotprod.c"
-        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" "ext/ml_mobile/ampk_fenv.c"
-        "tests/ml_mobile/fenv_test.c" "tests/ml_mobile/harness_hosted.c"))
+        "ext/ml_mobile/ampk_tiers.c" "ext/ml_mobile/ampk_cpu.c" "tests/ml_mobile/fenv_test.c"
+        "tests/ml_mobile/harness_hosted.c"))
+
+;; The production floating-point flags of every ml_mobile unit (Section 5.1).
+(def- mlm-flags () -> (list str)
+  (list "-Iext/ml_mobile" "-ffp-contract=off" "-fno-fast-math" "-fno-lto"))
 
 ;; Small Stage-0 evaluation smokes as (source expected-stdout-file); t15 carries its expectation inline.
 (def- stage0-smokes () -> (list (list str))
@@ -106,10 +111,9 @@
     (list (vec (cat (tier-name t0) " stage0_vm build")
                (append (tier-base t0) (list "-o" (art wd t0 "stage0_vm") "tools/bootstrap/stage0_vm.c" "-lm"))
                nil nil 300)
-          (vec (cat (tier-name t0) " ml_mobile fenv_test build")
-               (append (tier-base t0) (append (list "-Iext/ml_mobile" "-ffp-contract=off" "-fno-fast-math" "-frounding-math"
-                                                    "-o" (art wd t0 "ampk_fenv_test"))
-                                              (mlm-srcs)))
+          (vec (cat (tier-name t0) " ml_mobile ampk_fenv.o")
+               (append (tier-base t0) (append (mlm-flags) (list "-frounding-math" "-c" "ext/ml_mobile/ampk_fenv.c"
+                                                                "-o" (art wd t0 "ampk_fenv.o"))))
                nil nil 300))))
 
 ;; Paths of one tier's prebuilt Touch core objects.
@@ -218,7 +222,12 @@
         (append acc
                 (cond
                   ((eq kind 'compile) (compile-specs wd t0))
-                  ((eq kind 'link) (link-specs wd t0 (touch-harnesses) nil))
+                  ((eq kind 'link)
+                   (cons (vec (cat (tier-name t0) " ml_mobile fenv_test build")
+                              (append (tier-base t0) (append (mlm-flags) (append (mlm-srcs) (list (art wd t0 "ampk_fenv.o")
+                                                                                                  "-o" (art wd t0 "ampk_fenv_test")))))
+                              nil nil 300)
+                         (link-specs wd t0 (touch-harnesses) nil)))
                   (t (run-checks wd t0))))))))
 
 ;; Job specs of a check list, in order.

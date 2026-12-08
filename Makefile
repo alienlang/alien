@@ -930,7 +930,8 @@ test-ml-cpu: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)" ./tests/ml/run_ml_tests.aln --fast --jobs $(ML_TEST_JOBS) $(ML_TEST_ARGS) cpu
 
 # Alien-ML mobile runtime (ml_mobile, docs/ALIEN-ML-MOBILE-DESIGN.md): the AMPK executor's C11 objects for
-# the host. Every unit builds with contraction and fast math off (mandatory: Clang's -ffp-contract=fast
+# the host. -fno-lto keeps the FP-environment boundary of Section 5.1 a real call boundary, and every unit
+# builds with contraction and fast math off (mandatory: Clang's -ffp-contract=fast
 # overrides the in-file pragmas); the FP-environment unit adds -frounding-math, which wasm32 rejects. AArch64
 # hosts pin baseline ARMv8-A, and ARMv8.2-A plus DotProd for the DotProd tier unit only; Apple clang also needs
 # -mcpu=generic because its driver keeps the Apple CPU, with DotProd, when only -march is given (Section 7.1).
@@ -946,7 +947,7 @@ ifeq ($(HOST_ARCH),arm64)
 MLM_ISA := -mcpu=generic -march=armv8-a
 MLM_ISA_DOTPROD := -mcpu=generic -march=armv8.2-a+dotprod
 endif
-MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -Wall -Wextra -Werror
+MLM_CFLAGS := -std=c11 -O2 -ffp-contract=off -fno-fast-math -fno-lto -Wall -Wextra -Werror
 MLM_UNITS := ampk_tier_scalar ampk_tier_neon ampk_tiers ampk_cpu
 MLM_TEST_JOBS ?= 4
 MLM_TEST_ARGS ?= --full
