@@ -712,6 +712,42 @@
                            (str o))
                       (and (= (car r) 0) (fx= e0 0) (fx= (car o) 0) (fx= (cdr o) 100))))))))
 
+;; Fills write-buffered puts until n puts complete or an error is recorded.
+(def- wb-fill-puts ((st !i64-vec) (k i64) (hi i64)) -> !i64-vec (!fs !fs-ro !try)
+  (if (or (fx>= k hi) (not (fx= (i64-vec-ref st (pg/pager-ix-err)) 0))) st
+    (wb-fill-puts (pg/pager-put st k (fx* k 7)) (fx+ k 1) hi)))
+
+;; Poison or verify a contiguous range of state words st[i..end) against a fixed sentinel value.
+(def- poison-range ((st !i64-vec) (i i64) (end i64) (val i64)) -> !i64-vec
+  (if (fx>= i end) st (poison-range (i64-vec-set st i val) (fx+ i 1) end val)))
+
+;; Returns t iff every word in st[i..end) still equals val.
+(def- range-intact-p ((st &i64-vec) (i i64) (end i64) (val i64)) -> bool
+  (or (fx>= i end) (and (fx= (i64-vec-ref st i) val) (range-intact-p st (fx+ i 1) end val))))
+
+;; Case 13: when a mid-operation WAL flush fails with PG-ERR-WAL while the staging buffer is nearly full,
+;; subsequent staging writes must never exceed wbcap (65,536 words) or overwrite the adjacent merge scratch / frame table.
+(def- wal-staging-cap-on-error ((root str)) -> bool (!io !fs !fs-ro !try)
+  (let* ((dir (cat root "/wbcap"))
+         (sentinel 123456789012345)
+         ((s0 !i64-vec) (pg/pager-open-wb dir 2048 0 13100))
+         ((s1 !i64-vec) (wb-fill-puts s0 0 13095))
+         (wl1 (i64-vec-ref s1 21))
+         ((s1p !i64-vec) (poison-range s1 68416 69184 sentinel))
+         (fm0 (i64-vec-ref s1p 69184))
+         (_cl (fd-close (i64-vec-ref s1p 3)))
+         ((s2 !i64-vec) (pg/pager-wb-flush s1p))
+         (err2 (i64-vec-ref s2 (pg/pager-ix-err)))
+         (wl2 (i64-vec-ref s2 21))
+         (mscr-ok (range-intact-p s2 68416 69184 sentinel))
+         (fm-ok (fx= (i64-vec-ref s2 69184) fm0))
+         (_cc (pg/pager-crash-close s2)))
+    (and (r92-chk (cat "wal-staging-cap: pre-fault wblen=" (str wl1)) (and (fx>= wl1 65000) (fx<= wl1 65536)))
+         (r92-chk (cat "wal-staging-cap: PG-ERR-WAL, got " (str err2)) (fx= err2 (pg/PG-ERR-WAL)))
+         (r92-chk (cat "wal-staging-cap: wblen stayed within 65536, got " (str wl2)) (and (fx>= wl2 wl1) (fx<= wl2 65536)))
+         (r92-chk "wal-staging-cap: adjacent merge scratch untouched" mscr-ok)
+         (r92-chk "wal-staging-cap: frame table header untouched" fm-ok))))
+
 ;; Runs every case in a private scratch directory (or a case 4, 10, 11 or 12 child) and returns the process exit code.
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !try !exec)
   (let ((args (cdr (sys-argv))))
@@ -734,8 +770,9 @@
                             (c8 (r94-flush-stop root))
                             (c9 (r94-unformatted-lsn root))
                             (c12 (r96-huge-np root))
+                            (c13 (wal-staging-cap-on-error root))
                             (c4 (r92-strace root)))
-                       (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c12))))))
+                       (and c1 c2 c3 c4 c5 c6 c7 c8 c9 c12 c13))))))
          (if ok
            (progn (print (cat "[PASS] r92_pager_fault_test: read errors fence, interrupted format, meta rot, strace "
                               "faults, BigInt words, flush stop, statx and short reads, dual-meta fallback repair"))
