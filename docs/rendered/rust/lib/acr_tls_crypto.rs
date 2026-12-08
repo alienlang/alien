@@ -807,24 +807,26 @@ pub mod acr_tls_crypto {
         }
     }
 
-    /// Recover a fixed-width RSA encoded message after checking signature range.
+    /// Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front.
     // local
     fn rsa_recover(modulus: String, exponent: i64, signature: String) -> Option<String> {
-        let n = ((be_to_decimal_loop(modulus, 0, "0")) as i64);
-        let s = ((be_to_decimal_loop(signature, 0, "0")) as i64);
         let k = modulus.len();
         if ((k < 256) ||
             (k > 512) ||
             (!(signature.len() == k)) ||
             (exponent <= 1) ||
             ((exponent & 1) == 0) ||
-            (s >= n) ||
-            (n == 0) ||
-            (al_mod(n, 2) == 0) ||
-            (!((al_at(modulus, 0) & 128) == 128))) {
+            (!((al_at(modulus, 0) & 128) == 128)) ||
+            ((al_at(modulus, al_wrap((k - 1))) & 1) == 0)) {
             None
         } else {
-            int_string_to_be_loop(mod_pow_loop((al_mod(s, n)).to_string(), exponent.to_string(), n.to_string(), "1"), k, None)
+            let n = ((be_to_decimal_loop(modulus, 0, "0")) as i64);
+            let s = ((be_to_decimal_loop(signature, 0, "0")) as i64);
+            if ((s >= n) || (n == 0)) {
+                None
+            } else {
+                int_string_to_be_loop(mod_pow_loop(s.to_string(), exponent.to_string(), n.to_string(), "1"), k, None)
+            }
         }
     }
 
