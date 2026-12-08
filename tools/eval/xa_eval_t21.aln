@@ -488,7 +488,7 @@
 (def- xae-t21-chk-names (ns tpset texpr)
   (cond
     ((null ns) t)
-    ((has tpset (car ns)) (xae-t21-chk-names (cdr ns) tpset texpr))
+    ((xae-lr-tp-p tpset (car ns)) (xae-t21-chk-names (cdr ns) tpset texpr))
     (t (xae-raise (cat "Type error: undeclared length variable " (car ns) " in " (xae-format-sexp texpr))))))
 
 ;; Validates variable scoping for an atomic or compound length slot against the enclosing header's `tpset`.

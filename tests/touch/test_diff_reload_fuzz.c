@@ -1737,6 +1737,57 @@ static uint8_t *build_counter_mod(size_t *out_len, int tap_mult) {
     return _bc_out;
 }
 
+/* Counter whose TAP update first runs `iters` loop iterations (4 VM instructions each), then adds 1. */
+static uint8_t *build_burn_mod(size_t *out_len, int64_t iters) {
+    Bc *b = bc_new();
+    bc_desc(b, DESC_V1_I59, sizeof(DESC_V1_I59));
+    uint16_t fi, fu, fv;
+
+    BFn *f = bc_fn(b, 0, 2, &fi);
+    ld(b, f, 0, 0);
+    ret(f, 0);
+
+    BFn *u = bc_fn(b, 2, 16, &fu);
+    sget(u, 2, 1, 1);
+    ld(b, u, 3, 1);
+    op3(u, AM_OP_CMP_EQ, 4, 2, 3);
+    uint32_t j_other = jif(u, 4);
+    ld(b, u, 9, 0);
+    ld(b, u, 10, iters);
+    ld(b, u, 11, 1);
+    uint32_t top = u->n;
+    op3(u, AM_OP_CMP_LT, 12, 9, 10);
+    uint32_t j_done = jif(u, 12);
+    op3(u, AM_OP_ADD, 9, 9, 11);
+    E(u, am_bc_enc_ad_s16(AM_OP_JMP, 0, (int16_t)((int32_t)top - (int32_t)(u->n + 1U))));
+    here(u, j_done);
+    op3(u, AM_OP_ADD, 6, 0, 11);
+    nil(u, 7);
+    cons(u, 8, 6);
+    ret(u, 8);
+    here(u, j_other);
+    mov(u, 6, 0);
+    nil(u, 7);
+    cons(u, 8, 6);
+    ret(u, 8);
+
+    BFn *v = bc_fn(b, 1, 32, &fv);
+    pair_ii(b, v, 20, 22, AM_EV_TAP, 1);
+    mkvec(v, 13, 20, 1);
+    ld(b, v, 10, AM_VIEW_BUTTON);
+    ld(b, v, 11, 103);
+    nil(v, 12);
+    vnode(v, 14, 10, 4);
+    ret(v, 14);
+
+    b->e_init = fi;
+    b->e_update = fu;
+    b->e_view = fv;
+    uint8_t *_bc_out = bc_build(b, out_len);
+    bc_free(b);
+    return _bc_out;
+}
+
 /* ========================================================================= */
 /* Suite 5: am_bc_apply_delta identity + patched fn + malformed fuzz         */
 /* ========================================================================= */
@@ -2556,12 +2607,62 @@ static void test_dev_tape_replay(void) {
         free(w3);
     }
 
+    /* (h) Per-turn replay budget: 64 recorded taps that each run ~10k VM instructions (far below one
+     * turn's fuel, together above it) replay cleanly, exactly as the 64 live turns ran; a tap that
+     * alone exceeds one turn's fuel still fails at turn 0 and leaves the live app untouched. */
+    {
+        size_t l_burn = 0, l_huge = 0;
+        uint8_t *burn = build_burn_mod(&l_burn, 2500);
+        uint8_t *huge = build_burn_mod(&l_huge, 200000);
+        am_app_destroy(app);
+        app = am_app_create(0);
+        REQUIRE(app != NULL);
+        REQUIRE(am_app_load_bytecode(app, burn, l_burn) == AM_OK);
+        mount_viewport(app);
+        AmDevTape *tp3 = (AmDevTape *)calloc(1, sizeof(AmDevTape));
+        REQUIRE(tp3 != NULL);
+        am_dev_tape_init(tp3);
+        REQUIRE(am_dev_tape_checkpoint(tp3, app) == AM_OK);
+        for (uint32_t i = 0; i < AM_DEV_TAPE_MAX_TURNS; ++i) {
+            EvBuf ev;
+            ev_begin(&ev, am_app_committed_view_epoch(app), am_app_committed_frame_seq(app) + i, 0);
+            ev_add_tap(&ev, 1U, 1U, am_app_committed_view_epoch(app));
+            REQUIRE(am_dev_tape_record(tp3, ev.buf, ev.len) == AM_OK);
+        }
+        for (uint32_t i = 0; i < AM_DEV_TAPE_MAX_TURNS; ++i) REQUIRE(tap_button(app, 103, 1) == AM_OK);
+        CHECK_EQ(am_val_to_i59(app->committed_state), AM_DEV_TAPE_MAX_TURNS);
+
+        AmPatchEnvelope pe;
+        AmMeasureEnvelope me;
+        AmTapeReplayReport rep;
+        int rc = am_dev_tape_replay_reload(app, tp3, burn, l_burn, AM_RELOAD_FLAG_DIFF, &pe, &me, &rep);
+        rc = drive_measures(app, rc, &pe, &me);
+        CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
+        CHECK_EQ(rep.turns_replayed, AM_DEV_TAPE_MAX_TURNS);
+        CHECK_EQ(rep.failed_turn_idx, -1);
+        if (rc == AM_STATUS_PATCH_PENDING) {
+            REQUIRE(am_app_commit(app, pe.pending_token) == AM_OK);
+            CHECK_EQ(am_val_to_i59(app->committed_state), AM_DEV_TAPE_MAX_TURNS);
+        }
+
+        AppSnapshot s3;
+        snap_take(app, &s3);
+        rc = am_dev_tape_replay_reload(app, tp3, huge, l_huge, AM_RELOAD_FLAG_DIFF, &pe, &me, &rep);
+        CHECK_EQ(rc, AM_ERR_FUEL);
+        CHECK_EQ(rep.failed_turn_idx, 0);
+        snap_assert_unchanged(app, &s3);
+        snap_free(&s3);
+        free(tp3);
+        free(burn);
+        free(huge);
+    }
+
     free(tape);
     am_app_destroy(app);
     free(base);
     free(tgt);
     free(trap_mod);
-    puts("[PASS] Suite 7: AmDevTape checkpoint + record 10 events + replay + trap rollback + OOM fallback");
+    puts("[PASS] Suite 7: AmDevTape checkpoint + record 10/64 events + replay + trap rollback + OOM fallback + per-turn budget");
 }
 #else /* ALIEN_TOUCH_RELEASE */
 

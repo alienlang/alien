@@ -157,16 +157,18 @@
 ;; the variants holding it, so `(at (Live pure-g) 1)` keeps its callback contract; otherwise the slot's base type.
 (def xa-gtyp-nom-at-type (t0 idx tm st0 dyn1)
   (let ((nt (if (and (not (null tm)) (nth 3 tm) (xa-gtyp-nom-negclaim-p t0 (car dyn1)))
-              (xa-gtyp-adt-held-slots (nth 2 tm) idx st0 nil)
+              (xa-gtyp-adt-held-slots (nth 2 tm) idx (xa-gtyp-tm-own-tmap tm) st0 nil)
               nil)))
     (cons (if (null nt) (xa-gtyp-norm-base (xa-typ-st-field t0 idx st0)) (xa-gtyp-mk-or nt)) dyn1)))
 
-;; Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does).
-(def xa-gtyp-adt-held-slots (vars idx st0 acc)
+;; Declared types of slot `idx` over the variants `vars` of an ADT that hold it (nil when none does), its own
+;; parameters read through `tmap`.
+(def xa-gtyp-adt-held-slots (vars idx tmap st0 acc)
   (cond
     ((null vars) (reverse acc))
-    ((or (null (pairp (car vars))) (< (xa-list-len (cdr (car vars))) idx)) (xa-gtyp-adt-held-slots (cdr vars) idx st0 acc))
-    (t (xa-gtyp-adt-held-slots (cdr vars) idx st0 (cons (xa-gtyp-raw-eval (nth (- idx 1) (cdr (car vars))) nil st0 nil) acc)))))
+    ((or (null (pairp (car vars))) (< (xa-list-len (cdr (car vars))) idx)) (xa-gtyp-adt-held-slots (cdr vars) idx tmap st0 acc))
+    (t (xa-gtyp-adt-held-slots (cdr vars) idx tmap st0
+         (cons (xa-gtyp-raw-eval (nth (- idx 1) (cdr (car vars))) tmap st0 nil) acc)))))
 
 ;; At `(apply f a1 ... an xs)` with `f` of unknown or bare `fn` type, checks every argument and spread element as one
 ;; filling an `any` parameter (`xa-gtyp-chk-apply-claims`): nothing checks what such a callee does with a value owing a

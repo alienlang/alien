@@ -719,7 +719,7 @@
 (def xa-gtyp-fresh-uvs-eval (tp tmap uvmap kstk gid)
   (cond
     ((and (pairp tp) (equal (car tp) "tp") (not (null tmap)))
-     (let ((th (if (stringp (nth 1 tp)) (xa-avl-get (nth 1 tp) tmap) nil)))
+     (let ((th (if (stringp (nth 1 tp)) (xa-gtyp-lr-get (nth 1 tp) tmap) nil)))
        (xa-gtyp-fresh-uvs-cont (if (null th) tp (cdr th)) tmap uvmap kstk gid)))
     ((and (pairp tp) (equal (car tp) "uv"))
      (let* ((uk (str (nth 1 tp)))
@@ -2232,7 +2232,7 @@
               (fneff (xa-sb-get-val (cat " ?gfneff:" nm) st0))
               (fr0 (xa-gtyp-fresh-from-list fntps nil (cdr dyn)))
               (alltp (xa-sb-get-val " ?all_tparams" st0))
-              (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0)))
+              (fr (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp (car fr0) (cdr fr0) st0))
               (tmap1 (car fr))
               (gid1 (cdr fr))
               (subst1 (xa-vlu-note-tmap-names tmap1
