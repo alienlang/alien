@@ -530,6 +530,67 @@
         14
         env))))
 
+;; Part 8 program header: impls over `(? a)`, `(pvec a)` and a generic newtype (the compiler's constructors) beside a
+;; list impl constrained by S and a blanket impl over a generic newtype pair.
+(def- xae-t21a-en-hdr () -> str
+  "(newtype UserId i64) (newtype (Id a) i64) (newtype (P3 a b) i64)
+   (trait (W a) (w ((x a)) -> i64) (def w2 ((x a)) -> i64 (+ 1 (w x))))
+   (trait (S a) (s ((x a)) -> i64)) (trait (U a) :super (S a) (u ((x a)) -> i64))
+   (impl (W i64) (def w ((x i64)) -> i64 7)) (impl (S i64) (def s ((x i64)) -> i64 9))
+   (impl (U i64) (def u ((x i64)) -> i64 11)) (impl (W UserId) (def w ((x UserId)) -> i64 17))
+   (impl ((a S)) (W (list a)) (def w ((xs (list a))) -> i64 (len xs)))
+   (impl ((a W)) (W (? a)) (def w ((x (? a))) -> i64 (if (null x) 0 (let (((y a) x)) (+ 100 (w y))))))
+   (impl ((a W)) (W (pvec a)) (def w ((xs (pvec a))) -> i64 (+ 200 (pvec-len xs))))
+   (impl ((a W)) (W (Id a)) (def w ((x (Id a))) -> i64 (+ 300 (id-val x))))
+   (impl (a b) (W (P3 a b)) (def w ((x (P3 a b))) -> i64 23))
+   (def via ((d (dyn W))) -> i64 (w d)) ")
+
+;; Part 8: calls, `pack-dyn` and constrained generics at option, pvec and generic-newtype types resolve as compiled
+;; code does (an inherited default included), a blanket `pack-dyn` at `(P3 UserId any)` specializes, and the bodies of
+;; constrained generics and parameterized impls are checked for entailment by their bounds, all with the compiler's
+;; exact diagnostics.
+(def- xae-test-t21a-traits-entail () (!io !fs !net !exec !actors !jit !try)
+  (let ((env (xae-make-env))
+        (hdr (xae-t21a-en-hdr))
+        (lk "Type error: type parameter a lacks required trait constraint s"))
+    (and
+      (xae-assert-run "t21a-entail-hold"
+        (cat hdr "(def (cg (a W)) ((x a)) -> i64 (w2 x))
+                  (def (ce (a U)) ((xs (list a))) -> i64 (+ (w xs) (via (pack-dyn W xs))))
+                  (def (cw a :where (W (list a))) ((xs (list a))) -> i64 (via (pack-dyn W xs)))
+                  (let (((o (? i64)) 5) ((n (? i64)) nil) ((ou (? UserId)) (make-userid 2))
+                        ((p (pvec i64)) (pvec-push (pvec-empty) 3)) ((i (Id i64)) (make-id 4)) ((r (P3 UserId any)) (make-p3 6)))
+                    (list (w o) (w n) (w2 o) (w2 n) (via (pack-dyn W o)) (via (pack-dyn W n)) (w ou) (via (pack-dyn W ou))
+                          (w p) (via (pack-dyn W p)) (w i) (w2 i) (via (pack-dyn W i)) (w r) (via (pack-dyn W r))
+                          (cg o) (cg i) (ce (list 1 2)) (cw (list 1 2 3))))")
+        (list 107 0 108 1 107 0 117 117 201 201 304 305 304 23 23 108 305 4 3)
+        env)
+      (xae-assert-err-msg "t21a-entail-call" (cat hdr "(def (g (a W)) ((xs (list a))) -> i64 (w xs)) 1") lk env)
+      (xae-assert-err-msg "t21a-entail-where" (cat hdr "(def (g a :where (W a)) ((xs (list a))) -> i64 (w xs)) 1") lk env)
+      (xae-assert-err-msg "t21a-entail-let"
+        (cat hdr "(def (g (a W)) ((y a)) -> i64 (let (((xs (list a)) (list y))) (w xs))) 1") lk env)
+      (xae-assert-err-msg "t21a-entail-step" (cat hdr "(def (g (a W)) ((xs (list a))) -> i64 (->> xs w)) 1") lk env)
+      (xae-assert-err-msg "t21a-entail-recv" (cat hdr "(def (g (a S)) ((xs (list a))) -> i64 (w (car xs))) 1")
+        "Type error: type parameter a lacks required trait constraint w" env)
+      (xae-assert-err-msg "t21a-entail-nested" (cat hdr "(def (g (a W)) ((xs (list (list a)))) -> i64 (w xs)) 1")
+        "Type error: type (list a) does not implement trait s" env)
+      (xae-assert-err-msg "t21a-entail-generic"
+        (cat hdr "(def (h (b S)) ((y b)) -> i64 (s y)) (def (g (a W)) ((x a)) -> i64 (h x)) 1") lk env)
+      (xae-assert-err-msg "t21a-entail-impl"
+        (cat hdr "(trait (V a) (v ((x a)) -> i64)) (impl (a) (V (list a)) (def v ((xs (list a))) -> i64 (w xs))) 1") lk env)
+      (xae-assert-err-msg "t21a-entail-pack" (cat hdr "(def (g (a W)) ((xs (list a))) -> i64 (via (pack-dyn W xs))) 1")
+        "Type error: constraint (w (list a)) is not entailed in g" env)
+      (xae-assert-err-msg "t21a-entail-pack-impl"
+        (cat hdr "(trait (V a) (v ((x a)) -> i64))
+                  (impl (a) (V (list a)) (def v ((xs (list a))) -> i64 (via (pack-dyn W xs)))) 1")
+        "Type error: constraint (w (list a)) is not entailed in __xat_bimpl_v_list_v" env)
+      (xae-assert-err-msg "t21a-open-call" (cat hdr "(def (f a) ((xs (list a))) -> i64 (w xs)) 1")
+        "Type error: type a does not implement trait s" env)
+      (xae-assert-err-msg "t21a-opt-call" (cat hdr "(let (((o (? str)) nil)) (w o))")
+        "Type error: type str does not implement trait w" env)
+      (xae-assert-err-msg "t21a-opt-pack" (cat hdr "(let (((o (? str)) nil)) (via (pack-dyn W o)))")
+        "Type error: type (? str) does not implement trait w" env))))
+
 ;; Suite 23: Wave-T21 Pillar A compiler-native nominal newtypes.
 (def xae-test-t21a () (!io !fs !net !exec !actors !jit !try)
   (and
@@ -539,4 +600,5 @@
     (xae-test-t21a-traits)
     (xae-test-t21a-traits-par)
     (xae-test-t21a-traits-cs)
-    (xae-test-t21a-traits-closed)))
+    (xae-test-t21a-traits-closed)
+    (xae-test-t21a-traits-entail)))
