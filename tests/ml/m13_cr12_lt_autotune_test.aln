@@ -356,6 +356,62 @@
       (check (cat "must reject: " (car xs) " got " (format-sexp r)) (and (pairp r) (eq (car r) 'err)))
       (cpu-bad-loop! cpu (cdr xs)))))
 
+;; Packs a [4,4] weight w via CPU_WPACK, verifies GEMM x[16,4] @ w^T sees fresh values after in-place dbias mutation.
+(def- cpu-wpack-bgrad-case! ((cpu rt/RtSession) (tag str) (use-drelu bool)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w (up! cpu 'f32 (f32-vec-make 16 1.0)))
+         (x (up! cpu 'f32 (f32-vec-make 64 1.0)))
+         (a (up! cpu 'f32 (f32-vec-make 16 1.0)))
+         (b (up! cpu 'f32 (f32-vec-make 16 2.0)))
+         (aux (ok "aux mask" (rt/rt-upload-bytes cpu "u8" 16 (u8-vec-make 16 255))))
+         (pk-r (rt/rt-rpc-i64 cpu (cat "CPU_WPACK f32 " (str w) " 0 4 4") "wpack"))
+         (has-pk (and (pairp pk-r) (eq (car pk-r) 'ok)))
+         (_pk-chk
+           (if has-pk
+             t
+             (let ((msg (str (cdr pk-r))))
+               (check (cat "CPU " tag " CPU_WPACK unexpected error: " msg) (s/contains msg "ERR_UNSUPPORTED"))
+               (print (cat "[SKIP] CPU " tag " CPU_WPACK invalidation: daemon built without packed kernels"))
+               t)))
+         (g1 (ok "gemm1" (rt/rt-gemm cpu x w 16 4 4 nil t)))
+         (v1 (dn! cpu 'f32 g1))
+         (line (if use-drelu
+                 (cat "LT_GEMM drelu_bgrad p:0 p:1 h:" (str w) " h:" (str aux) " 1 16 1 0 0")
+                 (cat "LT_GEMM bgradb p:0 p:1 h:" (str w) " 1 16 1 0 0")))
+         (yd (run-plan! cpu 2 '(0) (list line) (list a b)))
+         (g2 (ok "gemm2" (rt/rt-gemm cpu x w 16 4 4 nil t)))
+         (v2 (dn! cpu 'f32 g2))
+         (d1 (f64- (f64 (at v1 0)) 4.0))
+         (d2 (f64- (f64 (at v2 0)) 8.0))
+         (e1 (if (f64< d1 0.0) (f64- 0.0 d1) d1))
+         (e2 (if (f64< d2 0.0) (f64- 0.0 d2) d2)))
+    (check (cat "CPU " tag " wpack before=" (str (f64 (at v1 0)))) (f64< e1 1.0e-5))
+    (check (cat "CPU " tag " wpack invalidated after=" (str (f64 (at v2 0)))) (f64< e2 1.0e-5))
+    (free-all! cpu (if has-pk (list w x a b aux (cdr pk-r) g1 yd g2) (list w x a b aux g1 yd g2)))
+    has-pk))
+
+;; Verifies bgradb and drelu_bgrad invalidate CPU_WPACK on the mutated dbias slot and reject KV_POOL_ALLOC dbias.
+(def- cpu-bgradb-safety! ((cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
+  (let* ((w1 (cpu-wpack-bgrad-case! cpu "bgradb" nil))
+         (w2 (cpu-wpack-bgrad-case! cpu "drelu_bgrad" t))
+         (a (up! cpu 'f32 (f32-vec-make 16 1.0)))
+         (b (up! cpu 'f32 (f32-vec-make 16 2.0)))
+         (aux (ok "kv aux" (rt/rt-upload-bytes cpu "u8" 16 (u8-vec-make 16 255))))
+         (kv (ok "kvpool" (rt/rt-kv-pool-alloc! cpu 'f32 1 1 1 16)))
+         (kp1 (ok "kv plan bgradb" (rt/rt-plan-create cpu 2 '(0) (list (cat "LT_GEMM bgradb p:0 p:1 h:" (str kv) " 1 16 1 0 0")))))
+         (kr1 (rt/rt-plan-run cpu kp1 (list a b) nil))
+         (kp2 (ok "kv plan drelu"
+                  (rt/rt-plan-create cpu 2 '(0) (list (cat "LT_GEMM drelu_bgrad p:0 p:1 h:" (str kv) " h:" (str aux) " 1 16 1 0 0")))))
+         (kr2 (rt/rt-plan-run cpu kp2 (list a b) nil)))
+    (check "CPU bgradb rejects KV_POOL_ALLOC dbias" (and (pairp kr1) (eq (car kr1) 'err)))
+    (check "CPU drelu_bgrad rejects KV_POOL_ALLOC dbias" (and (pairp kr2) (eq (car kr2) 'err)))
+    (ok "free kv plan 1" (rt/rt-plan-free cpu kp1))
+    (ok "free kv plan 2" (rt/rt-plan-free cpu kp2))
+    (free-all! cpu (list a b aux kv))
+    (print (if (and w1 w2)
+             "[PASS] CPU LT_GEMM bgradb/drelu_bgrad: CPU_WPACK invalidated & KV_POOL_ALLOC dbias rejected"
+             "[PASS] CPU LT_GEMM bgradb/drelu_bgrad: dbias updated & KV_POOL_ALLOC rejected (CPU_WPACK skipped)"))
+    t))
+
 ;; Runs Gate 1 (CPU daemon).
 (def- gate-cpu! ((cpu rt/RtSession)) -> bool (!io !fs !fs-ro !net !try)
   (let ((h0 (live cpu)))
@@ -373,6 +429,7 @@
     (cpu-drelu-case! cpu 'f32 8 16 12)
     (cpu-drelu-case! cpu 'bf16 8 16 12)
     (cpu-bad-plans! cpu)
+    (cpu-bgradb-safety! cpu)
     (check (cat "CPU handle leak: " (str h0) " -> " (str (live cpu))) (fx= h0 (live cpu)))
     (print "[PASS] Gate 1 (CPU): zero leaked handles")
     t))
