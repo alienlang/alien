@@ -854,6 +854,239 @@
               (ck (and (not (fx= (vec-ref vbaa 0) 0)) (s/contains (cat (vec-ref vbaa 1) (vec-ref vbaa 2)) "expected '(load call:rt_alloc_q#0 3)'"))
                 "R9 Finding #2c: AArch64 rbatk.a user rt_alloc_q box-store bypass rejected" (cat (vec-ref vbaa 1) (vec-ref vbaa 2))))))))))
 
+;; Build source exercising AArch64 raw-mv `(error ...)`, `return-val` (`h.catch-ret`) in MV, and 2 cold B3 f64 sinks.
+(def- w13b-r10-irv-src () -> str
+  (cat
+    "(def- mv-err ((n i64)) -> (values i64 i64)\n"
+    "  (if (fx< n 0) (error \"neg\") (values n (fx+ n 1))))\n"
+    "(def- mv-cret ((n i64)) -> (values i64 i64)\n"
+    "  (if (fx< n 0) (return-val (values 1 2)) (values n (fx+ n 1))))\n"
+    "(def- mv-cret1 ((n i64)) -> (values i64 i64)\n"
+    "  (if (fx< n 0) (return-val 99) (values n (fx+ n 1))))\n"
+    "(def- id-any ((v any)) -> any v)\n"
+    "(def- need-i64-a ((n i64)) -> i64 (fx+ n 1))\n"
+    "(def- need-i64-b ((n i64)) -> i64 (fx+ n 2))\n"
+    "(def- b3-dup ((a f64) (b f64) (k i64)) -> i64\n"
+    "  (let ((x (id-any (f64+ a b))))\n"
+    "    (if (fx= k 0) 10 (if (fx= k 1) (need-i64-a x) (need-i64-b x)))))\n"
+    "(def main () -> i64\n"
+    "  (mv-let (a b) (mv-err 5)\n"
+    "    (fx+ (fx+ a b)\n"
+    "      (fx+ (catch-return (mv-let (c d) (mv-cret 3) (fx+ c d)))\n"
+    "        (fx+ (catch-return (mv-let (e f) (mv-cret1 -1) (fx+ e f)))\n"
+    "             (b3-dup 1.0 2.0 0))))))\n"))
+
+;; Build source exercising `blk-ref`/`sw-arm` 8-f64 + 9th-val param safety and IPA (`ipa-ret-sroa` + `ipa-spec-hof`) >8 f64.
+(def- w13b-r10-ipa-src () -> str
+  (cat
+    "(struct pt2 ((x f64) (y f64)))\n"
+    "(def- idf ((z f64)) -> f64 (f64+ z 1.0))\n"
+    "(def- f8-bref ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (flag bool)) -> (values f64 any)\n"
+    "  (let ((s (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ (f64+ a6 a7) (idf a8))))))\n"
+    "    (values s (if flag a8 \"hi\"))))\n"
+    "(def- f8-sw ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (k i64)) -> (values f64 any)\n"
+    "  (let ((s (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ (f64+ a6 a7) (idf a8)))))\n"
+    "        (v (case k ((0) a8) ((1) \"a\") ((2) \"b\") (else \"c\"))))\n"
+    "    (values s v)))\n"
+    "(def- churn ((n i64) (acc list)) -> i64\n"
+    "  (if (fx<= n 0) (len acc) (churn (fx- n 1) (cons (cat \"x\" (str n)) acc))))\n"
+    "(def- mix-g9-f20\n"
+    "  ((g0 i64) (g1 str) (g2 i64) (g3 str) (g4 i64) (g5 str) (g6 i64) (g7 str) (g8 i64)\n"
+    "   (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64)\n"
+    "   (a8 f64) (a9 f64) (a10 f64) (a11 f64) (a12 f64) (a13 f64) (a14 f64) (a15 f64)\n"
+    "   (a16 f64) (a17 f64) (a18 f64) (a19 f64)) -> (values i64 f64 str f64)\n"
+    "  (let* ((junk (list g1 g3 g5 g7 (cat g1 g7)))\n"
+    "         (gs (fx+ g0 (fx+ g2 (fx+ g4 (fx+ g6 (fx+ g8 (len junk)))))))\n"
+    "         (fs1 (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ a6 a7))))\n"
+    "         (fs2 (f64+ (f64+ (f64+ a8 a9) (f64+ a10 a11)) (f64+ (f64+ a12 a13) (f64+ a14 a15))))\n"
+    "         (fs3 (f64+ (f64+ a16 a17) (f64+ a18 a19))))\n"
+    "    (values gs (f64+ fs1 fs2) (cat g1 (cat \":\" g7)) fs3)))\n"
+    "(def- mk-pt10-gc ((a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64) (k i64)) -> pt2\n"
+    "  (let ((c (churn k nil)))\n"
+    "    (make-pt2 (f64+ (f64+ a0 a1) (f64+ a2 (f64+ a3 (f64+ a4 (f64 c)))))\n"
+    "              (f64+ (f64+ a5 a6) (f64+ a7 (f64+ a8 a9))))))\n"
+    "(def- inc ((k i64)) -> i64 (fx+ k 1))\n"
+    "(def- hof10 ((f (fn (i64) i64)) (n i64)\n"
+    "             (a0 f64) (a1 f64) (a2 f64) (a3 f64) (a4 f64) (a5 f64) (a6 f64) (a7 f64) (a8 f64) (a9 f64)) -> f64\n"
+    "  (if (fx<= n 0)\n"
+    "    (f64+ (f64+ (f64+ a0 a1) (f64+ a2 a3)) (f64+ (f64+ a4 a5) (f64+ (f64+ a6 a7) (f64+ a8 a9))))\n"
+    "    (hof10 f (fx- (funcall f n) 2) (f64+ a0 1.0) a1 a2 a3 a4 a5 a6 a7 a8 a9)))\n"
+    "(def main () -> i64 !io\n"
+    "  (mv-let (s1 v1) (f8-bref 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.1 t)\n"
+    "    (mv-let (s2 v2) (f8-sw 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.1 0)\n"
+    "      (mv-let (gs f12 tag f3)\n"
+    "        (mix-g9-f20 1 \"aa\" 2 \"bb\" 3 \"cc\" 4 \"dd\" 5\n"
+    "                    1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.0 10.0 11.0 12.0 13.0 14.0 15.0 16.0 17.0 18.0 19.0 20.0)\n"
+    "        (let* ((p (mk-pt10-gc 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.1 10.1 80))\n"
+    "               (h (hof10 inc 5 1.0 2.0 3.0 4.0 5.0 6.0 7.0 8.0 9.1 10.1))\n"
+    "               (tot (f64+ (f64+ f12 f3) (f64+ (f64 (fx+ gs (len tag))) (f64+ (f64+ (pt2-x p) (pt2-y p)) h)))))\n"
+    "          (progn (print (cat \"s1=\" (str s1) \" v1=\" (str v1) \" s2=\" (str s2) \" v2=\" (str v2) \" tot=\" (str tot))) 0))))))\n"))
+
+;; Build source exercising two cold B3 f64 error sinks (portable across x86-64, AArch64, and wasm32).
+(def- w13b-r10-b3-src () -> str
+  (cat
+    "(def- id-any ((v any)) -> any v)\n"
+    "(def- need-i64-a ((n i64)) -> i64 (fx+ n 1))\n"
+    "(def- need-i64-b ((n i64)) -> i64 (fx+ n 2))\n"
+    "(def- b3-dup ((a f64) (b f64) (k i64)) -> i64\n"
+    "  (let ((x (id-any (f64+ a b))))\n"
+    "    (if (fx= k 0) 10 (if (fx= k 1) (need-i64-a x) (need-i64-b x)))))\n"
+    "(def main () -> i64 (b3-dup 1.0 2.0 0))\n"))
+
+;; Build source exercising a 10-f64 raw-f64-v2 + raw-mv IPA ret-sroa clone twinned by W13-C (`__air_u___ipa_ret_*`).
+(def- w13b-r10-twin-src () -> str
+  (cat
+    "(struct Soil4 ((a f64) (b f64) (c f64) (d f64)))\n"
+    "(def big8v (a b c d e f g h)\n"
+    "  (if (fx> a 1000000000) (big8v (fx- a 1) b c d e f g h)\n"
+    "    (fx+ a (fx+ b (fx+ c (fx+ d (fx+ e (fx+ f (fx+ g h)))))))))\n"
+    "(def- leaf-step ((x f64)) -> f64 (f64+ (f64* x 1.0001) 0.25))\n"
+    "(def- work10 ((s Soil4) (n i64) (psi f64)\n"
+    "              (q0 f64) (q1 f64) (q2 f64) (q3 f64) (q4 f64)\n"
+    "              (q5 f64) (q6 f64) (q7 f64) (q8 f64) (q9 f64)) -> (values f64 f64 f64)\n"
+    "  (let* ((bad (fx+ (if (= (f64->bits q0) (f64->bits psi)) 0 1)\n"
+    "                (fx+ (if (= (f64->bits q1) (f64->bits psi)) 0 1)\n"
+    "                  (fx+ (if (= (f64->bits q2) (f64->bits psi)) 0 1)\n"
+    "                    (fx+ (if (= (f64->bits q3) (f64->bits psi)) 0 1)\n"
+    "                      (fx+ (if (= (f64->bits q4) (f64->bits psi)) 0 1)\n"
+    "                        (fx+ (if (= (f64->bits q5) (f64->bits psi)) 0 1)\n"
+    "                          (fx+ (if (= (f64->bits q6) (f64->bits psi)) 0 1)\n"
+    "                            (fx+ (if (= (f64->bits q7) (f64->bits psi)) 0 1)\n"
+    "                              (fx+ (if (= (f64->bits q8) (f64->bits psi)) 0 1)\n"
+    "                                (if (= (f64->bits q9) (f64->bits psi)) 0 1)))))))))))\n"
+    "         (a (if (fx= bad 0) (soil4-a s) (error \"TWIN-MISMATCH\")))\n"
+    "         (b (soil4-b s)))\n"
+    "    (if (fx> n 0)\n"
+    "      (work10 s (fx- n 1) psi q0 q1 q2 q3 q4 q5 q6 q7 q8 q9)\n"
+    "      (let ((k (leaf-step (f64+ a (soil4-c s)))))\n"
+    "        (values (f64+ k psi) (f64+ (f64* b psi) (f64+ q8 q9)) (f64- (soil4-d s) b))))))\n"
+    "(def entry-untyped (s (psi f64))\n"
+    "  (bind (x y z) (work10 s 2 psi psi psi psi psi psi psi psi psi psi psi) (f64+ x (f64+ y z))))\n"
+    "(def entry-mid ((s Soil4) (flag bool) (psi f64)) -> f64\n"
+    "  (if flag -1.0 (bind (_x y _z) (work10 s 2 psi psi psi psi psi psi psi psi psi psi psi) y)))\n"
+    "(def entry-alt ((s Soil4) (flag bool) (psi f64)) -> f64\n"
+    "  (if flag 0.0 (f64+ (soil4-a s) psi)))\n"
+    "(def- drive ((fs vec) (s Soil4) (i i64) (n i64) (acc f64)) -> f64\n"
+    "  (if (fx>= i n) acc\n"
+    "    (let* ((z (big8v i 2 3 4 5 6 77777 88888))\n"
+    "           (f (vec-ref fs (if (fx< i 0) 1 0))))\n"
+    "      (drive fs s (fx+ i 1) n (f64+ acc (f64+ (f64* (f64 z) 0.0) (funcall f s nil (f64+ 1.0 (f64 i)))))))))\n"
+    "(def main () -> i64 (!io !dyn)\n"
+    "  (let* ((s (make-soil4 1.5 2.5 0.5 4.0))\n"
+    "         (r1 (drive (vec entry-mid entry-alt) s 0 4 0.0))\n"
+    "         (r2 (entry-untyped s 2.0)))\n"
+    "    (progn (print (cat \"r1=\" (str r1) \" r2=\" (str r2))) 0)))\n"))
+
+;; Verify R10e regression: W13-C twin of a 10-f64 raw-f64-v2 + raw-mv IPA clone keeps convention attrs on x64 & AArch64.
+(def- check-r10e-twin ((alien str) (irv str) (comp str) (qemu str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((st (join-path work "r10e_twin.aln"))
+         (_wt (write-file st (w13b-r10-twin-src)))
+         (vx (sh/exec-cmd (list irv "--arch" "x86-64" "--file" st "--compiler" comp) ""))
+         (va (sh/exec-cmd (list irv "--arch" "aarch64" "--file" st "--compiler" comp) ""))
+         (bx1 (join-path work "r10e_twin_x64_o1"))
+         (bx2 (join-path work "r10e_twin_x64_o2"))
+         (ba1 (join-path work "r10e_twin_a64_o1"))
+         (ba2 (join-path work "r10e_twin_a64_o2"))
+         (bw (join-path work "r10e_twin.wasm"))
+         (bwin (join-path work "r10e_twin.obj"))
+         (cx1 (sh/exec-cmd (list alien "--file" st "-O1" "--verify-ir" "--out-elf" bx1) ""))
+         (cx2 (sh/exec-cmd (list alien "--file" st "-O2" "--verify-ir" "--out-elf" bx2) ""))
+         (rx1 (if (fx= (vec-ref cx1 0) 0) (sh/exec-cmd (list bx1 "--call" "main") "") (vec 1 "" "x64 o1 failed")))
+         (rx2 (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--call" "main") "") (vec 1 "" "x64 o2 failed")))
+         (rxgc (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "x64 gc failed")))
+         (ca1 (sh/exec-cmd (list alien "--file" st "--target" "aarch64-linux" "-O1" "--verify-ir" "--out-elf" ba1) ""))
+         (ca2 (sh/exec-cmd (list alien "--file" st "--target" "aarch64-linux" "-O2" "--verify-ir" "--out-elf" ba2) ""))
+         (cw (sh/exec-cmd (list alien "--file" st "--target" "wasm32-wasi" "-O2" "--out-obj" bw) ""))
+         (cwin (sh/exec-cmd (list alien "--file" st "--target" "x86_64-pc-windows-msvc" "-O2" "--out-obj" bwin) ""))
+         (fa64 (if (fx= (len qemu) 0)
+                 (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0))
+                   "R10e AArch64 W13-C twin -O1/-O2 --verify-ir cross-compile" (cat (vec-ref ca1 2) (vec-ref ca2 2)))
+                 (let* ((ra1 (if (fx= (vec-ref ca1 0) 0) (sh/exec-cmd (list qemu ba1 "--call" "main") "") (vec 1 "" "a64 o1 failed")))
+                        (ra2 (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--call" "main") "") (vec 1 "" "a64 o2 failed")))
+                        (ragc (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "a64 gc failed"))))
+                   (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0)
+                            (fx= (vec-ref ra1 0) 0) (fx= (vec-ref ra2 0) 0) (fx= (vec-ref ragc 0) 0)
+                            (equal (vec-ref ra1 1) (vec-ref rx1 1))
+                            (equal (vec-ref ra2 1) (vec-ref rx1 1))
+                            (equal (vec-ref ragc 1) (vec-ref rx1 1)))
+                     "R10e: AArch64 W13-C 10-f64 twin -O1 == -O2 == GC64K == x86-64 parity"
+                     (cat (vec-ref ca1 2) (vec-ref ca2 2) (vec-ref ra1 1) (vec-ref ra2 1) (vec-ref ra2 2)))))))
+    (fx+ (ck (and (fx= (vec-ref vx 0) 0) (fx= (vec-ref va 0) 0))
+           "R10e: W13-C 10-f64 IPA twin alien-ir-verify (x86-64 & AArch64)"
+           (cat (vec-ref vx 1) (vec-ref vx 2) (vec-ref va 1) (vec-ref va 2)))
+      (fx+ (ck (and (fx= (vec-ref cx1 0) 0) (fx= (vec-ref cx2 0) 0)
+                    (fx= (vec-ref rx1 0) 0) (fx= (vec-ref rx2 0) 0) (fx= (vec-ref rxgc 0) 0)
+                    (s/contains (vec-ref rx1 1) "r1=45.0 r2=14.7502")
+                    (equal (vec-ref rx1 1) (vec-ref rx2 1))
+                    (equal (vec-ref rx2 1) (vec-ref rxgc 1)))
+             "R10e: x86-64 W13-C 10-f64 twin -O1 == -O2 == GC64K parity with --verify-ir"
+             (cat (vec-ref cx1 2) (vec-ref cx2 2) (vec-ref rx1 1) (vec-ref rx2 1) (vec-ref rx2 2)))
+        (fx+ fa64
+          (ck (and (fx= (vec-ref cw 0) 0) (fx= (vec-ref cwin 0) 0))
+            "R10e: Wasm32 & Win64 COFF compile for W13-C 10-f64 twin"
+            (cat (vec-ref cw 2) (vec-ref cwin 2))))))))
+
+;; Verify R10 regressions: A64 raw-mv trap epilogue, catch-ret in raw-mv, multi-sink B3 SSA, blk-ref/sw-arm & IPA >8 f64.
+(def- check-r10-regressions ((alien str) (irv str) (comp str) (qemu str) (work str)) -> i64 (!io !exec !fs)
+  (let* ((s1 (join-path work "r10_irv.aln"))
+         (s2 (join-path work "r10_ipa.aln"))
+         (s3 (join-path work "r10_b3.aln"))
+         (_w1 (write-file s1 (w13b-r10-irv-src)))
+         (_w2 (write-file s2 (w13b-r10-ipa-src)))
+         (_w3 (write-file s3 (w13b-r10-b3-src)))
+         (vx1 (sh/exec-cmd (list irv "--arch" "x86-64" "--file" s1 "--compiler" comp) ""))
+         (va1 (sh/exec-cmd (list irv "--arch" "aarch64" "--file" s1 "--compiler" comp) ""))
+         (vx2 (sh/exec-cmd (list irv "--arch" "x86-64" "--file" s2 "--compiler" comp) ""))
+         (va2 (sh/exec-cmd (list irv "--arch" "aarch64" "--file" s2 "--compiler" comp) ""))
+         (bx1 (join-path work "r10_ipa_x64_o1"))
+         (bx2 (join-path work "r10_ipa_x64_o2"))
+         (ba1 (join-path work "r10_ipa_a64_o1"))
+         (ba2 (join-path work "r10_ipa_a64_o2"))
+         (bw1 (join-path work "r10_b3.wasm"))
+         (bw2 (join-path work "r10_ipa.wasm"))
+         (bwin (join-path work "r10_ipa.obj"))
+         (cx1 (sh/exec-cmd (list alien "--file" s2 "-O1" "--verify-ir" "--out-elf" bx1) ""))
+         (cx2 (sh/exec-cmd (list alien "--file" s2 "-O2" "--verify-ir" "--out-elf" bx2) ""))
+         (rx1 (if (fx= (vec-ref cx1 0) 0) (sh/exec-cmd (list bx1 "--call" "main") "") (vec 1 "" "x64 o1 compile failed")))
+         (rx2 (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--call" "main") "") (vec 1 "" "x64 o2 compile failed")))
+         (rxgc (if (fx= (vec-ref cx2 0) 0) (sh/exec-cmd (list bx2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "x64 gc failed")))
+         (ca1 (sh/exec-cmd (list alien "--file" s2 "--target" "aarch64-linux" "-O1" "--verify-ir" "--out-elf" ba1) ""))
+         (ca2 (sh/exec-cmd (list alien "--file" s2 "--target" "aarch64-linux" "-O2" "--verify-ir" "--out-elf" ba2) ""))
+         (cw1 (sh/exec-cmd (list alien "--file" s3 "--target" "wasm32-wasi" "-O2" "--out-obj" bw1) ""))
+         (cw2 (sh/exec-cmd (list alien "--file" s2 "--target" "wasm32-wasi" "-O2" "--out-obj" bw2) ""))
+         (cwin (sh/exec-cmd (list alien "--file" s2 "--target" "x86_64-pc-windows-msvc" "-O2" "--out-obj" bwin) ""))
+         (fa64 (if (fx= (len qemu) 0)
+                 (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0))
+                   "R10 AArch64 -O1/-O2 --verify-ir cross-compile" (cat (vec-ref ca1 2) (vec-ref ca2 2)))
+                 (let* ((ra1 (if (fx= (vec-ref ca1 0) 0) (sh/exec-cmd (list qemu ba1 "--call" "main") "") (vec 1 "" "a64 o1 failed")))
+                        (ra2 (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--call" "main") "") (vec 1 "" "a64 o2 failed")))
+                        (ragc (if (fx= (vec-ref ca2 0) 0) (sh/exec-cmd (list qemu ba2 "--gc-size" "65536" "--call" "main") "") (vec 1 "" "a64 gc failed"))))
+                   (ck (and (fx= (vec-ref ca1 0) 0) (fx= (vec-ref ca2 0) 0)
+                            (fx= (vec-ref ra1 0) 0) (fx= (vec-ref ra2 0) 0) (fx= (vec-ref ragc 0) 0)
+                            (equal (vec-ref ra1 1) (vec-ref rx1 1))
+                            (equal (vec-ref ra2 1) (vec-ref rx1 1))
+                            (equal (vec-ref ragc 1) (vec-ref rx1 1)))
+                     "R10 AArch64 -O1 == -O2 == GC64K == x86-64 parity (blk-ref/sw-arm + IPA >8 f64)"
+                     (cat (vec-ref ca1 2) (vec-ref ca2 2) (vec-ref ra1 1) (vec-ref ra2 1)))))))
+    (fx+ (ck (and (fx= (vec-ref vx1 0) 0) (fx= (vec-ref va1 0) 0))
+           "R10a: A64 raw-mv error trap, h.catch-ret in raw-mv & multi-sink B3 SSA verify (x64 & a64)"
+           (cat (vec-ref vx1 1) (vec-ref vx1 2) (vec-ref va1 1) (vec-ref va1 2)))
+      (fx+ (ck (and (fx= (vec-ref vx2 0) 0) (fx= (vec-ref va2 0) 0))
+             "R10b: blk-ref/sw-arm + IPA (ipa-ret-sroa & ipa-spec-hof) >8 f64 verify (x64 & a64)"
+             (cat (vec-ref vx2 1) (vec-ref vx2 2) (vec-ref va2 1) (vec-ref va2 2)))
+        (fx+ (ck (and (fx= (vec-ref cx1 0) 0) (fx= (vec-ref cx2 0) 0)
+                      (fx= (vec-ref rx1 0) 0) (fx= (vec-ref rx2 0) 0) (fx= (vec-ref rxgc 0) 0)
+                      (s/contains (vec-ref rx1 1) "s1=46.1 v1=9.1 s2=46.1 v2=9.1 tot=430.")
+                      (equal (vec-ref rx1 1) (vec-ref rx2 1))
+                      (equal (vec-ref rx2 1) (vec-ref rxgc 1)))
+               "R10c: x86-64 -O1 == -O2 == GC64K parity with --verify-ir (blk-ref/sw-arm + IPA >8 f64)"
+               (cat (vec-ref cx1 2) (vec-ref cx2 2) (vec-ref rx1 1) (vec-ref rx2 1) (vec-ref rxgc 1)))
+          (fx+ fa64
+            (fx+ (ck (and (fx= (vec-ref cw1 0) 0) (fx= (vec-ref cw2 0) 0) (fx= (vec-ref cwin 0) 0))
+                   "R10d: Wasm32 (B3 multi-sink + IPA >8 f64) & Win64 COFF compile"
+                   (cat (vec-ref cw1 2) (vec-ref cw2 2) (vec-ref cwin 2)))
+              (check-r10e-twin alien irv comp qemu work))))))))
+
 ;; Section 6.7 byte-identity check against wave base compiler for call.rt, call.clo & boxed public 12-f64 entry.
 (def- check-base-byte-identity ((alien str) (comp str) (work str)) -> i64 (!io !exec !fs)
   (let* ((base (env-or "ALIEN_BASE_COMPILER" ""))
@@ -996,6 +1229,7 @@
          (f14 (check-r7-regressions irv comp work))
          (f15 (check-r8-regressions irv comp work))
          (f16 (check-r9-regressions irv comp work))
-         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 f16)))))))))))))))))))))
+         (f17 (check-r10-regressions alien irv comp qemu work))
+         (fails (fx+ f1 (fx+ f2 (fx+ f3 (fx+ f3b (fx+ f3c (fx+ f3d (fx+ f4 (fx+ f5 (fx+ f5b (fx+ f6 (fx+ f7 (fx+ f8 (fx+ f9 (fx+ f10 (fx+ f11 (fx+ f12 (fx+ f13 (fx+ f14 (fx+ f15 (fx+ f16 f17))))))))))))))))))))))
     (print (if (fx= fails 0) "w13b_mv_f64_abi_test: PASS" (cat "w13b_mv_f64_abi_test: FAIL (" (cat (str fails) ")"))))
     (if (fx= fails 0) 0 1)))

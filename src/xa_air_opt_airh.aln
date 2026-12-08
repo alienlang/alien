@@ -2829,20 +2829,32 @@
     (if (fx= (map-len targets) 0) funcs
       (xa-air-opt-h-known-clo-fns funcs targets nil))))
 
-;; Specialize known scalar calls, local closures, IPA HOFs, inlining, and IPA return-value SROA. This is the x86-64 `-O2`
-;; M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls (dropping inlined frames from backtraces).
+;; Specialize known scalar calls, local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion.
+;; This is the x86-64 `-O2` M4b path: unlike `xa-air-opt-h-inline-mod`, it may clone non-tail direct calls.
 (def xa-air-opt-h-inline-m4b-fns (funcs data-kinds)
-  (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-local-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds) data-kinds) data-kinds))
+  (xa-air-w13b-promote-mod
+    (xa-air-ipa-ret-sroa
+      (xa-air-opt-h-inline-local-fns
+        (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns (xa-air-opt-h-known-clo-local funcs) data-kinds) data-kinds)
+        data-kinds)
+      data-kinds)
+    data-kinds))
 
-;; Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, and IPA return-value SROA), sharing immutable data.
-;; Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an inlined callee never keeps a
-;; non-tail direct call, and every frame a runtime backtrace walks through such a call is still there.
+;; Module-level AIR-H inlining pass (local closures, IPA HOFs, inlining, IPA return-value SROA, and W13-B ABI promotion),
+;; sharing immutable data. Used by the default (`-O1`), JIT, AArch64 and ACR pipelines, so it sets `keep-frames`: an
+;; inlined callee never keeps a non-tail direct call, and every frame a runtime backtrace walks through stays intact.
 (def xa-air-opt-h-inline-mod (hmod)
   (if (not (and (pairp hmod) (eq (car hmod) 'air-mod)))
     hmod
     (let* ((funcs (xa-air-mod-funcs hmod))
            (data-kinds (put (xa-air-opt-h-inline-build-data-kinds (xa-air-mod-data hmod) (map)) 'keep-frames t))
-           (nfuns (xa-air-ipa-ret-sroa (xa-air-opt-h-inline-local-fns (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds) data-kinds) data-kinds)))
+           (nfuns (xa-air-w13b-promote-mod
+                    (xa-air-ipa-ret-sroa
+                      (xa-air-opt-h-inline-local-fns
+                        (xa-air-ipa-spec-hof (xa-air-sroa-clo-fns funcs data-kinds) data-kinds)
+                        data-kinds)
+                      data-kinds)
+                    data-kinds)))
       (if (eq nfuns funcs)
         hmod
         (xa-air-mk-mod (xa-air-mod-name hmod) (xa-air-mod-data hmod) nfuns (xa-air-mod-attrs hmod))))))
