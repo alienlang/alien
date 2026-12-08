@@ -1196,9 +1196,99 @@
          (err2 (nth 2 r-bad2))
          (_3 (r13-assert (and (fx= (nth 0 r-bad2) 1)
                               (r13-contains err2 "[README-TABLE] README.md:5: unclosed <table> before README-ICON-TABLE:END")
+                              (r13-contains err2 "[README-TABLE] README.md:6: duplicate README-ICON-TABLE block")
                               (r13-contains err2 "[README-TABLE] README.md:6: unclosed README-ICON-TABLE:START"))
-               "sync-doc-hygiene rejects unclosed <table> before END and unclosed README-ICON-TABLE:START at EOF"
+               "sync-doc-hygiene rejects unclosed <table> before END, duplicate block, and unclosed README-ICON-TABLE:START at EOF"
                (cat (nth 1 r-bad2) err2))))
+    t))
+
+;; Verify README-ICON-TABLE HTML tokenizer hardening: quoted tags/attrs, code fences, single-table/single-block limits, form-feed, thead/stray tr, and 0..3 space markers.
+(def- test-readme-icon-table-hardening ((root str) (work str)) -> bool (!fs !exec)
+  (let* ((runner (cat root "/build/alien-run"))
+         (script (cat root "/tools/scripts/sync-doc-links.aln"))
+         (ff (bytes-byte 12))
+         (repo (cat work "/hyg_icon_table_hard"))
+         (_d0 (sys-mkdir repo))
+         (_d1 (sys-mkdir (cat repo "/docs")))
+         (_wdr (write-file (cat repo "/docs/README.md") "# Docs\n"))
+         ;; Positive: quoted <th>/</table>, class="colspan", data-colspan="1", prose colspan/rowspan, multiline quoted attr, 3-space markers, and 4-space indented non-marker.
+         (_wok (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\nSee [Docs](docs/README.md).\n\n"
+                      "    <!-- README-ICON-TABLE:START -->\n\n"
+                      "   <!-- README-ICON-TABLE:START -->\n"
+                      "<table>\n"
+                      "  <tr>\n"
+                      "    <td title=\"<th>\" class=\"colspan\" data-colspan=\"1\">Supports colspan and rowspan</td>\n"
+                      "    <td title=\"</table>\" class=colspan><img alt=\"line1\n<tr>\" src=\"x.svg\"></td>\n"
+                      "  </tr>\n"
+                      "</table>\n"
+                      "   <!-- README-ICON-TABLE:END -->\n\n"
+                      "```text\n| Allowed | After END |\n|---|---|\n```\n")))
+         (r-ok (r13-exec (list runner script "--root" repo "--check")))
+         (_1 (r13-assert (fx= (nth 0 r-ok) 0)
+               "sync-doc-hygiene allows quoted <th>/</table>, non-span attrs, prose colspan/rowspan, multiline attrs, 3-space markers, and 4-space code markers"
+               (cat (nth 1 r-ok) (nth 2 r-ok))))
+         ;; Negative 1: title="<tr>" 4-col bypass, code fence bypass, form-feed <td\x0c>, <thead>, stray </tr>, multiline colspan, and unclosed tag at END.
+         (_wb1 (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "<table>\n"
+                      "<tr><td title=\"<tr>\">a</td><td>b</td><td>c</td><td>d</td></tr>\n"
+                      "```\n"
+                      "<tr><td>1</td><td>2</td><td>3</td><td>4</td></tr>\n"
+                      "```\n"
+                      "<tr><td>a</td><td>b</td><td" ff ">c</td></tr>\n"
+                      "<thead><tr><td>h</td></tr></thead>\n"
+                      "</tr>\n"
+                      "<tr><td\ncolspan=\"2\">m</td></tr>\n"
+                      "<tr><td><img alt=\"unclosed\n"
+                      "</table>\n"
+                      "<!-- README-ICON-TABLE:END -->\n")))
+         (r-b1 (r13-exec (list runner script "--root" repo "--check")))
+         (e1 (nth 2 r-b1))
+         (_2 (r13-assert (and (fx= (nth 0 r-b1) 1)
+                              (r13-contains e1 "[README-TABLE] README.md:5: row exceeds 2 <td> cells")
+                              (r13-contains e1 "[README-TABLE] README.md:6: Markdown code fence not allowed inside README-ICON-TABLE")
+                              (r13-contains e1 "[README-TABLE] README.md:7: row exceeds 2 <td> cells")
+                              (r13-contains e1 "[README-TABLE] README.md:8: Markdown code fence not allowed inside README-ICON-TABLE")
+                              (r13-contains e1 "[README-TABLE] README.md:9: row exceeds 2 <td> cells")
+                              (r13-contains e1 "[README-TABLE] README.md:10: forbidden <thead> tag")
+                              (r13-contains e1 "[README-TABLE] README.md:11: unmatched </tr>")
+                              (r13-contains e1 "[README-TABLE] README.md:13: forbidden 'colspan' attribute")
+                              (r13-contains e1 "[README-TABLE] README.md:16: unclosed HTML tag before README-ICON-TABLE:END"))
+               "sync-doc-hygiene rejects title=\"<tr>\" bypass, fences inside block, form-feed <td\\x0c>, <thead>, stray </tr>, multiline colspan, and unclosed tag"
+               (cat (nth 1 r-b1) e1)))
+         ;; Negative 2: 2 sequential <table>s in 1 block + 2nd README-ICON-TABLE block + form-feed <table\x0c> outside block.
+         (_wb2 (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "<table><tr><td>a</td><td>b</td></tr></table>\n"
+                      "<table><tr><td>c</td><td>d</td></tr></table>\n"
+                      "<!-- README-ICON-TABLE:END -->\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "<table><tr><td>e</td><td>f</td></tr></table>\n"
+                      "<!-- README-ICON-TABLE:END -->\n"
+                      "<table" ff "><tr><td>g</td></tr></table>\n")))
+         (r-b2 (r13-exec (list runner script "--root" repo "--check")))
+         (e2 (nth 2 r-b2))
+         (_3 (r13-assert (and (fx= (nth 0 r-b2) 1)
+                              (r13-contains e2 "[README-TABLE] README.md:5: multiple <table> elements inside README-ICON-TABLE")
+                              (r13-contains e2 "[README-TABLE] README.md:7: duplicate README-ICON-TABLE block")
+                              (r13-contains e2 "[README-TABLE] README.md:10: Markdown table separator in README.md"))
+               "sync-doc-hygiene rejects sequential <table> elements, a second README-ICON-TABLE block, and outside <table\\x0c>"
+               (cat (nth 1 r-b2) e2)))
+         ;; Negative 3: empty README-ICON-TABLE block with zero <table> elements.
+         (_wb3 (write-file (cat repo "/README.md")
+                 (cat "# Repo\n\n"
+                      "<!-- README-ICON-TABLE:START -->\n"
+                      "Just prose, no table.\n"
+                      "<!-- README-ICON-TABLE:END -->\n")))
+         (r-b3 (r13-exec (list runner script "--root" repo "--check")))
+         (e3 (nth 2 r-b3))
+         (_4 (r13-assert (and (fx= (nth 0 r-b3) 1)
+                              (r13-contains e3 "[README-TABLE] README.md:5: empty README-ICON-TABLE block (missing <table>)"))
+               "sync-doc-hygiene rejects empty README-ICON-TABLE block with zero <table> elements"
+               (cat (nth 1 r-b3) e3))))
     t))
 
 ;; Verify tests/ml/run_ml_tests.aln CLI help, fail-closed invalid ALIEN_BIN, and xa-cli-main wiring for m8_llama.
@@ -1239,6 +1329,7 @@
                  (test-sync-test-target-doc root work)
                  (test-sync-layout-dir-doc root work)
                  (test-readme-icon-table root work)
+                 (test-readme-icon-table-hardening root work)
                  (test-svg-hygiene root work)
                  (test-update-bench-docs root work)
                  (test-render-src root work)
