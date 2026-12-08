@@ -3307,16 +3307,16 @@ pub fn xa_w13_st_be_checks(bad: Val) -> Val {
             pairp(xa_be_x64_chk_one_inst(vec![223, 0, 1, 3, 4], 0, None)) &&
             pairp(xa_be_x64_chk_one_inst(cons(225, cons(0, 1)), 0, None)) &&
             pairp(xa_be_x64_chk_one_inst(vec![226, 0, 1, 1], 0, None)) &&
-            pairp(xa_be_x64_chk_one_inst(vec![227, 0, 1], 0, None))) {
+            pairp(xa_be_x64_chk_one_inst(vec![999, 0, 1], 0, None))) {
         b2
     } else {
         cons(sym("mir-shapes"), b2)
     };
     let b4 = if (al_truthy(&(xa_w13_st_raises_p((|| {
-                xa_inst_size(vec![227, 0, 1], 0)
-            }), "Unknown x86-64 MIR opcode: 227"))) &&
+                xa_inst_size(vec![999, 0, 1], 0)
+            }), "Unknown x86-64 MIR opcode: 999"))) &&
             al_truthy(&(xa_w13_st_raises_p((|| {
-                xa_enc_inst_raw(vec![227, 0, 1, 0], 0, HashMap::new(), None)
+                xa_enc_inst_raw(vec![999, 0, 1, 0], 0, HashMap::new(), None)
             }), "Unknown x86-64 MIR opcode"))) &&
             al_truthy(&(xa_w13_st_raises_p((|| {
                 xa_enc_inst_raw(vec![146, 0, 1], 0, HashMap::new(), None)
@@ -3325,7 +3325,7 @@ pub fn xa_w13_st_be_checks(bad: Val) -> Val {
                 xa_enc_inst_raw(vec![-1, 0], 0, HashMap::new(), None)
             }), "Unknown x86-64 MIR opcode"))) &&
             al_truthy(&(xa_w13_st_raises_p((|| {
-                xa_gas_inst(vec![227, 0, 1, 2])
+                xa_gas_inst(vec![999, 0, 1, 2])
             }), "Unknown x86-64 MIR opcode"))) &&
             (xa_inst_size(vec![66, 1], 0) == 3) &&
             (xa_enc_chunks_len(xa_enc_inst_raw(vec![66, 1], 0, HashMap::new(), None), 0) == 3) &&

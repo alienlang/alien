@@ -386,10 +386,10 @@ mq_max_queued_msgs() ->
 grpc_max_conn_buf() ->
     16777216.
 
-%% Total unread request bytes held in a streaming input buffer and its decoded message queue.
+%% Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
 % -spec grpc_in_buffered(grpcinput(), msgqueue()) -> integer().
 grpc_in_buffered(Buf, Mq) ->
-    al_wrap((al_wrap((al_len(grpcinput_prefix(Buf)) + grpcinput_buffered(Buf))) + msgqueue_bytes(Mq))).
+    al_wrap((al_wrap((al_len(grpcinput_prefix(Buf)) + grpcinput_buffered(Buf))) + al_wrap((msgqueue_bytes(Mq) + al_wrap((msgqueue_count(Mq) * 64)))))).
 
 %% Subtract released bytes from a connection buffer counter, clamping at zero.
 % -spec grpc_buf_sub(integer(), integer()) -> integer().
