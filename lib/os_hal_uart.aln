@@ -10,9 +10,9 @@
   (export
     UART-KIND-PL011 UART-KIND-16550 UART-MAX-XFER UART-POLL-MAX UART-POLL-US-DEFAULT
     PL011-DR PL011-FR PL011-IBRD PL011-FBRD PL011-LCRH PL011-CR PL011-IMSC PL011-ICR
-    PL011-FR-BUSY PL011-FR-RXFE PL011-FR-TXFF
+    PL011-FR-BUSY PL011-FR-RXFE PL011-FR-TXFF PL011-DR-ERR-MASK
     U16550-RBR-THR U16550-IER U16550-IIR-FCR U16550-LCR U16550-MCR U16550-LSR
-    U16550-LSR-DR U16550-LSR-THRE U16550-LSR-TEMT
+    U16550-LSR-DR U16550-LSR-ERR-MASK U16550-LSR-THRE U16550-LSR-TEMT
     UartCfg make-uartcfg uartcfg-p uartcfg-kind uartcfg-win uartcfg-reg-width uartcfg-clk-hz
     uartcfg-baud uartcfg-poll-us uartcfg-max-polls
     UartRegSpec make-uartregspec uartregspec-p uartregspec-off uartregspec-width
@@ -60,6 +60,8 @@
   (def PL011-FR-RXFE () -> i64 16)
   ;; PL011 FR bit 5: TX FIFO full.
   (def PL011-FR-TXFF () -> i64 32)
+  ;; PL011 DR bits 11:8: framing, parity, break and overrun error flags (0xF00).
+  (def PL011-DR-ERR-MASK () -> i64 3840)
 
   ;; 16550 register index 0: RBR (read), THR (write), DLL (DLAB=1).
   (def U16550-RBR-THR () -> i64 0)
@@ -75,6 +77,8 @@
   (def U16550-LSR () -> i64 5)
   ;; 16550 LSR bit 0: Data Ready.
   (def U16550-LSR-DR () -> i64 1)
+  ;; 16550 LSR bits 4:1: overrun, parity, framing and break error flags (0x1E).
+  (def U16550-LSR-ERR-MASK () -> i64 30)
   ;; 16550 LSR bit 5: Transmitter Holding Register Empty.
   (def U16550-LSR-THRE () -> i64 32)
   ;; 16550 LSR bit 6: Transmitter Empty.
@@ -126,20 +130,24 @@
 
   ;; Build a refused initial state that terminates cleanly on EvStart with code-id 1 (ERR_ARG).
   (def- bad-state ((code-id i64)) -> ht/DrvState
-    (ht/make-drvstate 0 (vec 0 0 0 0 code-id 0 0 0) ""))
+    (ht/make-drvstate 0 (vec 0 0 0 0 code-id 0 0 0 0) ""))
 
-  ;; Begin polled UART initialization (8N1, FIFOs enabled, interrupts masked, control readback verified).
+  ;; Begin polled UART initialization (waits for PL011 idle, clears 16550 DLAB first, verifies readbacks).
   (def uart-init-begin ((cfg UartCfg)) -> ht/DrvState
     (if (not (uart-cfg-ok-p cfg))
       (bad-state 1)
       (let* ((k (uartcfg-kind cfg)) (clk (uartcfg-clk-hz cfg)) (b (uartcfg-baud cfg))
-             (denom (fx* 16 b))
-             (div-int (fx/ clk denom))
-             (rem (fx- clk (fx* div-int denom)))
-             (div-frac (fxand (fx/ (fx+ (fx* rem 64) (fx/ denom 2)) denom) 63)))
+             (div64 (fx/ (fx+ (fx* 4 clk) (fx/ b 2)) b))
+             (div-int (if (fx= k (UART-KIND-PL011))
+                        (fxshr div64 6)
+                        (fx/ (fx+ clk (fx* 8 b)) (fx* 16 b))))
+             (div-frac (if (fx= k (UART-KIND-PL011)) (fxand div64 63) 0)))
         (if (or (fx<= div-int 0) (fx> div-int 65535))
           (bad-state 1)
-          (ht/make-drvstate 0 (vec 1 k (uartcfg-win cfg) (uartcfg-reg-width cfg) div-int div-frac 0 0) "")))))
+          (ht/make-drvstate 0
+                            (vec 1 k (uartcfg-win cfg) (uartcfg-reg-width cfg) div-int div-frac
+                                 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg) 0)
+                            "")))))
 
   ;; Begin a polled TX of data (1..UART-MAX-XFER bytes); waits for TX idle after the final byte.
   (def uart-tx-begin ((cfg UartCfg) (data str)) -> ht/DrvState
@@ -147,16 +155,16 @@
       (bad-state 1)
       (ht/make-drvstate 0
                         (vec 2 (uartcfg-kind cfg) (uartcfg-win cfg) (uartcfg-reg-width cfg)
-                             0 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg))
+                             0 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg) 0)
                         data)))
 
-  ;; Begin a polled RX of exactly count bytes (1..UART-MAX-XFER) with bounded polling per byte.
+  ;; Begin a polled RX of exactly count bytes (1..UART-MAX-XFER) with bounded polling and line-error checks.
   (def uart-rx-begin ((cfg UartCfg) (count i64)) -> ht/DrvState
     (if (or (not (uart-cfg-ok-p cfg)) (fx<= count 0) (fx> count (UART-MAX-XFER)))
       (bad-state 1)
       (ht/make-drvstate 0
                         (vec 3 (uartcfg-kind cfg) (uartcfg-win cfg) (uartcfg-reg-width cfg)
-                             count 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg))
+                             count 0 (uartcfg-poll-us cfg) (uartcfg-max-polls cfg) 0)
                         "")))
 
   ;; ---------------------------------------------------------------------------
@@ -189,59 +197,80 @@
       (fx= (fxand lo (PL011-FR-RXFE)) 0)
       (not (fx= (fxand lo (U16550-LSR-DR)) 0))))
 
-  ;; Build updated DrvState preserving op, kind, win, rw, poll-us and max-polls.
+  ;; Build updated DrvState preserving op, kind, win, rw, poll-us, max-polls and aux.
   (def- next-st ((ph i64) (ws (vec i64)) (a i64) (b i64) (bs str)) -> ht/DrvState
-    (ht/make-drvstate ph (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) a b (at ws 6) (at ws 7)) bs))
+    (ht/make-drvstate ph (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) a b (at ws 6) (at ws 7) (at ws 8)) bs))
+
+  ;; Build updated DrvState with a new init-poll counter in slot 8.
+  (def- next-st-aux ((ph i64) (ws (vec i64)) (aux i64)) -> ht/DrvState
+    (ht/make-drvstate ph (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6) (at ws 7) aux) ""))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Init, TX and RX step handlers
   ;; ---------------------------------------------------------------------------
 
-  ;; Step UART init: disables, configures baud/8N1/FIFO/polled mask, enables, and verifies control readback.
+  ;; Step UART init: waits for PL011 idle or clears 16550 DLAB first, configures 8N1/FIFO, verifies all readbacks.
   (def- step-init ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
-    (let ((ph (ht/drvstate-phase st))
-          (k (at ws 1))
-          (w (at ws 2))
-          (rw (at ws 3))
-          (di (at ws 4))
-          (df (at ws 5)))
+    (let ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (rw (at ws 3))
+          (di (at ws 4)) (df (at ws 5)) (pu (at ws 6)) (mp (at ws 7)) (polls (at ws 8)))
       (match ev
         ((ht/EvStart)
           (cond
-            ((not (fx= ph 0))
-             (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+            ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
             ((fx= k (UART-KIND-PL011))
-             (ht/drv-continue (next-st 1 ws di df "")
-                              (list (ht/MmioWr w (PL011-CR) 4 0 0)
-                                    (ht/MmioRd w (PL011-CR) 4 1))))
+             (ht/drv-continue (next-st-aux 5 ws 0) (list (ht/MmioRd w (PL011-FR) 4 5))))
             (t
-             (ht/drv-continue (next-st 2 ws di df "")
-                              (list (ht/MmioWr w (fx* (U16550-IER) rw) rw 0 0)
-                                    (ht/MmioRd w (fx* (U16550-IER) rw) rw 3)
-                                    (ht/MmioWr w (fx* (U16550-LCR) rw) rw 131 0)
-                                    (ht/MmioRd w (fx* (U16550-LCR) rw) rw 4)
-                                    (ht/MmioWr w (fx* (U16550-RBR-THR) rw) rw (fxand di 255) 0)
-                                    (ht/MmioWr w (fx* (U16550-IER) rw) rw (fxand (fxshr di 8) 255) 0)
-                                    (ht/MmioWr w (fx* (U16550-LCR) rw) rw 3 0)
-                                    (ht/MmioWr w (fx* (U16550-IIR-FCR) rw) rw 7 0)
-                                    (ht/MmioWr w (fx* (U16550-MCR) rw) rw 3 0)
-                                    (ht/Fence (ht/FENCE-WRITE))
-                                    (ht/MmioRd w (fx* (U16550-LCR) rw) rw 2))))))
+             (ht/drv-continue (next-st-aux 6 ws 0)
+                              (list (ht/MmioWr w (fx* (U16550-LCR) rw) rw 0 0)
+                                    (ht/MmioRd w (fx* (U16550-LCR) rw) rw 6))))))
         ((ht/EvRead tg lo _)
          (cond
+           ((and (fx= ph 5) (fx= tg 5))
+            (cond
+              ((fx= (fxand lo (PL011-FR-BUSY)) 0)
+               (ht/drv-continue (next-st-aux 1 ws 0)
+                                (list (ht/MmioWr w (PL011-CR) 4 0 0)
+                                      (ht/MmioRd w (PL011-CR) 4 1))))
+              ((fx>= polls mp) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" polls)))
+              (t (ht/drv-continue (next-st-aux 5 ws (fx+ polls 1))
+                                  (list (ht/WaitEvent (ht/WAIT-POLL) pu)
+                                        (ht/MmioRd w (PL011-FR) 4 5))))))
+           ((and (fx= ph 6) (fx= tg 6))
+            (if (not (fx= (fxand lo 128) 0))
+              (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))
+              (ht/drv-continue (next-st 2 ws di df "")
+                               (list (ht/MmioWr w (fx* (U16550-IER) rw) rw 0 0)
+                                     (ht/MmioRd w (fx* (U16550-IER) rw) rw 3)
+                                     (ht/MmioWr w (fx* (U16550-LCR) rw) rw 131 0)
+                                     (ht/MmioRd w (fx* (U16550-LCR) rw) rw 4)
+                                     (ht/MmioWr w (fx* (U16550-RBR-THR) rw) rw (fxand di 255) 0)
+                                     (ht/MmioWr w (fx* (U16550-IER) rw) rw (fxand (fxshr di 8) 255) 0)
+                                     (ht/MmioWr w (fx* (U16550-LCR) rw) rw 3 0)
+                                     (ht/MmioWr w (fx* (U16550-IIR-FCR) rw) rw 7 0)
+                                     (ht/MmioWr w (fx* (U16550-MCR) rw) rw 3 0)
+                                     (ht/Fence (ht/FENCE-WRITE))
+                                     (ht/MmioRd w (fx* (U16550-LCR) rw) rw 2)))))
            ((and (fx= ph 1) (fx= tg 1))
-            (ht/drv-continue (next-st 2 ws di df "")
-                             (list (ht/MmioWr w (PL011-ICR) 4 2047 0)
-                                   (ht/MmioWr w (PL011-IMSC) 4 0 0)
-                                   (ht/MmioRd w (PL011-IMSC) 4 3)
-                                   (ht/MmioWr w (PL011-IBRD) 4 di 0)
-                                   (ht/MmioWr w (PL011-FBRD) 4 df 0)
-                                   (ht/MmioWr w (PL011-LCRH) 4 112 0)
-                                   (ht/MmioWr w (PL011-CR) 4 769 0)
-                                   (ht/Fence (ht/FENCE-WRITE))
-                                   (ht/MmioRd w (PL011-CR) 4 2))))
-           ((and (fx= ph 2) (or (fx= tg 3) (fx= tg 4)))
-            (ht/drv-continue st nil))
+            (if (not (fx= (fxand lo 1) 0))
+              (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))
+              (ht/drv-continue (next-st 2 ws di df "")
+                               (list (ht/MmioWr w (PL011-ICR) 4 2047 0)
+                                     (ht/MmioWr w (PL011-IMSC) 4 0 0)
+                                     (ht/MmioRd w (PL011-IMSC) 4 3)
+                                     (ht/MmioWr w (PL011-IBRD) 4 di 0)
+                                     (ht/MmioWr w (PL011-FBRD) 4 df 0)
+                                     (ht/MmioWr w (PL011-LCRH) 4 112 0)
+                                     (ht/MmioWr w (PL011-CR) 4 769 0)
+                                     (ht/Fence (ht/FENCE-WRITE))
+                                     (ht/MmioRd w (PL011-CR) 4 2)))))
+           ((and (fx= ph 2) (fx= tg 3))
+            (if (fx= (fxand lo (if (fx= k (UART-KIND-PL011)) 2047 255)) 0)
+              (ht/drv-continue st nil)
+              (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
+           ((and (fx= ph 2) (fx= tg 4))
+            (if (fx= (fxand lo 255) 131)
+              (ht/drv-continue st nil)
+              (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
            ((and (fx= ph 2) (fx= tg 2))
             (let ((okp (if (fx= k (UART-KIND-PL011))
                          (fx= (fxand lo 769) 769)
@@ -250,8 +279,8 @@
                 (ht/drv-finish (next-st 99 ws di df "") (core/hal-ok (ht/DvNone) 0))
                 (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))))
            (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg)))))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
-        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
+        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (or (fx= ph 0) (fx= ph 5)) 1 3) "ERR_DEV_TIMEOUT" ph)))
+        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (or (fx= ph 0) (fx= ph 5)) 1 3) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
 
   ;; Step polled TX: polls TX-ready, writes each byte, then polls TX-idle with bounded timeout.
@@ -328,6 +357,8 @@
           (cond
             ((and (fx= ph 20) (fx= tg 20))
              (cond
+               ((and (fx= k (UART-KIND-16550)) (not (fx= (fxand lo (U16550-LSR-ERR-MASK)) 0)))
+                (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" (fxand lo (U16550-LSR-ERR-MASK)))))
                ((rx-ready-p k lo)
                 (ht/drv-continue (next-st 21 ws cnt polls bs)
                                  (list (ht/MmioRd w (data-off k rw) rw 21))))
@@ -338,11 +369,13 @@
                                  (list (ht/WaitEvent (ht/WAIT-POLL) pu)
                                        (ht/MmioRd w (status-off k rw) rw 20))))))
             ((and (fx= ph 21) (fx= tg 21))
-             (let ((nbs (cat bs (bytes-byte (fxand lo 255)))))
-               (if (fx>= (len nbs) cnt)
-                 (ht/drv-finish (next-st 99 ws cnt 0 nbs) (core/hal-ok (ht/DvBytes nbs) 0))
-                 (ht/drv-continue (next-st 20 ws cnt 0 nbs)
-                                  (list (ht/MmioRd w (status-off k rw) rw 20))))))
+             (if (and (fx= k (UART-KIND-PL011)) (not (fx= (fxand lo (PL011-DR-ERR-MASK)) 0)))
+               (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" (fxand lo (PL011-DR-ERR-MASK))))
+               (let ((nbs (cat bs (bytes-byte (fxand lo 255)))))
+                 (if (fx>= (len nbs) cnt)
+                   (ht/drv-finish (next-st 99 ws cnt 0 nbs) (core/hal-ok (ht/DvBytes nbs) 0))
+                   (ht/drv-continue (next-st 20 ws cnt 0 nbs)
+                                    (list (ht/MmioRd w (status-off k rw) rw 20)))))))
             (t (ht/drv-finish st (core/hal-err 1 "ERR_STATE" tg)))))
         ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_TIMEOUT" (len bs))))
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err 1 "ERR_DEV_FAULT" c)))
@@ -351,7 +384,7 @@
   ;; Total UART control-plane transducer (DrvState, DevEvent) -> DrvStep.
   (def uart-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ws (ht/drvstate-words st)))
-      (if (fx< (len ws) 8)
+      (if (fx< (len ws) 9)
         (ht/drv-finish st (core/hal-err 3 "ERR_STATE" 0))
         (let ((op (at ws 0)))
           (cond

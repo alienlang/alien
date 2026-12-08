@@ -1,22 +1,27 @@
 ;;; lib/os_hal_spi.aln -- Polled PL022, DesignWare APB SSI and BCM2835 SPI0 transducers
 ;;;
 ;;; Pure (--caps none) control-plane transducers (DrvState, DevEvent) -> DrvStep emitting only frozen BusOps
-;;; for PL022, DesignWare APB SSI and BCM2835 SPI0 controllers with explicit chip-select control so flash
-;;; command layers know exact command-frame boundaries. Enforces 32-bit register widths, readback after
-;;; control and CS writes (Section 7.1 MMIO contract), bounded polling and Root 23 classification.
+;;; for PL022, DesignWare APB SSI and BCM2835 SPI0 controllers. PL022 has no hardware CS register (0x24 is
+;;; SSPDMACR, explicitly cleared to 0 in polled mode) and requires a GPIO CS descriptor in SpiCfg. DesignWare
+;;; native CS is permitted only when the entire frame fits in the TX FIFO (prefilled before SER); larger or
+;;; cs-hold frames require GPIO CS. All CS writes verify readback and release CS on transfer faults/timeouts.
 ;;; Specification: docs/ALIEN-OS-HW-HAL-DESIGN.md (Sections 3.2, 3.3, 4.2, 6.1, 7.1, A.1).
 
 (module os_hal_spi
   (export
     SPI-KIND-PL022 SPI-KIND-DW SPI-KIND-BCM2835 SPI-MAX-XFER SPI-POLL-MAX
-    PL022-CR0 PL022-CR1 PL022-DR PL022-SR PL022-CPSR PL022-IMSC PL022-ICR PL022-CS
+    PL022-CR0 PL022-CR1 PL022-DR PL022-SR PL022-CPSR PL022-IMSC PL022-ICR PL022-DMACR
     DW-CTRLR0 DW-SSIENR DW-SER DW-BAUDR DW-SR DW-IMR DW-DR
     BCM-SPI-CS BCM-SPI-FIFO BCM-SPI-CLK
+    SpiGpioCs make-spigpiocs spigpiocs-p spigpiocs-win spigpiocs-set-off spigpiocs-clr-off
+    spigpiocs-rd-off spigpiocs-mask spigpiocs-active-high spigpiocs-is-set-clr
     SpiCfg make-spicfg spicfg-p spicfg-kind spicfg-win spicfg-mode spicfg-cs
-    spicfg-clk-div spicfg-poll-us spicfg-max-polls
+    spicfg-clk-div spicfg-poll-us spicfg-max-polls spicfg-fifo-depth spicfg-cs-gpio
     SpiRegSpec make-spiregspec spiregspec-p spiregspec-off spiregspec-width
     spiregspec-rw spiregspec-readback
-    spi-cfg-ok-p spi-reg-table spi-init-begin spi-cs-begin spi-xfer-begin spi-step)
+    spi-pl022-div spi-gpio-cs-ok-p spi-cfg-ok-p spi-reg-table
+    spi-cfg-to-words spi-words-to-cfg
+    spi-init-begin spi-cs-begin spi-xfer-begin spi-step)
 
   (import result :as res)
   (import os_hal_core :as core)
@@ -37,28 +42,28 @@
   ;; Maximum poll iterations per FIFO/busy check.
   (def SPI-POLL-MAX () -> i64 4096)
 
-  ;; PL022 Control Register 0 offset.
+  ;; PL022 Control Register 0 offset (DSS[3:0], FRF[5:4], SPO[6]=CPOL, SPH[7]=CPHA, SCR[15:8]).
   (def PL022-CR0 () -> i64 0)
-  ;; PL022 Control Register 1 offset (enable).
+  ;; PL022 Control Register 1 offset (SSE=bit 1).
   (def PL022-CR1 () -> i64 4)
   ;; PL022 Data Register offset.
   (def PL022-DR () -> i64 8)
   ;; PL022 Status Register offset (TFE=1, TNF=2, RNE=4, RFF=8, BSY=16).
   (def PL022-SR () -> i64 12)
-  ;; PL022 Clock Prescale Register offset.
+  ;; PL022 Clock Prescale Register offset (even 2..254).
   (def PL022-CPSR () -> i64 16)
   ;; PL022 Interrupt Mask Set/Clear Register offset.
   (def PL022-IMSC () -> i64 20)
   ;; PL022 Interrupt Clear Register offset.
   (def PL022-ICR () -> i64 32)
-  ;; PL022 Explicit Chip-Select Control Register offset.
-  (def PL022-CS () -> i64 36)
+  ;; PL022 DMA Control Register offset (cleared to 0 for polled mode).
+  (def PL022-DMACR () -> i64 36)
 
   ;; DesignWare SSI Control Register 0 offset.
   (def DW-CTRLR0 () -> i64 0)
   ;; DesignWare SSI Enable Register offset.
   (def DW-SSIENR () -> i64 8)
-  ;; DesignWare SSI Slave Enable Register (explicit CS) offset.
+  ;; DesignWare SSI Slave Enable Register offset.
   (def DW-SER () -> i64 16)
   ;; DesignWare SSI Baud Rate Select Register offset.
   (def DW-BAUDR () -> i64 20)
@@ -76,28 +81,67 @@
   ;; BCM2835 SPI0 Clock Divider Register offset.
   (def BCM-SPI-CLK () -> i64 8)
 
-  ;; SPI controller configuration: kind 1..3, register window 0..5, SPI mode 0..3, CS line 0..3,
-  ;; even clock divider 2..65534, poll interval in us and maximum poll iterations.
+  ;; GPIO chip-select descriptor on a separate GPIO MMIO window (required for PL022, optional for DW/BCM).
+  ;; When is-set-clr is true (e.g. BCM2835 GPSET/GPCLR), writes mask to set-off for high and mask to clr-off
+  ;; for low; otherwise (e.g. PL061 masked GPIODATA) writes mask for high and 0 for low.
+  (struct SpiGpioCs
+    (win i64) (set-off i64) (clr-off i64) (rd-off i64) (mask i64) (active-high bool) (is-set-clr bool))
+
+  ;; SPI controller configuration: kind 1..3, window 0..5, SPI mode 0..3 (CPOL=bit1, CPHA=bit0), CS line 0..3,
+  ;; even clock divider, poll interval in us, max polls, TX FIFO depth (1..256), and optional GPIO CS.
   (struct SpiCfg
-    (kind i64) (win i64) (mode i64) (cs i64) (clk-div i64) (poll-us i64) (max-polls i64))
+    (kind i64) (win i64) (mode i64) (cs i64) (clk-div i64) (poll-us i64) (max-polls i64)
+    (fifo-depth i64) (cs-gpio (res/Option SpiGpioCs)))
 
   ;; Frozen register table entry: byte offset, exact width (4), rw mask (1 RO, 2 WO, 3 RW) and readback flag.
   (struct SpiRegSpec (off i64) (width i64) (rw i64) (readback bool))
 
-  ;; True iff cfg satisfies controller, window, mode, chip-select, clock-divider and poll bounds.
+  ;; Search even CPSDVSR in 2..254 for exact dv = cpsdvsr * (1 + scr) with scr in 0..255.
+  (def- pl022-div-loop ((dv i64) (c i64)) -> (vec i64)
+    (if (fx> c 254)
+      (vec 0 0)
+      (let ((q (fx/ dv c)))
+        (if (and (fx= (fx* q c) dv) (fx>= q 1) (fx<= q 256))
+          (vec c (fx- q 1))
+          (pl022-div-loop dv (fx+ c 2))))))
+
+  ;; Factor dv into PL022 (vec cpsdvsr scr) with even cpsdvsr in 2..254 and scr in 0..255; (vec 0 0) if impossible.
+  (def spi-pl022-div ((dv i64)) -> (vec i64)
+    (if (or (fx< dv 2) (fx> dv 65024) (not (fx= (fxand dv 1) 0)))
+      (vec 0 0)
+      (pl022-div-loop dv 2)))
+
+  ;; True iff GPIO chip-select descriptor gcs is valid and on a distinct MMIO window from spi-win.
+  (def spi-gpio-cs-ok-p ((spi-win i64) (gcs SpiGpioCs)) -> bool
+    (let ((gw (spigpiocs-win gcs)) (so (spigpiocs-set-off gcs)) (co (spigpiocs-clr-off gcs))
+          (ro (spigpiocs-rd-off gcs)) (m (spigpiocs-mask gcs)))
+      (and (fx>= gw 0) (fx<= gw 5) (not (fx= gw spi-win))
+           (fx>= so 0) (fx= (fxand so 3) 0)
+           (fx>= co 0) (fx= (fxand co 3) 0)
+           (fx>= ro 0) (fx= (fxand ro 3) 0)
+           (fx>= m 1) (fx<= m 4294967295))))
+
+  ;; True iff cfg satisfies controller, window, mode, chip-select, clock-divider, FIFO and GPIO-CS invariants.
   (def spi-cfg-ok-p ((cfg SpiCfg)) -> bool
     (let ((k (spicfg-kind cfg)) (w (spicfg-win cfg)) (m (spicfg-mode cfg))
           (cs (spicfg-cs cfg)) (dv (spicfg-clk-div cfg))
-          (pu (spicfg-poll-us cfg)) (mp (spicfg-max-polls cfg)))
+          (pu (spicfg-poll-us cfg)) (mp (spicfg-max-polls cfg))
+          (fd (spicfg-fifo-depth cfg)) (gcs (spicfg-cs-gpio cfg)))
       (and (fx>= k 1) (fx<= k 3)
            (fx>= w 0) (fx<= w 5)
            (fx>= m 0) (fx<= m 3)
            (fx>= cs 0) (if (fx= k (SPI-KIND-BCM2835)) (fx<= cs 2) (fx<= cs 3))
-           (fx>= dv 2) (fx<= dv 65534) (fx= (fxand dv 1) 0)
+           (if (fx= k (SPI-KIND-PL022))
+             (fx>= (at (spi-pl022-div dv) 0) 2)
+             (and (fx>= dv 2) (fx<= dv 65534) (fx= (fxand dv 1) 0)))
            (fx>= pu 1) (fx<= pu 1000000)
-           (fx>= mp 1) (fx<= mp (SPI-POLL-MAX)))))
+           (fx>= mp 1) (fx<= mp (SPI-POLL-MAX))
+           (fx>= fd 1) (fx<= fd 256)
+           (match gcs
+             ((res/None) (not (fx= k (SPI-KIND-PL022))))
+             ((res/Some g) (spi-gpio-cs-ok-p w g))))))
 
-  ;; Frozen register table for controller kind.
+  ;; Frozen register table for controller kind (PL022 0x24 is SSPDMACR, not a CS register).
   (def spi-reg-table ((kind i64)) -> (list SpiRegSpec)
     (cond
       ((fx= kind (SPI-KIND-PL022))
@@ -108,7 +152,7 @@
              (make-spiregspec (PL022-CPSR) 4 3 nil)
              (make-spiregspec (PL022-IMSC) 4 3 t)
              (make-spiregspec (PL022-ICR) 4 2 nil)
-             (make-spiregspec (PL022-CS) 4 3 t)))
+             (make-spiregspec (PL022-DMACR) 4 3 t)))
       ((fx= kind (SPI-KIND-DW))
        (list (make-spiregspec (DW-CTRLR0) 4 3 nil)
              (make-spiregspec (DW-SSIENR) 4 3 t)
@@ -122,72 +166,128 @@
              (make-spiregspec (BCM-SPI-FIFO) 4 3 nil)
              (make-spiregspec (BCM-SPI-CLK) 4 3 nil)))))
 
+  ;; Serialize SpiCfg into a 16-word integer vector for storage in outer flash DrvState words.
+  (def spi-cfg-to-words ((cfg SpiCfg)) -> (vec i64)
+    (match (spicfg-cs-gpio cfg)
+      ((res/None)
+       (vec (spicfg-kind cfg) (spicfg-win cfg) (spicfg-mode cfg) (spicfg-cs cfg)
+            (spicfg-clk-div cfg) (spicfg-poll-us cfg) (spicfg-max-polls cfg) (spicfg-fifo-depth cfg)
+            0 0 0 0 0 0 0 0))
+      ((res/Some g)
+       (vec (spicfg-kind cfg) (spicfg-win cfg) (spicfg-mode cfg) (spicfg-cs cfg)
+            (spicfg-clk-div cfg) (spicfg-poll-us cfg) (spicfg-max-polls cfg) (spicfg-fifo-depth cfg)
+            1 (spigpiocs-win g) (spigpiocs-set-off g) (spigpiocs-clr-off g) (spigpiocs-rd-off g)
+            (spigpiocs-mask g) (if (spigpiocs-active-high g) 1 0) (if (spigpiocs-is-set-clr g) 1 0)))))
+
+  ;; Reconstruct SpiCfg from a 16-word slice starting at base in ws.
+  (def spi-words-to-cfg ((ws (vec i64)) (base i64)) -> SpiCfg
+    (let ((gcs (if (fx= (at ws (fx+ base 8)) 1)
+                 (res/Some (make-spigpiocs (at ws (fx+ base 9)) (at ws (fx+ base 10))
+                                           (at ws (fx+ base 11)) (at ws (fx+ base 12))
+                                           (at ws (fx+ base 13)) (fx= (at ws (fx+ base 14)) 1)
+                                           (fx= (at ws (fx+ base 15)) 1)))
+                 (res/None))))
+      (make-spicfg (at ws base) (at ws (fx+ base 1)) (at ws (fx+ base 2)) (at ws (fx+ base 3))
+                   (at ws (fx+ base 4)) (at ws (fx+ base 5)) (at ws (fx+ base 6))
+                   (at ws (fx+ base 7)) gcs)))
+
   ;; ---------------------------------------------------------------------------
   ;; 2. State constructors (*-begin)
   ;; ---------------------------------------------------------------------------
 
-  ;; Build a refused initial state that terminates cleanly with ERR_ARG.
-  (def- bad-state ((code-id i64)) -> ht/DrvState
-    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 code-id) ""))
+  ;; Build a 22-word SPI state vector: [0]=op [1..16]=cfg-words [17]=hold/on [18]=ip [19]=tlen [20]=err-tag [21]=err-code.
+  (def- make-spi-ws ((op i64) (cfg SpiCfg) (w17 i64) (w18 i64) (w19 i64)) -> (vec i64)
+    (let ((cw (spi-cfg-to-words cfg)))
+      (vec op (at cw 0) (at cw 1) (at cw 2) (at cw 3) (at cw 4) (at cw 5) (at cw 6) (at cw 7)
+           (at cw 8) (at cw 9) (at cw 10) (at cw 11) (at cw 12) (at cw 13) (at cw 14) (at cw 15)
+           w17 w18 w19 0 0)))
 
-  ;; Begin polled SPI controller initialization (8-bit frames, interrupts masked, CS deasserted).
+  ;; Build a refused initial state (code-id 1 ERR_ARG, 2 ERR_LIMIT).
+  (def- bad-state ((code-id i64)) -> ht/DrvState
+    (ht/make-drvstate 0 (vec 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 code-id) ""))
+
+  ;; Begin polled SPI controller initialization (8-bit frames, interrupts masked, PL022 DMA off, CS inactive).
   (def spi-init-begin ((cfg SpiCfg)) -> ht/DrvState
     (if (not (spi-cfg-ok-p cfg))
       (bad-state 1)
-      (ht/make-drvstate 0
-                        (vec 1 (spicfg-kind cfg) (spicfg-win cfg) (spicfg-mode cfg) (spicfg-cs cfg)
-                             (spicfg-clk-div cfg) (spicfg-poll-us cfg) (spicfg-max-polls cfg) 0 0 0)
-                        "")))
+      (ht/make-drvstate 0 (make-spi-ws 1 cfg 0 0 0) "")))
 
-  ;; Begin explicit chip-select assert (assert = t) or deassert (assert = nil) with readback.
+  ;; Begin explicit chip-select assert/deassert with readback; refused for DW without GPIO CS.
   (def spi-cs-begin ((cfg SpiCfg) (assert bool)) -> ht/DrvState
-    (if (not (spi-cfg-ok-p cfg))
-      (bad-state 1)
-      (ht/make-drvstate 0
-                        (vec 2 (spicfg-kind cfg) (spicfg-win cfg) (spicfg-mode cfg) (spicfg-cs cfg)
-                             (spicfg-clk-div cfg) (spicfg-poll-us cfg) (spicfg-max-polls cfg)
-                             (if assert 1 0) 0 0)
-                        "")))
+    (cond
+      ((not (spi-cfg-ok-p cfg)) (bad-state 1))
+      ((and (fx= (spicfg-kind cfg) (SPI-KIND-DW)) (match (spicfg-cs-gpio cfg) ((res/None) t) (_ nil)))
+       (bad-state 1))
+      (t (ht/make-drvstate 0 (make-spi-ws 2 cfg (if assert 1 0) 0 0) ""))))
 
-  ;; Begin a full-duplex SPI transfer of tx-bytes (1..SPI-MAX-XFER); keeps CS asserted when cs-hold is true.
+  ;; Begin a full-duplex SPI transfer; DW native CS requires !cs-hold and len <= fifo-depth.
   (def spi-xfer-begin ((cfg SpiCfg) (tx-bytes str) (cs-hold bool)) -> ht/DrvState
-    (if (or (not (spi-cfg-ok-p cfg)) (fx<= (len tx-bytes) 0) (fx> (len tx-bytes) (SPI-MAX-XFER)))
-      (bad-state 1)
-      (ht/make-drvstate 0
-                        (vec 3 (spicfg-kind cfg) (spicfg-win cfg) (spicfg-mode cfg) (spicfg-cs cfg)
-                             (spicfg-clk-div cfg) (spicfg-poll-us cfg) (spicfg-max-polls cfg)
-                             (if cs-hold 1 0) 0 (len tx-bytes))
-                        tx-bytes)))
+    (let ((n (len tx-bytes))
+          (dw-nat (and (fx= (spicfg-kind cfg) (SPI-KIND-DW))
+                       (match (spicfg-cs-gpio cfg) ((res/None) t) (_ nil)))))
+      (cond
+        ((or (not (spi-cfg-ok-p cfg)) (fx<= n 0) (fx> n (SPI-MAX-XFER))) (bad-state 1))
+        ((and dw-nat cs-hold) (bad-state 1))
+        ((and dw-nat (fx> n (spicfg-fifo-depth cfg))) (bad-state 2))
+        (t (ht/make-drvstate 0 (make-spi-ws 3 cfg (if cs-hold 1 0) 0 n) tx-bytes)))))
 
   ;; ---------------------------------------------------------------------------
-  ;; 3. Internal register helpers
+  ;; 3. Internal register, CS and cleanup helpers
   ;; ---------------------------------------------------------------------------
 
   ;; Status register offset for controller kind.
   (def- sr-off ((k i64)) -> i64
-    (cond ((fx= k (SPI-KIND-PL022)) (PL022-SR))
-          ((fx= k (SPI-KIND-DW)) (DW-SR))
-          (t (BCM-SPI-CS))))
+    (cond ((fx= k (SPI-KIND-PL022)) (PL022-SR)) ((fx= k (SPI-KIND-DW)) (DW-SR)) (t (BCM-SPI-CS))))
 
   ;; Data/FIFO register offset for controller kind.
   (def- dr-off ((k i64)) -> i64
-    (cond ((fx= k (SPI-KIND-PL022)) (PL022-DR))
-          ((fx= k (SPI-KIND-DW)) (DW-DR))
-          (t (BCM-SPI-FIFO))))
+    (cond ((fx= k (SPI-KIND-PL022)) (PL022-DR)) ((fx= k (SPI-KIND-DW)) (DW-DR)) (t (BCM-SPI-FIFO))))
 
-  ;; Explicit chip-select control register offset for controller kind.
-  (def- cs-off ((k i64)) -> i64
-    (cond ((fx= k (SPI-KIND-PL022)) (PL022-CS))
-          ((fx= k (SPI-KIND-DW)) (DW-SER))
-          (t (BCM-SPI-CS))))
+  ;; BCM2835 SPI0 CS register value for mode, cs and TA bit on (0/1).
+  (def- bcm-cs-val ((mode i64) (cs i64) (on i64)) -> i64
+    (let ((base (fxor cs (fxshl mode 2))))
+      (if (fx= on 1) (fxor base 128) base)))
 
-  ;; Value to write to cs-off to assert (on = 1) or deassert (on = 0) explicit chip select.
-  (def- cs-val ((k i64) (mode i64) (cs i64) (on i64)) -> i64
-    (cond
-      ((fx= k (SPI-KIND-PL022)) (if (fx= on 1) (fxor 256 cs) 0))
-      ((fx= k (SPI-KIND-DW)) (if (fx= on 1) (fxshl 1 cs) 0))
-      (t (let ((base (fxor cs (fxshl mode 2))))
-           (if (fx= on 1) (fxor base 128) base)))))
+  ;; True iff GPIO CS descriptor is present in ws.
+  (def- has-gcs-p ((ws (vec i64))) -> bool
+    (fx= (at ws 9) 1))
+
+  ;; Emit BusOps to assert (on = 1) or deassert (on = 0) CS and read back with tag tg.
+  (def- cs-ops ((ws (vec i64)) (on i64) (tg i64)) -> (list ht/BusOp)
+    (if (has-gcs-p ws)
+      (let* ((gw (at ws 10))
+             (so (at ws 11))
+             (co (at ws 12))
+             (ro (at ws 13))
+             (m (at ws 14))
+             (ah (fx= (at ws 15) 1))
+             (sc (fx= (at ws 16) 1))
+             (hi (if ah (fx= on 1) (fx= on 0)))
+             (woff (if hi so co))
+             (wval
+               (cond
+                 (sc m)
+                 (hi m)
+                 (t 0))))
+        (list (ht/MmioWr gw woff 4 wval 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd gw ro 4 tg)))
+      (let ((k (at ws 1)) (w (at ws 2)) (m (at ws 3)) (cs (at ws 4)))
+        (if (fx= k (SPI-KIND-DW))
+          (let ((sv (if (fx= on 1) (fxshl 1 cs) 0)))
+            (list (ht/MmioWr w (DW-SER) 4 sv 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (DW-SER) 4 tg)))
+          (let ((cv (bcm-cs-val m cs on)))
+            (list (ht/MmioWr w (BCM-SPI-CS) 4 cv 0) (ht/Fence (ht/FENCE-WRITE)) (ht/MmioRd w (BCM-SPI-CS) 4 tg)))))))
+
+  ;; True iff CS readback value lo matches requested state on (0/1).
+  (def- cs-rb-ok-p ((ws (vec i64)) (on i64) (lo i64)) -> bool
+    (if (has-gcs-p ws)
+      (let* ((m (at ws 14)) (ah (fx= (at ws 15) 1)) (hi (if ah (fx= on 1) (fx= on 0)))
+             (is-hi (not (fx= (fxand lo m) 0))))
+        (if hi is-hi (not is-hi)))
+      (let ((k (at ws 1)) (cs (at ws 4)))
+        (if (fx= k (SPI-KIND-DW))
+          (fx= lo (if (fx= on 1) (fxshl 1 cs) 0))
+          (let ((ta (not (fx= (fxand lo 128) 0))))
+            (if (fx= on 1) ta (not ta)))))))
 
   ;; True iff status word lo indicates TX FIFO can accept a byte.
   (def- tx-ready-p ((k i64) (lo i64)) -> bool
@@ -201,121 +301,123 @@
           ((fx= k (SPI-KIND-DW)) (not (fx= (fxand lo 8) 0)))
           (t (not (fx= (fxand lo 131072) 0)))))
 
-  ;; True iff status word lo indicates shift engine is idle / done.
+  ;; True iff status word lo indicates TX FIFO empty and shift engine idle / done.
   (def- idle-p ((k i64) (lo i64)) -> bool
-    (cond ((fx= k (SPI-KIND-PL022)) (fx= (fxand lo 16) 0))
-          ((fx= k (SPI-KIND-DW)) (fx= (fxand lo 1) 0))
+    (cond ((fx= k (SPI-KIND-PL022)) (and (not (fx= (fxand lo 1) 0)) (fx= (fxand lo 16) 0)))
+          ((fx= k (SPI-KIND-DW)) (and (not (fx= (fxand lo 4) 0)) (fx= (fxand lo 1) 0)))
           (t (not (fx= (fxand lo 65536) 0)))))
 
-  ;; Build updated DrvState with new phase, idx, polls and bytes.
-  (def- next-st ((ph i64) (ws (vec i64)) (idx i64) (polls i64) (bs str)) -> ht/DrvState
-    (ht/make-drvstate ph
-                      (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4)
-                           (at ws 5) (at ws 6) (at ws 7) (at ws 8) idx (at ws 10))
-                      bs))
-
-  ;; Update only polls (stored in slot 9 for non-xfer or encoded via idx/polls helper).
-  ;; In xfer: ws[8] = cs-hold (0/1), ws[9] = idx * 8192 + polls, ws[10] = tx-len.
+  ;; Pack idx and polls into one slot.
   (def- pack-ip ((idx i64) (polls i64)) -> i64
     (fx+ (fx* idx 8192) polls))
 
-  ;; Extract byte index from packed ws[9].
+  ;; Extract byte index from packed ip.
   (def- unpack-idx ((ip i64)) -> i64
     (fx/ ip 8192))
 
-  ;; Extract poll counter from packed ws[9].
+  ;; Extract poll counter from packed ip.
   (def- unpack-polls ((ip i64)) -> i64
     (fx- ip (fx* (fx/ ip 8192) 8192)))
+
+  ;; Build updated DrvState preserving cfg words and updating phase, ip, err-tag, err-code and bytes.
+  (def- next-st ((ph i64) (ws (vec i64)) (ip i64) (et i64) (ec i64) (bs str)) -> ht/DrvState
+    (ht/make-drvstate ph
+                      (vec (at ws 0) (at ws 1) (at ws 2) (at ws 3) (at ws 4) (at ws 5) (at ws 6)
+                           (at ws 7) (at ws 8) (at ws 9) (at ws 10) (at ws 11) (at ws 12) (at ws 13)
+                           (at ws 14) (at ws 15) (at ws 16) (at ws 17) ip (at ws 19) et ec)
+                      bs))
+
+  ;; Build prefill DW-DR writes for all bytes bs[i..n).
+  (def- dw-prefill-ops ((w i64) (bs str) (i i64) (n i64) (acc (list ht/BusOp))) -> (list ht/BusOp)
+    (if (fx>= i n)
+      (reverse acc)
+      (dw-prefill-ops w bs (fx+ i 1) n (cons (ht/MmioWr w (DW-DR) 4 (byte bs i) 0) acc))))
 
   ;; ---------------------------------------------------------------------------
   ;; 4. Init, CS and Xfer step handlers
   ;; ---------------------------------------------------------------------------
 
-  ;; Step SPI controller init: disable, configure mode/clock/mask, deassert CS, enable, verify readback.
+  ;; Step SPI controller init: disables, configures mode/clock/mask (PL022 SPO=CPOL, SPH=CPHA, DMACR=0), deasserts CS.
   (def- step-init ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
-    (let ((ph (ht/drvstate-phase st))
-          (k (at ws 1))
-          (w (at ws 2))
-          (m (at ws 3))
-          (cs (at ws 4))
-          (dv (at ws 5)))
+    (let ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (m (at ws 3)) (cs (at ws 4)) (dv (at ws 5)))
       (match ev
         ((ht/EvStart)
           (cond
-            ((not (fx= ph 0))
-             (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+            ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
             ((fx= k (SPI-KIND-PL022))
-             (ht/drv-continue (next-st 1 ws 0 0 "")
-                              (list (ht/MmioWr w (PL022-CR1) 4 0 0)
-                                    (ht/MmioRd w (PL022-CR1) 4 1))))
+             (ht/drv-continue (next-st 1 ws 0 0 0 "")
+                              (list (ht/MmioWr w (PL022-CR1) 4 0 0) (ht/MmioRd w (PL022-CR1) 4 1))))
             ((fx= k (SPI-KIND-DW))
-             (ht/drv-continue (next-st 1 ws 0 0 "")
-                              (list (ht/MmioWr w (DW-SSIENR) 4 0 0)
-                                    (ht/MmioRd w (DW-SSIENR) 4 1))))
+             (ht/drv-continue (next-st 1 ws 0 0 0 "")
+                              (list (ht/MmioWr w (DW-SSIENR) 4 0 0) (ht/MmioRd w (DW-SSIENR) 4 1))))
             (t
-             (let ((cv (fxor (cs-val k m cs 0) 48)))
-               (ht/drv-continue (next-st 2 ws 0 0 "")
-                                (list (ht/MmioWr w (BCM-SPI-CLK) 4 dv 0)
-                                      (ht/MmioWr w (BCM-SPI-CS) 4 cv 0)
-                                      (ht/Fence (ht/FENCE-WRITE))
-                                      (ht/MmioRd w (BCM-SPI-CS) 4 2)))))))
+             (let ((cv (fxor (bcm-cs-val m cs 0) 48)))
+               (ht/drv-continue (next-st 2 ws 0 0 0 "")
+                                (append (list (ht/MmioWr w (BCM-SPI-CLK) 4 dv 0)
+                                              (ht/MmioWr w (BCM-SPI-CS) 4 cv 0)
+                                              (ht/Fence (ht/FENCE-WRITE))
+                                              (ht/MmioRd w (BCM-SPI-CS) 4 2))
+                                        (if (has-gcs-p ws) (cs-ops ws 0 4) nil)))))))
         ((ht/EvRead tg lo _)
          (cond
            ((and (fx= ph 1) (fx= tg 1))
             (if (fx= k (SPI-KIND-PL022))
-              (let ((cr0 (fxor 7 (fxshl m 6))))
-                (ht/drv-continue (next-st 2 ws 0 0 "")
-                                 (list (ht/MmioWr w (PL022-ICR) 4 3 0)
-                                       (ht/MmioWr w (PL022-IMSC) 4 0 0)
-                                       (ht/MmioRd w (PL022-IMSC) 4 3)
-                                       (ht/MmioWr w (PL022-CPSR) 4 (fxand dv 254) 0)
-                                       (ht/MmioWr w (PL022-CR0) 4 cr0 0)
-                                       (ht/MmioWr w (PL022-CS) 4 0 0)
-                                       (ht/MmioRd w (PL022-CS) 4 4)
-                                       (ht/MmioWr w (PL022-CR1) 4 2 0)
-                                       (ht/Fence (ht/FENCE-WRITE))
-                                       (ht/MmioRd w (PL022-CR1) 4 2))))
+              (let* ((pd (spi-pl022-div dv)) (cpsr (at pd 0)) (scr (at pd 1))
+                     (spo (fxand (fxshr m 1) 1)) (sph (fxand m 1))
+                     (cr0 (fxor 7 (fxor (fxshl spo 6) (fxor (fxshl sph 7) (fxshl scr 8))))))
+                (ht/drv-continue (next-st 2 ws 0 0 0 "")
+                                 (append (list (ht/MmioWr w (PL022-ICR) 4 3 0)
+                                               (ht/MmioWr w (PL022-IMSC) 4 0 0)
+                                               (ht/MmioRd w (PL022-IMSC) 4 3)
+                                               (ht/MmioWr w (PL022-DMACR) 4 0 0)
+                                               (ht/MmioRd w (PL022-DMACR) 4 6)
+                                               (ht/MmioWr w (PL022-CPSR) 4 cpsr 0)
+                                               (ht/MmioWr w (PL022-CR0) 4 cr0 0))
+                                         (append (cs-ops ws 0 4)
+                                                 (list (ht/MmioWr w (PL022-CR1) 4 2 0)
+                                                       (ht/Fence (ht/FENCE-WRITE))
+                                                       (ht/MmioRd w (PL022-CR1) 4 2))))))
               (let ((ctrl0 (fxor 7 (fxshl m 6))))
-                (ht/drv-continue (next-st 2 ws 0 0 "")
-                                 (list (ht/MmioWr w (DW-IMR) 4 0 0)
-                                       (ht/MmioRd w (DW-IMR) 4 3)
-                                       (ht/MmioWr w (DW-CTRLR0) 4 ctrl0 0)
-                                       (ht/MmioWr w (DW-BAUDR) 4 dv 0)
-                                       (ht/MmioWr w (DW-SER) 4 0 0)
-                                       (ht/MmioRd w (DW-SER) 4 4)
-                                       (ht/MmioWr w (DW-SSIENR) 4 1 0)
-                                       (ht/Fence (ht/FENCE-WRITE))
-                                       (ht/MmioRd w (DW-SSIENR) 4 2))))))
-           ((and (fx= ph 2) (or (fx= tg 3) (fx= tg 4)))
-            (ht/drv-continue st nil))
+                (ht/drv-continue (next-st 2 ws 0 0 0 "")
+                                 (append (list (ht/MmioWr w (DW-IMR) 4 0 0)
+                                               (ht/MmioRd w (DW-IMR) 4 3)
+                                               (ht/MmioWr w (DW-CTRLR0) 4 ctrl0 0)
+                                               (ht/MmioWr w (DW-BAUDR) 4 dv 0)
+                                               (ht/MmioWr w (DW-SER) 4 0 0)
+                                               (ht/MmioRd w (DW-SER) 4 6))
+                                         (append (if (has-gcs-p ws) (cs-ops ws 0 4) nil)
+                                                 (list (ht/MmioWr w (DW-SSIENR) 4 1 0)
+                                                       (ht/Fence (ht/FENCE-WRITE))
+                                                       (ht/MmioRd w (DW-SSIENR) 4 2))))))))
+           ((and (fx= ph 2) (or (fx= tg 3) (fx= tg 6)))
+            (if (fx= lo 0) (ht/drv-continue st nil) (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
+           ((and (fx= ph 2) (fx= tg 4))
+            (if (cs-rb-ok-p ws 0 lo) (ht/drv-continue st nil) (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
            ((and (fx= ph 2) (fx= tg 2))
             (let ((okp (cond ((fx= k (SPI-KIND-PL022)) (fx= (fxand lo 2) 2))
                              ((fx= k (SPI-KIND-DW)) (fx= (fxand lo 1) 1))
                              (t (fx= (fxand lo 128) 0)))))
               (if okp
-                (ht/drv-finish (next-st 99 ws 0 0 "") (core/hal-ok (ht/DvNone) 0))
+                (ht/drv-finish (next-st 99 ws 0 0 0 "") (core/hal-ok (ht/DvNone) 0))
                 (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))))
            (t (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg)))))
         ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
         (_ (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))))))
 
-  ;; Step explicit chip-select control with readback verification.
+  ;; Step explicit chip-select control with strict readback verification.
   (def- step-cs ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
-    (let ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (m (at ws 3))
-          (cs (at ws 4)) (on (at ws 8)))
+    (let ((ph (ht/drvstate-phase st)) (on (at ws 17)))
       (match ev
         ((ht/EvStart)
          (if (not (fx= ph 0))
            (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
-           (let ((cv (cs-val k m cs on)))
-             (ht/drv-continue (next-st 5 ws 0 0 "")
-                              (list (ht/MmioWr w (cs-off k) 4 cv 0)
-                                    (ht/Fence (ht/FENCE-WRITE))
-                                    (ht/MmioRd w (cs-off k) 4 5))))))
-        ((ht/EvRead tg _ _)
+           (ht/drv-continue (next-st 5 ws 0 0 0 "") (cs-ops ws on 5))))
+        ((ht/EvRead tg lo _)
          (if (and (fx= ph 5) (fx= tg 5))
-           (ht/drv-finish (next-st 99 ws 0 0 "") (core/hal-ok (ht/DvInt on) 0))
+           (if (cs-rb-ok-p ws on lo)
+             (ht/drv-finish (next-st 99 ws 0 0 0 "") (core/hal-ok (ht/DvInt on) 0))
+             (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo)))
            (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg))))
         ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" ph)))
         ((ht/EvFault c) (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c)))
@@ -325,99 +427,140 @@
   (def- xfer-err-tag ((ph i64) (idx i64)) -> i64
     (if (and (fx= idx 0) (fx<= ph 11)) 1 3))
 
-  ;; Step full-duplex SPI transfer: assert CS, clock bytes with bounded polling, wait idle, release CS.
+  ;; Enter bounded CS-release cleanup phase (18) on transfer error/timeout while CS may be asserted.
+  ;; ec: 1=ERR_DEV_TIMEOUT, 2=ERR_DEV_FAULT, 3=ERR_STATE.
+  (def- enter-cleanup ((ws (vec i64)) (et i64) (ec i64) (bs str)) -> ht/DrvStep
+    (let* ((k (at ws 1)) (w (at ws 2))
+           (dw-ser-off (if (and (fx= k (SPI-KIND-DW)) (has-gcs-p ws))
+                         (list (ht/MmioWr w (DW-SER) 4 0 0) (ht/MmioRd w (DW-SER) 4 19))
+                         nil)))
+      (ht/drv-continue (next-st 18 ws (at ws 18) et ec bs)
+                       (append dw-ser-off (cs-ops ws 0 18)))))
+
+  ;; Map numeric cleanup error code to os_sys error token.
+  (def- cleanup-tok ((ec i64)) -> str
+    (cond ((fx= ec 1) "ERR_DEV_TIMEOUT") ((fx= ec 2) "ERR_DEV_FAULT") (t "ERR_STATE")))
+
+  ;; Step normal SPI transfer read events (ph 10..18).
+  (def- step-xfer-rd ((st ht/DrvState) (ws (vec i64)) (tg i64) (lo i64)) -> ht/DrvStep
+    (let* ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (cs (at ws 4))
+           (pu (at ws 6)) (mp (at ws 7)) (hold (at ws 17)) (ip (at ws 18))
+           (idx (unpack-idx ip)) (polls (unpack-polls ip)) (tlen (at ws 19))
+           (bs (ht/drvstate-bytes st))
+           (dw-nat (and (fx= k (SPI-KIND-DW)) (not (has-gcs-p ws)))))
+      (cond
+        ((and (fx= ph 10) (fx= tg 9))
+         (if (fx= lo 0) (ht/drv-continue st nil) (enter-cleanup ws 1 2 bs)))
+        ((and (fx= ph 10) (fx= tg 10))
+         (cond
+           ((not (cs-rb-ok-p ws 1 lo)) (enter-cleanup ws 1 2 bs))
+           (dw-nat
+            (ht/drv-continue (next-st 12 ws (pack-ip 0 0) 0 0 bs) (list (ht/MmioRd w (sr-off k) 4 12))))
+           ((and (fx= k (SPI-KIND-DW)) (has-gcs-p ws))
+            (ht/drv-continue (next-st 16 ws (pack-ip 0 0) 0 0 bs)
+                             (list (ht/MmioWr w (DW-SER) 4 (fxshl 1 cs) 0)
+                                   (ht/Fence (ht/FENCE-WRITE))
+                                   (ht/MmioRd w (DW-SER) 4 16))))
+           (t (ht/drv-continue (next-st 11 ws (pack-ip 0 0) 0 0 bs) (list (ht/MmioRd w (sr-off k) 4 11))))))
+        ((and (fx= ph 16) (fx= tg 16))
+         (if (fx= lo (fxshl 1 cs))
+           (ht/drv-continue (next-st 11 ws (pack-ip 0 0) 0 0 bs) (list (ht/MmioRd w (sr-off k) 4 11)))
+           (enter-cleanup ws 1 2 bs)))
+        ((and (fx= ph 11) (fx= tg 11))
+         (cond
+           ((tx-ready-p k lo)
+            (ht/drv-continue (next-st 12 ws (pack-ip idx 0) 0 0 bs)
+                             (list (ht/MmioWr w (dr-off k) 4 (byte bs idx) 0)
+                                   (ht/Fence (ht/FENCE-WRITE))
+                                   (ht/MmioRd w (sr-off k) 4 12))))
+           ((fx>= polls mp) (enter-cleanup ws (xfer-err-tag ph idx) 1 bs))
+           (t (ht/drv-continue (next-st 11 ws (pack-ip idx (fx+ polls 1)) 0 0 bs)
+                               (list (ht/WaitEvent (ht/WAIT-POLL) pu) (ht/MmioRd w (sr-off k) 4 11))))))
+        ((and (fx= ph 12) (fx= tg 12))
+         (cond
+           ((rx-ready-p k lo)
+            (ht/drv-continue (next-st 13 ws (pack-ip idx 0) 0 0 bs) (list (ht/MmioRd w (dr-off k) 4 13))))
+           ((fx>= polls mp) (enter-cleanup ws 3 1 bs))
+           (t (ht/drv-continue (next-st 12 ws (pack-ip idx (fx+ polls 1)) 0 0 bs)
+                               (list (ht/WaitEvent (ht/WAIT-POLL) pu) (ht/MmioRd w (sr-off k) 4 12))))))
+        ((and (fx= ph 13) (fx= tg 13))
+         (let ((nbs (cat bs (bytes-byte (fxand lo 255)))) (ni (fx+ idx 1)))
+           (cond
+             ((and dw-nat (fx< ni tlen))
+              (ht/drv-continue (next-st 12 ws (pack-ip ni 0) 0 0 nbs) (list (ht/MmioRd w (sr-off k) 4 12))))
+             ((fx< ni tlen)
+              (ht/drv-continue (next-st 11 ws (pack-ip ni 0) 0 0 nbs) (list (ht/MmioRd w (sr-off k) 4 11))))
+             (t (ht/drv-continue (next-st 14 ws (pack-ip ni 0) 0 0 nbs) (list (ht/MmioRd w (sr-off k) 4 14)))))))
+        ((and (fx= ph 14) (fx= tg 14))
+         (cond
+           ((idle-p k lo)
+            (if (fx= hold 1)
+              (if (and (fx= k (SPI-KIND-DW)) (has-gcs-p ws))
+                (ht/drv-continue (next-st 17 ws (pack-ip idx 0) 0 0 bs)
+                                 (list (ht/MmioWr w (DW-SER) 4 0 0) (ht/MmioRd w (DW-SER) 4 17)))
+                (ht/drv-finish (next-st 99 ws (pack-ip idx 0) 0 0 "")
+                               (core/hal-ok (ht/DvBytes (sub bs tlen (len bs))) 0)))
+              (let ((dw-off (if (and (fx= k (SPI-KIND-DW)) (has-gcs-p ws))
+                              (list (ht/MmioWr w (DW-SER) 4 0 0) (ht/MmioRd w (DW-SER) 4 19))
+                              nil)))
+                (ht/drv-continue (next-st 15 ws (pack-ip idx 0) 0 0 bs)
+                                 (append dw-off (cs-ops ws 0 15))))))
+           ((fx>= polls mp) (enter-cleanup ws 3 1 bs))
+           (t (ht/drv-continue (next-st 14 ws (pack-ip idx (fx+ polls 1)) 0 0 bs)
+                               (list (ht/WaitEvent (ht/WAIT-POLL) pu) (ht/MmioRd w (sr-off k) 4 14))))))
+        ((and (or (fx= ph 15) (fx= ph 18)) (fx= tg 19)) (ht/drv-continue st nil))
+        ((and (fx= ph 17) (fx= tg 17))
+         (if (fx= lo 0)
+           (ht/drv-finish (next-st 99 ws (pack-ip idx 0) 0 0 "")
+                          (core/hal-ok (ht/DvBytes (sub bs tlen (len bs))) 0))
+           (enter-cleanup ws 3 2 bs)))
+        ((and (fx= ph 15) (fx= tg 15))
+         (if (cs-rb-ok-p ws 0 lo)
+           (ht/drv-finish (next-st 99 ws (pack-ip idx 0) 0 0 "")
+                          (core/hal-ok (ht/DvBytes (sub bs tlen (len bs))) 0))
+           (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
+        ((and (fx= ph 18) (fx= tg 18))
+         (if (cs-rb-ok-p ws 0 lo)
+           (ht/drv-finish (next-st 99 ws ip 0 0 "") (core/hal-err (at ws 20) (cleanup-tok (at ws 21)) idx))
+           (ht/drv-finish st (core/hal-err 3 "ERR_DEV_FAULT" lo))))
+        (t (if (fx= ph 18)
+             (ht/drv-finish st (core/hal-err 3 "ERR_STATE" tg))
+             (enter-cleanup ws (xfer-err-tag ph idx) 3 bs))))))
+
+  ;; Step full-duplex SPI transfer: assert CS (or DW prefill+SER), clock bytes, verify idle, release CS.
   (def- step-xfer ((st ht/DrvState) (ws (vec i64)) (ev ht/DevEvent)) -> ht/DrvStep
-    (let* ((ph (ht/drvstate-phase st))
-           (k (at ws 1))
-           (w (at ws 2))
-           (m (at ws 3))
-           (cs (at ws 4))
-           (pu (at ws 6))
-           (mp (at ws 7))
-           (hold (at ws 8))
-           (ip (at ws 9))
-           (idx (unpack-idx ip))
-           (polls (unpack-polls ip))
-           (tlen (at ws 10))
-           (bs (ht/drvstate-bytes st)))
+    (let* ((ph (ht/drvstate-phase st)) (k (at ws 1)) (w (at ws 2)) (tlen (at ws 19))
+           (idx (unpack-idx (at ws 18))) (bs (ht/drvstate-bytes st))
+           (dw-nat (and (fx= k (SPI-KIND-DW)) (not (has-gcs-p ws)))))
       (match ev
         ((ht/EvStart)
-         (if (not (fx= ph 0))
-           (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph))
-           (let ((cv (cs-val k m cs 1)))
-             (ht/drv-continue (next-st 10 ws 0 0 bs)
-                              (list (ht/MmioWr w (cs-off k) 4 cv 0)
-                                    (ht/Fence (ht/FENCE-WRITE))
-                                    (ht/MmioRd w (cs-off k) 4 10))))))
-        ((ht/EvRead tg lo _)
-          (cond
-            ((and (fx= ph 10) (fx= tg 10))
-             (ht/drv-continue (next-st 11 ws (pack-ip 0 0) 0 bs)
-                              (list (ht/MmioRd w (sr-off k) 4 11))))
-            ((and (fx= ph 11) (fx= tg 11))
-             (cond
-               ((tx-ready-p k lo)
-                (let ((b (byte bs idx)))
-                  (ht/drv-continue (next-st 12 ws (pack-ip idx 0) 0 bs)
-                                   (list (ht/MmioWr w (dr-off k) 4 b 0)
-                                         (ht/Fence (ht/FENCE-WRITE))
-                                         (ht/MmioRd w (sr-off k) 4 12)))))
-               ((fx>= polls mp)
-                (ht/drv-finish st (core/hal-err (xfer-err-tag ph idx) "ERR_DEV_TIMEOUT" idx)))
-               (t
-                (ht/drv-continue (next-st 11 ws (pack-ip idx (fx+ polls 1)) 0 bs)
-                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
-                                       (ht/MmioRd w (sr-off k) 4 11))))))
-            ((and (fx= ph 12) (fx= tg 12))
-             (cond
-               ((rx-ready-p k lo)
-                (ht/drv-continue (next-st 13 ws (pack-ip idx 0) 0 bs)
-                                 (list (ht/MmioRd w (dr-off k) 4 13))))
-               ((fx>= polls mp)
-                (ht/drv-finish st (core/hal-err 3 "ERR_DEV_TIMEOUT" idx)))
-               (t
-                (ht/drv-continue (next-st 12 ws (pack-ip idx (fx+ polls 1)) 0 bs)
-                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
-                                       (ht/MmioRd w (sr-off k) 4 12))))))
-            ((and (fx= ph 13) (fx= tg 13))
-             (let ((nbs (cat bs (bytes-byte (fxand lo 255)))) (ni (fx+ idx 1)))
-               (if (fx< ni tlen)
-                 (ht/drv-continue (next-st 11 ws (pack-ip ni 0) 0 nbs)
-                                  (list (ht/MmioRd w (sr-off k) 4 11)))
-                 (ht/drv-continue (next-st 14 ws (pack-ip ni 0) 0 nbs)
-                                  (list (ht/MmioRd w (sr-off k) 4 14))))))
-            ((and (fx= ph 14) (fx= tg 14))
-             (cond
-               ((idle-p k lo)
-                (if (fx= hold 1)
-                  (ht/drv-finish (next-st 99 ws (pack-ip idx 0) 0 "")
-                                 (core/hal-ok (ht/DvBytes (sub bs tlen (len bs))) 0))
-                  (ht/drv-continue (next-st 15 ws (pack-ip idx 0) 0 bs)
-                                   (list (ht/MmioWr w (cs-off k) 4 (cs-val k m cs 0) 0)
-                                         (ht/Fence (ht/FENCE-WRITE))
-                                         (ht/MmioRd w (cs-off k) 4 15)))))
-               ((fx>= polls mp)
-                (ht/drv-finish st (core/hal-err 3 "ERR_DEV_TIMEOUT" idx)))
-               (t
-                (ht/drv-continue (next-st 14 ws (pack-ip idx (fx+ polls 1)) 0 bs)
-                                 (list (ht/WaitEvent (ht/WAIT-POLL) pu)
-                                       (ht/MmioRd w (sr-off k) 4 14))))))
-            ((and (fx= ph 15) (fx= tg 15))
-             (ht/drv-finish (next-st 99 ws (pack-ip idx 0) 0 "")
-                            (core/hal-ok (ht/DvBytes (sub bs tlen (len bs))) 0)))
-            (t (ht/drv-finish st (core/hal-err (xfer-err-tag ph idx) "ERR_STATE" tg)))))
-        ((ht/EvTimeout _) (ht/drv-finish st (core/hal-err (xfer-err-tag ph idx) "ERR_DEV_TIMEOUT" idx)))
-        ((ht/EvFault c) (ht/drv-finish st (core/hal-err (xfer-err-tag ph idx) "ERR_DEV_FAULT" c)))
+         (cond
+           ((not (fx= ph 0)) (ht/drv-finish st (core/hal-err 3 "ERR_STATE" ph)))
+           (dw-nat
+            (ht/drv-continue (next-st 10 ws 0 0 0 bs)
+                             (append (list (ht/MmioWr w (DW-SER) 4 0 0) (ht/MmioRd w (DW-SER) 4 9))
+                                     (append (dw-prefill-ops w bs 0 tlen nil) (cs-ops ws 1 10)))))
+           (t (ht/drv-continue (next-st 10 ws 0 0 0 bs) (cs-ops ws 1 10)))))
+        ((ht/EvRead tg lo _) (step-xfer-rd st ws tg lo))
+        ((ht/EvTimeout _)
+         (if (or (fx= ph 0) (fx= ph 18))
+           (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_TIMEOUT" idx))
+           (enter-cleanup ws (xfer-err-tag ph idx) 1 bs)))
+        ((ht/EvFault c)
+         (if (or (fx= ph 0) (fx= ph 18))
+           (ht/drv-finish st (core/hal-err (if (fx= ph 0) 1 3) "ERR_DEV_FAULT" c))
+           (enter-cleanup ws (xfer-err-tag ph idx) 2 bs)))
         (_ (ht/drv-finish st (core/hal-err (xfer-err-tag ph idx) "ERR_STATE" ph))))))
 
   ;; Total SPI control-plane transducer (DrvState, DevEvent) -> DrvStep.
   (def spi-step ((st ht/DrvState) (ev ht/DevEvent)) -> ht/DrvStep
     (let ((ws (ht/drvstate-words st)))
-      (if (fx< (len ws) 11)
+      (if (fx< (len ws) 22)
         (ht/drv-finish st (core/hal-err 3 "ERR_STATE" 0))
         (let ((op (at ws 0)))
           (cond
-            ((fx= op 0) (ht/drv-finish st (core/hal-err 1 "ERR_ARG" (at ws 10))))
+            ((fx= op 0)
+             (ht/drv-finish st (core/hal-err 1 (if (fx= (at ws 21) 2) "ERR_LIMIT" "ERR_ARG") 0)))
             ((fx= op 1) (step-init st ws ev))
             ((fx= op 2) (step-cs st ws ev))
             ((fx= op 3) (step-xfer st ws ev))
