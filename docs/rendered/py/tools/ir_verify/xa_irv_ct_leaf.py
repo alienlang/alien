@@ -101,7 +101,7 @@ def xcl_join(a: int, b: int) -> int:
         return 2
     elif (al_num_eq(xcl_k(a), 5) and al_num_eq(xcl_k(b), 5)):
         return xcl_spv(xcl_min(xcl_splo(a), xcl_splo(b)), xcl_max(xcl_sphi(a), xcl_sphi(b)))
-    elif (al_truthy(xcl_stk_p(a)) or al_truthy(xcl_stk_p(b))):
+    elif (al_truthy(xcl_stk_p(a)) or al_truthy(xcl_stk_p(b)) or al_num_eq(a, 7) or al_num_eq(b, 7)):
         return 4
     elif (al_num_eq(a, 0) or al_num_eq(b, 0) or al_num_eq(a, 3) or al_num_eq(b, 3)):
         return 0
@@ -125,12 +125,12 @@ def xcl_widen(old: int, new: int) -> int:
     else:
         return j
 
-# Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
-# M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
+# Result of an arithmetic instruction over value v: stack pointers and wide-pointer upper sentinel (7) become X (4),
+# context/global provenance becomes M (0: may alias context/global -- loads as secret, forbids secret stores).
 def xcl_norm(v: int) -> int:
     if al_num_eq(v, 2):
         return 2
-    elif al_truthy(xcl_stk_p(v)):
+    elif (al_truthy(xcl_stk_p(v)) or al_num_eq(v, 7)):
         return 4
     elif (al_num_eq(v, 3) or al_num_eq(v, 0)):
         return 0
@@ -257,7 +257,7 @@ def xcl_ea(st, mem):
     xv = (xcl_rv(st, x) if (x >= 0) else xcl_pv(0))
     if (al_num_eq(bv, 2) or al_num_eq(xv, 2)):
         return [5, 0, 0]
-    elif al_num_eq(b, -2):
+    elif (al_num_eq(b, -2) or (al_num_eq(b, -1) and al_num_eq(x, -1))):
         return [4, 0, 0]
     elif al_truthy(xcl_stk_p(xv)):
         return [1, 0, 0]
@@ -416,6 +416,9 @@ def xcl_store(st, ea, w: int, v: int, sp: int):
         return cons(st, "secret stored to pc-relative global memory")
     elif (al_num_eq(v, 2) and al_num_eq(k, 6)):
         return cons(st, "secret stored through a pointer that may alias context or global memory")
+    elif ((al_num_eq(v, 3) or al_num_eq(v, 0)) and
+        (al_num_eq(k, 2) or al_num_eq(k, 4) or al_num_eq(k, 6))):
+        return cons(st, "context/global pointer stored into public-read memory")
     elif al_num_eq(k, 5):
         return cons(st, "secret-indexed memory access")
     else:
@@ -1632,9 +1635,9 @@ def xcl_x86_0f(code: str, p0: int, q: int, end: int, addr: int, pf: int, rex: in
         elif al_num_eq(b, 58):
             return xcl_x86_0f3a(code, p0, al_wrap((q + 1)), end, pf, rex)
         elif al_num_eq(b, 162):
-            return xcl_pub(n1, [0, 1, 2, 3], -1, "cpuid")
+            return xcl_ins(n1, 0, [0, 1, 2, 3], [0, 1], None, -1, "cpuid")
         elif (al_num_eq(b, 1) and (al_wrap((q + 1)) < end) and al_num_eq(al_at(code, al_wrap((q + 1))), 208)):
-            return xcl_pub(al_wrap((n1 + 1)), [0, 2], -1, "xgetbv")
+            return xcl_ins(al_wrap((n1 + 1)), 0, [0, 2], [1], None, -1, "xgetbv")
         elif ((b >= 128) and (b < 144)):
             if (al_wrap((q + 5)) > end):
                 return xcl_bad(0, "truncated")
@@ -2226,11 +2229,11 @@ def xcl_syms(s: str, shoff: int, shnum: int, so: int, stro: int, phoff: int, phe
             if al_truthy(ok)
             else None
         )
-        nm = (xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))) if al_truthy(good) else "")
-        rec = ([foff, val, sz] if al_truthy(good) else None)
-        prev = (acc.get(nm) if al_truthy(good) else None)
-        next_v = (rec if ((prev is None) or al_equal(prev, rec)) else sym("dup"))
-        return xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (map_put(acc, nm, next_v) if al_truthy(good) else acc))
+        nm = (xcl_cstr(s, al_wrap((stro + bytes_u32_at(s, e)))) if al_truthy(ok) else "")
+        rec = ([foff, val, sz] if al_truthy(good) else sym("bad"))
+        prev = (acc.get(nm) if al_truthy(ok) else None)
+        next_v = (sym("bad") if (not al_truthy(good)) else (sym("bad") if al_eq(prev, sym("bad")) else (rec if ((prev is None) or al_equal(prev, rec)) else sym("dup"))))
+        return xcl_syms(s, shoff, shnum, so, stro, phoff, phent, phnum, al_wrap((i + 1)), n, (map_put(acc, nm, next_v) if (al_truthy(ok) and (al_len(nm) > 0)) else acc))
 
 # Parse an ELF64 little-endian image: (vec arch syms) or an error string.
 def xcl_elf(s: str):
@@ -2301,6 +2304,9 @@ def xcl_run_syms(s: str, arch: str, syms, names, req: bool, ok: bool, cnt: int) 
                 return xcl_run_syms(s, arch, syms, tail(names), req, ok, cnt)
         elif al_eq(e, sym("dup")):
             print(("CT-LEAF FAIL " + arch + " " + nm + ": duplicate executable symbol definitions"))
+            return xcl_run_syms(s, arch, syms, tail(names), req, None, al_wrap((cnt + 1)))
+        elif al_eq(e, sym("bad")):
+            print(("CT-LEAF FAIL " + arch + " " + nm + ": symbol failed executable PT_LOAD/section validation"))
             return xcl_run_syms(s, arch, syms, tail(names), req, None, al_wrap((cnt + 1)))
         else:
             pol = (lambda p: ([2, 0] if (p is None) else p))(xcl_policy(arch, nm))

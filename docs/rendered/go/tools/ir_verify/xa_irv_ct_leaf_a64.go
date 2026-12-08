@@ -218,7 +218,7 @@ func xclA64Dpi(w int64) any {
 	k := xclAb(w, 23, 3)
 	s := (xclAb(w, 29, 1) == 1)
 	if (k < 2) {
-		return xclPub(4, xclAz(rd), -1, "adr")
+		return xclIns(4, 12, xclAz(rd), nil, []any{-2, -1, 0, 0, 0, 1}, -1, "adr")
 	} else if (k == 2) {
 		imm := alWrap(alShl(xclAb(w, 10, 12), func() any { if (xclAb(w, 22, 1) == 1) { return 12 }; return 0 }()))
 		sub := (xclAb(w, 30, 1) == 1)
