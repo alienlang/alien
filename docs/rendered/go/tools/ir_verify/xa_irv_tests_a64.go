@@ -359,21 +359,21 @@ func xavA64NegPrivCases() []any {
 		},
 		[]any{
 			"a64-neg-priv-hvc",
-			nil,
+			true,
 			xavA64Dump(
 				"xfn_a64n2",
 				[]any{[]any{alSym("lbl"), "xfn_a64n2"}, []any{alSym("hvc"), 0}, []any{alSym("ret")}},
 			),
-			"forbidden privileged/system instruction: hvc",
+			"forbidden privileged/system instruction under --strict-unpriv: hvc",
 		},
 		[]any{
 			"a64-neg-priv-smc",
-			nil,
+			true,
 			xavA64Dump(
 				"xfn_a64n3",
 				[]any{[]any{alSym("lbl"), "xfn_a64n3"}, []any{alSym("smc"), 0}, []any{alSym("ret")}},
 			),
-			"forbidden privileged/system instruction: smc",
+			"forbidden privileged/system instruction under --strict-unpriv: smc",
 		},
 		[]any{
 			"a64-neg-priv-msr-tpidr",
@@ -442,6 +442,45 @@ func xavA64NegPrivCases() []any {
 				},
 			),
 			"unvalidated indirect call blr x0",
+		},
+		[]any{
+			"a64-neg-d4a-mrs-disallowed-sysreg",
+			nil,
+			xavA64Dump(
+				"xfn_a64n11",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64n11"},
+					[]any{alSym("mrs-sysreg"), 0, 16512},
+					[]any{alSym("ret")},
+				},
+			),
+			"disallowed mrs-sysreg encoding: 16512",
+		},
+		[]any{
+			"a64-neg-d4a-msr-readonly-sysreg",
+			nil,
+			xavA64Dump(
+				"xfn_a64n12",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64n12"},
+					[]any{alSym("msr-sysreg"), 0, 22816},
+					[]any{alSym("ret")},
+				},
+			),
+			"disallowed msr-sysreg encoding: 22816",
+		},
+		[]any{
+			"a64-neg-d4a-msr-from-x28",
+			nil,
+			xavA64Dump(
+				"xfn_a64n13",
+				[]any{
+					[]any{alSym("lbl"), "xfn_a64n13"},
+					[]any{alSym("msr-sysreg"), 28, 24345},
+					[]any{alSym("ret")},
+				},
+			),
+			"forbidden msr-sysreg from x28",
 		},
 	}
 }
@@ -1168,12 +1207,12 @@ func xavA64NegHardeningCases() []any {
 		},
 		[]any{
 			"a64-neg-m3-dc-civac",
-			nil,
+			true,
 			xavA64Dump(
 				"xfn_a64m3g",
 				[]any{[]any{alSym("lbl"), "xfn_a64m3g"}, []any{alSym("dc-civac"), 0}, []any{alSym("ret")}},
 			),
-			"forbidden privileged/system instruction: dc-civac",
+			"forbidden privileged/system instruction under --strict-unpriv: dc-civac",
 		},
 		[]any{
 			"a64-neg-m3-mrs-cntvct",

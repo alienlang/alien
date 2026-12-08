@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 145 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -4046,5 +4046,132 @@ func xaBeX64Tier2DumpEvData(afn any, ninsts any, xcmdata any) any {
 // Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts`.
 func xaBeX64Tier2DumpEv(afn any, ninsts any) any {
 	return xaBeX64Tier2DumpEvTgtData(afn, ninsts, xaAirRaTargetX64(), nil)
+}
+
+// Resolves the `i`-th destination `xloc` of a multi-dst `l.isa` instruction.
+// local
+func xaBeX64IsaDstXloc(dsts any, i any, locMap any, vmap any, fr any) any {
+	return xaBeX64VregLoc(xaAirVDstName(nth(i, dsts)), locMap, vmap, fr)
+}
+
+// Lowers x86-64 port I/O (`in8/16/32`, `out8/16/32`) and MSR (`rdmsr`, `wrmsr`) `l.isa` ops.
+// local
+func xaBeX64LowerIsaIo(kind any, dsts any, args any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	if (alEqual(kind, "x64-in8") || alEqual(kind, "x64-in16") || alEqual(kind, "x64-in32")) {
+		d0 := xaBeX64IsaDstXloc(dsts, 0, locMap, vmap, fr)
+		op := func() any {
+			if alEqual(kind, "x64-in8") {
+				return 227
+			} else if alEqual(kind, "x64-in16") {
+				return 228
+			} else {
+				return 229
+			}
+		}()
+		s1 := xaBeX64LoadOpGpr(nth(0, args), 2, locMap, vmap, fr, nil, dataMap, st)
+		s2 := func() any { if (op == 229) { return s1 }; return xaBeX64Emit([]any{163, 0, 0}, s1) }()
+		__th_1 := s2
+		__th_2 := xaBeX64Emit([]any{op}, __th_1)
+		return xaBeX64StoreGpr(d0, 0, __th_2)
+	} else if (alEqual(kind, "x64-out8") || alEqual(kind, "x64-out16") || alEqual(kind, "x64-out32")) {
+		op := func() any {
+			if alEqual(kind, "x64-out8") {
+				return 230
+			} else if alEqual(kind, "x64-out16") {
+				return 231
+			} else {
+				return 232
+			}
+		}()
+		__th_1 := st
+		__th_2 := xaBeX64LoadOpGpr(nth(1, args), 11, locMap, vmap, fr, nil, dataMap, __th_1)
+		__th_3 := xaBeX64LoadOpGpr(nth(0, args), 2, locMap, vmap, fr, nil, dataMap, __th_2)
+		__th_4 := xaBeX64Emit([]any{1, 0, 11}, __th_3)
+		return xaBeX64Emit([]any{op}, __th_4)
+	} else if alEqual(kind, "x64-rdmsr") {
+		d0 := xaBeX64IsaDstXloc(dsts, 0, locMap, vmap, fr)
+		__th_1 := st
+		__th_2 := xaBeX64LoadOpGpr(nth(0, args), 1, locMap, vmap, fr, nil, dataMap, __th_1)
+		__th_3 := xaBeX64Emit([]any{233}, __th_2)
+		__th_4 := xaBeX64Emit([]any{34, 2, 32}, __th_3)
+		__th_5 := xaBeX64Emit([]any{25, 0, 2}, __th_4)
+		return xaBeX64StoreGpr(d0, 0, __th_5)
+	} else {
+		__th_1 := st
+		__th_2 := xaBeX64LoadOpGpr(nth(1, args), 11, locMap, vmap, fr, nil, dataMap, __th_1)
+		__th_3 := xaBeX64LoadOpGpr(nth(0, args), 1, locMap, vmap, fr, nil, dataMap, __th_2)
+		__th_4 := xaBeX64Emit([]any{1, 0, 11}, __th_3)
+		__th_5 := xaBeX64Emit([]any{1, 2, 11}, __th_4)
+		__th_6 := xaBeX64Emit([]any{35, 2, 32}, __th_5)
+		return xaBeX64Emit([]any{234}, __th_6)
+	}
+}
+
+// Lowers privileged & ISA x86-64 `l.isa` instructions (`in/out`, `rdmsr/wrmsr`, `cpuid`, `rdtsc`, `rdrand/rdseed`, `hlt`);
+// fails closed on any non-x86-64 or unknown ISA kind.
+func xaBeX64LowerIsa(ins any, dsts any, args any, locMap any, vmap any, fr any, dataMap any, st any) any {
+	ka := xaAirVGetAttr(xaAirInstAttrs(ins), "isa")
+	kind := func() any { if ((!(ka == nil)) && stringp(alTail(ka))) { return alTail(ka) }; return "" }()
+	if (alEqual(kind, "x64-in8") ||
+		alEqual(kind, "x64-in16") ||
+		alEqual(kind, "x64-in32") ||
+		alEqual(kind, "x64-out8") ||
+		alEqual(kind, "x64-out16") ||
+		alEqual(kind, "x64-out32") ||
+		alEqual(kind, "x64-rdmsr") ||
+		alEqual(kind, "x64-wrmsr")) {
+		return xaBeX64LowerIsaIo(kind, dsts, args, locMap, vmap, fr, dataMap, st)
+	} else if alEqual(kind, "x64-rdtsc") {
+		d0 := xaBeX64IsaDstXloc(dsts, 0, locMap, vmap, fr)
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{68}, __th_1)
+		__th_3 := xaBeX64Emit([]any{34, 2, 32}, __th_2)
+		__th_4 := xaBeX64Emit([]any{25, 0, 2}, __th_3)
+		return xaBeX64StoreGpr(d0, 0, __th_4)
+	} else if (alEqual(kind, "x64-rdrand") || alEqual(kind, "x64-rdseed")) {
+		d0 := xaBeX64IsaDstXloc(dsts, 0, locMap, vmap, fr)
+		d1 := xaBeX64IsaDstXloc(dsts, 1, locMap, vmap, fr)
+		op := func() any { if alEqual(kind, "x64-rdrand") { return 235 }; return 236 }()
+		__th_1 := st
+		__th_2 := xaBeX64Emit([]any{op, 0}, __th_1)
+		__th_3 := xaBeX64Emit([]any{140, "b", 2}, __th_2)
+		__th_4 := xaBeX64Emit([]any{141, 2}, __th_3)
+		__th_5 := xaBeX64Emit([]any{1, 11, 2}, __th_4)
+		__th_6 := xaBeX64Emit([]any{61, 11}, __th_5)
+		__th_7 := xaBeX64Emit([]any{26, 0, 11}, __th_6)
+		__th_8 := xaBeX64Emit([]any{1, 11, 2}, __th_7)
+		__th_9 := xaBeX64StoreGpr(d0, 0, __th_8)
+		return xaBeX64StoreGpr(d1, 11, __th_9)
+	} else if alEqual(kind, "x64-cpuid") {
+		d0 := xaBeX64IsaDstXloc(dsts, 0, locMap, vmap, fr)
+		d1 := xaBeX64IsaDstXloc(dsts, 1, locMap, vmap, fr)
+		d2 := xaBeX64IsaDstXloc(dsts, 2, locMap, vmap, fr)
+		d3 := xaBeX64IsaDstXloc(dsts, 3, locMap, vmap, fr)
+		t0 := xaBeX64FrTmp0(fr)
+		t1 := xaBeX64FrTmp1(fr)
+		t2 := xaBeX64FrTmp2(fr)
+		__th_1 := st
+		__th_2 := xaBeX64LoadOpGpr(nth(1, args), 11, locMap, vmap, fr, nil, dataMap, __th_1)
+		__th_3 := xaBeX64LoadOpGpr(nth(0, args), 0, locMap, vmap, fr, nil, dataMap, __th_2)
+		__th_4 := xaBeX64Emit([]any{1, 1, 11}, __th_3)
+		__th_5 := xaBeX64Emit([]any{3, 5, t0, 3}, __th_4)
+		__th_6 := xaBeX64Emit([]any{103}, __th_5)
+		__th_7 := xaBeX64Emit([]any{1, 11, 3}, __th_6)
+		__th_8 := xaBeX64Emit([]any{2, 3, 5, t0}, __th_7)
+		__th_9 := xaBeX64Emit([]any{3, 5, t2, 11}, __th_8)
+		__th_10 := xaBeX64Emit([]any{3, 5, t0, 1}, __th_9)
+		__th_11 := xaBeX64Emit([]any{3, 5, t1, 2}, __th_10)
+		__th_12 := xaBeX64StoreGpr(d0, 0, __th_11)
+		__th_13 := xaBeX64Emit([]any{2, 11, 5, t2}, __th_12)
+		__th_14 := xaBeX64StoreGpr(d1, 11, __th_13)
+		__th_15 := xaBeX64Emit([]any{2, 11, 5, t0}, __th_14)
+		__th_16 := xaBeX64StoreGpr(d2, 11, __th_15)
+		__th_17 := xaBeX64Emit([]any{2, 11, 5, t1}, __th_16)
+		return xaBeX64StoreGpr(d3, 11, __th_17)
+	} else if alEqual(kind, "x64-hlt") {
+		return xaBeX64Emit([]any{237}, st)
+	} else {
+		panic(alCat("xa_be_x64: unsupported or wrong-arch l.isa kind: ", kind))
+	}
 }
 

@@ -1670,6 +1670,17 @@
             (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(2 nil nil nil 0) 0 0 nil nil))
                   (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil nil))))
               (xa-air-ra-mk-minst opstr uses defs '("x0" "x1" "x2" "x3" "x4" "x5" "x8") 0)))
+           ((and (fx= c2 105) (equal opstr "l.isa"))
+            (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
+                   (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
+                   (clobbers
+                     (cond
+                       ((or (equal kind "a64-hvc0") (equal kind "a64-smc0")) (cons "flags" all-caller-clobs))
+                       ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs")) '("flags"))
+                       (t nil)))
+                   (uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
+                   (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
+              (xa-air-ra-mk-minst opstr uses defs clobbers 0)))
            (t
             (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
                   (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
