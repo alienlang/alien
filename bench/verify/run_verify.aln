@@ -3582,7 +3582,8 @@
          (rv-os-net-access-roots))
     (vec "OsNetAccessSafety" 'proof "bench/verify/os/OsNetAccessSafety.lean" nil nil)
     (vec "OsNetAccessObligations" 'proof "bench/verify/os/OsNetAccessObligations.lean" nil nil)
-    (vec "AlienOsNetCert" 'proof "bench/verify/os/AlienOsNetCert.lean" nil nil)))
+    (vec "AlienOsNetCert" 'proof "bench/verify/os/AlienOsNetCert.lean" nil nil)
+    (vec "OsNetAccessBridge" 'proof "bench/verify/os/OsNetAccessBridge.lean" nil nil)))
 
 ;; alien-lean roots of OsDevAccessExtracted: the 28 pure HW-HAL Proven Device Access decision roots in
 ;; lib/os_dev_access.aln (the whole module is pure, so it is extracted without slicing).
@@ -8625,6 +8626,43 @@
           "manifest_alienpic_public_https_443" "manifest_browser_public_only" "manifest_counter_udp_lan_only"
           "manifest_no_untrusted_boot_rows" "manifest_alienpic_flow_witness" "manifest_counter_udp_witness")))
 
+;; Required qualified theorem name for OsNetAccessBridge.lean (N17, design Section 3.4).
+(def rv-aliennet-bridge-required ()
+  (rv-prefix-names "OsNetAccessBridge." (list "N17_prov_rule_matches_os_access")))
+
+;; Exact whitespace-normalized declaration statement of N17 (design Section 3.4).
+(def rv-n17-expected-stmt ()
+  (cat "(hwm fhwm sinks s : Int) "
+       "(hhwm : 0 <= hwm /\\ hwm <= 4) "
+       "(hfhwm : 0 <= fhwm /\\ fhwm <= 4) "
+       "(hsinks : 0 <= sinks /\\ sinks <= 63) "
+       "(hs : s = 8 \\/ s = 16) : "
+       "OsAccessExtracted.os_acc_egress_allowed_core_typed "
+       "1 1 1 1 1 1 1 1 1 1 1 1 63 hwm fhwm sinks s 1 0 = "
+       "OsNetAccessExtracted.os_net_access_os_net_prov_ok_typed "
+       "hwm fhwm sinks s"))
+
+;; Extracts the whitespace-normalized statement of `theorem <name> <stmt> :=` from comment-stripped Lean text.
+(def rv-extract-thm-stmt (raw name)
+  (let* ((code (rv-strip-lean-comments-and-strings raw))
+         (norm (string-join (s/split-ws code) " "))
+         (key (cat "theorem " name " "))
+         (i (s/index-of norm key)))
+    (if (fx< i 0)
+      nil
+      (let* ((rest (sub norm (fx+ i (len key)) (len norm)))
+             (j (s/index-of rest ":=")))
+        (if (fx< j 0) nil (s/trim (sub rest 0 j)))))))
+
+;; Verifies pinned proposition statements for proof files whose theorem statement is frozen (N17).
+(def rv-check-pinned-statements (raw label)
+  (if (not (equal label "OsNetAccessBridge.lean"))
+    (cons 'ok nil)
+    (let ((act (rv-extract-thm-stmt raw "N17_prov_rule_matches_os_access")))
+      (if (and (stringp act) (equal act (rv-n17-expected-stmt)))
+        (cons 'ok nil)
+        (cons 'err (cat label ": N17_prov_rule_matches_os_access statement does not match frozen Section 3.4 proposition"))))))
+
 ;; Stable N19 clause ids (first column of bench/verify/os/n19_clauses.txt, Appendix A.7 right column).
 (def rv-aliennet-n19-clause-ids ()
   (list "N19_chain_alive_h0" "N19_chain_alive_h1" "N19_chain_alive_h2" "N19_chain_alive_h3" "N19_chain_alive_h4"
@@ -8672,6 +8710,7 @@
     ((equal label "OsNetAccessSafety.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
     ((equal label "OsNetAccessObligations.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted" "OsNetAccessSafety"))
     ((equal label "AlienOsNetCert.lean") (list "Init" "AlienPrelude" "OsNetAccessExtracted"))
+    ((equal label "OsNetAccessBridge.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsNetAccessExtracted"))
     (t nil)))
 
 ;; The proof family named in an import-allowlist rejection (AlienOS boot, HW-HAL, AlienOS desktop, AlienNet or AlienFS).
@@ -8730,6 +8769,7 @@
      (rv-prefix-names "OsNetAccessSafety." (append (rv-aliennet-safety-stems) (rv-aliennet-safety-parts))))
     ((equal label "OsNetAccessObligations.lean") (rv-aliennet-obligations-required))
     ((equal label "AlienOsNetCert.lean") (rv-aliennet-cert-required))
+    ((equal label "OsNetAccessBridge.lean") (rv-aliennet-bridge-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
@@ -8896,8 +8936,9 @@
                      (t (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2)))))))
               (rq (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
               (mi (if (eq (car rq) 'ok) (rv-check-module-imports raw label) rq))
+              (ps (if (eq (car mi) 'ok) (rv-check-pinned-statements raw label) mi))
               (fresh (cond
-                       ((not (eq (car mi) 'ok)) mi)
+                       ((not (eq (car ps) 'ok)) ps)
                        ((rv-crypto-generated-p (at entry 1)) (rv-crypto-regen-check root entry raw snap-dir))
                        (t (cons 'ok nil)))))
          (if (not (eq (car fresh) 'ok))
@@ -9068,7 +9109,8 @@
                         (rv-check-audit-coverage (cdr g) label (not (null (at (cdr g) 2))))
                         g))
                  (rq0 (if (eq (car cov) 'ok) (rv-check-required-theorems (at (cdr g) 0) label) cov))
-                 (rq (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0)))
+                 (rq1 (if (eq (car rq0) 'ok) (rv-check-module-imports raw label) rq0))
+                 (rq (if (eq (car rq1) 'ok) (rv-check-pinned-statements raw label) rq1)))
             (cond
               ((not (eq (car rq) 'ok))
                (progn (print-err (cat "[REJECT] " (cdr rq))) 1))

@@ -1265,18 +1265,22 @@ test-os-desktop: build/alien-compiler build/alien build/alien-lean build/alien-r
 	build/alien-run --lib-dir lib tests/run_os_ui_access_test.aln
 
 # Verify the AlienNet decision-kernel Lean 4 proofs (bench/verify/os/{OsNetAccessExtracted,OsNetAccessSafety,
-# OsNetAccessObligations,AlienOsNetCert}.lean: 0-drift re-extraction from lib/os_net_access.aln, byte-exact
-# certificate freshness, lean -DwarningAsError=true, 100% #print axioms, mutation tests, plus the runtime kernel,
-# URL, AOSN1 codec/validator, and golden-vector checks). FAILS, exit 1, if lean is missing from PATH.
+# OsNetAccessObligations,AlienOsNetCert,OsNetAccessBridge}.lean: 0-drift re-extraction from lib/os_net_access.aln,
+# byte-exact certificate freshness, N17 AlienFS provenance bridge, lean -DwarningAsError=true, 100% #print axioms,
+# mutation tests, plus the runtime kernel, URL, AOSN1, ABI, L2/L3/UDP, and DNS checks). FAILS, exit 1, if lean is missing.
 verify-aliennet: build/alien-compiler build/alien build/alien-lean build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
 	command -v lean >/dev/null 2>&1 || { echo "ERROR: lean not found in PATH" >&2; exit 1; }; \
-	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean
+	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln --require-lean; \
+	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln
 
-# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1 codec/validator, golden vectors.
+# Run the AlienNet runtime checks only (no Lean): kernel roots, URL grammar, AOSN1, ABI, L2/L3/UDP, and DNS.
 test-aliennet: build/alien-compiler build/alien build/alien-run
 	@set -eu; $(SCRIPT_CACHE_SH); PATH="$(TOOL_PATH)"; \
-	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln
+	build/alien-run --lib-dir lib tests/run_os_net_access_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_l2l3_test.aln; \
+	build/alien-run --lib-dir lib tests/run_aliennet_dns_test.aln
 
 # Run the HW-HAL core API suites (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 3 and 11): the strict pure build of
 # lib/os_hal_types.aln, the os_hal_types/os_hal_core unit and adversarial suite, and the modularity suite
