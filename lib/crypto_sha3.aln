@@ -128,12 +128,15 @@
 
   ;; SHAKE (rate 168 = SHAKE128, 136 = SHAKE256) of four equal-length messages, outlen bytes each, in one 4-lane
   ;; sponge pass. The result holds stream j at [j outlen, (j + 1) outlen), then the four final sponge states; read it
-  ;; with x4-out and x4-xof. Unequal message lengths raise.
+  ;; with x4-out and x4-xof. Non-SHAKE rates or unequal message lengths raise.
   (def shake-x4 ((m0 str) (m1 str) (m2 str) (m3 str) (rate i64) (outlen i64)) -> str
     (let ((n (len m0)))
-      (if (and (fx= (len m1) n) (fx= (len m2) n) (fx= (len m3) n))
-        (bytes-keccak-xof4x (cat m0 m1 m2 m3) rate 31 outlen)
-        (error "sha3: shake-x4 messages must have equal lengths"))))
+      (cond
+        ((not (or (fx= rate 136) (fx= rate 168)))
+         (error "sha3: shake-x4 rate must be 136 (SHAKE256) or 168 (SHAKE128)"))
+        ((not (and (fx= (len m1) n) (fx= (len m2) n) (fx= (len m3) n)))
+         (error "sha3: shake-x4 messages must have equal lengths"))
+        (t (bytes-keccak-xof4x (cat m0 m1 m2 m3) rate 31 outlen)))))
 
   ;; Output stream j (0..3) of a shake-x4 result r made with outlen bytes per stream.
   (def x4-out ((r str) (j i64) (outlen i64)) -> str
@@ -142,5 +145,11 @@
   ;; Continue stream j of a shake-x4 result whose outlen is a whole number of rate blocks: the next squeeze returns
   ;; the block right after the outlen bytes already emitted (bit-identical to squeezing the scalar XOF further).
   (def x4-xof ((r str) (j i64) (outlen i64) (rate i64)) -> Xof
-    (let ((o (fx+ (fx* 4 outlen) (fx* 200 j))))
-      (make-xof (sub r o (fx+ o 200)) rate nil ""))))
+    (cond
+      ((not (or (fx= rate 136) (fx= rate 168)))
+       (error "sha3: x4-xof rate must be 136 (SHAKE256) or 168 (SHAKE128)"))
+      ((or (fx< outlen 0) (not (fx= (fxmod outlen rate) 0)))
+       (error "sha3: x4-xof requires non-negative block-aligned outlen"))
+      (t
+       (let ((o (fx+ (fx* 4 outlen) (fx* 200 j))))
+         (make-xof (sub r o (fx+ o 200)) rate (fx= outlen 0) ""))))))
