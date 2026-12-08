@@ -841,25 +841,27 @@ function acr_tls_crypto__pssDbPrefixOk(db, i, one) {
   }
 }
 
-/** Recover a fixed-width RSA encoded message after checking signature range. */
+/** Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front. */
 // local
 /** @param {string} modulus @param {bigint} exponent @param {string} signature @returns {(string | null)} */
 function acr_tls_crypto__rsaRecover(modulus, exponent, signature) {
-  const n = al_int(acr_tls_crypto__beToDecimalLoop(modulus, 0n, "0"));
-  const s = al_int(acr_tls_crypto__beToDecimalLoop(signature, 0n, "0"));
   const k = al_len(modulus);
   if (((k < 256n) ||
     (k > 512n) ||
     (!(al_len(signature) === k)) ||
     (exponent <= 1n) ||
     ((exponent & 1n) === 0n) ||
-    (s >= n) ||
-    (n === 0n) ||
-    (al_mod(n, 2n) === 0n) ||
-    (!((al_at(modulus, 0n) & 128n) === 128n)))) {
+    (!((al_at(modulus, 0n) & 128n) === 128n)) ||
+    ((al_at(modulus, al_wrap((k - 1n))) & 1n) === 0n))) {
     return null;
   } else {
-    return acr_tls_crypto__intStringToBeLoop(acr_tls_crypto__modPowLoop(al_str(al_mod(s, n)), al_str(exponent), al_str(n), "1"), k, null);
+    const n = al_int(acr_tls_crypto__beToDecimalLoop(modulus, 0n, "0"));
+    const s = al_int(acr_tls_crypto__beToDecimalLoop(signature, 0n, "0"));
+    if (((s >= n) || (n === 0n))) {
+      return null;
+    } else {
+      return acr_tls_crypto__intStringToBeLoop(acr_tls_crypto__modPowLoop(al_str(s), al_str(exponent), al_str(n), "1"), k, null);
+    }
   }
 }
 

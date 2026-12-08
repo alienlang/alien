@@ -695,24 +695,26 @@ pss_db_prefix_ok(Db, I, One) ->
         end
     end.
 
-%% Recover a fixed-width RSA encoded message after checking signature range.
+%% Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front.
 % local
 % -spec rsa_recover(string(), integer(), string()) -> string() | nil.
 rsa_recover(Modulus, Exponent, Signature) ->
-    N = al_int(be_to_decimal_loop(Modulus, 0, "0")),
-    S = al_int(be_to_decimal_loop(Signature, 0, "0")),
     K = al_len(Modulus),
     case ((K < 256) orelse
         (K > 512) orelse
         (not (al_len(Signature) =:= K)) orelse
         (Exponent =< 1) orelse
         ((Exponent band 1) =:= 0) orelse
-        (S >= N) orelse
-        (N == 0) orelse
-        (al_mod(N, 2) == 0) orelse
-        (not ((al_at(Modulus, 0) band 128) =:= 128))) of
+        (not ((al_at(Modulus, 0) band 128) =:= 128)) orelse
+        ((al_at(Modulus, al_wrap((K - 1))) band 1) =:= 0)) of
         true -> nil;
-        false -> int_string_to_be_loop(mod_pow_loop(al_str(al_mod(S, N)), al_str(Exponent), al_str(N), "1"), K, nil)
+        false ->
+            N = al_int(be_to_decimal_loop(Modulus, 0, "0")),
+            S = al_int(be_to_decimal_loop(Signature, 0, "0")),
+            case ((S >= N) orelse (N == 0)) of
+                true -> nil;
+                false -> int_string_to_be_loop(mod_pow_loop(al_str(S), al_str(Exponent), al_str(N), "1"), K, nil)
+            end
     end.
 
 %% Verify RSA-PSS-SHA256 with MGF1-SHA256 and the TLS-required 32-byte salt.
