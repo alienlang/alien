@@ -172,7 +172,7 @@
          (if (or (fx< u 0) (fx> u 1000000) (fx> (fx- (xcl-sphi bv) (xcl-splo bv)) 1000000)) (vec 1 0 0)
            (vec 0 (fx+ (xcl-splo bv) d) (fx+ (fx+ (xcl-sphi bv) d) (fx* u (at mem 5)))))))
       ((fx= bv 4) (vec 1 0 0))
-      ((and (fx= bv 3) (fx< x 0)) (vec 2 d d))
+      ((or (fx= bv 3) (fx= xv 3)) (vec 2 d d))
       (t (vec 3 0 0)))))
 
 ;; Join of cells c..ce starting from acc.
@@ -328,19 +328,20 @@
 (def xcl-add2-v ((a i64) (b i64)) -> i64
   (cond
     ((or (fx= a 2) (fx= b 2)) 2)
+    ((or (fx= a 3) (fx= b 3)) 3)
     ((and (fx= (xcl-k a) 5) (fx>= (xcl-ub b) 0)) (xcl-spv (xcl-splo a) (fx+ (xcl-sphi a) (xcl-ub b))))
     ((and (fx= (xcl-k b) 5) (fx>= (xcl-ub a) 0)) (xcl-spv (xcl-splo b) (fx+ (xcl-sphi b) (xcl-ub a))))
     ((and (fx>= (xcl-ub a) 0) (fx>= (xcl-ub b) 0)) (xcl-pv (fx+ (xcl-ub a) (xcl-ub b))))
     (t (xcl-norm (xcl-join a b)))))
 
-;; Value of `lea` of mem.
+;; Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
 (def xcl-lea-v (st mem) -> i64
   (let* ((b (at mem 0)) (x (at mem 1)) (d (at mem 2))
          (bv (if (fx>= b 0) (xcl-rv st b) 1))
          (xv (if (fx>= x 0) (xcl-rv st x) (xcl-pv 0))))
     (cond
       ((or (fx= bv 2) (fx= xv 2)) 2)
-      ((fx= b -2) 1)
+      ((or (fx= b -2) (fx= bv 3) (fx= xv 3)) 3)
       ((and (fx= (xcl-k bv) 5) (fx>= (xcl-ub xv) 0))
        (xcl-spv (fx+ (xcl-splo bv) d) (fx+ (fx+ (xcl-sphi bv) d) (fx* (xcl-ub xv) (at mem 5)))))
       (t (xcl-norm (xcl-join bv xv))))))
@@ -1235,7 +1236,8 @@
 (def xcl-find-symtab ((s str) (shoff i64) (i i64) (n i64)) -> i64
   (cond ((fx>= i n) -1) ((fx= (at (xcl-shdr s shoff i) 0) 2) i) (t (xcl-find-symtab s shoff (fx+ i 1) n))))
 
-;; Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+;; Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff
+;; with no other PT_LOAD overlapping any 4 KiB loader page intersecting [va, va + sz).
 (def xcl-ptload-ok ((s str) (phoff i64) (phent i64) (phnum i64) (i i64) (va i64) (sz i64) (foff i64) (hits i64)) -> bool
   (if (fx>= i phnum)
     (fx= hits 1)
@@ -1250,18 +1252,23 @@
                (pmsz (bytes-u64-at s (fx+ p 40)))
                (end (fx+ va sz))
                (pve (fx+ pv pmsz))
-               (pfe (fx+ po pfsz)))
+               (pfe (fx+ po pfsz))
+               (va-pg (fxand va -4096))
+               (end-pg (fxand (fx+ end 4095) -4096))
+               (pv-pg (fxand pv -4096))
+               (pve-pg (fxand (fx+ pve 4095) -4096)))
           (cond
-            ((or (fx< po 0) (fx< pv 0) (fx< pfsz 0) (fx< pmsz 0) (fx> pfsz pmsz) (fx< pve pv) (fx< pfe po) (fx> pfe (len s)))
+            ((or (fx< po 0) (fx< pv 0) (fx< pfsz 0) (fx< pmsz 0) (fx> pfsz pmsz) (fx< pve pv) (fx< pfe po) (fx> pfe (len s))
+                 (fx< va 0) (fx< end va) (fx< end-pg va-pg) (fx< pve-pg pv-pg))
              nil)
-            ((or (fx<= end pv) (fx>= va pve))
+            ((or (fx<= end-pg pv-pg) (fx>= va-pg pve-pg))
              (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff hits))
             ((and (not (fx= (fxand pf 1) 0)) (fx>= va 0) (fx>= end va)
                   (fx>= va pv) (fx<= end (fx+ pv pfsz)) (fx= (fx+ po (fx- va pv)) foff))
              (xcl-ptload-ok s phoff phent phnum (fx+ i 1) va sz foff (fx+ hits 1)))
             (t nil)))))))
 
-;; Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
+;; Collect executable STT_FUNC symbols: map name -> (vec file-offset address size), or 'dup if distinct ranges share a name.
 (def xcl-syms ((s str) (shoff i64) (shnum i64) (so i64) (stro i64) (phoff i64) (phent i64) (phnum i64) (i i64) (n i64) acc)
   (if (fx>= i n) acc
     (let* ((e (fx+ so (fx* i 24))) (shndx (bytes-u16-at s (fx+ e 6))) (val (bytes-u64-at s (fx+ e 8))) (sz (bytes-u64-at s (fx+ e 16)))
@@ -1270,9 +1277,13 @@
            (foff (if ok (fx+ (at sh 3) (fx- val (at sh 2))) 0))
            (good (and ok (not (fx= (fxand (at sh 1) 4) 0)) (fx> sz 0) (fx>= val (at sh 2)) (fx<= (fx+ val sz) (fx+ (at sh 2) (at sh 4)))
                       (fx<= (fx+ foff sz) (len s))
-                      (or (fx= phnum 0) (xcl-ptload-ok s phoff phent phnum 0 val sz foff 0)))))
+                      (or (fx= phnum 0) (xcl-ptload-ok s phoff phent phnum 0 val sz foff 0))))
+           (nm (if good (xcl-cstr s (fx+ stro (bytes-u32-at s e))) ""))
+           (rec (if good (vec foff val sz) nil))
+           (prev (if good (get acc nm) nil))
+           (next-v (if (or (null prev) (equal prev rec)) rec 'dup)))
       (xcl-syms s shoff shnum so stro phoff phent phnum (fx+ i 1) n
-        (if good (put acc (xcl-cstr s (fx+ stro (bytes-u32-at s e))) (vec foff val sz)) acc)))))
+        (if good (put acc nm next-v) acc)))))
 
 ;; Parse an ELF64 little-endian image: (vec arch syms) or an error string.
 (def xcl-elf ((s str))
@@ -1313,6 +1324,8 @@
       (cond
         ((null e) (if req (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol not found")) (xcl-run-syms s arch syms (cdr names) req nil cnt))
                     (xcl-run-syms s arch syms (cdr names) req ok cnt)))
+        ((eq e 'dup) (progn (print (cat "CT-LEAF FAIL " arch " " nm ": duplicate executable symbol definitions"))
+                       (xcl-run-syms s arch syms (cdr names) req nil (fx+ cnt 1))))
         (t (let* ((pol (let ((p (xcl-policy arch nm))) (if (null p) (vec 2 0) p)))
                   (r (xcl-audit s (at e 0) (at e 2) (at e 1) arch nm pol)))
              (xcl-run-syms s arch syms (cdr names) req (and (xcl-report arch nm r (at e 2)) ok) (fx+ cnt 1))))))))

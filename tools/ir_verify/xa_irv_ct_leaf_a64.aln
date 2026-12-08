@@ -229,7 +229,7 @@
        (xcl-bad 4 "fsqrt (variable latency)"))
       ((fx= (fxand w 2671643648) 236980224)
        (let ((o (xcl-ab w 12 5)))
-         (xcl-a4 (list rd) (if (or (fx= o 3) (and (member o '(18 20 22)) (fx= (xcl-ab w 30 1) 1))) (list rd rn) (list rn)) "simd 2-misc")))
+         (xcl-a4 (list rd) (if (or (fx= o 3) (fx= o 6) (and (member o '(18 20 22)) (fx= (xcl-ab w 30 1) 1))) (list rd rn) (list rn)) "simd 2-misc")))
       ((fx= (fxand w 2671643648) 238028800) (xcl-a4 (list rd) (list rn) "simd across"))
       ((fx= (fxand w 2682291200) 234882048) (xcl-a64-copy w rd rn))
       ((fx= (fxand w 3219162112) 771751936) (xcl-a4 (list rd) (list rn rm) "ext"))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 218 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 221 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -890,6 +890,39 @@ def xct_tc_load(c: XaiCfgMap, off: int, where: str):
         return (xct_viol(c, (where + ": read of thread-context value slot " + str(off) + " that no analyzed code writes (fail closed)")), xct_mk(None, 7, 0, None, True, None, None))
     else:
         return (c, xct_pub())
+
+# Width- and alignment-aware TCB load over every 8-byte aligned slot overlapping [off, off + w).
+# Exact aligned 8-byte loads return the slot verbatim; unaligned or sub-word loads join all overlapped slots
+# and strip exact bit-level facts so overlapping writes to adjacent aligned slots cannot be laundered.
+def xct_tc_load_span_loop(c: XaiCfgMap, slots: list[Any], where: str, acc):
+    if (slots is None):
+        return (c, acc)
+    else:
+        c1, v = xct_tc_load(c, head(slots), where)
+        return xct_tc_load_span_loop(c1, tail(slots), where, (v if (acc is None) else xct_join(acc, v)))
+
+def xct_tc_load_span(c: XaiCfgMap, off: int, w: int, where: str):
+    if (al_num_eq((off & 7), 0) and al_num_eq(w, 8)):
+        return xct_tc_load(c, off, where)
+    else:
+        c1, v = xct_tc_load_span_loop(c, xcb_span(off, w), where, None)
+        return (c1, xct_mk(xct_s(v), 0, 0, None, al_bool((w <= 4)), None, None))
+
+# True when any TCB slot in "gs", the "tcb" region, or sticky "unkst" carries secret taint.
+def xct_tc_any_secret_p(c: XaiCfgMap) -> bool:
+    r = c.get("store").get("tcb")
+    gs = c.get("gs")
+    return al_or(
+        c.get("unkst"),
+        lambda: (
+            True
+            if ((not (r is None)) and (not (al_or(al_at(r, 0), lambda: al_at(r, 1)) is None)))
+            else xav_list_any_p(
+                (lambda k: (lambda v: (al_bool((not (v is None))) and al_bool((not (xct_s(v) is None)))))(gs.get(k))),
+                map_keys(gs)
+            )
+        )
+    )
 
 # True for a rip-relative / literal-pool value cell of an immutable constant: a quoted literal (xq_*), an
 # interned symbol (xsym_*), a BigInt literal (xbig_*) or the runtime's frozen empty-string root (rt_val_empty_str).
@@ -2475,7 +2508,9 @@ def xct_eval_inst(c: XaiCfgMap, ins) -> XaiCfgMap:
         return xct_eval_alloc(c_2, op, dst, args)
     elif al_truthy(xct_float_op_p(op)):
         return xct_eval_float(c_2, op, dsts, args)
-    elif (al_equal(op, "l.tc.load") or al_equal(op, "l.cycles") or al_equal(op, "l.cpu.has")):
+    elif al_equal(op, "l.tc.load"):
+        return xct_def_dsts(c_2, dsts, (xct_top() if al_truthy(c_2.get("unkst")) else xct_pub()))
+    elif (al_equal(op, "l.cycles") or al_equal(op, "l.cpu.has")):
         return xct_def_dsts(c_2, dsts, xct_pub())
     elif (al_equal(op, "l.fence") or al_equal(op, "l.spin-hint")):
         return c_2
@@ -2521,10 +2556,10 @@ def xct_eval_multi(c: XaiCfgMap, op: str, dsts: list[Any], args: list[Any]):
     else:
         return xct_def_dsts(c, dsts, xct_data(avs))
 
-# A secret store into the thread control block would make later runtime decisions secret: fail closed.
+# A secret store (or pointer to secret data) into the thread control block would make later runtime decisions secret: fail closed.
 def xct_eval_tcstore(c: XaiCfgMap, args: list[Any]):
     v = xct_opnd(c, xct_last(args))
-    if ((not (v is None)) and al_truthy(xct_s(v))):
+    if ((not (v is None)) and al_truthy(xct_store_taint(c, v))):
         return xct_viol(c, (xct_where(c) + ": secret store into the thread control block"))
     else:
         return c

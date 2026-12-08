@@ -477,7 +477,7 @@ func xclEa(st any, mem any) any {
 		}
 	} else if (bv == 4) {
 		return []any{1, 0, 0}
-	} else if ((bv == 3) && (x < 0)) {
+	} else if ((bv == 3) || (xv == 3)) {
 		return []any{2, d, d}
 	} else {
 		return []any{3, 0, 0}
@@ -765,6 +765,8 @@ func xclAddiV(v int64, imm int64) int64 {
 func xclAdd2V(a int64, b int64) int64 {
 	if ((a == 2) || (b == 2)) {
 		return 2
+	} else if ((a == 3) || (b == 3)) {
+		return 3
 	} else if ((xclK(a) == 5) && (xclUb(b) >= 0)) {
 		return xclSpv(xclSplo(a), alWrap((xclSphi(a) + xclUb(b))))
 	} else if ((xclK(b) == 5) && (xclUb(a) >= 0)) {
@@ -776,7 +778,7 @@ func xclAdd2V(a int64, b int64) int64 {
 	}
 }
 
-// Value of `lea` of mem.
+// Value of `lea` of mem (preserves context/RIP-relative global provenance 3 so secrets cannot be stored through it).
 func xclLeaV(st any, mem any) int64 {
 	b := alAt(mem, 0)
 	x := alAt(mem, 1)
@@ -785,8 +787,8 @@ func xclLeaV(st any, mem any) int64 {
 	xv := func() any { if (x >= 0) { return xclRv(st, x) }; return xclPv(0) }()
 	if ((bv == 2) || (xv == 2)) {
 		return 2
-	} else if (b == -2) {
-		return 1
+	} else if ((b == -2) || (bv == 3) || (xv == 3)) {
+		return 3
 	} else if ((xclK(bv) == 5) && (xclUb(xv) >= 0)) {
 		return xclSpv(
 			alWrap((xclSplo(bv) + d)),
@@ -3055,7 +3057,8 @@ func xclFindSymtab(s string, shoff int64, i int64, n int64) int64 {
 	}
 }
 
-// Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff.
+// Verify that virtual range [va, va + sz) maps uniquely into one executable file-backed PT_LOAD at file offset foff
+// with no other PT_LOAD overlapping any 4 KiB loader page intersecting [va, va + sz).
 func xclPtloadOk(s string, phoff int64, phent int64, phnum int64, i int64, va int64, sz int64, foff int64, hits int64) bool {
 	if (i >= phnum) {
 		return (hits == 1)
@@ -3073,6 +3076,10 @@ func xclPtloadOk(s string, phoff int64, phent int64, phnum int64, i int64, va in
 			end := alWrap((va + sz))
 			pve := alWrap((pv + pmsz))
 			pfe := alWrap((po + pfsz))
+			vaPg := (va & -4096)
+			endPg := (alWrap((end + 4095)) & -4096)
+			pvPg := (pv & -4096)
+			pvePg := (alWrap((pve + 4095)) & -4096)
 			if ((po < 0) ||
 				(pv < 0) ||
 				(pfsz < 0) ||
@@ -3080,9 +3087,13 @@ func xclPtloadOk(s string, phoff int64, phent int64, phnum int64, i int64, va in
 				(pfsz > pmsz) ||
 				(pve < pv) ||
 				(pfe < po) ||
-				(pfe > alLen(s))) {
+				(pfe > alLen(s)) ||
+				(va < 0) ||
+				(end < va) ||
+				(endPg < vaPg) ||
+				(pvePg < pvPg)) {
 				return nil
-			} else if ((end <= pv) || (va >= pve)) {
+			} else if ((endPg <= pvPg) || (vaPg >= pvePg)) {
 				return xclPtloadOk(s, phoff, phent, phnum, alWrap((i + 1)), va, sz, foff, hits)
 			} else if ((!((pf & 1) == 0)) &&
 				(va >= 0) &&
@@ -3098,7 +3109,7 @@ func xclPtloadOk(s string, phoff int64, phent int64, phnum int64, i int64, va in
 	}
 }
 
-// Collect executable STT_FUNC symbols: map name -> (vec file-offset address size).
+// Collect executable STT_FUNC symbols: map name -> (vec file-offset address size), or 'dup if distinct ranges share a name.
 func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, phoff int64, phent int64, phnum int64, i int64, n int64, acc any) any {
 	if (i >= n) {
 		return acc
@@ -3146,6 +3157,10 @@ func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, phoff int
 				)
 			},
 		)
+		nm := func() any { if alTruthy(good) { return xclCstr(s, alWrap((stro + bytesU32At(s, e)))) }; return "" }()
+		rec := func() any { if alTruthy(good) { return []any{foff, val, sz} }; return nil }()
+		prev := func() any { if alTruthy(good) { return alGet(acc, nm) }; return nil }()
+		nextV := func() any { if ((prev == nil) || alEqual(prev, rec)) { return rec }; return alSym("dup") }()
 		return xclSyms(
 			s,
 			shoff,
@@ -3157,7 +3172,7 @@ func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, phoff int
 			phnum,
 			alWrap((i + 1)),
 			n,
-			func() any { if alTruthy(good) { return alPut(acc, xclCstr(s, alWrap((stro + bytesU32At(s, e)))), []any{foff, val, sz}) }; return acc }(),
+			func() any { if alTruthy(good) { return alPut(acc, nm, nextV) }; return acc }(),
 		)
 	}
 }
@@ -3257,6 +3272,9 @@ func xclRunSyms(s string, arch string, syms any, names any, req bool, ok bool, c
 			} else {
 				return xclRunSyms(s, arch, syms, alTail(names), req, ok, cnt)
 			}
+		} else if alEq(e, alSym("dup")) {
+			print(alCat("CT-LEAF FAIL ", arch, " ", nm, ": duplicate executable symbol definitions"))
+			return xclRunSyms(s, arch, syms, alTail(names), req, nil, alWrap((cnt + 1)))
 		} else {
 			pol := func() any {
 				p := xclPolicy(arch, nm)
