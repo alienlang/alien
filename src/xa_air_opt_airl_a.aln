@@ -1116,6 +1116,11 @@
        (xa-air-opt-l-sr-insts insts (fx+ i 1) n valtbl blocks ntag0 ci64-m cb1-m not-b1-m ndef subst ext1 tmp-id
          (xa-air-opt-l-sr-acc insts i nins acc chg t) t)))
 
+    ;; Strength reduction: l.mul x (2^k +/- 1) or tagged (y >> 3) * (8 * C) -> (y << k) - y / y * C
+    ((not (null (xa-air-opt-l-match-mul-k opstr a0 a1 ca cb def-m tag0-m)))
+     (xa-air-opt-l-sr-mul-k insts i n valtbl blocks tag0-m ci64-m cb1-m not-b1-m def-m subst ext1 tmp-id acc chg
+       d0 dsts facts isrc attrs (xa-air-opt-l-match-mul-k opstr a0 a1 ca cb def-m tag0-m)))
+
     ;; Bitwise/shift constant reassociation & `(a | b) & mask` alignment drop
     ((not (null (xa-air-opt-l-match-bit-reassoc opstr a0 a1 ca cb def-m tag0-m)))
      (let* ((br (xa-air-opt-l-match-bit-reassoc opstr a0 a1 ca cb def-m tag0-m))
