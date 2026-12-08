@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 126 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 134 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -858,14 +858,35 @@ pub fn xa_air_h2l_emit_inst(ins: Val, st: Val) -> Val {
     xa_air_h2l_st_push_inst(st, ins)
 }
 
-/// Record a raw block in lowering order, unpacking the shared header only once.
+/// Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
+/// carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 pub fn xa_air_h2l_close_blk(term: Val, st: Val) -> Val {
     let hdr = st[4];
-    let insts = reverse(xa_air_h2l_st_insts(st));
-    let fblk = if hdr.is_none() {
-        vec![None, None, insts, term, None]
+    let insts0 = reverse(xa_air_h2l_st_insts(st));
+    let battrs = (if hdr.is_none() { None } else { hdr[2] });
+    let f64m = xa_air_h2l_st_f64map(st);
+    let b3_p = if (!f64m.is_none()) {
+        if (f64m.len() > 0) {
+            if al_truthy(&(xa_air_v_has_attr_p(battrs, "cold"))) {
+                xa_air_h2l_b3_sink_term_p(term)
+            } else {
+                None
+            }
+        } else {
+            None
+        }
     } else {
-        vec![hdr[0], hdr[1], insts, term, hdr[2]]
+        None
+    };
+    let rw = if al_truthy(&(b3_p)) {
+        xa_air_h2l_b3_box_at_sink_l(insts0, term, f64m)
+    } else {
+        cons(insts0, term)
+    };
+    let fblk = if hdr.is_none() {
+        vec![None, None, head(rw), tail(rw), None]
+    } else {
+        vec![hdr[0], hdr[1], head(rw), tail(rw), battrs]
     };
     xa_air_h2l_st_add_fblk(st, fblk)
 }
@@ -2291,6 +2312,239 @@ pub fn xa_air_h2l_emit_gen_divmod(is_div: Val, a_op: Val, b_op: Val, dst: Val, a
             let svr = xa_air_h2l_emit_fresh("val", "call.rt", vec![vec![sym("imm-sym"), rt_lbl], a_op, b_op], st5);
             let st6 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(svr)], src), tail(svr));
             xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st6)
+        }
+    }
+}
+
+/// True when terminator `tm` is a B3 cold-sink terminator (`trap`, `unreachable`, or audited `tailcall.rt`).
+pub fn xa_air_h2l_b3_sink_term_p(tm: Val) -> Val {
+    let top = xa_air_term_op(tm).to_string();
+    let targs = xa_air_term_args(tm);
+    if ((top == "trap") || (top == "unreachable")) {
+        true
+    } else if ((top == "tailcall.rt") && pairp(targs) && al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym"))) {
+        xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(targs)).to_string())
+    } else {
+        None
+    }
+}
+
+/// Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
+pub fn xa_air_h2l_b3_box_args_l(args: Val, f64map: Val, uid: Val, pre: Val, acc: Val) -> Val {
+    if args.is_none() {
+        vec![pre, reverse(acc), uid]
+    } else {
+        let op = head(args);
+        if (al_eq(xa_air_v_op_tag(op), sym("var")) && f64map.contains_key(xa_air_v_op_arg1(op))) {
+            let rawv = f64map.get(xa_air_v_op_arg1(op));
+            let bnm = concat("__b3_lbox_", uid.to_string());
+            let bins = xa_air_mk_inst(
+                vec![vec![bnm, "val"]],
+                "call.rt",
+                vec![vec![sym("imm-sym"), "rt_f64_box"], vec![sym("var"), rawv]],
+                None,
+                None,
+                None
+            );
+            xa_air_h2l_b3_box_args_l(tail(args), f64map, al_wrap((uid + 1)), cons(bins, pre), cons(vec![sym("var"), bnm], acc))
+        } else {
+            xa_air_h2l_b3_box_args_l(tail(args), f64map, uid, pre, cons(op, acc))
+        }
+    }
+}
+
+/// Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
+pub fn xa_air_h2l_b3_rw_insts_l(insts: Val, f64map: Val, uid: Val, acc: Val) -> Val {
+    if insts.is_none() {
+        cons(reverse(acc), uid)
+    } else {
+        let ins = head(insts);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let is_sink = if (op == "call.rt") {
+            if pairp(args) {
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                    xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(args)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if (!al_truthy(&(is_sink))) {
+            xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, uid, cons(ins, acc))
+        } else {
+            let br = xa_air_h2l_b3_box_args_l(tail(args), f64map, uid, None, None);
+            let nins = xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                cons(head(args), nth(1, br)),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            );
+            let acc1 = (if (nth(0, br)).is_none() { acc } else { xa_append_fast(nth(0, br), acc) });
+            xa_air_h2l_b3_rw_insts_l(tail(insts), f64map, nth(2, br), cons(nins, acc1))
+        }
+    }
+}
+
+/// Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
+pub fn xa_air_h2l_b3_box_at_sink_l(insts: Val, tm: Val, f64map: Val) -> Val {
+    let ir = xa_air_h2l_b3_rw_insts_l(insts, f64map, 0, None);
+    let top = xa_air_term_op(tm).to_string();
+    let targs = xa_air_term_args(tm);
+    let is_tsink = al_or(
+        if (top == "tailcall.rt") {
+            if pairp(targs) {
+                if al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")) {
+                    xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(targs)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        },
+        || ((top == "trap") && (pairp(targs) && pairp(tail(targs))))
+    );
+    if (!al_truthy(&(is_tsink))) {
+        cons(head(ir), tm)
+    } else {
+        let br = xa_air_h2l_b3_box_args_l(tail(targs), f64map, tail(ir), None, None);
+        let ntm = xa_air_mk_term(
+            xa_air_term_op(tm),
+            cons(head(targs), nth(1, br)),
+            xa_air_term_src(tm),
+            xa_air_term_attrs(tm)
+        );
+        let ninsts = (if (nth(0, br)).is_none() { head(ir) } else { xa_append_fast(head(ir), reverse(nth(0, br))) });
+        cons(ninsts, ntm)
+    }
+}
+
+/// True when block `blk` is a cold block ending in `trap`, `unreachable`, or a `tailcall.rt` to an audited B3 sink.
+pub fn xa_air_h2l_b3_sink_blk_p(blk: Val) -> Val {
+    if al_truthy(&(xa_air_v_has_attr_p(xa_air_blk_attrs(blk), "cold"))) {
+        xa_air_h2l_b3_sink_term_p(xa_air_blk_term(blk))
+    } else {
+        None
+    }
+}
+
+/// Emit `h.f64.box` immediately before each audited B3 sink operand in `args` whose var is in `f64-set`.
+pub fn xa_air_h2l_b3_box_args(args: Val, f64_set: Val, uid: Val, pre: Val, acc: Val) -> Val {
+    if args.is_none() {
+        vec![pre, reverse(acc), uid]
+    } else {
+        let op = head(args);
+        if (al_eq(xa_air_v_op_tag(op), sym("var")) && f64_set.contains_key(xa_air_v_op_arg1(op))) {
+            let bnm = concat("__b3_box_", uid.to_string());
+            let bins = xa_air_mk_inst(vec![vec![bnm, "val"]], "h.f64.box", vec![op], None, None, None);
+            xa_air_h2l_b3_box_args(tail(args), f64_set, al_wrap((uid + 1)), cons(bins, pre), cons(vec![sym("var"), bnm], acc))
+        } else {
+            xa_air_h2l_b3_box_args(tail(args), f64_set, uid, pre, cons(op, acc))
+        }
+    }
+}
+
+/// Rewrite instructions of cold sink block `insts` to materialize `h.f64.box` directly before audited `call.rt` sinks.
+pub fn xa_air_h2l_b3_rw_insts(insts: Val, i: Val, n: Val, f64_set: Val, uid: Val, acc: Val) -> Val {
+    if (i >= n) {
+        cons(xa_air_list_to_vec(reverse(acc)), uid)
+    } else {
+        let ins = al_vec_ref(insts, i);
+        let op = xa_air_inst_op(ins).to_string();
+        let args = xa_air_inst_args(ins);
+        let is_sink = if (op == "call.rt") {
+            if pairp(args) {
+                if al_eq(xa_air_v_op_tag(head(args)), sym("imm-sym")) {
+                    xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(args)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if (!al_truthy(&(is_sink))) {
+            xa_air_h2l_b3_rw_insts(insts, al_wrap((i + 1)), n, f64_set, uid, cons(ins, acc))
+        } else {
+            let br = xa_air_h2l_b3_box_args(tail(args), f64_set, uid, None, None);
+            let nins = xa_air_mk_inst(
+                xa_air_inst_dsts(ins),
+                xa_air_inst_op(ins),
+                cons(head(args), nth(1, br)),
+                xa_air_inst_facts(ins),
+                xa_air_inst_src(ins),
+                xa_air_inst_attrs(ins)
+            );
+            let acc1 = (if (nth(0, br)).is_none() { acc } else { xa_append_fast(nth(0, br), acc) });
+            xa_air_h2l_b3_rw_insts(insts, al_wrap((i + 1)), n, f64_set, nth(2, br), cons(nins, acc1))
+        }
+    }
+}
+
+/// Materialize `h.f64.box` immediately before each audited B3 sink use in cold block `blk` (never lifted to block entry).
+pub fn xa_air_h2l_b3_box_at_sink(blk: Val, f64_set: Val) -> Val {
+    if (!al_truthy(&(xa_air_h2l_b3_sink_blk_p(blk)))) {
+        blk
+    } else {
+        let insts = xa_air_blk_insts(blk);
+        let ir = xa_air_h2l_b3_rw_insts(insts, 0, insts.len(), f64_set, 0, None);
+        let tm = xa_air_blk_term(blk);
+        let top = xa_air_term_op(tm).to_string();
+        let targs = xa_air_term_args(tm);
+        let is_tsink = if (top == "tailcall.rt") {
+            if pairp(targs) {
+                if al_eq(xa_air_v_op_tag(head(targs)), sym("imm-sym")) {
+                    xa_air_dual_b3_sink_p(xa_air_v_op_arg1(head(targs)).to_string())
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        } else {
+            None
+        };
+        if (!al_truthy(&(is_tsink))) {
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                head(ir),
+                tm,
+                xa_air_blk_attrs(blk)
+            )
+        } else {
+            let br = xa_air_h2l_b3_box_args(tail(targs), f64_set, tail(ir), None, None);
+            let ntm = xa_air_mk_term(
+                xa_air_term_op(tm),
+                cons(head(targs), nth(1, br)),
+                xa_air_term_src(tm),
+                xa_air_term_attrs(tm)
+            );
+            let ninsts = if (nth(0, br)).is_none() {
+                head(ir)
+            } else {
+                xa_air_list_to_vec(xa_append_fast(xa_air_w13b_vec_to_list(head(ir), 0, head(ir).len(), None), reverse(nth(0, br))))
+            };
+            xa_air_mk_blk(
+                xa_air_blk_id(blk),
+                xa_air_blk_name(blk),
+                xa_air_blk_params(blk),
+                ninsts,
+                ntm,
+                xa_air_blk_attrs(blk)
+            )
         }
     }
 }

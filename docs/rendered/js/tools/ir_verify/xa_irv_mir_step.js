@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 79 fns, 0 structs | 4 effectful]
+// [Alien pure view (js) | 80 fns, 0 structs | 4 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -245,15 +245,28 @@ function xavAmirXidxTaintP(fpm, rsp, framed, b, i) {
   );
 }
 
+/** Return incoming Tier-2 stack-argument byte count for `fn-name` from `rt-tbls` slot 15 (0 when absent). */
+// local
+/** @param {readonly unknown[]} rtTbls @param {string} fnName @returns {bigint} */
+function xavAmirFnT2InB(rtTbls, fnName) {
+  const m = xavRtTbl(rtTbls, 15n, null);
+  if (((!(m === null)) && m.has(fnName))) {
+    return (m.get(fnName) ?? null);
+  } else {
+    return 0n;
+  }
+}
+
 /**
  * True when load `ins` (GPR, XMM or SIB; `mkind`, `base`, `disp`, `width` from xav-amir-mem-info) may read a saved
  * frame link, a stack address that no frame map follows: the own saved rbp `[entry-8, entry)` while rbp is saved, any
- * word of the caller's frame above the return address (it holds the caller's saved rbp, and a runtime caller's frame
- * may hold any stack address), or either through a frame address of unknown offset or a SIB frame base or index.
+ * word of the caller's frame above the return address outside the verified `[8, 8 + t2-in-b)` Tier-2 incoming
+ * stack-argument window (it holds the caller's saved rbp, and a runtime caller's frame may hold any stack address), or
+ * either through a frame address of unknown offset or a SIB frame base or index.
  */
 // local
-/** @param {readonly unknown[]} ins @param {bigint} mkind @param {bigint} base @param {bigint} disp @param {bigint} width @param {bigint} rsp @param {boolean} framed @param {boolean} rbpSaved @param {XaiFpMap} fpm @returns {boolean} */
-function xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm) {
+/** @param {readonly unknown[]} ins @param {bigint} mkind @param {bigint} base @param {bigint} disp @param {bigint} width @param {bigint} rsp @param {boolean} framed @param {boolean} rbpSaved @param {XaiFpMap} fpm @param {bigint} t2InB @returns {boolean} */
+function xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm, t2InB) {
   if ((mkind === 6n)) {
     return (
       al_bool((!(xavFpBaseEa(base, rsp, framed, fpm) === null))) ||
@@ -269,10 +282,11 @@ function xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, 
       return true;
     } else {
       const lo = al_wrap((be + disp));
+      const hi = al_wrap((lo + width));
       return (
-        (al_wrap((lo + width)) > 8n)
+        ((hi > 8n) && ((lo < 8n) || (hi > al_wrap((8n + t2InB)))))
           ? true
-          : (al_truthy(rbpSaved) ? (al_bool((lo < 0n)) && al_bool((al_wrap((lo + width)) > -8n))) : null)
+          : (al_truthy(rbpSaved) ? (al_bool((lo < 0n)) && al_bool((hi > -8n))) : null)
       );
     }
   }
@@ -284,12 +298,12 @@ function xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, 
  * loaded word can be neither written through, stored, pushed, passed, returned nor moved into an XMM register.
  */
 // local
-/** @param {XaiFpMap} f @param {readonly unknown[]} ins @param {bigint} op @param {bigint} mkind @param {bigint} base @param {bigint} disp @param {bigint} width @param {bigint} rsp @param {boolean} framed @param {boolean} rbpSaved @param {XaiFpMap} fpm @returns {XaiFpMap} */
-function xavAmirLinkTaintFpm(f, ins, op, mkind, base, disp, width, rsp, framed, rbpSaved, fpm) {
+/** @param {XaiFpMap} f @param {readonly unknown[]} ins @param {bigint} op @param {bigint} mkind @param {bigint} base @param {bigint} disp @param {bigint} width @param {bigint} rsp @param {boolean} framed @param {boolean} rbpSaved @param {XaiFpMap} fpm @param {bigint} t2InB @returns {XaiFpMap} */
+function xavAmirLinkTaintFpm(f, ins, op, mkind, base, disp, width, rsp, framed, rbpSaved, fpm, t2InB) {
   if ((((mkind === 1n) || ((mkind === 6n) && (!((op === 196n) || (op === 197n) || (op === 210n))))) &&
     (!(xavI1(ins) === 4n)) &&
     (!(xavI1(ins) === 5n)) &&
-    al_truthy(xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm)))) {
+    al_truthy(xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm, t2InB)))) {
     return mapPut(f, xavI1(ins), sym("raw"));
   } else {
     return f;
@@ -472,7 +486,7 @@ function xavAmirStepInst(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx
     (rbpEnd > gcHi))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": R2 violation: unboxed float/SIMD write overlaps GC-root slots")];
   } else if (((mkind === 2n) &&
-    al_truthy(xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm)))) {
+    al_truthy(xavAmirLinkLoadP(ins, mkind, base, disp, width, rsp, framed, rbpSaved, fpm, xavAmirFnT2InB(rtTbls, fnName))))) {
     return [null, st, (fnName + "@" + al_str(idx) + ": saved frame link escapes into an XMM register")];
   } else {
     return xavAmirStepRegs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, metaNgc, isJtblLast, l2b, rtTbls, codeLbls, rmask, wmask, (mkind | (al_wrap((base << 4n)) | (al_wrap((width << 10n)) | (al_truthy(isUncountedCsSave) ? 65536n : 0n)))), disp, be, sw);
@@ -1030,7 +1044,7 @@ function xavAmirStepCs(ins, prevIns, prevVk, prevAux, prevNfx, st, fnName, idx, 
         ? xavAmirFxSlotLoad(aux0, ins, rsp, framed, rslots, fpm)
         : aux0
     );
-    const fpm1 = xavAmirLinkTaintFpm(xavAmirStepFpmInline(ins, prevIns, op, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3), ins, op, mkind, base, disp, width, rsp, framed, rbpSaved, fpm);
+    const fpm1 = xavAmirLinkTaintFpm(xavAmirStepFpmInline(ins, prevIns, op, rsp, framed, fpm, l2b, rmask, wmask, codeLbls, nhrCs3), ins, op, mkind, base, disp, width, rsp, framed, rbpSaved, fpm, xavAmirFnT2InB(rtTbls, fnName));
     const nhrSeed = (
       (nhrCs0 === nhrCs3)
         ? 0n
@@ -3646,6 +3660,11 @@ function xavVerifyAirFormRt(form, rtTbls) {
     ? [null, new Map(), new Map(), new Map(), new Map(), new Map(), new Map()]
     : xavAmirComputeInterproc(mirFns, llmaps, [fnEntries, codeLbls, strictP, allowFpx])
 );
+          const fnMvmin1 = (
+            ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
+              ? xavT2SeedRawMvMvmin(nth(4n, form), lmod, fnMvmin, icache)
+              : fnMvmin
+          );
           const mirNhr = (
             ((!(mirFns === null)) && (dupErr === null) && (bErr === null))
               ? xavAmirComputeNhrSet(mirFns, nth(0n, rtTbls), icache)
@@ -3670,18 +3689,25 @@ function xavVerifyAirFormRt(form, rtTbls) {
   mirNhr,
   strictP,
   fnAmasks,
-  fnMvmin,
+  fnMvmin1,
   icache,
   envCallers,
   envRoots,
   envExt,
   mirIpra,
-  dumpNoTc
+  dumpNoTc,
+  xavT2InBytesMap(nth(4n, form), lmod, new Map())
 ], codeLbls, 0n, 0n))));
           if ((okM === null)) {
             return [null, ("[" + al_str(mode) + " MIR] " + msgM), al_wrap((nfH + nfL)), mFns, mInsts];
           } else {
-            return [true, "OK", al_wrap((nfH + nfL)), mFns, mInsts];
+            const v2P = al_equal(nth(1n, xavMirDumpRootOf(form, "x64")), 2n);
+            const [okT2, msgT2] = xavX64Tier2VerifyMod(nth(4n, form), lmod, v2P);
+            if ((okT2 === null)) {
+              return [null, ("[" + al_str(mode) + " MIR-T2] " + msgT2), al_wrap((nfH + nfL)), mFns, mInsts];
+            } else {
+              return [true, "OK", al_wrap((nfH + nfL)), mFns, mInsts];
+            }
           }
         }
       }

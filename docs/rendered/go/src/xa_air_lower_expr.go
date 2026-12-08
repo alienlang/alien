@@ -3647,7 +3647,7 @@ func xaAirLLowerDef(defItem any, st any) any {
 				nth(1, bi),
 				nth(2, bi),
 				nth(3, bi),
-				xaAirLDefFnAttrs(defItem, retcnt),
+				xaAirW13bDefAttrs(fname, xaAirLStFnsigs(st), xaAirLDefFnAttrs(defItem, retcnt)),
 			)
 			return alCons(xaAirOk(fn), st2)
 		}

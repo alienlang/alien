@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 143 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -57,6 +57,34 @@ func alEqual(a, b any) bool { // structural equality
 func alDiv(a, b int64) int64 { q := a / b; if a%b != 0 && (a < 0) != (b < 0) { return q - 1 }; return q } // floored
 func alMod(a, b int64) int64 { m := a % b; if m != 0 && (m < 0) != (b < 0) { return m + b }; return m } // floored
 func alWrap(x int64) int64 { return (x << 3) >> 3 } // 61-bit fixnum wrap
+func alAt(v any, i int64) any {
+	switch x := v.(type) {
+	case string:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []any:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []int64:
+		if i < 0 { i += int64(len(x)) }
+		return x[i]
+	case []float32:
+		if i < 0 { i += int64(len(x)) }
+		return float64(x[i])
+	case []int32:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	case []uint8:
+		if i < 0 { i += int64(len(x)) }
+		return int64(x[i])
+	default:
+		return nil
+	}
+}
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -77,6 +105,16 @@ func alLen(v any) int64 {
 		return int64(len(x))
 	default:
 		return 0
+	}
+}
+func alSub(s any, i, j int64) any {
+	switch x := s.(type) {
+	case string:
+		return x[i:j]
+	case []any:
+		return x[i:j]
+	default:
+		return nil
 	}
 }
 func alStr(x any) string {
@@ -108,6 +146,17 @@ func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok 
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
+func alGet(m any, k any) any { if mp, ok := m.(map[any]any); ok { return mp[k] }; panic("get: expected map[any]any") }
+func alPut(m any, k, v any) any {
+	if mp, ok := m.(map[any]any); ok {
+		out := make(map[any]any, len(mp)+1)
+		for mk, mv := range mp { out[mk] = mv }
+		out[k] = v
+		return out
+	}
+	return m
+}
+func alHas(m any, k any) bool { if mp, ok := m.(map[any]any); ok { _, ok := mp[k]; return ok }; panic("map-has: expected map") }
 
 // Counts the number of active arena frames currently nested on a LIFO region stack.
 func xaAirVStackArenaDepth(rstk any, acc any) any {
@@ -5215,6 +5264,223 @@ func xaAirM4aSelftest() any {
 		return []any{true, "xa-air-m4a-selftest"}
 	} else {
 		return []any{nil, "xa-air-m4a-selftest", reverse(e9)}
+	}
+}
+
+// Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,
+// and confirm non-sinks (`rt_add2`, `rt_b_cons`) fail the body audit.
+func xaAirW13bAuditSinks(sinks any, errs any) any {
+	rm := xaAirRtCoreMod("x86-64")
+	if alTruthy(xaAirErrP(rm)) {
+		return alCons("b3-rt-core-mod-err", errs)
+	} else {
+		rtM := func() any { if (pairp(rm) && alEq(alHead(rm), alSym("air-mod"))) { return rm }; return alTail(rm) }()
+		rtFm := xaAirSroaFnMap(xaAirModFuncs(rtM), map[any]any{})
+		e1 := xaAirW13bAuditSinkList(sinks, rtFm, errs)
+		e2 := func() any { if (alHas(rtFm, "rt_add2") && alTruthy(xaAirW13bAuditSinkFn(alGet(rtFm, "rt_add2")))) { return alCons("b3-non-sink-rt_add2-passed", e1) }; return e1 }()
+		if (alHas(rtFm, "rt_b_cons") && alTruthy(xaAirW13bAuditSinkFn(alGet(rtFm, "rt_b_cons")))) {
+			return alCons("b3-non-sink-rt_b_cons-passed", e2)
+		} else {
+			return e2
+		}
+	}
+}
+
+// Build a list of `n` copies of `v`.
+func xaAirW13bRepN(n any, v any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaAirW13bRepN(alWrap((n - 1)), v, alCons(v, acc))
+	}
+}
+
+// W13-B unit selftest: layout engine (x64 SysV, AArch64, Win64; Tier-1, Tier-2, raw-mv, standalone raw-mv, legacy
+// SIMD overflow), real AIR-body B3 sink audit & placement, `xa-air-dual-abi-desc` (XAO1 & XAO7), and ABI verifier.
+func xaAirW13bSelftest() any {
+	x64 := xaAirRaTargetX64()
+	a64 := xaAirRaTargetA64()
+	w64 := xaAirRaTargetWin64()
+	f17 := xaAirW13bRepN(17, "f64", nil)
+	f33 := xaAirW13bRepN(33, "f64", nil)
+	lx17 := xaAirIntArgLayout(x64, alSym("raw-f64-v2"), f17, []any{"f64"})
+	la17 := xaAirIntArgLayout(a64, alSym("raw-f64-v2"), f17, []any{"f64"})
+	lw17 := xaAirIntArgLayout(w64, alSym("raw-f64-v2"), f17, []any{"f64"})
+	lx33 := xaAirIntArgLayout(x64, alSym("raw-f64-v2"), f33, []any{"f64"})
+	lmv := xaAirIntArgLayout(x64, alSym("raw-mv"), []any{"val", "val"}, []any{"i64", "f64", "val", "f64"})
+	lmvw := xaAirIntArgLayout(
+		w64,
+		alSym("raw-mv"),
+		[]any{"val"},
+		[]any{"f64", "f64", "f64", "f64", "f64", "f64", "f64"},
+	)
+	e0 := xaAirW13bAuditSinks(xaAirDualB3Sinks(), nil)
+	e1 := func() any {
+		if (alEqual(xaAirIntArgSlot(lx17, 8), []any{alSym("fp"), "xmm8"}) &&
+			alEqual(xaAirIntArgSlot(lx17, 14), []any{alSym("fp"), "xmm14"}) &&
+			alEqual(xaAirIntArgSlot(lx17, 15), []any{alSym("tier2"), 0}) &&
+			alEqual(xaAirIntArgSlot(lx17, 16), []any{alSym("tier2"), 1}) &&
+			(xaAirIntTier2Count(lx17) == 2)) {
+			return e0
+		} else {
+			return alCons("x64-v2-17", e0)
+		}
+	}()
+	e2 := func() any {
+		if (alEqual(xaAirIntArgSlot(la17, 8), []any{alSym("fp"), "d16"}) &&
+			alEqual(xaAirIntArgSlot(la17, 15), []any{alSym("fp"), "d23"}) &&
+			alEqual(xaAirIntArgSlot(la17, 16), []any{alSym("tier2"), 0}) &&
+			(xaAirIntTier2Count(la17) == 1)) {
+			return e1
+		} else {
+			return alCons("a64-v2-17", e1)
+		}
+	}()
+	e3 := func() any {
+		if (alEqual(xaAirIntArgSlot(lw17, 5), []any{alSym("fp"), "xmm5"}) &&
+			alEqual(xaAirIntArgSlot(lw17, 6), []any{alSym("extra"), 0, alSym("fp")}) &&
+			(xaAirIntTier2Count(lw17) == 0)) {
+			return e2
+		} else {
+			return alCons("win64-v2-unchanged", e2)
+		}
+	}()
+	e4 := func() any {
+		if (alEqual(xaAirIntArgSlot(lx33, 31), []any{alSym("tier2"), 16}) &&
+			alEqual(xaAirIntArgSlot(lx33, 32), []any{alSym("boxed")}) &&
+			(xaAirIntTier2Count(lx33) == 17)) {
+			return e3
+		} else {
+			return alCons("x64-v2-33-boxed", e3)
+		}
+	}()
+	e5 := func() any {
+		if (alEqual(xaAirIntArgSlot(lmv, 0), []any{alSym("gpr"), 0}) &&
+			alEqual(xaAirIntRetSlot(lmv, 0), []any{alSym("gpr"), "rax"}) &&
+			alEqual(xaAirIntRetSlot(lmv, 1), []any{alSym("fp"), "xmm0"}) &&
+			alEqual(xaAirIntRetSlot(lmv, 2), []any{alSym("gpr"), "rdx"}) &&
+			alEqual(xaAirIntRetSlot(lmv, 3), []any{alSym("fp"), "xmm1"}) &&
+			alEqual(xaAirIntRetSlot(lmvw, 5), []any{alSym("fp"), "xmm5"}) &&
+			alEqual(xaAirIntRetSlot(lmvw, 6), []any{alSym("fp-overflow"), 6})) {
+			return e4
+		} else {
+			return alCons("raw-mv-layout", e4)
+		}
+	}()
+	b3Blk := xaAirMkBlk(
+		0,
+		"cold_err",
+		nil,
+		[]any{
+			xaAirMkInst(
+				[]any{[]any{"p0", "ptr"}},
+				"l.alloc",
+				[]any{[]any{alSym("imm-i"), 16}, []any{alSym("imm-i"), 0}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(nil, "call.rt", []any{[]any{alSym("imm-sym"), "rt_err_type"}}, nil, nil, nil),
+			xaAirMkInst(
+				nil,
+				"call.rt",
+				[]any{[]any{alSym("imm-sym"), "rt_err_len_type"}, []any{alSym("var"), "x"}},
+				nil,
+				nil,
+				nil,
+			),
+		},
+		xaAirMkTerm("unreachable", nil, nil, nil),
+		[]any{"cold"},
+	)
+	b3Rw := xaAirH2lB3BoxAtSink(b3Blk, alPut(map[any]any{}, "x", true))
+	b3Is := xaAirBlkInsts(b3Rw)
+	e6 := func() any {
+		if ((alLen(b3Is) == 4) &&
+			alEqual(alStr(xaAirInstOp(alVecRef(b3Is, 0))), "l.alloc") &&
+			alEqual(alStr(xaAirInstOp(alVecRef(b3Is, 1))), "call.rt") &&
+			alEqual(alStr(xaAirInstOp(alVecRef(b3Is, 2))), "h.f64.box") &&
+			alEqual(alStr(xaAirInstOp(alVecRef(b3Is, 3))), "call.rt")) {
+			return e5
+		} else {
+			return alCons("b3-box-placement", e5)
+		}
+	}()
+	wmod := xaAirParseMod(alHead(xaStdParseLisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")))
+	umod := xaAirParseMod(alHead(xaStdParseLisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")))
+	xao7Min := bytesConcat([]any{"XAO7", bytesU32(0), xaAirStZeros(88, nil)})
+	d1 := func() any { if alTruthy(xaAirErrP(wmod)) { return "" }; return xaAirDualAbiDesc(nil, alTail(wmod), nil, "OBJ") }()
+	d7 := func() any { if alTruthy(xaAirErrP(wmod)) { return "" }; return xaAirDualAbiDesc(nil, alTail(wmod), true, xao7Min) }()
+	du := func() any { if alTruthy(xaAirErrP(umod)) { return "" }; return xaAirDualAbiDesc(nil, alTail(umod), nil, "OBJ") }()
+	p1 := xaAirDualAbiDescExtract(nil, d1)
+	recs := func() any { if stringp(p1) { return alHead(xaStdParseLisp(p1)) }; return nil }()
+	rec0 := func() any { if pairp(recs) { return alHead(recs) }; return nil }()
+	wsym := func() any { if (pairp(rec0) && (xaListLen(rec0) == 5)) { return nth(1, rec0) }; return "" }()
+	e7 := func() any {
+		if (!stringp(p1)) {
+			return alCons([]any{"b4-p1-nil", d1}, e6)
+		} else if (!(alEqual(d7, xao7Min))) {
+			return alCons("b4-xao7-modified", e6)
+		} else if (!(alEqual(du, "OBJ"))) {
+			return alCons([]any{"b4-user-name-spoof", du}, e6)
+		} else if (!(pairp(rec0) &&
+			(xaListLen(rec0) == 5) &&
+			alEq(nth(0, rec0), alSym("abi-desc")) &&
+			stringp(wsym) &&
+			(alLen(wsym) > 24) &&
+			alTruthy(stringEqAt(wsym, 0, "__air_w_")) &&
+			alEqual(alSub(wsym, alWrap((alLen(wsym) - 5)), alLen(wsym)), "_pt-x") &&
+			alEqual(nth(2, rec0), []any{alSym("params"), []any{0, "f64", alSym("fp"), "xmm0"}}) &&
+			alEqual(nth(3, rec0), []any{alSym("rets"), []any{0, "f64", alSym("fp"), "xmm0"}}) &&
+			alEqual(nth(4, rec0), []any{alSym("dropped-guards")}))) {
+			return alCons([]any{"b4-shape", rec0}, e6)
+		} else {
+			return e6
+		}
+	}()
+	w64Fn := xaAirMkFn(
+		"__air_lam_w64_f7",
+		[]any{
+			[]any{"a0", "f64", nil},
+			[]any{"a1", "f64", nil},
+			[]any{"a2", "f64", nil},
+			[]any{"a3", "f64", nil},
+			[]any{"a4", "f64", nil},
+			[]any{"a5", "f64", nil},
+			[]any{"a6", "f64", nil},
+		},
+		[]any{"f64"},
+		0,
+		0,
+		[]any{},
+		map[any]any{},
+		nil,
+		map[any]any{},
+		[]any{"raw-f64-v2"},
+	)
+	w64Ev := xaBeX64Tier2DumpEvTgt(w64Fn, nil, w64)
+	e8 := func() any {
+		if ((stringFind(w64Ev, "(5 f64 fp xmm5)", 0) >= 0) &&
+			(stringFind(w64Ev, "(6 f64 extra (0 fp))", 0) >= 0) &&
+			(stringFind(w64Ev, "xmm6", 0) < 0)) {
+			return e7
+		} else {
+			return alCons("win64-mir-dump-ev", e7)
+		}
+	}()
+	if (e8 == nil) {
+		return []any{true, "xa-air-w13b-selftest"}
+	} else {
+		return []any{nil, "xa-air-w13b-selftest", reverse(e8)}
+	}
+}
+
+// Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.
+func xaAirStZeros(n any, acc any) any {
+	if (n <= 0) {
+		return bytesConcat(acc)
+	} else {
+		return xaAirStZeros(alWrap((n - 1)), alCons(bytesByte(0), acc))
 	}
 }
 

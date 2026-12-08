@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 145 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 149 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3835,17 +3835,87 @@ function xaBeA64MirDumpRoot() {
   return "xa-air-a64-mir-dump";
 }
 
+/** Collect all rodata pool labels referenced by `adr-lbl`/`adrp`/`add-lo12` in AArch64 MIR `insts`. */
+function xaBeA64T2CollectRoLbls(insts, acc) {
+  if ((insts === null)) {
+    return acc;
+  } else {
+    const ins = head(insts);
+    const op = (pairp(ins) ? head(ins) : null);
+    const lbl = (((al_eq(op, sym("adr-lbl")) || al_eq(op, sym("adrp"))) &&
+      (xaListLen(ins) >= 3n) &&
+      stringp(nth(2n, ins))) ? nth(2n, ins) : ((al_eq(op, sym("add-lo12")) && (xaListLen(ins) >= 4n) && stringp(nth(3n, ins))) ? nth(3n, ins) : null));
+    return xaBeA64T2CollectRoLbls(tail(insts), (stringp(lbl) ? mapPut(acc, lbl, true) : acc));
+  }
+}
+
+/** Scan reversed `xcmdata` for immutable 8B AArch64 pool entries `(50) (0 lbl) (46 bits)` whose `lbl` is in `want`. */
+function xaBeA64T2RodataScan(xs, want, seen, acc) {
+  if ((xs === null)) {
+    return acc;
+  } else {
+    const d0 = head(xs);
+    const r1 = tail(xs);
+    if ((pairp(d0) &&
+      al_eq(head(d0), 46n) &&
+      numberp(head(tail(d0))) &&
+      pairp(r1) &&
+      pairp(head(r1)) &&
+      al_eq(head(head(r1)), 0n) &&
+      stringp(head(tail(head(r1)))) &&
+      want.has(head(tail(head(r1)))) &&
+      (!seen.has(head(tail(head(r1))))) &&
+      pairp(tail(r1)) &&
+      al_equal(head(tail(r1)), [50n]))) {
+      const lbl = head(tail(head(r1)));
+      const bits = head(tail(d0));
+      const row = (" (" + (xaIrSexpEsc(lbl) + (" " + (al_str(bits) + ")"))));
+      return xaBeA64T2RodataScan(tail(r1), want, mapPut(seen, lbl, true), (row + acc));
+    } else {
+      return xaBeA64T2RodataScan(r1, want, seen, acc);
+    }
+  }
+}
+
+/** Format optional ` (rodata (LBL BITS) ...)` evidence section for AArch64 rodata constants referenced in `ir-list`. */
+function xaBeA64T2FmtRodata(irList, xcmdata) {
+  if ((xcmdata === null)) {
+    return "";
+  } else {
+    const want = xaBeA64T2CollectRoLbls(irList, new Map());
+    if ((al_len(want) === 0n)) {
+      return "";
+    } else {
+      const rows = xaBeA64T2RodataScan(xcmdata, want, new Map(), "");
+      if (al_equal(rows, "")) {
+        return "";
+      } else {
+        return (" (rodata" + (rows + ")"));
+      }
+    }
+  }
+}
+
+/**
+ * Text appended to one AArch64 dump entry for AIR function `afn`, MIR `ir-list` and `xcmdata`: includes `(rodata ...)`
+ * when `ir-list` loads rodata pool constants for Tier-2 out-slot calls.
+ */
+function xaBeA64MirDumpEvData(afn, irList, xcmdata) {
+  const t2 = xaBeA64Tier2DumpEv(afn, irList);
+  if (al_equal(t2, "")) {
+    return "";
+  } else {
+    const ro = ((xaBeA64Tier2OutBytes(afn) > 0n) ? xaBeA64T2FmtRodata(irList, xcmdata) : "");
+    return (" (ev 1 " + (t2 + (ro + ")")));
+  }
+}
+
 /**
  * Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
  * ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
  */
 function xaBeA64MirDumpEv(afn, irList) {
-  const t2 = xaBeA64Tier2DumpEv(afn, irList);
-  if (al_equal(t2, "")) {
-    return "";
-  } else {
-    return (" (ev 1 " + (t2 + ")"));
-  }
+  return xaBeA64MirDumpEvData(afn, irList, null);
 }
 
 /**

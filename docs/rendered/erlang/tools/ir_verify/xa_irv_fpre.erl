@@ -4001,7 +4001,7 @@ xav_fp_mir_max_ngc(Insts, Mx) ->
             end
     end.
 
-%% Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps.
+%% Normalize `-O2` `meta-ngc` on USER-MIR entries when omitted (`0`) in older dumps, preserving optional `(ev 1 ...)` evidence.
 % local
 % -spec xav_fp_norm_mir_fns(list(), boolean(), list()) -> list().
 xav_fp_norm_mir_fns(Fns, O2P, Acc) ->
@@ -4009,26 +4009,21 @@ xav_fp_norm_mir_fns(Fns, O2P, Acc) ->
         true -> lists:reverse(Acc);
         false ->
             Fe = al_car(Fns),
+            Flen = xav_list_len(Fe),
             Ngc0 = al_nth(1, Fe),
             Ngc = case (al_truthy(O2P) andalso al_truthy(fixnump(Ngc0)) andalso (Ngc0 =:= 0)) of
                 true -> xav_fp_mir_max_ngc(al_nth(4, Fe), 0);
                 false -> Ngc0
             end,
-            xav_fp_norm_mir_fns(
-                al_cdr(Fns),
-                O2P,
-                al_cons([
-                    al_nth(0, Fe),
-                    Ngc,
-                    al_nth(2, Fe),
-                    al_nth(3, Fe),
-                    al_nth(4, Fe),
-                    case (xav_list_len(Fe) >= 6) of
-                        true -> al_nth(5, Fe);
-                        false -> nil
-                    end
-                ], Acc)
-            )
+            Jts = case (Flen >= 6) of
+                true -> al_nth(5, Fe);
+                false -> nil
+            end,
+            Nfe = case (Flen >= 7) of
+                true -> [al_nth(0, Fe), Ngc, al_nth(2, Fe), al_nth(3, Fe), al_nth(4, Fe), Jts, al_nth(6, Fe)];
+                false -> [al_nth(0, Fe), Ngc, al_nth(2, Fe), al_nth(3, Fe), al_nth(4, Fe), Jts]
+            end,
+            xav_fp_norm_mir_fns(al_cdr(Fns), O2P, al_cons(Nfe, Acc))
     end.
 
 %% Verify AIR-H, AIR-L (unprivileged), and post-RA USER-MIR before byte binding.
@@ -4037,7 +4032,7 @@ xav_fp_norm_mir_fns(Fns, O2P, Acc) ->
 xav_fp_verify_user_ir(Form0) ->
     O2P = (al_nth(1, Form0) =:= "air-m4b-o2"),
     MirFns = xav_fp_norm_mir_fns(al_nth(4, Form0), O2P, nil),
-    Form5 = ['xa-air-mir-dump', al_nth(1, Form0), al_nth(2, Form0), al_nth(3, Form0), MirFns],
+    Form5 = [al_car(Form0), al_nth(1, Form0), al_nth(2, Form0), al_nth(3, Form0), MirFns],
     {values, Ok, Msg, _Af, _Mf, _Mi} = xav_verify_air_form_rt(Form5, xav_make_rt_tables_image()),
     case al_truthy(Ok) of
         true -> "";

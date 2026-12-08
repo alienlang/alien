@@ -2898,7 +2898,12 @@ function xaDumpAirMirFnsLoop(funcs, fnLblMap, dataMap, cmod, facts, ipra, acc) {
         al_str(totBytes),
         (al_truthy(noguardP) ? " t\n" : " nil\n"),
         xaIrSexpList(ninsts),
-        xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), xaBeX64Tier2DumpEv(afn, ninsts), ")\n")
+        xaCat4(
+          " ",
+          xaDumpAirMirJtblsSexp(jtbls),
+          xaBeX64Tier2DumpEvData(afn, ninsts, xaCmodXcmdata(newCmod)),
+          ")\n"
+        )
       );
       return xaDumpAirMirFnsLoop(tail(funcs), fnLblMap, dataMap, newCmod, facts, xaBeX64IpraRecord(ipra, afn, irList), cons(entry, acc));
     }
@@ -3035,7 +3040,12 @@ function xaDumpAirA64FnsLoop(funcs, fnLblMap, dataMap, cmod, target, svM, nhr, a
         al_str(totBytes),
         (al_truthy(noguardP) ? " t\n" : " nil\n"),
         xaDumpAirA64Insts(irList),
-        xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), xaBeA64MirDumpEv(afn, irList), ")\n")
+        xaCat4(
+          " ",
+          xaDumpAirMirJtblsSexp(jtbls),
+          xaBeA64MirDumpEvData(afn, irList, xaCmodXcmdata(newCmod)),
+          ")\n"
+        )
       );
       return xaDumpAirA64FnsLoop(tail(funcs), fnLblMap, dataMap, newCmod, target, svM, nhr, cons(entry, acc));
     }

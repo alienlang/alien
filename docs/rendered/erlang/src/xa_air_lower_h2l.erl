@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 126 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 134 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9]).
+-export([xa_air_h2l_mk_st/3, xa_air_h2l_st_vid/1, xa_air_h2l_st_insts/1, xa_air_h2l_st_fblks/1, xa_air_h2l_st_bid/1, xa_air_h2l_st_uvals/1, xa_air_h2l_st_ublks/1, xa_air_h2l_st_subst/1, xa_air_h2l_st_src/1, xa_air_h2l_st_kmap/1, xa_air_h2l_st_dkmap/1, xa_air_h2l_st_f64map/1, xa_air_h2l_st_elidebox/1, xa_air_h2l_st_traptype/1, xa_air_h2l_st_with_cold/2, xa_air_h2l_st_set_vid/2, xa_air_h2l_st_set_vid_inst/3, xa_air_h2l_st_push_inst/2, xa_air_h2l_st_set_bid/2, xa_air_h2l_st_set_blk/5, xa_air_h2l_st_add_fblk/2, xa_air_h2l_st_set_src/2, xa_air_h2l_st_set_kinds/3, xa_air_h2l_st_set_f64map/2, xa_air_h2l_st_set_elidebox/2, xa_air_h2l_st_set_traptype/2, xa_air_h2l_st_localf/1, xa_air_h2l_st_set_localf/2, xa_air_h2l_st_set_subst/2, xa_air_h2l_st_vs/1, xa_air_h2l_st_set_vs/2, xa_air_h2l_st_fxw/1, xa_air_h2l_tag0_def_p/2, xa_air_h2l_note_fxw/4, xa_air_h2l_mul_witness_p/3, xa_air_h2l_mul_untag_b_p/5, xa_air_l_r1w_def/2, xa_air_l_r1w_call_ins_p/1, xa_air_l_r1w_calls_p/3, xa_air_l_r1w_targets/2, xa_air_l_r1w_preds_add/3, xa_air_l_r1w_catch_targets/4, xa_air_l_r1w_preds/4, xa_air_l_r1w_local_p/6, xa_air_l_r1w_built_p/5, xa_air_l_r1w_mulh_next_p/2, xa_air_l_r1w_eq2/3, xa_air_l_r1w_mul_ok_p/5, xa_air_l_r1w_tainted_op_p/2, xa_air_l_r1w_any_tainted_p/2, xa_air_l_r1w_clears_p/1, xa_air_l_r1w_taints_p/6, xa_air_l_r1w_taint_insts/7, xa_air_l_r1w_taint_params/3, xa_air_l_r1w_taint_edges/3, xa_air_l_r1w_taint_blks/6, xa_air_l_r1w_taint_fix/5, xa_air_l_r1w_drop_tag0/2, xa_air_l_r1w_strip_p/2, xa_air_l_r1w_insts/6, xa_air_l_r1w_blks/6, xa_air_l_r1w_fn/1, xa_air_h2l_fresh_val/1, xa_air_h2l_fresh_blk/1, xa_air_h2l_trap_find/2, xa_air_h2l_ensure_type_trap_blk/3, xa_air_h2l_finish_local_trap_blk/4, xa_air_h2l_emit_trap_blk_val/5, xa_air_h2l_open_blk/4, xa_air_h2l_emit_inst/2, xa_air_h2l_close_blk/2, xa_air_h2l_emit/5, xa_air_h2l_emit_facts/6, xa_air_h2l_emit_dst/6, xa_air_h2l_emit_fresh/4, xa_air_h2l_emit_fresh_attrs/5, xa_air_h2l_jump_term/3, xa_air_h2l_br_term/6, xa_air_h2l_emit_trap_blk/4, xa_air_h2l_build_data_kinds/2, xa_air_h2l_extract_fact_kind/1, xa_air_h2l_op_is_kind_p/3, xa_air_h2l_norm_kind/1, xa_air_h2l_op_known_kind/4, xa_air_h2l_kind_may_be_p/2, xa_air_h2l_op_may_be_kind_p/5, xa_air_h2l_at_fix_p/3, xa_air_h2l_inst_kind/5, xa_air_h2l_refine_narrows_p/2, xa_air_h2l_kind_spec/1, xa_air_h2l_refine_tag5/2, xa_air_h2l_emit_subtag_loop/5, xa_air_h2l_emit_is_join_res/2, xa_air_h2l_emit_is/4, xa_air_h2l_const_fixnum/3, xa_air_h2l_op_known_fix_p/3, xa_air_h2l_known_vec_new_p/2, xa_air_h2l_pow2_exp_loop/2, xa_air_h2l_pow2_exp/1, xa_air_h2l_pow2_val_loop/2, xa_air_h2l_fx_unbox/3, xa_air_h2l_fx_tag_cond/5, xa_air_h2l_guard_fx2/7, xa_air_h2l_fx_bin_l_op/1, xa_air_h2l_fx_cmp_l_op/1, xa_air_h2l_emit_pow2_divmod_body/6, xa_air_h2l_floor_adjust_mask/3, xa_air_h2l_floor_adjust_const/5, xa_air_h2l_emit_floored_divmod_body/8, xa_air_h2l_emit_fx_divmod/8, xa_air_h2l_odd_split/2, xa_air_h2l_u64_inv_loop/3, xa_air_h2l_u64_inv/1, xa_air_h2l_fxmod_def/5, xa_air_h2l_fx_eq0_mod/7, xa_air_h2l_emit_fx_divisible/4, xa_air_h2l_emit_fx/10, xa_air_h2l_gen_arith_info/1, xa_air_h2l_gen_arith_info_attrs/2, xa_air_h2l_gen_cmp_info/1, xa_air_h2l_mul_untag_p/3, xa_air_h2l_emit_gen_arith_body/11, xa_air_h2l_emit_gen_arith/9, xa_air_h2l_emit_gen_cmp/9, xa_air_h2l_emit_gen_divmod_guards/13, xa_air_h2l_emit_gen_divmod/9, xa_air_h2l_b3_sink_term_p/1, xa_air_h2l_b3_box_args_l/5, xa_air_h2l_b3_rw_insts_l/4, xa_air_h2l_b3_box_at_sink_l/3, xa_air_h2l_b3_sink_blk_p/1, xa_air_h2l_b3_box_args/5, xa_air_h2l_b3_rw_insts/6, xa_air_h2l_b3_box_at_sink/2]).
 
 %% State vector: 6-slot hot (vec vid insts-rev fblks-rev bid blk-hdr cold) + 12-slot cold
 %% Hot slots:
@@ -885,13 +885,36 @@ xa_air_h2l_open_blk(Bname, Bparams, Battrs, St) ->
 xa_air_h2l_emit_inst(Ins, St) ->
     xa_air_h2l_st_push_inst(St, Ins).
 
-%% Record a raw block in lowering order, unpacking the shared header only once.
+%% Record a raw block in lowering order, unpacking the shared header only once; for cold B3 error-sink blocks
+%% carrying unboxed `f64` values in `f64map`, materializes `rt_f64_box` immediately before each audited sink use.
 xa_air_h2l_close_blk(Term, St) ->
     Hdr = al_at(St, 4),
-    Insts = lists:reverse(xa_air_h2l_st_insts(St)),
+    Insts0 = lists:reverse(xa_air_h2l_st_insts(St)),
+    Battrs = case (Hdr =:= nil orelse Hdr =:= []) of
+        true -> nil;
+        false -> al_at(Hdr, 2)
+    end,
+    F64m = xa_air_h2l_st_f64map(St),
+    B3P = case (not (F64m =:= nil orelse F64m =:= [])) of
+        true ->
+            case (al_len(F64m) > 0) of
+                true ->
+                    case al_truthy(xa_air_v_has_attr_p(Battrs, "cold")) of
+                        true ->
+                            xa_air_h2l_b3_sink_term_p(Term);
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    Rw = case al_truthy(B3P) of
+        true -> xa_air_h2l_b3_box_at_sink_l(Insts0, Term, F64m);
+        false -> al_cons(Insts0, Term)
+    end,
     Fblk = case (Hdr =:= nil orelse Hdr =:= []) of
-        true -> [nil, nil, Insts, Term, nil];
-        false -> [al_at(Hdr, 0), al_at(Hdr, 1), Insts, Term, al_at(Hdr, 2)]
+        true -> [nil, nil, al_car(Rw), al_cdr(Rw), nil];
+        false -> [al_at(Hdr, 0), al_at(Hdr, 1), al_car(Rw), al_cdr(Rw), Battrs]
     end,
     xa_air_h2l_st_add_fblk(St, Fblk).
 
@@ -2462,6 +2485,254 @@ xa_air_h2l_emit_gen_divmod(IsDiv, AOp, BOp, Dst, AFix, BFix, AConst, BConst, St)
                     xa_air_h2l_open_blk(Jblk_1, [[Dst, "val", nil]], nil, St6_1)
             end
         end
+    end.
+
+%% True when terminator `tm` is a B3 cold-sink terminator (`trap`, `unreachable`, or audited `tailcall.rt`).
+xa_air_h2l_b3_sink_term_p(Tm) ->
+    Top = al_str(xa_air_term_op(Tm)),
+    Targs = xa_air_term_args(Tm),
+    case ((Top =:= "trap") orelse (Top =:= "unreachable")) of
+        true -> true;
+        false -> case ((Top =:= "tailcall.rt") andalso
+            (is_list(Targs) andalso Targs =/= []) andalso
+            (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym')) of
+            true -> xa_air_dual_b3_sink_p(al_str(xa_air_v_op_arg1(al_car(Targs))));
+            false -> nil
+        end
+    end.
+
+%% Emit AIR-L `call.rt rt_f64_box` immediately before each audited B3 sink operand whose var is mapped in `f64map`.
+xa_air_h2l_b3_box_args_l(Args, F64map, Uid, Pre, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> [Pre, lists:reverse(Acc), Uid];
+        false ->
+            Op = al_car(Args),
+            case ((xa_air_v_op_tag(Op) =:= var) andalso maps:is_key(xa_air_v_op_arg1(Op), F64map)) of
+                true ->
+                    Rawv = maps:get(xa_air_v_op_arg1(Op), F64map, nil),
+                    Bnm = ("__b3_lbox_" ++ al_str(Uid)),
+                    Bins = xa_air_mk_inst([[Bnm, "val"]], "call.rt", [['imm-sym', "rt_f64_box"], [var, Rawv]], nil, nil, nil),
+                    xa_air_h2l_b3_box_args_l(
+                        al_cdr(Args),
+                        F64map,
+                        al_wrap((Uid + 1)),
+                        al_cons(Bins, Pre),
+                        al_cons([var, Bnm], Acc)
+                    );
+                false -> xa_air_h2l_b3_box_args_l(al_cdr(Args), F64map, Uid, Pre, al_cons(Op, Acc))
+            end
+    end.
+
+%% Rewrite an AIR-L instruction list `insts` in a cold B3 sink block, placing `rt_f64_box` directly before audited sinks.
+xa_air_h2l_b3_rw_insts_l(Insts, F64map, Uid, Acc) ->
+    case (Insts =:= nil orelse Insts =:= []) of
+        true -> al_cons(lists:reverse(Acc), Uid);
+        false ->
+            Ins = al_car(Insts),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            IsSink = case (Op =:= "call.rt") of
+                true ->
+                    case (is_list(Args) andalso Args =/= []) of
+                        true ->
+                            case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                                true ->
+                                    xa_air_dual_b3_sink_p(al_str(xa_air_v_op_arg1(al_car(Args))));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case (not al_truthy(IsSink)) of
+                true -> xa_air_h2l_b3_rw_insts_l(al_cdr(Insts), F64map, Uid, al_cons(Ins, Acc));
+                false ->
+                    Br = xa_air_h2l_b3_box_args_l(al_cdr(Args), F64map, Uid, nil, nil),
+                    Nins = xa_air_mk_inst(
+                        xa_air_inst_dsts(Ins),
+                        xa_air_inst_op(Ins),
+                        al_cons(al_car(Args), al_nth(1, Br)),
+                        xa_air_inst_facts(Ins),
+                        xa_air_inst_src(Ins),
+                        xa_air_inst_attrs(Ins)
+                    ),
+                    Acc1 = case al_null(al_nth(0, Br)) of
+                        true -> Acc;
+                        false -> xa_append_fast(al_nth(0, Br), Acc)
+                    end,
+                    xa_air_h2l_b3_rw_insts_l(al_cdr(Insts), F64map, al_nth(2, Br), al_cons(Nins, Acc1))
+            end
+    end.
+
+%% Materialize AIR-L `rt_f64_box` directly before audited B3 sink instructions/terminators in a cold block.
+xa_air_h2l_b3_box_at_sink_l(Insts, Tm, F64map) ->
+    Ir = xa_air_h2l_b3_rw_insts_l(Insts, F64map, 0, nil),
+    Top = al_str(xa_air_term_op(Tm)),
+    Targs = xa_air_term_args(Tm),
+    IsTsink = case case (Top =:= "tailcall.rt") of
+        true ->
+            case (is_list(Targs) andalso Targs =/= []) of
+                true ->
+                    case (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym') of
+                        true ->
+                            xa_air_dual_b3_sink_p(al_str(xa_air_v_op_arg1(al_car(Targs))));
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            ((Top =:= "trap") andalso (is_list(Targs) andalso Targs =/= []) andalso al_pairp(al_cdr(Targs)))
+    end,
+    case (not al_truthy(IsTsink)) of
+        true -> al_cons(al_car(Ir), Tm);
+        false ->
+            Br = xa_air_h2l_b3_box_args_l(al_cdr(Targs), F64map, al_cdr(Ir), nil, nil),
+            Ntm = xa_air_mk_term(
+                xa_air_term_op(Tm),
+                al_cons(al_car(Targs), al_nth(1, Br)),
+                xa_air_term_src(Tm),
+                xa_air_term_attrs(Tm)
+            ),
+            Ninsts = case al_null(al_nth(0, Br)) of
+                true -> al_car(Ir);
+                false -> xa_append_fast(al_car(Ir), lists:reverse(al_nth(0, Br)))
+            end,
+            al_cons(Ninsts, Ntm)
+    end.
+
+%% True when block `blk` is a cold block ending in `trap`, `unreachable`, or a `tailcall.rt` to an audited B3 sink.
+xa_air_h2l_b3_sink_blk_p(Blk) ->
+    case al_truthy(xa_air_v_has_attr_p(xa_air_blk_attrs(Blk), "cold")) of
+        true ->
+            xa_air_h2l_b3_sink_term_p(xa_air_blk_term(Blk));
+        false -> nil
+    end.
+
+%% Emit `h.f64.box` immediately before each audited B3 sink operand in `args` whose var is in `f64-set`.
+xa_air_h2l_b3_box_args(Args, F64Set, Uid, Pre, Acc) ->
+    case (Args =:= nil orelse Args =:= []) of
+        true -> [Pre, lists:reverse(Acc), Uid];
+        false ->
+            Op = al_car(Args),
+            case ((xa_air_v_op_tag(Op) =:= var) andalso maps:is_key(xa_air_v_op_arg1(Op), F64Set)) of
+                true ->
+                    Bnm = ("__b3_box_" ++ al_str(Uid)),
+                    Bins = xa_air_mk_inst([[Bnm, "val"]], "h.f64.box", [Op], nil, nil, nil),
+                    xa_air_h2l_b3_box_args(
+                        al_cdr(Args),
+                        F64Set,
+                        al_wrap((Uid + 1)),
+                        al_cons(Bins, Pre),
+                        al_cons([var, Bnm], Acc)
+                    );
+                false -> xa_air_h2l_b3_box_args(al_cdr(Args), F64Set, Uid, Pre, al_cons(Op, Acc))
+            end
+    end.
+
+%% Rewrite instructions of cold sink block `insts` to materialize `h.f64.box` directly before audited `call.rt` sinks.
+xa_air_h2l_b3_rw_insts(Insts, I, N, F64Set, Uid, Acc) ->
+    case (I >= N) of
+        true -> al_cons(xa_air_list_to_vec(lists:reverse(Acc)), Uid);
+        false ->
+            Ins = al_at(Insts, I),
+            Op = al_str(xa_air_inst_op(Ins)),
+            Args = xa_air_inst_args(Ins),
+            IsSink = case (Op =:= "call.rt") of
+                true ->
+                    case (is_list(Args) andalso Args =/= []) of
+                        true ->
+                            case (xa_air_v_op_tag(al_car(Args)) =:= 'imm-sym') of
+                                true ->
+                                    xa_air_dual_b3_sink_p(al_str(xa_air_v_op_arg1(al_car(Args))));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case (not al_truthy(IsSink)) of
+                true -> xa_air_h2l_b3_rw_insts(Insts, al_wrap((I + 1)), N, F64Set, Uid, al_cons(Ins, Acc));
+                false ->
+                    Br = xa_air_h2l_b3_box_args(al_cdr(Args), F64Set, Uid, nil, nil),
+                    Nins = xa_air_mk_inst(
+                        xa_air_inst_dsts(Ins),
+                        xa_air_inst_op(Ins),
+                        al_cons(al_car(Args), al_nth(1, Br)),
+                        xa_air_inst_facts(Ins),
+                        xa_air_inst_src(Ins),
+                        xa_air_inst_attrs(Ins)
+                    ),
+                    Acc1 = case al_null(al_nth(0, Br)) of
+                        true -> Acc;
+                        false -> xa_append_fast(al_nth(0, Br), Acc)
+                    end,
+                    xa_air_h2l_b3_rw_insts(Insts, al_wrap((I + 1)), N, F64Set, al_nth(2, Br), al_cons(Nins, Acc1))
+            end
+    end.
+
+%% Materialize `h.f64.box` immediately before each audited B3 sink use in cold block `blk` (never lifted to block entry).
+xa_air_h2l_b3_box_at_sink(Blk, F64Set) ->
+    case (not al_truthy(xa_air_h2l_b3_sink_blk_p(Blk))) of
+        true -> Blk;
+        false ->
+            Insts = xa_air_blk_insts(Blk),
+            Ir = xa_air_h2l_b3_rw_insts(Insts, 0, al_len(Insts), F64Set, 0, nil),
+            Tm = xa_air_blk_term(Blk),
+            Top = al_str(xa_air_term_op(Tm)),
+            Targs = xa_air_term_args(Tm),
+            IsTsink = case (Top =:= "tailcall.rt") of
+                true ->
+                    case (is_list(Targs) andalso Targs =/= []) of
+                        true ->
+                            case (xa_air_v_op_tag(al_car(Targs)) =:= 'imm-sym') of
+                                true ->
+                                    xa_air_dual_b3_sink_p(al_str(xa_air_v_op_arg1(al_car(Targs))));
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end,
+            case (not al_truthy(IsTsink)) of
+                true ->
+                    xa_air_mk_blk(
+                        xa_air_blk_id(Blk),
+                        xa_air_blk_name(Blk),
+                        xa_air_blk_params(Blk),
+                        al_car(Ir),
+                        Tm,
+                        xa_air_blk_attrs(Blk)
+                    );
+                false ->
+                    Br = xa_air_h2l_b3_box_args(al_cdr(Targs), F64Set, al_cdr(Ir), nil, nil),
+                    Ntm = xa_air_mk_term(
+                        xa_air_term_op(Tm),
+                        al_cons(al_car(Targs), al_nth(1, Br)),
+                        xa_air_term_src(Tm),
+                        xa_air_term_attrs(Tm)
+                    ),
+                    Ninsts = case al_null(al_nth(0, Br)) of
+                        true -> al_car(Ir);
+                        false ->
+                            xa_air_list_to_vec(
+                                xa_append_fast(
+                                    xa_air_w13b_vec_to_list(al_car(Ir), 0, al_len(al_car(Ir)), nil),
+                                    lists:reverse(al_nth(0, Br))
+                                )
+                            )
+                    end,
+                    xa_air_mk_blk(
+                        xa_air_blk_id(Blk),
+                        xa_air_blk_name(Blk),
+                        xa_air_blk_params(Blk),
+                        Ninsts,
+                        Ntm,
+                        xa_air_blk_attrs(Blk)
+                    )
+            end
     end.
 
 %% Alien semantics helpers

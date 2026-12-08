@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 143 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -3884,6 +3884,214 @@ pub fn xa_air_m4a_selftest() -> Val {
         vec![true, "xa-air-m4a-selftest"]
     } else {
         vec![None, "xa-air-m4a-selftest", reverse(e9)]
+    }
+}
+
+/// Audit every audited B3 cold-sink routine in `xa-air-dual-b3-sinks` from its actual AIR-L body in `xa-air-rt-core-mod`,
+/// and confirm non-sinks (`rt_add2`, `rt_b_cons`) fail the body audit.
+pub fn xa_air_w13b_audit_sinks(sinks: Val, errs: Val) -> Val {
+    let rm = xa_air_rt_core_mod("x86-64");
+    if al_truthy(&(xa_air_err_p(rm))) {
+        cons("b3-rt-core-mod-err", errs)
+    } else {
+        let rt_m = (if (pairp(rm) && al_eq(head(rm), sym("air-mod"))) { rm } else { tail(rm) });
+        let rt_fm = xa_air_sroa_fn_map(xa_air_mod_funcs(rt_m), HashMap::new());
+        let e1 = xa_air_w13b_audit_sink_list(sinks, rt_fm, errs);
+        let e2 = if (rt_fm.contains_key("rt_add2") && al_truthy(&(xa_air_w13b_audit_sink_fn(rt_fm.get("rt_add2"))))) {
+            cons("b3-non-sink-rt_add2-passed", e1)
+        } else {
+            e1
+        };
+        if (rt_fm.contains_key("rt_b_cons") &&
+            al_truthy(&(xa_air_w13b_audit_sink_fn(rt_fm.get("rt_b_cons"))))) {
+            cons("b3-non-sink-rt_b_cons-passed", e2)
+        } else {
+            e2
+        }
+    }
+}
+
+/// Build a list of `n` copies of `v`.
+pub fn xa_air_w13b_rep_n(n: Val, v: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        acc
+    } else {
+        xa_air_w13b_rep_n(al_wrap((n - 1)), v, cons(v, acc))
+    }
+}
+
+/// W13-B unit selftest: layout engine (x64 SysV, AArch64, Win64; Tier-1, Tier-2, raw-mv, standalone raw-mv, legacy
+/// SIMD overflow), real AIR-body B3 sink audit & placement, `xa-air-dual-abi-desc` (XAO1 & XAO7), and ABI verifier.
+pub fn xa_air_w13b_selftest() -> Val {
+    let x64 = xa_air_ra_target_x64();
+    let a64 = xa_air_ra_target_a64();
+    let w64 = xa_air_ra_target_win64();
+    let f17 = xa_air_w13b_rep_n(17, "f64", None);
+    let f33 = xa_air_w13b_rep_n(33, "f64", None);
+    let lx17 = xa_air_int_arg_layout(x64, sym("raw-f64-v2"), f17, vec!["f64"]);
+    let la17 = xa_air_int_arg_layout(a64, sym("raw-f64-v2"), f17, vec!["f64"]);
+    let lw17 = xa_air_int_arg_layout(w64, sym("raw-f64-v2"), f17, vec!["f64"]);
+    let lx33 = xa_air_int_arg_layout(x64, sym("raw-f64-v2"), f33, vec!["f64"]);
+    let lmv = xa_air_int_arg_layout(x64, sym("raw-mv"), vec!["val", "val"], vec!["i64", "f64", "val", "f64"]);
+    let lmvw = xa_air_int_arg_layout(
+        w64,
+        sym("raw-mv"),
+        vec!["val"],
+        vec!["f64", "f64", "f64", "f64", "f64", "f64", "f64"]
+    );
+    let e0 = xa_air_w13b_audit_sinks(xa_air_dual_b3_sinks(), None);
+    let e1 = if ((xa_air_int_arg_slot(lx17, 8) == vec![sym("fp"), "xmm8"]) &&
+            (xa_air_int_arg_slot(lx17, 14) == vec![sym("fp"), "xmm14"]) &&
+            (xa_air_int_arg_slot(lx17, 15) == vec![sym("tier2"), 0]) &&
+            (xa_air_int_arg_slot(lx17, 16) == vec![sym("tier2"), 1]) &&
+            (xa_air_int_tier2_count(lx17) == 2)) {
+        e0
+    } else {
+        cons("x64-v2-17", e0)
+    };
+    let e2 = if ((xa_air_int_arg_slot(la17, 8) == vec![sym("fp"), "d16"]) &&
+            (xa_air_int_arg_slot(la17, 15) == vec![sym("fp"), "d23"]) &&
+            (xa_air_int_arg_slot(la17, 16) == vec![sym("tier2"), 0]) &&
+            (xa_air_int_tier2_count(la17) == 1)) {
+        e1
+    } else {
+        cons("a64-v2-17", e1)
+    };
+    let e3 = if ((xa_air_int_arg_slot(lw17, 5) == vec![sym("fp"), "xmm5"]) &&
+            (xa_air_int_arg_slot(lw17, 6) == vec![sym("extra"), 0, sym("fp")]) &&
+            (xa_air_int_tier2_count(lw17) == 0)) {
+        e2
+    } else {
+        cons("win64-v2-unchanged", e2)
+    };
+    let e4 = if ((xa_air_int_arg_slot(lx33, 31) == vec![sym("tier2"), 16]) &&
+            (xa_air_int_arg_slot(lx33, 32) == vec![sym("boxed")]) &&
+            (xa_air_int_tier2_count(lx33) == 17)) {
+        e3
+    } else {
+        cons("x64-v2-33-boxed", e3)
+    };
+    let e5 = if ((xa_air_int_arg_slot(lmv, 0) == vec![sym("gpr"), 0]) &&
+            (xa_air_int_ret_slot(lmv, 0) == vec![sym("gpr"), "rax"]) &&
+            (xa_air_int_ret_slot(lmv, 1) == vec![sym("fp"), "xmm0"]) &&
+            (xa_air_int_ret_slot(lmv, 2) == vec![sym("gpr"), "rdx"]) &&
+            (xa_air_int_ret_slot(lmv, 3) == vec![sym("fp"), "xmm1"]) &&
+            (xa_air_int_ret_slot(lmvw, 5) == vec![sym("fp"), "xmm5"]) &&
+            (xa_air_int_ret_slot(lmvw, 6) == vec![sym("fp-overflow"), 6])) {
+        e4
+    } else {
+        cons("raw-mv-layout", e4)
+    };
+    let b3_blk = xa_air_mk_blk(
+        0,
+        "cold_err",
+        None,
+        vec![
+            xa_air_mk_inst(
+                vec![vec!["p0", "ptr"]],
+                "l.alloc",
+                vec![vec![sym("imm-i"), 16], vec![sym("imm-i"), 0]],
+                None,
+                None,
+                None
+            ),
+            xa_air_mk_inst(None, "call.rt", vec![vec![sym("imm-sym"), "rt_err_type"]], None, None, None),
+            xa_air_mk_inst(
+                None,
+                "call.rt",
+                vec![vec![sym("imm-sym"), "rt_err_len_type"], vec![sym("var"), "x"]],
+                None,
+                None,
+                None
+            )
+        ],
+        xa_air_mk_term("unreachable", None, None, None),
+        vec!["cold"]
+    );
+    let b3_rw = xa_air_h2l_b3_box_at_sink(b3_blk, map_put(HashMap::new(), "x", true));
+    let b3_is = xa_air_blk_insts(b3_rw);
+    let e6 = if ((b3_is.len() == 4) &&
+            (xa_air_inst_op(b3_is[0]).to_string() == "l.alloc") &&
+            (xa_air_inst_op(b3_is[1]).to_string() == "call.rt") &&
+            (xa_air_inst_op(b3_is[2]).to_string() == "h.f64.box") &&
+            (xa_air_inst_op(b3_is[3]).to_string() == "call.rt")) {
+        e5
+    } else {
+        cons("b3-box-placement", e5)
+    };
+    let wmod = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_pt-x_f64 ((x f64)) -> (f64) (attrs closed-world) (block entry ((x f64)) (ret x))))")));
+    let umod = xa_air_parse_mod(head(xa_std_parse_lisp("(air-module m (func __air_lam_q_f64 ((x f64)) -> (f64) (block entry ((x f64)) (ret x))))")));
+    let xao7_min = bytes_concat(vec!["XAO7", bytes_u32(0), xa_air_st_zeros(88, None)]);
+    let d1 = if al_truthy(&(xa_air_err_p(wmod))) {
+        ""
+    } else {
+        xa_air_dual_abi_desc(None, tail(wmod), None, "OBJ")
+    };
+    let d7 = if al_truthy(&(xa_air_err_p(wmod))) {
+        ""
+    } else {
+        xa_air_dual_abi_desc(None, tail(wmod), true, xao7_min)
+    };
+    let du = if al_truthy(&(xa_air_err_p(umod))) {
+        ""
+    } else {
+        xa_air_dual_abi_desc(None, tail(umod), None, "OBJ")
+    };
+    let p1 = xa_air_dual_abi_desc_extract(None, d1);
+    let recs = (if stringp(p1) { head(xa_std_parse_lisp(p1)) } else { None });
+    let rec0 = (if pairp(recs) { head(recs) } else { None });
+    let wsym = (if (pairp(rec0) && (xa_list_len(rec0) == 5)) { nth(1, rec0) } else { "" });
+    let e7 = (if (!stringp(p1)) { cons(vec!["b4-p1-nil", d1], e6) } else { (if (!(d7 == xao7_min)) { cons("b4-xao7-modified", e6) } else { (if (!(du == "OBJ")) { cons(vec!["b4-user-name-spoof", du], e6) } else { (if (!(pairp(rec0) &&
+        (xa_list_len(rec0) == 5) &&
+        al_eq(nth(0, rec0), sym("abi-desc")) &&
+        stringp(wsym) &&
+        (wsym.len() > 24) &&
+        al_truthy(&(string_eq_at(wsym, 0, "__air_w_"))) &&
+        ((&wsym[al_wrap((wsym.len() - 5))..wsym.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "_pt-x") &&
+        (nth(2, rec0) == vec![sym("params"), vec![0, "f64", sym("fp"), "xmm0"]]) &&
+        (nth(3, rec0) == vec![sym("rets"), vec![0, "f64", sym("fp"), "xmm0"]]) &&
+        (nth(4, rec0) == vec![sym("dropped-guards")]))) { cons(vec!["b4-shape", rec0], e6) } else { e6 }) }) }) });
+    let w64_fn = xa_air_mk_fn(
+        "__air_lam_w64_f7",
+        vec![
+            vec!["a0", "f64", None],
+            vec!["a1", "f64", None],
+            vec!["a2", "f64", None],
+            vec!["a3", "f64", None],
+            vec!["a4", "f64", None],
+            vec!["a5", "f64", None],
+            vec!["a6", "f64", None]
+        ],
+        vec!["f64"],
+        0,
+        0,
+        vec![],
+        HashMap::new(),
+        None,
+        HashMap::new(),
+        vec!["raw-f64-v2"]
+    );
+    let w64_ev = xa_be_x64_tier2_dump_ev_tgt(w64_fn, None, w64);
+    let e8 = if ((string_find(w64_ev, "(5 f64 fp xmm5)", 0) >= 0) &&
+            (string_find(w64_ev, "(6 f64 extra (0 fp))", 0) >= 0) &&
+            (string_find(w64_ev, "xmm6", 0) < 0)) {
+        e7
+    } else {
+        cons("win64-mir-dump-ev", e7)
+    };
+    if e8.is_none() {
+        vec![true, "xa-air-w13b-selftest"]
+    } else {
+        vec![None, "xa-air-w13b-selftest", reverse(e8)]
+    }
+}
+
+/// Build a string of `n` NUL bytes for minimal XAO7 framing selftest fixtures.
+pub fn xa_air_st_zeros(n: Val, acc: Val) -> Val {
+    if (n <= 0) {
+        bytes_concat(acc)
+    } else {
+        xa_air_st_zeros(al_wrap((n - 1)), cons(bytes_byte(0), acc))
     }
 }
 

@@ -260,7 +260,17 @@ pub fn xa_be_a64_emit_ret(bid: Val, args: Val, air_fn: Val, ctx: Val, st: Val) -
     };
     let ng = xa_list_len(gpr_items);
     let no_tc_p = (if (ctx.len() > 14) { al_at(ctx, 14) } else { None });
-    let epi_info = (if (fp_items.is_none() && (ng <= 1) && (ctx.len() > 12)) { al_at(ctx, 12) } else { None });
+    let raw_mv_p = xa_air_int_fn_raw_mv_p(air_fn);
+    let _rmv_chk = if (al_truthy(&(raw_mv_p)) && ((ng > 8) || (al_wrap((ng + xa_list_len(fp_items))) > 8))) {
+        panic!("{}", concat("A64 raw-mv ret overflow: ng=", ng.to_string()))
+    } else {
+        None
+    };
+    let epi_info = if ((!al_truthy(&(raw_mv_p))) && fp_items.is_none() && (ng <= 1) && (ctx.len() > 12)) {
+        al_at(ctx, 12)
+    } else {
+        None
+    };
     if (ng == 0) {
         let s0 = xa_be_a64_emit(vec![sym("movz"), 0, 7, 0], st_fp);
         if ((!epi_info.is_none()) && (!(bid == nth(0, epi_info))) && (nth(2, epi_info)).contains_key(bid)) {
@@ -271,7 +281,11 @@ pub fn xa_be_a64_emit_ret(bid: Val, args: Val, air_fn: Val, ctx: Val, st: Val) -
             } else {
                 s0
             };
-            let s2 = (if al_truthy(&(no_tc_p)) { s1 } else { xa_be_a64_emit(vec![sym("str-x"), 31, 28, 224], s1) });
+            let s2 = if (al_truthy(&(no_tc_p)) || al_truthy(&(raw_mv_p))) {
+                s1
+            } else {
+                xa_be_a64_emit(vec![sym("str-x"), 31, 28, 224], s1)
+            };
             let __th_1 = s2;
             let __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1);
             let __th_3 = xa_be_a64_emit_epilogue(fr, __th_2);
@@ -290,14 +304,22 @@ pub fn xa_be_a64_emit_ret(bid: Val, args: Val, air_fn: Val, ctx: Val, st: Val) -
             } else {
                 s0
             };
-            let s2 = (if al_truthy(&(no_tc_p)) { s1 } else { xa_be_a64_emit(vec![sym("str-x"), 31, 28, 224], s1) });
+            let s2 = if (al_truthy(&(no_tc_p)) || al_truthy(&(raw_mv_p))) {
+                s1
+            } else {
+                xa_be_a64_emit(vec![sym("str-x"), 31, 28, 224], s1)
+            };
             let __th_1 = s2;
             let __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1);
             let __th_3 = xa_be_a64_emit_epilogue(fr, __th_2);
             xa_be_a64_emit(vec![sym("ret")], __th_3)
         }
     } else {
-        let st1 = xa_be_a64_store_mv_extra_typed(gpr_items, 0, loc_map, vmap, fr, data_map, st_fp);
+        let st1 = if al_truthy(&(raw_mv_p)) {
+            st_fp
+        } else {
+            xa_be_a64_store_mv_extra_typed(gpr_items, 0, loc_map, vmap, fr, data_map, st_fp)
+        };
         let tret = vec!["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
         let mv_pairs = xa_be_a64_typed_reg_pairs(gpr_items, tret, None, vmap, loc_map, None, None);
         let reg_pairs = head(mv_pairs);
@@ -310,19 +332,23 @@ pub fn xa_be_a64_emit_ret(bid: Val, args: Val, air_fn: Val, ctx: Val, st: Val) -
         };
         let st3 = xa_be_a64_load_imm_typed_args(imm_items, loc_map, vmap, fr, data_map, st2);
         let frameless_p = xa_be_a64_fr_frameless_p(fr);
-        let st4 = {
-            let __th_1 = st3;
-            let __th_2 = xa_be_a64_emit_imm64(16, ng, __th_1);
-            let __th_3 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_2);
-            let __th_4 = xa_be_a64_emit(
-                if al_truthy(&(frameless_p)) {
-                    vec![sym("mov-rr"), 16, 29]
-                } else {
-                    vec![sym("ldr-x"), 16, 29, 0]
-                },
-                __th_3
-            );
-            xa_be_a64_emit(vec![sym("str-x"), 16, 28, 224], __th_4)
+        let st4 = if (al_truthy(&(no_tc_p)) || al_truthy(&(raw_mv_p))) {
+            st3
+        } else {
+            {
+                let __th_1 = st3;
+                let __th_2 = xa_be_a64_emit_imm64(16, ng, __th_1);
+                let __th_3 = xa_be_a64_emit(vec![sym("str-x"), 16, 28, 216], __th_2);
+                let __th_4 = xa_be_a64_emit(
+                    if al_truthy(&(frameless_p)) {
+                        vec![sym("mov-rr"), 16, 29]
+                    } else {
+                        vec![sym("ldr-x"), 16, 29, 0]
+                    },
+                    __th_3
+                );
+                xa_be_a64_emit(vec![sym("str-x"), 16, 28, 224], __th_4)
+            }
         };
         let __th_1 = st4;
         let __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1);
@@ -1896,11 +1922,16 @@ pub fn xa_be_a64_lower_term(bid: Val, term: Val, next_bid: Val, air_fn: Val, ctx
             let cname = xa_air_v_callee_name(args);
             let flbl = xa_be_a64_fn_lbl(cname, fn_lbl_map);
             let tg = xa_be_a64_retguard_code(xa_air_term_attrs(term));
+            let lay = xa_air_int_call_layout(term, xa_air_ra_target_a64());
+            let st0 = if lay.is_none() {
+                xa_be_a64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, st)
+            } else {
+                xa_be_a64_emit_abi_args_setup(lay, tail(args), None, valtbl, loc_map, vmap, fr, data_map, true, st)
+            };
             let st1 = {
-                let __th_1 = st;
-                let __th_2 = xa_be_a64_emit_fixed_args_setup(tail(args), None, valtbl, loc_map, vmap, fr, data_map, __th_1);
-                let __th_3 = xa_be_a64_emit_prof_exit(fr, __th_2);
-                xa_be_a64_emit_epilogue(fr, __th_3)
+                let __th_1 = st0;
+                let __th_2 = xa_be_a64_emit_prof_exit(fr, __th_1);
+                xa_be_a64_emit_epilogue(fr, __th_2)
             };
             if tg.is_none() {
                 xa_be_a64_emit(vec![sym("b"), flbl], st1)

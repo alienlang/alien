@@ -4336,7 +4336,14 @@ pub fn xa_dump_air_m4b_image_to(forms: Val, elf_path: Val, dump_path: Val, o2: V
         user_irs,
         init_args
     ];
-    let smir = xa_m4b_fmt_user_mir_irs(user_irs, jtbl_m, cons("(\n", None));
+    let smir = xa_m4b_fmt_user_mir_irs(
+        user_irs,
+        lfuncs,
+        fn_lbl_map,
+        jtbl_m,
+        xa_cmod_xcmdata(modf),
+        cons("(\n", None)
+    );
     let dump = xa_cat5(
         xa_cat5(
             "(",

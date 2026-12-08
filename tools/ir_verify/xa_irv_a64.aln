@@ -1251,7 +1251,7 @@
 
 ;; Return the bitmask of FP/SIMD destination registers v0..v31 written by `ins` (scalar FP ops, FP loads, NEON lane and
 ;; vector ops, `fmov-dx`/`scvtf-dx`/`v-dup-gpr` from a GPR); `bl`/`blr` count none here.
-(def- xav-a64-fp-dest-mask ((ins list)) -> i64
+(def xav-a64-fp-dest-mask ((ins list)) -> i64
   (case (car ins)
     ;; the most frequent (integer) opcodes first (case tests its keys in order)
     ((add-i mov-rr stp-off movz stur-x adr-lbl-add str-x lbl sub-i ldur-x bl bcond ldp-off cmp-i b ldr-x cmp-r and-bm) 0)
@@ -1604,7 +1604,7 @@
 ;; Advance exact `tc-ptrs`, `stk-ptrs` (unified entry-SP-relative, framed or unframed), `unk-m`, and catch-record
 ;; provenance `(ctop-m, ccand-m, crec-m)` using a strict whitelist: ANY non-whitelisted op reading a pointer value
 ;; taints its written GPRs into `unk-m`, and non-plain TC loads taint their destination into `unk-m`.
-(def- xav-a64-step-ptrs ((ins list) (st vec) (wmask i64) (framed bool) (sp-off i64) (fp-off i64))
+(def- xav-a64-step-ptrs ((ins list) (st vec) (wmask i64) (framed bool) (sp-off i64) (fp-off i64) (t2-in-b i64))
   -> (values xai-int-int-map xai-int-int-map i64 i64 i64 i64)
   (let* ((op (car ins))
          (keep (fxxor wmask 2147483647))
@@ -1637,7 +1637,7 @@
            ((and (not is-tc) (eq op 'ldr-x) (fx= (xav-i3 ins) 0) (fx< (xav-i2 ins) 31)
                  (not (fx= (fxand (fxor ctop-in crec-in) (xav-bit (xav-i2 ins))) 0)))
             (values tc0 stk0 (fxor unk0 rbit) (fxor ctop0 rbit) ccand0 crec0))
-           ((not is-tc) (values tc0 stk0 (fxor unk0 (xav-a64-link-taint-mask ins st wmask)) ctop0 ccand0 crec0))
+           ((not is-tc) (values tc0 stk0 (fxor unk0 (xav-a64-link-taint-mask ins st wmask t2-in-b)) ctop0 ccand0 crec0))
            ((and (eq op 'ldr-x) (fx= (fx+ toff (xav-i3 ins)) 208))
             (values tc0 stk0 (fxor unk0 rbit) (fxor ctop0 rbit) ccand0 crec0))
            ((xav-a64-tc-plain-load-p ins toff) (values tc0 stk0 unk0 ctop0 ccand0 crec0))
@@ -1706,7 +1706,7 @@
       (t
        (let* ((pm (fxor (xav-a64-all-ptr-mask st) (xav-bit 31)))
               (reads-ptr (not (fx= (fxand (xav-a64-gpr-val-read-mask ins) pm) 0))))
-         (values tc0 stk0 (fxor unk0 (if reads-ptr (fxand wmask 2147483647) (xav-a64-link-taint-mask ins st wmask)))
+         (values tc0 stk0 (fxor unk0 (if reads-ptr (fxand wmask 2147483647) (xav-a64-link-taint-mask ins st wmask t2-in-b)))
                  ctop0 ccand0 crec0))))))
 
 ;; Advance `hp-pre` (`r -> exact positive byte delta above x27`, or `-1` for dynamic size); clears completely
@@ -2220,7 +2220,7 @@
 
 ;; Step one non-branch AArch64 instruction (including `bl`/`blr`), returning `(values ok next-st err)`.
 (def- xav-a64-step-inst ((ins list) (st vec) (fn-entries xai-str-set) (local-lbls xai-str-set)
-                         (strict-p bool) (fn-name str) (idx i64) (next-brk bool) (in-pat bool)) -> (values bool vec str)
+                         (strict-p bool) (fn-name str) (idx i64) (next-brk bool) (in-pat bool) (t2-in-b i64)) -> (values bool vec str)
   (let* ((op (car ins))
          (wmask (xav-a64-gpr-write-mask ins))
          (e-sa (xav-a64-sa-store-err ins st fn-name idx))
@@ -2229,7 +2229,7 @@
       (values nil st e-st)
       (bind (e-res nhp-rem) (xav-a64-check-reserved-writes ins st wmask strict-p fn-name idx)
         (let ((e-pol (if (equal e-res "")
-                       (xav-a64-inst-policy-err ins st fn-entries local-lbls strict-p fn-name idx)
+                       (xav-a64-inst-policy-err ins st fn-entries local-lbls strict-p fn-name idx t2-in-b)
                        e-res)))
           (if (not (equal e-pol ""))
             (values nil st e-pol)
@@ -2241,7 +2241,7 @@
                     (let ((nsaves (if (and (at st 2) (not nfps)) (map) nsaves1)))
                       (bind (nub num) (xav-a64-step-ubnds ins (at st 6) (at st 7) wmask)
                         (bind (ntc nstk nunk nctop nccand ncrec)
-                          (xav-a64-step-ptrs ins st wmask nfr nsp nfpo)
+                          (xav-a64-step-ptrs ins st wmask nfr nsp nfpo t2-in-b)
                           (let* ((nconsts (xav-a64-step-consts ins (at st 13) wmask fn-entries strict-p fn-name))
                                  (nhp-pre (xav-a64-step-hp-pre ins (at st 8) (at st 13) wmask))
                                  (keep (fxxor wmask 2147483647))
@@ -2575,13 +2575,13 @@
 ;; by a call to a noreturn trap / unwind label (xav-a64-trap-lbl-p), whose fallthrough never executes.
 (def- xav-a64-step-blk-body ((imap vec) (s i64) (i i64) (lim i64) (st vec) (fn-entries xai-str-set)
                              (local-lbls xai-str-set) (l2b xai-str-int-map) (strict-p bool) (fn-name str)
-                             (acc list)) -> (values bool vec str list bool)
+                             (acc list) (t2-in-b i64)) -> (values bool vec str list bool)
   (if (fx>= i lim)
     (values t st "" acc nil)
     (let* ((ins (at imap i))
            (next-brk (and (fx< (fx+ i 1) (vec-len imap)) (equal (at imap (fx+ i 1)) '(brk 0))))
            (k (xav-a64-catch-enter-k imap s lim i)))
-      (bind (ok nst err) (xav-a64-step-inst ins st fn-entries local-lbls strict-p fn-name i next-brk (fx>= k 0))
+      (bind (ok nst err) (xav-a64-step-inst ins st fn-entries local-lbls strict-p fn-name i next-brk (fx>= k 0) t2-in-b)
         (if (or (not ok) (not (equal (xav-a64-fuel-tick-err imap s i st fn-name) "")))
           (values nil st (if (not ok) err (xav-a64-fuel-tick-err imap s i st fn-name)) acc nil)
           (bind (okc nst2 errc edges) (xav-a64-catch-step ins st nst imap s k i l2b fn-name)
@@ -2590,7 +2590,7 @@
                 ((not okc) (values nil st errc acc nil))
                 ((and (eq (car ins) 'bl) (xav-a64-trap-lbl-p (xav-i1 ins))) (values t nst2 "" acc1 t))
                 (t (xav-a64-step-blk-body imap s (fx+ i 1) lim nst2 fn-entries local-lbls l2b strict-p fn-name
-                     acc1))))))))))
+                     acc1 t2-in-b))))))))))
 
 ;; Validate a block terminator and return its outgoing `(dst-blk . dst-st)` edge list.
 (def- xav-a64-step-term ((imap vec) (b i64) (nb i64) (s i64) (e i64) (st vec) (l2b xai-str-int-map)
@@ -2719,7 +2719,7 @@
 ;; Run worklist fixpoint dataflow verification over all reachable AArch64 basic blocks.
 (def- xav-a64-wl-loop ((wl list) (in-map (map i64 vec)) (bmap vec) (imap vec) (l2b xai-str-int-map)
                        (llbls xai-str-set) (jtbl-m (map str list)) (fn-entries xai-str-set)
-                       (strict-p bool) (fn-name str) (steps i64) (max-steps i64)) -> (values bool str)
+                       (strict-p bool) (fn-name str) (steps i64) (max-steps i64) (t2-in-b i64)) -> (values bool str)
   (cond
     ((null wl) (values t "OK"))
     ((fx> steps max-steps) (values nil (cat fn-name ": AArch64 CFG dataflow exceeded step budget")))
@@ -2738,7 +2738,7 @@
                         ((xav-a64-term-op-p last-op) (fx- e 1))
                         (t e))))
        (bind (okb st1 eb xedges dead) (xav-a64-step-blk-body imap s s body-end st0 fn-entries llbls l2b strict-p fn-name
-                                        nil)
+                                        nil t2-in-b)
          (cond
            ((not okb) (values nil eb))
            (dead
@@ -2746,7 +2746,7 @@
               (if (not okp)
                 (values nil ep)
                 (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
-                  fn-name (fx+ steps 1) max-steps))))
+                  fn-name (fx+ steps 1) max-steps t2-in-b))))
            (is-catch-tail
             (cond
               ((not (and (not (fx= (fxand (at st1 20) 2) 0)) (not (fx= (fxand (at st1 17) (xav-bit 9)) 0))))
@@ -2759,7 +2759,7 @@
                  (if (not okp)
                    (values nil ep)
                    (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
-                     fn-name (fx+ steps 1) max-steps))))))
+                     fn-name (fx+ steps 1) max-steps t2-in-b))))))
            (t
             (bind (okt edges et)
               (xav-a64-step-term imap b nb s e st1 l2b jtbl-m fn-entries strict-p fn-name)
@@ -2774,7 +2774,7 @@
                      (if (not okp)
                        (values nil ep)
                        (xav-a64-wl-loop nwl nim bmap imap l2b llbls jtbl-m fn-entries strict-p
-                         fn-name (fx+ steps 1) max-steps))))))))))))))
+                         fn-name (fx+ steps 1) max-steps t2-in-b))))))))))))))
 
 ;;; ---- A6: Module-Level Verification & CLI / File Entrypoints ----
 
@@ -2848,10 +2848,9 @@
                                                 (xav-a64-entry-st)))))
                     (bind (ok msg)
                       (xav-a64-wl-loop (list 0) in-map bmap imap l2b llbls jtbl-m fn-entries strict-p
-                        fn-name 0 (fx+ 256 (fx* nb 32)))
+                        fn-name 0 (fx+ 256 (fx* nb 32)) (xav-t2-fn-in-bytes fent lmod))
                       (bind (ok1 msg1) (if ok (xav-a64-csp-check fent imap cfg lmod) (values ok msg))
-                        (bind (ok2 msg2) (if ok1 (xav-a64-tier2-check fent imap cfg lmod) (values ok1 msg1))
-                          (values ok2 msg2 n))))))))))))))
+                        (values ok1 msg1 n)))))))))))))
 
 ;; Verify all AArch64 MIR functions in a dump sequentially, totaling verified instruction count; a root entrypoint
 ;; that reads x9 on entry (`roots` value t, xav-a64-env-roots) or a function materializing a refused static closure
@@ -2928,7 +2927,11 @@
                           0 0 lmod)
                         (if (not ok-m)
                           (values nil (cat "[" mode " A64-MIR] " msg-m) (fx+ nf-h nf-l) mf mi)
-                          (values t "OK" (fx+ nf-h nf-l) mf mi))))))))))))))))
+                          (let ((v2-p (equal (nth 1 (xav-mir-dump-root-of form "a64")) 2)))
+                            (bind (ok-t2 msg-t2) (xav-a64-tier2-verify-mod mir-fns lmod v2-p)
+                              (if (not ok-t2)
+                                (values nil (cat "[" mode " A64-MIR-T2] " msg-t2) (fx+ nf-h nf-l) mf mi)
+                                (values t "OK" (fx+ nf-h nf-l) mf mi)))))))))))))))))))
 
 ;; Verify a parsed dump file containing either an AArch64 MIR dump or a standard AIR/x86-64 MIR dump.
 (def xav-a64-verify-air-file-rt ((air-path str) (rt-tbls list)) -> (values bool str i64 i64 i64) (!fs-ro !try)
