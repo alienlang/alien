@@ -450,7 +450,8 @@
   (def- fill-lens-run ((lens !i32-vec) (sym i64) (cnt i64) (val i64)) -> !i32-vec
     (if (fx<= cnt 0) lens (fill-lens-run (i32-vec-set lens sym val) (fx+ sym 1) (fx- cnt 1) val)))
 
-  ;; Decode alphabet code lengths using the 5-bit code-length table (alpha entries pre-charged before allocation).
+  ;; Decode alphabet code lengths with the 5-bit code-length table (alpha pre-charged); RFC 7932 §3.5 requires an exact
+  ;; Kraft fill here, so a one-symbol data code must use the simple form (NSYM = 1), never a complex code.
   (def- read-sym-lens-loop ((st BrBits) (cl-ht HuffTable) (alpha i64) (sym i64) (space i64)
                             (prev i64) (rep i64) (rep-cl i64) (nz i64) (last-s i64) (lens !i32-vec))
     -> (res/Result (pair (pair i32-vec (pair i64 i64)) BrBits) HuffErr)
@@ -458,7 +459,7 @@
       (cond
         ((fx< space 0) (res/Err (HuffCorrupt "sym-oversubscribed")))
         ((fx= nz 0) (res/Err (HuffCorrupt "sym-empty")))
-        ((and (fx> space 0) (not (fx= nz 1))) (res/Err (HuffCorrupt "sym-incomplete")))
+        ((fx> space 0) (res/Err (HuffCorrupt "sym-incomplete")))
         (t (res/Ok (cons (cons lens (cons nz last-s)) st))))
       (match (br-huff-decode st cl-ht)
         ((res/Err e) (res/Err e))
@@ -511,13 +512,8 @@
                    (match (read-sym-lens-loop st1w cl-ht alpha 0 32768 8 0 0 0 0 (i32-vec-make alpha 0))
                      ((res/Err e) (res/Err e))
                      ((res/Ok p2)
-                      (let* ((s-info (car p2)) (slens (car s-info)) (snz (car (cdr s-info)))
-                             (slast (cdr (cdr s-info)))
-                             ;; Release temporary 5-bit cl-ht before Stage (b) exact check and final table build.
-                             (st2 (with-aux (cdr p2) saved-aux)))
-                        (if (fx= snz 1)
-                          (single-sym-table st2 slast)
-                          (build-huff-table st2 slens alpha 8 15 (fx+ alpha 32))))))))))))))))
+                      ;; Release temporary 5-bit cl-ht before Stage (b) exact check and final table build.
+                      (build-huff-table (with-aux (cdr p2) saved-aux) (car (car p2)) alpha 8 15 (fx+ alpha 32))))))))))))))
 
   ;; Read one RFC 7932 prefix code (simple or complex) for an alphabet of size alpha >= 2.
   (def br-read-prefix-code ((st BrBits) (alpha i64)) -> (res/Result (pair HuffTable BrBits) HuffErr)
@@ -551,8 +547,9 @@
   (def- mtf-shift ((mtf !i32-vec) (j i64)) -> !i32-vec
     (if (fx<= j 0) mtf (mtf-shift (i32-vec-set mtf j (i32-vec-ref mtf (fx- j 1))) (fx- j 1))))
 
-  ;; Apply RFC 7932 section 7.3 inverse move-to-front transform across cmap[0..n), charging 1+v work per entry.
-  (def- imtf-loop ((st BrBits) (cmap i32-vec) (mtf !i32-vec) (i i64) (n i64))
+  ;; Apply RFC 7932 section 7.3 inverse move-to-front in place on the affine cmap[i..n), charging 1+v work per entry
+  ;; (a shared cmap would make every i32-vec-set copy the whole map: O(map-size) per entry).
+  (def- imtf-loop ((st BrBits) (cmap !i32-vec) (mtf !i32-vec) (i i64) (n i64))
     -> (res/Result (pair i32-vec BrBits) HuffErr)
     (if (fx>= i n)
       (res/Ok (cons cmap st))
@@ -561,15 +558,25 @@
           ((res/Err e) (res/Err e))
           ((res/Ok st1)
            (let* ((sym (i32-vec-ref mtf v))
-                  (c1 (i32-vec-set cmap i sym))
+                  ((c1 !i32-vec) (i32-vec-set cmap i sym))
                   ((m1 !i32-vec) (if (fx= v 0) mtf (i32-vec-set (mtf-shift mtf v) 0 sym))))
              (imtf-loop st1 c1 m1 (fx+ i 1) n)))))))
 
-  ;; Decode context-map entries using RLE-zero encoding and prefix table ht.
-  (def- cmap-decode-loop ((st BrBits) (ht HuffTable) (rle-max i64) (num-trees i64) (i i64) (n i64) (cmap !i32-vec))
+  ;; Release the context-map prefix table (aux back to base-aux), read the IMTF bit, and invert the still-affine map.
+  (def- cmap-finish ((st BrBits) (base-aux i64) (n i64) (cmap !i32-vec)) -> (res/Result (pair i32-vec BrBits) HuffErr)
+    (match (br-read-bits (with-aux st base-aux) 1)
+      ((res/Err e) (res/Err e))
+      ((res/Ok p4)
+       (if (fx= (car p4) 0)
+         (res/Ok (cons cmap (cdr p4)))
+         (imtf-loop (cdr p4) cmap (init-mtf (i32-vec-make 256 0) 0 256) 0 n)))))
+
+  ;; Decode context-map entries using RLE-zero encoding and prefix table ht, then finish via cmap-finish.
+  (def- cmap-decode-loop ((st BrBits) (ht HuffTable) (rle-max i64) (num-trees i64) (i i64) (n i64) (base-aux i64)
+                          (cmap !i32-vec))
     -> (res/Result (pair i32-vec BrBits) HuffErr)
     (if (fx>= i n)
-      (res/Ok (cons cmap st))
+      (cmap-finish st base-aux n cmap)
       (match (br-huff-decode st ht)
         ((res/Err e) (res/Err e))
         ((res/Ok p0)
@@ -578,7 +585,7 @@
              ((fx= code 0)
               (match (br-charge-work st0 1)
                 ((res/Err e) (res/Err e))
-                ((res/Ok st1) (cmap-decode-loop st1 ht rle-max num-trees (fx+ i 1) n cmap))))
+                ((res/Ok st1) (cmap-decode-loop st1 ht rle-max num-trees (fx+ i 1) n base-aux cmap))))
              ((fx<= code rle-max)
               (match (br-read-bits st0 code)
                 ((res/Err e) (res/Err e))
@@ -588,7 +595,7 @@
                      (res/Err (HuffCorrupt "cmap-run-oob"))
                      (match (br-charge-work (cdr p1) run)
                        ((res/Err e) (res/Err e))
-                       ((res/Ok st1) (cmap-decode-loop st1 ht rle-max num-trees (fx+ i run) n cmap))))))))
+                       ((res/Ok st1) (cmap-decode-loop st1 ht rle-max num-trees (fx+ i run) n base-aux cmap))))))))
              (t
               (let ((val (fx- code rle-max)))
                 (if (fx>= val num-trees)
@@ -596,7 +603,7 @@
                   (match (br-charge-work st0 1)
                     ((res/Err e) (res/Err e))
                     ((res/Ok st1)
-                     (cmap-decode-loop st1 ht rle-max num-trees (fx+ i 1) n (i32-vec-set cmap i val)))))))))))))
+                     (cmap-decode-loop st1 ht rle-max num-trees (fx+ i 1) n base-aux (i32-vec-set cmap i val)))))))))))))
 
   ;; Decode an RFC 7932 section 7.3 context map of map-size entries over 1..num-trees prefix codes.
   (def br-read-context-map ((st BrBits) (map-size i64) (num-trees i64))
@@ -618,18 +625,9 @@
                    (match (br-read-prefix-code (cdr p1) (fx+ num-trees rle-max))
                      ((res/Err e) (res/Err e))
                      ((res/Ok p2)
-                      (match (cmap-decode-loop (cdr p2) (car p2) rle-max num-trees 0 map-size (i32-vec-make map-size 0))
-                        ((res/Err e) (res/Err e))
-                        ((res/Ok p3)
-                         ;; Release temporary context-map prefix table, keeping map-size in aux.
-                         (let ((st3 (with-aux (cdr p3) base-aux)))
-                           (match (br-read-bits st3 1)
-                             ((res/Err e) (res/Err e))
-                             ((res/Ok p4)
-                              (if (fx= (car p4) 0)
-                                (res/Ok (cons (car p3) (cdr p4)))
-                                (imtf-loop (cdr p4) (car p3) (init-mtf (i32-vec-make 256 0) 0 256)
-                                           0 map-size)))))))))))))))))))
+                      ;; The decode loop releases the temporary prefix table (keeping map-size in aux) before IMTF.
+                      (cmap-decode-loop (cdr p2) (car p2) rle-max num-trees 0 map-size base-aux
+                                        (i32-vec-make map-size 0))))))))))))))
 
   ;; RFC 7932 section 6 block-count base table (symbols 0..25).
   (def- bcount-base () -> (vec i64)
