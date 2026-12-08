@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 212 fns, 16 structs | 72 effectful]
+# [Alien pure view (python) | 216 fns, 16 structs | 72 effectful]
 # effects: spawn=6
 from __future__ import annotations
 from dataclasses import dataclass
@@ -970,6 +970,7 @@ class AcrQuic__QConn:
     cids: qcc.Qcids
     rd: Pid[AcrQuic__QMsg] | None
     ku: qtx.Qkeyup
+    ku_prev_exp: int
     gso: qtx.Qgso
     app_goaway: int
 
@@ -1071,6 +1072,7 @@ def acr_quic__new_conn(client: bool, fd: int, ip: str, port: int, dcid: str, sci
         qcc.cids_init(scid),
         rd,
         qtx.ku_empty(),
+        -1,
         qtx.make_qgso(True, None, 0, 0),
         -1
     )
@@ -1693,6 +1695,14 @@ def acr_quic__count_path_resps(fs: list[AcrQuic__QFrame], acc: int) -> int:
     else:
         return acr_quic__count_path_resps(tail(fs), (lambda __xar_m: (al_wrap((acc + 1)) if isinstance(__xar_m, AcrQuic__FPathResponse) else acc))(head(fs)))
 
+# Count queued RETIRE_CONNECTION_ID frames in pending space 2.
+# local
+def acr_quic__count_retires(fs: list[AcrQuic__QFrame], acc: int) -> int:
+    if (fs is None):
+        return acc
+    else:
+        return acr_quic__count_retires(tail(fs), (lambda __xar_m: (al_wrap((acc + 1)) if isinstance(__xar_m, AcrQuic__FRetireConnId) else acc))(head(fs)))
+
 # Queue RETIRE_CONNECTION_ID frames for sequence numbers retired by retire_prior_to.
 # local
 def acr_quic__queue_retires(c: AcrQuic__QConn, seqs: list[int]) -> AcrQuic__QConn:
@@ -1701,7 +1711,7 @@ def acr_quic__queue_retires(c: AcrQuic__QConn, seqs: list[int]) -> AcrQuic__QCon
     else:
         return acr_quic__queue_retires(acr_quic__queue_frame(c, 2, AcrQuic__FRetireConnId(head(seqs))), tail(seqs))
 
-# Validate and apply a peer NEW_CONNECTION_ID frame (RFC 9000 Section 19.15).
+# Validate and apply a peer NEW_CONNECTION_ID frame (RFC 9000 Section 19.15), capping queued retires at 8.
 # local
 def acr_quic__on_new_conn_id(c: AcrQuic__QConn, seq: int, ret: int, cid: str, tok: str) -> AcrQuic__QConn:
     if ((seq < 1) or
@@ -1713,8 +1723,12 @@ def acr_quic__on_new_conn_id(c: AcrQuic__QConn, seq: int, ret: int, cid: str, to
         return acr_quic__fail(c, 7, "invalid NEW_CONNECTION_ID")
     else:
         r = qcc.cids_on_peer_new(acr_quic__qconn_cids(c), acr_quic__qconn_dcid(c), seq, ret, cid, tok)
+        rseqs = tail(tail(r))
         c1 = acr_quic__qconn_with_dcid(acr_quic__qconn_with_cids(c, head(r)), head(tail(r)))
-        return acr_quic__queue_retires(c1, tail(tail(r)))
+        if (al_wrap((acr_quic__count_retires(acr_quic__qspace_pending(acr_quic__qconn_sp2(c1)), 0) + al_len(rseqs))) > 8):
+            return acr_quic__fail(c1, 9, "CONNECTION_ID_LIMIT_ERROR")
+        else:
+            return acr_quic__queue_retires(c1, rseqs)
 
 # Process an application-space-only frame.
 # local
@@ -1885,9 +1899,21 @@ def acr_quic__rotate_tx_keys(c: AcrQuic__QConn) -> AcrQuic__QConn:
     ntx = acr_quic__make_qkeys(head(tail(r)), tail(tail(r)), acr_quic__qkeys_hp(tx))
     return acr_quic__qconn_with_ku(acr_quic__cset(c, 2, acr_quic__qspace_with_tx(sp, ntx)), head(r))
 
+# Clear expired previous-phase 1-RTT receive keys once the 3-PTO window elapses (RFC 9001 Section 6.5).
+# local
+def acr_quic__expire_prev_ku(c: AcrQuic__QConn, now: int) -> AcrQuic__QConn:
+    exp = acr_quic__qconn_ku_prev_exp(c)
+    if ((exp >= 0) and (now >= exp)):
+        return acr_quic__qconn_with_ku_prev_exp(
+            acr_quic__qconn_with_ku(c, qtx.ku_clear_prev(acr_quic__qconn_ku(c))),
+            -1
+        )
+    else:
+        return c
+
 # Commit a verified 1-RTT Key Update result (status 1 or 2) after state, reserved-bit and dup-PN checks.
 # local
-def acr_quic__commit_1rtt_ku(c: AcrQuic__QConn, sp: AcrQuic__QSpace, rx: AcrQuic__QKeys, res: qtx.Kuopenres, st: int, ku2: qtx.Qkeyup) -> AcrQuic__QConn:
+def acr_quic__commit_1rtt_ku(c: AcrQuic__QConn, sp: AcrQuic__QSpace, rx: AcrQuic__QKeys, res: qtx.Kuopenres, st: int, ku2: qtx.Qkeyup, now: int) -> AcrQuic__QConn:
     if al_num_eq(st, 1):
         if al_num_eq(qtx.qkeyup_first_rx_pn(ku2), qtx.qkeyup_first_rx_pn(acr_quic__qconn_ku(c))):
             return c
@@ -1895,7 +1921,11 @@ def acr_quic__commit_1rtt_ku(c: AcrQuic__QConn, sp: AcrQuic__QSpace, rx: AcrQuic
             return acr_quic__qconn_with_ku(c, ku2)
     else:
         nrx = acr_quic__make_qkeys(qtx.kuopenres_rx_key(res), qtx.kuopenres_rx_iv(res), acr_quic__qkeys_hp(rx))
-        c1 = acr_quic__qconn_with_ku(acr_quic__cset(c, 2, acr_quic__qspace_with_rx(sp, nrx)), ku2)
+        exp = al_wrap((now + al_wrap((3 * qtx.pto_deadline_val(0, True, acr_quic__qconn_cc(c), 2)))))
+        c1 = acr_quic__qconn_with_ku_prev_exp(
+            acr_quic__qconn_with_ku(acr_quic__cset(c, 2, acr_quic__qspace_with_rx(sp, nrx)), ku2),
+            exp
+        )
         if al_truthy(qtx.kuopenres_rotate_tx(res)):
             return acr_quic__rotate_tx_keys(c1)
         else:
@@ -1910,10 +1940,11 @@ def acr_quic__open_failed(c: AcrQuic__QConn, ku2: qtx.Qkeyup) -> AcrQuic__QConn:
     else:
         return c1
 
-# Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4 delayed prev-phase keys,
+# Unprotect a 1-RTT packet with RFC 9001 Section 6 Key Update, Section 6.4/6.5 bounded prev-phase keys,
 # and Section 6.6 AEAD integrity limit enforcement (AEAD_LIMIT_REACHED = 0x0f).
 # local
-def acr_quic__on_1rtt_packet(c: AcrQuic__QConn, pkt: str, h: AcrQuic__QHdr, now: int) -> AcrQuic__QConn:
+def acr_quic__on_1rtt_packet(c0: AcrQuic__QConn, pkt: str, h: AcrQuic__QHdr, now: int) -> AcrQuic__QConn:
+    c = acr_quic__expire_prev_ku(c0, now)
     sp = acr_quic__qconn_sp2(c)
     rx = acr_quic__qspace_rx(sp)
     res = qtx.ku_unprotect_1rtt(
@@ -1939,7 +1970,15 @@ def acr_quic__on_1rtt_packet(c: AcrQuic__QConn, pkt: str, h: AcrQuic__QHdr, now:
         al_truthy(acr_quic__quic_pn_window_dup(acr_quic__qspace_rx_ranges(sp), acr_quic__qspace_rx_floor(sp), qtx.kuopenres_pn(res)))):
         return c
     else:
-        return acr_quic__accept_packet(acr_quic__commit_1rtt_ku(c, sp, rx, res, st, ku2), 2, h, acr_quic__make_qpacket(qtx.kuopenres_pn(res), qtx.kuopenres_payload(res), qtx.kuopenres_b0(res)), now)
+        return acr_quic__accept_packet(acr_quic__commit_1rtt_ku(c, sp, rx, res, st, ku2, now), 2, h, acr_quic__make_qpacket(qtx.kuopenres_pn(res), qtx.kuopenres_payload(res), qtx.kuopenres_b0(res)), now)
+
+# Total bytes currently held in pre-authentication early 1-RTT packet buffer.
+# local
+def acr_quic__list_byte_sum(xs: list[str], acc: int) -> int:
+    if (xs is None):
+        return acc
+    else:
+        return acr_quic__list_byte_sum(tail(xs), al_wrap((acc + al_len(head(xs)))))
 
 # Decrypt and process one packet (pkt starts at the packet; h parsed from it); a client drops server
 # Initials with a non-empty token (RFC 9000 Section 17.2.2).
@@ -1965,7 +2004,9 @@ def acr_quic__on_packet(c: AcrQuic__QConn, pkt: str, h: AcrQuic__QHdr, now: int)
         if (al_num_eq(i, 2) and
             (not al_truthy(acr_quic__qconn_client(c))) and
             al_num_eq(acr_quic__qconn_state(c), 0)):
-            if (al_len(acr_quic__qconn_early(c)) < 16):
+            if ((al_len(acr_quic__qconn_early(c)) < 16) and
+                (al_len(pkt) <= 1500) and
+                (al_wrap((acr_quic__list_byte_sum(acr_quic__qconn_early(c), 0) + al_len(pkt))) <= 16384)):
                 return acr_quic__qconn_with_early(c, append(acr_quic__qconn_early(c), [pkt]))
             else:
                 return c
@@ -2050,11 +2091,12 @@ def acr_quic__on_mig_dgram(c: AcrQuic__QConn, d: str, ip: str, port: int, now: i
             (not al_truthy(acr_quic__keys_ok(acr_quic__qspace_rx(acr_quic__qconn_sp2(c)))))):
             return c
         else:
-            sp2 = acr_quic__qconn_sp2(c)
+            c_ex = acr_quic__expire_prev_ku(c, now)
+            sp2 = acr_quic__qconn_sp2(c_ex)
             rx = acr_quic__qspace_rx(sp2)
             res = qtx.ku_unprotect_1rtt(
-                acr_quic__qconn_ku(c),
-                qhs_cipher(acr_quic__qconn_hs(c)),
+                acr_quic__qconn_ku(c_ex),
+                qhs_cipher(acr_quic__qconn_hs(c_ex)),
                 d,
                 acr_quic__qhdr_pnoff(h),
                 acr_quic__qhdr_end(h),
@@ -2066,21 +2108,21 @@ def acr_quic__on_mig_dgram(c: AcrQuic__QConn, d: str, ip: str, port: int, now: i
             st = qtx.kuopenres_status(res)
             ku2 = qtx.kuopenres_ku(res)
             if al_num_eq(st, 0):
-                return acr_quic__open_failed(c, ku2)
+                return acr_quic__open_failed(c_ex, ku2)
             elif al_truthy(reserved_set(None, qtx.kuopenres_b0(res))):
                 if al_num_eq(st, 2):
-                    return acr_quic__fail(c, 10, "reserved header bits set")
+                    return acr_quic__fail(c_ex, 10, "reserved header bits set")
                 else:
-                    return c
+                    return c_ex
             elif al_truthy(acr_quic__quic_pn_window_dup(acr_quic__qspace_rx_ranges(sp2), acr_quic__qspace_rx_floor(sp2), qtx.kuopenres_pn(res))):
-                return c
+                return c_ex
             else:
                 up = acr_quic__make_qpacket(qtx.kuopenres_pn(res), qtx.kuopenres_payload(res), qtx.kuopenres_b0(res))
                 fs = acr_quic__quic_decode_frames(acr_quic__qpacket_payload(up))
                 if (fs is None):
-                    return c
+                    return c_ex
                 else:
-                    c0 = acr_quic__commit_1rtt_ku(c, sp2, rx, res, st, ku2)
+                    c0 = acr_quic__commit_1rtt_ku(c_ex, sp2, rx, res, st, ku2, now)
                     sp2b = acr_quic__qconn_sp2(c0)
                     p0 = acr_quic__qconn_path(c0)
                     if (al_equal(ip, qcc.qpath_ip(p0)) and
@@ -2103,22 +2145,31 @@ def acr_quic__on_mig_dgram(c: AcrQuic__QConn, d: str, ip: str, port: int, now: i
                             if (al_len(rchal) > 0)
                             else [AcrQuic__FPathChallenge(qcc.qpath_challenge(p1))]
                         )
+                        ku_m = acr_quic__qconn_ku(c0)
+                        can_seal = al_bool((qtx.qkeyup_tx_pkts(ku_m) < al_wrap((qtx.qkeyup_conf_limit(ku_m) - 1))))
                         pn = acr_quic__qspace_next_pn(sp2b)
                         tx = acr_quic__qspace_tx(sp2b)
-                        pr = qtx.mig_finish_probe(
-                            p1,
-                            qhs_cipher(acr_quic__qconn_hs(c0)),
-                            qtx.qkeyup_tx_phase(acr_quic__qconn_ku(c0)),
-                            acr_quic__qconn_dcid(c0),
-                            pn,
-                            acr_quic__qspace_largest_acked(sp2b),
-                            acr_quic__quic_encode_frames(pfs),
-                            acr_quic__qkeys_key(tx),
-                            acr_quic__qkeys_iv(tx),
-                            acr_quic__qkeys_hp(tx)
+                        pr = (
+                            qtx.mig_finish_probe(
+                                p1,
+                                qhs_cipher(acr_quic__qconn_hs(c0)),
+                                qtx.qkeyup_tx_phase(ku_m),
+                                acr_quic__qconn_dcid(c0),
+                                pn,
+                                acr_quic__qspace_largest_acked(sp2b),
+                                acr_quic__quic_encode_frames(pfs),
+                                acr_quic__qkeys_key(tx),
+                                acr_quic__qkeys_iv(tx),
+                                acr_quic__qkeys_hp(tx)
+                            )
+                            if al_truthy(can_seal)
+                            else cons(p1, None)
                         )
                         c1 = (
-                            acr_quic__cset(c0, 2, acr_quic__qspace_with_next_pn(sp2b, al_wrap((pn + 1))))
+                            acr_quic__qconn_with_ku(
+                                acr_quic__cset(c0, 2, acr_quic__qspace_with_next_pn(sp2b, al_wrap((pn + 1)))),
+                                qtx.ku_inc_tx_pkts(ku_m)
+                            )
                             if al_truthy(tail(pr))
                             else c0
                         )
@@ -2467,7 +2518,8 @@ def acr_quic__has_path_frame(fs: list[AcrQuic__QFrame]) -> bool:
             case _:
                 return acr_quic__has_path_frame(tail(fs))
 
-# Protect frames as the next packet of space i and return (updated-conn . wire-packet-or-empty-if-dropped).
+# Protect frames as the next packet of space i (reserving 1 packet for terminal close at conf-limit - 1)
+# and flag client Initial discard upon sending the first Handshake packet (RFC 9001 Section 4.9.1).
 # local
 def acr_quic__build_packet(c0: AcrQuic__QConn, i: int, fs: list[AcrQuic__QFrame], now: int) -> tuple[AcrQuic__QConn, str]:
     ku0 = acr_quic__qconn_ku(c0)
@@ -2477,7 +2529,7 @@ def acr_quic__build_packet(c0: AcrQuic__QConn, i: int, fs: list[AcrQuic__QFrame]
             if al_truthy(qtx.ku_can_initiate(ku0, acr_quic__qspace_largest_acked(acr_quic__qconn_sp2(c0))))
             else acr_quic__fail(c0, 15, "AEAD_LIMIT_REACHED")
         )
-        if (al_num_eq(i, 2) and (qtx.qkeyup_tx_pkts(ku0) >= qtx.qkeyup_conf_limit(ku0)))
+        if (al_num_eq(i, 2) and (qtx.qkeyup_tx_pkts(ku0) >= al_wrap((qtx.qkeyup_conf_limit(ku0) - 1))))
         else c0
     )
     if al_truthy(acr_quic__conn_done(c)):
@@ -2544,8 +2596,15 @@ def acr_quic__build_packet(c0: AcrQuic__QConn, i: int, fs: list[AcrQuic__QFrame]
             if al_num_eq(i, 2)
             else c
         )
+        c2 = (
+            acr_quic__qconn_with_discard(c1, (acr_quic__qconn_discard(c1) | 1))
+            if (al_truthy(acr_quic__qconn_client(c1)) and
+                al_num_eq(i, 1) and
+                al_truthy(acr_quic__keys_ok(acr_quic__qspace_tx(acr_quic__qconn_sp0(c1)))))
+            else c1
+        )
         return cons(
-            acr_quic__add_tx(acr_quic__qconn_with_cnt(acr_quic__qconn_with_cc(acr_quic__cset(c1, i, sp2), cc2), cnt2), al_len(pkt)),
+            acr_quic__add_tx(acr_quic__qconn_with_cnt(acr_quic__qconn_with_cc(acr_quic__cset(c2, i, sp2), cc2), cnt2), al_len(pkt)),
             ("" if al_truthy(drop) else pkt)
         )
 
@@ -2650,8 +2709,7 @@ def acr_quic__close_space(c: AcrQuic__QConn) -> int:
         acr_quic__qconn_state(c)
     )
 
-# Send CONNECTION_CLOSE immediately and enter the closing state; application errors are sent as
-# APPLICATION_ERROR (0x0c) outside 1-RTT (RFC 9000 Section 10.2.3).
+# Send CONNECTION_CLOSE immediately and enter the closing state, enforcing the 1-RTT AEAD send budget.
 # local
 # !caps: !io
 def acr_quic__local_close(c: AcrQuic__QConn, app: bool, code: int, reason: str, now: int) -> AcrQuic__QConn:
@@ -2663,19 +2721,28 @@ def acr_quic__local_close(c: AcrQuic__QConn, app: bool, code: int, reason: str, 
     )
     sp = (acr_quic__cspace(c, 0) if (i < 0) else acr_quic__cspace(c, i))
     tx = acr_quic__qspace_tx(sp)
-    pkt = qtx.protect_space_pkt(
-        i,
-        qhs_cipher(acr_quic__qconn_hs(c)),
-        qtx.qkeyup_tx_phase(acr_quic__qconn_ku(c)),
-        acr_quic__qconn_dcid(c),
-        acr_quic__qconn_scid(c),
-        acr_quic__qspace_next_pn(sp),
-        acr_quic__qspace_largest_acked(sp),
-        acr_quic__quic_encode_frame(f),
-        acr_quic__qkeys_key(tx),
-        acr_quic__qkeys_iv(tx),
-        acr_quic__qkeys_hp(tx),
-        None
+    ku = acr_quic__qconn_ku(c)
+    in_budget = (
+        al_bool((not al_num_eq(i, 2))) or
+        al_bool((qtx.qkeyup_tx_pkts(ku) < qtx.qkeyup_conf_limit(ku)))
+    )
+    pkt = (
+        qtx.protect_space_pkt(
+            i,
+            qhs_cipher(acr_quic__qconn_hs(c)),
+            qtx.qkeyup_tx_phase(ku),
+            acr_quic__qconn_dcid(c),
+            acr_quic__qconn_scid(c),
+            acr_quic__qspace_next_pn(sp),
+            acr_quic__qspace_largest_acked(sp),
+            acr_quic__quic_encode_frame(f),
+            acr_quic__qkeys_key(tx),
+            acr_quic__qkeys_iv(tx),
+            acr_quic__qkeys_hp(tx),
+            None
+        )
+        if al_truthy(in_budget)
+        else ""
     )
     sendable = (acr_quic__amp_ok(c, al_len(pkt)) if (al_len(pkt) > 0) else None)
     _s = (
@@ -2689,8 +2756,13 @@ def acr_quic__local_close(c: AcrQuic__QConn, app: bool, code: int, reason: str, 
         if al_truthy(sendable)
         else None
     )
+    c1 = (
+        acr_quic__qconn_with_ku(c, qtx.ku_inc_tx_pkts(ku))
+        if (al_num_eq(i, 2) and (al_len(pkt) > 0))
+        else c
+    )
     return acr_quic__add_tx(acr_quic__qconn_with_local_code(
-        acr_quic__qconn_with_close_dgram(acr_quic__qconn_with_state(c, 2), pkt),
+        acr_quic__qconn_with_close_dgram(acr_quic__qconn_with_state(c1, 2), pkt),
         code
     ), (al_len(pkt) if al_truthy(sendable) else 0))
 
@@ -2968,13 +3040,14 @@ def acr_quic__next_deadline(c: AcrQuic__QConn) -> int:
         acr_quic__loss_deadline(c, 2)
     )
 
-# Timer expiry: time-threshold losses, PTO probes, idle timeout and the server handshake timeout.
+# Timer expiry: time-threshold losses, PTO probes, prev-phase key expiry, idle and server handshake timeouts.
 # local
 def acr_quic__on_timer(c: AcrQuic__QConn, now: int) -> AcrQuic__QConn:
     if (acr_quic__qconn_state(c) >= 2):
         return c
     else:
-        c1 = acr_quic__detect_loss(acr_quic__detect_loss(acr_quic__detect_loss(c, 0, now), 1, now), 2, now)
+        c0 = acr_quic__expire_prev_ku(c, now)
+        c1 = acr_quic__detect_loss(acr_quic__detect_loss(acr_quic__detect_loss(c0, 0, now), 1, now), 2, now)
         pto = acr_quic__pto_any(c1)
         c2 = (acr_quic__on_pto(c1) if ((pto >= 0) and (pto <= now)) else c1)
         if al_truthy(qtx.conn_idle_expired(
@@ -3292,15 +3365,35 @@ def acr_quic__conn_loop(c: AcrQuic__QConn) -> str:
             case msg:
                 return acr_quic__conn_on_msg(c, msg)
 
+# Enforce absolute handshake deadline even during continuous datagram traffic.
+# local
+def acr_quic__check_hs_deadline(c: AcrQuic__QConn, now: int) -> AcrQuic__QConn:
+    if ((not al_truthy(acr_quic__qconn_client(c))) and
+        al_num_eq(acr_quic__qconn_state(c), 0) and
+        al_truthy(qtx.conn_idle_expired(
+            now,
+            acr_quic__qconn_last_rx(c),
+            acr_quic__quicconfig_idle_ms(acr_quic__qconn_cfg(c)),
+            None,
+            0,
+            acr_quic__qconn_born(c),
+            acr_quic__hs_timeout_ns(c)
+        ))):
+        return acr_quic__qconn_with_state(c, 3)
+    else:
+        return c
+
 # Dispatch one connection command or network datagram, preserving the per-stream send order.
 # local
 # !caps: (!io !actors)
 def acr_quic__conn_on_msg(c: AcrQuic__QConn, msg: AcrQuic__QMsg) -> str:
     match msg:
         case AcrQuic__QDgram(d, ip, port):
-            return acr_quic__conn_step(acr_quic__drain_dgrams(acr_quic__on_dgram(c, d, ip, port, sys_time_ns()), 0))
+            now = sys_time_ns()
+            return acr_quic__conn_step(acr_quic__check_hs_deadline(acr_quic__drain_dgrams(acr_quic__on_dgram(c, d, ip, port, now), 0), now))
         case AcrQuic__QDgrams(ds):
-            return acr_quic__conn_step(acr_quic__drain_dgrams(acr_quic__on_dgrams(c, ds, sys_time_ns()), 0))
+            now = sys_time_ns()
+            return acr_quic__conn_step(acr_quic__check_hs_deadline(acr_quic__drain_dgrams(acr_quic__on_dgrams(c, ds, now), 0), now))
         case AcrQuic__QOpen(reply, tag, bidi):
             r = acr_quic__api_open(c, bidi)
             send(reply, AcrQuic__QRInt(tag, tail(r)))
@@ -3473,15 +3566,18 @@ class AcrQuic__QEp:
     cipher_pref: int
     no_mig: bool
 
-# True when any frame is a CRYPTO frame.
+# True when any frame is a non-empty CRYPTO frame.
 # local
 def acr_quic__has_crypto(fs: list[AcrQuic__QFrame]) -> bool:
     if (fs is None):
         return None
     else:
         match head(fs):
-            case AcrQuic__FCrypto(_, _):
-                return True
+            case AcrQuic__FCrypto(_, d):
+                if (al_len(d) > 0):
+                    return True
+                else:
+                    return acr_quic__has_crypto(tail(fs))
             case _:
                 return acr_quic__has_crypto(tail(fs))
 

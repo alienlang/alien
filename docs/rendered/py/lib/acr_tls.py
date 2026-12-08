@@ -1691,9 +1691,9 @@ def acr_tls__acr_tls_server_cfg_opts(cert_der: str, key: str, opts: dict[str, st
         (al_truthy(tk_on) and ((tlife <= 0) or (tlife > 604800)))):
         return None
     else:
-        tkey = ("" if (not al_truthy(tk_on)) else (hmac_sha256(
+        tkey = ("" if ((not al_truthy(tk_on)) or (not (roots is None))) else (hmac_sha256(
             tls_psk_ticket_key_32(tk_raw),
-            ("alien-tls13-server-scope-v1" + bytes_u32_be(tlife) + cert_der)
+            ("alien-tls13-server-scope-v2" + bytes_u32_be(tlife) + cert_der)
         ) if (not al_equal(tk_raw, "")) else sys_random_bytes(32)))
         alpn_list = tls_alpn_csv(alpn_s, 0, None)
         return acr_tls__make_tlsservercfg(

@@ -111,21 +111,22 @@ function acr_tls_crypto__asciiLowerByte(c) {
   }
 }
 
-/** XOR equal-length byte strings from end to front to produce a forward byte list. */
+/** XOR equal-length byte strings into sb without secret-indexed table lookups. */
 // local
-/** @param {string} a @param {string} b @param {bigint} i @param {readonly string[]} acc @returns {string} */
-function acr_tls_crypto__bytesXorLoop(a, b, i, acc) {
-  if ((i < 0n)) {
-    return bytesConcat(acc);
+/** @param {string} a @param {string} b @param {bigint} i @param {bigint} n @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function acr_tls_crypto__bytesXorLoop(a, b, i, n, sb) {
+  if ((i >= n)) {
+    return strbufToStr(sb);
   } else {
-    return acr_tls_crypto__bytesXorLoop(a, b, al_wrap((i - 1n)), cons(bytesByte((al_at(a, i) ^ al_at(b, i))), acc));
+    return acr_tls_crypto__bytesXorLoop(a, b, al_wrap((i + 1n)), n, strbufPushByteBang(sb, (al_at(a, i) ^ al_at(b, i))));
   }
 }
 
 /** XOR equal-length byte strings for the per-record nonce. */
 /** @param {string} a @param {string} b @returns {string} */
 function acr_tls_crypto__bytesXor(a, b) {
-  return acr_tls_crypto__bytesXorLoop(a, b, al_wrap((al_len(a) - 1n)), null);
+  const n = al_len(a);
+  return acr_tls_crypto__bytesXorLoop(a, b, 0n, n, strbufNew(n));
 }
 
 /** Encode 16-bit big-endian. */
@@ -449,14 +450,14 @@ function acr_tls_crypto__sha384Impl(msg) {
   return bytesSha384(msg);
 }
 
-/** XOR every byte of s with the constant c. */
+/** XOR every byte of s[0..n) with the constant c without secret-indexed table lookups. */
 // local
-/** @param {string} s @param {bigint} c @param {bigint} i @param {readonly string[]} acc @returns {string} */
-function acr_tls_crypto__xorConstBytes(s, c, i, acc) {
-  if ((i < 0n)) {
-    return bytesConcat(acc);
+/** @param {string} s @param {bigint} c @param {bigint} i @param {bigint} n @param {Strbuf} sb @unique sb: !strbuf @returns {string} */
+function acr_tls_crypto__xorConstBytes(s, c, i, n, sb) {
+  if ((i >= n)) {
+    return strbufToStr(sb);
   } else {
-    return acr_tls_crypto__xorConstBytes(s, c, al_wrap((i - 1n)), cons(bytesByte((al_at(s, i) ^ c)), acc));
+    return acr_tls_crypto__xorConstBytes(s, c, al_wrap((i + 1n)), n, strbufPushByteBang(sb, (al_at(s, i) ^ c)));
   }
 }
 
@@ -465,7 +466,7 @@ function acr_tls_crypto__xorConstBytes(s, c, i, acc) {
 function acr_tls_crypto__hmacSha384Impl(key, msg) {
   const k = ((al_len(key) > 128n) ? acr_tls_crypto__sha384Impl(key) : key);
   const kb = (k + acr_tls_crypto__zeroBytes(al_wrap((128n - al_len(k)))));
-  return acr_tls_crypto__sha384Impl((acr_tls_crypto__xorConstBytes(kb, 92n, 127n, null) + acr_tls_crypto__sha384Impl((acr_tls_crypto__xorConstBytes(kb, 54n, 127n, null) + msg))));
+  return acr_tls_crypto__sha384Impl((acr_tls_crypto__xorConstBytes(kb, 92n, 0n, 128n, strbufNew(128n)) + acr_tls_crypto__sha384Impl((acr_tls_crypto__xorConstBytes(kb, 54n, 0n, 128n, strbufNew(128n)) + msg))));
 }
 
 /** Expand Ed25519 secret: returns (cons scalar prefix). */
