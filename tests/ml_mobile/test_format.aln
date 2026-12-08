@@ -5,24 +5,22 @@
 ;;; sides of WEIGHTS and with all 16 sections; a golden package pins its bytes, and invalid specifications must be
 ;;; refused. Fixtures carry exactly the parts the validator reads (the prefix with an explicit observed file size
 ;;; and target, and the TENSORS bytes), so every limit is reachable: targeted fixtures for every rule at its limit
-;;; and one past it, each with the rule it must break written out by hand; fixtures generated from the META field
-;;; table for every kind; PLAN and MEMPLAN fixtures for every rule of ext/ml_mobile/ampk_plan.c; and deterministic
-;;; random mutants of the container and of the plans. The C validators (ext/ml_mobile/ampk_validate.c and
-;;; ext/ml_mobile/ampk_plan.c, through tests/ml_mobile/format_harness.c) and the Alien checkers
-;;; (lib/ml_mobile/ampk_check.aln and lib/ml_mobile/ampk_plan_check.aln) must give the same
-;;; verdict, rule and location for every fixture, natively at every level, under trapping UBSan and ASan+UBSan, on
-;;; AArch64 under qemu and on wasm32 under node and bun; and every source mutation of the C validator in the table
-;;; below must change some verdict.
+;;; and one past it, generated META field-table cases for every kind, and deterministic random container mutants.
+;;; The C validator (ext/ml_mobile/ampk_validate.c, through tests/ml_mobile/format_harness.c) and the Alien
+;;; checker (lib/ml_mobile/ampk_check.aln) must give the same verdict, rule and location for every fixture,
+;;; natively at every level, under trapping UBSan and ASan+UBSan, on AArch64 under qemu and on wasm32 under node
+;;; and bun; every source mutation of ext/ml_mobile/ampk_validate.c and ext/ml_mobile/ampk_internal.h in the
+;;; tables below must change some verdict; and leading/trailing guard canaries must fault.
 ;;; Usage: test_format.aln [--fast|--full] SCRATCH_DIR
 ;;;        test_format.aln --emit DIR   (writes DIR/format_fixtures.bin and DIR/format_expected.txt)
 
 (import sh :as sh)
-(import san_probe :as sp)
 (import str :as s)
 (import compress_xxh :as xx)
+(import ml_mobile.ampk_defs :as ad)
 (import ml_mobile.ampk_format :as af)
-(import ml_mobile.ampk_check :as ac)
-(import ml_mobile.ampk_plan_check :as pc)
+(import mlm_test_common :as tc)
+(import mlm_fixture_lib :as fx)
 
 ;; The test files this suite executes, by group. The manifest audit (tools/scripts/check-test-hygiene.aln)
 ;; reads only this table, and the builds below take every tests/ml_mobile path from it through inputs-of.
@@ -33,56 +31,14 @@
         (cons "wasm-driver" (list "tests/ml_mobile/wasm_harness.js"))))
 
 ;; The files of one input group; an unknown group is an error.
-(def- inputs-of ((g str)) -> (list str)
-  (group-files g (suite-inputs)))
+(def- inputs-of ((g str)) -> (list str) (tc/inputs-from g (suite-inputs)))
 
 ;; The single file of a one-file group.
-(def- input-of ((g str)) -> str
-  (let ((fs (inputs-of g))) (if (and (pairp fs) (null (cdr fs))) (car fs) (error (cat "input group " (cat g " is not one file"))))))
+(def- input-of ((g str)) -> str (tc/input-from g (suite-inputs)))
 
-;; Look a group up in the table.
-(def- group-files ((g str) (t0 (list (pair str (list str))))) -> (list str)
-  (cond
-    ((null t0) (error (cat "unknown input group " g)))
-    ((equal (car (car t0)) g) (cdr (car t0)))
-    (t (group-files g (cdr t0)))))
+;;; ---- Constants checked against ext/ml_mobile/ampk_format.h ----
 
-;; Checks return their failure count plus one skip mark per [SKIP] line they print.
-(def- skip-mark () -> i64 1048576)
-
-;; Print one [SKIP] line and return one skip mark.
-(def- skip ((msg str)) -> i64 !io
-  (progn (print (cat "[SKIP] " msg)) (skip-mark)))
-
-;;; ---- Rule ids and constants, checked against ext/ml_mobile/ampk_format.h ----
-
-;; The validation rules by their names in ext/ml_mobile/ampk_format.h, with the ids the fixtures expect.
-(def- rule-ids () -> (list (pair str i64))
-  (list (cons "OK" 0) (cons "MAGIC" 1) (cons "VERSION" 2) (cons "HEADER_SIZE" 3) (cons "SECTION_COUNT" 4)
-        (cons "FILE_SIZE" 5) (cons "FILE_LIMIT" 6) (cons "HEADER_FLAGS" 7) (cons "PACKER_ID" 8)
-        (cons "HEADER_RESERVED" 9) (cons "SLOT_UNUSED" 20) (cons "SLOT_RESERVED" 21) (cons "SLOT_FLAGS" 22)
-        (cons "SLOT_ALIGN" 23) (cons "KIND_UNKNOWN" 24) (cons "KIND_DUPLICATE" 25) (cons "KIND_MISSING" 26)
-        (cons "META_FIRST" 27) (cons "PLACEMENT" 28) (cons "WEIGHTS_LAST" 29) (cons "SPAN" 30) (cons "FILE_END" 31)
-        (cons "UNKNOWN_OPTIONAL_CAP" 32) (cons "SECTION_CAP" 33) (cons "PLAN_LENGTH" 34) (cons "MEMPLAN_LENGTH" 35)
-        (cons "WEIGHTS_SIZE" 36) (cons "META_KIND" 40) (cons "META_ARCH" 41) (cons "META_COUNTS" 42)
-        (cons "META_FIELD" 43) (cons "META_UNUSED" 44) (cons "META_RESERVED" 45) (cons "TENSORS_LENGTH" 60)
-        (cons "TENSOR_ID" 61) (cons "TENSOR_TYPE" 62) (cons "TENSOR_DIMS" 63) (cons "TENSOR_SIZE" 64)
-        (cons "TENSOR_ALIGN" 65) (cons "TENSOR_SPAN" 66) (cons "SPAN_TABLE" 67) (cons "TENSOR_RESERVED" 68)
-        (cons "TENSOR_OVERLAP" 69) (cons "PLAN_HEADER" 80) (cons "PROGRAM" 81) (cons "PROGRAM_COVER" 82) (cons "PROGRAM_SET" 83)
-        (cons "VIEW" 84) (cons "VIEW_TARGET" 85) (cons "VIEW_ROWS" 86) (cons "VIEW_BYTES" 87) (cons "OP_RECORD" 88)
-        (cons "MEMPLAN_HEADER" 100) (cons "BUFFER_ID" 101) (cons "BUFFER_FLAGS" 102) (cons "BUFFER_ALIGN" 103) (cons "BUFFER_PLACE" 104)
-        (cons "ROLE_ENTRY" 105) (cons "ROLE_DUPLICATE" 106) (cons "ROLE_SHARED" 107) (cons "ROLE_PERSISTENT" 108) (cons "ROLE_SIZE" 109)
-        (cons "ROLE_SET" 110)))
-
-;; The id of a rule name; an unknown name is an error.
-(def- rule ((name str)) -> i64
-  (lookup-id name (rule-ids)))
-
-;; Look a name up in a (name . id) table.
-(def- lookup-id ((name str) (t0 (list (pair str i64)))) -> i64
-  (cond ((null t0) (error (cat "unknown rule " name))) ((equal (car (car t0)) name) (cdr (car t0))) (t (lookup-id name (cdr t0)))))
-
-;; Constants the packer and the checker share with ext/ml_mobile/ampk_format.h (#define or enum names).
+;; Container constants the packer and checker share with ext/ml_mobile/ampk_format.h.
 (def- shared-constants () -> (list (pair str i64))
   (list (cons "AMPK_MAGIC" 1263553857) (cons "AMPK_MAJOR" 1) (cons "AMPK_HEADER_BYTES" (af/header-bytes))
         (cons "AMPK_TABLE_OFFSET" 128) (cons "AMPK_META_OFFSET" (af/meta-offset)) (cons "AMPK_PREFIX_BYTES" (af/prefix-bytes))
@@ -94,469 +50,128 @@
         (cons "AMPK_ALIGN_MIN" 6) (cons "AMPK_ALIGN_MAX" 16) (cons "AMPK_TENSOR_COUNT_MAX" 16384) (cons "AMPK_SPAN_COUNT_MAX" 1024)
         (cons "AMPK_TENSORS_HEADER" 16) (cons "AMPK_TENSOR_ENTRY" 64) (cons "AMPK_SPAN_ENTRY" 16) (cons "AMPK_ARRAY_ALIGN" 64)
         (cons "AMPK_DIM_MAX" 2147483647) (cons "AMPK_ROLE_COUNT_MAX" 32) (cons "AMPK_BUFFER_COUNT_MAX" 1024)
-        (cons "AMPK_PROGRAM_COUNT_MAX" 8) (cons "AMPK_OP_COUNT_MAX" 65536) (cons "AMPK_VIEW_COUNT_MAX" 65536)
-        (cons "AMPK_OP_MAX" 34) (cons "AMPK_ROLE_MAX" 13) (cons "AMPK_BUF_ALIGN_MIN" 6) (cons "AMPK_BUF_ALIGN_MAX" 14)
-        (cons "AMPK_TOKENIZER_INPUT_CAP" 65536) (cons "AMPK_TOKENIZER_SCRATCH_PER_BYTE" 24) (cons "AMPK_ROLE_TOKENIZER_SCRATCH" 12)
-        (cons "AMPK_PROG_IMAGE_ENCODE" 4)))
+        (cons "AMPK_PROGRAM_COUNT_MAX" 8) (cons "AMPK_OP_COUNT_MAX" 65536) (cons "AMPK_VIEW_COUNT_MAX" 65536)))
 
-;; The value the header gives a name ("#define NAME v" or "NAME = v", decimal or hex, an optional u suffix),
-;; or -1 when it gives none.
-(def- header-value ((h str) (name str)) -> i64
-  (let ((d (string-find h (cat "#define " (cat name " ")) 0)) (e (string-find h (cat name " = ") 0)))
-    (cond
-      ((fx>= d 0) (parse-num h (fx+ d (fx+ 9 (len name)))))
-      ((fx>= e 0) (parse-num h (fx+ e (fx+ 3 (len name)))))
-      (t -1))))
-
-;; A decimal or 0x hex number at i (an optional u suffix ends it), or -1.
-(def- parse-num ((h str) (i i64)) -> i64
-  (if (and (fx< (fx+ i 1) (len h)) (fx= (byte h i) 48) (fx= (byte h (fx+ i 1)) 120))
-    (parse-hex h (fx+ i 2) 0 0)
-    (parse-dec h i 0 0)))
-
-;; Decimal digits from i.
-(def- parse-dec ((h str) (i i64) (acc i64) (n i64)) -> i64
-  (cond
-    ((and (fx< i (len h)) (fx>= (byte h i) 48) (fx<= (byte h i) 57))
-     (parse-dec h (fx+ i 1) (fx+ (fx* acc 10) (fx- (byte h i) 48)) (fx+ n 1)))
-    ((fx= n 0) -1)
-    (t acc)))
-
-;; Hex digits from i.
-(def- parse-hex ((h str) (i i64) (acc i64) (n i64)) -> i64
-  (let ((c (if (fx< i (len h)) (byte h i) 0)))
-    (cond
-      ((and (fx>= c 48) (fx<= c 57)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 48)) (fx+ n 1)))
-      ((and (fx>= c 65) (fx<= c 70)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 55)) (fx+ n 1)))
-      ((and (fx>= c 97) (fx<= c 102)) (parse-hex h (fx+ i 1) (fx+ (fx* acc 16) (fx- c 87)) (fx+ n 1)))
-      (t (if (fx= n 0) -1 acc)))))
-
-;; Every shared constant and every rule id must match the header; returns failures.
+;; Every shared container constant and rule id must match ext/ml_mobile/ampk_format.h; returns failures.
 (def- check-constants () -> i64 (!io !fs-ro)
-  (let* ((h (cat (read-file "ext/ml_mobile/ampk_format.h") (read-file "ext/ml_mobile/ampk_plan.h")))
-         (bad (fx+ (constants-loop h (shared-constants) "") (constants-loop h (rule-ids) "AMPK_CHK_"))))
-    (if (fx= bad 0) (print "[PASS] format constants: the packer, the checker and the fixtures use the C header's values") nil)
-    bad))
+  (tc/check-header-constants "format" (read-file "ext/ml_mobile/ampk_format.h") (shared-constants) (fx/format-rule-ids)))
 
-;; Compare each (name . value) with the header.
-(def- constants-loop ((h str) (cs (list (pair str i64))) (prefix str)) -> i64 !io
-  (if (null cs)
-    0
-    (let* ((name (cat prefix (car (car cs)))) (v (header-value h name)))
-      (fx+ (if (fx= v (cdr (car cs)))
-             0
-             (progn (print-err (cat "[FAIL] format constants: " (cat name (cat " is " (cat (str v) (cat " in the header, " (str (cdr (car cs))))))))) 1))
-           (constants-loop h (cdr cs) prefix)))))
-
-;;; ---- Packages ----
-
-;; The META fields every kind shares: counts (1 program, 1 op, 1 view, 1 buffer and r roles) and max_threads.
-(def- common-fields ((kind i64) (arch i64) (roles i64)) -> (list (pair i64 i64))
-  (list (cons 0 kind) (cons 4 arch) (cons 16 1) (cons 20 roles) (cons 24 1) (cons 28 1) (cons 32 1) (cons 172 4)))
-
-;; A text META (Llama shape): layers, sizes, heads, vocab, context, KV F16, normal RoPE base 10000, epsilon 1e-5;
-;; merges and special bytes when a TOKENIZER is present.
-(def- text-fields ((tok bool)) -> (list (pair i64 i64))
-  (append (common-fields 1 1 4)
-          (append (list (cons 36 1) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 1) (cons 60 32) (cons 64 256)
-                        (cons 68 16) (cons 72 4) (cons 76 1) (cons 80 1) (cons 84 1176256512) (cons 176 925353388))
-                  (if tok (list (cons 164 3) (cons 168 12)) nil))))
-
-;; A Whisper META: the text fields but RoPE, plus encoder layers, T_src, audio window, mel bins and FFT bins.
-(def- whisper-fields () -> (list (pair i64 i64))
-  (append (common-fields 2 5 6)
-          (list (cons 36 1) (cons 40 1) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 2) (cons 60 32) (cons 64 300)
-                (cons 68 16) (cons 72 4) (cons 76 8) (cons 88 1500) (cons 92 480000) (cons 148 80) (cons 152 201)
-                (cons 176 925353388))))
-
-;; A Whisper META with F16 KV, two decoder and three encoder layers, and two KV heads for four heads.
-(def- whisper16-fields () -> (list (pair i64 i64))
-  (append (whisper-fields) (list (cons 36 2) (cons 40 3) (cons 52 4) (cons 56 2) (cons 76 1))))
-
-;; A Silero VAD META: the 512-sample window, the VAD dimensions and the state size.
-(def- vad-fields () -> (list (pair i64 i64))
-  (append (common-fields 3 6 4)
-          (list (cons 92 512) (cons 104 258) (cons 108 128) (cons 112 64) (cons 116 64) (cons 120 128) (cons 124 3)
-                (cons 128 3) (cons 132 3) (cons 136 3) (cons 140 128) (cons 144 320))))
-
-;; A SigLIP META: tower sizes, heads equal to KV heads, patches, image size, channels and the output size.
-(def- vision-fields () -> (list (pair i64 i64))
-  (append (common-fields 4 7 2)
-          (list (cons 36 2) (cons 44 64) (cons 48 128) (cons 52 2) (cons 56 2) (cons 60 32) (cons 88 196) (cons 96 224)
-                (cons 100 64) (cons 156 16) (cons 160 3) (cons 176 925353388))))
-
-;; A tensor of the given type, layout and dimensions in a span, its arrays zero (the checkers never read weight
-;; bytes; the golden package below checks where the packer puts them).
-(def- tensor ((dt i64) (layout i64) (dims (list i64)) (span i64)) -> af/AmpkTensor
-  (let ((sz (af/tensor-sizes dt layout dims)))
-    (af/make-ampktensor dt layout dims span (af/zeros (car sz)) (af/zeros (cdr sz)))))
-
-;; Tensors covering every data type and layout the format defines, over two spans.
-(def- all-tensors () -> (list af/AmpkTensor)
-  (list (tensor 0 0 (list 64) 0) (tensor 1 0 (list 64 3) 0) (tensor 2 0 (list 64 5) 0) (tensor 8 0 (list 64 2) 0)
-        (tensor 2 1 (list 64 6) 1) (tensor 8 1 (list 32 3) 1) (tensor 2 2 (list 64 9) 1) (tensor 8 2 (list 32 1 2) 1)
-        (tensor 12 0 (list 256 2) 1) (tensor 14 0 (list 256 1) 1) (tensor 12 3 (list 512 3) 1) (tensor 14 3 (list 256 2 2) 1)
-        (tensor 0 0 (list 16 2 2 2) 1)))
-
-;; The bytes of a specification the packer must accept (a refusal is reported and gives "", which no check accepts).
-(def- packed ((spec af/AmpkSpec)) -> str !io
-  (let ((r (af/pack-ampk spec)))
-    (if (car r) (cdr r) (progn (print-err (cat "[FAIL] format packer refused a valid specification: " (cdr r))) ""))))
-
-;; A package from META fields, tensors, a TOKENIZER ("" for none) and unknown optional sections, with the minimal
-;; plan of its model kind.
-(def- package ((fields (list (pair i64 i64))) (ts (list af/AmpkTensor)) (tok str) (extras (list af/AmpkExtra))) -> str !io
-  (let ((pl (minimal-plan fields (fx> (len tok) 0))))
-    (packed (af/make-ampkspec "alien ampk packer" (af/meta-section (planned-fields pl) (planned-region pl) "") ts (planned-plan pl)
-                              (planned-memplan pl) tok extras))))
-
-;; A minimal plan: the META fields with the counts it needs, the static region size, and the PLAN and MEMPLAN bytes.
-(struct Planned (fields (list (pair i64 i64))) (region i64) (plan str) (memplan str))
-
-;; The minimal plan of a model kind over META fields: the kind's programs with one op each (an EMBED record without
-;; operands, enough for the structural checks), one view of buffer 0, and one persistent buffer per role the kind
-;; binds, at its exact size, 64-byte aligned one after the other.
-(def- minimal-plan ((fields (list (pair i64 i64))) (tok bool)) -> Planned
-  (let* ((kind (field-value fields 0)) (sets (kind-sets kind tok)) (roles (cdr sets)) (progs (car sets))
-         (probe (cat (af/zeros 640) (af/meta-section fields 0 ""))) (bufs (place-buffers probe roles 0 nil)) (region (buffers-end bufs 64))
-         (np (len progs)) (nr (len roles)))
-    (make-planned (append fields (list (cons 16 nr) (cons 20 nr) (cons 24 np) (cons 28 np) (cons 32 1))) region
-                  (af/plan-section (program-list progs 0) (list (af/make-ampkview 0 0 0 4 4 1)) (op-list np))
-                  (af/memplan-section region bufs (role-list roles 0)))))
-
-;; The program kinds and roles of each model kind as Appendix A.6 lists them, written out independently of the
-;; plan checker: text STEP with TOKENS_IN, LOGITS_OUT, TOKEN_HISTORY and SAMPLER_SCRATCH (and TOKENIZER_SCRATCH
-;; with a TOKENIZER); Whisper STEP and AUDIO_ENCODE, adding PCM_IN, ENCODER_KV and LOGIT_MASK; VAD VAD_STEP with
-;; PCM_IN, VAD_PROB_OUT, VAD_STATE and VAD_STAGE; vision IMAGE_ENCODE with RGB_IN and EMBEDDING_OUT.
-(def- kind-sets ((kind i64) (tok bool)) -> (pair (list i64) (list i64))
-  (cond
-    ((fx= kind 1) (cons (list 1) (if tok (list 1 4 7 11 12) (list 1 4 7 11))))
-    ((fx= kind 2) (cons (list 1 2) (list 1 2 4 7 8 11 13)))
-    ((fx= kind 3) (cons (list 3) (list 2 6 9 10)))
-    (t (cons (list 4) (list 3 5)))))
-
-;; The plan checker's program and role sets must equal the literal ones; returns failures.
-(def- check-kind-sets () -> i64 !io
-  (let ((bad (kind-sets-loop (list (cons 1 nil) (cons 1 t) (cons 2 nil) (cons 2 t) (cons 3 nil) (cons 4 nil)))))
-    (if (fx= bad 0) (print "[PASS] format kind sets: the plan checker's program and role sets equal Appendix A.6's, written out") nil)
-    bad))
-
-;; Compare each (kind . tokenizer) pair.
-(def- kind-sets-loop ((ks (list (pair i64 bool)))) -> i64 !io
-  (if (null ks)
-    0
-    (let* ((k (car (car ks))) (tok (cdr (car ks))) (sets (kind-sets k tok)))
-      (fx+ (if (and (fx= (pc/kind-programs k) (bits-of (car sets) -1)) (fx= (pc/kind-roles k tok) (bits-of (cdr sets) 0))) 0
-             (progn (print-err (cat "[FAIL] format kind sets: kind " (cat (str k) " differs from Appendix A.6"))) 1))
-           (kind-sets-loop (cdr ks))))))
-
-;; The bit mask of the values, each shifted by bias.
-(def- bits-of ((vs (list i64)) (bias i64)) -> i64
-  (if (null vs) 0 (fxor (fxshl 1 (fx+ (car vs) bias)) (bits-of (cdr vs) bias))))
-
-;; The value of a META field in a field list (the last entry for an offset wins, as meta-section writes them), or 0.
-(def- field-value ((fields (list (pair i64 i64))) (off i64)) -> i64
-  (field-last fields off 0))
-
-;; The last value at off, from acc.
-(def- field-last ((fields (list (pair i64 i64))) (off i64) (acc i64)) -> i64
-  (cond ((null fields) acc) ((fx= (car (car fields)) off) (field-last (cdr fields) off (cdr (car fields)))) (t (field-last (cdr fields) off acc))))
-
-;; The bit positions from b to hi set in bits.
-(def- bit-list ((bits i64) (b i64) (hi i64)) -> (list i64)
-  (cond ((fx> b hi) nil) ((fx= (fxand bits (fxshl 1 b)) 0) (bit-list bits (fx+ b 1) hi)) (t (cons b (bit-list bits (fx+ b 1) hi)))))
-
-;; The program kinds k from k0 whose bit k - 1 is set.
-(def- program-kinds ((bits i64) (k i64)) -> (list i64)
-  (cond ((fx> k 4) nil) ((fx= (fxand bits (fxshl 1 (fx- k 1))) 0) (program-kinds bits (fx+ k 1))) (t (cons k (program-kinds bits (fx+ k 1))))))
-
-;; The buffers of the roles, each at the next 64-byte boundary after the previous one.
-(def- place-buffers ((probe str) (roles (list i64)) (at0 i64) (acc (list af/AmpkBuffer))) -> (list af/AmpkBuffer)
-  (if (null roles)
-    (reverse acc)
-    (let* ((off (af/align-up at0 64)) (size (pc/role-size probe (car roles))))
-      (place-buffers probe (cdr roles) (fx+ off size) (cons (af/make-ampkbuffer t off size 6) acc)))))
-
-;; The end of the last buffer rounded up to align (at least align).
-(def- buffers-end ((bs (list af/AmpkBuffer)) (align i64)) -> i64
-  (if (null bs) align (let ((l (car (reverse bs)))) (af/align-up (fx+ (af/ampkbuffer-offset l) (af/ampkbuffer-size l)) align))))
-
-;; One program per kind, each with one op.
-(def- program-list ((ks (list i64)) (i i64)) -> (list af/AmpkProgram)
-  (if (null ks) nil (cons (af/make-ampkprogram (car ks) i 1) (program-list (cdr ks) (fx+ i 1)))))
-
-;; n operand-free EMBED records.
-(def- op-list ((n i64)) -> (list af/AmpkOp)
-  (if (fx<= n 0) nil (cons (af/make-ampkop 1 0 nil nil 0 0) (op-list (fx- n 1)))))
-
-;; Role i bound to buffer i.
-(def- role-list ((roles (list i64)) (i i64)) -> (list af/AmpkRole)
-  (if (null roles) nil (cons (af/make-ampkrole (car roles) i) (role-list (cdr roles) (fx+ i 1)))))
-
-;; Unknown optional sections of kinds k .. k + n - 1, alternating before and after WEIGHTS.
-(def- extras-from ((k i64) (n i64)) -> (list af/AmpkExtra)
-  (if (fx<= n 0) nil (cons (af/make-ampkextra k (fx+ 6 (fxmod k 3)) (af/zeros (fx+ 8 k)) (fx= (fxand k 1) 1)) (extras-from (fx+ k 1) (fx- n 1)))))
-
-;; The text package with every type and layout.
-(def- text-package () -> str !io (package (text-fields nil) (all-tensors) "" nil))
-;; A text package with a TOKENIZER.
-(def- text-tok-package () -> str !io (package (text-fields t) (list (tensor 8 0 (list 64 2) 0)) (af/zeros 64) nil))
-;; A Whisper package with a TOKENIZER.
-(def- whisper-package () -> str !io (package (whisper-fields) (list (tensor 8 1 (list 64 4) 0)) (af/zeros 48) nil))
-;; A Whisper package with F16 KV.
-(def- whisper16-package () -> str !io (package (whisper16-fields) (list (tensor 8 1 (list 64 4) 0)) (af/zeros 48) nil))
-;; A VAD package.
-(def- vad-package () -> str !io (package (vad-fields) (list (tensor 0 0 (list 128 4) 0)) "" nil))
-;; A vision package over two spans.
-(def- vision-package () -> str !io (package (vision-fields) (list (tensor 1 0 (list 64 8) 0) (tensor 8 0 (list 64 2) 1)) "" nil))
-;; A text package with unknown optional sections 77 (before WEIGHTS) and 78 (after it).
-(def- extras-package () -> str !io
-  (package (text-fields nil) (list (tensor 2 0 (list 64 2) 0))
-           "" (list (af/make-ampkextra 77 6 (af/zeros 100) nil) (af/make-ampkextra 78 12 (af/zeros 4096) t))))
-;; A package with all 16 sections: the five required ones, a TOKENIZER and ten unknown optional sections.
-(def- full-table-package () -> str !io
-  (package (text-fields t) (list (tensor 0 0 (list 64) 0)) (af/zeros 32) (extras-from 100 10)))
-
-;; The structurally valid packages: every kind, every type and layout, TOKENIZERs, unknown optional sections on
-;; both sides of WEIGHTS and a full section table.
-(def- valid-packages () -> (list str) !io
-  (list (text-package) (text-tok-package) (whisper-package) (vad-package) (vision-package) (extras-package)
-        (full-table-package) (whisper16-package)))
-
-;; The base package of the targeted fixtures: text, three tensors over two spans, and an unknown optional section
-;; after WEIGHTS in the last used slot. Slots: 0 META, 1 TENSORS, 2 PLAN, 3 MEMPLAN, 4 WEIGHTS, 5 kind 77.
-(def- base-package () -> str !io
-  (package (text-fields nil) (list (tensor 0 0 (list 64) 0) (tensor 8 0 (list 64 2) 0) (tensor 2 1 (list 64 6) 1))
-           "" (list (af/make-ampkextra 77 6 (af/zeros 64) t))))
-
-;;; ---- Fixtures ----
-
-;; One fixture: mode 0 (prefix, then TENSORS) or 1 (prefix only), the wasm32 file limit, the observed file size,
-;; the stored prefix bytes (at most 1,152, zero padded) and the TENSORS bytes.
-;; Mode 2 carries the PLAN and MEMPLAN bytes too, and checks them after the prefix and TENSORS.
-(struct Fixture (mode i64) (wasm bool) (observed int) (prefix str) (tensors str) (plan str) (memplan str))
-
-;; A fixture with the rule it must break (0 when it must be accepted).
-(struct Case (fx Fixture) (want i64) (label str) (where i64))
-
-;; A u32 patch.
-(def- p32 ((b str) (off i64) (v i64)) -> str (bytes-patch-u32 b off v))
-
-;; A u64 patch (values below 2^61).
-(def- p64 ((b str) (off i64) (v i64)) -> str (p32 (p32 b off (fxand v 4294967295)) (fx+ off 4) (fxshr v 32)))
-
-;; A u16 patch.
-(def- p16 ((b str) (off i64) (v i64)) -> str
-  (cat (sub b 0 off) (cat (af/le16 v) (sub b (fx+ off 2) (len b)))))
-
-;; b with byte pos replaced by v.
-(def- set-byte ((b str) (pos i64) (v i64)) -> str
-  (cat (sub b 0 pos) (cat (bytes-byte (fxand v 255)) (sub b (fx+ pos 1) (len b)))))
-
-;; The byte offset of slot i's field at f.
-(def- slot ((i i64) (f i64)) -> i64 (fx+ 128 (fx+ (fx* 32 i) f)))
-
-;; A little-endian u16 at i.
-(def- u16-at ((b str) (i i64)) -> i64 (fxor (byte b i) (fxshl (byte b (fx+ i 1)) 8)))
-
-;; The prefix of a package (its first 1,152 bytes, or all of a shorter one).
-(def- pre ((pkg str)) -> str (sub pkg 0 (if (fx< (len pkg) 1152) (len pkg) 1152)))
-
-;; The bytes a package's slot i locates, or "" when they are not inside the package.
-(def- slot-bytes ((pkg str) (i i64)) -> str
-  (if (fx< (len pkg) 1152)
-    ""
-    (let ((off (ac/u64-at pkg (slot i 8))) (size (ac/u64-at pkg (slot i 16))))
-      (if (or (fx> size (len pkg)) (fx> off (fx- (len pkg) size))) "" (sub pkg off (fx+ off size))))))
-
-;; The slot of the first section of a kind in a package prefix, or -1.
-(def- kind-slot ((p str) (kind i64) (i i64)) -> i64
-  (cond ((fx>= i 16) -1) ((fx= (bytes-u32-at p (slot i 0)) kind) i) (t (kind-slot p kind (fx+ i 1)))))
-
-;; The TENSORS bytes of a package, or "".
-(def- ten ((pkg str)) -> str
-  (let ((i (if (fx< (len pkg) 1152) -1 (kind-slot pkg 2 0)))) (if (fx< i 0) "" (slot-bytes pkg i))))
-
-;; A whole package as a fixture.
-(def- fx-pkg ((pkg str) (wasm bool)) -> Fixture (make-fixture 0 wasm (len pkg) (pre pkg) (ten pkg) "" ""))
-
-;; A whole package as a fixture of every structural section.
-(def- fx-full ((pkg str) (wasm bool)) -> Fixture
-  (make-fixture 2 wasm (len pkg) (pre pkg) (ten pkg) (kind-bytes pkg 4) (kind-bytes pkg 5)))
-
-;; The bytes of a package's first section of a kind, or "".
-(def- kind-bytes ((pkg str) (kind i64)) -> str
-  (let ((i (if (fx< (len pkg) 1152) -1 (kind-slot pkg kind 0)))) (if (fx< i 0) "" (slot-bytes pkg i))))
-
-;; A prefix with its own file size as the observed size, and TENSORS bytes.
-(def- fx-parts ((p str) (tensors str)) -> Fixture (make-fixture 0 nil (ac/u64-at p 16) p tensors "" ""))
-
-;; A prefix only, at an observed size.
-(def- fx-prefix ((p str) (observed int) (wasm bool)) -> Fixture (make-fixture 1 wasm observed p "" "" ""))
-
-;; Slot i resized to size, every later section placed again at align_up(previous end), and the file size set to
-;; the new end.
-(def- relayout ((p str) (i i64) (size i64)) -> str
-  (let ((p1 (p64 p (slot i 16) size)))
-    (replace-from p1 (fx+ i 1) (bytes-u32-at p 12) (fx+ (ac/u64-at p1 (slot i 8)) size))))
-
-;; Place slots j .. count - 1 from prev-end.
-(def- replace-from ((p str) (j i64) (count i64) (prev-end i64)) -> str
-  (if (fx>= j count)
-    (p64 p 16 prev-end)
-    (let* ((off (af/align-up prev-end (fxshl 1 (bytes-u32-at p (slot j 24))))) (size (ac/u64-at p (slot j 16))))
-      (replace-from (p64 p (slot j 8) off) (fx+ j 1) count (fx+ off size)))))
-
-;; The record bytes of a fixture.
-(def- record ((f Fixture)) -> str
-  (bytes-concat (list (af/le32 (fixture-mode f)) (af/le32 (if (fixture-wasm f) 1 0)) (u64-bytes (fixture-observed f)) (af/le32 (len (fixture-prefix f)))
-                      (af/le32 (len (fixture-tensors f))) (af/le32 (len (fixture-plan f))) (af/le32 (len (fixture-memplan f))) (fixture-prefix f)
-                      (fixture-tensors f) (fixture-plan f) (fixture-memplan f))))
-
-;; The Alien verdict of a fixture.
-(def- alien-verdict ((f Fixture)) -> ac/Verdict
-  (let ((p (if (fx< (len (fixture-prefix f)) 1152) (cat (fixture-prefix f) (af/zeros (fx- 1152 (len (fixture-prefix f))))) (fixture-prefix f))))
-    (cond
-      ((fx= (fixture-mode f) 1) (ac/check-prefix p (fixture-observed f) (fixture-wasm f)))
-      ((fx= (fixture-mode f) 0) (ac/check-parts p (fixture-observed f) (fixture-tensors f) (fixture-wasm f)))
-      (t (let ((v (ac/check-parts p (fixture-observed f) (fixture-tensors f) (fixture-wasm f))))
-           (if (fx= (ac/verdict-status v) 0) (pc/check-plan p (fixture-tensors f) (fixture-plan f) (fixture-memplan f)) v))))))
-
-;; A verdict as a line: status, rule and location.
-(def- vline ((v ac/Verdict)) -> str
-  (cat (str (ac/verdict-status v)) (cat " " (cat (str (ac/verdict-check v)) (cat " " (str (ac/verdict-where v)))))))
-
-;; A case from a package.
-(def- pc ((pkg str) (want str) (label str)) -> Case (make-case (fx-pkg pkg nil) (rule want) label -1))
-
-;; A case from a fixture.
-(def- fc ((f Fixture) (want str) (label str)) -> Case (make-case f (rule want) label -1))
-
-;; A case from a fixture whose location is written out too.
-(def- fcw ((f Fixture) (want str) (where i64) (label str)) -> Case (make-case f (rule want) label where))
-
-;;; ---- Targeted fixtures ----
+;;; ---- Targeted container fixtures ----
 
 ;; Header cases (Appendix A.1) on the base package b.
-(def- header-cases ((b str)) -> (list Case)
-  (let ((p (pre b)) (lo (bytes-u32-at b 16)) (t40 1099511627776) (t32 4294967296) (big 576460752303423488))
-    (list (pc (p32 b 0 0) "MAGIC" "magic") (pc (p32 b 4 2) "VERSION" "major 2") (pc (p32 b 8 64) "HEADER_SIZE" "header size")
-          (pc (p32 b 12 4) "SECTION_COUNT" "4 sections") (pc (p32 b 12 17) "SECTION_COUNT" "17 sections")
-          (pc (p32 b 16 9999) "FILE_SIZE" "file size differs") (pc (sub b 0 1000) "FILE_SIZE" "file shorter than the prefix")
-          (pc (sub b 0 1252) "FILE_SIZE" "truncated file") (pc (cat b (af/zeros 64)) "FILE_SIZE" "extended file")
-          (fc (fx-prefix (p64 p 16 1000) 1000 nil) "FILE_SIZE" "file size below the prefix")
-          (fc (fx-prefix (p32 p 20 2147483648) (fx+ big lo) nil) "FILE_SIZE" "file size 2^63 against 2^59")
-          (fc (fx-prefix (p32 p 20 268435456) (fx+ big lo) nil) "FILE_SIZE" "file size 2^60 against 2^59")
-          (fc (fx-prefix (p64 p 16 t40) t40 nil) "FILE_LIMIT" "2^40 native")
-          (fc (fx-prefix (p64 p 16 (fx- t40 1)) (fx- t40 1) nil) "FILE_END" "2^40 - 1 native")
-          (fc (fx-prefix (p64 p 16 t32) t32 t) "FILE_LIMIT" "2^32 wasm32")
-          (fc (fx-prefix (p64 p 16 (fx- t32 1)) (fx- t32 1) t) "FILE_END" "2^32 - 1 wasm32")
-          (fc (fx-prefix (p64 p 16 t32) t32 nil) "FILE_END" "2^32 native")
-          (fc (fx-prefix (p32 (p32 p 16 0) 20 1073741824) (* 4294967296 1073741824) nil) "FILE_LIMIT" "2^62 on both sides")
-          (fc (fx-prefix (p32 (p32 p 16 0) 20 1073741824) (+ (* 4294967296 1073741824) 1) nil) "FILE_SIZE" "2^62 against 2^62 + 1")
-          (pc (p32 b 24 1) "HEADER_FLAGS" "header flags") (pc (set-byte b 32 128) "PACKER_ID" "packer id byte 0x80")
-          (pc (set-byte b 33 0) "PACKER_ID" "NUL inside the packer id") (pc (set-byte b 55 65) "PACKER_ID" "padding not zero")
-          (pc (set-byte b 32 9) "OK" "tab in the packer id") (pc (p32 b 28 5) "HEADER_RESERVED" "reserved word")
-          (pc (p32 b 64 1) "HEADER_RESERVED" "reserved tail start") (pc (p32 b 124 1) "HEADER_RESERVED" "reserved tail end"))))
+(def- header-cases ((b str)) -> (list fx/Case)
+  (let ((p (fx/pre b)) (lo (ad/u32 b 16)) (t40 1099511627776) (t32 4294967296) (big 576460752303423488))
+    (list (fx/pc (fx/p32 b 0 0) "MAGIC" "magic") (fx/pc (fx/p32 b 4 2) "VERSION" "major 2") (fx/pc (fx/p32 b 8 64) "HEADER_SIZE" "header size")
+          (fx/pc (fx/p32 b 12 4) "SECTION_COUNT" "4 sections") (fx/pc (fx/p32 b 12 17) "SECTION_COUNT" "17 sections")
+          (fx/pc (fx/p32 b 16 9999) "FILE_SIZE" "file size differs") (fx/pc (sub b 0 1000) "FILE_SIZE" "file shorter than the prefix")
+          (fx/pc (sub b 0 1252) "FILE_SIZE" "truncated file") (fx/pc (cat b (af/zeros 64)) "FILE_SIZE" "extended file")
+          (fx/fc (fx/fx-prefix (fx/p64 p 16 1000) 1000 nil) "FILE_SIZE" "file size below the prefix")
+          (fx/fc (fx/fx-prefix (fx/p32 p 20 2147483648) (fx+ big lo) nil) "FILE_SIZE" "file size 2^63 against 2^59")
+          (fx/fc (fx/fx-prefix (fx/p32 p 20 268435456) (fx+ big lo) nil) "FILE_SIZE" "file size 2^60 against 2^59")
+          (fx/fc (fx/fx-prefix (fx/p64 p 16 t40) t40 nil) "FILE_LIMIT" "2^40 native")
+          (fx/fc (fx/fx-prefix (fx/p64 p 16 (fx- t40 1)) (fx- t40 1) nil) "FILE_END" "2^40 - 1 native")
+          (fx/fc (fx/fx-prefix (fx/p64 p 16 t32) t32 t) "FILE_LIMIT" "2^32 wasm32")
+          (fx/fc (fx/fx-prefix (fx/p64 p 16 (fx- t32 1)) (fx- t32 1) t) "FILE_END" "2^32 - 1 wasm32")
+          (fx/fc (fx/fx-prefix (fx/p64 p 16 t32) t32 nil) "FILE_END" "2^32 native")
+          (fx/fc (fx/fx-prefix (fx/p32 (fx/p32 p 16 0) 20 1073741824) (* 4294967296 1073741824) nil) "FILE_LIMIT" "2^62 on both sides")
+          (fx/fc (fx/fx-prefix (fx/p32 (fx/p32 p 16 0) 20 1073741824) (+ (* 4294967296 1073741824) 1) nil) "FILE_SIZE" "2^62 against 2^62 + 1")
+          (fx/pc (fx/p32 b 24 1) "HEADER_FLAGS" "header flags") (fx/pc (fx/set-byte b 32 128) "PACKER_ID" "packer id byte 0x80")
+          (fx/pc (fx/set-byte b 33 0) "PACKER_ID" "NUL inside the packer id") (fx/pc (fx/set-byte b 55 65) "PACKER_ID" "padding not zero")
+          (fx/pc (fx/set-byte b 32 9) "OK" "tab in the packer id") (fx/pc (fx/p32 b 28 5) "HEADER_RESERVED" "reserved word")
+          (fx/pc (fx/p32 b 64 1) "HEADER_RESERVED" "reserved tail start") (fx/pc (fx/p32 b 124 1) "HEADER_RESERVED" "reserved tail end"))))
 
 ;; Section table cases (Appendix A.2) on b, x (unknown sections 77 and 78) and k (a TOKENIZER in slot 1).
-(def- slot-cases ((b str) (x str) (k str)) -> (list Case)
-  (list (pc (p32 b (slot 15 0) 1) "SLOT_UNUSED" "last slot") (pc (p32 b (slot 6 0) 1) "SLOT_UNUSED" "first unused slot")
-        (pc (p32 b (slot 0 28) 1) "SLOT_RESERVED" "slot reserved") (pc (p32 b (slot 0 4) 2) "SLOT_FLAGS" "undefined flag bit")
-        (pc (p32 b (slot 0 4) 1) "SLOT_FLAGS" "META optional") (pc (p32 b (slot 4 4) 1) "SLOT_FLAGS" "WEIGHTS optional")
-        (pc (p32 b (slot 5 4) 3) "SLOT_FLAGS" "unknown kind with bit 1") (pc (p32 k (slot 1 4) 1) "OK" "TOKENIZER optional")
-        (pc (p32 b (slot 1 24) 5) "SLOT_ALIGN" "alignment 5") (pc (p32 b (slot 5 24) 17) "SLOT_ALIGN" "alignment 17")
-        (pc (p32 b (slot 0 24) 8) "SLOT_ALIGN" "META alignment 8") (pc (p32 b (slot 0 24) 7) "OK" "META alignment 7")
-        (pc (p32 b (slot 4 24) 15) "SLOT_ALIGN" "WEIGHTS alignment 15") (pc (p32 b (slot 5 4) 0) "KIND_UNKNOWN" "unknown kind required")
-        (pc (p32 b (slot 5 0) 0) "KIND_UNKNOWN" "kind 0 in a used slot") (pc (p32 b (slot 1 0) 1) "KIND_DUPLICATE" "META twice")
-        (pc (p32 x (slot (kind-slot x 78 0) 0) 77) "KIND_DUPLICATE" "unknown kind twice")
-        (pc (p32 (p32 b (slot 3 0) 99) (slot 3 4) 1) "KIND_MISSING" "MEMPLAN missing")
-        (pc (p32 b (slot 0 8) 704) "META_FIRST" "META offset") (pc (p32 (p32 b (slot 0 0) 2) (slot 1 0) 1) "META_FIRST" "META in slot 1")
-        (pc (p32 b (slot 1 8) (fx+ (bytes-u32-at b (slot 1 8)) 64)) "PLACEMENT" "TENSORS offset")
-        (pc (p32 b (slot 5 0) 6) "WEIGHTS_LAST" "TOKENIZER after WEIGHTS") (pc (p32 b (slot 1 20) 1) "SPAN" "size beyond the file")
-        (pc (p32 b (slot 5 16) 128) "SPAN" "last section past the end") (pc (p32 b (slot 5 16) 32) "FILE_END" "last section short")))
+(def- slot-cases ((b str) (x str) (k str)) -> (list fx/Case)
+  (list (fx/pc (fx/p32 b (fx/slot 15 0) 1) "SLOT_UNUSED" "last slot") (fx/pc (fx/p32 b (fx/slot 6 0) 1) "SLOT_UNUSED" "first unused slot")
+        (fx/pc (fx/p32 b (fx/slot 0 28) 1) "SLOT_RESERVED" "slot reserved") (fx/pc (fx/p32 b (fx/slot 0 4) 2) "SLOT_FLAGS" "undefined flag bit")
+        (fx/pc (fx/p32 b (fx/slot 0 4) 1) "SLOT_FLAGS" "META optional") (fx/pc (fx/p32 b (fx/slot 4 4) 1) "SLOT_FLAGS" "WEIGHTS optional")
+        (fx/pc (fx/p32 b (fx/slot 5 4) 3) "SLOT_FLAGS" "unknown kind with bit 1") (fx/pc (fx/p32 k (fx/slot 1 4) 1) "OK" "TOKENIZER optional")
+        (fx/pc (fx/p32 b (fx/slot 1 24) 5) "SLOT_ALIGN" "alignment 5") (fx/pc (fx/p32 b (fx/slot 5 24) 17) "SLOT_ALIGN" "alignment 17")
+        (fx/pc (fx/p32 b (fx/slot 0 24) 8) "SLOT_ALIGN" "META alignment 8") (fx/pc (fx/p32 b (fx/slot 0 24) 7) "OK" "META alignment 7")
+        (fx/pc (fx/p32 b (fx/slot 4 24) 15) "SLOT_ALIGN" "WEIGHTS alignment 15") (fx/pc (fx/p32 b (fx/slot 5 4) 0) "KIND_UNKNOWN" "unknown kind required")
+        (fx/pc (fx/p32 b (fx/slot 5 0) 0) "KIND_UNKNOWN" "kind 0 in a used slot") (fx/pc (fx/p32 b (fx/slot 1 0) 1) "KIND_DUPLICATE" "META twice")
+        (fx/pc (fx/p32 x (fx/slot (fx/kind-slot x 78 0) 0) 77) "KIND_DUPLICATE" "unknown kind twice")
+        (fx/pc (fx/p32 (fx/p32 b (fx/slot 3 0) 99) (fx/slot 3 4) 1) "KIND_MISSING" "MEMPLAN missing")
+        (fx/pc (fx/p32 b (fx/slot 0 8) 704) "META_FIRST" "META offset") (fx/pc (fx/p32 (fx/p32 b (fx/slot 0 0) 2) (fx/slot 1 0) 1) "META_FIRST" "META in slot 1")
+        (fx/pc (fx/p32 b (fx/slot 1 8) (fx+ (ad/u32 b (fx/slot 1 8)) 64)) "PLACEMENT" "TENSORS offset")
+        (fx/pc (fx/p32 b (fx/slot 5 0) 6) "WEIGHTS_LAST" "TOKENIZER after WEIGHTS") (fx/pc (fx/p32 b (fx/slot 1 20) 1) "SPAN" "size beyond the file")
+        (fx/pc (fx/p32 b (fx/slot 5 16) 128) "SPAN" "last section past the end") (fx/pc (fx/p32 b (fx/slot 5 16) 32) "FILE_END" "last section short")))
 
 ;; Section cap cases: META, TENSORS, TOKENIZER, WEIGHTS and the unknown optional total, at the limit and past it.
-(def- cap-cases ((b str) (x str) (k str)) -> (list Case)
-  (let ((p (pre b)) (tb (ten b)) (pk (pre k)) (tk (ten k)) (px (pre x)) (tx (ten x)) (mib 1048576) (tmax 1064976)
-        (x78 (kind-slot x 78 0)))
-    (list (fc (fx-self (relayout p 0 511)) "SECTION_CAP" "META 511")
-          (fc (fx-parts (relayout p 0 65536) tb) "OK" "META 65536")
-          (fc (fx-self (relayout p 0 65537)) "SECTION_CAP" "META 65537")
-          (fc (fx-self (relayout p 1 95)) "SECTION_CAP" "TENSORS 95")
-          (fc (fx-self (relayout p 1 tmax)) "OK" "TENSORS at its cap")
-          (fc (fx-self (relayout p 1 (fx+ tmax 1))) "SECTION_CAP" "TENSORS past its cap")
-          (fc (fx-self (relayout pk 1 31)) "SECTION_CAP" "TOKENIZER 31")
-          (fc (fx-parts (relayout pk 1 32) tk) "OK" "TOKENIZER 32")
-          (fc (fx-self (relayout pk 1 (fx* 48 mib))) "OK" "TOKENIZER 48 MiB")
-          (fc (fx-self (relayout pk 1 (fx+ (fx* 48 mib) 1))) "SECTION_CAP" "TOKENIZER past 48 MiB")
-          (fc (fx-self (relayout p 4 0)) "WEIGHTS_SIZE" "WEIGHTS empty")
-          (fc (fx-self (relayout p 4 81920)) "WEIGHTS_SIZE" "WEIGHTS not a 64 KiB multiple")
-          (fc (fx-self (relayout p 4 131072)) "OK" "WEIGHTS 128 KiB")
-          (fc (fx-parts (relayout p 5 (fx* 16 mib)) tb) "OK" "unknown sections 16 MiB")
-          (fc (fx-self (relayout p 5 (fx+ (fx* 16 mib) 1))) "UNKNOWN_OPTIONAL_CAP" "unknown sections past 16 MiB")
-          (fc (fx-parts (relayout px x78 (fx- (fx* 16 mib) 100)) tx) "OK" "two unknown sections, 16 MiB")
-          (fc (fx-self (relayout px x78 (fx- (fx+ (fx* 16 mib) 1) 100))) "UNKNOWN_OPTIONAL_CAP" "two unknown sections past 16 MiB"))))
-
-;; A prefix-only fixture whose observed size is the prefix's own file size.
-(def- fx-self ((p str)) -> Fixture (fx-prefix p (ac/u64-at p 16) nil))
+(def- cap-cases ((b str) (x str) (k str)) -> (list fx/Case)
+  (let ((p (fx/pre b)) (tb (fx/ten b)) (pk (fx/pre k)) (tk (fx/ten k)) (px (fx/pre x)) (tx (fx/ten x)) (mib 1048576) (tmax 1064976)
+        (x78 (fx/kind-slot x 78 0)))
+    (list (fx/fc (fx/fx-self (fx/relayout p 0 511)) "SECTION_CAP" "META 511")
+          (fx/fc (fx/fx-parts (fx/relayout p 0 65536) tb) "OK" "META 65536")
+          (fx/fc (fx/fx-self (fx/relayout p 0 65537)) "SECTION_CAP" "META 65537")
+          (fx/fc (fx/fx-self (fx/relayout p 1 95)) "SECTION_CAP" "TENSORS 95")
+          (fx/fc (fx/fx-self (fx/relayout p 1 tmax)) "OK" "TENSORS at its cap")
+          (fx/fc (fx/fx-self (fx/relayout p 1 (fx+ tmax 1))) "SECTION_CAP" "TENSORS past its cap")
+          (fx/fc (fx/fx-self (fx/relayout pk 1 31)) "SECTION_CAP" "TOKENIZER 31")
+          (fx/fc (fx/fx-parts (fx/relayout pk 1 32) tk) "OK" "TOKENIZER 32")
+          (fx/fc (fx/fx-self (fx/relayout pk 1 (fx* 48 mib))) "OK" "TOKENIZER 48 MiB")
+          (fx/fc (fx/fx-self (fx/relayout pk 1 (fx+ (fx* 48 mib) 1))) "SECTION_CAP" "TOKENIZER past 48 MiB")
+          (fx/fc (fx/fx-self (fx/relayout p 4 0)) "WEIGHTS_SIZE" "WEIGHTS empty")
+          (fx/fc (fx/fx-self (fx/relayout p 4 81920)) "WEIGHTS_SIZE" "WEIGHTS not a 64 KiB multiple")
+          (fx/fc (fx/fx-self (fx/relayout p 4 131072)) "OK" "WEIGHTS 128 KiB")
+          (fx/fc (fx/fx-parts (fx/relayout p 5 (fx* 16 mib)) tb) "OK" "unknown sections 16 MiB")
+          (fx/fc (fx/fx-self (fx/relayout p 5 (fx+ (fx* 16 mib) 1))) "UNKNOWN_OPTIONAL_CAP" "unknown sections past 16 MiB")
+          (fx/fc (fx/fx-parts (fx/relayout px x78 (fx- (fx* 16 mib) 100)) tx) "OK" "two unknown sections, 16 MiB")
+          (fx/fc (fx/fx-self (fx/relayout px x78 (fx- (fx+ (fx* 16 mib) 1) 100))) "UNKNOWN_OPTIONAL_CAP" "two unknown sections past 16 MiB"))))
 
 ;; META kind, architecture and count cases (offset m is META's fixed prefix in the package).
-(def- count-cases ((b str)) -> (list Case)
+(def- count-cases ((b str)) -> (list fx/Case)
   (let ((m 640))
-    (list (pc (p32 b m 0) "META_KIND" "kind 0") (pc (p32 b m 5) "META_KIND" "kind 5") (pc (p32 b (fx+ m 4) 0) "META_ARCH" "arch 0")
-          (pc (p32 b (fx+ m 4) 5) "META_ARCH" "text with the Whisper arch") (pc (p32 b (fx+ m 4) 4) "OK" "text arch 4")
-          (pc (p32 b (fx+ m 12) 1) "META_COUNTS" "static region past 4 GiB") (pc (p64 b (fx+ m 8) 4294967296) "OK" "static region 4 GiB")
-          (pc (p32 b (fx+ m 16) 1025) "META_COUNTS" "1025 buffers") (pc (p32 b (fx+ m 20) 33) "META_COUNTS" "33 roles")
-          (pc (p32 b (fx+ m 24) 0) "META_COUNTS" "0 programs") (pc (p32 b (fx+ m 24) 9) "META_COUNTS" "9 programs")
-          (pc (p32 b (fx+ m 28) 0) "META_COUNTS" "0 ops") (pc (p32 b (fx+ m 28) 65537) "META_COUNTS" "65537 ops")
-          (pc (p32 b (fx+ m 32) 0) "META_COUNTS" "0 views") (pc (p32 b (fx+ m 32) 65537) "META_COUNTS" "65537 views")
-          (fc (fx-parts (relayout (pre (p32 b (fx+ m 16) 1024)) 3 32816) (ten b)) "OK" "1024 buffers")
-          (fc (fx-parts (relayout (pre (p32 b (fx+ m 20) 32)) 3 400) (ten b)) "OK" "32 roles")
-          (fc (fx-parts (relayout (pre (p32 b (fx+ m 24) 8)) 2 240) (ten b)) "OK" "8 programs")
-          (fc (fx-parts (relayout (pre (p32 b (fx+ m 28) 65536)) 2 4194368) (ten b)) "OK" "65536 ops")
-          (fc (fx-parts (relayout (pre (p32 b (fx+ m 32) 65536)) 2 2097248) (ten b)) "OK" "65536 views")
-          (pc (p32 b (fx+ m 28) 2) "PLAN_LENGTH" "PLAN length") (pc (p32 b (fx+ m 20) 5) "MEMPLAN_LENGTH" "MEMPLAN roles")
-          (pc (p32 b (fx+ m 16) 2) "MEMPLAN_LENGTH" "MEMPLAN buffers") (pc (p32 b (fx+ m 180) 1) "META_RESERVED" "META reserved start")
-          (pc (p32 b (fx+ m 508) 1) "META_RESERVED" "META reserved end"))))
+    (list (fx/pc (fx/p32 b m 0) "META_KIND" "kind 0") (fx/pc (fx/p32 b m 5) "META_KIND" "kind 5") (fx/pc (fx/p32 b (fx+ m 4) 0) "META_ARCH" "arch 0")
+          (fx/pc (fx/p32 b (fx+ m 4) 5) "META_ARCH" "text with the Whisper arch") (fx/pc (fx/p32 b (fx+ m 4) 4) "OK" "text arch 4")
+          (fx/pc (fx/p32 b (fx+ m 12) 1) "META_COUNTS" "static region past 4 GiB") (fx/pc (fx/p64 b (fx+ m 8) 4294967296) "OK" "static region 4 GiB")
+          (fx/pc (fx/p32 b (fx+ m 16) 1025) "META_COUNTS" "1025 buffers") (fx/pc (fx/p32 b (fx+ m 20) 33) "META_COUNTS" "33 roles")
+          (fx/pc (fx/p32 b (fx+ m 24) 0) "META_COUNTS" "0 programs") (fx/pc (fx/p32 b (fx+ m 24) 9) "META_COUNTS" "9 programs")
+          (fx/pc (fx/p32 b (fx+ m 28) 0) "META_COUNTS" "0 ops") (fx/pc (fx/p32 b (fx+ m 28) 65537) "META_COUNTS" "65537 ops")
+          (fx/pc (fx/p32 b (fx+ m 32) 0) "META_COUNTS" "0 views") (fx/pc (fx/p32 b (fx+ m 32) 65537) "META_COUNTS" "65537 views")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 16) 1024)) 3 32816) (fx/ten b)) "OK" "1024 buffers")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 20) 32)) 3 400) (fx/ten b)) "OK" "32 roles")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 24) 8)) 2 240) (fx/ten b)) "OK" "8 programs")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 28) 65536)) 2 4194368) (fx/ten b)) "OK" "65536 ops")
+          (fx/fc (fx/fx-parts (fx/relayout (fx/pre (fx/p32 b (fx+ m 32) 65536)) 2 2097248) (fx/ten b)) "OK" "65536 views")
+          (fx/pc (fx/p32 b (fx+ m 28) 2) "PLAN_LENGTH" "PLAN length") (fx/pc (fx/p32 b (fx+ m 20) 5) "MEMPLAN_LENGTH" "MEMPLAN roles")
+          (fx/pc (fx/p32 b (fx+ m 16) 2) "MEMPLAN_LENGTH" "MEMPLAN buffers") (fx/pc (fx/p32 b (fx+ m 180) 1) "META_RESERVED" "META reserved start")
+          (fx/pc (fx/p32 b (fx+ m 508) 1) "META_RESERVED" "META reserved end"))))
 
-;; META field cases the generated ones below do not cover: the KV heads, head size, KV format, RoPE base, epsilon,
-;; audio window, merges and special bytes rules, and a TOKENIZER in a kind that has none (Section 7.3 step 2
-;; requires the zero-heads and zero-KV-heads fixtures).
-(def- field-cases ((b str) (k str) (w str) (v str) (i str)) -> (list Case)
+;; META field cases not generated from the plain range table.
+(def- field-cases ((b str) (k str) (w str) (v str) (i str)) -> (list fx/Case)
   (let ((m 640))
-    (list (pc (p32 b (fx+ m 52) 0) "META_FIELD" "zero heads") (pc (p32 b (fx+ m 56) 0) "META_FIELD" "zero KV heads")
-          (pc (p32 b (fx+ m 56) 3) "META_FIELD" "KV heads above heads") (pc (p32 (p32 b (fx+ m 52) 4) (fx+ m 56) 3) "META_FIELD" "KV heads not a divisor")
-          (pc (p32 i (fx+ m 56) 1) "META_FIELD" "vision KV heads differ") (pc (p32 b (fx+ m 60) 48) "META_FIELD" "head size 48")
-          (pc (p32 b (fx+ m 60) 80) "OK" "head size 80, F16 KV") (pc (p32 (p32 b (fx+ m 60) 80) (fx+ m 76) 8) "META_FIELD" "head size 80, Q8_0 KV")
-          (pc (p32 (p32 b (fx+ m 60) 96) (fx+ m 76) 8) "OK" "head size 96, Q8_0 KV") (pc (p32 b (fx+ m 76) 2) "META_FIELD" "KV format 2")
-          (pc (p32 b (fx+ m 84) 0) "META_FIELD" "RoPE base 0") (pc (p32 b (fx+ m 84) 2139095040) "META_FIELD" "RoPE base infinite")
-          (pc (p32 b (fx+ m 84) 2143289344) "META_FIELD" "RoPE base NaN") (pc (p32 b (fx+ m 84) 3212836864) "META_FIELD" "RoPE base negative")
-          (pc (p32 b (fx+ m 84) 2139095039) "OK" "RoPE base largest finite") (pc (p32 b (fx+ m 176) 0) "META_FIELD" "epsilon 0")
-          (pc (p32 b (fx+ m 176) 729808895) "META_FIELD" "epsilon below 2^-40") (pc (p32 b (fx+ m 176) 729808896) "OK" "epsilon 2^-40")
-          (pc (p32 b (fx+ m 176) 1065353216) "OK" "epsilon 1") (pc (p32 b (fx+ m 176) 1065353217) "META_FIELD" "epsilon above 1")
-          (pc (p32 b (fx+ m 164) 5) "META_FIELD" "merges without a TOKENIZER") (pc (p32 b (fx+ m 168) 1) "META_FIELD" "special bytes without a TOKENIZER")
-          (pc (p32 k (fx+ m 164) 1000000) "OK" "1000000 merges") (pc (p32 k (fx+ m 164) 1000001) "META_FIELD" "1000001 merges")
-          (pc (p32 k (fx+ m 168) 262144) "OK" "special bytes 262144") (pc (p32 k (fx+ m 168) 262145) "META_FIELD" "special bytes 262145")
-          (pc (p32 w (fx+ m 164) 1) "META_FIELD" "Whisper merges") (pc (p32 w (fx+ m 92) 0) "META_FIELD" "audio window 0")
-          (pc (p32 w (fx+ m 92) 480001) "META_FIELD" "audio window 480001") (pc (p32 v (fx+ m 92) 511) "META_FIELD" "VAD window 511")
-          (pc (p32 (p32 k m 3) (fx+ m 4) 6) "META_FIELD" "VAD with a TOKENIZER")
-          (pc (p32 (p32 b (fx+ m 52) 256) (fx+ m 56) 256) "OK" "256 KV heads of 256 heads")
-          (pc (p32 (p32 i (fx+ m 60) 80) (fx+ m 76) 8) "META_UNUSED" "vision head size 80 with a KV format set"))))
+    (list (fx/pc (fx/p32 b (fx+ m 52) 0) "META_FIELD" "zero heads") (fx/pc (fx/p32 b (fx+ m 56) 0) "META_FIELD" "zero KV heads")
+          (fx/pc (fx/p32 b (fx+ m 56) 3) "META_FIELD" "KV heads above heads") (fx/pc (fx/p32 (fx/p32 b (fx+ m 52) 4) (fx+ m 56) 3) "META_FIELD" "KV heads not a divisor")
+          (fx/pc (fx/p32 i (fx+ m 56) 1) "META_FIELD" "vision KV heads differ") (fx/pc (fx/p32 b (fx+ m 60) 48) "META_FIELD" "head size 48")
+          (fx/pc (fx/p32 b (fx+ m 60) 80) "OK" "head size 80, F16 KV") (fx/pc (fx/p32 (fx/p32 b (fx+ m 60) 80) (fx+ m 76) 8) "META_FIELD" "head size 80, Q8_0 KV")
+          (fx/pc (fx/p32 (fx/p32 b (fx+ m 60) 96) (fx+ m 76) 8) "OK" "head size 96, Q8_0 KV") (fx/pc (fx/p32 b (fx+ m 76) 2) "META_FIELD" "KV format 2")
+          (fx/pc (fx/p32 b (fx+ m 84) 0) "META_FIELD" "RoPE base 0") (fx/pc (fx/p32 b (fx+ m 84) 2139095040) "META_FIELD" "RoPE base infinite")
+          (fx/pc (fx/p32 b (fx+ m 84) 2143289344) "META_FIELD" "RoPE base NaN") (fx/pc (fx/p32 b (fx+ m 84) 3212836864) "META_FIELD" "RoPE base negative")
+          (fx/pc (fx/p32 b (fx+ m 84) 2139095039) "OK" "RoPE base largest finite") (fx/pc (fx/p32 b (fx+ m 176) 0) "META_FIELD" "epsilon 0")
+          (fx/pc (fx/p32 b (fx+ m 176) 729808895) "META_FIELD" "epsilon below 2^-40") (fx/pc (fx/p32 b (fx+ m 176) 729808896) "OK" "epsilon 2^-40")
+          (fx/pc (fx/p32 b (fx+ m 176) 1065353216) "OK" "epsilon 1") (fx/pc (fx/p32 b (fx+ m 176) 1065353217) "META_FIELD" "epsilon above 1")
+          (fx/pc (fx/p32 b (fx+ m 164) 5) "META_FIELD" "merges without a TOKENIZER") (fx/pc (fx/p32 b (fx+ m 168) 1) "META_FIELD" "special bytes without a TOKENIZER")
+          (fx/pc (fx/p32 k (fx+ m 164) 1000000) "OK" "1000000 merges") (fx/pc (fx/p32 k (fx+ m 164) 1000001) "META_FIELD" "1000001 merges")
+          (fx/pc (fx/p32 k (fx+ m 168) 262144) "OK" "special bytes 262144") (fx/pc (fx/p32 k (fx+ m 168) 262145) "META_FIELD" "special bytes 262145")
+          (fx/pc (fx/p32 w (fx+ m 164) 1) "META_FIELD" "Whisper merges") (fx/pc (fx/p32 w (fx+ m 92) 0) "META_FIELD" "audio window 0")
+          (fx/pc (fx/p32 w (fx+ m 92) 480001) "META_FIELD" "audio window 480001") (fx/pc (fx/p32 v (fx+ m 92) 511) "META_FIELD" "VAD window 511")
+          (fx/pc (fx/p32 (fx/p32 k m 3) (fx+ m 4) 6) "META_FIELD" "VAD with a TOKENIZER")
+          (fx/pc (fx/p32 (fx/p32 b (fx+ m 52) 256) (fx+ m 56) 256) "OK" "256 KV heads of 256 heads")
+          (fx/pc (fx/p32 (fx/p32 i (fx+ m 60) 80) (fx+ m 76) 8) "META_UNUSED" "vision head size 80 with a KV format set"))))
 
 ;; Every allowed head size with F16 KV, and with Q8_0 KV where its rows split into blocks.
-(def- head-size-cases ((b str)) -> (list Case)
+(def- head-size-cases ((b str)) -> (list fx/Case)
   (append (head-loop b (list 32 64 80 96 128 256) 1) (head-loop b (list 32 64 96 128 256) 8)))
 
 ;; One accept case per head size with KV format kv.
-(def- head-loop ((b str) (sizes (list i64)) (kv i64)) -> (list Case)
+(def- head-loop ((b str) (sizes (list i64)) (kv i64)) -> (list fx/Case)
   (if (null sizes)
     nil
-    (cons (pc (p32 (p32 b (fx+ 640 60) (car sizes)) (fx+ 640 76) kv) "OK" (cat "head size " (cat (str (car sizes)) (if (fx= kv 1) ", F16 KV" ", Q8_0 KV"))))
+    (cons (fx/pc (fx/p32 (fx/p32 b (fx+ 640 60) (car sizes)) (fx+ 640 76) kv) "OK" (cat "head size " (cat (str (car sizes)) (if (fx= kv 1) ", F16 KV" ", Q8_0 KV"))))
           (head-loop b (cdr sizes) kv))))
 
-;; The META field table of Appendix A.7 as (offset kinds lo hi) for the plain range fields; kinds has bit
-;; kind - 1 for each model kind that uses the field. Every other field offset is in other-fields.
+;; The META field table of Appendix A.7 as (offset kinds lo hi) for the plain range fields.
 (def- range-fields () -> (list (list i64))
   (list (list 36 11 1 256) (list 40 2 1 256) (list 44 11 1 16384) (list 48 11 1 65536) (list 52 11 1 256)
         (list 64 3 256 262144) (list 68 3 1 131072) (list 72 3 1 512) (list 80 1 1 2) (list 88 10 1 4096)
@@ -569,9 +184,8 @@
 (def- other-fields () -> (list (list i64))
   (list (list 56 11) (list 60 11) (list 76 3) (list 84 1) (list 92 6) (list 164 3) (list 168 3) (list 176 11)))
 
-;; Generated META cases for one package of a kind: every range field it uses below and above its range, and every
-;; field it does not use set to 1.
-(def- generated-cases ((pkg str) (kind i64) (rs (list (list i64))) (os (list (list i64)))) -> (list Case)
+;; Generated META cases for one package of a kind.
+(def- generated-cases ((pkg str) (kind i64) (rs (list (list i64))) (os (list (list i64)))) -> (list fx/Case)
   (append (range-cases pkg kind rs) (unused-cases pkg kind (append (strip-bounds rs) os))))
 
 ;; (offset kinds) of each range field.
@@ -579,94 +193,92 @@
   (if (null rs) nil (cons (list (car (car rs)) (cadr (car rs))) (strip-bounds (cdr rs)))))
 
 ;; Every field the kind uses at both ends of its range (accepted) and one past each end (rejected).
-(def- range-cases ((pkg str) (kind i64) (rs (list (list i64)))) -> (list Case)
+(def- range-cases ((pkg str) (kind i64) (rs (list (list i64)))) -> (list fx/Case)
   (if (null rs)
     nil
     (let* ((r (car rs)) (off (fx+ 640 (car r))) (lo (at r 2)) (hi (at r 3)) (rest (range-cases pkg kind (cdr rs)))
            (name (cat "field " (str (car r)))))
       (if (fx= (fxand (cadr r) (fxshl 1 (fx- kind 1))) 0)
         rest
-        (append (list (pc (set-field pkg off (fx- lo 1)) "META_FIELD" (cat name " below its range"))
-                      (pc (set-field pkg off lo) "OK" (cat name " at its low end"))
-                      (pc (set-field pkg off hi) "OK" (cat name " at its high end"))
-                      (pc (set-field pkg off (fx+ hi 1)) "META_FIELD" (cat name " above its range")))
+        (append (list (fx/pc (set-field pkg off (fx- lo 1)) "META_FIELD" (cat name " below its range"))
+                      (fx/pc (set-field pkg off lo) "OK" (cat name " at its low end"))
+                      (fx/pc (set-field pkg off hi) "OK" (cat name " at its high end"))
+                      (fx/pc (set-field pkg off (fx+ hi 1)) "META_FIELD" (cat name " above its range")))
                 rest)))))
 
 ;; A META field set to v; the heads field also sets the KV heads to v, so their rules still hold.
 (def- set-field ((pkg str) (off i64) (v i64)) -> str
-  (if (fx= off (fx+ 640 52)) (p32 (p32 pkg off v) (fx+ 640 56) v) (p32 pkg off v)))
+  (if (fx= off (fx+ 640 52)) (fx/p32 (fx/p32 pkg off v) (fx+ 640 56) v) (fx/p32 pkg off v)))
 
 ;; Every field the kind does not use, set to 1.
-(def- unused-cases ((pkg str) (kind i64) (fs (list (list i64)))) -> (list Case)
+(def- unused-cases ((pkg str) (kind i64) (fs (list (list i64)))) -> (list fx/Case)
   (if (null fs)
     nil
     (let ((rest (unused-cases pkg kind (cdr fs))))
       (if (fx= (fxand (cadr (car fs)) (fxshl 1 (fx- kind 1))) 0)
-        (cons (pc (p32 pkg (fx+ 640 (car (car fs))) 1) "META_UNUSED" (cat "field " (cat (str (car (car fs))) " unused"))) rest)
+        (cons (fx/pc (fx/p32 pkg (fx+ 640 (car (car fs))) 1) "META_UNUSED" (cat "field " (cat (str (car (car fs))) " unused"))) rest)
         rest))))
 
-;; Tensor entry e of TENSORS bytes, field f.
+;; Tensor entry i of TENSORS bytes, field f.
 (def- te ((i i64) (f i64)) -> i64 (fx+ 16 (fx+ (fx* 64 i) f)))
 
 ;; Span entry j of TENSORS bytes with nt tensors, field f.
 (def- se ((nt i64) (j i64) (f i64)) -> i64 (fx+ 16 (fx+ (fx* 64 nt) (fx+ (fx* 16 j) f))))
 
-;; TENSORS cases on b's TENSORS bytes (3 tensors, 2 spans: span 0 holds an F32 [64] and a Q8_0 [64, 2]; span 1
-;; at 16 KiB a Q4_0 layout 1 [64, 6] with quant at 16384 and scales at 16640) and on the every-type package a.
-(def- tensors-cases ((b str) (a str)) -> (list Case)
-  (let* ((p (pre b)) (tb (ten b)) (pa (pre a)) (ta (ten a)) (g 1073741824)
-         (wide (relayout p 4 (fx+ g 65536)))
-         (span-g (p64 (p64 (p64 (p64 tb (se 3 0 8) g) (se 3 1 0) g) (te 2 32) g) (te 2 48) (fx+ g 256))))
-    (list (fc (fx-parts p (p32 tb 0 99)) "TENSORS_LENGTH" "tensor count") (fc (fx-parts p (p32 tb 0 0)) "TENSORS_LENGTH" "no tensors")
-          (fc (fx-parts p (p32 tb 4 0)) "TENSORS_LENGTH" "no spans") (fc (fx-parts p (sub tb 0 (fx- (len tb) 16))) "TENSORS_LENGTH" "bytes short of the descriptor")
-          (fc (fx-parts (relayout p 1 (fx+ (len tb) 16)) (cat tb (af/zeros 16))) "TENSORS_LENGTH" "descriptor longer than the tables")
-          (fc (fx-parts (relayout p 1 (fx+ (len tb) 16)) tb) "TENSORS_LENGTH" "descriptor longer than the bytes")
-          (fc (fx-parts p (p32 tb 8 1)) "TENSOR_RESERVED" "reserved low") (fc (fx-parts p (p32 tb 12 1)) "TENSOR_RESERVED" "reserved high")
-          (fc (fx-parts p (p64 tb (se 3 0 0) 16384)) "SPAN_TABLE" "hole before span 0")
-          (fc (fx-parts p (p64 tb (se 3 1 0) 32768)) "SPAN_TABLE" "hole between spans")
-          (fc (fx-parts p (p64 tb (se 3 1 0) 0)) "SPAN_TABLE" "spans overlap") (fc (fx-parts p (p64 tb (se 3 0 8) 0)) "SPAN_TABLE" "empty span")
-          (fc (fx-parts p (p64 tb (se 3 0 8) 16448)) "SPAN_TABLE" "span not a 16 KiB multiple")
-          (fc (fx-parts p (p64 tb (se 3 1 8) 65536)) "SPAN_TABLE" "span past WEIGHTS")
-          (fc (fx-parts p (p64 tb (se 3 0 8) 131072)) "SPAN_TABLE" "span larger than WEIGHTS")
-          (fc (fx-parts (relayout p 4 131072) tb) "SPAN_TABLE" "64 KiB after the last span")
-          (fc (fx-parts (relayout p 4 131072) (p64 tb (se 3 1 8) 49152)) "SPAN_TABLE" "exactly 64 KiB after the last span")
-          (fc (fx-parts p (p64 tb (se 3 1 8) 49152)) "OK" "spans filling WEIGHTS")
-          (fc (fx-parts p (p64 (p32 tb (te 0 16) 2147483647) (te 0 40) 8589934588)) "TENSOR_SPAN" "dimension 2^31 - 1")
-          (fc (fx-parts p (p32 (p32 (p32 tb (te 0 8) 2) (te 0 16) 16777216) (te 0 20) 16777216)) "TENSOR_DIMS" "exactly 2^48 elements")
-          (fc (fx-parts p (p32 (p32 (p32 tb (te 0 8) 2) (te 0 16) 16777216) (te 0 20) 16777215)) "TENSOR_SIZE" "2^48 - 2^24 elements")
-          (fc (fx-parts p (p32 (p32 (p32 tb (te 0 8) 2) (te 0 16) 1073741824) (te 0 20) 65536)) "TENSOR_SIZE" "exactly 2^48 bytes")
-          (fc (fx-parts p (p64 (p32 (p32 (p32 tb (te 0 8) 2) (te 0 16) 1073741808) (te 0 20) 65536) (te 0 40) 281474972516352)) "TENSOR_SPAN" "2^48 - 2^22 bytes")
-          (fc (fx-parts wide span-g) "OK" "1 GiB span")
-          (fc (fx-parts (relayout p 4 (fx+ g 131072)) (p64 (p64 span-g (se 3 0 8) (fx+ g 16384)) (se 3 1 0) (fx+ g 16384))) "SPAN_TABLE" "span past 1 GiB")
-          (fc (fx-parts p (p32 tb (te 0 0) 5)) "TENSOR_ID" "tensor id") (fc (fx-parts p (p16 tb (te 0 4) 3)) "TENSOR_TYPE" "type 3")
-          (fc (fx-parts p (p16 tb (te 0 6) 1)) "TENSOR_TYPE" "F32 in layout 1") (fc (fx-parts p (p16 tb (te 2 6) 3)) "TENSOR_TYPE" "Q4_0 in layout 3")
-          (fc (fx-parts pa (p16 ta (te 8 6) 1)) "TENSOR_TYPE" "Q4_K in layout 1") (fc (fx-parts pa (p16 ta (te 9 6) 2)) "TENSOR_TYPE" "Q6_K in layout 2")
-          (fc (fx-parts (relayout p 1 96) (cat (cat (af/le32 0) (cat (af/le32 5) (af/le64 0))) (af/zeros 80))) "TENSORS_LENGTH" "no tensors, five spans")
-          (fc (fx-parts (relayout p 1 144) (cat (cat (af/le32 2) (cat (af/le32 0) (af/le64 0))) (sub tb 16 144))) "TENSORS_LENGTH" "two tensors, no spans")
-          (fc (fx-parts p (p32 (p32 tb (te 0 16) 8192) (te 0 40) 32768)) "TENSOR_SPAN" "tensor larger than its span")
-          (fc (fx-parts p (p32 tb (te 0 8) 0)) "TENSOR_DIMS" "0 dimensions") (fc (fx-parts p (p32 tb (te 0 8) 5)) "TENSOR_DIMS" "5 dimensions")
-          (fc (fx-parts p (p32 (p32 tb (te 0 16) 1) (te 0 8) 0)) "TENSOR_DIMS" "0 dimensions, all 1")
-          (fc (fx-parts p (p32 tb (te 0 16) 0)) "TENSOR_DIMS" "dimension 0") (fc (fx-parts p (p32 tb (te 0 16) 2147483648)) "TENSOR_DIMS" "dimension 2^31")
-          (fc (fx-parts p (p32 tb (te 0 20) 2)) "TENSOR_DIMS" "unused dimension 2") (fc (fx-parts p (p32 tb (te 1 16) 33)) "TENSOR_DIMS" "Q8_0 width 33")
-          (fc (fx-parts p (p32 (p32 (p32 (p32 tb (te 0 8) 4) (te 0 20) 65536) (te 0 24) 65536) (te 0 28) 65536)) "TENSOR_DIMS" "2^48 rows")
-          (fc (fx-parts p (p32 (p32 (p32 (p32 tb (te 0 8) 3) (te 0 16) 128) (te 0 20) 2147483647) (te 0 24) 2048)) "TENSOR_DIMS" "2^48 elements")
-          (fc (fx-parts p (p32 (p32 (p32 tb (te 0 8) 2) (te 0 16) 2147483647) (te 0 20) 65536)) "TENSOR_SIZE" "2^48 bytes")
-          (fc (fx-parts p (p32 (p32 (p32 (p32 (p32 tb (te 0 8) 2) (te 0 16) 2147483647) (te 0 20) 65536) (te 0 40) 4294967295) (te 0 44) 4294967295))
-              "TENSOR_SIZE" "2^48 bytes, size 2^64 - 1")
-          (fc (fx-parts p (p32 tb (te 0 40) 257)) "TENSOR_SIZE" "quant size") (fc (fx-parts p (p32 tb (te 2 56) 34)) "TENSOR_SIZE" "scale size")
-          (fc (fx-parts p (p32 tb (te 0 48) 64)) "TENSOR_SIZE" "scale offset in layout 0") (fc (fx-parts p (p32 tb (te 0 32) 1)) "TENSOR_ALIGN" "quant offset 1")
-          (fc (fx-parts p (p32 tb (te 2 48) 16672)) "TENSOR_ALIGN" "scale offset not 64-aligned") (fc (fx-parts p (p32 tb (te 0 12) 2)) "TENSOR_SPAN" "span index 2")
-          (fc (fx-parts p (p32 tb (te 1 32) 16320)) "TENSOR_SPAN" "quant past its span") (fc (fx-parts p (p32 tb (te 2 48) 32768)) "TENSOR_SPAN" "scales past their span")
-          (fc (fx-parts p (p32 tb (te 2 12) 0)) "TENSOR_SPAN" "arrays in another span") (fc (fx-parts p (p32 tb (te 2 48) 16384)) "TENSOR_OVERLAP" "scales on the quant")
-          (fc (fx-parts p (p32 tb (te 2 48) 16448)) "TENSOR_OVERLAP" "scales inside the quant"))))
+;; TENSORS cases on b's TENSORS bytes and on the every-type package a.
+(def- tensors-cases ((b str) (a str)) -> (list fx/Case)
+  (let* ((p (fx/pre b)) (tb (fx/ten b)) (pa (fx/pre a)) (ta (fx/ten a)) (g 1073741824)
+         (wide (fx/relayout p 4 (fx+ g 65536)))
+         (span-g (fx/p64 (fx/p64 (fx/p64 (fx/p64 tb (se 3 0 8) g) (se 3 1 0) g) (te 2 32) g) (te 2 48) (fx+ g 256))))
+    (list (fx/fc (fx/fx-parts p (fx/p32 tb 0 99)) "TENSORS_LENGTH" "tensor count") (fx/fc (fx/fx-parts p (fx/p32 tb 0 0)) "TENSORS_LENGTH" "no tensors")
+          (fx/fc (fx/fx-parts p (fx/p32 tb 4 0)) "TENSORS_LENGTH" "no spans") (fx/fc (fx/fx-parts p (sub tb 0 (fx- (len tb) 16))) "TENSORS_LENGTH" "bytes short of the descriptor")
+          (fx/fc (fx/fx-parts (fx/relayout p 1 (fx+ (len tb) 16)) (cat tb (af/zeros 16))) "TENSORS_LENGTH" "descriptor longer than the tables")
+          (fx/fc (fx/fx-parts (fx/relayout p 1 (fx+ (len tb) 16)) tb) "TENSORS_LENGTH" "descriptor longer than the bytes")
+          (fx/fc (fx/fx-parts p (fx/p32 tb 8 1)) "TENSOR_RESERVED" "reserved low") (fx/fc (fx/fx-parts p (fx/p32 tb 12 1)) "TENSOR_RESERVED" "reserved high")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 0 0) 16384)) "SPAN_TABLE" "hole before span 0")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 1 0) 32768)) "SPAN_TABLE" "hole between spans")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 1 0) 0)) "SPAN_TABLE" "spans overlap") (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 0 8) 0)) "SPAN_TABLE" "empty span")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 0 8) 16448)) "SPAN_TABLE" "span not a 16 KiB multiple")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 1 8) 65536)) "SPAN_TABLE" "span past WEIGHTS")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 0 8) 131072)) "SPAN_TABLE" "span larger than WEIGHTS")
+          (fx/fc (fx/fx-parts (fx/relayout p 4 131072) tb) "SPAN_TABLE" "64 KiB after the last span")
+          (fx/fc (fx/fx-parts (fx/relayout p 4 131072) (fx/p64 tb (se 3 1 8) 49152)) "SPAN_TABLE" "exactly 64 KiB after the last span")
+          (fx/fc (fx/fx-parts p (fx/p64 tb (se 3 1 8) 49152)) "OK" "spans filling WEIGHTS")
+          (fx/fc (fx/fx-parts p (fx/p64 (fx/p32 tb (te 0 16) 2147483647) (te 0 40) 8589934588)) "TENSOR_SPAN" "dimension 2^31 - 1")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 16777216) (te 0 20) 16777216)) "TENSOR_DIMS" "exactly 2^48 elements")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 16777216) (te 0 20) 16777215)) "TENSOR_SIZE" "2^48 - 2^24 elements")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 1073741824) (te 0 20) 65536)) "TENSOR_SIZE" "exactly 2^48 bytes")
+          (fx/fc (fx/fx-parts p (fx/p64 (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 1073741808) (te 0 20) 65536) (te 0 40) 281474972516352)) "TENSOR_SPAN" "2^48 - 2^22 bytes")
+          (fx/fc (fx/fx-parts wide span-g) "OK" "1 GiB span")
+          (fx/fc (fx/fx-parts (fx/relayout p 4 (fx+ g 131072)) (fx/p64 (fx/p64 span-g (se 3 0 8) (fx+ g 16384)) (se 3 1 0) (fx+ g 16384))) "SPAN_TABLE" "span past 1 GiB")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 0) 5)) "TENSOR_ID" "tensor id") (fx/fc (fx/fx-parts p (fx/p16 tb (te 0 4) 3)) "TENSOR_TYPE" "type 3")
+          (fx/fc (fx/fx-parts p (fx/p16 tb (te 0 6) 1)) "TENSOR_TYPE" "F32 in layout 1") (fx/fc (fx/fx-parts p (fx/p16 tb (te 2 6) 3)) "TENSOR_TYPE" "Q4_0 in layout 3")
+          (fx/fc (fx/fx-parts pa (fx/p16 ta (te 8 6) 1)) "TENSOR_TYPE" "Q4_K in layout 1") (fx/fc (fx/fx-parts pa (fx/p16 ta (te 9 6) 2)) "TENSOR_TYPE" "Q6_K in layout 2")
+          (fx/fc (fx/fx-parts (fx/relayout p 1 96) (cat (cat (af/le32 0) (cat (af/le32 5) (af/le64 0))) (af/zeros 80))) "TENSORS_LENGTH" "no tensors, five spans")
+          (fx/fc (fx/fx-parts (fx/relayout p 1 144) (cat (cat (af/le32 2) (cat (af/le32 0) (af/le64 0))) (sub tb 16 144))) "TENSORS_LENGTH" "two tensors, no spans")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 tb (te 0 16) 8192) (te 0 40) 32768)) "TENSOR_SPAN" "tensor larger than its span")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 8) 0)) "TENSOR_DIMS" "0 dimensions") (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 8) 5)) "TENSOR_DIMS" "5 dimensions")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 tb (te 0 16) 1) (te 0 8) 0)) "TENSOR_DIMS" "0 dimensions, all 1")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 16) 0)) "TENSOR_DIMS" "dimension 0") (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 16) 2147483648)) "TENSOR_DIMS" "dimension 2^31")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 20) 2)) "TENSOR_DIMS" "unused dimension 2") (fx/fc (fx/fx-parts p (fx/p32 tb (te 1 16) 33)) "TENSOR_DIMS" "Q8_0 width 33")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 4) (te 0 20) 65536) (te 0 24) 65536) (te 0 28) 65536)) "TENSOR_DIMS" "2^48 rows")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 3) (te 0 16) 128) (te 0 20) 2147483647) (te 0 24) 2048)) "TENSOR_DIMS" "2^48 elements")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 2147483647) (te 0 20) 65536)) "TENSOR_SIZE" "2^48 bytes")
+          (fx/fc (fx/fx-parts p (fx/p32 (fx/p32 (fx/p32 (fx/p32 (fx/p32 tb (te 0 8) 2) (te 0 16) 2147483647) (te 0 20) 65536) (te 0 40) 4294967295) (te 0 44) 4294967295))
+                 "TENSOR_SIZE" "2^48 bytes, size 2^64 - 1")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 40) 257)) "TENSOR_SIZE" "quant size") (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 56) 34)) "TENSOR_SIZE" "scale size")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 48) 64)) "TENSOR_SIZE" "scale offset in layout 0") (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 32) 1)) "TENSOR_ALIGN" "quant offset 1")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 48) 16672)) "TENSOR_ALIGN" "scale offset not 64-aligned") (fx/fc (fx/fx-parts p (fx/p32 tb (te 0 12) 2)) "TENSOR_SPAN" "span index 2")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 1 32) 16320)) "TENSOR_SPAN" "quant past its span") (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 48) 32768)) "TENSOR_SPAN" "scales past their span")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 12) 0)) "TENSOR_SPAN" "arrays in another span") (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 48) 16384)) "TENSOR_OVERLAP" "scales on the quant")
+          (fx/fc (fx/fx-parts p (fx/p32 tb (te 2 48) 16448)) "TENSOR_OVERLAP" "scales inside the quant"))))
 
-;; TENSORS bytes of n F32 [16] tensors (64 bytes each) over ns spans: tensor i in span i mod ns; returns the bytes
-;; and the WEIGHTS size.
+;; TENSORS bytes of n F32 [16] tensors over ns spans; returns (bytes . WEIGHTS size).
 (def- many-tensors ((n i64) (ns i64)) -> (pair str i64)
   (let* ((per (fx/ (fx+ n (fx- ns 1)) ns)) (span-size (af/align-up (fx* 64 per) 16384)) (w (af/align-up (fx* ns span-size) 65536)))
     (cons (bytes-concat (list (af/le32 n) (af/le32 ns) (af/le64 0) (many-entries n ns span-size 0 nil) (many-spans ns span-size 0 nil))) w)))
 
-;; The tensor entries of many-tensors.
+;; Tensor entries of many-tensors.
 (def- many-entries ((n i64) (ns i64) (span-size i64) (i i64) (acc (list str))) -> str
   (if (fx>= i n)
     (bytes-concat (reverse acc))
@@ -676,329 +288,56 @@
                                               (af/le32 1) (af/le64 q) (af/le64 64) (af/le64 0) (af/le64 0)))
                           acc)))))
 
-;; The span entries of many-tensors.
+;; Span entries of many-tensors.
 (def- many-spans ((ns i64) (span-size i64) (j i64) (acc (list str))) -> str
   (if (fx>= j ns) (bytes-concat (reverse acc)) (many-spans ns span-size (fx+ j 1) (cons (cat (af/le64 (fx* j span-size)) (af/le64 span-size)) acc))))
 
-;; A case of many tensors on b's prefix (TENSORS and WEIGHTS resized).
-(def- many-case ((b str) (n i64) (ns i64) (want str) (label str)) -> Case
-  (let* ((m (many-tensors n ns)) (p (relayout (relayout (pre b) 1 (len (car m))) 4 (cdr m))))
-    (fc (fx-parts p (car m)) want label)))
+;; A case of many tensors on b's prefix.
+(def- many-case ((b str) (n i64) (ns i64) (want str) (label str)) -> fx/Case
+  (let* ((m (many-tensors n ns)) (p (fx/relayout (fx/relayout (fx/pre b) 1 (len (car m))) 4 (cdr m))))
+    (fx/fc (fx/fx-parts p (car m)) want label)))
 
 ;; The table limits: 16,384 tensors and 1,024 spans, and one more of each.
-(def- limit-cases ((b str)) -> (list Case)
+(def- limit-cases ((b str)) -> (list fx/Case)
   (list (many-case b 16384 1 "OK" "16384 tensors") (many-case b 16385 1 "TENSORS_LENGTH" "16385 tensors")
         (many-case b 1024 1024 "OK" "1024 spans") (many-case b 1025 1025 "TENSORS_LENGTH" "1025 spans")))
 
-;; A mode-2 fixture of a prefix (observed at its own file size), TENSORS, PLAN and MEMPLAN bytes.
-(def- fx-plan ((p str) (ts str) (pl str) (mp str)) -> Fixture (make-fixture 2 nil (ac/u64-at p 16) p ts pl mp))
-
-;; The prefix, TENSORS, PLAN and MEMPLAN of a package.
-(def- parts4 ((pkg str)) -> (list str) (list (pre pkg) (ten pkg) (kind-bytes pkg 4) (kind-bytes pkg 5)))
-
-;; PLAN cases (Appendix A.5, Section 6.2) on the base package's plan: one STEP program, one view of buffer 0
-;; (constant mode, one row of 4 bytes) and one operand-free EMBED record; on the Whisper package's two programs;
-;; and on the text, VAD and every-type packages for programs and views their kinds do not allow.
-(def- plan-cases ((b str) (w str) (v str) (a str)) -> (list Case)
-  (let* ((q (parts4 b)) (p (at q 0)) (ts (at q 1)) (pl (at q 2)) (mp (at q 3)) (wq (parts4 w)) (vq (parts4 v)) (aq (parts4 a)) (two31 2147483648)
-         (more-ops (cat (p32 pl 4 2) (sub pl 64 128)))
-         (wrev (p32 (p32 (p32 (p32 (at wq 2) 20 1) 36 0) 16 1) 32 2)))
-    (append
-      (list (fc (fx-plan p ts (p32 pl 0 2) mp) "PLAN_HEADER" "program count unlike META") (fc (fx-plan p ts (p32 pl 4 2) mp) "PLAN_HEADER" "op count unlike META")
-            (fc (fx-plan p ts (p32 pl 8 2) mp) "PLAN_HEADER" "view count unlike META") (fc (fx-plan p ts (p32 pl 12 1) mp) "PLAN_HEADER" "PLAN reserved")
-            (fc (fx-plan p ts (sub pl 0 127) mp) "PLAN_HEADER" "PLAN bytes short of the descriptor")
-            (fc (fx-plan p ts (cat pl (af/zeros 1)) mp) "PLAN_HEADER" "PLAN bytes past the descriptor")
-            (fc (fx-plan p ts (p32 pl 16 0) mp) "PROGRAM" "program kind 0") (fc (fx-plan p ts (p32 pl 16 5) mp) "PROGRAM" "program kind 5")
-            (fc (fx-plan p ts (p32 pl 28 1) mp) "PROGRAM" "program reserved") (fc (fx-plan p ts (p32 pl 24 0) mp) "PROGRAM" "empty program")
-            (fc (fx-plan p ts (p32 pl 20 1) mp) "PROGRAM_COVER" "program after the last op") (fc (fx-plan p ts (p32 pl 24 2) mp) "PROGRAM_COVER" "program past the ops")
-            (fc (fx-plan p ts (p32 pl 20 2) mp) "PROGRAM_COVER" "program starting past the ops")
-            (fcw (fx-plan (relayout (p32 p (fx+ 640 28) 2) 2 192) ts more-ops mp) "PROGRAM_COVER" 1 "an op outside every program")
-            (fc (fx-plan p ts (p32 pl 16 2) mp) "PROGRAM_SET" "a text package with AUDIO_ENCODE")
-            (fc (fx-plan (at wq 0) (at wq 1) (p32 (at wq 2) 32 1) (at wq 3)) "PROGRAM_SET" "STEP twice")
-            (fc (fx-plan (at wq 0) (at wq 1) (p32 (at wq 2) 36 0) (at wq 3)) "PROGRAM_COVER" "programs sharing op 0")
-            (fc (fx-plan (at wq 0) (at wq 1) wrev (at wq 3)) "OK" "programs listed out of op order")
-            (fc (fx-plan (at wq 0) (at wq 1) (p32 (at wq 2) 32 3) (at wq 3)) "PROGRAM_SET" "Whisper with VAD_STEP")
-            (fc (extra-program b 4) "PROGRAM_SET" "a text package with STEP and IMAGE_ENCODE")
-            (fc (extra-program v 4) "PROGRAM_SET" "a VAD package with VAD_STEP and IMAGE_ENCODE")
-            (fc (fx-plan p ts (p32 pl 60 1) mp) "VIEW" "view reserved") (fc (fx-plan p ts (p32 pl 36 3) mp) "VIEW" "row mode 3")
-            (fc (fx-plan p ts (p32 pl 32 4) mp) "VIEW_TARGET" "buffer 4 of 4") (fc (fx-plan p ts (p32 pl 32 (fx+ two31 3)) mp) "VIEW_TARGET" "tensor 3 of 3")
-            (fc (fx-plan p ts (p32 pl 56 0) mp) "VIEW_ROWS" "constant mode without rows") (fc (fx-plan p ts (p32 pl 36 1) mp) "VIEW_ROWS" "row mode n with a row count")
-            (fc (fx-plan p ts (p32 (p32 pl 36 1) 56 0) mp) "OK" "row mode n") (fc (fx-plan p ts (p32 (p32 pl 36 2) 56 0) mp) "OK" "one-row mode")
-            (fc (fx-plan (at vq 0) (at vq 1) (p32 (p32 (at vq 2) 36 1) 56 0) (at vq 3)) "VIEW_ROWS" "row mode n in a VAD package")
-            (fc (fx-plan p ts (p32 pl 52 0) mp) "VIEW_BYTES" "zero row bytes") (fc (fx-plan p ts (p32 pl 52 5) mp) "VIEW_BYTES" "row bytes past the stride")
-            (fc (fx-plan p ts (p32 (p32 pl 48 8) 52 8) mp) "OK" "row bytes equal to the stride")
-            (fc (fx-plan p ts (p32 pl 44 65536) mp) "VIEW_BYTES" "buffer view at 2^48") (fc (fx-plan p ts (p32 (p32 pl 40 4294967295) 44 65535) mp) "OK" "buffer view at 2^48 - 1")
-            (fc (fx-plan p ts (p16 pl 64 0) mp) "OP_RECORD" "opcode 0") (fc (fx-plan p ts (p16 pl 64 35) mp) "OP_RECORD" "opcode 35")
-            (fc (fx-plan p ts (p16 pl 64 34) mp) "OK" "opcode 34") (fc (fx-plan p ts (set-byte pl 68 7) mp) "OP_RECORD" "7 operands")
-            (fc (fx-plan p ts (set-byte pl 69 1) mp) "OP_RECORD" "op reserved byte") (fc (fx-plan p ts (p16 pl 70 1) mp) "OP_RECORD" "op reserved half")
-            (fc (fx-plan p ts (p32 (set-byte pl 68 1) 72 1) mp) "OP_RECORD" "operand view 1 of 1") (fc (fx-plan p ts (set-byte pl 68 1) mp) "OK" "one operand")
-            (fc (fx-plan p ts (set-byte pl 68 6) mp) "OK" "six operands") (fc (fx-plan p ts (p32 (set-byte pl 68 6) 92 1) mp) "OP_RECORD" "sixth operand view 1 of 1")
-            (fc (fx-plan p ts (p32 pl 92 1) mp) "OK" "an unused operand slot is not read"))
-      (tensor-view-cases p ts pl mp aq) (multi-op-cases b) (program-mode-cases w))))
-
-;; A text plan of one STEP program of three ops over three views (buffer 0, buffer 1 and the F32 tensor 0, whole):
-;; an EMBED reading views 0 and 2, an ADD over views 0, 1 and 2, and a LOGITS reading view 1; its prefix with the
-;; counts it needs.
-(def- multi-op-plan ((b str) (ops (list af/AmpkOp)) (views (list af/AmpkView))) -> Fixture
-  (let* ((q (parts4 b)) (pl (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
-         (p2 (p32 (p32 (at q 0) (fx+ 640 28) (len ops)) (fx+ 640 32) (len views))))
-    (fx-plan (relayout p2 (kind-slot p2 4 0) (len pl)) (at q 1) pl (at q 3))))
-
-;; The three views of multi-op-plan, the third with the given reserved word.
-(def- multi-views ((reserved i64)) -> (list af/AmpkView)
-  (list (af/make-ampkview 0 0 0 4 4 1) (af/make-ampkview 1 0 0 1024 1024 1) (af/make-ampkview (fx+ 2147483648 0) 0 0 256 256 (fx+ 1 reserved))))
-
-;; Multi-op cases: the plan accepted, then an out-of-range view id in its last op and a bad last view.
-(def- multi-op-cases ((b str)) -> (list Case)
-  (let ((ops (lambda ((last (list i64))) -> (list af/AmpkOp)
-               (list (af/make-ampkop 1 0 (list 0 2) nil 0 0) (af/make-ampkop 7 0 (list 0 1 2) (list 64) 0 0) (af/make-ampkop 21 0 last nil 0 0)))))
-    (list (fc (multi-op-plan b (ops (list 1)) (multi-views 0)) "OK" "one program of three ops over three views")
-          (fcw (multi-op-plan b (ops (list 3)) (multi-views 0)) "OP_RECORD" 2 "the last op naming view 3 of 3")
-          (fcw (multi-op-plan b (ops (list 1)) (multi-views 1)) "VIEW_BYTES" 2 "the last view with two rows of a one-row tensor"))))
-
-;; Row mode n per program (Section 6.2): in the Whisper plan (programs STEP of op 0 and AUDIO_ENCODE of op 1, one
-;; view at 48), a row mode n view used by the AUDIO_ENCODE op is rejected and used by the STEP op accepted.
-(def- program-mode-cases ((w str)) -> (list Case)
-  (let* ((q (parts4 w)) (n-view (p32 (p32 (at q 2) 52 1) 72 0)))
-    (list (fcw (fx-plan (at q 0) (at q 1) (set-byte n-view 148 1) (at q 3)) "VIEW_ROWS" 0 "row mode n in an AUDIO_ENCODE op")
-          (fc (fx-plan (at q 0) (at q 1) (set-byte n-view 84 1) (at q 3)) "OK" "row mode n in a STEP op"))))
-
-;; Tensor view cases (Section 6.2) on the base package's tensors (0: F32 [64]; 1: Q8_0 [64, 2], rows of 68 bytes;
-;; 2: Q4_0 layout 1 [64, 6]) and the every-type package's layout 3 tensors (10: Q4_K [512, 3]; 11: Q6_K [256, 2, 2]).
-(def- tensor-view-cases ((p str) (ts str) (pl str) (mp str) (aq (list str))) -> (list Case)
-  (let* ((two31 2147483648) (tv (lambda ((id i64) (off i64) (stride i64) (rb i64) (rows i64)) -> str
-                                  (p32 (p32 (p32 (p64 (p32 (p32 pl 32 (fx+ two31 id)) 36 0) 40 off) 48 stride) 52 rb) 56 rows)))
-         (apl (at aq 2)) (av (lambda ((id i64) (rows i64)) -> str (p32 (p32 (p32 (p64 (p32 (p32 apl 32 (fx+ two31 id)) 36 0) 40 0) 48 0) 52 0) 56 rows))))
-    (list (fc (fx-plan p ts (tv 0 0 256 256 1) mp) "OK" "F32 tensor view") (fc (fx-plan p ts (tv 0 0 4 4 1) mp) "VIEW_BYTES" "F32 view with a short stride")
-          (fc (fx-plan p ts (tv 0 0 0 0 1) mp) "VIEW_BYTES" "plain tensor with zero stride") (fc (fx-plan p ts (tv 1 0 68 68 2) mp) "OK" "Q8_0 tensor view")
-          (fc (fx-plan p ts (tv 1 68 68 68 1) mp) "OK" "Q8_0 slice of its second row") (fc (fx-plan p ts (tv 1 68 68 68 2) mp) "VIEW_BYTES" "slice past the last row")
-          (fc (fx-plan p ts (tv 1 204 68 68 1) mp) "VIEW_BYTES" "slice starting past the tensor") (fc (fx-plan p ts (tv 1 34 68 68 1) mp) "VIEW_BYTES" "slice off a row boundary")
-          (fc (fx-plan p ts (tv 1 0 68 34 2) mp) "VIEW_BYTES" "plain view with short rows")
-          (fc (fx-plan p ts (tv 1 0 136 68 1) mp) "VIEW_BYTES" "plain view with a wide stride") (fc (fx-plan p ts (tv 1 0 0 0 2) mp) "VIEW_BYTES" "Q8_0 layout 0 named as interleaved")
-          (fc (fx-plan p ts (p32 (tv 1 0 68 68 2) 36 1) mp) "VIEW_ROWS" "tensor view in row mode n")
-          (fc (fx-plan p ts (p32 (p32 (tv 1 0 68 68 2) 36 2) 56 0) mp) "VIEW_ROWS" "tensor view in one-row mode")
-          (fc (fx-plan p ts (tv 2 0 0 0 6) mp) "OK" "whole view of an interleaved tensor") (fc (fx-plan p ts (tv 2 0 0 0 5) mp) "VIEW_BYTES" "interleaved view short of its rows")
-          (fc (fx-plan p ts (tv 2 0 0 0 7) mp) "VIEW_BYTES" "interleaved view past its rows") (fc (fx-plan p ts (tv 2 0 4 0 6) mp) "VIEW_BYTES" "interleaved view with a stride")
-          (fc (fx-plan p ts (tv 2 0 0 4 6) mp) "VIEW_BYTES" "interleaved view with row bytes") (fc (fx-plan p ts (tv 2 64 0 0 6) mp) "VIEW_BYTES" "interleaved view at an offset")
-          (fc (fx-plan p ts (tv 2 4294967296 0 0 6) mp) "VIEW_BYTES" "interleaved view at 2^32")
-          (fc (fx-plan (at aq 0) (at aq 1) (av 10 3) (at aq 3)) "OK" "whole view of a layout 3 tensor")
-          (fc (fx-plan (at aq 0) (at aq 1) (av 6 9) (at aq 3)) "OK" "whole view of a layout 2 tensor") (fc (fx-plan (at aq 0) (at aq 1) (av 6 8) (at aq 3)) "VIEW_BYTES" "layout 2 view short of its rows") (fc (fx-plan (at aq 0) (at aq 1) (av 11 4) (at aq 3)) "OK" "whole view of a 3-D layout 3 tensor")
-          (fc (fx-plan (at aq 0) (at aq 1) (av 11 2) (at aq 3)) "VIEW_BYTES" "3-D layout 3 view counting one dimension")
-          (fc (fx-plan (at aq 0) (at aq 1) (p32 (p32 (p32 (p64 (p32 (p32 apl 32 (fx+ two31 12)) 36 0) 40 0) 48 64) 52 64) 56 8) (at aq 3)) "OK" "view of all 8 rows of a 4-D tensor")
-          (fc (fx-plan (at aq 0) (at aq 1) (p32 (p32 (p32 (p64 (p32 (p32 apl 32 (fx+ two31 12)) 36 0) 40 256) 48 64) 52 64) 56 4) (at aq 3)) "OK" "slice of the last 4 rows of a 4-D tensor"))))
-
-;; A plan of pkg with a second program of kind k (and a second op for it).
-(def- extra-program ((pkg str) (k i64)) -> Fixture
-  (let* ((q (parts4 pkg)) (pl (at q 2)) (np (bytes-u32-at pl 0)) (nv (bytes-u32-at pl 8)) (ops-at (fx+ 16 (fx+ (fx* 16 np) (fx* 32 nv))))
-         (pl2 (bytes-concat (list (p32 (p32 (sub pl 0 16) 0 (fx+ np 1)) 4 (fx+ (bytes-u32-at pl 4) 1)) (sub pl 16 (fx+ 16 (fx* 16 np)))
-                                  (bytes-concat (list (af/le32 k) (af/le32 (bytes-u32-at pl 4)) (af/le32 1) (af/le32 0)))
-                                  (sub pl (fx+ 16 (fx* 16 np)) (len pl)) (sub pl ops-at (fx+ ops-at 64)))))
-         (m 640) (p2 (p32 (p32 (at q 0) (fx+ m 24) (fx+ np 1)) (fx+ m 28) (fx+ (bytes-u32-at pl 4) 1))))
-    (fx-plan (relayout p2 (kind-slot p2 4 0) (len pl2)) (at q 1) pl2 (at q 3))))
-
-;; MEMPLAN cases (Appendix A.6, predicates 1 and 2) on the base package's memory plan: buffers 0 to 3 for TOKENS_IN
-;; (16 bytes at 0), LOGITS_OUT (1024 at 64), TOKEN_HISTORY (64 at 1088) and SAMPLER_SCRATCH (3104 at 1152) in a
-;; 4288-byte region, role entries at 144; and on the TOKENIZER, VAD and Whisper packages' memory plans.
-(def- memplan-cases ((b str) (k str) (v str) (w16 str)) -> (list Case)
-  (let* ((q (parts4 b)) (p (at q 0)) (ts (at q 1)) (pl (at q 2)) (mp (at q 3)) (vq (parts4 v)) (wq (parts4 w16)) (region 4288)
-         (extra (p16 (cat (sub mp 0 144) (cat (bytes-concat (list (af/le32 4) (af/le32 1) (af/le64 4224) (af/le64 64) (af/le32 6) (af/le32 0))) (sub mp 144 (len mp)))) 8 5))
-         (kv-at (fx+ 16 (fx+ (fx* 32 4) 16))))
-    (list (fc (fx-plan p ts pl (p32 mp 0 (fx+ region 64))) "MEMPLAN_HEADER" "region unlike META") (fc (fx-plan p ts pl (p32 mp 4 1)) "MEMPLAN_HEADER" "region high word")
-          (fc (fx-plan p ts pl (p16 mp 8 5)) "MEMPLAN_HEADER" "buffer count unlike META") (fc (fx-plan p ts pl (p16 mp 10 5)) "MEMPLAN_HEADER" "role count unlike META")
-          (fc (fx-plan p ts pl (p32 mp 12 1)) "MEMPLAN_HEADER" "MEMPLAN reserved") (fc (fx-plan p ts pl (sub mp 0 175)) "MEMPLAN_HEADER" "MEMPLAN bytes short of the descriptor")
-          (fc (fx-plan p ts pl (cat mp (af/zeros 8))) "MEMPLAN_HEADER" "MEMPLAN bytes past the descriptor")
-          (fc (fx-plan p ts pl (p32 mp 16 1)) "BUFFER_ID" "buffer id 1 at index 0")
-          (fc (fx-plan p ts pl (p32 mp 20 3)) "BUFFER_FLAGS" "buffer flag bit 1") (fc (fx-plan p ts pl (p32 mp 44 1)) "BUFFER_FLAGS" "buffer reserved")
-          (fc (fx-plan p ts pl (p32 mp 40 5)) "BUFFER_ALIGN" "alignment 5") (fc (fx-plan p ts pl (p32 mp 40 15)) "BUFFER_ALIGN" "alignment 15")
-          (fc (fx-plan p ts pl (p32 mp 40 14)) "OK" "alignment 14 at offset 0")
-          (fc (fx-plan p ts pl (p64 mp 32 (fx+ region 1))) "BUFFER_PLACE" "buffer larger than the region")
-          (fc (fx-plan p ts pl (p64 mp 56 region)) "BUFFER_PLACE" "buffer past the region") (fc (fx-plan p ts pl (p32 mp 72 7)) "BUFFER_PLACE" "offset not aligned")
-          (fc (fx-plan p ts pl (p64 (p32 (p32 mp 24 4294967232) 28 4294967295) 32 64)) "BUFFER_PLACE" "offset 2^64 - 64 that wraps to the region")
-          (fc (fx-plan p ts pl (p16 mp 144 0)) "ROLE_ENTRY" "role 0") (fc (fx-plan p ts pl (p16 mp 144 14)) "ROLE_ENTRY" "role 14")
-          (fc (fx-plan p ts pl (p16 mp 146 1)) "ROLE_ENTRY" "role reserved") (fc (fx-plan p ts pl (p32 mp 148 4)) "ROLE_ENTRY" "role buffer 4 of 4")
-          (fc (fx-plan p ts pl (p16 mp 144 2)) "ROLE_SET" "PCM_IN in a text package") (fc (fx-plan p ts pl (p16 mp 168 8)) "ROLE_SET" "ENCODER_KV in a text package")
-          (fc (fx-plan p ts pl (p16 mp 152 1)) "ROLE_DUPLICATE" "TOKENS_IN twice") (fc (fx-plan p ts pl (p32 mp 156 0)) "ROLE_SHARED" "two roles on buffer 0")
-          (fc (fx-plan p ts pl (p64 mp 32 32)) "ROLE_SIZE" "TOKENS_IN of 32 bytes") (fc (fx-plan p ts pl (p32 mp 20 0)) "ROLE_PERSISTENT" "role buffer not persistent")
-          (fc (fx-plan (relayout (p32 p (fx+ 640 16) 5) 3 208) ts pl extra) "ROLE_PERSISTENT" "a persistent buffer without a role")
-          (fc (fx-plan (at vq 0) (at vq 1) (at vq 2) (p32 (at vq 3) 172 2)) "ROLE_SHARED" "VAD_STATE and VAD_STAGE on one buffer")
-          (fc (fx-plan (at wq 0) (at wq 1) (at wq 2) (p64 (at wq 3) kv-at 768001)) "ROLE_SIZE" "F16 ENCODER_KV one byte over")
-          (fc (fx-plan (at wq 0) (at wq 1) (at wq 2) (p64 (at wq 3) kv-at 767999)) "ROLE_SIZE" "F16 ENCODER_KV one byte under")
-          (fc (many-buffers b) "OK" "1024 buffers, TOKENS_IN in buffer 1023"))))
-
-;; The base package with 1,024 buffers: TOKENS_IN moved to buffer 1023 and every other new buffer empty and not
-;; persistent.
-(def- many-buffers ((b str)) -> Fixture
-  (let* ((q (parts4 b)) (bufs (append (cons (af/make-ampkbuffer nil 0 0 6) (list (af/make-ampkbuffer t 64 1024 6) (af/make-ampkbuffer t 1088 64 6) (af/make-ampkbuffer t 1152 3104 6)))
-                                      (append (empty-buffers 1019) (list (af/make-ampkbuffer t 0 16 6)))))
-         (mp2 (af/memplan-section 4288 bufs (list (af/make-ampkrole 1 1023) (af/make-ampkrole 4 1) (af/make-ampkrole 7 2) (af/make-ampkrole 11 3))))
-         (p2 (p32 (at q 0) (fx+ 640 16) 1024)))
-    (fx-plan (relayout p2 (kind-slot p2 5 0) (len mp2)) (at q 1) (at q 2) mp2)))
-
-;; n empty, non-persistent buffers.
-(def- empty-buffers ((n i64)) -> (list af/AmpkBuffer)
-  (if (fx<= n 0) nil (cons (af/make-ampkbuffer nil 0 0 6) (empty-buffers (fx- n 1)))))
-
-;; For every role entry of a package's memory plan, the plan without it (its buffer no longer persistent): the role
-;; set must name that role as missing.
-(def- missing-role-cases ((pkg str) (j i64) (acc (list Case))) -> (list Case)
-  (let* ((q (parts4 pkg)) (mp (at q 3)) (nb (u16-at mp 8)) (nr (u16-at mp 10)))
-    (if (fx>= j nr)
-      (reverse acc)
-      (let* ((r (fx+ 16 (fx+ (fx* 32 nb) (fx* 8 j)))) (role (u16-at mp r)) (buf (bytes-u32-at mp (fx+ r 4)))
-             (mp2 (p16 (p32 (cat (sub mp 0 r) (sub mp (fx+ r 8) (len mp))) (fx+ 16 (fx+ (fx* 32 buf) 4)) 0) 10 (fx- nr 1)))
-             (p2 (p32 (at q 0) (fx+ 640 20) (fx- nr 1))))
-        (missing-role-cases pkg (fx+ j 1)
-                            (cons (fcw (fx-plan (relayout p2 (kind-slot p2 5 0) (len mp2)) (at q 1) (at q 2) mp2) "ROLE_SET" role (cat "role " (cat (str role) " missing"))) acc))))))
-
-;; For a package of a kind, every role of 1..13 its kind does not bind, put in place of its first role entry: the
-;; role set must name it.
-(def- extra-role-cases ((pkg str) (kind i64) (tok bool)) -> (list Case)
-  (extra-role-loop pkg (cdr (kind-sets kind tok)) 1 nil))
-
-;; Roles r .. 13.
-(def- extra-role-loop ((pkg str) (allowed (list i64)) (r i64) (acc (list Case))) -> (list Case)
-  (if (fx> r 13)
-    (reverse acc)
-    (let* ((q (parts4 pkg)) (mp (at q 3)) (first-entry (fx+ 16 (fx* 32 (u16-at mp 8)))))
-      (extra-role-loop pkg allowed (fx+ r 1)
-                       (if (has-int allowed r) acc
-                         (cons (fcw (fx-plan (at q 0) (at q 1) (at q 2) (p16 mp first-entry r)) "ROLE_SET" r (cat "role " (cat (str r) (cat " in kind " (str (u16-at (at q 0) 640))))))
-                               acc))))))
-
-;; Whether x is in xs.
-(def- has-int ((xs (list i64)) (x i64)) -> bool (cond ((null xs) nil) ((fx= (car xs) x) t) (t (has-int (cdr xs) x))))
-
-;; The exact role sizes of Appendix A.6, computed by hand for the test packages, as (package index, role, bytes)
-;; over the list of role-size-packages.
-(def- expected-role-sizes () -> (list (list i64))
-  (list (list 0 1 16) (list 0 4 1024) (list 0 7 64) (list 0 11 3104) (list 1 12 1572864)
-        (list 2 1 16) (list 2 2 1920000) (list 2 4 1200) (list 2 7 64) (list 2 8 204000) (list 2 11 3638) (list 2 13 38)
-        (list 3 8 768000) (list 4 2 2048) (list 4 6 4) (list 4 9 1280) (list 4 10 1280) (list 5 3 150528) (list 5 5 256)))
-
-;; The packages expected-role-sizes indexes: text, text with a TOKENIZER, Whisper (Q8_0 KV), Whisper (F16 KV), VAD
-;; and vision.
-(def- role-size-packages () -> (list str) !io
-  (list (base-package) (text-tok-package) (whisper-package) (whisper16-package) (vad-package) (vision-package)))
-
-;; The plan checker's role sizes must equal the hand-computed ones; returns failures.
-(def- check-role-sizes () -> i64 !io
-  (let ((bad (role-size-loop (role-size-packages) (expected-role-sizes))))
-    (if (fx= bad 0) (print "[PASS] format role sizes: every role size of every kind equals the hand-computed value of Appendix A.6") nil)
-    bad))
-
-;; Compare each expected size.
-(def- role-size-loop ((ps (list str)) (es (list (list i64)))) -> i64 !io
-  (if (null es)
-    0
-    (let* ((e (car es)) (pkg (at ps (car e))) (got (pc/role-size (pre pkg) (cadr e))))
-      (fx+ (if (fx= got (at e 2)) 0
-             (progn (print-err (cat "[FAIL] format role size of role " (cat (str (cadr e)) (cat " in package " (cat (str (car e)) (cat ": " (cat (str got) (cat ", want " (str (at e 2)))))))))) 1))
-           (role-size-loop ps (cdr es))))))
-
-;; n random mutants of the PLAN and MEMPLAN bytes of the valid packages, as mode-2 fixtures (a mutant may also be
-;; shorter or longer than its section).
-(def- random-plan-fixtures ((bases (list str)) (all-bases (list str)) (n i64) (s0 i64) (acc (list Fixture))) -> (list Fixture)
-  (cond
-    ((fx<= n 0) (reverse acc))
-    ((null bases) (random-plan-fixtures all-bases all-bases n s0 acc))
-    (t (let* ((q (parts4 (car bases))) (s1 (xs s0)) (mem (fx= (fxand s1 1) 1)) (part (at q (if mem 3 2)))
-              (m (mutate part (xs s1) (len part))) (pl (if mem (at q 2) m)) (mp (if mem m (at q 3))))
-         (random-plan-fixtures (cdr bases) all-bases (fx- n 1) (xs (xs s1)) (cons (fx-plan (at q 0) (at q 1) pl mp) acc))))))
-
-;; The missing-role cases of every package.
-(def- missing-roles ((ps (list str))) -> (list Case)
-  (if (null ps) nil (append (missing-role-cases (car ps) 0 nil) (missing-roles (cdr ps)))))
-
-;; Every targeted case.
-(def- targeted-cases () -> (list Case) !io
-  (let ((b (base-package)) (x (extras-package)) (k (text-tok-package)) (w (whisper-package)) (v (vad-package)) (i (vision-package))
-        (a (text-package)))
+;; Every targeted container case.
+(def- targeted-cases () -> (list fx/Case) !io
+  (let ((b (fx/base-package)) (x (fx/extras-package)) (k (fx/text-tok-package)) (w (fx/whisper-package)) (v (fx/vad-package)) (i (fx/vision-package))
+        (a (fx/text-package)))
     (append (append (header-cases b) (append (slot-cases b x k) (cap-cases b x k)))
             (append (append (count-cases b) (append (field-cases b k w v i) (head-size-cases b)))
                     (append (append (generated-cases a 1 (range-fields) (other-fields)) (generated-cases w 2 (range-fields) (other-fields)))
                             (append (append (generated-cases v 3 (range-fields) (other-fields)) (generated-cases i 4 (range-fields) (other-fields)))
-                                    (append (append (tensors-cases b a) (limit-cases b))
-                                            (append (append (plan-cases b w v a) (memplan-cases b k v (whisper16-package)))
-                                                    (append (missing-roles (list b k w (whisper16-package) v i))
-                                                            (append (append (extra-role-cases b 1 nil) (extra-role-cases k 1 t))
-                                                                    (append (extra-role-cases w 2 t) (append (extra-role-cases v 3 nil) (extra-role-cases i 4 nil)))))))))))))
+                                    (append (tensors-cases b a) (limit-cases b))))))))
 
-;; Check each case's Alien verdict against the rule written out for it; returns failures.
-(def- check-cases ((cs (list Case))) -> i64 !io
-  (if (null cs)
-    0
-    (let* ((c (car cs)) (v (alien-verdict (case-fx c))) (got (ac/verdict-check v))
-           (ok (if (fx= (case-want c) 0) (fx= (ac/verdict-status v) 0)
-                 (and (fx= (ac/verdict-status v) 2) (fx= got (case-want c)) (or (fx< (case-where c) 0) (fx= (ac/verdict-where v) (case-where c)))))))
-      (fx+ (if ok 0 (progn (print-err (cat "[FAIL] format fixture '" (cat (case-label c) (cat "': " (cat (vline v) (cat ", want rule " (cat (str (case-want c))
-                                                                                                                   (if (fx< (case-where c) 0) "" (cat " at " (str (case-where c))))))))))) 1))
-           (check-cases (cdr cs))))))
-
-;;; ---- Random mutants ----
-
-;; One xorshift32 step.
-(def- xs ((s0 i64)) -> i64
-  (let* ((a (fxand (fxxor s0 (fxshl s0 13)) 4294967295)) (c (fxxor a (fxshr a 17)))) (fxand (fxxor c (fxshl c 5)) 4294967295)))
-
-;; One random mutant of b: one to three byte changes inside the first lim bytes, or (one in eight each) a truncation
-;; or an extension of the file.
-(def- mutate ((b str) (s0 i64) (lim i64)) -> str
-  (let* ((s1 (xs s0)) (s2 (xs s1)) (s3 (xs s2)) (kind (fxand s1 7)))
-    (cond
-      ((fx= kind 0) (sub b 0 (fx- (len b) (fx+ 1 (fxmod s2 (if (fx< (len b) 4096) (if (fx< (len b) 1) 1 (len b)) 4096))))))
-      ((fx= kind 1) (cat b (af/zeros (fx+ 1 (fxmod s2 64)))))
-      (t (let ((b1 (set-byte b (fxmod s2 lim) (fxxor (byte b (fxmod s2 lim)) (fx+ 1 (fxmod (fxshr s3 8) 255))))))
-           (if (fx< kind 5) b1 (set-byte b1 (fxmod s3 lim) (fxshr s3 16))))))))
+;;; ---- Random container mutants ----
 
 ;; The end of a package's structural sections: the largest end among META, TENSORS, PLAN, MEMPLAN and TOKENIZER.
 (def- struct-end ((b str)) -> i64
-  (struct-end-loop b 0 (bytes-u32-at b 12) 1152))
+  (struct-end-loop b 0 (ad/u32 b 12) 1152))
 
 ;; The largest end over the slots of known non-WEIGHTS kinds.
 (def- struct-end-loop ((b str) (i i64) (count i64) (acc i64)) -> i64
   (if (fx>= i count)
     acc
-    (let* ((k (bytes-u32-at b (slot i 0))) (e (fx+ (bytes-u32-at b (slot i 8)) (bytes-u32-at b (slot i 16)))))
+    (let* ((k (ad/u32 b (fx/slot i 0))) (e (fx+ (ad/u32 b (fx/slot i 8)) (ad/u32 b (fx/slot i 16)))))
       (struct-end-loop b (fx+ i 1) count (if (and (fx>= k 1) (fx<= k 6) (not (fx= k 3)) (fx> e acc)) e acc)))))
 
-;; n random mutants as fixtures, cycling over the valid packages (one in eight checked for wasm32).
-(def- random-fixtures ((bases (list str)) (all-bases (list str)) (n i64) (s0 i64) (acc (list Fixture))) -> (list Fixture)
+;; n random container mutants as fixtures, cycling over the valid packages (one in eight checked for wasm32).
+(def- random-fixtures ((bases (list str)) (all-bases (list str)) (n i64) (s0 i64) (acc (list fx/Fixture))) -> (list fx/Fixture)
   (cond
     ((fx<= n 0) (reverse acc))
     ((null bases) (random-fixtures all-bases all-bases n s0 acc))
-    (t (let ((m (mutate (car bases) s0 (struct-end (car bases)))))
-         (random-fixtures (cdr bases) all-bases (fx- n 1) (xs (xs (xs s0))) (cons (fx-pkg m (fx= (fxand n 7) 0)) acc))))))
+    (t (let ((m (fx/mutate (car bases) s0 (struct-end (car bases)))))
+         (random-fixtures (cdr bases) all-bases (fx- n 1) (fx/xs (fx/xs (fx/xs s0))) (cons (fx/fx-pkg m (fx= (fxand n 7) 0)) acc))))))
 
-;;; ---- The golden package and the packer's refusals ----
+;;; ---- The golden package and container packer refusals ----
 
-;; n bytes of a nonzero pattern seeded by k.
-(def- pattern ((n i64) (k i64)) -> str
-  (pattern-loop n k 0 nil))
-
-;; Pattern bytes from i.
-(def- pattern-loop ((n i64) (k i64) (i i64) (acc (list str))) -> str
-  (if (fx>= i n) (bytes-concat (reverse acc)) (pattern-loop n k (fx+ i 1) (cons (bytes-byte (fx+ 1 (fxmod (fx+ (fx* i 31) (fx* k 17)) 251))) acc))))
-
-;; The golden specification: every section kind (a text package with a TOKENIZER and its minimal plan), unknown
-;; sections on both sides of WEIGHTS with alignments 8 and 12, tensors in two spans with patterned arrays.
-(def- golden-spec ((packer str) (ts (list af/AmpkTensor))) -> af/AmpkSpec
-  (let ((pl (minimal-plan (text-fields t) t)))
-    (af/make-ampkspec packer (af/meta-section (planned-fields pl) (planned-region pl) (pattern 32 1)) ts (planned-plan pl) (planned-memplan pl)
-                      (pattern 40 4) (list (af/make-ampkextra 90 8 (pattern 200 5) nil) (af/make-ampkextra 91 12 (pattern 300 6) t)))))
-
-;; The golden tensors: F32 [64] and Q4_0 layout 1 [64, 6] in span 0, Q6_K layout 3 [256, 2] in span 1.
-(def- golden-tensors () -> (list af/AmpkTensor)
-  (list (af/make-ampktensor 0 0 (list 64) 0 (pattern 256 7) "") (af/make-ampktensor 2 1 (list 64 6) 0 (pattern 256 8) (pattern 32 9))
-        (af/make-ampktensor 14 3 (list 256 2) 1 (pattern 384 10) (pattern 36 11))))
-
-;; The golden file built independently from the offsets Section 4.1 gives (META at 640 and each section at
-;; align_up(previous end)): TOKENIZER 1216, TENSORS 1280, PLAN 1536, MEMPLAN 1664, kind 90 at 2048, WEIGHTS at
-;; 65536 (span 0: arrays at 0, 256 and 512; span 1 at 16384: quant at 16384, header at 16768), kind 91 at 131072,
-;; file size 131372; the hash field zero. The plan: one STEP program of one operand-free EMBED record, one view of
-;; buffer 0, and five persistent buffers for TOKENS_IN (16 bytes), LOGITS_OUT (1024), TOKEN_HISTORY (64),
-;; SAMPLER_SCRATCH (3104) and TOKENIZER_SCRATCH (1572864) at 0, 64, 1088, 1152 and 4288, in a 1577152-byte region.
+;; The golden file built independently from Section 4.1 offsets (hash field zero).
 (def- golden-expected () -> str
-  (let* ((meta (af/meta-section (append (text-fields t) (list (cons 16 5) (cons 20 5) (cons 24 1) (cons 28 1) (cons 32 1))) 1577152 (pattern 32 1)))
+  (let* ((meta (af/meta-section (append (fx/text-fields t) (list (cons 16 5) (cons 20 5) (cons 24 1) (cons 28 1) (cons 32 1))) 1577152 (fx/pattern 32 1)))
          (plan (bytes-concat (list (af/le32 1) (af/le32 1) (af/le32 1) (af/le32 0) (af/le32 1) (af/le32 0) (af/le32 1) (af/le32 0)
                                    (af/le32 0) (af/le32 0) (af/le64 0) (af/le32 4) (af/le32 4) (af/le32 1) (af/le32 0)
                                    (af/le16 1) (af/le16 0) (af/le32 0) (af/zeros 56))))
@@ -1010,17 +349,17 @@
                                       (golden-entry 0 0 0 1 0 (list 64 1 1 1) 0 256 0 0) (golden-entry 1 2 1 2 0 (list 64 6 1 1) 256 256 512 32)
                                       (golden-entry 2 14 3 2 1 (list 256 2 1 1) 16384 384 16768 36)
                                       (af/le64 0) (af/le64 16384) (af/le64 16384) (af/le64 16384))))
-         (weights (bytes-concat (list (pattern 256 7) (pattern 256 8) (pattern 32 9) (af/zeros (fx- 16384 544)) (pattern 384 10)
-                                      (pattern 36 11) (af/zeros (fx- 65536 16804)))))
+         (weights (bytes-concat (list (fx/pattern 256 7) (fx/pattern 256 8) (fx/pattern 32 9) (af/zeros (fx- 16384 544)) (fx/pattern 384 10)
+                                      (fx/pattern 36 11) (af/zeros (fx- 65536 16804)))))
          (table (bytes-concat (list (golden-slot 1 0 640 544 6) (golden-slot 6 0 1216 40 6) (golden-slot 2 0 1280 240 6)
                                     (golden-slot 4 0 1536 128 6) (golden-slot 5 0 1664 216 6) (golden-slot 90 1 2048 200 8)
                                     (golden-slot 3 0 65536 65536 16) (golden-slot 91 1 131072 300 12) (af/zeros (fx* 8 32)))))
          (header (bytes-concat (list (af/le32 1263553857) (af/le16 1) (af/le16 0) (af/le32 128) (af/le32 8) (af/le64 131372) (af/le32 0)
                                      (af/le32 0) "golden" (af/zeros 18) (af/le64 0) (af/zeros 64)))))
-    (bytes-concat (list header table meta (af/zeros 32) (pattern 40 4) (af/zeros 24) tensors (af/zeros 16) plan memplan
-                        (af/zeros 168) (pattern 200 5) (af/zeros (fx- 65536 2248)) weights (pattern 300 6)))))
+    (bytes-concat (list header table meta (af/zeros 32) (fx/pattern 40 4) (af/zeros 24) tensors (af/zeros 16) plan memplan
+                        (af/zeros 168) (fx/pattern 200 5) (af/zeros (fx- 65536 2248)) weights (fx/pattern 300 6)))))
 
-;; One golden buffer entry (persistent, alignment exponent 6).
+;; One golden buffer entry.
 (def- golden-buffer ((id i64) (off i64) (size i64)) -> str
   (bytes-concat (list (af/le32 id) (af/le32 1) (af/le64 off) (af/le64 size) (af/le32 6) (af/le32 0))))
 
@@ -1037,59 +376,50 @@
 (def- golden-slot ((kind i64) (flags i64) (off i64) (size i64) (align i64)) -> str
   (bytes-concat (list (af/le32 kind) (af/le32 flags) (af/le64 off) (af/le64 size) (af/le32 align) (af/le32 0))))
 
-;; The XXH64 of the golden file with its hash field zero as its 8 little-endian bytes, computed by an
-;; implementation independent of compress_xxh (the reference algorithm, run on the golden-expected bytes).
+;; The independently computed XXH64 of the golden file (hash field zero) as 8 little-endian bytes.
 (def- golden-hash-bytes () -> str (cat (af/le32 1945919128) (af/le32 1982039087)))
 
-;; The golden package: the packer's file equals the independent one but for the hash, the hash is the XXH64 of the
-;; file with the hash field zero, and that value is the independently computed one; returns failures.
+;; The golden package check; returns failures.
 (def- check-golden () -> i64 !io
-  (let* ((r (af/pack-ampk (golden-spec "golden" (golden-tensors)))) (want (golden-expected)) (got (if (car r) (cdr r) "")))
+  (let* ((r (af/pack-ampk (fx/golden-spec "golden" (fx/golden-tensors)))) (want (golden-expected)) (got (if (car r) (cdr r) "")))
     (cond
       ((not (car r)) (print-err (cat "[FAIL] format golden package refused: " (cdr r))) 1)
       ((not (fx= (len got) (len want))) (print-err (cat "[FAIL] format golden package: " (cat (str (len got)) (cat " bytes, want " (str (len want)))))) 1)
       ((not (equal (cat (sub got 0 56) (cat (af/le64 0) (sub got 64 (len got)))) want))
        (print-err (cat "[FAIL] format golden package: first differing byte " (str (first-byte-diff got want 0)))) 1)
-      ((not (equal (sub got 56 64) (u64-bytes (xx/xxh64 want)))) (print-err "[FAIL] format golden package: the header hash is not the XXH64 of the file") 1)
+      ((not (equal (sub got 56 64) (fx/u64-bytes (xx/xxh64 want)))) (print-err "[FAIL] format golden package: the header hash is not the XXH64 of the file") 1)
       ((not (equal (sub got 56 64) (golden-hash-bytes))) (print-err "[FAIL] format golden package: the hash differs from the independently computed value") 1)
       (t (print "[PASS] format golden package: every byte where Section 4.1 puts it, and the header XXH64") 0))))
 
-;; The first index where two strings differ (stopping at the shorter one).
+;; The first index where two strings differ.
 (def- first-byte-diff ((a str) (b str) (i i64)) -> i64
   (cond ((or (fx>= i (len a)) (fx>= i (len b))) i) ((fx= (byte a i) (byte b i)) (first-byte-diff a b (fx+ i 1))) (t i)))
 
-;; The 8 little-endian bytes of a 64-bit hash given as a nonnegative integer.
-(def- u64-bytes ((h int)) -> str
-  (let ((lo (mod h 4294967296))) (cat (bytes-u32 lo) (bytes-u32 (/ (- h lo) 4294967296)))))
-
-;; Specifications the packer must refuse, with a fragment of the reason it must give.
+;; Container specifications the packer must refuse, with a fragment of the required reason.
 (def- refusals () -> (list (pair af/AmpkSpec str))
-  (let ((ok (golden-tensors)) (f32 (lambda ((dims (list i64))) -> af/AmpkTensor (af/make-ampktensor 0 0 dims 0 (af/zeros 4) ""))))
-    (list (cons (golden-spec "g" (list (af/make-ampktensor 65536 0 (list 1) 0 (af/zeros 4) ""))) "unsupported data type")
-          (cons (golden-spec "g" (list (af/make-ampktensor 0 1 (list 1) 0 (af/zeros 4) ""))) "layout not allowed")
-          (cons (golden-spec "g" (list (f32 nil))) "1 to 4 dimensions") (cons (golden-spec "g" (list (f32 (list 1 1 1 1 1)))) "1 to 4 dimensions")
-          (cons (golden-spec "g" (list (f32 (list 0)))) "1 to 4 dimensions") (cons (golden-spec "g" (list (f32 (list 2147483648)))) "1 to 4 dimensions")
-          (cons (golden-spec "g" (list (af/make-ampktensor 8 0 (list 33) 0 (af/zeros 34) ""))) "multiple of the block")
-          (cons (golden-spec "g" (list (f32 (list 2147483647 131073)))) "reaches 2^48")
-          (cons (golden-spec "g" (list (af/make-ampktensor 0 0 (list 2) 0 (af/zeros 4) ""))) "array sizes")
-          (cons (golden-spec "g" (list (af/make-ampktensor 2 1 (list 32 4) 0 (af/zeros 64) (af/zeros 6)))) "array sizes")
-          (cons (golden-spec "g" (list (af/make-ampktensor 0 0 (list 1) -1 (af/zeros 4) ""))) "span index 0 to 1023")
-          (cons (golden-spec "g" (list (af/make-ampktensor 0 0 (list 1) 1152921504606846975 (af/zeros 4) "") (af/make-ampktensor 0 0 (list 1) 0 (af/zeros 4) "")))
+  (let ((ok (fx/golden-tensors)) (f32 (lambda ((dims (list i64))) -> af/AmpkTensor (af/make-ampktensor 0 0 dims 0 (af/zeros 4) ""))))
+    (list (cons (fx/golden-spec "g" (list (af/make-ampktensor 65536 0 (list 1) 0 (af/zeros 4) ""))) "unsupported data type")
+          (cons (fx/golden-spec "g" (list (af/make-ampktensor 0 1 (list 1) 0 (af/zeros 4) ""))) "layout not allowed")
+          (cons (fx/golden-spec "g" (list (f32 nil))) "1 to 4 dimensions") (cons (fx/golden-spec "g" (list (f32 (list 1 1 1 1 1)))) "1 to 4 dimensions")
+          (cons (fx/golden-spec "g" (list (f32 (list 0)))) "1 to 4 dimensions") (cons (fx/golden-spec "g" (list (f32 (list 2147483648)))) "1 to 4 dimensions")
+          (cons (fx/golden-spec "g" (list (af/make-ampktensor 8 0 (list 33) 0 (af/zeros 34) ""))) "multiple of the block")
+          (cons (fx/golden-spec "g" (list (f32 (list 2147483647 131073)))) "reaches 2^48")
+          (cons (fx/golden-spec "g" (list (af/make-ampktensor 0 0 (list 2) 0 (af/zeros 4) ""))) "array sizes")
+          (cons (fx/golden-spec "g" (list (af/make-ampktensor 2 1 (list 32 4) 0 (af/zeros 64) (af/zeros 6)))) "array sizes")
+          (cons (fx/golden-spec "g" (list (af/make-ampktensor 0 0 (list 1) -1 (af/zeros 4) ""))) "span index 0 to 1023")
+          (cons (fx/golden-spec "g" (list (af/make-ampktensor 0 0 (list 1) 1152921504606846975 (af/zeros 4) "") (af/make-ampktensor 0 0 (list 1) 0 (af/zeros 4) "")))
                 "span index 0 to 1023")
-          (cons (golden-spec "g" nil) "1 to 16384 tensors")
-          (cons (golden-spec "g" (list (af/make-ampktensor 0 0 (list 1) 1 (af/zeros 4) ""))) "every span below the span count")
-          (cons (golden-spec "g" (list (af/make-ampktensor 0 0 (list 1) 1024 (af/zeros 4) ""))) "span index 0 to 1023")
-          (cons (af/make-ampkspec "g" (af/meta-section (append (text-fields t) (list (cons 4 5))) 4096 "") (golden-tensors) (pattern 128 2) (pattern 80 3)
-                                  (pattern 40 4) nil)
+          (cons (fx/golden-spec "g" nil) "1 to 16384 tensors")
+          (cons (fx/golden-spec "g" (list (af/make-ampktensor 0 0 (list 1) 1 (af/zeros 4) ""))) "every span below the span count")
+          (cons (fx/golden-spec "g" (list (af/make-ampktensor 0 0 (list 1) 1024 (af/zeros 4) ""))) "span index 0 to 1023")
+          (cons (af/make-ampkspec "g" (af/meta-section (append (fx/text-fields t) (list (cons 4 5))) 4096 "") (fx/golden-tensors) (fx/pattern 128 2) (fx/pattern 80 3)
+                                  (fx/pattern 40 4) nil)
                 "the structural checker rejects it: rule 41")
-          (cons (af/make-ampkspec "g" (af/meta-section (text-fields t) 4096 "") (golden-tensors) "" (pattern 80 3) (pattern 40 4) nil)
+          (cons (af/make-ampkspec "g" (af/meta-section (fx/text-fields t) 4096 "") (fx/golden-tensors) "" (fx/pattern 80 3) (fx/pattern 40 4) nil)
                 "the structural checker rejects it: rule 34")
-          (cons (af/make-ampkspec "g" (af/meta-section (list (cons 510 1)) 4096 "") (golden-tensors) "" "" "" nil) "META is 512 to 65536 bytes")
-          (cons (golden-with (lambda ((pl str) (mp str)) -> (pair str str) (cons (p32 pl 12 1) mp))) "the structural checker rejects it: rule 80 at 12")
-          (cons (golden-with (lambda ((pl str) (mp str)) -> (pair str str) (cons pl (p64 mp 32 32)))) "the structural checker rejects it: rule 109 at 0")
-          (cons (golden-with (lambda ((pl str) (mp str)) -> (pair str str) (cons pl (p16 mp 176 2)))) "the structural checker rejects it: rule 110 at 2")
-          (cons (golden-spec "golden packer id of 25 by" ok) "packer id") (cons (golden-spec (cat "g" (bytes-byte 128)) ok) "packer id")
-          (cons (golden-spec (cat "g" (cat (bytes-byte 0) "h")) ok) "packer id")
+          (cons (af/make-ampkspec "g" (af/meta-section (list (cons 510 1)) 4096 "") (fx/golden-tensors) "" "" "" nil) "META is 512 to 65536 bytes")
+          (cons (fx/golden-spec "golden packer id of 25 by" ok) "packer id") (cons (fx/golden-spec (cat "g" (bytes-byte 128)) ok) "packer id")
+          (cons (fx/golden-spec (cat "g" (cat (bytes-byte 0) "h")) ok) "packer id")
           (cons (af/make-ampkspec "g" (af/zeros 511) ok "" "" "" nil) "META is 512 to 65536 bytes")
           (cons (af/make-ampkspec "g" (af/zeros 65537) ok "" "" "" nil) "META is 512 to 65536 bytes")
           (cons (af/make-ampkspec "g" (af/zeros 512) ok "" "" (af/zeros 31) nil) "TOKENIZER is 32 bytes")
@@ -1098,14 +428,13 @@
           (cons (af/make-ampkspec "g" (af/zeros 512) ok "" "" "" (list (af/make-ampkextra 7 5 "x" nil))) "alignment exponents")
           (cons (af/make-ampkspec "g" (af/zeros 512) ok "" "" "" (list (af/make-ampkextra 7 6 (af/zeros 8388608) nil) (af/make-ampkextra 8 6 (af/zeros 8388609) t)))
                 "total at most 16 MiB")
-          (cons (af/make-ampkspec "g" (af/zeros 512) ok "" "" (af/zeros 32) (extras-from 100 11)) "at most 16 sections"))))
+          (cons (af/make-ampkspec "g" (af/zeros 512) ok "" "" (af/zeros 32) (fx/extras-from 100 11)) "at most 16 sections"))))
 
-;; META writes meta-error must refuse, and the length-only file size: the golden lengths give the golden size, and a
-;; 2^40-byte WEIGHTS reaches the limit; returns failures.
+;; META writes meta-error must refuse, and the length-only file size check; returns failures.
 (def- check-layout-rules () -> i64 !io
   (let* ((bad-meta (list (meta-refused (list (cons 12 1)) 0) (meta-refused (list (cons 510 1)) 0) (meta-refused (list (cons 512 1)) 0)
                          (meta-refused (list (cons 36 4294967296)) 0) (meta-refused (list (cons 36 -1)) 0) (meta-refused nil -1)
-                         (not (meta-refused (text-fields t) 4096))))
+                         (not (meta-refused (fx/text-fields t) 4096))))
          (golden (af/layout-file-size (list (cons 544 6) (cons 40 6) (cons 240 6) (cons 128 6) (cons 216 6) (cons 200 8) (cons 65536 16) (cons 300 12))))
          (huge (af/layout-file-size (list (cons 512 6) (cons 240 6) (cons 128 6) (cons 80 6) (cons 1099511627776 16)))))
     (if (and (all-true bad-meta) (fx= golden 131372) (fx> huge 1099511627776))
@@ -1119,246 +448,35 @@
 ;; Whether every element is true.
 (def- all-true ((xs (list bool))) -> bool (cond ((null xs) t) ((car xs) (all-true (cdr xs))) (t nil)))
 
-;; The golden specification with its PLAN and MEMPLAN bytes changed by f.
-(def- golden-with ((f (fn (str str) (pair str str)))) -> af/AmpkSpec
-  (let* ((pl (minimal-plan (text-fields t) t)) (pm (f (planned-plan pl) (planned-memplan pl))))
-    (af/make-ampkspec "g" (af/meta-section (planned-fields pl) (planned-region pl) "") (golden-tensors) (car pm) (cdr pm) (pattern 40 4) nil)))
-
-;; Records the PLAN and MEMPLAN encoders must refuse rather than narrow; returns failures.
-(def- check-encoder-refusals () -> i64 !io
-  (let* ((v1 (list (af/make-ampkview 0 0 0 4 4 1))) (op (lambda ((o af/AmpkOp)) -> bool (refused-plan (list (af/make-ampkprogram 1 0 1)) v1 (list o))))
-         (cases (list (op (af/make-ampkop 65536 0 nil nil 0 0)) (op (af/make-ampkop 1 65536 nil nil 0 0)) (op (af/make-ampkop 1 0 (list 0 0 0 0 0 0 0) nil 0 0))
-                      (op (af/make-ampkop 1 0 nil (list 0 0 0 0 0 0 0) 0 0)) (op (af/make-ampkop 1 0 (list 4294967296) nil 0 0)) (op (af/make-ampkop 1 0 nil nil 4294967296 0))
-                      (refused-plan (list (af/make-ampkprogram 4294967296 0 1)) v1 nil) (refused-plan nil (list (af/make-ampkview 0 0 281474976710656 4 4 1)) nil)
-                      (refused-plan nil (list (af/make-ampkview -1 0 0 4 4 1)) nil)
-                      (refused-memplan 281474976710656 nil nil) (refused-memplan 64 (list (af/make-ampkbuffer t 0 64 4294967302)) nil)
-                      (refused-memplan 64 (list (af/make-ampkbuffer t 281474976710656 64 6)) nil) (refused-memplan 64 nil (list (af/make-ampkrole 65537 0)))
-                      (refused-memplan 64 nil (list (af/make-ampkrole 1 4294967296)))
-                      (not (refused-plan (list (af/make-ampkprogram 1 0 1)) v1 (list (af/make-ampkop 34 65535 (list 0 0 0 0 0 0) (list 1 2 3 4 5 6) 4294967295 0)))))))
-    (if (and (all-true cases) (records-exact))
-      (progn (print (cat "[PASS] format packer encoders: " (cat (str (len cases)) " records refused rather than narrowed; a full op and view record match their byte layouts"))) 0)
-      (progn (print-err "[FAIL] format packer encoders: a record that does not fit was written, or one that fits was refused") 1))))
-
-;; Whether a fully populated op record and a view record with a mode and an offset encode to the byte layouts of
-;; Appendix A.5, written out here.
-(def- records-exact () -> bool
-  (let* ((pl (af/plan-section (list (af/make-ampkprogram 1 0 1)) (list (af/make-ampkview 2147483651 2 4294967300 72 68 0))
-                              (list (af/make-ampkop 34 513 (list 0 0 0 0 0 0) (list 1 2 3 4 5 6) 1065353216 3212836864))))
-         (view (bytes-concat (list (af/le32 2147483651) (af/le32 2) (af/le32 4) (af/le32 1) (af/le32 72) (af/le32 68) (af/le32 0) (af/le32 0))))
-         (op (bytes-concat (list (af/le16 34) (af/le16 513) (bytes-byte 6) (bytes-byte 0) (af/le16 0) (af/zeros 24)
-                                 (af/le32 1) (af/le32 2) (af/le32 3) (af/le32 4) (af/le32 5) (af/le32 6) (af/le32 1065353216) (af/le32 3212836864)))))
-    (and (equal (sub pl 32 64) view) (equal (sub pl 64 128) op))))
-
-;; Whether plan-error refuses the records and plan-section writes nothing for them.
-(def- refused-plan ((ps (list af/AmpkProgram)) (vs (list af/AmpkView)) (os (list af/AmpkOp))) -> bool
-  (and (not (null (af/plan-error ps vs os))) (equal (af/plan-section ps vs os) "")))
-
-;; Whether memplan-error refuses the records and memplan-section writes nothing for them.
-(def- refused-memplan ((region i64) (bs (list af/AmpkBuffer)) (rs (list af/AmpkRole))) -> bool
-  (and (not (null (af/memplan-error region bs rs))) (equal (af/memplan-section region bs rs) "")))
-
 ;; Every refusal must be refused with its reason; returns failures.
 (def- check-refusals ((rs (list (pair af/AmpkSpec str))) (i i64)) -> i64 !io
   (if (null rs)
-    (progn (print (cat "[PASS] format packer: every one of " (cat (str i) " invalid specifications refused with its reason"))) 0)
+    (progn (print (cat "[PASS] format packer: every one of " (cat (str i) " invalid container specifications refused with its reason"))) 0)
     (let ((r (af/pack-ampk (car (car rs)))))
       (if (or (car r) (not (s/contains (cdr r) (cdr (car rs)))))
         (progn (print-err (cat "[FAIL] format packer: refusal " (cat (str i) (cat " gave '" (cat (if (car r) "accepted" (cdr r)) (cat "', want '" (cat (cdr (car rs)) "'")))))))
                (fx+ 1 (check-refusals (cdr rs) (fx+ i 1))))
         (check-refusals (cdr rs) (fx+ i 1))))))
 
-;;; ---- Running the C validator ----
+;;; ---- Guard canaries and mutation self-check ----
 
-;; The production flags of the validator unit (the Makefile's MLM_CFLAGS without the level) and the include.
-(def- base-flags () -> (list str)
-  (list "-std=c11" "-Wall" "-Wextra" "-Werror" "-ffp-contract=off" "-fno-fast-math" "-fno-lto" "-Iext/ml_mobile"))
-
-;; Run a built harness over the fixtures and compare its lines with the Alien lines; returns failures.
-(def- compare-run ((label str) (c (vec any)) (argv (list str)) (want (list str))) -> i64 (!io !exec)
-  (if (not (fx= (at c 0) 0))
-    (progn (print-err (cat "[FAIL] format " (cat label (cat " build: " (at c 2))))) 1)
-    (let* ((r (sh/exec-cmd argv ""))
-           (got (strip-index (s/split-lines (at r 1)) nil))
-           (diff (first-diff got want 0)))
-      (cond
-        ((not (fx= (at r 0) 0)) (print-err (cat "[FAIL] format " (cat label (cat " harness exit " (cat (str (at r 0)) (cat ": " (at r 2))))))) 1)
-        ((not (fx= (len got) (len want)))
-         (print-err (cat "[FAIL] format " (cat label (cat ": " (cat (str (len got)) (cat " verdicts for " (cat (str (len want)) " fixtures"))))))) 1)
-        ((fx>= diff 0)
-         (print-err (cat "[FAIL] format " (cat label (cat ": fixture " (cat (str diff) (cat " C " (cat (at-list got diff) (cat " Alien " (at-list want diff)))))))))
-         1)
-        (t (print (cat "[PASS] format checkers agree " (cat label (cat ": " (cat (str (len want)) " fixtures, same verdict, rule and location"))))) 0)))))
-
-;; The verdict part of each harness line (dropping its index).
-(def- strip-index ((ls (list str)) (acc (list str))) -> (list str)
-  (if (null ls)
-    (reverse acc)
-    (let ((sp (string-find (car ls) " " 0)))
-      (strip-index (cdr ls) (if (fx< sp 0) acc (cons (sub (car ls) (fx+ sp 1) (len (car ls))) acc))))))
-
-;; The index of the first differing line, or -1.
-(def- first-diff ((a (list str)) (b (list str)) (i i64)) -> i64
-  (cond ((or (null a) (null b)) -1) ((equal (car a) (car b)) (first-diff (cdr a) (cdr b) (fx+ i 1))) (t i)))
-
-;; Element i of a list.
-(def- at-list ((xs (list str)) (i i64)) -> str (if (fx= i 0) (car xs) (at-list (cdr xs) (fx- i 1))))
-
-;; The validator units the harness links: the container validator and the plan validator.
-(def- validator-srcs () -> (list str)
-  (list "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"))
-
-;; Build the hosted harness with a compiler and flags over the validator sources.
-(def- build-hosted ((cc str) (flags (list str)) (srcs (list str)) (bin str)) -> (vec any) (!io !exec)
-  (sh/exec-cmd (cons cc (append (base-flags) (append flags (append srcs (append (inputs-of "format-hosted") (list "-o" bin)))))) ""))
-
-;; The native harness with one compiler at each level, compared with the Alien lines.
-(def- run-native ((name str) (opts (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
-  (let ((cc (sh/sys-which name)))
-    (if (null cc)
-      (skip (cat "format checkers " (cat name (cat ": " (cat name " not found")))))
-      (native-opts cc name opts fix want dir))))
-
-;; One build and comparison per level.
-(def- native-opts ((cc str) (name str) (opts (list str)) (fix str) (want (list str)) (dir str)) -> i64 (!io !exec)
-  (if (null opts)
-    0
-    (let* ((bin (cat dir (cat "/format-" (cat name (car opts))))) (c (build-hosted cc (list (car opts)) (validator-srcs) bin)))
-      (fx+ (compare-run (cat name (car opts)) c (list bin fix) want) (native-opts cc name (cdr opts) fix want dir)))))
-
-;; The harness under trapping UBSan (no runtime needed), when clang is present.
-(def- run-ubsan ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")))
-    (if (null cl)
-      (skip "format checkers trapping UBSan: clang not found")
-      (let ((bin (cat dir "/format-ubsan")))
-        (compare-run "trapping UBSan" (build-hosted cl (list "-O1" "-fsanitize=undefined" "-fsanitize-trap=undefined") (validator-srcs) bin)
-                     (list bin fix) want)))))
-
-;; The harness under ASan and UBSan with the compiler san_probe proves can run them.
-(def- run-asan ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
-  (let ((san (sp/probe-sanitizer-cc 'asan-ubsan nil)))
-    (if (not (eq (car san) 'ok))
-      (skip (cat "format checkers ASan+UBSan: " (str (cdr san))))
-      (let ((bin (cat dir "/format-asan")))
-        (compare-run "ASan+UBSan" (build-hosted (cdr san) (list "-O1" "-g" "-fsanitize=address,undefined" "-fno-omit-frame-pointer" "-fno-sanitize-recover=all")
-                                                (validator-srcs) bin)
-                     (list bin fix) want)))))
-
-;; The linker for freestanding AArch64 builds: $LLD, else ld.lld on PATH.
-(def- find-lld () -> (? str) (!fs-ro !exec)
-  (let ((env (sh/getenv "LLD"))) (if (and (stringp env) (sh/exec-p env)) env (sh/which "ld.lld"))))
-
-;; The harness built freestanding for AArch64 and run under qemu-aarch64.
-(def- run-aarch64 ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (qemu (sh/find-qemu-aarch64)))
-    (cond
-      ((or (null cl) (null lld) (null qemu)) (skip "format checkers AArch64: clang, ld.lld or qemu-aarch64 not found"))
-      (t (let* ((bin (cat dir "/format-a64"))
-                (c (sh/exec-cmd (cons cl (append (base-flags) (append (list "--target=aarch64-linux-gnu" "-march=armv8-a" "-ffreestanding"
-                                                                            "-fno-stack-protector" "-O2" "-nostdlib" "-static"
-                                                                            (cat "--ld-path=" lld))
-                                                                      (append (validator-srcs) (append (inputs-of "format-nolibc") (list "-o" bin)))))) "")))
-           (compare-run "aarch64" c (list qemu "-cpu" "max" bin fix) want))))))
-
-;; A clang that targets wasm32: $WASM_CC, else clang on PATH, else the system clang, each proven by compiling an
-;; empty unit for wasm32-unknown-unknown; nil when none does.
-(def- find-wasm-clang ((dir str)) -> (? str) (!io !fs !fs-ro !exec)
-  (let* ((env (sh/getenv "WASM_CC"))
-         (cands (append (if (and (stringp env) (sh/exec-p env)) (list env) nil)
-                        (append (opt-list (sh/which "clang")) (opt-list (sh/sys-which "clang")))))
-         (probe (cat dir "/wasm-probe.c")))
-    (write-file probe "int ampk_wasm_probe;\n")
-    (first-wasm-clang cands probe (cat probe ".o"))))
-
-;; A one-element list of a present path, else nil.
-(def- opt-list ((p (? str))) -> (list str)
-  (if (null p) nil (list p)))
-
-;; The first candidate that compiles the probe for wasm32.
-(def- first-wasm-clang ((cands (list str)) (probe str) (obj str)) -> (? str) (!io !exec)
-  (cond
-    ((null cands) nil)
-    ((fx= (at (sh/exec-cmd (list (car cands) "--target=wasm32-unknown-unknown" "-ffreestanding" "-c" probe "-o" obj) "") 0) 0) (car cands))
-    (t (first-wasm-clang (cdr cands) probe obj))))
-
-;; The wasm-ld linker: $WASM_LD, else wasm-ld on PATH, else nil.
-(def- find-wasm-ld () -> (? str) (!fs-ro !exec)
-  (let ((env (sh/getenv "WASM_LD")))
-    (if (and (stringp env) (sh/exec-p env)) env (sh/which "wasm-ld"))))
-
-;; Compile each source for wasm32 into dir; returns (objects . first failing result or nil).
-(def- wasm-objs ((cl str) (srcs (list str)) (dir str) (acc (list str))) -> (pair (list str) (? (vec any))) (!io !exec)
-  (if (null srcs)
-    (cons (reverse acc) nil)
-    (let* ((o (cat dir (cat "/wf-" (cat (sh/basename (car srcs)) ".o"))))
-           (c (sh/exec-cmd (cons cl (append (base-flags) (list "--target=wasm32-unknown-unknown" "-ffreestanding" "-O2" "-c" (car srcs) "-o" o))) "")))
-      (if (fx= (at c 0) 0) (wasm-objs cl (cdr srcs) dir (cons o acc)) (cons nil c)))))
-
-;; The harness on wasm32 under node and under bun.
-(def- run-wasm ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((cl (find-wasm-clang dir)) (ld (find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
-    (cond
-      ((or (null cl) (null ld))
-       (let ((why (if (null cl) "no clang that targets wasm32 (set WASM_CC)" "wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")))
-         (fx+ (skip (cat "format wasm32 build: " why))
-              (fx+ (skip (cat "format checkers wasm32 under node: " why)) (skip (cat "format checkers wasm32 under bun: " why))))))
-      (t (let* ((objs (wasm-objs cl (append (validator-srcs) (inputs-of "format-wasm")) dir nil))
-                (wasm (cat dir "/format.wasm"))
-                (err (cdr objs))
-                (c (if (null err)
-                     (sh/exec-cmd (cons ld (append (list "--no-entry" "--export=hx_wasm_buffer" "--export=hx_wasm_capacity" "--export=hx_wasm_run" "-o" wasm)
-                                                   (car objs))) "")
-                     err)))
-           (if (not (fx= (at c 0) 0))
-             (progn (print-err (cat "[FAIL] format wasm32 build: " (cat (at c 1) (at c 2)))) 1)
-             (progn (print "[PASS] format wasm32 build: the validator and the harness compile and link for wasm32")
-                    (fx+ (if (null nd) (skip "format checkers wasm32 under node: node not found")
-                           (compare-run "wasm32 under node" c (list nd (input-of "wasm-driver") wasm fix) want))
-                         (if (null bn) (skip "format checkers wasm32 under bun: bun not found")
-                           (compare-run "wasm32 under bun" c (list bn (input-of "wasm-driver") wasm fix) want))))))))))
-
-;; The fixtures through the shipped archive itself: make ml-mobile-runtime builds libampk.a with the environment's
-;; compiler (its validation units as cold units at -Os), and the harness links against it.
-(def- run-archive ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
-  (let ((mk (sh/which "make")) (cc (sh/which (car (s/split-ws (or (sh/getenv "CC") "cc"))))) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
-    (if (or (null mk) (null cc) (null cl))
-      (skip "format checkers through libampk.a: make or a C compiler not found")
-      (let* ((lib-dir (cat dir "/archive")) (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "")) (bin (cat dir "/format-archive"))
-             (c (if (fx= (at b 0) 0)
-                  (sh/exec-cmd (cons cl (append (base-flags) (append (list "-O2") (append (inputs-of "format-hosted") (list (cat lib-dir "/libampk.a") "-o" bin))))) "")
-                  b)))
-        (compare-run "through libampk.a" c (list bin fix) want)))))
-
-;; The guard canaries: the harness reading one byte before a leading-guarded buffer and one after a trailing-guarded
-;; one must die on the guard page (SIGSEGV, or SIGBUS on Apple), natively and on AArch64 under qemu.
+;; The guard canaries: leading and trailing guard pages must fault natively and on AArch64 under qemu.
 (def- run-canaries ((dir str)) -> i64 (!io !fs-ro !exec)
-  (let ((cl (sh/sys-which "clang")) (lld (find-lld)) (qemu (sh/find-qemu-aarch64)))
+  (let ((cl (sh/sys-which "clang")) (lld (tc/find-lld)) (qemu (sh/find-qemu-aarch64)))
     (if (null cl)
-      (skip "format guard canaries: clang not found")
-      (let* ((bin (cat dir "/format-canary")) (c (build-hosted cl (list "-O2") (validator-srcs) bin))
+      (tc/skip "format guard canaries: clang not found")
+      (let* ((bin (cat dir "/format-canary")) (c (fx/build-hosted cl (list "-O2") (fx/validator-srcs) (inputs-of "format-hosted") bin))
              (a64 (cat dir "/format-a64"))
-             (native (if (fx= (at c 0) 0) (fx+ (canary-run "native lead" dir (list bin "--canary" "lead")) (canary-run "native trail" dir (list bin "--canary" "trail")))
+             (native (if (fx= (at c 0) 0) (fx+ (tc/canary-run "format" "native lead" dir (list bin "--canary" "lead"))
+                                               (tc/canary-run "format" "native trail" dir (list bin "--canary" "trail")))
                        (progn (print-err (cat "[FAIL] format guard canaries build: " (at c 2))) 1))))
         (fx+ native
              (if (or (null lld) (null qemu) (not (sh/file-p a64)))
-               (skip "format guard canaries AArch64: ld.lld, qemu-aarch64 or the AArch64 harness missing")
-               (fx+ (canary-run "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
-                    (canary-run "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail")))))))))
+               (tc/skip "format guard canaries AArch64: ld.lld, qemu-aarch64 or the AArch64 harness missing")
+               (fx+ (tc/canary-run "format" "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
+                    (tc/canary-run "format" "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail")))))))))
 
-;; One canary: the harness must die with SIGSEGV (139), SIGBUS (135 or 138); returns failures.
-(def- canary-run ((label str) (dir str) (argv (list str))) -> i64 (!io !exec)
-  (let ((rc (at (sh/exec-cmd (append (list "sh" "-c" "cd \"$0\" && ulimit -c 0 && exec \"$@\"" dir) argv) "") 0)))
-    (if (or (fx= rc 139) (fx= rc 135) (fx= rc 138))
-      (progn (print (cat "[PASS] format guard canary " (cat label (cat ": the guard page faults (exit " (cat (str rc) ")"))))) 0)
-      (progn (print-err (cat "[FAIL] format guard canary " (cat label (cat ": exit " (cat (str rc) ", want a fault on the guard page"))))) 1))))
-
-;;; ---- Mutation self-check ----
-
-;; Source mutations of ext/ml_mobile/ampk_validate.c, each removing or weakening one condition; each original text
-;; must occur exactly once, and every mutation must make the harness report a record whose verdict differs from the
-;; expected one (a crash or any other exit fails the check). Two conditions have no mutation because other checks
-;; make them unreachable: inside()'s off >= s_off (spans lie below 2^48, so the subtraction form already fails)
-;; and the KV heads bound v <= heads (a larger v never divides heads).
+;; Source mutations of ext/ml_mobile/ampk_validate.c.
 (def- mutations () -> (list (pair str str))
   (list (cons "ampk_le32(p + AMPK_H_MAGIC) != AMPK_MAGIC" "0") (cons "ampk_le16(p + AMPK_H_MAJOR) != AMPK_MAJOR" "0")
         (cons "ampk_le32(p + AMPK_H_HEADER_SIZE) != AMPK_HEADER_BYTES" "0") (cons "count < 5 || " "") (cons " || count > AMPK_SLOTS" "")
@@ -1374,7 +492,7 @@
         (cons "if (pi->sec[j].kind == sec->kind)" "if (known && pi->sec[j].kind == sec->kind)") (cons "if (pi->idx[k] < 0) return" "if (0) return")
         (cons "pi->idx[AMPK_SEC_META] != 0 || " "") (cons " || pi->sec[0].offset != AMPK_META_OFFSET" "")
         (cons "s->size > pi->file_size || " "") (cons " || s->offset > pi->file_size - s->size" "") (cons "if (s->offset != want) return" "if (0) return")
-        (cons "if (pi->sec[i].kind >= AMPK_SEC_META && pi->sec[i].kind <= AMPK_SEC_TOKENIZER) return reject(d, AMPK_CHK_WEIGHTS_LAST, i);" "")
+        (cons "if (pi->sec[i].kind >= AMPK_SEC_META && pi->sec[i].kind <= AMPK_SEC_TOKENIZER) return ampk_reject(d, AMPK_CHK_WEIGHTS_LAST, i);" "")
         (cons "if (prev_end != pi->file_size) return" "if (0) return") (cons "if (pi->sec[i].size > AMPK_UNKNOWN_OPTIONAL_CAP - unknown) return" "if (0) return")
         (cons "unknown += pi->sec[i].size;" "unknown = 0;") (cons "meta->size < AMPK_META_PREFIX_BYTES || " "") (cons " || meta->size > AMPK_META_CAP" "")
         (cons "ten->size < AMPK_TENSORS_HEADER + AMPK_TENSOR_ENTRY + AMPK_SPAN_ENTRY || " "") (cons " || ten->size > ten_max" "")
@@ -1386,7 +504,8 @@
         (cons "programs < 1 || " "") (cons "programs > AMPK_PROGRAM_COUNT_MAX || " "") (cons "ops < 1 || " "") (cons "ops > AMPK_OP_COUNT_MAX || " "")
         (cons "views < 1 ||" "0 ||") (cons "views > AMPK_VIEW_COUNT_MAX) {" "0) {")
         (cons "if (pi->sec[pi->idx[AMPK_SEC_PLAN]].size != plan) return" "if (0) return") (cons "if (pi->sec[pi->idx[AMPK_SEC_MEMPLAN]].size != memplan) return" "if (0) return")
-        (cons "if (has_tok && kind != AMPK_KIND_TEXT && kind != AMPK_KIND_WHISPER) return" "if (0) return") (cons "if (v != 0) return reject(d, AMPK_CHK_META_UNUSED" "if (0) return reject(d, AMPK_CHK_META_UNUSED")
+        (cons "if (has_tok && kind != AMPK_KIND_TEXT && kind != AMPK_KIND_WHISPER) return" "if (0) return")
+        (cons "if (v != 0) return ampk_reject(d, AMPK_CHK_META_UNUSED" "if (0) return ampk_reject(d, AMPK_CHK_META_UNUSED")
         (cons "} else if (!rule_ok(r, v, kind, m, has_tok)) {" "} else if (0) {") (cons "if (!all_zero(m + AMPK_M_RESERVED, AMPK_META_PREFIX_BYTES - AMPK_M_RESERVED)) {" "if (0) {")
         (cons "return v >= r->lo && v <= r->hi;" "return v <= r->hi;") (cons "            return v >= r->lo && v <= r->hi;\n        case R_KV_HEADS" "            return v >= r->lo;\n        case R_KV_HEADS")
         (cons "return v >= 1 && v <= heads && heads % v == 0 && (kind != AMPK_KIND_VISION || v == heads);"
@@ -1405,20 +524,18 @@
         (cons "if (ampk_le64(sec + 8) != 0) return" "if (0) return") (cons "size % AMPK_SPAN_ALIGN != 0 || " "") (cons "size == 0 || " "")
         (cons "size > AMPK_SPAN_SIZE_MAX ||" "0 ||") (cons "            size > wsize || " "            ") (cons " || off > wsize - size" "")
         (cons " || off != prev_end" "") (cons "if (wsize - prev_end >= 65536u) return" "if (0) return") (cons "if (ampk_le32(e) != i) return" "if (0) return")
-        (cons "if (!block_geometry(dt, &elems, &bytes) || !layout_allowed(dt, layout)) return" "if ((block_geometry(dt, &elems, &bytes) && 0) || !layout_allowed(dt, layout)) return")
+        (cons "if (!ampk_block_geometry(dt, &elems, &bytes) || !layout_allowed(dt, layout)) return" "if ((ampk_block_geometry(dt, &elems, &bytes) && 0) || !layout_allowed(dt, layout)) return")
         (cons " || !layout_allowed(dt, layout)) return" ") return") (cons "if (ndims < 1 || ndims > 4) return" "if (ndims > 4) return")
         (cons "if (ndims < 1 || ndims > 4) return" "if (ndims < 1) return") (cons "if (dim < 1 || dim > AMPK_DIM_MAX" "if (dim > AMPK_DIM_MAX")
         (cons " || dim > AMPK_DIM_MAX ||" " ||") (cons " || (k >= ndims && dim != 1)" "") (cons " || (k == 0 && dim % elems != 0)" "")
-        (cons "if (mul48(rows, d0) == UINT64_MAX) return" "if (0) return") (cons "if (want_q == UINT64_MAX || " "if (") (cons " || qsize != want_q" "")
+        (cons "if (ampk_mul48(rows, d0) == UINT64_MAX) return" "if (0) return") (cons "if (want_q == UINT64_MAX || " "if (") (cons " || qsize != want_q" "")
         (cons " || ssize != want_s ||" " ||") (cons " ||\n        (want_s == 0 && soff != 0)) {" ") {") (cons "if (qoff % AMPK_ARRAY_ALIGN != 0 || " "if (")
         (cons " || soff % AMPK_ARRAY_ALIGN != 0) return" ") return") (cons "if (!inside(qoff, qsize, s_off, s_size) || " "if (")
         (cons " || (ssize != 0 && !inside(soff, ssize, s_off, s_size))) {" ") {")
         (cons " && off - s_off <= s_size - size;" ";") (cons "if (ssize != 0 && qoff < soff + ssize && soff < qoff + qsize) return" "if (0) return")
-        (cons "((rows + r - 1) / r) * r" "rows") (cons "bq = dt == AMPK_DT_Q4_0 ? 16 : 32" "bq = 32") (cons "*sc = mul48(blocks, 2);" "*sc = mul48(blocks, 4);")
+        (cons "((rows + r - 1) / r) * r" "rows") (cons "bq = dt == AMPK_DT_Q4_0 ? 16 : 32" "bq = 32") (cons "*sc = ampk_mul48(blocks, 2);" "*sc = ampk_mul48(blocks, 4);")
         (cons "head = dt == AMPK_DT_Q4_K ? 16 : 18" "head = 16") (cons "quant = dt == AMPK_DT_Q4_K ? 128 : 192" "quant = 128")
-        (cons "case AMPK_DT_Q6_K: *elems = 256; *bytes = 210;" "case AMPK_DT_Q6_K: *elems = 256; *bytes = 208;")
-        (cons "    if (a != 0 && b > (AMPK_VALUE_LIMIT - 1) / a) return UINT64_MAX;\n" "")
-        (cons "b > (AMPK_VALUE_LIMIT - 1) / a" "b > AMPK_VALUE_LIMIT / a") (cons "return v >= r->lo && v <= r->hi;" "return v >= r->lo && v < r->hi;")
+        (cons "return v >= r->lo && v <= r->hi;" "return v >= r->lo && v < r->hi;")
         (cons "return v >= r->lo && v <= r->hi;" "return v > r->lo && v <= r->hi;") (cons "ndims > 4) return" "ndims >= 4) return")
         (cons "buffers > AMPK_BUFFER_COUNT_MAX" "buffers >= AMPK_BUFFER_COUNT_MAX") (cons "roles > AMPK_ROLE_COUNT_MAX" "roles >= AMPK_ROLE_COUNT_MAX")
         (cons "programs > AMPK_PROGRAM_COUNT_MAX" "programs >= AMPK_PROGRAM_COUNT_MAX") (cons "ops > AMPK_OP_COUNT_MAX" "ops >= AMPK_OP_COUNT_MAX")
@@ -1431,186 +548,34 @@
         (cons "nt > AMPK_TENSOR_COUNT_MAX" "nt >= AMPK_TENSOR_COUNT_MAX") (cons "ns > AMPK_SPAN_COUNT_MAX" "ns >= AMPK_SPAN_COUNT_MAX")
         (cons "return kind == AMPK_KIND_VISION || " "return ")))
 
-;; Source mutations of ext/ml_mobile/ampk_plan.c, under the same rules. The TENSORS argument check (AMPK_ERR_ARG)
-;; has no mutation: every fixture passes the TENSORS section the prefix declares.
-(def- plan-mutations () -> (list (pair str str))
-  (list (cons "if (np != meta32(pi, AMPK_M_PROGRAM_COUNT)) return" "if (0) return") (cons "if (no != meta32(pi, AMPK_M_OP_COUNT)) return" "if (0) return")
-        (cons "if (nv != meta32(pi, AMPK_M_VIEW_COUNT)) return" "if (0) return") (cons "if (ampk_le32(p + AMPK_P_RESERVED) != 0) return" "if (0) return")
-        (cons "k < AMPK_PROG_STEP || " "") (cons " || k > AMPK_PROG_IMAGE_ENCODE" "") (cons " || ampk_le32(e + AMPK_PG_RESERVED) != 0" "")
-        (cons " || count == 0) {" ") {") (cons "if (first > no || count > no - first) return" "if (count > no - first) return")
-        (cons "if (first > no || count > no - first) return" "if (first > no) return") (cons "if (first < f0 + fc && f0 < first + count) return" "if (0) return")
-        (cons "if ((seen & (1u << (k - 1))) != 0) return" "if (0) return") (cons "if (total != no) return" "if (0) return")
-        (cons "for (uint32_t k = 1; k <= 4; k++)" "for (uint32_t k = 1; k <= 3; k++)")
-        (cons "if (((seen ^ want) & (1u << (k - 1))) != 0) return" "if (0) return") (cons "case AMPK_KIND_WHISPER: return 3u;" "case AMPK_KIND_WHISPER: return 1u;")
-        (cons "if (ampk_le32(v + AMPK_V_RESERVED) != 0 || mode > AMPK_ROWS_ONE)" "if (mode > AMPK_ROWS_ONE)")
-        (cons "if (ampk_le32(v + AMPK_V_RESERVED) != 0 || mode > AMPK_ROWS_ONE)" "if (ampk_le32(v + AMPK_V_RESERVED) != 0)")
-        (cons "tensor ? id >= nt : id >= nbuf" "tensor ? 0 : id >= nbuf") (cons "tensor ? id >= nt : id >= nbuf" "tensor ? id >= nt : 0")
-        (cons "mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0" "mode == AMPK_ROWS_CONST ? 0 : rows != 0")
-        (cons "mode == AMPK_ROWS_CONST ? rows == 0 : rows != 0" "mode == AMPK_ROWS_CONST ? rows == 0 : 0")
-        (cons " || (mode == AMPK_ROWS_N && !has_step) ||" " ||") (cons "(tensor && mode != AMPK_ROWS_CONST)) {" "0) {")
-        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb <= stride && off < AMPK_VALUE_LIMIT;")
-        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb != 0 && off < AMPK_VALUE_LIMIT;")
-        (cons "return rb != 0 && rb <= stride && off < AMPK_VALUE_LIMIT;" "return rb != 0 && rb <= stride;")
-        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return stride == 0 && rb == 0 && rows == trows;")
-        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && rb == 0 && rows == trows;")
-        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && stride == 0 && rows == trows;")
-        (cons "return off == 0 && stride == 0 && rb == 0 && rows == trows;" "return off == 0 && stride == 0 && rb == 0;")
-        (cons "return stride == row_size && rb == row_size && " "return rb == row_size && ") (cons "&& rb == row_size && off % row_size == 0" "&& off % row_size == 0")
-        (cons " && off % row_size == 0 && " " && ") (cons " && off / row_size <= trows && " " && ")
-        (cons " && rows <= trows - off / row_size;" ";") (cons "AMPK_TENSOR_ENTRY * id + 6) != AMPK_LAYOUT_GGUF) {" "AMPK_TENSOR_ENTRY * id + 4) != AMPK_LAYOUT_GGUF) {")
-        (cons "*rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24) * ampk_le32(e + 28);" "*rows = (uint64_t)ampk_le32(e + 20) * ampk_le32(e + 24);")
-        (cons "*row_bytes = ampk_le32(e + 16) / elems * bytes;" "*row_bytes = ampk_le32(e + 16) * bytes;")
-        (cons "dt == AMPK_DT_Q8_0 ? 34" "dt == AMPK_DT_Q8_0 ? 36") (cons "opcode < AMPK_OP_EMBED || " "") (cons "opcode > AMPK_OP_MAX || " "")
-        (cons "opcode > AMPK_OP_MAX || " "opcode >= AMPK_OP_MAX || ") (cons "n > AMPK_OP_SLOTS || " "") (cons "n > AMPK_OP_SLOTS || " "n >= AMPK_OP_SLOTS || ")
-        (cons "o[AMPK_O_RESERVED8] != 0 ||" "0 ||") (cons "ampk_le16(o + AMPK_O_RESERVED16) != 0) {" "0) {") (cons "if (vid >= nv) return reject(d, AMPK_CHK_OP_RECORD, i);" "if (0) return reject(d, AMPK_CHK_OP_RECORD, i);")
-        (cons "if (kind != AMPK_PROG_STEP && ampk_le32(v0 + 32u * vid + AMPK_V_MODE) == AMPK_ROWS_N) return" "if (0) return")
-        (cons "if (i >= first && i - first < count) return" "if (i >= first) return")
-        (cons "if (ampk_le64(m + AMPK_MP_REGION) != ampk_le64(pi->meta + AMPK_M_STATIC_REGION)) return" "if (0) return")
-        (cons "if (nb != meta32(pi, AMPK_M_BUFFER_COUNT)) return" "if (0) return") (cons "if (nr != meta32(pi, AMPK_M_ROLE_COUNT)) return" "if (0) return")
-        (cons "if (ampk_le32(m + AMPK_MP_RESERVED) != 0) return" "if (0) return") (cons "if (ampk_le32(b + AMPK_B_ID) != i) return" "if (0) return")
-        (cons "(ampk_le32(b + AMPK_B_FLAGS) & ~AMPK_BUF_PERSISTENT) != 0 || " "") (cons " || ampk_le32(b + AMPK_B_RESERVED) != 0) {" ") {")
-        (cons "align < AMPK_BUF_ALIGN_MIN || " "") (cons " || align > AMPK_BUF_ALIGN_MAX) return" ") return")
-        (cons "align > AMPK_BUF_ALIGN_MAX) return" "align >= AMPK_BUF_ALIGN_MAX) return")
-        (cons "size > region || off > region - size" "off > region - size") (cons " || off > region - size || " " || ")
-        (cons "if (size > region || off > region - size || " "if (off + size > region || ") (cons " || (off & (((uint64_t)1 << align) - 1)) != 0) {" ") {")
-        (cons "role < AMPK_ROLE_TOKENS_IN || " "") (cons " || role > AMPK_ROLE_MAX" "") (cons " || ampk_le16(r + AMPK_R_RESERVED) != 0" "")
-        (cons " || buf >= nb) {" ") {") (cons "if ((want & (1u << role)) == 0) return" "if (0) return") (cons "if ((seen & (1u << role)) != 0) return" "if (0) return")
-        (cons "if ((bound[buf / 8] & (1u << (buf % 8))) != 0) return" "if (0) return") (cons "!= role_size(role, pi)) return" "!= role_size(role, pi) && 0) return")
-        (cons "if (persistent != ((bound[i / 8] >> (i % 8)) & 1u)) return" "if (0) return") (cons "if ((want & ~seen & (1u << role)) != 0) return" "if (0) return")
-        (cons "role <= AMPK_ROLE_MAX; role++)" "role < AMPK_ROLE_MAX; role++)") (cons "(has_tok ? 1u << AMPK_ROLE_TOKENIZER_SCRATCH : 0u)" "0u")
-        (cons " | (1u << AMPK_ROLE_PCM_IN);" ";") (cons "return 4u * (uint64_t)meta32(pi, AMPK_M_P);" "return 8u * (uint64_t)meta32(pi, AMPK_M_P);")
-        (cons "return 12u * vocab + (vocab + 7u) / 8u;" "return 12u * vocab;") (cons "34u * head / 32u" "32u * head / 32u") (cons ": 2u * head;" ": 4u * head;")
-        (cons "meta32(pi, AMPK_M_LAYERS) * meta32(pi, AMPK_M_KV_HEADS)" "meta32(pi, AMPK_M_ENCODER_LAYERS) * meta32(pi, AMPK_M_KV_HEADS)")
-        (cons "meta32(pi, AMPK_M_KV_HEADS) * meta32(pi, AMPK_M_T_SRC)" "meta32(pi, AMPK_M_HEADS) * meta32(pi, AMPK_M_T_SRC)")
-        (cons "return 3u * image * image;" "return 3u * image;") (cons "return 4u * (uint64_t)meta32(pi, AMPK_M_VAD_STATE);" "return 4u;")))
+;; Source mutations of the shared helpers in ext/ml_mobile/ampk_internal.h exercised by container validation.
+(def- internal-mutations () -> (list (pair str str))
+  (list (cons "case AMPK_DT_Q6_K: *elems = 256; *bytes = 210;" "case AMPK_DT_Q6_K: *elems = 256; *bytes = 208;")
+        (cons "    if (a != 0 && b > (AMPK_VALUE_LIMIT - 1) / a) return UINT64_MAX;\n" "")
+        (cons "b > (AMPK_VALUE_LIMIT - 1) / a" "b > AMPK_VALUE_LIMIT / a")))
 
-;; The source with its single occurrence of old replaced by new, or nil when old does not occur exactly once.
-(def- mutate-source ((src str) (old str) (new str)) -> (? str)
-  (let ((i (string-find src old 0)))
-    (if (or (fx< i 0) (fx>= (string-find src old (fx+ i 1)) 0)) nil (cat (sub src 0 i) (cat new (sub src (fx+ i (len old)) (len src)))))))
-
-;; Build and run every mutant over the fixtures with the expected verdicts; returns failures (a mutation that
-;; does not apply or does not build, or a mutant every verdict survives).
+;; Build and run every container and internal-helper mutation; returns failures.
 (def- run-mutations ((fix str) (expected str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((gc (sh/sys-which "gcc")) (cc (if (null gc) (sh/sys-which "clang") gc)))
     (if (null cc)
-      (skip "format mutation self-check: no gcc or clang")
-      (let* ((bad (fx+ (mutations-loop cc "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" (read-file "ext/ml_mobile/ampk_validate.c")
-                                       (mutations) 0 fix expected dir 0)
-                       (mutations-loop cc "ext/ml_mobile/ampk_plan.c" "ext/ml_mobile/ampk_validate.c" (read-file "ext/ml_mobile/ampk_plan.c")
-                                       (plan-mutations) 0 fix expected dir 0))))
+      (tc/skip "format mutation self-check: no gcc or clang")
+      (let* ((hosted (inputs-of "format-hosted"))
+             (bad (fx+ (fx/run-c-mutations "format" cc "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c" hosted (mutations) fix expected dir)
+                       (fx/run-hdr-mutations "format" cc "ext/ml_mobile/ampk_internal.h" hosted (internal-mutations) fix expected dir))))
         (if (fx= bad 0)
-          (print (cat "[PASS] format mutation self-check: every one of " (cat (str (fx+ (len (mutations)) (len (plan-mutations))))
-                      " validator mutations (container and plan) changes a verdict")))
+          (print (cat "[PASS] format mutation self-check: every one of " (cat (str (fx+ (len (mutations)) (len (internal-mutations))))
+                      " container validator mutations changes a verdict")))
           nil)
         bad))))
 
-;; One mutant after another.
-(def- mutations-loop ((cc str) (file str) (other str) (src str) (ms (list (pair str str))) (i i64) (fix str) (expected str) (dir str) (acc i64))
-  -> i64 (!io !fs !exec)
-  (if (null ms)
-    acc
-    (let* ((m (mutate-source src (car (car ms)) (cdr (car ms))))
-           (what (cat "format mutation " (cat (sh/basename file) (cat " " (cat (str i) (cat " (" (cat (car (car ms)) (cat " -> " (cat (cdr (car ms)) ")")))))))))
-           (bad (if (null m)
-                  (progn (print-err (cat "[FAIL] " (cat what " does not apply: the text must occur exactly once"))) 1)
-                  (let* ((msrc (cat dir "/mutant.c")) (bin (cat dir "/mutant")) (_ (write-file msrc m))
-                         (c (sh/exec-cmd (cons cc (append (list "-std=c11" "-O0" "-w" "-Iext/ml_mobile" msrc other) (append (inputs-of "format-hosted") (list "-o" bin)))) "")))
-                    (if (not (fx= (at c 0) 0))
-                      (progn (print-err (cat "[FAIL] " (cat what (cat " does not build: " (at c 2))))) 1)
-                      (mutant-outcome what (sh/exec-cmd (list bin fix expected) "")))))))
-      (mutations-loop cc file other src (cdr ms) (fx+ i 1) fix expected dir (fx+ acc bad)))))
-
-;; The failures of one mutant's run: 0 only when the harness completed and reported a record whose verdict differs
-;; from the expected one (exit 1 with its record line); a pass, a crash or any other exit is a failure.
-(def- mutant-outcome ((what str) (r (vec any))) -> i64 !io
-  (let ((rc (at r 0)))
-    (cond
-      ((and (fx= rc 1) (s/contains (at r 2) "[FAIL] format harness: record")) 0)
-      ((fx= rc 0) (print-err (cat "[FAIL] " (cat what " survives: no fixture detects it"))) 1)
-      ((fx>= rc 128) (print-err (cat "[FAIL] " (cat what (cat " crashed the harness (exit " (cat (str rc) "): a mutation must change a verdict"))))) 1)
-      (t (print-err (cat "[FAIL] " (cat what (cat " ended the harness with exit " (cat (str rc) (cat ": " (at r 2))))))) 1))))
-
-;; The full tier's 50,000 random plan mutants (Sections 10.1 and 10.2: a differential test on 50,000 mutated plans
-;; per run, under ASan and UBSan with a memory cap), in five shards of 10,000 so every fixture file stays within the
-;; harness input cap, each compared under the clang -O2, gcc -O2, trapping UBSan and ASan+UBSan harnesses the main
-;; comparison built (a missing one is a counted skip), inside a systemd-run memory cap when the host has one;
-;; returns failures and skip marks.
-(def- run-plan-shards ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let* ((cap (memory-cap)) (cap-skip (if (null cap) (skip "format plan mutants memory cap: systemd-run --user is unavailable, so the shards run uncapped") 0))
-         (bad (shards-loop (valid-packages) 0 5 dir cap 0)) (fails (fxand bad 1048575)))
-    (if (fx= fails 0) (print "[PASS] format plan mutants: 50000 random plan mutants, the C validator and the Alien checker agree on every one") nil)
-    (fx+ cap-skip bad)))
-
-;; The systemd-run prefix that caps a child's memory at 4 GiB, or nil when the host cannot run it.
-(def- memory-cap () -> (list str) (!io !fs-ro !exec)
-  (let ((sr (sh/which "systemd-run")) (argv (list "systemd-run" "--user" "--scope" "-q" "-p" "MemoryMax=4G")))
-    (if (and (not (null sr)) (fx= (at (sh/exec-cmd (append argv (list "true")) "") 0) 0)) argv nil)))
-
-;; Shards k .. n - 1.
-(def- shards-loop ((valid (list str)) (k i64) (n i64) (dir str) (cap (list str)) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
-  (if (fx>= k n)
-    acc
-    (let* ((fxs (random-plan-fixtures valid valid 10000 (fx+ 1000003 (fx* k 7919)) nil))
-           (fix (cat dir (cat "/plan_shard_" (cat (str k) ".bin")))) (exp (cat dir (cat "/plan_shard_" (cat (str k) ".txt"))))
-           (want (write-fixtures fxs fix exp))
-           (bad (fx+ (fx+ (shard-run (cat dir "/format-clang-O2") fix want k "clang-O2" cap) (shard-run (cat dir "/format-gcc-O2") fix want k "gcc-O2" cap))
-                     (fx+ (shard-run (cat dir "/format-ubsan") fix want k "trapping UBSan" cap) (shard-run (cat dir "/format-asan") fix want k "ASan+UBSan" cap)))))
-      (shards-loop valid (fx+ k 1) n dir cap (fx+ acc bad)))))
-
-;; One shard under one harness build.
-(def- shard-run ((bin str) (fix str) (want (list str)) (k i64) (label str) (cap (list str))) -> i64 (!io !fs-ro !exec)
-  (if (not (sh/file-p bin))
-    (skip (cat "format plan shard " (cat (str k) (cat " " (cat label ": the harness was not built")))))
-    (compare-run (cat "plan shard " (cat (str k) (cat " " label))) (vec 0 "" "") (append cap (list bin fix)) want)))
-
 ;;; ---- Entry ----
 
-;; Every fixture: the valid packages (as container and as whole-plan fixtures), the targeted cases, n random
-;; container mutants and n random plan mutants.
-(def- all-fixtures ((cases (list Case)) (n i64)) -> (list Fixture) !io
-  (let ((valid (valid-packages)))
-    (append (append (append (pkg-fixtures valid) (full-fixtures valid)) (case-fixtures cases))
-            (append (random-fixtures valid valid n 88675123 nil) (random-plan-fixtures valid valid n 362436069 nil)))))
+;; Every container fixture: the valid packages, the targeted container cases and n random container mutants.
+(def- all-fixtures ((cases (list fx/Case)) (n i64)) -> (list fx/Fixture) !io
+  (let ((valid (fx/valid-packages)))
+    (append (fx/pkg-fixtures valid) (append (fx/case-fixtures cases) (random-fixtures valid valid n 88675123 nil)))))
 
-;; The whole-plan fixtures of packages.
-(def- full-fixtures ((ps (list str))) -> (list Fixture) (if (null ps) nil (cons (fx-full (car ps) nil) (full-fixtures (cdr ps)))))
-
-;; The fixtures of packages.
-(def- pkg-fixtures ((ps (list str))) -> (list Fixture) (if (null ps) nil (cons (fx-pkg (car ps) nil) (pkg-fixtures (cdr ps)))))
-
-;; The fixtures of cases.
-(def- case-fixtures ((cs (list Case))) -> (list Fixture) (if (null cs) nil (cons (case-fx (car cs)) (case-fixtures (cdr cs)))))
-
-;; Every valid package must be accepted, its plan included; returns failures.
-(def- check-valid ((ps (list str)) (i i64)) -> i64 !io
-  (if (null ps)
-    0
-    (let ((v (alien-verdict (fx-full (car ps) nil))))
-      (fx+ (if (fx= (ac/verdict-status v) 0) 0 (progn (print-err (cat "[FAIL] format: valid package " (cat (str i) (cat " rejected: " (vline v))))) 1))
-           (check-valid (cdr ps) (fx+ i 1))))))
-
-;; Write the fixture file and the expected verdict file; returns the expected lines.
-(def- write-fixtures ((fxs (list Fixture)) (fix str) (expected str)) -> (list str) !fs
-  (let ((lines (verdict-lines fxs nil)))
-    (write-file fix (bytes-concat (records fxs nil)))
-    (write-file expected (bytes-concat (line-texts lines nil)))
-    lines))
-
-;; Each line with its newline.
-(def- line-texts ((ls (list str)) (acc (list str))) -> (list str)
-  (if (null ls) (reverse acc) (line-texts (cdr ls) (cons (cat (car ls) "\n") acc))))
-
-;; The record bytes of the fixtures.
-(def- records ((fxs (list Fixture)) (acc (list str))) -> (list str) (if (null fxs) (reverse acc) (records (cdr fxs) (cons (record (car fxs)) acc))))
-
-;; The Alien verdict lines of the fixtures.
-(def- verdict-lines ((fxs (list Fixture)) (acc (list str))) -> (list str)
-  (if (null fxs) (reverse acc) (verdict-lines (cdr fxs) (cons (vline (alien-verdict (car fxs))) acc))))
-
-;; Entry: --emit DIR writes the fixtures for tests/run_sanitizers_test.aln; otherwise build the fixtures, check the
-;; Alien expectations, the constants, the golden package and the refusals, then compare every C build with Alien
-;; and run the mutation self-check.
+;; Entry: --emit DIR writes the container fixtures for tests/run_sanitizers_test.aln; otherwise run the full suite.
 (def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
   (let* ((args (cdr (sys-argv)))
          (emit (and (pairp args) (equal (car args) "--emit")))
@@ -1624,25 +589,26 @@
          (fxs (all-fixtures cases nrand))
          (fix (cat dir "/format_fixtures.bin"))
          (expected (cat dir "/format_expected.txt"))
-         (want (write-fixtures fxs fix expected)))
+         (want (fx/write-fixtures fxs fix expected)))
     (if emit
-      (let ((bad (fx+ (check-valid (valid-packages) 0) (check-cases cases))))
+      (let ((bad (fx+ (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases))))
         (if (fx= bad 0)
           (progn (print (cat "[PASS] format fixtures written: " (cat (str (len want)) (cat " records in " dir)))) 0)
           (progn (print-err (cat "[FAIL] format fixtures: " (cat (str bad) " expectation(s) failed, so the verdicts were not confirmed"))) 1)))
-      (let* ((_i (print (cat "[INFO] " (cat (str (len (valid-packages))) (cat " valid packages, " (cat (str (len cases)) (cat " targeted cases, "
-                                     (cat (str nrand) " random mutants"))))))))
-             (expect-fails (fx+ (check-valid (valid-packages) 0) (check-cases cases)))
-             (_e (if (fx= expect-fails 0) (print "[PASS] format expectations: every valid package accepted, every case gives its written rule (Alien checker)") nil))
-             (total (fx+ (fx+ (fx+ (fx+ (fx+ expect-fails (check-kind-sets)) (check-role-sizes)) (check-constants)) (fx+ (fx+ (check-golden) (fx+ (check-layout-rules) (check-encoder-refusals))) (check-refusals (refusals) 0)))
-                         (fx+ (fx+ (run-native "clang" (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")) fix want dir)
-                                   (run-native "gcc" (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")) fix want dir))
-                              (fx+ (fx+ (run-ubsan fix want dir) (run-asan fix want dir))
-                                   (fx+ (fx+ (run-aarch64 fix want dir) (fx+ (run-canaries dir) (run-wasm fix want dir)))
-                                        (fx+ (fx+ (run-mutations fix expected dir) (run-archive fix want dir))
-                                             (if full (run-plan-shards dir) (skip "format plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
-             (fails (fxand total 1048575))
-             (skips (fxshr total 20)))
+      (let* ((_i (print (cat "[INFO] " (cat (str (len (fx/valid-packages))) (cat " valid packages, " (cat (str (len cases)) (cat " targeted container cases, "
+                                     (cat (str nrand) " random container mutants"))))))))
+             (expect-fails (fx+ (fx/check-valid "format" (fx/valid-packages) 0) (fx/check-cases "format" cases)))
+             (_e (if (fx= expect-fails 0) (print "[PASS] format expectations: every valid package accepted, every container case gives its written rule (Alien checker)") nil))
+             (hosted (inputs-of "format-hosted"))
+             (opts (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")))
+             (total (fx+ (fx+ (fx+ expect-fails (check-constants)) (fx+ (fx+ (check-golden) (check-layout-rules)) (check-refusals (refusals) 0)))
+                         (fx+ (fx+ (fx/run-native "format" "clang" opts hosted fix want dir) (fx/run-native "format" "gcc" opts hosted fix want dir))
+                              (fx+ (fx+ (fx/run-ubsan "format" hosted fix want dir) (fx/run-asan "format" hosted fix want dir))
+                                   (fx+ (fx+ (fx/run-aarch64 "format" (inputs-of "format-nolibc") fix want dir)
+                                             (fx+ (run-canaries dir) (fx/run-wasm "format" (inputs-of "format-wasm") (input-of "wasm-driver") fix want dir)))
+                                        (fx+ (run-mutations fix expected dir) (fx/run-archive "format" hosted fix want dir)))))))
+             (fails (tc/fails-of total))
+             (skips (tc/skips-of total)))
         (cond
           ((not (fx= fails 0)) (print-err (cat "[FAIL] format: " (cat (str fails) " check(s) failed"))) 1)
           ((fx> skips 0) (print (cat "[PASS-WITH-SKIPS] format: " (cat (str skips) " skipped checks above are NOT verified"))) 0)
