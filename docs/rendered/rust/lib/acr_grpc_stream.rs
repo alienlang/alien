@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 117 fns, 21 structs | 69 effectful]
+// [Alien pure view (rust) | 118 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -984,6 +984,7 @@ pub mod acr_grpc_stream {
         pub unacked: i64,
         pub headers_done: bool,
         pub http_status: i64,
+        pub interim: i64,
         pub headers: HashMap<String, String>,
         pub trailers: HashMap<String, String>,
         pub in_buf: GrpcInput,
@@ -998,8 +999,8 @@ pub mod acr_grpc_stream {
         pub finish_waiter: Option<(Pid<GcReply>, i64)>,
     }
 
-    pub fn make_gcstream(send_win: i64, out: MsgQueue, out_off: i64, out_bytes: i64, local_closing: bool, local_closed: bool, recv_win: i64, unacked: i64, headers_done: bool, http_status: i64, headers: HashMap<String, String>, trailers: HashMap<String, String>, in_buf: GrpcInput, in_msgs: MsgQueue, done: bool, status: i64, message: String, deadline: i64, send_waiter: Option<(Pid<GcReply>, i64)>, close_waiter: Option<(Pid<GcReply>, i64)>, recv_waiter: Option<(Pid<GcReply>, i64)>, finish_waiter: Option<(Pid<GcReply>, i64)>) -> GcStream {
-        GcStream { send_win, out, out_off, out_bytes, local_closing, local_closed, recv_win, unacked, headers_done, http_status, headers, trailers, in_buf, in_msgs, done, status, message, deadline, send_waiter, close_waiter, recv_waiter, finish_waiter }
+    pub fn make_gcstream(send_win: i64, out: MsgQueue, out_off: i64, out_bytes: i64, local_closing: bool, local_closed: bool, recv_win: i64, unacked: i64, headers_done: bool, http_status: i64, interim: i64, headers: HashMap<String, String>, trailers: HashMap<String, String>, in_buf: GrpcInput, in_msgs: MsgQueue, done: bool, status: i64, message: String, deadline: i64, send_waiter: Option<(Pid<GcReply>, i64)>, close_waiter: Option<(Pid<GcReply>, i64)>, recv_waiter: Option<(Pid<GcReply>, i64)>, finish_waiter: Option<(Pid<GcReply>, i64)>) -> GcStream {
+        GcStream { send_win, out, out_off, out_bytes, local_closing, local_closed, recv_win, unacked, headers_done, http_status, interim, headers, trailers, in_buf, in_msgs, done, status, message, deadline, send_waiter, close_waiter, recv_waiter, finish_waiter }
     }
 
     /// Complete state of a streaming client connection coordinator.
@@ -1021,13 +1022,15 @@ pub mod acr_grpc_stream {
         pub peer_max_frame: i64,
         pub peer_max_streams: i64,
         pub goaway_in: bool,
+        pub got_settings: bool,
+        pub ctl_recv: i64,
         pub max_recv: i64,
         pub max_send: i64,
         pub wbuf: Vec<String>,
     }
 
-    pub fn make_gcconn(tr: h2::H2transport, scheme: String, authority: String, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GcStream>, next_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, peer_max_streams: i64, goaway_in: bool, max_recv: i64, max_send: i64, wbuf: Vec<String>) -> GcConn {
-        GcConn { tr, scheme, authority, dec, enc, streams, next_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, peer_max_streams, goaway_in, max_recv, max_send, wbuf }
+    pub fn make_gcconn(tr: h2::H2transport, scheme: String, authority: String, dec: h2::Hpackctx, enc: h2::Hpackctx, streams: HashMap<i64, GcStream>, next_sid: i64, cont_sid: i64, cont_chunks: Vec<String>, cont_es: bool, conn_recv_win: i64, conn_unacked: i64, conn_send_win: i64, peer_init_win: i64, peer_max_frame: i64, peer_max_streams: i64, goaway_in: bool, got_settings: bool, ctl_recv: i64, max_recv: i64, max_send: i64, wbuf: Vec<String>) -> GcConn {
+        GcConn { tr, scheme, authority, dec, enc, streams, next_sid, cont_sid, cont_chunks, cont_es, conn_recv_win, conn_unacked, conn_send_win, peer_init_win, peer_max_frame, peer_max_streams, goaway_in, got_settings, ctl_recv, max_recv, max_send, wbuf }
     }
 
     /// Result of one outbound DATA drain pass on the streaming client.
@@ -1358,6 +1361,7 @@ pub mod acr_grpc_stream {
                 0,
                 None,
                 0,
+                0,
                 HashMap::new(),
                 HashMap::new(),
                 grpc_input_empty(),
@@ -1587,14 +1591,27 @@ pub mod acr_grpc_stream {
         }
     }
 
-    /// Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams.
+    /// Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+    /// and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
     // local
     // !caps: (!io !actors !try)
     fn gc_fatal(st: GcConn, code: i64, detail: String) -> Option<GcConn> {
         let st1 = gc_push(st, h2::acr_h2_frame_goaway(0, code, detail));
         gc_flush(st1);
-        gc_shutdown(st1, detail);
+        gc_closed_loop(gc_shutdown(st1, detail));
         None
+    }
+
+    /// Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames.
+    // local
+    // !caps: (!io !actors !try)
+    fn gc_ctl_reserve(st: GcConn) -> Option<GcConn> {
+        let nrecv = al_wrap((gcconn_ctl_recv(st) + 1));
+        if (nrecv > h2::acr_h2_max_ctl_frames()) {
+            gc_fatal(st, 11, "control frame flood")
+        } else {
+            gcconn_with_ctl_recv(st, nrecv)
+        }
     }
 
     /// Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
@@ -1616,10 +1633,12 @@ pub mod acr_grpc_stream {
                     let hst = head(pr);
                     let hdrs = gc::md_decode(tail(pr));
                     if ((hst >= 100) && (hst < 200)) {
-                        if al_truthy(&(es)) {
-                            gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, "END_STREAM on informational response", HashMap::new())
+                        if (al_truthy(&(es)) || (hst == 101)) {
+                            gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 1)), sid, 13, "invalid informational response", HashMap::new())
+                        } else if (gcstream_interim(s) >= 8) {
+                            gc_complete_stream(gc_push(st1, h2::acr_h2_frame_rst_stream(sid, 11)), sid, 13, "too many interim responses", HashMap::new())
                         } else {
-                            st1
+                            gc_put(st1, sid, gcstream_with_interim(s, al_wrap((gcstream_interim(s) + 1))))
                         }
                     } else if al_truthy(&(es)) {
                         let st_msg = gc_resolve_status(hst, hdrs, HashMap::new(), true);
@@ -1847,6 +1866,8 @@ pub mod acr_grpc_stream {
                     gc_finish_headers(gcconn_with_cont_es(gcconn_with_cont_chunks(gcconn_with_cont_sid(st, 0), None), None), sid, bytes_concat(reverse(chunks)), gcconn_cont_es(st))
                 }
             }
+        } else if ((!al_truthy(&(gcconn_got_settings(st)))) && (!((ftype == 4) && ((flags & 1) == 0)))) {
+            gc_fatal(st, 1, "first server frame must be SETTINGS")
         } else if (ftype == 0) {
             gc_on_data(st, frame)
         } else if (ftype == 1) {
@@ -1866,17 +1887,29 @@ pub mod acr_grpc_stream {
                 st
             } else {
                 let r = gc_settings_loop(st, payload, 0);
-                if (head(r) == 0) {
-                    gc_drain(gc_push(tail(r), h2::acr_h2_frame_settings_ack()))
-                } else {
+                if (!(head(r) == 0)) {
                     gc_fatal(st, head(r), "invalid SETTINGS")
+                } else {
+                    let st1 = gc_ctl_reserve(gcconn_with_got_settings(tail(r), true));
+                    if st1.is_none() {
+                        None
+                    } else {
+                        gc_drain(gc_push(st1, h2::acr_h2_frame_settings_ack()))
+                    }
                 }
             }
+        } else if (ftype == 5) {
+            gc_fatal(st, 1, "PUSH_PROMISE received with ENABLE_PUSH=0")
         } else if (ftype == 6) {
-            if ((flags & 1) == 0) {
-                gc_push(st, h2::acr_h2_frame_ping(payload, true))
-            } else {
+            if (!((flags & 1) == 0)) {
                 st
+            } else {
+                let st1 = gc_ctl_reserve(st);
+                if st1.is_none() {
+                    None
+                } else {
+                    gc_push(st1, h2::acr_h2_frame_ping(payload, true))
+                }
             }
         } else if (ftype == 7) {
             let lsid = (gc::rd_u32(payload, 0) & 2147483647);
@@ -2177,6 +2210,8 @@ pub mod acr_grpc_stream {
                         16384,
                         100,
                         None,
+                        None,
+                        0,
                         mr,
                         ms,
                         None

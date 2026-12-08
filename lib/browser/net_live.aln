@@ -2,7 +2,8 @@
 ;;; Consumes acr_net + acr_http read-only (zero custom cryptography) and enforces pure policy gates from
 ;;; browser.net + browser.sec_url: DNS-rebind IP pinning (validating every resolved IP against
 ;;; UrlPolicy before connecting), per-hop redirect validation (max 5 hops, no HTTPS->HTTP downgrade),
-;;; canonical AlienBrowser Accept negotiation, and bounded whole-buffer decompression (br, gzip, deflate).
+;;; canonical AlienBrowser Accept negotiation, AlienNet AOSN1 zone/host defense-in-depth, and
+;;; bounded whole-buffer decompression (zstd, br, gzip, deflate).
 ;;; Compile callers with: build/alien --acr --lib-dir lib ...
 
 (module browser.net_live
@@ -16,6 +17,7 @@
           PooledFetchOutcome make-pooledfetchoutcome pooledfetchoutcome-p
           pooledfetchoutcome-resp pooledfetchoutcome-pool pooledfetchoutcome-reused pooledfetchoutcome-protocol
           site-pool-new site-pool-count site-pool-close-all
+          net-live-aosn1-backend-id net-live-aosn1-check-host-ip
           net-live-accept-header net-resolve-and-pin-ip net-live-fetch net-live-fetch-pinned
           net-live-fetch-tls net-live-fetch-cached net-live-fetch-cached-pinned
           net-live-fetch-h2 net-live-fetch-h3 net-live-fetch-pooled net-live-fetch-pooled-tls
@@ -32,7 +34,12 @@
   (import acr_quic :as quic)
   (import acr_ws :as ws)
   (import deflate :as z)
+  (import compress_bytes :as cb)
+  (import compress_xxh :as xxh)
   (import brotli :as br)
+  (import os_net_access :as ona)
+  (import os_net_profiles :as onp)
+  (import os_net_url :as onu)
   (import browser.verify_sec :as vs)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
@@ -52,18 +59,89 @@
     (pinned-ip str)
     (headers (map str str)))
 
-  ;; Validate every resolved IP against UrlPolicy (blocks DNS rebinding to private/loopback/metadata IPs!).
-  (def- validate-ip-list ((ips (list str)) (scheme str) (port i64) (upol u/UrlPolicy)) -> (res/Result str str)
+  ;; Return the AlienNet AOSN1 backend identifier for live browser fetches (BACKEND-BROWSER-LIVE = 3).
+  (def net-live-aosn1-backend-id () -> i64
+    (onp/BACKEND-BROWSER-LIVE))
+
+  ;; Strip optional IPv6 square brackets and lowercase an ASCII host or IP literal.
+  (def- strip-brackets-lower ((s str)) -> str
+    (let* ((n (len s))
+           (inner (if (and (fx>= n 2) (fx= (byte s 0) 91) (fx= (byte s (fx- n 1)) 93))
+                    (sub s 1 (fx- n 1))
+                    s)))
+      (bytes-ascii-downcase inner)))
+
+  ;; True when lowercased host is a standard loopback hostname permitted only under explicit allow-loopback.
+  (def- loopback-hostname-p ((h str)) -> bool
+    (or (equal h "localhost") (equal h "localhost.localdomain")
+        (equal h "ip6-localhost") (equal h "ip6-loopback")))
+
+  ;; Validate canonical IPv4 octets against AlienNet AOSN1 deny/LAN/zone rules.
+  (def- aosn1-check-v4 ((os (list i64)) (allow-loopback bool)) -> (res/Result i64 str)
+    (let ((a (at os 0)) (b (at os 1)) (c (at os 2)) (d (at os 3)))
+      (cond
+        ((ona/os-net-v4-deny-p a b c d)
+         (res/Err "ERR_AOSN1_DENY: IPv4 address in IANA/metadata denylist"))
+        ((ona/os-net-v4-lan-p a b)
+         (res/Err "ERR_AOSN1_LAN: private/LAN IPv4 address denied"))
+        (t
+         (let ((zone (ona/os-net-zone-v4 a b c d)))
+           (cond
+             ((fx= zone 3) (res/Ok zone))
+             ((and (fx= zone 1) allow-loopback) (res/Ok zone))
+             ((fx= zone 1) (res/Err "ERR_AOSN1_LOOPBACK: loopback IPv4 denied"))
+             (t (res/Err "ERR_AOSN1_ZONE: IPv4 zone denied by AlienNet"))))))))
+
+  ;; Validate canonical RFC 5952 IPv6 hextets against AlienNet AOSN1 GUA-deny/IMDS/zone rules.
+  (def- aosn1-check-v6 ((hs (list i64)) (allow-loopback bool)) -> (res/Result i64 str)
+    (let ((h0 (at hs 0)) (h1 (at hs 1)) (h2 (at hs 2)) (h3 (at hs 3))
+          (h4 (at hs 4)) (h5 (at hs 5)) (h6 (at hs 6)) (h7 (at hs 7)))
+      (if (ona/os-net-v6-gua-deny-p h0 h1)
+        (res/Err "ERR_AOSN1_DENY: IPv6 address in GUA special-purpose denylist")
+        (let ((zone (ona/os-net-zone-v6 h0 h1 h2 h3 h4 h5 h6 h7)))
+          (cond
+            ((fx= zone 3) (res/Ok zone))
+            ((and (fx= zone 1) allow-loopback) (res/Ok zone))
+            ((fx= zone 1) (res/Err "ERR_AOSN1_LOOPBACK: loopback IPv6 denied"))
+            (t (res/Err "ERR_AOSN1_ZONE: IPv6 zone denied by AlienNet")))))))
+
+  ;; Defense-in-depth AlienNet AOSN1 host and resolved-IP zone gate for BACKEND-BROWSER-LIVE.
+  ;; Respects explicit allow-loopback for loopback tests while failing closed on metadata, link-local,
+  ;; private/LAN/ULA, GUA-denied, and special-use DNS zones.
+  (def net-live-aosn1-check-host-ip ((host str) (ip str) (allow-loopback bool)) -> (res/Result i64 str)
+    (let* ((h (strip-brackets-lower host))
+           (ip-s (strip-brackets-lower ip))
+           (h-is-ip (or (res/ok-p (onu/os-net-parse-ipv4 h))
+                        (res/ok-p (onu/os-net-parse-ipv6-canonical h)))))
+      (cond
+        ((not (fx= (net-live-aosn1-backend-id) (onp/BACKEND-BROWSER-LIVE)))
+         (res/Err "ERR_AOSN1_BACKEND: invalid AlienNet browser backend ID"))
+        ((and (not h-is-ip) (onu/os-net-special-use-name-p h)
+              (not (and allow-loopback (loopback-hostname-p h))))
+         (res/Err "ERR_AOSN1_HOST: special-use DNS name denied by AlienNet"))
+        (t
+         (match (onu/os-net-parse-ipv4 ip-s)
+           ((res/Ok os) (aosn1-check-v4 os allow-loopback))
+           ((res/Err _)
+            (match (onu/os-net-parse-ipv6-canonical ip-s)
+              ((res/Ok hs) (aosn1-check-v6 hs allow-loopback))
+              ((res/Err _) (res/Err "ERR_AOSN1_IP: resolved IP is neither IPv4 nor canonical IPv6")))))))))
+
+  ;; Validate every resolved IP against UrlPolicy and AlienNet AOSN1 (blocks DNS rebinding to private/metadata IPs!).
+  (def- validate-ip-list ((ips (list str)) (host str) (scheme str) (port i64) (upol u/UrlPolicy)) -> (res/Result str str)
     (if (null ips)
       (res/Err "ERR_DNS_SSRF: no public/permitted IP address resolved for host")
       (let* ((ip (car ips))
              (is-v6 (>= (bytes-find-byte ip 0 58) 0))
              (probe (cat scheme "://" (if is-v6 (cat "[" ip "]") ip) ":" (str port) "/")))
         (match (u/sec-url-parse probe upol)
-          ((res/Ok _) (res/Ok ip))
-          ((res/Err _) (validate-ip-list (cdr ips) scheme port upol))))))
+          ((res/Ok _)
+           (match (net-live-aosn1-check-host-ip host ip (u/urlpolicy-allow-loopback upol))
+             ((res/Ok _) (res/Ok ip))
+             ((res/Err _) (validate-ip-list (cdr ips) host scheme port upol))))
+          ((res/Err _) (validate-ip-list (cdr ips) host scheme port upol))))))
 
-  ;; Resolve hostname via pure RFC-1035 acr_net DNS and pin the first UrlPolicy-approved IP (zero TOCTOU rebind).
+  ;; Resolve hostname via pure RFC-1035 acr_net DNS and pin the first UrlPolicy+AOSN1-approved IP (zero TOCTOU rebind).
   (def net-resolve-and-pin-ip ((su u/SafeUrl) (upol u/UrlPolicy) (timeout-ms i64))
       -> (res/Result str str) (!io !fs-ro !try)
     (let* ((orig (u/safeurl-origin su))
@@ -72,12 +150,14 @@
            (port (u/origin-port orig)))
       (if (equal host "localhost")
         (if (u/urlpolicy-allow-loopback upol)
-          (res/Ok "127.0.0.1")
+          (match (net-live-aosn1-check-host-ip host "127.0.0.1" t)
+            ((res/Ok _) (res/Ok "127.0.0.1"))
+            ((res/Err e) (res/Err e)))
           (res/Err "ERR_SSRF: localhost blocked by UrlPolicy"))
         (let ((ips (anet/acr-dns-resolve host timeout-ms)))
           (if (null ips)
             (res/Err (cat "ERR_DNS: failed to resolve host " host))
-            (validate-ip-list ips scheme port upol))))))
+            (validate-ip-list ips host scheme port upol))))))
 
   ;; Convert HttpFetchPlan header pair-list into a map and force the canonical Host header for IP-pinned sockets.
   (def- pairs-to-hdr-map ((ps (list (pair str str))) (acc (map str str))) -> (map str str)
@@ -179,8 +259,120 @@
               (res/Ok out)
               (res/Err "ERR_DECOMPRESS_BOMB: br exceeded budget"))))))))
 
-  ;; Bounded br/gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
-  ;; Full RFC 8878 zstd decompression lives in the isolated pure decode domain (`browser.decode/decode-content-encoding`).
+  ;; Compute RFC 8878 Zstd window size from the 1-byte Window_Descriptor without allocating.
+  (def- zstd-window-size ((wd i64)) -> i64
+    (let ((base (fxshl 1 (fx+ 10 (fxshr wd 3)))))
+      (fx+ base (fx* (fxshr base 3) (fxand wd 7)))))
+
+  ;; Decode one RFC 8878 Zstandard block loop (raw and RLE blocks) under strict output and window caps.
+  (def- zstd-blocks-loop ((s str) (p i64) (win i64) (cap i64) (fcs i64) (chk bool)
+                          (out-len i64) (buf !strbuf)) -> (res/Result (pair str i64) str)
+    (if (fx> (fx+ p 3) (len s))
+      (res/Err "ERR_DECOMPRESS_ZSTD: truncated block header")
+      (let* ((word (cb/le s p 3))
+             (last (fx= (fxand word 1) 1))
+             (kind (fxand (fxshr word 1) 3))
+             (n (fxshr word 3))
+             (q (fx+ p 3))
+             (end (fx+ q (if (fx= kind 1) 1 n)))
+             (max-blk (cb/min-size win 131072)))
+        (cond
+          ((fx= kind 3) (res/Err "ERR_DECOMPRESS_ZSTD: reserved block type"))
+          ((fx= kind 2) (res/Err "ERR_DECOMPRESS_ZSTD: compressed zstd block requires pure browser.decode domain"))
+          ((or (fx> n max-blk) (fx> end (len s))) (res/Err "ERR_DECOMPRESS_ZSTD: invalid block size"))
+          ((fx> (fx+ out-len n) cap) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds limit"))
+          (t
+           (let* (((b1 !strbuf)
+                   (cond
+                     ((fx= n 0) buf)
+                     ((fx= kind 0) (strbuf-push-slice! buf s q (fx+ q n)))
+                     (t (strbuf-push-str! buf (cb/repeat-byte (byte s q) n)))))
+                  (o1 (fx+ out-len n)))
+             (if (not last)
+               (zstd-blocks-loop s end win cap fcs chk o1 b1)
+               (let ((data (strbuf-to-str b1)))
+                 (cond
+                   ((and (fx>= fcs 0) (not (fx= (len data) fcs)))
+                    (res/Err "ERR_DECOMPRESS_ZSTD: content size mismatch"))
+                   ((not chk) (res/Ok (cons data end)))
+                   ((fx> (fx+ end 4) (len s))
+                    (res/Err "ERR_DECOMPRESS_ZSTD: truncated content checksum"))
+                   ((not (fx= (xxh/xxh64-low data) (bytes-u32-at s end)))
+                    (res/Err "ERR_DECOMPRESS_ZSTD: content checksum mismatch"))
+                   (t (res/Ok (cons data (fx+ end 4)))))))))))))
+
+  ;; Parse and decode one RFC 8878 Zstandard frame, enforcing 8 MiB window limit and output cap before allocation.
+  (def- zstd-one-frame ((s str) (p i64) (cap i64)) -> (res/Result (pair str i64) str)
+    (if (fx>= p (len s))
+      (res/Err "ERR_DECOMPRESS_ZSTD: missing frame descriptor")
+      (let* ((flags (byte s p))
+             (one (fx> (fxand flags 32) 0))
+             (size-code (fxshr flags 6))
+             (id-code (fxand flags 3))
+             (ids (if (fx= id-code 3) 4 id-code))
+             (fs (if (fx= size-code 0) (if one 1 0) (fxshl 1 size-code)))
+             (q (fx+ p (if one 1 2)))
+             (r (fx+ q ids))
+             (end (fx+ r fs)))
+        (cond
+          ((fx> (fxand flags 8) 0) (res/Err "ERR_DECOMPRESS_ZSTD: reserved frame descriptor bit"))
+          ((fx> end (len s)) (res/Err "ERR_DECOMPRESS_ZSTD: truncated frame header"))
+          (t
+           (let* ((fcs (cond ((fx= fs 0) -1) ((fx= fs 8) (cb/fcs64 s r))
+                             ((fx= fs 2) (fx+ (cb/le16 s r) 256)) (t (cb/le s r fs))))
+                  (win (if one fcs (zstd-window-size (byte s (fx+ p 1)))))
+                  (did (cb/le s q ids))
+                  (chk (fx> (fxand flags 4) 0)))
+             (cond
+               ((not (fx= did 0)) (res/Err "ERR_DECOMPRESS_ZSTD: dictionary frame unsupported"))
+               ((fx> win 8388608) (res/Err "ERR_DECOMPRESS_BOMB: zstd: window exceeds limit"))
+               ((fx> fcs cap) (res/Err "ERR_DECOMPRESS_BOMB: zstd output exceeds limit"))
+               (t
+                (let ((hint (if (fx< fcs 0) 64 (cb/min-size fcs cap))))
+                  (zstd-blocks-loop s end win cap fcs chk 0 (strbuf-new hint)))))))))))
+
+  ;; Decode concatenated RFC 8878 Zstandard frames (skipping skippable metadata frames) within aggregate cap.
+  (def- zstd-frames-loop ((s str) (p i64) (cap i64) (acc !strbuf)) -> (res/Result str str)
+    (cond
+      ((fx= p (len s)) (res/Ok (strbuf-to-str acc)))
+      ((fx> (fx+ p 4) (len s)) (res/Err "ERR_DECOMPRESS_ZSTD: truncated frame magic"))
+      (t
+       (let ((magic (bytes-u32-at s p)))
+         (cond
+           ((fx= magic 4247762216)
+            (match (zstd-one-frame s (fx+ p 4) cap)
+              ((res/Err e) (res/Err e))
+              ((res/Ok pr)
+               (let ((data (car pr)) (nxt (cdr pr)))
+                 (zstd-frames-loop s nxt (fx- cap (len data)) (strbuf-push-str! acc data))))))
+           ((fx= (fxand magic 4294967280) 407710288)
+            (let ((q (cb/skip-frame s p)))
+              (if (fx< q 0)
+                (res/Err "ERR_DECOMPRESS_ZSTD: truncated skippable frame")
+                (zstd-frames-loop s q cap acc))))
+           (t (res/Err "ERR_DECOMPRESS_ZSTD: invalid frame magic")))))))
+
+  ;; Decode a live `Content-Encoding: zstd` body under unified pre-decompression cap and 8 MiB window limit.
+  (def- live-zstd-decode ((raw-body str) (eff-max i64)) -> (res/Result str str)
+    (let* ((rl (len raw-body))
+           (mo
+             (cond
+               ((fx> eff-max 67108864) 67108864)
+               ((fx< eff-max 0) 0)
+               (t eff-max)))
+           (r20 (if (fx> rl 3355443) 67108864 (fx* rl 20)))
+           (rcap (if (fx> r20 262144) r20 262144))
+           (cap (if (fx< mo rcap) mo rcap)))
+      (if (fx= rl 0)
+        (res/Err "ERR_DECOMPRESS_ZSTD: missing frame")
+        (match (zstd-frames-loop raw-body 0 cap (strbuf-new 0))
+          ((res/Err e) (res/Err e))
+          ((res/Ok out)
+           (if (fx> (len out) cap)
+             (res/Err "ERR_DECOMPRESS_BOMB: zstd exceeded budget")
+             (res/Ok out)))))))
+
+  ;; Bounded zstd/br/gzip/deflate/identity decompression (ratio & max_response_bytes capped) compatible with --acr.
   (def- live-decompress-bounded ((encoding str) (raw-body str) (l lim/BrowserLimits)) -> (res/Result str str)
     (let* ((max-resp (lim/browserlimits-max-response-bytes l))
            (max-ratio (lim/browserlimits-max-decompress-ratio l))
@@ -196,6 +388,7 @@
                (eff-max (if (< with-floor max-resp) with-floor max-resp)))
           (cond
             ((or (= (len enc) 0) (equal enc "identity")) (res/Ok raw-body))
+            ((equal enc "zstd") (live-zstd-decode raw-body eff-max))
             ((equal enc "br") (live-brotli-decode raw-body eff-max))
             ((equal enc "gzip") (z/gzip-decompress-limit raw-body eff-max))
             ((equal enc "deflate")

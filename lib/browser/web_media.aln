@@ -4,13 +4,16 @@
 
 (module browser.web_media
   (export web-extract-subresources
+          web-extract-audio-subresources
           web-subresources-json
+          web-scan-subresources-json
           web-decode-image-entry
           web-decode-data-uri-image
           web-serialize-svg-node
           web-serialize-h5-svg
           web-encode-form-get-url
           web-blit-image-clipped!
+          web-blit-image-styled!
           web-json-escape)
 
   (import result :as res)
@@ -226,21 +229,22 @@
            (if (fx< gt 0) n (fx+ gt 1))))
         (t (skip-raw-end s (fx+ p 1) n close-pat plen)))))
 
-  ;; Accumulator for subresource extraction: stylesheets, images, dedup maps, and counts.
+  ;; Accumulator for subresource extraction: stylesheets, images, audios, dedup maps, and counts.
   (struct SubAcc
     (css (list str)) (ncss i64) (seen-css (map str bool))
-    (imgs (list str)) (nimg i64) (seen-img (map str bool)))
+    (imgs (list str)) (nimg i64) (seen-img (map str bool))
+    (auds (list str)) (naud i64) (seen-aud (map str bool)))
 
-  ;; Scan raw HTML s[i, n) for stylesheet links and image srcs up to caps max-css and max-imgs.
-  (def- scan-subres ((s str) (i i64) (n i64) (base (? u/SafeUrl)) (max-css i64) (max-imgs i64) (acc SubAcc)) -> SubAcc
-    (if (or (fx>= i n) (and (fx>= (subacc-ncss acc) max-css) (fx>= (subacc-nimg acc) max-imgs)))
+  ;; Scan raw HTML s[i, n) for stylesheet links, image srcs, and audio/source srcs up to caps.
+  (def- scan-subres ((s str) (i i64) (n i64) (base (? u/SafeUrl)) (max-css i64) (max-imgs i64) (max-aud i64) (acc SubAcc)) -> SubAcc
+    (if (or (fx>= i n) (and (fx>= (subacc-ncss acc) max-css) (fx>= (subacc-nimg acc) max-imgs) (fx>= (subacc-naud acc) max-aud)))
       acc
       (let ((lt (bytes-find-byte s i 60)))
         (cond
           ((fx< lt 0) acc)
           ((and (fx<= (fx+ lt 4) n) (equal (sub s lt (fx+ lt 4)) "<!--"))
            (let ((ce (string-find s "-->" (fx+ lt 4))))
-             (scan-subres s (if (fx< ce 0) n (fx+ ce 3)) n base max-css max-imgs acc)))
+             (scan-subres s (if (fx< ce 0) n (fx+ ce 3)) n base max-css max-imgs max-aud acc)))
           ((fx>= (fx+ lt 1) n) acc)
           (t
            (let* ((t0 (fx+ lt 1))
@@ -248,17 +252,17 @@
                   (tg (if (fx> te t0) (bytes-ascii-downcase (sub s t0 te)) "")))
              (cond
                ((equal tg "script")
-                (scan-subres s (skip-raw-end s te n "</script" 8) n base max-css max-imgs acc))
+                (scan-subres s (skip-raw-end s te n "</script" 8) n base max-css max-imgs max-aud acc))
                ((equal tg "style")
-                (scan-subres s (skip-raw-end s te n "</style" 7) n base max-css max-imgs acc))
+                (scan-subres s (skip-raw-end s te n "</style" 7) n base max-css max-imgs max-aud acc))
                ((equal tg "textarea")
-                (scan-subres s (skip-raw-end s te n "</textarea" 10) n base max-css max-imgs acc))
+                (scan-subres s (skip-raw-end s te n "</textarea" 10) n base max-css max-imgs max-aud acc))
                ((equal tg "title")
-                (scan-subres s (skip-raw-end s te n "</title" 7) n base max-css max-imgs acc))
+                (scan-subres s (skip-raw-end s te n "</title" 7) n base max-css max-imgs max-aud acc))
                ((equal tg "xmp")
-                (scan-subres s (skip-raw-end s te n "</xmp" 5) n base max-css max-imgs acc))
+                (scan-subres s (skip-raw-end s te n "</xmp" 5) n base max-css max-imgs max-aud acc))
                ((equal tg "noscript")
-                (scan-subres s (skip-raw-end s te n "</noscript" 10) n base max-css max-imgs acc))
+                (scan-subres s (skip-raw-end s te n "</noscript" 10) n base max-css max-imgs max-aud acc))
                ((and (equal tg "link") (fx< (subacc-ncss acc) max-css))
                 (let* ((pr (parse-tag-attrs s te n (map)))
                        (attrs (car pr)) (nxt (cdr pr))
@@ -270,9 +274,10 @@
                        (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-css acc) url)))
                                (make-subacc (cons url (subacc-css acc)) (fx+ (subacc-ncss acc) 1)
                                             (put (subacc-seen-css acc) url t)
-                                            (subacc-imgs acc) (subacc-nimg acc) (subacc-seen-img acc))
+                                            (subacc-imgs acc) (subacc-nimg acc) (subacc-seen-img acc)
+                                            (subacc-auds acc) (subacc-naud acc) (subacc-seen-aud acc))
                                acc)))
-                  (scan-subres s nxt n base max-css max-imgs acc1)))
+                  (scan-subres s nxt n base max-css max-imgs max-aud acc1)))
                ((and (equal tg "img") (fx< (subacc-nimg acc) max-imgs))
                 (let* ((pr (parse-tag-attrs s te n (map)))
                        (attrs (car pr)) (nxt (cdr pr))
@@ -281,10 +286,23 @@
                        (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-img acc) url)))
                                (make-subacc (subacc-css acc) (subacc-ncss acc) (subacc-seen-css acc)
                                             (cons url (subacc-imgs acc)) (fx+ (subacc-nimg acc) 1)
-                                            (put (subacc-seen-img acc) url t))
+                                            (put (subacc-seen-img acc) url t)
+                                            (subacc-auds acc) (subacc-naud acc) (subacc-seen-aud acc))
                                acc)))
-                  (scan-subres s nxt n base max-css max-imgs acc1)))
-               (t (scan-subres s (fx+ lt 1) n base max-css max-imgs acc)))))))))
+                  (scan-subres s nxt n base max-css max-imgs max-aud acc1)))
+               ((and (or (equal tg "audio") (equal tg "source")) (fx< (subacc-naud acc) max-aud))
+                (let* ((pr (parse-tag-attrs s te n (map)))
+                       (attrs (car pr)) (nxt (cdr pr))
+                       (src (unescape-amp (get-or attrs "src" "")))
+                       (url (if (fx> (len src) 0) (audit-http-url base src) ""))
+                       (acc1 (if (and (fx> (len url) 0) (not (has (subacc-seen-aud acc) url)))
+                               (make-subacc (subacc-css acc) (subacc-ncss acc) (subacc-seen-css acc)
+                                            (subacc-imgs acc) (subacc-nimg acc) (subacc-seen-img acc)
+                                            (cons url (subacc-auds acc)) (fx+ (subacc-naud acc) 1)
+                                            (put (subacc-seen-aud acc) url t))
+                               acc)))
+                  (scan-subres s nxt n base max-css max-imgs max-aud acc1)))
+               (t (scan-subres s (fx+ lt 1) n base max-css max-imgs max-aud acc)))))))))
 
   ;; Extract audited, deduplicated stylesheet URLs (<= 8) and image URLs (<= 24) from raw HTML.
   (def web-extract-subresources ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> (pair (list str) (list str))
@@ -292,8 +310,16 @@
            (mi (clampi max-imgs 0 24))
            (n (let ((l (len raw-html))) (if (fx> l 2097152) 2097152 l)))
            (base (parse-base-url base-url))
-           (acc (scan-subres raw-html 0 n base mc mi (make-subacc nil 0 (map) nil 0 (map)))))
+           (acc (scan-subres raw-html 0 n base mc mi 0 (make-subacc nil 0 (map) nil 0 (map) nil 0 (map)))))
       (cons (reverse (subacc-css acc)) (reverse (subacc-imgs acc)))))
+
+  ;; Extract audited, deduplicated `<audio src=...>` and `<source src=...>` URLs (<= 16, mixed-content checked).
+  (def web-extract-audio-subresources ((base-url str) (raw-html str) (max-aud i64)) -> (list str)
+    (let* ((ma (clampi max-aud 0 16))
+           (n (let ((l (len raw-html))) (if (fx> l 2097152) 2097152 l)))
+           (base (parse-base-url base-url))
+           (acc (scan-subres raw-html 0 n base 0 0 ma (make-subacc nil 0 (map) nil 0 (map) nil 0 (map)))))
+      (reverse (subacc-auds acc))))
 
   ;; Serialize extracted subresources to valid JSON `{"stylesheets":[...],"images":[...]}`.
   (def web-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64)) -> str
@@ -304,6 +330,23 @@
            ((s3 !strbuf) (json-str-list-go (cdr pr) t s2))
            ((s4 !strbuf) (strbuf-push-str! s3 "]}")))
       (strbuf-to-str s4)))
+
+  ;; Serialize all V10 subresources to JSON `{"styles":[...],"images":[...],"audios":[...]}` (mixed-content checked).
+  (def web-scan-subresources-json ((base-url str) (raw-html str) (max-css i64) (max-imgs i64) (max-aud i64)) -> str
+    (let* ((mc (clampi max-css 0 8))
+           (mi (clampi max-imgs 0 24))
+           (ma (clampi max-aud 0 16))
+           (n (let ((l (len raw-html))) (if (fx> l 2097152) 2097152 l)))
+           (base (parse-base-url base-url))
+           (acc (scan-subres raw-html 0 n base mc mi ma (make-subacc nil 0 (map) nil 0 (map) nil 0 (map))))
+           ((s0 !strbuf) (strbuf-push-str! (strbuf-new 256) "{\"styles\":["))
+           ((s1 !strbuf) (json-str-list-go (reverse (subacc-css acc)) t s0))
+           ((s2 !strbuf) (strbuf-push-str! s1 "],\"images\":["))
+           ((s3 !strbuf) (json-str-list-go (reverse (subacc-imgs acc)) t s2))
+           ((s4 !strbuf) (strbuf-push-str! s3 "],\"audios\":["))
+           ((s5 !strbuf) (json-str-list-go (reverse (subacc-auds acc)) t s4))
+           ((s6 !strbuf) (strbuf-push-str! s5 "]}")))
+      (strbuf-to-str s6)))
 
   ;; --- Safe image & data: URI decoding ---
 
@@ -754,4 +797,77 @@
             (t
              (pfx/blit-bitmap-raw! buf w h (r/make-cliprect 0 0 w h)
                                    (lay/make-rectq4 (fxshl x0 4) (fxshl y0 4) (fxshl rw 4) (fxshl rh 4))
-                                   src bw bh))))))))
+                                   src bw bh)))))))
+
+  ;; Integer square root (floor) for rounded-corner clipping.
+  (def- isqrt-go ((n i64) (x i64)) -> i64
+    (let ((y (fxshr (fx+ x (fx/ n x)) 1))) (if (fx>= y x) x (isqrt-go n y))))
+
+  ;; Integer square root for non-negative n.
+  (def- isqrt-u ((n i64)) -> i64
+    (if (fx<= n 0) 0 (isqrt-go n n)))
+
+  ;; Horizontal inset of row ry inside a rounded rect of height rh and radius rad.
+  (def- img-corner-inset ((ry i64) (rh i64) (rad i64)) -> i64
+    (if (fx<= rad 1)
+      0
+      (let ((dy (cond ((fx< ry rad) (fx- rad ry)) ((fx>= ry (fx- rh rad)) (fx+ (fx- ry (fx- rh rad)) 1)) (t 0))))
+        (if (fx= dy 0) 0 (fx- rad (isqrt-u (fx- (fx* rad rad) (fx* dy dy))))))))
+
+  ;; Blend one row of scaled/opacity-modulated RGBA pixels at destination y across [dx, dx1).
+  (def- blit-styled-row! ((buf !u8-vec) (w i64) (src u8-vec) (bw i64) (bh i64) (x0 i64) (rw i64)
+                          (sy i64) (dy i64) (dx i64) (dx1 i64) (op i64)) -> !u8-vec
+    (if (fx>= dx dx1)
+      buf
+      (let* ((sx (clampi (fx/ (fx* (fx- dx x0) bw) rw) 0 (fx- bw 1)))
+             (soff (fxshl (fx+ (fx* sy bw) sx) 2))
+             (sa (at src (fx+ soff 3)))
+             (ea (if (fx>= op 255) sa (fx/ (fx* sa op) 255))))
+        (if (fx<= ea 0)
+          (blit-styled-row! buf w src bw bh x0 rw sy dy (fx+ dx 1) dx1 op)
+          (let* ((doff (fxshl (fx+ (fx* dy w) dx) 2))
+                 (sr (at src soff)) (sg (at src (fx+ soff 1))) (sb (at src (fx+ soff 2)))
+                 ((b1 !u8-vec)
+                  (if (fx>= ea 255)
+                    (u8-vec-set (u8-vec-set (u8-vec-set (u8-vec-set buf doff sr) (fx+ doff 1) sg) (fx+ doff 2) sb) (fx+ doff 3) 255)
+                    (let* ((inv (fx- 255 ea))
+                           ((t1 !u8-vec) (u8-vec-set buf doff (fxshr (fx+ (fx* sr ea) (fx* (at buf doff) inv)) 8)))
+                           ((t2 !u8-vec) (u8-vec-set t1 (fx+ doff 1) (fxshr (fx+ (fx* sg ea) (fx* (at t1 (fx+ doff 1)) inv)) 8)))
+                           ((t3 !u8-vec) (u8-vec-set t2 (fx+ doff 2) (fxshr (fx+ (fx* sb ea) (fx* (at t2 (fx+ doff 2)) inv)) 8))))
+                      (u8-vec-set t3 (fx+ doff 3) 255)))))
+            (blit-styled-row! b1 w src bw bh x0 rw sy dy (fx+ dx 1) dx1 op))))))
+
+  ;; Blend rows [dy, dy1) of a styled image with optional rounded-corner clipping and opacity.
+  (def- blit-styled-rows! ((buf !u8-vec) (w i64) (src u8-vec) (bw i64) (bh i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                           (cx0 i64) (cx1 i64) (dy i64) (dy1 i64) (op i64) (rad i64)) -> !u8-vec
+    (if (fx>= dy dy1)
+      buf
+      (let* ((ins (img-corner-inset (fx- dy y0) rh rad))
+             (rx0 (let ((a (fx+ x0 ins))) (if (fx> a cx0) a cx0)))
+             (rx1 (let ((b (fx- (fx+ x0 rw) ins))) (if (fx< b cx1) b cx1)))
+             (sy (clampi (fx/ (fx* (fx- dy y0) bh) rh) 0 (fx- bh 1)))
+             ((b1 !u8-vec) (if (fx< rx0 rx1) (blit-styled-row! buf w src bw bh x0 rw sy dy rx0 rx1 op) buf)))
+        (blit-styled-rows! b1 w src bw bh x0 y0 rw rh cx0 cx1 (fx+ dy 1) dy1 op rad))))
+
+  ;; Blit a BitmapAsset with opacity (0..255), rounded-corner clipping (border-radius), and viewport/container clip.
+  (def web-blit-image-styled! ((buf !u8-vec) (w i64) (h i64) (x0 i64) (y0 i64) (rw i64) (rh i64)
+                               (bm pt/BitmapAsset) (op i64) (rad0 i64) (clip r/ClipRect)) -> !u8-vec
+    (let* ((bw (pt/bitmapasset-w bm)) (bh (pt/bitmapasset-h bm)) (src (pt/bitmapasset-rgba bm))
+           (need (fxshl (fx* bw bh) 2))
+           (rad (let ((half (fxshr (if (fx< rw rh) rw rh) 1))) (if (fx< rad0 half) rad0 half))))
+      (cond
+        ((or (fx<= op 0) (fx<= w 0) (fx<= h 0) (fx<= rw 0) (fx<= rh 0) (fx<= bw 0) (fx<= bh 0)
+             (fx< (u8-vec-len buf) (fxshl (fx* w h) 2)) (fx< (u8-vec-len src) need))
+         buf)
+        ((and (fx>= op 255) (fx<= rad 1) (fx<= (r/cliprect-x0 clip) 0) (fx<= (r/cliprect-y0 clip) 0)
+              (fx>= (r/cliprect-x1 clip) w) (fx>= (r/cliprect-y1 clip) h))
+         (web-blit-image-clipped! buf w h x0 y0 rw rh bm))
+        (t
+         (let* ((clx0 (clampi (r/cliprect-x0 clip) 0 w)) (cly0 (clampi (r/cliprect-y0 clip) 0 h))
+                (clx1 (clampi (r/cliprect-x1 clip) 0 w)) (cly1 (clampi (r/cliprect-y1 clip) 0 h))
+                (cx0 (if (fx> x0 clx0) x0 clx0)) (cy0 (if (fx> y0 cly0) y0 cly0))
+                (cx1 (if (fx< (fx+ x0 rw) clx1) (fx+ x0 rw) clx1))
+                (cy1 (if (fx< (fx+ y0 rh) cly1) (fx+ y0 rh) cly1)))
+           (if (or (fx>= cx0 cx1) (fx>= cy0 cy1))
+             buf
+             (blit-styled-rows! buf w src bw bh x0 y0 rw rh cx0 cx1 cy0 cy1 (clampi op 0 255) rad))))))))
