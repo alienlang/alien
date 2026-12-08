@@ -93,24 +93,28 @@ AmVal am_rt_mk_str(AmExecCtx *ctx, const uint8_t *utf8, uint32_t byte_len, int *
  * standalone unit tests where ctx->app == NULL. */
 AmVal am_rt_const_str(AmExecCtx *ctx, uint32_t str_idx,
                       const uint8_t *utf8, uint32_t byte_len, int *err) {
-    if (ctx != NULL && ctx->app != NULL) {
+    AmApp *app;
+    if (ctx != NULL && (app = ctx->app) != NULL) {
+        const AmArena *sa0 = &app->code[0].str_arena;
+        const AmArena *sa1 = &app->code[1].str_arena;
         AmCodeSlot *slot = NULL;
         uint32_t matches = 0U;
         for (uint32_t i = 0; i < ctx->nspaces; ++i) {
-            if (ctx->spaces[i] == &ctx->app->code[0].str_arena) {
-                slot = &ctx->app->code[0];
+            const AmArena *sa = ctx->spaces[i];
+            if (sa == sa0) {
+                slot = &app->code[0];
                 matches += 1U;
-            } else if (ctx->spaces[i] == &ctx->app->code[1].str_arena) {
-                slot = &ctx->app->code[1];
+            } else if (sa == sa1) {
+                slot = &app->code[1];
                 matches += 1U;
             }
         }
         if (matches > 1U) return rt_err(ctx, err, AM_ERR_INVALID);
         if (slot != NULL && slot->loaded && slot->is_aot) {
-            if (str_idx >= ctx->app->cfg.bc_max_strs) return rt_err(ctx, err, AM_ERR_OOM);
+            if (str_idx >= app->cfg.bc_max_strs) return rt_err(ctx, err, AM_ERR_OOM);
             AmVal cached = slot->strs[str_idx];
             if (cached != 0U) {
-                rt_ok(err);
+                if (err != NULL) *err = 0;
                 return cached;
             }
             if (byte_len > AM_STR_MAX_BYTES) return rt_err(ctx, err, AM_ERR_INVALID);
@@ -408,11 +412,6 @@ static void vn_default_style(AmLayoutStyle *s) {
     s->align_self = 255U;
 }
 
-static bool vn_size_ok(int64_t v, bool allow_auto) {
-    if (allow_auto && v == -1) return true;
-    return v >= 0 && v <= AM_Q4_COORD_MAX;
-}
-
 static int vn_parse_style(AmExecCtx *ctx, AmVal sv, AmLayoutStyle *s) {
     if (sv == AM_NIL) {
         vn_default_style(s);
@@ -421,36 +420,56 @@ static int vn_parse_style(AmExecCtx *ctx, AmVal sv, AmLayoutStyle *s) {
     AmVal *el;
     uint32_t n;
     if (!am_val_get_vec(ctx, sv, &el, &n) || n != AM_VN_STYLE_FIELDS) return AM_ERR_INVALID;
-    int64_t f[AM_VN_STYLE_FIELDS];
-    for (uint32_t i = 0; i < n; ++i) {
-        if (!am_val_get_i64(el[i], &f[i])) return AM_ERR_INVALID;
+    /* Parse each field directly into *s with a single unsigned-range check
+     * per field. Eliminates a 136-byte int64_t f[17] stack copy plus the old
+     * two-pass (decode then check) traversal. (uint64_t)v > MAX catches both
+     * negative values and overflow in one compare. */
+    int64_t v;
+#define VN_RANGE_OK_AUTO(x) ((x) == INT64_C(-1) || (uint64_t)(x) <= (uint64_t)AM_Q4_COORD_MAX)
+#define VN_RANGE_OK(x)      ((uint64_t)(x) <= (uint64_t)AM_Q4_COORD_MAX)
+    if (!am_val_get_i64(el[0],  &v) || !VN_RANGE_OK_AUTO(v)) return AM_ERR_INVALID;
+    s->w_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[1],  &v) || !VN_RANGE_OK_AUTO(v)) return AM_ERR_INVALID;
+    s->h_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[2],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->min_w_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[3],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->max_w_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[4],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->min_h_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[5],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->max_h_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[6],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->pad_top_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[7],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->pad_right_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[8],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->pad_bot_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[9],  &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->pad_left_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[10], &v) || !VN_RANGE_OK(v)) return AM_ERR_INVALID;
+    s->gap_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[11], &v) ||
+        (uint64_t)v > (uint64_t)AM_FLEX_WEIGHT_MAX) return AM_ERR_INVALID;
+    s->flex_grow = (int32_t)v;
+    if (!am_val_get_i64(el[12], &v) ||
+        (uint64_t)v > (uint64_t)AM_FLEX_WEIGHT_MAX) return AM_ERR_INVALID;
+    s->flex_shrink = (int32_t)v;
+    if (!am_val_get_i64(el[13], &v) || !VN_RANGE_OK_AUTO(v)) return AM_ERR_INVALID;
+    s->flex_basis_q4 = (int32_t)v;
+    if (!am_val_get_i64(el[14], &v) ||
+        (uint64_t)v > (uint64_t)AM_ALIGN_STRETCH) return AM_ERR_INVALID;
+    s->align_items = (uint8_t)v;
+    if (!am_val_get_i64(el[15], &v) ||
+        (uint64_t)v > (uint64_t)AM_JUSTIFY_EVENLY) return AM_ERR_INVALID;
+    s->justify = (uint8_t)v;
+    if (!am_val_get_i64(el[16], &v) ||
+        !(v == INT64_C(255) || (uint64_t)v <= (uint64_t)AM_ALIGN_STRETCH)) {
+        return AM_ERR_INVALID;
     }
-    if (!vn_size_ok(f[0], true) || !vn_size_ok(f[1], true)) return AM_ERR_INVALID;
-    for (uint32_t i = 2; i <= 10; ++i) {
-        if (!vn_size_ok(f[i], false)) return AM_ERR_INVALID;
-    }
-    if (f[11] < 0 || f[11] > AM_FLEX_WEIGHT_MAX || f[12] < 0 || f[12] > AM_FLEX_WEIGHT_MAX) return AM_ERR_INVALID;
-    if (!vn_size_ok(f[13], true)) return AM_ERR_INVALID;
-    if (f[14] < 0 || f[14] > AM_ALIGN_STRETCH) return AM_ERR_INVALID;
-    if (f[15] < 0 || f[15] > AM_JUSTIFY_EVENLY) return AM_ERR_INVALID;
-    if (!(f[16] == 255 || (f[16] >= 0 && f[16] <= AM_ALIGN_STRETCH))) return AM_ERR_INVALID;
-    s->w_q4 = (int32_t)f[0];
-    s->h_q4 = (int32_t)f[1];
-    s->min_w_q4 = (int32_t)f[2];
-    s->max_w_q4 = (int32_t)f[3];
-    s->min_h_q4 = (int32_t)f[4];
-    s->max_h_q4 = (int32_t)f[5];
-    s->pad_top_q4 = (int32_t)f[6];
-    s->pad_right_q4 = (int32_t)f[7];
-    s->pad_bot_q4 = (int32_t)f[8];
-    s->pad_left_q4 = (int32_t)f[9];
-    s->gap_q4 = (int32_t)f[10];
-    s->flex_grow = (int32_t)f[11];
-    s->flex_shrink = (int32_t)f[12];
-    s->flex_basis_q4 = (int32_t)f[13];
-    s->align_items = (uint8_t)f[14];
-    s->justify = (uint8_t)f[15];
-    s->align_self = (uint8_t)f[16];
+    s->align_self = (uint8_t)v;
+#undef VN_RANGE_OK_AUTO
+#undef VN_RANGE_OK
     s->_pad0 = 0;
     if (s->max_w_q4 < s->min_w_q4) s->max_w_q4 = s->min_w_q4;
     if (s->max_h_q4 < s->min_h_q4) s->max_h_q4 = s->min_h_q4;
@@ -507,9 +526,11 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         if (id < 0 || id > 0xFFFF) return rt_err(ctx, err, AM_ERR_INVALID);
         uint16_t pid = (uint16_t)id;
         AmPropEntry e;
-        am_memset(&e, 0, sizeof(e));
+        /* Explicit field inits (prop_id, _pad, then is_str/i32_val/str_val in
+         * each branch) avoid a per-prop am_memset whose 16B store feeds back
+         * into immediately overlapping scalar writes below. */
         e.prop_id = pid;
-        e.str_val = AM_NIL;
+        e._pad = 0;
         if (am_profile_prop_i32_admitted(profile, pid)) {
             if (pid == AM_PROP_TEXT_REV || pid == AM_PROP_SCROLL_CONTENT_H) return rt_err(ctx, err, AM_ERR_INVALID);
             int64_t x;
@@ -531,6 +552,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
             }
             e.is_str = 0;
             e.i32_val = v32;
+            e.str_val = AM_NIL;
         } else if (am_profile_prop_str_admitted(profile, pid)) {
             const uint8_t *s;
             uint32_t l;
@@ -547,6 +569,7 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
                 if (!am_utf8_valid(s, l)) return rt_err(ctx, err, AM_ERR_UTF8);
             }
             e.is_str = 1;
+            e.i32_val = 0;
             e.str_val = pr->cdr;
         } else {
             return rt_err(ctx, err, AM_ERR_INVALID);
@@ -578,8 +601,13 @@ AmVal am_rt_mk_vnode(AmExecCtx *ctx, const AmVal *args, uint32_t argc, int *err)
         }
         if (hid == 0) continue;
         AmBindEntry b;
-        am_memset(&b, 0, sizeof(b));
+        /* Explicit inits avoid a per-bind 8B am_memset immediately overwritten
+         * by two scalar stores. _pad is zeroed by hand to keep the bytes used
+         * by the sorted insertion compare below deterministic. */
         b.ev_kind = (uint8_t)ek;
+        b._pad[0] = 0;
+        b._pad[1] = 0;
+        b._pad[2] = 0;
         b.handler_id = (uint32_t)hid;
         uint32_t j = nb;
         while (j > 0U && binds[j - 1U].ev_kind > b.ev_kind) {
@@ -1081,6 +1109,8 @@ int am_bc_verify_profile(uint32_t profile, const uint8_t *buf, size_t len,
 int am_vm_load_slot(AmApp *app, AmCodeSlot *slot, const uint8_t *buf, size_t len) {
     /* feat-compact-slab: runtime-sized bc / consts / strs / verify_scratch
      * guard the underlying slab buffers before any memcpy or arena allocation. */
+    if (slot->bc == NULL || slot->consts == NULL || slot->strs == NULL ||
+        app->verify_scratch == NULL) return AM_ERR_CAP_DENIED;
     if (buf == NULL || len < AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES ||
         len > app->cfg.bc_max_bytes) return AM_ERR_VERIFY;
     am_memcpy(slot->bc, buf, len);
