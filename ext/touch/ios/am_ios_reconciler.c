@@ -119,7 +119,7 @@ struct AmIosHost {
   PendingScroll *pending_scrolls;
   uint32_t pending_scroll_count, pending_scroll_cap;
   bool apply_in_progress, bulk_update_in_progress, deferred_destroy, needs_full_reset;
-#ifndef ALIEN_TOUCH_RELEASE
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
   /* Dev-only AmDevTape (heap-owned, ~130 KiB, lazily allocated by
    * am_ios_host_tape_start, freed in destroy_now). tape_pending borrows the
    * raw AMEV buffer of the step_raw turn in flight so finish_turn records it
@@ -1256,7 +1256,7 @@ static void destroy_now(AmIosHost *h) {
   tree_clear(&h->live);
   ios_free(h->pending_scrolls);
   ios_free(h->decoded_ops);
-#ifndef ALIEN_TOUCH_RELEASE
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
   ios_free(h->dev_tape);
 #endif
   if (h->app)
@@ -1315,6 +1315,7 @@ void am_ios_host_destroy(AmIosHost *h) {
   }
   destroy_now(h);
 }
+#ifndef ALIEN_TOUCH_AOT_ONLY
 int am_ios_host_load_bytecode(AmIosHost *h, const uint8_t *b, size_t n) {
   int guard = owner_status(h);
   if (guard != AM_OK)
@@ -1325,6 +1326,7 @@ int am_ios_host_load_bytecode(AmIosHost *h, const uint8_t *b, size_t n) {
     return AM_ERR_BUSY;
   return am_app_load_bytecode(h->app, b, n);
 }
+#endif
 int am_ios_host_register_aot(AmIosHost *h, const AmAotVTable *v) {
   int guard = owner_status(h);
   if (guard != AM_OK)
@@ -1548,7 +1550,7 @@ static int finish_turn_locked(AmIosHost *h, int rc, AmPatchEnvelope *p,
  * abort/error/EBUSY/destroy path the flag is guaranteed to reset to false
  * before this helper returns, so a subsequent event step is never
  * misdiagnosed as still-bulk. */
-#ifndef ALIEN_TOUCH_RELEASE
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
 /* Append the committed step_raw turn to the gesture tape. Only a step that
  * staged a turn (rc PATCH/MEASURE pending) which then committed counts: a
  * batch the core dropped as stale returns AM_OK without changing State. A
@@ -1572,7 +1574,7 @@ static int finish_turn(AmIosHost *h, int rc, AmPatchEnvelope *p,
   if (bulk)
     h->bulk_update_in_progress = true;
   int out = finish_turn_locked(h, rc, p, m);
-#ifndef ALIEN_TOUCH_RELEASE
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
   tape_note_turn(h, rc, out);
 #endif
   /* Record successful local revisions before a callback's deferred destroy.
@@ -1607,7 +1609,7 @@ static int step_raw(AmIosHost *h, const uint8_t *b, size_t n,
   AmMeasureEnvelope m;
   am_memset(&p, 0, sizeof(p));
   am_memset(&m, 0, sizeof(m));
-#ifndef ALIEN_TOUCH_RELEASE
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
   if (h->dev_tape_recording) {
     h->tape_pending = b;
     h->tape_pending_len = n;
@@ -1621,7 +1623,7 @@ int am_ios_host_step_raw(AmIosHost *h, const uint8_t *b, size_t n) {
   return step_raw(h, b, n, NULL);
 }
 
-#ifndef ALIEN_TOUCH_RELEASE
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
 int am_ios_host_hot_reload(AmIosHost *h, const uint8_t *b, size_t n,
                            const uint8_t *vp, size_t vn) {
   int guard = owner_status(h);

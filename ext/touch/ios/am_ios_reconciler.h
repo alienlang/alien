@@ -93,11 +93,13 @@ AmIosHost *am_ios_host_create_with_config_profile(uint32_t profile, uint32_t hos
                                                    const AmSlabConfig *cfg);
 uint32_t am_ios_host_profile(const AmIosHost *host);
 void am_ios_host_destroy(AmIosHost *host);
+#ifndef ALIEN_TOUCH_AOT_ONLY
 int am_ios_host_load_bytecode(AmIosHost *host, const uint8_t *ambc, size_t len);
+#endif
 int am_ios_host_register_aot(AmIosHost *host, const AmAotVTable *vtable);
 bool am_ios_host_is_bulk_update(const AmIosHost *host);
 
-#ifndef ALIEN_TOUCH_RELEASE
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
 int am_ios_host_hot_reload(AmIosHost *host, const uint8_t *ambc, size_t len,
                            const uint8_t *opt_viewport_amev, size_t opt_vp_len);
 int am_ios_host_hot_reload_diff(AmIosHost *host, const uint8_t *ambc, size_t len,

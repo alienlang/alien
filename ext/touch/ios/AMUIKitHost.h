@@ -36,8 +36,11 @@ CGAffineTransform am_uikit_build_transform(int32_t txQ4, int32_t tyQ4,
 - (instancetype)initWithProfile:(uint32_t)profile
                      policyMask:(uint32_t)mask
                      slabConfig:(const AmSlabConfig *)cfg;
+#ifndef ALIEN_TOUCH_AOT_ONLY
 - (int)loadBytecodeData:(NSData *)data;
-#ifndef ALIEN_TOUCH_RELEASE
+#endif
+- (int)registerAotModule:(const AmAotVTable *)vtable;
+#if !defined(ALIEN_TOUCH_RELEASE) && !defined(ALIEN_TOUCH_AOT_ONLY)
 - (int)hotReloadDiffWithBytecodeData:(NSData *)data;
 - (int)hotReloadLiveWithBytecodeData:(NSData *)data flags:(uint32_t)flags;
 - (int)hotReloadDeltaAmdp:(NSData *)amdp
