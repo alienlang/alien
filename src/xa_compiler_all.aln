@@ -263357,12 +263357,17 @@ NG U2 ^ !NG0 xA8w
 ;; `xa-vecn-roles-push` of `typ`, except that each argument of a generic declared type application is pushed in the
 ;; role its parameter has inside that declaration (`xa-gtyp-tparam-role`).
 (def xa-gtyp-lr-push (typ rem st0)
+  (if (null (xa-gtyp-gen-app-tm typ st0))
+    (xa-vecn-roles-push typ rem)
+    (xa-gtyp-lr-push-targs (string-downcase (str (car typ))) (cdr typ) 0 st0 rem)))
+
+;; Type metadata (` ?typmeta:<name>`) of `typ` when it applies a declared generic struct, ADT or newtype, else nil
+;; (a length-indexed vector, a record, a builtin container, or a non-generic head).
+(def xa-gtyp-gen-app-tm (typ st0)
   (let* ((h (car typ))
          (hs (if (and (symbolp h) (not (null h))) (string-downcase (str h)) nil))
          (tm (if (null hs) nil (xa-sb-get-val (cat " ?typmeta:" hs) st0))))
-    (if (or (null tm) (not (> (nth 0 tm) 0)) (not (null (xa-vecn-parse typ))) (xa-rec-type-p typ))
-      (xa-vecn-roles-push typ rem)
-      (xa-gtyp-lr-push-targs hs (cdr typ) 0 st0 rem))))
+    (if (or (null tm) (not (> (nth 0 tm) 0)) (not (null (xa-vecn-parse typ))) (xa-rec-type-p typ)) nil tm)))
 
 ;; Pushes the type arguments `args` of generic type `hs`, from parameter index `idx` on, each in its parameter's role.
 (def xa-gtyp-lr-push-targs (hs args idx st0 rem)
@@ -263371,19 +263376,68 @@ NG U2 ^ !NG0 xA8w
     (xa-gtyp-lr-push-targs hs (cdr args) (+ idx 1) st0 (cons (cons (car args) (xa-gtyp-tparam-role hs idx st0)) rem))))
 
 ;; Role of the `idx`-th parameter of declared generic type `hs` inside its own definition: t when it only names vector
-;; lengths, `row` when it only names record row variables, else nil (a value type, or no such parameter).
+;; lengths, `row` when it only names record row variables, else nil (a value type, or no such parameter). Passing it
+;; as an argument of a declared generic type counts as that type's own parameter's uses, followed transitively
+;; (`xa-gtyp-trole-loop`), so nested and self- or mutually recursive length- or row-indexed types keep the role.
 (def xa-gtyp-tparam-role (hs idx st0)
   (let* ((tm (xa-sb-get-val (cat " ?typmeta:" hs) st0))
          (p (if (or (null tm) (not (> (nth 0 tm) 0))) nil (xa-nth-safe idx (nth 1 tm)))))
     (if (null (stringp p))
       nil
-      (let* ((raws (if (nth 3 tm) (xa-data-vars-raw-types (nth 2 tm) nil) (nth 2 tm)))
-             (rr (xa-vecn-roles-loop (xa-vecn-roles-push-args raws nil) (xa-str-list-to-avl (nth 1 tm) nil) nil nil)))
-        (cond
-          ((not (null (xa-sb-has-p p (cdr rr)))) nil)
-          ((not (null (xa-sb-has-p p (car rr)))) t)
-          ((not (null (xa-sb-has-p (cat " row:" p) (car rr)))) 'row)
-          (t nil))))))
+      (xa-gtyp-trole-loop (list (cons p (xa-gtyp-tm-role-items tm))) (xa-avl-put (xa-gtyp-trole-key hs idx) t nil)
+        st0 nil nil nil))))
+
+;; Role-scan items (`xa-vecn-roles-push`) of the raw field types of type metadata `tm`, every variant's for an ADT.
+(def xa-gtyp-tm-role-items (tm)
+  (xa-vecn-roles-push-args (if (nth 3 tm) (xa-data-vars-raw-types (nth 2 tm) nil) (nth 2 tm)) nil))
+
+;; Visited-set key of the `idx`-th parameter of declared generic type `hs` in `xa-gtyp-trole-loop`.
+(def xa-gtyp-trole-key (hs idx) (cat hs (cat " " (str idx))))
+
+;; Explicit-stack worker of `xa-gtyp-tparam-role`. Each frame `(p . items)` scans role-scan items `(typ . role)` of one
+;; declaration for uses of its parameter `p`, accumulating length (`ln`), row (`rw`) and value (`vl`) uses; `vis` holds
+;; the `(type, index)` parameters already opened, so a recursive type ends. A value use settles the role at nil.
+(def xa-gtyp-trole-loop (frs vis st0 ln rw vl)
+  (cond
+    ((or (null frs) vl) (cond (vl nil) (ln t) (rw 'row) (t nil)))
+    ((null (cdr (car frs))) (xa-gtyp-trole-loop (cdr frs) vis st0 ln rw vl))
+    (t
+     (let* ((p (car (car frs)))
+            (it (car (cdr (car frs))))
+            (typ (car it))
+            (role (cdr it))
+            (frs1 (cons (cons p (cdr (cdr (car frs)))) (cdr frs))))
+       (cond
+         ((and (eq role 'row) (symbolp typ))
+          (xa-gtyp-trole-loop frs1 vis st0 ln (or rw (equal (string-downcase (str typ)) p)) vl))
+         ((and role (symbolp typ))
+          (xa-gtyp-trole-loop frs1 vis st0 (or ln (equal (xa-vecn-len-sym-name typ) p)) rw vl))
+         ((symbolp typ) (xa-gtyp-trole-loop frs1 vis st0 ln rw (equal (string-downcase (str typ)) p)))
+         ((and (pairp typ) (xa-proper-list-p typ))
+          (let ((tm (xa-gtyp-gen-app-tm typ st0)))
+            (if (null tm)
+              (xa-gtyp-trole-loop (cons (cons p (xa-vecn-roles-push typ (cdr (car frs1)))) (cdr frs1)) vis st0 ln rw vl)
+              (xa-gtyp-trole-targs (string-downcase (str (car typ))) tm (cdr typ) 0 frs1 vis st0 ln rw vl))))
+         (t (xa-gtyp-trole-loop frs1 vis st0 ln rw vl)))))))
+
+;; Scans the arguments `args` of a declared generic application `hs` (metadata `tm`) from parameter index `idx` on, for
+;; the parameter `p` of the top frame of `frs`. An argument spelling exactly `p` opens a frame below the top one for
+;; `hs`'s own parameter at that index, once per `vis` entry; every other argument is pushed in value position.
+(def xa-gtyp-trole-targs (hs tm args idx frs vis st0 ln rw vl)
+  (if (null (pairp args))
+    (xa-gtyp-trole-loop frs vis st0 ln rw vl)
+    (let* ((a (car args))
+           (top (car frs))
+           (q (xa-nth-safe idx (nth 1 tm)))
+           (k (xa-gtyp-trole-key hs idx)))
+      (cond
+        ((or (null a) (null (symbolp a)) (null (stringp q)) (null (equal (string-downcase (str a)) (car top))))
+         (xa-gtyp-trole-targs hs tm (cdr args) (+ idx 1) (cons (cons (car top) (cons (cons a nil) (cdr top))) (cdr frs))
+           vis st0 ln rw vl))
+        ((not (null (xa-sb-has-p k vis))) (xa-gtyp-trole-targs hs tm (cdr args) (+ idx 1) frs vis st0 ln rw vl))
+        (t
+         (xa-gtyp-trole-targs hs tm (cdr args) (+ idx 1) (cons top (cons (cons q (xa-gtyp-tm-role-items tm)) (cdr frs)))
+           (xa-avl-put k t vis) st0 ln rw vl))))))
 
 ;; True when the innermost frame of `xa-gtyp-raw-eval`'s stack `kstk` is a type argument slot that its declared
 ;; generic type uses as a vector length or record row variable (`xa-gtyp-tparam-role`).
