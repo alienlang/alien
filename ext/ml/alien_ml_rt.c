@@ -3914,7 +3914,113 @@ static void handle_ext_multi(RtState *st, int fd, uint64_t req_id, char *t0, cha
     send_ok(fd, req_id, reply);
 }
 
+/* CR11-W5 begin */
+/* Appends the cu_pool cap / reclaim and zero-copy CUDA Graph patch counters (space-led) to buf. */
+static void rt_info_append_cg_pool(const RtState *st, char *payload, size_t sz) {
+    size_t used = strlen(payload);
+    if (used >= sz) return;
+    snprintf(payload + used, sz - used,
+             " cu_pool_bytes=%zu cu_pool_cap_bytes=%zu cu_pool_entries=%d cu_pool_trims=%" PRIu64
+             " cu_pool_trimmed_bytes=%" PRIu64 " cu_pool_evictions=%" PRIu64 " cu_pool_oom_flushes=%" PRIu64
+             " cg_patch_hits=%" PRIu64 " cg_patch_fallbacks=%" PRIu64 " cg_d2d_bytes_saved=%" PRIu64
+             " cg_patch_node_sets=%" PRIu64 " cg_patch_plans=%" PRIu64 " cg_patch_rejects=%" PRIu64,
+             st->cu_pool_bytes, st->cu_pool_cap_bytes, st->cu_pool_len, st->cu_pool_trims,
+             st->cu_pool_trimmed_bytes, st->cu_pool_evictions, st->cu_pool_oom_flushes,
+             st->cg_patch_hits, st->cg_patch_fallbacks, st->cg_d2d_bytes_saved,
+             st->cg_patch_node_sets, st->cg_patch_plans, st->cg_patch_rejects);
+}
+
+/* Formats the CU_POOL_STATS / CU_POOL_TRIM / CU_POOL_CAP reply (freed: bytes this verb released). */
+static void rt_cu_pool_reply(const RtState *st, int fd, uint64_t req_id, size_t freed) {
+    RtCtxPoolStats ps;
+    rt_ctx_pool_stats(st, &ps);
+    char payload[384];
+    snprintf(payload, sizeof(payload),
+             "freed_bytes=%zu cu_pool_bytes=%" PRIu64 " cu_pool_cap_bytes=%" PRIu64 " cu_pool_entries=%" PRIu64
+             " cu_pool_trims=%" PRIu64 " cu_pool_trimmed_bytes=%" PRIu64 " cu_pool_evictions=%" PRIu64
+             " cu_pool_oom_flushes=%" PRIu64,
+             freed, ps.pool_bytes, ps.cap_bytes, ps.entries, ps.trims, ps.trimmed_bytes, ps.evictions, ps.oom_flushes);
+    send_ok(fd, req_id, payload);
+}
+
+/* PLAN_CG_PATCH <plan_id> <0|1>: switches zero-copy pointer patching for one plan; a live graph is
+ * dropped (joining any async replay first) so the next PLAN_RUN recaptures with the new setting. */
+static void rt_handle_plan_cg_patch(RtState *st, int fd, uint64_t req_id, char **toks, int ntoks) {
+    int plan_id = 0;
+    RtCompiledPlan *pl = NULL;
+    if (ntoks != 5 || (strcmp(toks[4], "0") != 0 && strcmp(toks[4], "1") != 0)) {
+        send_err(fd, req_id, 0, "ERR_PARSE", "PLAN_CG_PATCH expects plan_id 0|1");
+        return;
+    }
+    if (!rt_parse_int(toks[3], &plan_id) || !(pl = rt_plan_lookup(st, plan_id))) {
+        send_err(fd, req_id, 0, "ERR_INVALID_ARG", "unknown plan_id");
+        return;
+    }
+    if (st->is_cuda && st->cu.is_capturing) {
+        send_err(fd, req_id, 0, "ERR_CAPTURE", "PLAN_CG_PATCH is not allowed during CUDA Graph capture");
+        return;
+    }
+    bool on = toks[4][0] == '1';
+    if (on != pl->cg_patch_enable && (pl->cg_exec || pl->cg_captured) && !rt_plan_cg_destroy(st, pl)) {
+        send_err(fd, req_id, 0, "ERR_SESSION_POISONED", "session poisoned; plan CUDA Graph storage quarantined");
+        return;
+    }
+    const char *ren = getenv("ALIEN_ML_PLAN_CG_PATCH_RELEASE");
+    pl->cg_patch_enable = on;
+    pl->cg_patch_release = !(ren && strcmp(ren, "0") == 0);
+    send_ok(fd, req_id, pl->cgraph_enable ? "cgraph=1" : "cgraph=0");
+}
+
+/* CU_POOL_TRIM [target_mb] / CU_POOL_CAP <mb> / CU_POOL_STATS: bounded, reclaimable cu_pool. */
+static void rt_handle_cu_pool(RtState *st, int fd, uint64_t req_id, const char *verb, char **toks, int ntoks) {
+    uint64_t mb = 0;
+    bool stats = strcmp(verb, "CU_POOL_STATS") == 0, cap = strcmp(verb, "CU_POOL_CAP") == 0;
+    if ((stats && ntoks != 3) || (cap && (ntoks != 4 || !rt_cu_pool_parse_mb(toks[3], &mb))) ||
+        (!stats && !cap && (ntoks > 4 || (ntoks == 4 && !rt_cu_pool_parse_mb(toks[3], &mb))))) {
+        send_err(fd, req_id, 0, "ERR_PARSE",
+                 stats ? "CU_POOL_STATS takes no arguments"
+                       : cap ? "CU_POOL_CAP expects a MiB count (0 = unbounded)"
+                             : "CU_POOL_TRIM expects an optional target MiB count");
+        return;
+    }
+    if (!stats && st->is_cuda && st->cu.is_capturing) {
+        send_err(fd, req_id, 0, "ERR_CAPTURE", "cu_pool trims are not allowed during CUDA Graph capture");
+        return;
+    }
+    size_t freed = 0, before = st->cu_pool_bytes;
+    bool joined = true;
+    if (cap) {
+        joined = rt_ctx_set_pool_cap_mb(st, mb);
+        freed = before > st->cu_pool_bytes ? before - st->cu_pool_bytes : 0;
+    } else if (!stats) {
+        freed = rt_ctx_trim_pool(st, (size_t)(mb << 20), &joined);
+    }
+    if (st->poisoned || !joined) {
+        send_err(fd, req_id, 0, st->poisoned ? "ERR_SESSION_POISONED" : "ERR_DIST_TIMEOUT",
+                 "stream join before the pool trim failed; nothing was freed");
+        return;
+    }
+    rt_cu_pool_reply(st, fd, req_id, freed);
+}
+
+/* Dispatches the CR11-W5 verbs; false for any other verb. */
+static bool rt_handle_cg_pool_verbs(RtState *st, int fd, uint64_t req_id, const char *verb, char **toks, int ntoks) {
+    if (strcmp(verb, "PLAN_CG_PATCH") == 0) {
+        rt_handle_plan_cg_patch(st, fd, req_id, toks, ntoks);
+        return true;
+    }
+    if (strcmp(verb, "CU_POOL_TRIM") == 0 || strcmp(verb, "CU_POOL_CAP") == 0 || strcmp(verb, "CU_POOL_STATS") == 0) {
+        rt_handle_cu_pool(st, fd, req_id, verb, toks, ntoks);
+        return true;
+    }
+    return false;
+}
+/* CR11-W5 end */
+
 static bool handle_line(RtState *st, int fd, char *line) {
+    /* CR11-W5: blocks that re-entered cu_pool without a free (a released CUDA Graph's pinned pool)
+     * are brought back under the idle-byte cap before the next verb. */
+    if (st->cu_pool_cap_bytes && st->cu_pool_bytes > st->cu_pool_cap_bytes) rt_cu_pool_enforce_cap(st);
     char *t0 = NULL, *t1 = NULL, *t2 = NULL, *rest = NULL;
     if (!rt_parse_header3(line, &t0, &t1, &t2, &rest) || t0[0] != 'V' || t0[1] != '1' || t0[2] != '\0') {
         send_err(fd, 0, 0, "ERR_PARSE", "expected V1 <req_id> <VERB>");
@@ -4274,7 +4380,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
     }
 
     if (strcmp(verb, "INFO") == 0) {
-        char payload[PATH_MAX * 2 + 3072];
+        char payload[PATH_MAX * 2 + 4096];
         const RtLlama3Model *model = st->llama3_model;
         size_t vram_free = 0, vram_total = 0;
         if (st->is_cuda && st->cu.cuMemGetInfo_v2 && !st->cu.is_capturing) {
@@ -4284,6 +4390,10 @@ static bool handle_line(RtState *st, int fd, char *line) {
         for (int g = 1; g < RT_MAX_CGRAPHS; ++g) live_graphs += st->cgraphs[g].in_use ? 1 : 0;
         int dyn_tables = rt_dyn_emb_active_count();
         size_t dyn_bytes = rt_dyn_emb_active_bytes();
+        /* CR11-W5: pool / patch counters go before the two trailing path fields clients parse last. */
+        char cg_pool[768];
+        cg_pool[0] = '\0';
+        rt_info_append_cg_pool(st, cg_pool, sizeof(cg_pool));
         snprintf(payload, sizeof(payload),
                  "backend=%s device_id=%d device_name=%s sm_arch=%s cublas=%d cublas_gemm_ex=%d "
                  "active_handles=%d active_dyn_tables=%d active_blobs=%d epoch_depth=%d "
@@ -4310,7 +4420,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  /* CR1-W3 end */
                  "host_pool_bytes=%zu cpu_fused=%d "
                  /* CR1-W2 begin */
-                 "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu qgemm_scratch_bytes=%zu session_dir=%s cache_dir=%s",
+                 "cpu_threads=%d pool_threads=%d tbe_scratch_bytes=%zu qgemm_scratch_bytes=%zu%s session_dir=%s cache_dir=%s",
                  /* CR1-W2 end */
                  rt_mtl_backend_name(st),
                  st->is_cuda ? st->device_id : 0,
@@ -4351,7 +4461,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
                  st->is_cuda ? 0 : 1, /* cpu_fused */
                  /* CR1-W2 begin */
                  rt_pool_default_threads(&st->pool), st->pool.initialized ? st->pool.nthreads : 0,
-                 rt_tbe_scratch_bytes(st), rt_qgemm_scratch_bytes(st), st->session_dir, st->cache_dir);
+                 rt_tbe_scratch_bytes(st), rt_qgemm_scratch_bytes(st), cg_pool, st->session_dir, st->cache_dir);
                  /* CR1-W2 end */
 #ifdef ALIEN_ML_WITH_VULKAN
         rt_vk_append_info(st, payload, sizeof(payload));
@@ -5041,6 +5151,8 @@ static bool handle_line(RtState *st, int fd, char *line) {
         send_ok(fd, req_id, NULL);
         return true;
     }
+    /* CR11-W5: PLAN_CG_PATCH, CU_POOL_TRIM, CU_POOL_CAP, CU_POOL_STATS. */
+    if (rt_handle_cg_pool_verbs(st, fd, req_id, verb, toks, ntoks)) return true;
     if (strcmp(verb, "PLAN_INFO") == 0) {
         int plan_id = 0;
         RtCompiledPlan *pl = NULL;
@@ -5049,7 +5161,7 @@ static bool handle_line(RtState *st, int fd, char *line) {
             return true;
         }
         /* CR1-W3 begin */
-        char payload[512]; /* CR3-W1: room for the zero-copy replay counters */
+        char payload[1024]; /* CR3-W1 / CR11-W5: room for the zero-copy replay and patch counters */
         /* CR1-W3 end */
         rt_plan_info_payload(pl, payload, sizeof(payload));
         send_ok(fd, req_id, payload);
@@ -5657,6 +5769,7 @@ int main(int argc, char **argv) {
     st->handle_seed &= RT_HANDLE_GEN_MASK;
     const char *env_det = getenv("ALIEN_ML_DETERMINISTIC");
     st->deterministic = env_det && strcmp(env_det, "1") == 0;
+    rt_cu_pool_cap_from_env(st); /* CR11-W5 */
 
     char errbuf[256] = {0};
     if (metal && !rt_mtl_init(st, device_id, errbuf, sizeof(errbuf))) return rt_mtl_fail_no_metal(st, errbuf);

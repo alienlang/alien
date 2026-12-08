@@ -4356,7 +4356,7 @@ xa_acr_rt_core_cap_copy() ->
                                     [
                                         'if',
                                         ['or', ['!=', ['and', hdr, 4], 0], ['==', ['and', hdr, 248], 144]],
-                                        ['if', ['==', [call, "rt_w2p_sbin_register_tc", dst_tc, ['-', obj, 16]], 0], [ret, -1]]
+                                        ['if', ['==', [call, "rt_w2p_sbin_register_tc", dst_tc, ['-', obj, 16]], 0], [ret, -3]]
                                     ]
                                 ]
                             ],
@@ -4434,7 +4434,7 @@ xa_acr_rt_core_cap_copy() ->
                                             [
                                                 'if',
                                                 ['==', [call, "rt_w1s_fut_weak_reg_tc", dst_tc, dst, pend2, 0], 0],
-                                                [ret, -1],
+                                                [ret, -3],
                                                 [xadd, i64, ['i64->ptr', ['+', pend2, 56]], 0, 1]
                                             ]
                                         ]
@@ -4500,8 +4500,8 @@ xa_acr_rt_core_cap_copy() ->
                             ],
                             [
                                 'if',
-                                ['==', ncw, -1],
-                                [progn, ['call-void', "rt_acr_cap_release", blk, pgz], [ret, [nil], -1, 0, 0]]
+                                ['or', ['==', ncw, -1], ['==', ncw, -3]],
+                                [progn, ['call-void', "rt_acr_cap_release", blk, pgz], [ret, [nil], ncw, 0, 0]]
                             ],
                             ['if', ['==', ncw, -2], ['set!', ovf, 1]],
                             [
@@ -4562,8 +4562,8 @@ xa_acr_rt_core_cap_copy() ->
                                                     ],
                                                     [
                                                         'if',
-                                                        ['==', nv, -1],
-                                                        [progn, ['call-void', "rt_acr_cap_release", blk, pgz], [ret, [nil], -1, 0, 0]]
+                                                        ['or', ['==', nv, -1], ['==', nv, -3]],
+                                                        [progn, ['call-void', "rt_acr_cap_release", blk, pgz], [ret, [nil], nv, 0, 0]]
                                                     ],
                                                     ['if', ['==', nv, -2], [progn, ['set!', ovf, 1], [break]]],
                                                     [store, i64, ['i64->ptr', p], 0, nv]

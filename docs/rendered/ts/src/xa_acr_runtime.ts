@@ -2291,7 +2291,7 @@ function xaAcrRtAbiSpawnPublish(): unknown {
           [sym("if"), [sym("u>"), sym("amsg"), 15n], [sym("call-void"), "rt_w2p_msg_free", sym("amsg")]],
           [
             sym("if"),
-            [sym("<"), sym("cap_b"), 0n],
+            [sym("and"), [sym("<"), sym("cap_b"), 0n], [sym("!="), sym("cap_b"), -3n]],
             [sym("call-void"), "rt_fatal_str", [sym("data"), "acr_d_msg_cap_err"]],
             [sym("call-void"), "rt_gc_oom"]
           ],

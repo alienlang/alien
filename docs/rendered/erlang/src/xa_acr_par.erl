@@ -229,7 +229,7 @@ xa_acr_par_spawn_routines() ->
                                             ['call-void', "rt_acr_free_actor_region", stk, tc, ns0, rb0, stk_bytes],
                                             ['call-void', "rt_acr_desc_release", act],
                                             [xadd, i64, ['i64->ptr', ['sym-addr', "acr_live_actors"]], 0, -1],
-                                            [ret, -2]
+                                            [ret, ['if', ['==', cap_b, -3], 0, -2]]
                                         ]
                                     ],
                                     [

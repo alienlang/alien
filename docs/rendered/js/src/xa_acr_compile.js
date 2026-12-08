@@ -604,7 +604,6 @@ function xaAcrFrontOpts(forms, o2P, preemptP, jitMsg, capsStr, contracts, dbg) {
     return xaAcrFront(forms, o2P, preemptP, jitMsg);
   } else {
     const cmod00 = xaAirPrepCmodOpts(forms, capsStr, true, null, true, o2P, contracts, null, true);
-    const _bchk = xaBorpAcrReject(cmod00);
     const cmod01 = ((dbg === null) ? cmod00 : xaCmodUpd(cmod00, _dbg, dbg));
     const cmod0 = (al_truthy(preemptP) ? xaCmodWithAcrPreempt(cmod01) : cmod01);
     const topFn = xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0n);

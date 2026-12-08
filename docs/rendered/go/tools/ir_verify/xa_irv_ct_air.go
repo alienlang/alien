@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1393,8 +1393,14 @@ func xctPtrAv(id string, kind string) any {
 
 // The pinned heap pointer (x86-64 r12, AArch64 x27): a public pointer into the "hp" region, which holds every object
 // allocated inline by bumping it (its content taint is the join of all their stores; object positions are unknown).
+// Object position 0 marks it fresh: no live copy of its current value exists (see xct-hp-fresh-p).
 func xctHpAv() any {
 	return xctPtrAv("hp", "obj")
+}
+
+// The pinned heap pointer at a function entry: fresh (no copy of its value is live yet).
+func xctHpEntryAv() any {
+	return xctWithPo(xctHpAv(), 0)
 }
 
 // Register the "hp" region as initially public (an unknown region would read as fully secret).
@@ -1410,9 +1416,15 @@ func xctHpRegP(v any) bool {
 		(alLen(mapKeys(xctRs(v))) == 1))
 }
 
+// True when v is the fresh pinned heap pointer: a copy of it starts a new object that no other pointer reaches.
+func xctHpFreshP(v any) bool {
+	return (alTruthy(xctHpRegP(v)) && alEqual(xctPo(v), 0))
+}
+
 // Copy of the pinned heap pointer at instruction idx (the start of an inline bump allocation): (values c av), a public
 // pointer at object position 0 into the fresh field-tracked region "hp@<fn>@<idx>", whose stores also join into
-// "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee.
+// "hp". The object is reached only through this copy until it is tagged, as compiled bump sequences guarantee; callers
+// take it only from a fresh heap pointer (xcb-hp-copy), so two copies of one value never become two objects.
 func xctHpCopy(c XaiCfgMap, idx int64) (any, any) {
 	site := alCat("hp@", alGet(c, "fn"), "@", alStr(idx))
 	return xctFldInit(xctRgPut(c, site, nil, nil, true, "obj"), site, map[any]any{}), xctWithPo(xctMk(nil, 0, 0, nil, nil, alPut(map[any]any{}, site, true), nil), 0)
@@ -3317,6 +3329,8 @@ func xctEvalCall(c XaiCfgMap, op string, dsts []any, args []any) any {
 }
 
 // Shared call logic for call/call.rt/tailcall/tailcall.rt: (values c result) with result nil when it never returns.
+// A helper without a CT summary may still write public values through any pointer it reaches (an argument, or one
+// stored in memory, such as `rt_b_vec_set`), so it drops every field slot: no exact slot value outlives the call.
 func xctDoCall(c XaiCfgMap, op string, args []any, dst string) any {
 	name := xctSymName(alHead(args))
 	avs := xctOpnds(c, alTail(args))
@@ -3329,22 +3343,30 @@ func xctDoCall(c XaiCfgMap, op string, args []any, dst string) any {
 		return xctCallFn(c, name, avs)
 	} else {
 		c2, r, handled := xctRtApply(c, name, avs, alCat(alGet(c, "fn"), "@", dst), where)
-		if ((!alTruthy(handled)) &&
-			alTruthy(xavListAnyP(
-				func(v any) bool {
-					return xctReachSecretP(c2, v)
-				},
-				avs,
-			))) {
+		if alTruthy(handled) {
+			return alValues(c2, r)
+		} else if alTruthy(xavListAnyP(
+			func(v any) bool {
+				return xctReachSecretP(c2, v)
+			},
+			avs,
+		)) {
 			return alValues(xctViol(c2, alCat(where, ": call to non-CT-summarized function ", name, " with secret input")), r)
 		} else {
-			return alValues(c2, r)
+			return alValues(xavListFold(
+				func(acc XaiCfgMap, id string) XaiCfgMap {
+					return xctFldKill(acc, id)
+				},
+				c2,
+				mapKeys(alGet(c2, "fld")),
+			), r)
 		}
 	}
 }
 
 // Bind block parameters of bname to the edge arguments and mark the block reached (skipped while an argument is
-// not yet computed).
+// not yet computed). A branch fact about a target parameter (a loop header testing its own parameter) describes the
+// value being replaced, so it is dropped: only xct-param-nn, judged on the outgoing argument, reaches the parameter.
 func xctEdge(c XaiCfgMap, bname string, argforms []any, extra []any) XaiCfgMap {
 	b := alGet(alAt(alGet(c, "pf"), 3), bname)
 	avs := xctOpnds(c, argforms)
@@ -3370,7 +3392,18 @@ func xctEdge(c XaiCfgMap, bname string, argforms []any, extra []any) XaiCfgMap {
 			extra,
 		))
 		nn := xctParamNn(cx, alAt(b, 1), argforms, avs, nil)
-		c1 := xctBindParams(xctEdgeFacts(c, bname, append(extra, nn), ps), alAt(b, 1), avs)
+		ex := xavListFold(
+			func(acc []any, k string) []any {
+				if alTruthy(xctFactRedefP(ps, k)) {
+					return acc
+				} else {
+					return alCons(k, acc)
+				}
+			},
+			nil,
+			extra,
+		)
+		c1 := xctBindParams(xctEdgeFacts(c, bname, append(ex, nn), ps), alAt(b, 1), avs)
 		reach := alGet(c1, "reach")
 		if alHas(reach, bname) {
 			return c1
