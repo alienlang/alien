@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 61 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 63 fns, 0 structs | 0 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -562,9 +562,9 @@ def xa_air_rt_w1d_aead_aes_sw():
         ]
     ]
 
-# Portable GHASH + AES-128/256-GCM fallback (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_aes_gcm_sw`).
+# Portable GHASH helpers and buffer wipe (`rt_w1d_ghash_mul_sw`, `rt_w1d_ghash_update_sw`, `rt_w1d_gcm_tag_sw`, `rt_w1d_aead_zero_buf`).
 # local
-def xa_air_rt_w1d_aead_gcm_sw():
+def xa_air_rt_w1d_aead_ghash_sw():
     return [
         [
             sym("routine"),
@@ -768,7 +768,13 @@ def xa_air_rt_w1d_aead_gcm_sw():
                 ]
             ],
             [sym("fence")]
-        ],
+        ]
+    ]
+
+# Portable AES-128/256-GCM fallback (`rt_w1d_aes_gcm_sw`), supporting 12-byte and SP 800-38D §7.1 arbitrary-length IVs.
+# local
+def xa_air_rt_w1d_aead_gcm_sw():
+    return [
         [
             sym("routine"),
             "rt_w1d_aes_gcm_sw",
@@ -788,6 +794,7 @@ def xa_air_rt_w1d_aead_gcm_sw():
                     [sym("outp"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 48]],
                     [sym("tagp"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 56]],
                     [sym("isdec"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 64]],
+                    [sym("nlen"), sym("i64"), [sym("load"), sym("i64"), sym("ctx"), 80]],
                     [sym("rk"), sym("ptr"), [sym("alloca"), 240]],
                     [sym("hraw"), sym("ptr"), [sym("alloca"), 16]],
                     [sym("h"), sym("ptr"), [sym("alloca"), 16]],
@@ -814,8 +821,31 @@ def xa_air_rt_w1d_aead_gcm_sw():
                 ],
                 [sym("store"), sym("i64"), sym("h"), 0, [sym("bswap64"), [sym("load"), sym("i64"), sym("hraw"), 0]]],
                 [sym("store"), sym("i64"), sym("h"), 8, [sym("bswap64"), [sym("load"), sym("i64"), sym("hraw"), 8]]],
-                [sym("memcpy"), sym("j0"), [sym("i64->ptr"), sym("np")], 12],
-                [sym("store"), sym("i32"), sym("j0"), 12, [sym("bswap32"), [sym("trunc"), sym("i32"), 1]]],
+                [
+                    sym("if"),
+                    [sym("=="), sym("nlen"), 12],
+                    [
+                        sym("progn"),
+                        [sym("memcpy"), sym("j0"), [sym("i64->ptr"), sym("np")], 12],
+                        [sym("store"), sym("i32"), sym("j0"), 12, [sym("bswap32"), [sym("trunc"), sym("i32"), 1]]]
+                    ],
+                    [
+                        sym("progn"),
+                        [sym("store"), sym("i64"), sym("x"), 0, 0],
+                        [sym("store"), sym("i64"), sym("x"), 8, 0],
+                        [sym("call-void"), "rt_w1d_ghash_update_sw", sym("x"), sym("h"), sym("np"), sym("nlen")],
+                        [
+                            sym("store"),
+                            sym("i64"),
+                            sym("x"),
+                            8,
+                            [sym("xor"), [sym("load"), sym("i64"), sym("x"), 8], [sym("shl"), sym("nlen"), 3]]
+                        ],
+                        [sym("call-void"), "rt_w1d_ghash_mul_sw", sym("x"), sym("h")],
+                        [sym("store"), sym("i64"), sym("j0"), 0, [sym("bswap64"), [sym("load"), sym("i64"), sym("x"), 0]]],
+                        [sym("store"), sym("i64"), sym("j0"), 8, [sym("bswap64"), [sym("load"), sym("i64"), sym("x"), 8]]]
+                    ]
+                ],
                 [
                     sym("call-void"),
                     "rt_w1d_aes_enc_sw",
@@ -862,7 +892,18 @@ def xa_air_rt_w1d_aead_gcm_sw():
                             sym("progn"),
                             [
                                 sym("let"),
-                                [[sym("ctr"), sym("i64"), 2], [sym("pos"), sym("i64"), 0]],
+                                [
+                                    [
+                                        sym("ctr"),
+                                        sym("i64"),
+                                        [
+                                            sym("and"),
+                                            [sym("+"), [sym("zext"), sym("i64"), [sym("bswap32"), [sym("load"), sym("i32"), sym("j0"), 12]]], 1],
+                                            4294967295
+                                        ]
+                                    ],
+                                    [sym("pos"), sym("i64"), 0]
+                                ],
                                 [
                                     sym("while"),
                                     [sym("<"), sym("pos"), sym("ilen")],
@@ -965,6 +1006,7 @@ def xa_air_rt_w1d_aead_gcm_sw():
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("rk"), 240],
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("hraw"), 16],
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("h"), 16],
+                    [sym("call-void"), "rt_w1d_aead_zero_buf", sym("j0"), 16],
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("ej0"), 16],
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("ks"), 16],
                     [sym("call-void"), "rt_w1d_aead_zero_buf", sym("x"), 16],
@@ -1720,9 +1762,9 @@ def xa_air_rt_w1d_aead_poly1305():
         ]
     ]
 
-# Lazy HW capability fetch, CT tag compare, and AES-128 ECB plus AES-128/256 GCM builtin entrypoints.
+# Lazy HW capability fetch, CT tag compare, GCM dispatch, and AES-128 ECB builtin entrypoint.
 # local
-def xa_air_rt_w1d_aead_aes_builtins():
+def xa_air_rt_w1d_aead_aes_dispatch():
     return [
         [
             sym("routine"),
@@ -1866,7 +1908,13 @@ def xa_air_rt_w1d_aead_aes_builtins():
                     [sym("ret"), sym("out")]
                 ]
             ]
-        ],
+        ]
+    ]
+
+# AES-128/256-GCM seal/open shared helpers and strict-12-byte plus SP 800-38D §7.1 arbitrary-IV entrypoints.
+# local
+def xa_air_rt_w1d_aead_aes_builtins():
+    return [
         [
             sym("routine"),
             "rt_w1d_aes_gcm_seal_k",
@@ -1875,7 +1923,8 @@ def xa_air_rt_w1d_aead_aes_builtins():
                 [sym("nonce"), sym("val")],
                 [sym("aad"), sym("val")],
                 [sym("pt"), sym("val")],
-                [sym("klen"), sym("i64")]
+                [sym("klen"), sym("i64")],
+                [sym("anyiv"), sym("i64")]
             ],
             sym("->"),
             [sym("val")],
@@ -1910,92 +1959,110 @@ def xa_air_rt_w1d_aead_aes_builtins():
                     ]
                 ],
                 [
-                    sym("if"),
-                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wn"), 2]], 8], 12],
-                    [
-                        sym("progn"),
-                        [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_nonce"]],
-                        [sym("ret"), [None]]
-                    ]
-                ],
-                [
                     sym("let"),
-                    [
-                        [sym("alen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 2]], 8]],
-                        [sym("plen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wp"), 2]], 8]]
-                    ],
+                    [[sym("nlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wn"), 2]], 8]]],
                     [
                         sym("if"),
-                        [sym(">"), sym("plen"), 68719476704],
-                        [
-                            sym("progn"),
-                            [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_too_long"]],
-                            [sym("ret"), [None]]
-                        ]
-                    ],
-                    [
-                        sym("if"),
-                        [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
-                        [
-                            sym("call-void"),
-                            "rt_w1d_sb_charge",
-                            [sym("+"), 1, [sym("shr"), [sym("+"), sym("alen"), sym("plen")], 4]]
-                        ]
-                    ],
-                    [
-                        sym("let*"),
-                        [
-                            [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", [sym("+"), sym("plen"), 16]]],
-                            [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]],
-                            [sym("ctx"), sym("ptr"), [sym("alloca"), 80]]
-                        ],
-                        [
-                            sym("store"),
-                            sym("i64"),
-                            sym("ctx"),
-                            0,
-                            [sym("+"), [sym("-"), [sym("val->i64"), sym("key")], 2], 16]
-                        ],
-                        [
-                            sym("store"),
-                            sym("i64"),
-                            sym("ctx"),
-                            8,
-                            [sym("+"), [sym("-"), [sym("val->i64"), sym("nonce")], 2], 16]
-                        ],
-                        [
-                            sym("store"),
-                            sym("i64"),
-                            sym("ctx"),
-                            16,
-                            [sym("+"), [sym("-"), [sym("val->i64"), sym("aad")], 2], 16]
-                        ],
-                        [sym("store"), sym("i64"), sym("ctx"), 24, sym("alen")],
-                        [
-                            sym("store"),
-                            sym("i64"),
-                            sym("ctx"),
-                            32,
-                            [sym("+"), [sym("-"), [sym("val->i64"), sym("pt")], 2], 16]
-                        ],
-                        [sym("store"), sym("i64"), sym("ctx"), 40, sym("plen")],
-                        [sym("store"), sym("i64"), sym("ctx"), 48, sym("op")],
-                        [sym("store"), sym("i64"), sym("ctx"), 56, [sym("+"), sym("op"), sym("plen")]],
-                        [sym("store"), sym("i64"), sym("ctx"), 64, 0],
+                        [sym("=="), sym("anyiv"), 0],
                         [
                             sym("if"),
+                            [sym("!="), sym("nlen"), 12],
                             [
-                                sym("=="),
-                                [
-                                    sym("call"),
-                                    "rt_w1d_aes_gcm_dispatch",
-                                    sym("ctx"),
-                                    [sym("if"), [sym("=="), sym("klen"), 32], 14, 10]
-                                ],
-                                1
+                                sym("progn"),
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_nonce"]],
+                                [sym("ret"), [None]]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("or"), [sym("<"), sym("nlen"), 1], [sym(">"), sym("nlen"), 268435456]],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_nonce"]],
+                                [sym("ret"), [None]]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [sym("alen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 2]], 8]],
+                            [sym("plen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wp"), 2]], 8]]
+                        ],
+                        [
+                            sym("if"),
+                            [sym(">"), sym("plen"), 68719476704],
+                            [
+                                sym("progn"),
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_too_long"]],
+                                [sym("ret"), [None]]
+                            ]
+                        ],
+                        [
+                            sym("if"),
+                            [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                            [
+                                sym("call-void"),
+                                "rt_w1d_sb_charge",
+                                [sym("+"), 1, [sym("shr"), [sym("+"), sym("nlen"), [sym("+"), sym("alen"), sym("plen")]], 4]]
+                            ]
+                        ],
+                        [
+                            sym("let*"),
+                            [
+                                [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", [sym("+"), sym("plen"), 16]]],
+                                [sym("op"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]],
+                                [sym("ctx"), sym("ptr"), [sym("alloca"), 88]]
                             ],
-                            [sym("ret"), sym("out")],
-                            [sym("ret"), [None]]
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                sym("ctx"),
+                                0,
+                                [sym("+"), [sym("-"), [sym("val->i64"), sym("key")], 2], 16]
+                            ],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                sym("ctx"),
+                                8,
+                                [sym("+"), [sym("-"), [sym("val->i64"), sym("nonce")], 2], 16]
+                            ],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                sym("ctx"),
+                                16,
+                                [sym("+"), [sym("-"), [sym("val->i64"), sym("aad")], 2], 16]
+                            ],
+                            [sym("store"), sym("i64"), sym("ctx"), 24, sym("alen")],
+                            [
+                                sym("store"),
+                                sym("i64"),
+                                sym("ctx"),
+                                32,
+                                [sym("+"), [sym("-"), [sym("val->i64"), sym("pt")], 2], 16]
+                            ],
+                            [sym("store"), sym("i64"), sym("ctx"), 40, sym("plen")],
+                            [sym("store"), sym("i64"), sym("ctx"), 48, sym("op")],
+                            [sym("store"), sym("i64"), sym("ctx"), 56, [sym("+"), sym("op"), sym("plen")]],
+                            [sym("store"), sym("i64"), sym("ctx"), 64, 0],
+                            [sym("store"), sym("i64"), sym("ctx"), 80, sym("nlen")],
+                            [
+                                sym("if"),
+                                [
+                                    sym("=="),
+                                    [
+                                        sym("call"),
+                                        "rt_w1d_aes_gcm_dispatch",
+                                        sym("ctx"),
+                                        [sym("if"), [sym("=="), sym("klen"), 32], 14, 10]
+                                    ],
+                                    1
+                                ],
+                                [sym("ret"), sym("out")],
+                                [sym("ret"), [None]]
+                            ]
                         ]
                     ]
                 ]
@@ -2009,7 +2076,8 @@ def xa_air_rt_w1d_aead_aes_builtins():
                 [sym("nonce"), sym("val")],
                 [sym("aad"), sym("val")],
                 [sym("ct"), sym("val")],
-                [sym("klen"), sym("i64")]
+                [sym("klen"), sym("i64")],
+                [sym("anyiv"), sym("i64")]
             ],
             sym("->"),
             [sym("val")],
@@ -2044,92 +2112,110 @@ def xa_air_rt_w1d_aead_aes_builtins():
                     ]
                 ],
                 [
-                    sym("if"),
-                    [sym("!="), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wn"), 2]], 8], 12],
-                    [
-                        sym("progn"),
-                        [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_nonce"]],
-                        [sym("ret"), [None]]
-                    ]
-                ],
-                [
                     sym("let"),
+                    [[sym("nlen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wn"), 2]], 8]]],
                     [
-                        [sym("alen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 2]], 8]],
-                        [
-                            sym("clen0"),
-                            sym("i64"),
-                            [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wc"), 2]], 8]
-                        ]
-                    ],
-                    [sym("if"), [sym("<"), sym("clen0"), 16], [sym("ret"), [None]]],
-                    [sym("if"), [sym(">"), sym("clen0"), 68719476720], [sym("ret"), [None]]],
-                    [
-                        sym("let"),
-                        [[sym("clen"), sym("i64"), [sym("-"), sym("clen0"), 16]]],
+                        sym("if"),
+                        [sym("=="), sym("anyiv"), 0],
                         [
                             sym("if"),
-                            [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
+                            [sym("!="), sym("nlen"), 12],
                             [
-                                sym("call-void"),
-                                "rt_w1d_sb_charge",
-                                [sym("+"), 1, [sym("shr"), [sym("+"), sym("alen"), sym("clen")], 4]]
+                                sym("progn"),
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_nonce"]],
+                                [sym("ret"), [None]]
                             ]
                         ],
                         [
-                            sym("let*"),
+                            sym("if"),
+                            [sym("or"), [sym("<"), sym("nlen"), 1], [sym(">"), sym("nlen"), 268435456]],
                             [
-                                [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("clen")]],
-                                [sym("cp"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("ct")], 2], 16]],
-                                [sym("ctx"), sym("ptr"), [sym("alloca"), 80]]
-                            ],
+                                sym("progn"),
+                                [sym("call-void"), "rt_fatal_str", [sym("data"), "rt_d_aead_bad_nonce"]],
+                                [sym("ret"), [None]]
+                            ]
+                        ]
+                    ],
+                    [
+                        sym("let"),
+                        [
+                            [sym("alen"), sym("i64"), [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wa"), 2]], 8]],
                             [
-                                sym("store"),
+                                sym("clen0"),
                                 sym("i64"),
-                                sym("ctx"),
-                                0,
-                                [sym("+"), [sym("-"), [sym("val->i64"), sym("key")], 2], 16]
-                            ],
-                            [
-                                sym("store"),
-                                sym("i64"),
-                                sym("ctx"),
-                                8,
-                                [sym("+"), [sym("-"), [sym("val->i64"), sym("nonce")], 2], 16]
-                            ],
-                            [
-                                sym("store"),
-                                sym("i64"),
-                                sym("ctx"),
-                                16,
-                                [sym("+"), [sym("-"), [sym("val->i64"), sym("aad")], 2], 16]
-                            ],
-                            [sym("store"), sym("i64"), sym("ctx"), 24, sym("alen")],
-                            [sym("store"), sym("i64"), sym("ctx"), 32, sym("cp")],
-                            [sym("store"), sym("i64"), sym("ctx"), 40, sym("clen")],
-                            [
-                                sym("store"),
-                                sym("i64"),
-                                sym("ctx"),
-                                48,
-                                [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]
-                            ],
-                            [sym("store"), sym("i64"), sym("ctx"), 56, [sym("+"), sym("cp"), sym("clen")]],
-                            [sym("store"), sym("i64"), sym("ctx"), 64, 1],
+                                [sym("load"), sym("i64"), [sym("i64->ptr"), [sym("-"), sym("wc"), 2]], 8]
+                            ]
+                        ],
+                        [sym("if"), [sym("<"), sym("clen0"), 16], [sym("ret"), [None]]],
+                        [sym("if"), [sym(">"), sym("clen0"), 68719476720], [sym("ret"), [None]]],
+                        [
+                            sym("let"),
+                            [[sym("clen"), sym("i64"), [sym("-"), sym("clen0"), 16]]],
                             [
                                 sym("if"),
+                                [sym("=="), [sym("tc-load"), sym("sandbox")], 2],
                                 [
-                                    sym("=="),
-                                    [
-                                        sym("call"),
-                                        "rt_w1d_aes_gcm_dispatch",
-                                        sym("ctx"),
-                                        [sym("if"), [sym("=="), sym("klen"), 32], 14, 10]
-                                    ],
-                                    1
+                                    sym("call-void"),
+                                    "rt_w1d_sb_charge",
+                                    [sym("+"), 1, [sym("shr"), [sym("+"), sym("nlen"), [sym("+"), sym("alen"), sym("clen")]], 4]]
+                                ]
+                            ],
+                            [
+                                sym("let*"),
+                                [
+                                    [sym("out"), sym("val"), [sym("call"), "rt_str_alloc", sym("clen")]],
+                                    [sym("cp"), sym("i64"), [sym("+"), [sym("-"), [sym("val->i64"), sym("ct")], 2], 16]],
+                                    [sym("ctx"), sym("ptr"), [sym("alloca"), 88]]
                                 ],
-                                [sym("ret"), sym("out")],
-                                [sym("ret"), [None]]
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    sym("ctx"),
+                                    0,
+                                    [sym("+"), [sym("-"), [sym("val->i64"), sym("key")], 2], 16]
+                                ],
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    sym("ctx"),
+                                    8,
+                                    [sym("+"), [sym("-"), [sym("val->i64"), sym("nonce")], 2], 16]
+                                ],
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    sym("ctx"),
+                                    16,
+                                    [sym("+"), [sym("-"), [sym("val->i64"), sym("aad")], 2], 16]
+                                ],
+                                [sym("store"), sym("i64"), sym("ctx"), 24, sym("alen")],
+                                [sym("store"), sym("i64"), sym("ctx"), 32, sym("cp")],
+                                [sym("store"), sym("i64"), sym("ctx"), 40, sym("clen")],
+                                [
+                                    sym("store"),
+                                    sym("i64"),
+                                    sym("ctx"),
+                                    48,
+                                    [sym("+"), [sym("-"), [sym("val->i64"), sym("out")], 2], 16]
+                                ],
+                                [sym("store"), sym("i64"), sym("ctx"), 56, [sym("+"), sym("cp"), sym("clen")]],
+                                [sym("store"), sym("i64"), sym("ctx"), 64, 1],
+                                [sym("store"), sym("i64"), sym("ctx"), 80, sym("nlen")],
+                                [
+                                    sym("if"),
+                                    [
+                                        sym("=="),
+                                        [
+                                            sym("call"),
+                                            "rt_w1d_aes_gcm_dispatch",
+                                            sym("ctx"),
+                                            [sym("if"), [sym("=="), sym("klen"), 32], 14, 10]
+                                        ],
+                                        1
+                                    ],
+                                    [sym("ret"), sym("out")],
+                                    [sym("ret"), [None]]
+                                ]
                             ]
                         ]
                     ]
@@ -2147,7 +2233,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
             ],
             sym("->"),
             [sym("val")],
-            [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 16]
+            [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 16, 0]
         ],
         [
             sym("routine"),
@@ -2160,7 +2246,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
             ],
             sym("->"),
             [sym("val")],
-            [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 16]
+            [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 16, 0]
         ],
         [
             sym("routine"),
@@ -2173,7 +2259,7 @@ def xa_air_rt_w1d_aead_aes_builtins():
             ],
             sym("->"),
             [sym("val")],
-            [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 32]
+            [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 32, 0]
         ],
         [
             sym("routine"),
@@ -2186,7 +2272,59 @@ def xa_air_rt_w1d_aead_aes_builtins():
             ],
             sym("->"),
             [sym("val")],
-            [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 32]
+            [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 32, 0]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_aes128_gcm_seal_iv",
+            [
+                [sym("key"), sym("val")],
+                [sym("nonce"), sym("val")],
+                [sym("aad"), sym("val")],
+                [sym("pt"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 16, 1]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_aes128_gcm_open_iv",
+            [
+                [sym("key"), sym("val")],
+                [sym("nonce"), sym("val")],
+                [sym("aad"), sym("val")],
+                [sym("ct"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 16, 1]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_aes256_gcm_seal_iv",
+            [
+                [sym("key"), sym("val")],
+                [sym("nonce"), sym("val")],
+                [sym("aad"), sym("val")],
+                [sym("pt"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_aes_gcm_seal_k", sym("key"), sym("nonce"), sym("aad"), sym("pt"), 32, 1]
+        ],
+        [
+            sym("routine"),
+            "rt_b_bytes_aes256_gcm_open_iv",
+            [
+                [sym("key"), sym("val")],
+                [sym("nonce"), sym("val")],
+                [sym("aad"), sym("val")],
+                [sym("ct"), sym("val")]
+            ],
+            sym("->"),
+            [sym("val")],
+            [sym("tailcall"), "rt_w1d_aes_gcm_open_k", sym("key"), sym("nonce"), sym("aad"), sym("ct"), 32, 1]
         ]
     ]
 
@@ -8290,20 +8428,26 @@ def xa_air_rt_w1d_aead_routines():
     return xa_append_fast(
         xa_air_rt_w1d_aead_aes_sw(),
         xa_append_fast(
-            xa_air_rt_w1d_aead_gcm_sw(),
+            xa_air_rt_w1d_aead_ghash_sw(),
             xa_append_fast(
-                xa_air_rt_w1d_aead_chacha_sw(),
+                xa_air_rt_w1d_aead_gcm_sw(),
                 xa_append_fast(
-                    xa_air_rt_w1d_aead_poly1305(),
+                    xa_air_rt_w1d_aead_chacha_sw(),
                     xa_append_fast(
-                        xa_air_rt_w1d_aead_aes_builtins(),
+                        xa_air_rt_w1d_aead_poly1305(),
                         xa_append_fast(
-                            xa_air_rt_w1d_aead_cc_builtins(),
+                            xa_air_rt_w1d_aead_aes_dispatch(),
                             xa_append_fast(
-                                xa_air_rt_w1d_keccak_routines(),
+                                xa_air_rt_w1d_aead_aes_builtins(),
                                 xa_append_fast(
-                                    xa_air_rt_w1d_pq_ntt_routines(),
-                                    xa_append_fast(xa_air_rt_w1d_sha512_routines(), xa_air_rt_w1d_ecc_routines())
+                                    xa_air_rt_w1d_aead_cc_builtins(),
+                                    xa_append_fast(
+                                        xa_air_rt_w1d_keccak_routines(),
+                                        xa_append_fast(
+                                            xa_air_rt_w1d_pq_ntt_routines(),
+                                            xa_append_fast(xa_air_rt_w1d_sha512_routines(), xa_air_rt_w1d_ecc_routines())
+                                        )
+                                    )
                                 )
                             )
                         )

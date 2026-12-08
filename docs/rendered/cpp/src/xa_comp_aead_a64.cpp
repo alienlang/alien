@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 95 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 96 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -778,9 +778,44 @@ template <typename C> inline auto al_reverse(const C& xs) {
   );
 }
 
-/// Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x2..x9.
+/// Compute J0 in big-endian byte order into v9 (12-byte fast path or SP 800-38D §7.1 GHASH over arbitrary IV).
+/// Keeps x15 = ctx and v11..v15 intact; uses [sp + 240..255] scratch.
 // local
-[[nodiscard]] AlVal xa_a64ae_gcm_setup(auto acc, auto nr) {
+[[nodiscard]] AlVal xa_a64ae_gcm_j0(auto acc, auto p) {
+  const auto a0 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = acc;
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("ldr-x"), int64_t{2}, int64_t{15}, int64_t{8}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("ldr-x"), int64_t{3}, int64_t{15}, int64_t{80}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("cmp-i"), int64_t{3}, int64_t{12}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("bcond"), "ne", al_cat(p, "_j0_iv")), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("ldr-x"), int64_t{10}, int64_t{2}, int64_t{0}), _x_th_5);
+    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("ldr-w"), int64_t{11}, int64_t{2}, int64_t{8}), _x_th_6);
+    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("str-x"), int64_t{10}, int64_t{31}, int64_t{240}), _x_th_7);
+    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("str-w"), int64_t{11}, int64_t{31}, int64_t{248}), _x_th_8);
+    [[maybe_unused]] const auto _x_th_10 = al_cons(al_list(al_sym("movz"), int64_t{12}, int64_t{256}, int64_t{1}), _x_th_9);
+    [[maybe_unused]] const auto _x_th_11 = al_cons(al_list(al_sym("str-w"), int64_t{12}, int64_t{31}, int64_t{252}), _x_th_10);
+    [[maybe_unused]] const auto _x_th_12 = al_cons(al_list(al_sym("ldr-q"), int64_t{9}, int64_t{31}, int64_t{240}), _x_th_11);
+    [[maybe_unused]] const auto _x_th_13 = al_cons(al_list(al_sym("b"), al_cat(p, "_j0_done")), _x_th_12);
+    [[maybe_unused]] const auto _x_th_14 = al_cons(al_list(al_sym("lbl"), al_cat(p, "_j0_iv")), _x_th_13);
+    return al_cons(al_list(al_sym("v-movi0"), int64_t{8}), _x_th_14);
+  }();
+  const auto a1 = [&]() -> AlVal {
+    [[maybe_unused]] const auto _x_th_1 = xa_a64ae_hash_buf(a0, al_cat(p, "_iv"), int64_t{2}, int64_t{3});
+    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("str-x"), int64_t{31}, int64_t{31}, int64_t{240}), _x_th_1);
+    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("ldr-x"), int64_t{14}, int64_t{15}, int64_t{80}), _x_th_2);
+    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ubfm"), int64_t{14}, int64_t{14}, int64_t{61}, int64_t{60}), _x_th_3);
+    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("rev"), int64_t{14}, int64_t{14}), _x_th_4);
+    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("str-x"), int64_t{14}, int64_t{31}, int64_t{248}), _x_th_5);
+    return al_cons(al_list(al_sym("ldr-q"), int64_t{0}, int64_t{31}, int64_t{240}), _x_th_6);
+  }();
+  [[maybe_unused]] const auto _x_th_1 = xa_a64ae_hash1(a1);
+  [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("v-rbit"), int64_t{9}, int64_t{8}), _x_th_1);
+  return al_cons(al_list(al_sym("lbl"), al_cat(p, "_j0_done")), _x_th_2);
+}
+
+/// Emit GCM setup: G, H^1..H^4, J0, E(K, J0) at `[sp + 256]`, CTR state, increment, zero X, ctx fields in x3..x9.
+// local
+[[nodiscard]] AlVal xa_a64ae_gcm_setup(auto acc, auto nr, auto p) {
   const auto a0 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = xa_a64ae_enc1(
       [&]() -> AlVal {
@@ -814,18 +849,7 @@ template <typename C> inline auto al_reverse(const C& xs) {
     ),
     int64_t{14}
   );
-  const auto a4 = [&]() -> AlVal {
-    [[maybe_unused]] const auto _x_th_1 = a3;
-    [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("ldr-x"), int64_t{2}, int64_t{15}, int64_t{8}), _x_th_1);
-    [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("ldr-x"), int64_t{10}, int64_t{2}, int64_t{0}), _x_th_2);
-    [[maybe_unused]] const auto _x_th_4 = al_cons(al_list(al_sym("ldr-w"), int64_t{11}, int64_t{2}, int64_t{8}), _x_th_3);
-    [[maybe_unused]] const auto _x_th_5 = al_cons(al_list(al_sym("str-x"), int64_t{10}, int64_t{31}, int64_t{240}), _x_th_4);
-    [[maybe_unused]] const auto _x_th_6 = al_cons(al_list(al_sym("str-w"), int64_t{11}, int64_t{31}, int64_t{248}), _x_th_5);
-    [[maybe_unused]] const auto _x_th_7 = al_cons(al_list(al_sym("movz"), int64_t{12}, int64_t{256}, int64_t{1}), _x_th_6);
-    [[maybe_unused]] const auto _x_th_8 = al_cons(al_list(al_sym("str-w"), int64_t{12}, int64_t{31}, int64_t{252}), _x_th_7);
-    [[maybe_unused]] const auto _x_th_9 = al_cons(al_list(al_sym("ldr-q"), int64_t{9}, int64_t{31}, int64_t{240}), _x_th_8);
-    return al_cons(al_list(al_sym("v-mov"), int64_t{0}, int64_t{9}), _x_th_9);
-  }();
+  const auto a4 = al_cons(al_list(al_sym("v-mov"), int64_t{0}, int64_t{9}), xa_a64ae_gcm_j0(a3, p));
   [[maybe_unused]] const auto _x_th_1 = xa_a64ae_enc1(a4, int64_t{0}, nr);
   [[maybe_unused]] const auto _x_th_2 = al_cons(al_list(al_sym("str-q"), int64_t{0}, int64_t{31}, int64_t{256}), _x_th_1);
   [[maybe_unused]] const auto _x_th_3 = al_cons(al_list(al_sym("v-rev32"), int64_t{9}, int64_t{9}), _x_th_2);
@@ -1025,7 +1049,11 @@ template <typename C> inline auto al_reverse(const C& xs) {
 /// Flow: AAD hash; open hashes the ciphertext, verifies, then runs CTR; seal runs CTR + hash, then the tag.
 // local
 [[nodiscard]] AlVal xa_a64ae_gcm_ir(auto lbl, auto nr, auto p) {
-  const auto a0 = xa_a64ae_gcm_setup(xa_a64ae_gcm_prologue(al_list(al_list(al_sym("lbl"), lbl)), nr), nr);
+  const auto a0 = xa_a64ae_gcm_setup(
+    xa_a64ae_gcm_prologue(al_list(al_list(al_sym("lbl"), lbl)), nr),
+    nr,
+    p
+  );
   const auto a1 = al_cons(al_list(al_sym("cbz"), int64_t{9}, al_cat(p, "_ctr")), xa_a64ae_hash_buf(a0, al_cat(p, "_aad"), int64_t{3}, int64_t{4}));
   const auto a2 = [&]() -> AlVal {
     [[maybe_unused]] const auto _x_th_1 = a1;

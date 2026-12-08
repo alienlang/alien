@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 265 fns, 0 structs | 2 effectful]
+// [Alien pure view (ts) | 266 fns, 0 structs | 2 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -234,6 +234,11 @@ export function xaBeWasmTcFfiTop(): unknown {
 /** Absolute address of the c-str scratch arena top offset (TC[70080]). */
 export function xaBeWasmTcCstrTop(): unknown {
   return al_wrap((xaBeWasmTcBase() + 70080n));
+}
+
+/** Absolute address of the saved with-arena snapshot stack head (TC[70088], wasm32 fresh-arena tasks). */
+export function xaBeWasmTcArenaSave(): unknown {
+  return al_wrap((xaBeWasmTcBase() + 70088n));
 }
 
 /**
@@ -2436,12 +2441,15 @@ export function xaBeWasmFatalStubBody(lbl: unknown, n: unknown, mc: unknown): un
   return xaObjWasmUnreachable(__th_8);
 }
 
-/**
- * Unwind the with-arena depth to the i64 pushed by the reversed fragment tgt, calling rt_arena_unwind_to_depth only
- * when it differs from TC[65496].
- */
+/** Unwind any saved wasm32 fresh-arena snapshots below $ssp (TC[70088]), then unwind with-arena depth to tgt. */
 export function xaBeWasmUnwindArenaTo(tgt: unknown, mc: unknown, acc: unknown): unknown {
-  const __th_1 = acc;
+  const uw = xaBeWasmFnInfo("rt_w2p_wasm_arena_unwind", mc);
+  const a0 = (
+    (uw === null)
+      ? acc
+      : xaBeWasmAsm(acc, i32(xaBeWasmTcArenaSave()), mem(41n, 3n, 0n), i64(0n), op(82n), if_(64n), gget(xaBeWasmGSsp()), call(nth(0n, uw)), end())
+  );
+  const __th_1 = a0;
   const __th_2 = xaObjWasmI32Const(xaBeWasmTcArenaDepth(), __th_1);
   const __th_3 = xaObjWasmMem(41n, 3n, 0n, __th_2);
   const __th_4 = xaBeWasmAccAppend(tgt, __th_3);
