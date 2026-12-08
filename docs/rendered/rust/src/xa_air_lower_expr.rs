@@ -293,6 +293,7 @@ pub fn xa_air_l_eval_call_control(hd: Val, hn: Val, argc: Val, args: Val, env: V
             let bre = xa_air_l_fresh_blk("els_", tail(brt));
             let els_b = head(bre);
             let st1 = xa_air_opt_kb_sp_guard(tst, env, thn_b, tail(bre));
+            let vg = xa_vlin_sv_if_guard(tst, env, fn_sigs, st1);
             xa_air_l_eval_cond(
                 tst,
                 env,
@@ -300,7 +301,7 @@ pub fn xa_air_l_eval_call_control(hd: Val, hn: Val, argc: Val, args: Val, env: V
                 els_b,
                 true,
                 true,
-                cons(vec![sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv], kstk),
+                cons(vec![sym("if-after-test"), thn_b, els_b, thn, els, env, in_tail, want_mv, vg], kstk),
                 st1
             )
         }
@@ -949,10 +950,15 @@ pub fn xa_air_l_uniq_call_base(hn: Val, st: Val) -> Val {
 /// inside the closure body also updates in place (the closure's own ownership maps start empty).
 pub fn xa_air_l_st_inherit_uret(st: Val, st_lam: Val) -> Val {
     let ut = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 5);
-    if ut.is_none() {
+    let km = if al_truthy(&(xa_vlin_sv_notc_p(st))) {
+        xa_sb_put(" ?notc", true, HashMap::new())
+    } else {
+        None
+    };
+    if (ut.is_none() && km.is_none()) {
         st_lam
     } else {
-        xa_air_l_st_set_fbip(st_lam, vec![None, None, None, None, None, ut])
+        xa_air_l_st_set_fbip(st_lam, vec![None, None, km, None, None, ut])
     }
 }
 
@@ -2194,11 +2200,13 @@ fn xa_air_l_cont_if_after_test(vres: Val, fr: Val, rem: Val, st: Val) -> Val {
         let fenv = nth(5, vres);
         if (al_truthy(&(ht)) && al_truthy(&(hf))) {
             let st1 = xa_air_l_open_blk_mut(thn_b, None, None, st);
-            let ar = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1);
+            let ar0 = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1);
+            let ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(fr, 8), head(ar0), tail(ar0));
             xa_air_l_eval(thn, head(ar), in_tail, want_mv, cons(vec![sym("if-after-then"), els_b, els, fenv, rinfo, in_tail, want_mv], rem), tail(ar))
         } else if al_truthy(&(ht)) {
             let st1 = xa_air_l_open_blk_mut(thn_b, None, None, st);
-            let ar = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1);
+            let ar0 = xa_air_l_apply_refine(thn_b, rinfo, tenv, st1);
+            let ar = xa_vlin_sv_apply_if_guard(xa_air_l_nth_or_nil(fr, 8), head(ar0), tail(ar0));
             xa_air_l_eval(thn, head(ar), in_tail, want_mv, rem, tail(ar))
         } else if al_truthy(&(hf)) {
             let st1 = xa_air_l_open_blk_mut(els_b, None, None, st);
@@ -3508,10 +3516,14 @@ pub fn xa_air_l_s1_specs(names: Val, ptys: Val, facts: Val, acc: Val) -> Val {
 pub fn xa_air_l_s1_km_copy(v: Val, nv: Val, st: Val) -> Val {
     let km = xa_air_l_nth_or_nil(xa_air_l_st_fbip(st), 2);
     let hit = (if km.is_none() { None } else { xa_sb_get_val(v, km) });
-    xa_air_l_sacc_copy(
+    xa_vlin_sv_copy_vs(
         v,
         nv,
-        (if hit.is_none() { st } else { xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)) })
+        xa_air_l_sacc_copy(
+            v,
+            nv,
+            (if hit.is_none() { st } else { xa_air_l_st_set_fbip_at(st, 2, xa_sb_put(nv, hit, km)) })
+        )
     )
 }
 

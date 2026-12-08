@@ -3043,7 +3043,10 @@ func xaAirLCwRun(ks any, vs any, ctx any) any {
 			return xaAirLCwRun(xaAirLCwPushSeq(nth(2, fr), alHead(br), rem), alTail(vs), alTail(br))
 		} else if alEq(tag, alSym("thread")) {
 			return xaAirLCwThread(nth(1, fr), nth(2, fr), rem, vs, ctx)
-		} else if (alEq(tag, alSym("rput")) || alEq(tag, alSym("rget")) || alEq(tag, alSym("rlit"))) {
+		} else if (alEq(tag, alSym("rput")) ||
+			alEq(tag, alSym("rget")) ||
+			alEq(tag, alSym("rlit")) ||
+			alEq(tag, alSym("vop"))) {
 			r := xaRecCwStep(fr, vs, ctx)
 			return xaAirLCwRun(rem, alHead(r), alTail(r))
 		} else {
@@ -3670,11 +3673,11 @@ func xaAirLCwDroppedKst(rnames any, cg any, proofs any, acc any) any {
 		sacc := func() any { if (numberp(pl) && alEq(alHead(g), alSym("s")) && alEq(nth(1, g), alSym("struct"))) { return []any{[]any{pn, alSym("st"), alCons(nth(2, g), nth(3, g))}} }; return nil }()
 		nacc := func() any {
 			if numberp(pl) {
-				return alCons([]any{pn, 104, pl}, xaAppendFast(sacc, acc))
+				return alCons([]any{pn, alSym("vs"), alCons(104, pl)}, alCons([]any{pn, 104, pl}, xaAppendFast(sacc, acc)))
 			} else if (!(oknd == nil)) {
 				return alCons([]any{pn, alSym("opt"), oknd}, acc)
 			} else {
-				return acc
+				return xaVlinSvCwDroppedVs(pn, g, ok, acc)
 			}
 		}()
 		return xaAirLCwDroppedKst(
@@ -4856,7 +4859,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 	fnSigs := nth(0, sd)
 	defs := nth(1, sd)
 	if ((!(xaCmodTraceFn(cmod) == nil)) || alTruthy(xaCmodNoTypecheckP(cmod))) {
-		return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
+		return []any{fnSigs, xaVlinSvStripDefs(defs, cmod)}
 	} else {
 		locals := xaCmodXcmlocals(cmod)
 		exports := xaAirLCwExportSet(xaCmodXcmexports(cmod), map[any]any{})
@@ -4864,7 +4867,7 @@ func xaAirLCwApply(sd any, cmod any, tfn any) any {
 		dset := func() any { if alTruthy(xaAirLDualOnP(cmod)) { return xaAirLDualCands(defs, locals, exports, fnSigs, cmod, tfn, cands0, map[any]any{}) }; return map[any]any{} }()
 		cands := xaAirLDualMerge(mapKeys(dset), dset, cands0)
 		if ((alLen(cands) == 0) && (!(alTruthy(xaAirLCwAnyRetguardP(defs, tfn))))) {
-			return []any{fnSigs, xaAirLCwStripDefs(defs, nil)}
+			return []any{fnSigs, xaVlinSvStripDefs(defs, cmod)}
 		} else {
 			sqs := xaAirLCwSetqSets(defs, nil)
 			sr := xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, map[any]any{}))

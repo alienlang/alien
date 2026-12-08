@@ -2752,7 +2752,10 @@ function xaAirLCwRun(ks, vs, ctx) {
       return xaAirLCwRun(xaAirLCwPushSeq(nth(2n, fr), head(br), rem), tail(vs), tail(br));
     } else if (al_eq(tag, sym("thread"))) {
       return xaAirLCwThread(nth(1n, fr), nth(2n, fr), rem, vs, ctx);
-    } else if ((al_eq(tag, sym("rput")) || al_eq(tag, sym("rget")) || al_eq(tag, sym("rlit")))) {
+    } else if ((al_eq(tag, sym("rput")) ||
+      al_eq(tag, sym("rget")) ||
+      al_eq(tag, sym("rlit")) ||
+      al_eq(tag, sym("vop")))) {
       const r = xaRecCwStep(fr, vs, ctx);
       return xaAirLCwRun(rem, head(r), tail(r));
     } else {
@@ -3307,7 +3310,7 @@ function xaAirLCwDroppedKst(rnames, cg, proofs, acc) {
         ? [[pn, sym("st"), cons(nth(2n, g), nth(3n, g))]]
         : null
     );
-    const nacc = (numberp(pl) ? cons([pn, 104n, pl], xaAppendFast(sacc, acc)) : ((!(oknd === null)) ? cons([pn, sym("opt"), oknd], acc) : acc));
+    const nacc = (numberp(pl) ? cons([pn, sym("vs"), cons(104n, pl)], cons([pn, 104n, pl], xaAppendFast(sacc, acc))) : ((!(oknd === null)) ? cons([pn, sym("opt"), oknd], acc) : xaVlinSvCwDroppedVs(pn, g, ok, acc)));
     return xaAirLCwDroppedKst(tail(rnames), tail(cg), (pairp(proofs) ? tail(proofs) : null), nacc);
   }
 }
@@ -4359,7 +4362,7 @@ function xaAirLCwApply(sd, cmod, tfn) {
   const fnSigs = nth(0n, sd);
   const defs = nth(1n, sd);
   if (((!(xaCmodTraceFn(cmod) === null)) || al_truthy(xaCmodNoTypecheckP(cmod)))) {
-    return [fnSigs, xaAirLCwStripDefs(defs, null)];
+    return [fnSigs, xaVlinSvStripDefs(defs, cmod)];
   } else {
     const locals = xaCmodXcmlocals(cmod);
     const exports = xaAirLCwExportSet(xaCmodXcmexports(cmod), new Map());
@@ -4371,7 +4374,7 @@ function xaAirLCwApply(sd, cmod, tfn) {
     );
     const cands = xaAirLDualMerge(mapKeys(dset), dset, cands0);
     if (((al_len(cands) === 0n) && (!(al_truthy(xaAirLCwAnyRetguardP(defs, tfn)))))) {
-      return [fnSigs, xaAirLCwStripDefs(defs, null)];
+      return [fnSigs, xaVlinSvStripDefs(defs, cmod)];
     } else {
       const sqs = xaAirLCwSetqSets(defs, null);
       const sr = xaCwhSolve(defs, sqs, cands, fnSigs, xaCwhElig(defs, locals, exports, tfn, new Map()));
