@@ -6,6 +6,7 @@
 (module touch.inc_compile
   (import touch.fe :as fe)
   (import touch.bc_emit :as bc)
+  (import touch.proto_ids :as p)
   (import result :as res)
   (export TopForm topform-start topform-end topform-raw topform-hash inc-split-forms
           IncSession IncResult IncOk IncErr IncStats incstats-mode incstats-recompiled-fns
@@ -190,7 +191,8 @@
     (cold-one src ""))
 
   ;; Concatenate (name . source) modules in order. The newline after each module
-  ;; ends a trailing comment, so the joined forms are exactly the per-module forms.
+  ;; ends a trailing comment, so when every module splits the joined forms are
+  ;; exactly the per-module forms (cold-mods refuses any other compiling join).
   (def- join-loop ((mods (list (pair str str))) (sb !strbuf)) -> str
     (if (null mods) (strbuf-to-str sb)
       (join-loop (cdr mods) (strbuf-push-str! (strbuf-push-str! sb (cdr (car mods))) "\n"))))
@@ -207,23 +209,45 @@
   (def- push-forms ((forms (list TopForm)) (acc (list TopForm))) -> (list TopForm)
     (if (null forms) acc (push-forms (cdr forms) (cons (car forms) acc))))
 
-  ;; Split each module once, recording its hash and form range. A module that
-  ;; cannot be split leaves the form cache empty, so later edits compile cold.
+  ;; Reader slices of every module in order (empty when some module does not split),
+  ;; each module's hash and form range, and the first (name . source) that does not split.
+  (struct ModPlan
+    (forms (list TopForm))
+    (mods (pvec CachedMod))
+    (bad (? (pair str str))))
+
+  ;; Split each module once, recording its hash and form range plus the first
+  ;; module that does not split, whose presence leaves the form cache empty.
   (def- plan-mods ((mods (list (pair str str))) (pos i64) (acc (list TopForm))
-                   (out (pvec CachedMod)) (ok bool)) -> (pair (list TopForm) (pvec CachedMod))
-    (if (null mods) (cons (if ok (reverse acc) nil) out)
+                   (out (pvec CachedMod)) (bad (? (pair str str)))) -> ModPlan
+    (if (null mods) (make-modplan (if (null bad) (reverse acc) nil) out bad)
       (let* ((src (cdr (car mods)))
              (forms (inc-split-forms src))
              (n (len forms))
-             (empty (fx= (skip-trivia src 0 (len src)) (len src))))
+             (split (or (> n 0) (fx= (skip-trivia src 0 (len src)) (len src)))))
         (plan-mods (cdr mods) (+ pos n) (push-forms forms acc)
           (pvec-push out (make-cachedmod (car (car mods)) (sha256 src) pos n))
-          (and ok (or empty (> n 0)))))))
+          (if (or split (not (null bad))) bad (car mods))))))
 
-  ;; Cold-compile the joined program and seed a module-aware session.
+  ;; A module that does not end on a top-level form boundary, with its own reader diagnostic.
+  (def- boundary-err ((name str) (src str)) -> IncResult
+    (IncErr (p/AM-ERR-INVALID)
+            (cat "parse error: " name ": "
+                 (match (res/parse-lisp-result src)
+                   ((res/Err e) e)
+                   ((res/Ok _) "a top-level form crosses the module boundary")))))
+
+  ;; Cold-compile the joined program and seed a module-aware session. The frontend
+  ;; accepts only top-level list forms, so a join that compiles although a module
+  ;; does not split has a form spanning two files (an open form or string absorbing
+  ;; the next module): refuse it instead of publishing the stitched program.
   (def- cold-mods ((mods (list (pair str str))) (schema str)) -> IncResult
-    (let ((plan (plan-mods mods 0 nil (pvec-empty) t)))
-      (compile-cold (inc-join-modules mods) (car plan) (cdr plan) schema)))
+    (let* ((plan (plan-mods mods 0 nil (pvec-empty) nil))
+           (bad (modplan-bad plan))
+           (r (compile-cold (inc-join-modules mods) (modplan-forms plan) (modplan-mods plan) schema)))
+      (match r
+        ((IncErr _ _) r)
+        ((IncOk _ _ _ _) (if (null bad) r (boundary-err (car bad) (cdr bad)))))))
 
   ;; Compile an ordered list of (name . source) modules as one app.
   (def inc-compile-modules ((mods (list (pair str str)))) -> IncResult
