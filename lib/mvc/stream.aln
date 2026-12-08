@@ -226,7 +226,7 @@
     (StreamPublish (op mt/StreamOp))
     (StreamSweep (channel str) (db-watermark i64))
     (StreamRevoke (ref i64) (uid i64) (min-valid-epoch i64) (revoked-sid (? str)) (abs-exp i64)
-      (reply (pid StreamReply)))
+      (reply (? (pid StreamReply))))
     (StreamPrune (now-u i64))
     (StreamQuery (ref i64) (channel str) (sub-id i64) (reply (pid StreamReply)))
     (StreamStop)
@@ -561,6 +561,20 @@
                            (and (not (null rsid)) (ct/ct-eq (streamsub-sid sb) rsid))))))
         (revoke-matches st (cdr ks) uid min-ep rsid (if hit (cons (car ks) acc) acc)))))
 
+  ;; Registration-free liveness probe (rewritten by the ACR pass to the runtime hook; no monitor).
+  (def- (__acr_rt_pid_alive m) ((p (pid m))) -> bool !actors
+    (let ((_s (self)))
+      (if (eq p _s) t (pidp p))))
+
+  ;; One generic subscriber awaiting revocation confirmation: sub id, identity, PID, and whether SubRevoked was enqueued.
+  (struct RevWaitSub (id i64) (uid i64) (epoch i64) (sid str) (pid (pid StreamSubEvent)) (sent bool))
+
+  ;; One in-flight StreamRevoke waiting for matched generic subscribers (by sub id in unconf) and, when a live lane is
+  ;; enabled, live-lane confirmation (lane-seq = 0: no lane; -1: forward deferred in fwd; > 0: forwarded as sequence
+  ;; lane-seq, settled once lanelink-ar >= lane-seq) before sending RevokeAck.
+  (struct PendingRev (ref i64) (dl-ns i64) (reply (? (pid StreamReply))) (sub-ids (list i64)) (lane-seq i64)
+    (fwd (? StreamCmd)))
+
   ;; Send SubRevoked to each subscriber in ids (best effort) and remove it.
   (def- revoke-loop ((st BrokerSt) (ids (list i64))) -> BrokerSt (!actors !try)
     (if (null ids)
@@ -569,6 +583,97 @@
              (sb (get (chanstate-subs (chan-get st ch)) (car ids))))
         (if (not (null sb)) (safe-send (streamsub-pid sb) (SubRevoked)) nil)
         (revoke-loop (remove-sub st (car ids)) (cdr ids)))))
+
+  ;; Send SubRevoked to each subscriber in ids (best effort), remove it, and collect live waiters for confirmation.
+  (def- revoke-collect ((st BrokerSt) (ids (list i64)) (waits (list RevWaitSub))) -> (pair BrokerSt (list RevWaitSub))
+    (!actors !try)
+    (if (null ids)
+      (cons st waits)
+      (let* ((id (car ids))
+             (ch (get-or (brokerst-sub-chan st) id ""))
+             (sb (get (chanstate-subs (chan-get st ch)) id))
+             (st1 (remove-sub st id)))
+        (if (or (null sb) (not (__acr_rt_pid_alive (streamsub-pid sb))))
+          (revoke-collect st1 (cdr ids) waits)
+          (let* ((p (streamsub-pid sb))
+                 (sent (safe-send p (SubRevoked))))
+            (revoke-collect st1 (cdr ids)
+              (cons (make-revwaitsub id (streamsub-uid sb) (streamsub-epoch sb) (streamsub-sid sb) p sent) waits)))))))
+
+  ;; Filter ws dropping entries matching id (when id >= 0) or pid p (when non-nil).
+  (def- drop-wait-subs ((ws (list RevWaitSub)) (id i64) (p (? (pid StreamSubEvent))) (acc (list RevWaitSub)))
+      -> (list RevWaitSub)
+    (if (null ws) (reverse acc)
+      (let* ((w (car ws))
+             (drop (cond
+                     ((and (fx>= id 0) (not (null p))) (and (fx= (revwaitsub-id w) id) (equal (revwaitsub-pid w) p)))
+                     ((fx>= id 0) (fx= (revwaitsub-id w) id))
+                     ((not (null p)) (equal (revwaitsub-pid w) p))
+                     (t nil))))
+        (drop-wait-subs (cdr ws) id p (if drop acc (cons w acc))))))
+
+  ;; True iff an unconfirmed generic subscriber matches the revocation predicate (uid/min-ep or revoked sid).
+  (def- wait-matches-p ((w RevWaitSub) (uid i64) (min-ep i64) (rsid (? str))) -> bool
+    (or (and (fx> uid 0) (fx= (revwaitsub-uid w) uid) (fx< (revwaitsub-epoch w) min-ep))
+        (and (not (null rsid)) (ct/ct-eq (revwaitsub-sid w) rsid))))
+
+  ;; Sub ids of every unconfirmed waiter in ws matching (uid, min-ep, rsid).
+  (def- match-wait-ids ((ws (list RevWaitSub)) (uid i64) (min-ep i64) (rsid (? str)) (acc (list i64))) -> (list i64)
+    (if (null ws) (reverse acc)
+      (let ((w (car ws)))
+        (match-wait-ids (cdr ws) uid min-ep rsid
+          (if (wait-matches-p w uid min-ep rsid) (cons (revwaitsub-id w) acc) acc)))))
+
+  ;; True iff sub id is still present in unconf.
+  (def- wait-id-present-p ((id i64) (ws (list RevWaitSub))) -> bool
+    (cond ((null ws) nil) ((fx= (revwaitsub-id (car ws)) id) t) (t (wait-id-present-p id (cdr ws)))))
+
+  ;; Sub ids of ids that are still present in unconf.
+  (def- keep-active-ids ((ids (list i64)) (unconf (list RevWaitSub)) (acc (list i64))) -> (list i64)
+    (if (null ids) (reverse acc)
+      (keep-active-ids (cdr ids) unconf (if (wait-id-present-p (car ids) unconf) (cons (car ids) acc) acc))))
+
+  ;; Prepend xs onto ys.
+  (def- append-waits ((xs (list RevWaitSub)) (ys (list RevWaitSub))) -> (list RevWaitSub)
+    (if (null xs) ys (append-waits (cdr xs) (cons (car xs) ys))))
+
+  ;; Send (RevokeAck ref) when reply is present.
+  (def- safe-reply-ack ((reply (? (pid StreamReply))) (ref i64)) -> bool (!actors !try)
+    (if (null reply) t (safe-tell reply (RevokeAck ref))))
+
+  ;; Re-probe waiter liveness and retry SubRevoked for any waiter whose earlier send failed.
+  (def- probe-wait-subs ((ws (list RevWaitSub)) (acc (list RevWaitSub))) -> (list RevWaitSub) (!actors !try)
+    (if (null ws) (reverse acc)
+      (let* ((w (car ws)) (p (revwaitsub-pid w)))
+        (if (not (__acr_rt_pid_alive p))
+          (probe-wait-subs (cdr ws) acc)
+          (let ((w1 (if (revwaitsub-sent w) w (revwaitsub-with-sent w (safe-send p (SubRevoked))))))
+            (probe-wait-subs (cdr ws) (cons w1 acc)))))))
+
+  ;; Settle pending generic revocations against live unconfirmed writers unconf and lane link ln: retry any
+  ;; window-deferred live-lane forward, send RevokeAck once all generic waiters confirm and the live lane confirms its
+  ;; forwarded sequence, and drop timed-out revocations without acknowledging (fail closed; the live lane already
+  ;; received its revocation immediately on arrival).
+  (def- settle-revs ((revs (list PendingRev)) (ln (? LaneLink)) (unconf (list RevWaitSub)) (now i64)
+                     (acc (list PendingRev))) -> (pair (? LaneLink) (list PendingRev)) (!actors !try)
+    (if (null revs) (cons ln (reverse acc))
+      (let* ((pr (car revs))
+             (ws (keep-active-ids (pendingrev-sub-ids pr) unconf nil))
+             (lseq0 (pendingrev-lane-seq pr))
+             (fwd0 (pendingrev-fwd pr))
+             (ln1 (if (or (null ln) (null fwd0) (fx>= lseq0 0)) ln (fwd-revoke ln fwd0)))
+             (sent (and (not (null ln)) (not (null ln1)) (fx< lseq0 0) (not (null fwd0))
+                        (fx> (lanelink-fr ln1) (lanelink-fr ln))))
+             (lseq (if (and sent (not (null ln1))) (lanelink-fr ln1) lseq0))
+             (fwd (if sent nil fwd0))
+             (lane-done (or (fx= lseq 0) (and (fx> lseq 0) (not (null ln1)) (fx>= (lanelink-ar ln1) lseq)))))
+        (cond
+          ((and (null ws) lane-done)
+           (safe-reply-ack (pendingrev-reply pr) (pendingrev-ref pr))
+           (settle-revs (cdr revs) ln1 unconf now acc))
+          ((fx>= now (pendingrev-dl-ns pr)) (settle-revs (cdr revs) ln1 unconf now acc))
+          (t (settle-revs (cdr revs) ln1 unconf now
+               (cons (make-pendingrev (pendingrev-ref pr) (pendingrev-dl-ns pr) (pendingrev-reply pr) ws lseq fwd) acc)))))))
 
   ;; Grants without those issued to identities the ledger now revokes.
   (def- purge-revoked-grants ((st BrokerSt) (ks (list str)) (gm (map str StreamAttachGrant)))
@@ -581,13 +686,7 @@
           (purge-revoked-grants st (cdr ks) (del gm (car ks)))
           (purge-revoked-grants st (cdr ks) gm)))))
 
-  ;; Serialized revoke: record uid > 0 -> min-valid-epoch (monotonic) and rsid -> abs-exp in the ledger FIRST,
-  ;; drop outstanding grants it fences, then disconnect every matching active subscriber with SubRevoked.
-  (def- on-revoke ((st BrokerSt) (uid i64) (min-ep i64) (rsid (? str)) (abs-exp i64)) -> BrokerSt (!actors !try)
-    (let ((st2 (revoke-ledger st uid min-ep rsid abs-exp)))
-      (revoke-loop st2 (revoke-matches st2 (map-keys (brokerst-sub-chan st2)) uid min-ep rsid nil))))
-
-  ;; The ledger step of on-revoke: uid -> min-valid-epoch (monotonic) and rsid -> abs-exp, then fenced grants purged.
+  ;; The ledger step of revocation: uid -> min-valid-epoch (monotonic) and rsid -> abs-exp, then fenced grants purged.
   (def- revoke-ledger ((st BrokerSt) (uid i64) (min-ep i64) (rsid (? str)) (abs-exp i64)) -> BrokerSt
     (let* ((le (brokerst-led-ep st))
            (le1 (if (and (fx> uid 0) (fx> min-ep (get-or le uid 0))) (put le uid min-ep) le))
@@ -680,67 +779,103 @@
            (st2 (revoke-loop st1 (lv-sub-ids st1 (map-keys (brokerst-sub-chan st1)) nil))))
       (brokerst-with-chans st2 (del-lv-keys (map-keys (brokerst-chans st2)) (brokerst-chans st2)))))
 
+  ;; Probe unconfirmed waiters (when revocations are pending), settle pending revocations, and re-enter brk-loop.
+  (def- brk-step ((st BrokerSt) (ln (? LaneLink)) (revs (list PendingRev)) (unconf (list RevWaitSub))) -> bool
+    (!io !actors !try)
+    (if (null revs) (brk-loop st ln nil unconf)
+      (let* ((u1 (probe-wait-subs unconf nil))
+             (sr (settle-revs revs ln u1 (net/acr-monotonic-ns) nil)))
+        (brk-loop st (car sr) (cdr sr) u1))))
+
+  ;; Handle StreamRevoke: update generic ledger and grants, collect newly matched generic subscribers plus any
+  ;; still-live unconfirmed generic waiters matching the same identity, and immediately forward to the live lane when
+  ;; enabled (with reply = nil when generic waiters exist so the live lane revokes lv: subscribers at t = 0 while
+  ;; RevokeAck waits for both generic confirmation and the live lane's StreamLaneCounts).
+  (def- on-stream-revoke ((st BrokerSt) (ln (? LaneLink)) (revs (list PendingRev)) (unconf (list RevWaitSub))
+                          (ref i64) (uid i64) (ep i64) (rsid (? str)) (abs-exp i64) (reply (? (pid StreamReply))))
+      -> bool (!io !actors !try)
+    (let* ((st1 (revoke-ledger st uid ep rsid abs-exp))
+           (ids (revoke-matches st1 (map-keys (brokerst-sub-chan st1)) uid ep rsid nil))
+           (rw (revoke-collect st1 ids nil))
+           (st2 (car rw))
+           (u1 (append-waits (cdr rw) (probe-wait-subs unconf nil)))
+           (wids (match-wait-ids u1 uid ep rsid nil)))
+      (if (null wids)
+        (if (null ln)
+          (progn (safe-reply-ack reply ref) (brk-step st2 ln revs u1))
+          (brk-step st2 (fwd-revoke ln (StreamRevoke ref uid ep rsid abs-exp reply)) revs u1))
+        (let* ((dl (fx+ (net/acr-monotonic-ns) 450000000))
+               (cmd-ln (if (null ln) nil (StreamRevoke ref uid ep rsid abs-exp nil)))
+               (ln1 (if (or (null ln) (null cmd-ln)) ln (fwd-revoke ln cmd-ln)))
+               (sent (and (not (null ln)) (not (null ln1)) (fx> (lanelink-fr ln1) (lanelink-fr ln))))
+               (lseq (cond ((null ln) 0) ((and sent (not (null ln1))) (lanelink-fr ln1)) (t -1)))
+               (fwd0 (if (or (null ln) sent) nil cmd-ln)))
+          (brk-step st2 ln1 (cons (make-pendingrev ref dl reply wids lseq fwd0) revs) u1)))))
+
   ;; The broker mailbox loop: every command is one atomic transition of BrokerSt. ln is nil on a default broker
   ;; (every channel, lv: included, behaves exactly as without live-ns); on a live-ns broker lv: attaches and the lv:
   ;; part of every revocation go to the lane, a StreamPrune is also forwarded to it, and generic lv: mints,
-  ;; publishes and sweeps are refused or dropped. Every reply is a safe-tell, so a full or dead caller mailbox never stops it.
-  (def- brk-loop ((st BrokerSt) (ln (? LaneLink))) -> bool (!actors !try)
+  ;; publishes and sweeps are refused or dropped. Generic revocations await bounded writer confirmation (ACK, detach
+  ;; or exit) before answering RevokeAck while immediately forwarding the lv: revocation to the live lane. Every reply
+  ;; is a safe-tell, so a full or dead caller mailbox never stops it.
+  (def- brk-loop ((st BrokerSt) (ln (? LaneLink)) (revs (list PendingRev)) (unconf (list RevWaitSub))) -> bool
+    (!io !actors !try)
     (recv-match
       ((StreamMint ref g now-u reply)
        (if (and (not (null ln)) (lv-p (streamattachgrant-channel g)))
-         (progn (safe-tell reply (RepBool ref nil)) (brk-loop st ln))
+         (progn (safe-tell reply (RepBool ref nil)) (brk-step st ln revs unconf))
          (let ((r (on-mint st g now-u)))
            (safe-tell reply (RepBool ref (brkres-ok r)))
-           (brk-loop (brkres-st r) ln))))
+           (brk-step (brkres-st r) ln revs unconf))))
       ((StreamAttach ref rq spid reply)
        (if (and (not (null ln)) (lv-p (streamattachreq-channel rq)))
-         (brk-loop st (fwd-attach ln (StreamAttach ref rq spid reply) ref reply))
+         (brk-step st (fwd-attach ln (StreamAttach ref rq spid reply) ref reply) revs unconf)
          (let ((r (on-attach st rq spid)))
            (safe-tell reply (RepAttach ref (if (brkres-ok r) (res/Ok (brkres-id r)) (res/Err (brkres-msg r)))))
-           (brk-loop (brkres-st r) ln))))
-      ((StreamDetach id caller) (brk-loop (on-detach st id caller) ln))
+           (brk-step (brkres-st r) ln revs unconf))))
+      ((StreamDetach id caller) (brk-step (on-detach st id caller) ln revs (drop-wait-subs unconf id caller nil)))
+      ((StreamLiveRevokedAck id) (brk-step st ln revs (drop-wait-subs unconf id nil nil)))
       ((StreamPublish op)
-       (brk-loop (if (or (attrs-op-p op) (and (not (null ln)) (lv-p (mt/streamop-channel op)))) st (on-publish st op)) ln))
-      ((StreamSweep ch w) (brk-loop (if (and (not (null ln)) (lv-p ch)) st (on-sweep st ch w)) ln))
+       (brk-step (if (or (attrs-op-p op) (and (not (null ln)) (lv-p (mt/streamop-channel op)))) st (on-publish st op))
+         ln revs unconf))
+      ((StreamSweep ch w) (brk-step (if (and (not (null ln)) (lv-p ch)) st (on-sweep st ch w)) ln revs unconf))
       ((StreamRevoke ref uid ep rsid abs-exp reply)
-       (let ((st1 (on-revoke st uid ep rsid abs-exp)))
-         (if (null ln)
-           (progn (safe-tell reply (RevokeAck ref)) (brk-loop st1 ln))
-           (brk-loop st1 (fwd-revoke ln (StreamRevoke ref uid ep rsid abs-exp reply))))))
+       (on-stream-revoke st ln revs unconf ref uid ep rsid abs-exp reply))
       ((StreamPrune now-u)
        (if (null ln) nil (safe-tell (lanelink-lane ln) (StreamPrune now-u)))
-       (brk-loop (on-prune st now-u) ln))
+       (brk-step (on-prune st now-u) ln revs (probe-wait-subs unconf nil)))
       ((StreamQuery ref ch id reply)
        (safe-tell reply (RepInfo ref (query-info st ch id)))
-       (brk-loop st ln))
+       (brk-step st ln revs unconf))
       ((StreamEnableLive ref lane o reply)
        (if (null ln)
          (let ((st1 (purge-lv st)))
            (safe-tell lane (StreamLedgerSeed (brokerst-led-ep st1) (brokerst-led-sid st1)))
            (safe-tell reply (RepBool ref t))
-           (brk-loop st1 (make-lanelink lane (streambrokeropts-live-attach-window o) (streambrokeropts-live-revoke-window o) 0 0 0 0)))
-         (progn (safe-tell reply (RepBool ref nil)) (brk-loop st ln))))
+           (brk-step st1 (make-lanelink lane (streambrokeropts-live-attach-window o) (streambrokeropts-live-revoke-window o) 0 0 0 0) revs unconf))
+         (progn (safe-tell reply (RepBool ref nil)) (brk-step st ln revs unconf))))
       ((StreamLaneOf ref reply)
        (safe-tell reply (RepLane ref (if (null ln) nil (lanelink-lane ln))))
-       (brk-loop st ln))
+       (brk-step st ln revs unconf))
       ((StreamLaneCounts na nr)
-       (brk-loop st (if (null ln) ln (make-lanelink (lanelink-lane ln) (lanelink-att-win ln) (lanelink-rev-win ln)
-                                       (lanelink-fa ln) (max-i (lanelink-aa ln) na) (lanelink-fr ln) (max-i (lanelink-ar ln) nr)))))
+       (brk-step st (if (null ln) ln (make-lanelink (lanelink-lane ln) (lanelink-att-win ln) (lanelink-rev-win ln)
+                                       (lanelink-fa ln) (max-i (lanelink-aa ln) na) (lanelink-fr ln) (max-i (lanelink-ar ln) nr))) revs unconf))
       ((list 'down from _)
-       (brk-loop (remove-subs st (get-or (brokerst-pid-subs st) from nil)) ln))
+       (brk-step (remove-subs st (get-or (brokerst-pid-subs st) from nil)) ln revs (drop-wait-subs unconf -1 from nil)))
       ((StreamStop)
        (if (null ln) nil (safe-tell (lanelink-lane ln) (StreamStop)))
-       (stop-loop st (map-keys (brokerst-sub-chan st))))))
+       (stop-loop st (map-keys (brokerst-sub-chan st))))
+      ((:after (if (null revs) 60000 5)) (brk-step st ln revs unconf))))
 
   ;; ---------------------------------------------------------------------------
   ;; 5. Broker client API
   ;; ---------------------------------------------------------------------------
 
   ;; Start a StreamBroker with per-principal and global subscriber caps (each clamped to >= 1).
-  (def stream-broker-start ((max-per-principal i64) (max-global i64)) -> StreamBroker (!actors !try)
+  (def stream-broker-start ((max-per-principal i64) (max-global i64)) -> StreamBroker (!io !actors !try)
     (let ((mp (if (fx< max-per-principal 1) 1 max-per-principal))
           (mg (if (fx< max-global 1) 1 max-global)))
-      (spawn (lambda () (brk-loop (make-brokerst (map) (map) (map) (map) (map) (map) (map) 0 1 mp mg) nil)) nil)))
+      (spawn (lambda () (brk-loop (make-brokerst (map) (map) (map) (map) (map) (map) (map) 0 1 mp mg) nil nil nil)) nil)))
 
   ;; Register a minted grant (t iff stored; see on-mint for the refusals).
   (def stream-grant-mint ((brk StreamBroker) (g StreamAttachGrant) (now-u i64)) -> bool (!io !actors)
@@ -947,31 +1082,57 @@
     (let ((i (stream-broker-info brk channel sub-id)))
       (and (not (null i)) (streaminfo-sub-present i))))
 
-  ;; Writer loop: forwards SubOp / SubResync events as SSE frames and idles into keepalive comments (closing
-  ;; with nil once the broker no longer lists the subscriber, so the client re-grants), exiting cleanly (t) on
-  ;; SubRevoked or SubStop and with nil after detaching on any socket error.
+  ;; Zero-timeout priority check for cancellation queued behind SubOp/SubResync frames.
+  (def- sub-cancel-queued () -> sym !actors
+    (recv-match
+      ((SubRevoked) 'revoked)
+      ((SubStop) 'stop)
+      ((:after 0) 'none)))
+
+  ;; Writer exit on SubRevoked: acknowledge revocation to the broker before writing the close frame so StreamRevoke
+  ;; knows no further SubOp will start writing, then write mvc-revoked and exit.
+  (def- gen-revoked-exit ((fd i64) (brk StreamBroker) (sub-id i64)) -> bool (!io !actors)
+    (send brk (StreamLiveRevokedAck sub-id))
+    (write-ok fd (stream-revoked-sse-bytes))
+    t)
+
+  ;; Writer loop: prioritizes SubRevoked / SubStop before starting any socket write for a queued SubOp or SubResync,
+  ;; acknowledges revocation immediately to the broker, idles into keepalive comments (closing with nil once the
+  ;; broker no longer lists the subscriber), and detaches on any socket error.
   (def- sse-loop ((fd i64) (brk StreamBroker) (sub-id i64) (channel str) (db-gen i64) (ka-ms i64)) -> bool
     (!io !actors)
-    (recv-match
-      ((SubOp op)
-       (let* ((b0 (stream-op->sse-bytes op db-gen))
-              (b (if (equal b0 "") (stream-resync->sse-bytes channel (mt/streamop-seq op)) b0)))
-         (if (write-ok fd b)
-           (sse-loop fd brk sub-id channel db-gen ka-ms)
-           (progn (stream-detach brk sub-id) nil))))
-      ((SubResync m)
-       (if (write-ok fd (stream-resync->sse-bytes channel m))
-         (sse-loop fd brk sub-id channel db-gen ka-ms)
-         (progn (stream-detach brk sub-id) nil)))
-      ((SubRevoked)
-       (write-ok fd (stream-revoked-sse-bytes))
-       t)
-      ((SubStop) t)
-      ((:after ka-ms)
-       (cond
-         ((not (still-subscribed-p brk channel sub-id)) nil)
-         ((write-ok fd (stream-keepalive-bytes)) (sse-loop fd brk sub-id channel db-gen ka-ms))
-         (t (progn (stream-detach brk sub-id) nil))))))
+    (let ((c0 (sub-cancel-queued)))
+      (cond
+        ((eq c0 'revoked) (gen-revoked-exit fd brk sub-id))
+        ((eq c0 'stop) t)
+        (t
+         (recv-match
+           ((SubOp op)
+            (let ((c1 (sub-cancel-queued)))
+              (cond
+                ((eq c1 'revoked) (gen-revoked-exit fd brk sub-id))
+                ((eq c1 'stop) t)
+                (t
+                 (let* ((b0 (stream-op->sse-bytes op db-gen))
+                        (b (if (equal b0 "") (stream-resync->sse-bytes channel (mt/streamop-seq op)) b0)))
+                   (if (write-ok fd b)
+                     (sse-loop fd brk sub-id channel db-gen ka-ms)
+                     (progn (stream-detach brk sub-id) nil)))))))
+           ((SubResync m)
+            (let ((c1 (sub-cancel-queued)))
+              (cond
+                ((eq c1 'revoked) (gen-revoked-exit fd brk sub-id))
+                ((eq c1 'stop) t)
+                ((write-ok fd (stream-resync->sse-bytes channel m))
+                 (sse-loop fd brk sub-id channel db-gen ka-ms))
+                (t (progn (stream-detach brk sub-id) nil)))))
+           ((SubRevoked) (gen-revoked-exit fd brk sub-id))
+           ((SubStop) t)
+           ((:after ka-ms)
+            (cond
+              ((not (still-subscribed-p brk channel sub-id)) nil)
+              ((write-ok fd (stream-keepalive-bytes)) (sse-loop fd brk sub-id channel db-gen ka-ms))
+              (t (progn (stream-detach brk sub-id) nil)))))))))
 
   ;; Byte charge of one queued live frame: fragment bytes plus a fixed 64-byte envelope (the lane charges the same).
   (def stream-live-frame-charge ((op (? mt/StreamOp))) -> i64 (fx+ 64 (op-bytes op)))

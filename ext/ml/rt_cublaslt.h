@@ -162,6 +162,21 @@ typedef struct {
     CUevent plain_start, plain_stop;
 } RtLtStreamBufs;
 
+/* CR15-W3: per-family cold dynamic-M representatives. A family is every RtLtKey field except m and lda; bucket b
+ * holds heuristic #0 of M = 2^b (M = 1 .. 65536), so an unseen eager M reuses a resident, already launched
+ * algorithm instead of a synchronous cuBLASLt heuristic query (and its lazy kernel load) on the dispatch path. */
+#define RT_LT_FAM_BUCKETS 17
+#define RT_LT_FAM_CACHE 32
+/* Representative kernels are first-launched on the current operands only up to this many FMAs. */
+#define RT_LT_FAM_WARM_MAX_FMA (UINT64_C(8) * 1024 * 1024 * 1024)
+
+typedef struct {
+    RtLtKey key;
+    uint64_t used; /* LRU clock; 0 = free slot */
+    uint32_t have, tried; /* bucket bits with an algorithm / already queried */
+    RtLtAlgo algo[RT_LT_FAM_BUCKETS];
+} RtLtFamily;
+
 struct RtCublasLt {
     void *lib;
     RtLtHandle handle;
@@ -195,6 +210,8 @@ struct RtCublasLt {
     uint64_t clock, plain_clock;
     RtLtEntry entries[RT_LT_CACHE_SIZE], plain_entries[RT_LT_PLAIN_CACHE_SIZE];
     int n_plain_entries;
+    RtLtFamily fam[RT_LT_FAM_CACHE];
+    uint64_t fam_clock;
     cublasStatus_t (*create)(RtLtHandle *);
     cublasStatus_t (*destroy)(RtLtHandle);
     cublasStatus_t (*op_create)(RtLtOp *, cublasComputeType_t, cudaDataType_t);
@@ -2503,6 +2520,12 @@ static int rt_lt_silu_gemm_launch(RtState *st, RtLtKey key, int tile, unsigned i
 
 /* CR11-W1 begin: zero-stall routes (symbolic GEMM kernels and bucketed cuBLASLt algorithm reuse). */
 
+/* True when two completed keys belong to one family (every field but m and lda). */
+static bool rt_lt_family_match(RtLtKey o, RtLtKey key) {
+    return o.n == key.n && o.k == key.k && o.ta == key.ta && o.tb == key.tb && o.ldb == key.ldb &&
+           o.ldc == key.ldc && o.dtype == key.dtype && o.ep == key.ep && o.tf32 == key.tf32 && o.acc == key.acc;
+}
+
 /* Ceil(log2(m)): the M bucket of the no-stall algorithm cache. */
 static int rt_lt_m_bucket(int m) {
     int b = 0;
@@ -2532,10 +2555,7 @@ static RtLtEntry *rt_lt_bucket_sibling(struct RtCublasLt *lt, RtLtKey key) {
     for (int i = 0; i < RT_LT_CACHE_SIZE; ++i) {
         RtLtEntry *e = &lt->entries[i];
         RtLtKey o = e->key;
-        if (!e->used || !e->op || e->transpose_input || o.n != key.n || o.k != key.k || o.ta != key.ta ||
-            o.tb != key.tb || o.ldb != key.ldb || o.ldc != key.ldc || o.dtype != key.dtype || o.ep != key.ep ||
-            o.tf32 != key.tf32 || o.acc != key.acc)
-            continue;
+        if (!e->used || !e->op || e->transpose_input || !rt_lt_family_match(o, key)) continue;
         int dlt = rt_lt_m_bucket(o.m) - bm, score = dlt < 0 ? 1 - 2 * dlt : 2 * dlt;
         if (score < best_score) {
             best = e;
@@ -2587,6 +2607,196 @@ static bool rt_lt_bucket_build(RtState *st, RtLtKey key, RtSlot *bias) {
     oldest->used = ++lt->clock;
     return true;
 }
+
+/* CR15-W3 begin: default-on cold dynamic-M bucket representatives (see RtLtFamily). */
+
+/* Case-insensitive ASCII equality against a lowercase literal (strict C11, no strcasecmp). */
+static bool rt_lt_eq_ci(const char *s, const char *lit) {
+    while (*s && *lit) {
+        unsigned char c = (unsigned char)*s++;
+        if (c >= 'A' && c <= 'Z') c = (unsigned char)(c - 'A' + 'a');
+        if (c != (unsigned char)*lit++) return false;
+    }
+    return *s == '\0' && *lit == '\0';
+}
+
+/* ALIEN_ML_LT_COLD_BUCKETS: unset / 1 serves unseen eager forward shapes from their family's bucket
+ * representatives; 0 / false / off (case-insensitive) restores per-shape synchronous heuristic queries. */
+static bool rt_lt_cold_buckets_enabled(void) {
+    const char *e = getenv("ALIEN_ML_LT_COLD_BUCKETS");
+    return !(e && (rt_lt_eq_ci(e, "0") || rt_lt_eq_ci(e, "false") || rt_lt_eq_ci(e, "off")));
+}
+
+/* The family slot of key, created (evicting the least recently used slot) when absent. */
+static RtLtFamily *rt_lt_family_get(struct RtCublasLt *lt, RtLtKey key) {
+    RtLtFamily *victim = &lt->fam[0];
+    for (int i = 0; i < RT_LT_FAM_CACHE; ++i) {
+        RtLtFamily *f = &lt->fam[i];
+        if (f->used && rt_lt_family_match(f->key, key)) {
+            f->used = ++lt->fam_clock;
+            return f;
+        }
+        if (f->used < victim->used) victim = f;
+    }
+    memset(victim, 0, sizeof(*victim));
+    victim->key = key;
+    victim->used = ++lt->fam_clock;
+    return victim;
+}
+
+/* Queries heuristic #0 of every not yet queried representative M = 2^b with temporary host-only descriptors.
+ * Returns the bucket bits that gained an algorithm. */
+static uint32_t rt_lt_family_fill(struct RtCublasLt *lt, RtLtFamily *f, RtLtKey key, RtSlot *bias) {
+    uint32_t got = 0;
+    int req = rt_lt_key_16bit(key) && rt_gemm_fp32_reduction() ? 4 : 1;
+    for (int b = 0; b < RT_LT_FAM_BUCKETS; ++b) {
+        uint32_t bit = UINT32_C(1) << b;
+        if (f->tried & bit) continue;
+        f->tried |= bit;
+        RtLtKey rk = key;
+        rk.m = 1 << b;
+        rk.lda = key.ta ? rk.m : key.k;
+        RtLtEntry tmp = {.key = rk};
+        RtLtHeuristic h[4];
+        int count = 0;
+        memset(h, 0, sizeof(h));
+        if (rt_lt_entry_descs(lt, &tmp, rk, bias, NULL, 0) == CUBLAS_STATUS_SUCCESS &&
+            rt_lt_heuristics(lt, &tmp, h, req, &count) == CUBLAS_STATUS_SUCCESS) {
+            for (int i = 0; i < count && i < 4; ++i) {
+                if (h[i].state == CUBLAS_STATUS_SUCCESS && h[i].workspace_size <= RT_LT_WORKSPACE_BYTES) {
+                    f->algo[b] = h[i].algo;
+                    f->have |= bit;
+                    got |= bit;
+                    break;
+                }
+            }
+        }
+        rt_lt_entry_destroy(lt, &tmp);
+    }
+    return got;
+}
+
+/* True when algo is valid for e's descriptors within the workspace cap; *ws receives its workspace size. */
+static bool rt_lt_algo_fits(struct RtCublasLt *lt, const RtLtEntry *e, const RtLtAlgo *algo, size_t *ws) {
+    RtLtHeuristic res;
+    memset(&res, 0, sizeof(res));
+    if (lt->algo_check(lt->handle, e->op, e->first, e->second, e->out, e->out, algo, &res) != CUBLAS_STATUS_SUCCESS ||
+        res.state != CUBLAS_STATUS_SUCCESS || res.workspace_size > RT_LT_WORKSPACE_BYTES)
+        return false;
+    *ws = res.workspace_size;
+    return true;
+}
+
+/* Builds cache slot e for key from the nearest representative cublasLtMatmulAlgoCheck accepts (same bucket,
+ * then larger before smaller), plus a workspace-free representative for capture. Host-only; false on no match. */
+static bool rt_lt_family_derive(struct RtCublasLt *lt, const RtLtFamily *f, RtLtEntry *e, RtLtKey key, RtSlot *bias) {
+    int bm = rt_lt_m_bucket(key.m);
+    if (bm >= RT_LT_FAM_BUCKETS) bm = RT_LT_FAM_BUCKETS - 1;
+    RtLtEntry fresh = {.key = key};
+    bool found = false;
+    if (rt_lt_entry_descs(lt, &fresh, key, bias, NULL, 0) == CUBLAS_STATUS_SUCCESS) {
+        for (int d = 0; d < RT_LT_FAM_BUCKETS && !found; ++d) {
+            for (int s = 0; s < 2 && !found; ++s) {
+                int b = s ? bm - d : bm + d;
+                if ((s && d == 0) || b < 0 || b >= RT_LT_FAM_BUCKETS || !(f->have & (UINT32_C(1) << b))) continue;
+                found = rt_lt_algo_fits(lt, &fresh, &f->algo[b], &fresh.workspace_size);
+                if (found) fresh.algo = f->algo[b];
+            }
+        }
+    }
+    for (int b = 0; found && fresh.workspace_size && b < RT_LT_FAM_BUCKETS && !fresh.has_no_workspace_algo; ++b) {
+        size_t ws = 1;
+        if ((f->have & (UINT32_C(1) << b)) && rt_lt_algo_fits(lt, &fresh, &f->algo[b], &ws) && ws == 0) {
+            fresh.no_workspace_algo = f->algo[b];
+            fresh.has_no_workspace_algo = true;
+        }
+    }
+    if (!found) {
+        rt_lt_entry_destroy(lt, &fresh);
+        return false;
+    }
+    fresh.hot_calls = 1;
+    rt_lt_entry_destroy(lt, e);
+    *e = fresh;
+    return true;
+}
+
+/* First-launches each distinct representative gained by a fill on the current operands, so lazy kernel
+ * loading happens on this already synchronous call, not on a later unseen M. When M * N * K exceeds
+ * RT_LT_FAM_WARM_MAX_FMA, temporary descriptors sized to M_warm = min(M, max(1, MAX_FMA / (N * K))) rows
+ * of the same buffers keep warming within both the buffer bounds and the FMA budget. D is overwritten by
+ * the real GEMM afterwards (beta = 0, forward epilogue, no C input). Not counted as cuBLAS calls. */
+static void rt_lt_family_warm(RtState *st, const RtLtStreamBufs *bufs, RtLtFamily *f, uint32_t got,
+                              const RtLtEntry *e, const RtSlot *a, const RtSlot *b, RtSlot *d, RtSlot *bias) {
+    struct RtCublasLt *lt = st->cublaslt;
+    uint64_t nk = (uint64_t)e->key.n * (uint64_t)e->key.k;
+    uint64_t m_cap = nk ? RT_LT_FAM_WARM_MAX_FMA / nk : 1u;
+    if (m_cap < 1u) m_cap = 1u;
+    int m_warm = (uint64_t)e->key.m > m_cap ? (int)m_cap : e->key.m;
+    RtLtEntry tmp = {0};
+    const RtLtEntry *warm_e = e;
+    if (m_warm < e->key.m) {
+        RtLtKey wk = e->key;
+        wk.m = m_warm;
+        tmp.key = wk;
+        if (rt_lt_entry_descs(lt, &tmp, wk, bias, NULL, 0) != CUBLAS_STATUS_SUCCESS) {
+            rt_lt_entry_destroy(lt, &tmp);
+            return;
+        }
+        warm_e = &tmp;
+    } else if (rt_lt_bind_aux(lt, e->op, bias, NULL) != CUBLAS_STATUS_SUCCESS) {
+        return;
+    }
+    void *out = (void *)(uintptr_t)d->dev_ptr;
+    const void *first = (const void *)(uintptr_t)b->dev_ptr;
+    for (int i = 0; i < RT_LT_FAM_BUCKETS; ++i) {
+        bool dup = !(got & (UINT32_C(1) << i)) || memcmp(&f->algo[i], &e->algo, sizeof(e->algo)) == 0;
+        for (int j = 0; j < i && !dup; ++j)
+            dup = (got & (UINT32_C(1) << j)) && memcmp(&f->algo[j], &f->algo[i], sizeof(f->algo[i])) == 0;
+        size_t ws = 0;
+        if (!dup && rt_lt_algo_fits(lt, warm_e, &f->algo[i], &ws)) {
+            if (rt_lt_matmul_ex(st, bufs, warm_e, first, a, out, out, 0.0f, &f->algo[i], ws) !=
+                CUBLAS_STATUS_SUCCESS) {
+                uint32_t rem = got & (~UINT32_C(0) << i);
+                f->have &= ~rem;
+                f->tried &= ~rem;
+                break;
+            }
+        }
+    }
+    if (warm_e == &tmp) rt_lt_entry_destroy(lt, &tmp);
+}
+
+/* Cold path of an unseen eager forward shape in the default mode (no symbolic route, no no-stall cache, no
+ * immediate tuning, outside capture): the first shape of a family fills its representatives (one counted
+ * synchronous stall) and first-launches them; every later unseen M derives its entry host-only (a bucket hit).
+ * The derived entry stays heuristic-grade, so RT_LT_HOT_WINDOW still autotunes it once it turns hot.
+ * Returns the new cache entry, or NULL to take the heuristic path. */
+static RtLtEntry *rt_lt_cold_bucket_entry(RtState *st, const RtLtStreamBufs *bufs, RtLtKey key, RtSlot *a, RtSlot *b,
+                                         RtSlot *d, RtSlot *bias) {
+    struct RtCublasLt *lt = st->cublaslt;
+    if (!lt || !lt->handle || !lt->algo_check || !bufs || st->cu.is_capturing || key.acc ||
+        !rt_lt_ep_forward(key.ep) || rt_sym_gemm_no_stall_cache(st) || !rt_lt_cold_buckets_enabled())
+        return NULL;
+    uint64_t t0 = rt_sym_now_ns();
+    key = rt_lt_packed_defaults(key);
+    RtLtFamily *f = rt_lt_family_get(lt, key);
+    uint32_t all = (UINT32_C(1) << RT_LT_FAM_BUCKETS) - 1u;
+    bool filled = (f->tried & all) != all;
+    uint32_t got = filled ? rt_lt_family_fill(lt, f, key, bias) : 0u;
+    RtLtEntry *slot = NULL;
+    if (rt_lt_cache_lookup(lt, key, &slot) || !slot || !f->have || !rt_lt_family_derive(lt, f, slot, key, bias))
+        return NULL;
+    slot->used = ++lt->clock;
+    if (got) rt_lt_family_warm(st, bufs, f, got, slot, a, b, d, bias);
+    lt->sym.lt_cache_misses++;
+    if (filled)
+        rt_sym_gemm_note_stall(&lt->sym, t0);
+    else
+        lt->sym.lt_bucket_hits++;
+    return slot;
+}
+/* CR15-W3 end */
 
 /* Zero-stall route of rt_cublaslt_exec (key validated and completed). ALIEN_ML_SYM_GEMM=1 runs every
  * eligible shape on the symbolic kernels; auto, and ALIEN_ML_LT_NO_STALL_CACHE alone, keep warm cuBLASLt
@@ -2863,13 +3073,16 @@ static int rt_cublaslt_exec_ex(RtState *st, RtLtKey key, bool prepare, RtSlot *a
     if (!hit) {
         uint64_t t0 = rt_sym_now_ns();
         const RtSlot *heur_only = rt_lt_should_tune_now(st, prepare) ? NULL : d;
-        if (!rt_lt_entry_prepare_acc(st, bufs, oldest, key, a, b, c_in, heur_only, bias, aux, aux_ld, errcode, errbuf, errsz))
-            return -1;
-        hit = oldest;
-        if (!hit->tune_done) hit->hot_calls = 1;
-        if (!prepare) {
-            lt->sym.lt_cache_misses++;
-            rt_sym_gemm_note_stall(&lt->sym, t0);
+        if (!(heur_only && !prepare && (hit = rt_lt_cold_bucket_entry(st, bufs, key, a, b, d, bias)) != NULL)) {
+            if (!rt_lt_entry_prepare_acc(st, bufs, oldest, key, a, b, c_in, heur_only, bias, aux, aux_ld, errcode,
+                                         errbuf, errsz))
+                return -1;
+            hit = oldest;
+            if (!hit->tune_done) hit->hot_calls = 1;
+            if (!prepare) {
+                lt->sym.lt_cache_misses++;
+                rt_sym_gemm_note_stall(&lt->sym, t0);
+            }
         }
     } else if (!rt_lt_maybe_tune_hot(st, bufs, hit, prepare, a, b, c_in, bias, aux, errcode, errbuf, errsz)) {
         return -1;

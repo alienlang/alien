@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 183 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 184 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -232,11 +232,16 @@ function xaTypF64TestVars(stk, env, funs, mset, acc) {
  * or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
  * `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
  * A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
- * narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+ * narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`. A newtype is read through
+ * its erased base (`xa-typ-pred-refine-nt`).
  */
 function xaTypPredRefineOne(tp, tgt) {
   if ((al_truthy(xaSymLitP(tgt)) || (pairp(tgt) && al_eq(head(tgt), sym("sym-not"))))) {
     return xaSymMonoRefine(tp, tgt);
+  } else if (al_truthy(xaNtCodeP(tp))) {
+    return xaTypPredRefineNt(tp, tgt);
+  } else if ((al_truthy(xaTypIsOptP(tp)) && al_truthy(xaNtCodeP(xaTypOptInner(tp))))) {
+    return xaTypPredRefineNt(xaTypOptInner(tp), tgt);
   } else if (al_equal(tgt, "f64")) {
     if ((al_equal(tp, 1n) ||
       (stringp(tp) &&
@@ -266,6 +271,32 @@ function xaTypPredRefineOne(tp, tgt) {
       return 1n;
     } else if (al_truthy(xaStrIn(tp, "int", "num", "opt:int", "opt:num", "any", "__err__"))) {
       return 1n;
+    } else {
+      return sym("dead");
+    }
+  }
+}
+
+/**
+ * Refined mono descriptor of a newtype local (nominal code `c`, a nullable one without its `opt:`) once a scalar
+ * predicate proving `tgt` holds: the newtype is erased to its base, so `(fixnump uid)` holds for every `UserId`. It
+ * stays itself (never the bare scalar, which would drop its identity) when its representation class
+ * (`xa-nt-code-cls`: `f` for `f64`, `i` for `i64`, `o` for any other base) may pass the test, and the path is dead
+ * only when the class cannot.
+ */
+function xaTypPredRefineNt(c, tgt) {
+  const cls = xaNtCodeCls(c);
+  if (al_equal(cls, "o")) {
+    return c;
+  } else if (al_equal(tgt, "f64")) {
+    if (al_equal(cls, "f")) {
+      return c;
+    } else {
+      return sym("dead");
+    }
+  } else {
+    if (al_equal(cls, "i")) {
+      return c;
     } else {
       return sym("dead");
     }

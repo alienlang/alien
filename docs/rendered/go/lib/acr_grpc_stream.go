@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 117 fns, 21 structs | 69 effectful]
+// [Alien pure view (go) | 118 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 package acr_grpc_stream
 
@@ -1257,6 +1257,7 @@ type GcStream struct {
 	Unacked int64
 	HeadersDone bool
 	HttpStatus int64
+	Interim int64
 	Headers map[string]string
 	Trailers map[string]string
 	InBuf GrpcInput
@@ -1271,8 +1272,8 @@ type GcStream struct {
 	FinishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }
 }
 
-func makeGcstream(sendWin int64, out MsgQueue, outOff int64, outBytes int64, localClosing bool, localClosed bool, recvWin int64, unacked int64, headersDone bool, httpStatus int64, headers map[string]string, trailers map[string]string, inBuf GrpcInput, inMsgs MsgQueue, done bool, status int64, message string, deadline int64, sendWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, closeWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, recvWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, finishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }) GcStream {
-	return GcStream{SendWin: sendWin, Out: out, OutOff: outOff, OutBytes: outBytes, LocalClosing: localClosing, LocalClosed: localClosed, RecvWin: recvWin, Unacked: unacked, HeadersDone: headersDone, HttpStatus: httpStatus, Headers: headers, Trailers: trailers, InBuf: inBuf, InMsgs: inMsgs, Done: done, Status: status, Message: message, Deadline: deadline, SendWaiter: sendWaiter, CloseWaiter: closeWaiter, RecvWaiter: recvWaiter, FinishWaiter: finishWaiter}
+func makeGcstream(sendWin int64, out MsgQueue, outOff int64, outBytes int64, localClosing bool, localClosed bool, recvWin int64, unacked int64, headersDone bool, httpStatus int64, interim int64, headers map[string]string, trailers map[string]string, inBuf GrpcInput, inMsgs MsgQueue, done bool, status int64, message string, deadline int64, sendWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, closeWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, recvWaiter *struct{ Head AlPid[GcReply]; Tail int64 }, finishWaiter *struct{ Head AlPid[GcReply]; Tail int64 }) GcStream {
+	return GcStream{SendWin: sendWin, Out: out, OutOff: outOff, OutBytes: outBytes, LocalClosing: localClosing, LocalClosed: localClosed, RecvWin: recvWin, Unacked: unacked, HeadersDone: headersDone, HttpStatus: httpStatus, Interim: interim, Headers: headers, Trailers: trailers, InBuf: inBuf, InMsgs: inMsgs, Done: done, Status: status, Message: message, Deadline: deadline, SendWaiter: sendWaiter, CloseWaiter: closeWaiter, RecvWaiter: recvWaiter, FinishWaiter: finishWaiter}
 }
 
 // Complete state of a streaming client connection coordinator.
@@ -1294,13 +1295,15 @@ type GcConn struct {
 	PeerMaxFrame int64
 	PeerMaxStreams int64
 	GoawayIn bool
+	GotSettings bool
+	CtlRecv int64
 	MaxRecv int64
 	MaxSend int64
 	Wbuf []string
 }
 
-func makeGcconn(tr h2.H2transport, scheme string, authority string, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GcStream, nextSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, peerMaxStreams int64, goawayIn bool, maxRecv int64, maxSend int64, wbuf []string) GcConn {
-	return GcConn{Tr: tr, Scheme: scheme, Authority: authority, Dec: dec, Enc: enc, Streams: streams, NextSid: nextSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, PeerMaxStreams: peerMaxStreams, GoawayIn: goawayIn, MaxRecv: maxRecv, MaxSend: maxSend, Wbuf: wbuf}
+func makeGcconn(tr h2.H2transport, scheme string, authority string, dec h2.Hpackctx, enc h2.Hpackctx, streams map[int64]GcStream, nextSid int64, contSid int64, contChunks []string, contEs bool, connRecvWin int64, connUnacked int64, connSendWin int64, peerInitWin int64, peerMaxFrame int64, peerMaxStreams int64, goawayIn bool, gotSettings bool, ctlRecv int64, maxRecv int64, maxSend int64, wbuf []string) GcConn {
+	return GcConn{Tr: tr, Scheme: scheme, Authority: authority, Dec: dec, Enc: enc, Streams: streams, NextSid: nextSid, ContSid: contSid, ContChunks: contChunks, ContEs: contEs, ConnRecvWin: connRecvWin, ConnUnacked: connUnacked, ConnSendWin: connSendWin, PeerInitWin: peerInitWin, PeerMaxFrame: peerMaxFrame, PeerMaxStreams: peerMaxStreams, GoawayIn: goawayIn, GotSettings: gotSettings, CtlRecv: ctlRecv, MaxRecv: maxRecv, MaxSend: maxSend, Wbuf: wbuf}
 }
 
 // Result of one outbound DATA drain pass on the streaming client.
@@ -1636,6 +1639,7 @@ func gcOnOpen(st GcConn, path string, md map[string]string, timeoutMs int64, rep
 			0,
 			nil,
 			0,
+			0,
 			map[any]any{},
 			map[any]any{},
 			grpcInputEmpty(),
@@ -1861,14 +1865,27 @@ func gcResolveStatus(httpStatus int64, hdrs map[string]string, trl map[string]st
 	}
 }
 
-// Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams.
+// Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+// and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
 // local
 // !caps: (!io !actors !try)
 func gcFatal(st GcConn, code int64, detail string) *GcConn {
 	st1 := gcPush(st, h2.acrH2FrameGoaway(0, code, detail))
 	gcFlush(st1)
-	gcShutdown(st1, detail)
+	gcClosedLoop(gcShutdown(st1, detail))
 	return nil
+}
+
+// Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames.
+// local
+// !caps: (!io !actors !try)
+func gcCtlReserve(st GcConn) *GcConn {
+	nrecv := alWrap((gcconnCtlRecv(st) + 1))
+	if (nrecv > h2.acrH2MaxCtlFrames()) {
+		return gcFatal(st, 11, "control frame flood")
+	} else {
+		return gcconnWithCtlRecv(st, nrecv)
+	}
 }
 
 // Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
@@ -1891,16 +1908,24 @@ func gcFinishHeaders(st GcConn, sid int64, block string, es bool) *GcConn {
 				hst := alHead(pr)
 				hdrs := gc.mdDecode(alTail(pr))
 				if ((hst >= 100) && (hst < 200)) {
-					if alTruthy(es) {
+					if (alTruthy(es) || (hst == 101)) {
 						return gcCompleteStream(
 							gcPush(st1, h2.acrH2FrameRstStream(sid, 1)),
 							sid,
 							13,
-							"END_STREAM on informational response",
+							"invalid informational response",
+							map[any]any{},
+						)
+					} else if (gcstreamInterim(s) >= 8) {
+						return gcCompleteStream(
+							gcPush(st1, h2.acrH2FrameRstStream(sid, 11)),
+							sid,
+							13,
+							"too many interim responses",
 							map[any]any{},
 						)
 					} else {
-						return st1
+						return gcPut(st1, sid, gcstreamWithInterim(s, alWrap((gcstreamInterim(s) + 1))))
 					}
 				} else if alTruthy(es) {
 					stMsg := gcResolveStatus(hst, hdrs, map[any]any{}, true)
@@ -2178,6 +2203,8 @@ func gcOnFrame(st GcConn, frame h2.H2frame) *GcConn {
 				)
 			}
 		}
+	} else if ((!alTruthy(gcconnGotSettings(st))) && (!((ftype == 4) && ((flags & 1) == 0)))) {
+		return gcFatal(st, 1, "first server frame must be SETTINGS")
 	} else if (ftype == 0) {
 		return gcOnData(st, frame)
 	} else if (ftype == 1) {
@@ -2213,17 +2240,29 @@ func gcOnFrame(st GcConn, frame h2.H2frame) *GcConn {
 			return st
 		} else {
 			r := gcSettingsLoop(st, payload, 0)
-			if (alHead(r) == 0) {
-				return gcDrain(gcPush(alTail(r), h2.acrH2FrameSettingsAck()))
-			} else {
+			if (!(alHead(r) == 0)) {
 				return gcFatal(st, alHead(r), "invalid SETTINGS")
+			} else {
+				st1 := gcCtlReserve(gcconnWithGotSettings(alTail(r), true))
+				if (st1 == nil) {
+					return nil
+				} else {
+					return gcDrain(gcPush(st1, h2.acrH2FrameSettingsAck()))
+				}
 			}
 		}
+	} else if (ftype == 5) {
+		return gcFatal(st, 1, "PUSH_PROMISE received with ENABLE_PUSH=0")
 	} else if (ftype == 6) {
-		if ((flags & 1) == 0) {
-			return gcPush(st, h2.acrH2FramePing(payload, true))
-		} else {
+		if (!((flags & 1) == 0)) {
 			return st
+		} else {
+			st1 := gcCtlReserve(st)
+			if (st1 == nil) {
+				return nil
+			} else {
+				return gcPush(st1, h2.acrH2FramePing(payload, true))
+			}
 		}
 	} else if (ftype == 7) {
 		lsid := (gc.rdU32(payload, 0) & 2147483647)
@@ -2619,6 +2658,8 @@ func gcStartConn(tr h2.H2transport, ctl *AlPid[gt.Grpctlsctl], scheme string, au
 					16384,
 					100,
 					nil,
+					nil,
+					0,
 					mr,
 					ms,
 					nil,

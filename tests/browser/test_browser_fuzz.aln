@@ -1,4 +1,4 @@
-;;; tests/browser/test_browser_fuzz.aln -- Deterministic 5,500,000-trial hostile & differential fuzz gate:
+;;; tests/browser/test_browser_fuzz.aln -- Deterministic 6,000,000-trial hostile & differential fuzz gate:
 ;;;   - 250,000 hostile crash-freedom trials across 7 surfaces (.aml, .amlb, sec_url, bipc, css, html5, js_vm)
 ;;;   - 50,000 .aml <-> .amlb canonical round-trip & security-audit parity differential trials
 ;;;   - 100,000 AMLV1 static verifier vs runtime interpreter differential trials (zero stack traps, exact rollback)
@@ -23,6 +23,8 @@
 ;;;     and u-aligned HiDPI strip-scroll + AMLV1 rollback invariants!
 ;;;   - 500,000 V9 trials: Brotli bomb/ratio/window caps, external CSS & image subresource budgets, 4096x4096 image
 ;;;     dim overflow boundaries, javascript:/file:/data: form URL scheme-lock, multi-tab slot OOB, and differential HTML/CSS/URL!
+;;;   - 500,000 V10 trials: Zstd bomb/window/seq ratios, AOSN1 zone/metadata/SSRF, AOSD1 tab sub-surface c_in_mask/quarantine,
+;;;     Audio PCM rate/channel/frame bounds, PDF page/byte caps, localStorage origin/quota, plus hostile Zstd/WAV/PDF byte fuzzing!
 ;;; Compile & run: build/alien --lib-dir lib -O2 --file tests/browser/test_browser_fuzz.aln --bin ...
 
 (import result :as res)
@@ -43,6 +45,7 @@
 (import browser.legacy_html :as lh)
 (import browser.net_cache :as nc)
 (import browser.pdf_view :as pv)
+(import browser.web_v10 :as w10)
 (import browser.csp :as csp)
 (import browser.a11y :as a11y)
 (import browser.reader :as rdr)
@@ -1202,6 +1205,152 @@
         (fuzz-v9-loop (fx+ i 1) n r2 su-a pol lims)
         (cons (fx+ 5000000 (fx+ i 1)) r2)))))
 
+;; Pure bounded little-endian u16 reader for hostile WAV byte fuzzing.
+(def- fuzz-le-u16 ((s str) (off i64)) -> i64
+  (fx+ (byte s off) (fxshl (byte s (fx+ off 1)) 8)))
+
+;; Pure bounded little-endian u32 reader for hostile WAV byte fuzzing.
+(def- fuzz-le-u32 ((s str) (off i64)) -> i64
+  (fx+ (fuzz-le-u16 s off) (fxshl (fuzz-le-u16 s (fx+ off 2)) 16)))
+
+;; Validate a hostile WAV byte buffer through sec-audio-pcm-ok without crashing.
+(def- fuzz-wav-bytes-safe? ((raw str)) -> bool
+  (let ((j (w10/web-decode-audio-wav-json raw)))
+    (and (fx> (len j) 2)
+         (or (fx>= (string-find j "\"ok\":false" 0) 0)
+             (and (fx>= (string-find j "\"ok\":true" 0) 0)
+                  (match (w10/web-decode-audio-wav-pcm raw)
+                    ((res/Ok pcm) (fx>= (len pcm) 0))
+                    ((res/Err _) t)))))))
+
+;; Arm 0 of Phase 15: Zstd bomb/window/seq ratio kernel differential + hostile Zstd byte fuzzing.
+(def- fuzz-v10-arm0 ((i i64) (r1 i64) (r2 i64) (lims lim/BrowserLimits)) -> bool
+  (let* ((raw-len (fx- (fxmod r1 200000) 1000))
+         (out-len (fx- (fxmod r2 70000000) 1000))
+         (win-b (fx- (fxmod (fxshr r1 3) 9000000) 1000))
+         (seq-c (fx- (fxmod (fxshr r2 3) 2200000) 1000))
+         (res (vs/sec-zstd-budget-ok raw-len out-len win-b seq-c))
+         (cap (if (fx> (fx* raw-len 20) 262144) (fx* raw-len 20) 262144))
+         (exp (if (and (fx>= raw-len 0) (fx>= out-len 0) (fx<= out-len 67108864)
+                       (fx<= out-len cap) (fx>= win-b 0) (fx<= win-b 8388608)
+                       (fx>= seq-c 0) (fx<= seq-c 2000000))
+                1 0))
+         (edge-ok (and (fx= (vs/sec-zstd-budget-ok 64 500000 65536 100) 0)
+                       (fx= (vs/sec-zstd-budget-ok 10000 100000 8388609 100) 0)
+                       (fx= (vs/sec-zstd-budget-ok 10000 100000 65536 2000001) 0)
+                       (fx= (vs/sec-zstd-budget-ok 64 262144 8388608 2000000) 1)))
+         (dec-ok (if (fx= (fxmod i 2000) 0)
+                   (let ((seed-zstd (cat (bytes-byte 40) (bytes-byte 181) (bytes-byte 47) (bytes-byte 253)
+                                         (bytes-byte 32) (bytes-byte 5) (bytes-byte 41) (bytes-byte 0)
+                                         (bytes-byte 0) "hello")))
+                     (match (dec/decode-content-encoding "zstd" (mutate-str seed-zstd r1) lims)
+                       ((res/Err _) t)
+                       ((res/Ok out) (fx<= (len out) (lim/browserlimits-max-response-bytes lims)))))
+                   t)))
+    (and (fx= res exp) edge-ok dec-ok)))
+
+;; Arm 1 of Phase 15: AOSN1 zone/metadata/SSRF + AOSD1 tab sub-surface c_in_mask/quarantine differential.
+(def- fuzz-v10-arm1 ((r1 i64) (r2 i64)) -> bool
+  (let* ((zone (fx- (fxmod r1 8) 2))
+         (allow-lan (fxand (fxshr r1 4) 1))
+         (is-lb (fxand (fxshr r1 5) 1))
+         (is-meta (fxand (fxshr r1 6) 1))
+         (z-res (vs/sec-aosn1-zone-ok zone allow-lan is-lb is-meta))
+         (z-exp (if (and (fx= is-meta 0) (fx>= zone 0)
+                         (or (fx= zone 0)
+                             (and (fx= zone 1) (fx= allow-lan 1))
+                             (and (fx= zone 2) (fx= is-lb 1))))
+                  1 0))
+         (z-edge (and (fx= (vs/sec-aosn1-zone-ok 0 1 1 1) 0)
+                      (fx= (vs/sec-aosn1-zone-ok 3 1 1 0) 0)
+                      (fx= (vs/sec-aosn1-zone-ok 1 0 0 0) 0)
+                      (fx= (vs/sec-aosn1-zone-ok 2 0 1 0) 1)))
+         (kind (fx- (fxmod r2 5) 1))
+         (in-mask (fx- (fxmod (fxshr r2 3) 4) 1))
+         (holder (fxmod (fxshr r2 5) 7))
+         (quar (fxand (fxshr r2 8) 1))
+         (d-res (vs/sec-aosd1-tab-sub-ok kind in-mask holder quar))
+         (d-exp (if (and (fx= kind 1) (fx= in-mask 0) (or (fx= holder 3) (fx= holder 4)) (fx= quar 0)) 1 0))
+         (d-edge (and (fx= (vs/sec-aosd1-tab-sub-ok 1 1 3 0) 0)
+                      (fx= (vs/sec-aosd1-tab-sub-ok 1 0 3 1) 0)
+                      (fx< (vs/sec-frame-step 6 1 1 3) 0)
+                      (fx= (vs/sec-aosd1-tab-sub-ok 1 0 4 0) 1))))
+    (and (fx= z-res z-exp) z-edge (fx= d-res d-exp) d-edge)))
+
+;; Arm 2 of Phase 15: Audio PCM bounds kernel differential + hostile WAV byte fuzzing.
+(def- fuzz-v10-arm2 ((i i64) (r1 i64) (r2 i64)) -> bool
+  (let* ((rate (fx- (fxmod r1 110000) 1000))
+         (ch (fx- (fxmod (fxshr r1 4) 6) 1))
+         (max-f (fx- (fxmod r2 5200000) 1000))
+         (frames (fx- (fxmod (fxshr r2 3) 5200000) 1000))
+         (res (vs/sec-audio-pcm-ok rate ch frames max-f))
+         (exp (if (and (fx>= rate 8000) (fx<= rate 96000) (fx>= ch 1) (fx<= ch 2)
+                       (fx>= max-f 0) (fx<= max-f 4800000) (fx>= frames 0) (fx<= frames max-f))
+                1 0))
+         (downmix-ok (if (and (fx= res 1) (fx= ch 2))
+                       (fx= (vs/sec-audio-pcm-ok rate 1 frames max-f) 1)
+                       t))
+         (wav-ok (if (fx= (fxmod i 2000) 2)
+                   (let ((seed-wav (cat "RIFF" (bytes-byte 44) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                        "WAVEfmt " (bytes-byte 16) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                        (bytes-byte 1) (bytes-byte 0) (bytes-byte 2) (bytes-byte 0)
+                                        (bytes-byte 68) (bytes-byte 172) (bytes-byte 0) (bytes-byte 0)
+                                        (bytes-byte 16) (bytes-byte 177) (bytes-byte 2) (bytes-byte 0)
+                                        (bytes-byte 4) (bytes-byte 0) (bytes-byte 16) (bytes-byte 0)
+                                        "data" (bytes-byte 8) (bytes-byte 0) (bytes-byte 0) (bytes-byte 0)
+                                        "\x00\x00\x00\x00\x00\x00\x00\x00")))
+                     (fuzz-wav-bytes-safe? (mutate-str seed-wav r1)))
+                   t)))
+    (and (fx= res exp) downmix-ok wav-ok)))
+
+;; Arm 3 of Phase 15: PDF page/byte caps + localStorage origin/quota differential + hostile PDF byte fuzzing.
+(def- fuzz-v10-arm3 ((i i64) (r1 i64) (r2 i64) (pol u/UrlPolicy) (lims lim/BrowserLimits)) -> bool
+  (let* ((pages (fx- (fxmod r1 40) 2))
+         (max-p (fx- (fxmod (fxshr r1 5) 40) 2))
+         (bytes (fx- (fxmod r2 4500000) 1000))
+         (max-b (fx- (fxmod (fxshr r2 4) 4500000) 1000))
+         (p-res (vs/sec-pdf-page-budget-ok pages bytes max-p max-b))
+         (p-exp (if (and (fx>= max-p 1) (fx<= max-p 32) (fx>= pages 1) (fx<= pages max-p)
+                         (fx>= max-b 1) (fx<= max-b 4194304) (fx>= bytes 0) (fx<= bytes max-b))
+                  1 0))
+         (same-o (fxand r1 1))
+         (ck (fx- (fxmod (fxshr r1 2) 72) 2))
+         (cb (fx- (fxmod r2 70000) 500))
+         (ab (fx- (fxmod (fxshr r2 5) 5000) 200))
+         (s-res (vs/sec-storage-origin-ok same-o ck cb ab))
+         (s-exp (if (and (fx= same-o 1) (fx>= ck 0) (fx< ck 64)
+                         (fx>= cb 0) (fx>= ab 0) (fx<= ab 4096) (fx<= (fx+ cb ab) 65536))
+                  1 0))
+         (edge-ok (and (fx= (vs/sec-pdf-page-budget-ok 1 1024 33 4194304) 0)
+                       (fx= (vs/sec-storage-origin-ok 0 0 0 16) 0)
+                       (fx= (vs/sec-storage-origin-ok 1 64 0 16) 0)
+                       (fx= (vs/sec-storage-origin-ok 1 0 65000 1000) 0)))
+         (pdf-ok (if (fx= (fxmod i 2000) 3)
+                   (let ((seed-pdf "%PDF-1.4\n1 0 obj<<>>endobj\ntrailer<<>>\n%%EOF"))
+                     (match (pv/pdf-open-and-lower (mutate-str seed-pdf r1) pol lims)
+                       ((res/Err _) t)
+                       ((res/Ok doc) (fx<= (pv/pdfviewdoc-pages-rendered doc) 32))))
+                   t)))
+    (and (fx= p-res p-exp) (fx= s-res s-exp) edge-ok pdf-ok)))
+
+;; Phase 15: 500,000 V10 hostile & differential trials covering all 6 new verify_sec kernels + Zstd/WAV/PDF byte fuzzing.
+(def fuzz-v10-loop ((i i64) (n i64) (rng i64) (pol u/UrlPolicy)
+                    (lims lim/BrowserLimits)) -> (pair i64 i64)
+  (if (fx>= i n)
+    (cons 0 rng)
+    (let* ((r1 (lcg-next rng))
+           (r2 (lcg-next r1))
+           (arm (fxand i 3))
+           (ok
+             (cond
+               ((fx= arm 0) (fuzz-v10-arm0 i r1 r2 lims))
+               ((fx= arm 1) (fuzz-v10-arm1 r1 r2))
+               ((fx= arm 2) (fuzz-v10-arm2 i r1 r2))
+               (t (fuzz-v10-arm3 i r1 r2 pol lims)))))
+      (if ok
+        (fuzz-v10-loop (fx+ i 1) n r2 pol lims)
+        (cons (fx+ 5500000 (fx+ i 1)) r2)))))
+
 (def main () -> i64 !io
   (let* ((seed 20261206)
          (lims (lim/make-browserlimits 65536 65536 50 5 32 2048 256 8 1024 65536
@@ -1260,11 +1409,12 @@
          (p11 (if (= (car p10) 0) (fuzz-v81-loop 0 500000 (cdr p10) seed-pg deep-html huge-s seed-wasm wasm-imp wasm-bigmem wasm-spin seed-ts low-lims lims) p10))
          (p12 (if (= (car p11) 0) (fuzz-v81-w2-loop 0 1000000 (cdr p11) seed-v2 rw0 lims) p11))
          (p13 (if (= (car p12) 0) (fuzz-v81-w3-loop 0 500000 (cdr p12) lims) p12))
-         (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13)))
-    (if (= (car p14) 0)
+         (p14 (if (= (car p13) 0) (fuzz-v9-loop 0 500000 (cdr p13) su-a pol lims) p13))
+         (p15 (if (= (car p14) 0) (fuzz-v10-loop 0 500000 (cdr p14) pol lims) p14)))
+    (if (= (car p15) 0)
       (progn
-        (print (cat "[PASS] test_browser_fuzz: 5500000/5500000 hostile + differential trials clean "
-                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9, seed="
+        (print (cat "[PASS] test_browser_fuzz: 6000000/6000000 hostile + differential trials clean "
+                    "(250k hostile + 50k aml<->amlb + 100k amlv1 + 250k url + 250k net/pdf/sse + 100k jbc<->ast + 500k v5 + 500k v6 + 500k v7 + 500k v8 + 500k v8.1 + 1000k v8.1-w2 + 500k v8.1-w3 + 500k v9 + 500k v10, seed="
                     (str seed) ")\n"))
         0)
-      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p14)) " (seed=" (str seed) ")")))))
+      (error (cat "FAIL: test_browser_fuzz failed at trial " (str (car p15)) " (seed=" (str seed) ")")))))

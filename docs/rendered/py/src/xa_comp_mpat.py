@@ -787,8 +787,11 @@ def xa_mpat_rev_items(stk0, stk):
     else:
         return xa_mpat_rev_items(tail(stk0), cons(head(stk0), stk))
 
-# Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field.
-def xa_mpat_pc_nominal(p, v, sdx, rem, steps, gid, ctx):
+# Compiles a struct or variant pattern: header test, then one temporary per non-wildcard field. The fields read a
+# value narrowed by a marker naming the variant (or the struct) and the priors `apri` of a top-level position, so the
+# checker decides its admissibility as it does a typed match's variant or struct arm (a vector forging the header, a
+# newtype over the nominal); a struct's fields then read that narrowed value.
+def xa_mpat_pc_nominal(p, v, sdx, apri, rem, steps, gid, ctx):
     stbl = nth(3, ctx)
     hn = xa_mpat_hn(p)
     args = tail(p)
@@ -804,9 +807,9 @@ def xa_mpat_pc_nominal(p, v, sdx, rem, steps, gid, ctx):
         gp = xa_mac_gensym(tail(hr))
         rds = xa_mpat_vref_reads(nf, 1, v, None)
         sds = (
-            xa_mpat_var_sds(nf, 1, head(gp), xa_mpat_mark(sdx, [sym("__xa_mty"), string_to_symbol(nth(0, vrec)), None, sym("variant")]), hn, stbl, None)
+            xa_mpat_var_sds(nf, 1, head(gp), xa_mpat_mark(sdx, [sym("__xa_mty"), string_to_symbol(nth(0, vrec)), None, sym("variant"), string_to_symbol(hn), apri]), hn, stbl, None)
             if (shit is None)
-            else xa_mpat_vref_reads(nf, 1, sdx, None)
+            else xa_mpat_vref_reads(nf, 1, xa_mpat_mark(sdx, [sym("__xa_mty"), string_to_symbol(hn), None, sym("struct"), string_to_symbol(hn), apri]), None)
         )
         r = xa_mpat_pc_slots(args, 1, v, sdx, rds, sds, None, steps1, tail(gp))
         return [xa_mpat_rev_items(nth(0, r), rem), nth(1, r), nth(2, r)]
@@ -1226,7 +1229,7 @@ def xa_mpat_pc_pat(it, rem, steps, outs, gid, ctx):
     elif al_equal(hn, "or"):
         raise RuntimeError("Match error: internal: or pattern reached the probe compiler")
     else:
-        r = xa_mpat_pc_nominal(p, v, sdx, rem, steps, gid, ctx)
+        r = xa_mpat_pc_nominal(p, v, sdx, (nth(1, ctx) if al_truthy(top) else None), rem, steps, gid, ctx)
         return [nth(0, r), nth(1, r), outs, nth(2, r)]
 
 # Explicit-stack probe compiler over work items; returns `(steps dflts outs gid)` (steps and dflts newest first).

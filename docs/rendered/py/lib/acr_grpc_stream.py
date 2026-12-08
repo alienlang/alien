@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 117 fns, 21 structs | 69 effectful]
+# [Alien pure view (python) | 118 fns, 21 structs | 70 effectful]
 # effects: spawn=4
 from __future__ import annotations
 from dataclasses import dataclass
@@ -948,6 +948,7 @@ class AcrGrpcStream__GcStream:
     unacked: int
     headers_done: bool
     http_status: int
+    interim: int
     headers: dict[str, str]
     trailers: dict[str, str]
     in_buf: AcrGrpcStream__GrpcInput
@@ -981,6 +982,8 @@ class AcrGrpcStream__GcConn:
     peer_max_frame: int
     peer_max_streams: int
     goaway_in: bool
+    got_settings: bool
+    ctl_recv: int
     max_recv: int
     max_send: int
     wbuf: list[str]
@@ -1284,6 +1287,7 @@ def acr_grpc_stream__gc_on_open(st: AcrGrpcStream__GcConn, path: str, md: dict[s
             0,
             None,
             0,
+            0,
             {},
             {},
             acr_grpc_stream__grpc_input_empty(),
@@ -1496,14 +1500,25 @@ def acr_grpc_stream__gc_resolve_status(http_status: int, hdrs: dict[str, str], t
     else:
         return cons(code, msg)
 
-# Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams.
+# Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+# and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
 # local
 # !caps: (!io !actors !try)
 def acr_grpc_stream__gc_fatal(st: AcrGrpcStream__GcConn, code: int, detail: str) -> AcrGrpcStream__GcConn | None:
     st1 = acr_grpc_stream__gc_push(st, h2.acr_h2_frame_goaway(0, code, detail))
     acr_grpc_stream__gc_flush(st1)
-    acr_grpc_stream__gc_shutdown(st1, detail)
+    acr_grpc_stream__gc_closed_loop(acr_grpc_stream__gc_shutdown(st1, detail))
     return None
+
+# Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames.
+# local
+# !caps: (!io !actors !try)
+def acr_grpc_stream__gc_ctl_reserve(st: AcrGrpcStream__GcConn) -> AcrGrpcStream__GcConn | None:
+    nrecv = al_wrap((acr_grpc_stream__gcconn_ctl_recv(st) + 1))
+    if (nrecv > h2.acr_h2_max_ctl_frames()):
+        return acr_grpc_stream__gc_fatal(st, 11, "control frame flood")
+    else:
+        return acr_grpc_stream__gcconn_with_ctl_recv(st, nrecv)
 
 # Process a complete decoded HEADERS/CONTINUATION block for client stream sid.
 # local
@@ -1524,10 +1539,12 @@ def acr_grpc_stream__gc_finish_headers(st: AcrGrpcStream__GcConn, sid: int, bloc
                 hst = head(pr)
                 hdrs = gc.md_decode(tail(pr))
                 if ((hst >= 100) and (hst < 200)):
-                    if al_truthy(es):
-                        return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "END_STREAM on informational response", {})
+                    if (al_truthy(es) or al_num_eq(hst, 101)):
+                        return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 1)), sid, 13, "invalid informational response", {})
+                    elif (acr_grpc_stream__gcstream_interim(s) >= 8):
+                        return acr_grpc_stream__gc_complete_stream(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_rst_stream(sid, 11)), sid, 13, "too many interim responses", {})
                     else:
-                        return st1
+                        return acr_grpc_stream__gc_put(st1, sid, acr_grpc_stream__gcstream_with_interim(s, al_wrap((acr_grpc_stream__gcstream_interim(s) + 1))))
                 elif al_truthy(es):
                     st_msg = acr_grpc_stream__gc_resolve_status(hst, hdrs, {}, True)
                     s1 = acr_grpc_stream__gcstream_with_headers(
@@ -1750,6 +1767,9 @@ def acr_grpc_stream__gc_on_frame(st: AcrGrpcStream__GcConn, frame: h2.H2frame) -
                     acr_grpc_stream__gcconn_with_cont_chunks(acr_grpc_stream__gcconn_with_cont_sid(st, 0), None),
                     None
                 ), sid, bytes_concat(reverse(chunks)), acr_grpc_stream__gcconn_cont_es(st))
+    elif ((not al_truthy(acr_grpc_stream__gcconn_got_settings(st))) and
+        (not (al_num_eq(ftype, 4) and al_num_eq((flags & 1), 0)))):
+        return acr_grpc_stream__gc_fatal(st, 1, "first server frame must be SETTINGS")
     elif al_num_eq(ftype, 0):
         return acr_grpc_stream__gc_on_data(st, frame)
     elif al_num_eq(ftype, 1):
@@ -1771,15 +1791,25 @@ def acr_grpc_stream__gc_on_frame(st: AcrGrpcStream__GcConn, frame: h2.H2frame) -
             return st
         else:
             r = acr_grpc_stream__gc_settings_loop(st, payload, 0)
-            if al_num_eq(head(r), 0):
-                return acr_grpc_stream__gc_drain(acr_grpc_stream__gc_push(tail(r), h2.acr_h2_frame_settings_ack()))
-            else:
+            if (not al_num_eq(head(r), 0)):
                 return acr_grpc_stream__gc_fatal(st, head(r), "invalid SETTINGS")
+            else:
+                st1 = acr_grpc_stream__gc_ctl_reserve(acr_grpc_stream__gcconn_with_got_settings(tail(r), True))
+                if (st1 is None):
+                    return None
+                else:
+                    return acr_grpc_stream__gc_drain(acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_settings_ack()))
+    elif al_num_eq(ftype, 5):
+        return acr_grpc_stream__gc_fatal(st, 1, "PUSH_PROMISE received with ENABLE_PUSH=0")
     elif al_num_eq(ftype, 6):
-        if al_num_eq((flags & 1), 0):
-            return acr_grpc_stream__gc_push(st, h2.acr_h2_frame_ping(payload, True))
-        else:
+        if (not al_num_eq((flags & 1), 0)):
             return st
+        else:
+            st1 = acr_grpc_stream__gc_ctl_reserve(st)
+            if (st1 is None):
+                return None
+            else:
+                return acr_grpc_stream__gc_push(st1, h2.acr_h2_frame_ping(payload, True))
     elif al_num_eq(ftype, 7):
         lsid = (gc.rd_u32(payload, 0) & 2147483647)
         ecode = gc.rd_u32(payload, 4)
@@ -2007,6 +2037,8 @@ def acr_grpc_stream__gc_start_conn(tr: h2.H2transport, ctl: Pid[gt.Grpctlsctl] |
                                     16384,
                                     100,
                                     None,
+                                    None,
+                                    0,
                                     mr,
                                     ms,
                                     None
