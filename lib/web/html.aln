@@ -1359,9 +1359,10 @@
   ;; once into a flat plan (validating it; adjacent static markup fused into single literals, attribute rules applied
   ;; to literal values), then streams every repetition into one buffer. "[" seals a pending start tag; "m" leaves it to
   ;; the embed, which seals it only when accepted (until the next seal its ">" and attributes are DxIf segments). The
-  ;; output is exactly the in-order fold of the builder operations from html-builder-new; a malformed program (an out
-  ;; of range operand, even of an ignored attribute), one the fold would drop (depth 128, an element inside RCDATA),
-  ;; 128 nested "[", or a "c" right after an embed on a pending void tag, seals the empty document.
+  ;; output is the in-order fold of the builder operations from html-builder-new, capped at 16 MiB and DX-MAX-STEPS
+  ;; (16,777,216) segment steps; a malformed program (an out of range operand, even of an ignored attribute), one the
+  ;; fold would drop (depth 128, an element inside RCDATA), 128 nested "[", or a "c" right after an embed on a pending
+  ;; void tag, seals the empty document.
 
   ;; One repetition's operands: operand strings and nested kids.
   (struct DxFrame (strs (vec str)) (kids (vec DxKid)))
@@ -1599,8 +1600,9 @@
   ;; single exact-size concatenation that seals the document.
   (def- DX-CHUNK-BYTES () -> i64 3584)
 
-  ;; Maximum segment steps per direct-plan execution, bounding zero-output repeats independently of output size.
-  (def- DX-MAX-STEPS () -> i64 1048576)
+  ;; Maximum segment steps (16,777,216, matching the 16 MiB output cap) per direct-plan execution; exceeding it fails
+  ;; closed to the empty document, bounding zero-output repeats while allowing every valid <= 16 MiB page to render.
+  (def- DX-MAX-STEPS () -> i64 16777216)
 
   ;; Continue at i when total + reserved bytes stay within the cap (HTML-MAX-BUILDER-BYTES, inlined), else seal the
   ;; empty document; a full buffer is flushed into the chunk list first.
@@ -1718,8 +1720,8 @@
   ;; Initial output buffer bytes for a caller's size hint, clamped to 256..4096 (small enough for a 64 KiB nursery).
   (def- dx-cap ((cap-hint i64)) -> i64 (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint)))
 
-  ;; Render direct program prog over root frame fr into a sealed document of at most HTML-MAX-BUILDER-BYTES bytes
-  ;; (see section 6c); cap-hint (at most 4096) pre-sizes the output buffer.
+  ;; Render direct program prog over root frame fr into a sealed document capped at 16 MiB and DX-MAX-STEPS (16,777,216)
+  ;; steps (section 6c; excess fails closed to empty); cap-hint (at most 4096) pre-sizes the output buffer.
   (def html-dx-render ((prog str) (fr DxFrame) (cap-hint i64)) -> SafeHtml
     (let* ((p (html-dx-compile-flat prog)) (segs (dxplan-segs p)))
       (if (null segs) (dx-empty)
@@ -1892,7 +1894,7 @@
               (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb "<!doctype html>") lbody lrem ds ctl maxd (fxor flags 1) ids))))))))
 
   ;; Run compiled plan over flat sequential operand lists into chunked !strbufs (zero DxFrame allocation and zero
-  ;; recompilation, so a caller holding the plan pays the compile once).
+  ;; recompilation), capped at 16 MiB and DX-MAX-STEPS (16,777,216) segment steps (excess fails closed to empty).
   (def html-dx-exec-compiled ((plan DxPlan) (strs (list str)) (ints (list i64)) (docs (list SafeHtml)) (cap-hint i64)) -> SafeHtml
     (let ((segs (dxplan-segs plan)))
       (if (null segs) (dx-empty)
