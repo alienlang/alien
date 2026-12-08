@@ -1,12 +1,12 @@
 # AlienOS Hardware HAL & Universal Device Brokers: Proven Device Access, Embedded `T0`/`T1` HAL & Real-Metal Ring-3 IOMMU Drivers
 
-- **Status**: v1.3 Normative Specification, proposed (Round-3 Cross-Model Design Review; Section 0 maps each Round-2 finding to its resolution). Nothing here is implemented yet.
+- **Status**: v1.4 Normative Specification, proposed (Round-4 Cross-Model Design Review; Section 0 maps each Round-3 finding to its resolution). Nothing here is implemented yet.
 - **Scope**: One capability-native hardware layer for AlienOS across all tiers (`T0`/`T1` embedded, `T2` server, `T3-Wasm` browser, `T3-HW` desktop, plus the pre-kernel `BOOT-STAGE1` profile): (1) **Universal Device Brokers** for trusted time, hardware entropy feeding the crypto-owned CSPRNG, watchdog/power, root-of-trust devices and sensors; (2) a bare-metal **embedded HAL** (UART, SPI, I2C, GPIO, DMA) whose raw SPI-NOR/SPI-NAND `FsBackend` upholds the AlienFS `AOSB`/`AOSK` erase-evidence and power-loss rules through a journaled crash-atomic erase and exact program-attempt tracking; (3) **real-metal Ring-3 drivers** confined by an IOMMU (NVMe, USB xHCI + HID boot protocol) over ACPI static tables, PCIe, Intel VT-d and Arm SMMUv3, plus the Arm64 platform core (DTB, GICv3, generic timer, PSCI); and (4) **Proven Device Access** (`lib/os_dev_access.aln`, normative source in Appendix D), 28 pure scalar `fx*` roots mechanically extracted by `build/alien-lean` into `OsDevAccessExtracted.lean`, with the theorems of Section 4.5 to be proved in `OsDevAccessSafety.lean` + `OsDevAccessObligations.lean` + `AlienOsDevCert.lean` (Section 1.3 states what is validated today).
 - **Builds On**:
   - [`docs/ALIEN-FS-PROVEN-ACCESS-DESIGN.md`](ALIEN-FS-PROVEN-ACCESS-DESIGN.md) (v42.0): `FsBackend` (Section 6.1), the erase-evidence invariant (Section 1.2), `AOSB`/`AOSK` mount tables and rollover (Section 5.1), the NOR dirty-tail rule (Section 5.2), `DomainState` and the DMA rule (Section 3.1), quarantine (Section 3.2).
   - [`docs/ALIEN-OS-DESIGN.md`](ALIEN-OS-DESIGN.md) and [`docs/ALIEN-OS-API.md`](ALIEN-OS-API.md): Layer-0 frame/IOMMU/IPC primitives, the 15 syscalls, the error registry and `os-trap` in [`lib/os_sys.aln`](../lib/os_sys.aln), domain crash custody (Section 6.4).
   - [`docs/ALIEN-S.md`](ALIEN-S.md): checked MMIO accessors and fences; [`docs/ALIEN-OS-BOOT.md`](ALIEN-OS-BOOT.md) and [`docs/ALIEN-OS-SMP-NET.md`](ALIEN-OS-SMP-NET.md): the shipped KVM guests this layer generalizes.
-  - Companion drafts in their own reviews (cited by name and section, linked once they land): AlienOS Networking v3.0 (`docs/ALIEN-OS-NETWORKING-DESIGN.md`: global lock order Section 4.1, TLS policy Sections 6.1/6.3, link rules Section 6.6, NIC data path and teardown Sections 7.1-7.2, power transitions Section 7.5), the desktop shell design (`docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md`: input router, consent, media broker, capture permits) and the boot/package/keystore design v1.1 (`docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md`: keystore backend, OTP and TPM use, trial boots, domain ranges).
+  - Companion drafts in their own reviews (cited by name and section, linked once they land): AlienOS Networking v6.0 (`docs/ALIEN-OS-NETWORKING-DESIGN.md`: global lock order Section 4.1, TLS policy Sections 6.1/6.3, link rules Section 6.6, NIC data path and teardown Sections 7.1-7.2, power transitions Section 7.5), the desktop shell design v1.7 (`docs/ALIEN-OS-DESKTOP-SHELL-DESIGN.md`: input router, consent, media broker, capture permits) and the boot/package/keystore design v1.2 (`docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md`: keystore backend, OTP and TPM use, trial boots, domain ranges).
 - **Hard Boundaries**:
   - **`CRYPTO_HITS = 0`**: zero edits to crypto-owned files (`lib/crypto*`, `lib/acr_tls*`, `lib/acr_quic_crypto.aln`, `lib/asn1.aln`, `lib/webauth.aln`, `tools/ir_verify/xa_irv_ct*`, `bench/verify/crypto/`). The DRBG, conditioning, AES-SIV-CMAC and TLS exporter are requested from the crypto owners (`D5`); Roughtime reuses `ed25519-verify` and `sha512` from [`lib/crypto.aln`](../lib/crypto.aln) read-only; fingerprints use the zero-import builtin `sha256`.
   - **No compiler or kernel-core edits**: every ISA intrinsic, freestanding target, PAL hook and kernel change is a named dependency (`D4`); HW-HAL tracks never edit `src/`.
@@ -14,33 +14,35 @@
 
 ---
 
-## 0. Round-2 Resolution Map
+## 0. Round-3 Resolution Map
 
-Round 2 confirmed most Round-1 resolutions. Reviewers are labeled `A`, `B` and `C` as in Round 1, with their Round-2 finding numbers.
+Reviewers are labeled `A`, `B` and `C` as in earlier rounds, with their Round-3 finding numbers.
 
-| Round-2 finding (reviewer) | Resolution in v1.3 |
+| Round-3 finding (reviewer) | Resolution in v1.4 |
 | :--- | :--- |
-| A verified final record that later decays looks like a torn append; a newer snapshot lost during reclamation lets an older one win (A C1, B L13) | Every non-snapshot record is a verified pair and the HAL acts only after both copies verify; old segments lose their header before the first append to a new journal; the residual two-failure loss is stated (Sections 1.2, 6.2) |
-| A torn attempt from an earlier boot resurfaces and ties (B M-1) | Every pool segment except the current journal is erased before any snapshot write (Section 6.2) |
-| Reset acknowledgement is not a DMA reuse barrier; multi-group drivers (A C2, B L2) | Reuse needs a drain-qualified invalidation or a device barrier including a posted-write flush read with Relaxed Ordering off; `dev_dma_lend` refused otherwise; one group per driver (`V4c`); custody on every terminal path (Sections 7.3, 7.7) |
-| Refinement claim too strong; CRC-only `AOSB` slots can tear-alias (A H1, B L4) | Conservative per-unit abstraction; `FAILED` records and `range-maybe-torn`; `D2` asks AlienFS for tear-safe classification (Sections 6.2, 6.5, 9.2) |
-| Mount view validated too late (A H2) | Exclusive media token from `open-ro`; `promote-rw` re-checks AlienFS's evidence before any write (Section 6.5) |
-| Snapshot lists, recovery and sequence bounds (A H3, B L3) | Bounded lists (worst case 50,076 B), one pending erase per device, sequence headroom check (Section 6.2) |
-| Reprovisioning order, grown-bad reuse, NAND retirement (A H4, C M2, C L1, B L10) | `FORMAT` invalidates old headers first and carries the grown-bad list; spares replace grown-bad targets in recovery; qualified program-disturb behavior; retirement re-detection (Sections 6.2, 6.4) |
-| Lent-buffer release owner (A H5, B L9) | Lender-owned release after `fenced`/`lost` hand-back (Sections 7.7, 7.8) |
-| Install versus revoke race; lease boundary (A H6, B L14) | Publish then re-check epochs; revoke marks dead, drains installers, sweeps; lease timer at `lease_exp + 1` ms (Section 7.3) |
-| Driver role and freeze composition (A H7, B L5) | Role bound at domain creation; `D4i` owns the remaining freeze gates (Sections 2, 12) |
-| Inherited DMA protection, ATS/PRI/PASID, shared INTx, `PMEN` (A H8, B L14) | Verified inherited state only; features disabled; shared SPIs merge groups; `PMEN` disabled (Sections 7.1-7.2) |
-| Lock and wait rules; power locking; watchdog quarantine scope (A H9, B M-3, B M-4, B L6) | Explicit per-lock wait list; `PowerResLock`; management paths release before waiting; device quarantine never stops pets (Sections 4.3, 5.4) |
-| Floor ratchet across reboots; operators; quorum availability (A H10, B M-2, B L11, B L12) | Persisted floor anchor; operator IDs in `AOSH1`; `r >= f + 1`; holdover wording (Sections 1.2, 5.2, B.1) |
-| Consent cancellation and capture-permit identity (A H11, B L7) | Root 28 binds the display epoch; Root 27 checks sensor and session; per-frame checks; `power_epoch` starts at 1 (Sections 5.1, 5.6) |
-| Policy authenticity and validator gaps (A H12, B M-5, C M1) | Wire version `2`; digest bound in the boot design's signed `AOSU1.aosh1` and checked before any mint or DMA enable (`D7`); kind, dynamic-domain, interrupt-window and placement rules (Section 4.6) |
-| Raw-flash trial boot (A H13) | Boot design writes boot control through a qualified pre-boot service, else restricted mode (`D7`) |
-| `timed` lacks an `RngCap` (C M3) | Demo row added; digests recomputed (Appendix C.1) |
-| Classification, proof boundary and range checks (A M2, A M4) | Sticky milestone in rule 8; Roots 22, 24, 25 tightened; projection inputs named (Sections 4.4-4.5, 6.5) |
-| TimePage, NVMe, xHCI, firmware parsers, track edges, OTP/TPM, RNG resume (A M5-M7, A M9-M11, B L8, B L15) | Normative rules in Sections 5.2-5.5, 7.1-7.5; `os_hal_leaf`; `ahal-4` split (Section 13) |
-| RSDP vector reported invalid (A M1) | Rechecked: valid; the byte sums are 1,024 and 1,536, both multiples of 256 (Appendix C.4) |
-| Honesty and tense (A L1-L2, B L16) | Wear caveats, future tense for planned suites, SP 800-90B conformance note (Sections 1.1, 5.3, 6.2) |
+| Torn flags vanish at the next snapshot, cover only the last `PROG`, and flag verified writes (A C1, A H1, B H-1, C C1) | A `VERIFIED` pair closes each completed extent before `DevOk`; only unclosed or `FAILED` extents are torn, and they persist in snapshots until the block's erase (Sections 6.2, 6.5, 9.2) |
+| Pair copies share a failure domain (A C2) | Two append lanes in different erase blocks; residual restated as two block failures (Sections 1.2, 6.2) |
+| Device barrier trusts device behavior (A C3, B H-3, C H1) | Removed: reuse needs drain-qualified invalidation or a qualified DMA-stopping reset, else fixed pins (Section 7.3) |
+| Old journal truncated by unordered erase (B H-2) | Every pool erase is header-first with good status (Section 6.2) |
+| Pre-erase of all segments costs wear and mount time (A M12, B M-1) | Round-robin targets: three segment erases per snapshot; figures recomputed (Sections 6.2, 10) |
+| Non-monotone NOR erase (A H5) | `erase_monotone` required for writable mounts (Sections 6.2-6.3) |
+| Capacity and successor sizing (A H3) | Per-profile signed maxima, `k_max = 5`, spare-attempt bound (Section 6.2) |
+| `FORMAT` loses or reuses grown-bad blocks (A H4, B L1, C M1) | Bad-block markers on media; marked blocks format-time bad and never erased (Sections 6.2, 6.4) |
+| Virtual erase used as a certificate; incomplete promotion evidence (A H2, B L8) | `range-pending-erase` separate from `is-range-blank`; complete witness over blocks 0-3; token held through the writable mount (Section 6.5) |
+| Install races, lease expiry (A H6) | `InstallLock[slot]` for check-then-publish; no finite leases on asynchronously used caps (Sections 4.3, 7.3) |
+| Power fence linearization and failure (A H10) | `DRAINING` admission latch shared with submissions; failed fence halts or uses a qualified reset (Section 5.4) |
+| Floor anchor within the fault budget (A H11, B M-8, B L10) | Anchor only from an accepted round with `max(2, f + 1)` operators; crash-atomic with the floor; single-operator behavior stated (Section 5.2) |
+| Lock bootstrap, consent cancellation, capture linearization (A H12, B M-4, B M-5) | Root 8 `lock_bootstrap`; Root 28 consumer incarnation and lock state in a kernel receipt-burn; kernel-mediated frame delivery (Sections 5.1, 5.6, 7.5) |
+| Signed policy omits geometry and rights (A H13) | Journal geometry signed in `AOSH1`; kind/operation matrix; `V12` driver watchdog rows (Section 4.6, B.1) |
+| Snapshot entropy replay (A H14) | Qualified post-restore entropy channel required, else no restore claim (Section 5.3) |
+| Driver provenance via deliveries (A H8) | Receive-enabled driver principals refused; non-neutral deliveries refused (`V4`, `D4i`) |
+| Early DMA contract, USB hand-off order (A H9) | Per-platform pre-entry stop or continuous inherited protection; RMRR controllers keep BME until hand-off (Section 7.1) |
+| NIC reclaim and waits not adopted (A H7, B M-7) | Adopted in networking v6.0 (`D3`) |
+| Registry, dynamic domains, citations, boot identity (B M-6, A M11) | Dynamic domains marked undefined; citations updated; shared 52-bit `boot_id` rule (Section 2, `D1`) |
+| Boot-control writer contradiction (B M-3) | Stage 1 writes through the qualified pre-boot service (Section 5.5, `D7`) |
+| Seqlock writer barrier; single publisher (A M4, B M-2) | Kernel is the only publisher; opening store-store fence; separate coarse clock (Sections 5.2, B.3) |
+| ABI, replay, proof prose, NVMe/xHCI, firmware, closures, OTP, watchdog rows (A M1-M3, A M5-M10, A M13) | Sections 4.2, 4.5, 6.2, 7.4-7.6, 13, B.5 and `V12` |
+| Low items (A L1-L3, B L2-L11, C L1-L2) | Applied |
 
 ---
 
@@ -78,14 +80,14 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
   - Firmware below the kernel (SMM, TrustZone, PSCI firmware, option ROMs, BMC), including DMA by bus masters that firmware left enabled before the kernel enables the IOMMU, unless firmware keeps DMA protection through the hand-off (Section 7.1).
   - VM snapshots and clones: without the `D4g` resume barrier, DRBG output is clone-safe only across reboots (Section 5.3).
   - A NAND program failure whose `BAD` record is cut off by a power loss leaves that block in service until it fails again (reliability only; `E1`..`E5` still hold, Section 6.4).
-  - Loss of every copy of the final relied-upon journal record (two independent media failures), and erase-torn old journal records on NOR parts not qualified `erase_monotone`, which are rejected only probabilistically (Section 6.2).
+  - Loss of both lanes' copies of the final relied-upon journal record, which needs failures of two different erase blocks (Section 6.2).
   - Latent media failures beyond the ECC and CRC detection of Section 6 (they fail closed, never silently).
 
 ### 1.3 Proof Boundary
 
 - **To be proved in Lean 4** (`make verify-alienhal`, delivered by track `ahal-1`, Section 4.5): every statement `H1`..`H27` over the extracted `_typed` functions of the 28 roots, under explicit `inFix61` hypotheses, plus the manifest properties of the pinned demo profiles (`AlienOsDevCert`).
-- **Validated for this revision (evidence, not proof)**: Appendix D compiles under `--caps none --strict-types`; `build/alien-lean` extracts all 28 roots with `_typed` companions and Lean 4.36.0 typechecks the extraction (`0 sorry`); the 91 witnesses of Appendix C.7 hold; 112,000 mutation checks and 105,712 exhaustive small-domain checks of the `H` statements against the compiled roots found no counterexample.
-- **Wrapper and protocol invariants (tested, not proved)**: that wrappers pass truthful inputs (for example `cert_from` from journal replay, frame ownership, IOMMU capability bits, quarantine state), lock discipline, the quarantine and teardown protocols, journal recovery, broker I/O and the transducer drivers. Section 11 tests them with deterministic models and exhaustive power-cut injection.
+- **Validated for this revision (evidence, not proof)**: Appendix D compiles under `--caps none --strict-types`; `build/alien-lean` extracts all 28 roots with `_typed` companions and Lean 4.36.0 typechecks the extraction (`0 sorry`); the 96 witnesses of Appendix C.7 hold; 112,000 mutation checks (28 batches) and 136,432 exhaustive small-domain checks of the `H` statements against the compiled roots found no counterexample.
+- **Wrapper and protocol invariants (to be tested by the suites of Section 11, not proved)**: that wrappers pass truthful inputs (for example `cert_from` from journal replay, frame ownership, IOMMU capability bits, quarantine state), lock discipline, the quarantine and teardown protocols, journal recovery, broker I/O and the transducer drivers. Section 11 tests them with deterministic models and exhaustive power-cut injection.
 - **Physical and platform assumptions (stated, not tested)**: flash program/erase behavior as modeled in Section 6.2 and qualified per part, IOMMU invalidation semantics per the VT-d and SMMUv3 specifications, honest controllers for durability, vendor RNG quality, and RTC drift within the manifest bound.
 
 ### 1.4 Explicit Non-Goals (v1)
@@ -102,13 +104,14 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 - **Exact 52-bit integers**: every ID, epoch, sequence number, LBA, IOVA, offset and length crossing a root is in `0 .. ACC_MAX_ID = 2^52 - 1` and checked inside the root. Raw 64-bit hardware values (TSC, `CNTVCT_EL0`, RNG words, BARs above `2^52`) stay inside Typed Alien-S leaves or byte strings and are converted or rejected there. JS bridges reject `!Number.isSafeInteger(x) || x < 0 || x > 4503599627370495` with `ERR_ARG`.
 - **Domain registry** (one registry for all OS tracks):
   - `1..13`: the AlienFS persistent registry verbatim (`1` kernel, `2` init, `3` files, `4` terminal, `5` alien-browser, `6` alien-pic, `7` notes-db, `8` pulse-feed, `11` sec-inspector, the rest as AlienFS assigns).
-  - `14..17`: desktop shell domains (`14` display: compositor, input router, window manager, launcher and consent manager; `15` retired, never reused; `16` media broker; `17` ui-decode, a zero-capability decoder sandbox). The boot/package design currently reserves `17..31`; its owners and the shell's reconcile `17` under `D1`.
-  - `32..47`: HW-HAL device domains, requested from AlienFS (`D1`): `33` timed, `34` entropyd, `35` powerd, `36` inputd, `37` tpm_drv, `40` blk_drv, `41` usb_drv, `46` nic_drv (confirmed by networking v3.0); `32`, `38`, `39`, `42..45`, `47` reserved.
+  - `14..17`: desktop shell domains (`14` display: compositor, input router, window manager, launcher and consent manager; `15` retired, never reused; `16` media broker; `17` ui-decode, a zero-capability decoder sandbox); `18..31` reserved (boot/package v1.2).
+  - `32..47`: HW-HAL device domains, requested from AlienFS (`D1`): `33` timed, `34` entropyd, `35` powerd, `36` inputd, `37` tpm_drv, `40` blk_drv, `41` usb_drv, `46` nic_drv (confirmed by networking v6.0); `32`, `38`, `39`, `42..45`, `47` reserved.
   - `48..63` reserved and `64..2^20 - 1` installed applications (boot/package design: allocated by `os_init`, never reused).
-  - `>= 2^20`: dynamic untrusted domains (browser tabs, fetchers) spawned by `init`; they never appear in boot rows, and HW-HAL brokers give them only template caps (Section 5.1); other designs may grant them their own capabilities.
+  - `>= 2^20`: dynamic domains, which AlienOS core has not yet defined (networking v6.0 keeps browser tabs inside the single `alien-browser` principal). If the core defines them (`D1`), they never appear in boot rows and HW-HAL brokers give them only template caps (Section 5.1); until then the template rows are unused.
+- **Boot identity**: every root's `boot` input is a 52-bit scalar derived from the boot design's boot nonce by one shared rule (`D1`).
 - **Trust binding**: a domain's `untrusted` bit is bound once from the AlienFS `AOSP1` `DomainState`; every `AOSH1` row for that domain must agree (validator `V2`, Section 4.6).
-- **Driver-role exclusivity**: a domain holding any `MMIO`, `IRQ` or `DMA` device capability holds no AlienFS capability and no NetCap, and its only IPC endpoints are fixed-format channels to its broker and the kernel (validators `V4` and `V4b` across `AOSP1`/`AOSN1`/`AOSH1`; the kernel refuses any spawn, respawn or `cap_derive` that would combine the roles). Frames moved into a driver with `sys-ipc-send-move` are never device-mappable (`frame_kind 3`). A domain's role is bound when it is created: changing role needs a fresh generation with an empty capability inventory, and all of a driver's device grants lie in one isolation group (`V4c`). A driver's provenance state therefore stays `(0, 0, 63)`; the bytes its device moves are covered by the trust statements of Section 1.2, not by provenance.
-- **Sink bitmask**: the AlienFS v42 names, adopted verbatim by networking v3.0 (`1 LOCAL`, `2 UI-RENDER`, `4 IPC-LOCAL`, `8 NET-LOOPBACK`, `16 NET-EXTERNAL`, `32 AI-AGENT`). HW-HAL defines no sink bit.
+- **Driver-role exclusivity**: a domain holding any `MMIO`, `IRQ` or `DMA` device capability holds no AlienFS capability and no NetCap, and its only IPC endpoints are fixed-format channels to its broker and the kernel, and its `net_recv_ok` is `0` (validators `V4` and `V4b` across `AOSP1`/`AOSN1`/`AOSH1`; the kernel refuses any spawn, respawn or `cap_derive` that would combine the roles). Frames moved into a driver with `sys-ipc-send-move` are never device-mappable (`frame_kind 3`). A domain's role is bound when it is created: changing role needs a fresh generation with an empty capability inventory, and all of a driver's device grants lie in one isolation group (`V4c`). A driver's provenance state therefore stays `(0, 0, 63)`; the bytes its device moves are covered by the trust statements of Section 1.2, not by provenance.
+- **Sink bitmask**: the AlienFS v42 names, adopted verbatim by networking v6.0 (`1 LOCAL`, `2 UI-RENDER`, `4 IPC-LOCAL`, `8 NET-LOOPBACK`, `16 NET-EXTERNAL`, `32 AI-AGENT`). HW-HAL defines no sink bit.
 - **Capability discipline**: depth-8 chains use the `os-acc-chain-alive` hop encoding (Root 1); flag bits align with `os_access` (`1 ONESHOT`: on broker consent caps it is burned immediately before the side effect and never un-burned, and it is never set on device caps in v1; `4 UNTRUSTED`, sticky); derivation is capped at depth 8 and 128 slots per domain.
 - **Locks**: HW-HAL device locks are rank 10, the innermost rank of the shared AlienFS/networking order; HAL code never acquires ranks 1 to 9 and never calls up (Section 4.3).
 - **Quarantine and digests**: one single-owner `enter-dev-quarantine` per isolation group (Section 4.3); the device policy is pinned by `AOSH1` (Section 4.6) next to `AOSP1`/`AOSBS1` and `AOSN1`.
@@ -143,10 +146,11 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 | `lib/os_hal_flash.aln` (`AOSEJ2` journal, `FsBackend` adapter, bad-block map) | `result`, `os_sys`, `os_dev_access`, `os_hal_core` | `1,900` |
 | `lib/os_hal_{spinor,spinand}.aln` (command sets, SFDP, supported-part tables) | `result`, `os_hal_core`, `os_hal_spi` | `1,000` each |
 | `lib/os_time.aln`, `lib/os_time_auth.aln` | `result`, `os_dev_access`, `os_hal_core`; auth also `os_time`, `crypto` (read-only) and the networking broker API | `1,100` / `1,000` |
-| `lib/os_rng.aln`, `lib/os_power.aln` | `result`, `os_dev_access`, `os_hal_core`; rng also the crypto DRBG (read-only) | `1,000` each |
+| `lib/os_rng.aln`, `lib/os_power.aln` (watchdog, reset), `lib/os_power_xn.aln` (consented transitions, quiesce) | `result`, `os_dev_access`, `os_hal_core`; rng also the crypto DRBG (read-only); `os_power_xn` also `os_power` | `1,000` each |
 | `lib/os_hal_{fdt,acpi,pci,iommu,gic,psci}.aln` | `result`, `os_hal_core` (pci and iommu also `os_dev_access`) | `1,000` / `1,300` / `1,400` / `1,900` / `900` / `500` |
 | `lib/os_hal_{nvme,xhci,hid,sensor,inputd}.aln` | `result`, `os_dev_access`, `os_hal_core` | `1,700` / `1,900` / `700` / `500` / `800` |
-| `lib/os_hal_{tpm,otp}.aln` (transport and fuse leaves freestanding) | `result`, `os_hal_leaf` (runtime adapters also `os_dev_access`, `os_hal_core`) | `900` / `600` |
+| `lib/os_hal_{tpm,otp}.aln` (freestanding transport and fuse leaves) | `result`, `os_hal_leaf` | `900` / `600` |
+| `lib/os_hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel) | `result`, `os_dev_access`, `os_hal_core`, `os_hal_tpm`, `os_hal_otp` | `600` |
 | `lib/os_hal_sim_{flash,bus,plat,dev}.aln` (test-only models) | `result`, `os_hal_core` | `1,600` / `1,400` / `1,800` / `1,900` |
 
 Driver families never import each other: they compose through interface records in `os_hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os_hal_sim_*` models are excluded from every deployable profile.
@@ -182,11 +186,11 @@ Every state-changing device or broker operation returns `(DevOutcome hst' res)`,
 
 **Whole-operation classification (Root 23, `H22`)**: an operation is `NOT-ISSUED` only if (a) no command frame of any of its sub-commands may have reached the device (SPI: no byte clocked onto the bus; NVMe and xHCI: no doorbell written), (b) no journal record of the operation may be durable (an `INTENT` or `PROG` whose append was attempted counts, even if its readback failed), and (c) it was never delivered to an untrusted driver domain, whose own report of progress is not trusted. Once any of these holds, the operation stays issued for its whole remaining lifetime: the milestone is sticky, so a later veto (power-fail warning, quarantine, deadline) can end it only as issued. For the AlienFS `FsBackend`, `NOT-ISSUED` is the AlienFS `"not-issued"` class (definitive zero FS-visible mutation), every other failure is an issued failure (AlienFS Stage 3/Stage 4), and an uncorrectable read is `ErrEccFault`. The token spelling is frozen with `D2`.
 
-**Trap ABI**: `os-trap` restores the input kernel state whenever a driver reports `ok = nil`. Device service calls and broker requests therefore report only pure, state-free pre-validation failures as failed traps; every outcome that burns a cap, latches quarantine or touches a device is a **successful** trap, `(os-ok kst' (DevOutcome tag detail))`, whose returned kernel state `kst'` is authoritative for burns, quarantine latches and journal state, so the change survives `os-trap`. The payload schema is `tag` (`0 DevOk`, `1 DevErrClean`, `2 DevErrReset`, `3 DevErrIndeterminate`) and `detail` (an `os_sys` error-code index, or `0`). The five `dev_*` services accept only callers holding a device capability; broker requests arrive only over their broker channels. A regression through `OsDriver` asserts that a burned slot and a quarantine latch persist after a `DevErrIndeterminate`.
+**Trap ABI**: `os-trap` restores the input kernel state whenever a driver reports `ok = nil`. Device service calls and broker requests therefore report only pure, state-free pre-validation failures as failed traps; every outcome that burns a cap, latches quarantine or touches a device is a **successful** trap, `(os-ok kst' (DevOutcome tag detail))`, whose returned kernel state `kst'` is authoritative for burns, quarantine latches and journal state, so the change survives `os-trap`. The payload schema is `tag` (`0 DevOk`, `1 DevErrClean`, `2 DevErrReset`, `3 DevErrIndeterminate`), `detail` (the `os_sys` error token string, empty on success), and a typed per-service success value defined in `lib/os_dev.aln` (mapping handle, `irq` object, IOVA, time interval, random bytes). The five `dev_*` services accept only callers holding a device capability; broker requests arrive only over their broker channels. A regression through `OsDriver` asserts that a burned slot and a quarantine latch persist after a `DevErrIndeterminate`.
 
 ### 4.3 Lock Order, Reservations & Single-Owner Quarantine
 
-- **Shared order**: HW-HAL device locks are rank 10 of the single AlienFS/networking order (networking Section 4.1). Inside rank 10: **`PowerResLock -> DevCoordinator -> DevDeliveryGate -> DevQueueBarrier[group, q] -> DmaMapLock -> IommuLock[unit] -> IrqChipLock -> HwRegLock[dev]`** (any path may skip; never invert).
+- **Shared order**: HW-HAL device locks are rank 10 of the single AlienFS/networking order (networking Section 4.1). Inside rank 10: **`PowerResLock -> DevCoordinator -> DevDeliveryGate -> DevQueueBarrier[group, q] -> InstallLock[slot] -> DmaMapLock -> IommuLock[unit] -> IrqChipLock -> HwRegLock[dev]`** (any path may skip; never invert).
 - **Composition**: storage and network I/O enter HW-HAL holding their own locks (AlienFS `Log/AOSB`; networking `IfcQueueLock[ifc, q]`) and take only shared `DevDeliveryGate` and the locks below it. HW-HAL never acquires a rank 1 to 9 lock, never calls up while holding a HW-HAL lock, and posts completions to driver event queues delivered by IPC. Management paths (attach, reset, quarantine, teardown, power transitions) hold no rank 1 to 9 lock.
 - **Wait rules**:
   - Under ranks 4 to 8 no HW-HAL call waits on a device; the only call made there is `dev-dma-freeze(dom, gen)` under `DomainProvLock` (rank 8), which in v1 only sets `dma_frozen[dom, gen]` in `O(1)`. It needs no unmapping because no application frame is device-mapped and driver-role domains never receive AlienFS or network data (Section 2).
@@ -195,7 +199,7 @@ Every state-changing device or broker operation returns `(DevOutcome hst' res)`,
   - Locks held across a bounded wait are limited:
     - An I/O device wait holds at most shared `DevDeliveryGate` and `DevQueueBarrier[group, q]`.
     - The IOMMU invalidation-completion poll holds `IommuLock[unit]` and nothing below it.
-    - No other rank-10 lock (`PowerResLock`, `DevCoordinator`, exclusive `DevDeliveryGate`, `DmaMapLock`, `IrqChipLock`, `HwRegLock`) is held across any wait.
+    - No other rank-10 lock (`PowerResLock`, `DevCoordinator`, exclusive `DevDeliveryGate`, `InstallLock`, `DmaMapLock`, `IrqChipLock`, `HwRegLock`) is held across any wait.
   - Management paths (power, teardown, reset) latch state under their lock, release it, wait, and revalidate after waking. Quarantine latches first and only then drains, so waiters observe the latch, end with the Root 23 classification and release.
 - **Reservations**: an I/O submission is reserved while it holds shared `DevDeliveryGate`, observes its isolation group in state `RUNNING`, and holds `DevQueueBarrier[group, q]`; exclusive `DevDeliveryGate` drains earlier reservations.
 - **`enter-dev-quarantine(group)`**: the first detector (IOMMU fault interrupt, device fatal status, watchdog miss, interrupt storm, ring invariant violation) wins one atomic `RUNNING -> QUARANTINING` transition of the group's state and becomes the single owner; later detectors observe a non-`RUNNING` state and return. Interrupt and fault context does only lock-free work: it latches the transition, masks the group's vectors at lock-free mask points (MSI-X vector-control writes in the kernel-owned table, GIC `ICENABLER` bits) and queues the teardown worker. The worker runs the staged teardown of Section 7.7 holding no rank 1 to 9 lock, including every remapping-entry change, invalidation and wait for in-flight handlers. Only the respawn protocol returns the group to `RUNNING`.
@@ -213,7 +217,7 @@ The roots are pure scalar `fx*` functions with zero imports (`--caps none --stri
 | 5 `os-dev-dma-map-allowed-core` | IOMMU mapping: page-granular IOVA containment, permission, frame kind `0`/`2`, caller provenance, isolating IOMMU |
 | 6 `os-dev-derive-allowed-core` | monotonic derivation of MMIO, IRQ or DMA caps only; no `ONESHOT` parent or child; no `RESET`/`ADMIN` ops to untrusted targets |
 | 7 `os-dev-blk-range-ok` | one NVMe command of `count = NLB + 1` LBAs inside the store range |
-| 8 `os-dev-input-route-ok` | events only from authorized devices; desktop: every event to the input router; otherwise SAK to the shell, other events to focus |
+| 8 `os-dev-input-route-ok` | events only from authorized devices, except non-SAK keyboard events during desktop lock bootstrap; desktop: every event to the input router; otherwise SAK to the shell, other events to focus |
 | 9 `os-time-sample-ok` | sample acceptance: valid current interval at every quality, no downgrade, quorum for `AUTH`, non-empty merged interval |
 | 10-11 `os-time-merge-lo`, `os-time-merge-hi` | merged interval bounds |
 | 12-13 `os-time-lo-at`, `os-time-hi-at` | drift-widened interval at an elapsed time |
@@ -228,7 +232,7 @@ The roots are pure scalar `fx*` functions with zero imports (`--caps none --stri
 | 25 `os-ej-cert-next` | one journal replay step: `INTENT`, `DONE`, `PROG(start, end)`, `BAD` |
 | 26 `os-otp-advance-ok` | monotone OTP counter advance within capacity |
 | 27 `os-sensor-on-ok` | sensor power and capture only with a live controlling channel, a guaranteed privacy indicator and a current `AOSCP1` permit for this sensor and session |
-| 28 `os-consent-ok` | consent-bound broker request: live caller-held `ONESHOT` cap, argument binding, live minter instance and display epoch, unexpired |
+| 28 `os-consent-ok` | consent-bound request burn: live caller-held `ONESHOT` cap, argument binding, live minter instance, display epoch and consumer incarnation, no lock fence, unexpired |
 
 ### 4.5 Lean 4 Theorems & Witnesses
 
@@ -244,10 +248,10 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
 | **`H6_dma_provenance`** | Root 5 `true` implies `frame_kind != 1`, (`frame_kind = 0 => frame_owner = caller_dom && owner_hwm <= 1 && owner_sinks = 63 && owner_frozen = 0`) and (`frame_kind = 2 => frame_owner = 1`). |
 | **`H7_dev_derive_monotonic`** | Root 6 `true` implies `p_flags &&& 1 = 0`, `c_flags &&& 1 = 0`, `p_kind in {0, 2, 3}`, `c_kind = p_kind`, op, window, vector and lease narrowing, sticky flags, untrusted target `=> c_flags &&& 12 = 12 && c_ops &&& 48 = 0 && (c_kind = 2 => c_flags &&& 16 = 16)`, `c_depth = p_depth + 1 <= 8`, `dom_slots < 128`. |
 | **`H8_blk_range_confinement`** | Root 7 `true` implies `cap_lo <= lba`, `lba + count <= cap_hi <= ns_lbas` and `1 <= count <= 65536`. |
-| **`H9_input_trusted_path`** | Root 8 `true` implies a live cap held by `target_dom`, `dev_quarantined = 0`, `dev_epoch_ok = 1`, `dev_authorized = 1`, (`desktop = 1 => target_dom = router_dom`) and (`desktop = 0 => (event_sak = 1 => target_dom = shell_dom) && (event_sak = 0 => target_dom = focus_dom)`). |
+| **`H9_input_trusted_path`** | Root 8 `true` implies a live cap held by `target_dom`, `dev_quarantined = 0`, `dev_epoch_ok = 1`, (`dev_authorized = 1` or (`desktop = 1`, `lock_bootstrap = 1`, `dev_is_kbd = 1`, `event_sak = 0`)), (`desktop = 1 => target_dom = router_dom`) and (`desktop = 0 => (event_sak = 1 => target_dom = shell_dom) && (event_sak = 0 => target_dom = focus_dom)`). |
 | **`H10_time_no_downgrade`** | Root 9 `true` implies `src_q >= cur_q`, `src_q = 3 => quorum_ok = 1`, `s_hi >= floor`, and for `src_q = cur_q` a non-empty `[max(cur_lo, s_lo, floor), min(cur_hi, s_hi)]`. |
 | **`H11_time_merge_sound`** | Root 9 `true` implies `0 <= Root 10`, `Root 10 <= Root 11`, `Root 10 >= floor`, and for `src_q = cur_q` also `Root 10 >= cur_lo` and `Root 11 <= cur_hi`. |
-| **`H12_time_widen_sound`** | Every non-negative Root 12 result is `>= floor` and non-decreasing in `elapsed_ms`; when Roots 12 and 13 are both non-negative, `lo <= hi` and `floor <= hi`, then Root 12 `<=` Root 13. |
+| **`H12_time_widen_sound`** | Every non-negative Root 12 result is `>= floor`; for `e1 <= e2` with both Root 12 results non-negative, the first is `<=` the second; when Roots 12 and 13 are both non-negative, `lo <= hi` and `floor <= hi`, then Root 12 `<=` Root 13. |
 | **`H13_cert_conservative`** | Root 14 `true` implies `q >= min_q >= 2`, `not_before <= now_lo` and `now_hi <= not_after`. |
 | **`H14_rct_exact`** | Root 15 equals its specification: `-1` on invalid input or when `same = 1 && count + 1 >= cutoff`, `1` when `same = 0`, else `count + 1`. |
 | **`H15_apt_exact`** | Root 16 equals its specification, with failure (`count + match >= cutoff`) checked before the window reset (`pos + 1 = window`). |
@@ -262,9 +266,11 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
 | **`H24_journal_step`** | Root 25: every non-negative result has `1 <= units <= 32768`; a non-negative `PROG(a, b)` result is `OPEN` with `cert_from = b` and requires `blk_state <= 1` and `old cert_from <= a < b <= units`; `DONE` succeeds only from `PENDING` and yields `FRESH` with `0`; `INTENT` (with `a = b = 0`) yields `PENDING` with `cert_from = units` from every valid state; `BAD` (with `a = b = 0`) yields `BAD` with `cert_from = units` except that `PENDING` stays `PENDING`; a non-negative result requires `blk_state = 1 => cert_from >= 1`; any other kind, and any `PROG` with `a < cert_from`, yields `-1`. |
 | **`H25_otp_monotone`** | Root 26 is `true` iff `1 <= capacity <= 65535` and `0 <= cur <= value <= capacity`. |
 | **`H26_sensor_indicator`** | Root 27 `true` implies `channel_alive = 1`, `permit_boot = live_boot`, `permit_sensor = sensor`, `permit_sess = sess`, `permit_power_epoch = live_power_epoch`, `now_ms < permit_expires_ms`, (`led_class = 1 => led_readback = 1`) and (`led_class = 0 => ui_indicator = 1`). |
-| **`H27_consent_bound`** | Root 28 `true` implies `cap_active = 1`, `cap_holder = caller_dom`, `cap_gen = caller_gen`, `cap_boot = live_boot`, `cap_oneshot = 1`, `binding_ok = 1`, `minter_gen = live_minter_gen`, `consent_epoch = live_consent_epoch` and `now_ms < expires_ms`. |
+| **`H27_consent_bound`** | Root 28 `true` implies `cap_active = 1`, `cap_holder = caller_dom`, `cap_gen = caller_gen`, `cap_boot = live_boot`, `cap_oneshot = 1`, `binding_ok = 1`, `minter_gen = live_minter_gen`, `consent_epoch = live_consent_epoch`, `consumer_gen = live_consumer_gen`, `lock_ok = 1` and `now_ms < expires_ms`. |
 
-**Witnesses**: Appendix C.7 lists 91 tuples covering all 28 roots, each checked against the reference source: every boolean root has an accepting tuple and a rejecting tuple differing in one or two fields, every integer root has tuples for its valid and `-1` branches, and the Round-1 counterexamples to `H11` and `H25` are included as rejecting tuples. `OsDevAccessObligations.lean` evaluates them `by decide` on the `_typed` functions, so no theorem holds vacuously.
+"Valid inputs" in `H14`, `H15`, `H17` and `H22` means the root's own input guard (its first `cond` test) holds; the theorems quantify over exactly those inputs. The quality-0 interval `[floor, ACC_MAX_ID]` is a wrapper invariant, not something Root 9 checks.
+
+**Witnesses**: Appendix C.7 lists 96 tuples covering all 28 roots, each checked against the reference source: every boolean root has an accepting tuple and a rejecting tuple differing in one or two fields, every integer root has tuples for its valid and `-1` branches, and the Round-1 counterexamples to `H11` and `H25` are included as rejecting tuples. `OsDevAccessObligations.lean` evaluates them `by decide` on the `_typed` functions, so no theorem holds vacuously.
 
 ### 4.6 `AOSH1` Policy Fingerprint, Validator & Demo Profiles
 
@@ -272,21 +278,22 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
 - **Validator (boot minter and `os_dev_cert`, every rule fail-closed with `ERR_ARG`)**:
   - `V1` structure: wire version `2`, rows sorted by their keys with no duplicates, string and count bounds of Appendix A.
   - `V2` trust: one `untrusted` value per `dom_id`, equal to the `AOSP1` `DomainState` value; minting fails closed when any row names a domain other than `1` and the `AOSP1` table is absent; `dom_id = 0` only in broker template rows; every other `dom_id` in `2..DYN_DOM_BASE - 1`, so no static row names a dynamic domain (kernel-resident devices appear only as `dom_id = 1` partitions).
-  - `V3` device grants: `cap_kind in {0, 2, 3, 4}` for every domain other than the kernel (no PIO or ADMIN rows); untrusted grants carry `flags &&& 12 = 12` and never `op_mask &&& 48`; IRQ grants to untrusted domains carry `REQUIRE-IR`; DMA windows are non-empty, page-aligned and disjoint from the x86 interrupt window `0xFEE00000..0xFEEFFFFF`; MMIO windows are page-aligned.
-  - `V4` driver-role exclusivity: a `dom_id` with any MMIO, IRQ or DMA grant has no `AOSP1` `AppGrantSpec` and no `AOSN1` `NetGrantSpec` rows, and no broker grant other than `TIME` `READ-MONO`.
+  - `V3` device grants: `cap_kind in {0, 2, 3, 4}` for every domain other than the kernel (no PIO or ADMIN rows), with operations limited per kind (`MMIO`: `READ`, `WRITE`, `MAP`, and `RESET` only for trusted domains; `IRQ`: `IRQ`; `DMA`: `READ`, `WRITE`, `MAP`; `CLASS`: `READ`, `WRITE`); untrusted grants carry `flags &&& 12 = 12` and never `op_mask &&& 48`; IRQ grants to untrusted domains carry `REQUIRE-IR`; DMA windows are non-empty, page-aligned and disjoint from the x86 interrupt window `0xFEE00000..0xFEEFFFFF`; MMIO windows are page-aligned.
+  - `V4` driver-role exclusivity: a `dom_id` with any MMIO, IRQ or DMA grant has no `AOSP1` `AppGrantSpec` and no `AOSN1` `NetGrantSpec` rows, `net_recv_ok = 0`, and no broker grant other than `TIME` `READ-MONO`.
   - `V4b` driver channels: such a domain's IPC endpoints are exactly its broker channel and the kernel; boot images create no other channel to it, and the kernel refuses later ones.
-  - `V4c` one group per driver: all MMIO, IRQ and DMA grants of one domain resolve to functions of one isolation group.
+  - `V4c` one group per driver: all grants of one domain resolve to functions of one isolation group.
   - `V5` broker grants: `POWER` and `TIME` `SET` only to the input router (`dom=14`, desktop profiles) or `init` (`dom=2`, other profiles), always `ONESHOT-REQUIRED`; `INPUT` only to the input router (desktop) or the shell (other profiles), `ONESHOT-REQUIRED` whenever `AUTHORIZE` is granted; template rows only for `TIME` (`ops <= 3`, flags `UNTRUSTED|COARSE`) and `RNG` (flag `UNTRUSTED`, quota `<= 1,048,576` B/s).
   - `V6` sources: `AUTH` time sources carry a non-zero 32-byte key; raw noise sources (`MMIO-TRNG`, `JITTER`) carry the Section 5.3 RCT and APT cutoffs recomputed from their credited min-entropy; every other source carries the stuck-output RCT cutoff `2` and no APT, except `BOOT-SEED`, which carries no cutoffs and no credit.
-  - `V7` partitions: page- and erase-block-aligned, outside every write-protected range, with an evidence class allowed for the media type; `grant_id = 0` iff `dom_id = 1`. Overlap, write protection and one store per controller are checked on the resolved physical identity (PCI function and `nsid`, or flash chip and offset), never on grant IDs. Writable store partitions pin a non-zero `media_id` (NVMe NGUID, or EUI-64 zero-extended; SPI flash factory unique ID zero-extended), so a replaced medium needs explicit re-provisioning. Each raw-flash store has exactly one `HAL-RESERVED` partition on the same chip that holds its journal pool, and spare blocks come from the store partition's own good blocks beyond its logical count; all extents are disjoint and resolved against the discovered topology.
+  - `V7` partitions: page- and erase-block-aligned, outside every write-protected range, with an evidence class allowed for the media type; `grant_id = 0` iff `dom_id = 1`. Overlap, write protection and one store per controller are checked on the resolved physical identity (PCI function and `nsid`, or flash chip and offset), never on grant IDs. Writable store partitions pin a non-zero `media_id` (NVMe NGUID, or EUI-64 zero-extended; SPI flash factory unique ID zero-extended), so a replaced medium needs explicit re-provisioning. Each raw-flash store has exactly one `HAL-RESERVED` partition on the same chip that holds its journal pool. Its geometry is signed: `n_logical` in the store row, and `N_j` and `jseg_blocks` in the reserved row. Spare blocks come from the store partition's own good blocks beyond `n_logical`, and `usable-bytes` excludes them. All extents are disjoint and resolved against the discovered topology.
   - `V8` constants: only known keys, each within its range (Appendix A).
   - `V9` binding: PCI grants pin a BDF selector with a present bit (`match_b = 2^32 | segment << 16 | bus << 8 | device << 3 | function`, so `00:00.0` is expressible); every grant of one `dom_id` and BDF binds the same discovered instance; the boot-resolved topology and the IOMMU mode go into a boot audit record.
   - `V10` the device flag `ONESHOT` is never set on a boot grant (and Root 6 never adds it).
+  - `V12` driver watchdog rows: every driver-role domain's watchdog row is non-critical with action `RESTART-DOMAIN`.
   - Authenticity: the boot minter accepts an `AOSH1` table only when its digest equals the boot design's signed `AOSU1.aosh1` (`D7`); a mismatch fails before any device capability is minted or device DMA is enabled.
 - **Certified properties (`AlienOsDevCert.lean`)**: `manifest_untrusted_drivers_flagged`, `manifest_no_admin_to_untrusted`, `manifest_driver_role_exclusive`, `manifest_files_zero_device_grants` (`dom=3`), `manifest_alienpic_zero_device_grants` (`dom=6`), `manifest_browser_zero_device_grants` (`dom=5`), `manifest_dynamic_template_untrusted_coarse`, `manifest_power_router_oneshot`, `manifest_writable_store_media_pinned`, and both demo digests as named constants. They certify the pinned rows; IOMMU presence is checked at boot (Root 5 `iommu_ok`).
 - **Demo profiles** (Appendix C.1):
-  - **`T3-HW` x86-64** (`aosh1_demo_t3hw`, 1,184 B): `blk_drv` (`dom=40`) holds NVMe BAR0 `[0, 0x2000)` at BDF `00:04.0`, two remapped vectors and a 64 MiB DMA window; `usb_drv` (`dom=41`) holds xHCI BAR0 `[0, 0x3000)` at BDF `00:05.0`, one vector and a 16 MiB DMA window (both windows assume the MSI-X table and PBA sit above them; binding fails closed otherwise); `files`, `alien-browser` and `alien-pic` hold time and RNG; the input router `dom=14` alone holds input, time `SET` and power, each `ONESHOT-REQUIRED`; `timed` holds the `RngCap` for its Roughtime nonces; drivers heartbeat every 500 ms with 500 ms grace; dynamic untrusted domains receive coarse untrusted time and a 64 KiB/s RNG quota from the template rows; the AlienFS store is 256 MiB of NVMe namespace 1 (pinned `media_id`) with `512 B` program units and `TWO-PHASE` erase; the Roughtime source pins its dialect.
-  - **`T1-Enc` AArch64 SPI-NOR board** (`aosh1_demo_t1enc`, 450 B): all drivers kernel-resident; a 6 MiB AlienFS partition on an 8 MiB non-ECC NOR (pinned `media_id`) with `JOURNALED-ATOMIC` evidence (read-only until `D2` ratifies the class, Section 6.2), a 1 MiB HAL-reserved journal and spare region, bootloader range `[0, 0x100000)` write-protected; a raw-byte TRNG credited at 2 bits per byte with RCT cutoff `11` and APT cutoff `178`; no `AUTH` time source.
+  - **`T3-HW` x86-64** (`aosh1_demo_t3hw`, 1,192 B): `blk_drv` (`dom=40`) holds NVMe BAR0 `[0, 0x2000)` at BDF `00:04.0`, two remapped vectors and a 64 MiB DMA window; `usb_drv` (`dom=41`) holds xHCI BAR0 `[0, 0x3000)` at BDF `00:05.0`, one vector and a 16 MiB DMA window (both windows assume the MSI-X table and PBA sit above them; binding fails closed otherwise); `files`, `alien-browser` and `alien-pic` hold time and RNG; the input router `dom=14` alone holds input, time `SET` and power, each `ONESHOT-REQUIRED`; `timed` holds the `RngCap` for its Roughtime nonces; drivers heartbeat every 500 ms with 500 ms grace; the template rows (coarse untrusted time, a 64 KiB/s RNG quota) stay unused until the core defines dynamic domains; the AlienFS store is 256 MiB of NVMe namespace 1 (pinned `media_id`) with `512 B` program units and `TWO-PHASE` erase; the Roughtime source pins its dialect.
+  - **`T1-Enc` AArch64 SPI-NOR board** (`aosh1_demo_t1enc`, 466 B): all drivers kernel-resident; a 6 MiB AlienFS partition on an 8 MiB non-ECC NOR (pinned `media_id`) with `JOURNALED-ATOMIC` evidence (read-only until `D2` ratifies the class, Section 6.2), a 1 MiB HAL-reserved journal region (`N_j = 16`, `jseg_blocks = 4`, signed), bootloader range `[0, 0x100000)` write-protected; a raw-byte TRNG credited at 2 bits per byte with RCT cutoff `11` and APT cutoff `178`; no `AUTH` time source.
 
 ---
 
@@ -297,11 +304,13 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
 - A broker is a trusted service with one pure decision core and tier adapters: kernel-resident on `T0`/`T1`, Ring-3 domains `33..36` on `T2`/`T3-HW`, the kernel worker on `T3-Wasm`. The decision code is byte-identical across tiers.
 - **Broker capabilities** (`TimeCap`, `RngCap`, `InputCap`, `PowerCap`) are minted at boot from `BrokerGrantSpec` rows and exchanged over Layer-0 IPC channels; no Layer-0 syscall is added and `lib/os.aln` is untouched (typed wrappers live in `lib/os_dev.aln`). They are non-delegable in v1. When `init` spawns a dynamic untrusted domain, each broker mints that domain's template caps (rows with `dom_id = 0`) bound to its `(dom_id, gen, boot_id)`.
 - **Encodings**: `broker` `1 TIME` (ops `1 READ-MONO`, `2 READ-WALL`, `4 SET`), `2 RNG` (op `1 READ`; `quota` in bytes per second), `3 INPUT` (ops `1 RECEIVE`, `2 AUTHORIZE`), `4 POWER` (ops `1 REBOOT`, `2 POWEROFF`); `flags` `1 ONESHOT-REQUIRED` (applies to `SET`, `AUTHORIZE`, `REBOOT`, `POWEROFF`), `4 UNTRUSTED`, `32 COARSE` (time only).
-- **Consent binding (Root 28, `H27`)**: a request needing `ONESHOT-REQUIRED` presents a `ONESHOT` cap minted for that single request by the input router `dom=14` after its secure-overlay confirmation (desktop profiles), or by the kernel for `init` (other profiles). The cap binds `(boot_id, action, consent_id, sha256(canonical args), minter_gen, consent_epoch, expires_ms)`: the minting instance's generation, the display epoch in which the decision was confirmed, and an expiry (the desktop uses `decided_ms + 5,000 ms`). In one critical section of its broker, the broker:
+- **Consent binding (Root 28, `H27`)**: a request needing `ONESHOT-REQUIRED` presents a `ONESHOT` cap minted for that single request by the input router `dom=14` after its secure-overlay confirmation (desktop profiles), or by the kernel for `init` (other profiles). The cap binds `(boot_id, action, consent_id, sha256(canonical args), minter_gen, consent_epoch, expires_ms)`: the minting instance's generation, the display epoch in which the decision was confirmed, and an expiry (the desktop uses `decided_ms + 5,000 ms`). The burn is a kernel receipt-burn transition, serialized with the desktop's lock fence (`D4i`). In it, the kernel:
   1. recomputes the digest (`binding_ok`);
-  2. evaluates Root 28 against the live minter generation, display epoch and `now_ms`;
+  2. evaluates Root 28 against the live minter generation, display epoch, consumer incarnation (`powerd`, `timed` or `inputd`), lock state (`lock_ok = 1` only before the lock fence begins) and `now_ms`;
   3. for power requests, feeds the result to Root 20 as `binding_ok`;
-  4. burns the cap immediately before the side effect.
+  4. burns the cap; the consumer then performs the side effect.
+
+  A cap burned before the lock fence may complete after it; none burns after it.
 
   A consent minted by a crashed or restarted router instance, confirmed in a display epoch that has since ended, or stale is therefore void, and every cap is single-use. The desktop's own trusted-confirmation path accepts only authorized live input (Section 7.5, `D6`).
 - Every broker request returns a `DevOutcome` through the trap ABI of Section 4.2.
@@ -311,31 +320,36 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
 - **Monotonic clock**: one boot-local `mono_us` (52-bit, about 142 years) from the invariant TSC (`CPUID.80000007H:EDX[8]`; frequency from `CPUID` leaf `0x15` or the VMM-provided `tsc_khz`; per-CPU offsets checked at bring-up), the Arm generic timer, or the host on `T3-Wasm`. When the invariant TSC is absent, its frequency is unknown or the offset check fails, `mono_us` comes from the HPET main counter (64-bit mode) or the ACPI PM timer extended in software, and `TimePage` raw counter fields are zero (IPC reads only). AlienFS leases use `now_ms = max(1, floor(mono_us / 1000))`, never wall time.
 - **Wall-time state**: `TimeState(boot_id, quality, base_mono_us, utc_lo_ms, utc_hi_ms, floor_ms, drift_ppm, epoch)` with qualities `0 FLOOR`, `1 UNAUTH`, `2 HOST-TRUSTED`, `3 AUTH`; quality `0` carries the interval `[floor_ms, ACC_MAX_ID]`. A query returns `[Root 12, Root 13]` at `elapsed_ms` since `base_mono_us`.
 - **Advance-then-merge**: every reply interval is first advanced to one common instant `m` (the latest receipt) with Roots 12-13; the combined sample must pass Root 9, merges with Roots 10-11, and finally `base_mono_us = m`. Within one quality level the lower bound never decreases (`H11`, `H12`); an upgrade to a higher quality replaces the interval.
-- **Sources**: `UNAUTH` (CMOS RTC, PL031, I2C RTCs through `os_hal_i2c`; a consent-bound `SET` also yields `UNAUTH`); `HOST-TRUSTED` (`T3-Wasm` host clock); `AUTH`: Roughtime or, once its crypto dependencies land, NTS (RFC 8915, `D5`).
-- **Roughtime verification** (read-only `ed25519-verify` and `sha512`, in the `dialect` pinned by the source row; each row also names its `operator`, Appendix B.1): the request carries a fresh 32-byte nonce from `timed`'s own `RngCap` and the pinned `VER` value. The reply is accepted only if the delegation (`DELE`) verifies under the pinned long-term key, the signed response (`SREP`) verifies under the delegated key, the midpoint lies inside the delegation's `[MINT, MAXT]`, and the Merkle path (`PATH`, `INDX`) proves the nonce's inclusion under the signed root. A reply sent at local `t_send` and received at `t_recv` with midpoint `T` and radius `R` gives the interval `[T - R, T + R + (t_recv - t_send)]` at instant `t_recv`.
+- **Sources**: `UNAUTH` (CMOS RTC, PL031, I2C RTCs through `os_hal_i2c`; a consent-bound `SET` also yields `UNAUTH`); `HOST-TRUSTED` (`T3-Wasm` host clock); `AUTH`: Roughtime. NTS (RFC 8915) is deferred in v1, because its key establishment needs TLS over TCP, which a UDP-only `timed` row cannot carry, and because its AEAD and exporter depend on `D5`.
+- **Roughtime verification** (read-only `ed25519-verify` and `sha512`, in the `dialect` pinned by the source row; each row also names its `operator`, Appendix B.1): the request carries a fresh 32-byte nonce from `timed`'s own `RngCap` and the pinned `VER` value. The dialect pins the exact transcript: request framing, signature context strings, the nonce-leaf and Merkle-node hashing, and timestamp units. `ahal-4b` ships the pinned draft's published test vectors. The reply is accepted only if the delegation (`DELE`) verifies under the pinned long-term key, the signed response (`SREP`) verifies under the delegated key, the midpoint lies inside the delegation's `[MINT, MAXT]`, and the Merkle path (`PATH`, `INDX`) proves the nonce's inclusion under the signed root. A reply sent at local `t_send` and received at `t_recv` with midpoint `T` and radius `R` gives the interval `[T - R, T + R + rtt + d]` at instant `t_recv`, where `rtt = t_recv - t_send` and `d = ceil(rtt * drift_ppm / 10^6)` covers the local clock's error over the round trip. Public time servers need networking's amendment; until then `AUTH` sources are on-link LAN servers (networking v6.0), and the demo host name is a fixture.
 - **Fault tolerance**: with `n` configured `AUTH` sources run by distinct `operator` IDs and `f = floor((n - 1) / 2)`, `timed` collects replies within the round deadline. Each reply counts only if fresh (nonce echoed in the round), and only one reply counts per operator.
   - With `r` such replies, `quorum_ok = 1` iff `r >= f + 1` and the region covered by at least `r - f` of the intervals (advanced to the round's common instant) is non-empty; the merged sample is the smallest interval containing that region.
   - Every honest interval contains the true time, and at least `r - f` replies are honest, so the region contains it; faulty replies can only widen the result, which fails certificate checks closed.
   - Otherwise the round fails, the state is unchanged and holdover continues.
   - A single configured source (the `T3-HW` demo) is trusted outright (`f = 0`); production profiles should configure at least three operators.
-- **Floor policy**: only results of quality `>= 2` raise the floor (`floor_ms = max(floor_ms, lo)`), persisted at most once per minute (`T1` and up: a `timed`-owned AlienFS object, `D1`; `T0`: build floor only). Floor jumps have a cumulative budget anchored by a separately persisted `anchor_floor_ms`. Only agreement of at least two `AUTH` replies from distinct operators, or a consent-bound `SET`, may move the anchor; otherwise the floor may not exceed `anchor_floor_ms + FLOOR_JUMP_MAX_MS` (default 7 days), across reboots as well. Repeated updates and reboots cannot ratchet past the budget, and not raising the floor is always safe. A consent-bound `SET` with a floor-reset argument recovers a poisoned floor; it rewrites the anchor, the persisted floor and the published state.
+- **Floor policy**: only results of quality `>= 2` raise the floor (`floor_ms = max(floor_ms, lo)`), persisted at most once per minute (`T1` and up: a `timed`-owned AlienFS object, `D1`; `T0`: build floor only). Floor jumps have a cumulative budget anchored by a persisted `anchor_floor_ms`.
+  - The anchor moves only to the `lo` of an accepted quorum round whose region is covered by at least `max(2, f + 1)` fresh replies from distinct operators, or by a consent-bound `SET`.
+  - Otherwise the floor may not exceed `anchor_floor_ms + FLOOR_JUMP_MAX_MS` (default 7 days), across reboots as well. Up to `f` colluding operators cannot move the anchor, repeated updates and reboots cannot ratchet past the budget, and not raising the floor is always safe.
+  - Anchor and floor are one crash-atomic AlienFS object.
+  - On single-operator profiles the anchor moves only by consent, so the floor stops 7 days past the build or last consented anchor.
+  - A consent-bound `SET` with a floor-reset argument recovers a poisoned floor; it rewrites the anchor, the persisted floor and the published state.
 - **Holdover**: without an `AUTH` sample for `TIME_HOLDOVER_MS` (default 24 h) the quality drops to `UNAUTH`; drift widening already makes certificate checks fail as the interval grows.
-- **Consumer contract**: certificate validity uses Root 14 over the whole interval with `min_q = 3` (native TLS, networking v3.0 Sections 6.1/6.3) or `2` (`T3-Wasm`). X.509 seconds convert conservatively: `not_before_ms = s * 1000`, `not_after_ms = s * 1000 + 999`. Pinned-key connections (networking `tls_mode = 3`) need no time, so authenticated sources bootstrap without circularity.
+- **Consumer contract**: certificate validity uses Root 14 over the whole interval with `min_q = 3` (native TLS, networking v6.0 Sections 6.1/6.3) or `2` (`T3-Wasm`). X.509 seconds convert as `not_before_ms = s * 1000`, `not_after_ms = s * 1000 + 999`. That is exactly RFC 5280's inclusive comparison at second granularity (`floor(t / 1000) <= s` iff `t <= s * 1000 + 999`), not an extension. Pinned-key connections (networking `tls_mode = 3`) need no time, so authenticated sources bootstrap without circularity.
 - **Quality-0 interval**: the `[floor_ms, ACC_MAX_ID]` interval of quality `0` is never widened (it saturates); Roots 12-13 apply only from quality `1` up.
-- **`TimePage` (`AOSTP1`, Appendix B.3)**: read-only pages updated under a seqlock (`D4b`; the writer makes `seq` odd, writes the fields, issues a release fence and makes `seq` even), one per permission class: `MONO`, `WALL`, `COARSE-MONO` and `COARSE-WALL`. A `TimeCap` maps exactly the page of its class, so mono-only holders never see wall fields. Each page carries `valid_until_mono_us`. A reader that finds `now > valid_until_mono_us` (holdover expiry, broker stall) treats the page as stale and uses an IPC read. Readers retry at most 64 times, then fall back to an IPC read. `seq` is a u64 advanced by 2 per update and never wraps. Revoking a `TimeCap` unmaps its page with a TLB shootdown; a writer that dies with an odd `seq` is replaced by the broker's respawn, which rewrites the page. Coarse pages carry no raw counter fields, 1 ms quantization and a base the kernel tick advances independently of the broker, so `valid_until_mono_us` is checked against that base and a stalled broker is detected. A PM-timer fallback is read by the kernel tick at least twice per counter wrap. They work only together with disabling direct counter access for untrusted domains (`D4f`). On `T3-Wasm` timing is host-relative: the browser's own coarsening applies and is outside HW-HAL confinement.
+- **`TimePage` (`AOSTP1`, Appendix B.3)**: read-only pages with one publisher, the kernel. The broker submits each new sample over IPC, and the kernel advances the coarse clock each tick. Updates use a seqlock (`D4b`): the writer stores `seq` odd, issues a store-store fence, writes the fields as relaxed atomic stores, issues a release fence and stores `seq` even. There is one page per permission class: `MONO`, `WALL`, `COARSE-MONO` and `COARSE-WALL`. A `TimeCap` maps exactly the page of its class, so mono-only holders never see wall fields. Each page carries `valid_until_mono_us`. A reader that finds `now > valid_until_mono_us` (holdover expiry, broker stall) treats the page as stale and uses an IPC read. Readers retry at most 64 times, then fall back to an IPC read. `seq` is a u64 advanced by 2 per update and never wraps. Revoking a `TimeCap` unmaps its page with a TLB shootdown; a writer that dies with an odd `seq` is replaced by the broker's respawn, which rewrites the page. Coarse pages carry no raw counter fields and 1 ms quantization. A separate `coarse_now_us` field, advanced by the kernel tick, is the live clock. The sample anchor (`base_mono_us` and the UTC bounds) changes only with a new sample, and `valid_until_mono_us` is checked against `coarse_now_us`, so a stalled broker is detected. A PM-timer fallback is read by the kernel tick at least twice per counter wrap. They work only together with disabling direct counter access for untrusted domains (`D4f`). On `T3-Wasm` timing is host-relative: the browser's own coarsening applies and is outside HW-HAL confinement.
 
 ### 5.3 Hardware Entropy & CSPRNG Broker (`os_rng`)
 
 - **Ownership split**: HW-HAL owns entropy sources, health tests on raw source samples, entropy accounting, reseed scheduling and the release gate (Root 17); the crypto owners own conditioning, the DRBG, zeroization and the AlienOS binding of `sys-random-bytes` (`D5`; ownership of the health tests is to be confirmed by them). `os_rng` implements no cryptographic primitive.
 - **Sources**: `1 CPU-SEED` (`RDSEED`, gated by `CPUID.(EAX=7,ECX=0):EBX[18]`; `RNDRRS`, gated by `ID_AA64ISAR0_EL1.RNDR >= 1`), `2 CPU-RAND` (`RDRAND`, `CPUID.01H:ECX[30]`; `RNDR`), `3 VIRTIO-RNG`, `4 MMIO-TRNG`, `5 TPM2` (through `os_hal_tpm`), `6 BOOT-SEED` (DTB `/chosen/rng-seed`, mixed in once per boot as uncredited additional input and never after a restore-generation change), `7 HOST-CSPRNG`, `8 JITTER` (reserved). Instruction sources retry at most 10 times per word with a pause and report failure through the carry flag (`RDRAND`/`RDSEED`) or `NZCV` (`RNDR`/`RNDRRS`); raw words stay in byte strings.
-- **Health tests**: SP 800-90B start-up testing over the first 1,024 samples before any credit, then continuous RCT (`C = 1 + ceil(20 / H)`) and APT on raw noise sources through Roots 15-16. Both the standard's APT and this implementation count the window's reference sample. The cutoff here is the smallest `C` with `P[1 + Binom(W - 1, 2^-H) >= C] <= 2^-20`, which gives `178` for `H = 2`, `W = 512`. That is a deliberate deviation, one count less sensitive than the SP 800-90B formula `1 + CRITBINOM(W, 2^-H, 1 - 2^-20) = 177`, whose false-alarm probability under the exact counting distribution is `1.198 x 10^-6 > 2^-20`. A source using `178` is therefore not conformant for SP 800-90B validation; profiles that need validation set the cutoff to the standard's value. Conditioned instruction outputs get a stuck-output RCT with cutoff `2` on 64-bit words. A failing source is unhealthy for the rest of the boot; a restart repeats the start-up test.
+- **Health tests**: SP 800-90B start-up testing over the first 1,024 samples before any credit, then continuous RCT (`C = 1 + ceil(20 / H)`) and APT on raw noise sources through Roots 15-16. Both the standard's APT and this implementation count the window's reference sample. The cutoff here is the smallest `C` with `P[1 + Binom(W - 1, 2^-H) >= C] <= 2^-20`, which gives `178` for `H = 2`, `W = 512`. That is a deliberate deviation, one count less sensitive than the SP 800-90B formula `1 + CRITBINOM(W, 2^-H, 1 - 2^-20) = 177`, whose false-alarm probability under the exact counting distribution is `1.198 x 10^-6 > 2^-20`. A source using `178` is therefore not conformant for SP 800-90B validation; profiles that need validation set platform constant `15 RNG_APT_STANDARD = 1`, and validator `V6` then requires the standard's value. Passing RCT and APT is not itself a min-entropy estimate: per-source credit comes from source qualification. Conditioned instruction outputs get a stuck-output RCT with cutoff `2` on 64-bit words. A failing source is unhealthy for the rest of the boot; a restart repeats the start-up test.
 - **Credit binding and accounting**: every health-tested sample is consumed at most once. An instantiate or reseed records exactly which samples it consumed and their credit, and `seed_bits` counts only those. Sources are assigned independence classes in the manifest (for example `RDRAND` and `RDSEED` of one CPU share a class). A class contributes at most the largest per-source credit among its members, never their sum. `credited_healthy = 1` requires every credited source to be still healthy at release; a later failure forces a reseed from the remaining healthy sources.
 - **Restore generation and release transaction**: `gen_match` compares the DRBG's recorded 128-bit restore generation with the live one, a clone-unique random identifier the VMM rewrites on every warm reset or snapshot restore (`D4g`, the VMGenID model). A release reads the generation, generates, re-reads the generation, and delivers only if both reads match; on any change it discards the output and all queued results and reseeds from fresh source output.
 - **Clone safety needs a resume barrier**: a snapshot taken between the second read and delivery would still deliver the same bytes in both clones. Clone safety is advertised only when all of the following hold; otherwise a platform advertises DRBG clone safety only across reboots (Section 1.2):
   - `D4g`'s resume barrier: on restore, the VMM raises the generation change and the kernel invalidates all prepared output before any guest thread runs.
   - The generation is read atomically (a 128-bit read under the page's seqlock).
   - Every delivery path (syscall, IPC and PAL) re-checks the generation at its final copy-out.
-  - After a restore, virtual sources (`VIRTIO-RNG`, `HOST-CSPRNG`) count as possibly replayed until the DRBG has reseeded from instruction or TPM sources.
+  - After a restore, every virtualized source counts as possibly replayed, including emulated CPU instructions and a virtual TPM with restored state. The DRBG reseeds from a qualified post-restore channel that the VMM fills with fresh host entropy independent of guest snapshot state, delivered with the generation change, and mixes the 128-bit generation in as a clone-unique input.
 
   Consumers that need clone uniqueness bind the generation into their own state.
 - **Service**: `RngCap` `READ n` (`1 <= n <= 65,536` per request, per-domain quota); the DRBG runs inside `entropyd` on `T2`/`T3-HW` and inside the kernel on `T1-Enc`/`T1-TLS`.
@@ -343,6 +357,7 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
 ### 5.4 Watchdog & Power Broker (`os_power`)
 
 - **Hardware watchdogs** (kernel-resident register access): SBSA Generic Watchdog, SP805, BCM2835 PM watchdog, and the PCI i6300ESB on x86-64 virtual machines (adapter in `os_hal_pci`); timeout `WDT_TIMEOUT_MS` (default 30 s, clamped to the hardware maximum), petted at least every `WDT_PET_MS` (default 10 s) while Root 19 holds.
+- **Driver rows**: driver-role domains' watchdog rows are non-critical with action `RESTART-DOMAIN` (validator `V12`), so a quarantined or failing device can never stop pets or reset the system.
 - **Client liveness (challenge-response)**: each period the kernel sends every manifest client a fresh challenge with a send deadline. A heartbeat counts only if it echoes the current challenge of the client's live generation before the deadline. At most one challenge is outstanding per client generation, so queued, duplicated or old-generation heartbeats never count. Root 18 judges liveness on the kernel-stamped time of the last valid reply. A miss runs the client's action (`1 RESTART-DOMAIN`, `2 SYSTEM-RESET`). A critical client also counts in Root 19, so the hardware resets the system unless the restarted client answers within one hardware timeout. This proves liveness, not progress. Drivers additionally report a progress counter that must advance while work is outstanding, and the driver watchdog treats a stalled counter as a miss.
 - **No zombie petting (Root 19, `H18`)**: pets need every critical client alive, the kernel tick advancing, no pending transition, no quarantine of the watchdog/power broker itself or kernel-global failure, and either `powerd` alive or, during a trial, trial progress. Device-group quarantine never stops pets, so one faulting device cannot force a system reset.
 - **Trial on every boot** (boot/package design, its SPINE-9):
@@ -359,10 +374,11 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
      A request that finds a transition pending gets `DevErrClean`. The global deadline starts here; pets stop, so the transition must finish within one hardware timeout or the watchdog resets the system.
   3. **Quiesce** with no HW-HAL lock held: AlienFS `fs-quiesce` (`D2`), then networking `net-quiesce(ifc)` per interface (networking Section 7.5).
   4. **Devices**:
-     - Under exclusive `DevCoordinator`, only latch `draining` (no new submissions), then release it.
+     - Move every isolation group `RUNNING -> DRAINING`, the same admission latch submissions observe, so no new reservation starts. A group already `QUARANTINING` stays with its teardown owner, and power waits for that teardown.
+     - Wait, holding no lock, until each group's earlier reservations complete or time out.
      - Holding no rank-10 lock across device waits (Section 4.3): stop and revoke drivers; perform NVMe normal shutdown (`CC.SHN = 01b`, wait `CSTS.SHST = 10b`), xHCI halt and flash idle; clear bus mastering on every function; and set every IOMMU context or stream table entry to abort with completed invalidations. IOMMUs stay enabled and blocking, never disabled or in bypass.
      - Teardowns of quarantined groups proceed concurrently.
-  5. **Commit (Root 21)**: all three quiesce flags, or the kernel's own deadline path (`caller_dom = 1`, deadline passed, `force = 1`). The forced path still performs step 4's bus-master and IOMMU fence (bounded, no device-completion waits) before step 6, and never releases or reuses DMA-reachable memory.
+  5. **Commit (Root 21)**: all three quiesce flags, or the kernel's own deadline path (`caller_dom = 1`, deadline passed, `force = 1`). The forced path still performs step 4's bus-master and IOMMU fence (bounded, no device-completion waits) before step 6, and never releases or reuses DMA-reachable memory. If the IOMMU fence itself cannot be acknowledged, the kernel uses a platform reset qualified to stop DMA, or halts without returning memory to use.
   6. **Platform action**: PSCI `SYSTEM_RESET`/`SYSTEM_OFF` on Arm64; on x86-64 the FADT `RESET_REG`, then `0xCF9`, then a triple fault; power-off through `SLEEP_CONTROL_REG` (hardware-reduced ACPI) or `PM1a_CNT`/`PM1b_CNT` with the manifest's `ACPI_S5_SLP_TYPA/B`, else the AlienOS VMM shutdown port. If every action returns, the system stays quiesced and the stopped pets let the watchdog reset it. Without a hardware watchdog, the kernel retries the actions a bounded number of times and then halts every CPU with interrupts disabled. A consented `POWEROFF` therefore authorizes "power off, or reset if power-off fails", and the consent prompt says so.
 - **Power-fail warning** (brown-out interrupt): a best-effort admission latch; every new program or erase is refused as `DevErrClean`; commands already in flight are covered by Section 6.2.
 
@@ -374,21 +390,22 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
   - On `T2`/`T3-HW` the transport runs in the Ring-3 `tpm_drv` (`dom=37`, MMIO only, no DMA). The transport claims availability only. Integrity covers only commands in the keystore's authenticated (salted HMAC) sessions, and confidentiality only the parameters it encrypts (boot/package design).
 - **OTP counters**: thermometer-coded fuses with ids `1 SVN`, `2 RECOVERY-SVN`, `3 TRUST-EPOCH`, `4 WIPE-EPOCH`, `5 OWNER-SVN` (reserved, unused by the boot design in v1); `otp-counter-read(id)`, `otp-counter-capacity(id)` (fused width) and `otp-counter-advance(id, value)` admitted by Root 26 (`ERR_LIMIT` above capacity, `ERR_ARG` below the current value), which burns, verifies and returns the stored value. Fuses never unburn, so an interrupted burn reads back `old <= value <= new`, exactly `new` only on `DevOk`; a weak bit still unstable after the bounded verify retries is `DevErrIndeterminate`.
 - **OTP anchor slots**: `otp-slot-count`, `otp-slot-read(i)` and `otp-slot-burn(i, bytes)` expose write-once multi-byte fuse rows for the keystore's hardware anchors.
-  - Rows are burned in increasing index order. A burn programs, verifies and returns `DevOk` only on an exact readback.
-  - The active anchor is the highest-index row whose keystore check verifies, and each row embeds a strictly increasing epoch. An interrupted burn leaves a row the check rejects, so selection falls back to the previous valid row until the next row is burned.
+  - Rows have a canonical HAL format: `payload || u16 zeros(payload)` (Appendix B.5). An unburned row reads all zero; a burn only sets bits, so an interrupted burn raises the payload's zero count while it can only lower the stored count, and the row never verifies. Rows are burned in increasing index order; a burn verifies and returns `DevOk` only on an exact readback.
+  - The active anchor is the highest-index verifying row, and each row embeds a strictly increasing epoch. An interrupted burn leaves a non-verifying row, so selection falls back to the previous valid row. The joint transition with the `TRUST-EPOCH` counter follows the boot design's gap-recovery rule (`D7`).
   - A board's slot count is its anchor budget.
 - **OTP program lock**: `otp-program-lock(bank)` sets the SoC's fuse write lock until reset, for one bank where the SoC has per-bank locks and globally otherwise. `BOOT-STAGE1` sets it before handing off to any non-vendor mode. Boards without a lock report `ERR_NOSYS`, and the board map records that residual. Where only a global lock exists, the board map marks the owner-scoped counter unavailable after the lock.
 - **UDS (DICE)**: a Stage-1-only transaction. `otp-uds-read-once` exists only in `BOOT-STAGE1` builds and only before the lock. It copies the 32-byte unique device secret into a caller buffer, which the caller derives from and then zeroizes. `otp-uds-lock` sets the SoC's sticky read lock until reset, which also disables any hardware KDF keyed by the UDS. Stage 1 calls the lock unconditionally before any hand-off, and an unlocked hand-off is a boot failure. Reads after the lock fail `ERR_RO`; where the silicon has no sticky lock the capability is absent (`ERR_NOSYS`); runtime kernels never link `otp-uds-read-once`.
-- **`BOOT-STAGE1`**: a freestanding subset (Section 3.1) for the immutable pre-kernel stage: OTP read, slots, program lock and UDS lock, `wdt-arm`, and the TPM transport. It has no flash write path; boot-control writes on raw flash happen in the kernel through `os_hal_flash` under a qualified evidence class and are otherwise unavailable (`D7`). Every Stage-1 timeout returns `DevErrIndeterminate` once and is never retried indefinitely, so Stage 1 can fail closed to "no device keys this boot". The runtime `tpm_drv` uses the same transport transducers.
+- **`BOOT-STAGE1`**: a freestanding subset (Section 3.1) for the immutable pre-kernel stage: OTP read, slots, program lock and UDS lock, `wdt-arm`, and the TPM transport. It has no flash write path. Stage 1 writes boot control through the board's qualified pre-boot storage service; a board without one boots in the boot design's restricted mode, with trial boot unavailable (`D7`). Runtime adapters live in `os_hal_rot_drv`. Every Stage-1 timeout returns `DevErrIndeterminate` once and is never retried indefinitely, so Stage 1 can fail closed to "no device keys this boot". The runtime `tpm_drv` uses the same transport transducers.
 - **Not provided in v1**: an RPMB transport (no eMMC or UFS driver) and secure-world services; recorded as a `D7` gap.
 
 ### 5.6 Sensors, Privacy Indicators & Capture Permits (`os_hal_sensor`)
 
-- **Interface (`SensorOps`)** for the media broker (`dom=16`): `sensor-power(on/off)` with an off acknowledgment carrying the new `power_epoch` (which starts at `1` at boot), `led-class` (`0 NONE`, `1 SOFTWARE`, `2 HARDWIRED`), `led-set` and `led-state` readback, and a dead-man switch: the kernel powers the sensor off when the controlling channel from `dom=16` dies.
+- **Interface (`SensorOps`)** for the media broker (`dom=16`): `sensor-power(on/off, cmd_id)` with a monotonic `cmd_id`, whose acknowledgment echoes `(boot_id, attachment, sess_id, cmd_id, prior power_epoch, resulting power_epoch, state)` and is accepted once, only for the outstanding command (`power_epoch` starts at `1` at boot); `led-class` (`0 NONE`, `1 SOFTWARE`, `2 HARDWIRED`), `led-set` and `led-state` readback, and a dead-man switch: the kernel powers the sensor off when the controlling channel from `dom=16` dies.
 - **Capture permits (`AOSCP1`, Appendix B.4)**: one read-only kernel page per sensor, written only by the kernel under a seqlock with the `TimePage` reader rules. Fields, in order: `boot_id`, `sensor`, `sess_id`, `sess_epoch`, `power_epoch`, `display_epoch`, `expires_ms`.
   - `power_epoch` is kernel-owned and advances on every sensor power-off (dead-man, expiry and fault included).
   - The desktop design renews `expires_ms` only from a strictly newer presentation report of the live display, and revokes synchronously by writing `expires_ms = 0`.
-  - The sensor driver checks the permit at power-on, before every capture and before delivering every captured frame; a failed or stale read counts as expired. A frame in flight at a revocation is discarded.
+  - The sensor driver checks the permit at power-on and before every capture; a failed or stale read counts as expired.
+  - Frame delivery to `dom=16` is a kernel transition that evaluates Root 27 under the permit lock, so a revocation linearizes strictly before or after each delivery, and a frame in flight at a revocation is discarded.
   - The driver powers the sensor off by itself at expiry, and wherever the kernel controls the power rail (GPIO or regulator) the kernel also forces it off at `expires_ms`.
   - The kernel enforces `sess_epoch` and `display_epoch` by rewriting `expires_ms = 0` in the same transition that changes them.
 - **Rule (Root 27, `H26`)**: a sensor may be powered and capture only while all of the following hold:
@@ -413,109 +430,124 @@ Every theorem carries `inFix61` hypotheses on every `Int` parameter and is state
 
 ### 6.2 The `AOSEJ2` Flash Journal
 
-Raw NOR and NAND neither erase atomically nor reveal whether an all-`0xFF` region received an interrupted program. `os_hal_flash` therefore keeps a small journal in the manifest's `HAL-RESERVED` region. It gives the following guarantees for media that behave as qualified. The qualified tear relation of Section 11: an interrupted program, and on parts qualified `erase_monotone` an interrupted erase, only leave bits that should read `0` reading `1`, possibly unstably. A completed and verified program stays readable.
+Raw NOR and NAND neither erase atomically nor reveal whether an all-`0xFF` region received an interrupted program. `os_hal_flash` therefore keeps a small journal in the manifest's `HAL-RESERVED` partition. Its guarantees hold for writable media qualified under the tear relation of Section 11:
+- An interrupted program or erase only leaves bits that should read `0` reading `1`, possibly unstably (writable NOR parts must be qualified `erase_monotone`).
+- A completed and verified program stays readable unless its erase block fails.
 
 - **`E0` record integrity**: a journal record verifies only if it reads exactly as written.
 - **`E1` erase atomicity as observed by AlienFS**: after any sequence of power cuts and before AlienFS writes, every block whose erase was issued is either untouched (the erase never started) or completely erased.
-- **`E2` no false certificate**: no unit that may hold a program attempt since its block's last completed erase is reported blank.
-- **`E3` no false uncertainty**: every unit of a `FRESH` or `OPEN` block at or above its `cert_from` that reads erased is certified, because no program was ever attempted there.
+- **`E2` no false certificate**: no unit at or below the highest durably reserved end of its block's current erase generation is reported blank.
+- **`E3` no false uncertainty**: every unit of a `FRESH` or `OPEN` block above that reserved end that reads erased with clean ECC is certified, because no program was ever attempted there.
 - **`E4` repeated cuts**: `E0`..`E3` hold across power cuts during recovery, rotation and journal appends.
-- **`E5` fail safe**: corrupt, ambiguous or missing journal state makes the device read-only (`ERR_CORRUPT`), never optimistic. The one undetected loss mode needs two independent media failures: every copy of the final relied-upon record decaying (Section 1.2).
+- **`E5` fail safe**: corrupt, ambiguous or missing journal state makes the device read-only (`ERR_CORRUPT`), never optimistic. The only undetected loss is the final relied-upon record's copies decaying in both of its erase blocks, which takes two independent block failures (Section 1.2).
 
-**Records** (Appendix B.2): a 32-byte header plus an optional payload; stride 32 B on NOR (when the part's partial-program limit allows that many programs per program page, else one program page), one page on NAND. Kinds: `1 FORMAT`, `2 ROTATE` (both carry a snapshot payload), `3 INTENT(blk)`, `4 DONE(blk, phys, count)`, `5 PROG(blk, start, end)`, `6 BAD(phys)`, `7 FAILED(blk, start, end)`.
+**Records** (Appendix B.2): a 32-byte header plus an optional payload. Stride is 32 B on NOR when the part's partial-program limit allows that many programs per program page, else one program page; on NAND it is one page. Kinds:
+- `1 FORMAT`, `2 ROTATE` (both carry a snapshot payload);
+- `3 INTENT(blk)`, `4 DONE(blk, phys, count)`, `5 PROG(blk, start, end)`, `6 BAD(phys)`;
+- `7 FAILED(blk, start, end)`, `8 VERIFIED(blk, start, end)`.
 
 - **Integrity (`E0`)**: the header carries a CRC32C over its fields and then the count of zero bits in the fields and CRC (a Berger code); the payload has the same pair.
-  - Under the tear relation, a tear only turns intended `0` bits into `1`. That strictly lowers the actual zero count, while it can only raise the stored count's value. So a torn record never verifies, and no tear of one record can produce a different valid record.
-  - On NOR parts not qualified `erase_monotone` (some pre-program cells to `0` when an erase starts), an erase-torn old record is rejected only probabilistically (about `2^-32`).
-  - On SPI-NAND the checks run on ECC-corrected data and an uncorrectable page counts as an invalid slot; ECC miscorrection beyond the code's design distance is outside the qualified relation.
-- **Verified pairs (decay tolerance)**: every non-snapshot record is written as at least two byte-identical verified copies in consecutive slots. A copy whose readback fails is retried in the next slot, up to four slots per record; if that limit is reached, the operation ends `DevErrIndeterminate` and the device refuses mutations until the next `promote-rw`.
-  - The HAL acts on a record (issues the next protocol step or data command) only after two copies have verified.
-  - Replay accepts a record when any copy verifies and treats a run of identical copies as one record. Invalid slots between or after copies are torn attempts or decayed copies and are skipped.
-  - Accepted records must have consecutive `seq` values; a gap (both copies of a middle record lost) is `ERR_CORRUPT`.
-  - A final record with one valid copy is accepted, which is conservative: a cut during its second copy means the HAL had not acted on it.
-- **Sequence numbers**: `seq` is 48-bit. Before an operation, the HAL refuses (read-only) if `seq` plus the operation's worst-case records would exceed `2^48 - 1`.
-- **Placement**: a segment's snapshot record always starts at slot 0, and appends start at the first stride after its payload. Appends are never scanned in an uncommitted segment, and strides inside a verified payload are never parsed as records.
+  - Under the tear relation, a tear only turns intended `0` bits into `1`. That strictly lowers the actual zero count, while it can only raise the stored count's value. So a torn record, or an erase-torn old record, never verifies and never becomes a different valid record.
+  - On SPI-NAND the checks run on ECC-corrected data; an uncorrectable page is an invalid slot, and ECC miscorrection beyond the code's design distance is outside the qualified relation.
+- **Two lanes, verified pairs**: each segment's append area is split into lane A (its first half of erase blocks, after the snapshot) and lane B (its second half). Every non-snapshot record is written as one byte-identical copy in each lane, so the two copies sit in different erase blocks and program pages.
+  - A copy whose readback fails is retried in its lane's next slot, up to two retries per lane; past that the operation ends `DevErrIndeterminate` and the device refuses mutations until the next `promote-rw`.
+  - The HAL acts on a record (issues the next protocol step or data command) only after both copies have verified.
+  - Replay merges the lanes by `seq` and accepts a record when any copy verifies. Invalid slots are torn attempts or decayed copies and are skipped.
+  - Accepted records must have consecutive `seq` values; a gap is `ERR_CORRUPT`.
+  - A final record with one valid copy is accepted, which is conservative: the HAL had not yet acted on it.
+- **Sequence numbers**: `seq` is 48-bit. Before an operation, the HAL refuses (read-only) if `seq` plus the operation's worst-case records and one rotation would exceed `2^48 - 1`.
+- **Scanning**: the snapshot record always starts at slot 0 of lane A, and appends start after its payload. Selection reads only the slot-0 record of every segment; append lanes are scanned only in committed segments, and strides inside a verified payload are never parsed as records.
 
-**Segments**: the journal pool holds `N_j >= 2` segments (`N_j >= 4` recommended) of `jseg_blocks` erase blocks each, all inside the `HAL-RESERVED` partition.
+**Segments**: the journal pool holds `N_j >= 3` segments of `jseg_blocks` erase blocks each (an even count, at least 2), all inside the `HAL-RESERVED` partition. `N_j` and `jseg_blocks` are signed in `AOSH1` (`V7`), and replay refuses media whose geometry differs.
 
-- **Commit and selection**: a segment is **committed** iff its slot-0 record is a `FORMAT` or `ROTATE` whose header and payload verify. The journal is the committed segment with the highest first-record `seq`. Two candidates with the same `seq` fail closed (`ERR_CORRUPT`). So does any valid record in the pool whose `seq` exceeds the journal's last `seq`.
-- **Writing a snapshot** (`promote-rw`, rotation):
-  1. Erase, with good status, every pool segment except the current journal. Stale attempts from earlier power cycles, including torn ones whose marginal cells could later read valid, can therefore never resurface.
-  2. Write the snapshot into one of them with a fresh `seq`, one greater than every `seq` written so far, and read it back. On a readback failure, return to step 1 (at most `N_j - 1` attempts), else stay read-only with the current journal intact.
-  3. The new segment is now committed. Erase the old journal header block first, then its other blocks, all before the first append to the new journal.
+- **Commit and selection**: a segment is **committed** iff its slot-0 record is a `FORMAT` or `ROTATE` whose header and payload verify. The journal is the committed segment with the highest first-record `seq`. Two candidates with the same `seq` fail closed (`ERR_CORRUPT`), and so does a valid slot-0 record whose `seq` exceeds the journal's last `seq`.
+- **Erase order**: every erase of a pool segment erases its header block (block 0) first and waits for good status before touching its other blocks. A segment whose slot 0 still verifies is therefore always complete.
+- **Writing a snapshot** (`promote-rw`, rotation) from journal `K`, with `next(i)` the next non-retired segment after `i` in cyclic order:
+  1. Erase `next(K)` and `next(next(K))`.
+  2. Write the snapshot into `next(K)` with a fresh `seq` (one greater than every `seq` written so far) and read it back. On a readback failure, write into `next(next(K))`; a second failure leaves the device read-only with `K` intact.
+  3. The new segment `T` is now committed. Erase `K`, and also `next(K)` if `T = next(next(K))`, before the first append to `T`.
   4. Append.
 
-  If the new snapshot later becomes unreadable before step 3 finishes, the old journal still wins and holds exactly the same state. After step 3 there is a single committed segment, and losing it is `ERR_CORRUPT`, never a silent fallback.
-- **When snapshots are written**: every writable mount and every rotation writes a fresh `ROTATE`. A rotation happens before any operation for which the active segment cannot hold that operation's worst-case slots. Each segment is therefore appended to by exactly one power cycle.
+  By induction, uncommitted snapshot attempts can exist only in `next(journal)` and `next(next(journal))`, which the next Step 1 erases. A torn attempt can therefore never resurface across boots.
+
+  If `T`'s snapshot becomes unreadable before Step 3 finishes, `K` still wins and holds exactly the same state. After Step 3 the only committed segment is `T`, so losing it is `ERR_CORRUPT`, never a silent fallback.
+- **When snapshots are written**: every writable mount and every rotation writes a fresh `ROTATE`. A rotation happens before any operation for which a lane cannot hold that operation's worst-case slots. Each segment is therefore appended to by exactly one power cycle.
 - **Provisioning (`FORMAT`)**, an explicit operation, in this order:
-  1. Read the grown-bad list of any readable journal.
-  2. Erase the header block of every pool segment, then the rest of the pool. From the first header erase on, no old generation can mount.
-  3. Erase every partition block except factory-bad ones, which are never erased.
-  4. Write `FORMAT` with every logical block `FRESH` and the factory plus carried-forward grown-bad lists.
+  1. Read the factory and grown bad-block markers on media (NAND). `BAD` writes the part's marker into a failed block, and pool retirement writes it into the failed segment block, so provisioning never depends on an old journal.
+  2. Erase the header block of every pool segment, then the rest of the pool. Until the last old header is gone an old generation may still mount, and its data is untouched until step 3.
+  3. Erase every partition block that carries no bad-block marker.
+  4. Write `FORMAT` with every logical block `FRESH`. All marked blocks are format-time bad: excluded from the default mapping and never erased.
 
-  A cut anywhere leaves no committed segment, so `promote-rw` fails `ERR_CORRUPT`, `open-ro` reports no unit blank, and provisioning reruns.
+  A cut anywhere leaves either a mountable old generation over untouched data or no committed segment. In the latter case `promote-rw` fails `ERR_CORRUPT`, `open-ro` reports no unit blank, and provisioning reruns.
 
-**Snapshot and sizing**: the snapshot payload (Appendix B.2) is dense and bounded. It holds the geometry, the factory and grown bad lists (at most 1,024 entries together), the remap list (at most 1,024), the retired pool segments (at most 64), the `FAILED` extents (at most 64), a 2-bit state per logical block and a 16-bit `cert_from` per logical block.
+**Snapshot and sizing**: the snapshot payload (Appendix B.2) is dense and bounded by per-profile maxima: format-time and grown bad blocks, remaps (NAND: at most the spare count; NOR: none), retired segments (at most `N_j`), and torn extents (at most 64), plus a 2-bit state and a 16-bit `cert_from` per logical block.
 
-- **Limits**: partitions have `n_logical <= 16,384` and `units_per_blk <= 32,768` (Roots 24-25), so the worst-case payload is 50,076 B, under the `u16` limit. Exceeding a list bound makes the device read-only.
-- **Sizing invariant**: at `FORMAT` and at every `promote-rw` the HAL checks that one segment holds the worst-case snapshot record, the worst-case slots of one operation (each record up to four slots), and 16 further records. Otherwise it refuses to format or mounts read-only.
-- **Recovery bound**: at most one erase is outstanding per device, so a mount recovers at most one `PENDING` block plus its spare substitution.
-- **Snapshot sizes**: the `T1-Enc` NOR partition (1,536 blocks) has a 3,484-byte payload (111 strides with header and trailer). A 1 GiB SPI-NAND with 8,192 logical blocks and empty lists has an 18,460-byte payload (10 pages).
+- **Limits**: partitions have `n_logical <= 16,384` and `units_per_blk <= 32,768` (Roots 24-25). AlienFS issues no `write-slice` spanning more than `k_max = 5` erase blocks (`ERR_ARG` otherwise). An erase tries at most 4 spares.
+- **Sizing invariant**: at `FORMAT` and at every `promote-rw` the HAL checks that lane A holds the worst-case snapshot under those maxima, the worst-case slots of one operation (all its records, `FAILED`/`BAD` and spare attempts, with retries), and 16 further records. Because every reachable state stays within the maxima, every successor snapshot fits. Otherwise it refuses to format, mounts read-only, or refuses the operation before any mutation.
+- **Snapshot sizes**: the `T1-Enc` NOR partition (1,536 blocks) has a worst-case payload of 4,284 B (136 strides with framing). A 1 GiB SPI-NAND with 8,192 logical blocks has 18,460 B with empty lists (10 pages).
 
-**Per-block state**: `FRESH` (`cert_from = 0`), `OPEN` (`1 <= cert_from <= units`), `PENDING` (erase announced, `cert_from = units`), `BAD` (mapped physical block failed, `cert_from = units`). Replay folds the snapshot and then every record through Root 25 (`H24`):
+**Per-block state**: `FRESH` (`cert_from = 0`), `OPEN` (`1 <= cert_from <= units`), `PENDING` (erase announced, `cert_from = units`), `BAD` (mapped physical block failed, `cert_from = units`). Replay folds the snapshot and then every record through Root 25 (`H24`); `FAILED` and `VERIFIED` are wrapper-level:
 
-- `PROG(a, b)` requires `cert_from <= a < b <= units` and sets `cert_from = b`.
+- `PROG(a, b)` requires `cert_from <= a < b <= units` and sets `cert_from = b`, the highest durably reserved end.
 - `INTENT` makes the block `PENDING` from any state.
-- `DONE(blk, phys, count)` returns a `PENDING` block to `FRESH` and maps it to `phys`.
+- `DONE(blk, phys, count)` returns a `PENDING` block to `FRESH`, maps it to `phys`, and clears its torn extents.
 - `BAD(phys)` adds `phys` to the grown-bad list and makes the logical block mapped to it `BAD`, unless that block is `PENDING`.
-- `FAILED(blk, a, b)` records a known-torn extent until the block's next `DONE` (wrapper-level; Root 25 does not see it).
-- The wrapper rejects (`ERR_CORRUPT`) any record whose block, physical block or extent is out of bounds or whose unused fields are non-zero. It also rejects a `DONE` that maps to a factory- or grown-bad block, breaks the one-to-one remap, or lowers a physical block's erase count, and a `FORMAT`/`ROTATE` whose segment index is not its own.
-
-So `cert_from` equals the end of the last attempted program of the current erase generation, whether or not that program completed, and is never derived from reading data.
+- A `PROG` extent is **closed** by a later `VERIFIED` (its program completed and read back) or `FAILED` (it did not) of the same extent.
+- **Torn extents** are the snapshot's torn list plus every `FAILED` extent and every unclosed `PROG` extent. Operations are serial, so after a cut at most the extents of one operation are unclosed.
+- The wrapper rejects (`ERR_CORRUPT`) any record whose block, physical block or extent is out of bounds or whose unused fields are non-zero. It also rejects a `DONE` that maps to a bad block or breaks the one-to-one remap, a second simultaneous `PENDING` block, a `VERIFIED` or `FAILED` matching no open reservation, and a `FORMAT`/`ROTATE` whose segment index is not its own.
 
 **Write protocol** (`write-slice`, `write-key-block`):
 
-1. Root 22 admits each program command: `PROGRAM` needs `blank_cert` (Root 24 for every unit), stays inside one program page, and so also proceeds in ascending order because `cert_from` only grows.
-2. Append one verified `PROG(blk, start, end)` pair per touched erase block, all before the first program command.
-3. Issue the program commands in ascending order, each waiting for completion and readback.
-4. On a program failure or readback mismatch, append a verified `FAILED` pair for the attempted extent (on NAND also a `BAD` pair) before reporting.
-5. Report the Root 23 outcome.
+1. Before reserving, Root 24 certifies every unit of the range (Root 22 `PROGRAM` with `blank_cert`). The HAL then issues a single-use reservation token bound to the device, the block's erase generation, the extent and its position in the operation.
+2. Append one `PROG(blk, start, end)` pair per touched erase block, all before the first program command.
+3. For each block in ascending order:
+   - Issue its program commands, each admitted by Root 22 with the token (live power-fail, quarantine and read-only flags), staying inside one program page.
+   - Wait for completion and read back, then append a `VERIFIED` pair for the extent.
+   - On a program failure or readback mismatch, append a `FAILED` pair (on NAND also a `BAD` pair) and stop.
+4. Report the Root 23 outcome. `DevOk` is reported only after every `VERIFIED` pair is durable.
 
 Once any step-2 append may have reached the media, the operation is issued. `E2` holds because `cert_from` already covers every attempted range.
 
 **Erase protocol** (`erase-block`):
 
 1. Root 22 admits it.
-2. Append a verified `INTENT(blk)` pair. Once that append may have reached the media, the erase is issued (`H22`).
+2. Append an `INTENT(blk)` pair. Once that append may have reached the media, the erase is issued (`H22`).
 3. On a part qualified `V42-INVALIDATE` (Section 6.3), program `0x00` over the whole block, one program page per command (Root 22 `INVALIDATE-PROGRAM`).
-4. Erase the target and check the status. The target is a spare whenever the logical block is `BAD` or its mapped physical block is on the grown-bad list; a NAND erase failure appends a `BAD` pair and moves to another spare.
-5. Append a verified `DONE(blk, phys, count)` pair.
+4. Erase the target and check the status. The target is a spare whenever the logical block is `BAD` or its mapped physical block is on the grown-bad list; a NAND erase failure appends a `BAD` pair, writes the bad-block marker, and moves to another spare (at most 4).
+5. Append a `DONE(blk, phys, count)` pair.
 
 Only then is the result `DevOk`, so AlienFS never programs a block before its `DONE` is durable.
 
-**Recovery** runs only in `promote-rw`: the (at most one) `PENDING` block is erased under the same target rule and receives `DONE` in the new segment. `cert_from` is already exact from replay, so no data is scanned.
+**Recovery** runs only in `promote-rw`:
+- The (at most one) `PENDING` block is erased under the same target rule and receives `DONE` in the new segment.
+- Every unclosed `PROG` extent moves into the new snapshot's torn list, so it stays torn across boots until its block's next `DONE`.
+- `cert_from` is already exact from replay, so no data is scanned.
 
-**What AlienFS observes after a cut (conservative abstraction)**: per unit, the HAL never presents as blank a unit that silicon could hold programmed at the cut, and every unit it presents uncertified lies inside a durable reservation (a `PROG` extent, or the gap below it).
+**What AlienFS observes after a cut (conservative abstraction)**: per unit, the HAL never presents as blank a unit that silicon could hold programmed at the cut, and every unit it presents uncertified lies inside a durable reservation. For a single-slot write (`AOSB`/`AOSK` slots) the presentation equals silicon's at some instant of the operation:
+- A reserved but unstarted slot reads `TORN`, as after a cut just after its first programmed bit.
+- An announced erase reads complete, as after a cut just after the erase finished.
 
-- For a single-slot write (`AOSB`/`AOSK` slots) the presentation equals silicon's at some instant of the operation: a reserved but unstarted slot reads `TORN`, as after a cut just after its first programmed bit, and an announced erase reads complete, as after a cut just after the erase finished.
-- For a multi-block `write-slice`, extra uncertified units lie only inside the reserved log extents, which AlienFS treats as a dirty tail and compacts.
-- Rows 1-4 therefore have no HAL-specific entry point, and ordinary single cuts during publications and rollovers end in Row 2 or Row 3 (Section 9.2).
-- Row 4(b) stays reachable on any backend from a Row 2 state whose other mirror already has a trailing `TORN` slot (`D2` item h).
-- Across read-only boots, an `INTENT` whose only copy was torn may present its block as erased in one boot and as old contents in another. The erase never started, and the first writable mount fixes one view.
-- **Programmed-slot classification is AlienFS's encoding**: AlienFS decodes `AOSB`, `AOSK` and log records with CRC32C, which a qualified tear can alias exactly as it could alias v1.1 journal records. Reviewer A built a torn 100-byte `AOSB` slot that decodes as a valid record with an unissued `sb_seq`. The HAL therefore reports `range-maybe-torn` (Section 6.5 rule 13) for the journal's tail `PROG` extent and every `FAILED` extent, and `D2` asks AlienFS to classify those ranges as `TORN` or to adopt a tear-detecting encoding. The AlienFS row claims above hold only with one of the two.
-- Recovery steps are themselves operations covered by these rules. Section 11 checks sequences of up to three cuts against a reference AlienFS model; that is bounded checking, not an inductive proof.
+For a multi-block `write-slice`, extra uncertified units lie only inside its reserved log extents, which AlienFS treats as a dirty tail. So Rows 1-4 have no HAL-specific entry point.
 
-**Overhead and wear**: verified pairs cost two slots per record: four slots per erase and two per touched block per `write-slice`, about eight slots per AlienFS commit. With `R` usable slots per segment, each pool segment is erased about once per `R * N_j / 8` commits plus once per `N_j / 2` writable mounts.
+- **Torn extents are exact, persistent and never cover verified data.** `range-maybe-torn` (Section 6.5 rule 13) reports exactly the torn extents.
+  - A write that AlienFS saw complete has a durable `VERIFIED` pair and is never flagged, so a flag never turns a verified copy into a synthetic second fault.
+  - A flagged extent stays flagged across rotations, promotions and later appends until its block is erased.
+  - Under `D2` item i, AlienFS classifies flagged slots as `TORN`. A CRC-valid alias of a torn `AOSB` slot (Reviewer A's `sb_seq = 3027` fixture) can therefore never be accepted later, and a completed but unacknowledged slot can never conflict with a later publication of the same `sb_seq`.
+- Ordinary single cuts during publications and rollovers end in Row 2 or Row 3 (Section 9.2). Row 4(b) stays reachable on any backend from a Row 2 state whose other mirror already has a trailing `TORN` slot (`D2` item h).
+- `PENDING` blocks: `open-ro` reports them through `range-pending-erase`, not `is-range-blank`; the virtual erased view is a classification aid, never a programming certificate (Section 6.5 rule 10). An `INTENT` whose only copy was torn may make a block pending in one read-only boot and not in another. The erase never started, and the first writable mount fixes one view.
+- Recovery steps are themselves operations covered by these rules. Section 11 checks sequences of up to three cuts against a reference AlienFS model; that is bounded checking, and the restart-closure proof is part of `ahal-2b`.
 
-- **`T1-Enc` demo**: `jseg_blocks = 4` (16 KiB, 512 slots, about 400 usable) and `N_j = 16` (256 KiB of its 1 MiB reserved region). Each segment is erased about once per 800 commits, against about once per 40 commits for each 40-slot superblock block.
-- **SPI-NAND** (`jseg_blocks = 2`, 128 pages, about 118 usable, `N_j = 16`): about once per 236 commits, against about once per 63 for each 64-slot superblock block.
-- These figures are for clean operation. A mount that recovers a pending erase adds one block erase; failed snapshot attempts, interrupted reclamation and spare substitutions add one segment or block erase each. The AlienFS wear benchmark reports measured values.
+**Overhead and wear**: each record is a pair (one slot per lane). An AlienFS commit (about four single-block writes, each `PROG` plus `VERIFIED`) uses about eight records; an erase uses two. A rotation costs three segment erases.
+
+- **`T1-Enc` demo** (`jseg_blocks = 4`, 16 KiB, lane A about 120 records after the snapshot, `N_j = 16`, 256 KiB of the 1 MiB reserved region): about 15 commits per rotation. Each pool segment is erased about once per 80 commits, against about once per 40 commits for each 40-slot superblock block. A clean writable mount erases three segments (12 blocks), about 0.5 s typical and 5 s at the parts' maximum erase time.
+- **SPI-NAND** (`jseg_blocks = 4`, lane A about 117 page slots after the snapshot): about once per 75 commits, against about once per 63 for each 64-slot superblock block.
+- A mount that recovers a pending erase adds one block erase plus at most four spare attempts; a failed snapshot attempt adds one segment erase. The AlienFS wear benchmark reports measured values.
 
 **Erase evidence and v1 writability**: `JOURNALED-ATOMIC` (`E1`) is a backend-internal crash-atomic erase. AlienFS v42 restricts NOR to silicon guarantees or a qualified invalidate-before-erase, so HW-HAL requests ratification of `JOURNALED-ATOMIC` for NOR and NAND (`D2`). Until then a raw-flash store is writable only on a part qualified as `V42-INVALIDATE` (both v42 certifications: safe `1 -> 0` re-programming of programmed units, and no `0 -> 1` reversal of invalidation bits by a partial erase). The supported-part table ships with no part qualified, so **in v1 no raw-flash store is writable until `D2` ratifies `JOURNALED-ATOMIC` or a part is qualified in review**; the `T1-Enc` demo and flow 3 of Section 9.2 assume ratification.
 
 ### 6.3 SPI-NOR (`os_hal_spinor`)
 
-- **Supported-part table**: keyed by JEDEC manufacturer and device ID. It gives density, address mode, erase types, program page size, maximum program and erase times, reset sequence, status and error-flag registers, the program/erase suspend and abort behavior, the partial-page program limit, the factory unique-ID command, and the qualification flags `reprog_ok`, `erase_no_rev` and `erase_monotone` (an interrupted erase never clears a bit). Parts without an entry are refused for writable mounts.
+- **Supported-part table**: keyed by JEDEC manufacturer and device ID. It gives density, address mode, erase types, program page size, maximum program and erase times, reset sequence, status and error-flag registers, the program/erase suspend and abort behavior, the partial-page program limit, the factory unique-ID command, and the qualification flags `reprog_ok`, `erase_no_rev` and `erase_monotone` (an interrupted erase never clears a bit). Parts without an entry, or without `erase_monotone`, are refused for writable mounts. NOR has no bad-block management: an erase failure makes the device read-only.
 - **Discovery**: JEDEC ID (`0x9F`), the SFDP Basic Flash Parameter Table (density, erase types, page size, address bytes) and, for 4-byte addressing, the 4-Byte Address Instruction Table; dedicated 4-byte opcodes are used only when that table (or the part entry) declares them, never the stateful `EN4B` mode.
 - **Geometry**: `erase-block-size = 4096`, `prog-unit = 1`, `ppage` from the part (typically 256); a program never crosses a program page. NOR with on-die ECC is refused for writable mounts (`ERR_KIND`).
 - **Commands**: `WREN`, then the program or erase opcode; `WEL` is checked before the command frame; completion is polled on `WIP` with the part's maximum time as the deadline.
@@ -529,11 +561,11 @@ Only then is the result `DevOk`, so AlienFS never programs a block before its `D
 - **Program rules**: one program per page between erases and ascending page order within a block (both enforced by `cert_from`); `is-range-blank` additionally requires an ECC status of "no errors".
 - **Bad blocks**:
   - Factory-marked blocks are recorded at `FORMAT` and never erased. Logical block `i` maps to the `i`-th good physical block; the remaining good blocks are spares.
-  - A program failure appends verified `FAILED` and `BAD(phys)` pairs before reporting the failure. The logical block becomes `BAD`: its committed pages stay readable through the old mapping, but no unit is certifiable, so AlienFS moves on.
-  - The next `erase-block` of that logical block, or the recovery of an interrupted one, erases a spare whenever the mapped block is on the grown-bad list, and its `DONE(blk, phys', count)` switches the mapping. An erase failure appends `BAD(phys)` and retries on a spare. Snapshots carry the factory and grown bad lists and every remap, and `FORMAT` carries the grown-bad list forward.
+  - A program failure appends verified `FAILED` and `BAD(phys)` pairs and writes the part's bad-block marker into the failed block (best effort) before reporting the failure. The logical block becomes `BAD`: its committed pages stay readable through the old mapping, but no unit is certifiable, so AlienFS moves on.
+  - The next `erase-block` of that logical block, or the recovery of an interrupted one, erases a spare whenever the mapped block is on the grown-bad list, and its `DONE(blk, phys', count)` switches the mapping. An erase failure appends `BAD(phys)`, writes the marker, and retries on a spare (at most 4 per erase). Snapshots carry the bad lists and every remap; `FORMAT` rediscovers bad blocks from their markers.
   - An exhausted spare pool makes the device read-only.
   - A power cut between a program failure and its `BAD` append loses that finding: the block stays in service until it fails again (Section 1.2). `E1`..`E5` are unaffected because the failed range is still covered by its `PROG` and reported `range-maybe-torn` as the tail extent. Parts are qualified so that a failed or interrupted page program does not disturb other pages of the block; without that, the part is not supported for writable mounts.
-- **Journal pool**: a pool segment whose erase or program fails is listed as retired in the next snapshot and never used again; fewer than two usable segments make the device read-only. A retirement lost to a power cut is re-detected, because that segment's erase or verify fails again before any use.
+- **Journal pool**: a pool segment whose erase or program fails gets the bad-block marker in the failed block at once, is listed as retired in the next snapshot, and is never used again; mount skips segments with a marked block, so a retirement survives cuts without relying on the fault recurring. Fewer than three usable segments make the device read-only.
 - Correctable-error counts are reported per block; read-disturb scrubbing is later work.
 
 ### 6.5 `FsBackend` Contract & Mount Protocol
@@ -547,17 +579,19 @@ Every writable backend (raw NOR, raw NAND, NVMe, VirtIO-Blk, RAM test backend) p
 5. `flush` returns only after every earlier command completed durably (NOR/NAND: `WIP`/`OIP` clear; NVMe: `FLUSH` completion when a volatile write cache exists).
 6. Uncorrectable reads return `ErrEccFault`; correctable reads succeed and are counted.
 7. `write-key-block(ab, bytes)` programs erase block `2 + ab` from offset `0` under the write protocol (with its own `PROG`); AlienFS erases the block first.
-8. A power-fail warning refuses every operation that has not yet appended a journal record as `not-issued`; an operation past that milestone ends issued (Root 23 is sticky).
+8. A power-fail warning refuses, as `not-issued`, every operation that has not yet attempted any journal append or command frame; an operation past that milestone ends issued (Root 23 is sticky). On overwritable backends without a journal the milestone is the first command frame.
 9. Reads after a completed write return the written bytes; overwritable media declare `TWO-PHASE` or `ATOMIC-UNIT-WRITE` evidence (Section 7.4).
 10. **Mount protocol**:
-    - `open-ro(token)` takes an exclusive media token, binding the device instance (`media_id`), the partition and the journal identity. The token is held until unmount or promotion, so the medium cannot be replaced or re-provisioned in between. `open-ro` performs zero media writes, replays the journal once, and returns its journal epoch `(first seq, last seq)`. It presents `PENDING` blocks as erased: their units read `0xFF` and classify as blank for read-only inspection, but they are never programmable before `promote-rw`.
-    - AlienFS calls `promote-rw(token, epoch, evidence)` only after its own read-only replay (`AOSB` row selection, `AOSK` authentication, log reconciliation, and the boot design's anchor verdict) has decided to write, and never in a zero-write state (Rows 1 and 4, failed `AOSK` authentication) (`D2`). `evidence` lists the ranges and SHA-256 digests AlienFS relied on, for example the authenticated `AOSK` copy.
-    - Before any recovery write, `promote-rw` re-reads and re-checks that evidence and the journal epoch, refusing with `ERR_STALE` and zero writes on any mismatch. It then reuses the cached replay, runs recovery, and re-presents the post-recovery view, which must equal the `open-ro` view (else `ERR_CORRUPT`). If recovery fails (an erase failure with no spare), it fails and the device stays read-only.
+    - `open-ro(token)` takes an exclusive media token, binding the device instance (`media_id`), the partition and the journal identity. The token is held through any writable mount until unmount, so the medium cannot be replaced or re-provisioned under AlienFS. `open-ro` performs zero media writes, replays the journal once, and returns its journal epoch `(first seq, last seq)`.
+    - `PENDING` blocks are reported through `range-pending-erase(off, len)`. AlienFS classifies their slots as `BLANK` for read-only inspection only. `is-range-blank` stays false for them (it remains a physical, safe-to-program certificate) until `promote-rw` completes their erase.
+    - AlienFS calls `promote-rw(token, epoch, witness)` only after its own read-only replay (`AOSB` row selection, `AOSK` authentication, log reconciliation, and the boot design's anchor verdict) has decided to write, and never in a zero-write state (Rows 1 and 4, failed `AOSK` authentication) (`D2`).
+    - `witness` is a complete, versioned record of that decision. It holds digests of all of erase blocks 0-3 (every superblock and key-slot candidate, including the negative facts that no other candidate verifies) and of every log range relied on, plus the journal epoch and the device attachment generation.
+    - Before the first recovery or rotation write, `promote-rw` re-reads and re-checks the whole witness, refusing with `ERR_STALE` and zero writes on any mismatch. It then reuses the cached replay, runs recovery, and re-presents the post-recovery view, which must equal the `open-ro` view (else `ERR_CORRUPT`). If recovery fails (an erase failure with no spare), it fails and the device stays read-only.
     - No authority is published and no physical wipe is acknowledged until recovery and `erase-completed` (rule 11) succeed.
     - `open-raw` is a supervisor-only diagnostic read of physical bytes without the virtual view.
 11. `media-retains-erased-data(blk)` reports whether a logical block was ever remapped away from a physical block that was not erased (NAND), so AlienFS treats a key-slot wipe there as logical only (its Section 1.2 caveat). `erase-completed(blk)` reports whether the block's last erase has a durable `DONE`; a virtual erased view is never evidence of key destruction.
 12. A backend that cannot meet rules 2-5 mounts read-only and its writable mount fails `ERR_KIND` (AlienFS v42 names `ERR_INVAL`, which is not a registry code; alignment requested in `D2`).
-13. `range-maybe-torn(off, len)` (raw flash) is true iff the range overlaps the extent of the journal's tail `PROG`, whose data command may have been interrupted, or a `FAILED` extent of the current erase generation. AlienFS classifies such slots as `TORN` even when their CRC verifies (`D2` item i). The tail extent is conservative: a write that completed just before the cut is flagged too, which AlienFS's two-mirror publication tolerates (Section 9.2).
+13. `range-maybe-torn(off, len)` (raw flash) is true iff the range overlaps a torn extent (Section 6.2): a `FAILED` extent, an unclosed `PROG` extent, or one carried in the snapshot's torn list. These persist until the block's next erase. AlienFS classifies such slots as `TORN` even when their CRC verifies (`D2` item i). Writes reported `DevOk` always have a durable `VERIFIED` pair and are never flagged.
 
 ---
 
@@ -566,20 +600,21 @@ Every writable backend (raw NOR, raw NAND, NVMe, VirtIO-Blk, RAM test backend) p
 ### 7.1 Boot Handoff, Early DMA Protection & Firmware Discovery
 
 - **Handoff**: x86-64 PVH (AlienOS VMMs and others) and Multiboot2 (hardware), with the RSDP from `hvm_start_info.rsdp_paddr` or the Multiboot2 ACPI tags; AArch64 Linux `Image` protocol of the freestanding boot track (`D4d`) with the DTB address in `x0`.
-- **Early DMA protection** (before any enumeration or driver). Protection starts when step 2 enables translation. Bus masters that firmware left enabled can issue DMA before that point unless firmware kept DMA protection through the hand-off (Section 1.2).
+- **Early DMA protection** (before any enumeration or driver). Protection starts when step 2 enables translation. Each supported platform qualifies one of two contracts with the boot design: a pre-entry DMA stop (no device can write the RAM Stage 1 verified, before the kernel gets control), or continuous inherited protection (validated as below, including requester aliases, peer-to-peer routes and translation caches). Without either, DMA before step 2 is the stated residual of Section 1.2; later containment never authenticates RAM exposed earlier.
   1. Discover the IOMMUs (DMAR on x86-64; DT `iommu-map`/`iommus` on Arm64).
   2. Install blocking tables:
      - VT-d: install a root table whose only present context entries are identity mappings of each RMRR range, for exactly the devices that RMRR names, after checking that every range lies in firmware-reserved memory that the kernel never allocates. Enable queued invalidation and interrupt remapping with compatibility-format interrupts blocked, then enable translation, then disable any firmware protected-memory regions (`PMEN`).
      - An inherited state counts as protection only when the kernel reads translation enabled (`GSTS.TES = 1`) and validates that the inherited tables block every requester; the DMAR `DMA_CTRL_PLATFORM_OPT_IN_FLAG` alone is not evidence. Only then does it switch to its own tables with translation kept enabled (set root table pointer plus global invalidations). Otherwise the window before step 2 remains the stated residual.
      - SMMUv3: set `GBPA.ABORT`, install a stream table whose entries all abort (IORT RMR ranges handled like RMRRs; the v1 DT boards have none), then enable.
      - From here on every device DMA outside the RMRR ranges is blocked.
-  3. During enumeration, clear Bus-Master-Enable on every function firmware left enabled, and disable ATS, PRI and PASID in every function that implements them; a function behind an unknown or uncovered path is never attached.
-  4. Hand off firmware-owned USB controllers (Section 7.5), halt them and reset them, with a bounded wait. Then remove their RMRR entries and invalidate (context cache, then IOTLB with completion wait). A failed hand-off leaves the controller unassigned.
+  3. During enumeration, clear Bus-Master-Enable on every function firmware left enabled except RMRR-scoped USB controllers awaiting hand-off. Disable ATS, PRI and PASID in every function that implements them. A function behind an unknown or uncovered path is never attached.
+  4. Hand off firmware-owned USB controllers (Section 7.5), halt them, reset them and clear their Bus-Master-Enable, with a bounded wait. Then remove their RMRR entries and invalidate (context cache, then IOTLB with completion wait). A controller whose hand-off is not qualified under the platform's contract, or fails, stays unassigned.
   5. Only then attach drivers.
 - **ACPI (static tables only)**:
   - Checksums: the RSDP checksum over 20 B and, for revision `>= 2`, the extended checksum over its `Length` field (`>= 36`); every table's checksum is zero over its declared length.
   - Bounds: every length lies inside the mapped region, and every substructure length is at least its header.
   - Tables read: XSDT, MADT, MCFG, DMAR, FADT (revision-dependent fields, `RESET_REG`, `PM1a_CNT_BLK`/`PM1b_CNT_BLK`, `SLEEP_CONTROL_REG`, hardware-reduced flag), HPET, SPCR.
+  - MCFG entries, BARs and DT `ranges` are resolved to effective physical ranges and accepted only inside permitted apertures, with duplicate or ambiguous bindings refused.
   - Generic address structures are accepted only in system memory (naturally aligned, access size matching a register width of 8, 16, 32 or 64 bits) or system I/O (8, 16 or 32 bits), with a non-zero address, a bit offset and width inside the access size, and an address inside a permitted aperture: never RAM, kernel memory, or IOMMU, interrupt-controller or other device registers. Revision-dependent fields are read only when the table's length covers them.
   - No AML is read: S5 sleep types come only from the manifest constants `ACPI_S5_SLP_TYPA/B`; without them ACPI power-off is disabled.
 - **DTB**:
@@ -609,19 +644,14 @@ Every writable backend (raw NOR, raw NAND, NVMe, VirtIO-Blk, RAM test backend) p
 - **Intel VT-d** (legacy translation): requires `CAP.SAGAW` with 4-level tables, `ECAP.QI` and `ECAP.IR`; one domain ID per isolation group; context entries with translation type "untranslated only" (no ATS). After any change, in order: context-cache invalidation; domain-selective IOTLB invalidation with the drain-read and drain-write bits when `CAP.DRD`/`CAP.DWD` advertise them; interrupt-entry-cache invalidation after any IRTE change; each followed by an invalidation-wait descriptor whose status write is polled with a deadline. Fault recording registers and the fault interrupt quarantine the faulting group; an invalidation timeout fails closed (Section 7.7).
 - **Arm SMMUv3**: requires `IDR0.S2P` (stage 2); `GBPA.ABORT` is set before `CR0.SMMUEN`; a linear stream table when `2^SIDSIZE` entries fit in 64 KiB, otherwise a two-level table; stage-2 stream table entries with one VMID per group and a 4 KiB granule; configuration changes use `CMD_CFGI_STE`, translation changes `CMD_TLBI_S2_IPA` or `CMD_TLBI_S12_VMALL`, each followed by `CMD_SYNC` polled with a deadline; `CR0ACK` is checked after every enable change; the event queue and `GERROR` quarantine the faulting group or fail closed.
 - **Kernel services** (five new Tier-2 service names in `lib/os_sys.aln`, through the shared append window; `ERR_NOSYS` on drivers without them): `dev_mmio_map` (Root 3), `dev_dma_map` (Root 5), `dev_dma_unmap`, `dev_dma_lend` (DMA-only lending of kernel I/O buffers: mapped in the device's IOMMU domain, never in the driver's CPU address space), `dev_reset`. Interrupts reuse the Layer-0 syscalls: an `IRQ` grant mints one `irq` object per vector, and `irq_register`/`irq_ack` apply Root 4. The existing `dma_alloc_pinned` allocates driver-private pinned frames (`frame_kind 0`) charged to the domain; it refuses a frozen `(dom, gen)`, and its frames are mapped only through `dev_dma_map`.
-- **Frame reuse belongs to the kernel**: a driver's unmap request, or a lender's request to return a lent buffer, only clears the entry and starts invalidation; a driver's report that the device stopped using the IOVA is never trusted. A frame or IOVA is reused only after one of two barriers:
-  - **Invalidation barrier**: an invalidation whose completion drains every earlier translated transaction. On VT-d that is IOTLB invalidation with `CAP.DRD`/`CAP.DWD` advertised and the drain bits set, then the wait descriptor. On SMMUv3 it is TLB invalidation completed by `CMD_SYNC`, on implementations qualified for that completion property.
-  - **Device barrier** (PCIe), all of:
-    1. Bus-Master-Enable cleared.
-    2. A non-posted configuration read of each function's Device Status completes. Relaxed Ordering and ID-Based Ordering have been disabled in Device Control since attach, so under PCIe ordering that completion cannot pass any posted write the function issued earlier.
-    3. `Transactions Pending` reads clear.
-    4. The IOMMU entries abort, with their invalidation completed.
-
-  A successful class or function reset alone never releases a frame. Platforms that can provide neither barrier, including non-PCIe DMA masters without an equivalent flush, refuse `dev_dma_lend` and repeated unmaps. Their drivers use a fixed set of driver-private frames mapped once and released only at platform reset, a bounded pin rather than a leak per I/O.
+- **Frame reuse belongs to the kernel**: a driver's unmap request, or a lender's request to return a lent buffer, only clears the entry and starts invalidation; a driver's report that the device stopped using the IOVA is never trusted, and neither is any device-reported state (Bus-Master-Enable compliance, `Transactions Pending`, ordering attributes).
+  - A frame, IOVA or IOMMU domain ID is reused only after one of two qualified barriers. The first is an invalidation whose completion drains every earlier translated read and write: on VT-d, IOTLB invalidation with `CAP.DRD`/`CAP.DWD` advertised and the drain bits set, then the wait descriptor; on SMMUv3, TLB invalidation completed by `CMD_SYNC` on implementations qualified for that property. The second is a platform reset qualified to stop all DMA.
+  - Platforms with neither refuse `dev_dma_lend` and repeated unmaps. Their drivers use a fixed set of driver-private frames, mapped once and released only at such a reset: a bounded pin rather than a leak per I/O.
+  - A successful device, class or function reset alone never releases a frame.
 - **Installed authority dies with its capability**: every MMIO mapping, bound vector and IOVA mapping is registered under the capability slot `(slot_id, slot_epoch)` that authorized it.
-  - **Installation**: Root 2 admits, the entry is published and registered, and then the installer re-checks the slot, ancestor, device and owner epochs; on a mismatch it removes what it published.
-  - **Revocation** of the slot or an ancestor, a bump of its slot or device epoch, or lease expiry runs before the revoking call returns: first mark the lineage dead (epoch bump), then wait for in-flight installers, then sweep. The sweep unmaps the MMIO pages with a TLB shootdown, masks and unbinds the vectors and waits for in-flight handlers, and unmaps the IOVAs under the reuse rule above.
-  - The kernel's lease timer fires at `lease_exp + 1` ms, matching Root 2's inclusive `now_ms <= lease_exp`.
+  - **Installation**: under the slot's `InstallLock[slot]` (ordered before `DmaMapLock` in rank 10, never held across a device wait), the installer evaluates Root 2 against live epochs, then publishes and registers the entry exactly once. Revocation takes the same lock to mark the lineage dead, so no entry is ever published after a revoke.
+  - **Revocation** of the slot or an ancestor, or a bump of its slot or device epoch, runs before the revoking call returns: mark the lineage dead under the install lock, then sweep. The sweep unmaps the MMIO pages with a TLB shootdown, masks and unbinds the vectors and waits for in-flight handlers, and unmaps the IOVAs under the reuse rule above.
+  - Finite leases are refused on MMIO, IRQ and DMA caps, whose installed entries are used asynchronously; leases apply only to broker endpoints (`CLASS`), whose every use passes Root 2 at the kernel. The kernel's lease timer fires at `lease_exp + 1` ms, matching Root 2's inclusive `now_ms <= lease_exp`.
   - Derivation never changes `dev_id` or widens an IOVA window, child vectors are a prefix of the parent's, and device caps never carry `ONESHOT` (Root 6).
 - **Freeze**: `dev-dma-freeze(dom, gen)` sets `dma_frozen[dom, gen]` in `O(1)`; Root 5 then refuses every driver-private frame of that generation. In v1 it never needs to unmap anything (Section 4.3).
 - **No isolating IOMMU**: an untrusted DMA-capable driver is refused (`H5`); such devices are unused or driven in-kernel under an explicit `AOSH1` grant without `UNTRUSTED`.
@@ -638,11 +668,11 @@ Every writable backend (raw NOR, raw NAND, NVMe, VirtIO-Blk, RAM test backend) p
 - **Data path**:
   - PRP lists only: PRP1 dword-aligned, PRP2 a page or list pointer, at most `MDTS` per transfer, and list pages inside the driver's DMA window.
   - Commands: `READ 0x02`, `WRITE 0x01` (FUA when requested), `FLUSH 0x00` when `VWC` reports a volatile write cache.
-  - Completions are matched on `(queue epoch, SQ ID, CID)` and accepted only for an outstanding command with the expected phase tag and a sane SQ head pointer. Every controller reset retires all queues and starts a new queue epoch, so no completion crosses a reset. A CID is not reused until its completion has been consumed, and an unmatched completion quarantines the group.
-  - `MDTS` is decoded as `2^MDTS` minimum pages (`0` means no limit, capped by the PRP list size), `AWUPF`/`NAWUPF` and `NABSPF` as zero-based LBA counts; any unsupported or inconsistent value selects `TWO-PHASE` and the smallest transfer.
+  - Completions are matched on `(SQ ID, CID)` and accepted only for an outstanding command with the expected phase tag and a sane SQ head pointer. A controller reset retires all queues: they are recreated in fresh, zeroed memory with new tags (the software queue epoch), so no completion crosses a reset. A CID is not reused until its completion has been consumed, and an unmatched completion quarantines the group.
+  - `MDTS` is decoded as `2^MDTS` minimum pages (`0` means no limit, capped by the PRP list size), `AWUPF`/`NAWUPF` and `NABSPF` as zero-based LBA counts; any unsupported or inconsistent value selects `TWO-PHASE` and the smallest transfer. Every decoded field is range-checked before it is used as a shift or index.
   - The wire `NLB` is zero-based, so Root 7 checks `count = NLB + 1`. The Appendix C.5 fixtures assume 512-byte LBAs; on 4 KiB-LBA media eight LBAs need a PRP list.
 - **`FsBackend` mapping**: `prog-unit` = LBA data size (512 B or 4 KiB); `erase-block-size = max(4096, 8 x LBA size)` so each superblock block keeps 8 slots; `usable-bytes` = partition size; `flush` = `FLUSH` and wait.
-- **Erase evidence**: `ATOMIC-UNIT-WRITE` only when the power-fail atomic write unit covers one aligned erase block. The unit is `AWUPF + 1` LBAs, or `NAWUPF + 1` when `NSFEAT` bit 1 is set. When `NABSPF` is non-zero, the erase block must also lie inside one atomic boundary of `NABSPF + 1` LBAs offset by `NABO`; `NABSPF = 0` means no boundary constraint. Otherwise the AlienFS `TWO-PHASE` erase (`0x00`, `FLUSH`, `0xFF`, `FLUSH`) applies.
+- **Erase evidence**: `ATOMIC-UNIT-WRITE` only when the power-fail atomic write unit covers one aligned erase block. The unit is `AWUPF + 1` LBAs, or `NAWUPF + 1` when `NSFEAT` bit 1 is set. When `NABSPF` is non-zero, the erase block must also lie inside one atomic boundary of `NABSPF + 1` LBAs offset by `NABO`; `NABSPF = 0` means no boundary constraint. Each block of such an erase is issued as one `WRITE` command within `MDTS` and one PRP list. Otherwise the AlienFS `TWO-PHASE` erase (`0x00`, `FLUSH`, `0xFF`, `FLUSH`) applies.
 - **Errors**: controller fatal status (`CSTS.CFS`), timeouts and IOMMU faults quarantine the group; recovery is a controller reset and the teardown of Section 7.7, never a silent replay. v1 binds namespace 1.
 
 ### 7.5 USB xHCI, HID & the Input Broker (`os_hal_xhci`, `os_hal_hid`, `os_hal_inputd`)
@@ -651,30 +681,35 @@ Every writable backend (raw NOR, raw NAND, NVMe, VirtIO-Blk, RAM test backend) p
   - Legacy hand-off through the `USBLEGSUP` extended capability: set OS-owned, wait for BIOS-owned to clear, disable the SMI enables in `USBLEGCTLSTS`.
   - Halt (`Run/Stop = 0`, wait `HCH = 1`), then `HCRST` (wait for `HCRST` and `CNR` to clear).
   - Configuration: page size from `PAGESIZE`; context size 32 or 64 bytes from `HCCPARAMS1.CSZ`; `MaxSlotsEn`; scratchpad buffers (count from `HCSPARAMS2`, page-aligned, array pointer in `DCBAA[0]`, all driver-private DMA).
-  - Rings: a command ring and transfer rings (driver produces, cycle state toggled by each Link TRB) and an event ring segment table (driver consumes, accepting a TRB only when its cycle bit equals the consumer cycle state, which toggles at each wrap). Ring and dequeue pointers must stay inside their segments, and `ERDP` updates set `EHB`.
+  - Rings: a command ring and transfer rings (driver produces; the producer cycle state toggles at a Link TRB with Toggle Cycle set) and an event ring segment table (driver consumes, accepting a TRB only when its cycle bit equals the consumer cycle state, which toggles at each wrap). Ring and dequeue pointers must stay inside their segments, and `ERDP` updates set `EHB`.
   - Interrupter 0 with moderation, then run.
 - **Enumeration** (root-hub ports only):
   - Port reset: USB2 port reset, or USB3 warm reset when the link needs it.
   - Slot setup: `Enable Slot`, `Address Device` (`BSR = 0`), endpoint 0 max packet from `bMaxPacketSize0` (with `Evaluate Context` when it changes).
   - Bounded descriptor reads (`wTotalLength <= 4,096`, every `bLength` checked), then `SET_CONFIGURATION`, `SET_PROTOCOL (boot)` only for an interface whose subclass is boot (`1`), `SET_IDLE` (a stall is tolerated), and `Configure Endpoint` for the first boot interface.
   - TRB types: `Normal 1`, `Setup 2`, `Data 3`, `Status 4`, `Link 6`, `Enable Slot 9`, `Address Device 11`, `Configure Endpoint 12`, `Evaluate Context 13`, `Reset Endpoint 14`, `Set TR Dequeue Pointer 16`. Events: `Transfer 32`, `Command Completion 33`, `Port Status Change 34`.
-  - Completion codes other than Success (and Short Packet on IN transfers) recover the endpoint with `Reset Endpoint` and `Set TR Dequeue Pointer`; a second failure within one second quarantines the group.
+  - Completion codes that halt the endpoint (Stall, Babble, USB Transaction Error) recover it with `Reset Endpoint` and `Set TR Dequeue Pointer`; other errors stop the transfer ring and resubmit once; a second failure within one second quarantines the group.
 - **Reports**: 8-byte keyboard and 3-byte mouse boot reports; the transferred length is the requested length minus the event's residual. A shorter report is dropped (never padded with stale buffer bytes), and extra bytes are ignored. There is no report-descriptor parser in v1.
+- **Input admission and ordering** (desktop prerequisite `P3`/`P7`):
+  - `inputd` keeps authorization state per attachment and class (keyboard, pointer). Touch and pen have no v1 driver and are refused.
+  - Per-attachment token buckets apply, with pointer move and wheel coalescing done before sequencing, and round-robin across attachments, so a flooding device cannot starve authorized ones.
+  - Every delivered event gets a contiguous `in_seq` and a `t_us` (HAL `mono_us`) monotonic in `in_seq`. `inputd` sends a completeness watermark `{in_seq, through_t_us}` at least every 10 ms, even when idle.
 - **Input routing (Root 8, `H9`)**: `usb_drv` forwards reports over IPC to `inputd`, which attaches `(device_instance_id, attach_epoch, authorized)` to every event.
-  - Events from unauthorized devices are dropped on every profile; device attach and detach are reported to the router or shell as separate notifications, not as input events.
+  - Events from unauthorized devices are dropped on every profile, with one exception. While `dom=14` reports lock bootstrap (locked with no authorized keyboard attached; Root 8 `lock_bootstrap`, set only from its kernel-held channel), non-SAK keyboard events from unauthorized attachments go only to `dom=14`, flagged `authorized = 0`. Its lock screen alone may consume them (`D6`).
+  - Device attach and detach are reported to the router or shell as separate notifications, not as input events.
   - Desktop profiles: every event goes only to the input router `dom=14`, which routes to applications through its own desktop capabilities (applications never see raw HID).
   - Other profiles: the secure attention sequence goes only to the shell (`dom=4`), and other events only to the focus holder.
   - Focus, leases and physical origin are wrapper inputs to Root 8, not facts it proves.
 - **Keyboard authorization**:
   - A newly attached keyboard is unauthorized until `dom=14` sends `HidAuthorize{boot_id, device_instance_id, attach_epoch, consent_id}` over a kernel-held channel, after a decision made with an already-authorized keyboard (pointer clicks never authorize keyboards).
   - An authorization names one attach epoch, so a replug needs a new decision, and queued reports from an old epoch are dropped.
-  - The keyboards present at boot are authorized only when the manifest constant `HID_BOOT_AUTHORIZE = 1` (single-user devices).
+  - Devices of every supported class present at boot are authorized only when the manifest constant `HID_BOOT_AUTHORIZE = 1` (single-user devices), and `HidAuthorize` applies per attachment to every class.
   - Boot HID does not attest physical identity, and these protections are only as strong as `usb_drv` itself (Section 1.2).
 
 ### 7.6 Arm64 Platform Core: GICv3, Generic Timer & PSCI
 
 - **GICv3**:
-  - Distributor: write `GICD_CTLR` with `ARE_NS` and `EnableGrp1NS`, then wait for `RWP` to clear. Implemented SPIs come from `GICD_TYPER.ITLinesNumber`; each SPI gets group, priority, trigger, enable and `GICD_IROUTER` affinity.
+  - Distributor: clear the group enables in `GICD_CTLR` and wait for `RWP`, set `ARE_NS` and wait again, then set `EnableGrp1NS` and wait. Implemented SPIs come from `GICD_TYPER.ITLinesNumber`; each SPI gets group, priority, trigger, enable and `GICD_IROUTER` affinity.
   - Redistributors: walk the frames, using the firmware-described stride when present (otherwise 128 KiB, or 256 KiB when `GICR_TYPER.VLPIS` is set), until the frame whose `GICR_TYPER` affinity matches the CPU's `MPIDR_EL1`, stopping at the `Last` bit. Clear `ProcessorSleep` in `GICR_WAKER` and wait for `ChildrenAsleep = 0`. SGI/PPI configuration is in the SGI frame, with `GICR_CTLR.RWP` waits.
   - CPU interface: `ICC_SRE_EL1.SRE = 1`, `ICC_PMR_EL1 = 0xF0`, `ICC_BPR1_EL1 = 0`, `ICC_CTLR_EL1.EOImode = 0` (a write to `ICC_EOIR1_EL1` drops priority and deactivates), `ICC_IGRPEN1_EL1 = 1`.
   - Acknowledge through `ICC_IAR1_EL1`. The special INTIDs `1020..1023` are never treated as device interrupts and are not EOIed.
@@ -687,7 +722,10 @@ Every writable backend (raw NOR, raw NAND, NVMe, VirtIO-Blk, RAM test backend) p
 
 ### 7.7 Driver Crash, Teardown & Respawn
 
-1. **Latch** (any context, lock-free): the first detector moves the isolation group `RUNNING -> QUARANTINING` (Section 4.3), masks the group's vectors at lock-free mask points (MSI-X vector control in the kernel-owned table, GIC `ICENABLER`), stops admitting submissions and queues the teardown worker. The supervisor then stops the driver domain.
+1. **Latch** (any context, lock-free):
+   - The first detector moves the isolation group `RUNNING -> QUARANTINING` (Section 4.3).
+   - It masks the group's vectors at lock-free mask points (MSI-X vector control in the kernel-owned table, GIC `ICENABLER`), stops admitting submissions and queues the teardown worker. MSI without per-vector masking is masked by the worker at its remapping entry, so its storm window is bounded by the worker's scheduling latency.
+   - The supervisor then stops the driver domain.
 2. **Fence** (teardown worker, no rank 1 to 9 lock):
    - Clear the present bit of the group's interrupt remapping entries with an interrupt-entry-cache invalidation, and wait for in-flight handlers of those vectors to finish.
    - Revoke the driver's MMIO, IRQ and IPC capabilities and unmap its MMIO mappings with a TLB shootdown.
@@ -695,9 +733,9 @@ Every writable backend (raw NOR, raw NAND, NVMe, VirtIO-Blk, RAM test backend) p
    - Set the group's context or stream table entries to abort and invalidate (context cache or `CMD_CFGI_STE`, then the IOTLB with drain bits where advertised, then the completion wait).
    - Aborting translation before the device reset means a device that ignores Bus-Master-Enable still cannot reach memory.
 3. **Quiesce the device**: the class reset (NVMe `CC.EN = 0` and wait `RDY = 0`; xHCI halt and `HCRST`; virtio device status `0`, polled until it reads `0`), each with its deadline, then a function-level reset of the fenced reset domain if the class reset times out.
-4. **Reclaim**: only after steps 2 and 3 complete and a reuse barrier of Section 7.3 holds is any frame released.
+4. **Reclaim**: only after steps 2 and 3 complete and a qualified reuse barrier of Section 7.3 holds is any frame released.
    - Driver-private frames are zeroed and freed.
-   - Lent kernel I/O buffers are handed back to their lender with a `fenced` acknowledgement; the lender (AlienFS store or network broker) scrubs and reuses them only after retiring its own holders of the old generation.
+   - Lent kernel I/O buffers are handed back to their lender with a `fenced` acknowledgement; the lender (AlienFS store or network broker, adopted in networking v6.0) scrubs and reuses them only after retiring its own holders of the old generation.
    - If any step times out, or no barrier is available, the frames stay pinned and are never reused (their lenders get a `lost` signal), and the group stays fenced until platform reset: a bounded leak, never a use-after-free by DMA.
    - A driver domain's device grants all lie in one isolation group (validator `V4c`), so stopping the domain fences exactly that group.
 5. **Respawn**: the supervisor restarts the driver at `gen + 1`; the kernel installs a fresh IOMMU domain and re-enables bus mastering only after the new context exists. Requests delivered to the old instance complete as `DevErrIndeterminate`; requests never delivered complete as `DevErrClean`.
@@ -746,8 +784,8 @@ Every writable backend (raw NOR, raw NAND, NVMe, VirtIO-Blk, RAM test backend) p
    - *After `PROG(0, ...)` is durable but before any data frame*: the slot reads uncertified, so `TORN`, as after a silicon cut just after the first programmed bit: Row 2 selects `N`.
    - *During rollover Step 4 (erase of Y)*: `INTENT(Y)` without `DONE`; the `open-ro` view shows Y erased and X pinning `VALID(N + 1)`: Row 3.
    - *During a log program*: the dirty range lies inside that program's `PROG` extents; AlienFS compacts into `FRESH` blocks.
-   These traces assume `D2` ratifies `JOURNALED-ATOMIC` and that AlienFS classifies `range-maybe-torn` slots as `TORN` or uses a tear-detecting encoding (Section 6.2); before that the board mounts read-only. A slot that completed just before the cut is flagged too. At the first mirror this gives Row 2 (`N + 1` was never acknowledged); at the second mirror, Row 3 keeps the acknowledged `N + 1` from block 0.
-4. **A browser tab tries hardware access**: a dynamic untrusted tab (`dom >= 2^20`) holds only its template time and RNG caps and no device capability, so every `dev_mmio_map`, `irq_register` or `dev_dma_map` fails `ERR_RIGHTS` before any root runs.
+   These traces assume `D2` ratifies `JOURNALED-ATOMIC` and that AlienFS classifies `range-maybe-torn` slots as `TORN` or uses a tear-detecting encoding (Section 6.2); before that the board mounts read-only. Only slots without a durable `VERIFIED` pair are flagged: a slot whose program completed but whose `VERIFIED` pair was cut off reads `TORN`, which is safe because AlienFS never received success for it. Flags persist until the block's erase, so a later boot can neither accept an aliased torn slot nor see two different `VALID(N + 1)` slots.
+4. **An application tries hardware access**: `alien-browser` (`dom=5`; its tabs live inside that one principal, networking v6.0 Section 1.4) holds time and RNG caps but no device capability, so every `dev_mmio_map`, `irq_register` or `dev_dma_map` fails `ERR_RIGHTS` before any root runs.
 5. **TLS needs the time** (available once networking's `TlsSansIoPort` and `D5` land): native TLS validates a CA certificate with Root 14 against the `timed` interval after an authenticated Roughtime sample; before that sample exists only pinned-key connections succeed.
 
 ---
@@ -760,19 +798,24 @@ All targets are design targets until measured and committed in `bench/alien_os/a
 - **`TimePage` read** (seqlock, no IPC): `< 25 ns` native p50.
 - **NVMe 4 KiB QD1 through `blk_drv`** (hardware leg): driver CPU cost per command `<= 1.0x` the C twin; end-to-end latency overhead over the device's raw latency reported, not targeted.
 - **FDT parse of a 64 KiB DTB**: at least as fast as the C twin; ACPI table walk `< 50 us` for a typical server table set.
-- **Flash journal**: two records per erase and one per touched block per `write-slice`; a writable mount of the 8 MiB NOR demo with no pending erase `< 0.5 s` (two segment erases plus replay, no data scan); each recovered pending erase adds one block erase; measured write amplification and peak replay RAM are reported.
+- **Flash journal**: two records per erase and two per touched block per `write-slice` (`PROG`, `VERIFIED`), each stored as a two-lane pair; a writable mount of the 8 MiB NOR demo with no pending erase `< 1 s` typical (three segment erases, 12 blocks, plus replay, no data scan; about 5 s at the parts' maximum erase times); each recovered pending erase adds one block erase; measured write amplification and peak replay RAM are reported.
 - **Footprint** (native): `T0` HAL `<= 24 KiB` of `.text` and `<= 8 KiB` of `.rodata` + `.data` + `.bss`, worst-case stack `<= 4 KiB`; `T1` adds `<= 48 KiB` of `.text` and `<= 16 KiB` of data; `0 B` PCI/ACPI/IOMMU/USB/NVMe/crypto/UI in `T0`/`T1`, enforced by the linked-delta gate.
 
 ---
 
 ## 11. Verification Matrix
 
-1. **Formal (`make verify-alienhal`, track `ahal-1`)**: `OsDevAccessExtracted` (byte-exact re-extraction of Appendix D's 28 roots), `OsDevAccessSafety` (`H1..H27`), `OsDevAccessObligations` (statement types and the Appendix C.7 witnesses `by decide`) and `AlienOsDevCert` (byte-exact `AOSH1` digests and manifest theorems), registered in `bench/verify/run_verify.aln`. Negative mutations (weakening a theorem, allowing an unremapped untrusted MSI, certifying a unit below `cert_from`, accepting a downgrade) must fail the gate. Validated for this revision (Section 1.3): Appendix D compiles under `--caps none --strict-types`; all 91 witness tuples hold; 112,000 mutation checks (implication checks, exact checks where a theorem is an iff, accepting cases for every root) and 105,712 exhaustive small-domain checks of Roots 8-11 and 24-26 found zero violations; `build/alien-lean` extracts all 28 roots with `_typed` companions; Lean 4.36.0 typechecks the extraction with `0 sorry`. The theorem files themselves are delivered by `ahal-1`.
+1. **Formal (`make verify-alienhal`, track `ahal-1`)**: `OsDevAccessExtracted` (byte-exact re-extraction of Appendix D's 28 roots), `OsDevAccessSafety` (`H1..H27`), `OsDevAccessObligations` (statement types and the Appendix C.7 witnesses `by decide`) and `AlienOsDevCert` (byte-exact `AOSH1` digests and manifest theorems), registered in `bench/verify/run_verify.aln`. Negative mutations (weakening a theorem, allowing an unremapped untrusted MSI, certifying a unit below `cert_from`, accepting a downgrade) must fail the gate. Validated for this revision (Section 1.3): Appendix D compiles under `--caps none --strict-types`; all 96 witness tuples hold; 112,000 mutation checks (28 batches of 4,000 random mutations; implication checks, exact checks where a theorem is an iff, accepting cases for every root) and 136,432 exhaustive small-domain checks of Roots 8-11 and 24-26 found zero violations; `build/alien-lean` extracts all 28 roots with `_typed` companions; Lean 4.36.0 typechecks the extraction with `0 sorry`. The theorem files themselves are delivered by `ahal-1`.
 2. **Adversarial access suite (`tests/run_os_dev_access_test.aln`)**: runtime parity of every root with its statement over random and boundary inputs, argument-swap mutations, `ACC_MAX_ID` edges, parity of Root 1 with `os-acc-chain-alive` (`[SKIP]` until `os_access` lands), JS safe-integer checks.
 3. **Flash and `FsBackend` suite (`tests/run_alienhal_flash_test.aln`)**:
    - **Cut model (the qualified tear relation)**: chip models (`os_hal_sim_flash`) for non-ECC SPI-NOR and SPI-NAND in which an interrupted program clears an arbitrary subset of the targeted bits and may leave cells marginal (reading erased now, unstable later), an interrupted erase sets an arbitrary subset of the block's bits and leaves cells marginal, and status reads and readbacks can be lost. Relative to the intended content, every error turns a `0` into a `1`; parts are qualified against this relation. Cuts are injected at every bus byte boundary, inside every chip-select frame, during every autonomous program and erase, and between every journal append and its readback.
-   - **Repeated cuts**: cut sequences of length up to 3 across recovery, rotation and the AlienFS repair writes. This is bounded checking; a restart-closure argument for the journal is part of `ahal-2`'s proof obligations.
-   - **Decay**: single-copy loss of any verified record, including the final one, and loss of the newest snapshot during and after reclamation (accepted or `ERR_CORRUPT`, never a silent rollback).
+   - **Repeated cuts**: cut sequences of length up to 3 across recovery, rotation and the AlienFS repair writes. This is bounded checking; a restart-closure argument for the journal is part of `ahal-2b`'s proof obligations.
+   - **Decay**: loss of one lane's copy of any verified record (including the final one, and including a whole erase block of one lane), and loss of the newest snapshot during and after reclamation (accepted or `ERR_CORRUPT`, never a silent rollback).
+   - **Two-boot traces**:
+     - A cut tears an `AOSB` slot into a CRC-valid alias; the next boot promotes and keeps writing; a later boot still flags it.
+     - A completed slot is cut off before its `VERIFIED` pair; a different `VALID(N + 1)` is published later; a later boot sees no Row 4(a).
+     - A cut lands in the first block of a multi-block `write-slice`.
+     - A cut lands between `T`'s commit and `K`'s erase, followed by `T`'s decay.
    - **A reference AlienFS superblock/log model** (v42 Rows 1-4, rollover Steps 1-4, `AOSK` updates, log append and compaction) drives multi-command workloads; after every cut sequence the suite asserts:
      - `E0`..`E5`;
      - that the model's exact attempt record never shows a certified attempted unit;
@@ -781,11 +824,11 @@ All targets are design targets until measured and committed in `bench/alien_os/a
      - that no acknowledged commit is lost.
 
      Availability is asserted only for single-cut honest media.
-   - Fixtures: `0xFF` data across program pages (NOR) and full `0xFF` pages (NAND); double-program and in-place-retry negatives; duplicate and skipped `seq`; torn `ROTATE`; a durable `ROTATE` whose readback fails, then a cut after appends to the retry segment; a torn attempt in boot `k` that reads valid in boot `k + 2` after a reclamation cut in boot `k + 1` (erased before the next snapshot, so no tie); equal first `seq` and a valid record above the journal (both `ERR_CORRUPT`); an interrupted `FORMAT` at every step; `P_FAIL`, `BAD`, `INTENT`, cut, then recovery onto a spare; no committed segment; a cut in the second block of a two-block `write-slice`; the Round-1 tear-alias pair (`INTENT(9, 0)` torn into `INTENT(9, 457)`, valid under CRC alone, rejected by the zero count); Reviewer A's torn `AOSB` slot aliasing an unissued `sb_seq` (flagged `range-maybe-torn`); partial erases of an old segment header; NAND program and erase failures with `BAD` and remap at the next erase; a cut between `P_FAIL` and `BAD`; snapshot sizing refusal; the `open-ro` virtual view and a stale-epoch `promote-rw`.
-4. **Bus, platform and driver suites** (`tests/run_alienhal_bus_test.aln`, `tests/run_alienhal_platform_test.aln`, `tests/run_alienhal_drivers_test.aln`): every transducer against its model (`os_hal_sim_bus`, `os_hal_sim_plat`, `os_hal_sim_dev`); fuzzed DTB, ACPI tables, USB descriptors and NVMe completions (bounded, `ERR_CORRUPT`, no crash); isolation groups over synthetic topologies including disabled ACS controls and RID aliases; interrupt-storm quarantine; teardown ordering (no frame reclaimed before its group is fenced, reset and invalidated; timeouts leave frames pinned); a device write translated before an invalidation and delivered after it, including after a successful class reset, never lands in a reused frame; an installer paused between admission and publication across a revoke, for each authority type; revoke and lease expiry remove mappings, vectors and IOVAs before returning; RMRR identity entries removed after hand-off; MSI-X pages never mapped.
-5. **Broker suite (`tests/run_alienhal_brokers_test.aln`)**: time downgrade, conflict, quorum with a faulty overlapping source and with missing replies (`r < f + 1`, no update), duplicate replies from one operator, serial floor updates and reboots against the persisted anchor, floor reset, advance-then-merge, Roughtime delegation, Merkle-path and dialect negatives, `TimePage` seqlock under concurrent updates, writer death and holdover expiry; RNG start-up and continuous test trips, one-use samples, independence classes, restore-generation change between generate and deliver; watchdog stale, duplicate and old-generation heartbeats, zombie-pet and trial negatives (trial armed on every boot, forged `GOOD` without a health token), a device-group quarantine that must not stop pets; power admission races, consent expiry, minter restart and a display epoch change, queued input reports across detach, focus change and display restart, and quiesce timeouts.
-6. **Root-of-trust suite (`tests/run_alienhal_rot_test.aln`)**: separate TPM CRB and TIS models with every timeout and out-of-window buffers, OTP counter and slot burns interrupted at every bit (anchor selection falls back to the previous valid row), program-lock and UDS-lock stickiness, an unlocked Stage-1 hand-off refused; sensor permits (expired, stale `power_epoch`, wrong session, torn page read, revocation during a capture) refuse power-on, capture and delivery.
-7. **Validator negatives**: a mint vector for each rule, including wire version `1`, PIO or ADMIN rows for non-kernel domains, static rows for dynamic domains, DMA windows inside `0xFEE00000..0xFEEFFFFF`, grants spanning two isolation groups, overlapping journal and store extents, and an `AOSH1` digest not matching the signed release.
+   - Fixtures: `0xFF` data across program pages (NOR) and full `0xFF` pages (NAND); double-program and in-place-retry negatives; duplicate and skipped `seq`; torn `ROTATE`; a durable `ROTATE` whose readback fails, then a cut after appends to the retry segment; a torn attempt in boot `k` that reads valid in boot `k + 2` after a reclamation cut in boot `k + 1` (erased by the next Step 1, so no tie); round-robin targets with retired segments; equal first `seq` and a valid record above the journal (both `ERR_CORRUPT`); an interrupted `FORMAT` at every step, including after the last readable header is erased (bad blocks rediscovered from markers); `P_FAIL`, `BAD`, `INTENT`, cut, then recovery onto a spare; no committed segment; a cut in the second block of a two-block `write-slice`; the Round-1 tear-alias pair (`INTENT(9, 0)` torn into `INTENT(9, 457)`, valid under CRC alone, rejected by the zero count); Reviewer A's torn `AOSB` slot aliasing an unissued `sb_seq` (flagged `range-maybe-torn`); partial erases of an old segment header; NAND program and erase failures with `BAD` and remap at the next erase; a cut between `P_FAIL` and `BAD`; snapshot sizing refusal; the `open-ro` virtual view and a stale-epoch `promote-rw`.
+4. **Bus, platform and driver suites** (`tests/run_alienhal_bus_test.aln`, `tests/run_alienhal_platform_test.aln`, `tests/run_alienhal_drivers_test.aln`): every transducer against its model (`os_hal_sim_bus`, `os_hal_sim_plat`, `os_hal_sim_dev`); fuzzed DTB, ACPI tables, USB descriptors and NVMe completions (bounded, `ERR_CORRUPT`, no crash); isolation groups over synthetic topologies including disabled ACS controls and RID aliases; interrupt-storm quarantine; teardown ordering (no frame reclaimed before its group is fenced, reset and invalidated; timeouts leave frames pinned); a device write translated before an invalidation and delivered after it, including after a successful class reset and from a device model that ignores Bus-Master-Enable and sets Relaxed Ordering on its own, never lands in a reused frame; an installer paused between admission and publication while a revoke runs, for each authority type (the revoke waits on `InstallLock`, so nothing is published after it); a power transition racing a group teardown and a reserved submitter; revoke and lease expiry remove mappings, vectors and IOVAs before returning; RMRR identity entries removed after hand-off; MSI-X pages never mapped.
+5. **Broker suite (`tests/run_alienhal_brokers_test.aln`)**: time downgrade, conflict, quorum with a faulty overlapping source and with missing replies (`r < f + 1`, no update), duplicate replies from one operator, serial floor updates and reboots against the persisted anchor, floor reset, advance-then-merge, Roughtime delegation, Merkle-path and dialect negatives, `TimePage` seqlock under concurrent updates, writer death and holdover expiry; RNG start-up and continuous test trips, one-use samples, independence classes, restore-generation change between generate and deliver; watchdog stale, duplicate and old-generation heartbeats, zombie-pet and trial negatives (trial armed on every boot, forged `GOOD` without a health token), a device-group quarantine that must not stop pets; `f + 1` colluding operators that cannot move the floor anchor, and a cut between anchor and floor updates; a weak-memory test of the `TimePage` and `AOSCP1` seqlocks; power admission races, consent expiry, minter restart, a display epoch change, a consumer restart and a lock fence racing a burn, queued input reports across detach, focus change and display restart, and quiesce timeouts.
+6. **Root-of-trust suite (`tests/run_alienhal_rot_test.aln`)**: separate TPM CRB and TIS models with every timeout and out-of-window buffers, OTP counter and slot burns interrupted at every bit (anchor selection falls back to the previous valid row), program-lock and UDS-lock stickiness, an unlocked Stage-1 hand-off refused; sensor permits (expired, stale `power_epoch`, wrong session, torn page read, revocation during a capture) refuse power-on, capture and delivery, and duplicate or stale power acknowledgements never match.
+7. **Validator negatives**: a mint vector for each rule, including wire version `1`, PIO or ADMIN rows for non-kernel domains, operations outside a kind's allowed set, static rows for dynamic domains, DMA windows inside `0xFEE00000..0xFEEFFFFF`, grants spanning two isolation groups, overlapping journal and store extents, journal geometry differing from the signed rows, critical or `SYSTEM-RESET` watchdog rows for drivers, receive-enabled driver principals, and an `AOSH1` digest not matching `AOSU1.aosh1`.
 8. **Modularity (`tests/run_os_hal_modularity_test.aln`)**: the closures of Section 3.1 as source imports and as linked bytes, negative imports, linked deltas, and the zero-crypto-edit check.
 9. **Integration (`tests/run_alienhal_integration_test.aln`)**: Typed Alien-S leaves under `alien-ir-verify --strict-unpriv` (unprivileged) and the privileged AIR verifier (kernel) on x86-64 and AArch64; live `/dev/kvm` legs once the AlienOS VMMs expose the needed devices; optional full-system emulator legs (x86-64 with VT-d, NVMe and xHCI; AArch64 `virt` with GICv3, SMMUv3 and PL011) selected through `ALIEN_QEMU_SYSTEM_X64` and `ALIEN_QEMU_SYSTEM_A64`, each `[SKIP]` when unset.
 
@@ -795,12 +838,16 @@ Every runner is an executable `#!/usr/bin/env alien-run` script registered in a 
 
 ## 12. Dependencies & Cross-Spec Coordination
 
-- **`D1` AlienFS `afs-1` (blocking)**: `lib/os_access.aln` (`DomainState`, chain encoding), `ERR_CORRUPT`, a `timed`-owned floor object, and one domain registry agreed by AlienFS, the shell, boot/package, networking and HW-HAL. The registry covers `1..13`; the shell's `14..17` with `15` retired (boot/package currently reserves `17..31`); HAL `32..47`; reserved `48..63`; installed applications `64..2^20 - 1`; and dynamic `>= 2^20`. `ahal-1` does not freeze its demo rows before that table is agreed.
-- **`D2` AlienFS `afs-2` (`FsBackend` freeze)**: (a) the `not-issued`/issued token spelling; (b) `write-key-block` semantics (Section 6.5 rule 7); (c) ratification of `JOURNALED-ATOMIC` for raw NOR and NAND; (d) replacing `ERR_INVAL` with a registry code; (e) an `fs-quiesce` entry point; (f) the `open-ro`/`promote-rw` mount protocol, with promotion only after the AlienFS read-only replay (`AOSB` row selection, `AOSK` authentication, log reconciliation) decides to write and never in a zero-write state; (g) `media-retains-erased-data` and `erase-completed`; (h) cleaning a mirror's trailing `TORN` suffix (the rollover Step 1 sync) before the next normal publication, since a torn first-mirror write from such a Row 2 state reaches Row 4(b) on any backend, with a restart rule when a cut consumes the last reserved slot; (i) classifying slots that overlap `range-maybe-torn` as `TORN`, or giving `AOSB`, `AOSK` and log records a tear-detecting encoding (a CRC32C-only record can be torn into a different valid record); (j) the `open-ro` token and the `promote-rw` evidence list.
-- **`D3` Networking v3.0** (adopted there): secure-time contract (its Sections 6.1/6.3), `LinkBackend` (Section 6.6; raw-IP links deferred), NIC data path and teardown order (Sections 7.1-7.2, matched by Sections 7.7-7.8 here), `net-quiesce`/`net-resume` (Section 7.5), `nic_drv = 46`, HW-HAL locks as rank 10. Requested, blocking for `ahal-4b`:
-  - a `K5` carve-out for the AlienFS rank-9 storage path and for the bounded rank-10 waits of Section 4.3;
-  - `(ifc_epoch, buf_id, gen, len)` completions in `LinkBackend`, and the `fenced`/`lost` hand-back of lent buffers (Sections 7.7-7.8);
-  - an `AOSN1` service row for `timed` (`dom=33`, UDP to its configured time servers only). The networking validator currently limits domain rows to `1..13`.
+- **`D1` AlienFS `afs-1` (blocking; owner `alien fs`, which owns `afs-1..afs-5`)**: `lib/os_access.aln` (`DomainState`, chain encoding), `ERR_CORRUPT`, a `timed`-owned floor object, and one domain registry agreed by AlienFS, the shell, boot/package, networking and HW-HAL. The registry covers:
+  - `1..13`;
+  - the shell's `14..17` (`15` retired, `17` ui-decode), with `18..31` reserved;
+  - HAL `32..47`, and reserved `48..63`;
+  - installed applications `64..2^20 - 1`;
+  - dynamic domains `>= 2^20`, which AlienOS core has not yet defined (networking v6.0 Section 1.4, boot/package v1.2), so HAL template rows stay unused until it does.
+
+  `D1` also needs one shared rule deriving the 52-bit scalar `boot_id` the roots use from the boot design's boot nonce. The proposal is the first 52 bits of `sha256("AOSBOOTID" || nonce)`, with `0` replaced by `1`; the full nonce stays in cryptographic bindings. `ahal-1` does not freeze its demo rows before the table is agreed.
+- **`D2` AlienFS `afs-2` (`FsBackend` freeze)**: (a) the `not-issued`/issued token spelling; (b) `write-key-block` semantics (Section 6.5 rule 7); (c) ratification of `JOURNALED-ATOMIC` for raw NOR and NAND; (d) replacing `ERR_INVAL` with a registry code; (e) an `fs-quiesce` entry point; (f) the `open-ro`/`promote-rw` mount protocol, with promotion only after the AlienFS read-only replay (`AOSB` row selection, `AOSK` authentication, log reconciliation) decides to write and never in a zero-write state; (g) `media-retains-erased-data` and `erase-completed`; (h) cleaning a mirror's trailing `TORN` suffix (the rollover Step 1 sync) before the next normal publication, since a torn first-mirror write from such a Row 2 state reaches Row 4(b) on any backend, with a restart rule when a cut consumes the last reserved slot; (i) classifying slots that overlap `range-maybe-torn` as `TORN` (the torn extents persist until erase), or giving `AOSB`, `AOSK` and log records a tear-detecting encoding (a CRC32C-only record can be torn into a different valid record); (j) the `open-ro` token and the complete `promote-rw` witness; (k) `range-pending-erase` as a read-only classification aid, distinct from `is-range-blank`; (l) at most `k_max = 5` erase blocks per `write-slice`.
+- **`D3` Networking v6.0** (adopted there): secure-time contract (its Sections 6.1/6.3), `LinkBackend` (Section 6.6; raw-IP links deferred), NIC data path and teardown order (Sections 7.1-7.2, matched by Sections 7.7-7.8 here), `net-quiesce`/`net-resume` (Section 7.5), `nic_drv = 46`, HW-HAL locks as rank 10. Adopted in networking v6.0 (its Sections 0, 4.1, 7.1): `K5` covers only AlienNet's locks, while AlienFS rank-9 and HW-HAL rank-10 bounded waits follow their owners' rules; the `fenced`/`lost` hand-back, with `lost` buffers never reused; and `timed` (`33`) UDP rows to on-link LAN time servers. Still requested: `(ifc_epoch, buf_id, gen, len)` completions in `LinkBackend` (Section 7.8), and the amendment for public time servers.
 - **`D4` Compiler, OS and VMM tracks** (no HW-HAL edits to `src/` or kernel cores):
   - `D4a` Typed Alien-S privileged and ISA intrinsics: 8-bit and 16-bit checked MMIO accessors; x86-64 port I/O (8/16/32-bit), `rdmsr`/`wrmsr`, `cpuid`, `rdtsc`, `rdrand`/`rdseed` with the carry flag, `hlt`; AArch64 `mrs`/`msr` over an allowlist (`CNTVCT_EL0`, `CNTFRQ_EL0`, `CNTV_*`, `ICC_*_EL1`, `MPIDR_EL1`, `ID_AA64ISAR0_EL1`, `RNDR`, `RNDRRS`), `hvc #0`/`smc #0`, `wfi`, cache maintenance by VA, `dsb`/`isb`.
   - `D4b` S2 atomic slice operations for the `TimePage` seqlock and rings; `D4c` the `attrs (isr)` calling convention; `D4d` freestanding `x86_64-none`/`aarch64-none` targets and the AArch64 boot image.
@@ -808,14 +855,15 @@ Every runner is an executable `#!/usr/bin/env alien-run` script registered in a 
   - `D4f` per-domain disabling of direct counter access (`CR4.TSD` on context switch, `CNTKCTL_EL1`).
   - `D4g` a VMM-provided 128-bit, clone-unique, randomly chosen restore generation readable by the guest at any time (read-only MMIO register or shared page), rewritten on every warm reset or snapshot restore, plus a resume barrier: on restore the generation change reaches the kernel before any guest thread runs, and the generation is readable atomically (Section 5.3).
   - `D4h` kernel crash custody that excludes DMA-pinned frames until teardown completes, on every terminal path including `domain_fail` and failed recovery (Section 7.7).
-  - `D4i` kernel changes owned by the OS core track: the five `dev_*` services, Root 4 inside `irq_register`, the role-exclusivity refusals in spawn, respawn and `cap_derive` (`V4`/`V4b`), the frozen-generation refusal in `dma_alloc_pinned`, the frame-reuse barriers and installed-authority registry of Section 7.3, role binding at domain creation (a role change needs a fresh generation with an empty capability inventory), the lease timer, and, listed so it has an owner, the AlienFS v42 freeze rule's denial of legacy `os_vfs` ramfs writes and of generic IPC or loopback deliveries that would change a frozen domain's provenance.
-- **`D5` Crypto owners**: a DRBG module (SP 800-90A construction of their choice) with instantiate/reseed/generate/zeroize, the AlienOS binding of `sys-random-bytes`, and for NTS AES-SIV-CMAC-256 (RFC 5297, the RFC 8915 mandatory AEAD) plus the TLS 1.3 exporter; confirmation of the health-test ownership split (Section 5.3). Roughtime needs nothing new.
-- **`D6` Desktop shell** (adopted there): input router and consent manager `dom=14`; consent caps bound to arguments, minter generation and expiry (Root 28); `HidAuthorize` with the attach epoch; the media broker `dom=16` and its sensor interface; and the `AOSCP1` capture-permit page, renewed only from live presentation reports (its prerequisite `P6`).
+  - `D4i` kernel changes owned by the OS core track: the five `dev_*` services, Root 4 inside `irq_register`, the role-exclusivity refusals in spawn, respawn and `cap_derive` (`V4`/`V4b`), the frozen-generation refusal in `dma_alloc_pinned`, the frame-reuse barriers and installed-authority registry of Section 7.3, role binding at domain creation (a role change needs a fresh generation with an empty capability inventory), `InstallLock`, the `DRAINING` admission latch, the receipt-burn transition serialized with the desktop lock fence, refusal of receive-enabled driver principals and of provenance-changing deliveries to drivers, the lease timer, and, listed so it has an owner, the AlienFS v42 freeze rule's denial of legacy `os_vfs` ramfs writes and of generic IPC or loopback deliveries that would change a frozen domain's provenance.
+- **`D5` Crypto owners** (NTS deferred in v1, Section 5.2): a DRBG module (SP 800-90A construction of their choice) with instantiate/reseed/generate/zeroize, the AlienOS binding of `sys-random-bytes`, and for NTS AES-SIV-CMAC-256 (RFC 5297, the RFC 8915 mandatory AEAD) plus the TLS 1.3 exporter; confirmation of the health-test ownership split (Section 5.3). Roughtime needs nothing new.
+- **`D6` Desktop shell** (adopted there): input router and consent manager `dom=14`; consent caps bound to arguments, minter generation and expiry (Root 28); `HidAuthorize` with the attach epoch; the media broker `dom=16` and its sensor interface; and the `AOSCP1` capture-permit page, renewed only from live presentation reports (its prerequisite `P6`). Adopted in desktop v1.7: Root 28's display epoch; sensor commands with `cmd_id` and exact acknowledgements (`P6`); per-class authorization, rate limits, the `in_seq` watermark and lock bootstrap (`P3` input half, `P7`); and the kernel receipt-burn (`P8`). The scanout half of `P3` (per-vblank records, buffer retirement) belongs to the display owner, not HW-HAL.
 - **`D7` Boot/package/keystore** (v1.2, aligned):
   - Its SPINE-9(d) arms the trial watchdog on every boot (Section 5.4).
   - The expected `AOSH1` digest is bound in its signed release record (`AOSU1.aosh1`, after `aosd1`; boot event 12). The kernel checks the computed digest against it before minting any device capability or enabling device DMA, and on a mismatch does neither.
   - Requested: register the magics `AOSH1`, `AOSJ`, `AOST` and `AOCP` in its magic registry.
   - Gap resolutions: boot control (`AOSC`) is written by Stage 1 through the board's qualified pre-boot storage service, else the board boots in a restricted mode with no update arming (a qualified raw-flash `BOOT-STAGE1` write path stays open); without RPMB, TPM 2.0 is the only hardware keystore backend in v1.
+  - It also needs: the shared `boot_id` rule of `D1`; canonical OTP slot rows (Appendix B.5) with its joint `TRUST-EPOCH` gap recovery.
   - It is the consumer of `ahal-8`: keystore backend calls over `os_hal_tpm`/`os_hal_otp` (counters including `OWNER-SVN`, anchor slots, program lock, the Stage-1 UDS transaction), trial-boot watchdog hooks and `BOOT-STAGE1`. `ahal-8` publishes its API before `bpk-3` starts.
 - **Shared append window (SSAW)**: `lib/os_sys.aln` (two error codes, five service names), `docs/ALIEN-OS-API.md` Section 3.2, `bench/verify/run_verify.aln`, `Makefile` (`verify-alienhal`, `test-os-hal`), `docs/cli-and-tooling.md`, `docs/README.md`, `examples/alien_os/hal/build_hal.aln` (each track appends its emitter shard) and `tests/run_os_hal_modularity_test.aln` (each track appends the closure rows of its modules) are shared. HW-HAL edits there are append-only hunks, one commit per track, rebased after the AlienFS (`afs-1`) and networking (`anet-1`) hunks, never rewriting another track's lines; they are listed per track below but are not exclusive ownership.
 
@@ -826,14 +874,15 @@ Every runner is an executable `#!/usr/bin/env alien-run` script registered in a 
 | Track | Deps | Owned Files |
 | :--- | :--- | :--- |
 | **`ahal-1-proven-dev-lean`** | `D1` | `lib/os_dev_access.aln`, `lib/os_dev_profiles.aln`, `lib/os_dev_cert.aln`, `lib/os_dev.aln`, `bench/verify/os/{OsDevAccessExtracted,OsDevAccessSafety,OsDevAccessObligations,AlienOsDevCert}.lean`, `tests/run_os_dev_access_test.aln` |
-| **`ahal-2-flash-journal`** *(API and golden-vector freeze)* | `ahal-1`, `D2` | `lib/os_hal_leaf.aln`, `lib/os_hal_core.aln`, `lib/os_hal_flash.aln`, `lib/os_hal_sim_flash.aln`, `tests/run_alienhal_flash_test.aln` |
-| **`ahal-3-embedded-bus`** | `ahal-2`, `D4a`, `D4d` | `lib/os_hal_{uart,spi,i2c,gpio,dma,spinor,spinand}.aln`, `lib/os_hal_sim_bus.aln`, `examples/alien_os/hal/{hal_emit_bus,build_hal}.aln`, `examples/alien_os/hal/README.md`, `tests/run_alienhal_bus_test.aln`, `tests/run_os_hal_modularity_test.aln` |
-| **`ahal-4a-time-power`** | `ahal-1`, `ahal-2`, `D4b`, `D4f` | `lib/os_time.aln`, `lib/os_power.aln`, `tests/run_alienhal_brokers_test.aln` |
-| **`ahal-4b-auth-rng`** | `ahal-4a`, `D3`, `D4g`, `D5`, `D6` | `lib/os_time_auth.aln`, `lib/os_rng.aln`, `examples/alien_os/web_hal_bridge.mjs` |
-| **`ahal-5-platform-iommu`** | `ahal-2`, `D4a`, `D4d`, `D4i` | `lib/os_hal_{fdt,acpi,pci,iommu,gic,psci}.aln`, `lib/os_hal_sim_plat.aln`, `examples/alien_os/hal/hal_emit_plat.aln`, `tests/run_alienhal_platform_test.aln` |
+| **`ahal-2a-core-api`** *(API freeze)* | `ahal-1` | `lib/os_hal_leaf.aln`, `lib/os_hal_core.aln` |
+| **`ahal-2b-flash-journal`** *(golden-vector freeze)* | `ahal-2a`, `D2` | `lib/os_hal_flash.aln`, `lib/os_hal_sim_flash.aln`, `tests/run_alienhal_flash_test.aln` |
+| **`ahal-3-embedded-bus`** *(polled first; interrupt-driven after `ahal-5`)* | `ahal-2b`, `D4a`, `D4b`, `D4c`, `D4d` | `lib/os_hal_{uart,spi,i2c,gpio,dma,spinor,spinand}.aln`, `lib/os_hal_sim_bus.aln`, `examples/alien_os/hal/{hal_emit_bus,build_hal}.aln`, `examples/alien_os/hal/README.md`, `tests/run_alienhal_bus_test.aln`, `tests/run_os_hal_modularity_test.aln` |
+| **`ahal-4a-time-power`** | `ahal-1`, `ahal-2a`, `D4b`, `D4f` | `lib/os_time.aln`, `lib/os_power.aln` (watchdog, reset), `tests/run_alienhal_brokers_test.aln` |
+| **`ahal-4b-auth-rng`** | `ahal-4a`, `D2`, `D3`, `D4g`, `D5`, `D6` | `lib/os_time_auth.aln`, `lib/os_rng.aln`, `lib/os_power_xn.aln` (consented transitions and quiesce), `examples/alien_os/web_hal_bridge.mjs`, `tests/run_alienhal_auth_rng_test.aln` |
+| **`ahal-5-platform-iommu`** | `ahal-2a`, `D4a`, `D4d`, `D4i` | `lib/os_hal_{fdt,acpi,pci,iommu,gic,psci}.aln`, `lib/os_hal_sim_plat.aln`, `examples/alien_os/hal/hal_emit_plat.aln`, `tests/run_alienhal_platform_test.aln` |
 | **`ahal-6-ring3-drivers`** | `ahal-5`, `D4b`, `D4c`, `D4e`, `D4h`, `D4i`, `D6` | `lib/os_hal_{nvme,xhci,hid,sensor,inputd}.aln`, `lib/os_hal_sim_dev.aln`, `examples/alien_os/hal/hal_emit_drv.aln`, `tests/run_alienhal_drivers_test.aln`, `tests/run_alienhal_integration_test.aln` |
-| **`ahal-7-bench`** | `ahal-2`, `ahal-3`, `ahal-4a`, `ahal-4b`, `ahal-5`, `ahal-6`, `ahal-8` | `bench/alien_os/alienhal_bench.aln`, `bench/alien_os/alienhal_results.json`, responsive benchmark SVGs |
-| **`ahal-8-rot`** *(API published before `bpk-3`)* | `ahal-2`, `D4a`, `D4d` | `lib/os_hal_tpm.aln`, `lib/os_hal_otp.aln`, `tests/run_alienhal_rot_test.aln` |
+| **`ahal-7-bench`** | `ahal-2b`, `ahal-3`, `ahal-4a`, `ahal-4b`, `ahal-5`, `ahal-6`, `ahal-8` | `bench/alien_os/alienhal_bench.aln`, `bench/alien_os/alienhal_results.json`, responsive benchmark SVGs |
+| **`ahal-8-rot`** *(API published before `bpk-3`; `D7` is a release integration gate, not a build edge)* | `ahal-2a`, `D4a`, `D4d` | `lib/os_hal_tpm.aln`, `lib/os_hal_otp.aln` (freestanding), `lib/os_hal_rot_drv.aln` (runtime adapters), `tests/run_alienhal_rot_test.aln` |
 
 ---
 
@@ -882,7 +931,8 @@ Every runner is an executable `#!/usr/bin/env alien-run` script registered in a 
   (evidence i64)                   ;; 0 NONE, 1 SILICON-ATOMIC, 2 JOURNALED-ATOMIC, 3 TWO-PHASE,
                                    ;; 4 ATOMIC-UNIT-WRITE, 5 V42-INVALIDATE
   (role i64)                       ;; 1 ALIENFS-STORE, 2 BOOT-IMAGE, 3 HAL-RESERVED
-  (wp-lo i64) (wp-hi i64))
+  (wp-lo i64) (wp-hi i64)
+  (geom-a i64) (geom-b i64))       ;; raw-flash store: n_logical, 0; HAL-RESERVED: N_j, jseg_blocks; else 0, 0
 (struct PlatConstSpec (key i64) (value i64))
 
 ;; Broker and journal state.
@@ -895,11 +945,11 @@ Every runner is an executable `#!/usr/bin/env alien-run` script registered in a 
 (struct FlashBlockState
   (logical i64) (phys i64) (state i64) (cert-from i64))   ;; state 0 FRESH, 1 OPEN, 2 PENDING, 3 BAD
 (struct JournalRecord
-  (kind i64) (seq i64) (blk i64) (a i64) (b i64) (payload str))   ;; seq 1..2^48 - 1; kinds 1..7
+  (kind i64) (seq i64) (blk i64) (a i64) (b i64) (payload str))   ;; seq 1..2^48 - 1; kinds 1..8
 ```
 
 - **Ranges**: IDs and epochs `1..ACC_MAX_ID` (`dom-id 0` only in template broker rows); offsets, lengths, quotas and windows `0..ACC_MAX_ID` and within their wire width (Appendix B.1); `op-mask 0..63`; device-grant `flags 0..31`, broker-grant `flags 0..63`; `irq-count 0..2048`; `credit-milli 0..65,535`; `indep-class 1..255`; `period-ms 1..86,400,000`, `grace-ms 0..86,400,000`; `max-drift-ppm 0..1000`; `dialect 0..2^32 - 1`; `operator 0..2^32 - 1`; `pubkey` exactly 32 bytes (zero when unused); `media-id` exactly 16 bytes (zero means unpinned, allowed only for partitions that are never writable); `host` at most 253 bytes; `match-str` at most 128 bytes; raw-flash partitions at most 16,384 erase blocks.
-- **Platform constants** (`PlatConstSpec.key`): `1 BUILD_FLOOR_MS`, `2 FLOOR_JUMP_MAX_MS` (`<= 31,536,000,000`), `3 WDT_TIMEOUT_MS` (`1,000..600,000`, at most the hardware maximum), `4 WDT_PET_MS` (`< WDT_TIMEOUT_MS / 2`), `5 INPUT_ROUTER_DOM`, `6 SHELL_DOM`, `7 DYN_DOM_BASE` (`2^20`), `8 DESKTOP` (`0`/`1`), `9 ACPI_S5_SLP_TYPA` and `10 ACPI_S5_SLP_TYPB` (`0..7`), `11 TIME_HOLDOVER_MS`, `12 IRQ_STORM_PER_MS` (`1..65,535`), `13 RNG_RESEED_MS`, `14 HID_BOOT_AUTHORIZE` (`0`/`1`).
+- **Platform constants** (`PlatConstSpec.key`): `1 BUILD_FLOOR_MS`, `2 FLOOR_JUMP_MAX_MS` (`<= 31,536,000,000`), `3 WDT_TIMEOUT_MS` (`1,000..600,000`, at most the hardware maximum), `4 WDT_PET_MS` (`< WDT_TIMEOUT_MS / 2`), `5 INPUT_ROUTER_DOM`, `6 SHELL_DOM`, `7 DYN_DOM_BASE` (`2^20`), `8 DESKTOP` (`0`/`1`), `9 ACPI_S5_SLP_TYPA` and `10 ACPI_S5_SLP_TYPB` (`0..7`), `11 TIME_HOLDOVER_MS`, `12 IRQ_STORM_PER_MS` (`1..65,535`), `13 RNG_RESEED_MS`, `14 HID_BOOT_AUTHORIZE` (`0`/`1`), `15 RNG_APT_STANDARD` (`0`/`1`).
 
 ## Appendix B: Canonical Wire Layouts
 
@@ -923,7 +973,8 @@ AOSH1_wire = "AOSH1" (5 B) || u16(version = 2)
   || wdt*    [dom_id]: u64(dom_id) || u32(period_ms) || u32(grace_ms) || u8(critical) || u8(action)   (18 B)
   || part*   [part_id]: u32(part_id) || u64(dom_id) || u32(grant_id) || u32(nsid) || media_id[16]
                         || u64(offset) || u64(size) || u32(erase_blk) || u32(prog_unit) || u32(ppage)
-                        || u8(evidence) || u8(role) || u64(wp_lo) || u64(wp_hi)                  (82 B)
+                        || u8(evidence) || u8(role) || u64(wp_lo) || u64(wp_hi)
+                        || u32(geom_a) || u32(geom_b)                                            (90 B)
   || const*  [key]: u16(key) || u64(value)                                                       (10 B)
 aosh1 = sha256(AOSH1_wire)
 ```
@@ -935,28 +986,28 @@ aosh1 = sha256(AOSH1_wire)
 ```
 0..4     magic        = "AOSJ"
 4        version      = u8 (2)
-5        kind         = u8 (1 FORMAT, 2 ROTATE, 3 INTENT, 4 DONE, 5 PROG, 6 BAD, 7 FAILED)
+5        kind         = u8 (1 FORMAT, 2 ROTATE, 3 INTENT, 4 DONE, 5 PROG, 6 BAD, 7 FAILED, 8 VERIFIED)
 6..8     payload_len  = u16 LE (0 except FORMAT and ROTATE)
 8..14    seq          = u48 LE (1..2^48 - 1)
-14..18   blk          = u32 LE (logical block: INTENT, DONE, PROG, FAILED; physical block: BAD; segment index: FORMAT, ROTATE)
-18..22   a            = u32 LE (DONE: physical block now mapped; PROG, FAILED: start unit; else 0)
-22..26   b            = u32 LE (DONE: erase count, low 32 bits; PROG, FAILED: end unit, exclusive; else 0)
+14..18   blk          = u32 LE (logical block: INTENT, DONE, PROG, FAILED, VERIFIED; physical block: BAD; segment index: FORMAT, ROTATE)
+18..22   a            = u32 LE (DONE: physical block now mapped; PROG, FAILED, VERIFIED: start unit; else 0)
+22..26   b            = u32 LE (DONE: erase count, low 32 bits, informational; PROG, FAILED, VERIFIED: end unit, exclusive; else 0)
 26..30   hdr_crc      = u32 LE Castagnoli CRC32C over [0..26)
 30..32   hdr_zc       = u16 LE zeros([0..30))
 32..     payload      = payload_len bytes, then u32 LE crc32c(payload), then u32 LE zeros(payload || crc)
 ```
 
-- A record verifies iff magic, version, both CRCs and both zero counts match. A record occupies `ceil((32 + payload_len + 8 * [payload_len > 0]) / stride)` strides; unused bytes stay erased. Non-snapshot records are stored as verified pairs of byte-identical copies (Section 6.2).
+- A record verifies iff magic, version, both CRCs and both zero counts match. A record occupies `ceil((32 + payload_len + 8 * [payload_len > 0]) / stride)` strides; unused bytes stay erased. Non-snapshot records are stored as byte-identical copies, one in each lane: lane A is the segment's first `jseg_blocks / 2` erase blocks after the snapshot, lane B the rest (Section 6.2).
 - **Snapshot payload** (`FORMAT` and `ROTATE`):
   ```
   u32(n_logical) || u32(n_phys) || u32(units_per_blk) || u32(jseg_blocks) || u16(n_jseg)
   || u16(n_factory_bad) || u32(phys)* || u16(n_grown_bad) || u32(phys)*
   || u16(n_remap) || (u32(logical) || u32(phys))* || u16(n_retired) || u16(segment)*
-  || u16(n_failed) || (u32(logical) || u32(start) || u32(end))*
+  || u16(n_torn) || (u32(logical) || u32(start) || u32(end))*
   || state[ceil(n_logical / 4)] || u16(cert_from)[n_logical]
   ```
 - `state` packs 2 bits per logical block, least significant pair first, in the runtime encoding (`0 FRESH`, `1 OPEN`, `2 PENDING`, `3 BAD`). Validation requires `cert_from = 0` for `FRESH`, `0 < cert_from <= units_per_blk` for `OPEN`, and `cert_from = units_per_blk` for `PENDING` and `BAD`; anything else is `ERR_CORRUPT`.
-- Logical block `i` maps to the `i`-th physical block not in the factory list, unless a remap entry overrides it. Bounds: `n_factory_bad + n_grown_bad <= 1,024`, `n_remap <= 1,024`, `n_retired <= 64`, `n_failed <= 64`, `n_logical <= 16,384`, so the payload never exceeds 50,076 B. With empty lists the payload is `28 + ceil(n_logical / 4) + 2 * n_logical` bytes (3,484 B for the `T1-Enc` partition).
+- Logical block `i` maps to the `i`-th physical block not in the factory list, unless a remap entry overrides it. Bounds are per profile: `n_factory_bad + n_grown_bad` and `n_remap` at most the signed spare count (`0` on NOR), `n_retired <= N_j`, `n_torn <= 64`, `n_logical <= 16,384`; the payload never exceeds 65,535 B. With empty lists the payload is `28 + ceil(n_logical / 4) + 2 * n_logical` bytes (3,484 B for the `T1-Enc` partition, 4,284 B at its worst case). The factory list holds every block marked bad when the partition was formatted.
 
 ### B.3 `AOSTP1` Time Page
 
@@ -973,9 +1024,10 @@ aosh1 = sha256(AOSH1_wire)
 84    u32 quality             88   u64 epoch
 96    u64 valid_until_mono_us
 104   u32 coarse_quantum_us   108  u32 reserved (0)
+112   u64 coarse_now_us (coarse pages: live clock advanced by the kernel tick; else 0)
 ```
 
-The writer makes `seq` odd, writes the fields, issues a release fence and makes `seq` even. Readers load `seq` with acquire semantics, retry while it is odd (at most 64 times, then fall back to an IPC read), read the fields, issue an acquire fence and re-read `seq`, accepting only an unchanged even value. A page whose `valid_until_mono_us` has passed is stale; on coarse pages the kernel tick advances `base_mono_us` independently of the broker, and staleness is judged against it. `counter_base` and `mult` are consumed only by Typed Alien-S leaves; `MONO` pages have `flags` bit 0 clear and zero wall fields.
+The kernel is the only writer: it stores `seq` odd, issues a store-store fence, writes the fields as relaxed atomic stores, issues a release fence and stores `seq` even. Readers load `seq` with acquire semantics, retry while it is odd (at most 64 times, then fall back to an IPC read), read the fields, issue an acquire fence and re-read `seq`, accepting only an unchanged even value. A page whose `valid_until_mono_us` has passed is stale; on coarse pages staleness is judged against `coarse_now_us`, while the sample anchor (`base_mono_us`, UTC bounds) changes only with a new sample. `counter_base` and `mult` are consumed only by Typed Alien-S leaves; `MONO` pages have `flags` bit 0 clear and zero wall fields.
 
 ### B.4 `AOSCP1` Capture-Permit Page
 
@@ -990,7 +1042,15 @@ The writer makes `seq` odd, writes the fields, issues a release fence and makes 
 64    u64 expires_ms (HAL monotonic now_ms; 0 = revoked)
 ```
 
-Every value lies in `0..ACC_MAX_ID`. Readers follow the B.3 seqlock rules; a failed read counts as an expired permit. A power-on or capture needs `boot_id` equal to the live boot, `power_epoch` equal to the live power epoch and `now_ms < expires_ms` (Root 27).
+Every value lies in `0..ACC_MAX_ID`. Readers follow the B.3 seqlock rules; a failed read counts as an expired permit. A power-on or capture needs `boot_id` equal to the live boot, `sensor` and `sess_id` equal to the driver's own, `power_epoch` equal to the live power epoch and `now_ms < expires_ms` (Root 27).
+
+### B.5 OTP Anchor-Slot Row
+
+```
+row = payload || u16 LE zeros(payload)      (zeros = number of zero bits in payload)
+```
+
+An unburned row reads all zero and is empty. A burn only sets bits, so an interrupted burn raises `zeros(payload)` while it can only lower the stored count; a row is valid iff the stored count equals `zeros(payload)` and the row is not all zero. The active anchor is the highest-index valid row (Section 5.5).
 
 ## Appendix C: Golden Vectors
 
@@ -998,15 +1058,15 @@ All vectors were computed independently of the implementation (Python `hashlib` 
 
 ### C.1 `AOSH1` Demo Profiles
 
-- **`aosh1_demo_t3hw`**: wire length `1,184 B`; `sha256 = 46b0620d6cfd722ecf485da9ac6d53bec8453d2fded8879d4a34febff6d8bb58`. Rows:
+- **`aosh1_demo_t3hw`**: wire length `1,192 B`; `sha256 = 537e41a0e8b249e9aa6ed4076cecc11392ae2b6d84d1a70ddce017ebc0e70dd6`. Rows:
   - grants `(dom, grant, untrusted, kind, class, match_kind, match_a, match_b, ops, win_index, win_off, win_len, irq_count, iova_lo, iova_hi, flags)`, all with `match_str = ""`: `(40,1,1,0,1,0,0x010802,0x100000020,3,0,0,0x2000,0,0,0,14)`, `(40,2,1,2,1,0,0x010802,0x100000020,8,0,0,0,2,0,0,30)`, `(40,3,1,3,1,0,0x010802,0x100000020,7,0,0,0,0,0x10000000,0x14000000,14)`, `(41,1,1,0,3,0,0x0C0330,0x100000028,3,0,0,0x3000,0,0,0,14)`, `(41,2,1,2,3,0,0x0C0330,0x100000028,8,0,0,0,1,0,0,30)`, `(41,3,1,3,3,0,0x0C0330,0x100000028,7,0,0,0,0,0x20000000,0x21000000,14)`.
   - brokers `(dom, broker, ops, flags, quota)`: `(0,1,3,36,0)`, `(0,2,1,4,65536)`, `(3,1,3,0,0)`, `(3,2,1,0,1048576)`, `(5,1,3,0,0)`, `(5,2,1,0,1048576)`, `(6,1,3,0,0)`, `(6,2,1,0,1048576)`, `(14,1,7,1,0)`, `(14,2,1,0,1048576)`, `(14,3,3,1,0)`, `(14,4,3,1,0)`, `(33,2,1,0,65536)`.
   - time `(src, kind, quality_cap, operator, ppm, host, port, dialect, pubkey)`: `(1,1,1,0,200,"",0,0,0^32)`, `(2,3,3,1,100,"time.alienos.example",2002,0x8000000C,K)` with `K = sha256("AOSH1-DEMO-ROUGHTIME-KEY-V1") = ffeb3fc7a805af58236ce73ab80d646b437fba9280ad596fef5218a58471d03d` (an opaque demo constant, not a production key; tests use keys derived from a fixed test seed), `(3,5,0,0,0,"",0,0,0^32)`.
   - rng `(src, kind, indep_class, credit, rct, apt, window)`: `(1,1,1,32000,2,0,0)`, `(2,2,1,0,2,0,0)`.
   - wdt `(dom, period, grace, critical, action)`: `(14,1000,1000,1,1)`, `(33,1000,1000,1,1)`, `(34,1000,1000,1,1)`, `(35,1000,2000,1,2)`, `(36,1000,1000,1,1)`, `(40,500,500,0,1)`, `(41,500,500,0,1)`.
-  - partition `(part, dom, grant, nsid, media_id, offset, size, erase_blk, prog_unit, ppage, evidence, role, wp_lo, wp_hi)`: `(1,40,1,1,M_nvme,0x100000,0x10000000,4096,512,512,3,1,0,0)` with `M_nvme = sha256("AOSH1-DEMO-NVME-NGUID-V1")[0..16) = 8d55f1dfe0b795990da241f642be38f0`.
+  - partition `(part, dom, grant, nsid, media_id, offset, size, erase_blk, prog_unit, ppage, evidence, role, wp_lo, wp_hi, geom_a, geom_b)`: `(1,40,1,1,M_nvme,0x100000,0x10000000,4096,512,512,3,1,0,0,0,0)` with `M_nvme = sha256("AOSH1-DEMO-NVME-NGUID-V1")[0..16) = 8d55f1dfe0b795990da241f642be38f0`.
   - constants `(key, value)`: `(1,1796601600000)` (2026-12-07T00:00:00Z), `(2,604800000)`, `(3,30000)`, `(4,10000)`, `(5,14)`, `(6,14)`, `(7,1048576)`, `(8,1)`.
-- **`aosh1_demo_t1enc`**: wire length `450 B`; `sha256 = 4c26e0cc17bef6ce64df0ef01388c490b057c0469251170ee09071e6c34d2790`. Rows: no grants; brokers `(2,4,3,1,0)`, `(6,1,3,0,0)`, `(6,2,1,0,65536)`; time `(1,1,1,0,100,"",0,0,0^32)`, `(3,5,0,0,0,"",0,0,0^32)`; rng `(1,4,1,2000,11,178,512)`, `(2,6,2,0,0,0,0)`; wdt `(6,2000,2000,0,1)`; partitions `(1,1,0,0,M_nor,0x100000,0x600000,4096,1,256,2,1,0,0x100000)` and `(2,1,0,0,M_nor,0x700000,0x100000,4096,1,256,2,3,0,0x100000)` with `M_nor = sha256("AOSH1-DEMO-SPINOR-UID-V1")[0..16) = 464d8a351c9f15cdcec906b581c15ef9`; constants `(1,1796601600000)`, `(2,604800000)`, `(3,30000)`, `(4,10000)`, `(6,4)`, `(8,0)`.
+- **`aosh1_demo_t1enc`**: wire length `466 B`; `sha256 = bffcd3d3a6d8241e61aea1b11d67d1aa30b4b964b9c47d10b62078044d48a074`. Rows: no grants; brokers `(2,4,3,1,0)`, `(6,1,3,0,0)`, `(6,2,1,0,65536)`; time `(1,1,1,0,100,"",0,0,0^32)`, `(3,5,0,0,0,"",0,0,0^32)`; rng `(1,4,1,2000,11,178,512)`, `(2,6,2,0,0,0,0)`; wdt `(6,2000,2000,0,1)`; partitions `(1,1,0,0,M_nor,0x100000,0x600000,4096,1,256,2,1,0,0x100000,1536,0)` and `(2,1,0,0,M_nor,0x700000,0x100000,4096,1,256,2,3,0,0x100000,16,4)` with `M_nor = sha256("AOSH1-DEMO-SPINOR-UID-V1")[0..16) = 464d8a351c9f15cdcec906b581c15ef9`; constants `(1,1796601600000)`, `(2,604800000)`, `(3,30000)`, `(4,10000)`, `(6,4)`, `(8,0)`.
 - **SP 800-90B cutoffs** (`alpha = 2^-20`, `H = 2` bits per byte sample): RCT `1 + ceil(20 / 2) = 11`; APT `178` under the exact counting distribution (`P[1 + Binom(511, 1/4) >= 178] = 7.455 x 10^-7`, while `177` gives `1.198 x 10^-6`); the SP 800-90B formula `1 + CRITBINOM(512, 1/4, 1 - 2^-20)` gives `177`.
 
 ### C.2 `AOSEJ2` Records
@@ -1016,6 +1076,7 @@ All vectors were computed independently of the implementation (Python `hashlib` 
 - `PROG(seq = 9, blk = 4, start = 0, end = 100)`: `414f534a02050000090000000000040000000000000064000000d6c7ca9dc600` (`hdr_crc = 0x9dcac7d6`, `hdr_zc = 198`).
 - `BAD(seq = 10, phys = 1543)`: `414f534a020600000a0000000000070600000000000000000000c6ea4cb2c800` (`hdr_crc = 0xb24ceac6`, `hdr_zc = 200`).
 - `FAILED(seq = 11, blk = 4, start = 100, end = 200)`: `414f534a020700000b00000000000400000064000000c80000003d9bf2a7c000` (`hdr_crc = 0xa7f29b3d`, `hdr_zc = 192`).
+- `VERIFIED(seq = 12, blk = 4, start = 0, end = 100)`: `414f534a020800000c000000000004000000000000006400000060a877fec800` (`hdr_crc = 0xfe77a860`, `hdr_zc = 200`).
 - Reference check: `crc32c("123456789") == 0xE3069283` (identical to AlienFS Appendix A.3).
 - Tear regression: under the v1.1 encoding (CRC only), `INTENT(9, 457)` is reachable from `INTENT(9, 0)` by an interrupted program and both verify. Under `AOSEJ2` neither record's tears verify; 60,000 random tears of three records produced no valid record.
 
@@ -1040,7 +1101,7 @@ Both fixtures assume 512-byte LBAs, so eight LBAs fill one 4 KiB page addressed 
 
 ### C.7 Root Witnesses
 
-Each line is `(root args...) = result` for the Appendix D source: 91 tuples covering all 28 roots. Every boolean root has an accepting tuple and at least one rejecting tuple that differs from it in one or two fields; every integer root has tuples for valid results and for its `-1` or classification branches. `lo-at-max` and `hi-at-max` are the Round-0 `H12` overflow inputs; `time-q0-bad` and `otp-neg-cur` are the Round-1 `H11` and `H25` counterexamples, now rejected.
+Each line is `(root args...) = result` for the Appendix D source: 96 tuples covering all 28 roots. Every boolean root has an accepting tuple and at least one rejecting tuple that differs from it in one or two fields; every integer root has tuples for valid results and for its `-1` or classification branches. `lo-at-max` and `hi-at-max` are the Round-0 `H12` overflow inputs; `time-q0-bad` and `otp-neg-cur` are the Round-1 `H11` and `H25` counterexamples, now rejected.
 
 - `chain+`: `(os-dev-chain-alive 2 31 31 0 0 0 0 0 0)` = `true`
 - `chain-`: `(os-dev-chain-alive 2 31 31 31 0 0 0 0 0)` = `false`
@@ -1059,11 +1120,14 @@ Each line is `(root args...) = result` for the Appendix D source: 91 tuples cove
 - `der-class`: `(os-dev-derive-allowed-core 1 1 7 7 40 40 3 3 5 5 9 9 1000 0 0 4 4 7 3 0 67108864 0 4096 0 0 14 14 0 1 0 1 3)` = `false`
 - `blk+`: `(os-dev-blk-range-ok 2048 526336 2048 8 1000000)` = `true`
 - `blk-over`: `(os-dev-blk-range-ok 2048 526336 526329 8 1000000)` = `false`
-- `in+`: `(os-dev-input-route-ok 1 0 1 0 1 14 14 14 14 1 14 2 2 7 7)` = `true`
-- `in-app`: `(os-dev-input-route-ok 1 0 1 0 1 6 14 14 14 1 6 2 2 7 7)` = `false`
-- `in-sak+`: `(os-dev-input-route-ok 1 0 1 1 1 14 14 14 14 1 14 2 2 7 7)` = `true`
-- `in-sak-unauth`: `(os-dev-input-route-ok 0 0 1 1 1 14 14 14 14 1 14 2 2 7 7)` = `false`
-- `in-unauth`: `(os-dev-input-route-ok 0 0 1 0 1 14 14 14 14 1 14 2 2 7 7)` = `false`
+- `in+`: `(os-dev-input-route-ok 1 0 1 0 1 14 14 14 14 1 14 2 2 7 7 0 1)` = `true`
+- `in-app`: `(os-dev-input-route-ok 1 0 1 0 1 6 14 14 14 1 6 2 2 7 7 0 1)` = `false`
+- `in-sak+`: `(os-dev-input-route-ok 1 0 1 1 1 14 14 14 14 1 14 2 2 7 7 0 1)` = `true`
+- `in-sak-unauth`: `(os-dev-input-route-ok 0 0 1 1 1 14 14 14 14 1 14 2 2 7 7 0 1)` = `false`
+- `in-unauth`: `(os-dev-input-route-ok 0 0 1 0 1 14 14 14 14 1 14 2 2 7 7 0 1)` = `false`
+- `in-boot-kbd`: `(os-dev-input-route-ok 0 0 1 0 1 14 14 14 14 1 14 2 2 7 7 1 1)` = `true`
+- `in-boot-sak`: `(os-dev-input-route-ok 0 0 1 1 1 14 14 14 14 1 14 2 2 7 7 1 1)` = `false`
+- `in-boot-ptr`: `(os-dev-input-route-ok 0 0 1 0 1 14 14 14 14 1 14 2 2 7 7 1 0)` = `false`
 - `time+`: `(os-time-sample-ok 1 1000 2000 500 3 1500 1600 1)` = `true`
 - `time-noq`: `(os-time-sample-ok 1 1000 2000 500 3 1500 1600 0)` = `false`
 - `time-q0+`: `(os-time-sample-ok 0 0 4503599627370495 500 1 1500 1600 0)` = `true`
@@ -1113,7 +1177,7 @@ Each line is `(root args...) = result` for the Appendix D source: 91 tuples cove
 - `rep-back`: `(os-ej-cert-next 1 100 4096 5 99 200)` = `-1`
 - `rep-intent`: `(os-ej-cert-next 1 200 4096 3 0 0)` = `16386`
 - `rep-intent-args`: `(os-ej-cert-next 1 200 4096 3 5 0)` = `-1`
-- `rep-open0`: `(os-ej-cert-next 1 0 4096 3 -1 4503599627370496)` = `-1`
+- `rep-intent-range`: `(os-ej-cert-next 1 0 4096 3 -1 4503599627370496)` = `-1`
 - `rep-done`: `(os-ej-cert-next 2 4096 4096 4 0 0)` = `0`
 - `rep-done-orphan`: `(os-ej-cert-next 1 200 4096 4 0 0)` = `-1`
 - `rep-intent-bad`: `(os-ej-cert-next 3 4096 4096 3 0 0)` = `16386`
@@ -1128,11 +1192,13 @@ Each line is `(root args...) = result` for the Appendix D source: 91 tuples cove
 - `sen-expired`: `(os-sensor-on-ok 1 1 1 0 7 7 2 2 9 9 3 3 1250 1250)` = `false`
 - `sen-epoch`: `(os-sensor-on-ok 1 1 1 0 7 7 2 2 9 9 2 3 1000 1250)` = `false`
 - `sen-sess`: `(os-sensor-on-ok 1 1 1 0 7 7 2 2 8 9 3 3 1000 1250)` = `false`
-- `con+`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 5 5 4 4 1000 1250)` = `true`
-- `con-expired`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 5 5 4 4 1250 1250)` = `false`
-- `con-epoch`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 5 5 3 4 1000 1250)` = `false`
-- `con-minter`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 4 5 4 4 1000 1250)` = `false`
-- `con-nobind`: `(os-consent-ok 1 14 14 2 2 7 7 1 0 5 5 4 4 1000 1250)` = `false`
+- `con+`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 5 5 4 4 6 6 1 1000 1250)` = `true`
+- `con-expired`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 5 5 4 4 6 6 1 1250 1250)` = `false`
+- `con-locked`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 5 5 4 4 6 6 0 1000 1250)` = `false`
+- `con-consumer`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 5 5 4 4 5 6 1 1000 1250)` = `false`
+- `con-epoch`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 5 5 3 4 6 6 1 1000 1250)` = `false`
+- `con-minter`: `(os-consent-ok 1 14 14 2 2 7 7 1 1 4 5 4 4 6 6 1 1000 1250)` = `false`
+- `con-nobind`: `(os-consent-ok 1 14 14 2 2 7 7 1 0 5 5 4 4 6 6 1 1000 1250)` = `false`
 
 ## Appendix D: Normative Reference Source (`lib/os_dev_access.aln`)
 
@@ -1333,12 +1399,16 @@ The complete source of the 28 roots. It compiles under `--caps none --strict-typ
          (fx>= lba cap-lo) (fx<= lba cap-hi) (fx<= count (fx- cap-hi lba))))
 
   ;; Root 8: deliver one input event from an authorized device. Desktop profiles send every event only to the
-  ;; input-router domain; other profiles send SAK only to the shell and other events only to focus.
+  ;; input-router domain (and, while the desktop reports lock bootstrap, non-SAK keyboard events from an
+  ;; unauthorized device too); other profiles send SAK only to the shell and other events only to focus.
   (def os-dev-input-route-ok ((dev-authorized i64) (dev-quarantined i64) (dev-epoch-ok i64) (event-sak i64)
                               (desktop i64) (target-dom i64) (router-dom i64) (focus-dom i64) (shell-dom i64)
                               (cap-active i64) (cap-owner i64) (cap-gen i64) (target-gen i64)
-                              (cap-boot i64) (live-boot i64)) -> bool
-    (and (fx= dev-authorized 1) (fx= dev-quarantined 0) (fx= dev-epoch-ok 1) (bit-p event-sak) (bit-p desktop)
+                              (cap-boot i64) (live-boot i64) (lock-bootstrap i64) (dev-is-kbd i64)) -> bool
+    (and (bit-p dev-authorized) (bit-p lock-bootstrap) (bit-p dev-is-kbd)
+         (fx= dev-quarantined 0) (fx= dev-epoch-ok 1) (bit-p event-sak) (bit-p desktop)
+         (or (fx= dev-authorized 1)
+             (and (fx= desktop 1) (fx= lock-bootstrap 1) (fx= dev-is-kbd 1) (fx= event-sak 0)))
          (id-p target-dom) (id-p router-dom) (id-p focus-dom) (id-p shell-dom)
          (fx= cap-active 1) (fx= cap-owner target-dom) (id-p cap-gen) (fx= cap-gen target-gen)
          (id-p cap-boot) (fx= cap-boot live-boot)
@@ -1552,14 +1622,16 @@ The complete source of the 28 roots. It compiles under `--caps none --strict-typ
 
   ;; Root 28: a consent-bound broker request (time SET, input AUTHORIZE, REBOOT, POWEROFF) presents a
   ;; live, unexpired ONESHOT cap held by the caller, bound to its arguments, minted by the live minter
-  ;; instance in the live display epoch.
+  ;; instance in the live display epoch, burned by the live consumer incarnation before any lock fence.
   (def os-consent-ok ((cap-active i64) (cap-holder i64) (caller-dom i64) (cap-gen i64) (caller-gen i64)
                       (cap-boot i64) (live-boot i64) (cap-oneshot i64) (binding-ok i64)
                       (minter-gen i64) (live-minter-gen i64) (consent-epoch i64) (live-consent-epoch i64)
+                      (consumer-gen i64) (live-consumer-gen i64) (lock-ok i64)
                       (now-ms i64) (expires-ms i64)) -> bool
     (and (fx= cap-active 1) (id-p cap-holder) (fx= cap-holder caller-dom) (id-p cap-gen) (fx= cap-gen caller-gen)
          (id-p cap-boot) (fx= cap-boot live-boot) (fx= cap-oneshot 1) (fx= binding-ok 1)
          (id-p minter-gen) (fx= minter-gen live-minter-gen)
          (id-p live-consent-epoch) (fx= consent-epoch live-consent-epoch)
+         (id-p live-consumer-gen) (fx= consumer-gen live-consumer-gen) (fx= lock-ok 1)
          (nat-p now-ms) (id-p expires-ms) (fx< now-ms expires-ms))))
 ```
