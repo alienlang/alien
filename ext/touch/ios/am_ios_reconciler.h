@@ -106,6 +106,11 @@ int am_ios_host_hot_reload_authenticated(AmIosHost *host, AmReloadAuth *auth,
                                          const uint8_t *req, size_t req_len,
                                          const uint8_t *opt_viewport_amev, size_t opt_vp_len,
                                          uint8_t out_host_mac[32]);
+/* Wave 10 Track B: flagged dev-only live reload (AM_RELOAD_FLAG_DIFF /
+ * AM_RELOAD_FLAG_AUTO_MIGRATE / AM_RELOAD_FLAG_FORCE_RESET). out_report is
+ * optional. */
+int am_ios_host_hot_reload_live(AmIosHost *host, const uint8_t *ambc, size_t len,
+                                uint32_t flags, AmLiveReloadReport *out_report);
 #endif
 
 int am_ios_host_send_viewport(AmIosHost *host, int32_t w_q4, int32_t h_q4,
