@@ -637,20 +637,26 @@
          (nt (if (xa-trat-proj-p proj ctx) (xa-trat-normalize proj ctx nil) proj)))
     (if (equal nt proj) nil (cons aname nt))))
 
-;; Name of the thunk serving one slot of a pack of receiver type `c`.
-(def xa-trdyn-thunk-name (tlow comp m)
-  (cat "__xat_dyn_" (cat (xa-tr-zenc tlow) (cat "_" (cat (xa-tr-zenc comp) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
+;; Name of the thunk serving slot method `m` of trait `tlow` in a pack of receiver component `comp` into nominal `nm`.
+;; The thunk's first parameter has the nominal's type, so the name keys on it: the plain nominal of `tlow` keeps
+;; `__xat_dyn_<t>_<c>_<m>`, and any other one (a subtrait's, or one binding associated types) is prefixed as
+;; `__xat_dyn__<nominal>_<t>_<c>_<m>`. z-encoded components hold no `_` and are never empty, so the forms never meet.
+(def xa-trdyn-thunk-name (nm tlow comp m)
+  (let ((tail (cat (xa-tr-zenc tlow) (cat "_" (cat (xa-tr-zenc comp) (cat "_" (xa-tr-zenc (xa-tr-base-name m))))))))
+    (if (equal nm (xa-trdyn-nom-name tlow nil))
+      (cat "__xat_dyn_" tail)
+      (cat "__xat_dyn__" (cat (xa-tr-zenc (sub nm 5 (len nm))) (cat "_" tail))))))
 
 ;; Typed thunk parameters `((p1 A1) ...)`.
 (def xa-trdyn-thunk-ps (tys i acc)
   (if (null tys) (reverse acc) (xa-trdyn-thunk-ps (cdr tys) (+ i 1) (cons (list (sym (cat "__xa_dyn_p" (str i))) (car tys)) acc))))
 
-;; Builds (once per unit) and rewrites the thunk of one slot: a private `def-` taking the dyn value and the
-;; method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
+;; Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
+;; the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
 ;; receiver's impl through a `__xa_dynself` read of slot 1. Returns `(name . state)`.
 (def xa-trdyn-thunk (ent c dt nm binds ctx st)
   (let* ((comp (xa-trmp-tuple-comp (list c) nil))
-         (name (xa-trdyn-thunk-name (car ent) comp (nth 0 (cdr ent))))
+         (name (xa-trdyn-thunk-name nm (car ent) comp (nth 0 (cdr ent))))
          (key (cat "dth:" name)))
     (if (xa-sb-has-p key (nth 0 st))
       (cons name st)
