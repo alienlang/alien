@@ -33,25 +33,25 @@
   <line x1="704.0" y1="82.0" x2="704.0" y2="195.0" stroke="#eaeef2" stroke-width="1"/>
   <text x="704.0" y="204.0" text-anchor="middle" font-size="10.5" fill="#57606a">3,000 ms</text>
   <text x="148.0" y="134.5" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">parse-audit</text>
-  <text x="148.0" y="149.5" text-anchor="end" font-size="10" fill="#57606a">2.67M nodes</text>
-  <rect x="160.0" y="86.0" width="42.8" height="10.5" rx="2.5" fill="#0f766e"/>
-  <text x="208.8" y="94.5" font-size="9.8" font-weight="700" fill="#0f766e">236.3 ms</text>
-  <rect x="160.0" y="99.5" width="26.9" height="10.5" rx="2.5" fill="#14b8a6"/>
-  <text x="192.9" y="108.0" font-size="9.8" font-weight="700" fill="#0f766e">148.2 ms</text>
-  <rect x="249.9" y="98.5" width="129.5" height="12.5" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="314.6" y="107.8" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">59% faster vs Rust -O</text>
-  <rect x="160.0" y="113.0" width="34.5" height="10.5" rx="2.5" fill="#475569"/>
-  <text x="200.5" y="121.5" font-size="9.8" font-weight="500" fill="#57606a">190.1 ms</text>
-  <rect x="160.0" y="126.5" width="31.7" height="10.5" rx="2.5" fill="#0284c7"/>
-  <text x="197.7" y="134.9" font-size="9.8" font-weight="500" fill="#57606a">174.7 ms</text>
-  <rect x="160.0" y="140.0" width="66.0" height="10.5" rx="2.5" fill="#b45309"/>
-  <text x="232.0" y="148.4" font-size="9.8" font-weight="500" fill="#57606a">364.2 ms</text>
-  <rect x="160.0" y="153.5" width="59.4" height="10.5" rx="2.5" fill="#16a34a"/>
-  <text x="225.4" y="161.9" font-size="9.8" font-weight="500" fill="#57606a">327.3 ms</text>
-  <rect x="160.0" y="167.0" width="176.2" height="10.5" rx="2.5" fill="#be185d"/>
-  <text x="342.2" y="175.4" font-size="9.8" font-weight="500" fill="#57606a">971.9 ms</text>
-  <rect x="160.0" y="180.5" width="504.2" height="10.5" rx="2.5" fill="#4f46e5"/>
-  <text x="670.2" y="188.9" font-size="9.8" font-weight="500" fill="#57606a">2,780.5 ms</text>
+  <text x="148.0" y="149.5" text-anchor="end" font-size="10" fill="#57606a">2.69M nodes</text>
+  <rect x="160.0" y="86.0" width="43.0" height="10.5" rx="2.5" fill="#0f766e"/>
+  <text x="209.0" y="94.5" font-size="9.8" font-weight="700" fill="#0f766e">236.9 ms</text>
+  <rect x="160.0" y="99.5" width="26.4" height="10.5" rx="2.5" fill="#14b8a6"/>
+  <text x="192.4" y="108.0" font-size="9.8" font-weight="700" fill="#0f766e">145.7 ms</text>
+  <rect x="249.4" y="98.5" width="129.5" height="12.5" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="314.2" y="107.8" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">61% faster vs Rust -O</text>
+  <rect x="160.0" y="113.0" width="34.3" height="10.5" rx="2.5" fill="#475569"/>
+  <text x="200.3" y="121.5" font-size="9.8" font-weight="500" fill="#57606a">188.9 ms</text>
+  <rect x="160.0" y="126.5" width="32.6" height="10.5" rx="2.5" fill="#0284c7"/>
+  <text x="198.6" y="134.9" font-size="9.8" font-weight="500" fill="#57606a">179.8 ms</text>
+  <rect x="160.0" y="140.0" width="67.2" height="10.5" rx="2.5" fill="#b45309"/>
+  <text x="233.2" y="148.4" font-size="9.8" font-weight="500" fill="#57606a">370.8 ms</text>
+  <rect x="160.0" y="153.5" width="61.2" height="10.5" rx="2.5" fill="#16a34a"/>
+  <text x="227.2" y="161.9" font-size="9.8" font-weight="500" fill="#57606a">337.5 ms</text>
+  <rect x="160.0" y="167.0" width="180.0" height="10.5" rx="2.5" fill="#be185d"/>
+  <text x="346.0" y="175.4" font-size="9.8" font-weight="500" fill="#57606a">992.6 ms</text>
+  <rect x="160.0" y="180.5" width="508.2" height="10.5" rx="2.5" fill="#4f46e5"/>
+  <text x="674.2" y="188.9" font-size="9.8" font-weight="500" fill="#57606a">2,802.3 ms</text>
   <line x1="22" y1="213.0" x2="798" y2="213.0" stroke="#eaeef2" stroke-width="1"/>
   <line x1="160.0" y1="217.0" x2="160.0" y2="330.0" stroke="#d0d7de" stroke-width="1"/>
   <text x="160.0" y="339.0" text-anchor="middle" font-size="10.5" fill="#57606a">0</text>
@@ -65,24 +65,24 @@
   <text x="704.0" y="339.0" text-anchor="middle" font-size="10.5" fill="#57606a">400 ms</text>
   <text x="148.0" y="269.5" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">eval-symbolic</text>
   <text x="148.0" y="284.5" text-anchor="end" font-size="10" fill="#57606a">50k TCO + HAMT</text>
-  <rect x="160.0" y="221.0" width="13.5" height="10.5" rx="2.5" fill="#0f766e"/>
-  <text x="179.5" y="229.4" font-size="9.8" font-weight="700" fill="#0f766e">9.9 ms</text>
-  <rect x="160.0" y="234.5" width="12.8" height="10.5" rx="2.5" fill="#14b8a6"/>
-  <text x="178.8" y="242.9" font-size="9.8" font-weight="700" fill="#0f766e">9.4 ms</text>
-  <rect x="223.8" y="233.5" width="102.0" height="12.5" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
-  <text x="274.8" y="242.8" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">57% faster vs Go</text>
-  <rect x="160.0" y="248.0" width="17.3" height="10.5" rx="2.5" fill="#475569"/>
-  <text x="183.3" y="256.4" font-size="9.8" font-weight="500" fill="#57606a">12.8 ms</text>
-  <rect x="160.0" y="261.5" width="30.1" height="10.5" rx="2.5" fill="#0284c7"/>
-  <text x="196.1" y="269.9" font-size="9.8" font-weight="500" fill="#57606a">22.1 ms</text>
-  <rect x="160.0" y="275.0" width="25.4" height="10.5" rx="2.5" fill="#b45309"/>
-  <text x="191.4" y="283.4" font-size="9.8" font-weight="500" fill="#57606a">18.7 ms</text>
-  <rect x="160.0" y="288.5" width="119.2" height="10.5" rx="2.5" fill="#16a34a"/>
-  <text x="285.2" y="296.9" font-size="9.8" font-weight="500" fill="#57606a">87.6 ms</text>
-  <rect x="160.0" y="302.0" width="217.6" height="10.5" rx="2.5" fill="#be185d"/>
-  <text x="383.6" y="310.4" font-size="9.8" font-weight="500" fill="#57606a">160.0 ms</text>
-  <rect x="160.0" y="315.5" width="514.2" height="10.5" rx="2.5" fill="#4f46e5"/>
-  <text x="680.2" y="323.9" font-size="9.8" font-weight="500" fill="#57606a">378.1 ms</text>
+  <rect x="160.0" y="221.0" width="14.0" height="10.5" rx="2.5" fill="#0f766e"/>
+  <text x="180.0" y="229.4" font-size="9.8" font-weight="700" fill="#0f766e">10.3 ms</text>
+  <rect x="160.0" y="234.5" width="13.4" height="10.5" rx="2.5" fill="#14b8a6"/>
+  <text x="179.4" y="242.9" font-size="9.8" font-weight="700" fill="#0f766e">9.9 ms</text>
+  <rect x="224.4" y="233.5" width="102.0" height="12.5" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
+  <text x="275.4" y="242.8" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">54% faster vs Go</text>
+  <rect x="160.0" y="248.0" width="17.4" height="10.5" rx="2.5" fill="#475569"/>
+  <text x="183.4" y="256.4" font-size="9.8" font-weight="500" fill="#57606a">12.8 ms</text>
+  <rect x="160.0" y="261.5" width="28.9" height="10.5" rx="2.5" fill="#0284c7"/>
+  <text x="194.9" y="269.9" font-size="9.8" font-weight="500" fill="#57606a">21.2 ms</text>
+  <rect x="160.0" y="275.0" width="25.2" height="10.5" rx="2.5" fill="#b45309"/>
+  <text x="191.2" y="283.4" font-size="9.8" font-weight="500" fill="#57606a">18.6 ms</text>
+  <rect x="160.0" y="288.5" width="118.2" height="10.5" rx="2.5" fill="#16a34a"/>
+  <text x="284.2" y="296.9" font-size="9.8" font-weight="500" fill="#57606a">86.9 ms</text>
+  <rect x="160.0" y="302.0" width="217.8" height="10.5" rx="2.5" fill="#be185d"/>
+  <text x="383.8" y="310.4" font-size="9.8" font-weight="500" fill="#57606a">160.1 ms</text>
+  <rect x="160.0" y="315.5" width="511.9" height="10.5" rx="2.5" fill="#4f46e5"/>
+  <text x="677.9" y="323.9" font-size="9.8" font-weight="500" fill="#57606a">376.4 ms</text>
   <line x1="22" y1="348.0" x2="798" y2="348.0" stroke="#eaeef2" stroke-width="1"/>
   <line x1="160.0" y1="352.0" x2="160.0" y2="465.0" stroke="#d0d7de" stroke-width="1"/>
   <text x="160.0" y="474.0" text-anchor="middle" font-size="10.5" fill="#57606a">0</text>
@@ -94,23 +94,23 @@
   <text x="704.0" y="474.0" text-anchor="middle" font-size="10.5" fill="#57606a">1,500 ms</text>
   <text x="148.0" y="404.5" text-anchor="end" font-size="12" font-weight="700" fill="#1f2328">parallel-batch</text>
   <text x="148.0" y="419.5" text-anchor="end" font-size="10" fill="#57606a">72 files · 4 cores</text>
-  <rect x="160.0" y="356.0" width="10.6" height="10.5" rx="2.5" fill="#0f766e"/>
-  <text x="176.6" y="364.4" font-size="9.8" font-weight="700" fill="#0f766e">29.2 ms</text>
+  <rect x="160.0" y="356.0" width="11.4" height="10.5" rx="2.5" fill="#0f766e"/>
+  <text x="177.4" y="364.4" font-size="9.8" font-weight="700" fill="#0f766e">31.5 ms</text>
   <rect x="160.0" y="369.5" width="9.0" height="10.5" rx="2.5" fill="#14b8a6"/>
   <text x="175.0" y="377.9" font-size="9.8" font-weight="700" fill="#0f766e">24.8 ms</text>
   <rect x="226.0" y="368.5" width="129.5" height="12.5" rx="4" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.8"/>
   <text x="290.7" y="377.8" text-anchor="middle" font-size="9.0" font-weight="700" fill="#0f766e">84% faster vs Rust -O</text>
-  <rect x="160.0" y="383.0" width="25.2" height="10.5" rx="2.5" fill="#475569"/>
-  <text x="191.2" y="391.4" font-size="9.8" font-weight="500" fill="#57606a">69.5 ms</text>
-  <rect x="160.0" y="396.5" width="30.4" height="10.5" rx="2.5" fill="#0284c7"/>
-  <text x="196.4" y="404.9" font-size="9.8" font-weight="500" fill="#57606a">83.9 ms</text>
-  <rect x="160.0" y="410.0" width="55.4" height="10.5" rx="2.5" fill="#b45309"/>
-  <text x="221.4" y="418.4" font-size="9.8" font-weight="500" fill="#57606a">152.8 ms</text>
-  <rect x="160.0" y="423.5" width="87.8" height="10.5" rx="2.5" fill="#16a34a"/>
-  <text x="253.8" y="431.9" font-size="9.8" font-weight="500" fill="#57606a">242.0 ms</text>
-  <rect x="160.0" y="437.0" width="151.2" height="10.5" rx="2.5" fill="#be185d"/>
-  <text x="317.2" y="445.4" font-size="9.8" font-weight="500" fill="#57606a">416.8 ms</text>
-  <rect x="160.0" y="450.5" width="416.4" height="10.5" rx="2.5" fill="#4f46e5"/>
-  <text x="582.4" y="458.9" font-size="9.8" font-weight="500" fill="#57606a">1,148.2 ms</text>
+  <rect x="160.0" y="383.0" width="26.2" height="10.5" rx="2.5" fill="#475569"/>
+  <text x="192.2" y="391.4" font-size="9.8" font-weight="500" fill="#57606a">72.1 ms</text>
+  <rect x="160.0" y="396.5" width="33.2" height="10.5" rx="2.5" fill="#0284c7"/>
+  <text x="199.2" y="404.9" font-size="9.8" font-weight="500" fill="#57606a">91.4 ms</text>
+  <rect x="160.0" y="410.0" width="56.9" height="10.5" rx="2.5" fill="#b45309"/>
+  <text x="222.9" y="418.4" font-size="9.8" font-weight="500" fill="#57606a">156.8 ms</text>
+  <rect x="160.0" y="423.5" width="88.1" height="10.5" rx="2.5" fill="#16a34a"/>
+  <text x="254.1" y="431.9" font-size="9.8" font-weight="500" fill="#57606a">243.1 ms</text>
+  <rect x="160.0" y="437.0" width="151.0" height="10.5" rx="2.5" fill="#be185d"/>
+  <text x="317.0" y="445.4" font-size="9.8" font-weight="500" fill="#57606a">416.4 ms</text>
+  <rect x="160.0" y="450.5" width="435.3" height="10.5" rx="2.5" fill="#4f46e5"/>
+  <text x="601.3" y="458.9" font-size="9.8" font-weight="500" fill="#57606a">1,200.2 ms</text>
   <text x="22" y="493.0" font-size="9.6" fill="#6e7781">Source: bench/results.json · Node.js (v24.19.0) · Erlang (BEAM OTP 26, +S 4:4) · Python (CPython 3.12) · live-codegen in table below</text>
 </svg>
