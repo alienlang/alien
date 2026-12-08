@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 140 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3623,12 +3623,7 @@ def xav_amir_pair_fpm(ins: list[Any], prev_ins, fpm: XaiFpMap) -> XaiFpMap:
         return fpm
     elif (al_num_eq(op, 141) and al_eq(head(prev_ins), 140) and al_equal(nth(2, prev_ins), nth(1, ins))):
         return xav_fpm_del_mask(fpm, xav_bit(nth(1, ins)))
-    elif (al_num_eq(op, 76) and
-        al_equal(nth(1, ins), "e") and
-        (al_eq(head(prev_ins), 78) or al_eq(head(prev_ins), 139)) and
-        al_equal(nth(1, prev_ins), nth(2, ins)) and
-        (not al_equal(nth(2, prev_ins), nth(1, prev_ins))) and
-        (not al_equal(nth(3, ins), nth(2, ins)))):
+    elif al_truthy(xav_amir_bsx_cmove_p(ins, prev_ins)):
         d = nth(2, ins)
         s = nth(2, prev_ins)
         f0 = xav_fpm_del_mask(fpm, xav_bit(d))
@@ -3923,6 +3918,31 @@ def xav_amir_setcc_zext_p(ins: list[Any], prev_ins) -> bool:
     return (
         al_bool(al_num_eq(head(ins), 141)) and
         (pairp(prev_ins) and (al_eq(head(prev_ins), 140) and al_equal(nth(2, prev_ins), nth(1, ins))))
+    )
+
+# True when `ins` is `cmove d, t` (76 "e") right after `bsf`/`bsr d, s` (78 / 139) `prev-ins` with `s` and `t` both
+# distinct from `d`: a zero source, the only case where bsf/bsr keep `d`, sets ZF and the cmove then takes `t`, so the
+# pair reads `s` and `t` and fully defines `d` (the clz/ctz lowering, any allocatable `d` including r10). `cmovne`,
+# `s == d` (bsf/bsr then read `d` as its source) and `t == d` all let the old `d` survive.
+def xav_amir_bsx_cmove_p(ins: list[Any], prev_ins) -> bool:
+    return (
+        al_bool(al_num_eq(head(ins), 76)) and
+        (
+            al_equal(nth(1, ins), "e") and
+            (
+                pairp(prev_ins) and
+                (
+                    (al_eq(head(prev_ins), 78) or al_eq(head(prev_ins), 139)) and
+                    (
+                        al_equal(nth(1, prev_ins), nth(2, ins)) and
+                        (
+                            al_bool((not al_equal(nth(2, prev_ins), nth(1, prev_ins)))) and
+                            al_bool((not al_equal(nth(3, ins), nth(2, ins))))
+                        )
+                    )
+                )
+            )
+        )
     )
 
 # True when `ins` reads GPRs only as memory addresses or leaves its written GPRs independent of their values (loads

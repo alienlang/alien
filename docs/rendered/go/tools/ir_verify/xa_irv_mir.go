@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 139 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -3792,12 +3792,7 @@ func xavAmirPairFpm(ins []any, prevIns any, fpm XaiFpMap) XaiFpMap {
 		return fpm
 	} else if ((op == 141) && alEq(alHead(prevIns), 140) && alEqual(nth(2, prevIns), nth(1, ins))) {
 		return xavFpmDelMask(fpm, xavBit(nth(1, ins)))
-	} else if ((op == 76) &&
-		alEqual(nth(1, ins), "e") &&
-		(alEq(alHead(prevIns), 78) || alEq(alHead(prevIns), 139)) &&
-		alEqual(nth(1, prevIns), nth(2, ins)) &&
-		(!(alEqual(nth(2, prevIns), nth(1, prevIns)))) &&
-		(!(alEqual(nth(3, ins), nth(2, ins))))) {
+	} else if alTruthy(xavAmirBsxCmoveP(ins, prevIns)) {
 		d := nth(2, ins)
 		s := nth(2, prevIns)
 		f0 := xavFpmDelMask(fpm, xavBit(d))
@@ -4141,6 +4136,20 @@ func xavAmirSetccZextP(ins []any, prevIns any) bool {
 		pairp(prevIns) &&
 		alEq(alHead(prevIns), 140) &&
 		alEqual(nth(2, prevIns), nth(1, ins)))
+}
+
+// True when `ins` is `cmove d, t` (76 "e") right after `bsf`/`bsr d, s` (78 / 139) `prev-ins` with `s` and `t` both
+// distinct from `d`: a zero source, the only case where bsf/bsr keep `d`, sets ZF and the cmove then takes `t`, so the
+// pair reads `s` and `t` and fully defines `d` (the clz/ctz lowering, any allocatable `d` including r10). `cmovne`,
+// `s == d` (bsf/bsr then read `d` as its source) and `t == d` all let the old `d` survive.
+func xavAmirBsxCmoveP(ins []any, prevIns any) bool {
+	return ((alHead(ins) == 76) &&
+		alEqual(nth(1, ins), "e") &&
+		pairp(prevIns) &&
+		(alEq(alHead(prevIns), 78) || alEq(alHead(prevIns), 139)) &&
+		alEqual(nth(1, prevIns), nth(2, ins)) &&
+		(!(alEqual(nth(2, prevIns), nth(1, prevIns)))) &&
+		(!(alEqual(nth(3, ins), nth(2, ins)))))
 }
 
 // True when `ins` reads GPRs only as memory addresses or leaves its written GPRs independent of their values (loads
