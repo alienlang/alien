@@ -896,6 +896,12 @@ Or run individual suites from the repository root. Pure suites build under `--ca
 - **[`w8_client_acr_test`](../tests/web/w8_client_acr_test.aln)**
   - **Covers:** Live loopback redirect chains, live HTTPS-to-HTTP downgrade refusal, cross-origin stripping and sensitive override, literal/mapped/DNS SSRF on hops 1 and 2, retry on hop `k > 0` after redirect, distinct per-call `traceparent` span IDs on 1 worker, per-hop breaker and half-open probe release after worker crash, per-scope physical keys, TLS `PoolErrTlsOrConnect` non-retry vs plaintext retry, backoff outside worker slots, retry-timer-full fallback response, late `CgFree` ignoring, dead-caller reservation reap, dropped `CgReserved`/`CgAck`/`CgAckRetire` fault injection with 2-lease ring turnover, refused `CgCall` cancel handoff, slow-trickle deadline, and permanently cached idempotent `client-stop` (`t` and `nil`)
   - **Command:** `ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST=1 ./build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/w8_client_acr_test.aln --run main`
+- **[`fuzz_w8_hostile_test`](../tests/web/fuzz_w8_hostile_test.aln)**
+  - **Covers:** Seeded hostile inputs (more than 5,000 checks, each naming its reproduction seed) for every Wave 8 pure parser: `mvc.auth_cbor` with a `lib/cbor` differential, Brotli, DEFLATE and `inflate_stream` bombs, truncation and chunk-split round trips, AlienLive slot bodies, events, replay and diff budgets, `web.client_core` SSRF literals, header injection and redirect chains, `mvc.admin_core` allowlists and secret noninterference, and `AW8E` envelopes, framing and OIDC bodies
+  - **Command:** `./build/alien --caps none --strict-types -O2 --lib-dir lib --file tests/web/fuzz_w8_hostile_test.aln --run main` (`--run report` prints the per-family counts; also `-O1` and `--gc-size 65536`)
+- **[`w8_static_gates_test`](../tests/web/w8_static_gates_test.aln)**
+  - **Covers:** Wave 8 source gates: `web.compress` never names `brotli`, `zstd` or `compress_req`; browser asset byte caps and forbidden sinks; every `lib/web` and `lib/mvc` source within 2,000 lines with no `static` forms or retired-directory imports; no `monitor` call in a Wave 8 module; no `U+2014`
+  - **Command:** `./build/alien --caps fs-ro --strict-types -O2 --lib-dir lib --file tests/web/w8_static_gates_test.aln --run main`
 
 The HTTP/1.1 differential fuzzer [`fuzz_http_diff_test.mjs`](../tests/web/fuzz_http_diff_test.mjs) sends the same 551 adversarial wire requests to an AlienWeb echo server and a Go `net/http` echo server.
 

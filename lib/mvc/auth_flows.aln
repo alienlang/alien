@@ -1478,8 +1478,9 @@
         (equal path "/auth/totp/enroll/confirm") (equal path "/auth/logout") (equal path "/auth/session")))
 
   ;; Services-aware guard: 403 mfa_enrollment_required under enroll-only (except enrollment and logout routes) and
-  ;; 503 auth_repair_pending while dirty-gen > 0 (after asking the maintenance actor to repair).
-  (def auth-assurance-guard ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (!io !actors !try !fs-ro)
+  ;; 503 auth_repair_pending while dirty-gen > 0 (after asking the maintenance actor to repair). Its row is the
+  ;; (!io !actors) of section 5.7, so the (!io !actors) actions of defadmin can take it as their :guard.
+  (def auth-assurance-guard ((a AuthRt) (s app/MvcServices) (ctx mvc/MvcCtx)) -> mvc/MvcBeforeOutcome (!io !actors)
     (let ((uid (uid-of ctx)))
       (if (fx= uid 0) (mvc/mvc-continue ctx)
         (match (as/st-user (st a) uid)
