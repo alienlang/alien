@@ -593,18 +593,20 @@ Measured across 3 interleaved rounds on a 192-vCPU AMD EPYC Genoa host (200-card
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-1-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-1-light.svg"><img src="assets/browser/browser-1-light.svg" alt="AlienBrowser: 720p Full-Fidelity Paint" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-2-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-2-light.svg"><img src="assets/browser/browser-2-light.svg" alt="AlienBrowser: AML vs Legacy Pipeline" width="390"></picture>
   <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-3-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-3-light.svg"><img src="assets/browser/browser-3-light.svg" alt="AlienBrowser: Tab Isolation Recycle" width="390"></picture>
-  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-4-light.svg"><img src="assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactive Update" width="390"></picture>
+  <picture><source media="(prefers-color-scheme: dark)" srcset="assets/browser/browser-4-dark.svg"><source media="(prefers-color-scheme: light)" srcset="assets/browser/browser-4-light.svg"><img src="assets/browser/browser-4-light.svg" alt="AlienBrowser: Sandboxed Reactivity" width="390"></picture>
 </p>
 
-| Workload (200-Card Interactive Page, `1280x720` RGBA) | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) |
-|---|---:|---:|---:|---:|---:|
-| **Full-Fidelity 720p Paint** *(rounded + 4-side borders + glyphs)* | **153 us** (**#1**) | 265 us | 295 us | 1,330 us | 1,632 us |
-| **Dirty-Tile Repaint (1/15 tile, full fidelity)** | **11 us** (**#1**) | 38 us *(15 us flat)* | 35 us *(17 us flat)* | 113 us *(27 us flat)* | 204 us *(89 us flat)* |
-| **Tab Isolation Recycle** *(20-domain `DRAIN_SLOT` vs vm/proc)* | **35 us** (**#1**) | 139 us | 462 us | 122 us | 512 us |
-| **Sandboxed Reactive Update** *(`AMLV1` & `JBC` vs JS VMs)* | **152 ns** `AMLV1` / **225 ns** `JBC` (**#1** vs VMs) | 41 ns (unsafe) | 33 ns (native) | 477 ns | 276 ns |
-| **AML (`.amlb` v2 / `AMLP1`) vs Legacy Cold/Live** | **349 us** cold (`5.7 KB`, parse `75 us`) / **`21 us`** live patch (`30 B`) | Legacy HTML5+CSS4: 1,181 us (`20.0 KB`, parse `929 us`) | n/a | n/a | n/a |
+| Benchmark | AlienBrowser (`-O2`) | C11 (`-O3`) | Rust (`-O3`) | Bun (JSC) | Node.js (V8) | Result |
+| :--- | :---: | :---: | :---: | :---: | :---: | :--- |
+| **Full-Fidelity 720p Paint** (200 cards, rounded + glyphs) | **147 us** (`6,803 FPS`) | 222 us | 279 us | 1,322 us | 1,623 us | **#1** (**1.51x** C11, **1.90x** Rust, **8.99x** Bun, **11.0x** Node) |
+| **Dirty-Tile Repaint** (1/15 tile, full fidelity) | **12 us** (`83,333 FPS`) | 30 us (`11 us` flat) | 35 us (`11 us` flat) | 106 us | 213 us | **#1 full fidelity** (**2.50x** C11, **2.92x** Rust, **8.83x** Bun, **17.8x** Node) |
+| **20-Domain Tab Recycle** (`DRAIN_SLOT` vs OS proc/VM ctx) | **32 us** | 125 us | 378 us | 124 us | 509 us | **#1** (**3.88x** Bun, **3.91x** C11, **11.8x** Rust, **15.9x** Node) |
+| **Sandboxed Reactive Update** (`AMLV1` / Legacy JS `JBC`) | **155 ns** / **250 ns** | 42 ns (unsandboxed) | 33 ns (unsandboxed) | 480 ns | 297 ns | **#1 vs VMs** (both `AMLV1` & `JBC` beat V8 & JSC) |
+| **Cold 720p First Frame** (`.amlb` v2 vs Legacy HTML5+CSS4) | **278 us** (`51 us` parse, `46 us` layout) | - | - | - | - | **5.92x faster** cold frame & **28.0x faster** parse vs Legacy (`1,645 us`) |
+| **Live Loopback QUIC HTTP/3 -> First Pixel** (`.amlb` v2 5.7 KB) | **3.36 ms** (`3.08 ms` H3 + `278 us` frame) | - | - | - | - | Full fresh Ed25519 QUIC/TLS 1.3 handshake + pinned key + 720p frame |
+| **Live `AMLP1` Patch** (`30 B` CRC-32 diff + dirty tile) | **11 us** layout / **22 us** E2E | - | - | - | - | **45,455 live DOM+pixel updates/sec** |
+| **Stripped Zero-Import Wasm32 Profiles** | **3.22 MB** Full / **1.05 MB** Slim / **566 KiB** Core | - | - | - | - | `0` Wasm imports (`228 KiB` gz Core; `+51 KiB` gz SIL OFL 1.1 TTFs) |
 
----
 
 ## 9. Additional A/B Harnesses
 

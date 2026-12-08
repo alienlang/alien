@@ -3090,7 +3090,11 @@ func xaAcrRtAbiSpawnPublish() any {
 					},
 					[]any{
 						alSym("if"),
-						[]any{alSym("<"), alSym("cap_b"), 0},
+						[]any{
+							alSym("and"),
+							[]any{alSym("<"), alSym("cap_b"), 0},
+							[]any{alSym("!="), alSym("cap_b"), -3},
+						},
 						[]any{alSym("call-void"), "rt_fatal_str", []any{alSym("data"), "acr_d_msg_cap_err"}},
 						[]any{alSym("call-void"), "rt_gc_oom"},
 					},

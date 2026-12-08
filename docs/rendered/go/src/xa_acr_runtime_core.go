@@ -9323,7 +9323,7 @@ func xaAcrRtCoreCapCopy() any {
 												},
 												0,
 											},
-											[]any{alSym("ret"), -1},
+											[]any{alSym("ret"), -3},
 										},
 									},
 								},
@@ -9549,7 +9549,7 @@ func xaAcrRtCoreCapCopy() any {
 													[]any{alSym("call"), "rt_w1s_fut_weak_reg_tc", alSym("dst_tc"), alSym("dst"), alSym("pend2"), 0},
 													0,
 												},
-												[]any{alSym("ret"), -1},
+												[]any{alSym("ret"), -3},
 												[]any{
 													alSym("xadd"),
 													alSym("i64"),
@@ -9675,11 +9675,11 @@ func xaAcrRtCoreCapCopy() any {
 							},
 							[]any{
 								alSym("if"),
-								[]any{alSym("=="), alSym("ncw"), -1},
+								[]any{alSym("or"), []any{alSym("=="), alSym("ncw"), -1}, []any{alSym("=="), alSym("ncw"), -3}},
 								[]any{
 									alSym("progn"),
 									[]any{alSym("call-void"), "rt_acr_cap_release", alSym("blk"), alSym("pgz")},
-									[]any{alSym("ret"), []any{nil}, -1, 0, 0},
+									[]any{alSym("ret"), []any{nil}, alSym("ncw"), 0, 0},
 								},
 							},
 							[]any{alSym("if"), []any{alSym("=="), alSym("ncw"), -2}, []any{alSym("set!"), alSym("ovf"), 1}},
@@ -9797,11 +9797,11 @@ func xaAcrRtCoreCapCopy() any {
 													},
 													[]any{
 														alSym("if"),
-														[]any{alSym("=="), alSym("nv"), -1},
+														[]any{alSym("or"), []any{alSym("=="), alSym("nv"), -1}, []any{alSym("=="), alSym("nv"), -3}},
 														[]any{
 															alSym("progn"),
 															[]any{alSym("call-void"), "rt_acr_cap_release", alSym("blk"), alSym("pgz")},
-															[]any{alSym("ret"), []any{nil}, -1, 0, 0},
+															[]any{alSym("ret"), []any{nil}, alSym("nv"), 0, 0},
 														},
 													},
 													[]any{

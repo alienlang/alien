@@ -459,7 +459,7 @@
   (let ((op (nth 0 ins)))
     (cond
       ((and (fx= op 1) (fx= (nth 2 ins) 12) (xct-hp-reg-p (xcb-reg st 12)))
-       (bind (c2 av) (xct-hp-copy c idx) (values c2 (xcb-set-vn st (nth 1 ins) av (xcb-fresh idx)) 0 nil)))
+       (bind (c2 st2) (xcb-hp-copy c st (nth 1 ins) 12 idx) (values c2 st2 0 nil)))
       ((fx= op 1) (values c (xcb-set-vn st (nth 1 ins) (xcb-reg st (nth 2 ins)) (xcb-vn st (nth 2 ins))) 0 nil))
       ((fx= op 4) (values c (xcb-set-vn st (nth 1 ins) (xct-const (nth 2 ins)) (xcb-fresh idx)) 0 nil))
       ((fx= op 56) (values c (xcb-set st (nth 1 ins) (xct-zext (xcb-reg st (nth 2 ins)) 32)) 0 nil))
@@ -483,6 +483,44 @@
       ((fx= op 145)
        (values c (xcb-set st (nth 2 ins) (xct-mk (xct-s (xcb-reg st (nth 3 ins))) 0 0 nil (fx<= (nth 1 ins) 32) nil nil)) 0 nil))
       (t (values c (xcb-set st (nth 1 ins) (xct-data (list (xcb-reg st (nth 2 ins))))) 0 nil)))))
+
+;; Copy of the pinned heap pointer hp into register d (x86-64 r12, AArch64 x27): (values c st). A copy of a fresh hp
+;; starts a field-tracked bump object (xct-hp-copy) and leaves hp stale, recording hp's value number under "hpc" for
+;; the bump that moves hp past the object (xcb-hp-fresh-norm); a copy of a stale hp is a plain untracked pointer into
+;; "hp", since a second copy of one value would otherwise become a second object over the same words. The copy's own
+;; value number is never recorded: anything derived from it lies in its own region, so it is never an hp value.
+(def xcb-hp-copy ((c xai-cfg-map) st (d i64) (hp i64) (idx i64))
+  (let ((v (xcb-reg st hp))
+        (vn (xcb-vn st hp)))
+    (if (not (xct-hp-fresh-p v))
+      (values c (xcb-set-vn st d (xct-with-po v nil) vn))
+      (bind (c2 av) (xct-hp-copy c idx)
+        (let ((st1 (xcb-set-vn (xcb-set-vn st d av (xcb-fresh idx)) hp (xct-with-po v nil) vn)))
+          (values c2 (vec (at st1 0) (at st1 1) (at st1 2) (put (at st1 3) "hpc" vn))))))))
+
+;; Freshness of the pinned heap pointer after step `ins` at idx from st0 to st (nil when control left): a new hp value
+;; h + k (k > 0, an "o" value-number record) of the copied value "hpc" or of the previous fresh value is fresh again
+;; and retires "hpc", as every earlier object lies below it; any other new hp value is stale, so no later copy of it is
+;; field-tracked. A direct call keeps the callee's exit value, whose own steps were judged the same way; an hp value
+;; left without a value number (a call clears the block-local map) gets "c<idx>", so a later bump is still recognized.
+(def xcb-hp-fresh-norm ((c xai-cfg-map) st0 st ins (idx i64))
+  (let* ((a64-p (equal (get c "arch") "a64"))
+         (hp (if a64-p 27 12))
+         (v0 (get (at st0 0) hp))
+         (v (if (null st) nil (get (at st 0) hp))))
+    (cond
+      ((or (null v) (not (xct-hp-reg-p v))) st)
+      ((or (eq v v0) (if a64-p (eq (car ins) 'bl) (equal (car ins) 9)))
+       (if (null (xcb-vn st hp)) (xcb-set-vn st hp v (cat "c" (str idx))) st))
+      (t
+       (let* ((vn (xcb-vn st hp))
+              (o (if (null vn) nil (get (at st 3) (cat "o" (str vn)))))
+              (src (if (and (pairp o) (fx> (cdr o) 0)) (car o) nil))
+              (fresh (and (not (null src))
+                          (or (equal src (get (at st 3) "hpc"))
+                              (and (not (null v0)) (xct-hp-fresh-p v0) (equal src (xcb-vn st0 hp))))))
+              (st2 (xcb-set-vn st hp (xct-with-po v (if fresh 0 nil)) (if (null vn) (cat "c" (str idx)) vn))))
+         (if fresh (vec (at st2 0) (at st2 1) (at st2 2) (del (at st2 3) "hpc")) st2))))))
 
 ;; movzx r32, r8 of register d: when the low byte is still the setcc result recorded for d's current value number,
 ;; the result is exactly that 0/1 bit (the stale upper bits and their taint are discarded), else a zero extension.
@@ -1012,12 +1050,13 @@
       ((and (fx= i start) (fx= (xav-list-len (map-keys (at st 3))) 0))
        (xcb-walk c (vec (at st 0) (at st 1) (at st 2) (xcb-entry-vns start 0 (get-or c "nregs" 32) (map))) i start))
       (t
-       (bind (c2 st2 ctl tgt) (if (equal (get c "arch") "a64") (xca-step c st (at iv i) i) (xcb-step c st (at iv i) i))
-         (cond
-           ((fx= ctl 0) (xcb-walk c2 st2 (fx+ i 1) start))
-           ((fx= ctl 1) (xcb-walk (xcb-propagate c2 tgt st2) st2 (fx+ i 1) start))
-           ((fx= ctl 2) (xcb-propagate c2 tgt st2))
-           (t c2)))))))
+       (bind (c2 st1 ctl tgt) (if (equal (get c "arch") "a64") (xca-step c st (at iv i) i) (xcb-step c st (at iv i) i))
+         (let ((st2 (xcb-hp-fresh-norm c st st1 (at iv i) i)))
+           (cond
+             ((fx= ctl 0) (xcb-walk c2 st2 (fx+ i 1) start))
+             ((fx= ctl 1) (xcb-walk (xcb-propagate c2 tgt st2) st2 (fx+ i 1) start))
+             ((fx= ctl 2) (xcb-propagate c2 tgt st2))
+             (t c2))))))))
 
 ;; Block-entry value numbers: every register key below n gets a value number unique to this block execution.
 (def xcb-entry-vns ((start i64) (r i64) (n i64) (m xct-amap)) -> xct-amap
@@ -1104,7 +1143,7 @@
                               (list 0 1 2 3 5 6 7 8 9 10 11 12 13 14 15 16 17 18 19 20 21 22 23 24 25 26 27 28 29 30 31)))
          (argr (list 7 6 2 1 8 9))
          (regs2 (xcb-bind-arg-regs regs argr avs)))
-    (vec (put (put regs2 12 (xct-hp-av)) 4 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
+    (vec (put (put regs2 12 (xct-hp-entry-av)) 4 (xct-mk nil 0 0 nil nil nil 0)) (vec nil nil nil) (map) (map))))
 
 ;; Place argument values into argument registers.
 (def xcb-bind-arg-regs ((regs xct-amap) (rs list) (avs list)) -> xct-amap

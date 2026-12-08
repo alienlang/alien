@@ -926,7 +926,8 @@
           (store i64 ap 24 rev)
           (ret rev))))
     ;; Memoized graph copy of private nursery/old-gen closure captures into contiguous mmap
-    ;; Rejects mutable cells (sub=40) in O(V+E) time without recursion or depth limits.
+    ;; Rejects mutable cells (sub=40) with -1 and returns -3 when a shared-binary or future registration cannot map
+    ;; its table (soft OOM), in O(V+E) time without recursion or depth limits.
     (routine "rt_w2p_cap_copy_one" ((vw i64) (ns i64) (hp i64) (os i64) (ob i64)
                                      (n_used i64) (memo_base i64) (bump_slot i64) (dst_tc i64)) -> (i64)
       (attrs noguard)
@@ -946,7 +947,7 @@
                 (let ((hdr i64 (load i64 (i64->ptr obj) 0)))
                   (if (or (!= (and hdr 4) 0) (== (and hdr 248) 144))
                     (if (== (call "rt_w2p_sbin_register_tc" dst_tc (- obj 16)) 0)
-                      (ret -1)))))
+                      (ret -3)))))
               (if (and (== tg 5) (== (and (load i64 (i64->ptr obj) 0) 248) 176))
                 (let ((pend i64 (load-acq i64 (i64->ptr obj) 16)))
                   (if (and (!= pend 0) (!= pend 1) (!= pend 2))
@@ -973,7 +974,7 @@
                   (let ((pend2 i64 (load-acq i64 (i64->ptr dst) 16)))
                     (if (and (!= pend2 0) (!= pend2 1) (!= pend2 2))
                       (if (== (call "rt_w1s_fut_weak_reg_tc" dst_tc dst pend2 0) 0)
-                        (ret -1)
+                        (ret -3)
                         (xadd i64 (i64->ptr (+ pend2 56)) 0 1)))))
                 (ret nv)))))))
    ))
@@ -981,7 +982,8 @@
 ;; Part 3 of the actor routine bundle assembled by xa-air-rt-w2p-actor-routines: rt_w2p_copy_capture .. rt_b_self (4 routines).
 (def- xa-air-rt-w2p-actor-part-03 ()
   '(
-    ;; Returns (new_clo, cap_base, cap_bump, cap_end) -- cap_base == 0 if static/perm, -1 on err
+    ;; Returns (new_clo, cap_base, cap_bump, cap_end): cap_base is 0 for a static/perm closure, -1 for an illegal
+    ;; capture (mutable cell) and -3 when the copy space or a registration table cannot be mapped (soft OOM).
     (routine "rt_w2p_copy_capture" ((clo val) (dst_tc i64)) -> (val i64 i64 i64)
       (attrs noguard)
       (let* ((cw i64 (val->i64 clo))
@@ -1005,13 +1007,13 @@
                (tot_map i64 (shl cap_sz 1))
                (m i64 (sys mmap 0 tot_map 3 34 -1 0)))
           (if (or (<= m 0) (u> m -4096))
-            (ret (nil) -1 0 0))
+            (ret (nil) -3 0 0))
           (let* ((memo_base i64 (+ m cap_sz))
                  (bump_slot i64 (ptr->i64 (alloca 8))))
             (store i64 (i64->ptr bump_slot) 0 m)
             (let ((ncw i64 (call "rt_w2p_cap_copy_one" cw ns hp os ob n_used memo_base bump_slot dst_tc)))
-              (if (== ncw -1)
-                (progn (sys-void munmap m tot_map) (ret (nil) -1 0 0)))
+              (if (or (== ncw -1) (== ncw -3))
+                (progn (sys-void munmap m tot_map) (ret (nil) ncw 0 0)))
               (let ((scan i64 m))
                 (while (u< scan (load i64 (i64->ptr bump_slot) 0))
                   (let* ((hdr i64 (load i64 (i64->ptr scan) 0))
@@ -1033,8 +1035,8 @@
                       (while (u< p send)
                         (let* ((ov i64 (load i64 (i64->ptr p) 0))
                                (nv i64 (call "rt_w2p_cap_copy_one" ov ns hp os ob n_used memo_base bump_slot dst_tc)))
-                          (if (== nv -1)
-                            (progn (sys-void munmap m tot_map) (ret (nil) -1 0 0)))
+                          (if (or (== nv -1) (== nv -3))
+                            (progn (sys-void munmap m tot_map) (ret (nil) nv 0 0)))
                           (store i64 (i64->ptr p) 0 nv))
                         (set! p (+ p 8))))
                     (set! scan (+ scan totb)))))
@@ -1266,7 +1268,7 @@
                 (if (and (!= rb0 0) (> rc0 0)) (sys-void munmap rb0 (shl rc0 3))))
               (sys-void munmap tc 131072)
               (call-void "rt_w2p_msg_free" amsg)
-              (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err"))
+              (if (== cap_b -3) (call-void "rt_gc_oom") (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err")))
               (ret (nil))))
           (if (> cap_b 0)
             (let ((tp ptr (i64->ptr tc)))
@@ -1367,7 +1369,7 @@
                 (sys-void munmap tc 131072)
                 (sys-void munmap stk 2097152)
                 (call-void "rt_w2p_msg_free" amsg)
-                (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err"))
+                (if (== cap_b -3) (call-void "rt_gc_oom") (call-void "rt_fatal_str" (data "rt_d_w2p_msg_msg_err")))
                 (ret (nil))))
             (if (> cap_b 0)
               (let ((tp ptr (i64->ptr tc)))
