@@ -348,11 +348,11 @@
              (t -1))))
         (t -1)))))
 
-;; Frame descriptor (26-element vector, indices 0..25):
+;; Frame descriptor (27-element vector, indices 0..26):
 ;; (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 ;;      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
 ;;      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-;;      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map)
+;;      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes)
 ;; Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
 (def xa-be-a64-fr-counted-p (fr) (at fr 1))
 ;; Frame accessor: whether the leaf function omits `stp x29, x30` and stack frame allocation.
@@ -403,6 +403,9 @@
 (def xa-be-a64-fr-pos-after-prof (fr) (at fr 24))
 ;; Frame accessor: pre-resolved `vname -> xloc` operand map built once per function.
 (def xa-be-a64-fr-xloc-map (fr) (at fr 25))
+;; Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+;; frame trimming never shrinks it.
+(def xa-be-a64-fr-tier2-out-bytes (fr) (if (fx> (vec-len fr) 26) (at fr 26) 0))
 
 ;; Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 (def xa-be-a64-attr-flag-p (attrs key)
@@ -833,7 +836,10 @@
          (alloca-offs-map (cdr alloca-scan))
          (has-alloca (fx> total-alloca-bytes 0))
          (isr-p (xa-air-v-has-attr-p (xa-air-fn-attrs air-fn) "isr"))
+         (t2-out (xa-be-a64-tier2-out-bytes air-fn))
          (can-frameless-base (and (not force-frame-p)
+                                  (fx= t2-out 0)
+                                  (not (xa-be-a64-tier2-in-p air-fn))
                                   (not eff-counted)
                                   (not isr-p)
                                   (not has-call)
@@ -891,13 +897,13 @@
          (total-below
            (cond
              (frameless-p 0)
-             (has-alloca alloca-end-pos)
-             (t (xa-be-a64-align-up (fx+ tmp-base 64) 16))))
+             (has-alloca (fx+ alloca-end-pos t2-out))
+             (t (fx+ (xa-be-a64-align-up (fx+ tmp-base 64) 16) t2-out))))
          (fr (vec 'a64-frame
              eff-counted frameless-p eff-ngc-ra max-stage n-tot stage-start
              saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs rmap1
              tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-             prof-fid prof-off alloca-base-fp-off alloca-offs-map pos-after-prof nil)))
+             prof-fid prof-off alloca-base-fp-off alloca-offs-map pos-after-prof nil t2-out)))
     (put fr 25 (xa-be-a64-build-xlocs vregs 0 nv loc-map fr nil))))
 
 ;; Compute the complete 16B-aligned AArch64 stack frame layout: counted GC area, callee-saved
@@ -1471,12 +1477,12 @@
         (else 0)))))
 
 ;; Bundle per-instruction AArch64 RA use-constraint parameters (op name, arg/ret regs, FP regs, call flag).
-(def xa-be-a64-mir-mk-use-cfg (opstr target fixed-call-p ret-p)
+(def xa-be-a64-mir-mk-use-cfg (opstr target fixed-call-p ret-p lay)
   (let* ((ukind (if fixed-call-p 0 (xa-be-a64-mir-use-kind opstr)))
          (arg-regs (if fixed-call-p (if ret-p (xa-air-ra-tgt-rets target) (xa-air-ra-tgt-args target)) nil))
          (n-targs (if (null arg-regs) 0 (xa-list-len arg-regs)))
          (tfp (if fixed-call-p (xa-air-ra-tgt-fp target) nil)))
-    (list ukind arg-regs tfp fixed-call-p n-targs)))
+    (list ukind arg-regs tfp fixed-call-p n-targs lay ret-p)))
 
 ;; Fast O(1) first-byte check whether a normalized RA representation string is `"f64"`, `"f32"`, or `"simd"`.
 (def xa-be-a64-rep-fp-simd-p (rh)
@@ -1536,7 +1542,9 @@
                        (fixed-call-p
                         (cond
                           (fp-or-simd
-                           (if (fx< fidx 8) (list 'fixed (nth fidx tfp)) 'fp))
+                           (if (if (nth 6 ucfg) (xa-air-int-fp-ret-reg-p (nth 5 ucfg) fidx) (xa-air-int-fp-arg-reg-p (nth 5 ucfg) fidx))
+                             (list 'fixed (nth fidx tfp))
+                             'fp))
                           (t
                            (if (fx< gidx n-targs) (list 'fixed (nth gidx targs)) 'any))))
                        ((and (fx= ukind 1) (fx< raw-idx 3))
@@ -1558,7 +1566,7 @@
                 (cons (xa-air-ra-mk-use vid con) acc)))))))))
 
 ;; Attach AArch64 RA definition constraints (x0 for `l.sys`, x0..x7 / d0..d7 for calls/rets) to instruction defs.
-(def xa-be-a64-mir-build-defs-loop (dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc)
+(def xa-be-a64-mir-build-defs-loop (dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc lay)
   (if (null dvids)
     (reverse acc)
     (let* ((vid (car dvids))
@@ -1568,7 +1576,7 @@
                ((and (fx= idx 0) sys-p) (list 'fixed "x0"))
                (call-or-ret
                 (cond
-                  (fp-or-simd (if (fx< fidx 8) (list 'fixed (nth fidx tfp)) 'fp))
+                  (fp-or-simd (if (xa-air-int-fp-ret-reg-p lay fidx) (list 'fixed (nth fidx tfp)) 'fp))
                   (t (if (fx< gidx n-trets) (list 'fixed (nth gidx trets)) 'any))))
                (fp-or-simd 'fp)
                (t 'any)))
@@ -1576,16 +1584,17 @@
            (fidx1 (if (and call-or-ret fp-or-simd) (fx+ fidx 1) fidx)))
       (xa-be-a64-mir-build-defs-loop
         (cdr dvids) (fx+ idx 1) vrep-m sys-p trets n-trets tfp call-or-ret gidx1 fidx1
-        (cons (xa-air-ra-mk-def vid con) acc)))))
+        (cons (xa-air-ra-mk-def vid con) acc) lay))))
 
-;; Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers.
-(def xa-be-a64-mir-build-defs (dvids idx vrep-m opstr target call-p ret-p gidx fidx acc)
+;; Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers (the
+;; result half of the call's layout `lay`, nil for today's convention).
+(def xa-be-a64-mir-build-defs (dvids idx vrep-m opstr target call-p ret-p gidx fidx acc lay)
   (let* ((call-or-ret (or call-p ret-p))
          (sys-p (and (not call-or-ret) (equal opstr "l.sys")))
          (trets (if call-or-ret (xa-air-ra-tgt-rets target) nil))
          (n-trets (if call-or-ret (xa-list-len trets) 0))
          (tfp (if call-or-ret (xa-air-ra-tgt-fp target) nil)))
-    (xa-be-a64-mir-build-defs-loop dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc)))
+    (xa-be-a64-mir-build-defs-loop dvids idx vrep-m sys-p trets n-trets tfp call-or-ret gidx fidx acc lay)))
 
 ;; Check whether any vreg in a function carries an FP or SIMD representation so integer-only functions skip `vrep-m` lookups.
 (def- xa-be-a64-vregs-has-fp-p (vregs i n)
@@ -1620,7 +1629,7 @@
   (cond
     ((null def-vids) nil)
     ((and (null vrep-m) (null (cdr def-vids))) (list (xa-air-ra-mk-def (car def-vids) 'any)))
-    (t (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil 0 0 nil))))
+    (t (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m nil nil 0 nil nil 0 0 nil nil))))
 
 ;; Lower one AIR instruction using its already-decoded opcode string and leading byte without symbol interning.
 (def- xa-be-a64-mir-inst-op (ins opstr c0 vmap vrep-m target all-caller-clobs)
@@ -1657,7 +1666,7 @@
               (xa-air-ra-mk-minst opstr uses nil clobbers 0)))
            ((and (fx= c2 115) (equal opstr "l.sys"))
             (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(2 nil nil nil 0) 0 0 nil nil))
-                  (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil))))
+                  (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil nil))))
               (xa-air-ra-mk-minst opstr uses defs '("x0" "x1" "x2" "x3" "x4" "x5" "x8") 0)))
            (t
             (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
@@ -1671,13 +1680,13 @@
       ((and (fx= c0 99) (equal opstr "call.ext"))
        (let* ((cargs (if (and (pairp raw-args) (pairp (cdr raw-args))) (cddr raw-args) nil))
               (uses (xa-be-a64-mir-add-uses-nofixed cargs vmap vrep-m nil))
-              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil)))
+              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil nil)))
               (clobs (xa-append-fast all-caller-clobs (xa-air-ra-tgt-root target))))
          (xa-air-ra-mk-minst opstr uses defs clobs 3)))
       ((and (fx= c0 99) (equal opstr "call.ext.raw"))
        (let* ((cargs (if (and (pairp raw-args) (pairp (cdr raw-args))) (cddr raw-args) nil))
               (uses (xa-be-a64-mir-add-uses-nofixed cargs vmap vrep-m nil))
-              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil))))
+              (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target t nil 0 0 nil nil))))
          (xa-air-ra-mk-minst opstr uses defs all-caller-clobs 2)))
       (t
        (let* ((attrs (xa-air-inst-attrs ins))
@@ -1714,14 +1723,15 @@
               (flags (if catch-exit-p (fxor f6 128) f6))
               (clobbers (if (or call-p arena-exit-p safepoint-p arena-enter-p) all-caller-clobs nil))
               (var-rt-p (and rt-call-p (not (null rt-callee)) (xa-be-a64-rt-variadic-p rt-callee)))
+              (lay (if call-p (xa-air-int-call-layout ins target) nil))
               (fixed-call-p (and call-p (not clo-call-p) (not var-rt-p)))
               (uses (if fixed-call-p
-                      (let ((ucfg (xa-be-a64-mir-mk-use-cfg opstr target t nil)))
+                      (let ((ucfg (xa-be-a64-mir-mk-use-cfg opstr target t nil lay)))
                         (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m ucfg 0 0 nil nil))
                       (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil)))
               (defs (if (null def-vids)
                       nil
-                      (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target call-p nil 0 0 nil))))
+                      (xa-be-a64-mir-build-defs def-vids 0 vrep-m opstr target call-p nil 0 0 nil lay))))
          (xa-air-ra-mk-minst opstr uses defs clobbers flags))))))
 
 ;; Collect `l.clo.self` destination vreg ids in one block so closure-self is captured from `x9` at entry.
@@ -1778,7 +1788,7 @@
 
 ;; Lower all AIR blocks and terminators into RA MIR blocks while collecting `l.clo.self` vreg ids,
 ;; `h.case` hints, frame-retaining tailcall safepoints, and abnormal catch edges in a single pass.
-(def- xa-be-a64-mir-blocks-loop-cs (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p cs-acc)
+(def- xa-be-a64-mir-blocks-loop-cs (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p cs-acc fn-lay)
   (if (fx>= i n)
     (let* ((cs-vids (if (null cs-acc) nil (reverse cs-acc)))
            (mblks0 (xa-air-list-to-vec (reverse blk-acc)))
@@ -1813,7 +1823,7 @@
                            (xa-be-a64-rt-variadic-p (xa-air-v-callee-name tm-args))))
            (tm-fixed-call-p (and (or ret-p tcall-p) (not clo-tcall-p) (not var-trt-p)))
            (tm-uses (if tm-fixed-call-p
-                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p)))
+                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p (xa-air-int-term-layout tm tm-op fn-lay target))))
                         (xa-be-a64-mir-add-uses-raw tm-args 0 vmap vrep-m tm-ucfg 0 0 nil nil))
                       (xa-be-a64-mir-add-uses-nofixed tm-args vmap vrep-m nil)))
            ;; Closure fallback and variadic RT dispatch call with this
@@ -1845,12 +1855,12 @@
         (cons mblk blk-acc)
         (or sp-p blk-sp)
         (or catch-p blk-catch)
-        cs-acc1))))
+        cs-acc1 fn-lay))))
 
 ;; Lower all AIR blocks and terminators into RA MIR blocks, marking frame-retaining tailcalls
 ;; (`tailcall.clo`, variadic `tailcall.rt`) as safepoints and attaching abnormal catch edges.
 (def xa-be-a64-mir-blocks-loop (blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs clo-self-vids blk-acc sp-p catch-p)
-  (let* ((res (xa-be-a64-mir-blocks-loop-cs blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p nil))
+  (let* ((res (xa-be-a64-mir-blocks-loop-cs blocks i n bmap bpvids vmap vrep-m abn-edges-m target all-caller-clobs blk-acc sp-p catch-p nil nil))
          (mblks0 (nth 0 res))
          (mblks (if (and (pairp clo-self-vids) (null (nth 3 res)) (fx> (vec-len mblks0) 0))
                   (let ((b0 (vec-ref mblks0 0)))
@@ -1988,7 +1998,7 @@
     (t sc)))
 
 ;; Compact 7-arg fused MIR + frame/callee-mask instruction loop
-;; (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
+;; (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay)`).
 (def- xa-be-a64-mir-insts-rev-scan (insts i n menv acc fmask cs-sc)
   (if (fx>= i n)
     (list acc fmask (car cs-sc) (cdr cs-sc))
@@ -2060,7 +2070,7 @@
                            (xa-be-a64-rt-variadic-p (xa-air-v-callee-name tm-args))))
            (tm-fixed-call-p (and (or ret-p tcall-p) (not clo-tcall-p) (not var-trt-p)))
            (tm-uses (if tm-fixed-call-p
-                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p)))
+                      (let ((tm-ucfg (xa-be-a64-mir-mk-use-cfg tm-op target t ret-p (xa-air-int-term-layout tm tm-op (at menv 11) target))))
                         (xa-be-a64-mir-add-uses-raw tm-args 0 vmap vrep-m tm-ucfg 0 0 nil nil))
                       (xa-be-a64-mir-add-uses-nofixed tm-args vmap vrep-m nil)))
            (tm-flags (fxor (if tcall-p 2 0)
@@ -2146,7 +2156,8 @@
                           blocks bmap (put (map) 0 nil) (map))))
          (all-caller-clobs (xa-air-ra-tgt-all-caller target))
          (mir-vrep-m (if (xa-be-a64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (menv (vec blocks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs valtbl fn-lbl-map nhr-m))
+         (menv (vec blocks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs valtbl fn-lbl-map nhr-m
+                    (xa-air-int-fn-layout air-fn target)))
          (bres (xa-be-a64-mir-blocks-loop-scan 0 nblks menv nil 0 nil (list 0 nil nil (map)))))
     (list
       (xa-air-ra-mk-mfn
@@ -2184,7 +2195,8 @@
                           blocks bmap (put (map) 0 nil) (map))))
          (all-caller-clobs (xa-air-ra-tgt-all-caller target))
          (mir-vrep-m (if (xa-be-a64-vregs-has-fp-p vregs 0 (vec-len vregs)) vrep-m nil))
-         (bres (xa-be-a64-mir-blocks-loop-cs blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nil nil nil nil)))
+         (bres (xa-be-a64-mir-blocks-loop-cs blocks 0 nblks bmap bpvids vmap mir-vrep-m abn-edges-m target all-caller-clobs nil nil nil nil
+                 (xa-air-int-fn-layout air-fn target))))
     (list
       (xa-air-ra-mk-mfn
         (xa-air-fn-name air-fn)
@@ -2197,3 +2209,55 @@
       vrep-m
       bmap
       (nth 3 bres))))
+
+;;; ============================================================================
+;;; Call lowering dispatch (moved from xa-be-a64-lower-inst-op; W13-A owns the cold-safepoint wrapping)
+;;; ============================================================================
+
+;; Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`); direct calls stage arguments and
+;; receive results only through the B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+(def xa-be-a64-lower-inst-op-c (ins ctx st opstr args dsts valtbl)
+  (let ((fn-lbl-map (at ctx 0))
+        (data-map (at ctx 1))
+        (loc-map (at ctx 2))
+        (vmap (at ctx 3))
+        (fr (at ctx 4)))
+    (cond
+      ((or (equal opstr "call") (equal opstr "call.u"))
+       (let* ((cname (xa-air-v-callee-name args))
+              (flbl (xa-be-a64-fn-lbl cname fn-lbl-map))
+              (use-cnt-m (at ctx 8))
+              (st0 (if (xa-be-a64-dsts-need-mv-p dsts use-cnt-m nil)
+                     (xa-be-a64-emit (list 'str-x 31 28 224) st)
+                     st))
+              (st1 (->> st0
+                     (xa-be-a64-call-stage-args ins args valtbl loc-map vmap fr data-map)
+                     (xa-be-a64-emit (list 'bl flbl)))))
+         (xa-be-a64-call-recv ins dsts loc-map vmap fr use-cnt-m st1)))
+      ((equal opstr "call.rt")
+       (xa-be-a64-emit-call-rt-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
+      ((or (equal opstr "call.ext") (equal opstr "call.ext.raw"))
+       (let* ((cmod-c (if (fx> (vec-len ctx) 13) (at ctx 13) nil))
+              (td (if (null cmod-c) nil (xa-cmod-target-desc cmod-c))))
+         (xa-be-a64-emit-call-ext (equal opstr "call.ext.raw") dsts args loc-map vmap fr valtbl data-map cmod-c td st)))
+      ((equal opstr "call.clo")
+       (xa-be-a64-emit-call-clo-ex dsts args loc-map vmap fr valtbl data-map (at ctx 8) st))
+      (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr))))))
+
+;;; ============================================================================
+;;; Wave 13 track A hooks (stubs): versioned AArch64 MIR dump root and evidence
+;;; ============================================================================
+
+;; Root symbol of AArch64 MIR dumps: `xa-air-a64-mir-dump` until W13-A switches to `xa-air-a64-mir-dump-v2`.
+(def xa-be-a64-mir-dump-root () "xa-air-a64-mir-dump")
+
+;; Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
+;; ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+(def xa-be-a64-mir-dump-ev (afn ir-list)
+  (let ((t2 (xa-be-a64-tier2-dump-ev afn ir-list)))
+    (if (equal t2 "") "" (cat " (ev 1 " (cat t2 ")")))))
+
+;; Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
+;; the `-v2` root with the verified AIR-L module `air-l`).
+(def xa-be-a64-mir-dump-head (mode air-h air-l)
+  (cat "(" (cat (xa-be-a64-mir-dump-root) (cat " \"" (cat mode "\" nil nil\n")))))

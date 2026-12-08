@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 32 fns, 0 structs | 15 effectful]
+# [Alien pure view (python) | 33 fns, 0 structs | 16 effectful]
 # effects: sys-exec=1
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -81,6 +81,9 @@ def xav_print_help():
     print("  --selftest          Alias for --self-test")
     print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
     print("  --compiler <path>   Compiler binary (default: next to this executable)")
+    print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
+    print("  --image <exe>       Linked executable bound to an x86-64 -v2 dump (reserved for the W13-D fpre check)")
+    print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
     print("  --verbose, -v       Print per-target verification details")
     print("  --help, -h          Show this help message")
     return 0
@@ -268,6 +271,15 @@ def xav_parse_args_loop(args: XaiStrList, cfg: XaiCfgMap) -> tuple[bool, Any]:
                 return cons(None, "missing value for --compiler")
             else:
                 return xav_parse_args_loop(tail(rem), map_put(cfg, "compiler", head(rem)))
+        elif al_equal(a, "--legacy-dump"):
+            return xav_parse_args_loop(rem, map_put(cfg, "legacy-dump", True))
+        elif al_equal(a, "--image"):
+            if ((rem is None) or al_truthy(cfg.get("image"))):
+                return cons(None, "expected one --image <exe>")
+            else:
+                return xav_parse_args_loop(tail(rem), map_put(cfg, "image", head(rem)))
+        elif al_equal(a, "--x64-edge-table"):
+            return xav_parse_args_loop(rem, map_put(cfg, "x64-edge-table", True))
         else:
             return cons(None, ("unknown argument: " + a))
 
@@ -655,6 +667,36 @@ def xav_run_elf_mir_mode(cfg: XaiCfgMap, t0) -> int:
             err = xav_elf_bind_files(elf, mir, comp, tail(td))
             return xav_finish(tail(td), t0, al_equal(err, ""), ("packed ELF text and jump-table bytes match verified MIR" if al_equal(err, "") else err))
 
+# `--x64-edge-table`: print the x86-64 lowering edge table and every runtime name it accounts for as S-expressions
+# (read by tests/compiler/w13_x64_edge_table_test.aln), passing only when every row is well formed; with
+# `--image <exe>` also print the linked-image layout (xav-elf-image-layout) and require a supported one.
+# local
+# !caps: (!io !fs-ro !exec)
+def xav_run_x64_edge_table_mode(cfg: XaiCfgMap, t0) -> int:
+    rows = xav_x64_lower_edges()
+    err0 = xav_x64_lower_edges_err(rows)
+    img = cfg.get("image")
+    lay = (
+        None
+        if ((img is None) or (not al_truthy(xav_file_exists_p(img))))
+        else xav_elf_image_layout(read_file(img))
+    )
+    err = (err0 if (not al_equal(err0, "")) else (("unsupported linked image layout: " + img) if ((not (img is None)) and ((lay is None) or al_num_eq(al_at(lay, 0), 0))) else ""))
+    print(
+        format_sexp(
+            [
+                sym("x64-lower-edges"),
+                cons(sym("rows"), rows),
+                cons(sym("names"), xav_x64_lower_edge_names(rows, None))
+            ]
+        )
+    )
+    if (lay is None):
+        None
+    else:
+        print(format_sexp([sym("image-layout"), al_at(lay, 0), al_at(lay, 1), al_at(lay, 2), al_at(lay, 3), al_at(lay, 4)]))
+    return xav_finish(None, t0, al_equal(err, ""), (("x64-edge-table rows=" + str(xav_list_len(rows))) if al_equal(err, "") else err))
+
 # Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 # !caps: (!io !fs !exec !actors !try)
 def xa_cli_main():
@@ -668,6 +710,8 @@ def xa_cli_main():
             return xav_print_help()
         elif al_truthy(cfg.get("elf-mir")):
             return xav_run_elf_mir_mode(cfg, t0)
+        elif al_truthy(cfg.get("x64-edge-table")):
+            return xav_run_x64_edge_table_mode(cfg, t0)
         elif (not (cfg.get("ct-leaf") is None)):
             if (not al_truthy(xav_file_exists_p(cfg.get("ct-leaf")))):
                 return xav_err(("ELF file not found: " + cfg.get("ct-leaf")))

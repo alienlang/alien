@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 163 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 166 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1595,7 +1595,7 @@ export function xaBeX64YmmLoc(loc: unknown): unknown {
  *      stage-start saved-roots-regs saved-raw-offs raw-off-map
  *      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
  *      prof-fid prof-off alloca-base alloca-map
- *      pos-after-prof top-used xloc-map)
+ *      pos-after-prof top-used xloc-map fscan-fl tier2-out-bytes [xmm15-scratch-p])
  * Frame accessor: whether the prologue emits a GC-scanned counted slot header.
  */
 export function xaBeX64FrCountedP(fr: unknown): unknown {
@@ -1726,6 +1726,18 @@ export function xaBeX64FrTopUsed(fr: unknown): unknown {
  */
 export function xaBeX64FrXlocMap(fr: unknown): unknown {
   return al_vec_ref(fr, 25n);
+}
+
+/**
+ * Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+ * frame trimming and compaction never shrink it.
+ */
+export function xaBeX64FrTier2OutBytes(fr: unknown): unknown {
+  if ((al_len(fr) > 27n)) {
+    return al_vec_ref(fr, 27n);
+  } else {
+    return 0n;
+  }
 }
 
 /** Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)). */
@@ -2728,19 +2740,26 @@ export function xaBeX64BuildFrameOpts(airFn: unknown, mfn: unknown, raRes: unkno
   const hasAlloca = al_bool((totalAllocaBytes > 0n));
   const hasMvExtras = al_bool((xaListLen(xaAirFnRets(airFn)) > 4n));
   const isrP = xaAirVHasAttrP(xaAirFnAttrs(airFn), "isr");
+  const t2Out = xaBeX64Tier2OutBytes(airFn);
   const canFramelessBase = (
     al_bool((!al_truthy(effCounted))) &&
     (
-      al_bool((!al_truthy(isrP))) &&
+      al_bool((t2Out === 0n)) &&
       (
-        al_bool((!al_truthy(hasCall))) &&
+        al_bool((!al_truthy(xaBeX64Tier2InP(airFn)))) &&
         (
-          al_bool((savedRoots === null)) &&
+          al_bool((!al_truthy(isrP))) &&
           (
-            al_bool((!al_truthy(hasRaw))) &&
+            al_bool((!al_truthy(hasCall))) &&
             (
-              al_bool((profFid === null)) &&
-              (al_bool((!al_truthy(hasAlloca))) && al_bool((!al_truthy(hasMvExtras))))
+              al_bool((savedRoots === null)) &&
+              (
+                al_bool((!al_truthy(hasRaw))) &&
+                (
+                  al_bool((profFid === null)) &&
+                  (al_bool((!al_truthy(hasAlloca))) && al_bool((!al_truthy(hasMvExtras))))
+                )
+              )
             )
           )
         )
@@ -2802,7 +2821,7 @@ export function xaBeX64BuildFrameOpts(airFn: unknown, mfn: unknown, raRes: unkno
   const allocaStartPos = xaBeX64AlignUp(al_wrap((tmpBase + 64n)), 16n);
   const allocaEndPos = xaBeX64AlignUp(al_wrap((allocaStartPos + totalAllocaBytes)), 16n);
   const allocaBaseRbpOff = (al_truthy(hasAlloca) ? al_wrap((0n - allocaEndPos)) : 0n);
-  const totalBelow = (al_truthy(framelessP) ? 0n : (al_truthy(hasAlloca) ? allocaEndPos : xaBeX64AlignUp(al_wrap((tmpBase + 64n)), 16n)));
+  const totalBelow = (al_truthy(framelessP) ? 0n : (al_truthy(hasAlloca) ? al_wrap((allocaEndPos + t2Out)) : al_wrap((xaBeX64AlignUp(al_wrap((tmpBase + 64n)), 16n) + t2Out))));
   const rawSub = (al_truthy(framelessP) ? 0n : al_wrap((totalBelow - topUsed)));
   const xlocV = xaBeX64BuildXlocVec(vregs, al_wrap((nv - 1n)), al_vec_ref(rscan, 2n), rmap1, tmp0Off, tmp1Off, null);
   const xlocMap = (
@@ -2837,7 +2856,8 @@ export function xaBeX64BuildFrameOpts(airFn: unknown, mfn: unknown, raRes: unkno
     posAfterProf,
     topUsed,
     xlocMap,
-    fscanFl
+    fscanFl,
+    t2Out
   ];
 }
 
@@ -3093,7 +3113,7 @@ export function xaBeX64XmmRestIns(fr: unknown, xreg: unknown, base: unknown, dis
 export function xaBeX64XmmFreeP(fr: unknown, x: unknown): unknown {
   return (
     al_bool((x === 15n)) &&
-    (al_bool((al_len(fr) > 27n)) && al_bool((!(al_vec_ref(fr, 27n) === null))))
+    (al_bool((al_len(fr) > 28n)) && al_bool((!(al_vec_ref(fr, 28n) === null))))
   );
 }
 
@@ -3133,12 +3153,16 @@ export function xaBeX64EmitXmmTmpRestOp(fr: unknown, op: unknown, x: unknown, di
   }
 }
 
-/** Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch. */
+/**
+ * Frame `fr` extended with slot 28: whether the RA target reserves `xmm15` as the free FP scratch (shorter
+ * hand-built frames are first padded with a nil `fscan-fl` and a 0 Tier-2 outgoing area).
+ */
 export function xaBeX64FrWithScratch(fr: unknown, target: unknown): unknown {
-  if ((al_len(fr) > 27n)) {
+  if ((al_len(fr) > 28n)) {
     return fr;
   } else {
-    return xaAirListToVec(append(xaBeX64VecToList(fr), [xaAirRaTgtIsReservedP(target, "xmm15")]));
+    const pad = ((al_len(fr) === 26n) ? [null, 0n] : ((al_len(fr) === 27n) ? [0n] : null));
+    return xaAirListToVec(append(xaBeX64VecToList(fr), append(pad, [xaAirRaTgtIsReservedP(target, "xmm15")])));
   }
 }
 
@@ -3810,11 +3834,14 @@ function xaBeX64MirLConstraints(op: unknown, c2: unknown): unknown {
   }
 }
 
-/** Cache the ABI register lists and GPR count for a fixed call or return's operand walk. */
+/**
+ * Cache the ABI register lists and GPR count for a fixed call or return's operand walk, plus the layout `lay` (call
+ * or function layout, nil for today's convention) at element 6 and `ret-p` (read FP results, not arguments) at 7.
+ */
 // local
-function xaBeX64MirCallUseCfg(target: unknown, retP: unknown): unknown {
+function xaBeX64MirCallUseCfg(target: unknown, retP: unknown, lay: unknown): unknown {
   const regs = (al_truthy(retP) ? xaAirRaTgtRets(target) : xaAirRaTgtArgs(target));
-  return [0n, regs, xaAirRaTgtFp(target), true, 2n, xaListLen(regs)];
+  return [0n, regs, xaAirRaTgtFp(target), true, 2n, xaListLen(regs), lay, retP];
 }
 
 /**
@@ -3906,7 +3933,15 @@ export function xaBeX64MirAddUsesRaw(rawArgs: unknown, rawIdx: unknown, vmap: un
         const fixedCallP = nth(3n, ucfg);
         const casOldIdx = nth(4n, ucfg);
         const nTargs = nth(5n, ucfg);
-        const conRaw = (al_truthy(fixedCallP) ? (al_truthy(fpOrSimd) ? ((fidx < 8n) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : ((gidx < nTargs) ? [sym("fixed"), nth(gidx, targs)] : sym("any"))) : (((ukind === 1n) && (rawIdx === 0n)) ? [sym("fixed"), "rax"] : (((ukind === 2n) && (rawIdx === 1n)) ? [sym("fixed"), "rcx"] : (((ukind === 3n) && (rawIdx === casOldIdx)) ? [sym("fixed"), "rax"] : (((ukind === 4n) && (rawIdx === 0n)) ? [sym("fixed"), "rdi"] : (((ukind === 4n) && (rawIdx === 1n)) ? [sym("fixed"), "rsi"] : (((ukind === 4n) && (rawIdx === 2n)) ? [sym("fixed"), "rdx"] : (((ukind === 5n) && (rawIdx < 7n)) ? [sym("fixed"), nth(rawIdx, ["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"])] : (al_truthy(fpOrSimd) ? sym("fp") : sym("any"))))))))));
+        const conRaw = (al_truthy(fixedCallP) ? (al_truthy(fpOrSimd) ? (
+          al_truthy((
+            al_truthy(nth(7n, ucfg))
+              ? xaAirIntFpRetRegP(nth(6n, ucfg), fidx)
+              : xaAirIntFpArgRegP(nth(6n, ucfg), fidx)
+          ))
+            ? [sym("fixed"), nth(fidx, tfp)]
+            : sym("fp")
+        ) : ((gidx < nTargs) ? [sym("fixed"), nth(gidx, targs)] : sym("any"))) : (((ukind === 1n) && (rawIdx === 0n)) ? [sym("fixed"), "rax"] : (((ukind === 2n) && (rawIdx === 1n)) ? [sym("fixed"), "rcx"] : (((ukind === 3n) && (rawIdx === casOldIdx)) ? [sym("fixed"), "rax"] : (((ukind === 4n) && (rawIdx === 0n)) ? [sym("fixed"), "rdi"] : (((ukind === 4n) && (rawIdx === 1n)) ? [sym("fixed"), "rsi"] : (((ukind === 4n) && (rawIdx === 2n)) ? [sym("fixed"), "rdx"] : (((ukind === 5n) && (rawIdx < 7n)) ? [sym("fixed"), nth(rawIdx, ["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"])] : (al_truthy(fpOrSimd) ? sym("fp") : sym("any"))))))))));
         const isFixed = (pairp(conRaw) && al_eq(head(conRaw), sym("fixed")));
         const dupFixed = (al_truthy(isFixed) ? (al_bool((!(fixedSeen === null))) && al_bool(fixedSeen.has(vid))) : null);
         const con = (al_truthy(dupFixed) ? (al_truthy(fpOrSimd) ? sym("fp") : sym("any")) : conRaw);
@@ -3986,7 +4021,7 @@ export function xaBeX64MirBuildDefsInt(dvids: unknown, idx: unknown, fixed0: unk
 }
 
 /** Attach x86-64 RA definition constraints across both GPR and FP/SIMD vregs. */
-export function xaBeX64MirBuildDefsLoop(dvids: unknown, idx: unknown, vrepM: unknown, fixed0: unknown, trets: unknown, nTrets: unknown, tfp: unknown, callOrRet: unknown, tied0Ok: unknown, gidx: unknown, fidx: unknown, acc: unknown): unknown {
+export function xaBeX64MirBuildDefsLoop(dvids: unknown, idx: unknown, vrepM: unknown, fixed0: unknown, trets: unknown, nTrets: unknown, tfp: unknown, callOrRet: unknown, tied0Ok: unknown, gidx: unknown, fidx: unknown, acc: unknown, lay: unknown): unknown {
   if ((vrepM === null)) {
     return xaBeX64MirBuildDefsInt(dvids, idx, fixed0, trets, nTrets, callOrRet, tied0Ok, gidx, acc);
   } else if ((dvids === null)) {
@@ -3998,18 +4033,21 @@ export function xaBeX64MirBuildDefsLoop(dvids: unknown, idx: unknown, vrepM: unk
       al_bool((!(rep0 === null))) &&
       (al_equal(rep0, "f64") || (al_equal(rep0, "f32") || al_equal(rep0, "simd")))
     );
-    const con = (((idx === 0n) && (!(fixed0 === null))) ? [sym("fixed"), fixed0] : (((idx === 0n) && al_truthy(tied0Ok)) ? [sym("tied"), (numberp(tied0Ok) ? tied0Ok : 0n)] : (al_truthy(callOrRet) ? (al_truthy(fpOrSimd) ? ((fidx < 8n) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : ((gidx < nTrets) ? [sym("fixed"), nth(gidx, trets)] : sym("any"))) : (al_truthy(fpOrSimd) ? sym("fp") : sym("any")))));
+    const con = (((idx === 0n) && (!(fixed0 === null))) ? [sym("fixed"), fixed0] : (((idx === 0n) && al_truthy(tied0Ok)) ? [sym("tied"), (numberp(tied0Ok) ? tied0Ok : 0n)] : (al_truthy(callOrRet) ? (al_truthy(fpOrSimd) ? (al_truthy(xaAirIntFpRetRegP(lay, fidx)) ? [sym("fixed"), nth(fidx, tfp)] : sym("fp")) : ((gidx < nTrets) ? [sym("fixed"), nth(gidx, trets)] : sym("any"))) : (al_truthy(fpOrSimd) ? sym("fp") : sym("any")))));
     const gidx1 = ((al_truthy(callOrRet) && (!al_truthy(fpOrSimd))) ? al_wrap((gidx + 1n)) : gidx);
     const fidx1 = ((al_truthy(callOrRet) && al_truthy(fpOrSimd)) ? al_wrap((fidx + 1n)) : fidx);
-    return xaBeX64MirBuildDefsLoop(tail(dvids), al_wrap((idx + 1n)), vrepM, fixed0, trets, nTrets, tfp, callOrRet, tied0Ok, gidx1, fidx1, cons(xaAirRaMkDef(vid, con), acc));
+    return xaBeX64MirBuildDefsLoop(tail(dvids), al_wrap((idx + 1n)), vrepM, fixed0, trets, nTrets, tfp, callOrRet, tied0Ok, gidx1, fidx1, cons(xaAirRaMkDef(vid, con), acc), lay);
   }
 }
 
-/** Attach result ABI constraints for calls, or default constraints for other non-l instructions. */
+/**
+ * Attach result ABI constraints for calls (from the result half of the call's layout `lay`, nil for today's
+ * convention), or default constraints for other non-l instructions.
+ */
 // local
-function xaBeX64MirBuildCallDefs(dvids: unknown, vrepM: unknown, target: unknown, callP: unknown): unknown {
+function xaBeX64MirBuildCallDefs(dvids: unknown, vrepM: unknown, target: unknown, callP: unknown, lay: unknown): unknown {
   const trets = (al_truthy(callP) ? xaAirRaTgtRets(target) : null);
-  return xaBeX64MirBuildDefsLoop(dvids, 0n, vrepM, null, trets, xaListLen(trets), (al_truthy(callP) ? xaAirRaTgtFp(target) : null), callP, null, 0n, 0n, null);
+  return xaBeX64MirBuildDefsLoop(dvids, 0n, vrepM, null, trets, xaListLen(trets), (al_truthy(callP) ? xaAirRaTgtFp(target) : null), callP, null, 0n, 0n, null, lay);
 }
 
 /**
@@ -4086,7 +4124,7 @@ function xaBeX64MirInstOp(ins: unknown, opstr: unknown, c0: unknown, vmap: unkno
         head(defVids),
         ((!(fixed0 === null)) ? [sym("fixed"), fixed0] : (al_truthy(tied0Ok) ? [sym("tied"), 0n] : sym("any")))
       )
-    ] : xaBeX64MirBuildDefsLoop(defVids, 0n, vrepM, fixed0, null, 0n, null, null, tied0Ok, 0n, 0n, null))));
+    ] : xaBeX64MirBuildDefsLoop(defVids, 0n, vrepM, fixed0, null, 0n, null, null, tied0Ok, 0n, 0n, null, null))));
     return xaAirRaMkMinst(opstr, uses, defs, clobbers, flags);
   } else if ((c0 === 118n)) {
     const uses = xaBeX64MirAddUsesNofixed(rawArgs, vmap, vrepM, null);
@@ -4094,7 +4132,7 @@ function xaBeX64MirInstOp(ins: unknown, opstr: unknown, c0: unknown, vmap: unkno
     const defs = (
       (defVids === null)
         ? null
-        : xaBeX64MirBuildDefsLoop(defVids, 0n, vrepM, null, null, 0n, null, null, tie, 0n, 0n, null)
+        : xaBeX64MirBuildDefsLoop(defVids, 0n, vrepM, null, null, 0n, null, null, tie, 0n, 0n, null, null)
     );
     return xaAirRaMkMinst(opstr, uses, defs, null, 0n);
   } else {
@@ -4200,6 +4238,7 @@ function xaBeX64MirInstOp(ins: unknown, opstr: unknown, c0: unknown, vmap: unkno
     const flags = (al_truthy(catchExitP) ? (f6 | 128n) : f6);
     const clobbers = (al_truthy(extCallP) ? append(allCallerClobs, xaAirRaTgtRoot(target)) : ((al_truthy(callP) || al_truthy(arenaExitP) || al_truthy(safepointP) || al_truthy(arenaEnterP)) ? allCallerClobs : (al_truthy(inNursP) ? ["r10", "flags"] : null)));
     const varRtP = (al_truthy(rtCallP) ? ((!(rtCallee === null)) ? xaBeX64RtVariadicP(rtCallee) : null) : null);
+    const lay = (al_truthy(callP) ? xaAirIntCallLayout(ins, target) : null);
     const fixedCallP = (al_truthy(callP) ? (al_bool((!al_truthy(cloCallP))) && al_bool((!al_truthy(varRtP)))) : null);
     const useArgs = (
       (al_truthy(extCallP) || al_truthy(extRawP))
@@ -4207,10 +4246,10 @@ function xaBeX64MirInstOp(ins: unknown, opstr: unknown, c0: unknown, vmap: unkno
         : rawArgs
     );
     const uses = (al_truthy(fixedCallP) ? (() => {
-      const ucfg = xaBeX64MirCallUseCfg(target, null);
+      const ucfg = xaBeX64MirCallUseCfg(target, null, lay);
       return xaBeX64MirAddUsesRaw(useArgs, 0n, vmap, vrepM, ucfg, 0n, 0n, null, null);
     })() : ((vrepM === null) ? xaBeX64MirAddUsesNofixedInt(useArgs, vmap, null) : xaBeX64MirAddUsesNofixed(useArgs, vmap, vrepM, null)));
-    const defs = ((defVids === null) ? null : xaBeX64MirBuildCallDefs(defVids, vrepM, target, callP));
+    const defs = ((defVids === null) ? null : xaBeX64MirBuildCallDefs(defVids, vrepM, target, callP, lay));
     return xaAirRaMkMinst(opstr, uses, defs, clobbers, flags);
   }
 }
@@ -4342,7 +4381,7 @@ export function xaBeX64NoreturnRtP(nm: unknown): unknown {
  * Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
  */
 // local
-function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unknown, bpvids: unknown, vmap: unknown, vrepM: unknown, abnEdgesM: unknown, target: unknown, allCallerClobs: unknown, nogcFns: unknown, cloRev: unknown, blkAcc: unknown, spP: unknown, catchP: unknown, cspOff: unknown): unknown {
+function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unknown, bpvids: unknown, vmap: unknown, vrepM: unknown, abnEdgesM: unknown, target: unknown, allCallerClobs: unknown, nogcFns: unknown, cloRev: unknown, blkAcc: unknown, spP: unknown, catchP: unknown, cspOff: unknown, fnLay: unknown): unknown {
   if ((i >= n)) {
     const cloVids = reverse(cloRev);
     const blks = xaAirListToVec(reverse(blkAcc));
@@ -4391,7 +4430,7 @@ function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unk
         : null
     );
     const tmUses = (al_truthy(tmFixedCallP) ? (() => {
-      const tmUcfg = xaBeX64MirCallUseCfg(target, retP);
+      const tmUcfg = xaBeX64MirCallUseCfg(target, retP, xaAirIntTermLayout(tm, tmOp, fnLay, target));
       return xaBeX64MirAddUsesRaw(tmArgs, 0n, vmap, vrepM, tmUcfg, 0n, 0n, null, null);
     })() : ((vrepM === null) ? xaBeX64MirAddUsesNofixedInt(tmArgs, vmap, null) : xaBeX64MirAddUsesNofixed(tmArgs, vmap, vrepM, null)));
     const retainingCallP = (al_truthy(cloTcallP) ? cloTcallP : varTrtP);
@@ -4421,7 +4460,7 @@ function xaBeX64MirBlocksLoop(blocks: unknown, i: unknown, n: unknown, bmap: unk
         ? xaAirRaMkMblkHc(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets)
         : xaAirRaMkMblkHca(i, bname, coldP, handlerP, params, minsts, succs, ecs, ceTargets, normSuccs)
     );
-    return xaBeX64MirBlocksLoop(blocks, al_wrap((i + 1n)), n, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, nogcFns, al_vec_ref(miRes, 2n), cons(mblk, blkAcc), (al_truthy(spP) ? spP : blkSp), (al_truthy(catchP) ? catchP : blkCatch), cspOff);
+    return xaBeX64MirBlocksLoop(blocks, al_wrap((i + 1n)), n, bmap, bpvids, vmap, vrepM, abnEdgesM, target, allCallerClobs, nogcFns, al_vec_ref(miRes, 2n), cons(mblk, blkAcc), (al_truthy(spP) ? spP : blkSp), (al_truthy(catchP) ? catchP : blkCatch), cspOff, fnLay);
   }
 }
 
@@ -4460,7 +4499,7 @@ export function xaBeX64BuildMirNogc(airFn: unknown, target: unknown, nogcFns: un
       ? 0n
       : 4096n
   );
-  const bres = xaBeX64MirBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, mirVrepM, abnEdgesM, target, allCallerClobs, nogcFns, null, null, null, null, cspOff);
+  const bres = xaBeX64MirBlocksLoop(blocks, 0n, nblks, bmap, bpvids, vmap, mirVrepM, abnEdgesM, target, allCallerClobs, nogcFns, null, null, null, null, cspOff, xaAirIntFnLayout(airFn, target));
   return [
     xaAirRaMkMfn(
       xaAirFnName(airFn),
@@ -4480,5 +4519,50 @@ export function xaBeX64BuildMirNogc(airFn: unknown, target: unknown, nogcFns: un
 /** Build MIR for a single function without assuming anything about direct callees. */
 export function xaBeX64BuildMir(airFn: unknown, target: unknown): unknown {
   return xaBeX64BuildMirNogc(airFn, target, null);
+}
+
+/**
+ * Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
+ * context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
+ */
+export function xaBeX64LowerFmaOp(ins: unknown, opstr: unknown, ctx: unknown, st: unknown): unknown {
+  const args = xaAirInstArgs(ins);
+  const d0 = head(xaAirInstDsts(ins));
+  const d0Xloc = xaBeX64VregLoc(xaAirVDstName(d0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
+  if (al_equal(opstr, "l.fmsub")) {
+    return xaBeX64EmitFmsub(
+      d0Xloc,
+      xaAirVDstType(d0),
+      nth(0n, args),
+      nth(1n, args),
+      nth(2n, args),
+      al_at(ctx, 2n),
+      al_at(ctx, 3n),
+      al_at(ctx, 4n),
+      al_at(ctx, 1n),
+      st
+    );
+  } else {
+    return xaBeX64EmitFma(
+      d0Xloc,
+      xaAirVDstType(d0),
+      nth(0n, args),
+      nth(1n, args),
+      nth(2n, args),
+      al_at(ctx, 2n),
+      al_at(ctx, 3n),
+      al_at(ctx, 4n),
+      al_at(ctx, 1n),
+      st
+    );
+  }
+}
+
+/**
+ * Text of the `(rt-air-v1 ...)` section appended to an x86-64 MIR dump of the AIR-L module `lmod` (Section 8.2): the
+ * linked runtime routines, code stubs, roots and code-pointer data words. The stub appends nothing ("").
+ */
+export function xaBeX64MirDumpRtAir(lmod: unknown): unknown {
+  return "";
 }
 

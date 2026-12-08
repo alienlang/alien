@@ -1,0 +1,8 @@
+;;; tools/ir_verify/xa_irv_a64_csp.aln -- AArch64 cold-safepoint evidence checks (W13-A shard; W13-0 stub).
+;;; Track W13-A replaces the stub with the A-CSP-0..6 rules of Section 5.5 of docs/AIR-PARETO-W13-DESIGN.md: the
+;;; `csp-v1` evidence parser, per-path range tiling, the lowering-pattern table, AIR-L liveness and provenance.
+
+;; Check one verified AArch64 MIR entry `fent` (instruction vector `imap`, liveness CFG `cfg` or nil) against the cold
+;; safepoint rules, given the dump's AIR-L module `lmod`: (values ok msg). The stub accepts every entry.
+(def xav-a64-csp-check ((fent list) imap cfg lmod) -> (values bool str)
+  (values t "OK"))

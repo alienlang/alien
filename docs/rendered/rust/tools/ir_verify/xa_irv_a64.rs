@@ -4801,15 +4801,16 @@ fn xav_a64_dup_entry_err(fents: Val, seen: XaiStrSet, s_mode_p: bool) -> Option<
 
 /// Verify one AArch64 MIR function entry `(fn-lbl n-gc tot-bytes noguard insts [jtbls])`.
 pub fn xav_a64_verify_fn(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool) -> (bool, String, i64) {
-    xav_a64_verify_fn_cfg(fent, fn_entries, strict_p, None)
+    xav_a64_verify_fn_cfg(fent, fn_entries, strict_p, None, None)
 }
 
 /// xav-a64-verify-fn with the function's liveness CFG `cfg` (xav-a64-x9-cfg, nil when absent): a CFG that exists already
 /// passed the operand pre-check over the same instruction vector, so its vector, blocks and label maps are reused.
+/// A verified body is then handed to the W13 cold-safepoint and Tier-2 shards with the dump's AIR-L module `lmod`.
 // local
-fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, cfg: Val) -> (bool, String, i64) {
+fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, cfg: Val, lmod: Val) -> (bool, String, i64) {
     let flen = xav_list_len(fent);
-    if (!(((flen == 5) || (flen == 6)) &&
+    if (!(((flen == 5) || (flen == 6) || ((flen == 7) && al_truthy(&(xav_mir_ev_elem_p(nth(6, fent)))))) &&
         stringp(nth(0, fent)) &&
         al_truthy(&(fixnump(nth(1, fent)))) &&
         al_truthy(&(fixnump(nth(2, fent)))) &&
@@ -4818,7 +4819,7 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
     } else {
         let fn_name = nth(0, fent);
         let insts = nth(4, fent);
-        let jtbls = (if (flen == 6) { nth(5, fent) } else { None });
+        let jtbls = (if (flen >= 6) { nth(5, fent) } else { None });
         let n = xav_list_len(insts);
         if (n <= 0) {
             (None, concat(fn_name, ": empty or dotted AArch64 instruction list"), 0)
@@ -4850,7 +4851,9 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
                         xav_a64_entry_st()
                     });
                     let (ok, msg) = xav_a64_wl_loop(vec![0], in_map, bmap, imap, l2b, llbls, jtbl_m, fn_entries, strict_p, fn_name, 0, al_wrap((256 + al_wrap((nb * 32)))));
-                    (ok, msg, n)
+                    let (ok1, msg1) = (if al_truthy(&(ok)) { xav_a64_csp_check(fent, imap, cfg, lmod) } else { (ok, msg) });
+                    let (ok2, msg2) = (if al_truthy(&(ok1)) { xav_a64_tier2_check(fent, imap, cfg, lmod) } else { (ok1, msg1) });
+                    (ok2, msg2, n)
                 }
             }
         }
@@ -4862,7 +4865,7 @@ fn xav_a64_verify_fn_cfg(fent: Vec<Val>, fn_entries: XaiStrSet, strict_p: bool, 
 /// record (`roots` value its diagnostic) is rejected once its body verifies. `cfgm` maps each function to its liveness
 /// CFG (xav-a64-env-cfgs) for xav-a64-verify-fn-cfg.
 // local
-fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, roots: HashMap<Val, Val>, cfgm: HashMap<Val, Val>, nf: i64, ni: i64) -> (bool, String, i64, i64) {
+fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, roots: HashMap<Val, Val>, cfgm: HashMap<Val, Val>, nf: i64, ni: i64, lmod: Val) -> (bool, String, i64, i64) {
     if fents.is_none() {
         (true, "OK", nf, ni)
     } else {
@@ -4870,7 +4873,7 @@ fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, ro
     al_map_get_or(cfgm, nth(0, head(fents)), None)
 } else {
     None
-});
+}, lmod);
         if (!al_truthy(&(ok))) {
             (None, msg, nf, ni)
         } else if ((roots.len() > 0) && stringp(al_map_get_or(roots, nth(0, head(fents)), None))) {
@@ -4880,20 +4883,21 @@ fn xav_a64_verify_fns_loop(fents: Val, fn_entries: XaiStrSet, strict_p: bool, ro
             let rv = roots.get(fn_);
             (None, (if al_truthy(&(xav_env_ext_entry_p(fn_))) { concat(fn_, ": externally callable entry reads x9 as its closure environment on entry;", " another unit can enter it without a verified environment") } else { (if al_eq(rv, sym("wp-top")) { concat(fn_, ": top-level function reads x9 as its closure environment on entry;", " the host enters it through its static closure record") } else { concat(fn_, ": root entrypoint reads x9 as its closure environment on entry, but no", " verified caller in this dump passes it one (no function that does not read x9 itself reaches it", " through direct transfers or entry addresses)") }) }), nf, ni)
         } else {
-            xav_a64_verify_fns_loop(tail(fents), fn_entries, strict_p, roots, cfgm, al_wrap((nf + 1)), al_wrap((ni + cnt)))
+            xav_a64_verify_fns_loop(tail(fents), fn_entries, strict_p, roots, cfgm, al_wrap((nf + 1)), al_wrap((ni + cnt)), lmod)
         }
     }
 }
 
-/// Verify a `(xa-air-a64-mir-dump <mode> <air-h> <air-l> <mir-fns>)` S-expression form.
+/// Verify a `(xa-air-a64-mir-dump[-v2] <mode> <air-h> <air-l> <mir-fns>)` form (`-v2` entries carry their evidence).
 pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i64, i64, i64) {
-    if (!(pairp(form) &&
-        (xav_list_len(form) == 5) &&
-        (xav_air_id(head(form)) == "xa-air-a64-mir-dump") &&
+    if (!(pairp(xav_mir_dump_root_of(form, "a64")) &&
+        al_truthy(&(xav_mir_dump_len_ok_p(xav_mir_dump_root_of(form, "a64"), form))) &&
         stringp(nth(1, form)))) {
         (None, "malformed xa-air-a64-mir-dump root form", 0, 0, 0)
     } else if ((nth(2, form)).is_none() && (nth(3, form)).is_none() && (nth(4, form)).is_none()) {
         (None, "empty xa-air-a64-mir-dump (no AIR or AArch64 MIR input)", 0, 0, 0)
+    } else if (!(xav_mir_dump_form_ev_err(form, "a64")).is_none()) {
+        (None, concat("[", nth(1, form), " A64-MIR] ", (xav_mir_dump_form_ev_err(form, "a64")).to_string()), 0, 0, 0)
     } else {
         let mode = nth(1, form);
         let hmod = nth(2, form);
@@ -4943,7 +4947,7 @@ pub fn xav_a64_verify_form_rt(form: Val, rt_tbls: Vec<Val>) -> (bool, String, i6
     }),
     HashMap::new(),
     cfgs
-), 0, 0);
+), 0, 0, lmod);
                     if (!al_truthy(&(ok_m))) {
                         (None, concat("[", mode, " A64-MIR] ", msg_m), al_wrap((nf_h + nf_l)), mf, mi)
                     } else {
@@ -4982,7 +4986,7 @@ pub fn xav_a64_verify_air_file_rt(air_path: String, rt_tbls: Vec<Val>) -> (bool,
                     (None, concat("empty AIR file: ", air_path), 0, 0, 0)
                 } else if (!tail(forms).is_none()) {
                     (None, concat("unexpected top-level forms after the AIR dump in ", air_path), 0, 0, 0)
-                } else if (pairp(head(forms)) && (xav_air_id(head(head(forms))) == "xa-air-a64-mir-dump")) {
+                } else if pairp(xav_mir_dump_root_of(head(forms), "a64")) {
                     xav_a64_verify_form_rt(head(forms), rt_tbls)
                 } else {
                     xav_verify_air_forms_rt(forms, rt_tbls, air_path)

@@ -746,7 +746,10 @@ func xaAcrFrontOpts(forms any, o2P any, preemptP any, jitMsg any, capsStr any, c
 		cmod0 := func() any { if alTruthy(preemptP) { return xaCmodWithAcrPreempt(cmod01) }; return cmod01 }()
 		topFn := xaAirPickTopFn(xaCmodXcmfuns(cmod0), 0)
 		nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
-		parP := ((xaCmodSandboxP(cmod0) == nil) && (xaCmodCaps(cmod0) == nil) && (nF0 >= 160))
+		parP := ((xaCmodSandboxP(cmod0) == nil) &&
+			(xaCmodCaps(cmod0) == nil) &&
+			(nF0 >= 160) &&
+			(xaAirWproofModuleProposalsP(cmod0) == nil))
 		lw := xaAcrCFrontLower(cmod0, topFn, xaAirBuildFnLblMap(cmod0, topFn), parP)
 		cmod0b := nth(1, lw)
 		lmod := nth(3, lw)

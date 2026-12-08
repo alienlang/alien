@@ -272,8 +272,9 @@
       (fx>= (string-find out-s "Unknown --call function" 0) 0)))
 
 ;; Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
-(def xal-compile-one-xao-exec ((cmd xal-StrList) (tmp-xao1 str) (verify-ir bool)) (!io !fs !exec)
-  (let* ((tail (append (list "--raw" "--out" tmp-xao1) (if verify-ir (list "--" "--verify-ir") nil)))
+;; `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
+(def xal-compile-one-xao-exec ((cmd xal-StrList) (tmp-xao1 str) (dd xal-StrList)) (!io !fs !exec)
+  (let* ((tail (append (list "--raw" "--out" tmp-xao1) (if (null dd) nil (cons "--" dd))))
          (x6-cmd (xal-xao6-cmd cmd)))
     (if (null x6-cmd)
       (sys-exec (append cmd tail) "")
@@ -291,10 +292,10 @@
 (def xal-compile-one-xao-nt ((cmd xal-StrList) (out-xao2 str) (label str) (cache-dir str) (tag str) (key str) (ts str)) (!io !fs !exec)
   (xal-compile-one-xao-mode cmd out-xao2 label cache-dir tag key ts nil))
 
-;; Compile and authenticate a cache object under the job's explicit verification mode.
-(def- xal-compile-one-xao-mode ((cmd xal-StrList) (out-xao2 str) (label str) (cache-dir str) (tag str) (key str) (ts str) (verify-ir bool)) (!io !fs !exec)
+;; Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`).
+(def- xal-compile-one-xao-mode ((cmd xal-StrList) (out-xao2 str) (label str) (cache-dir str) (tag str) (key str) (ts str) (dd xal-StrList)) (!io !fs !exec)
   (let* ((tmp-xao1 (xal-path-join cache-dir (cat ".tmp_x1_" tag "_" ts ".xao")))
-         (res (xal-compile-one-xao-exec cmd tmp-xao1 verify-ir))
+         (res (xal-compile-one-xao-exec cmd tmp-xao1 dd))
          (rc (car res))
          (out-s (cadr res))
          (err-s (nth 2 res)))
@@ -435,18 +436,25 @@
                      ((xal-atomic-write-auth-ts secret txt out 420 (cat "xme" (str idx)) ts) nil)
                      (t (cat "Failed writing macro expansion for " src-path)))))))))))))
 
-;; Encode verification in the compiler build mode used by both cache keys and worker jobs.
-(def xal-compiler-build-mode ((tc-mode str) (verify-ir bool)) -> str
-  (if verify-ir (cat tc-mode "+verify-ir") tc-mode))
+;; Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+;; `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+(def xal-compiler-build-mode ((tc-mode str) (verify-ir bool) (fpc str)) -> str
+  (let ((m (if verify-ir (cat tc-mode "+verify-ir") tc-mode)))
+    (if (equal fpc "fast") (cat m "+fp-contract=fast") m)))
 
 ;; Detect the verification suffix in an internally constructed compiler build mode.
 (def xal-verify-ir-mode-p ((mode str)) -> bool
   (fx>= (string-find mode "+verify-ir" 0) 0))
 
-;; Recover the typecheck mode from an internally constructed compiler build mode.
+;; Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode.
 (def- xal-build-tc-mode ((mode str)) -> str
-  (let ((i (string-find mode "+verify-ir" 0)))
+  (let ((i (string-find mode "+" 0)))
     (if (fx< i 0) mode (sub mode 0 i))))
+
+;; Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+(def- xal-build-dd-flags ((mode str)) -> xal-StrList
+  (append (if (xal-verify-ir-mode-p mode) (list "--verify-ir") nil)
+          (if (fx>= (string-find mode "+fp-contract=fast" 0) 0) (list "--fp-contract=fast") nil)))
 
 ;; Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 (def xal-exec-compile-job-xao-nt ((job vec) (ts str)) (!io !fs !exec)
@@ -458,7 +466,7 @@
             (label (at job 3))
             (cdir (at job 4)))
         (xal-compile-one-xao-mode (list comp "--call" call-fn) out-xao2 label cdir label (at job 7) ts
-          (vec-get-or job 8 nil)))
+          (if (vec-get-or job 8 nil) (list "--verify-ir") nil)))
       (let* ((src-path (at job 2))
              (obj-id (at job 3))
              (meta (at job 4))
@@ -496,7 +504,7 @@
                      cdir
                      tag
                      (at job 7)
-                     ts (xal-verify-ir-mode-p mode))))
+                     ts (xal-build-dd-flags mode))))
               (sys-unlink ext-tmp)
               (sys-unlink src-tmp)
               err)))))))
@@ -1559,11 +1567,13 @@
                (xal-xif-parse-loop text nxt n t nil metas sigs)))
             (t (values nil "Unknown interface line"))))))))
 
-;; Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+;; Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+;; W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 (def xal-xif-parse ((text str))
-  (if (not (string-eq-at text 0 "XIF1\n"))
-    (values nil "Invalid interface header")
-    (xal-xif-parse-loop text 5 (len text) nil nil nil nil)))
+  (cond
+    ((not (string-eq-at text 0 "XIF1\n")) (values nil "Invalid interface header"))
+    ((not (xa-xao-abi-entry-check text)) (values nil "Invalid interface abi-entry record"))
+    (t (xal-xif-parse-loop text 5 (len text) nil nil nil nil))))
 
 ;; Compute the content-addressed cache filename ('xif_<hash>.xif') for a unit's interface file.
 (def xal-xif-path ((cache-dir str) (comp-key str) (h16 str)) -> str

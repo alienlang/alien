@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 157 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 172 fns, 0 structs | 32 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -84,6 +84,7 @@ func alAt(v any, i int64) any {
 		return nil
 	}
 }
+func alVecRef(v any, i int64) any { return alAt(v, i) }
 func alLen(v any) int64 {
 	switch x := v.(type) {
 	case string:
@@ -2708,8 +2709,12 @@ func xaAirOptHlMergeLoop(resVec any, idx any, n any, accRev any) any {
 	}
 }
 
-// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
-func xaAirOptHlFns(fns any, dataKinds any) any {
+// Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
+// module-wide W13-C certifier runs first, before any split.
+func xaAirOptHlFns(fns0 any, dataKinds0 any) any {
+	wcr := xaAirWproofCertifyFns(fns0, dataKinds0)
+	fns := alHead(wcr)
+	dataKinds := alTail(wcr)
 	n := xaListLen(fns)
 	if (n >= 24) {
 		nw := 8
@@ -3232,7 +3237,7 @@ func xaDumpAirMirFnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, facts a
 				alStr(totBytes),
 				func() any { if alTruthy(noguardP) { return " t\n" }; return " nil\n" }(),
 				xaIrSexpList(ninsts),
-				xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n"),
+				xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), xaBeX64Tier2DumpEv(afn, ninsts), ")\n"),
 			)
 			return xaDumpAirMirFnsLoop(
 				alTail(funcs),
@@ -3290,7 +3295,13 @@ func xaDumpAirMirSexpCore(forms any, m4bP any, o2 any) any {
 			return "\"air\""
 		}
 	}()
-	return xaCat5(xaCat4("(xa-air-mir-dump ", modeStr, "\n", sh), "\n", sl, "\n", alCat(smir, ")\n"))
+	return xaCat5(
+		xaCat5("(", xaBeX64MirDumpRoot(), " ", modeStr, alCat("\n", sh)),
+		"\n",
+		sl,
+		"\n",
+		xaCat3(smir, xaBeX64MirDumpRtAir(lmod), ")\n"),
+	)
 }
 
 // Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
@@ -3379,7 +3390,7 @@ func xaDumpAirA64FnsLoop(funcs any, fnLblMap any, dataMap any, cmod any, target 
 				alStr(totBytes),
 				func() any { if alTruthy(noguardP) { return " t\n" }; return " nil\n" }(),
 				xaDumpAirA64Insts(irList),
-				xaCat3(" ", xaDumpAirMirJtblsSexp(jtbls), ")\n"),
+				xaCat4(" ", xaDumpAirMirJtblsSexp(jtbls), xaBeA64MirDumpEv(afn, irList), ")\n"),
 			)
 			return xaDumpAirA64FnsLoop(
 				alTail(funcs),
@@ -3424,7 +3435,13 @@ func xaDumpAirA64MirSexpCore(forms any, o2 any) any {
 		alCons("(\n", nil),
 	)
 	modeStr := func() any { if alTruthy(o2) { return "\"a64-o2\"" }; return "\"a64\"" }()
-	return xaCat5(xaCat4("(xa-air-a64-mir-dump ", modeStr, "\n", sh), "\n", sl, "\n", alCat(smir, ")\n"))
+	return xaCat5(
+		xaCat5("(", xaBeA64MirDumpRoot(), " ", modeStr, alCat("\n", sh)),
+		"\n",
+		sl,
+		"\n",
+		alCat(smir, ")\n"),
+	)
 }
 
 // Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
@@ -3476,8 +3493,423 @@ func xaDumpAirA64SMirTo(sForms any, outPath any) any {
 		nil,
 		alCons("(\n", nil),
 	)
-	src := xaCat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n")
+	src := xaCat3(xaBeA64MirDumpHead("a64-alien-s", nil, lmod), smir, ")\n")
 	_ = writeFile(outPath, src)
 	return "OK"
+}
+
+// AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
+// selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
+func xaW13StSrc(variant any) any {
+	return alCat("(air-module w13st (attrs privileged)\n", "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n", "    (attrs (effects read write) noguard", xaW13StFnAttrs(variant), ")\n", "    (block b0 ((p ptr) (h i64) (x f32))\n", "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n", "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n", "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n", func() any { if (variant == 3) { return "      (= (d (vec i32 4)) (v.sdot acc a b))\n" }; return "      (= (d (vec i32 4)) (v.sdot acc a a))\n" }(), "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n", "      (= (n (vec i16 8)) (v.f16.narrow w w))\n", "      (v.store (type (vec i32 4)) p (i 48) d)\n", "      (v.store (type (vec i16 8)) p (i 64) n)\n", "      (= (s f32) (l.f16.widen h))\n", "      (= (r i64) (l.f16.narrow s)", xaW13StRetLine(variant), ")\n", "      (ret r))))\n")
+}
+
+// Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
+// 8: `wproof-body`), else none.
+func xaW13StFnAttrs(variant any) any {
+	if (variant == 2) {
+		return " h-final"
+	} else if (variant == 6) {
+		return " (h-final)"
+	} else if (variant == 7) {
+		return " fpre"
+	} else if (variant == 8) {
+		return " wproof-body"
+	} else {
+		return ""
+	}
+}
+
+// Reserved trailing clause on the `l.f16.narrow` line (1: `(abi ...)`, 4: `(attr wproof (1))`, 5: `(attr fma3 t)`).
+func xaW13StRetLine(variant any) any {
+	if (variant == 1) {
+		return " (abi (raw-mv))"
+	} else if (variant == 4) {
+		return " (attr wproof (1))"
+	} else if (variant == 5) {
+		return " (attr fma3 t)"
+	} else {
+		return ""
+	}
+}
+
+// Failing labels of the reserved-input fixtures `cases` (`(variant needle label)`) that parse or miss `needle`.
+func xaW13StRejectChecks(cases any, bad any) any {
+	if (cases == nil) {
+		return bad
+	} else {
+		c := alHead(cases)
+		p := xaAirParseStr(xaW13StSrc(nth(0, c)))
+		return xaW13StRejectChecks(
+			alTail(cases),
+			func() any { if (alTruthy(xaAirErrP(p)) && alTruthy(xaW13StHasP(alStr(alTail(p)), nth(1, c)))) { return bad }; return alCons(nth(2, c), bad) }(),
+		)
+	}
+}
+
+// Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+func xaW13StAirChecks(bad any) any {
+	ops := []any{
+		alCons("v.sdot", 3),
+		alCons("v.f16.widen", 2),
+		alCons("v.f16.narrow", 2),
+		alCons("l.f16.widen", 1),
+		alCons("l.f16.narrow", 1),
+	}
+	b0 := func() any { if alTruthy(xaW13StOpsOkP(ops)) { return bad }; return alCons(alSym("op-table"), bad) }()
+	good := []any{
+		[]any{"len-lin", 3},
+		[]any{"len-lin", -4, []any{2, "n"}, []any{1, "m"}},
+		[]any{"shape", "pt"},
+	}
+	badf := []any{
+		[]any{"len-lin", -1},
+		[]any{"len-lin", 1099511627776},
+		[]any{"len-lin", 0, []any{0, "n"}},
+		[]any{"len-lin", 0, []any{1, "a"}, []any{1, "b"}, []any{1, "c"}, []any{1, "d"}, []any{1, "e"}},
+		[]any{"shape", ""},
+	}
+	b1 := func() any { if (alTruthy(xaW13StAllP(good, true)) && alTruthy(xaW13StAllP(badf, nil))) { return b0 }; return alCons(alSym("fact-schema"), b0) }()
+	b2 := func() any {
+		if (alTruthy(xaAirFactDynP([]any{"shape", "pt"})) &&
+			(!(alTruthy(xaAirFactDynP([]any{"len-lin", 3})))) &&
+			alTruthy(xaAirFactPeerP([]any{"len-lin", 0, []any{1, "n"}})) &&
+			(!(alTruthy(xaAirFactPeerP([]any{"len-lin", 3}))))) {
+			return b1
+		} else {
+			return alCons(alSym("fact-dyn-peer"), b1)
+		}
+	}()
+	p0 := xaAirParseStr(xaW13StSrc(0))
+	b3 := func() any { if (alTruthy(alHead(p0)) && alTruthy(alHead(xaAirVerifyModOpts(alTail(p0), true)))) { return b2 }; return alCons(alSym("clean-fixture"), b2) }()
+	b5 := xaW13StRejectChecks(
+		[]any{
+			[]any{1, "reserved (abi ...) clause", alSym("abi-clause")},
+			[]any{2, "reserved (h-final ...) clause", alSym("h-final")},
+			[]any{4, "reserved attr key wproof", alSym("attr-wproof")},
+			[]any{5, "reserved attr key fma3", alSym("attr-fma3")},
+			[]any{6, "reserved (h-final ...) clause", alSym("h-final-list")},
+			[]any{7, "reserved (fpre ...) clause", alSym("fpre-atom")},
+			[]any{8, "reserved (wproof-body ...) clause", alSym("wproof-body-atom")},
+		},
+		b3,
+	)
+	p3 := xaAirParseStr(xaW13StSrc(3))
+	if (alTruthy(alHead(p3)) && (!(alTruthy(alHead(xaAirVerifyModOpts(alTail(p3), true)))))) {
+		return b5
+	} else {
+		return alCons(alSym("sdot-typing"), b5)
+	}
+}
+
+// True when every reserved op of `ops` has its op-table arity.
+func xaW13StOpsOkP(ops any) any {
+	if (ops == nil) {
+		return true
+	} else if alTruthy(func() any {
+		oi := xaAirOpInfo(alHead(alHead(ops)))
+		return (pairp(oi) && alEqual(nth(2, oi), alTail(alHead(ops))))
+	}()) {
+		return xaW13StOpsOkP(alTail(ops))
+	} else {
+		return nil
+	}
+}
+
+// True when every fact of `fs` has validity `want`.
+func xaW13StAllP(fs any, want any) any {
+	if (fs == nil) {
+		return true
+	} else if alEq((!(xaAirFactValidP(alHead(fs)) == nil)), want) {
+		return xaW13StAllP(alTail(fs), want)
+	} else {
+		return nil
+	}
+}
+
+// True when `s` contains `needle`.
+func xaW13StHasP(s string, needle string) bool {
+	return (stringFind(s, needle, 0) >= 0)
+}
+
+// True when thunk `f` raises an error whose text contains `needle` (the fail-closed backend and encoder stubs).
+// !caps: (!try)
+func xaW13StRaisesP(f any, needle string) any {
+	r := xaTry(f)
+	return alAnd(
+		(!(alEq(alAt(r, 0), alSym("ok")))),
+		func() any {
+			return xaW13StHasP(alStr(alAt(r, 1)), needle)
+		},
+	)
+}
+
+// Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+// !caps: (!io !try)
+func xaW13StBeChecks(bad any) any {
+	lmod := alTail(xaAirParseStr(xaW13StSrc(0)))
+	b0 := func() any {
+		if alTruthy(xaW13StRaisesP(
+			func() any {
+				return xaBeX64CompileModOpts(lmod, map[any]any{}, xaCmodNew(), nil, true)
+			},
+			"Unsupported AIR-L instruction",
+		)) {
+			return bad
+		} else {
+			return alCons(alSym("x64-reject"), bad)
+		}
+	}()
+	b1 := func() any {
+		if alTruthy(xaW13StRaisesP(
+			func() any {
+				return xaBeA64CompileModOpts(lmod, map[any]any{}, xaCmodNew(), nil, true)
+			},
+			"Unsupported AIR-L instruction",
+		)) {
+			return b0
+		} else {
+			return alCons(alSym("a64-reject"), b0)
+		}
+	}()
+	b2 := func() any {
+		if (alEqual(xaOpId("vfnmadd231sd-xxx"), 215) &&
+			alEqual(xaOpId("pmaddwd-xx"), 217) &&
+			alEqual(xaOpId("shufps-xxi"), 221) &&
+			alEqual(xaOpId("cmpps-xxi"), 223) &&
+			alEqual(xaOpId("vcvtps2ph-xxi"), 226)) {
+			return b1
+		} else {
+			return alCons(alSym("mir-names"), b1)
+		}
+	}()
+	b3 := func() any {
+		if (alTruthy(xaW13StRaisesP(
+				func() any {
+					return xaInstSize([]any{217, 0, 1}, 0)
+				},
+				"reserved for W13-D",
+			)) &&
+			alTruthy(xaW13StRaisesP(
+				func() any {
+					return xaEncInstRaw([]any{226, 0, 1, 0}, 0, map[any]any{}, nil)
+				},
+				"reserved for W13-D",
+			)) &&
+			alTruthy(xaW13StRaisesP(
+				func() any {
+					return xaGasInst([]any{215, 0, 1, 2})
+				},
+				"reserved for W13-D",
+			))) {
+			return b2
+		} else {
+			return alCons(alSym("mir-reject"), b2)
+		}
+	}()
+	return xaW13StHookChecks(xaW13StLayoutChecks(b3))
+}
+
+// Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
+func xaW13StLayoutChecks(bad any) any {
+	a64 := xaAirRaTargetA64()
+	x64 := xaAirRaTargetX64()
+	reps := []any{
+		"val",
+		"f64",
+		"i64",
+		"simd",
+		"f64",
+		"f64",
+		"f64",
+		"f64",
+		"f64",
+		"f64",
+		"simd",
+		"f64",
+		"val",
+		"val",
+		"val",
+		"val",
+		"val",
+		"val",
+		"val",
+	}
+	la := xaAirIntArgLayout(a64, alSym("legacy"), reps, []any{"val", "f64", "i64"})
+	lx := xaAirIntArgLayout(
+		x64,
+		alSym("raw-f64-v2"),
+		reps,
+		[]any{"val", "val", "val", "val", "val", "f64"},
+	)
+	ok := alAnd(
+		alEqual(xaAirIntArgSlot(la, 0), []any{alSym("gpr"), 0}),
+		func() any {
+			return alAnd(
+				alEqual(xaAirIntArgSlot(la, 1), []any{alSym("fp"), "d0"}),
+				func() any {
+					return alAnd(
+						alEqual(xaAirIntArgSlot(la, 3), []any{alSym("fp"), "d1"}),
+						func() any {
+							return alAnd(
+								alEqual(xaAirIntArgSlot(la, 9), []any{alSym("fp"), "d7"}),
+								func() any {
+									return alAnd(
+										alEqual(xaAirIntArgSlot(la, 10), []any{alSym("extra"), 0, alSym("simd")}),
+										func() any {
+											return alAnd(
+												alEqual(xaAirIntArgSlot(la, 11), []any{alSym("extra"), 2, alSym("fp")}),
+												func() any {
+													return alAnd(
+														alEqual(xaAirIntArgSlot(la, 17), []any{alSym("gpr"), 7}),
+														func() any {
+															return alAnd(
+																alEqual(xaAirIntArgSlot(la, 18), []any{alSym("extra"), 3, alSym("gpr")}),
+																func() any {
+																	return alAnd(
+																		alEqual(xaAirIntArgSlot(lx, 16), []any{alSym("extra"), 3, alSym("gpr")}),
+																		func() any {
+																			return alAnd(
+																				alEqual(xaAirIntArgSlot(lx, 18), []any{alSym("extra"), 5, alSym("gpr")}),
+																				func() any {
+																					return alAnd(
+																						alEqual(xaAirIntRetSlot(la, 1), []any{alSym("fp"), "d0"}),
+																						func() any {
+																							return alAnd(
+																								alEqual(xaAirIntRetSlot(la, 2), []any{alSym("gpr"), "x1"}),
+																								func() any {
+																									return alAnd(
+																										alEqual(xaAirIntRetSlot(lx, 4), []any{alSym("mv-root"), 0}),
+																										func() any {
+																											return alAnd(
+																												alEqual(xaAirIntRetSlot(lx, 5), []any{alSym("fp"), "xmm0"}),
+																												func() any {
+																													return alAnd(
+																														xaAirIntFpArgRegP(nil, 7),
+																														func() any {
+																															return alAnd(
+																																(!(alTruthy(xaAirIntFpArgRegP(nil, 8)))),
+																																func() any {
+																																	return alAnd(
+																																		xaAirIntFpArgRegP(la, 7),
+																																		func() any {
+																																			return ((!(alTruthy(xaAirIntFpRetRegP(la, 8)))) && (xaAirIntCallLayout(nil, a64) == nil))
+																																		},
+																																	)
+																																},
+																															)
+																														},
+																													)
+																												},
+																											)
+																										},
+																									)
+																								},
+																							)
+																						},
+																					)
+																				},
+																			)
+																		},
+																	)
+																},
+															)
+														},
+													)
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+	if alTruthy(ok) {
+		return bad
+	} else {
+		return alCons(alSym("legacy-layout"), bad)
+	}
+}
+
+// Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
+// slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+// !caps: (!io !try)
+func xaW13StHookChecks(bad any) any {
+	a64 := xaAirRaTargetA64()
+	fn := alHead(xaAirModFuncs(alTail(xaAirParseStr(xaW13StSrc(0)))))
+	fl := xaAirIntFnLayout(fn, a64)
+	w7 := xaAirIntArgLayout(
+		xaAirRaTargetWin64(),
+		alSym("legacy"),
+		[]any{"f64", "f64", "f64", "f64", "f64", "f64", "f64"},
+		nil,
+	)
+	fr26 := xaAirListToVec(alCons(alSym("x64-frame"), xaW13StNils(25, nil)))
+	frs := xaBeX64FrWithScratch(fr26, xaAirRaTargetX64())
+	ok := (alEqual(xaAirIntArgSlot(fl, 0), []any{alSym("gpr"), 0}) &&
+		alEqual(xaAirIntArgSlot(fl, 2), []any{alSym("fp"), "d0"}) &&
+		alEqual(xaAirIntRetSlot(fl, 0), []any{alSym("gpr"), "x0"}) &&
+		(xaAirIntFnLayout(fn, nil) == nil) &&
+		alEq(xaAirIntTermLayout(nil, "ret", fl, a64), fl) &&
+		(xaAirIntTermLayout(nil, "tailcall.rt", fl, a64) == nil) &&
+		alEqual(xaAirIntArgSlot(w7, 5), []any{alSym("fp"), "xmm5"}) &&
+		alEqual(xaAirIntArgSlot(w7, 6), []any{alSym("extra"), 0, alSym("fp")}) &&
+		(xaBeX64FrTier2OutBytes(fr26) == 0) &&
+		(alLen(frs) == 29) &&
+		(alVecRef(frs, 27) == 0) &&
+		(xaBeA64FrTier2OutBytes(fr26) == 0) &&
+		alEqual(xaCmodFpContractKey(xaXaoCmodFpContract(xaCmodNew())), "") &&
+		alEqual(xaNthSafe(11, xaXaoCflagsPut11([]any{1, 2}, 0, "fp-contract=fast", nil)), "fp-contract=fast") &&
+		alEqual(xaXaoAbiDescEmit(nil, nil, true, "obj"), "obj") &&
+		alEqual(xaXaoAbiEntryStaleRebuild([]any{1, 2}), []any{1, 2}))
+	return xaW13StCflagsChecks(func() any { if alTruthy(ok) { return bad }; return alCons(alSym("hook-plumbing"), bad) }())
+}
+
+// Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
+// strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+func xaW13StCflagsChecks(bad any) any {
+	fk := "fp-contract=fast"
+	cf := xaXaoCflagsPut11(nil, 0, fk, nil)
+	mf := xaCmodSetCflags(xaCmodNew(), cf)
+	ok := (alEqual(xaCmodFpContractKey(xaScanRecordDeclaredRetcnt("f", true, alSym("f64"), mf)), fk) &&
+		alEqual(xaCmodFpContractKey(xaScanRecordPendingContract("f", []any{nil, nil}, mf)), fk) &&
+		alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, true, nil))), fk) &&
+		alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithTc(cf, nil, true))), fk) &&
+		alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsWithMt(cf, []any{nil}))), fk) &&
+		alEqual(xaCmodFpContractKey(xaCmodSetCflags(mf, xaCflagsDropStrict(cf))), fk) &&
+		alEqual(xaCmodFpContractKey(xaCmodWithAcrPreempt(mf)), fk) &&
+		(xaListLen(xaCflagsWithTc(nil, true, nil)) == 7) &&
+		(xaListLen(xaCflagsDropStrict([]any{1, 2})) == 8))
+	if alTruthy(ok) {
+		return bad
+	} else {
+		return alCons(alSym("cflags-slot11"), bad)
+	}
+}
+
+// `acc` with `n` nil elements prepended.
+func xaW13StNils(n any, acc any) any {
+	if (n <= 0) {
+		return acc
+	} else {
+		return xaW13StNils(alWrap((n - 1)), alCons(nil, acc))
+	}
+}
+
+// W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
+// clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
+// reproduces today's conventions. Returns t or raises with the failing labels.
+// !caps: (!io !try)
+func xaW13ScaffoldSelftest() any {
+	bad := xaW13StBeChecks(xaW13StAirChecks(nil))
+	if (bad == nil) {
+		return true
+	} else {
+		panic(alCat("W13-0 scaffold selftest failed: ", formatSexp(reverse(bad))))
+	}
 }
 

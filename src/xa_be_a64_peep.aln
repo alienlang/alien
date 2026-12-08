@@ -518,7 +518,7 @@
 ;; Elide unused `x29`/`x30` prologue/epilogue in pure zero-call `no-tc`+`noguard`+non-counted+non-fp-get leaves;
 ;; returns `ir` unchanged whenever any call, trap, or `x29`/`x30`/`sp` use exists (preserving all user backtraces).
 (def xa-be-a64-elide-pure-leaf-frame (ir no-tc-p noguard-p counted-p has-fp)
-  (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (xa-be-a64-pure-leaf-scan ir 0))
+  (if (and no-tc-p noguard-p (not counted-p) (not has-fp) (not (xa-be-a64-tier2-in-p ir)) (xa-be-a64-pure-leaf-scan ir 0))
     (xa-be-a64-pure-leaf-strip ir nil)
     ir))
 

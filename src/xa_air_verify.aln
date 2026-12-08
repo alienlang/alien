@@ -1876,6 +1876,7 @@
        (xa-air-v-check-inst-typing-vec-b inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
       ((xa-air-v-typing-misc-op-p opstr)
        (xa-air-v-check-inst-typing-misc inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs))
+      ((xa-air-v-typing-w13-op-p opstr) (xa-air-v-check-inst-typing-w13 inst valtbl fn-name blk-name errs))
       ((or (equal opstr "l.tc.load") (equal opstr "l.tc.store"))
        (xa-air-v-check-tc-op opstr (xa-air-inst-args inst) (xa-air-inst-dsts inst) valtbl priv-p
          fn-name blk-name (xa-air-inst-src inst) errs))

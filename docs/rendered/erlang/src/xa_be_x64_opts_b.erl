@@ -484,6 +484,7 @@ xa_be_x64_trim_frame(IrList, Fr) ->
     TopUsed = xa_be_x64_fr_top_used(Fr),
     case (al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
         (xa_be_x64_fr_alloca_base(Fr) < 0) orelse
+        (xa_be_x64_fr_tier2_out_bytes(Fr) > 0) orelse
         (PosProf =:= nil orelse PosProf =:= []) orelse
         (TopUsed =:= nil orelse TopUsed =:= [])) of
         true -> IrList;
@@ -896,120 +897,123 @@ xa_be_x64_rcs_can_strip_frame_p(Xs, SeenPro) ->
         false ->
             Ins = al_car(Xs),
             Op = al_car(Ins),
-            case (Ins =:= [22, 4, 11]) of
-                true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
-                false -> case ((not al_truthy(SeenPro)) andalso
-                    (Ins =:= [18, 5]) andalso
-                    al_pairp(al_cdr(Xs)) andalso
-                    (al_nth(1, Xs) =:= [1, 5, 4]) andalso
-                    al_pairp(al_cdr(al_cdr(Xs))) andalso
-                    (al_nth(2, Xs) =:= [20, 0])) of
-                    true -> After3 = al_cdr(al_cdr(al_cdr(Xs))),
-                    case ((is_list(After3) andalso After3 =/= []) andalso
-                        (al_car(al_car(After3)) =:= 12) andalso
-                        (al_nth(1, al_car(After3)) =:= 4)) of
-                        true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(After3), true);
-                        false -> xa_be_x64_rcs_can_strip_frame_p(After3, true)
-                    end;
-                    false -> case (al_truthy(SeenPro) andalso
-                        (Ins =:= [1, 4, 5]) andalso
+            case ((not al_truthy(SeenPro)) andalso al_truthy(xa_be_x64_tier2_in_p(Xs))) of
+                true -> nil;
+                false -> case (Ins =:= [22, 4, 11]) of
+                    true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
+                    false -> case ((not al_truthy(SeenPro)) andalso
+                        (Ins =:= [18, 5]) andalso
                         al_pairp(al_cdr(Xs)) andalso
-                        (al_nth(1, Xs) =:= [19, 5])) of
-                        true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(al_cdr(Xs)), true);
-                        false -> U = xa_be_x64_lv_sc_rw_mask(Ins, 0),
-                        case ((Op =:= 0) orelse
-                            (Op =:= 5) orelse
-                            (Op =:= 6) orelse
-                            (Op =:= 7) orelse
-                            (Op =:= 8) orelse
-                            (Op =:= 21) orelse
-                            (Op =:= 51) orelse
-                            (Op =:= 191) orelse
-                            (Op =:= 52) orelse
-                            (Op =:= 54) orelse
-                            (Op =:= 55) orelse
-                            (Op =:= 68) orelse
-                            (Op =:= 75) orelse
-                            (Op =:= 186) orelse
-                            (Op =:= 82) orelse
-                            (Op =:= 83) orelse
-                            (Op =:= 85) orelse
-                            (Op =:= 86) orelse
-                            (Op =:= 87) orelse
-                            (Op =:= 88) orelse
-                            (Op =:= 89) orelse
-                            (Op =:= 90) orelse
-                            (Op =:= 91) orelse
-                            (Op =:= 94) orelse
-                            (Op =:= 99) orelse
-                            (Op =:= 100) orelse
-                            (Op =:= 101) orelse
-                            (Op =:= 102) orelse
-                            (Op =:= 116) orelse
-                            (Op =:= 117) orelse
-                            (Op =:= 118) orelse
-                            (Op =:= 119) orelse
-                            (Op =:= 152) orelse
-                            (Op =:= 168) orelse
-                            (Op =:= 179) orelse
-                            (Op =:= 180) orelse
-                            (Op =:= 181) orelse
-                            (Op =:= 184) orelse
-                            (Op =:= 185) orelse
-                            (Op =:= 192) orelse
-                            (Op =:= 193) orelse
-                            (Op =:= 194) orelse
-                            (Op =:= 195) orelse
-                            ((Op >= 198) andalso (Op =< 206)) orelse
-                            (Op =:= 208) orelse
-                            (Op =:= 209) orelse
-                            (Op =:= 212) orelse
-                            (Op =:= 213) orelse
-                            (Op =:= 214)) of
-                            true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
-                            false -> case ((Op =:= 57) orelse
-                                (Op =:= 58) orelse
-                                (Op =:= 63) orelse
-                                (Op =:= 64) orelse
-                                (Op =:= 65) orelse
-                                (Op =:= 66) orelse
-                                (Op =:= 67) orelse
-                                (Op =:= 80) orelse
-                                (Op =:= 84) orelse
-                                (Op =:= 93) orelse
-                                (Op =:= 96) orelse
-                                (Op =:= 98) orelse
-                                (Op =:= 115) orelse
-                                (Op =:= 137) orelse
-                                (Op =:= 183) orelse
-                                (Op =:= 138) orelse
-                                (Op =:= 207) orelse
-                                (Op =:= 151)) of
-                                true -> case ((al_nth(1, Ins) =:= 4) orelse (al_nth(1, Ins) =:= 5)) of
-                                    true -> nil;
-                                    false -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
-                                end;
-                                false -> case ((Op =:= 79) orelse
-                                    (Op =:= 81) orelse
-                                    (Op =:= 92) orelse
-                                    (Op =:= 95) orelse
-                                    (Op =:= 97) orelse
-                                    (Op =:= 114)) of
-                                    true -> case ((al_nth(2, Ins) =:= 4) orelse (al_nth(2, Ins) =:= 5)) of
+                        (al_nth(1, Xs) =:= [1, 5, 4]) andalso
+                        al_pairp(al_cdr(al_cdr(Xs))) andalso
+                        (al_nth(2, Xs) =:= [20, 0])) of
+                        true -> After3 = al_cdr(al_cdr(al_cdr(Xs))),
+                        case ((is_list(After3) andalso After3 =/= []) andalso
+                            (al_car(al_car(After3)) =:= 12) andalso
+                            (al_nth(1, al_car(After3)) =:= 4)) of
+                            true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(After3), true);
+                            false -> xa_be_x64_rcs_can_strip_frame_p(After3, true)
+                        end;
+                        false -> case (al_truthy(SeenPro) andalso
+                            (Ins =:= [1, 4, 5]) andalso
+                            al_pairp(al_cdr(Xs)) andalso
+                            (al_nth(1, Xs) =:= [19, 5])) of
+                            true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(al_cdr(Xs)), true);
+                            false -> U = xa_be_x64_lv_sc_rw_mask(Ins, 0),
+                            case ((Op =:= 0) orelse
+                                (Op =:= 5) orelse
+                                (Op =:= 6) orelse
+                                (Op =:= 7) orelse
+                                (Op =:= 8) orelse
+                                (Op =:= 21) orelse
+                                (Op =:= 51) orelse
+                                (Op =:= 191) orelse
+                                (Op =:= 52) orelse
+                                (Op =:= 54) orelse
+                                (Op =:= 55) orelse
+                                (Op =:= 68) orelse
+                                (Op =:= 75) orelse
+                                (Op =:= 186) orelse
+                                (Op =:= 82) orelse
+                                (Op =:= 83) orelse
+                                (Op =:= 85) orelse
+                                (Op =:= 86) orelse
+                                (Op =:= 87) orelse
+                                (Op =:= 88) orelse
+                                (Op =:= 89) orelse
+                                (Op =:= 90) orelse
+                                (Op =:= 91) orelse
+                                (Op =:= 94) orelse
+                                (Op =:= 99) orelse
+                                (Op =:= 100) orelse
+                                (Op =:= 101) orelse
+                                (Op =:= 102) orelse
+                                (Op =:= 116) orelse
+                                (Op =:= 117) orelse
+                                (Op =:= 118) orelse
+                                (Op =:= 119) orelse
+                                (Op =:= 152) orelse
+                                (Op =:= 168) orelse
+                                (Op =:= 179) orelse
+                                (Op =:= 180) orelse
+                                (Op =:= 181) orelse
+                                (Op =:= 184) orelse
+                                (Op =:= 185) orelse
+                                (Op =:= 192) orelse
+                                (Op =:= 193) orelse
+                                (Op =:= 194) orelse
+                                (Op =:= 195) orelse
+                                ((Op >= 198) andalso (Op =< 206)) orelse
+                                (Op =:= 208) orelse
+                                (Op =:= 209) orelse
+                                (Op =:= 212) orelse
+                                (Op =:= 213) orelse
+                                (Op =:= 214)) of
+                                true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
+                                false -> case ((Op =:= 57) orelse
+                                    (Op =:= 58) orelse
+                                    (Op =:= 63) orelse
+                                    (Op =:= 64) orelse
+                                    (Op =:= 65) orelse
+                                    (Op =:= 66) orelse
+                                    (Op =:= 67) orelse
+                                    (Op =:= 80) orelse
+                                    (Op =:= 84) orelse
+                                    (Op =:= 93) orelse
+                                    (Op =:= 96) orelse
+                                    (Op =:= 98) orelse
+                                    (Op =:= 115) orelse
+                                    (Op =:= 137) orelse
+                                    (Op =:= 183) orelse
+                                    (Op =:= 138) orelse
+                                    (Op =:= 207) orelse
+                                    (Op =:= 151)) of
+                                    true -> case ((al_nth(1, Ins) =:= 4) orelse (al_nth(1, Ins) =:= 5)) of
                                         true -> nil;
                                         false -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
                                     end;
-                                    false -> case ((Op =:= 69) orelse (Op =:= 78) orelse (Op =:= 189) orelse (Op =:= 139)) of
-                                        true -> case ((al_nth(1, Ins) =:= 4) orelse
-                                            (al_nth(1, Ins) =:= 5) orelse
-                                            (al_nth(2, Ins) =:= 4) orelse
-                                            (al_nth(2, Ins) =:= 5)) of
+                                    false -> case ((Op =:= 79) orelse
+                                        (Op =:= 81) orelse
+                                        (Op =:= 92) orelse
+                                        (Op =:= 95) orelse
+                                        (Op =:= 97) orelse
+                                        (Op =:= 114)) of
+                                        true -> case ((al_nth(2, Ins) =:= 4) orelse (al_nth(2, Ins) =:= 5)) of
                                             true -> nil;
                                             false -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
                                         end;
-                                        false -> case ((U >= 0) andalso ((U band 48) =:= 0)) of
-                                            true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
-                                            false -> nil
+                                        false -> case ((Op =:= 69) orelse (Op =:= 78) orelse (Op =:= 189) orelse (Op =:= 139)) of
+                                            true -> case ((al_nth(1, Ins) =:= 4) orelse
+                                                (al_nth(1, Ins) =:= 5) orelse
+                                                (al_nth(2, Ins) =:= 4) orelse
+                                                (al_nth(2, Ins) =:= 5)) of
+                                                true -> nil;
+                                                false -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro)
+                                            end;
+                                            false -> case ((U >= 0) andalso ((U band 48) =:= 0)) of
+                                                true -> xa_be_x64_rcs_can_strip_frame_p(al_cdr(Xs), SeenPro);
+                                                false -> nil
+                                            end
                                         end
                                     end
                                 end
@@ -5035,6 +5039,8 @@ xa_be_x64_compact_raw_frame(Ir, AirFn, Fr, NoguardP, HasFpGetP) ->
     case ((Ir1 =:= nil orelse Ir1 =:= []) orelse
         (not al_truthy(NoguardP)) orelse
         al_truthy(HasFpGetP) orelse
+        (xa_be_x64_fr_tier2_out_bytes(Fr) > 0) orelse
+        al_truthy(xa_be_x64_tier2_in_p(AirFn)) orelse
         al_truthy(xa_be_x64_fr_counted_p(Fr)) orelse
         al_truthy(xa_be_x64_fr_frameless_p(Fr)) orelse
         (not al_truthy(NoTcP))) of

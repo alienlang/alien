@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 172 fns, 0 structs | 52 effectful]
+// [Alien pure view (rust) | 173 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -1942,6 +1942,15 @@ pub fn xac_take_gc_size(flag: String, rest: XacStrList, opts: XacOpts) -> XacRes
     }
 }
 
+/// Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
+pub fn xac_set_fp_contract(val: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
+    if ((val == "fast") || (val == "off")) {
+        xac_parse_args_loop(rest, map_put(opts, "fp-contract", val))
+    } else {
+        cons(None, concat("invalid --fp-contract value: ", val, " (expected fast or off)"))
+    }
+}
+
 /// Validate and store a --runtime value ("stock" or "acr") into opts.
 pub fn xac_set_runtime(val: String, rest: XacStrList, opts: XacOpts) -> XacResult<Val> {
     if (val == "acr") {
@@ -2707,6 +2716,8 @@ pub fn xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult<Val> {
             xac_take_runtime(rest, opts)
         } else if al_truthy(&(xac_starts_with_p(a, "--runtime="))) {
             xac_set_runtime((&a[10..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
+        } else if al_truthy(&(xac_starts_with_p(a, "--fp-contract="))) {
+            xac_set_fp_contract((&a[14..a.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */), rest, opts)
         } else if (a == "--acr-workers") {
             xac_take_acr_workers(rest, opts)
         } else if al_truthy(&(xac_starts_with_p(a, "--acr-workers="))) {

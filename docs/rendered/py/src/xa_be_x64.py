@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 163 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 166 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1255,7 +1255,7 @@ def xa_be_x64_ymm_loc(loc):
 #      stage-start saved-roots-regs saved-raw-offs raw-off-map
 #      tmp0-off tmp1-off tmp2-off tmp3-off raw-sub total-frame-bytes vrep-m has-simd live-m
 #      prof-fid prof-off alloca-base alloca-map
-#      pos-after-prof top-used xloc-map)
+#      pos-after-prof top-used xloc-map fscan-fl tier2-out-bytes [xmm15-scratch-p])
 # Frame accessor: whether the prologue emits a GC-scanned counted slot header.
 def xa_be_x64_fr_counted_p(fr):
     return fr[1]
@@ -1357,6 +1357,14 @@ def xa_be_x64_fr_top_used(fr):
 # AIR vreg name -> operand map; read them through xa-be-x64-vreg-loc.
 def xa_be_x64_fr_xloc_map(fr):
     return fr[25]
+
+# Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+# frame trimming and compaction never shrink it.
+def xa_be_x64_fr_tier2_out_bytes(fr):
+    if (al_len(fr) > 27):
+        return fr[27]
+    else:
+        return 0
 
 # Test whether an AIR attribute list carries a truthy boolean flag (bare or (key val)).
 def xa_be_x64_attr_flag_p(attrs, key):
@@ -2239,19 +2247,26 @@ def xa_be_x64_build_frame_opts(air_fn, mfn, ra_res, vrep_m, frameless_mode):
     has_alloca = al_bool((total_alloca_bytes > 0))
     has_mv_extras = al_bool((xa_list_len(xa_air_fn_rets(air_fn)) > 4))
     isr_p = xa_air_v_has_attr_p(xa_air_fn_attrs(air_fn), "isr")
+    t2_out = xa_be_x64_tier2_out_bytes(air_fn)
     can_frameless_base = (
         al_bool((not al_truthy(eff_counted))) and
         (
-            al_bool((not al_truthy(isr_p))) and
+            al_bool(al_num_eq(t2_out, 0)) and
             (
-                al_bool((not al_truthy(has_call))) and
+                al_bool((not al_truthy(xa_be_x64_tier2_in_p(air_fn)))) and
                 (
-                    al_bool((saved_roots is None)) and
+                    al_bool((not al_truthy(isr_p))) and
                     (
-                        al_bool((not al_truthy(has_raw))) and
+                        al_bool((not al_truthy(has_call))) and
                         (
-                            al_bool((prof_fid is None)) and
-                            (al_bool((not al_truthy(has_alloca))) and al_bool((not al_truthy(has_mv_extras))))
+                            al_bool((saved_roots is None)) and
+                            (
+                                al_bool((not al_truthy(has_raw))) and
+                                (
+                                    al_bool((prof_fid is None)) and
+                                    (al_bool((not al_truthy(has_alloca))) and al_bool((not al_truthy(has_mv_extras))))
+                                )
+                            )
                         )
                     )
                 )
@@ -2313,7 +2328,7 @@ def xa_be_x64_build_frame_opts(air_fn, mfn, ra_res, vrep_m, frameless_mode):
     alloca_start_pos = xa_be_x64_align_up(al_wrap((tmp_base + 64)), 16)
     alloca_end_pos = xa_be_x64_align_up(al_wrap((alloca_start_pos + total_alloca_bytes)), 16)
     alloca_base_rbp_off = (al_wrap((0 - alloca_end_pos)) if al_truthy(has_alloca) else 0)
-    total_below = (0 if al_truthy(frameless_p) else (alloca_end_pos if al_truthy(has_alloca) else xa_be_x64_align_up(al_wrap((tmp_base + 64)), 16)))
+    total_below = (0 if al_truthy(frameless_p) else (al_wrap((alloca_end_pos + t2_out)) if al_truthy(has_alloca) else al_wrap((xa_be_x64_align_up(al_wrap((tmp_base + 64)), 16) + t2_out))))
     raw_sub = (0 if al_truthy(frameless_p) else al_wrap((total_below - top_used)))
     xloc_v = xa_be_x64_build_xloc_vec(vregs, al_wrap((nv - 1)), rscan[2], rmap1, tmp0_off, tmp1_off, None)
     xloc_map = (
@@ -2348,7 +2363,8 @@ def xa_be_x64_build_frame_opts(air_fn, mfn, ra_res, vrep_m, frameless_mode):
         pos_after_prof,
         top_used,
         xloc_map,
-        fscan_fl
+        fscan_fl,
+        t2_out
     ]
 
 # Build the default x86-64 frame descriptor using conservative frameless eligibility.
@@ -2552,7 +2568,7 @@ def xa_be_x64_xmm_rest_ins(fr, xreg, base, disp):
 # True when XMM `x` is the target's reserved FP scratch (`xmm15` on SysV and Android x86-64: the allocator never
 # assigns it and no caller expects it preserved), so a lowering temporary there needs no save or restore.
 def xa_be_x64_xmm_free_p(fr, x):
-    return (al_bool(al_num_eq(x, 15)) and (al_bool((al_len(fr) > 27)) and al_bool((not (fr[27] is None)))))
+    return (al_bool(al_num_eq(x, 15)) and (al_bool((al_len(fr) > 28)) and al_bool((not (fr[28] is None)))))
 
 # Save XMM temporary `x` to `[base + disp]` before a lowering clobbers it, unless it is the free FP scratch.
 def xa_be_x64_emit_xmm_tmp_save(fr, base, disp, x, st):
@@ -2582,12 +2598,14 @@ def xa_be_x64_emit_xmm_tmp_rest_op(fr, op, x, disp, st):
     else:
         return xa_be_x64_emit([op, x, 5, disp], st)
 
-# Frame `fr` extended with slot 27: whether the RA target reserves `xmm15` as the free FP scratch.
+# Frame `fr` extended with slot 28: whether the RA target reserves `xmm15` as the free FP scratch (shorter
+# hand-built frames are first padded with a nil `fscan-fl` and a 0 Tier-2 outgoing area).
 def xa_be_x64_fr_with_scratch(fr, target):
-    if (al_len(fr) > 27):
+    if (al_len(fr) > 28):
         return fr
     else:
-        return xa_air_list_to_vec(append(xa_be_x64_vec_to_list(fr), [xa_air_ra_tgt_is_reserved_p(target, "xmm15")]))
+        pad = ([None, 0] if al_num_eq(al_len(fr), 26) else ([0] if al_num_eq(al_len(fr), 27) else None))
+        return xa_air_list_to_vec(append(xa_be_x64_vec_to_list(fr), append(pad, [xa_air_ra_tgt_is_reserved_p(target, "xmm15")])))
 
 # Store an XMM register into a resolved destination, preserving 128-bit SIMD lanes when active.
 def xa_be_x64_store_xmm(xloc, xreg, fr, st):
@@ -3159,11 +3177,12 @@ def xa_be_x64_mir_l_constraints(op, c2):
     else:
         return 0
 
-# Cache the ABI register lists and GPR count for a fixed call or return's operand walk.
+# Cache the ABI register lists and GPR count for a fixed call or return's operand walk, plus the layout `lay` (call
+# or function layout, nil for today's convention) at element 6 and `ret-p` (read FP results, not arguments) at 7.
 # local
-def xa_be_x64_mir_call_use_cfg(target, ret_p):
+def xa_be_x64_mir_call_use_cfg(target, ret_p, lay):
     regs = (xa_air_ra_tgt_rets(target) if al_truthy(ret_p) else xa_air_ra_tgt_args(target))
-    return [0, regs, xa_air_ra_tgt_fp(target), True, 2, xa_list_len(regs)]
+    return [0, regs, xa_air_ra_tgt_fp(target), True, 2, xa_list_len(regs), lay, ret_p]
 
 # Fast path when an instruction has NO fixed-register operand constraints (90%+ of MIR instructions).
 # When `has-fp-p` is nil, skips `vrep-m` lookup and 3 string comparisons per operand.
@@ -3239,7 +3258,15 @@ def xa_be_x64_mir_add_uses_raw(raw_args, raw_idx, vmap, vrep_m, ucfg, gidx, fidx
                 fixed_call_p = nth(3, ucfg)
                 cas_old_idx = nth(4, ucfg)
                 n_targs = nth(5, ucfg)
-                con_raw = ((([sym("fixed"), nth(fidx, tfp)] if (fidx < 8) else sym("fp")) if al_truthy(fp_or_simd) else ([sym("fixed"), nth(gidx, targs)] if (gidx < n_targs) else sym("any"))) if al_truthy(fixed_call_p) else ([sym("fixed"), "rax"] if (al_num_eq(ukind, 1) and al_num_eq(raw_idx, 0)) else ([sym("fixed"), "rcx"] if (al_num_eq(ukind, 2) and al_num_eq(raw_idx, 1)) else ([sym("fixed"), "rax"] if (al_num_eq(ukind, 3) and al_num_eq(raw_idx, cas_old_idx)) else ([sym("fixed"), "rdi"] if (al_num_eq(ukind, 4) and al_num_eq(raw_idx, 0)) else ([sym("fixed"), "rsi"] if (al_num_eq(ukind, 4) and al_num_eq(raw_idx, 1)) else ([sym("fixed"), "rdx"] if (al_num_eq(ukind, 4) and al_num_eq(raw_idx, 2)) else ([sym("fixed"), nth(raw_idx, ["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"])] if (al_num_eq(ukind, 5) and (raw_idx < 7)) else (sym("fp") if al_truthy(fp_or_simd) else sym("any"))))))))))
+                con_raw = (((
+                    [sym("fixed"), nth(fidx, tfp)]
+                    if al_truthy((
+                        xa_air_int_fp_ret_reg_p(nth(6, ucfg), fidx)
+                        if al_truthy(nth(7, ucfg))
+                        else xa_air_int_fp_arg_reg_p(nth(6, ucfg), fidx)
+                    ))
+                    else sym("fp")
+                ) if al_truthy(fp_or_simd) else ([sym("fixed"), nth(gidx, targs)] if (gidx < n_targs) else sym("any"))) if al_truthy(fixed_call_p) else ([sym("fixed"), "rax"] if (al_num_eq(ukind, 1) and al_num_eq(raw_idx, 0)) else ([sym("fixed"), "rcx"] if (al_num_eq(ukind, 2) and al_num_eq(raw_idx, 1)) else ([sym("fixed"), "rax"] if (al_num_eq(ukind, 3) and al_num_eq(raw_idx, cas_old_idx)) else ([sym("fixed"), "rdi"] if (al_num_eq(ukind, 4) and al_num_eq(raw_idx, 0)) else ([sym("fixed"), "rsi"] if (al_num_eq(ukind, 4) and al_num_eq(raw_idx, 1)) else ([sym("fixed"), "rdx"] if (al_num_eq(ukind, 4) and al_num_eq(raw_idx, 2)) else ([sym("fixed"), nth(raw_idx, ["rax", "rdi", "rsi", "rdx", "r10", "r8", "r9"])] if (al_num_eq(ukind, 5) and (raw_idx < 7)) else (sym("fp") if al_truthy(fp_or_simd) else sym("any"))))))))))
                 is_fixed = (pairp(con_raw) and al_eq(head(con_raw), sym("fixed")))
                 dup_fixed = (
                     (al_bool((not (fixed_seen is None))) and al_bool((vid in fixed_seen)))
@@ -3310,7 +3337,7 @@ def xa_be_x64_mir_build_defs_int(dvids, idx, fixed0, trets, n_trets, call_or_ret
         return xa_be_x64_mir_build_defs_int(tail(dvids), al_wrap((idx + 1)), fixed0, trets, n_trets, call_or_ret, tied0_ok, gidx1, cons(xa_air_ra_mk_def(vid, con), acc))
 
 # Attach x86-64 RA definition constraints across both GPR and FP/SIMD vregs.
-def xa_be_x64_mir_build_defs_loop(dvids, idx, vrep_m, fixed0, trets, n_trets, tfp, call_or_ret, tied0_ok, gidx, fidx, acc):
+def xa_be_x64_mir_build_defs_loop(dvids, idx, vrep_m, fixed0, trets, n_trets, tfp, call_or_ret, tied0_ok, gidx, fidx, acc, lay):
     if (vrep_m is None):
         return xa_be_x64_mir_build_defs_int(dvids, idx, fixed0, trets, n_trets, call_or_ret, tied0_ok, gidx, acc)
     elif (dvids is None):
@@ -3322,16 +3349,17 @@ def xa_be_x64_mir_build_defs_loop(dvids, idx, vrep_m, fixed0, trets, n_trets, tf
             al_bool((not (rep0 is None))) and
             (al_equal(rep0, "f64") or (al_equal(rep0, "f32") or al_equal(rep0, "simd")))
         )
-        con = ([sym("fixed"), fixed0] if (al_num_eq(idx, 0) and (not (fixed0 is None))) else ([sym("tied"), (tied0_ok if numberp(tied0_ok) else 0)] if (al_num_eq(idx, 0) and al_truthy(tied0_ok)) else ((([sym("fixed"), nth(fidx, tfp)] if (fidx < 8) else sym("fp")) if al_truthy(fp_or_simd) else ([sym("fixed"), nth(gidx, trets)] if (gidx < n_trets) else sym("any"))) if al_truthy(call_or_ret) else (sym("fp") if al_truthy(fp_or_simd) else sym("any")))))
+        con = ([sym("fixed"), fixed0] if (al_num_eq(idx, 0) and (not (fixed0 is None))) else ([sym("tied"), (tied0_ok if numberp(tied0_ok) else 0)] if (al_num_eq(idx, 0) and al_truthy(tied0_ok)) else ((([sym("fixed"), nth(fidx, tfp)] if al_truthy(xa_air_int_fp_ret_reg_p(lay, fidx)) else sym("fp")) if al_truthy(fp_or_simd) else ([sym("fixed"), nth(gidx, trets)] if (gidx < n_trets) else sym("any"))) if al_truthy(call_or_ret) else (sym("fp") if al_truthy(fp_or_simd) else sym("any")))))
         gidx1 = (al_wrap((gidx + 1)) if (al_truthy(call_or_ret) and (not al_truthy(fp_or_simd))) else gidx)
         fidx1 = (al_wrap((fidx + 1)) if (al_truthy(call_or_ret) and al_truthy(fp_or_simd)) else fidx)
-        return xa_be_x64_mir_build_defs_loop(tail(dvids), al_wrap((idx + 1)), vrep_m, fixed0, trets, n_trets, tfp, call_or_ret, tied0_ok, gidx1, fidx1, cons(xa_air_ra_mk_def(vid, con), acc))
+        return xa_be_x64_mir_build_defs_loop(tail(dvids), al_wrap((idx + 1)), vrep_m, fixed0, trets, n_trets, tfp, call_or_ret, tied0_ok, gidx1, fidx1, cons(xa_air_ra_mk_def(vid, con), acc), lay)
 
-# Attach result ABI constraints for calls, or default constraints for other non-l instructions.
+# Attach result ABI constraints for calls (from the result half of the call's layout `lay`, nil for today's
+# convention), or default constraints for other non-l instructions.
 # local
-def xa_be_x64_mir_build_call_defs(dvids, vrep_m, target, call_p):
+def xa_be_x64_mir_build_call_defs(dvids, vrep_m, target, call_p, lay):
     trets = (xa_air_ra_tgt_rets(target) if al_truthy(call_p) else None)
-    return xa_be_x64_mir_build_defs_loop(dvids, 0, vrep_m, None, trets, xa_list_len(trets), (xa_air_ra_tgt_fp(target) if al_truthy(call_p) else None), call_p, None, 0, 0, None)
+    return xa_be_x64_mir_build_defs_loop(dvids, 0, vrep_m, None, trets, xa_list_len(trets), (xa_air_ra_tgt_fp(target) if al_truthy(call_p) else None), call_p, None, 0, 0, None, lay)
 
 # Lower one AIR instruction to an RA MIR instruction with exact safepoint/call/arena/catch
 # flags, hardware clobber sets, and fixed/tied operand constraints.
@@ -3393,7 +3421,7 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
                 head(def_vids),
                 ([sym("fixed"), fixed0] if (not (fixed0 is None)) else ([sym("tied"), 0] if al_truthy(tied0_ok) else sym("any")))
             )
-        ] if ((vrep_m is None) and (tail(def_vids) is None)) else xa_be_x64_mir_build_defs_loop(def_vids, 0, vrep_m, fixed0, None, 0, None, None, tied0_ok, 0, 0, None))))
+        ] if ((vrep_m is None) and (tail(def_vids) is None)) else xa_be_x64_mir_build_defs_loop(def_vids, 0, vrep_m, fixed0, None, 0, None, None, tied0_ok, 0, 0, None, None))))
         return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags)
     elif al_num_eq(c0, 118):
         uses = xa_be_x64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None)
@@ -3405,7 +3433,7 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         defs = (
             None
             if (def_vids is None)
-            else xa_be_x64_mir_build_defs_loop(def_vids, 0, vrep_m, None, None, 0, None, None, tie, 0, 0, None)
+            else xa_be_x64_mir_build_defs_loop(def_vids, 0, vrep_m, None, None, 0, None, None, tie, 0, 0, None, None)
         )
         return xa_air_ra_mk_minst(opstr, uses, defs, None, 0)
     else:
@@ -3525,6 +3553,7 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
             if al_truthy(rt_call_p)
             else None
         )
+        lay = (xa_air_int_call_layout(ins, target) if al_truthy(call_p) else None)
         fixed_call_p = (
             (al_bool((not al_truthy(clo_call_p))) and al_bool((not al_truthy(var_rt_p))))
             if al_truthy(call_p)
@@ -3538,11 +3567,11 @@ def xa_be_x64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
         uses = ((
             lambda ucfg:
                 xa_be_x64_mir_add_uses_raw(use_args, 0, vmap, vrep_m, ucfg, 0, 0, None, None)
-        )(xa_be_x64_mir_call_use_cfg(target, None)) if al_truthy(fixed_call_p) else (xa_be_x64_mir_add_uses_nofixed_int(use_args, vmap, None) if (vrep_m is None) else xa_be_x64_mir_add_uses_nofixed(use_args, vmap, vrep_m, None)))
+        )(xa_be_x64_mir_call_use_cfg(target, None, lay)) if al_truthy(fixed_call_p) else (xa_be_x64_mir_add_uses_nofixed_int(use_args, vmap, None) if (vrep_m is None) else xa_be_x64_mir_add_uses_nofixed(use_args, vmap, vrep_m, None)))
         defs = (
             None
             if (def_vids is None)
-            else xa_be_x64_mir_build_call_defs(def_vids, vrep_m, target, call_p)
+            else xa_be_x64_mir_build_call_defs(def_vids, vrep_m, target, call_p, lay)
         )
         return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, flags)
 
@@ -3652,7 +3681,7 @@ def xa_be_x64_noreturn_rt_p(nm):
 # Lower blocks and wire abnormal catch edges, then append all closure-self vregs to the entry parameters.
 # Frame-retaining tailcalls stay safepoints, even when no outgoing argument slots are required.
 # local
-def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, clo_rev, blk_acc, sp_p, catch_p, csp_off):
+def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, clo_rev, blk_acc, sp_p, catch_p, csp_off, fn_lay):
     if (i >= n):
         clo_vids = reverse(clo_rev)
         blks = xa_air_list_to_vec(reverse(blk_acc))
@@ -3703,7 +3732,7 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
         tm_uses = ((
             lambda tm_ucfg:
                 xa_be_x64_mir_add_uses_raw(tm_args, 0, vmap, vrep_m, tm_ucfg, 0, 0, None, None)
-        )(xa_be_x64_mir_call_use_cfg(target, ret_p)) if al_truthy(tm_fixed_call_p) else (xa_be_x64_mir_add_uses_nofixed_int(tm_args, vmap, None) if (vrep_m is None) else xa_be_x64_mir_add_uses_nofixed(tm_args, vmap, vrep_m, None)))
+        )(xa_be_x64_mir_call_use_cfg(target, ret_p, xa_air_int_term_layout(tm, tm_op, fn_lay, target))) if al_truthy(tm_fixed_call_p) else (xa_be_x64_mir_add_uses_nofixed_int(tm_args, vmap, None) if (vrep_m is None) else xa_be_x64_mir_add_uses_nofixed(tm_args, vmap, vrep_m, None)))
         retaining_call_p = (clo_tcall_p if al_truthy(clo_tcall_p) else var_trt_p)
         tm_flags = ((2 if al_truthy(retaining_call_p) else 0) | (1 if (al_truthy(retaining_call_p) or al_truthy(cret_p) or al_truthy(user_trap_p)) else 0))
         tm_minst = xa_air_ra_mk_minst(tm_op, tm_uses, None, None, tm_flags)
@@ -3746,7 +3775,7 @@ def xa_be_x64_mir_blocks_loop(blocks, i, n, bmap, bpvids, vmap, vrep_m, abn_edge
                 norm_succs
             )
         )
-        return xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch), csp_off)
+        return xa_be_x64_mir_blocks_loop(blocks, al_wrap((i + 1)), n, bmap, bpvids, vmap, vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, mi_res[2], cons(mblk, blk_acc), (sp_p if al_truthy(sp_p) else blk_sp), (catch_p if al_truthy(catch_p) else blk_catch), csp_off, fn_lay)
 
 # Build the x86-64 MIR function, vreg/block maps, representation map, and closure-self
 # vreg list needed to drive register allocation.
@@ -3781,7 +3810,7 @@ def xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns):
             al_truthy(xa_be_x64_cold_csp_ok_p(blocks, 0, nblks)))
         else 4096
     )
-    bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None, csp_off)
+    bres = xa_be_x64_mir_blocks_loop(blocks, 0, nblks, bmap, bpvids, vmap, mir_vrep_m, abn_edges_m, target, all_caller_clobs, nogc_fns, None, None, None, None, csp_off, xa_air_int_fn_layout(air_fn, target))
     return [
         xa_air_ra_mk_mfn(
             xa_air_fn_name(air_fn),
@@ -3800,4 +3829,42 @@ def xa_be_x64_build_mir_nogc(air_fn, target, nogc_fns):
 # Build MIR for a single function without assuming anything about direct callees.
 def xa_be_x64_build_mir(air_fn, target):
     return xa_be_x64_build_mir_nogc(air_fn, target, None)
+
+# Lower a scalar `l.fma` / `l.fmsub` instruction `ins` (the lower-blk-insts fast path), with the block codegen
+# context `ctx` (data map, loc map, vmap, frame), onto codegen state `st`.
+def xa_be_x64_lower_fma_op(ins, opstr, ctx, st):
+    args = xa_air_inst_args(ins)
+    d0 = head(xa_air_inst_dsts(ins))
+    d0_xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(d0), al_at(ctx, 2), al_at(ctx, 3), al_at(ctx, 4))
+    if al_equal(opstr, "l.fmsub"):
+        return xa_be_x64_emit_fmsub(
+            d0_xloc,
+            xa_air_v_dst_type(d0),
+            nth(0, args),
+            nth(1, args),
+            nth(2, args),
+            al_at(ctx, 2),
+            al_at(ctx, 3),
+            al_at(ctx, 4),
+            al_at(ctx, 1),
+            st
+        )
+    else:
+        return xa_be_x64_emit_fma(
+            d0_xloc,
+            xa_air_v_dst_type(d0),
+            nth(0, args),
+            nth(1, args),
+            nth(2, args),
+            al_at(ctx, 2),
+            al_at(ctx, 3),
+            al_at(ctx, 4),
+            al_at(ctx, 1),
+            st
+        )
+
+# Text of the `(rt-air-v1 ...)` section appended to an x86-64 MIR dump of the AIR-L module `lmod` (Section 8.2): the
+# linked runtime routines, code stubs, roots and code-pointer data words. The stub appends nothing ("").
+def xa_be_x64_mir_dump_rt_air(lmod):
+    return ""
 

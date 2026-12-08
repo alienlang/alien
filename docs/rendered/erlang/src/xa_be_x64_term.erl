@@ -3707,38 +3707,7 @@ xa_be_x64_lower_blk_insts(Insts, I, N, Bstart, AirFn, Ctx, St0) ->
                                                         false ->
                                                             Ipos = al_wrap((Bstart + al_wrap((2 * al_wrap((I + 1)))))),
                                                             St1_1 = case ((C0 =:= 108) andalso (C2 =:= 102) andalso ((Opstr =:= "l.fma") orelse (Opstr =:= "l.fmsub"))) of
-                                                                true ->
-                                                                    Args = xa_air_inst_args(Ins),
-                                                                    D0 = al_car(xa_air_inst_dsts(Ins)),
-                                                                    D0Xloc = xa_be_x64_vreg_loc(xa_air_v_dst_name(D0), al_at(Ctx, 2), al_at(Ctx, 3), al_at(Ctx, 4)),
-                                                                    case (Opstr =:= "l.fmsub") of
-                                                                        true ->
-                                                                            xa_be_x64_emit_fmsub(
-                                                                                D0Xloc,
-                                                                                xa_air_v_dst_type(D0),
-                                                                                al_nth(0, Args),
-                                                                                al_nth(1, Args),
-                                                                                al_nth(2, Args),
-                                                                                al_at(Ctx, 2),
-                                                                                al_at(Ctx, 3),
-                                                                                al_at(Ctx, 4),
-                                                                                al_at(Ctx, 1),
-                                                                                St
-                                                                            );
-                                                                        false ->
-                                                                            xa_be_x64_emit_fma(
-                                                                                D0Xloc,
-                                                                                xa_air_v_dst_type(D0),
-                                                                                al_nth(0, Args),
-                                                                                al_nth(1, Args),
-                                                                                al_nth(2, Args),
-                                                                                al_at(Ctx, 2),
-                                                                                al_at(Ctx, 3),
-                                                                                al_at(Ctx, 4),
-                                                                                al_at(Ctx, 1),
-                                                                                St
-                                                                            )
-                                                                    end;
+                                                                true -> xa_be_x64_lower_fma_op(Ins, Opstr, Ctx, St);
                                                                 false -> xa_be_x64_lower_inst_op(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2)
                                                             end,
                                                             xa_be_x64_lower_blk_insts(Insts, al_wrap((I + 1)), N, Bstart, AirFn, Ctx, St1_1)

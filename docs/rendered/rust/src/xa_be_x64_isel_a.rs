@@ -398,7 +398,7 @@ pub fn xa_be_x64_entry_param_split(params: Val, gidx: Val, fidx: Val, eidx: Val,
         let targs = xa_air_ra_tgt_args(target);
         let tfp = xa_air_ra_tgt_fp(target);
         if al_truthy(&(fp_or_simd)) {
-            if (fidx < 8) {
+            if al_truthy(&(xa_air_int_fp_arg_reg_p(None, fidx))) {
                 xa_be_x64_entry_param_split(tail(params), gidx, al_wrap((fidx + 1)), eidx, loc_map, vmap, live_m, target, (if loc.is_none() { reg_pairs } else { cons(cons(loc, nth(fidx, tfp)), reg_pairs) }), extras)
             } else {
                 let next_eidx = al_wrap((eidx + (if al_truthy(&(simd_p)) { 2 } else { 1 })));
@@ -2735,7 +2735,7 @@ pub fn xa_be_x64_split_call_args(args: Val, gidx: Val, fidx: Val, eidx: Val, vma
         let targs = vec!["rdi", "rsi", "rdx", "rcx", "r8", "r9"];
         let tfp = vec!["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"];
         if al_truthy(&(fp_or_simd)) {
-            if (fidx < 8) {
+            if al_truthy(&(xa_air_int_fp_arg_reg_p(None, fidx))) {
                 let dst_reg = nth(fidx, tfp);
                 if al_eq(tag, sym("var")) {
                     let loc0 = loc_map.get(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op)));

@@ -124,63 +124,74 @@
       (xa-cli-strict-types-loop (cdr (vec-ref r 1)))
       nil)))
 
-;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+;; Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 (def xa-cflags-with-tc (cflags no-tc strict-tc)
   (let ((pend (xa-nth-safe 7 cflags))
         (mt (xa-nth-safe 9 cflags))
         (acr (xa-nth-safe 10 cflags)))
-    (cond
-      ((and (null no-tc) (null strict-tc)) cflags)
-      ((not (null acr))
+    (if (and (null no-tc) (null strict-tc))
+      cflags
+      (xa-cflags-keep11 (xa-cflags-tc-core cflags no-tc strict-tc pend mt acr) cflags))))
+
+;; Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+(def xa-cflags-tc-core (cflags no-tc strict-tc pend mt acr)
+  (cond
+    ((not (null acr))
+     (list (xa-nth-safe 0 cflags)
+           (xa-nth-safe 1 cflags)
+           (xa-nth-safe 2 cflags)
+           (xa-nth-safe 3 cflags)
+           (xa-nth-safe 4 cflags)
+           (xa-nth-safe 5 cflags)
+           (not (null no-tc))
+           pend
+           (not (null strict-tc))
+           mt
+           acr))
+    ((not (null mt))
+     (list (xa-nth-safe 0 cflags)
+           (xa-nth-safe 1 cflags)
+           (xa-nth-safe 2 cflags)
+           (xa-nth-safe 3 cflags)
+           (xa-nth-safe 4 cflags)
+           (xa-nth-safe 5 cflags)
+           (not (null no-tc))
+           pend
+           (not (null strict-tc))
+           mt))
+    ((null strict-tc)
+     (if (null pend)
        (list (xa-nth-safe 0 cflags)
              (xa-nth-safe 1 cflags)
              (xa-nth-safe 2 cflags)
              (xa-nth-safe 3 cflags)
              (xa-nth-safe 4 cflags)
              (xa-nth-safe 5 cflags)
-             (not (null no-tc))
-             pend
-             (not (null strict-tc))
-             mt
-             acr))
-      ((not (null mt))
+             t)
        (list (xa-nth-safe 0 cflags)
              (xa-nth-safe 1 cflags)
              (xa-nth-safe 2 cflags)
              (xa-nth-safe 3 cflags)
              (xa-nth-safe 4 cflags)
              (xa-nth-safe 5 cflags)
-             (not (null no-tc))
-             pend
-             (not (null strict-tc))
-             mt))
-      ((null strict-tc)
-       (if (null pend)
-         (list (xa-nth-safe 0 cflags)
-               (xa-nth-safe 1 cflags)
-               (xa-nth-safe 2 cflags)
-               (xa-nth-safe 3 cflags)
-               (xa-nth-safe 4 cflags)
-               (xa-nth-safe 5 cflags)
-               t)
-         (list (xa-nth-safe 0 cflags)
-               (xa-nth-safe 1 cflags)
-               (xa-nth-safe 2 cflags)
-               (xa-nth-safe 3 cflags)
-               (xa-nth-safe 4 cflags)
-               (xa-nth-safe 5 cflags)
-               t
-               pend)))
-      (t
-       (list (xa-nth-safe 0 cflags)
-             (xa-nth-safe 1 cflags)
-             (xa-nth-safe 2 cflags)
-             (xa-nth-safe 3 cflags)
-             (xa-nth-safe 4 cflags)
-             (xa-nth-safe 5 cflags)
-             (not (null no-tc))
-             pend
-             t)))))
+             t
+             pend)))
+    (t
+     (list (xa-nth-safe 0 cflags)
+           (xa-nth-safe 1 cflags)
+           (xa-nth-safe 2 cflags)
+           (xa-nth-safe 3 cflags)
+           (xa-nth-safe 4 cflags)
+           (xa-nth-safe 5 cflags)
+           (not (null no-tc))
+           pend
+           t))))
+
+;; `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+;; `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+(def xa-cflags-keep11 (ncf cf)
+  (let ((k (xa-nth-safe 11 cf)))
+    (if (null k) ncf (xa-xao-cflags-put11 ncf 0 k nil))))
 
 ;; Report whether static type checking is disabled on `mod` (`cflags` slot 6 = `no-tc`).
 (def xa-cmod-no-typecheck-p (mod)
@@ -231,12 +242,13 @@
   (let ((mo (xa-cmod-mt-opts mod)))
     (if (and (pairp mo) (numberp (nth 5 mo))) (nth 5 mo) 0)))
 
-;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+;; Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 (def xa-cflags-with-mt (cflags mt-opts)
   (if (null mt-opts)
     cflags
     (let ((acr (xa-nth-safe 10 cflags)))
-      (if (not (null acr))
+      (xa-cflags-keep11
+       (if (not (null acr))
         (list (xa-nth-safe 0 cflags)
               (xa-nth-safe 1 cflags)
               (xa-nth-safe 2 cflags)
@@ -257,17 +269,19 @@
               (xa-nth-safe 6 cflags)
               (xa-nth-safe 7 cflags)
               (xa-nth-safe 8 cflags)
-              mt-opts)))))
+              mt-opts))
+       cflags))))
 
 ;; Report whether ACR preemption is active on `mod` (`cflags` slot 10).
 (def xa-cmod-acr-preempt-p (mod)
   (not (null (xa-nth-safe 10 (xa-cmod-cflags mod)))))
 
-;; Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+;; Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 (def xa-cmod-with-acr-preempt (mod)
   (let ((cf (xa-cmod-cflags mod)))
     (xa-cmod-set-cflags mod
-      (list (xa-nth-safe 0 cf)
+      (xa-cflags-keep11
+       (list (xa-nth-safe 0 cf)
             (xa-nth-safe 1 cf)
             (xa-nth-safe 2 cf)
             (xa-nth-safe 3 cf)
@@ -277,7 +291,8 @@
             (xa-nth-safe 7 cf)
             (xa-nth-safe 8 cf)
             (xa-nth-safe 9 cf)
-            t))))
+            t)
+      cf))))
 
 ;; Compute and cache per-function return-value counts in `cflags` once when `--trace` is active.
 (def xa-trace-cache-retcounts (mod)
@@ -285,12 +300,14 @@
     mod
     (let ((cf (xa-cmod-cflags mod)))
       (xa-cmod-set-cflags mod
-        (xa-cflags-with-tc
-          (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
-                (xa-trace-retcounts mod) (xa-nth-safe 5 cf)
-                nil (xa-nth-safe 7 cf))
-          (xa-nth-safe 6 cf)
-          (xa-nth-safe 8 cf))))))
+        (xa-cflags-keep11
+          (xa-cflags-with-tc
+            (list (nth 0 cf) (nth 1 cf) (nth 2 cf) (nth 3 cf)
+                  (xa-trace-retcounts mod) (xa-nth-safe 5 cf)
+                  nil (xa-nth-safe 7 cf))
+            (xa-nth-safe 6 cf)
+            (xa-nth-safe 8 cf))
+          cf)))))
 
 ;; Query the number of return value lanes a traced function can produce (1 for scalar, or inferred MV capacity).
 (def xa-trace-retcnt (name params body mod)

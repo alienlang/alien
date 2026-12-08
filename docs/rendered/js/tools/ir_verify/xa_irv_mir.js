@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 149 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -53,6 +53,128 @@ function al_mod(a, b) { // integer floored modulo: result has the sign of b
   return (m !== 0n && (m < 0n) !== (b < 0n)) ? m + b : m;
 }
 const al_wrap = (x) => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
+
+/**
+ * `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
+ * `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
+ */
+/** @returns {unknown} */
+function xavMirDumpRootInfo(root) {
+  const id = xavAirId(root);
+  if (al_equal(id, "xa-air-mir-dump")) {
+    return ["x64", 1n];
+  } else if (al_equal(id, "xa-air-mir-dump-v2")) {
+    return ["x64", 2n];
+  } else if (al_equal(id, "xa-air-a64-mir-dump")) {
+    return ["a64", 1n];
+  } else if (al_equal(id, "xa-air-a64-mir-dump-v2")) {
+    return ["a64", 2n];
+  } else {
+    return null;
+  }
+}
+
+/** True for a function entry's evidence element `(ev 1 SECTION ...)` (Section 5.5 of the W13 design). */
+/** @returns {boolean} */
+function xavMirEvElemP(x) {
+  return (
+    pairp(x) &&
+    (
+      al_bool((xavListLen(x) >= 2n)) &&
+      (al_equal(xavAirId(head(x)), "ev") && al_equal(nth(1n, x), 1n))
+    )
+  );
+}
+
+/**
+ * MIR function entry without its evidence element: a 7-element entry ending in `(ev ...)` keeps its first six
+ * elements (models that do not read the evidence see a `-v1` entry); any other entry is returned unchanged.
+ */
+/** @returns {unknown} */
+function xavMirDumpStripEv(fe) {
+  if ((pairp(fe) && (xavListLen(fe) === 7n) && al_truthy(xavMirEvElemP(nth(6n, fe))))) {
+    return [nth(0n, fe), nth(1n, fe), nth(2n, fe), nth(3n, fe), nth(4n, fe), nth(5n, fe)];
+  } else {
+    return fe;
+  }
+}
+
+/**
+ * Every entry of a MIR function list with its evidence element stripped (xav-mir-dump-strip-ev); a dotted or empty
+ * list is returned as is so the callers' shape checks still see it.
+ */
+/** @returns {unknown} */
+function xavMirDumpStripEvFns(fents) {
+  if ((pairp(fents) && (xavListLen(fents) >= 0n))) {
+    return xavMirDumpStripEvLoop(fents, null);
+  } else {
+    return fents;
+  }
+}
+
+/** Tail loop of xav-mir-dump-strip-ev-fns over a proper entry list. */
+// local
+function xavMirDumpStripEvLoop(fents, acc) {
+  if (pairp(fents)) {
+    return xavMirDumpStripEvLoop(tail(fents), cons(xavMirDumpStripEv(head(fents)), acc));
+  } else {
+    return reverse(acc);
+  }
+}
+
+/**
+ * First diagnostic for an entry of a `-v2` dump (`version` 2) that lacks the evidence element, or nil; `-v1` dumps
+ * carry none and always pass.
+ */
+/** @returns {(string | null)} */
+function xavMirDumpEvErr(version, fents) {
+  if ((!(al_equal(version, 2n)))) {
+    return null;
+  } else if ((!pairp(fents))) {
+    return null;
+  } else if ((!(pairp(head(fents)) &&
+    (xavListLen(head(fents)) === 7n) &&
+    al_truthy(xavMirEvElemP(nth(6n, head(fents))))))) {
+    return ("-v2 MIR dump entry lacks its (ev 1 ...) evidence element: " + ((pairp(head(fents)) && stringp(head(head(fents)))) ? head(head(fents)) : "?"));
+  } else {
+    return xavMirDumpEvErr(version, tail(fents));
+  }
+}
+
+/**
+ * `(arch version)` (xav-mir-dump-root-info) of dump form `form` when its root is a `-v1` or `-v2` root of `arch`
+ * ("x64" or "a64"), else nil.
+ */
+/** @param {string} arch @returns {unknown} */
+function xavMirDumpRootOf(form, arch) {
+  const ri = (pairp(form) ? xavMirDumpRootInfo(head(form)) : null);
+  if ((pairp(ri) && al_equal(head(ri), arch))) {
+    return ri;
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
+ * `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+ */
+/** @returns {boolean} */
+function xavMirDumpLenOkP(ri, form) {
+  const n = xavListLen(form);
+  return (al_bool((n === 5n)) || (pairp(ri) && (al_equal(nth(1n, ri), 2n) && al_bool((n === 6n)))));
+}
+
+/** `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil. */
+/** @param {string} arch @returns {(string | null)} */
+function xavMirDumpFormEvErr(form, arch) {
+  const ri = xavMirDumpRootOf(form, arch);
+  if (pairp(ri)) {
+    return xavMirDumpEvErr(nth(1n, ri), nth(4n, form));
+  } else {
+    return null;
+  }
+}
 
 /**
  * True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides

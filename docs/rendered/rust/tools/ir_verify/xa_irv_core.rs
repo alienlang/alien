@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 103 fns, 0 structs | 13 effectful]
+// [Alien pure view (rust) | 111 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
@@ -2635,6 +2635,356 @@ pub fn xav_block_succs(b: i64, nb: i64, bmap: XaiBlkVec, imap: XaiInstVec, llist
         } else {
             (fall, None, None)
         }
+    }
+}
+
+/// Rows `(KEY PRED (add EDGE ...) (remove EDGE ...))`: KEY an AIR-L op or terminator, or `(fn KIND)` for a
+/// function-level emission owned by no occurrence; PRED names the backend predicate under which the row applies.
+pub fn xav_x64_lower_edges() -> Vec<Val> {
+    vec![
+        vec![
+            "l.sdiv",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_div_zero"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "l.udiv",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_div_zero"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "l.srem",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_div_zero"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "l.urem",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_div_zero"]],
+            vec![sym("remove")]
+        ],
+        vec!["l.alloc", sym("always"), vec![sym("add"), vec![sym("call"), "rt_alloc"]], vec![sym("remove")]],
+        vec![
+            "l.alloc.fill",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_alloc"], vec![sym("call"), "rt_rem_slot"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "l.store.wb",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_rem_slot"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.clo.new",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_alloc_clo"], vec![sym("call"), "rt_rem_slot"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "call.clo",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_call_clo"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.mv.call",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_call_clo"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.arena.enter",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_arena_enter"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.arena.exit",
+            sym("one-value"),
+            vec![sym("add"), vec![sym("call"), "rt_arena_exit"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.arena.exit",
+            sym("multi-value"),
+            vec![sym("add"), vec![sym("call"), "rt_arena_exit_mv"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.catch.enter",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_err_catch_depth"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "call.rt",
+            sym("rt-in-nursery-1x1"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("call"), "rt_w1d_in_nursery"]]
+        ],
+        vec![
+            "call.rt",
+            sym("rt-vec-writable-1x1"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("call"), "rt_w1d_vec_writable"]]
+        ],
+        vec![
+            "br",
+            sym("fused-writable-probe"),
+            vec![sym("add")],
+            vec![
+                sym("remove"),
+                vec![sym("call"), "rt_w1d_in_nursery"],
+                vec![sym("call"), "rt_w1d_vec_writable"]
+            ]
+        ],
+        vec![
+            "tailcall.clo",
+            sym("unguarded"),
+            vec![sym("add"), vec![sym("call"), "rt_call_clo"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "tailcall.clo",
+            sym("guarded"),
+            vec![
+                sym("add"),
+                vec![sym("call"), "rt_call_clo"],
+                vec![sym("tail"), "rt_tail_guard"],
+                vec![sym("call"), "rt_tail_guard_chk"]
+            ],
+            vec![sym("remove")]
+        ],
+        vec![
+            "tailcall",
+            sym("self-unguarded"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall",
+            sym("guarded"),
+            vec![sym("add"), vec![sym("addr"), "F"], vec![sym("tail"), "rt_tail_guard"]],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.u",
+            sym("self-unguarded"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.u",
+            sym("guarded"),
+            vec![sym("add"), vec![sym("addr"), "F"], vec![sym("tail"), "rt_tail_guard"]],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.rt",
+            sym("self-unguarded"),
+            vec![sym("add")],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.rt",
+            sym("guarded"),
+            vec![sym("add"), vec![sym("addr"), "F"], vec![sym("tail"), "rt_tail_guard"]],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec![
+            "tailcall.rt",
+            sym("variadic"),
+            vec![sym("add"), vec![sym("call"), "F"], vec![sym("call"), "rt_tail_guard_chk"]],
+            vec![sym("remove"), vec![sym("tail"), "F"]]
+        ],
+        vec!["trap", sym("type"), vec![sym("add"), vec![sym("call"), "rt_err_type"]], vec![sym("remove")]],
+        vec!["trap", sym("pair"), vec![sym("add"), vec![sym("call"), "rt_err_pair"]], vec![sym("remove")]],
+        vec!["trap", sym("int"), vec![sym("add"), vec![sym("call"), "rt_err_not_num"]], vec![sym("remove")]],
+        vec!["trap", sym("i64"), vec![sym("add"), vec![sym("call"), "rt_err_i64_val"]], vec![sym("remove")]],
+        vec!["trap", sym("bounds"), vec![sym("add"), vec![sym("call"), "rt_prim_oob"]], vec![sym("remove")]],
+        vec!["trap", sym("arity"), vec![sym("add"), vec![sym("call"), "rt_err_arity"]], vec![sym("remove")]],
+        vec![
+            "trap",
+            sym("overflow"),
+            vec![sym("add"), vec![sym("call"), "rt_err_i64raw_ovf"]],
+            vec![sym("remove")]
+        ],
+        vec!["trap", sym("cap"), vec![sym("add"), vec![sym("call"), "rt_sb_cap_err"]], vec![sym("remove")]],
+        vec![
+            "trap",
+            sym("stack"),
+            vec![sym("add"), vec![sym("call"), "rt_sb_stack_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "trap",
+            sym("fuel"),
+            vec![sym("add"), vec![sym("call"), "rt_sandbox_fuel_err"]],
+            vec![sym("remove")]
+        ],
+        vec!["trap", sym("oom"), vec![sym("add"), vec![sym("call"), "rt_gc_oom"]], vec![sym("remove")]],
+        vec!["trap", sym("user"), vec![sym("add"), vec![sym("call"), "rt_b_error"]], vec![sym("remove")]],
+        vec![
+            "unreachable",
+            sym("always"),
+            vec![sym("add"), vec![sym("call"), "rt_err_type"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.catch-ret",
+            sym("values-0-1"),
+            vec![sym("add"), vec![sym("tail"), "rt_unwind_return"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            "h.catch-ret",
+            sym("values-n"),
+            vec![sym("add"), vec![sym("cjmp"), "rt_unwind_return"], vec![sym("call"), "rt_arena_unwind_to"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("prologue")],
+            sym("stack-guard"),
+            vec![sym("add"), vec![sym("cjmp"), "rt_sb_stack_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("prologue")],
+            sym("frame-above-i32"),
+            vec![sym("add"), vec![sym("tail"), "rt_sb_stack_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("prologue")],
+            sym("sandbox-fuel"),
+            vec![sym("add"), vec![sym("cjmp"), "rt_sandbox_fuel_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("loop-header")],
+            sym("sandbox-fuel-frameless"),
+            vec![sym("add"), vec![sym("cjmp"), "rt_sandbox_fuel_err"]],
+            vec![sym("remove")]
+        ],
+        vec![
+            vec![sym("fn"), sym("loop-header")],
+            sym("sandbox-fuel-framed"),
+            vec![sym("add"), vec![sym("call"), "rt_sandbox_fuel_err"]],
+            vec![sym("remove")]
+        ]
+    ]
+}
+
+/// Runtime names the x86-64 selectors only compare and never emit as an edge: the syscall name table, the `nogc` /
+/// `nhr` whitelists, the noreturn-label predicate, the stack-guard matcher, name-prefix tests and the JIT-only init.
+pub fn xav_x64_lower_edge_non_edges() -> Vec<Val> {
+    vec![
+        "rt_sigaction",
+        "rt_err_",
+        "rt_arena_",
+        "rt_fatal_str",
+        "rt_prim_oob_val",
+        "rt_map_get_str_range",
+        "rt_ffi_memset",
+        "rt_equal_bool",
+        "rt_b_recv_stash_put",
+        "rt_b_map_has_sym_raw",
+        "rt_b_map_has_raw",
+        "rt_b_map_has",
+        "rt_b_map_get_sym_raw",
+        "rt_b_map_get_raw",
+        "rt_b_map_get",
+        "rt_b_fx_sub",
+        "rt_b_fx_mul",
+        "rt_b_fx_mod",
+        "rt_b_fx_div",
+        "rt_b_fx_add",
+        "rt_b_equal",
+        "rt_w1d_strbuf_writable",
+        "rt_w2s_jit_init_freeze"
+    ]
+}
+
+/// RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges.
+pub fn xav_x64_lower_edge_data_syms() -> Vec<Val> {
+    vec!["rt_has_fsgsbase", "rt_has_avx2_fma"]
+}
+
+/// True for a well-formed edge `(KIND CALLEE)` of the lowering edge table.
+// local
+fn xav_x64_edge_ok_p(e: Val) -> bool {
+    (
+        pairp(e) &&
+        (
+            (xav_list_len(e) == 2) &&
+            (
+                stringp(nth(1, e)) &&
+                (
+                    al_eq(head(e), sym("call")) ||
+                    (al_eq(head(e), sym("tail")) || (al_eq(head(e), sym("cjmp")) || al_eq(head(e), sym("addr"))))
+                )
+            )
+        )
+    )
+}
+
+/// True when every element of `es` is a well-formed edge.
+// local
+fn xav_x64_edges_ok_p(es: Val) -> bool {
+    if es.is_none() {
+        true
+    } else if al_truthy(&(xav_x64_edge_ok_p(head(es)))) {
+        xav_x64_edges_ok_p(tail(es))
+    } else {
+        None
+    }
+}
+
+/// First malformed row of the lowering edge table as a diagnostic, or "" when every row is well formed.
+pub fn xav_x64_lower_edges_err(rows: Vec<Val>) -> String {
+    if rows.is_none() {
+        ""
+    } else {
+        let r = head(rows);
+        if (pairp(r) &&
+            (xav_list_len(r) == 4) &&
+            (stringp(nth(0, r)) || pairp(nth(0, r))) &&
+            symbolp(nth(1, r)) &&
+            pairp(nth(2, r)) &&
+            al_eq(head(nth(2, r)), sym("add")) &&
+            al_truthy(&(xav_x64_edges_ok_p(tail(nth(2, r))))) &&
+            pairp(nth(3, r)) &&
+            al_eq(head(nth(3, r)), sym("remove")) &&
+            al_truthy(&(xav_x64_edges_ok_p(tail(nth(3, r))))) &&
+            (pairp(tail(nth(2, r))) || pairp(tail(nth(3, r))))) {
+            xav_x64_lower_edges_err(tail(rows))
+        } else {
+            concat("malformed x86-64 lowering edge row: ", r.to_string())
+        }
+    }
+}
+
+/// Callee names of every edge in `es` onto `acc`.
+// local
+fn xav_x64_edge_names(es: Val, acc: Val) -> Val {
+    if es.is_none() {
+        acc
+    } else {
+        xav_x64_edge_names(tail(es), cons(nth(1, head(es)), acc))
+    }
+}
+
+/// Every runtime name the table accounts for (row add / remove callees, non-edges, data symbols), for the static scan.
+pub fn xav_x64_lower_edge_names(rows: Vec<Val>, acc: Val) -> Vec<Val> {
+    if rows.is_none() {
+        append(acc, xav_x64_lower_edge_non_edges(), xav_x64_lower_edge_data_syms())
+    } else {
+        xav_x64_lower_edge_names(tail(rows), xav_x64_edge_names(tail(nth(2, head(rows))), xav_x64_edge_names(tail(nth(3, head(rows))), acc)))
     }
 }
 

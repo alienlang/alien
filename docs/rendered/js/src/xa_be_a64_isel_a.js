@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 99 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 112 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -518,7 +518,7 @@ function xaBeA64EntryParamSplit(params, gidx, fidx, eidx, locMap, vmap, liveM, t
     const targs = xaAirRaTgtArgs(target);
     const tfp = xaAirRaTgtFp(target);
     if (al_truthy(fpOrSimd)) {
-      if ((fidx < 8n)) {
+      if (al_truthy(xaAirIntFpArgRegP(null, fidx))) {
         return xaBeA64EntryParamSplit(tail(params), gidx, al_wrap((fidx + 1n)), eidx, locMap, vmap, liveM, target, ((loc === null) ? regPairs : cons(cons(loc, nth(fidx, tfp)), regPairs)), extras);
       } else {
         const nextEidx = al_wrap((eidx + (al_truthy(simdP) ? 2n : 1n)));
@@ -2410,7 +2410,7 @@ function xaBeA64SplitCallArgs(args, gidx, fidx, eidx, vmap, valtbl, locMap, regP
     const targs = ["x0", "x1", "x2", "x3", "x4", "x5", "x6", "x7"];
     const tfp = ["d0", "d1", "d2", "d3", "d4", "d5", "d6", "d7"];
     if (al_truthy(fpOrSimd)) {
-      if ((fidx < 8n)) {
+      if (al_truthy(xaAirIntFpArgRegP(null, fidx))) {
         const dstReg = nth(fidx, tfp);
         if (al_eq(tag, sym("var"))) {
           const loc0 = xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(op)));
@@ -2897,5 +2897,219 @@ function xaBeA64EmitFminmax(opstr, dstXloc, opA, opB, locMap, vmap, fr, dataMap,
   const __th_2 = xaBeA64Emit([sym("fcmp-d"), ra, rb], __th_1);
   const __th_3 = xaBeA64Emit([sym("fcsel-d"), rD, ra, rb, (al_equal(opstr, "l.fmin") ? "mi" : "gt")], __th_2);
   return xaBeA64StoreFpr(dstXloc, rD, fr, __th_3);
+}
+
+/** Lower single- or multi-value call return reception across FPR and GPR/TC lanes, skipping unused MV lanes. */
+function xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st) {
+  if ((dsts === null)) {
+    return st;
+  } else {
+    const sp = xaBeA64SplitRecvDstsEx(dsts, locMap, vmap, fr, useCntM, 0n, null, null, null, null);
+    const gprRa = nth(0n, sp);
+    const gprXl = nth(1n, sp);
+    const gprLive = nth(2n, sp);
+    const fpPairs = nth(3n, sp);
+    const fpMovs = xaBeA64ResolveParcopyFast(fpPairs);
+    const st1 = (
+      (pairp(fpMovs) && al_eq(head(fpMovs), sym("err")))
+        ? (() => { throw new Error(("A64 recv FP parcopy error: " + nth(1n, fpMovs))); })()
+        : xaBeA64EmitParcopyMovs(fpMovs, fr, st)
+    );
+    const ng = xaListLen(gprXl);
+    if ((ng === 0n)) {
+      return st1;
+    } else if ((ng === 1n)) {
+      if (al_truthy(head(gprLive))) {
+        return xaBeA64StoreGpr(head(gprXl), 0n, st1);
+      } else {
+        return st1;
+      }
+    } else {
+      return xaBeA64EmitMvGprRecvCore(gprRa, gprXl, gprLive, fr, null, st1);
+    }
+  }
+}
+
+/** Lower single- or multi-value call return reception across both FPR and GPR/TC return lanes. */
+function xaBeA64EmitRecvResults(dsts, locMap, vmap, fr, st) {
+  return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, null, st);
+}
+
+/** Compute the base pointer to GC-staged argv slots (or 0 when `argc == 0`) into `reg`. */
+function xaBeA64EmitArgvPtr(reg, argc, fr, st) {
+  if ((argc === 0n)) {
+    return xaBeA64Emit([sym("movz"), reg, 0n, 0n], st);
+  } else {
+    return xaBeA64EmitAddOff(reg, 29n, xaBeA64StageArgvOff(fr, argc), 17n, st);
+  }
+}
+
+/** Check whether all closure-call arguments are GPR/val (eligible for the inline direct `blr` fast path). */
+function xaBeA64ArgsAllGprP(args, valtbl) {
+  if ((args === null)) {
+    return true;
+  } else {
+    const oty = xaAirVOpType(head(args), valtbl);
+    const rk = xaAirRaRepKind(xaAirRaNormRep(((oty === null) ? "val" : oty)));
+    if ((al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")))) {
+      return null;
+    } else {
+      return xaBeA64ArgsAllGprP(tail(args), valtbl);
+    }
+  }
+}
+
+/**
+ * Lower `call.clo` / `h.mv.call`: inline tag-4 + arity check with direct `blr` for <=8 GPR args,
+ * falling back to GC-staged argv + `rt_call_clo` for variadic, mismatched, or multi-value calls.
+ */
+function xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, useCntM, st) {
+  const opClo = head(args);
+  const cargs = tail(args);
+  const argc = xaListLen(cargs);
+  if (((argc <= 8n) && (xaListLen(dsts) <= 1n) && al_truthy(xaBeA64ArgsAllGprP(cargs, valtbl)))) {
+    const lslowR = xaBeA64NewLbl(".Lccslw_", st);
+    const lslow = head(lslowR);
+    const ldoneR = xaBeA64NewLbl(".Lccdn_", tail(lslowR));
+    const ldone = head(ldoneR);
+    const st0 = tail(ldoneR);
+    const st1a = (() => {
+      const __th_1 = st0;
+      const __th_2 = xaBeA64LoadOpGpr(opClo, 16n, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeA64Emit([sym("and-bm"), 17n, 16n, 0n, 2n], __th_2);
+      const __th_4 = xaBeA64Emit([sym("cmp-i"), 17n, 4n], __th_3);
+      const __th_5 = xaBeA64Emit([sym("bcond"), "ne", lslow], __th_4);
+      return xaBeA64Emit([sym("ldur-x"), 17n, 16n, 12n], __th_5);
+    })();
+    const st1 = (
+      (argc === 0n)
+        ? xaBeA64Emit([sym("cbnz"), 17n, lslow], st1a)
+        : (() => {
+          const __th_1 = st1a;
+          const __th_2 = xaBeA64Emit([sym("cmp-i"), 17n, argc], __th_1);
+          return xaBeA64Emit([sym("bcond"), "ne", lslow], __th_2);
+        })()
+    );
+    const cloPair = (
+      al_eq(xaAirVOpTag(opClo), sym("var"))
+        ? [cons("x9", xaBeA64RaLoc(locMap, xaAirRaVmapGet(vmap, xaAirVOpArg1(opClo))))]
+        : null
+    );
+    const st2 = xaBeA64EmitFixedArgsSetup(cargs, cloPair, valtbl, locMap, vmap, fr, dataMap, st1);
+    const st3 = (
+      al_eq(xaAirVOpTag(opClo), sym("var"))
+        ? st2
+        : xaBeA64LoadOpGpr(opClo, 9n, locMap, vmap, fr, null, dataMap, st2)
+    );
+    const st4 = (() => {
+      const __th_1 = st3;
+      const __th_2 = xaBeA64Emit([sym("ldur-x"), 16n, 9n, 4n], __th_1);
+      const __th_3 = xaBeA64Emit([sym("blr"), 16n], __th_2);
+      return xaBeA64Emit([sym("lbl"), ldone], __th_3);
+    })();
+    const st5a = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, [cons([sym("lbl"), lslow], nth(1n, st4)), nth(0n, st4), nth(2n, st4)]);
+    const st5b = (() => {
+      const __th_1 = st5a;
+      const __th_2 = xaBeA64LoadOpGpr(opClo, 0n, locMap, vmap, fr, null, dataMap, __th_1);
+      const __th_3 = xaBeA64EmitImm64(1n, argc, __th_2);
+      const __th_4 = xaBeA64EmitArgvPtr(2n, argc, fr, __th_3);
+      const __th_5 = xaBeA64Emit([sym("bl"), "rt_call_clo"], __th_4);
+      const __th_6 = xaBeA64ScrubStageSlots(argc, fr, __th_5);
+      return xaBeA64Emit([sym("b"), ldone], __th_6);
+    })();
+    const st5 = [nth(1n, st5b), nth(0n, st5b), nth(2n, st5b)];
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st5);
+  } else {
+    const st0 = (
+      al_truthy(xaBeA64DstsNeedMvP(dsts, useCntM, null))
+        ? xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], st)
+        : st
+    );
+    const st1 = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, st0);
+    const st2 = xaBeA64LoadOpGpr(opClo, 0n, locMap, vmap, fr, null, dataMap, st1);
+    const __th_1 = (() => {
+      const __th_1 = st2;
+      const __th_2 = xaBeA64EmitImm64(1n, argc, __th_1);
+      const __th_3 = xaBeA64EmitArgvPtr(2n, argc, fr, __th_2);
+      return xaBeA64Emit([sym("bl"), "rt_call_clo"], __th_3);
+    })();
+    const __th_2 = xaBeA64ScrubStageSlots(argc, fr, __th_1);
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, __th_2);
+  }
+}
+
+/** Lower `call.clo` / `h.mv.call` using conservative full-MV reception when use counts are absent. */
+function xaBeA64EmitCallClo(dsts, args, locMap, vmap, fr, valtbl, dataMap, st) {
+  return xaBeA64EmitCallCloEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, null, st);
+}
+
+/** Lower `call.rt` via GC-staged `(argc, argv)` for variadic runtime entries or fixed AAPCS64 register setup. */
+function xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, useCntM, st) {
+  const rtName = xaAirVCalleeName(args);
+  const cargs = tail(args);
+  const varP = xaBeA64RtVariadicP(rtName);
+  const st0 = (
+    al_truthy(xaBeA64DstsNeedMvP(dsts, useCntM, null))
+      ? xaBeA64Emit([sym("str-x"), 31n, 28n, 224n], st)
+      : st
+  );
+  if (al_truthy(varP)) {
+    const argc = xaListLen(cargs);
+    const st1 = xaBeA64StageArgvLoop(cargs, 0n, argc, fr, locMap, vmap, dataMap, st0);
+    const __th_1 = (() => {
+      const __th_1 = st1;
+      const __th_2 = xaBeA64EmitImm64(0n, argc, __th_1);
+      const __th_3 = xaBeA64EmitArgvPtr(1n, argc, fr, __th_2);
+      return xaBeA64Emit([sym("bl"), rtName], __th_3);
+    })();
+    const __th_2 = xaBeA64ScrubStageSlots(argc, fr, __th_1);
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, __th_2);
+  } else {
+    const st1 = (() => {
+      const __th_1 = st0;
+      const __th_2 = xaBeA64EmitFixedArgsSetup(cargs, null, valtbl, locMap, vmap, fr, dataMap, __th_1);
+      return xaBeA64Emit([sym("bl"), rtName], __th_2);
+    })();
+    return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st1);
+  }
+}
+
+/** Lower `call.rt` using conservative full-MV reception when use counts are absent. */
+function xaBeA64EmitCallRt(dsts, args, locMap, vmap, fr, valtbl, dataMap, st) {
+  return xaBeA64EmitCallRtEx(dsts, args, locMap, vmap, fr, valtbl, dataMap, null, st);
+}
+
+/**
+ * Stage the arguments of a direct `call` / `call.u` instruction `ins` (operands `args`, callee first) into
+ * `x0..x7` / `d0..d7` and the TC `extra-args` area, with today's fixed convention.
+ */
+function xaBeA64CallStageArgs(ins, args, valtbl, locMap, vmap, fr, dataMap, st) {
+  return xaBeA64EmitFixedArgsSetup(tail(args), null, valtbl, locMap, vmap, fr, dataMap, st);
+}
+
+/** Receive the results `dsts` of a direct call instruction `ins` from their ABI registers and the TC multi-value lanes. */
+function xaBeA64CallRecv(ins, dsts, locMap, vmap, fr, useCntM, st) {
+  return xaBeA64EmitRecvResultsEx(dsts, locMap, vmap, fr, useCntM, st);
+}
+
+/**
+ * Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+ * rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+ */
+function xaBeA64Tier2OutBytes(x) {
+  return 0n;
+}
+
+/** True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet. */
+function xaBeA64Tier2InP(x) {
+  return null;
+}
+
+/**
+ * Text of the `(tier2-v1 ...)` section of one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`;
+ * "" while dumps stay `-v1`.
+ */
+function xaBeA64Tier2DumpEv(afn, irList) {
+  return "";
 }
 

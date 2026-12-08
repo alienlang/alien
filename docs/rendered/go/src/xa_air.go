@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 255 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 262 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1573,6 +1573,10 @@ func xaAirFactValidP(f any) any {
 			return (numberp(k) && (f64p(k) == nil) && (k >= 0) && (k <= 1048576))
 		} else if (alEqual(hd, "len-class") && alEqual(n, 2)) {
 			return (stringp(nth(1, f)) && (alLen(nth(1, f)) > 0))
+		} else if (alEqual(hd, "len-lin") && (n >= 2) && (n <= 6)) {
+			return xaAirFactLenLinOkP(nth(1, f), alTail(alTail(f)))
+		} else if (alEqual(hd, "shape") && alEqual(n, 2)) {
+			return (stringp(nth(1, f)) && (alLen(nth(1, f)) > 0))
 		} else {
 			return nil
 		}
@@ -1581,14 +1585,102 @@ func xaAirFactValidP(f any) any {
 	}
 }
 
+// True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+func xaAirFactLenLinTermOkP(tm any) any {
+	return alAnd(
+		pairp(tm),
+		func() any {
+			return alAnd(
+				xaAirProperListP(tm),
+				func() any {
+					return alAnd(
+						(xaListLen(tm) == 2),
+						func() any {
+							return func() any {
+								c := nth(0, tm)
+								p := nth(1, tm)
+								return (numberp(c) && (f64p(c) == nil) && (c >= 1) && (c <= 65536) && stringp(p) && (alLen(p) > 0))
+							}()
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+// 0..4 well-formed peer terms.
+func xaAirFactLenLinOkP(k any, terms any) any {
+	return alAnd(
+		numberp(k),
+		func() any {
+			return alAnd(
+				(f64p(k) == nil),
+				func() any {
+					return alAnd(
+						(k < 1099511627776),
+						func() any {
+							return alAnd(
+								(k > -1099511627776),
+								func() any {
+									return alAnd(
+										(pairp(terms) || (k >= 0)),
+										func() any {
+											return alAnd((xaListLen(terms) <= 4), func() any { return xaAirFactLenLinTermsOkP(terms) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+func xaAirFactLenLinTermsOkP(terms any) any {
+	if (terms == nil) {
+		return true
+	} else if (!pairp(terms)) {
+		return nil
+	} else if alTruthy(xaAirFactLenLinTermOkP(alHead(terms))) {
+		return xaAirFactLenLinTermsOkP(alTail(terms))
+	} else {
+		return nil
+	}
+}
+
+// True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+// such facts must be dropped or renamed whenever their carrier is copied out of that function.
+func xaAirFactPeerP(f any) any {
+	return alAnd(
+		pairp(f),
+		func() any {
+			return alAnd(
+				xaAirFactValidP(f),
+				func() any {
+					return (alEqual(alHead(f), "len-of") || (alEqual(alHead(f), "len-lin") && pairp(alTail(alTail(f)))))
+				},
+			)
+		},
+	)
+}
+
 // Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 func xaAirFactDynP(f any) any {
 	if (!alTruthy(xaAirFactValidP(f))) {
 		return nil
 	} else if stringp(f) {
 		return (alEqual(f, "fix") || alEqual(f, "nonzero"))
-	} else if (alEqual(alHead(f), "len-is") || alEqual(alHead(f), "len-class")) {
+	} else if (alEqual(alHead(f), "len-is") ||
+		alEqual(alHead(f), "len-class") ||
+		alEqual(alHead(f), "len-lin")) {
 		return nil
+	} else if alEqual(alHead(f), "shape") {
+		return true
 	} else {
 		return true
 	}
@@ -1831,6 +1923,10 @@ func xaAirOpInfoLFl(op any) any {
 		return []any{"l", "op", 3, 3, 0, 0}
 	} else if alEqual(op, "l.fmsub") {
 		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "l.f16.widen") {
+		return []any{"l", "op", 1, 1, 0, 0}
+	} else if alEqual(op, "l.f16.narrow") {
+		return []any{"l", "op", 1, 1, 0, 0}
 	} else if alEqual(op, "l.fcmp") {
 		return []any{"l", "op", 2, 3, 0, 0}
 	} else if alEqual(op, "l.fmin") {
@@ -2023,6 +2119,7 @@ func xaAirOpInfoL(op any) any {
 // double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
 // `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
 // lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+// `v.sdot` (signed i16/i8 dot into i32 lanes) and `v.f16.widen` / `v.f16.narrow` are typed but no backend lowers them yet.
 func xaAirOpInfoV(op any) any {
 	if alEqual(op, "v.load") {
 		return []any{"l", "op", 3, 3, 1, 16}
@@ -2050,6 +2147,12 @@ func xaAirOpInfoV(op any) any {
 		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.fma") {
 		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "v.sdot") {
+		return []any{"l", "op", 3, 3, 0, 0}
+	} else if alEqual(op, "v.f16.widen") {
+		return []any{"l", "op", 2, 2, 0, 0}
+	} else if alEqual(op, "v.f16.narrow") {
+		return []any{"l", "op", 2, 2, 0, 0}
 	} else if alEqual(op, "v.broadcast") {
 		return []any{"l", "op", 1, 2, 0, 0}
 	} else if alEqual(op, "v.cmpeq") {
@@ -2669,6 +2772,109 @@ func xaAirVVecTypeP(ty any) any {
 		alEqual(alHead(ty), alSym("vec")) &&
 		pairp(alTail(ty)) &&
 		pairp(alTail(alTail(ty))))
+}
+
+// True for the five W13-D ops (`v.sdot`, `v.f16.*`, `l.f16.*`): typed here, rejected by every backend until W13-D.
+func xaAirVTypingW13OpP(opstr any) bool {
+	return (alEqual(opstr, "v.sdot") ||
+		alEqual(opstr, "v.f16.widen") ||
+		alEqual(opstr, "v.f16.narrow") ||
+		alEqual(opstr, "l.f16.widen") ||
+		alEqual(opstr, "l.f16.narrow"))
+}
+
+// True when `ty` is exactly the vector type `(vec EL N)`.
+func xaAirVVecShapeP(ty any, el string, n int64) bool {
+	return (alTruthy(xaAirVVecTypeP(ty)) && alEqual(alStr(nth(1, ty)), el) && alEqual(nth(2, ty), n))
+}
+
+// Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+// the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+func xaAirVCheckInstTypingW13(inst any, valtbl any, fnName any, blkName any, errs any) any {
+	opstr := alStr(xaAirInstOp(inst))
+	args := xaAirInstArgs(inst)
+	dsts := xaAirInstDsts(inst)
+	src := xaAirInstSrc(inst)
+	d0ty := func() any { if (pairp(dsts) && (alTail(dsts) == nil)) { return xaAirVDstType(alHead(dsts)) }; return nil }()
+	nargs := xaListLen(args)
+	t0 := func() any { if (nargs >= 1) { return xaAirVOpType(nth(0, args), valtbl) }; return nil }()
+	t1 := func() any { if (nargs >= 2) { return xaAirVOpType(nth(1, args), valtbl) }; return nil }()
+	t2 := func() any { if (nargs >= 3) { return xaAirVOpType(nth(2, args), valtbl) }; return nil }()
+	ok := func() any {
+		if alEqual(opstr, "v.sdot") {
+			return alAnd(
+				(nargs == 3),
+				func() any {
+					return alAnd(
+						xaAirVVecShapeP(d0ty, "i32", 4),
+						func() any {
+							return alAnd(
+								xaAirVVecShapeP(t0, "i32", 4),
+								func() any {
+									return alOr(
+										alAnd(xaAirVVecShapeP(t1, "i16", 8), func() any { return xaAirVVecShapeP(t2, "i16", 8) }),
+										func() any {
+											return alAnd(xaAirVVecShapeP(t1, "i8", 16), func() any { return xaAirVVecShapeP(t2, "i8", 16) })
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		} else if alEqual(opstr, "v.f16.widen") {
+			h := nth(1, args)
+			return alAnd(
+				(nargs == 2),
+				func() any {
+					return alAnd(
+						xaAirVVecShapeP(d0ty, "f32", 4),
+						func() any {
+							return alAnd(
+								xaAirVVecShapeP(t0, "i16", 8),
+								func() any {
+									return (alEq(xaAirVOpTag(h), alSym("imm-i")) &&
+										(alEqual(xaAirVOpArg1(h), 0) || alEqual(xaAirVOpArg1(h), 1)))
+								},
+							)
+						},
+					)
+				},
+			)
+		} else if alEqual(opstr, "v.f16.narrow") {
+			return alAnd(
+				(nargs == 2),
+				func() any {
+					return alAnd(
+						xaAirVVecShapeP(d0ty, "i16", 8),
+						func() any {
+							return alAnd(xaAirVVecShapeP(t0, "f32", 4), func() any { return xaAirVVecShapeP(t1, "f32", 4) })
+						},
+					)
+				},
+			)
+		} else if alEqual(opstr, "l.f16.widen") {
+			return alAnd(
+				(nargs == 1),
+				func() any {
+					return alAnd(xaAirVTypeIsP(d0ty, "f32"), func() any { return xaAirVTypeIsP(t0, "i64") })
+				},
+			)
+		} else {
+			return alAnd(
+				(nargs == 1),
+				func() any {
+					return alAnd(xaAirVTypeIsP(d0ty, "i64"), func() any { return xaAirVTypeIsP(t0, "f32") })
+				},
+			)
+		}
+	}()
+	if alTruthy(ok) {
+		return errs
+	} else {
+		return xaAirVPushErr(errs, fnName, blkName, src, alCat(opstr, " has invalid operand or result types"))
+	}
 }
 
 // Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).

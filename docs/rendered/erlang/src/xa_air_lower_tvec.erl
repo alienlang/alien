@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 24 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 28 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_tvec_bits_idx_p/1, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7]).
+-export([xa_air_h2l_tvec_kind_str/1, xa_air_h2l_tvec_subtag/1, xa_air_h2l_tvec_scale/1, xa_air_h2l_tvec_ety/1, xa_air_h2l_tvec_float_p/1, xa_air_h2l_packed_set_kind/1, xa_air_h2l_tvec_len_kind/1, xa_air_h2l_tvec_ref_kind/7, xa_air_h2l_tvec_bits_idx_p/1, xa_air_h2l_emit_tvec_ref/12, xa_air_h2l_emit_tvec_ref_chk/12, xa_air_h2l_emit_tvec_ref_trap/12, xa_air_h2l_close_trap_call/5, xa_air_h2l_emit_tvec_ref_join/12, xa_air_h2l_emit_packed_set/7, xa_air_l_worker_drop_guards/1, xa_air_wproof_certify_fns/2, xa_air_wproof_l_check/1, xa_air_wproof_module_proposals_p/1]).
 
 %% Element kind name string for packed vector kind tag ('f64 'f32 'i64 'i32 'u8).
 xa_air_h2l_tvec_kind_str(Ek) ->
@@ -725,6 +725,25 @@ xa_air_h2l_emit_packed_set(Ek, Args, KnownV, KnownI, KnownX, Dst, St) ->
     end,
     S10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(al_car(Join), [al_car(Ret)], Src), al_cdr(Ret)),
     xa_air_h2l_open_blk(al_car(Join), [[Dst, "val", nil]], nil, S10).
+
+%% Drop the entry guards a guard-eliding worker may skip; B calls this where `__air_lam_<name>_f64` is built.
+%% The stub drops nothing and returns the function unchanged.
+xa_air_l_worker_drop_guards(Fn) ->
+    Fn.
+
+%% Module-wide certifier on final AIR-H, run before any chunk split; returns `(fns . data-kinds)`. With no
+%% proposals in the module (always, until W13-C) both inputs come back unchanged.
+xa_air_wproof_certify_fns(Fns, DataKinds) ->
+    al_cons(Fns, DataKinds).
+
+%% AIR-L revalidation of `wproof` call sites at the end of `xa-air-opt-l-fn`; the stub returns the function.
+xa_air_wproof_l_check(Lfn) ->
+    Lfn.
+
+%% Sound over-approximation of "this module may carry W13-C proof proposals", which keeps chunk-local workers
+%% (that never see a certificate table) off such modules. The stub reports none.
+xa_air_wproof_module_proposals_p(Cmod) ->
+    nil.
 
 %% Alien semantics helpers
 

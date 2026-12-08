@@ -2341,6 +2341,11 @@
               (let ((e2 (if alt (xal-check-one-uniq kind alt oi obj-uchk all-uexp own-uexp) nil)))
                 (if e2 e2 (xal-check-obj-uniq-rels rbin npos n oi obj-uchk all-uexp own-uexp))))))))))
 
+;; Full XIF1 `abi-entry` link check (worker alias owners and the shape of every relocation against one), owned by the
+;; W13-C shard xa-xao-abi-entry-verify-links; returns the first diagnostic or nil.
+(def xal-verify-abi-rels ((iobjs (list xal-IdxObjPair)) (is-a64 bool))
+  (xa-xao-abi-entry-verify-links iobjs is-a64))
+
 ;; Verify !unique contract consistency for every object's external relocations.
 (def xal-verify-uniq-links-loop ((iobjs (list xal-IdxObjPair)) (all-uexp xal-OwnerMaskMap))
   (if (null iobjs)
@@ -2465,7 +2470,8 @@
      (xal-let-chain (values nil)
          ((bind-ok (is-a64 arch-err) (xal-detect-arch objs))
           (iobjs (xal-idx-list objs 0 nil))
-          (fail-if (or (xal-check-dup-syms iobjs) (xal-verify-uniq-links iobjs) (xal-verify-borrow-links iobjs) (xal-verify-cap-links iobjs)))
+          (fail-if (or (xal-check-dup-syms iobjs) (xal-verify-uniq-links iobjs) (xal-verify-abi-rels iobjs is-a64) (xal-verify-borrow-links iobjs)
+                       (xal-verify-cap-links iobjs)))
           ;; Pass 1: Layout .text and .data, build compact global sym_va HAMT
           (tlay (xal-p1-layout-text iobjs is-a64 veneer-thresh))
           (fail-if (at tlay 12))

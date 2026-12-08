@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 196 fns, 0 structs | 15 effectful]
+// [Alien pure view (rust) | 198 fns, 0 structs | 15 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -230,14 +230,21 @@ pub fn xa_cli_strict_types_p() -> Val {
     }
 }
 
-/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+/// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 pub fn xa_cflags_with_tc(cflags: Val, no_tc: Val, strict_tc: Val) -> Val {
     let pend = xa_nth_safe(7, cflags);
     let mt = xa_nth_safe(9, cflags);
     let acr = xa_nth_safe(10, cflags);
     if (no_tc.is_none() && strict_tc.is_none()) {
         cflags
-    } else if (!acr.is_none()) {
+    } else {
+        xa_cflags_keep11(xa_cflags_tc_core(cflags, no_tc, strict_tc, pend, mt, acr), cflags)
+    }
+}
+
+/// Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+pub fn xa_cflags_tc_core(cflags: Val, no_tc: Val, strict_tc: Val, pend: Val, mt: Val, acr: Val) -> Val {
+    if (!acr.is_none()) {
         vec![
             xa_nth_safe(0, cflags),
             xa_nth_safe(1, cflags),
@@ -299,6 +306,17 @@ pub fn xa_cflags_with_tc(cflags: Val, no_tc: Val, strict_tc: Val) -> Val {
             pend,
             true
         ]
+    }
+}
+
+/// `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+/// `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+pub fn xa_cflags_keep11(ncf: Val, cf: Val) -> Val {
+    let k = xa_nth_safe(11, cf);
+    if k.is_none() {
+        ncf
+    } else {
+        xa_xao_cflags_put11(ncf, 0, k, None)
     }
 }
 
@@ -375,13 +393,13 @@ pub fn xa_cmod_sdk_ver(mod_: Val) -> Val {
     }
 }
 
-/// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+/// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 pub fn xa_cflags_with_mt(cflags: Val, mt_opts: Val) -> Val {
     if mt_opts.is_none() {
         cflags
     } else {
         let acr = xa_nth_safe(10, cflags);
-        if (!acr.is_none()) {
+        xa_cflags_keep11(if (!acr.is_none()) {
             vec![
                 xa_nth_safe(0, cflags),
                 xa_nth_safe(1, cflags),
@@ -408,7 +426,7 @@ pub fn xa_cflags_with_mt(cflags: Val, mt_opts: Val) -> Val {
                 xa_nth_safe(8, cflags),
                 mt_opts
             ]
-        }
+        }, cflags)
     }
 }
 
@@ -417,12 +435,12 @@ pub fn xa_cmod_acr_preempt_p(mod_: Val) -> Val {
     (!(xa_nth_safe(10, xa_cmod_cflags(mod_))).is_none())
 }
 
-/// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+/// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 pub fn xa_cmod_with_acr_preempt(mod_: Val) -> Val {
     let cf = xa_cmod_cflags(mod_);
     xa_cmod_set_cflags(
         mod_,
-        vec![
+        xa_cflags_keep11(vec![
             xa_nth_safe(0, cf),
             xa_nth_safe(1, cf),
             xa_nth_safe(2, cf),
@@ -434,7 +452,7 @@ pub fn xa_cmod_with_acr_preempt(mod_: Val) -> Val {
             xa_nth_safe(8, cf),
             xa_nth_safe(9, cf),
             true
-        ]
+        ], cf)
     )
 }
 
@@ -446,7 +464,7 @@ pub fn xa_trace_cache_retcounts(mod_: Val) -> Val {
         let cf = xa_cmod_cflags(mod_);
         xa_cmod_set_cflags(
             mod_,
-            xa_cflags_with_tc(vec![
+            xa_cflags_keep11(xa_cflags_with_tc(vec![
                 nth(0, cf),
                 nth(1, cf),
                 nth(2, cf),
@@ -455,7 +473,7 @@ pub fn xa_trace_cache_retcounts(mod_: Val) -> Val {
                 xa_nth_safe(5, cf),
                 None,
                 xa_nth_safe(7, cf)
-            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf))
+            ], xa_nth_safe(6, cf), xa_nth_safe(8, cf)), cf)
         )
     }
 }

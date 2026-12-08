@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 152 fns, 0 structs | 7 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 9 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2147,7 +2147,7 @@ def xa_xao_unpack_extforms(extforms):
         _ok1 = xa_xao_chk_extalist(head(extforms))
         raw_items = head(tail(extforms))
         _ok2 = xa_xao_chk_ifitems(raw_items)
-        items = xa_nte_items(raw_items)
+        items = xa_xao_abi_entry_stale_rebuild(xa_nte_items(raw_items))
         _t18 = xa_tref_chk_items_t18(items, None, None)
         return cons(head(extforms), items)
     else:
@@ -2303,7 +2303,7 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
         if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
-    mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
+    mod0 = xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid))
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
     _ffi = xa_ffi_validate_mod(mod1a)
@@ -2400,10 +2400,11 @@ def xa_compile_xao_a64_core_fmt(forms0, objid, extalist, forcehooks, ifitems, xa
     ca = xa_be_a64_x86data_to_a64_loop(reverse(c5), None)
     cres = (xa_be_a64_enc_data_xao_bin(ca) if al_truthy(xao7_p) else xa_be_a64_enc_data_xao(ca))
     expnames = xa_export_names_for(mod5)
-    if al_truthy(xao7_p):
-        return xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, True, user_text_end)
-    else:
-        return xa_xao_format_a64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
+    return xa_xao_abi_desc_emit(mod5, lmod, xao7_p, (
+        xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, True, user_text_end)
+        if al_truthy(xao7_p)
+        else xa_xao_format_a64(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
+    ))
 
 # Compile one AArch64 module into `XAO1` text format.
 # !caps: (!jit !io !try)
@@ -2484,4 +2485,69 @@ def xa_compile_xao_a64(forms, objid, extforms):
 def xa_compile_xao7_a64(forms, objid, extforms):
     u = xa_xao_unpack_extforms(extforms)
     return xa_compile_xao7_a64_core(forms, objid, head(u), None, tail(u))
+
+# `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
+# Stage-0, where sys-argv is unavailable).
+# !caps: (!io !try)
+def xa_cli_fp_contract():
+    r = xa_try((lambda : sys_argv()))
+    if (al_eq(al_at(r, 0), sym("ok")) and pairp(al_at(r, 1))):
+        return xa_cli_fp_contract_loop(xa_obj_cli_after_dd(tail(al_at(r, 1))), None)
+    else:
+        return None
+
+# Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+def xa_cli_fp_contract_loop(av, v):
+    if (av is None):
+        return v
+    elif al_equal(head(av), "--fp-contract=fast"):
+        return xa_cli_fp_contract_loop(tail(av), "fast")
+    elif al_equal(head(av), "--fp-contract=off"):
+        return xa_cli_fp_contract_loop(tail(av), "off")
+    else:
+        return xa_cli_fp_contract_loop(tail(av), v)
+
+# Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
+# and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
+# build-mode suffix, which keys the XAO cache).
+def xa_xao_fp_contract_key(mode):
+    if al_equal(mode, "fast"):
+        return "fp-contract=fast"
+    else:
+        return ""
+
+# XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+# xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+# !caps: (!io !try)
+def xa_xao_cmod_fp_contract(cmod):
+    k = xa_xao_fp_contract_key(xa_cli_fp_contract())
+    if al_equal(k, ""):
+        return cmod
+    else:
+        return xa_cmod_set_cflags(cmod, xa_xao_cflags_put11(xa_cmod_cflags(cmod), 0, k, None))
+
+# Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
+def xa_xao_cflags_put11(cf, i, k, acc):
+    if al_num_eq(i, 11):
+        return reverse(cons(k, acc))
+    else:
+        return xa_xao_cflags_put11((tail(cf) if pairp(cf) else None), al_wrap((i + 1)), k, cons((head(cf) if pairp(cf) else None), acc))
+
+# Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off).
+def xa_cmod_fp_contract_key(cmod):
+    k = xa_nth_safe(11, xa_cmod_cflags(cmod))
+    if stringp(k):
+        return k
+    else:
+        return ""
+
+# Formatted XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) extended with the `(abi-desc ...)` records of the
+# finalized guard-eliding workers of `lmod`, through B's xa-air-dual-abi-desc; returns `obj` itself while none exist.
+def xa_xao_abi_desc_emit(cmod, lmod, xao7_p, obj):
+    return xa_air_dual_abi_desc(cmod, lmod, xao7_p, obj)
+
+# Interface items an XAO unit compiles against, after C's stale-record check (src/xa_comp_mod_iface.aln) drops every
+# XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
+def xa_xao_abi_entry_stale_rebuild(items):
+    return xa_xif_abi_entry_stale_items(items)
 

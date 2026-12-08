@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 218 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -265,6 +265,17 @@ func xaOpIdBad(op string) int64 {
 	panic(alCat("Unknown IR opcode: ", op))
 }
 
+// True for the twelve x86-64 MIR opcodes 215..226 reserved for Wave 13 track D (FMA negate, int dot, FP16); the
+// name table maps their mnemonics, but no encoder, sizer or GAS printer accepts them until W13-D lands.
+func xaX64MirW13ReservedP(op any) bool {
+	return (numberp(op) && (op >= 215) && (op <= 226))
+}
+
+// Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
+func xaX64MirW13ReservedErr(op any) any {
+	panic(alCat("Unsupported x86-64 MIR opcode (reserved for W13-D): ", alStr(op)))
+}
+
 // Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 func xaOpIdA(op string) int64 {
 	if alEqual(op, "add-ri") {
@@ -320,6 +331,8 @@ func xaOpIdC(op string) int64 {
 		return 116
 	} else if alEqual(op, "cvtsd2ss-xx") {
 		return 117
+	} else if alEqual(op, "cmpps-xxi") {
+		return 223
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -489,6 +502,18 @@ func xaOpIdP(op string) int64 {
 		return 157
 	} else if alEqual(op, "pxor-xx") {
 		return 168
+	} else if alEqual(op, "pmaddwd-xx") {
+		return 217
+	} else if alEqual(op, "punpcklbw-xx") {
+		return 218
+	} else if alEqual(op, "punpckhbw-xx") {
+		return 219
+	} else if alEqual(op, "psraw-xi") {
+		return 220
+	} else if alEqual(op, "packssdw-xx") {
+		return 222
+	} else if alEqual(op, "pandn-xx") {
+		return 224
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -534,6 +559,8 @@ func xaOpIdS(op string) int64 {
 		return 159
 	} else if alEqual(op, "sha256msg2-xx") {
 		return 160
+	} else if alEqual(op, "shufps-xxi") {
+		return 221
 	} else {
 		return xaOpIdBad(op)
 	}
@@ -567,6 +594,14 @@ func xaOpIdV(op string) int64 {
 		return 213
 	} else if alEqual(op, "vsqrtpd-yy") {
 		return 214
+	} else if alEqual(op, "vfnmadd231sd-xxx") {
+		return 215
+	} else if alEqual(op, "vfnmadd231ss-xxx") {
+		return 216
+	} else if alEqual(op, "vcvtph2ps-xx") {
+		return 225
+	} else if alEqual(op, "vcvtps2ph-xxi") {
+		return 226
 	} else {
 		return xaOpIdV2(op)
 	}
@@ -4727,6 +4762,8 @@ func xaGasInstHigh(op any, ins any) any {
 		return xaGasXidx("  movss ", "dword ptr ", ins)
 	case 210, 211:
 		return xaGasVsib(ins)
+	case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+		return xaX64MirW13ReservedErr(op)
 	case 191:
 		if pairp(alTail(ins)) {
 			return alCat("  .skip ", alStr(nth(1, ins)), ", 0x90\n")

@@ -382,7 +382,7 @@ def xa_be_x64_entry_param_split(params, gidx, fidx, eidx, loc_map, vmap, live_m,
         targs = xa_air_ra_tgt_args(target)
         tfp = xa_air_ra_tgt_fp(target)
         if al_truthy(fp_or_simd):
-            if (fidx < 8):
+            if al_truthy(xa_air_int_fp_arg_reg_p(None, fidx)):
                 return xa_be_x64_entry_param_split(tail(params), gidx, al_wrap((fidx + 1)), eidx, loc_map, vmap, live_m, target, (reg_pairs if (loc is None) else cons(cons(loc, nth(fidx, tfp)), reg_pairs)), extras)
             else:
                 next_eidx = al_wrap((eidx + (2 if al_truthy(simd_p) else 1)))
@@ -2979,7 +2979,7 @@ def xa_be_x64_split_call_args(args, gidx, fidx, eidx, vmap, valtbl, loc_map, reg
         targs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"]
         tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"]
         if al_truthy(fp_or_simd):
-            if (fidx < 8):
+            if al_truthy(xa_air_int_fp_arg_reg_p(None, fidx)):
                 dst_reg = nth(fidx, tfp)
                 if al_eq(tag, sym("var")):
                     loc0 = loc_map.get(xa_air_ra_vmap_get(vmap, xa_air_v_op_arg1(op)))

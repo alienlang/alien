@@ -1665,7 +1665,7 @@
      (let* ((_ok1 (xa-xao-chk-extalist (car extforms)))
             (raw-items (car (cdr extforms)))
             (_ok2 (xa-xao-chk-ifitems raw-items))
-            (items (xa-nte-items raw-items))
+            (items (xa-xao-abi-entry-stale-rebuild (xa-nte-items raw-items)))
             (_t18 (xa-tref-chk-items-t18 items nil nil)))
        (cons (car extforms) items)))
     (t (error "Malformed XAO extforms: unexpected trailing forms"))))
@@ -1804,7 +1804,7 @@
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
          (mod0a (xa-cmod-new))
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod0 (xa-cmod-upd mod0b :objpfx objid))
+         (mod0 (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
          (_ffi (xa-ffi-validate-mod mod1a))
@@ -1883,9 +1883,10 @@
          (ca (xa-be-a64-x86data-to-a64-loop (reverse c5) nil))
          (cres (if xao7-p (xa-be-a64-enc-data-xao-bin ca) (xa-be-a64-enc-data-xao ca)))
          (expnames (xa-export-names-for mod5)))
-    (if xao7-p
-      (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 t user-text-end)
-      (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end))))
+    (xa-xao-abi-desc-emit mod5 lmod xao7-p
+      (if xao7-p
+        (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 t user-text-end)
+        (xa-xao-format-a64 objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
 
 ;; Compile one AArch64 module into `XAO1` text format.
 (def xa-compile-xao-a64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
@@ -1954,3 +1955,55 @@
 (def xa-compile-xao7-a64 (forms objid extforms) (!jit !io !try)
   (let ((u (xa-xao-unpack-extforms extforms)))
     (xa-compile-xao7-a64-core forms objid (car u) nil (cdr u))))
+
+;;; ============================================================================
+;;; Wave 13 hooks: `--fp-contract` mode and the ABI-descriptor / stale-record XAO hooks
+;;; ============================================================================
+
+;; `--fp-contract=fast|off` value after the compiler's `--` delimiter, "fast" or "off", or nil when absent (also in
+;; Stage-0, where sys-argv is unavailable).
+(def xa-cli-fp-contract () (!io !try)
+  (let ((r (xa-try (lambda () (sys-argv)))))
+    (if (and (eq (at r 0) 'ok) (pairp (at r 1)))
+      (xa-cli-fp-contract-loop (xa-obj-cli-after-dd (cdr (at r 1))) nil)
+      nil)))
+
+;; Last `--fp-contract=` value among the delimited driver flags `av`, or `v`.
+(def xa-cli-fp-contract-loop (av v)
+  (cond
+    ((null av) v)
+    ((equal (car av) "--fp-contract=fast") (xa-cli-fp-contract-loop (cdr av) "fast"))
+    ((equal (car av) "--fp-contract=off") (xa-cli-fp-contract-loop (cdr av) "off"))
+    (t (xa-cli-fp-contract-loop (cdr av) v))))
+
+;; Cache-key and cmod record component of the float-contraction mode: "" for the default (off), so every existing key
+;; and object stays byte-identical, else `fp-contract=fast` (alien-link adds the same text as its `+fp-contract=fast`
+;; build-mode suffix, which keys the XAO cache).
+(def xa-xao-fp-contract-key (mode)
+  (if (equal mode "fast") "fp-contract=fast" ""))
+
+;; XAO unit module `cmod` carrying the `--fp-contract` key as slot 11 of its compiler flags (read back by
+;; xa-cmod-fp-contract-key); the default (off) returns `cmod` itself, so every object stays byte-identical.
+(def xa-xao-cmod-fp-contract (cmod) (!io !try)
+  (let ((k (xa-xao-fp-contract-key (xa-cli-fp-contract))))
+    (if (equal k "") cmod (xa-cmod-set-cflags cmod (xa-xao-cflags-put11 (xa-cmod-cflags cmod) 0 k nil)))))
+
+;; Compiler flags `cf` padded with nil to 11 slots, then `k` as slot 11 (any later slots are dropped).
+(def xa-xao-cflags-put11 (cf i k acc)
+  (if (fx= i 11)
+    (reverse (cons k acc))
+    (xa-xao-cflags-put11 (if (pairp cf) (cdr cf) nil) (fx+ i 1) k (cons (if (pairp cf) (car cf) nil) acc))))
+
+;; Float-contraction key a module was compiled under: `fp-contract=fast`, or "" for the default (off).
+(def xa-cmod-fp-contract-key (cmod)
+  (let ((k (xa-nth-safe 11 (xa-cmod-cflags cmod)))) (if (stringp k) k "")))
+
+;; Formatted XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) extended with the `(abi-desc ...)` records of the
+;; finalized guard-eliding workers of `lmod`, through B's xa-air-dual-abi-desc; returns `obj` itself while none exist.
+(def xa-xao-abi-desc-emit (cmod lmod xao7-p obj)
+  (xa-air-dual-abi-desc cmod lmod xao7-p obj))
+
+;; Interface items an XAO unit compiles against, after C's stale-record check (src/xa_comp_mod_iface.aln) drops every
+;; XIF1 `abi-entry` record that went stale, so the importer is rebuilt once with the record disabled; the stub keeps all.
+(def xa-xao-abi-entry-stale-rebuild (items)
+  (xa-xif-abi-entry-stale-items items))

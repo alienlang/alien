@@ -1,6 +1,111 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 149 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
+-export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
+
+%% `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
+%% `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
+% -spec xav_mir_dump_root_info(any()) -> any().
+xav_mir_dump_root_info(Root) ->
+    Id = xav_air_id(Root),
+    case (Id =:= "xa-air-mir-dump") of
+        true -> ["x64", 1];
+        false -> case (Id =:= "xa-air-mir-dump-v2") of
+            true -> ["x64", 2];
+            false -> case (Id =:= "xa-air-a64-mir-dump") of
+                true -> ["a64", 1];
+                false -> case (Id =:= "xa-air-a64-mir-dump-v2") of
+                    true -> ["a64", 2];
+                    false -> nil
+                end
+            end
+        end
+    end.
+
+%% True for a function entry's evidence element `(ev 1 SECTION ...)` (Section 5.5 of the W13 design).
+% -spec xav_mir_ev_elem_p(any()) -> boolean().
+xav_mir_ev_elem_p(X) ->
+    ((is_list(X) andalso X =/= []) andalso
+        (xav_list_len(X) >= 2) andalso
+        (xav_air_id(al_car(X)) =:= "ev") andalso
+        (al_nth(1, X) =:= 1)).
+
+%% MIR function entry without its evidence element: a 7-element entry ending in `(ev ...)` keeps its first six
+%% elements (models that do not read the evidence see a `-v1` entry); any other entry is returned unchanged.
+% -spec xav_mir_dump_strip_ev(any()) -> any().
+xav_mir_dump_strip_ev(Fe) ->
+    case ((is_list(Fe) andalso Fe =/= []) andalso
+        (xav_list_len(Fe) =:= 7) andalso
+        al_truthy(xav_mir_ev_elem_p(al_nth(6, Fe)))) of
+        true -> [al_nth(0, Fe), al_nth(1, Fe), al_nth(2, Fe), al_nth(3, Fe), al_nth(4, Fe), al_nth(5, Fe)];
+        false -> Fe
+    end.
+
+%% Every entry of a MIR function list with its evidence element stripped (xav-mir-dump-strip-ev); a dotted or empty
+%% list is returned as is so the callers' shape checks still see it.
+% -spec xav_mir_dump_strip_ev_fns(any()) -> any().
+xav_mir_dump_strip_ev_fns(Fents) ->
+    case ((is_list(Fents) andalso Fents =/= []) andalso (xav_list_len(Fents) >= 0)) of
+        true -> xav_mir_dump_strip_ev_loop(Fents, nil);
+        false -> Fents
+    end.
+
+%% Tail loop of xav-mir-dump-strip-ev-fns over a proper entry list.
+% local
+xav_mir_dump_strip_ev_loop(Fents, Acc) ->
+    case (is_list(Fents) andalso Fents =/= []) of
+        true -> xav_mir_dump_strip_ev_loop(al_cdr(Fents), al_cons(xav_mir_dump_strip_ev(al_car(Fents)), Acc));
+        false -> lists:reverse(Acc)
+    end.
+
+%% First diagnostic for an entry of a `-v2` dump (`version` 2) that lacks the evidence element, or nil; `-v1` dumps
+%% carry none and always pass.
+% -spec xav_mir_dump_ev_err(any(), any()) -> string() | nil.
+xav_mir_dump_ev_err(Version, Fents) ->
+    case (not (Version =:= 2)) of
+        true -> nil;
+        false -> case (not (is_list(Fents) andalso Fents =/= [])) of
+            true -> nil;
+            false -> case (not (al_pairp(al_car(Fents)) andalso
+                (xav_list_len(al_car(Fents)) =:= 7) andalso
+                al_truthy(xav_mir_ev_elem_p(al_nth(6, al_car(Fents)))))) of
+                true -> ("-v2 MIR dump entry lacks its (ev 1 ...) evidence element: " ++ case (al_pairp(al_car(Fents)) andalso is_list(al_car(al_car(Fents)))) of
+    true -> al_car(al_car(Fents));
+    false -> "?"
+end);
+                false -> xav_mir_dump_ev_err(Version, al_cdr(Fents))
+            end
+        end
+    end.
+
+%% `(arch version)` (xav-mir-dump-root-info) of dump form `form` when its root is a `-v1` or `-v2` root of `arch`
+%% ("x64" or "a64"), else nil.
+% -spec xav_mir_dump_root_of(any(), string()) -> any().
+xav_mir_dump_root_of(Form, Arch) ->
+    Ri = case (is_list(Form) andalso Form =/= []) of
+        true -> xav_mir_dump_root_info(al_car(Form));
+        false -> nil
+    end,
+    case ((is_list(Ri) andalso Ri =/= []) andalso (al_car(Ri) =:= Arch)) of
+        true -> Ri;
+        false -> nil
+    end.
+
+%% True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
+%% `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+% -spec xav_mir_dump_len_ok_p(any(), any()) -> boolean().
+xav_mir_dump_len_ok_p(Ri, Form) ->
+    N = xav_list_len(Form),
+    ((N =:= 5) orelse
+        ((is_list(Ri) andalso Ri =/= []) andalso (al_nth(1, Ri) =:= 2) andalso (N =:= 6))).
+
+%% `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
+% -spec xav_mir_dump_form_ev_err(any(), string()) -> string() | nil.
+xav_mir_dump_form_ev_err(Form, Arch) ->
+    Ri = xav_mir_dump_root_of(Form, Arch),
+    case (is_list(Ri) andalso Ri =/= []) of
+        true -> xav_mir_dump_ev_err(al_nth(1, Ri), al_nth(4, Form));
+        false -> nil
+    end.
 
 %% True when label `lbl` lies in a namespace the runtime, its M4b trampolines or the assembler define labels in (besides
 %% `rt_*`, which xav-check-inst-bounds refuses): `_start` and every `_`-prefixed name, `xa_*`, `m4b_*`, `acr_*`, the

@@ -740,7 +740,7 @@
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
          (bclo-tbl (xa-air-rt-bclo-table)))
-    (if (and (null verify-ir) (null sb) (fx>= n-f0 64))
+    (if (and (null verify-ir) (null sb) (fx>= n-f0 64) (null (xa-air-wproof-module-proposals-p cmod0)))
       (let ((sr (xa-air-l-scan-cmod cmod0 top-fn nil)))
         (if (xa-air-err-p sr)
           (error (cdr sr))

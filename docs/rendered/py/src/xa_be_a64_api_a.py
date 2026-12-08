@@ -198,6 +198,7 @@ def xa_be_a64_trim_frame(ir_list, fr):
     old_tot = xa_be_a64_fr_tot_below(fr)
     if (al_truthy(xa_be_a64_fr_frameless_p(fr)) or
         (xa_be_a64_fr_alloca_base(fr) < 0) or
+        (xa_be_a64_fr_tier2_out_bytes(fr) > 0) or
         (pos_prof is None) or
         (old_tot > 4095)):
         return ir_list
@@ -1082,7 +1083,9 @@ def xa_be_a64_rcs_can_strip_frame_p(xs, seen_pro):
         return seen_pro
     else:
         ins = head(xs)
-        if al_equal(ins, [sym("cmp-sp"), 31, 16]):
+        if ((not al_truthy(seen_pro)) and al_truthy(xa_be_a64_tier2_in_p(xs))):
+            return None
+        elif al_equal(ins, [sym("cmp-sp"), 31, 16]):
             return xa_be_a64_rcs_can_strip_frame_p(tail(xs), seen_pro)
         elif ((not al_truthy(seen_pro)) and
             al_equal(ins, [sym("stp-pre"), 29, 30, 31, -2]) and

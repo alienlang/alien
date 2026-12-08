@@ -2773,16 +2773,21 @@ func xcbReadDump(path string) (any, any, any) {
 }
 
 // Split a dump form into (values ok lmod mir err arch): an x86-64 (xa-air-mir-dump ...), an AArch64
-// (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model.
+// (xa-air-a64-mir-dump ...) or a bare (air-module ...); arch is "x64" or "a64" and selects the Level B MIR model. A
+// `-v2` root (xav-mir-dump-root-info) must carry the evidence element on every entry, which is then stripped.
 func xcbSplitDump(form any) any {
+	ri := func() any { if pairp(form) { return xavMirDumpRootInfo(alHead(form)) }; return nil }()
 	if (!pairp(form)) {
 		return alValues(nil, nil, nil, "dump root must be a list", "x64")
 	} else if alEqual(xavAirId(alHead(form)), "air-module") {
 		return alValues(true, form, nil, nil, "x64")
-	} else if (alEqual(xavAirId(alHead(form)), "xa-air-mir-dump") && (xavListLen(form) == 5)) {
-		return alValues(true, nth(3, form), nth(4, form), nil, "x64")
-	} else if (alEqual(xavAirId(alHead(form)), "xa-air-a64-mir-dump") && (xavListLen(form) == 5)) {
-		return alValues(true, nth(3, form), nth(4, form), nil, "a64")
+	} else if (pairp(ri) && alTruthy(xavMirDumpLenOkP(ri, form))) {
+		ee := xavMirDumpEvErr(nth(1, ri), nth(4, form))
+		if (ee == nil) {
+			return alValues(true, nth(3, form), xavMirDumpStripEvFns(nth(4, form)), nil, nth(0, ri))
+		} else {
+			return alValues(nil, nil, nil, ee, nth(0, ri))
+		}
 	} else {
 		return alValues(nil, nil, nil, "unknown dump head (expected xa-air-mir-dump, xa-air-a64-mir-dump or air-module)", "x64")
 	}

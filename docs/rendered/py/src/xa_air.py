@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 255 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 262 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1289,10 +1289,88 @@ def xa_air_fact_valid_p(f):
             )
         elif (al_equal(hd, "len-class") and al_equal(n, 2)):
             return (stringp(nth(1, f)) and al_bool((al_len(nth(1, f)) > 0)))
+        elif (al_equal(hd, "len-lin") and (n >= 2) and (n <= 6)):
+            return xa_air_fact_len_lin_ok_p(nth(1, f), tail(tail(f)))
+        elif (al_equal(hd, "shape") and al_equal(n, 2)):
+            return (stringp(nth(1, f)) and al_bool((al_len(nth(1, f)) > 0)))
         else:
             return None
     else:
         return None
+
+# True for one `(C P)` term of a `len-lin` fact: integer coefficient `1 <= C <= 2^16` over a named peer `P`.
+def xa_air_fact_len_lin_term_ok_p(tm):
+    return (
+        (
+            (
+                (
+                    lambda c, p:
+                        (
+                            numberp(c) and
+                            (
+                                al_bool((f64p(c) is None)) and
+                                (al_bool((c >= 1)) and (al_bool((c <= 65536)) and (stringp(p) and al_bool((al_len(p) > 0)))))
+                            )
+                        )
+                )(nth(0, tm), nth(1, tm))
+                if al_num_eq(xa_list_len(tm), 2)
+                else None
+            )
+            if al_truthy(xa_air_proper_list_p(tm))
+            else None
+        )
+        if pairp(tm)
+        else None
+    )
+
+# Validates the `len-lin` schema of Section 7.2: integer `K` with `|K| < 2^40` (`K >= 0` without terms) and
+# 0..4 well-formed peer terms.
+def xa_air_fact_len_lin_ok_p(k, terms):
+    return (
+        (
+            (
+                (
+                    (
+                        (xa_air_fact_len_lin_terms_ok_p(terms) if (xa_list_len(terms) <= 4) else None)
+                        if (pairp(terms) or (k >= 0))
+                        else None
+                    )
+                    if (k > -1099511627776)
+                    else None
+                )
+                if (k < 1099511627776)
+                else None
+            )
+            if (f64p(k) is None)
+            else None
+        )
+        if numberp(k)
+        else None
+    )
+
+# True when every element of a proper `len-lin` term list passes `xa-air-fact-len-lin-term-ok-p`.
+def xa_air_fact_len_lin_terms_ok_p(terms):
+    if (terms is None):
+        return True
+    elif (not pairp(terms)):
+        return None
+    elif al_truthy(xa_air_fact_len_lin_term_ok_p(head(terms))):
+        return xa_air_fact_len_lin_terms_ok_p(tail(terms))
+    else:
+        return None
+
+# True for a valid fact that names another value of the same function (`len-of`, `len-lin` with peer terms);
+# such facts must be dropped or renamed whenever their carrier is copied out of that function.
+def xa_air_fact_peer_p(f):
+    return (
+        (
+            (al_equal(head(f), "len-of") or (al_equal(head(f), "len-lin") and pairp(tail(tail(f)))))
+            if al_truthy(xa_air_fact_valid_p(f))
+            else None
+        )
+        if pairp(f)
+        else None
+    )
 
 # Tests whether a valid AIR fact is dynamically checkable at runtime vs. static ownership metadata.
 def xa_air_fact_dyn_p(f):
@@ -1300,8 +1378,10 @@ def xa_air_fact_dyn_p(f):
         return None
     elif stringp(f):
         return (al_equal(f, "fix") or al_equal(f, "nonzero"))
-    elif (al_equal(head(f), "len-is") or al_equal(head(f), "len-class")):
+    elif (al_equal(head(f), "len-is") or al_equal(head(f), "len-class") or al_equal(head(f), "len-lin")):
         return None
+    elif al_equal(head(f), "shape"):
+        return True
     else:
         return True
 
@@ -1528,6 +1608,10 @@ def xa_air_op_info_l_fl(op):
         return ["l", "op", 3, 3, 0, 0]
     elif al_equal(op, "l.fmsub"):
         return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "l.f16.widen"):
+        return ["l", "op", 1, 1, 0, 0]
+    elif al_equal(op, "l.f16.narrow"):
+        return ["l", "op", 1, 1, 0, 0]
     elif al_equal(op, "l.fcmp"):
         return ["l", "op", 2, 3, 0, 0]
     elif al_equal(op, "l.fmin"):
@@ -1709,6 +1793,7 @@ def xa_air_op_info_l(op):
 # double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
 # `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
 # lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
+# `v.sdot` (signed i16/i8 dot into i32 lanes) and `v.f16.widen` / `v.f16.narrow` are typed but no backend lowers them yet.
 def xa_air_op_info_v(op):
     if al_equal(op, "v.load"):
         return ["l", "op", 3, 3, 1, 16]
@@ -1736,6 +1821,12 @@ def xa_air_op_info_v(op):
         return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.fma"):
         return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "v.sdot"):
+        return ["l", "op", 3, 3, 0, 0]
+    elif al_equal(op, "v.f16.widen"):
+        return ["l", "op", 2, 2, 0, 0]
+    elif al_equal(op, "v.f16.narrow"):
+        return ["l", "op", 2, 2, 0, 0]
     elif al_equal(op, "v.broadcast"):
         return ["l", "op", 1, 2, 0, 0]
     elif al_equal(op, "v.cmpeq"):
@@ -2242,6 +2333,94 @@ def xa_air_v_float_type_p(ty):
 # Tests whether a type is a structured (vec elem lanes) SIMD vector type.
 def xa_air_v_vec_type_p(ty):
     return (pairp(ty) and (al_equal(head(ty), sym("vec")) and (pairp(tail(ty)) and pairp(tail(tail(ty))))))
+
+# True for the five W13-D ops (`v.sdot`, `v.f16.*`, `l.f16.*`): typed here, rejected by every backend until W13-D.
+def xa_air_v_typing_w13_op_p(opstr) -> bool:
+    return (
+        al_equal(opstr, "v.sdot") or
+        (
+            al_equal(opstr, "v.f16.widen") or
+            (
+                al_equal(opstr, "v.f16.narrow") or
+                (al_equal(opstr, "l.f16.widen") or al_equal(opstr, "l.f16.narrow"))
+            )
+        )
+    )
+
+# True when `ty` is exactly the vector type `(vec EL N)`.
+def xa_air_v_vec_shape_p(ty, el: str, n: int) -> bool:
+    return (
+        (al_equal(str(nth(1, ty)), el) and al_equal(nth(2, ty), n))
+        if al_truthy(xa_air_v_vec_type_p(ty))
+        else None
+    )
+
+# Operand and result types of the W13-D ops (Section 8.1): `v.sdot` into `(vec i32 4)` from i16x8 or i8x16 pairs,
+# the f16 widen/narrow lane forms between `(vec i16 8)` and `(vec f32 4)`, and the scalar `i64` <-> `f32` forms.
+def xa_air_v_check_inst_typing_w13(inst, valtbl, fn_name, blk_name, errs):
+    opstr = str(xa_air_inst_op(inst))
+    args = xa_air_inst_args(inst)
+    dsts = xa_air_inst_dsts(inst)
+    src = xa_air_inst_src(inst)
+    d0ty = (xa_air_v_dst_type(head(dsts)) if (pairp(dsts) and (tail(dsts) is None)) else None)
+    nargs = xa_list_len(args)
+    t0 = (xa_air_v_op_type(nth(0, args), valtbl) if (nargs >= 1) else None)
+    t1 = (xa_air_v_op_type(nth(1, args), valtbl) if (nargs >= 2) else None)
+    t2 = (xa_air_v_op_type(nth(2, args), valtbl) if (nargs >= 3) else None)
+    ok = ((
+        (
+            (
+                al_or(
+                    (xa_air_v_vec_shape_p(t2, "i16", 8) if al_truthy(xa_air_v_vec_shape_p(t1, "i16", 8)) else None),
+                    lambda: (xa_air_v_vec_shape_p(t2, "i8", 16) if al_truthy(xa_air_v_vec_shape_p(t1, "i8", 16)) else None)
+                )
+                if al_truthy(xa_air_v_vec_shape_p(t0, "i32", 4))
+                else None
+            )
+            if al_truthy(xa_air_v_vec_shape_p(d0ty, "i32", 4))
+            else None
+        )
+        if al_num_eq(nargs, 3)
+        else None
+    ) if al_equal(opstr, "v.sdot") else ((
+        lambda h:
+            (
+                (
+                    (
+                        (
+                            al_eq(xa_air_v_op_tag(h), sym("imm-i")) and
+                            (al_equal(xa_air_v_op_arg1(h), 0) or al_equal(xa_air_v_op_arg1(h), 1))
+                        )
+                        if al_truthy(xa_air_v_vec_shape_p(t0, "i16", 8))
+                        else None
+                    )
+                    if al_truthy(xa_air_v_vec_shape_p(d0ty, "f32", 4))
+                    else None
+                )
+                if al_num_eq(nargs, 2)
+                else None
+            )
+    )(nth(1, args)) if al_equal(opstr, "v.f16.widen") else ((
+        (
+            (xa_air_v_vec_shape_p(t1, "f32", 4) if al_truthy(xa_air_v_vec_shape_p(t0, "f32", 4)) else None)
+            if al_truthy(xa_air_v_vec_shape_p(d0ty, "i16", 8))
+            else None
+        )
+        if al_num_eq(nargs, 2)
+        else None
+    ) if al_equal(opstr, "v.f16.narrow") else ((
+        (xa_air_v_type_is_p(t0, "i64") if al_truthy(xa_air_v_type_is_p(d0ty, "f32")) else None)
+        if al_num_eq(nargs, 1)
+        else None
+    ) if al_equal(opstr, "l.f16.widen") else (
+        (xa_air_v_type_is_p(t0, "f32") if al_truthy(xa_air_v_type_is_p(d0ty, "i64")) else None)
+        if al_num_eq(nargs, 1)
+        else None
+    )))))
+    if al_truthy(ok):
+        return errs
+    else:
+        return xa_air_v_push_err(errs, fn_name, blk_name, src, (opstr + " has invalid operand or result types"))
 
 # Whether a `v.extract` sub-vector result is 4, 8 or 16 bytes (the part sizes both backends move as one unit).
 def xa_air_v_extract_part_bytes_ok_p(vty):

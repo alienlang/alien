@@ -741,6 +741,7 @@ export function xaBeX64TrimFrame(irList: unknown, fr: unknown): unknown {
   const topUsed = xaBeX64FrTopUsed(fr);
   if ((al_truthy(xaBeX64FrFramelessP(fr)) ||
     (xaBeX64FrAllocaBase(fr) < 0n) ||
+    (xaBeX64FrTier2OutBytes(fr) > 0n) ||
     (posProf === null) ||
     (topUsed === null))) {
     return irList;
@@ -1642,7 +1643,9 @@ export function xaBeX64RcsCanStripFrameP(xs: unknown, seenPro: unknown): unknown
   } else {
     const ins = head(xs);
     const op = head(ins);
-    if (al_equal(ins, [22n, 4n, 11n])) {
+    if (((!al_truthy(seenPro)) && al_truthy(xaBeX64Tier2InP(xs)))) {
+      return null;
+    } else if (al_equal(ins, [22n, 4n, 11n])) {
       return xaBeX64RcsCanStripFrameP(tail(xs), seenPro);
     } else if (((!al_truthy(seenPro)) &&
       al_equal(ins, [18n, 5n]) &&
@@ -5501,6 +5504,8 @@ export function xaBeX64CompactRawFrame(ir: unknown, airFn: unknown, fr: unknown,
   if (((ir1 === null) ||
     (!al_truthy(noguardP)) ||
     al_truthy(hasFpGetP) ||
+    (xaBeX64FrTier2OutBytes(fr) > 0n) ||
+    al_truthy(xaBeX64Tier2InP(airFn)) ||
     al_truthy(xaBeX64FrCountedP(fr)) ||
     al_truthy(xaBeX64FrFramelessP(fr)) ||
     (!al_truthy(noTcP)))) {

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 237 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3089,6 +3089,24 @@ function xaAirLTernaryHOp(hn) {
     return "h.vec.set";
   } else if (al_equal(hn, "map-put")) {
     return "h.map.put";
+  } else {
+    return null;
+  }
+}
+
+/**
+ * AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
+ * W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+ */
+function xaAirLW13FpBuiltin(hn) {
+  if (al_equal(hn, "f64-fma")) {
+    return [3n, 3n, "rt_b_f64_fma", null];
+  } else if (al_equal(hn, "f32-fma")) {
+    return [3n, 3n, "rt_b_f32_fma", null];
+  } else if (al_equal(hn, "f16-bits->f32")) {
+    return [1n, 1n, "rt_b_f16_bits_to_f32", null];
+  } else if (al_equal(hn, "f32->f16-bits")) {
+    return [1n, 1n, "rt_b_f32_to_f16_bits", null];
   } else {
     return null;
   }

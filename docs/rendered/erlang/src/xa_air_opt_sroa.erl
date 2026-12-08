@@ -4791,16 +4791,21 @@ xa_air_opt_h_fn_dk(Fn, Dk) ->
     xa_air_opt_h_fn_dk_lit(Fn, Dk, nil).
 
 %% `xa-air-opt-h-fn-dk` with the module's literal vectors `literals` for AIR-H constant folding (the module optimizer
-%% `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits).
+%% `xa-air-opt-h-mod-opts`, so `--emit-air-l` shows the code native lowering emits). A function the W13-C certifier
+%% already finalized (`h-final`) is returned unchanged, so the certified AIR-H text is exactly what H2L lowers.
 xa_air_opt_h_fn_dk_lit(Fn, Dk, Literals) ->
-    H1 = xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(Fn, Dk), Literals),
-    case (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(H1), "loop-opt"))) of
-        true -> H1;
+    case al_truthy(xa_air_v_has_attr_p(xa_air_fn_attrs(Fn), "h-final")) of
+        true -> Fn;
         false ->
-            T1 = xa_air_sroa_tt_clean(H1),
-            case (T1 =:= H1) of
+            H1 = xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(Fn, Dk), Literals),
+            case (not al_truthy(xa_air_opt_licm_tag_p(xa_air_fn_attrs(H1), "loop-opt"))) of
                 true -> H1;
-                false -> xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(T1, Dk), Literals)
+                false ->
+                    T1 = xa_air_sroa_tt_clean(H1),
+                    case (T1 =:= H1) of
+                        true -> H1;
+                        false -> xa_air_opt_h_fn_with_literals(xa_air_opt_sroa_fn_dk(T1, Dk), Literals)
+                    end
             end
     end.
 

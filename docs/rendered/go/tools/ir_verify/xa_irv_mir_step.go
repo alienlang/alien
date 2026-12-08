@@ -4202,34 +4202,37 @@ func xavAmirPreFns(fents any, codeLbls XaiStrSet, owners XaiStrStrMap, dupErr an
 	}
 }
 
-// Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it, fused with the
-// MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or the diagnostic
-// for a wrong element count or a malformed MIR function entry / instruction stream, dup-err nil or the first label
+// Structural pre-check of an (xa-air-mir-dump[-v2] mode air-h air-l mir-fns [rt-air]) form before any pass reads it,
+// fused with the MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or
+// the diagnostic for a wrong element count (5, or 6 for `-v2`), a `-v2` entry without its evidence element, or a
+// malformed MIR function entry / instruction stream, dup-err nil or the first label
 // defined twice (xav-amir-dup-jtbl-fns records every metadata jump table first; a dotted function list, which
 // xav-verify-air-form-rt rejects before any duplicate is reported, skips it). Every label of a dump must name
 // exactly one place: the direct ELF assembler keeps one label table for the whole program and lets a later definition
 // silently overwrite an earlier one (xa-lbl-put), so a label defined twice would send direct calls, jumps and table
 // words to code this verifier only checked elsewhere or never.
 func xavAmirDumpPre(form any) any {
-	if (!(xavListLen(form) == 5)) {
-		return alValues("malformed xa-air-mir-dump (expected 5 elements)", map[any]any{}, nil, nil)
+	if (!(alTruthy(xavMirDumpLenOkP(xavMirDumpRootOf(form, "x64"), form)))) {
+		return alValues("malformed xa-air-mir-dump (expected 5 elements, or 6 for -v2)", map[any]any{}, nil, nil)
 	} else if ((nth(2, form) == nil) && (nth(3, form) == nil) && (nth(4, form) == nil)) {
 		return alValues("empty xa-air-mir-dump (no AIR or MIR input)", map[any]any{}, nil, nil)
+	} else if (!(xavMirDumpFormEvErr(form, "x64") == nil)) {
+		return alValues(alCat("[", alStr(nth(1, form)), " MIR] ", alStr(xavMirDumpFormEvErr(form, "x64"))), map[any]any{}, nil, nil)
 	} else {
-		owners0, jerr := func() any { if (xavListLen(nth(4, form)) < 0) { return alValues(map[any]any{}, nil) }; return xavAmirDupJtblFns(nth(4, form), map[any]any{}) }()
-		e, codeLbls, dupErr, llmaps := xavAmirPreFns(nth(4, form), map[any]any{}, owners0, jerr, nil)
+		owners0, jerr := func() any { if (xavListLen(nth(4, form)) < 0) { return alValues(map[any]any{}, nil) }; return xavAmirDupJtblFns(xavMirDumpStripEvFns(nth(4, form)), map[any]any{}) }()
+		e, codeLbls, dupErr, llmaps := xavAmirPreFns(xavMirDumpStripEvFns(nth(4, form)), map[any]any{}, owners0, jerr, nil)
 		return alValues(func() any { if (e == nil) { return nil }; return alCat("[", alStr(nth(1, form)), " MIR] ", e) }(), codeLbls, dupErr, llmaps)
 	}
 }
 
-// Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+// Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
 func xavVerifyAirFormRt(form any, rtTbls []any) any {
 	if (!pairp(form)) {
 		return alValues(nil, "AIR dump root must be a list", 0, 0, 0)
 	} else if alEqual(xavAirId(alHead(form)), "air-module") {
 		ok, msg, nf := xavAirVerifyMod(form)
 		return alValues(ok, msg, nf, 0, 0)
-	} else if alEqual(xavAirId(alHead(form)), "xa-air-mir-dump") {
+	} else if pairp(xavMirDumpRootOf(form, "x64")) {
 		serr, codeLbls, dupErr, llmaps := xavAmirDumpPre(form)
 		if (!(serr == nil)) {
 			return alValues(nil, serr, 0, 0, 0)
@@ -4237,7 +4240,7 @@ func xavVerifyAirFormRt(form any, rtTbls []any) any {
 			mode := nth(1, form)
 			hmod := nth(2, form)
 			lmod := nth(3, form)
-			mirFns := nth(4, form)
+			mirFns := xavMirDumpStripEvFns(nth(4, form))
 			okH, msgH, nfH := func() any { if (hmod == nil) { return alValues(true, "OK", 0) }; return xavAirVerifyModOpts(hmod, (mirFns == nil)) }()
 			if (okH == nil) {
 				return alValues(nil, alCat("[", alStr(mode), " AIR-H] ", msgH), 0, 0, 0)

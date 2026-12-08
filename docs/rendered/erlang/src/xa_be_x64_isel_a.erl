@@ -399,7 +399,7 @@ xa_be_x64_entry_param_split(Params, Gidx, Fidx, Eidx, LocMap, Vmap, LiveM, Targe
             Targs = xa_air_ra_tgt_args(Target),
             Tfp = xa_air_ra_tgt_fp(Target),
             case al_truthy(FpOrSimd) of
-                true -> case (Fidx < 8) of
+                true -> case al_truthy(xa_air_int_fp_arg_reg_p(nil, Fidx)) of
                     true -> xa_be_x64_entry_param_split(
                         al_cdr(Params),
                         Gidx,
@@ -3389,7 +3389,7 @@ xa_be_x64_split_call_args(Args, Gidx, Fidx, Eidx, Vmap, Valtbl, LocMap, RegPairs
             Targs = ["rdi", "rsi", "rdx", "rcx", "r8", "r9"],
             Tfp = ["xmm0", "xmm1", "xmm2", "xmm3", "xmm4", "xmm5", "xmm6", "xmm7"],
             case al_truthy(FpOrSimd) of
-                true -> case (Fidx < 8) of
+                true -> case al_truthy(xa_air_int_fp_arg_reg_p(nil, Fidx)) of
                     true -> DstReg = al_nth(Fidx, Tfp),
                     case (Tag =:= var) of
                         true ->

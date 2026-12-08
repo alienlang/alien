@@ -242,7 +242,7 @@
         (xa-sb-put nm (list (nth 0 sig) (nth 1 sig) (nth 2 sig) (nth 3 sig) (nth 4 sig) nil 'dual w) (xa-sb-put w sig fs))))))
 
 ;; Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
-;; its worker, so the worker's code directly follows the wrapper's.
+;; its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
 (def xa-air-l-dual-split (defs rdefs duals cmod acc)
   (if (null defs)
     (reverse acc)
@@ -250,7 +250,8 @@
           (nd (car rdefs)))
       (xa-air-l-dual-split (cdr defs) (cdr rdefs) duals cmod
         (if (and (stringp (nth 0 d)) (xa-sb-has-p (nth 0 d) duals))
-          (cons (cons (xa-air-l-dual-wname (nth 0 d)) (cdr nd)) (cons (xa-air-l-dual-wrapper d cmod) acc))
+          (cons (xa-air-l-worker-drop-guards (cons (xa-air-l-dual-wname (nth 0 d)) (cdr nd)))
+                (cons (xa-air-l-dual-wrapper d cmod) acc))
           (cons nd acc))))))
 
 ;; Boxed wrapper of dual-entry definition `d`: its parameters and scalar guards, its struct guards (field 12) around one
@@ -660,3 +661,124 @@
 ;; Worklist `stk` plus the last form of `forms`.
 (def xa-air-l-dual-push-last (forms stk)
   (if (pairp forms) (cons (car (reverse forms)) stk) stk))
+
+;;; ============================================================================
+;;; Signature-Derived Argument and Result Layout (W13-0 stub; W13-B owns the body)
+;;; ============================================================================
+;;; One helper maps (target, convention, ordered param reps, ordered result reps) to the positions every consumer
+;;; (MIR use/def builders, entry and call splitters, RA preferences, frame hooks) uses. Until W13-B the layout is
+;;; exactly today's for every convention: GPR-class positions take the first 8 (AArch64) or 6 (x86-64) argument
+;;; registers, FP/SIMD-class positions the first 8 FP registers, the rest typed TC `extra-args` slots (a SIMD entry
+;;; holds two). A nil layout stands for that same convention, so a caller with no signature at hand passes nil.
+
+;; GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
+(def xa-air-int-gpr-arg-count (target)
+  (if (and (vecp target) (equal (xa-air-ra-tgt-name target) "aarch64")) 8 6))
+
+;; FP argument registers the direct conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
+;; all of them when it has fewer (6 on Win64).
+(def xa-air-int-fp-arg-count (target)
+  (let ((n (xa-list-len (xa-air-ra-tgt-fp target)))) (if (fx< n 8) n 8)))
+
+;; Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps`, onto `acc` (reversed).
+(def xa-air-int-arg-entries (reps target gidx fidx eidx acc)
+  (if (null reps)
+    acc
+    (let* ((rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (car reps))))
+           (fp-p (or (eq rk 'fp) (eq rk 'simd))))
+      (cond
+        ((and fp-p (fx< fidx (xa-air-int-fp-arg-count target)))
+         (xa-air-int-arg-entries (cdr reps) target gidx (fx+ fidx 1) eidx
+           (cons (list 'fp (nth fidx (xa-air-ra-tgt-fp target))) acc)))
+        (fp-p
+         (xa-air-int-arg-entries (cdr reps) target gidx (fx+ fidx 1) (fx+ eidx (if (eq rk 'simd) 2 1))
+           (cons (list 'extra eidx rk) acc)))
+        ((fx< gidx (xa-air-int-gpr-arg-count target))
+         (xa-air-int-arg-entries (cdr reps) target (fx+ gidx 1) fidx eidx (cons (list 'gpr gidx) acc)))
+        (t (xa-air-int-arg-entries (cdr reps) target (fx+ gidx 1) fidx (fx+ eidx 1) (cons (list 'extra eidx 'gpr) acc)))))))
+
+;; Result entries `(gpr R)`, `(fp REG)` or `(mv-root K)` of the ordered result reps `reps`, onto `acc` (reversed).
+(def xa-air-int-ret-entries (reps target gidx fidx acc)
+  (if (null reps)
+    acc
+    (let* ((rk (xa-air-ra-rep-kind (xa-air-ra-norm-rep (car reps))))
+           (fp-p (or (eq rk 'fp) (eq rk 'simd)))
+           (trets (xa-air-ra-tgt-rets target)))
+      (cond
+        (fp-p
+         (xa-air-int-ret-entries (cdr reps) target gidx (fx+ fidx 1)
+           (cons (if (fx< fidx (xa-air-int-fp-arg-count target)) (list 'fp (nth fidx (xa-air-ra-tgt-fp target)))
+                   (list 'fp-overflow fidx))
+                 acc)))
+        ((fx< gidx (xa-list-len trets))
+         (xa-air-int-ret-entries (cdr reps) target (fx+ gidx 1) fidx (cons (list 'gpr (nth gidx trets)) acc)))
+        (t (xa-air-int-ret-entries (cdr reps) target (fx+ gidx 1) fidx
+             (cons (list 'mv-root (fx- gidx (xa-list-len trets))) acc)))))))
+
+;; Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
+;; `raw-f64-v2`, `raw-mv`); the stub ignores `conv` and returns today's layout for every convention.
+(def xa-air-int-arg-layout (target conv preps rreps)
+  (list (xa-air-list-to-vec (reverse (xa-air-int-arg-entries preps target 0 0 0 nil)))
+        (xa-air-list-to-vec (reverse (xa-air-int-ret-entries rreps target 0 0 nil)))
+        (list 8 0 8)))
+
+;; Argument entry of position `pos` in layout `lay`.
+(def xa-air-int-arg-slot (lay pos) (vec-ref (nth 0 lay) pos))
+
+;; Result entry of position `pos` in layout `lay`.
+(def xa-air-int-ret-slot (lay pos) (vec-ref (nth 1 lay) pos))
+
+;; True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: today's rule).
+(def xa-air-int-fp-arg-reg-p (lay fidx) -> bool
+  (fx< fidx (if (null lay) 8 (nth 0 (nth 2 lay)))))
+
+;; True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: today's rule).
+(def xa-air-int-fp-ret-reg-p (lay fidx) -> bool
+  (fx< fidx (if (null lay) 8 (nth 2 (nth 2 lay)))))
+
+;; Layout a call-side consumer derives from the call instruction `ins` alone (its reserved `(abi ...)` clause), or nil
+;; for today's convention. No instruction carries the clause until W13-B, so the stub always answers nil.
+(def xa-air-int-call-layout (ins target) nil)
+
+;; Declared types of the AIR parameters `params` (untyped ones as "val"), onto `acc` (reversed).
+(def xa-air-int-param-types (params acc)
+  (if (null params)
+    acc
+    (let ((pty (xa-air-v-param-type (car params))))
+      (xa-air-int-param-types (cdr params) (cons (if (null pty) "val" pty) acc)))))
+
+;; Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
+(def xa-air-int-mfn-param-reps (vregs params acc)
+  (if (null params)
+    acc
+    (let ((rep (xa-air-ra-vid-rep vregs (car params))))
+      (xa-air-int-mfn-param-reps vregs (cdr params) (cons (if (null rep) "val" rep) acc)))))
+
+;; Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
+;; parameters) under `target`, read by entry, return and RA-preference consumers; nil without a function or target.
+;; The stub derives today's legacy layout, so every consumer keeps its current registers.
+(def xa-air-int-fn-layout (fn target)
+  (cond
+    ((not (vecp target)) nil)
+    ((and (pairp fn) (eq (car fn) 'air-fn))
+     (xa-air-int-arg-layout target 'legacy (reverse (xa-air-int-param-types (xa-air-fn-params fn) nil))
+       (xa-air-fn-rets fn)))
+    ((and (vecp fn) (fx> (vec-len fn) 3) (eq (vec-ref fn 0) 'ra-mfn))
+     (let ((blks (vec-ref fn 3)))
+       (xa-air-int-arg-layout target 'legacy
+         (if (fx> (vec-len blks) 0) (reverse (xa-air-int-mfn-param-reps (vec-ref fn 2) (vec-ref (vec-ref blks 0) 3) nil)) nil)
+         nil)))
+    (t nil)))
+
+;; Layout a block terminator `tm` (op `tm-op`) passes its operands under: the function's own layout `fn-lay` for `ret`,
+;; the call layout for `tailcall` / `tailcall.u`, else nil (today's convention).
+(def xa-air-int-term-layout (tm tm-op fn-lay target)
+  (cond
+    ((equal tm-op "ret") fn-lay)
+    ((or (equal tm-op "tailcall") (equal tm-op "tailcall.u")) (xa-air-int-call-layout tm target))
+    (t nil)))
+
+;; XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) of module `cmod` extended with one `(abi-desc ...)` record per
+;; finalized guard-eliding worker of the AIR-L module `lmod` (ordered params and rets with rep, class and location, and
+;; the dropped guards), called through xa-xao-abi-desc-emit. No worker exists yet, so `obj` is returned unchanged.
+(def xa-air-dual-abi-desc (cmod lmod xao7-p obj) obj)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 251 fns, 0 structs | 48 effectful]
+# [Alien pure view (python) | 252 fns, 0 structs | 48 effectful]
 # effects: sys-exec=5, spawn=3
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -451,9 +451,10 @@ def xal_xao6_missing_err_p(out_s: str, err_s: str) -> bool:
     )
 
 # Execute the compiler to emit an object file, preferring direct XAO7 with automatic fallback to XAO1.
+# `dd` lists the compiler flags passed after `--` (`--verify-ir`, `--fp-contract=fast`).
 # !caps: (!io !fs !exec)
-def xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: str, verify_ir: bool):
-    tail_2 = append(["--raw", "--out", tmp_xao1], (["--", "--verify-ir"] if al_truthy(verify_ir) else None))
+def xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: str, dd: XalStrlist):
+    tail_2 = append(["--raw", "--out", tmp_xao1], (None if (dd is None) else cons("--", dd)))
     x6_cmd = xal_xao6_cmd(cmd)
     if (x6_cmd is None):
         return sys_exec(append(cmd, tail_2), "")
@@ -473,12 +474,12 @@ def xal_compile_one_xao_exec(cmd: XalStrlist, tmp_xao1: str, verify_ir: bool):
 def xal_compile_one_xao_nt(cmd: XalStrlist, out_xao2: str, label: str, cache_dir: str, tag: str, key: str, ts: str):
     return xal_compile_one_xao_mode(cmd, out_xao2, label, cache_dir, tag, key, ts, None)
 
-# Compile and authenticate a cache object under the job's explicit verification mode.
+# Compile and authenticate a cache object under the job's explicit compiler flags `dd` (passed after `--`).
 # local
 # !caps: (!io !fs !exec)
-def xal_compile_one_xao_mode(cmd: XalStrlist, out_xao2: str, label: str, cache_dir: str, tag: str, key: str, ts: str, verify_ir: bool):
+def xal_compile_one_xao_mode(cmd: XalStrlist, out_xao2: str, label: str, cache_dir: str, tag: str, key: str, ts: str, dd: XalStrlist):
     tmp_xao1 = xal_path_join(cache_dir, (".tmp_x1_" + tag + "_" + ts + ".xao"))
-    res = xal_compile_one_xao_exec(cmd, tmp_xao1, verify_ir)
+    res = xal_compile_one_xao_exec(cmd, tmp_xao1, dd)
     rc = head(res)
     out_s = head(tail(res))
     err_s = nth(2, res)
@@ -692,25 +693,35 @@ def xal_exec_mexp_job_nt(job: list[Any], ts: str):
                 else:
                     return ("Failed writing macro expansion for " + src_path)
 
-# Encode verification in the compiler build mode used by both cache keys and worker jobs.
-def xal_compiler_build_mode(tc_mode: str, verify_ir: bool) -> str:
-    if al_truthy(verify_ir):
-        return (tc_mode + "+verify-ir")
+# Encode verification and float contraction in the compiler build mode used by both cache keys and worker jobs; the
+# `+fp-contract=fast` suffix mirrors the compiler's xa-xao-fp-contract-key and is absent for the default (off).
+def xal_compiler_build_mode(tc_mode: str, verify_ir: bool, fpc: str) -> str:
+    m = ((tc_mode + "+verify-ir") if al_truthy(verify_ir) else tc_mode)
+    if al_equal(fpc, "fast"):
+        return (m + "+fp-contract=fast")
     else:
-        return tc_mode
+        return m
 
 # Detect the verification suffix in an internally constructed compiler build mode.
 def xal_verify_ir_mode_p(mode: str) -> bool:
     return al_bool((string_find(mode, "+verify-ir", 0) >= 0))
 
-# Recover the typecheck mode from an internally constructed compiler build mode.
+# Recover the typecheck mode (the text before the first `+` suffix) from an internally constructed build mode.
 # local
 def xal_build_tc_mode(mode: str) -> str:
-    i = string_find(mode, "+verify-ir", 0)
+    i = string_find(mode, "+", 0)
     if (i < 0):
         return mode
     else:
         return al_sub(mode, 0, i)
+
+# Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+# local
+def xal_build_dd_flags(mode: str) -> XalStrlist:
+    return append(
+        (["--verify-ir"] if al_truthy(xal_verify_ir_mode_p(mode)) else None),
+        (["--fp-contract=fast"] if (string_find(mode, "+fp-contract=fast", 0) >= 0) else None)
+    )
 
 # Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
 # !caps: (!io !fs !exec)
@@ -722,7 +733,7 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         call_fn = al_at(job, 2)
         label = al_at(job, 3)
         cdir = al_at(job, 4)
-        return xal_compile_one_xao_mode([comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, al_vec_get_or(job, 8, None))
+        return xal_compile_one_xao_mode([comp, "--call", call_fn], out_xao2, label, cdir, label, al_at(job, 7), ts, (["--verify-ir"] if al_truthy(al_vec_get_or(job, 8, None)) else None))
     else:
         src_path = al_at(job, 2)
         obj_id = al_at(job, 3)
@@ -772,7 +783,7 @@ def xal_exec_compile_job_xao_nt(job: list[Any], ts: str):
         else:
             bytes_write_file(ext_b, ext_tmp, 420)
             bytes_write_file(source, src_tmp, 420)
-            err = xal_compile_one_xao_mode(tc_argv, out_xao2, (stem + " (" + orig_path + ")"), cdir, tag, al_at(job, 7), ts, xal_verify_ir_mode_p(mode))
+            err = xal_compile_one_xao_mode(tc_argv, out_xao2, (stem + " (" + orig_path + ")"), cdir, tag, al_at(job, 7), ts, xal_build_dd_flags(mode))
             sys_unlink(ext_tmp)
             sys_unlink(src_tmp)
             return err
@@ -2426,10 +2437,13 @@ def xal_xif_parse_loop(text: str, pos: int, n: int, seen_t: bool, trigs: XalStrl
             else:
                 return (None, "Unknown interface line")
 
-# Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures.
+# Validate the 'XIF1\n' header and parse a cached module interface into triggers, metas, and typed signatures; the
+# W13-C shard (xa-xao-abi-entry-check) vets the interface's `abi-entry` records first.
 def xal_xif_parse(text: str):
     if (not al_truthy(string_eq_at(text, 0, "XIF1\n"))):
         return (None, "Invalid interface header")
+    elif (not al_truthy(xa_xao_abi_entry_check(text))):
+        return (None, "Invalid interface abi-entry record")
     else:
         return xal_xif_parse_loop(text, 5, al_len(text), None, None, None, None)
 

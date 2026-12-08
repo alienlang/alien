@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 68 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 83 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -443,7 +443,7 @@ export function xaAirLDualSigs(ks: unknown, fs: unknown): unknown {
 
 /**
  * Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
- * its worker, so the worker's code directly follows the wrapper's.
+ * its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
  */
 export function xaAirLDualSplit(defs: unknown, rdefs: unknown, duals: unknown, cmod: unknown, acc: unknown): unknown {
   if ((defs === null)) {
@@ -453,7 +453,10 @@ export function xaAirLDualSplit(defs: unknown, rdefs: unknown, duals: unknown, c
     const nd = head(rdefs);
     return xaAirLDualSplit(tail(defs), tail(rdefs), duals, cmod, (
       (stringp(nth(0n, d)) && al_truthy(xaSbHasP(nth(0n, d), duals)))
-        ? cons(cons(xaAirLDualWname(nth(0n, d)), tail(nd)), cons(xaAirLDualWrapper(d, cmod), acc))
+        ? cons(
+          xaAirLWorkerDropGuards(cons(xaAirLDualWname(nth(0n, d)), tail(nd))),
+          cons(xaAirLDualWrapper(d, cmod), acc)
+        )
         : cons(nd, acc)
     ));
   }
@@ -1161,5 +1164,176 @@ export function xaAirLDualPushLast(forms: unknown, stk: unknown): unknown {
   } else {
     return stk;
   }
+}
+
+/** GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64). */
+export function xaAirIntGprArgCount(target: unknown): unknown {
+  if ((vecp(target) && al_equal(xaAirRaTgtName(target), "aarch64"))) {
+    return 8n;
+  } else {
+    return 6n;
+  }
+}
+
+/**
+ * FP argument registers the direct conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
+ * all of them when it has fewer (6 on Win64).
+ */
+export function xaAirIntFpArgCount(target: unknown): unknown {
+  const n = xaListLen(xaAirRaTgtFp(target));
+  if ((n < 8n)) {
+    return n;
+  } else {
+    return 8n;
+  }
+}
+
+/** Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps`, onto `acc` (reversed). */
+export function xaAirIntArgEntries(reps: unknown, target: unknown, gidx: unknown, fidx: unknown, eidx: unknown, acc: unknown): unknown {
+  if ((reps === null)) {
+    return acc;
+  } else {
+    const rk = xaAirRaRepKind(xaAirRaNormRep(head(reps)));
+    const fpP = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+    if ((al_truthy(fpP) && (fidx < xaAirIntFpArgCount(target)))) {
+      return xaAirIntArgEntries(tail(reps), target, gidx, al_wrap((fidx + 1n)), eidx, cons([sym("fp"), nth(fidx, xaAirRaTgtFp(target))], acc));
+    } else if (al_truthy(fpP)) {
+      return xaAirIntArgEntries(tail(reps), target, gidx, al_wrap((fidx + 1n)), al_wrap((eidx + (al_eq(rk, sym("simd")) ? 2n : 1n))), cons([sym("extra"), eidx, rk], acc));
+    } else if ((gidx < xaAirIntGprArgCount(target))) {
+      return xaAirIntArgEntries(tail(reps), target, al_wrap((gidx + 1n)), fidx, eidx, cons([sym("gpr"), gidx], acc));
+    } else {
+      return xaAirIntArgEntries(tail(reps), target, al_wrap((gidx + 1n)), fidx, al_wrap((eidx + 1n)), cons([sym("extra"), eidx, sym("gpr")], acc));
+    }
+  }
+}
+
+/** Result entries `(gpr R)`, `(fp REG)` or `(mv-root K)` of the ordered result reps `reps`, onto `acc` (reversed). */
+export function xaAirIntRetEntries(reps: unknown, target: unknown, gidx: unknown, fidx: unknown, acc: unknown): unknown {
+  if ((reps === null)) {
+    return acc;
+  } else {
+    const rk = xaAirRaRepKind(xaAirRaNormRep(head(reps)));
+    const fpP = (al_eq(rk, sym("fp")) || al_eq(rk, sym("simd")));
+    const trets = xaAirRaTgtRets(target);
+    if (al_truthy(fpP)) {
+      return xaAirIntRetEntries(tail(reps), target, gidx, al_wrap((fidx + 1n)), cons(
+        (
+          (fidx < xaAirIntFpArgCount(target))
+            ? [sym("fp"), nth(fidx, xaAirRaTgtFp(target))]
+            : [sym("fp-overflow"), fidx]
+        ),
+        acc
+      ));
+    } else if ((gidx < xaListLen(trets))) {
+      return xaAirIntRetEntries(tail(reps), target, al_wrap((gidx + 1n)), fidx, cons([sym("gpr"), nth(gidx, trets)], acc));
+    } else {
+      return xaAirIntRetEntries(tail(reps), target, al_wrap((gidx + 1n)), fidx, cons([sym("mv-root"), al_wrap((gidx - xaListLen(trets)))], acc));
+    }
+  }
+}
+
+/**
+ * Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
+ * `raw-f64-v2`, `raw-mv`); the stub ignores `conv` and returns today's layout for every convention.
+ */
+export function xaAirIntArgLayout(target: unknown, conv: unknown, preps: unknown, rreps: unknown): unknown {
+  return [
+    xaAirListToVec(reverse(xaAirIntArgEntries(preps, target, 0n, 0n, 0n, null))),
+    xaAirListToVec(reverse(xaAirIntRetEntries(rreps, target, 0n, 0n, null))),
+    [8n, 0n, 8n]
+  ];
+}
+
+/** Argument entry of position `pos` in layout `lay`. */
+export function xaAirIntArgSlot(lay: unknown, pos: unknown): unknown {
+  return al_vec_ref(nth(0n, lay), pos);
+}
+
+/** Result entry of position `pos` in layout `lay`. */
+export function xaAirIntRetSlot(lay: unknown, pos: unknown): unknown {
+  return al_vec_ref(nth(1n, lay), pos);
+}
+
+/** True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: today's rule). */
+export function xaAirIntFpArgRegP(lay: unknown, fidx: unknown): boolean {
+  return al_bool((fidx < ((lay === null) ? 8n : nth(0n, nth(2n, lay)))));
+}
+
+/** True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: today's rule). */
+export function xaAirIntFpRetRegP(lay: unknown, fidx: unknown): boolean {
+  return al_bool((fidx < ((lay === null) ? 8n : nth(2n, nth(2n, lay)))));
+}
+
+/**
+ * Layout a call-side consumer derives from the call instruction `ins` alone (its reserved `(abi ...)` clause), or nil
+ * for today's convention. No instruction carries the clause until W13-B, so the stub always answers nil.
+ */
+export function xaAirIntCallLayout(ins: unknown, target: unknown): unknown {
+  return null;
+}
+
+/** Declared types of the AIR parameters `params` (untyped ones as "val"), onto `acc` (reversed). */
+export function xaAirIntParamTypes(params: unknown, acc: unknown): unknown {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const pty = xaAirVParamType(head(params));
+    return xaAirIntParamTypes(tail(params), cons(((pty === null) ? "val" : pty), acc));
+  }
+}
+
+/** Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`. */
+export function xaAirIntMfnParamReps(vregs: unknown, params: unknown, acc: unknown): unknown {
+  if ((params === null)) {
+    return acc;
+  } else {
+    const rep = xaAirRaVidRep(vregs, head(params));
+    return xaAirIntMfnParamReps(vregs, tail(params), cons(((rep === null) ? "val" : rep), acc));
+  }
+}
+
+/**
+ * Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
+ * parameters) under `target`, read by entry, return and RA-preference consumers; nil without a function or target.
+ * The stub derives today's legacy layout, so every consumer keeps its current registers.
+ */
+export function xaAirIntFnLayout(fn: unknown, target: unknown): unknown {
+  if ((!vecp(target))) {
+    return null;
+  } else if ((pairp(fn) && al_eq(head(fn), sym("air-fn")))) {
+    return xaAirIntArgLayout(target, sym("legacy"), reverse(xaAirIntParamTypes(xaAirFnParams(fn), null)), xaAirFnRets(fn));
+  } else if ((vecp(fn) && (al_len(fn) > 3n) && al_eq(al_vec_ref(fn, 0n), sym("ra-mfn")))) {
+    const blks = al_vec_ref(fn, 3n);
+    return xaAirIntArgLayout(target, sym("legacy"), (
+      (al_len(blks) > 0n)
+        ? reverse(xaAirIntMfnParamReps(al_vec_ref(fn, 2n), al_vec_ref(al_vec_ref(blks, 0n), 3n), null))
+        : null
+    ), null);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Layout a block terminator `tm` (op `tm-op`) passes its operands under: the function's own layout `fn-lay` for `ret`,
+ * the call layout for `tailcall` / `tailcall.u`, else nil (today's convention).
+ */
+export function xaAirIntTermLayout(tm: unknown, tmOp: unknown, fnLay: unknown, target: unknown): unknown {
+  if (al_equal(tmOp, "ret")) {
+    return fnLay;
+  } else if ((al_equal(tmOp, "tailcall") || al_equal(tmOp, "tailcall.u"))) {
+    return xaAirIntCallLayout(tm, target);
+  } else {
+    return null;
+  }
+}
+
+/**
+ * XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) of module `cmod` extended with one `(abi-desc ...)` record per
+ * finalized guard-eliding worker of the AIR-L module `lmod` (ordered params and rets with rep, class and location, and
+ * the dropped guards), called through xa-xao-abi-desc-emit. No worker exists yet, so `obj` is returned unchanged.
+ */
+export function xaAirDualAbiDesc(cmod: unknown, lmod: unknown, xao7P: unknown, obj: unknown): unknown {
+  return obj;
 }
 

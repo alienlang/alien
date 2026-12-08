@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 216 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 218 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -181,6 +181,20 @@ function xaOpIdBad(op) {
   throw new Error(("Unknown IR opcode: " + op));
 }
 
+/**
+ * True for the twelve x86-64 MIR opcodes 215..226 reserved for Wave 13 track D (FMA negate, int dot, FP16); the
+ * name table maps their mnemonics, but no encoder, sizer or GAS printer accepts them until W13-D lands.
+ */
+/** @returns {boolean} */
+function xaX64MirW13ReservedP(op) {
+  return (numberp(op) && (al_bool((op >= 215n)) && al_bool((op <= 226n))));
+}
+
+/** Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer. */
+function xaX64MirW13ReservedErr(op) {
+  throw new Error(("Unsupported x86-64 MIR opcode (reserved for W13-D): " + al_str(op)));
+}
+
 /** Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs. */
 /** @param {string} op @returns {bigint} */
 function xaOpIdA(op) {
@@ -238,6 +252,8 @@ function xaOpIdC(op) {
     return 116n;
   } else if (al_equal(op, "cvtsd2ss-xx")) {
     return 117n;
+  } else if (al_equal(op, "cmpps-xxi")) {
+    return 223n;
   } else {
     return xaOpIdBad(op);
   }
@@ -410,6 +426,18 @@ function xaOpIdP(op) {
     return 157n;
   } else if (al_equal(op, "pxor-xx")) {
     return 168n;
+  } else if (al_equal(op, "pmaddwd-xx")) {
+    return 217n;
+  } else if (al_equal(op, "punpcklbw-xx")) {
+    return 218n;
+  } else if (al_equal(op, "punpckhbw-xx")) {
+    return 219n;
+  } else if (al_equal(op, "psraw-xi")) {
+    return 220n;
+  } else if (al_equal(op, "packssdw-xx")) {
+    return 222n;
+  } else if (al_equal(op, "pandn-xx")) {
+    return 224n;
   } else {
     return xaOpIdBad(op);
   }
@@ -456,6 +484,8 @@ function xaOpIdS(op) {
     return 159n;
   } else if (al_equal(op, "sha256msg2-xx")) {
     return 160n;
+  } else if (al_equal(op, "shufps-xxi")) {
+    return 221n;
   } else {
     return xaOpIdBad(op);
   }
@@ -490,6 +520,14 @@ function xaOpIdV(op) {
     return 213n;
   } else if (al_equal(op, "vsqrtpd-yy")) {
     return 214n;
+  } else if (al_equal(op, "vfnmadd231sd-xxx")) {
+    return 215n;
+  } else if (al_equal(op, "vfnmadd231ss-xxx")) {
+    return 216n;
+  } else if (al_equal(op, "vcvtph2ps-xx")) {
+    return 225n;
+  } else if (al_equal(op, "vcvtps2ph-xxi")) {
+    return 226n;
   } else {
     return xaOpIdV2(op);
   }
@@ -5672,6 +5710,21 @@ function xaGasInstHigh(op, ins) {
     case 211n:
     {
       return xaGasVsib(ins);
+    }
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
+    {
+      return xaX64MirW13ReservedErr(op);
     }
     case 191n:
     {

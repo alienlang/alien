@@ -1,4 +1,5 @@
-// [Alien pure view (rust) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 28 fns, 0 structs | 0 effectful]
+fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -882,5 +883,28 @@ pub fn xa_air_h2l_emit_packed_set(ek: Val, args: Val, known_v: Val, known_i: Val
     };
     let s10 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(head(join), vec![head(ret)], src), tail(ret));
     xa_air_h2l_open_blk(head(join), vec![vec![dst, "val", None]], None, s10)
+}
+
+/// Drop the entry guards a guard-eliding worker may skip; B calls this where `__air_lam_<name>_f64` is built.
+/// The stub drops nothing and returns the function unchanged.
+pub fn xa_air_l_worker_drop_guards(fn_: Val) -> Val {
+    fn_
+}
+
+/// Module-wide certifier on final AIR-H, run before any chunk split; returns `(fns . data-kinds)`. With no
+/// proposals in the module (always, until W13-C) both inputs come back unchanged.
+pub fn xa_air_wproof_certify_fns(fns: Val, data_kinds: Val) -> Val {
+    cons(fns, data_kinds)
+}
+
+/// AIR-L revalidation of `wproof` call sites at the end of `xa-air-opt-l-fn`; the stub returns the function.
+pub fn xa_air_wproof_l_check(lfn: Val) -> Val {
+    lfn
+}
+
+/// Sound over-approximation of "this module may carry W13-C proof proposals", which keeps chunk-local workers
+/// (that never see a certificate table) off such modules. The stub reports none.
+pub fn xa_air_wproof_module_proposals_p(cmod: Val) -> Val {
+    None
 }
 

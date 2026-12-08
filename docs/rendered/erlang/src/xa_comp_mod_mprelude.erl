@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 157 fns, 0 structs | 28 effectful]
+% [Alien pure view (erlang) | 172 fns, 0 structs | 32 effectful]
 -module(alien_mod).
--export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_str_digits_from_p/3, xa_air_strip_sroa_env/1, xa_air_lam_owner/1, xa_air_lbl_user_fid/2, xa_air_fn_bt_owner/2, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/7, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_m4b_mir_o2_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2]).
+-export([xa_xao_add_mod_exps/3, xa_xao_scan_mod_exps/3, xa_xao_unit_mod_exports/2, xa_xao_collect_priv_rmap/3, xa_xao_arw_list/4, xa_xao_arw_qq_vec/5, xa_xao_arw_qq/5, xa_xao_arw_let_step/9, xa_xao_arw_case/4, xa_xao_arw_match_cl/7, xa_xao_arw_ev/4, xa_xao_arw_co/2, xa_xao_append_dotted/2, xa_xao_rev_dotted/2, xa_xao_arw_exprs/4, xa_xao_arw_params_loop/4, xa_xao_arw_ret/3, xa_xao_arw_def_form/2, xa_xao_arw_mac_form/2, xa_xao_mac_exported_p/2, xa_xao_collect_pub_rmap/3, xa_xao_merge_avl_keys/3, xa_xao_merge_avl/2, xa_xao_split_unit_macs/5, xa_xao_pick_mset_macs/3, xa_xao_run_base_waves/6, xa_xao_expand_priv_mod_macs/2, xa_xao_index_unit_helpers/7, xa_xao_collect_unit_macs/6, xa_xao_prescan_types/2, xa_xao_mod_metas_to_entries/2, xa_xao_merge_unit_mods/3, xa_xao_prescan_mods/3, xa_xao_other_mods_for_unit/3, xa_xao_unit_defines_mod_p/2, xa_xao_pass1_units/6, xa_xao_pass2_units/8, xa_xao_index_mac_map/2, xa_xao_sym_in_list_p/2, xa_xao_filter_tagged_data_syms/3, xa_xao_seed_mac_syms/4, xa_xao_tagged_extra_syms/2, xa_xao_reach_all/8, xa_xao_macgen_set/2, xa_xao_pick_top_calls/3, xa_xao_strip_tags/2, xa_xao_pick_gen_macs/6, xa_xao_harvest_macgen_units/7, xa_xao_param_names_only/2, xa_xao_param_args_only/2, xa_xao_alias_call/3, xa_xao_collect_mg_pub_syms/5, xa_xao_collect_mg_pub/6, xa_xao_collect_mg_priv_syms/8, xa_xao_collect_mg_priv/8, xa_xao_collect_mg_aliases/4, xa_xao_wrap_pre_items/2, xa_xao_mac_names_set/2, xa_xao_mangled_orig_name/1, xa_xao_collect_pub_aliases/4, xa_xao_pre_type_entries/3, xa_xao_macro_prelude/1, xa_xao_macro_prelude_with_types/3, xa_xao_check_unit_srcs/2, xa_xao_parse_unit_worker/1, xa_xao_vec_to_list_rev/4, xa_xao_parse_unit_srcs/2, xa_xao_parse_unit_srcs_seq/2, xa_xao_macro_prelude_srcs/1, xa_xao_alias_names_set/2, xa_xao_after_sep/1, xa_xao_unit_fn_names/2, xa_xao_is_mangled_helper_p/1, xa_xao_extract_other_prelude/4, xa_xao_read_pre_types/2, xa_xao_read_pre_mods/2, xa_xao_expand_unit_core/3, xa_xao_expand_unit/3, xa_air_drv_join_errs/2, xa_air_pick_top_fn/2, xa_air_pick_top_fn_pfx/4, xa_air_build_fn_lbl_map_loop/3, xa_air_build_fn_lbl_map/2, xa_air_add_scan_def_lbls/2, xa_air_add_def_lbls_loop/3, xa_air_build_data_map_loop/2, xa_air_extra_pub_std_p/1, xa_air_embedded_std_fn_p/2, xa_air_collect_user_roots/3, xa_air_hook_mask_sym/2, xa_air_hook_mask_walk/5, xa_air_needed_hook_mask/3, xa_air_has_apply_loop/1, xa_air_rest_apply_plp_p/1, xa_air_std_roots/3, xa_air_shake_all_loop/4, xa_air_shake_all_std/1, xa_air_shake_pub_roots/4, xa_air_shake_mod/4, xa_air_dropped_user_fns/5, xa_air_check_dropped_user_fns/2, xa_air_cli_tc_mode/0, xa_air_prep_cmod_opts/9, xa_air_prep_cmod_tc/11, xa_air_prep_cmod_core/13, xa_air_prep_cmod_canon_tail/3, xa_air_prep_cmod_head/13, xa_air_mt_std_roots/3, xa_air_prep_cmod_tail/5, xa_air_prep_cmod/8, xa_air_opt_hl_fns_loop/3, xa_air_opt_hl_par_chunk/1, xa_air_opt_hl_split_loop/7, xa_air_opt_hl_merge_loop/4, xa_air_opt_hl_fns/2, xa_air_opt_compile_hmod_opts/3, xa_air_opt_compile_hmod/2, xa_air_opt_verify_hmod_opts/3, xa_air_opt_verify_hmod/2, xa_str_last_byte/3, xa_str_digits_from_p/3, xa_air_strip_sroa_env/1, xa_air_lam_owner/1, xa_air_lbl_user_fid/2, xa_air_fn_bt_owner/2, xa_air_reg_lifted_lams_pfx_loop/4, xa_air_reg_lifted_lams_loop/3, xa_air_emit_lam_clos_loop/5, xa_air_lam_pair_p/1, xa_air_emit_lam_clos/4, xa_air_attach_prof_fid_one/3, xa_air_attach_prof_fids_loop/4, xa_air_preintern_data_loop/2, xa_emit_air_text/4, xa_emit_air_l_text/4, xa_air_h2l_text/1, xa_air_lower_src_h_text/1, xa_air_lower_src_l_text/1, xa_dump_air_mir_extract_jtbls/5, xa_dump_air_mir_jtbl_strs/2, xa_dump_air_mir_jtbls_sexp_loop/2, xa_dump_air_mir_jtbls_sexp/1, xa_dump_air_mir_fns_loop/7, xa_dump_air_mir_sexp_core/3, xa_dump_air_mir_to/2, xa_dump_air_mir_o2_to/2, xa_dump_air_m4b_mir_to/2, xa_dump_air_m4b_mir_o2_to/2, xa_dump_air_a64_inst/1, xa_dump_air_a64_insts_loop/2, xa_dump_air_a64_insts/1, xa_dump_air_a64_fns_loop/8, xa_dump_air_a64_mir_sexp_core/2, xa_dump_air_a64_mir_to/2, xa_dump_air_a64_mir_o2_to/2, xa_dump_air_a64_s_lbls/2, xa_dump_air_a64_s_mir_to/2, xa_w13_st_src/1, xa_w13_st_fn_attrs/1, xa_w13_st_ret_line/1, xa_w13_st_reject_checks/2, xa_w13_st_air_checks/1, xa_w13_st_ops_ok_p/1, xa_w13_st_all_p/2, xa_w13_st_has_p/2, xa_w13_st_raises_p/2, xa_w13_st_be_checks/1, xa_w13_st_layout_checks/1, xa_w13_st_hook_checks/1, xa_w13_st_cflags_checks/1, xa_w13_st_nils/2, xa_w13_scaffold_selftest/0]).
 
 %% Record `<mod>/<sym>` entries from a module `(export ...)` clause into the unit's exported-symbol AVL set.
 xa_xao_add_mod_exps(Mname, Syms, Acc) ->
@@ -2773,8 +2773,12 @@ xa_air_opt_hl_merge_loop(ResVec, Idx, N, AccRev) ->
         false -> xa_air_opt_hl_merge_loop(ResVec, al_wrap((Idx + 1)), N, xa_rev_prepend(al_at(ResVec, Idx), AccRev))
     end.
 
-%% Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
-xa_air_opt_hl_fns(Fns, DataKinds) ->
+%% Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
+%% module-wide W13-C certifier runs first, before any split.
+xa_air_opt_hl_fns(Fns0, DataKinds0) ->
+    Wcr = xa_air_wproof_certify_fns(Fns0, DataKinds0),
+    Fns = al_car(Wcr),
+    DataKinds = al_cdr(Wcr),
     N = xa_list_len(Fns),
     case (N >= 24) of
         true ->
@@ -3299,7 +3303,7 @@ xa_dump_air_mir_fns_loop(Funcs, FnLblMap, DataMap, Cmod, Facts, Ipra, Acc) ->
                             false -> " nil\n"
                         end,
                         xa_ir_sexp_list(Ninsts),
-                        xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(Jtbls), ")\n")
+                        xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(Jtbls), xa_be_x64_tier2_dump_ev(Afn, Ninsts), ")\n")
                     ),
                     xa_dump_air_mir_fns_loop(
                         al_cdr(Funcs),
@@ -3368,7 +3372,13 @@ xa_dump_air_mir_sexp_core(Forms, M4bP, O2) ->
             false -> "\"air\""
         end
     end,
-    xa_cat5(xa_cat4("(xa-air-mir-dump ", ModeStr, "\n", Sh), "\n", Sl, "\n", (Smir ++ ")\n")).
+    xa_cat5(
+        xa_cat5("(", xa_be_x64_mir_dump_root(), " ", ModeStr, ("\n" ++ Sh)),
+        "\n",
+        Sl,
+        "\n",
+        xa_cat3(Smir, xa_be_x64_mir_dump_rt_air(Lmod), ")\n")
+    ).
 
 %% Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 % !caps: (!fs-rw !jit !io !try)
@@ -3449,7 +3459,7 @@ xa_dump_air_a64_fns_loop(Funcs, FnLblMap, DataMap, Cmod, Target, SvM, Nhr, Acc) 
                             false -> " nil\n"
                         end,
                         xa_dump_air_a64_insts(IrList),
-                        xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(Jtbls), ")\n")
+                        xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(Jtbls), xa_be_a64_mir_dump_ev(Afn, IrList), ")\n")
                     ),
                     xa_dump_air_a64_fns_loop(
                         al_cdr(Funcs),
@@ -3499,7 +3509,13 @@ xa_dump_air_a64_mir_sexp_core(Forms, O2) ->
         true -> "\"a64-o2\"";
         false -> "\"a64\""
     end,
-    xa_cat5(xa_cat4("(xa-air-a64-mir-dump ", ModeStr, "\n", Sh), "\n", Sl, "\n", (Smir ++ ")\n")).
+    xa_cat5(
+        xa_cat5("(", xa_be_a64_mir_dump_root(), " ", ModeStr, ("\n" ++ Sh)),
+        "\n",
+        Sl,
+        "\n",
+        (Smir ++ ")\n")
+    ).
 
 %% Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 % !caps: (!fs-rw !jit !io !try)
@@ -3553,9 +3569,369 @@ xa_dump_air_a64_s_mir_to(SForms, OutPath) ->
         nil,
         ["(\n"]
     ),
-    Src = xa_cat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", Smir, ")\n"),
+    Src = xa_cat3(xa_be_a64_mir_dump_head("a64-alien-s", nil, Lmod), Smir, ")\n"),
     _ = write_file(OutPath, Src),
     "OK".
+
+%% AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
+%% selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
+xa_w13_st_src(Variant) ->
+    ("(air-module w13st (attrs privileged)\n" ++ "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n" ++ "    (attrs (effects read write) noguard" ++ xa_w13_st_fn_attrs(Variant) ++ ")\n" ++ "    (block b0 ((p ptr) (h i64) (x f32))\n" ++ "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n" ++ "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n" ++ "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n" ++ case (Variant =:= 3) of
+    true -> "      (= (d (vec i32 4)) (v.sdot acc a b))\n";
+    false -> "      (= (d (vec i32 4)) (v.sdot acc a a))\n"
+end ++ "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n" ++ "      (= (n (vec i16 8)) (v.f16.narrow w w))\n" ++ "      (v.store (type (vec i32 4)) p (i 48) d)\n" ++ "      (v.store (type (vec i16 8)) p (i 64) n)\n" ++ "      (= (s f32) (l.f16.widen h))\n" ++ "      (= (r i64) (l.f16.narrow s)" ++ xa_w13_st_ret_line(Variant) ++ ")\n" ++ "      (ret r))))\n").
+
+%% Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
+%% 8: `wproof-body`), else none.
+xa_w13_st_fn_attrs(Variant) ->
+    case (Variant =:= 2) of
+        true -> " h-final";
+        false -> case (Variant =:= 6) of
+            true -> " (h-final)";
+            false -> case (Variant =:= 7) of
+                true -> " fpre";
+                false -> case (Variant =:= 8) of
+                    true -> " wproof-body";
+                    false -> ""
+                end
+            end
+        end
+    end.
+
+%% Reserved trailing clause on the `l.f16.narrow` line (1: `(abi ...)`, 4: `(attr wproof (1))`, 5: `(attr fma3 t)`).
+xa_w13_st_ret_line(Variant) ->
+    case (Variant =:= 1) of
+        true -> " (abi (raw-mv))";
+        false -> case (Variant =:= 4) of
+            true -> " (attr wproof (1))";
+            false -> case (Variant =:= 5) of
+                true -> " (attr fma3 t)";
+                false -> ""
+            end
+        end
+    end.
+
+%% Failing labels of the reserved-input fixtures `cases` (`(variant needle label)`) that parse or miss `needle`.
+xa_w13_st_reject_checks(Cases, Bad) ->
+    case (Cases =:= nil orelse Cases =:= []) of
+        true -> Bad;
+        false -> C = al_car(Cases),
+        P = xa_air_parse_str(xa_w13_st_src(al_nth(0, C))),
+        xa_w13_st_reject_checks(
+            al_cdr(Cases),
+            case (al_truthy(xa_air_err_p(P)) andalso al_truthy(xa_w13_st_has_p(al_str(al_cdr(P)), al_nth(1, C)))) of
+                true -> Bad;
+                false -> al_cons(al_nth(2, C), Bad)
+            end
+        )
+    end.
+
+%% Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+xa_w13_st_air_checks(Bad) ->
+    Ops = [
+        al_cons("v.sdot", 3),
+        al_cons("v.f16.widen", 2),
+        al_cons("v.f16.narrow", 2),
+        al_cons("l.f16.widen", 1),
+        al_cons("l.f16.narrow", 1)
+    ],
+    B0 = case al_truthy(xa_w13_st_ops_ok_p(Ops)) of
+        true -> Bad;
+        false -> al_cons('op-table', Bad)
+    end,
+    Good = [["len-lin", 3], ["len-lin", -4, [2, "n"], [1, "m"]], ["shape", "pt"]],
+    Badf = [
+        ["len-lin", -1],
+        ["len-lin", 1099511627776],
+        ["len-lin", 0, [0, "n"]],
+        ["len-lin", 0, [1, "a"], [1, "b"], [1, "c"], [1, "d"], [1, "e"]],
+        ["shape", ""]
+    ],
+    B1 = case (al_truthy(xa_w13_st_all_p(Good, true)) andalso al_truthy(xa_w13_st_all_p(Badf, nil))) of
+        true -> B0;
+        false -> al_cons('fact-schema', B0)
+    end,
+    B2 = case (al_truthy(xa_air_fact_dyn_p(["shape", "pt"])) andalso
+        (not al_truthy(xa_air_fact_dyn_p(["len-lin", 3]))) andalso
+        al_truthy(xa_air_fact_peer_p(["len-lin", 0, [1, "n"]])) andalso
+        (not al_truthy(xa_air_fact_peer_p(["len-lin", 3])))) of
+        true -> B1;
+        false -> al_cons('fact-dyn-peer', B1)
+    end,
+    P0 = xa_air_parse_str(xa_w13_st_src(0)),
+    B3 = case (al_truthy(al_car(P0)) andalso al_truthy(al_car(xa_air_verify_mod_opts(al_cdr(P0), true)))) of
+        true -> B2;
+        false -> al_cons('clean-fixture', B2)
+    end,
+    B5 = xa_w13_st_reject_checks(
+        [
+            [1, "reserved (abi ...) clause", 'abi-clause'],
+            [2, "reserved (h-final ...) clause", 'h-final'],
+            [4, "reserved attr key wproof", 'attr-wproof'],
+            [5, "reserved attr key fma3", 'attr-fma3'],
+            [6, "reserved (h-final ...) clause", 'h-final-list'],
+            [7, "reserved (fpre ...) clause", 'fpre-atom'],
+            [8, "reserved (wproof-body ...) clause", 'wproof-body-atom']
+        ],
+        B3
+    ),
+    P3 = xa_air_parse_str(xa_w13_st_src(3)),
+    case (al_truthy(al_car(P3)) andalso
+        (not al_truthy(al_car(xa_air_verify_mod_opts(al_cdr(P3), true))))) of
+        true -> B5;
+        false -> al_cons('sdot-typing', B5)
+    end.
+
+%% True when every reserved op of `ops` has its op-table arity.
+xa_w13_st_ops_ok_p(Ops) ->
+    case (Ops =:= nil orelse Ops =:= []) of
+        true -> true;
+        false -> case al_truthy(begin
+            Oi = xa_air_op_info(al_car(al_car(Ops))),
+            ((is_list(Oi) andalso Oi =/= []) andalso (al_nth(2, Oi) =:= al_cdr(al_car(Ops))))
+        end) of
+            true -> xa_w13_st_ops_ok_p(al_cdr(Ops));
+            false -> nil
+        end
+    end.
+
+%% True when every fact of `fs` has validity `want`.
+xa_w13_st_all_p(Fs, Want) ->
+    case (Fs =:= nil orelse Fs =:= []) of
+        true -> true;
+        false -> case ((not al_null(xa_air_fact_valid_p(al_car(Fs)))) =:= Want) of
+            true -> xa_w13_st_all_p(al_cdr(Fs), Want);
+            false -> nil
+        end
+    end.
+
+%% True when `s` contains `needle`.
+% -spec xa_w13_st_has_p(string(), string()) -> boolean().
+xa_w13_st_has_p(S, Needle) ->
+    (string_find(S, Needle, 0) >= 0).
+
+%% True when thunk `f` raises an error whose text contains `needle` (the fail-closed backend and encoder stubs).
+% !caps: (!try)
+% -spec xa_w13_st_raises_p(any(), string()) -> any().
+xa_w13_st_raises_p(F, Needle) ->
+    R = al_try(F),
+    case (not (al_at(R, 0) =:= ok)) of
+        true ->
+            xa_w13_st_has_p(al_str(al_at(R, 1)), Needle);
+        false -> nil
+    end.
+
+%% Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+% !caps: (!io !try)
+xa_w13_st_be_checks(Bad) ->
+    Lmod = al_cdr(xa_air_parse_str(xa_w13_st_src(0))),
+    B0 = case al_truthy(xa_w13_st_raises_p(
+        fun() -> xa_be_x64_compile_mod_opts(Lmod, #{}, xa_cmod_new(), nil, true) end,
+        "Unsupported AIR-L instruction"
+    )) of
+        true -> Bad;
+        false -> al_cons('x64-reject', Bad)
+    end,
+    B1 = case al_truthy(xa_w13_st_raises_p(
+        fun() -> xa_be_a64_compile_mod_opts(Lmod, #{}, xa_cmod_new(), nil, true) end,
+        "Unsupported AIR-L instruction"
+    )) of
+        true -> B0;
+        false -> al_cons('a64-reject', B0)
+    end,
+    B2 = case ((xa_op_id("vfnmadd231sd-xxx") =:= 215) andalso
+        (xa_op_id("pmaddwd-xx") =:= 217) andalso
+        (xa_op_id("shufps-xxi") =:= 221) andalso
+        (xa_op_id("cmpps-xxi") =:= 223) andalso
+        (xa_op_id("vcvtps2ph-xxi") =:= 226)) of
+        true -> B1;
+        false -> al_cons('mir-names', B1)
+    end,
+    B3 = case (al_truthy(xa_w13_st_raises_p(fun() -> xa_inst_size([217, 0, 1], 0) end, "reserved for W13-D")) andalso
+        al_truthy(xa_w13_st_raises_p(fun() -> xa_enc_inst_raw([226, 0, 1, 0], 0, #{}, nil) end, "reserved for W13-D")) andalso
+        al_truthy(xa_w13_st_raises_p(fun() -> xa_gas_inst([215, 0, 1, 2]) end, "reserved for W13-D"))) of
+        true -> B2;
+        false -> al_cons('mir-reject', B2)
+    end,
+    xa_w13_st_hook_checks(xa_w13_st_layout_checks(B3)).
+
+%% Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
+xa_w13_st_layout_checks(Bad) ->
+    A64 = xa_air_ra_target_a64(),
+    X64 = xa_air_ra_target_x64(),
+    Reps = [
+        "val",
+        "f64",
+        "i64",
+        "simd",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "simd",
+        "f64",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val"
+    ],
+    La = xa_air_int_arg_layout(A64, legacy, Reps, ["val", "f64", "i64"]),
+    Lx = xa_air_int_arg_layout(X64, 'raw-f64-v2', Reps, ["val", "val", "val", "val", "val", "f64"]),
+    Ok = case (xa_air_int_arg_slot(La, 0) =:= [gpr, 0]) of
+        true ->
+            case (xa_air_int_arg_slot(La, 1) =:= [fp, "d0"]) of
+                true ->
+                    case (xa_air_int_arg_slot(La, 3) =:= [fp, "d1"]) of
+                        true ->
+                            case (xa_air_int_arg_slot(La, 9) =:= [fp, "d7"]) of
+                                true ->
+                                    case (xa_air_int_arg_slot(La, 10) =:= [extra, 0, simd]) of
+                                        true ->
+                                            case (xa_air_int_arg_slot(La, 11) =:= [extra, 2, fp]) of
+                                                true ->
+                                                    case (xa_air_int_arg_slot(La, 17) =:= [gpr, 7]) of
+                                                        true ->
+                                                            case (xa_air_int_arg_slot(La, 18) =:= [extra, 3, gpr]) of
+                                                                true ->
+                                                                    case (xa_air_int_arg_slot(Lx, 16) =:= [extra, 3, gpr]) of
+                                                                        true ->
+                                                                            case (xa_air_int_arg_slot(Lx, 18) =:= [extra, 5, gpr]) of
+                                                                                true ->
+                                                                                    case (xa_air_int_ret_slot(La, 1) =:= [fp, "d0"]) of
+                                                                                        true ->
+                                                                                            case (xa_air_int_ret_slot(La, 2) =:= [gpr, "x1"]) of
+                                                                                                true ->
+                                                                                                    case (xa_air_int_ret_slot(Lx, 4) =:= ['mv-root', 0]) of
+                                                                                                        true ->
+                                                                                                            case (xa_air_int_ret_slot(Lx, 5) =:= [fp, "xmm0"]) of
+                                                                                                                true ->
+                                                                                                                    case al_truthy(xa_air_int_fp_arg_reg_p(nil, 7)) of
+                                                                                                                        true ->
+                                                                                                                            case (not al_truthy(xa_air_int_fp_arg_reg_p(nil, 8))) of
+                                                                                                                                true ->
+                                                                                                                                    case al_truthy(xa_air_int_fp_arg_reg_p(La, 7)) of
+                                                                                                                                        true ->
+                                                                                                                                            ((not al_truthy(xa_air_int_fp_ret_reg_p(La, 8))) andalso
+                                                                                                                                                al_null(xa_air_int_call_layout(nil, A64)));
+                                                                                                                                        false -> nil
+                                                                                                                                    end;
+                                                                                                                                false -> nil
+                                                                                                                            end;
+                                                                                                                        false -> nil
+                                                                                                                    end;
+                                                                                                                false -> nil
+                                                                                                            end;
+                                                                                                        false -> nil
+                                                                                                    end;
+                                                                                                false -> nil
+                                                                                            end;
+                                                                                        false -> nil
+                                                                                    end;
+                                                                                false -> nil
+                                                                            end;
+                                                                        false -> nil
+                                                                    end;
+                                                                false -> nil
+                                                            end;
+                                                        false -> nil
+                                                    end;
+                                                false -> nil
+                                            end;
+                                        false -> nil
+                                    end;
+                                false -> nil
+                            end;
+                        false -> nil
+                    end;
+                false -> nil
+            end;
+        false -> nil
+    end,
+    case al_truthy(Ok) of
+        true -> Bad;
+        false -> al_cons('legacy-layout', Bad)
+    end.
+
+%% Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
+%% slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+% !caps: (!io !try)
+xa_w13_st_hook_checks(Bad) ->
+    A64 = xa_air_ra_target_a64(),
+    Fn = al_car(xa_air_mod_funcs(al_cdr(xa_air_parse_str(xa_w13_st_src(0))))),
+    Fl = xa_air_int_fn_layout(Fn, A64),
+    W7 = xa_air_int_arg_layout(
+        xa_air_ra_target_win64(),
+        legacy,
+        ["f64", "f64", "f64", "f64", "f64", "f64", "f64"],
+        nil
+    ),
+    Fr26 = xa_air_list_to_vec(al_cons('x64-frame', xa_w13_st_nils(25, nil))),
+    Frs = xa_be_x64_fr_with_scratch(Fr26, xa_air_ra_target_x64()),
+    Ok = ((xa_air_int_arg_slot(Fl, 0) =:= [gpr, 0]) andalso
+        (xa_air_int_arg_slot(Fl, 2) =:= [fp, "d0"]) andalso
+        (xa_air_int_ret_slot(Fl, 0) =:= [gpr, "x0"]) andalso
+        al_null(xa_air_int_fn_layout(Fn, nil)) andalso
+        (xa_air_int_term_layout(nil, "ret", Fl, A64) =:= Fl) andalso
+        al_null(xa_air_int_term_layout(nil, "tailcall.rt", Fl, A64)) andalso
+        (xa_air_int_arg_slot(W7, 5) =:= [fp, "xmm5"]) andalso
+        (xa_air_int_arg_slot(W7, 6) =:= [extra, 0, fp]) andalso
+        (xa_be_x64_fr_tier2_out_bytes(Fr26) =:= 0) andalso
+        (al_len(Frs) =:= 29) andalso
+        (al_at(Frs, 27) =:= 0) andalso
+        (xa_be_a64_fr_tier2_out_bytes(Fr26) =:= 0) andalso
+        (xa_cmod_fp_contract_key(xa_xao_cmod_fp_contract(xa_cmod_new())) =:= "") andalso
+        (xa_nth_safe(11, xa_xao_cflags_put11([1, 2], 0, "fp-contract=fast", nil)) =:= "fp-contract=fast") andalso
+        (xa_xao_abi_desc_emit(nil, nil, true, "obj") =:= "obj") andalso
+        (xa_xao_abi_entry_stale_rebuild([1, 2]) =:= [1, 2])),
+    xa_w13_st_cflags_checks(
+        case al_truthy(Ok) of
+            true -> Bad;
+            false -> al_cons('hook-plumbing', Bad)
+        end
+    ).
+
+%% Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
+%% strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+xa_w13_st_cflags_checks(Bad) ->
+    Fk = "fp-contract=fast",
+    Cf = xa_xao_cflags_put11(nil, 0, Fk, nil),
+    Mf = xa_cmod_set_cflags(xa_cmod_new(), Cf),
+    Ok = ((xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", true, f64, Mf)) =:= Fk) andalso
+        (xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", [nil, nil], Mf)) =:= Fk) andalso
+        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_tc(Cf, true, nil))) =:= Fk) andalso
+        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_tc(Cf, nil, true))) =:= Fk) andalso
+        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_with_mt(Cf, [nil]))) =:= Fk) andalso
+        (xa_cmod_fp_contract_key(xa_cmod_set_cflags(Mf, xa_cflags_drop_strict(Cf))) =:= Fk) andalso
+        (xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(Mf)) =:= Fk) andalso
+        (xa_list_len(xa_cflags_with_tc(nil, true, nil)) =:= 7) andalso
+        (xa_list_len(xa_cflags_drop_strict([1, 2])) =:= 8)),
+    case al_truthy(Ok) of
+        true -> Bad;
+        false -> al_cons('cflags-slot11', Bad)
+    end.
+
+%% `acc` with `n` nil elements prepended.
+xa_w13_st_nils(N, Acc) ->
+    case (N =< 0) of
+        true -> Acc;
+        false -> xa_w13_st_nils(al_wrap((N - 1)), al_cons(nil, Acc))
+    end.
+
+%% W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
+%% clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
+%% reproduces today's conventions. Returns t or raises with the failing labels.
+% !caps: (!io !try)
+xa_w13_scaffold_selftest() ->
+    Bad = xa_w13_st_be_checks(xa_w13_st_air_checks(nil)),
+    case (Bad =:= nil orelse Bad =:= []) of
+        true -> true;
+        false -> error(("W13-0 scaffold selftest failed: " ++ format_sexp(lists:reverse(Bad))))
+    end.
 
 %% Alien semantics helpers
 
@@ -3634,6 +4010,11 @@ al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
 
 al_sym(S) when is_list(S) -> list_to_atom(S);
 al_sym(A) when is_atom(A) -> A.
+
+al_try(Thunk) ->
+    try {al_vec, [ok, Thunk()]}
+    catch _:Reason -> {al_vec, [err, Reason]}
+    end.
 
 al_pairp([_ | _]) -> true;
 al_pairp(_) -> false.

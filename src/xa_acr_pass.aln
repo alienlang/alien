@@ -1353,7 +1353,7 @@
          (n-f0 (fx+ (xa-list-len (xa-cmod-xcmfunord cmod0)) (xa-list-len (xa-cmod-xcmtops cmod0))))
          (fn-lbl-map0 (xa-air-build-fn-lbl-map cmod0 top-fn))
          (sb (xa-cmod-sandbox-p cmod0))
-         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160))))
+         (par-p (and (null sb) (null (xa-cmod-caps cmod0)) (fx>= n-f0 160) (null (xa-air-wproof-module-proposals-p cmod0)))))
     (if (not par-p)
       (xa-acr-fr-seq cmod0 top-fn fn-lbl-map0 nil preempt-p jit-msg)
       (let ((r (xa-try (lambda () (xa-acr-fr-fast cmod0 top-fn fn-lbl-map0 preempt-p jit-msg)))))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 180 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 181 fns, 0 structs | 28 effectful]
 # effects: sys-exec=2, xa-jit-call=1, io=5
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -249,7 +249,7 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
         if (al_truthy(no_tc) or al_truthy(strict_tc))
         else mod0a
     )
-    mod0 = xa_cmod_upd(mod0b, _objpfx, objid)
+    mod0 = xa_xao_cmod_fp_contract(xa_cmod_upd(mod0b, _objpfx, objid))
     mod0e = xa_xao_seed_externs(extalist, mod0)
     mod1a = xa_xif_scan_unit(mforms, objid, xa_tgx_ext_items(ifitems), ifm, privmap, mod0e)
     _ffi = xa_ffi_validate_mod(mod1a)
@@ -332,10 +332,16 @@ def xa_compile_xao_air_x64_core_fmt(forms0, objid, extalist, forcehooks, ifitems
     c5 = xa_emit_data_fnclos(xa_cmod_xcmfunord(mod5), mod5, c4)
     cres = (xa_xao_enc_data_bin(reverse(c5)) if al_truthy(xao7_p) else xa_xao_enc_data(reverse(c5)))
     expnames = xa_export_names_for(mod5)
-    if al_truthy(xao7_p):
-        return xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
-    else:
-        return xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
+    return xa_xao_abi_desc_emit(
+        mod5,
+        lmod,
+        xao7_p,
+        (
+            xa_xao7_format(objid, initlbl, None, tres, gres, mres, cres, expnames, mod5, None, user_text_end)
+            if al_truthy(xao7_p)
+            else xa_xao_format(objid, initlbl, tres, gres, mres, cres, expnames, mod5, user_text_end)
+        )
+    )
 
 # Compile one x86-64 AIR module into text-format `XAO1`.
 # !caps: (!jit !io !try)
@@ -2810,4 +2816,10 @@ def xa_check_enc_sizes(codeinsts):
     tbl1 = nth(1, rel)
     rcode = nth(2, rel)
     return xa_check_enc_sizes_loop(rcode, codeoff, codeend, tbl1, 0)
+
+# Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
+# ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
+# the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
+def xa_xif_abi_entry_stale_items(items):
+    return items
 

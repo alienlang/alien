@@ -981,6 +981,7 @@ func xaBeA64ElidePureLeafFrame(ir any, noTcP any, noguardP any, countedP any, ha
 		alTruthy(noguardP) &&
 		(!alTruthy(countedP)) &&
 		(!alTruthy(hasFp)) &&
+		(!alTruthy(xaBeA64Tier2InP(ir))) &&
 		alTruthy(xaBeA64PureLeafScan(ir, 0))) {
 		return xaBeA64PureLeafStrip(ir, nil)
 	} else {

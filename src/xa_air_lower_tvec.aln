@@ -400,3 +400,22 @@
                 (xa-air-h2l-emit-fresh "val" "call.rt" args s9)))
          (s10 (xa-air-h2l-close-blk (xa-air-h2l-jump-term (car join) (list (car ret)) src) (cdr ret))))
     (xa-air-h2l-open-blk (car join) (list (list dst "val" nil)) nil s10)))
+
+;;; ============================================================================
+;;; Wave 13 track C hooks (stubs; W13-C fills in the proof checker)
+;;; ============================================================================
+
+;; Drop the entry guards a guard-eliding worker may skip; B calls this where `__air_lam_<name>_f64` is built.
+;; The stub drops nothing and returns the function unchanged.
+(def xa-air-l-worker-drop-guards (fn) fn)
+
+;; Module-wide certifier on final AIR-H, run before any chunk split; returns `(fns . data-kinds)`. With no
+;; proposals in the module (always, until W13-C) both inputs come back unchanged.
+(def xa-air-wproof-certify-fns (fns data-kinds) (cons fns data-kinds))
+
+;; AIR-L revalidation of `wproof` call sites at the end of `xa-air-opt-l-fn`; the stub returns the function.
+(def xa-air-wproof-l-check (lfn) lfn)
+
+;; Sound over-approximation of "this module may carry W13-C proof proposals", which keeps chunk-local workers
+;; (that never see a certificate table) off such modules. The stub reports none.
+(def xa-air-wproof-module-proposals-p (cmod) nil)

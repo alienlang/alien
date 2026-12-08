@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 172 fns, 0 structs | 52 effectful]
+// [Alien pure view (ts) | 173 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1993,6 +1993,15 @@ export function xacTakeGcSize(flag: string, rest: XacStrList, opts: XacOpts): Xa
   }
 }
 
+/** Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D). */
+export function xacSetFpContract(val: string, rest: XacStrList, opts: XacOpts): XacResult<unknown> {
+  if ((al_equal(val, "fast") || al_equal(val, "off"))) {
+    return xacParseArgsLoop(rest, mapPut(opts, "fp-contract", val));
+  } else {
+    return cons(null, ("invalid --fp-contract value: " + val + " (expected fast or off)"));
+  }
+}
+
 /** Validate and store a --runtime value ("stock" or "acr") into opts. */
 export function xacSetRuntime(val: string, rest: XacStrList, opts: XacOpts): XacResult<unknown> {
   if (al_equal(val, "acr")) {
@@ -2773,6 +2782,8 @@ export function xacParseArgsLoop(args: XacStrList, opts: XacOpts): XacResult<unk
       return xacTakeRuntime(rest, opts);
     } else if (al_truthy(xacStartsWithP(a, "--runtime="))) {
       return xacSetRuntime(al_sub(a, 10n, al_len(a)), rest, opts);
+    } else if (al_truthy(xacStartsWithP(a, "--fp-contract="))) {
+      return xacSetFpContract(al_sub(a, 14n, al_len(a)), rest, opts);
     } else if (al_equal(a, "--acr-workers")) {
       return xacTakeAcrWorkers(rest, opts);
     } else if (al_truthy(xacStartsWithP(a, "--acr-workers="))) {

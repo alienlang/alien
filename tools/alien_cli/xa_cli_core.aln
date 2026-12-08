@@ -1329,6 +1329,12 @@
         (cons nil (cat "invalid " flag " (expected a byte count from 1 to 4294967296): " raw))
         (xac-parse-args-loop (cdr rest) (put opts "gc-size" raw))))))
 
+;; Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
+(def xac-set-fp-contract ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
+  (if (or (equal val "fast") (equal val "off"))
+    (xac-parse-args-loop rest (put opts "fp-contract" val))
+    (cons nil (cat "invalid --fp-contract value: " val " (expected fast or off)"))))
+
 ;; Validate and store a --runtime value ("stock" or "acr") into opts.
 (def xac-set-runtime ((val str) (rest xac-StrList) (opts xac-Opts)) -> (xac-Result any)
   (cond
@@ -1774,6 +1780,7 @@
         ((equal a "--acr") (xac-parse-args-loop rest (put (put opts "acr" t) "runtime-set" t)))
         ((equal a "--runtime") (xac-take-runtime rest opts))
         ((xac-starts-with-p a "--runtime=") (xac-set-runtime (sub a 10 (len a)) rest opts))
+        ((xac-starts-with-p a "--fp-contract=") (xac-set-fp-contract (sub a 14 (len a)) rest opts))
         ((equal a "--acr-workers") (xac-take-acr-workers rest opts))
         ((xac-starts-with-p a "--acr-workers=") (xac-set-acr-workers (sub a 14 (len a)) rest opts))
         ((equal a "--target") (xac-take-target rest opts))

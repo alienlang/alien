@@ -73,6 +73,15 @@
 ;; Abort compilation with an explicit diagnostic when an unknown x86-64 IR mnemonic is encountered.
 (def xa-op-id-bad ((op str)) -> i64 (error (cat "Unknown IR opcode: " op)))
 
+;; True for the twelve x86-64 MIR opcodes 215..226 reserved for Wave 13 track D (FMA negate, int dot, FP16); the
+;; name table maps their mnemonics, but no encoder, sizer or GAS printer accepts them until W13-D lands.
+(def xa-x64-mir-w13-reserved-p (op) -> bool
+  (and (numberp op) (fx>= op 215) (fx<= op 226)))
+
+;; Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer.
+(def xa-x64-mir-w13-reserved-err (op)
+  (error (cat "Unsupported x86-64 MIR opcode (reserved for W13-D): " (str op))))
+
 ;; Map 'a'-prefixed x86-64 IR mnemonics (add/and/adc/ascii/align/SSE add) to dense integer opcode IDs.
 (def xa-op-id-a ((op str)) -> i64
   (cond
@@ -104,6 +113,7 @@
     ((equal op "cvttsd2si-rx") 93)
     ((equal op "cvtss2sd-xx") 116)
     ((equal op "cvtsd2ss-xx") 117)
+    ((equal op "cmpps-xxi") 223)
     (t (xa-op-id-bad op))))
 
 ;; Map the primary 'm'-prefixed x86-64 IR mov/movzx mnemonics to dense integer opcode IDs.
@@ -193,6 +203,12 @@
     ((equal op "pshufb-xx") 156)
     ((equal op "palignr-xxi") 157)
     ((equal op "pxor-xx") 168)
+    ((equal op "pmaddwd-xx") 217)
+    ((equal op "punpcklbw-xx") 218)
+    ((equal op "punpckhbw-xx") 219)
+    ((equal op "psraw-xi") 220)
+    ((equal op "packssdw-xx") 222)
+    ((equal op "pandn-xx") 224)
     (t (xa-op-id-bad op))))
 
 ;; Map 's'-prefixed IR mnemonics (sub/sbb/shifts/syscall/SSE scalar/setcc/SHA-NI) to opcode IDs.
@@ -217,6 +233,7 @@
     ((equal op "sha256rnds2-xx") 158)
     ((equal op "sha256msg1-xx") 159)
     ((equal op "sha256msg2-xx") 160)
+    ((equal op "shufps-xxi") 221)
     (t (xa-op-id-bad op))))
 
 ;; Map primary AVX/AVX2/FMA 'v'-prefixed f64 and vzeroupper IR mnemonics to opcode IDs.
@@ -235,6 +252,10 @@
     ((equal op "vsubpd-yyy") 212)
     ((equal op "vdivpd-yyy") 213)
     ((equal op "vsqrtpd-yy") 214)
+    ((equal op "vfnmadd231sd-xxx") 215)
+    ((equal op "vfnmadd231ss-xxx") 216)
+    ((equal op "vcvtph2ps-xx") 225)
+    ((equal op "vcvtps2ph-xxi") 226)
     (t (xa-op-id-v2 op))))
 
 ;; Map secondary AVX/AVX2/FMA 'v'-prefixed f32 and packed-integer IR mnemonics to opcode IDs.
@@ -2601,6 +2622,7 @@
     (196 (xa-gas-xidx "  movsd " "qword ptr " ins))
     (197 (xa-gas-xidx "  movss " "dword ptr " ins))
     ((210 211) (xa-gas-vsib ins))
+    ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-x64-mir-w13-reserved-err op))
     (191 (if (pairp (cdr ins)) (cat "  .skip " (str (nth 1 ins)) ", 0x90\n") "  .p2align 5\n"))
     (189 (xa-cat5 "  tzcnt " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
     (190 (xa-gas-xr-disp (cat "  " (xa-gas-alu-op (nth 5 ins)) " qword ptr ") (nth 1 ins) (nth 2 ins) 1 (nth 4 ins)

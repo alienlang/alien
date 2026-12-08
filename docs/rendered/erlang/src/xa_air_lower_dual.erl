@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 68 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 83 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_l_dual_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_push_all/2, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs/2, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_items/3, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2]).
+-export([xa_air_l_dual_on_p/1, xa_air_l_dual_wname/1, xa_air_l_dual_target/1, xa_air_l_dual_root/2, xa_air_l_dual_cand_p/6, xa_air_l_dual_shadow_p/1, xa_air_l_dual_op_names_p/1, xa_air_l_dual_op_name_p/1, xa_air_l_dual_shadow_scan/1, xa_air_l_dual_binders_op_p/1, xa_air_l_dual_patterns_op_p/1, xa_air_l_dual_push_all/2, xa_air_l_dual_f64_p/1, xa_air_l_dual_names_p/2, xa_air_l_dual_cands/8, xa_air_l_dual_merge/3, xa_air_l_dual_filter/4, xa_air_l_dual_ctx/4, xa_air_l_dual_noraw_p/2, xa_air_l_dual_skip/1, xa_air_l_dual_finish/7, xa_air_l_dual_tail_callees/3, xa_air_l_dual_tail_reach/3, xa_air_l_dual_chosen/3, xa_air_l_dual_sigs/2, xa_air_l_dual_split/5, xa_air_l_dual_wrapper/2, xa_air_l_dual_syms/2, xa_air_l_dual_shared_set/1, xa_air_l_dual_relevant/2, xa_air_l_dual_body_map/2, xa_air_l_dual_reach/3, xa_air_l_dual_names_in/4, xa_air_l_dual_keep_defs/3, xa_air_l_dual_def_set/2, xa_air_l_dual_class_fix/5, xa_air_l_dual_all_map/2, xa_air_l_dual_class_round/5, xa_air_l_dual_unleaked/2, xa_air_l_dual_any_ix_p/2, xa_air_l_dual_leak_map/3, xa_air_l_dual_leaky/5, xa_air_l_dual_tailargs/4, xa_air_l_dual_body_lasts/2, xa_air_l_dual_tail_items/1, xa_air_l_dual_param_guards/4, xa_air_l_dual_bind_names/2, xa_air_l_dual_bind_one/2, xa_air_l_dual_class_p/4, xa_air_l_dual_add_ix/2, xa_air_l_dual_has_ix_p/2, xa_air_l_dual_arg_items/4, xa_air_l_dual_fresh_op_p/1, xa_air_l_dual_int_p/3, xa_air_l_dual_tails/4, xa_air_l_dual_clause_tails/4, xa_air_l_dual_last/2, xa_air_l_dual_items/3, xa_air_l_dual_let_binds/6, xa_air_l_dual_binder_name/1, xa_air_l_dual_clear_p/4, xa_air_l_dual_occ/3, xa_air_l_dual_safe/4, xa_air_l_dual_occ_args/3, xa_air_l_dual_sym_is_p/2, xa_air_l_dual_tailc/3, xa_air_l_dual_clause_lasts/2, xa_air_l_dual_push_last/2, xa_air_int_gpr_arg_count/1, xa_air_int_fp_arg_count/1, xa_air_int_arg_entries/6, xa_air_int_ret_entries/5, xa_air_int_arg_layout/4, xa_air_int_arg_slot/2, xa_air_int_ret_slot/2, xa_air_int_fp_arg_reg_p/2, xa_air_int_fp_ret_reg_p/2, xa_air_int_call_layout/2, xa_air_int_param_types/2, xa_air_int_mfn_param_reps/3, xa_air_int_fn_layout/2, xa_air_int_term_layout/4, xa_air_dual_abi_desc/4]).
 
 %% True when dual entries may be built: not for an `.xao` unit (other units call its names directly), the sandbox (its
 %% step budget counts calls), `--profile` (counters are kept per name) or `--check-contracts`.
@@ -429,7 +429,7 @@ xa_air_l_dual_sigs(Ks, Fs) ->
     end.
 
 %% Definitions `rdefs` (rewritten from `defs`, in order) with each dual-entry function replaced by its wrapper and then
-%% its worker, so the worker's code directly follows the wrapper's.
+%% its worker, so the worker's code directly follows the wrapper's; the worker passes the shared W13-C guard-elision hook.
 xa_air_l_dual_split(Defs, Rdefs, Duals, Cmod, Acc) ->
     case (Defs =:= nil orelse Defs =:= []) of
         true -> lists:reverse(Acc);
@@ -442,7 +442,7 @@ xa_air_l_dual_split(Defs, Rdefs, Duals, Cmod, Acc) ->
                 Duals,
                 Cmod,
                 case (is_list(al_nth(0, D)) andalso al_truthy(xa_sb_has_p(al_nth(0, D), Duals))) of
-                    true -> [al_cons(xa_air_l_dual_wname(al_nth(0, D)), al_cdr(Nd)) | al_cons(xa_air_l_dual_wrapper(D, Cmod), Acc)];
+                    true -> [xa_air_l_worker_drop_guards(al_cons(xa_air_l_dual_wname(al_nth(0, D)), al_cdr(Nd))) | al_cons(xa_air_l_dual_wrapper(D, Cmod), Acc)];
                     false -> al_cons(Nd, Acc)
                 end
             )
@@ -1324,6 +1324,228 @@ xa_air_l_dual_push_last(Forms, Stk) ->
         true -> al_cons(al_car(lists:reverse(Forms)), Stk);
         false -> Stk
     end.
+
+%% GPR argument registers the direct conventions fill before TC `extra-args` (8 on AArch64, 6 on x86-64).
+xa_air_int_gpr_arg_count(Target) ->
+    case ((is_tuple(Target) andalso element(1, Target) =:= al_vec) andalso
+        (xa_air_ra_tgt_name(Target) =:= "aarch64")) of
+        true -> 8;
+        false -> 6
+    end.
+
+%% FP argument registers the direct conventions fill before TC `extra-args`: the first 8 FP registers of `target`, or
+%% all of them when it has fewer (6 on Win64).
+xa_air_int_fp_arg_count(Target) ->
+    N = xa_list_len(xa_air_ra_tgt_fp(Target)),
+    case (N < 8) of
+        true -> N;
+        false -> 8
+    end.
+
+%% Argument entries `(gpr I)`, `(fp REG)` or `(extra E RK)` of the ordered reps `reps`, onto `acc` (reversed).
+xa_air_int_arg_entries(Reps, Target, Gidx, Fidx, Eidx, Acc) ->
+    case (Reps =:= nil orelse Reps =:= []) of
+        true -> Acc;
+        false ->
+            Rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(al_car(Reps))),
+            FpP = ((Rk =:= fp) orelse (Rk =:= simd)),
+            case (al_truthy(FpP) andalso (Fidx < xa_air_int_fp_arg_count(Target))) of
+                true -> xa_air_int_arg_entries(
+                    al_cdr(Reps),
+                    Target,
+                    Gidx,
+                    al_wrap((Fidx + 1)),
+                    Eidx,
+                    al_cons([fp, al_nth(Fidx, xa_air_ra_tgt_fp(Target))], Acc)
+                );
+                false -> case al_truthy(FpP) of
+                    true -> xa_air_int_arg_entries(
+                        al_cdr(Reps),
+                        Target,
+                        Gidx,
+                        al_wrap((Fidx + 1)),
+                        al_wrap((Eidx + case (Rk =:= simd) of
+                            true -> 2;
+                            false -> 1
+                        end)),
+                        al_cons([extra, Eidx, Rk], Acc)
+                    );
+                    false -> case (Gidx < xa_air_int_gpr_arg_count(Target)) of
+                        true -> xa_air_int_arg_entries(
+                            al_cdr(Reps),
+                            Target,
+                            al_wrap((Gidx + 1)),
+                            Fidx,
+                            Eidx,
+                            al_cons([gpr, Gidx], Acc)
+                        );
+                        false -> xa_air_int_arg_entries(
+                            al_cdr(Reps),
+                            Target,
+                            al_wrap((Gidx + 1)),
+                            Fidx,
+                            al_wrap((Eidx + 1)),
+                            al_cons([extra, Eidx, gpr], Acc)
+                        )
+                    end
+                end
+            end
+    end.
+
+%% Result entries `(gpr R)`, `(fp REG)` or `(mv-root K)` of the ordered result reps `reps`, onto `acc` (reversed).
+xa_air_int_ret_entries(Reps, Target, Gidx, Fidx, Acc) ->
+    case (Reps =:= nil orelse Reps =:= []) of
+        true -> Acc;
+        false ->
+            Rk = xa_air_ra_rep_kind(xa_air_ra_norm_rep(al_car(Reps))),
+            FpP = ((Rk =:= fp) orelse (Rk =:= simd)),
+            Trets = xa_air_ra_tgt_rets(Target),
+            case al_truthy(FpP) of
+                true -> xa_air_int_ret_entries(
+                    al_cdr(Reps),
+                    Target,
+                    Gidx,
+                    al_wrap((Fidx + 1)),
+                    al_cons(case (Fidx < xa_air_int_fp_arg_count(Target)) of
+                        true -> [fp, al_nth(Fidx, xa_air_ra_tgt_fp(Target))];
+                        false -> ['fp-overflow', Fidx]
+                    end, Acc)
+                );
+                false -> case (Gidx < xa_list_len(Trets)) of
+                    true -> xa_air_int_ret_entries(
+                        al_cdr(Reps),
+                        Target,
+                        al_wrap((Gidx + 1)),
+                        Fidx,
+                        al_cons([gpr, al_nth(Gidx, Trets)], Acc)
+                    );
+                    false -> xa_air_int_ret_entries(
+                        al_cdr(Reps),
+                        Target,
+                        al_wrap((Gidx + 1)),
+                        Fidx,
+                        al_cons(['mv-root', al_wrap((Gidx - xa_list_len(Trets)))], Acc)
+                    )
+                end
+            end
+    end.
+
+%% Layout `(args-vec rets-vec (n-fp-reg m-tier2 n-fp-ret))` of a signature under convention `conv` (`legacy`,
+%% `raw-f64-v2`, `raw-mv`); the stub ignores `conv` and returns today's layout for every convention.
+xa_air_int_arg_layout(Target, Conv, Preps, Rreps) ->
+    [
+        xa_air_list_to_vec(lists:reverse(xa_air_int_arg_entries(Preps, Target, 0, 0, 0, nil))),
+        xa_air_list_to_vec(lists:reverse(xa_air_int_ret_entries(Rreps, Target, 0, 0, nil))),
+        [8, 0, 8]
+    ].
+
+%% Argument entry of position `pos` in layout `lay`.
+xa_air_int_arg_slot(Lay, Pos) ->
+    al_at(al_nth(0, Lay), Pos).
+
+%% Result entry of position `pos` in layout `lay`.
+xa_air_int_ret_slot(Lay, Pos) ->
+    al_at(al_nth(1, Lay), Pos).
+
+%% True when the `fidx`-th FP/SIMD-class argument travels in an FP register under layout `lay` (nil: today's rule).
+% -spec xa_air_int_fp_arg_reg_p(any(), any()) -> boolean().
+xa_air_int_fp_arg_reg_p(Lay, Fidx) ->
+    (Fidx < case (Lay =:= nil orelse Lay =:= []) of
+    true -> 8;
+    false -> al_nth(0, al_nth(2, Lay))
+end).
+
+%% True when the `fidx`-th FP/SIMD-class result returns in an FP register under layout `lay` (nil: today's rule).
+% -spec xa_air_int_fp_ret_reg_p(any(), any()) -> boolean().
+xa_air_int_fp_ret_reg_p(Lay, Fidx) ->
+    (Fidx < case (Lay =:= nil orelse Lay =:= []) of
+    true -> 8;
+    false -> al_nth(2, al_nth(2, Lay))
+end).
+
+%% Layout a call-side consumer derives from the call instruction `ins` alone (its reserved `(abi ...)` clause), or nil
+%% for today's convention. No instruction carries the clause until W13-B, so the stub always answers nil.
+xa_air_int_call_layout(Ins, Target) ->
+    nil.
+
+%% Declared types of the AIR parameters `params` (untyped ones as "val"), onto `acc` (reversed).
+xa_air_int_param_types(Params, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Acc;
+        false ->
+            Pty = xa_air_v_param_type(al_car(Params)),
+            xa_air_int_param_types(
+                al_cdr(Params),
+                al_cons(case (Pty =:= nil orelse Pty =:= []) of
+                    true -> "val";
+                    false -> Pty
+                end, Acc)
+            )
+    end.
+
+%% Representations of the entry-block parameter vreg ids `params` in `vregs` (unknown ones as "val"), onto `acc`.
+xa_air_int_mfn_param_reps(Vregs, Params, Acc) ->
+    case (Params =:= nil orelse Params =:= []) of
+        true -> Acc;
+        false ->
+            Rep = xa_air_ra_vid_rep(Vregs, al_car(Params)),
+            xa_air_int_mfn_param_reps(
+                Vregs,
+                al_cdr(Params),
+                al_cons(case (Rep =:= nil orelse Rep =:= []) of
+                    true -> "val";
+                    false -> Rep
+                end, Acc)
+            )
+    end.
+
+%% Layout of the own signature of `fn` (an AIR function: parameters and results; an RA `ra-mfn`: its entry-block
+%% parameters) under `target`, read by entry, return and RA-preference consumers; nil without a function or target.
+%% The stub derives today's legacy layout, so every consumer keeps its current registers.
+xa_air_int_fn_layout(Fn, Target) ->
+    case (not (is_tuple(Target) andalso element(1, Target) =:= al_vec)) of
+        true -> nil;
+        false -> case ((is_list(Fn) andalso Fn =/= []) andalso (al_car(Fn) =:= 'air-fn')) of
+            true -> xa_air_int_arg_layout(
+                Target,
+                legacy,
+                lists:reverse(xa_air_int_param_types(xa_air_fn_params(Fn), nil)),
+                xa_air_fn_rets(Fn)
+            );
+            false -> case ((is_tuple(Fn) andalso element(1, Fn) =:= al_vec) andalso
+                (al_len(Fn) > 3) andalso
+                (al_at(Fn, 0) =:= 'ra-mfn')) of
+                true -> Blks = al_at(Fn, 3),
+                xa_air_int_arg_layout(
+                    Target,
+                    legacy,
+                    case (al_len(Blks) > 0) of
+                        true -> lists:reverse(xa_air_int_mfn_param_reps(al_at(Fn, 2), al_at(al_at(Blks, 0), 3), nil));
+                        false -> nil
+                    end,
+                    nil
+                );
+                false -> nil
+            end
+        end
+    end.
+
+%% Layout a block terminator `tm` (op `tm-op`) passes its operands under: the function's own layout `fn-lay` for `ret`,
+%% the call layout for `tailcall` / `tailcall.u`, else nil (today's convention).
+xa_air_int_term_layout(Tm, TmOp, FnLay, Target) ->
+    case (TmOp =:= "ret") of
+        true -> FnLay;
+        false -> case ((TmOp =:= "tailcall") orelse (TmOp =:= "tailcall.u")) of
+            true -> xa_air_int_call_layout(Tm, Target);
+            false -> nil
+        end
+    end.
+
+%% XAO object `obj` (XAO1 text or XAO7 bytes per `xao7-p`) of module `cmod` extended with one `(abi-desc ...)` record per
+%% finalized guard-eliding worker of the AIR-L module `lmod` (ordered params and rets with rep, class and location, and
+%% the dropped guards), called through xa-xao-abi-desc-emit. No worker exists yet, so `obj` is returned unchanged.
+xa_air_dual_abi_desc(Cmod, Lmod, Xao7P, Obj) ->
+    Obj.
 
 %% Alien semantics helpers
 

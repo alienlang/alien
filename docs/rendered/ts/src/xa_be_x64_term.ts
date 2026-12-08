@@ -3025,38 +3025,7 @@ export function xaBeX64LowerBlkInsts(insts: unknown, i: unknown, n: unknown, bst
             const ipos = al_wrap((bstart + al_wrap((2n * al_wrap((i + 1n))))));
             const st1 = (
               ((c0 === 108n) && (c2 === 102n) && (al_equal(opstr, "l.fma") || al_equal(opstr, "l.fmsub")))
-                ? (() => {
-                  const args = xaAirInstArgs(ins);
-                  const d0 = head(xaAirInstDsts(ins));
-                  const d0Xloc = xaBeX64VregLoc(xaAirVDstName(d0), al_at(ctx, 2n), al_at(ctx, 3n), al_at(ctx, 4n));
-                  if (al_equal(opstr, "l.fmsub")) {
-                    return xaBeX64EmitFmsub(
-                      d0Xloc,
-                      xaAirVDstType(d0),
-                      nth(0n, args),
-                      nth(1n, args),
-                      nth(2n, args),
-                      al_at(ctx, 2n),
-                      al_at(ctx, 3n),
-                      al_at(ctx, 4n),
-                      al_at(ctx, 1n),
-                      st
-                    );
-                  } else {
-                    return xaBeX64EmitFma(
-                      d0Xloc,
-                      xaAirVDstType(d0),
-                      nth(0n, args),
-                      nth(1n, args),
-                      nth(2n, args),
-                      al_at(ctx, 2n),
-                      al_at(ctx, 3n),
-                      al_at(ctx, 4n),
-                      al_at(ctx, 1n),
-                      st
-                    );
-                  }
-                })()
+                ? xaBeX64LowerFmaOp(ins, opstr, ctx, st)
                 : xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0, c2)
             );
             return xaBeX64LowerBlkInsts(insts, al_wrap((i + 1n)), n, bstart, airFn, ctx, st1);

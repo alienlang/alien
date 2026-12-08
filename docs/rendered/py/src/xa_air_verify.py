@@ -3801,6 +3801,8 @@ def xa_air_v_check_inst_typing(inst, valtbl, blocks, data_map, fn_map, priv_p, f
         return xa_air_v_check_inst_typing_vec_b(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
     elif al_truthy(xa_air_v_typing_misc_op_p(opstr)):
         return xa_air_v_check_inst_typing_misc(inst, valtbl, blocks, data_map, fn_map, priv_p, fn_name, blk_name, errs)
+    elif al_truthy(xa_air_v_typing_w13_op_p(opstr)):
+        return xa_air_v_check_inst_typing_w13(inst, valtbl, fn_name, blk_name, errs)
     elif (al_equal(opstr, "l.tc.load") or al_equal(opstr, "l.tc.store")):
         return xa_air_v_check_tc_op(opstr, xa_air_inst_args(inst), xa_air_inst_dsts(inst), valtbl, priv_p, fn_name, blk_name, xa_air_inst_src(inst), errs)
     elif al_truthy(xa_air_v_extra_typing_op_p(opstr)):

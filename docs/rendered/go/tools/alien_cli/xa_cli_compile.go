@@ -355,7 +355,9 @@ func xacBuildXao(opts XacOpts, compiler string, selfDir string, binPath string, 
 							)
 							r1 := func() any { if alTruthy(xacPosUintStr(workersS)) { return xacPushOptKv(r0, "--workers", workersS) }; return r0 }()
 							r2 := func() any { if alTruthy(xacA64TargetP(opts)) { return xacPushOptKv(r1, "--target", "aarch64-linux") }; return r1 }()
-							cmd := reverse(xacPushOptFlag(r2, "--verify-ir", alGet(opts, "verify-ir")))
+							r3 := xacPushOptFlag(r2, "--verify-ir", alGet(opts, "verify-ir"))
+							fpc := alGet(opts, "fp-contract")
+							cmd := reverse(func() any { if (fpc == nil) { return r3 }; return alCons(alCat("--fp-contract=", fpc), r3) }())
 							ex := sysExec(cmd, "")
 							rc := nth(0, ex)
 							out := nth(1, ex)
@@ -746,9 +748,11 @@ func xacRunElfCompile(opts XacOpts, compiler string, binPath string) []any {
 		}()
 		lseF := func() any { if alTruthy(isA64) { return xacA64LseFlag(opts) }; return nil }()
 		verifyIr := alGet(opts, "verify-ir")
+		fpc := alGet(opts, "fp-contract")
 		extra := append(
 			func() any { if alTruthy(verifyIr) { return []any{"--verify-ir"} }; return nil }(),
 			func() any { if alTruthy(lseF) { return []any{lseF} }; return nil }(),
+			func() any { if (fpc == nil) { return nil }; return []any{alCat("--fp-contract=", fpc)} }(),
 		)
 		tail := func() any { if alTruthy(extra) { return append(tail1, alCons("--", extra)) }; return tail1 }()
 		cmd := func() any {

@@ -3948,6 +3948,8 @@ function xaAirVCheckInstTyping(inst, valtbl, blocks, dataMap, fnMap, privP, fnNa
     return xaAirVCheckInstTypingVecB(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
   } else if (al_truthy(xaAirVTypingMiscOpP(opstr))) {
     return xaAirVCheckInstTypingMisc(inst, valtbl, blocks, dataMap, fnMap, privP, fnName, blkName, errs);
+  } else if (al_truthy(xaAirVTypingW13OpP(opstr))) {
+    return xaAirVCheckInstTypingW13(inst, valtbl, fnName, blkName, errs);
   } else if ((al_equal(opstr, "l.tc.load") || al_equal(opstr, "l.tc.store"))) {
     return xaAirVCheckTcOp(opstr, xaAirInstArgs(inst), xaAirInstDsts(inst), valtbl, privP, fnName, blkName, xaAirInstSrc(inst), errs);
   } else if (al_truthy(xaAirVExtraTypingOpP(opstr))) {

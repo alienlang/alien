@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 165 fns, 0 structs | 21 effectful]
+# [Alien pure view (python) | 166 fns, 0 structs | 21 effectful]
 # effects: spawn=2, pmap=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -3025,6 +3025,11 @@ def xal_check_obj_uniq_rels(rbin: str, pos: int, n: int, oi: int, obj_uchk: XalI
                 else:
                     return xal_check_obj_uniq_rels(rbin, npos, n, oi, obj_uchk, all_uexp, own_uexp)
 
+# Full XIF1 `abi-entry` link check (worker alias owners and the shape of every relocation against one), owned by the
+# W13-C shard xa-xao-abi-entry-verify-links; returns the first diagnostic or nil.
+def xal_verify_abi_rels(iobjs: list[XalIdxobjpair], is_a64: bool):
+    return xa_xao_abi_entry_verify_links(iobjs, is_a64)
+
 # Verify !unique contract consistency for every object's external relocations.
 def xal_verify_uniq_links_loop(iobjs: list[XalIdxobjpair], all_uexp: XalOwnermaskmap):
     if (iobjs is None):
@@ -3179,7 +3184,10 @@ def xal_link_xao_objects_with_thresh_staged(objs: XalVeclist, out_elf: str, bss_
                         xal_check_dup_syms(iobjs),
                         lambda: al_or(
                             xal_verify_uniq_links(iobjs),
-                            lambda: al_or(xal_verify_borrow_links(iobjs), lambda: xal_verify_cap_links(iobjs))
+                            lambda: al_or(
+                                xal_verify_abi_rels(iobjs, is_a64),
+                                lambda: al_or(xal_verify_borrow_links(iobjs), lambda: xal_verify_cap_links(iobjs))
+                            )
                         )
                     )
                 ),

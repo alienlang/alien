@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 186 fns, 0 structs | 19 effectful]
+// [Alien pure view (rust) | 187 fns, 0 structs | 19 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -2560,7 +2560,10 @@ pub fn xa_air_m4b_stage1_user_mt_opts(forms: Val, caps_str: Val, shk: Val, pure:
     let fn_lbl_map0 = xa_air_build_fn_lbl_map(cmod0, top_fn);
     let sb = xa_cmod_sandbox_p(cmod0);
     let verify_p = (if al_truthy(&(sb)) { sb } else { (!xa_cmod_caps(cmod0).is_none()) });
-    let par_p = (sb.is_none() && (verify_p.is_none() && (n_f0 >= 160)));
+    let par_p = (
+        sb.is_none() &&
+        (verify_p.is_none() && ((n_f0 >= 160) && xa_air_wproof_module_proposals_p(cmod0).is_none()))
+    );
     let res_pr = if al_truthy(&(par_p)) {
         {
             let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
@@ -3453,9 +3456,10 @@ pub fn xa_air_m4b_finish_hmod_par(cmod0: Val, top_fn: Val, prof: Val, hfuncs: Va
     let fn_lbl_map = xa_air_reg_lifted_lams_loop(hfuncs, fn_lbl_map0, 0);
     let cmod0b = xa_air_emit_lam_clos(hfuncs, fn_lbl_map, top_fn, cmod0);
     let data_map = xa_air_build_data_map_loop(mod_data, HashMap::new());
-    let data_kinds = xa_air_h2l_build_data_kinds(mod_data, HashMap::new());
+    let wcr = xa_air_wproof_certify_fns(hfuncs, xa_air_h2l_build_data_kinds(mod_data, HashMap::new()));
+    let data_kinds = tail(wcr);
     let cmodp = xa_air_preintern_data_loop(mod_data, cmod0b);
-    let f_sp = xa_air_split_top_fn(hfuncs, top_fn, xa_cmod_xcmfuns(cmodp), None, None);
+    let f_sp = xa_air_split_top_fn(head(wcr), top_fn, xa_cmod_xcmfuns(cmodp), None, None);
     let u_hfns = head(f_sp);
     let top_hfns = tail(f_sp);
     let hjit = xa_air_m4b_hfuncs_jit_p(hfuncs);
@@ -3815,7 +3819,12 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
     let sb = xa_cmod_sandbox_p(cmod0);
     let no_inl = xa_air_m4b_no_inline_p(cmod0, prof);
     let inline_p = (if al_truthy(&(xa_cmod_o2_p(cmod0))) { (no_inl.is_none() && sb.is_none()) } else { None });
-    let par_fused_p = (sb.is_none() && (n_f0 >= 64));
+    let wp_p = if sb.is_none() {
+        (if (n_f0 >= 64) { xa_air_wproof_module_proposals_p(cmod0) } else { None })
+    } else {
+        None
+    };
+    let par_fused_p = (sb.is_none() && ((n_f0 >= 64) && wp_p.is_none()));
     if al_truthy(&(par_fused_p)) {
         let sr = xa_air_l_scan_cmod(cmod0, top_fn, None);
         let fn_lbl_map0 = xa_air_add_scan_def_lbls(sr, xa_air_build_fn_lbl_map(cmod0, top_fn));
@@ -3966,12 +3975,23 @@ pub fn xa_compile_air_m4b_cmod_elf_plan(cmod0: Val, prof: Val, chk: Val) -> Val 
                 )
             }
         }
+    } else if al_truthy(&(wp_p)) {
+        xa_air_m4b_wproof_route(cmod0, top_fn, prof, chk)
     } else {
         let _c = xa_air_run_deferred_chk(chk);
         let lr = xa_air_l_lower_mod_cmod_opts(cmod0, top_fn, vec!["module", true, None]);
         let hmod = (if al_truthy(&(xa_air_err_p(lr))) { panic!("{}", tail(lr)) } else { tail(lr) });
         xa_air_m4b_finish_hmod(cmod0, top_fn, prof, inline_p, no_inl, hmod)
     }
+}
+
+/// Module-wide route for a module with W13-C proof proposals: lower every def with `xa-air-m4b-lower-defs-par` (no
+/// chunk-local H2L) and finish through `xa-air-m4b-finish-hmod-par`, whose certifier hook sees the whole list.
+pub fn xa_air_m4b_wproof_route(cmod: Val, top_fn: Val, prof: Val, chk: Val) -> Val {
+    let sr = xa_air_l_scan_cmod(cmod, top_fn, None);
+    let sigs = (if al_truthy(&(xa_air_err_p(sr))) { panic!("{}", tail(sr)) } else { nth(0, tail(sr)) });
+    let hd = xa_air_m4b_lower_defs_par(nth(1, tail(sr)), sigs, top_fn, xa_air_l_cmod_pure_clo_p(cmod, true));
+    xa_air_m4b_finish_hmod_par(cmod, top_fn, prof, head(hd), tail(hd), chk)
 }
 
 /// Optimize the shared AIR-H module, then generate its runtime, user code, and ELF data.

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 145 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_be_a64_c_clobbers/0, xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_rt_fixed_arity_2/1, xa_be_a64_rt_abi/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_gc_ra/1, xa_be_a64_fr_max_stage/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_xloc_map/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_params_kinds/3, xa_be_a64_count_args_kinds/4, xa_be_a64_fn_has_any_call_p/3, xa_be_a64_blk_has_raw_ext_p/3, xa_be_a64_blks_have_raw_ext_p/3, xa_be_a64_fn_no_tc_p/1, xa_be_a64_insts_have_call_p/3, xa_be_a64_inst_stage_need/1, xa_be_a64_term_stage_need/1, xa_be_a64_blk_max_stage/4, xa_be_a64_fn_max_stage/4, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/2, xa_be_a64_fn_uses_tmp_p/4, xa_be_a64_live_vids_map/2, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_ra_loc/2, xa_be_a64_build_frame_with_scan/6, xa_be_a64_build_frame_opts/5, xa_be_a64_build_frame/4, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_gpr_id/1, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_raw_str_align_ok_p/1, xa_be_a64_bclo_align_ok_p/0, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i64_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/4, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/11, xa_be_a64_mir_build_defs/10, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_mir_inst/5, xa_be_a64_collect_clo_self_insts/5, xa_be_a64_collect_clo_self_blks/5, xa_be_a64_mir_insts_loop/8, xa_be_a64_mir_insts_rev/9, xa_be_a64_mir_blocks_loop/14, xa_be_a64_any_handler_blk_p/3, xa_be_a64_use_cnt_get/2, xa_be_a64_use_cnt_has/2, xa_be_a64_count_fn_uses_v/4, xa_be_a64_build_mir_with_scan/3, xa_be_a64_build_mir_with_scan_nhr/4, xa_be_a64_build_mir/2]).
+-export([xa_be_a64_c_clobbers/0, xa_be_a64_rt_variadic_p/1, xa_be_a64_rt_nogc_p/1, xa_be_a64_rt_fixed_arity_1/1, xa_be_a64_rt_fixed_arity_2/1, xa_be_a64_rt_abi/1, xa_be_a64_gpr_id/1, xa_be_a64_fpr_id/1, xa_be_a64_fr_counted_p/1, xa_be_a64_fr_frameless_p/1, xa_be_a64_fr_n_gc_ra/1, xa_be_a64_fr_max_stage/1, xa_be_a64_fr_n_tot/1, xa_be_a64_fr_stage_start/1, xa_be_a64_fr_saved_roots/1, xa_be_a64_fr_saved_raw_offs/1, xa_be_a64_fr_saved_rawsave/1, xa_be_a64_fr_saved_fpsave/1, xa_be_a64_fr_raw_map/1, xa_be_a64_fr_tmp0/1, xa_be_a64_fr_tmp1/1, xa_be_a64_fr_tmp2/1, xa_be_a64_fr_tmp3/1, xa_be_a64_fr_tot_below/1, xa_be_a64_fr_vrep_m/1, xa_be_a64_fr_has_simd/1, xa_be_a64_fr_live_m/1, xa_be_a64_fr_prof_fid/1, xa_be_a64_fr_prof_off/1, xa_be_a64_fr_alloca_base/1, xa_be_a64_fr_alloca_map/1, xa_be_a64_fr_pos_after_prof/1, xa_be_a64_fr_xloc_map/1, xa_be_a64_fr_tier2_out_bytes/1, xa_be_a64_attr_flag_p/2, xa_be_a64_switch_jtbl_scan/4, xa_be_a64_switch_jtbl_info/2, xa_be_a64_scan_raw_slots/6, xa_be_a64_vregs_has_simd_p/3, xa_be_a64_split_raw_slots/5, xa_be_a64_map_16b_slots/3, xa_be_a64_map_8b_slots/3, xa_be_a64_extract_root_regs/2, xa_be_a64_map_saved_regs/3, xa_be_a64_count_params_kinds/3, xa_be_a64_count_args_kinds/4, xa_be_a64_fn_has_any_call_p/3, xa_be_a64_blk_has_raw_ext_p/3, xa_be_a64_blks_have_raw_ext_p/3, xa_be_a64_fn_no_tc_p/1, xa_be_a64_insts_have_call_p/3, xa_be_a64_inst_stage_need/1, xa_be_a64_term_stage_need/1, xa_be_a64_blk_max_stage/4, xa_be_a64_fn_max_stage/4, xa_be_a64_movs_need_tmp_p/1, xa_be_a64_parcopies_need_tmp_p/1, xa_be_a64_term_may_use_tmp_p/2, xa_be_a64_fn_uses_tmp_p/4, xa_be_a64_live_vids_map/2, xa_be_a64_scan_blk_frame/6, xa_be_a64_scan_fn_frame/7, xa_be_a64_ra_loc/2, xa_be_a64_build_frame_with_scan/6, xa_be_a64_build_frame_opts/5, xa_be_a64_build_frame/4, xa_be_a64_resolve_loc_typed/3, xa_be_a64_resolve_loc/2, xa_be_a64_gc_slot_off/1, xa_be_a64_stage_slot_off/2, xa_be_a64_stage_argv_off/2, xa_be_a64_emit/2, xa_be_a64_emit_cold/2, xa_be_a64_new_lbl/2, xa_be_a64_new_data_lbl/2, xa_be_a64_emit_imm64/3, xa_be_a64_emit_add_off/5, xa_be_a64_emit_load_off/6, xa_be_a64_emit_store_off/6, xa_be_a64_emit_bitm/7, xa_be_a64_op_gpr_id/1, xa_be_a64_op_fpr_id/1, xa_be_a64_pick_temp_loop/2, xa_be_a64_pick_gpr_temp/1, xa_be_a64_pick_fpr_temp/1, xa_be_a64_load_gpr/3, xa_be_a64_store_gpr/3, xa_be_a64_load_fpr/4, xa_be_a64_fpr_save_st/5, xa_be_a64_fpr_rest_st/5, xa_be_a64_store_fpr/4, xa_be_a64_mov_xloc/4, xa_be_a64_resolve_parcopy_fast/1, xa_be_a64_emit_parcopy_movs/3, xa_be_a64_emit_static_f64_box/3, xa_be_a64_emit_raw_str_data/3, xa_be_a64_raw_str_align_ok_p/1, xa_be_a64_bclo_align_ok_p/0, xa_be_a64_emit_byte_list_data/2, xa_be_a64_emit_i64_list_data/2, xa_be_a64_emit_i32_list_data/2, xa_be_a64_load_const_reg/5, xa_be_a64_vreg_loc/4, xa_be_a64_load_op_gpr/8, xa_be_a64_load_op_fpr_with_tmp/8, xa_be_a64_load_op_fpr/7, xa_be_a64_store_const_xloc/5, xa_be_a64_move_op_to_xloc/8, xa_be_a64_mir_use_kind/1, xa_be_a64_mir_mk_use_cfg/5, xa_be_a64_rep_fp_simd_p/1, xa_be_a64_mir_add_uses_nofixed/4, xa_be_a64_mir_add_uses_raw/9, xa_be_a64_mir_build_defs_loop/12, xa_be_a64_mir_build_defs/11, xa_be_a64_alloc_const_fast_p/1, xa_be_a64_mir_inst/5, xa_be_a64_collect_clo_self_insts/5, xa_be_a64_collect_clo_self_blks/5, xa_be_a64_mir_insts_loop/8, xa_be_a64_mir_insts_rev/9, xa_be_a64_mir_blocks_loop/14, xa_be_a64_any_handler_blk_p/3, xa_be_a64_use_cnt_get/2, xa_be_a64_use_cnt_has/2, xa_be_a64_count_fn_uses_v/4, xa_be_a64_build_mir_with_scan/3, xa_be_a64_build_mir_with_scan_nhr/4, xa_be_a64_build_mir/2, xa_be_a64_lower_inst_op_c/7, xa_be_a64_mir_dump_root/0, xa_be_a64_mir_dump_ev/2, xa_be_a64_mir_dump_head/3]).
 
 %% Return the 38 caller-saved AArch64 registers (x0..x15, d0..d7, d16..d29) clobbered across calls.
 % -spec xa_be_a64_c_clobbers() -> xa_be_a64_str_list().
@@ -705,11 +705,11 @@ xa_be_a64_fpr_id(Rname) ->
             end
     end.
 
-%% Frame descriptor (26-element vector, indices 0..25):
+%% Frame descriptor (27-element vector, indices 0..26):
 %% (vec 'a64-frame counted-p frameless-p n-gc-ra max-stage-slots n-tot
 %%      stage-start saved-roots saved-raw-offs saved-rawsave-offs saved-fpsave-offs
 %%      raw-off-map tmp0-off tmp1-off tmp2-off tmp3-off total-below vrep-m has-simd live-m
-%%      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map)
+%%      prof-fid prof-off alloca-base alloca-map pos-after-prof xloc-map tier2-out-bytes)
 %% Frame accessor: whether the prologue writes a GC-scanned slot count at `[x29 - 8]`.
 xa_be_a64_fr_counted_p(Fr) ->
     al_at(Fr, 1).
@@ -809,6 +809,14 @@ xa_be_a64_fr_pos_after_prof(Fr) ->
 %% Frame accessor: pre-resolved `vname -> xloc` operand map built once per function.
 xa_be_a64_fr_xloc_map(Fr) ->
     al_at(Fr, 25).
+
+%% Frame accessor: bytes of the Tier-2 outgoing argument area reserved below the frame (0 for hand-built frames), so
+%% frame trimming never shrinks it.
+xa_be_a64_fr_tier2_out_bytes(Fr) ->
+    case (al_len(Fr) > 26) of
+        true -> al_at(Fr, 26);
+        false -> 0
+    end.
 
 %% Test whether an AIR attribute list has a truthy flag (bare attribute or `(key val)`).
 xa_be_a64_attr_flag_p(Attrs, Key) ->
@@ -1476,7 +1484,10 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
     AllocaOffsMap = al_cdr(AllocaScan),
     HasAlloca = (TotalAllocaBytes > 0),
     IsrP = xa_air_v_has_attr_p(xa_air_fn_attrs(AirFn), "isr"),
+    T2Out = xa_be_a64_tier2_out_bytes(AirFn),
     CanFramelessBase = ((not al_truthy(ForceFrameP)) andalso
+        (T2Out =:= 0) andalso
+        (not al_truthy(xa_be_a64_tier2_in_p(AirFn))) andalso
         (not al_truthy(EffCounted)) andalso
         (not al_truthy(IsrP)) andalso
         (not al_truthy(HasCall)) andalso
@@ -1570,8 +1581,8 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
     TotalBelow = case al_truthy(FramelessP) of
         true -> 0;
         false -> case al_truthy(HasAlloca) of
-            true -> AllocaEndPos;
-            false -> xa_be_a64_align_up(al_wrap((TmpBase + 64)), 16)
+            true -> al_wrap((AllocaEndPos + T2Out));
+            false -> al_wrap((xa_be_a64_align_up(al_wrap((TmpBase + 64)), 16) + T2Out))
         end
     end,
     Fr = al_vec([
@@ -1600,7 +1611,8 @@ xa_be_a64_build_frame_with_scan(AirFn, Mfn, RaRes, VrepM, Fscan, ForceFrameP) ->
         AllocaBaseFpOff,
         AllocaOffsMap,
         PosAfterProf,
-        nil
+        nil,
+        T2Out
     ]),
     al_put(Fr, 25, xa_be_a64_build_xlocs(Vregs, 0, Nv, LocMap, Fr, nil)).
 
@@ -2445,7 +2457,7 @@ xa_be_a64_mir_use_kind(Opstr) ->
     end.
 
 %% Bundle per-instruction AArch64 RA use-constraint parameters (op name, arg/ret regs, FP regs, call flag).
-xa_be_a64_mir_mk_use_cfg(Opstr, Target, FixedCallP, RetP) ->
+xa_be_a64_mir_mk_use_cfg(Opstr, Target, FixedCallP, RetP, Lay) ->
     Ukind = case al_truthy(FixedCallP) of
         true -> 0;
         false -> xa_be_a64_mir_use_kind(Opstr)
@@ -2466,7 +2478,7 @@ xa_be_a64_mir_mk_use_cfg(Opstr, Target, FixedCallP, RetP) ->
         true -> xa_air_ra_tgt_fp(Target);
         false -> nil
     end,
-    [Ukind, ArgRegs, Tfp, FixedCallP, NTargs].
+    [Ukind, ArgRegs, Tfp, FixedCallP, NTargs, Lay, RetP].
 
 %% Fast O(1) first-byte check whether a normalized RA representation string is `"f64"`, `"f32"`, or `"simd"`.
 xa_be_a64_rep_fp_simd_p(Rh) ->
@@ -2575,7 +2587,10 @@ xa_be_a64_mir_add_uses_raw(RawArgs, RawIdx, Vmap, VrepM, Ucfg, Gidx, Fidx, Fixed
                             NTargs = al_nth(4, Ucfg),
                             ConRaw = case al_truthy(FixedCallP) of
                                 true -> case al_truthy(FpOrSimd) of
-                                    true -> case (Fidx < 8) of
+                                    true -> case al_truthy(case al_truthy(al_nth(6, Ucfg)) of
+                                        true -> xa_air_int_fp_ret_reg_p(al_nth(5, Ucfg), Fidx);
+                                        false -> xa_air_int_fp_arg_reg_p(al_nth(5, Ucfg), Fidx)
+                                    end) of
                                         true -> [fixed, al_nth(Fidx, Tfp)];
                                         false -> fp
                                     end;
@@ -2641,7 +2656,7 @@ end, Vid, true);
     end.
 
 %% Attach AArch64 RA definition constraints (x0 for `l.sys`, x0..x7 / d0..d7 for calls/rets) to instruction defs.
-xa_be_a64_mir_build_defs_loop(Dvids, Idx, VrepM, SysP, Trets, NTrets, Tfp, CallOrRet, Gidx, Fidx, Acc) ->
+xa_be_a64_mir_build_defs_loop(Dvids, Idx, VrepM, SysP, Trets, NTrets, Tfp, CallOrRet, Gidx, Fidx, Acc, Lay) ->
     case (Dvids =:= nil orelse Dvids =:= []) of
         true -> lists:reverse(Acc);
         false ->
@@ -2655,7 +2670,7 @@ xa_be_a64_mir_build_defs_loop(Dvids, Idx, VrepM, SysP, Trets, NTrets, Tfp, CallO
                 true -> [fixed, "x0"];
                 false -> case al_truthy(CallOrRet) of
                     true -> case al_truthy(FpOrSimd) of
-                        true -> case (Fidx < 8) of
+                        true -> case al_truthy(xa_air_int_fp_ret_reg_p(Lay, Fidx)) of
                             true -> [fixed, al_nth(Fidx, Tfp)];
                             false -> fp
                         end;
@@ -2689,12 +2704,14 @@ xa_be_a64_mir_build_defs_loop(Dvids, Idx, VrepM, SysP, Trets, NTrets, Tfp, CallO
                 CallOrRet,
                 Gidx1,
                 Fidx1,
-                al_cons(xa_air_ra_mk_def(Vid, Con), Acc)
+                al_cons(xa_air_ra_mk_def(Vid, Con), Acc),
+                Lay
             )
     end.
 
-%% Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers.
-xa_be_a64_mir_build_defs(Dvids, Idx, VrepM, Opstr, Target, CallP, RetP, Gidx, Fidx, Acc) ->
+%% Build RA MIR definition constraints for an AArch64 instruction using its opcode and call/return ABI registers (the
+%% result half of the call's layout `lay`, nil for today's convention).
+xa_be_a64_mir_build_defs(Dvids, Idx, VrepM, Opstr, Target, CallP, RetP, Gidx, Fidx, Acc, Lay) ->
     CallOrRet = case CallP of AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1; _ -> RetP end,
     SysP = ((not al_truthy(CallOrRet)) andalso (Opstr =:= "l.sys")),
     Trets = case al_truthy(CallOrRet) of
@@ -2720,7 +2737,8 @@ xa_be_a64_mir_build_defs(Dvids, Idx, VrepM, Opstr, Target, CallP, RetP, Gidx, Fi
         CallOrRet,
         Gidx,
         Fidx,
-        Acc
+        Acc,
+        Lay
     ).
 
 %% Check whether any vreg in a function carries an FP or SIMD representation so integer-only functions skip `vrep-m` lookups.
@@ -2776,7 +2794,7 @@ xa_be_a64_mir_plain_defs(DefVids, VrepM) ->
         true -> nil;
         false -> case ((VrepM =:= nil orelse VrepM =:= []) andalso al_null(al_cdr(DefVids))) of
             true -> [xa_air_ra_mk_def(al_car(DefVids), any)];
-            false -> xa_be_a64_mir_build_defs_loop(DefVids, 0, VrepM, nil, nil, 0, nil, nil, 0, 0, nil)
+            false -> xa_be_a64_mir_build_defs_loop(DefVids, 0, VrepM, nil, nil, 0, nil, nil, 0, 0, nil, nil)
         end
     end.
 
@@ -2835,7 +2853,7 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
                                 true -> Uses_3 = xa_be_a64_mir_add_uses_raw(RawArgs, 0, Vmap, VrepM, [2, nil, nil, nil, 0], 0, 0, nil, nil),
                                 Defs_2 = case (DefVids =:= nil orelse DefVids =:= []) of
                                     true -> nil;
-                                    false -> xa_be_a64_mir_build_defs_loop(DefVids, 0, VrepM, true, nil, 0, nil, nil, 0, 0, nil)
+                                    false -> xa_be_a64_mir_build_defs_loop(DefVids, 0, VrepM, true, nil, 0, nil, nil, 0, 0, nil, nil)
                                 end,
                                 xa_air_ra_mk_minst(Opstr, Uses_3, Defs_2, ["x0", "x1", "x2", "x3", "x4", "x5", "x8"], 0);
                                 false -> Uses_4 = xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil),
@@ -2860,7 +2878,7 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
                 Uses_6 = xa_be_a64_mir_add_uses_nofixed(Cargs, Vmap, VrepM, nil),
                 Defs_5 = case (DefVids =:= nil orelse DefVids =:= []) of
                     true -> nil;
-                    false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, true, nil, 0, 0, nil)
+                    false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, true, nil, 0, 0, nil, nil)
                 end,
                 Clobs = xa_append_fast(AllCallerClobs, xa_air_ra_tgt_root(Target)),
                 xa_air_ra_mk_minst(Opstr, Uses_6, Defs_5, Clobs, 3);
@@ -2872,7 +2890,7 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
                     Uses_7 = xa_be_a64_mir_add_uses_nofixed(Cargs_1, Vmap, VrepM, nil),
                     Defs_6 = case (DefVids =:= nil orelse DefVids =:= []) of
                         true -> nil;
-                        false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, true, nil, 0, 0, nil)
+                        false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, true, nil, 0, 0, nil, nil)
                     end,
                     xa_air_ra_mk_minst(Opstr, Uses_7, Defs_6, AllCallerClobs, 2);
                     false -> Attrs = xa_air_inst_attrs(Ins),
@@ -2972,6 +2990,10 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
                             end;
                         false -> nil
                     end,
+                    Lay = case al_truthy(CallP) of
+                        true -> xa_air_int_call_layout(Ins, Target);
+                        false -> nil
+                    end,
                     FixedCallP = case al_truthy(CallP) of
                         true ->
                             ((not al_truthy(CloCallP)) andalso (not al_truthy(VarRtP)));
@@ -2979,13 +3001,13 @@ xa_be_a64_mir_inst_op(Ins, Opstr, C0, Vmap, VrepM, Target, AllCallerClobs) ->
                     end,
                     Uses_8 = case al_truthy(FixedCallP) of
                         true ->
-                            Ucfg = xa_be_a64_mir_mk_use_cfg(Opstr, Target, true, nil),
+                            Ucfg = xa_be_a64_mir_mk_use_cfg(Opstr, Target, true, nil, Lay),
                             xa_be_a64_mir_add_uses_raw(RawArgs, 0, Vmap, VrepM, Ucfg, 0, 0, nil, nil);
                         false -> xa_be_a64_mir_add_uses_nofixed(RawArgs, Vmap, VrepM, nil)
                     end,
                     Defs_7 = case (DefVids =:= nil orelse DefVids =:= []) of
                         true -> nil;
-                        false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, CallP, nil, 0, 0, nil)
+                        false -> xa_be_a64_mir_build_defs(DefVids, 0, VrepM, Opstr, Target, CallP, nil, 0, 0, nil, Lay)
                     end,
                     xa_air_ra_mk_minst(Opstr, Uses_8, Defs_7, Clobbers_2, Flags)
                 end
@@ -3083,7 +3105,7 @@ xa_be_a64_mir_insts_rev(Insts, I, N, Vmap, VrepM, Target, AllCallerClobs, Acc, F
 %% Lower all AIR blocks and terminators into RA MIR blocks while collecting `l.clo.self` vreg ids,
 %% `h.case` hints, frame-retaining tailcall safepoints, and abnormal catch edges in a single pass.
 % local
-xa_be_a64_mir_blocks_loop_cs(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM, Target, AllCallerClobs, BlkAcc, SpP, CatchP, CsAcc) ->
+xa_be_a64_mir_blocks_loop_cs(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM, Target, AllCallerClobs, BlkAcc, SpP, CatchP, CsAcc, FnLay) ->
     case (I >= N) of
         true ->
             CsVids = case (CsAcc =:= nil orelse CsAcc =:= []) of
@@ -3145,7 +3167,7 @@ xa_be_a64_mir_blocks_loop_cs(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM,
             end,
             TmUses = case al_truthy(TmFixedCallP) of
                 true ->
-                    TmUcfg = xa_be_a64_mir_mk_use_cfg(TmOp, Target, true, RetP),
+                    TmUcfg = xa_be_a64_mir_mk_use_cfg(TmOp, Target, true, RetP, xa_air_int_term_layout(Tm, TmOp, FnLay, Target)),
                     xa_be_a64_mir_add_uses_raw(TmArgs, 0, Vmap, VrepM, TmUcfg, 0, 0, nil, nil);
                 false -> xa_be_a64_mir_add_uses_nofixed(TmArgs, Vmap, VrepM, nil)
             end,
@@ -3218,7 +3240,8 @@ end),
                 al_cons(Mblk, BlkAcc),
                 case SpP of AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4; _ -> BlkSp end,
                 case CatchP of AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5; _ -> BlkCatch end,
-                CsAcc1
+                CsAcc1,
+                FnLay
             )
     end.
 
@@ -3239,6 +3262,7 @@ xa_be_a64_mir_blocks_loop(Blocks, I, N, Bmap, Bpvids, Vmap, VrepM, AbnEdgesM, Ta
         BlkAcc,
         SpP,
         CatchP,
+        nil,
         nil
     ),
     Mblks0 = al_nth(0, Res),
@@ -3554,7 +3578,7 @@ xa_be_a64_mir_scan_inst(Ins, Op, C0, Valtbl, FnLblMap, Sc) ->
     end.
 
 %% Compact 7-arg fused MIR + frame/callee-mask instruction loop
-%% (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m)`).
+%% (`menv = (vec blocks bmap bpvids vmap vrep-m abn target clobs valtbl fn-lbl-map nhr-m fn-lay)`).
 % local
 xa_be_a64_mir_insts_rev_scan(Insts, I, N, Menv, Acc, Fmask, CsSc) ->
     case (I >= N) of
@@ -3693,7 +3717,13 @@ xa_be_a64_mir_blocks_loop_scan(I, N, Menv, BlkAcc, Bflags, CsAcc, Sc) ->
             end,
             TmUses = case al_truthy(TmFixedCallP) of
                 true ->
-                    TmUcfg = xa_be_a64_mir_mk_use_cfg(TmOp, Target, true, RetP),
+                    TmUcfg = xa_be_a64_mir_mk_use_cfg(
+                        TmOp,
+                        Target,
+                        true,
+                        RetP,
+                        xa_air_int_term_layout(Tm, TmOp, al_at(Menv, 11), Target)
+                    ),
                     xa_be_a64_mir_add_uses_raw(TmArgs, 0, Vmap, VrepM, TmUcfg, 0, 0, nil, nil);
                 false -> xa_be_a64_mir_add_uses_nofixed(TmArgs, Vmap, VrepM, nil)
             end,
@@ -3875,7 +3905,8 @@ xa_be_a64_build_mir_with_scan_nhr(AirFn, Target, FnLblMap, NhrM) ->
         AllCallerClobs,
         Valtbl,
         FnLblMap,
-        NhrM
+        NhrM,
+        xa_air_int_fn_layout(AirFn, Target)
     ]),
     Bres = xa_be_a64_mir_blocks_loop_scan(0, Nblks, Menv, nil, 0, nil, [0, nil, nil, #{}]),
     [
@@ -3938,7 +3969,8 @@ xa_be_a64_build_mir(AirFn, Target) ->
         nil,
         nil,
         nil,
-        nil
+        nil,
+        xa_air_int_fn_layout(AirFn, Target)
     ),
     [
         xa_air_ra_mk_mfn(
@@ -3954,6 +3986,78 @@ xa_be_a64_build_mir(AirFn, Target) ->
         Bmap,
         al_nth(3, Bres)
     ].
+
+%% Lower one AIR `c` instruction (`call`, `call.u`, `call.rt`, `call.ext*`, `call.clo`); direct calls stage arguments and
+%% receive results only through the B-owned xa-be-a64-call-stage-args / xa-be-a64-call-recv protocol helpers.
+xa_be_a64_lower_inst_op_c(Ins, Ctx, St, Opstr, Args, Dsts, Valtbl) ->
+    FnLblMap = al_at(Ctx, 0),
+    DataMap = al_at(Ctx, 1),
+    LocMap = al_at(Ctx, 2),
+    Vmap = al_at(Ctx, 3),
+    Fr = al_at(Ctx, 4),
+    case ((Opstr =:= "call") orelse (Opstr =:= "call.u")) of
+        true -> Cname = xa_air_v_callee_name(Args),
+        Flbl = xa_be_a64_fn_lbl(Cname, FnLblMap),
+        UseCntM = al_at(Ctx, 8),
+        St0 = case al_truthy(xa_be_a64_dsts_need_mv_p(Dsts, UseCntM, nil)) of
+            true -> xa_be_a64_emit(['str-x', 31, 28, 224], St);
+            false -> St
+        end,
+        St1 = begin
+            _Th1 = St0,
+            _Th2 = xa_be_a64_call_stage_args(Ins, Args, Valtbl, LocMap, Vmap, Fr, DataMap, _Th1),
+            xa_be_a64_emit([bl, Flbl], _Th2)
+        end,
+        xa_be_a64_call_recv(Ins, Dsts, LocMap, Vmap, Fr, UseCntM, St1);
+        false -> case (Opstr =:= "call.rt") of
+            true -> xa_be_a64_emit_call_rt_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, al_at(Ctx, 8), St);
+            false -> case ((Opstr =:= "call.ext") orelse (Opstr =:= "call.ext.raw")) of
+                true -> CmodC = case (al_len(Ctx) > 13) of
+                    true -> al_at(Ctx, 13);
+                    false -> nil
+                end,
+                Td = case (CmodC =:= nil orelse CmodC =:= []) of
+                    true -> nil;
+                    false -> xa_cmod_target_desc(CmodC)
+                end,
+                xa_be_a64_emit_call_ext(
+                    (Opstr =:= "call.ext.raw"),
+                    Dsts,
+                    Args,
+                    LocMap,
+                    Vmap,
+                    Fr,
+                    Valtbl,
+                    DataMap,
+                    CmodC,
+                    Td,
+                    St
+                );
+                false -> case (Opstr =:= "call.clo") of
+                    true -> xa_be_a64_emit_call_clo_ex(Dsts, Args, LocMap, Vmap, Fr, Valtbl, DataMap, al_at(Ctx, 8), St);
+                    false -> error(("Unsupported AIR-L instruction in xa_be_a64: " ++ Opstr))
+                end
+            end
+        end
+    end.
+
+%% Root symbol of AArch64 MIR dumps: `xa-air-a64-mir-dump` until W13-A switches to `xa-air-a64-mir-dump-v2`.
+xa_be_a64_mir_dump_root() ->
+    "xa-air-a64-mir-dump".
+
+%% Text appended to one AArch64 dump entry for AIR function `afn` and its MIR `ir-list`: in a `-v2` dump the
+%% ` (ev 1 (csp-v1 ...) (tier2-v1 ...))` element combining W13-A's `csp-v1` with xa-be-a64-tier2-dump-ev; "" for `-v1`.
+xa_be_a64_mir_dump_ev(Afn, IrList) ->
+    T2 = xa_be_a64_tier2_dump_ev(Afn, IrList),
+    case (T2 =:= "") of
+        true -> "";
+        false -> (" (ev 1 " ++ (T2 ++ ")"))
+    end.
+
+%% Header of a Typed Alien-S AArch64 MIR dump in `mode`: today's `-v1` root with no AIR-H and no AIR-L (W13-A prints
+%% the `-v2` root with the verified AIR-L module `air-l`).
+xa_be_a64_mir_dump_head(Mode, AirH, AirL) ->
+    ("(" ++ (xa_be_a64_mir_dump_root() ++ (" \"" ++ (Mode ++ "\" nil nil\n")))).
 
 %% Alien semantics helpers
 

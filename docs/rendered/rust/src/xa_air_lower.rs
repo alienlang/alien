@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 236 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 237 fns, 0 structs | 0 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -3045,6 +3045,22 @@ pub fn xa_air_l_ternary_h_op(hn: Val) -> Val {
         "h.vec.set"
     } else if (hn == "map-put") {
         "h.map.put"
+    } else {
+        None
+    }
+}
+
+/// AIR-H name-map rows the W13-D float builtins will take, `(list min-args max-args rt-name cap-or-nil)`; inert until
+/// W13-D routes xa-air-l-rt-builtin through them (xa-w13-fp-builtin-reserved-p answers "not available" meanwhile).
+pub fn xa_air_l_w13_fp_builtin(hn: Val) -> Val {
+    if (hn == "f64-fma") {
+        vec![3, 3, "rt_b_f64_fma", None]
+    } else if (hn == "f32-fma") {
+        vec![3, 3, "rt_b_f32_fma", None]
+    } else if (hn == "f16-bits->f32") {
+        vec![1, 1, "rt_b_f16_bits_to_f32", None]
+    } else if (hn == "f32->f16-bits") {
+        vec![1, 1, "rt_b_f32_to_f16_bits", None]
     } else {
         None
     }

@@ -308,6 +308,8 @@ func xaInstSize(ins any, pos any) any {
 		return alWrap((2 + xaIdxDispTailLen(nth(2, ins), xaIdxDisp(ins))))
 	case 196, 197, 210, 211:
 		return xaXidxSize(ins)
+	case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+		return xaX64MirW13ReservedErr(alHead(ins))
 	case 46, 47:
 		return 8
 	case 48:
@@ -1075,6 +1077,8 @@ func xaEncInstRawHigh(ins any, vaddr any, lbls any, acc any) any {
 		return xaEncPfxXidxRaw(243, 16, nth(1, ins), nth(2, ins), nth(3, ins), nth(5, ins), nth(4, ins), acc)
 	case 210, 211:
 		return xaEncVsibRaw(ins, acc)
+	case 215, 216, 217, 218, 219, 220, 221, 222, 223, 224, 225, 226:
+		return xaX64MirW13ReservedErr(op)
 	case 189:
 		return xaEncTzcntRaw(nth(1, ins), nth(2, ins), acc)
 	case 191:

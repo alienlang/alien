@@ -222,7 +222,9 @@ export function xacBuildXao(opts: XacOpts, compiler: string, selfDir: string, bi
                 const r0 = reverse([linker, "--manifest", manPath, "--out-elf", binPath, "--compiler", compiler, "--cache-dir", xaoDir]);
                 const r1 = (al_truthy(xacPosUintStr(workersS)) ? xacPushOptKv(r0, "--workers", workersS) : r0);
                 const r2 = (al_truthy(xacA64TargetP(opts)) ? xacPushOptKv(r1, "--target", "aarch64-linux") : r1);
-                const cmd = reverse(xacPushOptFlag(r2, "--verify-ir", (opts.get("verify-ir") ?? null)));
+                const r3 = xacPushOptFlag(r2, "--verify-ir", (opts.get("verify-ir") ?? null));
+                const fpc = (opts.get("fp-contract") ?? null);
+                const cmd = reverse(((fpc === null) ? r3 : cons(("--fp-contract=" + fpc), r3)));
                 const ex = sysExec(cmd, "");
                 const rc = nth(0n, ex);
                 const out = nth(1n, ex);
@@ -612,7 +614,12 @@ export function xacRunElfCompile(opts: XacOpts, compiler: string, binPath: strin
     const tail1 = (al_truthy((opts.get("no-typecheck") ?? null)) ? append(tail0, ["--no-typecheck"]) : (al_truthy((opts.get("strict-types") ?? null)) ? append(tail0, ["--strict-types"]) : tail0));
     const lseF = (al_truthy(isA64) ? xacA64LseFlag(opts) : null);
     const verifyIr = (opts.get("verify-ir") ?? null);
-    const extra = append((al_truthy(verifyIr) ? ["--verify-ir"] : null), (al_truthy(lseF) ? [lseF] : null));
+    const fpc = (opts.get("fp-contract") ?? null);
+    const extra = append(
+      (al_truthy(verifyIr) ? ["--verify-ir"] : null),
+      (al_truthy(lseF) ? [lseF] : null),
+      ((fpc === null) ? null : [("--fp-contract=" + fpc)])
+    );
     const tail_2 = (al_truthy(extra) ? append(tail1, cons("--", extra)) : tail1);
     const cmd = ((al_truthy((opts.get("acr") ?? null)) && ((opts.get("acr-fastpath") ?? null) === null)) ? (() => {
       const coop = (opts.get("acr-coop") ?? null);

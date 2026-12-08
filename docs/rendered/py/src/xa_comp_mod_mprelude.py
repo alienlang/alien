@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 157 fns, 0 structs | 28 effectful]
+# [Alien pure view (python) | 172 fns, 0 structs | 32 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -2075,8 +2075,12 @@ def xa_air_opt_hl_merge_loop(res_vec, idx, n, acc_rev):
     else:
         return xa_air_opt_hl_merge_loop(res_vec, al_wrap((idx + 1)), n, xa_rev_prepend(al_at(res_vec, idx), acc_rev))
 
-# Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
-def xa_air_opt_hl_fns(fns, data_kinds):
+# Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
+# module-wide W13-C certifier runs first, before any split.
+def xa_air_opt_hl_fns(fns0, data_kinds0):
+    wcr = xa_air_wproof_certify_fns(fns0, data_kinds0)
+    fns = head(wcr)
+    data_kinds = tail(wcr)
     n = xa_list_len(fns)
     if (n >= 24):
         nw = 8
@@ -2490,7 +2494,7 @@ def xa_dump_air_mir_fns_loop(funcs, fn_lbl_map, data_map, cmod, facts, ipra, acc
                 str(tot_bytes),
                 (" t\n" if al_truthy(noguard_p) else " nil\n"),
                 xa_ir_sexp_list(ninsts),
-                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
+                xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), xa_be_x64_tier2_dump_ev(afn, ninsts), ")\n")
             )
             return xa_dump_air_mir_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, facts, xa_be_x64_ipra_record(ipra, afn, ir_list), cons(entry, acc))
 
@@ -2525,7 +2529,13 @@ def xa_dump_air_mir_sexp_core(forms, m4b_p, o2):
     )
     smir = xa_dump_air_mir_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, facts, (xa_be_x64_ipra_init(lfuncs, nhr) if al_truthy(production_p) else None), cons("(\n", None))
     mode_str = (("\"air-m4b-o2\"" if al_truthy(o2) else "\"air-m4b\"") if al_truthy(m4b_p) else ("\"air-o2\"" if al_truthy(o2) else "\"air\""))
-    return xa_cat5(xa_cat4("(xa-air-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", (smir + ")\n"))
+    return xa_cat5(
+        xa_cat5("(", xa_be_x64_mir_dump_root(), " ", mode_str, ("\n" + sh)),
+        "\n",
+        sl,
+        "\n",
+        xa_cat3(smir, xa_be_x64_mir_dump_rt_air(lmod), ")\n")
+    )
 
 # Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 # !caps: (!fs-rw !jit !io !try)
@@ -2603,7 +2613,7 @@ def xa_dump_air_a64_fns_loop(funcs, fn_lbl_map, data_map, cmod, target, sv_m, nh
                 str(tot_bytes),
                 (" t\n" if al_truthy(noguard_p) else " nil\n"),
                 xa_dump_air_a64_insts(ir_list),
-                xa_cat3(" ", xa_dump_air_mir_jtbls_sexp(jtbls), ")\n")
+                xa_cat4(" ", xa_dump_air_mir_jtbls_sexp(jtbls), xa_be_a64_mir_dump_ev(afn, ir_list), ")\n")
             )
             return xa_dump_air_a64_fns_loop(tail(funcs), fn_lbl_map, data_map, new_cmod, target, sv_m, nhr, cons(entry, acc))
 
@@ -2627,7 +2637,13 @@ def xa_dump_air_a64_mir_sexp_core(forms, o2):
     sl = xa_air_print_mod(lmod)
     smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, data_map, cmod0b, xa_air_ra_target_a64(), sv_m, xa_be_a64_user_nhr_fns(lfuncs, cmod0b), cons("(\n", None))
     mode_str = ("\"a64-o2\"" if al_truthy(o2) else "\"a64\"")
-    return xa_cat5(xa_cat4("(xa-air-a64-mir-dump ", mode_str, "\n", sh), "\n", sl, "\n", (smir + ")\n"))
+    return xa_cat5(
+        xa_cat5("(", xa_be_a64_mir_dump_root(), " ", mode_str, ("\n" + sh)),
+        "\n",
+        sl,
+        "\n",
+        (smir + ")\n")
+    )
 
 # Dump default `-O1` AIR-H/AIR-L/AArch64-MIR S-expressions to `out-path` (used by `alien-ir-verify --arch aarch64`).
 # !caps: (!fs-rw !jit !io !try)
@@ -2665,7 +2681,390 @@ def xa_dump_air_a64_s_mir_to(s_forms, out_path):
     lfuncs = xa_air_mod_funcs(lmod)
     fn_lbl_map = xa_dump_air_a64_s_lbls(routines, {})
     smir = xa_dump_air_a64_fns_loop(lfuncs, fn_lbl_map, {}, xa_cmod_new(), xa_air_ra_target_a64(), None, None, cons("(\n", None))
-    src = xa_cat3("(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n", smir, ")\n")
+    src = xa_cat3(xa_be_a64_mir_dump_head("a64-alien-s", None, lmod), smir, ")\n")
     _ = write_file(out_path, src)
     return "OK"
+
+# AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
+# selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
+def xa_w13_st_src(variant):
+    return ("(air-module w13st (attrs privileged)\n" + "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n" + "    (attrs (effects read write) noguard" + xa_w13_st_fn_attrs(variant) + ")\n" + "    (block b0 ((p ptr) (h i64) (x f32))\n" + "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n" + "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n" + "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n" + (
+        "      (= (d (vec i32 4)) (v.sdot acc a b))\n"
+        if al_num_eq(variant, 3)
+        else "      (= (d (vec i32 4)) (v.sdot acc a a))\n"
+    ) + "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n" + "      (= (n (vec i16 8)) (v.f16.narrow w w))\n" + "      (v.store (type (vec i32 4)) p (i 48) d)\n" + "      (v.store (type (vec i16 8)) p (i 64) n)\n" + "      (= (s f32) (l.f16.widen h))\n" + "      (= (r i64) (l.f16.narrow s)" + xa_w13_st_ret_line(variant) + ")\n" + "      (ret r))))\n")
+
+# Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
+# 8: `wproof-body`), else none.
+def xa_w13_st_fn_attrs(variant):
+    if al_num_eq(variant, 2):
+        return " h-final"
+    elif al_num_eq(variant, 6):
+        return " (h-final)"
+    elif al_num_eq(variant, 7):
+        return " fpre"
+    elif al_num_eq(variant, 8):
+        return " wproof-body"
+    else:
+        return ""
+
+# Reserved trailing clause on the `l.f16.narrow` line (1: `(abi ...)`, 4: `(attr wproof (1))`, 5: `(attr fma3 t)`).
+def xa_w13_st_ret_line(variant):
+    if al_num_eq(variant, 1):
+        return " (abi (raw-mv))"
+    elif al_num_eq(variant, 4):
+        return " (attr wproof (1))"
+    elif al_num_eq(variant, 5):
+        return " (attr fma3 t)"
+    else:
+        return ""
+
+# Failing labels of the reserved-input fixtures `cases` (`(variant needle label)`) that parse or miss `needle`.
+def xa_w13_st_reject_checks(cases, bad):
+    if (cases is None):
+        return bad
+    else:
+        c = head(cases)
+        p = xa_air_parse_str(xa_w13_st_src(nth(0, c)))
+        return xa_w13_st_reject_checks(tail(cases), (
+            bad
+            if (al_truthy(xa_air_err_p(p)) and al_truthy(xa_w13_st_has_p(str(tail(p)), nth(1, c))))
+            else cons(nth(2, c), bad)
+        ))
+
+# Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+def xa_w13_st_air_checks(bad):
+    ops = [
+        cons("v.sdot", 3),
+        cons("v.f16.widen", 2),
+        cons("v.f16.narrow", 2),
+        cons("l.f16.widen", 1),
+        cons("l.f16.narrow", 1)
+    ]
+    b0 = (bad if al_truthy(xa_w13_st_ops_ok_p(ops)) else cons(sym("op-table"), bad))
+    good = [["len-lin", 3], ["len-lin", -4, [2, "n"], [1, "m"]], ["shape", "pt"]]
+    badf = [
+        ["len-lin", -1],
+        ["len-lin", 1099511627776],
+        ["len-lin", 0, [0, "n"]],
+        ["len-lin", 0, [1, "a"], [1, "b"], [1, "c"], [1, "d"], [1, "e"]],
+        ["shape", ""]
+    ]
+    b1 = (
+        b0
+        if (al_truthy(xa_w13_st_all_p(good, True)) and al_truthy(xa_w13_st_all_p(badf, None)))
+        else cons(sym("fact-schema"), b0)
+    )
+    b2 = (
+        b1
+        if (al_truthy(xa_air_fact_dyn_p(["shape", "pt"])) and
+            (not al_truthy(xa_air_fact_dyn_p(["len-lin", 3]))) and
+            al_truthy(xa_air_fact_peer_p(["len-lin", 0, [1, "n"]])) and
+            (not al_truthy(xa_air_fact_peer_p(["len-lin", 3]))))
+        else cons(sym("fact-dyn-peer"), b1)
+    )
+    p0 = xa_air_parse_str(xa_w13_st_src(0))
+    b3 = (
+        b2
+        if (al_truthy(head(p0)) and al_truthy(head(xa_air_verify_mod_opts(tail(p0), True))))
+        else cons(sym("clean-fixture"), b2)
+    )
+    b5 = xa_w13_st_reject_checks([
+        [1, "reserved (abi ...) clause", sym("abi-clause")],
+        [2, "reserved (h-final ...) clause", sym("h-final")],
+        [4, "reserved attr key wproof", sym("attr-wproof")],
+        [5, "reserved attr key fma3", sym("attr-fma3")],
+        [6, "reserved (h-final ...) clause", sym("h-final-list")],
+        [7, "reserved (fpre ...) clause", sym("fpre-atom")],
+        [8, "reserved (wproof-body ...) clause", sym("wproof-body-atom")]
+    ], b3)
+    p3 = xa_air_parse_str(xa_w13_st_src(3))
+    if (al_truthy(head(p3)) and (not al_truthy(head(xa_air_verify_mod_opts(tail(p3), True))))):
+        return b5
+    else:
+        return cons(sym("sdot-typing"), b5)
+
+# True when every reserved op of `ops` has its op-table arity.
+def xa_w13_st_ops_ok_p(ops):
+    if (ops is None):
+        return True
+    elif al_truthy((
+        lambda oi:
+            (pairp(oi) and al_equal(nth(2, oi), tail(head(ops))))
+    )(xa_air_op_info(head(head(ops))))):
+        return xa_w13_st_ops_ok_p(tail(ops))
+    else:
+        return None
+
+# True when every fact of `fs` has validity `want`.
+def xa_w13_st_all_p(fs, want):
+    if (fs is None):
+        return True
+    elif al_eq(al_bool((not (xa_air_fact_valid_p(head(fs)) is None))), want):
+        return xa_w13_st_all_p(tail(fs), want)
+    else:
+        return None
+
+# True when `s` contains `needle`.
+def xa_w13_st_has_p(s: str, needle: str) -> bool:
+    return al_bool((string_find(s, needle, 0) >= 0))
+
+# True when thunk `f` raises an error whose text contains `needle` (the fail-closed backend and encoder stubs).
+# !caps: (!try)
+def xa_w13_st_raises_p(f, needle: str):
+    r = xa_try(f)
+    return (xa_w13_st_has_p(str(al_at(r, 1)), needle) if (not al_eq(al_at(r, 0), sym("ok"))) else None)
+
+# Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+# !caps: (!io !try)
+def xa_w13_st_be_checks(bad):
+    lmod = tail(xa_air_parse_str(xa_w13_st_src(0)))
+    b0 = (
+        bad
+        if al_truthy(xa_w13_st_raises_p((lambda : xa_be_x64_compile_mod_opts(lmod, {}, xa_cmod_new(), None, True)), "Unsupported AIR-L instruction"))
+        else cons(sym("x64-reject"), bad)
+    )
+    b1 = (
+        b0
+        if al_truthy(xa_w13_st_raises_p((lambda : xa_be_a64_compile_mod_opts(lmod, {}, xa_cmod_new(), None, True)), "Unsupported AIR-L instruction"))
+        else cons(sym("a64-reject"), b0)
+    )
+    b2 = (
+        b1
+        if (al_equal(xa_op_id("vfnmadd231sd-xxx"), 215) and
+            al_equal(xa_op_id("pmaddwd-xx"), 217) and
+            al_equal(xa_op_id("shufps-xxi"), 221) and
+            al_equal(xa_op_id("cmpps-xxi"), 223) and
+            al_equal(xa_op_id("vcvtps2ph-xxi"), 226))
+        else cons(sym("mir-names"), b1)
+    )
+    b3 = (
+        b2
+        if (al_truthy(xa_w13_st_raises_p((lambda : xa_inst_size([217, 0, 1], 0)), "reserved for W13-D")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_enc_inst_raw([226, 0, 1, 0], 0, {}, None)), "reserved for W13-D")) and
+            al_truthy(xa_w13_st_raises_p((lambda : xa_gas_inst([215, 0, 1, 2])), "reserved for W13-D")))
+        else cons(sym("mir-reject"), b2)
+    )
+    return xa_w13_st_hook_checks(xa_w13_st_layout_checks(b3))
+
+# Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
+def xa_w13_st_layout_checks(bad):
+    a64 = xa_air_ra_target_a64()
+    x64 = xa_air_ra_target_x64()
+    reps = [
+        "val",
+        "f64",
+        "i64",
+        "simd",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "f64",
+        "simd",
+        "f64",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val",
+        "val"
+    ]
+    la = xa_air_int_arg_layout(a64, sym("legacy"), reps, ["val", "f64", "i64"])
+    lx = xa_air_int_arg_layout(x64, sym("raw-f64-v2"), reps, ["val", "val", "val", "val", "val", "f64"])
+    ok = (
+        (
+            (
+                (
+                    (
+                        (
+                            (
+                                (
+                                    (
+                                        (
+                                            (
+                                                (
+                                                    (
+                                                        (
+                                                            (
+                                                                (
+                                                                    (
+                                                                        (
+                                                                            al_bool((not al_truthy(xa_air_int_fp_ret_reg_p(la, 8)))) and
+                                                                            al_bool((xa_air_int_call_layout(None, a64) is None))
+                                                                        )
+                                                                        if al_truthy(xa_air_int_fp_arg_reg_p(la, 7))
+                                                                        else None
+                                                                    )
+                                                                    if (not al_truthy(xa_air_int_fp_arg_reg_p(None, 8)))
+                                                                    else None
+                                                                )
+                                                                if al_truthy(xa_air_int_fp_arg_reg_p(None, 7))
+                                                                else None
+                                                            )
+                                                            if al_equal(xa_air_int_ret_slot(lx, 5), [sym("fp"), "xmm0"])
+                                                            else None
+                                                        )
+                                                        if al_equal(xa_air_int_ret_slot(lx, 4), [sym("mv-root"), 0])
+                                                        else None
+                                                    )
+                                                    if al_equal(xa_air_int_ret_slot(la, 2), [sym("gpr"), "x1"])
+                                                    else None
+                                                )
+                                                if al_equal(xa_air_int_ret_slot(la, 1), [sym("fp"), "d0"])
+                                                else None
+                                            )
+                                            if al_equal(xa_air_int_arg_slot(lx, 18), [sym("extra"), 5, sym("gpr")])
+                                            else None
+                                        )
+                                        if al_equal(xa_air_int_arg_slot(lx, 16), [sym("extra"), 3, sym("gpr")])
+                                        else None
+                                    )
+                                    if al_equal(xa_air_int_arg_slot(la, 18), [sym("extra"), 3, sym("gpr")])
+                                    else None
+                                )
+                                if al_equal(xa_air_int_arg_slot(la, 17), [sym("gpr"), 7])
+                                else None
+                            )
+                            if al_equal(xa_air_int_arg_slot(la, 11), [sym("extra"), 2, sym("fp")])
+                            else None
+                        )
+                        if al_equal(xa_air_int_arg_slot(la, 10), [sym("extra"), 0, sym("simd")])
+                        else None
+                    )
+                    if al_equal(xa_air_int_arg_slot(la, 9), [sym("fp"), "d7"])
+                    else None
+                )
+                if al_equal(xa_air_int_arg_slot(la, 3), [sym("fp"), "d1"])
+                else None
+            )
+            if al_equal(xa_air_int_arg_slot(la, 1), [sym("fp"), "d0"])
+            else None
+        )
+        if al_equal(xa_air_int_arg_slot(la, 0), [sym("gpr"), 0])
+        else None
+    )
+    if al_truthy(ok):
+        return bad
+    else:
+        return cons(sym("legacy-layout"), bad)
+
+# Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
+# slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+# !caps: (!io !try)
+def xa_w13_st_hook_checks(bad):
+    a64 = xa_air_ra_target_a64()
+    fn = head(xa_air_mod_funcs(tail(xa_air_parse_str(xa_w13_st_src(0)))))
+    fl = xa_air_int_fn_layout(fn, a64)
+    w7 = xa_air_int_arg_layout(
+        xa_air_ra_target_win64(),
+        sym("legacy"),
+        ["f64", "f64", "f64", "f64", "f64", "f64", "f64"],
+        None
+    )
+    fr26 = xa_air_list_to_vec(cons(sym("x64-frame"), xa_w13_st_nils(25, None)))
+    frs = xa_be_x64_fr_with_scratch(fr26, xa_air_ra_target_x64())
+    ok = (
+        al_equal(xa_air_int_arg_slot(fl, 0), [sym("gpr"), 0]) and
+        (
+            al_equal(xa_air_int_arg_slot(fl, 2), [sym("fp"), "d0"]) and
+            (
+                al_equal(xa_air_int_ret_slot(fl, 0), [sym("gpr"), "x0"]) and
+                (
+                    al_bool((xa_air_int_fn_layout(fn, None) is None)) and
+                    (
+                        al_eq(xa_air_int_term_layout(None, "ret", fl, a64), fl) and
+                        (
+                            al_bool((xa_air_int_term_layout(None, "tailcall.rt", fl, a64) is None)) and
+                            (
+                                al_equal(xa_air_int_arg_slot(w7, 5), [sym("fp"), "xmm5"]) and
+                                (
+                                    al_equal(xa_air_int_arg_slot(w7, 6), [sym("extra"), 0, sym("fp")]) and
+                                    (
+                                        al_bool(al_num_eq(xa_be_x64_fr_tier2_out_bytes(fr26), 0)) and
+                                        (
+                                            al_bool(al_num_eq(al_len(frs), 29)) and
+                                            (
+                                                al_bool(al_num_eq(frs[27], 0)) and
+                                                (
+                                                    al_bool(al_num_eq(xa_be_a64_fr_tier2_out_bytes(fr26), 0)) and
+                                                    (
+                                                        al_equal(xa_cmod_fp_contract_key(xa_xao_cmod_fp_contract(xa_cmod_new())), "") and
+                                                        (
+                                                            al_equal(xa_nth_safe(11, xa_xao_cflags_put11([1, 2], 0, "fp-contract=fast", None)), "fp-contract=fast") and
+                                                            (
+                                                                al_equal(xa_xao_abi_desc_emit(None, None, True, "obj"), "obj") and
+                                                                al_equal(xa_xao_abi_entry_stale_rebuild([1, 2]), [1, 2])
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    return xa_w13_st_cflags_checks((bad if al_truthy(ok) else cons(sym("hook-plumbing"), bad)))
+
+# Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
+# strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+def xa_w13_st_cflags_checks(bad):
+    fk = "fp-contract=fast"
+    cf = xa_xao_cflags_put11(None, 0, fk, None)
+    mf = xa_cmod_set_cflags(xa_cmod_new(), cf)
+    ok = (
+        al_equal(xa_cmod_fp_contract_key(xa_scan_record_declared_retcnt("f", True, sym("f64"), mf)), fk) and
+        (
+            al_equal(xa_cmod_fp_contract_key(xa_scan_record_pending_contract("f", [None, None], mf)), fk) and
+            (
+                al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, True, None))), fk) and
+                (
+                    al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_tc(cf, None, True))), fk) and
+                    (
+                        al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_with_mt(cf, [None]))), fk) and
+                        (
+                            al_equal(xa_cmod_fp_contract_key(xa_cmod_set_cflags(mf, xa_cflags_drop_strict(cf))), fk) and
+                            (
+                                al_equal(xa_cmod_fp_contract_key(xa_cmod_with_acr_preempt(mf)), fk) and
+                                (
+                                    al_bool(al_num_eq(xa_list_len(xa_cflags_with_tc(None, True, None)), 7)) and
+                                    al_bool(al_num_eq(xa_list_len(xa_cflags_drop_strict([1, 2])), 8))
+                                )
+                            )
+                        )
+                    )
+                )
+            )
+        )
+    )
+    if al_truthy(ok):
+        return bad
+    else:
+        return cons(sym("cflags-slot11"), bad)
+
+# `acc` with `n` nil elements prepended.
+def xa_w13_st_nils(n, acc):
+    if (n <= 0):
+        return acc
+    else:
+        return xa_w13_st_nils(al_wrap((n - 1)), cons(None, acc))
+
+# W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
+# clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
+# reproduces today's conventions. Returns t or raises with the failing labels.
+# !caps: (!io !try)
+def xa_w13_scaffold_selftest():
+    bad = xa_w13_st_be_checks(xa_w13_st_air_checks(None))
+    if (bad is None):
+        return True
+    else:
+        raise RuntimeError(("W13-0 scaffold selftest failed: " + format_sexp(reverse(bad))))
 

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 24 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 28 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -674,5 +674,34 @@ function xaAirH2lEmitPackedSet(ek, args, knownV, knownI, knownX, dst, st) {
   );
   const s10 = xaAirH2lCloseBlk(xaAirH2lJumpTerm(head(join), [head(ret)], src), tail(ret));
   return xaAirH2lOpenBlk(head(join), [[dst, "val", null]], null, s10);
+}
+
+/**
+ * Drop the entry guards a guard-eliding worker may skip; B calls this where `__air_lam_<name>_f64` is built.
+ * The stub drops nothing and returns the function unchanged.
+ */
+function xaAirLWorkerDropGuards(fn) {
+  return fn;
+}
+
+/**
+ * Module-wide certifier on final AIR-H, run before any chunk split; returns `(fns . data-kinds)`. With no
+ * proposals in the module (always, until W13-C) both inputs come back unchanged.
+ */
+function xaAirWproofCertifyFns(fns, dataKinds) {
+  return cons(fns, dataKinds);
+}
+
+/** AIR-L revalidation of `wproof` call sites at the end of `xa-air-opt-l-fn`; the stub returns the function. */
+function xaAirWproofLCheck(lfn) {
+  return lfn;
+}
+
+/**
+ * Sound over-approximation of "this module may carry W13-C proof proposals", which keeps chunk-local workers
+ * (that never see a certificate table) off such modules. The stub reports none.
+ */
+function xaAirWproofModuleProposalsP(cmod) {
+  return null;
 }
 

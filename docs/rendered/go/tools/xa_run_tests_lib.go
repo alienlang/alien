@@ -402,6 +402,7 @@ func xrtFmtCheckTestFilesA() []string {
 		"tests/compiler/p13_simd_lane_emul_test.aln",
 		"tests/compiler/x64_sib_vec_test.aln",
 		"tests/compiler/avx2_v4f64_test.aln",
+		"tests/compiler/w13_x64_edge_table_test.aln",
 		"tests/compiler/p12_typefacts_debug_compat_test.aln",
 		"tests/compiler/p12_scalar_fp_los_test.aln",
 		"tests/compiler/p12_compile_speed_inliner_test.aln",

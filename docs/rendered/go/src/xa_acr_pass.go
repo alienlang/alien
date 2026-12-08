@@ -2301,7 +2301,10 @@ func xaAcrFront(forms any, o2P any, preemptP any, jitMsg any) any {
 	nF0 := alWrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))))
 	fnLblMap0 := xaAirBuildFnLblMap(cmod0, topFn)
 	sb := xaCmodSandboxP(cmod0)
-	parP := ((sb == nil) && (xaCmodCaps(cmod0) == nil) && (nF0 >= 160))
+	parP := ((sb == nil) &&
+		(xaCmodCaps(cmod0) == nil) &&
+		(nF0 >= 160) &&
+		(xaAirWproofModuleProposalsP(cmod0) == nil))
 	if (!alTruthy(parP)) {
 		return xaAcrFrSeq(cmod0, topFn, fnLblMap0, nil, preemptP, jitMsg)
 	} else {
