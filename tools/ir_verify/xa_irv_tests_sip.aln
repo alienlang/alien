@@ -1,4 +1,5 @@
-;;; Regression tests for the binary binding and strict MIR boundary, without executing fixture machine code.
+;;; Regression tests for the binary binding and strict MIR boundary, without executing fixture machine code, and for
+;;; checked (`--verify-ir`) builds compiling the stock code.
 
 ;; Two verified user functions with distinct tables, including a two-slot table with distinct local targets.
 (def- xav-sip-test-dump () -> list
@@ -66,6 +67,25 @@
   (bind (ok msg _af _mf _mi) (xav-verify-air-form-rt dump (xav-make-rt-tables-opts t))
     (if (and (not ok) (fx>= (string-find msg diagnostic 0) 0)) "" (cat "expected " diagnostic ": " msg))))
 
+;; A checked build must compile the stock code: `-O2 --verify-ir` takes the stock `-O2` inline plan, so a module whose
+;; private helpers that plan inlines yields the stock ELF byte for byte.
+(def- xav-sip-verify-ir-parity ((comp str) (td str)) -> str (!fs !exec)
+  (let* ((src (xav-path-join td "vir-parity.aln"))
+         (stock (xav-path-join td "vir-parity-o2"))
+         (checked (xav-path-join td "vir-parity-checked"))
+         (_w (write-file src (cat "(def- sq ((x i64)) -> i64 (* x x))\n"
+                                  "(def- add3 ((a i64) (b i64) (c i64)) -> i64 (+ a (+ b c)))\n"
+                                  "(def main () -> i64 (add3 (sq 3) (sq 4) 5))\n")))
+         (r1 (sys-exec (list comp "--call" "xa-compile-air-m4b-elf-o2" "--aln-file-arg" src "--out-elf" stock) ""))
+         (r2 (sys-exec (list comp "--call" "xa-compile-air-elf-verified" "--aln-file-arg" src
+                             "--args" "(\"all\" t nil t t nil nil nil nil)" "--out-elf" checked "--" "--verify-ir")
+               "")))
+    (cond
+      ((not (fx= (car r1) 0)) (cat "stock -O2 build: " (nth 2 r1)))
+      ((not (fx= (car r2) 0)) (cat "--verify-ir -O2 build: " (nth 2 r2)))
+      ((not (equal (read-file stock) (read-file checked))) "the --verify-ir -O2 ELF differs from the stock -O2 ELF")
+      (t ""))))
+
 ;; Generate the candidate with independent ordered relocations, then test strict MIR and full-image binding.
 (def xav-sip-selftest ((comp str) (td str)) -> str (!fs !exec)
   (let* ((dump (xav-sip-test-dump)) (fns (nth 4 dump))
@@ -73,10 +93,12 @@
          (data '((0 "xjtbl_sip") (47 "xjta_sip") (47 "xjtd_sip") (0 "xjtbl_sip_leaf") (47 "xjta_sip_leaf")))
          (out (xav-path-join td "elf-bind-fixture"))
          (err-ret (xav-sip-test-mir-err (xav-sip-test-return-dump) "frame pointer passed in rax to <return>"))
-         (err-count (xav-sip-test-mir-err (xav-sip-test-count-dump nil) "staged-array count in rdi")))
+         (err-count (xav-sip-test-mir-err (xav-sip-test-count-dump nil) "staged-array count in rdi"))
+         (err-parity (xav-sip-verify-ir-parity comp td)))
     (cond
       ((not (equal err-ret "")) err-ret)
       ((not (equal err-count "")) err-count)
+      ((not (equal err-parity "")) err-parity)
       (t
        (bind (ok-count msg-count _af _mf _mi)
          (xav-verify-air-form-rt (xav-sip-test-count-dump t) (xav-make-rt-tables-opts t))
