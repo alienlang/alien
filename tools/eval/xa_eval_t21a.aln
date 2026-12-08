@@ -1742,10 +1742,13 @@
     (cons (if (null g) (car e) g) sargs)))
 
 ;; Specialization callee of constrained generic `h` at argument types `atys`, when the type-parameter binding they
-;; give mentions an erased head (nil otherwise, or when the argument count differs from the signature). Such a binding
-;; is first checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler checks the instantiation;
-;; inside a template, a binding over the template's own type variables must be entailed by their bounds
-;; (xae-t21n-ent-open), as in the compiler's check copy.
+;; give mentions an erased head (nil otherwise, or when the argument count differs from the signature). Such a binding,
+;; and one whose argument types alone mention an erased head (`(? str)` or `(Id str)` at a parameter `(? b)` or
+;; `(Id b)`, which cannot show the `str` it binds at run time), is first checked against the generic's constraints
+;; (xae-t21n-gen-cs-chk), as the compiler checks the instantiation; inside a template, a binding over the template's
+;; own type variables must be entailed by their bounds (xae-t21n-ent-open), as in the compiler's check copy. The latter
+;; keeps the template: its binding hides no erased head, so the template's run-time dispatch sees the elements, and a
+;; specialization (whose header drops the constraints) would fail the definition audit on a call at a parameter `b`.
 (def xae-t21n-gspec ((h str) atys cx)
   (let* ((sig (get (at cx 2) h))
          (tps (at sig 1))
@@ -1757,10 +1760,10 @@
               (_ab (if (and ok (not (null (at cx 6))))
                      (xae-t21n-gcs-walk (at sig 6) (at sig 4) b (lambda (trs bt) (xae-t21n-ent-open trs bt cx)))
                      t)))
-          (if (and (not (null bl)) (xae-t21n-ment-p bl (at cx 1)))
+          (if (and (not (null bl)) (or (xae-t21n-ment-p bl (at cx 1)) (xae-t21n-ment-p atys (at cx 1))))
             (progn
               (xae-t21n-gen-cs-chk (at sig 6) (at sig 4) b cx)
-              (sym (xae-t21n-spec-name "g" h bl)))
+              (if (xae-t21n-ment-p bl (at cx 1)) (sym (xae-t21n-spec-name "g" h bl)) nil))
             nil))))))
 
 ;; Checks a constrained generic's constraints at binding `b` as the compiler's `xa-tr-chk-impls` does, raising the
@@ -1830,9 +1833,12 @@
 
 ;; Walks the trait names `trs` (supertraits appended, `vis` the traits seen) collecting method specializations at `d`.
 ;; A trait's binding `bl` (xae-t21n-tg-bind, so a parameter at an `any` argument binds `any` as for a direct call)
-;; emits them only when closed, mentioning no type variable of the enclosing unconstrained generic, or when its impl
-;; constrains no element: `xae-t18b-build-thunks` skips the run-time element check of a specialized slot, so every one
-;; must name a statically verified instantiation (xae-t21n-pack-cs-ok-p).
+;; emits them only when closed, mentioning no type variable of the enclosing unconstrained generic (slot 5) and none of
+;; the enclosing template (slot 6) outside an erased head, or when its impl constrains no element:
+;; `xae-t18b-build-thunks` skips the run-time element check of a specialized slot, so every one must name a statically
+;; verified instantiation (xae-t21n-pack-cs-ok-p). A template's `(pack-dyn W x)` for an `x` of type `(? b)` therefore
+;; keeps the impl-key marker, whose run-time check sees the element `b` stands for; an erased `(? (Id b))` element
+;; cannot be seen and is resolved statically (entailed by the template's bounds, xae-t21n-chk-entailed).
 (def xae-t21n-pack-tr-specs (trs d cx vis acc)
   (cond
     ((not (pairp trs)) (reverse acc))
@@ -1848,7 +1854,8 @@
                     (if ok (xae-t21n-binds-list (at bi 0) b nil) nil)))))
        (xae-t21n-pack-tr-specs (append (if (null tr) nil (xae-t21n-sup-names (at tr 3) nil)) (cdr trs)) d cx (put vis tn t)
          (if (and (not (null tr)) (not (null bl)) (or (xae-t21n-ment-p bl (at cx 1)) (has (at cx 1) hn))
-                  (or (not (xae-t21n-open-p bl (at cx 5))) (xae-t21n-cs-free-p (at bi 4)))
+                  (or (not (or (xae-t21n-open-p bl (at cx 5)) (and (xae-t21n-abs-ment-p bl cx) (not (xae-t21n-ment-p bl (at cx 1))))))
+                      (xae-t21n-cs-free-p (at bi 4)))
                   (xae-t21n-pack-cs-ok-p (at bi 4) (xae-t21n-zip (at bi 0) bl (map)) cx))
            (xae-t21n-pack-m-specs (at tr 2) bi tn hn bl cx acc)
            acc))))))
