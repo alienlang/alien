@@ -14,6 +14,7 @@
           js-exec-forgiving js-dispatch-forgiving js-realm-snapshot js-realm-restore)
 
   (import result :as res)
+  (import browser.verify_sec :as vs)
   (import browser.js_builtins :as bi)
   (import browser.limits :as lim)
   (import browser.js_vm :as js)
@@ -915,15 +916,19 @@
           (let* ((a (i64-vec-ref code 9)) (i (i64-vec-ref code 10)) (x (i64-vec-ref code 2)) (y (i64-vec-ref code 6))
                  (stop (i64-vec-ref code 11)) (id (i64-vec-ref code 13)) (prefix (i64-vec-ref code 14)) (src (i64-vec-ref code 15))
                  (n (len ss)))
+            ;; Public JbcProg lanes can hold boxed integers; reject them before reordered fixnum guards.
             (if (not (and (or (and (fx= a 0) (fx= i 1)) (and (fx= a 1) (fx= i 0)))
-                          (safe-int? x) (safe-int? y) (safe-int? stop)
-                          (fx>= id 0) (fx< id n) (fx>= prefix -1) (fx< prefix n) (fx>= src 0) (fx<= src 1))) nil
-              (let* ((iv (if (fx= i 0) x y)) (acc (if (fx= a 0) x y)) (k (fx- stop iv)))
-                (if (not (closed-loop? iv acc k)) nil
-                  (let* ((used (fx+ (fxshl k 2) 7)) (fuel (clamp-jbc-budget (lim/browserlimits-max-vm-fuel lims) 100 2000000))
-                         (remaining (fx- fuel (js/jsrealm-fuel-used r)))
-                         (sum (loop-sum iv acc k)))
-                    (if (or (fx<= remaining used) (not (safe-int? sum))) nil
+                          (fixnump x) (fixnump y) (fixnump stop) (fixnump id) (fixnump prefix) (fixnump src)
+                          (fx>= id 0) (fx< id n) (fx>= prefix -1) (fx< prefix n) (or (fx= src 0) (fx= src 1)))) nil
+              (let ((iv (if (fx= i 0) x y)) (acc (if (fx= a 0) x y)))
+                ;; Bound stop before subtracting. The accumulator only grows, so checking sum's upper bound
+                ;; proves every update stays exact without separate signed-integer checks on x, y and stop.
+                (if (not (and (fx>= iv 0) (fx<= iv 1000000000) (fx>= acc 0) (fx<= acc 4503599627370495)
+                              (fx> stop iv) (fx<= stop (fx+ iv 1000000)))) nil
+                  (let* ((k (fx- stop iv)) (used (fx+ (fxshl k 2) 7))
+                         (fuel (clamp-jbc-budget (lim/browserlimits-max-vm-fuel lims) 100 2000000))
+                         (remaining (fx- fuel (js/jsrealm-fuel-used r))) (sum (loop-sum iv acc k)))
+                    (if (or (fx< (vs/sec-jbc-scalar-dom-fuel-ok remaining k) 0) (fx> sum 4503599627370495)) nil
                       (let* ((rv (if (fx= src a) sum stop)) (digits (str rv)) (dst (at ss id))
                              (text (if (fx< prefix 0) digits (cat (at ss prefix) digits))))
                         (finish-scalar-dom r lims vs (if (fx= a 0) sum stop) (if (fx= a 1) sum stop) dst text used))))))))))))
@@ -1016,7 +1021,7 @@
   (def- jp-value ((s str) (i0 i64) (n i64) (d i64)) -> (res/Result (pair js/JsVal i64) str)
     (let* ((i (bi/jp-ws s i0 n)) (b (if (< i n) (byte s i) 0)))
       (cond
-        ((> d 16) (res/Err "SyntaxError: JSON nesting exceeds depth 16"))
+        ((and (>= d 16) (or (= b 91) (= b 123))) (res/Err "ERR_LIMIT: JSON nesting exceeds depth 16"))
         ((>= i n) (res/Err "SyntaxError: unexpected end of JSON input"))
         ((= b 34)
          (let ((p (bi/jp-str s (+ i 1) n (strbuf-new 16))))
@@ -1027,8 +1032,9 @@
         ((and (<= (+ i 5) n) (equal (sub s i (+ i 5)) "false")) (res/Ok (cons (js/JBool nil) (+ i 5))))
         ((and (<= (+ i 4) n) (equal (sub s i (+ i 4)) "null")) (res/Ok (cons (js/JNull) (+ i 4))))
         ((or (= b 45) (bi/fg-dig? b))
-         (let ((r (bi/num-prefix s i n)))
-           (if (< (cdr r) 0) (res/Err "SyntaxError: bad number in JSON") (res/Ok (cons (js/JNum (car r)) (cdr r))))))
+         (let ((end (bi/jp-number s i n)))
+           (if (< end 0) (res/Err "SyntaxError: bad number in JSON")
+             (res/Ok (cons (js/JNum (f64 (sub s i end))) end)))))
         (t (res/Err "SyntaxError: unexpected token in JSON")))))
 
   ;; JSON array elements after `[`.
@@ -1063,7 +1069,7 @@
              (match (jp-value s (+ c 1) n (+ d 1))
                ((res/Err e) (res/Err e))
                ((res/Ok pv)
-                (let ((m2 (if (or (equal k "__proto__") (equal k "constructor") (equal k "prototype")
+                (let ((m2 (if (or (bi/js-prop-forbidden? k)
                                   (and (> (len k) 0) (<= (byte k 0) 32)))
                             acc (put acc k (car pv))))
                       (j (bi/jp-ws s (cdr pv) n)))
@@ -1089,9 +1095,7 @@
       ((> d 16) (strbuf-push-str! sb "null"))
       (t
        (match v
-         ((js/JNum x) (strbuf-push-str! sb (if (and (not src?) (or (not (f64= x x)) (f64> x 1.7976931348623157e308)
-                                                                  (f64< x -1.7976931348623157e308)))
-                                             "null" (js/js-val-to-str v))))
+         ((js/JNum x) (strbuf-push-str! sb (if src? (bi/js-num-to-str x) (json-number x))))
          ((js/JStr s) (bi/quote-go s 0 (if (> (len s) (+ cap 1)) (+ cap 1) (len s)) (not src?) (strbuf-push-byte! sb 34)))
          ((js/JBool b) (strbuf-push-str! sb (if b "true" "false")))
          ((js/JUndef) (strbuf-push-str! sb (if src? "undefined" "null")))
@@ -1123,35 +1127,135 @@
 
   ;; True for values JSON omits from objects.
   (def- skip-ser? ((v js/JsVal)) -> bool
-    (match v ((js/JUndef) t) ((js/JFn _ _) t) ((js/JNative _) t) (_ nil)))
+    (match v ((js/JUndef) t) ((js/JFn _ _) t) ((js/JNative _) t) ((js/JBudgetNative _) t) (_ nil)))
+
+  ;; Nonfinite JS numbers serialize as JSON null.
+  (def- json-number ((x f64)) -> str
+    (if (or (not (f64= x x)) (f64> x 1.7976931348623157e308) (f64< x -1.7976931348623157e308))
+      "null" (bi/js-num-to-str x)))
+
+  ;; Budget left after measuring a stringified value, excluding the final output allocation.
+  (struct JsonRoom (fuel i64) (space i64) (heap i64))
+
+  ;; Remaining stringify fuel, output space and scratch heap, checked before descending or emitting.
+  (def- json-room ((fuel i64) (space i64) (heap i64)) -> (res/Result JsonRoom str)
+    (cond ((< space 0) (res/Err "ERR_LIMIT: JSON.stringify output exceeds 64 KiB"))
+          ((< fuel 0) (res/Err "ERR_VM_FUEL: JSON work exceeds remaining JS fuel"))
+          ((< heap 0) (res/Err "ERR_VM_HEAP_BYTES: JSON.stringify exceeds remaining JS heap"))
+          (t (res/Ok (make-jsonroom fuel space heap)))))
+
+  ;; Count quoted bytes using the same escapes as quote-go, stopping as soon as space runs out.
+  (def- json-quote-room ((s str) (i i64) (n i64) (left i64)) -> i64
+    (if (or (< left 0) (>= i n)) left
+      (let ((b (byte s i)))
+        (json-quote-room s (+ i 1) n
+          (- left (cond ((or (= b 34) (= b 92) (= b 10) (= b 13) (= b 9)) 2) ((< b 32) 6) (t 1)))))))
+
+  ;; Reserve string scan work before counting escapes, including both surrounding quotes.
+  (def- json-measure-string ((s str) (fuel i64) (space i64) (heap i64)) -> (res/Result JsonRoom str)
+    (let* ((n (len s)) (f (- fuel (+ 1 (/ n 16)))))
+      (if (or (< f 0) (> (+ n 2) space)) (json-room f (- space n 2) heap)
+        (json-room f (json-quote-room s 0 n (- space 2)) heap))))
+
+  ;; Count serialized bytes and traversal work, including repeated references and omitted properties.
+  (def- json-measure ((v js/JsVal) (d i64) (fuel i64) (space i64) (heap i64)) -> (res/Result JsonRoom str)
+    (cond
+      ((or (<= fuel 0) (< space 0) (< heap 0)) (json-room (- fuel 1) space heap))
+      (t (match v
+           ((js/JStr s) (json-measure-string s fuel space heap))
+           ((js/JNum x) (json-room (- fuel 1) (- space (len (json-number x))) heap))
+           ((js/JBool b) (json-room (- fuel 1) (- space (if b 4 5)) heap))
+           ((js/JEl _) (json-room (- fuel 1) (- space 2) heap))
+           ((js/JArr xs)
+            (if (>= d 16) (res/Err "ERR_LIMIT: JSON nesting exceeds depth 16")
+              (json-measure-array xs 0 (+ d 1) (- fuel 1) (- space 2) heap)))
+           ((js/JObj m) (json-measure-map m d fuel space heap))
+           (_ (json-room (- fuel 1) (- space 4) heap))))))
+
+  ;; Reserve key enumeration/sort work and scratch for both passes before allocating a key list.
+  (def- json-measure-map ((m (map str js/JsVal)) (d i64) (fuel i64) (space i64) (heap i64))
+      -> (res/Result JsonRoom str)
+    (let ((h (- heap (* 64 (len m)))) (b (- space 2)))
+      (cond ((>= d 16) (res/Err "ERR_LIMIT: JSON nesting exceeds depth 16"))
+            ((or (< fuel (+ 1 (* 16 (len m)))) (< h 0) (< b 0)) (json-room (- fuel (+ 1 (* 16 (len m)))) b h))
+            (t (let ((f (- fuel (map-fold (lambda ((w i64) (k str) (_v js/JsVal)) -> i64
+                                           (+ w 16 (* 2 (len k)))) 1 m))))
+                 (if (< f 0) (json-room f b h)
+                   (json-measure-object m (map-keys m) (+ d 1) t f b h)))))))
+
+  ;; Measure dense array elements in output order, including commas.
+  (def- json-measure-array ((xs (vec js/JsVal)) (i i64) (d i64) (fuel i64) (space i64) (heap i64))
+      -> (res/Result JsonRoom str)
+    (if (>= i (len xs)) (json-room fuel space heap)
+      (match (json-measure (at xs i) d fuel (- space (if (= i 0) 0 1)) heap)
+        ((res/Err e) (res/Err e))
+        ((res/Ok left) (json-measure-array xs (+ i 1) d (jsonroom-fuel left) (jsonroom-space left) (jsonroom-heap left))))))
+
+  ;; Measure retained keys and values in the same order the emitter uses.
+  (def- json-measure-object ((m (map str js/JsVal)) (ks (list str)) (d i64) (first bool) (fuel i64) (space i64) (heap i64))
+      -> (res/Result JsonRoom str)
+    (if (null ks) (json-room fuel space heap)
+      (let ((k (car ks)) (v (get m (car ks))))
+        (if (skip-ser? v) (json-measure-object m (cdr ks) d first fuel space heap)
+          (match (json-measure-string k fuel (- space (if first 1 2)) heap)
+            ((res/Err e) (res/Err e))
+            ((res/Ok key-left)
+             (match (json-measure v d (jsonroom-fuel key-left) (jsonroom-space key-left) (jsonroom-heap key-left))
+               ((res/Err e) (res/Err e))
+               ((res/Ok left) (json-measure-object m (cdr ks) d nil (jsonroom-fuel left) (jsonroom-space left) (jsonroom-heap left))))))))))
+
+  ;; Emit only a preflighted value: depth, output size and traversal work are already bounded.
+  (def- json-emit ((v js/JsVal) (n i64)) -> str
+    (strbuf-to-str (ser-go v 0 nil n (strbuf-new n))))
 
   ;; Bounded JSON.stringify (depth <= 16, output <= 64 KiB).
   (def js-json-stringify ((v js/JsVal)) -> (res/Result str str)
-    (let ((out (strbuf-to-str (ser-go v 0 nil 65536 (strbuf-new 64)))))
-      (if (> (len out) 65536) (res/Err "ERR_LIMIT: JSON.stringify output exceeds 64 KiB") (res/Ok out))))
+    (match (json-measure v 0 2000000 65536 16777216)
+      ((res/Err e) (res/Err e))
+      ((res/Ok left) (res/Ok (json-emit v (- 65536 (jsonroom-space left)))))))
+
+  ;; Check text work and a conservative heap reservation before parsing any JSON values.
+  (def- json-parse-native ((xs (list js/JsVal)) (fuel i64) (heap i64)) -> (tuple (res/Result js/JsVal str) i64 i64)
+    (let* ((s (arg-s xs 0)) (n (len s)) (work (+ 4 (/ n 4))))
+      (cond ((> n 65536) (vec (res/Err "ERR_LIMIT: JSON text exceeds 64 KiB") 0 0))
+            ((> work fuel) (vec (res/Err "ERR_VM_FUEL: JSON.parse exceeds remaining JS fuel") 0 0))
+            (t (let* ((slots (bi/jp-slots s 0 n 1)) (df (+ work slots)) (db (+ n (* 64 slots))))
+                 (cond ((> df fuel) (vec (res/Err "ERR_VM_FUEL: JSON.parse exceeds remaining JS fuel") 0 0))
+                       ((> db heap) (vec (res/Err "ERR_VM_HEAP_BYTES: JSON.parse exceeds remaining JS heap") 0 0))
+                       (t (vec (js-json-parse s) df db))))))))
+
+  ;; Meter traversal and reserve output before emission; unsupported top-level values produce undefined.
+  (def- json-stringify-native ((xs (list js/JsVal)) (fuel i64) (heap i64)) -> (tuple (res/Result js/JsVal str) i64 i64)
+    (let ((v (if (null xs) (js/JUndef) (car xs))))
+      (if (skip-ser? v) (vec (res/Ok (js/JUndef)) 1 0)
+        (match (json-measure v 0 fuel 65536 (- heap 8))
+          ((res/Err e) (vec (res/Err e) 0 0))
+          ((res/Ok left)
+           (let* ((n (- 65536 (jsonroom-space left))) (space (jsonroom-heap left)))
+             (if (> (* 2 n) space) (vec (res/Err "ERR_VM_HEAP_BYTES: JSON.stringify exceeds remaining JS heap") 0 0)
+               (vec (res/Ok (js/JStr (json-emit v n))) (- fuel (jsonroom-fuel left)) (+ (- heap space) (* 2 n))))))))))
 
   ;; JS expression source that re-creates v in a web realm (persisting page script state between events); values
   ;; whose source exceeds 1 MiB persist as undefined.
   (def js-val-to-source ((v js/JsVal)) -> str
     (let ((out (strbuf-to-str (ser-go v 0 t 1048576 (strbuf-new 64))))) (if (> (len out) 1048576) "undefined" out)))
 
-  ;; Dispatch pure Math and JSON methods or a global native; failures become catchable JS throws.
+  ;; Dispatch shallow Math and global natives; JSON uses the separate budgeted native path.
   (def- native-call ((key str) (xs (list js/JsVal))) -> (res/Result js/JsVal str)
     (let* ((dot (string-find key "." 0))
            (ns (if (< dot 0) key (sub key 0 dot)))
            (m (if (< dot 0) "" (sub key (+ dot 1) (len key))))
            (v (cond
                 ((equal ns "Math") (math-call m xs))
-                ((equal key "JSON.parse") (match (js-json-parse (arg-s xs 0)) ((res/Ok r) r) ((res/Err _) nil)))
-                ((equal key "JSON.stringify")
-                 (match (js-json-stringify (if (null xs) (js/JUndef) (car xs))) ((res/Ok o) (js/JStr o)) ((res/Err _) nil)))
                 (t (global-call key xs)))))
       (if (null v) (res/Err (cat "TypeError: " key " failed or is unsupported")) (res/Ok v))))
 
   ;; JNative value bound to a native key.
   (def- native ((key str)) -> js/JsVal
-    (if (equal key "Object.keys") (js/JNative js/js-object-keys)
-      (js/JNative (lambda ((xs (list js/JsVal))) -> (res/Result js/JsVal str) (native-call key xs)))))
+    (cond ((equal key "Object.keys") (js/JNative js/js-object-keys))
+          ((equal key "JSON.parse") (js/JBudgetNative json-parse-native))
+          ((equal key "JSON.stringify") (js/JBudgetNative json-stringify-native))
+          (t (js/JNative (lambda ((xs (list js/JsVal))) -> (res/Result js/JsVal str) (native-call key xs))))))
 
   ;; Namespace object {m: native("ns.m"), ...} plus constant members.
   (def- ns-obj ((ns str) (ms (list str)) (acc (map str js/JsVal))) -> js/JsVal
@@ -1360,12 +1464,12 @@
   (def- resource-err? ((e str)) -> bool
     (or (and (>= (len e) 7) (equal (sub e 0 7) "ERR_VM_")) (and (>= (len e) 9) (equal (sub e 0 9) "ERR_LIMIT"))))
 
-  ;; Realm r charged a fixed fuel penalty (max_vm_fuel / 64, at least 256) for a failed statement, so a script of
-  ;; many failing statements still exhausts its fuel budget.
-  (def- penalize ((r js/JsRealm) (lims lim/BrowserLimits)) -> js/JsRealm
+  ;; Failed statements roll back their effects, not their budget. A fatal result has no counters, so reserve
+  ;; the remaining turn fuel conservatively; for recoverable failures reserve the usual fixed penalty.
+  (def- penalize ((r js/JsRealm) (lims lim/BrowserLimits) (fatal bool)) -> js/JsRealm
     (let* ((mx (lim/browserlimits-max-vm-fuel lims))
            (pen (if (> (/ mx 64) 256) (/ mx 64) 256))
-           (f1 (if (> (+ (js/jsrealm-fuel-used r) pen) mx) mx (+ (js/jsrealm-fuel-used r) pen))))
+           (f1 (if (or fatal (> (+ (js/jsrealm-fuel-used r) pen) mx)) mx (+ (js/jsrealm-fuel-used r) pen))))
       (js/make-jsrealm (js/jsrealm-vars r) (js/jsrealm-dom r) (js/jsrealm-logs r) (js/jsrealm-effects r) f1
                        (js/jsrealm-heap-bytes r) (js/jsrealm-dom-mutations r) (js/jsrealm-listeners r))))
 
@@ -1391,9 +1495,9 @@
                        (+ ran 1) sk)
                   (run-stmts (cdr ss) fn? r1 lims (+ ran 1) sk fails))))
              ((res/Err e)
-              (if (or (resource-err? e) (>= fails 64))
-                (vec r ran (+ sk (len ss)))
-                (run-stmts (cdr ss) fn? (penalize r lims) lims ran (+ sk 1) (+ fails 1))))))))))
+              (cond ((resource-err? e) (vec (penalize r lims t) ran (+ sk (len ss))))
+                    ((>= fails 64) (vec (penalize r lims nil) ran (+ sk (len ss))))
+                    (t (run-stmts (cdr ss) fn? (penalize r lims nil) lims ran (+ sk 1) (+ fails 1)))))))))))
 
   ;; Forgiving script runner for real web pages: (realm ran skipped). The source is split into top-level statements
   ;; (with automatic semicolon insertion); function declarations are hoisted; statements using unsupported ES2024
@@ -1402,11 +1506,13 @@
   ;; DOM-mutation and forbidden-sink checks, with the JBC fast path for eligible numeric loops.
   (def js-exec-forgiving ((src str) (realm js/JsRealm) (limits lim/BrowserLimits)) -> (tuple js/JsRealm i64 i64)
     (let ((lims (lim/browser-clamp-limits limits)))
-      (if (> (len src) (lim/browserlimits-max-doc-bytes lims))
+      (if (or (> (len src) (lim/browserlimits-max-doc-bytes lims))
+              (>= (js/jsrealm-fuel-used realm) (lim/browserlimits-max-vm-fuel lims)))
         (vec realm 0 1)
         (let* ((ss (split-go src 0 (len src) 0 0 0 nil nil))
                (a (run-stmts ss t realm lims 0 0 0))
-               (b (run-stmts ss nil (at a 0) lims 0 0 0)))
+               (b (if (>= (js/jsrealm-fuel-used (at a 0)) (lim/browserlimits-max-vm-fuel lims))
+                    (vec (at a 0) 0 0) (run-stmts ss nil (at a 0) lims 0 0 0))))
           (vec (at b 0) (+ (at a 1) (at b 1)) (+ (at a 2) (at b 2)))))))
 
   ;; Run each handler source with the forgiving runner.
@@ -1433,6 +1539,7 @@
       ((> d 8) nil)
       (t (match v
            ((js/JNative _) t)
+           ((js/JBudgetNative _) t)
            ((js/JObj m) (members-native? m (map-keys m) d))
            ((js/JArr xs) (elems-native? xs 0 (len xs) d))
            (_ nil)))))

@@ -213,21 +213,32 @@
         (res/Ok (make-browserosstate (at b 1) (map) (map) (map) 1 1 (sha256 (cat (str boot-id) ":" entropy-seed))
                                      (map) (map))))))
 
-  ;; Find the active capability slot ID owned by `dom` targeting `obj-id` with required right bit.
-  (def- find-slot-loop ((kst (map str any)) (cids (list str)) (dom str) (obj-id str) (req-r i64)) -> str
-    (if (null cids)
-      ""
-      (let* ((cid (car cids))
-             (c (get (get kst "caps") cid)))
-        (if (and (equal (get c "owner") dom)
-                 (equal (get c "obj") obj-id)
-                 (get c "live")
-                 (not (= (fxand (get c "rights") req-r) 0)))
-          cid
-          (find-slot-loop kst (cdr cids) dom obj-id req-r)))))
+  ;; Unsigned bytewise string order (the canonical map-keys order for string keys, shorter prefix first).
+  (def- cid-lt? ((a str) (b str) (i i64) (na i64) (nb i64)) -> bool
+    (cond
+      ((fx>= i nb) nil)
+      ((fx>= i na) t)
+      ((fx= (byte a i) (byte b i)) (cid-lt? a b (fx+ i 1) na nb))
+      (t (fx< (byte a i) (byte b i)))))
 
+  ;; True when capability record c is live, owned by dom, targets obj-id, and grants a req-r right bit.
+  (def- cap-matches? ((c any) (dom str) (obj-id str) (req-r i64)) -> bool
+    (and (mapp c)
+      (eq (get-or c "active" nil) t)
+      (not (eq (get-or c "slot_retired" nil) t))
+      (equal (get-or c "owner" nil) dom)
+      (equal (get-or c "obj" nil) obj-id)
+      (let ((rt (get-or c "rights" 0))) (and (fixnump rt) (not (fx= (fxand rt req-r) 0))))))
+
+  ;; Smallest matching capability ID in canonical map-keys order (identical to scanning map-keys first-match),
+  ;; found by one allocation-free map-fold pass instead of sorting every cap key per lookup; "" when none matches.
   (def- find-cap-slot ((kst (map str any)) (dom str) (obj-id str) (req-r i64)) -> str
-    (find-slot-loop kst (map-keys (get kst "caps")) dom obj-id req-r))
+    (map-fold (lambda ((best str) (cid any) (c any)) -> str
+                (if (and (stringp cid) (cap-matches? c dom obj-id req-r)
+                         (or (fx= (len best) 0) (cid-lt? cid best 0 (len cid) (len best))))
+                  cid
+                  best))
+              "" (get kst "caps")))
 
   ;; Update BrowserOsState kernel state helper.
   (def- with-kst ((bs BrowserOsState) (kst (map str any))) -> BrowserOsState
@@ -248,7 +259,7 @@
           (if (not (at tr 1))
             (res/Err (str (at tr 2)))
             (let* ((kst1 (at tr 0))
-                   (h (str (at tr 2)))
+                   (h (let ((hs (at tr 2))) (if (and (vecp hs) (fx> (len hs) 0)) (str (at hs 0)) (str hs))))
                    (inf1 (put (browserosstate-inflight bs) dom (+ cur 1)))
                    (bs1 (make-browserosstate kst1 (browserosstate-policies bs) inf1 (browserosstate-retired bs)
                           (browserosstate-next-nav-id bs) (browserosstate-next-gesture-id bs)
@@ -283,33 +294,64 @@
             (res/Err (str (at tr 2)))
             (res/Ok (with-kst bs (at tr 0))))))))
 
+  ;; Fold step of find-drain-slots: offer capability cid to every (doms[i], objs[i]) lookup it matches,
+  ;; keeping the canonical-order smallest cid per lookup (best[i] is "" while nothing matched).
+  (def- offer-drain-cap ((best (vec str)) (cid str) (c (map str any)) (doms (vec str)) (objs (vec str)) (i i64)) -> (vec str)
+    (if (fx>= i (len doms))
+      best
+      (let ((b (at best i)))
+        (offer-drain-cap
+          (if (and (cap-matches? c (at doms i) (at objs i) 16)
+                   (or (fx= (len b) 0) (cid-lt? cid b 0 (len cid) (len b))))
+            (put best i cid)
+            best)
+          cid c doms objs (fx+ i 1)))))
+
+  ;; One map-fold pass answering find-cap-slot (rights bit 16) for all DRAIN_SLOT lookups at once:
+  ;; element i equals (find-cap-slot kst doms[i] objs[i] 16).
+  (def- find-drain-slots ((kst (map str any)) (doms (vec str)) (objs (vec str))) -> (vec str)
+    (map-fold (lambda ((best (vec str)) (cid any) (c any)) -> (vec str)
+                (if (and (stringp cid) (mapp c) (and (eq (get-or c "active" nil) t) (not (eq (get-or c "slot_retired" nil) t))))
+                  (offer-drain-cap best cid c doms objs 0)
+                  best))
+              (vec "" "" "" "" "") (get kst "caps")))
+
   ;; Drain all pending frames addressed to `svc-dom` on `chan-obj`, releasing every frame immediately.
-  (def- drain-one-chan ((kst (map str any)) (svc-dom str) (chan-obj str) (guard i64)) -> (map str any)
-    (if (<= guard 0)
+  ;; `slot` is (find-cap-slot kst svc-dom chan-obj 16), precomputed by the caller for the first round.
+  (def- drain-chan-slot ((kst (map str any)) (svc-dom str) (chan-obj str) (guard i64) (slot str)) -> (map str any)
+    (if (or (<= guard 0) (= (len slot) 0))
       kst
-      (let ((slot (find-cap-slot kst svc-dom chan-obj 16)))
-        (if (= (len slot) 0)
+      (let* ((p (r/ref-principal-of kst svc-dom))
+             (tr (life/ref-trap kst p "ipc_recv" (vec slot))))
+        (if (or (not (at tr 1)) (null (at tr 2)))
           kst
-          (let* ((p (r/ref-principal-of kst svc-dom))
-                 (tr (life/ref-trap kst p "ipc_recv" (vec slot))))
-            (if (or (not (at tr 1)) (null (at tr 2)))
-              kst
-              (let* ((kst1 (at tr 0))
-                     (h (str (at tr 2)))
-                     (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h))))
-                (drain-one-chan (if (at tr2 1) (at tr2 0) kst1) svc-dom chan-obj (- guard 1)))))))))
+          (let* ((kst1 (at tr 0))
+                 (h (str (at tr 2)))
+                 (tr2 (life/ref-trap kst1 p "mem_unmap" (vec h)))
+                 (kst2 (if (at tr2 1) (at tr2 0) kst1))
+                 (g1 (- guard 1)))
+            (drain-chan-slot kst2 svc-dom chan-obj g1 (if (<= g1 0) "" (find-cap-slot kst2 svc-dom chan-obj 16))))))))
+
+  ;; Drain one service channel, reusing the fused-pass slot while the kernel state is still the scanned one.
+  (def- drain-next ((kprev (map str any)) (kcur (map str any)) (slots (vec str)) (i i64) (svc-dom str) (chan-obj str))
+      -> (map str any)
+    (drain-chan-slot kcur svc-dom chan-obj 65
+      (if (eq kprev kcur) (at slots i) (find-cap-slot kcur svc-dom chan-obj 16))))
 
   ;; Synchronous DRAIN_SLOT(u): chrome itself AND net/storage/decode/compositor drain all outbound channels
   ;; (ch-u-svc, ch-u-comp) and release frames; resets per-slot inflight quota and purges TabPolicy.
+  ;; All five capability lookups share one fused scan of the kernel cap table while no frame was drained.
   (def os-browser-drain-slot ((bs BrowserOsState) (slot str)) -> BrowserOsState
     (let* ((csvc (cat "ch-" slot "-svc"))
            (ccomp (cat "ch-" slot "-comp"))
            (k0 (browserosstate-kst bs))
-           (k1 (drain-one-chan k0 "chrome" csvc 65))
-           (k2 (drain-one-chan k1 "net" csvc 65))
-           (k3 (drain-one-chan k2 "storage" csvc 65))
-           (k4 (drain-one-chan k3 "decode" csvc 65))
-           (k5 (drain-one-chan k4 "compositor" ccomp 65))
+           (slots (find-drain-slots k0 (vec "chrome" "net" "storage" "decode" "compositor")
+                                    (vec csvc csvc csvc csvc ccomp)))
+           (k1 (drain-chan-slot k0 "chrome" csvc 65 (at slots 0)))
+           (k2 (drain-next k0 k1 slots 1 "net" csvc))
+           (k3 (drain-next k0 k2 slots 2 "storage" csvc))
+           (k4 (drain-next k0 k3 slots 3 "decode" csvc))
+           (k5 (drain-next k0 k4 slots 4 "compositor" ccomp))
            (inf1 (put (browserosstate-inflight bs) slot 0))
            (pols1 (del (browserosstate-policies bs) slot)))
       (make-browserosstate k5 pols1 inf1 (browserosstate-retired bs)

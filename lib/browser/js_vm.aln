@@ -12,7 +12,7 @@
           jsdomnode-attrs jsdomnode-children
           JsRealm make-jsrealm jsrealm-p jsrealm-vars jsrealm-dom jsrealm-logs jsrealm-effects
           jsrealm-fuel-used jsrealm-heap-bytes jsrealm-dom-mutations jsrealm-listeners
-          JFn JEl JNative js-realm-new js-realm-new-web js-exec-source js-dispatch-event js-add-listener
+          JFn JEl JNative JBudgetNative js-realm-new js-realm-new-web js-exec-source js-dispatch-event js-add-listener
           js-listeners-for js-query-selector js-query-selector-all js-val-to-str js-apply-storage-effects js-object-keys)
 
   (import result :as res)
@@ -32,7 +32,8 @@
     (JObj (m (map str JsVal)))
     (JFn (params (list str)) (body str))
     (JEl (id str))
-    (JNative (f (fn ((list JsVal)) (res/Result JsVal str)))))
+    (JNative (f (fn ((list JsVal)) (res/Result JsVal str))))
+    (JBudgetNative (f (fn ((list JsVal) i64 i64) (tuple (res/Result JsVal str) i64 i64)))))
 
   ;; Async network/timer effect returned as data from pure JS VM to the tab driver.
   (struct JsEffect
@@ -92,7 +93,8 @@
       ((JObj _) "[object Object]")
       ((JFn _ _) "function")
       ((JEl _) "[object HTMLElement]")
-      ((JNative _) "function")))
+      ((JNative _) "function")
+      ((JBudgetNative _) "function")))
 
   ;; Truthiness per ES subset.
   (def- js-truthy? ((v JsVal)) -> bool
@@ -251,7 +253,7 @@
 
   ;; Meter the raw template scan before evaluating any substitutions or allocating output.
   (def- eval-template ((toks (vec bi/JTok)) (src str) (pos i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
-    (match (charge-fuel r (+ 1 (/ (len src) 16)) 8 lims)
+    (match (charge-fuel r (+ 1 (/ (len src) 4)) 8 lims)
       ((res/Err err) (StepFatal err))
       ((res/Ok r1)
        (match (template-go src 1 (strbuf-new 32) r1 lims depth)
@@ -338,7 +340,7 @@
            (if (< end 0) (StepFatal "SyntaxError: malformed optional chain")
              (match (charge-fuel r (- end pos) 0 lims)
                ((res/Err e) (StepFatal e)) ((res/Ok r1) (StepOk (JUndef) end r1))))))
-        ((and (equal punc "(") (or optional? (web? r) (match val ((JFn _ _) t) ((JNative _) t) (_ nil))))
+        ((and (equal punc "(") (or optional? (web? r) (callable? val)))
          (match (eval-args toks (+ p 1) r lims depth nil)
            ((StepOk av p1 r1)
             (match (call-fn val av r1 lims (+ depth 1))
@@ -748,9 +750,9 @@
       (_ (+ 1 (/ (val-bytes v) 16)))))
 
   ;; Reserve argument work before invoking a trusted native with untrusted inputs.
-  (def- native-work ((vs (vec JsVal)) (i i64) (work i64)) -> i64
-    (if (>= i (len vs)) work
-      (native-work vs (+ i 1) (+ work (native-arg-work (at vs i))))))
+  (def- native-work ((vs (vec JsVal)) (i i64) (end i64) (work i64)) -> i64
+    (if (>= i end) work
+      (native-work vs (+ i 1) end (+ work (native-arg-work (at vs i))))))
 
   ;; VM-generated resource errors must not be recoverable through a script catch block.
   (def- limit-error? ((e str)) -> bool
@@ -758,11 +760,30 @@
 
   ;; Test callback type even for empty arrays, where there is no call to enforce it.
   (def- callable? ((v JsVal)) -> bool
-    (match v ((JFn _ _) t) ((JNative _) t) (_ nil)))
+    (match v ((JFn _ _) t) ((JNative _) t) ((JBudgetNative _) t) (_ nil)))
+
+  ;; Ordinary calls meter all arguments; array methods pass the receiver as a borrowed final reference.
+  (def- call-fn ((fv JsVal) (av JsVal) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (call-fn-go fv av r lims depth 0))
+
+  ;; Invoke a native that can reserve against remaining limits before walking nested input.
+  (def- call-budget-native ((f (fn ((list JsVal) i64 i64) (tuple (res/Result JsVal str) i64 i64)))
+                           (av JsVal) (r JsRealm) (lims lim/BrowserLimits)) -> JsStep
+    (let* ((args (match av ((JArr xs) (bi/jarr-to-list xs 0 (len xs) nil)) (_ nil)))
+           (fuel (- (lim/browserlimits-max-vm-fuel lims) (jsrealm-fuel-used r)))
+           (heap (- (lim/browserlimits-max-vm-heap-bytes lims) (jsrealm-heap-bytes r)))
+           (out (funcall f args fuel heap)) (df (at out 1)) (db (at out 2)))
+      (if (or (< df 0) (< db 0) (> df fuel) (> db heap))
+        (StepFatal "ERR_VM_LIMIT: invalid budgeted-native charge")
+        (match (charge-fuel r df db lims)
+          ((res/Err e) (StepFatal e))
+          ((res/Ok r1) (match (at out 0)
+                         ((res/Ok v) (StepOk v 0 r1))
+                         ((res/Err e) (if (limit-error? e) (StepFatal e) (StepThrow e r1)))))))))
 
   ;; Call a JFn (body re-lexed, parameters bound then restored, `return` yields the result; fuel per body size, depth
   ;; + 8 per call so recursion stops at the cap) or a JNative (metered by argument and result size).
-  (def- call-fn ((fv JsVal) (av JsVal) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
+  (def- call-fn-go ((fv JsVal) (av JsVal) (r JsRealm) (lims lim/BrowserLimits) (depth i64) (borrowed i64)) -> JsStep
     (match fv
       ((JFn ps body)
        (if (> depth 112)
@@ -785,7 +806,7 @@
                       (other other)))))))))
       ((JNative f)
        (let ((args (match av ((JArr xs) xs) (_ (vec)))))
-         (match (charge-fuel r (native-work args 0 1) 0 lims)
+         (match (charge-fuel r (native-work args 0 (- (len args) borrowed) (+ 1 borrowed)) 0 lims)
            ((res/Err e) (StepFatal e))
            ((res/Ok pre)
             (match (funcall f (bi/jarr-to-list args 0 (len args) nil))
@@ -794,13 +815,14 @@
                (let ((b (val-bytes v)))
                  (match (charge-fuel pre (+ 1 (/ b 16)) b lims)
                    ((res/Err e) (StepFatal e)) ((res/Ok r1) (StepOk v 0 r1))))))))))
+      ((JBudgetNative f) (call-budget-native f av r lims))
       (_ (StepThrow "TypeError: value is not a function" r))))
 
   ;; ES typeof subset.
   (def- js-typeof ((v JsVal)) -> str
     (match v
       ((JNum _) "number") ((JStr _) "string") ((JBool _) "boolean") ((JUndef) "undefined")
-      ((JFn _ _) "function") ((JNative _) "function") (_ "object")))
+      ((JFn _ _) "function") ((JNative _) "function") ((JBudgetNative _) "function") (_ "object")))
 
   ;; ES ToNumber subset (strings parse as decimal numbers; anything unparsable is NaN).
   (def- js-to-num ((v JsVal)) -> f64
@@ -815,20 +837,31 @@
   (def- val-bytes ((v JsVal)) -> i64
     (match v ((JStr s) (+ 8 (len s))) ((JArr xs) (+ 16 (* 16 (len xs)))) ((JObj m) (+ 16 (* 32 (len m)))) (_ 8)))
 
-  ;; Callback array methods: mode 0 map, 1 filter, 2 forEach, 3 find, 4 findIndex, 5 some, 6 every; each call is
-  ;; a metered JFn call with (element, index).
+  ;; Charge one callback step before constructing its argument pack; passing the receiver is O(1).
+  (def- array-callback ((xs (vec JsVal)) (i i64) (fv JsVal) (acc (? JsVal)) (r JsRealm)
+                        (lims lim/BrowserLimits) (depth i64)) -> JsStep
+    (match (charge-fuel r 1 0 lims)
+      ((res/Err e) (StepFatal e))
+      ((res/Ok pre)
+       (let ((x (at xs i)) (idx (JNum (f64 i))) (receiver (JArr xs)))
+         (call-fn-go fv (JArr (if (null acc) (vec x idx receiver) (vec acc x idx receiver))) pre lims depth 1)))))
+
+  ;; Callback array methods: mode 0 map, 1 filter, 2 forEach, 3 find, 4 findIndex, 5 some, 6 every.
+  ;; Bill output slots only when retained, before appending them; callback allocations are metered separately.
   (def- jarr-cb-loop ((xs (vec JsVal)) (i i64) (fv JsVal) (mode i64) (acc (list JsVal)) (r JsRealm)
                       (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (if (>= i (len xs))
       (StepOk (cond ((<= mode 1) (JArr (apply vec (reverse acc)))) ((= mode 4) (JNum -1.0)) ((= mode 5) (JBool nil))
                     ((= mode 6) (JBool t)) (t (JUndef)))
               0 r)
-      (match (call-fn fv (JArr (vec (at xs i) (JNum (f64 i)) (JArr xs))) r lims depth)
+      (match (array-callback xs i fv nil r lims depth)
         ((StepOk v _ r1)
          (let ((x (at xs i)) (tv (js-truthy? v)))
            (cond
-             ((= mode 0) (jarr-cb-loop xs (+ i 1) fv mode (cons v acc) r1 lims depth))
-             ((= mode 1) (jarr-cb-loop xs (+ i 1) fv mode (if tv (cons x acc) acc) r1 lims depth))
+             ((or (= mode 0) (and (= mode 1) tv))
+              (match (charge-fuel r1 0 16 lims)
+                ((res/Err e) (StepFatal e))
+                ((res/Ok r2) (jarr-cb-loop xs (+ i 1) fv mode (cons (if (= mode 0) v x) acc) r2 lims depth))))
              ((and (= mode 3) tv) (StepOk x 0 r1))
              ((and (= mode 4) tv) (StepOk (JNum (f64 i)) 0 r1))
              ((and (= mode 5) tv) (StepOk (JBool t) 0 r1))
@@ -840,7 +873,7 @@
   (def- jarr-reduce ((xs (vec JsVal)) (i i64) (fv JsVal) (acc JsVal) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (if (>= i (len xs))
       (StepOk acc 0 r)
-      (match (call-fn fv (JArr (vec acc (at xs i) (JNum (f64 i)) (JArr xs))) r lims depth)
+      (match (array-callback xs i fv acc r lims depth)
         ((StepOk v _ r1) (jarr-reduce xs (+ i 1) fv v r1 lims depth))
         (other other))))
 
@@ -889,7 +922,8 @@
   ;; Meter direct and callback operations before scanning or allocating a result array.
   (def- eval-array-ext ((xs (vec JsVal)) (av JsVal) (mode i64) (r JsRealm) (lims lim/BrowserLimits) (depth i64)) -> JsStep
     (let ((n (len xs)))
-      (match (charge-fuel r (+ 1 n) (* 16 (if (or (<= mode 1) (= mode 9)) (+ 1 n) 0)) lims)
+      (match (charge-fuel r (if (= mode 9) (+ 1 n) 1)
+                          (cond ((<= mode 1) 16) ((= mode 9) (* 16 (+ 1 n))) (t 0)) lims)
         ((res/Err e) (StepFatal e))
         ((res/Ok r2)
          (cond
@@ -1195,9 +1229,12 @@
                     (if (null s) (StepThrow unsupported r) (StepOk (JStr s) 0 r))))
         ((JStr s)
          (let ((x (if (first-index? m) (numeric-arg a) nil)))
-           (if (and (equal m "repeat") (not (bi/repeat-count-valid? x)))
-             (StepThrow "RangeError: invalid repeat count" r)
-             (match (bi/string-method s m (js-val-to-str a) (js-val-to-str b) x
+           (cond
+             ((and (equal m "repeat") (not (bi/repeat-count-valid? x))) (StepThrow "RangeError: invalid repeat count" r))
+             ((and (or (equal m "padStart") (equal m "padEnd")) (not (null x)) (f64> x 1.7976931348623157e308)
+                   (not (match b ((JStr p) (equal p "")) (_ nil))))
+              (StepThrow "RangeError: infinite padding length" r))
+             (t (match (bi/string-method s m (js-val-to-str a) (js-val-to-str b) x
                       (if (or (equal m "slice") (equal m "substring") (equal m "split") (equal m "includes")
                               (equal m "indexOf") (equal m "startsWith") (equal m "endsWith")) (numeric-arg b) nil)
                       (match a ((JUndef) t) (_ nil)) (match b ((JUndef) t) (_ nil)))
@@ -1206,7 +1243,7 @@
                ((bi/Count n) (StepOk (JNum (if (and (= n -1) (equal m "charCodeAt")) (f64/ 0.0 0.0) (f64 n))) 0 r))
                ((bi/Texts xs) (StepOk (JArr (apply vec (bi/list-wrap (lambda ((p str)) (JStr p)) xs nil))) 0 r))
                ((bi/Oversize) (StepFatal (cat "ERR_LIMIT: JS string method " m " exceeds 64 KiB cap")))
-               (_ (StepThrow unsupported r))))))
+               (_ (StepThrow unsupported r)))))))
         (_ (StepThrow unsupported r)))))
 
   ;; Evaluate and meter a pure string/number method before continuing the postfix chain.
@@ -1633,6 +1670,12 @@
       -> (res/Result bstor/BrowserStorage str)
     (apply-stor-effs-go (jsrealm-effects realm) st top-site frame-origin cap-mask quota))
 
+  ;; Reject forbidden tokens before executing any statement, then start with the charged realm.
+  (def- exec-checked ((toks (vec bi/JTok)) (r JsRealm) (lims lim/BrowserLimits)) -> (res/Result (pair JsVal JsRealm) str)
+    (match (bi/check-forbidden-tokens toks 0 (len toks) (web? r))
+      ((res/Err e) (res/Err e))
+      ((res/Ok _) (exec-top toks 0 r (JUndef) lims))))
+
   ;; Execute an ES subset script inside an isolated per-tab JsRealm with strict security & resource caps.
   (def js-exec-source ((src str) (realm JsRealm) (limits lim/BrowserLimits))
       -> (res/Result (pair JsVal JsRealm) str)
@@ -1642,6 +1685,8 @@
         (match (bi/lex-loop src 0 (len src) 0 65536 nil nil)
           ((res/Err e) (res/Err e))
           ((res/Ok toks)
-           (match (bi/check-forbidden-tokens toks 0 (len toks) (web? realm))
-             ((res/Err e) (res/Err e))
-             ((res/Ok _) (exec-top toks 0 realm (JUndef) lims)))))))))
+           (let ((work (if (< (string-find src "`" 0) 0) 0 (bi/template-check-work toks 0 0))))
+             (if (= work 0) (exec-checked toks realm lims)
+               (match (charge-fuel realm work 0 lims)
+                 ((res/Err e) (res/Err e))
+                 ((res/Ok r) (exec-checked toks r lims)))))))))))
