@@ -2,7 +2,7 @@
 
 Alien ships a self-contained, zero-dependency cryptography stack written directly in Alien (plus hardware-dispatched SHA-256/HMAC-SHA256, AES-128-GCM, and AVX2 ChaCha20-Poly1305 in the portable Alien-S runtime). This page explains why Alien uses pure native cryptography, what the current implementation does well, the exact assurance status of every primitive in today's codebase, the **explicit security disclaimers and current limitations** you should evaluate before deploying it in production, and the canonical `make verify-crypto` CI gate.
 
-> **Related docs:** [README](../README.md) · [External Audit Scope](CRYPTO-AUDIT-SCOPE.md) · [Crypto Design Spec](ALIEN-CRYPTO-DESIGN.md) · [Verification & Security](verification-and-security.md) · [Multi-Target & FFI v2](MULTI-TARGET.md) · [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [Opt-in `lib/` Catalog](../lib/README.md)
+> **Related docs:** [README](../README.md) · [Security Showcase](SECURITY-SHOWCASE.md) · [External Audit Scope](CRYPTO-AUDIT-SCOPE.md) · [Crypto Design Spec](ALIEN-CRYPTO-DESIGN.md) · [Verification & Security](verification-and-security.md) · [Multi-Target & FFI v2](MULTI-TARGET.md) · [ACR Runtime](ACR.md) · [API Reference](api-reference.md) · [Opt-in `lib/` Catalog](../lib/README.md)
 
 ## Table of Contents
 
