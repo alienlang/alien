@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 165 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 167 fns, 0 structs | 0 effectful]
 // effects: pmap=2
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
@@ -889,11 +889,13 @@ pub fn xa_uq_fresh_ro_p(hn: Val, argc: Val) -> Val {
 }
 
 /// Index of the packed vector an in-place SIMD builtin updates while only borrowing its other arguments (the f32
-/// gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec
-/// and the diversity selection its leading i32-vec), else -1.
+/// gather-dot builtins update their trailing out f64-vec, the f64 beam builtins and beam step their leading f64-vec,
+/// the diversity selection its leading i32-vec and `u8-vec-blit-2d` its destination u8-vec), else -1.
 pub fn xa_uq_ro_upd_idx(hn: Val, argc: Val) -> Val {
     if ((argc == 8) && (hn == "f32-vec-dot-batch")) {
         7
+    } else if ((argc == 8) && (hn == "u8-vec-blit-2d")) {
+        0
     } else if ((argc == 7) && (hn == "f32-vec-dot-rows")) {
         6
     } else if ((argc == 6) && al_truthy(&(xa_str_in(hn, "u8-vec-hamming-rows", "u8-vec-adc-rows")))) {
@@ -923,12 +925,35 @@ pub fn xa_uq_drop_nth(args: Val, tidx: Val, i: Val, acc: Val) -> Val {
     }
 }
 
-/// Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated f64-vec
+/// Borrow pairs `bs` without those naming variable `nm`, in order.
+pub fn xa_uq_drop_borrow_nm(bs: Val, nm: Val, acc: Val) -> Val {
+    if bs.is_none() {
+        reverse(acc)
+    } else if (tail(head(bs)) == nm) {
+        xa_uq_drop_borrow_nm(tail(bs), nm, acc)
+    } else {
+        xa_uq_drop_borrow_nm(tail(bs), nm, cons(head(bs), acc))
+    }
+}
+
+/// Borrows the sibling arguments `ro` of an xa-uq-ro-upd-idx updater must keep alive. `u8-vec-blit-2d` may also read
+/// its own bare-symbol destination as the source (an in-place scroll): the runtime reads every source byte before the
+/// call's writes reach it, so that borrow is exempt from the consumed-in-sibling check.
+pub fn xa_uq_ro_upd_borrows(hn: Val, ro: Val, targ: Val, env: Val) -> Val {
+    let bs = xa_uq_collect_ro_borrows(ro, env, None);
+    if ((hn == "u8-vec-blit-2d") && symbolp(targ) && (!targ.is_none())) {
+        xa_uq_drop_borrow_nm(bs, targ.to_string(), None)
+    } else {
+        bs
+    }
+}
+
+/// Evaluates an xa-uq-ro-upd-idx updater: borrow the other arguments read-only, then consume the updated packed vector
 /// (uniqueness flows to the result, as for `f64-vec-axpy`) and reject a borrowed `!T` consumed by that target.
 pub fn xa_uq_eval_ro_upd(hn: Val, args: Val, tidx: Val, env: Val, dead: Val, uid: Val, kstk: Val, state: Val) -> Val {
     let ro = xa_uq_drop_nth(args, tidx, 0, None);
     let targ = nth(tidx, args);
-    let bs = xa_uq_collect_ro_borrows(ro, env, None);
+    let bs = xa_uq_ro_upd_borrows(hn, ro, targ, env);
     let k3 = (if bs.is_none() { kstk } else { cons(vec![sym("chk-borrows"), bs], kstk) });
     let k2 = cons(vec![sym("ro-upd-done"), env, xa_air_l_ro_upd_base(hn), hn], k3);
     xa_uq_eval_ro_args_loop(ro, env, dead, uid, cons(vec![sym("ro-upd-target"), targ, env], k2), state)
@@ -945,7 +970,7 @@ pub fn xa_uq_upd_result_base(hn: Val, vbase: Val) -> Val {
         "f32-vec"
     } else if (hn == "i32-vec-set") {
         "i32-vec"
-    } else if al_truthy(&(xa_str_in(hn, "u8-vec-set", "u8-vec-copy-str"))) {
+    } else if al_truthy(&(xa_str_in(hn, "u8-vec-set", "u8-vec-copy-str", "u8-vec-copy-str-2d"))) {
         "u8-vec"
     } else if (hn == "vec-set") {
         "vec"
@@ -974,6 +999,7 @@ pub fn xa_uq_upd_target_idx(hn: Val, argc: Val) -> Val {
                 (hn == "u8-vec-copy-str") ||
                 (hn == "map-put") ||
                 (hn == "ffi-read-f64-vec-into!"))) ||
+        ((argc == 5) && (hn == "u8-vec-copy-str-2d")) ||
         ((argc == 2) && ((hn == "map-del") || (hn == "del")))) {
         0
     } else {

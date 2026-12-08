@@ -451,6 +451,10 @@ func xaeDispatchPure2(bname any, argVals any, genv any) any {
 		return xaeBU8VecSet(argVals, genv)
 	case alSym("u8-vec-copy-str"):
 		return xaeBU8VecCopyStr(argVals, genv)
+	case alSym("u8-vec-copy-str-2d"):
+		return xaeBU8VecCopyStr2d(argVals, genv)
+	case alSym("u8-vec-blit-2d"):
+		return xaeBU8VecBlit2d(argVals, genv)
 	case alSym("u8-vec-find"):
 		return xaeBU8VecFind(argVals, genv)
 	case alSym("u8-vec-sum"):
@@ -1056,6 +1060,8 @@ func xaeMakeEnvEx(isChild bool) []any {
 			alSym("u8-vec-ref"),
 			alSym("u8-vec-set"),
 			alSym("u8-vec-copy-str"),
+			alSym("u8-vec-copy-str-2d"),
+			alSym("u8-vec-blit-2d"),
 			alSym("u8-vec-find"),
 			alSym("u8-vec-sum"),
 			alSym("f64"),

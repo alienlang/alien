@@ -1566,7 +1566,7 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			return 1
 		} else if (alEqual(nm, "rt_b_uring_batch_pwrite_sync") || alEqual(nm, "rt_b_uring_ring_pread_u8")) {
 			return 4
-		} else if alEqual(nm, "rt_b_uring_ring_pwrite_sync") {
+		} else if (alEqual(nm, "rt_b_uring_ring_pwrite_sync") || alEqual(nm, "rt_b_u8_vec_copy_str_2d")) {
 			return 5
 		} else if (alEqual(nm, "rt_b_unix_read_line_bounded") ||
 			alEqual(nm, "rt_b_unix_write_bounded") ||
@@ -1589,7 +1589,9 @@ func xavAmirRtArityBHi(nm string, c5 int64) int64 {
 			alEqual(nm, "rt_b_u8_vec_len") ||
 			alEqual(nm, "rt_b_u8_vec_sum")) {
 			return 1
-		} else if (alEqual(nm, "rt_b_u8_vec_adc_rows") || alEqual(nm, "rt_b_u8_vec_hamming_rows")) {
+		} else if (alEqual(nm, "rt_b_u8_vec_adc_rows") ||
+			alEqual(nm, "rt_b_u8_vec_hamming_rows") ||
+			alEqual(nm, "rt_b_u8_vec_blit_2d")) {
 			return 6
 		} else {
 			return -1

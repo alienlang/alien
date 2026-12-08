@@ -693,6 +693,8 @@ func xaAirRtBcloTableA() any {
 			[]any{"u8_vec_set", 3},
 			[]any{"u8_vec_find", 3},
 			[]any{"u8_vec_copy_str", 3},
+			[]any{"u8_vec_copy_str_2d", 5},
+			[]any{"u8_vec_blit_2d", 8},
 			[]any{"u8_vec_sum", 1},
 			[]any{"pmap_vec", 2},
 			[]any{"pfold", 4},

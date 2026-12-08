@@ -428,7 +428,9 @@
              (xa-air-l-return (list 'ok (car r)) in-tail want-mv kstk (cdr r))))
           ;; `!T` uniqueness: an update of a uniquely owned container writes in place (an `ffi-*` updater keeps its cap)
           ((and (or (eq tag 'prim-h) (eq tag 'prim-call-rt))
-                (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-") (>= (xa-air-l-ro-upd-idx (xa-bi-name hn) argc) 0))
+                (or (fx= argc 3) (string-eq-at (xa-bi-name hn) 0 "strbuf-")
+                    (>= (xa-air-l-ro-upd-idx (xa-bi-name hn) argc) 0)
+                    (and (fx= argc 5) (equal (xa-bi-name hn) "u8-vec-copy-str-2d")))
                 (not (null (xa-air-l-fbip-upd-lbl hn args env st))))
            (xa-air-l-eval-args args env 'prim-call-rt
              (list (xa-air-l-fbip-upd-lbl hn args env st) (if (eq tag 'prim-call-rt) (nth 1 data) nil) in-tail want-mv)
@@ -557,10 +559,11 @@
 
 ;; Index of the packed vector an in-place SIMD builtin updates and returns (the trailing out f64-vec of the f32
 ;; gather-dot builtins, the leading f64-vec of the f64 beam builtins and beam step, the leading i32-vec of the
-;; diversity selection), else -1.
+;; diversity selection, the destination u8-vec of `u8-vec-blit-2d`), else -1.
 (def xa-air-l-ro-upd-idx (bn argc)
   (cond
     ((and (fx= argc 8) (equal bn "f32-vec-dot-batch")) 7)
+    ((and (fx= argc 8) (equal bn "u8-vec-blit-2d")) 0)
     ((and (fx= argc 7) (equal bn "f32-vec-dot-rows")) 6)
     ((and (fx= argc 6) (or (equal bn "u8-vec-hamming-rows") (equal bn "u8-vec-adc-rows"))) 5)
     ((or (and (fx= argc 4) (equal bn "f64-beam-reset"))
@@ -578,10 +581,11 @@
     (t -1)))
 
 ;; Packed vector kind an xa-air-l-ro-upd-idx builtin updates: i32-vec for the diversity selection, i64-vec for
-;; `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, else f64-vec.
+;; `i64-vec-ntt`, `i64-vec-pqmul` and `i64-vec-ecc`, u8-vec for `u8-vec-blit-2d`, else f64-vec.
 (def xa-air-l-ro-upd-base (bn)
   (cond
     ((equal bn "f32-vec-rng-select") "i32-vec")
+    ((equal bn "u8-vec-blit-2d") "u8-vec")
     ((or (equal bn "i64-vec-ntt")
        (equal bn "i64-vec-pqmul")
        (equal bn "i64-vec-ecc"))
@@ -599,6 +603,7 @@
               (equal bn "f32-vec-set") (equal bn "i32-vec-set") (equal bn "u8-vec-set") (equal bn "u8-vec-copy-str")
               (equal bn "map-put") (equal bn "ffi-read-f64-vec-into!")))
      0)
+    ((and (fx= argc 5) (equal bn "u8-vec-copy-str-2d")) 0)
     (t -1)))
 
 ;; Container kind of a uniquely owned value an expression yields: an owning variable, a `__xa_uniq` initializer, a
@@ -666,6 +671,8 @@
          nil))
       ((equal bn "u8-vec-copy-str")
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_copy_str" nil))
+      ((equal bn "u8-vec-copy-str-2d")
+       (if (equal (xa-air-l-uniq-expr-base (car args) env st) "u8-vec") "rt_fbip_u8_vec_copy_str_2d" nil))
       ;; Only a uniquely owned !f64-vec destination is overwritten in place; a shared one gets a fresh copy.
       ((equal bn "ffi-read-f64-vec-into!")
        (if (equal (xa-air-l-uniq-expr-base (car args) env st) "f64-vec") "rt_fbip_ffi_read_f64_vec_into" nil))

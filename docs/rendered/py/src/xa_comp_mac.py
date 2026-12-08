@@ -1574,7 +1574,8 @@ def xa_builtin_info_i(name):
     else:
         return xa_builtin_info_i32(name)
 
-# Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
+# Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+# copies, find, sum, and the compact-code row scans.
 def xa_builtin_info_u8(name):
     if al_equal(name, "u8-vec-make"):
         return [2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"]
@@ -1590,6 +1591,10 @@ def xa_builtin_info_u8(name):
         return [3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"]
     elif al_equal(name, "u8-vec-copy-str"):
         return [3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"]
+    elif al_equal(name, "u8-vec-copy-str-2d"):
+        return [5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"]
+    elif al_equal(name, "u8-vec-blit-2d"):
+        return [8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"]
     elif al_equal(name, "u8-vec-find"):
         return [3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"]
     elif al_equal(name, "u8-vec-sum"):
@@ -3454,7 +3459,8 @@ def xa_typ_builtin_ret(hname, argc):
                 (al_equal(argc, 2) and
                     al_truthy(xa_str_in(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) or
                 (al_equal(argc, 3) and al_truthy(xa_str_in(hname, "u8-vec-set", "fd-mmap-read-u8"))) or
-                (al_equal(argc, 5) and al_equal(hname, "i32-vec-mask-range")) or
+                (al_equal(argc, 5) and al_truthy(xa_str_in(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d"))) or
+                (al_equal(argc, 8) and al_equal(hname, "u8-vec-blit-2d")) or
                 (al_equal(argc, 6) and al_equal(hname, "f64-vec-mask-filter"))):
                 return "u8-vec"
             elif (al_equal(argc, 2) and al_equal(hname, "ffi-read-cstr")):

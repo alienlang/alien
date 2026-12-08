@@ -1899,7 +1899,8 @@ func xaBuiltinInfoI(name any) any {
 	}
 }
 
-// Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, find, and sum.
+// Builtin table partition (`u8*`): unboxed byte-vector (`u8-vec`) constructors, indexing, byte and 2D rectangle
+// copies, find, sum, and the compact-code row scans.
 func xaBuiltinInfoU8(name any) any {
 	if alEqual(name, "u8-vec-make") {
 		return []any{2, "rt_b_u8_vec_make", "rt_clo_u8_vec_make"}
@@ -1915,6 +1916,10 @@ func xaBuiltinInfoU8(name any) any {
 		return []any{3, "rt_b_u8_vec_set", "rt_clo_u8_vec_set"}
 	} else if alEqual(name, "u8-vec-copy-str") {
 		return []any{3, "rt_b_u8_vec_copy_str", "rt_clo_u8_vec_copy_str"}
+	} else if alEqual(name, "u8-vec-copy-str-2d") {
+		return []any{5, "rt_b_u8_vec_copy_str_2d", "rt_clo_u8_vec_copy_str_2d"}
+	} else if alEqual(name, "u8-vec-blit-2d") {
+		return []any{8, "rt_b_u8_vec_blit_2d", "rt_clo_u8_vec_blit_2d"}
 	} else if alEqual(name, "u8-vec-find") {
 		return []any{3, "rt_b_u8_vec_find", "rt_clo_u8_vec_find"}
 	} else if alEqual(name, "u8-vec-sum") {
@@ -4480,7 +4485,8 @@ func xaTypBuiltinRet(hname any, argc any) any {
 				(alEqual(argc, 2) &&
 					alTruthy(xaStrIn(hname, "u8-vec-make", "ffi-read-bytes", "sys-fd-read-bytes"))) ||
 				(alEqual(argc, 3) && alTruthy(xaStrIn(hname, "u8-vec-set", "fd-mmap-read-u8"))) ||
-				(alEqual(argc, 5) && alEqual(hname, "i32-vec-mask-range")) ||
+				(alEqual(argc, 5) && alTruthy(xaStrIn(hname, "i32-vec-mask-range", "u8-vec-copy-str-2d"))) ||
+				(alEqual(argc, 8) && alEqual(hname, "u8-vec-blit-2d")) ||
 				(alEqual(argc, 6) && alEqual(hname, "f64-vec-mask-filter"))) {
 				return "u8-vec"
 			} else if (alEqual(argc, 2) && alEqual(hname, "ffi-read-cstr")) {

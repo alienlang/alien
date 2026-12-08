@@ -1621,8 +1621,9 @@
 ;; position (a first-class reference would otherwise extract to an unbound or user-aliased Lean name), while a local
 ;; binding that reuses a primitive's name is still an ordinary variable.
 (def xal-st-native-prim-reject () !io
-  (let* ((ops (list "bytes-find-non-ascii" "u8-vec-copy-str" "strbuf-push-backref!" "bytes-f64-at" "bytes-f32-at"
-                    "bytes-f64be-at" "bytes-ascii-upcase" "bytes-ascii-downcase" "strbuf-push-f64!" "strbuf-push-f32!"))
+  (let* ((ops (list "bytes-find-non-ascii" "u8-vec-copy-str" "u8-vec-copy-str-2d" "u8-vec-blit-2d"
+                    "strbuf-push-backref!" "bytes-f64-at" "bytes-f32-at" "bytes-f64be-at" "bytes-ascii-upcase"
+                    "bytes-ascii-downcase" "strbuf-push-f64!" "strbuf-push-f32!"))
          (ops4 (list "bytes-xxh32" "bytes-xxh64" "bytes-xxh64-low"))
          (ops1 (list "f64->bits" "bits->f64"))
          (calls (xal-st-native-prim-srcs ops t "a b"

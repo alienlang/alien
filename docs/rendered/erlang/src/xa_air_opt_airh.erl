@@ -453,7 +453,11 @@ xa_air_opt_h_rt_proven_fact(Rtn) ->
                                         (Rtn =:= "rt_b_i32_vec_mask_range") orelse
                                         (Rtn =:= "rt_b_u8_vec_copy_str") orelse
                                         (Rtn =:= "rt_fbip_u8_vec_copy_str") orelse
-                                        (Rtn =:= "rt_b_f64_vec_mask_filter")) of
+                                        (Rtn =:= "rt_b_f64_vec_mask_filter") orelse
+                                        (Rtn =:= "rt_b_u8_vec_copy_str_2d") orelse
+                                        (Rtn =:= "rt_fbip_u8_vec_copy_str_2d") orelse
+                                        (Rtn =:= "rt_b_u8_vec_blit_2d") orelse
+                                        (Rtn =:= "rt_fbip_u8_vec_blit_2d")) of
                                         true -> ["kind", "u8-vec"];
                                         false -> case ((Rtn =:= "rt_b_make_map") orelse
                                             (Rtn =:= "rt_b_map_put") orelse
