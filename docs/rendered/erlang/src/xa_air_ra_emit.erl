@@ -703,10 +703,7 @@ xa_air_ra_allocate_fast_opts(Mfn, Target, NeedMovesP) ->
     BlkSpans = al_nth(13, Scan),
     ClobMap = xa_air_ra_build_clob_map(Target, SpList, CallList, ClobList),
     Csps = xa_air_ra_csp_positions(Order, Blks, BlkSpans, nil),
-    AllowGcP = ((not al_null(al_at(Mfn, 4))) orelse
-        (not al_null(al_at(Mfn, 5))) orelse
-        (not (SpList =:= nil orelse SpList =:= [])) orelse
-        (not (Csps =:= nil orelse Csps =:= []))),
+    AllowGcP = xa_air_ra_allow_gc_spill_p(Mfn, true, SpList),
     Ares = xa_air_ra_fast_assign_safe(
         Vregs,
         0,

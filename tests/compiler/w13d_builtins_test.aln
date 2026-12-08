@@ -99,6 +99,50 @@
         (report "XAO JIT symtab excludes the guarded vector-dot kernel" (vec (if ok 0 1) "" (at r 2)) nil))
       (report "XAO runtime compiler" (vec 1 "alien-compiler not found" "") nil))))
 
+;; A loop leaf whose only calls are no-heap-regs runtime helpers plus one cold nogc bounds-error call: `val` spills
+;; must stay raw so the frame stays uncounted while the allocator unlocks `r12`/`r13` (x64 counted-frame regression).
+(def- csp-corpus () -> str
+  (cat
+    "(def scan-report (out i n)\n"
+    "  (if (fx>= i n)\n"
+    "    -1\n"
+    "    (let* ((nl (bytes-find-byte out i 10))\n"
+    "           (eol (if (fx< nl 0) n nl))\n"
+    "           (nxt (if (fx< nl 0) n (fx+ nl 1))))\n"
+    "      (if (not (and (fx< i eol) (fx= (byte out i) 39)))\n"
+    "        i\n"
+    "        (let ((dep (string-find out \"' depends on axioms: [\" i))\n"
+    "              (nax (string-find out \"' does not depend on any axioms\" i)))\n"
+    "          (cond\n"
+    "            ((and (fx>= dep 0) (fx< dep eol) (fx> dep (fx+ i 1)))\n"
+    "             (let ((rb (bytes-find-byte out (fx+ dep 22) 93)))\n"
+    "               (if (fx< rb 0)\n"
+    "                 i\n"
+    "                 (let ((nl2 (bytes-find-byte out rb 10)))\n"
+    "                   (scan-report out (if (fx< nl2 0) n (fx+ nl2 1)) n)))))\n"
+    "            ((and (fx>= nax 0) (fx< nax eol) (fx> nax (fx+ i 1)) (fx= (fx+ nax 31) eol))\n"
+    "             (scan-report out nxt n))\n"
+    "            (t i)))))))\n"
+    "(def text () \"'A' does not depend on any axioms\\n'B' depends on axioms: [propext]\\nxx\\n\")\n"
+    "(print (scan-report (text) 0 (len (text))))\n"))
+
+;; Compile and run one cold-safepoint leaf build into `<wd>/csp-<nm>`, expecting it to print 67.
+(def- csp-one ((alien str) (wd str) (nm str) (flags (list str)) (launcher (list str)) (tag str)) -> i64 (!exec !io)
+  (let* ((out (cat wd "/csp-" nm))
+         (n (report (cat tag " compile") (sh/exec-cmd (append (list alien "--file" (cat wd "/csp.aln") "--out-elf" out) flags) "") nil)))
+    (if (fx= n 0) (report tag (sh/exec-cmd (append launcher (list out)) "") "67") n)))
+
+;; Compile the cold-safepoint leaf at -O1, -O2 and with --verify-ir, and on AArch64 when qemu is present.
+(def- check-nogc-csp ((alien str) (wd str) (qemu any)) -> i64 (!fs !exec !io)
+  (progn
+    (write-file (cat wd "/csp.aln") (csp-corpus))
+    (+ (csp-one alien wd "o1" '("-O1") nil "x86-64 nogc cold-safepoint leaf -O1")
+       (csp-one alien wd "o2" '("-O2") nil "x86-64 nogc cold-safepoint leaf -O2")
+       (csp-one alien wd "vir" '("--verify-ir" "-O2") nil "x86-64 nogc cold-safepoint leaf --verify-ir")
+       (if qemu
+         (csp-one alien wd "a64" '("--target" "aarch64-linux" "--verify-ir" "-O2") (list qemu) "AArch64 nogc cold-safepoint leaf")
+         (progn (print "[SKIP] AArch64 nogc cold-safepoint leaf: qemu-aarch64 not found") 0)))))
+
 ;; Run independent target checks even if another target fails.
 (def- run ((wd str) (alien str) (eval str) (air-eval str)) -> i64 (!io !exec !fs)
   (let* ((src (cat wd "/builtins.aln")) (pure (cat wd "/pure.aln")) (xsrc (cat wd "/xao.aln")) (qemu (sh/find-qemu-aarch64))
@@ -108,7 +152,7 @@
     (let ((base (sub body 0 (string-find body "(print (check))" 0))))
       (write-file pure base)
       (write-file xsrc (xao-corpus base)))
-    (+ (check-source eval src) (check-air alien air-eval src wd) (check-xao-symtab)
+    (+ (check-source eval src) (check-air alien air-eval src wd) (check-xao-symtab) (check-nogc-csp alien wd qemu)
        (report "floating-point builtins are permitted under --caps none"
          (sh/exec-cmd (list alien "--file" pure "--caps" "none" "--emit-air-l" "--out" (cat wd "/pure.air")) "") nil)
        (native alien src (cat wd "/native") '("-O2") nil "x86-64 builtins")
