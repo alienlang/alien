@@ -18,7 +18,8 @@
     html-sb-bootstrap html-sb-open-class html-sb-leaf html-sb-embed html-sb-embed-checked
     html-sb-form-open html-sb-form-input html-sb-form-label html-sb-form-textarea html-sb-form-submit html-sb-form-err
     html-sb-run html-prog-tag-code html-prog-attr-code html-prog-char html-int-text
-    DxFrame html-dx-frame DxKid DxRep DxDoc html-dx-render html-dx-render-flat
+    DxFrame html-dx-frame DxKid DxRep DxDoc html-dx-render html-dx-render-flat DxPlan html-dx-compile-flat
+    html-dx-exec-compiled
     SafeHtmlFragment safehtml-to-fragment safehtml-fragment-bytes
     ScriptManifest make-scriptmanifest scriptmanifest-entries
     html-tag-allowed-p html-void-tag-p html-rcdata-tag-p html-attr-allowed-p html-url-attr-p
@@ -372,14 +373,12 @@
 
   ;; Emit all attributes of an element into !strbuf.
   (def- render-attrs! ((tag sym) (as (list HtmlAttr)) (sb !strbuf)) -> !strbuf
-    (if (null as)
-      sb
+    (if (null as) sb
       (render-attrs! tag (cdr as) (render-attr! tag (car as) sb))))
 
   ;; Emit only escaped text children inside RCDATA elements (<title>, <textarea>).
   (def- render-rcdata-kids! ((kids (list HtmlNode)) (sb !strbuf)) -> !strbuf
-    (if (null kids)
-      sb
+    (if (null kids) sb
       (match (car kids)
         ((HText t0) (render-rcdata-kids! (cdr kids) (strbuf-push-html-text! sb t0)))
         ((HFrag ks) (render-rcdata-kids! (cdr kids) (render-rcdata-kids! ks sb)))
@@ -1401,6 +1400,10 @@
   (struct DxPc (st (list sym)) (pend bool) (d i64) (res i64) (lit (list str)) (segs (list DxSeg)) (n i64) (maxd i64)
     (flags i64))
 
+  ;; Opaque compiled direct program (make-dxplan and accessors stay unexported, so no module can forge one): the
+  ;; segments (nil for a malformed program, which renders the empty document), deepest nesting and flags.
+  (struct DxPlan (segs (? (vec DxSeg))) (maxd i64) (flags i64))
+
   ;; Open repeat: resume index of its body, frames still to run and the enclosing frame.
   (struct DxCtl (body i64) (rest (list DxFrame)) (outer DxFrame))
 
@@ -1697,14 +1700,23 @@
          (if (or (fx> (fx+ tot (strbuf-len sb)) 0) (not (fx= (fxand flags 1) 0))) (dx-exec plan (fx+ i 1) fr ctl maxd flags ids cs tot sb)
            (dx-next res (fx+ i 1) fr ctl maxd (fxor flags 1) ids (strbuf-push-str! sb "<!doctype html>")))))))
 
+  ;; Compile direct program prog (section 6c) once into a reusable opaque plan; a malformed program compiles to a plan
+  ;; that renders the empty document.
+  (def html-dx-compile-flat ((prog str)) -> DxPlan
+    (let ((b (pc-block prog 0 (make-dxpc nil nil 0 0 nil nil 0 0 0) 0)))
+      (if (or (null b) (fx< (cdr b) (len prog))) (make-dxplan nil 0 0)
+        (let ((c (pc-flush (pc-close-all (car b)))))
+          (make-dxplan (apply vec (reverse (dxpc-segs c))) (dxpc-maxd c) (dxpc-flags c))))))
+
+  ;; Initial output buffer bytes for a caller's size hint, clamped to 256..4096 (small enough for a 64 KiB nursery).
+  (def- dx-cap ((cap-hint i64)) -> i64 (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint)))
+
   ;; Render direct program prog over root frame fr into a sealed document of at most HTML-MAX-BUILDER-BYTES bytes
   ;; (see section 6c); cap-hint (at most 4096) pre-sizes the output buffer.
   (def html-dx-render ((prog str) (fr DxFrame) (cap-hint i64)) -> SafeHtml
-    (let ((b (pc-block prog 0 (make-dxpc nil nil 0 0 nil nil 0 0 0) 0)))
-      (if (or (null b) (fx< (cdr b) (len prog))) (dx-empty)
-        (let ((c (pc-flush (pc-close-all (car b)))))
-          (dx-exec (apply vec (reverse (dxpc-segs c))) 0 fr nil (dxpc-maxd c) (dxpc-flags c) nil nil 0
-            (strbuf-new (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint))))))))
+    (let* ((p (html-dx-compile-flat prog)) (segs (dxplan-segs p)))
+      (if (null segs) (dx-empty)
+        (dx-exec segs 0 fr nil (dxplan-maxd p) (dxplan-flags p) nil nil 0 (strbuf-new (dx-cap cap-hint))))))
 
   ;; Flat repeat frame for html-dx-render-flat: resume index and remaining iterations.
   (struct DxFlatCtl (body i64) (rem i64))
@@ -1804,8 +1816,7 @@
                (if url (esc/strbuf-push-safe-url! sb (cat pfx (car ss))) (esc/strbuf-push-html-attr! sb (car ss)))
                lbody lrem ds ctl maxd flags ids))))
         ((DxLitPfxVal lead url pfx res)
-          (if (null is)
-            (dx-empty)
+          (if (null is) (dx-empty)
             (let (((sb0 !strbuf) (strbuf-push-str! sb lead)))
               (cond
                 ((fx= (car is) 1)
@@ -1877,14 +1888,16 @@
            (dx-exec-flat plan (fx+ i 1) ss is sb lbody lrem ds ctl maxd flags ids cs tot)
            (dx-flat-next res (fx+ i 1) ss is (strbuf-push-str! sb "<!doctype html>") lbody lrem ds ctl maxd (fxor flags 1) ids))))))
 
-  ;; Render direct program prog over flat sequential operand lists into chunked !strbufs (zero DxFrame allocation).
+  ;; Run compiled plan over flat sequential operand lists into chunked !strbufs (zero DxFrame allocation and zero
+  ;; recompilation, so a caller holding the plan pays the compile once).
+  (def html-dx-exec-compiled ((plan DxPlan) (strs (list str)) (ints (list i64)) (docs (list SafeHtml)) (cap-hint i64)) -> SafeHtml
+    (let ((segs (dxplan-segs plan)))
+      (if (null segs) (dx-empty)
+        (dx-exec-flat segs 0 strs ints (strbuf-new (dx-cap cap-hint)) -1 0 docs nil (dxplan-maxd plan) (dxplan-flags plan) nil nil 0))))
+
+  ;; Render direct program prog over flat sequential operand lists: html-dx-compile-flat then html-dx-exec-compiled.
   (def html-dx-render-flat ((prog str) (strs (list str)) (ints (list i64)) (docs (list SafeHtml)) (cap-hint i64)) -> SafeHtml
-    (let ((b (pc-block prog 0 (make-dxpc nil nil 0 0 nil nil 0 0 0) 0)))
-      (if (or (null b) (fx< (cdr b) (len prog))) (dx-empty)
-        (let ((c (pc-flush (pc-close-all (car b)))))
-          (dx-exec-flat (apply vec (reverse (dxpc-segs c))) 0 strs ints
-            (strbuf-new (cond ((fx< cap-hint 256) 256) ((fx> cap-hint 4096) 4096) (t cap-hint)))
-            -1 0 docs nil (dxpc-maxd c) (dxpc-flags c) nil nil 0)))))
+    (html-dx-exec-compiled (html-dx-compile-flat prog) strs ints docs cap-hint))
 
   ;; ---------------------------------------------------------------------------
   ;; 7. Direct-Streaming Auto-Escaped Table Page
@@ -1894,8 +1907,7 @@
   ;; URL and the row tail (pre-escaped link text, row close and, except after the last row, the next row open).
   (def- table-rows-safe-loop ((i i64) (end i64) (rows i64) (base i64) (tp (TablePage !pure))
                               (tail-mid str) (tail-last str) (sb !strbuf)) -> !strbuf
-    (if (fx>= i end)
-      sb
+    (if (fx>= i end) sb
       (let* ((uid (fx+ base i))
              ((sb1 !strbuf) (strbuf-push-i64! sb uid))
              ((sb2 !strbuf) (strbuf-push-str! sb1 "</td><td>"))
@@ -1911,9 +1923,7 @@
   (def- push-table-part! ((sb !strbuf) (tp (TablePage !pure)) (k i64) (parts i64)) -> !strbuf
     (if (fx>= (fx+ k 1) parts)
       (strbuf-push-str! sb "</tbody></table></body></html>")
-      (let* ((rows (tablepage-rows tp))
-             (i (fx* (fx- k 1) 4))
-             (e (fx+ i 4)))
+      (let* ((rows (tablepage-rows tp)) (i (fx* (fx- k 1) 4)) (e (fx+ i 4)))
         (table-rows-safe-loop i (if (fx< e rows) e rows) rows (tablepage-base tp) tp
           (tablepage-tail-mid tp) (tablepage-tail-last tp) sb))))
 
@@ -1922,27 +1932,22 @@
   (def- push-table-head! ((sb !strbuf) (tp (TablePage !pure))) -> !strbuf
     (let* (((sb1 !strbuf) (strbuf-push-str! sb "<!doctype html><html><head><title>"))
            ((sb2 !strbuf) (strbuf-push-html-text! sb1 (tablepage-title tp))))
-      (strbuf-push-str! sb2 (if (fx> (tablepage-rows tp) 0)
-                              "</title></head><body><table><tbody><tr><td>"
+      (strbuf-push-str! sb2 (if (fx> (tablepage-rows tp) 0) "</title></head><body><table><tbody><tr><td>"
                               "</title></head><body><table><tbody>"))))
 
   ;; Number of parts safehtml-push-part! appends for doc, in order: 1 for finished bytes, the document head, one per
   ;; row group and the document close for a table page.
-  (def safehtml-part-count ((doc SafeHtml)) -> i64
-    (safehtml-parts doc))
+  (def safehtml-part-count ((doc SafeHtml)) -> i64 (safehtml-parts doc))
 
   ;; Append part k (0 <= k < safehtml-part-count) of doc to sb. Serializers stream a document part by part into a
   ;; reusable buffer, so a large page never needs one contiguous intermediate copy; the parts concatenate to exactly
   ;; safehtml-bytes. Out-of-range k appends nothing.
   (def safehtml-push-part! ((sb !strbuf) (doc SafeHtml) (k i64)) -> !strbuf
-    (let ((tp (safehtml-page doc))
-          (parts (safehtml-parts doc)))
+    (let ((tp (safehtml-page doc)) (parts (safehtml-parts doc)))
       (cond
         ((or (fx< k 0) (fx>= k parts)) sb)
         ((null tp)
-         (if (null (safehtml-chunks doc))
-           (strbuf-push-str! sb (safehtml-raw doc))
-           (push-chunks! sb (safehtml-chunks doc))))
+         (if (null (safehtml-chunks doc)) (strbuf-push-str! sb (safehtml-raw doc)) (push-chunks! sb (safehtml-chunks doc))))
         ((fx= k 0) (push-table-head! sb tp))
         (t (push-table-part! sb tp k parts)))))
 
@@ -1958,8 +1963,7 @@
   ;; The complete document bytes; a deferred table page or chunked doc is materialized into one buffer on demand.
   (def safehtml-bytes ((doc SafeHtml)) -> str
     (let ((tp (safehtml-page doc)))
-      (if (null tp)
-        (doc-raw-str doc)
+      (if (null tp) (doc-raw-str doc)
         (strbuf-to-str (push-parts-loop (strbuf-new (table-page-cap tp)) doc 0 (safehtml-parts doc))))))
 
   ;; Mint an auto-escaped HTML5 table document (zero HtmlNode allocations; title, names and link text are
@@ -1983,14 +1987,8 @@
         ((and (fx>= (len lo) 5) (string-eq-at lo 0 "data-")) (html-safe-suffix-p (sub lo 5 (len lo))))
         ((and (fx>= (len lo) 5) (string-eq-at lo 0 "aria-")) (html-safe-suffix-p (sub lo 5 (len lo))))
         ((or (equal lo "id") (equal lo "name"))
-         (and (not (eq tag 'meta))
-              (fx>= (len val) 3)
-              (string-eq-at val 0 "u-")
-              (not (url-has-bad-byte-p val 0 (len val)))))
+         (and (not (eq tag 'meta)) (fx>= (len val) 3) (string-eq-at val 0 "u-") (not (url-has-bad-byte-p val 0 (len val)))))
         ((or (equal lo "href") (equal lo "src") (equal lo "action") (equal lo "formaction")
              (equal lo "cite") (equal lo "poster"))
          (and (tag-attr-ok-p tag (sym lo) val) (not (equal (html-safe-url val) "#blocked-url"))))
-        (t
-         (let ((asym (sym lo)))
-           (and (or (html-attr-allowed-p asym) (html-bool-attr-p asym))
-                (tag-attr-ok-p tag asym val))))))))
+        (t (let ((asym (sym lo))) (and (or (html-attr-allowed-p asym) (html-bool-attr-p asym)) (tag-attr-ok-p tag asym val))))))))
