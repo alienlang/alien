@@ -1,63 +1,284 @@
 #!/usr/bin/env alien-run
-;;; Alien ML mobile (ml_mobile) test runner: every suite of tests/ml_mobile/, fail-closed, with each
-;;; suite's [SKIP] lines preserved (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.2).
-;;; Usage: run_ml_mobile_tests.aln [--fast|--full] SCRATCH_DIR
+;;; tests/ml_mobile/run_ml_mobile_tests.aln -- the ml_mobile domain runner (docs/ALIEN-ML-MOBILE-DESIGN.md,
+;;; Section 10.2). It checks tests/ml_mobile/manifest.txt against the files on disk, runs every registered
+;;; suite as its own child process through sh/run-parallel, each in its own scratch directory, prints every
+;;; child line, and reports PASSED-WITH-SKIPS whenever any check skipped.
+;;; Usage (from the repository root): run_ml_mobile_tests.aln [--fast|--full] [--jobs N] SCRATCH_DIR
+;;; One suite in this process: run_ml_mobile_tests.aln --suite ID [--fast|--full] SCRATCH_DIR
 
 (import sh :as sh)
 (import str :as s)
 
-;; The manifest: every file under tests/ml_mobile/ and every lib/ml_mobile/ module, with the suite that
-;; executes it. tools/scripts/check-test-hygiene.aln fails on any file or module missing here.
-(def- manifest () -> (list (pair str str))
-  (list (cons "run_ml_mobile_tests.aln" "runner")
-        (cons "test_kernels_bitexact.aln" "bit-exact kernels")
-        (cons "kernels_harness.c" "bit-exact kernels")
-        (cons "ref_numerics" "strict pure compile, bit-exact kernels")))
+;; The suites this runner implements, in report order; the manifest's suites: line must list exactly these.
+(def- suite-ids () -> (list str)
+  (list "manifest" "pure" "fmt" "size" "kernels" "builds"))
 
-;; Pure lib/ml_mobile modules, each compiled alone with --caps none --strict-types.
-(def- pure-modules () -> (list str)
-  (list "ref_numerics"))
+;; The script that implements a child-script suite, or nil for the suites this runner runs in process.
+(def- suite-script ((id str)) -> (? str)
+  (cond
+    ((equal id "kernels") "tests/ml_mobile/test_kernels_bitexact.aln")
+    ((equal id "builds") "tests/ml_mobile/test_kernel_builds.aln")
+    (t nil)))
 
-;; Surface a child's output and normalize its status to zero or one failure.
-(def- run ((label str) (argv (list str))) -> i64 (!io !exec)
-  (progn
-    (print (cat "\n=== " (cat label " ===")))
-    (let* ((r (sh/exec-cmd argv ""))
-           (rc (at r 0))
-           (out (at r 1))
-           (err (at r 2)))
-      (if (fx> (len out) 0) (print out) nil)
-      (if (fx> (len err) 0) (print-err err) nil)
-      (if (fx= rc 0)
-        (progn (print (cat "[PASS] " label)) 0)
-        (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str rc) ")"))))) 1)))))
+;; The directories this program owns (Section 13); the fmt and size suites walk them.
+(def- owned-dirs () -> (list str)
+  (list "lib/ml_mobile" "ext/ml_mobile" "tests/ml_mobile" "bench/ml_mobile" "bench/verify/ml_mobile" "examples/ml_mobile"))
 
-;; Compile every pure module as a library object under the strictest flags.
+;; The directories whose every file the manifest must list.
+(def- manifest-dirs () -> (list str)
+  (list "tests/ml_mobile" "lib/ml_mobile"))
+
+;; Recursively collect the relative paths of the regular files under abs-dir, skipping dot entries.
+(def- walk-entries ((abs-dir str) (rel str) (entries (list str)) (acc (list str))) -> (list str) !fs-ro
+  (if (null entries)
+    acc
+    (let* ((e (car entries))
+           (child-abs (sh/path-join abs-dir e))
+           (child-rel (cat rel (cat "/" e))))
+      (cond
+        ((s/starts-with e ".") (walk-entries abs-dir rel (cdr entries) acc))
+        ((sh/dir-p child-abs)
+         (walk-entries abs-dir rel (cdr entries) (walk-entries child-abs child-rel (sys-readdir child-abs) acc)))
+        (t (walk-entries abs-dir rel (cdr entries) (cons child-rel acc)))))))
+
+;; The sorted relative paths of every file under the given directories (absent directories add none).
+(def- walk-dirs ((dirs (list str))) -> (list str) !fs-ro
+  (if (null dirs)
+    nil
+    (s/sort-strings
+      (append (if (sh/dir-p (car dirs)) (walk-entries (car dirs) (car dirs) (sys-readdir (car dirs)) nil) nil)
+              (walk-dirs (cdr dirs))))))
+
+;; Keep the paths with the given suffix.
+(def- with-suffix ((paths (list str)) (suffix str)) -> (list str)
+  (cond
+    ((null paths) nil)
+    ((s/ends-with (car paths) suffix) (cons (car paths) (with-suffix (cdr paths) suffix)))
+    (t (with-suffix (cdr paths) suffix))))
+
+;; The fields of each manifest line that is neither blank nor a # comment.
+(def- manifest-rows ((lines (list str))) -> (list (list str))
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines))))
+      (if (or (equal ln "") (s/starts-with ln "#"))
+        (manifest-rows (cdr lines))
+        (cons (s/split-ws ln) (manifest-rows (cdr lines)))))))
+
+;; Print a failure and return 1.
+(def- fail1 ((msg str)) -> i64 !io
+  (progn (print-err (cat "[FAIL] manifest: " msg)) 1))
+
+;; Count the entries of xs that are not in set (a map), printing each under label.
+(def- count-missing ((xs (list str)) (set (map str bool)) (label str)) -> i64 !io
+  (cond
+    ((null xs) 0)
+    ((has set (car xs)) (count-missing (cdr xs) set label))
+    (t (fx+ (fail1 (cat label (car xs))) (count-missing (cdr xs) set label)))))
+
+;; A set (map to t) of the strings in xs.
+(def- to-set ((xs (list str)) (acc (map str bool))) -> (map str bool)
+  (if (null xs) acc (to-set (cdr xs) (put acc (car xs) t))))
+
+;; Check one file row: two fields, a unique existing path, and known suite ids. Returns the failure count.
+(def- check-row ((row (list str)) (seen (map str bool)) (reg (map str bool))) -> i64 (!io !fs-ro)
+  (if (not (fx= (len row) 2))
+    (fail1 (cat "a file line needs a path and its suites: " (string-join row " ")))
+    (let* ((path (car row))
+           (ids (s/split-char (car (cdr row)) ",")))
+      (fx+ (if (has seen path) (fail1 (cat "duplicate entry " path)) 0)
+           (fx+ (if (sh/file-p path) 0 (fail1 (cat "stale entry (no such file) " path)))
+                (count-missing ids reg (cat path ": unknown suite id ")))))))
+
+;; Check every file row in order, threading the set of paths seen so far.
+(def- check-rows ((rows (list (list str))) (seen (map str bool)) (reg (map str bool))) -> i64 (!io !fs-ro)
+  (if (null rows)
+    0
+    (fx+ (check-row (car rows) seen reg) (check-rows (cdr rows) (put seen (car (car rows)) t) reg))))
+
+;; The manifest suite: the suites: line equals this runner's registry, every row is well formed, and the
+;; rows list exactly the files under tests/ml_mobile/ and lib/ml_mobile/. Returns the failure count.
+(def- run-manifest () -> i64 (!io !fs-ro)
+  (let* ((rows (manifest-rows (s/split-lines (read-file "tests/ml_mobile/manifest.txt"))))
+         (head (if (null rows) nil (car rows)))
+         (reg-ids (if (and (pairp head) (equal (car head) "suites:")) (cdr head) nil))
+         (files (if (null reg-ids) rows (cdr rows)))
+         (reg (to-set reg-ids (map)))
+         (listed (to-set (map-car files) (map)))
+         (fails (fx+ (if (equal reg-ids (suite-ids)) 0
+                       (fail1 (cat "the suites: line must read: suites: " (string-join (suite-ids) " "))))
+                     (fx+ (check-rows files (map) reg)
+                          (count-missing (walk-dirs (manifest-dirs)) listed "file missing from the manifest: ")))))
+    (if (fx= fails 0)
+      (progn (print (cat "[PASS] manifest: " (cat (str (len files)) " files, each mapped to registered suites"))) 0)
+      fails)))
+
+;; The first field of every row.
+(def- map-car ((rows (list (list str)))) -> (list str)
+  (if (null rows) nil (cons (car (car rows)) (map-car (cdr rows)))))
+
+;; The pure suite: every lib/ml_mobile module builds with --strict-types --caps none. Returns the failure count.
+(def- run-pure ((dir str)) -> i64 (!io !fs-ro !exec)
+  (pure-loop (with-suffix (walk-dirs (list "lib/ml_mobile")) ".aln") dir 0))
+
+;; Strictly compile each module as a library object; returns the failure count.
 (def- pure-loop ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec)
   (if (null mods)
     fails
-    (let* ((name (car mods))
-           (f (fx+ fails (run (cat "strict pure compile: lib/ml_mobile/" name)
-                              (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none"
-                                    "--file" (cat "lib/ml_mobile/" (cat name ".aln")) "--lib"
-                                    "--out-obj" (cat dir (cat "/" (cat name ".o"))))))))
-      (pure-loop (cdr mods) dir f))))
+    (let* ((m (car mods))
+           (out (cat dir (cat "/" (cat (sh/basename m) ".o"))))
+           (r (sh/exec-cmd (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none" "--file" m "--lib"
+                                 "--out-obj" out) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print (cat "[PASS] strict pure build " m)) (pure-loop (cdr mods) dir fails))
+        (progn (print-err (cat "[FAIL] strict pure build " (cat m (cat ": " (at r 2))))) (pure-loop (cdr mods) dir (fx+ fails 1)))))))
 
-;; The bit-exact kernel suite against the Alien reference.
-(def- kernels ((dir str)) -> i64 (!io !exec)
-  (run "bit-exact kernels (scalar tier, GCC and Clang, -O0/-O2/-O3/-Os)"
-       (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
-             "tests/ml_mobile/test_kernels_bitexact.aln" (cat dir "/kernels"))))
+;; The fmt suite: alien-fmt --check on every .aln this program owns. Returns the failure count.
+(def- run-fmt () -> i64 (!io !fs-ro !exec)
+  (if (not (sh/exec-p "build/alien-fmt"))
+    (progn (print "[SKIP] alien-fmt --check: build/alien-fmt not found") 0)
+    (let* ((files (with-suffix (walk-dirs (owned-dirs)) ".aln"))
+           (r (sh/exec-cmd (cons "build/alien-fmt" (cons "--check" files)) "")))
+      (if (fx= (at r 0) 0)
+        (progn (print (cat "[PASS] alien-fmt --check: " (cat (str (len files)) " owned .aln files"))) 0)
+        (progn (print-err (cat "[FAIL] alien-fmt --check: " (cat (at r 1) (at r 2)))) 1)))))
 
-(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
-  (let* ((args (cdr (sys-argv)))
-         (rest (if (and (not (null args)) (s/starts-with (car args) "--")) (cdr args) args))
-         (dir (if (null rest) "/tmp/ampk-tests" (car rest)))
-         (_ (sh/mkdir-p dir))
-         (_ (print (cat "[INFO] manifest: " (cat (str (len (manifest))) " files and modules"))))
-         (f1 (pure-loop (pure-modules) dir 0))
-         (f2 (kernels dir))
-         (fails (fx+ f1 f2)))
+;; True when line ln starts a C function definition: an unindented signature ending in "{".
+(def- c-def-start-p ((ln str)) -> bool
+  (and (fx> (len ln) 0) (not (s/starts-with ln " ")) (not (s/starts-with ln "#")) (not (s/starts-with ln "/"))
+       (not (s/starts-with ln "}")) (s/ends-with ln "{") (s/contains ln "(") (not (s/contains ln "="))))
+
+;; True when line ln starts an Alien top-level form or its docblock (column 0).
+(def- aln-top-p ((ln str)) -> bool
+  (or (s/starts-with ln "(") (s/starts-with ln ";")))
+
+;; The longest function in lines: C functions run from their signature to the first column-0 "}"; Alien
+;; definitions from a column-0 "(def" to the next column-0 form or comment. Returns (length . first line).
+(def- longest-fn ((lines (list str)) (c bool) (i i64) (start i64) (best (pair i64 i64))) -> (pair i64 i64)
+  (if (null lines)
+    (if (and (not c) (fx>= start 0) (fx> (fx- i start) (car best))) (cons (fx- i start) (fx+ start 1)) best)
+    (let* ((ln (car lines))
+           (closes (if c (and (fx>= start 0) (equal ln "}")) (and (fx>= start 0) (aln-top-p ln))))
+           (len-here (if c (fx+ (fx- i start) 1) (fx- i start)))
+           (best2 (if (and closes (fx> len-here (car best))) (cons len-here (fx+ start 1)) best))
+           (start2 (cond
+                     ((and c closes) -1)
+                     ((and c (c-def-start-p ln)) i)
+                     ((and (not c) (s/starts-with ln "(def")) i)
+                     ((and (not c) closes) -1)
+                     (t start))))
+      (longest-fn (cdr lines) c (fx+ i 1) start2 best2))))
+
+;; Check one file against the 2,000-line cap and, where it applies, the 150-line function cap.
+(def- check-size ((path str)) -> i64 (!io !fs-ro)
+  (let* ((lines (s/split-lines (read-file path)))
+         (c (or (s/ends-with path ".c") (s/ends-with path ".h") (s/ends-with path ".m")))
+         (fn-cap (or c (and (s/ends-with path ".aln") (not (s/starts-with path "lib/")))))
+         (lf (if fn-cap (longest-fn lines c 0 -1 (cons 0 0)) (cons 0 0)))
+         (too-long (fx> (len lines) 2000))
+         (fn-long (fx> (car lf) 150)))
+    (if too-long (print-err (cat "[FAIL] size: " (cat path (cat " has " (cat (str (len lines)) " lines (cap 2,000)"))))) nil)
+    (if fn-long
+      (print-err (cat "[FAIL] size: " (cat path (cat ":" (cat (str (cdr lf)) (cat " a function of "
+                      (cat (str (car lf)) " lines (cap 150)")))))))
+      nil)
+    (fx+ (if too-long 1 0) (if fn-long 1 0))))
+
+;; The size suite over every owned source (lib/ function caps are Phase 0's). Returns the failure count.
+(def- run-size () -> i64 (!io !fs-ro)
+  (let* ((files (walk-dirs (owned-dirs)))
+         (srcs (append (with-suffix files ".aln") (append (with-suffix files ".c") (append (with-suffix files ".h")
+                       (with-suffix files ".m")))))
+         (fails (size-loop srcs 0)))
     (if (fx= fails 0)
-      (progn (print "\n[PASS] ml_mobile: every suite passed") 0)
-      (progn (print-err (cat "\n[FAIL] ml_mobile: " (cat (str fails) " suite(s) failed"))) 1))))
+      (print (cat "[PASS] size: " (cat (str (len srcs)) " owned sources within 2,000 lines and 150-line functions")))
+      nil)
+    fails))
+
+;; Check each file's size; returns the failure count.
+(def- size-loop ((paths (list str)) (fails i64)) -> i64 (!io !fs-ro)
+  (if (null paths) fails (size-loop (cdr paths) (fx+ fails (check-size (car paths))))))
+
+;; Run one in-process suite; its failure count becomes the exit status (1 on any failure).
+(def- run-suite ((id str) (dir str)) -> i64 (!io !fs !fs-ro !exec)
+  (let ((fails (cond
+                 ((equal id "manifest") (run-manifest))
+                 ((equal id "pure") (run-pure dir))
+                 ((equal id "fmt") (run-fmt))
+                 ((equal id "size") (run-size))
+                 (t (progn (print-err (cat "[FAIL] no in-process suite " id)) 1)))))
+    (if (fx= fails 0) 0 1)))
+
+;; The job spec of one suite: a child script through build/alien-run, or this binary with --suite.
+(def- suite-spec ((id str) (tier str) (scratch str)) -> (vec any) (!io !fs !fs-ro)
+  (let* ((dir (sh/path-join scratch id))
+         (_ (sh/mkdir-p dir))
+         (script (suite-script id))
+         (argv (if (null script)
+                 (list (car (sys-argv)) "--suite" id tier dir)
+                 (list "build/alien-run" "--lib-dir" "lib" script tier dir))))
+    (vec id argv nil nil 1800)))
+
+;; The job specs of every suite, in registry order.
+(def- suite-specs ((ids (list str)) (tier str) (scratch str)) -> (list (vec any)) (!io !fs !fs-ro)
+  (if (null ids) nil (cons (suite-spec (car ids) tier scratch) (suite-specs (cdr ids) tier scratch))))
+
+;; Print each line of text and add every distinct [SKIP] line to seen.
+(def- echo-lines ((lines (list str)) (err bool) (seen (map str bool))) -> (map str bool) !io
+  (if (null lines)
+    seen
+    (let ((ln (car lines)))
+      (if err (print-err ln) (print ln))
+      (echo-lines (cdr lines) err (if (s/starts-with (s/trim ln) "[SKIP]") (put seen (s/trim ln) t) seen)))))
+
+;; Report every result #(id rc out err ms) in order: (failed suites . distinct skip lines).
+(def- report ((results (list (vec any))) (fails i64) (seen (map str bool))) -> (pair i64 (map str bool)) !io
+  (if (null results)
+    (cons fails seen)
+    (let* ((r (car results))
+           (rc (at r 1))
+           (out (at r 2))
+           (err (at r 3))
+           (_ (print (cat "=== suite " (cat (at r 0) (cat " (rc=" (cat (str rc) (cat ", " (cat (str (at r 4)) " ms)"))))))))
+           (seen2 (echo-lines (s/split-lines err) t (echo-lines (s/split-lines out) nil seen)))
+           (bad (or (not (fx= rc 0)) (s/contains out "[FAIL]") (s/contains err "[FAIL]"))))
+      (if bad (print-err (cat "[FAIL] suite " (at r 0))) nil)
+      (report (cdr results) (if bad (fx+ fails 1) fails) seen2))))
+
+;; Run every suite in parallel and print the summary; 0 when every suite passed.
+(def- run-all ((tier str) (jobs i64) (scratch str)) -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let* ((_ (sh/mkdir-p scratch))
+         (ids (suite-ids))
+         (results (sh/run-parallel jobs (suite-specs ids tier scratch)))
+         (tally (report results 0 (map)))
+         (skips (len (map-keys (cdr tally)))))
+    (cond
+      ((fx> (car tally) 0)
+       (print-err (cat "[FAIL] ml_mobile: " (cat (str (car tally)) (cat " of " (cat (str (len ids)) " suites failed")))))
+       1)
+      ((fx> skips 0)
+       (print (cat "[PASS-WITH-SKIPS] ml_mobile: all " (cat (str (len ids)) (cat " suites passed: PASSED-WITH-SKIPS ("
+                   (cat (str skips) " distinct skipped checks above are NOT verified)")))))
+       0)
+      (t (print (cat "[PASS] ml_mobile: all " (cat (str (len ids)) " suites passed, 0 skipped"))) 0))))
+
+;; Parsed command line: #(ok tier jobs suite scratch), ok nil on a usage error.
+(def- parse-args ((args (list str)) (tier str) (jobs i64) (suite (? str)) (scratch (? str))) -> (vec any)
+  (cond
+    ((null args) (vec (not (null scratch)) tier jobs suite scratch))
+    ((or (equal (car args) "--fast") (equal (car args) "--full")) (parse-args (cdr args) (car args) jobs suite scratch))
+    ((and (equal (car args) "--jobs") (pairp (cdr args)) (not (null (s/parse-pos-int (car (cdr args))))))
+     (parse-args (cdr (cdr args)) tier (s/parse-pos-int (car (cdr args))) suite scratch))
+    ((and (equal (car args) "--suite") (pairp (cdr args))) (parse-args (cdr (cdr args)) tier jobs (car (cdr args)) scratch))
+    ((or (s/starts-with (car args) "-") (not (null scratch))) (vec nil tier jobs suite scratch))
+    (t (parse-args (cdr args) tier jobs suite (car args)))))
+
+;; Entry: run every suite (default --fast, 4 jobs), or one in-process suite with --suite; 2 on a usage error.
+(def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !actors !try)
+  (let ((p (parse-args (cdr (sys-argv)) "--fast" 4 nil nil)))
+    (cond
+      ((not (at p 0))
+       (print-err "usage: run_ml_mobile_tests.aln [--fast|--full] [--jobs N] [--suite ID] SCRATCH_DIR")
+       2)
+      ((null (at p 3)) (run-all (at p 1) (at p 2) (at p 4)))
+      (t (run-suite (at p 3) (at p 4))))))
