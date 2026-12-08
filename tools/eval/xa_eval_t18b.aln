@@ -1947,7 +1947,14 @@
 (def- xae-t18b-infer-call ((h str) args env tpset ctx)
   (let ((smap (at ctx 0)))
     (cond
-      ((equal h "quote") (if (and (pairp args) (symbolp (car args)) (not (null (car args)))) 'sym nil))
+      ((equal h "quote")
+       (cond
+         ((not (pairp args)) nil)
+         ((and (symbolp (car args)) (not (null (car args)))) 'sym)
+         ((f64p (car args)) 'f64)
+         ((stringp (car args)) 'str)
+         ((and (numberp (car args)) (xae-fix61p (car args))) 'i64)
+         (t nil)))
       ((and (equal h "pack-dyn") (pairp args)) (list 'dyn (car args)))
       ((or (equal h "let") (equal h "let*") (equal h "par-let"))
        (if (pairp args)
@@ -1976,10 +1983,46 @@
       ((has (at ctx 2) h) (xae-t18b-infer-ctor (get (at ctx 2) h) args env tpset ctx))
       ((has (at ctx 3) h) (xae-t18b-infer-acc (get (at ctx 3) h) args env tpset ctx))
       ((has (at ctx 1) h) (xae-t18b-infer-fn-call (get (at ctx 1) h) args env tpset ctx))
-      ((or (equal h "cat") (equal h "str") (equal h "sub") (equal h "format-sexp")) 'str)
-      ((or (equal h "len") (equal h "fx+") (equal h "fx-") (equal h "fx*")) 'i64)
-      ((or (equal h "f64+") (equal h "f64-") (equal h "f64*")) 'f64)
-      (t nil))))
+      (t (xae-t18b-infer-bi h args env tpset ctx)))))
+
+;; Result type of an unshadowed builtin call, the table of the compiler's `xa-tr-builtin-ty` (trait Pass B), so a
+;; `pack-dyn` operand such as `(+ n 1)` or `(< a b)` (one a macro template often splices in) resolves the same
+;; receiver in both engines; nil for any other builtin.
+(def- xae-t18b-infer-bi ((h str) args env tpset ctx)
+  (cond
+    ((fx>= (xae-str-index h (list "len" "fx+" "fx-" "fx*" "fx/" "string-find" "int" "byte") 0) 0) 'i64)
+    ((fx>= (xae-str-index h (list "cat" "str" "sub" "string-downcase" "string-upcase" "format-sexp") 0) 0) 'str)
+    ((equal h "sym") 'sym)
+    ((fx>= (xae-str-index h (list "null" "pairp" "vecp" "mapp" "numberp" "stringp" "symbolp" "f64p" "not" "equal" "eq"
+                                  "<" ">" "<=" ">=" "=" "fx<" "fx>" "fx<=" "fx>=" "fx=" "f64<" "f64>" "f64=") 0) 0)
+     'bool)
+    ((fx>= (xae-str-index h (list "f64+" "f64-" "f64*" "f64/" "float") 0) 0) 'f64)
+    ((equal h "list") (xae-t18b-uniform-list-ty (xae-t18b-infer-list args env tpset ctx nil) nil))
+    ((fx>= (xae-str-index h (list "+" "-" "*") 0) 0)
+     (let ((tys (xae-t18b-infer-list args env tpset ctx nil)))
+       (cond
+         ((xae-t18b-all-named-p tys "i64") 'i64)
+         ((xae-t18b-all-named-p tys "f64") 'f64)
+         (t nil))))
+    (t nil)))
+
+;; True when every inferred type of `tys` is the named type `want` (case-insensitive), as `xa-tr-all-ty-p`.
+(def- xae-t18b-all-named-p (tys (want str)) -> bool
+  (cond
+    ((null tys) t)
+    ((and (symbolp (car tys)) (not (null (car tys))) (equal (string-downcase (str (car tys))) want))
+     (xae-t18b-all-named-p (cdr tys) want))
+    (t nil)))
+
+;; `(list T)` when every element type of `tys` is known and they all agree, else nil, as `xa-tr-uniform-ty`.
+(def- xae-t18b-uniform-list-ty (tys first)
+  (cond
+    ((null tys) (if (null first) nil (list 'list first)))
+    ((null (car tys)) nil)
+    ((null first) (xae-t18b-uniform-list-ty (cdr tys) (car tys)))
+    ((equal (string-downcase (xae-format-sexp (car tys))) (string-downcase (xae-format-sexp first)))
+     (xae-t18b-uniform-list-ty (cdr tys) first))
+    (t nil)))
 
 ;; Infers the instantiated type of a struct or ADT constructor call `(make-Cached arg1 arg2)`.
 
