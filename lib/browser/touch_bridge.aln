@@ -19,9 +19,11 @@
           touchdispatchresult-summary touchdispatchresult-effects
           aml-style-to-touch aml-doc-to-touch-vnode aml-doc-to-touch-vnode-with-state
           aml-doc-touch-summary browser-shell-to-touch-vnode
+          touch-tab-surface-confined? touch-v10-transport-label browser-shell-to-touch-vnode-v10
           touch-bridge-new touch-bridge-from-session touch-bridge-dispatch)
 
   (import result :as res)
+  (import os_ui_access :as oua)
   (import browser.verify_sec :as vs)
   (import touch.ui :as tui)
   (import touch.proto_ids :as p)
@@ -349,6 +351,89 @@
                              (shell-label 100004 dark shield)))
                (content (shell-content tab (if crashed (shell-label 100007 dark "Tab unavailable") (shell-document tab))))
                (tail (if (or (equal find-query "") crashed)
+                       (list content)
+                       (list (shell-label 100005 dark (shell-find-label bs find-query)) content)))
+               (root (shell-root gap dark (append chrome tail))))
+          (if (fx= (tl/view-admit-err (p/AM-PROFILE-LEGACY-V1) (tui/make-view-tree (res/Some root) nil)) 0)
+            root
+            (shell-root gap dark (append chrome
+              (list (shell-content tab (shell-label 100007 nil "Document unavailable"))))))))))
+
+  ;; Verify untrusted tab sub-surface confinement via AlienOS Desktop roots (KIND-SUB, LAYER-APP, c_in_mask=0).
+  (def touch-tab-surface-confined? ((slot-idx i64) (slot-gen i64) (crashed bool)) -> bool
+    (let* ((gen (if (and (fx>= slot-gen 1) (fx<= slot-gen (oua/UI-MAX-ID))) slot-gen 0))
+           (slots (if (and (fx>= slot-idx 0) (fx< slot-idx (oua/UI-MAX-DOM-SLOTS))) slot-idx (oua/UI-MAX-DOM-SLOTS)))
+           (quar (if crashed 1 0)))
+      (and (fx>= gen 1)
+           (oua/os-ui-layer-allowed-core (oua/KIND-SUB) (oua/LAYER-APP) (oua/HOLDER-UNTRUSTED) quar)
+           (oua/os-ui-derive-sub-ok-core
+             1 0 1 1 1 1 1 gen gen 1 1 1 1
+             (oua/CAP-SURFACE) (oua/KIND-WINDOW) 3 31 0 0 0
+             1 0 1 4 0 (oua/HOLDER-UNTRUSTED) 1 1 1 slots 1 quar))))
+
+  ;; Derive a bounded audio/PDF indicator pill from caller hint or active tab URL.
+  (def- v10-media-pill-text ((url str) (media-pill str)) -> str
+    (if (not (equal media-pill ""))
+      (cat "Media: " (chrome-text media-pill 48))
+      (let ((n (len url)))
+        (cond
+          ((and (fx>= n 4) (equal (sub url (fx- n 4) n) ".pdf")) "Media: PDF viewer ready")
+          ((and (fx>= n 4) (equal (sub url (fx- n 4) n) ".wav")) "Media: Pure-Alien WAV audio")
+          (t "Media: Standby (PDF / WAV ready)")))))
+
+  ;; Classify transport security label truthfully from the tab URL scheme (never claims TLS on plain http://).
+  (def touch-v10-transport-label ((url str)) -> str
+    (let ((lo (bytes-ascii-downcase url)))
+      (cond
+        ((and (fx>= (len lo) 8) (equal (sub lo 0 8) "https://")) "HTTPS")
+        ((and (fx>= (len lo) 7) (equal (sub lo 0 7) "http://")) "Not Secure (HTTP)")
+        ((or (and (fx>= (len lo) 6) (equal (sub lo 0 6) "aml://"))
+             (and (fx>= (len lo) 6) (equal (sub lo 0 6) "about:")))
+         "Local Sandbox")
+        (t "No Transport"))))
+
+  ;; Format the V10 AlienOS Shield badge truthfully from surface confinement and active URL scheme.
+  (def- v10-shield-text ((confined bool) (url str) (reader-active bool)) -> str
+    (if (not confined)
+      "AlienOS Shield: confined surface unavailable"
+      (let ((base (cat "AlienOS Shield: AOSN1+AOSD1 Confined | " (touch-v10-transport-label url) " | 0 WebView")))
+        (if reader-active (cat base " | Reader") base))))
+
+  ;; V10 AlienTouch bridge projection: multi-tab strip, URL/omni bar, AlienOS Shield badge
+  ;; (AOSN1 + AOSD1 confinement & truthful URL-scheme transport label), audio/PDF pill, Find bar, and clamped
+  ;; scrollable page body with fail-closed tab bounds and os_ui_access surface confinement.
+  (def browser-shell-to-touch-vnode-v10 ((sh sh/BrowserShell) (dark bool) (reader-mode bool)
+                                         (find-query str) (media-pill str)) -> tui/VNode
+    (let* ((all-tabs (sh/browsershell-tabs sh))
+           (nt (len all-tabs))
+           (aidx (sh/browsershell-active-idx sh))
+           (base (tui/default-style))
+           (gap (tui/style-with-gap base 128)))
+      (if (or (fx<= nt 0) (fx> nt 1000000) (fx< aidx -1000000) (fx> aidx 1000000)
+              (not (fx= (vs/sec-tab-slot-ok nt aidx) 1)))
+        (shell-root gap dark
+          (list (shell-label 100003 dark "Address: (unavailable)")
+                (shell-label 100004 dark "AlienOS Shield: tab unavailable")
+                (shell-label 100006 dark "Media: unavailable")
+                (shell-label 100007 dark "Tab unavailable")))
+        (let* ((tab (sh/shell-active-tab sh))
+               (bs (sh/browsertab-session tab))
+               (url (sh/browsertab-url tab))
+               (crashed (sh/browsertab-crashed tab))
+               (confined (touch-tab-surface-confined?
+                           (sh/browsertab-slot-idx tab) (sh/browsertab-slot-gen tab) crashed))
+               (shield (v10-shield-text confined url (and reader-mode (sh/browsertab-reader-mode tab))))
+               (pill (if confined (v10-media-pill-text url media-pill) "Media: unavailable"))
+               (tabs (shell-tab-labels all-tabs (sh/browsertab-tab-id tab) dark 0 nil))
+               (rows (group-grid-rows tabs 4 gap 100032 4 nil))
+               (chrome (list (tui/v-vstack 100002 base (lowerkidsres-nodes rows))
+                             (shell-label 100003 dark
+                               (if (equal url "") "Address: (empty)" (cat "Address: " (chrome-text url 80))))
+                             (shell-label 100004 dark shield)
+                             (shell-label 100006 dark pill)))
+               (body-node (if confined (shell-document tab) (shell-label 100007 dark "Tab unavailable")))
+               (content (shell-content tab body-node))
+               (tail (if (or (equal find-query "") (not confined))
                        (list content)
                        (list (shell-label 100005 dark (shell-find-label bs find-query)) content)))
                (root (shell-root gap dark (append chrome tail))))
