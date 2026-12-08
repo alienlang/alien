@@ -1,0 +1,547 @@
+;;; lib/os_hal_sim_plat.aln -- Deterministic hardware simulators for PCIe ECAM, Intel VT-d and Arm SMMUv3
+;;;
+;;; Test-only deterministic hardware models for track ahal-5 (docs/ALIEN-OS-HW-HAL-DESIGN.md Sections 7.1-7.3,
+;;; 7.7, 11 and 13.1; excluded from all deployable profiles):
+;;;   1. PCIe ECAM fabric: multi-bus topology, bridges with configurable ACS bits, multi-function devices,
+;;;      PCIe-to-PCI RID alias bridges, phantom functions, MSI-X BARs, ATS/PRI/PASID caps, BAR sizing probe,
+;;;      FLR/SBR execution with moving-BAR fault injection, and rogue device ignoring BME.
+;;;   2. Intel VT-d unit: cold and inherited TES/IRES/QIES with pending IQ entries, GSTS/RTPS/IRTPS/PMEN,
+;;;      queued invalidation ring + wait-status writeback, RMRR tracking, stale IOTLB modeling, in-flight
+;;;      DMA write delivery check against freed frames, fault recording registers, and timeout injection.
+;;;   3. Arm SMMUv3 unit: cold and inherited SMMUEN=1, GBPA.ABORT/UPDATE handshake, CR0/CR0ACK, CMDQ/EVENTQ,
+;;;      GERROR injection, Stage-2 translation probe with stale TLB modeling, in-flight DMA write check,
+;;;      and CMD_SYNC timeout injection.
+;;; Pure (--caps none); imports result, os_hal_core and os_hal_types only.
+
+(module os_hal_sim_plat
+  (export
+    ;; 1. PCIe ECAM fabric simulator
+    SimPciDev make-simpcidev simpcidev-p simpcidev-seg simpcidev-bus simpcidev-dev simpcidev-fn
+    simpcidev-cfg simpcidev-bar-masks simpcidev-bar-origs simpcidev-bar-probing
+    simpcidev-pcie-off simpcidev-flr-cap simpcidev-tp-polls simpcidev-move-bar-on-reset
+    simpcidev-moved-bar0 simpcidev-ignores-bme simpcidev-relaxed-ordering simpcidev-reset-count
+    simpcidev-sec-bus simpcidev-sub-bus
+    simpcidev-with-cfg simpcidev-with-tp-polls simpcidev-with-move-bar-on-reset
+    simpcidev-with-moved-bar0 simpcidev-with-ignores-bme simpcidev-with-relaxed-ordering
+    SimPciFabric make-simpcifabric simpcifabric-p simpcifabric-devs
+    sim-pci-key sim-pci-cfg-empty sim-pci-set-u8 sim-pci-set-u16 sim-pci-set-u32
+    sim-pci-get-u8 sim-pci-get-u16 sim-pci-get-u32 sim-pci-make-cfg
+    sim-pci-add-cap sim-pci-add-ecap sim-pci-fabric-empty sim-pci-add-dev sim-pci-get-dev
+    sim-pci-read sim-pci-write sim-pci-can-dma-p
+    ;; 2. Intel VT-d hardware simulator
+    SimVtd make-simvtd simvtd-p simvtd-drd simvtd-dwd simvtd-gsts simvtd-pmen simvtd-rtaddr
+    simvtd-irta simvtd-iqa simvtd-iqh simvtd-iqt simvtd-fsts simvtd-frcd-lo simvtd-frcd-hi
+    simvtd-timeout-inject simvtd-ctx-dom simvtd-rmrr-maps simvtd-dom-maps simvtd-iotlb-cache
+    simvtd-inflight-writes simvtd-freed-frames simvtd-wait-completed simvtd-fault-count
+    simvtd-with-timeout-inject
+    sim-vtd-cold sim-vtd-inherited sim-vtd-set-rmrr sim-vtd-remove-rmrr sim-vtd-set-context
+    sim-vtd-map-page sim-vtd-unmap-page sim-vtd-gcmd sim-vtd-disable-pmen sim-vtd-drain-iq
+    sim-vtd-qi-inv sim-vtd-qi-wait sim-vtd-queue-inflight-dma sim-vtd-mark-frame-freed
+    sim-vtd-deliver-inflight sim-vtd-dma-probe
+    ;; 3. Arm SMMUv3 hardware simulator
+    SimSmmu make-simsmmu simsmmu-p simsmmu-sidsize simsmmu-cr0 simsmmu-cr0ack simsmmu-cr1
+    simsmmu-cr2 simsmmu-gbpa simsmmu-gerror simsmmu-gerrorn simsmmu-strtab-base
+    simsmmu-strtab-cfg simsmmu-cmdq-base simsmmu-cmdq-prod simsmmu-cmdq-cons
+    simsmmu-eventq-base simsmmu-eventq-prod simsmmu-eventq-cons simsmmu-sync-qualified
+    simsmmu-timeout-inject simsmmu-ste-vmid simsmmu-s2-maps simsmmu-tlb-cache
+    simsmmu-inflight-writes simsmmu-freed-frames simsmmu-events simsmmu-sync-count
+    simsmmu-with-timeout-inject
+    sim-smmu-cold sim-smmu-inherited sim-smmu-write-gbpa sim-smmu-write-cr0
+    sim-smmu-program-queues sim-smmu-program-strtab sim-smmu-set-ste
+    sim-smmu-map-s2 sim-smmu-unmap-s2 sim-smmu-cmd sim-smmu-sync
+    sim-smmu-queue-inflight-dma sim-smmu-mark-frame-freed sim-smmu-deliver-inflight
+    sim-smmu-dma-probe sim-smmu-inject-gerror)
+
+  (import result :as res)
+  (import os_hal_core :as hc)
+  (import os_hal_types :as ht)
+
+  ;; ---------------------------------------------------------------------------
+  ;; 1. PCIe ECAM Fabric Simulator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Simulated PCIe function with 4096-byte config space, BAR sizing masks and fault injection hooks.
+  (struct SimPciDev
+    (seg i64) (bus i64) (dev i64) (fn i64) (cfg str) (bar-masks (vec i64)) (bar-origs (vec i64))
+    (bar-probing (vec i64)) (pcie-off i64) (flr-cap bool) (tp-polls i64)
+    (move-bar-on-reset bool) (moved-bar0 i64) (ignores-bme bool) (relaxed-ordering bool)
+    (reset-count i64) (sec-bus i64) (sub-bus i64))
+
+  ;; Deterministic PCIe ECAM fabric keyed by packed (seg, bus, dev, fn).
+  (struct SimPciFabric (devs (map i64 SimPciDev)))
+
+  ;; Canonical fabric key for (seg, bus, dev, fn).
+  (def sim-pci-key ((seg i64) (bus i64) (dev i64) (fn i64)) -> i64
+    (fxor (fxshl (fxand seg 65535) 16)
+          (fxor (fxshl (fxand bus 255) 8)
+                (fxor (fxshl (fxand dev 31) 3) (fxand fn 7)))))
+
+  ;; Build a zeroed byte string of length n.
+  (def- zero-bytes ((n i64) (sb !strbuf)) -> str
+    (if (fx<= n 0) (strbuf-to-str sb) (zero-bytes (fx- n 1) (strbuf-push-byte! sb 0))))
+
+  ;; Return a 4096-byte zeroed PCIe config space.
+  (def sim-pci-cfg-empty () -> str
+    (zero-bytes 4096 (strbuf-new 4096)))
+
+  ;; Replace bytes starting at off in cfg with payload bytes.
+  (def- patch-bytes-loop ((cfg str) (off i64) (pay str) (i i64) (n i64) (sb !strbuf)) -> str
+    (if (fx>= i n)
+      (strbuf-to-str sb)
+      (let* ((plen (len pay))
+             (b (if (and (fx>= i off) (fx< i (fx+ off plen))) (byte pay (fx- i off)) (byte cfg i))))
+        (patch-bytes-loop cfg off pay (fx+ i 1) n (strbuf-push-byte! sb b)))))
+
+  ;; Patch payload bytes into cfg at offset off.
+  (def- patch-bytes ((cfg str) (off i64) (pay str)) -> str
+    (patch-bytes-loop cfg off pay 0 (len cfg) (strbuf-new (len cfg))))
+
+  ;; Write one byte v into cfg at off.
+  (def sim-pci-set-u8 ((cfg str) (off i64) (v i64)) -> str
+    (patch-bytes cfg off (strbuf-to-str (strbuf-push-byte! (strbuf-new 1) (fxand v 255)))))
+
+  ;; Write u16 little-endian v into cfg at off.
+  (def sim-pci-set-u16 ((cfg str) (off i64) (v i64)) -> str
+    (let ((sb (strbuf-push-byte! (strbuf-push-byte! (strbuf-new 2) (fxand v 255)) (fxand (fxshr v 8) 255))))
+      (patch-bytes cfg off (strbuf-to-str sb))))
+
+  ;; Write u32 little-endian v into cfg at off.
+  (def sim-pci-set-u32 ((cfg str) (off i64) (v i64)) -> str
+    (let ((sb (strbuf-push-byte!
+                (strbuf-push-byte!
+                  (strbuf-push-byte!
+                    (strbuf-push-byte! (strbuf-new 4) (fxand v 255))
+                    (fxand (fxshr v 8) 255))
+                  (fxand (fxshr v 16) 255))
+                (fxand (fxshr v 24) 255))))
+      (patch-bytes cfg off (strbuf-to-str sb))))
+
+  ;; Read u8 from cfg at off.
+  (def sim-pci-get-u8 ((cfg str) (off i64)) -> i64 (byte cfg off))
+
+  ;; Read u16 LE from cfg at off.
+  (def sim-pci-get-u16 ((cfg str) (off i64)) -> i64
+    (fxor (byte cfg off) (fxshl (byte cfg (fx+ off 1)) 8)))
+
+  ;; Read u32 LE from cfg at off.
+  (def sim-pci-get-u32 ((cfg str) (off i64)) -> i64
+    (fxor (sim-pci-get-u16 cfg off) (fxshl (sim-pci-get-u16 cfg (fx+ off 2)) 16)))
+
+  ;; Write BAR dwords from bars vec into cfg starting at offset 0x10.
+  (def- write-bars-loop ((cfg str) (bars (vec i64)) (i i64)) -> str
+    (if (or (fx>= i (len bars)) (fx>= i 6))
+      cfg
+      (write-bars-loop (sim-pci-set-u32 cfg (fx+ 16 (fx* i 4)) (at bars i)) bars (fx+ i 1))))
+
+  ;; Construct a 4096-byte PCIe config space with standard header fields and BAR dwords.
+  (def sim-pci-make-cfg ((vendor i64) (dev-id i64) (class-code i64) (hdr-type i64)
+                         (multi-fn bool) (cmd i64) (bars (vec i64))) -> str
+    (let* ((c0 (sim-pci-cfg-empty))
+           (c1 (sim-pci-set-u16 c0 0 vendor))
+           (c2 (sim-pci-set-u16 c1 2 dev-id))
+           (c3 (sim-pci-set-u16 c2 4 cmd))
+           (c4 (sim-pci-set-u32 c3 8 (fxshl class-code 8)))
+           (c5 (sim-pci-set-u8 c4 14 (fxor (fxand hdr-type 127) (if multi-fn 128 0)))))
+      (write-bars-loop c5 bars 0)))
+
+  ;; Install a standard PCI capability at off with cap-id, next-ptr and body bytes (starting at off+2).
+  ;; Also sets Status.CAP_LIST bit if not set; sets CAP_PTR if it was 0.
+  (def sim-pci-add-cap ((cfg str) (off i64) (cap-id i64) (next-ptr i64) (body str)) -> str
+    (let* ((sts (fxor (sim-pci-get-u16 cfg 6) 16))
+           (c1 (sim-pci-set-u16 cfg 6 sts))
+           (c2 (if (fx= (sim-pci-get-u8 c1 52) 0) (sim-pci-set-u8 c1 52 off) c1))
+           (c3 (sim-pci-set-u8 c2 off cap-id))
+           (c4 (sim-pci-set-u8 c3 (fx+ off 1) next-ptr)))
+      (if (fx= (len body) 0) c4 (patch-bytes c4 (fx+ off 2) body))))
+
+  ;; Install a PCIe extended capability at off (>= 0x100) with ecap-id, ver, next-ptr and body bytes (off+4).
+  (def sim-pci-add-ecap ((cfg str) (off i64) (ecap-id i64) (ver i64) (next-ptr i64) (body str)) -> str
+    (let* ((hdr (fxor (fxand ecap-id 65535) (fxor (fxshl (fxand ver 15) 16) (fxshl (fxand next-ptr 4092) 20))))
+           (c1 (sim-pci-set-u32 cfg off hdr)))
+      (if (fx= (len body) 0) c1 (patch-bytes c1 (fx+ off 4) body))))
+
+  ;; Empty PCIe ECAM fabric.
+  (def sim-pci-fabric-empty () -> SimPciFabric
+    (make-simpcifabric (map)))
+
+  ;; Add or replace simulated PCIe device d in fabric fab.
+  (def sim-pci-add-dev ((fab SimPciFabric) (d SimPciDev)) -> SimPciFabric
+    (let ((k (sim-pci-key (simpcidev-seg d) (simpcidev-bus d) (simpcidev-dev d) (simpcidev-fn d))))
+      (make-simpcifabric (put (simpcifabric-devs fab) k d))))
+
+  ;; Look up simulated device by fabric key.
+  (def sim-pci-get-dev ((fab SimPciFabric) (key i64)) -> (res/Option SimPciDev)
+    (if (has (simpcifabric-devs fab) key) (res/Some (get (simpcifabric-devs fab) key)) (res/None)))
+
+  ;; Read width (1, 2, 4) bytes from config space of device key at off (0xFF..FF if absent).
+  (def sim-pci-read ((fab SimPciFabric) (key i64) (off i64) (width i64)) -> i64
+    (if (not (has (simpcifabric-devs fab) key))
+      (cond ((fx= width 1) 255) ((fx= width 2) 65535) (t 4294967295))
+      (let* ((d (get (simpcifabric-devs fab) key))
+             (cfg (simpcidev-cfg d))
+             (po (simpcidev-pcie-off d)))
+        (cond
+          ((and (fx= width 4) (fx>= off 16) (fx<= off 36) (fx= (fxand off 3) 0))
+           (let ((bi (fx/ (fx- off 16) 4)))
+             (if (and (fx< bi (len (simpcidev-bar-probing d))) (fx= (at (simpcidev-bar-probing d) bi) 1))
+               (at (simpcidev-bar-masks d) bi)
+               (sim-pci-get-u32 cfg off))))
+          ((and (fx= width 2) (fx> po 0) (fx= off (fx+ po 10)) (fx> (simpcidev-tp-polls d) 0))
+           (fxor (sim-pci-get-u16 cfg off) 32))
+          ((fx= width 1) (sim-pci-get-u8 cfg off))
+          ((fx= width 2) (sim-pci-get-u16 cfg off))
+          (t (sim-pci-get-u32 cfg off))))))
+
+  ;; Copy a 6-element BAR-probing vec replacing index idx with v.
+  (def- vec-set-i64 ((xs (vec i64)) (idx i64) (v i64)) -> (vec i64)
+    (vec (if (fx= idx 0) v (at xs 0))
+         (if (fx= idx 1) v (at xs 1))
+         (if (fx= idx 2) v (at xs 2))
+         (if (fx= idx 3) v (at xs 3))
+         (if (fx= idx 4) v (at xs 4))
+         (if (fx= idx 5) v (at xs 5))))
+
+  ;; Apply reset side-effects to one device (increment reset-count, apply moving-BAR fault if armed).
+  (def- apply-dev-reset ((d SimPciDev)) -> SimPciDev
+    (let* ((cfg1 (if (simpcidev-move-bar-on-reset d)
+                   (sim-pci-set-u32 (simpcidev-cfg d) 16 (simpcidev-moved-bar0 d))
+                   (simpcidev-cfg d)))
+           (d1 (simpcidev-with-cfg d cfg1))
+           (d2 (simpcidev-with-tp-polls d1 0)))
+      (simpcidev-with-reset-count d2 (fx+ (simpcidev-reset-count d2) 1))))
+
+  ;; Reset all downstream devices on segment seg with bus in [sec, sub] for an SBR.
+  (def- sbr-reset-loop ((devs (map i64 SimPciDev)) (ks (list i64)) (seg i64) (sec i64) (sub i64))
+      -> (map i64 SimPciDev)
+    (if (null ks)
+      devs
+      (let* ((k (car ks)) (d (get devs k)))
+        (sbr-reset-loop (if (and (fx= (simpcidev-seg d) seg)
+                                 (fx>= (simpcidev-bus d) sec) (fx<= (simpcidev-bus d) sub))
+                          (put devs k (apply-dev-reset d))
+                          devs)
+                        (cdr ks) seg sec sub))))
+
+  ;; Write width (1, 2, 4) bytes to config space of device key at off; models BAR probe, FLR and SBR.
+  (def sim-pci-write ((fab SimPciFabric) (key i64) (off i64) (width i64) (val i64)) -> SimPciFabric
+    (if (not (has (simpcifabric-devs fab) key))
+      fab
+      (let* ((d (get (simpcifabric-devs fab) key))
+             (cfg (simpcidev-cfg d))
+             (po (simpcidev-pcie-off d)))
+        (cond
+          ((and (fx= width 4) (fx>= off 16) (fx<= off 36) (fx= (fxand off 3) 0))
+           (let* ((bi (fx/ (fx- off 16) 4))
+                  (is-probe (fx= val 4294967295))
+                  (pr2 (vec-set-i64 (simpcidev-bar-probing d) bi (if is-probe 1 0)))
+                  (cfg2 (if is-probe cfg (sim-pci-set-u32 cfg off val)))
+                  (d2 (simpcidev-with-bar-probing (simpcidev-with-cfg d cfg2) pr2)))
+             (make-simpcifabric (put (simpcifabric-devs fab) key d2))))
+          ((and (fx= width 2) (fx> po 0) (fx= off (fx+ po 8)) (fx= (fxand val 32768) 32768) (simpcidev-flr-cap d))
+           (let ((d2 (apply-dev-reset d)))
+             (make-simpcifabric (put (simpcifabric-devs fab) key d2))))
+          ((and (fx= width 2) (fx= off 62))
+           (let* ((old-bctl (sim-pci-get-u16 cfg 62))
+                  (cfg2 (sim-pci-set-u16 cfg 62 val))
+                  (d2 (simpcidev-with-cfg d cfg2))
+                  (devs1 (put (simpcifabric-devs fab) key d2))
+                  (sbr-fall (and (fx= (fxand old-bctl 64) 64) (fx= (fxand val 64) 0) (fx> (simpcidev-sec-bus d) 0))))
+             (make-simpcifabric
+               (if sbr-fall
+                 (sbr-reset-loop devs1 (map-keys devs1) (simpcidev-seg d) (simpcidev-sec-bus d) (simpcidev-sub-bus d))
+                 devs1))))
+          (t
+           (let* ((cfg2 (cond ((fx= width 1) (sim-pci-set-u8 cfg off val))
+                              ((fx= width 2) (sim-pci-set-u16 cfg off val))
+                              (t (sim-pci-set-u32 cfg off val))))
+                  (d2 (simpcidev-with-cfg d cfg2)))
+             (make-simpcifabric (put (simpcifabric-devs fab) key d2))))))))
+
+  ;; True iff simulated device key will attempt DMA (either BME is set or ignores-bme fault is injected).
+  (def sim-pci-can-dma-p ((fab SimPciFabric) (key i64)) -> bool
+    (if (not (has (simpcifabric-devs fab) key))
+      nil
+      (let ((d (get (simpcifabric-devs fab) key)))
+        (or (simpcidev-ignores-bme d) (fx= (fxand (sim-pci-get-u16 (simpcidev-cfg d) 4) 4) 4)))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 2. Intel VT-d Hardware Simulator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic Intel VT-d unit model with stale IOTLB, in-flight DMA queue and fault registers.
+  (struct SimVtd
+    (drd bool) (dwd bool) (gsts i64) (pmen i64) (rtaddr i64) (irta i64) (iqa i64) (iqh i64) (iqt i64)
+    (fsts i64) (frcd-lo i64) (frcd-hi i64) (timeout-inject bool)
+    (ctx-dom (map i64 i64)) (rmrr-maps (map i64 (list (vec i64))))
+    (dom-maps (map i64 (list (vec i64)))) (iotlb-cache (map i64 (list (vec i64))))
+    (inflight-writes (list (vec i64))) (freed-frames (list (vec i64)))
+    (wait-completed i64) (fault-count i64))
+
+  ;; Construct a cold (disabled) VT-d unit with optional CAP.DRD/DWD drain support.
+  (def sim-vtd-cold ((drd bool) (dwd bool)) -> SimVtd
+    (make-simvtd drd dwd 0 2147483649 0 0 0 0 0 0 0 0 nil (map) (map) (map) (map) nil nil 0 0))
+
+  ;; Construct an inherited VT-d unit with TES=1 and optional IRES/QIES and pending IQ descriptors.
+  (def sim-vtd-inherited ((drd bool) (dwd bool) (ir-on bool) (qi-on bool) (iq-pending i64)) -> SimVtd
+    (let ((gsts (fxor 2147483648 (fxor (if ir-on 33554432 0) (if qi-on 67108864 0)))))
+      (make-simvtd drd dwd gsts 2147483649 4096 8192 12288 0 (if qi-on iq-pending 0) 0 0 0 nil
+                   (map) (map) (map) (map) nil nil 0 0)))
+
+  ;; Add an RMRR identity mapping [base, limit] for requester rid.
+  (def sim-vtd-set-rmrr ((v SimVtd) (rid i64) (base i64) (limit i64)) -> SimVtd
+    (let* ((sz (fx+ (fx- limit base) 1))
+           (cur (get-or (simvtd-rmrr-maps v) rid nil)))
+      (simvtd-with-rmrr-maps v (put (simvtd-rmrr-maps v) rid (cons (vec base base sz 3) cur)))))
+
+  ;; Remove all RMRR identity mappings for requester rid.
+  (def sim-vtd-remove-rmrr ((v SimVtd) (rid i64)) -> SimVtd
+    (simvtd-with-rmrr-maps v (put (simvtd-rmrr-maps v) rid nil)))
+
+  ;; Program context entry for rid -> dom-id (0 means blocking/abort).
+  (def sim-vtd-set-context ((v SimVtd) (rid i64) (dom-id i64)) -> SimVtd
+    (simvtd-with-ctx-dom v (put (simvtd-ctx-dom v) rid dom-id)))
+
+  ;; Map [iova, iova+len) -> [phys, phys+len) with perm in VT-d domain dom-id (also populates IOTLB cache).
+  (def sim-vtd-map-page ((v SimVtd) (dom-id i64) (iova i64) (phys i64) (len i64) (perm i64)) -> SimVtd
+    (let* ((ent (vec iova phys len perm))
+           (dm (put (simvtd-dom-maps v) dom-id (cons ent (get-or (simvtd-dom-maps v) dom-id nil))))
+           (tlb (put (simvtd-iotlb-cache v) dom-id (cons ent (get-or (simvtd-iotlb-cache v) dom-id nil)))))
+      (simvtd-with-iotlb-cache (simvtd-with-dom-maps v dm) tlb)))
+
+  ;; Remove mapping (iova, len) from list of entries.
+  (def- drop-ent ((es (list (vec i64))) (iova i64) (len i64)) -> (list (vec i64))
+    (cond
+      ((null es) nil)
+      ((and (fx= (at (car es) 0) iova) (fx= (at (car es) 2) len)) (cdr es))
+      (t (cons (car es) (drop-ent (cdr es) iova len)))))
+
+  ;; Unmap [iova, iova+len) from domain dom-id page tables while leaving stale IOTLB cache intact.
+  (def sim-vtd-unmap-page ((v SimVtd) (dom-id i64) (iova i64) (len i64)) -> SimVtd
+    (let ((dm (put (simvtd-dom-maps v) dom-id (drop-ent (get-or (simvtd-dom-maps v) dom-id nil) iova len))))
+      (simvtd-with-dom-maps v dm)))
+
+  ;; Apply a VT-d GCMD write, updating GSTS status bits accordingly.
+  (def sim-vtd-gcmd ((v SimVtd) (cmd i64)) -> SimVtd
+    (let* ((old (simvtd-gsts v))
+           (new-te (fxand cmd 2147483648))
+           (new-qie (fxand cmd 67108864))
+           (new-ire (fxand cmd 33554432))
+           (new-cfi (fxand cmd 8388608))
+           (rtps (if (fx= (fxand cmd 1073741824) 1073741824) 1073741824 (fxand old 1073741824)))
+           (irtps (if (fx= (fxand cmd 16777216) 16777216) 16777216 (fxand old 16777216)))
+           (gsts2 (fxor new-te (fxor new-qie (fxor new-ire (fxor new-cfi (fxor rtps irtps)))))))
+      (simvtd-with-gsts v gsts2)))
+
+  ;; Clear PMEN.EPM and PMEN.PRS on VT-d unit.
+  (def sim-vtd-disable-pmen ((v SimVtd)) -> SimVtd
+    (simvtd-with-pmen v 0))
+
+  ;; Drain pending invalidation queue descriptors (IQH = IQT).
+  (def sim-vtd-drain-iq ((v SimVtd)) -> SimVtd
+    (simvtd-with-iqh v (simvtd-iqt v)))
+
+  ;; Execute a VT-d QI invalidation descriptor: flushes stale IOTLB entries and drains in-flight writes
+  ;; when CAP.DRD && CAP.DWD are advertised and both drain bits are requested.
+  (def sim-vtd-qi-inv ((v SimVtd) (inv-kind i64) (gran i64) (dom-id i64) (drd bool) (dwd bool)) -> SimVtd
+    (let* ((v1 (if (fx= inv-kind 2)
+                 (if (fx= gran 1)
+                   (simvtd-with-iotlb-cache v (map))
+                   (simvtd-with-iotlb-cache v (put (simvtd-iotlb-cache v) dom-id nil)))
+                 v))
+           (drained (and (fx= inv-kind 2) drd dwd (simvtd-drd v1) (simvtd-dwd v1))))
+      (if drained (simvtd-with-inflight-writes v1 nil) v1)))
+
+  ;; Execute a VT-d QI wait descriptor; returns (v' . ok-p) where ok-p is nil on injected timeout.
+  (def sim-vtd-qi-wait ((v SimVtd)) -> (pair SimVtd bool)
+    (if (simvtd-timeout-inject v)
+      (cons v nil)
+      (cons (simvtd-with-wait-completed v (fx+ (simvtd-wait-completed v) 1)) t)))
+
+  ;; Translate addr in entry list es requiring perm bit (1=read, 2=write); returns -1 if unmapped.
+  (def- xlate-entries ((es (list (vec i64))) (addr i64) (need-perm i64)) -> i64
+    (if (null es)
+      -1
+      (let* ((e (car es)) (b (at e 0)) (p (at e 1)) (l (at e 2)) (pm (at e 3)))
+        (if (and (fx>= addr b) (fx< addr (fx+ b l)) (fx= (fxand pm need-perm) need-perm))
+          (fx+ p (fx- addr b))
+          (xlate-entries (cdr es) addr need-perm)))))
+
+  ;; Probe VT-d DMA translation for (rid, iova, is-write); records fault in FRCD on block (-1).
+  (def sim-vtd-dma-probe ((v SimVtd) (rid i64) (iova i64) (is-write bool)) -> (pair SimVtd i64)
+    (if (fx= (fxand (simvtd-gsts v) 2147483648) 0)
+      (cons v iova)
+      (let* ((need (if is-write 2 1))
+             (dom (get-or (simvtd-ctx-dom v) rid 0))
+             (pa-tlb (if (fx> dom 0) (xlate-entries (get-or (simvtd-iotlb-cache v) dom nil) iova need) -1))
+             (pa-pt (if (and (fx< pa-tlb 0) (fx> dom 0))
+                      (xlate-entries (get-or (simvtd-dom-maps v) dom nil) iova need)
+                      pa-tlb))
+             (pa (if (fx< pa-pt 0)
+                   (xlate-entries (get-or (simvtd-rmrr-maps v) rid nil) iova need)
+                   pa-pt)))
+        (if (fx>= pa 0)
+          (cons v pa)
+          (let* ((frcd-lo (fx- iova (fxand iova 4095)))
+                 (frcd-hi (fxor 2147483648 (fxor (if is-write 0 1073741824) (fxor (fxshl 6 16) (fxand rid 65535)))))
+                 (v2 (simvtd-with-fault-count
+                       (simvtd-with-frcd-hi (simvtd-with-frcd-lo (simvtd-with-fsts v 2) frcd-lo) frcd-hi)
+                       (fx+ (simvtd-fault-count v) 1))))
+            (cons v2 -1))))))
+
+  ;; Queue an in-flight DMA write translated under the current IOTLB/page tables (models a rogue device
+  ;; that ignores BME and sets Relaxed Ordering before invalidation).
+  (def sim-vtd-queue-inflight-dma ((v SimVtd) (rid i64) (iova i64) (is-write bool)) -> SimVtd
+    (let* ((pr (sim-vtd-dma-probe v rid iova is-write))
+           (v1 (car pr)) (pa (cdr pr)))
+      (if (fx< pa 0)
+        v1
+        (simvtd-with-inflight-writes v1 (cons (vec pa 4096 rid) (simvtd-inflight-writes v1))))))
+
+  ;; Record that physical frame range [phys, phys+len) has been freed/reused by the OS allocator.
+  (def sim-vtd-mark-frame-freed ((v SimVtd) (phys i64) (len i64)) -> SimVtd
+    (simvtd-with-freed-frames v (cons (vec phys len) (simvtd-freed-frames v))))
+
+  ;; True iff physical write [pa, pa+len) hits any range in freed.
+  (def- hits-freed-p ((pa i64) (len i64) (freed (list (vec i64)))) -> bool
+    (if (null freed)
+      nil
+      (let* ((f (car freed)) (fb (at f 0)) (fl (at f 1)))
+        (if (and (fx< pa (fx+ fb fl)) (fx< fb (fx+ pa len))) t (hits-freed-p pa len (cdr freed))))))
+
+  ;; Check whether any pending in-flight write hits a freed frame.
+  (def- inflight-safe-p ((ws (list (vec i64))) (freed (list (vec i64)))) -> bool
+    (cond
+      ((null ws) t)
+      ((hits-freed-p (at (car ws) 0) (at (car ws) 1) freed) nil)
+      (t (inflight-safe-p (cdr ws) freed))))
+
+  ;; Deliver all remaining in-flight DMA writes; returns (v' . t) iff ZERO writes hit a freed/reused frame.
+  (def sim-vtd-deliver-inflight ((v SimVtd)) -> (pair SimVtd bool)
+    (let ((safe (inflight-safe-p (simvtd-inflight-writes v) (simvtd-freed-frames v))))
+      (cons (simvtd-with-inflight-writes v nil) safe)))
+
+  ;; ---------------------------------------------------------------------------
+  ;; 3. Arm SMMUv3 Hardware Simulator
+  ;; ---------------------------------------------------------------------------
+
+  ;; Deterministic Arm SMMUv3 unit model with GBPA.UPDATE handshake, CR0ACK, CMDQ/EVENTQ, GERROR and Stage-2.
+  (struct SimSmmu
+    (sidsize i64) (cr0 i64) (cr0ack i64) (cr1 i64) (cr2 i64) (gbpa i64) (gerror i64) (gerrorn i64)
+    (strtab-base i64) (strtab-cfg i64) (cmdq-base i64) (cmdq-prod i64) (cmdq-cons i64)
+    (eventq-base i64) (eventq-prod i64) (eventq-cons i64)
+    (sync-qualified bool) (timeout-inject bool)
+    (ste-vmid (map i64 i64)) (s2-maps (map i64 (list (vec i64)))) (tlb-cache (map i64 (list (vec i64))))
+    (inflight-writes (list (vec i64))) (freed-frames (list (vec i64)))
+    (events (list (vec i64))) (sync-count i64))
+
+  ;; Construct a cold (disabled) Arm SMMUv3 unit.
+  (def sim-smmu-cold ((sidsize i64) (sync-qualified bool)) -> SimSmmu
+    (make-simsmmu sidsize 0 0 0 0 0 0 0 0 0 0 0 0 0 0 0 sync-qualified nil
+                  (map) (map) (map) nil nil nil 0))
+
+  ;; Construct an inherited Arm SMMUv3 unit with SMMUEN=1 and GBPA.ABORT=0.
+  (def sim-smmu-inherited ((sidsize i64) (sync-qualified bool)) -> SimSmmu
+    (make-simsmmu sidsize 1 1 0 0 0 0 0 4096 sidsize 8192 0 0 12288 0 0 sync-qualified nil
+                  (map) (map) (map) nil nil nil 0))
+
+  ;; Write GBPA with UPDATE handshake: latches ABORT bit and clears UPDATE (bit 31).
+  (def sim-smmu-write-gbpa ((s SimSmmu) (val i64)) -> SimSmmu
+    (simsmmu-with-gbpa s (fxand val 2147483647)))
+
+  ;; Write CR0 and acknowledge in CR0ACK.
+  (def sim-smmu-write-cr0 ((s SimSmmu) (val i64)) -> SimSmmu
+    (simsmmu-with-cr0ack (simsmmu-with-cr0 s val) val))
+
+  ;; Program CR1, CR2, CMDQ_BASE, EVENTQ_BASE and zero PROD/CONS indices.
+  (def sim-smmu-program-queues ((s SimSmmu) (cr1 i64) (cr2 i64) (cmdq-base i64) (eventq-base i64)) -> SimSmmu
+    (simsmmu-with-eventq-cons
+      (simsmmu-with-eventq-prod
+        (simsmmu-with-eventq-base
+          (simsmmu-with-cmdq-cons
+            (simsmmu-with-cmdq-prod
+              (simsmmu-with-cmdq-base (simsmmu-with-cr2 (simsmmu-with-cr1 s cr1) cr2) cmdq-base)
+              0)
+            0)
+          eventq-base)
+        0)
+      0))
+
+  ;; Program STRTAB_BASE and STRTAB_BASE_CFG.
+  (def sim-smmu-program-strtab ((s SimSmmu) (base i64) (cfg i64)) -> SimSmmu
+    (simsmmu-with-strtab-cfg (simsmmu-with-strtab-base s base) cfg))
+
+  ;; Program Stage-2 STE for stream ID sid -> vmid (0 = abort STE).
+  (def sim-smmu-set-ste ((s SimSmmu) (sid i64) (vmid i64)) -> SimSmmu
+    (simsmmu-with-ste-vmid s (put (simsmmu-ste-vmid s) sid vmid)))
+
+  ;; Map Stage-2 IPA [ipa, ipa+len) -> [pa, pa+len) with perm in VMID vmid (populates TLB cache).
+  (def sim-smmu-map-s2 ((s SimSmmu) (vmid i64) (ipa i64) (pa i64) (len i64) (perm i64)) -> SimSmmu
+    (let* ((ent (vec ipa pa len perm))
+           (m2 (put (simsmmu-s2-maps s) vmid (cons ent (get-or (simsmmu-s2-maps s) vmid nil))))
+           (tlb (put (simsmmu-tlb-cache s) vmid (cons ent (get-or (simsmmu-tlb-cache s) vmid nil)))))
+      (simsmmu-with-tlb-cache (simsmmu-with-s2-maps s m2) tlb)))
+
+  ;; Unmap Stage-2 IPA [ipa, ipa+len) from vmid page tables while leaving stale TLB cache intact.
+  (def sim-smmu-unmap-s2 ((s SimSmmu) (vmid i64) (ipa i64) (len i64)) -> SimSmmu
+    (let ((m2 (put (simsmmu-s2-maps s) vmid (drop-ent (get-or (simsmmu-s2-maps s) vmid nil) ipa len))))
+      (simsmmu-with-s2-maps s m2)))
+
+  ;; Execute an SMMUv3 command queue opcode (CFGI_ALL, CFGI_STE, TLBI_NSNH_ALL, TLBI_EL2_ALL,
+  ;; TLBI_S12_VMALL, TLBI_S2_IPA).
+  (def sim-smmu-cmd ((s SimSmmu) (opcode i64) (sid i64) (vmid i64) (ipa i64)) -> SimSmmu
+    (let ((s1 (simsmmu-with-cmdq-prod s (fx+ (simsmmu-cmdq-prod s) 1))))
+      (cond
+        ((or (fx= opcode 48) (fx= opcode 32)) (simsmmu-with-tlb-cache s1 (map)))
+        ((or (fx= opcode 40) (fx= opcode 42))
+         (simsmmu-with-tlb-cache s1 (put (simsmmu-tlb-cache s1) vmid nil)))
+        (t s1))))
+
+  ;; Execute SMMUv3 CMD_SYNC: advances CMDQ_CONS, drains in-flight writes when sync-qualified, or fails on timeout.
+  (def sim-smmu-sync ((s SimSmmu)) -> (pair SimSmmu bool)
+    (if (simsmmu-timeout-inject s)
+      (cons s nil)
+      (let* ((s1 (simsmmu-with-sync-count
+                   (simsmmu-with-cmdq-cons s (simsmmu-cmdq-prod s))
+                   (fx+ (simsmmu-sync-count s) 1)))
+             (s2 (if (simsmmu-sync-qualified s1) (simsmmu-with-inflight-writes s1 nil) s1)))
+        (cons s2 t))))
+
+  ;; Probe Arm SMMUv3 DMA translation for (sid, ipa, is-write); honors GBPA.ABORT when SMMUEN=0,
+  ;; checks stale TLB then Stage-2 page tables when SMMUEN=1, and logs Event Queue entry on fault.
+  (def sim-smmu-dma-probe ((s SimSmmu) (sid i64) (ipa i64) (is-write bool)) -> (pair SimSmmu i64)
+    (if (fx= (fxand (simsmmu-cr0 s) 1) 0)
+      (if (fx= (fxand (simsmmu-gbpa s) 1048576) 1048576) (cons s -1) (cons s ipa))
+      (let* ((need (if is-write 2 1))
+             (vmid (get-or (simsmmu-ste-vmid s) sid 0))
+             (pa-tlb (if (fx> vmid 0) (xlate-entries (get-or (simsmmu-tlb-cache s) vmid nil) ipa need) -1))
+             (pa (if (and (fx< pa-tlb 0) (fx> vmid 0))
+                   (xlate-entries (get-or (simsmmu-s2-maps s) vmid nil) ipa need)
+                   pa-tlb)))
+        (if (fx>= pa 0)
+          (cons s pa)
+          (let* ((ev (vec 16 sid (fx- ipa (fxand ipa 4095))))
+                 (s2 (simsmmu-with-eventq-prod
+                       (simsmmu-with-events s (cons ev (simsmmu-events s)))
+                       (fx+ (simsmmu-eventq-prod s) 1))))
+            (cons s2 -1))))))
+
+  ;; Queue an in-flight DMA write translated under current SMMUv3 TLB/Stage-2 tables.
+  (def sim-smmu-queue-inflight-dma ((s SimSmmu) (sid i64) (ipa i64) (is-write bool)) -> SimSmmu
+    (let* ((pr (sim-smmu-dma-probe s sid ipa is-write))
+           (s1 (car pr)) (pa (cdr pr)))
+      (if (fx< pa 0)
+        s1
+        (simsmmu-with-inflight-writes s1 (cons (vec pa 4096 sid) (simsmmu-inflight-writes s1))))))
+
+  ;; Record that physical frame range [pa, pa+len) has been freed/reused by the OS allocator.
+  (def sim-smmu-mark-frame-freed ((s SimSmmu) (pa i64) (len i64)) -> SimSmmu
+    (simsmmu-with-freed-frames s (cons (vec pa len) (simsmmu-freed-frames s))))
+
+  ;; Deliver remaining SMMUv3 in-flight DMA writes; returns (s' . t) iff ZERO hit a freed/reused frame.
+  (def sim-smmu-deliver-inflight ((s SimSmmu)) -> (pair SimSmmu bool)
+    (let ((safe (inflight-safe-p (simsmmu-inflight-writes s) (simsmmu-freed-frames s))))
+      (cons (simsmmu-with-inflight-writes s nil) safe)))
+
+  ;; Inject global error bits into SMMUv3 GERROR (XORed against GERRORN).
+  (def sim-smmu-inject-gerror ((s SimSmmu) (bits i64)) -> SimSmmu
+    (simsmmu-with-gerror s (fxxor (simsmmu-gerror s) bits))))
