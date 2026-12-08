@@ -34,14 +34,16 @@
 ;;   (name kind extends description (roots ...) (sys ...) (deny ...) (artifacts ...) (syms ...) (targets ...))
 ;; kind is "base", "optional" (a variant that adds modules, such as RoT or crypto) or "board" (an exact board
 ;; selection within its base: a flash part, an architecture, a DTB or a GICv3); extends names the profile whose
-;; roots, sys, artifacts and syms this one inherits ("" for none); roots are the HAL modules of the profile, sys
-;; the other modules its closure may reach; the effective allowlist is the union of inherited and own roots and
-;; sys. deny lists modules (a trailing "*" is a prefix) that must stay at 0 B in the closure and in the linked
+;; roots, sys and artifacts this one inherits ("" for none); roots are the HAL modules of the profile, sys the
+;; other modules its closure may reach; the effective allowlist is the union of inherited and own roots and sys.
+;; deny lists modules (a trailing "*" is a prefix) that must stay at 0 B in the closure and in the linked
 ;; artifacts; only board rows inherit it, and it never overlaps the allowlist. artifacts are non-module files the
 ;; profile ships (host bridges). syms are linked-symbol rules on the profile's artifacts: "-glob" forbids every
-;; matching module/name symbol (also inside allowed modules), "+glob" requires one once its module is on disk.
-;; targets are "native" and, for wasm32 profiles, "wasm32-web". Whether a module or artifact exists yet is not a
-;; manifest property: hal-pending below records it. build_hal.aln reads this table from this file.
+;; matching module/name symbol (also inside allowed modules), "+glob" requires one once its module is on disk;
+;; board and optional rows inherit syms, while another base profile defines its own (so T1 does not inherit T0's
+;; read-only flash bans). targets are "native" and, for wasm32 profiles, "wasm32-web". Whether a module or
+;; artifact exists yet is not a manifest property: hal-pending below records it. build_hal.aln reads this table
+;; from this file.
 (def- hal-profiles () -> (list any)
   '(("T0" "base" "" "embedded-min"
      ("os_dev_access" "os_hal_leaf" "os_hal_core" "os_hal_uart" "os_hal_gpio" "os_time" "os_power" "os_hal_flash_ro"
@@ -78,7 +80,9 @@
      ("os_rng" "os_time_auth" "os_hal_acpi" "os_hal_pci" "os_hal_iommu" "os_hal_nvme" "os_hal_xhci" "os_hal_hid"
       "os_hal_inputd" "os_hal_sensor" "os_hal_stage1" "os_hal_sim_*" "crypto*" "acr_tls*" "browser/*" "db/*" "touch/*"
       "web/*")
-     () () ("native"))
+     ()
+     ("+os_hal_core/hal-drive" "+os_hal_types/bus-op-valid-p" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*")
+     ("native"))
     ("T1-x64-nor" "board" "T1" "T1 on x86-64 with SPI-NOR, no DTB, no GIC" ("os_hal_spinor") ()
      ("os_hal_spinand" "os_hal_psci" "os_hal_fdt" "os_hal_gic") () () ("native"))
     ("T1-x64-nand" "board" "T1" "T1 on x86-64 with SPI-NAND, no DTB, no GIC" ("os_hal_spinand") ()
@@ -136,7 +140,9 @@
      ("os_hal_xhci" "os_hal_hid" "os_hal_inputd" "os_hal_sensor")
      ()
      ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv" "os_hal_sim_*" "db/*" "touch/*" "mvc/*")
-     () () ("native"))
+     ()
+     ("+os_hal_core/hal-install" "-*stage1-scrub-and-enter*" "-*tpm-retire-buffers*")
+     ("native"))
     ("T3-HW-RoT" "optional" "T3-HW" "T3-HW on boards with a TPM or OTP"
      ("os_hal_tpm" "os_hal_otp" "os_hal_rot_drv")
      ()
@@ -159,7 +165,7 @@
     ("os_dev" "ahal-1" 800 ("result" "os_sys"))
     ("os_hal_types" "ahal-2a" 400 ("result"))
     ("os_hal_leaf" "ahal-2a" 700 ("result" "os_hal_types"))
-    ("os_hal_core" "ahal-2a" 1300 ("result" "os_sys" "os_dev_access" "os_hal_types"))
+    ("os_hal_core" "ahal-2a" 1400 ("result" "os_sys" "os_dev_access" "os_hal_types"))
     ("os_hal_stage1" "ahal-8" 500 ("result" "os_hal_leaf" "os_hal_tpm"))
     ("os_hal_uart" "ahal-3" 600 ("result" "os_hal_core"))
     ("os_hal_gpio" "ahal-3" 600 ("result" "os_hal_core"))
@@ -276,6 +282,21 @@
     (cond ((null r) nil)
           ((equal (at-l r 1) "board") (union (at-l r 6) (eff-deny (at-l r 2) ps)))
           (t (at-l r 6)))))
+
+;; Effective symbol rules of profile name: inherited by board and optional rows, not by another base profile.
+(def- eff-syms ((name str) (ps (list any)) (n i64)) -> (list any)
+  (let ((r (profile-row name ps)))
+    (if (or (null r) (fx> n 8)) nil
+      (union (if (or (equal (at-l r 2) "") (equal (at-l r 1) "base")) nil (eff-syms (at-l r 2) ps (fx+ n 1)))
+             (at-l r 8)))))
+
+;; True iff no symbol rule in xs is a flash erase, program or write ban.
+(def- no-flash-ban-p ((xs (list any))) -> bool
+  (cond ((null xs) t)
+        ((and (s/starts-with (car xs) "-")
+              (or (s/contains (car xs) "erase") (s/contains (car xs) "program") (s/contains (car xs) "flash-write")))
+         nil)
+        (t (no-flash-ban-p (cdr xs)))))
 
 ;; Element i of list xs.
 (def- at-l ((xs (list any)) (i i64)) -> any
@@ -400,7 +421,19 @@
                   (ck "RoT variant of T1-TLS" (and (mem "os_time_auth" (eff-roots "T1-TLS-RoT" ps 0)) (mem "os_hal_tpm" (eff-roots "T1-TLS-RoT" ps 0))))
                   (ck "T3-Wasm ships the host bridge" (mem "examples/alien_os/web_hal_bridge.mjs" (at-l (profile-row "T3-Wasm" ps) 7)))
                   (ck "T3-Wasm targets wasm32-web" (mem "wasm32-web" (at-l (profile-row "T3-Wasm" ps) 9)))
-                  (ck "T0 forbids flash erase symbols" (mem "-*flash-erase*" (at-l (profile-row "T0" ps) 8)))
+                  (ck "T0 forbids flash erase symbols" (and (mem "-*flash-erase*" (eff-syms "T0" ps 0))
+                                                            (mem "-*flash-erase*" (eff-syms "T0-x64-nor" ps 0))
+                                                            (mem "-*flash-program*" (eff-syms "T0-a64-nand" ps 0))))
+                  (ck "T1 has no flash erase or program ban"
+                      (and (no-flash-ban-p (eff-syms "T1" ps 0)) (no-flash-ban-p (eff-syms "T1-x64-nor" ps 0))
+                           (no-flash-ban-p (eff-syms "T1-a64-dt-gicv3-nand" ps 0)) (no-flash-ban-p (eff-syms "T1-Enc" ps 0))
+                           (no-flash-ban-p (eff-syms "T1-TLS" ps 0)) (no-flash-ban-p (eff-syms "T1-RoT" ps 0))
+                           (no-flash-ban-p (eff-syms "T1-TLS-RoT" ps 0))
+                           (mem "-*stage1-scrub-and-enter*" (eff-syms "T1" ps 0))
+                           (mem "+os_hal_core/hal-drive" (eff-syms "T1-x64-nor" ps 0))))
+                  (ck "T3-HW keeps stage1 ban and core symbol"
+                      (and (mem "+os_hal_core/hal-install" (eff-syms "T3-HW-RoT" ps 0))
+                           (mem "-*stage1-scrub-and-enter*" (eff-syms "T3-HW" ps 0))))
                   (ck "pending rows are module rows or paths" (pending-shape (hal-pending) rows))))))
 
 ;; True iff every pending entry names a module row or a repository path, with an owning track.
@@ -646,7 +679,9 @@
           (ck "build_hal wasm or skip" (or (s/contains out "[SIZE] T3-Wasm wasm32-web probe") (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")))
           (ck "build_hal wasm audit" (or (s/contains out "[SYMS] T3-Wasm wasm32-web probe") (s/contains out "[SKIP] T3-Wasm wasm32-web: toolchain")))
           (ck "build_hal native-only profiles skip wasm" (s/contains out "[SKIP] T0 wasm32-web: not a wasm32-web profile"))
-          (ck "build_hal symbol rules" (s/contains out "[SYMS] T0 native probe"))
+          (ck "build_hal symbol rules" (and (s/contains out "[SYMS] T0 native probe")
+                                            (s/contains out "[SYMS] T1 native probe")
+                                            (s/contains out "symbol rules: 4 violations: 0")))
           (ck "build_hal bridge artifact" (or (s/contains out "[SKIP] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs pending")
                                              (s/contains out "[ARTIFACT] T3-Wasm artifact examples/alien_os/web_hal_bridge.mjs present")))
           (ck "build_hal pending skips" (s/contains out "[SKIP] BOOT-STAGE1"))
