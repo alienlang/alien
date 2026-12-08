@@ -185,7 +185,7 @@
 (def xa-rec-tparam-p (low tpctx)
   (and (not (null tpctx))
     (or (and (not (null (nth 2 tpctx))) (not (null (xa-sb-has-p low (nth 2 tpctx)))))
-      (and (nth 3 tpctx) (xa-all-tparams-has-p low (nth 0 tpctx) (nth 1 tpctx))))))
+      (and (nth 3 tpctx) (xa-all-tparams-type-p low (nth 0 tpctx) (nth 1 tpctx))))))
 
 ;; Canonical form of a type symbol: lowercased, a type parameter erased to `any`.
 (def xa-rec-canon-sym (x tpctx)

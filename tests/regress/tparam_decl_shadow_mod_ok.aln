@@ -1,0 +1,16 @@
+;; regress: modes=o1,o2,gc64k,eval
+;; An imported module's generic header parameter `a` never captures the importer's own struct A: A's constructor and
+;; accessor type-check as the struct, and the module's Option still instantiates at A.
+(module gm
+  (export Option None Some opt-or)
+  (data (Option a) (None) (Some (val a)))
+  (def (opt-or a) ((o (Option a)) (d a)) -> a (match o ((None) d) ((Some v) v))))
+(import gm)
+(struct A ((x i64)))
+
+;; Reads the payload of an optional A, or 0.
+(def get-a ((o (Option A))) -> i64 (match o ((None) 0) ((Some v) (A-x v))))
+
+;; Builds A values directly and through the module's generic Option.
+(def main () -> i64
+  (+ (A-x (opt-or (Some (make-A 3)) (make-A 0))) (get-a (Some (make-A 4))) (get-a (None))))

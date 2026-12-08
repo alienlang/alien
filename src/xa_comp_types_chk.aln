@@ -1203,7 +1203,7 @@
          (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0
            (put acc fn (vec (xa-list-len rawps) rawps nil nil nil t))))
         ((and (not (null alltp))
-              (not (null (car (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp nil 0)))))
+              (not (null (car (xa-gtyp-fresh-tmap-loop (list rawps rawret) alltp nil 0 st0)))))
          (xa-gtyp-build-mono (cdr ks) gidx tpidx efidx alltp st0 acc))
         (t
          (let* ((iptypes (xa-gtyp-raw-list rawps nil st0 nil))

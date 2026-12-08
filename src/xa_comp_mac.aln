@@ -1707,6 +1707,18 @@
      (let ((hit (xa-avl-get "__all_tparams" stbl)))
        (if (null hit) nil (not (null (xa-sb-has-p low (cdr hit)))))))))
 
+;; Tests whether a lowercase name is a struct, ADT or newtype the unit declares with no type parameters, so a bare
+;; mention of it in a type position is that declared type.
+(def xa-tparam-shadowed-p (low stbl isstypes)
+  (let ((td (xa-lookup-tdecl-info low stbl isstypes)))
+    (and (not (null td)) (equal (nth 1 td) 0))))
+
+;; `xa-all-tparams-has-p` for a type-name position: a generic declaration's header parameter is implicitly in scope
+;; outside its own header, but never over a declared nullary type of the same name (`(struct Foo ...)` next to
+;; `(struct (Box foo) ...)` keeps `Foo` meaning the struct); callers consult the enclosing header's own scope first.
+(def xa-all-tparams-type-p (low stbl isstypes)
+  (and (xa-all-tparams-has-p low stbl isstypes) (null (xa-tparam-shadowed-p low stbl isstypes))))
+
 ;; Pushes type arguments onto an explicit validation worklist tagged with `intarg` context.
 (def xa-push-targs-tag (xs tag stk)
   (if (null xs)
@@ -1780,7 +1792,7 @@
                 (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict)))
              ((and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
               (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
-             ((and allow_alltp (xa-all-tparams-has-p s stbl isstypes))
+             ((and allow_alltp (xa-all-tparams-type-p s stbl isstypes))
               (xa-is-type-expr-loop rem stbl isstypes tpset allow_alltp strict))
              (t
               (let ((td (xa-lookup-tdecl-info s stbl isstypes)))
@@ -1917,7 +1929,7 @@
                  (error (cat "Type error: invalid type argument " s)))
                 (t (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))))
              ((or (and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
-                (and allow_alltp (xa-all-tparams-has-p s stbl isstypes)))
+                (and allow_alltp (xa-all-tparams-type-p s stbl isstypes)))
               (xa-norm-type-validate-core rem stbl isstypes tpset allow_alltp partial pending))
              (t
               (let ((td (xa-lookup-tdecl-info s stbl isstypes)))
@@ -2141,6 +2153,11 @@
   (let ((_d (xa-sym-chk-union-dups ms)))
     (xa-norm-or-members ms stbl isstypes tpset allow_alltp (cons nil nil))))
 
+;; Tests whether a raw type is a bare symbol naming one of the enclosing header's own type parameters, which a
+;; same-named newtype must not capture inside that header's scope.
+(def xa-norm-own-tparam-p (typ tpset)
+  (and (symbolp typ) (not (null typ)) (not (null tpset)) (not (null (xa-sb-has-p (string-downcase (str typ)) tpset)))))
+
 ;; Normalizes a type annotation to internal representation (`0`=any, `1`=i64, or canonical string), erasing type vars.
 (def xa-norm-type-in (typ stbl isstypes tpset allow_alltp)
   (let ((resolved (or (null stbl) (xa-norm-type-validate-loop (list (cons typ nil)) stbl isstypes tpset allow_alltp))))
@@ -2149,7 +2166,7 @@
       ((or (equal typ 0) (equal typ 1)) typ)
       ((xa-nt-marker-p typ) (xa-norm-type-in (nth 1 typ) stbl isstypes tpset allow_alltp))
       ((or (xa-nt-ntu-p typ) (xa-nt-ntb-p typ)) (xa-norm-type-in (nth 1 typ) stbl isstypes tpset allow_alltp))
-      ((not (null (xa-nt-code-of-raw typ stbl))) (xa-nt-norm-code typ stbl))
+      ((and (not (null (xa-nt-code-of-raw typ stbl))) (null (xa-norm-own-tparam-p typ tpset))) (xa-nt-norm-code typ stbl))
       ((xa-bor-type-p typ) (xa-norm-type-in (xa-bor-erase typ) stbl isstypes tpset allow_alltp))
       ((not (null (xa-vecn-parse typ)))
        (let ((pr (xa-vecn-parse typ)))
@@ -2169,7 +2186,7 @@
        (let ((s (string-downcase (str typ))))
          (cond
            ((or (and (not (null tpset)) (not (null (xa-sb-has-p s tpset))))
-              (and allow_alltp (xa-all-tparams-has-p s stbl isstypes)))
+              (and allow_alltp (xa-all-tparams-type-p s stbl isstypes)))
             0)
            ;; A declared `Num` struct, ADT or alias shadows the `num` primitive, exactly as it shadows it
            ;; everywhere else a signature names it, so the declaration is consulted before the spelling.

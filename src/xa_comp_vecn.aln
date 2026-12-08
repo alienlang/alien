@@ -564,7 +564,7 @@
   (cond
     ((xa-vlin-p l) (xa-vlu-fresh-len l tmap uvmap gid))
     ((and (xa-vecn-len-rigid-p l) (not (null tmap)))
-     (let ((th (xa-avl-get (nth 1 l) tmap)))
+     (let ((th (xa-gtyp-lr-get (nth 1 l) tmap)))
        (list (if (null th) l (cdr th)) uvmap gid)))
     ((xa-vecn-len-var-p l)
      (let* ((uk (str (nth 1 l)))

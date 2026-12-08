@@ -245,7 +245,7 @@
     (let* ((rec (xae-t15-parse-record texpr))
            (fields (at rec 1))
            (rvar (at rec 2)))
-      (if (and (not (null rvar)) (not (has tpset rvar)))
+      (if (and (not (null rvar)) (not (xae-lr-tp-p tpset rvar)))
         (xae-raise (cat "Type error: row variable " rvar " is not declared in the header"))
         (xae-t15-validate-rec-fields fields smap tpset effset depth)))))
 
