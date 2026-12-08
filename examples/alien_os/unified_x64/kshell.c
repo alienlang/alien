@@ -337,6 +337,7 @@ static void dispatch(char *line) {
         u64 ms = arg(&rest, 5000);
         cmd_run(ms, arg(&rest, 1000));
     } else if (eq(cmd, "irqs")) cmd_irqs();
+    else if (eq(cmd, "gpuinput")) cmd_gpuinput();
     else if (eq(cmd, "nmi-test")) {
         print("nmi-test: entering fatal handler\n");
         __asm__ volatile("int $2" ::: "memory");
@@ -344,7 +345,7 @@ static void dispatch(char *line) {
     } else if (eq(cmd, "halt")) {
         print("halt\n");
         poweroff(0);
-    } else if (eq(cmd, "help")) print("help smp prot sched shoot spawn-elf spawn-mem run irqs nmi-test halt\n");
+    } else if (eq(cmd, "help")) print("help smp prot sched shoot spawn-elf spawn-mem run irqs gpuinput nmi-test halt\n");
     else print("error: unknown command\n");
 }
 _Noreturn void shell_loop(void) {

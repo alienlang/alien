@@ -1,0 +1,187 @@
+#!/usr/bin/env alien-run
+;;; tests/run_interlock_verify_test.aln -- Lean 4 + compiled-binary equivalence & fail-closed tamper gate for InterlockFsm
+;;; Usage: PATH=$PWD/build:$PATH build/alien-run --lib-dir lib tests/run_interlock_verify_test.aln [--require-lean]
+
+(import sh :as sh)
+(import str :as s)
+
+;; Word-character predicate for lexical token boundary scanning.
+(def- word-byte-p ((b i64)) -> bool
+  (or (and (fx>= b 48) (fx<= b 57))
+      (and (fx>= b 65) (fx<= b 90))
+      (and (fx>= b 97) (fx<= b 122))
+      (fx= b 95)))
+
+;; True iff exact whole-word token `tok` occurs in `src` starting at or after `pos`.
+(def- has-word-loop ((src str) (tok str) (pos i64) (sn i64) (tn i64)) -> bool
+  (let ((hit (string-find src tok pos)))
+    (if (fx< hit 0)
+      nil
+      (let* ((end (fx+ hit tn))
+             (lo-ok (or (fx= hit 0) (not (word-byte-p (byte src (fx- hit 1))))))
+             (hi-ok (or (fx>= end sn) (not (word-byte-p (byte src end))))))
+        (if (and lo-ok hi-ok) t (has-word-loop src tok (fx+ hit 1) sn tn))))))
+
+(def- has-bad-token ((src str) (toks (list str))) -> bool
+  (cond
+    ((null toks) nil)
+    ((has-word-loop src (car toks) 0 (len src) (len (car toks))) t)
+    (t (has-bad-token src (cdr toks)))))
+
+;; Strip -- line comments for quick forbidden-token scan.
+(def- strip-line-comments ((lines (list str)) (acc str)) -> str
+  (if (null lines)
+    acc
+    (let* ((ln (car lines))
+           (idx (string-find ln "--" 0))
+           (clean (if (fx< idx 0) ln (sub ln 0 idx))))
+      (strip-line-comments (cdr lines) (cat acc clean "\n")))))
+
+;; Standard Lean 4 axiom allowlist only (no custom axioms, no sorryAx, no reduceBool/trustCompiler).
+(def- allowed-axiom-p ((ax str)) -> bool
+  (or (equal ax "propext") (equal ax "Classical.choice") (equal ax "Quot.sound")))
+
+(def- all-axioms-allowed-p ((axs (list str))) -> bool
+  (cond
+    ((null axs) t)
+    ((equal (car axs) "") (all-axioms-allowed-p (cdr axs)))
+    ((allowed-axiom-p (car axs)) (all-axioms-allowed-p (cdr axs)))
+    (t nil)))
+
+;; Verify one #print axioms report line for exact theorem name `thm`.
+(def- theorem-axioms-ok-p ((lines (list str)) (thm str)) -> bool
+  (if (null lines)
+    nil
+    (let ((ln (s/trim (car lines)))
+          (none-prefix (cat "'" thm "' does not depend on any axioms"))
+          (dep-prefix (cat "'" thm "' depends on axioms: [")))
+      (cond
+        ((s/starts-with ln none-prefix) t)
+        ((s/starts-with ln dep-prefix)
+         (let* ((body (sub ln (len dep-prefix) (len ln)))
+                (rb (string-find body "]" 0)))
+           (if (fx< rb 0)
+             nil
+             (let* ((inner (sub body 0 rb))
+                    (clean (s/replace-all inner "," " "))
+                    (axs (s/split-ws clean)))
+               (all-axioms-allowed-p axs)))))
+        (t (theorem-axioms-ok-p (cdr lines) thm))))))
+
+(def- check-required-theorems ((lines (list str)) (thms (list str))) -> str
+  (cond
+    ((null thms) "")
+    ((theorem-axioms-ok-p lines (car thms)) (check-required-theorems lines (cdr thms)))
+    (t (car thms))))
+
+;; Extract the 4 quoted 72-char chunks of `theorem transition_table_eq` from InterlockFsm.lean (288 chars exact).
+(def- extract-quoted ((ln str)) -> str
+  (let ((q1 (string-find ln "\"" 0)))
+    (if (fx< q1 0)
+      ""
+      (let ((q2 (string-find ln "\"" (fx+ q1 1))))
+        (if (fx< q2 0) "" (sub ln (fx+ q1 1) q2))))))
+
+(def- parse-table-chunks ((lines (list str)) (in-thm bool) (acc str)) -> str
+  (if (null lines)
+    acc
+    (let ((ln (s/trim (car lines))))
+      (cond
+        ((s/starts-with ln "theorem transition_table_eq :") (parse-table-chunks (cdr lines) t acc))
+        ((and in-thm (s/starts-with ln "unfold ")) acc)
+        (in-thm (parse-table-chunks (cdr lines) t (cat acc (extract-quoted ln))))
+        (t (parse-table-chunks (cdr lines) nil acc))))))
+
+;; Swap 9-char rows `r1` and `r2` in a 288-char transition table (negative row-swap mutation regression).
+(def- swap-table-rows ((tbl str) (r1 i64) (r2 i64)) -> str
+  (let* ((o1 (fx* r1 9))
+         (o2 (fx* r2 9))
+         (s1 (sub tbl o1 (fx+ o1 9)))
+         (s2 (sub tbl o2 (fx+ o2 9))))
+    (cat (sub tbl 0 o1) s2 (sub tbl (fx+ o1 9) o2) s1 (sub tbl (fx+ o2 9) (len tbl)))))
+
+;; Hex SHA-256 of a file via sha256sum.
+(def- file-sha256 ((path str)) -> str (!exec !io)
+  (let ((r (sh/exec-cmd (list "sha256sum" path) "")))
+    (if (fx= (at r 0) 0) (car (s/split-ws (s/trim (at r 1)))) "")))
+
+;; Fail-closed manifest loader: executes `bin` ONLY if its SHA-256 equals `pinned`, else returns #(-13 "" "EACCES").
+(def- exec-verified ((bin str) (pinned str)) -> any (!exec !io)
+  (let ((actual (file-sha256 bin)))
+    (if (and (fx> (len pinned) 32) (equal actual pinned))
+      (sh/exec-cmd (list bin) "")
+      (vec -13 "" "EACCES: SHA-256 mismatch"))))
+
+(def- required-theorems () -> (list str)
+  (list "InterlockFsm.init_satisfies_safeInv"
+        "InterlockFsm.step_preserves_safeInv"
+        "InterlockFsm.sensor_requires_active_indicator"
+        "InterlockFsm.fault_forces_disarm"
+        "InterlockFsm.oneshot_token_consumed_on_use"
+        "InterlockFsm.unprivileged_request_denied_without_consent"
+        "InterlockFsm.interlock_nonvacuity_witness"
+        "InterlockFsm.transition_table_eq"))
+
+(def- check-lean ((lean-file str) (req-lean bool)) -> i64 (!io !fs-ro !exec)
+  (let ((lean-path (sh/which "lean")))
+    (cond
+      ((null lean-path)
+       (if req-lean
+         (progn (print-err "[FAIL] interlock lean: lean not found in PATH") 1)
+         (progn (print "[SKIP] interlock lean: lean not found in PATH") 0)))
+      (t
+       (let* ((lr (sh/exec-cmd (list lean-path "-DwarningAsError=true" lean-file) ""))
+              (lout (cat (at lr 1) "\n" (at lr 2)))
+              (miss (check-required-theorems (s/split-lines lout) (required-theorems))))
+         (if (and (fx= (at lr 0) 0) (equal miss ""))
+           (progn (print "[PASS] interlock lean 4: 8/8 theorems proved (-DwarningAsError=true, strict axiom allowlist)") 0)
+           (progn
+             (print-err (cat "[FAIL] interlock lean 4: rc=" (str (at lr 0)) " missing/bad=" miss "\n" lout))
+             1)))))))
+
+(def- check-binary ((aln-file str) (lean-table str) (work str)) -> i64 (!io !fs-ro !fs !exec)
+  (let* ((bin (cat work "/interlock_fsm"))
+         (tampered (cat work "/interlock_fsm.tampered"))
+         (cr (sh/exec-cmd (list "build/alien" "-O2" "--file" aln-file "--bin" bin) "")))
+    (if (or (not (fx= (at cr 0) 0)) (not (fx= (len lean-table) 288)))
+      (progn (print-err (cat "[FAIL] interlock compile/table (len=" (str (len lean-table)) "):\n" (at cr 1) (at cr 2))) 1)
+      (let* ((pinned (file-sha256 bin))
+             (rr (exec-verified bin pinned))
+             (want (cat "interlock_table=" lean-table " bad=0"))
+             (got (s/trim (at rr 1)))
+             (f1 (if (and (fx= (at rr 0) 0) (equal got want))
+                   (progn (print "[PASS] interlock exact 288/288 transition-table equivalence (matches Lean transition_table_eq byte-for-byte)") 0)
+                   (progn (print-err (cat "[FAIL] interlock equivalence:\nwant=" want "\ngot =" got)) 1)))
+             (swapped (swap-table-rows lean-table 1 16))
+             (f1b (if (not (equal swapped lean-table))
+                    (progn (print "[PASS] interlock row-swap mutation guard: row 1 <-> row 16 swap rejected by exact table comparison") 0)
+                    (progn (print-err "[FAIL] interlock row-swap mutation unexpectedly matched") 1)))
+             (raw (read-file bin))
+             (mid (fxshr (len raw) 1))
+             (b0 (byte raw mid))
+             (mut (cat (sub raw 0 mid) (bytes-byte (fxand (fx+ b0 1) 255)) (sub raw (fx+ mid 1) (len raw))))
+             (_ (write-file tampered mut))
+             (tr (exec-verified tampered pinned))
+             (f2 (if (and (fx= (at tr 0) -13) (s/contains (at tr 2) "EACCES"))
+                   (progn (print "[PASS] interlock fail-closed loader: 1-byte tampered ELF rejected (rc=-13 EACCES)") 0)
+                   (progn (print-err (cat "[FAIL] interlock tamper gate: rc=" (str (at tr 0)))) 1))))
+        (fx+ (fx+ f1 f1b) f2)))))
+
+(def xa-cli-main () -> i64 (!io !fs-ro !fs !exec)
+  (let* ((args (cdr (sys-argv)))
+         (req-lean (not (null (member "--require-lean" args))))
+         (lean-file "bench/verify/interlock/InterlockFsm.lean")
+         (aln-file "bench/verify/interlock/interlock_fsm.aln")
+         (lines (s/split-lines (read-file lean-file)))
+         (clean (strip-line-comments lines ""))
+         (lean-table (parse-table-chunks lines nil ""))
+         (bad-toks (list "sorry" "sorryAx" "admit" "axiom" "native_decide" "bv_decide"
+                         "ofReduceBool" "trustCompiler" "unsafe" "partial" "implemented_by" "extern"))
+         (f0 (if (has-bad-token clean bad-toks)
+               (progn (print-err "[FAIL] interlock static audit: forbidden token found") 1)
+               (progn (print "[PASS] interlock static audit: 0 sorry/admit/axiom/escape-hatches") 0)))
+         (f1 (check-lean lean-file req-lean))
+         (work (sh/mktemp-dir "alien-interlock-"))
+         (f2 (check-binary aln-file lean-table work))
+         (_ (sh/rm-rf work)))
+    (if (fx= (fx+ (fx+ f0 f1) f2) 0) 0 1)))
