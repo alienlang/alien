@@ -1050,6 +1050,8 @@ func xaBeX64RtFixedArity1(rtName any) any {
 		return 4
 	} else if alTruthy(xaWordRtArity3P(rtName)) {
 		return 3
+	} else if alTruthy(xaWordRtArity5P(rtName)) {
+		return 5
 	} else if ((alAt(rtName, 3) == 98) && (alAt(rtName, 4) == 95)) {
 		return xaBeX64RtFixedArityB(rtName)
 	} else {
