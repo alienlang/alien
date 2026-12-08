@@ -7,15 +7,21 @@ export class AlienWebPhysics {
     this._raf = raf || globalThis.requestAnimationFrame || ((f) => setTimeout(() => f(Date.now()), 8));
     this._cbs = new Map();
     this._pending = 0;
+    this._scheduled = false;
     this._lastTs = 0;
   }
 
   startSpring(nodeId, propKind, fmt, pos, vel, target, stiffness = 320, damping = 28, onValue = null) {
     if (!this.w.am_wasm_anim_start_spring) return 0;
     const h = this.w.am_wasm_anim_start_spring(nodeId, propKind, fmt, pos, vel, target, stiffness, damping) >>> 0;
-    if (h && onValue) {
-      this._cbs.set(`${nodeId}:${propKind}`, onValue);
-      this._schedule();
+    if (h) {
+      const slot = h & 0xFFFF;
+      if (onValue) {
+        this._cbs.set(slot, onValue);
+        this._schedule();
+      } else {
+        this._cbs.delete(slot);
+      }
     }
     return h;
   }
@@ -25,7 +31,10 @@ export class AlienWebPhysics {
   }
 
   cancel(handle) {
-    return !!this.w.am_wasm_anim_cancel?.(handle >>> 0);
+    const h = handle >>> 0;
+    const ok = !!this.w.am_wasm_anim_cancel?.(h);
+    if (ok) this._cbs.delete(h & 0xFFFF);
+    return ok;
   }
 
   activeCount() {
@@ -34,16 +43,20 @@ export class AlienWebPhysics {
 
   tick(dtUs) {
     if (!this.w.am_wasm_anim_tick) return 0;
-    const n = this.w.am_wasm_anim_tick(dtUs >>> 0) >>> 0;
+    const dt = Number.isFinite(dtUs) && dtUs > 0 ? Math.min(0xFFFFFFFF, Math.trunc(dtUs)) : 0;
+    const n = this.w.am_wasm_anim_tick(dt) >>> 0;
     if (n > 0) {
       const dv = new DataView(this.w.memory.buffer, this.w.am_wasm_anim_out_ptr() >>> 0, n * 12);
+      const batch = new Array(n);
       for (let i = 0; i < n; i++) {
         const o = i * 12;
-        const nid = dv.getUint32(o, true);
-        const pk = dv.getUint8(o + 4);
+        const slot = dv.getUint8(o + 7);
         const settled = dv.getUint8(o + 6) !== 0;
-        const val = dv.getInt32(o + 8, true);
-        const cb = this._cbs.get(`${nid}:${pk}`);
+        batch[i] = [this._cbs.get(slot), dv.getInt32(o + 8, true), settled];
+        if (settled) this._cbs.delete(slot);
+      }
+      for (let i = 0; i < n; i++) {
+        const [cb, val, settled] = batch[i];
         if (cb) cb(val, settled);
       }
     }
@@ -51,20 +64,100 @@ export class AlienWebPhysics {
   }
 
   _schedule() {
-    if (this._pending) return;
+    if (this._scheduled) return;
+    this._scheduled = true;
     const step = (ts) => {
       this._pending = 0;
-      const dtUs = this._lastTs && ts > this._lastTs
-        ? Math.max(1000, Math.min(33333, Math.round((ts - this._lastTs) * 1000)))
-        : 8333;
-      this._lastTs = ts;
-      this.tick(dtUs);
-      if (this.activeCount() > 0) {
-        this._pending = this._raf(step);
-      } else {
-        this._lastTs = 0;
+      let dtUs = 8333;
+      if (Number.isFinite(ts)) {
+        if (this._lastTs && ts > this._lastTs) {
+          dtUs = Math.max(1000, Math.min(33333, Math.round((ts - this._lastTs) * 1000)));
+        }
+        this._lastTs = ts;
+      }
+      try {
+        this.tick(dtUs);
+      } finally {
+        if (this.activeCount() > 0) {
+          try {
+            this._pending = this._raf(step);
+          } catch (e) {
+            this._scheduled = false;
+            this._lastTs = 0;
+            throw e;
+          }
+        } else {
+          this._scheduled = false;
+          this._lastTs = 0;
+        }
       }
     };
-    this._pending = this._raf(step);
+    try {
+      this._pending = this._raf(step);
+    } catch (e) {
+      this._scheduled = false;
+      throw e;
+    }
+  }
+}
+
+/* Wave 13B: Opt-in universal monotonic AMBS v2 chunk + gated direct AMBP transport. */
+export class AlienWebAmbsTransport {
+  constructor(wasmInstance, applyBufferFn) {
+    this._e = wasmInstance.exports;
+    this._apply = applyBufferFn;
+  }
+
+  _readOut() {
+    const dv = new DataView(this._e.memory.buffer, this._e.am_wasm_out_ptr(), 32);
+    return {
+      status: dv.getInt32(0, true),
+      ptr: dv.getUint32(16, true),
+      len: dv.getUint32(20, true),
+      meta0: dv.getUint32(24, true),
+      meta1: dv.getUint32(28, true),
+    };
+  }
+
+  _stage(bytes) {
+    const cap = this._e.am_wasm_buf_cap(1);
+    if (!(bytes instanceof Uint8Array) || bytes.length === 0 || bytes.length > cap) return -1;
+    new Uint8Array(this._e.memory.buffer, this._e.am_wasm_buf_ptr(1), bytes.length).set(bytes);
+    return bytes.length;
+  }
+
+  applyDirectGated(ambpBytes) {
+    const len = this._stage(ambpBytes);
+    if (len < 0) return -1;
+    const rc = this._e.am_wasm_ambs_admit_direct(len);
+    if (rc !== 0) return rc;
+    const o = this._readOut();
+    try {
+      const ok = this._apply(ambpBytes);
+      if (ok !== true && ok !== 0) return -1;
+    } catch {
+      return -1;
+    }
+    return this._e.am_wasm_ambs_commit_direct(o.meta0, o.meta1);
+  }
+
+  applyChunk(chunkBytes) {
+    const len = this._stage(chunkBytes);
+    if (len < 0) return -1;
+    const rc = this._e.am_wasm_ambs_feed(len);
+    if (rc !== 0) return rc;
+    const o = this._readOut();
+    const bp = new Uint8Array(this._e.memory.buffer, o.ptr, o.len).slice();
+    try {
+      const ok = this._apply(bp);
+      if (ok !== true && ok !== 0) {
+        this._e.am_wasm_ambs_abort();
+        return -1;
+      }
+    } catch {
+      this._e.am_wasm_ambs_abort();
+      return -1;
+    }
+    return this._e.am_wasm_ambs_commit(o.meta0, o.meta1);
   }
 }
