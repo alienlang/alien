@@ -691,7 +691,8 @@
 
 ;; Programs (label . source) that must verify: a 6-argument leaf whose first `i64-ctz` result lands in r10 at -O1 and
 ;; -O2 (its body then reads no register it has not written), with the clz/ctz chain kept live across the whole body;
-;; and the Wave-13 float builtins taken as 0-capture closures (each an h.clo.new of its static builtin closure).
+;; the Wave-13 float builtins taken as 0-capture closures (each an h.clo.new of its static builtin closure); and f64 /
+;; f32 FMA maps that -O2 vectorizes into the 128-bit packed FMA231 form `(110|125 x a b 0)`.
 (def- irvr-src-cases () -> (list (pair str str))
   (list
     (cons "i64-ctz destination in r10 (bsf + cmove pair)"
@@ -704,7 +705,15 @@
           (cat "(def app3 (f a b c) (funcall f a b c))\n(def app1 (f a) (funcall f a))\n"
                "(def main ()\n  (let ((fs (list f64-fma f32-fma f16-bits->f32 f32->f16-bits)))\n"
                "    (list (app3 (car fs) 2.0 3.0 1.0) (app3 (nth 1 fs) 0.1 10.0 -1.0)\n"
-               "          (app1 (nth 2 fs) 15360) (app1 (nth 3 fs) -0.0))))\n"))))
+               "          (app1 (nth 2 fs) 15360) (app1 (nth 3 fs) -0.0))))\n"))
+    (cons "vectorized f64-fma and f32-fma maps (packed FMA231 XMM form)"
+          (cat "(def m64 ((o !f64-vec) (a f64-vec) (b f64-vec) (i i64) (n i64)) -> !f64-vec\n"
+               "  (if (fx>= i n) o (m64 (f64-vec-set o i (f64-fma (f64-vec-ref a i) (f64-vec-ref b i) 0.5)) a b (fx+ i 1) n)))\n"
+               "(def m32 ((o !f32-vec) (a f32-vec) (i i64) (n i64)) -> !f32-vec\n"
+               "  (if (fx>= i n) o (m32 (f32-vec-set o i (f32-fma (f32-vec-ref a i) 2.0 0.25)) a (fx+ i 1) n)))\n"
+               "(def main () -> f64\n"
+               "  (f64+ (f64-vec-ref (m64 (f64-vec-make 9 0.0) (f64-vec-make 9 1.5) (f64-vec-make 9 2.0) 0 9) 8)\n"
+               "        (f32-vec-ref (m32 (f32-vec-make 9 0.0) (f32-vec-make 9 1.5) 0 9) 8)))\n"))))
 
 ;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
 (def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
