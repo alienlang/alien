@@ -587,16 +587,19 @@
         ((and (null sel) (null isopt)) nil)
         (t (cons t (xa-gtyp-mk-or (if isopt (cons "nil" sel) sel))))))))
 
-;; Narrows a local's generic type under a genuine `<Struct>-p` / `<Data>-p` test, covering nullable, closed-union, and
-;; rigid `("tp" a)` / `("tp" a "vec")` locals; `strict` requires an admissible source-level positive narrowing,
-;; `boxed` marks a tagged-vector layout (which does not narrow rigid params under `--strict-types` because `<base>-p`
-;; is a tag-and-length check), and structs with effect claims (or pids/closures/generics for rigid params) are never
-;; narrowed into.
+;; Narrows a local's generic type under a genuine `<Struct>-p` / `<Data>-p` test, covering nullable, closed-union (a
+;; fold's two-sided union included, member by member), and rigid `("tp" a)` / `("tp" a "vec")` locals; `strict`
+;; requires an admissible source-level positive narrowing, `boxed` marks a tagged-vector layout (which does not narrow
+;; rigid params under `--strict-types` because `<base>-p` is a tag-and-length check), and structs with effect claims
+;; (or pids/closures/generics for rigid params) are never narrowed into.
 (def xa-gtyp-narrow-struct-type (base cur truth strict boxed subst st0)
   (let* ((isopt (and (pairp cur) (equal (car cur) "?")))
          (inner (if isopt (nth 1 cur) cur)))
     (cond
       ((xa-gtyp-or-p inner) (xa-gtyp-narrow-or-sp base (nth 1 inner) isopt truth boxed st0))
+      ((and (pairp inner) (equal (car inner) "u"))
+       (let ((ms (xa-gtyp-u-members (list inner) nil)))
+         (if (xa-gtyp-u-unk-member-p ms) nil (xa-gtyp-narrow-or-sp base ms isopt truth boxed st0))))
       (truth
        (cond
          ((xa-gtyp-sp-member-must-p base inner) (cons t inner))
@@ -647,15 +650,58 @@
     (xa-str-in bn "pvecp" "mapp" "pairp" "functionp" "futurep")
     (xa-str-in bn "vecp" "__xa_plain_vec_p")))
 
+;; Members of the two-sided union `("u" a b)` a fold builds (`map-fold`, `pfold`), nested two-sided and closed unions
+;; flattened in order.
+(def xa-gtyp-u-members (stk acc)
+  (cond
+    ((null stk) (reverse acc))
+    ((and (pairp (car stk)) (equal (car (car stk)) "u"))
+     (xa-gtyp-u-members (cons (nth 1 (car stk)) (cons (nth 2 (car stk)) (cdr stk))) acc))
+    ((xa-gtyp-or-p (car stk)) (xa-gtyp-u-members (xa-rev-prepend (reverse (nth 1 (car stk))) (cdr stk)) acc))
+    (t (xa-gtyp-u-members (cdr stk) (cons (car stk) acc)))))
+
+;; True when a member list holds an unknown member (`any`), which would absorb a narrowed union into `any`.
+(def xa-gtyp-u-unk-member-p (ms)
+  (cond
+    ((null ms) nil)
+    ((null (car ms)) t)
+    (t (xa-gtyp-u-unk-member-p (cdr ms)))))
+
+;; Narrows a fold's two-sided union `u` through 1-arg builtin predicate `bn` member by member, as a closed union narrows
+;; (`xa-gtyp-narrow-or-pred`): a held `functionp` keeps `(fn (Port) i64)` rather than the bare `fn` that accepts every
+;; argument, and a held test no member can pass leaves the branch dead (bottom). A union with an unknown member stays
+;; as it is, so every use still checks it member by member.
+(def xa-gtyp-narrow-u-pred (bn u isopt truth st0)
+  (let ((ms (xa-gtyp-u-members (list u) nil)))
+    (cond
+      ((xa-gtyp-u-unk-member-p ms) nil)
+      ((and truth (null (xa-gtyp-or-filter-may bn ms st0 nil))) (cons t "__err__"))
+      (t (xa-gtyp-narrow-or-pred bn ms isopt truth st0)))))
+
+;; Narrows a nominal newtype local `inner` (`"nt:<n>:<rk>"` or a generic newtype term) through 1-arg builtin predicate
+;; `bn` by the runtime kind of its erased base (`xa-gtyp-member-kind-st`), as a closed union narrows a newtype member: a
+;; held test keeps the newtype, its identity and the obligations its base owes, unless no base value can pass the test,
+;; which leaves the branch dead (bottom); a failed test on `(? N)` leaves `nil` only when every base value passes it.
+(def xa-gtyp-narrow-nt-pred (bn inner isopt truth st0)
+  (let ((k (xa-gtyp-member-kind-st inner st0)))
+    (cond
+      (truth (cons t (if (xa-gtyp-pred-kind-may-p bn k) inner "__err__")))
+      ((and isopt (xa-gtyp-pred-kind-must-p bn k)) (cons t "nil"))
+      (t nil))))
+
 ;; Narrows a local variable's type `cur` when a 1-arg builtin predicate `bn` holds (`truth=t`) or fails (`truth=nil` on `(? T)`
 ;; or a closed union), refining rigid `("tp" a)` to `("tp" a kind)` under non-`pid` positive predicates (through a nullable
-;; `(? ("tp" a))` too) while keeping `pidp` closed against `(pid M)` erasure. A non-predicate builtin narrows nothing.
+;; `(? ("tp" a))` too) while keeping `pidp` closed against `(pid M)` erasure. A fold's two-sided union is filtered
+;; member by member and a newtype is read through its erased base (`xa-gtyp-narrow-u-pred`, `xa-gtyp-narrow-nt-pred`),
+;; never traded for the predicate's bare kind. A non-predicate builtin narrows nothing.
 (def xa-gtyp-narrow-pred-type (bn cur truth st0)
   (let* ((isopt (and (pairp cur) (equal (car cur) "?")))
          (inner (if isopt (nth 1 cur) cur)))
   (cond
     ((null (xa-gtyp-narrow-pred-bn-p bn)) nil)
     ((xa-gtyp-or-p inner) (xa-gtyp-narrow-or-pred bn (nth 1 inner) isopt truth st0))
+    ((and (pairp inner) (equal (car inner) "u")) (xa-gtyp-narrow-u-pred bn inner isopt truth st0))
+    ((xa-mty-nt-member-p inner st0) (xa-gtyp-narrow-nt-pred bn inner isopt truth st0))
     ((and (pairp inner) (equal (car inner) "tp"))
      (let ((rk (if truth (xa-gtyp-tp-pred-kind bn) nil)))
        (if (not (null rk)) (cons t (list "tp" (nth 1 inner) rk)) nil)))
@@ -2667,7 +2713,8 @@
       (cons (xa-gtyp-resolve-eval tk (car dyn2) nil) dyn2))))
 
 ;; Polymorphic type inference and checking for embedded stdlib container helpers (`pvec-*`, `*-get-or`,
-;; `list-head-or`, `try-parse-lisp`) when not shadowed by user code.
+;; `list-head-or`, `try-parse-lisp`) when not shadowed by user code. An element read as `any` from a container owing a
+;; negative effect obligation (a refined type parameter a generic re-check marks) is refused (`xa-gtyp-vecref-neg-chk`).
 (def xa-gtyp-eval-std-poly (hn argc args_orig arg_vals state dyn)
   (cond
     ((and (equal hn "pvec-empty") (equal argc 0))
@@ -2703,7 +2750,8 @@
             (dyn1 (cons (car dyn) (+ gid 1)))
             (dyn2 (xa-gtyp-chk-arg-pairs hn arg_vals (list pexp "i64") state dyn1))
             (rt (xa-gtyp-resolve-eval uv (car dyn2) nil)))
-       (cons (xa-gtyp-own-uv-or-nil rt gid) dyn2)))
+       (xa-gtyp-vecref-neg-chk hn (xa-gtyp-deref (nth 0 arg_vals) (car dyn)) nil state
+         (cons (xa-gtyp-own-uv-or-nil rt gid) dyn2))))
     ((and (equal hn "pvec-set") (equal argc 3))
      (let ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
        (if (equal (xa-gtyp-tp-ref-kind t0) "pvec")
@@ -2727,7 +2775,8 @@
               (if (equal tdef "nil")
                 (cons (xa-gtyp-join-nil-with ev t) dyn)
                 (xa-gtyp-join2-strict ev tdef dyn t)))
-            (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 2 arg_vals)) nil state (car dyn)))) (cons nil dyn))))
+            (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 2 arg_vals)) nil state (car dyn))))
+              (xa-gtyp-vecref-neg-chk hn tm nil state (cons nil dyn)))))
          ((and (pairp tm) (or (equal (car tm) "m") (equal (car tm) "g")) (equal (nth 1 tm) "map") (equal (xa-list-len (nth 2 tm)) 2))
           (let* ((mk0 (xa-gtyp-deref (nth 0 (nth 2 tm)) (car dyn)))
                  (mv0 (xa-gtyp-deref (nth 1 (nth 2 tm)) (car dyn)))
@@ -2742,9 +2791,10 @@
                  (mexp (list "g" "map" (list uk uv)))
                  (dyn1 (cons (car dyn) (+ gid 2)))
                  (dyn1a (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals) (nth 1 arg_vals)) (list mexp uk) state dyn1)))
-            (if (xa-gtyp-getor-elem-any-p tm uv (car dyn) (car dyn1a))
-              (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 2 arg_vals)) nil state (car dyn1a)))) (cons nil dyn1a))
-              (xa-gtyp-chk-getor-def hn (nth 2 arg_vals) uv (+ gid 1) state dyn1a)))))))
+            (xa-gtyp-vecref-neg-chk hn tm nil state
+              (if (xa-gtyp-getor-elem-any-p tm uv (car dyn) (car dyn1a))
+                (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 2 arg_vals)) nil state (car dyn1a)))) (cons nil dyn1a))
+                (xa-gtyp-chk-getor-def hn (nth 2 arg_vals) uv (+ gid 1) state dyn1a))))))))
     ((and (equal hn "vec-get-or") (equal argc 3))
      (let ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
        (if (and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "tuple"))
@@ -2764,9 +2814,10 @@
                 (vexp (list "g" "vec" (list uv)))
                 (dyn1 (cons (car dyn) (+ gid 1)))
                 (dyn1a (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals) (nth 1 arg_vals)) (list vexp "i64") state dyn1)))
-           (if (xa-gtyp-getor-elem-any-p t0 uv (car dyn) (car dyn1a))
-             (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 2 arg_vals)) nil state (car dyn1a)))) (cons nil dyn1a))
-             (xa-gtyp-chk-getor-def hn (nth 2 arg_vals) uv gid state dyn1a))))))
+           (xa-gtyp-vecref-neg-chk hn t0 nil state
+             (if (xa-gtyp-getor-elem-any-p t0 uv (car dyn) (car dyn1a))
+               (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 2 arg_vals)) nil state (car dyn1a)))) (cons nil dyn1a))
+               (xa-gtyp-chk-getor-def hn (nth 2 arg_vals) uv gid state dyn1a)))))))
     ((and (equal hn "pvec-get-or") (equal argc 3))
      (let* ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn)))
             (gid (cdr dyn))
@@ -2774,9 +2825,10 @@
             (pexp (list "g" "pvec" (list uv)))
             (dyn1 (cons (car dyn) (+ gid 1)))
             (dyn1a (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals) (nth 1 arg_vals)) (list pexp "i64") state dyn1)))
-       (if (xa-gtyp-getor-elem-any-p t0 uv (car dyn) (car dyn1a))
-         (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 2 arg_vals)) nil state (car dyn1a)))) (cons nil dyn1a))
-         (xa-gtyp-chk-getor-def hn (nth 2 arg_vals) uv gid state dyn1a))))
+       (xa-gtyp-vecref-neg-chk hn t0 nil state
+         (if (xa-gtyp-getor-elem-any-p t0 uv (car dyn) (car dyn1a))
+           (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 2 arg_vals)) nil state (car dyn1a)))) (cons nil dyn1a))
+           (xa-gtyp-chk-getor-def hn (nth 2 arg_vals) uv gid state dyn1a)))))
     ((and (equal hn "list-head-or") (equal argc 2))
      (let ((t0 (xa-gtyp-deref (nth 0 arg_vals) (car dyn))))
        (if (and (pairp t0) (equal (car t0) "g") (equal (nth 1 t0) "pair") (equal (xa-list-len (nth 2 t0)) 2))
@@ -2786,9 +2838,10 @@
                 (lexp (list "g" "list" (list uv)))
                 (dyn1 (cons (car dyn) (+ gid 1)))
                 (dyn1a (xa-gtyp-chk-arg-pairs hn (list (nth 0 arg_vals)) (list lexp) state dyn1)))
-           (if (xa-gtyp-getor-elem-any-p t0 uv (car dyn) (car dyn1a))
-             (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 1 arg_vals)) nil state (car dyn1a)))) (cons nil dyn1a))
-             (xa-gtyp-chk-getor-def hn (nth 1 arg_vals) uv gid state dyn1a))))))
+           (xa-gtyp-vecref-neg-chk hn t0 nil state
+             (if (xa-gtyp-getor-elem-any-p t0 uv (car dyn) (car dyn1a))
+               (let ((_k (xa-gtyp-neg-kept-chk hn (list (nth 1 arg_vals)) nil state (car dyn1a)))) (cons nil dyn1a))
+               (xa-gtyp-chk-getor-def hn (nth 1 arg_vals) uv gid state dyn1a)))))))
     ((and (equal hn "try-parse-lisp") (equal argc 1))
      (let ((dyn1 (xa-gtyp-chk-arg-pairs hn arg_vals (list "str") state dyn)))
        (cons "vec" dyn1)))
