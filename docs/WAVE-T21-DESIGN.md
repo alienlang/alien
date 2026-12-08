@@ -50,7 +50,7 @@ file family this wave must not edit.
 | A4 | Representation | Erased to the exact base representation by one erasure stage (`xa-nte-stage`, shared by every front end) that runs after the last nominal check and before the first representation consumer, at `-O1`, at `-O2` (before the `-O2` transforms, with the `-O2` table rebuilt) and under `--no-typecheck`; `xa-nte-assert-done` fails the build if any `nt:` code, cast or helper call survives. Struct layouts read the representation class. Acceptance gate: identical `--emit-air-l` against a hand-written twin using base types. |
 | A5 | `<n>-p` | Kept, as the **base representation test only** (never the refinement), admissible only when every other member of the argument's static type is representation-disjoint from the base (Wave-T18 admissibility). `any`, the base type, overlapping newtypes and first-class use are rejected. Under `--no-typecheck` it is the plain representation test. |
 | A6 | Type patterns, unions, equality | `(: x UserId)` follows the same admissibility (never against `any`, never against `(or UserId OrderId)`); unions over one representation are legal types. `equal` / `eq` between different known nominal identities involving a newtype are rejected. |
-| A7 | Affine and borrowed | `!N` / `&N` for newtypes over FBIP bases, rewritten after newtype collection into internal raw forms `(__xa_ntu RawNominal BaseBang)` / `(__xa_ntb RawNominal BaseAmp)`, intercepted by the nominal readers before the uniqueness readers. Casts propagate uniqueness; field accessors on `!N` / `&N` are **borrow-projecting** in borrow position; erased affine helper calls keep their FBIP owner shape. |
+| A7 | Affine and borrowed | `!N` for newtypes over FBIP bases and `&N` for newtypes over any base with a borrowed form (FBIP or plain `vec`, `map`, `record`, `strbuf`, packed vectors), rewritten after newtype collection into internal raw forms `(__xa_ntu RawNominal BaseBang)` / `(__xa_ntb RawNominal BaseAmp)`, intercepted by the nominal readers before the uniqueness readers. Casts propagate uniqueness; field accessors on `!N` / `&N` are **borrow-projecting** in borrow position; erased affine helper calls keep their FBIP owner shape. |
 | A8 | Refined newtypes | Every refined-newtype parameter, return and field carries an implicit `requires` / `ensures` obligation in both proof tools (typed Lean included); the compiler statically rejects any flow from `any` into a refined newtype, so the only way in is `make-<n>`. |
 | B1 | Why `par-let` rejects borrows | Each branch becomes a `(lambda () e)` thunk inside `(__xa_par_run (__xa_par_vec ...))`, and the affine checker rejects outer `!T` / `&T` reads inside a lambda body as captures. |
 | B2 | New rule | The internal shape is recognized; each branch is checked with the outer lambda floor from the same pre-`par-let` consumption state; branches may only read outer `!T` / `&T` values in borrow positions (including the borrow-projecting accessors); consuming, updating, storing, returning, assigning (local or global) or capturing them is rejected. Lexically nested `par-let`, `lambda`, `future`, `spawn`, `pmap-vec`, `pfold` keep today's rule. |
@@ -523,15 +523,23 @@ for the base; `equal` through `any` compares base values; a struct with newtype 
   that is not a borrow head, so a borrow of an unknown type name cannot slip past.
 - **Casts and uniqueness** (N-C4). `xa-uq-eval-call` gains arms for the casts: a `uvar` or `ufresh` operand yields a
   consumed `ufresh` of the same base, a `ubor` operand yields `ubor`, anything else `'shared`.
-- **Borrow-projecting accessors** (N-C4, O-M5). For a newtype over an FBIP base, `(<n>-<field> b)` with `b` a `&N`
-  parameter (`ubor`) or a `!N` owner (`uvar`) in a borrow position reads `b` in borrow mode and yields `(ubor Base ...)`:
-  the base value may be read, re-lent or passed to read-only builtins, and every Wave-T18 escape rule applies to it.
-  Outside a borrow position the accessor keeps consuming semantics (`buf-val` moves the vector out). This is what makes
-  `&Buf` parameters and `par-let` over a `Buf` usable.
+- **Borrow-projecting accessors** (N-C4, O-M5). For a newtype whose base has a borrowed form, `(<n>-<field> b)` (or a
+  chain of such accessors over one variable) with `b` a `&N` parameter (`ubor`) or a `!N` owner (`uvar`) in a borrow
+  position reads `b` in borrow mode and yields `(ubor Base ...)`: the base value may be read, re-lent or passed to
+  read-only builtins, and every Wave-T18 escape rule applies to it. Outside a borrow position the accessor keeps
+  consuming semantics (`buf-val` moves the vector out), so a projection of a `&N` parameter there is a borrow error.
+  This is what makes `&Buf` parameters and `par-let` over a `Buf` usable.
+- **Plain-base borrows** (Wave-T24). `&N` also applies to a non-affine newtype whose erased base `B` is a plain
+  container with a borrowed form (`xa-nt-amp-base`: `!B` is a well-formed unique type), for example
+  `(newtype Scores f64-vec)` as `(__xa_ntb Scores &f64-vec)`; `!N` there stays message 14. The borrow slot, the
+  projection rules above, `par-let`, XIF1 signature text and the proof and render views are the same as for an affine
+  base. In the XAO linker, a unit whose isolated interface names a sibling newtype gains its `t21` marker only from
+  its own phase-2 re-derivation, so a dependent's phase-2 items wait one refinement round instead of failing the
+  producer check early (`xal-xif-meta-text-or-defer`).
 - **Affine newtypes.** `make-buf : (!vec i64) -> Buf` consumes, `buf-val : Buf -> (!vec i64)` consumes in a consuming
   position, `buf-with-val` consumes both; a `Buf` may appear only where a `!` type may.
 - `__xa_ntu`, `__xa_ntb`, `__xa_ntbase`, `__xa_ntwrap`, `__xa_ntunwrap` and `__xa_newtype_meta` are internal heads.
-- `!UserId` and `&UserId` (base `i64`) are rejected (messages 14 and 15).
+- `!UserId` and `&UserId` (base `i64`) are rejected (messages 14 and 15); `!Scores` (plain `f64-vec` base) is message 14.
 
 ### 2.8 Traits, `dyn`, Effects and Claims
 
@@ -1373,7 +1381,7 @@ their base slots. Units using no Wave-T21 feature keep byte-identical XIF1 and X
 | `alien` | Section 2 | Section 3 | Section 4 | `--verify*` refuses `--no-typecheck` |
 | `alien-eval` | `xae-t21-desugar` in `tools/eval/xa_eval_modules.aln`; erased values; helpers as guarded identities; `<n>-p` as the representation test; declaration messages 1 to 9 and 16 to 17. | Accepts borrowed reads (no affine enforcement, as for `!`). | Compound-length grammar and the entry, return and non-negativity guards (`tools/eval/xa_eval_t12.aln`); the six builtins with the Section 4.6 error precedence (`tools/eval/xa_eval_builtins.aln`). | not applicable |
 | `alien-verify` | Erased untyped model; refined newtypes as implicit obligations on every parameter, return and field (O-C1); `impl` blocks and `pack-dyn` sites on a newtype over a scalar keep its own nominal receiver key; `xan-norm-struct-form` keeps reading the old macro shape. | `&` erased; `par-let` unchanged model. | Linear facts, definedness obligations, C10 (Section 4.8). | Sections 5.1 to 5.5. |
-| `alien-lean` | Untyped path erased; typed `structure <N> where val : <Base>` with obligations instead of proof fields (O-M9). | As `alien-verify`. | Section 4.8, `omega`. | Sections 5.1 to 5.5; live-generated negatives. |
+| `alien-lean` | Untyped path erased; typed `structure <N> where val : <Base>` with obligations instead of proof fields (O-M9); the typed path compares newtype values with `=` (an `i64` base) or `equal` (an `i64`, `str` or `bool` base) through their field, reads `<n>-p` on a statically known `N` as `true`, and types `(? N)` for an unrefined newtype over `i64`, `str` or `sym` as `Option N` (Wave-T24). | As `alien-verify`. | Section 4.8, `omega`. | Sections 5.1 to 5.5; live-generated negatives. |
 | `alien-opt` | `newtype` passes through; reserved and `->>` mirrors; helper calls opaque. | No change. | The builtins are pure and allocating. | not applicable |
 | `alien-render` | Section 8.2. | Section 3.5. | Compound lengths as symbolic lengths; builtins per Section 8.2. | not applicable |
 | `alien-fmt` | One line when it fits, else header and base, then field; `->>` mirror. | No change. | One line. | not applicable |
