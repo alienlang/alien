@@ -1424,17 +1424,20 @@
          (xal-xif-refine imap0 (xal-xif-context imap0 n-user (map))
            sums user-paths eff-paths hashes sizes comp-key cache-dir
            compiler-bin secret eff-src-map nw))
-       (ictx (xal-xif-with-pins (xal-xif-context imap n-user (xal-stdlib-overrides sums gmap0 (map)))
+       (sovr (xal-stdlib-overrides sums gmap0 (map)))
+       (ictx (xal-xif-with-pins (xal-xif-context imap n-user (xal-sig-stdlib-overrides 0 n-user imap gmap0 sovr))
                (xal-dbase-pins imap0 n-user)))
-       (gmap (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1))
-       (cmap2 (xal-xif-seed-impl-caps (map-keys (at ictx 2)) (at ictx 2) cmap))
+       (bind (gmap umap2 cmap1)
+         (xal-sig-override-sigs (map-keys (at ictx 2)) (at ictx 2) (at ictx 4) sovr
+           (xal-xif-seed-gmap (map-keys (at ictx 2)) (at ictx 2) gmap1) umap cmap))
+       (cmap2 (xal-xif-seed-impl-caps (map-keys (at ictx 2)) (at ictx 2) cmap1))
        (raws0 (let* ((m0 (if rt-raw (put (map) rt-x2 rt-raw) (map))))
                 (if std-raw (put m0 std-x2 std-raw) m0)))
        ;; 3. Plan user objects (retaining authenticated hit bytes) & compile misses in parallel
        (bind (user-x2s comp-jobs uhits umisses raws-map)
          (xal-plan-all-objs
            user-paths eff-paths hashes sizes sums
-           (vec compiler-bin comp-key cache-dir gmap umap cmap2 secret ictx (cons target tc-mode))
+           (vec compiler-bin comp-key cache-dir gmap umap2 cmap2 secret ictx (cons target tc-mode))
            raws0))
        (fail-if (xal-run-compile-jobs comp-jobs nw))
        (all-x2s (cons rt-x2 (if include-stdlib (cons std-x2 user-x2s) user-x2s)))
@@ -1929,3 +1932,32 @@
                  (cm (if (null st) 0 (xal-stub-cap-mask st))))
             (if (fx> cm 0) (put cmap nm cm) cmap))
           cmap)))))
+
+;; Stdlib-override set `acc` plus every XIF1 signature name that user units `i..n-1` publish over a stdlib export. A
+;; generated struct, ADT or newtype helper (`get-or` of `(newtype Get i64 or)`) overrides the stdlib function at link
+;; time like a top-level `def`, but only the `def` reaches the source scan's override set.
+(def xal-sig-stdlib-overrides ((i i64) (n i64) (imap xal-IdxVecMap) (std xal-IntMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (fx>= i n)
+    acc
+    (xal-sig-stdlib-overrides (fx+ i 1) n imap std (xal-sig-overrides-of (at (get imap i) 2) std acc))))
+
+;; One unit's signature loop of `xal-sig-stdlib-overrides`.
+(def xal-sig-overrides-of ((sigs xal-VecList) (std xal-IntMap) (acc xal-StrSet)) -> xal-StrSet
+  (if (null sigs)
+    acc
+    (let ((low (string-downcase (at (car sigs) 0))))
+      (xal-sig-overrides-of (cdr sigs) std (if (has std low) (put acc low t) acc)))))
+
+;; Gives each signature of `smap` that overrides a stdlib function without a scanned `def` (in `ovr`, not in `sovr`) its
+;; own arity and drops the stdlib's unique, capability and borrow masks, as `xal-merge-top-ord-bin` does for a `def`,
+;; so a caller's extern for such a helper is checked against the helper it links to, not the stdlib function.
+(def xal-sig-override-sigs ((names xal-StrList) (smap xal-VecMap) (ovr xal-StrSet) (sovr xal-StrSet)
+                            (gmap xal-IntMap) (umap xal-IntMap) (cmap xal-IntMap))
+  (if (null names)
+    (values gmap umap cmap)
+    (let* ((nm (car names))
+           (low (string-downcase nm)))
+      (if (and (has ovr low) (not (has sovr low)))
+        (xal-sig-override-sigs (cdr names) smap ovr sovr (put gmap nm (at (get smap nm) 1))
+          (if (has umap nm) (del umap nm) umap) (xal-t18c-del-bor (if (has cmap nm) (del cmap nm) cmap) nm))
+        (xal-sig-override-sigs (cdr names) smap ovr sovr gmap umap cmap)))))
