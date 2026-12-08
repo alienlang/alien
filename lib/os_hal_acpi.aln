@@ -187,13 +187,11 @@
 
   ;; True when [base, base + size) in space-id lies completely inside at least one permitted aperture.
   (def- range-in-apertures-p ((space-id i64) (base i64) (size i64) (aps (vec AcpiAperture)) (i i64)) -> bool
-    (if (fx>= i (len aps))
+    (if (or (fx< base 0) (fx<= size 0) (fx>= i (len aps)))
       nil
-      (let ((a (at aps i)))
-        (if (and (fx= (acpiaperture-space-id a) space-id)
-                 (fx>= base (acpiaperture-base a))
-                 (fx>= (acpiaperture-size a) size)
-                 (fx<= (fx- base (acpiaperture-base a)) (fx- (acpiaperture-size a) size)))
+      (let* ((a (at aps i)) (ab (acpiaperture-base a)) (as (acpiaperture-size a)))
+        (if (and (fx= (acpiaperture-space-id a) space-id) (fx>= ab 0) (fx> as 0)
+                 (fx>= base ab) (fx>= as size) (fx<= (fx- base ab) (fx- as size)))
           t
           (range-in-apertures-p space-id base size aps (fx+ i 1))))))
 
@@ -310,10 +308,11 @@
 
   ;; True when a validated GAS lies inside at least one permitted aperture of its address space.
   (def acpi-gas-in-apertures-p ((gas AcpiGas) (apertures (vec AcpiAperture))) -> bool
-    (let ((abytes (gas-access-bytes (acpigas-access-size gas))))
-      (if (fx= abytes 0)
+    (let ((abytes (gas-access-bytes (acpigas-access-size gas)))
+          (sp (acpigas-space-id gas)) (addr (acpigas-address gas)))
+      (if (or (fx= abytes 0) (fx<= addr 0) (and (not (fx= sp (ACPI-SPACE-MEM))) (not (fx= sp (ACPI-SPACE-IO)))))
         nil
-        (range-in-apertures-p (acpigas-space-id gas) (acpigas-address gas) abytes apertures 0))))
+        (range-in-apertures-p sp addr abytes apertures 0))))
 
   ;; Validate a GAS for its named purpose, board-qualified address/bit-mask, and permitted apertures.
   (def acpi-qualify-gas ((gas AcpiGas) (purpose i64) (expected-addr i64) (expected-mask i64)
@@ -381,6 +380,10 @@
       ((fx= kind 5) 12) ((fx= kind 9) 16) ((fx= kind 11) 76) ((fx= kind 12) 24)
       ((fx= kind 14) 16) ((fx= kind 15) 20) (t 2)))
 
+  ;; True when addr is a non-zero, 4 KiB-aligned 52-bit physical MMIO base.
+  (def- madt-mmio-ok-p ((addr i64)) -> bool
+    (and (fx> addr 0) (fx<= addr (MAX-PHYS)) (fx= (fxand addr 4095) 0)))
+
   ;; Decode one validated MADT substructure entry at buf[pos..pos+elen).
   (def- decode-madt-entry ((buf str) (pos i64) (kind i64) (elen i64)) -> (res/Result AcpiMadtEntry str)
     (cond
@@ -388,8 +391,11 @@
        (res/Ok (make-acpimadtentry kind elen (byte buf (fx+ pos 3)) 0 0 (read-u32-le buf (fx+ pos 4))
                  (byte buf (fx+ pos 2)) 0 0 0)))
       ((fx= kind 1)
-       (res/Ok (make-acpimadtentry kind elen (byte buf (fx+ pos 2)) (read-u32-le buf (fx+ pos 4))
-                 (read-u32-le buf (fx+ pos 8)) 0 0 0 0 0)))
+       (let ((addr (read-u32-le buf (fx+ pos 4))))
+         (if (not (madt-mmio-ok-p addr))
+           (res/Err "ERR_CORRUPT: acpi: invalid MADT IOAPIC address")
+           (res/Ok (make-acpimadtentry kind elen (byte buf (fx+ pos 2)) addr
+                     (read-u32-le buf (fx+ pos 8)) 0 0 0 0 0)))))
       ((fx= kind 2)
        (res/Ok (make-acpimadtentry kind elen (byte buf (fx+ pos 3)) 0 (read-u32-le buf (fx+ pos 4))
                  (read-u16-le buf (fx+ pos 8)) (byte buf (fx+ pos 2)) 0 0 0)))
@@ -399,7 +405,10 @@
       ((fx= kind 5)
        (match (read-u64-le buf (fx+ pos 4))
          ((res/Err e) (res/Err e))
-         ((res/Ok addr) (res/Ok (make-acpimadtentry kind elen 0 addr 0 0 0 0 0 0)))))
+         ((res/Ok addr)
+          (if (not (madt-mmio-ok-p addr))
+            (res/Err "ERR_CORRUPT: acpi: invalid MADT LAPIC override address")
+            (res/Ok (make-acpimadtentry kind elen 0 addr 0 0 0 0 0 0))))))
       ((fx= kind 9)
        (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) 0 0
                  (read-u32-le buf (fx+ pos 8)) (read-u32-le buf (fx+ pos 12)) 0 0 0)))
@@ -413,26 +422,37 @@
              (match (read-u64-le buf (fx+ pos 68))
                ((res/Err e) (res/Err e))
                ((res/Ok mpidr)
-                (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr
-                          (read-u32-le buf (fx+ pos 20)) (read-u32-le buf (fx+ pos 12))
-                          (read-u32-le buf (fx+ pos 8)) (read-u32-le buf (fx+ pos 56))
-                          gicr-base mpidr)))))))))
+                (if (or (and (fx> addr 0) (not (madt-mmio-ok-p addr)))
+                        (and (fx> gicr-base 0) (not (madt-mmio-ok-p gicr-base))))
+                  (res/Err "ERR_CORRUPT: acpi: invalid MADT GICC physical address")
+                  (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr
+                            (read-u32-le buf (fx+ pos 20)) (read-u32-le buf (fx+ pos 12))
+                            (read-u32-le buf (fx+ pos 8)) (read-u32-le buf (fx+ pos 56))
+                            gicr-base mpidr))))))))))
       ((fx= kind 12)
        (match (read-u64-le buf (fx+ pos 8))
          ((res/Err e) (res/Err e))
          ((res/Ok addr)
-          (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr 0
-                    (byte buf (fx+ pos 20)) 0 0 0 0)))))
+          (if (not (madt-mmio-ok-p addr))
+            (res/Err "ERR_CORRUPT: acpi: invalid MADT GICD address")
+            (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr 0
+                      (byte buf (fx+ pos 20)) 0 0 0 0))))))
       ((fx= kind 14)
        (match (read-u64-le buf (fx+ pos 4))
          ((res/Err e) (res/Err e))
          ((res/Ok addr)
-          (res/Ok (make-acpimadtentry kind elen 0 addr 0 (read-u32-le buf (fx+ pos 12)) 0 0 0 0)))))
+          (let ((rlen (read-u32-le buf (fx+ pos 12))))
+            (if (or (not (madt-mmio-ok-p addr)) (fx<= rlen 0) (not (fx= (fxand rlen 4095) 0))
+                    (fx> rlen (fx- (fx+ (MAX-PHYS) 1) addr)))
+              (res/Err "ERR_CORRUPT: acpi: invalid MADT GICR range")
+              (res/Ok (make-acpimadtentry kind elen 0 addr 0 rlen 0 0 0 0)))))))
       ((fx= kind 15)
        (match (read-u64-le buf (fx+ pos 8))
          ((res/Err e) (res/Err e))
          ((res/Ok addr)
-          (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr 0 0 0 0 0 0)))))
+          (if (not (madt-mmio-ok-p addr))
+            (res/Err "ERR_CORRUPT: acpi: invalid MADT GIC ITS address")
+            (res/Ok (make-acpimadtentry kind elen (read-u32-le buf (fx+ pos 4)) addr 0 0 0 0 0 0))))))
       (t (res/Ok (make-acpimadtentry kind elen 0 0 0 0 0 0 0 0)))))
 
   ;; Loop parsing MADT substructures, rejecting duplicate GICD entries.
@@ -591,12 +611,12 @@
        t)
       (t (drhd-has-include-all-p drhds seg (fx+ i 1)))))
 
-  ;; True when drhds already contains a DRHD with register base rbase.
-  (def- drhd-has-base-p ((drhds (vec AcpiDmarDrhd)) (rbase i64) (i i64)) -> bool
+  ;; True when [lo, hi) overlaps any prior DRHD register window.
+  (def- drhd-overlaps-p ((rngs (vec (pair i64 i64))) (lo i64) (hi i64) (i i64)) -> bool
     (cond
-      ((fx>= i (len drhds)) nil)
-      ((fx= (acpidmardrhd-reg-base (at drhds i)) rbase) t)
-      (t (drhd-has-base-p drhds rbase (fx+ i 1)))))
+      ((fx>= i (len rngs)) nil)
+      ((not (ranges-disjoint-p lo hi (car (at rngs i)) (cdr (at rngs i)))) t)
+      (t (drhd-overlaps-p rngs lo hi (fx+ i 1)))))
 
   ;; True when [base, lim] overlaps any existing RMRR range.
   (def- rmrr-overlaps-p ((rmrrs (vec AcpiDmarRmrr)) (base i64) (lim i64) (i i64)) -> bool
@@ -615,7 +635,8 @@
 
   ;; Loop parsing DMAR remapping structures.
   (def- parse-dmar-loop ((buf str) (pos i64) (end i64) (drhds (vec AcpiDmarDrhd))
-                         (rmrrs (vec AcpiDmarRmrr)) (other i64) (h AcpiSdtHeader) (haw i64) (dflags i64))
+                         (drhd-rngs (vec (pair i64 i64))) (rmrrs (vec AcpiDmarRmrr))
+                         (other i64) (h AcpiSdtHeader) (haw i64) (dflags i64))
         -> (res/Result AcpiDmar str)
     (cond
       ((fx= pos end) (res/Ok (make-acpidmar h haw dflags drhds rmrrs other)))
@@ -638,8 +659,8 @@
                    ((or (fx> sz-pow 12) (fx<= rbase 0) (not (fx= (fxand rbase (fx- rsz 1)) 0))
                         (fx> rbase (fx- (fx+ (MAX-PHYS) 1) rsz)))
                     (res/Err "ERR_CORRUPT: acpi: invalid DMAR DRHD register base or size"))
-                   ((drhd-has-base-p drhds rbase 0)
-                    (res/Err "ERR_CORRUPT: acpi: duplicate DMAR DRHD register base"))
+                   ((drhd-overlaps-p drhd-rngs rbase (fx+ rbase rsz) 0)
+                    (res/Err "ERR_CORRUPT: acpi: duplicate or overlapping DMAR DRHD register range"))
                    ((drhd-has-include-all-p drhds seg 0)
                     (res/Err "ERR_CORRUPT: acpi: DRHD after include-all DRHD for segment"))
                    (t
@@ -649,6 +670,7 @@
                       ((res/Ok scopes)
                        (parse-dmar-loop buf (fx+ pos rlen) end
                          (vec-push drhds (make-acpidmardrhd fl seg rbase scopes))
+                         (vec-push drhd-rngs (cons rbase (fx+ rbase rsz)))
                          rmrrs other h haw dflags)))))))))
            ((fx= rtype 1)
             (match (read-u64-le buf (fx+ pos 8))
@@ -670,15 +692,15 @@
                        ((res/Ok scopes)
                         (if (fx= (len scopes) 0)
                           (res/Err "ERR_CORRUPT: acpi: DMAR RMRR requires at least one device scope")
-                          (parse-dmar-loop buf (fx+ pos rlen) end drhds
+                          (parse-dmar-loop buf (fx+ pos rlen) end drhds drhd-rngs
                             (vec-push rmrrs (make-acpidmarrmrr (read-u16-le buf (fx+ pos 6)) base lim scopes))
                             other h haw dflags)))))))))))
            ((or (fx= rtype 2) (fx= rtype 5))
             (match (parse-dmar-scopes buf (fx+ pos 8) (fx+ pos rlen) 1 5 (vec))
               ((res/Err e) (res/Err e))
               ((res/Ok _scopes)
-               (parse-dmar-loop buf (fx+ pos rlen) end drhds rmrrs (fx+ other 1) h haw dflags))))
-           (t (parse-dmar-loop buf (fx+ pos rlen) end drhds rmrrs (fx+ other 1) h haw dflags)))))))
+               (parse-dmar-loop buf (fx+ pos rlen) end drhds drhd-rngs rmrrs (fx+ other 1) h haw dflags))))
+           (t (parse-dmar-loop buf (fx+ pos rlen) end drhds drhd-rngs rmrrs (fx+ other 1) h haw dflags)))))))
 
   ;; Parse and validate a DMAR table (DRHD, RMRR and other remapping structures with scopes).
   (def acpi-parse-dmar ((buf str)) -> (res/Result AcpiDmar str)
@@ -688,7 +710,7 @@
        (let ((haw (fx+ (byte buf 36) 1)) (flags (byte buf 37)))
          (if (fx> haw 64)
            (res/Err "ERR_CORRUPT: acpi: DMAR host address width exceeds 64")
-           (parse-dmar-loop buf 48 (acpisdtheader-length h) (vec) (vec) 0 h haw flags))))))
+           (parse-dmar-loop buf 48 (acpisdtheader-length h) (vec) (vec) (vec) 0 h haw flags))))))
 
   ;; ---------------------------------------------------------------------------
   ;; 8. FADT, HPET & SPCR parsers
@@ -717,7 +739,7 @@
               (pm1-len (byte buf 89)) (flags (read-u32-le buf 112))
               (hw-red (not (fx= (fxand flags (ACPI-FADT-FLAG-HW-REDUCED)) 0)))
               (rst-sup (not (fx= (fxand flags (ACPI-FADT-FLAG-RESET-REG-SUP)) 0)))
-              (has-rst (and (fx>= rev 2) (fx>= tlen 129)))
+              (has-rst (and rst-sup (fx>= rev 2) (fx>= tlen 129)))
               (rst-val (if has-rst (byte buf 128) 0)))
          (cond
            ((and (or (fx> pm1a 0) (fx> pm1b 0)) (fx< pm1-len 2))
