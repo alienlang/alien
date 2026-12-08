@@ -12,7 +12,8 @@
 ;;;      parsed required theorem inventory, strict local-only imports, 100% #print axioms), then negative
 ;;;      mutations: extraction drift, a deleted headline theorem, a forbidden Std import, incompatible CLI
 ;;;      flags, and three semantic root mutations (an unremapped untrusted MSI, a unit certified below
-;;;      cert_from, a time downgrade) that must each break their theorem.
+;;;      cert_from, a time downgrade) that must each break their theorem, and a weakened H5 that must break
+;;;      its statement-type obligation.
 
 (import str :as s)
 (import sh :as sh)
@@ -608,6 +609,7 @@
          (down (mutated-safety-run root lean-bin tdir
                  "(aFxWrap __xal_var_src_45_q) >= (aFxWrap __xal_var_cur_45_q)"
                  "(aFxWrap __xal_var_src_45_q) >= (aFxWrap 0)"))
+         (weak (weakened-obligations-run root lean-bin tdir))
          (ok t)
          (ok (chk (and (fx= (at r-pre 0) 0) (fx= (at msi 0) 0) (fx= (at blank 0) 0) (fx= (at down 0) 0)
                        (at msi 1) (at blank 1) (at down 1))
@@ -617,8 +619,27 @@
          (ok (chk (and (not (fx= (at blank 2) 0)) (sorry-report-p (at blank 3) "H23_blank_cert_conservative"))
                   "neg-6: certifying a unit below cert_from breaks H23_blank_cert_conservative" ok))
          (ok (chk (and (not (fx= (at down 2) 0)) (sorry-report-p (at down 3) "H10_time_no_downgrade"))
-                  "neg-7: accepting a time downgrade breaks H10_time_no_downgrade" ok)))
+                  "neg-7: accepting a time downgrade breaks H10_time_no_downgrade" ok))
+         (ok (chk (and (at weak 0) (not (fx= (at weak 1) 0)) (s/contains (at weak 2) "Obl_H5_dma_frame_confinement"))
+                  "neg-8: weakening H5_dma_frame_confinement breaks OsDevAccessObligations on Obl_H5" ok)))
     ok))
+
+;; Weaken H5 (drop its lease conjunct) in a copy of OsDevAccessSafety compiled into tdir against the real
+;; extraction, then compile the real OsDevAccessObligations against it: (setup-ok rc output).
+(def- weakened-obligations-run ((root str) (lean-bin str) (tdir str)) -> (vec any) (!io !fs !exec !try)
+  (let* ((r-ext (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" (sh/path-join root "bench/verify/os")
+                                   "-o" (sh/path-join tdir "OsDevAccessExtracted.olean")
+                                   (sh/path-join root "bench/verify/os/OsDevAccessExtracted.lean")) ""))
+         (saf-raw (read-file (sh/path-join root "bench/verify/os/OsDevAccessSafety.lean")))
+         (from "lease_exp = 0 /\\ frame_holder = caller_dom")
+         (p-saf (sh/path-join tdir "OsDevAccessSafety.lean"))
+         (_ (write-file p-saf (s/replace-all saf-raw from "frame_holder = caller_dom")))
+         (r-saf (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" tdir
+                                   "-o" (sh/path-join tdir "OsDevAccessSafety.olean") p-saf) ""))
+         (r-obl (sh/exec-cmd (list "/usr/bin/env" (cat "LEAN_PATH=" tdir) lean-bin "-R" (sh/path-join root "bench/verify/os")
+                                   (sh/path-join root "bench/verify/os/OsDevAccessObligations.lean")) "")))
+    (vec (and (fx= (at r-ext 0) 0) (fx= (at r-saf 0) 0) (s/contains saf-raw from))
+         (at r-obl 0) (cat (at r-obl 1) (at r-obl 2)))))
 
 ;; Exact Lean 4.36.0, every module through run_verify.aln, then all negative mutations.
 ;; Returns 1 (ok with Lean), 0 (skipped without Lean), or -1 (failed).
@@ -645,7 +666,7 @@
                       (s-ok (if g-ok (test-lean-negatives-semantic root lean-bin tdir) nil))
                       (_ (sh/rm-rf tdir)))
                  (if (and g-ok s-ok)
-                   (progn (print "[OK] verify-alienhal all 7 negative mutation tests passed") 1)
+                   (progn (print "[OK] verify-alienhal all 8 negative mutation tests passed") 1)
                    -1))))))))))
 
 ;; Assert condition is true; prints [FAIL] and returns nil on failure.
@@ -667,7 +688,7 @@
          (_ (print (cat "WITNESS_FAILURES=" (str wf) " FUZZ_VIOLATIONS=" (str fz)
                         " EXHAUSTIVE_VIOLATIONS=" (str ex) " PARITY_VIOLATIONS=" (str cp))))
          (rt-ok (and (fx= wf 0) (fx= fz 0) (fx= ex 0) (fx= cp 0)))
-         (lg (if rt-ok (test-lean-gate root req-lean (list "OsDevAccessExtracted.lean" "OsDevAccessSafety.lean")) -1)))
+         (lg (if rt-ok (test-lean-gate root req-lean (list "OsDevAccessExtracted.lean" "OsDevAccessSafety.lean" "OsDevAccessObligations.lean")) -1)))
     (if (and rt-ok (fx>= lg 0))
       (progn
         (print (if (fx= lg 1)
