@@ -2667,7 +2667,8 @@ function xavCheckInstOperandsB(ins, fnName, idx, op, alen) {
     case 130n:
     case 131n:
     {
-      if (((alen === 4n) &&
+      if ((((alen === 4n) ||
+          ((alen === 5n) && ((op === 110n) || (op === 125n)) && al_equal(nth(4n, ins), 0n))) &&
         al_truthy(xavRegOkP(nth(1n, ins))) &&
         al_truthy(xavRegOkP(nth(2n, ins))) &&
         al_truthy(xavRegOkP(nth(3n, ins))))) {

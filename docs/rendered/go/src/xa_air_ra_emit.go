@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 146 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2279,6 +2279,18 @@ func xaAirRaChkCspMap(ord any, blks any, blkSpans any, m any) any {
 	}
 }
 
+// True when a cold safepoint at a position of `ps` may GC (`csp-m`, see xa-air-ra-chk-csp-map): it needs a counted
+// frame even when the MIR summary (mfn slot 4) misses it; a nogc one (flag 256 alone) does not.
+func xaAirRaChkGcCspP(ps any, cspM any) any {
+	if (ps == nil) {
+		return nil
+	} else if alTruthy(alGet(cspM, alHead(ps))) {
+		return true
+	} else {
+		return xaAirRaChkGcCspP(alTail(ps), cspM)
+	}
+}
+
 // Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 // (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 // two saves of one position, every saved register caller-saved.
@@ -2461,10 +2473,16 @@ func xaAirRaCheckResultCore(mfn any, target any, res any, pr any) any {
 	totBytes := xaAirRaResTotalFrameBytes(res)
 	align := xaAirRaTgtStackAlign(target)
 	hasCatch := (!(alVecRef(mfn, 5) == nil))
+	cspM := xaAirRaChkCspMap(order, alVecRef(mfn, 3), xaAirRaIvinfoBlkSpans(ivinfo), map[any]any{})
 	hasSp := alOr(
 		(!(alVecRef(mfn, 4) == nil)),
 		func() any {
-			return alOr((!(xaAirRaIvinfoSafepoints(ivinfo) == nil)), func() any { return hasCatch })
+			return alOr(
+				(!(xaAirRaIvinfoSafepoints(ivinfo) == nil)),
+				func() any {
+					return alOr(hasCatch, func() any { return xaAirRaChkGcCspP(mapKeys(cspM), cspM) })
+				},
+			)
 		},
 	)
 	errs1 := func() any {
@@ -2585,16 +2603,7 @@ func xaAirRaCheckResultCore(mfn any, target any, res any, pr any) any {
 			)
 		}
 	}()
-	errs18 := xaAirRaChkSavePlan(
-		plan,
-		-1,
-		xaAirRaChkCspMap(order, alVecRef(mfn, 3), xaAirRaIvinfoBlkSpans(ivinfo), map[any]any{}),
-		gcFloor,
-		nGcSlots,
-		ownedM,
-		target,
-		errs16,
-	)
+	errs18 := xaAirRaChkSavePlan(plan, -1, cspM, gcFloor, nGcSlots, ownedM, target, errs16)
 	finalErrs := reverse(errs18)
 	return []any{(finalErrs == nil), finalErrs}
 }
@@ -4633,8 +4642,8 @@ func xaAirRaBsRawRoot(tx64 any) any {
 	return rawRootOk
 }
 
-// Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save and bare
-// cold-safepoint plans.
+// Bench-suite group 13: cold-safepoint plan checker accepts real plans and rejects forged raw-save plans; a nogc cold
+// safepoint (flag 256 alone) keeps its frame uncounted, and a GC-capable one (flag 257) needs a counted frame.
 // local
 func xaAirRaBsCsp(tx64 any) any {
 	csMfn := xaAirRaMkMfn(
@@ -4669,37 +4678,7 @@ func xaAirRaBsCsp(tx64 any) any {
 		17,
 		[]any{alCons(2, []any{[]any{csReg, []any{alSym("raw-slot"), -5}, alSym("raw-int")}})},
 	)
-	bsMfn := xaAirRaMkMfn(
-		"csp_bare",
-		xaAirListToVec([]any{xaAirRaMkVreg(0, "v", "val"), xaAirRaMkVreg(1, "n", "i64"), xaAirRaMkVreg(2, "p", "ptr")}),
-		xaAirListToVec(
-			[]any{
-				xaAirRaMkMblk(
-					0,
-					"entry",
-					nil,
-					[]any{0, 1},
-					xaAirListToVec(
-						[]any{
-							xaAirRaMkMinst("l.alloc", nil, []any{xaAirRaMkDef(2, alSym("any"))}, []any{"rax", "rcx"}, 256),
-							xaAirRaMkMinst(
-								"ret",
-								[]any{xaAirRaMkUse(0, alSym("any")), xaAirRaMkUse(1, alSym("any"))},
-								nil,
-								nil,
-								0,
-							),
-						},
-					),
-					nil,
-					nil,
-				),
-			},
-		),
-		nil,
-		nil,
-		nil,
-	)
+	bsMfn := xaAirRaBsCspBareMfn(256)
 	bsRes := xaAirRaAllocate(bsMfn, tx64)
 	bsBad := []any{
 		alSym("ra-result"),
@@ -4734,9 +4713,24 @@ func xaAirRaBsCsp(tx64 any) any {
 								nth(0, xaAirRaCheckResult(bsMfn, tx64, bsRes)),
 								func() any {
 									return alAnd(
-										xaAirRaResCountedP(bsRes),
+										(!alTruthy(xaAirRaResCountedP(bsRes))),
 										func() any {
-											return (nth(0, xaAirRaCheckResult(bsMfn, tx64, bsBad)) == nil)
+											return alAnd(
+												nth(0, xaAirRaCheckResult(bsMfn, tx64, bsBad)),
+												func() any {
+													return alAnd(
+														(nth(0, xaAirRaCheckResult(xaAirRaBsCspBareMfn(257), tx64, bsBad)) == nil),
+														func() any {
+															return alAnd(
+																xaAirRaBsCspUncountedP(xaAirRaBsCspPressMfn(16, nil), xaAirRaTargetX64Nhr()),
+																func() any {
+																	return xaAirRaBsCspUncountedP(xaAirRaBsCspPressMfn(16, true), xaAirRaTargetX64Nhr())
+																},
+															)
+														},
+													)
+												},
+											)
 										},
 									)
 								},
@@ -4748,6 +4742,162 @@ func xaAirRaBsCsp(tx64 any) any {
 		},
 	)
 	return cspOk
+}
+
+// One-block function `v`, `n` live across an `l.alloc` cold safepoint with MIR flags `fl` and slot 4 clear.
+// local
+func xaAirRaBsCspBareMfn(fl any) any {
+	return xaAirRaMkMfn(
+		"csp_bare",
+		xaAirListToVec([]any{xaAirRaMkVreg(0, "v", "val"), xaAirRaMkVreg(1, "n", "i64"), xaAirRaMkVreg(2, "p", "ptr")}),
+		xaAirListToVec(
+			[]any{
+				xaAirRaMkMblk(
+					0,
+					"entry",
+					nil,
+					[]any{0, 1},
+					xaAirListToVec(
+						[]any{
+							xaAirRaMkMinst("l.alloc", nil, []any{xaAirRaMkDef(2, alSym("any"))}, []any{"rax", "rcx"}, fl),
+							xaAirRaMkMinst(
+								"ret",
+								[]any{xaAirRaMkUse(0, alSym("any")), xaAirRaMkUse(1, alSym("any"))},
+								nil,
+								nil,
+								0,
+							),
+						},
+					),
+					nil,
+					nil,
+				),
+			},
+		),
+		nil,
+		nil,
+		nil,
+	)
+}
+
+// Vals `v0..v{n-1}` defined in order, then a nogc cold-block call (MIR flags 258) they all cross before `ret` reads
+// them; `two-p` puts the `ret` in a second block. With more vals than GPRs some spill.
+// local
+func xaAirRaBsCspPressMfn(n any, twoP any) any {
+	defs := xaAirRaBsCspInsts(0, n, alSym("def"), nil)
+	csp := xaAirRaMkMinst("call.rt", nil, nil, nil, 258)
+	ret := xaAirRaMkMinst("ret", xaAirRaBsCspInsts(0, n, alSym("use"), nil), nil, nil, 0)
+	return xaAirRaMkMfn(
+		"csp_press",
+		xaAirListToVec(xaAirRaBsCspInsts(0, n, alSym("vreg"), nil)),
+		xaAirListToVec(
+			func() any {
+				if alTruthy(twoP) {
+					return []any{
+						xaAirRaMkMblk(
+							0,
+							"entry",
+							nil,
+							nil,
+							xaAirListToVec(xaAppendFast(defs, []any{csp, xaAirRaMkMinst("jump", nil, nil, nil, 0)})),
+							[]any{1},
+							nil,
+						),
+						xaAirRaMkMblk(1, "exit", nil, nil, xaAirListToVec([]any{ret}), nil, nil),
+					}
+				} else {
+					return []any{
+						xaAirRaMkMblk(
+							0,
+							"entry",
+							nil,
+							nil,
+							xaAirListToVec(xaAppendFast(defs, []any{csp, ret})),
+							nil,
+							nil,
+						),
+					}
+				}
+			}(),
+		),
+		nil,
+		nil,
+		nil,
+	)
+}
+
+// Per val `i` in [i, n): its vreg, defining `h.const` or use operand (`kind` `'vreg`, `'def` or `'use`), in order.
+// local
+func xaAirRaBsCspInsts(i any, n any, kind any, acc any) any {
+	if (i >= n) {
+		return reverse(acc)
+	} else {
+		return xaAirRaBsCspInsts(
+			alWrap((i + 1)),
+			n,
+			kind,
+			alCons(func() any {
+				if alEq(kind, alSym("vreg")) {
+					return xaAirRaMkVreg(i, alCat("v", alStr(i)), "val")
+				} else if alEq(kind, alSym("def")) {
+					return xaAirRaMkMinst("h.const", nil, []any{xaAirRaMkDef(i, alSym("any"))}, nil, 0)
+				} else {
+					return xaAirRaMkUse(i, alSym("any"))
+				}
+			}(), acc),
+		)
+	}
+}
+
+// Both allocators keep `mfn` (nogc cold safepoints only) uncounted with no GC slot although vals spill, so the x86-64
+// no-heap-regs target may keep `r12`/`r13` (a counted frame would need them pinned), and the checker accepts both.
+// local
+func xaAirRaBsCspUncountedP(mfn any, tgt any) any {
+	full := xaAirRaAllocate(mfn, tgt)
+	fast := xaAirRaAllocateFast(mfn, tgt)
+	return alAnd(
+		(!alTruthy(xaAirRaResCountedP(full))),
+		func() any {
+			return alAnd(
+				(xaAirRaResNGcSlots(full) == 0),
+				func() any {
+					return alAnd(
+						xaAirRaBsCspRawValP(0, alLen(alVecRef(mfn, 2)), xaAirRaResLocMap(full)),
+						func() any {
+							return alAnd(
+								nth(0, xaAirRaCheckResult(mfn, tgt, full)),
+								func() any {
+									return alAnd(
+										(!alTruthy(xaAirRaResCountedP(fast))),
+										func() any {
+											return alAnd(
+												(xaAirRaResNGcSlots(fast) == 0),
+												func() any {
+													return nth(0, xaAirRaCheckResult(mfn, tgt, fast))
+												},
+											)
+										},
+									)
+								},
+							)
+						},
+					)
+				},
+			)
+		},
+	)
+}
+
+// True when some vreg in [i, n) has a raw stack slot in `loc-map` (the pressure spilled a val).
+// local
+func xaAirRaBsCspRawValP(i any, n any, locMap any) any {
+	if (i >= n) {
+		return nil
+	} else if alTruthy(xaAirRaRawSlotP(alGet(locMap, i))) {
+		return true
+	} else {
+		return xaAirRaBsCspRawValP(alWrap((i + 1)), n, locMap)
+	}
 }
 
 // Bench-suite fast-RA arena-exit scrubbing fixture (cold sibling laid out last); returns

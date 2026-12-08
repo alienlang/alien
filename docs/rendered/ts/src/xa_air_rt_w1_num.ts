@@ -5827,7 +5827,10 @@ function xaAirRtW1nFmxRet(ty: unknown, fromBits: unknown, a: unknown, b: unknown
   return [sym("ret"), [fromBits, (al_eq(ty, sym("f32")) ? [sym("trunc"), sym("i32"), bits] : bits)]];
 }
 
-/** Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place. */
+/**
+ * Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+ * `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
+ */
 // local
 function xaAirRtW1nFmxVector(name: unknown, helper: unknown, ty: unknown, lanes: unknown, width: unknown): unknown {
   return [
@@ -5835,7 +5838,7 @@ function xaAirRtW1nFmxVector(name: unknown, helper: unknown, ty: unknown, lanes:
     name,
     [[sym("buf"), sym("i64")]],
     sym("->"),
-    null,
+    [sym("i64")],
     [sym("attrs"), sym("noguard")],
     [
       sym("let"),
@@ -5863,7 +5866,7 @@ function xaAirRtW1nFmxVector(name: unknown, helper: unknown, ty: unknown, lanes:
         ]
       ]
     ],
-    [sym("ret")]
+    [sym("ret"), sym("buf")]
   ];
 }
 
@@ -6034,7 +6037,7 @@ function xaAirRtW1nF16Routines(): unknown {
       "rt_f16_widen_v",
       [[sym("buf"), sym("i64")], [sym("half"), sym("i64")]],
       sym("->"),
-      null,
+      [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
@@ -6069,14 +6072,14 @@ function xaAirRtW1nF16Routines(): unknown {
           ]
         ]
       ],
-      [sym("ret")]
+      [sym("ret"), sym("buf")]
     ],
     [
       sym("routine"),
       "rt_f16_narrow_v",
       [[sym("buf"), sym("i64")]],
       sym("->"),
-      null,
+      [sym("i64")],
       [sym("attrs"), sym("noguard")],
       [
         sym("let"),
@@ -6109,7 +6112,7 @@ function xaAirRtW1nF16Routines(): unknown {
           ]
         ]
       ],
-      [sym("ret")]
+      [sym("ret"), sym("buf")]
     ]
   ];
 }
