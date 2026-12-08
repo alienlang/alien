@@ -24494,7 +24494,7 @@ static bool rt_pt_lt_gemm(RtState *st, char **toks, int ntoks, char *errcode, ch
             return false;
         hit = oldest;
         if (!hit->tune_done) hit->hot_calls = 1;
-    } else if (!rt_lt_maybe_tune_hot(st, sw, hit, false, &va, &vb, pbias, paux, errcode, errbuf, errsz)) {
+    } else if (!rt_lt_maybe_tune_hot(st, sw, hit, false, &va, &vb, NULL, pbias, paux, errcode, errbuf, errsz)) {
         return false;
     }
     hit->used = ++lt->clock;

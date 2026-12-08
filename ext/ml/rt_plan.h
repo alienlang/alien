@@ -361,10 +361,12 @@ static bool rt_plan_async_join(RtState *st, RtCompiledPlan *pl) {
 /* CR11-W5: joins every plan's unjoined async replay (rt_cu_pool_join, before pooled blocks go back
  * to the driver). False when a join failed (the session is then poisoned). */
 static bool rt_plan_join_async_all(RtState *st) {
+    if (!st || !st->plan_async_maybe) return true;
     for (int i = 0; i < RT_MAX_PLANS; ++i) {
         RtCompiledPlan *pl = st->plans[i];
         if (pl && pl->cg_async_pending && !rt_plan_async_join(st, pl)) return false;
     }
+    if (!st->cu.is_capturing) st->plan_async_maybe = false;
     return true;
 }
 
@@ -1314,7 +1316,9 @@ static bool rt_plan_lt_gemm_cpu(RtState *st, RtLtEpilogue ep, const RtSlot *a, c
         (c_in && (c_in->is_cuda || (c_in->dtype != DT_F32 && c_in->dtype != DT_BF16 && c_in->dtype != DT_F16))))
         return rt_op_err(errcode, errbuf, errsz, "BAD_DTYPE", "LT_GEMM needs matching f32 / bf16 / f16 host A and B");
     if (rt_lt_ep_takes_bias(ep) != (bias != NULL) || (c_in && !rt_lt_ep_forward(ep)) ||
-        (need_aux != (aux != NULL)) || (is_bgrad && (bias == a || bias == b || bias == aux)) ||
+        (need_aux != (aux != NULL)) ||
+        (is_bgrad && (bias == a || bias == b || bias == aux || bias->is_kv_pool ||
+                      (bias->is_mmap && !bias->mmap_writable))) ||
         (bias && bias->numel < N) || __builtin_mul_overflow(M, N, &mn) || (c_in && c_in->numel < mn))
         return rt_op_err(errcode, errbuf, errsz, "SHAPE_MISMATCH", "LT_GEMM bias / shape mismatch");
     int64_t aux_ld = need_aux ? ((N + 127) & ~INT64_C(127)) : 0;
@@ -1332,6 +1336,9 @@ static bool rt_plan_lt_gemm_cpu(RtState *st, RtLtEpilogue ep, const RtSlot *a, c
     }
     const RtSlot *g = &st->slots[rt_handle_slot(g_h)];
     RtSlot *out = &st->slots[oslot];
+    if (is_bgrad) {
+        rt_wpack_invalidate_slot(st, rt_make_handle((int)(bias - st->slots), bias->gen), bias->host_ptr);
+    }
     if (ep == RT_LT_BGRADB) {
         for (int64_t i = 0; i < mn; ++i) rt_plan_lt_store(out, i, rt_plan_lt_widen(g, i));
         for (int64_t c = 0; c < N; ++c) {
@@ -3480,6 +3487,7 @@ static void rt_plan_async_mark(RtState *st, RtCompiledPlan *pl) {
         }
     }
     pl->cg_async_pending = true;
+    st->plan_async_maybe = true;
     st->comp_epoch = ep + 1u;
 }
 
