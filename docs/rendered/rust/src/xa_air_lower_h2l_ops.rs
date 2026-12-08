@@ -1265,7 +1265,10 @@ pub fn xa_air_h2l_emit_numberp(x_op: Val, dst: Val, st: Val) -> Val {
 }
 
 /// Lower `h.vec.len` inline for known `h.vec.new` (direct load), known `vec` (subtag 104 vs raw-struct
-/// 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`.
+/// 120/152 with zero runtime fallback), or general values falling back to `rt_b_vec_len`. A raw struct's length is its
+/// header size minus 8 (a multiple of 8, so already the tagged fixnum), but only the backend's `and -8` of an untagged
+/// `l.fix.word` shows that to the MIR verifier (no `tag0`): kept in a callee-saved GC root across a call, a
+/// `tag0`-trusted size fails R1 there (a newtype over a vector reaches these paths).
 pub fn xa_air_h2l_emit_vec_len(v_op: Val, dst: Val, known_vec_new: Val, known_vec: Val, st: Val) -> Val {
     if al_truthy(&(known_vec_new)) {
         let lr = xa_air_h2l_emit_fresh(
@@ -1344,13 +1347,7 @@ pub fn xa_air_h2l_emit_vec_len(v_op: Val, dst: Val, known_vec_new: Val, known_ve
             vec![vec![sym("var"), head(szr)], vec![sym("imm-i"), 8]],
             tail(szr)
         );
-        let fwr0 = xa_air_h2l_emit_fresh_attrs(
-            "val",
-            "l.fix.word",
-            vec![vec![sym("var"), head(sub8)]],
-            vec![vec!["tag0", true]],
-            tail(sub8)
-        );
+        let fwr0 = xa_air_h2l_emit_fresh("val", "l.fix.word", vec![vec![sym("var"), head(sub8)]], tail(sub8));
         let st5 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(fwr0)], src), tail(fwr0));
         xa_air_h2l_open_blk(jblk, vec![vec![dst, "val", None]], None, st5)
     } else {
@@ -1432,13 +1429,7 @@ pub fn xa_air_h2l_emit_vec_len(v_op: Val, dst: Val, known_vec_new: Val, known_ve
             vec![vec![sym("var"), head(szr)], vec![sym("imm-i"), 8]],
             tail(szr)
         );
-        let fwr0 = xa_air_h2l_emit_fresh_attrs(
-            "val",
-            "l.fix.word",
-            vec![vec![sym("var"), head(sub8)]],
-            vec![vec!["tag0", true]],
-            tail(sub8)
-        );
+        let fwr0 = xa_air_h2l_emit_fresh("val", "l.fix.word", vec![vec![sym("var"), head(sub8)]], tail(sub8));
         let st3 = xa_air_h2l_close_blk(xa_air_h2l_jump_term(jblk, vec![head(fwr0)], src), tail(fwr0));
         let st4 = xa_air_h2l_open_blk(fblk, None, None, st3);
         let lr = xa_air_h2l_emit_fresh(

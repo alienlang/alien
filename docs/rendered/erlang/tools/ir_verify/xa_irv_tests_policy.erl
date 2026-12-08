@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 56 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 59 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_run_v1_policy_tests/1]).
 
@@ -5298,6 +5298,136 @@ xav_pol_pos_fp3_cases() ->
                     [21]
                 ]
             )
+        ],
+        [
+            "fp3-pos-nonnil-je7-fall",
+            true,
+            xav_pol_dump(
+                "xfn_fp3p4",
+                0,
+                [
+                    [0, "xfn_fp3p4"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 16],
+                    [4, 1, 16],
+                    [10, 7, 0],
+                    [5, "e", 8],
+                    [4, 1, 7],
+                    [0, 8],
+                    [10, 1, 7],
+                    [5, "e", 10],
+                    [14, 0, 1, -8],
+                    [71, 512, 0],
+                    [150, 200, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 10],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "fp3-pos-nonnil-jg6-fall",
+            true,
+            xav_pol_dump(
+                "xfn_fp3p5",
+                0,
+                [
+                    [0, "xfn_fp3p5"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 16],
+                    [4, 1, 16],
+                    [10, 7, 0],
+                    [5, "e", 8],
+                    [4, 1, 7],
+                    [0, 8],
+                    [10, 1, 6],
+                    [5, "g", 10],
+                    [14, 0, 1, -8],
+                    [71, 512, 0],
+                    [150, 200, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 10],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "fp3-pos-nonnil-je7-trap-target",
+            true,
+            xav_pol_dump(
+                "xfn_fp3p6",
+                0,
+                [
+                    [0, "xfn_fp3p6"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 16],
+                    [4, 1, 16],
+                    [10, 7, 0],
+                    [5, "e", 8],
+                    [4, 1, 7],
+                    [0, 8],
+                    [10, 1, 7],
+                    [5, "e", "rt_fx_ovf"],
+                    [14, 0, 1, -8],
+                    [71, 512, 0],
+                    [150, 200, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
+        ],
+        [
+            "fp3-pos-and-ri-jne-fall",
+            true,
+            xav_pol_dump(
+                "xfn_fp3p7",
+                2,
+                [
+                    [0, "xfn_fp3p7"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [1, 6, 7],
+                    [31, 6, 7],
+                    [5, "ne", 9],
+                    [3, 5, -24, 6],
+                    [9, "rt_b_cons"],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 9],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            )
         ]
     ].
 
@@ -5644,6 +5774,288 @@ xav_pol_neg_fp3_cases() ->
                 ]
             ),
             "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        [
+            "fp3-neg-nonnil-je7-target",
+            true,
+            xav_pol_dump(
+                "xfn_fp3n12",
+                0,
+                [
+                    [0, "xfn_fp3n12"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 16],
+                    [4, 1, 16],
+                    [10, 7, 0],
+                    [5, "e", 8],
+                    [4, 1, 7],
+                    [0, 8],
+                    [10, 1, 7],
+                    [5, "e", 10],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 10],
+                    [14, 0, 1, -8],
+                    [71, 512, 0],
+                    [150, 200, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        [
+            "fp3-neg-nonnil-jle7-target",
+            true,
+            xav_pol_dump(
+                "xfn_fp3n13",
+                0,
+                [
+                    [0, "xfn_fp3n13"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 16],
+                    [4, 1, 16],
+                    [10, 7, 0],
+                    [5, "e", 8],
+                    [4, 1, 7],
+                    [0, 8],
+                    [10, 1, 7],
+                    [5, "le", 10],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 10],
+                    [14, 0, 1, -8],
+                    [71, 512, 0],
+                    [150, 200, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        [
+            "fp3-neg-nonnil-jg7-fall",
+            true,
+            xav_pol_dump(
+                "xfn_fp3n14",
+                0,
+                [
+                    [0, "xfn_fp3n14"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 16],
+                    [4, 1, 16],
+                    [10, 7, 0],
+                    [5, "e", 8],
+                    [4, 1, 7],
+                    [0, 8],
+                    [10, 1, 7],
+                    [5, "g", 10],
+                    [14, 0, 1, -8],
+                    [71, 512, 0],
+                    [150, 200, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 10],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        [
+            "fp3-neg-nonnil-jge7-target",
+            true,
+            xav_pol_dump(
+                "xfn_fp3n15",
+                0,
+                [
+                    [0, "xfn_fp3n15"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 0],
+                    [12, 4, 16],
+                    [4, 1, 16],
+                    [10, 7, 0],
+                    [5, "e", 8],
+                    [4, 1, 7],
+                    [0, 8],
+                    [10, 1, 7],
+                    [5, "ge", 10],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 10],
+                    [14, 0, 1, -8],
+                    [71, 512, 0],
+                    [150, 200, 1],
+                    [4, 0, 7],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "raw word stored into the GC-scanned extra-args gs:[512..8704)"
+        ],
+        [
+            "fp3-neg-and-ri-jne-target",
+            true,
+            xav_pol_dump(
+                "xfn_fp3n16",
+                2,
+                [
+                    [0, "xfn_fp3n16"],
+                    [18, 5],
+                    [1, 5, 4],
+                    [20, 2],
+                    [18, 3],
+                    [20, 7],
+                    [12, 4, 64],
+                    [1, 6, 7],
+                    [31, 6, 7],
+                    [5, "ne", 9],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21],
+                    [0, 9],
+                    [3, 5, -24, 6],
+                    [9, "rt_b_cons"],
+                    [4, 0, 7],
+                    [2, 3, 5, -16],
+                    [1, 4, 5],
+                    [19, 5],
+                    [21]
+                ]
+            ),
+            "R1 violation"
+        ]
+    ].
+
+%% A caller passing `rdi` = fixnum 1 (and `pre`, extra setup before it) and directly calling `callee`, whose leaf body
+%% `pair` computes a clz-style value into `d` from rdi (r11 = 127) and returns it tagged.
+% local
+% -spec xav_pol_bsx_dump(string(), string(), list(), list(), integer()) -> list().
+xav_pol_bsx_dump(Caller, Callee, Pre, Pair, D) ->
+    xav_pol_fns_dump(
+        [
+            [
+                Caller,
+                0,
+                80,
+                true,
+                ([[0, Caller], [18, 5], [1, 5, 4], [20, 0], [12, 4, 16]] ++ (Pre ++ [[4, 7, 8], [9, Callee], [1, 4, 5], [19, 5], [21]]))
+            ],
+            [
+                Callee,
+                0,
+                80,
+                true,
+                ([[0, Callee], [4, 11, 127]] ++ (Pair ++ [[33, D, 63], [1, 0, D], [35, 0, 3], [21]]))
+            ]
+        ]
+    ).
+
+%% Positives: `bsf`/`bsr d, s` + `cmove d, t` (the x86-64 clz/ctz lowering) fully defines `d`, so a destination r10 does
+%% not make its function a closure-environment reader and a destination argument register is not passed by its callers.
+% local
+% -spec xav_pol_pos_bsx_cases() -> list().
+xav_pol_pos_bsx_cases() ->
+    [
+        [
+            "bsx-pos-bsr-cmove-r10-direct-call",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp1a", "xfn_bsxp1b", nil, [[139, 10, 7], [76, "e", 10, 11]], 10)
+        ],
+        [
+            "bsx-pos-bsf-cmove-r10-direct-call",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp2a", "xfn_bsxp2b", nil, [[78, 10, 7], [76, "e", 10, 11]], 10)
+        ],
+        [
+            "bsx-pos-bsr-cmove-rsi-frame-ptr-not-passed",
+            true,
+            xav_pol_bsx_dump("xfn_bsxp3a", "xfn_bsxp3b", [[1, 6, 5]], [[139, 6, 7], [76, "e", 6, 11]], 6)
+        ]
+    ].
+
+%% Negatives: every variant of the pair that lets the old destination survive (or reads it) still reads it on entry.
+% local
+% -spec xav_pol_neg_bsx_cases() -> list().
+xav_pol_neg_bsx_cases() ->
+    [
+        [
+            "bsx-neg-cmovne-keeps-r10",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn1a", "xfn_bsxn1b", nil, [[139, 10, 7], [76, "ne", 10, 11]], 10),
+            "xfn_bsxn1a@6: function xfn_bsxn1b reads r10 as its closure environment"
+        ],
+        [
+            "bsx-neg-src-is-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn2a", "xfn_bsxn2b", nil, [[139, 10, 10], [76, "e", 10, 11]], 10),
+            "xfn_bsxn2a@6: function xfn_bsxn2b reads r10 as its closure environment"
+        ],
+        [
+            "bsx-neg-cmove-src-is-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn3a", "xfn_bsxn3b", nil, [[78, 10, 7], [76, "e", 10, 10]], 10),
+            "xfn_bsxn3a@6: function xfn_bsxn3b reads r10 as its closure environment"
+        ],
+        [
+            "bsx-neg-flags-rewritten-between",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn4a", "xfn_bsxn4b", nil, [[139, 10, 7], [10, 6, 0], [76, "e", 10, 11]], 10),
+            "xfn_bsxn4a@6: function xfn_bsxn4b reads r10 as its closure environment"
+        ],
+        [
+            "bsx-neg-cmove-first",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn5a", "xfn_bsxn5b", nil, [[76, "e", 10, 11], [139, 10, 7]], 10),
+            "xfn_bsxn5a@6: function xfn_bsxn5b reads r10 as its closure environment"
+        ],
+        [
+            "bsx-neg-cmove-other-dst",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn6a", "xfn_bsxn6b", nil, [[78, 10, 7], [76, "e", 6, 11]], 10),
+            "xfn_bsxn6a@6: function xfn_bsxn6b reads r10 as its closure environment"
+        ],
+        [
+            "bsx-neg-cmovne-frame-ptr-passed",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn7a", "xfn_bsxn7b", [[1, 6, 5]], [[139, 6, 7], [76, "ne", 6, 11]], 6),
+            "xfn_bsxn7a@7: frame pointer passed in rsi to xfn_bsxn7b"
+        ],
+        [
+            "bsx-neg-src-reads-frame-ptr",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn8a", "xfn_bsxn8b", [[1, 6, 5]], [[139, 0, 6], [76, "e", 0, 11]], 0),
+            "xfn_bsxn8a@7: frame pointer passed in rsi to xfn_bsxn8b"
+        ],
+        [
+            "bsx-neg-cmove-src-reads-frame-ptr",
+            true,
+            xav_pol_bsx_dump("xfn_bsxn9a", "xfn_bsxn9b", [[1, 6, 5]], [[78, 0, 7], [76, "e", 0, 6]], 0),
+            "xfn_bsxn9a@7: frame pointer passed in rsi to xfn_bsxn9b"
         ]
     ].
 
@@ -5654,11 +6066,11 @@ xav_run_v1_policy_tests(RtA) ->
     RtB = xav_make_rt_tables_opts(true),
     Poss = xav_pol_acr_pos(
         xav_pol_acr_public(),
-        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ (xav_pol_pos_arity_cases() ++ (xav_pol_pos_clo_cases() ++ (xav_pol_pos_s1_cases() ++ (xav_pol_pos_jtbl_copy_cases() ++ (xav_pol_pos_isr_cases() ++ xav_pol_pos_fp3_cases()))))))))
+        (xav_pol_pos_cases() ++ (xav_pol_pos_v2_cases() ++ (xav_pol_pos_v3_cases() ++ (xav_pol_pos_arity_cases() ++ (xav_pol_pos_clo_cases() ++ (xav_pol_pos_s1_cases() ++ (xav_pol_pos_jtbl_copy_cases() ++ (xav_pol_pos_isr_cases() ++ (xav_pol_pos_fp3_cases() ++ xav_pol_pos_bsx_cases())))))))))
     ),
     Negs = xav_pol_acr_neg(
         xav_pol_acr_internal(),
-        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ (xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ xav_pol_neg_fp3_cases()))))))))))))
+        (xav_pol_neg_jtbl_cases() ++ (xav_pol_neg_call_cases() ++ (xav_pol_neg_v2_jtbl_cases() ++ (xav_pol_neg_v2_policy_cases() ++ (xav_pol_neg_v3_cases() ++ (xav_pol_neg_arity_cases() ++ (xav_pol_neg_clo_cases() ++ (xav_pol_neg_s1_frame_cases() ++ (xav_pol_neg_s1_nhr_cases() ++ (xav_pol_neg_s1_ipra_cases() ++ (xav_pol_neg_s1_r2_cases() ++ (xav_pol_neg_isr_cases() ++ (xav_pol_neg_fp3_cases() ++ xav_pol_neg_bsx_cases())))))))))))))
     ),
     {values, Oku, Erru} = xav_run_rslots_ubnd_unit_tests(RtA),
     case (Oku =:= nil orelse Oku =:= []) of
