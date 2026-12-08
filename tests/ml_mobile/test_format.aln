@@ -217,12 +217,42 @@
 ;; operands, enough for the structural checks), one view of buffer 0, and one persistent buffer per role the kind
 ;; binds, at its exact size, 64-byte aligned one after the other.
 (def- minimal-plan ((fields (list (pair i64 i64))) (tok bool)) -> Planned
-  (let* ((kind (field-value fields 0)) (roles (bit-list (pc/kind-roles kind tok) 1 13)) (progs (program-kinds (pc/kind-programs kind) 1))
+  (let* ((kind (field-value fields 0)) (sets (kind-sets kind tok)) (roles (cdr sets)) (progs (car sets))
          (probe (cat (af/zeros 640) (af/meta-section fields 0 ""))) (bufs (place-buffers probe roles 0 nil)) (region (buffers-end bufs 64))
          (np (len progs)) (nr (len roles)))
     (make-planned (append fields (list (cons 16 nr) (cons 20 nr) (cons 24 np) (cons 28 np) (cons 32 1))) region
                   (af/plan-section (program-list progs 0) (list (af/make-ampkview 0 0 0 4 4 1)) (op-list np))
                   (af/memplan-section region bufs (role-list roles 0)))))
+
+;; The program kinds and roles of each model kind as Appendix A.6 lists them, written out independently of the
+;; plan checker: text STEP with TOKENS_IN, LOGITS_OUT, TOKEN_HISTORY and SAMPLER_SCRATCH (and TOKENIZER_SCRATCH
+;; with a TOKENIZER); Whisper STEP and AUDIO_ENCODE, adding PCM_IN, ENCODER_KV and LOGIT_MASK; VAD VAD_STEP with
+;; PCM_IN, VAD_PROB_OUT, VAD_STATE and VAD_STAGE; vision IMAGE_ENCODE with RGB_IN and EMBEDDING_OUT.
+(def- kind-sets ((kind i64) (tok bool)) -> (pair (list i64) (list i64))
+  (cond
+    ((fx= kind 1) (cons (list 1) (if tok (list 1 4 7 11 12) (list 1 4 7 11))))
+    ((fx= kind 2) (cons (list 1 2) (list 1 2 4 7 8 11 13)))
+    ((fx= kind 3) (cons (list 3) (list 2 6 9 10)))
+    (t (cons (list 4) (list 3 5)))))
+
+;; The plan checker's program and role sets must equal the literal ones; returns failures.
+(def- check-kind-sets () -> i64 !io
+  (let ((bad (kind-sets-loop (list (cons 1 nil) (cons 1 t) (cons 2 nil) (cons 2 t) (cons 3 nil) (cons 4 nil)))))
+    (if (fx= bad 0) (print "[PASS] format kind sets: the plan checker's program and role sets equal Appendix A.6's, written out") nil)
+    bad))
+
+;; Compare each (kind . tokenizer) pair.
+(def- kind-sets-loop ((ks (list (pair i64 bool)))) -> i64 !io
+  (if (null ks)
+    0
+    (let* ((k (car (car ks))) (tok (cdr (car ks))) (sets (kind-sets k tok)))
+      (fx+ (if (and (fx= (pc/kind-programs k) (bits-of (car sets) -1)) (fx= (pc/kind-roles k tok) (bits-of (cdr sets) 0))) 0
+             (progn (print-err (cat "[FAIL] format kind sets: kind " (cat (str k) " differs from Appendix A.6"))) 1))
+           (kind-sets-loop (cdr ks))))))
+
+;; The bit mask of the values, each shifted by bias.
+(def- bits-of ((vs (list i64)) (bias i64)) -> i64
+  (if (null vs) 0 (fxor (fxshl 1 (fx+ (car vs) bias)) (bits-of (cdr vs) bias))))
 
 ;; The value of a META field in a field list (the last entry for an offset wins, as meta-section writes them), or 0.
 (def- field-value ((fields (list (pair i64 i64))) (off i64)) -> i64
@@ -307,7 +337,7 @@
 (struct Fixture (mode i64) (wasm bool) (observed int) (prefix str) (tensors str) (plan str) (memplan str))
 
 ;; A fixture with the rule it must break (0 when it must be accepted).
-(struct Case (fx Fixture) (want i64) (label str))
+(struct Case (fx Fixture) (want i64) (label str) (where i64))
 
 ;; A u32 patch.
 (def- p32 ((b str) (off i64) (v i64)) -> str (bytes-patch-u32 b off v))
@@ -397,10 +427,13 @@
   (cat (str (ac/verdict-status v)) (cat " " (cat (str (ac/verdict-check v)) (cat " " (str (ac/verdict-where v)))))))
 
 ;; A case from a package.
-(def- pc ((pkg str) (want str) (label str)) -> Case (make-case (fx-pkg pkg nil) (rule want) label))
+(def- pc ((pkg str) (want str) (label str)) -> Case (make-case (fx-pkg pkg nil) (rule want) label -1))
 
 ;; A case from a fixture.
-(def- fc ((f Fixture) (want str) (label str)) -> Case (make-case f (rule want) label))
+(def- fc ((f Fixture) (want str) (label str)) -> Case (make-case f (rule want) label -1))
+
+;; A case from a fixture whose location is written out too.
+(def- fcw ((f Fixture) (want str) (where i64) (label str)) -> Case (make-case f (rule want) label where))
 
 ;;; ---- Targeted fixtures ----
 
@@ -679,7 +712,7 @@
             (fc (fx-plan p ts (p32 pl 28 1) mp) "PROGRAM" "program reserved") (fc (fx-plan p ts (p32 pl 24 0) mp) "PROGRAM" "empty program")
             (fc (fx-plan p ts (p32 pl 20 1) mp) "PROGRAM_COVER" "program after the last op") (fc (fx-plan p ts (p32 pl 24 2) mp) "PROGRAM_COVER" "program past the ops")
             (fc (fx-plan p ts (p32 pl 20 2) mp) "PROGRAM_COVER" "program starting past the ops")
-            (fc (fx-plan (relayout (p32 p (fx+ 640 28) 2) 2 192) ts more-ops mp) "PROGRAM_COVER" "an op outside every program")
+            (fcw (fx-plan (relayout (p32 p (fx+ 640 28) 2) 2 192) ts more-ops mp) "PROGRAM_COVER" 1 "an op outside every program")
             (fc (fx-plan p ts (p32 pl 16 2) mp) "PROGRAM_SET" "a text package with AUDIO_ENCODE")
             (fc (fx-plan (at wq 0) (at wq 1) (p32 (at wq 2) 32 1) (at wq 3)) "PROGRAM_SET" "STEP twice")
             (fc (fx-plan (at wq 0) (at wq 1) (p32 (at wq 2) 36 0) (at wq 3)) "PROGRAM_COVER" "programs sharing op 0")
@@ -701,7 +734,34 @@
             (fc (fx-plan p ts (p32 (set-byte pl 68 1) 72 1) mp) "OP_RECORD" "operand view 1 of 1") (fc (fx-plan p ts (set-byte pl 68 1) mp) "OK" "one operand")
             (fc (fx-plan p ts (set-byte pl 68 6) mp) "OK" "six operands") (fc (fx-plan p ts (p32 (set-byte pl 68 6) 92 1) mp) "OP_RECORD" "sixth operand view 1 of 1")
             (fc (fx-plan p ts (p32 pl 92 1) mp) "OK" "an unused operand slot is not read"))
-      (tensor-view-cases p ts pl mp aq))))
+      (tensor-view-cases p ts pl mp aq) (multi-op-cases b) (program-mode-cases w))))
+
+;; A text plan of one STEP program of three ops over three views (buffer 0, buffer 1 and the F32 tensor 0, whole):
+;; an EMBED reading views 0 and 2, an ADD over views 0, 1 and 2, and a LOGITS reading view 1; its prefix with the
+;; counts it needs.
+(def- multi-op-plan ((b str) (ops (list af/AmpkOp)) (views (list af/AmpkView))) -> Fixture
+  (let* ((q (parts4 b)) (pl (af/plan-section (list (af/make-ampkprogram 1 0 (len ops))) views ops))
+         (p2 (p32 (p32 (at q 0) (fx+ 640 28) (len ops)) (fx+ 640 32) (len views))))
+    (fx-plan (relayout p2 (kind-slot p2 4 0) (len pl)) (at q 1) pl (at q 3))))
+
+;; The three views of multi-op-plan, the third with the given reserved word.
+(def- multi-views ((reserved i64)) -> (list af/AmpkView)
+  (list (af/make-ampkview 0 0 0 4 4 1) (af/make-ampkview 1 0 0 1024 1024 1) (af/make-ampkview (fx+ 2147483648 0) 0 0 256 256 (fx+ 1 reserved))))
+
+;; Multi-op cases: the plan accepted, then an out-of-range view id in its last op and a bad last view.
+(def- multi-op-cases ((b str)) -> (list Case)
+  (let ((ops (lambda ((last (list i64))) -> (list af/AmpkOp)
+               (list (af/make-ampkop 1 0 (list 0 2) nil 0 0) (af/make-ampkop 7 0 (list 0 1 2) (list 64) 0 0) (af/make-ampkop 21 0 last nil 0 0)))))
+    (list (fc (multi-op-plan b (ops (list 1)) (multi-views 0)) "OK" "one program of three ops over three views")
+          (fcw (multi-op-plan b (ops (list 3)) (multi-views 0)) "OP_RECORD" 2 "the last op naming view 3 of 3")
+          (fcw (multi-op-plan b (ops (list 1)) (multi-views 1)) "VIEW_BYTES" 2 "the last view with two rows of a one-row tensor"))))
+
+;; Row mode n per program (Section 6.2): in the Whisper plan (programs STEP of op 0 and AUDIO_ENCODE of op 1, one
+;; view at 48), a row mode n view used by the AUDIO_ENCODE op is rejected and used by the STEP op accepted.
+(def- program-mode-cases ((w str)) -> (list Case)
+  (let* ((q (parts4 w)) (n-view (p32 (p32 (at q 2) 52 1) 72 0)))
+    (list (fcw (fx-plan (at q 0) (at q 1) (set-byte n-view 148 1) (at q 3)) "VIEW_ROWS" 0 "row mode n in an AUDIO_ENCODE op")
+          (fc (fx-plan (at q 0) (at q 1) (set-byte n-view 84 1) (at q 3)) "OK" "row mode n in a STEP op"))))
 
 ;; Tensor view cases (Section 6.2) on the base package's tensors (0: F32 [64]; 1: Q8_0 [64, 2], rows of 68 bytes;
 ;; 2: Q4_0 layout 1 [64, 6]) and the every-type package's layout 3 tensors (10: Q4_K [512, 3]; 11: Q6_K [256, 2, 2]).
@@ -721,7 +781,8 @@
           (fc (fx-plan p ts (tv 2 0 0 0 7) mp) "VIEW_BYTES" "interleaved view past its rows") (fc (fx-plan p ts (tv 2 0 4 0 6) mp) "VIEW_BYTES" "interleaved view with a stride")
           (fc (fx-plan p ts (tv 2 0 0 4 6) mp) "VIEW_BYTES" "interleaved view with row bytes") (fc (fx-plan p ts (tv 2 64 0 0 6) mp) "VIEW_BYTES" "interleaved view at an offset")
           (fc (fx-plan p ts (tv 2 4294967296 0 0 6) mp) "VIEW_BYTES" "interleaved view at 2^32")
-          (fc (fx-plan (at aq 0) (at aq 1) (av 10 3) (at aq 3)) "OK" "whole view of a layout 3 tensor") (fc (fx-plan (at aq 0) (at aq 1) (av 11 4) (at aq 3)) "OK" "whole view of a 3-D layout 3 tensor")
+          (fc (fx-plan (at aq 0) (at aq 1) (av 10 3) (at aq 3)) "OK" "whole view of a layout 3 tensor")
+          (fc (fx-plan (at aq 0) (at aq 1) (av 6 9) (at aq 3)) "OK" "whole view of a layout 2 tensor") (fc (fx-plan (at aq 0) (at aq 1) (av 6 8) (at aq 3)) "VIEW_BYTES" "layout 2 view short of its rows") (fc (fx-plan (at aq 0) (at aq 1) (av 11 4) (at aq 3)) "OK" "whole view of a 3-D layout 3 tensor")
           (fc (fx-plan (at aq 0) (at aq 1) (av 11 2) (at aq 3)) "VIEW_BYTES" "3-D layout 3 view counting one dimension")
           (fc (fx-plan (at aq 0) (at aq 1) (p32 (p32 (p32 (p64 (p32 (p32 apl 32 (fx+ two31 12)) 36 0) 40 0) 48 64) 52 64) 56 8) (at aq 3)) "OK" "view of all 8 rows of a 4-D tensor")
           (fc (fx-plan (at aq 0) (at aq 1) (p32 (p32 (p32 (p64 (p32 (p32 apl 32 (fx+ two31 12)) 36 0) 40 256) 48 64) 52 64) 56 4) (at aq 3)) "OK" "slice of the last 4 rows of a 4-D tensor"))))
@@ -787,7 +848,25 @@
              (mp2 (p16 (p32 (cat (sub mp 0 r) (sub mp (fx+ r 8) (len mp))) (fx+ 16 (fx+ (fx* 32 buf) 4)) 0) 10 (fx- nr 1)))
              (p2 (p32 (at q 0) (fx+ 640 20) (fx- nr 1))))
         (missing-role-cases pkg (fx+ j 1)
-                            (cons (fc (fx-plan (relayout p2 (kind-slot p2 5 0) (len mp2)) (at q 1) (at q 2) mp2) "ROLE_SET" (cat "role " (cat (str role) " missing"))) acc))))))
+                            (cons (fcw (fx-plan (relayout p2 (kind-slot p2 5 0) (len mp2)) (at q 1) (at q 2) mp2) "ROLE_SET" role (cat "role " (cat (str role) " missing"))) acc))))))
+
+;; For a package of a kind, every role of 1..13 its kind does not bind, put in place of its first role entry: the
+;; role set must name it.
+(def- extra-role-cases ((pkg str) (kind i64) (tok bool)) -> (list Case)
+  (extra-role-loop pkg (cdr (kind-sets kind tok)) 1 nil))
+
+;; Roles r .. 13.
+(def- extra-role-loop ((pkg str) (allowed (list i64)) (r i64) (acc (list Case))) -> (list Case)
+  (if (fx> r 13)
+    (reverse acc)
+    (let* ((q (parts4 pkg)) (mp (at q 3)) (first-entry (fx+ 16 (fx* 32 (u16-at mp 8)))))
+      (extra-role-loop pkg allowed (fx+ r 1)
+                       (if (has-int allowed r) acc
+                         (cons (fcw (fx-plan (at q 0) (at q 1) (at q 2) (p16 mp first-entry r)) "ROLE_SET" r (cat "role " (cat (str r) (cat " in kind " (str (u16-at (at q 0) 640))))))
+                               acc))))))
+
+;; Whether x is in xs.
+(def- has-int ((xs (list i64)) (x i64)) -> bool (cond ((null xs) nil) ((fx= (car xs) x) t) (t (has-int (cdr xs) x))))
 
 ;; The exact role sizes of Appendix A.6, computed by hand for the test packages, as (package index, role, bytes)
 ;; over the list of role-size-packages.
@@ -840,15 +919,19 @@
                             (append (append (generated-cases v 3 (range-fields) (other-fields)) (generated-cases i 4 (range-fields) (other-fields)))
                                     (append (append (tensors-cases b a) (limit-cases b))
                                             (append (append (plan-cases b w v a) (memplan-cases b k v (whisper16-package)))
-                                                    (missing-roles (list b k w (whisper16-package) v i))))))))))
+                                                    (append (missing-roles (list b k w (whisper16-package) v i))
+                                                            (append (append (extra-role-cases b 1 nil) (extra-role-cases k 1 t))
+                                                                    (append (extra-role-cases w 2 t) (append (extra-role-cases v 3 nil) (extra-role-cases i 4 nil)))))))))))))
 
 ;; Check each case's Alien verdict against the rule written out for it; returns failures.
 (def- check-cases ((cs (list Case))) -> i64 !io
   (if (null cs)
     0
     (let* ((c (car cs)) (v (alien-verdict (case-fx c))) (got (ac/verdict-check v))
-           (ok (if (fx= (case-want c) 0) (fx= (ac/verdict-status v) 0) (and (fx= (ac/verdict-status v) 2) (fx= got (case-want c))))))
-      (fx+ (if ok 0 (progn (print-err (cat "[FAIL] format fixture '" (cat (case-label c) (cat "': " (cat (vline v) (cat ", want rule " (str (case-want c)))))))) 1))
+           (ok (if (fx= (case-want c) 0) (fx= (ac/verdict-status v) 0)
+                 (and (fx= (ac/verdict-status v) 2) (fx= got (case-want c)) (or (fx< (case-where c) 0) (fx= (ac/verdict-where v) (case-where c)))))))
+      (fx+ (if ok 0 (progn (print-err (cat "[FAIL] format fixture '" (cat (case-label c) (cat "': " (cat (vline v) (cat ", want rule " (cat (str (case-want c))
+                                                                                                                   (if (fx< (case-where c) 0) "" (cat " at " (str (case-where c))))))))))) 1))
            (check-cases (cdr cs))))))
 
 ;;; ---- Random mutants ----
@@ -862,7 +945,7 @@
 (def- mutate ((b str) (s0 i64) (lim i64)) -> str
   (let* ((s1 (xs s0)) (s2 (xs s1)) (s3 (xs s2)) (kind (fxand s1 7)))
     (cond
-      ((fx= kind 0) (sub b 0 (fx- (len b) (fx+ 1 (fxmod s2 4096)))))
+      ((fx= kind 0) (sub b 0 (fx- (len b) (fx+ 1 (fxmod s2 (if (fx< (len b) 4096) (if (fx< (len b) 1) 1 (len b)) 4096))))))
       ((fx= kind 1) (cat b (af/zeros (fx+ 1 (fxmod s2 64)))))
       (t (let ((b1 (set-byte b (fxmod s2 lim) (fxxor (byte b (fxmod s2 lim)) (fx+ 1 (fxmod (fxshr s3 8) 255))))))
            (if (fx< kind 5) b1 (set-byte b1 (fxmod s3 lim) (fxshr s3 16))))))))
@@ -1052,9 +1135,19 @@
                       (refused-memplan 64 (list (af/make-ampkbuffer t 281474976710656 64 6)) nil) (refused-memplan 64 nil (list (af/make-ampkrole 65537 0)))
                       (refused-memplan 64 nil (list (af/make-ampkrole 1 4294967296)))
                       (not (refused-plan (list (af/make-ampkprogram 1 0 1)) v1 (list (af/make-ampkop 34 65535 (list 0 0 0 0 0 0) (list 1 2 3 4 5 6) 4294967295 0)))))))
-    (if (all-true cases)
-      (progn (print (cat "[PASS] format packer encoders: " (cat (str (len cases)) " records refused rather than narrowed, and fields at their widths written"))) 0)
+    (if (and (all-true cases) (records-exact))
+      (progn (print (cat "[PASS] format packer encoders: " (cat (str (len cases)) " records refused rather than narrowed; a full op and view record match their byte layouts"))) 0)
       (progn (print-err "[FAIL] format packer encoders: a record that does not fit was written, or one that fits was refused") 1))))
+
+;; Whether a fully populated op record and a view record with a mode and an offset encode to the byte layouts of
+;; Appendix A.5, written out here.
+(def- records-exact () -> bool
+  (let* ((pl (af/plan-section (list (af/make-ampkprogram 1 0 1)) (list (af/make-ampkview 2147483651 2 4294967300 72 68 0))
+                              (list (af/make-ampkop 34 513 (list 0 0 0 0 0 0) (list 1 2 3 4 5 6) 1065353216 3212836864))))
+         (view (bytes-concat (list (af/le32 2147483651) (af/le32 2) (af/le32 4) (af/le32 1) (af/le32 72) (af/le32 68) (af/le32 0) (af/le32 0))))
+         (op (bytes-concat (list (af/le16 34) (af/le16 513) (bytes-byte 6) (bytes-byte 0) (af/le16 0) (af/zeros 24)
+                                 (af/le32 1) (af/le32 2) (af/le32 3) (af/le32 4) (af/le32 5) (af/le32 6) (af/le32 1065353216) (af/le32 3212836864)))))
+    (and (equal (sub pl 32 64) view) (equal (sub pl 64 128) op))))
 
 ;; Whether plan-error refuses the records and plan-section writes nothing for them.
 (def- refused-plan ((ps (list af/AmpkProgram)) (vs (list af/AmpkView)) (os (list af/AmpkOp))) -> bool
@@ -1205,8 +1298,10 @@
 (def- run-wasm ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs !fs-ro !exec)
   (let ((cl (find-wasm-clang dir)) (ld (find-wasm-ld)) (nd (sh/which "node")) (bn (sh/which "bun")))
     (cond
-      ((null cl) (skip "format checkers wasm32: no clang that targets wasm32 (set WASM_CC)"))
-      ((null ld) (skip "format checkers wasm32: wasm-ld not found (set WASM_LD or put wasm-ld on PATH)"))
+      ((or (null cl) (null ld))
+       (let ((why (if (null cl) "no clang that targets wasm32 (set WASM_CC)" "wasm-ld not found (set WASM_LD or put wasm-ld on PATH)")))
+         (fx+ (skip (cat "format wasm32 build: " why))
+              (fx+ (skip (cat "format checkers wasm32 under node: " why)) (skip (cat "format checkers wasm32 under bun: " why))))))
       (t (let* ((objs (wasm-objs cl (append (validator-srcs) (inputs-of "format-wasm")) dir nil))
                 (wasm (cat dir "/format.wasm"))
                 (err (cdr objs))
@@ -1222,6 +1317,18 @@
                          (if (null bn) (skip "format checkers wasm32 under bun: bun not found")
                            (compare-run "wasm32 under bun" c (list bn (input-of "wasm-driver") wasm fix) want))))))))))
 
+;; The fixtures through the shipped archive itself: make ml-mobile-runtime builds libampk.a with the environment's
+;; compiler (its validation units as cold units at -Os), and the harness links against it.
+(def- run-archive ((fix str) (want (list str)) (dir str)) -> i64 (!io !fs-ro !exec)
+  (let ((mk (sh/which "make")) (cc (sh/which (car (s/split-ws (or (sh/getenv "CC") "cc"))))) (cl (or (sh/sys-which "clang") (sh/sys-which "gcc"))))
+    (if (or (null mk) (null cc) (null cl))
+      (skip "format checkers through libampk.a: make or a C compiler not found")
+      (let* ((lib-dir (cat dir "/archive")) (b (sh/exec-cmd (list mk "-s" (cat "MLM_BUILD=" lib-dir) "ml-mobile-runtime") "")) (bin (cat dir "/format-archive"))
+             (c (if (fx= (at b 0) 0)
+                  (sh/exec-cmd (cons cl (append (base-flags) (append (list "-O2") (append (inputs-of "format-hosted") (list (cat lib-dir "/libampk.a") "-o" bin))))) "")
+                  b)))
+        (compare-run "through libampk.a" c (list bin fix) want)))))
+
 ;; The guard canaries: the harness reading one byte before a leading-guarded buffer and one after a trailing-guarded
 ;; one must die on the guard page (SIGSEGV, or SIGBUS on Apple), natively and on AArch64 under qemu.
 (def- run-canaries ((dir str)) -> i64 (!io !fs-ro !exec)
@@ -1230,17 +1337,17 @@
       (skip "format guard canaries: clang not found")
       (let* ((bin (cat dir "/format-canary")) (c (build-hosted cl (list "-O2") (validator-srcs) bin))
              (a64 (cat dir "/format-a64"))
-             (native (if (fx= (at c 0) 0) (fx+ (canary-run "native lead" (list bin "--canary" "lead")) (canary-run "native trail" (list bin "--canary" "trail")))
+             (native (if (fx= (at c 0) 0) (fx+ (canary-run "native lead" dir (list bin "--canary" "lead")) (canary-run "native trail" dir (list bin "--canary" "trail")))
                        (progn (print-err (cat "[FAIL] format guard canaries build: " (at c 2))) 1))))
         (fx+ native
              (if (or (null lld) (null qemu) (not (sh/file-p a64)))
                (skip "format guard canaries AArch64: ld.lld, qemu-aarch64 or the AArch64 harness missing")
-               (fx+ (canary-run "aarch64 lead" (list qemu "-cpu" "max" a64 "--canary" "lead"))
-                    (canary-run "aarch64 trail" (list qemu "-cpu" "max" a64 "--canary" "trail")))))))))
+               (fx+ (canary-run "aarch64 lead" dir (list qemu "-cpu" "max" a64 "--canary" "lead"))
+                    (canary-run "aarch64 trail" dir (list qemu "-cpu" "max" a64 "--canary" "trail")))))))))
 
 ;; One canary: the harness must die with SIGSEGV (139), SIGBUS (135 or 138); returns failures.
-(def- canary-run ((label str) (argv (list str))) -> i64 (!io !exec)
-  (let ((rc (at (sh/exec-cmd argv "") 0)))
+(def- canary-run ((label str) (dir str) (argv (list str))) -> i64 (!io !exec)
+  (let ((rc (at (sh/exec-cmd (append (list "sh" "-c" "cd \"$0\" && ulimit -c 0 && exec \"$@\"" dir) argv) "") 0)))
     (if (or (fx= rc 139) (fx= rc 135) (fx= rc 138))
       (progn (print (cat "[PASS] format guard canary " (cat label (cat ": the guard page faults (exit " (cat (str rc) ")"))))) 0)
       (progn (print-err (cat "[FAIL] format guard canary " (cat label (cat ": exit " (cat (str rc) ", want a fault on the guard page"))))) 1))))
@@ -1355,7 +1462,9 @@
         (cons "*row_bytes = ampk_le32(e + 16) / elems * bytes;" "*row_bytes = ampk_le32(e + 16) * bytes;")
         (cons "dt == AMPK_DT_Q8_0 ? 34" "dt == AMPK_DT_Q8_0 ? 36") (cons "opcode < AMPK_OP_EMBED || " "") (cons "opcode > AMPK_OP_MAX || " "")
         (cons "opcode > AMPK_OP_MAX || " "opcode >= AMPK_OP_MAX || ") (cons "n > AMPK_OP_SLOTS || " "") (cons "n > AMPK_OP_SLOTS || " "n >= AMPK_OP_SLOTS || ")
-        (cons "o[AMPK_O_RESERVED8] != 0 ||" "0 ||") (cons "ampk_le16(o + AMPK_O_RESERVED16) != 0) {" "0) {") (cons "if (s < n && vid >= nv) return" "if (0) return")
+        (cons "o[AMPK_O_RESERVED8] != 0 ||" "0 ||") (cons "ampk_le16(o + AMPK_O_RESERVED16) != 0) {" "0) {") (cons "if (vid >= nv) return reject(d, AMPK_CHK_OP_RECORD, i);" "if (0) return reject(d, AMPK_CHK_OP_RECORD, i);")
+        (cons "if (kind != AMPK_PROG_STEP && ampk_le32(v0 + 32u * vid + AMPK_V_MODE) == AMPK_ROWS_N) return" "if (0) return")
+        (cons "if (i >= first && i - first < count) return" "if (i >= first) return")
         (cons "if (ampk_le64(m + AMPK_MP_REGION) != ampk_le64(pi->meta + AMPK_M_STATIC_REGION)) return" "if (0) return")
         (cons "if (nb != meta32(pi, AMPK_M_BUFFER_COUNT)) return" "if (0) return") (cons "if (nr != meta32(pi, AMPK_M_ROLE_COUNT)) return" "if (0) return")
         (cons "if (ampk_le32(m + AMPK_MP_RESERVED) != 0) return" "if (0) return") (cons "if (ampk_le32(b + AMPK_B_ID) != i) return" "if (0) return")
@@ -1422,30 +1531,38 @@
       ((fx>= rc 128) (print-err (cat "[FAIL] " (cat what (cat " crashed the harness (exit " (cat (str rc) "): a mutation must change a verdict"))))) 1)
       (t (print-err (cat "[FAIL] " (cat what (cat " ended the harness with exit " (cat (str rc) (cat ": " (at r 2))))))) 1))))
 
-;; The full tier's 50,000 random plan mutants (Section 9: a differential test on 50,000 mutated plans per run), in
-;; five shards of 10,000 so every fixture file stays within the harness input cap, each compared under the clang
-;; -O2, gcc -O2 and trapping UBSan harnesses the main comparison built; returns failures and skip marks.
+;; The full tier's 50,000 random plan mutants (Sections 10.1 and 10.2: a differential test on 50,000 mutated plans
+;; per run, under ASan and UBSan with a memory cap), in five shards of 10,000 so every fixture file stays within the
+;; harness input cap, each compared under the clang -O2, gcc -O2, trapping UBSan and ASan+UBSan harnesses the main
+;; comparison built (a missing one is a counted skip), inside a systemd-run memory cap when the host has one;
+;; returns failures and skip marks.
 (def- run-plan-shards ((dir str)) -> i64 (!io !fs !fs-ro !exec)
-  (let ((bad (shards-loop (valid-packages) 0 5 dir 0)))
-    (if (fx= bad 0) (print "[PASS] format plan mutants: 50000 random plan mutants, the C validator and the Alien checker agree on every one") nil)
-    bad))
+  (let* ((cap (memory-cap)) (cap-skip (if (null cap) (skip "format plan mutants memory cap: systemd-run --user is unavailable, so the shards run uncapped") 0))
+         (bad (shards-loop (valid-packages) 0 5 dir cap 0)) (fails (fxand bad 1048575)))
+    (if (fx= fails 0) (print "[PASS] format plan mutants: 50000 random plan mutants, the C validator and the Alien checker agree on every one") nil)
+    (fx+ cap-skip bad)))
+
+;; The systemd-run prefix that caps a child's memory at 4 GiB, or nil when the host cannot run it.
+(def- memory-cap () -> (list str) (!io !fs-ro !exec)
+  (let ((sr (sh/which "systemd-run")) (argv (list "systemd-run" "--user" "--scope" "-q" "-p" "MemoryMax=4G")))
+    (if (and (not (null sr)) (fx= (at (sh/exec-cmd (append argv (list "true")) "") 0) 0)) argv nil)))
 
 ;; Shards k .. n - 1.
-(def- shards-loop ((valid (list str)) (k i64) (n i64) (dir str) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
+(def- shards-loop ((valid (list str)) (k i64) (n i64) (dir str) (cap (list str)) (acc i64)) -> i64 (!io !fs !fs-ro !exec)
   (if (fx>= k n)
     acc
     (let* ((fxs (random-plan-fixtures valid valid 10000 (fx+ 1000003 (fx* k 7919)) nil))
            (fix (cat dir (cat "/plan_shard_" (cat (str k) ".bin")))) (exp (cat dir (cat "/plan_shard_" (cat (str k) ".txt"))))
            (want (write-fixtures fxs fix exp))
-           (bad (fx+ (shard-run (cat dir "/format-clang-O2") fix want k "clang-O2")
-                     (fx+ (shard-run (cat dir "/format-gcc-O2") fix want k "gcc-O2") (shard-run (cat dir "/format-ubsan") fix want k "trapping UBSan")))))
-      (shards-loop valid (fx+ k 1) n dir (fx+ acc bad)))))
+           (bad (fx+ (fx+ (shard-run (cat dir "/format-clang-O2") fix want k "clang-O2" cap) (shard-run (cat dir "/format-gcc-O2") fix want k "gcc-O2" cap))
+                     (fx+ (shard-run (cat dir "/format-ubsan") fix want k "trapping UBSan" cap) (shard-run (cat dir "/format-asan") fix want k "ASan+UBSan" cap)))))
+      (shards-loop valid (fx+ k 1) n dir cap (fx+ acc bad)))))
 
 ;; One shard under one harness build.
-(def- shard-run ((bin str) (fix str) (want (list str)) (k i64) (label str)) -> i64 (!io !fs-ro !exec)
+(def- shard-run ((bin str) (fix str) (want (list str)) (k i64) (label str) (cap (list str))) -> i64 (!io !fs-ro !exec)
   (if (not (sh/file-p bin))
     (skip (cat "format plan shard " (cat (str k) (cat " " (cat label ": the harness was not built")))))
-    (compare-run (cat "plan shard " (cat (str k) (cat " " label))) (vec 0 "" "") (list bin fix) want)))
+    (compare-run (cat "plan shard " (cat (str k) (cat " " label))) (vec 0 "" "") (append cap (list bin fix)) want)))
 
 ;;; ---- Entry ----
 
@@ -1517,12 +1634,13 @@
                                      (cat (str nrand) " random mutants"))))))))
              (expect-fails (fx+ (check-valid (valid-packages) 0) (check-cases cases)))
              (_e (if (fx= expect-fails 0) (print "[PASS] format expectations: every valid package accepted, every case gives its written rule (Alien checker)") nil))
-             (total (fx+ (fx+ (fx+ (fx+ expect-fails (check-role-sizes)) (check-constants)) (fx+ (fx+ (check-golden) (fx+ (check-layout-rules) (check-encoder-refusals))) (check-refusals (refusals) 0)))
+             (total (fx+ (fx+ (fx+ (fx+ (fx+ expect-fails (check-kind-sets)) (check-role-sizes)) (check-constants)) (fx+ (fx+ (check-golden) (fx+ (check-layout-rules) (check-encoder-refusals))) (check-refusals (refusals) 0)))
                          (fx+ (fx+ (run-native "clang" (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")) fix want dir)
                                    (run-native "gcc" (if full (list "-O0" "-O2" "-O3" "-Os") (list "-O2")) fix want dir))
                               (fx+ (fx+ (run-ubsan fix want dir) (run-asan fix want dir))
                                    (fx+ (fx+ (run-aarch64 fix want dir) (fx+ (run-canaries dir) (run-wasm fix want dir)))
-                                        (fx+ (run-mutations fix expected dir) (if full (run-plan-shards dir) 0)))))))
+                                        (fx+ (fx+ (run-mutations fix expected dir) (run-archive fix want dir))
+                                             (if full (run-plan-shards dir) (skip "format plan mutants: the 50,000 random plan mutants run in the full tier (--full)"))))))))
              (fails (fxand total 1048575))
              (skips (fxshr total 20)))
         (cond

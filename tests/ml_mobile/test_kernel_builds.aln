@@ -1254,9 +1254,20 @@
   (let* ((audited (unit-paths (units)))
          (built (append (append (mk-unit-paths (mk-flags "" "MLM_UNITS")) (mk-unit-paths (mk-flags "" "MLM_COLD_UNITS")))
                         (list "ext/ml_mobile/ampk_tier_dotprod.c" "ext/ml_mobile/ampk_fenv.c")))
-         (fails (missing-units (ext-c-files) audited built)))
-    (if (fx= fails 0) (print "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile") nil)
+         (fails (fx+ (missing-units (ext-c-files) audited built) (check-cold-units))))
+    (if (fx= fails 0) (print "[PASS] unit lists: every ext/ml_mobile/*.c is audited and built by the Makefile, the validation units cold at -Os") nil)
     fails))
+
+;; The validation units must be exactly the Makefile's cold units, built by its cold rule with MLM_COLD_FLAGS last
+;; among the optimization flags (Section 7.1); returns the failure count.
+(def- check-cold-units () -> i64 (!io !fs-ro)
+  (let ((cold (mk-flags "" "MLM_COLD_UNITS")) (rule "$(CC) $(MLM_CFLAGS) $(MLM_COLD_FLAGS) $(MLM_ISA) -I$(MLM_DIR) -c $(MLM_DIR)/$$u.c"))
+    (cond
+      ((not (equal cold (list "ampk_validate" "ampk_plan")))
+       (print-err (cat "[FAIL] unit lists: MLM_COLD_UNITS is '" (cat (string-join cold " ") "', want 'ampk_validate ampk_plan'"))) 1)
+      ((not (s/contains (read-file "Makefile") (cat "for u in $(MLM_COLD_UNITS); do " rule))) (print-err "[FAIL] unit lists: the Makefile's cold rule is not the audited one") 1)
+      ((has-word (mk-flags "" "MLM_UNITS") "ampk_validate") (print-err "[FAIL] unit lists: a validation unit is also a hot unit") 1)
+      (t 0))))
 
 ;; The paths of the audited units.
 (def- unit-paths ((us (list (pair str str)))) -> (list str)

@@ -119,23 +119,35 @@
           ((not (view-bytes-ok pl v ts tensor id rows)) (bad 87 i))
           (t (views-loop pl ts (fx+ i 1) nv v0 nt nbuf has-step))))))
 
-  ;; Op records from i: a known opcode, reserved zero, at most six operands, and each operand's view id below the
-  ;; view count (the slots past the operand count are not read).
+  ;; Op records from i: a known opcode, reserved zero, at most six operands, each operand's view id below the view
+  ;; count (the slots past the operand count are not read), and no row mode n view in an op of a program other than
+  ;; STEP.
   (def- ops-loop ((pl str) (i i64) (no i64) (o0 i64) (nv i64)) -> ac/Verdict
     (if (fx>= i no)
       (ok)
       (let* ((o (fx+ o0 (fx* 64 i))) (opcode (u16 pl o)) (n (byte pl (fx+ o 4))))
-        (if (or (fx< opcode 1) (fx> opcode 34) (fx> n 6) (not (fx= (byte pl (fx+ o 5)) 0)) (not (fx= (u16 pl (fx+ o 6)) 0))
-                (not (slots-ok pl (fx+ o 8) 0 n nv)))
+        (if (or (fx< opcode 1) (fx> opcode 34) (fx> n 6) (not (fx= (byte pl (fx+ o 5)) 0)) (not (fx= (u16 pl (fx+ o 6)) 0)))
           (bad 88 i)
-          (ops-loop pl (fx+ i 1) no o0 nv)))))
+          (let ((v (slots-verdict pl (fx+ o 8) 0 n nv i (op-program pl i 0 (u32 pl 0)) (fx+ 16 (fx* 16 (u32 pl 0))))))
+            (if (ok-p v) (ops-loop pl (fx+ i 1) no o0 nv) v))))))
 
-  ;; Whether the operand slots from s below n hold view ids under nv.
-  (def- slots-ok ((pl str) (at0 i64) (s i64) (n i64) (nv i64)) -> bool
-    (cond
-      ((fx>= s n) t)
-      ((fx>= (u32 pl (fx+ at0 (fx* 4 s))) nv) nil)
-      (t (slots-ok pl at0 (fx+ s 1) n nv))))
+  ;; The program kind owning op i, from descriptor j (0 when none does).
+  (def- op-program ((pl str) (i i64) (j i64) (np i64)) -> i64
+    (if (fx>= j np)
+      0
+      (let* ((e (fx+ 16 (fx* 16 j))) (first (u32 pl (fx+ e 4))) (count (u32 pl (fx+ e 8))))
+        (if (and (fx>= i first) (fx< (fx- i first) count)) (u32 pl e) (op-program pl i (fx+ j 1) np)))))
+
+  ;; The operand slots from s below n of op i in a program of kind: each a view id under nv, and not a row mode n
+  ;; view outside STEP.
+  (def- slots-verdict ((pl str) (at0 i64) (s i64) (n i64) (nv i64) (i i64) (kind i64) (v0 i64)) -> ac/Verdict
+    (if (fx>= s n)
+      (ok)
+      (let ((vid (u32 pl (fx+ at0 (fx* 4 s)))))
+        (cond
+          ((fx>= vid nv) (bad 88 i))
+          ((and (not (fx= kind 1)) (fx= (u32 pl (fx+ v0 (fx+ (fx* 32 vid) 4))) 1)) (bad 86 vid))
+          (t (slots-verdict pl at0 (fx+ s 1) n nv i kind v0))))))
 
   ;; The MEMPLAN header: the static region and the counts equal to META's, reserved zero and the exact length.
   (def- check-memplan-header ((p str) (mp str)) -> ac/Verdict
@@ -229,7 +241,8 @@
   ;; TENSORS bytes unlike the accepted section give status 1 (AMPK_ERR_ARG), as in the C validator.
   (def check-plan ((p str) (ts str) (pl str) (mp str)) -> ac/Verdict
     (let* ((count (u32 p 12)) (kind (meta32 p 0)))
-      (if (or (fx< (len ts) 16) (not (fx= (len ts) (kind-size p 2 0 count))) (not (fx= (len ts) (fx+ 16 (fx+ (fx* 64 (u32 ts 0)) (fx* 16 (u32 ts 4)))))))
+      (if (or (not (has-kind p 4 0 count)) (not (has-kind p 5 0 count)) (fx< (len ts) 16) (fx> (meta32 p 16) 1024)
+              (not (fx= (len ts) (kind-size p 2 0 count))) (not (fx= (len ts) (fx+ 16 (fx+ (fx* 64 (u32 ts 0)) (fx* 16 (u32 ts 4)))))))
         (ac/make-verdict 1 0 0)
         (check-plan-parts p ts pl mp count kind))))
 
