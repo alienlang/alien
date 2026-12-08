@@ -13,10 +13,10 @@ Runnable examples demonstrating **AlienBrowser**: the live zero-import Retina Hi
 ## 2. Live Interactive WebAssembly Browser Playground (`web/` + `browser_wasm.aln`)
 
 Try it live at **[https://yariv.github.io/alien/browser/](https://yariv.github.io/alien/browser/)**!
-Compiled to `wasm32-web` with **0 Wasm imports** and **24 C-ABI exports** (16 core audit/render/shell/CORS/SRI exports + 8 stateful HiDPI TrueType real-browser exports):
+Compiled to `wasm32-web` with **0 Wasm imports** and **30 C-ABI exports** (16 core audit/render/shell/CORS/SRI exports + 8 stateful HiDPI TrueType exports + 6 V9 external CSS, decoded image, subresource, interactive form input, and Find-in-Page exports):
 - **Real URL loading & forgiving HTML5/CSS4/JS-DOM engine (`browser.web_engine`):** Enter real `https://` URLs (`example.com`, `info.cern.ch`, `lite.cnn.com`, `text.npr.org`, `en.wikipedia.org/wiki/...`) or `aml://home`, with `sec_url` SSRF auditing, sleek top loading progress indicator, clickable links with hover preview, smooth wheel/touch scroll, and graceful ignore of unknown tags/CSS/ES2024 syntax.
 - **Crisp Retina HiDPI TrueType typography:** Pure-Alien `lib/ttf.aln` + `browser.glyph_atlas` rendering SIL OFL 1.1 subsetted `sans.ttf`, `bold.ttf`, and `mono.ttf` (`51 KiB` gz total) at exact `devicePixelRatio` physical pixels (`8.3 ms` 1600x1000 scroll repaint).
-- **Live Markup (`</>`) & DevTools (`⚙`) drawers:** Edit HTML, CSS, JS, or AML live with immediate keystroke rerendering, plus read-only DevTools security/DOM inspection (**320** Lean 4 `0 sorry` proofs).
+- **Live Markup (`</>`) & DevTools (`⚙`) drawers:** Edit HTML, CSS, JS, or AML live with immediate keystroke rerendering, plus read-only DevTools security/DOM inspection (**350** Lean 4 `0 sorry` proofs).
 
 ```sh
 build/alien --target wasm32-web -O2 --lib-dir lib \

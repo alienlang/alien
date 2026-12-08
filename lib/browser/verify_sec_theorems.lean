@@ -4687,4 +4687,250 @@ theorem amlv1_tx_prefix_rollback_isolates_failure {α : Type} (s0 : α)
   simp only [amlv1TxSeq, amlv1_commit_on_ok]
   rw [amlv1_rollback_on_error (f1 s0) (f2 (f1 s0)) errStatus herr]
 
+/-! ### Part 21: V9 Security Kernels (Brotli, External CSS/Image Subresources, Image Dim, Form URL, Multi-Tab) -/
+
+/-- Brotli decompression budget predicate matching `sec-brotli-budget-ok`. -/
+def brotliBudgetOk (rawLen outLen maxOut winBits : Int) : Bool :=
+  let cap := if rawLen * 20 > 262144 then rawLen * 20 else 262144
+  decide (0 ≤ rawLen ∧ 0 ≤ outLen ∧ 0 ≤ winBits ∧ outLen ≤ maxOut ∧ outLen ≤ cap ∧ winBits ≤ 22)
+
+/-- Theorem 293 (Brotli Window Cap): any sliding window exceeding 22 bits (4 MiB) is rejected. -/
+theorem brotli_window_exceeds_4mib_rejected (rawLen outLen maxOut winBits : Int)
+    (hwin : winBits > 22) :
+    brotliBudgetOk rawLen outLen maxOut winBits = false := by
+  unfold brotliBudgetOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 294 (Brotli Bomb Ratio Rejection): outputs exceeding both 256 KiB and 20x raw length
+    are unconditionally rejected. -/
+theorem brotli_bomb_ratio_rejected (rawLen outLen maxOut winBits : Int)
+    (h1 : outLen > 262144) (h2 : outLen > rawLen * 20) :
+    brotliBudgetOk rawLen outLen maxOut winBits = false := by
+  unfold brotliBudgetOk
+  dsimp only
+  simp only [decide_eq_false_iff_not]
+  split <;> omega
+
+/-- Theorem 295 (Brotli Output Monotonicity): shrinking a valid non-negative output length stays
+    within the Brotli budget. -/
+theorem brotli_budget_monotone_out (rawLen out1 out2 maxOut winBits : Int)
+    (h0 : 0 ≤ out1) (hle : out1 ≤ out2)
+    (hok : brotliBudgetOk rawLen out2 maxOut winBits = true) :
+    brotliBudgetOk rawLen out1 maxOut winBits = true := by
+  unfold brotliBudgetOk at *
+  dsimp only at *
+  simp only [decide_eq_true_eq] at *
+  split at hok <;> simp_all <;> omega
+
+/-- Theorem 296 (Brotli Sound Ceiling): any admitted Brotli decode respects `maxOut`, the 4 MiB
+    window ceiling (`winBits <= 22`), and the `max(262144, rawLen * 20)` expansion cap. -/
+theorem brotli_budget_sound_ceiling (rawLen outLen maxOut winBits : Int)
+    (hok : brotliBudgetOk rawLen outLen maxOut winBits = true) :
+    outLen ≤ maxOut ∧ winBits ≤ 22 ∧ (outLen ≤ 262144 ∨ outLen ≤ rawLen * 20) := by
+  unfold brotliBudgetOk at hok
+  dsimp only at hok
+  simp only [decide_eq_true_eq] at hok
+  split at hok <;> omega
+
+/-- External CSS subresource admission predicate matching `sec-subresource-css-ok`. -/
+def subresourceCssOk (count totalBytes addBytes : Int) : Bool :=
+  decide (0 ≤ count ∧ count < 8 ∧ 0 ≤ totalBytes ∧ 0 ≤ addBytes ∧ totalBytes + addBytes ≤ 524288)
+
+/-- Theorem 297 (External CSS Count Cap): once 8 stylesheets are loaded, further loads fail closed. -/
+theorem subresource_css_cap_at_8_rejected (count totalBytes addBytes : Int) (h : count ≥ 8) :
+    subresourceCssOk count totalBytes addBytes = false := by
+  unfold subresourceCssOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 298 (External CSS 512 KiB Cap): any stylesheet pushing total bytes over 524,288 fails closed. -/
+theorem subresource_css_exceeds_512kib_rejected (count totalBytes addBytes : Int)
+    (h : totalBytes + addBytes > 524288) :
+    subresourceCssOk count totalBytes addBytes = false := by
+  unfold subresourceCssOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 299 (External CSS Monotonicity): a smaller non-negative stylesheet payload is also admitted. -/
+theorem subresource_css_monotone_add (count totalBytes add1 add2 : Int)
+    (h0 : 0 ≤ add1) (hle : add1 ≤ add2)
+    (hok : subresourceCssOk count totalBytes add2 = true) :
+    subresourceCssOk count totalBytes add1 = true := by
+  unfold subresourceCssOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 300 (External CSS Step Invariant): admitting a stylesheet keeps count `<= 8` and
+    cumulative bytes `<= 512 KiB`. -/
+theorem subresource_css_step_preserves_ceiling (count totalBytes addBytes : Int)
+    (hok : subresourceCssOk count totalBytes addBytes = true) :
+    count + 1 ≤ 8 ∧ totalBytes + addBytes ≤ 524288 := by
+  unfold subresourceCssOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Decoded image subresource admission predicate matching `sec-subresource-img-ok`. -/
+def subresourceImgOk (count totalPx addPx : Int) : Bool :=
+  decide (0 ≤ count ∧ count < 24 ∧ 0 ≤ totalPx ∧ 0 ≤ addPx ∧ totalPx + addPx ≤ 4194304)
+
+/-- Theorem 301 (Image Count Cap): once 24 images are loaded, further images fail closed. -/
+theorem subresource_img_cap_at_24_rejected (count totalPx addPx : Int) (h : count ≥ 24) :
+    subresourceImgOk count totalPx addPx = false := by
+  unfold subresourceImgOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 302 (Image 16 MiB RGBA Ceiling): any admitted image keeps total decoded RGBA bytes
+    `(totalPx + addPx) * 4 <= 16777216` and image count `<= 24`. -/
+theorem subresource_img_rgba_16mib_ceiling (count totalPx addPx : Int)
+    (hok : subresourceImgOk count totalPx addPx = true) :
+    (totalPx + addPx) * 4 ≤ 16777216 ∧ count + 1 ≤ 24 := by
+  unfold subresourceImgOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 303 (Image Budget Monotonicity): lower cumulative pixel usage preserves admission. -/
+theorem subresource_img_monotone_total (count total1 total2 addPx : Int)
+    (h0 : 0 ≤ total1) (hle : total1 ≤ total2)
+    (hok : subresourceImgOk count total2 addPx = true) :
+    subresourceImgOk count total1 addPx = true := by
+  unfold subresourceImgOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 304 (Image Budget Fail-Closed on Negative Inputs): negative counts or pixel sizes are rejected. -/
+theorem subresource_img_negative_rejected (count totalPx addPx : Int)
+    (hneg : count < 0 ∨ totalPx < 0 ∨ addPx < 0) :
+    subresourceImgOk count totalPx addPx = false := by
+  unfold subresourceImgOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Image dimension and decoded RGBA pixel ceiling predicate matching `sec-img-dim-clamp`. -/
+def imgDimClampOk (w h maxDim : Int) : Bool :=
+  decide (1 ≤ maxDim ∧ maxDim ≤ 4096 ∧ 1 ≤ w ∧ w ≤ maxDim ∧ 1 ≤ h ∧ h ≤ maxDim ∧ w * h ≤ 4194304)
+
+/-- Theorem 305 (Image Dimension RGBA Overflow-Freeness): every admitted `(w, h)` satisfies
+    `1 <= w * h` and `w * h * 4 <= 16777216` (16 MiB RGBA). -/
+theorem img_dim_clamp_rgba_overflow_free (w h maxDim : Int)
+    (hok : imgDimClampOk w h maxDim = true) :
+    1 ≤ w * h ∧ w * h * 4 ≤ 16777216 := by
+  unfold imgDimClampOk at hok
+  simp only [decide_eq_true_eq] at hok
+  rcases hok with ⟨_, _, hw1, _, hh1, _, hmul⟩
+  have hge1 : 1 ≤ w * h := by
+    have hmul_le : 1 * 1 ≤ w * h := Int.mul_le_mul hw1 hh1 (by omega) (by omega)
+    omega
+  exact ⟨hge1, by omega⟩
+
+/-- Theorem 306 (Image Dimension Fail-Closed): non-positive dimensions or `maxDim > 4096` fail closed. -/
+theorem img_dim_clamp_zero_or_neg_rejected (w h maxDim : Int)
+    (hbad : w ≤ 0 ∨ h ≤ 0 ∨ maxDim ≤ 0 ∨ maxDim > 4096) :
+    imgDimClampOk w h maxDim = false := by
+  unfold imgDimClampOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 307 (Image Dimension Exact Pixel Boundary): 4096x4096 (64 MiB RGBA) is rejected while
+    2048x2048 (16 MiB RGBA) is admitted. -/
+theorem img_dim_clamp_4096_square_rejected :
+    imgDimClampOk 4096 4096 4096 = false ∧ imgDimClampOk 2048 2048 4096 = true := by
+  decide
+
+/-- Theorem 308 (Image Dimension Symmetry): swapping width and height preserves the clamp decision. -/
+theorem img_dim_clamp_symmetric (w h maxDim : Int) :
+    imgDimClampOk w h maxDim = imgDimClampOk h w maxDim := by
+  unfold imgDimClampOk
+  have hcomm : w * h = h * w := Int.mul_comm w h
+  rw [hcomm]
+  by_cases h1 : 1 ≤ maxDim ∧ maxDim ≤ 4096 ∧ 1 ≤ w ∧ w ≤ maxDim ∧ 1 ≤ h ∧ h ≤ maxDim ∧ h * w ≤ 4194304
+  · have h2 : 1 ≤ maxDim ∧ maxDim ≤ 4096 ∧ 1 ≤ h ∧ h ≤ maxDim ∧ 1 ≤ w ∧ w ≤ maxDim ∧ h * w ≤ 4194304 := by
+      rcases h1 with ⟨a, b, c, d, e, f, g⟩
+      exact ⟨a, b, e, f, c, d, g⟩
+    simp [h1]
+  · have h2 : ¬(1 ≤ maxDim ∧ maxDim ≤ 4096 ∧ 1 ≤ h ∧ h ≤ maxDim ∧ 1 ≤ w ∧ w ≤ maxDim ∧ h * w ≤ 4194304) := by
+      intro hc
+      apply h1
+      rcases hc with ⟨a, b, c, d, e, f, g⟩
+      exact ⟨a, b, e, f, c, d, g⟩
+    simp [h1, h2]
+
+/-- Form submission URL scheme-lock and length predicate matching `sec-form-url-ok`.
+    Scheme codes: 0=UNKNOWN (incl. javascript:/file:), 1=HTTPS, 2=HTTP, 3=AML, 4=DATA_IMG. -/
+def formUrlOk (schemeCode urlLen : Int) : Bool :=
+  decide ((schemeCode = 1 ∨ schemeCode = 2) ∧ 1 ≤ urlLen ∧ urlLen ≤ 4096)
+
+/-- Theorem 309 (Form URL Scheme-Lock Non-Escalation): any scheme outside HTTP/HTTPS (including
+    `javascript:`, `file:`, `aml:`, `data:`) is unconditionally blocked. -/
+theorem form_url_blocks_non_http_schemes (schemeCode urlLen : Int)
+    (h1 : schemeCode ≠ 1) (h2 : schemeCode ≠ 2) :
+    formUrlOk schemeCode urlLen = false := by
+  unfold formUrlOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 310 (Form URL Length Bounds): empty (`<= 0`) or oversized (`> 4096`) URLs fail closed. -/
+theorem form_url_blocks_empty_and_oversized (schemeCode urlLen : Int)
+    (hlen : urlLen ≤ 0 ∨ urlLen > 4096) :
+    formUrlOk schemeCode urlLen = false := by
+  unfold formUrlOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 311 (Form URL Exact Boundary Admission): both HTTP and HTTPS at lengths 1 and 4096
+    are admitted. -/
+theorem form_url_http_https_boundary_valid :
+    formUrlOk 1 1 = true ∧ formUrlOk 1 4096 = true ∧
+    formUrlOk 2 1 = true ∧ formUrlOk 2 4096 = true := by
+  decide
+
+/-- Theorem 312 (Form URL Length Monotonicity): shortening a valid URL (to `>= 1`) keeps it valid. -/
+theorem form_url_monotone_shorter (schemeCode len1 len2 : Int)
+    (h1 : 1 ≤ len1) (hle : len1 ≤ len2)
+    (hok : formUrlOk schemeCode len2 = true) :
+    formUrlOk schemeCode len1 = true := by
+  unfold formUrlOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Bounded multi-tab slot predicate matching `sec-tab-slot-ok`. -/
+def tabSlotOk (tabCount slot : Int) : Bool :=
+  decide (1 ≤ tabCount ∧ tabCount ≤ 16 ∧ 0 ≤ slot ∧ slot < tabCount)
+
+/-- Theorem 313 (Multi-Tab Slot Bounds): any admitted slot is strictly within `[0, tabCount)` and `< 16`. -/
+theorem tab_slot_implies_in_bounds (tabCount slot : Int)
+    (hok : tabSlotOk tabCount slot = true) :
+    0 ≤ slot ∧ slot < tabCount ∧ slot < 16 ∧ tabCount ≤ 16 := by
+  unfold tabSlotOk at hok
+  simp only [decide_eq_true_eq] at hok
+  omega
+
+/-- Theorem 314 (Multi-Tab Slot OOB Rejection): out-of-range slots or tab counts outside `[1, 16]`
+    fail closed. -/
+theorem tab_slot_oob_rejected (tabCount slot : Int)
+    (hbad : slot < 0 ∨ slot ≥ tabCount ∨ tabCount ≤ 0 ∨ tabCount > 16) :
+    tabSlotOk tabCount slot = false := by
+  unfold tabSlotOk
+  simp only [decide_eq_false_iff_not]
+  omega
+
+/-- Theorem 315 (Multi-Tab Open Preserves Existing Slots): adding a tab below the 16-tab cap
+    preserves validity of every existing slot. -/
+theorem tab_slot_add_tab_preserves_existing (tabCount slot : Int)
+    (hcap : tabCount < 16) (hok : tabSlotOk tabCount slot = true) :
+    tabSlotOk (tabCount + 1) slot = true := by
+  unfold tabSlotOk at *
+  simp only [decide_eq_true_eq] at *
+  omega
+
+/-- Theorem 316 (Multi-Tab Close Active-Slot Clamp): closing a tab when `2 <= tabCount <= 16`
+    keeps `min slot (tabCount - 2)` valid for the remaining `tabCount - 1` tabs. -/
+theorem tab_slot_close_clamp_valid (tabCount slot : Int)
+    (hcnt : 2 ≤ tabCount ∧ tabCount ≤ 16) (hslot : 0 ≤ slot) :
+    tabSlotOk (tabCount - 1) (if slot ≤ tabCount - 2 then slot else tabCount - 2) = true := by
+  unfold tabSlotOk
+  simp only [decide_eq_true_eq]
+  split <;> omega
+
 end AlienBrowserSec

@@ -7,13 +7,17 @@
   <meta name="theme-color" content="#f6f7f9" media="(prefers-color-scheme: light)" />
   <meta name="theme-color" content="#16181d" media="(prefers-color-scheme: dark)" />
   <title>AlienBrowser (WebAssembly)</title>
-  <link rel="preload" href="./alien_browser.wasm?v=8.3" as="fetch" type="application/wasm" crossorigin />
-  <link rel="preload" href="./fonts/sans.ttf?v=8.3" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/bold.ttf?v=8.3" as="fetch" crossorigin />
-  <link rel="preload" href="./fonts/mono.ttf?v=8.3" as="fetch" crossorigin />
-  <link rel="stylesheet" href="browser_demo.css?v=8.3" />
+  <link rel="preload" href="./alien_browser.wasm?v=9.0" as="fetch" type="application/wasm" crossorigin />
+  <link rel="preload" href="./fonts/sans.ttf?v=9.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/bold.ttf?v=9.0" as="fetch" crossorigin />
+  <link rel="preload" href="./fonts/mono.ttf?v=9.0" as="fetch" crossorigin />
+  <link rel="stylesheet" href="browser_demo.css?v=9.0" />
 </head>
 <body>
+  <nav id="tabbar" class="tabbar" aria-label="Tabs">
+    <div id="tabs" class="tabs" role="tablist"></div>
+    <button id="btn-newtab" class="tab-new" type="button" title="New tab (Alt+T)" aria-label="New tab">+</button>
+  </nav>
   <header class="chrome" role="toolbar" aria-label="Browser toolbar">
     <div class="nav">
       <button id="btn-back" class="icon-btn" type="button" title="Back (Alt+Left)" aria-label="Back" disabled>
@@ -53,6 +57,10 @@
     <span id="speed-badge" class="speed" title="Last frame time inside alien_browser.wasm">Wasm32</span>
 
     <div class="tools">
+      <button id="btn-find" class="icon-btn toggle" type="button" title="Find in page (Ctrl+F)"
+              aria-label="Find in page" aria-pressed="false" aria-controls="findbar">
+        <svg viewBox="0 0 24 24" aria-hidden="true"><circle cx="10.5" cy="10.5" r="6" /><path d="M15 15l5 5" /></svg>
+      </button>
       <button id="btn-markup" class="icon-btn toggle" type="button" title="Live markup (HTML / AML)"
               aria-label="Toggle live markup editor" aria-pressed="false" aria-controls="drawer-markup">
         <span class="glyph">&lt;/&gt;</span>
@@ -65,6 +73,21 @@
     <div id="progress" class="progress" aria-hidden="true"><div class="bar"></div></div>
   </header>
 
+  <form id="findbar" class="findbar" role="search" aria-label="Find in page" autocomplete="off" hidden>
+    <input id="find-input" type="search" spellcheck="false" autocapitalize="off" autocorrect="off"
+           enterkeyhint="search" aria-label="Find in page" placeholder="Find in page" />
+    <span id="find-count" class="find-count" aria-live="polite">0 / 0</span>
+    <button id="find-prev" class="icon-btn" type="button" title="Previous match (Shift+Enter)" aria-label="Previous match">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 15l6-6 6 6" /></svg>
+    </button>
+    <button id="find-next" class="icon-btn" type="button" title="Next match (Enter)" aria-label="Next match">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 9l6 6 6-6" /></svg>
+    </button>
+    <button id="find-close" class="icon-btn" type="button" title="Close (Esc)" aria-label="Close find bar">
+      <svg viewBox="0 0 24 24" aria-hidden="true"><path d="M6 6l12 12M18 6L6 18" /></svg>
+    </button>
+  </form>
+
   <main class="stage">
     <section id="viewport" class="viewport" tabindex="0" aria-label="Page viewport">
       <div id="scroller" class="scroller">
@@ -72,6 +95,12 @@
           <canvas id="view" aria-label="Rendered page"></canvas>
         </div>
       </div>
+      <div id="field-pill" class="field-pill" hidden>
+        <input id="field-input" type="text" spellcheck="false" autocapitalize="off" autocorrect="off"
+               enterkeyhint="go" aria-label="Form field" />
+        <textarea id="field-area" spellcheck="false" aria-label="Form text area" hidden></textarea>
+      </div>
+      <div id="sub-pill" class="sub-pill" aria-live="off"></div>
       <div id="hover-pill" class="hover-pill" aria-live="off"></div>
       <div id="boot-msg" class="boot-msg">Loading alien_browser.wasm&hellip;</div>
     </section>
@@ -99,6 +128,6 @@
     </aside>
   </main>
 
-  <script type="module" src="browser_demo.mjs?v=8.3"></script>
+  <script type="module" src="browser_demo.mjs?v=9.0"></script>
 </body>
 </html>

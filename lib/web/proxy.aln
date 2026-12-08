@@ -35,6 +35,7 @@
 
   (import result :as res)
   (import acr_net :as net)
+  (import acr_http_parse :as hp)
   (import acr_supervisor :as sup)
   (import web.types :as wt)
   (import web.mw :as mw)
@@ -1423,6 +1424,14 @@
   (def- sb-finish ((sb !strbuf)) -> str
     (strbuf-to-str sb))
 
+  ;; Honor the shared trailer limit and final empty line without allocating on a buffered empty trailer section.
+  (def- upstream-chunk-end ((fd i64) (buf str) (pos i64) (body str) (dl-ns i64)) -> BodyReadRes !io
+    (if (string-eq-at buf pos "\r\n") (BrOk body)
+      (case (hp/dlres-tag (hp/read-chunked-trailers-dl (hp/DlFd fd) (sub buf pos (len buf)) dl-ns))
+        (ok (BrOk body))
+        (timeout (BrFail 504))
+        (else (BrFail 502)))))
+
   ;; Decode an HTTP/1.1 chunked upstream body from buf[pos..) and fd into sb in O(wire) time: chunk data is appended
   ;; in place with no per-chunk copy of the buffered rest; rem is the body bytes still allowed and bud the chunk
   ;; budget word. A chunk-size line holds at most 1024 bytes before its CRLF, and a one-digit line (a chunk under 16
@@ -1449,7 +1458,7 @@
            (cond
              ((fx< pk 0) (BrFail 502))
              ((fx> ext (fxand bud 1048575)) (BrLimit))
-             ((fx= csz 0) (BrOk (sb-finish sb)))
+             ((fx= csz 0) (upstream-chunk-end fd buf (fx+ eol 2) (sb-finish sb) dl-ns))
              ((or (fx> csz rem) (fx< bud 1048576)) (BrLimit))
              ((fx<= (fx+ dend 2) (len buf))
               (if (and (fx= (byte buf dend) 13) (fx= (byte buf (fx+ dend 1)) 10))
@@ -1516,9 +1525,8 @@
            (crlf (and (fx> csz 0) (fx<= csz mb) (fx<= (fx+ dend 2) n) (fx= (byte rest dend) 13)
                       (fx= (byte rest (fx+ dend 1)) 10))))
       (cond
-        ((fx= csz 0) (BrOk ""))
-        ((and crlf (fx<= (fx+ dend 5) n) (fx= (byte rest (fx+ dend 2)) 48) (fx= (byte rest (fx+ dend 3)) 13)
-              (fx= (byte rest (fx+ dend 4)) 10))
+        ((fx= csz 0) (upstream-chunk-end fd rest dstart "" dl-ns))
+        ((and crlf (string-eq-at rest (fx+ dend 2) "0\r\n\r\n"))
          (BrOk (sub rest dstart dend)))
         (t
          (let* ((n64 (if (fx< n 64) 64 n))

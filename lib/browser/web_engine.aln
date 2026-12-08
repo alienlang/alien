@@ -10,22 +10,30 @@
           webbox-bg-rgba webbox-fg-rgba webbox-bdr-rgba webbox-bdr-px webbox-rad-px
           webbox-font-slot webbox-font-px webbox-text webbox-href webbox-dom-id
           webbox-underline webbox-shadow webbox-opacity
-          WebPage make-webpage webpage-p
+          WebImgBox make-webimgbox webimgbox-p webimgbox-x webimgbox-y webimgbox-w webimgbox-h webimgbox-bm
+          WebControl make-webcontrol webcontrol-p
+          webcontrol-id webcontrol-kind webcontrol-name webcontrol-form-action
+          webcontrol-placeholder webcontrol-value webcontrol-x webcontrol-y webcontrol-w webcontrol-h
+          WebPage make-webpage make-webpage-v9 webpage-p
           webpage-url webpage-title webpage-bg-rgba webpage-content-h webpage-vw webpage-vh
           webpage-boxes webpage-scripts-ran webpage-scripts-skipped webpage-ignored-tags
-          webpage-console-logs webpage-js-state webpage-raw-html
-          web-load-page web-click-page web-relayout-page web-hover-url web-paint-page!)
+          webpage-console-logs webpage-js-state webpage-raw-html webpage-imgs webpage-controls
+          web-load-page web-load-page-v9 web-click-page web-click-page-v9 web-relayout-page web-relayout-page-v9 web-hover-url web-paint-page!
+          web-click-info-json web-find-text-json web-page-img-count web-page-control-count)
 
   (import result :as res)
+  (import browser.verify_sec :as vs)
   (import ttf :as ttf)
   (import raster :as r)
   (import html5 :as h5)
   (import browser.limits :as lim)
   (import browser.sec_url :as u)
   (import browser.glyph_atlas :as ga)
+  (import browser.paint :as pt)
   (import browser.legacy_html :as lh)
   (import browser.css_parse :as css)
   (import browser.web_style :as ws)
+  (import browser.web_media :as wm)
   (import browser.js_vm :as js)
   (import browser.js_compile :as jc)
 
@@ -35,10 +43,58 @@
     (bdr-px i64) (rad-px i64) (font-slot i64) (font-px i64) (text str) (href str) (dom-id str) (underline bool)
     (shadow bool) (opacity i64))
 
-  ;; A laid-out page: display boxes, canvas background, script statistics and persisted script/DOM state.
-  (struct WebPage (url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
+  ;; Laid-out decoded bitmap image or inline SVG in CSS px page coordinates.
+  (struct WebImgBox (x i64) (y i64) (w i64) (h i64) (bm pt/BitmapAsset))
+
+  ;; Laid-out interactive form control (`input`, `textarea`, `checkbox`, `submit`, `button`) in CSS px coordinates.
+  (struct WebControl (id str) (kind str) (name str) (form-action str) (placeholder str) (value str)
+    (x i64) (y i64) (w i64) (h i64))
+
+  ;; Internal laid-out page record holding V8 display boxes plus V9 decoded images and interactive form controls.
+  (struct WebPageData (url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
     (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str)) (js-state (map str str))
-    (raw-html str))
+    (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl)))
+
+  ;; Public WebPage type alias preserving 100% compatibility with V8 callers while carrying V9 images and controls.
+  (type WebPage WebPageData)
+
+  ;; V8-compatible 13-arg WebPage constructor (defaults imgs and controls to empty vectors).
+  (def make-webpage ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
+                     (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str))
+                     (js-state (map str str)) (raw-html str)) -> WebPage
+    (make-webpagedata url title bg-rgba content-h vw vh boxes scripts-ran scripts-skipped ignored-tags
+                      console-logs js-state raw-html (vec) (vec)))
+
+  ;; V9 15-arg WebPage constructor including laid-out images and interactive controls.
+  (def make-webpage-v9 ((url str) (title str) (bg-rgba i64) (content-h i64) (vw i64) (vh i64) (boxes (vec WebBox))
+                        (scripts-ran i64) (scripts-skipped i64) (ignored-tags i64) (console-logs (list str))
+                        (js-state (map str str)) (raw-html str) (imgs (vec WebImgBox)) (controls (vec WebControl))) -> WebPage
+    (make-webpagedata url title bg-rgba content-h vw vh boxes scripts-ran scripts-skipped ignored-tags
+                      console-logs js-state raw-html imgs controls))
+
+  ;; WebPage predicate and field accessors.
+  (def webpage-p ((x WebPage)) -> bool (webpagedata-p x))
+  (def webpage-url ((pg WebPage)) -> str (webpagedata-url pg))
+  (def webpage-title ((pg WebPage)) -> str (webpagedata-title pg))
+  (def webpage-bg-rgba ((pg WebPage)) -> i64 (webpagedata-bg-rgba pg))
+  (def webpage-content-h ((pg WebPage)) -> i64 (webpagedata-content-h pg))
+  (def webpage-vw ((pg WebPage)) -> i64 (webpagedata-vw pg))
+  (def webpage-vh ((pg WebPage)) -> i64 (webpagedata-vh pg))
+  (def webpage-boxes ((pg WebPage)) -> (vec WebBox) (webpagedata-boxes pg))
+  (def webpage-scripts-ran ((pg WebPage)) -> i64 (webpagedata-scripts-ran pg))
+  (def webpage-scripts-skipped ((pg WebPage)) -> i64 (webpagedata-scripts-skipped pg))
+  (def webpage-ignored-tags ((pg WebPage)) -> i64 (webpagedata-ignored-tags pg))
+  (def webpage-console-logs ((pg WebPage)) -> (list str) (webpagedata-console-logs pg))
+  (def webpage-js-state ((pg WebPage)) -> (map str str) (webpagedata-js-state pg))
+  (def webpage-raw-html ((pg WebPage)) -> str (webpagedata-raw-html pg))
+  (def webpage-imgs ((pg WebPage)) -> (vec WebImgBox) (webpagedata-imgs pg))
+  (def webpage-controls ((pg WebPage)) -> (vec WebControl) (webpagedata-controls pg))
+
+  ;; Number of laid-out decoded image/SVG boxes on pg.
+  (def web-page-img-count ((pg WebPage)) -> i64 (len (webpage-imgs pg)))
+
+  ;; Number of laid-out interactive form controls on pg.
+  (def web-page-control-count ((pg WebPage)) -> i64 (len (webpage-controls pg)))
 
   ;; The three optional TrueType faces, their glyph atlases, and precomputed 128-entry ASCII advance tables (at 1000px).
   (struct Fonts (sans (? ttf/TtfFont)) (asans (? ga/GlyphAtlas)) (bold (? ttf/TtfFont)) (abold (? ga/GlyphAtlas))
@@ -46,18 +102,29 @@
     (adv-sans (? i64-vec)) (adv-bold (? i64-vec)) (adv-mono (? i64-vec)))
 
   ;; Immutable layout environment: fonts, theme, URL base/policy (with cached origin/no-frag prefixes), cascade inputs,
-  ;; DOM keys and script overrides.
+  ;; DOM keys, script overrides, and V9 media/form state.
   (struct Env (fonts Fonts) (dark bool) (base (? u/SafeUrl)) (base-orig str) (base-nofrag str) (upol u/UrlPolicy)
     (hdoc (? h5/HtmlDoc)) (sheet css/CssSheet) (buckets ws/RuleBuckets) (has-rules bool) (keys (map i64 str))
     (has-keys bool) (over (map str str)) (has-over bool) (sov (map str (list css/CssDecl))) (clickable (map str bool))
-    (has-clk bool) (lims lim/BrowserLimits) (vw i64))
+    (has-clk bool) (lims lim/BrowserLimits) (vw i64)
+    (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str) (form-action str))
 
-  ;; Layout accumulator: boxes (reversed), box count, deepest y and ignored-tag count.
-  (struct Acc (boxes (list WebBox)) (n i64) (maxy i64) (ignored i64))
+  ;; Copy of env with updated ancestor `<form action="...">` URL.
+  (def- env-with-form ((e Env) (act str)) -> Env
+    (make-env (env-fonts e) (env-dark e) (env-base e) (env-base-orig e) (env-base-nofrag e) (env-upol e)
+              (env-hdoc e) (env-sheet e) (env-buckets e) (env-has-rules e) (env-keys e) (env-has-keys e)
+              (env-over e) (env-has-over e) (env-sov e) (env-clickable e) (env-has-clk e) (env-lims e) (env-vw e)
+              (env-imgs e) (env-form-vals e) (env-focus-ctl e) act))
+
+  ;; Layout accumulator: boxes (reversed), box count, deepest y, ignored-tag count, images and controls (reversed).
+  (struct Acc (boxes (list WebBox)) (n i64) (maxy i64) (ignored i64) (imgs (list WebImgBox)) (ctls (list WebControl)))
+
+  ;; Empty layout accumulator.
+  (def- empty-acc () -> Acc (make-acc nil 0 0 0 nil nil))
 
   ;; One inline layout atom: kind 0 word, 1 space, 2 line break, 3 button, 4 input, 6 image; h is its line height.
   (struct Atom (kind i64) (text str) (w i64) (h i64) (slot i64) (px i64) (fg i64) (bg i64) (ul bool) (href str)
-    (click str) (bdr i64) (rad i64))
+    (click str) (bdr i64) (rad i64) (bm (? pt/BitmapAsset)) (ctl (? WebControl)))
 
   ;; Computed style of an element via web_style (with resolved href and clickability).
   (def- elem-style ((env Env) (nd lh/LegacyNode) (parent ws/Sty) (key str)) -> ws/Sty
@@ -149,13 +216,13 @@
   ;; Build one chunk Atom for txt[la, le) of width cw in style st.
   (def- make-chunk-atom ((txt str) (la i64) (le i64) (cw i64) (st ws/Sty) (slot i64) (px i64) (lh i64) (up bool)) -> Atom
     (make-atom 0 (chunk-text txt la le up) cw lh slot px (ws/sty-fg st) (ws/sg st "ibg" 0)
-               (not (= (fxand (ws/sty-flags st) 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0))
+               (not (= (fxand (ws/sty-flags st) 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0 nil nil))
 
   ;; Collapsible space atom in style st.
   (def- space-atom ((env Env) (st ws/Sty)) -> Atom
     (let ((slot (ws/slot-of st)) (px (ws/sty-fs st)))
       (make-atom 1 " " (ws/imax 1 (measure-slice (env-fonts env) slot px " " 0 1)) (ws/line-h st) slot px (ws/sty-fg st)
-                 (ws/sg st "ibg" 0) (not (= (fxand (ws/sty-flags st) 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0)))
+                 (ws/sg st "ibg" 0) (not (= (fxand (ws/sty-flags st) 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0 nil nil)))
 
   ;; Flush the current streaming line to Acc and reset for the next line.
   (def- stream-flush ((ls LineState) (x i64) (w i64) (align i64) (op i64)) -> LineState
@@ -233,7 +300,7 @@
              (ls1 (if (= (len ln) 0) ls
                     (stream-push-atom ls
                       (make-atom 0 ln (measure (env-fonts env) slot px ln) slh slot px (ws/sty-fg st) (ws/sg st "ibg" 0)
-                                 (not (= (fxand fl 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0)
+                                 (not (= (fxand fl 4) 0)) (ws/sty-href st) (ws/sty-click st) 0 0 nil nil)
                       x w align op)))
              (ls2 (if (< e n)
                     (if (null (linestate-runs ls1))
@@ -269,40 +336,170 @@
                                 (linestate-y ls1) (linestate-acc ls1))
                 ls1)))))))
 
-  ;; Inline-block atom for button, input, textarea, select and img elements.
-  (def- widget-atom ((env Env) (nd lh/LegacyNode) (st ws/Sty)) -> (? Atom)
-    (let* ((tg (lh/legacynode-tag nd)) (attrs (lh/legacynode-attrs nd)) (px (ws/sty-fs st))
-           (ty (bytes-ascii-downcase (get-or attrs "type" "text")))
-           (padh (+ (ws/sg st "pl" 0) (ws/sg st "pr" 0) (* 2 (ws/sg st "bw" 0))))
-           (padv (+ (ws/sg st "pt" 0) (ws/sg st "pb" 0) (* 2 (ws/sg st "bw" 0))))
-           (btn? (or (equal tg "button") (and (equal tg "input") (or (equal ty "submit") (equal ty "button") (equal ty "reset")))))
-           (label (cond ((equal tg "button") (ws/text-of nd)) (btn? (get-or attrs "value" ty))
-                        ((equal tg "img") (get-or attrs "alt" ""))
-                        ((equal tg "select") (ws/text-of nd))
-                        (t (let ((v (get-or attrs "value" ""))) (if (equal v "") (get-or attrs "placeholder" "") v)))))
-           (fs (env-fonts env)) (href (ws/sty-href st)) (click (ws/sty-click st)))
+  ;; Fit image dimensions (attr rw/rh or natural nw/nh) into container max width preserving aspect ratio.
+  (def- img-fit-dims ((rw i64) (rh i64) (nw i64) (nh i64) (maxw i64)) -> (pair i64 i64)
+    (let* ((rwc (if (> rw 4096) 4096 rw))
+           (rhc (if (> rh 4096) 4096 rh))
+           (w0 (cond ((> rwc 0) rwc) ((and (> rhc 0) (> nh 0)) (ws/imax 1 (/ (* nw rhc) nh))) (t nw)))
+           (h0 (cond ((> rhc 0) rhc) ((and (> rwc 0) (> nw 0)) (ws/imax 1 (/ (* nh rwc) nw))) (t nh)))
+           (capw (ws/imax 24 maxw)))
+      (if (and (> w0 capw) (> w0 0))
+        (cons capw (ws/imax 1 (/ (* h0 capw) w0)))
+        (cons (ws/imax 1 w0) (ws/imax 1 h0)))))
+
+  ;; Look up a pre-decoded `<img>` bitmap from `env-imgs` (already capped by `vs/sec-subresource-img-ok`).
+  (def- decode-img-bitmap ((env Env) (raw-src str)) -> (? pt/BitmapAsset)
+    (let ((src (ws/trim raw-src)) (m (env-imgs env)))
       (cond
-        ((and (equal tg "input") (equal ty "hidden")) nil)
-        ((equal tg "img")
-         (let* ((rw (ws/len-px (get-or attrs "width" "") 16 0))
-                (rh (ws/len-px (get-or attrs "height" "") 16 0))
-                (alt (ws/trim label)))
+        ((= (len src) 0) nil)
+        ((has m src) (get m src))
+        (t
+         (let ((resolved (resolve-href env src)))
+           (if (and (> (len resolved) 0) (has m resolved)) (get m resolved) nil))))))
+
+  ;; Look up a pre-decoded inline `<svg>` bitmap from `env-imgs` (keyed by `"svg:" + dom-id`).
+  (def- decode-svg-bitmap ((env Env) (nd lh/LegacyNode)) -> (? pt/BitmapAsset)
+    (let ((k (cat "svg:" (str (lh/legacynode-dom-id nd)))) (m (env-imgs env)))
+      (if (has m k) (get m k) nil)))
+
+  ;; Running state for single-pass pre-layout inline image/SVG decoding under Lean `sec-subresource-img-ok` cap
+  ;; and a strict 32-attempt CPU budget (prevents repeated rejected decode CPU amplification near the pixel cap).
+  (struct PreImgAcc (imgs (map str pt/BitmapAsset)) (cnt i64) (px i64) (attempts i64))
+
+  ;; Record one inline decode attempt without admitting a bitmap.
+  (def- preimg-bump ((acc PreImgAcc)) -> PreImgAcc
+    (make-preimgacc (preimgacc-imgs acc) (preimgacc-cnt acc) (preimgacc-px acc) (+ (preimgacc-attempts acc) 1)))
+
+  ;; Sum existing bitmap pixels in map m over keys ks so pre-loaded external images count toward the 16 MiB cap.
+  (def- map-img-px ((m (map str pt/BitmapAsset)) (ks (list str)) (cnt i64) (px i64)) -> (pair i64 i64)
+    (if (null ks)
+      (cons cnt px)
+      (let* ((bm (get m (car ks)))
+             (p (* (pt/bitmapasset-w bm) (pt/bitmapasset-h bm))))
+        (map-img-px m (cdr ks) (+ cnt 1) (+ px (if (< p 0) 0 p))))))
+
+  ;; Admit decoded bitmap bm under key k only when Lean `sec-img-dim-clamp` and `sec-subresource-img-ok` approve.
+  (def- preimg-admit ((acc PreImgAcc) (k str) (bm pt/BitmapAsset)) -> PreImgAcc
+    (let* ((bw (pt/bitmapasset-w bm)) (bh (pt/bitmapasset-h bm))
+           (bpx (* bw bh))
+           (c (preimgacc-cnt acc)) (p (preimgacc-px acc)) (at1 (+ (preimgacc-attempts acc) 1)))
+      (if (and (= (vs/sec-img-dim-clamp bw bh 4096) 1)
+               (= (vs/sec-subresource-img-ok (ws/clampi c -1 1000000) (ws/clampi p -1 100000000) (ws/clampi bpx -1 100000000)) 1))
+        (make-preimgacc (put (preimgacc-imgs acc) k bm) (+ c 1) (+ p bpx) at1)
+        (make-preimgacc (preimgacc-imgs acc) c p at1))))
+
+  ;; Single-pass bounded pre-decoder for inline `data:image/*` and `<svg>` nodes before layout (eliminates OOM &
+  ;; near-cap CPU amplification; enforces <= 32 decode attempts, <= 24 admitted images, and <= 4,194,304 px / 16 MiB).
+  (def- predecode-node ((nd lh/LegacyNode) (hd (? h5/HtmlDoc)) (lims lim/BrowserLimits) (acc PreImgAcc) (depth i64)) -> PreImgAcc
+    (if (or (>= (preimgacc-attempts acc) 32) (>= (preimgacc-cnt acc) 24) (>= (preimgacc-px acc) 4194304) (> depth 96))
+      acc
+      (let* ((tg (lh/legacynode-tag nd)) (attrs (lh/legacynode-attrs nd))
+             (acc1 (cond
+                     ((equal tg "img")
+                      (let ((src (ws/trim (get-or attrs "src" ""))))
+                        (if (and (>= (len src) 5) (not (has (preimgacc-imgs acc) src))
+                                 (equal (bytes-ascii-downcase (sub src 0 5)) "data:"))
+                          (match (wm/web-decode-data-uri-image src lims)
+                            ((res/Ok bm) (preimg-admit acc src bm))
+                            ((res/Err _) (preimg-bump acc)))
+                          acc)))
+                     ((equal tg "svg")
+                      (let ((k (cat "svg:" (str (lh/legacynode-dom-id nd)))))
+                        (if (has (preimgacc-imgs acc) k)
+                          acc
+                          (let ((xml (cond
+                                       ((not (null (lh/legacynode-children nd))) (wm/web-serialize-svg-node nd 65536))
+                                       ((and (not (null hd)) (>= (lh/legacynode-dom-id nd) 0))
+                                        (wm/web-serialize-h5-svg hd (lh/legacynode-dom-id nd) 65536))
+                                       (t ""))))
+                            (if (= (len xml) 0)
+                              (preimg-bump acc)
+                              (match (wm/web-decode-image-entry xml 1024 lims)
+                                ((res/Ok bm) (preimg-admit acc k bm))
+                                ((res/Err _) (preimg-bump acc))))))))
+                     (t acc))))
+        (if (equal tg "svg") acc1 (predecode-kids (lh/legacynode-children nd) hd lims acc1 (+ depth 1))))))
+
+  ;; Walk sibling nodes for bounded pre-layout inline image/SVG decoding.
+  (def- predecode-kids ((cs (list lh/LegacyNode)) (hd (? h5/HtmlDoc)) (lims lim/BrowserLimits) (acc PreImgAcc) (depth i64)) -> PreImgAcc
+    (if (or (null cs) (>= (preimgacc-attempts acc) 32) (>= (preimgacc-cnt acc) 24) (>= (preimgacc-px acc) 4194304))
+      acc
+      (predecode-kids (cdr cs) hd lims (predecode-node (car cs) hd lims acc depth) depth)))
+
+  ;; Build an image or inline SVG atom, falling back to a styled `[img: alt]` chip when unloaded.
+  (def- media-atom ((env Env) (nd lh/LegacyNode) (st ws/Sty) (avail i64)) -> (? Atom)
+    (let* ((tg (lh/legacynode-tag nd)) (attrs (lh/legacynode-attrs nd))
+           (rw (ws/imax (ws/sg st "w" -1) (ws/len-px (get-or attrs "width" "") 16 0)))
+           (rh (ws/imax (ws/sg st "h" -1) (ws/len-px (get-or attrs "height" "") 16 0)))
+           (href (ws/sty-href st)) (click (ws/sty-click st))
+           (bm (if (equal tg "svg") (decode-svg-bitmap env nd) (decode-img-bitmap env (get-or attrs "src" "")))))
+      (cond
+        ((not (null bm))
+         (let ((dm (img-fit-dims rw rh (pt/bitmapasset-w bm) (pt/bitmapasset-h bm) avail)))
+           (make-atom 6 "" (car dm) (cdr dm) 0 12 0 0 nil href click 0 0 bm nil)))
+        ((equal tg "svg") nil)
+        (t
+         (let ((alt (ws/trim (get-or attrs "alt" ""))))
            (if (or (= (len alt) 0) (and (>= rw 0) (<= rw 2)) (and (>= rh 0) (<= rh 2)))
              nil
              (let* ((chip (cat "[img: " (if (> (len alt) 36) (cat (sub alt 0 36) "...") alt) "]"))
-                    (cpx (ws/imin px 13))
-                    (tw (measure fs 0 cpx chip))
-                    (w (ws/clampi (+ tw 16) 48 320))
-                    (h (ws/imax 22 (+ cpx 8))))
-               (make-atom 6 chip w h 0 cpx (ws/c-muted (env-dark env)) (ws/c-code (env-dark env)) nil href click (ws/c-bdr (env-dark env)) 6)))))
-        ((and (equal tg "input") (or (equal ty "checkbox") (equal ty "radio")))
-         (make-atom 4 "" 16 16 0 px (ws/sty-fg st) (ws/sg st "bg" 0) nil href click (ws/sg st "bc" 0) (if (equal ty "radio") 8 4)))
-        (t
-         (let* ((tw (measure fs (if btn? 0 (ws/slot-of st)) px label))
-                (w (cond ((> (ws/sg st "w" -1) 0) (+ (ws/sg st "w" -1) padh)) (btn? (+ tw padh)) (t (ws/imax (+ tw padh) 200))))
-                (h (+ (/ (* px 13) 10) padv (if (equal tg "textarea") (* px 3) 0))))
-           (make-atom (if btn? 3 4) label w h 0 px (if (or btn? (not (equal (get-or attrs "value" "") ""))) (ws/sty-fg st) (ws/c-muted (env-dark env)))
-                      (ws/sg st "bg" 0) nil href click (ws/sg st "bc" 0) (ws/sg st "rad" 0)))))))
+                    (cpx (ws/imin (ws/sty-fs st) 13))
+                    (tw (measure (env-fonts env) 0 cpx chip)))
+               (make-atom 6 chip (ws/clampi (+ tw 16) 48 320) (ws/imax 22 (+ cpx 8)) 0 cpx
+                          (ws/c-muted (env-dark env)) (ws/c-code (env-dark env)) nil href click
+                          (ws/c-bdr (env-dark env)) 6 nil nil))))))))
+
+  ;; Mask password text with asterisks for canvas display (never paints plaintext credentials).
+  (def- mask-pwd ((n i64) (sb !strbuf)) -> str
+    (if (<= n 0) (strbuf-to-str sb) (mask-pwd (- n 1) (strbuf-push-byte! sb 42))))
+
+  ;; Inline-block atom for button, input, textarea, select, img and inline svg elements.
+  (def- widget-atom ((env Env) (nd lh/LegacyNode) (st ws/Sty) (avail i64)) -> (? Atom)
+    (let ((tg (lh/legacynode-tag nd)))
+      (if (or (equal tg "img") (equal tg "svg"))
+        (media-atom env nd st avail)
+        (let* ((attrs (lh/legacynode-attrs nd)) (px (ws/sty-fs st))
+               (ty (bytes-ascii-downcase (get-or attrs "type" (if (equal tg "button") "submit" "text")))))
+          (if (and (equal tg "input") (equal ty "hidden"))
+            nil
+            (let* ((padh (+ (ws/sg st "pl" 0) (ws/sg st "pr" 0) (* 2 (ws/sg st "bw" 0))))
+                   (padv (+ (ws/sg st "pt" 0) (ws/sg st "pb" 0) (* 2 (ws/sg st "bw" 0))))
+                   (btn? (or (equal tg "button") (and (equal tg "input") (or (equal ty "submit") (equal ty "button") (equal ty "reset")))))
+                   (chk? (and (equal tg "input") (or (equal ty "checkbox") (equal ty "radio"))))
+                   (pwd? (and (equal tg "input") (equal ty "password")))
+                   (ctl-kind (cond ((equal tg "textarea") "textarea")
+                                   (chk? "checkbox")
+                                   (pwd? "password")
+                                   ((and btn? (equal ty "submit")) "submit")
+                                   (btn? "button")
+                                   (t "input")))
+                   (name (get-or attrs "name" ""))
+                   (id0 (ws/trim (get-or attrs "id" "")))
+                   (ctl-id (cond ((> (len id0) 0) id0) ((> (len name) 0) name) (t (cat "ctl_" (str (lh/legacynode-dom-id nd))))))
+                   (ph (get-or attrs "placeholder" ""))
+                   (fvs (env-form-vals env))
+                   (has-fv (or (has fvs ctl-id) (and (> (len name) 0) (has fvs name))))
+                   (fv (cond ((has fvs ctl-id) (get fvs ctl-id)) ((and (> (len name) 0) (has fvs name)) (get fvs name)) (t "")))
+                   (def-val (cond ((or (equal tg "button") (equal tg "select")) (ws/text-of nd))
+                                  (btn? (get-or attrs "value" ty))
+                                  (chk? (if (has attrs "checked") "1" ""))
+                                  (t (get-or attrs "value" ""))))
+                   (live-val (if has-fv fv def-val))
+                   (fc (env-focus-ctl env))
+                   (focused? (and (> (len fc) 0) (or (equal ctl-id fc) (and (> (len name) 0) (equal name fc)))))
+                   (bdr (if focused? 627297279 (ws/sg st "bc" 0)))
+                   (disp-txt (cond (chk? (if (or (equal live-val "1") (equal live-val "true") (equal live-val "on")) "x" ""))
+                                   ((and pwd? (> (len live-val) 0)) (mask-pwd (ws/imin (len live-val) 24) (strbuf-new 24)))
+                                   ((> (len live-val) 0) live-val)
+                                   (t ph)))
+                   (fg (if (or btn? (> (len live-val) 0)) (ws/sty-fg st) (ws/c-muted (env-dark env))))
+                   (tw (measure (env-fonts env) (if btn? 0 (ws/slot-of st)) px disp-txt))
+                   (w (cond (chk? 16) ((> (ws/sg st "w" -1) 0) (+ (ws/sg st "w" -1) padh))
+                            (btn? (+ tw padh)) (t (ws/imax (+ tw padh) 200))))
+                   (h (if chk? 16 (+ (/ (* px 13) 10) padv (if (equal tg "textarea") (* px 3) 0))))
+                   (ctl (make-webcontrol ctl-id ctl-kind name (env-form-action env) ph live-val 0 0 w h)))
+              (make-atom (if btn? 3 4) disp-txt w h 0 px fg (ws/sg st "bg" 0) nil (ws/sty-href st) (ws/sty-click st)
+                         bdr (if chk? (if (equal ty "radio") 8 4) (ws/sg st "rad" 0)) nil ctl)))))))
 
   ;; True when raw starts with a safe relative or http(s) prefix (avoids downcasing every link on Wikipedia/HN).
   (def- safe-href-prefix? ((raw str) (n i64)) -> bool
@@ -397,8 +594,8 @@
              (if (null (linestate-runs ls))
                (make-linestate nil 0 0 nil (+ (linestate-y ls) (ws/line-h st)) (linestate-acc ls))
                (stream-flush ls x w align op)))
-            ((or (equal tg "img") (equal tg "button") (equal tg "input") (equal tg "textarea") (equal tg "select"))
-             (let ((wa (widget-atom env nd st))) (if (null wa) ls (stream-push-atom ls wa x w align op))))
+            ((or (equal tg "img") (equal tg "svg") (equal tg "button") (equal tg "input") (equal tg "textarea") (equal tg "select"))
+             (let ((wa (widget-atom env nd st w))) (if (null wa) ls (stream-push-atom ls wa x w align op))))
             (t (stream-elem env nd st x w align op ls)))))))
 
   ;; Stream an inline (or unknown) element's children into LineState, preserving inline background for text runs.
@@ -422,7 +619,33 @@
   (def- push-box ((acc Acc) (kind i64) (x i64) (y i64) (w i64) (h i64) (bg i64) (fg i64) (bdr i64) (bpx i64) (rad i64)
                   (slot i64) (px i64) (text str) (href str) (dom str) (ul bool) (shadow bool) (op i64)) -> Acc
     (make-acc (cons (make-webbox (acc-n acc) kind x y w h bg fg bdr bpx rad slot px text href dom ul shadow op) (acc-boxes acc))
-              (+ (acc-n acc) 1) (ws/imax (acc-maxy acc) (+ y h)) (acc-ignored acc)))
+              (+ (acc-n acc) 1) (ws/imax (acc-maxy acc) (+ y h)) (acc-ignored acc) (acc-imgs acc) (acc-ctls acc)))
+
+  ;; Push a laid-out decoded image box onto the accumulator.
+  (def- push-img ((acc Acc) (x i64) (y i64) (w i64) (h i64) (bm pt/BitmapAsset)) -> Acc
+    (make-acc (acc-boxes acc) (acc-n acc) (ws/imax (acc-maxy acc) (+ y h)) (acc-ignored acc)
+              (cons (make-webimgbox x y w h bm) (acc-imgs acc)) (acc-ctls acc)))
+
+  ;; Push a laid-out interactive form control onto the accumulator.
+  (def- push-ctl ((acc Acc) (c WebControl) (x i64) (y i64)) -> Acc
+    (make-acc (acc-boxes acc) (acc-n acc) (acc-maxy acc) (acc-ignored acc) (acc-imgs acc)
+              (cons (make-webcontrol (webcontrol-id c) (webcontrol-kind c) (webcontrol-name c)
+                                     (webcontrol-form-action c) (webcontrol-placeholder c) (webcontrol-value c)
+                                     x y (webcontrol-w c) (webcontrol-h c))
+                    (acc-ctls acc))))
+
+  ;; Emit one widget/image atom at (x, by).
+  (def- emit-widget ((a Atom) (x i64) (by i64) (op i64) (acc Acc)) -> Acc
+    (let* ((bm (atom-bm a)) (ctl (atom-ctl a))
+           (acc1 (if (null ctl) acc (push-ctl acc ctl x by))))
+      (if (not (null bm))
+        (let* ((im-idx (len (acc-imgs acc1)))
+               (a2 (push-img acc1 x by (atom-w a) (atom-h a) bm)))
+          (push-box a2 7 x by (atom-w a) (atom-h a) 0 0 0 0 0 im-idx 12 "" (atom-href a) (atom-click a) nil nil op))
+        (let ((bpx (cond ((= (atom-bdr a) 627297279) 2) ((= (atom-bdr a) 0) 0) (t 1))))
+          (push-box acc1 (atom-kind a) x by (atom-w a) (atom-h a) (atom-bg a) (atom-fg a) (atom-bdr a)
+                    bpx (atom-rad a) (atom-slot a) (atom-px a) (atom-text a) (atom-href a)
+                    (atom-click a) nil nil op)))))
 
   ;; Emit one line of atoms at (x, y) with line height lh: merged text runs and widget boxes.
   (def- emit-line ((as (list Atom)) (x i64) (y i64) (lh i64) (op i64) (acc Acc)) -> Acc
@@ -438,9 +661,7 @@
                 (push-box acc (if (equal (atom-href a) "") 1 2) x y w lh (atom-bg a) (atom-fg a) 0 0 (if (= (atom-bg a) 0) 0 3)
                           (atom-slot a) (atom-px a) txt (atom-href a) (atom-click a) (atom-ul a) nil op))))
           (emit-line (cdr as) (+ x (atom-w a)) y lh op
-            (push-box acc (atom-kind a) x (+ y (/ (- lh (atom-h a)) 2)) (atom-w a) (atom-h a) (atom-bg a) (atom-fg a) (atom-bdr a)
-                      (if (= (atom-bdr a) 0) 0 1) (atom-rad a) (atom-slot a) (atom-px a) (atom-text a) (atom-href a)
-                      (atom-click a) nil nil op))))))
+            (emit-widget a x (+ y (/ (- lh (atom-h a)) 2)) op acc))))))
 
   ;; ((text . width) . rest): the run of atoms matching the first one (linear !strbuf merge when 2+ atoms match).
   (def- take-run ((as (list Atom)) (txt str) (w i64)) -> (pair (pair str i64) (list Atom))
@@ -594,7 +815,7 @@
         (let* ((sp0 (split-boxes-rev (acc-boxes acc) (- (acc-n acc) n0) nil))
                (with-deco (append (acc-boxes deco) (cdr sp0))))
           (make-acc (rev-prepend-boxes (car sp0) with-deco) (+ (acc-n acc) k) (ws/imax (acc-maxy acc) (acc-maxy deco))
-                    (acc-ignored acc))))))
+                    (acc-ignored acc) (acc-imgs acc) (acc-ctls acc))))))
 
   ;; Content width of a block from the available width: O(1) when no box properties are set.
   (def- content-w ((st ws/Sty) (avail i64)) -> i64
@@ -613,24 +834,46 @@
   ;; Lay out one block element at (x, y) within avail: fast-path when no box-model properties are set, else
   ;; auto-margin centering, padding, border, background card, content by display type, list markers and rules.
   (def- lay-block ((env Env) (nd lh/LegacyNode) (st ws/Sty) (x i64) (y i64) (avail i64) (acc Acc)) -> (pair Acc i64)
-    (let* ((tg (lh/legacynode-tag nd)) (hb (ws/sty-has-box st)) (disp (ws/sty-disp st))
+    (let* ((tg (lh/legacynode-tag nd))
+           (hb (ws/sty-has-box st))
+           (disp (ws/sty-disp st))
            (cw (if hb (content-w st avail) (ws/imax 0 avail)))
-           (bw (if hb (ws/sg st "bw" 0) 0)) (pl (if hb (ws/sg st "pl" 0) 0))
-           (pt (if hb (ws/sg st "pt" 0) 0)) (pb (if hb (ws/sg st "pb" 0) 0))
+           (bw (if hb (ws/sg st "bw" 0) 0))
+           (pl (if hb (ws/sg st "pl" 0) 0))
+           (pt (if hb (ws/sg st "pt" 0) 0))
+           (pb (if hb (ws/sg st "pb" 0) 0))
            (boxw (if hb (+ cw pl (ws/sg st "pr" 0) (* 2 bw)) cw))
-           (ml (if hb (ws/sg st "ml" 0) 0)) (mr (if hb (ws/sg st "mr" 0) 0))
+           (ml (if hb (ws/sg st "ml" 0) 0))
+           (mr (if hb (ws/sg st "mr" 0) 0))
            (x0 (cond ((not hb) x)
                      ((and (= ml (ws/AUTO)) (= mr (ws/AUTO))) (+ x (ws/imax 0 (/ (- avail boxw) 2))))
                      ((= ml (ws/AUTO)) (+ x (ws/imax 0 (- avail boxw (if (= mr (ws/AUTO)) 0 mr)))))
                      (t (+ x ml))))
-           (ix (+ x0 bw pl)) (iy (+ y bw pt))
+           (ix (+ x0 bw pl))
+           (iy (+ y bw pt))
            (n0 (acc-n acc))
+           (env1
+             (if (equal tg "form")
+               (let* ((fattrs (lh/legacynode-attrs nd))
+                      (meth (bytes-ascii-downcase (ws/trim (get-or fattrs "method" "get"))))
+                      (is-get? (or (= (len meth) 0) (equal meth "get")))
+                      (a0 (ws/trim (get-or fattrs "action" "")))
+                      (act
+                        (cond
+                          ((not is-get?) "")
+                          ((= (len a0) 0) (env-base-nofrag env))
+                          (t (resolve-href env a0)))))
+                 (env-with-form env act))
+               env))
            (cr (cond
                  ((equal tg "hr") (cons acc iy))
-                 ((and (= disp 3) (= (ws/sg st "fdir" 0) 0)) (lay-flex env nd st ix iy cw acc))
-                 ((= disp 4) (lay-grid env nd st ix iy cw acc))
-                 ((= disp 7) (lay-table env nd st ix iy cw acc))
-                 (t (lay-flow env (child-items env (lh/legacynode-children nd) st nil 0) st ix iy cw acc nil 0))))
+                 ((or (equal tg "img") (equal tg "svg"))
+                  (let ((wa (widget-atom env1 nd st cw)))
+                    (if (null wa) (cons acc iy) (cons (emit-widget wa ix iy (ws/sty-op st) acc) (+ iy (atom-h wa))))))
+                 ((and (= disp 3) (= (ws/sg st "fdir" 0) 0)) (lay-flex env1 nd st ix iy cw acc))
+                 ((= disp 4) (lay-grid env1 nd st ix iy cw acc))
+                 ((= disp 7) (lay-table env1 nd st ix iy cw acc))
+                 (t (lay-flow env1 (child-items env1 (lh/legacynode-children nd) st nil 0) st ix iy cw acc nil 0))))
            (h0 (+ (- (cdr cr) y) pb bw))
            (h (if hb (ws/imax h0 (ws/imax (ws/sg st "h" -1) (ws/sg st "minh" -1))) h0)))
       (if (and (not hb) (not (equal tg "hr")) (not (= disp 6)) (= (fxand (ws/sty-flags st) 64) 0))
@@ -644,7 +887,7 @@
     (let* ((d (env-dark env)) (bg (if (or (equal tg "html") (equal tg "body")) 0 (ws/sg st "bg" 0)))
            (bw (ws/sg st "bw" 0)) (op (ws/sty-op st)) (rad (ws/imin (ws/sg st "rad" 0) (/ (ws/imin w h) 2)))
            (sh (ws/sflag st "shadow"))
-           (a0 (make-acc nil 0 0 0))
+           (a0 (empty-acc))
            (a1 (if (or (not (= bg 0)) (> bw 0) sh)
                  (push-box a0 0 x0 y w h bg 0 (ws/sg st "bc" 0) bw rad 0 0 "" "" "" nil sh op) a0))
            (a2 (if (> (ws/sg st "bl" 0) 0) (push-box a1 0 x0 y (ws/sg st "bl" 0) h (ws/sg st "blc" (ws/c-bdr d)) 0 0 0 0 0 0 "" "" "" nil nil op) a1))
@@ -704,7 +947,7 @@
   ;; Height of an item laid out in width w (scratch layout, boxes discarded), margins included.
   (def- item-h ((env Env) (it (pair lh/LegacyNode ws/Sty)) (w i64)) -> i64
     (let ((st (cdr it)))
-      (+ (cdr (lay-block env (car it) st 0 0 w (make-acc nil 0 0 0))) (ws/imax 0 (ws/sg st "mt" 0)) (ws/imax 0 (ws/sg st "mb" 0)))))
+      (+ (cdr (lay-block env (car it) st 0 0 w (empty-acc))) (ws/imax 0 (ws/sg st "mt" 0)) (ws/imax 0 (ws/sg st "mb" 0)))))
 
   ;; Measure item heights once for a flex row: returns (heights-list . max-height).
   (def- row-heights ((env Env) (its (list (pair lh/LegacyNode ws/Sty))) (ws0 (list i64)) (hs (list i64)) (mx i64))
@@ -1098,8 +1341,9 @@
              (if (> (len logs) 256) (ws/drop-s logs (- (len logs) 256)) logs)))))
 
   ;; Build a page from raw HTML: forgiving parse, DOM keys, scripts (skipped with zero JS overhead when static),
-  ;; DOM overrides, forgiving cascade, layout into WebBoxes.
-  (def- build ((base-url str) (raw str) (vw0 i64) (vh i64) (dark bool) (fonts Fonts) (limits lim/BrowserLimits)
+  ;; DOM overrides, merged external + inline CSS cascade, layout into WebBoxes, WebImgBoxes and WebControls.
+  (def- build ((base-url str) (raw str) (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str))
+               (focus-ctl str) (vw0 i64) (vh i64) (dark bool) (fonts Fonts) (limits lim/BrowserLimits)
                (prev (? WebPage)) (click-key str)) -> WebPage
     (let* ((lims (lim/browser-clamp-limits limits))
            (vw (ws/clampi vw0 200 4096))
@@ -1126,7 +1370,8 @@
            (has-mut (and need-js (or (not (null prev)) (> (js/jsrealm-dom-mutations r1) 0))))
            (over (if has-mut (diff-dom (walk-domm w) dom1 (map-keys dom1) (map)) (map)))
            (has-ov (and has-mut (not (null (map-keys over)))))
-           (css-all (ws/join-css (lh/legacydoc-styles ldoc)))
+           (inl-css (ws/join-css (lh/legacydoc-styles ldoc)))
+           (css-all (cond ((= (len ext-css) 0) inl-css) ((= (len inl-css) 0) ext-css) (t (cat ext-css "\n" inl-css))))
            (sheet (if (= (len css-all) 0) (css/make-csssheet nil nil (map)) (css/css-parse-stylesheet-forgiving css-all vw dark lims)))
            (has-rs (not (null (css/csssheet-rules sheet))))
            (buckets (if has-rs (ws/bucketize-rules (css/css-compile-sheet-selectors sheet)) (ws/empty-rulebuckets)))
@@ -1136,18 +1381,21 @@
            (base-orig (if (null base) "" (extract-base-origin base-canon)))
            (base-nofrag (if (null base) "" (extract-base-nofrag base-canon)))
            (sov (if has-ov (ws/style-index over (map-keys over) (map)) (map)))
-           (env (make-env fonts dark base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw))
+           (ic0 (map-img-px imgs (map-keys imgs) 0 0))
+           (imgs1 (preimgacc-imgs (predecode-node root hdoc lims (make-preimgacc imgs (car ic0) (cdr ic0) 0) 0)))
+           (env (make-env fonts dark base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw imgs1 form-vals focus-ctl base-nofrag))
            (light? (and dark (author-light? env root)))
-           (env (if light? (make-env fonts nil base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw) env))
+           (env (if light? (make-env fonts nil base base-orig base-nofrag pol hdoc sheet buckets has-rs (walk-keys w) need-js over has-ov sov clk has-clk lims vw imgs1 form-vals focus-ctl base-nofrag) env))
            (bg (canvas-bg env root))
            (rs (ws/root-style (env-dark env)))
-           (lf (lay-flow env (child-items env (lh/legacynode-children root) rs nil 0) rs 0 0 vw (make-acc nil 0 0 0) nil 0))
+           (lf (lay-flow env (child-items env (lh/legacynode-children root) rs nil 0) rs 0 0 vw (empty-acc) nil 0))
            (acc (car lf))
            (title0 (ws/trim (lh/legacydoc-title ldoc)))
            (pstate (if need-js (page-state r1 over (map-keys clk)) (map))))
-      (make-webpage base-url (if (equal title0 "") base-url title0) bg (ws/imax vh (+ (ws/imax (acc-maxy acc) (cdr lf)) 8)) vw vh
-                    (apply vec (reverse (acc-boxes acc))) (at sx 1) (at sx 2) (walk-ignored w) (at sx 3)
-                    (put pstate "t:dark" (if dark "1" "0")) raw)))
+      (make-webpage-v9 base-url (if (equal title0 "") base-url title0) bg (ws/imax vh (+ (ws/imax (acc-maxy acc) (cdr lf)) 8)) vw vh
+                       (apply vec (reverse (acc-boxes acc))) (at sx 1) (at sx 2) (walk-ignored w) (at sx 3)
+                       (put pstate "t:dark" (if dark "1" "0")) raw
+                       (apply vec (reverse (acc-imgs acc))) (apply vec (reverse (acc-ctls acc))))))
 
   ;; Load a real web page from raw HTML: forgiving HTML/CSS parsing, inline scripts through the forgiving JS runner
   ;; with a live DOM bridge (unsupported syntax is skipped and counted), and proportional TrueType layout at
@@ -1157,7 +1405,20 @@
                       (font-bold (? ttf/TtfFont)) (atlas-bold (? ga/GlyphAtlas))
                       (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
                       (limits lim/BrowserLimits)) -> WebPage
-    (build base-url raw-html vw vh dark (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits nil ""))
+    (build base-url raw-html "" (map) (map) "" vw vh dark
+           (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits nil ""))
+
+  ;; V9 page loader: merges external stylesheets, decodes/lays out real `<img>` & inline `<svg>` bitmaps,
+  ;; and binds live interactive form values & focused control styling.
+  (def web-load-page-v9 ((base-url str) (raw-html str) (ext-css str)
+                         (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str)
+                         (vw i64) (vh i64) (dark bool)
+                         (f0 (? ttf/TtfFont)) (a0 (? ga/GlyphAtlas))
+                         (f1 (? ttf/TtfFont)) (a1 (? ga/GlyphAtlas))
+                         (f2 (? ttf/TtfFont)) (a2 (? ga/GlyphAtlas))
+                         (lims lim/BrowserLimits)) -> WebPage
+    (build base-url raw-html ext-css imgs form-vals focus-ctl vw vh dark
+           (make-fonts-adv f0 a0 f1 a1 f2 a2) lims nil ""))
 
   ;; True when (x, y) lies inside box b.
   (def- inside? ((b WebBox) (x i64) (y i64)) -> bool
@@ -1186,7 +1447,7 @@
           (cond
             ((not (equal (webbox-href b) "")) (vec pg (webbox-href b) did nil))
             ((and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did)))
-             (vec (build (webpage-url pg) (webpage-raw-html pg) (webpage-vw pg) (webpage-vh pg) (= (webpage-bg-dark-flag pg) 1)
+             (vec (build (webpage-url pg) (webpage-raw-html pg) "" (map) (map) "" (webpage-vw pg) (webpage-vh pg) (= (webpage-bg-dark-flag pg) 1)
                          (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg did)
                   "" did t))
             (t (vec pg "" did nil)))))))
@@ -1198,8 +1459,93 @@
                           (font-bold (? ttf/TtfFont)) (atlas-bold (? ga/GlyphAtlas))
                           (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
                           (limits lim/BrowserLimits)) -> WebPage
-    (build (webpage-url pg) (webpage-raw-html pg) vw vh dark
+    (build (webpage-url pg) (webpage-raw-html pg) "" (map) (map) "" vw vh dark
            (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg ""))
+
+  ;; V9 click handler preserving external CSS, decoded images, form values, and focus control across script-driven rebuilds.
+  (def web-click-page-v9 ((pg WebPage) (x-px i64) (y-px i64) (scroll-y i64)
+                          (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str)
+                          (font-sans (? ttf/TtfFont)) (atlas-sans (? ga/GlyphAtlas))
+                          (font-bold (? ttf/TtfFont)) (atlas-bold (? ga/GlyphAtlas))
+                          (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
+                          (limits lim/BrowserLimits)) -> (tuple WebPage str str bool)
+    (let* ((bs (webpage-boxes pg)) (i (hit bs (- (len bs) 1) x-px (+ y-px scroll-y))))
+      (if (< i 0)
+        (vec pg "" "" nil)
+        (let* ((b (at bs i)) (did (webbox-dom-id b)))
+          (cond
+            ((not (equal (webbox-href b) "")) (vec pg (webbox-href b) did nil))
+            ((and (not (equal did "")) (has (webpage-js-state pg) (cat "c:" did)))
+             (vec (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl (webpage-vw pg) (webpage-vh pg) (= (webpage-bg-dark-flag pg) 1)
+                         (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg did)
+                  "" did t))
+            (t (vec pg "" did nil)))))))
+
+  ;; V9 resize/relayout preserving persisted script state AND external CSS, decoded images, form values, and focus control.
+  (def web-relayout-page-v9 ((pg WebPage) (vw i64) (vh i64) (dark bool)
+                             (ext-css str) (imgs (map str pt/BitmapAsset)) (form-vals (map str str)) (focus-ctl str)
+                             (font-sans (? ttf/TtfFont)) (atlas-sans (? ga/GlyphAtlas))
+                             (font-bold (? ttf/TtfFont)) (atlas-bold (? ga/GlyphAtlas))
+                             (font-mono (? ttf/TtfFont)) (atlas-mono (? ga/GlyphAtlas))
+                             (limits lim/BrowserLimits)) -> WebPage
+    (build (webpage-url pg) (webpage-raw-html pg) ext-css imgs form-vals focus-ctl vw vh dark
+           (make-fonts-adv font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono) limits pg ""))
+
+  ;; Index of topmost WebControl containing page coordinate (x, y), or -1.
+  (def- hit-ctl ((cs (vec WebControl)) (i i64) (x i64) (y i64)) -> i64
+    (if (< i 0)
+      -1
+      (let ((c (at cs i)))
+        (if (and (>= x (webcontrol-x c)) (< x (+ (webcontrol-x c) (webcontrol-w c)))
+                 (>= y (webcontrol-y c)) (< y (+ (webcontrol-y c) (webcontrol-h c))))
+          i
+          (hit-ctl cs (- i 1) x y)))))
+
+  ;; Hit-test interactive controls first, then links and JS click targets at page coords (x-px, y-px), returning JSON.
+  (def web-click-info-json ((pg WebPage) (x-px i64) (y-px i64)) -> str
+    (let* ((cs (webpage-controls pg)) (ci (hit-ctl cs (- (len cs) 1) x-px y-px)))
+      (if (>= ci 0)
+        (let ((c (at cs ci)))
+          (cat "{\"kind\":\"" (wm/web-json-escape (webcontrol-kind c))
+               "\",\"ctl\":\"" (wm/web-json-escape (webcontrol-id c))
+               "\",\"name\":\"" (wm/web-json-escape (webcontrol-name c))
+               "\",\"form_action\":\"" (wm/web-json-escape (webcontrol-form-action c))
+               "\",\"value\":\"" (wm/web-json-escape (webcontrol-value c))
+               "\",\"placeholder\":\"" (wm/web-json-escape (webcontrol-placeholder c))
+               "\",\"x\":" (str (webcontrol-x c)) ",\"y\":" (str (webcontrol-y c))
+               ",\"w\":" (str (webcontrol-w c)) ",\"h\":" (str (webcontrol-h c)) "}"))
+        (let* ((bs (webpage-boxes pg)) (bi (hit bs (- (len bs) 1) x-px y-px)))
+          (if (< bi 0)
+            "{\"kind\":\"none\"}"
+            (let* ((b (at bs bi)) (href (webbox-href b)) (did (webbox-dom-id b)))
+              (cond
+                ((> (len href) 0) (cat "{\"kind\":\"link\",\"href\":\"" (wm/web-json-escape href) "\"}"))
+                ((and (> (len did) 0) (has (webpage-js-state pg) (cat "c:" did)))
+                 (cat "{\"kind\":\"js\",\"click\":\"" (wm/web-json-escape did) "\"}"))
+                (t "{\"kind\":\"none\"}"))))))))
+
+  ;; Scan text WebBoxes for case-insensitive matches of qlo (up to 64), returning (count . json-entries-str).
+  (def- find-text-go ((bs (vec WebBox)) (i i64) (n i64) (qlo str) (cnt i64) (sb !strbuf)) -> (pair i64 str)
+    (if (or (>= i n) (>= cnt 64))
+      (cons cnt (strbuf-to-str sb))
+      (let* ((b (at bs i)) (txt (webbox-text b)))
+        (if (or (= (len txt) 0) (< (string-find (bytes-ascii-downcase txt) qlo 0) 0))
+          (find-text-go bs (+ i 1) n qlo cnt sb)
+          (let* ((snip (if (> (len txt) 120) (sub txt 0 120) txt))
+                 ((s1 !strbuf) (if (= cnt 0) sb (strbuf-push-byte! sb 44)))
+                 ((s2 !strbuf) (strbuf-push-str! s1 (cat "{\"x\":" (str (webbox-x b)) ",\"y\":" (str (webbox-y b))
+                                                         ",\"w\":" (str (webbox-w b)) ",\"h\":" (str (webbox-h b))
+                                                         ",\"snippet\":\"" (wm/web-json-escape snip) "\"}"))))
+            (find-text-go bs (+ i 1) n qlo (+ cnt 1) s2))))))
+
+  ;; Case-insensitive substring search across WebPage text boxes (up to 64 matches), returning JSON.
+  (def web-find-text-json ((pg WebPage) (query str)) -> str
+    (let ((qlo (bytes-ascii-downcase (ws/trim query))))
+      (if (= (len qlo) 0)
+        "{\"ok\":true,\"count\":0,\"matches\":[]}"
+        (let* ((bs (webpage-boxes pg))
+               (res (find-text-go bs 0 (len bs) qlo 0 (strbuf-new 256))))
+          (cat "{\"ok\":true,\"count\":" (str (car res)) ",\"matches\":[" (cdr res) "]}")))))
 
   ;; Dark-theme flag remembered in the page state.
   (def- webpage-bg-dark-flag ((pg WebPage)) -> i64
@@ -1405,16 +1751,29 @@
          (let* (((b1 !u8-vec) (surface! buf w h x0 y0 x1 y1 rad bg bdr bpx)) (tw (phys-w f slot px txt)))
            (draw-text! b1 w h f slot px txt (+ x0 (ws/imax (* 6 s) (/ (- (- x1 x0) tw) 2))) y0 (- y1 y0) fg (r/make-cliprect x0 y0 x1 y1)))))))
 
-  ;; Paint every box overlapping the viewport rows [s0, s1) (CSS px), in display order.
-  (def- paint-loop! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f Fonts) (bs (vec WebBox)) (i i64) (n i64)
-                     (s0 i64) (s1 i64) (clip r/ClipRect)) -> !u8-vec
+  ;; Paint one kind=7 decoded image marker box in exact document z-order at Q4 DPR q and scroll offset.
+  (def- paint-img-box! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (ims (vec WebImgBox)) (b WebBox)) -> !u8-vec
+    (let ((idx (webbox-font-slot b)))
+      (if (or (< idx 0) (>= idx (len ims)))
+        buf
+        (let* ((im (at ims idx))
+               (x0 (/ (* (webimgbox-x im) q) 16))
+               (y0 (/ (* (- (webimgbox-y im) scroll) q) 16))
+               (x1 (/ (* (+ (webimgbox-x im) (webimgbox-w im)) q) 16))
+               (y1 (/ (* (- (+ (webimgbox-y im) (webimgbox-h im)) scroll) q) 16)))
+          (wm/web-blit-image-clipped! buf w h x0 y0 (ws/imax 1 (- x1 x0)) (ws/imax 1 (- y1 y0)) (webimgbox-bm im))))))
+
+  ;; Paint every box (including decoded kind=7 images) overlapping viewport rows [s0, s1) in exact display order.
+  (def- paint-loop! ((buf !u8-vec) (w i64) (h i64) (q i64) (scroll i64) (f Fonts) (bs (vec WebBox)) (ims (vec WebImgBox))
+                     (i i64) (n i64) (s0 i64) (s1 i64) (clip r/ClipRect)) -> !u8-vec
     (if (>= i n)
       buf
       (let ((b (at bs i)))
-        (paint-loop! (if (or (<= (+ (webbox-y b) (webbox-h b) 8) s0) (>= (- (webbox-y b) 8) s1) (= (webbox-opacity b) 0))
-                       buf
-                       (paint-box! buf w h q scroll f b clip))
-                     w h q scroll f bs (+ i 1) n s0 s1 clip))))
+        (paint-loop! (cond
+                       ((or (<= (+ (webbox-y b) (webbox-h b) 8) s0) (>= (- (webbox-y b) 8) s1) (= (webbox-opacity b) 0)) buf)
+                       ((= (webbox-kind b) 7) (paint-img-box! buf w h q scroll ims b))
+                       (t (paint-box! buf w h q scroll f b clip)))
+                     w h q scroll f bs ims (+ i 1) n s0 s1 clip))))
 
   ;; Paint the page into an RGBA buffer of w x h physical pixels at fixed-point DPR dpr-q4 (16 = 1x, 32 = 2x) and
   ;; vertical scroll scroll-y (CSS px).
@@ -1428,8 +1787,9 @@
              (vh (/ (* h 16) q))
              (s0 scroll-y) (s1 (+ scroll-y vh))
              (bs (webpage-boxes pg))
+             (ims (webpage-imgs pg))
              (f0 (make-fonts font-sans atlas-sans font-bold atlas-bold font-mono atlas-mono nil nil nil))
              (has-ttf (or (not (null font-sans)) (not (null font-bold)) (not (null font-mono))))
              (f (if has-ttf (warm-fonts f0 bs 0 (len bs) q s0 s1) f0))
              ((b1 !u8-vec) (fill-rect! buf w h 0 0 w h (ws/opaque (webpage-bg-rgba pg)))))
-        (paint-loop! b1 w h q scroll-y f bs 0 (len bs) s0 s1 (r/make-cliprect 0 0 w h))))))
+        (paint-loop! b1 w h q scroll-y f bs ims 0 (len bs) s0 s1 (r/make-cliprect 0 0 w h))))))

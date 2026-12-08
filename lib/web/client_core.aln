@@ -31,7 +31,7 @@
           client-headers->map client-traceparent-header
           RedirectStep RedirectNone RedirectFollow RedirectRefuse client-redirect-next
           HopOutcome HopStatus HopErrInvalid HopErrTrust HopErrConnect HopErrTlsOrConnect
-          HopErrReset HopErrTimeout HopErrHeadTooLarge HopErrBodyTooLarge HopErrProtocol HopErrClosed
+          HopErrReset0 HopErrReset HopErrTimeout HopErrHeadTooLarge HopErrBodyTooLarge HopErrProtocol HopErrBusy HopErrClosed
           RetryDecision RetryStop RetryAfter client-idempotent-method-p client-pool-idempotent-p
           client-outcome->err client-extract-retry-after client-retry-next client-max-wire-sends
           client-normalize-ip client-validate-ips client-pick-ipv4
@@ -379,8 +379,8 @@
   ;; Pure representation of one pool attempt result for retry and breaker classification.
   (data HopOutcome
     (HopStatus (status i64) (retry-after (? i64)))
-    (HopErrInvalid (why str)) (HopErrTrust) (HopErrConnect) (HopErrTlsOrConnect) (HopErrReset)
-    (HopErrTimeout) (HopErrHeadTooLarge) (HopErrBodyTooLarge) (HopErrProtocol (why str)) (HopErrClosed))
+    (HopErrInvalid (why str)) (HopErrTrust) (HopErrConnect) (HopErrTlsOrConnect) (HopErrReset0) (HopErrReset)
+    (HopErrTimeout) (HopErrHeadTooLarge) (HopErrBodyTooLarge) (HopErrProtocol (why str)) (HopErrBusy) (HopErrClosed))
 
   ;; Retry decision: either wait delay-ms outside a worker slot, or terminate with optional error.
   (data RetryDecision (RetryStop (err (? ClientErr))) (RetryAfter (delay-ms i64)))
@@ -401,9 +401,11 @@
   (def client-outcome->err ((out HopOutcome)) -> (? ClientErr)
     (match out
       ((HopStatus _ _) nil) ((HopErrInvalid w) (ClientErrInvalid w)) ((HopErrTrust) (ClientErrTls))
-      ((HopErrConnect) (ClientErrNetwork)) ((HopErrTlsOrConnect) (ClientErrTls)) ((HopErrReset) (ClientErrNetwork))
+      ((HopErrConnect) (ClientErrNetwork)) ((HopErrTlsOrConnect) (ClientErrTls))
+      ((HopErrReset0) (ClientErrNetwork)) ((HopErrReset) (ClientErrNetwork))
       ((HopErrTimeout) (ClientErrTimeout)) ((HopErrHeadTooLarge) (ClientErrTooLarge))
-      ((HopErrBodyTooLarge) (ClientErrTooLarge)) ((HopErrProtocol _) (ClientErrProtocol)) ((HopErrClosed) (ClientErrStopped))))
+      ((HopErrBodyTooLarge) (ClientErrTooLarge)) ((HopErrProtocol _) (ClientErrProtocol))
+      ((HopErrBusy) (ClientErrBusy)) ((HopErrClosed) (ClientErrStopped))))
 
   ;; Extract delay-seconds from the first Retry-After header in raw wire order, if present and valid.
   (def client-extract-retry-after ((hs (list (pair str str)))) -> (? i64)
@@ -414,7 +416,7 @@
   ;; True iff outcome is transient and retryable (never TLS, timeout, oversize, trust or protocol).
   (def- retryable-outcome-p ((out HopOutcome)) -> bool
     (match out
-      ((HopErrConnect) t) ((HopErrReset) t)
+      ((HopErrConnect) t) ((HopErrReset0) t)
       ((HopStatus st _) (or (fx= st 429) (fx= st 502) (fx= st 503) (fx= st 504))) (_ nil)))
 
   ;; Classify whether the current hop may retry under the shared logical retry budget and remaining deadline.
@@ -474,7 +476,7 @@
   (def breaker-outcome-of ((out HopOutcome)) -> BreakerOutcome
     (match out
       ((HopStatus st _) (cond ((and (fx>= st 100) (fx< st 400)) (BrSuccess)) ((fx>= st 500) (BrFailure)) (t (BrNeutral))))
-      ((HopErrConnect) (BrFailure)) ((HopErrReset) (BrFailure)) ((HopErrTimeout) (BrFailure))
+      ((HopErrConnect) (BrFailure)) ((HopErrReset0) (BrFailure)) ((HopErrReset) (BrFailure)) ((HopErrTimeout) (BrFailure))
       ((HopErrTlsOrConnect) (BrFailure)) ((HopErrProtocol _) (BrFailure)) (_ (BrNeutral))))
 
   ;; Minimum remaining ms until any active half-open probe expires (at least 1 ms).
