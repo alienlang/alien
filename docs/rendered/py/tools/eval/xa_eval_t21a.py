@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 51 fns, 0 structs | 1 effectful]
+# [Alien pure view (python) | 69 fns, 0 structs | 1 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -673,47 +673,74 @@ def xae_t21a_check_one_cycle(nm: str, path: XaeStrList, smap) -> bool:
         else:
             return xae_t21a_check_one_cycle(nxt, append(path, [nxt]), smap)
 
-# True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype).
+# True when a newtype's raw base (or chain target) is `!`-prefixed (affine newtype), following newtype chains with the
+# type aliases of each base expanded as the compiler expands them before it collects newtype bases.
 # local
 def xae_t21a_base_affine_p(ty, tpset, smap, depth: int) -> bool:
     if (depth > 32):
         return None
-    elif (symbolp(ty) and (not (ty is None))):
-        return al_or(
-            xae_sym_bang_p(ty),
-            lambda: (
-                lambda s:
-                    (
-                        None
-                        if (s in tpset)
-                        else (
-                            lambda rec:
-                                (
-                                    None
-                                    if (rec is None)
-                                    else xae_t21a_base_affine_p(al_at(rec, 1), xae_tparam_set(al_at(rec, 0), {}), smap, al_wrap((depth + 1)))
-                                )
-                        )(smap.get(string_to_symbol(("__nt_base:" + s))))
-                    )
-            )(string_downcase(str(ty)))
-        )
-    elif (pairp(ty) and symbolp(head(ty)) and (not (head(ty) is None))):
-        return al_or(
-            xae_sym_bang_p(head(ty)),
-            lambda: (
-                lambda hs:
-                    (
-                        lambda rec:
-                            (
-                                None
-                                if (rec is None)
-                                else xae_t21a_base_affine_p(al_at(rec, 1), xae_tparam_set(al_at(rec, 0), {}), smap, al_wrap((depth + 1)))
-                            )
-                    )(smap.get(string_to_symbol(("__nt_base:" + hs))))
-            )(string_downcase(str(head(ty))))
-        )
     else:
-        return None
+        ex = xae_t21a_ta_exp(ty, tpset, {}, None, smap, 0)
+        hd = (ex if (symbolp(ex) and (not (ex is None))) else (head(ex) if (pairp(ex) and symbolp(head(ex)) and (not (head(ex) is None))) else None))
+        s = ("" if (hd is None) else string_downcase(str(hd)))
+        if (hd is None):
+            return None
+        elif al_truthy(xae_sym_bang_p(hd)):
+            return True
+        elif (symbolp(ex) and (s in tpset)):
+            return None
+        elif (string_to_symbol(("__nt_base:" + s)) in smap):
+            rec = smap.get(string_to_symbol(("__nt_base:" + s)))
+            return xae_t21a_base_affine_p(al_at(rec, 1), xae_tparam_set(al_at(rec, 0), {}), smap, al_wrap((depth + 1)))
+        else:
+            return None
+
+# Type `ty` with its aliases expanded like the compiler's `xa-ta-exp-eval`: an alias becomes its target with the
+# (already expanded) arguments substituted (`sub`), the header parameters `tpset` shadow aliases, and inside an alias
+# body (`inbody`) a bare name of a 0-arity struct, ADT or newtype becomes `(struct Name)`, so an alias that names a
+# newtype directly stands for its carrier struct, not for the newtype's chain.
+# local
+def xae_t21a_ta_exp(ty, tpset, sub, inbody: bool, smap, depth: int):
+    if (depth > 32):
+        return ty
+    elif (symbolp(ty) and (not (ty is None))):
+        s = string_downcase(str(ty))
+        ar = (None if ((s in sub) or (s in tpset)) else xae_lookup_alias(s, smap))
+        if (s in sub):
+            return sub.get(s)
+        elif (s in tpset):
+            return ty
+        elif ((not (ar is None)) and (al_at(ar, 0) is None)):
+            return xae_t21a_ta_exp(al_at(ar, 1), {}, {}, True, smap, al_wrap((depth + 1)))
+        elif (al_truthy(inbody) and (ar is None) and al_equal(xae_lookup_tdecl_arity(s, smap), 0)):
+            return [sym("struct"), ty]
+        else:
+            return ty
+    elif (pairp(ty) and
+        al_truthy(xae_proper_list_p(ty)) and
+        symbolp(head(ty)) and
+        (not (head(ty) is None))):
+        hs = string_downcase(str(head(ty)))
+        if (al_equal(hs, "struct") or al_equal(hs, "quote")):
+            return ty
+        else:
+            ar = xae_lookup_alias(hs, smap)
+            args = xae_t21a_ta_exp_list(tail(ty), tpset, sub, inbody, smap, depth, None)
+            if ((not (ar is None)) and
+                al_num_eq(xae_proper_list_len_loop(al_at(ar, 0), 0), xae_proper_list_len_loop(args, 0))):
+                return xae_t21a_ta_exp(al_at(ar, 1), {}, xae_t15r_zip_map(al_at(ar, 0), args, {}), True, smap, al_wrap((depth + 1)))
+            else:
+                return cons(head(ty), args)
+    else:
+        return ty
+
+# Each element of type list `ts` expanded by `xae-t21a-ta-exp`, in order.
+# local
+def xae_t21a_ta_exp_list(ts, tpset, sub, inbody: bool, smap, depth: int, acc):
+    if (not pairp(ts)):
+        return reverse(acc)
+    else:
+        return xae_t21a_ta_exp_list(tail(ts), tpset, sub, inbody, smap, depth, cons(xae_t21a_ta_exp(head(ts), tpset, sub, inbody, smap, al_wrap((depth + 1))), acc))
 
 # Compute and memoize the erased runtime descriptor `__nt_erased:<nm>` for one newtype (after cycle checks).
 # local
@@ -1072,4 +1099,191 @@ def xae_t21a_eval_newtype(args, genv):
         )
     )
     return (sname, g5)
+
+# Generated helper names of newtype `nm` in the finalized prescan `smap`: `make-<n>`, `<n>-p` (not for an affine
+# newtype), `<n>-<field>` and `<n>-with-<field>`, exactly the globals `xae-t21a-eval-newtype` binds.
+# local
+def xae_t21a_helper_names(nm: str, smap):
+    rec = smap.get(string_to_symbol(("__nt_base:" + nm)))
+    if (rec is None):
+        return None
+    else:
+        fstr = string_downcase(str(al_at(rec, 2)))
+        mp = xae_split_mod_prefix(nm)
+        tl = [(nm + "-" + fstr), (nm + "-with-" + fstr)]
+        return cons(
+            (head(mp) + "make-" + tail(mp)),
+            (tl if al_truthy(smap.get(string_to_symbol(("__nt_affine:" + nm)))) else cons((nm + "-p"), tl))
+        )
+
+# Raises the helper collision diagnostic the compiler raises for generated name `h` of newtype `nm`.
+# local
+def xae_t21a_helper_clash(h: str, nm: str):
+    return xae_raise(("newtype: helper " + h + " of newtype " + nm + " collides with another definition of " + h + " in this unit"))
+
+# Adds helper names `hs` of newtype `nm` to map `hm` (`helper -> newtype`); a name another newtype or an earlier helper
+# of `nm` itself generates raises (`(newtype Make i64 make)` names its constructor and accessor `make-make`).
+# local
+def xae_t21a_helper_put(hs, nm: str, hm):
+    if (not pairp(hs)):
+        return hm
+    elif (head(hs) in hm):
+        return xae_t21a_helper_clash(head(hs), nm)
+    else:
+        return xae_t21a_helper_put(tail(hs), nm, map_put(hm, head(hs), nm))
+
+# Helper map of the newtype names `nms` in declaration order; a repeated name (`seen`) is skipped, so a redeclared
+# newtype is the duplicate type evaluation reports.
+# local
+def xae_t21a_helper_map(nms, smap, hm, seen):
+    if (not pairp(nms)):
+        return hm
+    elif (head(nms) in seen):
+        return xae_t21a_helper_map(tail(nms), smap, hm, seen)
+    else:
+        return xae_t21a_helper_map(tail(nms), smap, xae_t21a_helper_put(xae_t21a_helper_names(head(nms), smap), head(nms), hm), map_put(seen, head(nms), True))
+
+# Lowercase name of a field or variant spec (a symbol, or the head of a list spec), or "" when it has none.
+# local
+def xae_t21a_spec_name(spec) -> str:
+    x = (head(spec) if pairp(spec) else spec)
+    if (symbolp(x) and (not (x is None))):
+        return string_downcase(str(x))
+    else:
+        return ""
+
+# Accessor `<s>-<f>` and updater `<s>-with-<f>` names of struct fields `fields`, newest first onto `acc`.
+# local
+def xae_t21a_field_names(s: str, fields, acc):
+    if (not pairp(fields)):
+        return acc
+    else:
+        fnm = xae_t21a_spec_name(head(fields))
+        return xae_t21a_field_names(s, tail(fields), (acc if al_equal(fnm, "") else cons((s + "-with-" + fnm), cons((s + "-" + fnm), acc))))
+
+# Constructor `<v>`, predicate `<v>-p` and accessor `<v>-<field>` names of ADT variants `vars`, newest first onto `acc`.
+# local
+def xae_t21a_variant_names(vars, acc):
+    if (not pairp(vars)):
+        return acc
+    else:
+        v = head(vars)
+        vn = xae_t21a_spec_name(v)
+        return xae_t21a_variant_names(tail(vars), (
+            acc
+            if al_equal(vn, "")
+            else xae_t21a_vfield_names(vn, (tail(v) if pairp(v) else None), cons((vn + "-p"), cons(vn, acc)))
+        ))
+
+# Accessor names `<v>-<field>` of one variant's fields, newest first onto `acc`.
+# local
+def xae_t21a_vfield_names(v: str, fields, acc):
+    if (not pairp(fields)):
+        return acc
+    else:
+        fnm = xae_t21a_spec_name(head(fields))
+        return xae_t21a_vfield_names(v, tail(fields), (acc if al_equal(fnm, "") else cons((v + "-" + fnm), acc)))
+
+# Helper names a struct or data declaration `f` (head `hn`) binds, in the compiler's emission order (struct: `make-<s>`,
+# `<s>-p`, then each field's accessor and updater; data: `<t>-p`, then each variant's constructor, predicate and
+# accessors), its fields read as `xae-eval-defstruct` reads them (`xae-defstruct-raw-fields` under the header's type
+# parameters); nil for a malformed header or a type named like a newtype, whose redeclaration evaluation reports.
+# local
+def xae_t21a_decl_names(hn: str, f, smap):
+    hdr = head(tail(f))
+    h = xae_def_hdr_name(hdr)
+    nm = ("" if (h is None) else string_downcase(str(h)))
+    if (al_equal(nm, "") or (not (smap.get(string_to_symbol(("__nt_base:" + nm))) is None))):
+        return None
+    elif al_equal(hn, "data"):
+        return reverse(xae_t21a_variant_names(tail(tail(f)), [(nm + "-p")]))
+    else:
+        mp = xae_split_mod_prefix(nm)
+        tps = (xae_collect_sym_strs(tail(hdr), None) if pairp(hdr) else None)
+        return reverse(xae_t21a_field_names(nm, xae_defstruct_raw_fields(tail(tail(f)), xae_tparam_set(tps, {}), smap), [(nm + "-p"), (head(mp) + "make-" + tail(mp))]))
+
+# Global names top-level form `f` (head `hn`) binds other than newtype helpers: a `def` family name, or the helpers
+# of a struct or ADT declaration.
+# local
+def xae_t21a_form_names(hn: str, f, smap):
+    if (al_equal(hn, "def") or
+        al_equal(hn, "def-") or
+        al_equal(hn, "defun") or
+        al_equal(hn, "defun-local")):
+        nm = xae_def_hdr_name(head(tail(f)))
+        if (nm is None):
+            return None
+        else:
+            return [string_downcase(str(nm))]
+    elif al_truthy(xae_t21a_carrier_p(f)):
+        return None
+    elif (al_equal(hn, "struct") or al_equal(hn, "defstruct") or al_equal(hn, "data")):
+        return xae_t21a_decl_names(hn, f, smap)
+    else:
+        return None
+
+# Raises when one of `names` is a generated helper of map `hm`.
+# local
+def xae_t21a_chk_names(names, hm) -> bool:
+    if (not pairp(names)):
+        return True
+    elif (head(names) in hm):
+        return xae_t21a_helper_clash(head(names), hm.get(head(names)))
+    else:
+        return xae_t21a_chk_names(tail(names), hm)
+
+# Checks every top-level form of `forms` (module wrappers removed, `progn` bodies spliced) against helper map `hm`.
+# local
+def xae_t21a_chk_defs(forms, hm, smap) -> bool:
+    if (not pairp(forms)):
+        return True
+    else:
+        f = head(forms)
+        hn = (
+            string_downcase(str(head(f)))
+            if (pairp(f) and symbolp(head(f)) and (not (head(f) is None)) and pairp(tail(f)))
+            else ""
+        )
+        if (al_equal(hn, "__xa_mod_top") and pairp(tail(tail(f)))):
+            return xae_t21a_chk_defs(cons(nth(2, f), tail(forms)), hm, smap)
+        elif (al_equal(hn, "progn") and al_truthy(xae_proper_list_p(f))):
+            return xae_t21a_chk_defs(append(tail(f), tail(forms)), hm, smap)
+        else:
+            _c = xae_t21a_chk_names(xae_t21a_form_names(hn, f, smap), hm)
+            return xae_t21a_chk_defs(tail(forms), hm, smap)
+
+# Rejects a program in which a generated newtype helper shares its name with another top-level definition (a `def`,
+# a struct or ADT helper, or another newtype's helper), like the compiler: compiled code erases every call of such a
+# name to the helper while its checker would type the call with the other definition. `smap` is the finalized prescan.
+def xae_t21a_chk_helper_redefs(forms, smap) -> bool:
+    nms = al_map_get_or(smap, sym("__nt_names"), None)
+    if (nms is None):
+        return True
+    else:
+        return xae_t21a_chk_defs(forms, xae_t21a_helper_map(reverse(nms), smap, {}, {}), smap)
+
+# Raises the compiler's `--out-obj` diagnostic when extern-c binding `aname` takes the name of a generated newtype
+# helper of the program (FFI validation finds every helper among the defined functions); returns t otherwise.
+def xae_t21a_chk_extern_name(aname, smap) -> bool:
+    if al_truthy(xae_t21a_helper_of_p(string_downcase(str(aname)), al_map_get_or(smap, sym("__nt_names"), None), smap)):
+        return xae_raise(("FFI error: extern-c binding " + str(aname) + " collides with a defined function"))
+    else:
+        return True
+
+# True when lowercase name `h` is a generated helper of one of the newtype names `nms`.
+# local
+def xae_t21a_helper_of_p(h: str, nms, smap) -> bool:
+    return (
+        al_or(
+            xae_t21a_str_in_p(h, xae_t21a_helper_names(head(nms), smap)),
+            lambda: xae_t21a_helper_of_p(h, tail(nms), smap)
+        )
+        if pairp(nms)
+        else None
+    )
+
+# True when string `s` is an element of list `xs`.
+# local
+def xae_t21a_str_in_p(s: str, xs) -> bool:
+    return ((True if al_equal(head(xs), s) else xae_t21a_str_in_p(s, tail(xs))) if pairp(xs) else None)
 

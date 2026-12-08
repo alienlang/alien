@@ -555,7 +555,8 @@ function acr_http_parse__formatStatusLine(code) {
     }
     default:
     {
-      return ("HTTP/1.1 " + al_str(code) + " " + acr_http_parse__statusReason(code) + "\r\n");
+      const c = (((code >= 100n) && (code <= 999n)) ? code : 200n);
+      return ("HTTP/1.1 " + al_str(c) + " " + acr_http_parse__statusReason(c) + "\r\n");
     }
   }
 }
