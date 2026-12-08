@@ -614,8 +614,8 @@
 (def xa-tref-reg (tlow trec pimpl ident comp ie ctx)
   (cond
     ((null (xa-tref-trec-eps trec)) ctx)
-    (pimpl (xa-avl-put (cat "pe:" (cat tlow (cat "|" comp))) (list (nth 2 ie) (nth 1 ie) (nth 3 ie)) ctx))
-    (t (xa-avl-put (cat "ie:" (cat tlow (cat "|" ident))) (nth 1 ie) ctx))))
+    (pimpl (xa-avl-put (cat "pe:" (xa-tr-k2 tlow comp)) (list (nth 2 ie) (nth 1 ie) (nth 3 ie)) ctx))
+    (t (xa-avl-put (cat "ie:" (xa-tr-k2 tlow ident)) (nth 1 ie) ctx))))
 
 ;;; ---- instance effects Eff(Trait, Types) -----------------------------------------------
 
@@ -626,17 +626,17 @@
   (let* ((trec (xa-trmp-trec tlow ctx))
          (n (xa-list-len (xa-tref-trec-eps trec)))
          (ident (xa-trmp-tuple-ident tys))
-         (ie (if (and ident (> n 0)) (xa-avl-get (cat "ie:" (cat tlow (cat "|" ident))) ctx) nil)))
+         (ie (if (and ident (> n 0)) (xa-avl-get (cat "ie:" (xa-tr-k2 tlow ident)) ctx) nil)))
     (cond
       ((equal n 0) nil)
       ((not (null ie)) (cdr ie))
-      ((or (> d (xa-tr-depth-cap)) (and ident (xa-sb-has-p (cat "i:" (cat tlow (cat "|" ident))) ctx))) (xa-tref-pad nil n nil))
+      ((or (> d (xa-tr-depth-cap)) (and ident (xa-sb-has-p (cat "i:" (xa-tr-k2 tlow ident)) ctx))) (xa-tref-pad nil n nil))
       (t (xa-tref-pimpl-effs tlow tys n ctx d)))))
 
 ;; The parameterized-impl case of `xa-tref-inst-effs`.
 (def xa-tref-pimpl-effs (tlow tys n ctx d)
   (let* ((pm (xa-trmp-match-pimpl tys (xa-trmp-pp-of tlow ctx)))
-         (pe (if (null pm) nil (xa-avl-get (cat "pe:" (cat tlow (cat "|" (xa-trmp-patterns-comp (car (car pm)) nil)))) ctx))))
+         (pe (if (null pm) nil (xa-avl-get (cat "pe:" (xa-tr-k2 tlow (xa-trmp-patterns-comp (car (car pm)) nil))) ctx))))
     (if (null pe)
       (xa-tref-pad nil n nil)
       (let* ((info (cdr pe))
@@ -1157,9 +1157,9 @@
     (cond
       ((or (null (pairp s)) (equal n 0)) ctx)
       ((pairp (nth 4 f))
-       (xa-avl-put (cat "pe:" (cat tlow (cat "|" (xa-trmp-patterns-comp pats nil))))
+       (xa-avl-put (cat "pe:" (xa-tr-k2 tlow (xa-trmp-patterns-comp pats nil)))
          (list (nth 1 s) (xa-tref-pad (xa-tref-unpub-sets (nth 2 s) nil) n nil) (xa-tref-unpub-wcons (nth 3 s) nil)) ctx))
-      (t (xa-avl-put (cat "ie:" (cat tlow (cat "|" (xa-trmp-tuple-ident tys)))) (xa-tref-pad (xa-tref-unpub-sets (nth 2 s) nil) n nil) ctx)))))
+      (t (xa-avl-put (cat "ie:" (xa-tr-k2 tlow (xa-trmp-tuple-ident tys))) (xa-tref-pad (xa-tref-unpub-sets (nth 2 s) nil) n nil) ctx)))))
 
 ;; Reads a published compound constraint type argument back into a type datum (nil when it does not parse).
 (def xa-tref-read-type (s)
