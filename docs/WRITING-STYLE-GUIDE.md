@@ -77,7 +77,7 @@ Every documentation agent must follow these rules and **update this guide whenev
 3. **The 8 Pillars at a Glance:**
    - Render a compact 2-column HTML icon table inside `<!-- README-ICON-TABLE:START/END -->` (`<= 2` `<td>` cells per row, `0` `<th>`, `0` `colspan`/`rowspan`):
      - **Left column (`width="64"`):** clickable `48x48` Light/Dark `<picture>` icon linking directly to `#N-...`.
-     - **Right column:** pillar title + concise guide link(s), 1-line "what it is" description, and 1-line highlight with 3 top big-picture benchmarks plus formal proof count.
+     - **Right column:** pillar title + concise guide link(s) + direct link(s) to any live WebAssembly demo or capture GIF that pillar has, 1-line "what it is" description, and 1-line highlight with 3 top big-picture benchmarks plus formal proof count.
 
 ### Uniform 8-Section Pattern (`## 1` through `## 8`)
 
