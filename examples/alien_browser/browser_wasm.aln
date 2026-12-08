@@ -220,9 +220,14 @@
             ((b1 !u8-vec) (pt/compositor-paint-overlay-buf! buf fr w h nil (map) (lim/browser-default-limits))))
        (overlay-dirty-tiles! b1 w h mask (fx+ tx 1) ty nx ny (fx+ idx 1))))))
 
+;; Clamp a full 64-bit signed FFI scroll offset (including BigInt-boxed values outside the 61-bit fixnum range)
+;; into `[0, 4194304]` CSS px so Q4 `scroll-y * 16` never overflows.
+(def- clamp-scroll ((v int)) -> i64
+  (cond ((< v 0) 0) ((> v 4194304) 4194304) (t (int (f64 v)))))
+
 ;; Dispatch a live canvas click at `(click-x, click-y)` against an interactive `.aml` page with persisted
 ;; integer counter `state-n` and scroll `scroll-y`, returning JSON `{ok, action, state_n, dirty_count, dirty_mask, total_tiles}`.
-(def browser-interactive-click-json ((in-ptr any) (in-len i64) (state-n i64) (scroll-y i64)
+(def browser-interactive-click-json ((in-ptr any) (in-len i64) (state-n i64) (scroll-y int)
                                      (click-x i64) (click-y i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
@@ -233,7 +238,7 @@
          (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
            ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
            ((res/Ok s1)
-            (let ((s3 (restore-session s1 state-n scroll-y)))
+            (let ((s3 (restore-session s1 state-n (clamp-scroll scroll-y))))
               (match (sess/session-click s3 (clampi click-x -65536 65536) (clampi click-y -65536 65536))
                 ((res/Err e) (write-out (cat "{\"ok\":false,\"error\":" (json/quote-str e) "}") out-buf out-cap))
                 ((res/Ok s4)
@@ -252,7 +257,7 @@
 
 ;; Render an interactive `.aml` page at `(state-n, scroll-y, dark-mode)` to raw 640x360 RGBA bytes,
 ;; optionally painting translucent 256x256 dirty-tile heatmap highlights for every bit set in `dirty-mask`.
-(def browser-interactive-render-rgba ((in-ptr any) (in-len i64) (state-n i64) (scroll-y i64)
+(def browser-interactive-render-rgba ((in-ptr any) (in-len i64) (state-n i64) (scroll-y int)
                                       (dark-mode i64) (dirty-mask i64) (out-buf any) (out-cap i64)) -> i64 !ffi
   (cond
     ((or (fx< in-len 0) (fx< out-cap 0) (fx> in-len 2097152) (ffi-ptr-null? in-ptr)) -1)
@@ -264,7 +269,7 @@
          (match (sess/session-load-aml s0 "https://playground.alien.dev/" src)
            ((res/Err _) -1)
            ((res/Ok s1)
-            (let* ((s3 (restore-session s1 state-n scroll-y))
+            (let* ((s3 (restore-session s1 state-n (clamp-scroll scroll-y)))
                    (fr (sess/browsersession-frame s3)))
               (if (null fr)
                 -1

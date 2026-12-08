@@ -87,13 +87,20 @@
          (bulk-copy-chunks! b1 (fx+ off clen) (fx- rem clen) chunk clen)))
       (t (u8-vec-copy-str buf off (sub chunk 0 rem)))))
 
+  ;; True when dimensions (w, h) are positive and buf holds at least w * h * 4 RGBA bytes.
+  (defmacro buf-bad? (buf w h)
+    `(or (fx<= ,w 0) (fx<= ,h 0) (fx> ,w 16384) (fx> ,h 16384)
+         (fx< (u8-vec-len ,buf) (fxshl (fx* ,w ,h) 2))))
+
   ;; Fill an entire w x h RGBA framebuffer with an opaque solid color using 64 KiB chunks.
   (def fill-full-buf-opaque! ((buf !u8-vec) (w i64) (h i64) (rgba i64)) -> !u8-vec
-    (let* ((total (fxshl (fx* w h) 2))
-           (cpx (if (fx< (fx* w h) 16384) (fx* w h) 16384))
-           (chunk (make-rgba-span cpx (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
-                    (fxand (fxshr rgba 8) 255) 255)))
-      (bulk-copy-chunks! buf 0 total chunk (len chunk))))
+    (if (buf-bad? buf w h)
+      buf
+      (let* ((total (fxshl (fx* w h) 2))
+             (cpx (if (fx< (fx* w h) 16384) (fx* w h) 16384))
+             (chunk (make-rgba-span cpx (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
+                      (fxand (fxshr rgba 8) 255) 255)))
+        (bulk-copy-chunks! buf 0 total chunk (len chunk)))))
 
   ;; 4x-unrolled opaque row blit loop using native u8-vec-copy-str per scanline.
   (def fill-rect-rows-copy! ((buf !u8-vec) (w i64) (y i64) (y1 i64) (x0 i64) (span str)) -> !u8-vec
@@ -186,31 +193,33 @@
   ;; Replacing (non-blending) clear of clipped rectangle [rx0..rx1) x [ry0..ry1) with exact RGBA bytes.
   (def clear-rect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect)
                         (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
-    (let* ((cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip))
-           (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
-           (x0 (if (fx> rx0 cx0) rx0 cx0)) (y0 (if (fx> ry0 cy0) ry0 cy0))
-           (x1 (if (fx< rx1 cx1) rx1 cx1)) (y1 (if (fx< ry1 cy1) ry1 cy1))
-           (x0c (if (fx< x0 0) 0 x0)) (y0c (if (fx< y0 0) 0 y0))
-           (x1c (if (fx> x1 w) w x1)) (y1c (if (fx> y1 h) h y1)))
-      (if (or (fx>= x0c x1c) (fx>= y0c y1c))
-        buf
-        (let* ((rw (fx- x1c x0c))
-               (rr (fxand (fxshr rgba 24) 255))
-               (gg (fxand (fxshr rgba 16) 255))
-               (bb (fxand (fxshr rgba 8) 255))
-               (aa (fxand rgba 255)))
-          (if (and (fx= x0c 0) (fx= rw w) (fx> (fx- y1c y0c) 16))
-            (let* ((pxs (fx* (fx- y1c y0c) w))
-                   (cpx (if (fx< pxs 16384) pxs 16384))
-                   (chunk (make-rgba-span cpx rr gg bb aa)))
-              (bulk-copy-chunks! buf (fxshl (fx* y0c w) 2) (fxshl pxs 2) chunk (len chunk)))
-            (fill-rect-rows-copy! buf w y0c y1c x0c (make-rgba-span rw rr gg bb aa)))))))
+    (if (buf-bad? buf w h)
+      buf
+      (let* ((cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip))
+             (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
+             (x0 (if (fx> rx0 cx0) rx0 cx0)) (y0 (if (fx> ry0 cy0) ry0 cy0))
+             (x1 (if (fx< rx1 cx1) rx1 cx1)) (y1 (if (fx< ry1 cy1) ry1 cy1))
+             (x0c (if (fx< x0 0) 0 x0)) (y0c (if (fx< y0 0) 0 y0))
+             (x1c (if (fx> x1 w) w x1)) (y1c (if (fx> y1 h) h y1)))
+        (if (or (fx>= x0c x1c) (fx>= y0c y1c))
+          buf
+          (let* ((rw (fx- x1c x0c))
+                 (rr (fxand (fxshr rgba 24) 255))
+                 (gg (fxand (fxshr rgba 16) 255))
+                 (bb (fxand (fxshr rgba 8) 255))
+                 (aa (fxand rgba 255)))
+            (if (and (fx= x0c 0) (fx= rw w) (fx> (fx- y1c y0c) 16))
+              (let* ((pxs (fx* (fx- y1c y0c) w))
+                     (cpx (if (fx< pxs 16384) pxs 16384))
+                     (chunk (make-rgba-span cpx rr gg bb aa)))
+                (bulk-copy-chunks! buf (fxshl (fx* y0c w) 2) (fxshl pxs 2) chunk (len chunk)))
+              (fill-rect-rows-copy! buf w y0c y1c x0c (make-rgba-span rw rr gg bb aa))))))))
 
   ;; Clipped in-place rectangle fill reusing a pre-resolved opaque span when available.
   (def fill-rect-buf-span! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (sp str)
                             (rx0 i64) (ry0 i64) (rx1 i64) (ry1 i64) (rgba i64)) -> !u8-vec
     (let ((aa (fxand rgba 255)))
-      (if (fx= aa 0)
+      (if (or (fx= aa 0) (buf-bad? buf w h))
         buf
         (let* ((cx0 (r/cliprect-x0 clip)) (cy0 (r/cliprect-y0 clip))
                (cx1 (r/cliprect-x1 clip)) (cy1 (r/cliprect-y1 clip))
@@ -260,7 +269,7 @@
            (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1)))
            (t0 (if (fx< bw 1) 1 bw)))
       (cond
-        ((or (fx= aa 0) (fx>= x0 x1) (fx>= y0 y1)
+        ((or (buf-bad? buf w h) (fx= aa 0) (fx>= x0 x1) (fx>= y0 y1)
              (fx>= x0 cx1) (fx<= x1 cx0) (fx>= y0 cy1) (fx<= y1 cy0))
          buf)
         ((and (fx= t0 1) (fx= aa 255))
@@ -382,15 +391,17 @@
 
   ;; Clipped rounded-rect rasterizer using cached cap spans when unclipped and opaque.
   (def fill-rrect-buf! ((buf !u8-vec) (w i64) (h i64) (clip r/ClipRect) (rrv (vec str))
-                        (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad i64) (rgba i64)) -> !u8-vec
+                        (x0 i64) (y0 i64) (x1 i64) (y1 i64) (rad0 i64) (rgba i64)) -> !u8-vec
     (let* ((rw (fx- x1 x0))
            (rh (fx- y1 y0))
+           (rcap (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
+           (rad (cond ((fx<= rad0 0) 0) ((fx> rad0 rcap) rcap) (t rad0)))
            (cx0 (let ((t0 (r/cliprect-x0 clip))) (if (fx< t0 0) 0 t0)))
            (cy0 (let ((t0 (r/cliprect-y0 clip))) (if (fx< t0 0) 0 t0)))
            (cx1 (let ((t1 (r/cliprect-x1 clip))) (if (fx> t1 w) w t1)))
            (cy1 (let ((t1 (r/cliprect-y1 clip))) (if (fx> t1 h) h t1))))
       (cond
-        ((or (fx<= rw 0) (fx<= rh 0) (fx>= x0 cx1) (fx<= x1 cx0) (fx>= y0 cy1) (fx<= y1 cy0)) buf)
+        ((or (buf-bad? buf w h) (fx<= rw 0) (fx<= rh 0) (fx>= x0 cx1) (fx<= x1 cx0) (fx>= y0 cy1) (fx<= y1 cy0)) buf)
         ((fx<= rad 0) (fill-rect-buf-span! buf w h clip "" x0 y0 x1 y1 rgba))
         ((and (fx= (fxand rgba 255) 255) (fx>= x0 cx0) (fx<= x1 cx1) (fx= (len rrv) (fx+ rad 1)))
          (let* ((by0 (let ((v (fx+ y0 rad))) (if (fx> v cy0) v cy0)))
@@ -449,7 +460,8 @@
            (y1 (if (fx< ry1 (r/cliprect-y1 clip)) ry1 (r/cliprect-y1 clip)))
            (x0c (if (fx< x0 0) 0 x0)) (y0c (if (fx< y0 0) 0 y0))
            (x1c (if (fx> x1 w) w x1)) (y1c (if (fx> y1 h) h y1)))
-      (if (or (fx>= x0c x1c) (fx>= y0c y1c) (fx<= sw 0) (fx<= sh 0))
+      (if (or (buf-bad? buf w h) (fx>= x0c x1c) (fx>= y0c y1c) (fx<= sw 0) (fx<= sh 0)
+              (fx> sw 16384) (fx> sh 16384) (fx< (u8-vec-len src) (fxshl (fx* sw sh) 2)))
         buf
         (blit-bitmap-rows! buf w y0c y1c x0c x1c rx0 ry0 (fx- rx1 rx0) (fx- ry1 ry0) src sw sh))))
 
@@ -553,8 +565,10 @@
   (def prep-rrect-reg ((pr PaintReg) (x0 i64) (y0 i64) (x1 i64) (y1 i64)
                        (cx0 i64) (cy0 i64) (cx1 i64) (cy1 i64) (rad i64) (rgba i64)) -> (pair (vec str) PaintReg)
     (let* ((rw (fx- x1 x0))
+           (rh (fx- y1 y0))
            (aa (fxand rgba 255))
            (use-fast (and (fx= aa 255) (fx> rad 0) (fx<= rad 15) (fx<= rw 16384)
+                          (fx<= (fxshl rad 1) rw) (fx<= (fxshl rad 1) rh)
                           (fx>= x0 cx0) (fx<= x1 cx1)))
            (rk (if use-fast (rrect-key rgba rw rad) -2))
            (rrv (cond
@@ -669,7 +683,7 @@
            (ax0 (if (fx> x0 cx0) x0 cx0)) (ay0 (if (fx> y0 cy0) y0 cy0))
            (ax1 (if (fx< x1 cx1) x1 cx1)) (ay1 (if (fx< y1 cy1) y1 cy1)))
       (cond
-        ((or (fx<= eff 0) (fx>= ax0 ax1) (fx>= ay0 ay1)) buf)
+        ((or (buf-bad? buf w h) (fx<= eff 0) (fx>= ax0 ax1) (fx>= ay0 ay1)) buf)
         ((fx= eff 255)
          (let* ((rw (fx- ax1 ax0))
                 (sp (make-rgba-span rw (fxand (fxshr rgba 24) 255) (fxand (fxshr rgba 16) 255)
@@ -738,7 +752,7 @@
            (cx1 (clamp-px (r/cliprect-x1 clip) 0 w)) (cy1 (clamp-px (r/cliprect-y1 clip) 0 h))
            (ax0 (if (fx> x0 cx0) x0 cx0)) (ay0 (if (fx> y0 cy0) y0 cy0))
            (ax1 (if (fx< x1 cx1) x1 cx1)) (ay1 (if (fx< y1 cy1) y1 cy1)))
-      (if (or (fx>= ax0 ax1) (fx>= ay0 ay1))
+      (if (or (buf-bad? buf w h) (fx>= ax0 ax1) (fx>= ay0 ay1))
         buf
         (let ((r0 (fxand (fxshr rgba0 24) 255)) (g0 (fxand (fxshr rgba0 16) 255))
               (b0 (fxand (fxshr rgba0 8) 255))  (a0 (fxand rgba0 255))
@@ -859,7 +873,7 @@
            (cx1 (clamp-px (r/cliprect-x1 clip) 0 w)) (cy1 (clamp-px (r/cliprect-y1 clip) 0 h))
            (ax0 (if (fx> x0 cx0) x0 cx0)) (ay0 (if (fx> y0 cy0) y0 cy0))
            (ax1 (if (fx< x1 cx1) x1 cx1)) (ay1 (if (fx< y1 cy1) y1 cy1)))
-      (if (or (fx<= rw 0) (fx<= rh 0) (fx>= ax0 ax1) (fx>= ay0 ay1))
+      (if (or (buf-bad? buf w h) (fx<= rw 0) (fx<= rh 0) (fx>= ax0 ax1) (fx>= ay0 ay1))
         buf
         (let* ((rcap (let ((hw (fxshr rw 1)) (hh (fxshr rh 1))) (if (fx< hw hh) hw hh)))
                (rad (clamp-px rad0 0 rcap))

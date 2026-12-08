@@ -802,11 +802,12 @@
         ((and (> total cw) (ws/sflag st "wrap")) (flex-wrap env its prefs st ix iy cw acc))
         (t (flex-line env its prefs st ix iy cw acc)))))
 
-  ;; Grid container: N equal columns from `grid-template-columns`, items placed row-major with `grid-column: span N`.
+  ;; Grid container: N equal columns from `grid-template-columns`, items placed row-major with `grid-column: span N`
+  ;; (capped to 1..64 columns).
   (def- lay-grid ((env Env) (nd lh/LegacyNode) (st ws/Sty) (ix i64) (iy i64) (cw i64) (acc Acc)) -> (pair Acc i64)
     (let* ((its (box-items env nd st)) (gap (ws/sg st "gap" 0)) (rgap (ws/sg st "rgap" gap))
            (cmin (ws/sg st "cmin" 0)) (c0 (ws/sg st "cols" 0))
-           (cols (cond ((> c0 0) c0) ((> cmin 0) (ws/imax 1 (/ (+ cw gap) (+ cmin gap)))) (t 1)))
+           (cols (ws/clampi (cond ((> c0 0) c0) ((> cmin 0) (/ (+ cw gap) (+ cmin gap))) (t 1)) 1 64))
            (colw (ws/imax 1 (/ (- cw (* gap (- cols 1))) cols))))
       (grid-place env its cols colw gap rgap ix iy 0 iy acc)))
 
