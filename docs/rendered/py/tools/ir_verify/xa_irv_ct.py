@@ -859,11 +859,12 @@ def xcb_step_unary(c: XaiCfgMap, st, ins, idx: int):
     else:
         return xcb_step_rot(c, st, ins, idx)
 
-# ror r32, imm (137) changes only CF/OF (nothing when the count is 0) and bswap32 (138) changes no flags.
+# ror r32, imm (137) changes only CF/OF (nothing when the count is 0), bswap32 (138) and bswap64 (207) change no flags;
+# only 32-bit zero-extending forms (137/138) are guaranteed to stay in signed 61-bit fixnum range (fx = t).
 def xcb_step_rot(c: XaiCfgMap, st, ins, idx: int):
     op = nth(0, ins)
     a = xcb_reg(st, nth(1, ins))
-    st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, True, None, None))
+    st1 = xcb_set(st, nth(1, ins), xct_mk(xct_s(a), 0, 0, None, al_bool((not al_num_eq(op, 207))), None, None))
     if (al_num_eq(op, 138) or al_num_eq(op, 207) or al_num_eq((nth(2, ins) & 31), 0)):
         return (c, st1, 0, None)
     else:
@@ -1182,6 +1183,7 @@ def xcb_simd_float_p(op: int) -> bool:
             170,
             175,
             176,
+            194,
             198,
             200,
             201,
@@ -1247,7 +1249,6 @@ def xcb_simd_op_p(op: int) -> bool:
                     181,
                     192,
                     193,
-                    194,
                     195,
                     199,
                     204,

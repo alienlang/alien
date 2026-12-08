@@ -1242,7 +1242,7 @@ export function xcaRtCall(c: XaiCfgMap, st: unknown, name: string, idx: bigint):
   } else if ((r === null)) {
     return [c2, null];
   } else {
-    return [c2, xcbDropTc(xcbSetFlags(xcbSet(xcaClobber(st, 0n), 0n, r), true, null))];
+    return [c2, xcbDropTc(xcbSetFlags(xcbSet(xcbSet(xcaClobber(st, 0n), 0n, r), 30n, xctPub()), true, null))];
   }
 }
 
@@ -1416,7 +1416,9 @@ export function xcaStepCond(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint
 export function xcaStepJmp(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint): unknown {
   const op = head(ins);
   if (al_eq(op, sym("ret"))) {
-    if (((!(xcaSp(st) === null)) && (xcaSp(st) === 0n))) {
+    if (al_truthy(xctS(xcaRz(st, 30n)))) {
+      return [xctViol(c, (xcbWhere(c, idx) + ": ret on secret link register x30")), st, 3n, null];
+    } else if (((!(xcaSp(st) === null)) && (xcaSp(st) === 0n))) {
       return [xcbAddExit(c, st), st, 3n, null];
     } else {
       return [xctViol(c, (xcbWhere(c, idx) + ": ret with unbalanced or untracked stack (fail closed)")), st, 3n, null];

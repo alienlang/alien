@@ -1339,7 +1339,7 @@ func xcaRtCall(c XaiCfgMap, st any, name string, idx int64) any {
 	} else if (r == nil) {
 		return alValues(c2, nil)
 	} else {
-		return alValues(c2, xcbDropTc(xcbSetFlags(xcbSet(xcaClobber(st, 0), 0, r), true, nil)))
+		return alValues(c2, xcbDropTc(xcbSetFlags(xcbSet(xcbSet(xcaClobber(st, 0), 0, r), 30, xctPub()), true, nil)))
 	}
 }
 
@@ -1531,7 +1531,9 @@ func xcaStepCond(c XaiCfgMap, st any, ins any, idx int64) any {
 func xcaStepJmp(c XaiCfgMap, st any, ins any, idx int64) any {
 	op := alHead(ins)
 	if alEq(op, alSym("ret")) {
-		if ((!(xcaSp(st) == nil)) && (xcaSp(st) == 0)) {
+		if alTruthy(xctS(xcaRz(st, 30))) {
+			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": ret on secret link register x30")), st, 3, nil)
+		} else if ((!(xcaSp(st) == nil)) && (xcaSp(st) == 0)) {
 			return alValues(xcbAddExit(c, st), st, 3, nil)
 		} else {
 			return alValues(xctViol(c, alCat(xcbWhere(c, idx), ": ret with unbalanced or untracked stack (fail closed)")), st, 3, nil)

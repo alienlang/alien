@@ -683,7 +683,7 @@
     (cond
       ((not handled) (values (xct-viol c2 (cat (xcb-where c idx) ": call to unaudited runtime helper " name " (fail closed)")) nil))
       ((null r) (values c2 nil))
-      (t (values c2 (xcb-drop-tc (xcb-set-flags (xcb-set (xca-clobber st 0) 0 r) t nil)))))))
+      (t (values c2 (xcb-drop-tc (xcb-set-flags (xcb-set (xcb-set (xca-clobber st 0) 0 r) 30 (xct-pub)) t nil)))))))
 
 ;; bl: module function (callee entry sp = caller sp, x30 = public return address), audited helper, or fail closed.
 (def xca-step-call ((c xai-cfg-map) st ins (idx i64))
@@ -778,9 +778,12 @@
   (let ((op (car ins)))
     (cond
       ((eq op 'ret)
-       (if (and (not (null (xca-sp st))) (fx= (xca-sp st) 0))
-         (values (xcb-add-exit c st) st 3 nil)
-         (values (xct-viol c (cat (xcb-where c idx) ": ret with unbalanced or untracked stack (fail closed)")) st 3 nil)))
+       (cond
+         ((xct-s (xca-rz st 30))
+          (values (xct-viol c (cat (xcb-where c idx) ": ret on secret link register x30")) st 3 nil))
+         ((and (not (null (xca-sp st))) (fx= (xca-sp st) 0))
+          (values (xcb-add-exit c st) st 3 nil))
+         (t (values (xct-viol c (cat (xcb-where c idx) ": ret with unbalanced or untracked stack (fail closed)")) st 3 nil))))
       ((and (eq op 'b) (has (get c "lmap") (nth 1 ins))) (values c st 2 (get (get c "lmap") (nth 1 ins))))
       ((and (eq op 'b) (stringp (nth 1 ins))) (values (xca-tail c st (nth 1 ins) idx) st 3 nil))
       ((eq op 'brk) (values c st 3 nil))
