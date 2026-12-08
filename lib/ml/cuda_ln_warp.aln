@@ -21,12 +21,14 @@
 (module ml.cuda_ln_warp
   (import ml.gpu_fe :as fe)
   (import ml.gpu_verify :as gv)
+  (import ml.cuda_split_row_vec8 :as v8)
   (export ln-warp-fwd-ast ln-warp-fwd-ast-dt ln-warp-dt-ok-p ln-warp-fwd-lanes ln-warp-fwd-lanes-dt
           ln-warp-fwd-rows-per-block ln-warp-fwd-rows-per-block-dt ln-warp-dx-ast
           ln-warp-affine-partial-ast ln-warp-affine-final-ast ln-warp-tile-rows
           ln-serial-fwd-ast ln-serial-dx-ast ln-serial-affine-partial-ast ln-serial-affine-final-ast
           ln-serial-tile-rows ln-warp-unroll ln-warp-red-slots ln-kernel-verified
-          ln-cr9-fwd-ast-dt ln-cr9-fwd-rows-per-block-dt ln-warp-fwd-u64-p ln-warp-fwd-ast-for ln-warp-inv-sqrt)
+          ln-cr9-fwd-ast-dt ln-cr9-fwd-rows-per-block-dt ln-warp-fwd-u64-p ln-warp-fwd-ast-for ln-warp-inv-sqrt
+          ln-pk-lanes ln-pk-rows ln-pk-vecs ln-pk-ok-p ln-pk-rows-per-cta ln-pk-name ln-pk-name-for ln-pk-grid ln-pk-module)
 
   ;; Column strips a lane loads per unrolled row-pass iteration (independent loads in flight).
   (def ln-warp-unroll () -> i64 8)
@@ -1225,6 +1227,187 @@
                (set! i (+ i stride)))
              (put! out (+ md c) (cast f32 g))
              ,@(if biased '((put! out (+ (+ md d) c) (cast f32 b))) nil))))))
+
+  ;; ---------------------------------------------------------------------------
+  ;; CR13-W3 peak-bandwidth 16-bit LayerNorm forward PTX (128-bit ld.global.nc.v4.u32, register-cached rows)
+  ;; ---------------------------------------------------------------------------
+  ;; G lanes per row (G = 16), each holding V = ceil(D / 8 / G) 16-byte vectors (8 halves), R rows per lane
+  ;; group in flight. Two-pass f32 statistics in registers: mean = sum (1 / D), var = sum((x - mean)^2) (1 / D),
+  ;; rstd = rsqrt.approx(var + eps) (as torch.compile; 0.5 us faster than rcp.rn(sqrt.rn(.)) on [65536, 384] bf16 and
+  ;; still within one bf16 / f16 output ulp of FP64), y = (x - mean) rstd w + b rounded once.
+
+  ;; One indented PTX instruction line.
+  (def- lp ((s str)) -> str (cat "  " s ";"))
+
+  ;; Register name %<pfx><i>.
+  (def- lr ((pfx str) (i i64)) -> str (cat "%" pfx (str i)))
+
+  ;; Brace list of the 4 registers %<pfx>b .. %<pfx>(b + 3).
+  (def- lr4 ((pfx str) (b i64)) -> str
+    (cat "{" (lr pfx b) ", " (lr pfx (fx+ b 1)) ", " (lr pfx (fx+ b 2)) ", " (lr pfx (fx+ b 3)) "}"))
+
+  ;; Concatenates (gen i) for i in [0, n) in order.
+  (def- lfor ((n i64) (gen (fn (i64) (list str)))) -> (list str)
+    (lfor-acc (fx- n 1) gen nil))
+
+  ;; Tail loop of lfor (from the last index down, prepending).
+  (def- lfor-acc ((i i64) (gen (fn (i64) (list str))) (acc (list str))) -> (list str)
+    (if (fx< i 0) acc (lfor-acc (fx- i 1) gen (append (funcall gen i) acc))))
+
+  ;; Lanes per row of the PTX LayerNorm.
+  (def ln-pk-lanes () -> i64 16)
+
+  ;; Rows per lane group in flight of the PTX LayerNorm.
+  (def ln-pk-rows () -> i64 1)
+
+  ;; Vectors per lane for cols (0 when the PTX path does not serve cols: cols % 8 != 0 or cols > 8 * 16 * 8).
+  (def ln-pk-vecs ((cols i64)) -> i64
+    (let ((nv (fx/ cols 8)) (g (ln-pk-lanes)))
+      (if (or (fx<= cols 0) (not (fx= (fxmod cols 8) 0)) (fx> nv (fx* 8 g))) 0 (fx/ (fx+ nv (fx- g 1)) g))))
+
+  ;; True when the PTX LayerNorm serves (dt, cols).
+  (def ln-pk-ok-p ((dt sym) (cols i64)) -> bool
+    (and (or (eq dt 'bf16) (eq dt 'f16)) (fx> (ln-pk-vecs cols) 0)))
+
+  ;; Rows per CTA iteration (8 warps, 32 / G groups per warp, R rows per group).
+  (def ln-pk-rows-per-cta () -> i64
+    (fx* 8 (fx* (fx/ 32 (ln-pk-lanes)) (ln-pk-rows))))
+
+  ;; Entry name of the PTX LayerNorm for (dt, V).
+  (def ln-pk-name ((dt sym) (v i64)) -> str
+    (cat "alien_pk_ln_fwd_" (str dt) "_v" (str v)))
+
+  ;; Grid (x) of the PTX LayerNorm: one CTA per rows-per-CTA block (A100 GPU 3: one-shot 4096 CTAs 76.7 us vs
+  ;; 78.4 us persistent 1728 on [65536, 384] bf16), grid-stride past 65535.
+  (def ln-pk-grid ((rows i64)) -> (list i64)
+    (let* ((rpc (ln-pk-rows-per-cta)) (g (fx/ (fx+ rows (fx- rpc 1)) rpc)))
+      (list (cond ((fx< g 1) 1) ((fx> g 65535) 65535) (t g)) 1 1)))
+
+  ;; Predicates (%p1 + rr row, %p(20 + s) row and column), addresses (%rd(30 + s)) and zero-filled predicated
+  ;; 128-bit loads (%w(4 s) ..) of row slot rr, slots s = rr V + k.
+  (def- ln-pk-load ((v i64) (rr i64)) -> (list str)
+    (let* ((gpw (fx/ 32 (ln-pk-lanes))) (row (lr "r" (fx+ 20 rr))) (rp (lr "p" (fx+ 1 rr))) (rowa (lr "rd" (fx+ 20 rr))))
+      (append
+        (list (lp (cat "add.u32 " row ", %r8, " (str (fx* rr gpw)))) (lp (cat "add.u32 " row ", " row ", %r11"))
+              (lp (cat "add.u32 " row ", " row ", %r4"))
+              (lp (cat "setp.lt.u32 " rp ", " row ", %r100")) (lp (cat "mul.wide.u32 " rowa ", " row ", %r10"))
+              (lp (cat "add.u64 " rowa ", " rowa ", %rd1")))
+        (lfor v (lambda ((k i64)) -> (list str)
+                  (let* ((s (fx+ (fx* rr v) k)) (p (lr "p" (fx+ 20 s))) (ad (lr "rd" (fx+ 30 s))) (wb (fx* 4 s)))
+                    (list (lp (cat "and.pred " p ", " rp ", " (lr "p" (fx+ 10 k))))
+                          (lp (cat "add.u64 " ad ", " rowa ", " (lr "rd" (fx+ 10 k))))
+                          (lp (cat "mov.b32 " (lr "w" wb) ", 0")) (lp (cat "mov.b32 " (lr "w" (fx+ 1 wb)) ", 0"))
+                          (lp (cat "mov.b32 " (lr "w" (fx+ 2 wb)) ", 0")) (lp (cat "mov.b32 " (lr "w" (fx+ 3 wb)) ", 0"))
+                          (lp (cat "@" p " ld.global.nc.L1::no_allocate.v4.u32 " (lr4 "w" wb) ", [" ad "]")))))))))
+
+  ;; Butterfly sum of f32 register acc over the G lanes of a row group (full-warp shfl.sync).
+  (def- ln-pk-bfly ((acc str)) -> (list str)
+    (lfor (lp-lg (ln-pk-lanes)) (lambda ((i i64)) -> (list str)
+              (list (lp (cat "shfl.sync.bfly.b32 %f90, " acc ", " (str (fxshr (fx/ (ln-pk-lanes) 2) i)) ", 31, -1"))
+                    (lp (cat "add.f32 " acc ", " acc ", %f90"))))))
+
+  ;; Row statistics of slot rr: widen into %x(8 s ..), sum, mean (times 1 / D in %f102), centered values in place,
+  ;; masked sum of squares, rstd = rsqrt.approx(ss / D + eps) into %f(36 + rr).
+  (def- ln-pk-stats ((dt sym) (v i64) (rr i64)) -> (list str)
+    (let ((s (lr "f" (fx+ 30 rr))) (mu (lr "f" (fx+ 32 rr))) (ss (lr "f" (fx+ 34 rr))) (rs (lr "f" (fx+ 36 rr)))
+          (xs (lambda ((k i64) (h i64)) -> str (lr "x" (fx+ (fx* 8 (fx+ (fx* rr v) k)) h)))))
+      (append
+        (lfor v (lambda ((k i64)) -> (list str) (v8/pk-widen4 dt (fx* 4 (fx+ (fx* rr v) k)) (fx* 8 (fx+ (fx* rr v) k)))))
+        (list (lp (cat "mov.f32 " s ", 0f00000000")))
+        (lfor v (lambda ((k i64)) -> (list str)
+                  (lfor 8 (lambda ((h i64)) -> (list str) (list (lp (cat "add.f32 " s ", " s ", " (funcall xs k h))))))))
+        (ln-pk-bfly s)
+        (list (lp (cat "mul.f32 " mu ", " s ", %f102")) (lp (cat "mov.f32 " ss ", 0f00000000")))
+        (lfor v (lambda ((k i64)) -> (list str)
+                  (let ((p (lr "p" (fx+ 20 (fx+ (fx* rr v) k)))))
+                    (lfor 8 (lambda ((h i64)) -> (list str)
+                              (list (lp (cat "sub.f32 " (funcall xs k h) ", " (funcall xs k h) ", " mu))
+                                    (lp (cat "@" p " fma.rn.f32 " ss ", " (funcall xs k h) ", " (funcall xs k h) ", " ss))))))))
+        (ln-pk-bfly ss)
+        (list (lp (cat "fma.rn.f32 " ss ", " ss ", %f102, %f100"))
+              (lp (cat "rsqrt.approx.f32 " rs ", " ss))))))
+
+  ;; Affine output of slot rr: y = (x - mean) rstd w + b (w / b widened in %x(256 ..) / %x(320 ..)), rounded once
+  ;; and stored with predicated st.global.cs.v4.
+  (def- ln-pk-out ((dt sym) (v i64) (rr i64)) -> (list str)
+    (lfor v (lambda ((k i64)) -> (list str)
+              (let* ((s (fx+ (fx* rr v) k)) (xb (fx* 8 s)))
+                (append
+                  (lfor 8 (lambda ((h i64)) -> (list str)
+                            (let ((xv (lr "x" (fx+ xb h))))
+                              (list (lp (cat "mul.f32 " xv ", " xv ", " (lr "f" (fx+ 36 rr))))
+                                    (lp (cat "fma.rn.f32 " xv ", " xv ", " (lr "x" (fx+ 256 (fx+ (fx* 8 k) h))) ", "
+                                             (lr "x" (fx+ 320 (fx+ (fx* 8 k) h)))))))))
+                  (v8/pk-pack4 dt xb (fx+ 64 (fx* 4 s)))
+                  (list (lp (cat "add.u64 %rd50, " (lr "rd" (fx+ 30 s)) ", %rd5"))
+                        (lp (cat "@" (lr "p" (fx+ 20 s)) " st.global.cs.v4.b32 [%rd50], " (lr4 "w" (fx+ 64 (fx* 4 s)))))))))))
+
+  ;; Per-lane column vectors k: index li + k G, column predicate %p(10 + k) and byte offset %rd(10 + k).
+  (def- ln-pk-cols ((v i64)) -> (list str)
+    (lfor v (lambda ((k i64)) -> (list str)
+              (list (lp (cat "add.u32 %r12, %r3, " (str (fx* k (ln-pk-lanes))))) (lp (cat "setp.lt.u32 " (lr "p" (fx+ 10 k)) ", %r12, %r5"))
+                    (lp (cat "mul.wide.u32 " (lr "rd" (fx+ 10 k)) ", %r12, 16"))))))
+
+  ;; Loads the lane's w / b vectors (L1-resident after the first row) and widens them into %x(256 + 8 k ..) /
+  ;; %x(320 + 8 k ..) (zero past the row).
+  (def- ln-pk-wb ((dt sym) (v i64)) -> (list str)
+    (lfor v (lambda ((k i64)) -> (list str)
+              (append
+                (list (lp (cat "add.u64 %rd51, %rd2, " (lr "rd" (fx+ 10 k)))) (lp (cat "add.u64 %rd52, %rd3, " (lr "rd" (fx+ 10 k)))))
+                (lfor 8 (lambda ((q i64)) -> (list str) (list (lp (cat "mov.b32 " (lr "w" (fx+ 128 q)) ", 0")))))
+                (list (lp (cat "@" (lr "p" (fx+ 10 k)) " ld.global.nc.v4.u32 " (lr4 "w" 128) ", [%rd51]"))
+                      (lp (cat "@" (lr "p" (fx+ 10 k)) " ld.global.nc.v4.u32 " (lr4 "w" 132) ", [%rd52]")))
+                (v8/pk-widen4 dt 128 (fx+ 256 (fx* 8 k)))
+                (v8/pk-widen4 dt 132 (fx+ 320 (fx* 8 k)))))))
+
+  ;; Launch guard of the PTX LayerNorm: x / y hold rows * cols and w / b cols elements, 16-byte aligned pointers,
+  ;; 0 < cols with cols % 8 == 0 and cols / 8 <= G V (the kernel's lanes cover the whole row), rows * cols < 2^31,
+  ;; blockDim.x == 256 and gridDim.x * rows-per-CTA < 2^31 (the 32-bit row cursor never wraps).
+  (def- ln-pk-guard ((v i64)) -> (list str)
+    (append (list (lp "mul.wide.u32 %rd65, %r100, %r101") (lp "cvt.u64.u32 %rd66, %r101") (lp "mov.u32 %r198, %ntid.x")
+                  (lp "mov.u32 %r197, %nctaid.x") (lp (cat "mul.wide.u32 %rd67, %r197, " (str (ln-pk-rows-per-cta)))))
+            (v8/pk-guard (list (cons "%rd70" "%rd65") (cons "%rd71" "%rd66") (cons "%rd72" "%rd66") (cons "%rd73" "%rd65"))
+                         (list "%rd1" "%rd2" "%rd3" "%rd4")
+                         (list (v8/pk-chk-mul8 "%r101")
+                               (list (lp "shr.u32 %r199, %r101, 3") (lp (cat "setp.gt.u32 %p31, %r199, " (str (fx* v (ln-pk-lanes))))))
+                               (list (lp "setp.eq.u32 %p31, %r101, 0")) (list (lp "setp.gt.u64 %p31, %rd65, 2147483647"))
+                               (list (lp "setp.ne.u32 %p31, %r198, 256")) (list (lp "setp.gt.u64 %p31, %rd67, 2147483647"))))))
+
+  ;; PTX LayerNorm forward entry for 16-bit dt and V vectors per lane: x [rows, cols] -> y, affine w / b (dt),
+  ;; f32 eps. The loop runs on the CTA-uniform row base %r8 (advancing by gridDim x rows-per-CTA) so every warp of a
+  ;; CTA runs the same trips (shuffles converge); rows past the end are masked by the per-row load / store predicates.
+  (def- ln-pk-fwd-ptx ((dt sym) (v i64)) -> (list str)
+    (let* ((g (ln-pk-lanes)) (gpw (fx/ 32 g)) (r (ln-pk-rows)) (rpc (ln-pk-rows-per-cta))
+           (ps (list (cons 'r "x") (cons 'r "w") (cons 'r "b") (cons 'w "y") (cons 'u32 "rows") (cons 'u32 "cols") (cons 'f32 "eps"))))
+      (append
+        (v8/pk-head (ln-pk-name dt v) ps 256 0)
+        (ln-pk-guard v)
+        (list (lp "mov.u32 %r0, %tid.x") (lp "and.b32 %r1, %r0, 31") (lp "shr.u32 %r2, %r0, 5")
+              (lp (cat "and.b32 %r3, %r1, " (str (fx- g 1)))) (lp (cat "shr.u32 %r4, %r1, " (str (lp-lg g))))
+              (lp "shr.u32 %r5, %r101, 3") (lp "cvt.rn.f32.u32 %f101, %r101") (lp "rcp.rn.f32 %f102, %f101") (lp "mov.u32 %r6, %ctaid.x") (lp "mov.u32 %r7, %nctaid.x")
+              (lp (cat "mul.lo.u32 %r8, %r6, " (str rpc))) (lp (cat "mul.lo.u32 %r11, %r2, " (str (fx* gpw r))))
+              (lp (cat "mul.lo.u32 %r9, %r7, " (str rpc))) (lp "shl.b32 %r10, %r101, 1") (lp "sub.u64 %rd5, %rd4, %rd1"))
+        (ln-pk-cols v)
+        (list "L_top:" (lp "setp.ge.u32 %p0, %r8, %r100") (lp "@%p0 bra L_end"))
+        (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-load v rr)))
+        (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-stats dt v rr)))
+        (ln-pk-wb dt v)
+        (lfor r (lambda ((rr i64)) -> (list str) (ln-pk-out dt v rr)))
+        (list (lp "add.u32 %r8, %r8, %r9") (lp "bra L_top") "L_end:" (lp "ret") "}"))))
+
+  ;; PTX module text of the LayerNorm forward for (dt, cols); fails closed unless ln-pk-ok-p.
+  (def ln-pk-module ((dt sym) (cols i64)) -> str
+    (if (ln-pk-ok-p dt cols) (v8/pk-ptx-module (list (ln-pk-fwd-ptx dt (ln-pk-vecs cols))))
+      (error (cat "ln-pk-module: unsupported " (str dt) " cols " (str cols)))))
+
+  ;; Entry name of the LayerNorm forward PTX kernel serving (dt, cols).
+  (def ln-pk-name-for ((dt sym) (cols i64)) -> str
+    (ln-pk-name dt (ln-pk-vecs cols)))
+
+  ;; log2 of a power of two.
+  (def- lp-lg ((x i64)) -> i64
+    (if (fx<= x 1) 0 (fx+ 1 (lp-lg (fx/ x 2)))))
+
 
   ;; Parses and verifies a LayerNorm kernel AST, returning (ok . GirKernel) or (err . message).
   (def ln-kernel-verified ((ast any)) -> (pair sym any)
