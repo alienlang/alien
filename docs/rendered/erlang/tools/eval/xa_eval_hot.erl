@@ -1573,7 +1573,7 @@ xae_eval_special_d(Hd, Args, Lenv, Genv, D) ->
         AlCase_6 when AlCase_6 =:= 'if-some'; AlCase_6 =:= 'when-some' -> xae_t18_eval_some_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
         AlCase_7 when AlCase_7 =:= 'if-match'; AlCase_7 =:= 'when-match' -> xae_t18_eval_ifmatch_d(string:lowercase(al_str(Hd)), Args, Lenv, Genv, D);
         module -> xae_raise("Module error: module must be at top level");
-        import -> xae_raise("Module error: import must be at top level");
+        import -> xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)");
         '__xa_vec_lit' -> {values, al_apply(vec, Args), Genv};
         AlCase_8 when AlCase_8 =:= '__xae_b_vec'; AlCase_8 =:= '__xae_b_vecp'; AlCase_8 =:= '__xae_b_vec-len'; AlCase_8 =:= '__xae_b_vec-ref'; AlCase_8 =:= '__xae_b_vec-set'; AlCase_8 =:= '__xae_b_plain-vec-p'; AlCase_8 =:= '__xae_b_raw-f64-struct-p'; AlCase_8 =:= '__xae_b_raw-i64-struct-p'; AlCase_8 =:= '__xae_b_eq'; AlCase_8 =:= '__xae_b_fx='; AlCase_8 =:= '__xae_b_fx>='; AlCase_8 =:= '__xae_b_fx<'; AlCase_8 =:= '__xae_b_fx-'; AlCase_8 =:= '__xae_b_fx+'; AlCase_8 =:= '__xae_b_>='; AlCase_8 =:= '__xae_b_<'; AlCase_8 =:= '__xae_b_numberp' -> xae_eval_internal_builtin_d(Hd, Args, Lenv, Genv, D);
         AlCase_9 when AlCase_9 =:= fxshl; AlCase_9 =:= fxshr -> xae_eval_literal_shift_d(Hd, Args, Lenv, Genv, D);

@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 75 fns, 0 structs | 1 effectful]
+// [Alien pure view (ts) | 170 fns, 0 structs | 1 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -49,6 +49,12 @@ function al_sub(s: any, i: any, j: any): any { // sub: byte-string slice. APPROX
 function al_map_get_or(m: any, k: any, d: any): any { // preserves nil values when key is present
   if (!(m instanceof Map)) throw new TypeError("map-get-or: expected map");
   return m.has(k) ? m.get(k) : d;
+}
+function al_int(x: any): any { // int: integers unchanged, f64 truncated toward zero, strings parsed leniently (leading space/tab/CR/LF skipped; "12abc" -> 12, "abc" -> 0)
+  if (typeof x === "bigint") return x;
+  if (typeof x === "number") { if (!Number.isFinite(x)) throw new RangeError("int of a non-finite float"); return BigInt(Math.trunc(x)); }
+  if (typeof x === "string") { const m = /^[ \t\n\r]*([+-]?[0-9]+)/.exec(x); return m ? BigInt(m[1]) : 0n; }
+  throw new TypeError("int: unsupported operand");
 }
 const al_wrap = (x: any): any => BigInt.asIntN(61, x); // fixnum ops wrap at 61 bits (BigInt operand required)
 
@@ -1542,5 +1548,1785 @@ function xaeT21aHelperOfP(h: string, nms: unknown, smap: unknown): boolean {
 // local
 function xaeT21aStrInP(s: string, xs: unknown): boolean {
   return (pairp(xs) ? (al_equal(head(xs), s) ? true : xaeT21aStrInP(s, tail(xs))) : null);
+}
+
+/** Prefix of the unforgeable specialization names this pass generates (`__xae_b_` is rejected in user source). */
+export function xaeT21nSpecPfx(): string {
+  return "__xae_b_nts:";
+}
+
+/** Prefix of the unforgeable `pack-dyn` impl-key marker symbol appended as a third `pack-dyn` operand. */
+export function xaeT21nKeyPfx(): string {
+  return "__xae_b_ntkey:";
+}
+
+/** Lowercases every symbol of a raw surface type so newtype names compare by their declared lowercase spelling. */
+export function xaeT21nNorm(ty: unknown): unknown {
+  if ((symbolp(ty) && (!(ty === null)))) {
+    return stringToSymbol(stringDowncase(al_str(ty)));
+  } else if (pairp(ty)) {
+    return cons(xaeT21nNorm(head(ty)), xaeT21nNorm(tail(ty)));
+  } else {
+    return ty;
+  }
+}
+
+/** True when normalized type `ty` mentions a declared newtype anywhere. */
+export function xaeT21nMentP(ty: unknown, nts: unknown): boolean {
+  if ((symbolp(ty) && (!(ty === null)))) {
+    return al_bool(nts.has(al_str(ty)));
+  } else if (pairp(ty)) {
+    return al_or(xaeT21nMentP(head(ty), nts), () => xaeT21nMentP(tail(ty), nts));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Expands type aliases (plain and parameterized, at most 16 levels) inside raw type `ty`, so an alias of a newtype
+ * is recognized as that newtype.
+ */
+export function xaeT21nUnalias(ty: unknown, smap: unknown, d: bigint): unknown {
+  if ((d > 16n)) {
+    return ty;
+  } else if ((symbolp(ty) && (!(ty === null)))) {
+    const a = xaeLookupAlias(stringDowncase(al_str(ty)), smap);
+    if ((vecp(a) && (!(pairp(al_at(a, 0n)))))) {
+      return xaeT21nUnalias(al_at(a, 1n), smap, al_wrap((d + 1n)));
+    } else {
+      return ty;
+    }
+  } else if ((pairp(ty) && symbolp(head(ty)) && (!(head(ty) === null)) && al_truthy(xaeProperListP(ty)))) {
+    const a = xaeLookupAlias(stringDowncase(al_str(head(ty))), smap);
+    if ((vecp(a) &&
+      pairp(al_at(a, 0n)) &&
+      (xaeProperListLenLoop(al_at(a, 0n), 0n) === xaeProperListLenLoop(tail(ty), 0n)))) {
+      return xaeT21nUnalias(xaeT15SubstMany(al_at(a, 1n), xaeT21nZip(al_at(a, 0n), tail(ty), new Map())), smap, al_wrap((d + 1n)));
+    } else {
+      return cons(head(ty), xaeT21nUnaliasList(tail(ty), smap, d, null));
+    }
+  } else {
+    return ty;
+  }
+}
+
+/** Maps `xae-t21n-unalias` over a list of types. */
+export function xaeT21nUnaliasList(xs: unknown, smap: unknown, d: bigint, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    return xaeT21nUnaliasList(tail(xs), smap, d, cons(xaeT21nUnalias(head(xs), smap, d), acc));
+  }
+}
+
+/** Static type of expression `e` under `env` (normalized, aliases expanded, specialization substitution applied), or nil. */
+export function xaeT21nTy(e: unknown, env: unknown, cx: unknown): unknown {
+  const ty = xaeT15InferRawTy(e, env, al_at(cx, 0n));
+  if ((ty === null)) {
+    return null;
+  } else {
+    return xaeT21nNorm(xaeT21nUnalias(xaeT15SubstMany(ty, al_at(cx, 4n)), al_at(al_at(cx, 0n), 0n), 0n));
+  }
+}
+
+/** Static types of a list of expressions. */
+export function xaeT21nTys(es: unknown, env: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(es))) {
+    return reverse(acc);
+  } else {
+    return xaeT21nTys(tail(es), env, cx, cons(xaeT21nTy(head(es), env, cx), acc));
+  }
+}
+
+/** Declared parameter or binder type `texpr` as an environment entry (normalized, aliases expanded, substitution applied). */
+export function xaeT21nDeclTy(texpr: unknown, cx: unknown): unknown {
+  return xaeT21nNorm(xaeT21nUnalias(xaeT15SubstMany(texpr, al_at(cx, 4n)), al_at(al_at(cx, 0n), 0n), 0n));
+}
+
+/**
+ * Newtype result of a `[mod/]make-<n>` or `<n>-with-<field>` helper call (`(<n> ...)` of its first operand for a
+ * generic newtype), or nil when `h` is no such helper.
+ */
+export function xaeT21nHelperTy(h: string, args: unknown, env: unknown, ctx: unknown): unknown {
+  const smap = al_at(ctx, 0n);
+  const mp = xaeSplitModPrefix(h);
+  const mk = (
+    al_truthy(xaeStrPfxP(tail(mp), "make-"))
+      ? (head(mp) + al_sub(tail(mp), 5n, al_len(tail(mp))))
+      : ""
+  );
+  if (((!(al_equal(mk, ""))) && smap.has(stringToSymbol(("__nt_base:" + mk))))) {
+    if (pairp(al_at((smap.get(stringToSymbol(("__nt_base:" + mk))) ?? null), 0n))) {
+      return null;
+    } else {
+      return stringToSymbol(mk);
+    }
+  } else {
+    return xaeT21nWithTy(h, stringFind(h, "-with-", 0n), args, env, ctx);
+  }
+}
+
+/** Tries each `-with-` split point of `h` from index `i` for a newtype updater `<n>-with-<field>`. */
+export function xaeT21nWithTy(h: string, i: bigint, args: unknown, env: unknown, ctx: unknown): unknown {
+  if ((i < 0n)) {
+    return null;
+  } else {
+    const smap = al_at(ctx, 0n);
+    const n = al_sub(h, 0n, i);
+    const nb = (smap.get(stringToSymbol(("__nt_base:" + n))) ?? null);
+    if (((!(nb === null)) &&
+      al_equal(al_sub(h, al_wrap((i + 6n)), al_len(h)), stringDowncase(al_str(al_at(nb, 2n)))))) {
+      if (pairp(al_at(nb, 0n))) {
+        if (pairp(args)) {
+          return xaeT15InferRawTy(head(args), env, ctx);
+        } else {
+          return null;
+        }
+      } else {
+        return stringToSymbol(n);
+      }
+    } else {
+      return xaeT21nWithTy(h, stringFind(h, "-with-", al_wrap((i + 1n))), args, env, ctx);
+    }
+  }
+}
+
+/**
+ * Entry point from `xae-eval-program`: returns `#(forms default-bodies)`, the rewritten program (generated
+ * specializations first) and the map of pre-stamped inherited default method bodies (nil when nothing applies).
+ */
+export function xaeT21nRewrite(forms: unknown, smap: unknown): unknown {
+  const nl = al_map_get_or(smap, sym("__nt_names"), null);
+  if ((!(pairp(nl) && al_truthy(xaeHasTraitP(forms))))) {
+    return [forms, null];
+  } else {
+    const t15 = xaeT15CollectProgCtx(forms, smap);
+    const cx = [
+      t15,
+      xaeT21nNameSet(nl, new Map()),
+      xaeT21nGens(al_at(t15, 4n), mapKeys(al_at(t15, 4n)), new Map()),
+      xaeT21nBimpls(forms, new Map()),
+      new Map(),
+      new Map()
+    ];
+    const out = xaeT21nTopForms(forms, cx, null);
+    const dfl = xaeT21nDflts(forms, cx, new Map());
+    const roots = xaeT21nScan([out, xaeT21nMapVals(dfl, mapKeys(dfl), null)], new Map());
+    const specs = xaeT21nSpecs(roots, 1n, cx, new Map(), null);
+    return [append(specs, out), ((al_len(dfl) === 0n) ? null : dfl)];
+  }
+}
+
+/** Set of declared newtype names. */
+export function xaeT21nNameSet(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return acc;
+  } else {
+    return xaeT21nNameSet(tail(xs), mapPut(acc, head(xs), true));
+  }
+}
+
+/** Values of map `m` for keys `ks`. */
+export function xaeT21nMapVals(m: unknown, ks: unknown, acc: unknown): unknown {
+  if ((!pairp(ks))) {
+    return acc;
+  } else {
+    return xaeT21nMapVals(m, tail(ks), cons((m.get(head(ks)) ?? null), acc));
+  }
+}
+
+/** Constrained generics (a constraint or `:where` clause) of the T15 signature map, by lowercase name. */
+export function xaeT21nGens(fsigs: unknown, ks: unknown, acc: unknown): unknown {
+  if ((!pairp(ks))) {
+    return acc;
+  } else {
+    const sig = (fsigs.get(head(ks)) ?? null);
+    return xaeT21nGens(fsigs, tail(ks), (
+      (pairp(al_at(sig, 1n)) && (pairp(al_at(sig, 6n)) || pairp(al_at(sig, 4n))))
+        ? mapPut(acc, head(ks), sig)
+        : acc
+    ));
+  }
+}
+
+/** Ordered type-parameter names of a parameterized impl's `(a (b Ord) ...)` list. */
+export function xaeT21nCsTps(cs: unknown, acc: unknown): unknown {
+  if ((!pairp(cs))) {
+    return reverse(acc);
+  } else if ((symbolp(head(cs)) &&
+    (!(head(cs) === null)) &&
+    al_equal(stringDowncase(al_str(head(cs))), ":where"))) {
+    return reverse(acc);
+  } else if ((symbolp(head(cs)) && (!(head(cs) === null)))) {
+    return xaeT21nCsTps(tail(cs), cons(stringDowncase(al_str(head(cs))), acc));
+  } else if ((pairp(head(cs)) && symbolp(head(head(cs))) && (!(head(head(cs)) === null)))) {
+    return xaeT21nCsTps(tail(cs), cons(stringDowncase(al_str(head(head(cs)))), acc));
+  } else {
+    return xaeT21nCsTps(tail(cs), acc);
+  }
+}
+
+/**
+ * Indexes every top-level parameterized impl over one constructor target as `trait|ctor` ->
+ * `#(type-params targets items type-param-set constraints)`, `constraints` the raw `(a (b Ord) ...)` list.
+ */
+export function xaeT21nBimpls(forms: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = xaeUnwrapModTop(head(forms));
+    const args = (pairp(f) ? tail(f) : null);
+    const hdr = (
+      (al_equal(xaeTopHead(f), "impl") && al_truthy(xaeT15ImplParFormP(args)))
+        ? head(tail(args))
+        : null
+    );
+    const tg = ((pairp(hdr) && pairp(tail(hdr)) && (tail(tail(hdr)) === null)) ? head(tail(hdr)) : null);
+    return xaeT21nBimpls(tail(forms), (
+      (pairp(hdr) &&
+        symbolp(head(hdr)) &&
+        (!(head(hdr) === null)) &&
+        pairp(tg) &&
+        symbolp(head(tg)) &&
+        (!(head(tg) === null)))
+        ? mapPut(acc, (stringDowncase(al_str(head(hdr))) + "|" + stringDowncase(al_str(head(tg)))), [
+          xaeT21nCsTps(head(args), null),
+          [tg],
+          tail(tail(args)),
+          xaeModCsTpSet(head(args), new Map()),
+          head(args)
+        ])
+        : acc
+    ));
+  }
+}
+
+/** Rewrites every top-level form: definitions and impl methods under their typed parameters, expressions as is. */
+export function xaeT21nTopForms(forms: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return reverse(acc);
+  } else {
+    return xaeT21nTopForms(tail(forms), cx, cons(xaeT21nTop(head(forms), cx), acc));
+  }
+}
+
+/** Rewrites one top-level form; declarations other than definitions and impls are kept verbatim. */
+export function xaeT21nTop(f: unknown, cx: unknown): unknown {
+  const h = xaeTopHead(f);
+  if (al_truthy(xaeImplDefHeadP((pairp(f) ? head(f) : null)))) {
+    return xaeT21nDef(f, cx);
+  } else if ((al_equal(h, "impl") && al_truthy(xaeProperListP(f)) && pairp(tail(f)))) {
+    if (al_truthy(xaeT15ImplParFormP(tail(f)))) {
+      return cons(head(f), cons(head(tail(f)), cons(nth(2n, f), xaeT21nItems(tail(tail(tail(f))), cx, null))));
+    } else {
+      return cons(head(f), cons(head(tail(f)), xaeT21nItems(tail(tail(f)), cx, null)));
+    }
+  } else if ((al_equal(h, "__xa_mod_top") &&
+    al_truthy(xaeProperListP(f)) &&
+    (xaeProperListLenLoop(f, 0n) === 3n))) {
+    return [head(f), head(tail(f)), xaeT21nTop(nth(2n, f), cx)];
+  } else if ((al_equal(h, "struct") ||
+    al_equal(h, "defstruct") ||
+    al_equal(h, "data") ||
+    al_equal(h, "type") ||
+    al_equal(h, "trait") ||
+    al_equal(h, "export") ||
+    al_equal(h, "extern-c") ||
+    al_equal(h, "export-c") ||
+    al_equal(h, "law") ||
+    al_equal(h, "bidi-law") ||
+    al_equal(h, "verify-theorem") ||
+    al_truthy(xaeStrPfxP(h, "__xa_")))) {
+    return f;
+  } else {
+    return xaeT21nEx(f, new Map(), cx);
+  }
+}
+
+/** Rewrites the method definitions among an impl's items (associated-type bindings are kept). */
+export function xaeT21nItems(items: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(items))) {
+    return reverse(acc);
+  } else {
+    const it = head(items);
+    return xaeT21nItems(tail(items), cx, cons(((pairp(it) && al_truthy(xaeImplDefHeadP(head(it)))) ? xaeT21nDef(it, cx) : it), acc));
+  }
+}
+
+/**
+ * Rewrites one `(def name params [-> ret] ...)`: the body, effect clause and contracts are walked under the typed
+ * parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs), while the header,
+ * parameter list and return type stay verbatim.
+ */
+export function xaeT21nDef(f: unknown, cx0: unknown): unknown {
+  if ((!(al_truthy(xaeProperListP(f)) && (xaeProperListLenLoop(f, 0n) >= 3n)))) {
+    return f;
+  } else {
+    const cx = [
+      al_at(cx0, 0n),
+      al_at(cx0, 1n),
+      al_at(cx0, 2n),
+      al_at(cx0, 3n),
+      al_at(cx0, 4n),
+      (pairp(head(tail(f))) ? xaeT21nOpenTvs(tail(head(tail(f))), new Map()) : new Map())
+    ];
+    const ps = nth(2n, f);
+    const env = xaeT21nParamEnv(ps, new Map(), cx);
+    const after = tail(tail(tail(f)));
+    return cons(
+      head(f),
+      cons(
+        head(tail(f)),
+        cons(
+          ps,
+          (
+            (al_truthy(xaeReturnArrowP(after)) && pairp(tail(after)))
+              ? cons(head(after), cons(head(tail(after)), xaeT21nExs(tail(tail(after)), env, cx, null)))
+              : xaeT21nExs(after, env, cx, null)
+          )
+        )
+      )
+    );
+  }
+}
+
+/**
+ * Type variables of an unconstrained generic header's parameter list `(tp ...)` (effect parameters skipped) as a set
+ * of lowercase names; an empty map when any parameter carries a constraint or a `:where` clause follows (a constrained
+ * generic, whose variables its declared bounds cover). The compiler gives such a variable no trait bounds, so the
+ * static checks judge it as a type that implements nothing (xae-t21n-known-ty-p) and never specialize at it.
+ */
+export function xaeT21nOpenTvs(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return acc;
+  } else if ((!(symbolp(head(xs)) && (!(head(xs) === null))))) {
+    return new Map();
+  } else if (al_equal(stringDowncase(al_str(head(xs))), ":where")) {
+    return new Map();
+  } else if (al_truthy(xaeSymBangP(head(xs)))) {
+    return xaeT21nOpenTvs(tail(xs), acc);
+  } else {
+    return xaeT21nOpenTvs(tail(xs), mapPut(acc, stringDowncase(al_str(head(xs))), true));
+  }
+}
+
+/** Extends `env` with a parameter list: `(x T)` binds the declared type, a bare name or `&rest` binder binds nil. */
+export function xaeT21nParamEnv(ps: unknown, env: unknown, cx: unknown): unknown {
+  if ((symbolp(ps) && (!(ps === null)))) {
+    return mapPut(env, stringDowncase(al_str(ps)), null);
+  } else if ((!pairp(ps))) {
+    return env;
+  } else {
+    const p = head(ps);
+    return xaeT21nParamEnv(tail(ps), ((pairp(p) && symbolp(head(p)) && (!(head(p) === null))) ? mapPut(env, stringDowncase(al_str(head(p))), (pairp(tail(p)) ? xaeT21nDeclTy(head(tail(p)), cx) : null)) : ((symbolp(p) && (!(p === null)) && (!al_truthy(xaeRestMarkerP(p)))) ? mapPut(env, stringDowncase(al_str(p)), null) : env)), cx);
+  }
+}
+
+/** Rewrites one expression (see T21A.6). */
+export function xaeT21nEx(e: unknown, env: unknown, cx: unknown): unknown {
+  if ((!(pairp(e) && al_truthy(xaeProperListP(e))))) {
+    return e;
+  } else if ((symbolp(head(e)) && (!(head(e) === null)))) {
+    return xaeT21nForm(stringDowncase(al_str(head(e))), e, tail(e), env, cx);
+  } else {
+    return xaeT21nExs(e, env, cx, null);
+  }
+}
+
+/** Rewrites every expression of a list in order. */
+export function xaeT21nExs(es: unknown, env: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(es))) {
+    return reverse(acc);
+  } else {
+    return xaeT21nExs(tail(es), env, cx, cons(xaeT21nEx(head(es), env, cx), acc));
+  }
+}
+
+/**
+ * Dispatches one symbol-headed form: binders extend or shadow the environment, a single-parameter trait call or a
+ * constrained generic call may be resolved, and every other form has its operands rewritten.
+ */
+export function xaeT21nForm(h: string, e: unknown, args: unknown, env: unknown, cx: unknown): unknown {
+  if ((al_equal(h, "quote") || al_equal(h, "quasiquote") || al_equal(h, "__xa_vec_lit"))) {
+    return e;
+  } else if ((al_equal(h, "let") || al_equal(h, "let*") || al_equal(h, "par-let"))) {
+    if (pairp(args)) {
+      const [nb, env2] = xaeT21nLetBnds(head(args), env, env, al_equal(h, "let*"), cx, null);
+      return cons(head(e), cons(nb, xaeT21nExs(tail(args), env2, cx, null)));
+    } else {
+      return e;
+    }
+  } else if ((al_equal(h, "bind") || al_equal(h, "mv-let"))) {
+    if ((pairp(args) && pairp(tail(args)))) {
+      return cons(
+        head(e),
+        cons(
+          head(args),
+          cons(
+            xaeT21nEx(head(tail(args)), env, cx),
+            xaeT21nExs(tail(tail(args)), xaeT21nParamEnv(head(args), env, cx), cx, null)
+          )
+        )
+      );
+    } else {
+      return e;
+    }
+  } else if (al_equal(h, "lambda")) {
+    if (pairp(args)) {
+      const env2 = xaeT21nParamEnv(head(args), env, cx);
+      const after = tail(args);
+      return cons(
+        head(e),
+        cons(
+          head(args),
+          (
+            (al_truthy(xaeReturnArrowP(after)) && pairp(tail(after)))
+              ? cons(head(after), cons(head(tail(after)), xaeT21nExs(tail(tail(after)), env2, cx, null)))
+              : xaeT21nExs(after, env2, cx, null)
+          )
+        )
+      );
+    } else {
+      return e;
+    }
+  } else if (al_equal(h, "match")) {
+    if (pairp(args)) {
+      return cons(
+        head(e),
+        cons(xaeT21nEx(head(args), env, cx), xaeT21nCls(tail(args), env, cx, sym("pat"), null))
+      );
+    } else {
+      return e;
+    }
+  } else if (al_equal(h, "recv-match")) {
+    return cons(head(e), xaeT21nCls(args, env, cx, sym("pat"), null));
+  } else if (al_equal(h, "case")) {
+    if (pairp(args)) {
+      return cons(
+        head(e),
+        cons(xaeT21nEx(head(args), env, cx), xaeT21nCls(tail(args), env, cx, sym("key"), null))
+      );
+    } else {
+      return e;
+    }
+  } else if (al_equal(h, "cond")) {
+    return cons(head(e), xaeT21nCls(args, env, cx, sym("cond"), null));
+  } else if ((al_equal(h, "if-some") || al_equal(h, "when-some"))) {
+    return xaeT21nSome(e, args, env, cx);
+  } else if ((al_equal(h, "if-match") || al_equal(h, "when-match"))) {
+    if ((pairp(args) && pairp(tail(args)))) {
+      const env2 = xaeT15ShadowPatVars(head(args), env);
+      return cons(
+        head(e),
+        cons(
+          head(args),
+          cons(
+            xaeT21nEx(head(tail(args)), env, cx),
+            (
+              (al_equal(h, "if-match") && pairp(tail(tail(args))))
+                ? cons(xaeT21nEx(nth(2n, args), env2, cx), xaeT21nExs(tail(tail(tail(args))), env, cx, null))
+                : xaeT21nExs(tail(tail(args)), env2, cx, null)
+            )
+          )
+        )
+      );
+    } else {
+      return e;
+    }
+  } else if (al_equal(h, "->>")) {
+    if (pairp(args)) {
+      return cons(
+        head(e),
+        cons(
+          xaeT21nEx(head(args), env, cx),
+          xaeT21nSteps(tail(args), xaeT21nTy(head(args), env, cx), env, cx, null)
+        )
+      );
+    } else {
+      return e;
+    }
+  } else if (al_equal(h, "pack-dyn")) {
+    return xaeT21nPack(e, args, env, cx);
+  } else if (env.has(h)) {
+    return cons(head(e), xaeT21nExs(args, env, cx, null));
+  } else if (al_truthy(xaeT21nSpMethodP(h, cx))) {
+    return xaeT21nTcall(e, args, env, cx);
+  } else if ((al_at(cx, 2n)).has(h)) {
+    return xaeT21nGcall(h, e, args, env, cx);
+  } else {
+    return cons(head(e), xaeT21nExs(args, env, cx, null));
+  }
+}
+
+/**
+ * Rewrites `let`/`let*`/`par-let` bindings, returning `(values bindings body-env)`; a typed binder takes its declared
+ * type and an untyped one the static type of its (unrewritten) initializer.
+ */
+export function xaeT21nLetBnds(bnds: unknown, outer: unknown, cur: unknown, isStar: boolean, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(bnds))) {
+    return [reverse(acc), cur];
+  } else {
+    const b = head(bnds);
+    const renv = (al_truthy(isStar) ? cur : outer);
+    if ((pairp(b) &&
+      pairp(tail(b)) &&
+      pairp(head(b)) &&
+      symbolp(head(head(b))) &&
+      (!(head(head(b)) === null)))) {
+      return xaeT21nLetBnds(tail(bnds), outer, mapPut(cur, stringDowncase(al_str(head(head(b)))), (pairp(tail(head(b))) ? xaeT21nDeclTy(head(tail(head(b))), cx) : null)), isStar, cx, cons(cons(head(b), xaeT21nExs(tail(b), renv, cx, null)), acc));
+    } else if ((pairp(b) && pairp(tail(b)) && symbolp(head(b)) && (!(head(b) === null)))) {
+      return xaeT21nLetBnds(tail(bnds), outer, mapPut(cur, stringDowncase(al_str(head(b))), xaeT21nTy(head(tail(b)), renv, cx)), isStar, cx, cons(cons(head(b), xaeT21nExs(tail(b), renv, cx, null)), acc));
+    } else if ((pairp(b) && symbolp(head(b)) && (!(head(b) === null)))) {
+      return xaeT21nLetBnds(tail(bnds), outer, mapPut(cur, stringDowncase(al_str(head(b))), null), isStar, cx, cons(b, acc));
+    } else if ((symbolp(b) && (!(b === null)))) {
+      return xaeT21nLetBnds(tail(bnds), outer, mapPut(cur, stringDowncase(al_str(b)), null), isStar, cx, cons(b, acc));
+    } else {
+      return xaeT21nLetBnds(tail(bnds), outer, cur, isStar, cx, cons(b, acc));
+    }
+  }
+}
+
+/**
+ * Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+ * (`'cond`: every element rewritten) clauses.
+ */
+export function xaeT21nCls(cls: unknown, env: unknown, cx: unknown, mode: string, acc: unknown): unknown {
+  if ((!pairp(cls))) {
+    return reverse(acc);
+  } else {
+    const cl = head(cls);
+    return xaeT21nCls(tail(cls), env, cx, mode, cons(
+      ((!pairp(cl)) ? cl : (al_eq(mode, sym("cond")) ? xaeT21nExs(cl, env, cx, null) : (al_eq(mode, sym("key")) ? cons(head(cl), xaeT21nExs(tail(cl), env, cx, null)) : cons(head(cl), xaeT21nExs(tail(cl), xaeT15ShadowPatVars(head(cl), env), cx, null))))),
+      acc
+    ));
+  }
+}
+
+/** Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch. */
+export function xaeT21nSome(e: unknown, args: unknown, env: unknown, cx: unknown): unknown {
+  if ((!(pairp(args) && pairp(head(args))))) {
+    return cons(head(e), xaeT21nExs(args, env, cx, null));
+  } else {
+    const spec = head(args);
+    const single = (symbolp(head(spec)) && al_bool((!(head(spec) === null))));
+    const bs = (al_truthy(single) ? [spec] : spec);
+    const nbs = xaeT21nSomeBnds(bs, env, cx, null);
+    const env2 = xaeT21nSomeEnv(bs, env);
+    const nspec = (al_truthy(single) ? head(nbs) : nbs);
+    if ((al_equal(stringDowncase(al_str(head(e))), "if-some") && pairp(tail(args)))) {
+      return cons(
+        head(e),
+        cons(
+          nspec,
+          cons(xaeT21nEx(head(tail(args)), env2, cx), xaeT21nExs(tail(tail(args)), env, cx, null))
+        )
+      );
+    } else {
+      return cons(head(e), cons(nspec, xaeT21nExs(tail(args), env2, cx, null)));
+    }
+  }
+}
+
+/** Rewrites the initializers of `if-some`/`when-some` binders. */
+export function xaeT21nSomeBnds(bs: unknown, env: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(bs))) {
+    return reverse(acc);
+  } else {
+    const b = head(bs);
+    return xaeT21nSomeBnds(tail(bs), env, cx, cons(((pairp(b) && pairp(tail(b))) ? cons(head(b), xaeT21nExs(tail(b), env, cx, null)) : b), acc));
+  }
+}
+
+/** Shadows the names `if-some`/`when-some` binders introduce. */
+export function xaeT21nSomeEnv(bs: unknown, env: unknown): unknown {
+  if ((!pairp(bs))) {
+    return env;
+  } else {
+    return xaeT21nSomeEnv(tail(bs), (
+      (pairp(head(bs)) && symbolp(head(head(bs))) && (!(head(head(bs)) === null)))
+        ? mapPut(env, stringDowncase(al_str(head(head(bs)))), null)
+        : env
+    ));
+  }
+}
+
+/** True when `h` names a method of a declared single-parameter trait. */
+export function xaeT21nSpMethodP(h: string, cx: unknown): boolean {
+  const t15 = al_at(cx, 0n);
+  const msig = ((al_at(t15, 3n)).get(h) ?? null);
+  const tr = ((msig === null) ? null : ((al_at(t15, 1n)).get(al_at(msig, 0n)) ?? null));
+  return (al_bool((!(tr === null))) && (pairp(al_at(tr, 1n)) && al_bool((tail(al_at(tr, 1n)) === null))));
+}
+
+/** Index of the first parameter declared with the trait's own type variable `tp` (the dispatch receiver), or -1. */
+export function xaeT21nSelfIdx(ptys: unknown, tp: string, i: bigint): bigint {
+  if ((!pairp(ptys))) {
+    return -1n;
+  } else if ((symbolp(head(ptys)) &&
+    (!(head(ptys) === null)) &&
+    al_equal(stringDowncase(al_str(head(ptys))), tp))) {
+    return i;
+  } else {
+    return xaeT21nSelfIdx(tail(ptys), tp, al_wrap((i + 1n)));
+  }
+}
+
+/**
+ * Rewrites a single-parameter trait call `(m arg ...)`: the receiver's static type picks the impl closure (or a
+ * parameterized-impl specialization) the compiler would call; an unresolved receiver keeps run-time dispatch.
+ */
+export function xaeT21nTcall(e: unknown, args: unknown, env: unknown, cx: unknown): unknown {
+  const t15 = al_at(cx, 0n);
+  const msig = ((al_at(t15, 3n)).get(stringDowncase(al_str(head(e)))) ?? null);
+  const tnm = al_at(msig, 0n);
+  const tp = stringDowncase(al_str(head(al_at(((al_at(t15, 1n)).get(tnm) ?? null), 1n))));
+  const ptys = al_at(msig, 2n);
+  const sargs = xaeT21nExs(args, env, cx, null);
+  const si = xaeT21nSelfIdx(ptys, tp, 0n);
+  if (((si < 0n) || (!(xaeProperListLenLoop(args, 0n) === xaeProperListLenLoop(ptys, 0n))))) {
+    return cons(head(e), sargs);
+  } else {
+    const hit = xaeT21nDisp(tnm, al_at(msig, 1n), xaeT21nTy(nth(si, args), env, cx), cx);
+    return cons(((hit === null) ? head(e) : hit), sargs);
+  }
+}
+
+/** True when trait `tnm` has a concrete (non-parameterized) impl registered under key `k`. */
+export function xaeT21nConcImplP(tnm: string, k: string, entries: unknown): boolean {
+  if ((!pairp(entries))) {
+    return null;
+  } else if ((al_equal(al_at(head(entries), 0n), k) && (!(al_truthy(al_at(head(entries), 2n)))))) {
+    return true;
+  } else {
+    return xaeT21nConcImplP(tnm, k, tail(entries));
+  }
+}
+
+/**
+ * Callee symbol of trait method `m` of `tnm` at static receiver type `d`: the newtype's impl closure (a missing impl
+ * is the compiler's type error), a parameterized impl of a generic newtype, a specialization of a parameterized impl
+ * whose binding mentions a newtype, or nil to keep run-time dispatch. A structured `d` that mentions a newtype is first
+ * checked as the compiler checks the call (xae-t21n-chk-call), since the erased value can no longer show its elements.
+ */
+export function xaeT21nDisp(tnm: string, m: string, d: unknown, cx: unknown): unknown {
+  if ((symbolp(d) && (!(d === null)) && (al_at(cx, 1n)).has(al_str(d)))) {
+    if (al_truthy(xaeT21nConcImplP(tnm, al_str(d), al_map_get_or(al_at(al_at(cx, 0n), 2n), tnm, null)))) {
+      return xaeImplFnSym(tnm, al_str(d), m);
+    } else {
+      return xaeRaise(("Type error: type " + al_str(d) + " does not implement trait " + tnm + " (calling trait method " + m + ")"));
+    }
+  } else if ((pairp(d) && symbolp(head(d)) && (!(head(d) === null)))) {
+    const hn = al_str(head(d));
+    const bi = ((al_at(cx, 3n)).get((tnm + "|" + hn)) ?? null);
+    const _ck = (al_truthy(xaeT21nChkP(d, tnm, cx)) ? xaeT21nChkCall(tnm, d, cx) : true);
+    if ((bi === null)) {
+      return null;
+    } else {
+      const [ok, b] = xaeT21nTgBind(bi, d, cx);
+      const bl = xaeT21nBindsList(al_at(bi, 0n), b, null);
+      if (((!al_truthy(ok)) || (bl === null))) {
+        return null;
+      } else if ((al_truthy(xaeT21nMentP(bl, al_at(cx, 1n))) && (!(xaeT21nBdef(bi, tnm, m, cx) === null)))) {
+        return stringToSymbol(xaeT21nSpecName("b", (tnm + " " + hn + " " + m), bl));
+      } else if ((al_at(cx, 1n)).has(hn)) {
+        return xaeImplFnSym(tnm, hn, m);
+      } else {
+        return null;
+      }
+    }
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions a declared
+ * newtype (erased at run time, so a run-time element check cannot see it), has a shape the checks judge
+ * (xae-t21n-known-ty-p) and is no `dyn` type (a call on one dispatches through its vtable).
+ */
+export function xaeT21nChkP(d: unknown, tn: string, cx: unknown): boolean {
+  return (
+    (!(d === null))
+      ? (
+        al_truthy(xaeT21nMentP(d, al_at(cx, 1n)))
+          ? (
+            al_truthy(xaeT21nKnownTyP(d, tn, cx))
+              ? al_bool((!(pairp(d) && al_eq(head(d), sym("dyn")))))
+              : null
+          )
+          : null
+      )
+      : null
+  );
+}
+
+/**
+ * True when normalized type `ty` is one the static checks for trait `tn` judge as the compiler does: every constructor
+ * application `(ctor arg ...)` (Alien has no higher-kinded type variables, so `fn`, option, tuple, record, `dyn` and
+ * `future` types are concrete too), a declared newtype, primitive, struct or data name, a type with an impl of `tn` at
+ * its key, a built-in type name (xae-t21n-builtin-ty-p), or a type variable of the enclosing unconstrained generic.
+ * Only nil (unknown) and the type variables of a constrained generic or impl (covered by their declared bounds) are
+ * left to run-time dispatch.
+ */
+export function xaeT21nKnownTyP(ty: unknown, tn: string, cx: unknown): boolean {
+  if (pairp(ty)) {
+    return (symbolp(head(ty)) ? ((!(head(ty) === null)) ? xaeProperListP(ty) : null) : null);
+  } else if ((symbolp(ty) && (!(ty === null)))) {
+    const h = al_str(ty);
+    return (
+      (al_at(cx, 1n)).has(h)
+        ? true
+        : al_or(
+          xaeImplTargetOkP(h, al_at(al_at(cx, 0n), 0n)),
+          () => al_or(
+            xaeT21nConcImplP(tn, h, al_map_get_or(al_at(al_at(cx, 0n), 2n), tn, null)),
+            () => al_or(xaeT21nBuiltinTyP(h), () => al_bool((al_at(cx, 5n)).has(h)))
+          )
+        )
+    );
+  } else {
+    return null;
+  }
+}
+
+/**
+ * True for a bare built-in type name, including the compiler's `| dyn:<trait>|` nominal. None is an impl target (an
+ * impl targets a primitive, struct or data name), so such a type implements no trait, as in the compiler.
+ */
+export function xaeT21nBuiltinTyP(h: string): boolean {
+  return al_or(
+    xaeStrPfxP(h, " dyn:"),
+    () => al_or(
+      xaeStrPfxP(h, "__struct_ dyn:"),
+      () => al_bool((!(member(
+        h,
+        [
+          "any",
+          "list",
+          "vec",
+          "pvec",
+          "map",
+          "pair",
+          "fn",
+          "function",
+          "tuple",
+          "record",
+          "future",
+          "chan",
+          "ref",
+          "pid",
+          "slice",
+          "strbuf",
+          "bytes",
+          "i64-vec",
+          "f64-vec",
+          "i32-vec",
+          "f32-vec",
+          "u8-vec"
+        ]
+      ) === null)))
+    )
+  );
+}
+
+/**
+ * True when normalized type `ty` has an impl of trait `tn` as the compiler's `xa-tr-has-impl-p` resolves one: a
+ * concrete impl at its key, or the parameterized impl of its constructor whose every constraint holds at the types its
+ * target binds (xae-t21n-cs-ok-p, one level deeper); past the compiler's depth cap (16) it has none, and neither has a
+ * type variable of the enclosing unconstrained generic. A type the static pass cannot judge (xae-t21n-known-ty-p)
+ * passes and is left to run-time dispatch.
+ */
+export function xaeT21nImplOkP(tn: string, ty: unknown, cx: unknown, d: bigint): boolean {
+  const ents = al_map_get_or(al_at(al_at(cx, 0n), 2n), tn, null);
+  if ((d > 16n)) {
+    return null;
+  } else if ((!(al_truthy(xaeT21nKnownTyP(ty, tn, cx))))) {
+    return true;
+  } else if (symbolp(ty)) {
+    return ((!(al_at(cx, 5n)).has(al_str(ty))) ? xaeT21nConcImplP(tn, al_str(ty), ents) : null);
+  } else if (al_truthy(xaeT21nConcImplP(tn, al_str(head(ty)), ents))) {
+    return true;
+  } else {
+    const bi = ((al_at(cx, 3n)).get((tn + "|" + al_str(head(ty)))) ?? null);
+    return (
+      (!(bi === null))
+        ? (() => {
+          const [ok, bm] = xaeT21nTgBind(bi, ty, cx);
+          return (al_truthy(ok) ? xaeT21nCsOkP(al_at(bi, 4n), bm, cx, al_wrap((d + 1n)), null) : null);
+        })()
+        : null
+    );
+  }
+}
+
+/**
+ * Binding of the type parameters of parameterized impl `bi` at normalized type `ty`, as the compiler's
+ * `xa-tr-has-pimpl-p` zips a target `(ctor p ...)` of distinct parameters with the type's arguments, so a parameter at
+ * an `any` argument binds `any` (the pattern matcher leaves it unbound, which would skip its constraints). Any other
+ * target shape goes through the pattern matcher. Returns `(values ok binding)`.
+ */
+export function xaeT21nTgBind(bi: unknown, ty: unknown, cx: unknown): unknown {
+  const tg = head(al_at(bi, 1n));
+  if ((pairp(tg) &&
+    al_truthy(xaeProperListP(ty)) &&
+    al_truthy(xaeT21nDistTpsP(tail(tg), al_at(bi, 3n), new Map())) &&
+    (xaeProperListLenLoop(tail(tg), 0n) === xaeProperListLenLoop(tail(ty), 0n)))) {
+    return [true, xaeT21nZip(tail(tg), tail(ty), new Map())];
+  } else {
+    return xaeT15MatchTyList(al_at(bi, 1n), [ty], al_at(bi, 3n), al_at(al_at(cx, 0n), 0n), new Map());
+  }
+}
+
+/** True when `xs` is a proper list of distinct type parameters of `tpset` (`seen` those already met). */
+export function xaeT21nDistTpsP(xs: unknown, tpset: unknown, seen: unknown): boolean {
+  if ((xs === null)) {
+    return true;
+  } else if ((!(pairp(xs) && symbolp(head(xs)) && (!(head(xs) === null))))) {
+    return null;
+  } else {
+    const s = stringDowncase(al_str(head(xs)));
+    return (
+      tpset.has(s)
+        ? ((!seen.has(s)) ? xaeT21nDistTpsP(tail(xs), tpset, mapPut(seen, s, true)) : null)
+        : null
+    );
+  }
+}
+
+/**
+ * True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm` (type-parameter
+ * name to normalized type) at depth `d` (xae-t21n-impl-ok-p): each inline `(tp Trait ...)` and, after `:where`, each
+ * constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
+ * constraints are left to the impl's own checks). With `raise-p` a failing trait raises the compiler's element
+ * diagnostic (xae-t21n-no-impl) instead.
+ */
+export function xaeT21nCsOkP(cs: unknown, bm: unknown, cx: unknown, d: bigint, raiseP: boolean): boolean {
+  if ((!pairp(cs))) {
+    return true;
+  } else if ((symbolp(head(cs)) &&
+    (!(head(cs) === null)) &&
+    al_equal(stringDowncase(al_str(head(cs))), ":where"))) {
+    return xaeT21nWcsOkP(tail(cs), bm, cx, d, raiseP);
+  } else if ((pairp(head(cs)) && symbolp(head(head(cs))) && (!(head(head(cs)) === null)))) {
+    return (
+      al_truthy(xaeT21nTrsOkP(tail(head(cs)), al_map_get_or(bm, stringDowncase(al_str(head(head(cs)))), null), cx, d, raiseP))
+        ? xaeT21nCsOkP(tail(cs), bm, cx, d, raiseP)
+        : null
+    );
+  } else {
+    return xaeT21nCsOkP(tail(cs), bm, cx, d, raiseP);
+  }
+}
+
+/** xae-t21n-cs-ok-p over the constraints `ws` of a `:where` tail. */
+export function xaeT21nWcsOkP(ws: unknown, bm: unknown, cx: unknown, d: bigint, raiseP: boolean): boolean {
+  if ((!pairp(ws))) {
+    return true;
+  } else {
+    const w = head(ws);
+    const ta = (
+      (pairp(w) &&
+        al_truthy(xaeProperListP(w)) &&
+        symbolp(head(w)) &&
+        (!(head(w) === null)) &&
+        (!(al_equal(al_str(head(w)), "="))))
+        ? xaeT18bStripEffArgs(tail(w))
+        : null
+    );
+    return (
+      al_truthy((
+        (!(pairp(ta) && (tail(ta) === null)))
+          ? true
+          : xaeT21nTrsOkP([head(w)], xaeT21nNorm(xaeT15SubstMany(head(ta), bm)), cx, d, raiseP)
+      ))
+        ? xaeT21nWcsOkP(tail(ws), bm, cx, d, raiseP)
+        : null
+    );
+  }
+}
+
+/**
+ * True when every trait named in `trs` (symbols or lowercase strings; effect names skipped) has an impl at bound type
+ * `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element diagnostic.
+ */
+export function xaeT21nTrsOkP(trs: unknown, bt: unknown, cx: unknown, d: bigint, raiseP: boolean): boolean {
+  if ((!pairp(trs))) {
+    return true;
+  } else {
+    const tn = (stringp(head(trs)) ? head(trs) : ((symbolp(head(trs)) && (!(head(trs) === null)) && (!al_truthy(xaeSymBangP(head(trs))))) ? stringDowncase(al_str(head(trs))) : ""));
+    if ((al_equal(tn, "") || al_truthy(xaeStrPfxP(tn, "!")) || al_truthy(xaeT21nImplOkP(tn, bt, cx, d)))) {
+      return xaeT21nTrsOkP(tail(trs), bt, cx, d, raiseP);
+    } else if (al_truthy(raiseP)) {
+      return xaeT21nNoImpl(bt, tn);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Raises the compiler's diagnostic for type `ty` lacking an impl of trait `tn`, spelled as the compiler shows it: a
+ * type name as itself, any other type as its s-expression, each plain `(dyn T)` as the nominal `| dyn:t|`.
+ */
+export function xaeT21nNoImpl(ty: unknown, tn: string): boolean {
+  const dt = xaeT21nDispTy(ty);
+  return xaeRaise(("Type error: type " + stringDowncase((symbolp(dt) ? al_str(dt) : xaeFormatSexp(dt))) + " does not implement trait " + tn));
+}
+
+/** Normalized type `ty` with each `(dyn T)` of a plain trait name `T` replaced by the compiler's nominal `| dyn:t|`. */
+export function xaeT21nDispTy(ty: unknown): unknown {
+  if ((pairp(ty) &&
+    al_eq(head(ty), sym("dyn")) &&
+    pairp(tail(ty)) &&
+    (tail(tail(ty)) === null) &&
+    symbolp(head(tail(ty))) &&
+    (!(head(tail(ty)) === null)))) {
+    return stringToSymbol((" dyn:" + xaeT18bDynNom(al_str(head(tail(ty))))));
+  } else if (pairp(ty)) {
+    return cons(xaeT21nDispTy(head(ty)), xaeT21nDispTy(tail(ty)));
+  } else {
+    return ty;
+  }
+}
+
+/**
+ * Checks a call of a method of trait `tn` at static receiver type `d` = `(ctor arg ...)` as the compiler's
+ * `xa-tr-rw-bmethod` does: a concrete impl over the constructor needs nothing more; else the constructor's
+ * parameterized impl must match `d`, every constraint must hold at the types its target binds (the diagnostic names the
+ * element type), and every supertrait of `tn` must have an impl at `d` (`xa-tr-chk-conc-supers`). Raises the
+ * compiler's type error.
+ */
+export function xaeT21nChkCall(tn: string, d: unknown, cx: unknown): boolean {
+  const hn = al_str(head(d));
+  if (al_truthy(xaeT21nConcImplP(tn, hn, al_map_get_or(al_at(al_at(cx, 0n), 2n), tn, null)))) {
+    return true;
+  } else {
+    const bi = ((al_at(cx, 3n)).get((tn + "|" + hn)) ?? null);
+    if ((bi === null)) {
+      return xaeT21nNoImpl(d, tn);
+    } else {
+      const [ok, bm] = xaeT21nTgBind(bi, d, cx);
+      if ((!al_truthy(ok))) {
+        return xaeT21nNoImpl(d, tn);
+      } else {
+        return (
+          al_truthy(xaeT21nCsOkP(al_at(bi, 4n), bm, cx, 0n, true))
+            ? xaeT21nSupsOkP(xaeT21nAllSups(tn, cx), d, tn, cx)
+            : null
+        );
+      }
+    }
+  }
+}
+
+/** Requires an impl at `d` of every supertrait in `ss` of trait `tn`, raising the compiler's supertrait diagnostic. */
+export function xaeT21nSupsOkP(ss: unknown, d: unknown, tn: string, cx: unknown): boolean {
+  if ((!pairp(ss))) {
+    return true;
+  } else if (al_truthy(xaeT21nImplOkP(head(ss), d, cx, 0n))) {
+    return xaeT21nSupsOkP(tail(ss), d, tn, cx);
+  } else {
+    return xaeRaise(("Type error: type " + stringDowncase(xaeFormatSexp(d)) + " must implement supertrait " + head(ss) + " required by " + tn));
+  }
+}
+
+/** Every supertrait of trait `tn`, transitively and once each (`tn` excluded), by lowercase name. */
+export function xaeT21nAllSups(tn: string, cx: unknown): unknown {
+  return xaeT21nSupsWalk(xaeT21nSupList(tn, cx), cx, mapPut(new Map(), tn, true), null);
+}
+
+/** Lowercase names of the direct supertraits of trait `tn` (nil for an unknown trait). */
+export function xaeT21nSupList(tn: string, cx: unknown): unknown {
+  const tr = ((al_at(al_at(cx, 0n), 1n)).get(tn) ?? null);
+  if ((tr === null)) {
+    return null;
+  } else {
+    return xaeT21nSupNames(al_at(tr, 3n), null);
+  }
+}
+
+/** Breadth-first walk of supertrait work list `wl` (`vis` the traits seen), accumulating each new trait in `acc`. */
+export function xaeT21nSupsWalk(wl: unknown, cx: unknown, vis: unknown, acc: unknown): unknown {
+  if ((!pairp(wl))) {
+    return reverse(acc);
+  } else if (vis.has(head(wl))) {
+    return xaeT21nSupsWalk(tail(wl), cx, vis, acc);
+  } else {
+    return xaeT21nSupsWalk(append(tail(wl), xaeT21nSupList(head(wl), cx)), cx, mapPut(vis, head(wl), true), cons(head(wl), acc));
+  }
+}
+
+/**
+ * Checks a `pack-dyn` for trait `tn` at static type `d` as compiled code does: `d` must have an impl of `tn`
+ * (xae-t21n-impl-ok-p, the compiler's `xa-trmp-has-impl-p`), and a structured `d` must pass the call check of `tn` and
+ * of every supertrait (xae-t21n-chk-call), whose methods its vtable slots instantiate at `d`.
+ */
+export function xaeT21nChkPack(tn: string, d: unknown, cx: unknown): boolean {
+  if ((!(al_truthy(xaeT21nImplOkP(tn, d, cx, 0n))))) {
+    return xaeT21nNoImpl(d, tn);
+  } else if (pairp(d)) {
+    return xaeT21nChkCalls(cons(tn, xaeT21nAllSups(tn, cx)), d, cx);
+  } else {
+    return true;
+  }
+}
+
+/** xae-t21n-chk-call of each trait of `trs` at `d`. */
+export function xaeT21nChkCalls(trs: unknown, d: unknown, cx: unknown): boolean {
+  if ((!pairp(trs))) {
+    return true;
+  } else {
+    return (al_truthy(xaeT21nChkCall(head(trs), d, cx)) ? xaeT21nChkCalls(tail(trs), d, cx) : null);
+  }
+}
+
+/**
+ * Rejects a `pack-dyn` (dyn spec `sp`) whose receiver `d` mentions a type variable of the enclosing unconstrained
+ * generic with the compiler's diagnostic (`xa-trdyn-bad-recv-p`), unless it may pack through the one generic instance
+ * of blanket impls (`xa-trdyn-erasable-p`): a constructor application whose constructor has, for the trait and every
+ * supertrait, a parameterized impl that constrains no element, and a spec with no associated-type binding.
+ */
+export function xaeT21nChkOpenPack(sp: unknown, d: unknown, cx: unknown): boolean {
+  if (((!(al_truthy(xaeT21nOpenP(d, al_at(cx, 5n))))) ||
+    ((al_at(sp, 2n) === null) &&
+      pairp(d) &&
+      al_truthy(xaeT21nFreeImplsP(cons(al_at(sp, 0n), xaeT21nAllSups(al_at(sp, 0n), cx)), al_str(head(d)), cx))))) {
+    return true;
+  } else {
+    return xaeRaise(("Type error: pack-dyn needs a statically known receiver type for trait " + al_at(sp, 0n) + "; annotate the operand"));
+  }
+}
+
+/** True when each trait of `trs` has a parameterized impl over constructor `hn` that constrains no element. */
+export function xaeT21nFreeImplsP(trs: unknown, hn: string, cx: unknown): boolean {
+  return (
+    (!pairp(trs))
+      ? true
+      : (() => {
+        const bi = ((al_at(cx, 3n)).get((head(trs) + "|" + hn)) ?? null);
+        return (
+          (!(bi === null))
+            ? (al_truthy(xaeT21nCsFreeP(al_at(bi, 4n))) ? xaeT21nFreeImplsP(tail(trs), hn, cx) : null)
+            : null
+        );
+      })()
+  );
+}
+
+/**
+ * True when a parameterized impl's raw constraint list `cs` names no trait or effect: bare type parameters (or `(tp)`)
+ * and no `:where` constraint.
+ */
+export function xaeT21nCsFreeP(cs: unknown): boolean {
+  if ((!pairp(cs))) {
+    return true;
+  } else if ((symbolp(head(cs)) &&
+    (!(head(cs) === null)) &&
+    al_equal(stringDowncase(al_str(head(cs))), ":where"))) {
+    return al_bool((!pairp(tail(cs))));
+  } else if ((symbolp(head(cs)) || (pairp(head(cs)) && (tail(head(cs)) === null)))) {
+    return xaeT21nCsFreeP(tail(cs));
+  } else {
+    return null;
+  }
+}
+
+/** True when normalized type `ty` mentions a name of set `tvs` (a type variable of the enclosing unconstrained generic). */
+export function xaeT21nOpenP(ty: unknown, tvs: unknown): boolean {
+  if ((symbolp(ty) && (!(ty === null)))) {
+    return al_bool(tvs.has(al_str(ty)));
+  } else if (pairp(ty)) {
+    return al_or(xaeT21nOpenP(head(ty), tvs), () => xaeT21nOpenP(tail(ty), tvs));
+  } else {
+    return null;
+  }
+}
+
+/** Bound types of type parameters `tps` (in order) from binding map `b`, or nil when one is unbound. */
+export function xaeT21nBindsList(tps: unknown, b: unknown, acc: unknown): unknown {
+  if ((!pairp(tps))) {
+    return reverse(acc);
+  } else if (b.has(head(tps))) {
+    return xaeT21nBindsList(tail(tps), b, cons(xaeT21nNorm((b.get(head(tps)) ?? null)), acc));
+  } else {
+    return null;
+  }
+}
+
+/**
+ * Template of method `m` of parameterized impl `bi` of trait `tnm`: the impl's own clause, else the trait's default
+ * with the trait's type variable bound to the impl target (the clause the impl inherits), or nil.
+ */
+export function xaeT21nBdef(bi: unknown, tnm: string, m: string, cx: unknown): unknown {
+  const own = xaeT21nItemDef(al_at(bi, 2n), m);
+  if ((!(own === null))) {
+    return own;
+  } else {
+    const tr = ((al_at(al_at(cx, 0n), 1n)).get(tnm) ?? null);
+    const d = ((tr === null) ? null : xaeT21nItemDef(al_at(tr, 4n), m));
+    if (((d === null) || (!pairp(tail(tail(d)))))) {
+      return null;
+    } else {
+      const tp = stringDowncase(al_str(head(al_at(tr, 1n))));
+      const tg = head(al_at(bi, 1n));
+      const after = tail(tail(tail(d)));
+      return cons(
+        head(d),
+        cons(
+          head(tail(d)),
+          cons(
+            xaeSubstParamTypes(nth(2n, d), tp, tg, null),
+            (
+              (al_truthy(xaeReturnArrowP(after)) && pairp(tail(after)))
+                ? cons(head(after), cons(xaeSubstTparam(head(tail(after)), tp, tg), tail(tail(after))))
+                : after
+            )
+          )
+        )
+      );
+    }
+  }
+}
+
+/** The `(def m ...)` method item of an impl named `m` (by base name), or nil. */
+export function xaeT21nItemDef(items: unknown, m: string): unknown {
+  if ((!pairp(items))) {
+    return null;
+  } else if (al_truthy((() => {
+    const it = head(items);
+    return (
+      pairp(it)
+        ? (
+          al_truthy(xaeImplDefHeadP(head(it)))
+            ? (
+              pairp(tail(it)) &&
+              (
+                symbolp(head(tail(it))) &&
+                (
+                  al_bool((!(head(tail(it)) === null))) &&
+                  al_equal(xaeBaseName(stringDowncase(al_str(head(tail(it))))), xaeBaseName(m))
+                )
+              )
+            )
+            : null
+        )
+        : null
+    );
+  })())) {
+    return head(items);
+  } else {
+    return xaeT21nItemDef(tail(items), m);
+  }
+}
+
+/**
+ * Rewrites a call of constrained generic `h`: a type-parameter binding that mentions a newtype selects a
+ * specialization whose body resolves trait calls at those types, as the compiler's monomorphizer does.
+ */
+export function xaeT21nGcall(h: string, e: unknown, args: unknown, env: unknown, cx: unknown): unknown {
+  const sargs = xaeT21nExs(args, env, cx, null);
+  const g = xaeT21nGspec(h, xaeT21nTys(args, env, cx, null), cx);
+  return cons(((g === null) ? head(e) : g), sargs);
+}
+
+/**
+ * Specialization callee of constrained generic `h` at argument types `atys`, when the type-parameter binding they
+ * give mentions a newtype (nil otherwise, or when the argument count differs from the signature). Such a binding is
+ * first checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler checks the instantiation.
+ */
+export function xaeT21nGspec(h: string, atys: unknown, cx: unknown): unknown {
+  const sig = ((al_at(cx, 2n)).get(h) ?? null);
+  const tps = al_at(sig, 1n);
+  const ptys = al_at(sig, 2n);
+  if ((!(xaeProperListLenLoop(atys, 0n) === xaeProperListLenLoop(ptys, 0n)))) {
+    return null;
+  } else {
+    const [ok, b] = xaeT15MatchTyList(ptys, atys, xaeTparamSet(tps, new Map()), al_at(al_at(cx, 0n), 0n), new Map());
+    const bl = (al_truthy(ok) ? xaeT21nBindsList(tps, b, null) : null);
+    if (((!(bl === null)) && al_truthy(xaeT21nMentP(bl, al_at(cx, 1n))))) {
+      xaeT21nGenCsChk(al_at(sig, 6n), al_at(sig, 4n), b, cx);
+      return stringToSymbol(xaeT21nSpecName("g", h, bl));
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * Checks a constrained generic's constraints at binding `b` (type-parameter name to normalized type) as the compiler's
+ * `xa-tr-chk-impls` does: every trait of each `(tp trait ...)` entry of `cns` (inline and unary `:where` constraints,
+ * lowercase), then each other `:where` trait constraint on one type in `wcons` with the binding substituted, raising
+ * the compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p).
+ */
+export function xaeT21nGenCsChk(cns: unknown, wcons: unknown, b: unknown, cx: unknown): boolean {
+  if (pairp(cns)) {
+    return (
+      al_truthy((
+        (!pairp(head(cns)))
+          ? true
+          : xaeT21nTrsOkP(tail(head(cns)), al_map_get_or(b, al_str(head(head(cns))), null), cx, 0n, true)
+      ))
+        ? xaeT21nGenCsChk(tail(cns), wcons, b, cx)
+        : null
+    );
+  } else if ((!pairp(wcons))) {
+    return true;
+  } else if (al_truthy((() => {
+    const w = head(wcons);
+    return (
+      vecp(w) &&
+      (
+        al_eq(al_at(w, 0n), sym("trait")) &&
+        (
+          pairp(xaeT18bStripEffArgs(al_at(w, 2n))) &&
+          al_bool((tail(xaeT18bStripEffArgs(al_at(w, 2n))) === null))
+        )
+      )
+    );
+  })())) {
+    return (
+      al_truthy(xaeT21nTrsOkP([al_at(head(wcons), 1n)], xaeT21nNorm(xaeT15SubstMany(head(xaeT18bStripEffArgs(al_at(head(wcons), 2n))), b)), cx, 0n, true))
+        ? xaeT21nGenCsChk(null, tail(wcons), b, cx)
+        : null
+    );
+  } else {
+    return xaeT21nGenCsChk(null, tail(wcons), b, cx);
+  }
+}
+
+/**
+ * Rewrites `(pack-dyn spec expr)`: a newtype operand with its own impl (or a generic newtype's parameterized impl)
+ * gets the unforgeable impl-key marker, so its vtable is built from that impl instead of the base type's. An operand
+ * whose parameterized impl binds a newtype (`(Box UserId)`, `(list UserId)`) instead gets the marker list
+ * `(key-marker spec ...)` of the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's
+ * monomorphized vtable does. An operand type that mentions a newtype is checked first as the compiler checks the
+ * pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically verified instantiation.
+ */
+export function xaeT21nPack(e: unknown, args: unknown, env: unknown, cx: unknown): unknown {
+  if ((!(pairp(args) && pairp(tail(args)) && (tail(tail(args)) === null)))) {
+    return cons(head(e), xaeT21nExs(args, env, cx, null));
+  } else {
+    const sx = xaeT21nEx(head(tail(args)), env, cx);
+    const sp = xaeT18bTryParseDynSpec(head(args));
+    const d = ((sp === null) ? null : xaeT21nTy(head(tail(args)), env, cx));
+    const _ck = (
+      ((!(sp === null)) && al_truthy(xaeT21nChkP(d, al_at(sp, 0n), cx)))
+        ? (al_truthy(xaeT21nChkOpenPack(sp, d, cx)) ? xaeT21nChkPack(al_at(sp, 0n), d, cx) : null)
+        : true
+    );
+    const k = ((sp === null) ? "" : xaeT21nPackKey(al_at(sp, 0n), d, cx));
+    const ss = (
+      (al_equal(k, "") && (!(sp === null)) && pairp(d))
+        ? xaeT21nPackSpecs(al_at(sp, 0n), d, cx)
+        : null
+    );
+    if ((!(al_equal(k, "")))) {
+      return [head(e), head(args), sx, stringToSymbol((xaeT21nKeyPfx() + k))];
+    } else if (pairp(ss)) {
+      return [head(e), head(args), sx, cons(stringToSymbol((xaeT21nKeyPfx() + al_str(head(d)))), ss)];
+    } else {
+      return [head(e), head(args), sx];
+    }
+  }
+}
+
+/** Impl key a `pack-dyn` of static type `d` must use for trait `tnm`, or "" to keep run-time resolution. */
+export function xaeT21nPackKey(tnm: string, d: unknown, cx: unknown): string {
+  if ((symbolp(d) &&
+    (!(d === null)) &&
+    (al_at(cx, 1n)).has(al_str(d)) &&
+    al_truthy(xaeT21nConcImplP(tnm, al_str(d), al_map_get_or(al_at(al_at(cx, 0n), 2n), tnm, null))))) {
+    return al_str(d);
+  } else if ((pairp(d) &&
+    symbolp(head(d)) &&
+    (!(head(d) === null)) &&
+    (al_at(cx, 1n)).has(al_str(head(d))) &&
+    (al_at(cx, 3n)).has((tnm + "|" + al_str(head(d)))) &&
+    (!(al_truthy(xaeT21nMentP(tail(d), al_at(cx, 1n))))))) {
+    return al_str(head(d));
+  } else {
+    return "";
+  }
+}
+
+/**
+ * Specializations the vtable of a `pack-dyn` at static type `d` = `(ctor arg ...)` calls: for trait `tnm` and each of
+ * its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions a newtype, one per method
+ * with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps run-time resolution.
+ */
+export function xaeT21nPackSpecs(tnm: string, d: unknown, cx: unknown): unknown {
+  if ((!(symbolp(head(d)) && (!(head(d) === null))))) {
+    return null;
+  } else {
+    return xaeT21nPackTrSpecs([tnm], d, cx, new Map(), null);
+  }
+}
+
+/**
+ * Walks the trait names `trs` (supertraits appended, `vis` the traits seen) collecting method specializations at `d`.
+ * A trait's binding `bl` emits them only when closed, mentioning no type variable of the enclosing unconstrained
+ * generic, or when its impl constrains no element: `xae-t18b-build-thunks` skips the run-time element check of a
+ * specialized slot, so every one must name a statically verified instantiation (xae-t21n-pack-cs-ok-p).
+ */
+export function xaeT21nPackTrSpecs(trs: unknown, d: unknown, cx: unknown, vis: unknown, acc: unknown): unknown {
+  if ((!pairp(trs))) {
+    return reverse(acc);
+  } else if (vis.has(head(trs))) {
+    return xaeT21nPackTrSpecs(tail(trs), d, cx, vis, acc);
+  } else {
+    const tn = head(trs);
+    const tr = ((al_at(al_at(cx, 0n), 1n)).get(tn) ?? null);
+    const hn = al_str(head(d));
+    const bi = ((al_at(cx, 3n)).get((tn + "|" + hn)) ?? null);
+    const bl = (
+      (bi === null)
+        ? null
+        : (() => {
+          const [ok, b] = xaeT15MatchTyList(al_at(bi, 1n), [d], al_at(bi, 3n), al_at(al_at(cx, 0n), 0n), new Map());
+          if (al_truthy(ok)) {
+            return xaeT21nBindsList(al_at(bi, 0n), b, null);
+          } else {
+            return null;
+          }
+        })()
+    );
+    return xaeT21nPackTrSpecs(append(((tr === null) ? null : xaeT21nSupNames(al_at(tr, 3n), null)), tail(trs)), d, cx, mapPut(vis, tn, true), (
+      ((!(tr === null)) &&
+        (!(bl === null)) &&
+        al_truthy(xaeT21nMentP(bl, al_at(cx, 1n))) &&
+        ((!(al_truthy(xaeT21nOpenP(bl, al_at(cx, 5n))))) || al_truthy(xaeT21nCsFreeP(al_at(bi, 4n)))) &&
+        al_truthy(xaeT21nPackCsOkP(al_at(bi, 4n), xaeT21nZip(al_at(bi, 0n), bl, new Map()), cx)))
+        ? xaeT21nPackMSpecs(al_at(tr, 2n), bi, tn, hn, bl, cx, acc)
+        : acc
+    ));
+  }
+}
+
+/**
+ * True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm`: the inline
+ * `(tp Trait ...)` entries and the `:where` constraints, each bound type checked to any depth (newtype or not,
+ * structured ones through their own parameterized impls, xae-t21n-cs-ok-p); a failing one raises the compiler's
+ * diagnostic (as the compiler rejects the instantiation).
+ */
+export function xaeT21nPackCsOkP(cs: unknown, bm: unknown, cx: unknown): boolean {
+  return xaeT21nCsOkP(cs, bm, cx, 0n, true);
+}
+
+/** Lowercase trait names of raw `(Super a)` supertrait entries. */
+export function xaeT21nSupNames(es: unknown, acc: unknown): unknown {
+  if ((!pairp(es))) {
+    return reverse(acc);
+  } else if ((pairp(head(es)) && symbolp(head(head(es))) && (!(head(head(es)) === null)))) {
+    return xaeT21nSupNames(tail(es), cons(stringDowncase(al_str(head(head(es)))), acc));
+  } else {
+    return xaeT21nSupNames(tail(es), acc);
+  }
+}
+
+/**
+ * Specialization symbols, at binding `bl`, of the methods `ms` (T15 `#(name ptys ret)` descriptors) of trait `tn`
+ * that parameterized impl `bi` over constructor `hn` defines or inherits.
+ */
+export function xaeT21nPackMSpecs(ms: unknown, bi: unknown, tn: string, hn: string, bl: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(ms))) {
+    return acc;
+  } else {
+    return xaeT21nPackMSpecs(tail(ms), bi, tn, hn, bl, cx, (
+      (xaeT21nBdef(bi, tn, al_at(head(ms), 0n), cx) === null)
+        ? acc
+        : cons(stringToSymbol(xaeT21nSpecName("b", (tn + " " + hn + " " + al_at(head(ms), 0n)), bl)), acc)
+    ));
+  }
+}
+
+/** Unforgeable local `xae-t21n-step-ty` binds the value a `->>` pipeline threads into a step. */
+export function xaeT21nThrName(): string {
+  return "__xae_b_t21n_thr";
+}
+
+/**
+ * Rewrites the steps of a `->>` pipeline whose prior value has static type `ct`: a trait-method step receiving it
+ * resolves like a direct call, a constrained-generic step instantiated at a newtype becomes its specialization
+ * (xae-t21n-gspec), and the step's result type (a trait method's declared result, else xae-t21n-step-ty) feeds the
+ * next step.
+ */
+export function xaeT21nSteps(steps: unknown, ct: unknown, env: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(steps))) {
+    return reverse(acc);
+  } else {
+    const s = head(steps);
+    const hd = ((symbolp(s) && (!(s === null))) ? s : ((pairp(s) && al_truthy(xaeProperListP(s)) && symbolp(head(s)) && (!(head(s) === null))) ? head(s) : null));
+    const h = ((hd === null) ? "" : stringDowncase(al_str(hd)));
+    const sargs0 = (pairp(s) ? tail(s) : null);
+    const sargs = (pairp(s) ? xaeT21nExs(sargs0, env, cx, null) : null);
+    const glob = (al_bool((!(al_equal(h, "")))) && al_bool((!env.has(h))));
+    const tc = (
+      (al_truthy(glob) && al_truthy(xaeT21nSpMethodP(h, cx)))
+        ? xaeT21nStepCall(h, sargs0, ct, env, cx)
+        : null
+    );
+    const gs = (
+      (al_truthy(glob) && (tc === null) && (al_at(cx, 2n)).has(h))
+        ? xaeT21nGspec(h, append(xaeT21nTys(sargs0, env, cx, null), [ct]), cx)
+        : null
+    );
+    const callee = ((tc === null) ? gs : head(tc));
+    return xaeT21nSteps(tail(steps), ((tc === null) ? xaeT21nStepTy(s, ct, env, cx) : tail(tc)), env, cx, cons(
+      ((!(callee === null)) ? (pairp(s) ? cons(callee, sargs) : callee) : (pairp(s) ? ((hd === null) ? xaeT21nExs(s, env, cx, null) : cons(hd, sargs)) : s)),
+      acc
+    ));
+  }
+}
+
+/**
+ * Static type of the `->>` step `s` (a function symbol or a call form) applied to a threaded value of type `ct`: the
+ * step call with that value appended as its last operand, typed with the value bound to an unforgeable local.
+ */
+export function xaeT21nStepTy(s: unknown, ct: unknown, env: unknown, cx: unknown): unknown {
+  const v = stringToSymbol(xaeT21nThrName());
+  const env2 = mapPut(env, xaeT21nThrName(), ct);
+  if ((symbolp(s) && (!(s === null)))) {
+    return xaeT21nTy([s, v], env2, cx);
+  } else if ((pairp(s) && al_truthy(xaeProperListP(s)) && symbolp(head(s)) && (!(head(s) === null)))) {
+    return xaeT21nTy(append(s, [v]), env2, cx);
+  } else {
+    return null;
+  }
+}
+
+/** Resolution of one trait-method `->>` step `(m a ...)` threaded with a value of type `ct`: `(callee-or-nil . result-type)`. */
+export function xaeT21nStepCall(h: string, sargs0: unknown, ct: unknown, env: unknown, cx: unknown): unknown {
+  const t15 = al_at(cx, 0n);
+  const msig = ((al_at(t15, 3n)).get(h) ?? null);
+  const tnm = al_at(msig, 0n);
+  const tp = stringDowncase(al_str(head(al_at(((al_at(t15, 1n)).get(tnm) ?? null), 1n))));
+  const ptys = al_at(msig, 2n);
+  const k = xaeProperListLenLoop(sargs0, 0n);
+  const si = xaeT21nSelfIdx(ptys, tp, 0n);
+  if (((si < 0n) || (!(al_wrap((k + 1n)) === xaeProperListLenLoop(ptys, 0n))))) {
+    return cons(null, null);
+  } else {
+    const d = ((si === k) ? ct : xaeT21nTy(nth(si, sargs0), env, cx));
+    return cons(
+      xaeT21nDisp(tnm, al_at(msig, 1n), d, cx),
+      (
+        ((d === null) || (al_at(msig, 3n) === null))
+          ? null
+          : xaeT21nNorm(xaeT15SubstMany(al_at(msig, 3n), mapPut(new Map(), tp, d)))
+      )
+    );
+  }
+}
+
+/**
+ * Unforgeable name of the specialization of template `id` at type binding `bl` (kind "g": constrained generic `id`;
+ * kind "b": the method `"<trait> <ctor> <method>"` of a parameterized impl). The template name is length-prefixed
+ * and the binding printed last, so `xae-t21n-spec-parse` recovers all three.
+ */
+export function xaeT21nSpecName(kind: string, id: string, bl: unknown): string {
+  return (xaeT21nSpecPfx() + kind + ":" + al_str(al_len(id)) + ":" + id + ":" + xaeFormatSexp(bl));
+}
+
+/** Parses a specialization name into `#(kind id binding)`. */
+export function xaeT21nSpecParse(s: string): unknown {
+  const p = al_len(xaeT21nSpecPfx());
+  const c = stringFind(s, ":", al_wrap((p + 2n)));
+  const n = al_int(al_sub(s, al_wrap((p + 2n)), c));
+  const b = al_wrap((al_wrap((c + 1n)) + n));
+  return [
+    al_sub(s, p, al_wrap((p + 1n))),
+    al_sub(s, al_wrap((c + 1n)), b),
+    head(parseLisp(al_sub(s, al_wrap((b + 1n)), al_len(s))))
+  ];
+}
+
+/** Collects into set `acc` every specialization name referenced in the work list `stk` of form trees. */
+export function xaeT21nScan(stk: unknown, acc: unknown): unknown {
+  if ((stk === null)) {
+    return acc;
+  } else {
+    const x = head(stk);
+    const rem = tail(stk);
+    if (pairp(x)) {
+      return xaeT21nScan(cons(head(x), cons(tail(x), rem)), acc);
+    } else if ((symbolp(x) && (!(x === null)) && al_truthy(xaeStrPfxP(al_str(x), xaeT21nSpecPfx())))) {
+      return xaeT21nScan(rem, mapPut(acc, al_str(x), true));
+    } else {
+      return xaeT21nScan(rem, acc);
+    }
+  }
+}
+
+/** Names of `ks` not yet in `done`. */
+export function xaeT21nNewKeys(ks: unknown, done: unknown, acc: unknown): unknown {
+  if ((!pairp(ks))) {
+    return reverse(acc);
+  } else if (done.has(head(ks))) {
+    return xaeT21nNewKeys(tail(ks), done, acc);
+  } else {
+    return xaeT21nNewKeys(tail(ks), done, cons(head(ks), acc));
+  }
+}
+
+/**
+ * Generates, round by round, every specialization reachable from the names in set `todo`; a chain deeper than the
+ * compiler's monomorphization cap (16) fails with its diagnostic.
+ */
+export function xaeT21nSpecs(todo: unknown, d: bigint, cx: unknown, done: unknown, acc: unknown): unknown {
+  const ks = xaeT21nNewKeys(mapKeys(todo), done, null);
+  if ((!pairp(ks))) {
+    return reverse(acc);
+  } else if ((d > 16n)) {
+    return xaeRaise(("Type error: trait specialization depth exceeded while instantiating " + al_at(xaeT21nSpecParse(head(ks)), 1n)));
+  } else {
+    const defs = xaeT21nGenAll(ks, cx, null);
+    return xaeT21nSpecs(xaeT21nScan(defs, new Map()), al_wrap((d + 1n)), cx, xaeT21nNameSet(ks, done), append(reverse(defs), acc));
+  }
+}
+
+/** Generates the specialization definitions named by `ks`. */
+export function xaeT21nGenAll(ks: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(ks))) {
+    return reverse(acc);
+  } else {
+    return xaeT21nGenAll(tail(ks), cx, cons(xaeT21nGen(head(ks), cx), acc));
+  }
+}
+
+/** Binding map of type-parameter names `tps` to the types of `bl`. */
+export function xaeT21nZip(tps: unknown, bl: unknown, acc: unknown): unknown {
+  if (((!pairp(tps)) || (!pairp(bl)))) {
+    return acc;
+  } else {
+    return xaeT21nZip(tail(tps), tail(bl), mapPut(acc, stringDowncase(al_str(head(tps))), head(bl)));
+  }
+}
+
+/** Type-parameter and effect-parameter names of a generic header's parameter list (constraints and `:where` dropped). */
+export function xaeT21nHdrTps(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else if ((symbolp(head(xs)) &&
+    (!(head(xs) === null)) &&
+    al_equal(stringDowncase(al_str(head(xs))), ":where"))) {
+    return reverse(acc);
+  } else if ((symbolp(head(xs)) && (!(head(xs) === null)))) {
+    return xaeT21nHdrTps(tail(xs), cons(head(xs), acc));
+  } else if ((pairp(head(xs)) && symbolp(head(head(xs))) && (!(head(head(xs)) === null)))) {
+    return xaeT21nHdrTps(tail(xs), cons(head(head(xs)), acc));
+  } else {
+    return xaeT21nHdrTps(tail(xs), acc);
+  }
+}
+
+/** Splits `"<trait> <ctor> <method>"` at its spaces. */
+export function xaeT21nSplit3(s: string): unknown {
+  const i = stringFind(s, " ", 0n);
+  const j = stringFind(s, " ", al_wrap((i + 1n)));
+  return [al_sub(s, 0n, i), al_sub(s, al_wrap((i + 1n)), j), al_sub(s, al_wrap((j + 1n)), al_len(s))];
+}
+
+/** Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding. */
+export function xaeT21nGen(name: string, cx: unknown): unknown {
+  const pr = xaeT21nSpecParse(name);
+  const bl = al_at(pr, 2n);
+  if (al_equal(al_at(pr, 0n), "g")) {
+    const sig = ((al_at(cx, 2n)).get(al_at(pr, 1n)) ?? null);
+    const f = al_at(sig, 5n);
+    return xaeT21nSpecDef(stringToSymbol(name), xaeT21nHdrTps(tail(head(tail(f))), null), f, [
+      al_at(cx, 0n),
+      al_at(cx, 1n),
+      al_at(cx, 2n),
+      al_at(cx, 3n),
+      xaeT21nZip(al_at(sig, 1n), bl, new Map()),
+      new Map()
+    ]);
+  } else {
+    const ps = xaeT21nSplit3(al_at(pr, 1n));
+    const bi = ((al_at(cx, 3n)).get((head(ps) + "|" + head(tail(ps)))) ?? null);
+    return xaeT21nSpecDef(stringToSymbol(name), xaeT21nSyms(al_at(bi, 0n), null), xaeT21nBdef(bi, head(ps), nth(2n, ps), cx), [
+      al_at(cx, 0n),
+      al_at(cx, 1n),
+      al_at(cx, 2n),
+      al_at(cx, 3n),
+      xaeT21nZip(al_at(bi, 0n), bl, new Map()),
+      new Map()
+    ]);
+  }
+}
+
+/** Symbols of a list of names. */
+export function xaeT21nSyms(xs: unknown, acc: unknown): unknown {
+  if ((!pairp(xs))) {
+    return reverse(acc);
+  } else {
+    return xaeT21nSyms(tail(xs), cons(stringToSymbol(head(xs)), acc));
+  }
+}
+
+/** Renames template definition `f` to `nm` (generic over `tps`) after rewriting its body under `cx`. */
+export function xaeT21nSpecDef(nm: unknown, tps: unknown, f: unknown, cx: unknown): unknown {
+  const g = xaeT21nDef(f, cx);
+  return cons(sym("def"), cons((pairp(tps) ? cons(nm, tps) : nm), tail(tail(g))));
+}
+
+/**
+ * Pre-stamps, for each top-level concrete impl of a single-parameter trait at a newtype, the body of every default
+ * method the impl inherits, keyed `trait|type|method` (the runtime builds that default with this body).
+ */
+export function xaeT21nDflts(forms: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(forms))) {
+    return acc;
+  } else {
+    const f = xaeUnwrapModTop(head(forms));
+    const args = (pairp(f) ? tail(f) : null);
+    const hdr = (
+      (al_equal(xaeTopHead(f), "impl") && pairp(args) && (!al_truthy(xaeT15ImplParFormP(args))))
+        ? head(args)
+        : null
+    );
+    const tnm = (
+      (pairp(hdr) && symbolp(head(hdr)) && (!(head(hdr) === null)))
+        ? stringDowncase(al_str(head(hdr)))
+        : ""
+    );
+    const tg = ((pairp(hdr) && pairp(tail(hdr)) && (tail(tail(hdr)) === null)) ? head(tail(hdr)) : null);
+    const tr = (al_equal(tnm, "") ? null : ((al_at(al_at(cx, 0n), 1n)).get(tnm) ?? null));
+    return xaeT21nDflts(tail(forms), cx, (
+      ((!(tr === null)) &&
+        symbolp(tg) &&
+        (!(tg === null)) &&
+        (al_at(cx, 1n)).has(stringDowncase(al_str(tg))) &&
+        pairp(al_at(tr, 1n)) &&
+        (tail(al_at(tr, 1n)) === null))
+        ? xaeT21nDfltMs(al_at(tr, 4n), tnm, stringDowncase(al_str(head(al_at(tr, 1n)))), xaeT21nNorm(tg), tail(args), cx, acc)
+        : acc
+    ));
+  }
+}
+
+/** Pre-stamps the inherited defaults among `ds` (raw trait default forms) of one newtype impl with items `items`. */
+export function xaeT21nDfltMs(ds: unknown, tnm: string, tp: string, tg: unknown, items: unknown, cx: unknown, acc: unknown): unknown {
+  if ((!pairp(ds))) {
+    return acc;
+  } else {
+    const d = head(ds);
+    const m = (
+      (pairp(tail(d)) && symbolp(head(tail(d))) && (!(head(tail(d)) === null)))
+        ? stringDowncase(al_str(head(tail(d))))
+        : ""
+    );
+    return xaeT21nDfltMs(tail(ds), tnm, tp, tg, items, cx, (
+      (al_equal(m, "") || (!(xaeT21nItemDef(items, m) === null)) || (!pairp(tail(tail(d)))))
+        ? acc
+        : (() => {
+          const cx2 = [al_at(cx, 0n), al_at(cx, 1n), al_at(cx, 2n), al_at(cx, 3n), mapPut(new Map(), tp, tg), new Map()];
+          const after = tail(tail(tail(d)));
+          const tail_2 = ((pairp(after) && pairp(tail(after))) ? tail(tail(after)) : null);
+          const rest = ((pairp(tail_2) && al_truthy(xaeTraitCapFormP(head(tail_2)))) ? tail(tail_2) : tail_2);
+          const [_ctrs, body] = xaeTraitSplitCtrs(rest, null);
+          return mapPut(acc, (tnm + "|" + al_str(tg) + "|" + m), xaeT21nExs(body, xaeT21nParamEnv(nth(2n, d), new Map(), cx2), cx2, null));
+        })()
+    ));
+  }
+}
+
+/**
+ * Default method clause an impl inherits: `xae-trait-default-form`, with the body pre-stamped by T21A.6 when the impl
+ * target is a newtype, so trait calls inside the inherited body resolve at the newtype as compiled code does.
+ */
+export function xaeT21nDefaultForm(rec: unknown, tp: string, tysym: unknown, tname: string, ty: string, smap: unknown): unknown {
+  const sb = al_map_get_or(al_map_get_or(smap, sym("__t21n_dflt"), new Map()), (tname + "|" + ty + "|" + al_at(rec, 0n)), null);
+  if ((sb === null)) {
+    return xaeTraitDefaultForm(rec, tp, tysym);
+  } else {
+    return append(
+      [
+        sym("def"),
+        stringToSymbol(al_at(rec, 0n)),
+        xaeSubstParamTypes(al_at(rec, 1n), tp, tysym, null),
+        sym("->"),
+        xaeSubstTparam(al_at(rec, 2n), tp, tysym)
+      ],
+      append(al_at(al_at(rec, 7n), 0n), sb)
+    );
+  }
+}
+
+/**
+ * Impl key carried by a `pack-dyn` operand list's unforgeable third marker (a key-marker symbol, or the marker list
+ * `(key-marker spec ...)` of xae-t21n-pack), or "" when it has none.
+ */
+export function xaeT21nPackOkey(args: unknown): string {
+  if ((pairp(args) &&
+    pairp(tail(args)) &&
+    pairp(tail(tail(args))) &&
+    (tail(tail(tail(args))) === null))) {
+    const m = head(tail(tail(args)));
+    if (al_truthy(xaeT21nKeySymP(m))) {
+      const s = al_str(m);
+      return al_sub(s, al_len(xaeT21nKeyPfx()), al_len(s));
+    } else if ((pairp(m) && al_truthy(xaeT21nKeySymP(head(m))) && al_truthy(xaeT21nSpecSymsP(tail(m))))) {
+      const s = al_str(head(m));
+      return al_sub(s, al_len(xaeT21nKeyPfx()), al_len(s));
+    } else {
+      return "";
+    }
+  } else {
+    return "";
+  }
+}
+
+/** True for an unforgeable `pack-dyn` impl-key marker symbol. */
+export function xaeT21nKeySymP(x: unknown): boolean {
+  return (symbolp(x) ? ((!(x === null)) ? xaeStrPfxP(al_str(x), xaeT21nKeyPfx()) : null) : null);
+}
+
+/** True when `xs` is a non-empty proper list of unforgeable specialization symbols. */
+export function xaeT21nSpecSymsP(xs: unknown): boolean {
+  if ((xs === null)) {
+    return null;
+  } else if ((!pairp(xs))) {
+    return null;
+  } else if ((!(symbolp(head(xs)) &&
+    (!(head(xs) === null)) &&
+    al_truthy(xaeStrPfxP(al_str(head(xs)), xaeT21nSpecPfx()))))) {
+    return null;
+  } else if ((tail(xs) === null)) {
+    return true;
+  } else {
+    return xaeT21nSpecSymsP(tail(xs));
+  }
+}
+
+/** Specialization symbols of a `pack-dyn` operand list's marker list (xae-t21n-pack), or nil for any other operand list. */
+export function xaeT21nPackOspecs(args: unknown): unknown {
+  if (al_equal(xaeT21nPackOkey(args), "")) {
+    return null;
+  } else {
+    const m = head(tail(tail(args)));
+    if (pairp(m)) {
+      return tail(m);
+    } else {
+      return null;
+    }
+  }
+}
+
+/**
+ * The specialization among `specs` of method `mnm` of trait `otr`'s parameterized impl under impl key `key` (the
+ * method a vtable slot calls), or nil.
+ */
+export function xaeT21nPackSlotFn(specs: unknown, otr: string, key: string, mnm: string): unknown {
+  if ((!pairp(specs))) {
+    return null;
+  } else if (al_truthy((() => {
+    const pr = xaeT21nSpecParse(al_str(head(specs)));
+    return (al_equal(al_at(pr, 0n), "b") && al_equal(al_at(pr, 1n), (otr + " " + key + " " + mnm)));
+  })())) {
+    return head(specs);
+  } else {
+    return xaeT21nPackSlotFn(tail(specs), otr, key, mnm);
+  }
 }
 

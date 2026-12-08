@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 144 fns, 0 structs | 18 effectful]
+// [Alien pure view (go) | 149 fns, 0 structs | 18 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -1960,6 +1960,91 @@ func xaeMacTagForms(xs any, inPg any, stk any) any {
 	}
 }
 
+// Splices every proper `progn` nested in forms the macro expander walks, as the compiler's walker splices each progn
+// it reaches (`__xam_tl`); only a top-level progn mentioning a macro of the current wave enters it (a user progn that
+// mentions none stays one top-level expression, see `xae-chk-top-progn-decls`).
+func xaeMacFlatProgns(xs any, acc any) any {
+	if (!pairp(xs)) {
+		return reverse(acc)
+	} else if (alEqual(xaeTopHead(alHead(xs)), "progn") && alTruthy(xaeProperListP(alHead(xs)))) {
+		return xaeMacFlatProgns(append(alTail(alHead(xs)), alTail(xs)), acc)
+	} else {
+		return xaeMacFlatProgns(alTail(xs), alCons(alHead(xs), acc))
+	}
+}
+
+// Top-level-only declaration heads: one directly inside a top-level progn that is no macro-expansion container is
+// compiled as a call of that unbound name (a top-level user function of the same name is called instead).
+func xaePrognDeclHeadP(hn string, defs XaeStrSet) bool {
+	return ((!(alHas(defs, hn))) &&
+		(alEqual(hn, "def") ||
+			alEqual(hn, "def-") ||
+			alEqual(hn, "defun") ||
+			alEqual(hn, "defun-local") ||
+			alEqual(hn, "struct") ||
+			alEqual(hn, "defstruct") ||
+			alEqual(hn, "data") ||
+			alEqual(hn, "type") ||
+			alEqual(hn, "export") ||
+			alEqual(hn, "extern-c") ||
+			alEqual(hn, "export-c")))
+}
+
+// Names of the top-level definitions among `forms` (module-wrapped ones included), lowercased.
+func xaeTopDefNames(forms any, acc XaeStrSet) XaeStrSet {
+	if (!pairp(forms)) {
+		return acc
+	} else {
+		f := xaeUnwrapModTop(alHead(forms))
+		nm := func() any {
+			if (alTruthy(xaeImplDefHeadP(func() any { if pairp(f) { return alHead(f) }; return nil }())) &&
+				pairp(alTail(f))) {
+				return xaeDefHdrName(alHead(alTail(f)))
+			} else {
+				return nil
+			}
+		}()
+		return xaeTopDefNames(
+			alTail(forms),
+			func() any { if (symbolp(nm) && (!(nm == nil))) { return alPut(acc, stringDowncase(alStr(nm)), true) }; return acc }(),
+		)
+	}
+}
+
+// Rejects a declaration inside a user-written top-level or module-level `(progn ...)` left after macro expansion. The
+// compiler splices a progn only when its macro expander walks it (it mentions a macro); any other progn is one
+// top-level expression, so `(progn (def f () 1))` fails with `Unbound variable: def` instead of defining `f`.
+func xaeChkTopPrognDecls(forms any, defs XaeStrSet) bool {
+	if (!pairp(forms)) {
+		return true
+	} else {
+		f := xaeUnwrapModTop(alHead(forms))
+		if (alEqual(xaeTopHead(f), "progn") && alTruthy(xaeProperListP(f))) {
+			xaeChkPrognBody(alTail(f), defs)
+		} else {
+			_ = true
+		}
+		return xaeChkTopPrognDecls(alTail(forms), defs)
+	}
+}
+
+// Walks the elements of a non-spliced progn, nested progns included, for a top-level-only declaration head.
+func xaeChkPrognBody(xs any, defs XaeStrSet) bool {
+	if (!pairp(xs)) {
+		return true
+	} else {
+		x := alHead(xs)
+		hn := xaeTopHead(x)
+		if (alEqual(hn, "progn") && alTruthy(xaeProperListP(x))) {
+			return xaeChkPrognBody(append(alTail(x), alTail(xs)), defs)
+		} else if alTruthy(xaePrognDeclHeadP(hn, defs)) {
+			return xaeRaise(alCat("Unbound variable: ", hn))
+		} else {
+			return xaeChkPrognBody(alTail(xs), defs)
+		}
+	}
+}
+
 // Rejects a user `defmacro`, `trait`, or `impl` inside a top-level or module-level `(progn ...)` with the compiler's
 // diagnostic (`xa-umac-chk-progn-defmacro-loop`); macro-emitted progns are spliced and collected later.
 func xaeMacChkPrognDefmacro(stk any) any {
@@ -3075,12 +3160,30 @@ func xaeMacExpTopLoop(todo any, mmap any, mid any, tot any, menv any, acc any, o
 					symbolp(alHead(ef)) &&
 					alEqual(stringDowncase(alStr(alHead(ef))), "progn") &&
 					alTruthy(xaeProperListP(ef))) {
-					return xaeMacExpTopLoop(append(alTail(ef), rem), mmap, m1, t1, menv, acc, own, cmap)
+					return xaeMacExpTopLoop(
+						append(xaeMacFlatProgns(alTail(ef), nil), rem),
+						mmap,
+						m1,
+						t1,
+						menv,
+						acc,
+						own,
+						cmap,
+					)
 				} else {
 					return xaeMacExpTopLoop(alCons(ef, rem), mmap, m1, t1, menv, acc, own, cmap)
 				}
-			} else if (alEqual(hn, "progn") && alTruthy(xaeProperListP(f))) {
-				return xaeMacExpTopLoop(append(alTail(f), rem), mmap, mid, tot, menv, acc, own, cmap)
+			} else if (alEqual(hn, "progn") && alTruthy(xaeProperListP(f)) && alTruthy(xaeMacUsesAny([]any{f}, mmap))) {
+				return xaeMacExpTopLoop(
+					append(xaeMacFlatProgns(alTail(f), nil), rem),
+					mmap,
+					mid,
+					tot,
+					menv,
+					acc,
+					own,
+					cmap,
+				)
 			} else if ((alEqual(hn, "impl") || alEqual(hn, "trait")) &&
 				alTruthy(xaeProperListP(f)) &&
 				pairp(alTail(f)) &&

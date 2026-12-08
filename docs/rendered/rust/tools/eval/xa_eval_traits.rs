@@ -2049,7 +2049,7 @@ pub fn xae_impl_fill_defaults(ms: Val, tname: String, ty: String, tysym: Val, tp
         if (tbl.contains_key(string_to_symbol(mnm)) || (rec.len() < 8) || (!(vecp(al_at(rec, 7))))) {
             xae_impl_fill_defaults(tail(ms), tname, ty, tysym, tp, btp, genv, tbl)
         } else {
-            let clo = xae_impl_build_method(xae_trait_default_form(rec, tp, tysym), rec, tname, ty, tysym, tp, map_put(btp, tp, true), genv);
+            let clo = xae_impl_build_method(xae_t21n_default_form(rec, tp, tysym, tname, ty, xae_genv_structs(genv)), rec, tname, ty, tysym, tp, map_put(btp, tp, true), genv);
             xae_impl_fill_defaults(tail(ms), tname, ty, tysym, tp, btp, xae_env_define_global(
                 string_to_symbol(xae_xat_impl_name(tname, ty, mnm)),
                 clo,

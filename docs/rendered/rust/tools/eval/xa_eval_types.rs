@@ -3795,6 +3795,9 @@ fn xae_t15_infer_call_raw_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
             smap.get(string_to_symbol(concat("__t15_ctor:", h)))
         } else if (!(smap.get(string_to_symbol(concat("__t15_gctor:", h)))).is_none()) {
             xae_t18b_infer_t15_gctor(smap.get(string_to_symbol(concat("__t15_gctor:", h))), args, env, ctx)
+        } else if (pairp(al_map_get_or(smap, sym("__nt_names"), None)) &&
+            (!(xae_t21n_helper_ty(h, args, env, ctx)).is_none())) {
+            xae_t21n_helper_ty(h, args, env, ctx)
         } else if ((h.len() > 5) &&
             ((&h[0..5] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "make-") &&
             (!(smap.get(string_to_symbol(concat("__stype:", (&h[5..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))))).is_none()) &&

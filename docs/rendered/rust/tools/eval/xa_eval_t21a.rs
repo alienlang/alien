@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 75 fns, 0 structs | 1 effectful]
+// [Alien pure view (rust) | 170 fns, 0 structs | 1 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -1509,6 +1509,1801 @@ fn xae_t21a_str_in_p(s: String, xs: Val) -> bool {
         (if (head(xs) == s) { true } else { xae_t21a_str_in_p(s, tail(xs)) })
     } else {
         None
+    }
+}
+
+/// Prefix of the unforgeable specialization names this pass generates (`__xae_b_` is rejected in user source).
+pub fn xae_t21n_spec_pfx() -> String {
+    "__xae_b_nts:"
+}
+
+/// Prefix of the unforgeable `pack-dyn` impl-key marker symbol appended as a third `pack-dyn` operand.
+pub fn xae_t21n_key_pfx() -> String {
+    "__xae_b_ntkey:"
+}
+
+/// Lowercases every symbol of a raw surface type so newtype names compare by their declared lowercase spelling.
+pub fn xae_t21n_norm(ty: Val) -> Val {
+    if (symbolp(ty) && (!ty.is_none())) {
+        string_to_symbol(string_downcase(ty.to_string()))
+    } else if pairp(ty) {
+        cons(xae_t21n_norm(head(ty)), xae_t21n_norm(tail(ty)))
+    } else {
+        ty
+    }
+}
+
+/// True when normalized type `ty` mentions a declared newtype anywhere.
+pub fn xae_t21n_ment_p(ty: Val, nts: Val) -> bool {
+    if (symbolp(ty) && (!ty.is_none())) {
+        nts.contains_key(ty.to_string())
+    } else if pairp(ty) {
+        al_or(xae_t21n_ment_p(head(ty), nts), || xae_t21n_ment_p(tail(ty), nts))
+    } else {
+        None
+    }
+}
+
+/// Expands type aliases (plain and parameterized, at most 16 levels) inside raw type `ty`, so an alias of a newtype
+/// is recognized as that newtype.
+pub fn xae_t21n_unalias(ty: Val, smap: Val, d: i64) -> Val {
+    if (d > 16) {
+        ty
+    } else if (symbolp(ty) && (!ty.is_none())) {
+        let a = xae_lookup_alias(string_downcase(ty.to_string()), smap);
+        if (vecp(a) && (!(pairp(al_at(a, 0))))) {
+            xae_t21n_unalias(al_at(a, 1), smap, al_wrap((d + 1)))
+        } else {
+            ty
+        }
+    } else if (pairp(ty) && symbolp(head(ty)) && (!head(ty).is_none()) && al_truthy(&(xae_proper_list_p(ty)))) {
+        let a = xae_lookup_alias(string_downcase(head(ty).to_string()), smap);
+        if (vecp(a) &&
+            pairp(al_at(a, 0)) &&
+            (xae_proper_list_len_loop(al_at(a, 0), 0) == xae_proper_list_len_loop(tail(ty), 0))) {
+            xae_t21n_unalias(xae_t15_subst_many(al_at(a, 1), xae_t21n_zip(al_at(a, 0), tail(ty), HashMap::new())), smap, al_wrap((d + 1)))
+        } else {
+            cons(head(ty), xae_t21n_unalias_list(tail(ty), smap, d, None))
+        }
+    } else {
+        ty
+    }
+}
+
+/// Maps `xae-t21n-unalias` over a list of types.
+pub fn xae_t21n_unalias_list(xs: Val, smap: Val, d: i64, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else {
+        xae_t21n_unalias_list(tail(xs), smap, d, cons(xae_t21n_unalias(head(xs), smap, d), acc))
+    }
+}
+
+/// Static type of expression `e` under `env` (normalized, aliases expanded, specialization substitution applied), or nil.
+pub fn xae_t21n_ty(e: Val, env: Val, cx: Val) -> Val {
+    let ty = xae_t15_infer_raw_ty(e, env, al_at(cx, 0));
+    if ty.is_none() {
+        None
+    } else {
+        xae_t21n_norm(xae_t21n_unalias(xae_t15_subst_many(ty, al_at(cx, 4)), al_at(al_at(cx, 0), 0), 0))
+    }
+}
+
+/// Static types of a list of expressions.
+pub fn xae_t21n_tys(es: Val, env: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(es)) {
+        reverse(acc)
+    } else {
+        xae_t21n_tys(tail(es), env, cx, cons(xae_t21n_ty(head(es), env, cx), acc))
+    }
+}
+
+/// Declared parameter or binder type `texpr` as an environment entry (normalized, aliases expanded, substitution applied).
+pub fn xae_t21n_decl_ty(texpr: Val, cx: Val) -> Val {
+    xae_t21n_norm(xae_t21n_unalias(xae_t15_subst_many(texpr, al_at(cx, 4)), al_at(al_at(cx, 0), 0), 0))
+}
+
+/// Newtype result of a `[mod/]make-<n>` or `<n>-with-<field>` helper call (`(<n> ...)` of its first operand for a
+/// generic newtype), or nil when `h` is no such helper.
+pub fn xae_t21n_helper_ty(h: String, args: Val, env: Val, ctx: Val) -> Val {
+    let smap = al_at(ctx, 0);
+    let mp = xae_split_mod_prefix(h);
+    let mk = if al_truthy(&(xae_str_pfx_p(tail(mp), "make-"))) {
+        concat(head(mp), (&tail(mp)[5..tail(mp).len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */))
+    } else {
+        ""
+    };
+    if ((!(mk == "")) && smap.contains_key(string_to_symbol(concat("__nt_base:", mk)))) {
+        if pairp(al_at(smap.get(string_to_symbol(concat("__nt_base:", mk))), 0)) {
+            None
+        } else {
+            string_to_symbol(mk)
+        }
+    } else {
+        xae_t21n_with_ty(h, string_find(h, "-with-", 0), args, env, ctx)
+    }
+}
+
+/// Tries each `-with-` split point of `h` from index `i` for a newtype updater `<n>-with-<field>`.
+pub fn xae_t21n_with_ty(h: String, i: i64, args: Val, env: Val, ctx: Val) -> Val {
+    if (i < 0) {
+        None
+    } else {
+        let smap = al_at(ctx, 0);
+        let n = (&h[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */);
+        let nb = smap.get(string_to_symbol(concat("__nt_base:", n)));
+        if ((!nb.is_none()) &&
+            ((&h[al_wrap((i + 6))..h.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == string_downcase((al_at(nb, 2)).to_string()))) {
+            if pairp(al_at(nb, 0)) {
+                if pairp(args) {
+                    xae_t15_infer_raw_ty(head(args), env, ctx)
+                } else {
+                    None
+                }
+            } else {
+                string_to_symbol(n)
+            }
+        } else {
+            xae_t21n_with_ty(h, string_find(h, "-with-", al_wrap((i + 1))), args, env, ctx)
+        }
+    }
+}
+
+/// Entry point from `xae-eval-program`: returns `#(forms default-bodies)`, the rewritten program (generated
+/// specializations first) and the map of pre-stamped inherited default method bodies (nil when nothing applies).
+pub fn xae_t21n_rewrite(forms: Val, smap: Val) -> Val {
+    let nl = al_map_get_or(smap, sym("__nt_names"), None);
+    if (!(pairp(nl) && al_truthy(&(xae_has_trait_p(forms))))) {
+        vec![forms, None]
+    } else {
+        let t15 = xae_t15_collect_prog_ctx(forms, smap);
+        let cx = vec![
+            t15,
+            xae_t21n_name_set(nl, HashMap::new()),
+            xae_t21n_gens(al_at(t15, 4), map_keys(al_at(t15, 4)), HashMap::new()),
+            xae_t21n_bimpls(forms, HashMap::new()),
+            HashMap::new(),
+            HashMap::new()
+        ];
+        let out = xae_t21n_top_forms(forms, cx, None);
+        let dfl = xae_t21n_dflts(forms, cx, HashMap::new());
+        let roots = xae_t21n_scan(vec![out, xae_t21n_map_vals(dfl, map_keys(dfl), None)], HashMap::new());
+        let specs = xae_t21n_specs(roots, 1, cx, HashMap::new(), None);
+        vec![append(specs, out), (if (dfl.len() == 0) { None } else { dfl })]
+    }
+}
+
+/// Set of declared newtype names.
+pub fn xae_t21n_name_set(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        acc
+    } else {
+        xae_t21n_name_set(tail(xs), map_put(acc, head(xs), true))
+    }
+}
+
+/// Values of map `m` for keys `ks`.
+pub fn xae_t21n_map_vals(m: Val, ks: Val, acc: Val) -> Val {
+    if (!pairp(ks)) {
+        acc
+    } else {
+        xae_t21n_map_vals(m, tail(ks), cons(m.get(head(ks)), acc))
+    }
+}
+
+/// Constrained generics (a constraint or `:where` clause) of the T15 signature map, by lowercase name.
+pub fn xae_t21n_gens(fsigs: Val, ks: Val, acc: Val) -> Val {
+    if (!pairp(ks)) {
+        acc
+    } else {
+        let sig = fsigs.get(head(ks));
+        xae_t21n_gens(fsigs, tail(ks), if (pairp(al_at(sig, 1)) && (pairp(al_at(sig, 6)) || pairp(al_at(sig, 4)))) {
+            map_put(acc, head(ks), sig)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Ordered type-parameter names of a parameterized impl's `(a (b Ord) ...)` list.
+pub fn xae_t21n_cs_tps(cs: Val, acc: Val) -> Val {
+    if (!pairp(cs)) {
+        reverse(acc)
+    } else if (symbolp(head(cs)) &&
+        (!head(cs).is_none()) &&
+        (string_downcase(head(cs).to_string()) == ":where")) {
+        reverse(acc)
+    } else if (symbolp(head(cs)) && (!head(cs).is_none())) {
+        xae_t21n_cs_tps(tail(cs), cons(string_downcase(head(cs).to_string()), acc))
+    } else if (pairp(head(cs)) && symbolp(head(head(cs))) && (!head(head(cs)).is_none())) {
+        xae_t21n_cs_tps(tail(cs), cons(string_downcase(head(head(cs)).to_string()), acc))
+    } else {
+        xae_t21n_cs_tps(tail(cs), acc)
+    }
+}
+
+/// Indexes every top-level parameterized impl over one constructor target as `trait|ctor` ->
+/// `#(type-params targets items type-param-set constraints)`, `constraints` the raw `(a (b Ord) ...)` list.
+pub fn xae_t21n_bimpls(forms: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        acc
+    } else {
+        let f = xae_unwrap_mod_top(head(forms));
+        let args = (if pairp(f) { tail(f) } else { None });
+        let hdr = if ((xae_top_head(f) == "impl") && al_truthy(&(xae_t15_impl_par_form_p(args)))) {
+            head(tail(args))
+        } else {
+            None
+        };
+        let tg = if (pairp(hdr) && pairp(tail(hdr)) && tail(tail(hdr)).is_none()) {
+            head(tail(hdr))
+        } else {
+            None
+        };
+        xae_t21n_bimpls(tail(forms), if (pairp(hdr) &&
+                symbolp(head(hdr)) &&
+                (!head(hdr).is_none()) &&
+                pairp(tg) &&
+                symbolp(head(tg)) &&
+                (!head(tg).is_none())) {
+            map_put(acc, concat(string_downcase(head(hdr).to_string()), "|", string_downcase(head(tg).to_string())), vec![
+                xae_t21n_cs_tps(head(args), None),
+                vec![tg],
+                tail(tail(args)),
+                xae_mod_cs_tp_set(head(args), HashMap::new()),
+                head(args)
+            ])
+        } else {
+            acc
+        })
+    }
+}
+
+/// Rewrites every top-level form: definitions and impl methods under their typed parameters, expressions as is.
+pub fn xae_t21n_top_forms(forms: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        reverse(acc)
+    } else {
+        xae_t21n_top_forms(tail(forms), cx, cons(xae_t21n_top(head(forms), cx), acc))
+    }
+}
+
+/// Rewrites one top-level form; declarations other than definitions and impls are kept verbatim.
+pub fn xae_t21n_top(f: Val, cx: Val) -> Val {
+    let h = xae_top_head(f);
+    if al_truthy(&(xae_impl_def_head_p((if pairp(f) { head(f) } else { None })))) {
+        xae_t21n_def(f, cx)
+    } else if ((h == "impl") && al_truthy(&(xae_proper_list_p(f))) && pairp(tail(f))) {
+        if al_truthy(&(xae_t15_impl_par_form_p(tail(f)))) {
+            cons(head(f), cons(head(tail(f)), cons(nth(2, f), xae_t21n_items(tail(tail(tail(f))), cx, None))))
+        } else {
+            cons(head(f), cons(head(tail(f)), xae_t21n_items(tail(tail(f)), cx, None)))
+        }
+    } else if ((h == "__xa_mod_top") &&
+        al_truthy(&(xae_proper_list_p(f))) &&
+        (xae_proper_list_len_loop(f, 0) == 3)) {
+        vec![head(f), head(tail(f)), xae_t21n_top(nth(2, f), cx)]
+    } else if ((h == "struct") ||
+        (h == "defstruct") ||
+        (h == "data") ||
+        (h == "type") ||
+        (h == "trait") ||
+        (h == "export") ||
+        (h == "extern-c") ||
+        (h == "export-c") ||
+        (h == "law") ||
+        (h == "bidi-law") ||
+        (h == "verify-theorem") ||
+        al_truthy(&(xae_str_pfx_p(h, "__xa_")))) {
+        f
+    } else {
+        xae_t21n_ex(f, HashMap::new(), cx)
+    }
+}
+
+/// Rewrites the method definitions among an impl's items (associated-type bindings are kept).
+pub fn xae_t21n_items(items: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(items)) {
+        reverse(acc)
+    } else {
+        let it = head(items);
+        xae_t21n_items(tail(items), cx, cons(
+            if (pairp(it) && al_truthy(&(xae_impl_def_head_p(head(it))))) {
+                xae_t21n_def(it, cx)
+            } else {
+                it
+            },
+            acc
+        ))
+    }
+}
+
+/// Rewrites one `(def name params [-> ret] ...)`: the body, effect clause and contracts are walked under the typed
+/// parameters (and, for an unconstrained generic, its open type variables, xae-t21n-open-tvs), while the header,
+/// parameter list and return type stay verbatim.
+pub fn xae_t21n_def(f: Val, cx0: Val) -> Val {
+    if (!(al_truthy(&(xae_proper_list_p(f))) && (xae_proper_list_len_loop(f, 0) >= 3))) {
+        f
+    } else {
+        let cx = vec![
+            al_at(cx0, 0),
+            al_at(cx0, 1),
+            al_at(cx0, 2),
+            al_at(cx0, 3),
+            al_at(cx0, 4),
+            if pairp(head(tail(f))) {
+                xae_t21n_open_tvs(tail(head(tail(f))), HashMap::new())
+            } else {
+                HashMap::new()
+            }
+        ];
+        let ps = nth(2, f);
+        let env = xae_t21n_param_env(ps, HashMap::new(), cx);
+        let after = tail(tail(tail(f)));
+        cons(
+            head(f),
+            cons(
+                head(tail(f)),
+                cons(
+                    ps,
+                    if (al_truthy(&(xae_return_arrow_p(after))) && pairp(tail(after))) {
+                        cons(head(after), cons(head(tail(after)), xae_t21n_exs(tail(tail(after)), env, cx, None)))
+                    } else {
+                        xae_t21n_exs(after, env, cx, None)
+                    }
+                )
+            )
+        )
+    }
+}
+
+/// Type variables of an unconstrained generic header's parameter list `(tp ...)` (effect parameters skipped) as a set
+/// of lowercase names; an empty map when any parameter carries a constraint or a `:where` clause follows (a constrained
+/// generic, whose variables its declared bounds cover). The compiler gives such a variable no trait bounds, so the
+/// static checks judge it as a type that implements nothing (xae-t21n-known-ty-p) and never specialize at it.
+pub fn xae_t21n_open_tvs(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        acc
+    } else if (!(symbolp(head(xs)) && (!head(xs).is_none()))) {
+        HashMap::new()
+    } else if (string_downcase(head(xs).to_string()) == ":where") {
+        HashMap::new()
+    } else if al_truthy(&(xae_sym_bang_p(head(xs)))) {
+        xae_t21n_open_tvs(tail(xs), acc)
+    } else {
+        xae_t21n_open_tvs(tail(xs), map_put(acc, string_downcase(head(xs).to_string()), true))
+    }
+}
+
+/// Extends `env` with a parameter list: `(x T)` binds the declared type, a bare name or `&rest` binder binds nil.
+pub fn xae_t21n_param_env(ps: Val, env: Val, cx: Val) -> Val {
+    if (symbolp(ps) && (!ps.is_none())) {
+        map_put(env, string_downcase(ps.to_string()), None)
+    } else if (!pairp(ps)) {
+        env
+    } else {
+        let p = head(ps);
+        xae_t21n_param_env(tail(ps), (if (pairp(p) && symbolp(head(p)) && (!head(p).is_none())) { map_put(env, string_downcase(head(p).to_string()), (if pairp(tail(p)) { xae_t21n_decl_ty(head(tail(p)), cx) } else { None })) } else { (if (symbolp(p) && (!p.is_none()) && (!al_truthy(&(xae_rest_marker_p(p))))) { map_put(env, string_downcase(p.to_string()), None) } else { env }) }), cx)
+    }
+}
+
+/// Rewrites one expression (see T21A.6).
+pub fn xae_t21n_ex(e: Val, env: Val, cx: Val) -> Val {
+    if (!(pairp(e) && al_truthy(&(xae_proper_list_p(e))))) {
+        e
+    } else if (symbolp(head(e)) && (!head(e).is_none())) {
+        xae_t21n_form(string_downcase(head(e).to_string()), e, tail(e), env, cx)
+    } else {
+        xae_t21n_exs(e, env, cx, None)
+    }
+}
+
+/// Rewrites every expression of a list in order.
+pub fn xae_t21n_exs(es: Val, env: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(es)) {
+        reverse(acc)
+    } else {
+        xae_t21n_exs(tail(es), env, cx, cons(xae_t21n_ex(head(es), env, cx), acc))
+    }
+}
+
+/// Dispatches one symbol-headed form: binders extend or shadow the environment, a single-parameter trait call or a
+/// constrained generic call may be resolved, and every other form has its operands rewritten.
+pub fn xae_t21n_form(h: String, e: Val, args: Val, env: Val, cx: Val) -> Val {
+    if ((h == "quote") || (h == "quasiquote") || (h == "__xa_vec_lit")) {
+        e
+    } else if ((h == "let") || (h == "let*") || (h == "par-let")) {
+        if pairp(args) {
+            let (nb, env2) = xae_t21n_let_bnds(head(args), env, env, (h == "let*"), cx, None);
+            cons(head(e), cons(nb, xae_t21n_exs(tail(args), env2, cx, None)))
+        } else {
+            e
+        }
+    } else if ((h == "bind") || (h == "mv-let")) {
+        if (pairp(args) && pairp(tail(args))) {
+            cons(
+                head(e),
+                cons(
+                    head(args),
+                    cons(
+                        xae_t21n_ex(head(tail(args)), env, cx),
+                        xae_t21n_exs(tail(tail(args)), xae_t21n_param_env(head(args), env, cx), cx, None)
+                    )
+                )
+            )
+        } else {
+            e
+        }
+    } else if (h == "lambda") {
+        if pairp(args) {
+            let env2 = xae_t21n_param_env(head(args), env, cx);
+            let after = tail(args);
+            cons(
+                head(e),
+                cons(
+                    head(args),
+                    if (al_truthy(&(xae_return_arrow_p(after))) && pairp(tail(after))) {
+                        cons(head(after), cons(head(tail(after)), xae_t21n_exs(tail(tail(after)), env2, cx, None)))
+                    } else {
+                        xae_t21n_exs(after, env2, cx, None)
+                    }
+                )
+            )
+        } else {
+            e
+        }
+    } else if (h == "match") {
+        if pairp(args) {
+            cons(
+                head(e),
+                cons(xae_t21n_ex(head(args), env, cx), xae_t21n_cls(tail(args), env, cx, sym("pat"), None))
+            )
+        } else {
+            e
+        }
+    } else if (h == "recv-match") {
+        cons(head(e), xae_t21n_cls(args, env, cx, sym("pat"), None))
+    } else if (h == "case") {
+        if pairp(args) {
+            cons(
+                head(e),
+                cons(xae_t21n_ex(head(args), env, cx), xae_t21n_cls(tail(args), env, cx, sym("key"), None))
+            )
+        } else {
+            e
+        }
+    } else if (h == "cond") {
+        cons(head(e), xae_t21n_cls(args, env, cx, sym("cond"), None))
+    } else if ((h == "if-some") || (h == "when-some")) {
+        xae_t21n_some(e, args, env, cx)
+    } else if ((h == "if-match") || (h == "when-match")) {
+        if (pairp(args) && pairp(tail(args))) {
+            let env2 = xae_t15_shadow_pat_vars(head(args), env);
+            cons(
+                head(e),
+                cons(
+                    head(args),
+                    cons(
+                        xae_t21n_ex(head(tail(args)), env, cx),
+                        if ((h == "if-match") && pairp(tail(tail(args)))) {
+                            cons(xae_t21n_ex(nth(2, args), env2, cx), xae_t21n_exs(tail(tail(tail(args))), env, cx, None))
+                        } else {
+                            xae_t21n_exs(tail(tail(args)), env2, cx, None)
+                        }
+                    )
+                )
+            )
+        } else {
+            e
+        }
+    } else if (h == "->>") {
+        if pairp(args) {
+            cons(
+                head(e),
+                cons(
+                    xae_t21n_ex(head(args), env, cx),
+                    xae_t21n_steps(tail(args), xae_t21n_ty(head(args), env, cx), env, cx, None)
+                )
+            )
+        } else {
+            e
+        }
+    } else if (h == "pack-dyn") {
+        xae_t21n_pack(e, args, env, cx)
+    } else if env.contains_key(h) {
+        cons(head(e), xae_t21n_exs(args, env, cx, None))
+    } else if al_truthy(&(xae_t21n_sp_method_p(h, cx))) {
+        xae_t21n_tcall(e, args, env, cx)
+    } else if (al_at(cx, 2)).contains_key(h) {
+        xae_t21n_gcall(h, e, args, env, cx)
+    } else {
+        cons(head(e), xae_t21n_exs(args, env, cx, None))
+    }
+}
+
+/// Rewrites `let`/`let*`/`par-let` bindings, returning `(values bindings body-env)`; a typed binder takes its declared
+/// type and an untyped one the static type of its (unrewritten) initializer.
+pub fn xae_t21n_let_bnds(bnds: Val, outer: Val, cur: Val, is_star: bool, cx: Val, acc: Val) -> Val {
+    if (!pairp(bnds)) {
+        (reverse(acc), cur)
+    } else {
+        let b = head(bnds);
+        let renv = (if al_truthy(&(is_star)) { cur } else { outer });
+        if (pairp(b) &&
+            pairp(tail(b)) &&
+            pairp(head(b)) &&
+            symbolp(head(head(b))) &&
+            (!head(head(b)).is_none())) {
+            xae_t21n_let_bnds(tail(bnds), outer, map_put(cur, string_downcase(head(head(b)).to_string()), (if pairp(tail(head(b))) { xae_t21n_decl_ty(head(tail(head(b))), cx) } else { None })), is_star, cx, cons(cons(head(b), xae_t21n_exs(tail(b), renv, cx, None)), acc))
+        } else if (pairp(b) && pairp(tail(b)) && symbolp(head(b)) && (!head(b).is_none())) {
+            xae_t21n_let_bnds(tail(bnds), outer, map_put(cur, string_downcase(head(b).to_string()), xae_t21n_ty(head(tail(b)), renv, cx)), is_star, cx, cons(cons(head(b), xae_t21n_exs(tail(b), renv, cx, None)), acc))
+        } else if (pairp(b) && symbolp(head(b)) && (!head(b).is_none())) {
+            xae_t21n_let_bnds(tail(bnds), outer, map_put(cur, string_downcase(head(b).to_string()), None), is_star, cx, cons(b, acc))
+        } else if (symbolp(b) && (!b.is_none())) {
+            xae_t21n_let_bnds(tail(bnds), outer, map_put(cur, string_downcase(b.to_string()), None), is_star, cx, cons(b, acc))
+        } else {
+            xae_t21n_let_bnds(tail(bnds), outer, cur, is_star, cx, cons(b, acc))
+        }
+    }
+}
+
+/// Rewrites `match`/`recv-match` (`'pat`: pattern variables shadow), `case` (`'key`: datum keys kept) or `cond`
+/// (`'cond`: every element rewritten) clauses.
+pub fn xae_t21n_cls(cls: Val, env: Val, cx: Val, mode: Symbol, acc: Val) -> Val {
+    if (!pairp(cls)) {
+        reverse(acc)
+    } else {
+        let cl = head(cls);
+        xae_t21n_cls(tail(cls), env, cx, mode, cons(
+            (if (!pairp(cl)) { cl } else { (if al_eq(mode, sym("cond")) { xae_t21n_exs(cl, env, cx, None) } else { (if al_eq(mode, sym("key")) { cons(head(cl), xae_t21n_exs(tail(cl), env, cx, None)) } else { cons(head(cl), xae_t21n_exs(tail(cl), xae_t15_shadow_pat_vars(head(cl), env), cx, None)) }) }) }),
+            acc
+        ))
+    }
+}
+
+/// Rewrites `(if-some (x e) then [else])` / `(when-some ((x e) ...) body ...)`: binders shadow in the success branch.
+pub fn xae_t21n_some(e: Val, args: Val, env: Val, cx: Val) -> Val {
+    if (!(pairp(args) && pairp(head(args)))) {
+        cons(head(e), xae_t21n_exs(args, env, cx, None))
+    } else {
+        let spec = head(args);
+        let single = (symbolp(head(spec)) && (!head(spec).is_none()));
+        let bs = (if al_truthy(&(single)) { vec![spec] } else { spec });
+        let nbs = xae_t21n_some_bnds(bs, env, cx, None);
+        let env2 = xae_t21n_some_env(bs, env);
+        let nspec = (if al_truthy(&(single)) { head(nbs) } else { nbs });
+        if ((string_downcase(head(e).to_string()) == "if-some") && pairp(tail(args))) {
+            cons(
+                head(e),
+                cons(
+                    nspec,
+                    cons(xae_t21n_ex(head(tail(args)), env2, cx), xae_t21n_exs(tail(tail(args)), env, cx, None))
+                )
+            )
+        } else {
+            cons(head(e), cons(nspec, xae_t21n_exs(tail(args), env2, cx, None)))
+        }
+    }
+}
+
+/// Rewrites the initializers of `if-some`/`when-some` binders.
+pub fn xae_t21n_some_bnds(bs: Val, env: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(bs)) {
+        reverse(acc)
+    } else {
+        let b = head(bs);
+        xae_t21n_some_bnds(tail(bs), env, cx, cons(
+            if (pairp(b) && pairp(tail(b))) {
+                cons(head(b), xae_t21n_exs(tail(b), env, cx, None))
+            } else {
+                b
+            },
+            acc
+        ))
+    }
+}
+
+/// Shadows the names `if-some`/`when-some` binders introduce.
+pub fn xae_t21n_some_env(bs: Val, env: Val) -> Val {
+    if (!pairp(bs)) {
+        env
+    } else {
+        xae_t21n_some_env(tail(bs), if (pairp(head(bs)) && symbolp(head(head(bs))) && (!head(head(bs)).is_none())) {
+            map_put(env, string_downcase(head(head(bs)).to_string()), None)
+        } else {
+            env
+        })
+    }
+}
+
+/// True when `h` names a method of a declared single-parameter trait.
+pub fn xae_t21n_sp_method_p(h: String, cx: Val) -> bool {
+    let t15 = al_at(cx, 0);
+    let msig = (al_at(t15, 3)).get(h);
+    let tr = (if msig.is_none() { None } else { (al_at(t15, 1)).get(al_at(msig, 0)) });
+    ((!tr.is_none()) && (pairp(al_at(tr, 1)) && (tail(al_at(tr, 1))).is_none()))
+}
+
+/// Index of the first parameter declared with the trait's own type variable `tp` (the dispatch receiver), or -1.
+pub fn xae_t21n_self_idx(ptys: Val, tp: String, i: i64) -> i64 {
+    if (!pairp(ptys)) {
+        -1
+    } else if (symbolp(head(ptys)) &&
+        (!head(ptys).is_none()) &&
+        (string_downcase(head(ptys).to_string()) == tp)) {
+        i
+    } else {
+        xae_t21n_self_idx(tail(ptys), tp, al_wrap((i + 1)))
+    }
+}
+
+/// Rewrites a single-parameter trait call `(m arg ...)`: the receiver's static type picks the impl closure (or a
+/// parameterized-impl specialization) the compiler would call; an unresolved receiver keeps run-time dispatch.
+pub fn xae_t21n_tcall(e: Val, args: Val, env: Val, cx: Val) -> Val {
+    let t15 = al_at(cx, 0);
+    let msig = (al_at(t15, 3)).get(string_downcase(head(e).to_string()));
+    let tnm = al_at(msig, 0);
+    let tp = string_downcase((head(al_at((al_at(t15, 1)).get(tnm), 1))).to_string());
+    let ptys = al_at(msig, 2);
+    let sargs = xae_t21n_exs(args, env, cx, None);
+    let si = xae_t21n_self_idx(ptys, tp, 0);
+    if ((si < 0) || (!(xae_proper_list_len_loop(args, 0) == xae_proper_list_len_loop(ptys, 0)))) {
+        cons(head(e), sargs)
+    } else {
+        let hit = xae_t21n_disp(tnm, al_at(msig, 1), xae_t21n_ty(nth(si, args), env, cx), cx);
+        cons((if hit.is_none() { head(e) } else { hit }), sargs)
+    }
+}
+
+/// True when trait `tnm` has a concrete (non-parameterized) impl registered under key `k`.
+pub fn xae_t21n_conc_impl_p(tnm: String, k: String, entries: Val) -> bool {
+    if (!pairp(entries)) {
+        None
+    } else if ((al_at(head(entries), 0) == k) && (!(al_truthy(&(al_at(head(entries), 2)))))) {
+        true
+    } else {
+        xae_t21n_conc_impl_p(tnm, k, tail(entries))
+    }
+}
+
+/// Callee symbol of trait method `m` of `tnm` at static receiver type `d`: the newtype's impl closure (a missing impl
+/// is the compiler's type error), a parameterized impl of a generic newtype, a specialization of a parameterized impl
+/// whose binding mentions a newtype, or nil to keep run-time dispatch. A structured `d` that mentions a newtype is first
+/// checked as the compiler checks the call (xae-t21n-chk-call), since the erased value can no longer show its elements.
+pub fn xae_t21n_disp(tnm: String, m: String, d: Val, cx: Val) -> Val {
+    if (symbolp(d) && (!d.is_none()) && (al_at(cx, 1)).contains_key(d.to_string())) {
+        if al_truthy(&(xae_t21n_conc_impl_p(tnm, d.to_string(), al_map_get_or(al_at(al_at(cx, 0), 2), tnm, None)))) {
+            xae_impl_fn_sym(tnm, d.to_string(), m)
+        } else {
+            xae_raise(concat("Type error: type ", d.to_string(), " does not implement trait ", tnm, " (calling trait method ", m, ")"))
+        }
+    } else if (pairp(d) && symbolp(head(d)) && (!head(d).is_none())) {
+        let hn = head(d).to_string();
+        let bi = (al_at(cx, 3)).get(concat(tnm, "|", hn));
+        let _ck = (if al_truthy(&(xae_t21n_chk_p(d, tnm, cx))) { xae_t21n_chk_call(tnm, d, cx) } else { true });
+        if bi.is_none() {
+            None
+        } else {
+            let (ok, b) = xae_t21n_tg_bind(bi, d, cx);
+            let bl = xae_t21n_binds_list(al_at(bi, 0), b, None);
+            if ((!al_truthy(&(ok))) || bl.is_none()) {
+                None
+            } else if (al_truthy(&(xae_t21n_ment_p(bl, al_at(cx, 1)))) &&
+                (!(xae_t21n_bdef(bi, tnm, m, cx)).is_none())) {
+                string_to_symbol(xae_t21n_spec_name("b", concat(tnm, " ", hn, " ", m), bl))
+            } else if (al_at(cx, 1)).contains_key(hn) {
+                xae_impl_fn_sym(tnm, hn, m)
+            } else {
+                None
+            }
+        }
+    } else {
+        None
+    }
+}
+
+/// True when static type `d` is one whose constraints for trait `tn` the static pass checks: it mentions a declared
+/// newtype (erased at run time, so a run-time element check cannot see it), has a shape the checks judge
+/// (xae-t21n-known-ty-p) and is no `dyn` type (a call on one dispatches through its vtable).
+pub fn xae_t21n_chk_p(d: Val, tn: String, cx: Val) -> bool {
+    if (!d.is_none()) {
+        if al_truthy(&(xae_t21n_ment_p(d, al_at(cx, 1)))) {
+            if al_truthy(&(xae_t21n_known_ty_p(d, tn, cx))) {
+                (!(pairp(d) && al_eq(head(d), sym("dyn"))))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    } else {
+        None
+    }
+}
+
+/// True when normalized type `ty` is one the static checks for trait `tn` judge as the compiler does: every constructor
+/// application `(ctor arg ...)` (Alien has no higher-kinded type variables, so `fn`, option, tuple, record, `dyn` and
+/// `future` types are concrete too), a declared newtype, primitive, struct or data name, a type with an impl of `tn` at
+/// its key, a built-in type name (xae-t21n-builtin-ty-p), or a type variable of the enclosing unconstrained generic.
+/// Only nil (unknown) and the type variables of a constrained generic or impl (covered by their declared bounds) are
+/// left to run-time dispatch.
+pub fn xae_t21n_known_ty_p(ty: Val, tn: String, cx: Val) -> bool {
+    if pairp(ty) {
+        if symbolp(head(ty)) {
+            (if (!head(ty).is_none()) { xae_proper_list_p(ty) } else { None })
+        } else {
+            None
+        }
+    } else if (symbolp(ty) && (!ty.is_none())) {
+        let h = ty.to_string();
+        if (al_at(cx, 1)).contains_key(h) {
+            true
+        } else {
+            al_or(
+                xae_impl_target_ok_p(h, al_at(al_at(cx, 0), 0)),
+                || al_or(
+                    xae_t21n_conc_impl_p(tn, h, al_map_get_or(al_at(al_at(cx, 0), 2), tn, None)),
+                    || al_or(xae_t21n_builtin_ty_p(h), || (al_at(cx, 5)).contains_key(h))
+                )
+            )
+        }
+    } else {
+        None
+    }
+}
+
+/// True for a bare built-in type name, including the compiler's `| dyn:<trait>|` nominal. None is an impl target (an
+/// impl targets a primitive, struct or data name), so such a type implements no trait, as in the compiler.
+pub fn xae_t21n_builtin_ty_p(h: String) -> bool {
+    al_or(
+        xae_str_pfx_p(h, " dyn:"),
+        || al_or(
+            xae_str_pfx_p(h, "__struct_ dyn:"),
+            || (!(member(
+                h,
+                vec![
+                    "any",
+                    "list",
+                    "vec",
+                    "pvec",
+                    "map",
+                    "pair",
+                    "fn",
+                    "function",
+                    "tuple",
+                    "record",
+                    "future",
+                    "chan",
+                    "ref",
+                    "pid",
+                    "slice",
+                    "strbuf",
+                    "bytes",
+                    "i64-vec",
+                    "f64-vec",
+                    "i32-vec",
+                    "f32-vec",
+                    "u8-vec"
+                ]
+            )).is_none())
+        )
+    )
+}
+
+/// True when normalized type `ty` has an impl of trait `tn` as the compiler's `xa-tr-has-impl-p` resolves one: a
+/// concrete impl at its key, or the parameterized impl of its constructor whose every constraint holds at the types its
+/// target binds (xae-t21n-cs-ok-p, one level deeper); past the compiler's depth cap (16) it has none, and neither has a
+/// type variable of the enclosing unconstrained generic. A type the static pass cannot judge (xae-t21n-known-ty-p)
+/// passes and is left to run-time dispatch.
+pub fn xae_t21n_impl_ok_p(tn: String, ty: Val, cx: Val, d: i64) -> bool {
+    let ents = al_map_get_or(al_at(al_at(cx, 0), 2), tn, None);
+    if (d > 16) {
+        None
+    } else if (!(al_truthy(&(xae_t21n_known_ty_p(ty, tn, cx))))) {
+        true
+    } else if symbolp(ty) {
+        if (!(al_at(cx, 5)).contains_key(ty.to_string())) {
+            xae_t21n_conc_impl_p(tn, ty.to_string(), ents)
+        } else {
+            None
+        }
+    } else if al_truthy(&(xae_t21n_conc_impl_p(tn, head(ty).to_string(), ents))) {
+        true
+    } else {
+        let bi = (al_at(cx, 3)).get(concat(tn, "|", head(ty).to_string()));
+        if (!bi.is_none()) {
+            {
+                let (ok, bm) = xae_t21n_tg_bind(bi, ty, cx);
+                if al_truthy(&(ok)) {
+                    xae_t21n_cs_ok_p(al_at(bi, 4), bm, cx, al_wrap((d + 1)), None)
+                } else {
+                    None
+                }
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// Binding of the type parameters of parameterized impl `bi` at normalized type `ty`, as the compiler's
+/// `xa-tr-has-pimpl-p` zips a target `(ctor p ...)` of distinct parameters with the type's arguments, so a parameter at
+/// an `any` argument binds `any` (the pattern matcher leaves it unbound, which would skip its constraints). Any other
+/// target shape goes through the pattern matcher. Returns `(values ok binding)`.
+pub fn xae_t21n_tg_bind(bi: Val, ty: Val, cx: Val) -> Val {
+    let tg = head(al_at(bi, 1));
+    if (pairp(tg) &&
+        al_truthy(&(xae_proper_list_p(ty))) &&
+        al_truthy(&(xae_t21n_dist_tps_p(tail(tg), al_at(bi, 3), HashMap::new()))) &&
+        (xae_proper_list_len_loop(tail(tg), 0) == xae_proper_list_len_loop(tail(ty), 0))) {
+        (true, xae_t21n_zip(tail(tg), tail(ty), HashMap::new()))
+    } else {
+        xae_t15_match_ty_list(al_at(bi, 1), vec![ty], al_at(bi, 3), al_at(al_at(cx, 0), 0), HashMap::new())
+    }
+}
+
+/// True when `xs` is a proper list of distinct type parameters of `tpset` (`seen` those already met).
+pub fn xae_t21n_dist_tps_p(xs: Val, tpset: Val, seen: Val) -> bool {
+    if xs.is_none() {
+        true
+    } else if (!(pairp(xs) && symbolp(head(xs)) && (!head(xs).is_none()))) {
+        None
+    } else {
+        let s = string_downcase(head(xs).to_string());
+        if tpset.contains_key(s) {
+            if (!seen.contains_key(s)) {
+                xae_t21n_dist_tps_p(tail(xs), tpset, map_put(seen, s, true))
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm` (type-parameter
+/// name to normalized type) at depth `d` (xae-t21n-impl-ok-p): each inline `(tp Trait ...)` and, after `:where`, each
+/// constraint `(Trait T)` on one type `T` with the impl's parameters substituted (multi-parameter and equality
+/// constraints are left to the impl's own checks). With `raise-p` a failing trait raises the compiler's element
+/// diagnostic (xae-t21n-no-impl) instead.
+pub fn xae_t21n_cs_ok_p(cs: Val, bm: Val, cx: Val, d: i64, raise_p: bool) -> bool {
+    if (!pairp(cs)) {
+        true
+    } else if (symbolp(head(cs)) &&
+        (!head(cs).is_none()) &&
+        (string_downcase(head(cs).to_string()) == ":where")) {
+        xae_t21n_wcs_ok_p(tail(cs), bm, cx, d, raise_p)
+    } else if (pairp(head(cs)) && symbolp(head(head(cs))) && (!head(head(cs)).is_none())) {
+        if al_truthy(&(xae_t21n_trs_ok_p(tail(head(cs)), al_map_get_or(bm, string_downcase(head(head(cs)).to_string()), None), cx, d, raise_p))) {
+            xae_t21n_cs_ok_p(tail(cs), bm, cx, d, raise_p)
+        } else {
+            None
+        }
+    } else {
+        xae_t21n_cs_ok_p(tail(cs), bm, cx, d, raise_p)
+    }
+}
+
+/// xae-t21n-cs-ok-p over the constraints `ws` of a `:where` tail.
+pub fn xae_t21n_wcs_ok_p(ws: Val, bm: Val, cx: Val, d: i64, raise_p: bool) -> bool {
+    if (!pairp(ws)) {
+        true
+    } else {
+        let w = head(ws);
+        let ta = if (pairp(w) &&
+                al_truthy(&(xae_proper_list_p(w))) &&
+                symbolp(head(w)) &&
+                (!head(w).is_none()) &&
+                (!(head(w).to_string() == "="))) {
+            xae_t18b_strip_eff_args(tail(w))
+        } else {
+            None
+        };
+        if al_truthy(&(if (!(pairp(ta) && tail(ta).is_none())) {
+                true
+            } else {
+                xae_t21n_trs_ok_p(vec![head(w)], xae_t21n_norm(xae_t15_subst_many(head(ta), bm)), cx, d, raise_p)
+            })) {
+            xae_t21n_wcs_ok_p(tail(ws), bm, cx, d, raise_p)
+        } else {
+            None
+        }
+    }
+}
+
+/// True when every trait named in `trs` (symbols or lowercase strings; effect names skipped) has an impl at bound type
+/// `bt` (xae-t21n-impl-ok-p at depth `d`); with `raise-p` a missing one raises the compiler's element diagnostic.
+pub fn xae_t21n_trs_ok_p(trs: Val, bt: Val, cx: Val, d: i64, raise_p: bool) -> bool {
+    if (!pairp(trs)) {
+        true
+    } else {
+        let tn = (if stringp(head(trs)) { head(trs) } else { (if (symbolp(head(trs)) && (!head(trs).is_none()) && (!al_truthy(&(xae_sym_bang_p(head(trs)))))) { string_downcase(head(trs).to_string()) } else { "" }) });
+        if ((tn == "") ||
+            al_truthy(&(xae_str_pfx_p(tn, "!"))) ||
+            al_truthy(&(xae_t21n_impl_ok_p(tn, bt, cx, d)))) {
+            xae_t21n_trs_ok_p(tail(trs), bt, cx, d, raise_p)
+        } else if al_truthy(&(raise_p)) {
+            xae_t21n_no_impl(bt, tn)
+        } else {
+            None
+        }
+    }
+}
+
+/// Raises the compiler's diagnostic for type `ty` lacking an impl of trait `tn`, spelled as the compiler shows it: a
+/// type name as itself, any other type as its s-expression, each plain `(dyn T)` as the nominal `| dyn:t|`.
+pub fn xae_t21n_no_impl(ty: Val, tn: String) -> bool {
+    let dt = xae_t21n_disp_ty(ty);
+    xae_raise(concat("Type error: type ", string_downcase((if symbolp(dt) { dt.to_string() } else { xae_format_sexp(dt) })), " does not implement trait ", tn))
+}
+
+/// Normalized type `ty` with each `(dyn T)` of a plain trait name `T` replaced by the compiler's nominal `| dyn:t|`.
+pub fn xae_t21n_disp_ty(ty: Val) -> Val {
+    if (pairp(ty) &&
+        al_eq(head(ty), sym("dyn")) &&
+        pairp(tail(ty)) &&
+        tail(tail(ty)).is_none() &&
+        symbolp(head(tail(ty))) &&
+        (!head(tail(ty)).is_none())) {
+        string_to_symbol(concat(" dyn:", xae_t18b_dyn_nom(head(tail(ty)).to_string())))
+    } else if pairp(ty) {
+        cons(xae_t21n_disp_ty(head(ty)), xae_t21n_disp_ty(tail(ty)))
+    } else {
+        ty
+    }
+}
+
+/// Checks a call of a method of trait `tn` at static receiver type `d` = `(ctor arg ...)` as the compiler's
+/// `xa-tr-rw-bmethod` does: a concrete impl over the constructor needs nothing more; else the constructor's
+/// parameterized impl must match `d`, every constraint must hold at the types its target binds (the diagnostic names the
+/// element type), and every supertrait of `tn` must have an impl at `d` (`xa-tr-chk-conc-supers`). Raises the
+/// compiler's type error.
+pub fn xae_t21n_chk_call(tn: String, d: Val, cx: Val) -> bool {
+    let hn = head(d).to_string();
+    if al_truthy(&(xae_t21n_conc_impl_p(tn, hn, al_map_get_or(al_at(al_at(cx, 0), 2), tn, None)))) {
+        true
+    } else {
+        let bi = (al_at(cx, 3)).get(concat(tn, "|", hn));
+        if bi.is_none() {
+            xae_t21n_no_impl(d, tn)
+        } else {
+            let (ok, bm) = xae_t21n_tg_bind(bi, d, cx);
+            if (!al_truthy(&(ok))) {
+                xae_t21n_no_impl(d, tn)
+            } else {
+                if al_truthy(&(xae_t21n_cs_ok_p(al_at(bi, 4), bm, cx, 0, true))) {
+                    xae_t21n_sups_ok_p(xae_t21n_all_sups(tn, cx), d, tn, cx)
+                } else {
+                    None
+                }
+            }
+        }
+    }
+}
+
+/// Requires an impl at `d` of every supertrait in `ss` of trait `tn`, raising the compiler's supertrait diagnostic.
+pub fn xae_t21n_sups_ok_p(ss: Val, d: Val, tn: String, cx: Val) -> bool {
+    if (!pairp(ss)) {
+        true
+    } else if al_truthy(&(xae_t21n_impl_ok_p(head(ss), d, cx, 0))) {
+        xae_t21n_sups_ok_p(tail(ss), d, tn, cx)
+    } else {
+        xae_raise(concat("Type error: type ", string_downcase(xae_format_sexp(d)), " must implement supertrait ", head(ss), " required by ", tn))
+    }
+}
+
+/// Every supertrait of trait `tn`, transitively and once each (`tn` excluded), by lowercase name.
+pub fn xae_t21n_all_sups(tn: String, cx: Val) -> Val {
+    xae_t21n_sups_walk(xae_t21n_sup_list(tn, cx), cx, map_put(HashMap::new(), tn, true), None)
+}
+
+/// Lowercase names of the direct supertraits of trait `tn` (nil for an unknown trait).
+pub fn xae_t21n_sup_list(tn: String, cx: Val) -> Val {
+    let tr = (al_at(al_at(cx, 0), 1)).get(tn);
+    if tr.is_none() {
+        None
+    } else {
+        xae_t21n_sup_names(al_at(tr, 3), None)
+    }
+}
+
+/// Breadth-first walk of supertrait work list `wl` (`vis` the traits seen), accumulating each new trait in `acc`.
+pub fn xae_t21n_sups_walk(wl: Val, cx: Val, vis: Val, acc: Val) -> Val {
+    if (!pairp(wl)) {
+        reverse(acc)
+    } else if vis.contains_key(head(wl)) {
+        xae_t21n_sups_walk(tail(wl), cx, vis, acc)
+    } else {
+        xae_t21n_sups_walk(append(tail(wl), xae_t21n_sup_list(head(wl), cx)), cx, map_put(vis, head(wl), true), cons(head(wl), acc))
+    }
+}
+
+/// Checks a `pack-dyn` for trait `tn` at static type `d` as compiled code does: `d` must have an impl of `tn`
+/// (xae-t21n-impl-ok-p, the compiler's `xa-trmp-has-impl-p`), and a structured `d` must pass the call check of `tn` and
+/// of every supertrait (xae-t21n-chk-call), whose methods its vtable slots instantiate at `d`.
+pub fn xae_t21n_chk_pack(tn: String, d: Val, cx: Val) -> bool {
+    if (!(al_truthy(&(xae_t21n_impl_ok_p(tn, d, cx, 0))))) {
+        xae_t21n_no_impl(d, tn)
+    } else if pairp(d) {
+        xae_t21n_chk_calls(cons(tn, xae_t21n_all_sups(tn, cx)), d, cx)
+    } else {
+        true
+    }
+}
+
+/// xae-t21n-chk-call of each trait of `trs` at `d`.
+pub fn xae_t21n_chk_calls(trs: Val, d: Val, cx: Val) -> bool {
+    if (!pairp(trs)) {
+        true
+    } else {
+        if al_truthy(&(xae_t21n_chk_call(head(trs), d, cx))) {
+            xae_t21n_chk_calls(tail(trs), d, cx)
+        } else {
+            None
+        }
+    }
+}
+
+/// Rejects a `pack-dyn` (dyn spec `sp`) whose receiver `d` mentions a type variable of the enclosing unconstrained
+/// generic with the compiler's diagnostic (`xa-trdyn-bad-recv-p`), unless it may pack through the one generic instance
+/// of blanket impls (`xa-trdyn-erasable-p`): a constructor application whose constructor has, for the trait and every
+/// supertrait, a parameterized impl that constrains no element, and a spec with no associated-type binding.
+pub fn xae_t21n_chk_open_pack(sp: Val, d: Val, cx: Val) -> bool {
+    if ((!(al_truthy(&(xae_t21n_open_p(d, al_at(cx, 5)))))) ||
+        ((al_at(sp, 2)).is_none() &&
+            pairp(d) &&
+            al_truthy(&(xae_t21n_free_impls_p(cons(al_at(sp, 0), xae_t21n_all_sups(al_at(sp, 0), cx)), head(d).to_string(), cx))))) {
+        true
+    } else {
+        xae_raise(concat("Type error: pack-dyn needs a statically known receiver type for trait ", al_at(sp, 0), "; annotate the operand"))
+    }
+}
+
+/// True when each trait of `trs` has a parameterized impl over constructor `hn` that constrains no element.
+pub fn xae_t21n_free_impls_p(trs: Val, hn: String, cx: Val) -> bool {
+    if (!pairp(trs)) {
+        true
+    } else {
+        {
+            let bi = (al_at(cx, 3)).get(concat(head(trs), "|", hn));
+            if (!bi.is_none()) {
+                if al_truthy(&(xae_t21n_cs_free_p(al_at(bi, 4)))) {
+                    xae_t21n_free_impls_p(tail(trs), hn, cx)
+                } else {
+                    None
+                }
+            } else {
+                None
+            }
+        }
+    }
+}
+
+/// True when a parameterized impl's raw constraint list `cs` names no trait or effect: bare type parameters (or `(tp)`)
+/// and no `:where` constraint.
+pub fn xae_t21n_cs_free_p(cs: Val) -> bool {
+    if (!pairp(cs)) {
+        true
+    } else if (symbolp(head(cs)) &&
+        (!head(cs).is_none()) &&
+        (string_downcase(head(cs).to_string()) == ":where")) {
+        (!pairp(tail(cs)))
+    } else if (symbolp(head(cs)) || (pairp(head(cs)) && tail(head(cs)).is_none())) {
+        xae_t21n_cs_free_p(tail(cs))
+    } else {
+        None
+    }
+}
+
+/// True when normalized type `ty` mentions a name of set `tvs` (a type variable of the enclosing unconstrained generic).
+pub fn xae_t21n_open_p(ty: Val, tvs: Val) -> bool {
+    if (symbolp(ty) && (!ty.is_none())) {
+        tvs.contains_key(ty.to_string())
+    } else if pairp(ty) {
+        al_or(xae_t21n_open_p(head(ty), tvs), || xae_t21n_open_p(tail(ty), tvs))
+    } else {
+        None
+    }
+}
+
+/// Bound types of type parameters `tps` (in order) from binding map `b`, or nil when one is unbound.
+pub fn xae_t21n_binds_list(tps: Val, b: Val, acc: Val) -> Val {
+    if (!pairp(tps)) {
+        reverse(acc)
+    } else if b.contains_key(head(tps)) {
+        xae_t21n_binds_list(tail(tps), b, cons(xae_t21n_norm(b.get(head(tps))), acc))
+    } else {
+        None
+    }
+}
+
+/// Template of method `m` of parameterized impl `bi` of trait `tnm`: the impl's own clause, else the trait's default
+/// with the trait's type variable bound to the impl target (the clause the impl inherits), or nil.
+pub fn xae_t21n_bdef(bi: Val, tnm: String, m: String, cx: Val) -> Val {
+    let own = xae_t21n_item_def(al_at(bi, 2), m);
+    if (!own.is_none()) {
+        own
+    } else {
+        let tr = (al_at(al_at(cx, 0), 1)).get(tnm);
+        let d = (if tr.is_none() { None } else { xae_t21n_item_def(al_at(tr, 4), m) });
+        if (d.is_none() || (!pairp(tail(tail(d))))) {
+            None
+        } else {
+            let tp = string_downcase((head(al_at(tr, 1))).to_string());
+            let tg = head(al_at(bi, 1));
+            let after = tail(tail(tail(d)));
+            cons(
+                head(d),
+                cons(
+                    head(tail(d)),
+                    cons(
+                        xae_subst_param_types(nth(2, d), tp, tg, None),
+                        if (al_truthy(&(xae_return_arrow_p(after))) && pairp(tail(after))) {
+                            cons(head(after), cons(xae_subst_tparam(head(tail(after)), tp, tg), tail(tail(after))))
+                        } else {
+                            after
+                        }
+                    )
+                )
+            )
+        }
+    }
+}
+
+/// The `(def m ...)` method item of an impl named `m` (by base name), or nil.
+pub fn xae_t21n_item_def(items: Val, m: String) -> Val {
+    if (!pairp(items)) {
+        None
+    } else if al_truthy(&({
+        let it = head(items);
+        if pairp(it) {
+            if al_truthy(&(xae_impl_def_head_p(head(it)))) {
+                (
+                    pairp(tail(it)) &&
+                    (
+                        symbolp(head(tail(it))) &&
+                        (
+                            (!head(tail(it)).is_none()) &&
+                            (xae_base_name(string_downcase(head(tail(it)).to_string())) == xae_base_name(m))
+                        )
+                    )
+                )
+            } else {
+                None
+            }
+        } else {
+            None
+        }
+    })) {
+        head(items)
+    } else {
+        xae_t21n_item_def(tail(items), m)
+    }
+}
+
+/// Rewrites a call of constrained generic `h`: a type-parameter binding that mentions a newtype selects a
+/// specialization whose body resolves trait calls at those types, as the compiler's monomorphizer does.
+pub fn xae_t21n_gcall(h: String, e: Val, args: Val, env: Val, cx: Val) -> Val {
+    let sargs = xae_t21n_exs(args, env, cx, None);
+    let g = xae_t21n_gspec(h, xae_t21n_tys(args, env, cx, None), cx);
+    cons((if g.is_none() { head(e) } else { g }), sargs)
+}
+
+/// Specialization callee of constrained generic `h` at argument types `atys`, when the type-parameter binding they
+/// give mentions a newtype (nil otherwise, or when the argument count differs from the signature). Such a binding is
+/// first checked against the generic's constraints (xae-t21n-gen-cs-chk), as the compiler checks the instantiation.
+pub fn xae_t21n_gspec(h: String, atys: Val, cx: Val) -> Val {
+    let sig = (al_at(cx, 2)).get(h);
+    let tps = al_at(sig, 1);
+    let ptys = al_at(sig, 2);
+    if (!(xae_proper_list_len_loop(atys, 0) == xae_proper_list_len_loop(ptys, 0))) {
+        None
+    } else {
+        let (ok, b) = xae_t15_match_ty_list(
+    ptys,
+    atys,
+    xae_tparam_set(tps, HashMap::new()),
+    al_at(al_at(cx, 0), 0),
+    HashMap::new()
+);
+        let bl = (if al_truthy(&(ok)) { xae_t21n_binds_list(tps, b, None) } else { None });
+        if ((!bl.is_none()) && al_truthy(&(xae_t21n_ment_p(bl, al_at(cx, 1))))) {
+            xae_t21n_gen_cs_chk(al_at(sig, 6), al_at(sig, 4), b, cx);
+            string_to_symbol(xae_t21n_spec_name("g", h, bl))
+        } else {
+            None
+        }
+    }
+}
+
+/// Checks a constrained generic's constraints at binding `b` (type-parameter name to normalized type) as the compiler's
+/// `xa-tr-chk-impls` does: every trait of each `(tp trait ...)` entry of `cns` (inline and unary `:where` constraints,
+/// lowercase), then each other `:where` trait constraint on one type in `wcons` with the binding substituted, raising
+/// the compiler's diagnostic for the first type without an impl (xae-t21n-impl-ok-p).
+pub fn xae_t21n_gen_cs_chk(cns: Val, wcons: Val, b: Val, cx: Val) -> bool {
+    if pairp(cns) {
+        if al_truthy(&(if (!pairp(head(cns))) {
+                true
+            } else {
+                xae_t21n_trs_ok_p(tail(head(cns)), al_map_get_or(b, head(head(cns)).to_string(), None), cx, 0, true)
+            })) {
+            xae_t21n_gen_cs_chk(tail(cns), wcons, b, cx)
+        } else {
+            None
+        }
+    } else if (!pairp(wcons)) {
+        true
+    } else if al_truthy(&({
+        let w = head(wcons);
+        (
+            vecp(w) &&
+            (
+                al_eq(al_at(w, 0), sym("trait")) &&
+                (
+                    pairp(xae_t18b_strip_eff_args(al_at(w, 2))) &&
+                    (tail(xae_t18b_strip_eff_args(al_at(w, 2)))).is_none()
+                )
+            )
+        )
+    })) {
+        if al_truthy(&(xae_t21n_trs_ok_p(vec![al_at(head(wcons), 1)], xae_t21n_norm(xae_t15_subst_many(head(xae_t18b_strip_eff_args(al_at(head(wcons), 2))), b)), cx, 0, true))) {
+            xae_t21n_gen_cs_chk(None, tail(wcons), b, cx)
+        } else {
+            None
+        }
+    } else {
+        xae_t21n_gen_cs_chk(None, tail(wcons), b, cx)
+    }
+}
+
+/// Rewrites `(pack-dyn spec expr)`: a newtype operand with its own impl (or a generic newtype's parameterized impl)
+/// gets the unforgeable impl-key marker, so its vtable is built from that impl instead of the base type's. An operand
+/// whose parameterized impl binds a newtype (`(Box UserId)`, `(list UserId)`) instead gets the marker list
+/// `(key-marker spec ...)` of the specializations its vtable methods call (xae-t21n-pack-specs), as the compiler's
+/// monomorphized vtable does. An operand type that mentions a newtype is checked first as the compiler checks the
+/// pack (xae-t21n-chk-open-pack, then xae-t21n-chk-pack), so a marker always names a statically verified instantiation.
+pub fn xae_t21n_pack(e: Val, args: Val, env: Val, cx: Val) -> Val {
+    if (!(pairp(args) && pairp(tail(args)) && tail(tail(args)).is_none())) {
+        cons(head(e), xae_t21n_exs(args, env, cx, None))
+    } else {
+        let sx = xae_t21n_ex(head(tail(args)), env, cx);
+        let sp = xae_t18b_try_parse_dyn_spec(head(args));
+        let d = (if sp.is_none() { None } else { xae_t21n_ty(head(tail(args)), env, cx) });
+        let _ck = if ((!sp.is_none()) && al_truthy(&(xae_t21n_chk_p(d, al_at(sp, 0), cx)))) {
+            if al_truthy(&(xae_t21n_chk_open_pack(sp, d, cx))) {
+                xae_t21n_chk_pack(al_at(sp, 0), d, cx)
+            } else {
+                None
+            }
+        } else {
+            true
+        };
+        let k = (if sp.is_none() { "" } else { xae_t21n_pack_key(al_at(sp, 0), d, cx) });
+        let ss = if ((k == "") && (!sp.is_none()) && pairp(d)) {
+            xae_t21n_pack_specs(al_at(sp, 0), d, cx)
+        } else {
+            None
+        };
+        if (!(k == "")) {
+            vec![head(e), head(args), sx, string_to_symbol(concat(xae_t21n_key_pfx(), k))]
+        } else if pairp(ss) {
+            vec![
+                head(e),
+                head(args),
+                sx,
+                cons(string_to_symbol(concat(xae_t21n_key_pfx(), head(d).to_string())), ss)
+            ]
+        } else {
+            vec![head(e), head(args), sx]
+        }
+    }
+}
+
+/// Impl key a `pack-dyn` of static type `d` must use for trait `tnm`, or "" to keep run-time resolution.
+pub fn xae_t21n_pack_key(tnm: String, d: Val, cx: Val) -> String {
+    if (symbolp(d) &&
+        (!d.is_none()) &&
+        (al_at(cx, 1)).contains_key(d.to_string()) &&
+        al_truthy(&(xae_t21n_conc_impl_p(tnm, d.to_string(), al_map_get_or(al_at(al_at(cx, 0), 2), tnm, None))))) {
+        d.to_string()
+    } else if (pairp(d) &&
+        symbolp(head(d)) &&
+        (!head(d).is_none()) &&
+        (al_at(cx, 1)).contains_key(head(d).to_string()) &&
+        (al_at(cx, 3)).contains_key(concat(tnm, "|", head(d).to_string())) &&
+        (!(al_truthy(&(xae_t21n_ment_p(tail(d), al_at(cx, 1))))))) {
+        head(d).to_string()
+    } else {
+        ""
+    }
+}
+
+/// Specializations the vtable of a `pack-dyn` at static type `d` = `(ctor arg ...)` calls: for trait `tnm` and each of
+/// its supertraits with a parameterized impl `trait|ctor` whose type binding at `d` mentions a newtype, one per method
+/// with a template (xae-t21n-bdef). Nil when there is none, so the operand keeps run-time resolution.
+pub fn xae_t21n_pack_specs(tnm: String, d: Val, cx: Val) -> Val {
+    if (!(symbolp(head(d)) && (!head(d).is_none()))) {
+        None
+    } else {
+        xae_t21n_pack_tr_specs(vec![tnm], d, cx, HashMap::new(), None)
+    }
+}
+
+/// Walks the trait names `trs` (supertraits appended, `vis` the traits seen) collecting method specializations at `d`.
+/// A trait's binding `bl` emits them only when closed, mentioning no type variable of the enclosing unconstrained
+/// generic, or when its impl constrains no element: `xae-t18b-build-thunks` skips the run-time element check of a
+/// specialized slot, so every one must name a statically verified instantiation (xae-t21n-pack-cs-ok-p).
+pub fn xae_t21n_pack_tr_specs(trs: Val, d: Val, cx: Val, vis: Val, acc: Val) -> Val {
+    if (!pairp(trs)) {
+        reverse(acc)
+    } else if vis.contains_key(head(trs)) {
+        xae_t21n_pack_tr_specs(tail(trs), d, cx, vis, acc)
+    } else {
+        let tn = head(trs);
+        let tr = (al_at(al_at(cx, 0), 1)).get(tn);
+        let hn = head(d).to_string();
+        let bi = (al_at(cx, 3)).get(concat(tn, "|", hn));
+        let bl = if bi.is_none() {
+            None
+        } else {
+            {
+                let (ok, b) = xae_t15_match_ty_list(al_at(bi, 1), vec![d], al_at(bi, 3), al_at(al_at(cx, 0), 0), HashMap::new());
+                if al_truthy(&(ok)) {
+                    xae_t21n_binds_list(al_at(bi, 0), b, None)
+                } else {
+                    None
+                }
+            }
+        };
+        xae_t21n_pack_tr_specs(append((if tr.is_none() { None } else { xae_t21n_sup_names(al_at(tr, 3), None) }), tail(trs)), d, cx, map_put(vis, tn, true), if ((!tr.is_none()) &&
+                (!bl.is_none()) &&
+                al_truthy(&(xae_t21n_ment_p(bl, al_at(cx, 1)))) &&
+                ((!(al_truthy(&(xae_t21n_open_p(bl, al_at(cx, 5)))))) ||
+                    al_truthy(&(xae_t21n_cs_free_p(al_at(bi, 4))))) &&
+                al_truthy(&(xae_t21n_pack_cs_ok_p(al_at(bi, 4), xae_t21n_zip(al_at(bi, 0), bl, HashMap::new()), cx)))) {
+            xae_t21n_pack_m_specs(al_at(tr, 2), bi, tn, hn, bl, cx, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// True when every constraint of a parameterized impl's raw constraint list `cs` holds at binding `bm`: the inline
+/// `(tp Trait ...)` entries and the `:where` constraints, each bound type checked to any depth (newtype or not,
+/// structured ones through their own parameterized impls, xae-t21n-cs-ok-p); a failing one raises the compiler's
+/// diagnostic (as the compiler rejects the instantiation).
+pub fn xae_t21n_pack_cs_ok_p(cs: Val, bm: Val, cx: Val) -> bool {
+    xae_t21n_cs_ok_p(cs, bm, cx, 0, true)
+}
+
+/// Lowercase trait names of raw `(Super a)` supertrait entries.
+pub fn xae_t21n_sup_names(es: Val, acc: Val) -> Val {
+    if (!pairp(es)) {
+        reverse(acc)
+    } else if (pairp(head(es)) && symbolp(head(head(es))) && (!head(head(es)).is_none())) {
+        xae_t21n_sup_names(tail(es), cons(string_downcase(head(head(es)).to_string()), acc))
+    } else {
+        xae_t21n_sup_names(tail(es), acc)
+    }
+}
+
+/// Specialization symbols, at binding `bl`, of the methods `ms` (T15 `#(name ptys ret)` descriptors) of trait `tn`
+/// that parameterized impl `bi` over constructor `hn` defines or inherits.
+pub fn xae_t21n_pack_m_specs(ms: Val, bi: Val, tn: String, hn: String, bl: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(ms)) {
+        acc
+    } else {
+        xae_t21n_pack_m_specs(tail(ms), bi, tn, hn, bl, cx, if (xae_t21n_bdef(bi, tn, al_at(head(ms), 0), cx)).is_none() {
+            acc
+        } else {
+            cons(
+                string_to_symbol(xae_t21n_spec_name("b", concat(tn, " ", hn, " ", al_at(head(ms), 0)), bl)),
+                acc
+            )
+        })
+    }
+}
+
+/// Unforgeable local `xae-t21n-step-ty` binds the value a `->>` pipeline threads into a step.
+pub fn xae_t21n_thr_name() -> String {
+    "__xae_b_t21n_thr"
+}
+
+/// Rewrites the steps of a `->>` pipeline whose prior value has static type `ct`: a trait-method step receiving it
+/// resolves like a direct call, a constrained-generic step instantiated at a newtype becomes its specialization
+/// (xae-t21n-gspec), and the step's result type (a trait method's declared result, else xae-t21n-step-ty) feeds the
+/// next step.
+pub fn xae_t21n_steps(steps: Val, ct: Val, env: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(steps)) {
+        reverse(acc)
+    } else {
+        let s = head(steps);
+        let hd = (if (symbolp(s) && (!s.is_none())) { s } else { (if (pairp(s) && al_truthy(&(xae_proper_list_p(s))) && symbolp(head(s)) && (!head(s).is_none())) { head(s) } else { None }) });
+        let h = (if hd.is_none() { "" } else { string_downcase(hd.to_string()) });
+        let sargs0 = (if pairp(s) { tail(s) } else { None });
+        let sargs = (if pairp(s) { xae_t21n_exs(sargs0, env, cx, None) } else { None });
+        let glob = ((!(h == "")) && (!env.contains_key(h)));
+        let tc = if (al_truthy(&(glob)) && al_truthy(&(xae_t21n_sp_method_p(h, cx)))) {
+            xae_t21n_step_call(h, sargs0, ct, env, cx)
+        } else {
+            None
+        };
+        let gs = if (al_truthy(&(glob)) && tc.is_none() && (al_at(cx, 2)).contains_key(h)) {
+            xae_t21n_gspec(h, append(xae_t21n_tys(sargs0, env, cx, None), vec![ct]), cx)
+        } else {
+            None
+        };
+        let callee = (if tc.is_none() { gs } else { head(tc) });
+        xae_t21n_steps(tail(steps), (if tc.is_none() { xae_t21n_step_ty(s, ct, env, cx) } else { tail(tc) }), env, cx, cons(
+            (if (!callee.is_none()) { (if pairp(s) { cons(callee, sargs) } else { callee }) } else { (if pairp(s) { (if hd.is_none() { xae_t21n_exs(s, env, cx, None) } else { cons(hd, sargs) }) } else { s }) }),
+            acc
+        ))
+    }
+}
+
+/// Static type of the `->>` step `s` (a function symbol or a call form) applied to a threaded value of type `ct`: the
+/// step call with that value appended as its last operand, typed with the value bound to an unforgeable local.
+pub fn xae_t21n_step_ty(s: Val, ct: Val, env: Val, cx: Val) -> Val {
+    let v = string_to_symbol(xae_t21n_thr_name());
+    let env2 = map_put(env, xae_t21n_thr_name(), ct);
+    if (symbolp(s) && (!s.is_none())) {
+        xae_t21n_ty(vec![s, v], env2, cx)
+    } else if (pairp(s) && al_truthy(&(xae_proper_list_p(s))) && symbolp(head(s)) && (!head(s).is_none())) {
+        xae_t21n_ty(append(s, vec![v]), env2, cx)
+    } else {
+        None
+    }
+}
+
+/// Resolution of one trait-method `->>` step `(m a ...)` threaded with a value of type `ct`: `(callee-or-nil . result-type)`.
+pub fn xae_t21n_step_call(h: String, sargs0: Val, ct: Val, env: Val, cx: Val) -> Val {
+    let t15 = al_at(cx, 0);
+    let msig = (al_at(t15, 3)).get(h);
+    let tnm = al_at(msig, 0);
+    let tp = string_downcase((head(al_at((al_at(t15, 1)).get(tnm), 1))).to_string());
+    let ptys = al_at(msig, 2);
+    let k = xae_proper_list_len_loop(sargs0, 0);
+    let si = xae_t21n_self_idx(ptys, tp, 0);
+    if ((si < 0) || (!(al_wrap((k + 1)) == xae_proper_list_len_loop(ptys, 0)))) {
+        cons(None, None)
+    } else {
+        let d = (if (si == k) { ct } else { xae_t21n_ty(nth(si, sargs0), env, cx) });
+        cons(
+            xae_t21n_disp(tnm, al_at(msig, 1), d, cx),
+            if (d.is_none() || (al_at(msig, 3)).is_none()) {
+                None
+            } else {
+                xae_t21n_norm(xae_t15_subst_many(al_at(msig, 3), map_put(HashMap::new(), tp, d)))
+            }
+        )
+    }
+}
+
+/// Unforgeable name of the specialization of template `id` at type binding `bl` (kind "g": constrained generic `id`;
+/// kind "b": the method `"<trait> <ctor> <method>"` of a parameterized impl). The template name is length-prefixed
+/// and the binding printed last, so `xae-t21n-spec-parse` recovers all three.
+pub fn xae_t21n_spec_name(kind: String, id: String, bl: Val) -> String {
+    concat(xae_t21n_spec_pfx(), kind, ":", id.len().to_string(), ":", id, ":", xae_format_sexp(bl))
+}
+
+/// Parses a specialization name into `#(kind id binding)`.
+pub fn xae_t21n_spec_parse(s: String) -> Val {
+    let p = xae_t21n_spec_pfx().len();
+    let c = string_find(s, ":", al_wrap((p + 2)));
+    let n = ((&s[al_wrap((p + 2))..c] /* approximate: byte-string sub, panics off a UTF-8 boundary */) as i64);
+    let b = al_wrap((al_wrap((c + 1)) + n));
+    vec![
+        (&s[p..al_wrap((p + 1))] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+        (&s[al_wrap((c + 1))..b] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+        head(parse_lisp((&s[al_wrap((b + 1))..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)))
+    ]
+}
+
+/// Collects into set `acc` every specialization name referenced in the work list `stk` of form trees.
+pub fn xae_t21n_scan(stk: Val, acc: Val) -> Val {
+    if stk.is_none() {
+        acc
+    } else {
+        let x = head(stk);
+        let rem = tail(stk);
+        if pairp(x) {
+            xae_t21n_scan(cons(head(x), cons(tail(x), rem)), acc)
+        } else if (symbolp(x) &&
+            (!x.is_none()) &&
+            al_truthy(&(xae_str_pfx_p(x.to_string(), xae_t21n_spec_pfx())))) {
+            xae_t21n_scan(rem, map_put(acc, x.to_string(), true))
+        } else {
+            xae_t21n_scan(rem, acc)
+        }
+    }
+}
+
+/// Names of `ks` not yet in `done`.
+pub fn xae_t21n_new_keys(ks: Val, done: Val, acc: Val) -> Val {
+    if (!pairp(ks)) {
+        reverse(acc)
+    } else if done.contains_key(head(ks)) {
+        xae_t21n_new_keys(tail(ks), done, acc)
+    } else {
+        xae_t21n_new_keys(tail(ks), done, cons(head(ks), acc))
+    }
+}
+
+/// Generates, round by round, every specialization reachable from the names in set `todo`; a chain deeper than the
+/// compiler's monomorphization cap (16) fails with its diagnostic.
+pub fn xae_t21n_specs(todo: Val, d: i64, cx: Val, done: Val, acc: Val) -> Val {
+    let ks = xae_t21n_new_keys(map_keys(todo), done, None);
+    if (!pairp(ks)) {
+        reverse(acc)
+    } else if (d > 16) {
+        xae_raise(concat("Type error: trait specialization depth exceeded while instantiating ", al_at(xae_t21n_spec_parse(head(ks)), 1)))
+    } else {
+        let defs = xae_t21n_gen_all(ks, cx, None);
+        xae_t21n_specs(xae_t21n_scan(defs, HashMap::new()), al_wrap((d + 1)), cx, xae_t21n_name_set(ks, done), append(reverse(defs), acc))
+    }
+}
+
+/// Generates the specialization definitions named by `ks`.
+pub fn xae_t21n_gen_all(ks: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(ks)) {
+        reverse(acc)
+    } else {
+        xae_t21n_gen_all(tail(ks), cx, cons(xae_t21n_gen(head(ks), cx), acc))
+    }
+}
+
+/// Binding map of type-parameter names `tps` to the types of `bl`.
+pub fn xae_t21n_zip(tps: Val, bl: Val, acc: Val) -> Val {
+    if ((!pairp(tps)) || (!pairp(bl))) {
+        acc
+    } else {
+        xae_t21n_zip(tail(tps), tail(bl), map_put(acc, string_downcase(head(tps).to_string()), head(bl)))
+    }
+}
+
+/// Type-parameter and effect-parameter names of a generic header's parameter list (constraints and `:where` dropped).
+pub fn xae_t21n_hdr_tps(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else if (symbolp(head(xs)) &&
+        (!head(xs).is_none()) &&
+        (string_downcase(head(xs).to_string()) == ":where")) {
+        reverse(acc)
+    } else if (symbolp(head(xs)) && (!head(xs).is_none())) {
+        xae_t21n_hdr_tps(tail(xs), cons(head(xs), acc))
+    } else if (pairp(head(xs)) && symbolp(head(head(xs))) && (!head(head(xs)).is_none())) {
+        xae_t21n_hdr_tps(tail(xs), cons(head(head(xs)), acc))
+    } else {
+        xae_t21n_hdr_tps(tail(xs), acc)
+    }
+}
+
+/// Splits `"<trait> <ctor> <method>"` at its spaces.
+pub fn xae_t21n_split3(s: String) -> Val {
+    let i = string_find(s, " ", 0);
+    let j = string_find(s, " ", al_wrap((i + 1)));
+    vec![
+        (&s[0..i] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+        (&s[al_wrap((i + 1))..j] /* approximate: byte-string sub, panics off a UTF-8 boundary */),
+        (&s[al_wrap((j + 1))..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+    ]
+}
+
+/// Builds one specialization `(def (name tp ...) params ... body)` whose body is rewritten at its type binding.
+pub fn xae_t21n_gen(name: String, cx: Val) -> Val {
+    let pr = xae_t21n_spec_parse(name);
+    let bl = al_at(pr, 2);
+    if (al_at(pr, 0) == "g") {
+        let sig = (al_at(cx, 2)).get(al_at(pr, 1));
+        let f = al_at(sig, 5);
+        xae_t21n_spec_def(string_to_symbol(name), xae_t21n_hdr_tps(tail(head(tail(f))), None), f, vec![
+            al_at(cx, 0),
+            al_at(cx, 1),
+            al_at(cx, 2),
+            al_at(cx, 3),
+            xae_t21n_zip(al_at(sig, 1), bl, HashMap::new()),
+            HashMap::new()
+        ])
+    } else {
+        let ps = xae_t21n_split3(al_at(pr, 1));
+        let bi = (al_at(cx, 3)).get(concat(head(ps), "|", head(tail(ps))));
+        xae_t21n_spec_def(string_to_symbol(name), xae_t21n_syms(al_at(bi, 0), None), xae_t21n_bdef(bi, head(ps), nth(2, ps), cx), vec![
+            al_at(cx, 0),
+            al_at(cx, 1),
+            al_at(cx, 2),
+            al_at(cx, 3),
+            xae_t21n_zip(al_at(bi, 0), bl, HashMap::new()),
+            HashMap::new()
+        ])
+    }
+}
+
+/// Symbols of a list of names.
+pub fn xae_t21n_syms(xs: Val, acc: Val) -> Val {
+    if (!pairp(xs)) {
+        reverse(acc)
+    } else {
+        xae_t21n_syms(tail(xs), cons(string_to_symbol(head(xs)), acc))
+    }
+}
+
+/// Renames template definition `f` to `nm` (generic over `tps`) after rewriting its body under `cx`.
+pub fn xae_t21n_spec_def(nm: Val, tps: Val, f: Val, cx: Val) -> Val {
+    let g = xae_t21n_def(f, cx);
+    cons(sym("def"), cons((if pairp(tps) { cons(nm, tps) } else { nm }), tail(tail(g))))
+}
+
+/// Pre-stamps, for each top-level concrete impl of a single-parameter trait at a newtype, the body of every default
+/// method the impl inherits, keyed `trait|type|method` (the runtime builds that default with this body).
+pub fn xae_t21n_dflts(forms: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(forms)) {
+        acc
+    } else {
+        let f = xae_unwrap_mod_top(head(forms));
+        let args = (if pairp(f) { tail(f) } else { None });
+        let hdr = if ((xae_top_head(f) == "impl") && pairp(args) && (!al_truthy(&(xae_t15_impl_par_form_p(args))))) {
+            head(args)
+        } else {
+            None
+        };
+        let tnm = if (pairp(hdr) && symbolp(head(hdr)) && (!head(hdr).is_none())) {
+            string_downcase(head(hdr).to_string())
+        } else {
+            ""
+        };
+        let tg = if (pairp(hdr) && pairp(tail(hdr)) && tail(tail(hdr)).is_none()) {
+            head(tail(hdr))
+        } else {
+            None
+        };
+        let tr = (if (tnm == "") { None } else { (al_at(al_at(cx, 0), 1)).get(tnm) });
+        xae_t21n_dflts(tail(forms), cx, if ((!tr.is_none()) &&
+                symbolp(tg) &&
+                (!tg.is_none()) &&
+                (al_at(cx, 1)).contains_key(string_downcase(tg.to_string())) &&
+                pairp(al_at(tr, 1)) &&
+                (tail(al_at(tr, 1))).is_none()) {
+            xae_t21n_dflt_ms(al_at(tr, 4), tnm, string_downcase((head(al_at(tr, 1))).to_string()), xae_t21n_norm(tg), tail(args), cx, acc)
+        } else {
+            acc
+        })
+    }
+}
+
+/// Pre-stamps the inherited defaults among `ds` (raw trait default forms) of one newtype impl with items `items`.
+pub fn xae_t21n_dflt_ms(ds: Val, tnm: String, tp: String, tg: Val, items: Val, cx: Val, acc: Val) -> Val {
+    if (!pairp(ds)) {
+        acc
+    } else {
+        let d = head(ds);
+        let m = if (pairp(tail(d)) && symbolp(head(tail(d))) && (!head(tail(d)).is_none())) {
+            string_downcase(head(tail(d)).to_string())
+        } else {
+            ""
+        };
+        xae_t21n_dflt_ms(tail(ds), tnm, tp, tg, items, cx, if ((m == "") || (!(xae_t21n_item_def(items, m)).is_none()) || (!pairp(tail(tail(d))))) {
+            acc
+        } else {
+            {
+                let cx2 = vec![
+                    al_at(cx, 0),
+                    al_at(cx, 1),
+                    al_at(cx, 2),
+                    al_at(cx, 3),
+                    map_put(HashMap::new(), tp, tg),
+                    HashMap::new()
+                ];
+                let after = tail(tail(tail(d)));
+                let tail_2 = (if (pairp(after) && pairp(tail(after))) { tail(tail(after)) } else { None });
+                let rest = if (pairp(tail_2) && al_truthy(&(xae_trait_cap_form_p(head(tail_2))))) {
+                    tail(tail_2)
+                } else {
+                    tail_2
+                };
+                let (_ctrs, body) = xae_trait_split_ctrs(rest, None);
+                map_put(acc, concat(tnm, "|", tg.to_string(), "|", m), xae_t21n_exs(body, xae_t21n_param_env(nth(2, d), HashMap::new(), cx2), cx2, None))
+            }
+        })
+    }
+}
+
+/// Default method clause an impl inherits: `xae-trait-default-form`, with the body pre-stamped by T21A.6 when the impl
+/// target is a newtype, so trait calls inside the inherited body resolve at the newtype as compiled code does.
+pub fn xae_t21n_default_form(rec: Val, tp: String, tysym: Val, tname: String, ty: String, smap: Val) -> Val {
+    let sb = al_map_get_or(al_map_get_or(smap, sym("__t21n_dflt"), HashMap::new()), concat(tname, "|", ty, "|", al_at(rec, 0)), None);
+    if sb.is_none() {
+        xae_trait_default_form(rec, tp, tysym)
+    } else {
+        append(
+            vec![
+                sym("def"),
+                string_to_symbol(al_at(rec, 0)),
+                xae_subst_param_types(al_at(rec, 1), tp, tysym, None),
+                sym("->"),
+                xae_subst_tparam(al_at(rec, 2), tp, tysym)
+            ],
+            append(al_at(al_at(rec, 7), 0), sb)
+        )
+    }
+}
+
+/// Impl key carried by a `pack-dyn` operand list's unforgeable third marker (a key-marker symbol, or the marker list
+/// `(key-marker spec ...)` of xae-t21n-pack), or "" when it has none.
+pub fn xae_t21n_pack_okey(args: Val) -> String {
+    if (pairp(args) &&
+        pairp(tail(args)) &&
+        pairp(tail(tail(args))) &&
+        tail(tail(tail(args))).is_none()) {
+        let m = head(tail(tail(args)));
+        if al_truthy(&(xae_t21n_key_sym_p(m))) {
+            let s = m.to_string();
+            (&s[xae_t21n_key_pfx().len()..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else if (pairp(m) &&
+            al_truthy(&(xae_t21n_key_sym_p(head(m)))) &&
+            al_truthy(&(xae_t21n_spec_syms_p(tail(m))))) {
+            let s = head(m).to_string();
+            (&s[xae_t21n_key_pfx().len()..s.len()] /* approximate: byte-string sub, panics off a UTF-8 boundary */)
+        } else {
+            ""
+        }
+    } else {
+        ""
+    }
+}
+
+/// True for an unforgeable `pack-dyn` impl-key marker symbol.
+pub fn xae_t21n_key_sym_p(x: Val) -> bool {
+    if symbolp(x) {
+        (if (!x.is_none()) { xae_str_pfx_p(x.to_string(), xae_t21n_key_pfx()) } else { None })
+    } else {
+        None
+    }
+}
+
+/// True when `xs` is a non-empty proper list of unforgeable specialization symbols.
+pub fn xae_t21n_spec_syms_p(xs: Val) -> bool {
+    if xs.is_none() {
+        None
+    } else if (!pairp(xs)) {
+        None
+    } else if (!(symbolp(head(xs)) &&
+        (!head(xs).is_none()) &&
+        al_truthy(&(xae_str_pfx_p(head(xs).to_string(), xae_t21n_spec_pfx()))))) {
+        None
+    } else if tail(xs).is_none() {
+        true
+    } else {
+        xae_t21n_spec_syms_p(tail(xs))
+    }
+}
+
+/// Specialization symbols of a `pack-dyn` operand list's marker list (xae-t21n-pack), or nil for any other operand list.
+pub fn xae_t21n_pack_ospecs(args: Val) -> Val {
+    if (xae_t21n_pack_okey(args) == "") {
+        None
+    } else {
+        let m = head(tail(tail(args)));
+        if pairp(m) {
+            tail(m)
+        } else {
+            None
+        }
+    }
+}
+
+/// The specialization among `specs` of method `mnm` of trait `otr`'s parameterized impl under impl key `key` (the
+/// method a vtable slot calls), or nil.
+pub fn xae_t21n_pack_slot_fn(specs: Val, otr: String, key: String, mnm: String) -> Val {
+    if (!pairp(specs)) {
+        None
+    } else if al_truthy(&({
+        let pr = xae_t21n_spec_parse(head(specs).to_string());
+        ((al_at(pr, 0) == "b") && (al_at(pr, 1) == concat(otr, " ", key, " ", mnm)))
+    })) {
+        head(specs)
+    } else {
+        xae_t21n_pack_slot_fn(tail(specs), otr, key, mnm)
     }
 }
 

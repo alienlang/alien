@@ -2072,6 +2072,7 @@ def xae_eval_program(forms0, genv):
         if (al_truthy(hasm) or (al_len(privmap) > 0))
         else True
     )
+    _tpd = xae_chk_top_progn_decls(stripped, xae_top_def_names(stripped, {}))
     expanded_pre = (
         xae_mod_enforce_privs_loop(stripped, privmap, True, authcounts2, None)
         if (al_truthy(hasm) or (al_len(privmap) > 0))
@@ -2086,8 +2087,12 @@ def xae_eval_program(forms0, genv):
     _t12 = xae_t12_static_program(expanded, smap1, privmap)
     expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1)
     smap1d = xae_xat_prescan_defs(expanded_t15, smap1)
-    g1 = xae_genv_with_structs(genv, smap1d)
-    eval_forms = (xae_t12e_wr_program(expanded_t15, smap1) if al_truthy(xae_genv_ctr(genv)) else expanded_t15)
+    ntr = xae_t21n_rewrite(expanded_t15, smap1)
+    g1 = xae_genv_with_structs(
+        genv,
+        (smap1d if (al_at(ntr, 1) is None) else map_put(smap1d, sym("__t21n_dflt"), al_at(ntr, 1)))
+    )
+    eval_forms = (xae_t12e_wr_program(al_at(ntr, 0), smap1) if al_truthy(xae_genv_ctr(genv)) else al_at(ntr, 0))
     g2 = (
         map_put(g1, 17, (
             sym("plain-maps")

@@ -1756,7 +1756,7 @@ xae_mod_rw_expr(Expr, Lex, Env) ->
                             false -> case (Hn =:= "module") of
                                 true -> xae_raise("Module error: module must be at top level");
                                 false -> case (Hn =:= "import") of
-                                    true -> xae_raise("Module error: import must be at top level");
+                                    true -> xae_raise("Module error: (import ...) is only allowed at top level or inside (module ...)");
                                     false -> case (((Hn =:= "let") orelse (Hn =:= "par-let") orelse (Hn =:= "let*")) andalso
                                         (is_list(Args) andalso Args =/= []) andalso
                                         al_truthy(xae_mod_bnds_pair_list_p(al_car(Args)))) of
