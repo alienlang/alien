@@ -3824,7 +3824,7 @@ template <typename M = AlVal>
     }
   }
   if (false) {
-    const auto c2 = al_if((ms_left(dl) <= int64_t{0}), [&]() { return nullptr; }, [&]() { return tls::acr_tls_write(c, wire); });
+    const auto c2 = tls::acr_tls_write_deadline(c, wire, dl);
     if (al_is_null(c2)) {
       return write_fail(src, dl);
     } else {
@@ -4154,8 +4154,8 @@ template <typename M = AlVal>
 }
 
 /// http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
-/// "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
-/// writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+/// "https"): every dial, checkout, read, plaintext write slice and TLS write batch stops at o's deadline-ns (only the
+/// TLS handshake connector is bounded by min(remaining, 15 s)), 101 is refused, and the raw header list is returned.
 /// With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
 // effects: (!io !fs-ro !actors !try)
 [[nodiscard]] res::Result<HttpPoolRespEx, HttpPoolErr> http_pool_request_pinned_ex(HttpPool pool, std::string scheme, HttpPoolDial d, int64_t port, std::string method, std::string path, std::unordered_map<std::string, std::string> headers, std::string body, HttpPoolReqOpts o) {

@@ -521,7 +521,7 @@ pub fn xca_step_mul(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         None
     };
-    let div = (al_eq(op, sym("sdiv")) || al_eq(op, sym("udiv")));
+    let div = (al_eq(op, sym("sdiv")) || (al_eq(op, sym("udiv")) || al_eq(op, sym("udiv32"))));
     let vsh = (
         al_eq(op, sym("lslv")) ||
         (
@@ -535,7 +535,9 @@ pub fn xca_step_mul(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
     } else {
         None
     };
-    let r = (if al_eq(op, sym("mul")) { (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) }) } else { (if al_eq(op, sym("madd")) { xct_addsub(acc, xct_mul(a, b), None) } else { (if al_eq(op, sym("msub")) { xct_addsub(acc, xct_mul(a, b), true) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_known_p(b)))) { xca_vshift_k(op, a, (xct_ko(b) & (if al_eq(op, sym("rorv32")) { 31 } else { 63 }))) } else { (if (al_eq(op, sym("rorv32")) || al_truthy(&(xav_str_starts_with_p(op.to_string(), "crc32c")))) { xct_zext(xct_data(vec![a, b]), 32) } else { xct_data(vec![a, b]) }) }) }) }) });
+    let r = (if al_eq(op, sym("mul")) { (if (al_truthy(&(xct_known_p(b))) && (xct_ko(b) == 8)) { xct_shl_k(a, 3) } else { (if (al_truthy(&(xct_known_p(a))) && (xct_ko(a) == 8)) { xct_shl_k(b, 3) } else { xct_mul(a, b) }) }) } else { (if al_eq(op, sym("madd")) { xct_addsub(acc, xct_mul(a, b), None) } else { (if al_eq(op, sym("msub")) { xct_addsub(acc, xct_mul(a, b), true) } else { (if (al_truthy(&(vsh)) && al_truthy(&(xct_known_p(b)))) { xca_vshift_k(op, a, (xct_ko(b) & (if al_eq(op, sym("rorv32")) { 31 } else { 63 }))) } else { (if (al_eq(op, sym("udiv32")) ||
+        al_eq(op, sym("rorv32")) ||
+        al_truthy(&(xav_str_starts_with_p(op.to_string(), "crc32c")))) { xct_zext(xct_data(vec![a, b]), 32) } else { xct_data(vec![a, b]) }) }) }) }) });
     let nvn = xcb_fresh(idx);
     let st1 = xca_wz(st, d, r, nvn);
     let st2 = if ((!ftag.is_none()) && (!(d == 31))) {
@@ -1384,7 +1386,7 @@ pub fn xca_addi_op_p(op: Val) -> bool {
 /// Multiply/divide/variable-shift/CRC mnemonics handled by xca-step-mul.
 pub fn xca_mul_op_p(op: Val) -> bool {
     let __xar_case_k = op;
-    if __xar_case_k == sym("mul") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") {
+    if __xar_case_k == sym("mul") || __xar_case_k == sym("madd") || __xar_case_k == sym("msub") || __xar_case_k == sym("smulh") || __xar_case_k == sym("umulh") || __xar_case_k == sym("sdiv") || __xar_case_k == sym("udiv") || __xar_case_k == sym("udiv32") || __xar_case_k == sym("lslv") || __xar_case_k == sym("lsrv") || __xar_case_k == sym("asrv") || __xar_case_k == sym("rorv") || __xar_case_k == sym("rorv32") || __xar_case_k == sym("crc32cb") || __xar_case_k == sym("crc32ch") || __xar_case_k == sym("crc32cw") || __xar_case_k == sym("crc32cx") {
         true
     } else {
         None

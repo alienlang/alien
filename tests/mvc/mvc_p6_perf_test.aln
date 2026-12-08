@@ -255,6 +255,52 @@
                                          (equal (bytes-concat (html/safehtml-chunks-list d40)) b40)
                                          (equal b40 (cat "<div>" big40 big40 "</div>")))))))
 
+;; Build a binary DAG of d nested DxFrames where each level repeats its child twice (2^d total steps).
+(def- dx-dag-frame ((d i64) (leaf html/DxFrame)) -> html/DxFrame
+  (if (fx<= d 0) leaf (dx-dag-frame (fx- d 1) (html/html-dx-frame #() (vec (html/DxRep (list leaf leaf)))))))
+
+;; Build a d-level nested empty-body repeat direct program wrapped in <div>...</div>.
+(def- dx-dag-prog ((d i64) (h0 str) (inner str)) -> str
+  (if (fx<= d 0) inner (dx-dag-prog (fx- d 1) h0 (cat "[" h0 inner "]"))))
+
+;; Build an int-operand list for a 2-level nested repeat: outer count followed by outer copies of inner count.
+(def- repeat-ints ((outer i64) (inner i64) (acc (list i64))) -> (list i64)
+  (if (fx<= outer 0) acc (repeat-ints (fx- outer 1) inner (cons inner acc))))
+
+;; Build a list of n copies of string s (tail-recursive so large row counts use O(1) stack).
+(def- repeat-str ((n i64) (s str) (acc (list str))) -> (list str)
+  (if (fx<= n 0) acc (repeat-str (fx- n 1) s (cons s acc))))
+
+;; A3-M6 regression: empty-body DxRepeat with huge counts (flat single, flat nested, and frame DAG) fails closed within
+;; DX-MAX-STEPS (16,777,216), while a valid 600,000-row document (~6 MB, > 1M steps, < 16 MiB) renders intact.
+(def- test-dx-repeat-step-budget () -> bool
+  (let* ((div-c (html/html-prog-char (html/html-prog-tag-code 'div)))
+         (ul-c (html/html-prog-char (html/html-prog-tag-code 'ul)))
+         (li-c (html/html-prog-char (html/html-prog-tag-code 'li)))
+         (h0 (html/html-prog-char 0))
+         (empty-rep-plan (html/html-dx-compile-flat (cat "o" div-c "[" h0 "]" "c")))
+         (nested-rep-plan (html/html-dx-compile-flat (cat "o" div-c "[" h0 "[" h0 "]" "]" "c")))
+         (rows-plan (html/html-dx-compile-flat (cat "o" ul-c "[" h0 "o" li-c "t" h0 "c" "]" "c")))
+         (ok-small (html/safehtml-bytes (html/html-dx-exec-compiled empty-rep-plan nil (list 5) nil 256)))
+         (spin-huge (html/safehtml-bytes (html/html-dx-exec-compiled empty-rep-plan nil (list 100000000) nil 256)))
+         (nested-ints (cons 5000 (repeat-ints 5000 5000 nil)))
+         (spin-nested (html/safehtml-bytes (html/html-dx-exec-compiled nested-rep-plan nil nested-ints nil 256)))
+         (dag-prog (cat "o" div-c (dx-dag-prog 25 h0 "") "c"))
+         (dag-frame (dx-dag-frame 25 (html/html-dx-frame #() #())))
+         (spin-dag (html/safehtml-bytes (html/html-dx-render dag-prog dag-frame 256)))
+         (big-doc (html/html-dx-exec-compiled rows-plan (repeat-str 600000 "x" nil) (list 600000) nil 4096))
+         (big-bytes (html/safehtml-bytes big-doc)))
+    (and
+      (chk "a3-m6-empty-repeat-small-ok" (equal ok-small "<div></div>"))
+      (chk "a3-m6-empty-repeat-100m-bounded-empty" (equal spin-huge ""))
+      (chk "a3-m6-nested-empty-repeat-bounded-empty" (equal spin-nested ""))
+      (chk "a3-m6-frame-dag-bounded-empty" (equal spin-dag ""))
+      (chk "a3-m6-valid-600k-rows-intact"
+        (and (fx= (html/safehtml-byte-len big-doc) 6000009)
+             (fx= (len big-bytes) 6000009)
+             (equal (sub big-bytes 0 24) "<ul><li>x</li><li>x</li>")
+             (equal (sub big-bytes 5999994 6000009) "<li>x</li></ul>"))))))
+
 ;; n bytes of clean filler text for chunking checks.
 (def- cb-text ((n i64)) -> str (strbuf-to-str (cb-fill (strbuf-new n) n)))
 
@@ -1340,6 +1386,7 @@
     (test-swar-escaping)
     (test-flat-view-and-chunks)
     (test-lane-d-plans-chunks-escape)
+    (test-dx-repeat-step-budget)
     (test-read-cache-pure)
     (test-h1-reuse-and-headers)
     (test-repo-cache-group-revoke)

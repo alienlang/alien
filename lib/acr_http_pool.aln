@@ -1531,7 +1531,7 @@
     (match src
       ((hp/DlFd fd) (if (write-slices-dl fd wire 0 dl) (hc/read-http-response-ex src "" method dl mh mb) (write-fail src dl)))
       ((hp/DlTls c)
-       (let ((c2 (if (fx<= (ms-left dl) 0) nil (tls/acr-tls-write c wire))))
+       (let ((c2 (tls/acr-tls-write-deadline c wire dl)))
          (if (null c2) (write-fail src dl) (hc/tls-read-http-response-ex c2 "" method dl mh mb))))))
 
   ;; Close the connection of src (TLS close_notify best effort).
@@ -1617,8 +1617,8 @@
           (_ (res/Err (PoolErrClosed)))))))
 
   ;; http-pool-request-pinned with one absolute deadline, a wire head cap and typed errors (HTTP/1.1 schemes "http" and
-  ;; "https"): every dial, checkout, read and plaintext write slice stops at o's deadline-ns (the TLS connector and TLS
-  ;; writes are bounded by the caller's wedged-worker rule), 101 is refused, and the raw header list is returned.
+  ;; "https"): every dial, checkout, read, plaintext write slice and TLS write batch stops at o's deadline-ns (only the
+  ;; TLS handshake connector is bounded by min(remaining, 15 s)), 101 is refused, and the raw header list is returned.
   ;; With no-reuse the connection is fresh and closed after the response. Validation happens before any I/O.
   (def http-pool-request-pinned-ex ((pool HttpPool) (scheme str) (d HttpPoolDial) (port i64) (method str) (path str)
                                     (headers (map str str)) (body str) (o HttpPoolReqOpts))

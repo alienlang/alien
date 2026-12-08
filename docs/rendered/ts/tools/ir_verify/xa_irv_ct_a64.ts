@@ -576,7 +576,7 @@ export function xcaStepMul(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   const a = xcaRz(st, rn);
   const b = xcaRz(st, rm);
   const acc = ((al_eq(op, sym("madd")) || al_eq(op, sym("msub"))) ? xcaRz(st, nth(4n, ins)) : null);
-  const div = (al_eq(op, sym("sdiv")) || al_eq(op, sym("udiv")));
+  const div = (al_eq(op, sym("sdiv")) || (al_eq(op, sym("udiv")) || al_eq(op, sym("udiv32"))));
   const vsh = (
     al_eq(op, sym("lslv")) ||
     (
@@ -586,7 +586,9 @@ export function xcaStepMul(c: XaiCfgMap, st: unknown, ins: unknown, idx: bigint)
   );
   const c1 = ((al_truthy(div) && (al_truthy(xctS(a)) || al_truthy(xctS(b)))) ? xctViol(c, (xcbWhere(c, idx) + ": secret operand to variable-latency " + al_str(op))) : ((al_truthy(vsh) && al_truthy(xctS(b))) ? xctViol(c, (xcbWhere(c, idx) + ": secret variable shift count in " + al_str(op))) : c));
   const ftag = ((al_eq(op, sym("mul")) || al_eq(op, sym("smulh"))) ? xcaMulFixTag(st, rn, a, rm, b) : null);
-  const r = (al_eq(op, sym("mul")) ? ((al_truthy(xctKnownP(b)) && (xctKo(b) === 8n)) ? xctShlK(a, 3n) : ((al_truthy(xctKnownP(a)) && (xctKo(a) === 8n)) ? xctShlK(b, 3n) : xctMul(a, b))) : (al_eq(op, sym("madd")) ? xctAddsub(acc, xctMul(a, b), null) : (al_eq(op, sym("msub")) ? xctAddsub(acc, xctMul(a, b), true) : ((al_truthy(vsh) && al_truthy(xctKnownP(b))) ? xcaVshiftK(op, a, (xctKo(b) & (al_eq(op, sym("rorv32")) ? 31n : 63n))) : ((al_eq(op, sym("rorv32")) || al_truthy(xavStrStartsWithP(al_str(op), "crc32c"))) ? xctZext(xctData([a, b]), 32n) : xctData([a, b]))))));
+  const r = (al_eq(op, sym("mul")) ? ((al_truthy(xctKnownP(b)) && (xctKo(b) === 8n)) ? xctShlK(a, 3n) : ((al_truthy(xctKnownP(a)) && (xctKo(a) === 8n)) ? xctShlK(b, 3n) : xctMul(a, b))) : (al_eq(op, sym("madd")) ? xctAddsub(acc, xctMul(a, b), null) : (al_eq(op, sym("msub")) ? xctAddsub(acc, xctMul(a, b), true) : ((al_truthy(vsh) && al_truthy(xctKnownP(b))) ? xcaVshiftK(op, a, (xctKo(b) & (al_eq(op, sym("rorv32")) ? 31n : 63n))) : ((al_eq(op, sym("udiv32")) ||
+    al_eq(op, sym("rorv32")) ||
+    al_truthy(xavStrStartsWithP(al_str(op), "crc32c"))) ? xctZext(xctData([a, b]), 32n) : xctData([a, b]))))));
   const nvn = xcbFresh(idx);
   const st1 = xcaWz(st, d, r, nvn);
   const st2 = (
@@ -1734,6 +1736,7 @@ export function xcaMulOpP(op: unknown): boolean {
     case sym("umulh"):
     case sym("sdiv"):
     case sym("udiv"):
+    case sym("udiv32"):
     case sym("lslv"):
     case sym("lsrv"):
     case sym("asrv"):

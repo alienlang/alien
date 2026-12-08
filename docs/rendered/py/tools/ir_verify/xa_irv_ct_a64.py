@@ -495,7 +495,7 @@ def xca_step_mul(c: XaiCfgMap, st, ins, idx: int):
     a = xca_rz(st, rn)
     b = xca_rz(st, rm)
     acc = (xca_rz(st, nth(4, ins)) if (al_eq(op, sym("madd")) or al_eq(op, sym("msub"))) else None)
-    div = (al_eq(op, sym("sdiv")) or al_eq(op, sym("udiv")))
+    div = (al_eq(op, sym("sdiv")) or (al_eq(op, sym("udiv")) or al_eq(op, sym("udiv32"))))
     vsh = (
         al_eq(op, sym("lslv")) or
         (
@@ -509,7 +509,9 @@ def xca_step_mul(c: XaiCfgMap, st, ins, idx: int):
         if (al_eq(op, sym("mul")) or al_eq(op, sym("smulh")))
         else None
     )
-    r = ((xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b))) if al_eq(op, sym("mul")) else (xct_addsub(acc, xct_mul(a, b), None) if al_eq(op, sym("madd")) else (xct_addsub(acc, xct_mul(a, b), True) if al_eq(op, sym("msub")) else (xca_vshift_k(op, a, (xct_ko(b) & (31 if al_eq(op, sym("rorv32")) else 63))) if (al_truthy(vsh) and al_truthy(xct_known_p(b))) else (xct_zext(xct_data([a, b]), 32) if (al_eq(op, sym("rorv32")) or al_truthy(xav_str_starts_with_p(str(op), "crc32c"))) else xct_data([a, b]))))))
+    r = ((xct_shl_k(a, 3) if (al_truthy(xct_known_p(b)) and al_num_eq(xct_ko(b), 8)) else (xct_shl_k(b, 3) if (al_truthy(xct_known_p(a)) and al_num_eq(xct_ko(a), 8)) else xct_mul(a, b))) if al_eq(op, sym("mul")) else (xct_addsub(acc, xct_mul(a, b), None) if al_eq(op, sym("madd")) else (xct_addsub(acc, xct_mul(a, b), True) if al_eq(op, sym("msub")) else (xca_vshift_k(op, a, (xct_ko(b) & (31 if al_eq(op, sym("rorv32")) else 63))) if (al_truthy(vsh) and al_truthy(xct_known_p(b))) else (xct_zext(xct_data([a, b]), 32) if (al_eq(op, sym("udiv32")) or
+        al_eq(op, sym("rorv32")) or
+        al_truthy(xav_str_starts_with_p(str(op), "crc32c"))) else xct_data([a, b]))))))
     nvn = xcb_fresh(idx)
     st1 = xca_wz(st, d, r, nvn)
     st2 = (
@@ -1195,7 +1197,7 @@ def xca_addi_op_p(op) -> bool:
 # Multiply/divide/variable-shift/CRC mnemonics handled by xca-step-mul.
 def xca_mul_op_p(op) -> bool:
     __xar_case_k = op
-    if al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("madd")) or al_equal(__xar_case_k, sym("msub")) or al_equal(__xar_case_k, sym("smulh")) or al_equal(__xar_case_k, sym("umulh")) or al_equal(__xar_case_k, sym("sdiv")) or al_equal(__xar_case_k, sym("udiv")) or al_equal(__xar_case_k, sym("lslv")) or al_equal(__xar_case_k, sym("lsrv")) or al_equal(__xar_case_k, sym("asrv")) or al_equal(__xar_case_k, sym("rorv")) or al_equal(__xar_case_k, sym("rorv32")) or al_equal(__xar_case_k, sym("crc32cb")) or al_equal(__xar_case_k, sym("crc32ch")) or al_equal(__xar_case_k, sym("crc32cw")) or al_equal(__xar_case_k, sym("crc32cx")):
+    if al_equal(__xar_case_k, sym("mul")) or al_equal(__xar_case_k, sym("madd")) or al_equal(__xar_case_k, sym("msub")) or al_equal(__xar_case_k, sym("smulh")) or al_equal(__xar_case_k, sym("umulh")) or al_equal(__xar_case_k, sym("sdiv")) or al_equal(__xar_case_k, sym("udiv")) or al_equal(__xar_case_k, sym("udiv32")) or al_equal(__xar_case_k, sym("lslv")) or al_equal(__xar_case_k, sym("lsrv")) or al_equal(__xar_case_k, sym("asrv")) or al_equal(__xar_case_k, sym("rorv")) or al_equal(__xar_case_k, sym("rorv32")) or al_equal(__xar_case_k, sym("crc32cb")) or al_equal(__xar_case_k, sym("crc32ch")) or al_equal(__xar_case_k, sym("crc32cw")) or al_equal(__xar_case_k, sym("crc32cx")):
         return True
     else:
         return None
