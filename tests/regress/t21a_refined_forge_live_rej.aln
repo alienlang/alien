@@ -28,10 +28,12 @@
 ;; widen to `any` (or to a record with an `any` field) or narrow to an inferred length-indexed vector (a bare `vec`
 ;; given another member's element type and length, at any step of the join), a struct pattern nested in another
 ;; pattern is decided like a nested variant pattern, and under `--strict-types` an `any` value never passes a pattern of
-;; a nominal with a declared field. Each case compiles one program with ./build/alien (with `--strict-types` for the
-;; `st_` cases, the R157 and R179 strict tags, every R218 case and every R232 case not over a bare `vec` parameter,
-;; which passed it before) and must fail with the diagnostic named beside it (lib/rational's RatLimits included, which
-;; forged 10^12 before); the accepted cases must build and print their value.
+;; a nominal with a declared field; a 3+ member join with no `any` candidate also bails out on an intermediate `any` so a
+;; later negative-obligation member cannot wash `any` into itself. Each case compiles one program with ./build/alien
+;; (with `--strict-types` for the `st_` cases, the R157 and R179 strict tags, every R218 case, every R232 case not over
+;; a bare `vec` parameter and every R248 case not over an explicit `any` candidate, which passed it before) and must fail
+;; with the diagnostic named beside it (lib/rational's RatLimits included, which forged 10^12 before); the accepted cases
+;; must build and print their value.
 
 ;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
 (def- tf-expect ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
@@ -2277,6 +2279,112 @@
           "(def main () -> i64 (+ (g t) (g nil) (g t)))\n")
         "47"))))
 
+;; The R248 binder cases: a 3+ member typed-match binder join with no `any` candidate bails out when an intermediate
+;; join yields `any`, so a later negative-obligation member cannot wash `any` into itself (`xa-gtyp-join-any-claim`)
+;; across catch-all, `or`-pattern, record-field and `(: v any)` binders.
+(def- tf-r248-cases () -> (list (list str))
+  (let ((uo "(newtype UserId i64)\n(newtype OrderId i64)\n(def- id-i64 ((n i64)) -> i64 n)\n")
+        (tp "(def- take-p ((p (pair (fn ((fn (i64) i64 !pure)) i64) OrderId))) -> i64 (orderid-val (cdr p)))\n")
+        (ep "(pair (fn ((fn (i64) i64)) i64) orderid)")
+        (gp "(or (pair (fn (i64) i64) userid) f64 (pair (fn ((fn (i64) i64)) i64) orderid))"))
+    (list
+      (list "r248_tuple_forge"
+        (cat uo "(def- take-t ((t (tuple (fn ((fn (i64) i64 !pure)) i64) OrderId))) -> i64 (orderid-val (vec-ref t 1)))\n"
+          "(def- forge ((x (or (tuple (fn (i64) i64) UserId) f64 (tuple (fn ((fn (i64) i64 !pure)) i64) OrderId) str))) -> i64 "
+          "(match x ((: s str) 0) (v (take-t v))))\n"
+          "(def main () -> i64 (forge (vec id-i64 (make-userid 42))))\n")
+        (cat "argument to take-t expected (tuple (fn ((fn (i64) i64)) i64) orderid), got "
+          "(or (tuple (fn (i64) i64) userid) f64 (tuple (fn ((fn (i64) i64)) i64) orderid))"))
+      (list "r248_record_forge"
+        (cat uo "(def- take-r ((r (record (:f (fn ((fn (i64) i64 !pure)) i64)) (:o OrderId)))) -> i64 (orderid-val (get r (quote :o))))\n"
+          "(def- forge ((x (or (record (:f (fn (i64) i64)) (:o UserId)) f64 "
+          "(record (:f (fn ((fn (i64) i64 !pure)) i64)) (:o OrderId)) str))) -> i64 (match x ((: s str) 0) (v (take-r v))))\n"
+          "(def main () -> i64 (forge (map (quote :f) id-i64 (quote :o) (make-userid 42))))\n")
+        (cat "argument to take-r expected (record (:f (fn ((fn (i64) i64)) i64)) (:o orderid)), got "
+          "(or (record (:f (fn (i64) i64)) (:o userid)) f64 (record (:f (fn ((fn (i64) i64)) i64)) (:o orderid)))"))
+      (list "r248_pair_port_forge"
+        (cat "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n" uo
+          "(def- take-p ((p (pair (fn (Port) i64) OrderId))) -> i64 (orderid-val (cdr p)))\n"
+          "(def- forge ((x (or (pair (fn (i64) i64) UserId) f64 (pair (fn (Port) i64) OrderId) str))) -> i64 "
+          "(match x ((: s str) 0) (v (take-p v))))\n"
+          "(def main () -> i64 (forge (cons id-i64 (make-userid 42))))\n")
+        "argument to take-p expected (pair (fn (port) i64) orderid), got (or (pair (fn (i64) i64) userid) f64 (pair (fn (port) i64) orderid))")
+      (list "r248_negbox_crash"
+        (cat "(newtype OrderId i64)\n(struct NegBox (f (fn ((fn (i64) i64 !pure)) i64)) (o OrderId))\n"
+          "(def- take-nb ((b NegBox)) -> i64 (orderid-val (negbox-o b)))\n"
+          "(def- forge ((x (or i64 sym NegBox str))) -> i64 (match x ((: s str) 0) (v (take-nb v))))\n"
+          "(def main () -> i64 (forge 42))\n")
+        "argument to take-nb expected struct:negbox, got (or i64 sym struct:negbox)")
+      (list "r248_pid_breach"
+        (cat "(def- id-i64 ((n i64)) -> i64 n)\n"
+          "(def- send-bad ((p (pair (fn ((fn (i64) i64 !pure)) i64) (pid str)))) -> i64 (!actors) (progn (send (cdr p) \"bad\") 1))\n"
+          "(def- forge ((x (or (pair (fn (i64) i64) (pid i64)) f64 (pair (fn ((fn (i64) i64 !pure)) i64) (pid str)) str))) -> i64 (!actors) "
+          "(match x ((: s str) 0) (v (send-bad v))))\n"
+          "(def- mk () -> (pair (fn (i64) i64) (pid i64)) (!actors) (cons id-i64 (self)))\n"
+          "(def main () -> i64 (!actors) (forge (mk)))\n")
+        (cat "argument to send-bad expected (pair (fn ((fn (i64) i64)) i64) (pid str)), got "
+          "(or (pair (fn (i64) i64) (pid i64)) f64 (pair (fn ((fn (i64) i64)) i64) (pid str)))"))
+      (list "r248_vecn_forge"
+        (cat uo "(def- take-vn ((p (pair (fn ((fn (i64) i64 !pure)) i64) (vec OrderId 2)))) -> i64 (orderid-val (vec-ref (cdr p) 0)))\n"
+          "(def- forge ((x (or (pair (fn (i64) i64) (vec UserId 2)) f64 (pair (fn ((fn (i64) i64 !pure)) i64) (vec OrderId 2)) str))) -> i64 "
+          "(match x ((: s str) 0) (v (take-vn v))))\n"
+          "(def main () -> i64 (forge (cons id-i64 (vec (make-userid 42) (make-userid 43)))))\n")
+        (cat "argument to take-vn expected (pair (fn ((fn (i64) i64)) i64) (vec orderid 2)), got "
+          "(or (pair (fn (i64) i64) (vec userid 2)) f64 (pair (fn ((fn (i64) i64)) i64) (vec orderid 2)))"))
+      (list "r248_or_pat_forge"
+        (cat uo tp "(def- forge ((x (or (record (:a (pair (fn (i64) i64) UserId))) (record (:b f64)) "
+          "(record (:c (pair (fn ((fn (i64) i64 !pure)) i64) OrderId))) str))) -> i64 "
+          "(match x ((: s str) 0) ((or (record (:a v)) (record (:b v)) (record (:c v))) (take-p v))))\n"
+          "(def main () -> i64 (forge (map (quote :a) (cons id-i64 (make-userid 42)))))\n")
+        (cat "argument to take-p expected " ep ", got " gp))
+      (list "r248_field_forge"
+        (cat uo tp "(def- forge ((x (or (record (:v (pair (fn (i64) i64) UserId))) (record (:v f64)) "
+          "(record (:v (pair (fn ((fn (i64) i64 !pure)) i64) OrderId))) str))) -> i64 "
+          "(match x ((: s str) 0) ((record (:v v)) (take-p v))))\n"
+          "(def main () -> i64 (forge (map (quote :v) (cons id-i64 (make-userid 42)))))\n")
+        (cat "argument to take-p expected " ep ", got " gp))
+      (list "r248_typat_any_forge"
+        (cat uo tp "(def- forge ((x (or (pair (fn (i64) i64) UserId) f64 (pair (fn ((fn (i64) i64 !pure)) i64) OrderId) str))) -> i64 "
+          "(match x ((: s str) 0) ((: v any) (take-p v))))\n"
+          "(def main () -> i64 (forge (cons id-i64 (make-userid 42))))\n")
+        (cat "argument to take-p expected " ep ", got " gp))
+      (list "r248_nil_negpair"
+        (cat uo tp "(def- forge ((x (or nil (pair (fn (i64) i64) UserId) f64 (pair (fn ((fn (i64) i64 !pure)) i64) OrderId) str))) -> i64 "
+          "(match x ((: s str) 0) (v (if (null v) 0 (take-p v)))))\n"
+          "(def main () -> i64 (forge (cons id-i64 (make-userid 42))))\n")
+        (cat "argument to take-p expected " ep ", got " gp))
+      (list "r248_openrec_negpair"
+        (cat uo tp "(def- forge ((x (or (record (:a OrderId) &open) (pair (fn (i64) i64) UserId) "
+          "(pair (fn ((fn (i64) i64 !pure)) i64) OrderId) str))) -> i64 (match x ((: s str) 0) (v (take-p v))))\n"
+          "(def main () -> i64 (forge (cons id-i64 (make-userid 42))))\n")
+        (cat "argument to take-p expected " ep
+          ", got (or (record (:a orderid) &open) (pair (fn (i64) i64) userid) (pair (fn ((fn (i64) i64)) i64) orderid))")))))
+
+;; The R248 default-mode-only case over an explicit `any` candidate: `xa-mty-join-raw` still runs the full gradual fold
+;; so a later negative-obligation member keeps its `!pure` obligation instead of dropping to `any`.
+(def- tf-r248-dflt-cases () -> (list (list str))
+  (list
+    (list "r248_or_any_pure"
+      (cat "(def- call-it ((x (or (record (:a any)) (record (:b i64)) (record (:c (fn ((fn (i64) i64 !pure)) i64))) str))) "
+        "-> i64 (!io !dyn) (match x ((: s str) 0) ((or (record (:a v)) (record (:b v)) (record (:c v))) "
+        "(funcall v (lambda ((n i64)) (!io) (progn (print n) n))))))\n"
+        "(def- pure-ho ((f (fn (i64) i64 !pure))) -> i64 (funcall f 1))\n"
+        "(def main () -> i64 (!io !dyn) (call-it (map (quote :c) pure-ho)))\n")
+      "function effect !io exceeds expected ()")))
+
+;; The accepted control for R248: a 3-member closed union with a negative-obligation member still narrows cleanly in an
+;; inner match and reads the common field.
+(def- tf-ok-r248-cases () -> (list (list str))
+  (list
+    (list "ok_r248_closed_union"
+      (cat "(newtype OrderId i64)\n(def- pure-ho ((f (fn (i64) i64 !pure))) -> i64 (funcall f 1))\n"
+        "(def- id-i64 ((n i64)) -> i64 n)\n"
+        "(def- ok-fn ((x (or (pair (fn (i64) i64) OrderId) f64 (pair (fn ((fn (i64) i64 !pure)) i64) OrderId) str))) -> i64 "
+        "(match x ((: s str) (len s)) (v (match v ((: _ f64) 10) (p (orderid-val (cdr p)))))))\n"
+        "(def main () -> i64 (+ (ok-fn (cons id-i64 (make-orderid 20))) (ok-fn (cons pure-ho (make-orderid 10))) "
+        "(ok-fn 1.5) (ok-fn \"ab\")))\n")
+      "42")))
+
 ;; Runs every case of `cs` with `--strict-types`, prepending one boolean per case onto `acc` (results in reverse case
 ;; order).
 (def- tf-run-all-st ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
@@ -2299,8 +2407,8 @@
     (let ((c (car cs)))
       (tf-run-all dir (cdr cs) (cons (tf-expect dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
 
-;; Runs the Port and RatLimits cases, then the accepted ones, then the R127, the R133, the R157, the R179, the R218 and
-;; the R232 cases (default, `--strict-types`, accepted); every element of the result is t.
+;; Runs the Port and RatLimits cases, then the accepted ones, then the R127, the R133, the R157, the R179, the R218,
+;; the R232 and the R248 cases (default, `--strict-types`, accepted); every element of the result is t.
 (def main () -> (list bool) (!io !fs !exec !try)
   (let* ((dir (cat "/tmp/alien_t21a_forge_live_" (str (sys-time-ns))))
          (_mk (sys-mkdir dir))
@@ -2333,6 +2441,9 @@
          (ok6 (tf-accept-all dir (tf-ok-r218-cases) st6))
          (rej7 (tf-run-all dir (append (tf-r232-cases) (tf-r232-dflt-cases)) ok6))
          (st7 (tf-run-all-st dir (tf-r232-cases) rej7))
-         (res (reverse (tf-accept-all dir (tf-ok-r232-cases) st7)))
+         (ok7 (tf-accept-all dir (tf-ok-r232-cases) st7))
+         (rej8 (tf-run-all dir (append (tf-r248-cases) (tf-r248-dflt-cases)) ok7))
+         (st8 (tf-run-all-st dir (tf-r248-cases) rej8))
+         (res (reverse (tf-accept-all dir (tf-ok-r248-cases) st8)))
          (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
     res))
