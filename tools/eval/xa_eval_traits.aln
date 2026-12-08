@@ -58,7 +58,7 @@
 
 ;; Concrete type name a value dispatches on: the five primitives plus the declared struct/data type of a tagged
 ;; instance (a BigInt names int). t and nil dispatch as bool (never as sym), matching the typechecker's view of
-;; boolean literals.
+;; boolean literals. A persistent vector names pvec, never vec, since the compiler types it `(pvec T)`.
 (def xae-trait-val-tyname (v smap) -> str
   (cond
     ((null v) "bool")
@@ -70,6 +70,7 @@
     ((xae-raw-struct-p v)
      (let ((iv (xae-raw-struct-inner v)))
        (if (fx>= (len iv) 1) (xae-trait-tag-tyname (at iv 0) smap) (xae-type-name v))))
+    ((and (xae-plain-vec-p v) (pvecp v)) "pvec")
     ((xae-plain-vec-p v)
      (if (fx>= (len v) 1) (xae-trait-tag-tyname (at v 0) smap) (xae-type-name v)))
     (t (xae-type-name v))))
@@ -77,8 +78,9 @@
 ;; Wave-T11 most-specific-impl rule. A value may dispatch to several impl keys; the candidates are listed most
 ;; specific first and the first registered impl wins: an exact i64 or f64 impl beats int, int beats num (a BigInt
 ;; starts at int and falls back to an i64 impl last, whose parameter guard then reports the i64 overflow as before),
-;; nil is a bool before it is the empty list, a cons is a list (only when it is a proper list, see
-;; xae-trait-cand-ok-p) before it is a pair, and a persistent vector is a pvec before it is a vec.
+;; nil is a bool before it is the empty list, and a cons is a list (only when it is a proper list, see
+;; xae-trait-cand-ok-p) before it is a pair. A persistent vector is only a pvec: as in compiled code, an impl over
+;; `(vec a)` never answers it.
 (def xae-trait-val-cands (v smap)
   (cond
     ((null v) (list "bool" "list"))
@@ -88,7 +90,6 @@
     ((stringp v) (list "str"))
     ((symbolp v) (list "sym"))
     ((pairp v) (list "list" "pair"))
-    ((pvecp v) (list "pvec" (xae-trait-val-tyname v smap)))
     (t (list (xae-trait-val-tyname v smap)))))
 
 ;; Whether candidate key `c` really applies to the value: the list key takes nil and a cons whose cdr is nil or another

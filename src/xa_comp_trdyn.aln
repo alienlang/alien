@@ -654,7 +654,11 @@
 ;; Builds (once per unit and nominal) and rewrites the thunk of one slot: a private `def-` taking the dyn value and
 ;; the method's other parameters, declaring only the method's own effects under the receiver's impl, and calling the
 ;; receiver's impl through a `__xa_dynself` read of slot 1. A receiver the naming contract cannot spell (`xa-tr-ty-comp`
-;; nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. Returns `(name . state)`.
+;; nil) is refused with `xa-tr-rw-bmethod`'s diagnostic instead of reaching the name encoder. `dth:<name>` records the
+;; canonical key (`xa-tr-ty-key`) of the receiver the thunk was built for: two receivers whose components meet (a `_`
+;; join, or a printed-form argument against a type name) would otherwise share one thunk, which calls the first
+;; receiver's impl on the second one's value, so a different key fails closed as in `xa-tr-enqueue`. Returns
+;; `(name . state)`.
 (def xa-trdyn-thunk (ent c dt nm binds ctx st)
   (let* ((comp (xa-trmp-tuple-comp (list c) nil))
          (_c (if (null comp)
@@ -662,23 +666,29 @@
                  (cat " cannot instantiate trait " (xa-tr-trait-disp (car ent) ctx)))))
                t))
          (name (xa-trdyn-thunk-name nm (car ent) comp (nth 0 (cdr ent))))
-         (key (cat "dth:" name)))
-    (if (xa-sb-has-p key (nth 0 st))
-      (cons name st)
-      (let* ((trec (xa-trmp-trec (car ent) ctx))
-             (sigma (xa-tref-mk-sigma (xa-tref-trec-eps trec) (xa-tref-inst-effs (car ent) (list c) ctx 0) nil))
-             (fty (xa-trdyn-method-fty ent dt binds ctx sigma))
-             (ps (xa-trdyn-thunk-ps (cdr (nth 1 fty)) 1 nil))
-             (recv (list '__xa_uniq nil (list '__xa_b_vec-ref '__xa_dyn_d 1) nil (list 'quote (list '__xa_dynself (xa-trdyn-unmark c) dt c))))
-             (body (cons (sym (nth 1 (cdr ent))) (cons recv (xa-tr-binder-syms ps nil))))
-             (eff (nth 3 fty))
-             (tail (if (xa-tref-pure-sym-p eff) (list body) (list eff body)))
-             (f (cons 'defun-local (cons (sym name) (cons (cons (list '__xa_dyn_d dt) ps) (cons '-> (cons (nth 2 fty) tail))))))
-             (r (xa-tr-rw-def f (xa-parse-fn-hdr (sym name) "Function error") ctx st))
-             (s0 (nth 0 (nth 1 r)))
-             (old (xa-avl-get " ?dynths" s0)))
-        (cons name (list (xa-avl-put " ?dynths" (cons (nth 0 r) (if (null old) nil (cdr old))) (xa-avl-put key t s0))
-                     (nth 1 (nth 1 r)) (nth 2 (nth 1 r))))))))
+         (key (cat "dth:" name))
+         (okey (xa-tr-ty-key c))
+         (prev (xa-avl-get key (nth 0 st))))
+    (cond
+      ((and (not (null prev)) (equal (cdr prev) okey)) (cons name st))
+      ((not (null prev))
+       (error (cat "Impl error: pack-dyn receivers " (cat (cdr prev) (cat " and " (cat okey (cat " both generate "
+         (cat name "; rename one so the generated names stay distinct"))))))))
+      (t
+       (let* ((trec (xa-trmp-trec (car ent) ctx))
+              (sigma (xa-tref-mk-sigma (xa-tref-trec-eps trec) (xa-tref-inst-effs (car ent) (list c) ctx 0) nil))
+              (fty (xa-trdyn-method-fty ent dt binds ctx sigma))
+              (ps (xa-trdyn-thunk-ps (cdr (nth 1 fty)) 1 nil))
+              (recv (list '__xa_uniq nil (list '__xa_b_vec-ref '__xa_dyn_d 1) nil (list 'quote (list '__xa_dynself (xa-trdyn-unmark c) dt c))))
+              (body (cons (sym (nth 1 (cdr ent))) (cons recv (xa-tr-binder-syms ps nil))))
+              (eff (nth 3 fty))
+              (tail (if (xa-tref-pure-sym-p eff) (list body) (list eff body)))
+              (f (cons 'defun-local (cons (sym name) (cons (cons (list '__xa_dyn_d dt) ps) (cons '-> (cons (nth 2 fty) tail))))))
+              (r (xa-tr-rw-def f (xa-parse-fn-hdr (sym name) "Function error") ctx st))
+              (s0 (nth 0 (nth 1 r)))
+              (old (xa-avl-get " ?dynths" s0)))
+         (cons name (list (xa-avl-put " ?dynths" (cons (nth 0 r) (if (null old) nil (cdr old))) (xa-avl-put key okey s0))
+                      (nth 1 (nth 1 r)) (nth 2 (nth 1 r)))))))))
 
 ;; Thunks of every slot-order method, returning `(names . state)`.
 (def xa-trdyn-thunks (order c dt nm binds ctx st acc)
