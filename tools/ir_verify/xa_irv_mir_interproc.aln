@@ -362,9 +362,10 @@
 
 ;; Summarize block `[idx, end)` for conservative live-on-entry GPR reads (mask 53199: every GPR but rsp/rbp/r12/r13):
 ;; `(values use-mask def-mask user-callees)` where each user callee is `(tgt . avail)`, `avail` the registers the
-;; block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, partial and implicit
-;; writes never do); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue callee-save
-;; restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
+;; block has not yet defined at the transfer. Only full writes define a register (cmov, setcc, bsf/bsr, partial and
+;; implicit writes never do), and so do the two pairs that never read their destination: setcc + movzx and bsf/bsr +
+;; cmove (xav-amir-bsx-cmove-p); a frame spill feeding a trap-only leaf successor (`trap-succ`) or a pure ISR prologue
+;; callee-save restored only in epilogue tails is no use. A multi-value count store `(71 216 r)` or `(150 216 K)` uses the
 ;; rdx/rcx/r8 registers its count returns (all three when the count is not an adjacent constant), since a caller reads
 ;; them as values after the call.
 (def- xav-amir-blk-arg-sum ((imap xai-inst-vec) (idx i64) (end i64) (l2b xai-str-int-map) (is-jtbl bool)
@@ -409,6 +410,14 @@
          (if (and (fx< (fx+ idx 1) end) (xav-amir-setcc-zext-p (at imap (fx+ idx 1)) ins))
            (xav-amir-blk-arg-sum imap (fx+ idx 2) end l2b is-jtbl trap-succ entry-p used
              (fxor defd (fxand (xav-bitm (xav-i2 ins)) 53199)) callees)
+           (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p used defd callees avail)))
+        ;; `bsf`/`bsr d, s` + `cmove d, t` (xav-amir-bsx-cmove-p) reads `s` and `t` and fully defines `d`, so a clz/ctz
+        ;; destination is no live-on-entry read (of the closure environment r10 or an argument register, say).
+        ((78 139)
+         (if (and (fx< (fx+ idx 1) end) (xav-amir-bsx-cmove-p (at imap (fx+ idx 1)) ins))
+           (let ((rm (fxor (xav-bitm (xav-i2 ins)) (xav-bitm (nth 3 (at imap (fx+ idx 1)))))))
+             (xav-amir-blk-arg-sum imap (fx+ idx 2) end l2b is-jtbl trap-succ entry-p (fxor used (fxand rm avail))
+               (fxor defd (fxand (xav-bitm (xav-i1 ins)) 53199)) callees))
            (xav-amir-blk-arg-plain imap ins op idx end l2b is-jtbl trap-succ entry-p used defd callees avail)))
         (3
          (if (and (equal (xav-i1 ins) 5)
