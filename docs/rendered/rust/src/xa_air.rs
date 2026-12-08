@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 235 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 255 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -2735,6 +2735,238 @@ pub fn xa_air_v_call_op_p(opstr: Val) -> Val {
         (opstr == "call") ||
         ((opstr == "call.u") || ((opstr == "tailcall") || (opstr == "tailcall.u")))
     )
+}
+
+/// Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+/// packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+pub fn xa_air_v_eff_dep(opstr: Val, args: Val, fn_map: Val) -> Val {
+    let clo = (opstr == "h.clo.new");
+    let cn = if (al_truthy(&(clo)) || al_truthy(&(xa_air_v_call_op_p(opstr)))) {
+        xa_air_v_callee_name(args)
+    } else {
+        None
+    };
+    if (stringp(cn) &&
+        (!(al_truthy(&(clo)) && al_truthy(&(xa_air_v_dyn_thunk_p(cn))))) &&
+        (!(if al_truthy(&(clo)) { xa_air_v_clo_local(cn, fn_map) } else { xa_sb_get_val(cn, fn_map) }).is_none())) {
+        cn
+    } else {
+        None
+    }
+}
+
+/// True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+/// backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+/// map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+pub fn xa_air_v_clo_builtin_name_p(name: Val) -> Val {
+    al_or(string_eq_at(name, 0, "__xa_b_"), || string_eq_at(name, 0, "__acr_b_"))
+}
+
+/// Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+/// closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+pub fn xa_air_v_clo_local(name: Val, fn_map: Val) -> Val {
+    if (stringp(name) && (!al_truthy(&(xa_air_v_clo_builtin_name_p(name))))) {
+        xa_sb_get_val(name, fn_map)
+    } else {
+        None
+    }
+}
+
+/// Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+/// function nor a builtin closure, or nil.
+pub fn xa_air_v_clo_ext(name: Val, fn_map: Val) -> Val {
+    if (stringp(name) &&
+        (!al_truthy(&(xa_air_v_clo_builtin_name_p(name)))) &&
+        (xa_sb_get_val(name, fn_map)).is_none()) {
+        xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
+    } else {
+        None
+    }
+}
+
+/// True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+/// and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+pub fn xa_air_v_dyn_thunk_p(nm: Val) -> Val {
+    (
+        stringp(nm) &&
+        (
+            (nm.len() > 10) &&
+            ((&nm[0..10] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "__xat_dyn_")
+        )
+    )
+}
+
+/// True for a capability mask, a fixnum in 0..1023.
+pub fn xa_air_v_cap_mask_p(m: Val) -> Val {
+    (numberp(m) && ((m >= 0) && (m <= 1023)))
+}
+
+/// Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+/// copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+pub fn xa_air_v_clo_decl_mask(opstr: Val, args: Val, fn_map: Val) -> Val {
+    let dep = (if (opstr == "h.clo.new") { xa_air_v_eff_dep(opstr, args, fn_map) } else { None });
+    let d = (if dep.is_none() { None } else { xa_air_fn_caps(xa_sb_get_val(dep, fn_map)) });
+    if al_truthy(&(xa_air_v_cap_mask_p(d))) {
+        d
+    } else {
+        0
+    }
+}
+
+/// Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+/// masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+/// Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+pub fn xa_air_v_attr_allowed(opstr: Val, args: Val, fn_caps: Val, fn_map: Val) -> Val {
+    if ((opstr == "h.clo.new") &&
+        al_truthy(&(xa_air_v_cap_mask_p(fn_caps))) &&
+        (!(xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map)).is_none())) {
+        (fn_caps | xa_air_v_clo_decl_mask(opstr, args, fn_map))
+    } else {
+        fn_caps
+    }
+}
+
+/// Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+pub fn xa_air_v_cap_minus(req: Val, allowed: Val) -> Val {
+    al_wrap((req - (req & (if ((allowed & 4) == 0) { allowed } else { (allowed | 2) }))))
+}
+
+/// The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+/// (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+pub fn xa_air_v_attach_eff_caps(funcs: Val, fn_map: Val, priv_p: Val) -> Val {
+    if al_truthy(&(priv_p)) {
+        fn_map
+    } else {
+        map_put(fn_map, sym("xa-verify-eff-caps"), xa_air_v_eff_caps_map(funcs, fn_map))
+    }
+}
+
+/// Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+pub fn xa_air_v_req_mask(req: Val, acc: Val) -> Val {
+    if req.is_none() {
+        acc
+    } else if pairp(req) {
+        xa_air_v_req_mask(tail(req), (acc | xa_air_v_cap_atom_mask(head(req))))
+    } else {
+        (acc | xa_air_v_cap_atom_mask(req))
+    }
+}
+
+/// Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+/// rejects, charges all 10 bits.
+pub fn xa_air_v_cap_atom_mask(r: Val) -> Val {
+    if numberp(r) {
+        r
+    } else if pairp(r) {
+        1023
+    } else {
+        let b = xa_air_cap_bit(r.to_string());
+        if (b == 0) {
+            1023
+        } else {
+            b
+        }
+    }
+}
+
+/// Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+pub fn xa_air_v_attrs_req_mask(attrs: Val, acc: Val) -> Val {
+    if attrs.is_none() {
+        acc
+    } else {
+        let a = head(attrs);
+        xa_air_v_attrs_req_mask(tail(attrs), (if (!pairp(a)) { acc } else { (if ((head(a).to_string() == "cap") && pairp(tail(a))) { xa_air_v_req_mask(nth(1, a), acc) } else { (if (head(a).to_string() == "caps") { xa_air_v_req_mask(tail(a), acc) } else { acc }) }) }))
+    }
+}
+
+/// Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+/// name repeats).
+pub fn xa_air_v_eff_seed(ss: Val, em: Val) -> Val {
+    if ss.is_none() {
+        em
+    } else {
+        let s = head(ss);
+        xa_air_v_eff_seed(tail(ss), map_put(em, head(s), ((if em.contains_key(head(s)) { em.get(head(s)) } else { 0 }) | nth(1, s))))
+    }
+}
+
+/// Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+/// sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+pub fn xa_air_v_eff_fp(ss: Val, em: Val) -> Val {
+    let r = xa_air_v_eff_sweep(ss, em, None);
+    if al_truthy(&(tail(r))) {
+        xa_air_v_eff_fp(ss, head(r))
+    } else {
+        head(r)
+    }
+}
+
+/// One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+pub fn xa_air_v_eff_sweep(ss: Val, em: Val, chg: Val) -> Val {
+    if ss.is_none() {
+        cons(em, chg)
+    } else {
+        let s = head(ss);
+        let old = em.get(head(s));
+        let new = xa_air_v_eff_deps_or(tail(tail(s)), em, old);
+        if (new == old) {
+            xa_air_v_eff_sweep(tail(ss), em, chg)
+        } else {
+            xa_air_v_eff_sweep(tail(ss), map_put(em, head(s), new), true)
+        }
+    }
+}
+
+/// `acc` OR'ed with the masks in `em` of the names `deps`.
+pub fn xa_air_v_eff_deps_or(deps: Val, em: Val, acc: Val) -> Val {
+    if deps.is_none() {
+        acc
+    } else {
+        xa_air_v_eff_deps_or(tail(deps), em, (acc | (if em.contains_key(head(deps)) { em.get(head(deps)) } else { 1023 })))
+    }
+}
+
+/// `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+/// caps alone (every bit when not a mask) for a body with a direct call out of the module.
+pub fn xa_air_v_eff_summs(funcs: Val, fn_map: Val, acc: Val) -> Val {
+    if funcs.is_none() {
+        acc
+    } else {
+        let f = head(funcs);
+        let d = xa_air_fn_caps(f);
+        let bs = xa_air_fn_blocks(f);
+        let s = if numberp(d) {
+            xa_air_v_eff_blks(bs, 0, xa_air_v_nblks(bs), fn_map, cons((d & 256), None))
+        } else {
+            sym("unk")
+        };
+        xa_air_v_eff_summs(tail(funcs), fn_map, cons(
+            cons(
+                xa_air_fn_name(f),
+                (if al_eq(s, sym("unk")) { vec![(if numberp(d) { d } else { 1023 })] } else { s })
+            ),
+            acc
+        ))
+    }
+}
+
+/// Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+/// (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+pub fn xa_air_v_eff_caps_map(funcs: Val, fn_map: Val) -> Val {
+    let ss = xa_air_v_eff_summs(funcs, fn_map, None);
+    xa_air_v_eff_fp(ss, xa_air_v_eff_seed(ss, HashMap::new()))
+}
+
+/// Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+/// xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+pub fn xa_air_v_fn_eff_caps(name: Val, f: Val, fn_map: Val) -> Val {
+    let em = xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map);
+    let m = (if ((!em.is_none()) && em.contains_key(name)) { em.get(name) } else { None });
+    if numberp(m) {
+        m
+    } else {
+        xa_air_fn_caps(f)
+    }
 }
 
 /// Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).

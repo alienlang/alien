@@ -1912,7 +1912,7 @@ func xaAcrVerifyModPar(mod any, allowPrivP any) any {
 		dmRes := xaAirVBuildDataMapOpts(xaAirModData(mod), map[any]any{}, modPrivP, ep)
 		dataMap := alHead(dmRes)
 		fmRes := xaAirVBuildFnMap(funcs, map[any]any{}, alTail(dmRes))
-		fnMap := alHead(fmRes)
+		fnMap := xaAirVAttachEffCaps(funcs, alHead(fmRes), modPrivP)
 		e1b := xaAirVCheckAllEntryAliases(funcs, fnMap, map[any]any{}, alTail(fmRes))
 		tasks := xaAcrMkVerifyTasks(
 			xaAcrPgFnGroups(funcs, xaAcrPgNtasks()),
