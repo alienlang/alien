@@ -134,24 +134,32 @@ unsigned long hx_getauxval(unsigned long type);
 void *hx_guarded(size_t bytes) {
     size_t pg = (size_t)hx_getauxval(6); /* AT_PAGESZ */
     if (pg == 0) pg = 4096;
+    if (bytes > ~(size_t)0 - 2 * pg) return 0;
     size_t data = (bytes + pg - 1) / pg * pg;
     if (data == 0) data = pg;
     /* mmap(NULL, len, PROT_READ | PROT_WRITE, MAP_PRIVATE | MAP_ANONYMOUS, -1, 0), then mprotect the last page. */
     long base = sys6(222, 0, (long)(data + pg), 3, 0x22, -1, 0);
     if (base < 0 && base > -4096) return 0;
-    if (sys3(226, base + (long)data, (long)pg, 0) != 0) return 0;
+    if (sys3(226, base + (long)data, (long)pg, 0) != 0) {
+        sys3(215, base, (long)(data + pg), 0); /* munmap */
+        return 0;
+    }
     return (unsigned char *)base + data - bytes;
 }
 
 void *hx_guarded_lead(size_t bytes) {
     size_t pg = (size_t)hx_getauxval(6); /* AT_PAGESZ */
     if (pg == 0) pg = 4096;
+    if (bytes > ~(size_t)0 - 2 * pg) return 0;
     size_t data = (bytes + pg - 1) / pg * pg;
     if (data == 0) data = pg;
     /* mmap the guard page and the data, then mprotect the first page. */
     long base = sys6(222, 0, (long)(pg + data), 3, 0x22, -1, 0);
     if (base < 0 && base > -4096) return 0;
-    if (sys3(226, base, (long)pg, 0) != 0) return 0;
+    if (sys3(226, base, (long)pg, 0) != 0) {
+        sys3(215, base, (long)(pg + data), 0); /* munmap */
+        return 0;
+    }
     return (unsigned char *)base + pg;
 }
 
