@@ -663,6 +663,19 @@ static void test_review_regressions(void) {
     }
     if (am_anim_is_active(&eng, h4)) { fprintf(stderr, "reg4 huge_m damped spring failed to settle\n"); exit(1); }
 
+    /* 4b. c/m = 2e308 overflows but gamma = c/(2m) = 1e308 is finite: the config is valid, and the nearly
+     * infinitely damped spring stays put (slow root -k/c) instead of being refused or snapping to target. */
+    AmSpringConfig wide_c = {1.0, 1.5e308, 0.75, 0.01, 0.01};
+    AmAnimHandle h4b = am_anim_spring_start(&eng, 45U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4, 0.0, 0.0, 10.0, wide_c);
+    if (!am_anim_handle_valid(h4b)) { fprintf(stderr, "reg4b gamma=1e308 config refused\n"); exit(1); }
+    (void)am_anim_tick(&eng, 100000U, NULL, 0U);
+    double p4b = 1.0, v4b = 1.0;
+    if (!am_anim_get_state(&eng, h4b, &p4b, &v4b) || p4b != 0.0 || !am_anim_is_active(&eng, h4b)) {
+        fprintf(stderr, "reg4b gamma=1e308 spring moved p=%g v=%g\n", p4b, v4b);
+        exit(1);
+    }
+    am_anim_cancel(&eng, h4b);
+
     /* 5. Extreme over-damped spring (zeta = 5e199 where zeta*zeta overflows) stays finite and decays at r1=-k/c. */
     AmSpringConfig z_inf = {1.0, 1.0e100, 1.0e-200, 0.01, 0.01};
     AmAnimHandle h5 = am_anim_spring_start(&eng, 50U, AM_ANIM_PROP_TRANSLATE_X_Q4, AM_ANIM_FMT_Q4, 0.0, 0.0, 10.0, z_inf);
