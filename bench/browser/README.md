@@ -44,7 +44,7 @@ Pinned 3-round interleaved benchmark suite (`192-vCPU AMD EPYC Genoa`, Linux x86
 ## 4. Verification & Reproducing
 
 - **Formal proofs:** **320 public Lean 4.36.0 `0 sorry` theorems** (`28` extracted from `lib/browser/verify_sec.aln` + `292` in `lib/browser/verify_sec_theorems.lean`).
-- **Testing:** **527/527** security assertions, **42/42** real-world corpus pages, **5,000,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
+- **Testing:** **543/543** security assertions, **42/42** real-world corpus pages, **5,000,000** fuzz trials, **16/16** unified gates (`./build/alien-run --lib-dir lib tests/browser/run_browser_tests.aln`).
 
 ```sh
 build/alien --lib-dir lib -O2 --file bench/browser/run_browser_bench.aln --bin /tmp/ab_bench
