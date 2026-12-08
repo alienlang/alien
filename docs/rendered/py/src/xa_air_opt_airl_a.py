@@ -994,7 +994,6 @@ def xa_air_opt_l_sr_overflow(insts: list[Any], i: int, n: int, valtbl, blocks, t
 
 # Intra-block AIR-L strength reduction and simplification: constant folding, algebraic identities, tag0/fit61
 # tracking, val.bits/fix.word and sar/shl round-trips, add/sub reassociation, f64 box forwarding, and div/rem lowering.
-# local
 def xa_air_opt_l_sr_insts(insts: list[Any], i: int, n: int, valtbl, blocks, tag0_m, ci64_m, cb1_m, not_b1_m, def_m, subst, ext, tmp_id, acc, chg):
     if (i >= n):
         return [

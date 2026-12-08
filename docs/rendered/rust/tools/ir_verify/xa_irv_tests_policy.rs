@@ -3895,6 +3895,96 @@ fn xav_pol_pos_s1_cases() -> Vec<Val> {
             ])
         ],
         vec![
+            "s1-pos-guarded-framed-nhr-calls-guarded-framed-nhr",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_s1p4b",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1p4b"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870752],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![4, 12, 40],
+                        vec![9, "xfn_s1p4b_sub"],
+                        vec![23, 0, 12],
+                        vec![2, 12, 5, -16],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ],
+                vec![
+                    "xfn_s1p4b_sub",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1p4b_sub"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870755],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![3, 5, -24, 13],
+                        vec![4, 12, 1],
+                        vec![4, 13, 2],
+                        vec![1, 0, 12],
+                        vec![23, 0, 13],
+                        vec![2, 12, 5, -16],
+                        vec![2, 13, 5, -24],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec![
+            "s1-pos-guarded-framed-nhr-setcc-zext",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_s1p4c",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1p4c"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870755],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![3, 5, -24, 13],
+                        vec![28, 7, 7],
+                        vec![140, "e", 13],
+                        vec![141, 13],
+                        vec![1, 0, 13],
+                        vec![2, 12, 5, -16],
+                        vec![2, 13, 5, -24],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ])
+        ],
+        vec![
             "s1-pos-ipra-clean-preserves-r8-load",
             true,
             xav_pol_fns_dump(vec![
@@ -4213,6 +4303,75 @@ fn xav_pol_neg_s1_nhr_cases() -> Vec<Val> {
             true,
             xav_pol_dump("xfn_s1n25", 0, vec![vec![0, "xfn_s1n25"], vec![18, 12], vec![1, 0, 12], vec![19, 12], vec![21]]),
             "R4 violation: read of unsaved/uninitialized heap reg r12"
+        ],
+        vec![
+            "s1-neg-nhr-setcc-leak-upper-r13",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_s1n25b",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1n25b"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870755],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![3, 5, -24, 13],
+                        vec![28, 7, 7],
+                        vec![140, "e", 13],
+                        vec![1, 0, 13],
+                        vec![2, 12, 5, -16],
+                        vec![2, 13, 5, -24],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ]),
+            "R4 violation: read of unsaved/uninitialized heap reg r13"
+        ],
+        vec![
+            "s1-neg-nhr-setcc-cross-label-zext",
+            true,
+            xav_pol_fns_dump(vec![
+                vec![
+                    "xfn_s1n25c",
+                    0,
+                    112,
+                    None,
+                    vec![
+                        vec![0, "xfn_s1n25c"],
+                        vec![70, 11, 504],
+                        vec![22, 4, 11],
+                        vec![5, "be", "rt_sb_stack_err"],
+                        vec![18, 5],
+                        vec![1, 5, 4],
+                        vec![20, 1515870755],
+                        vec![12, 4, 24],
+                        vec![3, 5, -16, 12],
+                        vec![3, 5, -24, 13],
+                        vec![28, 7, 7],
+                        vec![5, "e", 90],
+                        vec![140, "e", 13],
+                        vec![0, 90],
+                        vec![141, 13],
+                        vec![1, 0, 13],
+                        vec![2, 12, 5, -16],
+                        vec![2, 13, 5, -24],
+                        vec![1, 4, 5],
+                        vec![19, 5],
+                        vec![21]
+                    ]
+                ]
+            ]),
+            "R4 violation: read of unsaved/uninitialized heap reg r13"
         ],
         vec![
             "s1-neg-nhr-branch-skipped-restore",

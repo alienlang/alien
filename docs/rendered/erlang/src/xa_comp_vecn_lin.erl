@@ -1286,22 +1286,20 @@ xa_vlin_sv_put_vs_dom(V, Sub, N, Dom, St) ->
         (N > xa_vlin_sv_max_len(Sub)) orelse
         al_truthy(xa_vlin_sv_notc_p(St))) of
         true -> St;
-        false ->
-            case (Dom =:= nil orelse Dom =:= []) of
-                true -> xa_vlin_sv_put_km(xa_vlin_sv_vs_key(V), al_cons(Sub, N), St);
-                false ->
-                    Km = xa_vlin_sv_km(St),
-                    K = xa_vlin_sv_vs_key(V),
-                    Old = case (Km =:= nil orelse Km =:= []) of
-                        true -> nil;
-                        false -> xa_sb_get_val(K, Km)
-                    end,
-                    Ent = [Sub, N, Dom],
-                    case ((is_list(Old) andalso Old =/= []) andalso is_number(al_car(Old))) of
-                        true -> St;
-                        false -> xa_vlin_sv_put_km(K, al_cons(Ent, xa_air_opt_kb_sp_take(Old, 7, nil)), St)
-                    end
+        false -> case (Dom =:= nil orelse Dom =:= []) of
+            true -> xa_vlin_sv_put_km(xa_vlin_sv_vs_key(V), al_cons(Sub, N), St);
+            false -> Km = xa_vlin_sv_km(St),
+            K = xa_vlin_sv_vs_key(V),
+            Old = case (Km =:= nil orelse Km =:= []) of
+                true -> nil;
+                false -> xa_sb_get_val(K, Km)
+            end,
+            Ent = [Sub, N, Dom],
+            case ((is_list(Old) andalso Old =/= []) andalso is_number(al_car(Old))) of
+                true -> St;
+                false -> xa_vlin_sv_put_km(K, al_cons(Ent, xa_air_opt_kb_sp_take(Old, 7, nil)), St)
             end
+        end
     end.
 
 %% Records a globally proven `(subtag . len)` pair for SSA value `v` when typechecking is active.
@@ -1752,88 +1750,87 @@ xa_vlin_sv_try_slice(V, Sub, N, Lo, Hi, St) ->
 xa_vlin_sv_try_call_rt(RtName, Vnames, St) ->
     case (al_truthy(xa_vlin_sv_notc_p(St)) orelse (Vnames =:= nil orelse Vnames =:= [])) of
         true -> nil;
-        false ->
-            case ((RtName =:= "rt_b_vecx_append") andalso (xa_list_len(Vnames) =:= 2)) of
-                true -> Va = al_nth(0, Vnames),
-                Vb = al_nth(1, Vnames),
-                Sa = xa_vlin_sv_get_vs(Va, St),
-                Sb = xa_vlin_sv_get_vs(Vb, St),
-                case ((is_list(Sa) andalso Sa =/= []) andalso
-                    (is_list(Sb) andalso Sb =/= []) andalso
-                    (al_car(Sa) =:= al_car(Sb)) andalso
-                    (al_wrap((al_cdr(Sa) + al_cdr(Sb))) =< 12)) of
+        false -> case ((RtName =:= "rt_b_vecx_append") andalso (xa_list_len(Vnames) =:= 2)) of
+            true -> Va = al_nth(0, Vnames),
+            Vb = al_nth(1, Vnames),
+            Sa = xa_vlin_sv_get_vs(Va, St),
+            Sb = xa_vlin_sv_get_vs(Vb, St),
+            case ((is_list(Sa) andalso Sa =/= []) andalso
+                (is_list(Sb) andalso Sb =/= []) andalso
+                (al_car(Sa) =:= al_car(Sb)) andalso
+                (al_wrap((al_cdr(Sa) + al_cdr(Sb))) =< 12)) of
+                true ->
+                    Sub = al_car(Sa),
+                    M = al_cdr(Sa),
+                    N = al_cdr(Sb),
+                    Out = al_wrap((M + N)),
+                    case (Sub =:= 104) of
+                        true -> xa_vlin_sv_emit_boxed_segs(Out, [[Va, 0, M], [Vb, 0, N]], nil, St);
+                        false ->
+                            Stride = xa_vlin_sv_subtag_stride(Sub),
+                            xa_vlin_sv_emit_packed_segs(
+                                Sub,
+                                Out,
+                                [[Va, 11, al_wrap((M * Stride))], [Vb, 11, al_wrap((N * Stride))]],
+                                St
+                            )
+                    end;
+                false -> nil
+            end;
+            false -> case ((RtName =:= "rt_b_vecx_sub") andalso (xa_list_len(Vnames) =:= 3)) of
+                true -> Sv = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
+                case (is_list(Sv) andalso Sv =/= []) of
                     true ->
-                        Sub = al_car(Sa),
-                        M = al_cdr(Sa),
-                        N = al_cdr(Sb),
-                        Out = al_wrap((M + N)),
-                        case (Sub =:= 104) of
-                            true -> xa_vlin_sv_emit_boxed_segs(Out, [[Va, 0, M], [Vb, 0, N]], nil, St);
-                            false ->
-                                Stride = xa_vlin_sv_subtag_stride(Sub),
-                                xa_vlin_sv_emit_packed_segs(
-                                    Sub,
-                                    Out,
-                                    [[Va, 11, al_wrap((M * Stride))], [Vb, 11, al_wrap((N * Stride))]],
-                                    St
-                                )
-                        end;
+                        xa_vlin_sv_try_slice(
+                            al_nth(0, Vnames),
+                            al_car(Sv),
+                            al_cdr(Sv),
+                            xa_vlin_sv_get_ci(al_nth(1, Vnames), St),
+                            xa_vlin_sv_get_ci(al_nth(2, Vnames), St),
+                            St
+                        );
                     false -> nil
                 end;
-                false -> case ((RtName =:= "rt_b_vecx_sub") andalso (xa_list_len(Vnames) =:= 3)) of
-                    true -> Sv = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
-                    case (is_list(Sv) andalso Sv =/= []) of
+                false -> case ((RtName =:= "rt_b_vecx_take") andalso (xa_list_len(Vnames) =:= 2)) of
+                    true -> Sv_1 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
+                    case (is_list(Sv_1) andalso Sv_1 =/= []) of
                         true ->
                             xa_vlin_sv_try_slice(
                                 al_nth(0, Vnames),
-                                al_car(Sv),
-                                al_cdr(Sv),
+                                al_car(Sv_1),
+                                al_cdr(Sv_1),
+                                0,
                                 xa_vlin_sv_get_ci(al_nth(1, Vnames), St),
-                                xa_vlin_sv_get_ci(al_nth(2, Vnames), St),
                                 St
                             );
                         false -> nil
                     end;
-                    false -> case ((RtName =:= "rt_b_vecx_take") andalso (xa_list_len(Vnames) =:= 2)) of
-                        true -> Sv_1 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
-                        case (is_list(Sv_1) andalso Sv_1 =/= []) of
+                    false -> case ((RtName =:= "rt_b_vecx_drop") andalso (xa_list_len(Vnames) =:= 2)) of
+                        true -> Sv_2 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
+                        case (is_list(Sv_2) andalso Sv_2 =/= []) of
                             true ->
                                 xa_vlin_sv_try_slice(
                                     al_nth(0, Vnames),
-                                    al_car(Sv_1),
-                                    al_cdr(Sv_1),
-                                    0,
+                                    al_car(Sv_2),
+                                    al_cdr(Sv_2),
                                     xa_vlin_sv_get_ci(al_nth(1, Vnames), St),
+                                    al_cdr(Sv_2),
                                     St
                                 );
                             false -> nil
                         end;
-                        false -> case ((RtName =:= "rt_b_vecx_drop") andalso (xa_list_len(Vnames) =:= 2)) of
-                            true -> Sv_2 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
-                            case (is_list(Sv_2) andalso Sv_2 =/= []) of
-                                true ->
-                                    xa_vlin_sv_try_slice(
-                                        al_nth(0, Vnames),
-                                        al_car(Sv_2),
-                                        al_cdr(Sv_2),
-                                        xa_vlin_sv_get_ci(al_nth(1, Vnames), St),
-                                        al_cdr(Sv_2),
-                                        St
-                                    );
+                        false -> case ((RtName =:= "rt_b_vecx_tail") andalso (xa_list_len(Vnames) =:= 1)) of
+                            true -> Sv_3 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
+                            case (is_list(Sv_3) andalso Sv_3 =/= []) of
+                                true -> xa_vlin_sv_try_slice(al_nth(0, Vnames), al_car(Sv_3), al_cdr(Sv_3), 1, al_cdr(Sv_3), St);
                                 false -> nil
                             end;
-                            false -> case ((RtName =:= "rt_b_vecx_tail") andalso (xa_list_len(Vnames) =:= 1)) of
-                                true -> Sv_3 = xa_vlin_sv_get_vs(al_nth(0, Vnames), St),
-                                case (is_list(Sv_3) andalso Sv_3 =/= []) of
-                                    true -> xa_vlin_sv_try_slice(al_nth(0, Vnames), al_car(Sv_3), al_cdr(Sv_3), 1, al_cdr(Sv_3), St);
-                                    false -> nil
-                                end;
-                                false -> nil
-                            end
+                            false -> nil
                         end
                     end
                 end
             end
+        end
     end.
 
 %% Builds a closed-world frame `'vop` for constant-length vector append/slice builtins, or nil for other builtins.

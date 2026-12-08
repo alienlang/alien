@@ -1768,7 +1768,6 @@ def xa_acr_fr_fold(rm, i, n, acc_rev, n_fns, n_rw, n_polls, jit_p, seen, bacc):
 
 # Fused parallel front half for a parallel-size stage 1 (see the section comment); raises on any error, which
 # xa-acr-front answers by replaying the canonical front half.
-# local
 def xa_acr_fr_fast(cmod0, top_fn, fn_lbl_map0, preempt_p, jit_msg):
     sr = xa_air_l_scan_cmod(cmod0, top_fn, None)
     if al_truthy(xa_air_err_p(sr)):
@@ -1825,7 +1824,6 @@ def xa_acr_fr_fast(cmod0, top_fn, fn_lbl_map0, preempt_p, jit_msg):
 # Canonical front half from a prepared module: the stock stage-1 body after frontend preparation (parallel
 # 8-chunk or sequential lowering exactly as xa-air-m4b-stage1-user), the JIT-host rejection with jit-msg, and
 # xa-acr-audit-and-rewrite-mod. Returns (top-fn fn-lbl-map cmod0b data-map lmod1 bclo-refs1 stats).
-# local
 def xa_acr_fr_seq(cmod0, top_fn, fn_lbl_map0, par_p, preempt_p, jit_msg):
     res_pr = (
         (

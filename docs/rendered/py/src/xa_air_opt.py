@@ -3776,7 +3776,6 @@ def xa_air_opt_l_dp_all_entry_or_be_p(ps, from_b, tid, idom):
         return None
 
 # True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`.
-# local
 def xa_air_opt_l_dp_loop_entry_p(from_b, tid, preds_m, idom):
     ps = preds_m.get(tid)
     return (

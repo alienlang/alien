@@ -1694,57 +1694,55 @@ pub fn xa_vlin_sv_try_slice(v: Val, sub: Val, n: Val, lo: Val, hi: Val, st: Val)
 pub fn xa_vlin_sv_try_call_rt(rt_name: Val, vnames: Val, st: Val) -> Val {
     if (al_truthy(&(xa_vlin_sv_notc_p(st))) || vnames.is_none()) {
         None
-    } else {
-        if ((rt_name == "rt_b_vecx_append") && (xa_list_len(vnames) == 2)) {
-            let va = nth(0, vnames);
-            let vb = nth(1, vnames);
-            let sa = xa_vlin_sv_get_vs(va, st);
-            let sb = xa_vlin_sv_get_vs(vb, st);
-            if (pairp(sa) && pairp(sb) && (head(sa) == head(sb)) && (al_wrap((tail(sa) + tail(sb))) <= 12)) {
-                let sub = head(sa);
-                let m = tail(sa);
-                let n = tail(sb);
-                let out = al_wrap((m + n));
-                if (sub == 104) {
-                    xa_vlin_sv_emit_boxed_segs(out, vec![vec![va, 0, m], vec![vb, 0, n]], None, st)
-                } else {
-                    let stride = xa_vlin_sv_subtag_stride(sub);
-                    xa_vlin_sv_emit_packed_segs(sub, out, vec![vec![va, 11, al_wrap((m * stride))], vec![vb, 11, al_wrap((n * stride))]], st)
-                }
+    } else if ((rt_name == "rt_b_vecx_append") && (xa_list_len(vnames) == 2)) {
+        let va = nth(0, vnames);
+        let vb = nth(1, vnames);
+        let sa = xa_vlin_sv_get_vs(va, st);
+        let sb = xa_vlin_sv_get_vs(vb, st);
+        if (pairp(sa) && pairp(sb) && (head(sa) == head(sb)) && (al_wrap((tail(sa) + tail(sb))) <= 12)) {
+            let sub = head(sa);
+            let m = tail(sa);
+            let n = tail(sb);
+            let out = al_wrap((m + n));
+            if (sub == 104) {
+                xa_vlin_sv_emit_boxed_segs(out, vec![vec![va, 0, m], vec![vb, 0, n]], None, st)
             } else {
-                None
-            }
-        } else if ((rt_name == "rt_b_vecx_sub") && (xa_list_len(vnames) == 3)) {
-            let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
-            if pairp(sv) {
-                xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), xa_vlin_sv_get_ci(nth(2, vnames), st), st)
-            } else {
-                None
-            }
-        } else if ((rt_name == "rt_b_vecx_take") && (xa_list_len(vnames) == 2)) {
-            let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
-            if pairp(sv) {
-                xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 0, xa_vlin_sv_get_ci(nth(1, vnames), st), st)
-            } else {
-                None
-            }
-        } else if ((rt_name == "rt_b_vecx_drop") && (xa_list_len(vnames) == 2)) {
-            let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
-            if pairp(sv) {
-                xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), tail(sv), st)
-            } else {
-                None
-            }
-        } else if ((rt_name == "rt_b_vecx_tail") && (xa_list_len(vnames) == 1)) {
-            let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
-            if pairp(sv) {
-                xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 1, tail(sv), st)
-            } else {
-                None
+                let stride = xa_vlin_sv_subtag_stride(sub);
+                xa_vlin_sv_emit_packed_segs(sub, out, vec![vec![va, 11, al_wrap((m * stride))], vec![vb, 11, al_wrap((n * stride))]], st)
             }
         } else {
             None
         }
+    } else if ((rt_name == "rt_b_vecx_sub") && (xa_list_len(vnames) == 3)) {
+        let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
+        if pairp(sv) {
+            xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), xa_vlin_sv_get_ci(nth(2, vnames), st), st)
+        } else {
+            None
+        }
+    } else if ((rt_name == "rt_b_vecx_take") && (xa_list_len(vnames) == 2)) {
+        let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
+        if pairp(sv) {
+            xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 0, xa_vlin_sv_get_ci(nth(1, vnames), st), st)
+        } else {
+            None
+        }
+    } else if ((rt_name == "rt_b_vecx_drop") && (xa_list_len(vnames) == 2)) {
+        let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
+        if pairp(sv) {
+            xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), tail(sv), st)
+        } else {
+            None
+        }
+    } else if ((rt_name == "rt_b_vecx_tail") && (xa_list_len(vnames) == 1)) {
+        let sv = xa_vlin_sv_get_vs(nth(0, vnames), st);
+        if pairp(sv) {
+            xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 1, tail(sv), st)
+        } else {
+            None
+        }
+    } else {
+        None
     }
 }
 
