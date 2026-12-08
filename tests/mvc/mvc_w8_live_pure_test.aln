@@ -62,7 +62,8 @@
         (cons 'div "<table> <tbody> <tr><td>1</td></tr> </tbody> </table>") (cons 'li "<strong>x</strong><br><em>y</em>")
         (cons 'div "<p><span>x</span></p><div id=\"u-note\" data-x=\"1\" aria-label=\"n\">y</div>")
         (cons 'div "<textarea name=\"u-body\" rows=\"3\">a &lt;b&gt;</textarea>") (cons 'p "<span><em>deep</em></span>")
-        (cons 'ul "<li>x</li>") (cons 'div "<input type=\"checkbox\" name=\"u-on\" checked disabled>")))
+        (cons 'ul "<li>x</li>") (cons 'option "Plain &amp; escaped text")
+        (cons 'div "<input type=\"checkbox\" name=\"u-on\" checked disabled>")))
 
 ;; Refused slot bodies: one case per grammar rule.
 (def- refused () -> (list (pair sym str))
@@ -84,7 +85,9 @@
         (cons 'div "<div><span></div></span>") (cons 'div "<div>x") (cons 'div "</div>") (cons 'div "<!-- c -->")
         (cons 'div "<!doctype html>") (cons 'div "<div class=x>y</div>") (cons 'div "<meta name=\"viewport\">")
         (cons 'div "<a target=\"_blank\" href=\"/x\">y</a>") (cons 'div "<div charset=\"x\">y</div>")
-        (cons 'div "<div class>y</div>") (cons 'div "<span title>y</span>") (cons 'div "<div data-x>y</div>")))
+        (cons 'div "<div class>y</div>") (cons 'div "<span title>y</span>") (cons 'div "<div data-x>y</div>")
+        (cons 'option "<input type=\"text\" name=\"u-x\">") (cons 'option "<span>nested</span>")
+        (cons 'div "<select><option><input type=\"text\" name=\"u-x\"></option></select>")))
 
 ;; The HTML Standard's p-closing start tags, entry by entry.
 (def- standard-p () -> (list sym)
@@ -295,6 +298,11 @@
          (chk "render cap" (not (ok-p (lc/live-snapshot (lc/make-livetree (list (region "a" 'div (slots-n "s" 0 200 'div nil)))) (schema) 1000))))
          (chk "framework ids at structural depths" (has-p (lc/livesnap-html (snap (lc/make-livetree (list (region "a" 'ul (list (slot "x" 'li "y")))))))
                                                      "<ul id=\"u-lv-a\"><li id=\"u-lv-x\">y</li></ul>"))
+         (chk "a3-m4: select region with text-only option slot accepted"
+           (not (bad-tree (lc/make-livetree (list (region "sel" 'select (list (slot "o1" 'option "Choice A"))))))))
+         (chk "a3-m4: select region with option slot containing nested input rejected"
+           (let ((bad-opt (html/html-sb-finish (html/html-sb-end-open (html/html-sb-attr (html/html-sb-open (html/html-builder-new) 'input) 'type "text")))))
+             (bad-tree (lc/make-livetree (list (region "sel" 'select (list (lc/make-livefragment "o1" 'option nil bad-opt))))))))
          (chk "validate returns the tree" (ok-p (lc/live-tree-validate (lc/make-livetree (list (region "a" 'div nil))) (schema)))))))
 
 ;; ---------------------------------------------------------------------------

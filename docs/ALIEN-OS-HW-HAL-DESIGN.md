@@ -144,7 +144,7 @@ POSIX-era hardware access (`/dev` nodes, `ioctl`, `mmap` of device files, in-ker
 | `lib/os_hal_rot_drv.aln` (runtime TPM/OTP adapters for `tpm_drv` and the kernel) | `result`, `os_dev_access`, `os_hal_core`, `os_hal_tpm`, `os_hal_otp` | `600` |
 | `lib/os_hal_sim_{flash,bus,plat,dev}.aln` (test-only models) | `result`, `os_hal_core` | `1,600` / `1,400` / `1,800` / `1,900` |
 
-Driver families never import each other: they compose through interface records in `os_hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os_hal_sim_*` models are excluded from every deployable profile. The `lib/os_hal_core.aln` cap was raised from `1,300` to `1,400` (within the Wave R0 `2,000`-line limit) for the staged teardown, ticket, vector-identity and `PH-ENABLING` rules of the `ahal-2a` review.
+Every module allowed to import `os_hal_core` may also import `os_hal_types` directly: the frozen types moved to `os_hal_types` when the core API was frozen, and Alien modules do not re-export their imports. Driver families never import each other: they compose through interface records in `os_hal_core` (`FlashChip`, `ClockSource`, `WatchdogOps`, `PlatformOps`, `LinkBackend`, `SensorOps`) wired by the boot image. The `os_hal_sim_*` models are excluded from every deployable profile. The `lib/os_hal_core.aln` cap was raised from `1,300` to `1,400` (within the Wave R0 `2,000`-line limit) for the staged teardown, ticket, vector-identity and `PH-ENABLING` rules of the `ahal-2a` review.
 
 ### 3.3 Three-Layer Driver Architecture
 
