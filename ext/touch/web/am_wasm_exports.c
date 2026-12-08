@@ -1,6 +1,7 @@
 /* Freestanding wasm32 bridge. The host owns the instance and writes only to
  * the three input buffers; output pointers are borrowed until admission. */
 #include "am_runtime.h"
+#include "am_anim.h"
 
 #if !defined(__wasm32__)
 #error "The browser bridge requires wasm32"
@@ -66,6 +67,8 @@ static AmApp *app;
 static AmWasmOut out;
 static uint32_t instance_gen;
 static uint32_t buf_ptrs[AM_WASM_BUF_COUNT], buf_caps[AM_WASM_BUF_COUNT];
+static AmAnimEngine wasm_anim;
+static AmAnimOut wasm_anim_out[AM_ANIM_MAX_SLOTS];
 
 static uint32_t offset(const void *p) { return (uint32_t)(uintptr_t)p; }
 
@@ -240,6 +243,8 @@ void am_wasm_destroy(void) {
         am_memset(app, 0, sizeof(*app));
         app = NULL;
     }
+    am_anim_init(&wasm_anim);
+    am_memset(wasm_anim_out, 0, sizeof(wasm_anim_out));
 #ifndef ALIEN_TOUCH_RELEASE
     dev_tape = NULL;
     tape_recording = false;
@@ -484,3 +489,55 @@ int32_t am_wasm_tape_replay_reload(uint32_t bc_len, uint32_t flags) {
     return finish_turn(rc, &patch, &measure);
 }
 #endif
+
+/* ========================================================================= */
+/* Wave 12A: Freestanding 120 Hz interruptible physics (am_anim)             */
+/* ========================================================================= */
+
+static uint32_t anim_pack(AmAnimHandle h) {
+    return am_anim_handle_valid(h) ? (((uint32_t)h.generation << 16U) | (uint32_t)h.slot) : 0U;
+}
+
+static AmAnimHandle anim_unpack(uint32_t packed) {
+    if (packed == 0U) return AM_ANIM_INVALID_HANDLE;
+    AmAnimHandle h;
+    h.slot = (uint16_t)(packed & 0xFFFFU);
+    h.generation = (uint16_t)(packed >> 16U);
+    return h;
+}
+
+AM_WASM_EXPORT(am_wasm_anim_start_spring)
+uint32_t am_wasm_anim_start_spring(uint32_t node_id, uint32_t prop_kind, uint32_t value_format,
+                                   double pos, double vel, double target,
+                                   double stiffness, double damping) {
+    if (wasm_anim.next_gen == 0U) am_anim_init(&wasm_anim);
+    if (prop_kind > 255U || (value_format != AM_ANIM_FMT_Q4 && value_format != AM_ANIM_FMT_Q8)) return 0U;
+    AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
+    return anim_pack(am_anim_spring_start(&wasm_anim, node_id, (uint8_t)prop_kind,
+                                          (uint8_t)value_format, pos, vel, target, cfg));
+}
+
+AM_WASM_EXPORT(am_wasm_anim_retarget_spring)
+int32_t am_wasm_anim_retarget_spring(uint32_t packed, double new_target) {
+    return am_anim_spring_retarget(&wasm_anim, anim_unpack(packed), new_target) ? 1 : 0;
+}
+
+AM_WASM_EXPORT(am_wasm_anim_cancel)
+int32_t am_wasm_anim_cancel(uint32_t packed) {
+    return am_anim_cancel(&wasm_anim, anim_unpack(packed)) ? 1 : 0;
+}
+
+AM_WASM_EXPORT(am_wasm_anim_active_count)
+uint32_t am_wasm_anim_active_count(void) {
+    return am_anim_active_count(&wasm_anim);
+}
+
+AM_WASM_EXPORT(am_wasm_anim_tick)
+uint32_t am_wasm_anim_tick(uint32_t dt_us) {
+    return am_anim_tick(&wasm_anim, dt_us, wasm_anim_out, AM_ANIM_MAX_SLOTS);
+}
+
+AM_WASM_EXPORT(am_wasm_anim_out_ptr)
+uint32_t am_wasm_anim_out_ptr(void) {
+    return offset(wasm_anim_out);
+}

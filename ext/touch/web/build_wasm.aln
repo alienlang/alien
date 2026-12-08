@@ -113,7 +113,9 @@
   (let ((base (list "init" "destroy" "turn_state" "instance_gen" "out_ptr" "buf_ptr" "buf_cap"
                     "load_bytecode" "step" "provide_measures" "commit" "abort" "emit_recovery_reset"
                     "read_effects" "ack_effects" "committed_view_epoch" "committed_code_epoch"
-                    "committed_frame_seq")))
+                    "committed_frame_seq"
+                    "anim_start_spring" "anim_retarget_spring" "anim_cancel"
+                    "anim_active_count" "anim_tick" "anim_out_ptr")))
     (prefix-names "am_wasm_"
       (if dev
         (append (list "hot_reload" "hot_reload_live" "apply_delta" "tape_start" "tape_stop" "tape_count"
@@ -125,7 +127,10 @@
   (let ((args
           (cond
             ((equal name "am_wasm_init") "7f7f7f")
-            ((includes name '("am_wasm_buf_ptr" "am_wasm_buf_cap" "am_wasm_load_bytecode" "am_wasm_step")) "7f")
+            ((includes name '("am_wasm_buf_ptr" "am_wasm_buf_cap" "am_wasm_load_bytecode" "am_wasm_step"
+                              "am_wasm_anim_cancel" "am_wasm_anim_tick")) "7f")
+            ((equal name "am_wasm_anim_start_spring") "7f7f7f7c7c7c7c7c")
+            ((equal name "am_wasm_anim_retarget_spring") "7f7c")
             ((includes name '("am_wasm_provide_measures" "am_wasm_abort")) "7e7f")
             ((equal name "am_wasm_commit") "7e")
             ((includes name '("am_wasm_hot_reload" "am_wasm_apply_delta" "am_wasm_tape_replay_reload")) "7f7f")
@@ -161,7 +166,7 @@
   (let ((op (byte b p)) (q (+ p 1)))
     (cond
       ((or (= op 2) (= op 3) (= op 4))
-       (need (includes (byte b q) '(64 126 127)) "unsupported block type")
+       (need (includes (byte b q) '(64 124 125 126 127)) "unsupported block type")
        (tuple op 0 0 (+ q 1)))
       ((includes op '(12 13 16 32 33 34 35 36 63 64))
        (let ((x (leb b q))) (tuple op (at x 0) 0 (at x 1))))
@@ -172,15 +177,22 @@
          (tuple op (at ix 0) 0 (at ix 1))))
       ((= op 65) (tuple op q 0 (skip-leb b q 5)))
       ((= op 66) (tuple op 0 0 (skip-leb b q 10)))
+      ((= op 67) (tuple op 0 0 (+ q 4)))
+      ((= op 68) (tuple op 0 0 (+ q 8)))
       ((= op 252)
-       (let* ((subop (leb b q)) (x (leb b (at subop 1))))
-         (need (and (includes (at subop 0) '(10 11)) (= 0 (at x 0))) "unsupported prefixed instruction")
-         (if (= (at subop 0) 10)
-           (let ((y (leb b (at x 1))))
-             (need (= 0 (at y 0)) "unsupported memory.copy index") (tuple op 0 0 (at y 1)))
-           (tuple op 0 0 (at x 1)))))
-      ((or (includes op '(0 1 5 11 15 26 27 167 172 173 192 193 194 195 196))
-           (and (>= op 69) (<= op 90)) (and (>= op 103) (<= op 138))) (tuple op 0 0 q))
+       (let ((subop (leb b q)))
+         (if (<= (at subop 0) 7)
+           (tuple op 0 0 (at subop 1))
+           (let ((x (leb b (at subop 1))))
+             (need (and (includes (at subop 0) '(10 11)) (= 0 (at x 0))) "unsupported prefixed instruction")
+             (if (= (at subop 0) 10)
+               (let ((y (leb b (at x 1))))
+                 (need (= 0 (at y 0)) "unsupported memory.copy index") (tuple op 0 0 (at y 1)))
+               (tuple op 0 0 (at x 1)))))))
+      ;; Scalar numeric compare (69..102), arithmetic (103..166), and conversions (167..191) —
+      ;; strictly non-memory, non-table, non-control-flow Wasm core opcodes.
+      ((or (includes op '(0 1 5 11 15 26 27 192 193 194 195 196))
+           (and (>= op 69) (<= op 191))) (tuple op 0 0 q))
       (t (error (cat "wasm audit: unsupported opcode " (str op)))))))
 
 ;; Stack arithmetic uses only nonnegative signed i32 constants. Check the
@@ -238,7 +250,9 @@
         ;; After restoring, only straight-line return-value ops may follow.
         (need (or (not adjusted) (not (or (= op 15) (and (includes op '(12 13 14)) (>= arg level)))))
               "stack restore bypassed by early exit")
-        (need (or (not restored) (includes op '(32 65 66 113))) "control or side effect after stack restore")
+        ;; After restoring, only pure non-trapping straight-line return-value ops may follow.
+        (need (or (not restored) (includes op '(32 65 66 69 70 71 113 114 116 118)))
+              "control or side effect after stack restore")
         (need (or (= size 0) adjusted (and (not (= op 16)) (not (= op 17))))
               "call from a leaf red-zone frame")
         (scan-body b q id frame (cons x (if (>= (len prev) 3) (list (car prev) (car (cdr prev))) prev))
@@ -261,11 +275,11 @@
         (need (not (and matches (= i caller))) "indirect recursion is not bounded")
         (indirect-edges caller sig types ft (cdr table) (if matches (put edges i t) edges))))))
 
-;; Skip local declarations; only integer locals are needed by this engine.
+;; Skip local declarations (i32/i64 plus f32/f64 for freestanding am_anim).
 (def- skip-locals ((b str) (p i64) (n i64)) -> i64
   (if (= n 0) p
     (let* ((count (leb b p)) (ty (at count 1)))
-      (need (includes (byte b ty) '(126 127)) "unsupported local type")
+      (need (includes (byte b ty) '(124 125 126 127)) "unsupported local type")
       (skip-locals b (+ ty 1) (- n 1)))))
 
 ;; Length-frame binary slices and call names before hashing the witness.
@@ -508,8 +522,8 @@
 ;; Stage the build privately and publish only after all gates pass.
 (def- build ((web str) (out-dir str) (tmp str) (tools (tuple str str)) (gzip str) (dev bool)) -> i64 (!fs-ro !fs !io !exec !try)
   (let* ((core (cat (sh/dirname web) "/core")) (cc (at tools 0)) (ld (at tools 1))
-         (engine (if dev (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
-                    (list "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
+         (engine (if dev (list "am_anim.c" "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c" "am_reload.c")
+                    (list "am_anim.c" "am_codec.c" "am_layout.c" "am_reconcile.c" "am_runtime.c" "am_vm.c")))
          (src (cons (cat web "/am_wasm_exports.c") (prefix-names (cat core "/") engine)))
          (flags (append (list cc "--target=wasm32" "-std=c11" "-Os" "-ffreestanding" "-fno-builtin"
                               "-ffunction-sections" "-fdata-sections" "-Wall" "-Wextra" "-Werror"

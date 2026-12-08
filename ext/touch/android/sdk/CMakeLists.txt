@@ -14,8 +14,10 @@ set(AM_ROOT "${CMAKE_CURRENT_LIST_DIR}/../..")
 
 set(AM_SOURCES
     "${AM_ROOT}/android/am_jni_bridge.c"
+    "${AM_ROOT}/core/am_anim.c"
     "${AM_ROOT}/core/am_codec.c"
     "${AM_ROOT}/core/am_layout.c"
+    "${AM_ROOT}/core/am_primitives.c"
     "${AM_ROOT}/core/am_reconcile.c"
     "${AM_ROOT}/core/am_runtime.c"
     "${AM_ROOT}/core/am_vm.c"

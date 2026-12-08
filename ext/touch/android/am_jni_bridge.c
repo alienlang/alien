@@ -42,6 +42,7 @@ void  free(void *ptr);
 typedef int8_t   jbyte;
 typedef int32_t  jint;
 typedef int64_t  jlong;
+typedef double   jdouble;
 typedef int32_t  jsize;
 typedef uint8_t  jboolean;
 typedef void    *jobject;
@@ -86,6 +87,8 @@ static inline void am_mutex_unlock(am_mutex_t *m) { (void)pthread_mutex_unlock(m
 
 #include "am_aot_rt.h"
 #include "am_runtime.h"
+#include "am_anim.h"
+#include "am_primitives.h"
 
 /* ========================================================================= */
 /* Stable Handle Table (AmJniSlot[64]) & AOT Registry                        */
@@ -143,6 +146,7 @@ typedef struct {
     uint32_t gen;
     uint64_t owner_tid;
     AmApp   *app;
+    AmAnimEngine *anim;
 #ifdef AM_JNI_HAS_DEV_TAPE
     AmJniDevTape *dev_tape;
     bool          tape_recording;
@@ -171,6 +175,8 @@ static AmApp *slot_detach(AmJniSlot *slot) {
     slot->apply_in_progress = false;
     slot->deferred_destroy = false;
     slot->owner_tid = 0U;
+    free(slot->anim);
+    slot->anim = NULL;
 #ifdef AM_JNI_HAS_DEV_TAPE
     free(slot->dev_tape);
     slot->dev_tape = NULL;
@@ -1647,4 +1653,146 @@ Java_com_alien_touch_AlienJniBridge_nativeHasEmbeddedAot(JNIEnv *env, jclass cls
 #else
     return JNI_FALSE;
 #endif
+}
+
+/* Wave 12A: 120 Hz interruptible physics (am_anim) + consumer primitives (am_primitives). */
+static AmAnimEngine *jni_ensure_anim(uint32_t idx) {
+    if (g_slots[idx].anim == NULL) {
+        AmAnimEngine *eng = (AmAnimEngine *)malloc(sizeof(AmAnimEngine));
+        if (eng == NULL) return NULL;
+        am_memset(eng, 0, sizeof(AmAnimEngine));
+        am_anim_init(eng);
+        g_slots[idx].anim = eng;
+    }
+    return g_slots[idx].anim;
+}
+
+static jlong jni_pack_anim_handle(AmAnimHandle h) {
+    if (!am_anim_handle_valid(h)) return (jlong)-1;
+    return (jlong)(((uint64_t)h.generation << 16U) | (uint64_t)h.slot);
+}
+
+static AmAnimHandle jni_unpack_anim_handle(jlong packed) {
+    if (packed < 0) return AM_ANIM_INVALID_HANDLE;
+    uint64_t u = (uint64_t)packed;
+    AmAnimHandle h;
+    h.slot = (uint16_t)(u & 0xFFFFU);
+    h.generation = (uint16_t)((u >> 16U) & 0xFFFFU);
+    return h;
+}
+
+JNIEXPORT jlong JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAnimStartSpring(JNIEnv *env, jclass cls,
+                                                          jlong handle, jint nodeId,
+                                                          jint propKind, jint valueFormat,
+                                                          jdouble pos, jdouble vel, jdouble target,
+                                                          jdouble stiffness, jdouble damping) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    if (slot_acquire(handle, &app, &idx) != AM_OK) return (jlong)-1;
+    AmAnimEngine *eng = jni_ensure_anim(idx);
+    jlong out = (jlong)-1;
+    if (eng != NULL && nodeId >= 0 && propKind >= 0 && propKind <= 255 &&
+        (valueFormat == AM_ANIM_FMT_Q4 || valueFormat == AM_ANIM_FMT_Q8)) {
+        AmSpringConfig cfg = {stiffness, damping, 1.0, AM_ANIM_DEFAULT_POS_EPS, AM_ANIM_DEFAULT_VEL_EPS};
+        out = jni_pack_anim_handle(am_anim_spring_start(eng, (uint32_t)nodeId, (uint8_t)propKind,
+                                                        (uint8_t)valueFormat, pos, vel, target, cfg));
+    }
+    slot_release(idx);
+    return out;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAnimRetargetSpring(JNIEnv *env, jclass cls,
+                                                             jlong handle, jlong animHandle,
+                                                             jdouble newTarget) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    if (slot_acquire(handle, &app, &idx) != AM_OK) return JNI_FALSE;
+    jboolean ok = JNI_FALSE;
+    if (g_slots[idx].anim != NULL) {
+        ok = am_anim_spring_retarget(g_slots[idx].anim, jni_unpack_anim_handle(animHandle), newTarget)
+                 ? JNI_TRUE : JNI_FALSE;
+    }
+    slot_release(idx);
+    return ok;
+}
+
+JNIEXPORT jboolean JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAnimCancel(JNIEnv *env, jclass cls,
+                                                     jlong handle, jlong animHandle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    if (slot_acquire(handle, &app, &idx) != AM_OK) return JNI_FALSE;
+    jboolean ok = JNI_FALSE;
+    if (g_slots[idx].anim != NULL) {
+        ok = am_anim_cancel(g_slots[idx].anim, jni_unpack_anim_handle(animHandle)) ? JNI_TRUE : JNI_FALSE;
+    }
+    slot_release(idx);
+    return ok;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAnimActiveCount(JNIEnv *env, jclass cls, jlong handle) {
+    (void)env;
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    if (slot_acquire(handle, &app, &idx) != AM_OK) return 0;
+    jint cnt = g_slots[idx].anim != NULL ? (jint)am_anim_active_count(g_slots[idx].anim) : 0;
+    slot_release(idx);
+    return cnt;
+}
+
+/* Writes up to cap records into outRecords (stride 4 ints: nodeId, propKind, flags, value). */
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeAnimTick(JNIEnv *env, jclass cls,
+                                                   jlong handle, jint dtUs,
+                                                   jintArray outRecords) {
+    (void)cls;
+    AmApp *app = NULL;
+    uint32_t idx = 0U;
+    if (slot_acquire(handle, &app, &idx) != AM_OK) return 0;
+    jint written = 0;
+    if (g_slots[idx].anim != NULL && dtUs > 0 && outRecords != NULL) {
+        _Static_assert(AM_ANIM_MAX_SLOTS <= 64U, "packed stack array assumes <= 64 slots");
+        jsize arr_len = (*env)->GetArrayLength(env, outRecords);
+        if (!(*env)->ExceptionCheck(env) && arr_len >= 4) {
+            uint32_t cap = (uint32_t)(arr_len / 4);
+            if (cap > AM_ANIM_MAX_SLOTS) cap = AM_ANIM_MAX_SLOTS;
+            AmAnimOut outs[AM_ANIM_MAX_SLOTS];
+            uint32_t n = am_anim_tick(g_slots[idx].anim, (uint32_t)dtUs, outs, cap);
+            jint packed[AM_ANIM_MAX_SLOTS * 4];
+            for (uint32_t i = 0U; i < n; ++i) {
+                packed[i * 4U + 0U] = (jint)outs[i].node_id;
+                packed[i * 4U + 1U] = (jint)outs[i].prop_kind;
+                packed[i * 4U + 2U] = (jint)(((uint32_t)outs[i].value_format) | ((uint32_t)outs[i].settled << 8U));
+                packed[i * 4U + 3U] = (jint)outs[i].value;
+            }
+            if (n > 0U) {
+                (*env)->SetIntArrayRegion(env, outRecords, 0, (jsize)(n * 4U), packed);
+                if (!(*env)->ExceptionCheck(env)) {
+                    written = (jint)n;
+                }
+            }
+        }
+    }
+    slot_release(idx);
+    return written;
+}
+
+JNIEXPORT jint JNICALL
+Java_com_alien_touch_AlienJniBridge_nativeSheetAnchor(JNIEnv *env, jclass cls,
+                                                      jint detent, jint viewport,
+                                                      jint keyboard, jint peek, jint top) {
+    (void)env;
+    (void)cls;
+    return (jint)am_prim_sheet_anchor((int64_t)detent, (int64_t)viewport,
+                                       (int64_t)keyboard, (int64_t)peek, (int64_t)top);
 }
