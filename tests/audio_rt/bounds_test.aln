@@ -92,7 +92,7 @@
 
 ;; The number of bounds violations of one step of kind k with body b.
 (def- nv ((k ir/StepKind) (b (list ir/Stmt))) -> i64
-  (len (bd/kernel-bounds-violations (kern (list (ir/make-step "n" k 1 b))))))
+  (len (bd/kernel-bounds-violations (kern (list (ir/make-step "n" k 1 1 b))))))
 
 ;; A load of type ty from region r at index e.
 (def- ld ((ty ir/Ty) (r str) (e ir/IExpr)) -> ir/Expr (ir/XLoad ty r e))

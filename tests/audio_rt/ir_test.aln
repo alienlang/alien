@@ -44,7 +44,7 @@
                            (list (ir/make-region "s" (ir/EF32) 2 4 (ir/KState) "n")
                                  (ir/make-region "w" (ir/EF32) 4 4 (ir/KConst) "")
                                  (ir/make-region "p" (ir/EF32) 1 4 (ir/KParam) ""))
-                           (list (ir/make-step "n" (ir/SKBlock 480) 0 nil)))))
+                           (list (ir/make-step "n" (ir/SKBlock 480) 1 0 nil)))))
     (and (equal (ir/stepkind-name (ir/SKBlock 480)) "block 480")
       (equal (ir/stepkind-name (ir/SKEvent)) "event")
       (if-some (r (ir/kernel-find-region k "w"))

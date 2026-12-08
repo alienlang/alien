@@ -1,7 +1,7 @@
 ;;; audio_rt.ir -- the ADSP IR (docs/ALIEN-AUDIO-DSP-DESIGN.md section 5): value and element types, slab
 ;;; regions, index expressions, the step dialect, steps, and the kernel declaration. Pure data and small
-;;; queries; the checks live in audio_rt.layout and audio_rt.bounds (and, in later slices, audio_rt.check and
-;;; audio_rt.work). Integer constants are exact integers (any i64 value); f64 constants are f64 values.
+;;; queries; the checks live in audio_rt.layout, audio_rt.bounds, audio_rt.check, and audio_rt.work. Integer
+;;; constants are exact integers (any i64 value); f64 constants are f64 values.
 (module audio_rt.ir
   (export
     Ty TF32 TF64 TI32 TI64 TMask TF32x4 TF64x2 TI32x4 TI16x8 TMask4 TMask2 TMask8
@@ -22,7 +22,7 @@
     XExtract XInsert XHadd XIn XDelayRead XBlockIn
     Stmt SLet SSet SStore SIf SFor SLoopExit SOut SDelayWrite
     StepKind SKFrame SKBlock SKControl SKEvent stepkind-name
-    Step make-step step-node step-kind step-outs step-body
+    Step make-step step-node step-kind step-ins step-outs step-body
     Kernel make-kernel kernel-name kernel-max-frames kernel-chans-in kernel-chans-out kernel-rates kernel-ring-log2
     kernel-budget-e kernel-group-g kernel-fused kernel-ceiling kernel-regions kernel-steps
     kernel-find-region kernel-slab-regions kernel-const-regions)
@@ -180,8 +180,9 @@
     (XBlockIn (port i64) (j IExpr)))
 
   ;; Statements of the step dialect: locals, stores at index expressions, `if` on a scalar condition,
-  ;; constant-trip loops, loops bounded by a constant that may exit early (the exit test runs before each
-  ;; iteration), frame outputs, and the delay-line write primitive.
+  ;; constant-trip loops, loops bounded by a constant that may exit early (while the trip limit allows, the exit
+  ;; test runs before each iteration; after `max` iterations the loop ends without a further test), frame
+  ;; outputs, and the delay-line write primitive.
   (data Stmt
     (SLet (name str) (ty Ty) (e Expr))
     (SSet (name str) (e Expr))
@@ -201,9 +202,10 @@
     (match k ((SKFrame) "frame") ((SKBlock b) (cat "block " (str b))) ((SKControl p) (cat "control " (str p)))
       ((SKEvent) "event")))
 
-  ;; A step: the node it belongs to, its kind, the number of output ports it writes (a frame step writes ports
+  ;; A step: the node it belongs to, its kind, the number of input ports it reads (frame inputs in a frame step,
+  ;; block buffers in a block step), the number of output ports it writes (a frame step writes ports
   ;; 0 .. outs - 1 on every path; other kinds have none), and its body.
-  (struct Step (node str) (kind StepKind) (outs i64) (body (list Stmt)))
+  (struct Step (node str) (kind StepKind) (ins i64) (outs i64) (body (list Stmt)))
 
   ;; A kernel declaration: its name, `max_frames`, bus channel counts, rate set, ring capacity exponent `c`,
   ;; event budget `E`, group bound `G`, floating-point profile (`fused` allows `fma`, section 5.7), declared work

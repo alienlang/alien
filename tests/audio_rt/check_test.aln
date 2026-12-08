@@ -13,6 +13,8 @@
                         (ir/make-region "line" (ir/EF32) 16 16 (ir/KState) "n")
                         (ir/make-region "odd" (ir/EF32) 12 16 (ir/KState) "n")
                         (ir/make-region "sc" (ir/EF32) 4 16 (ir/KScratch) "n")
+                        (ir/make-region "s16" (ir/EI16) 4 16 (ir/KState) "n")
+                        (ir/make-region "zline" (ir/EF32) 0 16 (ir/KState) "n")
                         (ir/make-region "mst" (ir/EF32) 8 16 (ir/KState) "m")
                         (ir/make-region "gain" (ir/EF32) 2 4 (ir/KParam) "")
                         (ir/make-region "bk" (ir/EF32) 5 16 (ir/KBank) "")
@@ -27,19 +29,25 @@
 
 ;; The number of check violations of one step of node n, kind k, outs output ports, and body b.
 (def- nv ((k ir/StepKind) (outs i64) (b (list ir/Stmt))) -> i64
-  (len (ck/kernel-check-violations (kern t (list (ir/make-step "n" k outs b))))))
+  (len (ck/kernel-check-violations (kern t (list (ir/make-step "n" k 1 outs b))))))
 
 ;; Like nv, in the unfused profile.
 (def- nvu ((b (list ir/Stmt))) -> i64
-  (len (ck/kernel-check-violations (kern nil (list (ir/make-step "n" (ir/SKFrame) 0 b))))))
+  (len (ck/kernel-check-violations (kern nil (list (ir/make-step "n" (ir/SKFrame) 1 0 b))))))
 
 ;; A frame step with one output and body b.
 (def- fr1 ((b (list ir/Stmt))) -> i64 (nv (ir/SKFrame) 1 b))
 
-;; Shorthands.
+;; The f32 type.
 (def- f32 () -> ir/Ty (ir/TF32))
+
+;; The f32 constant 1.0.
 (def- one () -> ir/Expr (ir/XF32 1065353216))
+
+;; Frame input port 0.
 (def- x () -> ir/Expr (ir/XIn 0))
+
+;; An f32 load from region r at constant index i.
 (def- ld ((r str) (i i64)) -> ir/Expr (ir/XLoad (ir/TF32) r (ir/IConst i)))
 
 ;; Group 1: a well-typed gain step passes; type errors in operands, results, and constants are found.
@@ -118,6 +126,46 @@
          (fx= (fr1 (list (ir/SLoopExit "i" 4 c (list (ir/SStore (f32) "sc" (ir/IVar "i") (x))))
                          (ir/SOut 0 (ld "sc" 0)))) 1))))
 
+;; Group 6: dominance never trusts an index naming a data local, and covers every lane a read touches.
+(def- t-scratch2 () -> bool
+  (let* ((p0 (ir/SLet "p" (ir/TI32) (ir/XInt (ir/TI32) 0)))
+         (mp (ir/IMask 1 (ir/IVar "p")))
+         (c (ir/XFCmp (ir/FLt) (f32) (x) (one)))
+         (v4 (ir/TF32x4)))
+    (and (fx= (fr1 (list p0 (ir/SStore (f32) "sc" mp (x)) (ir/SSet "p" (ir/XInt (ir/TI32) 1)) (ir/SOut 0 (ir/XLoad (f32) "sc" mp)))) 1)
+         (fx= (fr1 (list (ir/SIf c (list p0 (ir/SStore (f32) "sc" mp (x))) (list p0 (ir/SStore (f32) "sc" mp (x))))
+                         (ir/SLet "p" (ir/TI32) (ir/XInt (ir/TI32) 1)) (ir/SOut 0 (ir/XLoad (f32) "sc" mp)))) 1)
+         (fx= (fr1 (list (ir/SStore (f32) "sc" (ir/IConst 0) (x)) (ir/SOut 0 (ir/XHadd v4 (ir/XLoad v4 "sc" (ir/IConst 0)))))) 1)
+         (fx= (fr1 (list (ir/SStore (f32) "sc" (ir/IConst 0) (x)) (ir/SStore (f32) "sc" (ir/IConst 1) (x))
+                         (ir/SStore (f32) "sc" (ir/IConst 2) (x)) (ir/SStore (f32) "sc" (ir/IConst 3) (x))
+                         (ir/SOut 0 (ir/XHadd v4 (ir/XLoad v4 "sc" (ir/IConst 0)))))) 0)
+         (fx= (fr1 (list (ir/SStore v4 "sc" (ir/IConst 0) (ir/XSplat v4 (x))) (ir/SOut 0 (ld "sc" 2)))) 0)
+         (fx= (fr1 (list (ir/SFor "i" 1 (list (ir/SStore v4 "sc" (ir/IMulc 4 (ir/IVar "i")) (ir/XSplat v4 (x)))))
+                         (ir/SOut 0 (ld "sc" 3)))) 0)
+         (fx= (fr1 (list (ir/SFor "i" 0 (list (ir/SStore (f32) "sc" (ir/IVar "i") (x)))) (ir/SOut 0 (ld "sc" 0)))) 2))))
+
+;; Group 7: delay lines only through their primitives, i16 stores and lanes saturated, scalar shifts and
+;; integer comparisons, lane-shaped mask selects, declared input ports, and bounded port counts.
+(def- t-roles () -> bool
+  (let* ((i4 (ir/XSplat (ir/TI32x4) (ir/XInt (ir/TI32) 1)))
+         (m4 (ir/XFCmp (ir/FLt) (ir/TF32x4) (ir/XSplat (ir/TF32x4) (x)) (ir/XSplat (ir/TF32x4) (one)))))
+    (and (fx= (fr1 (list (ir/SDelayWrite "line" (x)) (ir/SOut 0 (ld "line" 0)))) 1)
+         (fx= (fr1 (list (ir/SDelayWrite "line" (x)) (ir/SStore (f32) "line" (ir/IConst 0) (x)) (ir/SOut 0 (x)))) 1)
+         (fx= (fr1 (list (ir/SStore (ir/TI32) "s16" (ir/IConst 0) (ir/XInt (ir/TI32) 32768)) (ir/SOut 0 (x)))) 1)
+         (fx= (fr1 (list (ir/SStore (ir/TI32) "s16" (ir/IConst 0) (ir/XInt (ir/TI32) -32768)) (ir/SOut 0 (x)))) 0)
+         (fx= (fr1 (list (ir/SStore (ir/TI32) "s16" (ir/IConst 0) (ir/XIUn (ir/ISat16) (ir/TI32) (ir/XInt (ir/TI32) 99999)))
+                         (ir/SOut 0 (x)))) 0)
+         (fx= (fr1 (list (ir/SLet "h" (ir/TI16x8) (ir/XSplat (ir/TI16x8) (ir/XInt (ir/TI32) 70000))) (ir/SOut 0 (x)))) 1)
+         (fx= (fr1 (list (ir/SLet "s" (ir/TI32x4) (ir/XIBin (ir/IShl) (ir/TI32x4) i4 i4)) (ir/SOut 0 (x)))) 1)
+         (fx= (fr1 (list (ir/SLet "s" (ir/TMask4) (ir/XICmp (ir/ILtS) (ir/TI32x4) i4 i4)) (ir/SOut 0 (x)))) 1)
+         (fx= (fr1 (list (ir/SLet "s" (ir/TI32x4) (ir/XIBin (ir/IAddW) (ir/TI32x4) i4 i4)) (ir/SOut 0 (x)))) 0)
+         (fx= (fr1 (list (ir/SLet "m" (ir/TMask4) (ir/XSelect (ir/TMask4) m4 m4 m4)) (ir/SOut 0 (x)))) 0)
+         (fx= (fr1 (list (ir/SLet "m" (ir/TMask4) (ir/XSelect (ir/TMask4) (ir/XFCmp (ir/FLt) (f32) (x) (one)) m4 m4)) (ir/SOut 0 (x)))) 1)
+         (fx= (fr1 (list (ir/SOut 0 (ir/XIn 1)))) 1)
+         (fx= (fr1 (list (ir/SDelayWrite "zline" (x)) (ir/SOut 0 (x)))) 1)
+         (fx= (nv (ir/SKBlock 4) 0 (list (ir/SStore (f32) "st" (ir/IConst 0) (ir/XBlockIn 1 (ir/IConst 0))))) 1)
+         (fx= (len (ck/kernel-check-violations (kern t (list (ir/make-step "n" (ir/SKFrame) 1 1152921504606846975 nil))))) 1))))
+
 ;; Group 5: step kinds: inputs, outputs, delay lines, and block buffers only where they exist; every output
 ;; written on every path; scalar mask conditions; loop counters only through index expressions.
 (def- t-kinds () -> bool
@@ -151,4 +199,4 @@
 
 ;; Entry point: 0 when every group passes.
 (def main () -> i64
-  (first-fail (list (t-types) (t-ops) (t-perm) (t-scratch) (t-kinds)) 1))
+  (first-fail (list (t-types) (t-ops) (t-perm) (t-scratch) (t-kinds) (t-scratch2) (t-roles)) 1))

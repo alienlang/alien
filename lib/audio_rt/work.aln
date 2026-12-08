@@ -1,10 +1,11 @@
 ;;; audio_rt.work -- the work bound (docs/ALIEN-AUDIO-DSP-DESIGN.md section 6.3). Pure.
 ;;; The cost semantics is the Lean model's `staticBound` over `Prog` (bench/verify/audio_rt/AdspModel.lean.in):
-;;; every IR operation is a `prim` costing 1 (constants and names cost nothing), sequencing is `chain`, an `if`
-;;; is `branch` (1 plus the dearer arm, after its test), a constant-trip loop of `n` iterations is `counted n`
-;;; (`n * (body + 1) + 1`), and a loop bounded by `m` that may exit early is `upTo m` over its exit test and body,
-;;; followed by one more exit test. A step's bound is therefore at least the cost of every execution of it
-;;; (`cost_le_bound`).
+;;; every IR operation is a `prim` costing 1, code that executes no operation (constants, names, empty arms and
+;;; bodies) is `skip` costing 0, sequencing is `chain`, an `if` is `branch` (1 plus the dearer arm, after its
+;;; test), a constant-trip loop of `n` iterations is `counted n` (`n * (body + 1) + 1`), and a loop bounded by
+;;; `m` that may exit early is `upTo m` over its exit test and body (`m * (test + body + 1) + 1`; after `m`
+;;; iterations the loop ends without a further test). A step's bound is therefore at least the cost of every
+;;; execution of it (`cost_le_bound`). Costs are exact integers, so no bound can wrap.
 ;;; A call of `frames` frames is bounded by `frames * (A_seg + the frame steps) + K_seg * segments + the block,
 ;;; control, and event steps + C_fix`, where segments is at most `E + 1 + the sum over block and control nodes of
 ;;; ((frames + B - 1) / B + 1)` (`segments_count_le`), each block or control node runs its step at most
@@ -13,12 +14,12 @@
 ;;; scheduler template's own costs, which the template supplies. Crossfade terms join with crossfaded filters.
 (module audio_rt.work
   (export iexpr-cost expr-cost stmts-cost step-cost Template make-template template-a-seg template-k-seg
-          template-ev template-fixed call-bound ceiling-violations)
+          template-ev template-fixed call-bound ceiling-violations trips-violations)
 
   (import audio_rt.ir :as ir)
 
-  ;; The larger of two integers.
-  (def- imax ((a i64) (b i64)) -> i64 (if (fx> a b) a b))
+  ;; The larger of two exact integers.
+  (def- imax ((a int) (b int)) -> int (if (< a b) b a))
 
   ;; The operations in an index expression: one per sum, multiple, mask, and clamp.
   (def iexpr-cost ((e ir/IExpr)) -> i64
@@ -54,53 +55,72 @@
       ((ir/XBlockIn _ j) (fx+ 1 (iexpr-cost j)))))
 
   ;; The static bound of a statement list: the sum of its statements' bounds (`chain`).
-  (def stmts-cost ((ss (list ir/Stmt))) -> i64
-    (if (null ss) 0 (fx+ (stmt-cost (car ss)) (stmts-cost (cdr ss)))))
+  (def stmts-cost ((ss (list ir/Stmt))) -> int
+    (if (null ss) 0 (+ (stmt-cost (car ss)) (stmts-cost (cdr ss)))))
 
   ;; The static bound of one statement.
-  (def- stmt-cost ((s ir/Stmt)) -> i64
+  (def- stmt-cost ((s ir/Stmt)) -> int
     (match s
       ((ir/SLet _ _ e) (expr-cost e))
       ((ir/SSet _ e) (expr-cost e))
-      ((ir/SStore _ _ idx v) (fx+ 1 (fx+ (iexpr-cost idx) (expr-cost v))))
-      ((ir/SIf c th el) (fx+ (expr-cost c) (fx+ 1 (imax (stmts-cost th) (stmts-cost el)))))
-      ((ir/SFor _ n body) (fx+ (fx* n (fx+ (stmts-cost body) 1)) 1))
-      ((ir/SLoopExit _ m ex body) (fx+ (fx+ (fx* m (fx+ (fx+ (expr-cost ex) (stmts-cost body)) 1)) 1) (expr-cost ex)))
-      ((ir/SOut _ e) (fx+ 1 (expr-cost e)))
-      ((ir/SDelayWrite _ v) (fx+ 1 (expr-cost v)))))
+      ((ir/SStore _ _ idx v) (+ 1 (+ (iexpr-cost idx) (expr-cost v))))
+      ((ir/SIf c th el) (+ (expr-cost c) (+ 1 (imax (stmts-cost th) (stmts-cost el)))))
+      ((ir/SFor _ n body) (+ (* n (+ (stmts-cost body) 1)) 1))
+      ((ir/SLoopExit _ m ex body) (+ (* m (+ (+ (expr-cost ex) (stmts-cost body)) 1)) 1))
+      ((ir/SOut _ e) (+ 1 (expr-cost e)))
+      ((ir/SDelayWrite _ v) (+ 1 (expr-cost v)))))
 
   ;; The static bound of one step.
-  (def step-cost ((st ir/Step)) -> i64 (stmts-cost (ir/step-body st)))
+  (def step-cost ((st ir/Step)) -> int (stmts-cost (ir/step-body st)))
+
+  ;; The loops of a statement list whose trip limit is below 1, as messages (their formulas would undercount).
+  (def trips-violations ((ss (list ir/Stmt))) -> (list str)
+    (if (null ss)
+      nil
+      (append
+        (match (car ss)
+          ((ir/SFor v n body) (append (if (fx< n 1) (list (cat "loop '" v "' has fewer than one iteration")) nil) (trips-violations body)))
+          ((ir/SLoopExit v m _ body) (append (if (fx< m 1) (list (cat "loop '" v "' has a trip limit below one")) nil) (trips-violations body)))
+          ((ir/SIf _ th el) (append (trips-violations th) (trips-violations el)))
+          (_ nil))
+        (trips-violations (cdr ss)))))
 
   ;; The scheduler template's own costs: per frame and loop control (`A_seg`), per segment (`K_seg`), per
   ;; admitted unit beyond its event step (`ev`), and per call (`fixed`).
   (struct Template (a-seg i64) (k-seg i64) (ev i64) (fixed i64))
 
-  ;; The number of times a node of period b can run its step in a call of `frames` frames.
-  (def- runs ((frames i64) (b i64)) -> i64 (fx+ (fx/ (fx+ frames (fx- b 1)) b) 1))
+  ;; The number of times a node of period b (positive) can run its step in a call of `frames` frames,
+  ;; ((frames + b - 1) / b + 1), computed without forming frames + b - 1.
+  (def- runs ((frames i64) (b i64)) -> i64
+    (if (fx<= frames 0) 1 (fx+ (fx+ (fx/ (fx- frames 1) b) 1) 1)))
 
-  ;; Sum the frame-step costs, the block and control terms, the segment count, and the dearest event step over
-  ;; the steps; returns (frame-cost periodic-cost segments-from-periodic max-event-cost).
-  (def- tally ((sts (list ir/Step)) (frames i64) (acc (vec i64))) -> (vec i64)
+  ;; Running sums over a kernel's steps: the frame-step costs, the block and control step charges, the block
+  ;; and control runs (each a segment end), and the dearest event step.
+  (struct Tally (frame int) (periodic int) (runs int) (ev int))
+
+  ;; Add each step's contribution to the tally.
+  (def- tally ((sts (list ir/Step)) (frames i64) (acc Tally)) -> Tally
     (if (null sts)
       acc
       (let* ((st (car sts)) (c (step-cost st)))
         (tally (cdr sts) frames
                (match (ir/step-kind st)
-                 ((ir/SKFrame) (vec (fx+ (at acc 0) c) (at acc 1) (at acc 2) (at acc 3)))
-                 ((ir/SKBlock b) (vec (at acc 0) (fx+ (at acc 1) (fx* (runs frames b) c)) (fx+ (at acc 2) (runs frames b)) (at acc 3)))
-                 ((ir/SKControl p) (vec (at acc 0) (fx+ (at acc 1) (fx* (runs frames p) c)) (fx+ (at acc 2) (runs frames p)) (at acc 3)))
-                 ((ir/SKEvent) (vec (at acc 0) (at acc 1) (at acc 2) (imax (at acc 3) c))))))))
+                 ((ir/SKFrame) (tally-with-frame acc (+ (tally-frame acc) c)))
+                 ((ir/SKBlock b) (make-tally (tally-frame acc) (+ (tally-periodic acc) (* (runs frames b) c))
+                                             (+ (tally-runs acc) (runs frames b)) (tally-ev acc)))
+                 ((ir/SKControl p) (make-tally (tally-frame acc) (+ (tally-periodic acc) (* (runs frames p) c))
+                                               (+ (tally-runs acc) (runs frames p)) (tally-ev acc)))
+                 ((ir/SKEvent) (tally-with-ev acc (imax (tally-ev acc) c))))))))
 
   ;; The work bound of a call of `frames` frames with event budget e: the frame work, the segment work, every
   ;; block and control step a call can run, every admitted unit, and the per-call constant.
-  (def call-bound ((k ir/Kernel) (tm Template) (frames i64)) -> i64
-    (let* ((tl (tally (ir/kernel-steps k) frames (vec 0 0 0 0)))
+  (def call-bound ((k ir/Kernel) (tm Template) (frames i64)) -> int
+    (let* ((tl (tally (ir/kernel-steps k) frames (make-tally 0 0 0 0)))
            (e (ir/kernel-budget-e k))
-           (segments (fx+ (fx+ e 1) (at tl 2))))
-      (fx+ (fx* frames (fx+ (template-a-seg tm) (at tl 0)))
-           (fx+ (fx* (template-k-seg tm) segments)
-                (fx+ (at tl 1) (fx+ (fx* e (fx+ (template-ev tm) (at tl 3))) (template-fixed tm)))))))
+           (segments (+ (+ e 1) (tally-runs tl))))
+      (+ (* frames (+ (template-a-seg tm) (tally-frame tl)))
+         (+ (* (template-k-seg tm) segments)
+            (+ (tally-periodic tl) (+ (* e (+ (template-ev tm) (tally-ev tl))) (template-fixed tm)))))))
 
   ;; True when a period is positive.
   (def- periods-ok-p ((sts (list ir/Step))) -> bool
@@ -108,12 +128,21 @@
           (t (and (match (ir/step-kind (car sts)) ((ir/SKBlock b) (fx> b 0)) ((ir/SKControl p) (fx> p 0)) (_ t))
                   (periods-ok-p (cdr sts))))))
 
-  ;; The work violations of a kernel: positive block sizes and control periods, a `max_frames` from 1 to 4096,
-  ;; and a certified maximum `W_max = call-bound(max_frames)` within the declared ceiling.
+  ;; The loop violations of every step.
+  (def- steps-trips ((sts (list ir/Step)) (acc (list str))) -> (list str)
+    (if (null sts) acc (steps-trips (cdr sts) (append acc (trips-violations (ir/step-body (car sts)))))))
+
+  ;; The work violations of a kernel: loops that run at least once, positive block sizes and control periods,
+  ;; non-negative template costs and event budget, a `max_frames` from 1 to 4096, and a certified maximum
+  ;; `W_max = call-bound(max_frames)` within the declared ceiling, compared exactly.
   (def ceiling-violations ((k ir/Kernel) (tm Template)) -> (list str)
-    (let ((mf (ir/kernel-max-frames k)))
-      (cond ((not (periods-ok-p (ir/kernel-steps k))) (list "every block size and control period must be positive"))
+    (let ((mf (ir/kernel-max-frames k)) (lv (steps-trips (ir/kernel-steps k) nil)))
+      (cond ((not (null lv)) lv)
+            ((not (periods-ok-p (ir/kernel-steps k))) (list "every block size and control period must be positive"))
+            ((or (fx< (template-a-seg tm) 0) (fx< (template-k-seg tm) 0) (fx< (template-ev tm) 0) (fx< (template-fixed tm) 0)
+                 (fx< (ir/kernel-budget-e k) 0))
+             (list "template costs and the event budget must be non-negative"))
             ((or (fx< mf 1) (fx> mf 4096)) (list "max_frames must be from 1 to 4096"))
             (t (let ((w (call-bound k tm mf)))
-                 (if (fx<= w (ir/kernel-ceiling k)) nil
+                 (if (<= w (ir/kernel-ceiling k)) nil
                    (list (cat "the certified work bound " (str w) " exceeds the declared ceiling " (str (ir/kernel-ceiling k)))))))))))
