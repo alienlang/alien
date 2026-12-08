@@ -1,0 +1,63 @@
+#!/usr/bin/env alien-run
+;;; Alien ML mobile (ml_mobile) test runner: every suite of tests/ml_mobile/, fail-closed, with each
+;;; suite's [SKIP] lines preserved (docs/ALIEN-ML-MOBILE-DESIGN.md, Section 10.2).
+;;; Usage: run_ml_mobile_tests.aln [--fast|--full] SCRATCH_DIR
+
+(import sh :as sh)
+(import str :as s)
+
+;; The manifest: every file under tests/ml_mobile/ and every lib/ml_mobile/ module, with the suite that
+;; executes it. tools/scripts/check-test-hygiene.aln fails on any file or module missing here.
+(def- manifest () -> (list (pair str str))
+  (list (cons "run_ml_mobile_tests.aln" "runner")
+        (cons "test_kernels_bitexact.aln" "bit-exact kernels")
+        (cons "kernels_harness.c" "bit-exact kernels")
+        (cons "ref_numerics" "strict pure compile, bit-exact kernels")))
+
+;; Pure lib/ml_mobile modules, each compiled alone with --caps none --strict-types.
+(def- pure-modules () -> (list str)
+  (list "ref_numerics"))
+
+;; Surface a child's output and normalize its status to zero or one failure.
+(def- run ((label str) (argv (list str))) -> i64 (!io !exec)
+  (progn
+    (print (cat "\n=== " (cat label " ===")))
+    (let* ((r (sh/exec-cmd argv ""))
+           (rc (at r 0))
+           (out (at r 1))
+           (err (at r 2)))
+      (if (fx> (len out) 0) (print out) nil)
+      (if (fx> (len err) 0) (print-err err) nil)
+      (if (fx= rc 0)
+        (progn (print (cat "[PASS] " label)) 0)
+        (progn (print-err (cat "[FAIL] " (cat label (cat " (rc=" (cat (str rc) ")"))))) 1)))))
+
+;; Compile every pure module as a library object under the strictest flags.
+(def- pure-loop ((mods (list str)) (dir str) (fails i64)) -> i64 (!io !exec)
+  (if (null mods)
+    fails
+    (let* ((name (car mods))
+           (f (fx+ fails (run (cat "strict pure compile: lib/ml_mobile/" name)
+                              (list "build/alien" "--lib-dir" "lib" "--strict-types" "--caps" "none"
+                                    "--file" (cat "lib/ml_mobile/" (cat name ".aln")) "--lib"
+                                    "--out-obj" (cat dir (cat "/" (cat name ".o"))))))))
+      (pure-loop (cdr mods) dir f))))
+
+;; The bit-exact kernel suite against the Alien reference.
+(def- kernels ((dir str)) -> i64 (!io !exec)
+  (run "bit-exact kernels (scalar tier, GCC and Clang, -O0/-O2/-O3/-Os)"
+       (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+             "tests/ml_mobile/test_kernels_bitexact.aln" (cat dir "/kernels"))))
+
+(def xa-cli-main () -> i64 (!io !exec !fs !fs-ro)
+  (let* ((args (cdr (sys-argv)))
+         (rest (if (and (not (null args)) (s/starts-with (car args) "--")) (cdr args) args))
+         (dir (if (null rest) "/tmp/ampk-tests" (car rest)))
+         (_ (sh/mkdir-p dir))
+         (_ (print (cat "[INFO] manifest: " (cat (str (len (manifest))) " files and modules"))))
+         (f1 (pure-loop (pure-modules) dir 0))
+         (f2 (kernels dir))
+         (fails (fx+ f1 f2)))
+    (if (fx= fails 0)
+      (progn (print "\n[PASS] ml_mobile: every suite passed") 0)
+      (progn (print-err (cat "\n[FAIL] ml_mobile: " (cat (str fails) " suite(s) failed"))) 1))))
