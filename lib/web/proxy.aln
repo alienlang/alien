@@ -1411,9 +1411,6 @@
           ((and (fx> nd 0) (chunk-ext-ok-p s i eol nil)) (fxor (fxshl acc 11) (fx- eol i)))
           (t -1)))))
 
-  ;; Bytes one chunk-size line may hold before its CRLF (size digits plus extensions).
-  (def- UP-CHUNK-LINE-MAX () -> i64 1024)
-
   ;; Initial chunk budget word: chunk extension bytes allowed per body in the low 20 bits (64 KiB) and chunks above
   ;; them, 65536 or one per 16 bytes of the body limit when that is larger, so tiny chunks cannot buy unbounded
   ;; per-chunk work while legitimately streamed bodies still fit.
@@ -1428,20 +1425,24 @@
 
   ;; Decode an HTTP/1.1 chunked upstream body from buf[pos..) and fd into sb in O(wire) time: chunk data is appended
   ;; in place with no per-chunk copy of the buffered rest; rem is the body bytes still allowed and bud the chunk
-  ;; budget word. BrLimit reports body or budget overruns; BrFail reports malformed framing, timeouts and EOF.
+  ;; budget word. A chunk-size line holds at most 1024 bytes before its CRLF, and a one-digit line (a chunk under 16
+  ;; bytes or the last chunk) skips the line scan. BrLimit reports body or budget overruns; BrFail reports malformed
+  ;; framing, timeouts and EOF.
   (def- upstream-read-chunked ((fd i64) (buf str) (pos i64) (sb !strbuf) (rem i64) (bud i64) (dl-ns i64))
     -> BodyReadRes !io
     (let ((eol (string-find buf "\r\n" pos)))
       (cond
         ((fx< eol 0)
-         (if (fx> (fx- (len buf) pos) (fx+ (UP-CHUNK-LINE-MAX) 1))
+         (if (fx> (fx- (len buf) pos) 1025)
            (BrFail 502)
            (match (read-more-buf fd (if (fx= pos 0) buf (sub buf pos (len buf))) dl-ns)
              ((res/Err st) (BrFail st))
              ((res/Ok nb) (upstream-read-chunked fd nb 0 sb rem bud dl-ns)))))
-        ((fx> (fx- eol pos) (UP-CHUNK-LINE-MAX)) (BrFail 502))
+        ((fx> (fx- eol pos) 1024) (BrFail 502))
         (t
-         (let* ((pk (chunk-line-scan buf pos eol 0 0))
+         (let* ((pk (if (fx= eol (fx+ pos 1))
+                      (let ((v (hex-val (byte buf pos)))) (if (fx< v 0) -1 (fxshl v 11)))
+                      (chunk-line-scan buf pos eol 0 0)))
                 (csz (fxshr pk 11))
                 (ext (fxand pk 2047))
                 (dend (fx+ (fx+ eol 2) csz)))
@@ -1497,11 +1498,35 @@
            ((res/Ok nb) (upstream-chunk-crlf fd nb 0 sb rem bud dl-ns)))))))
 
   ;; Decode a chunked upstream body whose first bytes are rest, with the body limit clamped to the 2^28-byte
-  ;; string builder cap.
+  ;; string builder cap. The first chunk-size line is parsed before any builder exists: a buffered empty body or
+  ;; single chunk (data, CRLF, then a bare "0" line) is answered from rest, a buffered first chunk followed by more
+  ;; is pushed and charged here (one line never exhausts a fresh budget), and anything else starts the general
+  ;; decoder at rest[0..).
   (def- upstream-read-chunked-body ((fd i64) (rest str) (max-body i64) (dl-ns i64)) -> BodyReadRes !io
     (let* ((mb (if (fx> max-body 268435456) 268435456 max-body))
-           (cap (if (fx< (len rest) 64) 64 (len rest))))
-      (upstream-read-chunked fd rest 0 (strbuf-new (if (fx< mb cap) mb cap)) mb (up-chunk-budget mb) dl-ns)))
+           (n (len rest))
+           (eol (string-find rest "\r\n" 0))
+           (pk (cond
+                 ((or (fx< eol 0) (fx> eol 1024)) -1)
+                 ((fx= eol 1) (let ((v (hex-val (byte rest 0)))) (if (fx< v 0) -1 (fxshl v 11))))
+                 (t (chunk-line-scan rest 0 eol 0 0))))
+           (csz (fxshr pk 11))
+           (dstart (fx+ eol 2))
+           (dend (fx+ dstart csz))
+           (crlf (and (fx> csz 0) (fx<= csz mb) (fx<= (fx+ dend 2) n) (fx= (byte rest dend) 13)
+                      (fx= (byte rest (fx+ dend 1)) 10))))
+      (cond
+        ((fx= csz 0) (BrOk ""))
+        ((and crlf (fx<= (fx+ dend 5) n) (fx= (byte rest (fx+ dend 2)) 48) (fx= (byte rest (fx+ dend 3)) 13)
+              (fx= (byte rest (fx+ dend 4)) 10))
+         (BrOk (sub rest dstart dend)))
+        (t
+         (let* ((n64 (if (fx< n 64) 64 n))
+                (cap (if (fx< mb n64) mb n64)))
+           (if crlf
+             (upstream-read-chunked fd rest (fx+ dend 2) (strbuf-push-slice! (strbuf-new cap) rest dstart dend)
+               (fx- mb csz) (fx- (up-chunk-budget mb) (fx+ 1048576 (fxand pk 2047))) dl-ns)
+             (upstream-read-chunked fd rest 0 (strbuf-new cap) mb (up-chunk-budget mb) dl-ns)))))))
 
   ;; True iff hs already contains a Content-Type header (case-insensitive).
   (def- has-content-type-p ((hs (list (pair str str)))) -> bool
