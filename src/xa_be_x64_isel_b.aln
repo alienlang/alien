@@ -2037,11 +2037,12 @@
             ((equal opstr "l.hl.get") (xa-be-x64-store-gpr d0-xloc 13 st))
             ((equal opstr "l.hl.set") (xa-be-x64-load-op-gpr (car args) 13 loc-map vmap fr nil data-map st))
             (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))))
-         (105 ;; l.i*: l.i64.to.ptr, l.icache.flush
+         (105 ;; l.i*: l.i64.to.ptr, l.icache.flush, l.isa
           (cond
             ((equal opstr "l.i64.to.ptr")
              (xa-be-x64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
             ((equal opstr "l.icache.flush") st)
+            ((equal opstr "l.isa") (xa-be-x64-lower-isa ins dsts args loc-map vmap fr data-map st))
             (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))))
          (98 (xa-be-x64-lower-inst-op-lb ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)) ;; l.b*: l.bitcast, l.bswap
          (114 (xa-be-x64-lower-inst-op-lr ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)) ;; l.r*: l.rotr32

@@ -741,7 +741,7 @@ func xaBeX64RcsCheck(xs any, csOffM any, hasCall any) any {
 		op := alHead(ins)
 		__xar_case_k := op
 		switch __xar_case_k {
-		case 53, 60, 103, 104:
+		case 53, 60, 103, 104, 227, 228, 229, 230, 231, 232, 233, 234, 235, 236, 237:
 			return alCons(nil, nil)
 		case 9, 59:
 			return xaBeX64RcsCheck(alTail(xs), csOffM, true)

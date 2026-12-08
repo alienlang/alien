@@ -488,7 +488,7 @@ def xa_be_x64_rcs_check(xs, cs_off_m, has_call):
         ins = head(xs)
         op = head(ins)
         __xar_case_k = op
-        if al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 104):
+        if al_equal(__xar_case_k, 53) or al_equal(__xar_case_k, 60) or al_equal(__xar_case_k, 103) or al_equal(__xar_case_k, 104) or al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 229) or al_equal(__xar_case_k, 230) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 232) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 234) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236) or al_equal(__xar_case_k, 237):
             return cons(None, None)
         elif al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 59):
             return xa_be_x64_rcs_check(tail(xs), cs_off_m, True)

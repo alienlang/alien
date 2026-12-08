@@ -2017,6 +2017,16 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
         (Opstr =:= "h.fx.div") orelse
         (Opstr =:= "h.fx.mod")),
     SysP = (Opstr =:= "l.sys"),
+    IsaP = (Opstr =:= "l.isa"),
+    IsaKind = case al_truthy(IsaP) of
+        true ->
+            Ka = xa_air_v_get_attr(xa_air_inst_attrs(Ins), "isa"),
+            case ((not (Ka =:= nil orelse Ka =:= [])) andalso is_list(al_cdr(Ka))) of
+                true -> al_cdr(Ka);
+                false -> ""
+            end;
+        false -> ""
+    end,
     Clobbers = case al_truthy(ExtCallP) of
         true -> (xa_air_ra_tgt_all_caller(Target) ++ xa_air_ra_tgt_root(Target));
         false -> case (al_truthy(CallP) orelse
@@ -2026,13 +2036,25 @@ xa_air_ra_bridge_inst(Ins, Vmap, VrepM, Target) ->
             true -> xa_air_ra_tgt_all_caller(Target);
             false -> case al_truthy(InNursP) of
                 true -> ["r10", "flags"];
-                false -> case (al_truthy(X64P) andalso al_truthy(SysP)) of
-                    true -> ["rax", "rcx", "r11"];
-                    false -> case al_truthy(SysP) of
-                        true -> xa_air_ra_tgt_scratch(Target);
-                        false -> case (al_truthy(X64P) andalso (al_truthy(SdivP) orelse al_truthy(MulClobP))) of
-                            true -> ["rax", "rdx"];
-                            false -> nil
+                false -> case (al_truthy(X64P) andalso al_truthy(IsaP)) of
+                    true -> ["rax", "rcx", "rdx", "flags"];
+                    false -> case (al_truthy(IsaP) andalso ((IsaKind =:= "a64-hvc0") orelse (IsaKind =:= "a64-smc0"))) of
+                        true -> al_cons("flags", xa_air_ra_tgt_all_caller(Target));
+                        false -> case (al_truthy(IsaP) andalso ((IsaKind =:= "a64-rndr") orelse (IsaKind =:= "a64-rndrrs"))) of
+                            true -> al_cons("flags", xa_air_ra_tgt_scratch(Target));
+                            false -> case al_truthy(IsaP) of
+                                true -> xa_air_ra_tgt_scratch(Target);
+                                false -> case (al_truthy(X64P) andalso al_truthy(SysP)) of
+                                    true -> ["rax", "rcx", "r11"];
+                                    false -> case al_truthy(SysP) of
+                                        true -> xa_air_ra_tgt_scratch(Target);
+                                        false -> case (al_truthy(X64P) andalso (al_truthy(SdivP) orelse al_truthy(MulClobP))) of
+                                            true -> ["rax", "rdx"];
+                                            false -> nil
+                                        end
+                                    end
+                                end
+                            end
                         end
                     end
                 end

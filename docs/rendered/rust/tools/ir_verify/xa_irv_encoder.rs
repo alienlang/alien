@@ -465,7 +465,23 @@ fn xav_gen_fpx_ops(acc: Vec<Val>) -> Vec<Val> {
     let __th_10 = xav_gen_cross(223, vec![r, r, vec![0, 3, 7]], __th_9);
     let __th_11 = xav_gen_cross(224, rr, __th_10);
     let __th_12 = xav_gen_cross(225, rr, __th_11);
-    xav_gen_cross(226, vec![r, r, vec![0]], __th_12)
+    let __th_13 = xav_gen_cross(226, vec![r, r, vec![0]], __th_12);
+    let __th_14 = xav_gen_cross(235, vec![vec![0, 3, 7, 8, 11, 15]], __th_13);
+    let __th_15 = xav_gen_cross(236, vec![vec![0, 3, 7, 8, 11, 15]], __th_14);
+    append(
+        vec![
+            vec![227],
+            vec![228],
+            vec![229],
+            vec![230],
+            vec![231],
+            vec![232],
+            vec![233],
+            vec![234],
+            vec![237]
+        ],
+        __th_15
+    )
 }
 
 /// Build exhaustive executable IR covering all 172 executable opcodes in 0..179 (excluding data pseudos 46..50 and

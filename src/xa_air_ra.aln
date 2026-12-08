@@ -1144,6 +1144,11 @@
          (mul-clob-p (or (equal opstr "l.mulh") (equal opstr "l.umulh")
                          (equal opstr "l.mul.ovf") (equal opstr "h.fx.div") (equal opstr "h.fx.mod")))
          (sys-p (equal opstr "l.sys"))
+         (isa-p (equal opstr "l.isa"))
+         (isa-kind (if isa-p
+                     (let ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa")))
+                       (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
+                     ""))
          (clobbers
            (cond
              (ext-call-p
@@ -1151,6 +1156,12 @@
              ((or call-p arena-exit-p safepoint-p arena-enter-p)
               (xa-air-ra-tgt-all-caller target))
              (in-nurs-p (list "r10" "flags"))
+             ((and x64-p isa-p) (list "rax" "rcx" "rdx" "flags"))
+             ((and isa-p (or (equal isa-kind "a64-hvc0") (equal isa-kind "a64-smc0")))
+              (cons "flags" (xa-air-ra-tgt-all-caller target)))
+             ((and isa-p (or (equal isa-kind "a64-rndr") (equal isa-kind "a64-rndrrs")))
+              (cons "flags" (xa-air-ra-tgt-scratch target)))
+             (isa-p (xa-air-ra-tgt-scratch target))
              ((and x64-p sys-p) (list "rax" "rcx" "r11"))
              (sys-p (xa-air-ra-tgt-scratch target))
              ((and x64-p (or sdiv-p mul-clob-p)) (list "rax" "rdx"))

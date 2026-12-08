@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 153 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 154 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_inst_bounds/8, xav_amir_check_bounds_loop/8, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
 
@@ -754,6 +754,24 @@ xav_amir_rt_data_lbl_p(Lbl) ->
             end
     end.
 
+%% Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+% local
+% -spec xav_amir_check_d4a_isa(any(), string(), integer(), boolean(), integer(), integer()) -> string() | nil.
+xav_amir_check_d4a_isa(Ins, FnName, Idx, StrictP, Op, Alen) ->
+    case ((Op =:= 235) orelse (Op =:= 236)) of
+        true -> case ((Alen =:= 2) andalso al_truthy(xav_reg_ok_p(xav_i1(Ins)))) of
+            true -> nil;
+            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid rdrand/rdseed operand in op " ++ al_str(Op))
+        end;
+        false -> case al_truthy(StrictP) of
+            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden privileged ISA op under --strict-unpriv: " ++ al_str(Op));
+            false -> case (not (Alen =:= 1)) of
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": unexpected operands on 0-arg op " ++ al_str(Op));
+                false -> nil
+            end
+        end
+    end.
+
 %% Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 %% Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 %% minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -768,12 +786,12 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 226) orelse
+                (Op > 237) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
                 (Op =:= 182)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..226: " ++ al_str(Op));
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..237: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -967,6 +985,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden raw syscall under --strict-unpriv");
                             false -> xav_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries)
                         end;
+                        AlCase_14 when AlCase_14 =:= 227; AlCase_14 =:= 228; AlCase_14 =:= 229; AlCase_14 =:= 230; AlCase_14 =:= 231; AlCase_14 =:= 232; AlCase_14 =:= 233; AlCase_14 =:= 234; AlCase_14 =:= 235; AlCase_14 =:= 236; AlCase_14 =:= 237 -> xav_amir_check_d4a_isa(Ins, FnName, Idx, StrictP, Op, Alen);
                         183 -> case ((Alen =:= 3) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(fixnump(xav_i2(Ins))) andalso
@@ -1949,7 +1968,7 @@ xav_amir_nhr_scan_insts(Insts, Idx, BlkStart, Imap, L2b, StrictNoalloc, AllowR12
             end,
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 226) orelse
+                (Op > 237) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse

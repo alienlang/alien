@@ -332,7 +332,7 @@
     (let* ((ins (car xs))
            (op (car ins)))
       (case op
-        ((53 60 103 104) (cons nil nil))
+        ((53 60 103 104 227 228 229 230 231 232 233 234 235 236 237) (cons nil nil))
         ((9 59) (xa-be-x64-rcs-check (cdr xs) cs-off-m t))
         (3
          (if (and (fx= (nth 1 ins) 5) (has cs-off-m (nth 2 ins)))

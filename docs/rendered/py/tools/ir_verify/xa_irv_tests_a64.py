@@ -220,15 +220,15 @@ def xav_a64_neg_priv_cases() -> list[Any]:
         ],
         [
             "a64-neg-priv-hvc",
-            None,
+            True,
             xav_a64_dump("xfn_a64n2", [[sym("lbl"), "xfn_a64n2"], [sym("hvc"), 0], [sym("ret")]]),
-            "forbidden privileged/system instruction: hvc"
+            "forbidden privileged/system instruction under --strict-unpriv: hvc"
         ],
         [
             "a64-neg-priv-smc",
-            None,
+            True,
             xav_a64_dump("xfn_a64n3", [[sym("lbl"), "xfn_a64n3"], [sym("smc"), 0], [sym("ret")]]),
-            "forbidden privileged/system instruction: smc"
+            "forbidden privileged/system instruction under --strict-unpriv: smc"
         ],
         [
             "a64-neg-priv-msr-tpidr",
@@ -279,6 +279,24 @@ def xav_a64_neg_priv_cases() -> list[Any]:
                 [sym("ret")]
             ]),
             "unvalidated indirect call blr x0"
+        ],
+        [
+            "a64-neg-d4a-mrs-disallowed-sysreg",
+            None,
+            xav_a64_dump("xfn_a64n11", [[sym("lbl"), "xfn_a64n11"], [sym("mrs-sysreg"), 0, 16512], [sym("ret")]]),
+            "disallowed mrs-sysreg encoding: 16512"
+        ],
+        [
+            "a64-neg-d4a-msr-readonly-sysreg",
+            None,
+            xav_a64_dump("xfn_a64n12", [[sym("lbl"), "xfn_a64n12"], [sym("msr-sysreg"), 0, 22816], [sym("ret")]]),
+            "disallowed msr-sysreg encoding: 22816"
+        ],
+        [
+            "a64-neg-d4a-msr-from-x28",
+            None,
+            xav_a64_dump("xfn_a64n13", [[sym("lbl"), "xfn_a64n13"], [sym("msr-sysreg"), 28, 24345], [sym("ret")]]),
+            "forbidden msr-sysreg from x28"
         ]
     ]
 
@@ -807,9 +825,9 @@ def xav_a64_neg_hardening_cases() -> list[Any]:
         ],
         [
             "a64-neg-m3-dc-civac",
-            None,
+            True,
             xav_a64_dump("xfn_a64m3g", [[sym("lbl"), "xfn_a64m3g"], [sym("dc-civac"), 0], [sym("ret")]]),
-            "forbidden privileged/system instruction: dc-civac"
+            "forbidden privileged/system instruction under --strict-unpriv: dc-civac"
         ],
         [
             "a64-neg-m3-mrs-cntvct",

@@ -11,7 +11,7 @@
 **Our mission is to unlock extreme performance and efficiency across the software ecosystem while improving correctness and trust.**
 
 Alien is one pure, native, formally verifiable language across systems, databases, web, mobile, browser, ML, analytics, and operating systems.
-Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can read Alien code rendered in their favorite syntax (see [examples](docs/rendered)). Its immutable defaults enable automatic extract of [Lean]([url](https://lean-lang.org/)) style contracts to check machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
+Its simple syntax lets AI agents write succinct, fast-compiling code without sacrificing readability for human reviewers, who can read Alien code rendered in their favorite syntax (see [examples](docs/rendered)). Its immutable defaults enable automatic extract of [Lean](https://lean-lang.org/) style contracts to check machine-check memory safety, races, overflow, injection, and invariants across **every input** with zero unproven gaps.
 
 > Learn **[Why Formal Verification?](docs/verification-and-security.md#why-formal-verification-and-why-lean-4)** and inspect **[real bugs caught in this repo](docs/verification-and-security.md#empirical-proof-real-bugs-caught-by-verification)**.
 

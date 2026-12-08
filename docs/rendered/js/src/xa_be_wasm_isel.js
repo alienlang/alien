@@ -3334,7 +3334,10 @@ function xaBeWasmOpSupportedP(op) {
                                                                       al_bool((!(xaAirOpInfo(op) === null))) &&
                                                                       (
                                                                         al_bool((!(al_equal(op, "l.alloca.dyn")))) &&
-                                                                        (al_bool((!(al_equal(op, "l.load.vol")))) && al_bool((!(al_equal(op, "l.store.vol")))))
+                                                                        (
+                                                                          al_bool((!(al_equal(op, "l.load.vol")))) &&
+                                                                          (al_bool((!(al_equal(op, "l.store.vol")))) && al_bool((!(al_equal(op, "l.isa")))))
+                                                                        )
                                                                       )
                                                                     )
                                                                   )

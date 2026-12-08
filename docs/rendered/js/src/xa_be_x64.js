@@ -4114,9 +4114,9 @@ function xaBeX64MirInstOp(ins, opstr, c0, vmap, vrepM, target, allCallerClobs, n
     const flags = (al_truthy(coldAllocP) ? 257n : (al_truthy(allocP) ? 1n : 0n));
     const con = xaBeX64MirLConstraints(opstr, c2);
     const ukind = (con & 7n);
-    const clobbers = (al_truthy(coldAllocP) ? ["rax", "rcx"] : ((al_truthy(allocP) || al_truthy(wbP) || al_truthy(memsetP)) ? allCallerClobs : (((c2 === 99n) && al_equal(opstr, "l.cpu.has") && (!al_truthy(xaBeX64CpuHasFlagP(rawArgs)))) ? ["rax", "rcx", "rdx"] : (((ukind === 1n) || (con === 16n)) ? ["rax", "rdx"] : (((ukind === 2n) &&
+    const clobbers = (al_truthy(coldAllocP) ? ["rax", "rcx"] : ((al_truthy(allocP) || al_truthy(wbP) || al_truthy(memsetP)) ? allCallerClobs : (((c2 === 105n) && al_equal(opstr, "l.isa")) ? ["rax", "rcx", "rdx", "flags"] : (((c2 === 99n) && al_equal(opstr, "l.cpu.has") && (!al_truthy(xaBeX64CpuHasFlagP(rawArgs)))) ? ["rax", "rcx", "rdx"] : (((ukind === 1n) || (con === 16n)) ? ["rax", "rdx"] : (((ukind === 2n) &&
       pairp(tail(rawArgs)) &&
-      (!(al_eq(xaAirVOpTag(head(tail(rawArgs))), sym("imm-i"))))) ? ["rcx"] : ((ukind === 3n) ? ["rax"] : ((ukind === 4n) ? ["rdi", "rsi", "rdx", "rcx"] : ((ukind === 5n) ? ["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] : null))))))));
+      (!(al_eq(xaAirVOpTag(head(tail(rawArgs))), sym("imm-i"))))) ? ["rcx"] : ((ukind === 3n) ? ["rax"] : ((ukind === 4n) ? ["rdi", "rsi", "rdx", "rcx"] : ((ukind === 5n) ? ["rax", "rcx", "r11", "rdi", "rsi", "rdx", "r10", "r8", "r9"] : null)))))))));
     const uses = (
       (ukind === 0n)
         ? (

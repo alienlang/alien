@@ -636,6 +636,14 @@ function xaOpId(op) {
           return xaOpIdBad(op);
         }
       }
+      case 104n:
+      {
+        if (al_equal(op, "hlt")) {
+          return 237n;
+        } else {
+          return xaOpIdBad(op);
+        }
+      }
       case 105n:
       {
         if (al_equal(op, "imul-rr")) {
@@ -646,6 +654,12 @@ function xaOpId(op) {
           return 66n;
         } else if (al_equal(op, "imul-rri")) {
           return 77n;
+        } else if (al_equal(op, "in-al-dx")) {
+          return 227n;
+        } else if (al_equal(op, "in-ax-dx")) {
+          return 228n;
+        } else if (al_equal(op, "in-eax-dx")) {
+          return 229n;
         } else {
           return xaOpIdBad(op);
         }
@@ -706,6 +720,12 @@ function xaOpId(op) {
           return 25n;
         } else if (al_equal(op, "or-ri")) {
           return 32n;
+        } else if (al_equal(op, "out-dx-al")) {
+          return 230n;
+        } else if (al_equal(op, "out-dx-ax")) {
+          return 231n;
+        } else if (al_equal(op, "out-dx-eax")) {
+          return 232n;
         } else {
           return xaOpIdBad(op);
         }
@@ -740,6 +760,12 @@ function xaOpId(op) {
           return 183n;
         } else if (al_equal(op, "rdgsbase")) {
           return 177n;
+        } else if (al_equal(op, "rdmsr")) {
+          return 233n;
+        } else if (al_equal(op, "rdrand-r")) {
+          return 235n;
+        } else if (al_equal(op, "rdseed-r")) {
+          return 236n;
         } else {
           return xaOpIdBad(op);
         }
@@ -778,6 +804,8 @@ function xaOpId(op) {
       {
         if (al_equal(op, "wrgsbase")) {
           return 178n;
+        } else if (al_equal(op, "wrmsr")) {
+          return 234n;
         } else {
           return xaOpIdBad(op);
         }
@@ -3975,6 +4003,15 @@ function xaGcdRegpos(op) {
     case 142n:
     case 150n:
     case 186n:
+    case 227n:
+    case 228n:
+    case 229n:
+    case 230n:
+    case 231n:
+    case 232n:
+    case 233n:
+    case 234n:
+    case 237n:
     {
       return null;
     }
@@ -4037,6 +4074,8 @@ function xaGcdRegpos(op) {
     case 141n:
     case 177n:
     case 178n:
+    case 235n:
+    case 236n:
     {
       return [1n];
     }
@@ -5756,6 +5795,50 @@ function xaGasInstHigh(op, ins) {
     case 226n:
     {
       return xaGasFpx(op, ins);
+    }
+    case 227n:
+    {
+      return "  in al, dx\n";
+    }
+    case 228n:
+    {
+      return "  in ax, dx\n";
+    }
+    case 229n:
+    {
+      return "  in eax, dx\n";
+    }
+    case 230n:
+    {
+      return "  out dx, al\n";
+    }
+    case 231n:
+    {
+      return "  out dx, ax\n";
+    }
+    case 232n:
+    {
+      return "  out dx, eax\n";
+    }
+    case 233n:
+    {
+      return "  rdmsr\n";
+    }
+    case 234n:
+    {
+      return "  wrmsr\n";
+    }
+    case 235n:
+    {
+      return xaCat3("  rdrand ", xaRegName(nth(1n, ins)), "\n");
+    }
+    case 236n:
+    {
+      return xaCat3("  rdseed ", xaRegName(nth(1n, ins)), "\n");
+    }
+    case 237n:
+    {
+      return "  hlt\n";
     }
     case 191n:
     {

@@ -3762,6 +3762,8 @@ func xaBeA64LowerInstOpG3(ins any, st any, opstr any, args any, dsts any, dataMa
 	case 105:
 		if alEqual(opstr, "l.i64.to.ptr") {
 			return xaBeA64MoveOpToXloc(d0Xloc, alHead(args), locMap, vmap, fr, nil, dataMap, st)
+		} else if alEqual(opstr, "l.isa") {
+			return xaBeA64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st)
 		} else if alEqual(opstr, "l.icache.flush") {
 			ldcR := xaBeA64NewLbl(".La_icdc_", st)
 			ldc := alHead(ldcR)

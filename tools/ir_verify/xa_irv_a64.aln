@@ -99,8 +99,8 @@
 ;; Return true when `op` is a forbidden privileged, exception, system-register, PAC/BTI, or cache-maintenance mnemonic.
 (def xav-a64-priv-op-p (op) -> bool
   (case op
-    ((svc hvc smc eret msr mrs msr-tpidr mrs-tpidr mrs-ctr-el0 mrs-cntvct
-      dc-cvau dc-zva dc-civac dc-cvac ic-ivau ic-iallu sys sysl at tlbi
+    ((svc hvc smc eret wfi msr mrs msr-tpidr mrs-tpidr mrs-ctr-el0 mrs-cntvct mrs-sysreg msr-sysreg
+      dc-cvau dc-zva dc-civac dc-cvac dc-ivac ic-ivau ic-iallu sys sysl at tlbi
       paciasp autiasp pacibsp autibsp pacia autia pacib autib bti
       retaa retab braa brab blraa blrab xpaclri) t)
     (else nil)))
@@ -311,7 +311,7 @@
     ((br blr)
      (if (and (fx= n 2) (xav-a64-gpr30-p (xav-i1 ins)))
        "" (cat fn-name "@" (str idx) ": invalid indirect branch operand")))
-    ((ret nop dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-sy isb yield clrex)
+    ((ret nop dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb yield clrex)
      (if (fx= n 1) "" (cat fn-name "@" (str idx) ": unexpected operand on nullary op")))
     (align32
      (if (and (fx= n 1) (fx= idx 0))
@@ -364,6 +364,7 @@
 (def xav-a64-check-inst-op (ins (fn-name str) (idx i64) (prev-trap-bl bool)) -> str
   (cond
     ((not (pairp ins)) (cat fn-name "@" (str idx) ": non-list AArch64 instruction"))
+    ((xav-a64-d4a-priv-op-p (car ins)) (xav-a64-chk-d4a-op ins fn-name idx))
     ((xav-a64-priv-op-p (car ins))
      (cat fn-name "@" (str idx) ": forbidden privileged/system instruction: " (str (car ins))))
     ((and (eq (car ins) 'brk) (not prev-trap-bl))
@@ -501,7 +502,8 @@
       ((add-i mov-rr movz adr-lbl-add sub-i ldur-x ldr-x and-bm adr-ldr-x movk csel)
        (let ((r1 (xav-i1 ins))) (if (and (fixnump r1) (fx>= r1 0) (fx< r1 31)) (xav-bit r1) 0)))
       ((stp-off stur-x str-x lbl bcond cmp-i b cmp-r) 0)
-      ((cbz cbnz tbz tbnz br ret nop align32 dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-sy isb yield clrex brk
+      ((cbz cbnz tbz tbnz br ret nop align32 dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb wfi yield clrex brk
+            msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau
             cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i12 cmn-i cmn-i12
             ccmp-i tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
             str-w str-h str-b str-d str-s str-q stur-w stur-h stur-b stur-d stur-s stur-q
@@ -516,6 +518,7 @@
             v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h v-rev32 v-sha256h v-sha256h2 v-sha256su0 v-sha256su1)
        0)
       ((bl blr) (fxor 262143 (xav-bit 30)))
+      ((hvc smc) 262143)
       (stp-pre
        (let ((rb (xav-i3 ins))) (if (fx< rb 31) (xav-bit rb) 0)))
       (ldp-post
@@ -551,9 +554,10 @@
       ((movz adr-lbl-add lbl bl bcond ldur-x ldr-x ldp-off b) 0)
       ((add-i mov-rr sub-i) (xav-a64-reg-bit (xav-i2 ins) t))
       (stp-off (fxor (xav-a64-reg-bit (xav-i1 ins) nil) (xav-a64-reg-bit (xav-i2 ins) nil)))
-      ((stur-x str-x) (xav-a64-reg-bit (xav-i1 ins) nil))
+      ((stur-x str-x msr-sysreg dc-cvac dc-civac dc-ivac ic-ivau) (xav-a64-reg-bit (xav-i1 ins) nil))
       (cmp-i (xav-a64-reg-bit (xav-i1 ins) t))
-      ((ret nop align32 dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-sy isb yield clrex brk movn cset
+      ((hvc smc) 15)
+      ((ret nop align32 dmb-ish dmb-ishld dmb-oshld dmb-osh dsb-ish dsb-ishst dsb-sy isb wfi yield clrex brk movn cset mrs-sysreg
             adr-lbl adr-ldr-x
             ldr-w ldrsw-x ldr-h ldrsh-x ldr-b ldrsb-x ldr-d ldr-s ldr-q
             ldur-w ldursw-x ldur-h ldursh-x ldur-b ldursb-x ldur-d ldur-s ldur-q
@@ -2915,7 +2919,7 @@
                 (values nil (cat "[" mode " A64-MIR] malformed mir-fns list") (fx+ nf-h nf-l) 0 0))
                ((null mir-fns) (values t "OK" (fx+ nf-h nf-l) 0 0))
                (t
-                (let ((dup (xav-a64-dup-entry-err mir-fns (map) (and strict-p (equal mode "a64-alien-s")))))
+                (let ((dup (xav-a64-dup-entry-err mir-fns (map) (equal mode "a64-alien-s"))))
                   (if (not (null dup))
                     (values nil (cat "[" mode " A64-MIR] " dup) (fx+ nf-h nf-l) 0 0)
                     (bind (cfgs env1 added) (xav-a64-env-cfgs mir-fns (xav-a64-collect-entries mir-fns (map)))

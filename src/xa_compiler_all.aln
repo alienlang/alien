@@ -307,12 +307,16 @@
            ((equal op "divpd-xx") 208)
            (t (xa-op-id-bad op))))
        (102 (if (equal op "fence") 186 (xa-op-id-bad op)))
+       (104 (if (equal op "hlt") 237 (xa-op-id-bad op)))
        (105
          (cond
            ((equal op "imul-rr") 37)
            ((equal op "imul-r") 64)
            ((equal op "idiv-r") 66)
            ((equal op "imul-rri") 77)
+           ((equal op "in-al-dx") 227)
+           ((equal op "in-ax-dx") 228)
+           ((equal op "in-eax-dx") 229)
            (t (xa-op-id-bad op))))
        (106
          (cond
@@ -342,6 +346,9 @@
          (cond
            ((equal op "or-rr") 25)
            ((equal op "or-ri") 32)
+           ((equal op "out-dx-al") 230)
+           ((equal op "out-dx-ax") 231)
+           ((equal op "out-dx-eax") 232)
            (t (xa-op-id-bad op))))
        (112 (xa-op-id-p op))
        (113
@@ -358,6 +365,9 @@
            ((equal op "ror-ri32") 137)
            ((equal op "ror-ri64") 183)
            ((equal op "rdgsbase") 177)
+           ((equal op "rdmsr") 233)
+           ((equal op "rdrand-r") 235)
+           ((equal op "rdseed-r") 236)
            (t (xa-op-id-bad op))))
        (115 (xa-op-id-s op))
        (116
@@ -372,7 +382,11 @@
            ((equal op "unpckhpd-xx") 102)
            (t (xa-op-id-bad op))))
        (118 (xa-op-id-v op))
-       (119 (if (equal op "wrgsbase") 178 (xa-op-id-bad op)))
+       (119
+         (cond
+           ((equal op "wrgsbase") 178)
+           ((equal op "wrmsr") 234)
+           (t (xa-op-id-bad op))))
        (120
          (cond
            ((equal op "xor-rr") 27)
@@ -1933,9 +1947,10 @@
 ;; Register operand positions (excluding memory bases) of a known IR opcode, or 'unk for an opcode the pass does not model.
 (def xa-gcd-regpos (op)
   (case op
-    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 52 53 54 55 68 75 103 104 105 142 150 186) nil)
+    ((0 5 6 7 8 9 20 21 46 47 48 49 50 51 191 52 53 54 55 68 75 103 104 105 142 150 186
+      227 228 229 230 231 232 233 234 237) nil)
     ((1 22 23 24 25 26 27 28 29 30 37 56 69 77 78 189 139 163) '(1 2))
-    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 183 138 207 141 177 178)
+    ((4 10 11 12 13 31 32 33 34 35 36 15 16 18 19 57 58 59 60 61 62 63 64 65 66 67 70 80 84 93 132 137 183 138 207 141 177 178 235 236)
      '(1))
     ((2 14 38 135 143) '(1))
     ((3 39 136 144 72 73 74) '(3))
@@ -2621,6 +2636,17 @@
     (197 (xa-gas-xidx "  movss " "dword ptr " ins))
     ((210 211) (xa-gas-vsib ins))
     ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-gas-fpx op ins))
+    (227 "  in al, dx\n")
+    (228 "  in ax, dx\n")
+    (229 "  in eax, dx\n")
+    (230 "  out dx, al\n")
+    (231 "  out dx, ax\n")
+    (232 "  out dx, eax\n")
+    (233 "  rdmsr\n")
+    (234 "  wrmsr\n")
+    (235 (xa-cat3 "  rdrand " (xa-reg-name (nth 1 ins)) "\n"))
+    (236 (xa-cat3 "  rdseed " (xa-reg-name (nth 1 ins)) "\n"))
+    (237 "  hlt\n")
     (191 (if (pairp (cdr ins)) (cat "  .skip " (str (nth 1 ins)) ", 0x90\n") "  .p2align 5\n"))
     (189 (xa-cat5 "  tzcnt " (xa-reg-name (nth 1 ins)) ", " (xa-reg-name (nth 2 ins)) "\n"))
     (190 (xa-gas-xr-disp (cat "  " (xa-gas-alu-op (nth 5 ins)) " qword ptr ") (nth 1 ins) (nth 2 ins) 1 (nth 4 ins)
@@ -2893,16 +2919,16 @@
     (207 3)
     (4 (xa-movri-size (nth 1 ins) (nth 2 ins)))
     (5 6)
-    ((6 8 52 53 54 68 75) 2)
+    ((6 8 52 53 54 68 75 228 231 233 234) 2)
     ((7 9 69 79 80 92 93) 5)
     ((10 11 12 31 32 33) (xa-aluri-size (nth 1 ins) (nth 2 ins)))
     (13 (xa-testri-size (nth 1 ins) (nth 2 ins)))
     ((15 16 17) 7)
     ((18 19) (fx+ 1 (xa-reg-hi (nth 1 ins))))
     (20 (xa-pushi-size (nth 1 ins)))
-    (21 1)
+    ((21 227 229 230 232 237) 1)
     ((34 35 36) (xa-shiftri-size (nth 2 ins)))
-    ((37 76 78 139) 4)
+    ((37 76 78 139 235 236) 4)
     (189 5)
     (38 (fx+ 3 (xa-mem-tail-len (nth 2 ins) (nth 3 ins))))
     (40 (fx+ 3 (xa-idx-disp-tail-len (nth 2 ins) (xa-idx-disp ins))))
@@ -3288,6 +3314,17 @@
     ;; SIB vector moves: (210 x base idx disp sc kind) load / (211 base idx x disp sc kind) store, xa-enc-vsib-raw.
     ((210 211) (xa-enc-vsib-raw ins acc))
     ((215 216 217 218 219 220 221 222 223 224 225 226) (xa-enc-fpx-raw op ins acc))
+    (227 (cons (xa-pk1 236) acc))
+    (228 (cons (xa-pk2 102 237) acc))
+    (229 (cons (xa-pk1 237) acc))
+    (230 (cons (xa-pk1 238) acc))
+    (231 (cons (xa-pk2 102 239) acc))
+    (232 (cons (xa-pk1 239) acc))
+    (233 (cons (xa-pk2 15 50) acc))
+    (234 (cons (xa-pk2 15 48) acc))
+    (235 (let ((r (xa-chk-reg16 (nth 1 ins) "rdrand"))) (cons (xa-pk4 (fxor 72 (xa-reg-hi r)) 15 199 (fxor 240 (fxand r 7))) acc)))
+    (236 (let ((r (xa-chk-reg16 (nth 1 ins) "rdseed"))) (cons (xa-pk4 (fxor 72 (xa-reg-hi r)) 15 199 (fxor 248 (fxand r 7))) acc)))
+    (237 (cons (xa-pk1 244) acc))
     (189 (xa-enc-tzcnt-raw (nth 1 ins) (nth 2 ins) acc))
     (191 (xa-push-nops-raw (xa-align32-op-pad ins vaddr) acc))
     (190 (xa-enc-idxop-disp-raw 1 (xa-alu-rr-opcode (nth 5 ins)) (nth 3 ins) (nth 1 ins) (nth 2 ins) 0 (nth 4 ins) acc))
@@ -13703,6 +13740,7 @@
     ((equal op "l.hl.set")       '("l" "op" 1 1 16  1040))
     ((equal op "l.i64.to.ptr")   '("l" "op" 1 1 0   1024))
     ((equal op "l.icache.flush") '("l" "op" 2 2 128 1024))
+    ((equal op "l.isa")          '("l" "op" 0 4 131 1552))
     ((equal op "l.le")           '("l" "op" 2 2 0   0))
     ((equal op "l.lt")           '("l" "op" 2 2 0   0))
     ((equal op "l.load")         '("l" "op" 3 3 1   16))
@@ -15177,6 +15215,130 @@
       (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
       (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")
       (equal nm "rt_ffi_write_bytes") (equal nm "rt_ffi_write_i64_dec")))
+
+;; Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+(def xa-air-isa-info (kind)
+  (cond
+    ((or (equal kind "x64-in8") (equal kind "x64-in16") (equal kind "x64-in32") (equal kind "x64-rdmsr"))
+     '("x64" 1 1 nil))
+    ((or (equal kind "x64-out8") (equal kind "x64-out16") (equal kind "x64-out32") (equal kind "x64-wrmsr"))
+     '("x64" 2 0 nil))
+    ((equal kind "x64-cpuid") '("x64" 2 4 nil))
+    ((equal kind "x64-rdtsc") '("x64" 0 1 nil))
+    ((or (equal kind "x64-rdrand") (equal kind "x64-rdseed")) '("x64" 0 2 nil))
+    ((equal kind "x64-hlt") '("x64" 0 0 nil))
+    ((equal kind "a64-mrs") '("a64" 0 1 "r"))
+    ((equal kind "a64-msr") '("a64" 1 0 "w"))
+    ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs")) '("a64" 0 2 nil))
+    ((or (equal kind "a64-hvc0") (equal kind "a64-smc0")) '("a64" 4 4 nil))
+    ((or (equal kind "a64-wfi") (equal kind "a64-dsb-sy") (equal kind "a64-dsb-ish")
+         (equal kind "a64-dsb-ishst") (equal kind "a64-isb"))
+     '("a64" 0 0 nil))
+    ((or (equal kind "a64-dc-cvac") (equal kind "a64-dc-civac")
+         (equal kind "a64-dc-ivac") (equal kind "a64-ic-ivau"))
+     '("a64" 1 0 nil))
+    (t nil)))
+
+;; Tail-recursively compares two strings of equal length ASCII case-insensitively.
+(def- xa-air-ascii-eq-ci-loop (a b i n)
+  (if (fx>= i n)
+    t
+    (let* ((ca (char-code-at a i))
+           (cb (char-code-at b i))
+           (ua (if (and (fx>= ca 97) (fx<= ca 122)) (fx- ca 32) ca))
+           (ub (if (and (fx>= cb 97) (fx<= cb 122)) (fx- cb 32) cb)))
+      (if (fx= ua ub) (xa-air-ascii-eq-ci-loop a b (fx+ i 1) n) nil))))
+
+;; True when string `a` equals ASCII uppercase string `b` case-insensitively.
+(def- xa-air-ascii-eq-ci (a b)
+  (and (stringp a) (fx= (len a) (len b)) (xa-air-ascii-eq-ci-loop a b 0 (len b))))
+
+;; Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+(def xa-air-a64-sysreg-info (name)
+  (cond
+    ((xa-air-ascii-eq-ci name "CNTVCT_EL0")       '(24322 "ro"))
+    ((xa-air-ascii-eq-ci name "CNTFRQ_EL0")       '(24320 "ro"))
+    ((xa-air-ascii-eq-ci name "CNTV_CTL_EL0")     '(24345 "rw"))
+    ((xa-air-ascii-eq-ci name "CNTV_CVAL_EL0")    '(24346 "rw"))
+    ((xa-air-ascii-eq-ci name "CNTV_TVAL_EL0")    '(24344 "rw"))
+    ((xa-air-ascii-eq-ci name "MPIDR_EL1")        '(16389 "ro"))
+    ((xa-air-ascii-eq-ci name "ID_AA64ISAR0_EL1") '(16432 "ro"))
+    ((xa-air-ascii-eq-ci name "RNDR")             '(22816 "ro"))
+    ((xa-air-ascii-eq-ci name "RNDRRS")           '(22817 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_PMR_EL1")      '(16944 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IAR0_EL1")     '(17984 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_EOIR0_EL1")    '(17985 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_HPPIR0_EL1")   '(17986 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_BPR0_EL1")     '(17987 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_DIR_EL1")      '(18009 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_RPR_EL1")      '(18011 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_SGI1R_EL1")    '(18013 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_ASGI1R_EL1")   '(18014 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_SGI0R_EL1")    '(18015 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_IAR1_EL1")     '(18016 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_EOIR1_EL1")    '(18017 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_HPPIR1_EL1")   '(18018 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_BPR1_EL1")     '(18019 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_CTLR_EL1")     '(18020 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_SRE_EL1")      '(18021 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IGRPEN0_EL1")  '(18022 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IGRPEN1_EL1")  '(18023 "rw"))
+    (t nil)))
+
+;; Checks that every operand in `args` has type `i64` for `l.isa`.
+(def- xa-air-v-check-isa-args (args valtbl fn-name blk-name src errs)
+  (if (null args)
+    errs
+    (let* ((ty (xa-air-v-op-type (car args) valtbl))
+           (e1 (if (and (not (null ty)) (xa-air-v-type-is-p ty "i64"))
+                 errs
+                 (xa-air-v-push-err errs fn-name blk-name src "l.isa operands must have type i64"))))
+      (xa-air-v-check-isa-args (cdr args) valtbl fn-name blk-name src e1))))
+
+;; Checks that every destination in `dsts` has type `i64` for `l.isa`.
+(def- xa-air-v-check-isa-dsts (dsts fn-name blk-name src errs)
+  (if (null dsts)
+    errs
+    (let* ((ty (xa-air-v-dst-type (car dsts)))
+           (e1 (if (xa-air-v-type-is-p ty "i64")
+                 errs
+                 (xa-air-v-push-err errs fn-name blk-name src "l.isa destinations must have type i64"))))
+      (xa-air-v-check-isa-dsts (cdr dsts) fn-name blk-name src e1))))
+
+;; Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+(def xa-air-v-check-isa-inst (inst valtbl fn-name blk-name errs)
+  (let* ((attrs (xa-air-inst-attrs inst))
+         (args (xa-air-inst-args inst))
+         (dsts (xa-air-inst-dsts inst))
+         (src (xa-air-inst-src inst))
+         (ka (xa-air-v-get-attr attrs "isa"))
+         (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) nil))
+         (info (if (null kind) nil (xa-air-isa-info kind))))
+    (if (null info)
+      (xa-air-v-push-err errs fn-name blk-name src "l.isa requires valid (attr isa ...) kind")
+      (let* ((nargs (nth 1 info))
+             (ndsts (nth 2 info))
+             (sdir (nth 3 info))
+             (e1 (if (fx= (xa-list-len args) nargs) errs
+                   (xa-air-v-push-err errs fn-name blk-name src (cat "l.isa wrong arg count for " kind))))
+             (e2 (if (fx= (xa-list-len dsts) ndsts) e1
+                   (xa-air-v-push-err e1 fn-name blk-name src (cat "l.isa wrong dst count for " kind))))
+             (e3 (xa-air-v-check-isa-args args valtbl fn-name blk-name src e2))
+             (e4 (xa-air-v-check-isa-dsts dsts fn-name blk-name src e3))
+             (sa (xa-air-v-get-attr attrs "sysreg")))
+        (if (null sdir)
+          (if (null sa) e4
+            (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa unexpected sysreg attr for " kind)))
+          (let* ((sname (if (and (not (null sa)) (stringp (cdr sa))) (cdr sa) nil))
+                 (sinfo (if (null sname) nil (xa-air-a64-sysreg-info sname))))
+            (cond
+              ((null sinfo)
+               (xa-air-v-push-err e4 fn-name blk-name src "l.isa unknown or disallowed AArch64 sysreg"))
+              ((and (equal sdir "r") (equal (nth 1 sinfo) "wo"))
+               (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot read write-only sysreg " sname)))
+              ((and (equal sdir "w") (equal (nth 1 sinfo) "ro"))
+               (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot write read-only sysreg " sname)))
+              (t e4))))))))
 
 
 ;;; xa_air_fmt.aln: AIR S-expression parser and canonical printer (Stage-0)
@@ -18877,7 +19039,8 @@
       (equal opstr "l.hl.set")
       (equal opstr "l.sym.addr")
       (equal opstr "l.alloca")
-      (equal opstr "l.icache.flush")))
+      (equal opstr "l.icache.flush")
+      (equal opstr "l.isa")))
 
 ;; Closure, pointer, header-pointer, symbol, alloca, and cache-flush ops.
 (def xa-air-v-check-inst-typing-misc (inst valtbl blocks data-map fn-map priv-p fn-name blk-name errs)
@@ -18953,6 +19116,7 @@
                     e1 (xa-air-v-push-err e1 fn-name blk-name src "l.icache.flush arg0 must have type i64"))))
          (if (and (not (null t1)) (xa-air-v-type-is-p t1 "i64"))
            e2 (xa-air-v-push-err e2 fn-name blk-name src "l.icache.flush arg1 must have type i64"))))
+      ((equal opstr "l.isa") (xa-air-v-check-isa-inst inst valtbl fn-name blk-name errs))
       (t errs))))
 
 ;; True for opcodes handled by xa-air-v-check-inst-typing-sys.
@@ -49759,22 +49923,43 @@
 
 ;; Checks both the mapping base and the byte offset for natural alignment, then bounds under `mode`.
 ;; Combining the low bits with OR prevents a misaligned base and offset cancelling each other; an aligned immediate
-;; offset only needs to test `base & mask`.
+;; offset only needs to test `base & mask`. 1-byte MMIO needs no alignment check.
 (def xa-air-rt-s-mmio-checked (w mode len base idx val st)
-  (let* ((mask (cond ((= w 4) 3) ((= w 8) 7) (t (error "xa-air-rt: invalid MMIO width"))))
+  (let* ((mask (cond ((= w 1) 0) ((= w 2) 1) ((= w 4) 3) ((= w 8) 7)
+                     (t (error "xa-air-rt: invalid MMIO width"))))
          (native-p (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
                        (error "Alien-S: MMIO is not supported on wasm32") t))
-         (idx-al (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) w) 0)))
-         (low (if idx-al
-                (xa-air-rt-emit1 "ma_" "i64" "l.and" (list base (list 'imm-i mask)) st)
-                (let ((bits (xa-air-rt-emit1 "mo_" "i64" "l.or" (list base idx) st)))
-                  (xa-air-rt-emit1 "ma_" "i64" "l.and" (list (car (car bits)) (list 'imm-i mask)) (cdr bits)))))
-         (checks (cons (list "l.ne" (car (car low)) (list 'imm-i 0))
-                       (xa-air-rt-s-idx-specs mode len idx w)))
-         (checks (if (and val (= w 4) (not (xa-air-rt-s-imm-fits-p val 4294967295)))
-                   (xa-append-fast checks (list (list "l.ugt" val (list 'imm-i 4294967295))))
-                   checks)))
-    (xa-air-rt-s-guarded checks (cdr low))))
+         (vmax (cond ((= w 1) 255) ((= w 2) 65535) ((= w 4) 4294967295) (t -1)))
+         (bchecks (xa-air-rt-s-idx-specs mode len idx w))
+         (vchecks (if (and val (>= vmax 0) (not (xa-air-rt-s-imm-fits-p val vmax)))
+                    (xa-append-fast bchecks (list (list "l.ugt" val (list 'imm-i vmax))))
+                    bchecks)))
+    (if (= mask 0)
+      (if (null vchecks) st (xa-air-rt-s-guarded vchecks st))
+      (let* ((idx-al (and (eq (xa-air-v-op-tag idx) 'imm-i) (= (mod (xa-air-v-op-arg1 idx) w) 0)))
+             (low (if idx-al
+                    (xa-air-rt-emit1 "ma_" "i64" "l.and" (list base (list 'imm-i mask)) st)
+                    (let ((bits (xa-air-rt-emit1 "mo_" "i64" "l.or" (list base idx) st)))
+                      (xa-air-rt-emit1 "ma_" "i64" "l.and" (list (car (car bits)) (list 'imm-i mask)) (cdr bits))))))
+        (xa-air-rt-s-guarded (cons (list "l.ne" (car (car low)) (list 'imm-i 0)) vchecks) (cdr low))))))
+
+;; Verifies target architecture compatibility for an `l.isa` intrinsic and returns its attribute list.
+(def- xa-air-rt-isa-attrs (kind sysreg st)
+  (let* ((info (xa-air-isa-info kind))
+         (_ok (if (null info) (error (cat "xa-air-rt: unknown ISA intrinsic " kind)) t))
+         (arch (nth 0 info))
+         (chain (xa-air-rt-target-chain (xa-air-rt-st-target st)))
+         (_tgt (cond
+                 ((equal arch "x64")
+                  (if (xa-air-rt-in-list-p "x86-64" chain) t
+                    (error (cat "Alien-S: x86-64 ISA intrinsic " kind " is not supported on this target"))))
+                 ((equal arch "a64")
+                  (if (xa-air-rt-in-list-p "aarch64" chain) t
+                    (error (cat "Alien-S: AArch64 ISA intrinsic " kind " is not supported on this target"))))
+                 (t (error (cat "Alien-S: unsupported ISA arch for " kind))))))
+    (if (null sysreg)
+      (list (list "isa" kind))
+      (list (list "isa" kind) (list "sysreg" sysreg)))))
 
 ;; Issues a single volatile register read after validation; u32 is zero-extended to the leaf ABI.
 (def xa-air-rt-s-mmio-load (extra vals st)
@@ -49864,6 +50049,12 @@
       (cons (list 'imm-sym (car callee)) ops)
       (list (list "nogc" t) (list "eff" (if (cdr callee) 227 99))) st)))
 
+;; Emits a volatile load after rejecting wasm32 targets.
+(def- xa-air-rt-emit-load-vol (mty vals st)
+  (let ((_chk (if (xa-air-rt-in-list-p "wasm32" (xa-air-rt-target-chain (xa-air-rt-st-target st)))
+                (error "Alien-S: MMIO is not supported on wasm32") t)))
+    (xa-air-rt-emit1 "lv_" mty "l.load.vol" (list (list 'imm-type mty) (car (nth 0 vals)) (car (nth 1 vals))) st)))
+
 ;; Emits the AIR instruction for a value-producing Alien-S v2 form once all argument expressions are lowered.
 (def xa-air-rt-finish-expr-call (kind extra vals st)
   (cond
@@ -49926,9 +50117,8 @@
      (xa-air-rt-emit1-attrs "la_" extra "l.load.acq"
        (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals)))
        (list (list "ord" "acq")) st))
-    ((equal kind 'load-vol)
-     (xa-air-rt-emit1 "lv_" extra "l.load.vol"
-       (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals))) st))
+    ((equal kind 'load-vol) (xa-air-rt-emit-load-vol extra vals st))
+    ((equal kind 'isa-expr) (xa-air-rt-emit1-attrs "is_" "i64" "l.isa" (xa-air-rt-collect-ops vals nil) extra st))
     ((equal kind 'xadd)
      (xa-air-rt-emit1-attrs "xa_" extra "l.xadd"
        (list (list 'imm-type extra) (car (nth 0 vals)) (car (nth 1 vals)) (car (nth 2 vals)))
@@ -50077,6 +50267,8 @@
      (xa-air-rt-emit0 "l.memset" (xa-air-rt-collect-ops vals nil) st))
     ((equal kind 'icache-flush)
      (xa-air-rt-emit0 "l.icache.flush" (xa-air-rt-collect-ops vals nil) st))
+    ((equal kind 'isa-void)
+     (xa-air-rt-emit0-attrs "l.isa" (xa-air-rt-collect-ops vals nil) extra st))
     ((equal kind 'let-mv)
      (let* ((bs (nth 0 extra))
             (aop (nth 1 extra))
@@ -50793,6 +50985,13 @@
     ((equal hd "load-vol")
      (let ((mty (xa-air-rt-parse-ty (nth 1 form))))
        (xa-air-rt-eval-args 'load-vol mty (list (nth 2 form) (nth 3 form)) nil kstk st)))
+    ((equal hd "isa")
+     (let* ((kind (nth 1 form))
+            (has-sr (equal kind "a64-mrs"))
+            (sr (if has-sr (nth 2 form) nil))
+            (aforms (if has-sr (cdr (cdr (cdr form))) (cdr (cdr form))))
+            (attrs (xa-air-rt-isa-attrs kind sr st)))
+       (xa-air-rt-eval-args 'isa-expr attrs aforms nil kstk st)))
     ((equal hd "xadd")
      (let ((mty (xa-air-rt-parse-ty (nth 1 form))))
        (xa-air-rt-eval-args 'xadd mty (list (nth 2 form) (nth 3 form) (nth 4 form)) nil kstk st)))
@@ -50926,6 +51125,11 @@
              ((equal ehd "call-clo")
               (xa-air-rt-eval-args 'let-mv-clo (list bs)
                 (cdr expr) t kstk1 st))
+             ((equal ehd "isa")
+              (let* ((kind (nth 1 expr))
+                     (attrs (xa-air-rt-isa-attrs kind nil st)))
+                (xa-air-rt-eval-args 'let-mv (list bs "l.isa" nil attrs)
+                  (cdr (cdr expr)) t kstk1 st)))
              (t (error (cat "xa-air-rt: unsupported let-mv expr " (if (stringp ehd) ehd (format-sexp expr))))))))
         ((equal hd "set!")
          (let ((nm (xa-air-ident-str (nth 1 form))))
@@ -51069,6 +51273,13 @@
          (xa-air-rt-emit0-attrs "l.fence" nil (list (list "ord" ord)) st))))
     ((equal hd "spin-hint")
      (xa-air-rt-apply-k-unit kstk (xa-air-rt-emit0 "l.spin-hint" nil st)))
+    ((equal hd "isa-void")
+     (let* ((kind (nth 1 form))
+            (has-sr (equal kind "a64-msr"))
+            (sr (if has-sr (nth 2 form) nil))
+            (aforms (if has-sr (cdr (cdr (cdr form))) (cdr (cdr form))))
+            (attrs (xa-air-rt-isa-attrs kind sr st)))
+       (xa-air-rt-eval-args 'isa-void attrs aforms t kstk st)))
     ((equal hd "storex")
      (let ((mty (xa-air-rt-parse-ty (nth 1 form)))
            (sc (nth 4 form))
@@ -51717,6 +51928,8 @@
                (n (xa-list-len f))
                (r (cond
                     ((and (xa-air-rt-in-list-p op '(at load-u16 load-u32 load-u64 put! put-u16! put-u32! put-u64!
+                                                    mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64
+                                                    mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!
                                                     atomic-load-acq-u64 atomic-store-rel-u64! atomic-cas-u64! atomic-xadd-u64!))
                           (fx>= n 3))
                      (xa-air-rt-s-rel-add (xa-air-rt-s-syms (list (nth 2 f)) nil) rel changed))
@@ -52206,8 +52419,11 @@
             (cons 'i64 (if (eq mode 'none)
                          (xa-air-rt-s-emit-elided-load w 0 sl (nth 2 x) idx env fs)
                          (list 'xa-s-load-w w 0 mode (car sl) (nth 1 sl) idx)))))
-         ((and (or (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)) (xa-air-rt-s-form-p x 3))
+         ((and (xa-air-rt-in-list-p op '(mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64))
+               (xa-air-rt-s-form-p x 3))
           (cons 'i64 (xa-air-rt-s-mmio-form x env fs nil)))
+         ((xa-air-rt-s-isa-expr-p op)
+          (cons 'i64 (xa-air-rt-s-expand-isa-expr x env fs)))
          ((or (and (eq op 'atomic-load-acq-u64) (xa-air-rt-s-form-p x 3))
               (and (eq op 'atomic-xadd-u64!) (xa-air-rt-s-form-p x 4))
               (and (eq op 'atomic-cas-u64!) (xa-air-rt-s-form-p x 5)))
@@ -52448,21 +52664,25 @@
        (list 'xa-s-byte-put 'none ptr slen idx val))
       (t (list 'xa-s-put-w w extra-off 'none ptr slen idx val)))))
 
-;; Records proven natural base alignment (`4` or `8` bytes) for slice `sl` only when `idx` is an integer literal
+;; Records proven natural base alignment (`2`, `4`, or `8` bytes) for slice `sl` only when `idx` is an integer literal
 ;; divisible by `w` (`idx mod w == 0`, so `(base | idx) & (w-1) == 0` / `(base + idx) & (w-1) == 0` strictly implies `base mod w == 0`).
 (def xa-air-rt-s-add-mmio-align (sl idx w fs)
-  (if (and (numberp idx) (not (f64p idx)) (= (mod idx w) 0))
+  (if (and (>= w 2) (numberp idx) (not (f64p idx)) (= (mod idx w) 0))
     (let* ((n (symbol-to-string (nth 1 sl)))
            (z (xa-air-rt-s-zero))
-           (fs1 (xa-air-rt-s-fact-add fs (cat "xa-s-al4-" n) z 0)))
-      (if (= w 8) (xa-air-rt-s-fact-add fs1 (cat "xa-s-al8-" n) z 0) fs1))
+           (fs1 (xa-air-rt-s-fact-add fs (cat "xa-s-al2-" n) z 0))
+           (fs2 (if (>= w 4) (xa-air-rt-s-fact-add fs1 (cat "xa-s-al4-" n) z 0) fs1)))
+      (if (= w 8) (xa-air-rt-s-fact-add fs2 (cat "xa-s-al8-" n) z 0) fs2))
     fs))
 
 ;; True when `fs` already proves slice `sl` is naturally `w`-byte aligned and `idx` is an aligned constant offset.
 (def xa-air-rt-s-mmio-aligned-p (sl idx w fs)
-  (and (numberp idx) (not (f64p idx)) (= (mod idx w) 0)
-       (xa-air-rt-s-direct-p fs (cat (if (= w 8) "xa-s-al8-" "xa-s-al4-") (symbol-to-string (nth 1 sl)))
-         (xa-air-rt-s-zero) 0)))
+  (or (= w 1)
+      (and (numberp idx) (not (f64p idx)) (= (mod idx w) 0)
+           (xa-air-rt-s-direct-p fs
+             (cat (cond ((= w 8) "xa-s-al8-") ((= w 4) "xa-s-al4-") (t "xa-s-al2-"))
+               (symbol-to-string (nth 1 sl)))
+             (xa-air-rt-s-zero) 0))))
 
 ;; Describes a checked read as (slice index span width), or nil for a different expression.
 (def xa-air-rt-s-read-span (e env)
@@ -52474,6 +52694,8 @@
              ((eq op 'load-u16) (list (nth 1 e) (nth 2 e) 2 2))
              ((eq op 'load-u32) (list (nth 1 e) (nth 2 e) 4 4))
              ((eq op 'load-u64) (list (nth 1 e) (nth 2 e) 8 8))
+             ((eq op 'mmio-load-u8) (list (nth 1 e) (nth 2 e) 1 1))
+             ((eq op 'mmio-load-u16) (list (nth 1 e) (nth 2 e) 2 2))
              ((eq op 'mmio-load-u32) (list (nth 1 e) (nth 2 e) 4 4))
              ((eq op 'mmio-load-u64) (list (nth 1 e) (nth 2 e) 8 8))
              ((eq op 'atomic-load-acq-u64) (list (nth 1 e) (nth 2 e) 8 8))
@@ -52511,6 +52733,7 @@
                 (op (car e))
                 (fs1 (xa-air-rt-s-after-access sl (nth 1 span) (nth 2 span) env entry fs))
                 (fs2 (cond
+                       ((eq op 'mmio-load-u16) (xa-air-rt-s-add-mmio-align sl (nth 1 span) 2 fs1))
                        ((eq op 'mmio-load-u32) (xa-air-rt-s-add-mmio-align sl (nth 1 span) 4 fs1))
                        ((or (eq op 'mmio-load-u64) (eq op 'atomic-load-acq-u64)
                             (eq op 'atomic-xadd-u64!) (eq op 'atomic-cas-u64!))
@@ -52641,7 +52864,10 @@
 ;; Emits a direct volatile load when bounds and natural base+offset alignment are already proven in `fs`.
 (def xa-air-rt-s-mmio-form (x env fs write-p)
   (let* ((op (car x))
-         (w (if (or (eq op 'mmio-load-u32) (eq op 'mmio-put-u32!)) 4 8))
+         (w (cond ((or (eq op 'mmio-load-u8) (eq op 'mmio-put-u8!)) 1)
+                  ((or (eq op 'mmio-load-u16) (eq op 'mmio-put-u16!)) 2)
+                  ((or (eq op 'mmio-load-u32) (eq op 'mmio-put-u32!)) 4)
+                  (t 8)))
          (sl (if write-p (xa-air-rt-s-mut-slice (nth 1 x) env)
                (xa-air-rt-s-slice (nth 1 x) env)))
          (mode (xa-air-rt-s-check-mode (nth 2 x) sl w env fs))
@@ -52650,7 +52876,9 @@
     (cond
       (write-p (cons 'xa-s-mmio-put (append args (list (xa-air-rt-s-expr (nth 3 x) 'i64 env fs)))))
       ((and (eq mode 'none) (xa-air-rt-s-mmio-aligned-p sl idx w fs))
-       (if (= w 8) (list 'load-vol 'i64 (car sl) idx) (list 'zext 'i64 (list 'load-vol 'i32 (car sl) idx))))
+       (if (= w 8)
+         (list 'load-vol 'i64 (car sl) idx)
+         (list 'zext 'i64 (list 'load-vol (xa-air-rt-s-mem-sym w) (car sl) idx))))
       (t (cons 'xa-s-mmio-load args)))))
 
 ;; Typechecks and expands one statement; returns (stmt facts exits brk), where brk lists break-point facts
@@ -52692,11 +52920,15 @@
                    (xa-air-rt-s-emit-elided-store w 0 sl (nth 2 x) idx (nth 3 x) val env fs1)
                    (list 'xa-s-put-w w 0 mode (car sl) (nth 1 sl) idx val))
                  (xa-air-rt-s-after-access sl (nth 2 x) w env fs2 fs2) nil brk)))
-        ((and (or (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)) (fx= n 4))
-         (let* ((w (if (eq op 'mmio-put-u32!) 4 8))
+        ((and (xa-air-rt-in-list-p op '(mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!)) (fx= n 4))
+         (let* ((w (cond ((eq op 'mmio-put-u8!) 1) ((eq op 'mmio-put-u16!) 2) ((eq op 'mmio-put-u32!) 4) (t 8)))
                 (sl (xa-air-rt-s-mut-slice (nth 1 x) env)))
            (list (xa-air-rt-s-mmio-form x env fs t)
                  (xa-air-rt-s-add-mmio-align sl (nth 2 x) w (xa-air-rt-s-after-access sl (nth 2 x) w env fs fs)) nil brk)))
+        ((xa-air-rt-s-isa-stmt-p op)
+         (list (xa-air-rt-s-expand-isa-stmt x env fs) fs nil brk))
+        ((and (eq op 'let-mv) (fx>= n 4) (xa-air-proper-list-p (nth 1 x)))
+         (xa-air-rt-s-expand-let-mv x env fs brk))
         ((or (and (or (eq op 'atomic-store-rel-u64!) (eq op 'atomic-xadd-u64!)) (fx= n 4))
              (and (eq op 'atomic-cas-u64!) (fx= n 5)))
          (let ((sl (xa-air-rt-s-mut-slice (nth 1 x) env)))
@@ -53003,9 +53235,15 @@
           (let ((hd (car f)))
             (cond
               ((eq hd v) nil)
-              ((xa-air-rt-in-list-p hd '(while break continue return call-leaf quote quasiquote
-                                          mmio-load-u32 mmio-load-u64 mmio-put-u32! mmio-put-u64!
-                                          fence-acq fence-rel fence-seq))
+              ((xa-air-rt-in-list-p hd '(while break continue return call-leaf quote quasiquote let-mv
+                                          mmio-load-u8 mmio-load-u16 mmio-load-u32 mmio-load-u64
+                                          mmio-put-u8! mmio-put-u16! mmio-put-u32! mmio-put-u64!
+                                          fence-acq fence-rel fence-seq
+                                          x64-in8 x64-in16 x64-in32 x64-out8! x64-out16! x64-out32!
+                                          x64-rdmsr x64-wrmsr! x64-cpuid x64-rdtsc x64-rdrand x64-rdseed x64-hlt
+                                          a64-mrs a64-msr! a64-rndr a64-rndrrs a64-hvc0 a64-smc0 a64-wfi
+                                          a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau
+                                          a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb))
                nil)
               ((and (eq hd 'set!) (pairp (cdr f)) (eq (nth 1 f) v)) nil)
               ((and (or (eq hd 'let) (eq hd 'let*)) (pairp (cdr f)) (xa-air-rt-s-binds-sym-p (nth 1 f) v)) nil)
@@ -53308,13 +53546,14 @@
              (op (if (eq (xa-sb-get-val cnm syncs) 'sync) 'xa-s-call-leaf-sync 'xa-s-call-leaf)))
         (cons op (cons cnm (xa-air-rt-s-call-args args kinds env fs (map) nil)))))))
 
-;; Identifies the Typed Alien-S operations that introduce hardware I/O or atomic synchronization.
+;; Identifies the Typed Alien-S operations that introduce hardware I/O, ISA, or atomic synchronization.
 (def xa-air-rt-s-io-op-p (op)
   (or (eq op 'fence-acq) (eq op 'fence-rel) (eq op 'fence-seq)
-      (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)
-      (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)
+      (eq op 'mmio-load-u8) (eq op 'mmio-load-u16) (eq op 'mmio-load-u32) (eq op 'mmio-load-u64)
+      (eq op 'mmio-put-u8!) (eq op 'mmio-put-u16!) (eq op 'mmio-put-u32!) (eq op 'mmio-put-u64!)
       (eq op 'atomic-load-acq-u64) (eq op 'atomic-store-rel-u64!)
-      (eq op 'atomic-cas-u64!) (eq op 'atomic-xadd-u64!)))
+      (eq op 'atomic-cas-u64!) (eq op 'atomic-xadd-u64!)
+      (xa-air-rt-s-isa-expr-p op) (xa-air-rt-s-isa-stmt-p op) (xa-air-rt-s-isa-mv-p op)))
 
 ;; Pushes let initializers, not bindings themselves: a variable name is not an operator.
 (def xa-air-rt-s-push-inits (bindings stk)
@@ -53336,6 +53575,8 @@
           (cond
             ((and (or (eq op 'let) (eq op 'let*)) (pairp args))
              (xa-air-rt-s-collect-deps (xa-air-rt-s-push-inits (car args) (xa-append-fast (cdr args) rest)) callees sync))
+            ((and (eq op 'let-mv) (pairp args) (pairp (cdr args)))
+             (xa-air-rt-s-collect-deps (xa-append-fast (cdr args) rest) callees sync))
             ((and (eq op 'call-leaf) (pairp args) (symbolp (car args)))
              (let* ((nm (symbol-to-string (car args)))
                     (cs (if (xa-air-rt-in-list-p nm callees) callees (cons nm callees))))
@@ -53565,6 +53806,111 @@
     (if (not (null inv))
       inv
       (list 'if (xa-air-rt-s-lens-test lens) slow-h (xa-air-rt-s-hoist-while fast assigned depth)))))
+
+;;; ---- Typed Alien-S privileged & ISA intrinsics (D4a) ----
+
+;; True when `op` is a single-value Typed Alien-S ISA expression intrinsic.
+(def xa-air-rt-s-isa-expr-p (op)
+  (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr x64-rdtsc a64-mrs)))
+
+;; True when `op` is a void Typed Alien-S ISA statement intrinsic.
+(def xa-air-rt-s-isa-stmt-p (op)
+  (xa-air-rt-in-list-p op '(x64-out8! x64-out16! x64-out32! x64-wrmsr! x64-hlt
+                            a64-msr! a64-wfi a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau
+                            a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb)))
+
+;; True when `op` is a multi-value Typed Alien-S ISA intrinsic bound via `let-mv`.
+(def xa-air-rt-s-isa-mv-p (op)
+  (xa-air-rt-in-list-p op '(x64-cpuid x64-rdrand x64-rdseed a64-rndr a64-rndrrs a64-hvc0 a64-smc0)))
+
+;; Validates an allowlisted AArch64 system register symbol for read (`"r"`) or write (`"w"`) access.
+(def- xa-air-rt-s-chk-sysreg (sym dir)
+  (let* ((ok-sym (if (and (symbolp sym) (not (null sym))) t
+                   (error "Alien-S: a64-mrs/a64-msr! expects a system register symbol")))
+         (nm (symbol-to-string sym))
+         (info (xa-air-a64-sysreg-info nm)))
+    (cond
+      ((null info) (error (cat "Alien-S: disallowed or unknown AArch64 sysreg " nm)))
+      ((and (equal dir "r") (equal (nth 1 info) "wo"))
+       (error (cat "Alien-S: cannot read write-only AArch64 sysreg " nm)))
+      ((and (equal dir "w") (equal (nth 1 info) "ro"))
+       (error (cat "Alien-S: cannot write read-only AArch64 sysreg " nm)))
+      (t nm))))
+
+;; Expands a list of `i64` ISA arguments left-to-right.
+(def- xa-air-rt-s-isa-args (xs env fs acc)
+  (if (null xs)
+    (reverse acc)
+    (xa-air-rt-s-isa-args (cdr xs) env fs (cons (xa-air-rt-s-expr (car xs) 'i64 env fs) acc))))
+
+;; Expands a single-value Typed Alien-S ISA expression into an Alien-S v2 `(isa ...)` form.
+(def xa-air-rt-s-expand-isa-expr (x env fs)
+  (let* ((op (car x)) (n (xa-list-len x)))
+    (cond
+      ((and (eq op 'a64-mrs) (fx= n 2))
+       (list 'isa "a64-mrs" (xa-air-rt-s-chk-sysreg (nth 1 x) "r")))
+      ((and (eq op 'x64-rdtsc) (fx= n 1))
+       (list 'isa "x64-rdtsc"))
+      ((and (xa-air-rt-in-list-p op '(x64-in8 x64-in16 x64-in32 x64-rdmsr)) (fx= n 2))
+       (list 'isa (symbol-to-string op) (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)))
+      (t (error (cat "Alien-S: wrong operand count for ISA intrinsic " (symbol-to-string op)))))))
+
+;; Expands a void Typed Alien-S ISA statement into an Alien-S v2 `(isa-void ...)` form.
+(def xa-air-rt-s-expand-isa-stmt (x env fs)
+  (let* ((op (car x)) (n (xa-list-len x)))
+    (cond
+      ((and (eq op 'a64-msr!) (fx= n 3))
+       (list 'isa-void "a64-msr" (xa-air-rt-s-chk-sysreg (nth 1 x) "w")
+         (xa-air-rt-s-expr (nth 2 x) 'i64 env fs)))
+      ((and (xa-air-rt-in-list-p op '(x64-hlt a64-wfi a64-dsb-sy a64-dsb-ish a64-dsb-ishst a64-isb)) (fx= n 1))
+       (list 'isa-void (symbol-to-string op)))
+      ((and (xa-air-rt-in-list-p op '(a64-dc-cvac a64-dc-civac a64-dc-ivac a64-ic-ivau)) (fx= n 2))
+       (list 'isa-void (symbol-to-string op) (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)))
+      ((and (xa-air-rt-in-list-p op '(x64-out8! x64-out16! x64-out32! x64-wrmsr!)) (fx= n 3))
+       (let ((kind (cond ((eq op 'x64-out8!) "x64-out8")
+                         ((eq op 'x64-out16!) "x64-out16")
+                         ((eq op 'x64-out32!) "x64-out32")
+                         (t "x64-wrmsr"))))
+         (list 'isa-void kind (xa-air-rt-s-expr (nth 1 x) 'i64 env fs)
+           (xa-air-rt-s-expr (nth 2 x) 'i64 env fs))))
+      (t (error (cat "Alien-S: wrong operand count for ISA statement " (symbol-to-string op)))))))
+
+;; Validates `(let-mv ((name i64) ...) ...)` binding slots, returning `(bindings body-env facts names)`.
+(def- xa-air-rt-s-mv-binds (bs env fs seen acc names)
+  (if (null bs)
+    (list (reverse acc) env fs names)
+    (let* ((b (car bs))
+           (_ok (if (and (xa-air-rt-s-form-p b 2) (eq (nth 1 b) 'i64)) t
+                  (error "Alien-S: let-mv binding must be (name i64)")))
+           (nm (xa-air-rt-s-name (car b)))
+           (_dup (if (null (xa-sb-get nm seen)) t
+                   (error (cat "Alien-S: duplicate let-mv binding " nm)))))
+      (xa-air-rt-s-mv-binds (cdr bs) (xa-sb-put nm 'i64 env) (xa-air-rt-s-elim fs nm)
+        (xa-sb-put nm t seen) (cons (list (car b) 'i64) acc) (cons nm names)))))
+
+;; Expands `(let-mv ((name i64) ...) <mv-isa-form> body...)` into Alien-S v2 `let-mv` over `(isa ...)`.
+(def xa-air-rt-s-expand-let-mv (x env fs brk)
+  (let* ((bs-raw (nth 1 x))
+         (mve (nth 2 x))
+         (body (cdr (cdr (cdr x))))
+         (_ok (if (and (pairp mve) (xa-air-proper-list-p mve) (xa-air-rt-s-isa-mv-p (car mve))) t
+                (error "Alien-S: let-mv expects a multi-value ISA intrinsic")))
+         (kind (symbol-to-string (car mve)))
+         (info (xa-air-isa-info kind))
+         (nargs (nth 1 info))
+         (ndsts (nth 2 info))
+         (_aok (if (fx= (xa-list-len (cdr mve)) nargs) t
+                 (error (cat "Alien-S: wrong operand count for " kind))))
+         (_dok (if (fx= (xa-list-len bs-raw) ndsts) t
+                 (error (cat "Alien-S: wrong let-mv binding count for " kind))))
+         (eargs (xa-air-rt-s-isa-args (cdr mve) env fs nil))
+         (b (xa-air-rt-s-mv-binds bs-raw env fs (map) nil nil))
+         (r (xa-air-rt-s-stmts body (nth 1 b) (nth 2 b) brk nil nil))
+         (names (nth 3 b)))
+    (list (cons 'let-mv (cons (nth 0 b) (cons (cons 'isa (cons kind eargs)) (nth 0 r))))
+          (xa-air-rt-s-elim-all (nth 1 r) names)
+          (nth 2 r)
+          (xa-air-rt-s-brk-elim (nth 3 r) brk names nil))))
 
 ;;; xa_air_rt_core.aln -- Core Portable Runtime (M4a) Part 1: static data, I/O/error, GC, number and list routines
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-air-rt- namespace)
@@ -158321,6 +158667,11 @@ PG U2 ^ !PG0 xA8w
          (mul-clob-p (or (equal opstr "l.mulh") (equal opstr "l.umulh")
                          (equal opstr "l.mul.ovf") (equal opstr "h.fx.div") (equal opstr "h.fx.mod")))
          (sys-p (equal opstr "l.sys"))
+         (isa-p (equal opstr "l.isa"))
+         (isa-kind (if isa-p
+                     (let ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa")))
+                       (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
+                     ""))
          (clobbers
            (cond
              (ext-call-p
@@ -158328,6 +158679,12 @@ PG U2 ^ !PG0 xA8w
              ((or call-p arena-exit-p safepoint-p arena-enter-p)
               (xa-air-ra-tgt-all-caller target))
              (in-nurs-p (list "r10" "flags"))
+             ((and x64-p isa-p) (list "rax" "rcx" "rdx" "flags"))
+             ((and isa-p (or (equal isa-kind "a64-hvc0") (equal isa-kind "a64-smc0")))
+              (cons "flags" (xa-air-ra-tgt-all-caller target)))
+             ((and isa-p (or (equal isa-kind "a64-rndr") (equal isa-kind "a64-rndrrs")))
+              (cons "flags" (xa-air-ra-tgt-scratch target)))
+             (isa-p (xa-air-ra-tgt-scratch target))
              ((and x64-p sys-p) (list "rax" "rcx" "r11"))
              (sys-p (xa-air-ra-tgt-scratch target))
              ((and x64-p (or sdiv-p mul-clob-p)) (list "rax" "rdx"))
@@ -170417,6 +170774,7 @@ PG U2 ^ !PG0 xA8w
                 (cond
                   (cold-alloc-p '("rax" "rcx"))
                   ((or alloc-p wb-p memset-p) all-caller-clobs)
+                  ((and (fx= c2 105) (equal opstr "l.isa")) '("rax" "rcx" "rdx" "flags"))
                   ((and (fx= c2 99) (equal opstr "l.cpu.has") (not (xa-be-x64-cpu-has-flag-p raw-args))) '("rax" "rcx" "rdx"))
                   ((or (fx= ukind 1) (fx= con 16)) '("rax" "rdx"))
                   ((and (fx= ukind 2) (pairp (cdr raw-args))
@@ -176270,11 +176628,12 @@ PG U2 ^ !PG0 xA8w
             ((equal opstr "l.hl.get") (xa-be-x64-store-gpr d0-xloc 13 st))
             ((equal opstr "l.hl.set") (xa-be-x64-load-op-gpr (car args) 13 loc-map vmap fr nil data-map st))
             (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))))
-         (105 ;; l.i*: l.i64.to.ptr, l.icache.flush
+         (105 ;; l.i*: l.i64.to.ptr, l.icache.flush, l.isa
           (cond
             ((equal opstr "l.i64.to.ptr")
              (xa-be-x64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
             ((equal opstr "l.icache.flush") st)
+            ((equal opstr "l.isa") (xa-be-x64-lower-isa ins dsts args loc-map vmap fr data-map st))
             (t (error (cat "Unsupported AIR-L instruction in xa_be_x64: " opstr)))))
          (98 (xa-be-x64-lower-inst-op-lb ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)) ;; l.b*: l.bitcast, l.bswap
          (114 (xa-be-x64-lower-inst-op-lr ins ipos air-fn ctx st opstr c0 c2 args dsts data-map loc-map vmap fr valtbl has-d0 d0 d0-ty d0-xloc)) ;; l.r*: l.rotr32
@@ -179732,8 +180091,8 @@ PG U2 ^ !PG0 xA8w
       (cond
         ((not (numberp op))
          (cons (cat "non-integer opcode at #" (str idx)) errs))
-        ((or (fx< op 0) (fx> op 226) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-         (cons (cat "opcode out of range 0..226 at #" (str idx)) errs))
+        ((or (fx< op 0) (fx> op 237) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+         (cons (cat "opcode out of range 0..237 at #" (str idx)) errs))
         ((fx= op 191)
          (if (or (null (cdr ins))
                  (and (null (cdr (cdr ins))) (numberp (nth 1 ins)) (not (f64p (nth 1 ins))) (>= (nth 1 ins) 0)
@@ -179829,6 +180188,14 @@ PG U2 ^ !PG0 xA8w
      (if (and (xa-be-x64-chk-reg-p (nth 1 ins)) (xa-be-x64-chk-reg-p (nth 2 ins)))
        errs
        (cons (cat "invalid reg operand at #" (str idx)) errs)))
+    ((or (fx= op 235) (fx= op 236))
+     (if (and (xa-proper-list-p ins) (fx= (xa-list-len ins) 2) (xa-be-x64-chk-reg-p (nth 1 ins)))
+       errs
+       (cons (cat "invalid rdrand/rdseed operand at #" (str idx)) errs)))
+    ((or (and (fx>= op 227) (fx<= op 234)) (fx= op 237))
+     (if (and (xa-proper-list-p ins) (fx= (xa-list-len ins) 1))
+       errs
+       (cons (cat "unexpected operand on 0-arg ISA op at #" (str idx)) errs)))
     ((and (fx>= op 215) (fx<= op 226))
      (if (and (xa-proper-list-p ins)
               (fx= (xa-list-len ins) (case op ((215 216 221 223 226) 4) (else 3)))
@@ -186315,7 +186682,7 @@ PG U2 ^ !PG0 xA8w
     (let* ((ins (car xs))
            (op (car ins)))
       (case op
-        ((53 60 103 104) (cons nil nil))
+        ((53 60 103 104 227 228 229 230 231 232 233 234 235 236 237) (cons nil nil))
         ((9 59) (xa-be-x64-rcs-check (cdr xs) cs-off-m t))
         (3
          (if (and (fx= (nth 1 ins) 5) (has cs-off-m (nth 2 ins)))
@@ -198786,6 +199153,103 @@ PG U2 ^ !PG0 xA8w
 (def xa-be-x64-tier2-dump-ev (afn ninsts)
   (xa-be-x64-tier2-dump-ev-tgt-data afn ninsts (xa-air-ra-target-x64) nil))
 
+;; Resolves the `i`-th destination `xloc` of a multi-dst `l.isa` instruction.
+(def- xa-be-x64-isa-dst-xloc (dsts i loc-map vmap fr)
+  (xa-be-x64-vreg-loc (xa-air-v-dst-name (nth i dsts)) loc-map vmap fr))
+
+;; Lowers x86-64 port I/O (`in8/16/32`, `out8/16/32`) and MSR (`rdmsr`, `wrmsr`) `l.isa` ops.
+(def- xa-be-x64-lower-isa-io (kind dsts args loc-map vmap fr data-map st)
+  (cond
+    ((or (equal kind "x64-in8") (equal kind "x64-in16") (equal kind "x64-in32"))
+     (let* ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr))
+            (op (cond ((equal kind "x64-in8") 227) ((equal kind "x64-in16") 228) (t 229)))
+            (s1 (xa-be-x64-load-op-gpr (nth 0 args) 2 loc-map vmap fr nil data-map st))
+            (s2 (if (fx= op 229) s1 (xa-be-x64-emit (list 163 0 0) s1))))
+       (->> s2 (xa-be-x64-emit (list op)) (xa-be-x64-store-gpr d0 0))))
+    ((or (equal kind "x64-out8") (equal kind "x64-out16") (equal kind "x64-out32"))
+     (let ((op (cond ((equal kind "x64-out8") 230) ((equal kind "x64-out16") 231) (t 232))))
+       (->> st
+         (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+         (xa-be-x64-load-op-gpr (nth 0 args) 2 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit (list 1 0 11))
+         (xa-be-x64-emit (list op)))))
+    ((equal kind "x64-rdmsr")
+     (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+       (->> st
+         (xa-be-x64-load-op-gpr (nth 0 args) 1 loc-map vmap fr nil data-map)
+         (xa-be-x64-emit (list 233))
+         (xa-be-x64-emit (list 34 2 32))
+         (xa-be-x64-emit (list 25 0 2))
+         (xa-be-x64-store-gpr d0 0))))
+    (t
+     (->> st
+       (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+       (xa-be-x64-load-op-gpr (nth 0 args) 1 loc-map vmap fr nil data-map)
+       (xa-be-x64-emit (list 1 0 11))
+       (xa-be-x64-emit (list 1 2 11))
+       (xa-be-x64-emit (list 35 2 32))
+       (xa-be-x64-emit (list 234))))))
+
+;; Lowers privileged & ISA x86-64 `l.isa` instructions (`in/out`, `rdmsr/wrmsr`, `cpuid`, `rdtsc`, `rdrand/rdseed`, `hlt`);
+;; fails closed on any non-x86-64 or unknown ISA kind.
+(def xa-be-x64-lower-isa (ins dsts args loc-map vmap fr data-map st)
+  (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
+         (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) "")))
+    (cond
+      ((or (equal kind "x64-in8") (equal kind "x64-in16") (equal kind "x64-in32")
+           (equal kind "x64-out8") (equal kind "x64-out16") (equal kind "x64-out32")
+           (equal kind "x64-rdmsr") (equal kind "x64-wrmsr"))
+       (xa-be-x64-lower-isa-io kind dsts args loc-map vmap fr data-map st))
+      ((equal kind "x64-rdtsc")
+       (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+         (->> st
+           (xa-be-x64-emit (list 68))
+           (xa-be-x64-emit (list 34 2 32))
+           (xa-be-x64-emit (list 25 0 2))
+           (xa-be-x64-store-gpr d0 0))))
+      ((or (equal kind "x64-rdrand") (equal kind "x64-rdseed"))
+       (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr))
+             (d1 (xa-be-x64-isa-dst-xloc dsts 1 loc-map vmap fr))
+             (op (if (equal kind "x64-rdrand") 235 236)))
+         (->> st
+           (xa-be-x64-emit (list op 0))
+           (xa-be-x64-emit (list 140 "b" 2))
+           (xa-be-x64-emit (list 141 2))
+           (xa-be-x64-emit (list 1 11 2))
+           (xa-be-x64-emit (list 61 11))
+           (xa-be-x64-emit (list 26 0 11))
+           (xa-be-x64-emit (list 1 11 2))
+           (xa-be-x64-store-gpr d0 0)
+           (xa-be-x64-store-gpr d1 11))))
+      ((equal kind "x64-cpuid")
+       (let ((d0 (xa-be-x64-isa-dst-xloc dsts 0 loc-map vmap fr))
+             (d1 (xa-be-x64-isa-dst-xloc dsts 1 loc-map vmap fr))
+             (d2 (xa-be-x64-isa-dst-xloc dsts 2 loc-map vmap fr))
+             (d3 (xa-be-x64-isa-dst-xloc dsts 3 loc-map vmap fr))
+             (t0 (xa-be-x64-fr-tmp0 fr))
+             (t1 (xa-be-x64-fr-tmp1 fr))
+             (t2 (xa-be-x64-fr-tmp2 fr)))
+         (->> st
+           (xa-be-x64-load-op-gpr (nth 1 args) 11 loc-map vmap fr nil data-map)
+           (xa-be-x64-load-op-gpr (nth 0 args) 0 loc-map vmap fr nil data-map)
+           (xa-be-x64-emit (list 1 1 11))
+           (xa-be-x64-emit (list 3 5 t0 3))
+           (xa-be-x64-emit (list 103))
+           (xa-be-x64-emit (list 1 11 3))
+           (xa-be-x64-emit (list 2 3 5 t0))
+           (xa-be-x64-emit (list 3 5 t2 11))
+           (xa-be-x64-emit (list 3 5 t0 1))
+           (xa-be-x64-emit (list 3 5 t1 2))
+           (xa-be-x64-store-gpr d0 0)
+           (xa-be-x64-emit (list 2 11 5 t2))
+           (xa-be-x64-store-gpr d1 11)
+           (xa-be-x64-emit (list 2 11 5 t0))
+           (xa-be-x64-store-gpr d2 11)
+           (xa-be-x64-emit (list 2 11 5 t1))
+           (xa-be-x64-store-gpr d3 11))))
+      ((equal kind "x64-hlt") (xa-be-x64-emit (list 237) st))
+      (t (error (cat "xa_be_x64: unsupported or wrong-arch l.isa kind: " kind))))))
+
 ;;; xa_be_a64.aln -- AArch64 AIR-L Backend Kit (Encoder, ELF64, MIR, Isel, Frame, Emitter, Checker)
 ;;; Pure vanilla Stage-0 ALIEN Lisp (100% tail-recursive, xa-be-a64- namespace)
 ;;; Zero defvar/setq/while/lambda/macros, zero non-tail direct self-recursion, zero forward defmacro calls.
@@ -199550,6 +200014,25 @@ PG U2 ^ !PG0 xA8w
       (ldursw-x (xa-be-a64-ldst-unscaled-word 3095396352 a1 a2 a3))
       (else (xa-be-a64-inst-word-g2 pc-vaddr lbls op a1 a2 a3 a4)))))
 
+;; Encodes AArch64 system, exception, cache-maintenance, and sysreg instructions into 32-bit machine words.
+(def- xa-be-a64-sys-word (op a1 a2)
+  (case op
+    (svc (xa-be-a64-u32 (fxor 3556769793 (fxshl (xa-be-a64-chk-u a1 65535 "svc") 5))))
+    (hvc (xa-be-a64-u32 (fxor 3556769794 (fxshl (xa-be-a64-chk-u a1 65535 "hvc") 5))))
+    (smc (xa-be-a64-u32 (fxor 3556769795 (fxshl (xa-be-a64-chk-u a1 65535 "smc") 5))))
+    (brk (xa-be-a64-u32 (fxor 3558866944 (fxshl (xa-be-a64-chk-u a1 65535 "brk") 5))))
+    (dc-cvau (xa-be-a64-u32 (fxor 3574299424 (xa-be-a64-chk-reg31 a1 "dc-cvau"))))
+    (dc-cvac (xa-be-a64-u32 (fxor 3574299168 (xa-be-a64-chk-reg31 a1 "dc-cvac"))))
+    (dc-civac (xa-be-a64-u32 (fxor 3574300192 (xa-be-a64-chk-reg31 a1 "dc-civac"))))
+    (dc-ivac (xa-be-a64-u32 (fxor 3574101536 (xa-be-a64-chk-reg31 a1 "dc-ivac"))))
+    (ic-ivau (xa-be-a64-u32 (fxor 3574297888 (xa-be-a64-chk-reg31 a1 "ic-ivau"))))
+    (mrs-ctr-el0 (xa-be-a64-u32 (fxor 3577413664 (xa-be-a64-chk-reg31 a1 "mrs-ctr-el0"))))
+    (msr-tpidr (xa-be-a64-u32 (fxor 3575369792 (xa-be-a64-chk-reg31 a1 "msr"))))
+    (mrs-tpidr (xa-be-a64-u32 (fxor 3577466944 (xa-be-a64-chk-reg31 a1 "mrs"))))
+    (mrs-cntvct (xa-be-a64-u32 (fxor 3577471040 (xa-be-a64-chk-reg31 a1 "cntvct"))))
+    (mrs-sysreg (xa-be-a64-u32 (fxor 3576692736 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "mrs-sysreg") 5) (xa-be-a64-chk-reg31 a1 "mrs-sysreg")))))
+    (else (xa-be-a64-u32 (fxor 3574595584 (fxor (fxshl (xa-be-a64-chk-u a2 32767 "msr-sysreg") 5) (xa-be-a64-chk-reg31 a1 "msr-sysreg")))))))
+
 ;; Dispatch group 2 of `xa-be-a64-inst-word` covering the `ldur-h` through `v-fmul` arms, split out to
 ;; respect the function size cap; unmatched keys fall through to `xa-be-a64-inst-word-g3`.
 (def- xa-be-a64-inst-word-g2 (pc-vaddr lbls op a1 a2 a3 a4)
@@ -199631,8 +200114,10 @@ PG U2 ^ !PG0 xA8w
     (dmb-ishld 3573758399)
     (dmb-ish 3573758911)
     (dsb-ish 3573758879)
+    (dsb-ishst 3573758623)
     (dsb-sy 3573759903)
     (isb 3573759967)
+    (wfi 3573751935)
     (yield 3573751871)
     (clrex 3573759839)
     ;; Branches & Calls
@@ -199647,15 +200132,9 @@ PG U2 ^ !PG0 xA8w
     (blr (xa-be-a64-dproc2-word 3594452992 0 a1 0))
     (ret 3596551104)
     ;; System & I-cache / breakpoint
-    (svc (xa-be-a64-u32 (fxor 3556769793 (fxshl (xa-be-a64-chk-u a1 65535 "svc") 5))))
-    (brk (xa-be-a64-u32 (fxor 3558866944 (fxshl (xa-be-a64-chk-u a1 65535 "brk") 5))))
+    ((svc hvc smc brk dc-cvau dc-cvac dc-civac dc-ivac ic-ivau mrs-ctr-el0 msr-tpidr mrs-tpidr mrs-cntvct mrs-sysreg msr-sysreg)
+     (xa-be-a64-sys-word op a1 a2))
     (nop 3573751839)
-    (dc-cvau (xa-be-a64-u32 (fxor 3574299424 (xa-be-a64-chk-reg31 a1 "dc-cvau"))))
-    (ic-ivau (xa-be-a64-u32 (fxor 3574297888 (xa-be-a64-chk-reg31 a1 "ic-ivau"))))
-    (mrs-ctr-el0 (xa-be-a64-u32 (fxor 3577413664 (xa-be-a64-chk-reg31 a1 "mrs-ctr-el0"))))
-    (msr-tpidr (xa-be-a64-u32 (fxor 3575369792 (xa-be-a64-chk-reg31 a1 "msr"))))
-    (mrs-tpidr (xa-be-a64-u32 (fxor 3577466944 (xa-be-a64-chk-reg31 a1 "mrs"))))
-    (mrs-cntvct (xa-be-a64-u32 (fxor 3577471040 (xa-be-a64-chk-reg31 a1 "cntvct"))))
     ;; Scalar FP & NEON popcnt helpers
     (fadd-d (xa-be-a64-dproc2-word 509618176 a1 a2 a3))
     (fsub-d (xa-be-a64-dproc2-word 509622272 a1 a2 a3))
@@ -201487,7 +201966,7 @@ PG U2 ^ !PG0 xA8w
 (def xa-be-a64-peep-kills-gpr-p (ins d)
   (let ((op (car ins)))
     (case op
-      ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset mrs-cntvct mrs-tpidr mrs-ctr-el0
+      ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
         fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
        (fx= (nth 1 ins) d))
       ((mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
@@ -202251,7 +202730,7 @@ PG U2 ^ !PG0 xA8w
          (or (xa-be-a64-peep-fpd-src-p (nth 2 ins) fpd) (xa-be-a64-peep-fpd-src-p (nth 3 ins) fpd)
              (xa-be-a64-peep-fpd-src-p (nth 4 ins) fpd))
          fpd))
-      ((movz movn adr-lbl adr-lbl-add cset mrs-cntvct mrs-tpidr mrs-ctr-el0 stlxr-x stlxr-w stlxr-h stlxr-b)
+      ((movz movn adr-lbl adr-lbl-add cset mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg stlxr-x stlxr-w stlxr-h stlxr-b)
        (xa-be-a64-peep-fpd-set (nth 1 ins) nil fpd))
       (adr-str-x
        (xa-be-a64-peep-fpd-set (nth 2 ins) nil fpd))
@@ -202266,14 +202745,15 @@ PG U2 ^ !PG0 xA8w
        (xa-be-a64-peep-fpd-set (nth 2 ins) esc fpd))
       ((ldp-off ldp-post)
        (xa-be-a64-peep-fpd-set (nth 2 ins) esc (xa-be-a64-peep-fpd-set (nth 1 ins) esc fpd)))
-      ((bl blr)
+      ((bl blr hvc smc)
        (if esc (fxor fpd 262143) (fxxor fpd (fxand fpd 262143))))
       (svc (xa-be-a64-peep-fpd-set 0 esc fpd))
       ((str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-d stur-d str-s stur-s str-q stur-q
         stlr-x stlr-w stlr-h stlr-b str-rx str-rw str-rh str-rb str-rd str-rs str-rq
         stp-off stp-pre stp-d-off stp-q-off
         bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far nop
-        dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex dc-cvau ic-ivau msr-tpidr
+        dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
+        dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg
         cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd fmov-dx scvtf-dx
@@ -202324,7 +202804,7 @@ PG U2 ^ !PG0 xA8w
      (and (not (and (fx= (nth 1 ins) 29) (fx= (nth 2 ins) 30) (fx= (nth 3 ins) 31)))
           (or (xa-be-a64-peep-fpd-esc-data-p (nth 1 ins) (nth 3 ins) fpd)
               (xa-be-a64-peep-fpd-esc-data-p (nth 2 ins) (nth 3 ins) fpd))))
-    ((adr-str-x msr-tpidr) (xa-be-a64-peep-fpd-src-p (nth 1 ins) fpd))
+    ((adr-str-x msr-tpidr msr-sysreg) (xa-be-a64-peep-fpd-src-p (nth 1 ins) fpd))
     ((fmov-dx fmov-sx scvtf-dx) (xa-be-a64-peep-fpd-src-p (nth 2 ins) fpd))
     (v-dup-gpr (xa-be-a64-peep-fpd-src-p (nth 3 ins) fpd))
     (else nil)))
@@ -202387,15 +202867,16 @@ PG U2 ^ !PG0 xA8w
     (let* ((ins (car xs))
            (op (car ins)))
       (case op
-        ((lbl b b-far br ret brk movz movn movk adr-lbl adr-lbl-add cset mrs-cntvct mrs-tpidr mrs-ctr-el0
+        ((lbl b b-far br ret brk movz movn movk adr-lbl adr-lbl-add cset mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
           ldr-x ldur-x ldr-w ldur-w ldrsw-x ldursw-x ldr-h ldur-h ldrsh-x ldursh-x ldr-b ldur-b ldrsb-x ldursb-x
           ldar-x ldar-w ldar-h ldar-b ldaxr-x ldaxr-w ldaxr-h ldaxr-b
           ldr-rx ldr-rw ldrsw-rx ldr-rh ldrsh-rx ldr-rb ldrsb-rx adr-ldr-x
           fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s
-          ldp-off ldp-post bl blr svc
+          ldp-off ldp-post bl blr svc hvc smc
           str-d stur-d str-s stur-s str-q stur-q str-rd str-rs str-rq stp-d-off stp-q-off
           bcond bcond-far cbz cbz-far cbnz cbnz-far tbz tbz-far tbnz tbnz-far nop
-          dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex dc-cvau ic-ivau
+          dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
+          dc-cvau dc-cvac dc-civac dc-ivac ic-ivau
           cmp-r cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-r-asr63 cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i cmp-sp
           tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
           fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
@@ -202446,7 +202927,7 @@ PG U2 ^ !PG0 xA8w
                   (or (fx= (nth 3 ins) 29) (fx= (nth 3 ins) 31)))
            t
            (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
-        ((adr-str-x msr-tpidr)
+        ((adr-str-x msr-tpidr msr-sysreg)
          (if (fx= (cadr ins) 29) t (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
         ((fmov-dx fmov-sx scvtf-dx)
          (if (fx= (nth 2 ins) 29) t (xa-be-a64-peep-fpd-may-derive-p (cdr xs) ssm)))
@@ -203852,7 +204333,7 @@ PG U2 ^ !PG0 xA8w
 (def xa-be-a64-peep-live-ud (ins bl-use trap-live call-use-m)
   (let ((op (car ins)))
     (case op
-      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex nop align8 align16 align32 brk
+      ((lbl b b-far bcond bcond-far ret dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex nop align8 align16 align32 brk
         fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d fcsel-d fmov-dd
         fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fmov-ss fcvt-ds fcvt-sd
         fcvt-sh fcvt-hs v-fcvtl-h v-fcvtl2-h v-fcvtn-h v-fcvtn2-h
@@ -203862,7 +204343,7 @@ PG U2 ^ !PG0 xA8w
         v-ushr v-usra v-addv v-sminv v-smaxv v-dup-elt)
        0)
       ((movz movn adr-lbl adr-lbl-add adr-ldr-x cset
-        mrs-cntvct mrs-tpidr mrs-ctr-el0
+        mrs-cntvct mrs-tpidr mrs-ctr-el0 mrs-sysreg
         fmov-xd fmov-xs fcvtzs-xd
         v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s)
        (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29))
@@ -203898,7 +204379,7 @@ PG U2 ^ !PG0 xA8w
                (fxor (xa-be-a64-peep-gbit (nth 3 ins)) (xa-be-a64-peep-gbit (nth 4 ins))))
          (fxshl (xa-be-a64-peep-gbit (cadr ins)) 29)))
       ((cmp-i cmn-i cmp-i12 cmn-i12 ccmp-i tst-bm tst-bm0 cbz cbnz cbz-far cbnz-far tbz tbnz tbz-far tbnz-far
-        dc-cvau ic-ivau msr-tpidr br)
+        dc-cvau dc-cvac dc-civac dc-ivac ic-ivau msr-tpidr msr-sysreg br)
        (xa-be-a64-peep-gbit (cadr ins)))
       ((cmp-r cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr tst-r tst-r-lsl tst-r-lsr tst-r-asr
         str-x stur-x str-w stur-w str-h stur-h str-b stur-b
@@ -208242,6 +208723,17 @@ PG U2 ^ !PG0 xA8w
             (let ((uses (xa-be-a64-mir-add-uses-raw raw-args 0 vmap vrep-m '(2 nil nil nil 0) 0 0 nil nil))
                   (defs (if (null def-vids) nil (xa-be-a64-mir-build-defs-loop def-vids 0 vrep-m t nil 0 nil nil 0 0 nil nil))))
               (xa-air-ra-mk-minst opstr uses defs '("x0" "x1" "x2" "x3" "x4" "x5" "x8") 0)))
+           ((and (fx= c2 105) (equal opstr "l.isa"))
+            (let* ((ka (xa-air-v-get-attr (xa-air-inst-attrs ins) "isa"))
+                   (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) ""))
+                   (clobbers
+                     (cond
+                       ((or (equal kind "a64-hvc0") (equal kind "a64-smc0")) (cons "flags" all-caller-clobs))
+                       ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs")) '("flags"))
+                       (t nil)))
+                   (uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
+                   (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
+              (xa-air-ra-mk-minst opstr uses defs clobbers 0)))
            (t
             (let ((uses (xa-be-a64-mir-add-uses-nofixed raw-args vmap vrep-m nil))
                   (defs (xa-be-a64-mir-plain-defs def-vids vrep-m)))
@@ -211542,6 +212034,100 @@ PG U2 ^ !PG0 xA8w
          (afn-sec (cat "(air-fn " (cat (xa-ir-sexp-esc (xa-air-fn-name afn)) ") "))))
     (cat afn-sec (xa-be-t2-fmt-section afn tgt ob ec cs))))
 
+;; Resolves the `i`-th destination `xloc` of a multi-dst AArch64 `l.isa` instruction.
+(def- xa-be-a64-isa-dst-xloc (dsts i loc-map vmap fr)
+  (xa-be-a64-vreg-loc (xa-air-v-dst-name (nth i dsts)) loc-map vmap fr))
+
+;; Lowers AArch64 `hvc #0` / `smc #0` (SMCCC `x0..x3` -> `x0..x3`) using frame temp slots to avoid overlaps.
+(def- xa-be-a64-lower-isa-smccc (op dsts args loc-map vmap fr data-map st)
+  (let ((d0 (xa-be-a64-isa-dst-xloc dsts 0 loc-map vmap fr))
+        (d1 (xa-be-a64-isa-dst-xloc dsts 1 loc-map vmap fr))
+        (d2 (xa-be-a64-isa-dst-xloc dsts 2 loc-map vmap fr))
+        (d3 (xa-be-a64-isa-dst-xloc dsts 3 loc-map vmap fr))
+        (t0 (xa-be-a64-fr-tmp0 fr))
+        (t1 (xa-be-a64-fr-tmp1 fr))
+        (t2 (xa-be-a64-fr-tmp2 fr))
+        (t3 (xa-be-a64-fr-tmp3 fr)))
+    (->> st
+      (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+      (xa-be-a64-emit-store-off 'x 16 29 t0 17)
+      (xa-be-a64-load-op-gpr (nth 1 args) 16 loc-map vmap fr nil data-map)
+      (xa-be-a64-emit-store-off 'x 16 29 t1 17)
+      (xa-be-a64-load-op-gpr (nth 2 args) 16 loc-map vmap fr nil data-map)
+      (xa-be-a64-emit-store-off 'x 16 29 t2 17)
+      (xa-be-a64-load-op-gpr (nth 3 args) 16 loc-map vmap fr nil data-map)
+      (xa-be-a64-emit-store-off 'x 16 29 t3 17)
+      (xa-be-a64-emit-load-off 'x 0 29 t0 17)
+      (xa-be-a64-emit-load-off 'x 1 29 t1 17)
+      (xa-be-a64-emit-load-off 'x 2 29 t2 17)
+      (xa-be-a64-emit-load-off 'x 3 29 t3 17)
+      (xa-be-a64-emit (list op 0))
+      (xa-be-a64-emit-store-off 'x 0 29 t0 17)
+      (xa-be-a64-emit-store-off 'x 1 29 t1 17)
+      (xa-be-a64-emit-store-off 'x 2 29 t2 17)
+      (xa-be-a64-emit-store-off 'x 3 29 t3 17)
+      (xa-be-a64-emit-load-off 'x 16 29 t0 17)
+      (xa-be-a64-store-gpr d0 16)
+      (xa-be-a64-emit-load-off 'x 16 29 t1 17)
+      (xa-be-a64-store-gpr d1 16)
+      (xa-be-a64-emit-load-off 'x 16 29 t2 17)
+      (xa-be-a64-store-gpr d2 16)
+      (xa-be-a64-emit-load-off 'x 16 29 t3 17)
+      (xa-be-a64-store-gpr d3 16))))
+
+;; Lowers privileged & ISA AArch64 `l.isa` instructions (`mrs`/`msr`, `rndr`/`rndrrs`, `hvc0`/`smc0`, `wfi`,
+;; cache maintenance by VA, and explicit barriers); fails closed on non-AArch64 or disallowed sysregs.
+(def xa-be-a64-lower-isa (ins dsts args loc-map vmap fr data-map st)
+  (let* ((attrs (xa-air-inst-attrs ins))
+         (ka (xa-air-v-get-attr attrs "isa"))
+         (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) "")))
+    (cond
+      ((equal kind "a64-mrs")
+       (let* ((sa (xa-air-v-get-attr attrs "sysreg"))
+              (sname (if (and (not (null sa)) (stringp (cdr sa))) (cdr sa) ""))
+              (sinfo (xa-air-a64-sysreg-info sname))
+              (_ok (if (and (not (null sinfo)) (not (equal (nth 1 sinfo) "wo"))) t
+                     (error (cat "xa_be_a64: disallowed mrs sysreg " sname))))
+              (d0 (xa-be-a64-isa-dst-xloc dsts 0 loc-map vmap fr)))
+         (->> st
+           (xa-be-a64-emit (list 'mrs-sysreg 16 (nth 0 sinfo)))
+           (xa-be-a64-store-gpr d0 16))))
+      ((equal kind "a64-msr")
+       (let* ((sa (xa-air-v-get-attr attrs "sysreg"))
+              (sname (if (and (not (null sa)) (stringp (cdr sa))) (cdr sa) ""))
+              (sinfo (xa-air-a64-sysreg-info sname))
+              (_ok (if (and (not (null sinfo)) (not (equal (nth 1 sinfo) "ro"))) t
+                     (error (cat "xa_be_a64: disallowed msr sysreg " sname)))))
+         (->> st
+           (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+           (xa-be-a64-emit (list 'msr-sysreg 16 (nth 0 sinfo))))))
+      ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs"))
+       (let ((d0 (xa-be-a64-isa-dst-xloc dsts 0 loc-map vmap fr))
+             (d1 (xa-be-a64-isa-dst-xloc dsts 1 loc-map vmap fr))
+             (enc (if (equal kind "a64-rndr") 22816 22817)))
+         (->> st
+           (xa-be-a64-emit (list 'mrs-sysreg 16 enc))
+           (xa-be-a64-emit (list 'cset 17 "ne"))
+           (xa-be-a64-store-gpr d0 16)
+           (xa-be-a64-store-gpr d1 17))))
+      ((equal kind "a64-hvc0") (xa-be-a64-lower-isa-smccc 'hvc dsts args loc-map vmap fr data-map st))
+      ((equal kind "a64-smc0") (xa-be-a64-lower-isa-smccc 'smc dsts args loc-map vmap fr data-map st))
+      ((equal kind "a64-wfi") (xa-be-a64-emit (list 'wfi) st))
+      ((equal kind "a64-dsb-sy") (xa-be-a64-emit (list 'dsb-sy) st))
+      ((equal kind "a64-dsb-ish") (xa-be-a64-emit (list 'dsb-ish) st))
+      ((equal kind "a64-dsb-ishst") (xa-be-a64-emit (list 'dsb-ishst) st))
+      ((equal kind "a64-isb") (xa-be-a64-emit (list 'isb) st))
+      ((or (equal kind "a64-dc-cvac") (equal kind "a64-dc-civac")
+           (equal kind "a64-dc-ivac") (equal kind "a64-ic-ivau"))
+       (let ((mop (cond ((equal kind "a64-dc-cvac") 'dc-cvac)
+                        ((equal kind "a64-dc-civac") 'dc-civac)
+                        ((equal kind "a64-dc-ivac") 'dc-ivac)
+                        (t 'ic-ivau))))
+         (->> st
+           (xa-be-a64-load-op-gpr (nth 0 args) 16 loc-map vmap fr nil data-map)
+           (xa-be-a64-emit (list mop 16)))))
+      (t (error (cat "xa_be_a64: unsupported or wrong-arch l.isa kind: " kind))))))
+
 ;;; src/xa_be_a64_isel_b.aln -- AArch64 Instruction Selection & Lowering, Part B: calls, FP, SIMD & per-instruction dispatch (section 5)
 ;;; Shard of the AArch64 AIR-L backend kit (src/xa_be_a64.aln holds the module overview and shard list);
 ;;; pure Stage-0, xa-be-a64- namespace.
@@ -213642,10 +214228,11 @@ PG U2 ^ !PG0 xA8w
                   (xa-be-a64-emit (list 'add-r-lsl 16 28 16 3))
                   (xa-be-a64-store-to-mem mty 16 off op-v nil loc-map vmap fr data-map)))))))
        (t (error (cat "Unsupported AIR-L instruction in xa_be_a64: " opstr)))))
-    (105 ;; 'i': i64.to.ptr, icache.flush
+    (105 ;; 'i': i64.to.ptr, icache.flush, isa
      (cond
        ((equal opstr "l.i64.to.ptr")
         (xa-be-a64-move-op-to-xloc d0-xloc (car args) loc-map vmap fr nil data-map st))
+       ((equal opstr "l.isa") (xa-be-a64-lower-isa ins dsts args loc-map vmap fr data-map st))
        ((equal opstr "l.icache.flush")
         (let* ((ldc-r (xa-be-a64-new-lbl ".La_icdc_" st))
                (ldc (car ldc-r))
@@ -216656,12 +217243,17 @@ PG U2 ^ !PG0 xA8w
               (not (null (nth 3 ins))))
        errs
        (cons (cat "invalid adr-str-x operand at #" (str idx)) errs)))
-    ((br blr msr-tpidr mrs-tpidr mrs-cntvct dc-cvau ic-ivau mrs-ctr-el0)
+    ((br blr msr-tpidr mrs-tpidr mrs-cntvct dc-cvau dc-cvac dc-civac dc-ivac ic-ivau mrs-ctr-el0)
      (if (xa-be-a64-chk-reg31-p (nth 1 ins))
        errs
        (cons (cat "invalid single-reg operand at #" (str idx)) errs)))
-    ((ret nop align8 align16 align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex) errs)
-    ((svc brk)
+    ((mrs-sysreg msr-sysreg)
+     (if (and (xa-be-a64-chk-reg31-p (nth 1 ins)) (xa-be-a64-chk-fx-p (nth 2 ins))
+              (fx>= (nth 2 ins) 0) (fx<= (nth 2 ins) 32767))
+       errs
+       (cons (cat "invalid sysreg operand at #" (str idx)) errs)))
+    ((ret nop align8 align16 align32 dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex) errs)
+    ((svc hvc smc brk)
      (if (and (xa-be-a64-chk-fx-p (nth 1 ins)) (fx>= (nth 1 ins) 0) (fx<= (nth 1 ins) 65535))
        errs
        (cons (cat "invalid svc/brk imm at #" (str idx)) errs)))
@@ -217317,7 +217909,7 @@ PG U2 ^ !PG0 xA8w
 ;; Verify `op` is handled by `xa-be-a64-rcs-subst-ins` so remapping never misses a GPR operand.
 (def xa-be-a64-rcs-known-op-p (op)
   (case op
-    ((lbl b b-far bcond bcond-far bl blr br ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-sy isb yield clrex
+    ((lbl b b-far bcond bcond-far bl blr br ret nop brk dmb-oshld dmb-osh dmb-ishld dmb-ish dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
       movz movk movn mov-rr mvn-r neg-r clz rbit rev rev32 ror-i32 ror-i64
       add-i sub-i add-i12 sub-i12 adds-i subs-i adds-i12 subs-i12
       add-r sub-r adds-r subs-r add-ext sub-ext
@@ -220270,7 +220862,7 @@ PG U2 ^ !PG0 xA8w
 (def- xa-be-a64-ipra-ins-mask (ins own lbl-m)
   (let ((op (car ins)))
     (case op
-      ((lbl align8 align16 align32 nop ret brk dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-ish dsb-sy isb yield clrex
+      ((lbl align8 align16 align32 nop ret brk dmb-ish dmb-ishld dmb-osh dmb-oshld dsb-ish dsb-ishst dsb-sy isb wfi yield clrex
         cmp-r cmp-sp cmp-r-asr63 cmp-r-lsl cmp-r-lsr cmp-r-asr cmp-i cmp-i12 cmn-i cmn-i12 ccmp-i
         tst-r tst-r-lsl tst-r-lsr tst-r-asr tst-bm tst-bm0
         str-x stur-x str-w stur-w str-h stur-h str-b stur-b str-rx str-rw str-rh str-rb
@@ -236205,7 +236797,7 @@ PG U2 ^ !PG0 xA8w
       (equal op "v.load") (equal op "v.store") (equal op "v.zeroupper") (xa-be-wasm-simd-op-p op)
       (and (fx>= (len op) 2) (equal (sub op 0 2) "l.")
            (not (null (xa-air-op-info op))) (not (equal op "l.alloca.dyn"))
-           (not (equal op "l.load.vol")) (not (equal op "l.store.vol")))))
+           (not (equal op "l.load.vol")) (not (equal op "l.store.vol")) (not (equal op "l.isa")))))
 
 ;; Return an "unsupported on wasm32" message for the first unsupported construct of a function, or nil.
 (def xa-be-wasm-fn-unsup (fn mc)

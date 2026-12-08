@@ -3350,7 +3350,10 @@ pub fn xa_be_wasm_op_supported_p(op: Val) -> Val {
                                                                             ((&op[0..2] /* approximate: byte-string sub, panics off a UTF-8 boundary */) == "l.") &&
                                                                             (
                                                                                 (!xa_air_op_info(op).is_none()) &&
-                                                                                ((!(op == "l.alloca.dyn")) && ((!(op == "l.load.vol")) && (!(op == "l.store.vol"))))
+                                                                                (
+                                                                                    (!(op == "l.alloca.dyn")) &&
+                                                                                    ((!(op == "l.load.vol")) && ((!(op == "l.store.vol")) && (!(op == "l.isa"))))
+                                                                                )
                                                                             )
                                                                         )
                                                                     )

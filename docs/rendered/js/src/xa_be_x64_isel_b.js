@@ -3039,6 +3039,8 @@ function xaBeX64LowerInstOp(ins, ipos, airFn, ctx, st, opstr, c0, c2) {
           return xaBeX64MoveOpToXloc(d0Xloc, head(args), locMap, vmap, fr, null, dataMap, st);
         } else if (al_equal(opstr, "l.icache.flush")) {
           return st;
+        } else if (al_equal(opstr, "l.isa")) {
+          return xaBeX64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st);
         } else {
           throw new Error(("Unsupported AIR-L instruction in xa_be_x64: " + opstr));
         }

@@ -2874,6 +2874,13 @@ fn xa_be_a64_mir_inst_op(ins: Val, opstr: Val, c0: Val, vmap: Val, vrep_m: Val, 
                 xa_be_a64_mir_build_defs_loop(def_vids, 0, vrep_m, true, None, 0, None, None, 0, 0, None, None)
             };
             xa_air_ra_mk_minst(opstr, uses, defs, vec!["x0", "x1", "x2", "x3", "x4", "x5", "x8"], 0)
+        } else if ((c2 == 105) && (opstr == "l.isa")) {
+            let ka = xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa");
+            let kind = (if ((!ka.is_none()) && stringp(tail(ka))) { tail(ka) } else { "" });
+            let clobbers = (if ((kind == "a64-hvc0") || (kind == "a64-smc0")) { cons("flags", all_caller_clobs) } else { (if ((kind == "a64-rndr") || (kind == "a64-rndrrs")) { vec!["flags"] } else { None }) });
+            let uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None);
+            let defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m);
+            xa_air_ra_mk_minst(opstr, uses, defs, clobbers, 0)
         } else {
             let uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None);
             let defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m);

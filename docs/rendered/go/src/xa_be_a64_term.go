@@ -3973,15 +3973,24 @@ func xaBeA64ChkOneInstG2(ins any, idx any, errs any, op any) any {
 		} else {
 			return alCons(alCat("invalid adr-str-x operand at #", alStr(idx)), errs)
 		}
-	case alSym("br"), alSym("blr"), alSym("msr-tpidr"), alSym("mrs-tpidr"), alSym("mrs-cntvct"), alSym("dc-cvau"), alSym("ic-ivau"), alSym("mrs-ctr-el0"):
+	case alSym("br"), alSym("blr"), alSym("msr-tpidr"), alSym("mrs-tpidr"), alSym("mrs-cntvct"), alSym("dc-cvau"), alSym("dc-cvac"), alSym("dc-civac"), alSym("dc-ivac"), alSym("ic-ivau"), alSym("mrs-ctr-el0"):
 		if alTruthy(xaBeA64ChkReg31P(nth(1, ins))) {
 			return errs
 		} else {
 			return alCons(alCat("invalid single-reg operand at #", alStr(idx)), errs)
 		}
-	case alSym("ret"), alSym("nop"), alSym("align8"), alSym("align16"), alSym("align32"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dmb-ishld"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("dsb-sy"), alSym("isb"), alSym("yield"), alSym("clrex"):
+	case alSym("mrs-sysreg"), alSym("msr-sysreg"):
+		if (alTruthy(xaBeA64ChkReg31P(nth(1, ins))) &&
+			alTruthy(xaBeA64ChkFxP(nth(2, ins))) &&
+			(nth(2, ins) >= 0) &&
+			(nth(2, ins) <= 32767)) {
+			return errs
+		} else {
+			return alCons(alCat("invalid sysreg operand at #", alStr(idx)), errs)
+		}
+	case alSym("ret"), alSym("nop"), alSym("align8"), alSym("align16"), alSym("align32"), alSym("dmb-oshld"), alSym("dmb-osh"), alSym("dmb-ishld"), alSym("dmb-ish"), alSym("dsb-ish"), alSym("dsb-ishst"), alSym("dsb-sy"), alSym("isb"), alSym("wfi"), alSym("yield"), alSym("clrex"):
 		return errs
-	case alSym("svc"), alSym("brk"):
+	case alSym("svc"), alSym("hvc"), alSym("smc"), alSym("brk"):
 		if (alTruthy(xaBeA64ChkFxP(nth(1, ins))) && (nth(1, ins) >= 0) && (nth(1, ins) <= 65535)) {
 			return errs
 		} else {

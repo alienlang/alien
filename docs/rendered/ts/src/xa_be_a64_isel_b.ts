@@ -3230,6 +3230,8 @@ function xaBeA64LowerInstOpG3(ins: unknown, st: unknown, opstr: unknown, args: u
     {
       if (al_equal(opstr, "l.i64.to.ptr")) {
         return xaBeA64MoveOpToXloc(d0Xloc, head(args), locMap, vmap, fr, null, dataMap, st);
+      } else if (al_equal(opstr, "l.isa")) {
+        return xaBeA64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st);
       } else if (al_equal(opstr, "l.icache.flush")) {
         const ldcR = xaBeA64NewLbl(".La_icdc_", st);
         const ldc = head(ldcR);

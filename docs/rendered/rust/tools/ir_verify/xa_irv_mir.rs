@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 153 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 154 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -854,6 +854,24 @@ fn xav_amir_rt_data_lbl_p(lbl: Val) -> bool {
     }
 }
 
+/// Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+// local
+fn xav_amir_check_d4a_isa(ins: Val, fn_name: String, idx: i64, strict_p: bool, op: i64, alen: i64) -> Option<String> {
+    if ((op == 235) || (op == 236)) {
+        if ((alen == 2) && al_truthy(&(xav_reg_ok_p(xav_i1(ins))))) {
+            None
+        } else {
+            concat(fn_name, "@", idx.to_string(), ": invalid rdrand/rdseed operand in op ", op.to_string())
+        }
+    } else if al_truthy(&(strict_p)) {
+        concat(fn_name, "@", idx.to_string(), ": forbidden privileged ISA op under --strict-unpriv: ", op.to_string())
+    } else if (!(alen == 1)) {
+        concat(fn_name, "@", idx.to_string(), ": unexpected operands on 0-arg op ", op.to_string())
+    } else {
+        None
+    }
+}
+
 /// Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 /// Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 /// minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -867,12 +885,12 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
         let alen = xav_list_len(ins);
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 226) ||
+            (op > 237) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||
             (op == 182)) {
-            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..226: ", op.to_string())
+            concat(fn_name, "@", idx.to_string(), ": MIR opcode out of range 0..237: ", op.to_string())
         } else {
             match op {
                 0 | 5 | 6 | 7 | 8 | 9 | 15 | 16 | 17 | 47 | 180 => {
@@ -1128,6 +1146,9 @@ pub fn xav_amir_check_inst_bounds<V>(ins: Val, fn_name: String, idx: i64, local_
                     } else {
                         xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
                     }
+                }
+                227 | 228 | 229 | 230 | 231 | 232 | 233 | 234 | 235 | 236 | 237 => {
+                    xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, op, alen)
                 }
                 183 => {
                     if ((alen == 3) &&
@@ -2156,7 +2177,7 @@ fn xav_amir_nhr_scan_insts(insts: Vec<Val>, idx: i64, blk_start: i64, imap: Val,
         };
         if ((!numberp(op)) ||
             (op < 0) ||
-            (op > 226) ||
+            (op > 237) ||
             (op == 146) ||
             (op == 147) ||
             (op == 149) ||

@@ -922,7 +922,7 @@
     ("l.fdiv" 2 2 nil) ("l.fsqrt" 1 1 nil) ("l.fma" 3 3 nil) ("l.fmsub" 3 3 nil) ("l.fmin" 2 2 nil) ("l.fmax" 2 2 nil)
     ("l.fcmp" 2 3 nil) ("l.fence" 0 1 nil)
     ("l.fp.get" 0 0 t) ("l.fix.word" 1 1 nil) ("l.ge" 2 2 nil) ("l.gt" 2 2 nil) ("l.hp.get" 0 0 t)
-    ("l.hp.set" 1 1 t) ("l.hl.get" 0 0 t) ("l.hl.set" 1 1 t) ("l.i64.to.ptr" 1 1 t) ("l.icache.flush" 2 2 t)
+    ("l.hp.set" 1 1 t) ("l.hl.get" 0 0 t) ("l.hl.set" 1 1 t) ("l.i64.to.ptr" 1 1 t) ("l.icache.flush" 2 2 t) ("l.isa" 0 4 t)
     ("l.le" 2 2 nil) ("l.lt" 2 2 nil) ("l.load" 3 3 nil) ("l.load.imm" 3 3 nil) ("l.load.vol" 3 3 nil)
     ("l.loadx" 4 5 nil) ("l.load.acq" 3 3 nil) ("l.load.sc" 3 3 nil) ("l.memcpy" 3 3 nil) ("l.memset" 3 3 nil)
     ("l.mul" 2 2 nil) ("l.mul.ovf" 2 2 nil) ("l.mulh" 2 2 nil) ("l.ne" 2 2 nil) ("l.neg" 1 1 nil)

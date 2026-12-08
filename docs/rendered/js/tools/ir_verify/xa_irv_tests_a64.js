@@ -241,15 +241,15 @@ function xavA64NegPrivCases() {
     ],
     [
       "a64-neg-priv-hvc",
-      null,
+      true,
       xavA64Dump("xfn_a64n2", [[sym("lbl"), "xfn_a64n2"], [sym("hvc"), 0n], [sym("ret")]]),
-      "forbidden privileged/system instruction: hvc"
+      "forbidden privileged/system instruction under --strict-unpriv: hvc"
     ],
     [
       "a64-neg-priv-smc",
-      null,
+      true,
       xavA64Dump("xfn_a64n3", [[sym("lbl"), "xfn_a64n3"], [sym("smc"), 0n], [sym("ret")]]),
-      "forbidden privileged/system instruction: smc"
+      "forbidden privileged/system instruction under --strict-unpriv: smc"
     ],
     [
       "a64-neg-priv-msr-tpidr",
@@ -300,6 +300,24 @@ function xavA64NegPrivCases() {
         [sym("ret")]
       ]),
       "unvalidated indirect call blr x0"
+    ],
+    [
+      "a64-neg-d4a-mrs-disallowed-sysreg",
+      null,
+      xavA64Dump("xfn_a64n11", [[sym("lbl"), "xfn_a64n11"], [sym("mrs-sysreg"), 0n, 16512n], [sym("ret")]]),
+      "disallowed mrs-sysreg encoding: 16512"
+    ],
+    [
+      "a64-neg-d4a-msr-readonly-sysreg",
+      null,
+      xavA64Dump("xfn_a64n12", [[sym("lbl"), "xfn_a64n12"], [sym("msr-sysreg"), 0n, 22816n], [sym("ret")]]),
+      "disallowed msr-sysreg encoding: 22816"
+    ],
+    [
+      "a64-neg-d4a-msr-from-x28",
+      null,
+      xavA64Dump("xfn_a64n13", [[sym("lbl"), "xfn_a64n13"], [sym("msr-sysreg"), 28n, 24345n], [sym("ret")]]),
+      "forbidden msr-sysreg from x28"
     ]
   ];
 }
@@ -849,9 +867,9 @@ function xavA64NegHardeningCases() {
     ],
     [
       "a64-neg-m3-dc-civac",
-      null,
+      true,
       xavA64Dump("xfn_a64m3g", [[sym("lbl"), "xfn_a64m3g"], [sym("dc-civac"), 0n], [sym("ret")]]),
-      "forbidden privileged/system instruction: dc-civac"
+      "forbidden privileged/system instruction under --strict-unpriv: dc-civac"
     ],
     [
       "a64-neg-m3-mrs-cntvct",
