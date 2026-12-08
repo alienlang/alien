@@ -111,6 +111,20 @@ int am_ios_host_hot_reload_authenticated(AmIosHost *host, AmReloadAuth *auth,
  * optional. */
 int am_ios_host_hot_reload_live(AmIosHost *host, const uint8_t *ambc, size_t len,
                                 uint32_t flags, AmLiveReloadReport *out_report);
+/* Wave 11 dev-only AmDevTape gesture replay. tape_start checkpoints the
+ * committed State and records every committed raw AMEV turn (step_raw and
+ * every am_ios_host_send_*) until tape_stop or the 64-turn tape is full.
+ * tape_replay_reload loads `ambc`, replays the checkpoint + recorded turns
+ * through the NEW update() (pass AM_RELOAD_FLAG_DIFF |
+ * AM_RELOAD_FLAG_AUTO_MIGRATE to survive State schema edits) and applies the
+ * final patch as one bulk turn. Any trap rolls the host back to its exact
+ * prior committed state; out_report (optional) names the failed turn. */
+int am_ios_host_tape_start(AmIosHost *host);
+int am_ios_host_tape_stop(AmIosHost *host);
+uint32_t am_ios_host_tape_count(const AmIosHost *host);
+bool am_ios_host_tape_recording(const AmIosHost *host);
+int am_ios_host_tape_replay_reload(AmIosHost *host, const uint8_t *ambc, size_t len,
+                                   uint32_t flags, AmTapeReplayReport *out_report);
 #endif
 
 int am_ios_host_send_viewport(AmIosHost *host, int32_t w_q4, int32_t h_q4,
