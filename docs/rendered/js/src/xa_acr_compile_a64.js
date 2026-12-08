@@ -1304,7 +1304,11 @@ function xaAcrA64LowerAndVerifyOpt(man, optData, optRforms, mergedSigs, td) {
     al_truthy(xaAirRtTargetPalSysP(td))
       ? xaAppendFast(
         optData,
-        head(xaAirRtSplitModItems(xaAppendFast(xaAirRtPalData(), xaAirRtW1sData()), null, null))
+        head(xaAirRtSplitModItems(
+          xaAppendFast(xaAirRtPalData(), xaAppendFast(xaAirRtW1sData(), xaAirRtW2sData())),
+          null,
+          null
+        ))
       )
       : optData
   );
