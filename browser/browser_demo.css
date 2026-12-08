@@ -177,7 +177,7 @@ body.loading .spinner { opacity: 1; animation: spin 0.7s linear infinite; }
   opacity: 0;
   transition: width 0.25s ease, opacity 0.3s ease 0.15s;
 }
-body.loading .progress .bar { opacity: 1; transition: width 8s cubic-bezier(0.1, 0.7, 0.2, 1), opacity 0.1s; width: 85%; }
+body.loading .progress .bar { opacity: 1; transition: width 0.22s ease-out, opacity 0.1s; }
 .progress.done .bar { width: 100%; opacity: 0; transition: width 0.18s ease, opacity 0.3s ease 0.2s; }
 
 /* ---------- stage ---------- */
@@ -190,24 +190,33 @@ body.loading .progress .bar { opacity: 1; transition: width 8s cubic-bezier(0.1,
   overflow: hidden;
   background: var(--bg);
   outline: none;
-  touch-action: none;
-  overscroll-behavior: contain;
+  -webkit-user-select: none;
+  user-select: none;
+  -webkit-touch-callout: none;
 }
-#view { position: absolute; left: 0; top: 0; display: block; image-rendering: auto; }
-.viewport.pointer #view { cursor: pointer; }
-.scroll-thumb {
+.scroller {
   position: absolute;
-  right: 2px;
-  top: 0;
-  width: 6px;
-  min-height: 24px;
-  border-radius: 3px;
-  background: rgba(128, 128, 128, 0.55);
-  opacity: 0;
-  transition: opacity 0.35s ease, width 0.12s ease;
-  pointer-events: none;
+  inset: 0;
+  overflow-y: auto;
+  overflow-x: hidden;
+  -webkit-overflow-scrolling: touch;
+  overscroll-behavior-y: contain;
+  touch-action: pan-y;
 }
-.scroll-thumb.show { opacity: 1; transition: opacity 0.05s ease; }
+.scroll-spacer {
+  position: relative;
+  width: 100%;
+  min-height: 100%;
+}
+#view {
+  position: sticky;
+  top: 0;
+  left: 0;
+  display: block;
+  image-rendering: auto;
+  -webkit-tap-highlight-color: transparent;
+}
+.viewport.pointer #view { cursor: pointer; }
 .hover-pill {
   position: absolute;
   left: 0;
@@ -261,7 +270,7 @@ body.loading .progress .bar { opacity: 1; transition: width 8s cubic-bezier(0.1,
   font-weight: 600;
   font-size: 12px;
 }
-.drawer-foot { flex: 0 0 auto; padding: 6px 12px; border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
+.drawer-foot { flex: 0 0 auto; padding: 6px 12px; padding-bottom: max(6px, env(safe-area-inset-bottom)); border-top: 1px solid var(--border); color: var(--muted); font-size: 11px; }
 .drawer-foot code { font: 11px ui-monospace, SFMono-Regular, Menlo, monospace; }
 #markup {
   flex: 1 1 auto;
@@ -300,14 +309,21 @@ body.loading .progress .bar { opacity: 1; transition: width 8s cubic-bezier(0.1,
 /* ---------- small screens: drawers become bottom sheets ---------- */
 @media (max-width: 720px) {
   :root { --chrome-h: 48px; }
-  .chrome { gap: 2px; padding: 0 4px; }
-  .icon-btn { width: 30px; height: 30px; }
+  .chrome {
+    gap: 2px;
+    padding: 0 4px;
+    padding-left: max(4px, env(safe-area-inset-left));
+    padding-right: max(4px, env(safe-area-inset-right));
+  }
+  .icon-btn { width: 34px; height: 34px; }
   #btn-fwd { display: none; }
   .speed { display: none; }
   .stage { flex-direction: column; }
   .drawer { flex: 0 0 46%; border-left: 0; border-top: 1px solid var(--border); }
   .dt-cards { grid-template-columns: repeat(3, minmax(0, 1fr)); }
+  /* 16px inputs keep iOS Safari from zooming the page when the address bar or editor gains focus. */
   #url-input { font-size: 16px; }
+  #markup { font-size: 16px; line-height: 1.4; }
 }
 @media (max-width: 380px) {
   #btn-reload { display: none; }
