@@ -1,19 +1,16 @@
-;;; Cycle 7 Wave 11 Property, Differential & Chaos Swarm (2,000 Trials).
+;;; Cycle 7 Wave 11 Property, Differential & Chaos Swarm (1,800 Trials).
 ;;; Run: ALIEN_MACRO_CACHE=... build/alien --acr --strict-types -O2 --lib-dir lib \
 ;;;        --file tests/db/w11_chaos_c7_test.aln --run main
 (import acr_net :as net)
 (import result :as res)
 (import db.types :as dbt)
 (import db.store :as st)
-(import db.storage :as disk)
 (import db.wal :as wal)
 (import db.branch :as br)
 (import db.aql :as aq)
 (import db.aql_opt :as opt)
 (import db.aql_multi :as aqm)
 (import db.vector :as vx)
-(import db.acr_alnr_srv :as rpc)
-(import db.acr_aql_stream :as stream)
 (import db.acr_dist_alnr :as dan)
 (import db.acr_dist_alnr_node :as dn)
 
@@ -467,110 +464,8 @@
       (swarm4-loop root (fx+ i 1) n sd1))))
 
 ;; ---------------------------------------------------------------------------
-;; Swarm 5 (300 trials): Live acr_aql_stream Oracle + acr_dist_alnr RRF/Quorum/2PC
+;; Swarm 5 (100 trials): Live acr_dist_alnr RRF/Quorum/2PC
 ;; ---------------------------------------------------------------------------
-
-;; Initialize a disk DB with schema 1 for the live stream server.
-(def- stream-seed-db ((dir str)) -> bool (!fs !fs-ro !try)
-  (let ((d (db-ok (disk/disk-db-create dir "w11-c7-strm00001" (disk/DurableTier2Sync) 0 0))))
-    (match (disk/disk-db-exec-txn-checked d
-             (lambda ((tx st/DbTxn)) -> (res/Result (pair st/DbTxn bool) dbt/DbErr)
-               (res/Ok (cons (db-ok (st/db-txn-create-table tx (mk-schema 1 t))) t))))
-      ((disk/DiskTxnOk d1 _) (disk/disk-db-close d1))
-      ((disk/DiskTxnErr d1 e) (let ((_ (disk/disk-db-close d1))) (error (dbt/db-err-msg e)))))))
-
-;; Connect a loopback TCP client to port.
-(def- tcp-conn ((port i64)) -> i64 !io
-  (let ((fd (net/acr-tcp-connect-opt "127.0.0.1" port 2000)))
-    (if (null fd) (error "stream TCP connect failed") fd)))
-
-;; Execute one synchronous ALNR call expecting status byte want.
-(def- alnr-call ((fd i64) (op i64) (id i64) (body str) (want i64)) -> str !io
-  (let ((r (rpc/alnr-client-call fd op id body)))
-    (if (and (not (null r)) (fx= (byte r 0) want))
-      (sub r 1 (len r))
-      (error (cat "stream unexpected reply for op " (str op))))))
-
-;; Read one PUSH (op 14) frame matching subscription id.
-(def- read-push ((fd i64) (id i64)) -> str !io
-  (let ((f (rpc/alnr-read-frame fd 2000)))
-    (if (and (not (null f)) (fx= (byte f 8) 14) (fx= (bytes-u32-at f 9) id))
-      (sub f 13 (len f))
-      (error "missing or malformed stream PUSH"))))
-
-;; Compute the oracle's expected (count . sum) over all rows with col1 >= 0.
-(def- oracle-agg ((m (map i64 i64)) (ks (list i64)) (cnt i64) (sum i64)) -> (pair i64 i64)
-  (if (null ks)
-    (cons cnt sum)
-    (let ((v (get m (car ks))))
-      (if (fx>= v 0)
-        (oracle-agg m (cdr ks) (fx+ cnt 1) (fx+ sum v))
-        (oracle-agg m (cdr ks) cnt sum)))))
-
-;; Run 200 live randomized PUT/DEL trials against Row, COUNT, and SUM subscribers.
-(def- stream-trials-loop ((w i64) (rfd i64) (cfd i64) (sfd i64) (i i64) (n i64)
-                          (seed i64) (om (map i64 i64)) (cnt i64) (sum i64)) -> (tuple i64 (map i64 i64) i64 i64) !io
-  (if (fx>= i n)
-    (vec seed om cnt sum)
-    (let* ((s1 (rng-next seed))
-           (s2 (rng-next s1))
-           (pk (fx+ 1 (rng-mod s1 8)))
-           (is-del (fx= (rng-mod s2 4) 0))
-           (new-v (fx- (rng-mod s2 41) 15))
-           (had (has om pk))
-           (old-v (if had (get om pk) -999999))
-           (old-in (and had (fx>= old-v 0)))
-           (new-in (and (not is-del) (fx>= new-v 0)))
-           (_req (if is-del
-                   (alnr-call w 4 (fx+ 100 i) (rpc/alnr-del-body 1 pk) 0)
-                   (alnr-call w 3 (fx+ 100 i) (db-ok (rpc/alnr-put-body 1 1 (mk-row3 pk (dbt/DbInt new-v) i))) 0)))
-           (om1 (if is-del (del om pk) (put om pk new-v)))
-           (row-changed (or (and old-in (not new-in)) (and (not old-in) new-in)
-                            (and old-in new-in (not (fx= old-v new-v)))))
-           (cnt-changed (not (eq old-in new-in)))
-           (old-c (if old-in old-v 0))
-           (new-c (if new-in new-v 0))
-           (sum-changed (or cnt-changed (not (fx= old-c new-c))))
-           (_rp (if row-changed (let ((_f (read-push rfd 11))) 0) 0))
-           (cnt1 (if cnt-changed
-                   (let* ((cf (read-push cfd 12))
-                          (rem (byte cf 17))
-                          (add (byte cf 18)))
-                     (fx+ (fx- cnt rem) add))
-                   cnt))
-           (sum1 (if sum-changed
-                   (let* ((sf (read-push sfd 13))
-                          (ov (db-ok (dbt/dec-i61 sf 19)))
-                          (nv (db-ok (dbt/dec-i61 sf 27))))
-                     (fx+ (fx- sum ov) nv))
-                   sum))
-           (want (oracle-agg om1 (map-keys om1) 0 0))
-           (_ok1 (must (fx= cnt1 (car want)) "stream COUNT oracle conservation mismatch"))
-           (_ok2 (must (fx= sum1 (cdr want)) "stream SUM oracle conservation mismatch")))
-      (stream-trials-loop w rfd cfd sfd (fx+ i 1) n s2 om1 cnt1 sum1))))
-
-;; Run the 200 live stream trials inside an active StreamServer and test UNSUBSCRIBE barrier.
-(def- run-stream-swarm ((port i64) (seed i64)) -> i64 !io
-  (let* ((w (tcp-conn port))
-         (rfd (tcp-conn port))
-         (cfd (tcp-conn port))
-         (sfd (tcp-conn port))
-         ;; Subscribe to col1 >= 0 in Row(0), COUNT(1), SUM(2) modes.
-         (_s1 (alnr-call rfd 12 11 (stream/stream-sub-body 1 0 2 1 0 0) 0))
-         (_s2 (alnr-call cfd 12 12 (stream/stream-sub-body 1 1 2 1 0 0) 0))
-         (_s3 (alnr-call sfd 12 13 (stream/stream-sub-body 1 2 2 1 0 1) 0))
-         (res (stream-trials-loop w rfd cfd sfd 0 200 seed (map) 0 0))
-         ;; UNSUBSCRIBE SUM and verify zero subsequent pushes on sfd.
-         (_un (alnr-call sfd 13 99 "" 0))
-         (_w1 (alnr-call w 3 999 (db-ok (rpc/alnr-put-body 1 1 (mk-row3 99 (dbt/DbInt 123) 1))) 0))
-         (_rp (read-push rfd 11))
-         (_cp (read-push cfd 12))
-         (_bar (must (null (rpc/alnr-read-frame sfd 40)) "UNSUBSCRIBE barrier leaked push"))
-         (_c1 (net/acr-tcp-close w))
-         (_c2 (net/acr-tcp-close rfd))
-         (_c3 (net/acr-tcp-close cfd))
-         (_c4 (net/acr-tcp-close sfd)))
-    (at res 0)))
 
 ;; Seed accounts from ks with initial balance 1000 across the live cluster.
 (def- dist-seed-accts ((s dan/DanSess) (ks (list i64))) -> dan/DanSess (!io !actors)
@@ -709,7 +604,7 @@
             (_sh (must (fx= (dan/dist-alnr-shutdown (car k2)) 4) "expected 4 clean replica shutdowns")))
        (cdr lr)))))
 
-;; Execute all 2,000 Cycle 7 trials with guaranteed scratch directory and process cleanup.
+;; Execute all 1,800 Cycle 7 trials with guaranteed scratch directory and process cleanup.
 (def- run-all-swarms () -> i64 (!fs !fs-ro !try !io !actors !exec)
   (let* ((t0 (net/acr-monotonic-ns))
          (s1 (swarm1-loop 0 500 (st/db-empty-snap "init") (db-ok (opt/aql-opt-catalog (st/db-empty-snap "init") nil)) 1337))
@@ -723,31 +618,20 @@
          (_rmw (rm-tmp wdir))
          (s4 (if (eq (at wr 0) 'ok) (at wr 1) (error (str (at wr 1)))))
          (_p4 (print "[PASS] Swarm 4: 400/400 3-tier WalWriter/fencing/checkpoint/torn-tail"))
-         (sdir (mk-tmp "strm"))
-         (sr (xa-try (lambda () -> i64
-                       (let ((_sd (stream-seed-db sdir)))
-                         (match (stream/stream-start sdir 0)
-                           ((res/Err e) (error e))
-                           ((res/Ok srv)
-                            (let* ((r (xa-try (lambda () -> i64 (run-stream-swarm (stream/streamserver-port srv) s4))))
-                                   (_st (stream/stream-stop srv)))
-                              (if (eq (at r 0) 'ok) (at r 1) (error (str (at r 1)))))))))))
-         (_rms (rm-tmp sdir))
-         (s5 (if (eq (at sr 0) 'ok) (at sr 1) (error (str (at sr 1)))))
          (ddir (mk-tmp "dan"))
-         (dr (xa-try (lambda () -> i64 (run-dist-swarm (sys-readlink "/proc/self/exe") ddir s5))))
+         (dr (xa-try (lambda () -> i64 (run-dist-swarm (sys-readlink "/proc/self/exe") ddir s4))))
          (_pk (xa-try (lambda () (sys-exec (list "pkill" "-9" "-f" ddir) ""))))
          (_nap (recv-timeout 100))
          (left (dan/dist-alnr-lingering ddir))
          (_rmd (rm-tmp ddir))
          (_s6 (if (eq (at dr 0) 'ok) (at dr 1) (error (str (at dr 1)))))
          (_cln (must (and (fx= left 0) (null (sys-lstat ddir))) "leftover dist-alnr process or scratch dir"))
-         (_p5 (print "[PASS] Swarm 5: 300/300 live acr_aql_stream oracle + live acr_dist_alnr 2PC/quorum/RRF"))
+         (_p5 (print "[PASS] Swarm 5: 100/100 live acr_dist_alnr 2PC/quorum/RRF"))
          (ms (fx/ (fx- (net/acr-monotonic-ns) t0) 1000000))
-         (_pf (print (cat "[OK] Cycle 7 Chaos Swarm: 2000/2000 PASS, 0 failures (" (str ms) " ms)"))))
+         (_pf (print (cat "[OK] Cycle 7 Chaos Swarm: 1800/1800 PASS, 0 failures (" (str ms) " ms)"))))
     0))
 
-;; Dispatch shard node child processes or execute the full 2,000-trial chaos swarm.
+;; Dispatch shard node child processes or execute the full 1,800-trial chaos swarm.
 (def main () -> i64 (!fs !fs-ro !try !io !actors !exec)
   (let ((args (cli-args)))
     (if (dan/dist-alnr-child-p args) (dn/dan-node-main (cdr args)) (run-all-swarms))))

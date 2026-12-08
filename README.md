@@ -70,7 +70,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
   - **8.3x-17.2x** faster embedded lookups, **55x** faster BM25, plus **1.39x** vector & **2.2x** JSONB queries
   - **84.25 KiB** Wasm edge DB (**48x-66x** faster than `sql.js`) with **8.7x-13.2x** faster WAL reloads
   - Live Zero-ETL HTAP (**53.4x** faster than rebuild)
-  - **396** public proofs (**30** on extracted code) and **12,600** chaos trials
+  - **396** public proofs (**30** on extracted code) and **12,100** chaos trials
 
 <br>
 
@@ -341,7 +341,7 @@ export function debitSafe(balance: bigint, spend: bigint): bigint {
 
 ## 2. Database (AlienDB)
 
-**AlienDB (`lib/db/`, 73 modules, 46,409 LOC)** scales from a zero-runtime embedded library (**84.25 KiB** gzip lite `wasm32`, or **190.8 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
+**AlienDB (`lib/db/`, 63 modules, 38,683 LOC)** scales from a zero-runtime embedded library (**84.25 KiB** gzip lite `wasm32`, or **190.8 KiB** gzip arm64 C-ABI) to multi-process `ALNR` TCP/mTLS clusters with 2PC, quorum replication, rolling membership, and HA Raft.
 It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW, BM25, and `JSONB`/GIN storage (SQL is render-only for export).
 
 - **Transactional, cluster & bulk-ingest throughput ([full tables](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)):**
@@ -359,15 +359,15 @@ It executes **AlienQL (AQL)** natively over B+Tree, 4 KiB pager, columnar, HNSW,
     - **30** theorems over real `alien-lean`-extracted library code, with a zero-drift extraction gate ([`AlienDbExtractedProof.lean`](bench/verify/db/AlienDbExtractedProof.lean))
     - **10** `--verify` contracts
   - Covers MVCC/SI, WAL, 2PC, Cahill SSI, PITR, shard splits, group commit, quorum, optimizer, branch merges, Wasm WAL, live HTAP deltas, online vacuum, distributed joins, change streams, and encrypted backups.
-  - Verified across **12,600** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults), **4,700+** fuzz seeds, live `kill -9` Raft/2PC/Jepsen runs, and **71** CI suites (`make test-db`).
+  - Verified across **12,100** chaos-swarm trials (zero lingering processes, real `strace` `EIO`/`ENOSPC`/`kill` faults), **4,000+** fuzz seeds, live `kill -9` Raft/2PC/Jepsen runs, and **62** CI suites (`make test-db`).
 - **Engine capabilities:**
   - Cost-based `aql_opt` query optimizer and live Zero-ETL HTAP into AlienDW (**53.4x** faster than full rebuild across 8 shards)
   - Online vacuum (**78.7%** smaller file after deleting 80% of rows)
   - Copy-on-write `branch` forks with time travel and 3-way merge, plus encrypted backups (ChaCha20-Poly1305 or AES-256-GCM-SIV, **~150 MB/s**).
-  - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN indexing, and live push streams (**1.53x-2.40x** PostgreSQL `LISTEN/NOTIFY`).
+  - HNSW/SQ8 vector search, BM25 full-text, `JSONB`/GIN indexing, and exactly-once multi-shard change streams (**130 µs** p50).
 - **Built for anything from mobile apps to web-scale services:**
   - **Mobile & browser core:** **27-module** lite profile (**84.25 KiB** gzip `wasm32` via native `--wasm-strip`, zero JS glue; **190.8 KiB** gzip arm64 C-ABI) with crash-safe browser Wasm WAL persistence.
-  - **Opt-in extensions:** **46** modular extensions (`embed_wasm_wal`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_join`, `acr_dist_stream`, `ai_memory`, `jsonb_gin`, `aql_multi`).
+  - **Opt-in extensions:** **36** modular extensions (`embed_wasm_wal`, `pager_vacuum`, `dw_htap_delta`, `dw_dist_htap`, `backup_enc`, `acr_dist_aql_join`, `acr_dist_stream`, `ai_memory`, `jsonb_gin`, `aql_multi`).
   - **Web-scale clusters:** Sharded `ALNR` TCP/mTLS with 2PC, Raft, rolling membership, online split/merge, distributed AQL (**10.2x-15.2x** on 8 shards), distributed joins, and live change streams.
   - **Dogfooded apps:** [`examples/db/`](examples/db/README.md) ships an AlienWeb notes service (on-disk `pager_schema` rows, live reactive stats, encrypted backups) and an offline-first Wasm ledger for Node and Bun, both run in CI.
 
@@ -471,7 +471,7 @@ $$;
 
 **Deep links:** [60-Second Quickstart](docs/ALIEN-DB-GUIDE.md#1-60-second-quickstart) · [Schema & Query DSL](docs/ALIEN-DB-GUIDE.md#3-schema--query-dsl-dbdsl) ·
 [MVCC & Durability](docs/ALIEN-DB-GUIDE.md#5-durability-tiers-wal-checkpoints--crash-recovery-dbstorage-dbwal) ·
-[Distributed Raft](docs/ALIEN-DB-GUIDE.md#7-distributed-acr-shards-cdc-3-process-tcp-raft--crdts-dbacr_shard-dbacr_raft_tcp) ·
+[Distributed Clusters](docs/ALIEN-DB-GUIDE.md#7-distributed-clusters-multi-process-alnr-tcp-raft--change-streams-dbacr_dist_alnr-dbacr_raft_tcp) ·
 [AlienQL Engine](docs/ALIEN-DB-GUIDE.md#8-alienql-aql-query-engine-distributed-aql--sql-rendering) · [Embedded Mobile C-ABI](docs/ALIEN-DB-GUIDE.md#9-embedded-mobile--c-abi---lib-for-ios-macos-android-linux) ·
 [Full DB Benchmarks](docs/ALIEN-DB-GUIDE.md#11-head-to-head-benchmarks-7-databases--mobile-hardware)
 

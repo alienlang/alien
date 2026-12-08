@@ -99,7 +99,7 @@ Mainstream web backends split across separate processes and toolchains: a proxy 
 |  * Minted, tenant/principal-bound DbReadCap / DbWriteCap authority handles           |
 |  * Owner-monitored, reader-fenced MVCC snapshot leases with TTL watchdog             |
 |  * Subscribe-first per-shard watermark CDC resync (atomic commit batches + prev_tx)  |
-|  * AlienDB (DbSnap/DbShard/GraphCluster) & AlienDW (columnar batch stream) adapters  |
+|  * AlienDB (DbSnap/DiskDb/ALNR sessions) & AlienDW (columnar batch stream) adapters  |
 +--------------------------------------------------------------------------------------+
 ```
 
