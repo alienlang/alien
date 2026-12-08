@@ -14,6 +14,9 @@
 ;;;   4. First-class Wave-T21 vector builtins (`vec-append`, `vec-push`, `vec-sub`, `vec-take`, `vec-drop`,
 ;;;      `vec-tail`) verify on x86-64 and AArch64, and every builtin closure of xa-air-rt-bclo-table is in the
 ;;;      verifier's h.clo.new list (a structural drift audit over the three source files).
+;;;   5. A false rejection of ordinary programs: an `i64-ctz` / `i64-clz` result the register allocator puts in r10
+;;;      (`bsf r10, rax; cmove r10, r11`) no longer marks its function as reading r10 as a closure environment ("root
+;;;      entrypoint reads r10").
 ;;; Usage: ./tests/multi_target/irv_regress_test.aln (from the repository root, after make)
 
 (import sh :as sh)
@@ -115,6 +118,29 @@
            (here (irvr-check (cat "ir-verify x86-64 + AArch64: " f) ok)))
       (and (irvr-file-lane (cdr srcs)) here))))
 
+;; Programs (label . source) that must verify: a 6-argument leaf whose first `i64-ctz` result lands in r10 at -O1 and
+;; -O2 (its body then reads no register it has not written), with the clz/ctz chain kept live across the whole body.
+(def- irvr-src-cases () -> (list (pair str str))
+  (list
+    (cons "i64-ctz destination in r10 (bsf + cmove pair)"
+          (cat "(def- f ((a0 i64) (a1 i64) (a2 i64) (a3 i64) (a4 i64) (a5 i64)) -> i64\n"
+               "  (let* ((v0 (i64-ctz (fx+ a4 a3))) (v1 (i64-clz (fx+ v0 2))) (v2 (i64-clz (fx+ v1 7))) (v3 (i64-ctz (fx+ a4 a3))))\n"
+               "    (fx+ (fx* v3 7) (fx+ (fx* v2 9) (fx+ (fx* v1 7) (fx+ (fx* v0 6) (fx+ (fx* a5 4) (fx+ (fx* a4 4)\n"
+               "      (fx+ (fx* a3 9) (fx+ (fx* a2 6) (fx+ (fx* a1 9) a0)))))))))))\n"
+               "(def main () -> i64 (f 10 37 45 43 23 18))\n"))))
+
+;; `alien-ir-verify --file` (plus `--arch aarch64`) accepts each inline source of `cases`, written into `tmp`.
+(def- irvr-src-lane ((cases (list (pair str str))) (tmp str) (i i64)) -> bool (!io !fs !exec)
+  (if (null cases)
+    t
+    (let* ((f (cat tmp "/src" (str i) ".aln"))
+           (_w (write-file f (cdr (car cases))))
+           (rx (sh/exec-cmd (list "./build/alien-ir-verify" "--file" f) ""))
+           (ra (sh/exec-cmd (list "./build/alien-ir-verify" "--arch" "aarch64" "--file" f) ""))
+           (ok (and (s/contains (at rx 1) "IR-VERIFY PASS") (s/contains (at ra 1) "IR-VERIFY PASS")))
+           (here (irvr-check (cat "ir-verify x86-64 + AArch64: " (car (car cases))) ok)))
+      (and (irvr-src-lane (cdr cases) tmp (fx+ i 1)) here))))
+
 ;; Subterms of the forms in `todo` (a worklist; cars and cdrs both pushed) that satisfy `keep`, mapped by `pick`.
 (def- irvr-collect ((todo (list any)) (keep (fn (any) bool)) (pick (fn (any) any)) (acc (list any))) -> (list any)
   (if (null todo)
@@ -183,6 +209,7 @@
            (miss (irvr-clo-missing))
            (r3 (irvr-check (cat "h.clo.new list covers every xa-air-rt-bclo-table builtin closure"
                                 (if (null miss) "" (cat " (missing: " (string-join miss " ") ")")))
-                           (null miss))))
+                           (null miss)))
+           (r4 (irvr-src-lane (irvr-src-cases) tmp 0)))
       (sh/rm-rf tmp)
-      (if (and r1 r2 r3) (progn (print "IRV_REGRESS_TESTS_PASSED") 0) 1))))
+      (if (and r1 r2 r3 r4) (progn (print "IRV_REGRESS_TESTS_PASSED") 0) 1))))
