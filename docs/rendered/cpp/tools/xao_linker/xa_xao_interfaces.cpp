@@ -1055,6 +1055,8 @@ template <typename A = AlVal>
     return "xa-compile-rt-xao7-a64";
   } else if (al_equal(fn, "xa-compile-rt-xao-air-x64")) {
     return "xa-compile-rt-xao7-air-x64";
+  } else if (al_equal(fn, "xa-compile-rt-acr-xao-air-x64")) {
+    return "xa-compile-rt-acr-xao7-air-x64";
   } else {
     return nullptr;
   }
@@ -1422,10 +1424,10 @@ template <typename A = AlVal>
   }
 }
 
-/// Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+/// Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
 // local
 [[nodiscard]] XalStrlist xal_build_dd_flags(std::string mode) {
-  return al_append(al_if(xal_verify_ir_mode_p(mode), [&]() { return al_list("--verify-ir"); }, [&]() { return nullptr; }), al_if((al_string_find(mode, "+fp-contract=fast", int64_t{0}) >= int64_t{0}), [&]() { return al_list("--fp-contract=fast"); }, [&]() { return nullptr; }));
+  return xal_build_dd_flags_ext(mode);
 }
 
 /// Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
@@ -1438,6 +1440,16 @@ template <typename A = AlVal>
     const auto call_fn = al_at_c<2>(job);
     const auto label = al_at_c<3>(job);
     const auto cdir = al_at_c<4>(job);
+    const auto bmode = al_vec_get_or(job, int64_t{8}, nullptr);
+    const auto dd = [&]() -> AlVal {
+      if (al_is_str(bmode)) {
+        return xal_build_dd_flags_ext(bmode);
+      } else if (al_truthy(bmode)) {
+        return al_list("--verify-ir");
+      } else {
+        return nullptr;
+      }
+    }();
     return xal_compile_one_xao_mode(
       al_list(comp, "--call", call_fn),
       out_xao2,
@@ -1446,7 +1458,7 @@ template <typename A = AlVal>
       label,
       al_at_c<7>(job),
       ts,
-      al_if(al_truthy(al_vec_get_or(job, int64_t{8}, nullptr)), [&]() { return al_list("--verify-ir"); }, [&]() { return nullptr; })
+      dd
     );
   } else {
     const auto src_path = al_at_c<2>(job);
@@ -1574,6 +1586,8 @@ template <typename A = AlVal>
     (void)(al_sys_unlink(xal_path_join(cdir, al_cat(".tmp_mpre_", suffix))));
     (void)(al_sys_unlink(xal_path_join(cdir, al_cat(".tmp_xme_", suffix))));
     return xal_cleanup_atomic_tmps(out, al_cat("xme", al_str(idx)), ts);
+  } else if (al_eq(kind, al_sym("upre"))) {
+    return xal_cleanup_upre_tmps(job, ts);
   } else if (al_eq(kind, al_sym("base"))) {
     const auto label = al_at_c<3>(job);
     const auto cdir = al_at_c<4>(job);
@@ -1594,13 +1608,15 @@ template <typename A = AlVal>
   }
 }
 
-/// Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+/// Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 // effects: (!io !fs !exec)
 [[nodiscard]] AlVal xal_exec_compile_job_nt(std::vector<AlVal> job, std::string ts) {
   if (al_eq(al_at_c<0>(job), al_sym("iface"))) {
     return xal_exec_iface_job_nt(job, ts);
   } else if (al_eq(al_at_c<0>(job), al_sym("mexp"))) {
     return xal_exec_mexp_job_nt(job, ts);
+  } else if (al_eq(al_at_c<0>(job), al_sym("upre"))) {
+    return xal_exec_upre_job_nt(job, ts);
   } else {
     return xal_exec_compile_job_xao_nt(job, ts);
   }

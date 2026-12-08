@@ -622,6 +622,8 @@ func xalXao6EntryName(fn string) any {
 		return "xa-compile-rt-xao7-a64"
 	} else if alEqual(fn, "xa-compile-rt-xao-air-x64") {
 		return "xa-compile-rt-xao7-air-x64"
+	} else if alEqual(fn, "xa-compile-rt-acr-xao-air-x64") {
+		return "xa-compile-rt-acr-xao7-air-x64"
 	} else {
 		return nil
 	}
@@ -991,13 +993,10 @@ func xalBuildTcMode(mode string) string {
 	}
 }
 
-// Compiler flags after `--` that a user-unit job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`).
+// Compiler flags after `--` that a user-unit or stdlib job of build mode `mode` forwards (`--verify-ir`, `--fp-contract=fast`, `-O2`, `--acr`/`--acr-coop`).
 // local
 func xalBuildDdFlags(mode string) XalStrlist {
-	return append(
-		func() any { if alTruthy(xalVerifyIrModeP(mode)) { return []any{"--verify-ir"} }; return nil }(),
-		func() any { if (stringFind(mode, "+fp-contract=fast", 0) >= 0) { return []any{"--fp-contract=fast"} }; return nil }(),
-	)
+	return xalBuildDdFlagsExt(mode)
 }
 
 // Execute a base (_runtime/_stdlib) or user-unit XAO compilation job with TOCTOU-checked temp inputs.
@@ -1010,6 +1009,16 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 		callFn := alAt(job, 2)
 		label := alAt(job, 3)
 		cdir := alAt(job, 4)
+		bmode := alVecGetOr(job, 8, nil)
+		dd := func() any {
+			if stringp(bmode) {
+				return xalBuildDdFlagsExt(bmode)
+			} else if alTruthy(bmode) {
+				return []any{"--verify-ir"}
+			} else {
+				return nil
+			}
+		}()
 		return xalCompileOneXaoMode(
 			[]any{comp, "--call", callFn},
 			outXao2,
@@ -1018,7 +1027,7 @@ func xalExecCompileJobXaoNt(job []any, ts string) any {
 			label,
 			alAt(job, 7),
 			ts,
-			func() any { if alTruthy(alVecGetOr(job, 8, nil)) { return []any{"--verify-ir"} }; return nil }(),
+			dd,
 		)
 	} else {
 		srcPath := alAt(job, 2)
@@ -1146,6 +1155,8 @@ func xalCleanupJobTmps(job []any, ts string) any {
 		sysUnlink(xalPathJoin(cdir, alCat(".tmp_mpre_", suffix)))
 		sysUnlink(xalPathJoin(cdir, alCat(".tmp_xme_", suffix)))
 		return xalCleanupAtomicTmps(out, alCat("xme", alStr(idx)), ts)
+	} else if alEq(kind, alSym("upre")) {
+		return xalCleanupUpreTmps(job, ts)
 	} else if alEq(kind, alSym("base")) {
 		label := alAt(job, 3)
 		cdir := alAt(job, 4)
@@ -1166,13 +1177,15 @@ func xalCleanupJobTmps(job []any, ts string) any {
 	}
 }
 
-// Dispatch a tagged compile job ('iface, 'mexp, 'base, or 'user) without !try.
+// Dispatch a tagged compile job ('iface, 'mexp, 'upre, 'base, or 'user) without !try.
 // !caps: (!io !fs !exec)
 func xalExecCompileJobNt(job []any, ts string) any {
 	if alEq(alAt(job, 0), alSym("iface")) {
 		return xalExecIfaceJobNt(job, ts)
 	} else if alEq(alAt(job, 0), alSym("mexp")) {
 		return xalExecMexpJobNt(job, ts)
+	} else if alEq(alAt(job, 0), alSym("upre")) {
+		return xalExecUpreJobNt(job, ts)
 	} else {
 		return xalExecCompileJobXaoNt(job, ts)
 	}
