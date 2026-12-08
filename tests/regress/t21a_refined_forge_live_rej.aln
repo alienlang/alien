@@ -1,0 +1,95 @@
+;; regress: modes=o1,noa64
+;; Wave-T21 Pillar A message 18, closed for good: no value of static type `any` reaches a refined newtype through a
+;; map literal, a `cond` test-only clause, a bare container or `fn` in a union or record, a union with several members
+;; of one head, a record pattern default, a function parameter (an `(fn (any) R)` slot, a widening to `fn` or `any`,
+;; an untyped parameter, a nested callback), a tuple literal, record width, a generic argument or body, a struct or
+;; ADT cast, or a function stored in a struct or a mixed vector. Each case compiles one program with ./build/alien and
+;; must fail with the diagnostic named beside it (lib/rational's RatLimits included, which forged 10^12 before).
+
+;; Compiles `src` (as `dir/tag.aln`) with ./build/alien, returning t when the build fails with `want` in its output.
+(def- tf-expect ((dir str) (tag str) (src str) (want str)) -> bool (!io !fs !exec !try)
+  (let* ((fp (cat dir (cat "/" (cat tag ".aln"))))
+         (bp (cat dir (cat "/" (cat tag ".bin"))))
+         (_w (write-file fp src))
+         (r (sys-exec (list "./build/alien" "--compiler" "./build/alien-compiler" "--no-macro-cache" "--lib-dir" "lib"
+                        "--file" fp "--bin" bp) ""))
+         (comb (cat (cadr r) (nth 2 r)))
+         (_u1 (xa-try (lambda () (sys-unlink fp))))
+         (_u2 (xa-try (lambda () (sys-unlink bp)))))
+    (and (not (fx= (car r) 0)) (fx>= (string-find comb want 0) 0))))
+
+;; The `(tag source want)` cases over `Port`; `m18` is message 18 for it.
+(def- tf-port-cases ((m18 str)) -> (list (list str))
+  (let ((p "(newtype Port (i64 p (and (>= p 1) (<= p 65535))))\n")
+        (use "(def- use ((p Port)) -> i64 (port-val p))\n"))
+    (list
+      (list "map_lit" (cat p "(def- forge ((x any)) -> (map str Port) (let ((m (map \"a\" x))) m))\n") m18)
+      (list "map_put" (cat p "(def- forge ((x any)) -> (map str Port) (let ((m (put (map) \"a\" x))) m))\n") m18)
+      (list "cond_test" (cat p "(def- forge ((x any)) -> Port (cond (x) (t (make-port 1))))\n") m18)
+      (list "bare_vec_union" (cat p "(def- forge ((x vec)) -> (or (vec Port) str) x)\n") m18)
+      (list "bare_fn_union" (cat p "(def- forge ((x fn)) -> (or (fn () Port) str) x)\n") m18)
+      (list "bare_map_record" (cat p "(def- forge ((x map)) -> (record (:p Port)) x)\n") m18)
+      (list "union_heads" (cat p "(def- forge ((x (vec any))) -> (or (vec i64) (vec Port)) x)\n") m18)
+      (list "opt_default"
+        (cat p "(def- forge ((r (record (:a i64) (:p :opt Port))) (x any)) -> i64 (match r ((record (:a _) (:p :opt q x)) (port-val q))))\n")
+        m18)
+      (list "fn_any_param" (cat p (cat "(def- call-any ((f (fn (any) i64))) -> i64 (funcall f -5))\n"
+                                   "(def main () (call-any (lambda ((q Port)) -> i64 (port-val q))))\n")) m18)
+      (list "fn_widen" (cat p "(def- widen ((f (fn (Port) i64))) -> fn f)\n") m18)
+      (list "any_widen" (cat p "(def- widen ((f (fn (Port) i64))) -> any f)\n") m18)
+      (list "untyped_param" (cat p (cat use "(def- app (f x) (funcall f x))\n(def main () (app use -5))\n")) m18)
+      (list "nested_hof"
+        (cat p (cat "(def- evil ((cb (fn (any) i64))) -> i64 (funcall cb -5))\n"
+                 "(def- run ((h (fn ((fn (Port) i64)) i64))) -> i64 (funcall h (lambda ((q Port)) -> i64 (port-val q))))\n(def main () (run evil))\n"))
+        m18)
+      (list "tuple_lit" (cat p "(def- forge ((x any)) -> (tuple Port i64) (let ((v (vec x 1))) v))\n") m18)
+      (list "record_width" (cat p "(def- forge ((r (record (:p any) (:q i64)))) -> (record (:p Port) &open) r)\n") m18)
+      (list "generic_arg" (cat p "(def (pick a) ((x a) (y a)) -> a y)\n(def- forge ((x any)) -> Port (pick (make-port 1) x))\n") m18)
+      (list "generic_body" (cat p "(def (sneak a) ((x a) (y any)) -> a y)\n(def main () (port-val (sneak (make-port 1) -5)))\n")
+        "Type error in sneak: return expected a, got any")
+      (list "generic_arg_order"
+        (cat p (cat use "(def (app2 a b) ((x a) (f (fn (a) b))) -> b (funcall f x))\n(def- forge ((x any)) -> i64 (app2 x use))\n"))
+        m18)
+      (list "struct_cast" (cat p "(struct Box2 (p Port) (s str))\n(def- f (x) (port-val (box2-p x)))\n")
+        "argument to box2-p expected struct:box2, got any")
+      (list "adt_pattern" (cat p "(data Hold (H (p Port)) (Nothing))\n(def- f ((x any)) -> i64 (match x ((H q) (port-val q)) (_ 0)))\n")
+        "argument to h-p expected struct:hold, got any")
+      (list "struct_fn_escape" (cat p "(struct H (f (fn (Port) i64)))\n(def- widen ((h H)) -> any h)\n")
+        "return expected any, got struct:h")
+      (list "vecref_escape" (cat p (cat use "(def- pick ((i i64)) -> i64 (funcall (vec-ref (vec use 1) i) -5))\n"))
+        "vec-ref cannot type an element of vec"))))
+
+;; The `(tag source want)` cases forging lib/rational's RatLimits (64 .. 4,000,000 digits) from `any`.
+(def- tf-rat-cases () -> (list (list str))
+  (let ((q "(import rational :as q)\n")
+        (m18 "a value of type any cannot flow into refined newtype rational/ratlimits; construct it with rational/make-ratlimits"))
+    (list
+      (list "rat_map_lit" (cat q "(def- forge ((x any)) -> (map str q/RatLimits) (let ((m (map \"a\" x))) m))\n") m18)
+      (list "rat_cond_test" (cat q "(def- forge ((x any)) -> q/RatLimits (cond (x) (t (q/rat-limits-default))))\n") m18)
+      (list "rat_bare_union" (cat q "(def- forge ((x vec)) -> (or (vec q/RatLimits) str) x)\n") m18)
+      (list "rat_opt_default"
+        (cat q "(def- forge ((r (record (:a i64) (:p :opt q/RatLimits))) (x any)) -> i64 (match r ((record (:a _) (:p :opt p x)) (q/ratlimits-max-digits p))))\n")
+        m18)
+      (list "rat_fn_param"
+        (cat q (cat "(def- call-any ((f (fn (any) i64))) -> i64 (funcall f 1000000000000))\n"
+                 "(def main () (call-any (lambda ((lim q/RatLimits)) -> i64 (q/ratlimits-max-digits lim))))\n"))
+        m18)
+      (list "rat_generic_body"
+        (cat q "(def (sneak a) ((x a) (y any)) -> a y)\n(def main () (q/ratlimits-max-digits (sneak (q/rat-limits-default) 1000000000000)))\n")
+        "Type error in sneak: return expected a, got any"))))
+
+;; Runs every case of `cs`, prepending one boolean per case onto `acc` (results in reverse case order).
+(def- tf-run-all ((dir str) (cs (list (list str))) (acc (list bool))) -> (list bool) (!io !fs !exec !try)
+  (if (null cs)
+    acc
+    (let ((c (car cs)))
+      (tf-run-all dir (cdr cs) (cons (tf-expect dir (nth 0 c) (nth 1 c) (nth 2 c)) acc)))))
+
+;; Runs the Port and RatLimits cases; every element of the result is t.
+(def main () -> (list bool) (!io !fs !exec !try)
+  (let* ((dir (cat "/tmp/alien_t21a_forge_live_" (str (sys-time-ns))))
+         (_mk (sys-mkdir dir))
+         (m18 "a value of type any cannot flow into refined newtype port; construct it with make-port")
+         (res (reverse (tf-run-all dir (append (tf-port-cases m18) (tf-rat-cases)) nil)))
+         (_rm (sys-exec (list "/bin/rm" "-rf" dir) "")))
+    res))
