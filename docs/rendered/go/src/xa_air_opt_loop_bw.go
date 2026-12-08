@@ -4438,7 +4438,12 @@ func xaAirOptKdStepInst(ins any, valtbl any, st any) any {
 			alEqual(opstr, "l.gt") ||
 			alEqual(opstr, "l.ge") ||
 			alEqual(opstr, "l.eq") ||
-			alEqual(opstr, "l.ne"))) {
+			alEqual(opstr, "l.ne")) &&
+		alTruthy(func() any {
+			t0 := alStr(xaAirVOpType(nth(0, args), valtbl))
+			t1 := alStr(xaAirVOpType(nth(1, args), valtbl))
+			return ((alEqual(t0, "i64") || alEqual(t0, "val")) && (alEqual(t1, "i64") || alEqual(t1, "val")))
+		}())) {
 		a0 := nth(0, args)
 		a1 := nth(1, args)
 		ra := xaAirOptKdOpnd(a0, locRng)
@@ -5512,8 +5517,11 @@ func xaAirOptLhCountInsts(insts []any, i int64, n int64, cntM any, ks any) any {
 	} else {
 		ins := alVecRef(insts, i)
 		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
 		args := xaAirInstArgs(ins)
 		if (alTruthy(xaAirOptLhOpOkP(op)) &&
+			pairp(dsts) &&
+			alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") &&
 			pairp(args) &&
 			pairp(alTail(args)) &&
 			(!(alEqual(op, "l.add") && alEqual(nth(1, args), []any{alSym("imm-i"), 0}))) &&
@@ -5602,11 +5610,14 @@ func xaAirOptLhRwInsts(insts []any, i int64, n int64, km any, acc any, chg any) 
 	} else {
 		ins := alVecRef(insts, i)
 		op := alStr(xaAirInstOp(ins))
+		dsts := xaAirInstDsts(ins)
 		args := xaAirInstArgs(ins)
 		hit := alAnd(
 			xaAirOptLhOpOkP(op),
 			func() any {
-				return (pairp(args) &&
+				return (pairp(dsts) &&
+					alEqual(alStr(xaAirVDstType(alHead(dsts))), "i64") &&
+					pairp(args) &&
 					pairp(alTail(args)) &&
 					(!(alEqual(op, "l.add") && alEqual(nth(1, args), []any{alSym("imm-i"), 0}))) &&
 					alEq(xaAirVOpTag(nth(1, args)), alSym("imm-i")) &&

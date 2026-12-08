@@ -3728,7 +3728,7 @@ func xaW13StBeChecks(bad any) any {
 			pairp(xaBeX64ChkOneInst([]any{223, 0, 1, 3, 4}, 0, nil)) &&
 			pairp(xaBeX64ChkOneInst(alCons(225, alCons(0, 1)), 0, nil)) &&
 			pairp(xaBeX64ChkOneInst([]any{226, 0, 1, 1}, 0, nil)) &&
-			pairp(xaBeX64ChkOneInst([]any{227, 0, 1}, 0, nil))) {
+			pairp(xaBeX64ChkOneInst([]any{999, 0, 1}, 0, nil))) {
 			return b2
 		} else {
 			return alCons(alSym("mir-shapes"), b2)
@@ -3737,13 +3737,13 @@ func xaW13StBeChecks(bad any) any {
 	b4 := func() any {
 		if (alTruthy(xaW13StRaisesP(
 				func() any {
-					return xaInstSize([]any{227, 0, 1}, 0)
+					return xaInstSize([]any{999, 0, 1}, 0)
 				},
-				"Unknown x86-64 MIR opcode: 227",
+				"Unknown x86-64 MIR opcode: 999",
 			)) &&
 			alTruthy(xaW13StRaisesP(
 				func() any {
-					return xaEncInstRaw([]any{227, 0, 1, 0}, 0, map[any]any{}, nil)
+					return xaEncInstRaw([]any{999, 0, 1, 0}, 0, map[any]any{}, nil)
 				},
 				"Unknown x86-64 MIR opcode",
 			)) &&
@@ -3761,7 +3761,7 @@ func xaW13StBeChecks(bad any) any {
 			)) &&
 			alTruthy(xaW13StRaisesP(
 				func() any {
-					return xaGasInst([]any{227, 0, 1, 2})
+					return xaGasInst([]any{999, 0, 1, 2})
 				},
 				"Unknown x86-64 MIR opcode",
 			)) &&
