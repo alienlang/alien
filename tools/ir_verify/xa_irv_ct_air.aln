@@ -1439,15 +1439,16 @@
          (xct-heap-store c2 (xct-base-ids base) orel (if (or indexed (not (xct-word-ty-p ty))) 0 w) val (xct-store-taint c2 val) fx))))))
 
 ;; True when v is secret or a pointer to anything secret: the taint of the data a store exposes, which the thread
-;; control block sinks check (a frame address is public, as the multi-value marker the compiled code stores shows).
+;; control block sinks check (a frame address is public there only as the multi-value marker, xcb-tc-store-check).
 (def xct-reach-taint ((c xai-cfg-map) v) -> bool
   (or (not (null (xct-s v))) (and (not (null (xct-rs v))) (xct-reach-secret-p c v))))
 
-;; Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address (pointees of stored
-;; pointers are not tracked, and a partial or indexed reload of a frame address drops its offset and can pick up
-;; another pointer's region set, so loads through the reloaded pointer must stay secret).
+;; Taint a store joins into the target regions: xct-reach-taint, or secret for a stack address or a pointer that may
+;; reach the thread control block (pointees of stored pointers are not tracked, and a partial, indexed or raw reload
+;; drops a frame offset or the "tcb" attribution, after which xor with another pointer re-attributes it, so loads and
+;; stores through the reloaded pointer must stay secret; compiled code stores neither into the heap or a global).
 (def xct-store-taint ((c xai-cfg-map) v) -> bool
-  (or (xct-reach-taint c v) (not (null (xct-so v)))))
+  (or (xct-reach-taint c v) (not (null (xct-so v))) (and (not (null (xct-rs v))) (has (xct-rs v) "tcb"))))
 
 ;; Shift transfer: constant counts keep known bits and the shl/sar fixnum identity (block-local: it holds only while
 ;; the operand is currently a fixnum, which a later pass may widen); secret variable counts are sinks.

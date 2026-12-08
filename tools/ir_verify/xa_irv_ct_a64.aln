@@ -515,23 +515,20 @@
 (def xca-tc-p (b) -> bool
   (let ((rs (xct-rs b))) (and (not (null rs)) (has rs "tcb"))))
 
-;; Store w bytes of v to [b + ix + disp]. A secret store through any pointer that may reach the thread control
-;; block is a sink (exact, indexed via either base or index reg, computed or joined) unless it is an exact 8-byte write
-;; of a GC-scanned value slot of a tagged fixnum (xct-tc-fix-slot-p) or of a public pointer (whose region taint the
-;; slot carries back to its reader, as a GC frame slot would); exact offsets update "gs" and the path-tracked slots.
+;; Store w bytes of v to [b + ix + disp]. Any store through a pointer that may reach the thread control block
+;; (exact, indexed via either base or index reg, computed or joined) passes the TCB sink check (xcb-tc-store-check: a
+;; secret value is a sink unless it is an exact 8-byte write of a tagged fixnum or of a public pointer into a GC-scanned
+;; value slot, whose region taint the slot carries back to its reader as a GC frame slot would; a stack address only
+;; as the multi-value marker; never over the self-pointer word); exact offsets update "gs" and the path-tracked slots.
 (def xca-st ((c xai-cfg-map) st (idx i64) (b i64) (ix i64) (disp i64) (w i64) v)
   (let* ((base (xcb-reg st b))
          (tco (if (fx< ix 0) (xca-tc-off base disp) nil))
          (tc-p (or (xca-tc-p base) (and (fx>= ix 0) (xca-tc-p (xcb-reg st ix)))))
-         (fix-ok (and (not (null tco)) (fx= w 8) (or (xct-tc-fix-slot-p tco v) (and (xct-tc-val-slot-p tco) (not (xct-s v))))))
-         (c1 (if (and tc-p (xct-reach-taint c v) (not fix-ok))
-               (xct-viol c (cat (xcb-where c idx) ": secret store into the thread control block"))
-               c)))
+         (c1 (if tc-p (xcb-tc-store-check c tco w v (xcb-where c idx)) c)))
     (cond
       ((not (null tco))
        (let ((c2 (xcb-addr-check c1 st b ix idx)))
-         (values (xcb-tc-gs-store c2 tco w v)
-                 (if (and (fx= (fxand tco 7) 0) (fx= w 8)) (xcb-tc-path-store st tco v) (xcb-drop-tc st)) 0 nil)))
+         (values (xcb-tc-gs-store c2 tco w v) (xcb-tc-store-path st tco w v) 0 nil)))
       (t (bind (c2 st2) (xcb-store c1 st b ix disp w v idx) (values c2 (if tc-p (xcb-drop-tc st2) st2) 0 nil))))))
 
 ;; Single-register loads and stores: unscaled (ldur/stur), scaled (ldr/str byte offset), register offset
@@ -684,7 +681,8 @@
     (cond
       ((not handled) (values (xct-viol c2 (cat (xcb-where c idx) ": call to unaudited runtime helper " name " (fail closed)")) nil))
       ((null r) (values c2 nil))
-      (t (values c2 (xcb-drop-tc (xcb-set-flags (xcb-set (xcb-set (xca-clobber st 0) 0 r) 30 (xct-pub)) t nil)))))))
+      (t (bind (c3 st3) (xcb-rt-unk-write c2 (xca-clobber st 0) name (xca-arg-avs st))
+           (values c3 (xcb-drop-tc-words (xcb-set-flags (xcb-set (xcb-set st3 0 r) 30 (xct-pub)) t nil))))))))
 
 ;; bl: module function (callee entry sp = caller sp, x30 = public return address), audited helper, or fail closed.
 (def xca-step-call ((c xai-cfg-map) st ins (idx i64))
@@ -801,8 +799,17 @@
 ;;; Dispatcher and entry state
 ;;; ---------------------------------------------------------------------------
 
-;; Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed.
+;; Dispatch one AArch64 MIR instruction: (values c st ctl tgt) as in xcb-step. Unmodeled opcodes fail closed, and so
+;; does any write that changes x28: the runtime reaches its thread control block through x28 (compiled code never
+;; writes it), so a helper called after a rewrite would read and write thread state the model never sees.
 (def xca-step ((c xai-cfg-map) st ins (idx i64))
+  (bind (c2 st2 ctl tgt) (xca-step-op c st ins idx)
+    (if (or (null st2) (xct-same-p (xcb-reg st 28) (xcb-reg st2 28)))
+      (values c2 st2 ctl tgt)
+      (values (xct-viol c2 (cat (xcb-where c idx) ": write to the TCB register x28 (fail closed)")) st2 ctl tgt))))
+
+;; Per-opcode dispatch of xca-step.
+(def xca-step-op ((c xai-cfg-map) st ins (idx i64))
   (let ((op (if (pairp ins) (car ins) nil)))
     (cond
       ((not (symbolp op)) (values (xct-viol c (cat (xcb-where c idx) ": malformed AArch64 MIR instruction")) st 3 nil))
