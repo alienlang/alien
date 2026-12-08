@@ -1903,7 +1903,9 @@ export function xacPrintHelpWasm(): bigint {
   print("                            (self tail loops stay in constant stack; other tail-call chains use the host stack)");
   print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery");
   print("  --wasm-strip              wasm32: omit the custom name section");
-  print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)");
+  print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))");
+  print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)");
+  print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5");
   print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip");
   print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)");
   return 0n;
@@ -2212,8 +2214,8 @@ export function xacWasmTargetP(opts: XacOpts): boolean {
 }
 
 /**
- * Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
- * -min-pages) is set.
+ * Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+ * -import-memory/-min-pages/-max-pages) is set.
  */
 export function xacWasmFlagsP(opts: XacOpts): boolean {
   return al_or(
@@ -2228,7 +2230,13 @@ export function xacWasmFlagsP(opts: XacOpts): boolean {
             (opts.get("wasm-strip") ?? null),
             () => al_or(
               (opts.get("wasm-embedded") ?? null),
-              () => al_bool((!((opts.get("wasm-min-pages") ?? null) === null)))
+              () => al_or(
+                (opts.get("wasm-import-memory") ?? null),
+                () => (
+                  al_bool((!((opts.get("wasm-min-pages") ?? null) === null))) ||
+                  al_bool((!((opts.get("wasm-max-pages") ?? null) === null)))
+                )
+              )
             )
           )
         )
@@ -2625,6 +2633,8 @@ function xacBoolFlagKey(a: string): unknown {
     return "wasm-compact";
   } else if (al_equal(a, "--wasm-strip")) {
     return "wasm-strip";
+  } else if (al_equal(a, "--wasm-import-memory")) {
+    return "wasm-import-memory";
   } else if (al_equal(a, "--wasm-embedded")) {
     return "wasm-embedded";
   } else if (al_equal(a, "--auto-xao")) {
@@ -2749,6 +2759,8 @@ function xacUintFlagKey(a: string): unknown {
     return "bench";
   } else if (al_equal(a, "--wasm-min-pages")) {
     return "wasm-min-pages";
+  } else if (al_equal(a, "--wasm-max-pages")) {
+    return "wasm-max-pages";
   } else {
     return null;
   }

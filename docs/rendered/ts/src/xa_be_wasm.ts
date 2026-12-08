@@ -112,7 +112,7 @@ export function xaBeWasmFfiSize(mc: unknown): unknown {
   }
 }
 
-/** Maximum linear memory pages (256 MiB ceiling). */
+/** Default maximum linear memory pages (256 MiB; override via --wasm-max-pages up to 65536 = 4 GiB). */
 export function xaBeWasmMaxPages(): unknown {
   return 4096n;
 }
@@ -2563,8 +2563,9 @@ export function xaBeWasmThunkRet(rvt: unknown, acc: unknown): unknown {
 }
 
 /**
- * The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The 256 MiB
- * instance limit includes runtime/heap, static data, and headers. Hosts must refresh views after growth.
+ * The exchange starts at 4 MiB and grows from the linear-memory tail shared with mmap. The configured
+ * instance limit (default 256 MiB, up to 4 GiB) includes runtime/heap, static data, and headers.
+ * Hosts must refresh views after growth and normalize exported i32 pointers with `>>> 0`.
  * Allocate contiguous, non-moving FFI blocks and return 0 if no range can satisfy a request.
  */
 export function xaBeWasmRtFfiRoutines(): unknown {
@@ -3264,7 +3265,7 @@ export function xaBeWasmFfiPvts(ps: unknown, acc: unknown): unknown {
 
 /**
  * Opt-in embedded option k of the module context: the --wasm-* map the CLI stores in target descriptor slot 8
- * ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages"); nil when unset (defaults byte-identical).
+ * ("no-eh", "no-simd", "no-tail-call", "compact", "strip", "min-pages", "max-pages", "import-memory"); nil when unset.
  */
 export function xaBeWasmO(mc: unknown, k: unknown): unknown {
   const o = (mc.get("wo") ?? null);
@@ -4145,15 +4146,10 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
   const impR = xaBeWasmImportTypes(imports, mc5, null);
   const mc6 = tail(impR);
   const imagePages = al_div(mmapBase, 65536n);
-  const minPages = (() => {
-    const n = xaBeWasmO(mc6, "min-pages");
-    if (numberp(n)) {
-      return n;
-    } else {
-      return 128n;
-    }
-  })();
-  const initPages = ((imagePages > minPages) ? imagePages : minPages);
+  const mplan = xaBeWasmMemPlan(imagePages, wasi, mc6);
+  const initPages = nth(0n, mplan);
+  const maxPages = nth(1n, mplan);
+  const impMem = nth(2n, mplan);
   const nthunk = (mc6.get("nthunk") ?? null);
   const genNames = xaBeWasmRecNames(xaAppendFast(gens, helpers), null);
   const exports0 = cons(["memory", 2n, 0n], xaBeWasmExportsFor(genNames, al_wrap((genBase + 2n)), null));
@@ -4167,7 +4163,8 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
     cons(sym("imports"), nth(1n, types)),
     cons(sym("funcs"), nth(2n, types)),
     cons(sym("table"), [al_wrap((nthunk + 1n)), al_wrap((nthunk + 1n))]),
-    cons(sym("memory"), [initPages, xaBeWasmMaxPages()]),
+    cons(sym("memory"), (al_truthy(impMem) ? null : [initPages, maxPages])),
+    cons(sym("mem-import"), (al_truthy(impMem) ? ["env", "memory", initPages, maxPages] : null)),
     cons(
       sym("tags"),
       (al_truthy(xaBeWasmO(mc6, "no-eh")) ? null : [xaBeWasmVoidType(), xaBeWasmVoidType()])
@@ -4186,11 +4183,7 @@ export function xaBeWasmCompileMod(cmod: unknown, lmod: unknown, topFn: unknown,
       )
     )
   ];
-  if ((initPages >= xaBeWasmMaxPages())) {
-    throw new Error("xa-be-wasm: static image exceeds the 256 MiB wasm32 memory ceiling");
-  } else {
-    return xaObjWasmEmit(spec);
-  }
+  return xaObjWasmEmit(spec);
 }
 
 /** Encoder import entries with interned type indices. */

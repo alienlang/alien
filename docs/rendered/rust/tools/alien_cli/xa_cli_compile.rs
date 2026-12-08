@@ -2936,6 +2936,9 @@ pub fn xac_validate_obj_outputs(opts: XacOpts, compiler: String) -> Val {
     } else if (al_truthy(&(xac_wasm_flags_p(opts))) &&
         (!(al_truthy(&(xac_wasm_target_p(opts))) && (!out_obj.is_none())))) {
         "--wasm-* flags require --target wasm32-unknown-unknown or wasm32-wasi with --out-obj <path.wasm>"
+    } else if (al_truthy(&(opts.get("wasm-import-memory"))) &&
+        (!(opts.get("target") == "wasm32-unknown-unknown"))) {
+        "--wasm-import-memory requires --target wasm32-web (wasm32-unknown-unknown)"
     } else if (!xac_soname_err(opts).is_none()) {
         xac_soname_err(opts)
     } else if ((!hdr.is_none()) &&
@@ -3490,7 +3493,7 @@ pub fn xac_skip_str_bytes(s: String, idx: i64, n: i64) -> i64 {
     }
 }
 
-/// Forward the opt-in embedded wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
+/// Forward the opt-in wasm32 flags onto a reversed compiler argv; the preset goes first so an explicit
 /// --wasm-min-pages after it still overrides its page floor.
 pub fn xac_push_wasm_flags(opts: XacOpts, rev: XacStrlist) -> XacStrlist {
     let r0 = xac_push_opt_flag(rev, "--wasm-embedded", opts.get("wasm-embedded"));
@@ -3499,6 +3502,8 @@ pub fn xac_push_wasm_flags(opts: XacOpts, rev: XacStrlist) -> XacStrlist {
     let r3 = xac_push_opt_flag(r2, "--wasm-no-tail-call", opts.get("wasm-no-tail-call"));
     let r4 = xac_push_opt_flag(r3, "--wasm-compact", opts.get("wasm-compact"));
     let r5 = xac_push_opt_flag(r4, "--wasm-strip", opts.get("wasm-strip"));
-    xac_push_opt_kv(r5, "--wasm-min-pages", opts.get("wasm-min-pages"))
+    let r6 = xac_push_opt_flag(r5, "--wasm-import-memory", opts.get("wasm-import-memory"));
+    let r7 = xac_push_opt_kv(r6, "--wasm-min-pages", opts.get("wasm-min-pages"));
+    xac_push_opt_kv(r7, "--wasm-max-pages", opts.get("wasm-max-pages"))
 }
 

@@ -2006,7 +2006,9 @@ func xacPrintHelpWasm() int64 {
 	print("                            (self tail loops stay in constant stack; other tail-call chains use the host stack)")
 	print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery")
 	print("  --wasm-strip              wasm32: omit the custom name section")
-	print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)")
+	print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))")
+	print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)")
+	print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5")
 	print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip")
 	print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)")
 	return 0
@@ -2291,8 +2293,8 @@ func xacWasmTargetP(opts XacOpts) bool {
 		alEqual(alGet(opts, "target"), "wasm32-wasi"))
 }
 
-// Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
-// -min-pages) is set.
+// Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+// -import-memory/-min-pages/-max-pages) is set.
 func xacWasmFlagsP(opts XacOpts) bool {
 	return (alTruthy(alGet(opts, "wasm-no-eh")) ||
 		alTruthy(alGet(opts, "wasm-no-simd")) ||
@@ -2300,7 +2302,9 @@ func xacWasmFlagsP(opts XacOpts) bool {
 		alTruthy(alGet(opts, "wasm-compact")) ||
 		alTruthy(alGet(opts, "wasm-strip")) ||
 		alTruthy(alGet(opts, "wasm-embedded")) ||
-		(!(alGet(opts, "wasm-min-pages") == nil)))
+		alTruthy(alGet(opts, "wasm-import-memory")) ||
+		(!(alGet(opts, "wasm-min-pages") == nil)) ||
+		(!(alGet(opts, "wasm-max-pages") == nil)))
 }
 
 // Check whether the selected target can build a static --out-elf executable directly (Linux glibc-free ELF only).
@@ -2627,6 +2631,8 @@ func xacBoolFlagKey(a string) any {
 		return "wasm-compact"
 	} else if alEqual(a, "--wasm-strip") {
 		return "wasm-strip"
+	} else if alEqual(a, "--wasm-import-memory") {
+		return "wasm-import-memory"
 	} else if alEqual(a, "--wasm-embedded") {
 		return "wasm-embedded"
 	} else if alEqual(a, "--auto-xao") {
@@ -2751,6 +2757,8 @@ func xacUintFlagKey(a string) any {
 		return "bench"
 	} else if alEqual(a, "--wasm-min-pages") {
 		return "wasm-min-pages"
+	} else if alEqual(a, "--wasm-max-pages") {
+		return "wasm-max-pages"
 	} else {
 		return nil
 	}

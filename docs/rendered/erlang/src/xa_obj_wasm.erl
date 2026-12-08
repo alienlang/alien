@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 155 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 158 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_f32/0, xa_obj_wasm_f64/0, xa_obj_wasm_bt_void/0, xa_obj_wasm_b/2, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_str_bytes/4, xa_obj_wasm_fwd/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_rev/1, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_op_uu/4, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_simd/2, xa_obj_wasm_simd_lane/3, xa_obj_wasm_simd_bytes/3, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_idx_loop/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_simd/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_swap_binop/1, xa_obj_wasm_pp_aliased_srcs/3, xa_obj_wasm_pp_simple_push/3, xa_obj_wasm_pp_match_spg/3, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_set/9, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body/5, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_lcount/2, xa_obj_wasm_pp_lents/4, xa_obj_wasm_pp_bytype/2, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_relocal/3, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_revcat/2, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_add_calls/2, xa_obj_wasm_pp_call_counts/4, xa_obj_wasm_pp_hot_ents/5, xa_obj_wasm_pp_hot_renum/3, xa_obj_wasm_pp_hot_keep/3, xa_obj_wasm_pp_hot_lt/2, xa_obj_wasm_pp_hot_merge/3, xa_obj_wasm_pp_hot_runs/2, xa_obj_wasm_pp_hot_pass/2, xa_obj_wasm_pp_hot_fold/1, xa_obj_wasm_pp_sort_hot/1, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_type_uses/3, xa_obj_wasm_pp_type_plan/6, xa_obj_wasm_pp_type_recs/4, xa_obj_wasm_pp_types/3, xa_obj_wasm_pp_run/2, xa_obj_wasm_pp_rec/1, xa_obj_wasm_pp_check/2, xa_obj_wasm_pp_selftest/0, xa_obj_wasm_pp_copy_test/1, xa_obj_wasm_pp_copy_selftest/0, xa_obj_wasm_pp_selftest_cli/0, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
+-export([xa_obj_wasm_i32/0, xa_obj_wasm_i64/0, xa_obj_wasm_f32/0, xa_obj_wasm_f64/0, xa_obj_wasm_bt_void/0, xa_obj_wasm_b/2, xa_obj_wasm_bs/2, xa_obj_wasm_uleb/2, xa_obj_wasm_uleb_loop/2, xa_obj_wasm_sleb/2, xa_obj_wasm_norm_i64/1, xa_obj_wasm_norm_i32/1, xa_obj_wasm_le/3, xa_obj_wasm_name/2, xa_obj_wasm_str_bytes/4, xa_obj_wasm_fwd/2, xa_obj_wasm_len/1, xa_obj_wasm_len_loop/2, xa_obj_wasm_rev/1, xa_obj_wasm_op/2, xa_obj_wasm_op_u/3, xa_obj_wasm_op_uu/4, xa_obj_wasm_i32_const/2, xa_obj_wasm_i64_const/2, xa_obj_wasm_f64_const_bits/2, xa_obj_wasm_f32_const_bits/2, xa_obj_wasm_local_get/2, xa_obj_wasm_local_set/2, xa_obj_wasm_local_tee/2, xa_obj_wasm_global_get/2, xa_obj_wasm_global_set/2, xa_obj_wasm_call/2, xa_obj_wasm_return_call/2, xa_obj_wasm_call_indirect/2, xa_obj_wasm_return_call_indirect/2, xa_obj_wasm_br/2, xa_obj_wasm_br_if/2, xa_obj_wasm_br_table/3, xa_obj_wasm_br_table_loop/2, xa_obj_wasm_block/2, xa_obj_wasm_loop/2, xa_obj_wasm_if/2, xa_obj_wasm_else/1, xa_obj_wasm_end/1, xa_obj_wasm_return/1, xa_obj_wasm_unreachable/1, xa_obj_wasm_drop/1, xa_obj_wasm_select/1, xa_obj_wasm_mem/4, xa_obj_wasm_memory_size/1, xa_obj_wasm_memory_grow/1, xa_obj_wasm_fc/2, xa_obj_wasm_simd/2, xa_obj_wasm_simd_lane/3, xa_obj_wasm_simd_bytes/3, xa_obj_wasm_memory_copy/1, xa_obj_wasm_memory_fill/1, xa_obj_wasm_try/2, xa_obj_wasm_catch/2, xa_obj_wasm_catch_all/1, xa_obj_wasm_throw/2, xa_obj_wasm_rethrow/2, xa_obj_wasm_spec_get/2, xa_obj_wasm_valtypes/2, xa_obj_wasm_enc_types/2, xa_obj_wasm_enc_imports/2, xa_obj_wasm_check_mem_limits/2, xa_obj_wasm_enc_mem_import/2, xa_obj_wasm_enc_funcsec/2, xa_obj_wasm_limits/3, xa_obj_wasm_enc_globals/2, xa_obj_wasm_check_exports/2, xa_obj_wasm_enc_exports/2, xa_obj_wasm_idx_vec/2, xa_obj_wasm_idx_loop/2, xa_obj_wasm_enc_elems/2, xa_obj_wasm_enc_datas/2, xa_obj_wasm_local_runs/4, xa_obj_wasm_enc_local_runs/2, xa_obj_wasm_enc_body/2, xa_obj_wasm_enc_code/2, xa_obj_wasm_enc_fnames/3, xa_obj_wasm_named_count/2, xa_obj_wasm_section/4, xa_obj_wasm_emit/1, xa_obj_wasm_enc_customs/2, xa_obj_wasm_enc_tags/2, xa_obj_wasm_pp_shape/1, xa_obj_wasm_pp_uleb/3, xa_obj_wasm_pp_copy_leb/2, xa_obj_wasm_pp_copy_n/3, xa_obj_wasm_pp_copy_lebs/3, xa_obj_wasm_pp_copy_simd/3, xa_obj_wasm_pp_copy_prefixed/3, xa_obj_wasm_pp_copy_imm/3, xa_obj_wasm_pp_inc/2, xa_obj_wasm_pp_scan/5, xa_obj_wasm_pp_copy_barrier_p/1, xa_obj_wasm_pp_copy_dst/1, xa_obj_wasm_pp_copies/7, xa_obj_wasm_pp_flush/2, xa_obj_wasm_pp_lop/3, xa_obj_wasm_pp_lbl/3, xa_obj_wasm_pp_brt/5, xa_obj_wasm_pp_inv_cmp/1, xa_obj_wasm_pp_inv_cmp_lo/1, xa_obj_wasm_pp_inv_cmp_hi/1, xa_obj_wasm_pp_swap_binop/1, xa_obj_wasm_pp_aliased_srcs/3, xa_obj_wasm_pp_simple_push/3, xa_obj_wasm_pp_match_spg/3, xa_obj_wasm_pp_rw/8, xa_obj_wasm_pp_rw_set/9, xa_obj_wasm_pp_rw_get/9, xa_obj_wasm_pp_rw_op/7, xa_obj_wasm_pp_noreturn_p/1, xa_obj_wasm_pp_body/5, xa_obj_wasm_pp_body_rw/5, xa_obj_wasm_pp_lcount/2, xa_obj_wasm_pp_lents/4, xa_obj_wasm_pp_bytype/2, xa_obj_wasm_pp_split/3, xa_obj_wasm_pp_lassign/4, xa_obj_wasm_pp_relocal/3, xa_obj_wasm_pp_fix/4, xa_obj_wasm_pp_revcat/2, xa_obj_wasm_pp_callmap/3, xa_obj_wasm_pp_reach/3, xa_obj_wasm_pp_imp_map/3, xa_obj_wasm_pp_renum/5, xa_obj_wasm_pp_keep/5, xa_obj_wasm_pp_add_calls/2, xa_obj_wasm_pp_call_counts/4, xa_obj_wasm_pp_hot_ents/5, xa_obj_wasm_pp_hot_renum/3, xa_obj_wasm_pp_hot_keep/3, xa_obj_wasm_pp_hot_lt/2, xa_obj_wasm_pp_hot_merge/3, xa_obj_wasm_pp_hot_runs/2, xa_obj_wasm_pp_hot_pass/2, xa_obj_wasm_pp_hot_fold/1, xa_obj_wasm_pp_sort_hot/1, xa_obj_wasm_pp_shake/3, xa_obj_wasm_pp_type_uses/3, xa_obj_wasm_pp_type_plan/6, xa_obj_wasm_pp_type_recs/4, xa_obj_wasm_pp_types/3, xa_obj_wasm_pp_run/2, xa_obj_wasm_pp_rec/1, xa_obj_wasm_pp_check/2, xa_obj_wasm_pp_selftest/0, xa_obj_wasm_pp_copy_test/1, xa_obj_wasm_pp_copy_selftest/0, xa_obj_wasm_mem_import_selftest/0, xa_obj_wasm_pp_selftest_cli/0, xa_obj_wasm_selftest_spec/0, xa_obj_wasm_selftest_bytes/0, xa_obj_wasm_selftest_cli/0]).
 
 %% Valtype byte for i32 values.
 xa_obj_wasm_i32() ->
@@ -336,6 +336,31 @@ xa_obj_wasm_enc_imports(Is, Acc) ->
             )
     end.
 
+%% Validate non-shared linear memory limits (1 <= mn <= mx <= 65536).
+xa_obj_wasm_check_mem_limits(Mn, Mx) ->
+    case ((not is_number(Mn)) orelse (Mn < 1)) of
+        true -> error(("xa-obj-wasm: invalid memory min pages " ++ al_str(Mn)));
+        false -> case ((not is_number(Mx)) orelse (Mx < Mn) orelse (Mx > 65536)) of
+            true -> error(("xa-obj-wasm: invalid memory max pages " ++ al_str(Mx) ++ " (min " ++ al_str(Mn) ++ ")"));
+            false -> true
+        end
+    end.
+
+%% Encode one non-shared linear memory import `(module field min max)` (kind 0x02, limits flag 0x01 = min+max).
+xa_obj_wasm_enc_mem_import(Mi, Acc) ->
+    Md = al_nth(0, Mi),
+    Fl = al_nth(1, Mi),
+    Mn = al_nth(2, Mi),
+    Mx = al_nth(3, Mi),
+    case ((not is_list(Md)) orelse (al_len(Md) =:= 0)) of
+        true -> error("xa-obj-wasm: mem-import module must be a non-empty string");
+        false -> case ((not is_list(Fl)) orelse (al_len(Fl) =:= 0)) of
+            true -> error("xa-obj-wasm: mem-import field must be a non-empty string");
+            false -> xa_obj_wasm_check_mem_limits(Mn, Mx),
+            xa_obj_wasm_limits(Mn, Mx, al_cons(2, xa_obj_wasm_name(Fl, xa_obj_wasm_name(Md, Acc))))
+        end
+    end.
+
 %% Encode the function section (type index per defined function).
 xa_obj_wasm_enc_funcsec(Fs, Acc) ->
     case (Fs =:= nil orelse Fs =:= []) of
@@ -523,6 +548,29 @@ xa_obj_wasm_emit(Spec) ->
     Funcs = xa_obj_wasm_spec_get(Spec, funcs),
     Table = xa_obj_wasm_spec_get(Spec, table),
     Memory = xa_obj_wasm_spec_get(Spec, memory),
+    MemImport = xa_obj_wasm_spec_get(Spec, 'mem-import'),
+    _ = case ((not (Memory =:= nil orelse Memory =:= [])) andalso
+        (not (MemImport =:= nil orelse MemImport =:= []))) of
+        true -> error("xa-obj-wasm: cannot both import and define linear memory");
+        false -> true
+    end,
+    _ = case (Memory =:= nil orelse Memory =:= []) of
+        true -> true;
+        false -> xa_obj_wasm_check_mem_limits(al_nth(0, Memory), al_nth(1, Memory))
+    end,
+    ImpCnt = al_wrap((xa_obj_wasm_len(Imports) + case (MemImport =:= nil orelse MemImport =:= []) of
+    true -> 0;
+    false -> 1
+end)),
+    ImpBody = case (ImpCnt =:= 0) of
+        true -> nil;
+        false ->
+            B0 = xa_obj_wasm_enc_imports(Imports, xa_obj_wasm_uleb(ImpCnt, nil)),
+            case (MemImport =:= nil orelse MemImport =:= []) of
+                true -> B0;
+                false -> xa_obj_wasm_enc_mem_import(MemImport, B0)
+            end
+    end,
     Tags = xa_obj_wasm_spec_get(Spec, tags),
     Globals = xa_obj_wasm_spec_get(Spec, globals),
     Exports = xa_obj_wasm_spec_get(Spec, exports),
@@ -543,12 +591,7 @@ xa_obj_wasm_emit(Spec) ->
         (not (Types =:= nil orelse Types =:= [])),
         A0
     ),
-    A2 = xa_obj_wasm_section(
-        2,
-        xa_obj_wasm_enc_imports(Imports, xa_obj_wasm_uleb(xa_obj_wasm_len(Imports), nil)),
-        (not (Imports =:= nil orelse Imports =:= [])),
-        A1
-    ),
+    A2 = xa_obj_wasm_section(2, ImpBody, (ImpCnt > 0), A1),
     A3 = xa_obj_wasm_section(
         3,
         xa_obj_wasm_enc_funcsec(Funcs, xa_obj_wasm_uleb(xa_obj_wasm_len(Funcs), nil)),
@@ -1907,13 +1950,115 @@ xa_obj_wasm_pp_copy_selftest() ->
         nil
     ).
 
+%% Verify memory-import binary encoding (alone, alongside function imports, and >256 MiB max pages).
+xa_obj_wasm_mem_import_selftest() ->
+    OnlyMem = xa_obj_wasm_emit([['mem-import' | ["env", "memory", 16, 4096]]]),
+    WithFn = xa_obj_wasm_emit(
+        [
+            [types | [[nil, nil]]],
+            [imports | [["env", "p", 0]]],
+            ['mem-import' | ["env", "memory", 64, 32768]]
+        ]
+    ),
+    BigDef = xa_obj_wasm_emit([[memory | [16, 65536]]]),
+    xa_obj_wasm_pp_check(
+        [
+            [
+                "mem-import-only",
+                OnlyMem,
+                [
+                    0,
+                    97,
+                    115,
+                    109,
+                    1,
+                    0,
+                    0,
+                    0,
+                    2,
+                    17,
+                    1,
+                    3,
+                    101,
+                    110,
+                    118,
+                    6,
+                    109,
+                    101,
+                    109,
+                    111,
+                    114,
+                    121,
+                    2,
+                    1,
+                    16,
+                    128,
+                    32
+                ]
+            ],
+            [
+                "mem-import-with-fn",
+                WithFn,
+                [
+                    0,
+                    97,
+                    115,
+                    109,
+                    1,
+                    0,
+                    0,
+                    0,
+                    1,
+                    4,
+                    1,
+                    96,
+                    0,
+                    0,
+                    2,
+                    26,
+                    2,
+                    3,
+                    101,
+                    110,
+                    118,
+                    1,
+                    112,
+                    0,
+                    0,
+                    3,
+                    101,
+                    110,
+                    118,
+                    6,
+                    109,
+                    101,
+                    109,
+                    111,
+                    114,
+                    121,
+                    2,
+                    1,
+                    64,
+                    128,
+                    128,
+                    2
+                ]
+            ],
+            ["mem-def-65536", BigDef, [0, 97, 115, 109, 1, 0, 0, 0, 5, 6, 1, 1, 16, 128, 128, 4]]
+        ],
+        nil
+    ).
+
 %% CLI entry (`alien-compiler --call xa-obj-wasm-pp-selftest-cli`) failing unless every post-pass case passes.
 % !caps: !io
 xa_obj_wasm_pp_selftest_cli() ->
-    Bad = xa_append_fast(xa_obj_wasm_pp_selftest(), xa_obj_wasm_pp_copy_selftest()),
+    Bad = xa_append_fast(
+        xa_obj_wasm_pp_selftest(),
+        xa_append_fast(xa_obj_wasm_pp_copy_selftest(), xa_obj_wasm_mem_import_selftest())
+    ),
     case (Bad =:= nil orelse Bad =:= []) of
         true ->
-            print("[PASS] wasm body post-pass self-test (35 cases)"),
+            print("[PASS] wasm body post-pass self-test (38 cases)"),
             0;
         false -> error(("wasm body post-pass self-test failed: " ++ format_sexp(Bad)))
     end.

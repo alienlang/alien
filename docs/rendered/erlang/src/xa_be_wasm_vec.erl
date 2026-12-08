@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 18 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 19 fns, 0 structs | 2 effectful]
 -module(alien_mod).
--export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0]).
+-export([xa_be_wasm_vec_ready_p/0, xa_be_wasm_emit_fma/5, xa_be_wasm_emit_f16/5, xa_be_wasm_emit_vfma/4, xa_be_wasm_emit_vf16/5, xa_be_wasm_emit_vsdot/4, xa_be_wasm_sdot_fixture_bytes/1, xa_be_wasm_sdot_fixture_cli/0, xa_be_wasm_mem_plan/3]).
 
 %% Keep the scaffolding readiness query until all SIMD128 lowering has moved to this shard.
 xa_be_wasm_vec_ready_p() ->
@@ -299,6 +299,44 @@ xa_be_wasm_sdot_fixture_cli() ->
     ),
     0.
 
+%% Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+%% Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
+xa_be_wasm_mem_plan(ImagePages, Wasi, Mc) ->
+    RawMax = xa_be_wasm_o(Mc, "max-pages"),
+    MaxPages = case is_number(RawMax) of
+        true -> RawMax;
+        false -> xa_be_wasm_max_pages()
+    end,
+    _Mchk = case ((MaxPages < 1) orelse (MaxPages > 65536)) of
+        true -> error(("xa-be-wasm: invalid max-pages " ++ al_str(MaxPages) ++ " (expected 1..65536)"));
+        false -> true
+    end,
+    ImpMem = (not al_null(xa_be_wasm_o(Mc, "import-memory"))),
+    _Ichk = case (al_truthy(ImpMem) andalso al_truthy(Wasi)) of
+        true -> error("xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)");
+        false -> true
+    end,
+    RawMin = xa_be_wasm_o(Mc, "min-pages"),
+    MinPages = case is_number(RawMin) of
+        true -> RawMin;
+        false -> case (MaxPages < 128) of
+            true -> MaxPages;
+            false -> 128
+        end
+    end,
+    _Nchk = case ((MinPages < 1) orelse (MinPages > MaxPages)) of
+        true -> error(("xa-be-wasm: min-pages (" ++ al_str(MinPages) ++ ") exceeds max-pages (" ++ al_str(MaxPages) ++ ")"));
+        false -> true
+    end,
+    InitPages = case (ImagePages > MinPages) of
+        true -> ImagePages;
+        false -> MinPages
+    end,
+    case (ImagePages >= MaxPages) of
+        true -> error(("xa-be-wasm: static image (" ++ al_str(ImagePages) ++ " pages) meets or exceeds wasm32 memory maximum (" ++ al_str(MaxPages) ++ " pages)"));
+        false -> [InitPages, MaxPages, ImpMem]
+    end.
+
 %% Alien semantics helpers
 
 al_truthy(nil) -> false;
@@ -330,4 +368,14 @@ al_car(_) -> nil.
 
 al_cdr([_ | T]) -> T;
 al_cdr(_) -> nil.
+
+al_str(X) when is_integer(X) -> integer_to_list(X);
+al_str(X) when is_float(X) -> float_to_list(X, [{decimals, 16}, compact]);
+al_str(X) when is_atom(X) -> atom_to_list(X);
+al_str(X) when is_list(X) -> X;
+al_str(X) -> lists:flatten(io_lib:format("~p", [X])).
+
+al_null(nil) -> true;
+al_null([]) -> true;
+al_null(_) -> false.
 

@@ -1854,7 +1854,9 @@ pub fn xac_print_help_wasm() -> i64 {
     print("                            (self tail loops stay in constant stack; other tail-call chains use the host stack)");
     print("  --wasm-compact            wasm32: 192 KiB shadow stack, 4 KiB output buffer, 64 KiB FFI arena and nursery");
     print("  --wasm-strip              wasm32: omit the custom name section");
-    print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..4095 (default: 128)");
+    print("  --wasm-min-pages <N>      wasm32: initial memory floor in 64 KiB pages, 1..65536 (default: min(128, max-pages))");
+    print("  --wasm-max-pages <N>      wasm32: linear memory maximum in 64 KiB pages, 1..65536 (default: 4096)");
+    print("  --wasm-import-memory      wasm32-web: import non-shared env.memory (min/max pages) and omit section 5");
     print("  --wasm-embedded           wasm32: --wasm-no-eh --wasm-no-simd --wasm-no-tail-call --wasm-compact --wasm-strip");
     print("                            --wasm-min-pages 1 (no exception-handling, SIMD or tail-call proposal needed)");
     0
@@ -2152,8 +2154,8 @@ pub fn xac_wasm_target_p(opts: XacOpts) -> bool {
     ((opts.get("target") == "wasm32-unknown-unknown") || (opts.get("target") == "wasm32-wasi"))
 }
 
-/// Check whether any opt-in embedded wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
-/// -min-pages) is set.
+/// Check whether any opt-in wasm32 flag (--wasm-no-eh/-no-simd/-no-tail-call/-compact/-strip/-embedded/
+/// -import-memory/-min-pages/-max-pages) is set.
 pub fn xac_wasm_flags_p(opts: XacOpts) -> bool {
     al_or(
         opts.get("wasm-no-eh"),
@@ -2165,7 +2167,13 @@ pub fn xac_wasm_flags_p(opts: XacOpts) -> bool {
                     opts.get("wasm-compact"),
                     || al_or(
                         opts.get("wasm-strip"),
-                        || al_or(opts.get("wasm-embedded"), || (!opts.get("wasm-min-pages").is_none()))
+                        || al_or(
+                            opts.get("wasm-embedded"),
+                            || al_or(
+                                opts.get("wasm-import-memory"),
+                                || ((!opts.get("wasm-min-pages").is_none()) || (!opts.get("wasm-max-pages").is_none()))
+                            )
+                        )
                     )
                 )
             )
@@ -2559,6 +2567,8 @@ fn xac_bool_flag_key(a: String) -> Val {
         "wasm-compact"
     } else if (a == "--wasm-strip") {
         "wasm-strip"
+    } else if (a == "--wasm-import-memory") {
+        "wasm-import-memory"
     } else if (a == "--wasm-embedded") {
         "wasm-embedded"
     } else if (a == "--auto-xao") {
@@ -2683,6 +2693,8 @@ fn xac_uint_flag_key(a: String) -> Val {
         "bench"
     } else if (a == "--wasm-min-pages") {
         "wasm-min-pages"
+    } else if (a == "--wasm-max-pages") {
+        "wasm-max-pages"
     } else {
         None
     }

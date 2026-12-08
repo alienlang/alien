@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 18 fns, 0 structs | 2 effectful]
+// [Alien pure view (rust) | 19 fns, 0 structs | 2 effectful]
 // Alien semantics helpers used below
 // al_truthy(v): false only for nil (0, "", empty vec are true); al_or(a, f): first non-nil
 // al_eq(a, b): identity (numbers by value); al_equal: structural; al_at(v, i): string -> byte, i < 0 counts from the end
@@ -293,5 +293,36 @@ pub fn xa_be_wasm_sdot_fixture_cli() -> Val {
         }
     );
     0
+}
+
+/// Resolve and validate wasm32 linear-memory limits and import mode, returning `(list init-pages max-pages import-p)`.
+/// Placed in this shard to keep xa_be_wasm.aln below the 3,000-line file cap.
+pub fn xa_be_wasm_mem_plan(image_pages: Val, wasi: Val, mc: Val) -> Val {
+    let raw_max = xa_be_wasm_o(mc, "max-pages");
+    let max_pages = (if numberp(raw_max) { raw_max } else { xa_be_wasm_max_pages() });
+    let _mchk = if ((max_pages < 1) || (max_pages > 65536)) {
+        panic!("{}", concat("xa-be-wasm: invalid max-pages ", max_pages.to_string(), " (expected 1..65536)"))
+    } else {
+        true
+    };
+    let imp_mem = (!(xa_be_wasm_o(mc, "import-memory")).is_none());
+    let _ichk = if (al_truthy(&(imp_mem)) && al_truthy(&(wasi))) {
+        panic!("{}", "xa-be-wasm: --wasm-import-memory is only supported on wasm32-web (wasm32-unknown-unknown)")
+    } else {
+        true
+    };
+    let raw_min = xa_be_wasm_o(mc, "min-pages");
+    let min_pages = (if numberp(raw_min) { raw_min } else { (if (max_pages < 128) { max_pages } else { 128 }) });
+    let _nchk = if ((min_pages < 1) || (min_pages > max_pages)) {
+        panic!("{}", concat("xa-be-wasm: min-pages (", min_pages.to_string(), ") exceeds max-pages (", max_pages.to_string(), ")"))
+    } else {
+        true
+    };
+    let init_pages = (if (image_pages > min_pages) { image_pages } else { min_pages });
+    if (image_pages >= max_pages) {
+        panic!("{}", concat("xa-be-wasm: static image (", image_pages.to_string(), " pages) meets or exceeds wasm32 memory maximum (", max_pages.to_string(), " pages)"));
+    } else {
+        vec![init_pages, max_pages, imp_mem]
+    }
 }
 
