@@ -2,9 +2,9 @@
 #
 # Provenance:
 #   These 34 programs are FRESHLY AUTHORED offline replacement fixtures for the
-#   public github.com/yariv/alien snapshot. They are NOT the original
+#   public github.com/alienlang/alien snapshot. They are NOT the original
 #   `origin/arm64:tests/arm64/*.aln` files: the historical `arm64` branch was
-#   not published to github.com/yariv/alien (which contains only `main`,
+#   not published to github.com/alienlang/alien (which contains only `main`,
 #   starting from a squashed "Initial public snapshot") and does not exist in
 #   local git refs, history, reflogs, or unreachable objects.
 #
