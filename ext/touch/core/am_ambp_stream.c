@@ -179,6 +179,166 @@ bool am_ambs_reader_is_aborted(const AmAmbpStreamReader *r) {
 }
 
 /* ========================================================================= */
+/* 1b. Host Monotonic Admission Gate (Shared by iOS, Android, Web/Wasm32)    */
+/* ========================================================================= */
+
+static bool ambs_tuple_gt(uint32_t e1, uint32_t s1, uint32_t e2, uint32_t s2) {
+    return e1 > e2 || (e1 == e2 && s1 > s2);
+}
+
+static bool ambs_tuple_le(uint32_t e1, uint32_t s1, uint32_t e2, uint32_t s2) {
+    return !ambs_tuple_gt(e1, s1, e2, s2);
+}
+
+static void ambs_gate_watermark(const AmAmbsHostGate *g,
+                                bool *has_wm, uint32_t *wm_epoch, uint32_t *wm_seq) {
+    *has_wm = false;
+    *wm_epoch = 0U;
+    *wm_seq = 0U;
+    if (g->has_applied) {
+        *has_wm = true;
+        *wm_epoch = g->applied_epoch;
+        *wm_seq = g->applied_seq;
+    }
+    if (g->has_inflight) {
+        if (!*has_wm || ambs_tuple_gt(g->inflight_epoch, g->inflight_seq, *wm_epoch, *wm_seq)) {
+            *has_wm = true;
+            *wm_epoch = g->inflight_epoch;
+            *wm_seq = g->inflight_seq;
+        }
+    }
+}
+
+int am_ambs_gate_init(AmAmbsHostGate *g, uint8_t *dst, uint32_t dst_cap) {
+    if (g == NULL || (dst_cap > 0U && dst == NULL)) return AM_ERR_INVALID;
+    am_memset(g, 0, sizeof(*g));
+    g->dst = dst;
+    g->dst_cap = dst_cap;
+    return am_ambs_reader_init(&g->reader, dst, dst_cap);
+}
+
+int am_ambs_gate_admit_direct(const AmAmbsHostGate *g, const uint8_t *bp, size_t bp_len,
+                              uint32_t *out_epoch, uint32_t *out_seq) {
+    if (g == NULL || bp == NULL) return AM_ERR_INVALID;
+    uint16_t flags = 0U;
+    uint32_t epoch = 0U, seq = 0U, ops = 0U;
+    int rc = am_ambp_parse_header(bp, bp_len, &flags, &epoch, &seq, &ops);
+    if (rc != AM_OK) return rc;
+    bool has_wm = false;
+    uint32_t wm_e = 0U, wm_s = 0U;
+    ambs_gate_watermark(g, &has_wm, &wm_e, &wm_s);
+    if (has_wm && !ambs_tuple_gt(epoch, seq, wm_e, wm_s)) {
+        return AM_ERR_RELOAD_SEQ;
+    }
+    if (out_epoch != NULL) *out_epoch = epoch;
+    if (out_seq != NULL) *out_seq = seq;
+    return AM_OK;
+}
+
+int am_ambs_gate_commit_direct(AmAmbsHostGate *g, uint32_t epoch, uint32_t seq) {
+    if (g == NULL) return AM_ERR_INVALID;
+    g->has_applied = 1U;
+    g->applied_epoch = epoch;
+    g->applied_seq = seq;
+    if (g->has_inflight && ambs_tuple_le(g->inflight_epoch, g->inflight_seq, epoch, seq)) {
+        g->has_inflight = 0U;
+        g->chunk0_full_reset = 0U;
+        g->reader.aborted = 1U;
+        g->reader.complete = 0U;
+        g->reader.dst_used = 0U;
+    }
+    return AM_OK;
+}
+
+void am_ambs_gate_abort_inflight(AmAmbsHostGate *g) {
+    if (g == NULL) return;
+    g->has_inflight = 0U;
+    g->chunk0_full_reset = 0U;
+    g->reader.aborted = 1U;
+    g->reader.complete = 0U;
+    g->reader.dst_used = 0U;
+}
+
+int am_ambs_gate_feed_chunk(AmAmbsHostGate *g, const uint8_t *chunk, uint32_t chunk_len,
+                            const uint8_t **out_bp, uint32_t *out_bp_len,
+                            uint32_t *out_epoch, uint32_t *out_seq) {
+    if (g == NULL || chunk == NULL) return AM_ERR_INVALID;
+    if (out_bp != NULL) *out_bp = NULL;
+    if (out_bp_len != NULL) *out_bp_len = 0U;
+    AmAmbsHeader h;
+    int rc = am_ambs_parse_header(chunk, chunk_len, &h);
+    if (rc != AM_OK) {
+        if (g->has_inflight) am_ambs_gate_abort_inflight(g);
+        return rc;
+    }
+    if (h.chunk_idx == 0U) {
+        /* Universal admission against wm = max(applied, inflight) WITHOUT disturbing
+         * any active in-flight stream on rejection! */
+        bool has_wm = false;
+        uint32_t wm_e = 0U, wm_s = 0U;
+        ambs_gate_watermark(g, &has_wm, &wm_e, &wm_s);
+        if (has_wm && !ambs_tuple_gt(h.view_epoch, h.frame_seq, wm_e, wm_s)) {
+            return AM_ERR_RELOAD_SEQ;
+        }
+        rc = am_ambs_reader_init(&g->reader, g->dst, g->dst_cap);
+        if (rc != AM_OK) return rc;
+        rc = am_ambs_reader_feed(&g->reader, chunk, chunk_len);
+        if (rc != AM_OK) {
+            am_ambs_gate_abort_inflight(g);
+            return rc;
+        }
+        g->has_inflight = 1U;
+        g->inflight_epoch = h.view_epoch;
+        g->inflight_seq = h.frame_seq;
+        g->chunk0_full_reset = (h.flags & AMBS_FLAG_FULL_RESET) != 0U ? 1U : 0U;
+    } else {
+        if (!g->has_inflight) return AM_ERR_RELOAD_SEQ;
+        rc = am_ambs_reader_feed(&g->reader, chunk, chunk_len);
+        if (rc != AM_OK) {
+            am_ambs_gate_abort_inflight(g);
+            return rc;
+        }
+    }
+    if (!am_ambs_reader_is_complete(&g->reader)) {
+        return AM_STATUS_PATCH_PENDING;
+    }
+    /* Final chunk complete: verify embedded AMBP header matches envelope AND freshness > applied! */
+    uint16_t bp_flags = 0U;
+    uint32_t bp_epoch = 0U, bp_seq = 0U, bp_ops = 0U;
+    rc = am_ambp_parse_header(g->dst, g->reader.dst_used, &bp_flags, &bp_epoch, &bp_seq, &bp_ops);
+    if (rc != AM_OK) {
+        am_ambs_gate_abort_inflight(g);
+        return AM_ERR_INVALID;
+    }
+    uint8_t bp_reset = (bp_flags & AMBP_FLAG_FULL_RESET) != 0U ? 1U : 0U;
+    if (bp_epoch != g->reader.view_epoch ||
+        bp_seq != g->reader.frame_seq ||
+        bp_reset != g->chunk0_full_reset) {
+        am_ambs_gate_abort_inflight(g);
+        return AM_ERR_INVALID;
+    }
+    if (g->has_applied && !ambs_tuple_gt(bp_epoch, bp_seq, g->applied_epoch, g->applied_seq)) {
+        am_ambs_gate_abort_inflight(g);
+        return AM_ERR_RELOAD_SEQ;
+    }
+    if (out_bp != NULL) *out_bp = g->dst;
+    if (out_bp_len != NULL) *out_bp_len = g->reader.dst_used;
+    if (out_epoch != NULL) *out_epoch = bp_epoch;
+    if (out_seq != NULL) *out_seq = bp_seq;
+    return AM_OK;
+}
+
+int am_ambs_gate_commit_ambs(AmAmbsHostGate *g, uint32_t epoch, uint32_t seq) {
+    if (g == NULL) return AM_ERR_INVALID;
+    g->has_applied = 1U;
+    g->applied_epoch = epoch;
+    g->applied_seq = seq;
+    g->has_inflight = 0U;
+    g->chunk0_full_reset = 0U;
+    return AM_OK;
+}
+
+/* ========================================================================= */
 /* 2. Compact Read-Only AOT Source-Location Line Map                         */
 /* ========================================================================= */
 

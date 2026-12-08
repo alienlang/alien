@@ -2858,4 +2858,161 @@ theorem flex_justify_closed_form (slot r i : Nat) :
 #print axioms flex_wrap_clamped_line_fits
 #print axioms flex_justify_closed_form
 
+-- =============================================================================
+-- Wave 13B: Layout v2 8-Bit Flag Packing, Single-Pass RTL Mirroring & AMBS v2
+-- Host Admission Gate (18 Init-only zero-sorry theorems; 139 -> 157 total)
+-- =============================================================================
+
+/-- Canonical 8-bit Layout v2 layout_flags packing: bits[1:0]=wrap(0..2),
+    [4:2]=align_content(0..5), [5]=rtl(0..1), [7:6]=0. -/
+def touchLayoutFlagsPack (wrap ac rtl : Nat) : Nat :=
+  wrap + ac * 4 + rtl * 32
+
+def touchLayoutFlagsValid (f : Nat) : Bool :=
+  decide (f ≤ 63 ∧ f % 4 ≤ 2 ∧ (f / 4) % 8 ≤ 5)
+
+def touchLayoutFlagsWrap (f : Nat) : Nat := f % 4
+def touchLayoutFlagsAlignContent (f : Nat) : Nat := (f / 4) % 8
+def touchLayoutFlagsRtl (f : Nat) : Nat := (f / 32) % 2
+
+/-- Single-pass outer horizontal RTL mirror: W - x - w. -/
+def touchRtlMirror (W x w : Int) : Int := W - x - w
+
+/-- Align-content line distribution offset & extra gap (div-by-zero safe). -/
+def touchAlignContentSpacing (ac nlines extra : Nat) : Nat × Nat :=
+  if nlines = 0 then (0, 0)
+  else if ac = 3 then
+    if nlines ≤ 1 then (0, 0) else (0, extra / (nlines - 1))
+  else if ac = 4 then
+    let slot := extra / nlines
+    (slot / 2, slot)
+  else (0, 0)
+
+/-- Simplified AMBS v2 host gate completion predicate matching am_ambp_stream.c. -/
+def touchAmbsStepComplete (chunkIdx chunkCount : Nat) (hasContinues aborted : Bool) : Bool :=
+  if aborted then false
+  else if chunkCount = 0 then false
+  else if chunkIdx ≥ chunkCount then false
+  else if hasContinues != decide (chunkIdx + 1 < chunkCount) then false
+  else decide (chunkIdx + 1 = chunkCount)
+
+theorem touch_layout_flags_zero_canonical :
+    touchLayoutFlagsValid 0 = true ∧
+    touchLayoutFlagsWrap 0 = 0 ∧
+    touchLayoutFlagsAlignContent 0 = 0 ∧
+    touchLayoutFlagsRtl 0 = 0 := by
+  decide
+
+theorem touch_layout_flags_pack_valid (w ac r : Nat) (hw : w ≤ 2) (hac : ac ≤ 5) (hr : r ≤ 1) :
+    touchLayoutFlagsValid (touchLayoutFlagsPack w ac r) = true ∧
+    touchLayoutFlagsPack w ac r ≤ 63 := by
+  unfold touchLayoutFlagsValid touchLayoutFlagsPack
+  constructor
+  · simp [decide_eq_true_eq]
+    omega
+  · omega
+
+theorem touch_layout_flags_roundtrip_wrap (w ac r : Nat) (hw : w ≤ 2) (_hac : ac ≤ 5) (_hr : r ≤ 1) :
+    touchLayoutFlagsWrap (touchLayoutFlagsPack w ac r) = w := by
+  unfold touchLayoutFlagsWrap touchLayoutFlagsPack
+  omega
+
+theorem touch_layout_flags_roundtrip_align_content (w ac r : Nat) (hw : w ≤ 2) (hac : ac ≤ 5) (_hr : r ≤ 1) :
+    touchLayoutFlagsAlignContent (touchLayoutFlagsPack w ac r) = ac := by
+  unfold touchLayoutFlagsAlignContent touchLayoutFlagsPack
+  omega
+
+theorem touch_layout_flags_roundtrip_rtl (w ac r : Nat) (hw : w ≤ 2) (hac : ac ≤ 5) (hr : r ≤ 1) :
+    touchLayoutFlagsRtl (touchLayoutFlagsPack w ac r) = r := by
+  unfold touchLayoutFlagsRtl touchLayoutFlagsPack
+  omega
+
+theorem touch_layout_flags_reject_wrap3 (f : Nat) (h : f % 4 = 3) :
+    touchLayoutFlagsValid f = false := by
+  unfold touchLayoutFlagsValid
+  simp [decide_eq_false_iff_not]
+  omega
+
+theorem touch_layout_flags_reject_ac6 (f : Nat) (h : (f / 4) % 8 ≥ 6) :
+    touchLayoutFlagsValid f = false := by
+  unfold touchLayoutFlagsValid
+  simp [decide_eq_false_iff_not]
+  omega
+
+theorem touch_layout_flags_reject_high_bits (f : Nat) (h : f ≥ 64) :
+    touchLayoutFlagsValid f = false := by
+  unfold touchLayoutFlagsValid
+  simp [decide_eq_false_iff_not]
+  omega
+
+theorem touch_rtl_logical_start_lands_at_right_edge (W pStart w : Int) :
+    W - (touchRtlMirror W pStart w + w) = pStart := by
+  unfold touchRtlMirror
+  omega
+
+theorem touch_rtl_mirror_preserves_bounds (W x w : Int) (hx : 0 ≤ x) (hfit : x + w ≤ W) :
+    0 ≤ touchRtlMirror W x w ∧ touchRtlMirror W x w + w ≤ W := by
+  unfold touchRtlMirror
+  omega
+
+theorem touch_rtl_mirror_reverses_order (W x1 w1 x2 w2 : Int) (hsep : x1 + w1 ≤ x2) :
+    touchRtlMirror W x2 w2 + w2 ≤ touchRtlMirror W x1 w1 := by
+  unfold touchRtlMirror
+  omega
+
+theorem touch_wrap_empty_zero_lines :
+    lv2Sum [] = 0 ∧ ([] : List Int).length = 0 := by
+  simp [lv2Sum]
+
+theorem touch_align_content_space_between_one_line_no_div_zero (extra : Nat) :
+    touchAlignContentSpacing 3 1 extra = (0, 0) := by
+  simp [touchAlignContentSpacing]
+
+theorem touch_align_content_space_around_zero_lines_no_div_zero (extra : Nat) :
+    touchAlignContentSpacing 4 0 extra = (0, 0) := by
+  simp [touchAlignContentSpacing]
+
+theorem touch_ambs_single_chunk_completes_immediately :
+    touchAmbsStepComplete 0 1 false false = true := by
+  decide
+
+theorem touch_ambs_nonfinal_requires_continues (idx cnt : Nat) (h : idx + 1 < cnt) :
+    touchAmbsStepComplete idx cnt false false = false := by
+  unfold touchAmbsStepComplete
+  have h1 : cnt ≠ 0 := by omega
+  have h2 : ¬ (idx ≥ cnt) := by omega
+  have h3 : decide (idx + 1 < cnt) = true := by simp [h]
+  simp [h1, h2, h3]
+
+theorem touch_ambs_final_forbids_continues (idx cnt : Nat) (h : idx + 1 = cnt) :
+    touchAmbsStepComplete idx cnt true false = false := by
+  unfold touchAmbsStepComplete
+  have h1 : cnt ≠ 0 := by omega
+  have h2 : ¬ (idx ≥ cnt) := by omega
+  have h3 : decide (idx + 1 < cnt) = false := by simp; omega
+  simp [h1, h2, h3]
+
+theorem touch_ambs_abort_blocks_apply (idx cnt : Nat) (cont : Bool) :
+    touchAmbsStepComplete idx cnt cont true = false := by
+  simp [touchAmbsStepComplete]
+
+#print axioms touch_layout_flags_zero_canonical
+#print axioms touch_layout_flags_pack_valid
+#print axioms touch_layout_flags_roundtrip_wrap
+#print axioms touch_layout_flags_roundtrip_align_content
+#print axioms touch_layout_flags_roundtrip_rtl
+#print axioms touch_layout_flags_reject_wrap3
+#print axioms touch_layout_flags_reject_ac6
+#print axioms touch_layout_flags_reject_high_bits
+#print axioms touch_rtl_logical_start_lands_at_right_edge
+#print axioms touch_rtl_mirror_preserves_bounds
+#print axioms touch_rtl_mirror_reverses_order
+#print axioms touch_wrap_empty_zero_lines
+#print axioms touch_align_content_space_between_one_line_no_div_zero
+#print axioms touch_align_content_space_around_zero_lines_no_div_zero
+#print axioms touch_ambs_single_chunk_completes_immediately
+#print axioms touch_ambs_nonfinal_requires_continues
+#print axioms touch_ambs_final_forbids_continues
+#print axioms touch_ambs_abort_blocks_apply
+
 end AlienTouch

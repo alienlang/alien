@@ -36,7 +36,8 @@ extern "C" {
 /*   [2] props:   nil | vec of pairs (prop_id:i59 . i59-or-str)              */
 /*   [3] binds:   nil | vec of pairs (ev_kind:i59 . handler_id:i59)          */
 /*   [4] children:nil | vec of vnodes (containers only)                      */
-/*   [5] style:   nil | vec of 17 i59 in AmLayoutStyle field order           */
+/*   [5] style:   nil | vec of 17 (legacy) or 18 (v2 layout_flags) i59      */
+/*                in AmLayoutStyle field order                              */
 /*   [6] extra:   nil | vec: LAZY_LIST [list_id, total_items, item_h_q4,     */
 /*                base_overscan, max_overscan, jump_target_y_q4, jump_seq];  */
 /*                SCROLL_VIEW [jump_target_y_q4, jump_seq]                   */
@@ -56,7 +57,8 @@ extern "C" {
 #define AM_VN_ARG_EXTRA     6U
 #define AM_VN_ARGC_MIN      2U
 #define AM_VN_ARGC_MAX      7U
-#define AM_VN_STYLE_FIELDS  17U
+#define AM_VN_STYLE_FIELDS     17U
+#define AM_VN_STYLE_FIELDS_V2  18U
 #define AM_VN_FLAG_HAS_JUMP 0x01U
 
 /* ========================================================================= */
