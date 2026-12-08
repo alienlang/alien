@@ -711,16 +711,18 @@
         (t (res/Ok t)))))
 
   ;; First ALIEN_ACR_MAX_MBOX entry of NUL-delimited environ bytes from entry offset pos (matching rt_w2p_env_get):
-  ;; 1,000,000 when absent, -1 when its value is not a positive decimal integer.
+  ;; 1,000,000 when absent, -1 when its value is not a positive decimal integer, and at most 100,000,000, the cap the
+  ;; runtime clamps the variable to (rt_acr_parse_env_u64), so a larger value never claims more mailbox than it gets.
   (def- env-mbox-loop ((env str) (pos i64)) -> i64
     (if (fx>= pos (len env)) 1000000
       (let* ((z (bytes-find-byte env pos 0)) (end (if (fx< z 0) (len env) z)) (key "ALIEN_ACR_MAX_MBOX="))
         (if (and (fx>= (fx- end pos) (len key)) (string-eq-at env pos key))
-          (let ((n (wt/parse-nonneg-i64-strict (sub env (fx+ pos (len key)) end)))) (if (or (null n) (fx< n 1)) -1 n))
+          (let ((n (wt/parse-nonneg-i64-strict (sub env (fx+ pos (len key)) end))))
+            (cond ((or (null n) (fx< n 1)) -1) ((fx> n 100000000) 100000000) (t n)))
           (env-mbox-loop env (fx+ end 1))))))
 
   ;; ALIEN_ACR_MAX_MBOX of raw /proc/self/environ bytes: matched only at an entry start (offset 0 or after a NUL),
-  ;; 1,000,000 when absent and -1 (fail closed) when malformed.
+  ;; 1,000,000 when absent, -1 (fail closed) when malformed and clamped to the runtime's 100,000,000.
   (def stream-live-env-max-mbox ((env str)) -> i64 (env-mbox-loop env 0))
 
   ;; ALIEN_ACR_MAX_MBOX from /proc/self/environ: -1 (fail closed) when unreadable or malformed.
