@@ -244,9 +244,12 @@
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 ;; builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
-(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p nogc nhr-ctx acc)
+(def- xa-obj-x64-compile-fns-td-loop (funcs fn-lbl-map data-map cmod ra-tgt td check-p nogc nhr-ctx fpre acc)
   (if (null funcs) (cons cmod (reverse acc))
-    (let ((res (xa-be-x64-compile-fn-td-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt td nogc nhr-ctx)))
+    (let ((res (if fpre
+                 (xa-be-x64-compile-fn-legalized (xa-be-x64-legalize-fpx (car funcs) fpre t)
+                   fn-lbl-map data-map cmod nil check-p ra-tgt nil td nogc nhr-ctx nil)
+                 (xa-be-x64-compile-fn-td-nhr (car funcs) fn-lbl-map data-map cmod nil check-p ra-tgt td nogc nhr-ctx))))
       (if (xa-air-err-p res) (error (cdr res))
         (let* ((pl (cdr res))
                (ir (xa-peephole-for-mod (nth 0 pl) (nth 1 pl)))
@@ -254,15 +257,21 @@
           (if e
             (error e)
             (xa-obj-x64-compile-fns-td-loop (cdr funcs) fn-lbl-map data-map (xa-cmod-upd (nth 1 pl) :code nil) ra-tgt td check-p nogc nhr-ctx
-              (cons ir acc))))))))
+              fpre (cons ir acc))))))))
 ;; Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 (def xa-obj-x64-compile-fns-td (funcs fn-lbl-map data-map cmod ra-tgt td acc)
   (xa-obj-x64-compile-fns-td-ir funcs fn-lbl-map data-map cmod ra-tgt td nil acc))
 
 ;; Compile x86-64 user functions with optional backend IR checks.
 (def xa-obj-x64-compile-fns-td-ir (funcs fn-lbl-map data-map cmod ra-tgt td check-p acc)
-  (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td check-p
-    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt) acc))
+  (xa-obj-x64-compile-fns-td-loop funcs (xa-be-x64-fpx-label-map fn-lbl-map) data-map cmod ra-tgt td check-p
+    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt) nil acc))
+
+;; Runtime object bodies inherit requirements derived from the full target runtime, never the shaken subset.
+(def xa-obj-x64-compile-rt-td (funcs fn-lbl-map data-map cmod ra-tgt td)
+  (xa-obj-x64-compile-fns-td-loop funcs fn-lbl-map data-map cmod ra-tgt td nil
+    (xa-be-x64-compute-nogc-fns funcs) (xa-be-x64-mk-nhr-ctx funcs ra-tgt)
+    (xa-be-x64-fpx-preconds (car (xa-air-rt-full-mod-and-lbl-map td))) nil))
 
 ;; Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 (def xa-obj-x64-compile-fns (funcs fn-lbl-map data-map cmod acc)
@@ -607,7 +616,7 @@
          ;; x86-64 Android starts runtime threads with Bionic pthread_create through the tc-r15 machine trampoline.
          (pswap (xa-obj-x64-android-pthread-swap (and (not (null tgt-desc)) (xa-tgt-android-p tgt-desc))
                   (xa-air-mod-funcs rt-mod)))
-         (rr (xa-obj-x64-compile-fns-td (car pswap) rt-lbl-map rt-dm cmod2 ra-tgt tgt-desc nil))
+         (rr (xa-obj-x64-compile-rt-td (car pswap) rt-lbl-map rt-dm cmod2 ra-tgt tgt-desc))
          (cmod3 (car rr))
          (rt-irs (cdr rr))
          (ipr (xa-obj-x64-init-program-ir-opts cmod3 top-fn tc-r15-p))
@@ -929,7 +938,8 @@
 ;; `(cmod0p lmod top-fn fn-lbl-map data-map exps exts)` so `forms` and `hmod` die before target codegen.
 (def xa-obj-prep-lmod (forms td lib-p pfx minos sdk caps-str shk o2 contracts tc-mode allow-stash) (!io !try !jit)
   (let* ((mt-opts (xa-be-a64-mt-opts-with-lse (xa-mt-opts-mk td t lib-p pfx minos sdk) (xa-be-a64-cli-lse-p)))
-         (cmod0 (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash))
+         (cmod0 (xa-xao-cmod-fp-contract
+                  (xa-air-prep-cmod-mt-stash forms caps-str shk o2 contracts tc-mode mt-opts allow-stash)))
          (ffi (xa-cmod-ffi cmod0))
          (exts (if (pairp ffi) (car ffi) nil))
          (exps (if (pairp ffi) (cdr ffi) nil))
@@ -1101,6 +1111,7 @@
         ((equal a "--no-shake") (xa-obj-cli-parse rest (put opts "shake" nil)))
         ((equal a "--check-contracts") (xa-obj-cli-parse rest (put opts "contracts" t)))
         ((equal a "--verify-ir") (xa-obj-cli-parse rest (put opts "verify-ir" t)))
+        ((or (equal a "--fp-contract=fast") (equal a "--fp-contract=off")) (xa-obj-cli-parse rest opts))
         ((equal a "--eval-host") (xa-obj-cli-parse rest (put opts "eval-host" t)))
         ((or (equal a "--a64-lse") (equal a "--no-a64-lse")) (xa-obj-cli-parse rest (put opts "a64-lse" (equal a "--a64-lse"))))
         ((equal a "--file") (xa-obj-cli-parse (cdr rest) (put opts "file" (car rest))))

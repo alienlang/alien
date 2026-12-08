@@ -2349,6 +2349,21 @@ function xaBeX64WideInstBadP(ins, valtbl, vmap, locMap) {
         )
       )
     );
+  } else if (al_equal(opstr, "v.fma")) {
+    return (
+      al_bool((!pairp(tail(tail(args))))) ||
+      (
+        al_bool((xaBeX64RaOpXmm(nth(0n, args), vmap, locMap) < 0n)) ||
+        (
+          al_bool((xaBeX64RaOpXmm(nth(1n, args), vmap, locMap) < 0n)) ||
+          (
+            al_bool((xaBeX64RaOpXmm(nth(2n, args), vmap, locMap) < 0n)) ||
+            al_bool((!(al_equal(nth(0n, xaBeX64VecInfo(d0Ty)), "f64") ||
+              al_equal(nth(0n, xaBeX64VecInfo(d0Ty)), "f32"))))
+          )
+        )
+      )
+    );
   } else if (al_equal(opstr, "v.sqrt")) {
     return (al_bool((!pairp(rem))) || al_bool((xaBeX64RaOpXmm(head(rem), vmap, locMap) < 0n)));
   } else if (al_equal(opstr, "v.broadcast")) {

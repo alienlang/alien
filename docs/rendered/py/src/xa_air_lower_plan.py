@@ -1934,13 +1934,7 @@ def xa_air_l_plan_builtin_opts(fn_name, argc, args, env, fn_sigs, in_tail, want_
             return xa_air_ok([sym("prim-call-rt"), [rtn, cap, in_tail, want_mv]])
     else:
         if (xa_builtin_info(fn_name) is None):
-            return xa_air_err(
-                (
-                    (fn_name + ": not available in this build")
-                    if al_truthy(xa_w13_fp_builtin_reserved_p(fn_name))
-                    else ("Unbound variable: " + fn_name)
-                )
-            )
+            return xa_air_err(("Unbound variable: " + fn_name))
         else:
             return xa_air_err(("air-lower: unknown function " + fn_name))
 

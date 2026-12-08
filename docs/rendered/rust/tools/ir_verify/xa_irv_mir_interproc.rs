@@ -1116,7 +1116,8 @@ fn xav_amir_interproc_init(fents: Vec<Val>, llmaps: Vec<Val>, bx: Vec<Val>, mask
             (if pairp(llmaps) { head(llmaps) } else { None }),
             nth(0, bx),
             nth(1, bx),
-            nth(2, bx)
+            nth(2, bx),
+            (if (xav_list_len(bx) >= 4) { nth(3, bx) } else { None })
         );
         if (!berr.is_none()) {
             (berr, masks, cfgs, mvmap, edges, icache, xrefs)

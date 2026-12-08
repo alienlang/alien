@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 229 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2433,28 +2433,6 @@ function xaBeWasmEmitSelect(ins, fx, mc, acc) {
   return cons(xaBeWasmSet(dn, vt, fx, xaObjWasmSelect(head(r2))), tail(r2));
 }
 
-/** Lower l.fma (`neg-b-p = nil`) or l.fmsub (`neg-b-p = t`, `c - a*b` via `f64.neg` on `b`) through `rt_wasm_fma`. */
-function xaBeWasmEmitFmaEx(ins, negBP, fx, mc, acc) {
-  const args = xaAirInstArgs(ins);
-  const d = head(xaAirInstDsts(ins));
-  const f32p = al_equal(xaBeWasmTyname(xaAirVDstType(d)), "f32");
-  const vt = (al_truthy(f32p) ? 125n : 124n);
-  const r0 = xaBeWasmOp(nth(0n, args), vt, null, fx, mc, acc);
-  const a0 = (al_truthy(f32p) ? cons(187n, head(r0)) : head(r0));
-  const r1 = xaBeWasmOp(nth(1n, args), vt, null, fx, tail(r0), a0);
-  const a1a = (al_truthy(f32p) ? cons(187n, head(r1)) : head(r1));
-  const a1 = (al_truthy(negBP) ? cons(154n, a1a) : a1a);
-  const r2 = xaBeWasmOp(nth(2n, args), vt, null, fx, tail(r1), a1);
-  const a2 = (al_truthy(f32p) ? cons(187n, head(r2)) : head(r2));
-  const a3 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_wasm_fma", mc)), a2);
-  return cons(xaBeWasmSet(xaAirVDstName(d), vt, fx, (al_truthy(f32p) ? cons(182n, a3) : a3)), tail(r2));
-}
-
-/** Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product). */
-function xaBeWasmEmitFma(ins, fx, mc, acc) {
-  return xaBeWasmEmitFmaEx(ins, null, fx, mc, acc);
-}
-
 /** Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address. */
 function xaBeWasmEmitSymAddr(ins, fx, mc, acc) {
   const lbl = al_str(xaAirVOpArg1(head(xaAirInstArgs(ins))));
@@ -2604,8 +2582,10 @@ function xaBeWasmLowerInst(ins, bi, ii, fx, mc, acc) {
     "l.fsub"(xaBeWasmFbin(ins, 161n, 147n, fx, mc, acc)),
     "l.fmul"(xaBeWasmFbin(ins, 162n, 148n, fx, mc, acc)),
     "l.fdiv"(xaBeWasmFbin(ins, 163n, 149n, fx, mc, acc)),
-    "l.fma"(xaBeWasmEmitFma(ins, fx, mc, acc)),
-    "l.fmsub"(xaBeWasmEmitFmaEx(ins, true, fx, mc, acc)),
+    "l.fma"(xaBeWasmEmitFma(ins, null, fx, mc, acc)),
+    "l.fmsub"(xaBeWasmEmitFma(ins, true, fx, mc, acc)),
+    "l.f16.widen"(xaBeWasmEmitF16(ins, true, fx, mc, acc)),
+    "l.f16.narrow"(xaBeWasmEmitF16(ins, null, fx, mc, acc)),
     "l.fcmp"(xaBeWasmFcmp(ins, fx, mc, acc)),
     "l.fmin"("l.fmax")(xaBeWasmFminmax(ins, fx, mc, acc)),
     ("l.zext"(
@@ -2658,6 +2638,9 @@ function xaBeWasmLowerInst(ins, bi, ii, fx, mc, acc) {
     ("v.add"("v.sub", "v.mul", "v.div", "v.min", "v.max", "v.and", "v.or", "v.xor", "v.cmpeq", "v.cmpgt"))(xaBeWasmEmitVbin(ins, op, fx, mc, acc)),
     "v.sqrt"(xaBeWasmEmitVsqrt(ins, fx, mc, acc)),
     "v.fma"(xaBeWasmEmitVfma(ins, fx, mc, acc)),
+    "v.f16.widen"(xaBeWasmEmitVf16(ins, true, fx, mc, acc)),
+    "v.f16.narrow"(xaBeWasmEmitVf16(ins, null, fx, mc, acc)),
+    "v.sdot"(xaBeWasmEmitVsdot(ins, fx, mc, acc)),
     "v.broadcast"(xaBeWasmEmitVbcast(ins, fx, mc, acc)),
     "v.extract"(xaBeWasmEmitVextract(ins, fx, mc, acc)),
     "v.movemask"(xaBeWasmEmitVmovemask(ins, fx, mc, acc)),
@@ -4399,49 +4382,6 @@ function xaBeWasmVlaneI64(op, ety, k, fx, mc, acc) {
   );
 }
 
-/**
- * Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
- * (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
- */
-function xaBeWasmVfmaLanes(args, ety, k, n, fx, mc, acc) {
-  if ((k >= n)) {
-    return cons(acc, mc);
-  } else {
-    const f32p = al_equal(ety, "f32");
-    const ra = xaBeWasmVlaneF64(nth(0n, args), ety, k, fx, mc, acc);
-    const rb = xaBeWasmVlaneF64(nth(1n, args), ety, k, fx, tail(ra), head(ra));
-    const rc = xaBeWasmVlaneF64(nth(2n, args), ety, k, fx, tail(rb), head(rb));
-    const a1 = xaObjWasmCall(nth(0n, xaBeWasmFnInfo("rt_wasm_fma", tail(rc))), head(rc));
-    const a2 = xaObjWasmSimdLane((al_truthy(f32p) ? 32n : 34n), k, (al_truthy(f32p) ? cons(182n, a1) : a1));
-    return xaBeWasmVfmaLanes(args, ety, al_wrap((k + 1n)), n, fx, tail(rc), a2);
-  }
-}
-
-/** Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane. */
-function xaBeWasmEmitVfma(ins, fx, mc, acc) {
-  const args = xaAirInstArgs(ins);
-  const d0 = xaAirVDstName(head(xaAirInstDsts(ins)));
-  const vi = xaBeWasmVinfo(xaBeWasmVopTy(nth(0n, args), fx));
-  const ety = nth(0n, vi);
-  const r = (
-    al_truthy(xaBeWasmVflP(ety))
-      ? (() => {
-        const r0 = xaBeWasmOp(nth(0n, args), 123n, null, fx, mc, acc);
-        return xaBeWasmVfmaLanes(args, ety, 0n, nth(1n, vi), fx, tail(r0), head(r0));
-      })()
-      : (() => {
-        const r0 = (
-          al_equal(ety, "i8")
-            ? xaBeWasmEmitVI8mul(nth(0n, args), nth(1n, args), fx, mc, acc)
-            : xaBeWasmVpush2(nth(0n, args), nth(1n, args), xaBeWasmVbinCode("v.mul", ety), fx, mc, acc)
-        );
-        const r1 = xaBeWasmOp(nth(2n, args), 123n, null, fx, tail(r0), head(r0));
-        return cons(xaObjWasmSimd(xaBeWasmVbinCode("v.add", ety), head(r1)), tail(r1));
-      })()
-  );
-  return cons(xaBeWasmSet(d0, 123n, fx, head(r)), tail(r));
-}
-
 /** Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes). */
 function xaBeWasmVconstRep(v, eb, n, acc) {
   if ((n <= 0n)) {
@@ -4722,14 +4662,23 @@ function xaBeWasmSimdOpP(op) {
                       (
                         al_equal(op, "v.fma") ||
                         (
-                          al_equal(op, "v.broadcast") ||
+                          al_equal(op, "v.sdot") ||
                           (
-                            al_equal(op, "v.extract") ||
+                            al_equal(op, "v.broadcast") ||
                             (
-                              al_equal(op, "v.movemask") ||
+                              al_equal(op, "v.extract") ||
                               (
-                                al_equal(op, "v.widen") ||
-                                (al_equal(op, "v.reduce") || (al_equal(op, "v.div") || al_equal(op, "v.sqrt")))
+                                al_equal(op, "v.movemask") ||
+                                (
+                                  al_equal(op, "v.widen") ||
+                                  (
+                                    al_equal(op, "v.reduce") ||
+                                    (
+                                      al_equal(op, "v.div") ||
+                                      (al_equal(op, "v.sqrt") || (al_equal(op, "v.f16.widen") || al_equal(op, "v.f16.narrow")))
+                                    )
+                                  )
+                                )
                               )
                             )
                           )

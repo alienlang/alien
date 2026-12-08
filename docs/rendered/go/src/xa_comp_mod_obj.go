@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 140 fns, 0 structs | 14 effectful]
+// [Alien pure view (go) | 141 fns, 0 structs | 14 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -531,22 +531,41 @@ func xaObjPickEntryLbl(fnLblMap any) any {
 // Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 // builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 // local
-func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, nogc any, nhrCtx any, acc any) any {
+func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, nogc any, nhrCtx any, fpre any, acc any) any {
 	if (funcs == nil) {
 		return alCons(cmod, reverse(acc))
 	} else {
-		res := xaBeX64CompileFnTdNhr(
-			alHead(funcs),
-			fnLblMap,
-			dataMap,
-			cmod,
-			nil,
-			checkP,
-			raTgt,
-			td,
-			nogc,
-			nhrCtx,
-		)
+		res := func() any {
+			if alTruthy(fpre) {
+				return xaBeX64CompileFnLegalized(
+					xaBeX64LegalizeFpx(alHead(funcs), fpre, true),
+					fnLblMap,
+					dataMap,
+					cmod,
+					nil,
+					checkP,
+					raTgt,
+					nil,
+					td,
+					nogc,
+					nhrCtx,
+					nil,
+				)
+			} else {
+				return xaBeX64CompileFnTdNhr(
+					alHead(funcs),
+					fnLblMap,
+					dataMap,
+					cmod,
+					nil,
+					checkP,
+					raTgt,
+					td,
+					nogc,
+					nhrCtx,
+				)
+			}
+		}()
 		if alTruthy(xaAirErrP(res)) {
 			panic(alTail(res))
 		} else {
@@ -566,6 +585,7 @@ func xaObjX64CompileFnsTdLoop(funcs any, fnLblMap any, dataMap any, cmod any, ra
 					checkP,
 					nogc,
 					nhrCtx,
+					fpre,
 					alCons(ir, acc),
 				)
 			}
@@ -582,7 +602,7 @@ func xaObjX64CompileFnsTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt 
 func xaObjX64CompileFnsTdIr(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any, checkP any, acc any) any {
 	return xaObjX64CompileFnsTdLoop(
 		funcs,
-		fnLblMap,
+		xaBeX64FpxLabelMap(fnLblMap),
 		dataMap,
 		cmod,
 		raTgt,
@@ -590,7 +610,25 @@ func xaObjX64CompileFnsTdIr(funcs any, fnLblMap any, dataMap any, cmod any, raTg
 		checkP,
 		xaBeX64ComputeNogcFns(funcs),
 		xaBeX64MkNhrCtx(funcs, raTgt),
+		nil,
 		acc,
+	)
+}
+
+// Runtime object bodies inherit requirements derived from the full target runtime, never the shaken subset.
+func xaObjX64CompileRtTd(funcs any, fnLblMap any, dataMap any, cmod any, raTgt any, td any) any {
+	return xaObjX64CompileFnsTdLoop(
+		funcs,
+		fnLblMap,
+		dataMap,
+		cmod,
+		raTgt,
+		td,
+		nil,
+		xaBeX64ComputeNogcFns(funcs),
+		xaBeX64MkNhrCtx(funcs, raTgt),
+		xaBeX64FpxPreconds(alHead(xaAirRtFullModAndLblMap(td))),
+		nil,
 	)
 }
 
@@ -1140,7 +1178,7 @@ func xaObjFinishX64(cmod0 any, lmod any, topFn any, fnLblMap any, dataMap any, l
 		alAnd((!(tgtDesc == nil)), func() any { return xaTgtAndroidP(tgtDesc) }),
 		xaAirModFuncs(rtMod),
 	)
-	rr := xaObjX64CompileFnsTd(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc, nil)
+	rr := xaObjX64CompileRtTd(alHead(pswap), rtLblMap, rtDm, cmod2, raTgt, tgtDesc)
 	cmod3 := alHead(rr)
 	rtIrs := alTail(rr)
 	ipr := xaObjX64InitProgramIrOpts(cmod3, topFn, tcR15P)
@@ -1662,7 +1700,7 @@ func xaCompileAirObjOpts(forms any, tgtDesc any, outObjPath any, libP any, libPf
 // !caps: (!io !try !jit)
 func xaObjPrepLmod(forms any, td any, libP any, pfx any, minos any, sdk any, capsStr any, shk any, o2 any, contracts any, tcMode any, allowStash any) any {
 	mtOpts := xaBeA64MtOptsWithLse(xaMtOptsMk(td, true, libP, pfx, minos, sdk), xaBeA64CliLseP())
-	cmod0 := xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash)
+	cmod0 := xaXaoCmodFpContract(xaAirPrepCmodMtStash(forms, capsStr, shk, o2, contracts, tcMode, mtOpts, allowStash))
 	ffi := xaCmodFfi(cmod0)
 	exts := func() any { if pairp(ffi) { return alHead(ffi) }; return nil }()
 	exps := func() any { if pairp(ffi) { return alTail(ffi) }; return nil }()
@@ -2000,6 +2038,8 @@ func xaObjCliParse(av any, opts any) any {
 			return xaObjCliParse(rest, alPut(opts, "contracts", true))
 		} else if alEqual(a, "--verify-ir") {
 			return xaObjCliParse(rest, alPut(opts, "verify-ir", true))
+		} else if (alEqual(a, "--fp-contract=fast") || alEqual(a, "--fp-contract=off")) {
+			return xaObjCliParse(rest, opts)
 		} else if alEqual(a, "--eval-host") {
 			return xaObjCliParse(rest, alPut(opts, "eval-host", true))
 		} else if (alEqual(a, "--a64-lse") || alEqual(a, "--no-a64-lse")) {

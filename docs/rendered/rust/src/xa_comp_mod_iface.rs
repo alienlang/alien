@@ -365,9 +365,11 @@ pub fn xa_compile_rt_xao_air_x64_fmt(xao7_p: Val) -> Val {
     let rt_pr = xa_air_rt_full_mod_and_lbl_map("x86-64");
     let rt_mod = head(rt_pr);
     let rt_fn_lbl_map = tail(rt_pr);
+    let fpre = xa_be_x64_fpx_preconds(rt_mod);
+    let proof_labels = map_put(rt_fn_lbl_map, sym("xa-fpx-runtime-preconditions"), fpre);
     let cmod0 = xa_cmod_upd(xa_cmod_new(), _objpfx, "_rt_");
     let rt_dm = xa_be_x64_build_data_map_loop(xa_air_mod_data(rt_mod), HashMap::new());
-    let rt_res = xa_air_xao_x64_compile_par(xa_air_mod_funcs(rt_mod), xa_air_mod_data(rt_mod), rt_fn_lbl_map, rt_dm, cmod0, None);
+    let rt_res = xa_air_xao_x64_compile_par(xa_air_mod_funcs(rt_mod), xa_air_mod_data(rt_mod), proof_labels, rt_dm, cmod0, None);
     let rt_pl = (if al_truthy(&(xa_air_err_p(rt_res))) { panic!("{}", tail(rt_res)) } else { tail(rt_res) });
     let rt_irs = nth(0, rt_pl);
     let cmod1 = xa_cmod_upd(nth(1, rt_pl), _code, None);
@@ -398,7 +400,7 @@ pub fn xa_compile_rt_xao_air_x64_fmt(xao7_p: Val) -> Val {
         rt_code,
         xa_air_m4b_collect_data_lbls(rt_data0, xa_lbl_put("xa_bss_base", true, None))
     );
-    let jit_syms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(rt_fn_lbl_map), def_lbls, None);
+    let jit_syms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_x64(rt_fn_lbl_map, fpre), def_lbls, None);
     let rt_data = xa_append_fast(xa_air_m4b_rt_data_opts(bclo_refs, jit_syms), extra_c);
     let tres = (if al_truthy(&(xao7_p)) { xa_xao_enc_text_bin(rt_code) } else { xa_xao_enc_text(rt_code) });
     let gres = (if g4.is_none() { vec![0, "", None, None] } else { (if al_truthy(&(xao7_p)) { xa_xao_enc_data_bin(reverse(g4)) } else { xa_xao_enc_data(reverse(g4)) }) });

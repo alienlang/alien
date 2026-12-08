@@ -1913,7 +1913,7 @@ pub fn xa_be_wasm_ssync_skip(blks: Val, infos: Val, n: Val, across: Val, bparams
     }
 }
 
-/// Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier).
+/// Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier).
 pub fn xa_be_wasm_rt_helper_routines() -> Val {
     vec![
         vec![
@@ -2011,65 +2011,6 @@ pub fn xa_be_wasm_rt_helper_routines() -> Val {
                     vec![sym("set!"), sym("h"), vec![sym("-"), sym("h"), sym("a")]]
                 ],
                 vec![sym("ret"), sym("h")]
-            ]
-        ],
-        vec![
-            sym("routine"),
-            "rt_wasm_fma",
-            vec![vec![sym("a"), sym("f64")], vec![sym("b"), sym("f64")], vec![sym("c"), sym("f64")]],
-            sym("->"),
-            vec![sym("f64")],
-            vec![sym("attrs"), sym("noguard")],
-            vec![
-                sym("let*"),
-                vec![
-                    vec![sym("p"), sym("f64"), vec![sym("fmul"), sym("a"), sym("b")]],
-                    vec![sym("sa"), sym("f64"), vec![sym("fmul"), sym("a"), vec![sym("f"), 134217729.0]]],
-                    vec![sym("ah"), sym("f64"), vec![sym("fsub"), sym("sa"), vec![sym("fsub"), sym("sa"), sym("a")]]],
-                    vec![sym("al"), sym("f64"), vec![sym("fsub"), sym("a"), sym("ah")]],
-                    vec![sym("sb"), sym("f64"), vec![sym("fmul"), sym("b"), vec![sym("f"), 134217729.0]]],
-                    vec![sym("bh"), sym("f64"), vec![sym("fsub"), sym("sb"), vec![sym("fsub"), sym("sb"), sym("b")]]],
-                    vec![sym("bl"), sym("f64"), vec![sym("fsub"), sym("b"), sym("bh")]],
-                    vec![
-                        sym("e"),
-                        sym("f64"),
-                        vec![
-                            sym("fadd"),
-                            vec![
-                                sym("fadd"),
-                                vec![
-                                    sym("fadd"),
-                                    vec![sym("fsub"), vec![sym("fmul"), sym("ah"), sym("bh")], sym("p")],
-                                    vec![sym("fmul"), sym("ah"), sym("bl")]
-                                ],
-                                vec![sym("fmul"), sym("al"), sym("bh")]
-                            ],
-                            vec![sym("fmul"), sym("al"), sym("bl")]
-                        ]
-                    ],
-                    vec![sym("s"), sym("f64"), vec![sym("fadd"), sym("p"), sym("c")]],
-                    vec![sym("bb"), sym("f64"), vec![sym("fsub"), sym("s"), sym("p")]],
-                    vec![
-                        sym("err"),
-                        sym("f64"),
-                        vec![
-                            sym("fadd"),
-                            vec![sym("fsub"), sym("p"), vec![sym("fsub"), sym("s"), sym("bb")]],
-                            vec![sym("fsub"), sym("c"), sym("bb")]
-                        ]
-                    ],
-                    vec![sym("r"), sym("f64"), vec![sym("fadd"), sym("s"), vec![sym("fadd"), sym("e"), sym("err")]]]
-                ],
-                vec![
-                    sym("if"),
-                    vec![sym("f=="), vec![sym("fsub"), sym("r"), sym("r")], vec![sym("f"), 0.0]],
-                    vec![
-                        sym("if"),
-                        vec![sym("f=="), vec![sym("fsub"), sym("e"), sym("e")], vec![sym("f"), 0.0]],
-                        vec![sym("ret"), sym("r")]
-                    ]
-                ],
-                vec![sym("ret"), vec![sym("fadd"), vec![sym("fmul"), sym("a"), sym("b")], sym("c")]]
             ]
         ],
         vec![
@@ -4947,7 +4888,7 @@ pub fn xa_be_wasm_simd_fn(fn_: Val, ty: Val, np: Val, mc: Val) -> Val {
     vec![
         ty,
         nth(2, pp),
-        xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 3, HashMap::new()), nth(3, pp), None)
+        xa_obj_wasm_pp_fix(nth(0, pp), xa_obj_wasm_pp_imp_map(0, 4, HashMap::new()), nth(3, pp), None)
     ]
 }
 
@@ -4963,8 +4904,8 @@ pub fn xa_be_wasm_simd_copy_encode(fs: Val, cases: Val, i: Val, mc: Val, bodies:
     }
 }
 
-/// Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
-/// host.fma (rt_wasm_fma, function 1).
+/// Lower the SIMD128 opcode fixture with host.trap and separate f64/f32 signatures of host.fma.
+/// These host stubs exercise lane assembly, not the precision of the production soft helpers.
 pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
     let parsed = xa_air_parse_mod(xa_be_wasm_simd_fixture());
     let m = (if al_truthy(&(xa_air_err_p(parsed))) { panic!("{}", tail(parsed)) } else { tail(parsed) });
@@ -4974,10 +4915,10 @@ pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
     } else {
         panic!("{}", xa_air_drv_join_errs(nth(1, check), ""))
     };
-    let infos = map_put(map_put(map_put(HashMap::new(), "rt_wasm_fma", vec![1]), "rt_wasm_oob_trap", vec![0]), "__wasm_chk16_off", vec![2]);
+    let infos = map_put(map_put(map_put(map_put(HashMap::new(), "rt_fma_soft_f64", vec![1]), "rt_fma_soft_f32", vec![2]), "rt_wasm_oob_trap", vec![0]), "__wasm_chk16_off", vec![3]);
     let mc = map_put(map_put(HashMap::new(), "nogc", HashMap::new()), "fns", infos);
     let chk = nth(1, xa_be_wasm_stub_body("__wasm_chk16_off", mc));
-    let copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 4, mc, vec![xa_be_wasm_simd_fn(head(fs), 0, 0, mc), vec![3, None, reverse(chk)]], vec![vec!["simd_run", 0, 3], vec!["memory", 2, 0]]);
+    let copies = xa_be_wasm_simd_copy_encode(tail(fs), xa_be_wasm_simd_copy_cases(), 5, mc, vec![xa_be_wasm_simd_fn(head(fs), 0, 0, mc), vec![3, None, reverse(chk)]], vec![vec!["simd_run", 0, 4], vec!["memory", 2, 0]]);
     xa_obj_wasm_emit(
         vec![
             cons(
@@ -4987,10 +4928,11 @@ pub fn xa_be_wasm_simd_fixture_bytes() -> Val {
                     vec![vec![124, 124, 124], vec![124]],
                     vec![None, None],
                     vec![vec![126, 126], vec![127]],
-                    vec![vec![126], vec![126]]
+                    vec![vec![126], vec![126]],
+                    vec![vec![125, 125, 125], vec![125]]
                 ]
             ),
-            cons(sym("imports"), vec![vec!["host", "trap", 2], vec!["host", "fma", 1]]),
+            cons(sym("imports"), vec![vec!["host", "trap", 2], vec!["host", "fma", 1], vec!["host", "fma", 5]]),
             cons(sym("funcs"), head(copies)),
             cons(sym("memory"), vec![1, 1]),
             cons(sym("globals"), xa_be_wasm_globals(61440, 0, 0, HashMap::new())),

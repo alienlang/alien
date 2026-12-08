@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 160 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 162 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xar_ty_is_unique_p/1, xar_tparam_elt_name/1, xar_sym_raw_strs/2, xar_tparam_elt_constraints/1, xar_tparam_strs/2, xar_split_type_hdr/1, xar_all_syms_p/1, xar_tparam_constrained_p/1, xar_fn_hdr_p/1, xar_hdr_constraints_loop/2, xar_hdr_constraints/1, xar_tparam_bounds/3, xar_any_bounds_p/1, xar_split_fn_hdr/1, xar_stbl_with_tpset/2, xar_str_in_list_p/2, xar_bounds_add_traits/5, xar_stbl_bounds_map/6, xar_stbl_with_bounds_in/5, xar_stbl_with_bounds/4, xar_cur_bound_tvs_in/3, xar_cur_bound_tvs/2, xar_cur_bound_tv_in/3, xar_cur_bound_tv/2, xar_stbl_put_param_tys_loop/2, xar_stbl_with_param_tys/2, xar_ty_is_fn_p/1, xar_ty_sized_len/1, xar_list_last/1, xar_infer_arg_ty/2, xar_stbl_let_tys_loop/3, xar_stbl_letstar_tys_loop/2, xar_stbl_let_tys/4, xar_stbl_lambda_tys/3, xar_stbl_mvlet_tys_loop/4, xar_stbl_mvlet_tys/4, xar_stbl_pat_tys_fields/5, xar_stbl_pat_tys_or/5, xar_stbl_pat_tys_loop/5, xar_stbl_clear_match_scrut/1, xar_stbl_pat_tys/4, xar_trait_dispatch_idxs_loop/4, xar_trait_dispatch_idxs/2, xar_ty_match_bound_tv/3, xar_rust_pick_tv_from_idxs/6, xar_rust_pick_tv_from_args/4, xar_rust_arg_is_concrete_p/3, xar_rust_any_idx_concrete_p/5, xar_rust_call_bound_tv_in/4, xar_rust_call_bound_tv/3, xar_rust_clone_bound_args_typed/4, xar_rust_coerce_trait_str_args/4, xar_stbl_with_evset/2, xar_stbl_with_hdr_params/3, xar_cur_evset/1, xar_eff_tpset/2, xar_stbl_rust_dyn/2, xar_tparam_fresh/3, xar_disambig_tparams_loop/6, xar_eff_var_str_p/1, xar_partition_tparams_loop/3, xar_partition_tparams/1, xar_value_tparams/1, xar_trait_form_p/1, xar_trait_hdr/1, xar_trait_default_def_p/1, xar_trait_bodyless_def_p/1, xar_t11_marker_p/1, xar_default_as_decl/1, xar_trait_methods/1, xar_trait_defaults/1, xar_trait_default_lows/1, xar_trait_supers/1, xar_trait_super_raws/1, xar_trait_super_closure/2, xar_strip_rest_marker/2, xar_trait_method_parts/1, xar_impl_form_p/1, xar_impl_cons_shape_p/1, xar_impl_param_p/1, xar_impl_cons/1, xar_impl_hdr/1, xar_impl_members/1, xar_ty_expr_label_in/3, xar_ty_expr_label/1, xar_label_ident_loop/4, xar_label_ident/1, xar_key_mod/1, xar_key_base/1, xar_slash_to_dash_loop/4, xar_slash_to_dash/1, xar_impl_base_raw_in/3, xar_impl_base_raw/2, xar_impl_member_rename/3, xar_impl_member_generic/2, xar_impl_member_name/1, xar_impl_renamed_members_in/3, xar_impl_renamed_members/1, xar_param_syms/2, xar_make_forwarder_def_in/3, xar_make_forwarder_def/2, xar_trait_fwd_defs_loop/5, xar_trait_forwarder_defs/2, xar_trait_disp_defs_loop/5, xar_trait_dispatch_defs/2, xar_impl_expansion_parts_in/4, xar_impl_expansion_defs/2, xar_expand_impl_forms_ctx/4, xar_expand_impl_forms_in/4, xar_expand_impl_forms/2, xar_subst_tyvar/3, xar_name_norm/1, xar_user_norms/1, xar_fresh_name/2, xar_trait_default_fn_sym/2, xar_trait_default_ref/2, xar_default_parts/1, xar_trait_self_bound/3, xar_trait_default_fn_def/3, xar_default_mono_p/2, xar_trait_default_stub/4, xar_impl_mono_stub_lows/1, xar_impl_default_stub_lows/1, xar_impl_member_stub_p/2, xar_synth_def_p/2, xar_trait_synth_names/1, xar_t11_desugar/2, xar_num_kind_of_type/1]).
+-export([xar_ty_is_unique_p/1, xar_tparam_elt_name/1, xar_sym_raw_strs/2, xar_tparam_elt_constraints/1, xar_tparam_strs/2, xar_split_type_hdr/1, xar_all_syms_p/1, xar_tparam_constrained_p/1, xar_fn_hdr_p/1, xar_hdr_constraints_loop/2, xar_hdr_constraints/1, xar_tparam_bounds/3, xar_any_bounds_p/1, xar_split_fn_hdr/1, xar_stbl_with_tpset/2, xar_str_in_list_p/2, xar_bounds_add_traits/5, xar_stbl_bounds_map/6, xar_stbl_with_bounds_in/5, xar_stbl_with_bounds/4, xar_cur_bound_tvs_in/3, xar_cur_bound_tvs/2, xar_cur_bound_tv_in/3, xar_cur_bound_tv/2, xar_stbl_put_param_tys_loop/2, xar_stbl_with_param_tys/2, xar_ty_is_fn_p/1, xar_ty_sized_len/1, xar_list_last/1, xar_infer_arg_ty/2, xar_fpx_helper/3, xar_fpx_builtin_p/1, xar_stbl_let_tys_loop/3, xar_stbl_letstar_tys_loop/2, xar_stbl_let_tys/4, xar_stbl_lambda_tys/3, xar_stbl_mvlet_tys_loop/4, xar_stbl_mvlet_tys/4, xar_stbl_pat_tys_fields/5, xar_stbl_pat_tys_or/5, xar_stbl_pat_tys_loop/5, xar_stbl_clear_match_scrut/1, xar_stbl_pat_tys/4, xar_trait_dispatch_idxs_loop/4, xar_trait_dispatch_idxs/2, xar_ty_match_bound_tv/3, xar_rust_pick_tv_from_idxs/6, xar_rust_pick_tv_from_args/4, xar_rust_arg_is_concrete_p/3, xar_rust_any_idx_concrete_p/5, xar_rust_call_bound_tv_in/4, xar_rust_call_bound_tv/3, xar_rust_clone_bound_args_typed/4, xar_rust_coerce_trait_str_args/4, xar_stbl_with_evset/2, xar_stbl_with_hdr_params/3, xar_cur_evset/1, xar_eff_tpset/2, xar_stbl_rust_dyn/2, xar_tparam_fresh/3, xar_disambig_tparams_loop/6, xar_eff_var_str_p/1, xar_partition_tparams_loop/3, xar_partition_tparams/1, xar_value_tparams/1, xar_trait_form_p/1, xar_trait_hdr/1, xar_trait_default_def_p/1, xar_trait_bodyless_def_p/1, xar_t11_marker_p/1, xar_default_as_decl/1, xar_trait_methods/1, xar_trait_defaults/1, xar_trait_default_lows/1, xar_trait_supers/1, xar_trait_super_raws/1, xar_trait_super_closure/2, xar_strip_rest_marker/2, xar_trait_method_parts/1, xar_impl_form_p/1, xar_impl_cons_shape_p/1, xar_impl_param_p/1, xar_impl_cons/1, xar_impl_hdr/1, xar_impl_members/1, xar_ty_expr_label_in/3, xar_ty_expr_label/1, xar_label_ident_loop/4, xar_label_ident/1, xar_key_mod/1, xar_key_base/1, xar_slash_to_dash_loop/4, xar_slash_to_dash/1, xar_impl_base_raw_in/3, xar_impl_base_raw/2, xar_impl_member_rename/3, xar_impl_member_generic/2, xar_impl_member_name/1, xar_impl_renamed_members_in/3, xar_impl_renamed_members/1, xar_param_syms/2, xar_make_forwarder_def_in/3, xar_make_forwarder_def/2, xar_trait_fwd_defs_loop/5, xar_trait_forwarder_defs/2, xar_trait_disp_defs_loop/5, xar_trait_dispatch_defs/2, xar_impl_expansion_parts_in/4, xar_impl_expansion_defs/2, xar_expand_impl_forms_ctx/4, xar_expand_impl_forms_in/4, xar_expand_impl_forms/2, xar_subst_tyvar/3, xar_name_norm/1, xar_user_norms/1, xar_fresh_name/2, xar_trait_default_fn_sym/2, xar_trait_default_ref/2, xar_default_parts/1, xar_trait_self_bound/3, xar_trait_default_fn_def/3, xar_default_mono_p/2, xar_trait_default_stub/4, xar_impl_mono_stub_lows/1, xar_impl_default_stub_lows/1, xar_impl_member_stub_p/2, xar_synth_def_p/2, xar_trait_synth_names/1, xar_t11_desugar/2, xar_num_kind_of_type/1]).
 
 %% Return true when a type symbol or parameterized unique container carries Alien's leading `!` linear/unique ownership sigil.
 xar_ty_is_unique_p(Ty) ->
@@ -482,33 +482,39 @@ xar_infer_arg_ty(Arg, Stbl) ->
                                                                 (Hn =:= "f64*") orelse
                                                                 (Hn =:= "f64/") orelse
                                                                 (Hn =:= "f64-sqrt") orelse
-                                                                (Hn =:= "f64")) of
+                                                                (Hn =:= "f64") orelse
+                                                                (Hn =:= "f64-fma") orelse
+                                                                (Hn =:= "f32-fma") orelse
+                                                                (Hn =:= "f16-bits->f32")) of
                                                                 true -> f64;
-                                                                false -> case ((Hn =:= "cat") orelse
-                                                                    (Hn =:= "str") orelse
-                                                                    (Hn =:= "sub") orelse
-                                                                    (Hn =:= "string-append") orelse
-                                                                    (Hn =:= "substring")) of
-                                                                    true -> str;
-                                                                    false -> case ((Hn =:= "not") orelse
-                                                                        (Hn =:= "=") orelse
-                                                                        (Hn =:= "<") orelse
-                                                                        (Hn =:= ">") orelse
-                                                                        (Hn =:= "<=") orelse
-                                                                        (Hn =:= ">=") orelse
-                                                                        (Hn =:= "fx=") orelse
-                                                                        (Hn =:= "fx<") orelse
-                                                                        (Hn =:= "fx>") orelse
-                                                                        (Hn =:= "fx<=") orelse
-                                                                        (Hn =:= "fx>=") orelse
-                                                                        (Hn =:= "f64=") orelse
-                                                                        (Hn =:= "f64<") orelse
-                                                                        (Hn =:= "f64>") orelse
-                                                                        (Hn =:= "equal") orelse
-                                                                        (Hn =:= "eq") orelse
-                                                                        (Hn =:= "null")) of
-                                                                        true -> bool;
-                                                                        false -> nil
+                                                                false -> case (Hn =:= "f32->f16-bits") of
+                                                                    true -> i64;
+                                                                    false -> case ((Hn =:= "cat") orelse
+                                                                        (Hn =:= "str") orelse
+                                                                        (Hn =:= "sub") orelse
+                                                                        (Hn =:= "string-append") orelse
+                                                                        (Hn =:= "substring")) of
+                                                                        true -> str;
+                                                                        false -> case ((Hn =:= "not") orelse
+                                                                            (Hn =:= "=") orelse
+                                                                            (Hn =:= "<") orelse
+                                                                            (Hn =:= ">") orelse
+                                                                            (Hn =:= "<=") orelse
+                                                                            (Hn =:= ">=") orelse
+                                                                            (Hn =:= "fx=") orelse
+                                                                            (Hn =:= "fx<") orelse
+                                                                            (Hn =:= "fx>") orelse
+                                                                            (Hn =:= "fx<=") orelse
+                                                                            (Hn =:= "fx>=") orelse
+                                                                            (Hn =:= "f64=") orelse
+                                                                            (Hn =:= "f64<") orelse
+                                                                            (Hn =:= "f64>") orelse
+                                                                            (Hn =:= "equal") orelse
+                                                                            (Hn =:= "eq") orelse
+                                                                            (Hn =:= "null")) of
+                                                                            true -> bool;
+                                                                            false -> nil
+                                                                        end
                                                                     end
                                                                 end
                                                             end
@@ -526,6 +532,43 @@ xar_infer_arg_ty(Arg, Stbl) ->
                 end
             end
         end
+    end.
+
+%% Select the exact scalar float helper in the target's naming convention, rejecting invalid arity.
+% -spec xar_fpx_helper(string(), integer(), string()) -> string().
+xar_fpx_helper(Hn, N, Lang) ->
+    Fma = xar_str_eq2(Hn, "f64-fma", "f32-fma"),
+    case (not (N =:= case al_truthy(Fma) of
+        true -> 3;
+        false -> 1
+    end)) of
+        true -> error((Hn ++ ": expected " ++ case al_truthy(Fma) of
+    true -> "three operands";
+    false -> "one operand"
+end));
+        false -> case (Lang =:= "go") of
+            true -> case Hn of
+                "f64-fma" -> "alF64Fma";
+                "f32-fma" -> "alF32Fma";
+                "f16-bits->f32" -> "alF16Widen";
+                _ -> "alF16Narrow"
+            end;
+            false -> case Hn of
+                "f64-fma" -> "al_f64_fma";
+                "f32-fma" -> "al_f32_fma";
+                "f16-bits->f32" -> "al_f16_widen";
+                _ -> "al_f16_narrow"
+            end
+        end
+    end.
+
+%% Keep the exact builtin dispatch separate from ordinary target name mangling.
+% -spec xar_fpx_builtin_p(string()) -> boolean().
+xar_fpx_builtin_p(Hn) ->
+    case xar_str_eq2(Hn, "f64-fma", "f32-fma") of
+        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+        _ ->
+            xar_str_eq2(Hn, "f16-bits->f32", "f32->f16-bits")
     end.
 
 %% Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type

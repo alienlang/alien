@@ -1377,6 +1377,10 @@ function xalUnmodeledBytesP(op: string): boolean {
                   case sym("vec-make"):
                   case sym("f64->bits"):
                   case sym("bits->f64"):
+                  case sym("f64-fma"):
+                  case sym("f32-fma"):
+                  case sym("f16-bits->f32"):
+                  case sym("f32->f16-bits"):
                   case sym("i64-popcnt"):
                   case sym("i64-ctz"):
                   case sym("i64-clz"):

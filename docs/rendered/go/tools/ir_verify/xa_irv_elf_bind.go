@@ -184,7 +184,8 @@ func xavElfSmall64(s string, off int64) int64 {
 // local
 func xavElfLoad2P(s string, ph int64, flags int64, off int64, filesz int64, memsz int64) bool {
 	addr := alWrap((4194304 + off))
-	return ((filesz >= 0) &&
+	return ((off >= 0) &&
+		(filesz >= 0) &&
 		(memsz >= filesz) &&
 		(off <= alLen(s)) &&
 		(filesz <= alWrap((alLen(s) - off))) &&
@@ -240,6 +241,8 @@ func xavElfImageLayout(s string) []any {
 			(entry < alWrap((4194304 + textEnd))) &&
 			alTruthy(xavElfLoad2P(s, 64, 5, 0, textEnd, textEnd)) &&
 			alTruthy(xavElfLoad2P(s, 120, 6, dataOff, dataFilesz, dataMemsz)) &&
+			alTruthy(xavElfZeroP(s, 8, 16)) &&
+			alTruthy(xavElfZeroP(s, 176, 192)) &&
 			alTruthy(xavElfZeroP(s, textEnd, dataOff))) {
 			return []any{textEnd, dataOff, dataFilesz, dataMemsz, entry}
 		} else {
@@ -553,7 +556,9 @@ func xavElfBindForm(elf string, form0 any, comp string, td string) string {
 			return form0
 		}
 	}()
-	if (alHead(xavElfPackedLayout(elf)) == 0) {
+	if (pairp(ri) && (xavListLen(form0) == 6)) {
+		return "rt-air-v1 requires linked-image verification, not packed ELF binding"
+	} else if (alHead(xavElfPackedLayout(elf)) == 0) {
 		return "unsupported ELF layout (expected closed packed x86-64 ELF)"
 	} else if (!(pairp(form0) &&
 		pairp(ri) &&

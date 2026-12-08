@@ -506,9 +506,11 @@ func xaCompileRtXaoAirX64Fmt(xao7P any) any {
 	rtPr := xaAirRtFullModAndLblMap("x86-64")
 	rtMod := alHead(rtPr)
 	rtFnLblMap := alTail(rtPr)
+	fpre := xaBeX64FpxPreconds(rtMod)
+	proofLabels := alPut(rtFnLblMap, alSym("xa-fpx-runtime-preconditions"), fpre)
 	cmod0 := xaCmodUpd(xaCmodNew(), _objpfx, "_rt_")
 	rtDm := xaBeX64BuildDataMapLoop(xaAirModData(rtMod), map[any]any{})
-	rtRes := xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), rtFnLblMap, rtDm, cmod0, nil)
+	rtRes := xaAirXaoX64CompilePar(xaAirModFuncs(rtMod), xaAirModData(rtMod), proofLabels, rtDm, cmod0, nil)
 	rtPl := func() any { if alTruthy(xaAirErrP(rtRes)) { return func() any { panic(alTail(rtRes)) }() }; return alTail(rtRes) }()
 	rtIrs := nth(0, rtPl)
 	cmod1 := xaCmodUpd(nth(1, rtPl), _code, nil)
@@ -534,7 +536,7 @@ func xaCompileRtXaoAirX64Fmt(xao7P any) any {
 		rtCode,
 		xaAirM4bCollectDataLbls(rtData0, xaLblPut("xa_bss_base", true, nil)),
 	)
-	jitSyms := xaAirRtFilterDefinedSyms(xaAirRtJitSymsFrom(rtFnLblMap), defLbls, nil)
+	jitSyms := xaAirRtFilterDefinedSyms(xaAirRtJitSymsX64(rtFnLblMap, fpre), defLbls, nil)
 	rtData := xaAppendFast(xaAirM4bRtDataOpts(bcloRefs, jitSyms), extraC)
 	tres := func() any { if alTruthy(xao7P) { return xaXaoEncTextBin(rtCode) }; return xaXaoEncText(rtCode) }()
 	gres := func() any {

@@ -608,24 +608,25 @@
 (def xca-float-op-p (op) -> bool
   (case op
     ((fadd-d fsub-d fmul-d fdiv-d fsqrt-d fmadd-d fmsub-d fcmp-d scvtf-dx fcvtzs-xd
-      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fcvt-ds fcvt-sd
-      v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-faddp-d) t)
+      fadd-s fsub-s fmul-s fdiv-s fsqrt-s fmadd-s fmsub-s fcmp-s fcvt-ds fcvt-sd fcvt-sh fcvt-hs
+      v-fadd v-fsub v-fmul v-fdiv v-fsqrt v-fmla v-fmls v-fcmeq v-fcmgt v-fcvtl v-fcvtl2 v-fcvtl-h v-fcvtl2-h
+      v-fcvtn-h v-fcvtn2-h v-faddp-d) t)
     (else nil)))
 
-;; Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
-;; 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+;; Source register keys read by an FP/SIMD instruction (destination included when it accumulates or `v-fcvtn2-h`
+;; inserts into it). v-eor has 5-operand (arr vd vn vm) and 4-operand 16B forms; either reads exactly vn and vm.
 (def xca-simd-srcs ((ins list)) -> list
   (let ((op (car ins)))
     (case op
       (v-eor (if (fx= (xav-list-len ins) 4) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))) (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins)))))
       ((v-add v-sub v-mul v-smin v-smax v-cmeq v-cmgt v-orr v-and v-fadd v-fsub v-fmul v-fdiv v-fcmeq v-fcmgt)
        (list (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
-      ((v-mla v-fmla v-bsl) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
+      ((v-mla v-fmla v-fmls v-bsl) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((v-ushr v-addv v-sminv v-smaxv v-dup-elt v-fsqrt) (list (xca-v (nth 3 ins))))
       (v-usra (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))
       (v-dup-gpr (list (nth 3 ins)))
       ((v-sha256h v-sha256h2 v-sha256su1) (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))
-      (v-sha256su0 (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins))))
+      ((v-sha256su0 v-fcvtn2-h) (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins))))
       ((fadd-d fsub-d fmul-d fdiv-d fadd-s fsub-s fmul-s fdiv-s) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins))))
       ((fmadd-d fmsub-d fmadd-s fmsub-s) (list (xca-v (nth 2 ins)) (xca-v (nth 3 ins)) (xca-v (nth 4 ins))))
       ((fcmp-d fcmp-s) (list (xca-v (nth 1 ins)) (xca-v (nth 2 ins))))
@@ -640,7 +641,7 @@
       (v-eor (xca-v (nth (if (fx= (xav-list-len ins) 4) 1 2) ins)))
       ((fcmp-d fcmp-s) -1)
       ((fmov-xd fmov-xs fcvtzs-xd v-umov-b v-umov-h v-umov-s v-umov-d v-smov-b v-smov-h v-smov-s) (nth 1 ins))
-      ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-orr v-and v-bsl v-fadd v-fsub v-fmul v-fmla v-fcmeq v-fcmgt v-ushr v-usra v-addv v-sminv v-smaxv
+      ((v-add v-sub v-mul v-mla v-smin v-smax v-cmeq v-cmgt v-orr v-and v-bsl v-fadd v-fsub v-fmul v-fmla v-fmls v-fcmeq v-fcmgt v-ushr v-usra v-addv v-sminv v-smaxv
         v-dup-gpr v-dup-elt v-fdiv v-fsqrt) (xca-v (nth 2 ins)))
       (else (xca-v (nth 1 ins))))))
 

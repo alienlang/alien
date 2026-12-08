@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 197 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 196 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -1073,6 +1073,8 @@ export function xaBuiltinInfoF64(name: unknown): unknown {
     return [2n, "rt_b_f64_div", "rt_clo_f64_div"];
   } else if (al_equal(name, "f64sqrt")) {
     return [1n, "rt_b_f64_sqrt", "rt_clo_f64_sqrt"];
+  } else if (al_equal(name, "f64-fma")) {
+    return [3n, "rt_b_f64_fma", "rt_clo_f64_fma"];
   } else if (al_equal(name, "f64<")) {
     return [2n, "rt_b_f64_lt", "rt_clo_f64_lt"];
   } else if (al_equal(name, "f64>")) {
@@ -1112,9 +1114,11 @@ export function xaBuiltinInfoF64(name: unknown): unknown {
   }
 }
 
-/** Builtin table partition (`f32*`): unboxed f32-vec constructors, element ops, and reductions. */
+/** Builtin table partition (`f32*`): binary32 arithmetic and unboxed vector operations. */
 export function xaBuiltinInfoF32(name: unknown): unknown {
-  if (al_equal(name, "f32-vec-make")) {
+  if (al_equal(name, "f32-fma")) {
+    return [3n, "rt_b_f32_fma", "rt_clo_f32_fma"];
+  } else if (al_equal(name, "f32-vec-make")) {
     return [2n, "rt_b_f32_vec_make", "rt_clo_f32_vec_make"];
   } else if (al_equal(name, "f32-vec-from-list")) {
     return [1n, "rt_b_f32_vec_from_list", "rt_clo_f32_vec_from_list"];
@@ -1147,7 +1151,7 @@ export function xaBuiltinInfoF32(name: unknown): unknown {
   } else if (al_equal(name, "f32-vec-rng-select")) {
     return [10n, "rt_b_f32_vec_rng_select", "rt_clo_f32_vec_rng_select"];
   } else {
-    return null;
+    return xaWordBuiltinInfo(name);
   }
 }
 
@@ -1287,6 +1291,10 @@ export function xaBuiltinInfoF(name: unknown): unknown {
       case 51n:
       {
         return xaBuiltinInfoF32(name);
+      }
+      case 49n:
+      {
+        return xaWordBuiltinInfo(name);
       }
       case 117n:
       {
@@ -1885,17 +1893,6 @@ export function xaBuiltinInfoUnder(name: unknown): unknown {
   } else {
     return null;
   }
-}
-
-/**
- * Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
- * runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
- */
-export function xaW13FpBuiltinReservedP(nm: unknown): boolean {
-  return (
-    al_equal(nm, "f64-fma") ||
-    (al_equal(nm, "f32-fma") || (al_equal(nm, "f16-bits->f32") || al_equal(nm, "f32->f16-bits")))
-  );
 }
 
 /** First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil. */

@@ -1303,7 +1303,10 @@ function xacEmitAirAllowedKeyP(k) {
                             al_equal(k, "o2") ||
                             (
                               al_equal(k, "o1-set") ||
-                              (al_equal(k, "strict-types") || (al_equal(k, "json") || al_equal(k, "assemble")))
+                              (
+                                al_equal(k, "strict-types") ||
+                                (al_equal(k, "fp-contract") || (al_equal(k, "json") || al_equal(k, "assemble")))
+                              )
                             )
                           )
                         )
@@ -1389,7 +1392,9 @@ function xacDoEmitAir(opts, selfDir, t0) {
           } else {
             const entry = (al_truthy(isL) ? "xa-emit-air-l-text" : "xa-emit-air-text");
             const cmd0 = [compiler, "--call", entry, "--aln-file-arg", workPath, "--args", xacEmitAirArgsStr(opts), "--raw"];
-            const cmd = (al_truthy((opts.get("strict-types") ?? null)) ? append(cmd0, ["--strict-types"]) : cmd0);
+            const cmd1 = (al_truthy((opts.get("strict-types") ?? null)) ? append(cmd0, ["--strict-types"]) : cmd0);
+            const fpc = (opts.get("fp-contract") ?? null);
+            const cmd = ((fpc === null) ? cmd1 : append(cmd1, ["--", ("--fp-contract=" + fpc)]));
             const ex = sysExec(cmd, "");
             const rc = nth(0n, ex);
             const out = nth(1n, ex);

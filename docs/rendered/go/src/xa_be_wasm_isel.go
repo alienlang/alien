@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 233 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 229 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -2605,33 +2605,6 @@ func xaBeWasmEmitSelect(ins any, fx any, mc any, acc any) any {
 	return alCons(xaBeWasmSet(dn, vt, fx, xaObjWasmSelect(alHead(r2))), alTail(r2))
 }
 
-// Lower l.fma (`neg-b-p = nil`) or l.fmsub (`neg-b-p = t`, `c - a*b` via `f64.neg` on `b`) through `rt_wasm_fma`.
-func xaBeWasmEmitFmaEx(ins any, negBP any, fx any, mc any, acc any) any {
-	args := xaAirInstArgs(ins)
-	d := alHead(xaAirInstDsts(ins))
-	f32p := alEqual(xaBeWasmTyname(xaAirVDstType(d)), "f32")
-	vt := func() any { if alTruthy(f32p) { return 125 }; return 124 }()
-	r0 := xaBeWasmOp(nth(0, args), vt, nil, fx, mc, acc)
-	a0 := func() any { if alTruthy(f32p) { return alCons(187, alHead(r0)) }; return alHead(r0) }()
-	r1 := xaBeWasmOp(nth(1, args), vt, nil, fx, alTail(r0), a0)
-	a1a := func() any { if alTruthy(f32p) { return alCons(187, alHead(r1)) }; return alHead(r1) }()
-	a1 := func() any { if alTruthy(negBP) { return alCons(154, a1a) }; return a1a }()
-	r2 := xaBeWasmOp(nth(2, args), vt, nil, fx, alTail(r1), a1)
-	a2 := func() any { if alTruthy(f32p) { return alCons(187, alHead(r2)) }; return alHead(r2) }()
-	a3 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_fma", mc)), a2)
-	return alCons(xaBeWasmSet(
-		xaAirVDstName(d),
-		vt,
-		fx,
-		func() any { if alTruthy(f32p) { return alCons(182, a3) }; return a3 }(),
-	), alTail(r2))
-}
-
-// Lower l.fma a b c through the software fused multiply-add helper (f32 via exact f64 product).
-func xaBeWasmEmitFma(ins any, fx any, mc any, acc any) any {
-	return xaBeWasmEmitFmaEx(ins, nil, fx, mc, acc)
-}
-
 // Lower l.sym.addr: function symbols become closure-thunk table slots, data symbols their linear address.
 func xaBeWasmEmitSymAddr(ins any, fx any, mc any, acc any) any {
 	lbl := alStr(xaAirVOpArg1(alHead(xaAirInstArgs(ins))))
@@ -2783,8 +2756,10 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		"l.fsub"(xaBeWasmFbin(ins, 161, 147, fx, mc, acc)),
 		"l.fmul"(xaBeWasmFbin(ins, 162, 148, fx, mc, acc)),
 		"l.fdiv"(xaBeWasmFbin(ins, 163, 149, fx, mc, acc)),
-		"l.fma"(xaBeWasmEmitFma(ins, fx, mc, acc)),
-		"l.fmsub"(xaBeWasmEmitFmaEx(ins, true, fx, mc, acc)),
+		"l.fma"(xaBeWasmEmitFma(ins, nil, fx, mc, acc)),
+		"l.fmsub"(xaBeWasmEmitFma(ins, true, fx, mc, acc)),
+		"l.f16.widen"(xaBeWasmEmitF16(ins, true, fx, mc, acc)),
+		"l.f16.narrow"(xaBeWasmEmitF16(ins, nil, fx, mc, acc)),
 		"l.fcmp"(xaBeWasmFcmp(ins, fx, mc, acc)),
 		"l.fmin"("l.fmax")(xaBeWasmFminmax(ins, fx, mc, acc)),
 		"l.zext"(
@@ -2839,6 +2814,9 @@ func xaBeWasmLowerInst(ins any, bi any, ii any, fx any, mc any, acc any) any {
 		)(xaBeWasmEmitVbin(ins, op, fx, mc, acc)),
 		"v.sqrt"(xaBeWasmEmitVsqrt(ins, fx, mc, acc)),
 		"v.fma"(xaBeWasmEmitVfma(ins, fx, mc, acc)),
+		"v.f16.widen"(xaBeWasmEmitVf16(ins, true, fx, mc, acc)),
+		"v.f16.narrow"(xaBeWasmEmitVf16(ins, nil, fx, mc, acc)),
+		"v.sdot"(xaBeWasmEmitVsdot(ins, fx, mc, acc)),
 		"v.broadcast"(xaBeWasmEmitVbcast(ins, fx, mc, acc)),
 		"v.extract"(xaBeWasmEmitVextract(ins, fx, mc, acc)),
 		"v.movemask"(xaBeWasmEmitVmovemask(ins, fx, mc, acc)),
@@ -4739,45 +4717,6 @@ func xaBeWasmVlaneI64(op any, ety any, k any, fx any, mc any, acc any) any {
 	), alTail(r))
 }
 
-// Rebuild the float v.fma result on the stack lane by lane: replace_lane k with rt_wasm_fma(a[k], b[k], c[k])
-// (always fused like l.fma; f32 lanes through the exact f64 product and one final rounding).
-func xaBeWasmVfmaLanes(args any, ety any, k any, n any, fx any, mc any, acc any) any {
-	if (k >= n) {
-		return alCons(acc, mc)
-	} else {
-		f32p := alEqual(ety, "f32")
-		ra := xaBeWasmVlaneF64(nth(0, args), ety, k, fx, mc, acc)
-		rb := xaBeWasmVlaneF64(nth(1, args), ety, k, fx, alTail(ra), alHead(ra))
-		rc := xaBeWasmVlaneF64(nth(2, args), ety, k, fx, alTail(rb), alHead(rb))
-		a1 := xaObjWasmCall(nth(0, xaBeWasmFnInfo("rt_wasm_fma", alTail(rc))), alHead(rc))
-		a2 := xaObjWasmSimdLane(
-			func() any { if alTruthy(f32p) { return 32 }; return 34 }(),
-			k,
-			func() any { if alTruthy(f32p) { return alCons(182, a1) }; return a1 }(),
-		)
-		return xaBeWasmVfmaLanes(args, ety, alWrap((k + 1)), n, fx, alTail(rc), a2)
-	}
-}
-
-// Lower v.fma a b c (a*b + c): integer lanes as a wrapping multiply then add, float lanes fused per lane.
-func xaBeWasmEmitVfma(ins any, fx any, mc any, acc any) any {
-	args := xaAirInstArgs(ins)
-	d0 := xaAirVDstName(alHead(xaAirInstDsts(ins)))
-	vi := xaBeWasmVinfo(xaBeWasmVopTy(nth(0, args), fx))
-	ety := nth(0, vi)
-	r := func() any {
-		if alTruthy(xaBeWasmVflP(ety)) {
-			r0 := xaBeWasmOp(nth(0, args), 123, nil, fx, mc, acc)
-			return xaBeWasmVfmaLanes(args, ety, 0, nth(1, vi), fx, alTail(r0), alHead(r0))
-		} else {
-			r0 := func() any { if alEqual(ety, "i8") { return xaBeWasmEmitVI8mul(nth(0, args), nth(1, args), fx, mc, acc) }; return xaBeWasmVpush2(nth(0, args), nth(1, args), xaBeWasmVbinCode("v.mul", ety), fx, mc, acc) }()
-			r1 := xaBeWasmOp(nth(2, args), 123, nil, fx, alTail(r0), alHead(r0))
-			return alCons(xaObjWasmSimd(xaBeWasmVbinCode("v.add", ety), alHead(r1)), alTail(r1))
-		}
-	}()
-	return alCons(xaBeWasmSet(d0, 123, fx, alHead(r)), alTail(r))
-}
-
 // Prepend n lanes of the eb-byte little-endian two's-complement image of integer v (v128.const immediate bytes).
 func xaBeWasmVconstRep(v any, eb any, n any, acc any) any {
 	if (n <= 0) {
@@ -5074,13 +5013,16 @@ func xaBeWasmSimdOpP(op any) any {
 		alEqual(op, "v.cmpeq") ||
 		alEqual(op, "v.cmpgt") ||
 		alEqual(op, "v.fma") ||
+		alEqual(op, "v.sdot") ||
 		alEqual(op, "v.broadcast") ||
 		alEqual(op, "v.extract") ||
 		alEqual(op, "v.movemask") ||
 		alEqual(op, "v.widen") ||
 		alEqual(op, "v.reduce") ||
 		alEqual(op, "v.div") ||
-		alEqual(op, "v.sqrt"))
+		alEqual(op, "v.sqrt") ||
+		alEqual(op, "v.f16.widen") ||
+		alEqual(op, "v.f16.narrow"))
 }
 
 // Whether op is a v.* vector op (the fail-closed pre-scan width-checks every one of them).

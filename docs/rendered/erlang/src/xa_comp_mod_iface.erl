@@ -387,12 +387,14 @@ xa_compile_rt_xao_air_x64_fmt(Xao7P) ->
     RtPr = xa_air_rt_full_mod_and_lbl_map("x86-64"),
     RtMod = al_car(RtPr),
     RtFnLblMap = al_cdr(RtPr),
+    Fpre = xa_be_x64_fpx_preconds(RtMod),
+    ProofLabels = al_put(RtFnLblMap, 'xa-fpx-runtime-preconditions', Fpre),
     Cmod0 = xa_cmod_upd(xa_cmod_new(), ':objpfx', "_rt_"),
     RtDm = xa_be_x64_build_data_map_loop(xa_air_mod_data(RtMod), #{}),
     RtRes = xa_air_xao_x64_compile_par(
         xa_air_mod_funcs(RtMod),
         xa_air_mod_data(RtMod),
-        RtFnLblMap,
+        ProofLabels,
         RtDm,
         Cmod0,
         nil
@@ -431,7 +433,7 @@ end),
         RtCode,
         xa_air_m4b_collect_data_lbls(RtData0, xa_lbl_put("xa_bss_base", true, nil))
     ),
-    JitSyms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_from(RtFnLblMap), DefLbls, nil),
+    JitSyms = xa_air_rt_filter_defined_syms(xa_air_rt_jit_syms_x64(RtFnLblMap, Fpre), DefLbls, nil),
     RtData = xa_append_fast(xa_air_m4b_rt_data_opts(BcloRefs, JitSyms), ExtraC),
     Tres = case al_truthy(Xao7P) of
         true -> xa_xao_enc_text_bin(RtCode);

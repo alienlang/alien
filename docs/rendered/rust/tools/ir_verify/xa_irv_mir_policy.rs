@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 117 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 119 fns, 0 structs | 0 effectful]
 // Alien `int` is an exact integer; this Rust view spells it i128 (AlienInt): int arithmetic is checked and
 // panics past the i128 range, and an integer literal outside it is a compile error.
 pub type AlienInt = i128;
@@ -121,6 +121,16 @@ pub fn xav_rt_strict_unpriv_p(rt_tbls: Vec<Val>) -> bool {
 /// Construct `rt-tbls` with optional Tier B `--strict-unpriv` capability-free policy enabled (slot 5 = placeholder mir-nhr).
 pub fn xav_make_rt_tables_opts(strict_unpriv: bool) -> Vec<Val> {
     append(xav_make_rt_tables(), vec![HashMap::new(), strict_unpriv])
+}
+
+/// Construct `rt-tbls` for linked-image `--image` mode (slot 7 = t allows byte-grounded FMA/F16C MIR ops 215/216/225/226).
+pub fn xav_make_rt_tables_image() -> Vec<Val> {
+    append(xav_make_rt_tables(), vec![HashMap::new(), None, true])
+}
+
+/// Return true when `rt-tbls` carries the linked-image byte-grounded CPU feature evidence flag (slot 7).
+pub fn xav_rt_image_fpx_p(rt_tbls: Vec<Val>) -> bool {
+    (!(xav_rt_tbl(rt_tbls, 7, None)).is_none())
 }
 
 /// Build the `xjtbl_* -> exact .data slot span` map from a function's 6th-element jump-table slot manifests.
@@ -548,7 +558,37 @@ fn xav_amir_rt_core_allow_p(lbl: String) -> bool {
                             (lbl == "rt_f64_both") ||
                             (
                                 (lbl == "rt_f64_box") ||
-                                ((lbl == "rt_f64_box_slow") || ((lbl == "rt_f64_to_str_raw") || (lbl == "rt_f64_unbox")))
+                                (
+                                    (lbl == "rt_f64_box_slow") ||
+                                    (
+                                        (lbl == "rt_f64_to_str_raw") ||
+                                        (
+                                            (lbl == "rt_f64_unbox") ||
+                                            (
+                                                (lbl == "rt_fma_soft_f64") ||
+                                                (
+                                                    (lbl == "rt_fma_soft_f32") ||
+                                                    (
+                                                        (lbl == "rt_fmsub_soft_f64") ||
+                                                        (
+                                                            (lbl == "rt_fmsub_soft_f32") ||
+                                                            (
+                                                                (lbl == "rt_fma_soft_v2f64") ||
+                                                                (
+                                                                    (lbl == "rt_fma_soft_v4f32") ||
+                                                                    (
+                                                                        (lbl == "rt_f16_to_f32") ||
+                                                                        ((lbl == "rt_f32_to_f16") || ((lbl == "rt_f16_widen_v") || (lbl == "rt_f16_narrow_v")))
+                                                                    )
+                                                                )
+                                                            )
+                                                        )
+                                                    )
+                                                )
+                                            )
+                                        )
+                                    )
+                                )
                             )
                         )
                     )
@@ -2084,7 +2124,16 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_freeze_const_globals") ||
         (tgt == "rt_gc_entry") ||
         (tgt == "rt_prim_oob") ||
-        (tgt == "rt_prim_oob_val")) {
+        (tgt == "rt_prim_oob_val") ||
+        (tgt == "rt_fma_soft_f64") ||
+        (tgt == "rt_fma_soft_f32") ||
+        (tgt == "rt_fmsub_soft_f64") ||
+        (tgt == "rt_fmsub_soft_f32") ||
+        (tgt == "rt_fma_soft_v2f64") ||
+        (tgt == "rt_fma_soft_v4f32") ||
+        (tgt == "rt_f32_to_f16") ||
+        (tgt == "rt_f16_widen_v") ||
+        (tgt == "rt_f16_narrow_v")) {
         0
     } else if ((tgt == "rt_alloc") ||
         (tgt == "rt_alloc_slow") ||
@@ -2101,6 +2150,7 @@ fn xav_amir_rt_arity(tgt: String) -> i64 {
         (tgt == "rt_val_to_i64") ||
         (tgt == "rt_val_to_raw_i64") ||
         (tgt == "rt_neg") ||
+        (tgt == "rt_f16_to_f32") ||
         (tgt == "rt_fbip_reverse") ||
         (tgt == "rt_sb_longjmp") ||
         (tgt == "rt_aead_hw_probe") ||

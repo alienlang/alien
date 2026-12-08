@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 155 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_inst_bounds/7, xav_amir_check_bounds_loop/7, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
+-export([xav_mir_dump_root_info/1, xav_mir_ev_elem_p/1, xav_mir_dump_strip_ev/1, xav_mir_dump_strip_ev_fns/1, xav_mir_dump_ev_err/2, xav_mir_dump_root_of/2, xav_mir_dump_len_ok_p/2, xav_mir_dump_form_ev_err/2, xav_amir_check_inst_bounds/8, xav_amir_check_bounds_loop/8, xav_amir_rw_masks/1, xav_amir_mem_info/1, xav_amir_mk_st/14, xav_cd_pack/3, xav_cd_join/2, xav_amir_entry_st/0, xav_amir_hdr_has_p/2, xav_amir_fx_has_p/2, xav_amir_untag_has_p/2, xav_amir_dec_has_p/2, xav_amir_fx_cand_p/3, xav_amir_dec_prod_p/5, xav_amir_step_dec/5, xav_amir_pack_aux/3, xav_amir_tag_ptr_base_p/4, xav_amir_step_aux/5, xav_amir_fx_slot_load/6, xav_amir_cs_saved_bit/1, xav_amir_cs_dirty_bit/1, xav_amir_nhr_exp_off/2, xav_amir_nhr_saved_p/2, xav_amir_nhr_dirty_p/1, xav_amir_nhr_reg_dirty_p/2, xav_amir_nhr_reg_partial_p/2, xav_amir_nhr_unsaved_decl_p/1, xav_amir_rt_nhr_safe_p/2, xav_amir_ipra_noreturn_p/1, xav_amir_nhr_fatal_trap_p/1, xav_amir_jtbl_meta_local_p/3, xav_amir_compute_nhr_set/3, xav_amir_dump_no_tc_p/1, xav_amir_nhr_teardown_fpm/1, xav_amir_is_gc_slot_p/4, xav_amir_taint_gc_range/4, xav_amir_taint_store_range/3, xav_amir_rslots_has_gc_loop/5, xav_amir_rslots_has_gc_p/4, xav_amir_soffs_get/2, xav_amir_soffs_put/3, xav_amir_soffs_del/2, xav_amir_soffs_count/1, xav_amir_soffs_overlap_p/3, xav_amir_soffs_r1213_overlap_p/3, xav_amir_soffs_popped_p/2, xav_amir_soffs_eq_p/2, xav_amir_st_eq_p/2, xav_amir_st_merge/4, xav_amir_uninit_below_window/5, xav_amir_uninit_gc_read_p/4, xav_amir_rslots_bad_loop/6, xav_amir_rslots_bad_p/5, xav_amir_count_store/4, xav_tc_value_off_p/1, xav_amir_raw_load_p/4, xav_rt_fx_ret_p/1, xav_amir_load_dst/1, xav_amir_update_vkind/17, xav_amir_escape_src/1, xav_amir_escape_allowed_p/4, xav_amir_escape_err/4, xav_amir_tc_escape_err/2, xav_tc_writable_p/3, xav_amir_tc_write_err/6, xav_amir_cslot_write_err/5, xav_amir_cslot_install_err/1, xav_amir_cslot_fill_step/5, xav_amir_cstack_step/3, xav_amir_hlbl_p/3, xav_amir_gs_store_err/1, xav_amir_implicit_mem_err/2, xav_amir_tcb_mv_write_p/4, xav_amir_pair_fpm/3, xav_fpm_call_clobber/3, xav_amir_deliver_ok_p/2, xav_amir_deliver_err/2, xav_amir_setcc_zext_p/2, xav_amir_bsx_cmove_p/2, xav_amir_handler_st/3, xav_amir_throw_edge/8, xav_amir_handler_dlv_cfi/4, xav_amir_root_word_store_err/4]).
 
 %% `(arch version)` of a MIR dump root: the `-v1` roots `xa-air-mir-dump` / `xa-air-a64-mir-dump` and their versioned
 %% `-v2` successors (whose entries carry a mandatory 7th evidence element), nil for any other head.
@@ -90,13 +90,15 @@ xav_mir_dump_root_of(Form, Arch) ->
         false -> nil
     end.
 
-%% True when dump form `form` with root info `ri` (xav-mir-dump-root-info) has a legal element count: 5, or 6 for a
-%% `-v2` root (the trailing `(rt-air-v1 ...)` section of xa-dump-air-mir-sexp-core).
+%% Constrain the root to five elements, except for the x86-64 v2 linked-image extension. Readers must bind it or reject.
 % -spec xav_mir_dump_len_ok_p(any(), any()) -> boolean().
 xav_mir_dump_len_ok_p(Ri, Form) ->
     N = xav_list_len(Form),
     ((N =:= 5) orelse
-        ((is_list(Ri) andalso Ri =/= []) andalso (al_nth(1, Ri) =:= 2) andalso (N =:= 6))).
+        ((is_list(Ri) andalso Ri =/= []) andalso
+            (al_car(Ri) =:= "x64") andalso
+            (al_nth(1, Ri) =:= 2) andalso
+            (N =:= 6))).
 
 %% `-v2` evidence diagnostic (xav-mir-dump-ev-err) of a dump form whose root names `arch`, or nil.
 % -spec xav_mir_dump_form_ev_err(any(), string()) -> string() | nil.
@@ -243,10 +245,14 @@ xav_amir_rrip_raw_lbl_p(Lbl, CodeLbls) ->
                     case (Lbl =:= "rt_has_avx2_fma") of
                         AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
                         _ ->
-                            case (Lbl =:= "rt_has_fsgsbase") of
+                            case (Lbl =:= "rt_has_f16c") of
                                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                                 _ ->
-                                    xav_str_starts_with_p(Lbl, "xpc_")
+                                    case (Lbl =:= "rt_has_fsgsbase") of
+                                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                        _ ->
+                                            xav_str_starts_with_p(Lbl, "xpc_")
+                                    end
                             end
                     end;
                 false -> nil
@@ -753,8 +759,8 @@ xav_amir_rt_data_lbl_p(Lbl) ->
 %% minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
 %% SSE SIB movsd/movss 196/197, SIB vector moves 210/211; rejects Win64
 %% probe 182); label ops route to `xav-amir-check-inst-labels`.
-% -spec xav_amir_check_inst_bounds(any(), string(), integer(), #{string() => V}, xai_str_set(), xai_str_set(), boolean()) -> any().
-xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP) ->
+% -spec xav_amir_check_inst_bounds(any(), string(), integer(), #{string() => V}, xai_str_set(), xai_str_set(), boolean(), boolean()) -> any().
+xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, AllowFpx) ->
     case (not (is_list(Ins) andalso Ins =/= [])) of
         true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR instruction is not a list");
         false ->
@@ -762,12 +768,12 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
             Alen = xav_list_len(Ins),
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 214) orelse
+                (Op > 226) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse
                 (Op =:= 182)) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..214: " ++ al_str(Op));
+                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": MIR opcode out of range 0..226: " ++ al_str(Op));
                 false ->
                     case Op of
                         AlCase_1 when AlCase_1 =:= 0; AlCase_1 =:= 5; AlCase_1 =:= 6; AlCase_1 =:= 7; AlCase_1 =:= 8; AlCase_1 =:= 9; AlCase_1 =:= 15; AlCase_1 =:= 16; AlCase_1 =:= 17; AlCase_1 =:= 47; AlCase_1 =:= 180 -> xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP, Op, Alen);
@@ -791,14 +797,23 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid vpmovsxdq-ym operand in op 171")
                         end;
-                        AlCase_4 when AlCase_4 =:= 172; AlCase_4 =:= 174; AlCase_4 =:= 175; AlCase_4 =:= 176; AlCase_4 =:= 212; AlCase_4 =:= 213 -> case ((Alen =:= 4) andalso
+                        AlCase_4 when AlCase_4 =:= 215; AlCase_4 =:= 216; AlCase_4 =:= 225; AlCase_4 =:= 226 -> case xav_check_fpx_inst(Ins, FnName, Idx, Op, Alen) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                case al_truthy(AllowFpx) of
+                                    true -> nil;
+                                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": numeric SIMD opcode requires byte-grounded CPU feature evidence")
+                                end
+                        end;
+                        AlCase_5 when AlCase_5 =:= 217; AlCase_5 =:= 218; AlCase_5 =:= 219; AlCase_5 =:= 220; AlCase_5 =:= 221; AlCase_5 =:= 222; AlCase_5 =:= 223; AlCase_5 =:= 224 -> xav_check_fpx_inst(Ins, FnName, Idx, Op, Alen);
+                        AlCase_6 when AlCase_6 =:= 172; AlCase_6 =:= 174; AlCase_6 =:= 175; AlCase_6 =:= 176; AlCase_6 =:= 212; AlCase_6 =:= 213 -> case ((Alen =:= 4) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i3(Ins)))) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid VEX yyy operand in op " ++ al_str(Op))
                         end;
-                        AlCase_5 when AlCase_5 =:= 40; AlCase_5 =:= 42; AlCase_5 =:= 44; AlCase_5 =:= 187; AlCase_5 =:= 120 -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso
+                        AlCase_7 when AlCase_7 =:= 40; AlCase_7 =:= 42; AlCase_7 =:= 44; AlCase_7 =:= 187; AlCase_7 =:= 120 -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i3(Ins))) andalso
@@ -809,7 +824,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                                 false -> nil
                             end
                         end;
-                        AlCase_6 when AlCase_6 =:= 196; AlCase_6 =:= 197 -> case (not ((Alen =:= 6) andalso
+                        AlCase_8 when AlCase_8 =:= 196; AlCase_8 =:= 197 -> case (not ((Alen =:= 6) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i3(Ins))) andalso
@@ -823,7 +838,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                                 false -> nil
                             end
                         end;
-                        AlCase_7 when AlCase_7 =:= 210; AlCase_7 =:= 211 -> case (not ((Alen =:= 7) andalso
+                        AlCase_9 when AlCase_9 =:= 210; AlCase_9 =:= 211 -> case (not ((Alen =:= 7) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i3(Ins))) andalso
@@ -843,7 +858,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                                 false -> nil
                             end
                         end;
-                        AlCase_8 when AlCase_8 =:= 41; AlCase_8 =:= 43; AlCase_8 =:= 45; AlCase_8 =:= 188 -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso
+                        AlCase_10 when AlCase_10 =:= 41; AlCase_10 =:= 43; AlCase_10 =:= 45; AlCase_10 =:= 188 -> case (not (((Alen =:= 4) orelse (Alen =:= 5)) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i3(Ins))) andalso
@@ -920,13 +935,13 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid movdqu-mx operand in op 151")
                         end;
-                        AlCase_9 when AlCase_9 =:= 152; AlCase_9 =:= 153; AlCase_9 =:= 154; AlCase_9 =:= 156; AlCase_9 =:= 158; AlCase_9 =:= 159; AlCase_9 =:= 160; AlCase_9 =:= 179; AlCase_9 =:= 181; AlCase_9 =:= 184; AlCase_9 =:= 185; AlCase_9 =:= 192; AlCase_9 =:= 193; AlCase_9 =:= 194; AlCase_9 =:= 195; AlCase_9 =:= 198; AlCase_9 =:= 199; AlCase_9 =:= 200; AlCase_9 =:= 201; AlCase_9 =:= 202; AlCase_9 =:= 203; AlCase_9 =:= 204; AlCase_9 =:= 205; AlCase_9 =:= 206; AlCase_9 =:= 208; AlCase_9 =:= 209 -> case ((Alen =:= 3) andalso
+                        AlCase_11 when AlCase_11 =:= 152; AlCase_11 =:= 153; AlCase_11 =:= 154; AlCase_11 =:= 156; AlCase_11 =:= 158; AlCase_11 =:= 159; AlCase_11 =:= 160; AlCase_11 =:= 179; AlCase_11 =:= 181; AlCase_11 =:= 184; AlCase_11 =:= 185; AlCase_11 =:= 192; AlCase_11 =:= 193; AlCase_11 =:= 194; AlCase_11 =:= 195; AlCase_11 =:= 198; AlCase_11 =:= 199; AlCase_11 =:= 200; AlCase_11 =:= 201; AlCase_11 =:= 202; AlCase_11 =:= 203; AlCase_11 =:= 204; AlCase_11 =:= 205; AlCase_11 =:= 206; AlCase_11 =:= 208; AlCase_11 =:= 209 -> case ((Alen =:= 3) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins)))) of
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SHA-NI reg-reg operand in op " ++ al_str(Op))
                         end;
-                        AlCase_10 when AlCase_10 =:= 155; AlCase_10 =:= 157 -> case ((Alen =:= 4) andalso
+                        AlCase_12 when AlCase_12 =:= 155; AlCase_12 =:= 157 -> case ((Alen =:= 4) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(fixnump(xav_i3(Ins))) andalso
@@ -935,7 +950,7 @@ xav_amir_check_inst_bounds(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
                             true -> nil;
                             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid SSE/SSSE3 xxi imm8 operand in op " ++ al_str(Op))
                         end;
-                        AlCase_11 when AlCase_11 =:= 161; AlCase_11 =:= 162 -> case ((Alen =:= 4) andalso
+                        AlCase_13 when AlCase_13 =:= 161; AlCase_13 =:= 162 -> case ((Alen =:= 4) andalso
                             al_truthy(xav_reg_ok_p(xav_i1(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i2(Ins))) andalso
                             al_truthy(xav_reg_ok_p(xav_i3(Ins)))) of
@@ -1142,12 +1157,21 @@ xav_amir_check_inst_labels(Ins, FnName, Idx, LocalLbls, FnEntries, CodeLbls, Str
     end.
 
 %% Validate register indices, immediates, and jump/call targets for every lowered x86-64 MIR instruction in a function.
-% -spec xav_amir_check_bounds_loop(list(), integer(), string(), #{string() => V}, xai_str_set(), xai_str_set(), boolean()) -> any().
-xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries, CodeLbls, StrictP) ->
+% -spec xav_amir_check_bounds_loop(list(), integer(), string(), #{string() => V}, xai_str_set(), xai_str_set(), boolean(), boolean()) -> any().
+xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries, CodeLbls, StrictP, AllowFpx) ->
     case (Insts =:= nil orelse Insts =:= []) of
         true -> nil;
         false ->
-            E = xav_amir_check_inst_bounds(al_car(Insts), FnName, Idx, LocalLbls, FnEntries, CodeLbls, StrictP),
+            E = xav_amir_check_inst_bounds(
+                al_car(Insts),
+                FnName,
+                Idx,
+                LocalLbls,
+                FnEntries,
+                CodeLbls,
+                StrictP,
+                AllowFpx
+            ),
             case (not (E =:= nil orelse E =:= [])) of
                 true -> E;
                 false ->
@@ -1158,7 +1182,8 @@ xav_amir_check_bounds_loop(Insts, Idx, FnName, LocalLbls, FnEntries, CodeLbls, S
                         LocalLbls,
                         FnEntries,
                         CodeLbls,
-                        StrictP
+                        StrictP,
+                        AllowFpx
                     )
             end
     end.
@@ -1995,7 +2020,7 @@ xav_amir_nhr_scan_insts(Insts, Idx, BlkStart, Imap, L2b, StrictNoalloc, AllowR12
             end,
             case ((not is_number(Op)) orelse
                 (Op < 0) orelse
-                (Op > 214) orelse
+                (Op > 226) orelse
                 (Op =:= 146) orelse
                 (Op =:= 147) orelse
                 (Op =:= 149) orelse

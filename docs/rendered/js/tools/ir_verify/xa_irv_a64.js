@@ -219,6 +219,10 @@ function xavA64PrivOpP(op) {
 /** @returns {boolean} */
 function xavA64VArrP(op, arr) {
   switch (op) {
+    case sym("v-fmls"):
+    {
+      return (al_eq(arr, sym("s4")) || al_eq(arr, sym("d2")));
+    }
     case sym("v-fadd"):
     case sym("v-fsub"):
     case sym("v-fmul"):
@@ -451,6 +455,8 @@ function xavA64ChkInstG1(ins, fnName, idx, op) {
     case sym("fmov-xs"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("ldar-x"):
@@ -530,6 +536,11 @@ function xavA64ChkInstG1(ins, fnName, idx, op) {
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
     case sym("v-sha256su1"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
     case sym("casal-x"):
     case sym("casal-w"):
     case sym("casal-h"):
@@ -1067,6 +1078,7 @@ function xavA64ChkInstG2(ins, fnName, idx, op, n) {
     case sym("v-fmul"):
     case sym("v-fdiv"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -1102,11 +1114,16 @@ function xavA64ChkInstG2(ins, fnName, idx, op, n) {
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("v-sxtl"):
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
     case sym("v-rev32"):
     case sym("v-sha256su0"):
+    case sym("v-saddlp-s4"):
     {
       if (((n === 3n) && al_truthy(xavA64Reg31P(xavI1(ins))) && al_truthy(xavA64Reg31P(xavI2(ins))))) {
         return "";
@@ -1604,6 +1621,8 @@ function xavA64GprWriteMask(ins) {
     case sym("fmov-sx"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-add"):
@@ -1620,6 +1639,7 @@ function xavA64GprWriteMask(ins) {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -1643,6 +1663,16 @@ function xavA64GprWriteMask(ins) {
     case sym("v-dup-d"):
     case sym("v-movi0"):
     case sym("fmov-di"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -1868,6 +1898,8 @@ function xavA64GprValReadMask(ins) {
     case sym("fmov-xs"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-add"):
@@ -1884,6 +1916,7 @@ function xavA64GprValReadMask(ins) {
     case sym("v-fdiv"):
     case sym("v-fsqrt"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -1906,6 +1939,12 @@ function xavA64GprValReadMask(ins) {
     case sym("v-dup-d"):
     case sym("v-movi0"):
     case sym("fmov-di"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     case sym("v-umov-b"):
     case sym("v-umov-h"):
     case sym("v-umov-s"):
@@ -1913,6 +1952,10 @@ function xavA64GprValReadMask(ins) {
     case sym("v-smov-b"):
     case sym("v-smov-h"):
     case sym("v-smov-s"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
     case sym("v-rev32"):
     case sym("v-sha256h"):
     case sym("v-sha256h2"):
@@ -3510,6 +3553,8 @@ function xavA64FpDestMask(ins) {
     case sym("fmov-sx"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("fadd-d"):
@@ -3549,6 +3594,16 @@ function xavA64FpDestMask(ins) {
     case sym("v-dup-d"):
     case sym("v-movi0"):
     case sym("fmov-di"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
+    case sym("v-fcvtn2-h"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
+    case sym("v-saddlp-s4"):
     {
       return xavA64Vbit(xavI1(ins));
     }
@@ -3569,6 +3624,7 @@ function xavA64FpDestMask(ins) {
     case sym("v-fsub"):
     case sym("v-fmul"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-fcmeq"):
     case sym("v-fcmgt"):
     case sym("v-orr"):
@@ -3605,8 +3661,8 @@ function xavA64FpCsWmask(ins) {
 }
 
 /**
- * Return the bitmask of FP/SIMD source registers of an FP/SIMD compute op or FP-to-GPR move `ins` (accumulating NEON
- * and SHA ops also read their destination); 0 for loads, stores, GPR-to-FP moves and immediates.
+ * Return the bitmask of FP/SIMD source registers of an FP/SIMD compute op or FP-to-GPR move `ins` (accumulating,
+ * SHA and high-half-inserting `v-fcvtn2-h` ops also read their destination); 0 for loads/stores, GPR-to-FP moves, immediates.
  */
 // local
 /** @param {readonly unknown[]} ins @returns {bigint} */
@@ -3618,11 +3674,16 @@ function xavA64FpSrcMask(ins) {
     case sym("fmov-ss"):
     case sym("fcvt-ds"):
     case sym("fcvt-sd"):
+    case sym("fcvt-sh"):
+    case sym("fcvt-hs"):
     case sym("cnt-8b"):
     case sym("addv-8b"):
     case sym("v-mov"):
     case sym("v-fcvtl"):
     case sym("v-fcvtl2"):
+    case sym("v-fcvtl-h"):
+    case sym("v-fcvtl2-h"):
+    case sym("v-fcvtn-h"):
     case sym("v-sxtl"):
     case sym("v-addp-d"):
     case sym("v-faddp-d"):
@@ -3639,6 +3700,7 @@ function xavA64FpSrcMask(ins) {
     case sym("v-smov-b"):
     case sym("v-smov-h"):
     case sym("v-smov-s"):
+    case sym("v-saddlp-s4"):
     {
       return xavA64Vbit(xavI2(ins));
     }
@@ -3651,6 +3713,11 @@ function xavA64FpSrcMask(ins) {
     case sym("fmul-s"):
     case sym("fdiv-s"):
     case sym("fcsel-d"):
+    case sym("v-smull-h8"):
+    case sym("v-smull2-h8"):
+    case sym("v-smull-s4"):
+    case sym("v-smull2-s4"):
+    case sym("v-addp-s4"):
     {
       return (xavA64Vbit(xavI2(ins)) | xavA64Vbit(xavI3(ins)));
     }
@@ -3661,6 +3728,7 @@ function xavA64FpSrcMask(ins) {
       return (xavA64Vbit(xavI1(ins)) | (xavA64Vbit(xavI2(ins)) | xavA64Vbit(xavI3(ins))));
     }
     case sym("v-sha256su0"):
+    case sym("v-fcvtn2-h"):
     {
       return (xavA64Vbit(xavI1(ins)) | xavA64Vbit(xavI2(ins)));
     }
@@ -3699,6 +3767,7 @@ function xavA64FpSrcMask(ins) {
     }
     case sym("v-mla"):
     case sym("v-fmla"):
+    case sym("v-fmls"):
     case sym("v-bsl"):
     {
       return (xavA64Vbit(xavI2(ins)) | (xavA64Vbit(xavI3(ins)) | xavA64Vbit(xavI4(ins))));

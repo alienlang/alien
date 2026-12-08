@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 33 fns, 0 structs | 16 effectful]
+// [Alien pure view (go) | 34 fns, 0 structs | 17 effectful]
 // effects: sys-exec=1
 package alien
 
@@ -221,7 +221,7 @@ func xavPrintHelp() any {
 	print("  --jobs <N>          Parallel worker threads for --self-test (1..16, default: 8)")
 	print("  --compiler <path>   Compiler binary (default: next to this executable)")
 	print("  --legacy-dump       Accept historical -v1 MIR dump roots (reserved; no gate passes it)")
-	print("  --image <exe>       Linked executable bound to an x86-64 -v2 dump (reserved for the W13-D fpre check)")
+	print("  --image <exe>       Verify linked x86-64 ELF against --air-file <dump> (rt-air-v1) or inspect layout with --x64-edge-table")
 	print("  --x64-edge-table    Print the x86-64 lowering edge table and check that every row is well formed")
 	print("  --verbose, -v       Print per-target verification details")
 	print("  --help, -h          Show this help message")
@@ -951,10 +951,13 @@ func xavRunX64EdgeTableMode(cfg XaiCfgMap, t0 any) int64 {
 	rows := xavX64LowerEdges()
 	err0 := xavX64LowerEdgesErr(rows)
 	img := alGet(cfg, "image")
+	uerr := func() any { if (alEqual(err0, "") && (img == nil)) { return xavFpreDecoderUnitTests() }; return "" }()
 	lay := func() any { if ((img == nil) || (!alTruthy(xavFileExistsP(img)))) { return nil }; return xavElfImageLayout(readFile(img)) }()
 	err := func() any {
 		if (!(alEqual(err0, ""))) {
 			return err0
+		} else if (!(alEqual(uerr, ""))) {
+			return uerr
 		} else if ((!(img == nil)) && ((lay == nil) || (alAt(lay, 0) == 0))) {
 			return alCat("unsupported linked image layout: ", img)
 		} else {
@@ -994,6 +997,37 @@ func xavRunX64EdgeTableMode(cfg XaiCfgMap, t0 any) int64 {
 	)
 }
 
+// `--air-file <dump> --image <exe>`: verify a linked x86-64 ELF against its `(rt-air-v1 ...)` MIR dump.
+// local
+// !caps: (!io !fs !exec !try)
+func xavRunImageMode(cfg XaiCfgMap, t0 any) int64 {
+	img := alGet(cfg, "image")
+	ap := alGet(cfg, "air-file")
+	comp := alGet(cfg, "compiler")
+	if (ap == nil) {
+		return xavErr("--image requires --air-file <dump> or --x64-edge-table")
+	} else if (!alTruthy(xavFileExistsP(img))) {
+		return xavErr(alCat("ELF image not found: ", img))
+	} else if (!alTruthy(xavFileExistsP(ap))) {
+		return xavErr(alCat("MIR dump not found: ", ap))
+	} else if (!alTruthy(xavExecutableP(comp))) {
+		return xavErr(alCat("encoder compiler not executable: ", comp))
+	} else {
+		td := xavMktempDir()
+		if (!alTruthy(alHead(td))) {
+			return xavErr(alTail(td))
+		} else {
+			err := xavFpreVerifyImageFiles(img, ap, comp, alTail(td))
+			return xavFinish(
+				alTail(td),
+				t0,
+				alEqual(err, ""),
+				func() any { if alEqual(err, "") { return alCat("linked image verified: ", img) }; return err }(),
+			)
+		}
+	}
+}
+
 // Exported CLI entrypoint dispatching dump, binary binding, source and self-test modes.
 // !caps: (!io !fs !exec !actors !try)
 func xaCliMain() any {
@@ -1005,10 +1039,17 @@ func xaCliMain() any {
 		cfg := xavFillDefaults(alTail(pres))
 		if alTruthy(alGet(cfg, "help")) {
 			return xavPrintHelp()
-		} else if alTruthy(alGet(cfg, "elf-mir")) {
-			return xavRunElfMirMode(cfg, t0)
+		} else if (alTruthy(alGet(cfg, "x64-edge-table")) &&
+			(alTruthy(alGet(cfg, "air-file")) ||
+				alTruthy(alGet(cfg, "elf-mir")) ||
+				alTruthy(alGet(cfg, "file")))) {
+			return xavErr("--x64-edge-table cannot verify a MIR dump or Alien source")
 		} else if alTruthy(alGet(cfg, "x64-edge-table")) {
 			return xavRunX64EdgeTableMode(cfg, t0)
+		} else if alTruthy(alGet(cfg, "image")) {
+			return xavRunImageMode(cfg, t0)
+		} else if alTruthy(alGet(cfg, "elf-mir")) {
+			return xavRunElfMirMode(cfg, t0)
 		} else if (!(alGet(cfg, "ct-leaf") == nil)) {
 			if (!(alTruthy(xavFileExistsP(alGet(cfg, "ct-leaf"))))) {
 				return xavErr(alCat("ELF file not found: ", alGet(cfg, "ct-leaf")))

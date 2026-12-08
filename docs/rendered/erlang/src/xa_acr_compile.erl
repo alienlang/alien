@@ -2063,7 +2063,7 @@ xa_acr_compile_x64_obj_td(Forms, Td, O2P, PreemptP, LibP, LibPfx, NurseryBytes) 
                     RtDm = xa_air_build_data_map_loop(RtModData, #{}),
                     Cmod0r = xa_air_preintern_data_loop(RtModData, Cmod0c),
                     Pswap = xa_obj_x64_android_pthread_swap(true, xa_air_mod_funcs(RtMod)),
-                    Rr = xa_obj_x64_compile_fns_td(al_car(Pswap), RtLblMap, RtDm, Cmod0r, RaTgt, Td1, nil),
+                    Rr = xa_obj_x64_compile_rt_td(al_car(Pswap), RtLblMap, RtDm, Cmod0r, RaTgt, Td1),
                     Cmod1 = al_car(Rr),
                     RtIrs = al_cdr(Rr),
                     OptDm = xa_air_build_data_map_loop(OptData, #{}),

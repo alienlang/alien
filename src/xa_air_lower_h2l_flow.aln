@@ -394,6 +394,7 @@
                        (xa-air-h2l-ffi-f64-dot-p cname args (nth 0 (car dsts)) valtbl)))
               t)
              ((not (null ca)) nil)
+             ((xa-air-h2l-fma-inline-p cname args orig-args kmap) t)
              ((and (not (null (xa-air-h2l-f64-bin-lop cname))) (fx= (xa-list-len args) 3)
                    (equal (xa-air-v-op-type (nth 1 args) valtbl) "val")
                    (equal (xa-air-v-op-type (nth 2 args) valtbl) "val"))
@@ -496,9 +497,11 @@
            (dsts (xa-air-inst-dsts ins))
            (orig-args (xa-air-inst-args ins))
            (args (xa-air-h2l-subst-ops orig-args subst))
-           (ckind (if (and (equal op "h.check") (xa-air-h2l-check-known-p (xa-air-v-op-arg1 (nth 0 args)) (nth 1 args) kmap))
-                    'skip
-                    (xa-air-h2l-is-f64-consumer-op-p op args dsts (xa-air-inst-attrs ins) valtbl)))
+           (ckind (cond
+                    ((and (equal op "h.check") (xa-air-h2l-check-known-p (xa-air-v-op-arg1 (nth 0 args)) (nth 1 args) kmap)) 'skip)
+                    ((and (equal op "call.rt") (pairp dsts) (null (xa-air-v-get-attr (xa-air-inst-attrs ins) "cap"))
+                          (xa-air-h2l-fma-inline-p (xa-air-v-callee-name args) args orig-args kmap)) 'fma)
+                    (t (xa-air-h2l-is-f64-consumer-op-p op args dsts (xa-air-inst-attrs ins) valtbl))))
            (nmb
              (cond
                ((eq ckind 'skip) must-box)
@@ -518,6 +521,7 @@
                 (let ((si (xa-air-h2l-f64v-sc-idx ckind)))
                   (xa-air-h2l-mark-f64-arg (nth si args) (nth si orig-args) b nil nil nil def-blk kmap pbox
                     (xa-air-h2l-mark-vars-stk (xa-air-h2l-f64v-sc-rest ckind orig-args) subst must-box))))
+               ((eq ckind 'fma) (xa-air-h2l-mark-fma-args (cdr args) (cdr orig-args) b def-blk kmap pbox must-box))
                ((eq ckind 'bin)
                 (let ((mb1 (xa-air-h2l-mark-f64-arg (nth 1 args) (nth 1 orig-args) b
                              (nth 2 args) (nth 2 orig-args) t def-blk kmap pbox must-box)))
@@ -2931,10 +2935,11 @@
          (st2 (if (pairp tt) (xa-air-h2l-emit-shared-trap-blks tt st1) st1))
          (raw-blks (xa-air-wproof-strip-raw (reverse (xa-air-h2l-st-fblks st2))))
          (bi (xa-air-l-build-blks-loop raw-blks 0 nil nil nil (map) nil 0 (map))))
-    (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-wproof-strip-ps fparams) (xa-air-fn-rets fn)
-      (xa-air-fn-effects fn) (xa-air-fn-caps fn)
-      (xa-air-list-to-vec (nth 0 bi))
-      (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-fn-attrs fn))))
+    (xa-air-h2l-contract-fn
+      (xa-air-mk-fn (xa-air-fn-name fn) (xa-air-wproof-strip-ps fparams) (xa-air-fn-rets fn)
+        (xa-air-fn-effects fn) (xa-air-fn-caps fn)
+        (xa-air-list-to-vec (nth 0 bi))
+        (nth 1 bi) (nth 2 bi) (nth 3 bi) (xa-air-fn-attrs fn)))))
 
 ;; Legalize a standalone AIR-H function into AIR-L with an empty module data-kind map.
 (def xa-air-h2l-fn (fn)

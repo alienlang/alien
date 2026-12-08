@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 137 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 143 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -795,6 +795,10 @@ function xaAirRtBcloTableB(m1: unknown): unknown {
     ["i64_popcnt", 1n],
     ["i64_ctz", 1n],
     ["i64_clz", 1n],
+    ["f64_fma", 3n],
+    ["f32_fma", 3n],
+    ["f16_bits_to_f32", 1n],
+    ["f32_to_f16_bits", 1n],
     ["vecx_append", 2n],
     ["vecx_push", 2n],
     ["vecx_sub", 3n],
@@ -1084,6 +1088,56 @@ export function xaAirRtShakeAddCloRef(cname: unknown, acc: unknown): unknown {
   }
 }
 
+/**
+ * Select the exact software fallback by opcode, floating-point lane type and lane count.
+ * Scalar operations use one lane; integer vectors and preconditioned 32-byte FMA need no helper.
+ */
+export function xaAirFpxSoftHelper(op: unknown, lane: unknown, lanes: unknown): unknown {
+  if (al_equal(op, "l.f16.widen")) {
+    return "rt_f16_to_f32";
+  } else if (al_equal(op, "l.f16.narrow")) {
+    return "rt_f32_to_f16";
+  } else if (al_equal(op, "v.f16.widen")) {
+    return "rt_f16_widen_v";
+  } else if (al_equal(op, "v.f16.narrow")) {
+    return "rt_f16_narrow_v";
+  } else if (al_equal(op, "l.fma")) {
+    if (al_equal(lane, "f32")) {
+      return "rt_fma_soft_f32";
+    } else {
+      return "rt_fma_soft_f64";
+    }
+  } else if (al_equal(op, "l.fmsub")) {
+    if (al_equal(lane, "f32")) {
+      return "rt_fmsub_soft_f32";
+    } else {
+      return "rt_fmsub_soft_f64";
+    }
+  } else if (al_equal(op, "v.fma")) {
+    if (al_equal(lane, "f32")) {
+      if (al_equal(lanes, 4n)) {
+        return "rt_fma_soft_v4f32";
+      } else if (al_equal(lanes, 8n)) {
+        return null;
+      } else {
+        return "rt_fma_soft_f32";
+      }
+    } else if (al_equal(lane, "f64")) {
+      if (al_equal(lanes, 2n)) {
+        return "rt_fma_soft_v2f64";
+      } else if (al_equal(lanes, 4n)) {
+        return null;
+      } else {
+        return "rt_fma_soft_f64";
+      }
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
 /** Extracts all direct and implicit runtime routine dependencies from one lowered AIR instruction for tree shaking. */
 export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
   const op0 = xaAirInstOp(ins);
@@ -1139,6 +1193,29 @@ export function xaAirRtShakeFnRefsInst(ins: unknown, acc: unknown): unknown {
     al_equal(op, "l.srem") ||
     al_equal(op, "l.urem"))) {
     return cons("rt_div_zero", acc);
+  } else if (al_truthy(xaStrIn(
+    op,
+    "l.fma",
+    "l.fmsub",
+    "v.fma",
+    "l.f16.widen",
+    "l.f16.narrow",
+    "v.f16.widen",
+    "v.f16.narrow"
+  ))) {
+    const ty = nth(1n, head(xaAirInstDsts(ins)));
+    const lane = (pairp(ty) ? al_str(nth(1n, ty)) : ty);
+    const lanes = (pairp(ty) ? nth(2n, ty) : 1n);
+    const rt = xaAirFpxSoftHelper(op, lane, lanes);
+    if (al_equal(op, "v.f16.widen")) {
+      return cons(rt, cons("rt_f16_to_f32", acc));
+    } else if (al_equal(op, "v.f16.narrow")) {
+      return cons(rt, cons("rt_f32_to_f16", acc));
+    } else if (al_truthy(rt)) {
+      return cons(rt, acc);
+    } else {
+      return acc;
+    }
   } else {
     return acc;
   }
@@ -1351,6 +1428,18 @@ export function xaAirRtRawPushLetInits(bs: unknown, stk: unknown): unknown {
   }
 }
 
+/** Include calls introduced after Alien-S lowering in the raw runtime and template reachability graphs. */
+// local
+function xaAirRtRawFpxRefs(hd: unknown, target: unknown, acc: unknown): unknown {
+  const refs = (al_equal(hd, "fma") ? ["rt_fma_soft_f64"] : (al_equal(hd, "f32-fma") ? ["rt_fma_soft_f32"] : (al_equal(hd, "fmsub") ? ["rt_fmsub_soft_f64"] : (al_equal(hd, "f32-fmsub") ? ["rt_fmsub_soft_f32"] : (al_equal(hd, "f16-widen") ? ["rt_f16_to_f32"] : (al_equal(hd, "f16-narrow") ? ["rt_f32_to_f16"] : (al_equal(hd, "vfma") ? ["rt_fma_soft_v2f64", "rt_fma_soft_v4f32"] : null)))))));
+  const chain = (al_truthy(refs) ? xaAirRtTargetChain(target) : null);
+  if ((al_truthy(xaAirRtInListP("x86-64", chain)) || al_truthy(xaAirRtInListP("wasm32", chain)))) {
+    return xaRevPrepend(refs, acc);
+  } else {
+    return acc;
+  }
+}
+
 /** Scans an unlowered Alien-S v2 routine body for callee, data, closure, div-zero, and trap dependencies. */
 export function xaAirRtRawScanBody(stk: unknown, target: unknown, bcloTbl: unknown, acc: unknown): unknown {
   if ((stk === null)) {
@@ -1371,45 +1460,46 @@ export function xaAirRtRawScanBody(stk: unknown, target: unknown, bcloTbl: unkno
       return xaAirRtRawScanBody(cons(head(form), cons(tail(form), rem)), target, bcloTbl, acc);
     } else {
       const hd = xaAirRtKwStr(head(form));
+      const acc_2 = xaAirRtRawFpxRefs(hd, target, acc);
       if (al_equal(hd, "impl")) {
         const branch = xaAirRtPickImpl(tail(form), target);
-        return xaAirRtRawScanBody(((branch === null) ? rem : xaAirRtRawPushList(branch, rem)), target, bcloTbl, acc);
+        return xaAirRtRawScanBody(((branch === null) ? rem : xaAirRtRawPushList(branch, rem)), target, bcloTbl, acc_2);
       } else if ((al_equal(hd, "let") || al_equal(hd, "let*"))) {
         const stk1 = xaAirRtRawPushList(tail(tail(form)), rem);
         const stk2 = xaAirRtRawPushLetInits(nth(1n, form), stk1);
-        return xaAirRtRawScanBody(stk2, target, bcloTbl, acc);
+        return xaAirRtRawScanBody(stk2, target, bcloTbl, acc_2);
       } else if (al_equal(hd, "let-mv")) {
         const stk1 = xaAirRtRawPushList(tail(tail(tail(form))), rem);
         const stk2 = cons(nth(2n, form), stk1);
-        return xaAirRtRawScanBody(stk2, target, bcloTbl, acc);
+        return xaAirRtRawScanBody(stk2, target, bcloTbl, acc_2);
       } else if ((al_equal(hd, "call") ||
         al_equal(hd, "call-void") ||
         al_equal(hd, "call-rt") ||
         al_equal(hd, "tailcall"))) {
         const nm = xaAirRtLblStr(nth(1n, form));
         const stk1 = xaAirRtRawPushList(tail(tail(form)), rem);
-        return xaAirRtRawScanBody(stk1, target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
+        return xaAirRtRawScanBody(stk1, target, bcloTbl, (stringp(nm) ? cons(nm, acc_2) : acc_2));
       } else if ((al_equal(hd, "call-ext") ||
         al_equal(hd, "call-ext-raw") ||
         al_equal(hd, "call-ext-void") ||
         al_equal(hd, "call-ext-raw-void"))) {
-        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(tail(form))), rem), target, bcloTbl, acc);
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(tail(form))), rem), target, bcloTbl, acc_2);
       } else if ((al_equal(hd, "call-ext-ty") || al_equal(hd, "call-ext-raw-ty"))) {
-        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(tail(tail(form)))), rem), target, bcloTbl, acc);
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(tail(tail(form)))), rem), target, bcloTbl, acc_2);
       } else if ((al_equal(hd, "sys") || al_equal(hd, "sys-void"))) {
         const stk1 = xaAirRtRawPushList(tail(tail(form)), rem);
         if (al_truthy(xaAirRtTargetPalSysP(target))) {
-          return xaAirRtRawScanBody(stk1, target, bcloTbl, cons(xaAirRtSysPalName(xaAirRtLblStr(nth(1n, form))), acc));
+          return xaAirRtRawScanBody(stk1, target, bcloTbl, cons(xaAirRtSysPalName(xaAirRtLblStr(nth(1n, form))), acc_2));
         } else {
-          return xaAirRtRawScanBody(stk1, target, bcloTbl, acc);
+          return xaAirRtRawScanBody(stk1, target, bcloTbl, acc_2);
         }
       } else if ((al_equal(hd, "sym-addr") || al_equal(hd, "data") || al_equal(hd, "sym"))) {
         const nm = xaAirRtLblStr(nth(1n, form));
-        return xaAirRtRawScanBody(rem, target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
+        return xaAirRtRawScanBody(rem, target, bcloTbl, (stringp(nm) ? cons(nm, acc_2) : acc_2));
       } else if ((al_equal(hd, "call-clo") || al_equal(hd, "tailcall-clo"))) {
-        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_call_clo", acc));
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_call_clo", acc_2));
       } else if ((al_equal(hd, "sdiv") || al_equal(hd, "udiv") || al_equal(hd, "srem") || al_equal(hd, "urem"))) {
-        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_div_zero", acc));
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, cons("rt_div_zero", acc_2));
       } else if ((al_equal(hd, "xa-s-byte-at") ||
         al_equal(hd, "xa-s-load-u64") ||
         al_equal(hd, "xa-s-byte-put") ||
@@ -1419,24 +1509,24 @@ export function xaAirRtRawScanBody(stk: unknown, target: unknown, bcloTbl: unkno
         al_equal(hd, "xa-s-atomic-store") ||
         al_equal(hd, "xa-s-atomic-cas") ||
         al_equal(hd, "xa-s-atomic-xadd"))) {
-        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, cons("rt_prim_oob", acc));
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, cons("rt_prim_oob", acc_2));
       } else if ((al_equal(hd, "xa-s-load-w") || al_equal(hd, "xa-s-put-w"))) {
         const mode = xaAirRtKwStr(nth(3n, form));
         const w = nth(1n, form);
         const argsRem = tail(tail(tail(tail(form))));
         return xaAirRtRawScanBody(xaAirRtRawPushList(argsRem, rem), target, bcloTbl, (
           (al_equal(mode, "none") && (al_equal(hd, "xa-s-load-w") || (w === 8n)))
-            ? acc
-            : cons("rt_prim_oob", acc)
+            ? acc_2
+            : cons("rt_prim_oob", acc_2)
         ));
       } else if ((al_equal(hd, "xa-s-call-leaf") || al_equal(hd, "xa-s-call-leaf-sync"))) {
         const nm = xaAirRtLblStr(nth(1n, form));
-        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, (stringp(nm) ? cons(nm, acc) : acc));
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(tail(form)), rem), target, bcloTbl, (stringp(nm) ? cons(nm, acc_2) : acc_2));
       } else if (al_equal(hd, "trap")) {
         const kind = xaAirRtKwStr(nth(1n, form));
-        return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc));
+        return xaAirRtRawScanBody(rem, target, bcloTbl, cons((al_equal(kind, "user") ? "rt_b_error" : xaAirRtTrapLabel(kind)), acc_2));
       } else {
-        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, acc);
+        return xaAirRtRawScanBody(xaAirRtRawPushList(tail(form), rem), target, bcloTbl, acc_2);
       }
     }
   }
@@ -1872,6 +1962,30 @@ export function xaAirRtFullRawAndLblMapFor(target: unknown): unknown {
 /** Select the x86-64 SysV raw runtime for the template generator and stock x86-64 linker. */
 export function xaAirRtFullRawAndLblMap(): unknown {
   return xaAirRtFullRawAndLblMapFor("x86-64");
+}
+
+/** Analyze feature preconditions over the entire x86-64 runtime, never an individually compiled routine. */
+export function xaAirRtFpreTable(): unknown {
+  return xaBeX64FpxPreconds(head(xaAirRtFullModAndLblMap("x86-64")));
+}
+
+/** Give raw backend regression fixtures the same exact numeric leaves as the production runtime. */
+export function xaAirRtLinkFixture(user: unknown): unknown {
+  const rt = xaAirRtFullModAndLblMap("x86-64");
+  const fns = xaAirModFuncs(head(rt));
+  const maps = xaAirRtShakeBuildRtMaps(fns, new Map(), new Map(), null);
+  const roots = xaAirRtShakeScanModFns(xaAirModFuncs(user), null);
+  const live = xaAirRtShakeWorklist(roots, new Map(), nth(1n, maps), head(maps));
+  const kept = xaAirLFixEffectsOpts(xaAirRtShakeFilterFns(fns, live, null), true);
+  return cons(
+    xaAirMkMod(
+      xaAirModName(user),
+      xaAirModData(user),
+      xaAppendFast(xaAirModFuncs(user), kept),
+      xaAirModAttrs(user)
+    ),
+    tail(rt)
+  );
 }
 
 /** Builds a name -> t membership map over raw (routine ...) forms (stands in for lowered-function lookups). */
@@ -2455,6 +2569,7 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
     "rt_rl_stdin_poison",
     "rt_proc_tab",
     "rt_has_avx2_fma",
+    "rt_has_f16c",
     "rt_has_sha_ni",
     "rt_has_sse42",
     "rt_mmap_tab",
@@ -2467,6 +2582,22 @@ export function xaAirRtJitSymsFrom(lmap: unknown): unknown {
 /** Returns the full deduplicated JIT runtime symbol table derived from the full merged label map. */
 export function xaAirRtJitSyms(): unknown {
   return xaAirRtJitSymsFrom(xaAirRtFullFnLblMap());
+}
+
+/** Exclude closed-entry x64 routines from the JIT address table; only guarded runtime callers may reach them. */
+export function xaAirRtJitSymsX64(lmap: unknown, p: unknown): unknown {
+  return xaAirRtJitDropFpre(xaAirRtJitSymsFrom(lmap), p, null);
+}
+
+/** Preserve export ordering while omitting entries that depend on an incoming feature proof. */
+// local
+function xaAirRtJitDropFpre(names: unknown, p: unknown, rev: unknown): unknown {
+  if ((names === null)) {
+    return reverse(rev);
+  } else {
+    const nm = head(names);
+    return xaAirRtJitDropFpre(tail(names), p, (al_truthy(xaSbGetVal(nm, p)) ? rev : cons(nm, rev)));
+  }
 }
 
 /** Tests whether a symbol references any JIT or sandbox runtime entry point or closure. */

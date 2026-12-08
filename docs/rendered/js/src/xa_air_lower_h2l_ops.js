@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 112 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2055,6 +2055,126 @@ function xaAirH2lF64BinLop(rtn) {
   }
 }
 
+/** Find a contractible product used exactly once, counting edge arguments and terminators too. */
+function xaAirH2lContractMul(a, uses, fn) {
+  if ((al_eq(xaAirVOpTag(a), sym("var")) && al_equal((uses.get(nth(1n, a)) ?? null), 1n))) {
+    const site = xaAirOptLicmSite(nth(1n, a), xaAirFnValtbl(fn), xaAirFnBlocks(fn));
+    const ins = nth(1n, site);
+    if ((al_truthy(ins) && al_equal(al_str(xaAirInstOp(ins)), "l.fmul"))) {
+      return xaAirInstArgs(ins);
+    } else {
+      return null;
+    }
+  } else {
+    return null;
+  }
+}
+
+/** Replace only add or subtract of a single-use product. FMSUB is c - a*b, never a*b - c. */
+function xaAirH2lContractInst(ins, uses, fn) {
+  const op = al_str(xaAirInstOp(ins));
+  if ((al_equal(op, "l.fadd") || al_equal(op, "l.fsub"))) {
+    const as = xaAirInstArgs(ins);
+    const a = head(as);
+    const b = nth(1n, as);
+    const left = (al_equal(op, "l.fadd") ? xaAirH2lContractMul(a, uses, fn) : null);
+    const right = (al_truthy(left) ? null : xaAirH2lContractMul(b, uses, fn));
+    const mp = (al_truthy(left) ? left : right);
+    if (al_truthy(mp)) {
+      return xaAirMkInst(
+        xaAirInstDsts(ins),
+        (al_equal(op, "l.fadd") ? "l.fma" : "l.fmsub"),
+        [nth(0n, mp), nth(1n, mp), (al_truthy(left) ? b : a)],
+        xaAirInstFacts(ins),
+        xaAirInstSrc(ins),
+        xaAirInstAttrs(ins)
+      );
+    } else {
+      return ins;
+    }
+  } else {
+    return ins;
+  }
+}
+
+/** Rewrite arithmetic sites in one block using the original SSA graph and use counts. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirH2lContractInsts(is, i, n, uses, fn, acc) {
+  if ((i === n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    return xaAirH2lContractInsts(is, al_wrap((i + 1n)), n, uses, fn, cons(xaAirH2lContractInst(al_vec_ref(is, i), uses, fn), acc));
+  }
+}
+
+/** Keep CFG and block parameters unchanged while contracting arithmetic sites. */
+/** @param {bigint} i @param {bigint} n */
+function xaAirH2lContractBlks(bs, i, n, uses, fn, acc) {
+  if ((i === n)) {
+    return xaAirListToVec(reverse(acc));
+  } else {
+    const b = al_vec_ref(bs, i);
+    const is = xaAirBlkInsts(b);
+    return xaAirH2lContractBlks(bs, al_wrap((i + 1n)), n, uses, fn, cons(
+      xaAirMkBlk(
+        i,
+        xaAirBlkName(b),
+        xaAirBlkParams(b),
+        xaAirH2lContractInsts(is, 0n, al_len(is), uses, fn, null),
+        xaAirBlkTerm(b),
+        xaAirBlkAttrs(b)
+      ),
+      acc
+    ));
+  }
+}
+
+/** Contract before AIR-L optimization, so the scalar remainder and optimized vector lanes agree. */
+function xaAirH2lContractFn(fn) {
+  if (al_truthy(xaAirVHasAttrP(xaAirFnAttrs(fn), "fp-contract-fast"))) {
+    const bs = xaAirFnBlocks(fn);
+    const n = al_len(bs);
+    const uses = xaAirOptCountUsesBlks(bs, 0n, n, new Map());
+    return xaAirOptRebuildFnBi(fn, xaAirH2lContractBlks(bs, 0n, n, uses, fn, null), xaAirFnBlkidx(fn));
+  } else {
+    return fn;
+  }
+}
+
+/** A typed FMA call can inline without changing runtime coercions or type errors. */
+function xaAirH2lFmaInlineP(cname, args, orig, kmap) {
+  return (
+    (al_equal(cname, "rt_b_f64_fma") || al_equal(cname, "rt_b_f32_fma"))
+      ? ((xaListLen(args) === 4n) ? xaAirH2lFmaKnownP(tail(args), tail(orig), kmap) : null)
+      : null
+  );
+}
+
+/** Check both the original and substituted names for the f64 proofs used by the raw FMA path. */
+function xaAirH2lFmaKnownP(args, orig, kmap) {
+  return (
+    (args === null)
+      ? true
+      : (
+        al_truthy(al_or(
+          xaAirH2lOpIsKindP(head(orig), kmap, "f64"),
+          () => xaAirH2lOpIsKindP(head(args), kmap, "f64")
+        ))
+          ? xaAirH2lFmaKnownP(tail(args), tail(orig), kmap)
+          : null
+      )
+  );
+}
+
+/** Let each proven float input reach an inline FMA unboxed where its raw definition dominates. */
+function xaAirH2lMarkFmaArgs(args, orig, b, defBlk, kmap, pbox, mustBox) {
+  if ((args === null)) {
+    return mustBox;
+  } else {
+    return xaAirH2lMarkFmaArgs(tail(args), tail(orig), b, defBlk, kmap, pbox, xaAirH2lMarkF64Arg(head(args), head(orig), b, null, null, null, defBlk, kmap, pbox, mustBox));
+  }
+}
+
 /**
  * Map f64 comparison runtime builtin names (`rt_b_f64_{lt,gt,eq}`) to ordered `l.fcmp` predicates
  * (`olt`/`ogt`/`oeq`).
@@ -3108,13 +3228,90 @@ function xaAirH2lLowerRtSkipWs(origArgs, args, valtbl, blocks, st0, kmap, dst, a
   return xaAirH2lEmitSkipWs(a0, a1, ks, kf, dst, st0);
 }
 
+/** Unbox an explicit FP operation's operand, retaining the checked runtime conversion for unknown numeric values. */
+// local
+function xaAirH2lFpxArg(op, single, orig, kmap, st) {
+  const known = al_or(
+    xaAirH2lOpIsKindP(op, kmap, "f64"),
+    () => al_or(
+      xaAirH2lOpIsKindP(orig, kmap, "f64"),
+      () => al_bool((!(xaAirH2lLookupUnboxedF64(op, st) === null)))
+    )
+  );
+  const raw = (
+    al_truthy(known)
+      ? xaAirH2lUnboxF64Chk(op, true, null, xaAirH2lStSrc(st), st)
+      : xaAirH2lEmitFresh("f64", "call.rt", [[sym("imm-sym"), "rt_f64_unbox"], op], st)
+  );
+  if (al_truthy(single)) {
+    return xaAirH2lEmitFresh("f32", "l.cvt.f32.f64", [[sym("var"), head(raw)]], tail(raw));
+  } else {
+    return raw;
+  }
+}
+
+/** Emit one explicitly fused operation; binary32 rounds operands first and widens only the result for boxing. */
+// local
+function xaAirH2lFpxFma(single, args, orig, kmap, dst, facts, attrs, st) {
+  const a = xaAirH2lFpxArg(nth(1n, args), single, nth(1n, orig), kmap, st);
+  const b = xaAirH2lFpxArg(nth(2n, args), single, nth(2n, orig), kmap, tail(a));
+  const c = xaAirH2lFpxArg(nth(3n, args), single, nth(3n, orig), kmap, tail(b));
+  const f = xaAirH2lEmitFresh(
+    (al_truthy(single) ? "f32" : "f64"),
+    "l.fma",
+    [[sym("var"), head(a)], [sym("var"), head(b)], [sym("var"), head(c)]],
+    tail(c)
+  );
+  const r = (
+    al_truthy(single)
+      ? xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(f)]], tail(f))
+      : f
+  );
+  return tail(xaAirH2lBoxF64To(head(r), dst, facts, attrs, tail(r)));
+}
+
+/** Convert a checked integer's low 16 bits and box the widened result without intervening arithmetic. */
+// local
+function xaAirH2lFpxWiden(op, known, dst, facts, attrs, st) {
+  const w = (
+    al_truthy(known)
+      ? xaAirH2lEmitFresh("i64", "l.val.bits", [op], st)
+      : xaAirH2lEmitFresh("i64", "call.rt", [[sym("imm-sym"), "rt_val_to_i64"], op], st)
+  );
+  const i = (
+    al_truthy(known)
+      ? xaAirH2lEmitFresh("i64", "l.sar", [[sym("var"), head(w)], [sym("imm-i"), 3n]], tail(w))
+      : w
+  );
+  const f = xaAirH2lEmitFresh("f32", "l.f16.widen", [[sym("var"), head(i)]], tail(i));
+  const r = xaAirH2lEmitFresh("f64", "l.cvt.f64.f32", [[sym("var"), head(f)]], tail(f));
+  return tail(xaAirH2lBoxF64To(head(r), dst, facts, attrs, tail(r)));
+}
+
+/** The narrowed unsigned 16-bit pattern always fits in a fixnum, so no integer allocation is needed. */
+// local
+function xaAirH2lFpxNarrow(op, orig, kmap, dst, st) {
+  const f = xaAirH2lFpxArg(op, true, orig, kmap, st);
+  const h = xaAirH2lEmitFresh("i64", "l.f16.narrow", [[sym("var"), head(f)]], tail(f));
+  const w = xaAirH2lEmitFresh("i64", "l.shl", [[sym("var"), head(h)], [sym("imm-i"), 3n]], tail(h));
+  return xaAirH2lEmitDst(dst, "val", "l.fix.word", [[sym("var"), head(w)]], [["tag0", true]], tail(w));
+}
+
 /**
  * Specialize numeric runtime calls when operand facts justify a fast path.
  * Otherwise preserve the original call with its rewritten operands.
  */
 // local
 function xaAirH2lLowerRtNumber(ins, dsts, origArgs, args, facts, src, attrs, valtbl, blocks, st0, kmap, dst, ak1, cname, blop, cpred) {
-  if ((al_truthy(xaAirH2lF2iP(cname, args, valtbl, dst)) &&
+  if ((al_truthy(dst) &&
+    al_truthy(xaStrIn(cname, "rt_b_f64_fma", "rt_b_f32_fma")) &&
+    (xaListLen(args) === 4n))) {
+    return xaAirH2lFpxFma(al_equal(cname, "rt_b_f32_fma"), args, origArgs, kmap, dst, facts, attrs, st0);
+  } else if ((al_truthy(dst) && al_equal(cname, "rt_b_f16_bits_to_f32") && (xaListLen(args) === 2n))) {
+    return xaAirH2lFpxWiden(nth(1n, args), xaAirH2lArgFixP(1n, ak1, origArgs, args, kmap, valtbl, blocks), dst, facts, attrs, st0);
+  } else if ((al_truthy(dst) && al_equal(cname, "rt_b_f32_to_f16_bits") && (xaListLen(args) === 2n))) {
+    return xaAirH2lFpxNarrow(nth(1n, args), nth(1n, origArgs), kmap, dst, st0);
+  } else if ((al_truthy(xaAirH2lF2iP(cname, args, valtbl, dst)) &&
     (al_equal(cname, "rt_b_f64_to_int") ||
       (!(xaAirH2lLookupUnboxedF64(nth(1n, args), st0) === null)) ||
       al_truthy(xaAirH2lArgKindP(1n, ak1, origArgs, args, kmap, "f64"))))) {

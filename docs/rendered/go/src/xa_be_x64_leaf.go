@@ -2679,6 +2679,12 @@ func xaBeX64WideInstBadP(ins any, valtbl any, vmap any, locMap any) any {
 			(xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0) ||
 			(xaBeX64RaOpXmm(nth(1, args), vmap, locMap) < 0) ||
 			(xaBeX64VBinopOpc(opstr, nth(0, xaBeX64VecInfo(d0Ty)), 32) == nil))
+	} else if alEqual(opstr, "v.fma") {
+		return ((!pairp(alTail(alTail(args)))) ||
+			(xaBeX64RaOpXmm(nth(0, args), vmap, locMap) < 0) ||
+			(xaBeX64RaOpXmm(nth(1, args), vmap, locMap) < 0) ||
+			(xaBeX64RaOpXmm(nth(2, args), vmap, locMap) < 0) ||
+			(!(alEqual(nth(0, xaBeX64VecInfo(d0Ty)), "f64") || alEqual(nth(0, xaBeX64VecInfo(d0Ty)), "f32"))))
 	} else if alEqual(opstr, "v.sqrt") {
 		return ((!pairp(rem)) || (xaBeX64RaOpXmm(alHead(rem), vmap, locMap) < 0))
 	} else if alEqual(opstr, "v.broadcast") {

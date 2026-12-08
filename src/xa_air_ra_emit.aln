@@ -1112,6 +1112,26 @@
           (xa-air-ra-chk-precise-blks (cdr ord) blks blk-spans live-in live-out cstk-in loc-map vrep-m target counted-p
             plan-m ccm (vec-ref r 3) errs1))))))
 
+;; Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+(def xa-air-ra-chk-csp-insts (minsts i n blk-start m)
+  (if (fx>= i n)
+    m
+    (let ((fl (vec-ref (vec-ref minsts i) 4)))
+      (xa-air-ra-chk-csp-insts minsts (fx+ i 1) n blk-start
+        (if (fx= (fxand fl 256) 0)
+          m
+          (put m (fx+ blk-start (fx* 2 (fx+ i 1))) (not (fx= (fxand fl 1) 0))))))))
+
+;; Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+(def xa-air-ra-chk-csp-map (ord blks blk-spans m)
+  (if (null ord)
+    m
+    (let* ((bid (car ord))
+           (bs (get blk-spans bid))
+           (minsts (vec-ref (vec-ref blks bid) 4)))
+      (xa-air-ra-chk-csp-map (cdr ord) blks blk-spans
+        (if (null bs) m (xa-air-ra-chk-csp-insts minsts 0 (vec-len minsts) (car bs) m))))))
+
 ;; Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 ;; (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 ;; two saves of one position, every saved register caller-saved.
@@ -1119,7 +1139,8 @@
   (if (null plan)
     errs
     (let* ((ent (car plan))
-           (pos (car ent)))
+           (pos (car ent))
+           (gc-cap-p (get csp-m pos)))
       (->> (cond
              ((fx<= pos prev) (cons (cat "save plan position out of order: " (str pos)) errs))
              ((not (has csp-m pos)) (cons (cat "save plan position is no cold safepoint: " (str pos)) errs))
@@ -1127,6 +1148,7 @@
         (xa-air-ra-chk-save-slots (cdr ent)
           gc-floor
           n-gc-slots
+          gc-cap-p
           owned-m
           target
           (map)
@@ -1134,7 +1156,7 @@
         (xa-air-ra-chk-save-plan (cdr plan) pos csp-m gc-floor n-gc-slots owned-m target)))))
 
 ;; Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-(def xa-air-ra-chk-save-slots (pairs gc-floor n-gc-slots owned-m target seen pos errs)
+(def xa-air-ra-chk-save-slots (pairs gc-floor n-gc-slots gc-cap-p owned-m target seen pos errs)
   (if (null pairs)
     errs
     (let* ((reg (nth 0 (car pairs)))
@@ -1146,13 +1168,13 @@
                    "saved register not caller-saved")
                   ((has seen sl) "shared save slot")
                   ((has owned-m sl) "save slot owned by a vreg")
-                  ((eq rk 'val)
+                  ((and (eq rk 'val) (or gc-cap-p (fx> n-gc-slots 0)))
                    (if (and (xa-air-ra-gc-slot-p sl) (fx>= (nth 1 sl) gc-floor) (fx< (nth 1 sl) n-gc-slots))
                      nil
                      "val save outside the GC save area"))
                   ((and (xa-air-ra-raw-slot-p sl) (fx>= (nth 1 sl) 0)) nil)
                   (t "raw save not in a raw slot"))))
-      (xa-air-ra-chk-save-slots (cdr pairs) gc-floor n-gc-slots owned-m target (put seen sl t) pos
+      (xa-air-ra-chk-save-slots (cdr pairs) gc-floor n-gc-slots gc-cap-p owned-m target (put seen sl t) pos
         (if (null bad) errs (cons (cat bad (cat " at pos " (str pos))) errs))))))
 
 ;; Adds the raw save slots of a save plan (8 bytes each) to the checker's raw slot size map so the raw area must
@@ -1228,7 +1250,6 @@
          (has-catch (not (null (vec-ref mfn 5))))
          (has-sp (or (not (null (vec-ref mfn 4)))
                      (not (null (xa-air-ra-ivinfo-safepoints ivinfo)))
-                     (not (null (xa-air-ra-ivinfo-csps ivinfo)))
                      has-catch))
          (errs1
            (cond
@@ -1315,9 +1336,8 @@
                    (xa-air-ra-chk-arena-cfg-blks order (xa-air-ra-mfn-blks mfn) (vec-len (xa-air-ra-mfn-blks mfn))
                      acfg-id-map acfg-arena-in acfg-cstk-in errs16a)))
          (errs18 (xa-air-ra-chk-save-plan plan -1
-                   (xa-air-ra-wl-set-loop (xa-air-ra-csp-positions order (vec-ref mfn 3)
-                                            (xa-air-ra-ivinfo-blk-spans ivinfo) nil)
-                     (map))
+                   (xa-air-ra-chk-csp-map order (vec-ref mfn 3)
+                     (xa-air-ra-ivinfo-blk-spans ivinfo) (map))
                    gc-floor n-gc-slots owned-m target errs16))
          (final-errs (reverse errs18)))
     (list (null final-errs) final-errs)))

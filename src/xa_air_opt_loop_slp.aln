@@ -682,7 +682,7 @@
 
 ;; Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) for an IV-free operand of that type
 ;; the dispatch can materialize, ('l vterm root cb sc off pos idx) for a trace load (byte position root + cb), ('o vop
-;; x y) for a binary op with a vector form, ('u vop x) for a unary one (`v.sqrt`), else nil.
+;; x y) for a binary op, ('u vop x) for square root, ('f vop x y z) for an already fused op, else nil.
 (def xa-air-opt-lv-vt (a cx ety lds (d i64))
   (let* ((r (xa-air-opt-lv-u-res a (vec-ref cx 3) 0))
          (fx (vec-ref cx 1))
@@ -702,23 +702,26 @@
            nil)))
       (t (xa-air-opt-lv-vt-op r cx ety lds d)))))
 
-;; Unary- and binary-op case of xa-air-opt-lv-vt.
+;; Arithmetic node case of xa-air-opt-lv-vt. A negative product can only feed a store because it is emitted per lane.
 (def xa-air-opt-lv-vt-op (r cx ety lds (d i64))
   (let* ((ins (xa-air-opt-loop-def (nth 1 r) (vec-ref cx 1)))
          (op (if (null ins) "" (xa-air-opt-licm-opstr (xa-air-inst-op ins))))
          (args (if (null ins) nil (xa-air-inst-args ins)))
-         (vop (xa-air-opt-lv-map-vop op ety))
+         (vop (if (and (equal ety "f64") (equal op "l.fmsub") (fx= d 0)) "l.fmsub" (xa-air-opt-lv-map-vop op ety)))
          (un (equal vop "v.sqrt"))
+         (ternary (or (equal vop "v.fma") (equal vop "l.fmsub")))
          (site (xa-air-opt-licm-site (nth 1 r) (vec-ref (vec-ref cx 1) 2) (vec-ref (vec-ref cx 1) 0))))
-    (if (or (null vop) (not (fx= (xa-list-len args) (if un 1 2))) (null site)
+    (if (or (null vop) (not (fx= (xa-list-len args) (cond (un 1) (ternary 3) (t 2)))) (null site)
             (not (has (vec-ref (vec-ref cx 0) 1) (nth 0 site))))
       nil
       (let ((x (xa-air-opt-lv-vt (nth 0 args) cx ety lds (fx+ d 1)))
-            (y (if un nil (xa-air-opt-lv-vt (nth 1 args) cx ety lds (fx+ d 1)))))
+            (y (if un nil (xa-air-opt-lv-vt (nth 1 args) cx ety lds (fx+ d 1))))
+            (z (if ternary (xa-air-opt-lv-vt (nth 2 args) cx ety lds (fx+ d 1)) nil)))
         (cond
           ((null x) nil)
           (un (list 'u vop x))
           ((null y) nil)
+          (ternary (if (null z) nil (list 'f vop x y z)))
           (t (list 'o vop x y)))))))
 
 ;; True when value tree `y` of lane l equals tree `x` of lane 0 with every load's byte position advanced by 8l
@@ -736,9 +739,10 @@
                   (equal (nth 4 x) (nth 4 y)) (equal (nth 5 x) (nth 5 y)))
            (xa-air-opt-lv-vt-eq (cdr wl) l)
            nil))
-        ((eq (car x) 'o)
+        ((or (eq (car x) 'o) (eq (car x) 'f))
          (if (equal (nth 1 x) (nth 1 y))
-           (xa-air-opt-lv-vt-eq (cons (cons (nth 2 x) (nth 2 y)) (cons (cons (nth 3 x) (nth 3 y)) (cdr wl))) l)
+           (let ((rest (if (eq (car x) 'f) (cons (cons (nth 4 x) (nth 4 y)) (cdr wl)) (cdr wl))))
+             (xa-air-opt-lv-vt-eq (cons (cons (nth 2 x) (nth 2 y)) (cons (cons (nth 3 x) (nth 3 y)) rest)) l))
            nil))
         ((eq (car x) 'u)
          (if (equal (nth 1 x) (nth 1 y)) (xa-air-opt-lv-vt-eq (cons (cons (nth 2 x) (nth 2 y)) (cdr wl)) l) nil))
@@ -752,6 +756,7 @@
     ((null (car wl)) (xa-air-opt-lv-vt-leaves (cdr wl) lds invs))
     ((eq (car (car wl)) 'l) (xa-air-opt-lv-vt-leaves (cdr wl) (cons (car wl) lds) invs))
     ((eq (car (car wl)) 'i) (xa-air-opt-lv-vt-leaves (cdr wl) lds (cons (nth 1 (car wl)) invs)))
+    ((eq (car (car wl)) 'f) (xa-air-opt-lv-vt-leaves (append (cdr (cdr (car wl))) (cdr wl)) lds invs))
     (t (xa-air-opt-lv-vt-leaves (cons (nth 2 (car wl)) (cons (nth 3 (car wl)) (cdr wl))) lds invs))))
 
 ;; Store entries `(pos inst ety vterm root cb sc off val idx)` of the trace store records `sts` ((pos . inst) pairs in
@@ -1002,9 +1007,10 @@
          (args (if (null ins) nil (xa-air-inst-args ins)))
          (vop (if (null ins) nil (xa-air-opt-lv-map-vop (xa-air-opt-licm-opstr (xa-air-inst-op ins)) (nth 1 vty))))
          (un (equal vop "v.sqrt"))
-         (ok (and (not (null vop)) (fx= (xa-list-len args) (if un 1 2))))
-         (cm (and ok (not un) (xa-air-opt-lv-sv-comm-p (nth 0 args) vop cx bm vty)))
-         (rb (if (and ok (not un) (not cm)) (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
+         (ternary (equal vop "v.fma"))
+         (ok (and (not (null vop)) (fx= (xa-list-len args) (cond (un 1) (ternary 3) (t 2)))))
+         (cm (and ok (not un) (not ternary) (xa-air-opt-lv-sv-comm-p (nth 0 args) vop cx bm vty)))
+         (rb (if (and ok (not un) (not ternary) (not cm)) (xa-air-opt-lv-sv-rebc (nth 0 args) cx env bm vty ms) nil))
          (x (cond
               ((not ok) nil)
               (cm (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty ms (fx+ d 1)))
@@ -1013,10 +1019,19 @@
          (y (cond
               ((or (null x) un) x)
               (cm (xa-air-opt-lv-sv (nth 0 args) cx env bm lds vty (cdr x) (fx+ d 1)))
-              (t (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty (cdr x) (fx+ d 1))))))
-    (if (null y)
+              (t (xa-air-opt-lv-sv (nth 1 args) cx env bm lds vty (cdr x) (fx+ d 1)))))
+         (z (if (and ternary y) (xa-air-opt-lv-sv (nth 2 args) cx env bm lds vty (cdr y) (fx+ d 1)) y)))
+    (if (null z)
       nil
-      (xa-air-opt-loop-emit (cdr y) "lv_vo" vty vop (if un (list (car x)) (list (car x) (car y))) (vec-ref cx 1)))))
+      (xa-air-opt-loop-emit (cdr z) "lv_vo" vty vop
+        (cond (un (list (car x))) (ternary (list (car x) (car y) (car z))) (t (list (car x) (car y)))) (vec-ref cx 1)))))
+
+;; Pack the three vector inputs of a store-root FMSUB for ordered, fused lane stores.
+(def xa-air-opt-lv-sv-fmsub (args cx env bm lds vty ms acc)
+  (if (null args)
+    (cons (cons 'fmsub (reverse acc)) ms)
+    (let ((r (xa-air-opt-lv-sv (car args) cx env bm lds vty ms 1)))
+      (if (null r) nil (xa-air-opt-lv-sv-fmsub (cdr args) cx env bm lds vty (cdr r) (cons (car r) acc))))))
 
 ;; True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant `a` (in `bm`, whose
 ;; "cm" mark enables commuting) as the second operand: wrapping `i64` add and bitwise ops always commute, `f64` add and
@@ -1124,7 +1139,11 @@
       ((fx>= (fx* k w) (vec-ref (car gs) 0)) (xa-air-opt-lv-slp-gk (cdr gs) k cx env bm lds vty ms acc any))
       (t
        (let* ((e (get (vec-ref (car gs) 1) (fx* k w)))
-              (v (xa-air-opt-lv-sv (nth 8 e) cx env bm lds vty ms 0)))
+              (a (xa-air-opt-lv-u-res (nth 8 e) (vec-ref cx 3) 0))
+              (fx (vec-ref cx 1))
+              (v (if (equal (xa-air-opt-loop-def-op a fx) "l.fmsub")
+                   (xa-air-opt-lv-sv-fmsub (xa-air-opt-loop-def-args a fx) cx env bm lds vty ms nil)
+                   (xa-air-opt-lv-sv a cx env bm lds vty ms 0))))
          (cond
            ((null v) nil)
            ((vec-ref (car gs) 7)
@@ -1140,9 +1159,13 @@
            (args (xa-air-inst-args (nth 1 e)))
            (bo (xa-air-opt-lv-sv-boff (nth 2 args) (nth 6 e) (nth 7 e) env (vec-ref cx 3) ms (vec-ref cx 1)))
            (db (xa-air-opt-subst-op (xa-air-opt-lv-u-res (nth 1 args) (vec-ref cx 3) 0) env))
-           (si (xa-air-mk-inst nil "v.store" (list (list 'imm-type vty) db (car bo) (cdr (car evs))) nil nil nil))
-           (m1 (cdr bo)))
-      (xa-air-opt-lv-slp-stores (cdr evs) cx env vty (vec (cons si (vec-ref m1 0)) (vec-ref m1 1) (vec-ref m1 2))))))
+           (v (cdr (car evs)))
+           (m1 (cdr bo))
+           (m2 (if (eq (car v) 'fmsub)
+                 (xa-air-opt-lv-fmsub-stores (cdr v) db (car bo) vty 0 m1 (vec-ref cx 1))
+                 (let ((si (xa-air-mk-inst nil "v.store" (list (list 'imm-type vty) db (car bo) v) nil nil nil)))
+                   (vec (cons si (vec-ref m1 0)) (vec-ref m1 1) (vec-ref m1 2))))))
+      (xa-air-opt-lv-slp-stores (cdr evs) cx env vty m2))))
 
 ;; Constant addend (y . c) of a trace instruction `(l.add y (i c))`, `(l.add (i c) y)` or `(l.sub y (i c))` with an `i64`
 ;; result and |c| < 2^20, or nil.

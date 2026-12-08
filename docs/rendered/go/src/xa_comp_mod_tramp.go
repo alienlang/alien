@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (go) | 58 fns, 0 structs | 0 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -104,6 +104,7 @@ func alStr(x any) string {
 		return ""
 	}
 }
+func alCat(parts ...any) string { out := ""; for _, p := range parts { if s, ok := p.(string); ok { out += s } }; return out }
 func alCons(h, t any) AlPair { return AlPair{Head: h, Tail: t} }
 func alHead(x any) any { return x.(AlPair).Head }
 func alTail(x any) any { return x.(AlPair).Tail }
@@ -277,11 +278,6 @@ func xaAirM4bTrampStartPrefixIrB(acc any) any {
 		movRipr("m4b_opt_profile", 1),
 		movRipr("m4b_opt_profjson", 1),
 		label(".Lm4b_env_noprof"),
-		testRi(0, 4),
-		jcc("e", ".Lm4b_env_avx2"),
-		movRi(1, 0),
-		movRipr("rt_has_avx2_fma", 1),
-		label(".Lm4b_env_avx2"),
 		leaRip(7, "m4b_str_t_raw"),
 		movRi(6, 1),
 		call("rt_intern_buf"),
@@ -383,23 +379,30 @@ func xaAirM4bTrampCliHelpersIr(acc any) any {
 	return xaAirM4bTrampCliHelpersIrC(__th_3)
 }
 
-// Segment A of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_detect_cpu_features`, `m4b_cstr_eq`.
+// Emit the startup feature detector and the C-string equality helper.
 func xaAirM4bTrampCliHelpersIrA(acc any) any {
-	return xaAsm(
+	a := xaAsm(
 		acc,
 		label("m4b_detect_cpu_features"),
 		call("m4b_detect_sse42"),
 		push(3),
 		movRi(0, 0),
 		movRipr("rt_has_avx2_fma", 0),
+		movRipr("rt_has_f16c", 0),
 		movRipr("rt_has_sha_ni", 0),
 		cpuid(),
 		movRr(8, 0),
-		cmpRi(8, 7),
+		cmpRi(8, 1),
 		jcc("b", ".Lm4b_cpu_done"),
 		movRi(0, 1),
 		cpuid(),
 		movRr(9, 1),
+	)
+	b := xaAirM4bTrampDetectF16c(a)
+	c := xaAsm(
+		b,
+		cmpRi(8, 7),
+		jcc("b", ".Lm4b_cpu_done"),
 		movRr(10, 9),
 		andRi(10, 402657280),
 		cmpRi(10, 402657280),
@@ -414,6 +417,11 @@ func xaAirM4bTrampCliHelpersIrA(acc any) any {
 		cpuid(),
 		testRi(3, 32),
 		jcc("e", ".Lm4b_cpu_chk_shani"),
+	)
+	d := xaAirM4bTrampFpxOverride("m4b_env_force_no_fma3", ".Lm4b_no_fma3", ".Lm4b_cpu_chk_shani", c)
+	e := xaAirM4bTrampFpxOverride("m4b_env_no_avx2", ".Lm4b_no_avx2", ".Lm4b_cpu_chk_shani", d)
+	return xaAsm(
+		e,
 		movRi(0, 1),
 		movRipr("rt_has_avx2_fma", 0),
 		label(".Lm4b_cpu_chk_shani"),
@@ -2947,6 +2955,57 @@ func xaRtFfiBmi2X64Ir() any {
 			return xaRtFfiBmi2EncOneOnto(__th_5)
 		}(),
 	)
+}
+
+// Skip a feature's set-to-one block if the environment contains an exact override string.
+// Keep r8 (maximum CPUID leaf) and r9 (CPUID.1 ECX) live across the scan.
+// local
+func xaAirM4bTrampFpxOverride(word any, prefix any, disabled any, acc any) any {
+	lp := alCat(prefix, "_next")
+	cmp := alCat(prefix, "_cmp")
+	done := alCat(prefix, "_done")
+	return xaAsm(
+		acc,
+		movRrip(11, "rt_cli_envp"),
+		cmpRi(11, 0),
+		jcc("e", done),
+		label(lp),
+		movRm(1, 11, 0),
+		addRi(11, 8),
+		cmpRi(1, 0),
+		jcc("e", done),
+		leaRip(10, word),
+		label(cmp),
+		movzxRm8(0, 1, 0),
+		movzxRm8(2, 10, 0),
+		cmpRr(0, 2),
+		jcc("ne", lp),
+		cmpRi(0, 0),
+		jcc("e", disabled),
+		addRi(1, 1),
+		addRi(10, 1),
+		jmp(cmp),
+		label(done),
+	)
+}
+
+// Detect F16C independently of AVX2 or FMA, including operating system support for XMM/YMM state.
+// local
+func xaAirM4bTrampDetectF16c(acc any) any {
+	a := xaAsm(
+		acc,
+		movRr(10, 9),
+		andRi(10, 939524096),
+		cmpRi(10, 939524096),
+		jcc("ne", ".Lm4b_cpu_chk_avx2"),
+		xorRr(1, 1),
+		xgetbv(),
+		andRi(0, 6),
+		cmpRi(0, 6),
+		jcc("ne", ".Lm4b_cpu_chk_avx2"),
+	)
+	b := xaAirM4bTrampFpxOverride("m4b_env_force_no_f16c", ".Lm4b_no_f16c", ".Lm4b_cpu_chk_avx2", a)
+	return xaAsm(b, movRi(0, 1), movRipr("rt_has_f16c", 0), label(".Lm4b_cpu_chk_avx2"))
 }
 
 // Env key that the emitted `rt_ffi_bmi2_probe` IR stores at `[rsp+0..)` before scanning envp, rebuilt from each

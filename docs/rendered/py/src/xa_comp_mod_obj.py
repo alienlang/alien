@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 140 fns, 0 structs | 14 effectful]
+# [Alien pure view (python) | 141 fns, 0 structs | 14 effectful]
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
     __slots__ = ("name",)
@@ -367,21 +367,38 @@ def xa_obj_pick_entry_lbl(fn_lbl_map):
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists for target descriptor td, threading cmod; checked
 # builds re-check each peepholed function, since the post-emission check inside the backend precedes the peephole.
 # local
-def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, nogc, nhr_ctx, acc):
+def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, nogc, nhr_ctx, fpre, acc):
     if (funcs is None):
         return cons(cmod, reverse(acc))
     else:
-        res = xa_be_x64_compile_fn_td_nhr(
-            head(funcs),
-            fn_lbl_map,
-            data_map,
-            cmod,
-            None,
-            check_p,
-            ra_tgt,
-            td,
-            nogc,
-            nhr_ctx
+        res = (
+            xa_be_x64_compile_fn_legalized(
+                xa_be_x64_legalize_fpx(head(funcs), fpre, True),
+                fn_lbl_map,
+                data_map,
+                cmod,
+                None,
+                check_p,
+                ra_tgt,
+                None,
+                td,
+                nogc,
+                nhr_ctx,
+                None
+            )
+            if al_truthy(fpre)
+            else xa_be_x64_compile_fn_td_nhr(
+                head(funcs),
+                fn_lbl_map,
+                data_map,
+                cmod,
+                None,
+                check_p,
+                ra_tgt,
+                td,
+                nogc,
+                nhr_ctx
+            )
         )
         if al_truthy(xa_air_err_p(res)):
             raise RuntimeError(tail(res))
@@ -396,7 +413,7 @@ def xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td
             if al_truthy(e):
                 raise RuntimeError(e)
             else:
-                return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, cons(ir, acc))
+                return xa_obj_x64_compile_fns_td_loop(tail(funcs), fn_lbl_map, data_map, xa_cmod_upd(nth(1, pl), _code, None), ra_tgt, td, check_p, nogc, nhr_ctx, fpre, cons(ir, acc))
 
 # Compile a list of AIR-L functions to x86-64 IR for td, threading module-wide nogc and no-heap-regs facts.
 def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc):
@@ -404,7 +421,11 @@ def xa_obj_x64_compile_fns_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, acc
 
 # Compile x86-64 user functions with optional backend IR checks.
 def xa_obj_x64_compile_fns_td_ir(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, acc):
-    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), acc)
+    return xa_obj_x64_compile_fns_td_loop(funcs, xa_be_x64_fpx_label_map(fn_lbl_map), data_map, cmod, ra_tgt, td, check_p, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), None, acc)
+
+# Runtime object bodies inherit requirements derived from the full target runtime, never the shaken subset.
+def xa_obj_x64_compile_rt_td(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td):
+    return xa_obj_x64_compile_fns_td_loop(funcs, fn_lbl_map, data_map, cmod, ra_tgt, td, None, xa_be_x64_compute_nogc_fns(funcs), xa_be_x64_mk_nhr_ctx(funcs, ra_tgt), xa_be_x64_fpx_preconds(head(xa_air_rt_full_mod_and_lbl_map(td))), None)
 
 # Compile a list of AIR-L functions to x86-64 peepholed IR lists, threading cmod.
 def xa_obj_x64_compile_fns(funcs, fn_lbl_map, data_map, cmod, acc):
@@ -818,7 +839,7 @@ def xa_obj_finish_x64(cmod0, lmod, top_fn, fn_lbl_map, data_map, lib_p, lib_pfx,
     rt_mod_data = xa_air_mod_data(rt_mod)
     rt_dm = xa_air_build_data_map_loop(rt_mod_data, {})
     pswap = xa_obj_x64_android_pthread_swap((xa_tgt_android_p(tgt_desc) if (not (tgt_desc is None)) else None), xa_air_mod_funcs(rt_mod))
-    rr = xa_obj_x64_compile_fns_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc, None)
+    rr = xa_obj_x64_compile_rt_td(head(pswap), rt_lbl_map, rt_dm, cmod2, ra_tgt, tgt_desc)
     cmod3 = head(rr)
     rt_irs = tail(rr)
     ipr = xa_obj_x64_init_program_ir_opts(cmod3, top_fn, tc_r15_p)
@@ -1232,7 +1253,7 @@ def xa_compile_air_obj_opts(forms, tgt_desc, out_obj_path, lib_p, lib_pfx, hdr_p
 # !caps: (!io !try !jit)
 def xa_obj_prep_lmod(forms, td, lib_p, pfx, minos, sdk, caps_str, shk, o2, contracts, tc_mode, allow_stash):
     mt_opts = xa_be_a64_mt_opts_with_lse(xa_mt_opts_mk(td, True, lib_p, pfx, minos, sdk), xa_be_a64_cli_lse_p())
-    cmod0 = xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash)
+    cmod0 = xa_xao_cmod_fp_contract(xa_air_prep_cmod_mt_stash(forms, caps_str, shk, o2, contracts, tc_mode, mt_opts, allow_stash))
     ffi = xa_cmod_ffi(cmod0)
     exts = (head(ffi) if pairp(ffi) else None)
     exps = (tail(ffi) if pairp(ffi) else None)
@@ -1488,6 +1509,8 @@ def xa_obj_cli_parse(av, opts):
             return xa_obj_cli_parse(rest, map_put(opts, "contracts", True))
         elif al_equal(a, "--verify-ir"):
             return xa_obj_cli_parse(rest, map_put(opts, "verify-ir", True))
+        elif (al_equal(a, "--fp-contract=fast") or al_equal(a, "--fp-contract=off")):
+            return xa_obj_cli_parse(rest, opts)
         elif al_equal(a, "--eval-host"):
             return xa_obj_cli_parse(rest, map_put(opts, "eval-host", True))
         elif (al_equal(a, "--a64-lse") or al_equal(a, "--no-a64-lse")):

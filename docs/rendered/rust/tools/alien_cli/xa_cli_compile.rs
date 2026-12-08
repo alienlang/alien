@@ -990,7 +990,10 @@ pub fn xac_fast_eligible_p(opts: XacOpts) -> bool {
                                 opts.get("gc-size").is_none() &&
                                 (
                                     opts.get("verify-ir").is_none() &&
-                                    (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                                    (
+                                        (!(opts.get("fp-contract") == "fast")) &&
+                                        (opts.get("profile").is_none() && opts.get("debug-info").is_none())
+                                    )
                                 )
                             )
                         )
@@ -1293,11 +1296,13 @@ pub fn xac_stock_obj_compile_argv(opts: XacOpts, compiler: String, obj_path: Str
     );
     let lse_f = xac_a64_lse_flag(opts);
     let r10a = xac_push_wasm_flags(opts, (if (!lse_f.is_none()) { cons(lse_f, r10) } else { r10 }));
+    let fpc = opts.get("fp-contract");
+    let r10b = (if fpc.is_none() { r10a } else { cons(concat("--fp-contract=", fpc), r10a) });
     let man = opts.get("manifest");
     let r11 = if (!man.is_none()) {
-        xac_push_opt_kv(r10a, "--aln-manifest", man)
+        xac_push_opt_kv(r10b, "--aln-manifest", man)
     } else {
-        xac_push_opt_kv(r10a, "--file", opts.get("file"))
+        xac_push_opt_kv(r10b, "--file", opts.get("file"))
     };
     reverse(xac_debug_obj_flags(opts.get("debug-parts"), r11))
 }

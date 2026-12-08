@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 111 fns, 0 structs | 13 effectful]
+// [Alien pure view (ts) | 112 fns, 0 structs | 13 effectful]
 // effects: sys-exec=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -2102,6 +2102,63 @@ export function xavI64OkP(x: unknown): boolean {
   );
 }
 
+/** Check exact arity and register/immediate classes for the W13-D numeric MIR forms. */
+export function xavCheckFpxInst(ins: unknown, fnName: string, idx: bigint, op: bigint, alen: bigint): string | null {
+  const s = xavI2(ins);
+  const u = xavI3(ins);
+  const ok = (
+    al_truthy(xavRegOkP(xavI1(ins)))
+      ? (() => {
+        switch (op) {
+          case 215n:
+          case 216n:
+          {
+            return ((alen === 4n) ? (al_truthy(xavRegOkP(s)) ? xavRegOkP(u) : null) : null);
+          }
+          case 220n:
+          {
+            return (
+              (alen === 3n)
+                ? (al_truthy(fixnump(s)) ? (al_bool((s >= 0n)) && al_bool((s <= 255n))) : null)
+                : null
+            );
+          }
+          case 221n:
+          case 223n:
+          {
+            return (
+              (alen === 4n)
+                ? (
+                  al_truthy(xavRegOkP(s))
+                    ? (al_truthy(fixnump(u)) ? (al_bool((u >= 0n)) && al_bool((u <= 255n))) : null)
+                    : null
+                )
+                : null
+            );
+          }
+          case 226n:
+          {
+            return (
+              (alen === 4n)
+                ? (al_truthy(xavRegOkP(s)) ? (al_truthy(fixnump(u)) ? al_bool((u === 0n)) : null) : null)
+                : null
+            );
+          }
+          default:
+          {
+            return ((alen === 3n) ? xavRegOkP(s) : null);
+          }
+        }
+      })()
+      : null
+  );
+  if (al_truthy(ok)) {
+    return null;
+  } else {
+    return (fnName + "@" + al_str(idx) + ": invalid numeric SIMD operand in op " + al_str(op));
+  }
+}
+
 /** Check that a branch, call, or RIP-relative label operand is a non-empty string or numeric ID. */
 export function xavLblOperandOkP(x: unknown): boolean {
   return ((stringp(x) && al_bool((al_len(x) > 0n))) || numberp(x));
@@ -3108,7 +3165,7 @@ export function xavX64LowerEdgeNonEdges(): readonly unknown[] {
 
 /** RW data words the lowering reads RIP-relative (CPU feature flags): data references, never code-item edges. */
 export function xavX64LowerEdgeDataSyms(): readonly unknown[] {
-  return ["rt_has_fsgsbase", "rt_has_avx2_fma"];
+  return ["rt_has_fsgsbase", "rt_has_avx2_fma", "rt_has_f16c"];
 }
 
 /** True for a well-formed edge `(KIND CALLEE)` of the lowering edge table. */

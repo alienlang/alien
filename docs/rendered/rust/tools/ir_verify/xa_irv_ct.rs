@@ -1344,11 +1344,13 @@ pub fn xcb_step_simd(c: XaiCfgMap, st: Val, ins: Val, idx: i64) -> Val {
         (op == 173) ||
         (op == 112) ||
         (op == 133) ||
-        (op == 214)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if al_truthy(&(xcb_fma_p(op))) { vec![
+        (op == 214) ||
+        (op == 225) ||
+        (op == 226)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins))))] } else { (if (op == 220) { vec![xcb_reg(st, d)] } else { (if al_truthy(&(xcb_fma_p(op))) { vec![
         xcb_reg(st, d),
         xcb_reg(st, al_wrap((16 + nth(2, ins)))),
         xcb_reg(st, al_wrap((16 + nth(3, ins))))
-    ] } else { (if al_truthy(&(three)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] } else { (if (op == 158) { vec![d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] } else { vec![xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))] }) }) }) }) }) }) }) });
+    ] } else { (if al_truthy(&(three)) { vec![xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, al_wrap((16 + nth(3, ins))))] } else { (if (op == 158) { vec![d, xcb_reg(st, al_wrap((16 + nth(2, ins)))), xcb_reg(st, 16)] } else { vec![xcb_reg(st, d), xcb_reg(st, al_wrap((16 + nth(2, ins))))] }) }) }) }) }) }) }) }) });
     let avs2 = xav_list_fold(
         (|acc: Vec<Val>, v| -> Vec<Val> {
             if numberp(v) {
@@ -1426,6 +1428,11 @@ pub fn xcb_simd_float_p(op: i64) -> bool {
             212,
             213,
             214,
+            215,
+            216,
+            223,
+            225,
+            226,
             184,
             185
         ]
@@ -1438,7 +1445,7 @@ pub fn xcb_fma_p(op: i64) -> bool {
         (|x: i64| -> bool {
             (x == op)
         }),
-        vec![110, 125, 161, 162, 175, 176]
+        vec![110, 125, 161, 162, 175, 176, 215, 216]
     )
 }
 
@@ -1497,7 +1504,14 @@ pub fn xcb_simd_op_p(op: i64) -> bool {
                     199,
                     204,
                     205,
-                    206
+                    206,
+                    217,
+                    218,
+                    219,
+                    220,
+                    221,
+                    222,
+                    224
                 ]
             )
         )
@@ -2433,6 +2447,8 @@ pub fn xcb_split_dump(form: Val) -> Val {
         (None, None, None, "dump root must be a list", "x64")
     } else if (xav_air_id(head(form)) == "air-module") {
         (true, form, None, None, "x64")
+    } else if (pairp(ri) && (head(ri) == "x64") && (xav_list_len(form) == 6)) {
+        (None, None, None, "rt-air-v1 requires linked-image verification with --image", "x64")
     } else if (pairp(ri) && al_truthy(&(xav_mir_dump_len_ok_p(ri, form)))) {
         let ee = xav_mir_dump_ev_err(nth(1, ri), nth(4, form));
         if ee.is_none() {

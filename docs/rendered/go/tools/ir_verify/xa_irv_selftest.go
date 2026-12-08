@@ -4506,7 +4506,7 @@ func xavAirNegExpectedGroup06() XaiStrPairList {
 		alCons("air-mir-neg-r16-strbuf-writable-raw-root", "xfn_r16w_673@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-in-nursery-raw-root", "xfn_r16w_674@8: R1 violation: raw/uninit value live in GC-root slot at call rt_b_cons"),
 		alCons("air-mir-neg-r16-ror64-count-64", "xfn_r16r_675@2: rotate immediate out of 0..63 in op 183"),
-		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..214: 182"),
+		alCons("air-mir-neg-r16-win64-probe-op182", "xfn_r16r_676@2: MIR opcode out of range 0..226: 182"),
 		alCons("air-mir-neg-w10-nhr-unsaved-r12", "xfn_w10_677@5: unauthorized write to nursery pointer r12"),
 		alCons("air-mir-neg-w10-nhr-wrong-slot", "xfn_w10_678@5: R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"),
 		alCons("air-mir-neg-w10-nhr-dirty-r12-ret", "xfn_w10_679@9: R3 violation: ret with unrestored callee-saved reg"),
@@ -5223,21 +5223,24 @@ func xavStShapeErrors(rtTbls []any) *string {
 	}
 }
 
-// Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
-// form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
+// Dump-only mode still checks per-entry evidence, but must not ignore a linked-image extension.
 // local
 func xavStV2DumpErr(rtTbls []any) *string {
 	c := alHead(xavShUnitCases())
 	ent := []any{"xfn_p", nth(1, c), 80, true, nth(2, c), nil}
 	eve := []any{"xfn_p", nth(1, c), 80, true, nth(2, c), nil, []any{alSym("ev"), 1, alSym("sec")}}
-	good := []any{alSym("xa-air-mir-dump-v2"), "v2", nil, nil, []any{eve}, []any{alSym("rt-air-v1")}}
-	bad := []any{alSym("xa-air-mir-dump-v2"), "v2", nil, nil, []any{ent}, []any{alSym("rt-air-v1")}}
+	good := []any{alSym("xa-air-mir-dump-v2"), "v2", nil, nil, []any{eve}}
+	bad := []any{alSym("xa-air-mir-dump-v2"), "v2", nil, nil, []any{ent}}
+	img := append(good, []any{[]any{alSym("rt-air-v1")}})
 	ok1, m1, _, _, _ := xavVerifyAirFormRt(good, rtTbls)
 	ok2, m2, _, _, _ := xavVerifyAirFormRt(bad, rtTbls)
+	ok3, m3, _, _, _ := xavVerifyAirFormRt(img, rtTbls)
 	if (ok1 == nil) {
-		return alCat("6-element -v2 x86-64 MIR dump was rejected: ", m1)
+		return alCat("-v2 x86-64 MIR dump was rejected: ", m1)
 	} else if (alTruthy(ok2) || (!(alTruthy(xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element"))))) {
 		return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
+	} else if (alTruthy(ok3) || (!(alTruthy(xavStrContainsP(m3, "requires linked-image verification"))))) {
+		return "dump-only verifier ignored the rt-air-v1 extension"
 	} else {
 		return nil
 	}
@@ -6504,6 +6507,8 @@ func xavRunSelfTest(comp string, td string, verbose any, jobs int64) (any, any) 
 									return nil, "ELF/MIR binding self-test: missing worker result"
 								} else if (!(alTruthy(alAt(alGet(rmap, "sip"), 0)))) {
 									return nil, alCat("ELF/MIR binding self-test: ", alAt(alGet(rmap, "sip"), 1))
+								} else if (!(alEqual(xavFpreDecoderUnitTests(), ""))) {
+									return nil, alCat("fpre decoder hardening unit failed: ", xavFpreDecoderUnitTests())
 								} else {
 									return xavStGcdSummary(
 										alGet(rmap, "gcd"),

@@ -471,6 +471,12 @@ pub fn xar_helper_names() -> Val {
         "al_map_fold",
         "al_vec_get_or",
         "al_list_head_or",
+        "al_f64_fma",
+        "al_f32_fma",
+        "al_f16_widen",
+        "al_f16_narrow",
+        "al_soft_fma",
+        "al_round_f32",
         "al_div",
         "al_mod",
         "al_wrap",
@@ -683,7 +689,7 @@ pub fn xar_render_prelude(body: Val, lang: Val) -> Val {
         };
         let cmt = (if (lang == "py") { "# " } else { "// " });
         let code = (if (lang == "py") { xar_prelude_py(used) } else { (if (lang == "js") { xar_prelude_js(used, None) } else { (if (lang == "ts") { xar_prelude_js(used, true) } else { xar_prelude_rust(used) }) }) });
-        concat(t15_pre, t21_pre, cmt, "Alien semantics helpers used below\n", code)
+        concat(t15_pre, t21_pre, cmt, "Alien semantics helpers used below\n", code, xar_pjtr_fpx_prelude(used, lang))
     }
 }
 
@@ -2038,6 +2044,8 @@ pub fn xar_render_builtin_expr(expr: Val, env: Val, stbl: Val, lang: Val) -> Val
         };
         let fn_ = xar_env_lookup_in_opt(hn, env, stbl, lang, None);
         concat(fn_, "(", string_join(vals, ", "), ")")
+    } else if al_truthy(&(xar_fpx_builtin_p(hn))) {
+        xar_pjtr_m_call_list(xar_fpx_helper(hn, n, lang), args, env, stbl, lang)
     } else if (hn == "quote") {
         if pairp(args) {
             xar_render_quote(head(args), lang)

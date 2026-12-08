@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 56 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 58 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -207,11 +207,6 @@ export function xaAirM4bTrampStartPrefixIrB(acc: unknown): unknown {
     movRipr("m4b_opt_profile", 1n),
     movRipr("m4b_opt_profjson", 1n),
     label(".Lm4b_env_noprof"),
-    testRi(0n, 4n),
-    jcc("e", ".Lm4b_env_avx2"),
-    movRi(1n, 0n),
-    movRipr("rt_has_avx2_fma", 1n),
-    label(".Lm4b_env_avx2"),
     leaRip(7n, "m4b_str_t_raw"),
     movRi(6n, 1n),
     call("rt_intern_buf"),
@@ -313,23 +308,30 @@ export function xaAirM4bTrampCliHelpersIr(acc: unknown): unknown {
   return xaAirM4bTrampCliHelpersIrC(__th_3);
 }
 
-/** Segment A of `xa-air-m4b-tramp-cli-helpers-ir`: emits `m4b_detect_cpu_features`, `m4b_cstr_eq`. */
+/** Emit the startup feature detector and the C-string equality helper. */
 export function xaAirM4bTrampCliHelpersIrA(acc: unknown): unknown {
-  return xaAsm(
+  const a = xaAsm(
     acc,
     label("m4b_detect_cpu_features"),
     call("m4b_detect_sse42"),
     push(3n),
     movRi(0n, 0n),
     movRipr("rt_has_avx2_fma", 0n),
+    movRipr("rt_has_f16c", 0n),
     movRipr("rt_has_sha_ni", 0n),
     cpuid(),
     movRr(8n, 0n),
-    cmpRi(8n, 7n),
+    cmpRi(8n, 1n),
     jcc("b", ".Lm4b_cpu_done"),
     movRi(0n, 1n),
     cpuid(),
-    movRr(9n, 1n),
+    movRr(9n, 1n)
+  );
+  const b = xaAirM4bTrampDetectF16c(a);
+  const c = xaAsm(
+    b,
+    cmpRi(8n, 7n),
+    jcc("b", ".Lm4b_cpu_done"),
     movRr(10n, 9n),
     andRi(10n, 402657280n),
     cmpRi(10n, 402657280n),
@@ -343,7 +345,12 @@ export function xaAirM4bTrampCliHelpersIrA(acc: unknown): unknown {
     xorRr(1n, 1n),
     cpuid(),
     testRi(3n, 32n),
-    jcc("e", ".Lm4b_cpu_chk_shani"),
+    jcc("e", ".Lm4b_cpu_chk_shani")
+  );
+  const d = xaAirM4bTrampFpxOverride("m4b_env_force_no_fma3", ".Lm4b_no_fma3", ".Lm4b_cpu_chk_shani", c);
+  const e = xaAirM4bTrampFpxOverride("m4b_env_no_avx2", ".Lm4b_no_avx2", ".Lm4b_cpu_chk_shani", d);
+  return xaAsm(
+    e,
     movRi(0n, 1n),
     movRipr("rt_has_avx2_fma", 0n),
     label(".Lm4b_cpu_chk_shani"),
@@ -2891,6 +2898,59 @@ export function xaRtFfiBmi2X64Ir(): unknown {
       return xaRtFfiBmi2EncOneOnto(__th_5);
     })()
   );
+}
+
+/**
+ * Skip a feature's set-to-one block if the environment contains an exact override string.
+ * Keep r8 (maximum CPUID leaf) and r9 (CPUID.1 ECX) live across the scan.
+ */
+// local
+function xaAirM4bTrampFpxOverride(word: unknown, prefix: unknown, disabled: unknown, acc: unknown): unknown {
+  const lp = (prefix + "_next");
+  const cmp = (prefix + "_cmp");
+  const done = (prefix + "_done");
+  return xaAsm(
+    acc,
+    movRrip(11n, "rt_cli_envp"),
+    cmpRi(11n, 0n),
+    jcc("e", done),
+    label(lp),
+    movRm(1n, 11n, 0n),
+    addRi(11n, 8n),
+    cmpRi(1n, 0n),
+    jcc("e", done),
+    leaRip(10n, word),
+    label(cmp),
+    movzxRm8(0n, 1n, 0n),
+    movzxRm8(2n, 10n, 0n),
+    cmpRr(0n, 2n),
+    jcc("ne", lp),
+    cmpRi(0n, 0n),
+    jcc("e", disabled),
+    addRi(1n, 1n),
+    addRi(10n, 1n),
+    jmp(cmp),
+    label(done)
+  );
+}
+
+/** Detect F16C independently of AVX2 or FMA, including operating system support for XMM/YMM state. */
+// local
+function xaAirM4bTrampDetectF16c(acc: unknown): unknown {
+  const a = xaAsm(
+    acc,
+    movRr(10n, 9n),
+    andRi(10n, 939524096n),
+    cmpRi(10n, 939524096n),
+    jcc("ne", ".Lm4b_cpu_chk_avx2"),
+    xorRr(1n, 1n),
+    xgetbv(),
+    andRi(0n, 6n),
+    cmpRi(0n, 6n),
+    jcc("ne", ".Lm4b_cpu_chk_avx2")
+  );
+  const b = xaAirM4bTrampFpxOverride("m4b_env_force_no_f16c", ".Lm4b_no_f16c", ".Lm4b_cpu_chk_avx2", a);
+  return xaAsm(b, movRi(0n, 1n), movRipr("rt_has_f16c", 0n), label(".Lm4b_cpu_chk_avx2"));
 }
 
 /**

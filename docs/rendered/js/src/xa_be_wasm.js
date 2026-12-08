@@ -1929,7 +1929,7 @@ function xaBeWasmSsyncSkip(blks, infos, n, across, bparams) {
   }
 }
 
-/** Arithmetic/memory helpers the lowering calls (byte swap, high multiply, software FMA, alloc fill + barrier). */
+/** Arithmetic and memory helpers the lowering calls (byte swap, high multiply, alloc fill + barrier). */
 function xaBeWasmRtHelperRoutines() {
   return [
     [
@@ -2015,65 +2015,6 @@ function xaBeWasmRtHelperRoutines() {
         [sym("if"), [sym("<"), sym("a"), 0n], [sym("set!"), sym("h"), [sym("-"), sym("h"), sym("b")]]],
         [sym("if"), [sym("<"), sym("b"), 0n], [sym("set!"), sym("h"), [sym("-"), sym("h"), sym("a")]]],
         [sym("ret"), sym("h")]
-      ]
-    ],
-    [
-      sym("routine"),
-      "rt_wasm_fma",
-      [[sym("a"), sym("f64")], [sym("b"), sym("f64")], [sym("c"), sym("f64")]],
-      sym("->"),
-      [sym("f64")],
-      [sym("attrs"), sym("noguard")],
-      [
-        sym("let*"),
-        [
-          [sym("p"), sym("f64"), [sym("fmul"), sym("a"), sym("b")]],
-          [sym("sa"), sym("f64"), [sym("fmul"), sym("a"), [sym("f"), 134217729.0]]],
-          [sym("ah"), sym("f64"), [sym("fsub"), sym("sa"), [sym("fsub"), sym("sa"), sym("a")]]],
-          [sym("al"), sym("f64"), [sym("fsub"), sym("a"), sym("ah")]],
-          [sym("sb"), sym("f64"), [sym("fmul"), sym("b"), [sym("f"), 134217729.0]]],
-          [sym("bh"), sym("f64"), [sym("fsub"), sym("sb"), [sym("fsub"), sym("sb"), sym("b")]]],
-          [sym("bl"), sym("f64"), [sym("fsub"), sym("b"), sym("bh")]],
-          [
-            sym("e"),
-            sym("f64"),
-            [
-              sym("fadd"),
-              [
-                sym("fadd"),
-                [
-                  sym("fadd"),
-                  [sym("fsub"), [sym("fmul"), sym("ah"), sym("bh")], sym("p")],
-                  [sym("fmul"), sym("ah"), sym("bl")]
-                ],
-                [sym("fmul"), sym("al"), sym("bh")]
-              ],
-              [sym("fmul"), sym("al"), sym("bl")]
-            ]
-          ],
-          [sym("s"), sym("f64"), [sym("fadd"), sym("p"), sym("c")]],
-          [sym("bb"), sym("f64"), [sym("fsub"), sym("s"), sym("p")]],
-          [
-            sym("err"),
-            sym("f64"),
-            [
-              sym("fadd"),
-              [sym("fsub"), sym("p"), [sym("fsub"), sym("s"), sym("bb")]],
-              [sym("fsub"), sym("c"), sym("bb")]
-            ]
-          ],
-          [sym("r"), sym("f64"), [sym("fadd"), sym("s"), [sym("fadd"), sym("e"), sym("err")]]]
-        ],
-        [
-          sym("if"),
-          [sym("f=="), [sym("fsub"), sym("r"), sym("r")], [sym("f"), 0.0]],
-          [
-            sym("if"),
-            [sym("f=="), [sym("fsub"), sym("e"), sym("e")], [sym("f"), 0.0]],
-            [sym("ret"), sym("r")]
-          ]
-        ],
-        [sym("ret"), [sym("fadd"), [sym("fmul"), sym("a"), sym("b")], sym("c")]]
       ]
     ],
     [
@@ -4806,7 +4747,7 @@ function xaBeWasmSimdFn(fn, ty, np, mc) {
   return [
     ty,
     nth(2n, pp),
-    xaObjWasmPpFix(nth(0n, pp), xaObjWasmPpImpMap(0n, 3n, new Map()), nth(3n, pp), null)
+    xaObjWasmPpFix(nth(0n, pp), xaObjWasmPpImpMap(0n, 4n, new Map()), nth(3n, pp), null)
   ];
 }
 
@@ -4823,8 +4764,8 @@ function xaBeWasmSimdCopyEncode(fs, cases, i, mc, bodies, exports) {
 }
 
 /**
- * Lower the verified SIMD128 fixture into a module importing host.trap (the memory-fault trap function 0) and
- * host.fma (rt_wasm_fma, function 1).
+ * Lower the SIMD128 opcode fixture with host.trap and separate f64/f32 signatures of host.fma.
+ * These host stubs exercise lane assembly, not the precision of the production soft helpers.
  */
 function xaBeWasmSimdFixtureBytes() {
   const parsed = xaAirParseMod(xaBeWasmSimdFixture());
@@ -4835,10 +4776,10 @@ function xaBeWasmSimdFixtureBytes() {
       ? xaAirModFuncs(m)
       : (() => { throw new Error(xaAirDrvJoinErrs(nth(1n, check), "")); })()
   );
-  const infos = mapPut(mapPut(mapPut(new Map(), "rt_wasm_fma", [1n]), "rt_wasm_oob_trap", [0n]), "__wasm_chk16_off", [2n]);
+  const infos = mapPut(mapPut(mapPut(mapPut(new Map(), "rt_fma_soft_f64", [1n]), "rt_fma_soft_f32", [2n]), "rt_wasm_oob_trap", [0n]), "__wasm_chk16_off", [3n]);
   const mc = mapPut(mapPut(new Map(), "nogc", new Map()), "fns", infos);
   const chk = nth(1n, xaBeWasmStubBody("__wasm_chk16_off", mc));
-  const copies = xaBeWasmSimdCopyEncode(tail(fs), xaBeWasmSimdCopyCases(), 4n, mc, [xaBeWasmSimdFn(head(fs), 0n, 0n, mc), [3n, null, reverse(chk)]], [["simd_run", 0n, 3n], ["memory", 2n, 0n]]);
+  const copies = xaBeWasmSimdCopyEncode(tail(fs), xaBeWasmSimdCopyCases(), 5n, mc, [xaBeWasmSimdFn(head(fs), 0n, 0n, mc), [3n, null, reverse(chk)]], [["simd_run", 0n, 4n], ["memory", 2n, 0n]]);
   return xaObjWasmEmit(
     [
       cons(
@@ -4848,10 +4789,11 @@ function xaBeWasmSimdFixtureBytes() {
           [[124n, 124n, 124n], [124n]],
           [null, null],
           [[126n, 126n], [127n]],
-          [[126n], [126n]]
+          [[126n], [126n]],
+          [[125n, 125n, 125n], [125n]]
         ]
       ),
-      cons(sym("imports"), [["host", "trap", 2n], ["host", "fma", 1n]]),
+      cons(sym("imports"), [["host", "trap", 2n], ["host", "fma", 1n], ["host", "fma", 5n]]),
       cons(sym("funcs"), head(copies)),
       cons(sym("memory"), [1n, 1n]),
       cons(sym("globals"), xaBeWasmGlobals(61440n, 0n, 0n, new Map())),

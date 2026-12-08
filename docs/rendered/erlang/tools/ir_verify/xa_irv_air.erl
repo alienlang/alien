@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 163 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 165 fns, 0 structs | 0 effectful]
 -module(alien_mod).
 -export([xav_air_id/1, xav_air_term_op_p/1, xav_air_tail_clause_p/1, xav_air_clauses_proper_p/1, xav_air_split_clauses_loop/3, xav_air_clauses_has_attr_p/2, xav_air_list_has_id_p/2, xav_air_fn_has_alloc_eff_p/1, xav_air_type_str/1, xav_air_parse_params_loop/2, xav_air_parse_dsts/1, xav_air_check_call_ext_args/2, xav_air_parse_inst/1, xav_air_parse_blk_ref/1, xav_air_opnd_vars/2, xav_air_opnds_vars_loop/2, xav_air_collect_blk_opnds_loop/2, xav_air_parse_sw_arms/2, xav_air_term_info/1, xav_air_collect_tgts_vars/2, xav_air_parse_blk_body/4, xav_air_battrs_has_handler_p/1, xav_air_all_val_params_p/1, xav_air_parse_blocks_loop/7, xav_air_check_tgt_list/8, xav_air_collect_inst_blk_refs/2, xav_air_partition_inst_blk_refs/3, xav_air_build_cfg_loop/7, xav_air_add_preds/3, xav_air_map_inter/2, xav_air_init_dom_loop/3, xav_air_inter_preds/4, xav_air_dom_pass/5, xav_air_rpo_loop/4, xav_air_dom_fixpt/6, xav_air_reg_defs_loop/8, xav_air_reg_insts_defs/7, xav_air_collect_all_defs/6, xav_air_check_uses_list/8, xav_air_check_blk_dom_insts/8, xav_air_check_all_dom/6, xav_air_inst_is_safepoint_p/2, xav_air_is_any_call_p/1, xav_air_p1_check_poisoned/4, xav_air_p1_check_call_args/5, xav_air_p1_add_dsts/4, xav_air_p1_step_insts/7, xav_air_p1_del_dsts/2, xav_air_p1_st_merge/2, xav_air_p1_st_eq_p/2, xav_air_p1_add_param_ptrs/2, xav_air_p1_prop_succs/5, xav_air_term_is_safepoint_p/2, xav_air_p1_step_bound/2, xav_air_p1_wl_loop/7, xav_air_tgts_to_ids/3, xav_air_index_blks_m/2, xav_air_count_ptr_vals/1, xav_air_op_rows/0, xav_air_build_op_map/2, xav_air_tc_slot_rows/0, xav_air_tc_slot_row/2, xav_air_builtin_clo_names/0, xav_air_build_str_set/2, xav_air_bi_alias_p/1, xav_air_var_opnd_p/1, xav_air_valid_ty_p/1, xav_air_raw_int_ty_p/1, xav_air_bitcast_bytes/1, xav_air_ty_in_p/2, xav_air_ty_name/1, xav_air_opnd_ty/2, xav_air_nth_opnd/2, xav_air_opnd_in_err/4, xav_air_opnds_in_err/5, xav_air_dst1_err/3, xav_air_dsts_in_err/3, xav_air_no_dst_err/2, xav_air_dsts_valid_err/2, xav_air_has_ptr_dst_p/1, xav_air_lead_ty/1, xav_air_after_ty/1, xav_air_kind_opnd_p/1, xav_air_struct_kind/2, xav_air_sym_opnd_p/1, xav_air_int_imm_p/1, xav_air_op_family_p/2, xav_air_type0_op_p/1, xav_air_mem_load_op_p/1, xav_air_mem_base_op_p/1, xav_air_raw_int_op_p/1, xav_air_ovf_op_p/1, xav_air_int_cmp_op_p/1, xav_air_h_pred_op_p/1, xav_air_h_val_op_p/1, xav_air_mem_base/1, xav_air_has_ptr_type_arg_p/1, xav_air_mem_value_err/5, xav_air_mem_typing_err/4, xav_air_tc_slot_name/1, xav_air_tc_idx_err/5, xav_air_tc_store_val_err/5, xav_air_tc_typing_err/4, xav_air_conv_typing_err/4, xav_air_l_misc_typing_err/4, xav_air_l_typing_err/4, xav_air_h_typing_err/4, xav_air_v_typing_err/4, xav_air_opnds_match_err/6, xav_air_dsts_match_err/3, xav_air_callee_name/1, xav_air_direct_sig/3, xav_air_all_val_tys_p/1, xav_air_ext_args_err/5, xav_air_ext_call_typing_err/4, xav_air_call_typing_err/5, xav_air_clo_new_err/4, xav_air_op_typing_err/6, xav_air_ptr_opnd_pos_ok_p/3, xav_air_ptr_opnds_err/5, xav_air_ptr_dst_ok_p/2, xav_air_clauses_ffi_cap_p/1, xav_air_fn_has_ffi_cap_p/1, xav_air_check_inst_types/3, xav_air_edges_types_err/5, xav_air_has_ty_p/2, xav_air_ret_guard_kind_p/1, xav_air_clause_attr/2, xav_air_rt_returns_val_p/2, xav_air_tailcall_types_err/4, xav_air_check_term_types/3, xav_air_check_blks_types/3, xav_air_check_insts_types/3, xav_air_pair_tys/2, xav_air_blk_param_tys/2, xav_air_result_tys/2, xav_air_sig_tys_err/2, xav_air_blk_params_valid_err/2, xav_air_fn_sig_err/4, xav_air_collect_sigs/2, xav_air_mod_privileged_p/1, xav_air_items_privileged_p/1, xav_air_verify_fn_form/3, xav_air_p1_add_param_ptrs_all/2, xav_air_init_fp_map/3, xav_air_init_fp_ty/2, xav_air_scan_mod_items/3, xav_air_verify_fns_loop/4, xav_air_eff_raw_inst_sp_p/2, xav_air_eff_scan_stmts/2, xav_air_eff_scan_blks/2, xav_air_eff_fn_body_sp_p/2, xav_air_eff_pass/3, xav_air_eff_fixpt/3, xav_air_verify_mod/1, xav_air_verify_mod_opts/2]).
 
@@ -154,18 +154,26 @@ xav_air_fn_has_alloc_eff_p(Attrs) ->
             end
     end.
 
-%% Parse type form -> canonical string ("ptr", "val", "i64", ..., or "vec")
+%% Parse type forms, preserving lane type and count for vector operations with mixed shapes.
 % -spec xav_air_type_str(any()) -> string().
 xav_air_type_str(Ty) ->
-    case is_atom(Ty) of
-        true -> al_str(Ty);
-        false -> case is_list(Ty) of
-            true -> string:lowercase(Ty);
-            false -> case ((is_list(Ty) andalso Ty =/= []) andalso
-                ((xav_air_id(al_car(Ty)) =:= "v") orelse (xav_air_id(al_car(Ty)) =:= "vec"))) of
-                true -> "vec";
-                false -> "unknown"
-            end
+    case (is_atom(Ty) orelse is_list(Ty)) of
+        true -> S = case is_atom(Ty) of
+            true -> al_str(Ty);
+            false -> string:lowercase(Ty)
+        end,
+        case al_truthy(xav_air_vec_ty_p(S)) of
+            true -> "unknown";
+            false -> S
+        end;
+        false -> case ((is_list(Ty) andalso Ty =/= []) andalso
+            (xav_list_len(Ty) =:= 3) andalso
+            ((xav_air_id(al_car(Ty)) =:= "v") orelse (xav_air_id(al_car(Ty)) =:= "vec")) andalso
+            al_truthy(xav_air_ty_in_p(xav_air_id(al_nth(1, Ty)), "scalar")) andalso
+            al_truthy(fixnump(al_nth(2, Ty))) andalso
+            (al_nth(2, Ty) > 0)) of
+            true -> ("vec:" ++ xav_air_id(al_nth(1, Ty)) ++ ":" ++ al_str(al_nth(2, Ty)));
+            false -> "unknown"
         end
     end.
 
@@ -1556,6 +1564,11 @@ xav_air_op_rows() ->
         ["v.max", 2, 2, nil],
         ["v.div", 2, 2, nil],
         ["v.sqrt", 1, 1, nil],
+        ["v.sdot", 3, 3, nil],
+        ["v.f16.widen", 2, 2, nil],
+        ["v.f16.narrow", 2, 2, nil],
+        ["l.f16.widen", 1, 1, nil],
+        ["l.f16.narrow", 1, 1, nil],
         ["v.or", 2, 2, nil],
         ["v.and", 2, 2, nil],
         ["v.xor", 2, 2, nil],
@@ -2122,21 +2135,56 @@ xav_air_bi_alias_p(Cn) ->
 xav_air_var_opnd_p(X) ->
     (is_atom(X) andalso (not (X =:= nil orelse X =:= [])) andalso (not (X =:= true))).
 
-%% Canonical AIR value types: the scalars of xa-air-scalar-type-bytes plus "vec", which xav-air-type-str folds every
-%% (v ELEM LANES) SIMD type to.
+%% Recognize canonical lane-typed vectors, excluding malformed vector type forms.
+% local
+% -spec xav_air_vec_ty_p(any()) -> boolean().
+xav_air_vec_ty_p(Ty) ->
+    case is_list(Ty) of true -> xav_str_starts_with_p(Ty, "vec:"); false -> nil end.
+
+%% Canonical AIR value types: scalar machine types, boxed values, pointers and lane-typed vectors.
 % -spec xav_air_valid_ty_p(any()) -> boolean().
 xav_air_valid_ty_p(Ty) ->
-    (is_list(Ty) andalso
-        ((Ty =:= "val") orelse
-            (Ty =:= "ptr") orelse
-            (Ty =:= "i64") orelse
-            (Ty =:= "i32") orelse
-            (Ty =:= "i16") orelse
-            (Ty =:= "i8") orelse
-            (Ty =:= "b1") orelse
-            (Ty =:= "f64") orelse
-            (Ty =:= "f32") orelse
-            (Ty =:= "vec"))).
+    case is_list(Ty) of
+        true ->
+            case (Ty =:= "val") of
+                AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                _ ->
+                    case (Ty =:= "ptr") of
+                        AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                        _ ->
+                            case (Ty =:= "i64") of
+                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                                _ ->
+                                    case (Ty =:= "i32") of
+                                        AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                        _ ->
+                                            case (Ty =:= "i16") of
+                                                AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                                                _ ->
+                                                    case (Ty =:= "i8") of
+                                                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                                                        _ ->
+                                                            case (Ty =:= "b1") of
+                                                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                                                _ ->
+                                                                    case (Ty =:= "f64") of
+                                                                        AlOr_8 when AlOr_8 =/= nil, AlOr_8 =/= false -> AlOr_8;
+                                                                        _ ->
+                                                                            case (Ty =:= "f32") of
+                                                                                AlOr_9 when AlOr_9 =/= nil, AlOr_9 =/= false -> AlOr_9;
+                                                                                _ ->
+                                                                                    xav_air_vec_ty_p(Ty)
+                                                                            end
+                                                                    end
+                                                            end
+                                                    end
+                                            end
+                                    end
+                            end
+                    end
+            end;
+        false -> nil
+    end.
 
 %% Unboxed raw integer types i8..i64 (xa-air-v-raw-int-type-p).
 % -spec xav_air_raw_int_ty_p(any()) -> boolean().
@@ -2167,43 +2215,46 @@ xav_air_bitcast_bytes(Ty) ->
 xav_air_ty_in_p(Ty, Cls) ->
     case (not is_list(Ty)) of
         true -> nil;
-        false -> case (Cls =:= "raw-int") of
-            true -> xav_air_raw_int_ty_p(Ty);
-            false -> case (Cls =:= "float") of
-                true -> ((Ty =:= "f64") orelse (Ty =:= "f32"));
-                false -> case (Cls =:= "scalar") of
-                    true -> case xav_air_raw_int_ty_p(Ty) of
-                        AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
-                        _ ->
-                            ((Ty =:= "f64") orelse (Ty =:= "f32"))
-                    end;
-                    false -> case (Cls =:= "mem-base") of
-                        true -> ((Ty =:= "val") orelse (Ty =:= "ptr"));
-                        false -> case (Cls =:= "int-or-ptr") of
-                            true -> case xav_air_raw_int_ty_p(Ty) of
-                                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
-                                _ ->
-                                    (Ty =:= "ptr")
-                            end;
-                            false -> case (Cls =:= "i64-or-ptr") of
-                                true -> ((Ty =:= "i64") orelse (Ty =:= "ptr"));
-                                false -> case (Cls =:= "val-or-i64") of
-                                    true -> ((Ty =:= "val") orelse (Ty =:= "i64"));
-                                    false -> case (Cls =:= "val-or-raw-int") of
-                                        true -> case (Ty =:= "val") of
-                                            AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                                            _ ->
-                                                xav_air_raw_int_ty_p(Ty)
-                                        end;
-                                        false -> case (Cls =:= "b1-or-raw-int") of
-                                            true -> case (Ty =:= "b1") of
-                                                AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+        false -> case (Cls =:= "vec") of
+            true -> xav_air_vec_ty_p(Ty);
+            false -> case (Cls =:= "raw-int") of
+                true -> xav_air_raw_int_ty_p(Ty);
+                false -> case (Cls =:= "float") of
+                    true -> ((Ty =:= "f64") orelse (Ty =:= "f32"));
+                    false -> case (Cls =:= "scalar") of
+                        true -> case xav_air_raw_int_ty_p(Ty) of
+                            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+                            _ ->
+                                ((Ty =:= "f64") orelse (Ty =:= "f32"))
+                        end;
+                        false -> case (Cls =:= "mem-base") of
+                            true -> ((Ty =:= "val") orelse (Ty =:= "ptr"));
+                            false -> case (Cls =:= "int-or-ptr") of
+                                true -> case xav_air_raw_int_ty_p(Ty) of
+                                    AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                                    _ ->
+                                        (Ty =:= "ptr")
+                                end;
+                                false -> case (Cls =:= "i64-or-ptr") of
+                                    true -> ((Ty =:= "i64") orelse (Ty =:= "ptr"));
+                                    false -> case (Cls =:= "val-or-i64") of
+                                        true -> ((Ty =:= "val") orelse (Ty =:= "i64"));
+                                        false -> case (Cls =:= "val-or-raw-int") of
+                                            true -> case (Ty =:= "val") of
+                                                AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                                                 _ ->
                                                     xav_air_raw_int_ty_p(Ty)
                                             end;
-                                            false -> case (Cls =:= "i64-or-i8") of
-                                                true -> ((Ty =:= "i64") orelse (Ty =:= "i8"));
-                                                false -> (Ty =:= Cls)
+                                            false -> case (Cls =:= "b1-or-raw-int") of
+                                                true -> case (Ty =:= "b1") of
+                                                    AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                                                    _ ->
+                                                        xav_air_raw_int_ty_p(Ty)
+                                                end;
+                                                false -> case (Cls =:= "i64-or-i8") of
+                                                    true -> ((Ty =:= "i64") orelse (Ty =:= "i8"));
+                                                    false -> (Ty =:= Cls)
+                                                end
                                             end
                                         end
                                     end
@@ -2584,7 +2635,7 @@ xav_air_mem_value_err(Dsts, Op, Mty, Rem, ValTy) ->
     case al_truthy(xav_air_mem_load_op_p(Op)) of
         true -> case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)))) of
             true -> (Op ++ " requires exactly 1 destination");
-            false -> case ((Op =:= "v.load") andalso (not (D0 =:= "vec"))) of
+            false -> case ((Op =:= "v.load") andalso (not al_truthy(xav_air_vec_ty_p(D0)))) of
                 true -> "v.load must produce a vec destination";
                 false -> case (not (D0 =:= Mty)) of
                     true -> (Op ++ " destination type " ++ xav_air_ty_name(D0) ++ " mismatches (type " ++ Mty ++ ")");
@@ -2627,7 +2678,7 @@ xav_air_mem_value_err(Dsts, Op, Mty, Rem, ValTy) ->
                         true -> case xav_air_no_dst_err(Dsts, Op) of
                             AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
                             _ ->
-                                case case (Mty =:= "vec") of
+                                case case al_truthy(xav_air_vec_ty_p(Mty)) of
                                     true -> nil;
                                     false -> "v.store (type T) must be a vector type"
                                 end of
@@ -3293,8 +3344,65 @@ xav_air_h_typing_err(Dsts, Op, Args, ValTy) ->
         end
     end.
 
-%% Typing of the SIMD ops (xa-air-v-check-inst-typing) with every (v ELEM LANES) type folded to "vec": vector
-%% operands and destinations, scalar lanes in and out, and an i64 movemask; no lane is ever a val or ptr.
+%% Check the mixed-shape signed dot and binary16 forms without relying on a compiler-side type check.
+% local
+% -spec xav_air_fpx_typing_err(xai_str_pair_list(), string(), any(), xai_str_str_map()) -> string() | nil.
+xav_air_fpx_typing_err(Dsts, Op, Args, ValTy) ->
+    A = xav_air_nth_opnd(Args, 0),
+    B = xav_air_nth_opnd(Args, 1),
+    Ty = xav_air_opnd_ty(B, ValTy),
+    case (Op =:= "l.f16.widen") of
+        true -> case xav_air_dst1_err(Dsts, "f32", Op) of
+            AlOr_1 when AlOr_1 =/= nil, AlOr_1 =/= false -> AlOr_1;
+            _ ->
+                xav_air_opnd_in_err(A, "i64", ValTy, Op)
+        end;
+        false -> case (Op =:= "l.f16.narrow") of
+            true -> case xav_air_dst1_err(Dsts, "i64", Op) of
+                AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
+                _ ->
+                    xav_air_opnd_in_err(A, "f32", ValTy, Op)
+            end;
+            false -> case (Op =:= "v.f16.widen") of
+                true -> case xav_air_dst1_err(Dsts, "vec:f32:4", Op) of
+                    AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
+                    _ ->
+                        case xav_air_opnd_in_err(A, "vec:i16:8", ValTy, Op) of
+                            AlOr_4 when AlOr_4 =/= nil, AlOr_4 =/= false -> AlOr_4;
+                            _ ->
+                                case (al_truthy(xav_air_int_imm_p(B)) andalso
+                                    (xav_list_len(B) =:= 2) andalso
+                                    ((al_nth(1, B) =:= 0) orelse (al_nth(1, B) =:= 1))) of
+                                    true -> nil;
+                                    false -> "v.f16.widen requires an (i 0) or (i 1) half selector"
+                                end
+                        end
+                end;
+                false -> case (Op =:= "v.f16.narrow") of
+                    true -> case xav_air_dst1_err(Dsts, "vec:i16:8", Op) of
+                        AlOr_5 when AlOr_5 =/= nil, AlOr_5 =/= false -> AlOr_5;
+                        _ ->
+                            xav_air_opnds_in_err(Args, "vec:f32:4", ValTy, Op, 0)
+                    end;
+                    false -> case xav_air_dst1_err(Dsts, "vec:i32:4", Op) of
+                        AlOr_6 when AlOr_6 =/= nil, AlOr_6 =/= false -> AlOr_6;
+                        _ ->
+                            case xav_air_opnd_in_err(A, "vec:i32:4", ValTy, Op) of
+                                AlOr_7 when AlOr_7 =/= nil, AlOr_7 =/= false -> AlOr_7;
+                                _ ->
+                                    case (((Ty =:= "vec:i16:8") orelse (Ty =:= "vec:i8:16")) andalso
+                                        (Ty =:= xav_air_opnd_ty(xav_air_nth_opnd(Args, 2), ValTy))) of
+                                        true -> nil;
+                                        false -> "v.sdot requires matching i8x16 or i16x8 operands"
+                                    end
+                            end
+                    end
+                end
+            end
+        end
+    end.
+
+%% Typing of the SIMD ops: vector operands and destinations, scalar lanes in and out, and an i64 movemask.
 % -spec xav_air_v_typing_err(xai_str_pair_list(), string(), any(), xai_str_str_map()) -> string() | nil.
 xav_air_v_typing_err(Dsts, Op, Args, ValTy) ->
     Mty = xav_air_lead_ty(Args),
@@ -3340,7 +3448,8 @@ xav_air_v_typing_err(Dsts, Op, Args, ValTy) ->
                             xav_air_opnd_in_err(xav_air_nth_opnd(Rem, 0), "vec", ValTy, "v.movemask operand")
                     end;
                     false -> case (Op =:= "v.extract") of
-                        true -> case (not (is_list(Mty) andalso ((Mty =:= "vec") orelse al_truthy(xav_air_ty_in_p(Mty, "scalar"))))) of
+                        true -> case (not (is_list(Mty) andalso
+                            (al_truthy(xav_air_vec_ty_p(Mty)) orelse al_truthy(xav_air_ty_in_p(Mty, "scalar"))))) of
                             true -> "v.extract needs a leading lane or vector (type T)";
                             false -> case (not ((is_list(Dsts) andalso Dsts =/= []) andalso al_null(al_cdr(Dsts)) andalso (D0 =:= Mty))) of
                                 true -> "v.extract needs one destination of its (type T)";
@@ -3580,11 +3689,18 @@ xav_air_op_typing_err(Dsts, Op, Args, ValTy, Sigm, Bclos) ->
                         _ ->
                             xav_air_clo_new_err(Args, ValTy, Sigm, Bclos)
                     end;
-                    false -> case al_truthy(xav_air_op_family_p(Op, "v.")) of
-                        true -> xav_air_v_typing_err(Dsts, Op, Args, ValTy);
-                        false -> case al_truthy(xav_air_op_family_p(Op, "h.")) of
-                            true -> xav_air_h_typing_err(Dsts, Op, Args, ValTy);
-                            false -> xav_air_l_typing_err(Dsts, Op, Args, ValTy)
+                    false -> case ((Op =:= "v.sdot") orelse
+                        (Op =:= "v.f16.widen") orelse
+                        (Op =:= "v.f16.narrow") orelse
+                        (Op =:= "l.f16.widen") orelse
+                        (Op =:= "l.f16.narrow")) of
+                        true -> xav_air_fpx_typing_err(Dsts, Op, Args, ValTy);
+                        false -> case al_truthy(xav_air_op_family_p(Op, "v.")) of
+                            true -> xav_air_v_typing_err(Dsts, Op, Args, ValTy);
+                            false -> case al_truthy(xav_air_op_family_p(Op, "h.")) of
+                                true -> xav_air_h_typing_err(Dsts, Op, Args, ValTy);
+                                false -> xav_air_l_typing_err(Dsts, Op, Args, ValTy)
+                            end
                         end
                     end
                 end
