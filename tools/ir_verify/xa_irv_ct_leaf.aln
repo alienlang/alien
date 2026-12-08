@@ -62,7 +62,7 @@
     ((or (fx= a 2) (fx= b 2)) 2)
     ((and (fx= (xcl-k a) 5) (fx= (xcl-k b) 5))
      (xcl-spv (xcl-min (xcl-splo a) (xcl-splo b)) (xcl-max (xcl-sphi a) (xcl-sphi b))))
-    ((or (xcl-stk-p a) (xcl-stk-p b)) 4)
+    ((or (xcl-stk-p a) (xcl-stk-p b) (fx= a 7) (fx= b 7)) 4)
     ((or (fx= a 0) (fx= b 0) (fx= a 3) (fx= b 3)) 0)
     ((and (fx= (xcl-k a) 1) (fx= (xcl-k b) 1))
      (if (or (fx< (xcl-ub a) 0) (fx< (xcl-ub b) 0)) 1 (xcl-pv (xcl-max (xcl-ub a) (xcl-ub b)))))
@@ -73,10 +73,10 @@
   (let ((j (xcl-join old new)))
     (cond ((fx= j old) old) ((fx= (xcl-k j) 5) 4) ((fx= (xcl-k j) 1) 1) (t j))))
 
-;; Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
-;; M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
+;; Result of an arithmetic instruction over value v: stack pointers and wide-pointer upper sentinel (7) become X (4),
+;; context/global provenance becomes M (0: may alias context/global -- loads as secret, forbids secret stores).
 (def xcl-norm ((v i64)) -> i64
-  (cond ((fx= v 2) 2) ((xcl-stk-p v) 4) ((or (fx= v 3) (fx= v 0)) 0) (t 1)))
+  (cond ((fx= v 2) 2) ((or (xcl-stk-p v) (fx= v 7)) 4) ((or (fx= v 3) (fx= v 0)) 0) (t 1)))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Machine state
@@ -167,7 +167,7 @@
          (xv (if (fx>= x 0) (xcl-rv st x) (xcl-pv 0))))
     (cond
       ((or (fx= bv 2) (fx= xv 2)) (vec 5 0 0))
-      ((fx= b -2) (vec 4 0 0))
+      ((or (fx= b -2) (and (fx= b -1) (fx= x -1))) (vec 4 0 0))
       ((xcl-stk-p xv) (vec 1 0 0))
       ((fx= (xcl-k bv) 5)
        (let ((u (xcl-ub xv)))
@@ -265,6 +265,8 @@
       ((and (fx= v 2) (fx= k 2)) (cons st "secret stored into the public context struct"))
       ((and (fx= v 2) (fx= k 4)) (cons st "secret stored to pc-relative global memory"))
       ((and (fx= v 2) (fx= k 6)) (cons st "secret stored through a pointer that may alias context or global memory"))
+      ((and (or (fx= v 3) (fx= v 0)) (or (fx= k 2) (fx= k 4) (fx= k 6)))
+       (cons st "context/global pointer stored into public-read memory"))
       ((fx= k 5) (cons st "secret-indexed memory access"))
       (t (cons st nil)))))
 
@@ -1001,8 +1003,9 @@
       (cond
         ((fx= b 56) (xcl-x86-0f38 code p0 (fx+ q 1) end pf rex))
         ((fx= b 58) (xcl-x86-0f3a code p0 (fx+ q 1) end pf rex))
-        ((fx= b 162) (xcl-pub n1 (list 0 1 2 3) -1 "cpuid"))
-        ((and (fx= b 1) (fx< (fx+ q 1) end) (fx= (at code (fx+ q 1)) 208)) (xcl-pub (fx+ n1 1) (list 0 2) -1 "xgetbv"))
+        ((fx= b 162) (xcl-ins n1 0 (list 0 1 2 3) (list 0 1) nil -1 "cpuid"))
+        ((and (fx= b 1) (fx< (fx+ q 1) end) (fx= (at code (fx+ q 1)) 208))
+         (xcl-ins (fx+ n1 1) 0 (list 0 2) (list 1) nil -1 "xgetbv"))
         ((and (fx>= b 128) (fx< b 144))
          (if (fx> (fx+ q 5) end) (xcl-bad 0 "truncated")
            (xcl-jcc (fx+ n1 4) (fx+ (fx+ addr (fx+ n1 4)) (xcl-s32 code (fx+ q 1))) (xcl-x86-cls (fx- b 128)) "jcc")))
@@ -1286,12 +1289,16 @@
            (good (and ok (not (fx= (fxand (at sh 1) 4) 0)) (fx> sz 0) (fx>= val (at sh 2)) (fx<= (fx+ val sz) (fx+ (at sh 2) (at sh 4)))
                       (fx<= (fx+ foff sz) (len s))
                       (or (fx= phnum 0) (xcl-ptload-ok s phoff phent phnum 0 val sz foff 0))))
-           (nm (if good (xcl-cstr s (fx+ stro (bytes-u32-at s e))) ""))
-           (rec (if good (vec foff val sz) nil))
-           (prev (if good (get acc nm) nil))
-           (next-v (if (or (null prev) (equal prev rec)) rec 'dup)))
+           (nm (if ok (xcl-cstr s (fx+ stro (bytes-u32-at s e))) ""))
+           (rec (if good (vec foff val sz) 'bad))
+           (prev (if ok (get acc nm) nil))
+           (next-v (cond
+                     ((not good) 'bad)
+                     ((eq prev 'bad) 'bad)
+                     ((or (null prev) (equal prev rec)) rec)
+                     (t 'dup))))
       (xcl-syms s shoff shnum so stro phoff phent phnum (fx+ i 1) n
-        (if good (put acc nm next-v) acc)))))
+        (if (and ok (fx> (len nm) 0)) (put acc nm next-v) acc)))))
 
 ;; Parse an ELF64 little-endian image: (vec arch syms) or an error string.
 (def xcl-elf ((s str))
@@ -1333,6 +1340,8 @@
         ((null e) (if req (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol not found")) (xcl-run-syms s arch syms (cdr names) req nil cnt))
                     (xcl-run-syms s arch syms (cdr names) req ok cnt)))
         ((eq e 'dup) (progn (print (cat "CT-LEAF FAIL " arch " " nm ": duplicate executable symbol definitions"))
+                       (xcl-run-syms s arch syms (cdr names) req nil (fx+ cnt 1))))
+        ((eq e 'bad) (progn (print (cat "CT-LEAF FAIL " arch " " nm ": symbol failed executable PT_LOAD/section validation"))
                        (xcl-run-syms s arch syms (cdr names) req nil (fx+ cnt 1))))
         (t (let* ((pol (let ((p (xcl-policy arch nm))) (if (null p) (vec 2 0) p)))
                   (r (xcl-audit s (at e 0) (at e 2) (at e 1) arch nm pol)))

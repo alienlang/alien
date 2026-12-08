@@ -263,7 +263,7 @@ func xclJoin(a int64, b int64) int64 {
 		return 2
 	} else if ((xclK(a) == 5) && (xclK(b) == 5)) {
 		return xclSpv(xclMin(xclSplo(a), xclSplo(b)), xclMax(xclSphi(a), xclSphi(b)))
-	} else if (alTruthy(xclStkP(a)) || alTruthy(xclStkP(b))) {
+	} else if (alTruthy(xclStkP(a)) || alTruthy(xclStkP(b)) || (a == 7) || (b == 7)) {
 		return 4
 	} else if ((a == 0) || (b == 0) || (a == 3) || (b == 3)) {
 		return 0
@@ -292,12 +292,12 @@ func xclWiden(old int64, new_2 int64) int64 {
 	}
 }
 
-// Result of an arithmetic instruction over value v: stack pointers become X, context/global provenance becomes
-// M (0: may alias context/global -- loads as secret, forbids secret stores), and scalar bounds are dropped.
+// Result of an arithmetic instruction over value v: stack pointers and wide-pointer upper sentinel (7) become X (4),
+// context/global provenance becomes M (0: may alias context/global -- loads as secret, forbids secret stores).
 func xclNorm(v int64) int64 {
 	if (v == 2) {
 		return 2
-	} else if alTruthy(xclStkP(v)) {
+	} else if (alTruthy(xclStkP(v)) || (v == 7)) {
 		return 4
 	} else if ((v == 3) || (v == 0)) {
 		return 0
@@ -465,7 +465,7 @@ func xclEa(st any, mem any) any {
 	xv := func() any { if (x >= 0) { return xclRv(st, x) }; return xclPv(0) }()
 	if ((bv == 2) || (xv == 2)) {
 		return []any{5, 0, 0}
-	} else if (b == -2) {
+	} else if ((b == -2) || ((b == -1) && (x == -1))) {
 		return []any{4, 0, 0}
 	} else if alTruthy(xclStkP(xv)) {
 		return []any{1, 0, 0}
@@ -651,6 +651,8 @@ func xclStore(st any, ea any, w int64, v int64, sp int64) any {
 		return alCons(st, "secret stored to pc-relative global memory")
 	} else if ((v == 2) && (k == 6)) {
 		return alCons(st, "secret stored through a pointer that may alias context or global memory")
+	} else if (((v == 3) || (v == 0)) && ((k == 2) || (k == 4) || (k == 6))) {
+		return alCons(st, "context/global pointer stored into public-read memory")
 	} else if (k == 5) {
 		return alCons(st, "secret-indexed memory access")
 	} else {
@@ -2415,9 +2417,9 @@ func xclX860f(code string, p0 int64, q int64, end int64, addr int64, pf int64, r
 		} else if (b == 58) {
 			return xclX860f3a(code, p0, alWrap((q + 1)), end, pf, rex)
 		} else if (b == 162) {
-			return xclPub(n1, []any{0, 1, 2, 3}, -1, "cpuid")
+			return xclIns(n1, 0, []any{0, 1, 2, 3}, []any{0, 1}, nil, -1, "cpuid")
 		} else if ((b == 1) && (alWrap((q + 1)) < end) && (alAt(code, alWrap((q + 1))) == 208)) {
-			return xclPub(alWrap((n1 + 1)), []any{0, 2}, -1, "xgetbv")
+			return xclIns(alWrap((n1 + 1)), 0, []any{0, 2}, []any{1}, nil, -1, "xgetbv")
 		} else if ((b >= 128) && (b < 144)) {
 			if (alWrap((q + 5)) > end) {
 				return xclBad(0, "truncated")
@@ -3183,10 +3185,20 @@ func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, phoff int
 				)
 			},
 		)
-		nm := func() any { if alTruthy(good) { return xclCstr(s, alWrap((stro + bytesU32At(s, e)))) }; return "" }()
-		rec := func() any { if alTruthy(good) { return []any{foff, val, sz} }; return nil }()
-		prev := func() any { if alTruthy(good) { return alGet(acc, nm) }; return nil }()
-		nextV := func() any { if ((prev == nil) || alEqual(prev, rec)) { return rec }; return alSym("dup") }()
+		nm := func() any { if alTruthy(ok) { return xclCstr(s, alWrap((stro + bytesU32At(s, e)))) }; return "" }()
+		rec := func() any { if alTruthy(good) { return []any{foff, val, sz} }; return alSym("bad") }()
+		prev := func() any { if alTruthy(ok) { return alGet(acc, nm) }; return nil }()
+		nextV := func() any {
+			if (!alTruthy(good)) {
+				return alSym("bad")
+			} else if alEq(prev, alSym("bad")) {
+				return alSym("bad")
+			} else if ((prev == nil) || alEqual(prev, rec)) {
+				return rec
+			} else {
+				return alSym("dup")
+			}
+		}()
 		return xclSyms(
 			s,
 			shoff,
@@ -3198,7 +3210,7 @@ func xclSyms(s string, shoff int64, shnum int64, so int64, stro int64, phoff int
 			phnum,
 			alWrap((i + 1)),
 			n,
-			func() any { if alTruthy(good) { return alPut(acc, nm, nextV) }; return acc }(),
+			func() any { if (alTruthy(ok) && (alLen(nm) > 0)) { return alPut(acc, nm, nextV) }; return acc }(),
 		)
 	}
 }
@@ -3300,6 +3312,9 @@ func xclRunSyms(s string, arch string, syms any, names any, req bool, ok bool, c
 			}
 		} else if alEq(e, alSym("dup")) {
 			print(alCat("CT-LEAF FAIL ", arch, " ", nm, ": duplicate executable symbol definitions"))
+			return xclRunSyms(s, arch, syms, alTail(names), req, nil, alWrap((cnt + 1)))
+		} else if alEq(e, alSym("bad")) {
+			print(alCat("CT-LEAF FAIL ", arch, " ", nm, ": symbol failed executable PT_LOAD/section validation"))
 			return xclRunSyms(s, arch, syms, alTail(names), req, nil, alWrap((cnt + 1)))
 		} else {
 			pol := func() any {

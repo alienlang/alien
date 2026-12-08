@@ -139,7 +139,7 @@ xcl_a64_dpi(W) ->
     K = xcl_ab(W, 23, 3),
     S = (xcl_ab(W, 29, 1) =:= 1),
     case (K < 2) of
-        true -> xcl_pub(4, xcl_az(Rd), -1, "adr");
+        true -> xcl_ins(4, 12, xcl_az(Rd), nil, al_vec([-2, -1, 0, 0, 0, 1]), -1, "adr");
         false -> case (K =:= 2) of
             true -> Imm = al_wrap((xcl_ab(W, 10, 12) bsl (case (xcl_ab(W, 22, 1) =:= 1) of
     true -> 12;
