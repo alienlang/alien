@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 143 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 152 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_bang_of/1, xa_nt_amp_base/1, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_step_p/2, xa_nt_proj_root/2, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
+-export([xa_nt_err/1, xa_nt_head_name/1, xa_nt_head_p/2, xa_nt_head_any_p/1, xa_nt_import_aliases/2, xa_nt_any_top_p/1, xa_nt_any_p/1, xa_nt_desugar_forms/1, xa_nt_nested_roots/2, xa_nt_case_bodies/2, xa_nt_head_cand/1, xa_nt_chk_nested/2, xa_nt_ds_list/3, xa_nt_ds_body/3, xa_nt_valid_sym_p/1, xa_nt_valid_binder_p/1, xa_nt_valid_type_ident_p/1, xa_nt_numeric_text_p/1, xa_nt_valid_type_sym_p/1, xa_nt_chk_tparams/2, xa_nt_chk_hdr/1, xa_nt_chk_base/1, xa_nt_chk_field/1, xa_nt_len_slot/1, xa_nt_chk_no_len_param/2, xa_nt_hdr_tparams/2, xa_nt_desugar_form/1, xa_nt_decl_args/2, xa_nt_unit/2, xa_nt_nested_err/0, xa_nt_marker_p/1, xa_nt_strip_marker/1, xa_nt_carrier_spec/1, xa_nt_carrier_p/1, xa_nt_carrier_base/1, xa_nt_chk_carrier/1, xa_nt_meta/1, xa_nt_meta_tparams/2, xa_nt_meta_form_p/1, xa_nt_collect_metas/2, xa_nt_step_name/2, xa_nt_mentions_p/2, xa_nt_plain_tps/2, xa_nt_fmt_path/2, xa_nt_resolve_chain/3, xa_nt_resolve_chain_next/5, xa_nt_code_rk/1, xa_nt_affine_raw_p/1, xa_nt_seed_reps/2, xa_nt_names/2, xa_nt_collect_bases/2, xa_nt_collect_all/3, xa_nt_collect_bodies/2, xa_nt_unwrap_top/1, xa_nt_meta_forms/2, xa_nt_seed_typmeta/2, xa_nt_scan_seed/2, xa_nt_imported_names/2, xa_nt_drop_names/3, xa_nt_helper_seed/3, xa_nt_helper_put/3, xa_nt_helper_names/2, xa_nt_defun_name/1, xa_nt_chk_helper_redefs/7, xa_nt_chk_helper_hits/2, xa_nt_helper_clash/2, xa_nt_genfn_count/2, xa_nt_rep/2, xa_nt_rep_test/3, xa_nt_raw_read/4, xa_nt_tpsyms/1, xa_nt_mk_fn/3, xa_nt_strip_nil/1, xa_nt_acc_fn/3, xa_nt_with_fn/3, xa_nt_pred_fn/3, xa_nt_expand_decl/3, xa_nt_code/2, xa_nt_code_of_raw/2, xa_nt_norm_code/2, xa_nt_code_p/1, xa_nt_code_name/1, xa_nt_code_cls/1, xa_nt_internal_type_head_p/1, xa_nt_cast_head_p/1, xa_nt_cast_type/1, xa_nt_cast_code/2, xa_nt_code_cls_of/1, xa_nt_member_cls/2, xa_nt_members/1, xa_nt_members_inner/1, xa_nt_overlap/4, xa_nt_chk_pred_call/3, xa_nt_disp/1, xa_nt_pred_name/2, xa_nt_chk_pred_value/2, xa_nt_code_has_nt_p/1, xa_nt_list_has_nt_p/1, xa_nt_all_known_p/1, xa_nt_common_p/2, xa_nt_code_disp/1, xa_nt_disp_list/2, xa_nt_ident/1, xa_nt_known_p/1, xa_nt_chk_eq_call/3, xa_nt_eq_err/3, xa_nt_chk_case_mono/5, xa_nt_case_lit/1, xa_nt_lit_kind/1, xa_nt_lit_kind_list/1, xa_nt_coll_op_p/1, xa_nt_chk_coll_call/3, xa_nt_eq_op_p/1, xa_nt_refined_name_p/3, xa_nt_grefined_name/3, xa_nt_gchk_refined/4, xa_nt_gchk_refined_args/4, xa_nt_chk_sym_val/3, xa_nt_chk_mono_call/6, xa_nt_gmember_code/2, xa_nt_gcode/3, xa_nt_gcode_list/4, xa_nt_gchk_call/5, xa_nt_gchk_apply/4, xa_nt_gchk_refined_all/4, xa_nt_geq_code/3, xa_nt_strip_struct_pfx/2, xa_nt_gcast_term/2, xa_nt_ntu_p/1, xa_nt_ntb_p/1, xa_nt_amp_of/1, xa_nt_rw_ref/4, xa_nt_bang_of/1, xa_nt_amp_base/1, xa_nt_head_ref/2, xa_nt_rw_type/2, xa_nt_rw_types/3, xa_nt_rw_params/3, xa_nt_rw_tail/2, xa_nt_rw_binds/3, xa_nt_typed_bind_p/1, xa_nt_rw_expr/2, xa_nt_rw_variants/3, xa_nt_rw_vfields/3, xa_nt_rw_list/3, xa_nt_rw_forms/2, xa_nt_affine_acc_name/3, xa_nt_proj_step_p/2, xa_nt_proj_root/2, xa_nt_proj_call_p/2, xa_nt_unproj_args/3, xa_nt_mod_rw_prefixed/3]).
 
 %% Raises a newtype declaration diagnostic with the exact `Macro expansion error:` prefix the old macro produced.
 xa_nt_err(Msg) ->
@@ -830,25 +830,167 @@ xa_nt_seed_typmeta(Ms, St) ->
             xa_nt_seed_typmeta(al_cdr(Ms), St3)
     end.
 
-%% Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without one).
+%% Scan pre-pass seeding of stypes from the expanded forms' newtype records (fast no-op without a record or an imported
+%% newtype). A definition sharing its name with a generated helper of a local or imported newtype is rejected first,
+%% and the imported names stay in ` ?nt_names`, so erasure rewrites their helper calls in a unit with local newtypes too.
 xa_nt_scan_seed(Forms, Mod) ->
     Ms = xa_nt_meta_forms(Forms, nil),
-    case (Ms =:= nil orelse Ms =:= []) of
+    Tt = xa_cmod_typtbl(Mod),
+    St = case (Tt =:= nil orelse Tt =:= []) of
+        true -> nil;
+        false -> al_car(al_cdr(Tt))
+    end,
+    Imp = xa_nt_imported_names(St, Ms),
+    case ((Ms =:= nil orelse Ms =:= []) andalso (Imp =:= nil orelse Imp =:= [])) of
         true -> Mod;
-        false ->
-            Tt = xa_cmod_typtbl(Mod),
-            Ft = case (Tt =:= nil orelse Tt =:= []) of
+        false -> case (Ms =:= nil orelse Ms =:= []) of
+            true -> _Hr = xa_nt_chk_helper_redefs(Forms, St, nil, nil, xa_nt_helper_seed(Imp, St, nil), nil, nil),
+            Mod;
+            false -> Ft = case (Tt =:= nil orelse Tt =:= []) of
                 true -> nil;
                 false -> al_car(Tt)
             end,
-            St = case (Tt =:= nil orelse Tt =:= []) of
-                true -> nil;
-                false -> al_car(al_cdr(Tt))
-            end,
             St1 = xa_nt_collect_bases(Ms, St),
-            St2 = xa_sb_put(" ?nt_names", xa_nt_names(Ms, nil), xa_nt_seed_typmeta(Ms, St1)),
+            _Hr_1 = xa_nt_chk_helper_redefs(Forms, St1, nil, nil, xa_nt_helper_seed(Imp, St1, nil), nil, nil),
+            St2 = xa_sb_put(" ?nt_names", xa_append_fast(xa_nt_names(Ms, nil), Imp), xa_nt_seed_typmeta(Ms, St1)),
             xa_cmod_set_typtbl(Mod, [Ft, St2])
+        end
     end.
+
+%% Newtype names stypes `st` already records (the sibling and imported newtypes the interface pass of a separately
+%% compiled unit seeds) that no record of `ms` declares again, so a re-scan never reserves a local newtype's own helpers.
+xa_nt_imported_names(St, Ms) ->
+    Ns = case (St =:= nil orelse St =:= []) of
+        true -> nil;
+        false -> xa_sb_get_val(" ?nt_names", St)
+    end,
+    case al_null((is_list(Ns) andalso Ns =/= [])) of
+        true -> nil;
+        false -> xa_nt_drop_names(Ns, xa_nt_names(Ms, nil), nil)
+    end.
+
+%% Names of `ns` that are not members of `local`, in order.
+xa_nt_drop_names(Ns, Local, Acc) ->
+    case al_null((is_list(Ns) andalso Ns =/= [])) of
+        true -> lists:reverse(Acc);
+        false -> case al_truthy(member(al_car(Ns), Local)) of
+            true -> xa_nt_drop_names(al_cdr(Ns), Local, Acc);
+            false -> xa_nt_drop_names(al_cdr(Ns), Local, al_cons(al_car(Ns), Acc))
+        end
+    end.
+
+%% Helper map `name -> newtype` of the imported newtypes `ns`: their helpers are as reserved in the unit as local ones.
+xa_nt_helper_seed(Ns, St, Hm) ->
+    case (Ns =:= nil orelse Ns =:= []) of
+        true -> Hm;
+        false ->
+            xa_nt_helper_seed(
+                al_cdr(Ns),
+                St,
+                xa_nt_helper_put(xa_nt_helper_names(al_car(Ns), St), al_car(Ns), Hm)
+            )
+    end.
+
+%% Adds helper names `hs` of newtype `n` to helper map `hm`.
+xa_nt_helper_put(Hs, N, Hm) ->
+    case (Hs =:= nil orelse Hs =:= []) of
+        true -> Hm;
+        false -> xa_nt_helper_put(al_cdr(Hs), N, xa_sb_put(al_car(Hs), N, Hm))
+    end.
+
+%% Generated helper names of newtype `n` in emission order: `make-<n>`, `<n>-p` (not for an affine newtype),
+%% `<n>-<field>` and `<n>-with-<field>`, the names `xa-nt-expand-decl` defines and `xa-nte-add-helpers` erases.
+xa_nt_helper_names(N, St) ->
+    M = xa_sb_get_val((" ?ntmeta:" ++ N), St),
+    Rep = xa_nt_rep(N, St),
+    Fld = al_nth(4, M),
+    Mp = xa_split_mod_prefix(N),
+    Tl = [(N ++ ("-" ++ Fld)), (N ++ ("-with-" ++ Fld))],
+    Mk = (al_car(Mp) ++ ("make-" ++ al_cdr(Mp))),
+    case ((is_list(Rep) andalso Rep =/= []) andalso al_truthy(al_nth(2, Rep))) of
+        true -> al_cons(Mk, Tl);
+        false -> [Mk | al_cons((N ++ "-p"), Tl)]
+    end.
+
+%% Lowercased name of an expanded top-level `defun` / `defun-local` (module wrapper removed), or nil.
+xa_nt_defun_name(F) ->
+    case ((is_list(F) andalso F =/= []) andalso
+        is_atom(al_car(F)) andalso
+        al_truthy(xa_str_in(al_str(al_car(F)), "defun", "defun-local")) andalso
+        al_pairp(al_cdr(F))) of
+        true ->
+            H = xa_def_hdr_name(al_nth(1, F)),
+            case (is_atom(H) andalso (not (H =:= nil orelse H =:= []))) of
+                true -> string:lowercase(al_str(H));
+                false -> nil
+            end;
+        false -> nil
+    end.
+
+%% Rejects a unit in which a generated newtype helper shares its name with any other definition (a user `def`, or a
+%% struct, ADT or other newtype helper): the checkers would type its calls with that definition while erasure rewrites
+%% them to the helper's guard identity. The helpers of a local record directly follow it (`pend`: the names still
+%% expected, of newtype `own`); `hm` maps each generated name to its newtype (seeded with the imported newtypes') and
+%% `defs` lists every other name, newest first, so the first clashing definition in source order is the one reported
+%% (as `alien-eval` reports it). The embedded stdlib block (`instd`) is skipped: a helper may shadow a stdlib name.
+xa_nt_chk_helper_redefs(Forms, St, Pend, Own, Hm, Defs, Instd) ->
+    case al_null((is_list(Forms) andalso Forms =/= [])) of
+        true ->
+            case (Hm =:= nil orelse Hm =:= []) of
+                true -> true;
+                false -> xa_nt_chk_helper_hits(lists:reverse(Defs), Hm)
+            end;
+        false ->
+            F = xa_nt_unwrap_top(al_car(Forms)),
+            Dn = case al_truthy(Instd) of
+                true -> nil;
+                false -> xa_nt_defun_name(F)
+            end,
+            case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= '__xa_std_begin')) of
+                true -> xa_nt_chk_helper_redefs(al_cdr(Forms), St, nil, nil, Hm, Defs, true);
+                false -> case ((is_list(F) andalso F =/= []) andalso (al_car(F) =:= '__xa_std_end')) of
+                    true -> xa_nt_chk_helper_redefs(al_cdr(Forms), St, nil, nil, Hm, Defs, nil);
+                    false -> case al_truthy(Instd) of
+                        true -> xa_nt_chk_helper_redefs(al_cdr(Forms), St, nil, nil, Hm, Defs, true);
+                        false -> case al_truthy(xa_nt_meta_form_p(F)) of
+                            true -> xa_nt_chk_helper_redefs(
+                                al_cdr(Forms),
+                                St,
+                                xa_nt_helper_names(al_nth(1, F), St),
+                                al_nth(1, F),
+                                Hm,
+                                Defs,
+                                nil
+                            );
+                            false -> case (is_list(Dn) andalso (is_list(Pend) andalso Pend =/= []) andalso (Dn =:= al_car(Pend))) of
+                                true -> case al_truthy(xa_sb_has_p(Dn, Hm)) of
+                                    true -> xa_nt_helper_clash(Dn, Own);
+                                    false -> xa_nt_chk_helper_redefs(al_cdr(Forms), St, al_cdr(Pend), Own, xa_sb_put(Dn, Own, Hm), Defs, nil)
+                                end;
+                                false -> case is_list(Dn) of
+                                    true -> xa_nt_chk_helper_redefs(al_cdr(Forms), St, nil, nil, Hm, al_cons(Dn, Defs), nil);
+                                    false -> xa_nt_chk_helper_redefs(al_cdr(Forms), St, nil, nil, Hm, Defs, nil)
+                                end
+                            end
+                        end
+                    end
+                end
+            end
+    end.
+
+%% Final step of `xa-nt-chk-helper-redefs`: the first name of `ds` (source order) that is a generated helper raises.
+xa_nt_chk_helper_hits(Ds, Hm) ->
+    case (Ds =:= nil orelse Ds =:= []) of
+        true -> true;
+        false -> case al_truthy(xa_sb_has_p(al_car(Ds), Hm)) of
+            true -> xa_nt_helper_clash(al_car(Ds), xa_sb_get_val(al_car(Ds), Hm));
+            false -> xa_nt_chk_helper_hits(al_cdr(Ds), Hm)
+        end
+    end.
+
+%% Raises the helper collision diagnostic for generated name `h` of newtype `n`.
+xa_nt_helper_clash(H, N) ->
+    xa_nt_err(("helper " ++ (H ++ (" of newtype " ++ (N ++ (" collides with another definition of " ++ (H ++ " in this unit"))))))).
 
 %% Number of generated helper defuns following a newtype record (three for an affine newtype, which has no `-p`).
 xa_nt_genfn_count(F, Mod) ->
