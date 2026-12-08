@@ -124,23 +124,17 @@ Explore the Alien Stack at a glance: click any pillar icon or link below to jump
 Alien is a pure, zero-libc native language compiling S-expression ASTs through **AIR** to **[10 targets](docs/MULTI-TARGET.md#1-supported-targets--default-static-invariant)** (x86-64, AArch64, `wasm32`).
 Green actors, gradual-to-strict types, machine-checked proofs, and 9-language rendering come built in.
 
-<!-- BENCH:HIGHLIGHTS_SPEED:START -->
 - **Fast Compilation & Native Speed:**
   - Compiles **9.7x–53.8x faster** than C `-O2` / Rust `-O` (**~45 ms** cold)
   - Beats C `-O2`, Rust `-O` (**1.9x–6.3x**), Go, Node, Erlang, and Python on [Mini-Alien runtime](docs/benchmarks.md#3-runtime-comparison)
-<!-- BENCH:HIGHLIGHTS_SPEED:END -->
-<!-- BENCH:HIGHLIGHTS_TOKENS:START -->
 - **Zero Syntax Overhead & Lowest Token Cost:**
   - **1.5x–1.9x fewer LLM tokens** (**12.0k** vs 18.3k–22.5k) than Go, Rust, and C
   - **2.0x–2.5x fewer LOC** than Go, Rust, and C
-<!-- BENCH:HIGHLIGHTS_TOKENS:END -->
-<!-- BENCH:HIGHLIGHTS_CONC:START -->
 - **Lock-Free Parallelism & Green Actors (`--acr` · [ACR](docs/ACR.md) · [Benchmarks](bench/acr/conc_bench/README.md)):**
   - **667.6k req/s** HTTP/1.1 keep-alive
   - **0.92 KB/actor** at 50k actors
   - **70.7 ns/hop** actor ping-pong
   - Beats Go **1.2x–3.2x**, Erlang **2.7x–7.4x**, and Node **1.1x–4.8x**
-<!-- BENCH:HIGHLIGHTS_CONC:END -->
 - **Compact Standalone Native Binaries:**
   - Emits **355-380 KB** static zero-libc ELF64 executables with no VM or runtime dependencies ([binary footprint](docs/benchmarks.md#72-code--compiled-binary-footprint)).
   - **15x** smaller than Go (`5.65 MB`) and **28x** smaller than Rust (`10.78 MB`), second only to dynamic C (`66 KB`).
