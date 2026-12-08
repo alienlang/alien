@@ -81,7 +81,8 @@
           "segments_partition" "blocks_partition" "spaced_count_le" "segments_count_le" "cost_segments_le"
           "cost_blocks_le" "runSeg_eq_runCall" "segLen_props" "split_invariant" "split_invariant_seq"
           "block_step_frames" "block_inputs" "block_step_run" "segLen_end" "schedOk_runCall" "completions_count"
-          "cost_blocks_run" "schedule_when" "ring_wrap_ok" "ring_no_overflow" "when_delta_ok" "ring_fifo"
+          "cost_blocks_run" "schedule_when" "hist_run" "fade_start_replays" "starts_count" "cost_starts_run"
+          "unit_atomic" "schedule_staged" "ring_wrap_ok" "ring_no_overflow" "when_delta_ok" "ring_fifo"
           "contents_pushN" "writes_invisible" "contents_release" "ring_protocol" "occ_refines" "slot_refines"
           "drain_facts" "drain_within_prefix" "malformed_skipped" "drain_budget_stop" "drain_skipped"
           "group_atomic" "applied_frames_monotone" "drain_exact" "schedule_on_time"))
@@ -123,13 +124,17 @@
   (def- code-lines ((text str)) -> (list str)
     (code-lines-from (split-lines text) 0 nil))
 
+  ;; The block-comment depth at the end of lines, from depth (0 when every block comment is closed).
+  (def- final-depth ((lines (list str)) (depth i64)) -> i64
+    (if (null lines) depth (final-depth (cdr lines) (cdr (code-scan (car lines) 0 depth "")))))
+
+  ;; The end of the identifier (identifier bytes and `.`) that starts at i in text.
+  (def- ident-end ((text str) (i i64)) -> i64
+    (if (and (fx< i (len text)) (or (ident-byte-p (byte text i)) (fx= (byte text i) 46))) (ident-end text (fx+ i 1)) i))
+
   ;; The name after a line-initial `theorem `, or "" when the line declares no theorem.
   (def- theorem-name ((line str)) -> str
-    (if (starts-with line "theorem ")
-      (let* ((rest (sub line 8 (len line)))
-             (sp (string-find rest " " 0)))
-        (if (fx< sp 0) (trim-right rest) (sub rest 0 sp)))
-      ""))
+    (if (starts-with line "theorem ") (sub line 8 (ident-end line 8)) ""))
 
   ;; Collect the names of line-initial theorem declarations in order.
   (def- collect-names ((lines (list str)) (acc (list str))) -> (list str)
@@ -142,28 +147,25 @@
   (def cert-theorem-names ((text str)) -> (list str)
     (collect-names (code-lines text) nil))
 
-  ;; Count the code lines that are exactly line.
-  (def- count-lines-eq ((lines (list str)) (line str) (n i64)) -> i64
-    (cond ((null lines) n)
-          ((equal (trim-right (car lines)) line) (count-lines-eq (cdr lines) line (fx+ n 1)))
-          (t (count-lines-eq (cdr lines) line n))))
-
   ;; True when the left-trimmed line starts with keyword as a whole word (followed by a blank or the line end).
   (def- keyword-line-p ((line str) (keyword str)) -> bool
     (let ((tl (trim-left line)))
       (and (starts-with tl keyword) (or (fx= (len tl) (len keyword)) (blank-byte-p (byte tl (len keyword)))))))
 
-  ;; Count the code lines that start with keyword as a whole word.
-  (def- count-lines-prefix ((lines (list str)) (keyword str) (n i64)) -> i64
-    (cond ((null lines) n)
-          ((keyword-line-p (car lines) keyword) (count-lines-prefix (cdr lines) keyword (fx+ n 1)))
-          (t (count-lines-prefix (cdr lines) keyword n))))
-
-  ;; Words no certificate source may contain in its code (comments are not code).
+  ;; Words no certificate source may contain in its code (comments are not code). Together with the forbidden
+  ;; characters they exclude every command but the four declaration forms, and every modifier and attribute.
   (def- forbidden-tokens () -> (list str)
     (list "import" "axiom" "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
           "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
-          "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "section" "open" "export" "universe"))
+          "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "section" "open" "export" "universe"
+          "variable" "include" "omit" "class" "public" "nonrec" "meta" "local" "scoped" "deriving" "infix"
+          "infixl" "infixr" "prefix" "postfix" "macro_rules" "elab_rules" "declare_syntax_cat" "run_cmd"
+          "run_meta" "run_elab" "simproc" "dsimproc" "initialize" "builtin_initialize" "opaque_def"))
+
+  ;; Characters no certificate source may contain in its code: string literals (which could hide comment
+  ;; markers from the scans), guillemet identifiers, attributes, commands, and quotations.
+  (def- forbidden-chars () -> (list str)
+    (list "\"" "«" "»" "@[" "#" "`"))
 
   ;; The forbidden words that occur in code, as violation messages.
   (def- token-violations ((code str) (toks (list str)) (acc (list str))) -> (list str)
@@ -172,11 +174,20 @@
            (token-violations code (cdr toks) (cons (cat "forbidden word '" (car toks) "'") acc)))
           (t (token-violations code (cdr toks) acc))))
 
-  ;; True when a code line is at column 0 and does not start a declaration or the namespace block.
-  (def- stray-top-p ((line str)) -> bool
-    (and (fx> (len line) 0) (not (blank-byte-p (byte line 0)))
-         (not (or (starts-with line "def ") (starts-with line "structure ") (starts-with line "inductive ")
-                  (starts-with line "theorem ") (starts-with line "namespace ") (starts-with line "end ")))))
+  ;; The forbidden characters that occur in code, as violation messages.
+  (def- char-violations ((code str) (cs (list str)) (acc (list str))) -> (list str)
+    (cond ((null cs) (reverse acc))
+          ((fx>= (string-find code (car cs) 0) 0)
+           (char-violations code (cdr cs) (cons (cat "forbidden character '" (car cs) "'") acc)))
+          (t (char-violations code (cdr cs) acc))))
+
+  ;; True when a top-level line declares one name: `def`, `structure`, `inductive`, or `theorem`, one space, and
+  ;; an identifier that starts with a letter or `_`.
+  (def- decl-line-p ((line str)) -> bool
+    (let ((k (cond ((starts-with line "def ") 4) ((starts-with line "structure ") 10)
+                   ((starts-with line "inductive ") 10) ((starts-with line "theorem ") 8) (t -1))))
+      (and (fx> k 0) (fx< k (len line))
+           (let ((b (byte line k))) (or (and (fx>= b 97) (fx<= b 122)) (and (fx>= b 65) (fx<= b 90)) (fx= b 95))))))
 
   ;; True when an indented code line starts a declaration, which would hide it from the theorem and contract scans.
   (def- hidden-decl-p ((line str)) -> bool
@@ -184,33 +195,54 @@
          (or (keyword-line-p line "theorem") (keyword-line-p line "def") (keyword-line-p line "structure")
              (keyword-line-p line "inductive"))))
 
-  ;; The code lines that break the layout rules.
+  ;; The code lines between the namespace lines that break the layout rules: every top-level line declares one
+  ;; name, and no indented line starts a declaration.
   (def- layout-violations ((lines (list str)) (acc (list str))) -> (list str)
     (cond ((null lines) (reverse acc))
-          ((stray-top-p (car lines))
+          ((and (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))) (not (decl-line-p (car lines))))
            (layout-violations (cdr lines) (cons (cat "an unexpected top-level line: " (car lines)) acc)))
           ((hidden-decl-p (car lines))
            (layout-violations (cdr lines) (cons (cat "an indented declaration: " (trim-left (car lines))) acc)))
           (t (layout-violations (cdr lines) acc))))
+
+  ;; The code lines that are not blank, in order.
+  (def- nonblank ((lines (list str)) (acc (list str))) -> (list str)
+    (cond ((null lines) (reverse acc))
+          ((equal (trim-right (car lines)) "") (nonblank (cdr lines) acc))
+          (t (nonblank (cdr lines) (cons (trim-right (car lines)) acc)))))
+
+  ;; The lines strictly between the first and the last of lines.
+  (def- inner ((lines (list str))) -> (list str)
+    (if (or (null lines) (null (cdr lines))) nil (reverse (cdr (reverse (cdr lines))))))
 
   ;; Join code lines with newlines.
   (def- join-code ((lines (list str)) (acc str)) -> str
     (if (null lines) acc (join-code (cdr lines) (cat acc (car lines) "\n"))))
 
   ;; Violations of the certificate source rules for one model or kernel section, or nil. The rules look only at
-  ;; code (comments removed): Init-only (no `import`), no `axiom`, none of the other forbidden words, every
-  ;; top-level line a `def`, `structure`, `inductive`, or `theorem` declaration or one of exactly one
-  ;; `namespace AdspCertificates` and one `end AdspCertificates` line, and no indented declaration, so every
-  ;; theorem is `AdspCertificates.<name>` and every declaration is seen by the theorem and contract scans.
+  ;; code (comments removed, every block comment closed): the first code line is `namespace AdspCertificates`
+  ;; and the last is `end AdspCertificates` (the words `namespace` and `end` occur nowhere else), every other
+  ;; top-level line declares one name with `def`, `structure`, `inductive`, or `theorem`, no indented line starts
+  ;; a declaration, and no forbidden word or character occurs (no `import`, `axiom`, `variable`, attribute,
+  ;; command, or string literal). So every theorem is `AdspCertificates.<name>`, and the theorem and contract
+  ;; scans see exactly the declarations Lean elaborates.
   (def cert-source-violations ((text str)) -> (list str)
     (let* ((lines (code-lines text))
+           (code (join-code lines ""))
+           (ne (nonblank lines nil))
            (ns (cat "namespace " (cert-namespace)))
            (en (cat "end " (cert-namespace)))
-           (v-ns (if (and (fx= (count-lines-eq lines ns 0) 1) (fx= (count-lines-eq lines en 0) 1)
-                          (fx= (count-lines-prefix lines "namespace" 0) 1) (fx= (count-lines-prefix lines "end" 0) 1))
+           (v-depth (if (fx= (final-depth (split-lines text) 0) 0) nil (list "an unterminated block comment")))
+           (v-ns (if (and (not (null ne)) (equal (car ne) ns) (equal (car (reverse ne)) en)
+                          (not (contains-word-from (join-code (inner ne) "") "namespace" 0))
+                          (not (contains-word-from (join-code (inner ne) "") "end" 0)))
                    nil
-                   (list (cat "not exactly one '" ns "' ... '" en "' block")))))
-      (append v-ns (append (layout-violations lines nil) (token-violations (join-code lines "") (forbidden-tokens) nil)))))
+                   (list (cat "the code must be one '" ns "' ... '" en "' block")))))
+      (append v-depth
+              (append v-ns
+                      (append (layout-violations (inner ne) nil)
+                              (append (token-violations code (forbidden-tokens) nil)
+                                      (char-violations code (forbidden-chars) nil)))))))
 
   ;; The required theorems that names lacks, in order.
   (def- missing-from ((req (list str)) (names (list str)) (acc (list str))) -> (list str)
@@ -247,11 +279,13 @@
           (t (assign-at-depth0 text (fx+ i 1) depth))))
 
   ;; Scan code lines for contract entries. mode is 0 outside a declaration, 1 inside a theorem statement, 2 inside
-  ;; a definition, and 3 inside a proof. A theorem statement ends at its first `:=` at bracket depth 0; a definition
-  ;; runs to the next top-level code line.
+  ;; a definition, and 3 inside a proof. A theorem statement ends at its first `:=` at bracket depth 0 (or at the
+  ;; next top-level code line); a definition runs to the next top-level code line.
   (def- spec-scan ((lines (list str)) (mode i64) (cur str) (acc (list str))) -> (list str)
     (cond
       ((null lines) (reverse (if (fx= mode 2) (cons (squash-from cur 0 nil "") acc) acc)))
+      ((and (fx= mode 1) (fx> (len (car lines)) 0) (not (blank-byte-p (byte (car lines) 0))))
+       (spec-scan lines 0 "" (cons (squash-from cur 0 nil "") acc)))
       ((fx= mode 1)
        (let* ((c (cat cur "\n" (car lines)))
               (k (assign-at-depth0 c 0 0)))

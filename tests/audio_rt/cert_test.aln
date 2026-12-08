@@ -21,6 +21,8 @@
   (let ((text (cat "theorem a : True := trivial\n  theorem indented : True := trivial\n"
                    "-- theorem commented : True := trivial\ntheorem d (x : Nat) : x = x := rfl\ntheorem e\n")))
     (and (equal (cert/cert-theorem-names text) (list "a" "d" "e"))
+         (equal (cert/cert-theorem-names "theorem foo: True := trivial\ntheorem bar(x : Nat) : x = x := rfl\n")
+                (list "foo" "bar"))
          (equal (cert/cert-theorem-names (clean-model)) (list "one_eq" "two_le"))
          (null (cert/cert-theorem-names "")))))
 
@@ -56,11 +58,26 @@
          (rejects (cat m "abbrev z : Nat := 1\n"))
          (rejects (cat m "@[simp] theorem h : True := trivial\n"))
          (rejects (cat m "#eval 1\n"))
-         (violations-n (cat m "  theorem hidden : True := trivial\n") 1)
+         (violations-n (inside m "  theorem hidden : True := trivial\n") 1)
+         (rejects (inside m "  variable (hFalse : False)\n"))
+         (rejects (inside m "variable (hFalse : False)\n"))
+         (rejects (inside m "  @[simp] theorem h : True := trivial\n"))
+         (rejects (inside m "theorem s : True := by\n  let _x := \"/-\"\n  trivial\nvariable (h : False)\n-- -/\n"))
+         (rejects (inside m "theorem r : True := by\n  let _x : String := \"x\"\n  trivial\n"))
+         (rejects (inside m "/- an unterminated comment\n"))
+         (rejects (inside m "theorem  spaced : True := trivial\n"))
+         (rejects (inside m "def «odd» : Nat := 1\n"))
+         (rejects (inside m "  local notation \"x\" => 1\n"))
+         (rejects (cat m "theorem late : True := trivial\n"))
+         (rejects (cat "theorem early : True := trivial\n" m))
          (violations-n (cat m "-- importance and axiomatic words are fine\n") 0)
          (violations-n (cat m "-- admit, sorry, import, and axiom in a comment\n") 0)
          (violations-n (cat m "/- import Std\n   axiom x : False -/\n") 0)
          (violations-n (cat m "-- sorryless and admitted words are fine\n") 0))))
+
+;; Insert lines just before the closing namespace line of a model.
+(def- inside ((m str) (lines str)) -> str
+  (s-replace m "end AdspCertificates\n" (cat lines "end AdspCertificates\n")))
 
 ;; Group 3: the axiom audit block has a comment line and one report per name, in order.
 (def- t-axioms () -> bool

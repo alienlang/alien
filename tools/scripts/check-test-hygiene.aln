@@ -515,25 +515,17 @@
     (recipe-lines (cdr lines) (cat acc " " (car lines)))
     acc))
 
-;; The commands of a recipe: its text with line continuations and tabs blanked, split at `;`, `&&`, and `||`,
-;; each trimmed.
-(def- recipe-commands ((r str)) -> (list str)
-  (trim-all (s/split-str (s/replace-all (s/replace-all (s/replace-all (s/replace-all r "\\" " ") "\t" " ") "&&" ";") "||" ";")
-                         ";")
-            nil))
-
-;; Trim every string in xs.
-(def- trim-all ((xs (list str)) (acc (list str))) -> (list str)
-  (if (null xs) (reverse acc) (trim-all (cdr xs) (cons (s/trim (car xs)) acc))))
-
-;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: one of its recipe commands
-;; must be exactly the runner invocation with --lean-only --require-lean.
+;; Verify that `make verify-audio-rt` really runs the audio_rt Lean gate fail-closed: its recipe must be exactly
+;; the pinned one, which ends with the unconditional runner invocation under `set -eu`.
 (def- check-audio-rt-recipe ((lines (list str))) -> i64 !io
-  (let ((want "build/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean"))
-    (if (not (null (member want (recipe-commands (recipe-of lines "verify-audio-rt")))))
+  (let ((want (cat " \t@set -eu; $(SCRIPT_CACHE_SH); PATH=\"$(TOOL_PATH)\"; \\"
+                   " \tcommand -v lean >/dev/null 2>&1 || { echo \"ERROR: lean not found in PATH\" >&2; exit 1; }; \\"
+                   " \ttest -f bench/verify/audio_rt/AdspCertificates.lean; \\"
+                   " \tbuild/alien-run --lib-dir lib tests/audio_rt/run_audio_rt_tests.aln --lean-only --require-lean")))
+    (if (equal (recipe-of lines "verify-audio-rt") want)
       0
       (progn
-        (print-err (cat "[FAIL] Makefile verify-audio-rt: a recipe command must be exactly '" want "'"))
+        (print-err "[FAIL] Makefile verify-audio-rt: the recipe must be exactly the pinned fail-closed runner recipe")
         1))))
 
 ;; Check whether a single discovered `.lean` path is wired into its authoritative runner or Makefile target.

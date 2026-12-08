@@ -10,8 +10,9 @@
   segment-count theorem bounds the segments of a call's cut list, and `segLen_end` shows that every segment of
   the dynamic template ends at a cut of those kinds; that a whole call has at most that many segments is not yet
   proved here, so the segment-loop bound (`cost_segments_le`) is over the cut list's segment program, while the
-  block and control step counts are proved over actual runs (`completions_count`, `cost_blocks_run`). The
-  grammar enters only as a predicate the classifier must be sound for (and the deltas as `DeltaSound`), and the
+  block and control step counts and the crossfade warm-ups are counted over actual runs (`completions_count`,
+  `cost_blocks_run`, `starts_count`, `cost_starts_run`). The grammar enters only as a predicate the classifier
+  must be sound for (and the deltas as `DeltaSound`), unit validation as an abstract check (`applyUnit`), and the
   ring model interleaves whole protocol steps over sequentially consistent memory (no weak-memory model).
 -/
 
@@ -700,10 +701,11 @@ theorem cost_blocks_le (B f F : Nat) (hB : 0 < B) (hf : f < B) (step : Prog) (cs
 The template over abstract steps, one frame at a time. A frame at absolute position `p` applies the admitted
 events stamped `p` in order (an event step may start crossfades: an idle fade starts a new instance, a running
 one gets a pending bank), runs the fused frame steps (which see every running fade's progress, the crossfade mix),
-then advances the scheduler counters and buffers the record the frame steps deliver to the block and control
-sources (phase 1), and runs what is due at the boundary after the frame (phase 2): every fade that reaches its
-length retires its old instance and promotes a pending bank, whose new instance starts at once, then every block
-or control source that completes runs its step over the records the scheduler buffered for it. Steps are arbitrary functions
+then advances the scheduler counters, buffers the record the frame steps deliver, and appends it to the delivered
+records (phase 1), and runs what is due at the boundary after the frame (phase 2): every fade that reaches its length retires its old
+instance and promotes a pending bank, whose new instance starts at once, then every block or control source that
+completes runs its step over the records the scheduler buffered for it. A new instance starts from the filter's
+reset image and is warmed up over the last `H` delivered records (`Fade.start`). Steps are arbitrary functions
 of their inputs and never see positions, segments, or calls. Positions are absolute stream frames; the emitted
 code keeps them modulo `2^32` and compares them only through `when_delta_ok`. -/
 
@@ -712,12 +714,23 @@ structure Periodic (σ In : Type) where
   period : Nat
   step : σ → List In → σ
 
-/-- A crossfaded filter: its fade length, the step that starts a new instance (reset from the filter's reset
-image and warmed up from the history window), and the step that retires the old instance when a fade ends. -/
-structure Fade (σ : Type) where
+/-- A crossfaded filter: its fade length, its history window `H`, the steps that reset a new instance to the
+filter's reset image and warm it up with one delivered record, and the step that retires the old instance when a
+fade ends. -/
+structure Fade (σ In : Type) where
   len : Nat
-  start : σ → σ
+  H : Nat
+  reset : σ → σ
+  warm : σ → In → σ
   retire : σ → σ
+
+/-- The last `n` elements of a list. -/
+def lastN {α : Type} (n : Nat) (l : List α) : List α := l.drop (l.length - n)
+
+/-- Start a new instance: reset it to the reset image, then warm it up over the last `H` delivered records, in
+order. -/
+def Fade.start {σ In : Type} (fd : Fade σ In) (hist : List In) (s : σ) : σ :=
+  (lastN fd.H hist).foldl fd.warm (fd.reset s)
 
 /-- The abstract kernel. `tap` is the record the fused frame steps deliver to the block and control sources at a
 frame (their graph inputs), a function of the same state, input, and fade progress as the frame step. -/
@@ -726,43 +739,49 @@ structure Kernel (σ In Out Ev : Type) where
   tap : σ → In → List (Option Nat) → In
   event : σ → Ev → σ × List Bool
   periodic : List (Periodic σ In)
-  fades : List (Fade σ)
+  fades : List (Fade σ In)
 
 /-- A periodic source's scheduler state: its fill counter and its buffer. -/
 structure PState (In : Type) where
   ctr : Nat
   buf : List In
 
-/-- A fade's scheduler state: running, progress, and a pending bank. -/
+/-- A fade's scheduler state: running, progress, a pending bank, and the number of instances started so far (a
+counter the theorems use to charge warm-ups; the code does not keep it). -/
 structure FState where
   active : Bool
   prog : Nat
   pending : Bool
+  starts : Nat
 
-/-- Scheduler state: DSP state, absolute position, and the per-source and per-fade scheduler counters. -/
+/-- Scheduler state: DSP state, absolute position, the per-source and per-fade scheduler counters, and the records
+delivered so far (the code keeps only the last `H` of each filter's input). -/
 structure Sched (σ In : Type) where
   dsp : σ
   pos : Nat
   ps : List (PState In)
   fs : List FState
+  hist : List In
 
 /-- Start the fades an event requests: an idle fade starts a new instance at progress 0, a running one gets a
 pending bank (its new instance starts when the running fade ends). -/
-def startFades {σ : Type} : List (Fade σ) → List Bool → List FState → σ → σ × List FState
-  | fd :: fds, b :: bs, f :: fs, s =>
+def startFades {σ In : Type} : List (Fade σ In) → List In → List Bool → List FState → σ → σ × List FState
+  | fd :: fds, hist, b :: bs, f :: fs, s =>
     let go := b && !f.active
     let f1 : FState :=
-      if b then (if f.active then { f with pending := true } else { active := true, prog := 0, pending := false })
+      if b then
+        (if f.active then { f with pending := true }
+         else { active := true, prog := 0, pending := false, starts := f.starts + 1 })
       else f
-    let r := startFades fds bs fs (if go then fd.start s else s)
+    let r := startFades fds hist bs fs (if go then fd.start hist s else s)
     (r.1, f1 :: r.2)
-  | _, _, fs, s => (s, fs)
+  | _, _, _, fs, s => (s, fs)
 
 /-- Apply the admitted events stamped exactly at the scheduler's position, in admission order. -/
 def applyAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (st : Sched σ In) :
     Sched σ In :=
   let r := (evs.filter (fun e => decide (e.1 = st.pos))).foldl
-    (fun acc e => let x := k.event acc.1 e.2; startFades k.fades x.2 acc.2 x.1) (st.dsp, st.fs)
+    (fun acc e => let x := k.event acc.1 e.2; startFades k.fades st.hist x.2 acc.2 x.1) (st.dsp, st.fs)
   { st with dsp := r.1, fs := r.2 }
 
 /-- The progress of every fade, as the crossfade mix sees it. -/
@@ -778,14 +797,16 @@ def advPeriodic {In : Type} (x : In) (ps : List (PState In)) : List (PState In) 
 
 /-- Phase 2 for fades: a running fade at its length retires its old instance and promotes a pending bank, whose
 new instance starts at once. -/
-def dueFades {σ : Type} : List (Fade σ) → List FState → σ → σ × List FState
-  | fd :: fds, f :: fs, s =>
+def dueFades {σ In : Type} : List (Fade σ In) → List In → List FState → σ → σ × List FState
+  | fd :: fds, hist, f :: fs, s =>
     let hit := f.active && decide (f.prog = fd.len)
-    let s1 := if hit then (if f.pending then fd.start (fd.retire s) else fd.retire s) else s
-    let f1 : FState := if hit then { active := f.pending, prog := 0, pending := false } else f
-    let r := dueFades fds fs s1
+    let s1 := if hit then (if f.pending then fd.start hist (fd.retire s) else fd.retire s) else s
+    let f1 : FState :=
+      if hit then { active := f.pending, prog := 0, pending := false, starts := f.starts + (if f.pending then 1 else 0) }
+      else f
+    let r := dueFades fds hist fs s1
     (r.1, f1 :: r.2)
-  | _, fs, s => (s, fs)
+  | _, _, fs, s => (s, fs)
 
 /-- Phase 2 for periodic sources: a source whose counter reached its period runs its step over its buffer. -/
 def duePeriodic {σ In : Type} : List (Periodic σ In) → List (PState In) → σ → σ × List (PState In)
@@ -799,16 +820,16 @@ def duePeriodic {σ In : Type} : List (Periodic σ In) → List (PState In) → 
 
 /-- Phase 2: fade ends first, then block and control completions. -/
 def phase2 {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (st : Sched σ In) : Sched σ In :=
-  let f := dueFades k.fades st.fs st.dsp
+  let f := dueFades k.fades st.hist st.fs st.dsp
   let p := duePeriodic k.periodic st.ps f.1
   { st with dsp := p.1, ps := p.2, fs := f.2 }
 
 /-- The frame steps and phase 1 at the current position, without events or phase 2. -/
 def quiet1 {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (inp : Nat → In) (st : Sched σ In) :
     Sched σ In × Out :=
+  let x := k.tap st.dsp (inp st.pos) (progs st.fs)
   let r := k.frame st.dsp (inp st.pos) (progs st.fs)
-  ({ dsp := r.1, pos := st.pos + 1, ps := advPeriodic (k.tap st.dsp (inp st.pos) (progs st.fs)) st.ps,
-     fs := advFades st.fs }, r.2)
+  ({ dsp := r.1, pos := st.pos + 1, ps := advPeriodic x st.ps, fs := advFades st.fs, hist := st.hist ++ [x] }, r.2)
 
 /-- One frame of the template. -/
 def frameAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
@@ -1002,7 +1023,7 @@ def minDue {σ In : Type} : List (Periodic σ In) → List (PState In) → Nat �
   | _, _, cap => cap
 
 /-- The frames to the nearest end of a running fade, at most `cap`. -/
-def minFade {σ : Type} : List (Fade σ) → List FState → Nat → Nat
+def minFade {σ In : Type} : List (Fade σ In) → List FState → Nat → Nat
   | fd :: fds, f :: fs, cap => if f.active then min (fd.len - f.prog) (minFade fds fs cap) else minFade fds fs cap
   | _, _, cap => cap
 
@@ -1034,7 +1055,7 @@ def RoomP {σ In : Type} : List (Periodic σ In) → List (PState In) → Nat �
   | _, _, _ => True
 
 /-- Every running fade has room for `m` more frames before it ends. -/
-def RoomF {σ : Type} : List (Fade σ) → List FState → Nat → Prop
+def RoomF {σ In : Type} : List (Fade σ In) → List FState → Nat → Prop
   | fd :: fds, f :: fs, m => (f.active = true → f.prog + m ≤ fd.len) ∧ RoomF fds fs m
   | _, _, _ => True
 
@@ -1068,8 +1089,8 @@ theorem duePeriodic_id {σ In : Type} :
       simp [duePeriodic, hne, ih pp s h2]
 
 /-- Fades that have not reached their length are not due. -/
-theorem dueFades_id {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState) (s : σ), RoomF fds fs 1 → dueFades fds fs s = (s, fs) := by
+theorem dueFades_id {σ In : Type} (hist : List In) :
+    ∀ (fds : List (Fade σ In)) (fs : List FState) (s : σ), RoomF fds fs 1 → dueFades fds hist fs s = (s, fs) := by
   intro fds
   induction fds with
   | nil => intro fs s _; cases fs <;> rfl
@@ -1088,7 +1109,7 @@ theorem dueFades_id {σ : Type} :
 /-- Phase 2 changes nothing when nothing is due. -/
 theorem phase2_id {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (st : Sched σ In)
     (hp : RoomP k.periodic st.ps 1) (hf : RoomF k.fades st.fs 1) : phase2 k st = st := by
-  simp [phase2, dueFades_id k.fades st.fs st.dsp hf, duePeriodic_id k.periodic st.ps st.dsp hp]
+  simp [phase2, dueFades_id st.hist k.fades st.fs st.dsp hf, duePeriodic_id k.periodic st.ps st.dsp hp]
 
 /-- Room shrinks by one frame as counters advance. -/
 theorem roomP_adv {σ In : Type} (x : In) :
@@ -1107,8 +1128,8 @@ theorem roomP_adv {σ In : Type} (x : In) :
       exact ⟨by simp only; omega, ih pp m h2⟩
 
 /-- Room shrinks by one frame as fades advance. -/
-theorem roomF_adv {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState) (m : Nat), RoomF fds fs (m + 1) → RoomF fds (advFades fs) m := by
+theorem roomF_adv {σ In : Type} :
+    ∀ (fds : List (Fade σ In)) (fs : List FState) (m : Nat), RoomF fds fs (m + 1) → RoomF fds (advFades fs) m := by
   intro fds
   induction fds with
   | nil => intro fs m _; cases fs <;> trivial
@@ -1144,8 +1165,8 @@ theorem roomP_mono {σ In : Type} :
       exact ⟨by omega, ih pp a b hab h2⟩
 
 /-- Room for `m` frames gives room for fewer (fades). -/
-theorem roomF_mono {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState) (a b : Nat), a ≤ b → RoomF fds fs b → RoomF fds fs a := by
+theorem roomF_mono {σ In : Type} :
+    ∀ (fds : List (Fade σ In)) (fs : List FState) (a b : Nat), a ≤ b → RoomF fds fs b → RoomF fds fs a := by
   intro fds
   induction fds with
   | nil => intro fs a b _ _; cases fs <;> trivial
@@ -1225,7 +1246,7 @@ def CtrLt {σ In : Type} : List (Periodic σ In) → List (PState In) → Prop
   | _, _ => True
 
 /-- Every running fade is below its length. -/
-def ProgLt {σ : Type} : List (Fade σ) → List FState → Prop
+def ProgLt {σ In : Type} : List (Fade σ In) → List FState → Prop
   | fd :: fds, f :: fs => (f.active = true → f.prog < fd.len) ∧ ProgLt fds fs
   | _, _ => True
 
@@ -1287,8 +1308,8 @@ theorem minDue_bounds {σ In : Type} :
         omega
 
 /-- The nearest fade end is at most the cap and at most every running fade's remaining room. -/
-theorem minFade_bounds {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState) (cap : Nat),
+theorem minFade_bounds {σ In : Type} :
+    ∀ (fds : List (Fade σ In)) (fs : List FState) (cap : Nat),
       minFade fds fs cap ≤ cap ∧ (ProgLt fds fs → RoomF fds fs (minFade fds fs cap)) ∧
       (ProgLt fds fs → 1 ≤ cap → 1 ≤ minFade fds fs cap) := by
   intro fds
@@ -1366,9 +1387,10 @@ theorem quietRun_effects {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (inp : 
       exact roomF_adv _ _ _ h
 
 /-- Starting fades keeps every running fade below its length and keeps one entry per fade. -/
-theorem progLt_start {σ : Type} :
-    ∀ (fds : List (Fade σ)) (bs : List Bool) (fs : List FState) (s : σ), (∀ fd ∈ fds, 0 < fd.len) →
-      ProgLt fds fs → ProgLt fds (startFades fds bs fs s).2 ∧ (startFades fds bs fs s).2.length = fs.length := by
+theorem progLt_start {σ In : Type} (hist : List In) :
+    ∀ (fds : List (Fade σ In)) (bs : List Bool) (fs : List FState) (s : σ), (∀ fd ∈ fds, 0 < fd.len) →
+      ProgLt fds fs → ProgLt fds (startFades fds hist bs fs s).2 ∧
+        (startFades fds hist bs fs s).2.length = fs.length := by
   intro fds
   induction fds with
   | nil => intro bs fs s _ h; exact ⟨by cases fs <;> exact h, by simp [startFades]⟩
@@ -1397,8 +1419,8 @@ theorem ok_applyAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (
     (h : SchedOk k st) : SchedOk k (applyAt k evs st) := by
   obtain ⟨hp, hf, hc, hpl, hlp, hlf⟩ := h
   suffices ∀ (l : List (Nat × Ev)) (acc : σ × List FState), ProgLt k.fades acc.2 → acc.2.length = k.fades.length →
-      ProgLt k.fades (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades x.2 acc.2 x.1) acc).2 ∧
-      (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades x.2 acc.2 x.1) acc).2.length =
+      ProgLt k.fades (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades st.hist x.2 acc.2 x.1) acc).2 ∧
+      (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades st.hist x.2 acc.2 x.1) acc).2.length =
         k.fades.length by
     obtain ⟨r1, r2⟩ := this (evs.filter (fun e => decide (e.1 = st.pos))) (st.dsp, st.fs) hpl hlf
     exact ⟨hp, hf, by simp [applyAt]; exact hc, r1, by simp [applyAt]; exact hlp, r2⟩
@@ -1408,7 +1430,7 @@ theorem ok_applyAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (
   | cons e es ih =>
     intro acc h1 h2
     simp only [List.foldl_cons]
-    obtain ⟨q1, q2⟩ := progLt_start k.fades (k.event acc.1 e.2).2 acc.2 (k.event acc.1 e.2).1 hf h1
+    obtain ⟨q1, q2⟩ := progLt_start st.hist k.fades (k.event acc.1 e.2).2 acc.2 (k.event acc.1 e.2).1 hf h1
     exact ih _ q1 (by rw [q2]; exact h2)
 
 /-- Phase 2 leaves every source below its period. -/
@@ -1433,9 +1455,9 @@ theorem ctrLt_due {σ In : Type} :
         exact ⟨by omega, hrest _⟩
 
 /-- Phase 2 leaves every running fade below its length. -/
-theorem progLt_due {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState) (s : σ), (∀ fd ∈ fds, 0 < fd.len) →
-      RoomF fds fs 0 → ProgLt fds (dueFades fds fs s).2 := by
+theorem progLt_due {σ In : Type} (hist : List In) :
+    ∀ (fds : List (Fade σ In)) (fs : List FState) (s : σ), (∀ fd ∈ fds, 0 < fd.len) →
+      RoomF fds fs 0 → ProgLt fds (dueFades fds hist fs s).2 := by
   intro fds
   induction fds with
   | nil => intro fs s _ _; cases fs <;> trivial
@@ -1460,8 +1482,8 @@ theorem progLt_due {σ : Type} :
         omega
 
 /-- Phase 2 for fades keeps one entry per fade. -/
-theorem dueFades_length {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState) (s : σ), (dueFades fds fs s).2.length = fs.length := by
+theorem dueFades_length {σ In : Type} (hist : List In) :
+    ∀ (fds : List (Fade σ In)) (fs : List FState) (s : σ), (dueFades fds hist fs s).2.length = fs.length := by
   intro fds
   induction fds with
   | nil => intro fs s; cases fs <;> rfl
@@ -1531,7 +1553,7 @@ theorem runSeg_eq_runCall {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs :
         · simp only [phase2]
           exact ctrLt_due k.periodic _ _ hp hp0
         · simp only [phase2]
-          exact progLt_due k.fades _ _ hfl hf0
+          exact progLt_due _ k.fades _ _ hfl hf0
         · simp only [phase2]
           rw [duePeriodic_length, ql1, hlp]
         · simp only [phase2]
@@ -1562,8 +1584,8 @@ theorem ctrLt_room1 {σ In : Type} :
     | cons p pp => obtain ⟨h1, h2⟩ := h; exact ⟨by omega, ih pp h2⟩
 
 /-- A running fade below its length has room for one more frame. -/
-theorem progLt_room1 {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState), ProgLt fds fs → RoomF fds fs 1 := by
+theorem progLt_room1 {σ In : Type} :
+    ∀ (fds : List (Fade σ In)) (fs : List FState), ProgLt fds fs → RoomF fds fs 1 := by
   intro fds
   induction fds with
   | nil => intro fs _; cases fs <;> trivial
@@ -1582,7 +1604,7 @@ theorem schedOk_frameAt {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : L
   have hrf := roomF_adv k.fades _ 0 (progLt_room1 _ _ hpl)
   refine ⟨hp, hf, ?_, ?_, ?_, ?_⟩
   · simp only [frameAt, phase2, quiet1]; exact ctrLt_due k.periodic _ _ hp hr
-  · simp only [frameAt, phase2, quiet1]; exact progLt_due k.fades _ _ hf hrf
+  · simp only [frameAt, phase2, quiet1]; exact progLt_due _ k.fades _ _ hf hrf
   · simp only [frameAt, phase2, quiet1]; rw [duePeriodic_length]; simp [advPeriodic, hlp]
   · simp only [frameAt, phase2, quiet1]; rw [dueFades_length]; simp [advFades, hlf]
 
@@ -1640,8 +1662,8 @@ theorem minDue_cases {σ In : Type} :
         · right; exact ⟨sp, Or.inr hsp, by omega⟩
 
 /-- The nearest fade end is the cap or some running fade's remaining room. -/
-theorem minFade_cases {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState) (cap : Nat),
+theorem minFade_cases {σ In : Type} :
+    ∀ (fds : List (Fade σ In)) (fs : List FState) (cap : Nat),
       minFade fds fs cap = cap ∨
         ∃ ff ∈ fds.zip fs, ff.2.active = true ∧ minFade fds fs cap = ff.1.len - ff.2.prog := by
   intro fds
@@ -1688,8 +1710,8 @@ theorem ctrLt_zip {σ In : Type} :
       · exact ih pp h2 sp hsp
 
 /-- Every running fade paired with its entry is below its length. -/
-theorem progLt_zip {σ : Type} :
-    ∀ (fds : List (Fade σ)) (fs : List FState), ProgLt fds fs →
+theorem progLt_zip {σ In : Type} :
+    ∀ (fds : List (Fade σ In)) (fs : List FState), ProgLt fds fs →
       ∀ ff ∈ fds.zip fs, ff.2.active = true → ff.2.prog < ff.1.len := by
   intro fds
   induction fds with
@@ -2007,6 +2029,268 @@ theorem block_step_run {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : Li
     ∀ pb ∈ dueBufs k.periodic (advPeriodic (tapAt k evs inp st0 (st0.pos + n)) (runCall k evs inp n st0).1.ps),
       pb.2 = (List.range pb.1).map (fun j => tapAt k evs inp st0 (st0.pos + n + 1 - pb.1 + j)) :=
   block_step_frames (tapAt k evs inp st0) st0.pos (st0.pos + n) k.periodic _ (block_inputs k evs inp st0 hf n)
+
+/-! ### Crossfade warm-up and starts -/
+
+/-- The last `m` elements of a mapped range are the images of its last `min m n` indexes. -/
+theorem lastN_range {α : Type} (f : Nat → α) (m n : Nat) :
+    lastN m ((List.range n).map f) = (List.range (min m n)).map (fun j => f (n - min m n + j)) := by
+  unfold lastN
+  apply List.ext_getElem
+  · simp
+    omega
+  · intro j h1 h2
+    simp only [List.getElem_drop, List.getElem_map, List.getElem_range, List.length_map, List.length_range]
+    congr 1
+    omega
+
+/-- `hist_run`: in a run from a state with no delivered records, the delivered records after `n` frames are the
+records the frame steps delivered at those frames, in order. -/
+theorem hist_run {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (st0 : Sched σ In) (h0 : st0.hist = []) :
+    ∀ n, (runCall k evs inp n st0).1.hist = (List.range n).map (fun q => tapAt k evs inp st0 (st0.pos + q)) := by
+  intro n
+  induction n with
+  | zero => simp [runCall, h0]
+  | succ n ih =>
+    have hpos := runCall_pos k evs inp n st0
+    have hpp := applyAt_pos_ps k evs (runCall k evs inp n st0).1
+    have hh : (applyAt k evs (runCall k evs inp n st0).1).hist = (runCall k evs inp n st0).1.hist := by
+      simp [applyAt]
+    have htap : k.tap (applyAt k evs (runCall k evs inp n st0).1).dsp
+        (inp (applyAt k evs (runCall k evs inp n st0).1).pos) (progs (applyAt k evs (runCall k evs inp n st0).1).fs) =
+        tapAt k evs inp st0 (st0.pos + n) := by
+      unfold tapAt
+      rw [hpp.1, hpos, show st0.pos + n - st0.pos = n by omega]
+    rw [runCall_snoc]
+    simp only [frameAt, phase2, quiet1]
+    rw [htap, hh, ih, List.range_succ, List.map_append]
+    simp
+
+/-- The records phase 2 sees after the frame at `st0.pos + n` are the delivered records of `n + 1` frames. -/
+theorem phase2_hist {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (st0 : Sched σ In) (n : Nat) :
+    (quiet1 k inp (applyAt k evs (runCall k evs inp n st0).1)).1.hist = (runCall k evs inp (n + 1) st0).1.hist := by
+  rw [runCall_snoc]
+  simp [frameAt, phase2]
+
+/-- `fade_start_replays`: in a run from a state with no delivered records, a new instance of a crossfaded filter
+that an event starts at frame `st0.pos + n` starts from the reset image and is warmed up over exactly the records
+delivered at the last `min H n` frames, in order. A pending bank promoted at the boundary after that frame sees
+the records of `n + 1` frames (`phase2_hist`), so it is warmed up over the last `min H (n + 1)`. -/
+theorem fade_start_replays {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (st0 : Sched σ In) (h0 : st0.hist = []) (fd : Fade σ In) (n : Nat) (s : σ) :
+    fd.start (runCall k evs inp n st0).1.hist s =
+      ((List.range (min fd.H n)).map (fun j => tapAt k evs inp st0 (st0.pos + (n - min fd.H n + j)))).foldl fd.warm
+        (fd.reset s) := by
+  unfold Fade.start
+  rw [hist_run k evs inp st0 h0 n, lastN_range]
+
+/-- The instances started so far, over all fades. -/
+def startCount (fs : List FState) : Nat := (fs.map (·.starts)).sum
+
+/-- The pending banks, over all fades. -/
+def pendCount (fs : List FState) : Nat := (fs.map (fun f => if f.pending then 1 else 0)).sum
+
+/-- One event's fade starts add at most one start or pending bank per fade. -/
+theorem startFades_count {σ In : Type} (hist : List In) :
+    ∀ (fds : List (Fade σ In)) (bs : List Bool) (fs : List FState) (s : σ),
+      startCount (startFades fds hist bs fs s).2 + pendCount (startFades fds hist bs fs s).2 ≤
+        startCount fs + pendCount fs + fs.length := by
+  intro fds
+  induction fds with
+  | nil => intro bs fs s; simp [startFades]
+  | cons fd fds ih =>
+    intro bs fs s
+    cases bs with
+    | nil => cases fs <;> simp [startFades]
+    | cons b bs =>
+      cases fs with
+      | nil => simp [startFades]
+      | cons f ff =>
+        cases b with
+        | false =>
+          have := ih bs ff s
+          simp only [startFades, startCount, pendCount, List.map_cons, List.sum_cons, List.length_cons,
+            Bool.false_and, Bool.false_eq_true, ite_false] at this ⊢
+          omega
+        | true =>
+          cases hfa : f.active with
+          | true =>
+            have := ih bs ff s
+            simp only [startFades, startCount, pendCount, List.map_cons, List.sum_cons, List.length_cons, hfa,
+              Bool.not_true, Bool.and_false, Bool.false_eq_true, ite_false, ite_true] at this ⊢
+            split <;> omega
+          | false =>
+            have := ih bs ff (fd.start hist s)
+            simp only [startFades, startCount, pendCount, List.map_cons, List.sum_cons, List.length_cons, hfa,
+              Bool.not_false, Bool.and_self, Bool.false_eq_true, ite_false, ite_true] at this ⊢
+            split <;> omega
+
+/-- Phase 2 for fades turns a pending bank into a start: the starts and pending banks do not grow. -/
+theorem dueFades_count {σ In : Type} (hist : List In) :
+    ∀ (fds : List (Fade σ In)) (fs : List FState) (s : σ),
+      startCount (dueFades fds hist fs s).2 + pendCount (dueFades fds hist fs s).2 ≤ startCount fs + pendCount fs := by
+  intro fds
+  induction fds with
+  | nil => intro fs s; cases fs <;> simp [dueFades]
+  | cons fd fds ih =>
+    intro fs s
+    cases fs with
+    | nil => simp [dueFades]
+    | cons f ff =>
+      have := fun s' => ih ff s'
+      cases hhit : (f.active && decide (f.prog = fd.len)) with
+      | true =>
+        have h1 := this (if f.pending then fd.start hist (fd.retire s) else fd.retire s)
+        simp only [dueFades, hhit, ite_true, startCount, pendCount, List.map_cons, List.sum_cons] at h1 ⊢
+        split <;> simp_all <;> omega
+      | false =>
+        have h1 := this s
+        simp only [dueFades, hhit, Bool.false_eq_true, ite_false, startCount, pendCount, List.map_cons,
+          List.sum_cons] at h1 ⊢
+        omega
+
+/-- Phase 1 for fades keeps the starts and pending banks. -/
+theorem advFades_count (fs : List FState) :
+    startCount (advFades fs) = startCount fs ∧ pendCount (advFades fs) = pendCount fs := by
+  unfold startCount pendCount advFades
+  rw [List.map_map, List.map_map]
+  constructor
+  · congr 1
+    apply List.map_congr_left
+    intro f _
+    simp only [Function.comp]
+    split <;> rfl
+  · congr 1
+    apply List.map_congr_left
+    intro f _
+    simp only [Function.comp]
+    split <;> rfl
+
+/-- Starting fades keeps one entry per fade. -/
+theorem startFades_length {σ In : Type} (hist : List In) :
+    ∀ (fds : List (Fade σ In)) (bs : List Bool) (fs : List FState) (s : σ),
+      (startFades fds hist bs fs s).2.length = fs.length := by
+  intro fds
+  induction fds with
+  | nil => intro bs fs s; simp [startFades]
+  | cons fd fds ih =>
+    intro bs fs s
+    cases bs with
+    | nil => cases fs <;> simp [startFades]
+    | cons b bs =>
+      cases fs with
+      | nil => simp [startFades]
+      | cons f ff => simp only [startFades, List.length_cons]; rw [ih]
+
+/-- Applying the events of one frame adds at most one start or pending bank per fade per event. -/
+theorem applyAt_count {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (st : Sched σ In) :
+    startCount (applyAt k evs st).fs + pendCount (applyAt k evs st).fs ≤
+      startCount st.fs + pendCount st.fs + st.fs.length * (evs.filter (fun e => decide (e.1 = st.pos))).length := by
+  unfold applyAt
+  simp only
+  generalize evs.filter (fun e => decide (e.1 = st.pos)) = l
+  suffices ∀ (l : List (Nat × Ev)) (acc : σ × List FState), acc.2.length = st.fs.length →
+      startCount (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades st.hist x.2 acc.2 x.1) acc).2 +
+        pendCount (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades st.hist x.2 acc.2 x.1) acc).2 ≤
+      startCount acc.2 + pendCount acc.2 + st.fs.length * l.length by
+    exact this l (st.dsp, st.fs) rfl
+  intro l
+  induction l with
+  | nil => intro acc _; simp
+  | cons e es ih =>
+    intro acc hlen
+    simp only [List.foldl_cons, List.length_cons]
+    have h1 := startFades_count st.hist k.fades (k.event acc.1 e.2).2 acc.2 (k.event acc.1 e.2).1
+    have hl : (startFades k.fades st.hist (k.event acc.1 e.2).2 acc.2 (k.event acc.1 e.2).1).2.length =
+        st.fs.length := by
+      rw [startFades_length]; exact hlen
+    have h2 := ih _ hl
+    rw [hlen] at h1
+    rw [Nat.mul_succ]
+    exact Nat.le_trans h2 (by omega)
+
+/-- A call's events stamped in `[lo, lo + n + 1)` are those stamped `lo` and those stamped in `[lo + 1, lo + 1 + n)`. -/
+theorem filter_window_succ {Ev : Type} (lo n : Nat) :
+    ∀ (evs : List (Nat × Ev)),
+      (evs.filter (fun e => decide (lo ≤ e.1 ∧ e.1 < lo + (n + 1)))).length =
+        (evs.filter (fun e => decide (e.1 = lo))).length +
+          (evs.filter (fun e => decide (lo + 1 ≤ e.1 ∧ e.1 < lo + 1 + n))).length := by
+  intro evs
+  induction evs with
+  | nil => simp
+  | cons e es ih =>
+    by_cases h1 : e.1 = lo
+    · rw [List.filter_cons_of_pos (by simp; omega), List.filter_cons_of_pos (by simp; omega),
+        List.filter_cons_of_neg (by simp; omega)]
+      simp only [List.length_cons]
+      omega
+    · by_cases h2 : lo + 1 ≤ e.1 ∧ e.1 < lo + 1 + n
+      · rw [List.filter_cons_of_pos (by simp; omega), List.filter_cons_of_neg (by simp; omega),
+          List.filter_cons_of_pos (by simp; omega)]
+        simp only [List.length_cons]
+        omega
+      · rw [List.filter_cons_of_neg (by simp; omega), List.filter_cons_of_neg (by simp; omega),
+          List.filter_cons_of_neg (by simp; omega)]
+        exact ih
+
+/-- `starts_count`: over a call of `n` frames, the crossfade instances started (by events and by promoted pending
+banks) are at most the pending banks at the call start plus one per fade for every event the call applies. -/
+theorem starts_count {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In) :
+    ∀ n (st : Sched σ In),
+      startCount (runCall k evs inp n st).1.fs + pendCount (runCall k evs inp n st).1.fs ≤
+        startCount st.fs + pendCount st.fs +
+          st.fs.length * (evs.filter (fun e => decide (st.pos ≤ e.1 ∧ e.1 < st.pos + n))).length := by
+  intro n
+  induction n with
+  | zero => intro st; simp [runCall]
+  | succ n ih =>
+    intro st
+    rw [runCall_succ]
+    have hf := frameAt_pos k evs inp st
+    have h1 := ih (frameAt k evs inp st).1
+    have hlen : (frameAt k evs inp st).1.fs.length = st.fs.length := by
+      simp only [frameAt, phase2, quiet1]
+      rw [dueFades_length]
+      simp only [advFades, List.length_map]
+      unfold applyAt
+      simp only
+      generalize evs.filter (fun e => decide (e.1 = st.pos)) = l
+      suffices ∀ (l : List (Nat × Ev)) (acc : σ × List FState), acc.2.length = st.fs.length →
+          (l.foldl (fun acc e => let x := k.event acc.1 e.2; startFades k.fades st.hist x.2 acc.2 x.1) acc).2.length =
+            st.fs.length by exact this l (st.dsp, st.fs) rfl
+      intro l
+      induction l with
+      | nil => intro acc h; exact h
+      | cons e es ihl => intro acc h; simp only [List.foldl_cons]; exact ihl _ (by rw [startFades_length]; exact h)
+    have hframe : startCount (frameAt k evs inp st).1.fs + pendCount (frameAt k evs inp st).1.fs ≤
+        startCount st.fs + pendCount st.fs + st.fs.length * (evs.filter (fun e => decide (e.1 = st.pos))).length := by
+      have ha := applyAt_count k evs st
+      have hd := dueFades_count (quiet1 k inp (applyAt k evs st)).1.hist k.fades
+        (advFades (applyAt k evs st).fs) (quiet1 k inp (applyAt k evs st)).1.dsp
+      have hq := advFades_count (applyAt k evs st).fs
+      simp only [frameAt, phase2]
+      simp only [quiet1] at hd ⊢
+      omega
+    rw [hlen, hf] at h1
+    have hw := filter_window_succ st.pos n evs
+    rw [hw, Nat.mul_add]
+    dsimp only
+    omega
+
+/-- `cost_starts_run`: the warm-ups a call runs, each an execution of the start program, cost at most the pending
+banks at the call start plus one per fade for every event the call applies, times the start program's bound. -/
+theorem cost_starts_run {σ In Out Ev : Type} (k : Kernel σ In Out Ev) (evs : List (Nat × Ev)) (inp : Nat → In)
+    (n : Nat) (st : Sched σ In) (start : Prog) (cs : List Nat)
+    (hlen : cs.length = startCount (runCall k evs inp n st).1.fs - startCount st.fs) (hrun : ∀ c ∈ cs, Runs start c) :
+    cs.sum ≤ (pendCount st.fs + st.fs.length *
+      (evs.filter (fun e => decide (st.pos ≤ e.1 ∧ e.1 < st.pos + n))).length) * staticBound start := by
+  have h1 := sum_le_length_mul cs (staticBound start) (fun c hc => cost_le_bound (hrun c hc))
+  have h2 := starts_count k evs inp n st
+  have h3 : cs.length ≤ pendCount st.fs + st.fs.length *
+      (evs.filter (fun e => decide (st.pos ≤ e.1 ∧ e.1 < st.pos + n))).length := by omega
+  exact Nat.le_trans h1 (Nat.mul_le_mul_right _ h3)
 
 /-! ## Ring arithmetic (design section 5.5)
 
@@ -2737,25 +3021,33 @@ def deltaAt {R : Type} (cls : List R → Cls) (rec : Nat → R) (G P i : Nat) : 
 
 /-- `drain_exact`: when producers stamp nondecreasing times and every unit is on time (never late, in this call),
 every applied unit applies exactly at its own delta, so its absolute frame is `pos + delta = when`
-(`when_delta_ok`), independent of how a stream is split into calls. -/
-theorem drain_exact {R : Type} (cls : List R → Cls) (rec : Nat → R) (G P : Nat) (F : Int)
-    (hmono : ∀ i j d d', i < j → deltaAt cls rec G P i = some d → deltaAt cls rec G P j = some d' → d ≤ d')
-    (hlate : ∀ i d, deltaAt cls rec G P i = some d → 0 ≤ d) :
-    ∀ fuel C b last, (∀ j d, C ≤ j → deltaAt cls rec G P j = some d → last ≤ d) →
+(`when_delta_ok`), independent of how a stream is split into calls. The hypotheses concern only the slots of the
+published prefix `[C, P)` the drain examines. -/
+theorem drain_exact {R : Type} (cls : List R → Cls) (rec : Nat → R) (G P : Nat) (F : Int) :
+    ∀ fuel C b last,
+      (∀ i j d d', C ≤ i → i < j → j < P → deltaAt cls rec G P i = some d → deltaAt cls rec G P j = some d' →
+        d ≤ d') →
+      (∀ i d, C ≤ i → i < P → deltaAt cls rec G P i = some d → 0 ≤ d) →
+      (∀ j d, C ≤ j → j < P → deltaAt cls rec G P j = some d → last ≤ d) →
       ∀ a ∈ (drainLoop cls rec G P F fuel C b last).applied, deltaAt cls rec G P a.start = some a.frame := by
   intro fuel
   induction fuel with
-  | zero => intro C b last _ a ha; simp [drainLoop] at ha
+  | zero => intro C b last _ _ _ a ha; simp [drainLoop] at ha
   | succ fuel ih =>
-    intro C b last hlast a ha
+    intro C b last hmono hlate hlast a ha
     by_cases hP : P ≤ C
     · simp [drainLoop, hP] at ha
     · by_cases hb : b = 0
       · simp [drainLoop, hP, hb] at ha
-      · cases hc : cls ((window G P C).map rec) with
+      · have hm1 : ∀ i j d d', C + 1 ≤ i → i < j → j < P → deltaAt cls rec G P i = some d →
+            deltaAt cls rec G P j = some d' → d ≤ d' :=
+          fun i j d d' hi hij hj => hmono i j d d' (by omega) hij hj
+        have hl1 : ∀ i d, C + 1 ≤ i → i < P → deltaAt cls rec G P i = some d → 0 ≤ d :=
+          fun i d hi hiP => hlate i d (by omega) hiP
+        cases hc : cls ((window G P C).map rec) with
         | bad =>
           simp only [drainLoop, hP, hb, hc, ↓reduceIte] at ha
-          exact ih (C + 1) (b - 1) last (fun j d hj hd => hlast j d (by omega) hd) a ha
+          exact ih (C + 1) (b - 1) last hm1 hl1 (fun j d hj hjP hd => hlast j d (by omega) hjP hd) a ha
         | good size delta =>
           have hdC : deltaAt cls rec G P C = some delta := by simp [deltaAt, hc]
           by_cases hw : 0 < size ∧ size ≤ (window G P C).length
@@ -2763,8 +3055,8 @@ theorem drain_exact {R : Type} (cls : List R → Cls) (rec : Nat → R) (G P : N
             · simp [drainLoop, hP, hb, hc, hw, hf] at ha
             · by_cases hbs : b < size
               · simp [drainLoop, hP, hb, hc, hw, hf, hbs] at ha
-              · have h0 := hlate C delta hdC
-                have hl := hlast C delta (Nat.le_refl _) hdC
+              · have h0 := hlate C delta (Nat.le_refl _) (by omega) hdC
+                have hl := hlast C delta (Nat.le_refl _) (by omega) hdC
                 have hcl : clampInt 0 (F - 1) delta = delta := by
                   unfold clampInt
                   split <;> (try split) <;> omega
@@ -2773,11 +3065,13 @@ theorem drain_exact {R : Type} (cls : List R → Cls) (rec : Nat → R) (G P : N
                 rw [List.mem_cons] at ha
                 rcases ha with ha | ha
                 · subst ha; exact hdC
-                · apply ih (C + size) (b - size) delta _ a ha
-                  intro j d hj hd
-                  exact hmono C j delta d (by omega) hdC hd
+                · apply ih (C + size) (b - size) delta
+                    (fun i j d d' hi hij hj => hmono i j d d' (by omega) hij hj)
+                    (fun i d hi hiP => hlate i d (by omega) hiP) _ a ha
+                  intro j d hj hjP hd
+                  exact hmono C j delta d (Nat.le_refl _) (by omega) hjP hdC hd
           · simp only [drainLoop, hP, hb, hc, hw, ↓reduceIte] at ha
-            exact ih (C + 1) (b - 1) last (fun j d hj hd => hlast j d (by omega) hd) a ha
+            exact ih (C + 1) (b - 1) last hm1 hl1 (fun j d hj hjP hd => hlast j d (by omega) hjP hd) a ha
 
 /-- The grammar soundness the classifier must have: a verdict of a unit of `n` records is a valid unit. -/
 def Sound {R : Type} (Valid : List R → Nat → Prop) (cls : List R → Cls) : Prop :=
@@ -2805,6 +3099,18 @@ theorem group_atomic {R : Type} (Valid : List R → Nat → Prop) (cls : List R 
   have : min a.size (min G (P - a.start)) = a.size := by omega
   rw [this, List.map_map]
   rfl
+
+/-- The event template for one admitted unit: the kernel validates the whole unit against its state, then
+commits every record in order, or rejects the unit and changes nothing. -/
+def applyUnit {σ R : Type} (valid : σ → List R → Bool) (commit : σ → R → σ) (s : σ) (u : List R) : σ :=
+  if valid s u then u.foldl commit s else s
+
+/-- `unit_atomic`: an admitted unit's effect is every record committed in order, or nothing. -/
+theorem unit_atomic {σ R : Type} (valid : σ → List R → Bool) (commit : σ → R → σ) (s : σ) (u : List R) :
+    (valid s u = true ∧ applyUnit valid commit s u = u.foldl commit s) ∨
+      (valid s u = false ∧ applyUnit valid commit s u = s) := by
+  unfold applyUnit
+  cases h : valid s u <;> simp
 
 /-- `drain_within_prefix`: the drain reads only slots inside the published prefix `[C, P)`, whatever their
 contents and whatever the grammar. -/
@@ -2859,38 +3165,69 @@ call's position word to the `when` of the unit's head record. -/
 def DeltaSound {R : Type} (whenOf : R → BitVec 32) (posW : BitVec 32) (cls : List R → Cls) : Prop :=
   ∀ w n d, cls w = .good n d → ∀ r, w.head? = some r → d = (whenOf r - posW).toInt
 
-/-- `schedule_when`: when the classifier computes deltas from the records' `when` words, every record's absolute
-time `W` is within `2^30` frames of the call position, producers stamp nondecreasing times, and no unit is late,
-the call's schedule is every applied unit with all of its records at its head record's absolute time. Neither
-the stamps nor the payloads depend on the call position, so the schedules of split and unsplit calls agree unit
-by unit. -/
+/-- `schedule_when`: when the classifier computes deltas from the records' `when` words, every record of the
+published prefix has an absolute time `W` within `2^30` frames of the call position, producers stamp
+nondecreasing times, and no unit is late, the call's schedule is every applied unit with all of its records at
+its head record's absolute time. Neither the stamps nor the payloads depend on the call position, so the
+schedules of split and unsplit calls agree unit by unit. The hypotheses concern only the slots of `[C, P)`. -/
 theorem schedule_when {R : Type} (cls : List R → Cls) (rec : Nat → R) (whenOf : R → BitVec 32) (W : Nat → Nat)
     (G P : Nat) (F : Int) (pos : Nat) (hds : DeltaSound whenOf (BitVec.ofNat 32 pos) cls)
-    (hW : ∀ i, whenOf (rec i) = BitVec.ofNat 32 (W i)) (hwin : ∀ i, W i ≤ pos + 2 ^ 30 ∧ pos ≤ W i + 2 ^ 30)
-    (hmono : ∀ i j d d', i < j → deltaAt cls rec G P i = some d → deltaAt cls rec G P j = some d' → d ≤ d')
-    (hlate : ∀ i d, deltaAt cls rec G P i = some d → 0 ≤ d)
     (fuel C b : Nat) (last : Int) (hC : C ≤ P)
-    (hlast : ∀ j d, C ≤ j → deltaAt cls rec G P j = some d → last ≤ d) :
+    (hW : ∀ i, C ≤ i → i < P → whenOf (rec i) = BitVec.ofNat 32 (W i))
+    (hwin : ∀ i, C ≤ i → i < P → W i ≤ pos + 2 ^ 30 ∧ pos ≤ W i + 2 ^ 30)
+    (hmono : ∀ i j d d', C ≤ i → i < j → j < P → deltaAt cls rec G P i = some d → deltaAt cls rec G P j = some d' →
+      d ≤ d')
+    (hlate : ∀ i d, C ≤ i → i < P → deltaAt cls rec G P i = some d → 0 ≤ d)
+    (hlast : ∀ j d, C ≤ j → j < P → deltaAt cls rec G P j = some d → last ≤ d) :
     schedule rec pos (drainLoop cls rec G P F fuel C b last) =
       (drainLoop cls rec G P F fuel C b last).applied.map (fun a => (W a.start, unitRecords rec a)) := by
   unfold schedule
   apply List.map_congr_left
   intro a ha
-  have hex := drain_exact cls rec G P F hmono hlate fuel C b last hlast a ha
+  have hex := drain_exact cls rec G P F fuel C b last hmono hlate hlast a ha
   have hP := (drain_facts cls rec G P F fuel C b last hC).2.2.1
-  obtain ⟨d, h1, h2, h3, _, h5⟩ := (drain_facts cls rec G P F fuel C b last hC).2.2.2.2.1 a ha
+  obtain ⟨d, h1, h2, h3, h4, h5⟩ := (drain_facts cls rec G P F fuel C b last hC).2.2.2.2.1 a ha
   have hhead : ((window G P a.start).map rec).head? = some (rec a.start) := by
     unfold window
     obtain ⟨m, hm⟩ : ∃ m, min G (P - a.start) = m + 1 := ⟨min G (P - a.start) - 1, by omega⟩
     rw [hm, List.range_succ_eq_map]
     simp
   have hd := hds _ _ _ h1 (rec a.start) hhead
-  rw [hW, when_delta_ok (W a.start) pos (hwin a.start).1 (hwin a.start).2] at hd
+  rw [hW a.start h4 (by omega), when_delta_ok (W a.start) pos (hwin a.start h4 (by omega)).1
+    (hwin a.start h4 (by omega)).2] at hd
   have hdA : deltaAt cls rec G P a.start = some d := by simp [deltaAt, h1]
   rw [hdA] at hex
   injection hex with hfr
-  have h0 := hlate a.start d hdA
+  have h0 := hlate a.start d h4 (by omega) hdA
   simp only [Prod.mk.injEq, and_true]
   omega
+
+/-- The schedule built from the records the consumer copied (`copied`, the protocol's copy output, which starts
+at slot `C`): every applied unit with its records taken from the copy, which slots reused after the release
+cannot change. -/
+def scheduleOf {R : Type} (copied : List R) (C pos : Nat) (o : DrainOut) : List (Nat × List R) :=
+  o.applied.map (fun a => (pos + a.frame.toNat, (copied.drop (a.start - C)).take a.size))
+
+/-- `schedule_staged`: when the drain reads the ring's slots over a snapshot prefix `[C, S)` and the consumer
+copies the records of `[C, next)` before it releases them (`ring_protocol`), the schedule built from the copy
+equals the schedule built from the slots, so every event step receives exactly the records copied from the
+snapshot prefix. -/
+theorem schedule_staged {R : Type} (cls : List R → Cls) (r : Ring R) (G S : Nat) (F : Int) (pos fuel b : Nat)
+    (last : Int) (hS : r.C ≤ S) (hSP : S ≤ r.P) :
+    scheduleOf ((contents r).take ((drainLoop cls (fun i => r.mem (i % r.N)) G S F fuel r.C b last).next - r.C))
+        r.C pos (drainLoop cls (fun i => r.mem (i % r.N)) G S F fuel r.C b last) =
+      schedule (fun i => r.mem (i % r.N)) pos (drainLoop cls (fun i => r.mem (i % r.N)) G S F fuel r.C b last) := by
+  unfold scheduleOf schedule
+  apply List.map_congr_left
+  intro a ha
+  have hn := (drain_facts cls (fun i => r.mem (i % r.N)) G S F fuel r.C b last hS).2.2.1
+  obtain ⟨_, _, _, _, h4, h5⟩ := (drain_facts cls (fun i => r.mem (i % r.N)) G S F fuel r.C b last hS).2.2.2.2.1 a ha
+  simp only [Prod.mk.injEq, true_and]
+  apply List.ext_getElem
+  · simp [contents, unitRecords]
+    omega
+  · intro j h1 h2
+    simp only [contents, unitRecords, List.getElem_take, List.getElem_drop, List.getElem_map, List.getElem_range]
+    rw [show r.C + (a.start - r.C + j) = a.start + j by omega]
 
 end AdspCertificates
