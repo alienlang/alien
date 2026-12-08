@@ -11,16 +11,17 @@
   (list "ext/touch/core/am_ambp_stream.c"
         "ext/touch/core/am_codec.c"
         "ext/touch/core/am_layout.c"
+        "ext/touch/core/am_layout_v2.c"
+        "ext/touch/core/am_primitives.c"
         "ext/touch/core/am_reconcile.c"
         "ext/touch/core/am_reload.c"
         "ext/touch/core/am_runtime.c"
         "ext/touch/core/am_vm.c"))
 
-;; Match Android CMakeLists.txt by linking freestanding am_anim and am_primitives into the JNI DSO.
+;; Match Android CMakeLists.txt by linking freestanding am_anim into the JNI DSO.
 (def- jni-core-srcs () -> (list str)
   (append (core-srcs)
-    (list "ext/touch/core/am_anim.c"
-          "ext/touch/core/am_primitives.c")))
+    (list "ext/touch/core/am_anim.c")))
 
 ;; Return the Java host sources in deterministic compiler order.
 (def- java-srcs () -> (list str)
@@ -1035,7 +1036,7 @@
         (run "Pure touch primitives" (primitives-alien)))
       (let* ((bin (cat dir "/test-touch-primitives"))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core" "-Iext/touch/ios"))
-             (srcs (append (core-srcs) (list "ext/touch/core/am_primitives.c" "ext/touch/ios/am_ios_reconciler.c"
+             (srcs (append (core-srcs) (list "ext/touch/ios/am_ios_reconciler.c"
                                             "ext/touch/ios/AMUIKitMockRuntime.c" "tests/touch/test_touch_primitives.c")))
              (compile (run "Compile C11 touch primitives and host audit" (append cpp (append srcs (list "-o" bin))))))
         (if (= compile 0) (+ (primitives-compare bin) (primitives-pic bin dir))
@@ -1061,7 +1062,7 @@
         (run "Pure touch layout_v2" (layout-v2-alien)))
       (let* ((bin (cat dir "/test-touch-layout-v2"))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2" "-Iext/touch/core"))
-             (srcs (append (core-srcs) (list "ext/touch/core/am_layout_v2.c" "tests/touch/test_touch_layout_v2.c")))
+             (srcs (append (core-srcs) (list "tests/touch/test_touch_layout_v2.c")))
              (compile (run "Compile C11 touch layout_v2" (append cpp (append srcs (list "-o" bin))))))
         (if (not (= compile 0))
           (+ compile (run "Pure touch layout_v2" (layout-v2-alien)))
@@ -1138,9 +1139,10 @@
         (+ e1 (+ e2 (+ e3 (+ e4 (+ cmp r)))))))))
 
 (def- studio-bridge-suite ((dir str)) -> i64 (!io !exec !fs !fs-ro)
-  (let* ((a-ok (run "AlienPic Studio opt-in companion pillar bridges"
+  (let* ((ampk (cat dir "/studio_tagger.ampk"))
+         (a-ok (run "AlienPic Studio v2 bridges + AMPK v1 PLAN + ADML v1 WAL"
                  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
-                       "examples/alienpic/studio/studio_bridges.aln")))
+                       "examples/alienpic/studio/studio_bridges.aln" "--emit-ampk" ampk)))
          (cc (or (find-clang) (sh/sys-which "cc"))))
     (if (null cc)
       (progn (print "[SKIP] AlienPic Studio ml_mobile E2E host: clang/cc not found") a-ok)
@@ -1152,15 +1154,16 @@
                            "examples/alienpic/studio/studio_app.aln" bc)))
              (srcs (append (core-srcs)
                            (list "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 "ext/ml_mobile/ampk_validate.c" "ext/ml_mobile/ampk_plan.c"
                                  "ext/ml_mobile/ampk_tier_scalar.c" "ext/ml_mobile/ampk_tiers.c"
                                  "ext/ml_mobile/ampk_cpu.c"
                                  "examples/alienpic/studio/studio_ml_host.c")))
              (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
                         "-Iext/touch/core" "-Iext/touch/ios" "-Iext/ml_mobile"))
-             (cmp (run "Compile AlienPic Studio + ext/ml_mobile host"
+             (cmp (run "Compile AlienPic Studio v2 + ext/ml_mobile PLAN/kernel host"
                     (append cpp (append srcs (list "-lpthread" "-lm" "-o" bin)))))
-             (r (if (= (+ emit cmp) 0)
-                  (run "AlienPic Studio + ext/ml_mobile E2E" (list bin bc))
+             (r (if (= (+ a-ok (+ emit cmp)) 0)
+                  (run "AlienPic Studio v2 + ext/ml_mobile PLAN & kernel E2E" (list bin bc ampk))
                   1)))
         (+ a-ok (+ emit (+ cmp r)))))))
 
@@ -1182,6 +1185,7 @@
              (srcs (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
                          "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
                          "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
+                         "ext/touch/core/am_layout_v2.c" "ext/touch/core/am_primitives.c"
                          "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
                          "tests/touch/test_ambp_stream.c"))
              (compile (run "Compile zero-VM AOT-only iOS reconciler + am_ambp_stream"
@@ -1200,6 +1204,26 @@
             (+ c-ok (+ a-ok (+ par san)))))))))
 
 ;; Run every AlienTouch gate while retaining all diagnostics.
+(def- varlist-prim-e2e-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn (print "[SKIP] Touch Wave 14C VarList+Primitives host E2E: clang/cc not found") 0)
+      (let* ((bin (cat dir "/test-varlist-prim-e2e"))
+             (srcs (append (core-srcs)
+                           (list "ext/touch/ios/am_ios_reconciler.c"
+                                 "ext/touch/ios/AMUIKitMockRuntime.c"
+                                 "tests/touch/test_varlist_prim_e2e.c")))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                        "-Iext/touch/core" "-Iext/touch/ios"))
+             (cmp (run "Compile Wave 14C VarList + Primitives host E2E"
+                    (append cpp (append srcs (list "-lpthread" "-o" bin)))))
+             (r (if (= cmp 0) (run "Wave 14C VarList + Primitives host E2E" (list bin)) 1))
+             (a11y (run "Wave 14C touch_cli a11y-lint on counter.aln"
+                     (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                           "examples/touch/touch_cli.aln" "a11y-lint" "--strict"
+                           "examples/touch/counter.aln"))))
+        (+ cmp (+ r a11y))))))
+
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
          (phase0-dir (cat root "/phase0"))
@@ -1299,8 +1323,12 @@
                 (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib"
                       "tests/touch/test_touch_devtools.aln")))
          (f36 (layout-v2-e2e-suite root))
-         (f37 (studio-bridge-suite root)))
-    (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))))))))
+         (f37 (studio-bridge-suite root))
+         (f38 (run "AlienPic embedded AlienDB (db.store) + ADML v1 WAL crash recovery"
+                (list "build/alien-run" "--no-cache" "--lib-dir" "lib"
+                      "examples/alienpic/mvc/test_alienpic_db.aln")))
+         (f39 (varlist-prim-e2e-suite root)))
+    (+ f39 (+ f38 (+ f37 (+ f36 (+ f35 (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.

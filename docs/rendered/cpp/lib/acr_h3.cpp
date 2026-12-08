@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 153 fns, 15 structs | 57 effectful]
+// [Alien pure view (cpp) | 158 fns, 16 structs | 57 effectful]
 // effects: spawn=8
 
 #include <any>
@@ -587,7 +587,7 @@ struct H3DecReply;
 struct H3Pair;
 using H3Ack = std::variant<H3Ok, H3EncReply, H3DecReply, H3Pair>;
 
-// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
+// export: h3frame, h3data, h3headers, h3settings, h3goaway, h3cancelpush, h3maxpushid, h3unknown, h3request, h3response, h3server, h3client, make-h3request, h3request-method, h3request-path, h3request-authority, h3request-headers, h3request-body, make-h3response, h3response-status, h3response-headers, h3response-body, h3client-conn, qpack-static-count, qpack-static-entry, qpack-encode-int, qpack-decode-int, qpack-encode-field-section, qpack-decode-field-section, h3-encode-frame, h3-encode-frames, h3-decode-frames, h3-header-get, h3-parse-request, h3-parse-response, h3-parse-response-with, h3-control-check, h3-control-check-client, h3-request-frame-check, h3-uni-check, h3-scan-data-bytes, h3-qpack-enc-check, acr-h3-start, acr-h3-start-opts, acr-h3-start-qpack, acr-h3-port, acr-h3-stop, acr-h3-stop-deadline, acr-h3-connect, acr-h3-connect-qpack, acr-h3-qpack-stats, acr-h3-client-with-authority, acr-h3-request, acr-h3-request-cap, acr-h3-request-cap-result, acr-h3-goaway, acr-h3-client-polling, acr-h3-close
 
 // namespace net = acr_net  (import acr_net)
 // namespace sup = acr_supervisor  (import acr_supervisor)
@@ -854,6 +854,20 @@ struct H3QpackBlk {
   return H3QpackBlk{std::move(reply), std::move(tag), std::move(sid), std::move(blk), std::move(ric)};
 }
 
+/// Linear chunk-list accumulator for peer QPACK encoder stream bytes: buffers incomplete chunks in O(1)
+/// per arrival and flattens only once enough bytes arrive to decode or validate the next instruction.
+struct H3QpackEncState {
+  qp::Qpacktable tbl;
+  std::vector<std::string> chunks;
+  int64_t bytes;
+  int64_t need;
+  int64_t err;
+};
+
+[[nodiscard]] inline H3QpackEncState make_h3qpackencstate(qp::Qpacktable tbl, std::vector<std::string> chunks, int64_t bytes, int64_t need, int64_t err) {
+  return H3QpackEncState{std::move(tbl), std::move(chunks), std::move(bytes), std::move(need), std::move(err)};
+}
+
 /// Per-connection QPACK state owned by server-conn or client-ctl.
 struct H3QpackCtx {
   int64_t local_cap;
@@ -863,13 +877,15 @@ struct H3QpackCtx {
   int64_t dec_acked;
   qp::Qpacktable enc_tbl;
   qp::Qpacktable dec_tbl;
-  std::string enc_buf;
+  std::vector<std::string> enc_chunks;
+  int64_t enc_bytes;
+  int64_t enc_need;
   std::string dec_buf;
   std::vector<H3QpackBlk> blocked;
 };
 
-[[nodiscard]] inline H3QpackCtx make_h3qpackctx(int64_t local_cap, int64_t local_blk, int64_t enc_sid, int64_t dec_sid, int64_t dec_acked, qp::Qpacktable enc_tbl, qp::Qpacktable dec_tbl, std::string enc_buf, std::string dec_buf, std::vector<H3QpackBlk> blocked) {
-  return H3QpackCtx{std::move(local_cap), std::move(local_blk), std::move(enc_sid), std::move(dec_sid), std::move(dec_acked), std::move(enc_tbl), std::move(dec_tbl), std::move(enc_buf), std::move(dec_buf), std::move(blocked)};
+[[nodiscard]] inline H3QpackCtx make_h3qpackctx(int64_t local_cap, int64_t local_blk, int64_t enc_sid, int64_t dec_sid, int64_t dec_acked, qp::Qpacktable enc_tbl, qp::Qpacktable dec_tbl, std::vector<std::string> enc_chunks, int64_t enc_bytes, int64_t enc_need, std::string dec_buf, std::vector<H3QpackBlk> blocked) {
+  return H3QpackCtx{std::move(local_cap), std::move(local_blk), std::move(enc_sid), std::move(dec_sid), std::move(dec_acked), std::move(enc_tbl), std::move(dec_tbl), std::move(enc_chunks), std::move(enc_bytes), std::move(enc_need), std::move(dec_buf), std::move(blocked)};
 }
 
 /// Outcome of reading one request stream: the frames (nil on error, timeout, size limit or refusal),
@@ -904,6 +920,7 @@ struct H3Parsed;
 struct H3Scan;
 struct H3CtlStep;
 struct H3QpackBlk;
+struct H3QpackEncState;
 struct H3QpackCtx;
 struct H3Body;
 struct H3Budget;
@@ -2532,7 +2549,9 @@ struct H3Budget;
     int64_t{0},
     qp::qpack_table_new(int64_t{0}, int64_t{0}),
     qp::qpack_table_new(local_cap, local_blk),
-    "",
+    nullptr,
+    int64_t{0},
+    int64_t{0},
     "",
     nullptr
   );
@@ -2623,24 +2642,114 @@ struct H3Budget;
   }
 }
 
-/// Apply incoming peer QPACK encoder stream bytes (0x02), wake unblocked streams, and emit
-/// Insert Count Increment for any newly received inserts not covered by a Section Acknowledgment.
+/// Maximum bytes buffered for one incomplete QPACK encoder stream instruction (active cap + header overhead).
+// local
+[[nodiscard]] int64_t h3_qpack_enc_cap(qp::Qpacktable dt) {
+  return al_fx_add(qp::qpacktable_cap(dt), int64_t{32});
+}
+
+/// Store residual encoder stream bytes into an H3QpackEncState, computing the next byte target or error 513.
+// local
+[[nodiscard]] H3QpackEncState h3_qpack_enc_store(qp::Qpacktable dt, std::string rest) {
+  const auto rlen = al_len(rest);
+  if (rlen == int64_t{0}) {
+    return make_h3qpackencstate(dt, nullptr, int64_t{0}, int64_t{0}, int64_t{0});
+  } else {
+    const auto need = qp::qpack_enc_stream_need(dt, rest);
+    if ((need < int64_t{0}) || (rlen > h3_qpack_enc_cap(dt))) {
+      return make_h3qpackencstate(dt, nullptr, int64_t{0}, int64_t{0}, int64_t{513});
+    } else {
+      return make_h3qpackencstate(dt, al_list(rest), rlen, need, int64_t{0});
+    }
+  }
+}
+
+/// Advance the encoder stream chunk accumulator by one incoming chunk without quadratic copying.
+// local
+[[nodiscard]] H3QpackEncState h3_qpack_enc_step(H3QpackEncState st, std::string chunk) {
+  const auto clen = al_len(chunk);
+  if (st.err > int64_t{0}) {
+    return st;
+  } else if (clen == int64_t{0}) {
+    return st;
+  } else {
+    const auto dt0 = st.tbl;
+    const auto prev = st.chunks;
+    const auto chunks1 = al_cons(chunk, prev);
+    const auto nbytes = al_fx_add(st.bytes, clen);
+    const auto need = st.need;
+    if ((need > int64_t{0}) && (nbytes < need)) {
+      if (nbytes > h3_qpack_enc_cap(dt0)) {
+        return make_h3qpackencstate(dt0, nullptr, int64_t{0}, int64_t{0}, int64_t{513});
+      } else {
+        return make_h3qpackencstate(dt0, chunks1, nbytes, need, int64_t{0});
+      }
+    } else {
+      const auto buf = al_if(al_is_null(prev), [&]() { return chunk; }, [&]() { return al_bytes_concat(al_reverse(chunks1)); });
+      const auto r = qp::qpack_apply_encoder_stream(dt0, buf);
+      if (qp::qpackstreamres_err(r) > int64_t{0}) {
+        return make_h3qpackencstate(dt0, nullptr, int64_t{0}, int64_t{0}, qp::qpackstreamres_err(r));
+      } else {
+        return h3_qpack_enc_store(qp::qpackstreamres_tbl(r), qp::qpackstreamres_rest(r));
+      }
+    }
+  }
+}
+
+/// Fold chunks through h3-qpack-enc-step, returning (err . (insert-count . chunks-consumed)).
+// local
+[[nodiscard]] std::pair<int64_t, std::pair<int64_t, int64_t>> h3_qpack_enc_check_loop(H3QpackEncState st, std::vector<std::string> chunks, int64_t n) {
+  if (st.err > int64_t{0}) {
+    return std::pair<int64_t, std::pair<int64_t, int64_t>>{st.err, al_cons(qp::qpacktable_insert_count(st.tbl), n)};
+  } else if (al_list_empty(chunks)) {
+    return std::pair<int64_t, std::pair<int64_t, int64_t>>{int64_t{0}, al_cons(qp::qpacktable_insert_count(st.tbl), n)};
+  } else {
+    return h3_qpack_enc_check_loop(
+      h3_qpack_enc_step(st, al_head(chunks)),
+      al_tail(chunks),
+      al_fx_add(n, int64_t{1})
+    );
+  }
+}
+
+/// Test hook: feed peer QPACK encoder stream chunks through the linear accumulator with decoder max-cap;
+/// returns (err . (insert-count . chunks-consumed)) stopping immediately on error 513.
+[[nodiscard]] std::pair<int64_t, std::pair<int64_t, int64_t>> h3_qpack_enc_check(int64_t max_cap, std::vector<std::string> chunks) {
+  return h3_qpack_enc_check_loop(
+    make_h3qpackencstate(
+      qp::qpack_table_new(max_cap, int64_t{16}),
+      nullptr,
+      int64_t{0},
+      int64_t{0},
+      int64_t{0}
+    ),
+    chunks,
+    int64_t{0}
+  );
+}
+
+/// Apply incoming peer QPACK encoder stream bytes (0x02), buffering incomplete chunks linearly in a list,
+/// waking unblocked streams, and emitting Insert Count Increment for inserts not covered by Section Ack.
 // local
 // effects: (!io !actors)
 [[nodiscard]] H3QpackCtx h3_qpack_on_enc(q::Quicconn c, H3QpackCtx qctx, std::string chunk) {
-  const auto buf = al_if((al_len(qctx.enc_buf) == int64_t{0}), [&]() { return chunk; }, [&]() { return al_cat(qctx.enc_buf, chunk); });
-  const auto r = qp::qpack_apply_encoder_stream(qctx.dec_tbl, buf);
-  if (qp::qpackstreamres_err(r) > int64_t{0}) {
-    (void)(q::quic_close(c, qp::qpackstreamres_err(r), "QPACK encoder stream error"));
-    return qctx;
+  const auto dt0 = qctx.dec_tbl;
+  const auto st0 = make_h3qpackencstate(dt0, qctx.enc_chunks, qctx.enc_bytes, qctx.enc_need, int64_t{0});
+  const auto st1 = h3_qpack_enc_step(st0, chunk);
+  if (st1.err > int64_t{0}) {
+    (void)(q::quic_close(c, st1.err, "QPACK encoder stream error"));
+    return h3qpackctx_with_enc_need(
+      h3qpackctx_with_enc_bytes(h3qpackctx_with_enc_chunks(qctx, nullptr), int64_t{0}),
+      int64_t{0}
+    );
   } else {
-    const auto dt2 = qp::qpackstreamres_tbl(r);
+    const auto dt2 = st1.tbl;
     const auto ds = qctx.dec_sid;
     const auto dack0 = qctx.dec_acked;
-    const auto ub = al_if(al_is_null(qctx.blocked), [&]() { return al_cons(nullptr, dack0); }, [&]() { return h3_qpack_unblock(c, ds, dt2, qctx.blocked, {}, dack0); });
+    const auto nic = qp::qpacktable_insert_count(dt2);
+    const auto ub = al_if((al_is_null(qctx.blocked) || (nic == qp::qpacktable_insert_count(dt0))), [&]() { return al_cons(qctx.blocked, dack0); }, [&]() { return h3_qpack_unblock(c, ds, dt2, qctx.blocked, {}, dack0); });
     const auto rem = al_head(ub);
     const auto dack1 = al_tail(ub);
-    const auto nic = qp::qpacktable_insert_count(dt2);
     const auto dack2 = [&]() -> AlVal {
       if ((nic > dack1) && (ds >= int64_t{0})) {
         (void)(q::quic_stream_send(c, ds, qp::qpack_enc_ic_inc(al_fx_sub(nic, dack1)), nullptr));
@@ -2651,7 +2760,13 @@ struct H3Budget;
     }();
     return h3qpackctx_with_dec_acked(
       h3qpackctx_with_blocked(
-        h3qpackctx_with_enc_buf(h3qpackctx_with_dec_tbl(qctx, dt2), qp::qpackstreamres_rest(r)),
+        h3qpackctx_with_enc_need(
+          h3qpackctx_with_enc_bytes(
+            h3qpackctx_with_enc_chunks(h3qpackctx_with_dec_tbl(qctx, dt2), st1.chunks),
+            st1.bytes
+          ),
+          st1.need
+        ),
         rem
       ),
       dack2

@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 117 fns, 21 structs | 69 effectful]
+// [Alien pure view (js) | 118 fns, 21 structs | 70 effectful]
 // effects: spawn=4
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
@@ -1090,7 +1090,7 @@ class AcrGrpcStream__GrpcClientStream {
 
 /** Per-stream state tracked inside the streaming client connection coordinator. */
 class AcrGrpcStream__GcStream {
-  constructor(sendWin, out, outOff, outBytes, localClosing, localClosed, recvWin, unacked, headersDone, httpStatus, headers, trailers, inBuf, inMsgs, done, status, message, deadline, sendWaiter, closeWaiter, recvWaiter, finishWaiter) {
+  constructor(sendWin, out, outOff, outBytes, localClosing, localClosed, recvWin, unacked, headersDone, httpStatus, interim, headers, trailers, inBuf, inMsgs, done, status, message, deadline, sendWaiter, closeWaiter, recvWaiter, finishWaiter) {
     this.sendWin = sendWin;
     this.out = out;
     this.outOff = outOff;
@@ -1101,6 +1101,7 @@ class AcrGrpcStream__GcStream {
     this.unacked = unacked;
     this.headersDone = headersDone;
     this.httpStatus = httpStatus;
+    this.interim = interim;
     this.headers = headers;
     this.trailers = trailers;
     this.inBuf = inBuf;
@@ -1119,7 +1120,7 @@ class AcrGrpcStream__GcStream {
 
 /** Complete state of a streaming client connection coordinator. */
 class AcrGrpcStream__GcConn {
-  constructor(tr, scheme, authority, dec, enc, streams, nextSid, contSid, contChunks, contEs, connRecvWin, connUnacked, connSendWin, peerInitWin, peerMaxFrame, peerMaxStreams, goawayIn, maxRecv, maxSend, wbuf) {
+  constructor(tr, scheme, authority, dec, enc, streams, nextSid, contSid, contChunks, contEs, connRecvWin, connUnacked, connSendWin, peerInitWin, peerMaxFrame, peerMaxStreams, goawayIn, gotSettings, ctlRecv, maxRecv, maxSend, wbuf) {
     this.tr = tr;
     this.scheme = scheme;
     this.authority = authority;
@@ -1137,6 +1138,8 @@ class AcrGrpcStream__GcConn {
     this.peerMaxFrame = peerMaxFrame;
     this.peerMaxStreams = peerMaxStreams;
     this.goawayIn = goawayIn;
+    this.gotSettings = gotSettings;
+    this.ctlRecv = ctlRecv;
     this.maxRecv = maxRecv;
     this.maxSend = maxSend;
     this.wbuf = wbuf;
@@ -1496,6 +1499,7 @@ function acr_grpc_stream__gcOnOpen(st, path, md, timeoutMs, replyTo, tok) {
       0n,
       null,
       0n,
+      0n,
       new Map(),
       new Map(),
       acr_grpc_stream__grpcInputEmpty(),
@@ -1737,14 +1741,29 @@ function acr_grpc_stream__gcResolveStatus(httpStatus, hdrs, trl, trailersOnly) {
   }
 }
 
-/** Send GOAWAY with exact RFC 9113 error code, flush, close transport, and fail unfinished streams. */
+/**
+ * Send GOAWAY with exact RFC 9113 error code, flush, close transport, fail unfinished streams,
+ * and serve pending GcRecv/GcFinish/GcClose calls until all streams are collected.
+ */
 // local
 /** @param {AcrGrpcStream__GcConn} st @param {bigint} code @param {string} detail @caps (!io !actors !try) @returns {(AcrGrpcStream__GcConn | null)} */
 function acr_grpc_stream__gcFatal(st, code, detail) {
   const st1 = acr_grpc_stream__gcPush(st, h2.acrH2FrameGoaway(0n, code, detail));
   acr_grpc_stream__gcFlush(st1);
-  acr_grpc_stream__gcShutdown(st1, detail);
+  acr_grpc_stream__gcClosedLoop(acr_grpc_stream__gcShutdown(st1, detail));
   return null;
+}
+
+/** Enforce the RFC 9113 control-frame ACK budget for server PING and SETTINGS frames. */
+// local
+/** @param {AcrGrpcStream__GcConn} st @caps (!io !actors !try) @returns {(AcrGrpcStream__GcConn | null)} */
+function acr_grpc_stream__gcCtlReserve(st) {
+  const nrecv = al_wrap((acr_grpc_stream__gcconnCtlRecv(st) + 1n));
+  if ((nrecv > h2.acrH2MaxCtlFrames())) {
+    return acr_grpc_stream__gcFatal(st, 11n, "control frame flood");
+  } else {
+    return acr_grpc_stream__gcconnWithCtlRecv(st, nrecv);
+  }
 }
 
 /** Process a complete decoded HEADERS/CONTINUATION block for client stream sid. */
@@ -1767,10 +1786,12 @@ function acr_grpc_stream__gcFinishHeaders(st, sid, block, es) {
         const hst = head(pr);
         const hdrs = gc.mdDecode(tail(pr));
         if (((hst >= 100n) && (hst < 200n))) {
-          if (al_truthy(es)) {
-            return acr_grpc_stream__gcCompleteStream(acr_grpc_stream__gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "END_STREAM on informational response", new Map());
+          if ((al_truthy(es) || (hst === 101n))) {
+            return acr_grpc_stream__gcCompleteStream(acr_grpc_stream__gcPush(st1, h2.acrH2FrameRstStream(sid, 1n)), sid, 13n, "invalid informational response", new Map());
+          } else if ((acr_grpc_stream__gcstreamInterim(s) >= 8n)) {
+            return acr_grpc_stream__gcCompleteStream(acr_grpc_stream__gcPush(st1, h2.acrH2FrameRstStream(sid, 11n)), sid, 13n, "too many interim responses", new Map());
           } else {
-            return st1;
+            return acr_grpc_stream__gcPut(st1, sid, acr_grpc_stream__gcstreamWithInterim(s, al_wrap((acr_grpc_stream__gcstreamInterim(s) + 1n))));
           }
         } else if (al_truthy(es)) {
           const stMsg = acr_grpc_stream__gcResolveStatus(hst, hdrs, new Map(), true);
@@ -2015,6 +2036,9 @@ function acr_grpc_stream__gcOnFrame(st, frame) {
         ), sid, bytesConcat(reverse(chunks)), acr_grpc_stream__gcconnContEs(st));
       }
     }
+  } else if (((!al_truthy(acr_grpc_stream__gcconnGotSettings(st))) &&
+    (!((ftype === 4n) && ((flags & 1n) === 0n))))) {
+    return acr_grpc_stream__gcFatal(st, 1n, "first server frame must be SETTINGS");
   } else if ((ftype === 0n)) {
     return acr_grpc_stream__gcOnData(st, frame);
   } else if ((ftype === 1n)) {
@@ -2037,17 +2061,29 @@ function acr_grpc_stream__gcOnFrame(st, frame) {
       return st;
     } else {
       const r = acr_grpc_stream__gcSettingsLoop(st, payload, 0n);
-      if ((head(r) === 0n)) {
-        return acr_grpc_stream__gcDrain(acr_grpc_stream__gcPush(tail(r), h2.acrH2FrameSettingsAck()));
-      } else {
+      if ((!(head(r) === 0n))) {
         return acr_grpc_stream__gcFatal(st, head(r), "invalid SETTINGS");
+      } else {
+        const st1 = acr_grpc_stream__gcCtlReserve(acr_grpc_stream__gcconnWithGotSettings(tail(r), true));
+        if ((st1 === null)) {
+          return null;
+        } else {
+          return acr_grpc_stream__gcDrain(acr_grpc_stream__gcPush(st1, h2.acrH2FrameSettingsAck()));
+        }
       }
     }
+  } else if ((ftype === 5n)) {
+    return acr_grpc_stream__gcFatal(st, 1n, "PUSH_PROMISE received with ENABLE_PUSH=0");
   } else if ((ftype === 6n)) {
-    if (((flags & 1n) === 0n)) {
-      return acr_grpc_stream__gcPush(st, h2.acrH2FramePing(payload, true));
-    } else {
+    if ((!((flags & 1n) === 0n))) {
       return st;
+    } else {
+      const st1 = acr_grpc_stream__gcCtlReserve(st);
+      if ((st1 === null)) {
+        return null;
+      } else {
+        return acr_grpc_stream__gcPush(st1, h2.acrH2FramePing(payload, true));
+      }
     }
   } else if ((ftype === 7n)) {
     const lsid = (gc.rdU32(payload, 0n) & 2147483647n);
@@ -2375,6 +2411,8 @@ function acr_grpc_stream__gcStartConn(tr, ctl, scheme, auth, cipher, alpn, peerC
           16384n,
           100n,
           null,
+          null,
+          0n,
           mr,
           ms,
           null

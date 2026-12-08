@@ -1017,6 +1017,7 @@
                                     "t63_acr_quic_rfc9001"
                                     "t64_acr_quic_pq_hw_aead"
                                     "t_w8_acr_ffi_hoist_poll"
+                                    "t_acr_o2_ffi_ptr_loop"
                                     "t_w11d_quic_gso_qpack_ku"
                                     "t_r79_quic_reasm_dos"
                                     "t_r82_quic_ack_dos"

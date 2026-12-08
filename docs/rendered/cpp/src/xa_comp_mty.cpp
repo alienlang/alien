@@ -1,4 +1,4 @@
-// [Alien pure view (cpp) | 87 fns, 0 structs | 0 effectful]
+// [Alien pure view (cpp) | 142 fns, 0 structs | 0 effectful]
 
 #include <any>
 #include <cstddef>
@@ -293,6 +293,13 @@ template <typename T> inline bool al_is_str(const T& x) {
   else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_str(*x);
   else { (void)x; return false; }
 }
+template <typename T> inline bool al_is_int(const T& x) {
+  using D = std::decay_t<T>;
+  if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) { (void)x; return true; }
+  else if constexpr (requires { x.is_int(); }) return x.is_int();
+  else if constexpr (requires { x.has_value(); *x; }) return x.has_value() && al_is_int(*x);
+  else { (void)x; return false; }
+}
 template <typename T> inline int64_t al_int(const T& x) {
   using D = std::decay_t<T>;
   if constexpr (std::is_integral_v<D> && !std::is_same_v<D, bool>) return static_cast<int64_t>(x);
@@ -386,9 +393,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 [[nodiscard]] AlVal xa_mty_nt_classes(auto n, auto st0);
+[[nodiscard]] AlVal xa_mty_nt_cls_loop(auto cs, auto st0, auto acc);
+[[nodiscard]] AlVal xa_mty_nt_base_str(auto c);
+[[nodiscard]] AlVal xa_mty_nt_test_all_p(auto c);
+[[nodiscard]] AlVal xa_mty_nt_rt_member(auto m, auto st0);
+[[nodiscard]] AlVal xa_mty_rt_nom_loop(auto cs, auto nm);
+[[nodiscard]] AlVal xa_mty_nt_member_p(auto m, auto st0);
 [[nodiscard]] AlVal xa_mty_atoms_of(auto cs, auto i, auto acc);
 [[nodiscard]] AlVal xa_mty_holes_p(auto stk, auto subst, auto n);
 [[nodiscard]] AlVal xa_mty_field_types(auto fs, auto rem);
+[[nodiscard]] AlVal xa_mty_hdr_mems_p(auto ms, auto hk, auto st0);
+[[nodiscard]] AlVal xa_mty_hdr_cls_p(auto cs, auto hk);
 [[nodiscard]] AlVal xa_mty_str_may_p(auto tm, auto m, auto cls, auto cx);
 [[nodiscard]] AlVal xa_mty_lacks_req_p(auto fs, auto fv);
 [[nodiscard]] AlVal xa_mty_sing_clash_p(auto as, auto bs, auto subst);
@@ -401,13 +416,54 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 [[nodiscard]] AlVal xa_mty_covers_atoms_p(auto atoms, auto ms, auto tms, auto ex, auto cx);
 [[nodiscard]] AlVal xa_mty_rec_covers_p(auto closed, auto fs, auto m, auto cls, auto cx);
 [[nodiscard]] AlVal xa_mty_adm_loop(auto res, auto tms, auto term, auto ex, auto rawt, auto ms, auto st, auto cx);
+[[nodiscard]] AlVal xa_mty_adm_bad_p(auto m, auto cls, auto tms, auto term, auto ex, auto cx);
+[[nodiscard]] AlVal xa_mty_tms_forge_p(auto tms, auto m, auto cls, auto cx);
+[[nodiscard]] AlVal xa_mty_tm_forge_p(auto tm, auto m, auto cls, auto cx);
+[[nodiscard]] AlVal xa_mty_rec_fld_bad_p(auto tm, auto m, auto cx);
+[[nodiscard]] AlVal xa_mty_rec_fld_loop(auto fs, auto m, auto cx);
+[[nodiscard]] AlVal xa_mty_key_type(auto m, auto k, auto cx);
+[[nodiscard]] AlVal xa_mty_type_adm_bad_p(auto tk, auto kt, auto cx);
+[[nodiscard]] AlVal xa_mty_atoms_adm_bad_p(auto atoms, auto ms, auto tms, auto tk, auto ex, auto cx);
+[[nodiscard]] AlVal xa_mty_adm_hint(auto m, auto nt, auto cx);
+[[nodiscard]] AlVal xa_mty_nt_tms_may_p(auto tms, auto m, auto cls, auto cx);
+[[nodiscard]] AlVal xa_mty_nom_nt_hit(auto stk, auto res, auto ms, auto cx);
+[[nodiscard]] AlVal xa_mty_rec_nt_atom(auto s, auto res, auto ms, auto cx);
+[[nodiscard]] AlVal xa_mty_nom_nt_atom(auto s, auto res, auto ms, auto cx);
+[[nodiscard]] AlVal xa_mty_nom_forge_p(auto s, auto m, auto cls, auto cx);
+[[nodiscard]] AlVal xa_mty_forge_p(auto nm, auto v, auto m, auto cls, auto cx);
+[[nodiscard]] AlVal xa_mty_payload_p(auto nm, auto v, auto cx);
+[[nodiscard]] AlVal xa_mty_vars_payload_p(auto vs, auto v);
+[[nodiscard]] AlVal xa_mty_raw_struct_p(auto nm, auto cx);
+[[nodiscard]] AlVal xa_mty_rigid_p(auto m);
+[[nodiscard]] AlVal xa_mty_vec_forge_bad_p(auto nm, auto v, auto m, auto cx);
+[[nodiscard]] AlVal xa_mty_vars_bad_p(auto vs, auto v, auto tps, auto m, auto cx, auto hit);
+[[nodiscard]] AlVal xa_mty_flds_bad_p(auto raws, auto tps, auto m, auto cx);
+[[nodiscard]] AlVal xa_mty_vec_slots(auto m, auto n, auto cx);
+[[nodiscard]] AlVal xa_mty_rep_n(auto x, auto n, auto acc);
+[[nodiscard]] AlVal xa_mty_het_slots(auto ds, auto i, auto n, auto acc);
+[[nodiscard]] AlVal xa_mty_slots_ok_p(auto ss, auto fs, auto cx);
+[[nodiscard]] AlVal xa_mty_slot_ok_p(auto s, auto f, auto cx);
 [[nodiscard]] AlVal xa_mty_chk_rec_opt_only(auto fs, auto r, auto cx);
+[[nodiscard]] AlVal xa_mty_nt_over_loop(auto ms, auto nm, auto cx);
 [[nodiscard]] AlVal xa_mty_drop_nil(auto ts, auto acc);
 [[nodiscard]] AlVal xa_mty_join_raw(auto ts, auto dflt, auto dyn);
+[[nodiscard]] AlVal xa_mty_join_fold(auto ts, auto dyn, auto bail_p);
+[[nodiscard]] AlVal xa_mty_join_lossy_p(auto r, auto ts, auto subst);
+[[nodiscard]] AlVal xa_mty_any_cand_p(auto ts, auto subst);
+[[nodiscard]] AlVal xa_mty_all_same_p(auto ts, auto rr, auto subst);
+[[nodiscard]] AlVal xa_mty_loose_p(auto t0, auto subst);
+[[nodiscard]] AlVal xa_mty_open_or_inf_p(auto stk, auto subst, auto n);
+[[nodiscard]] AlVal xa_mty_chk_widen(auto m, auto term, auto cx);
 [[nodiscard]] AlVal xa_mty_same_adt_p(auto m, auto term, auto cx);
 [[nodiscard]] AlVal xa_mty_open_adt(auto term, auto cx);
 [[nodiscard]] AlVal xa_mty_no_eff_params_p(auto ps);
 [[nodiscard]] AlVal xa_mty_nils(auto n, auto acc);
+[[nodiscard]] AlVal xa_mty_open_field(auto m, auto k, auto cx);
+[[nodiscard]] AlVal xa_mty_may_map_p(auto m, auto cx);
+[[nodiscard]] AlVal xa_mty_cls_map_p(auto cs);
+[[nodiscard]] AlVal xa_mty_unk_field(auto m, auto cx);
+[[nodiscard]] AlVal xa_mty_tp_field(auto m, auto mode, auto cx);
+[[nodiscard]] AlVal xa_mty_nt_field(auto m, auto cx);
 
 /// Marker spec heads the checker types itself.
 [[nodiscard]] AlVal xa_mty_spec_p(auto q) {
@@ -474,7 +530,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// Explicit-stack flattening of a type into its members: `or` and `?` are spread, `?` adds `"nil"`; `any` is nil.
+/// Explicit-stack flattening of a type into its members: `or`, `?` and the two-sided fold union `("u" init ret)` (whose
+/// value is either side) are spread, `?` adds `"nil"`; `any` is nil.
 [[nodiscard]] AlVal xa_mty_members_loop(auto stk, auto subst, auto acc) {
   if (al_is_null(stk)) {
     return al_reverse(acc);
@@ -485,6 +542,12 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return xa_mty_members_loop(al_cons(al_nth(int64_t{1}, d), al_cons("nil", rem)), subst, acc);
     } else if (al_is_pair(d) && al_equal(al_head(d), "or") && al_is_pair(al_nth(int64_t{1}, d))) {
       return xa_mty_members_loop(xa_append_fast(al_nth(int64_t{1}, d), rem), subst, acc);
+    } else if (al_is_pair(d) && al_equal(al_head(d), "u")) {
+      return xa_mty_members_loop(
+        al_cons(al_nth(int64_t{1}, d), al_cons(al_nth(int64_t{2}, d), rem)),
+        subst,
+        acc
+      );
     } else if (al_truthy(xa_gtyp_or_member_p(d, acc))) {
       return xa_mty_members_loop(rem, subst, acc);
     } else {
@@ -585,32 +648,119 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+/// Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own), member by
+/// member (`xa-nt-members` spreads a nullable or union base), so a newtype over a record is a map.
 [[nodiscard]] AlVal xa_mty_nt_classes(auto n, auto st0) {
-  const auto c = xa_nte_name_code(n, st0);
-  if (al_equal(c, int64_t{0})) {
-    return al_list("ANY");
-  } else if (al_equal(c, int64_t{1})) {
-    return xa_mty_base_classes("i64", st0);
-  } else if (al_is_str(c)) {
-    return xa_mty_base_classes(c, st0);
+  return xa_mty_nt_cls_loop(xa_nt_members(xa_nte_name_code(n, st0)), st0, nullptr);
+}
+
+/// Classes of erased base member codes `cs`; an unknown, parametric or compound member is `"ANY"`.
+[[nodiscard]] AlVal xa_mty_nt_cls_loop(auto cs, auto st0, auto acc) {
+  if (al_is_null(cs)) {
+    return acc;
   } else {
-    return al_list("ANY");
+    const auto s = xa_mty_nt_base_str(al_head(cs));
+    return xa_mty_nt_cls_loop(
+      al_tail(cs),
+      st0,
+      al_if(al_is_null(s), [&]() { return al_cons("ANY", acc); }, [&]() { return xa_append_fast(xa_mty_base_classes(s, st0), acc); })
+    );
   }
 }
 
-/// Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+/// Base-type string the class and kind tables read for one erased newtype base member (a mono code): `i64` for the
+/// fixnum code, `map` for a record, `tuple` for a tuple, the kind of a length-indexed vector; nil when unknown,
+/// parametric, nullable or compound.
+[[nodiscard]] AlVal xa_mty_nt_base_str(auto c) {
+  if (al_equal(c, int64_t{1})) {
+    return "i64";
+  } else if (al_is_null(al_is_str(c))) {
+    return nullptr;
+  } else if (al_truthy(xa_typ_rec_code_p(c))) {
+    return "map";
+  } else if (al_truthy(xa_typ_is_tup_p(c))) {
+    return "tuple";
+  } else if (al_truthy(xa_typ_is_vecn_p(c))) {
+    return xa_typ_vecn_kind(c);
+  } else if (al_truthy(xa_typ_is_opt_p(c))) {
+    return nullptr;
+  } else {
+    return c;
+  }
+}
+
+/// Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
+/// sees the member's runtime value, so a newtype member is read through its own erased base; a base the runtime test
+/// cannot check (`xa-mty-nt-test-all-p`) passes every value.
 [[nodiscard]] AlVal xa_mty_nt_may_p(auto n, auto m, auto cls, auto cx) {
   const auto c = xa_nte_name_code(n, al_nth(int64_t{1}, cx));
-  if (al_equal(c, int64_t{0})) {
+  const auto rm = xa_mty_nt_rt_member(m, al_nth(int64_t{1}, cx));
+  if (al_truthy(xa_mty_nt_test_all_p(c))) {
     return true;
   } else if (al_equal(c, int64_t{1})) {
-    return xa_mty_str_may_p("i64", m, cls, cx);
+    return xa_mty_str_may_p("i64", rm, cls, cx);
+  } else {
+    return xa_mty_str_may_p(c, rm, cls, cx);
+  }
+}
+
+/// True when the runtime test of a newtype over erased base code `c` (`xa-nt-rep-test`) is `t`: the base has no
+/// primitive guard and is no struct or ADT (a record, tuple, `bool`, nullable, union or parametric base).
+[[nodiscard]] AlVal xa_mty_nt_test_all_p(auto c) {
+  if (al_equal(c, int64_t{1})) {
+    return nullptr;
   } else if (al_is_str(c)) {
-    return xa_mty_str_may_p(c, m, cls, cx);
+    return (al_is_null(xa_air_l_cmod_prim_guard_expr(al_sym("v"), c)) &&
+      al_is_null(xa_typ_is_struct_p(c)));
   } else {
     return true;
   }
+}
+
+/// Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
+/// its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
+[[nodiscard]] AlVal xa_mty_nt_rt_member(auto m, auto st0) {
+  if (al_truthy(xa_mty_nt_member_p(m, st0))) {
+    return xa_nte_name_code(
+      al_if(al_is_str(m), [&]() { return xa_nt_code_name(m); }, [&]() { return al_nth(int64_t{1}, m); }),
+      st0
+    );
+  } else {
+    return m;
+  }
+}
+
+/// True when a value of member `m` may carry the runtime identity of struct or ADT `nm`, the member read through its
+/// runtime view (`xa-mty-nt-rt-member`) with every nullable or union member of it spread (`xa-nt-members`), so a
+/// newtype over `(? Pt)` or `(or Pt str)` carries `Pt` exactly as one over `Pt` does; an unknown base (`0`, a
+/// parametric one included) may carry any.
+[[nodiscard]] AlVal xa_mty_rt_nom_p(auto m, auto nm, auto st0) {
+  return xa_mty_rt_nom_loop(xa_nt_members(xa_mty_nt_rt_member(m, st0)), nm);
+}
+
+/// True when some member code of `cs` denotes the struct or ADT `nm` or is unknown.
+[[nodiscard]] AlVal xa_mty_rt_nom_loop(auto cs, auto nm) {
+  if (al_is_null(cs)) {
+    return nullptr;
+  } else if (al_equal(al_head(cs), int64_t{0}) || al_equal(xa_mty_nom(al_head(cs)), nm)) {
+    return true;
+  } else {
+    return xa_mty_rt_nom_loop(al_tail(cs), nm);
+  }
+}
+
+/// True for a newtype member, a nominal code or a generic newtype term: it is erased to its base, so every test of
+/// that base (a type, struct or variant pattern, a predicate) passes its values as it passes the base's own.
+[[nodiscard]] AlVal xa_mty_nt_member_p(auto m, auto st0) {
+  return al_or(
+    xa_nt_code_p(m),
+    [&]() -> AlVal {
+      return (al_is_pair(m) &&
+        al_equal(al_head(m), "g") &&
+        al_is_str(al_nth(int64_t{1}, m)) &&
+        (!(al_is_null(xa_nt_rep(al_nth(int64_t{1}, m), st0)))));
+    }
+  );
 }
 
 /// Runtime classes of one member; unknown and parametric members are `"ANY"`.
@@ -619,7 +769,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     return al_list("ANY");
   } else if (al_is_str(m)) {
     return xa_mty_base_classes(m, st0);
-  } else if (al_is_pair(m) && al_equal(al_head(m), "g")) {
+  } else if (al_is_pair(m) && (al_equal(al_head(m), "g") || al_equal(al_head(m), "m"))) {
     const auto nm = al_nth(int64_t{1}, m);
     if (!(al_is_null(xa_nt_rep(nm, st0)))) {
       return xa_mty_nt_classes(nm, st0);
@@ -724,8 +874,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// True when a type term holds an `any` (nil) or unresolved variable slot below its top level, or is a bare container
-/// (`vec`, `list`, `map`, `fn`, ...) whose elements are unknown.
+/// True when a type term holds an `any` (nil), heterogeneous (`"__het__"`) or unresolved variable slot below its top
+/// level (a length-indexed vector's element included), or is a bare container (`vec`, `list`, `map`, `fn`, ...)
+/// whose elements are unknown.
 [[nodiscard]] AlVal xa_mty_holes_p(auto stk, auto subst, auto n) {
   if (al_is_null(stk) || (n > int64_t{4096})) {
     return nullptr;
@@ -733,10 +884,11 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto d = xa_gtyp_deref(al_head(stk), subst);
     const auto rem = al_tail(stk);
     if (al_is_pair(d) &&
-      al_truthy(xa_str_in(al_head(d), "g", "h")) &&
+      al_truthy(xa_str_in(al_head(d), "g", "h", "m")) &&
       al_is_pair(al_tail(d)) &&
       al_is_pair(al_tail(al_tail(d)))) {
-      if (al_truthy(xa_mpat_member_equal_p(nullptr, al_nth(int64_t{2}, d)))) {
+      if (al_truthy(xa_mpat_member_equal_p(nullptr, al_nth(int64_t{2}, d))) ||
+        al_truthy(xa_mpat_member_equal_p("__het__", al_nth(int64_t{2}, d)))) {
         return true;
       } else {
         return xa_mty_holes_p(xa_append_fast(al_nth(int64_t{2}, d), rem), subst, (n + int64_t{1}));
@@ -752,7 +904,14 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
           (n + int64_t{1})
         );
       }
-    } else if (al_is_pair(d) && al_truthy(xa_str_in(al_head(d), "?", "or"))) {
+    } else if (al_truthy(xa_gtyp_vn_p(d))) {
+      if (al_is_null(xa_gtyp_deref(al_nth(int64_t{2}, d), subst)) ||
+        al_equal(al_nth(int64_t{2}, d), "__het__")) {
+        return true;
+      } else {
+        return xa_mty_holes_p(al_cons(al_nth(int64_t{2}, d), rem), subst, (n + int64_t{1}));
+      }
+    } else if (al_is_pair(d) && al_truthy(xa_str_in(al_head(d), "?", "or", "u"))) {
       return xa_mty_holes_p(xa_append_fast(xa_mty_members(d, subst), rem), subst, (n + int64_t{1}));
     } else if (al_is_pair(d) && al_equal(al_head(d), "uv")) {
       return true;
@@ -777,7 +936,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 
 /// Explicit-stack exactness: passing the emitted test implies membership. Scalars, strict `bool`, singletons,
 /// `any`, bare containers and monomorphic nominals are exact; records are exact when closed or anonymously open
-/// with exact fields; parameterized types and row-variable records are not.
+/// with exact fields; parameterized types and row-variable records are not. A nominal's header test still passes a
+/// plain vector or tuple forging its header, judged member by member (`xa-mty-forge-p`).
 [[nodiscard]] AlVal xa_mty_exact_loop(auto stk, auto cx) {
   if (al_is_null(stk)) {
     return true;
@@ -786,7 +946,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto rem = al_tail(stk);
     if (al_is_null(d)) {
       return xa_mty_exact_loop(rem, cx);
-    } else if (al_is_pair(d) && (al_equal(al_head(d), "?") || al_equal(al_head(d), "or"))) {
+    } else if (al_is_pair(d) && al_truthy(xa_str_in(al_head(d), "?", "or", "u"))) {
       return xa_mty_exact_loop(xa_append_fast(xa_mty_members(d, al_nth(int64_t{0}, cx)), rem), cx);
     } else if (al_truthy(xa_nt_code_p(d))) {
       return nullptr;
@@ -862,51 +1022,80 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
 }
 
-/// True when a vector member's slot 0 may hold a nominal header (a struct's tag symbol or an ADT's integer tag), so a
-/// forged nominal value may hide in it.
-[[nodiscard]] AlVal xa_mty_vec_sym_p(auto m, auto subst) {
-  if (al_is_str(m)) {
-    return true;
-  } else if (al_is_pair(m) && al_equal(al_head(m), "g") && al_is_pair(al_nth(int64_t{2}, m))) {
-    const auto e = xa_gtyp_deref(al_head(al_nth(int64_t{2}, m)), subst);
-    return al_or(
-      al_is_null(e),
-      [&]() -> AlVal {
-        return al_or(
-          xa_str_in(e, "sym", "i64", "fixnum", "int", "integer", "num", "number"),
-          [&]() -> AlVal {
-            return al_or(
-              xa_sym_lit_p(e),
-              [&]() -> AlVal {
-                return al_and(
-                  al_is_pair(e),
-                  [&]() -> AlVal {
-                    return xa_str_in(al_head(e), "or", "?", "tp", "uv");
-                  }
-                );
-              }
-            );
-          }
-        );
-      }
+/// True when a vector member's slot 0 may hold the header of a nominal of header kind `hk` (`xa-mty-hdr-kind`), so a
+/// forged value of it may hide in it: some member of the slot's type has a runtime class such a header may occupy
+/// (`xa-mty-hdr-cls-p`), an erased newtype (`Tag0` over `i64`, `(Wrap i64)`, one over `(? i64)`) read through its base
+/// as `xa-mty-classes` reads it, since its values are the base's own. A newtype member over a vector carries type
+/// arguments, not slots, so it may hold one.
+[[nodiscard]] AlVal xa_mty_vec_sym_p(auto m, auto hk, auto cx) {
+  if (al_is_pair(m) &&
+    al_equal(al_head(m), "g") &&
+    al_is_pair(al_nth(int64_t{2}, m)) &&
+    al_is_null(xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx)))) {
+    return xa_mty_hdr_mems_p(
+      xa_mty_members(al_head(al_nth(int64_t{2}, m)), al_nth(int64_t{0}, cx)),
+      hk,
+      al_nth(int64_t{1}, cx)
     );
   } else {
     return true;
   }
 }
 
-/// Nominal predicate inclusion: the nominal's own atoms, plus symbol-admitting plain vectors (forgeries).
+/// True when some member of `ms` may hold a header of kind `hk`: a heterogeneous slot, or one whose runtime classes may.
+[[nodiscard]] AlVal xa_mty_hdr_mems_p(auto ms, auto hk, auto st0) {
+  if (al_is_null(ms)) {
+    return nullptr;
+  } else if (al_equal(al_head(ms), "__het__") ||
+    al_truthy(xa_mty_hdr_cls_p(xa_mty_classes(al_head(ms), st0), hk))) {
+    return true;
+  } else {
+    return xa_mty_hdr_mems_p(al_tail(ms), hk, st0);
+  }
+}
+
+/// True when class list `cs` holds a class a header of kind `hk` may occupy: an unknown value, a symbol (`t` and
+/// singletons included) for a struct's tag (`"S"`), an integer for an ADT's variant tag (`"D"`), either for `"B"`.
+[[nodiscard]] AlVal xa_mty_hdr_cls_p(auto cs, auto hk) {
+  if (al_is_null(cs)) {
+    return nullptr;
+  } else if (al_equal(al_head(cs), "ANY") ||
+    ((!(al_equal(hk, "D"))) &&
+      (al_truthy(xa_str_in(al_head(cs), "SYM", "T")) ||
+        al_truthy(xa_mty_pfx_p(al_head(cs), "SYM:")))) ||
+    ((!(al_equal(hk, "S"))) && al_truthy(xa_str_in(al_head(cs), "FIX", "BIG")))) {
+    return true;
+  } else {
+    return xa_mty_hdr_cls_p(al_tail(cs), hk);
+  }
+}
+
+/// Header kind of nominal `nm`, as its emitted tests compare slot 0 with `eq`: `"S"` for a struct (its tag symbol),
+/// `"D"` for an ADT (an integer variant tag), `"B"` (both) when the nominal is unknown.
+[[nodiscard]] AlVal xa_mty_hdr_kind(auto nm, auto cx) {
+  const auto tm = xa_sb_get_val(al_cat(" ?typmeta:", nm), al_nth(int64_t{1}, cx));
+  if (al_is_null(al_is_pair(tm))) {
+    return "B";
+  } else if (al_truthy(al_nth(int64_t{3}, tm))) {
+    return "D";
+  } else {
+    return "S";
+  }
+}
+
+/// Nominal predicate inclusion: the nominal's own atoms (a newtype member read through its erased base, as the
+/// runtime test sees it), plus plain vectors that may hold its header (forgeries).
 [[nodiscard]] AlVal xa_mty_nom_may_p(auto nm, auto m, auto cls, auto cx) {
   return al_or(
     al_and(
       al_equal(cls, "VEC"),
       [&]() -> AlVal {
-        return xa_mty_vec_sym_p(m, al_nth(int64_t{0}, cx));
+        return xa_mty_vec_sym_p(m, xa_mty_hdr_kind(nm, cx), cx);
       }
     ),
     [&]() -> AlVal {
       return al_and(
-        al_equal(xa_mty_nom(m), nm),
+        xa_mty_rt_nom_p(m, nm, al_nth(int64_t{1}, cx)),
         [&]() -> AlVal {
           return al_or(al_equal(cls, "S"), [&]() -> AlVal { return xa_mty_pfx_p(cls, "D:"); });
         }
@@ -1051,7 +1240,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
 }
 
 /// True when every value of atom `(m . cls)` passes member `tm`'s test and is a value of `tm` (`ex`: the whole
-/// pattern type is exact).
+/// pattern type is exact). Exactness never covers a newtype member: its values pass the test of its erased base
+/// without being values of that base, so only a subtype of `tm` is covered.
 [[nodiscard]] AlVal xa_mty_tm_covers_p(auto tm, auto m, auto cls, auto ex, auto cx) {
   if (al_is_null(tm)) {
     return true;
@@ -1069,7 +1259,17 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     al_truthy(xa_gtrec_name_p(al_nth(int64_t{1}, tm)))) {
     return nullptr;
   } else {
-    return al_or(ex, [&]() -> AlVal { return xa_mty_sub_p(m, tm, cx); });
+    return al_or(
+      al_and(
+        ex,
+        [&]() -> AlVal {
+          return al_is_null(xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx)));
+        }
+      ),
+      [&]() -> AlVal {
+        return xa_mty_sub_p(m, tm, cx);
+      }
+    );
   }
 }
 
@@ -1230,27 +1430,26 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
         al_is_null(xa_mty_pat_rec_disjoint_p(al_nth(int64_t{1}, s), al_nth(int64_t{2}, s), m, cx))));
   } else if (al_equal(k, "var")) {
     return al_or(
-      al_and(
-        al_equal(cls, "VEC"),
-        [&]() -> AlVal {
-          return xa_mty_vec_sym_p(m, al_nth(int64_t{0}, cx));
-        }
-      ),
+      al_and(al_equal(cls, "VEC"), [&]() -> AlVal { return xa_mty_vec_sym_p(m, "D", cx); }),
       [&]() -> AlVal {
-        return (al_equal(cls, al_cat("D:", al_nth(int64_t{2}, s))) &&
-          al_equal(xa_mty_nom(m), al_nth(int64_t{1}, s)));
+        return al_and(
+          al_equal(cls, al_cat("D:", al_nth(int64_t{2}, s))),
+          [&]() -> AlVal {
+            return xa_mty_rt_nom_p(m, al_nth(int64_t{1}, s), al_nth(int64_t{1}, cx));
+          }
+        );
       }
     );
   } else if (al_equal(k, "struct")) {
     return al_or(
-      al_and(
-        al_equal(cls, "VEC"),
-        [&]() -> AlVal {
-          return xa_mty_vec_sym_p(m, al_nth(int64_t{0}, cx));
-        }
-      ),
+      al_and(al_equal(cls, "VEC"), [&]() -> AlVal { return xa_mty_vec_sym_p(m, "S", cx); }),
       [&]() -> AlVal {
-        return (al_equal(cls, "S") && al_equal(xa_mty_nom(m), al_nth(int64_t{1}, s)));
+        return al_and(
+          al_equal(cls, "S"),
+          [&]() -> AlVal {
+            return xa_mty_rt_nom_p(m, al_nth(int64_t{1}, s), al_nth(int64_t{1}, cx));
+          }
+        );
       }
     );
   } else {
@@ -1505,7 +1704,9 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   return xa_mty_adm_loop(res, tms, al_head(tr), ex, al_nth(int64_t{1}, s), ms, st, cx);
 }
 
-/// Walks the residual atoms for `xa-mty-chk-admissible`.
+/// Walks the residual atoms for `xa-mty-chk-admissible`; an exact pattern decides every member but a newtype one,
+/// whose erased values pass the test without being values of the pattern type, and a forgery of a nominal member of
+/// the pattern (`xa-mty-tms-forge-p`).
 [[nodiscard]] AlVal xa_mty_adm_loop(auto res, auto tms, auto term, auto ex, auto rawt, auto ms, auto st, auto cx) {
   if (al_is_null(res)) {
     return true;
@@ -1513,17 +1714,562 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto a = al_head(res);
     const auto m = al_nth(al_head(a), ms);
     const auto cls = al_tail(a);
-    if (al_truthy(xa_mty_tms_may_p(tms, m, cls, cx)) &&
-      al_is_null(ex) &&
-      (al_equal(cls, "ANY") || al_is_null(xa_mty_sub_p(m, term, cx)))) {
+    if (al_truthy(xa_mty_adm_bad_p(m, cls, tms, term, ex, cx))) {
       return xa_mty_err(
         cx,
-        al_cat("type pattern ", al_cat(xa_mty_raw_disp(rawt), al_cat(" cannot be decided against ", al_cat(xa_mty_fmt(st, cx), al_cat(": ", al_cat(xa_mty_fmt(m, cx), al_cat(" passes the same runtime test (match ", al_cat(xa_mty_fmt(m, cx), " first or test the elements)"))))))))
+        al_cat("type pattern ", al_cat(xa_mty_raw_disp(rawt), al_cat(" cannot be decided against ", al_cat(xa_mty_fmt(st, cx), al_cat(": ", al_cat(xa_mty_fmt(m, cx), al_cat(" passes the same runtime test", xa_mty_adm_hint(
+          m,
+          al_or(
+            xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx)),
+            [&]() -> AlVal {
+              return xa_mty_nt_tms_may_p(tms, m, cls, cx);
+            }
+          ),
+          cx
+        ))))))))
       );
     } else {
       return xa_mty_adm_loop(al_tail(res), tms, term, ex, rawt, ms, st, cx);
     }
   }
+}
+
+/// True when atom `(m . cls)` passes the test of pattern members `tms` (of type `term`, exact when `ex`) without being a
+/// value of it: the test does not decide it (an inexact type, a newtype member, a forgery) and it is no subtype.
+[[nodiscard]] AlVal xa_mty_adm_bad_p(auto m, auto cls, auto tms, auto term, auto ex, auto cx) {
+  return al_and(
+    xa_mty_tms_may_p(tms, m, cls, cx),
+    [&]() -> AlVal {
+      return al_and(
+        (al_equal(cls, "ANY") || al_is_null(xa_mty_sub_p(m, term, cx))),
+        [&]() -> AlVal {
+          return al_or(
+            al_is_null(ex),
+            [&]() -> AlVal {
+              return al_or(
+                xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx)),
+                [&]() -> AlVal {
+                  return xa_mty_tms_forge_p(tms, m, cls, cx);
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True when atom `(m . cls)` passes the test of a struct or ADT member of pattern members `tms` as a forgery of it
+/// (`xa-mty-forge-p`, every variant of an ADT considered), which no exactness of the pattern decides, or the test of a
+/// record member holding such a field (`xa-mty-rec-fld-bad-p`).
+[[nodiscard]] AlVal xa_mty_tms_forge_p(auto tms, auto m, auto cls, auto cx) {
+  if (al_is_null(tms)) {
+    return nullptr;
+  } else if (al_truthy(xa_mty_tm_forge_p(al_head(tms), m, cls, cx))) {
+    return true;
+  } else {
+    return xa_mty_tms_forge_p(al_tail(tms), m, cls, cx);
+  }
+}
+
+/// `xa-mty-tms-forge-p` for one pattern member `tm` whose test the atom may pass: a nominal (no newtype), or a record.
+[[nodiscard]] AlVal xa_mty_tm_forge_p(auto tm, auto m, auto cls, auto cx) {
+  const auto nm = xa_mty_nom(tm);
+  if (al_truthy(xa_mty_nt_member_p(tm, al_nth(int64_t{1}, cx)))) {
+    return nullptr;
+  } else if (al_is_null(xa_mty_tm_may_p(tm, m, cls, cx))) {
+    return nullptr;
+  } else if (!al_is_null(nm)) {
+    return xa_mty_forge_p(nm, nullptr, m, cls, cx);
+  } else if (al_is_pair(tm) &&
+    al_equal(al_head(tm), "g") &&
+    al_truthy(xa_gtrec_name_p(al_nth(int64_t{1}, tm)))) {
+    return xa_mty_rec_fld_bad_p(tm, m, cx);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when the record type pattern member `tm` (exact, so every field type is) would read a field of member `m` its
+/// test does not decide: the field's type is not admissible (`xa-mty-adm-bad-p`) against the type `m` gives the key
+/// (`xa-mty-key-type`), so `(: r (record (:d DO)))` cannot read a forging `(tuple i64 UserId)`, a type parameter or a
+/// newtype over `DO` under `:d` as a `DO`, exactly as `(record (:d (: d DO)))` cannot.
+[[nodiscard]] AlVal xa_mty_rec_fld_bad_p(auto tm, auto m, auto cx) {
+  return xa_mty_rec_fld_loop(xa_gtrec_f_fields(xa_gtrec_flat(tm, al_nth(int64_t{0}, cx))), m, cx);
+}
+
+/// Worker of `xa-mty-rec-fld-bad-p` over the pattern's fields `(key required type)`.
+[[nodiscard]] AlVal xa_mty_rec_fld_loop(auto fs, auto m, auto cx) {
+  if (al_is_null(fs)) {
+    return nullptr;
+  } else if (al_truthy([&]() -> AlVal {
+    const auto kt = xa_mty_key_type(m, al_head(al_head(fs)), cx);
+    return al_and(
+      (!(al_eq(kt, al_sym("none")))),
+      [&]() -> AlVal {
+        return xa_mty_type_adm_bad_p(al_nth(int64_t{2}, al_head(fs)), kt, cx);
+      }
+    );
+  }())) {
+    return true;
+  } else {
+    return xa_mty_rec_fld_loop(al_tail(fs), m, cx);
+  }
+}
+
+/// Value type member `m` gives key `k` under a record test: a record's declared field type (`'none` when a closed one
+/// lacks the key or `m` is a length-indexed vector, never a map), a typed map's value type, a rigid member itself, and
+/// for a key an open record does not declare a rigid unknown (its value may be anything, as `xa-mty-open-field` has
+/// it, never a gradual `any`), else `any`.
+[[nodiscard]] AlVal xa_mty_key_type(auto m, auto k, auto cx) {
+  if (al_is_null(m)) {
+    return nullptr;
+  } else if (al_is_pair(m) &&
+    al_equal(al_head(m), "g") &&
+    al_truthy(xa_gtrec_name_p(al_nth(int64_t{1}, m)))) {
+    const auto fv = xa_gtrec_flat(m, al_nth(int64_t{0}, cx));
+    const auto rf = xa_gtrec_field(xa_gtrec_f_fields(fv), k);
+    if (!al_is_null(rf)) {
+      return al_nth(int64_t{2}, rf);
+    } else if (al_truthy(xa_gtrec_f_open(fv))) {
+      return al_list("tp", "__xa_open_key");
+    } else {
+      return al_sym("none");
+    }
+  } else if (al_is_pair(m) &&
+    al_truthy(xa_str_in(al_head(m), "g", "m")) &&
+    al_equal(al_nth(int64_t{1}, m), "map") &&
+    al_is_pair(al_tail(al_nth(int64_t{2}, m)))) {
+    if (al_equal(xa_gtyp_deref(al_nth(int64_t{1}, al_nth(int64_t{2}, m)), al_nth(int64_t{0}, cx)), "__het__")) {
+      return nullptr;
+    } else {
+      return al_nth(int64_t{1}, al_nth(int64_t{2}, m));
+    }
+  } else if (al_is_pair(m) && al_equal(al_head(m), "vn")) {
+    return al_sym("none");
+  } else if (al_truthy(xa_mty_rigid_p(m))) {
+    return m;
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when pattern type `tk` is not admissible against some atom of type `kt` (`xa-mty-adm-bad-p`).
+[[nodiscard]] AlVal xa_mty_type_adm_bad_p(auto tk, auto kt, auto cx) {
+  const auto ms = xa_mty_members(kt, al_nth(int64_t{0}, cx));
+  return xa_mty_atoms_adm_bad_p(
+    xa_mty_atoms(ms, int64_t{0}, al_nth(int64_t{1}, cx), nullptr),
+    ms,
+    xa_mty_members(tk, al_nth(int64_t{0}, cx)),
+    tk,
+    xa_mty_exact_p(tk, nullptr, cx),
+    cx
+  );
+}
+
+/// Worker of `xa-mty-type-adm-bad-p` over the atoms of `ms`.
+[[nodiscard]] AlVal xa_mty_atoms_adm_bad_p(auto atoms, auto ms, auto tms, auto tk, auto ex, auto cx) {
+  if (al_is_null(atoms)) {
+    return nullptr;
+  } else if (al_truthy(xa_mty_adm_bad_p(
+    al_nth(al_head(al_head(atoms)), ms),
+    al_tail(al_head(atoms)),
+    tms,
+    tk,
+    ex,
+    cx
+  ))) {
+    return true;
+  } else {
+    return xa_mty_atoms_adm_bad_p(al_tail(atoms), ms, tms, tk, ex, cx);
+  }
+}
+
+/// Advice closing an admissibility diagnostic for member `m`: a newtype on either side (`nt`) shares its base's
+/// representation, so no runtime test separates them; a type parameter or a length-indexed vector may hold any
+/// representation (`xa-mty-rigid-p`); an `any` value may be a vector forging the header; otherwise an earlier arm or an
+/// element test does.
+[[nodiscard]] AlVal xa_mty_adm_hint(auto m, auto nt, auto cx) {
+  if (al_truthy(nt)) {
+    return " (a newtype is erased to its base representation, so no runtime test tells them apart)";
+  } else if (al_truthy(xa_mty_rigid_p(m))) {
+    return " (its values may have any representation, so no runtime test tells them apart)";
+  } else if (al_is_null(m)) {
+    return " (an any value may be a vector forging its header, so no runtime test decides it; give the value a precise type)";
+  } else {
+    return al_cat(" (match ", al_cat(xa_mty_fmt(m, cx), " first or test the elements)"));
+  }
+}
+
+/// True when a newtype member of pattern members `tms` may accept atom `(m . cls)`.
+[[nodiscard]] AlVal xa_mty_nt_tms_may_p(auto tms, auto m, auto cls, auto cx) {
+  if (al_is_null(tms)) {
+    return nullptr;
+  } else if (al_truthy(xa_mty_nt_member_p(al_head(tms), al_nth(int64_t{1}, cx))) &&
+    al_truthy(xa_mty_tm_may_p(al_head(tms), m, cls, cx))) {
+    return true;
+  } else {
+    return xa_mty_nt_tms_may_p(al_tail(tms), m, cls, cx);
+  }
+}
+
+/// Admissibility of a struct, variant or record arm (summary `s`, an `or` of them included) against the residual atoms
+/// `res`: a newtype member over that nominal (`(or P2 Pt)` for `(Pt a b)`, `(or Sh Shape)` for `(Circle r)`), or over a
+/// map, record or unknown base for a record arm (`(or FakeRec (record (:f Port)))`), passes the arm's test exactly as
+/// the base's own values do, so the arm could neither tell them apart nor keep its identity; a plain vector or an
+/// unknown value forging the nominal's header is refused as a type pattern of that nominal is (`xa-mty-nom-forge-p`).
+[[nodiscard]] AlVal xa_mty_chk_nom_adm(auto s, auto pat, auto res, auto ms, auto st, auto cx) {
+  const auto a = xa_mty_nom_nt_hit(al_list(s), res, ms, cx);
+  if (al_is_null(a)) {
+    return true;
+  } else {
+    const auto m = al_nth(al_head(a), ms);
+    return xa_mty_err(
+      cx,
+      al_cat("pattern ", al_cat(al_format_sexp(pat), al_cat(" cannot be decided against ", al_cat(xa_mty_fmt(st, cx), al_cat(": ", al_cat(xa_mty_fmt(m, cx), al_cat(" passes the same runtime test", xa_mty_adm_hint(m, xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx)), cx))))))))
+    );
+  }
+}
+
+/// First residual atom a struct, variant or record summary on the worklist `stk` (an `or` spread) cannot decide (a
+/// newtype member matching through its erased base, or a forgery), else nil; an atom, so an `any` member is a hit too.
+[[nodiscard]] AlVal xa_mty_nom_nt_hit(auto stk, auto res, auto ms, auto cx) {
+  if (al_is_null(stk)) {
+    return nullptr;
+  } else if (al_equal(al_head(al_head(stk)), "or") && al_is_pair(al_nth(int64_t{1}, al_head(stk)))) {
+    return xa_mty_nom_nt_hit(
+      xa_append_fast(al_nth(int64_t{1}, al_head(stk)), al_tail(stk)),
+      res,
+      ms,
+      cx
+    );
+  } else if (al_truthy(xa_str_in(al_head(al_head(stk)), "struct", "var", "rec"))) {
+    const auto a = al_if(al_equal(al_head(al_head(stk)), "rec"), [&]() { return xa_mty_rec_nt_atom(al_head(stk), res, ms, cx); }, [&]() { return xa_mty_nom_nt_atom(al_head(stk), res, ms, cx); });
+    if (al_is_null(a)) {
+      return xa_mty_nom_nt_hit(al_tail(stk), res, ms, cx);
+    } else {
+      return a;
+    }
+  } else {
+    return xa_mty_nom_nt_hit(al_tail(stk), res, ms, cx);
+  }
+}
+
+/// First atom of `res` with a newtype member that record summary `s` may match (its erased base is a map, a record or
+/// unknown, `xa-mty-nt-classes`), else nil.
+[[nodiscard]] AlVal xa_mty_rec_nt_atom(auto s, auto res, auto ms, auto cx) {
+  if (al_is_null(res)) {
+    return nullptr;
+  } else {
+    const auto m = al_nth(al_head(al_head(res)), ms);
+    if (al_truthy(xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx))) &&
+      al_truthy(xa_mty_sum_may_p(s, m, al_tail(al_head(res)), cx))) {
+      return al_head(res);
+    } else {
+      return xa_mty_rec_nt_atom(s, al_tail(res), ms, cx);
+    }
+  }
+}
+
+/// First atom of `res` that struct or variant summary `s` cannot decide: a newtype member whose erased base is the
+/// nominal of `s` at the atom class `s` tests (`"S"`, or `"D:<variant>"`) or is unknown (an `"ANY"` atom: a parametric
+/// base, a generic newtype over `(? (D a))` included), or a forgery of the nominal (`xa-mty-nom-forge-p`), else nil.
+[[nodiscard]] AlVal xa_mty_nom_nt_atom(auto s, auto res, auto ms, auto cx) {
+  if (al_is_null(res)) {
+    return nullptr;
+  } else {
+    const auto m = al_nth(al_head(al_head(res)), ms);
+    const auto cls = al_tail(al_head(res));
+    if ((al_truthy(xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx))) &&
+        (al_equal(cls, "ANY") ||
+          (al_truthy(xa_mty_rt_nom_p(m, al_nth(int64_t{1}, s), al_nth(int64_t{1}, cx))) &&
+            al_truthy((al_equal(al_head(s), "var") ? al_equal(cls, al_cat("D:", al_nth(int64_t{2}, s))) : al_equal(cls, "S")))))) ||
+      al_truthy(xa_mty_nom_forge_p(s, m, cls, cx))) {
+      return al_head(res);
+    } else {
+      return xa_mty_nom_nt_atom(s, al_tail(res), ms, cx);
+    }
+  }
+}
+
+/// True when atom `(m . cls)` may forge the nominal of struct or variant summary `s` (`xa-mty-forge-p`, for the
+/// summary's own variant).
+[[nodiscard]] AlVal xa_mty_nom_forge_p(auto s, auto m, auto cls, auto cx) {
+  return xa_mty_forge_p(
+    al_nth(int64_t{1}, s),
+    al_if(al_equal(al_head(s), "var"), [&]() { return al_nth(int64_t{2}, s); }, [&]() { return nullptr; }),
+    m,
+    cls,
+    cx
+  );
+}
+
+/// True when atom `(m . cls)` may pass the header test of struct or ADT `nm` (of its variant `v`, of any variant when
+/// `v` is nil) without being a value of it, so a pattern of `nm` would type what it reads as the declared fields: a
+/// plain vector that may hold the header (`xa-mty-vec-sym-p`) when `nm` is inexact (parameterized, or holding a refined
+/// newtype or an effect claim) or its slots do not soundly fill the fields (`xa-mty-vec-forge-bad-p`; the header test
+/// checks the tag and the length, never a field, while no plain vector passes the test of a raw unboxed struct,
+/// `xa-mty-raw-struct-p`), a value of a known type whose classes are unknown (`xa-mty-rigid-p`), or an `any` value
+/// when no unknown value may be cast to `nm` (`xa-gtyp-eff-cast-bad-p`) or, under `--strict-types`, when the pattern
+/// would type a declared field (`xa-mty-payload-p`), the rules type patterns and calls follow.
+[[nodiscard]] AlVal xa_mty_forge_p(auto nm, auto v, auto m, auto cls, auto cx) {
+  const auto nt = xa_mty_open_adt(al_cat("struct:", nm), cx);
+  if (al_equal(cls, "VEC")) {
+    return al_and(
+      xa_mty_vec_sym_p(m, xa_mty_hdr_kind(nm, cx), cx),
+      [&]() -> AlVal {
+        return al_or(
+          al_is_null(xa_mty_exact_p(nt, nullptr, cx)),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_null(xa_mty_raw_struct_p(nm, cx)),
+              [&]() -> AlVal {
+                return xa_mty_vec_forge_bad_p(nm, v, m, cx);
+              }
+            );
+          }
+        );
+      }
+    );
+  } else if (al_equal(cls, "ANY")) {
+    return al_or(
+      xa_mty_rigid_p(m),
+      [&]() -> AlVal {
+        return al_or(
+          xa_gtyp_eff_cast_bad_p(nt, al_nth(int64_t{0}, cx)),
+          [&]() -> AlVal {
+            return al_and(
+              al_is_null(m),
+              [&]() -> AlVal {
+                return al_and(
+                  xa_gtyp_subst_strict_p(al_nth(int64_t{0}, cx)),
+                  [&]() -> AlVal {
+                    return xa_mty_payload_p(nm, v, cx);
+                  }
+                );
+              }
+            );
+          }
+        );
+      }
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when a pattern of nominal `nm` types a declared field: its variant `v` has one (an unknown variant fails
+/// closed), some variant has one when `v` is nil, the struct has one; an unknown nominal fails closed.
+[[nodiscard]] AlVal xa_mty_payload_p(auto nm, auto v, auto cx) {
+  const auto tm = xa_sb_get_val(al_cat(" ?typmeta:", nm), al_nth(int64_t{1}, cx));
+  if (al_is_null(al_is_pair(tm))) {
+    return true;
+  } else if (al_truthy(al_nth(int64_t{3}, tm))) {
+    return xa_mty_vars_payload_p(al_nth(int64_t{2}, tm), v);
+  } else {
+    return al_is_pair(al_nth(int64_t{2}, tm));
+  }
+}
+
+/// Worker of `xa-mty-payload-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type).
+[[nodiscard]] AlVal xa_mty_vars_payload_p(auto vs, auto v) {
+  if (al_is_null(vs)) {
+    return (!al_is_null(v));
+  } else if ((!al_is_null(v)) &&
+    (!(al_equal(al_string_downcase(al_str(al_if(al_is_pair(al_head(vs)), [&]() { return al_head(al_head(vs)); }, [&]() { return al_head(vs); }))), v)))) {
+    return xa_mty_vars_payload_p(al_tail(vs), v);
+  } else if (al_is_pair(al_head(vs)) && al_is_pair(al_tail(al_head(vs)))) {
+    return true;
+  } else if (al_is_null(v)) {
+    return xa_mty_vars_payload_p(al_tail(vs), v);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when struct `nm` has the unboxed raw `f64` or `i64` representation codegen picks (a monomorphic struct of one to
+/// six such fields, `xa-typ-all-f64-fields-p`, `xa-typ-all-i64-fields-p`), whose header test no plain vector passes.
+[[nodiscard]] AlVal xa_mty_raw_struct_p(auto nm, auto cx) {
+  const auto rec = xa_sb_get_val(al_cat("struct:", nm), al_nth(int64_t{1}, cx));
+  return al_and(
+    al_is_pair(rec),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_int(al_head(rec)),
+        [&]() -> AlVal {
+          return al_and(
+            (al_head(rec) >= int64_t{0}),
+            [&]() -> AlVal {
+              return al_and(
+                al_is_null(xa_typ_stypes_generic_p(al_cat("struct:", nm), al_nth(int64_t{1}, cx))),
+                [&]() -> AlVal {
+                  return al_or(
+                    xa_typ_all_f64_fields_p(al_tail(rec)),
+                    [&]() -> AlVal {
+                      return xa_typ_all_i64_fields_p(al_tail(rec));
+                    }
+                  );
+                }
+              );
+            }
+          );
+        }
+      );
+    }
+  );
+}
+
+/// True for a member of a known type whose runtime classes are unknown (a rigid type parameter `("tp" a)`, a
+/// length-indexed vector): unlike `any`, which casts gradually, its values are never values of a nominal, yet any of
+/// them may pass the nominal's test (a type parameter may stand for a forging tuple, or for the nominal at other type
+/// arguments). An unbound inference variable is gradual; applications, heterogeneous vectors and functions have
+/// classes of their own (`xa-mty-classes`).
+[[nodiscard]] AlVal xa_mty_rigid_p(auto m) {
+  return (al_is_pair(m) && (!(al_truthy(xa_str_in(al_head(m), "uv", "g", "m", "h", "fn")))));
+}
+
+/// True when vector member `m` may pass the header test of a variant `v` of the claim-free monomorphic nominal `nm` (of
+/// every variant when `v` is nil, of the struct itself) holding slots that do not soundly fill the variant's declared
+/// fields (`xa-mty-slots-ok-p`), which a pattern of it would read at their declared types; an unknown nominal fails
+/// closed.
+[[nodiscard]] AlVal xa_mty_vec_forge_bad_p(auto nm, auto v, auto m, auto cx) {
+  const auto tm = xa_sb_get_val(al_cat(" ?typmeta:", nm), al_nth(int64_t{1}, cx));
+  if (al_is_null(al_is_pair(tm))) {
+    return true;
+  } else if (al_truthy(al_nth(int64_t{3}, tm))) {
+    return xa_mty_vars_bad_p(al_nth(int64_t{2}, tm), v, al_nth(int64_t{1}, tm), m, cx, nullptr);
+  } else {
+    return xa_mty_flds_bad_p(al_nth(int64_t{2}, tm), al_nth(int64_t{1}, tm), m, cx);
+  }
+}
+
+/// Worker of `xa-mty-vec-forge-bad-p` over an ADT's raw variants `(name T ...)` (a nullary one lists no type); `hit`
+/// records that variant `v` was met, so a variant missing from the declaration fails closed.
+[[nodiscard]] AlVal xa_mty_vars_bad_p(auto vs, auto v, auto tps, auto m, auto cx, auto hit) {
+  if (al_is_null(vs)) {
+    return ((!al_is_null(v)) && al_is_null(hit));
+  } else if (al_is_pair(al_head(vs)) &&
+    (al_is_null(v) || al_equal(al_string_downcase(al_str(al_head(al_head(vs)))), v))) {
+    if (al_truthy(xa_mty_flds_bad_p(al_tail(al_head(vs)), tps, m, cx))) {
+      return true;
+    } else {
+      return xa_mty_vars_bad_p(al_tail(vs), v, tps, m, cx, true);
+    }
+  } else {
+    return xa_mty_vars_bad_p(al_tail(vs), v, tps, m, cx, hit);
+  }
+}
+
+/// True when vector member `m` may hold `n + 1` slots for the `n` raw field types `raws` (declared under parameters
+/// `tps`, read as the claim tables read declarations) and its slots do not soundly fill them.
+[[nodiscard]] AlVal xa_mty_flds_bad_p(auto raws, auto tps, auto m, auto cx) {
+  const auto ss = xa_mty_vec_slots(m, xa_list_len(raws), cx);
+  if (al_eq(ss, al_sym("none"))) {
+    return nullptr;
+  } else if (al_eq(ss, al_sym("bad"))) {
+    return true;
+  } else {
+    return al_is_null(xa_mty_slots_ok_p(
+      ss,
+      xa_gtyp_raw_list(
+        raws,
+        xa_gtyp_claim_tmap(tps, nullptr),
+        al_nth(int64_t{1}, cx),
+        nullptr
+      ),
+      cx
+    ));
+  }
+}
+
+/// Types of slots 1..`n` of a value of vector member `m` with the `n + 1` slots a header test for `n` fields requires:
+/// a `(vec T)` repeats `T`, a tuple or a heterogeneous vector gives its own slots (an unknown one, and every slot of a
+/// bare vector, is `any`); `'none` when no value of `m` has that length (a tuple of another arity), `'bad` for an erased
+/// newtype, whose base slots are not read here.
+[[nodiscard]] AlVal xa_mty_vec_slots(auto m, auto n, auto cx) {
+  if (al_truthy(xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx)))) {
+    return al_sym("bad");
+  } else if (al_is_pair(m) &&
+    al_truthy(xa_str_in(al_head(m), "g", "m")) &&
+    al_equal(al_nth(int64_t{1}, m), "vec") &&
+    al_is_pair(al_nth(int64_t{2}, m))) {
+    return xa_mty_rep_n(al_head(al_nth(int64_t{2}, m)), n, nullptr);
+  } else if (al_is_pair(m) &&
+    al_truthy(xa_str_in(al_head(m), "g", "m")) &&
+    al_equal(al_nth(int64_t{1}, m), "tuple") &&
+    al_is_pair(al_nth(int64_t{2}, m))) {
+    if (al_equal(xa_list_len(al_nth(int64_t{2}, m)), (n + int64_t{1}))) {
+      return al_tail(al_nth(int64_t{2}, m));
+    } else {
+      return al_sym("none");
+    }
+  } else if (al_is_pair(m) && al_equal(al_head(m), "h")) {
+    return xa_mty_het_slots(
+      al_if(al_is_pair(al_tail(al_tail(m))), [&]() { return al_nth(int64_t{2}, m); }, [&]() { return nullptr; }),
+      int64_t{1},
+      n,
+      nullptr
+    );
+  } else {
+    return xa_mty_rep_n(nullptr, n, nullptr);
+  }
+}
+
+/// A list of `n` copies of `x`.
+[[nodiscard]] AlVal xa_mty_rep_n(auto x, auto n, auto acc) {
+  if (n > int64_t{0}) {
+    return xa_mty_rep_n(x, (n - int64_t{1}), al_cons(x, acc));
+  } else {
+    return acc;
+  }
+}
+
+/// Slots `i`..`n` of heterogeneous slot types `ds` (`any` past its end).
+[[nodiscard]] AlVal xa_mty_het_slots(auto ds, auto i, auto n, auto acc) {
+  if (i > n) {
+    return al_reverse(acc);
+  } else {
+    return xa_mty_het_slots(ds, (i + int64_t{1}), n, al_cons(xa_nth_safe(i, ds), acc));
+  }
+}
+
+/// True when slot types `ss` soundly fill field types `fs`, position by position (`xa-mty-slot-ok-p`).
+[[nodiscard]] AlVal xa_mty_slots_ok_p(auto ss, auto fs, auto cx) {
+  if (al_is_null(ss) || al_is_null(fs)) {
+    return true;
+  } else if (al_truthy(xa_mty_slot_ok_p(al_head(ss), al_head(fs), cx))) {
+    return xa_mty_slots_ok_p(al_tail(ss), al_tail(fs), cx);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when every value of slot type `s` is a value of field type `f` (`xa-mty-sub-p`), or, outside `--strict-types`,
+/// `s` is unknown or holds an `any` hole and unifies with `f` gradually (refused for a field making a claim, as an `any`
+/// value cast to the nominal itself is).
+[[nodiscard]] AlVal xa_mty_slot_ok_p(auto s, auto f, auto cx) {
+  return al_or(
+    xa_mty_sub_p(s, f, cx),
+    [&]() -> AlVal {
+      return al_and(
+        al_is_null(xa_gtyp_subst_strict_p(al_nth(int64_t{0}, cx))),
+        [&]() -> AlVal {
+          return al_and(
+            al_or(
+              al_is_null(s),
+              [&]() -> AlVal {
+                return xa_mty_holes_p(al_list(s), al_nth(int64_t{0}, cx), int64_t{0});
+              }
+            ),
+            [&]() -> AlVal {
+              return (!(al_is_null(al_head(xa_gtyp_unify_one(s, f, al_nth(int64_t{3}, cx))))));
+            }
+          );
+        }
+      );
+    }
+  );
 }
 
 /// Record members of `ms`.
@@ -1660,6 +2406,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto pat = al_nth(int64_t{0}, a);
     const auto s = al_nth(int64_t{1}, a);
     [[maybe_unused]] const auto _adm = al_if(al_equal(al_head(s), "ty"), [&]() { return xa_mty_chk_admissible(s, res, ms, st, cx); }, [&]() { return true; });
+    [[maybe_unused]] const auto _nom = al_if(al_truthy(xa_str_in(al_head(s), "struct", "var", "or", "rec")), [&]() { return xa_mty_chk_nom_adm(s, pat, res, ms, st, cx); }, [&]() { return true; });
     [[maybe_unused]] const auto _rec = al_if(al_equal(al_head(s), "rec"), [&]() { return xa_mty_chk_rec_arm(s, pat, i, atoms, ms, st, cx); }, [&]() { return true; });
     [[maybe_unused]] const auto _reach = al_if(al_truthy(al_nth(int64_t{3}, a)), [&]() { return true; }, [&]() { return xa_mty_chk_reach(s, pat, i, res, atoms, ms, st, cx); });
     const auto nres = al_if(al_truthy(al_nth(int64_t{2}, a)), [&]() { return res; }, [&]() { return xa_mty_uncovered(res, al_list(s), ms, cx, nullptr); });
@@ -1672,6 +2419,39 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   const auto ms = xa_mty_members(st, al_nth(int64_t{0}, cx));
   const auto atoms = xa_mty_atoms(ms, int64_t{0}, al_nth(int64_t{1}, cx), nullptr);
   return xa_mty_arm_loop(arms, int64_t{1}, atoms, atoms, ms, st, info, cx);
+}
+
+/// First newtype member of type `t0` erased to the struct or ADT named `nm` (its values pass every pattern of `nm`),
+/// else nil.
+[[nodiscard]] AlVal xa_mty_nt_over_nom(auto t0, auto nm, auto cx) {
+  return xa_mty_nt_over_loop(xa_mty_members(t0, al_nth(int64_t{0}, cx)), nm, cx);
+}
+
+/// Worker of `xa-mty-nt-over-nom` over the members `ms`.
+[[nodiscard]] AlVal xa_mty_nt_over_loop(auto ms, auto nm, auto cx) {
+  if (al_is_null(ms)) {
+    return nullptr;
+  } else if (al_truthy(xa_mty_nt_member_p(al_head(ms), al_nth(int64_t{1}, cx))) &&
+    al_truthy(xa_mty_rt_nom_p(al_head(ms), nm, al_nth(int64_t{1}, cx)))) {
+    return al_head(ms);
+  } else {
+    return xa_mty_nt_over_loop(al_tail(ms), nm, cx);
+  }
+}
+
+/// Admissibility of a plain variant `match` arm of data type `nm` over a value of static type `t0` (the legacy match a
+/// typed one is not, read at its field binders): a newtype over `nm` among the members passes the arm's test like the
+/// base's own values, so the arm is refused as `xa-mty-chk-nom-adm` refuses one in a typed match.
+[[nodiscard]] AlVal xa_mty_chk_nom_member(auto t0, auto nm, auto cx) {
+  const auto m = xa_mty_nt_over_nom(t0, nm, cx);
+  if (al_is_null(m)) {
+    return true;
+  } else {
+    return xa_mty_err(
+      cx,
+      al_cat("a ", al_cat(nm, al_cat(" variant pattern cannot be decided against ", al_cat(xa_mty_fmt(t0, cx), al_cat(": ", al_cat(xa_mty_fmt(m, cx), al_cat(" passes the same runtime test", xa_mty_adm_hint(m, true, cx))))))))
+    );
+  }
 }
 
 /// Analysis context from the checker state and the current `dyn`.
@@ -1724,19 +2504,149 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`.
+/// Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`. The gradual join stands only when it
+/// keeps every candidate's precision; a lossy one (`xa-mty-join-lossy-p`) gives way to the closed union of the
+/// candidates, so a later pattern, field read or call still sees each member (a tuple forging a nominal, a type
+/// parameter, an erased newtype, a field type) instead of an `any` it would admit. When some candidate is already `any`,
+/// the full gradual fold runs without early bailout so a negative-obligation candidate still keeps its obligation.
 [[nodiscard]] AlVal xa_mty_join_raw(auto ts, auto dflt, auto dyn) {
   if (al_is_null(ts)) {
     return al_cons(dflt, dyn);
   } else if (al_is_null(al_tail(ts))) {
     return al_cons(al_head(ts), dyn);
+  } else if (al_truthy(xa_mty_any_cand_p(ts, al_head(dyn)))) {
+    return xa_mty_join_fold(ts, dyn, nullptr);
   } else {
-    const auto r = xa_gtyp_join2(al_head(ts), al_nth(int64_t{1}, ts), dyn);
-    return xa_mty_join_raw(al_cons(al_head(r), al_tail(al_tail(ts))), dflt, al_tail(r));
+    const auto r = xa_mty_join_fold(ts, dyn, true);
+    if (al_truthy(xa_mty_join_lossy_p(al_head(r), ts, al_head(al_tail(r))))) {
+      return al_cons(xa_gtyp_mk_or(ts), dyn);
+    } else {
+      return r;
+    }
   }
 }
 
-/// Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type.
+/// Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`. When `bail-p` holds
+/// (no input candidate is `any`), an `any` or loose partial join (`xa-mty-loose-p`) with candidates left gives `any`, so
+/// the caller keeps their closed union: a later step can drop the loose mark (an inferred `(vec T 2)` joined with
+/// `(vec T 3)` or `(vec T)` is a plain `(vec T)`) or wash `any` into a negative-obligation candidate
+/// (`xa-gtyp-join-any-claim`).
+[[nodiscard]] AlVal xa_mty_join_fold(auto ts, auto dyn, auto bail_p) {
+  if (al_is_null(al_tail(ts))) {
+    return al_cons(al_head(ts), dyn);
+  } else {
+    const auto r = xa_gtyp_join2(al_head(ts), al_nth(int64_t{1}, ts), dyn);
+    if (al_truthy(bail_p) &&
+      al_is_pair(al_tail(al_tail(ts))) &&
+      (al_is_null(al_head(r)) || al_truthy(xa_mty_loose_p(al_head(r), al_head(al_tail(r)))))) {
+      return al_cons(nullptr, al_tail(r));
+    } else {
+      return xa_mty_join_fold(al_cons(al_head(r), al_tail(al_tail(ts))), al_tail(r), bail_p);
+    }
+  }
+}
+
+/// True when the gradual join `r` of candidates `ts`, none of them `any`, loses precision: `r` is `any`, or is loose
+/// (`xa-mty-loose-p`: an `any` slot or field, a bare container, an open record tail, an inferred vector index) while
+/// some candidate is not that same type (`(tuple i64 UserId)` with `DO` is `any`, `(record (:d UserId))` with
+/// `(record (:d i64))` is `(record (:d any))`, `(vec i64)` with a bare `vec` is `any`, `(vec OrderId 2)` with a bare
+/// `vec` is the inferred `(vec OrderId 2)` the bare member never promised).
+[[nodiscard]] AlVal xa_mty_join_lossy_p(auto r, auto ts, auto subst) {
+  if (al_truthy(xa_mty_any_cand_p(ts, subst))) {
+    return nullptr;
+  } else if (al_is_null(r)) {
+    return true;
+  } else if (al_is_null(xa_mty_loose_p(r, subst))) {
+    return nullptr;
+  } else {
+    return (!(al_truthy(xa_mty_all_same_p(ts, xa_gtyp_resolve_eval(r, subst, nullptr), subst))));
+  }
+}
+
+/// True when some candidate of `ts` is `any` (their closed union is `any` too).
+[[nodiscard]] AlVal xa_mty_any_cand_p(auto ts, auto subst) {
+  if (al_is_null(ts)) {
+    return nullptr;
+  } else if (al_is_null(xa_gtyp_deref(al_head(ts), subst))) {
+    return true;
+  } else {
+    return xa_mty_any_cand_p(al_tail(ts), subst);
+  }
+}
+
+/// True when every candidate of `ts` resolves to the resolved type `rr`.
+[[nodiscard]] AlVal xa_mty_all_same_p(auto ts, auto rr, auto subst) {
+  if (al_is_null(ts)) {
+    return true;
+  } else if (al_equal(xa_gtyp_resolve_eval(al_head(ts), subst, nullptr), rr)) {
+    return xa_mty_all_same_p(al_tail(ts), rr, subst);
+  } else {
+    return nullptr;
+  }
+}
+
+/// True when type `t0` is loose: it holds a hole (`xa-mty-holes-p`), an open record or an inferred vector index at any
+/// depth (`xa-mty-open-or-inf-p`).
+[[nodiscard]] AlVal xa_mty_loose_p(auto t0, auto subst) {
+  return al_or(
+    xa_mty_holes_p(al_list(t0), subst, int64_t{0}),
+    [&]() -> AlVal {
+      return xa_mty_open_or_inf_p(al_list(t0), subst, int64_t{0});
+    }
+  );
+}
+
+/// True when a type term holds an open record (an anonymous tail or a row variable) or an inferred length-indexed
+/// vector (`("vn" kind elem len 'inf)`): a record join with an open side drops into the tail every key one side alone
+/// declares (`xa-gtrec-join-common`), and a later pattern reads it untyped; a join of `(vec T N)` with its bare kind
+/// gives the bare side `T` and `N` (`xa-gtyp-join-vn-one`), which no runtime test checks for an erased `T`.
+[[nodiscard]] AlVal xa_mty_open_or_inf_p(auto stk, auto subst, auto n) {
+  if (al_is_null(stk) || (n > int64_t{4096})) {
+    return nullptr;
+  } else {
+    const auto d = xa_gtyp_deref(al_head(stk), subst);
+    const auto rem = al_tail(stk);
+    if (al_truthy(xa_gtrec_term_p(d)) && al_truthy(xa_gtrec_f_open(xa_gtrec_flat(d, subst)))) {
+      return true;
+    } else if (al_truthy(xa_gtyp_vn_p(d))) {
+      if (al_truthy(xa_gtyp_vn_inferred_p(d))) {
+        return true;
+      } else {
+        return xa_mty_open_or_inf_p(al_cons(al_nth(int64_t{2}, d), rem), subst, (n + int64_t{1}));
+      }
+    } else if (al_is_pair(d) &&
+      al_truthy(xa_str_in(al_head(d), "g", "h", "m")) &&
+      al_is_pair(al_tail(d)) &&
+      al_is_pair(al_tail(al_tail(d))) &&
+      al_is_pair(al_nth(int64_t{2}, d))) {
+      return xa_mty_open_or_inf_p(
+        xa_append_fast(al_nth(int64_t{2}, d), rem),
+        subst,
+        (n + int64_t{1})
+      );
+    } else if (al_is_pair(d) &&
+      al_equal(al_head(d), "fn") &&
+      al_is_pair(al_tail(d)) &&
+      al_is_pair(al_tail(al_tail(d)))) {
+      return xa_mty_open_or_inf_p(
+        al_cons(al_nth(int64_t{2}, d), xa_append_fast(al_nth(int64_t{1}, d), rem)),
+        subst,
+        (n + int64_t{1})
+      );
+    } else if (al_is_pair(d) && al_truthy(xa_str_in(al_head(d), "?", "or", "u"))) {
+      return xa_mty_open_or_inf_p(
+        xa_append_fast(xa_mty_members(d, subst), rem),
+        subst,
+        (n + int64_t{1})
+      );
+    } else {
+      return xa_mty_open_or_inf_p(rem, subst, (n + int64_t{1}));
+    }
+  }
+}
+
+/// Clips each candidate member to the pattern type: a member already a subtype keeps its type, else the type, which
+/// must keep every obligation the member owes (`xa-mty-chk-widen`).
 [[nodiscard]] AlVal xa_mty_clip(auto idxs, auto ms, auto term, auto cx, auto acc) {
   if (al_is_null(idxs)) {
     return al_reverse(acc);
@@ -1747,8 +2657,28 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       ms,
       term,
       cx,
-      al_cons(al_if((al_truthy(xa_mty_sub_p(m, term, cx)) || al_truthy(xa_mty_same_adt_p(m, term, cx))), [&]() { return m; }, [&]() { return term; }), acc)
+      al_cons(al_if((al_truthy(xa_mty_sub_p(m, term, cx)) || al_truthy(xa_mty_same_adt_p(m, term, cx))), [&]() { return m; }, [&]() { return xa_mty_chk_widen(m, term, cx); }), acc)
     );
+  }
+}
+
+/// Pattern type `term` bound for a known member `m` it does not contain. An exact pattern (`fn`, `vec`, `list`, `map`,
+/// `(record (:f any))`, ...) widens `m`, so a function inside `m` expecting a refined newtype would then take any value
+/// (message 18) and a value owing a negative effect obligation would lose it; both are refused.
+[[nodiscard]] AlVal xa_mty_chk_widen(auto m, auto term, auto cx) {
+  if (al_is_null(m)) {
+    return term;
+  } else {
+    [[maybe_unused]] const auto _nt = xa_nt_gchk_refined_in(m, term, al_nth(int64_t{1}, cx), al_nth(int64_t{0}, cx));
+    if (al_truthy(xa_gtyp_eff_claim_neg_p(m, al_nth(int64_t{0}, cx))) &&
+      al_is_null(xa_gtyp_eff_claim_neg_p(term, al_nth(int64_t{0}, cx)))) {
+      return xa_mty_err(
+        cx,
+        al_cat("type pattern ", al_cat(xa_mty_fmt(term, cx), al_cat(" would widen ", al_cat(xa_mty_fmt(m, cx), ", dropping the effect obligation it owes (match it at its own type)"))))
+      );
+    } else {
+      return term;
+    }
   }
 }
 
@@ -1783,6 +2713,16 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     st,
     cx
   );
+}
+
+/// Admissibility of a variant or struct pattern inside another pattern, read through the marker `(__xa_mty D nil variant
+/// V priors)` (`(__xa_mty S nil struct S priors)` for a struct) over the static type `st` of the value it matches: a
+/// typed match's variant or struct arm rule (`xa-mty-chk-nom-adm`) against the residual after `priors`, which only a
+/// top-level position carries.
+[[nodiscard]] AlVal xa_mty_chk_var_at(auto st, auto spec, auto cx) {
+  const auto rs = xa_mty_residual(st, xa_nth_safe(int64_t{5}, spec), cx);
+  const auto s = al_if(al_equal(al_str(al_nth(int64_t{3}, spec)), "struct"), [&]() { return al_list("struct", al_str(al_nth(int64_t{1}, spec)), true); }, [&]() { return al_list("var", al_str(al_nth(int64_t{1}, spec)), al_str(al_nth(int64_t{4}, spec)), true); });
+  return xa_mty_chk_nom_adm(s, al_nth(int64_t{4}, spec), al_head(rs), al_tail(rs), st, cx);
 }
 
 /// Rule 4 binder type under `(: x T)`: the join of the residual members whose atoms may pass `T`, each clipped to
@@ -1844,9 +2784,10 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
-/// nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record
-/// contributes `nil`, the value an absent key binds.
+/// Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when no value of it reaches
+/// the read (a closed record lacking the key under `req`/`dflt`, a member never a map); under `opt` such a record adds
+/// `nil`, and an open record lacking the key is refused (`xa-mty-open-field`). A typed or inferred map gives its value
+/// type; a member a map may hide in without one is `any` or refused.
 [[nodiscard]] AlVal xa_mty_member_field(auto m, auto k, auto mode, auto cx) {
   if (al_is_null(m)) {
     return nullptr;
@@ -1857,7 +2798,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
     const auto rf = xa_gtrec_field(xa_gtrec_f_fields(fv), k);
     if (al_is_null(rf)) {
       if (al_truthy(xa_gtrec_f_open(fv))) {
-        return nullptr;
+        return xa_mty_open_field(m, k, cx);
       } else if (al_equal(mode, "opt")) {
         return "nil";
       } else {
@@ -1869,17 +2810,100 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
       return al_nth(int64_t{2}, rf);
     }
   } else if (al_is_pair(m) &&
-    al_equal(al_head(m), "g") &&
+    al_truthy(xa_str_in(al_head(m), "g", "m")) &&
     al_equal(al_nth(int64_t{1}, m), "map") &&
     al_is_pair(al_tail(al_nth(int64_t{2}, m)))) {
     const auto v = al_nth(int64_t{1}, al_nth(int64_t{2}, m));
-    if (al_equal(mode, "opt")) {
+    if (al_equal(xa_gtyp_deref(v, al_nth(int64_t{0}, cx)), "__het__")) {
+      return xa_mty_unk_field(m, cx);
+    } else if (al_equal(mode, "opt")) {
       return xa_gtyp_mk_opt(v);
     } else {
       return v;
     }
   } else if (al_equal(m, "map")) {
     return nullptr;
+  } else if (al_truthy(xa_mty_nt_member_p(m, al_nth(int64_t{1}, cx)))) {
+    return xa_mty_nt_field(m, cx);
+  } else if (al_is_pair(m) && al_equal(al_head(m), "tp")) {
+    return xa_mty_tp_field(m, mode, cx);
+  } else if (al_truthy(xa_mty_may_map_p(m, cx))) {
+    return xa_mty_unk_field(m, cx);
+  } else {
+    return al_sym("none");
+  }
+}
+
+/// An open record (an anonymous tail or a row variable) gives no type to a key it does not declare, while its values may
+/// hold that key with any value, so a record pattern reading it is refused, in every mode, as `get` refuses it.
+[[nodiscard]] AlVal xa_mty_open_field(auto m, auto k, auto cx) {
+  return xa_mty_err(
+    cx,
+    al_cat("record pattern key ", al_cat(k, al_cat(" is not a key of ", al_cat(xa_mty_fmt(m, cx), " (an open record leaves its other keys untyped; declare the key, with :opt when it may be absent)"))))
+  );
+}
+
+/// True when a value of member `m` may pass a record pattern's `mapp` test: a runtime class of it is a map, a record
+/// or unknown (a length-indexed vector, which `xa-mty-classes` leaves unknown, is always a vector).
+[[nodiscard]] AlVal xa_mty_may_map_p(auto m, auto cx) {
+  return al_and(
+    al_is_null((al_is_pair(m) && al_equal(al_head(m), "vn"))),
+    [&]() -> AlVal {
+      return xa_mty_cls_map_p(xa_mty_classes(m, al_nth(int64_t{1}, cx)));
+    }
+  );
+}
+
+/// True when class list `cs` holds a map, record or unknown class.
+[[nodiscard]] AlVal xa_mty_cls_map_p(auto cs) {
+  if (al_is_null(cs)) {
+    return nullptr;
+  } else if (al_truthy(xa_str_in(al_head(cs), "MAP", "R", "ANY"))) {
+    return true;
+  } else {
+    return xa_mty_cls_map_p(al_tail(cs));
+  }
+}
+
+/// Field type `any` of member `m`, a map whose value type is unknown (a `"__het__"` slot, a type parameter, an unknown
+/// member); refused when `m` owes a negative effect obligation, as `xa-gtyp-vecref-neg-chk` refuses an `any` element.
+[[nodiscard]] AlVal xa_mty_unk_field(auto m, auto cx) {
+  if (al_truthy(xa_gtyp_eff_claim_neg_p(m, al_nth(int64_t{0}, cx)))) {
+    return xa_mty_err(
+      cx,
+      al_cat("record pattern cannot type a field of ", al_cat(xa_mty_fmt(m, cx), ", which holds a value owing an effect obligation (give it a precise record or map type)"))
+    );
+  } else {
+    return nullptr;
+  }
+}
+
+/// Field type a type parameter contributes: none once a predicate refined it to a kind never a map; under
+/// `--strict-types` the opaque element `get` reads (`<a#v>`, nullable under `opt`); else `any` (`xa-mty-unk-field`).
+[[nodiscard]] AlVal xa_mty_tp_field(auto m, auto mode, auto cx) {
+  const auto rk = xa_gtyp_tp_ref_kind(m);
+  if (al_is_str(rk) && (!(al_equal(rk, "map")))) {
+    return al_sym("none");
+  } else if (al_truthy(xa_gtyp_subst_strict_p(al_nth(int64_t{0}, cx)))) {
+    const auto e = xa_gtyp_tp_elem(m, "#v");
+    if (al_equal(mode, "opt")) {
+      return xa_gtyp_mk_opt(e);
+    } else {
+      return e;
+    }
+  } else {
+    return xa_mty_unk_field(m, cx);
+  }
+}
+
+/// A newtype member a record pattern may match (its erased base is a map, a record or unknown) is refused: the pattern
+/// would read its representation without its accessor, stripping its identity; one never a map contributes nothing.
+[[nodiscard]] AlVal xa_mty_nt_field(auto m, auto cx) {
+  if (al_truthy(xa_mty_may_map_p(m, cx))) {
+    return xa_mty_err(
+      cx,
+      al_cat("record pattern cannot read a field of ", al_cat(xa_mty_fmt(m, cx), " (a newtype is erased to its base representation; unwrap it with its accessor first)"))
+    );
   } else {
     return al_sym("none");
   }
@@ -1951,7 +2975,8 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   }
 }
 
-/// Types a defaulted field's default against the field type (rule 5 default diagnostic); returns `(type . dyn)`.
+/// Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+/// default never binds as a refined newtype); returns `(type . dyn)`.
 [[nodiscard]] AlVal xa_mty_eval_dflt(auto spec, auto e, auto env, auto state, auto dyn) {
   const auto mr = xa_mty_sync(al_nth(int64_t{1}, spec), env, state, dyn);
   const auto fr = xa_mty_field_type(
@@ -1963,6 +2988,7 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   );
   const auto exp_ = al_head(fr);
   const auto dr = xa_mty_sync(e, env, state, al_tail(fr));
+  [[maybe_unused]] const auto _nt = al_if(al_is_null(exp_), [&]() { return true; }, [&]() { return xa_nt_gchk_refined(al_head(dr), exp_, state, al_tail(dr)); });
   if (al_is_null(exp_)) {
     return dr;
   } else if (al_truthy(al_head(xa_gtyp_unify_one(al_head(dr), exp_, al_tail(dr))))) {
@@ -1994,7 +3020,15 @@ inline bool al_string_eq_at(const std::string& s, int64_t pos, const std::string
   } else if (al_equal(hd, "__xa_mty")) {
     const auto r = xa_mty_sync(e, env, state, dyn);
     const auto cx = xa_mty_cx(state, al_tail(r));
-    [[maybe_unused]] const auto _adm = al_if(al_is_pair(al_tail(al_tail(al_tail(spec)))), [&]() { return true; }, [&]() { return xa_mty_chk_adm_at(al_head(r), spec, cx); });
+    [[maybe_unused]] const auto _adm = [&]() -> AlVal {
+      if (al_is_null(al_is_pair(al_tail(al_tail(al_tail(spec)))))) {
+        return xa_mty_chk_adm_at(al_head(r), spec, cx);
+      } else if (al_is_pair(al_tail(al_tail(al_tail(al_tail(spec)))))) {
+        return xa_mty_chk_var_at(al_head(r), spec, cx);
+      } else {
+        return true;
+      }
+    }();
     const auto bt = xa_mty_binder_type(al_head(r), al_nth(int64_t{1}, spec), al_nth(int64_t{2}, spec), cx);
     return xa_gtyp_cont(al_head(bt), env, kstk, state, al_tail(bt));
   } else if (al_equal(hd, "__xa_msrc")) {

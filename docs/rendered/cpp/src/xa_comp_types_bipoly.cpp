@@ -426,15 +426,15 @@ inline std::string al_string_downcase(std::string s) {
 [[nodiscard]] AlVal xa_gtyp_chk_worker_eff(auto hn, auto ef, auto state);
 [[nodiscard]] AlVal xa_gtyp_get_claim_val(auto vt, auto subst);
 [[nodiscard]] AlVal xa_gtyp_chk_pure_ho_idxs(auto hn, auto pidxs, auto arg_vals, auto state, auto dyn);
-[[nodiscard]] AlVal xa_gtyp_chk_claim_arg(auto ta, auto tk, auto state, auto dyn);
-[[nodiscard]] AlVal xa_gtyp_chk_apply_rest_claims(auto lt, auto lo, auto ps, auto env, auto state, auto dyn);
-[[nodiscard]] AlVal xa_gtyp_chk_apply_rest_or(auto ms, auto ps, auto env, auto state, auto dyn);
-[[nodiscard]] AlVal xa_gtyp_chk_apply_lit_claims(auto es, auto ps, auto env, auto state, auto dyn);
-[[nodiscard]] AlVal xa_gtyp_chk_apply_same_claims(auto ets, auto ps, auto state, auto dyn);
-[[nodiscard]] AlVal xa_gtyp_chk_apply_each_claim(auto ets, auto tk, auto state, auto dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_claim_arg(auto hn, auto ta, auto tk, auto state, auto dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_apply_rest_claims(auto hn, auto lt, auto lo, auto ps, auto env, auto state, auto dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_apply_rest_or(auto hn, auto ms, auto ps, auto env, auto state, auto dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_apply_lit_claims(auto hn, auto es, auto ps, auto env, auto state, auto dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_apply_same_claims(auto hn, auto ets, auto ps, auto state, auto dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_apply_each_claim(auto hn, auto ets, auto tk, auto state, auto dyn);
 [[nodiscard]] AlVal xa_gtyp_apply_neg_ets(auto ets, auto subst, auto want, auto acc);
-[[nodiscard]] AlVal xa_gtyp_chk_apply_sinks(auto ets, auto tk, auto state, auto dyn);
-[[nodiscard]] AlVal xa_gtyp_chk_apply_hard_loop(auto ets, auto tk, auto state, auto dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_apply_sinks(auto hn, auto ets, auto tk, auto state, auto dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_apply_hard_loop(auto hn, auto ets, auto tk, auto state, auto dyn);
 [[nodiscard]] AlVal xa_gtyp_apply_soft_loop(auto ets, auto tk, auto dyn0, auto dyn, auto strict_p);
 
 /// Polymorphic type inference and checking for built-in length, list, pair, and map primitives (`vec-len`, `len`,
@@ -551,7 +551,13 @@ inline std::string al_string_downcase(std::string s) {
     if (al_is_null(t0) || al_equal(t0, "__err__") || al_equal(t0, "future")) {
       return al_cons(nullptr, dyn);
     } else if (al_equal(xa_gtyp_tp_ref_kind(t0), "future")) {
-      return al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_tp_elem(t0, "#v"); }, [&]() { return nullptr; }), dyn);
+      return xa_gtyp_vecref_neg_chk(
+        hn,
+        t0,
+        nullptr,
+        state,
+        al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_tp_elem(t0, "#v"); }, [&]() { return nullptr; }), dyn)
+      );
     } else if (al_is_pair(t0) &&
       al_equal(al_head(t0), "g") &&
       al_equal(al_nth(int64_t{1}, t0), "future") &&
@@ -971,7 +977,13 @@ inline std::string al_string_downcase(std::string s) {
     if (al_equal(xa_gtyp_tp_ref_kind(t1), "nil")) {
       return al_cons("nil", dyn);
     } else {
-      return al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_mk_opt(xa_gtyp_tp_elem(t1, "#0")); }, [&]() { return nullptr; }), dyn);
+      return xa_gtyp_vecref_neg_chk(
+        hn,
+        t1,
+        nullptr,
+        state,
+        al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_mk_opt(xa_gtyp_tp_elem(t1, "#0")); }, [&]() { return nullptr; }), dyn)
+      );
     }
   } else if (al_equal(hn, "member") &&
     al_equal(argc, int64_t{2}) &&
@@ -983,7 +995,13 @@ inline std::string al_string_downcase(std::string s) {
     if (al_equal(xa_gtyp_tp_ref_kind(t1), "nil")) {
       return al_cons("nil", dyn);
     } else {
-      return al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_mk_opt(xa_gtyp_tp_derived(t1, "#m", "pair")); }, [&]() { return nullptr; }), dyn);
+      return xa_gtyp_vecref_neg_chk(
+        hn,
+        t1,
+        nullptr,
+        state,
+        al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_mk_opt(xa_gtyp_tp_derived(t1, "#m", "pair")); }, [&]() { return nullptr; }), dyn)
+      );
     }
   } else {
     return nullptr;
@@ -1236,7 +1254,13 @@ inline std::string al_string_downcase(std::string s) {
   } else if ((al_equal(hn, "map-get") || al_equal(hn, "get")) && al_equal(argc, int64_t{2})) {
     const auto tm = xa_gtyp_deref(al_nth(int64_t{0}, arg_vals), al_head(dyn));
     if (al_equal(xa_gtyp_tp_ref_kind(tm), "map")) {
-      return al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_tp_elem(tm, "#v"); }, [&]() { return nullptr; }), dyn);
+      return xa_gtyp_vecref_neg_chk(
+        hn,
+        tm,
+        nullptr,
+        state,
+        al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_tp_elem(tm, "#v"); }, [&]() { return nullptr; }), dyn)
+      );
     } else if (al_is_pair(tm) &&
       al_equal(al_head(tm), "m") &&
       al_equal(al_nth(int64_t{1}, tm), "map") &&
@@ -1311,6 +1335,13 @@ inline std::string al_string_downcase(std::string s) {
     const auto dyn2 = xa_gtyp_chk_arg_pairs(hn, arg_vals, al_list(mexp), state, dyn1);
     const auto rk = xa_gtyp_resolve_eval(uk, al_head(dyn2), nullptr);
     if (al_is_null(xa_gtyp_own_uv_or_nil(rk, gid)) || al_equal(rk, "__het__")) {
+      [[maybe_unused]] const auto _n = xa_gtyp_vecref_neg_chk(
+        hn,
+        xa_gtyp_deref(al_head(arg_vals), al_head(dyn)),
+        nullptr,
+        state,
+        al_cons(nullptr, dyn2)
+      );
       return al_cons("list", dyn2);
     } else {
       return al_cons(al_list("g", "list", al_list(rk)), dyn2);
@@ -4700,6 +4731,7 @@ inline std::string al_string_downcase(std::string s) {
         );
       } else {
         [[maybe_unused]] const auto _bc = xa_gtrec_chk_binder_cast(st, declt, al_head(dyn), "bind binder");
+        [[maybe_unused]] const auto _nt = xa_nt_gchk_refined(st, declt, state, dyn);
         const auto ur = xa_gtyp_unify_one(st, declt, dyn);
         if (al_truthy(al_head(ur))) {
           const auto dyn1 = al_tail(ur);
@@ -4745,6 +4777,7 @@ inline std::string al_string_downcase(std::string s) {
       [[maybe_unused]] const auto _v = xa_gtyp_validate_binder_type(rawt, state);
       const auto declt = xa_gtyp_raw_eval(rawt, al_at_c<7>(state), st0, nullptr);
       [[maybe_unused]] const auto _rc = al_if(al_equal(prod, "__err__"), [&]() { return true; }, [&]() { return xa_gtrec_chk_binder_cast(nullptr, declt, al_head(dyn), "bind binder"); });
+      [[maybe_unused]] const auto _nt = al_if(al_equal(prod, "__err__"), [&]() { return true; }, [&]() { return xa_nt_gchk_refined(nullptr, declt, state, dyn); });
       [[maybe_unused]] const auto _c = [&]() -> AlVal {
         if ((!(al_equal(prod, "__err__"))) && al_truthy(xa_gtyp_eff_cast_bad_p(declt, al_head(dyn)))) {
           throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": bind/mv-let binder ", al_cat(nm, al_cat(" expected ", al_cat(xa_gtyp_fmt_eval(declt, al_head(dyn), nullptr), ", got any"))))))));
@@ -4951,7 +4984,8 @@ inline std::string al_string_downcase(std::string s) {
 /// Checks a higher-order call (`funcall`, local fn variable, or direct expression call) against a callee type: exact
 /// arity for every `("fn" ...)` term, argument types (fitting list/vector literals as direct calls do via
 /// `xa-gtyp-lit-args`), effect bounds, and bidirectional checking of literal lambda arguments. An unknown or bare `fn`
-/// callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`).
+/// callee checks nothing, so an argument owing a negative effect obligation is refused (`xa-gtyp-chk-any-args`), and a
+/// `functionp`-refined type parameter whose instance owes one is not called at all (`xa-gtyp-tp-fn-neg-chk`).
 [[nodiscard]] AlVal xa_gtyp_call_fn_type(auto callee, auto ftype, auto arg_vals, auto args_orig, auto env, auto state, auto dyn) {
   const auto ft = xa_gtyp_deref(ftype, al_head(dyn));
   if (al_is_null(ft) || al_equal(ft, "fn") || al_equal(ft, "__err__")) {
@@ -4967,6 +5001,7 @@ inline std::string al_string_downcase(std::string s) {
     if (al_truthy(al_at_c<10>(state)) && al_is_pair(arg_vals)) {
       throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": cannot call functionp-refined type parameter ", al_cat(callee, al_cat(" of type ", al_cat(xa_gtyp_fmt_eval(ft, al_head(dyn), nullptr), " with arguments under --strict-types"))))))));
     } else {
+      [[maybe_unused]] const auto _ng = xa_gtyp_tp_fn_neg_chk(callee, ft, state, al_head(dyn));
       [[maybe_unused]] const auto _sl = xa_gtyp_chk_strict_lam_args(args_orig, nullptr, state, dyn);
       return al_cons(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_tp_elem(ft, "#r"); }, [&]() { return nullptr; }), xa_gtyp_chk_any_args(callee, arg_vals, state, dyn));
     }
@@ -5520,15 +5555,17 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)` against `f`'s parameter types `ps` as a
-/// direct call would (`xa-gtyp-chk-apply-each-claim`): `apply` hands them over unchecked and its result is typed from
-/// `ps` themselves, so a positional argument meets the parameter it fills, and every element the spread list `xs`
-/// may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`). Returns the updated `dyn`.
-[[nodiscard]] AlVal xa_gtyp_chk_apply_claims(auto avs, auto aos, auto ps, auto env, auto state, auto dyn) {
+/// Checks the arguments `avs` (source forms `aos`) of `(apply f a1 ... an xs)`, or of `(spawn f xs)`, against `f`'s
+/// parameter types `ps` as a direct call would (`xa-gtyp-chk-apply-each-claim`): builtin `hn` hands them over
+/// unchecked (`apply` types its result from `ps` themselves), so a positional argument meets the parameter it fills, and
+/// every element the spread list `xs` may hold meets each parameter it may fill (`xa-gtyp-chk-apply-rest-claims`).
+/// Returns the updated `dyn`.
+[[nodiscard]] AlVal xa_gtyp_chk_apply_claims(auto hn, auto avs, auto aos, auto ps, auto env, auto state, auto dyn) {
   if (al_is_null(avs) || al_is_null(ps)) {
     return dyn;
   } else if (al_is_null(al_tail(avs))) {
     return xa_gtyp_chk_apply_rest_claims(
+      hn,
       xa_gtyp_deref(al_head(avs), al_head(dyn)),
       al_if(al_is_pair(aos), [&]() { return al_head(aos); }, [&]() { return nullptr; }),
       ps,
@@ -5538,20 +5575,21 @@ inline std::string al_string_downcase(std::string s) {
     );
   } else {
     return xa_gtyp_chk_apply_claims(
+      hn,
       al_tail(avs),
       al_if(al_is_pair(aos), [&]() { return al_tail(aos); }, [&]() { return nullptr; }),
       al_tail(ps),
       env,
       state,
-      xa_gtyp_chk_claim_arg(al_head(avs), al_head(ps), state, dyn)
+      xa_gtyp_chk_claim_arg(hn, al_head(avs), al_head(ps), state, dyn)
     );
   }
 }
 
-/// Checks one `apply` argument type `ta` (nil when unknown) against the parameter type `tk` it fills
+/// Checks one argument type `ta` (nil when unknown) that builtin `hn` passes to the parameter type `tk` it fills
 /// (`xa-gtyp-chk-apply-each-claim`).
-[[nodiscard]] AlVal xa_gtyp_chk_claim_arg(auto ta, auto tk, auto state, auto dyn) {
-  return xa_gtyp_chk_apply_each_claim(al_list(ta), tk, state, dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_claim_arg(auto hn, auto ta, auto tk, auto state, auto dyn) {
+  return xa_gtyp_chk_apply_each_claim(hn, al_list(ta), tk, state, dyn);
 }
 
 /// `xa-gtyp-chk-apply-claims` for the spread list of type `lt` and source form `lo` against the parameters `ps` it
@@ -5559,14 +5597,15 @@ inline std::string al_string_downcase(std::string s) {
 /// `(pair A B)` fills one with `A` and the rest from `B`, a `(list E)` fills each with `E`, a heterogeneous list of
 /// recorded element types may put any of them anywhere, an element-less one owing obligations (slot 3) may put any of
 /// them or an unknown value anywhere, a union or `(? L)` may be any of its lists, and any other list holds elements of
-/// unknown type.
-[[nodiscard]] AlVal xa_gtyp_chk_apply_rest_claims(auto lt, auto lo, auto ps, auto env, auto state, auto dyn) {
+/// unknown type (a refined type parameter owing an obligation is refused there, `xa-gtyp-vecref-neg-chk`).
+[[nodiscard]] AlVal xa_gtyp_chk_apply_rest_claims(auto hn, auto lt, auto lo, auto ps, auto env, auto state, auto dyn) {
   if (al_is_null(ps) || al_equal(lt, "nil") || al_equal(xa_gtyp_tp_ref_kind(lt), "nil")) {
     return dyn;
   } else if (al_truthy(xa_gtyp_or_p(lt))) {
-    return xa_gtyp_chk_apply_rest_or(al_nth(int64_t{1}, lt), ps, env, state, dyn);
+    return xa_gtyp_chk_apply_rest_or(hn, al_nth(int64_t{1}, lt), ps, env, state, dyn);
   } else if (al_is_pair(lt) && al_equal(al_head(lt), "?")) {
     return xa_gtyp_chk_apply_rest_claims(
+      hn,
       xa_gtyp_deref(al_nth(int64_t{1}, lt), al_head(dyn)),
       nullptr,
       ps,
@@ -5579,9 +5618,11 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(xa_bi_name(al_str(al_head(lo))), "list") &&
     al_truthy(xa_gtyp_builtin_head_p(al_str(al_head(lo)), env, state)) &&
     al_truthy(xa_proper_list_p(lo))) {
-    return xa_gtyp_chk_apply_lit_claims(al_tail(lo), ps, env, state, dyn);
+    return xa_gtyp_chk_apply_lit_claims(hn, al_tail(lo), ps, env, state, dyn);
   } else if (al_is_pair(lt) && al_equal(al_head(lt), "tp")) {
+    [[maybe_unused]] const auto _n = al_if(al_truthy(al_at_c<10>(state)), [&]() { return true; }, [&]() { return xa_gtyp_vecref_neg_chk(hn, lt, nullptr, state, al_cons(nullptr, dyn)); });
     return xa_gtyp_chk_apply_same_claims(
+      hn,
       al_list(al_if(al_truthy(al_at_c<10>(state)), [&]() { return xa_gtyp_tp_elem(lt, "#e"); }, [&]() { return nullptr; })),
       ps,
       state,
@@ -5592,12 +5633,14 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(al_nth(int64_t{1}, lt), "pair") &&
     al_equal(xa_list_len(al_nth(int64_t{2}, lt)), int64_t{2})) {
     const auto dyn1 = xa_gtyp_chk_claim_arg(
+      hn,
       al_nth(int64_t{0}, al_nth(int64_t{2}, lt)),
       al_head(ps),
       state,
       dyn
     );
     return xa_gtyp_chk_apply_rest_claims(
+      hn,
       xa_gtyp_deref(al_nth(int64_t{1}, al_nth(int64_t{2}, lt)), al_head(dyn1)),
       nullptr,
       al_tail(ps),
@@ -5609,30 +5652,38 @@ inline std::string al_string_downcase(std::string s) {
     al_equal(al_head(lt), "g") &&
     al_equal(al_nth(int64_t{1}, lt), "list") &&
     al_equal(xa_list_len(al_nth(int64_t{2}, lt)), int64_t{1})) {
-    return xa_gtyp_chk_apply_same_claims(al_list(al_head(al_nth(int64_t{2}, lt))), ps, state, dyn);
+    return xa_gtyp_chk_apply_same_claims(
+      hn,
+      al_list(al_head(al_nth(int64_t{2}, lt))),
+      ps,
+      state,
+      dyn
+    );
   } else if (al_is_pair(lt) &&
     al_equal(al_head(lt), "h") &&
     al_equal(al_nth(int64_t{1}, lt), "list") &&
     al_is_pair(xa_nth_safe(int64_t{2}, lt))) {
-    return xa_gtyp_chk_apply_same_claims(al_nth(int64_t{2}, lt), ps, state, dyn);
+    return xa_gtyp_chk_apply_same_claims(hn, al_nth(int64_t{2}, lt), ps, state, dyn);
   } else if (al_is_pair(lt) && al_equal(al_head(lt), "h") && al_is_pair(xa_gtyp_het_obl(lt))) {
-    return xa_gtyp_chk_apply_same_claims(al_cons(nullptr, xa_gtyp_het_obl(lt)), ps, state, dyn);
+    return xa_gtyp_chk_apply_same_claims(hn, al_cons(nullptr, xa_gtyp_het_obl(lt)), ps, state, dyn);
   } else {
-    return xa_gtyp_chk_apply_same_claims(al_list(nullptr), ps, state, dyn);
+    return xa_gtyp_chk_apply_same_claims(hn, al_list(nullptr), ps, state, dyn);
   }
 }
 
-/// `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `apply` may spread.
-[[nodiscard]] AlVal xa_gtyp_chk_apply_rest_or(auto ms, auto ps, auto env, auto state, auto dyn) {
+/// `xa-gtyp-chk-apply-rest-claims` for each member type of a spread list union `ms`, any of which `hn` may spread.
+[[nodiscard]] AlVal xa_gtyp_chk_apply_rest_or(auto hn, auto ms, auto ps, auto env, auto state, auto dyn) {
   if (al_is_null(ms)) {
     return dyn;
   } else {
     return xa_gtyp_chk_apply_rest_or(
+      hn,
       al_tail(ms),
       ps,
       env,
       state,
       xa_gtyp_chk_apply_rest_claims(
+        hn,
         xa_gtyp_deref(al_head(ms), al_head(dyn)),
         nullptr,
         ps,
@@ -5645,54 +5696,56 @@ inline std::string al_string_downcase(std::string s) {
 }
 
 /// Types each element form of a literal spread list in `env` and checks it against the parameter it fills.
-[[nodiscard]] AlVal xa_gtyp_chk_apply_lit_claims(auto es, auto ps, auto env, auto state, auto dyn) {
+[[nodiscard]] AlVal xa_gtyp_chk_apply_lit_claims(auto hn, auto es, auto ps, auto env, auto state, auto dyn) {
   if (al_is_null(es) || al_is_null(ps)) {
     return dyn;
   } else {
     const auto er = xa_gtyp_eval(al_head(es), env, nullptr, state, dyn);
     return xa_gtyp_chk_apply_lit_claims(
+      hn,
       al_tail(es),
       al_tail(ps),
       env,
       state,
-      xa_gtyp_chk_claim_arg(al_head(er), al_head(ps), state, al_tail(er))
+      xa_gtyp_chk_claim_arg(hn, al_head(er), al_head(ps), state, al_tail(er))
     );
   }
 }
 
 /// Checks every possible spread-list element type in `ets` (nil when unknown) against every parameter in `ps`.
-[[nodiscard]] AlVal xa_gtyp_chk_apply_same_claims(auto ets, auto ps, auto state, auto dyn) {
+[[nodiscard]] AlVal xa_gtyp_chk_apply_same_claims(auto hn, auto ets, auto ps, auto state, auto dyn) {
   if (al_is_null(ps)) {
     return dyn;
   } else {
     return xa_gtyp_chk_apply_same_claims(
+      hn,
       ets,
       al_tail(ps),
       state,
-      xa_gtyp_chk_apply_each_claim(ets, al_head(ps), state, dyn)
+      xa_gtyp_chk_apply_each_claim(hn, ets, al_head(ps), state, dyn)
     );
   }
 }
 
-/// Checks the possible types `ets` (nil when unknown) of the value `apply` passes to a parameter of type `tk`, as a
-/// direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
+/// Checks the possible types `ets` (nil when unknown) of the value builtin `hn` passes to a parameter of type `tk`, as
+/// a direct call checks its argument. A parameter making a definite effect claim (`xa-gtyp-eff-claim-p`), or under
 /// `--strict-types` carrying a typed `(pid M)` protocol (`xa-gtyp-type-has-typed-pid-p`, including through generic
 /// struct/ADT fields) or a `fn` type (`xa-gtyp-type-has-fn-p`), is unified with each of them and raises the direct
 /// call's type error on a mismatch, and so is every one of them that owes a negative effect obligation
 /// (`xa-gtyp-eff-claim-neg-p`). Any other value is unified with the parameter in turn (`xa-gtyp-apply-soft-loop`),
 /// so its open variables, such as the `A` of `(def (id A) ((x A)) -> A x)`, are bound to the types they receive:
 /// `(apply id (list r))` then types as `r` does, never as an open variable a later use could claim as `(Router !pure)`.
-[[nodiscard]] AlVal xa_gtyp_chk_apply_each_claim(auto ets, auto tk, auto state, auto dyn) {
-  [[maybe_unused]] const auto _bs = xa_gtyp_chk_apply_sinks(ets, tk, state, dyn);
+[[nodiscard]] AlVal xa_gtyp_chk_apply_each_claim(auto hn, auto ets, auto tk, auto state, auto dyn) {
+  [[maybe_unused]] const auto _bs = xa_gtyp_chk_apply_sinks(hn, ets, tk, state, dyn);
   const auto sp = al_at_c<10>(state);
   if (al_truthy(xa_gtyp_eff_claim_p(al_list(tk), al_head(dyn), int64_t{0})) ||
     (al_truthy(sp) &&
       (al_truthy(xa_gtyp_type_has_typed_pid_p(tk, al_head(dyn))) ||
         al_truthy(xa_gtyp_type_has_fn_p(tk, al_head(dyn)))))) {
-    return xa_gtyp_chk_apply_hard_loop(ets, tk, state, dyn);
+    return xa_gtyp_chk_apply_hard_loop(hn, ets, tk, state, dyn);
   } else {
     const auto neg = xa_gtyp_apply_neg_ets(ets, al_head(dyn), true, nullptr);
-    const auto dyn1 = al_if(al_is_null(neg), [&]() { return dyn; }, [&]() { return xa_gtyp_chk_apply_hard_loop(neg, tk, state, dyn); });
+    const auto dyn1 = al_if(al_is_null(neg), [&]() { return dyn; }, [&]() { return xa_gtyp_chk_apply_hard_loop(hn, neg, tk, state, dyn); });
     const auto rest = al_if(al_is_null(neg), [&]() { return ets; }, [&]() { return xa_gtyp_apply_neg_ets(ets, al_head(dyn), nullptr, nullptr); });
     return xa_gtyp_apply_soft_loop(rest, tk, dyn1, dyn1, sp);
   }
@@ -5712,19 +5765,19 @@ inline std::string al_string_downcase(std::string s) {
   }
 }
 
-/// Rejects an `apply` value of `ets` that would fill a bottom slot of the parameter type `tk`
+/// Rejects a value of `ets` that builtin `hn` would pass into a bottom slot of the parameter type `tk`
 /// (`xa-gtyp-chk-bot-sinks`); returns nil when none does.
-[[nodiscard]] AlVal xa_gtyp_chk_apply_sinks(auto ets, auto tk, auto state, auto dyn) {
+[[nodiscard]] AlVal xa_gtyp_chk_apply_sinks(auto hn, auto ets, auto tk, auto state, auto dyn) {
   if (al_is_null(ets)) {
     return nullptr;
   } else {
-    [[maybe_unused]] const auto _bs = xa_gtyp_chk_bot_sinks("apply", al_list(al_head(ets)), al_list(tk), state, dyn);
-    return xa_gtyp_chk_apply_sinks(al_tail(ets), tk, state, dyn);
+    [[maybe_unused]] const auto _bs = xa_gtyp_chk_bot_sinks(hn, al_list(al_head(ets)), al_list(tk), state, dyn);
+    return xa_gtyp_chk_apply_sinks(hn, al_tail(ets), tk, state, dyn);
   }
 }
 
 /// Worker of `xa-gtyp-chk-apply-each-claim` for a claiming, strict typed-pid, or strict function parameter type `tk`.
-[[nodiscard]] AlVal xa_gtyp_chk_apply_hard_loop(auto ets, auto tk, auto state, auto dyn) {
+[[nodiscard]] AlVal xa_gtyp_chk_apply_hard_loop(auto hn, auto ets, auto tk, auto state, auto dyn) {
   if (al_is_null(ets)) {
     return dyn;
   } else {
@@ -5733,13 +5786,14 @@ inline std::string al_string_downcase(std::string s) {
       al_truthy(al_at_c<10>(state)) &&
       (al_truthy(xa_gtyp_type_has_typed_pid_p(tk, al_head(dyn))) ||
         al_truthy(xa_gtyp_type_has_fn_p(tk, al_head(dyn))))) {
-      throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": argument to apply expected ", al_cat(xa_gtyp_fmt_eval(tk, al_head(dyn), nullptr), ", got any"))))));
+      throw std::runtime_error(al_str(al_cat("Type error in ", al_cat(al_at_c<0>(state), al_cat(": argument to ", al_cat(hn, al_cat(" expected ", al_cat(xa_gtyp_fmt_eval(tk, al_head(dyn), nullptr), ", got any"))))))));
     } else {
       return xa_gtyp_chk_apply_hard_loop(
+        hn,
         al_tail(ets),
         tk,
         state,
-        xa_gtyp_chk_arg_pairs("apply", al_list(ta), al_list(tk), state, dyn)
+        xa_gtyp_chk_arg_pairs(hn, al_list(ta), al_list(tk), state, dyn)
       );
     }
   }

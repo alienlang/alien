@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 183 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 184 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -186,10 +186,15 @@ def xa_typ_f64_test_vars(stk, env, funs, mset, acc):
 # or `'dead` when no value of `tp` can satisfy the predicate (making the branch unreachable). `fixnump` and
 # `integerp` accept every exact-integer, `num` or gradual type, nullable or not, keeping `i64` (also from `opt:i64`).
 # A compound `(or ...)` / `(opt ...)` descriptor is refined, never killed: `(or int str)` under `integerp`
-# narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`.
+# narrows to its integer member exactly as `(or f64 str)` under `f64p` narrows to `f64`. A newtype is read through
+# its erased base (`xa-typ-pred-refine-nt`).
 def xa_typ_pred_refine_one(tp, tgt):
     if (al_truthy(xa_sym_lit_p(tgt)) or (pairp(tgt) and al_eq(head(tgt), sym("sym-not")))):
         return xa_sym_mono_refine(tp, tgt)
+    elif al_truthy(xa_nt_code_p(tp)):
+        return xa_typ_pred_refine_nt(tp, tgt)
+    elif (al_truthy(xa_typ_is_opt_p(tp)) and al_truthy(xa_nt_code_p(xa_typ_opt_inner(tp)))):
+        return xa_typ_pred_refine_nt(xa_typ_opt_inner(tp), tgt)
     elif al_equal(tgt, "f64"):
         if (al_equal(tp, 1) or
             (stringp(tp) and
@@ -217,6 +222,26 @@ def xa_typ_pred_refine_one(tp, tgt):
             return 1
         elif al_truthy(xa_str_in(tp, "int", "num", "opt:int", "opt:num", "any", "__err__")):
             return 1
+        else:
+            return sym("dead")
+
+# Refined mono descriptor of a newtype local (nominal code `c`, a nullable one without its `opt:`) once a scalar
+# predicate proving `tgt` holds: the newtype is erased to its base, so `(fixnump uid)` holds for every `UserId`. It
+# stays itself (never the bare scalar, which would drop its identity) when its representation class
+# (`xa-nt-code-cls`: `f` for `f64`, `i` for `i64`, `o` for any other base) may pass the test, and the path is dead
+# only when the class cannot.
+def xa_typ_pred_refine_nt(c, tgt):
+    cls = xa_nt_code_cls(c)
+    if al_equal(cls, "o"):
+        return c
+    elif al_equal(tgt, "f64"):
+        if al_equal(cls, "f"):
+            return c
+        else:
+            return sym("dead")
+    else:
+        if al_equal(cls, "i"):
+            return c
         else:
             return sym("dead")
 

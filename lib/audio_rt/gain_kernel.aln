@@ -1,0 +1,38 @@
+;;; audio_rt.gain_kernel -- checked Wave 1 stereo two-bus gain and mix kernel (`adsp_gain_mix`). Pure.
+;;; Mixes two stereo input pairs `(L0, R0)` and `(L1, R1)` into `(L_out, R_out)` using two live-automatable
+;;; parameters (`gain_a` and `gain_b`, each clamped to `[0.0, 2.0]`) and a small compile-time constant trim
+;;; table (so `prefault` and constant-table addressing are exercised). Supports both the `fused` profile
+;;; (`fma(a, gain_a, b * gain_b)`) and the `unfused` profile (`(a * gain_a) + (b * gain_b)`).
+(module audio_rt.gain_kernel
+  (export gain-mix-program)
+
+  (import audio_rt.ir :as ir)
+  (import audio_rt.eval :as ev)
+  (import audio_rt.sched :as sc)
+
+  ;; Mix expression for one channel: `fma(a, ga, b * gb) * trim` in fused profile, else `(a * ga + b * gb) * trim`.
+  (def- mix-expr ((fused bool) (in-a i64) (in-b i64) (trim-idx i64)) -> ir/Expr
+    (let* ((f32 (ir/TF32))
+           (ga (ir/XLoad f32 "params" (ir/IConst 0)))
+           (gb (ir/XLoad f32 "params" (ir/IConst 1)))
+           (tr (ir/XLoad f32 "trim" (ir/IConst trim-idx)))
+           (prod-b (ir/XFBin (ir/FMul) f32 (ir/XIn in-b) gb))
+           (sum (if fused
+                  (ir/XFma f32 (ir/XIn in-a) ga prod-b)
+                  (ir/XFBin (ir/FAdd) f32 (ir/XFBin (ir/FMul) f32 (ir/XIn in-a) ga) prod-b))))
+      (ir/XFBin (ir/FMul) f32 sum tr)))
+
+  ;; Build the stereo two-bus gain-and-mix Program (`name`, `fused` profile).
+  (def gain-mix-program ((name str) (fused bool)) -> sc/Program
+    (let* ((regs (list (ir/make-region "params" (ir/EF32) 2 16 (ir/KParam) "")
+                       (ir/make-region "trim" (ir/EF32) 4 16 (ir/KConst) "")))
+           (step (ir/make-step "mix" (ir/SKFrame) 4 2
+                               (list (ir/SOut 0 (mix-expr fused 0 2 0))
+                                     (ir/SOut 1 (mix-expr fused 1 3 1)))))
+           (k (ir/make-kernel name 128 4 2 (list 44100 48000 96000) 6 16 8 fused 16384 regs (list step)))
+           (params (list (sc/make-paramspec 0 "gain_a" "params" 0 0.0 2.0 1.0 t 0.0)
+                         (sc/make-paramspec 1 "gain_b" "params" 1 0.0 2.0 0.5 t 0.0)))
+           (consts (list (sc/make-constinit "trim" (list (ev/VF 1.0) (ev/VF 1.0) (ev/VF 0.0) (ev/VF 0.0)))))
+           (sws (list (list (sc/WireIn 0) (sc/WireIn 1) (sc/WireIn 2) (sc/WireIn 3))))
+           (ows (list (sc/WireOut 0 0) (sc/WireOut 0 1))))
+      (sc/program-build k 0 params nil nil nil sws ows nil consts nil))))
