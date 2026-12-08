@@ -295,17 +295,34 @@ static uint64_t mk_hash(const AmMKey *k) {
     h = mk_mix64(h ^ w1);
     const uint8_t *p = k->text;
     uint32_t n = k->text_len;
+    /* Hot path: 8-byte chunks via two shift-combined aligned-safe u32 reads
+     * (zero stack spill vs the former 8-byte am_memcpy(&chunk, p, 8)). */
     while (n >= 8U) {
-        uint64_t chunk = 0;
-        am_memcpy(&chunk, p, 8U);
+        uint64_t chunk = (uint64_t)am_rd_u32(p) |
+                         ((uint64_t)am_rd_u32(p + 4U) << 32);
         h = (h ^ chunk) * UINT64_C(0x9E3779B97F4A7C15);
         h ^= h >> 32;
         p += 8U;
         n -= 8U;
     }
+    /* Tail (1..7 bytes): shift-combine via am_rd_u32 / am_rd_u16 / p[0] with
+     * zero am_memcpy spill. Mirrors the LE memcpy-into-u64 byte layout. */
     if (n != 0U) {
         uint64_t tail = 0;
-        am_memcpy(&tail, p, n);
+        uint32_t shift = 0;
+        if ((n & 4U) != 0U) {
+            tail = (uint64_t)am_rd_u32(p);
+            p += 4U;
+            shift = 32U;
+        }
+        if ((n & 2U) != 0U) {
+            tail |= (uint64_t)am_rd_u16(p) << shift;
+            p += 2U;
+            shift += 16U;
+        }
+        if ((n & 1U) != 0U) {
+            tail |= (uint64_t)p[0] << shift;
+        }
         h = (h ^ tail) * UINT64_C(0x9E3779B97F4A7C15);
     }
     return mk_mix64(h);
@@ -619,10 +636,17 @@ static int lay_fill(Lay *L, uint32_t idx, const AmVNodeObj *vn, uint32_t parent,
 /* ========================================================================= */
 
 static void lay_text_key(Lay *L, const AmTNode *n, int32_t max_w, AmMKey *k) {
-    am_memset(k, 0, sizeof(*k));
+    /* Explicit scalar initializers avoid the store-to-load forwarding stall
+     * triggered when am_memset(k, 0, 24) was immediately followed by partial
+     * 16-bit writes to k->font_weight / k->max_lines / ...; the compiler now
+     * stores every field once, in order, with no overlap. */
+    k->font_id = 0;
     k->font_weight = 400;
+    k->max_lines = 0;
     k->font_size_q4 = 224;
     k->max_w_q4 = max_w;
+    k->text = NULL;
+    k->text_len = 0;
     AmTProp *p = am_tree_props(L->tb, n);
     const AmTProp *text = NULL, *ph = NULL;
     for (uint32_t i = 0; i < n->prop_count; ++i) {
