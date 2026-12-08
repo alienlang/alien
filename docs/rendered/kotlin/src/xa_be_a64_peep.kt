@@ -1291,7 +1291,9 @@ private fun xaBeA64HcCountInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any
             (xaAirVDstType(dsts.first).toString() == "i64" ||
                 (xaAirVDstType(dsts.first).toString() == "b1" &&
                     pairp(args) &&
-                    (xaAirVOpType(nth(0L, args), valtbl)).toString() == "i64")))
+                    pairp(args.second) &&
+                    (xaAirVOpType(nth(0L, args), valtbl)).toString() == "i64" &&
+                    (xaAirVOpType(nth(1L, args), valtbl)).toString() == "i64")))
         if (!(i64Ok != null) ||
             !pairp(args) ||
             !pairp(args.second) ||
@@ -1381,7 +1383,9 @@ private fun xaBeA64HcRwInsts(insts: List<Any?>, i: Long, n: Long, valtbl: Any?, 
             (xaAirVDstType(dsts.first).toString() == "i64" ||
                 (xaAirVDstType(dsts.first).toString() == "b1" &&
                     pairp(args) &&
-                    (xaAirVOpType(nth(0L, args), valtbl)).toString() == "i64")))
+                    pairp(args.second) &&
+                    (xaAirVOpType(nth(0L, args), valtbl)).toString() == "i64" &&
+                    (xaAirVOpType(nth(1L, args), valtbl)).toString() == "i64")))
         if (!(i64Ok != null) ||
             !pairp(args) ||
             !pairp(args.second) ||

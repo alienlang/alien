@@ -3648,8 +3648,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
         let op = head(ins);
         if (!numberp(op)) {
             cons(concat("non-integer opcode at #", idx.to_string()), errs)
-        } else if ((op < 0) || (op > 237) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
-            cons(concat("opcode out of range 0..237 at #", idx.to_string()), errs)
+        } else if ((op < 0) || (op > 238) || (op == 146) || (op == 147) || (op == 149) || (op == 182)) {
+            cons(concat("opcode out of range 0..238 at #", idx.to_string()), errs)
         } else if (op == 191) {
             if (tail(ins).is_none() ||
                 (tail(tail(ins)).is_none() &&
@@ -3746,7 +3746,8 @@ pub fn xa_be_x64_chk_one_inst(ins: Val, idx: Val, errs: Val) -> Val {
             (op == 66) ||
             (op == 67) ||
             (op == 138) ||
-            (op == 207)) {
+            (op == 207) ||
+            (op == 238)) {
             if al_truthy(&(xa_be_x64_chk_reg_p(nth(1, ins)))) {
                 errs
             } else {

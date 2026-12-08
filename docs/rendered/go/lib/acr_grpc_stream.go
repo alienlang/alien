@@ -530,9 +530,9 @@ func grpcMaxConnBuf() int64 {
 	return 16777216
 }
 
-// Total unread request bytes held in a streaming input buffer and its decoded message queue.
+// Total unread request bytes held in a streaming input buffer and its decoded message queue (including 64 B/msg overhead).
 func grpcInBuffered(buf GrpcInput, mq MsgQueue) int64 {
-	return alWrap((alWrap((alLen(grpcinputPrefix(buf)) + grpcinputBuffered(buf))) + msgqueueBytes(mq)))
+	return alWrap((alWrap((alLen(grpcinputPrefix(buf)) + grpcinputBuffered(buf))) + alWrap((msgqueueBytes(mq) + alWrap((msgqueueCount(mq) * 64))))))
 }
 
 // Subtract released bytes from a connection buffer counter, clamping at zero.

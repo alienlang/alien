@@ -1,6 +1,6 @@
 % [Alien pure view (erlang) | 44 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_chk_d4a_op/3, xav_a64_inst_policy_err/8, xav_a64_exit_ptr_err/2, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_tail_err/1, xav_a64_step_post/3, xav_a64_hdlv_post/3, xav_a64_hdlv_merge/2, xav_a64_refine_branch_mv/4]).
+-export([xav_t2_fn_in_bytes/2, xav_t2_in_bytes_map/3, xav_a64_link_load_p/3, xav_a64_link_taint_mask/4, xav_a64_d4a_priv_op_p/1, xav_a64_chk_d4a_op/4, xav_a64_inst_policy_err/8, xav_a64_exit_ptr_err/2, xav_a64_hdl_unk_m/2, xav_a64_hdl_sa_m/2, xav_a64_hdl_hdlv/1, xav_a64_dead_spill_p/2, xav_a64_hdl_elig_m/2, xav_a64_k48_p/1, xav_a64_put_k48/4, xav_a64_movw_lo/3, xav_a64_movw_hi/3, xav_a64_unwind_deliver_err/2, xav_a64_trap_unwind_edges/4, xav_a64_catch_tail_err/1, xav_a64_step_post/3, xav_a64_hdlv_post/3, xav_a64_hdlv_merge/2, xav_a64_refine_branch_mv/4]).
 
 %% True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
 %% `crec-m`).
@@ -222,53 +222,58 @@ xav_a64_sysreg_writable_p(Enc) ->
         _ -> nil
     end.
 
-%% Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
-% -spec xav_a64_chk_d4a_op(list(), string(), integer()) -> string().
-xav_a64_chk_d4a_op(Ins, FnName, Idx) ->
-    Op = al_car(Ins),
-    N = xav_list_len(Ins),
-    case Op of
-        'mrs-sysreg' -> case (not ((N =:= 3) andalso
-            al_truthy(xav_a64_gpr30_p(xav_i1(Ins))) andalso
-            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
-            (xav_i2(Ins) >= 0) andalso
-            (xav_i2(Ins) =< 65535))) of
-            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mrs-sysreg operands");
-            false -> case (not al_truthy(xav_a64_sysreg_readable_p(xav_i2(Ins)))) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": disallowed mrs-sysreg encoding: " ++ al_str(xav_i2(Ins)));
-                false -> ""
+%% Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
+%% reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+% -spec xav_a64_chk_d4a_op(list(), string(), integer(), boolean()) -> string().
+xav_a64_chk_d4a_op(Ins, FnName, Idx, StrictP) ->
+    case al_truthy(StrictP) of
+        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden privileged/system instruction under --strict-unpriv: " ++ al_str(al_car(Ins)));
+        false ->
+            Op = al_car(Ins),
+            N = xav_list_len(Ins),
+            case Op of
+                'mrs-sysreg' -> case (not ((N =:= 3) andalso
+                    al_truthy(xav_a64_gpr30_p(xav_i1(Ins))) andalso
+                    al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+                    (xav_i2(Ins) >= 0) andalso
+                    (xav_i2(Ins) =< 65535))) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid mrs-sysreg operands");
+                    false -> case (not al_truthy(xav_a64_sysreg_readable_p(xav_i2(Ins)))) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": disallowed mrs-sysreg encoding: " ++ al_str(xav_i2(Ins)));
+                        false -> ""
+                    end
+                end;
+                'msr-sysreg' -> case (not ((N =:= 3) andalso
+                    al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
+                    al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
+                    (xav_i2(Ins) >= 0) andalso
+                    (xav_i2(Ins) =< 65535))) of
+                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid msr-sysreg operands");
+                    false -> case (xav_i1(Ins) =:= 28) of
+                        true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden msr-sysreg from x28");
+                        false -> case (not al_truthy(xav_a64_sysreg_writable_p(xav_i2(Ins)))) of
+                            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": disallowed msr-sysreg encoding: " ++ al_str(xav_i2(Ins)));
+                            false -> ""
+                        end
+                    end
+                end;
+                AlCase_1 when AlCase_1 =:= hvc; AlCase_1 =:= smc -> case ((N =:= 2) andalso
+                    al_truthy(xav_a64_fx_p(xav_i1(Ins))) andalso
+                    (xav_i1(Ins) >= 0) andalso
+                    (xav_i1(Ins) =< 65535)) of
+                    true -> "";
+                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid " ++ al_str(Op) ++ " immediate")
+                end;
+                wfi -> case (N =:= 1) of
+                    true -> "";
+                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": unexpected operand on wfi")
+                end;
+                AlCase_2 when AlCase_2 =:= 'dc-cvac'; AlCase_2 =:= 'dc-civac'; AlCase_2 =:= 'dc-ivac'; AlCase_2 =:= 'ic-ivau' -> case ((N =:= 2) andalso al_truthy(xav_a64_gpr30_p(xav_i1(Ins)))) of
+                    true -> "";
+                    false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid " ++ al_str(Op) ++ " register operand")
+                end;
+                _ -> (FnName ++ "@" ++ al_str(Idx) ++ ": unknown D4a privileged opcode: " ++ al_str(Op))
             end
-        end;
-        'msr-sysreg' -> case (not ((N =:= 3) andalso
-            al_truthy(xav_a64_reg31_p(xav_i1(Ins))) andalso
-            al_truthy(xav_a64_fx_p(xav_i2(Ins))) andalso
-            (xav_i2(Ins) >= 0) andalso
-            (xav_i2(Ins) =< 65535))) of
-            true -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid msr-sysreg operands");
-            false -> case (xav_i1(Ins) =:= 28) of
-                true -> (FnName ++ "@" ++ al_str(Idx) ++ ": forbidden msr-sysreg from x28");
-                false -> case (not al_truthy(xav_a64_sysreg_writable_p(xav_i2(Ins)))) of
-                    true -> (FnName ++ "@" ++ al_str(Idx) ++ ": disallowed msr-sysreg encoding: " ++ al_str(xav_i2(Ins)));
-                    false -> ""
-                end
-            end
-        end;
-        AlCase_1 when AlCase_1 =:= hvc; AlCase_1 =:= smc -> case ((N =:= 2) andalso
-            al_truthy(xav_a64_fx_p(xav_i1(Ins))) andalso
-            (xav_i1(Ins) >= 0) andalso
-            (xav_i1(Ins) =< 65535)) of
-            true -> "";
-            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid " ++ al_str(Op) ++ " immediate")
-        end;
-        wfi -> case (N =:= 1) of
-            true -> "";
-            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": unexpected operand on wfi")
-        end;
-        AlCase_2 when AlCase_2 =:= 'dc-cvac'; AlCase_2 =:= 'dc-civac'; AlCase_2 =:= 'dc-ivac'; AlCase_2 =:= 'ic-ivau' -> case ((N =:= 2) andalso al_truthy(xav_a64_gpr30_p(xav_i1(Ins)))) of
-            true -> "";
-            false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid " ++ al_str(Op) ++ " register operand")
-        end;
-        _ -> (FnName ++ "@" ++ al_str(Idx) ++ ": unknown D4a privileged opcode: " ++ al_str(Op))
     end.
 
 %% Per-instruction policy of the AArch64 step: reject D4a privileged ops under `--strict-unpriv`, refuse any FP/SIMD

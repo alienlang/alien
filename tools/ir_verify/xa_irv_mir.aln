@@ -353,8 +353,8 @@
     (cat fn-name "@" (str idx) ": MIR instruction is not a list")
     (let ((op (car ins))
           (alen (xav-list-len ins)))
-      (if (or (not (numberp op)) (< op 0) (> op 237) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
-        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..237: " (str op))
+      (if (or (not (numberp op)) (< op 0) (> op 238) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+        (cat fn-name "@" (str idx) ": MIR opcode out of range 0..238: " (str op))
         (case op
           ((0 5 6 7 8 9 15 16 17 47 180)
            (xav-amir-check-inst-labels ins fn-name idx local-lbls fn-entries code-lbls strict-p op alen))
@@ -492,10 +492,10 @@
           (189
            (if (and (fx= alen 3) (xav-reg-ok-p (xav-i1 ins)) (xav-reg-ok-p (xav-i2 ins)))
              nil (cat fn-name "@" (str idx) ": invalid tzcnt-rr operands")))
-          ;; 207: (207 dst) -- bswap r64
-          (207
+          ;; 207: (207 dst) -- bswap r64; 238: (238 src) -- div r32
+          ((207 238)
            (if (and (fx= alen 2) (xav-reg-ok-p (xav-i1 ins)))
-             nil (cat fn-name "@" (str idx) ": invalid bswap64 operand")))
+             nil (cat fn-name "@" (str idx) ": invalid unary reg operand in op " (str op))))
           (else (xav-check-inst-bounds ins fn-name idx local-lbls fn-entries)))))))
 
 ;; Label, branch-target and rip-relative checks of xav-amir-check-inst-bounds via O(1) `case op` dispatch.
@@ -1054,7 +1054,7 @@
                               (or (fx= op 0) (fx= op 5) (fx= op 6) (fx= op 7) (fx= op 8) (fx= op 21) (fx= op 60)))
                        (fx+ idx 1)
                        blk-start)))
-       (if (or (not (numberp op)) (< op 0) (> op 237) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
+       (if (or (not (numberp op)) (< op 0) (> op 238) (fx= op 146) (fx= op 147) (fx= op 149) (fx= op 182))
          (values nil 0)
          (bind (rmask wmask _xrm _xwm) (xav-amir-rw-masks ins)
            (bind (d1 tk1)

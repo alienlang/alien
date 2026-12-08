@@ -195,57 +195,62 @@ private func xavA64SysregWritableP(_ enc: Int64) -> Bool {
     }
 }
 
-/// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op.
-func xavA64ChkD4aOp(_ ins: [Any], _ fnName: String, _ idx: Int64) -> String {
-    let op = ins.0
-    let n = xavListLen(ins)
-    switch op {
-    case "mrs-sysreg":
-        if !(n == 3 &&
-            xavA64Gpr30P(xavI1(ins)) != nil &&
-            xavA64FxP(xavI2(ins)) != nil &&
-            xavI2(ins) >= 0 &&
-            xavI2(ins) <= 65535) {
-            return fnName + "@" + String(idx) + ": invalid mrs-sysreg operands"
-        } else if !xavA64SysregReadableP(xavI2(ins)) {
-            return fnName + "@" + String(idx) + ": disallowed mrs-sysreg encoding: " + String(xavI2(ins))
-        } else {
-            return ""
+/// Validate operand shape, bounds, sysreg allowlist, read/write direction, and x28 exclusion for a D4a AArch64 op;
+/// reject every D4a privileged/system opcode unconditionally under `--strict-unpriv` (reachable or dead blocks alike).
+func xavA64ChkD4aOp(_ ins: [Any], _ fnName: String, _ idx: Int64, _ strictP: Bool) -> String {
+    if strictP {
+        return fnName + "@" + String(idx) + ": forbidden privileged/system instruction under --strict-unpriv: " + String(ins.0)
+    } else {
+        let op = ins.0
+        let n = xavListLen(ins)
+        switch op {
+        case "mrs-sysreg":
+            if !(n == 3 &&
+                xavA64Gpr30P(xavI1(ins)) != nil &&
+                xavA64FxP(xavI2(ins)) != nil &&
+                xavI2(ins) >= 0 &&
+                xavI2(ins) <= 65535) {
+                return fnName + "@" + String(idx) + ": invalid mrs-sysreg operands"
+            } else if !xavA64SysregReadableP(xavI2(ins)) {
+                return fnName + "@" + String(idx) + ": disallowed mrs-sysreg encoding: " + String(xavI2(ins))
+            } else {
+                return ""
+            }
+        case "msr-sysreg":
+            if !(n == 3 &&
+                xavA64Reg31P(xavI1(ins)) != nil &&
+                xavA64FxP(xavI2(ins)) != nil &&
+                xavI2(ins) >= 0 &&
+                xavI2(ins) <= 65535) {
+                return fnName + "@" + String(idx) + ": invalid msr-sysreg operands"
+            } else if xavI1(ins) == 28 {
+                return fnName + "@" + String(idx) + ": forbidden msr-sysreg from x28"
+            } else if !xavA64SysregWritableP(xavI2(ins)) {
+                return fnName + "@" + String(idx) + ": disallowed msr-sysreg encoding: " + String(xavI2(ins))
+            } else {
+                return ""
+            }
+        case "hvc", "smc":
+            if (n == 2 && xavA64FxP(xavI1(ins)) != nil && xavI1(ins) >= 0 && xavI1(ins) <= 65535) {
+                return ""
+            } else {
+                return fnName + "@" + String(idx) + ": invalid " + String(op) + " immediate"
+            }
+        case "wfi":
+            if n == 1 {
+                return ""
+            } else {
+                return fnName + "@" + String(idx) + ": unexpected operand on wfi"
+            }
+        case "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau":
+            if (n == 2 && xavA64Gpr30P(xavI1(ins)) != nil) {
+                return ""
+            } else {
+                return fnName + "@" + String(idx) + ": invalid " + String(op) + " register operand"
+            }
+        default:
+            return fnName + "@" + String(idx) + ": unknown D4a privileged opcode: " + String(op)
         }
-    case "msr-sysreg":
-        if !(n == 3 &&
-            xavA64Reg31P(xavI1(ins)) != nil &&
-            xavA64FxP(xavI2(ins)) != nil &&
-            xavI2(ins) >= 0 &&
-            xavI2(ins) <= 65535) {
-            return fnName + "@" + String(idx) + ": invalid msr-sysreg operands"
-        } else if xavI1(ins) == 28 {
-            return fnName + "@" + String(idx) + ": forbidden msr-sysreg from x28"
-        } else if !xavA64SysregWritableP(xavI2(ins)) {
-            return fnName + "@" + String(idx) + ": disallowed msr-sysreg encoding: " + String(xavI2(ins))
-        } else {
-            return ""
-        }
-    case "hvc", "smc":
-        if (n == 2 && xavA64FxP(xavI1(ins)) != nil && xavI1(ins) >= 0 && xavI1(ins) <= 65535) {
-            return ""
-        } else {
-            return fnName + "@" + String(idx) + ": invalid " + String(op) + " immediate"
-        }
-    case "wfi":
-        if n == 1 {
-            return ""
-        } else {
-            return fnName + "@" + String(idx) + ": unexpected operand on wfi"
-        }
-    case "dc-cvac", "dc-civac", "dc-ivac", "ic-ivau":
-        if (n == 2 && xavA64Gpr30P(xavI1(ins)) != nil) {
-            return ""
-        } else {
-            return fnName + "@" + String(idx) + ": invalid " + String(op) + " register operand"
-        }
-    default:
-        return fnName + "@" + String(idx) + ": unknown D4a privileged opcode: " + String(op)
     }
 }
 

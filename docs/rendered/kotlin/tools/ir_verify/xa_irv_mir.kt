@@ -651,8 +651,8 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
     } else {
         val op = ins.first
         val alen = xavListLen(ins)
-        if (!numberp(op) || op < 0L || op > 237L || op == 146L || op == 147L || op == 149L || op == 182L) {
-            return fnName + "@" + idx.toString() + ": MIR opcode out of range 0..237: " + op.toString()
+        if (!numberp(op) || op < 0L || op > 238L || op == 146L || op == 147L || op == 149L || op == 182L) {
+            return fnName + "@" + idx.toString() + ": MIR opcode out of range 0..238: " + op.toString()
         } else {
             when (op) {
                 0L, 5L, 6L, 7L, 8L, 9L, 15L, 16L, 17L, 47L, 180L -> {
@@ -973,11 +973,11 @@ fun <V> xavAmirCheckInstBounds(ins: Any?, fnName: String, idx: Long, localLbls: 
                         return fnName + "@" + idx.toString() + ": invalid tzcnt-rr operands"
                     }
                 }
-                207L -> {
+                207L, 238L -> {
                     if (alen == 2L && xavRegOkP(xavI1(ins)) != null) {
                         return null
                     } else {
-                        return fnName + "@" + idx.toString() + ": invalid bswap64 operand"
+                        return fnName + "@" + idx.toString() + ": invalid unary reg operand in op " + op.toString()
                     }
                 }
                 else -> {
@@ -1975,7 +1975,7 @@ private fun xavAmirNhrScanInsts(insts: List<Any?>, idx: Long, blkStart: Long, im
                     blkStart
                 }
             }
-            if (!numberp(op) || op < 0L || op > 237L || op == 146L || op == 147L || op == 149L || op == 182L) {
+            if (!numberp(op) || op < 0L || op > 238L || op == 146L || op == 147L || op == 149L || op == 182L) {
                 return Pair(null, 0L)
             } else {
                 val (rmask, wmask, _xrm, _xwm) = xavAmirRwMasks(ins)

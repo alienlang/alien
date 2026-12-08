@@ -8457,6 +8457,26 @@ fn xav_air_neg_group_51() -> Vec<Val> {
             vec![1, 4, 5],
             vec![19, 5],
             vec![21]
+        ),
+        xav_amir_neg(
+            "air-mir-neg-div32-raw-root",
+            "xfn_div32_1",
+            1,
+            true,
+            vec![0, "xfn_div32_1"],
+            vec![18, 5],
+            vec![1, 5, 4],
+            vec![20, 1],
+            vec![12, 4, 8],
+            vec![142, 5, -16, 7],
+            vec![4, 0, 8],
+            vec![163, 2, 2],
+            vec![238, 11],
+            vec![3, 5, -16, 0],
+            vec![9, "rt_b_cons"],
+            vec![1, 4, 5],
+            vec![19, 5],
+            vec![21]
         )
     ]
 }

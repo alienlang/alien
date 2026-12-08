@@ -1,4 +1,4 @@
-% [Alien pure view (erlang) | 64 fns, 0 structs | 2 effectful]
+% [Alien pure view (erlang) | 66 fns, 0 structs | 2 effectful]
 -module(alien_mod).
 -export([xav_run_a64_selftest/4]).
 
@@ -7902,6 +7902,154 @@ xav_a64_run_ct_simd_loop(Cases, RtA, Cnt) ->
             end
     end.
 
+%% Positive R181b fixtures: valid 32-bit unsigned division `udiv32` accepted under both Tier A and `--strict-unpriv`.
+% local
+% -spec xav_a64_r181b_pos_cases() -> list().
+xav_a64_r181b_pos_cases() ->
+    [
+        [
+            "a64-pos-r181b-udiv32",
+            true,
+            xav_a64_dump("xfn_r181bp1", [[lbl, "xfn_r181bp1"], [movz, 1, 7, 0], [udiv32, 0, 0, 1], [ret]])
+        ]
+    ].
+
+%% Negative R181b fixtures: unreachable dead-block D4a privileged ops rejected under `--strict-unpriv` (single and
+%% multi-function dumps) and `udiv32` operand, reserved-reg, pointer-taint, static-label-taint, and closure-eligibility checks.
+% local
+% -spec xav_a64_neg_r181b_cases() -> list().
+xav_a64_neg_r181b_cases() ->
+    Sp = "forbidden privileged/system instruction under --strict-unpriv: ",
+    [
+        [
+            "a64-neg-r181b-dead-hvc",
+            true,
+            xav_a64_dump("xfn_r181b01", [[lbl, "xfn_r181b01"], [movz, 0, 7, 0], [ret], [hvc, 0]]),
+            ("xfn_r181b01@3: " ++ Sp ++ "hvc")
+        ],
+        [
+            "a64-neg-r181b-dead-smc",
+            true,
+            xav_a64_dump("xfn_r181b02", [[lbl, "xfn_r181b02"], [movz, 0, 7, 0], [ret], [smc, 0]]),
+            ("xfn_r181b02@3: " ++ Sp ++ "smc")
+        ],
+        [
+            "a64-neg-r181b-dead-wfi",
+            true,
+            xav_a64_dump("xfn_r181b03", [[lbl, "xfn_r181b03"], [movz, 0, 7, 0], [ret], [wfi]]),
+            ("xfn_r181b03@3: " ++ Sp ++ "wfi")
+        ],
+        [
+            "a64-neg-r181b-dead-mrs",
+            true,
+            xav_a64_dump(
+                "xfn_r181b04",
+                [[lbl, "xfn_r181b04"], [movz, 0, 7, 0], [ret], ['mrs-sysreg', 0, 24322]]
+            ),
+            ("xfn_r181b04@3: " ++ Sp ++ "mrs-sysreg")
+        ],
+        [
+            "a64-neg-r181b-dead-msr",
+            true,
+            xav_a64_dump(
+                "xfn_r181b05",
+                [[lbl, "xfn_r181b05"], [movz, 0, 7, 0], [ret], ['msr-sysreg', 0, 24345]]
+            ),
+            ("xfn_r181b05@3: " ++ Sp ++ "msr-sysreg")
+        ],
+        [
+            "a64-neg-r181b-dead-dc-cvac",
+            true,
+            xav_a64_dump("xfn_r181b06", [[lbl, "xfn_r181b06"], [movz, 0, 7, 0], [ret], ['dc-cvac', 0]]),
+            ("xfn_r181b06@3: " ++ Sp ++ "dc-cvac")
+        ],
+        [
+            "a64-neg-r181b-dead-dc-civac",
+            true,
+            xav_a64_dump("xfn_r181b07", [[lbl, "xfn_r181b07"], [movz, 0, 7, 0], [ret], ['dc-civac', 0]]),
+            ("xfn_r181b07@3: " ++ Sp ++ "dc-civac")
+        ],
+        [
+            "a64-neg-r181b-dead-dc-ivac",
+            true,
+            xav_a64_dump("xfn_r181b08", [[lbl, "xfn_r181b08"], [movz, 0, 7, 0], [ret], ['dc-ivac', 0]]),
+            ("xfn_r181b08@3: " ++ Sp ++ "dc-ivac")
+        ],
+        [
+            "a64-neg-r181b-dead-ic-ivau",
+            true,
+            xav_a64_dump("xfn_r181b09", [[lbl, "xfn_r181b09"], [movz, 0, 7, 0], [ret], ['ic-ivau', 0]]),
+            ("xfn_r181b09@3: " ++ Sp ++ "ic-ivau")
+        ],
+        [
+            "a64-neg-r181b-dead-multifn-hvc",
+            true,
+            [
+                'xa-air-a64-mir-dump',
+                "a64-test",
+                nil,
+                nil,
+                [
+                    ["xfn_r181b10a", 0, 32, true, [[lbl, "xfn_r181b10a"], [movz, 0, 7, 0], [ret]]],
+                    [
+                        "xfn_r181b10b",
+                        0,
+                        32,
+                        true,
+                        [[lbl, "xfn_r181b10b"], [movz, 0, 7, 0], [ret], [hvc, 0], [smc, 0], [wfi]]
+                    ]
+                ]
+            ],
+            ("xfn_r181b10b@3: " ++ Sp ++ "hvc")
+        ],
+        [
+            "a64-neg-r181b-udiv32-ptr-taint",
+            true,
+            xav_a64_dump("xfn_r181b11", [[lbl, "xfn_r181b11"], [movz, 1, 2, 0], [udiv32, 0, 28, 1], [ret]]),
+            "xfn_r181b11@3: ret returns a frame/stack/TC pointer in x0"
+        ],
+        [
+            "a64-neg-r181b-udiv32-rm-ptr-taint",
+            true,
+            xav_a64_dump("xfn_r181b16", [[lbl, "xfn_r181b16"], [movz, 1, 2, 0], [udiv32, 0, 1, 28], [ret]]),
+            "xfn_r181b16@3: ret returns a frame/stack/TC pointer in x0"
+        ],
+        [
+            "a64-neg-r181b-udiv32-sa-taint",
+            true,
+            xav_a64_dump(
+                "xfn_r181b12",
+                [
+                    [lbl, "xfn_r181b12"],
+                    ['adr-lbl', 2, "xglb_u32"],
+                    [movz, 1, 2, 0],
+                    [udiv32, 2, 2, 1],
+                    ['str-x', 0, 2, 0],
+                    [ret]
+                ]
+            ),
+            "xfn_r181b12@4: forbidden store through static code/data label address x2"
+        ],
+        [
+            "a64-neg-r181b-udiv32-forged-clo",
+            true,
+            xav_a64_w6_clo_call("xfn_r181b13", [[movz, 1, 2, 0], [udiv32, 0, 0, 1]]),
+            "unvalidated indirect call blr x16"
+        ],
+        [
+            "a64-neg-r181b-udiv32-bad-reg",
+            true,
+            xav_a64_dump("xfn_r181b14", [[lbl, "xfn_r181b14"], [udiv32, 0, 32, 1], [ret]]),
+            "xfn_r181b14@1: invalid 3-reg operand"
+        ],
+        [
+            "a64-neg-r181b-udiv32-x18",
+            true,
+            xav_a64_dump("xfn_r181b15", [[lbl, "xfn_r181b15"], [udiv32, 18, 0, 1], [ret]]),
+            "xfn_r181b15@1: forbidden write to platform register x18"
+        ]
+    ].
+
 %% Run the complete AArch64 MIR verifier self-test suite (positives + negatives + CT SIMD taint + real compiled dumps).
 %% Returns a result vector `#(ok-p n-neg n-pos logs err-or-summary)` for the parallel self-test pool.
 % !caps: (!fs !exec !try)
@@ -7910,11 +8058,11 @@ xav_run_a64_selftest(Comp, Td, RtA, Verbose) ->
     RtB = xav_make_rt_tables_opts(true),
     Negs = xav_a64_acr_neg(
         xav_pol_acr_internal(),
-        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ xav_a64_neg_r159c_cases_b()))))))))))))))))))))))))))))))))
+        (xav_a64_neg_priv_cases() ++ (xav_a64_neg_frame_cases() ++ (xav_a64_neg_policy_cases() ++ (xav_a64_neg_hardening_cases() ++ (xav_a64_neg_round2_cases() ++ (xav_a64_neg_b4_cases_a() ++ (xav_a64_neg_b4_cases_b() ++ (xav_a64_neg_w6_a7_cases_a() ++ (xav_a64_neg_w6_a7_cases_b() ++ (xav_a64_neg_w6_a6_cases() ++ (xav_a64_neg_w6_b_cases() ++ (xav_a64_neg_w6_catch_cases() ++ (xav_a64_neg_w6_review_cases() ++ (xav_a64_neg_vec_cases() ++ (xav_a64_neg_w7_fuel_cases() ++ (xav_a64_neg_w7_env_cases() ++ (xav_a64_neg_w8_cases() ++ (xav_a64_neg_w8r2_cases() ++ (xav_a64_neg_w87_cases() ++ (xav_a64_neg_r85b_cases() ++ (xav_a64_neg_w93_entry_cases() ++ (xav_a64_neg_w93_alloc_cases() ++ (xav_a64_isr_x9_neg_cases() ++ (xav_a64_neg_frame_link_cases() ++ (xav_a64_neg_tc_link_cases() ++ (xav_a64_neg_r141c_cases() ++ (xav_a64_neg_vscr_cases() ++ (xav_a64_neg_r159_cases() ++ (xav_a64_neg_r159_cases_b() ++ (xav_a64_neg_r159b_cases() ++ (xav_a64_neg_r159b_cases_b() ++ (xav_a64_neg_r159c_cases() ++ (xav_a64_neg_r159c_cases_b() ++ xav_a64_neg_r181b_cases())))))))))))))))))))))))))))))))))
     ),
     Poss = xav_a64_acr_pos(
         xav_pol_acr_public(),
-        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ xav_a64_r159c_pos_cases())))))))))))))
+        (xav_a64_pos_cases() ++ (xav_a64_b4_pos_cases() ++ (xav_a64_w6_pos_cases() ++ (xav_a64_w7_fuel_pos_cases() ++ (xav_a64_w8_pos_cases() ++ (xav_a64_w87_pos_cases() ++ (xav_a64_w93_pos_cases() ++ (xav_a64_isr_x9_pos_cases() ++ (xav_a64_frame_link_pos_cases() ++ (xav_a64_tc_link_pos_cases() ++ (xav_a64_r141c_pos_cases() ++ (xav_a64_r159_pos_cases() ++ (xav_a64_r159b_pos_cases() ++ (xav_a64_r159c_pos_cases() ++ xav_a64_r181b_pos_cases()))))))))))))))
     ),
     {values, Okp, Np, Errp} = xav_a64_run_pos_loop(Poss, RtA, RtB, 0),
     case (Okp =:= nil orelse Okp =:= []) of
