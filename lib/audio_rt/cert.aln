@@ -251,8 +251,10 @@
 
   ;; The code of one line outside comments, given the block-comment depth it starts at: the code and the depth at
   ;; the line's end. `--` starts a line comment; `/-` (docstrings included) opens a block comment (consuming the next
-  ;; UTF-8 character via `opener-len`) and `-/` closes one, nested as in Lean. Closing depth 1 emits a separator space
-  ;; so tokens across a stripped block comment (`'a'/- -/def`, `omega/- -/def`) can never glue together.
+  ;; UTF-8 character via `opener-len`) and `-/` closes one, nested as in Lean. A depth-0 `--` or `/-` glued to a
+  ;; preceding token (`//-`, `\/-`, `<--`, anything not at line start, right after a closed block comment, or after a
+  ;; blank byte) fails closed by emitting `xa_glued_comment_opener`. Closing depth 1 emits a separator space so tokens
+  ;; across a stripped block comment (`'a'/- -/def`, `omega/- -/def`) can never glue together.
   (def- code-scan ((line str) (i i64) (depth i64) (acc str)) -> (pair str i64)
     (if (fx> depth 0)
       (let* ((o (string-find line "/-" i))
@@ -261,9 +263,12 @@
               ((and (fx>= o 0) (or (fx< c 0) (fx< o c))) (code-scan line (fx+ o 2) (fx+ depth 1) acc))
               (t (code-scan line (fx+ c 2) (fx- depth 1) (if (fx= depth 1) (cat acc " ") acc)))))
       (let* ((d (string-find line "--" i))
-             (o (string-find line "/-" i)))
-        (cond ((and (fx< d 0) (fx< o 0)) (cons (cat acc (sub line i (len line))) 0))
-              ((and (fx>= d 0) (or (fx< o 0) (fx< d o))) (cons (cat acc (sub line i d)) 0))
+             (o (string-find line "/-" i))
+             (k (cond ((fx< d 0) o) ((fx< o 0) d) ((fx< d o) d) (t o))))
+        (cond ((fx< k 0) (cons (cat acc (sub line i (len line))) 0))
+              ((not (or (fx= k i) (blank-byte-p (byte line (fx- k 1)))))
+               (cons (cat acc (sub line i k) " xa_glued_comment_opener ") 0))
+              ((fx= k d) (cons (cat acc (sub line i d)) 0))
               (t (code-scan line (fx+ o (opener-len line o)) 1 (cat acc (sub line i o))))))))
 
   ;; The code lines of text, comments removed and line structure kept, from block-comment depth depth.
@@ -307,10 +312,11 @@
 
   ;; Words no certificate source may contain in its code (comments are not code). Together with the forbidden
   ;; characters and the layout rule that a declaration keyword starts only a top-level line, they exclude every
-  ;; command but the four declaration forms, and every modifier and attribute, matching `rv-forbidden-command-word-p`
-  ;; in `bench/verify/run_verify.aln` across all Lean 4.36.0 Init commands.
+  ;; modifier, `sorryAx`, `tactic_extension`, `register_try?_tactic`, the `xa_glued_comment_opener` scanner marker,
+  ;; and every Lean 4.36.0 Init command from `rv-forbidden-command-word-p` in `bench/verify/run_verify.aln` other
+  ;; than the four declaration forms.
   (def- forbidden-tokens () -> (list str)
-    (list "import" "axiom" "sorry" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
+    (list "import" "axiom" "sorry" "sorryAx" "admit" "native_decide" "implemented_by" "extern" "unsafe" "opaque"
           "set_option" "macro" "syntax" "elab" "notation" "attribute" "instance" "private" "protected"
           "noncomputable" "abbrev" "lemma" "example" "partial" "mutual" "section" "open" "export" "universe"
           "variable" "include" "omit" "class" "public" "nonrec" "meta" "local" "scoped" "deriving" "infix"
@@ -323,8 +329,9 @@
           "simproc_pattern" "builtin_simproc_pattern" "cbv_simproc_pattern" "builtin_cbv_simproc_pattern"
           "grind_pattern" "grind_annotated" "init_grind_norm" "reset_grind_attrs" "norm_cast_add_elim"
           "register_sym_simp" "register_sym_dsimp" "register_tactic_tag" "register_try" "register_try?"
-          "register_error_explanation" "set_library_suggestions" "assert_not_exists" "assert_not_imported"
-          "deprecated_module" "deprecated_syntax" "docs_to_verso" "recommended_spelling"))
+          "register_try?_tactic" "tactic_extension" "register_error_explanation" "set_library_suggestions"
+          "assert_not_exists" "assert_not_imported" "deprecated_module" "deprecated_syntax" "docs_to_verso"
+          "recommended_spelling" "xa_glued_comment_opener"))
 
   ;; Characters no certificate source may contain in its code: string literals (which could hide comment
   ;; markers from the scans), guillemet identifiers, attributes, commands, and quotations.
