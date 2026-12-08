@@ -3,7 +3,9 @@
 ;;;   (A) --lib unreferenced .bss table tree-shaking across x86-64 ELF, AArch64 ELF, Apple Mach-O, and Win64 COFF,
 ;;;       plus live C-host linking for pure/FFI, actor/future, and AF_UNIX --lib objects;
 ;;;   (B) Compile-time --gc-size propagation into --out-elf executables (x86-64 & AArch64) and bounded old-gen
-;;;       MAP_NORESERVE VA reservation (VmPeak < 32 MiB on --gc-size 65536, ALIEN_OLD_VA_CAP, RLIMIT_AS, live growth).
+;;;       MAP_NORESERVE VA reservation (VmPeak < 32 MiB on --gc-size 65536, ALIEN_OLD_VA_CAP, RLIMIT_AS, live growth);
+;;;   (C) --gc-size through --xao-cache builds (whose runtime globals sit past the first RW page on x86-64 and keep the
+;;;       unsplit layout on AArch64), and full runtime .bss in objects built without --lib.
 
 (import sh :as sh)
 (import str :as s)
@@ -332,7 +334,40 @@
                          (cat "VmPeak=" (str vma1) " kB vs 1GiB-cap=" (str vma2) " kB (saved " (str delta) " kB)")))))
         f6))))
 
-;; Run both Part A and Part B suites inside a private temporary directory and exit 0 iff all checks pass.
+;; Part C: `--gc-size` must reach XAO-linked executables (x86-64 natively, AArch64 under qemu) instead of failing the
+;; build, and objects built without `--lib` keep the full runtime `.bss` (tree-shaking is a `--lib` layout).
+(def- test-part-c ((dir str)) -> i64 (!io !fs !exec)
+  (let* ((gc-src (sh/path-join dir "gc_vm.aln"))
+         (obj-src (sh/path-join dir "plain_main.aln"))
+         (obj-x64 (sh/path-join dir "plain_main_x64.o"))
+         (bin-x64 (sh/path-join dir "gc_xao_x64"))
+         (bin-a64 (sh/path-join dir "gc_xao_a64"))
+         (_ (write-file obj-src "(def main () -> i64 0)\n"))
+         (b1 (run-cmd (list "./build/alien" "--file" gc-src "--gc-size" "65536"
+                            "--xao-cache" (sh/path-join dir "xao_x64") "--out-elf" bin-x64)))
+         (r1 (if (= (at b1 0) 0) (run-cmd (list bin-x64 "--call" "run-gc" "--gc-stats")) b1))
+         (min1 (parse-metric (at r1 2) "MINOR="))
+         (maj1 (parse-metric (at r1 2) "MAJOR="))
+         (b2 (run-cmd (list "./build/alien" "--file" obj-src "--out-obj" obj-x64)))
+         (bss2 (if (= (at b2 0) 0) (elf-bss-size obj-x64) -1))
+         (f0 (check "x86-64 --xao-cache --gc-size 65536 builds and honors 64 KiB nursery"
+               (and (= (at r1 0) 0) (>= min1 10) (>= maj1 1))
+               (cat "rc=" (str (at b1 0)) "/" (str (at r1 0)) ", MINOR=" (str min1) ", MAJOR=" (str maj1))))
+         (f1 (+ f0 (check "x86-64 --out-obj without --lib keeps runtime .bss (>= 51,000 B)"
+                     (>= bss2 51000) (cat "bss=" (str bss2) " B"))))
+         (qemu (find-qemu)))
+    (if (null qemu)
+      (progn (print "  [SKIP] AArch64 QEMU --xao-cache --gc-size: qemu-aarch64 not found") f1)
+      (let* ((b3 (run-cmd (list "./build/alien" "--file" gc-src "--target" "aarch64-linux" "--gc-size" "65536"
+                                "--xao-cache" (sh/path-join dir "xao_a64") "--out-elf" bin-a64)))
+             (r3 (if (= (at b3 0) 0) (run-cmd (list qemu bin-a64 "--call" "run-gc" "--gc-stats")) b3))
+             (min3 (parse-metric (at r3 2) "MINOR="))
+             (maj3 (parse-metric (at r3 2) "MAJOR=")))
+        (+ f1 (check "AArch64 --xao-cache --gc-size 65536 builds and honors 64 KiB nursery"
+                (and (= (at r3 0) 0) (>= min3 10) (>= maj3 1))
+                (cat "rc=" (str (at b3 0)) "/" (str (at r3 0)) ", MINOR=" (str min3) ", MAJOR=" (str maj3))))))))
+
+;; Run Parts A, B and C inside a private temporary directory and exit 0 iff all checks pass.
 (def xa-cli-main () -> i64 (!io !fs !exec)
   (let* ((mk (run-cmd (list "/bin/sh" "-c" "mktemp -d /tmp/alien_bss_gc_XXXXXX")))
          (dir (s/trim (at mk 1))))
@@ -342,7 +377,9 @@
              (fa (test-part-a dir))
              (_ (print "=== Part B: --gc-size Propagation & Bounded Old-Gen VA Cap ==="))
              (fb (test-part-b dir))
+             (_ (print "=== Part C: --gc-size Through XAO & Non-Lib Object .bss ==="))
+             (fc (test-part-c dir))
              (_ (sys-exec (list "rm" "-rf" dir) ""))
-             (tot (+ fa fb)))
+             (tot (+ fa (+ fb fc))))
         (print (cat "=== lib_bss_gc_cap_test: FAIL=" (str tot) " ==="))
         (if (= tot 0) 0 1)))))
