@@ -106,14 +106,29 @@
       ((stringp c) (xa-mty-base-classes c st0))
       (t (list "ANY")))))
 
-;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does.
+;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
+;; sees the member's runtime value, so a newtype member is read through its own erased base.
 (def xa-mty-nt-may-p (n m cls cx)
-  (let ((c (xa-nte-name-code n (nth 1 cx))))
+  (let ((c (xa-nte-name-code n (nth 1 cx)))
+        (rm (xa-mty-nt-rt-member m (nth 1 cx))))
     (cond
       ((equal c 0) t)
-      ((equal c 1) (xa-mty-str-may-p "i64" m cls cx))
-      ((stringp c) (xa-mty-str-may-p c m cls cx))
+      ((equal c 1) (xa-mty-str-may-p "i64" rm cls cx))
+      ((stringp c) (xa-mty-str-may-p c rm cls cx))
       (t t))))
+
+;; Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
+;; its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
+(def xa-mty-nt-rt-member (m st0)
+  (if (xa-mty-nt-member-p m st0)
+    (xa-nte-name-code (if (stringp m) (xa-nt-code-name m) (nth 1 m)) st0)
+    m))
+
+;; True for a newtype member, a nominal code or a generic newtype term: it is erased to its base, so every test of
+;; that base (a type, struct or variant pattern, a predicate) passes its values as it passes the base's own.
+(def xa-mty-nt-member-p (m st0)
+  (or (xa-nt-code-p m)
+      (and (pairp m) (equal (car m) "g") (stringp (nth 1 m)) (not (null (xa-nt-rep (nth 1 m) st0))))))
 
 ;; Runtime classes of one member; unknown and parametric members are `"ANY"`.
 (def xa-mty-classes (m st0)
@@ -251,10 +266,11 @@
            (and (pairp e) (xa-str-in (car e) "or" "?" "tp" "uv")))))
     (t t)))
 
-;; Nominal predicate inclusion: the nominal's own atoms, plus symbol-admitting plain vectors (forgeries).
+;; Nominal predicate inclusion: the nominal's own atoms (a newtype member read through its erased base, as the
+;; runtime test sees it), plus symbol-admitting plain vectors (forgeries).
 (def xa-mty-nom-may-p (nm m cls cx)
   (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
-      (and (equal (xa-mty-nom m) nm) (or (equal cls "S") (xa-mty-pfx-p cls "D:")))))
+      (and (equal (xa-mty-nom (xa-mty-nt-rt-member m (nth 1 cx))) nm) (or (equal cls "S") (xa-mty-pfx-p cls "D:")))))
 
 ;; Predicate inclusion for a base-type string member `tm` of a pattern type.
 (def xa-mty-str-may-p (tm m cls cx)
@@ -326,7 +342,8 @@
     (t t)))
 
 ;; True when every value of atom `(m . cls)` passes member `tm`'s test and is a value of `tm` (`ex`: the whole
-;; pattern type is exact).
+;; pattern type is exact). Exactness never covers a newtype member: its values pass the test of its erased base
+;; without being values of that base, so only a subtype of `tm` is covered.
 (def xa-mty-tm-covers-p (tm m cls ex cx)
   (cond
     ((null tm) t)
@@ -335,7 +352,7 @@
     ((equal cls "R") (xa-mty-sub-p m tm cx))
     ((and (equal cls "VEC") (not (null (xa-mty-nom tm)))) nil)
     ((and (equal cls "MAP") (pairp tm) (equal (car tm) "g") (xa-gtrec-name-p (nth 1 tm))) nil)
-    (t (or ex (xa-mty-sub-p m tm cx)))))
+    (t (or (and ex (null (xa-mty-nt-member-p m (nth 1 cx)))) (xa-mty-sub-p m tm cx)))))
 
 ;; True when some member of `tms` satisfies `xa-mty-tm-may-p`.
 (def xa-mty-tms-may-p (tms m cls cx)
@@ -436,9 +453,10 @@
        (or (equal cls "MAP") (and (equal cls "R") (null (xa-mty-pat-rec-disjoint-p (nth 1 s) (nth 2 s) m cx)))))
       ((equal k "var")
        (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
-           (and (equal cls (cat "D:" (nth 2 s))) (equal (xa-mty-nom m) (nth 1 s)))))
+           (and (equal cls (cat "D:" (nth 2 s))) (equal (xa-mty-nom (xa-mty-nt-rt-member m (nth 1 cx))) (nth 1 s)))))
       ((equal k "struct")
-       (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx))) (and (equal cls "S") (equal (xa-mty-nom m) (nth 1 s)))))
+       (or (and (equal cls "VEC") (xa-mty-vec-sym-p m (nth 0 cx)))
+           (and (equal cls "S") (equal (xa-mty-nom (xa-mty-nt-rt-member m (nth 1 cx))) (nth 1 s)))))
       (t t))))
 
 ;; True when some summary of `ss` covers the atom.
@@ -564,7 +582,8 @@
          (ex (xa-mty-exact-p (car tr) (cdr tr) cx)))
     (xa-mty-adm-loop res tms (car tr) ex (nth 1 s) ms st cx)))
 
-;; Walks the residual atoms for `xa-mty-chk-admissible`.
+;; Walks the residual atoms for `xa-mty-chk-admissible`; an exact pattern decides every member but a newtype one,
+;; whose erased values pass the test without being values of the pattern type.
 (def xa-mty-adm-loop (res tms term ex rawt ms st cx)
   (if (null res)
     t
@@ -572,13 +591,63 @@
            (m (nth (car a) ms))
            (cls (cdr a)))
       (if (and (xa-mty-tms-may-p tms m cls cx)
-               (null ex)
+               (or (null ex) (xa-mty-nt-member-p m (nth 1 cx)))
                (or (equal cls "ANY") (null (xa-mty-sub-p m term cx))))
         (xa-mty-err cx
           (cat "type pattern " (cat (xa-mty-raw-disp rawt) (cat " cannot be decided against " (cat (xa-mty-fmt st cx)
-            (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test (match " (cat (xa-mty-fmt m cx)
-              " first or test the elements)")))))))))
+            (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test"
+              (xa-mty-adm-hint m (or (xa-mty-nt-member-p m (nth 1 cx)) (xa-mty-nt-tms-may-p tms m cls cx)) cx)))))))))
         (xa-mty-adm-loop (cdr res) tms term ex rawt ms st cx)))))
+
+;; Advice closing an admissibility diagnostic for member `m`: a newtype on either side (`nt`) shares its base's
+;; representation, so no runtime test separates them; otherwise an earlier arm or an element test does.
+(def xa-mty-adm-hint (m nt cx)
+  (if nt
+    " (a newtype is erased to its base representation, so no runtime test tells them apart)"
+    (cat " (match " (cat (xa-mty-fmt m cx) " first or test the elements)"))))
+
+;; True when a newtype member of pattern members `tms` may accept atom `(m . cls)`.
+(def xa-mty-nt-tms-may-p (tms m cls cx)
+  (cond
+    ((null tms) nil)
+    ((and (xa-mty-nt-member-p (car tms) (nth 1 cx)) (xa-mty-tm-may-p (car tms) m cls cx)) t)
+    (t (xa-mty-nt-tms-may-p (cdr tms) m cls cx))))
+
+;; Admissibility of a struct or variant arm (summary `s`, an `or` of them included) against the residual atoms
+;; `res`: a newtype member over that nominal (`(or P2 Pt)` for `(Pt a b)`, `(or Sh Shape)` for `(Circle r)`) passes the
+;; arm's test exactly as the base's own values do, so the arm could neither tell them apart nor keep its identity.
+(def xa-mty-chk-nom-adm (s pat res ms st cx)
+  (let ((m (xa-mty-nom-nt-hit (list s) res ms cx)))
+    (if (null m)
+      t
+      (xa-mty-err cx
+        (cat "pattern " (cat (format-sexp pat) (cat " cannot be decided against " (cat (xa-mty-fmt st cx)
+          (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test" (xa-mty-adm-hint m t cx))))))))))))
+
+;; First residual newtype member a struct or variant summary on the worklist `stk` (an `or` spread) matches through
+;; its erased base, else nil.
+(def xa-mty-nom-nt-hit (stk res ms cx)
+  (cond
+    ((null stk) nil)
+    ((and (equal (car (car stk)) "or") (pairp (nth 1 (car stk))))
+     (xa-mty-nom-nt-hit (xa-append-fast (nth 1 (car stk)) (cdr stk)) res ms cx))
+    ((xa-str-in (car (car stk)) "struct" "var")
+     (let ((m (xa-mty-nom-nt-atom (car stk) res ms cx)))
+       (if (null m) (xa-mty-nom-nt-hit (cdr stk) res ms cx) m)))
+    (t (xa-mty-nom-nt-hit (cdr stk) res ms cx))))
+
+;; First newtype member of the atoms `res` whose erased base is the nominal of struct or variant summary `s` at the
+;; atom class `s` tests (`"S"`, or `"D:<variant>"`), else nil.
+(def xa-mty-nom-nt-atom (s res ms cx)
+  (if (null res)
+    nil
+    (let* ((m (nth (car (car res)) ms))
+           (cls (cdr (car res))))
+      (if (and (xa-mty-nt-member-p m (nth 1 cx))
+               (equal (xa-mty-nom (xa-mty-nt-rt-member m (nth 1 cx))) (nth 1 s))
+               (if (equal (car s) "var") (equal cls (cat "D:" (nth 2 s))) (equal cls "S")))
+        m
+        (xa-mty-nom-nt-atom s (cdr res) ms cx)))))
 
 ;; Record members of `ms`.
 (def xa-mty-rec-members (ms acc)
@@ -660,6 +729,7 @@
            (pat (nth 0 a))
            (s (nth 1 a))
            (_adm (if (equal (car s) "ty") (xa-mty-chk-admissible s res ms st cx) t))
+           (_nom (if (xa-str-in (car s) "struct" "var" "or") (xa-mty-chk-nom-adm s pat res ms st cx) t))
            (_rec (if (equal (car s) "rec") (xa-mty-chk-rec-arm s pat i atoms ms st cx) t))
            (_reach (if (nth 3 a) t (xa-mty-chk-reach s pat i res atoms ms st cx)))
            (nres (if (nth 2 a) res (xa-mty-uncovered res (list s) ms cx nil))))
@@ -670,6 +740,30 @@
   (let* ((ms (xa-mty-members st (nth 0 cx)))
          (atoms (xa-mty-atoms ms 0 (nth 1 cx) nil)))
     (xa-mty-arm-loop arms 1 atoms atoms ms st info cx)))
+
+;; First newtype member of type `t0` erased to the struct or ADT named `nm` (its values pass every pattern of `nm`),
+;; else nil.
+(def xa-mty-nt-over-nom (t0 nm cx)
+  (xa-mty-nt-over-loop (xa-mty-members t0 (nth 0 cx)) nm cx))
+
+;; Worker of `xa-mty-nt-over-nom` over the members `ms`.
+(def xa-mty-nt-over-loop (ms nm cx)
+  (cond
+    ((null ms) nil)
+    ((and (xa-mty-nt-member-p (car ms) (nth 1 cx)) (equal (xa-mty-nom (xa-mty-nt-rt-member (car ms) (nth 1 cx))) nm))
+     (car ms))
+    (t (xa-mty-nt-over-loop (cdr ms) nm cx))))
+
+;; Admissibility of a plain variant `match` arm of data type `nm` over a value of static type `t0` (the legacy match a
+;; typed one is not, read at its field binders): a newtype over `nm` among the members passes the arm's test like the
+;; base's own values, so the arm is refused as `xa-mty-chk-nom-adm` refuses one in a typed match.
+(def xa-mty-chk-nom-member (t0 nm cx)
+  (let ((m (xa-mty-nt-over-nom t0 nm cx)))
+    (if (null m)
+      t
+      (xa-mty-err cx
+        (cat "a " (cat nm (cat " variant pattern cannot be decided against " (cat (xa-mty-fmt t0 cx)
+          (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test" (xa-mty-adm-hint m t cx))))))))))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Section 4: binder and field types, marker evaluation
@@ -817,12 +911,14 @@
     (let ((r (xa-mty-sync (car sdxs) env state dyn)))
       (xa-mty-msrc (cdr sdxs) env state (cdr r) (cons (car r) acc)))))
 
-;; Types a defaulted field's default against the field type (rule 5 default diagnostic); returns `(type . dyn)`.
+;; Types a defaulted field's default against the field type (rule 5 default diagnostic, and message 18: an `any`
+;; default never binds as a refined newtype); returns `(type . dyn)`.
 (def xa-mty-eval-dflt (spec e env state dyn)
   (let* ((mr (xa-mty-sync (nth 1 spec) env state dyn))
          (fr (xa-mty-field-type (car mr) (nth 2 spec) 'dflt (nth 3 spec) (xa-mty-cx state (cdr mr))))
          (exp (car fr))
-         (dr (xa-mty-sync e env state (cdr fr))))
+         (dr (xa-mty-sync e env state (cdr fr)))
+         (_nt (if (null exp) t (xa-nt-gchk-refined (car dr) exp state (cdr dr)))))
     (cond
       ((null exp) dr)
       ((car (xa-gtyp-unify-one (car dr) exp (cdr dr))) (cons exp (cdr dr)))
