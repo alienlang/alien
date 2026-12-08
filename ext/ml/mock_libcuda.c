@@ -989,6 +989,28 @@ static void mock_exec_fp8_qgemm(const MockGraphNode *n) {
     }
 }
 
+static void mock_exec_cr9_cast(const MockGraphNode *n, int kind) {
+    const void *in = (const void *)(uintptr_t)n->params[0];
+    void *out = (void *)(uintptr_t)n->params[1];
+    uint64_t cnt = n->params[3];
+    if (!in || !out || cnt == 0) return;
+    for (uint64_t i = 0; i < cnt; ++i) {
+        if (kind == 0) {
+            ((uint16_t *)out)[i] = mock_pr_f32_to_bf16(((const float *)in)[i]);
+        } else if (kind == 1) {
+            ((uint16_t *)out)[i] = mock_pr_f32_to_f16(((const float *)in)[i]);
+        } else if (kind == 2) {
+            ((float *)out)[i] = mock_pr_bf16_to_f32(((const uint16_t *)in)[i]);
+        } else if (kind == 3) {
+            ((float *)out)[i] = mock_pr_f16_to_f32(((const uint16_t *)in)[i]);
+        } else if (kind == 4) {
+            ((uint16_t *)out)[i] = mock_pr_f32_to_f16(mock_pr_bf16_to_f32(((const uint16_t *)in)[i]));
+        } else {
+            ((uint16_t *)out)[i] = mock_pr_f32_to_bf16(mock_pr_f16_to_f32(((const uint16_t *)in)[i]));
+        }
+    }
+}
+
 static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n) {
     if (!func) return;
     const char *name = func->name;
@@ -1022,6 +1044,12 @@ static void mock_dispatch_kernel(struct CUfunc_st *func, const MockGraphNode *n)
     else if (strcmp(name, "alien_vec_mul_f32") == 0) mock_exec_vec_bin_f32(n, 2);
     else if (strcmp(name, "alien_vec_div_f32") == 0) mock_exec_vec_bin_f32(n, 3);
     else if (strcmp(name, "alien_vec_max_f32") == 0) mock_exec_vec_bin_f32(n, 4); /* CR3-W2: max.NaN.f32 */
+    else if (strcmp(name, "alien_cr9_cast_f32_bf16") == 0) mock_exec_cr9_cast(n, 0);
+    else if (strcmp(name, "alien_cr9_cast_f32_f16") == 0) mock_exec_cr9_cast(n, 1);
+    else if (strcmp(name, "alien_cr9_cast_bf16_f32") == 0) mock_exec_cr9_cast(n, 2);
+    else if (strcmp(name, "alien_cr9_cast_f16_f32") == 0) mock_exec_cr9_cast(n, 3);
+    else if (strcmp(name, "alien_cr9_cast_bf16_f16") == 0) mock_exec_cr9_cast(n, 4);
+    else if (strcmp(name, "alien_cr9_cast_f16_bf16") == 0) mock_exec_cr9_cast(n, 5);
     /* CR2-W3 end */
     /* Unknown kernels are silently ignored by the mock (other kernels under test
      * use their own mock paths; the plan auto-capture path only launches the 9 above). */
@@ -1080,6 +1108,11 @@ static int mock_kernel_schema(const char *name, int *out_sizes, int max_sizes) {
              strcmp(name, "alien_vec_mul_f32") == 0 || strcmp(name, "alien_vec_div_f32") == 0 ||
              strcmp(name, "alien_vec_max_f32") == 0) { src = PR_VB; n = 4; }
     else if (strcmp(name, "alien_topk_f32_radix") == 0) { src = TOPK; n = 6; } /* CR3-W1 */
+    else if (strcmp(name, "alien_cr9_cast_f32_bf16") == 0 || strcmp(name, "alien_cr9_cast_f32_f16") == 0 ||
+             strcmp(name, "alien_cr9_cast_bf16_f32") == 0 || strcmp(name, "alien_cr9_cast_f16_f32") == 0 ||
+             strcmp(name, "alien_cr9_cast_bf16_f16") == 0 || strcmp(name, "alien_cr9_cast_f16_bf16") == 0) {
+        src = PR_VB; n = 4;
+    }
     /* CR2-W3 end */
     else return 0;
     if (n > max_sizes) n = max_sizes;

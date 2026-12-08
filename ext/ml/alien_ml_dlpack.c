@@ -412,6 +412,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
             k == POP_TBE_QUANT_FWD || k == POP_HSTU_ATTN_FWD || k == POP_HSTU_ATTN_BWD ||
             k == POP_INTERACT_DOT_FWD || k == POP_INTERACT_DOT_BWD ||
             k == POP_GEMM_EPI || k == POP_PADDED_TO_JAGGED || k == POP_LT_GEMM) need_recsys = true;
+        if (k == POP_BMM_EX) (void)rt_cuda_cast_ensure(st);
     }
     char ec[64] = {0}, eb[256] = {0};
     if ((need_ops && !rt_cuda_ensure_plan_ops_mod(st, ec, eb, sizeof(eb))) ||
@@ -585,7 +586,7 @@ static int32_t dlp_cg_capture_and_run(RtState *st, RtCompiledPlan *pl, CUstream 
 
 /* Returns true when op kind allocates its single output tensor as its first CUDA rt_alloc_slot_ex call. */
 static bool dlp_can_direct_output_op(RtPlanOpKind k) {
-    return k == POP_ALLOC || k == POP_GEMM || k == POP_BMM ||
+    return k == POP_ALLOC || k == POP_GEMM || k == POP_BMM || k == POP_BMM_EX ||
            k == POP_LT_GEMM || k == POP_GEMM_EPI || k == POP_FILL;
 }
 
