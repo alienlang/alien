@@ -1,8 +1,9 @@
-;;; tools/ir_verify/xa_irv_a64_frame.aln -- AArch64 frame-link taint and frame-pointer result checks.
+;;; tools/ir_verify/xa_irv_a64_frame.aln -- AArch64 frame-link taint, frame-pointer result and catch delivery checks.
 ;;; The AArch64 MIR verifier (xa_irv_a64.aln) tracks the stack, frame, TC and catch-record pointers a function holds in
 ;;; its registers (`stk-ptrs`, `tc-ptrs`, `unk-m`, `ctop-m`, `ccand-m`, `crec-m`) and refuses stores through or of them.
 ;;; These checks keep such a pointer from leaving that tracking through a load of a saved frame link or of a private
-;;; thread-context word (the multi-value marker [x28 + 224] among them), an FP/SIMD register, or a function result.
+;;; thread-context word (the multi-value marker [x28 + 224] among them), an FP/SIMD register, a function result, a
+;;; catch-handler entry (whose lanes x1..x7 stay dead until a verified multi-value receive) or a catch delivery.
 
 ;; True when GPR `r` (0..30) holds a frame, TC or catch-record pointer of unknown offset (`unk-m`, `ctop-m`, `ccand-m`,
 ;; `crec-m`).
@@ -174,6 +175,8 @@
        (cat fn-name "@" (str idx) ": forbidden privileged/system instruction under --strict-unpriv: " (str (car ins))))
       ((fx= k 1) (cat fn-name "@" (str idx) ": saved frame link escapes into an FP/SIMD register"))
       ((fx= k 2) (cat fn-name "@" (str idx) ": private thread-context word escapes into an FP/SIMD register"))
+      ((and (eq (car ins) 'bl) (not (equal (xav-a64-unwind-deliver-err (xav-i1 ins) st) "")))
+       (cat fn-name "@" (str idx) ": " (xav-a64-unwind-deliver-err (xav-i1 ins) st)))
       (t (xav-a64-check-inst-policy ins st fn-entries local-lbls strict-p fn-name idx)))))
 
 ;; Result check at a function exit `what`: at `ret` the result x0 may not hold a frame, stack, TC or catch-record pointer,
@@ -184,3 +187,155 @@
   (if (and (equal what "ret") (not (fx= (fxand 1 (xav-a64-all-ptr-mask st)) 0)))
     (cat what " returns a frame/stack/TC pointer in x0")
     ""))
+
+;;; ---- Catch-handler delivery: dead value lanes, the verified multi-value receive and checked deliveries ----
+
+;; unk-m of a catch-handler entry from throw state `st` (xav-a64-unwind-edges): x1..x7, the multi-value lanes, are dead
+;; (the thrower, the unwinder, whose rt_arena_unwind_to call may leave the popped record in x1, or this function may have
+;; left anything there; only a verified multi-value receive revives them, xav-a64-hdlv-post), x9 and x10 hold the popped
+;; record and its prev link (rt_unwind_return leaves the live outer record in x10), x19..x25 what the thrower left, and
+;; every x8..x27, and on a trap edge (`trap-p`, whose x0 is this function's own) x0, that held a frame, stack, TC or catch
+;; pointer at the throw stays an unknown-offset pointer.
+(def xav-a64-hdl-unk-m ((st vec) (trap-p bool)) -> i64
+  (fxor 66586366 (fxand (xav-a64-all-ptr-mask st) (if trap-p 268435201 268435200))))
+
+;; sa-m of a catch-handler entry: x16 (the handler address) and every x8..x27, and on a trap edge x0, that held a static
+;; label address at the throw (a callee or a trap may leave it as it was).
+(def xav-a64-hdl-sa-m ((st vec) (trap-p bool)) -> i64
+  (fxor 65536 (fxand (at st 25) (if trap-p 268435201 268435200))))
+
+;; elig-m of a catch-handler entry: only x0, the delivered value, which on a trap edge is this function's own x0 and
+;; eligible only if it was at the throw; a dead lane x1..x7 becomes eligible only when a verified receive revives it.
+(def xav-a64-hdl-elig-m ((st vec) (trap-p bool)) -> i64
+  (if trap-p (fxand (at st 22) 1) 1))
+
+;; "" or why branch or call target `tgt` hands a frame, stack, TC or catch pointer to a catch handler: rt_unwind_return
+;; delivers x0 as the caught value, which the handler takes as a plain value, as a caller takes `ret`'s x0.
+(def xav-a64-unwind-deliver-err (tgt (st vec)) -> str
+  (if (and (equal tgt "rt_unwind_return") (not (fx= (fxand 1 (xav-a64-all-ptr-mask st)) 0)))
+    "catch-return value x0 is a frame/stack/TC pointer"
+    ""))
+
+;; Unwind edges of a trap branch to `tgt` in state `st` (xav-a64-term-throw-edges): the delivered x0 is checked
+;; (xav-a64-unwind-deliver-err), then the edge to the innermost own handler is a trap edge (x0 is this function's own).
+(def xav-a64-trap-unwind-edges ((st vec) tgt (fn-name str) (idx i64)) -> (values bool list str)
+  (let ((de (xav-a64-unwind-deliver-err tgt st)))
+    (if (equal de "")
+      (xav-a64-unwind-edges st (at st 26) fn-name idx t)
+      (values nil nil (cat fn-name "@" (str idx) ": " de)))))
+
+;; "" or why the inline catch unwind tail (xav-a64-catch-unwind-len) of a block in state `st` may not transfer: x9 must
+;; be a verified non-null catch top, no own record may still be installed, and the delivered values x0..x7 may hold no
+;; frame, stack, TC or catch pointer (the handler revives them as plain values once its count check passes).
+(def xav-a64-catch-tail-err ((st vec)) -> str
+  (let ((pm (fxand 255 (xav-a64-all-ptr-mask st))))
+    (cond
+      ((not (and (not (fx= (fxand (at st 20) 2) 0)) (not (fx= (fxand (at st 17) (xav-bit 9)) 0))))
+       "catch unwind tail without verified non-null catch-top in x9")
+      ((xav-a64-hstk-live-p (at st 26)) "catch unwind tail with own catch record still installed")
+      ((not (fx= pm 0)) (cat "catch unwind tail delivers a frame/stack/TC pointer in x" (str (xav-first-bit-loop pm 0))))
+      (t ""))))
+
+;; Handler delivery facts (state slot 31, `hdlv`), set at a catch-handler entry (510 = DLV x1..x7 + FRESH) and only
+;; weakened afterwards: bits 1..7 (DLV) the dead lanes x1..x7 still as the unwinder left them; 256 (FRESH) the
+;; multi-value count [x28 + 216] and marker [x28 + 224] unchanged since entry; 512 (MKOK) the entry marker proven equal
+;; to x29 on this path; 1024 (EQM) the flags hold `entry marker == x29`; 2048 (GTV) the flags satisfy `gt` only when the
+;; entry marker equals x29 and the entry count exceeds J (bits 12..14); bits 15..32 x0..x17 holding the entry marker and
+;; bits 33..50 x0..x17 holding the entry count. A merge ANDs them, which keeps each fact sound (J only shrinks).
+;; Every path into a user handler writes the marker last: rt_unwind_return clears it and the inline multi-value catch
+;; unwind publishes the record's x29 with the count after delivering its values in x0..x7, so `entry marker == x29`
+;; (this frame's x29) and `entry count > k` prove lane k was delivered.
+(def xav-a64-hdlv-post ((ins list) (st vec) (nst vec)) -> vec
+  (let ((h (at st 31)))
+    (if (fx= h 0)
+      nst
+      (let ((n2 (put nst 31 (xav-a64-hdlv-next ins st h))))
+        (if (xav-a64-hdlv-revive-p ins st h)
+          (let ((d (xav-i1 ins)))
+            (put (put n2 16 (fxand (at n2 16) (fxxor (xav-bit d) 2147483647)))
+              22 (if (xav-a64-elig-reg-p (xav-i3 ins) (at st 22)) (fxor (at n2 22) (xav-bit d)) (at n2 22))))
+          n2)))))
+
+;; True when `ins` is the receive's `csel d k s "gt"` reviving dead lane k (1..7, still in DLV of `h`) into d: the flags
+;; satisfy `gt` only when the entry marker equals x29 and the entry count exceeds J >= k (GTV), so a selected x_k holds
+;; a delivered value, and s (the tagged nil selected otherwise) holds no pointer, static address or dead lane.
+(def- xav-a64-hdlv-revive-p ((ins list) (st vec) (h i64)) -> bool
+  (and (eq (car ins) 'csel) (equal (xav-i4 ins) "gt") (not (fx= (fxand h 2048) 0))
+       (let ((d (xav-i1 ins)) (k (xav-i2 ins)) (s (xav-i3 ins)))
+         (and (fixnump d) (fx>= d 0) (fx< d 31) (fixnump k) (fx>= k 1) (fx<= k (fxand (fxshr h 12) 7))
+              (not (fx= (fxand h (xav-bit k)) 0)) (fixnump s) (fx>= s 0) (fx< s 31)
+              (fx= (fxand (fxor (xav-a64-all-ptr-mask st) (at st 25)) (xav-bit s)) 0)))))
+
+;; Handler delivery facts after `ins` from state `st` with facts `h` (xav-a64-hdlv-post): a call ends them; a write
+;; retires the lanes and the marker/count registers it overwrites; a store overlapping TC [216, 232) ends FRESH; a load of
+;; the marker or count while FRESH records its register (xav-a64-hdlv-loads); the flag facts follow xav-a64-hdlv-flags.
+(def- xav-a64-hdlv-next ((ins list) (st vec) (h i64)) -> i64
+  (let* ((wm (xav-a64-gpr-write-mask ins))
+         (dlv (fxand h (fxand 254 (fxxor wm 2147483647))))
+         (keep (fxand (fxxor wm 2147483647) 262143))
+         (fresh (not (fx= (fxand h 256) 0))))
+    (if (or (fx= dlv 0) (eq (car ins) 'bl) (eq (car ins) 'blr))
+      0
+      (bind (mr cr) (xav-a64-hdlv-loads ins st fresh (fxand (fxshr h 15) keep) (fxand (fxshr h 33) keep))
+        (fxor dlv (fxor (if (and fresh (not (xav-a64-hdlv-mv-store-p ins st))) 256 0)
+                    (fxor (fxand h 512) (fxor (xav-a64-hdlv-flags ins st h) (fxor (fxshl mr 15) (fxshl cr 33))))))))))
+
+;; True when store `ins` may write the multi-value count or marker (TC bytes [216, 232) through x28 or a TC pointer).
+(def- xav-a64-hdlv-mv-store-p ((ins list) (st vec)) -> bool
+  (bind (is-st base lo hi) (xav-a64-store-span ins)
+    (and is-st
+         (bind (is-tc toff) (xav-a64-tc-base-off base (at st 14))
+           (and is-tc (fx< (fx+ toff lo) 232) (fx> (fx+ toff hi) 216))))))
+
+;; Entry marker / count registers `(mr cr)` (x0..x17 masks, written registers already retired) after `ins`: while FRESH
+;; a qword load of the marker [x28 + 224] or the count [x28 + 216] (ldr-x, ldur-x, or either half of an ldp-off with two
+;; distinct destinations, through x28 or an exact TC pointer) records its destination.
+(def- xav-a64-hdlv-loads ((ins list) (st vec) fresh (mr i64) (cr i64)) -> (values i64 i64)
+  (let ((op (car ins)))
+    (if (not (and fresh (or (eq op 'ldr-x) (eq op 'ldur-x) (and (eq op 'ldp-off) (not (equal (xav-i1 ins) (xav-i2 ins)))))))
+      (values mr cr)
+      (bind (is-tc toff) (xav-a64-tc-base-off (if (eq op 'ldp-off) (xav-i3 ins) (xav-i2 ins)) (at st 14))
+        (if (not is-tc)
+          (values mr cr)
+          (let* ((t0 (fx+ toff (if (eq op 'ldp-off) (fx* 8 (xav-i4 ins)) (xav-i3 ins))))
+                 (b1 (if (fx< (xav-i1 ins) 18) (xav-bit (xav-i1 ins)) 0))
+                 (b2 (if (and (eq op 'ldp-off) (fx< (xav-i2 ins) 18)) (xav-bit (xav-i2 ins)) 0)))
+            (values (fxor mr (fxor (if (fx= t0 224) b1 0) (if (fx= t0 216) b2 0)))
+              (fxor cr (fxor (if (fx= t0 216) b1 0) (if (fx= t0 208) b2 0))))))))))
+
+;; Flag facts (EQM, GTV and J of xav-a64-hdlv-post, at their bit positions) after `ins`: `cmp-r m 29` (either order)
+;; with an entry-marker m in the active frame gives EQM; `ccmp-i c j 4 cc` with an entry-count c gives GTV with J =
+;; min(j, 7) when `cc` is "eq" under EQM or "gt" under GTV (a failed condition sets NZCV 4, so `gt` fails); `cmp-i c j`
+;; does under MKOK; movz, mov-rr and csel set no flags and keep them; every other instruction clears them.
+(def- xav-a64-hdlv-flags ((ins list) (st vec) (h i64)) -> i64
+  (let ((op (car ins)))
+    (case op
+      ((movz mov-rr csel) (fxand h 31744))
+      (cmp-r
+       (let ((a (xav-i1 ins)) (b (xav-i2 ins)) (mr (fxshr h 15)))
+         (if (and (at st 1) (at st 2)
+                  (or (and (fx= b 29) (fx< a 18) (not (fx= (fxand mr (xav-bit a)) 0)))
+                      (and (fx= a 29) (fx< b 18) (not (fx= (fxand mr (xav-bit b)) 0)))))
+           1024 0)))
+      ((ccmp-i cmp-i)
+       (let ((c (xav-i1 ins)) (j (xav-i2 ins)))
+         (if (and (fixnump c) (fx< c 18) (not (fx= (fxand (fxshr h 33) (xav-bit c)) 0)) (fixnump j) (fx>= j 0)
+                  (if (eq op 'cmp-i)
+                    (not (fx= (fxand h 512) 0))
+                    (and (equal (xav-i3 ins) 4)
+                         (or (and (equal (xav-i4 ins) "eq") (not (fx= (fxand h 1024) 0)))
+                             (and (equal (xav-i4 ins) "gt") (not (fx= (fxand h 2048) 0)))))))
+           (fxor 2048 (fxshl (if (fx< j 7) j 7) 12))
+           0)))
+      (else 0))))
+
+;; xav-a64-refine-branch plus the receive's marker check: a `bcond` on flags holding `entry marker == x29` (EQM) proves
+;; the marker on its "eq" edge (taken for `eq`, the fallthrough for `ne`), so MKOK lets the count compare revive lanes.
+(def xav-a64-refine-branch-mv ((imap vec) (s i64) (e i64) (st vec)) -> (values vec vec)
+  (bind (st-t st-f) (xav-a64-refine-branch imap s e st)
+    (let ((ins0 (at imap (fx- e 1))))
+      (cond
+        ((or (not (eq (car ins0) 'bcond)) (fx= (fxand (at st 31) 1024) 0)) (values st-t st-f))
+        ((equal (xav-i1 ins0) "ne") (values st-t (xav-a64-st-set-bit st-f 31 512)))
+        ((equal (xav-i1 ins0) "eq") (values (xav-a64-st-set-bit st-t 31 512) st-f))
+        (t (values st-t st-f))))))
