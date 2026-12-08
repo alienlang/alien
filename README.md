@@ -77,7 +77,8 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
     - **1.39x** faster vector search
     - **2.2x** faster `JSONB` queries
   - **Wasm edge DB:**
-    - **84.25 KiB** gzip Wasm binary (**48x-66x** faster than `sql.js`)
+    - **84.25 KiB** gzip Wasm binary
+    - **48x-66x** faster PK lookups than `sql.js`
     - **8.7x-13.2x** faster WAL reloads
   - Live Zero-ETL HTAP (**53.4x** faster than rebuild)
   - **396** public Lean 4 proofs (**30** on extracted code)
@@ -128,7 +129,7 @@ Explore the Alien Stack at a glance: click any mini-banner or deep link below to
     - **68x** faster live diff edits (**40.0 ms** vs `2.70 s` warm `swiftc`) with preserved 2.4x pinch-zoom & likes
   - **Android 15:**
     - **0.30 ms** touch-to-frame (**28x** under the **8.33 ms** 120 Hz budget)
-    - **651x** faster live diff edits (**0.82 ms** on-device, **9.1 ms** total vs `5.95 s` Android SDK) with preserved 2.4x pinch-zoom & likes
+    - **651x** faster live diff edits (**0.82 ms** on-device, **9.1 ms** edit-to-patch vs `5.95 s` Android SDK) with preserved 2.4x pinch-zoom & likes
 
 <br>
 
@@ -1065,7 +1066,8 @@ It runs across **AlienOS**, native CLI/desktop hosts, **AlienTouch** shared UI, 
   - **203** public Lean 4.36.0 `0 sorry` theorems ([`verify_sec_theorems.lean`](lib/browser/verify_sec_theorems.lean))
   - **290** security assertions
   - **2.5M** fuzz trials
-  - **20-page** offline corpus and **15** E2E gates
+  - **20-page** offline corpus
+  - **15** E2E gates
   - **`555 KiB`** (`218 KiB` gz) Ultra-Slim Core zero-import `wasm32-web` profile (3 stripped profiles in [`examples/alien_browser/`](examples/alien_browser/README.md))
 
 <p align="center">
