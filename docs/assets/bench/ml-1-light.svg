@@ -7,43 +7,43 @@
   <text x="16.0" y="48.0" font-size="13.5" fill="#57606a">Teal: Alien-ML · Amber: PyTorch</text>
   <text x="16.0" y="65.0" font-size="13.5" fill="#57606a">Lower is better</text>
   <text x="16.0" y="89.0" font-size="14.5" font-weight="700" fill="#1f2328">GEMM 256 single</text>
-  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.032</tspan> vs <tspan font-weight="600" fill="#d97706">0.091 ms</tspan></text>
+  <text x="370.0" y="89.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.034</tspan> vs <tspan font-weight="600" fill="#d97706">0.121 ms</tspan></text>
   <rect x="16.0" y="95.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="105.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="95.5" width="23.1" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="105.0" width="65.0" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="95.5" width="15.6" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="105.0" width="55.8" height="7.5" rx="3.5" fill="#d97706"/>
   <text x="16.0" y="132.5" font-size="14.5" font-weight="700" fill="#1f2328">GEMM 256 batch-8</text>
-  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.208</tspan> vs <tspan font-weight="600" fill="#d97706">0.498 ms</tspan></text>
+  <text x="370.0" y="132.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.207</tspan> vs <tspan font-weight="600" fill="#d97706">0.770 ms</tspan></text>
   <rect x="16.0" y="139.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="148.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="139.0" width="147.5" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="139.0" width="95.0" height="7.5" rx="3.5" fill="#0f766e"/>
   <rect x="16.0" y="148.5" width="354.0" height="7.5" rx="3.5" fill="#d97706"/>
   <text x="16.0" y="176.0" font-size="14.5" font-weight="700" fill="#1f2328">RMSNorm+GELU eager</text>
-  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.053</tspan> vs <tspan font-weight="600" fill="#d97706">0.121 ms</tspan></text>
+  <text x="370.0" y="176.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.060</tspan> vs <tspan font-weight="600" fill="#d97706">0.117 ms</tspan></text>
   <rect x="16.0" y="182.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="192.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="182.5" width="37.4" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="192.0" width="86.3" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="182.5" width="27.5" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="192.0" width="53.9" height="7.5" rx="3.5" fill="#d97706"/>
   <text x="16.0" y="219.5" font-size="14.5" font-weight="700" fill="#1f2328">RMSNorm+GELU fused</text>
-  <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.015</tspan> vs <tspan font-weight="600" fill="#d97706">0.032 ms</tspan></text>
+  <text x="370.0" y="219.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.013</tspan> vs <tspan font-weight="600" fill="#d97706">0.032 ms</tspan></text>
   <rect x="16.0" y="226.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="235.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="226.0" width="10.9" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="235.5" width="22.6" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="226.0" width="5.9" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="235.5" width="14.5" height="7.5" rx="3.5" fill="#d97706"/>
   <text x="16.0" y="263.0" font-size="14.5" font-weight="700" fill="#1f2328">GPT-2 KV (ms/tok)</text>
-  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.102</tspan> vs <tspan font-weight="600" fill="#d97706">0.265 ms</tspan></text>
+  <text x="370.0" y="263.0" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">0.105</tspan> vs <tspan font-weight="600" fill="#d97706">0.272 ms</tspan></text>
   <rect x="16.0" y="269.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="279.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="269.5" width="72.3" height="7.5" rx="3.5" fill="#0f766e"/>
-  <rect x="16.0" y="279.0" width="188.0" height="7.5" rx="3.5" fill="#d97706"/>
+  <rect x="16.0" y="269.5" width="48.4" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="279.0" width="125.2" height="7.5" rx="3.5" fill="#d97706"/>
   <line x1="16.0" y1="296.5" x2="370.0" y2="296.5" stroke="#d0d7de" stroke-width="1" stroke-dasharray="3,2"/>
   <text x="16.0" y="312.5" font-size="13.0" font-style="italic" fill="#6e7781">Own scale (training step)</text>
   <text x="16.0" y="332.5" font-size="14.5" font-weight="700" fill="#1f2328">MiniGPT train (ms/step)</text>
-  <text x="370.0" y="332.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.53</tspan> vs <tspan font-weight="600" fill="#d97706">4.54 ms</tspan></text>
+  <text x="370.0" y="332.5" text-anchor="end" font-size="14.0" font-weight="500" fill="#57606a"><tspan font-weight="700" fill="#0f766e">1.58</tspan> vs <tspan font-weight="600" fill="#d97706">4.94 ms</tspan></text>
   <rect x="16.0" y="339.0" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
   <rect x="16.0" y="348.5" width="354.0" height="7.5" rx="3.5" fill="#eaeef2"/>
-  <rect x="16.0" y="339.0" width="119.1" height="7.5" rx="3.5" fill="#0f766e"/>
+  <rect x="16.0" y="339.0" width="113.5" height="7.5" rx="3.5" fill="#0f766e"/>
   <rect x="16.0" y="348.5" width="354.0" height="7.5" rx="3.5" fill="#d97706"/>
   <rect x="16.0" y="370.0" width="354.0" height="30.0" rx="6" fill="#ccfbf1" stroke="#5eead4" stroke-width="0.9"/>
-  <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Alien-ML 2.06x–2.97x faster (core ops)</text>
+  <text x="193.0" y="389.5" text-anchor="middle" font-size="13.5" font-weight="700" fill="#0f766e">Alien-ML 1.96x–3.73x faster (core ops)</text>
 </svg>
