@@ -677,9 +677,9 @@
   "formal_verification_lean4": {
     "lean_version": "4.36.0",
     "sorry_count": 0,
-    "theorems_verified": 101,
+    "theorems_verified": 135,
     "file": "lib/touch/verify_touch_theorems.lean",
-    "axiom_audit": "101/101 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
+    "axiom_audit": "135/135 public theorems Init-only axiom-audited via run_verify.aln --verify-acr-file"
   },
   "memory_slab_tiers_aot_only_release_bytes": {
     "AM_SLAB_WIDGET": 629056,
@@ -840,6 +840,75 @@
           "touch.bridge.db.v1"
         ],
         "core_slab_bloat_bytes": 0
+      }
+    }
+  },
+  "wave12_zero_vm_aot_and_engines": {
+    "report_path": "bench/touch/app_shootout_report.json",
+    "ios_26_m1_zero_vm_aot": {
+      "build_flags": "-Os -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY -Wl,-dead_strip (stripped arm64, 0 VM/reload/tape symbols)",
+      "zero_vm_symbols_audit": "PASS",
+      "stripped_binary_bytes_with_alienpic_aot": 337632,
+      "cold_start_ttff_ms_runs": [
+        134.719,
+        149.437,
+        119.482,
+        110.158,
+        104.608
+      ],
+      "cold_start_ttff_median_ms": 119.5,
+      "boot_phys_footprint_median_mib": 18.99,
+      "peak_phys_footprint_mib": 19.38,
+      "cadisplaylink_120hz_spring_and_hero_settled": true,
+      "ttff_speedup_vs_swiftui": 1.49,
+      "peak_memory_reduction_pct_vs_swiftui": 60.6
+    },
+    "android_15_zero_vm_aot": {
+      "build_flags": "NDK r27b aarch64-linux-android29 -Os -Wl,--gc-sections -Wl,-z,max-page-size=16384 -DALIEN_TOUCH_RELEASE -DALIEN_TOUCH_AOT_ONLY",
+      "zero_vm_symbols_audit": "PASS",
+      "stripped_runtime_so_bytes": 89752,
+      "stripped_with_42fn_alienpic_aot_so_bytes": 171344,
+      "stripped_vm_release_so_bytes": 118648,
+      "runtime_reduction_pct_vs_vm_release": 24.4
+    },
+    "wave12_subsystems": {
+      "live_host_120hz_physics": {
+        "ios": "AMUIKitHost.m ProMotion 120 Hz CADisplayLink (weak AMUIKitDisplayLinkProxy, 0 retain cycles, 0% idle CPU)",
+        "android": "am_jni_bridge.c per-slot AmAnimEngine + AlienTouchHost.tickPhysics + nativeSheetAnchor",
+        "web_wasm32": "am_wasm_exports.c + am_web_anim.mjs (42,856 B gz <= 48 KiB, exact 12,704 B stack, live on gh-pages /playground/)"
+      },
+      "layout_engine_v2": {
+        "modules": "ext/touch/core/am_layout_v2.{h,c} + lib/touch/layout_v2.aln",
+        "features": [
+          "O(log N) Fenwick variable-height LazyList + scroll-anchor",
+          "multi-line flex-wrap (NOWRAP/WRAP/WRAP_REVERSE + 6 align-content + 6 justify-content)",
+          "RTL/Bidi mirroring & logical insets"
+        ],
+        "c11_vs_alien_parity_vectors": 53,
+        "varlist_items_verified": 10000
+      },
+      "ambs_v2_streaming_and_aot_line_map": {
+        "modules": "ext/touch/core/am_ambp_stream.{h,c} + lib/touch/ambp_stream.aln",
+        "max_chunks": 64,
+        "aot_line_entry_bytes": 16,
+        "sticky_atomic_abort": true
+      },
+      "devtools_visual_inspector": {
+        "modules": "lib/touch/devtools.aln + examples/touch/touch_dev_daemon.aln --inspect",
+        "tabs": [
+          "Widget & Box",
+          "120 Hz & Physics",
+          "State AUTO_MIGRATE",
+          "64-Turn AmDevTape Scrubber + .aln Export"
+        ],
+        "external_cdn_deps": 0,
+        "release_bloat_bytes": 0
+      },
+      "lean4_formal_verification": {
+        "module": "lib/touch/verify_touch_theorems.lean",
+        "theorems_verified": 135,
+        "sorry_count": 0,
+        "init_only": true
       }
     }
   }
