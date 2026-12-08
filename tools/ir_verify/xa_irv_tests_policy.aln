@@ -2787,6 +2787,133 @@
     (list "link-pos-sib-heap-load" t (xav-pol-link-gc-dump "xfn_lnkp7" (list (list 4 10 2) (list 44 9 7 10) (list 1 7 9))))
     (list "link-pos-xmm-own-slot" t (xav-pol-link-gc-dump "xfn_lnkp8" (list (list 3 5 -16 7) (list 95 0 5 -16))))))
 
+;; Positive cases for raw-pointer vector software helpers (`rt_fma_soft_v2f64`, `rt_fma_soft_v4f32`, `rt_f16_narrow_v`,
+;; `rt_f16_widen_v`) and exact boxed FMA/FP16 arities (`rt_b_f32_to_f16_bits`, `rt_b_f16_bits_to_f32`).
+(def- xav-pol-pos-vscr-cases () -> list
+  (list
+    (list "vscr-pos-fma-v2f64" t
+      (xav-pol-dump "xfn_vscrp1" 0
+        (list (list 0 "xfn_vscrp1") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
+              (list 14 7 5 -64) (list 98 7 0 0) (list 98 7 16 0) (list 98 7 32 0) (list 9 "rt_fma_soft_v2f64")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    (list "vscr-pos-fma-v4f32" t
+      (xav-pol-dump "xfn_vscrp2" 0
+        (list (list 0 "xfn_vscrp2") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
+              (list 14 7 5 -64) (list 98 7 0 0) (list 98 7 16 0) (list 98 7 32 0) (list 9 "rt_fma_soft_v4f32")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    (list "vscr-pos-f16-narrow" t
+      (xav-pol-dump "xfn_vscrp3" 0
+        (list (list 0 "xfn_vscrp3") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 48)
+              (list 14 7 5 -48) (list 98 7 0 0) (list 98 7 16 0) (list 9 "rt_f16_narrow_v")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    (list "vscr-pos-f16-widen-01" t
+      (xav-pol-dump "xfn_vscrp4" 0
+        (list (list 0 "xfn_vscrp4") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
+              (list 14 7 5 -32) (list 98 7 0 0) (list 163 6 6) (list 9 "rt_f16_widen_v")
+              (list 14 7 5 -32) (list 98 7 0 0) (list 4 8 1) (list 1 6 8) (list 9 "rt_f16_widen_v")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    (list "vscr-pos-rsp-base-fma" t
+      (xav-pol-dump "xfn_vscrp5" 0
+        (list (list 0 "xfn_vscrp5") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 48)
+              (list 14 7 4 0) (list 98 7 0 0) (list 98 7 16 0) (list 98 7 32 0) (list 9 "rt_fma_soft_v2f64")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21))))
+    (list "vscr-pos-f32-to-f16-dead-rsi" t
+      (xav-pol-dump "xfn_vscrp6" 0
+        (list (list 0 "xfn_vscrp6") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 7) (list 14 6 5 -16) (list 9 "rt_b_f32_to_f16_bits")
+              (list 1 4 5) (list 19 5) (list 21))))))
+
+;; Negative cases for raw-pointer vector helpers (forged ptr, retaddr/GC/soffs/rsp overlap, uninit/fx output, OOB/TC
+;; half selector, unframed CFI taint), returning pseudo-trap `rt_err_i64_msg`, and 3-arg `rt_b_f64_fma`/`rt_b_f32_fma`.
+(def- xav-pol-neg-vscr-cases () -> list
+  (list
+    (list "vscr-neg-fma-forged-int" t
+      (xav-pol-dump "xfn_vscrn1" 0
+        (list (list 0 "xfn_vscrn1") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 4096) (list 9 "rt_fma_soft_v2f64") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "is not a known-offset frame pointer for rt_fma_soft_v2f64")
+    (list "vscr-neg-fma-retaddr" t
+      (xav-pol-dump "xfn_vscrn2" 0
+        (list (list 0 "xfn_vscrn2") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 14 7 5 8) (list 9 "rt_fma_soft_v4f32") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "overlaps protected frame header for rt_fma_soft_v4f32")
+    (list "vscr-neg-f16n-tc" t
+      (xav-pol-dump "xfn_vscrn3" 0
+        (list (list 0 "xfn_vscrn3") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 70 7 0) (list 9 "rt_f16_narrow_v") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "thread-context pointer passed in rdi to rt_f16_narrow_v")
+    (list "vscr-neg-f16w-half-oob" t
+      (xav-pol-dump "xfn_vscrn4" 0
+        (list (list 0 "xfn_vscrn4") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
+              (list 14 7 5 -32) (list 98 7 0 0) (list 4 6 2) (list 9 "rt_f16_widen_v")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
+    (list "vscr-neg-f16w-half-neg" t
+      (xav-pol-dump "xfn_vscrn5" 0
+        (list (list 0 "xfn_vscrn5") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
+              (list 14 7 5 -32) (list 98 7 0 0) (list 4 6 -1) (list 9 "rt_f16_widen_v")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
+    (list "vscr-neg-f16w-half-tc" t
+      (xav-pol-dump "xfn_vscrn6" 0
+        (list (list 0 "xfn_vscrn6") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
+              (list 14 7 5 -32) (list 98 7 0 0) (list 70 6 0) (list 9 "rt_f16_widen_v")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "rt_f16_widen_v half selector in rsi is not proven in {0, 1}")
+    (list "vscr-neg-fma-below-rsp" t
+      (xav-pol-dump "xfn_vscrn7" 0
+        (list (list 0 "xfn_vscrn7") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 32)
+              (list 14 7 5 -64) (list 9 "rt_fma_soft_v2f64") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "below allocated stack rsp for rt_fma_soft_v2f64")
+    (list "vscr-neg-fma-gc-overlap" t
+      (xav-pol-dump "xfn_vscrn8" 1
+        (list (list 0 "xfn_vscrn8") (list 18 5) (list 1 5 4) (list 20 1) (list 20 7) (list 12 4 48)
+              (list 14 7 5 -56) (list 98 7 0 0) (list 9 "rt_fma_soft_v2f64")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "overlaps GC-root slots for rt_fma_soft_v2f64")
+    (list "vscr-neg-fma-soffs-overlap" t
+      (xav-pol-dump "xfn_vscrn9" 0
+        (list (list 0 "xfn_vscrn9") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 56)
+              (list 3 5 -16 3) (list 14 7 5 -56) (list 98 7 0 0) (list 9 "rt_fma_soft_v2f64")
+              (list 2 3 5 -16) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "overlaps saved callee-saved register slot for rt_fma_soft_v2f64")
+    (list "vscr-neg-fma-uninit-out" t
+      (xav-pol-dump "xfn_vscrn10" 0
+        (list (list 0 "xfn_vscrn10") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
+              (list 14 7 5 -64) (list 9 "rt_fma_soft_v2f64") (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "is not pre-initialized raw scratch for rt_fma_soft_v2f64")
+    (list "vscr-neg-fma-fx-out" t
+      (xav-pol-dump "xfn_vscrn11" 0
+        (list (list 0 "xfn_vscrn11") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
+              (list 142 5 -64 8) (list 142 5 -56 8) (list 14 7 5 -64) (list 9 "rt_fma_soft_v2f64")
+              (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "is not pre-initialized raw scratch for rt_fma_soft_v2f64")
+    (list "vscr-neg-fma-cfi-reload" t
+      (xav-pol-dump "xfn_vscrn12" 0
+        (list (list 0 "xfn_vscrn12") (list 18 5) (list 1 5 4) (list 20 0) (list 12 4 64)
+              (list 14 7 5 -64) (list 98 7 0 0) (list 98 7 16 0) (list 98 7 32 0) (list 9 "rt_fma_soft_v2f64")
+              (list 2 10 5 -64) (list 14 11 10 -4) (list 13 11 7) (list 5 "ne" "rt_err_notfn")
+              (list 2 11 10 4) (list 59 11) (list 4 0 7) (list 1 4 5) (list 19 5) (list 21)))
+      "unverified call-r target r11")
+    (list "vscr-neg-err-i64-msg" t
+      (xav-pol-dump "xfn_vscrn13" 0
+        (list (list 0 "xfn_vscrn13") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 0) (list 9 "rt_err_i64_msg") (list 70 11 0) (list 4 0 999999999)
+              (list 3 11 328 0) (list 1 4 5) (list 19 5) (list 21)))
+      "non-user-callable runtime routine: rt_err_i64_msg")
+    (list "vscr-neg-f64-fma-rdx-tc" t
+      (xav-pol-dump "xfn_vscrn14" 0
+        (list (list 0 "xfn_vscrn14") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 7) (list 4 6 7) (list 70 2 0) (list 9 "rt_b_f64_fma")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "thread-context pointer passed in rdx to rt_b_f64_fma")
+    (list "vscr-neg-f32-fma-rdx-fp" t
+      (xav-pol-dump "xfn_vscrn15" 0
+        (list (list 0 "xfn_vscrn15") (list 18 5) (list 1 5 4) (list 20 0)
+              (list 4 7 7) (list 4 6 7) (list 14 2 5 -16) (list 9 "rt_b_f32_fma")
+              (list 1 4 5) (list 19 5) (list 21)))
+      "frame pointer passed in rdx to rt_b_f32_fma")))
+
 ;; Execute the complete Phase V1/V2 MIR soundness policy self-test suite (rslots/ubnd units, positives, negatives and
 ;; the 160-seed adversarial fuzzer). Positive ACR cases use public entries; negative ACR cases use internal entries.
 (def xav-run-v1-policy-tests ((rt-a list))
@@ -2800,7 +2927,9 @@
                           (append (xav-pol-pos-s1-cases)
                             (append (xav-pol-pos-jtbl-copy-cases)
                               (append (xav-pol-pos-isr-cases)
-                                (append (append (xav-pol-pos-tsv-all) (xav-pol-pos-fp3-cases)) (append (xav-pol-pos-bsx-cases) (xav-pol-pos-link-cases)))))))))))))
+                                (append (append (xav-pol-pos-tsv-all) (xav-pol-pos-fp3-cases))
+                                  (append (append (xav-pol-pos-bsx-cases) (xav-pol-pos-link-cases))
+                                    (append (xav-pol-pos-vscr-cases) (xav-pol-pos-vscr-ext-cases))))))))))))))
         (negs (xav-pol-acr-neg (xav-pol-acr-internal)
                 (append (xav-pol-neg-jtbl-cases)
                   (append (xav-pol-neg-call-cases)
@@ -2815,17 +2944,23 @@
                                     (append (xav-pol-neg-s1-r2-cases)
                                       (append (xav-pol-neg-isr-cases)
                                         (append (append (xav-pol-neg-tsv-all) (xav-pol-neg-fp3-cases))
-                                          (append (xav-pol-neg-bsx-cases) (append (append (xav-pol-neg-link-cases-a) (xav-pol-neg-link-cases-b)) (xav-pol-neg-link-adr-cases)))))))))))))))))))
+                                          (append (xav-pol-neg-bsx-cases)
+                                            (append (append (xav-pol-neg-link-cases-a) (xav-pol-neg-link-cases-b))
+                                              (append (xav-pol-neg-link-adr-cases)
+                                                (append (xav-pol-neg-vscr-cases) (xav-pol-neg-vscr-ext-cases)))))))))))))))))))))
     (bind (oku erru) (xav-run-rslots-ubnd-unit-tests rt-a)
       (if (null oku)
         (values nil 0 0 erru)
-        (bind (okp np errp) (xav-run-pol-pos-loop poss rt-a rt-b 0)
-          (if (null okp)
-            (values nil 0 0 errp)
-            (bind (okn nn errn) (xav-run-pol-neg-loop negs rt-a rt-b 0)
-              (if (null okn)
-                (values nil np nn errn)
-                (bind (okf nf errf) (xav-pol-fuzz-loop 0 20261206 rt-a rt-b)
-                  (if (null okf)
-                    (values nil np (fx+ nn nf) errf)
-                    (values t np (fx+ nn nf) nil)))))))))))
+        (bind (okv errv) (xav-run-vscr-unit-tests)
+          (if (null okv)
+            (values nil 0 0 errv)
+            (bind (okp np errp) (xav-run-pol-pos-loop poss rt-a rt-b 0)
+              (if (null okp)
+                (values nil 0 0 errp)
+                (bind (okn nn errn) (xav-run-pol-neg-loop negs rt-a rt-b 0)
+                  (if (null okn)
+                    (values nil np nn errn)
+                    (bind (okf nf errf) (xav-pol-fuzz-loop 0 20261206 rt-a rt-b)
+                      (if (null okf)
+                        (values nil np (fx+ nn nf) errf)
+                        (values t np (fx+ nn nf) nil)))))))))))))
