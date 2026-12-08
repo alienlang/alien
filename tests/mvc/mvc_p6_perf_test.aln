@@ -3,7 +3,8 @@
 ;;; Reader ReadCache MVCC invalidation on write/update/delete, Writer strict-FIFO group commit + rollback
 ;;; isolation, RevokeWm empty-fast-path fail-closed revocation, H1 keep-alive head reuse & smuggling guards,
 ;;; bitmask singleton header checking, and sharded DrainCoord admission; Phase 7 adds the compact session payload,
-;;; the %-free ASCII form fast path and case-insensitive singleton header replacement.
+;;; the %-free ASCII form fast path and case-insensitive singleton header replacement; Lane D adds compiled DxPlan
+;;; reuse, plan-rendered chunking parity and the short clean-label HTML text escape fast path.
 (import result :as res)
 (import acr_net :as net)
 (import db.store :as db)
@@ -186,6 +187,75 @@
       (chk "flat-for-no-capture" (equal cap-for "<div><p>outer</p><p>a</p><p>inner</p><p>b</p><p>inner</p><p>outer</p></div>"))
       (chk "flat-when14-true" (equal w14-on "<div><p>ok</p><p>y3</p><p>y5</p><p>y7</p><p>y9</p><p>y11</p><p>y13</p></div>"))
       (chk "flat-when14-false" (equal w14-off "<div><p>n2</p><p>n4</p><p>n6</p><p>n8</p><p>n10</p><p>n12</p><p>n14</p></div>")))))
+
+;; Escape s after a non-empty prefix with the public SWAR text escaper (prefix kept, so the result is appended).
+(def- lane-d-esc ((s str)) -> str (strbuf-to-str (html/strbuf-push-html-text! (strbuf-push-str! (strbuf-new 8) "<") s)))
+
+;; Byte alphabet for the short-string escape sweep: specials, "#", C0, DEL, high bytes and plain ASCII.
+(def- lane-d-alpha () -> (list i64) (list 0 9 31 32 34 35 38 39 60 62 97 127 128 255))
+
+;; Check every string pfx + b (b in xs) and, while depth > 1, its extensions against the reference escaper.
+(def- lane-d-sweep ((pfx str) (xs (list i64)) (depth i64)) -> bool
+  (if (null xs) t
+    (let ((s (cat pfx (bytes-byte (car xs)))))
+      (and (equal (lane-d-esc s) (cat "<" (ref-esc-text s)))
+           (or (fx<= depth 1) (lane-d-sweep s (lane-d-alpha) (fx- depth 1)))
+           (lane-d-sweep pfx (cdr xs) depth)))))
+
+;; Check one byte b at every position p of every clean 4..6 byte label against the reference escaper.
+(def- lane-d-place ((n i64) (p i64) (xs (list i64))) -> bool
+  (cond
+    ((fx> n 6) t)
+    ((fx>= p n) (lane-d-place (fx+ n 1) 0 (lane-d-alpha)))
+    ((null xs) (lane-d-place n (fx+ p 1) (lane-d-alpha)))
+    (t (let ((s (cat (sub "abcdef" 0 p) (bytes-byte (car xs)) (sub "uvwxyz" 0 (fx- (fx- n p) 1)))))
+         (and (equal (lane-d-esc s) (cat "<" (ref-esc-text s))) (lane-d-place n p (cdr xs)))))))
+
+;; Lane D: the short clean-label escape fast path is byte-identical on every 1..3 byte string over the sweep
+;; alphabet and every single-byte placement in 4..6 byte labels; a compiled DxPlan reused across calls renders
+;; exactly like html-dx-render-flat (malformed plans seal the empty document); and a plan-rendered page keeps one
+;; chunk under the direct chunk size while a 40 KiB page splits with exact rejoin parity.
+(def- test-lane-d-plans-chunks-escape () -> bool
+  (let* ((div-c (html/html-prog-char (html/html-prog-tag-code 'div)))
+         (ul-c (html/html-prog-char (html/html-prog-tag-code 'ul)))
+         (li-c (html/html-prog-char (html/html-prog-tag-code 'li)))
+         (h0 (html/html-prog-char 0))
+         (p1 (cat "o" div-c "t" h0 "i" "c"))
+         (p2 (cat "o" ul-c "[" h0 "o" li-c "t" h0 "c" "]" "c"))
+         (plan1 (html/html-dx-compile-flat p1))
+         (plan2 (html/html-dx-compile-flat p2))
+         (bad (html/html-dx-compile-flat (cat "o" div-c "q")))
+         (r1a (html/safehtml-bytes (html/html-dx-exec-compiled plan1 (list "a<b") (list 7) nil 256)))
+         (r1b (html/safehtml-bytes (html/html-dx-exec-compiled plan1 (list "x&y") (list -3) nil 256)))
+         (r2a (html/safehtml-bytes (html/html-dx-exec-compiled plan2 (list "a" "b>" "c") (list 3) nil 256)))
+         (r2b (html/safehtml-bytes (html/html-dx-exec-compiled plan2 nil (list 0) nil 256)))
+         (big2 (cb-text 2000))
+         (big40 (cb-text 40000))
+         (d2 (html/html-dx-exec-compiled (html/html-dx-compile-flat (cat "o" div-c "t" h0 "c")) (list big2) nil nil 4096))
+         (d40 (html/html-dx-render-flat (cat "o" div-c "t" h0 "t" h0 "c") (list big40 big40) nil nil 4096))
+         (b40 (html/safehtml-bytes d40)))
+    (and
+      (chk "lane-d-short-sweep" (lane-d-sweep "" (lane-d-alpha) 3))
+      (chk "lane-d-short-place" (lane-d-place 4 0 (lane-d-alpha)))
+      (chk "lane-d-short-clean" (equal (lane-d-esc "Alice") "<Alice"))
+      (chk "lane-d-plan-reuse-a" (equal r1a "<div>a&lt;b7</div>"))
+      (chk "lane-d-plan-reuse-b" (equal r1b "<div>x&amp;y-3</div>"))
+      (chk "lane-d-plan-parity" (equal r1a (html/safehtml-bytes (html/html-dx-render-flat p1 (list "a<b") (list 7) nil 256))))
+      (chk "lane-d-plan-repeat" (equal r2a "<ul><li>a</li><li>b&gt;</li><li>c</li></ul>"))
+      (chk "lane-d-plan-repeat-empty" (equal r2b "<ul></ul>"))
+      (chk "lane-d-plan-malformed" (equal (html/safehtml-bytes (html/html-dx-exec-compiled bad (list "x") nil nil 256)) ""))
+      (chk "lane-d-chunk-2k-one" (and (fx= (len (html/safehtml-chunks-list d2)) 1)
+                                      (equal (html/safehtml-bytes d2) (cat "<div>" big2 "</div>"))))
+      (chk "lane-d-chunk-40k-split" (and (fx>= (len (html/safehtml-chunks-list d40)) 2)
+                                         (fx= (html/safehtml-byte-len d40) (len b40))
+                                         (equal (bytes-concat (html/safehtml-chunks-list d40)) b40)
+                                         (equal b40 (cat "<div>" big40 big40 "</div>")))))))
+
+;; n bytes of clean filler text for chunking checks.
+(def- cb-text ((n i64)) -> str (strbuf-to-str (cb-fill (strbuf-new n) n)))
+
+;; Append n copies of "x" to sb.
+(def- cb-fill ((sb !strbuf) (n i64)) -> !strbuf (if (fx<= n 0) sb (cb-fill (strbuf-push-byte! sb 120) (fx- n 1))))
 
 ;; Verify ReadCache key collision resistance, tx-id invalidation, and entry/byte bounds.
 (def- test-read-cache-pure () -> bool
@@ -851,6 +921,7 @@
   (and
     (test-swar-escaping)
     (test-flat-view-and-chunks)
+    (test-lane-d-plans-chunks-escape)
     (test-read-cache-pure)
     (test-h1-reuse-and-headers)
     (test-repo-cache-group-revoke)
