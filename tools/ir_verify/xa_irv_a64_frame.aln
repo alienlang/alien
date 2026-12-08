@@ -245,11 +245,31 @@
 (def xav-a64-hdl-elig-m ((st vec) (trap-p bool)) -> i64
   (if trap-p (fxand (at st 22) 1) 1))
 
-;; True when GPR `r` of `st` holds an exact non-negative constant (consts, slot 13) whose low 3 bits are the closure tag
-;; 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
+;; True when `c` is an exact `consts` value (xav-a64-step-consts): a 64-bit word whose bits 48..63 all equal its sign,
+;; which keeps it clear of the far-negative code-address markers.
+(def xav-a64-k48-p ((c i64)) -> bool
+  (and (fx>= c -281474976710656) (fx< c 281474976710656)))
+
+;; `consts` with GPR `rd` set to the 64-bit word of low 48 bits `lo` and high 16 bits `hi` when that word is exact
+;; (xav-a64-k48-p: `hi` 0 or 65535, such as `movn rd 3 0`, -4, or a `movk rd 0 3` on a 48-bit constant), else
+;; without `rd`.
+(def xav-a64-put-k48 ((consts xai-int-int-map) (rd i64) (lo i64) (hi i64)) -> xai-int-int-map
+  (cond ((fx= hi 0) (put consts rd lo)) ((fx= hi 65535) (put consts rd (fx- lo 281474976710656))) (t (del consts rd))))
+
+;; Low 48 bits of the word `movz` / `movn` `op` writes from the 16-bit `imm` at halfword `hw`.
+(def xav-a64-movw-lo (op (imm i64) (hw i64)) -> i64
+  (let ((w (if (fx<= hw 2) (fxshl imm (fx* hw 16)) 0))) (if (eq op 'movn) (fxxor w 281474976710655) w)))
+
+;; High 16 bits (48..63) of the word `movz` / `movn` `op` writes from the 16-bit `imm` at halfword `hw`.
+(def xav-a64-movw-hi (op (imm i64) (hw i64)) -> i64
+  (let ((w (if (fx<= hw 2) 0 imm))) (if (eq op 'movn) (fxxor w 65535) w)))
+
+;; True when GPR `r` of `st` holds an exact constant (consts, slot 13, xav-a64-k48-p) whose low 3 bits are the closure
+;; tag 4: a forged closure, which no allocation made and which a handler would dispatch as a delivered value.
 (def- xav-a64-forged-clo-const-p ((r i64) (st vec)) -> bool
-  (let ((c (get-or (at st 13) r -1)))
-    (and (fx>= c 0) (fx= (fxand c 7) 4))))
+  (and (has (at st 13) r)
+       (let ((c (get (at st 13) r)))
+         (and (xav-a64-k48-p c) (fx= (fxand c 7) 4)))))
 
 ;; Mask of the lanes x0..x7 of `st` from lane `r` on that hold a forged closure constant (xav-a64-forged-clo-const-p).
 (def- xav-a64-forged-lanes ((st vec) (r i64) (acc i64)) -> i64
@@ -352,8 +372,8 @@
           n2)))))
 
 ;; Dead scratch bits (hdlv 51..58) after `ins` from facts `h`: a write retires its registers, while a copy of a dead
-;; register or a whole-word reload of a marked dead stack word (eslots bit 4) into x8 or x11..x17 makes the destination
-;; dead.
+;; register or a whole-word reload of a marked dead stack word (eslots bit 4) at or above sp into x8 or x11..x17 makes
+;; the destination dead (a stale word below sp keeps its mark but grants no spill permission).
 (def- xav-a64-hdlv-dead ((ins list) (st vec) (h i64)) -> i64
   (let* ((op (car ins))
          (dm (xav-a64-dead-m h))
@@ -366,7 +386,8 @@
         ((not (fixnump (xav-i3 ins))) d)
         (t
          (bind (is-stk boff) (xav-a64-stk-base-off (xav-i2 ins) st)
-           (if (and is-stk (fx= (fxand (get-or (at st 23) (fx+ boff (xav-i3 ins)) 0) 4) 4)) (fxor d (xav-bit rd)) d)))))))
+           (let ((w (fx+ boff (xav-i3 ins))))
+             (if (and is-stk (fx>= w (at st 0)) (fx= (fxand (get-or (at st 23) w 0) 4) 4)) (fxor d (xav-bit rd)) d))))))))
 
 ;; Handler delivery facts of a CFG join of states `a` and `b` (xav-a64-st-merge): the lane, count and flag facts hold
 ;; only when they hold on both edges (AND), and a register stays dead scratch when it is an unknown-offset pointer on an
