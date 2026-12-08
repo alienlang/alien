@@ -1431,53 +1431,52 @@ def xa_vlin_sv_try_slice(v, sub, n, lo, hi, st):
 def xa_vlin_sv_try_call_rt(rt_name, vnames, st):
     if (al_truthy(xa_vlin_sv_notc_p(st)) or (vnames is None)):
         return None
-    else:
-        if (al_equal(rt_name, "rt_b_vecx_append") and al_num_eq(xa_list_len(vnames), 2)):
-            va = nth(0, vnames)
-            vb = nth(1, vnames)
-            sa = xa_vlin_sv_get_vs(va, st)
-            sb = xa_vlin_sv_get_vs(vb, st)
-            if (pairp(sa) and
-                pairp(sb) and
-                al_num_eq(head(sa), head(sb)) and
-                (al_wrap((tail(sa) + tail(sb))) <= 12)):
-                sub = head(sa)
-                m = tail(sa)
-                n = tail(sb)
-                out = al_wrap((m + n))
-                if al_num_eq(sub, 104):
-                    return xa_vlin_sv_emit_boxed_segs(out, [[va, 0, m], [vb, 0, n]], None, st)
-                else:
-                    stride = xa_vlin_sv_subtag_stride(sub)
-                    return xa_vlin_sv_emit_packed_segs(sub, out, [[va, 11, al_wrap((m * stride))], [vb, 11, al_wrap((n * stride))]], st)
+    elif (al_equal(rt_name, "rt_b_vecx_append") and al_num_eq(xa_list_len(vnames), 2)):
+        va = nth(0, vnames)
+        vb = nth(1, vnames)
+        sa = xa_vlin_sv_get_vs(va, st)
+        sb = xa_vlin_sv_get_vs(vb, st)
+        if (pairp(sa) and
+            pairp(sb) and
+            al_num_eq(head(sa), head(sb)) and
+            (al_wrap((tail(sa) + tail(sb))) <= 12)):
+            sub = head(sa)
+            m = tail(sa)
+            n = tail(sb)
+            out = al_wrap((m + n))
+            if al_num_eq(sub, 104):
+                return xa_vlin_sv_emit_boxed_segs(out, [[va, 0, m], [vb, 0, n]], None, st)
             else:
-                return None
-        elif (al_equal(rt_name, "rt_b_vecx_sub") and al_num_eq(xa_list_len(vnames), 3)):
-            sv = xa_vlin_sv_get_vs(nth(0, vnames), st)
-            if pairp(sv):
-                return xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), xa_vlin_sv_get_ci(nth(2, vnames), st), st)
-            else:
-                return None
-        elif (al_equal(rt_name, "rt_b_vecx_take") and al_num_eq(xa_list_len(vnames), 2)):
-            sv = xa_vlin_sv_get_vs(nth(0, vnames), st)
-            if pairp(sv):
-                return xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 0, xa_vlin_sv_get_ci(nth(1, vnames), st), st)
-            else:
-                return None
-        elif (al_equal(rt_name, "rt_b_vecx_drop") and al_num_eq(xa_list_len(vnames), 2)):
-            sv = xa_vlin_sv_get_vs(nth(0, vnames), st)
-            if pairp(sv):
-                return xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), tail(sv), st)
-            else:
-                return None
-        elif (al_equal(rt_name, "rt_b_vecx_tail") and al_num_eq(xa_list_len(vnames), 1)):
-            sv = xa_vlin_sv_get_vs(nth(0, vnames), st)
-            if pairp(sv):
-                return xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 1, tail(sv), st)
-            else:
-                return None
+                stride = xa_vlin_sv_subtag_stride(sub)
+                return xa_vlin_sv_emit_packed_segs(sub, out, [[va, 11, al_wrap((m * stride))], [vb, 11, al_wrap((n * stride))]], st)
         else:
             return None
+    elif (al_equal(rt_name, "rt_b_vecx_sub") and al_num_eq(xa_list_len(vnames), 3)):
+        sv = xa_vlin_sv_get_vs(nth(0, vnames), st)
+        if pairp(sv):
+            return xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), xa_vlin_sv_get_ci(nth(2, vnames), st), st)
+        else:
+            return None
+    elif (al_equal(rt_name, "rt_b_vecx_take") and al_num_eq(xa_list_len(vnames), 2)):
+        sv = xa_vlin_sv_get_vs(nth(0, vnames), st)
+        if pairp(sv):
+            return xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 0, xa_vlin_sv_get_ci(nth(1, vnames), st), st)
+        else:
+            return None
+    elif (al_equal(rt_name, "rt_b_vecx_drop") and al_num_eq(xa_list_len(vnames), 2)):
+        sv = xa_vlin_sv_get_vs(nth(0, vnames), st)
+        if pairp(sv):
+            return xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), xa_vlin_sv_get_ci(nth(1, vnames), st), tail(sv), st)
+        else:
+            return None
+    elif (al_equal(rt_name, "rt_b_vecx_tail") and al_num_eq(xa_list_len(vnames), 1)):
+        sv = xa_vlin_sv_get_vs(nth(0, vnames), st)
+        if pairp(sv):
+            return xa_vlin_sv_try_slice(nth(0, vnames), head(sv), tail(sv), 1, tail(sv), st)
+        else:
+            return None
+    else:
+        return None
 
 # Builds a closed-world frame `'vop` for constant-length vector append/slice builtins, or nil for other builtins.
 def xa_vlin_sv_cw_frame(bn, args, argc):

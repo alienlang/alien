@@ -1149,7 +1149,7 @@
   (cond
     ((equal t1 "__het__") (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) nil subst) n))
     ((xa-gtyp-occurs-p (nth 1 t2) (list t1) subst) (cons nil subst))
-    (t (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) (xa-gtrec-bind-widen (xa-sym-widen-elem (xa-gtyp-strip-vec-tp t1)) subst) subst) n))))
+    (t (xa-gtyp-unify-loop-n rem (xa-avl-put (xa-gtyp-uv-key (nth 1 t2)) (xa-gtrec-bind-widen (xa-sym-widen-deep (xa-gtyp-strip-vec-tp t1)) subst) subst) n))))
 
 ;; `unify-loop-n` `nil`-left arm: `nil` accepts `nil`/`bool`/`list`/`(? T)`/`list`-head generic/`(u ...)` union/`(or ...)` carrying nil; fails otherwise.
 (def- xa-gtyp-unify-nil-t1 (t2 rem subst n)

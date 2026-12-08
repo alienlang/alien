@@ -3462,6 +3462,96 @@ def xav_pol_pos_s1_cases() -> list[Any]:
             ])
         ],
         [
+            "s1-pos-guarded-framed-nhr-calls-guarded-framed-nhr",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_s1p4b",
+                    0,
+                    112,
+                    None,
+                    [
+                        [0, "xfn_s1p4b"],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 1515870752],
+                        [12, 4, 24],
+                        [3, 5, -16, 12],
+                        [4, 12, 40],
+                        [9, "xfn_s1p4b_sub"],
+                        [23, 0, 12],
+                        [2, 12, 5, -16],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ],
+                [
+                    "xfn_s1p4b_sub",
+                    0,
+                    112,
+                    None,
+                    [
+                        [0, "xfn_s1p4b_sub"],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 1515870755],
+                        [12, 4, 24],
+                        [3, 5, -16, 12],
+                        [3, 5, -24, 13],
+                        [4, 12, 1],
+                        [4, 13, 2],
+                        [1, 0, 12],
+                        [23, 0, 13],
+                        [2, 12, 5, -16],
+                        [2, 13, 5, -24],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ])
+        ],
+        [
+            "s1-pos-guarded-framed-nhr-setcc-zext",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_s1p4c",
+                    0,
+                    112,
+                    None,
+                    [
+                        [0, "xfn_s1p4c"],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 1515870755],
+                        [12, 4, 24],
+                        [3, 5, -16, 12],
+                        [3, 5, -24, 13],
+                        [28, 7, 7],
+                        [140, "e", 13],
+                        [141, 13],
+                        [1, 0, 13],
+                        [2, 12, 5, -16],
+                        [2, 13, 5, -24],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ])
+        ],
+        [
             "s1-pos-ipra-clean-preserves-r8-load",
             True,
             xav_pol_fns_dump([
@@ -3702,6 +3792,75 @@ def xav_pol_neg_s1_nhr_cases() -> list[Any]:
             True,
             xav_pol_dump("xfn_s1n25", 0, [[0, "xfn_s1n25"], [18, 12], [1, 0, 12], [19, 12], [21]]),
             "R4 violation: read of unsaved/uninitialized heap reg r12"
+        ],
+        [
+            "s1-neg-nhr-setcc-leak-upper-r13",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_s1n25b",
+                    0,
+                    112,
+                    None,
+                    [
+                        [0, "xfn_s1n25b"],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 1515870755],
+                        [12, 4, 24],
+                        [3, 5, -16, 12],
+                        [3, 5, -24, 13],
+                        [28, 7, 7],
+                        [140, "e", 13],
+                        [1, 0, 13],
+                        [2, 12, 5, -16],
+                        [2, 13, 5, -24],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]),
+            "R4 violation: read of unsaved/uninitialized heap reg r13"
+        ],
+        [
+            "s1-neg-nhr-setcc-cross-label-zext",
+            True,
+            xav_pol_fns_dump([
+                [
+                    "xfn_s1n25c",
+                    0,
+                    112,
+                    None,
+                    [
+                        [0, "xfn_s1n25c"],
+                        [70, 11, 504],
+                        [22, 4, 11],
+                        [5, "be", "rt_sb_stack_err"],
+                        [18, 5],
+                        [1, 5, 4],
+                        [20, 1515870755],
+                        [12, 4, 24],
+                        [3, 5, -16, 12],
+                        [3, 5, -24, 13],
+                        [28, 7, 7],
+                        [5, "e", 90],
+                        [140, "e", 13],
+                        [0, 90],
+                        [141, 13],
+                        [1, 0, 13],
+                        [2, 12, 5, -16],
+                        [2, 13, 5, -24],
+                        [1, 4, 5],
+                        [19, 5],
+                        [21]
+                    ]
+                ]
+            ]),
+            "R4 violation: read of unsaved/uninitialized heap reg r13"
         ],
         [
             "s1-neg-nhr-branch-skipped-restore",

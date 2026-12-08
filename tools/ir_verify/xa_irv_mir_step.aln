@@ -233,7 +233,19 @@
 ;; Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
 ;; in its own save instruction (framed `[rbp-k]` store or compact `push`) or after it has been both saved and
 ;; written (`dirty == 1`), blocking dead-block push/pop and unsaved/pre-init `r12`/`r13` observation.
-(def- xav-amir-nhr-read-err ((ins list) (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (rt-tbls list)
+(def- xav-amir-nhr-read-ok-p ((ins list) prev-ins (op i64) (r i64) (framed bool) (rbp-saved bool) (meta-ngc i64)
+                              (flags i64) (fpm xai-fp-map) soffs (is-uncounted-cs-save bool)) -> bool
+  (or (and is-uncounted-cs-save (fx= (xav-i3 ins) r))
+      (and (fx= op 18) (fx= (xav-i1 ins) r)
+           (xav-amir-compact-push-cs-p r framed rbp-saved meta-ngc flags fpm soffs t))
+      (and (fx= op 140) (fx= (xav-i2 ins) r) (xav-amir-nhr-saved-p fpm r))
+      (and (xav-amir-setcc-zext-p ins prev-ins) (fx= (xav-i1 ins) r) (xav-amir-nhr-saved-p fpm r))
+      (and (xav-amir-nhr-saved-p fpm r) (xav-amir-nhr-reg-dirty-p fpm r) (not (xav-amir-nhr-reg-partial-p fpm r)))))
+
+;; Path-sensitive read guard for `r12`/`r13` inside `mir-nhr` functions: reading `r12` or `r13` is allowed ONLY
+;; in its own save instruction, a saved `setcc` (`op 140`, writes bits 0..7 from flags) or its immediately following
+;; same-block `movzx-rb` (`op 141`), or after it has been both saved and fully 64-bit written (`dirty == 1, partial == 0`).
+(def- xav-amir-nhr-read-err ((ins list) prev-ins (st xai-amir-st) (fn-name str) (idx i64) meta-ngc (rt-tbls list)
                              (rmask i64) (is-uncounted-cs-save bool)) -> str
   (if (fx= (fxand rmask 12288) 0)
     ""
@@ -247,15 +259,9 @@
                (fpm (at st 10))
                (soffs (at st 7))
                (bad12 (and (not (fx= (fxand rmask 4096) 0))
-                           (not (and is-uncounted-cs-save (fx= (xav-i3 ins) 12)))
-                           (not (and (fx= op 18) (fx= (xav-i1 ins) 12)
-                                     (xav-amir-compact-push-cs-p 12 framed rbp-saved meta-ngc flags fpm soffs t)))
-                           (not (and (xav-amir-nhr-saved-p fpm 12) (xav-amir-nhr-reg-dirty-p fpm 12)))))
+                           (not (xav-amir-nhr-read-ok-p ins prev-ins op 12 framed rbp-saved meta-ngc flags fpm soffs is-uncounted-cs-save))))
                (bad13 (and (not (fx= (fxand rmask 8192) 0))
-                           (not (and is-uncounted-cs-save (fx= (xav-i3 ins) 13)))
-                           (not (and (fx= op 18) (fx= (xav-i1 ins) 13)
-                                     (xav-amir-compact-push-cs-p 13 framed rbp-saved meta-ngc flags fpm soffs t)))
-                           (not (and (xav-amir-nhr-saved-p fpm 13) (xav-amir-nhr-reg-dirty-p fpm 13))))))
+                           (not (xav-amir-nhr-read-ok-p ins prev-ins op 13 framed rbp-saved meta-ngc flags fpm soffs is-uncounted-cs-save)))))
           (cond
             (bad12 (cat fn-name "@" (str idx) ": R4 violation: read of unsaved/uninitialized heap reg r12 in no-heap-regs function"))
             (bad13 (cat fn-name "@" (str idx) ": R4 violation: read of unsaved/uninitialized heap reg r13 in no-heap-regs function"))
@@ -283,7 +289,7 @@
                                  (fx= op 71) (fx= op 79) (fx= op 92) (fx= op 150))))
                  ""
                  (xav-amir-step-regs-err ins prev-ins st l2b mkind base disp width be)))
-         (nhr-rerr (if (equal rerr "") (xav-amir-nhr-read-err ins st fn-name idx meta-ngc rt-tbls rmask is-uncounted-cs-save) "")))
+         (nhr-rerr (if (equal rerr "") (xav-amir-nhr-read-err ins prev-ins st fn-name idx meta-ngc rt-tbls rmask is-uncounted-cs-save) "")))
     (cond
       ((not (equal rerr ""))
        (values nil st (cat fn-name "@" (str idx) ": " rerr)))
@@ -349,13 +355,19 @@
          (r13-pop (and is-cp-pop (fx= (xav-i1 ins) 13)))
          (r12-rm (and (fx= rm-dst 12) (let ((o (at soffs 1))) (and (not (fx= o 0)) (fx= rm-off o)))))
          (r13-rm (and (fx= rm-dst 13) (let ((o (at soffs 2))) (and (not (fx= o 0)) (fx= rm-off o)))))
-         (c2 (cond (r12-pop (fxand c1 (fxxor 5 -1)))
-                   (r12-rm (fxand c1 (fxxor 4 -1)))
-                   ((and w12 (not (fx= (fxand c1 1) 0))) (fxor c1 4))
+         (c2 (cond (r12-pop (fxand c1 (fxxor 21 -1)))
+                   (r12-rm (fxand c1 (fxxor 20 -1)))
+                   ((and w12 (not (fx= (fxand c1 1) 0)))
+                    (if (and (fx= op 140) (or (fx= (fxand c1 4) 0) (not (fx= (fxand c1 16) 0))))
+                      (fxor c1 20)
+                      (fxand (fxor c1 4) (fxxor 16 -1))))
                    (t c1))))
-    (cond (r13-pop (fxand c2 (fxxor 10 -1)))
-          (r13-rm (fxand c2 (fxxor 8 -1)))
-          ((and w13 (not (fx= (fxand c2 2) 0))) (fxor c2 8))
+    (cond (r13-pop (fxand c2 (fxxor 42 -1)))
+          (r13-rm (fxand c2 (fxxor 40 -1)))
+          ((and w13 (not (fx= (fxand c2 2) 0)))
+           (if (and (fx= op 140) (or (fx= (fxand c2 8) 0) (not (fx= (fxand c2 32) 0))))
+             (fxor c2 40)
+             (fxand (fxor c2 8) (fxxor 32 -1))))
           (t c2))))
 
 ;; Third stage of xav-amir-step-inst: rejects writes to unsaved callee-saved registers, then computes the dirty bits,

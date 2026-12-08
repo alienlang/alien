@@ -2724,7 +2724,7 @@
     (t nil)))
 
 ;; True when `from-b -> tid` is the unique non-backedge entry into natural loop header `tid`.
-(def- xa-air-opt-l-dp-loop-entry-p (from-b tid preds-m idom)
+(def xa-air-opt-l-dp-loop-entry-p (from-b tid preds-m idom)
   (let ((ps (get preds-m tid)))
     (and (pairp ps) (not (xa-air-v-dom-p tid from-b idom))
          (xa-air-opt-l-dp-all-entry-or-be-p ps from-b tid idom))))
