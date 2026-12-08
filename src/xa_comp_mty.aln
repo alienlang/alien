@@ -1089,24 +1089,29 @@
 ;; Joins a list of types into one `(type . dyn)`; an empty list yields `dflt`. The gradual join stands only when it
 ;; keeps every candidate's precision; a lossy one (`xa-mty-join-lossy-p`) gives way to the closed union of the
 ;; candidates, so a later pattern, field read or call still sees each member (a tuple forging a nominal, a type
-;; parameter, an erased newtype, a field type) instead of an `any` it would admit.
+;; parameter, an erased newtype, a field type) instead of an `any` it would admit. When some candidate is already `any`,
+;; the full gradual fold runs without early bailout so a negative-obligation candidate still keeps its obligation.
 (def xa-mty-join-raw (ts dflt dyn)
   (cond
     ((null ts) (cons dflt dyn))
     ((null (cdr ts)) (cons (car ts) dyn))
-    (t (let ((r (xa-mty-join-fold ts dyn)))
+    ((xa-mty-any-cand-p ts (car dyn)) (xa-mty-join-fold ts dyn nil))
+    (t (let ((r (xa-mty-join-fold ts dyn t)))
          (if (xa-mty-join-lossy-p (car r) ts (car (cdr r))) (cons (xa-gtyp-mk-or ts) dyn) r)))))
 
-;; Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`. A loose partial join
-;; (`xa-mty-loose-p`) with candidates left gives `any`, so the caller keeps their closed union: a later step can drop
-;; the mark that made it loose (an inferred `(vec T 2)` joined with `(vec T 3)` or `(vec T)` is a plain `(vec T)`).
-(def xa-mty-join-fold (ts dyn)
+;; Gradual join (`xa-gtyp-join2`) of two or more candidates, left to right; returns `(type . dyn)`. When `bail-p` holds
+;; (no input candidate is `any`), an `any` or loose partial join (`xa-mty-loose-p`) with candidates left gives `any`, so
+;; the caller keeps their closed union: a later step can drop the loose mark (an inferred `(vec T 2)` joined with
+;; `(vec T 3)` or `(vec T)` is a plain `(vec T)`) or wash `any` into a negative-obligation candidate
+;; (`xa-gtyp-join-any-claim`).
+(def xa-mty-join-fold (ts dyn bail-p)
   (if (null (cdr ts))
     (cons (car ts) dyn)
     (let ((r (xa-gtyp-join2 (car ts) (nth 1 ts) dyn)))
-      (if (and (pairp (cdr (cdr ts))) (xa-mty-loose-p (car r) (car (cdr r))))
+      (if (and bail-p (pairp (cdr (cdr ts)))
+               (or (null (car r)) (xa-mty-loose-p (car r) (car (cdr r)))))
         (cons nil (cdr r))
-        (xa-mty-join-fold (cons (car r) (cdr (cdr ts))) (cdr r))))))
+        (xa-mty-join-fold (cons (car r) (cdr (cdr ts))) (cdr r) bail-p)))))
 
 ;; True when the gradual join `r` of candidates `ts`, none of them `any`, loses precision: `r` is `any`, or is loose
 ;; (`xa-mty-loose-p`: an `any` slot or field, a bare container, an open record tail, an inferred vector index) while
