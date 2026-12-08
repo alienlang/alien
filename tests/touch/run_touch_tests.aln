@@ -43,7 +43,7 @@
         "fe" "bc_emit" "inc_compile" "aot_c11_emit" "aot_c11"
         "aot_arm64_enc" "aot_arm64_emit" "aot_arm64_mir" "aot_arm64_opt" "aot_arm64_stubs" "aot_arm64"
         "aot_wasm32_enc" "aot_wasm32_opt" "aot_wasm32_eq" "aot_wasm32_link" "aot_wasm32_stubs" "aot_wasm32"
-        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2"))
+        "mvc" "verify_touch" "dev_server" "offline_sync" "bridges" "anim" "primitives" "layout_v2" "ambp_stream"))
 
 ;; Surface complete child diagnostics and normalize each gate to zero or one failure.
 (def- run ((label str) (argv (list str))) -> i64 (!io !exec)
@@ -597,6 +597,7 @@
       "tests/touch/test_ui_v1_dsl.aln"
       "tests/touch/test_touch_primitives.aln"
       "tests/touch/test_touch_layout_v2.aln"
+      "tests/touch/test_ambp_stream.aln"
       "tests/touch/test_r79_aot_const_str.aln"
       "tests/touch/test_r79_vnode_admission.aln"
       "tests/touch/test_r79_aot_str_pool.aln"
@@ -649,6 +650,7 @@
 ;; through its compile-only shim so no JDK is needed).
 (def- warning-units () -> (list (list str))
   (list (list "ext/touch/core/am_anim.c")
+        (list "ext/touch/core/am_ambp_stream.c")
         (list "ext/touch/core/am_codec.c")
         (list "ext/touch/core/am_layout.c")
         (list "ext/touch/core/am_layout_v2.c")
@@ -1055,6 +1057,39 @@
                         (progn (print-err "[FAIL] Touch layout_v2 parity mismatch") 1))))
             (+ c-ok (+ a-ok par))))))))
 
+(def- ambp-stream-alien () -> (list str)
+  (list "build/alien-run" "--no-cache" "--strict-types" "--lib-dir" "lib" "tests/touch/test_ambp_stream.aln"))
+
+(def- ambp-stream-suite ((dir str)) -> i64 (!io !exec !fs-ro)
+  (let ((cc (or (find-clang) (sh/sys-which "cc"))))
+    (if (null cc)
+      (progn
+        (print "[SKIP] Touch ambp_stream zero-VM AOT-only C11 gate: clang/cc not found")
+        (run "Pure touch ambp_stream" (ambp-stream-alien)))
+      (let* ((bin (cat dir "/test-ambp-stream-aot-only"))
+             (cpp (list cc "-std=c11" "-Wall" "-Wextra" "-Werror" "-O2"
+                        "-DALIEN_TOUCH_RELEASE" "-DALIEN_TOUCH_AOT_ONLY"
+                        "-Iext/touch/core" "-Iext/touch/ios"))
+             ;; Links am_vm.c under -DALIEN_TOUCH_AOT_ONLY (value constructors only; 0 VM verifier/interpreter)
+             ;; and deliberately omits am_reload.c to certify zero-VM AOT-only linking!
+             (srcs (list "ext/touch/core/am_runtime.c" "ext/touch/core/am_codec.c"
+                         "ext/touch/core/am_layout.c" "ext/touch/core/am_reconcile.c"
+                         "ext/touch/core/am_vm.c" "ext/touch/core/am_ambp_stream.c"
+                         "ext/touch/ios/am_ios_reconciler.c" "ext/touch/ios/AMUIKitMockRuntime.c"
+                         "tests/touch/test_ambp_stream.c"))
+             (compile (run "Compile zero-VM AOT-only iOS reconciler + am_ambp_stream"
+                           (append cpp (append srcs (list "-o" bin))))))
+        (if (not (= compile 0))
+          (+ compile (run "Pure touch ambp_stream" (ambp-stream-alien)))
+          (let* ((c-ok (run "C11 zero-VM AOT-only iOS host + am_ambp_stream" (list bin)))
+                 (a-ok (run "Pure touch ambp_stream" (ambp-stream-alien)))
+                 (a (sh/exec-cmd (append (ambp-stream-alien) (list "--parity")) ""))
+                 (b (sh/exec-cmd (list bin "--parity") ""))
+                 (par (if (and (= (at a 0) 0) (= (at b 0) 0) (equal (at a 1) (at b 1)))
+                        (progn (print "[PASS] Touch ambp_stream: Pure-Alien == C11 parity + zero-VM AOT-only link") 0)
+                        (progn (print-err "[FAIL] Touch ambp_stream parity mismatch") 1))))
+            (+ c-ok (+ a-ok par))))))))
+
 ;; Run every AlienTouch gate while retaining all diagnostics.
 (def- run-all ((root str)) -> i64 (!io !fs !fs-ro !exec)
   (let* ((wave1 (cat root "/wave1"))
@@ -1149,8 +1184,9 @@
          (f31 (run "120 Hz interruptible physics & hero animation engine (touch.anim + am_anim)"
                 (list "build/alien-run" "--no-cache" "--lib-dir" "lib" "tests/touch/test_touch_anim.aln")))
          (f32 (primitives-suite root))
-         (f33 (layout-v2-suite root)))
-    (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28))))))))))))))))))))))))))))))))))
+         (f33 (layout-v2-suite root))
+         (f34 (ambp-stream-suite root)))
+    (+ f34 (+ f33 (+ f32 (+ f31 (+ f30 (+ f29 (+ f1 (+ f2 (+ f3 (+ f4 (+ f5 (+ f6 (+ f7 (+ f8 (+ f9 (+ f10 (+ f11 (+ f12 (+ f13 (+ f14 (+ f15 (+ f16 (+ f17 (+ f18 (+ f19 (+ f20 (+ f21 (+ f22 (+ f23 (+ f24 (+ f25 (+ f26 (+ f27 f28)))))))))))))))))))))))))))))))))))
 
 ;; Echoes the inner run's stdout line by line as it arrives, collecting its distinct [SKIP] lines; returns them in order
 ;; of first appearance.
