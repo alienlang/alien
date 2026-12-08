@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 74 fns, 2 structs | 0 effectful]
+// [Alien pure view (go) | 69 fns, 2 structs | 0 effectful]
 package acr_tls_crypto
 
 // Alien semantics helpers used below
@@ -543,86 +543,6 @@ func edHashToScalar(h string) string {
 	return edReduce64Ct(h)
 }
 
-// Multiply a nonnegative decimal string by 256 and add one byte using fixnum digits.
-// local
-func decimalMulByteLoop(s string, i int64, carry int64, acc string) string {
-	if (i < 0) {
-		if (carry == 0) {
-			return acc
-		} else {
-			return alCat(alStr(carry), acc)
-		}
-	} else {
-		v := alWrap((alWrap((alWrap((alAt(s, i) - 48)) * 256)) + carry))
-		digit := alMod(v, 10)
-		return decimalMulByteLoop(
-			s,
-			alWrap((i - 1)),
-			alWrap(alDiv(v, 10)),
-			alCat(bytesByte(alWrap((48 + digit))), acc),
-		)
-	}
-}
-
-// Decode bytes to a decimal string so arbitrary integers never cross a typed boundary.
-// local
-func beToDecimalLoop(s string, i int64, v string) string {
-	if (i >= alLen(s)) {
-		return v
-	} else {
-		return beToDecimalLoop(
-			s,
-			alWrap((i + 1)),
-			decimalMulByteLoop(v, alWrap((alLen(v) - 1)), alAt(s, i), ""),
-		)
-	}
-}
-
-// Emit fixed-width bytes while carrying the exact value as a decimal string.
-// local
-func intStringToBeLoop(v string, n int64, acc []string) string {
-	if (n == 0) {
-		return bytesConcat(acc)
-	} else {
-		number := alInt(v)
-		return intStringToBeLoop(
-			alStr(alDiv(number, 256)),
-			alWrap((n - 1)),
-			alCons(bytesByte(alInt(alMod(number, 256))), acc),
-		)
-	}
-}
-
-// Count significant bits while carrying the exact value as decimal text.
-// local
-func intBitLength(v string, n int64) int64 {
-	number := alInt(v)
-	if (number == 0) {
-		return n
-	} else {
-		return intBitLength(alStr(alDiv(number, 2)), alWrap((n + 1)))
-	}
-}
-
-// Binary modular exponentiation with exact state serialized across recursive calls.
-// local
-func modPowLoop(baseStr string, expStr string, mStr string, accStr string) string {
-	base := alInt(baseStr)
-	exp := alInt(expStr)
-	m := alInt(mStr)
-	acc := alInt(accStr)
-	if (exp == 0) {
-		return accStr
-	} else {
-		return modPowLoop(
-			alStr(alMod((base * base), m)),
-			alStr(alDiv(exp, 2)),
-			mStr,
-			alStr(func() any { if (alMod(exp, 2) == 1) { return alMod((acc * base), m) }; return acc }()),
-		)
-	}
-}
-
 // Jacobian P-256 point. Decimal coordinates keep BigInts out of typed fields: each function parses the coordinates
 // it needs into local exact integers and binds the field prime p (115792...) or the group order n locally.
 type P256Point struct {
@@ -719,7 +639,7 @@ func p256MulLoop(kStr string, p P256Point, acc P256Point) P256Point {
 // local
 func p256AffineX(p P256Point) string {
 	pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
-	zi := alInt(modPowLoop(alStr(alMod(alInt(p256pointZ(p)), pp)), alStr((pp - 2)), alStr(pp), "1"))
+	zi := x509c.modPow(alMod(alInt(p256pointZ(p)), pp), (pp - 2), pp)
 	zi2 := alMod((zi * zi), pp)
 	return alStr(alMod((alInt(p256pointX(p)) * zi2), pp))
 }
@@ -730,8 +650,8 @@ func p256DecodePublic(wire string) *P256Point {
 		return nil
 	} else {
 		pp := alBigInt("115792089210356248762697446949407573530086143415290314195533631308867097853951")
-		x := alInt(beToDecimalLoop(alSub(wire, 1, 33), 0, "0"))
-		y := alInt(beToDecimalLoop(alSub(wire, 33, 65), 0, "0"))
+		x := x509c.bytesToUint(alSub(wire, 1, 33))
+		y := x509c.bytesToUint(alSub(wire, 33, 65))
 		if ((x >= pp) ||
 			(y >= pp) ||
 			(!(alMod((y * y), pp) == alMod(((((x * x) * x) - (3 * x)) + alBigInt("41058363725152142129326129780047268409114441015993725554835256314039467401291")), pp)))) {
@@ -758,7 +678,7 @@ func derPositiveInteger(s string, off int64, end int64) *struct{ Head string; Ta
 			((n > 1) && (alAt(s, start) == 0) && ((alAt(s, alWrap((start + 1))) & 128) == 0))) {
 			return nil
 		} else {
-			return alCons(alStr(alInt(beToDecimalLoop(alSub(s, start, next), 0, "0"))), next)
+			return alCons(alStr(x509c.bytesToUint(alSub(s, start, next))), next)
 		}
 	}
 }
@@ -799,8 +719,8 @@ func ecdsaP256VerifyImpl(publicKey string, msg string, signature string) bool {
 		if ((r_2 <= 0) || (r_2 >= pn) || (s <= 0) || (s >= pn)) {
 			return nil
 		} else {
-			w := alInt(modPowLoop(alStr(alMod(s, pn)), alStr((pn - 2)), alStr(pn), "1"))
-			z := alInt(beToDecimalLoop(sha256(msg), 0, "0"))
+			w := x509c.modPow(alMod(s, pn), (pn - 2), pn)
+			z := x509c.bytesToUint(sha256(msg))
 			u1 := alMod((z * w), pn)
 			u2 := alMod((r_2 * w), pn)
 			g := makeP256point(
@@ -891,7 +811,7 @@ func pssDbPrefixOk(db string, i int64, one int64) bool {
 	}
 }
 
-// Recover a fixed-width RSA encoded message after checking modulus and signature lengths up front.
+// Recover a fixed-width RSA encoded message using binary BigInt arithmetic after checking lengths up front.
 // local
 func rsaRecover(modulus string, exponent int64, signature string) *string {
 	k := alLen(modulus)
@@ -904,12 +824,19 @@ func rsaRecover(modulus string, exponent int64, signature string) *string {
 		((alAt(modulus, alWrap((k - 1))) & 1) == 0)) {
 		return nil
 	} else {
-		n := alInt(beToDecimalLoop(modulus, 0, "0"))
-		s := alInt(beToDecimalLoop(signature, 0, "0"))
+		n := x509c.bytesToUint(modulus)
+		s := x509c.bytesToUint(signature)
 		if ((s >= n) || (n == 0)) {
 			return nil
 		} else {
-			return intStringToBeLoop(modPowLoop(alStr(s), alStr(exponent), alStr(n), "1"), k, nil)
+			_ = x509c.uintToBytesBe(x509c.modPow(s, exponent, n), k)
+			if false {
+				return b
+			}
+			if false {
+				return nil
+			}
+			panic("non-exhaustive")
 		}
 	}
 }
@@ -921,7 +848,7 @@ func rsaPssSha256VerifyImpl(modulus string, exponent int64, msg string, signatur
 		return nil
 	} else {
 		emLen := alLen(em)
-		emBits := alWrap((intBitLength(beToDecimalLoop(modulus, 0, "0"), 0) - 1))
+		emBits := alWrap((alWrap((emLen * 8)) - 1))
 		unused := alWrap((alWrap((emLen * 8)) - emBits))
 		dbLen := alWrap((emLen - 33))
 		if ((dbLen <= 32) || (unused < 1) || (unused > 8) || (!(alAt(em, alWrap((emLen - 1))) == 188))) {

@@ -1442,12 +1442,13 @@ type QConn struct {
 	Rd *AlPid[QMsg]
 	Ku qtx.Qkeyup
 	KuPrevExp int64
+	KuNextRx QKeys
 	Gso qtx.Qgso
 	AppGoaway int64
 }
 
-func makeQconn(client bool, fd int64, ip string, port int64, dcid string, scid string, odcid string, cfg QuicConfig, state int64, sp0 QSpace, sp1 QSpace, sp2 QSpace, streams map[int64]Qstream, sendq []int64, newStreams []int64, flow Qflow, cc Qcong, cnt Qcnt, hs Qhs, reads []QPend, accepts []QPend, readys []QPend, endpoint *AlPid[QMsg], early []string, lastRx int64, errCode int64, errReason string, peerCode int64, localCode int64, closeReq *QPend, closeCode int64, closeReason string, closeDgram string, closeResends int64, closeDue bool, linger int64, discard int64, announced bool, born int64, rxBytes int64, txBytes int64, validated bool, pathResps int64, path qcc.Qpath, cids qcc.Qcids, rd *AlPid[QMsg], ku qtx.Qkeyup, kuPrevExp int64, gso qtx.Qgso, appGoaway int64) QConn {
-	return QConn{Client: client, Fd: fd, Ip: ip, Port: port, Dcid: dcid, Scid: scid, Odcid: odcid, Cfg: cfg, State: state, Sp0: sp0, Sp1: sp1, Sp2: sp2, Streams: streams, Sendq: sendq, NewStreams: newStreams, Flow: flow, Cc: cc, Cnt: cnt, Hs: hs, Reads: reads, Accepts: accepts, Readys: readys, Endpoint: endpoint, Early: early, LastRx: lastRx, ErrCode: errCode, ErrReason: errReason, PeerCode: peerCode, LocalCode: localCode, CloseReq: closeReq, CloseCode: closeCode, CloseReason: closeReason, CloseDgram: closeDgram, CloseResends: closeResends, CloseDue: closeDue, Linger: linger, Discard: discard, Announced: announced, Born: born, RxBytes: rxBytes, TxBytes: txBytes, Validated: validated, PathResps: pathResps, Path: path, Cids: cids, Rd: rd, Ku: ku, KuPrevExp: kuPrevExp, Gso: gso, AppGoaway: appGoaway}
+func makeQconn(client bool, fd int64, ip string, port int64, dcid string, scid string, odcid string, cfg QuicConfig, state int64, sp0 QSpace, sp1 QSpace, sp2 QSpace, streams map[int64]Qstream, sendq []int64, newStreams []int64, flow Qflow, cc Qcong, cnt Qcnt, hs Qhs, reads []QPend, accepts []QPend, readys []QPend, endpoint *AlPid[QMsg], early []string, lastRx int64, errCode int64, errReason string, peerCode int64, localCode int64, closeReq *QPend, closeCode int64, closeReason string, closeDgram string, closeResends int64, closeDue bool, linger int64, discard int64, announced bool, born int64, rxBytes int64, txBytes int64, validated bool, pathResps int64, path qcc.Qpath, cids qcc.Qcids, rd *AlPid[QMsg], ku qtx.Qkeyup, kuPrevExp int64, kuNextRx QKeys, gso qtx.Qgso, appGoaway int64) QConn {
+	return QConn{Client: client, Fd: fd, Ip: ip, Port: port, Dcid: dcid, Scid: scid, Odcid: odcid, Cfg: cfg, State: state, Sp0: sp0, Sp1: sp1, Sp2: sp2, Streams: streams, Sendq: sendq, NewStreams: newStreams, Flow: flow, Cc: cc, Cnt: cnt, Hs: hs, Reads: reads, Accepts: accepts, Readys: readys, Endpoint: endpoint, Early: early, LastRx: lastRx, ErrCode: errCode, ErrReason: errReason, PeerCode: peerCode, LocalCode: localCode, CloseReq: closeReq, CloseCode: closeCode, CloseReason: closeReason, CloseDgram: closeDgram, CloseResends: closeResends, CloseDue: closeDue, Linger: linger, Discard: discard, Announced: announced, Born: born, RxBytes: rxBytes, TxBytes: txBytes, Validated: validated, PathResps: pathResps, Path: path, Cids: cids, Rd: rd, Ku: ku, KuPrevExp: kuPrevExp, KuNextRx: kuNextRx, Gso: gso, AppGoaway: appGoaway}
 }
 
 // Fresh packet number space with the given keys.
@@ -1550,6 +1551,7 @@ func newConn(client bool, fd int64, ip string, port int64, dcid string, scid str
 		rd,
 		qtx.kuEmpty(),
 		-1,
+		noKeys(),
 		qtx.makeQgso(true, nil, 0, 0),
 		-1,
 	)
@@ -1795,14 +1797,18 @@ func hsMsg(c QConn, i int64, mt int64, body string, raw string) QConn {
 		c4 := func() any { if (alLen(qtx.hsstepresC1(r)) > 0) { return queueCrypto(c3, 1, qtx.hsstepresC1(r)) }; return c3 }()
 		c5 := func() any {
 			if (alLen(qtx.hsstepresApTx(r)) > 0) {
-				return qconnWithKu(
-					installKeys(
-						c4,
-						2,
-						quicDeriveKeysFor(cipher, qtx.hsstepresApTx(r)),
-						quicDeriveKeysFor(cipher, qtx.hsstepresApRx(r)),
+				nxt := qtx.kuPrecomputeNextRx(cipher, qtx.hsstepresApRx(r))
+				return qconnWithKuNextRx(
+					qconnWithKu(
+						installKeys(
+							c4,
+							2,
+							quicDeriveKeysFor(cipher, qtx.hsstepresApTx(r)),
+							quicDeriveKeysFor(cipher, qtx.hsstepresApRx(r)),
+						),
+						qtx.kuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r)),
 					),
-					qtx.kuInit(cipher, qtx.hsstepresApTx(r), qtx.hsstepresApRx(r)),
+					makeQkeys(alHead(alTail(nxt)), alTail(alTail(nxt)), alHead(nxt)),
 				)
 			} else {
 				return c4
@@ -2590,7 +2596,11 @@ func commit1rttKu(c QConn, sp QSpace, rx QKeys, res qtx.Kuopenres, st int64, ku2
 	} else {
 		nrx := makeQkeys(qtx.kuopenresRxKey(res), qtx.kuopenresRxIv(res), qkeysHp(rx))
 		exp := alWrap((now + alWrap((3 * qtx.ptoDeadlineVal(0, true, qconnCc(c), 2)))))
-		c1 := qconnWithKuPrevExp(qconnWithKu(cset(c, 2, qspaceWithRx(sp, nrx)), ku2), exp)
+		nxt := qtx.kuPrecomputeNextRx(qhsCipher(qconnHs(c)), qtx.qkeyupRxSec(ku2))
+		c1 := qconnWithKuNextRx(
+			qconnWithKuPrevExp(qconnWithKu(cset(c, 2, qspaceWithRx(sp, nrx)), ku2), exp),
+			makeQkeys(alHead(alTail(nxt)), alTail(alTail(nxt)), alHead(nxt)),
+		)
 		if alTruthy(qtx.kuopenresRotateTx(res)) {
 			return rotateTxKeys(c1)
 		} else {
@@ -2617,7 +2627,8 @@ func on1rttPacket(c0 QConn, pkt string, h QHdr, now int64) QConn {
 	c := expirePrevKu(c0, now)
 	sp := qconnSp2(c)
 	rx := qspaceRx(sp)
-	res := qtx.kuUnprotect1rtt(
+	nrxC := qconnKuNextRx(c)
+	res := qtx.kuUnprotect1rttCached(
 		qconnKu(c),
 		qhsCipher(qconnHs(c)),
 		pkt,
@@ -2627,6 +2638,9 @@ func on1rttPacket(c0 QConn, pkt string, h QHdr, now int64) QConn {
 		qkeysIv(rx),
 		qkeysHp(rx),
 		qspaceLargestRx(sp),
+		qkeysHp(nrxC),
+		qkeysKey(nrxC),
+		qkeysIv(nrxC),
 	)
 	st := qtx.kuopenresStatus(res)
 	ku2 := qtx.kuopenresKu(res)
@@ -2798,7 +2812,8 @@ func onMigDgram(c QConn, d string, ip string, port int64, now int64) QConn {
 			cEx := expirePrevKu(c, now)
 			sp2 := qconnSp2(cEx)
 			rx := qspaceRx(sp2)
-			res := qtx.kuUnprotect1rtt(
+			nrxC := qconnKuNextRx(cEx)
+			res := qtx.kuUnprotect1rttCached(
 				qconnKu(cEx),
 				qhsCipher(qconnHs(cEx)),
 				d,
@@ -2808,6 +2823,9 @@ func onMigDgram(c QConn, d string, ip string, port int64, now int64) QConn {
 				qkeysIv(rx),
 				qkeysHp(rx),
 				qspaceLargestRx(sp2),
+				qkeysHp(nrxC),
+				qkeysKey(nrxC),
+				qkeysIv(nrxC),
 			)
 			st := qtx.kuopenresStatus(res)
 			ku2 := qtx.kuopenresKu(res)
