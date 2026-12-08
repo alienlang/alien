@@ -76,23 +76,23 @@
   (def- copy-slice ((src f64-vec) (soff i64) (doff i64) (i i64) (n i64) (dst !f64-vec)) -> !f64-vec
     (let ((n4 (fxand n -4))) (copy-slice1 src soff doff n4 n (copy-slice4 src soff doff i n4 dst))))
 
-  ;; Rounds row index i up to the next 32-element SIMD panel width (capped at n).
+  ;; Rounds row index i up to the next 64-element SIMD panel width (capped at n; halves realloc/copy overhead).
   (def- panel-end ((i i64) (n i64)) -> i64
-    (let ((w (fxand (fx+ i 32) -32))) (if (fx< w n) w n)))
+    (let ((w (fxand (fx+ i 64) -64))) (if (fx< w n) w n)))
 
   ;; Unpacks lower-triangular Cholesky rows (each of length >= i + 1) into a flat n x n buffer.
   (def- unpack-lower ((rows (vec f64-vec)) (i i64) (n i64) (out !f64-vec)) -> f64-vec
     (if (fx>= i n) out
       (unpack-lower rows (fx+ i 1) n (copy-slice (at rows i) 0 (fx* i n) 0 (fx+ i 1) out))))
 
-  ;; Computes one 32-element panel of Cholesky row i against rows j..end-1 of matching width.
+  ;; Computes one 64-element panel of Cholesky row i against rows j..end-1 of matching width.
   (def- chol-panel-inner ((a f64-vec) (ri i64) (rows (&vec f64-vec)) (j i64) (end i64) (row !f64-vec)) -> !f64-vec
     (if (fx>= j end) row
       (let* ((rj (at rows j)) (s (f64- (f64-vec-ref a (fx+ ri j)) (f64-vec-dot row rj)))
              (v (f64/ s (f64-vec-ref rj j))))
         (chol-panel-inner a ri rows (fx+ j 1) end (f64-vec-set row j v)))))
 
-  ;; Grows working Cholesky row i in 32-element SIMD panels (cuts total dot FLOPs from n^3/2 to n^3/6, bit-exact).
+  ;; Grows working Cholesky row i in 64-element SIMD panels (cuts total dot FLOPs from n^3/2 to n^3/6, bit-exact).
   (def- chol-panel-row ((a f64-vec) (n i64) (ri i64) (rows (&vec f64-vec)) (j i64) (i i64)
                         (row !f64-vec)) -> !f64-vec
     (let ((w (f64-vec-len row)))
@@ -102,7 +102,7 @@
           (chol-panel-row a n ri rows w i
             (copy-slice p 0 0 0 w (f64-vec-make (panel-end w n) 0.0)))))))
 
-  ;; Builds lower-triangular Cholesky rows using 32-element SIMD prefix panels for n >= 40.
+  ;; Builds lower-triangular Cholesky rows using 64-element SIMD prefix panels for n >= 40.
   (def- chol-avx-loop ((a f64-vec) (n i64) (shift f64) (w0 i64) (i i64) (rows (!vec f64-vec))) -> f64-vec
     (if (fx>= i n) (unpack-lower rows 0 n (f64-vec-make (fx* n n) 0.0))
       (let* ((ri (fx* i n))
@@ -113,30 +113,45 @@
           (chol-avx-loop a n shift w0 (fx+ i 1) (put rows i (f64-vec-set row i (f64sqrt s))))
           (f64-vec-make 0 0.0)))))
 
-  ;; Inner dot loop for small flat Cholesky factorizations without row-vector allocation overhead.
-  (def- chol-flat-dot ((acc f64) (l !f64-vec) (ri i64) (rj i64) (q i64) (j i64)
-                       (a f64-vec) (n i64) (shift f64) (i i64)) -> f64-vec
-    (if (fx>= q j)
-      (let* ((idx (fx+ ri j)) (v (f64-vec-ref a idx)))
-        (if (fx= i j)
-          (let* ((p (f64+ v shift)) (s (f64- p acc)))
-            (if (and (f64> s (f64* 4.440892098500626e-16 p)) (k/gp-finite? s))
-              (chol-flat-loop a n shift (fx+ i 1) 0 (f64-vec-set l idx (f64sqrt s)))
-              (f64-vec-make 0 0.0)))
-          (let ((s (f64- v acc)))
-            (chol-flat-loop a n shift i (fx+ j 1) (f64-vec-set l idx (f64/ s (f64-vec-ref l (fx+ rj j))))))))
-      (chol-flat-dot (f64+ acc (f64* (f64-vec-ref l (fx+ ri q)) (f64-vec-ref l (fx+ rj q))))
-        l ri rj (fx+ q 1) j a n shift i)))
+  ;; 4x-unrolled #505-BCE dot between two rows of one borrowed vector v[ri+k..ri+k+4) * v[rj+k..rj+k+4).
+  (def- dot-same4 ((acc f64) (v &f64-vec) (ri i64) (rj i64) (k i64) (n4 i64)) -> f64
+    (if (fx>= k n4) acc
+      (let* ((a0 (fx+ ri k)) (b0 (fx+ rj k))
+             (p0 (f64* (f64-vec-ref v a0) (f64-vec-ref v b0)))
+             (p1 (f64* (f64-vec-ref v (fx+ a0 1)) (f64-vec-ref v (fx+ b0 1))))
+             (p2 (f64* (f64-vec-ref v (fx+ a0 2)) (f64-vec-ref v (fx+ b0 2))))
+             (p3 (f64* (f64-vec-ref v (fx+ a0 3)) (f64-vec-ref v (fx+ b0 3)))))
+        (dot-same4 (f64+ (f64+ (f64+ (f64+ acc p0) p1) p2) p3) v ri rj (fx+ k 4) n4))))
+
+  ;; Scalar tail for dot-same4 over remaining 0..3 elements.
+  (def- dot-same1 ((acc f64) (v &f64-vec) (ri i64) (rj i64) (k i64) (n i64)) -> f64
+    (if (fx>= k n) acc
+      (dot-same1 (f64+ acc (f64* (f64-vec-ref v (fx+ ri k)) (f64-vec-ref v (fx+ rj k)))) v ri rj (fx+ k 1) n)))
+
+  ;; Small-matrix flat Cholesky inner column loop reusing 4x-unrolled #505-BCE dot-same4 (zero mutual-recursion penalty).
+  (def- chol-flat-row ((a f64-vec) (n i64) (shift f64) (i i64) (ri i64) (j i64) (l !f64-vec)) -> f64-vec
+    (if (fx>= j i)
+      (let* ((idx (fx+ ri i)) (i4 (fxand i -4))
+             (acc (dot-same1 (dot-same4 0.0 l ri ri 0 i4) l ri ri i4 i))
+             (p (f64+ (f64-vec-ref a idx) shift))
+             (s (f64- p acc)))
+        (if (and (f64> s (f64* 4.440892098500626e-16 p)) (k/gp-finite? s))
+          (chol-flat-loop a n shift (fx+ i 1) (f64-vec-set l idx (f64sqrt s)))
+          (f64-vec-make 0 0.0)))
+      (let* ((rj (fx* j n)) (idx (fx+ ri j)) (j4 (fxand j -4))
+             (acc (dot-same1 (dot-same4 0.0 l ri rj 0 j4) l ri rj j4 j))
+             (v (f64/ (f64- (f64-vec-ref a idx) acc) (f64-vec-ref l (fx+ rj j)))))
+        (chol-flat-row a n shift i ri (fx+ j 1) (f64-vec-set l idx v)))))
 
   ;; Small-matrix flat Cholesky driver using single-latch BCE-eligible inner dots.
-  (def- chol-flat-loop ((a f64-vec) (n i64) (shift f64) (i i64) (j i64) (l !f64-vec)) -> f64-vec
-    (if (fx>= i n) l (chol-flat-dot 0.0 l (fx* i n) (fx* j n) 0 j a n shift i)))
+  (def- chol-flat-loop ((a f64-vec) (n i64) (shift f64) (i i64) (l !f64-vec)) -> f64-vec
+    (if (fx>= i n) l (chol-flat-row a n shift i (fx* i n) 0 l)))
 
   ;; Factors A + shift*I, using AVX2 row dots for n >= 40 and zero-row-alloc flat loops for smaller matrices.
   (def- chol ((a f64-vec) (n i64) (shift f64)) -> f64-vec
     (if (fx>= n 40)
       (chol-avx-loop a n shift (panel-end 0 n) 0 (vec-make n (f64-vec-make 0 0.0)))
-      (chol-flat-loop a n shift 0 0 (f64-vec-make (f64-vec-len a) 0.0))))
+      (chol-flat-loop a n shift 0 (f64-vec-make (f64-vec-len a) 0.0))))
 
   ;; Inner forward-substitution dot with BCE-eligible (fx>= j i) guard.
   (def- fwd-dot ((s f64) (l f64-vec) (ri i64) (oo i64) (j i64) (i i64)
@@ -343,20 +358,20 @@
     (if (fx>= i n) out
       (inv-diag l n (fx+ i 1) (f64-vec-set out i (f64/ 1.0 (f64-vec-ref l (fx* i (fx+ n 1))))))))
 
-  ;; Packs lower-triangular slices L[i, lo..panel-end(i, n)) for rows i in [lo, n) of one 32-column band.
+  ;; Packs lower-triangular slices L[i, lo..panel-end(i, n)) for rows i in [lo, n) of one 64-column band.
   (def- pack-l-band ((l f64-vec) (lo i64) (i i64) (n i64) (out (!vec f64-vec))) -> (vec f64-vec)
     (if (fx>= i n) out
       (let* ((hi (panel-end i n)) (cnt (fx- (fx+ i 1) lo)) (w (fx- hi lo)))
         (pack-l-band l lo (fx+ i 1) n
           (put out (fx- i lo) (copy-slice l (fx+ (fx* i n) lo) 0 0 cnt (f64-vec-make w 0.0)))))))
 
-  ;; Solves one 32-row panel of L * u_j = e_j using matching-length slices of L[i, lo..hi).
+  ;; Solves one 64-row panel of L * u_j = e_j using matching-length slices of L[i, lo..hi).
   (def- inv-col-inner ((l-band (vec f64-vec)) (id f64-vec) (lo i64) (i i64) (end i64) (u !f64-vec)) -> !f64-vec
     (if (fx>= i end) u
       (let ((val (f64* (f64- 0.0 (f64-vec-dot (at l-band (fx- i lo)) u)) (f64-vec-ref id i))))
         (inv-col-inner l-band id lo (fx+ i 1) end (f64-vec-set u (fx- i lo) val)))))
 
-  ;; Grows suffix column u_j (starting at lo = j & -32) in 32-element SIMD panels (cuts L^-1 FLOPs to n^3/6, bit-exact).
+  ;; Grows suffix column u_j (starting at lo = j & -64) in 64-element SIMD panels (cuts L^-1 FLOPs to n^3/6, bit-exact).
   (def- inv-col-panels ((l-band (vec f64-vec)) (id f64-vec) (lo i64) (i i64) (n i64) (u !f64-vec)) -> f64-vec
     (let* ((w (f64-vec-len u)) (hi (fx+ lo w)))
       (if (fx>= hi n)
@@ -374,18 +389,18 @@
              (uj (inv-col-panels l-band id lo (fx+ j 1) n u0)))
         (build-u-band l-band id lo (fx+ j 1) stop n (put out j uj)))))
 
-  ;; Builds all n suffix-trimmed columns u_0..u_{n-1} of U = L^-1 in 32-column bands (O(n^3/6) AVX2 dots).
+  ;; Builds all n suffix-trimmed columns u_0..u_{n-1} of U = L^-1 in 64-column bands (O(n^3/6) AVX2 dots).
   (def- build-u-cols ((l f64-vec) (id f64-vec) (lo i64) (n i64) (out (!vec f64-vec))) -> (!vec f64-vec)
     (if (fx>= lo n) out
       (let* ((stop (panel-end lo n))
              (l-band (pack-l-band l lo lo n (vec-make (fx- n lo) (f64-vec-make 0 0.0)))))
         (build-u-cols l id stop n (build-u-band l-band id lo lo stop n out)))))
 
-  ;; Trims earlier columns u_0..u_{lo-1} by 32 leading elements before entering band lo so all dots use length (n - lo).
+  ;; Trims earlier columns u_0..u_{lo-1} by 64 leading elements before entering band lo so all dots use length (n - lo).
   (def- trim-u-cols ((u-cols (!vec f64-vec)) (j i64) (lo i64) (rem i64)) -> (!vec f64-vec)
     (if (fx>= j lo) u-cols
       (let ((uj (at u-cols j)))
-        (trim-u-cols (put u-cols j (copy-slice uj 32 0 0 rem (f64-vec-make rem 0.0))) (fx+ j 1) lo rem))))
+        (trim-u-cols (put u-cols j (copy-slice uj 64 0 0 rem (f64-vec-make rem 0.0))) (fx+ j 1) lo rem))))
 
   ;; Fills row i of symmetric W = alpha*alpha^T - U^T*U for 0 <= j <= i using band-trimmed length-(n - lo) AVX2 dots.
   (def- weight-sym-row ((u-cols (&vec f64-vec)) (ui f64-vec) (alpha f64-vec) (ai f64) (n i64)
@@ -403,7 +418,7 @@
       (weight-band-rows u-cols alpha n (fx+ i 1) stop
         (weight-sym-row u-cols (at u-cols i) alpha (f64-vec-ref alpha i) n i (fx* i n) 0 out))))
 
-  ;; Computes W = alpha*alpha^T - C^-1 in O(n^3/6) bit-exact 32-row banded AVX2 dots.
+  ;; Computes W = alpha*alpha^T - C^-1 in O(n^3/6) bit-exact 64-row banded AVX2 dots.
   (def- weight-avx ((u-cols (!vec f64-vec)) (alpha f64-vec) (n i64) (lo i64) (out !f64-vec)) -> f64-vec
     (if (fx>= lo n) out
       (let* ((stop (panel-end lo n))
@@ -448,11 +463,29 @@
                     (g (f64-vec-set (copy-slice kg 0 0 0 p (f64-vec-make (fx+ p 1) 0.0)) p gn)))
                (if (k/gp-finite-vector? g) (r/Ok g) (r/Err "gp: nonfinite LML gradient")))))))))
 
-  ;; Eliminates earlier rows j = 0..i-1 from row i of Ft = Lu^-1 * K(Z, X) via AVX2 f64-vec-axpy in CPS.
+  ;; 4x-unrolled #505-BCE in-place vector scale v[k] *= sc (zero allocation, bit-exact with f64-vec-scale).
+  (def- scale-ip4 ((sc f64) (k i64) (n4 i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= k n4) v
+      (let* ((k1 (fx+ k 1)) (k2 (fx+ k 2)) (k3 (fx+ k 3))
+             ((v1 !f64-vec) (f64-vec-set v k (f64* (f64-vec-ref v k) sc)))
+             ((v2 !f64-vec) (f64-vec-set v1 k1 (f64* (f64-vec-ref v1 k1) sc)))
+             ((v3 !f64-vec) (f64-vec-set v2 k2 (f64* (f64-vec-ref v2 k2) sc))))
+        (scale-ip4 sc (fx+ k 4) n4 (f64-vec-set v3 k3 (f64* (f64-vec-ref v3 k3) sc))))))
+
+  ;; Scalar tail for in-place scale-ip4 over remaining 0..3 elements.
+  (def- scale-ip1 ((sc f64) (k i64) (n i64) (v !f64-vec)) -> !f64-vec
+    (if (fx>= k n) v
+      (scale-ip1 sc (fx+ k 1) n (f64-vec-set v k (f64* (f64-vec-ref v k) sc)))))
+
+  ;; Scales affine vector v[0..n) in place by sc without allocating a second buffer.
+  (def- scale-ip ((sc f64) (n i64) (v !f64-vec)) -> f64-vec
+    (let ((n4 (fxand n -4))) (scale-ip1 sc n4 n (scale-ip4 sc 0 n4 v))))
+
+  ;; Eliminates earlier rows j = 0..i-1 from row i of Ft = Lu^-1 * K(Z, X) via AVX2 f64-vec-axpy + in-place scale.
   (def- vfe-fwd-axpy ((lu f64-vec) (kzx f64-vec) (m i64) (n i64) (ri i64) (i i64) (j i64)
                       (ft (!vec f64-vec)) (row !f64-vec)) -> (vec f64-vec)
     (if (fx>= j i)
-      (let ((r2 (f64-vec-scale row (f64/ 1.0 (f64-vec-ref lu (fx+ ri i))))))
+      (let ((r2 (scale-ip (f64/ 1.0 (f64-vec-ref lu (fx+ ri i))) n row)))
         (vfe-fwd-rows lu kzx m n (fx+ i 1) (put ft i r2)))
       (let ((fj (at ft j)))
         (vfe-fwd-axpy lu kzx m n ri i (fx+ j 1) ft
@@ -522,7 +555,7 @@
         (let* ((b (vfe-b-rhs ft y noise 0 m (f64-vec-make m 0.0)))
                (w (backward lb m (forward-loop lb m b 0 (f64-vec-make m 0.0) 0 0) (fx- m 1)))
                (pred (vfe-pred ft w 0 m (f64-vec-make n 0.0)))
-               (err (f64-vec-axpy -1.0 pred y))
+               (err (f64-vec-axpy -1.0 y pred))
                (sse (f64-vec-dot err err))
                (psq (vfe-proj-sq ft 0 m n (f64-vec-make n 0.0)))
                (loss (f64+ sse (trace-corr 0.0 (k/gp-kernel-diagonal kernel) psq 0 n)))
