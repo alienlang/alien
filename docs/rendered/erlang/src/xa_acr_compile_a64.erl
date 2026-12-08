@@ -1504,7 +1504,11 @@ xa_acr_a64_lower_and_verify_opt(Man, OptData, OptRforms, MergedSigs, Td) ->
         true ->
             xa_append_fast(
                 OptData,
-                al_car(xa_air_rt_split_mod_items(xa_append_fast(xa_air_rt_pal_data(), xa_air_rt_w1s_data()), nil, nil))
+                al_car(xa_air_rt_split_mod_items(
+                    xa_append_fast(xa_air_rt_pal_data(), xa_append_fast(xa_air_rt_w1s_data(), xa_air_rt_w2s_data())),
+                    nil,
+                    nil
+                ))
             );
         false -> OptData
     end,
