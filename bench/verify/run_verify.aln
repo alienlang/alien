@@ -3562,7 +3562,12 @@
          (rv-os-access-roots) (rv-os-access-heads))
     (vec "OsAccessSafety" 'proof "bench/verify/os/OsAccessSafety.lean" nil nil)
     (vec "OsAccessObligations" 'proof "bench/verify/os/OsAccessObligations.lean" nil nil)
-    (vec "AlienOsAccessCert" 'proof "bench/verify/os/AlienOsAccessCert.lean" nil nil)))
+    (vec "AlienOsAccessCert" 'proof "bench/verify/os/AlienOsAccessCert.lean" nil nil)
+    (vec "OsBootAccessExtracted" 'extracted "bench/verify/os/OsBootAccessExtracted.lean" "lib/os_boot_access.aln"
+         (rv-os-boot-access-roots))
+    (vec "OsBootAccessSafety" 'proof "bench/verify/os/OsBootAccessSafety.lean" nil nil)
+    (vec "OsBootAccessObligations" 'proof "bench/verify/os/OsBootAccessObligations.lean" nil nil)
+    (vec "AlienOsBootCert" 'proof "bench/verify/os/AlienOsBootCert.lean" nil nil)))
 
 ;; alien-lean roots of OsAccessExtracted: the 17 pure Proven Access decision roots in lib/os_access.aln.
 (def rv-os-access-roots ()
@@ -3583,6 +3588,23 @@
         "  (def- os-acc-flow-obj-ok " "  (def os-acc-flow-allowed-core " "  (def- os-acc-derive-shape-ok "
         "  (def- os-acc-derive-masks-ok " "  (def- os-acc-derive-target-ok " "  (def- os-acc-derive-confine-ok "
         "  (def os-acc-derive-allowed-core " "  (def os-acc-filter-object-entries"))
+
+;; alien-lean roots of OsBootAccessExtracted: the 24 pure boot, package and keystore decision roots in
+;; lib/os_boot_access.aln (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 3.2), extracted from the parsed module
+;; itself (no declaration slicing), so the extracted bodies are exactly the ones Alien compiles.
+(def rv-os-boot-access-roots ()
+  (cat "os_boot_access/os-ba-valid-id-p,os_boot_access/os-ba-valid-ctr-p,"
+       "os_boot_access/os-ba-release-admit-core,os_boot_access/os-ba-update-admit-core,"
+       "os_boot_access/os-ba-slot-bootable,os_boot_access/os-ba-slot-choice,"
+       "os_boot_access/os-ba-slot-mark-bad,os_boot_access/os-ba-confirm-ok,"
+       "os_boot_access/os-ba-floor-next,os_boot_access/os-ba-rotate-ok,"
+       "os_boot_access/os-ba-fs-grant-ok,os_boot_access/os-ba-net-grant-ok,"
+       "os_boot_access/os-ba-install-admit-core,os_boot_access/os-ba-launch-ok,"
+       "os_boot_access/os-ba-dom-alloc-ok,os_boot_access/os-ba-svc-step,"
+       "os_boot_access/os-ba-restart-action,os_boot_access/os-ba-win-count-next,"
+       "os_boot_access/os-ba-win-start-next,os_boot_access/os-ba-backoff-ms,"
+       "os_boot_access/os-ba-ks-use-ok,os_boot_access/os-ba-unlock-gate,"
+       "os_boot_access/os-ba-fresh-accept,os_boot_access/os-ba-tier-bit"))
 
 ;; alien-lean roots of PrivacyPolicyExtracted: the pure lib/privacy/policy.aln decision core that PrivacySafety.lean
 ;; and the AlienPic certificate (bench/verify/privacy/AlienPicPrivacyCert.lean) prove facts about.
@@ -8377,14 +8399,61 @@
           "manifest_alienpic_logs_isolated_and_fast" "manifest_other_apps_denied_alienpic_logs"
           "manifest_files_cannot_delegate_system" "manifest_all_boot_grants_untrusted_confined")))
 
-;; Strict per-module local-only import allowlist for AlienFS proof files (rejects Std, crypto, etc.).
+;; Required AlienOS boot, package and keystore theorem stems (docs/ALIEN-OS-BOOT-PKG-KEYSTORE-DESIGN.md Section 3.3),
+;; checked in OsBootAccessSafety.lean and, prefixed with Obl_, in OsBootAccessObligations.lean.
+(def rv-alienboot-safety-stems ()
+  (list "B0_deny_by_default" "B1_release_admission" "B2_update_newer_and_schema" "B3_choice_sound"
+        "B4_tries_bounded" "B5_active_preferred" "B6_fallback_complete" "B7_bad_only_failed_trial" "B8_health"
+        "B9_floor" "B10_rotation" "B11_fs_grant" "B12_net_grant" "B13_install_policy" "B14_launch"
+        "B15_app_ids_never_reused" "B16_restart_and_quarantine" "B17_backoff" "B18_keystore_gate"
+        "B19_unlock_gate" "B20_freshness" "B21_tier_bit" "B22_choice_calls_bounded"))
+
+;; Required supplementary witness stems: the root 6 branch set, the root 16 KFAILED tuple and the roots 3 and 4
+;; zero-floor tuples (OsBootAccessSafety and, prefixed with Obl_, OsBootAccessObligations).
+(def rv-alienboot-branch-stems ()
+  (list "W6_active_b" "W6_fallback_a" "W6_fallback_recovery_a" "W6_force_recovery_pref_b" "W6_recovery_other_a"
+        "W6_active_a_over_b" "W6_fallback_recovery_halt" "W16_range_state_kfailed" "W3_floor_zero" "W4_floor_zero"))
+
+;; Required Appendix D witness theorem names D<root>_<k>, from the per-root tuple counts of Appendix D (roots 1..24).
+(def rv-alienboot-witness-stems ()
+  (rv-alienboot-dnames (list 4 3 7 4 5 8 4 5 5 5 6 16 10 7 4 16 9 5 4 5 6 6 8 9) 1 nil))
+
+;; Accumulate the names D<root>_1 .. D<root>_<count> for each root count in counts, starting at root.
+(def rv-alienboot-dnames (counts root acc)
+  (if (null counts)
+    (reverse acc)
+    (rv-alienboot-dnames (cdr counts) (fx+ root 1) (rv-alienboot-dnames-k root (car counts) 1 acc))))
+
+;; Prepend D<root>_k .. D<root>_n to acc (in increasing k once acc is reversed).
+(def rv-alienboot-dnames-k (root n k acc)
+  (if (fx> k n)
+    acc
+    (rv-alienboot-dnames-k root n (fx+ k 1) (cons (cat "D" (str root) "_" (str k)) acc))))
+
+;; Required qualified theorem names for AlienOsBootCert.lean.
+(def rv-alienboot-cert-required ()
+  (rv-prefix-names "AlienOsBootCert."
+    (list "appendix_c_digest_count" "named_pins_in_appendix_c" "v1_sigpol_zero_never_installs"
+          "v1_system_launch_witness" "v1_untrusted_without_policy_denied" "v1_keystore_device_seal_witness"
+          "v1_keystore_reset_requires_kernel")))
+
+;; Strict per-module local-only import allowlist for AlienFS and AlienOS boot proof files (rejects Std, crypto, etc.).
 (def rv-alienfs-allowed-imports (label)
   (cond
     ((equal label "OsAccessExtracted.lean") (list "Init" "AlienPrelude"))
     ((equal label "OsAccessSafety.lean") (list "Init" "AlienPrelude" "OsAccessExtracted"))
     ((equal label "OsAccessObligations.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsAccessSafety"))
     ((equal label "AlienOsAccessCert.lean") (list "Init" "AlienPrelude" "OsAccessExtracted" "OsAccessSafety"))
+    ((equal label "OsBootAccessExtracted.lean") (list "Init" "AlienPrelude"))
+    ((equal label "OsBootAccessSafety.lean") (list "Init" "AlienPrelude" "OsBootAccessExtracted"))
+    ((equal label "OsBootAccessObligations.lean")
+     (list "Init" "AlienPrelude" "OsBootAccessExtracted" "OsBootAccessSafety"))
+    ((equal label "AlienOsBootCert.lean") (list "Init" "AlienPrelude" "OsBootAccessExtracted" "OsBootAccessSafety"))
     (t nil)))
+
+;; The proof family named in an import-allowlist rejection (AlienOS boot modules or AlienFS modules).
+(def rv-os-proof-family (label)
+  (if (or (s/starts-with label "OsBoot") (s/starts-with label "AlienOsBoot")) "AlienOS boot" "AlienFS"))
 
 ;; First import in names not in allowed, or nil.
 (def rv-first-disallowed-import (names allowed)
@@ -8401,8 +8470,10 @@
       (let ((bad (rv-first-disallowed-import (rv-lean-file-imports raw) allowed)))
         (if (null bad)
           (cons 'ok nil)
-          (cons 'err (cat label ": forbidden import '" bad "' outside strict AlienFS local-only allowlist")))))))
+          (cons 'err (cat label ": forbidden import '" bad "' outside strict " (rv-os-proof-family label)
+                          " local-only allowlist")))))))
 
+;; The mandatory public theorem names of the proof module named label (nil when it has none).
 (def rv-required-theorems (label)
   (cond
     ((equal label "AlienWebWave6Safety.lean") (rv-wave6-required-theorems))
@@ -8413,6 +8484,13 @@
     ((equal label "OsAccessSafety.lean") (rv-prefix-names "OsAccessSafety." (rv-alienfs-safety-stems)))
     ((equal label "OsAccessObligations.lean") (rv-alienfs-obligations-required))
     ((equal label "AlienOsAccessCert.lean") (rv-alienfs-cert-required))
+    ((equal label "OsBootAccessSafety.lean")
+     (rv-prefix-names "OsBootAccessSafety."
+                      (append (rv-alienboot-safety-stems) (rv-alienboot-branch-stems) (rv-alienboot-witness-stems))))
+    ((equal label "OsBootAccessObligations.lean")
+     (rv-prefix-names "OsBootAccessObligations.Obl_"
+                      (append (rv-alienboot-safety-stems) (rv-alienboot-branch-stems) (rv-alienboot-witness-stems))))
+    ((equal label "AlienOsBootCert.lean") (rv-alienboot-cert-required))
     (t nil)))
 
 ;; Check that every required headline theorem of label is among the public theorems pub: ('ok) or ('err . msg).
@@ -8826,7 +8904,10 @@
                   (list "scan-lean-file" 'str nil nil "Statically scan one Lean 4 file with no axiom reports: the audit without coverage, and no macro")
                   (list "verify-acr-file" 'str nil nil "Verify one ACR proof file for make verify-acr: the static gate, then lean -DwarningAsError=true with exit 0 and no output but the file's own axiom reports")
                   (list "crypto-extract" 'flag nil nil "Regenerate the checked-in extracted crypto bridge modules under bench/verify/crypto from their .aln sources")
-                  (list "alienfs-extract" 'flag nil nil "Regenerate the checked-in extracted AlienFS Proven Access module bench/verify/os/OsAccessExtracted.lean from lib/os_access.aln")
+                  (list "alienfs-extract" 'flag nil nil
+                        (cat "Regenerate the checked-in extracted AlienOS modules under bench/verify/os/ "
+                             "(OsAccessExtracted.lean from lib/os_access.aln, OsBootAccessExtracted.lean from "
+                             "lib/os_boot_access.aln)"))
                   (list "gen-w7-vectors" 'flag nil nil "Regenerate the marked W7 vector section in bench/verify/web/AlienWebWave7Safety.lean from tests/web/w7_vectors.sexp")
                   (list "gen-w8-vectors" 'flag nil nil "Regenerate the marked W8 vector section in bench/verify/web/AlienWebWave8Safety.lean from tests/web/w8_vectors.sexp")
                   (list "check" 'flag nil nil "Verify generated output without modifying files (used with --gen-w7-vectors / --gen-w8-vectors)")
