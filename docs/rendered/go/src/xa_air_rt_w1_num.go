@@ -7789,7 +7789,8 @@ func xaAirRtW1nFmxRet(ty any, fromBits any, a any, b any, c any, frac any, neg a
 	}
 }
 
-// Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place.
+// Build vector fallback adapters over three 16-byte input chunks, replacing the first chunk in place and returning
+// `buf`, which the x86-64 caller reloads the result through (it keeps no frame address live across the call).
 // local
 func xaAirRtW1nFmxVector(name any, helper any, ty any, lanes any, width any) any {
 	return []any{
@@ -7797,7 +7798,7 @@ func xaAirRtW1nFmxVector(name any, helper any, ty any, lanes any, width any) any
 		name,
 		[]any{[]any{alSym("buf"), alSym("i64")}},
 		alSym("->"),
-		nil,
+		[]any{alSym("i64")},
 		[]any{alSym("attrs"), alSym("noguard")},
 		[]any{
 			alSym("let"),
@@ -7835,7 +7836,7 @@ func xaAirRtW1nFmxVector(name any, helper any, ty any, lanes any, width any) any
 				},
 			},
 		},
-		[]any{alSym("ret")},
+		[]any{alSym("ret"), alSym("buf")},
 	}
 }
 
@@ -8098,7 +8099,7 @@ func xaAirRtW1nF16Routines() any {
 			"rt_f16_widen_v",
 			[]any{[]any{alSym("buf"), alSym("i64")}, []any{alSym("half"), alSym("i64")}},
 			alSym("->"),
-			nil,
+			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
@@ -8146,14 +8147,14 @@ func xaAirRtW1nF16Routines() any {
 					},
 				},
 			},
-			[]any{alSym("ret")},
+			[]any{alSym("ret"), alSym("buf")},
 		},
 		[]any{
 			alSym("routine"),
 			"rt_f16_narrow_v",
 			[]any{[]any{alSym("buf"), alSym("i64")}},
 			alSym("->"),
-			nil,
+			[]any{alSym("i64")},
 			[]any{alSym("attrs"), alSym("noguard")},
 			[]any{
 				alSym("let"),
@@ -8191,7 +8192,7 @@ func xaAirRtW1nF16Routines() any {
 					},
 				},
 			},
-			[]any{alSym("ret")},
+			[]any{alSym("ret"), alSym("buf")},
 		},
 	}
 }

@@ -4097,8 +4097,8 @@ func xaBeX64MirInstsLoop(insts any, i any, n any, vmap any, vrepM any, target an
 
 // Collect closure-self vregs and per-block facts in the MIR walk, without rescanning AIR.
 // Bits 512 and 1024 flag h.case and cold blocks; bit 2048 suppresses cold-call inference at entry; bit 4096 keeps a
-// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p, and every no-heap-regs function: its `r12`/`r13`
-// unlock needs an uncounted frame, which a cold safepoint's save plan would count).
+// cold block's calls ordinary calls (xa-be-x64-cold-csp-ok-p); bit 8192 (a no-heap-regs target) makes only its nogc
+// calls cold safepoints: their saves use raw slots, so the frame stays uncounted for the `r12`/`r13` unlock.
 // local
 func xaBeX64MirInstsRev(insts any, i any, n any, vmap any, vrepM any, target any, allCallerClobs any, nogcFns any, acc any, fmask any, cloRev any) any {
 	if (i >= n) {
@@ -4706,8 +4706,9 @@ func xaBeX64FpxFresh(prefix any, n any, fn any) any {
 }
 
 // Emit a cold vector scratch sequence; wrappers overwrite the first 16 bytes, with the half selector kept immediate.
+// The result reloads through the buffer address the wrapper returns (`ret`), so no frame address lives across the call.
 // local
-func xaBeX64FpxScratch(ins any, ds any, ptr any, raw any, nm any) any {
+func xaBeX64FpxScratch(ins any, ds any, ptr any, raw any, ret any, nm any) any {
 	op := xaAirInstOp(ins)
 	args := xaAirInstArgs(ins)
 	w := alEqual(op, "v.f16.widen")
@@ -4781,7 +4782,7 @@ func xaBeX64FpxScratch(ins any, ds any, ptr any, raw any, nm any) any {
 		}(),
 		[]any{
 			xaAirMkInst(
-				nil,
+				[]any{[]any{alHead(ret), "i64"}},
 				"call.rt",
 				alCons([]any{alSym("imm-sym"), nm}, func() any { if alTruthy(w) { return []any{r, nth(1, args)} }; return []any{r} }()),
 				nil,
@@ -4789,9 +4790,17 @@ func xaBeX64FpxScratch(ins any, ds any, ptr any, raw any, nm any) any {
 				[]any{[]any{"nogc", true}},
 			),
 			xaAirMkInst(
+				[]any{[]any{alTail(ret), "ptr"}},
+				"l.i64.to.ptr",
+				[]any{[]any{alSym("var"), alHead(ret)}},
+				nil,
+				nil,
+				nil,
+			),
+			xaAirMkInst(
 				ds,
 				"v.load",
-				[]any{[]any{alSym("imm-type"), ty}, p, []any{alSym("imm-i"), 0}},
+				[]any{[]any{alSym("imm-type"), ty}, []any{alSym("var"), alTail(ret)}, []any{alSym("imm-i"), 0}},
 				nil,
 				nil,
 				nil,
@@ -4817,7 +4826,7 @@ func xaBeX64FpxSoftNogcP(nm any) any {
 
 // Materialize the exact fallback as a normal ABI call, not an instruction-selection side effect.
 // local
-func xaBeX64FpxCold(ins any, ds any, ptr any, raw any) any {
+func xaBeX64FpxCold(ins any, ds any, ptr any, raw any, ret any) any {
 	op := xaAirInstOp(ins)
 	ty := xaAirVDstType(alHead(ds))
 	packed := xaAirVVecTypeP(ty)
@@ -4828,7 +4837,7 @@ func xaBeX64FpxCold(ins any, ds any, ptr any, raw any) any {
 	)
 	_ok := func() any { if alTruthy(nm) { return true }; return func() any { panic(alCat("no x64 FP software helper for ", op)) }() }()
 	if alTruthy(packed) {
-		return xaBeX64FpxScratch(ins, ds, ptr, raw, nm)
+		return xaBeX64FpxScratch(ins, ds, ptr, raw, ret, nm)
 	} else {
 		return []any{
 			xaAirMkInst(
@@ -4854,9 +4863,10 @@ func xaBeX64FpxJump(join any, value any) any {
 	)
 }
 
-// Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata.
+// Append the guard and two arms, retaining the original block's entry identity and its handler/cold metadata. The
+// guard reads `feature`'s cached flag right before its test, so no call separates them (byte-grounded guard dataflow).
 // local
-func xaBeX64FpxSplit(ins any, marker any, fn any, n any, blk any, rev any, out any, flag any) any {
+func xaBeX64FpxSplit(ins any, marker any, fn any, n any, blk any, rev any, out any, feature any) any {
 	r := xaBeX64FpxFresh("w13f_", n, fn)
 	h := xaBeX64FpxFresh("w13h_", alTail(r), fn)
 	c := xaBeX64FpxFresh("w13c_", alTail(h), fn)
@@ -4865,7 +4875,10 @@ func xaBeX64FpxSplit(ins any, marker any, fn any, n any, blk any, rev any, out a
 	cv := xaBeX64FpxFresh("w13cv_", alTail(hv), fn)
 	p := xaBeX64FpxFresh("w13p_", alTail(cv), fn)
 	raw := xaBeX64FpxFresh("w13raw_", alTail(p), fn)
-	n1 := alTail(raw)
+	g := xaBeX64FpxFresh("w13g_", alTail(raw), fn)
+	q := xaBeX64FpxFresh("w13q_", alTail(g), fn)
+	qp := xaBeX64FpxFresh("w13qp_", alTail(q), fn)
+	n1 := alTail(qp)
 	ds := xaAirInstDsts(ins)
 	ty := xaAirVDstType(alHead(ds))
 	ha := []any{[]any{alHead(hv), ty}}
@@ -4875,7 +4888,7 @@ func xaBeX64FpxSplit(ins any, marker any, fn any, n any, blk any, rev any, out a
 	test := xaAirMkInst(
 		[]any{[]any{alHead(r), "b1"}},
 		"l.ne",
-		[]any{[]any{alSym("var"), flag}, []any{alSym("imm-i"), 0}},
+		[]any{[]any{alSym("var"), alHead(g)}, []any{alSym("imm-i"), 0}},
 		nil,
 		nil,
 		nil,
@@ -4894,7 +4907,7 @@ func xaBeX64FpxSplit(ins any, marker any, fn any, n any, blk any, rev any, out a
 		-1,
 		xaAirBlkName(blk),
 		xaAirBlkParams(blk),
-		xaAirListToVec(reverse(alCons(test, rev))),
+		xaAirListToVec(reverse(alCons(test, alCons(xaBeX64FpxRead(alHead(g), feature), rev)))),
 		tm,
 		attrs,
 	)
@@ -4910,7 +4923,7 @@ func xaBeX64FpxSplit(ins any, marker any, fn any, n any, blk any, rev any, out a
 		-1,
 		alHead(c),
 		nil,
-		xaAirListToVec(xaBeX64FpxCold(ins, ca, alHead(p), alHead(raw))),
+		xaAirListToVec(xaBeX64FpxCold(ins, ca, alHead(p), alHead(raw), alCons(alHead(q), alHead(qp)))),
 		xaBeX64FpxJump(alHead(j), alHead(cv)),
 		[]any{"cold"},
 	)
@@ -4925,11 +4938,11 @@ func xaBeX64FpxSplit(ins any, marker any, fn any, n any, blk any, rev any, out a
 	return []any{join, n1, alCons(cold, alCons(hot, alCons(entry, out)))}
 }
 
-// Scalarize sub-128-bit FP vectors through a padded frame slot, exposing each fused lane to legalization.
+// Scalarize sub-128-bit FP vectors, exposing each fused lane to legalization: `(vec n lane-insts stores)`, reversed.
 // local
-func xaBeX64FpxLanes(ins any, fn any, lane any, ety any, nb any, p any, n any, rev any) any {
+func xaBeX64FpxLanes(ins any, fn any, lane any, ety any, nb any, p any, n any, rev any, stores any) any {
 	if (alWrap((lane * nb)) >= xaBeX64FpxWidth(ins)) {
-		return alCons(n, rev)
+		return []any{n, rev, stores}
 	} else {
 		a := xaBeX64FpxFresh("w13a_", n, fn)
 		b := xaBeX64FpxFresh("w13b_", alTail(a), fn)
@@ -4991,12 +5004,14 @@ func xaBeX64FpxLanes(ins any, fn any, lane any, ety any, nb any, p any, n any, r
 			nb,
 			p,
 			alTail(r),
-			alCons(s, alCons(f, alCons(ic, alCons(ib, alCons(ia, rev))))),
+			alCons(f, alCons(ic, alCons(ib, alCons(ia, rev)))),
+			alCons(s, stores),
 		)
 	}
 }
 
-// Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result.
+// Reserve a new stack slot per scalarized vector so the final reload can recover the original vector result. The slot
+// is taken after every lane is fused, so its address never lives across a lane's software fallback call.
 // local
 func xaBeX64FpxScalarize(ins any, fn any, n any) any {
 	ds := xaAirInstDsts(ins)
@@ -5020,7 +5035,8 @@ func xaBeX64FpxScalarize(ins any, fn any, n any) any {
 		func() any { if alEqual(ety, "f32") { return 4 }; return 8 }(),
 		v,
 		alTail(p),
-		[]any{alloc},
+		nil,
+		nil,
 	)
 	ld := xaAirMkInst(
 		ds,
@@ -5030,7 +5046,7 @@ func xaBeX64FpxScalarize(ins any, fn any, n any) any {
 		nil,
 		nil,
 	)
-	return alCons(alHead(r), reverse(alCons(ld, alTail(r))))
+	return alCons(alAt(r, 0), xaAppendFast(reverse(alAt(r, 1)), alCons(alloc, xaAppendFast(reverse(alAt(r, 2)), []any{ld}))))
 }
 
 // Consume one original block's instructions, splicing in cold calls and SSA joins as necessary.
@@ -5463,24 +5479,16 @@ func xaBeX64FpxPreconds(rtMod any) any {
 	return p
 }
 
-// Rebuild split blocks in original order, keeping one shared SSA load per dispatch feature per function.
+// Rebuild split blocks in original order; `flags` names the feature each dispatch kind reads at its own guard.
 // local
-func xaBeX64FpxRewriteBlocks(bs any, b any, fn any, flags any, n any, start any, rev any) any {
+func xaBeX64FpxRewriteBlocks(bs any, b any, fn any, flags any, n any, rev any) any {
 	if (b >= xaAirVNblks(bs)) {
 		return xaAirListToVec(reverse(rev))
 	} else {
 		blk := xaAirVBlkAt(bs, b)
 		is := xaAirBlkInsts(blk)
-		r := xaBeX64FpxRewrite(
-			xaBeX64VecToList(is),
-			fn,
-			blk,
-			flags,
-			n,
-			func() any { if (b == 0) { return start }; return nil }(),
-			rev,
-		)
-		return xaBeX64FpxRewriteBlocks(bs, alWrap((b + 1)), fn, flags, alAt(r, 0), nil, alAt(r, 1))
+		r := xaBeX64FpxRewrite(xaBeX64VecToList(is), fn, blk, flags, n, nil, rev)
+		return xaBeX64FpxRewriteBlocks(bs, alWrap((b + 1)), fn, flags, alAt(r, 0), alAt(r, 1))
 	}
 }
 
@@ -5554,14 +5562,7 @@ func xaBeX64LegalizeFpx(orig any, p any, runtime any) any {
 	if (mask == 0) {
 		return marked
 	} else {
-		f := xaBeX64FpxFresh("w13fma_", 0, fn)
-		h := xaBeX64FpxFresh("w13f16_", 0, fn)
-		start := func() any { if ((mask & 1) == 0) { return nil }; return []any{xaBeX64FpxRead(alHead(f), "avx2-fma")} }()
-		reads := func() any { if ((mask & 2) == 0) { return start }; return alCons(xaBeX64FpxRead(alHead(h), "f16c"), start) }()
-		return xaAirOptRebuildFn(
-			marked,
-			xaBeX64FpxRewriteBlocks(bs, 0, fn, []any{alHead(f), alHead(h)}, 1, reads, nil),
-		)
+		return xaAirOptRebuildFn(marked, xaBeX64FpxRewriteBlocks(bs, 0, fn, []any{"avx2-fma", "f16c"}, 1, nil))
 	}
 }
 
@@ -5640,8 +5641,8 @@ func xaBeX64SdotSave(xs any, off any, storeP any, st any) any {
 	}
 }
 
-// Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel.
-// local
+// Four dot temporaries may need to avoid four live XMM locations, so use a wider pool than ordinary isel. Public:
+// the FP16 narrowing in src/xa_be_x64_isel_b.aln shares it, and a per-module (XAO) build links the two modules.
 func xaBeX64SdotTemp(avoid any) any {
 	return xaBeX64PickTempLoop([]any{15, 14, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13}, avoid)
 }

@@ -1456,7 +1456,10 @@ def xa_air_l_finish_args_call_fn(data, vnames, kstk, st):
     callee_rty = ("val" if (rcc is None) else tail(rcc))
     rty_ok = al_equal(callee_rty, xa_air_l_rcc_cur_rty(st0))
     tg = xa_air_l_tail_retguard_kind(st0)
-    bm = xa_bor_utbl_bmask(fname, xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5))
+    bm = xa_bor_utbl_bmask(
+        xa_air_l_dual_root(fname, xa_air_l_st_fnsigs(st0)),
+        xa_air_l_nth_or_nil(xa_air_l_st_fbip(st0), 5)
+    )
     battrs = ([["bmask", bm]] if (bm > 0) else None)
     if (xa_list_len(vnames) > 1030):
         return xa_air_l_cont([sym("err"), "Too many call arguments (max 1030)"], kstk, st0)

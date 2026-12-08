@@ -272,9 +272,11 @@ export function xaAirM4bTmplLinkAt(s: unknown, i: unknown, n: unknown): unknown 
   }
 }
 
-/** Read the optional feature-precondition lines between link metadata and machine records. */
-// local
-function xaAirM4bTmplReadFpre(text: unknown, i: unknown, n: unknown, p: unknown): unknown {
+/**
+ * Read the optional feature-precondition lines between link metadata and machine records (public: the MIR
+ * emitter in src/xa_comp_mod_mir.aln reads them too, so a per-module XAO build must link it).
+ */
+export function xaAirM4bTmplReadFpre(text: unknown, i: unknown, n: unknown, p: unknown): unknown {
   if (((i >= n) || (!(al_truthy(stringEqAt(text, i, "(fpre ")))))) {
     return cons(i, p);
   } else {

@@ -2921,9 +2921,9 @@ function xaPass1Loop(insts, pos, vbase, tbl) {
 
 /**
  * Fuse the all-numeric check into sizing when emitting data. A mixed stream retries from the original
- * position and label table, returning `(numeric-insts size . labels)` for pass 2.
+ * position and label table, returning `(numeric-insts size . labels)` for pass 2. Public: src/xa_comp_mod_mir.aln
+ * sizes its data the same way, so a per-module XAO build must link it.
  */
-// local
 function xaPass1Data(insts, pos, vbase, tbl) {
   const p1 = xaPass1Loop(insts, pos, vbase, tbl);
   if ((p1 === null)) {

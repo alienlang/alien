@@ -2207,7 +2207,8 @@ xav_check_inst_operands_b(Ins, FnName, Idx, Op, Alen) ->
             true -> nil;
             false -> (FnName ++ "@" ++ al_str(Idx) ++ ": invalid imul-rri operand")
         end;
-        AlCase_1 when AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 113; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131 -> case ((Alen =:= 4) andalso
+        AlCase_1 when AlCase_1 =:= 108; AlCase_1 =:= 109; AlCase_1 =:= 110; AlCase_1 =:= 113; AlCase_1 =:= 123; AlCase_1 =:= 124; AlCase_1 =:= 125; AlCase_1 =:= 129; AlCase_1 =:= 130; AlCase_1 =:= 131 -> case (((Alen =:= 4) orelse
+                ((Alen =:= 5) andalso ((Op =:= 110) orelse (Op =:= 125)) andalso (al_nth(4, Ins) =:= 0))) andalso
             al_truthy(xav_reg_ok_p(al_nth(1, Ins))) andalso
             al_truthy(xav_reg_ok_p(al_nth(2, Ins))) andalso
             al_truthy(xav_reg_ok_p(al_nth(3, Ins)))) of
