@@ -3,7 +3,7 @@
 ;;; read, the cumulative interim 1xx cap (and at most 8 interim heads), 101 refused, the declared and chunked body caps,
 ;;; the raw multi-header list in wire order, keep-alive reuse versus no-reuse, plaintext PoolErrConnect versus TLS
 ;;; PoolErrTlsOrConnect and PoolErrTrust, pre-I/O validation, a TLS round trip, no PSK ticket cached or resumed across
-;;; no-reuse HTTPS calls, a TLS read failure under a 15 ms deadline answered PoolErrReset, a closed pool answered
+;;; no-reuse HTTPS calls, a TLS read failure under a 15 ms deadline answered PoolErrReset0, a closed pool answered
 ;;; PoolErrClosed at once, and existing http-pool-request-pinned and read-http-response-cap behavior unchanged.
 ;;; Run with:
 ;;;   build/alien --acr --strict-types -O2 --lib-dir lib --file tests/web/w8_pool_ex_acr_test.aln --run main
@@ -11,6 +11,7 @@
 
 (import result :as res)
 (import acr_net :as net)
+(import acr_supervisor :as sup)
 (import acr_tls :as tls)
 (import acr_http_parse :as hp)
 (import acr_http_client :as hc)
@@ -79,6 +80,9 @@
     ((equal path "/many-interim") (cat (rep-str "HTTP/1.1 100 Continue\r\n\r\n" 9 nil) (ok-wire)))
     ((equal path "/switch") "HTTP/1.1 101 Switching Protocols\r\nUpgrade: websocket\r\nConnection: Upgrade\r\n\r\n")
     ((equal path "/eof-body") "HTTP/1.1 200 OK\r\nConnection: close\r\n\r\nuntil-eof")
+    ((equal path "/partial-head") "HTTP/1.1 200 OK\r\nContent-Len")
+    ((equal path "/partial-body") "HTTP/1.1 200 OK\r\nContent-Length: 5\r\n\r\nok")
+    ((equal path "/only-interim") "HTTP/1.1 100 Continue\r\n\r\n")
     (t nil)))
 
 ;; Serve scripted requests on fd (keep-alive) until EOF; /slow never answers and /trickle trickles a head.
@@ -90,7 +94,8 @@
           ((equal path "/slow") (sleep-ms 4000) (net/acr-tcp-close fd))
           ((equal path "/trickle") (trickle fd "HTTP/1.1 200 OK\r\nX-Trickle: aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa\r\n\r\n" 0 150) (net/acr-tcp-close fd))
           ((null w) (net/acr-tcp-close fd))
-          ((equal path "/eof-body") (net/acr-tcp-write-opt fd w 2000) (net/acr-tcp-close fd))
+          ((or (equal path "/eof-body") (equal path "/partial-head") (equal path "/partial-body") (equal path "/only-interim"))
+           (net/acr-tcp-write-opt fd w 2000) (net/acr-tcp-close fd))
           (t (net/acr-tcp-write-opt fd w 2000) (conn-loop fd)))))))
 
 ;; Accept loop of the scripted peer.
@@ -124,9 +129,9 @@
     ((res/Err e)
      (match e
        ((pool/PoolErrInvalid w) (cat "invalid:" w)) ((pool/PoolErrTrust) "trust") ((pool/PoolErrConnect) "connect")
-       ((pool/PoolErrTlsOrConnect) "tls-or-connect") ((pool/PoolErrReset) "reset") ((pool/PoolErrTimeout) "timeout")
-       ((pool/PoolErrHeadTooLarge) "head-too-large") ((pool/PoolErrBodyTooLarge) "body-too-large")
-       ((pool/PoolErrProtocol w) (cat "protocol:" w)) ((pool/PoolErrClosed) "closed")))))
+       ((pool/PoolErrTlsOrConnect) "tls-or-connect") ((pool/PoolErrReset0) "reset0") ((pool/PoolErrReset) "reset")
+       ((pool/PoolErrTimeout) "timeout") ((pool/PoolErrHeadTooLarge) "head-too-large") ((pool/PoolErrBodyTooLarge) "body-too-large")
+       ((pool/PoolErrProtocol w) (cat "protocol:" w)) ((pool/PoolErrBusy) "busy") ((pool/PoolErrClosed) "closed")))))
 
 ;; Body of an Ok result ("" otherwise).
 (def- body-of ((r (res/Result pool/HttpPoolRespEx pool/HttpPoolErr))) -> str
@@ -282,7 +287,7 @@
             (if (null c1) nil (tls/acr-tls-read c1 5000))
             (net/acr-tcp-close fd)))))))
 
-;; A TLS read failure inside a short (<= 15 ms) deadline is PoolErrReset, not a spin until PoolErrTimeout; a closed
+;; A TLS read failure inside a short (<= 15 ms) deadline is PoolErrReset0, not a spin until PoolErrTimeout; a closed
 ;; pool answers PoolErrClosed at once even under a 500 ms deadline; max-response-bytes above 1 GiB is refused.
 (def- test-short-and-closed ((port0 i64)) -> bool (!io !fs-ro !actors !try)
   (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs))) (pin (if (null pk) "" pk))
@@ -297,12 +302,176 @@
              (ms (since-ms t0)))
         (net/acr-tcp-close lfd)
         (chk "keep-alive TLS warm-up" (equal (tag warm) "ok:200"))
-        (chk "TLS read failure under a 15 ms deadline is PoolErrReset" (and (equal (tag r) "reset") (fx< ms 15)))))
+        (chk "TLS read failure under a 15 ms deadline is PoolErrReset0" (and (equal (tag r) "reset0") (fx< ms 15)))))
     (chk "max-response-bytes above 1 GiB refused" (equal (tag (get-ex p "http" (dial) port0 "/ok" (opts 2000 65536 2147483648 t)))
                                                           "invalid:ERR_POOL_LIMIT"))
     (chk "closing pool" (pool/http-pool-close p))
     (let* ((t1 (net/acr-monotonic-ns)) (rc (get-ex p "http" (dial) port0 "/ok" (opts 500 65536 0 nil))) (ms1 (since-ms t1)))
       (chk "closed pool answers PoolErrClosed at once" (and (equal (tag rc) "closed") (fx< ms1 250))))))
+
+;; Once any response bytes arrive, neither a partial head nor a partial body may trigger stale retry.
+(def- test-partial-reset ((p pool/HttpPool) (port i64) (cnt (pid CntMsg)) (path str)) -> bool (!io !fs-ro !actors !try)
+  (let* ((d (dial)) (warm (get-ex p "http" d port "/ok" (opts 3000 65536 0 nil)))
+         (before (cnt-read cnt)) (r (get-ex p "http" d port path (opts 3000 65536 0 nil))))
+    (chk (cat "partial response is not retried: " path)
+      (and (equal (tag warm) "ok:200") (equal (tag r) "reset") (fx= before (cnt-read cnt))))))
+
+;; Produce exactly one 16 KiB TLS record of HTTP data, followed by a second record in the same write.
+(def- read-ahead-wire () -> str
+  (let* ((head "HTTP/1.1 200 OK\r\nContent-Length: 16000\r\nX-Pad: ")
+         (suffix "\r\n\r\n")
+         (pad (fx- 384 (fx+ (len head) (len suffix)))))
+    (cat head (rep-str "a" pad nil) suffix (rep-str "b" 16000 nil) "unclassified TLS record")))
+
+;; TLS peer for the delayed-body and buffered-record cases, closing as soon as the exchange ends.
+(def- tls-script-peer ((lfd i64) (cfg tls/TLSServerCfg) (script sym)) -> bool (!io !fs-ro !actors !try)
+  (let ((fd (net/acr-tcp-accept-opt lfd 5000)))
+    (if (null fd) nil
+      (let* ((c (tls/acr-tls-accept-fd-opts fd cfg 5000)) (rd (if (null c) nil (tls/acr-tls-read c 5000))))
+        (if (null rd) nil
+          (let ((next (if (eq script 'ahead) (tls/acr-tls-write (car rd) (read-ahead-wire))
+                        (let ((head (tls/acr-tls-write (car rd) "HTTP/1.1 200 OK\r\nContent-Length: 2\r\n\r\n")))
+                          (sleep-ms 1250)
+                          (if (null head) nil (tls/acr-tls-write head "ok"))))))
+            (if (null next) nil
+              (let ((stop (tls/acr-tls-read next 3500)))
+                (if (null stop) nil (tls/acr-tls-close (car stop)))))))
+        (net/acr-tcp-close fd)))))
+
+;; Check that the TCP/TLS deadlines are not interchangeable, and unread TLS records prevent pooling.
+(def- test-tls-script ((script sym) (ms i64) (expected str)) -> bool (!io !fs-ro !actors !try)
+  (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs)))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1"))) (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pk) (null lp) (null cfg)) (chk "TLS script setup" nil)
+      (let* ((lfd (car lp)) (port (cdr lp)) (_s (spawn tls-script-peer (list lfd cfg script)))
+             (p (pool/http-pool-new (pool/http-pool-default-opts)))
+             (d (pool/http-pool-dial "127.0.0.1" "alien" "script" (map 'pin pk)))
+             (r (get-ex p "https" d port "/ok" (opts ms 65536 0 nil)))
+             (idle (pool/httppoolstats-idle-conns (pool/http-pool-stats p))))
+        (chk (cat "TLS script " (str script) " expected " expected ", got " (tag r)) (equal (tag r) expected))
+        (if (eq script 'ahead)
+          (progn
+            (chk "TLS read-ahead forbids typed checkin" (and (fx= (len (body-of r)) 16000) (fx= idle 0)))
+            (spawn tls-script-peer (list lfd cfg script))
+            (let ((legacy (pool/http-pool-request-pinned p "https" d port "GET" "/ok" (map) "" ms)))
+              (chk "TLS read-ahead forbids legacy checkin"
+                (and (not (null legacy)) (fx= (len (pool/httppoolresp-body legacy)) 16000)
+                     (fx= (pool/httppoolstats-idle-conns (pool/http-pool-stats p)) 0)))))
+          t)
+        (chk "TLS script pool close" (pool/http-pool-close p))
+        (net/acr-tcp-close lfd)))))
+
+;; An expired absolute deadline must leave the TLS state untouched, even when the response is ready to read.
+(def- test-negative-tls-deadline () -> bool (!io !fs-ro !actors !try)
+  (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs)))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1"))) (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pk) (null lp) (null cfg)) (chk "negative TLS deadline setup" nil)
+      (let* ((lfd (car lp)) (_s (spawn tls-script-peer (list lfd cfg 'ahead)))
+             (c (tls/acr-tls-connect-pinned "127.0.0.1" (cdr lp) pk 5000))
+             (c1 (if (null c) nil (tls/acr-tls-write c "GET /ok HTTP/1.1\r\nHost: alien\r\n\r\n"))))
+        (if (null c1) (chk "negative TLS deadline connect and write" nil)
+          (let* ((r (hp/read-header-range-dl (hp/DlTls c1) "" "\r\n\r\n" 4096 -1))
+                 (_c (chk "negative TLS deadline times out" (eq (hp/dlres-tag r) 'timeout)))
+                 (r1 (hp/read-header-range-dl (hp/dlres-src r) "" "\r\n\r\n" 4096 (fx+ (sys-time-ns) 5000000000))))
+            (chk "TLS read after negative deadline gets the original response" (eq (hp/dlres-tag r1) 'ok))
+            (match (hp/dlres-src r1) ((hp/DlTls next) (tls/acr-tls-close next)) (_ nil))))
+        (net/acr-tcp-close lfd)))))
+
+;; Pool holder regression protocol: the peer signals only once it has received the leased socket's request.
+(data LeaseProbe (LeaseReady) (LeaseEof (eof bool)))
+
+;; Wait for the test's request, then confirm that borrower death closes the transport, not just the slot.
+(def- lease-probe-peer ((lfd i64) (me (pid LeaseProbe)) (warm bool)) -> bool (!io !actors)
+  (let ((fd (net/acr-tcp-accept-opt lfd 3000)))
+    (if (null fd) nil
+      (progn
+        (if warm (progn (hp/read-header-block fd "" 65536 3000 0) (net/acr-tcp-write-opt fd (ok-wire) 3000)) nil)
+        (let ((r (hp/read-header-block fd "" 65536 3000 0)))
+          (if (eq (at r 0) 'ok) (send me (LeaseReady)) nil)
+          (let ((eof (net/acr-tcp-read-opt fd 1 2500)))
+            (send me (LeaseEof (equal eof "")))))
+        (net/acr-tcp-close fd)))))
+
+;; Exercise reclamation both for a freshly opened connection and one removed from the idle pool.
+(def- test-lease-holder-down ((warm bool)) -> bool (!io !fs-ro !actors !try)
+  (let ((lp (net/acr-tcp-listen-opt 0)))
+    (if (null lp) (chk "lease probe listener" nil)
+      (let* ((lfd (car lp)) (port (cdr lp)) ((me (pid LeaseProbe)) (self))
+             (p (pool/http-pool-new (pool/http-pool-default-opts)))
+             (_p (spawn lease-probe-peer (list lfd me warm)))
+             (_w (if warm (chk "lease probe warmup" (equal (tag (get-ex p "http" (dial) port "/ok" (opts 3000 65536 0 nil))) "ok:200")) t))
+             (holder (spawn (lambda () (tag (get-ex p "http" (dial) port "/hold" (opts 10000 65536 0 nil)))) nil)))
+        (check-holder-close holder p)
+        (net/acr-tcp-close lfd)))))
+
+;; Test cleanup after the holder has begun its exchange and no longer owns the original TLS epoch.
+(def- check-holder-close ((holder (pid str)) (p pool/HttpPool)) -> bool (!io !actors)
+  (chk "lease probe saw request" (recv-match ((LeaseReady) t) ((:after 3000) nil)))
+  (monitor holder)
+  (sup/exit-actor holder 'kill)
+  (chk "abandoned lease closed the socket" (recv-match ((LeaseEof eof) eof) ((:after 3000) nil)))
+  (chk "lease holder down" (recv-match ((list 'down who _) :when (equal who holder) t) ((:after 2000) nil)))
+  (chk "abandoned lease reclaimed the slot" (fx= (pool/httppoolstats-active-conns (pool/http-pool-stats p)) 0))
+  (chk "lease probe pool close" (pool/http-pool-close p)))
+
+;; After receiving a TLS request, wait for raw transport EOF rather than accepting a TLS read timeout.
+(def- lease-probe-tls ((lfd i64) (me (pid LeaseProbe)) (cfg tls/TLSServerCfg)) -> bool (!io !fs-ro !actors !try)
+  (let ((fd (net/acr-tcp-accept-opt lfd 3000)))
+    (if (null fd) nil
+      (let* ((c (tls/acr-tls-accept-fd-opts fd cfg 3000)) (rd (if (null c) nil (tls/acr-tls-read c 3000))))
+        (if (null rd) nil (send me (LeaseReady)))
+        (send me (LeaseEof (equal (net/acr-tcp-read-opt fd 1 2500) "")))
+        (net/acr-tcp-close fd)))))
+
+;; A fresh HTTPS lease must be reclaimable even after request writes have advanced the TLS epoch.
+(def- test-tls-holder-down () -> bool (!io !fs-ro !actors !try)
+  (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs)))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs) (map 'alpn "http/1.1"))) (lp (net/acr-tcp-listen-opt 0)))
+    (if (or (null pk) (null cfg) (null lp)) (chk "TLS lease probe setup" nil)
+      (let* ((lfd (car lp)) (port (cdr lp)) ((me (pid LeaseProbe)) (self))
+             (p (pool/http-pool-new (pool/http-pool-default-opts)))
+             (d (pool/http-pool-dial "127.0.0.1" "alien" "hold" (map 'pin pk)))
+             (_p (spawn lease-probe-tls (list lfd me cfg)))
+             (holder (spawn (lambda () (tag (get-ex p "https" d port "/hold" (opts 10000 65536 0 nil)))) nil)))
+        (check-holder-close holder p)
+        (net/acr-tcp-close lfd)))))
+
+;; Dial the same server under many distinct reuse keys to exercise global origin eviction.
+(def- churn-origins ((p pool/HttpPool) (port i64) (n i64)) -> bool (!io !fs-ro !actors !try)
+  (if (fx= n 0) t
+    (let* ((d (pool/http-pool-dial "127.0.0.1" "app.test" (str n) (map)))
+           (r (get-ex p "http" d port "/ok" (opts 3000 65536 0 nil))))
+      (chk "origin churn request" (equal (tag r) "ok:200"))
+      (churn-origins p port (fx- n 1)))))
+
+;; A pool retains at most 256 quiescent origins, even with a long idle TTL.
+(def- test-origin-cap ((port i64)) -> bool (!io !fs-ro !actors !try)
+  (let ((p (pool/http-pool-new (pool/http-pool-default-opts))))
+    (churn-origins p port 260)
+    (let ((s (pool/http-pool-stats p)))
+      (chk "origin cap evicts idle sockets" (and (fx= (pool/httppoolstats-idle-conns s) 256) (fx>= (pool/httppoolstats-idle-evictions s) 4))))
+    (chk "origin cap pool close" (pool/http-pool-close p))))
+
+;; Expired tickets disappear even if the pool never checks that TLS origin out again.
+(def- test-ticket-expiry () -> bool (!io !fs-ro !actors !try)
+  (let* ((cs (tls/acr-tls-self-signed-cert)) (pk (tls/acr-tls-cert-pubkey (car cs)))
+         (cfg (tls/acr-tls-server-cfg-opts (car cs) (cdr cs)
+                (map 'alpn "http/1.1" 'ticket-key "w8-pool-expiring-ticket-key" 'ticket-lifetime "2")))
+         (lp (net/acr-tcp-listen-opt 0)) ((cnt (pid CntMsg)) (spawn cnt-loop (list 0)))
+         (p (pool/http-pool-new (pool/make-httppoolopts 1 250 5000 1 (map)))))
+    (if (or (null pk) (null lp) (null cfg)) (chk "short-ticket peer setup" nil)
+      (let* ((lfd (car lp)) (_s (spawn psk-accept (list lfd cfg cnt)))
+             (d (pool/http-pool-dial "127.0.0.1" "alien" "short-ticket" (map 'pin pk)))
+             (r (get-ex p "https" d (cdr lp) "/ok" (opts 5000 65536 0 nil))))
+        (chk "short-lived ticket initially cached"
+          (and (equal (tag r) "ok:200") (fx= (pool/httppoolstats-psk-tickets-cached (pool/http-pool-stats p)) 1)))
+        (sleep-ms 3100)
+        (let ((s (pool/http-pool-stats p)))
+          (chk "expired cached ticket and idle connection pruned"
+            (and (fx= (pool/httppoolstats-psk-tickets-cached s) 0) (fx= (pool/httppoolstats-idle-conns s) 0))))
+        (net/acr-tcp-close lfd)))
+    (send cnt (CntStop))
+    (chk "short-ticket pool close" (pool/http-pool-close p))))
 
 ;; Existing entry points unchanged: http-pool-request-pinned flattens headers, read-http-response-cap still parses.
 (def- test-parity ((p pool/HttpPool) (port i64)) -> bool (!io !fs-ro !actors !try)
@@ -328,6 +497,18 @@
     (test-noreuse-psk)
     (test-short-and-closed port)
     (test-parity p port)
+    (test-partial-reset p port cnt "/partial-head")
+    (test-partial-reset p port cnt "/partial-body")
+    (test-partial-reset p port cnt "/only-interim")
+    (test-tls-script 'ahead 5000 "ok:200")
+    (test-tls-script 'delay 5000 "ok:200")
+    (test-tls-script 'delay 650 "timeout")
+    (test-negative-tls-deadline)
+    (test-lease-holder-down nil)
+    (test-lease-holder-down t)
+    (test-tls-holder-down)
+    (test-origin-cap port)
+    (test-ticket-expiry)
     (chk "pool close" (pool/http-pool-close p))
     (net/acr-tcp-close lfd)
     (send cnt (CntStop))

@@ -371,11 +371,13 @@
   (struct HttpReadEx (tag sym) (why str) (resp (? HttpRespEx)) (rest str) (src DlSrc))
 
   ;; HttpReadEx of a failed -dl read: 'too-large becomes big, a clean EOF or read failure before any byte of the first
-  ;; head becomes 'closed / 'reset, and every other failure 'timeout, 'reset or 'protocol.
+  ;; head becomes 'closed / 'reset0. EOF or transport failure after any response bytes is 'reset.
   (def- ex-fail ((r DlRes) (first bool) (big sym)) -> HttpReadEx
     (let ((tg (dlres-tag r)))
       (make-httpreadex (cond ((eq tg 'timeout) 'timeout) ((eq tg 'too-large) big) ((and first (eq tg 'eof)) 'closed)
-                             ((and first (eq tg 'err)) 'reset0) ((or (eq tg 'err) (eq tg 'err-partial)) 'reset) (t 'protocol))
+                             ((and first (eq tg 'err)) 'reset0)
+                             ((or (eq tg 'err) (eq tg 'err-partial) (eq tg 'eof) (eq tg 'eof-partial)) 'reset)
+                             (t 'protocol))
         (dlres-data r) nil "" (dlres-src r))))
 
   ;; Raw (name . OWS-trimmed value) header lines of the validated head blk[i, n) in wire order.
@@ -436,5 +438,6 @@
         (make-httpreadex 'ok ""
           (make-httprespex status ver hl hb (dlres-data br)
             (and (not no-body) (or has-te has-cl) (fx= (len (dlres-rest br)) 0) (not (and has-te (equal ver "HTTP/1.0")))
+                 (match (dlres-src br) ((DlTls c) (fx= (len (tls/acr-tls-read-ahead c)) 0)) (_ t))
                  (http-should-keep-alive-p ver hm)))
           (dlres-rest br) (dlres-src br))))))
