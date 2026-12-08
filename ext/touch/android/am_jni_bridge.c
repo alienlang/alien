@@ -1019,7 +1019,7 @@ Java_com_alien_touch_AlienJniBridge_nativeApplyDeltaAmdp(JNIEnv *env, jclass cls
     jsize dlen = (*env)->GetArrayLength(env, amdp);
     if (blen <= 0 || dlen <= 0 || (uint64_t)blen > AM_BC_MAX_BYTES ||
         (uint64_t)dlen > AM_BC_MAX_BYTES) return NULL;
-    size_t cap = (size_t)blen + (size_t)dlen + 4096U;
+    size_t cap = (size_t)blen + (size_t)dlen * 2U + 4096U;
     if (cap > AM_BC_MAX_BYTES) cap = AM_BC_MAX_BYTES;
     uint8_t *b = (uint8_t *)malloc((size_t)blen);
     uint8_t *d = (uint8_t *)malloc((size_t)dlen);

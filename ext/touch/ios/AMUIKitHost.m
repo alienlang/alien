@@ -2258,7 +2258,7 @@ AMUIKitOps am_uikit_host_ops(void) {
                   outAmbc:(NSData **)outAmbc {
   if (!_alienHost || !amdp.length || !baseAmbc.length) return AM_ERR_INVALID;
   if (baseAmbc.length > AM_BC_MAX_BYTES || amdp.length > AM_BC_MAX_BYTES) return AM_ERR_INVALID;
-  size_t cap = baseAmbc.length + amdp.length + 4096U;
+  size_t cap = baseAmbc.length + amdp.length * 2U + 4096U;
   if (cap > AM_BC_MAX_BYTES) cap = AM_BC_MAX_BYTES;
   NSMutableData *patched = [NSMutableData dataWithLength:cap];
   if (!patched) return AM_ERR_OOM;

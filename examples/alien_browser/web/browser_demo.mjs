@@ -435,7 +435,7 @@ function childSignal(parent, ms) {
   };
 }
 
-async function fetchText(url, signal, ms, opts = {}) {
+async function fetchText(url, signal, ms, opts = {}, wrapPlain = true) {
   const c = childSignal(signal, ms);
   try {
     const resp = await fetch(url, { ...opts, signal: c.signal, redirect: "follow", credentials: "omit" });
@@ -443,7 +443,7 @@ async function fetchText(url, signal, ms, opts = {}) {
     const type = resp.headers.get("content-type") || "";
     let text = await resp.text();
     if (!text.trim()) throw new Error("empty response");
-    if (/^text\/plain/i.test(type) && !/<html|<body|<p|<div/i.test(text.slice(0, 2048))) {
+    if (wrapPlain && /^text\/plain/i.test(type) && !/<html|<body|<p|<div/i.test(text.slice(0, 2048))) {
       text = `<!doctype html><html><body><pre>${escapeHtml(text)}</pre></body></html>`;
     }
     return text;
@@ -642,7 +642,8 @@ async function fetchUrlHtml(rawUrl, signal) {
   for (const a of attempts) {
     if (signal && signal.aborted) throw new DOMException("aborted", "AbortError");
     try {
-      const raw = await fetchText(a.url, signal, a.ms, a.opts || {});
+      const wrapPlain = a.kind !== "jina" && !/\.aml(?:\?|#|$)/i.test(a.pageUrl || u.href);
+      const raw = await fetchText(a.url, signal, a.ms, a.opts || {}, wrapPlain);
       if (a.kind === "jina") {
         if (/^(?:Title:\s*Error|Warning:\s*Target URL returned error|Failed to fetch)|AsyncSocketException|ERR_SSL_/i.test(raw.slice(0, 300))) {
           throw new Error("upstream TLS/connection error");

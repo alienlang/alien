@@ -71,7 +71,10 @@
                    (next-w (cdr ar)))
               (print (cat "[dev] seq=" (str seq) " mode=err watch_us=" watch-us
                           " compile_us=" (str compile-us) " ack=" (if (null ack) "eof" ack)))
-              (if once 0 (daemon-loop proc app-path sess (+ seq 1) once prefer-delta next-w))))
+              (cond
+                ((null ack) 1)
+                (once 0)
+                (t (daemon-loop proc app-path sess (+ seq 1) once prefer-delta next-w)))))
            ((ic/IncOk next-sess ambc amdp stats)
             (let ((m (ic/incstats-mode stats)))
               (if (= m (ic/INC-MODE-NOOP))
@@ -92,9 +95,10 @@
                               " wire_bytes=" (str (len wire))
                               " kind=" (if use-delta "amdp" "ambc")
                               " ack=" (if (null ack) "eof" ack)))
-                  (if once
-                    0
-                    (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta next-w)))))))))
+                  (cond
+                    ((null ack) 1)
+                    (once 0)
+                    (t (daemon-loop proc app-path next-sess (+ seq 1) once prefer-delta next-w))))))))))
       (t (daemon-loop proc app-path sess seq once prefer-delta nil)))))
 
 (def xa-cli-main () -> i64 (!io !fs !fs-ro !exec !try)

@@ -1980,6 +1980,35 @@ static void test_amdp_apply_delta(void) {
         free(amdp);
     }
 
+    /* (f) Large new_str_count (1100 empty strings): AMBC str_entries add +4B per string
+     * beyond AMDP's 4B length prefix, so output exceeds l_base + amdp_len + 4096U and
+     * requires at least l_base + 2*amdp_len + 4096U (matching Android/iOS host caps). */
+    {
+        uint32_t nstr = 1100U;
+        size_t alen = AM_AMDP_HDR_SIZE + (size_t)nstr * 4U;
+        uint8_t *amdp = (uint8_t *)calloc(1, alen);
+        REQUIRE(amdp != NULL);
+        am_wr_u32(amdp, AM_AMDP_MAGIC);
+        am_wr_u16(amdp + 4, AM_AMDP_VERSION);
+        am_sha256(base, l_base - AM_BC_SHA256_BYTES, amdp + 8);
+        am_wr_u32(amdp + 76, nstr);
+        size_t ol = 0;
+        /* First apply with dummy target SHA to obtain the real patched AMBC digest. */
+        int rc0 = am_bc_apply_delta(base, l_base, amdp, alen, out, AM_BC_MAX_BYTES, &ol);
+        CHECK_EQ(rc0, AM_ERR_VERIFY);
+        uint32_t out_total = am_rd_u32(out + 8);
+        REQUIRE(out_total > AM_AMBC_HDR_SIZE + AM_BC_SHA256_BYTES && out_total <= AM_BC_MAX_BYTES);
+        am_sha256(out, (size_t)out_total - AM_BC_SHA256_BYTES, amdp + 40);
+        size_t old_cap = l_base + alen + 4096U;
+        size_t safe_cap = l_base + alen * 2U + 4096U;
+        if (safe_cap > AM_BC_MAX_BYTES) safe_cap = AM_BC_MAX_BYTES;
+        CHECK(out_total > old_cap);
+        CHECK_EQ(am_bc_apply_delta(base, l_base, amdp, alen, out, old_cap, &ol), AM_ERR_OOM);
+        CHECK_EQ(am_bc_apply_delta(base, l_base, amdp, alen, out, safe_cap, &ol), AM_OK);
+        CHECK_EQ(ol, (size_t)out_total);
+        free(amdp);
+    }
+
     free(out);
     free(base);
     free(tgt1);
@@ -2221,7 +2250,48 @@ static void test_hot_reload_live_auto_migrate(void) {
         free(tmod);
     }
 
-    puts("[PASS] Suite 6: hot_reload_live + AUTO_MIGRATE (add/remove/reorder/type/vec/ADT/iOS)");
+    /* (i) AUTO_MIGRATE OOM fallback resets app->frame arena & VM budgets so
+     * clean init() reset succeeds instead of cascading into AM_ERR_OOM. */
+    {
+        AmApp *a4 = am_app_create(0);
+        REQUIRE(a4 != NULL);
+        size_t l_w2 = 0, l_w3 = 0;
+        uint8_t *w2 = build_wrap_mod(&l_w2, false);
+        uint8_t *w3 = build_wrap_mod(&l_w3, true);
+        REQUIRE(am_app_load_bytecode(a4, w2, l_w2) == AM_OK);
+        mount_viewport(a4);
+        /* Tighten frame arena so am_amst_decode_amstval + init + structural_migrate
+         * exhausts frame, while a fresh reset init() + view() fits cleanly. */
+        size_t orig_cap = a4->frame.cap;
+        a4->frame.cap = 1024U;
+        uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+        int rc = am_app_hot_reload_live(a4, w3, l_w3, NULL, 0, flags, &pe, &me, &rep);
+        if (rc == AM_STATUS_MEASURE_PENDING) rc = drive_measures(a4, rc, &pe, &me);
+        a4->frame.cap = orig_cap;
+        CHECK_EQ(rc, AM_STATUS_PATCH_PENDING);
+        CHECK_EQ(rep.mode, AM_RELOAD_MODE_RESET);
+        CHECK_EQ(rep.was_full_reset, 1);
+        REQUIRE(am_app_commit(a4, pe.pending_token) == AM_OK);
+        am_app_destroy(a4);
+        free(w2);
+        free(w3);
+    }
+
+    /* (j) Wave 3 profile: pre-mount hot_reload_live rejects empty opt_vp (§A.5.3 parity). */
+    {
+        AmApp *a5 = am_app_create_with_config_profile(AM_PROFILE_WAVE3_V1, 0, &AM_SLAB_COMPACT);
+        REQUIRE(a5 != NULL);
+        int64_t v0[3] = { 10, 20, 0 };
+        size_t l_m = 0;
+        uint8_t *m = build_theme_mod(&l_m, DESC_THEME2, sizeof(DESC_THEME2), 2, v0, NULL);
+        REQUIRE(am_app_load_bytecode(a5, m, l_m) == AM_OK);
+        uint32_t flags = AM_RELOAD_FLAG_DIFF | AM_RELOAD_FLAG_AUTO_MIGRATE;
+        CHECK_EQ(am_app_hot_reload_live(a5, m, l_m, NULL, 0, flags, &pe, &me, &rep), AM_ERR_INVALID);
+        am_app_destroy(a5);
+        free(m);
+    }
+
+    puts("[PASS] Suite 6: hot_reload_live + AUTO_MIGRATE (add/remove/reorder/type/vec/ADT/iOS/OOM-fallback)");
 }
 
 /* ========================================================================= */
