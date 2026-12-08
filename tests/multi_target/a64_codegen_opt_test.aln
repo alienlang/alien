@@ -181,8 +181,8 @@
                        "      (= (code i64) (l.select ok1 c2 (i 1)))\n"
                        "      (ret code))))\n"))
          (_w1 (write-file mod-file (ac-fmsub-air-mod nil)))
-         (_w2 (write-file x64-fma-in (cat (ac-fmsub-air-mod t) drv "((\"label\" \"rt_has_avx2_fma\") (\"quad-data\" 1))\n")))
-         (_w3 (write-file x64-sse-in (cat sse-mod drv "((\"label\" \"rt_has_avx2_fma\") (\"quad-data\" 0))\n")))
+         (_w2 (write-file x64-fma-in (cat (ac-fmsub-air-mod t) drv "((\"label\" \"rt_has_avx2_fma\") (\"quad-data\" 1))\nt\n")))
+         (_w3 (write-file x64-sse-in (cat sse-mod drv "((\"label\" \"rt_has_avx2_fma\") (\"quad-data\" 0))\nt\n")))
          (r1 (sys-exec (list "build/alien-compiler" "--call" "xa-be-x64-emit-air-raw-elf"
                              "--aln-file-arg" x64-fma-in "--out-elf" x64-fma-elf) ""))
          (r2 (sys-exec (list "build/alien-compiler" "--call" "xa-be-x64-emit-air-raw-elf"
