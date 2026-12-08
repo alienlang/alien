@@ -476,7 +476,8 @@
                    (mk-alien-job env "examples/mvc/alienmvc_live.aln -O2" 'ret42 "42" nil
                      (list "--acr" "--strict-types" "-O2" "--file" "examples/mvc/alienmvc_live.aln" "--run" "main"))
                    (mk-acr-job env dir "mvc_w8_auth_acr_test" "-O2" nil)
-                   (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))))
+                   (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O2" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
+                   (mk-acr-job env dir "mvc_w8_integrated_test" "-O2" nil)))
          (acr-o1 (if fast nil
                    (list
                      (mk-acr-job env dir "mvc_fullstack_test" "-O1" nil)
@@ -490,7 +491,8 @@
                      (mk-acr-job env dir "mvc_w8_admin_acr_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_w8_live_acr_test" "-O1" nil)
                      (mk-acr-job env dir "mvc_w8_auth_acr_test" "-O1" nil)
-                     (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1"))))))
+                     (mk-acr-job env dir "mvc_w8_oidc_acr_test" "-O1" (list (cons "ALIEN_WEB_CLIENT_ALLOW_LOOPBACK_TEST" "1")))
+                     (mk-acr-job env dir "mvc_w8_integrated_test" "-O1" nil))))
          (ap-jobs (list
                     (mk-ap-job env dir "ap-web" "alienpic/mvc/web_app" 'marker "[PASS] alienpic/mvc/web_app"
                       (list "--acr" "--strict-types" "-O2" "--file" "examples/alienpic/mvc/web_app.aln" "--run" "main"))

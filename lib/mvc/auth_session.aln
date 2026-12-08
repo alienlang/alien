@@ -730,8 +730,10 @@
   (def- drain-maint () -> bool !actors
     (recv-match ((MtAdmitted _ _) (drain-maint)) ((MtStopped _) (drain-maint)) ((:after 0) t)))
 
-  ;; Ask the maintenance actor to repair uid now (fire and forget).
-  (def maint-repair ((m (pid MaintMsg)) (uid i64)) -> bool (!actors !try) (safe-send m (MtRepair uid)))
+  ;; Ask the maintenance actor to repair uid now (fire and forget, nil when it is gone). It needs no !try, so request
+  ;; guards keep the (!io !actors) row of section 5.7; a full mailbox raises in the request, which answers 500.
+  (def maint-repair ((m (pid MaintMsg)) (uid i64)) -> bool !actors
+    (if (__acr_rt_pid_alive m) (progn (send m (MtRepair uid)) t) nil))
 
   ;; Stop the maintenance actor (idempotent; bounded by deadline-ms).
   (def maint-stop ((m (pid MaintMsg)) (deadline-ms i64)) -> bool (!io !actors !try)
