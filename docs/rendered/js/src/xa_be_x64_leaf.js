@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 142 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 145 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3514,5 +3514,118 @@ function xaBeX64Tier2DumpEvData(afn, ninsts, xcmdata) {
 /** Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts`. */
 function xaBeX64Tier2DumpEv(afn, ninsts) {
   return xaBeX64Tier2DumpEvTgtData(afn, ninsts, xaAirRaTargetX64(), null);
+}
+
+/** Resolves the `i`-th destination `xloc` of a multi-dst `l.isa` instruction. */
+// local
+function xaBeX64IsaDstXloc(dsts, i, locMap, vmap, fr) {
+  return xaBeX64VregLoc(xaAirVDstName(nth(i, dsts)), locMap, vmap, fr);
+}
+
+/** Lowers x86-64 port I/O (`in8/16/32`, `out8/16/32`) and MSR (`rdmsr`, `wrmsr`) `l.isa` ops. */
+// local
+function xaBeX64LowerIsaIo(kind, dsts, args, locMap, vmap, fr, dataMap, st) {
+  if ((al_equal(kind, "x64-in8") || al_equal(kind, "x64-in16") || al_equal(kind, "x64-in32"))) {
+    const d0 = xaBeX64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const op = (al_equal(kind, "x64-in8") ? 227n : (al_equal(kind, "x64-in16") ? 228n : 229n));
+    const s1 = xaBeX64LoadOpGpr(nth(0n, args), 2n, locMap, vmap, fr, null, dataMap, st);
+    const s2 = ((op === 229n) ? s1 : xaBeX64Emit([163n, 0n, 0n], s1));
+    const __th_1 = s2;
+    const __th_2 = xaBeX64Emit([op], __th_1);
+    return xaBeX64StoreGpr(d0, 0n, __th_2);
+  } else if ((al_equal(kind, "x64-out8") || al_equal(kind, "x64-out16") || al_equal(kind, "x64-out32"))) {
+    const op = (al_equal(kind, "x64-out8") ? 230n : (al_equal(kind, "x64-out16") ? 231n : 232n));
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadOpGpr(nth(1n, args), 11n, locMap, vmap, fr, null, dataMap, __th_1);
+    const __th_3 = xaBeX64LoadOpGpr(nth(0n, args), 2n, locMap, vmap, fr, null, dataMap, __th_2);
+    const __th_4 = xaBeX64Emit([1n, 0n, 11n], __th_3);
+    return xaBeX64Emit([op], __th_4);
+  } else if (al_equal(kind, "x64-rdmsr")) {
+    const d0 = xaBeX64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadOpGpr(nth(0n, args), 1n, locMap, vmap, fr, null, dataMap, __th_1);
+    const __th_3 = xaBeX64Emit([233n], __th_2);
+    const __th_4 = xaBeX64Emit([34n, 2n, 32n], __th_3);
+    const __th_5 = xaBeX64Emit([25n, 0n, 2n], __th_4);
+    return xaBeX64StoreGpr(d0, 0n, __th_5);
+  } else {
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadOpGpr(nth(1n, args), 11n, locMap, vmap, fr, null, dataMap, __th_1);
+    const __th_3 = xaBeX64LoadOpGpr(nth(0n, args), 1n, locMap, vmap, fr, null, dataMap, __th_2);
+    const __th_4 = xaBeX64Emit([1n, 0n, 11n], __th_3);
+    const __th_5 = xaBeX64Emit([1n, 2n, 11n], __th_4);
+    const __th_6 = xaBeX64Emit([35n, 2n, 32n], __th_5);
+    return xaBeX64Emit([234n], __th_6);
+  }
+}
+
+/**
+ * Lowers privileged & ISA x86-64 `l.isa` instructions (`in/out`, `rdmsr/wrmsr`, `cpuid`, `rdtsc`, `rdrand/rdseed`, `hlt`);
+ * fails closed on any non-x86-64 or unknown ISA kind.
+ */
+function xaBeX64LowerIsa(ins, dsts, args, locMap, vmap, fr, dataMap, st) {
+  const ka = xaAirVGetAttr(xaAirInstAttrs(ins), "isa");
+  const kind = (((!(ka === null)) && stringp(tail(ka))) ? tail(ka) : "");
+  if ((al_equal(kind, "x64-in8") ||
+    al_equal(kind, "x64-in16") ||
+    al_equal(kind, "x64-in32") ||
+    al_equal(kind, "x64-out8") ||
+    al_equal(kind, "x64-out16") ||
+    al_equal(kind, "x64-out32") ||
+    al_equal(kind, "x64-rdmsr") ||
+    al_equal(kind, "x64-wrmsr"))) {
+    return xaBeX64LowerIsaIo(kind, dsts, args, locMap, vmap, fr, dataMap, st);
+  } else if (al_equal(kind, "x64-rdtsc")) {
+    const d0 = xaBeX64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([68n], __th_1);
+    const __th_3 = xaBeX64Emit([34n, 2n, 32n], __th_2);
+    const __th_4 = xaBeX64Emit([25n, 0n, 2n], __th_3);
+    return xaBeX64StoreGpr(d0, 0n, __th_4);
+  } else if ((al_equal(kind, "x64-rdrand") || al_equal(kind, "x64-rdseed"))) {
+    const d0 = xaBeX64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const d1 = xaBeX64IsaDstXloc(dsts, 1n, locMap, vmap, fr);
+    const op = (al_equal(kind, "x64-rdrand") ? 235n : 236n);
+    const __th_1 = st;
+    const __th_2 = xaBeX64Emit([op, 0n], __th_1);
+    const __th_3 = xaBeX64Emit([140n, "b", 2n], __th_2);
+    const __th_4 = xaBeX64Emit([141n, 2n], __th_3);
+    const __th_5 = xaBeX64Emit([1n, 11n, 2n], __th_4);
+    const __th_6 = xaBeX64Emit([61n, 11n], __th_5);
+    const __th_7 = xaBeX64Emit([26n, 0n, 11n], __th_6);
+    const __th_8 = xaBeX64Emit([1n, 11n, 2n], __th_7);
+    const __th_9 = xaBeX64StoreGpr(d0, 0n, __th_8);
+    return xaBeX64StoreGpr(d1, 11n, __th_9);
+  } else if (al_equal(kind, "x64-cpuid")) {
+    const d0 = xaBeX64IsaDstXloc(dsts, 0n, locMap, vmap, fr);
+    const d1 = xaBeX64IsaDstXloc(dsts, 1n, locMap, vmap, fr);
+    const d2 = xaBeX64IsaDstXloc(dsts, 2n, locMap, vmap, fr);
+    const d3 = xaBeX64IsaDstXloc(dsts, 3n, locMap, vmap, fr);
+    const t0 = xaBeX64FrTmp0(fr);
+    const t1 = xaBeX64FrTmp1(fr);
+    const t2 = xaBeX64FrTmp2(fr);
+    const __th_1 = st;
+    const __th_2 = xaBeX64LoadOpGpr(nth(1n, args), 11n, locMap, vmap, fr, null, dataMap, __th_1);
+    const __th_3 = xaBeX64LoadOpGpr(nth(0n, args), 0n, locMap, vmap, fr, null, dataMap, __th_2);
+    const __th_4 = xaBeX64Emit([1n, 1n, 11n], __th_3);
+    const __th_5 = xaBeX64Emit([3n, 5n, t0, 3n], __th_4);
+    const __th_6 = xaBeX64Emit([103n], __th_5);
+    const __th_7 = xaBeX64Emit([1n, 11n, 3n], __th_6);
+    const __th_8 = xaBeX64Emit([2n, 3n, 5n, t0], __th_7);
+    const __th_9 = xaBeX64Emit([3n, 5n, t2, 11n], __th_8);
+    const __th_10 = xaBeX64Emit([3n, 5n, t0, 1n], __th_9);
+    const __th_11 = xaBeX64Emit([3n, 5n, t1, 2n], __th_10);
+    const __th_12 = xaBeX64StoreGpr(d0, 0n, __th_11);
+    const __th_13 = xaBeX64Emit([2n, 11n, 5n, t2], __th_12);
+    const __th_14 = xaBeX64StoreGpr(d1, 11n, __th_13);
+    const __th_15 = xaBeX64Emit([2n, 11n, 5n, t0], __th_14);
+    const __th_16 = xaBeX64StoreGpr(d2, 11n, __th_15);
+    const __th_17 = xaBeX64Emit([2n, 11n, 5n, t1], __th_16);
+    return xaBeX64StoreGpr(d3, 11n, __th_17);
+  } else if (al_equal(kind, "x64-hlt")) {
+    return xaBeX64Emit([237n], st);
+  } else {
+    throw new Error(("xa_be_x64: unsupported or wrong-arch l.isa kind: " + kind));
+  }
 }
 

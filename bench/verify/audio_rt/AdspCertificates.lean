@@ -175,12 +175,13 @@ theorem modular_range (env : Nat → Int) (k : Nat) (lo hi : Int) (a : IExpr) :
 /-! ## Program cost model (design section 6.3)
 
 Step and template code is straight-line operations, `if`, counted loops, and loops bounded by a constant that
-may exit early. Each executed operation costs 1; a counted loop costs, per iteration, its body plus 1 for the
-test and step, plus 1 to exit; a bounded loop is charged at its maximum iteration count; an `if` costs 1 plus
-the arm taken. -/
+may exit early. Each executed operation costs 1 (`prim`), and code that executes no operation, such as an empty
+arm or loop body, costs 0 (`skip`); a counted loop costs, per iteration, its body plus 1 for the test and step,
+plus 1 to exit; a bounded loop is charged at its maximum iteration count; an `if` costs 1 plus the arm taken. -/
 
 /-- Program shapes of the step dialect and the template. -/
 inductive Prog where
+  | skip
   | prim
   | chain (a b : Prog)
   | branch (t e : Prog)
@@ -189,6 +190,7 @@ inductive Prog where
 
 /-- The checker's static cost bound. -/
 def staticBound : Prog → Nat
+  | .skip => 0
   | .prim => 1
   | .chain a b => staticBound a + staticBound b
   | .branch t e => 1 + max (staticBound t) (staticBound e)
@@ -197,6 +199,7 @@ def staticBound : Prog → Nat
 
 /-- `Runs p c`: some execution of `p` (any arm choices, any early exits) costs `c`. -/
 inductive Runs : Prog → Nat → Prop where
+  | skip : Runs .skip 0
   | prim : Runs .prim 1
   | chain {a b ca cb} : Runs a ca → Runs b cb → Runs (.chain a b) (ca + cb)
   | branchT {t e c} : Runs t c → Runs (.branch t e) (1 + c)
@@ -221,6 +224,7 @@ exit, costs at most the checker's static bound. -/
 theorem cost_le_bound : ∀ {p c}, Runs p c → c ≤ staticBound p := by
   intro p c h
   induction h with
+  | skip => simp [staticBound]
   | prim => simp [staticBound]
   | chain _ _ iha ihb => simp only [staticBound]; omega
   | branchT _ ih => simp only [staticBound]; omega

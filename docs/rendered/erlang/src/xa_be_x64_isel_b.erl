@@ -3859,7 +3859,10 @@ xa_be_x64_lower_inst_op(Ins, Ipos, AirFn, Ctx, St, Opstr, C0, C2) ->
                             true -> xa_be_x64_move_op_to_xloc(D0Xloc, al_car(Args), LocMap, Vmap, Fr, nil, DataMap, St);
                             false -> case (Opstr =:= "l.icache.flush") of
                                 true -> St;
-                                false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
+                                false -> case (Opstr =:= "l.isa") of
+                                    true -> xa_be_x64_lower_isa(Ins, Dsts, Args, LocMap, Vmap, Fr, DataMap, St);
+                                    false -> error(("Unsupported AIR-L instruction in xa_be_x64: " ++ Opstr))
+                                end
                             end
                         end;
                         98 -> xa_be_x64_lower_inst_op_lb(

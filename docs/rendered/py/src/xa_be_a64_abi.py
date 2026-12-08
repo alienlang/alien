@@ -2555,6 +2555,13 @@ def xa_be_a64_mir_inst_op(ins, opstr, c0, vmap, vrep_m, target, all_caller_clobs
                 else xa_be_a64_mir_build_defs_loop(def_vids, 0, vrep_m, True, None, 0, None, None, 0, 0, None, None)
             )
             return xa_air_ra_mk_minst(opstr, uses, defs, ["x0", "x1", "x2", "x3", "x4", "x5", "x8"], 0)
+        elif (al_num_eq(c2, 105) and al_equal(opstr, "l.isa")):
+            ka = xa_air_v_get_attr(xa_air_inst_attrs(ins), "isa")
+            kind = (tail(ka) if ((not (ka is None)) and stringp(tail(ka))) else "")
+            clobbers = (cons("flags", all_caller_clobs) if (al_equal(kind, "a64-hvc0") or al_equal(kind, "a64-smc0")) else (["flags"] if (al_equal(kind, "a64-rndr") or al_equal(kind, "a64-rndrrs")) else None))
+            uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None)
+            defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m)
+            return xa_air_ra_mk_minst(opstr, uses, defs, clobbers, 0)
         else:
             uses = xa_be_a64_mir_add_uses_nofixed(raw_args, vmap, vrep_m, None)
             defs = xa_be_a64_mir_plain_defs(def_vids, vrep_m)

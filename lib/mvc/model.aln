@@ -1054,25 +1054,24 @@
              ((OpPutRow t0 _ sid) (and (fx= t0 tid) (fx= sid tid)))
              (_ nil)))))
 
-  ;; Split leading consecutive fast auto-PK inserts for tid into (rows-in-order . (qwrites-in-order . rest)).
-  (def- take-tid-puts ((qs (list QWrite)) (tid i64) (rs (list dbt/DbRow)) (qacc (list QWrite)))
-      -> (tuple (list dbt/DbRow) (list QWrite) (list QWrite))
+  ;; Split leading consecutive fast auto-PK inserts for tid into (rows-in-order . count . rest).
+  (def- take-tid-puts ((qs (list QWrite)) (tid i64) (rs (list dbt/DbRow)) (cnt i64))
+      -> (tuple (list dbt/DbRow) i64 (list QWrite))
     (if (or (null qs) (not (same-tid-fast-put-p (car qs) tid)))
-      (vec (reverse rs) (reverse qacc) qs)
-      (let ((q (car qs)))
-        (match (car (qwrite-ops q))
-          ((OpPutRow _ row0 _) (take-tid-puts (cdr qs) tid (cons row0 rs) (cons q qacc)))
-          (_ (vec (reverse rs) (reverse qacc) qs))))))
+      (vec (reverse rs) cnt qs)
+      (match (car (qwrite-ops (car qs)))
+        ((OpPutRow _ row0 _) (take-tid-puts (cdr qs) tid (cons row0 rs) (fx+ cnt 1)))
+        (_ (vec (reverse rs) cnt qs)))))
 
-  ;; Append GrpOk results for bulk-staged auto-PK rows onto reversed acc.
-  (def- push-bulk-outs ((qs (list QWrite)) (pks (list i64)) (acc (list GrpOut))) -> (list GrpOut)
-    (if (or (null qs) (null pks)) acc
-      (push-bulk-outs (cdr qs) (cdr pks)
-        (cons (GrpOk (qwrite-ref (car qs)) (qwrite-rto (car qs)) (list (car pks)) nil 0 1) acc))))
+  ;; Append GrpOk results for rem bulk-staged auto-PK rows starting at pk onto reversed acc.
+  (def- push-bulk-outs ((qs (list QWrite)) (rem i64) (pk i64) (acc (list GrpOut))) -> (list GrpOut)
+    (if (or (fx<= rem 0) (null qs)) acc
+      (push-bulk-outs (cdr qs) (fx- rem 1) (fx+ pk 1)
+        (cons (GrpOk (qwrite-ref (car qs)) (qwrite-rto (car qs)) (list pk) nil 0 1) acc))))
 
   ;; Stage each queued write batch against tx in order; buffers _mvc_seq increments across fast auto-PK inserts.
   (def- group-stage-loop ((tx st/DbTxn) (metas (map i64 ResolvedMeta)) (qs (list QWrite)) (now-ms i64) (clk WriterClock)
-                          (seqs (map i64 i64)) (ok-cnt i64) (acc (list GrpOut)))
+                          (emit-ops bool) (seqs (map i64 i64)) (ok-cnt i64) (acc (list GrpOut)))
       -> (res/Result (tuple st/DbTxn i64 (list GrpOut)) dbt/DbErr) !io
     (if (null qs)
       (res/result-map (rf/flush-group-seqs tx (mig/MVC-TBL-SEQ) (map-keys seqs) seqs)
@@ -1088,27 +1087,27 @@
              (if (and (fx= tid sid)
                       (let ((rm (get metas tid))) (or (null rm) (null (resolvedmeta-unique-specs rm))))
                       (rf/unindexed-table-p (st/dbtxn-staging-snap tx) tid))
-               (let* ((run (take-tid-puts qs tid nil nil))
-                      (rows-b (at run 0)) (qs-b (at run 1)) (rest (at run 2))
+               (let* ((run (take-tid-puts qs tid nil 0))
+                      (rows-b (at run 0)) (cnt-b (at run 1)) (rest (at run 2))
                       (cur (rf/group-seq-cur tx (mig/MVC-TBL-SEQ) seqs tid)))
-                 (match (rf/stage-unindexed-auto-puts tx tid cur rows-b)
-                   ((res/Ok tup)
-                    (group-stage-loop (at tup 0) metas rest now-ms clk (put seqs tid (at tup 1))
-                      (fx+ ok-cnt (len qs-b)) (push-bulk-outs qs-b (at tup 2) acc)))
+                 (match (rf/stage-unindexed-auto-puts-opts tx tid cur rows-b emit-ops)
+                   ((res/Ok pr)
+                    (group-stage-loop (car pr) metas rest now-ms clk emit-ops (put seqs tid (cdr pr))
+                      (fx+ ok-cnt cnt-b) (push-bulk-outs qs cnt-b (fx+ cur 1) acc)))
                    ((res/Err _)
                     (match (stage-fast-put tx metas seqs tid row0 sid)
                       ((res/Err e)
-                       (group-stage-loop tx metas (cdr qs) now-ms clk seqs ok-cnt
+                       (group-stage-loop tx metas (cdr qs) now-ms clk emit-ops seqs ok-cnt
                          (cons (GrpErr (qwrite-ref q) (qwrite-rto q) (mig/db-err->repo-err e)) acc)))
                       ((res/Ok tup)
-                       (group-stage-loop (at tup 0) metas (cdr qs) now-ms clk (at tup 1) (fx+ ok-cnt 1)
+                       (group-stage-loop (at tup 0) metas (cdr qs) now-ms clk emit-ops (at tup 1) (fx+ ok-cnt 1)
                          (cons (GrpOk (qwrite-ref q) (qwrite-rto q) (list (at tup 2)) nil 0 1) acc)))))))
                (match (stage-fast-put tx metas seqs tid row0 sid)
                  ((res/Err e)
-                  (group-stage-loop tx metas (cdr qs) now-ms clk seqs ok-cnt
+                  (group-stage-loop tx metas (cdr qs) now-ms clk emit-ops seqs ok-cnt
                     (cons (GrpErr (qwrite-ref q) (qwrite-rto q) (mig/db-err->repo-err e)) acc)))
                  ((res/Ok tup)
-                  (group-stage-loop (at tup 0) metas (cdr qs) now-ms clk (at tup 1) (fx+ ok-cnt 1)
+                  (group-stage-loop (at tup 0) metas (cdr qs) now-ms clk emit-ops (at tup 1) (fx+ ok-cnt 1)
                     (cons (GrpOk (qwrite-ref q) (qwrite-rto q) (list (at tup 2)) nil 0 1) acc))))))
             (_ (res/Err (dbt/DbErrConflict "bad fast op"))))
           (res/result-and-then (rf/flush-group-seqs tx (mig/MVC-TBL-SEQ) (map-keys seqs) seqs)
@@ -1117,10 +1116,10 @@
                        (lambda ((_ bool)) -> (res/Result BatchAcc dbt/DbErr)
                          (exec-write-ops-loop (make-batchacc tx0 nil nil 0 0) metas ops now-ms clk)))
                 ((res/Err e)
-                 (group-stage-loop tx0 metas (cdr qs) now-ms clk (map) ok-cnt
+                 (group-stage-loop tx0 metas (cdr qs) now-ms clk emit-ops (map) ok-cnt
                    (cons (GrpErr (qwrite-ref q) (qwrite-rto q) (mig/db-err->repo-err e)) acc)))
                 ((res/Ok bacc)
-                 (group-stage-loop (batchacc-tx bacc) metas (cdr qs) now-ms clk (map) (fx+ ok-cnt 1)
+                 (group-stage-loop (batchacc-tx bacc) metas (cdr qs) now-ms clk emit-ops (map) (fx+ ok-cnt 1)
                    (cons (GrpOk (qwrite-ref q) (qwrite-rto q) (reverse (batchacc-ids bacc))
                            (batchacc-claimed bacc) (batchacc-dlq bacc) (batchacc-affected bacc)) acc))))))))))
 
@@ -1158,6 +1157,7 @@
 
   ;; Group-commit up to 128 queued async write batches in one atomic publish and one Reader delta broadcast.
   ;; A lone auto-PK insert also takes the group path so it is staged by the bulk unindexed append.
+  ;; In DurableMemory mode with all Readers behind, emit-ops is nil so LSN advances by the condensed op count.
   (def- writer-exec-group ((ws WriterState) (qs (list QWrite))) -> WriterState (!fs !fs-ro !io !actors !try)
     (if (and (null (cdr qs)) (not (solo-fast-put-p (car qs))))
       (let ((q (car qs)))
@@ -1167,36 +1167,38 @@
             (now-ms (writer-now-ms ws)) (clk (make-writerclock (writerstate-wall-offset-ms ws) (if (writerstate-test-clock-enabled ws) (writerstate-test-clock-ms ws) -1))))
         (if (or (writerstate-fenced ws) (mig/diskdb-fenced-p ddb0))
           (progn (send-group-err qs (core/RepoErrFenced "writer fenced until recovery")) (writerstate-with-fenced ws t))
-          (match (mig/disk-db-exec-txn-checked ddb0
-                   (lambda ((tx0 st/DbTxn)) -> (res/Result (pair st/DbTxn (pair (list GrpOut) (list st/TxnOp))) dbt/DbErr)
-                     (res/result-and-then (group-stage-loop tx0 metas qs now-ms clk (map) 0 nil)
-                       (lambda ((st (tuple st/DbTxn i64 (list GrpOut)))) -> (res/Result (pair st/DbTxn (pair (list GrpOut) (list st/TxnOp))) dbt/DbErr)
-                         (let ((tx1 (at st 0)) (okc (at st 1)) (outs (at st 2)))
-                           (if (fx= okc 0)
-                             (res/Err (dbt/DbErrConflict "group-noop"))
-                             (let* ((nr (writerstate-nreaders ws))
-                                    (all-behind (and (fx> nr 0) (fx= (writerstate-behind-mask ws) (fx- (fxshl 1 nr) 1))))
-                                    (ops-out (if all-behind nil (rf/coalesce-seq-txn-ops (st/dbtxn-ops tx1)))))
-                               (res/Ok (cons tx1 (cons outs ops-out))))))))))
-            ((mig/DiskTxnOk db1 out)
-              (let* ((sn1 (mig/diskdb-snap db1))
-                     (ntx (st/dbsnap-tx-id sn1))
-                     (nlsn (st/dbsnap-lsn sn1))
-                     (outs (car out))
-                     (tx-ops (cdr out))
-                     (f1 (mig/diskdb-fenced-p db1))
-                     (ws1 (writer-with-db ws db1 f1))
-                     (ws1b (if (fx> (st/db-snap-count sn1 (mig/MVC-TBL-REVOKED-SIDS)) 0)
-                             (progn (kill-no-rev-pid (writerstate-no-rev-pid ws1)) (send (writerstate-revoke-wm ws1) (WmBump ntx nil)) (writerstate-with-no-rev-pid ws1 nil))
-                             ws1))
-                     (ws2 (writer-publish-async ws1b ntx nlsn tx-ops now-ms)))
-                (send-group-outs outs ntx nlsn f1)
-                ws2))
-            ((mig/DiskTxnErr db1 e)
-             (let* ((f1 (mig/diskdb-fenced-p db1)) (ws1 (writer-with-db ws db1 f1)))
-               (if f1
-                 (progn (send-group-err qs (core/RepoErrFenced (dbt/db-err-msg e))) ws1)
-                 (exec-solo-list ws1 qs)))))))))
+          (let* ((nr (writerstate-nreaders ws))
+                 (all-behind (and (fx> nr 0) (fx<= nr 60) (fx= (writerstate-behind-mask ws) (fx- (fxshl 1 nr) 1))))
+                 (durable-wal (match (mig/diskdb-mode ddb0) ((mig/DurableMemory) nil) (_ t)))
+                 (emit-ops (or (not all-behind) durable-wal)))
+            (match (mig/disk-db-exec-txn-checked ddb0
+                     (lambda ((tx0 st/DbTxn)) -> (res/Result (pair st/DbTxn (pair (list GrpOut) (list st/TxnOp))) dbt/DbErr)
+                       (res/result-and-then (group-stage-loop tx0 metas qs now-ms clk emit-ops (map) 0 nil)
+                         (lambda ((st (tuple st/DbTxn i64 (list GrpOut)))) -> (res/Result (pair st/DbTxn (pair (list GrpOut) (list st/TxnOp))) dbt/DbErr)
+                           (let ((tx1 (at st 0)) (okc (at st 1)) (outs (at st 2)))
+                             (if (fx= okc 0)
+                               (res/Err (dbt/DbErrConflict "group-noop"))
+                               (let ((ops-out (if all-behind nil (rf/coalesce-seq-txn-ops (st/dbtxn-ops tx1)))))
+                                 (res/Ok (cons tx1 (cons outs ops-out))))))))))
+              ((mig/DiskTxnOk db1 out)
+                (let* ((sn1 (mig/diskdb-snap db1))
+                       (ntx (st/dbsnap-tx-id sn1))
+                       (nlsn (st/dbsnap-lsn sn1))
+                       (outs (car out))
+                       (tx-ops (cdr out))
+                       (f1 (mig/diskdb-fenced-p db1))
+                       (ws1 (writer-with-db ws db1 f1))
+                       (ws1b (if (fx> (st/db-snap-count sn1 (mig/MVC-TBL-REVOKED-SIDS)) 0)
+                               (progn (kill-no-rev-pid (writerstate-no-rev-pid ws1)) (send (writerstate-revoke-wm ws1) (WmBump ntx nil)) (writerstate-with-no-rev-pid ws1 nil))
+                               ws1))
+                       (ws2 (writer-publish-async ws1b ntx nlsn tx-ops now-ms)))
+                  (send-group-outs outs ntx nlsn f1)
+                  ws2))
+              ((mig/DiskTxnErr db1 e)
+               (let* ((f1 (mig/diskdb-fenced-p db1)) (ws1 (writer-with-db ws db1 f1)))
+                 (if f1
+                   (progn (send-group-err qs (core/RepoErrFenced (dbt/db-err-msg e))) ws1)
+                   (exec-solo-list ws1 qs))))))))))
 
   ;; Handle one WriterCmd and return nil on WriterStop or the next WriterState otherwise.
   (def- writer-step ((ws WriterState) (cmd WriterCmd)) -> (? WriterState) (!fs !fs-ro !io !actors !try)
@@ -1927,6 +1929,9 @@
         (def ,(mksym n "-paginate-after") ((mvc_r mvc.model/MvcRepo) (mvc_after i64) (mvc_lim i64)) -> (result/Result (list ,name) mvc.core/RepoErr) (!io !actors)
           (mvc.model/mvc__decode-packed-list-chunks
             (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubPkScanAsc (,tid) mvc_after mvc_lim)) ,dec))
+        (def ,(mksym n "-paginate-after-json") ((mvc_r mvc.model/MvcRepo) (mvc_after i64) (mvc_lim i64)) -> (result/Result str mvc.core/RepoErr) (!io !actors)
+          (,(mksym "packed->" n "-chunks-json")
+            (mvc.model/repo-read-packed-chunks mvc_r 0 (mvc.model/SubPkScanAsc (,tid) mvc_after mvc_lim))))
         (def ,(mksym n "-count") ((mvc_r mvc.model/MvcRepo)) -> (result/Result i64 mvc.core/RepoErr) (!io !actors)
           (mvc.model/repo-count mvc_r (,tid)))
         (def ,(mksym n "-create-tx!") ((mvc_r mvc.model/MvcRepo) (mvc_cs (mvc.core/Changeset ,name))) -> (result/Result (pair ,name i64) mvc.core/RepoErr) (!io !actors)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 153 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 154 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -809,6 +809,21 @@ def xav_amir_rt_data_lbl_p(lbl) -> bool:
             lambda: xav_amir_rt_data_global_p(lbl, c3)
         )
 
+# Validate D4a privileged & entropy x86-64 MIR opcodes `227..237` (rejecting privileged ops under `--strict-unpriv`).
+# local
+def xav_amir_check_d4a_isa(ins, fn_name: str, idx: int, strict_p: bool, op: int, alen: int) -> str | None:
+    if (al_num_eq(op, 235) or al_num_eq(op, 236)):
+        if (al_num_eq(alen, 2) and al_truthy(xav_reg_ok_p(xav_i1(ins)))):
+            return None
+        else:
+            return (fn_name + "@" + str(idx) + ": invalid rdrand/rdseed operand in op " + str(op))
+    elif al_truthy(strict_p):
+        return (fn_name + "@" + str(idx) + ": forbidden privileged ISA op under --strict-unpriv: " + str(op))
+    elif (not al_num_eq(alen, 1)):
+        return (fn_name + "@" + str(idx) + ": unexpected operands on 0-arg op " + str(op))
+    else:
+        return None
+
 # Check structure and operand bounds for AIR-emitted x86-64 MIR via O(1) `case op` dispatch.
 # Handles extended opcodes (AIR SIMD 164..176, FSGSBASE 177..178, paddb 179, movdqu-xrip 180, pcmpgtb 181, ror r64 183,
 # minsd/maxsd 184..185, I/O fences 186, scale-1 SIB qword load/store 187/188, tzcnt 189, SIB qword read-modify-write 190, align32 191,
@@ -822,12 +837,12 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
         alen = xav_list_len(ins)
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 226) or
+            (op > 237) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or
             al_num_eq(op, 182)):
-            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..226: " + str(op))
+            return (fn_name + "@" + str(idx) + ": MIR opcode out of range 0..237: " + str(op))
         else:
             __xar_case_k = op
             if al_equal(__xar_case_k, 0) or al_equal(__xar_case_k, 5) or al_equal(__xar_case_k, 6) or al_equal(__xar_case_k, 7) or al_equal(__xar_case_k, 8) or al_equal(__xar_case_k, 9) or al_equal(__xar_case_k, 15) or al_equal(__xar_case_k, 16) or al_equal(__xar_case_k, 17) or al_equal(__xar_case_k, 47) or al_equal(__xar_case_k, 180):
@@ -1037,6 +1052,8 @@ def xav_amir_check_inst_bounds[V](ins, fn_name: str, idx: int, local_lbls: dict[
                     return (fn_name + "@" + str(idx) + ": forbidden raw syscall under --strict-unpriv")
                 else:
                     return xav_check_inst_bounds(ins, fn_name, idx, local_lbls, fn_entries)
+            elif al_equal(__xar_case_k, 227) or al_equal(__xar_case_k, 228) or al_equal(__xar_case_k, 229) or al_equal(__xar_case_k, 230) or al_equal(__xar_case_k, 231) or al_equal(__xar_case_k, 232) or al_equal(__xar_case_k, 233) or al_equal(__xar_case_k, 234) or al_equal(__xar_case_k, 235) or al_equal(__xar_case_k, 236) or al_equal(__xar_case_k, 237):
+                return xav_amir_check_d4a_isa(ins, fn_name, idx, strict_p, op, alen)
             elif al_equal(__xar_case_k, 183):
                 if (al_num_eq(alen, 3) and
                     al_truthy(xav_reg_ok_p(xav_i1(ins))) and
@@ -1973,7 +1990,7 @@ def xav_amir_nhr_scan_insts(insts: list[Any], idx: int, blk_start: int, imap, l2
         )
         if ((not numberp(op)) or
             (op < 0) or
-            (op > 226) or
+            (op > 237) or
             al_num_eq(op, 146) or
             al_num_eq(op, 147) or
             al_num_eq(op, 149) or

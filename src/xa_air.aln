@@ -1006,6 +1006,7 @@
     ((equal op "l.hl.set")       '("l" "op" 1 1 16  1040))
     ((equal op "l.i64.to.ptr")   '("l" "op" 1 1 0   1024))
     ((equal op "l.icache.flush") '("l" "op" 2 2 128 1024))
+    ((equal op "l.isa")          '("l" "op" 0 4 131 1552))
     ((equal op "l.le")           '("l" "op" 2 2 0   0))
     ((equal op "l.lt")           '("l" "op" 2 2 0   0))
     ((equal op "l.load")         '("l" "op" 3 3 1   16))
@@ -2480,3 +2481,127 @@
       (equal nm "rt_ffi_write_leb128") (equal nm "rt_ffi_write_zigzag")
       (equal nm "rt_ffi_write_zigzag_from") (equal nm "rt_ffi_write_zigzag_array")
       (equal nm "rt_ffi_write_bytes") (equal nm "rt_ffi_write_i64_dec")))
+
+;; Returns `(arch nargs ndsts sysreg-dir)` for a known privileged `l.isa` intrinsic kind, or nil when unknown.
+(def xa-air-isa-info (kind)
+  (cond
+    ((or (equal kind "x64-in8") (equal kind "x64-in16") (equal kind "x64-in32") (equal kind "x64-rdmsr"))
+     '("x64" 1 1 nil))
+    ((or (equal kind "x64-out8") (equal kind "x64-out16") (equal kind "x64-out32") (equal kind "x64-wrmsr"))
+     '("x64" 2 0 nil))
+    ((equal kind "x64-cpuid") '("x64" 2 4 nil))
+    ((equal kind "x64-rdtsc") '("x64" 0 1 nil))
+    ((or (equal kind "x64-rdrand") (equal kind "x64-rdseed")) '("x64" 0 2 nil))
+    ((equal kind "x64-hlt") '("x64" 0 0 nil))
+    ((equal kind "a64-mrs") '("a64" 0 1 "r"))
+    ((equal kind "a64-msr") '("a64" 1 0 "w"))
+    ((or (equal kind "a64-rndr") (equal kind "a64-rndrrs")) '("a64" 0 2 nil))
+    ((or (equal kind "a64-hvc0") (equal kind "a64-smc0")) '("a64" 4 4 nil))
+    ((or (equal kind "a64-wfi") (equal kind "a64-dsb-sy") (equal kind "a64-dsb-ish")
+         (equal kind "a64-dsb-ishst") (equal kind "a64-isb"))
+     '("a64" 0 0 nil))
+    ((or (equal kind "a64-dc-cvac") (equal kind "a64-dc-civac")
+         (equal kind "a64-dc-ivac") (equal kind "a64-ic-ivau"))
+     '("a64" 1 0 nil))
+    (t nil)))
+
+;; Tail-recursively compares two strings of equal length ASCII case-insensitively.
+(def- xa-air-ascii-eq-ci-loop (a b i n)
+  (if (fx>= i n)
+    t
+    (let* ((ca (char-code-at a i))
+           (cb (char-code-at b i))
+           (ua (if (and (fx>= ca 97) (fx<= ca 122)) (fx- ca 32) ca))
+           (ub (if (and (fx>= cb 97) (fx<= cb 122)) (fx- cb 32) cb)))
+      (if (fx= ua ub) (xa-air-ascii-eq-ci-loop a b (fx+ i 1) n) nil))))
+
+;; True when string `a` equals ASCII uppercase string `b` case-insensitively.
+(def- xa-air-ascii-eq-ci (a b)
+  (and (stringp a) (fx= (len a) (len b)) (xa-air-ascii-eq-ci-loop a b 0 (len b))))
+
+;; Returns `(enc15 access)` (`"ro"`, `"wo"`, or `"rw"`) for an allowlisted AArch64 system register, or nil.
+(def xa-air-a64-sysreg-info (name)
+  (cond
+    ((xa-air-ascii-eq-ci name "CNTVCT_EL0")       '(24322 "ro"))
+    ((xa-air-ascii-eq-ci name "CNTFRQ_EL0")       '(24320 "ro"))
+    ((xa-air-ascii-eq-ci name "CNTV_CTL_EL0")     '(24345 "rw"))
+    ((xa-air-ascii-eq-ci name "CNTV_CVAL_EL0")    '(24346 "rw"))
+    ((xa-air-ascii-eq-ci name "CNTV_TVAL_EL0")    '(24344 "rw"))
+    ((xa-air-ascii-eq-ci name "MPIDR_EL1")        '(16389 "ro"))
+    ((xa-air-ascii-eq-ci name "ID_AA64ISAR0_EL1") '(16432 "ro"))
+    ((xa-air-ascii-eq-ci name "RNDR")             '(22816 "ro"))
+    ((xa-air-ascii-eq-ci name "RNDRRS")           '(22817 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_PMR_EL1")      '(16944 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IAR0_EL1")     '(17984 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_EOIR0_EL1")    '(17985 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_HPPIR0_EL1")   '(17986 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_BPR0_EL1")     '(17987 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_DIR_EL1")      '(18009 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_RPR_EL1")      '(18011 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_SGI1R_EL1")    '(18013 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_ASGI1R_EL1")   '(18014 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_SGI0R_EL1")    '(18015 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_IAR1_EL1")     '(18016 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_EOIR1_EL1")    '(18017 "wo"))
+    ((xa-air-ascii-eq-ci name "ICC_HPPIR1_EL1")   '(18018 "ro"))
+    ((xa-air-ascii-eq-ci name "ICC_BPR1_EL1")     '(18019 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_CTLR_EL1")     '(18020 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_SRE_EL1")      '(18021 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IGRPEN0_EL1")  '(18022 "rw"))
+    ((xa-air-ascii-eq-ci name "ICC_IGRPEN1_EL1")  '(18023 "rw"))
+    (t nil)))
+
+;; Checks that every operand in `args` has type `i64` for `l.isa`.
+(def- xa-air-v-check-isa-args (args valtbl fn-name blk-name src errs)
+  (if (null args)
+    errs
+    (let* ((ty (xa-air-v-op-type (car args) valtbl))
+           (e1 (if (and (not (null ty)) (xa-air-v-type-is-p ty "i64"))
+                 errs
+                 (xa-air-v-push-err errs fn-name blk-name src "l.isa operands must have type i64"))))
+      (xa-air-v-check-isa-args (cdr args) valtbl fn-name blk-name src e1))))
+
+;; Checks that every destination in `dsts` has type `i64` for `l.isa`.
+(def- xa-air-v-check-isa-dsts (dsts fn-name blk-name src errs)
+  (if (null dsts)
+    errs
+    (let* ((ty (xa-air-v-dst-type (car dsts)))
+           (e1 (if (xa-air-v-type-is-p ty "i64")
+                 errs
+                 (xa-air-v-push-err errs fn-name blk-name src "l.isa destinations must have type i64"))))
+      (xa-air-v-check-isa-dsts (cdr dsts) fn-name blk-name src e1))))
+
+;; Fail-closed AIR verifier check for privileged `l.isa` instructions (kind, arity, i64 types, and sysreg allowlist).
+(def xa-air-v-check-isa-inst (inst valtbl fn-name blk-name errs)
+  (let* ((attrs (xa-air-inst-attrs inst))
+         (args (xa-air-inst-args inst))
+         (dsts (xa-air-inst-dsts inst))
+         (src (xa-air-inst-src inst))
+         (ka (xa-air-v-get-attr attrs "isa"))
+         (kind (if (and (not (null ka)) (stringp (cdr ka))) (cdr ka) nil))
+         (info (if (null kind) nil (xa-air-isa-info kind))))
+    (if (null info)
+      (xa-air-v-push-err errs fn-name blk-name src "l.isa requires valid (attr isa ...) kind")
+      (let* ((nargs (nth 1 info))
+             (ndsts (nth 2 info))
+             (sdir (nth 3 info))
+             (e1 (if (fx= (xa-list-len args) nargs) errs
+                   (xa-air-v-push-err errs fn-name blk-name src (cat "l.isa wrong arg count for " kind))))
+             (e2 (if (fx= (xa-list-len dsts) ndsts) e1
+                   (xa-air-v-push-err e1 fn-name blk-name src (cat "l.isa wrong dst count for " kind))))
+             (e3 (xa-air-v-check-isa-args args valtbl fn-name blk-name src e2))
+             (e4 (xa-air-v-check-isa-dsts dsts fn-name blk-name src e3))
+             (sa (xa-air-v-get-attr attrs "sysreg")))
+        (if (null sdir)
+          (if (null sa) e4
+            (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa unexpected sysreg attr for " kind)))
+          (let* ((sname (if (and (not (null sa)) (stringp (cdr sa))) (cdr sa) nil))
+                 (sinfo (if (null sname) nil (xa-air-a64-sysreg-info sname))))
+            (cond
+              ((null sinfo)
+               (xa-air-v-push-err e4 fn-name blk-name src "l.isa unknown or disallowed AArch64 sysreg"))
+              ((and (equal sdir "r") (equal (nth 1 sinfo) "wo"))
+               (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot read write-only sysreg " sname)))
+              ((and (equal sdir "w") (equal (nth 1 sinfo) "ro"))
+               (xa-air-v-push-err e4 fn-name blk-name src (cat "l.isa cannot write read-only sysreg " sname)))
+              (t e4))))))))
