@@ -1948,6 +1948,10 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     {
       return xaBeA64Dproc2Word((237030400n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
     }
+    case sym("v-fmls"):
+    {
+      return xaBeA64Dproc2Word((245419008n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
+    }
     case sym("v-fcmeq"):
     {
       return xaBeA64Dproc2Word((237036544n | xaBeA64VFpArrBits(a1)), a2, a3, a4);
@@ -2369,7 +2373,7 @@ function xaBeA64InstWordG3(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
   }
 }
 
-/** Integer NEON encodings for the two-lane PQC arithmetic. */
+/** Extended integer NEON and binary16 conversion encodings. */
 // local
 function xaBeA64InstWordPq(op: unknown, a1: unknown, a2: unknown, a3: unknown, a4: unknown): unknown {
   switch (op) {
@@ -2392,6 +2396,50 @@ function xaBeA64InstWordPq(op: unknown, a1: unknown, a2: unknown, a3: unknown, a
     case sym("v-smull-s2"):
     {
       return xaBeA64Dproc2Word(245415936n, a1, a2, a3);
+    }
+    case sym("v-smull-s4"):
+    {
+      return xaBeA64Dproc2Word(241221632n, a1, a2, a3);
+    }
+    case sym("v-smull2-s4"):
+    {
+      return xaBeA64Dproc2Word(1314963456n, a1, a2, a3);
+    }
+    case sym("v-smull-h8"):
+    {
+      return xaBeA64Dproc2Word(237027328n, a1, a2, a3);
+    }
+    case sym("v-smull2-h8"):
+    {
+      return xaBeA64Dproc2Word(1310769152n, a1, a2, a3);
+    }
+    case sym("v-saddlp-s4"):
+    {
+      return xaBeA64Dproc2Word(1314924544n, a1, a2, 0n);
+    }
+    case sym("fcvt-sh"):
+    {
+      return xaBeA64Dproc2Word(518144000n, a1, a2, 0n);
+    }
+    case sym("fcvt-hs"):
+    {
+      return xaBeA64Dproc2Word(505659392n, a1, a2, 0n);
+    }
+    case sym("v-fcvtl-h"):
+    {
+      return xaBeA64Dproc2Word(237074432n, a1, a2, 0n);
+    }
+    case sym("v-fcvtl2-h"):
+    {
+      return xaBeA64Dproc2Word(1310816256n, a1, a2, 0n);
+    }
+    case sym("v-fcvtn-h"):
+    {
+      return xaBeA64Dproc2Word(237070336n, a1, a2, 0n);
+    }
+    case sym("v-fcvtn2-h"):
+    {
+      return xaBeA64Dproc2Word(1310812160n, a1, a2, 0n);
     }
     case sym("v-shll-s2"):
     {

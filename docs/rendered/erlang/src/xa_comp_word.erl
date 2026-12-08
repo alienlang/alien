@@ -79,13 +79,19 @@ xa_word_builtin_info(Name) ->
                                                                                                                                                     true -> [1, "rt_b_f64_to_bits", "rt_clo_f64_to_bits"];
                                                                                                                                                     false -> case (Name =:= "bits->f64") of
                                                                                                                                                         true -> [1, "rt_b_bits_to_f64", "rt_clo_bits_to_f64"];
-                                                                                                                                                        false -> case (Name =:= "i64-popcnt") of
-                                                                                                                                                            true -> [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
-                                                                                                                                                            false -> case (Name =:= "i64-ctz") of
-                                                                                                                                                                true -> [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
-                                                                                                                                                                false -> case (Name =:= "i64-clz") of
-                                                                                                                                                                    true -> [1, "rt_b_i64_clz", "rt_clo_i64_clz"];
-                                                                                                                                                                    false -> nil
+                                                                                                                                                        false -> case (Name =:= "f16-bits->f32") of
+                                                                                                                                                            true -> [1, "rt_b_f16_bits_to_f32", "rt_clo_f16_bits_to_f32"];
+                                                                                                                                                            false -> case (Name =:= "f32->f16-bits") of
+                                                                                                                                                                true -> [1, "rt_b_f32_to_f16_bits", "rt_clo_f32_to_f16_bits"];
+                                                                                                                                                                false -> case (Name =:= "i64-popcnt") of
+                                                                                                                                                                    true -> [1, "rt_b_i64_popcnt", "rt_clo_i64_popcnt"];
+                                                                                                                                                                    false -> case (Name =:= "i64-ctz") of
+                                                                                                                                                                        true -> [1, "rt_b_i64_ctz", "rt_clo_i64_ctz"];
+                                                                                                                                                                        false -> case (Name =:= "i64-clz") of
+                                                                                                                                                                            true -> [1, "rt_b_i64_clz", "rt_clo_i64_clz"];
+                                                                                                                                                                            false -> nil
+                                                                                                                                                                        end
+                                                                                                                                                                    end
                                                                                                                                                                 end
                                                                                                                                                             end
                                                                                                                                                         end
@@ -223,15 +229,21 @@ xa_word_ret_type(Hn, Argc) ->
                                 true -> "str";
                                 false -> case ((Argc =:= 1) andalso (Hn =:= "f64->bits")) of
                                     true -> "int";
-                                    false -> case ((Argc =:= 1) andalso (Hn =:= "bits->f64")) of
+                                    false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "bits->f64", "f16-bits->f32"))) of
                                         true -> "f64";
-                                        false -> case al_truthy(xa_word_keccak_p(Hn, Argc)) of
-                                            true -> "str";
-                                            false -> case ((Argc =:= 1) andalso al_truthy(xa_word_sha512_p(Hn))) of
-                                                true -> "str";
-                                                false -> case ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) of
-                                                    true -> "i64-vec";
-                                                    false -> 0
+                                        false -> case ((Argc =:= 1) andalso (Hn =:= "f32->f16-bits")) of
+                                            true -> 1;
+                                            false -> case ((Argc =:= 3) andalso al_truthy(xa_str_in(Hn, "f64-fma", "f32-fma"))) of
+                                                true -> "f64";
+                                                false -> case al_truthy(xa_word_keccak_p(Hn, Argc)) of
+                                                    true -> "str";
+                                                    false -> case ((Argc =:= 1) andalso al_truthy(xa_word_sha512_p(Hn))) of
+                                                        true -> "str";
+                                                        false -> case ((Argc =:= 4) andalso al_truthy(xa_str_in(Hn, "i64-vec-ntt", "i64-vec-pqmul", "i64-vec-ecc"))) of
+                                                            true -> "i64-vec";
+                                                            false -> 0
+                                                        end
+                                                    end
                                                 end
                                             end
                                         end
@@ -274,7 +286,7 @@ xa_word_arg_type(Hn, Argc, Idx) ->
                         end;
                         false -> case ((Argc =:= 4) andalso al_truthy(xa_word_aead4_p(Hn))) of
                             true -> "str";
-                            false -> case ((Argc =:= 1) andalso (Hn =:= "bits->f64")) of
+                            false -> case ((Argc =:= 1) andalso al_truthy(xa_str_in(Hn, "bits->f64", "f16-bits->f32"))) of
                                 true -> "int";
                                 false -> case al_truthy(xa_word_keccak_p(Hn, Argc)) of
                                     true -> case (Idx =:= 0) of

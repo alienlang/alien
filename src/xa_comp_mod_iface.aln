@@ -233,9 +233,11 @@
   (let* ((rt-pr (xa-air-rt-full-mod-and-lbl-map "x86-64"))
          (rt-mod (car rt-pr))
          (rt-fn-lbl-map (cdr rt-pr))
+         (fpre (xa-be-x64-fpx-preconds rt-mod))
+         (proof-labels (put rt-fn-lbl-map 'xa-fpx-runtime-preconditions fpre))
          (cmod0 (xa-cmod-upd (xa-cmod-new) :objpfx "_rt_"))
          (rt-dm (xa-be-x64-build-data-map-loop (xa-air-mod-data rt-mod) (map)))
-         (rt-res (xa-air-xao-x64-compile-par (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) rt-fn-lbl-map rt-dm cmod0 nil))
+         (rt-res (xa-air-xao-x64-compile-par (xa-air-mod-funcs rt-mod) (xa-air-mod-data rt-mod) proof-labels rt-dm cmod0 nil))
          (rt-pl (if (xa-air-err-p rt-res) (error (cdr rt-res)) (cdr rt-res)))
          (rt-irs (nth 0 rt-pl))
          (cmod1 (xa-cmod-upd (nth 1 rt-pl) :code nil))
@@ -262,7 +264,7 @@
          (def-lbls (xa-air-m4b-collect-data-lbls rt-code
                      (xa-air-m4b-collect-data-lbls rt-data0
                        (xa-lbl-put "xa_bss_base" t nil))))
-         (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-from rt-fn-lbl-map) def-lbls nil))
+         (jit-syms (xa-air-rt-filter-defined-syms (xa-air-rt-jit-syms-x64 rt-fn-lbl-map fpre) def-lbls nil))
          (rt-data (xa-append-fast (xa-air-m4b-rt-data-opts bclo-refs jit-syms) extra-c))
          (tres (if xao7-p (xa-xao-enc-text-bin rt-code) (xa-xao-enc-text rt-code)))
          (gres

@@ -1150,6 +1150,7 @@ xac_fast_eligible_p(Opts) ->
         al_null(maps:get("xao-cache", Opts, nil)) andalso
         al_null(maps:get("gc-size", Opts, nil)) andalso
         al_null(maps:get("verify-ir", Opts, nil)) andalso
+        (not (maps:get("fp-contract", Opts, nil) =:= "fast")) andalso
         al_null(maps:get("profile", Opts, nil)) andalso
         al_null(maps:get("debug-info", Opts, nil))).
 
@@ -1508,10 +1509,15 @@ end, R8),
             false -> R10
         end
     ),
+    Fpc = maps:get("fp-contract", Opts, nil),
+    R10b = case (Fpc =:= nil orelse Fpc =:= []) of
+        true -> R10a;
+        false -> al_cons(("--fp-contract=" ++ Fpc), R10a)
+    end,
     Man = maps:get("manifest", Opts, nil),
     R11 = case (not (Man =:= nil orelse Man =:= [])) of
-        true -> xac_push_opt_kv(R10a, "--aln-manifest", Man);
-        false -> xac_push_opt_kv(R10a, "--file", maps:get("file", Opts, nil))
+        true -> xac_push_opt_kv(R10b, "--aln-manifest", Man);
+        false -> xac_push_opt_kv(R10b, "--file", maps:get("file", Opts, nil))
     end,
     lists:reverse(xac_debug_obj_flags(maps:get("debug-parts", Opts, nil), R11)).
 

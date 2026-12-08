@@ -3054,42 +3054,42 @@ pub fn xa_air_ra_ranges_keep_across(ps: Val, rs: Val, acc: Val) -> Val {
 /// Assigns one position's save slots: `val` entries take GC save slots gc-base.., other scalars raw save slots
 /// raw-base..; returns `(pairs kv kr)` with pairs `((loc save-loc rk) ...)`. A SIMD entry fails closed (SIMD values
 /// never stay in registers across a cold safepoint).
-pub fn xa_air_ra_save_assign(ents: Val, gc_base: Val, raw_base: Val, kv: Val, kr: Val, acc: Val) -> Val {
+pub fn xa_air_ra_save_assign(ents: Val, counted_p: Val, gc_base: Val, raw_base: Val, kv: Val, kr: Val, acc: Val) -> Val {
     if ents.is_none() {
         vec![reverse(acc), kv, kr]
     } else {
         let ent = head(ents);
         let loc = nth(1, ent);
         let rk = nth(2, ent);
-        if al_eq(rk, sym("val")) {
-            xa_air_ra_save_assign(tail(ents), gc_base, raw_base, al_wrap((kv + 1)), kr, cons(vec![loc, vec![sym("gc-slot"), al_wrap((gc_base + kv))], rk], acc))
+        if (al_eq(rk, sym("val")) && al_truthy(&(counted_p))) {
+            xa_air_ra_save_assign(tail(ents), counted_p, gc_base, raw_base, al_wrap((kv + 1)), kr, cons(vec![loc, vec![sym("gc-slot"), al_wrap((gc_base + kv))], rk], acc))
         } else if al_eq(rk, sym("simd")) {
             panic!("{}", concat("air-ra: SIMD register live across a cold safepoint: ", loc));
         } else {
-            xa_air_ra_save_assign(tail(ents), gc_base, raw_base, kv, al_wrap((kr + 1)), cons(vec![loc, vec![sym("raw-slot"), al_wrap((raw_base + kr))], rk], acc))
+            xa_air_ra_save_assign(tail(ents), counted_p, gc_base, raw_base, kv, al_wrap((kr + 1)), cons(vec![loc, vec![sym("raw-slot"), al_wrap((raw_base + kr))], rk], acc))
         }
     }
 }
 
 /// Builds the save plan over ascending cold-safepoint positions: `(plan k-gc k-raw)` with plan
 /// `((pos (loc save-loc rk) ...) ...)` and the save slot counts (maximum over positions; slots are shared).
-pub fn xa_air_ra_save_plan_loop(poss: Val, grp: Val, gc_base: Val, raw_base: Val, kg: Val, kr: Val, acc: Val) -> Val {
+pub fn xa_air_ra_save_plan_loop(poss: Val, grp: Val, counted_p: Val, gc_base: Val, raw_base: Val, kg: Val, kr: Val, acc: Val) -> Val {
     if poss.is_none() {
         vec![reverse(acc), kg, kr]
     } else {
         let ents = grp.get(head(poss));
         if ents.is_none() {
-            xa_air_ra_save_plan_loop(tail(poss), grp, gc_base, raw_base, kg, kr, acc)
+            xa_air_ra_save_plan_loop(tail(poss), grp, counted_p, gc_base, raw_base, kg, kr, acc)
         } else {
-            let r = xa_air_ra_save_assign(reverse(ents), gc_base, raw_base, 0, 0, None);
-            xa_air_ra_save_plan_loop(tail(poss), grp, gc_base, raw_base, xa_air_ra_max2(kg, nth(1, r)), xa_air_ra_max2(kr, nth(2, r)), cons(cons(head(poss), nth(0, r)), acc))
+            let r = xa_air_ra_save_assign(reverse(ents), counted_p, gc_base, raw_base, 0, 0, None);
+            xa_air_ra_save_plan_loop(tail(poss), grp, counted_p, gc_base, raw_base, xa_air_ra_max2(kg, nth(1, r)), xa_air_ra_max2(kr, nth(2, r)), cons(cons(head(poss), nth(0, r)), acc))
         }
     }
 }
 
 /// Save plan of a finished allocation (`(plan k-gc k-raw)`, all empty without cold safepoints); `gc-base` is the
 /// first free final GC slot index (after saved roots and GC spill slots), `raw-base` the first free raw slot.
-pub fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val, gc_base: Val, raw_base: Val) -> Val {
+pub fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val, counted_p: Val, gc_base: Val, raw_base: Val) -> Val {
     if csps.is_none() {
         vec![None, 0, 0]
     } else {
@@ -3097,7 +3097,7 @@ pub fn xa_air_ra_build_save_plan(csps: Val, ivs: Val, loc_map: Val, target: Val,
         if (grp.len() == 0) {
             vec![None, 0, 0]
         } else {
-            xa_air_ra_save_plan_loop(csps, grp, gc_base, raw_base, 0, 0, None)
+            xa_air_ra_save_plan_loop(csps, grp, counted_p, gc_base, raw_base, 0, 0, None)
         }
     }
 }
@@ -3139,11 +3139,7 @@ pub fn xa_air_ra_finalize_frame_and_res_live(mode: Val, mfn: Val, target: Val, o
         if (!xa_air_ra_ivinfo_safepoints(ivinfo).is_none()) {
             true
         } else {
-            if (!xa_air_ra_ivinfo_csps(ivinfo).is_none()) {
-                true
-            } else {
-                (if al_truthy(&(has_catch)) { has_catch } else { (gc_next > 0) })
-            }
+            (if al_truthy(&(has_catch)) { has_catch } else { (gc_next > 0) })
         }
     };
     let used_m = if (al_truthy(&(has_catch)) || numberp(used_mask)) {
@@ -3158,7 +3154,7 @@ pub fn xa_air_ra_finalize_frame_and_res_live(mode: Val, mfn: Val, target: Val, o
     let k_roots = xa_list_len(saved_root_names);
     let counted_p = (!has_sp.is_none());
     let k_shift = (if al_truthy(&(counted_p)) { k_roots } else { 0 });
-    let splan = xa_air_ra_build_save_plan(xa_air_ra_ivinfo_csps(ivinfo), ivs, loc_map, target, al_wrap((k_shift + gc_next)), raw_next);
+    let splan = xa_air_ra_build_save_plan(xa_air_ra_ivinfo_csps(ivinfo), ivs, loc_map, target, counted_p, al_wrap((k_shift + gc_next)), raw_next);
     let _splan_ok = if ((!al_truthy(&(counted_p))) && (nth(1, splan) > 0)) {
         panic!("{}", "air-ra: cold-safepoint GC save slots need a counted frame")
     } else {

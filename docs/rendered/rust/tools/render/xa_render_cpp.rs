@@ -418,6 +418,10 @@ pub fn xar_cpp_helper_names() -> XarStrlist {
         "al_mod",
         "al_shl",
         "al_shr",
+        "al_f64_fma",
+        "al_f32_fma",
+        "al_f16_widen",
+        "al_f16_narrow",
         "al_fx_add",
         "al_fx_sub",
         "al_fx_mul",
@@ -3623,6 +3627,7 @@ pub fn xar_cpp_render_builtin_expr(expr: Val, env: Val, stbl: Val) -> Val {
         (hn == "__xar_t18b_dyn_call")(xar_t18b_cpp_dyn_call(args, env, stbl)),
         (hn == "__xar_t21_vecop")(xar_t21_render_cpp(args, env, stbl)),
         ((!al_truthy(&(xar_cpp_special_head_p(hn)))) && (!xar_env_rmap(env).get(hn).is_none()))(xar_cpp_render_user_call(hn, args, env, stbl)),
+        xar_fpx_builtin_p(hn)(xar_cpp_m_call(concat(xar_fpx_helper(hn, n, "cpp"), "("), ")", args, env, stbl)),
         (hn == "quote")((if pairp(args) { xar_cpp_render_quote(head(args)) } else { "nullptr" })),
         (hn == "quasiquote")(
             if pairp(args) {

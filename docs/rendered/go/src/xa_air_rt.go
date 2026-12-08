@@ -2238,6 +2238,8 @@ func xaAirRtFinishExprCall(kind any, extra any, vals any, st any) any {
 			[]any{alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals))},
 			st,
 		)
+	} else if alEqual(kind, alSym("f16")) {
+		return xaAirRtEmit1("hf_", alTail(extra), alHead(extra), []any{alHead(nth(0, vals))}, st)
 	} else if alEqual(kind, alSym("s-byte-at")) {
 		return xaAirRtSByteAt(extra, alHead(nth(0, vals)), alHead(nth(1, vals)), alHead(nth(2, vals)), st)
 	} else if alEqual(kind, alSym("s-load-u64")) {
@@ -3516,6 +3518,10 @@ func xaAirRtStepExprAlu(hd any, form any, kstk any, st any) any {
 			kstk,
 			st,
 		)
+	} else if alEqual(hd, "f16-widen") {
+		return xaAirRtEvalArgs(alSym("f16"), alCons("l.f16.widen", "f32"), []any{nth(1, form)}, nil, kstk, st)
+	} else if alEqual(hd, "f16-narrow") {
+		return xaAirRtEvalArgs(alSym("f16"), alCons("l.f16.narrow", "i64"), []any{nth(1, form)}, nil, kstk, st)
 	} else {
 		return xaAirRtStepExprMem(hd, form, kstk, st)
 	}

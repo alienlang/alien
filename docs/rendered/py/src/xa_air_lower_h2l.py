@@ -1011,6 +1011,8 @@ def xa_air_h2l_inst_kind(op, args, facts, kind_map, data_map):
             al_equal(rtn, "rt_b_f64_sub") or
             al_equal(rtn, "rt_b_f64_mul") or
             al_equal(rtn, "rt_b_f64_div") or
+            al_equal(rtn, "rt_b_f64_fma") or
+            al_equal(rtn, "rt_b_f32_fma") or
             al_equal(rtn, "rt_b_f64_sqrt") or
             al_equal(rtn, "rt_b_f64")):
             return "f64"

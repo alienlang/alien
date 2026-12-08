@@ -1793,7 +1793,7 @@ def xa_air_op_info_l(op):
 # double-width lanes (f32 -> f64 exactly, i32 -> i64 sign-extended); `v.or` is the lane-wise bitwise OR; `v.extract` reads lane k (scalar type) or the k-th narrower sub-vector (vector type);
 # `v.div` / `v.sqrt` are the lane-wise IEEE-754 `(vec f64 2)` (or x86-64 `(vec f64 4)`) quotient and square root (each
 # lane exactly `l.fdiv` / `l.fsqrt`); `v.zeroupper` marks the end of a 256-bit region (x86-64 `vzeroupper`, a no-op elsewhere).
-# `v.sdot` (signed i16/i8 dot into i32 lanes) and `v.f16.widen` / `v.f16.narrow` are typed but no backend lowers them yet.
+# `v.sdot` accumulates signed i16/i8 dot products in i32 lanes; FP16 conversions have separate width and lane rules.
 def xa_air_op_info_v(op):
     if al_equal(op, "v.load"):
         return ["l", "op", 3, 3, 1, 16]
@@ -2334,7 +2334,7 @@ def xa_air_v_float_type_p(ty):
 def xa_air_v_vec_type_p(ty):
     return (pairp(ty) and (al_equal(head(ty), sym("vec")) and (pairp(tail(ty)) and pairp(tail(tail(ty))))))
 
-# True for the five W13-D ops (`v.sdot`, `v.f16.*`, `l.f16.*`): typed here, rejected by every backend until W13-D.
+# Identifies the signed-dot and FP16 conversion ops that use the W13-D operand shape checks.
 def xa_air_v_typing_w13_op_p(opstr) -> bool:
     return (
         al_equal(opstr, "v.sdot") or

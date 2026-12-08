@@ -799,8 +799,9 @@
                 ((fx= op 92) (list (xcb-reg st d) (xcb-reg st (nth 2 ins))))
                 ((fx= op 94) (list (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st d)))
                 ((or (fx= op 152) (fx= op 164) (fx= op 165) (fx= op 166) (fx= op 167) (fx= op 173) (fx= op 112) (fx= op 133)
-                     (fx= op 214))
+                     (fx= op 214) (fx= op 225) (fx= op 226))
                  (list (xcb-reg st (fx+ 16 (nth 2 ins)))))
+                ((fx= op 220) (list (xcb-reg st d)))
                 ((xcb-fma-p op) (list (xcb-reg st d) (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st (fx+ 16 (nth 3 ins)))))
                 (three (list (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st (fx+ 16 (nth 3 ins)))))
                 ((fx= op 158) (list d (xcb-reg st (fx+ 16 (nth 2 ins))) (xcb-reg st 16)))
@@ -819,12 +820,12 @@
 (def xcb-simd-float-p ((op i64)) -> bool
   (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
                   (list 86 87 88 89 90 91 92 93 99 100 108 109 110 116 117 118 119 123 124 125 161 162 167 169 170 175 176
-                        194 198 200 201 202 203 208 209 212 213 214
+                        194 198 200 201 202 203 208 209 212 213 214 215 216 223 225 226
                         184 185)))
 
 ;; Fused multiply-add forms, which also read their destination.
 (def xcb-fma-p ((op i64)) -> bool
-  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 110 125 161 162 175 176)))
+  (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op)) (list 110 125 161 162 175 176 215 216)))
 
 ;; Three-operand AVX forms (dst, src1, src2).
 (def xcb-simd-three-p ((op i64)) -> bool
@@ -834,7 +835,7 @@
 (def xcb-simd-op-p ((op i64)) -> bool
   (or (xcb-simd-float-p op) (xcb-simd-three-p op)
       (xav-list-any-p (lambda ((x i64)) -> bool (fx= x op))
-                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206))))
+                      (list 79 80 82 83 84 85 94 101 102 112 132 133 152 153 154 155 156 157 158 159 160 164 165 166 168 173 179 181 192 193 195 199 204 205 206 217 218 219 220 221 222 224))))
 
 ;;; ---------------------------------------------------------------------------
 ;;; Calls, control transfers and the per-instruction dispatcher
@@ -1316,6 +1317,8 @@
     (cond
       ((not (pairp form)) (values nil nil nil "dump root must be a list" "x64"))
       ((equal (xav-air-id (car form)) "air-module") (values t form nil nil "x64"))
+      ((and (pairp ri) (equal (car ri) "x64") (fx= (xav-list-len form) 6))
+       (values nil nil nil "rt-air-v1 requires linked-image verification with --image" "x64"))
       ((and (pairp ri) (xav-mir-dump-len-ok-p ri form))
        (let ((ee (xav-mir-dump-ev-err (nth 1 ri) (nth 4 form))))
          (if (null ee)

@@ -1,6 +1,6 @@
-% [Alien pure view (erlang) | 138 fns, 0 structs | 0 effectful]
+% [Alien pure view (erlang) | 140 fns, 0 structs | 0 effectful]
 -module(alien_mod).
--export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/5, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/4, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/8, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0]).
+-export([xa_air_ra_fast_mark_ecs/2, xa_air_ra_fast_mark_ec_pairs/2, xa_air_ra_fast_scan_uses/13, xa_air_ra_fast_scan_defs/13, xa_air_ra_fast_scan_insts/25, xa_air_ra_fast_scan_params/12, xa_air_ra_fast_scan_blks/21, xa_air_ra_fast_pick_local/4, xa_air_ra_fast_assign_safe/19, xa_air_ra_allocate_fast_opts/3, xa_air_ra_allocate_fast/2, xa_air_ra_chk_loc_allowed_p/6, xa_air_ra_chk_saved_roots_set/3, xa_air_ra_chk_all_present/4, xa_air_ra_chk_loc_vec/6, xa_air_ra_chk_ivs_loop/13, xa_air_ra_chk_bucket_sorted/5, xa_air_ra_chk_adj_pairs/2, xa_air_ra_chk_adj_blks/4, xa_air_ra_chk_adj_ecs/2, xa_air_ra_chk_all_buckets/4, xa_air_ra_chk_saved_root_slots_order/3, xa_air_ra_chk_moves_flags/3, xa_air_ra_chk_flag_clobs/2, xa_air_ra_chk_index_moves/2, xa_air_ra_chk_inst_uses_con/5, xa_air_ra_chk_inst_defs_con/6, xa_air_ra_chk_constraints_insts/7, xa_air_ra_chk_constraints_blks/6, xa_air_ra_chk_ae_find/2, xa_air_ra_chk_ae_missing/4, xa_air_ra_chk_ae_live/4, xa_air_ra_chk_arena_h_edges/5, xa_air_ra_chk_arena_succ_edges/6, xa_air_ra_chk_arena_cfg_blks/7, xa_air_ra_chk_arena_exits/7, xa_air_ra_chk_parcopy_movs/2, xa_air_ra_chk_parcopies/2, xa_air_ra_chk_sum_raw_sizes/4, xa_air_ra_chk_plan_has_p/3, xa_air_ra_chk_precise_vids/13, xa_air_ra_chk_live_kill/2, xa_air_ra_chk_live_gen/2, xa_air_ra_chk_cc_count_opnds/2, xa_air_ra_chk_cc_count_vids/2, xa_air_ra_chk_cc_count_insts/4, xa_air_ra_chk_cc_count/3, xa_air_ra_chk_cc_src_insts/5, xa_air_ra_chk_cc_src/4, xa_air_ra_chk_cc_follow/4, xa_air_ra_chk_cc_roots_loop/3, xa_air_ra_chk_cc_roots/2, xa_air_ra_chk_cls/2, xa_air_ra_chk_occ_foe/6, xa_air_ra_chk_live_count/3, xa_air_ra_chk_def_interf/9, xa_air_ra_chk_early_uses/6, xa_air_ra_chk_early_interf/5, xa_air_ra_chk_list_drop/3, xa_air_ra_chk_occ_kill/3, xa_air_ra_chk_occ_gen/7, xa_air_ra_chk_opnd_vids/2, xa_air_ra_chk_param_interf/8, xa_air_ra_chk_coloc/6, xa_air_ra_chk_plan_ents/8, xa_air_ra_chk_ae_live_locs/5, xa_air_ra_chk_precise_insts/15, xa_air_ra_chk_precise_blks/14, xa_air_ra_chk_csp_insts/5, xa_air_ra_chk_csp_map/4, xa_air_ra_chk_save_plan/8, xa_air_ra_chk_save_slots/9, xa_air_ra_chk_plan_raw_sizes/2, xa_air_ra_chk_pairs_raw_sizes/2, xa_air_ra_chk_owned_slots/5, xa_air_ra_chk_gc_floor/5, xa_air_ra_chk_plan_map/2, xa_air_ra_check_result/3, xa_air_ra_check_result_core/4, xa_air_ra_gen_rep_for/1, xa_air_ra_gen_blk_vregs/4, xa_air_ra_gen_blk_insts/8, xa_air_ra_gen_vid_list/3, xa_air_ra_gen_stress_loop/10, xa_air_ra_gen_stress_mfn/2, xa_air_ra_count_parcopy_movs/2, xa_air_ra_cc_chain_insts/3, xa_air_ra_cc_chain_vregs/3, xa_air_ra_cc_chain_mfn/1, xa_air_ra_cc_chain_ok_p/2, xa_air_ra_bench_run/2, xa_air_ra_sim_parcopy_apply/2, xa_air_ra_sim_init_env/2, xa_air_ra_sim_verify_copies/3, xa_air_ra_sim_no_mem2mem/1, xa_air_ra_sim_parcopy_check_p/2, xa_air_ra_spill_homes_test/0, xa_air_ra_mk_liv_test_vregs/3, xa_air_ra_liv_multi_ok_p/1, xa_air_ra_compact_crossing_test/1, xa_air_ra_ae_with_rid/2, xa_air_ra_ae_scrubs_p/3, xa_air_ra_ae_scrubs_locs_p/3, xa_air_ra_arena_edge_hnd/2, xa_air_ra_arena_edge_ret/1, xa_air_ra_arena_edge_mfn/3, xa_air_ra_arena_edge_fixture/1, xa_air_ra_arena_edge_air/1, xa_air_ra_arena_edge_refusal/1, xa_air_ra_arena_edge_air_blame/2, xa_air_ra_arena_edge_refused_p/2, xa_air_ra_arena_audit_tests/2, xa_air_ra_bs_remat_src/0, xa_air_ra_bs_remat_ok_p/4, xa_air_ra_bs_remat_src2/0, xa_air_ra_bs_remat_run/2, xa_air_ra_bs_remat/2, xa_air_ra_bench_suite/0]).
 
 %% Marks all vregs participating in a block's edge copies as cross-block so the fast allocator assigns them slots.
 xa_air_ra_fast_mark_ecs(Ecs, CrossM) ->
@@ -2238,6 +2238,43 @@ xa_air_ra_chk_precise_blks(Ord, Blks, BlkSpans, LiveIn, LiveOut, CstkIn, LocMap,
             end
     end.
 
+%% Map each cold-safepoint instruction position in block `minsts` to `t` if GC-capable (bit 1 set) or `nil` if nogc.
+xa_air_ra_chk_csp_insts(Minsts, I, N, BlkStart, M) ->
+    case (I >= N) of
+        true -> M;
+        false ->
+            Fl = al_at(al_at(Minsts, I), 4),
+            xa_air_ra_chk_csp_insts(
+                Minsts,
+                al_wrap((I + 1)),
+                N,
+                BlkStart,
+                case ((Fl band 256) =:= 0) of
+                    true -> M;
+                    false -> al_put(M, al_wrap((BlkStart + al_wrap((2 * al_wrap((I + 1)))))), (not ((Fl band 1) =:= 0)))
+                end
+            )
+    end.
+
+%% Build `pos -> gc-capable-p` map over all cold-safepoint instructions of `mfn`.
+xa_air_ra_chk_csp_map(Ord, Blks, BlkSpans, M) ->
+    case (Ord =:= nil orelse Ord =:= []) of
+        true -> M;
+        false ->
+            Bid = al_car(Ord),
+            Bs = maps:get(Bid, BlkSpans, nil),
+            Minsts = al_at(al_at(Blks, Bid), 4),
+            xa_air_ra_chk_csp_map(
+                al_cdr(Ord),
+                Blks,
+                BlkSpans,
+                case (Bs =:= nil orelse Bs =:= []) of
+                    true -> M;
+                    false -> xa_air_ra_chk_csp_insts(Minsts, 0, al_len(Minsts), al_car(Bs), M)
+                end
+            )
+    end.
+
 %% Save plan sanity: positions ascending, unique and cold safepoints (`csp-m`), every save slot a dedicated location
 %% (a GC slot at or above `gc-floor` and below `n-gc-slots`, or a non-negative raw slot no vreg owns) never shared by
 %% two saves of one position, every saved register caller-saved.
@@ -2247,6 +2284,7 @@ xa_air_ra_chk_save_plan(Plan, Prev, CspM, GcFloor, NGcSlots, OwnedM, Target, Err
         false ->
             Ent = al_car(Plan),
             Pos = al_car(Ent),
+            GcCapP = maps:get(Pos, CspM, nil),
             _Th1 = case (Pos =< Prev) of
                 true -> al_cons(("save plan position out of order: " ++ al_str(Pos)), Errs);
                 false -> case (not maps:is_key(Pos, CspM)) of
@@ -2254,12 +2292,12 @@ xa_air_ra_chk_save_plan(Plan, Prev, CspM, GcFloor, NGcSlots, OwnedM, Target, Err
                     false -> Errs
                 end
             end,
-            _Th2 = xa_air_ra_chk_save_slots(al_cdr(Ent), GcFloor, NGcSlots, OwnedM, Target, #{}, Pos, _Th1),
+            _Th2 = xa_air_ra_chk_save_slots(al_cdr(Ent), GcFloor, NGcSlots, GcCapP, OwnedM, Target, #{}, Pos, _Th1),
             xa_air_ra_chk_save_plan(al_cdr(Plan), Pos, CspM, GcFloor, NGcSlots, OwnedM, Target, _Th2)
     end.
 
 %% Checks one position's `(reg save-loc rk)` pairs (see xa-air-ra-chk-save-plan).
-xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, OwnedM, Target, Seen, Pos, Errs) ->
+xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, GcCapP, OwnedM, Target, Seen, Pos, Errs) ->
     case (Pairs =:= nil orelse Pairs =:= []) of
         true -> Errs;
         false ->
@@ -2274,7 +2312,7 @@ xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, OwnedM, Target, Seen, Pos, Er
                     true -> "shared save slot";
                     false -> case maps:is_key(Sl, OwnedM) of
                         true -> "save slot owned by a vreg";
-                        false -> case (Rk =:= val) of
+                        false -> case ((Rk =:= val) andalso (al_truthy(GcCapP) orelse (NGcSlots > 0))) of
                             true -> case (al_truthy(xa_air_ra_gc_slot_p(Sl)) andalso
                                 (al_nth(1, Sl) >= GcFloor) andalso
                                 (al_nth(1, Sl) < NGcSlots)) of
@@ -2293,6 +2331,7 @@ xa_air_ra_chk_save_slots(Pairs, GcFloor, NGcSlots, OwnedM, Target, Seen, Pos, Er
                 al_cdr(Pairs),
                 GcFloor,
                 NGcSlots,
+                GcCapP,
                 OwnedM,
                 Target,
                 al_put(Seen, Sl, true),
@@ -2416,11 +2455,7 @@ xa_air_ra_check_result_core(Mfn, Target, Res, Pr) ->
             case (not al_null(xa_air_ra_ivinfo_safepoints(Ivinfo))) of
                 AlOr_2 when AlOr_2 =/= nil, AlOr_2 =/= false -> AlOr_2;
                 _ ->
-                    case (not al_null(xa_air_ra_ivinfo_csps(Ivinfo))) of
-                        AlOr_3 when AlOr_3 =/= nil, AlOr_3 =/= false -> AlOr_3;
-                        _ ->
-                            HasCatch
-                    end
+                    HasCatch
             end
     end,
     Errs1 = case al_truthy(CountedP) of
@@ -2569,10 +2604,7 @@ end + al_wrap((xa_list_len(SavedRawsave) + xa_list_len(SavedFpsave))))))),
     Errs18 = xa_air_ra_chk_save_plan(
         Plan,
         -1,
-        xa_air_ra_wl_set_loop(
-            xa_air_ra_csp_positions(Order, al_at(Mfn, 3), xa_air_ra_ivinfo_blk_spans(Ivinfo), nil),
-            #{}
-        ),
+        xa_air_ra_chk_csp_map(Order, al_at(Mfn, 3), xa_air_ra_ivinfo_blk_spans(Ivinfo), #{}),
         GcFloor,
         NGcSlots,
         OwnedM,

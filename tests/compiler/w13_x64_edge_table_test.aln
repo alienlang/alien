@@ -133,7 +133,7 @@
          (rb (sh/exec-cmd (list alien "--file" src "--out-elf" b2 "--fp-contract=always") "")))
     (fx+ (ck (and (fx= (vec-ref r0 0) 0) (fx= (vec-ref r1 0) 0) (fx= (vec-ref r2 0) 0)
                   (equal (read-file b0) (read-file b1)) (equal (read-file b0) (read-file b2)))
-           "--fp-contract=fast|off accepted and byte-identical (inert until W13-D)" (cat (vec-ref r1 2) (vec-ref r2 2)))
+           "--fp-contract=fast|off leave code without floating-point operations byte-identical" (cat (vec-ref r1 2) (vec-ref r2 2)))
          (ck (and (not (fx= (vec-ref rb 0) 0)) (s/contains (cat (vec-ref rb 1) (vec-ref rb 2)) "invalid --fp-contract value"))
            "--fp-contract=always rejected" (cat (vec-ref rb 1) (vec-ref rb 2))))))
 

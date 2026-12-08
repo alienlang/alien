@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 159 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1048,7 +1048,7 @@ def xa_air_opt_lv_mem(ins, cx):
 
 # Value tree of lane operand `a` for SLP matching over element type `ety`: ('i a) for an IV-free operand of that type
 # the dispatch can materialize, ('l vterm root cb sc off pos idx) for a trace load (byte position root + cb), ('o vop
-# x y) for a binary op with a vector form, ('u vop x) for a unary one (`v.sqrt`), else nil.
+# x y) for a binary op, ('u vop x) for square root, ('f vop x y z) for an already fused op, else nil.
 def xa_air_opt_lv_vt(a, cx, ety, lds, d: int):
     r = xa_air_opt_lv_u_res(a, cx[3], 0)
     fx = cx[1]
@@ -1087,28 +1087,39 @@ def xa_air_opt_lv_vt(a, cx, ety, lds, d: int):
     else:
         return xa_air_opt_lv_vt_op(r, cx, ety, lds, d)
 
-# Unary- and binary-op case of xa-air-opt-lv-vt.
+# Arithmetic node case of xa-air-opt-lv-vt. A negative product can only feed a store because it is emitted per lane.
 def xa_air_opt_lv_vt_op(r, cx, ety, lds, d: int):
     ins = xa_air_opt_loop_def(nth(1, r), cx[1])
     op = ("" if (ins is None) else xa_air_opt_licm_opstr(xa_air_inst_op(ins)))
     args = (None if (ins is None) else xa_air_inst_args(ins))
-    vop = xa_air_opt_lv_map_vop(op, ety)
+    vop = (
+        "l.fmsub"
+        if (al_equal(ety, "f64") and al_equal(op, "l.fmsub") and al_num_eq(d, 0))
+        else xa_air_opt_lv_map_vop(op, ety)
+    )
     un = al_equal(vop, "v.sqrt")
+    ternary = (al_equal(vop, "v.fma") or al_equal(vop, "l.fmsub"))
     site = xa_air_opt_licm_site(nth(1, r), cx[1][2], cx[1][0])
     if ((vop is None) or
-        (not al_num_eq(xa_list_len(args), (1 if al_truthy(un) else 2))) or
+        (not al_num_eq(xa_list_len(args), (1 if al_truthy(un) else (3 if al_truthy(ternary) else 2)))) or
         (site is None) or
         (not (nth(0, site) in cx[0][1]))):
         return None
     else:
         x = xa_air_opt_lv_vt(nth(0, args), cx, ety, lds, al_wrap((d + 1)))
         y = (None if al_truthy(un) else xa_air_opt_lv_vt(nth(1, args), cx, ety, lds, al_wrap((d + 1))))
+        z = (xa_air_opt_lv_vt(nth(2, args), cx, ety, lds, al_wrap((d + 1))) if al_truthy(ternary) else None)
         if (x is None):
             return None
         elif al_truthy(un):
             return [sym("u"), vop, x]
         elif (y is None):
             return None
+        elif al_truthy(ternary):
+            if (z is None):
+                return None
+            else:
+                return [sym("f"), vop, x, y, z]
         else:
             return [sym("o"), vop, x, y]
 
@@ -1136,9 +1147,10 @@ def xa_air_opt_lv_vt_eq(wl, l: int):
                 return xa_air_opt_lv_vt_eq(tail(wl), l)
             else:
                 return None
-        elif al_eq(head(x), sym("o")):
+        elif (al_eq(head(x), sym("o")) or al_eq(head(x), sym("f"))):
             if al_equal(nth(1, x), nth(1, y)):
-                return xa_air_opt_lv_vt_eq(cons(cons(nth(2, x), nth(2, y)), cons(cons(nth(3, x), nth(3, y)), tail(wl))), l)
+                rest = (cons(cons(nth(4, x), nth(4, y)), tail(wl)) if al_eq(head(x), sym("f")) else tail(wl))
+                return xa_air_opt_lv_vt_eq(cons(cons(nth(2, x), nth(2, y)), cons(cons(nth(3, x), nth(3, y)), rest)), l)
             else:
                 return None
         elif al_eq(head(x), sym("u")):
@@ -1160,6 +1172,8 @@ def xa_air_opt_lv_vt_leaves(wl, lds, invs):
         return xa_air_opt_lv_vt_leaves(tail(wl), cons(head(wl), lds), invs)
     elif al_eq(head(head(wl)), sym("i")):
         return xa_air_opt_lv_vt_leaves(tail(wl), lds, cons(nth(1, head(wl)), invs))
+    elif al_eq(head(head(wl)), sym("f")):
+        return xa_air_opt_lv_vt_leaves(append(tail(tail(head(wl))), tail(wl)), lds, invs)
     else:
         return xa_air_opt_lv_vt_leaves(cons(nth(2, head(wl)), cons(nth(3, head(wl)), tail(wl))), lds, invs)
 
@@ -1519,33 +1533,54 @@ def xa_air_opt_lv_sv_op(r, cx, env, bm, lds, vty, ms, d: int):
         else xa_air_opt_lv_map_vop(xa_air_opt_licm_opstr(xa_air_inst_op(ins)), nth(1, vty))
     )
     un = al_equal(vop, "v.sqrt")
+    ternary = al_equal(vop, "v.fma")
     ok = (
         al_bool((not (vop is None))) and
-        al_bool(al_num_eq(xa_list_len(args), (1 if al_truthy(un) else 2)))
+        al_bool(al_num_eq(xa_list_len(args), (1 if al_truthy(un) else (3 if al_truthy(ternary) else 2))))
     )
     cm = (
-        (xa_air_opt_lv_sv_comm_p(nth(0, args), vop, cx, bm, vty) if (not al_truthy(un)) else None)
+        (
+            (xa_air_opt_lv_sv_comm_p(nth(0, args), vop, cx, bm, vty) if (not al_truthy(ternary)) else None)
+            if (not al_truthy(un))
+            else None
+        )
         if al_truthy(ok)
         else None
     )
     rb = (
         xa_air_opt_lv_sv_rebc(nth(0, args), cx, env, bm, vty, ms)
-        if (al_truthy(ok) and (not al_truthy(un)) and (not al_truthy(cm)))
+        if (al_truthy(ok) and (not al_truthy(un)) and (not al_truthy(ternary)) and (not al_truthy(cm)))
         else None
     )
     x = (None if (not al_truthy(ok)) else (xa_air_opt_lv_sv(nth(1, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1))) if al_truthy(cm) else (rb if (not (rb is None)) else xa_air_opt_lv_sv(nth(0, args), cx, env, bm, lds, vty, ms, al_wrap((d + 1))))))
     y = (x if ((x is None) or al_truthy(un)) else (xa_air_opt_lv_sv(nth(0, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1))) if al_truthy(cm) else xa_air_opt_lv_sv(nth(1, args), cx, env, bm, lds, vty, tail(x), al_wrap((d + 1)))))
-    if (y is None):
+    z = (
+        xa_air_opt_lv_sv(nth(2, args), cx, env, bm, lds, vty, tail(y), al_wrap((d + 1)))
+        if (al_truthy(ternary) and al_truthy(y))
+        else y
+    )
+    if (z is None):
         return None
     else:
         return xa_air_opt_loop_emit(
-            tail(y),
+            tail(z),
             "lv_vo",
             vty,
             vop,
-            ([head(x)] if al_truthy(un) else [head(x), head(y)]),
+            ([head(x)] if al_truthy(un) else ([head(x), head(y), head(z)] if al_truthy(ternary) else [head(x), head(y)])),
             cx[1]
         )
+
+# Pack the three vector inputs of a store-root FMSUB for ordered, fused lane stores.
+def xa_air_opt_lv_sv_fmsub(args, cx, env, bm, lds, vty, ms, acc):
+    if (args is None):
+        return cons(cons(sym("fmsub"), reverse(acc)), ms)
+    else:
+        r = xa_air_opt_lv_sv(head(args), cx, env, bm, lds, vty, ms, 1)
+        if (r is None):
+            return None
+        else:
+            return xa_air_opt_lv_sv_fmsub(tail(args), cx, env, bm, lds, vty, tail(r), cons(head(r), acc))
 
 # True when the body may compute `a vop b` as `b vop a` with the hoisted broadcast of the invariant `a` (in `bm`, whose
 # "cm" mark enables commuting) as the second operand: wrapping `i64` add and bitwise ops always commute, `f64` add and
@@ -1731,7 +1766,13 @@ def xa_air_opt_lv_slp_gk(gs, k: int, cx, env, bm, lds, vty, ms, acc, any):
         return xa_air_opt_lv_slp_gk(tail(gs), k, cx, env, bm, lds, vty, ms, acc, any)
     else:
         e = head(gs)[1].get(al_wrap((k * w)))
-        v = xa_air_opt_lv_sv(nth(8, e), cx, env, bm, lds, vty, ms, 0)
+        a = xa_air_opt_lv_u_res(nth(8, e), cx[3], 0)
+        fx = cx[1]
+        v = (
+            xa_air_opt_lv_sv_fmsub(xa_air_opt_loop_def_args(a, fx), cx, env, bm, lds, vty, ms, None)
+            if al_equal(xa_air_opt_loop_def_op(a, fx), "l.fmsub")
+            else xa_air_opt_lv_sv(a, cx, env, bm, lds, vty, ms, 0)
+        )
         if (v is None):
             return None
         elif al_truthy(head(gs)[7]):
@@ -1748,16 +1789,17 @@ def xa_air_opt_lv_slp_stores(evs, cx, env, vty, ms):
         args = xa_air_inst_args(nth(1, e))
         bo = xa_air_opt_lv_sv_boff(nth(2, args), nth(6, e), nth(7, e), env, cx[3], ms, cx[1])
         db = xa_air_opt_subst_op(xa_air_opt_lv_u_res(nth(1, args), cx[3], 0), env)
-        si = xa_air_mk_inst(
-            None,
-            "v.store",
-            [[sym("imm-type"), vty], db, head(bo), tail(head(evs))],
-            None,
-            None,
-            None
-        )
+        v = tail(head(evs))
         m1 = tail(bo)
-        return xa_air_opt_lv_slp_stores(tail(evs), cx, env, vty, [cons(si, m1[0]), m1[1], m1[2]])
+        m2 = (
+            xa_air_opt_lv_fmsub_stores(tail(v), db, head(bo), vty, 0, m1, cx[1])
+            if al_eq(head(v), sym("fmsub"))
+            else (
+                lambda si:
+                    [cons(si, m1[0]), m1[1], m1[2]]
+            )(xa_air_mk_inst(None, "v.store", [[sym("imm-type"), vty], db, head(bo), v], None, None, None))
+        )
+        return xa_air_opt_lv_slp_stores(tail(evs), cx, env, vty, m2)
 
 # Constant addend (y . c) of a trace instruction `(l.add y (i c))`, `(l.add (i c) y)` or `(l.sub y (i c))` with an `i64`
 # result and |c| < 2^20, or nil.

@@ -1630,15 +1630,23 @@ export function xacDoJitSandboxed(opts: XacOpts, selfDir: string, safeJit: boole
 }
 
 /**
- * Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route
- * --sandbox/--safe-jit to the sandboxed driver or bundle imports and invoke direct in-process JIT.
+ * Handle --jit-aln: validate the target (x86-64, or aarch64-linux through qemu off-host), then route --sandbox/--safe-jit to the
+ * sandboxed driver or direct JIT; --fp-contract=fast is rejected for every JIT mode (no JIT frontend stamps it; off is its behavior).
  */
 /** @caps (!io !fs !exec !try) */
 export function xacDoJit(opts: XacOpts, selfDir: string, t0: bigint): bigint {
   const safeJit = al_bool((!((opts.get("safe-jit") ?? null) === null)));
   const sandbox = al_bool((!((opts.get("sandbox") ?? null) === null)));
   const a64 = xacA64TargetP(opts);
-  if ((!((opts.get("bench") ?? null) === null))) {
+  if (al_equal((opts.get("fp-contract") ?? null), "fast")) {
+    return xacErrOpts(
+      opts,
+      "jit",
+      "--jit-aln does not support --fp-contract=fast (including --sandbox, --safe-jit, and --target aarch64-linux); use --fp-contract=off, or compile an ELF, XAO, or object build",
+      1n,
+      t0
+    );
+  } else if ((!((opts.get("bench") ?? null) === null))) {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --bench", 1n, t0);
   } else if (al_truthy((opts.get("profile") ?? null))) {
     return xacErrOpts(opts, "jit", "--jit-aln does not support --profile / --profile-json", 1n, t0);

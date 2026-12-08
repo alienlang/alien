@@ -1,4 +1,4 @@
-// [Alien pure view (rust) | 245 fns, 0 structs | 0 effectful]
+// [Alien pure view (rust) | 246 fns, 0 structs | 0 effectful]
 fn cons<A, B, A0: Into<A>, B0: Into<B>>(a: A0, b: B0) -> (A, B) { (a.into(), b.into()) }
 fn concat(a: impl AsRef<str>, b: impl AsRef<str>) -> String { format!("{}{}", a.as_ref(), b.as_ref()) }
 // Alien semantics helpers used below
@@ -181,8 +181,25 @@ pub fn xa_inst_size(ins: Val, pos: Val) -> Val {
         196 | 197 | 210 | 211 => {
             xa_xidx_size(ins)
         }
-        215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
-            xa_x64_mir_w13_reserved_err(head(ins))
+        215 | 216 | 225 => {
+            5
+        }
+        226 => {
+            6
+        }
+        217 | 218 | 219 | 222 | 224 | 221 | 223 => {
+            if ((nth(1, ins) >= 8) || (nth(2, ins) >= 8)) {
+                5
+            } else {
+                4
+            }
+        }
+        220 => {
+            if (nth(1, ins) >= 8) {
+                6
+            } else {
+                5
+            }
         }
         46 | 47 => {
             8
@@ -902,7 +919,7 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_vex_yyy_raw(1, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         110 => {
-            xa_enc_vex_yyy_raw(2, 1, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            xa_enc_vex_rrr_pp_raw(2, 1, 1, (if (nth(4, ins) == 0) { 0 } else { 1 }), 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         111 => {
             xa_enc_vex_ymem_raw(2, 25, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -947,7 +964,7 @@ fn xa_enc_inst_raw_mid(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_vex_yyy_pp_raw(1, 0, 0, 89, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         125 => {
-            xa_enc_vex_yyy_pp_raw(2, 1, 0, 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
+            xa_enc_vex_rrr_pp_raw(2, 1, 0, (if (nth(4, ins) == 0) { 0 } else { 1 }), 184, nth(1, ins), nth(2, ins), nth(3, ins), acc)
         }
         126 => {
             xa_enc_vex_ymem_pp_raw(2, 1, 24, nth(1, ins), nth(2, ins), nth(3, ins), acc)
@@ -1207,7 +1224,7 @@ fn xa_enc_inst_raw_high(ins: Val, vaddr: Val, lbls: Val, acc: Val) -> Val {
             xa_enc_vsib_raw(ins, acc)
         }
         215 | 216 | 217 | 218 | 219 | 220 | 221 | 222 | 223 | 224 | 225 | 226 => {
-            xa_x64_mir_w13_reserved_err(op)
+            xa_enc_fpx_raw(op, ins, acc)
         }
         189 => {
             xa_enc_tzcnt_raw(nth(1, ins), nth(2, ins), acc)
@@ -1695,6 +1712,72 @@ pub fn xa_enc_vex_yy_pp_raw(m5: Val, pp: Val, opc: Val, dst: Val, src: Val, acc:
     let b2 = xa_vex_b2_pp(0, 0, 1, pp);
     let mrm = xa_modrm(3, xa_reg_lo(dst), xa_reg_lo(src));
     cons(xa_pk5(196, b1, b2, opc, mrm), acc)
+}
+
+/// Encode the W13-D SSE2 dot/mask and VEX scalar FMA / F16C forms, with no implicit operands.
+pub fn xa_enc_fpx_raw(op: Val, ins: Val, acc: Val) -> Val {
+    let d = xa_chk_reg16(nth(1, ins), "fpx");
+    let s = nth(2, ins);
+    let u = nth(3, ins);
+    match op {
+        215 | 216 => {
+            xa_enc_vex_rrr_pp_raw(2, 1, (if (op == 215) { 1 } else { 0 }), 0, 189, d, xa_chk_reg16(s, "vfnmadd231"), xa_chk_reg16(u, "vfnmadd231"), acc)
+        }
+        217 | 218 | 219 | 222 | 224 => {
+            xa_enc_xx_raw(102, {
+                match op {
+                    217 => {
+                        245
+                    }
+                    218 => {
+                        96
+                    }
+                    219 => {
+                        104
+                    }
+                    222 => {
+                        107
+                    }
+                    _ => {
+                        223
+                    }
+                }
+            }, d, s, acc)
+        }
+        220 => {
+            let imm = xa_chk_u8(s, "psraw");
+            let m = xa_modrm(3, 4, xa_reg_lo(d));
+            if (d >= 8) {
+                cons(xa_pk6(102, 65, 15, 113, m, imm), acc)
+            } else {
+                cons(xa_pk5(102, 15, 113, m, imm), acc)
+            }
+        }
+        221 | 223 => {
+            let r = xa_chk_reg16(s, "shufps/cmpps");
+            let imm = xa_chk_u8(u, "shufps/cmpps");
+            let opc = (if (op == 221) { 198 } else { 194 });
+            let m = xa_modrm(3, xa_reg_lo(d), xa_reg_lo(r));
+            if ((d >= 8) || (r >= 8)) {
+                cons(xa_pk5(xa_rex(0, xa_reg_hi(d), 0, xa_reg_hi(r)), 15, opc, m, imm), acc)
+            } else {
+                cons(xa_pk4(15, opc, m, imm), acc)
+            }
+        }
+        225 => {
+            xa_enc_vex_rrr_pp_raw(2, 1, 0, 0, 19, d, 0, xa_chk_reg16(s, "vcvtph2ps"), acc)
+        }
+        _ => {
+            let r = xa_chk_reg16(s, "vcvtps2ph");
+            let b1 = xa_vex_b1(xa_reg_hi(r), xa_reg_hi(d), 3);
+            let m = xa_modrm(3, xa_reg_lo(r), xa_reg_lo(d));
+            if (u == 0) {
+                cons(xa_pk6(196, b1, 121, 29, m, 0), acc)
+            } else {
+                panic!("{}", "vcvtps2ph requires the RNE immediate 0");
+            }
+        }
+    }
 }
 
 /// Encode AVX vextractf128 xmm, ymm, imm8 (3-byte VEX map 0F3A, opcode 0x19).

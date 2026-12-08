@@ -1986,6 +1986,8 @@ export function xaAirRtFinishExprCall(kind: unknown, extra: unknown, vals: unkno
     return xaAirRtEmit1("fm_", extra, "l.fma", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
   } else if (al_equal(kind, sym("fmsub"))) {
     return xaAirRtEmit1("fms_", extra, "l.fmsub", [head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals))], st);
+  } else if (al_equal(kind, sym("f16"))) {
+    return xaAirRtEmit1("hf_", tail(extra), head(extra), [head(nth(0n, vals))], st);
   } else if (al_equal(kind, sym("s-byte-at"))) {
     return xaAirRtSByteAt(extra, head(nth(0n, vals)), head(nth(1n, vals)), head(nth(2n, vals)), st);
   } else if (al_equal(kind, sym("s-load-u64"))) {
@@ -2808,6 +2810,10 @@ function xaAirRtStepExprAlu(hd: unknown, form: unknown, kstk: unknown, st: unkno
     return xaAirRtEvalArgs(sym("fmsub"), "f64", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
   } else if (al_equal(hd, "f32-fmsub")) {
     return xaAirRtEvalArgs(sym("fmsub"), "f32", [nth(1n, form), nth(2n, form), nth(3n, form)], null, kstk, st);
+  } else if (al_equal(hd, "f16-widen")) {
+    return xaAirRtEvalArgs(sym("f16"), cons("l.f16.widen", "f32"), [nth(1n, form)], null, kstk, st);
+  } else if (al_equal(hd, "f16-narrow")) {
+    return xaAirRtEvalArgs(sym("f16"), cons("l.f16.narrow", "i64"), [nth(1n, form)], null, kstk, st);
   } else {
     return xaAirRtStepExprMem(hd, form, kstk, st);
   }

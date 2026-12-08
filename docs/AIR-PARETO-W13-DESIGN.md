@@ -2347,8 +2347,8 @@ contract.
 - `inf * 0 (+ c)` and `inf - inf` are invalid and produce a NaN.
 - **NaN results** are quiet. Which input NaN propagates, and the sign and payload of an invalid-operation default NaN,
   follow a **per-target table** that equals the native instruction this target emits:
-  - x86-64 `vfmadd231` / `vfnmadd231` (operand encoding order: accumulator `c`, then `a`, then `b`; signaling before
-    quiet; default NaN `0xFFF8...` / `0xFFC00000`). The negation of `vfnmadd231` applies to the product, not to a NaN
+  - x86-64 `vfmadd231` / `vfnmadd231` (observed NaN selection order: `a`, then `b`, then accumulator `c`, without
+    signaling priority; default NaN `0xFFF8...` / `0xFFC00000`). The negation of `vfnmadd231` applies to the product, not to a NaN
     operand, so an input NaN keeps its sign. Today's `l.fmsub` lowering flips the sign bit of `b` first (`neg-b-p`,
     Section 1.5), which also flips a NaN `b`; W13-D replaces it by `vfnmadd231sd/ss` (MIR `215`, `216`).
   - AArch64 `fmadd` / `fmla` (`FPProcessNaNs3` order addend, op1, op2, signaling before quiet; default NaN
@@ -2378,8 +2378,9 @@ contract.
   (neg = 1, computing `c - a*b` in one rounding). `l.fmsub` is **never** lowered as `l.fneg a` (or `b`) followed by
   `rt_fma_soft_*`: a sign flip of a NaN operand would contradict the x86-64 table, where `vfnmadd231` keeps it.
 - The R2 binary32 design (binary64 TwoSum plus round-to-odd with directed jamming) is withdrawn: it executed FP
-  instructions and a final narrowing, so it depended on the FP environment. Its counterexample stays a required test
-  vector: for `a = 1 + 2^-12`, `b = 1 - 2^-12`, `c = -2^-80` the correct binary32 result is `1 - 2^-23`.
+  instructions and a final narrowing, so it depended on the FP environment. A double-rounding trap is
+  `a = 1 + 2^-11`, `b = 1 - 2^-13`, `c = -2^-80`. The product is at the midpoint below `1 + 3*2^-13`.
+  The correct binary32 result is `1 + 3*2^-13 - 2^-23`; rounding through binary64 loses the negative addend and rounds up.
 - Vector forms `rt_fma_soft_v2f64` / `rt_fma_soft_v4f32` take a pointer to a 48-byte raw scratch holding `a`, `b`, `c`
   and overwrite the first 16 bytes with the result, applying the scalar core per lane in lane order.
 - FP16 helpers (integer only): `rt_f16_widen_s`, `rt_f16_narrow_s` (scalar) and `rt_f16_widen_v` (16-byte scratch plus
@@ -3060,10 +3061,13 @@ non-FMA3 x86-64 hosts change from unfused (and, for `f32`, double-rounded) resul
 FMA3 hosts and AArch64; FMA3 x86-64 hosts change only for `l.fmsub` with a NaN `b`, whose sign is now kept;
 `wasm32` changes on inputs where the compensated `rt_wasm_fma` was inexact. There is no versioned legacy mode.
 
-**No implicit contraction.** The vectorizer and SLP emit `v.fma` only from scalar `l.fma`; `l.fmul` then `l.fadd` is
-never fused. `(f64-fma a b c)` and `(f32-fma a b c)` (arguments rounded to `f32` first) lower to `l.fma`.
-`--fp-contract=fast` contracts single-use `(f64+ (f64* a b) c)` in H2L legalization, before any level-specific pass, so
-`-O1 == -O2` holds; the flag is in the XAO and cache keys.
+**Contraction is opt-in.** The vectorizer and SLP emit `v.fma` from scalar `l.fma`. With the default
+`--fp-contract=off`, a separate multiply and add or subtract never fuses. Explicit `(f64-fma a b c)` and
+`(f32-fma a b c)` (arguments rounded to `f32` first) always lower to `l.fma`. With `--fp-contract=fast`, H2L
+contracts eligible single-use products in `a*b + c` and `c - a*b` before level-specific passes, so `-O1` and `-O2`
+agree. Vectorized subtraction keeps exact scalar `l.fmsub` per lane in portable AIR. AArch64 combines contiguous
+lane stores into packed `fmls` when all three inputs match across lanes and no scalar result escapes. This preserves
+the AArch64 scalar NaN order without rewriting a multiplicand in AIR. XAO and other caches key `fast` separately.
 
 **Reductions.** A loop-carried FMA recurrence (`acc = fma(a[i], b[i], acc)`) is vectorized only if the vector code
 performs the scalar recurrence in its original order (it is otherwise left scalar). The existing fixed-order reduction

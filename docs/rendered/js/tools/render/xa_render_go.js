@@ -393,8 +393,13 @@ function xarGoHelperNames() {
     "alBigInt",
     "alNaN",
     "alInf",
+    "alNegZero",
     "alCatchReturn",
     "alReturnVal",
+    "alF64Fma",
+    "alF32Fma",
+    "alF16Widen",
+    "alF16Narrow",
     "alFuture",
     "alForce",
     "alRecv",
@@ -415,6 +420,7 @@ function xarGoInternalNames() {
         "AlSym",
         "AlPid",
         "AlPair",
+        "alMath",
         "any",
         "bool",
         "byte",
@@ -1431,6 +1437,8 @@ xarCgeMTwin(def_2(
       return xarLPick("alInf(1)", "al_inf(1.0)");
     } else if (al_equal(t0, "-inf")) {
       return xarLPick("alInf(-1)", "al_inf(-1.0)");
+    } else if (al_equal(t0, "-0.0")) {
+      return xarLPick("alNegZero()", t0);
     } else {
       return t0;
     }
@@ -2003,7 +2011,7 @@ function xarGoRenderBuiltinExpr(expr, env, stbl) {
   return xarCgeMCond(hn, n, xarGoMCall(args, env, stbl), (al_equal(hn, "__xar_t15_call"))(xarT15GoRenderCall(args, env, stbl)), (al_equal(hn, "__xar_t15_generic"))(xarT15GoRenderGeneric(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_pack"))(xarT18bGoDynPack(args, env, stbl)), (al_equal(hn, "__xar_t18b_dyn_call"))(xarT18bGoDynCall(args, env, stbl)), (al_equal(hn, "__xar_t21_vecop"))(xarT21RenderGo(args, env, stbl)), (
     al_bool((!al_truthy(xarGoSpecialHeadP(hn)))) &&
     al_bool((!((xarEnvRmap(env).get(hn) ?? null) === null)))
-  )(xarGoRenderUserCall(hn, args, env, stbl)), (al_equal(hn, "quote"))((pairp(args) ? xarGoRenderQuote(head(args)) : "nil")), (al_equal(hn, "quasiquote"))((pairp(args) ? ("alQuasiquote(" + xarGoRenderQq(head(args), env, stbl, 1n) + ")") : "nil")), "alUnquote"(1n, "unquote"), "alUnquoteSplice"(1n, "unquote-splicing"), (al_equal(hn, "->>"))(xarGoRenderExpr(xarDesugarThread(args, env), env, stbl)), (al_equal(hn, "__xa_vec_lit"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (xarStrEq2(hn, "and", "or"))(xarGoRenderAndor(hn, args, env, stbl)), "alEq"(2n, "eq"), "alEqual"(2n, "equal"), (al_truthy(xarStrEq2(hn, "/", "fx/")) ? al_bool((n >= 2n)) : null)(
+  )(xarGoRenderUserCall(hn, args, env, stbl)), xarFpxBuiltinP(hn)(xarGoMCall((xarFpxHelper(hn, n, "go") + "("), ")", args, env, stbl)), (al_equal(hn, "quote"))((pairp(args) ? xarGoRenderQuote(head(args)) : "nil")), (al_equal(hn, "quasiquote"))((pairp(args) ? ("alQuasiquote(" + xarGoRenderQq(head(args), env, stbl, 1n) + ")") : "nil")), "alUnquote"(1n, "unquote"), "alUnquoteSplice"(1n, "unquote-splicing"), (al_equal(hn, "->>"))(xarGoRenderExpr(xarDesugarThread(args, env), env, stbl)), (al_equal(hn, "__xa_vec_lit"))(xarFmtDelim("[]any{", "}", xarGoRenderExprList(args, env, stbl, null), "\t", true, 96n)), (xarStrEq2(hn, "and", "or"))(xarGoRenderAndor(hn, args, env, stbl)), "alEq"(2n, "eq"), "alEqual"(2n, "equal"), (al_truthy(xarStrEq2(hn, "/", "fx/")) ? al_bool((n >= 2n)) : null)(
     (() => {
       const vals = xarGoRenderExprList(args, env, stbl, null);
       const folded = xarRenderHelperFold("alDiv", tail(vals), head(vals));

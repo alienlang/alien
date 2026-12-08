@@ -1225,15 +1225,15 @@ func xcaStepAdr(c XaiCfgMap, st any, ins any, idx int64) any {
 func xcaFloatOpP(op any) bool {
 	__xar_case_k := op
 	switch __xar_case_k {
-	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("scvtf-dx"), alSym("fcvtzs-xd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fsqrt"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-faddp-d"):
+	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fsqrt-d"), alSym("fmadd-d"), alSym("fmsub-d"), alSym("fcmp-d"), alSym("scvtf-dx"), alSym("fcvtzs-xd"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"), alSym("fsqrt-s"), alSym("fmadd-s"), alSym("fmsub-s"), alSym("fcmp-s"), alSym("fcvt-ds"), alSym("fcvt-sd"), alSym("fcvt-sh"), alSym("fcvt-hs"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fsqrt"), alSym("v-fmla"), alSym("v-fmls"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-fcvtl"), alSym("v-fcvtl2"), alSym("v-fcvtl-h"), alSym("v-fcvtl2-h"), alSym("v-fcvtn-h"), alSym("v-fcvtn2-h"), alSym("v-faddp-d"):
 		return true
 	default:
 		return nil
 	}
 }
 
-// Source register keys read by an FP/SIMD instruction (destination included when it accumulates). v-eor has a
-// 5-operand (arr vd vn vm) and a 4-operand 16B (vd vn vm) form; either reads exactly vn and vm.
+// Source register keys read by an FP/SIMD instruction (destination included when it accumulates or `v-fcvtn2-h`
+// inserts into it). v-eor has 5-operand (arr vd vn vm) and 4-operand 16B forms; either reads exactly vn and vm.
 func xcaSimdSrcs(ins []any) []any {
 	op := alHead(ins)
 	__xar_case_k := op
@@ -1246,7 +1246,7 @@ func xcaSimdSrcs(ins []any) []any {
 		}
 	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fdiv"), alSym("v-fcmeq"), alSym("v-fcmgt"):
 		return []any{xcaV(nth(3, ins)), xcaV(nth(4, ins))}
-	case alSym("v-mla"), alSym("v-fmla"), alSym("v-bsl"):
+	case alSym("v-mla"), alSym("v-fmla"), alSym("v-fmls"), alSym("v-bsl"):
 		return []any{xcaV(nth(2, ins)), xcaV(nth(3, ins)), xcaV(nth(4, ins))}
 	case alSym("v-ushr"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-elt"), alSym("v-fsqrt"):
 		return []any{xcaV(nth(3, ins))}
@@ -1256,7 +1256,7 @@ func xcaSimdSrcs(ins []any) []any {
 		return []any{nth(3, ins)}
 	case alSym("v-sha256h"), alSym("v-sha256h2"), alSym("v-sha256su1"):
 		return []any{xcaV(nth(1, ins)), xcaV(nth(2, ins)), xcaV(nth(3, ins))}
-	case alSym("v-sha256su0"):
+	case alSym("v-sha256su0"), alSym("v-fcvtn2-h"):
 		return []any{xcaV(nth(1, ins)), xcaV(nth(2, ins))}
 	case alSym("fadd-d"), alSym("fsub-d"), alSym("fmul-d"), alSym("fdiv-d"), alSym("fadd-s"), alSym("fsub-s"), alSym("fmul-s"), alSym("fdiv-s"):
 		return []any{xcaV(nth(2, ins)), xcaV(nth(3, ins))}
@@ -1284,7 +1284,7 @@ func xcaSimdDst(ins []any) int64 {
 		return -1
 	case alSym("fmov-xd"), alSym("fmov-xs"), alSym("fcvtzs-xd"), alSym("v-umov-b"), alSym("v-umov-h"), alSym("v-umov-s"), alSym("v-umov-d"), alSym("v-smov-b"), alSym("v-smov-h"), alSym("v-smov-s"):
 		return nth(1, ins)
-	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-bsl"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-fdiv"), alSym("v-fsqrt"):
+	case alSym("v-add"), alSym("v-sub"), alSym("v-mul"), alSym("v-mla"), alSym("v-smin"), alSym("v-smax"), alSym("v-cmeq"), alSym("v-cmgt"), alSym("v-orr"), alSym("v-and"), alSym("v-bsl"), alSym("v-fadd"), alSym("v-fsub"), alSym("v-fmul"), alSym("v-fmla"), alSym("v-fmls"), alSym("v-fcmeq"), alSym("v-fcmgt"), alSym("v-ushr"), alSym("v-usra"), alSym("v-addv"), alSym("v-sminv"), alSym("v-smaxv"), alSym("v-dup-gpr"), alSym("v-dup-elt"), alSym("v-fdiv"), alSym("v-fsqrt"):
 		return xcaV(nth(2, ins))
 	default:
 		return xcaV(nth(1, ins))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 160 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 162 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -421,8 +421,13 @@ def xar_infer_arg_ty(arg, stbl):
             al_equal(hn, "f64*") or
             al_equal(hn, "f64/") or
             al_equal(hn, "f64-sqrt") or
-            al_equal(hn, "f64")):
+            al_equal(hn, "f64") or
+            al_equal(hn, "f64-fma") or
+            al_equal(hn, "f32-fma") or
+            al_equal(hn, "f16-bits->f32")):
             return sym("f64")
+        elif al_equal(hn, "f32->f16-bits"):
+            return sym("i64")
         elif (al_equal(hn, "cat") or
             al_equal(hn, "str") or
             al_equal(hn, "sub") or
@@ -451,6 +456,39 @@ def xar_infer_arg_ty(arg, stbl):
             return None
     else:
         return None
+
+# Select the exact scalar float helper in the target's naming convention, rejecting invalid arity.
+def xar_fpx_helper(hn: str, n: int, lang: str) -> str:
+    fma = xar_str_eq2(hn, "f64-fma", "f32-fma")
+    if (not al_num_eq(n, (3 if al_truthy(fma) else 1))):
+        raise RuntimeError((hn + ": expected " + ("three operands" if al_truthy(fma) else "one operand")))
+    elif al_equal(lang, "go"):
+        match hn:
+            case "f64-fma":
+                return "alF64Fma"
+            case "f32-fma":
+                return "alF32Fma"
+            case "f16-bits->f32":
+                return "alF16Widen"
+            case _:
+                return "alF16Narrow"
+    else:
+        match hn:
+            case "f64-fma":
+                return "al_f64_fma"
+            case "f32-fma":
+                return "al_f32_fma"
+            case "f16-bits->f32":
+                return "al_f16_widen"
+            case _:
+                return "al_f16_narrow"
+
+# Keep the exact builtin dispatch separate from ordinary target name mangling.
+def xar_fpx_builtin_p(hn: str) -> bool:
+    return al_or(
+        xar_str_eq2(hn, "f64-fma", "f32-fma"),
+        lambda: xar_str_eq2(hn, "f16-bits->f32", "f32->f16-bits")
+    )
 
 # Update `__cur_var_tys` for parallel `let`/`par-let` bindings so local aliases propagate type
 # parameters and shadowed names never leak outer types.

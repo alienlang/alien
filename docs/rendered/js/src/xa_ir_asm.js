@@ -182,20 +182,6 @@ function xaOpIdBad(op) {
 }
 
 /**
- * True for the twelve x86-64 MIR opcodes 215..226 reserved for Wave 13 track D (FMA negate, int dot, FP16); the
- * name table maps their mnemonics, but no encoder, sizer or GAS printer accepts them until W13-D lands.
- */
-/** @returns {boolean} */
-function xaX64MirW13ReservedP(op) {
-  return (numberp(op) && (al_bool((op >= 215n)) && al_bool((op <= 226n))));
-}
-
-/** Fail closed on a reserved W13-D x86-64 MIR opcode reaching an encoder, sizer or printer. */
-function xaX64MirW13ReservedErr(op) {
-  throw new Error(("Unsupported x86-64 MIR opcode (reserved for W13-D): " + al_str(op)));
-}
-
-/**
  * Fail closed on an x86-64 MIR opcode that no sizer, encoder or GAS printer arm names (an unassigned id from 227 up, a
  * negative id): their catch-all arms used to size it as 3 bytes, encode it as the 0xF7 unary `idiv` and print `imul`.
  */
@@ -2770,6 +2756,18 @@ function xaPeepOpModifiesRegP(ins, reg) {
     case 212n:
     case 213n:
     case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return null;
     }
@@ -4194,6 +4192,18 @@ function xaGcdRegpos(op) {
     case 212n:
     case 213n:
     case 214n:
+    case 215n:
+    case 216n:
+    case 217n:
+    case 218n:
+    case 219n:
+    case 220n:
+    case 221n:
+    case 222n:
+    case 223n:
+    case 224n:
+    case 225n:
+    case 226n:
     {
       return null;
     }
@@ -5646,7 +5656,7 @@ function xaGasInstMid(op, ins) {
     }
     case 110n:
     {
-      return xaGasYyy("  vfmadd231pd ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+      return xaGasPackedFma("  vfmadd231pd ", ins);
     }
     case 111n:
     {
@@ -5745,7 +5755,7 @@ function xaGasInstHigh(op, ins) {
     case 225n:
     case 226n:
     {
-      return xaX64MirW13ReservedErr(op);
+      return xaGasFpx(op, ins);
     }
     case 191n:
     {
@@ -5801,7 +5811,7 @@ function xaGasInstHigh(op, ins) {
     }
     case 125n:
     {
-      return xaGasYyy("  vfmadd231ps ", nth(1n, ins), nth(2n, ins), nth(3n, ins));
+      return xaGasPackedFma("  vfmadd231ps ", ins);
     }
     case 126n:
     {
@@ -6248,6 +6258,68 @@ function xaGasYyy(pfx, ydst, ysrc1, ysrc2) {
 /** Render a scalar three-operand VEX instruction with XMM operands in Intel syntax. */
 function xaGasXxx(pfx, dst, src1, src2) {
   return xaCat5(pfx, xaXmmName(dst), ", ", xaXmmName(src1), xaCat3(", ", xaXmmName(src2), "\n"));
+}
+
+/** Packed FMA defaults to YMM for legacy runtime kernels; an explicit zero selects XMM. */
+// local
+function xaGasPackedFma(pfx, ins) {
+  const d = nth(1n, ins);
+  const a = nth(2n, ins);
+  const b = nth(3n, ins);
+  if (al_equal(nth(4n, ins), 0n)) {
+    return xaGasXxx(pfx, d, a, b);
+  } else {
+    return xaGasYyy(pfx, d, a, b);
+  }
+}
+
+/** Render the SIMD forms used by signed dot, scalar negated FMA and F16C conversion. */
+function xaGasFpx(op, ins) {
+  const d = nth(1n, ins);
+  const s = nth(2n, ins);
+  const u = nth(3n, ins);
+  const pfx = nth(
+    al_wrap((op - 215n)),
+    [
+      "  vfnmadd231sd ",
+      "  vfnmadd231ss ",
+      "  pmaddwd ",
+      "  punpcklbw ",
+      "  punpckhbw ",
+      "  psraw ",
+      "  shufps ",
+      "  packssdw ",
+      "  cmpps ",
+      "  pandn ",
+      "  vcvtph2ps ",
+      "  vcvtps2ph "
+    ]
+  );
+  switch (op) {
+    case 215n:
+    case 216n:
+    {
+      return xaGasXxx(pfx, d, s, u);
+    }
+    case 220n:
+    {
+      return xaCat5(pfx, xaXmmName(d), ", ", al_str(s), "\n");
+    }
+    case 221n:
+    case 223n:
+    case 226n:
+    {
+      if (((op === 226n) && (!(al_equal(u, 0n))))) {
+        throw new Error("vcvtps2ph requires the RNE immediate 0");
+      } else {
+        return (pfx + xaXmmName(d) + ", " + xaXmmName(s) + ", " + al_str(u) + "\n");
+      }
+    }
+    default:
+    {
+      return xaGasXx(pfx, d, s);
+    }
+  }
 }
 
 /** Format a generic two-operand Intel-syntax GAS ALU instruction line. */

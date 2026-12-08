@@ -42,28 +42,31 @@ fn xav_elf_small64(s: String, off: i64) -> i64 {
 fn xav_elf_load2_p(s: String, ph: i64, flags: i64, off: i64, filesz: i64, memsz: i64) -> bool {
     let addr = al_wrap((4194304 + off));
     (
-        (filesz >= 0) &&
+        (off >= 0) &&
         (
-            (memsz >= filesz) &&
+            (filesz >= 0) &&
             (
-                (off <= s.len()) &&
+                (memsz >= filesz) &&
                 (
-                    (filesz <= al_wrap((s.len() - off))) &&
+                    (off <= s.len()) &&
                     (
-                        (xav_elf_le(s, ph, 4, 0, 0) == 1) &&
+                        (filesz <= al_wrap((s.len() - off))) &&
                         (
-                            (xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0) == flags) &&
+                            (xav_elf_le(s, ph, 4, 0, 0) == 1) &&
                             (
-                                (xav_elf_small64(s, al_wrap((ph + 8))) == off) &&
+                                (xav_elf_le(s, al_wrap((ph + 4)), 4, 0, 0) == flags) &&
                                 (
-                                    (xav_elf_small64(s, al_wrap((ph + 16))) == addr) &&
+                                    (xav_elf_small64(s, al_wrap((ph + 8))) == off) &&
                                     (
-                                        (xav_elf_small64(s, al_wrap((ph + 24))) == addr) &&
+                                        (xav_elf_small64(s, al_wrap((ph + 16))) == addr) &&
                                         (
-                                            (xav_elf_small64(s, al_wrap((ph + 32))) == filesz) &&
+                                            (xav_elf_small64(s, al_wrap((ph + 24))) == addr) &&
                                             (
-                                                (xav_elf_small64(s, al_wrap((ph + 40))) == memsz) &&
-                                                (xav_elf_small64(s, al_wrap((ph + 48))) == 4096)
+                                                (xav_elf_small64(s, al_wrap((ph + 32))) == filesz) &&
+                                                (
+                                                    (xav_elf_small64(s, al_wrap((ph + 40))) == memsz) &&
+                                                    (xav_elf_small64(s, al_wrap((ph + 48))) == 4096)
+                                                )
                                             )
                                         )
                                     )
@@ -138,6 +141,8 @@ pub fn xav_elf_image_layout(s: String) -> Vec<Val> {
             (entry < al_wrap((4194304 + text_end))) &&
             al_truthy(&(xav_elf_load2_p(s, 64, 5, 0, text_end, text_end))) &&
             al_truthy(&(xav_elf_load2_p(s, 120, 6, data_off, data_filesz, data_memsz))) &&
+            al_truthy(&(xav_elf_zero_p(s, 8, 16))) &&
+            al_truthy(&(xav_elf_zero_p(s, 176, 192))) &&
             al_truthy(&(xav_elf_zero_p(s, text_end, data_off)))) {
             vec![text_end, data_off, data_filesz, data_memsz, entry]
         } else {
@@ -460,7 +465,9 @@ pub fn xav_elf_bind_form(elf: String, form0: Val, comp: String, td: String) -> S
     } else {
         form0
     };
-    if (head(xav_elf_packed_layout(elf)) == 0) {
+    if (pairp(ri) && (xav_list_len(form0) == 6)) {
+        "rt-air-v1 requires linked-image verification, not packed ELF binding"
+    } else if (head(xav_elf_packed_layout(elf)) == 0) {
         "unsupported ELF layout (expected closed packed x86-64 ELF)"
     } else if (!(pairp(form0) &&
         pairp(ri) &&
