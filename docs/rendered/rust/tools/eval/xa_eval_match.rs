@@ -2395,6 +2395,7 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     } else {
         true
     };
+    let _tpd = xae_chk_top_progn_decls(stripped, xae_top_def_names(stripped, HashMap::new()));
     let expanded_pre = if (al_truthy(&(hasm)) || (privmap.len() > 0)) {
         xae_mod_enforce_privs_loop(stripped, privmap, true, authcounts2, None)
     } else {
@@ -2409,11 +2410,19 @@ pub fn xae_eval_program(forms0: Val, genv: Val) -> Val {
     let _t12 = xae_t12_static_program(expanded, smap1, privmap);
     let expanded_t15 = xae_t15_static_and_rewrite(expanded, smap1);
     let smap1d = xae_xat_prescan_defs(expanded_t15, smap1);
-    let g1 = xae_genv_with_structs(genv, smap1d);
+    let ntr = xae_t21n_rewrite(expanded_t15, smap1);
+    let g1 = xae_genv_with_structs(
+        genv,
+        if (al_at(ntr, 1)).is_none() {
+            smap1d
+        } else {
+            map_put(smap1d, sym("__t21n_dflt"), al_at(ntr, 1))
+        }
+    );
     let eval_forms = if al_truthy(&(xae_genv_ctr(genv))) {
-        xae_t12e_wr_program(expanded_t15, smap1)
+        xae_t12e_wr_program(al_at(ntr, 0), smap1)
     } else {
-        expanded_t15
+        al_at(ntr, 0)
     };
     let g2 = if al_eq(al_at(genv, 17), sym("check-maps")) {
         map_put(g1, 17, if ((!al_truthy(&(hasmac))) &&

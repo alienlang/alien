@@ -4100,83 +4100,87 @@ xae_t15_infer_call_raw_ty(H, Args, Env, Ctx) ->
                                                 true -> maps:get(al_sym(("__t15_ctor:" ++ H)), Smap, nil);
                                                 false -> case (not al_null(maps:get(al_sym(("__t15_gctor:" ++ H)), Smap, nil))) of
                                                     true -> xae_t18b_infer_t15_gctor(maps:get(al_sym(("__t15_gctor:" ++ H)), Smap, nil), Args, Env, Ctx);
-                                                    false -> case ((al_len(H) > 5) andalso
-                                                        (al_sub(H, 0, 5) =:= "make-") andalso
-                                                        (not al_null(maps:get(al_sym(("__stype:" ++ al_sub(H, 5, al_len(H)))), Smap, nil))) andalso
-                                                        (maps:get(al_sym(("__typ_decl:" ++ al_sub(H, 5, al_len(H)))), Smap, nil) =:= 0)) of
-                                                        true -> al_sym(al_sub(H, 5, al_len(H)));
-                                                        false -> case al_truthy(begin
-                                                            Own = xae_xat_dvar_owner(al_sym(H), Smap),
-                                                            ((not (Own =:= "")) andalso (maps:get(al_sym(("__typ_decl:" ++ Own)), Smap, nil) =:= 0))
-                                                        end) of
-                                                            true -> al_sym(xae_xat_dvar_owner(al_sym(H), Smap));
-                                                            false -> case al_truthy(xae_t15r_raw_hook_p(H, Smap)) of
-                                                                true -> xae_t15r_raw_hook(H, Args, Env, Ctx);
-                                                                false -> case (H =:= "list") of
-                                                                    true -> U = xae_t15_uniform_raw_ty(Args, Env, Ctx, nil),
-                                                                    case (U =:= nil orelse U =:= []) of
-                                                                        true -> nil;
-                                                                        false -> [list, U]
-                                                                    end;
-                                                                    false -> case ((H =:= "len") orelse
-                                                                        (H =:= "fx+") orelse
-                                                                        (H =:= "fx-") orelse
-                                                                        (H =:= "fx*") orelse
-                                                                        (H =:= "fx/") orelse
-                                                                        (H =:= "string-find") orelse
-                                                                        (H =:= "int") orelse
-                                                                        (H =:= "byte")) of
-                                                                        true -> i64;
-                                                                        false -> case ((H =:= "cat") orelse
-                                                                            (H =:= "str") orelse
-                                                                            (H =:= "sub") orelse
-                                                                            (H =:= "string-downcase") orelse
-                                                                            (H =:= "string-upcase") orelse
-                                                                            (H =:= "format-sexp")) of
-                                                                            true -> str;
-                                                                            false -> case (H =:= "sym") of
-                                                                                true -> sym;
-                                                                                false -> case ((H =:= "f64+") orelse
-                                                                                    (H =:= "f64-") orelse
-                                                                                    (H =:= "f64*") orelse
-                                                                                    (H =:= "f64/") orelse
-                                                                                    (H =:= "float")) of
-                                                                                    true -> f64;
-                                                                                    false -> case ((H =:= "null") orelse
-                                                                                        (H =:= "pairp") orelse
-                                                                                        (H =:= "vecp") orelse
-                                                                                        (H =:= "mapp") orelse
-                                                                                        (H =:= "numberp") orelse
-                                                                                        (H =:= "stringp") orelse
-                                                                                        (H =:= "symbolp") orelse
-                                                                                        (H =:= "f64p") orelse
-                                                                                        (H =:= "not") orelse
-                                                                                        (H =:= "equal") orelse
-                                                                                        (H =:= "eq") orelse
-                                                                                        (H =:= "<") orelse
-                                                                                        (H =:= ">") orelse
-                                                                                        (H =:= "<=") orelse
-                                                                                        (H =:= ">=") orelse
-                                                                                        (H =:= "=") orelse
-                                                                                        (H =:= "fx<") orelse
-                                                                                        (H =:= "fx>") orelse
-                                                                                        (H =:= "fx<=") orelse
-                                                                                        (H =:= "fx>=") orelse
-                                                                                        (H =:= "fx=") orelse
-                                                                                        (H =:= "f64<") orelse
-                                                                                        (H =:= "f64>") orelse
-                                                                                        (H =:= "f64=")) of
-                                                                                        true -> bool;
-                                                                                        false -> case (((H =:= "+") orelse (H =:= "-") orelse (H =:= "*")) andalso
-                                                                                            (is_list(Args) andalso Args =/= [])) of
-                                                                                            true -> case al_truthy(xae_t15_all_raw_ty_p(Args, Env, Ctx, "i64")) of
-                                                                                                true -> i64;
-                                                                                                false -> case al_truthy(xae_t15_all_raw_ty_p(Args, Env, Ctx, "f64")) of
-                                                                                                    true -> f64;
-                                                                                                    false -> nil
-                                                                                                end
-                                                                                            end;
-                                                                                            false -> nil
+                                                    false -> case (al_pairp(al_map_get_or(Smap, '__nt_names', nil)) andalso
+                                                        (not al_null(xae_t21n_helper_ty(H, Args, Env, Ctx)))) of
+                                                        true -> xae_t21n_helper_ty(H, Args, Env, Ctx);
+                                                        false -> case ((al_len(H) > 5) andalso
+                                                            (al_sub(H, 0, 5) =:= "make-") andalso
+                                                            (not al_null(maps:get(al_sym(("__stype:" ++ al_sub(H, 5, al_len(H)))), Smap, nil))) andalso
+                                                            (maps:get(al_sym(("__typ_decl:" ++ al_sub(H, 5, al_len(H)))), Smap, nil) =:= 0)) of
+                                                            true -> al_sym(al_sub(H, 5, al_len(H)));
+                                                            false -> case al_truthy(begin
+                                                                Own = xae_xat_dvar_owner(al_sym(H), Smap),
+                                                                ((not (Own =:= "")) andalso (maps:get(al_sym(("__typ_decl:" ++ Own)), Smap, nil) =:= 0))
+                                                            end) of
+                                                                true -> al_sym(xae_xat_dvar_owner(al_sym(H), Smap));
+                                                                false -> case al_truthy(xae_t15r_raw_hook_p(H, Smap)) of
+                                                                    true -> xae_t15r_raw_hook(H, Args, Env, Ctx);
+                                                                    false -> case (H =:= "list") of
+                                                                        true -> U = xae_t15_uniform_raw_ty(Args, Env, Ctx, nil),
+                                                                        case (U =:= nil orelse U =:= []) of
+                                                                            true -> nil;
+                                                                            false -> [list, U]
+                                                                        end;
+                                                                        false -> case ((H =:= "len") orelse
+                                                                            (H =:= "fx+") orelse
+                                                                            (H =:= "fx-") orelse
+                                                                            (H =:= "fx*") orelse
+                                                                            (H =:= "fx/") orelse
+                                                                            (H =:= "string-find") orelse
+                                                                            (H =:= "int") orelse
+                                                                            (H =:= "byte")) of
+                                                                            true -> i64;
+                                                                            false -> case ((H =:= "cat") orelse
+                                                                                (H =:= "str") orelse
+                                                                                (H =:= "sub") orelse
+                                                                                (H =:= "string-downcase") orelse
+                                                                                (H =:= "string-upcase") orelse
+                                                                                (H =:= "format-sexp")) of
+                                                                                true -> str;
+                                                                                false -> case (H =:= "sym") of
+                                                                                    true -> sym;
+                                                                                    false -> case ((H =:= "f64+") orelse
+                                                                                        (H =:= "f64-") orelse
+                                                                                        (H =:= "f64*") orelse
+                                                                                        (H =:= "f64/") orelse
+                                                                                        (H =:= "float")) of
+                                                                                        true -> f64;
+                                                                                        false -> case ((H =:= "null") orelse
+                                                                                            (H =:= "pairp") orelse
+                                                                                            (H =:= "vecp") orelse
+                                                                                            (H =:= "mapp") orelse
+                                                                                            (H =:= "numberp") orelse
+                                                                                            (H =:= "stringp") orelse
+                                                                                            (H =:= "symbolp") orelse
+                                                                                            (H =:= "f64p") orelse
+                                                                                            (H =:= "not") orelse
+                                                                                            (H =:= "equal") orelse
+                                                                                            (H =:= "eq") orelse
+                                                                                            (H =:= "<") orelse
+                                                                                            (H =:= ">") orelse
+                                                                                            (H =:= "<=") orelse
+                                                                                            (H =:= ">=") orelse
+                                                                                            (H =:= "=") orelse
+                                                                                            (H =:= "fx<") orelse
+                                                                                            (H =:= "fx>") orelse
+                                                                                            (H =:= "fx<=") orelse
+                                                                                            (H =:= "fx>=") orelse
+                                                                                            (H =:= "fx=") orelse
+                                                                                            (H =:= "f64<") orelse
+                                                                                            (H =:= "f64>") orelse
+                                                                                            (H =:= "f64=")) of
+                                                                                            true -> bool;
+                                                                                            false -> case (((H =:= "+") orelse (H =:= "-") orelse (H =:= "*")) andalso
+                                                                                                (is_list(Args) andalso Args =/= [])) of
+                                                                                                true -> case al_truthy(xae_t15_all_raw_ty_p(Args, Env, Ctx, "i64")) of
+                                                                                                    true -> i64;
+                                                                                                    false -> case al_truthy(xae_t15_all_raw_ty_p(Args, Env, Ctx, "f64")) of
+                                                                                                        true -> f64;
+                                                                                                        false -> nil
+                                                                                                    end
+                                                                                                end;
+                                                                                                false -> nil
+                                                                                            end
                                                                                         end
                                                                                     end
                                                                                 end

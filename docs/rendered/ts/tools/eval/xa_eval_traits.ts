@@ -2174,7 +2174,7 @@ export function xaeImplFillDefaults(ms: unknown, tname: string, ty: string, tysy
     if ((tbl.has(stringToSymbol(mnm)) || (al_len(rec) < 8n) || (!(vecp(al_at(rec, 7n)))))) {
       return xaeImplFillDefaults(tail(ms), tname, ty, tysym, tp, btp, genv, tbl);
     } else {
-      const clo = xaeImplBuildMethod(xaeTraitDefaultForm(rec, tp, tysym), rec, tname, ty, tysym, tp, mapPut(btp, tp, true), genv);
+      const clo = xaeImplBuildMethod(xaeT21nDefaultForm(rec, tp, tysym, tname, ty, xaeGenvStructs(genv)), rec, tname, ty, tysym, tp, mapPut(btp, tp, true), genv);
       return xaeImplFillDefaults(tail(ms), tname, ty, tysym, tp, btp, xaeEnvDefineGlobal(
         stringToSymbol(xaeXatImplName(tname, ty, mnm)),
         clo,

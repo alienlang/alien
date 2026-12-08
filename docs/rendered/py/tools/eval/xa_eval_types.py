@@ -3317,6 +3317,9 @@ def xae_t15_infer_call_raw_ty(h: str, args, env, ctx):
             return smap.get(string_to_symbol(("__t15_ctor:" + h)))
         elif (not (smap.get(string_to_symbol(("__t15_gctor:" + h))) is None)):
             return xae_t18b_infer_t15_gctor(smap.get(string_to_symbol(("__t15_gctor:" + h))), args, env, ctx)
+        elif (pairp(al_map_get_or(smap, sym("__nt_names"), None)) and
+            (not (xae_t21n_helper_ty(h, args, env, ctx) is None))):
+            return xae_t21n_helper_ty(h, args, env, ctx)
         elif ((al_len(h) > 5) and
             al_equal(al_sub(h, 0, 5), "make-") and
             (not (smap.get(string_to_symbol(("__stype:" + al_sub(h, 5, al_len(h))))) is None)) and
