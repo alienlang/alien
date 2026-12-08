@@ -1273,23 +1273,28 @@
       (xrt-exec-in-repo repo-root need-cd envp
         (xrt-aln-script repo-root "bench/verify/run_verify.aln" extra-args)))))
 
-;; Run a raw-socket TCP wire/auth check script for a given target inside a private temp dir ([SKIP] if python3 missing).
+;; Build the pure-Alien raw-socket TCP wire/auth harness (tests/act_tcp_check.aln or tests/act_auth_check.aln) with
+;; build/alien --acr into a private temp dir and run it for target be; the harness prints its own [SKIP] lines.
 (def xrt-tcp-check ((repo-root str) (need-cd bool) (script-path str) (kind str) (be str)) -> xrt-cmd-res (!fs-ro !exec)
   (let* ((is-wire (equal kind "wire"))
          (label-base (if is-wire "tcp-wire-and-mailbox-cap" "tcp-handshake-negative-auth"))
-         (sh-rel (if is-wire "tests/act_tcp_check.sh" "tests/act_auth_check.sh"))
-         (pfx (if is-wire "acttcp" "actauth")))
-    (if (and (not (equal be "aarch64")) (null (xrt-which-in-path "python3" script-path)))
-      (vec 0 (cat "[SKIP] " label-base " (" be "): python3 not found\n") "")
-      (let ((td (sh/mktemp-dir pfx)))
-        (if (null td)
-          (vec 1 "" (cat label-base ": failed to create temp dir\n"))
-          (let ((res (xrt-exec-in-repo repo-root need-cd
-                       (list (cons "PATH" script-path) (cons "TARGET" be))
-                       (xrt-sh-script sh-rel (list td)))))
-            (progn
-              (sh/rm-rf td)
-              res)))))))
+         (src-rel (if is-wire "tests/act_tcp_check.aln" "tests/act_auth_check.aln"))
+         (pfx (if is-wire "acttcp" "actauth"))
+         (td (sh/mktemp-dir pfx)))
+    (if (null td)
+      (vec 1 "" (cat label-base ": failed to create temp dir\n"))
+      (let* ((bin (sh/path-join td "harness"))
+             (envp (list (cons "PATH" script-path) (cons "TARGET" be)))
+             (cres (xrt-exec-in-repo repo-root need-cd envp
+                     (list (sh/path-join repo-root "build/alien") "--acr" "--lib-dir" "lib"
+                           "--file" src-rel "--out-elf" bin)))
+             (res (if (fx= (at cres 0) 0)
+                    (xrt-exec-in-repo repo-root need-cd envp (list bin "--target" be td))
+                    (vec (at cres 0) (at cres 1)
+                         (cat label-base " (" be "): failed to build " src-rel "\n" (at cres 2))))))
+        (progn
+          (sh/rm-rf td)
+          res)))))
 
 ;; Run a script inside a private temp dir passed as its final argument, removing the temp dir afterward.
 (def xrt-temp-cmd ((repo-root str) (need-cd bool) (pfx str) (argv-prefix xrt-str-list) env-pairs) -> xrt-cmd-res (!fs-ro !exec)
