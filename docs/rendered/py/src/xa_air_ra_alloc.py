@@ -1373,9 +1373,9 @@ def xa_air_ra_vid_rep(vregs, vid):
         return None
 
 # Maps entry-block parameter vregs to their incoming registers: GPR-class params take the target's integer
-# argument registers in order, FP/SIMD params the first 8 FP registers (the backends' entry ABI split).
-# A parameter whose representation is unknown stops the mapping (no guesses past it).
-def xa_air_ra_param_prefs(params, vregs, target, gidx, fidx, m):
+# argument registers in order, FP/SIMD params the FP registers the function's layout `lay` assigns (the backends'
+# entry ABI split). A parameter whose representation is unknown stops the mapping (no guesses past it).
+def xa_air_ra_param_prefs(params, vregs, target, lay, gidx, fidx, m):
     if (params is None):
         return m
     else:
@@ -1387,8 +1387,8 @@ def xa_air_ra_param_prefs(params, vregs, target, gidx, fidx, m):
             rk = xa_air_ra_rep_kind(rep)
             fp_p = (al_eq(rk, sym("fp")) or al_eq(rk, sym("simd")))
             args = xa_air_ra_tgt_args(target)
-            reg = ((nth(fidx, xa_air_ra_tgt_fp(target)) if (fidx < 8) else None) if al_truthy(fp_p) else (nth(gidx, args) if (gidx < xa_list_len(args)) else None))
-            return xa_air_ra_param_prefs(tail(params), vregs, target, (gidx if al_truthy(fp_p) else al_wrap((gidx + 1))), (al_wrap((fidx + 1)) if al_truthy(fp_p) else fidx), (m if (reg is None) else map_put(m, vid, reg)))
+            reg = ((nth(fidx, xa_air_ra_tgt_fp(target)) if al_truthy(xa_air_int_fp_arg_reg_p(lay, fidx)) else None) if al_truthy(fp_p) else (nth(gidx, args) if (gidx < xa_list_len(args)) else None))
+            return xa_air_ra_param_prefs(tail(params), vregs, target, lay, (gidx if al_truthy(fp_p) else al_wrap((gidx + 1))), (al_wrap((fidx + 1)) if al_truthy(fp_p) else fidx), (m if (reg is None) else map_put(m, vid, reg)))
 
 # Stores a soft register preference in slot 10 of the intervals in pref-m, copying only the list prefix
 # up to the last annotated interval (left counts the preferences still to place).
@@ -1407,7 +1407,11 @@ def xa_air_ra_add_prefs(ivs, pref_m, left, acc):
 def xa_air_ra_prefer_entry_params(ivs, mfn, target):
     blks = mfn[3]
     params = (blks[0][3] if (al_len(blks) > 0) else None)
-    pref_m = (None if (params is None) else xa_air_ra_param_prefs(params, mfn[2], target, 0, 0, {}))
+    pref_m = (
+        None
+        if (params is None)
+        else xa_air_ra_param_prefs(params, mfn[2], target, xa_air_int_fn_layout(mfn, target), 0, 0, {})
+    )
     if ((pref_m is None) or al_num_eq(al_len(pref_m), 0)):
         return ivs
     else:

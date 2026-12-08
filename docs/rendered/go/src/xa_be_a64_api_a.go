@@ -311,6 +311,7 @@ func xaBeA64TrimFrame(irList any, fr any) any {
 	oldTot := xaBeA64FrTotBelow(fr)
 	if (alTruthy(xaBeA64FrFramelessP(fr)) ||
 		(xaBeA64FrAllocaBase(fr) < 0) ||
+		(xaBeA64FrTier2OutBytes(fr) > 0) ||
 		(posProf == nil) ||
 		(oldTot > 4095)) {
 		return irList
@@ -1627,7 +1628,9 @@ func xaBeA64RcsCanStripFrameP(xs any, seenPro any) any {
 		return seenPro
 	} else {
 		ins := alHead(xs)
-		if alEqual(ins, []any{alSym("cmp-sp"), 31, 16}) {
+		if ((!alTruthy(seenPro)) && alTruthy(xaBeA64Tier2InP(xs))) {
+			return nil
+		} else if alEqual(ins, []any{alSym("cmp-sp"), 31, 16}) {
 			return xaBeA64RcsCanStripFrameP(alTail(xs), seenPro)
 		} else if ((!alTruthy(seenPro)) &&
 			alEqual(ins, []any{alSym("stp-pre"), 29, 30, 31, -2}) &&

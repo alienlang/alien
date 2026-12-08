@@ -4616,8 +4616,11 @@ pub fn xa_air_h2l_fns_loop(fns: Val, data_map: Val, acc: Val) -> Val {
 /// Legalize an entire AIR-H module into AIR-L and recompute exact interprocedural effect summaries on the
 /// lowered functions.
 pub fn xa_air_h2l_mod(hmod: Val) -> Val {
-    let data_map = xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), HashMap::new());
-    let fns1 = xa_air_h2l_fns_loop(xa_air_mod_funcs(hmod), data_map, None);
+    let wcr = xa_air_wproof_certify_fns(
+        xa_air_mod_funcs(hmod),
+        xa_air_h2l_build_data_kinds(xa_air_mod_data(hmod), HashMap::new())
+    );
+    let fns1 = xa_air_h2l_fns_loop(head(wcr), tail(wcr), None);
     let priv_p = xa_air_v_has_attr_p(xa_air_mod_attrs(hmod), "privileged");
     let fns = xa_air_l_fix_effects_opts(fns1, priv_p);
     xa_air_ok(xa_air_mk_mod(xa_air_mod_name(hmod), xa_air_mod_data(hmod), fns, xa_air_mod_attrs(hmod)))

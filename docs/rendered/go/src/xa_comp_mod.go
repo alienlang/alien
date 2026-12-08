@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 196 fns, 0 structs | 15 effectful]
+// [Alien pure view (go) | 198 fns, 0 structs | 15 effectful]
 package alien
 
 // Alien semantics helpers used below
@@ -384,14 +384,21 @@ func xaCliStrictTypesP() any {
 	}
 }
 
-// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), and slot 10 (`acr-preempt`).
+// Return `cflags` with slot 6 (`no-tc`) and slot 8 (`strict-tc`) set, preserving slots 0..5, slot 7 (`pend`), slot 9 (`mt-opts`), slot 10 (`acr-preempt`), and slot 11.
 func xaCflagsWithTc(cflags any, noTc any, strictTc any) any {
 	pend := xaNthSafe(7, cflags)
 	mt := xaNthSafe(9, cflags)
 	acr := xaNthSafe(10, cflags)
 	if ((noTc == nil) && (strictTc == nil)) {
 		return cflags
-	} else if (!(acr == nil)) {
+	} else {
+		return xaCflagsKeep11(xaCflagsTcCore(cflags, noTc, strictTc, pend, mt, acr), cflags)
+	}
+}
+
+// Slots 0..10 of `cflags` with `no-tc`/`strict-tc` applied (xa-cflags-with-tc re-attaches slot 11 afterwards).
+func xaCflagsTcCore(cflags any, noTc any, strictTc any, pend any, mt any, acr any) any {
+	if (!(acr == nil)) {
 		return []any{
 			xaNthSafe(0, cflags),
 			xaNthSafe(1, cflags),
@@ -453,6 +460,17 @@ func xaCflagsWithTc(cflags any, noTc any, strictTc any) any {
 			pend,
 			true,
 		}
+	}
+}
+
+// `ncf` with slot 11 (the `fp-contract=fast` key) of the original `cf` re-attached, padding with nil; `ncf` itself when
+// `cf` has no slot 11, so every rebuilder keeps the default flag list (and every object) byte-identical.
+func xaCflagsKeep11(ncf any, cf any) any {
+	k := xaNthSafe(11, cf)
+	if (k == nil) {
+		return ncf
+	} else {
+		return xaXaoCflagsPut11(ncf, 0, k, nil)
 	}
 }
 
@@ -529,40 +547,45 @@ func xaCmodSdkVer(mod any) any {
 	}
 }
 
-// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8 and slot 10 (`acr-preempt`).
+// Return `cflags` with slot 9 (`mt-opts`) attached while preserving slots 0..8, slot 10 (`acr-preempt`) and slot 11.
 func xaCflagsWithMt(cflags any, mtOpts any) any {
 	if (mtOpts == nil) {
 		return cflags
 	} else {
 		acr := xaNthSafe(10, cflags)
-		if (!(acr == nil)) {
-			return []any{
-				xaNthSafe(0, cflags),
-				xaNthSafe(1, cflags),
-				xaNthSafe(2, cflags),
-				xaNthSafe(3, cflags),
-				xaNthSafe(4, cflags),
-				xaNthSafe(5, cflags),
-				xaNthSafe(6, cflags),
-				xaNthSafe(7, cflags),
-				xaNthSafe(8, cflags),
-				mtOpts,
-				acr,
-			}
-		} else {
-			return []any{
-				xaNthSafe(0, cflags),
-				xaNthSafe(1, cflags),
-				xaNthSafe(2, cflags),
-				xaNthSafe(3, cflags),
-				xaNthSafe(4, cflags),
-				xaNthSafe(5, cflags),
-				xaNthSafe(6, cflags),
-				xaNthSafe(7, cflags),
-				xaNthSafe(8, cflags),
-				mtOpts,
-			}
-		}
+		return xaCflagsKeep11(
+			func() any {
+				if (!(acr == nil)) {
+					return []any{
+						xaNthSafe(0, cflags),
+						xaNthSafe(1, cflags),
+						xaNthSafe(2, cflags),
+						xaNthSafe(3, cflags),
+						xaNthSafe(4, cflags),
+						xaNthSafe(5, cflags),
+						xaNthSafe(6, cflags),
+						xaNthSafe(7, cflags),
+						xaNthSafe(8, cflags),
+						mtOpts,
+						acr,
+					}
+				} else {
+					return []any{
+						xaNthSafe(0, cflags),
+						xaNthSafe(1, cflags),
+						xaNthSafe(2, cflags),
+						xaNthSafe(3, cflags),
+						xaNthSafe(4, cflags),
+						xaNthSafe(5, cflags),
+						xaNthSafe(6, cflags),
+						xaNthSafe(7, cflags),
+						xaNthSafe(8, cflags),
+						mtOpts,
+					}
+				}
+			}(),
+			cflags,
+		)
 	}
 }
 
@@ -571,24 +594,27 @@ func xaCmodAcrPreemptP(mod any) any {
 	return (!(xaNthSafe(10, xaCmodCflags(mod)) == nil))
 }
 
-// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9.
+// Return `mod` with `cflags` slot 10 (`acr-preempt`) set while preserving slots 0..9 and slot 11.
 func xaCmodWithAcrPreempt(mod any) any {
 	cf := xaCmodCflags(mod)
 	return xaCmodSetCflags(
 		mod,
-		[]any{
-			xaNthSafe(0, cf),
-			xaNthSafe(1, cf),
-			xaNthSafe(2, cf),
-			xaNthSafe(3, cf),
-			xaNthSafe(4, cf),
-			xaNthSafe(5, cf),
-			xaNthSafe(6, cf),
-			xaNthSafe(7, cf),
-			xaNthSafe(8, cf),
-			xaNthSafe(9, cf),
-			true,
-		},
+		xaCflagsKeep11(
+			[]any{
+				xaNthSafe(0, cf),
+				xaNthSafe(1, cf),
+				xaNthSafe(2, cf),
+				xaNthSafe(3, cf),
+				xaNthSafe(4, cf),
+				xaNthSafe(5, cf),
+				xaNthSafe(6, cf),
+				xaNthSafe(7, cf),
+				xaNthSafe(8, cf),
+				xaNthSafe(9, cf),
+				true,
+			},
+			cf,
+		),
 	)
 }
 
@@ -600,19 +626,22 @@ func xaTraceCacheRetcounts(mod any) any {
 		cf := xaCmodCflags(mod)
 		return xaCmodSetCflags(
 			mod,
-			xaCflagsWithTc(
-				[]any{
-					nth(0, cf),
-					nth(1, cf),
-					nth(2, cf),
-					nth(3, cf),
-					xaTraceRetcounts(mod),
-					xaNthSafe(5, cf),
-					nil,
-					xaNthSafe(7, cf),
-				},
-				xaNthSafe(6, cf),
-				xaNthSafe(8, cf),
+			xaCflagsKeep11(
+				xaCflagsWithTc(
+					[]any{
+						nth(0, cf),
+						nth(1, cf),
+						nth(2, cf),
+						nth(3, cf),
+						xaTraceRetcounts(mod),
+						xaNthSafe(5, cf),
+						nil,
+						xaNthSafe(7, cf),
+					},
+					xaNthSafe(6, cf),
+					xaNthSafe(8, cf),
+				),
+				cf,
 			),
 		)
 	}

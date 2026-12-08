@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 116 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 118 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -404,14 +404,26 @@ def xa_air_clause_head_p(x):
     if (pairp(x) and al_truthy(xa_air_proper_list_p(x))):
         hd = xa_air_ident_str(head(x))
         return (
-            al_equal(hd, "facts") or
-            (
-                al_equal(hd, "src") or
-                (
-                    al_equal(hd, "ord") or
-                    (
-                        al_equal(hd, "reuse") or
-                        (al_equal(hd, "cap") or (al_equal(hd, "eff") or al_equal(hd, "attr")))
+            True
+            if al_equal(hd, "facts")
+            else (
+                True
+                if al_equal(hd, "src")
+                else (
+                    True
+                    if al_equal(hd, "ord")
+                    else (
+                        True
+                        if al_equal(hd, "reuse")
+                        else (
+                            True
+                            if al_equal(hd, "cap")
+                            else (
+                                True
+                                if al_equal(hd, "eff")
+                                else (True if al_equal(hd, "attr") else xa_air_reserved_clause_p(hd))
+                            )
+                        )
                     )
                 )
             )
@@ -419,13 +431,46 @@ def xa_air_clause_head_p(x):
     else:
         return None
 
+# Wave-13 internal trailing clauses: only the compiler creates them in memory, so parsed input must not carry them.
+def xa_air_reserved_clause_p(hd) -> bool:
+    return (
+        al_equal(hd, "wproof") or
+        (
+            al_equal(hd, "wproof-body") or
+            (
+                al_equal(hd, "abi") or
+                (al_equal(hd, "fma3") or (al_equal(hd, "f16c") or al_equal(hd, "fpre")))
+            )
+        )
+    )
+
+# Wave-13 internal function attributes (`wproof-body`, `fpre`, `h-final`), rejected in parsed input as atoms and as
+# list heads since `xa-air-v-has-tag-p` matches both shapes.
+def xa_air_reserved_fn_attr_p(x) -> bool:
+    k = (xa_air_ident_str(head(x)) if (pairp(x) and al_truthy(xa_air_proper_list_p(x))) else (xa_air_ident_str(x) if (symbolp(x) or stringp(x)) else None))
+    return (al_equal(k, "h-final") or (al_equal(k, "wproof-body") or al_equal(k, "fpre")))
+
 # Rejects (attr k v) keys that have dedicated first-class clause syntax.
 def xa_air_reserved_attr_key_p(k):
     return (
-        al_equal(k, "ord") or
-        (
-            al_equal(k, "reuse") or
-            (al_equal(k, "cap") or (al_equal(k, "eff") or (al_equal(k, "facts") or al_equal(k, "src"))))
+        True
+        if al_equal(k, "ord")
+        else (
+            True
+            if al_equal(k, "reuse")
+            else (
+                True
+                if al_equal(k, "cap")
+                else (
+                    True
+                    if al_equal(k, "eff")
+                    else (
+                        True
+                        if al_equal(k, "facts")
+                        else (True if al_equal(k, "src") else xa_air_reserved_clause_p(k))
+                    )
+                )
+            )
         )
     )
 
@@ -456,7 +501,9 @@ def xa_air_parse_clauses_loop(xs, facts, src, attrs):
         else:
             hd = xa_air_ident_str(head(cl))
             n = xa_list_len(cl)
-            if al_equal(hd, "facts"):
+            if al_truthy(xa_air_reserved_clause_p(hd)):
+                return xa_air_err(xa_cat3("air-parse: reserved (", hd, " ...) clause"))
+            elif al_equal(hd, "facts"):
                 fr = xa_air_parse_facts_loop(tail(cl), None)
                 if al_truthy(xa_air_err_p(fr)):
                     return fr
@@ -1499,7 +1546,9 @@ def xa_air_parse_fn_attrs_loop(xs, effs, caps, attrs):
         return xa_air_ok([effs, caps, reverse(attrs)])
     else:
         x = head(xs)
-        if (pairp(x) and
+        if al_truthy(xa_air_reserved_fn_attr_p(x)):
+            return xa_air_err(xa_cat3("air-parse: reserved (", xa_air_ident_str((head(x) if pairp(x) else x)), " ...) clause"))
+        elif (pairp(x) and
             al_truthy(xa_air_proper_list_p(x)) and
             al_equal(xa_air_ident_str(head(x)), "effects")):
             er = xa_air_parse_effs_loop(tail(x), effs)

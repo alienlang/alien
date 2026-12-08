@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 180 fns, 0 structs | 28 effectful]
+// [Alien pure view (go) | 181 fns, 0 structs | 28 effectful]
 // effects: sys-exec=2, xa-jit-call=1, io=5
 package alien
 
@@ -403,7 +403,7 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	strictTc := func() any { if alEqual(objid, "std_") { return nil }; return xaCliStrictTypesP() }()
 	mod0a := xaCmodNew()
 	mod0b := func() any { if (alTruthy(noTc) || alTruthy(strictTc)) { return xaCmodUpd(mod0a, _o2, []any{nil, nil, nil, xaCflagsWithTc(nil, noTc, strictTc)}) }; return mod0a }()
-	mod0 := xaCmodUpd(mod0b, _objpfx, objid)
+	mod0 := xaXaoCmodFpContract(xaCmodUpd(mod0b, _objpfx, objid))
 	mod0e := xaXaoSeedExterns(extalist, mod0)
 	mod1a := xaXifScanUnit(mforms, objid, xaTgxExtItems(ifitems), ifm, privmap, mod0e)
 	_ffi := xaFfiValidateMod(mod1a)
@@ -478,11 +478,12 @@ func xaCompileXaoAirX64CoreFmt(forms0 any, objid any, extalist any, forcehooks a
 	c5 := xaEmitDataFnclos(xaCmodXcmfunord(mod5), mod5, c4)
 	cres := func() any { if alTruthy(xao7P) { return xaXaoEncDataBin(reverse(c5)) }; return xaXaoEncData(reverse(c5)) }()
 	expnames := xaExportNamesFor(mod5)
-	if alTruthy(xao7P) {
-		return xaXao7Format(objid, initlbl, nil, tres, gres, mres, cres, expnames, mod5, nil, userTextEnd)
-	} else {
-		return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd)
-	}
+	return xaXaoAbiDescEmit(
+		mod5,
+		lmod,
+		xao7P,
+		func() any { if alTruthy(xao7P) { return xaXao7Format(objid, initlbl, nil, tres, gres, mres, cres, expnames, mod5, nil, userTextEnd) }; return xaXaoFormat(objid, initlbl, tres, gres, mres, cres, expnames, mod5, userTextEnd) }(),
+	)
 }
 
 // Compile one x86-64 AIR module into text-format `XAO1`.
@@ -3516,5 +3517,12 @@ func xaCheckEncSizes(codeinsts any) any {
 	tbl1 := nth(1, rel)
 	rcode := nth(2, rel)
 	return xaCheckEncSizesLoop(rcode, codeoff, codeend, tbl1, 0)
+}
+
+// Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
+// ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
+// the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
+func xaXifAbiEntryStaleItems(items any) any {
+	return items
 }
 

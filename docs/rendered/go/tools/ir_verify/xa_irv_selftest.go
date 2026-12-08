@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 89 fns, 0 structs | 26 effectful]
+// [Alien pure view (go) | 90 fns, 0 structs | 26 effectful]
 // effects: sys-exec=1, spawn=1
 package alien
 
@@ -5120,6 +5120,26 @@ func xavStShapeErrors(rtTbls []any) *string {
 		return "empty AIR/MIR dump was not rejected"
 	} else if (okv == nil) {
 		return errv
+	} else {
+		return xavStV2DumpErr(rtTbls)
+	}
+}
+
+// Check that a 6-element `(xa-air-mir-dump-v2 ...)` dump whose entry carries `(ev 1 ...)` verifies like its `-v1`
+// form, and that the same dump fails once an entry lacks the evidence element. Returns nil or an error message.
+// local
+func xavStV2DumpErr(rtTbls []any) *string {
+	c := alHead(xavShUnitCases())
+	ent := []any{"xfn_p", nth(1, c), 80, true, nth(2, c), nil}
+	eve := []any{"xfn_p", nth(1, c), 80, true, nth(2, c), nil, []any{alSym("ev"), 1, alSym("sec")}}
+	good := []any{alSym("xa-air-mir-dump-v2"), "v2", nil, nil, []any{eve}, []any{alSym("rt-air-v1")}}
+	bad := []any{alSym("xa-air-mir-dump-v2"), "v2", nil, nil, []any{ent}, []any{alSym("rt-air-v1")}}
+	ok1, m1, _, _, _ := xavVerifyAirFormRt(good, rtTbls)
+	ok2, m2, _, _, _ := xavVerifyAirFormRt(bad, rtTbls)
+	if (ok1 == nil) {
+		return alCat("6-element -v2 x86-64 MIR dump was rejected: ", m1)
+	} else if (alTruthy(ok2) || (!(alTruthy(xavStrContainsP(m2, "lacks its (ev 1 ...) evidence element"))))) {
+		return "-v2 x86-64 MIR dump entry without (ev ...) was not rejected"
 	} else {
 		return nil
 	}

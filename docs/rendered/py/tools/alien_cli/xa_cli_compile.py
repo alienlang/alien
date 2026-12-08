@@ -211,47 +211,53 @@ def xac_build_xao(opts: XacOpts, compiler: str, self_dir: str, bin_path: str, t0
                                                                     (
                                                                         lambda r2:
                                                                             (
-                                                                                lambda cmd:
+                                                                                lambda r3:
                                                                                     (
-                                                                                        lambda ex:
+                                                                                        lambda fpc:
                                                                                             (
-                                                                                                lambda rc:
+                                                                                                lambda cmd:
                                                                                                     (
-                                                                                                        lambda out:
+                                                                                                        lambda ex:
                                                                                                             (
-                                                                                                                lambda err:
-                                                                                                                    (xac_rm_temp_dir(tmp_dir), (-2 if ((not al_num_eq(rc, 0)) and
-                                                                                                                        al_truthy(opts.get("xao-nan-fallback")) and
-                                                                                                                        (man_opt is None) and
-                                                                                                                        (string_find((out + err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) else (xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0) if (not al_num_eq(rc, 0)) else ((
-                                                                                                                        xac_emit_json_err(
-                                                                                                                            "compile",
-                                                                                                                            xac_pick_err_msg(out, err, ("xao linker produced no output: " + bin_path)),
-                                                                                                                            1,
-                                                                                                                            t0
-                                                                                                                        )
-                                                                                                                        if al_truthy(opts.get("json"))
-                                                                                                                        else (xac_forward_io(out, err), xac_err(("xao linker produced no output: " + bin_path)))[-1]
-                                                                                                                    ) if (not al_truthy(xac_regular_file_p(bin_path))) else (
-                                                                                                                        lambda gcsz_s:
+                                                                                                                lambda rc:
+                                                                                                                    (
+                                                                                                                        lambda out:
                                                                                                                             (
-                                                                                                                                lambda pr:
-                                                                                                                                    (
-                                                                                                                                        xac_err_opts(opts, "compile", tail(pr), 1, t0)
-                                                                                                                                        if (head(pr) is None)
-                                                                                                                                        else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
-                                                                                                                                    )
-                                                                                                                            )((
-                                                                                                                                    xac_patch_elf_gc_size(bin_path, gcsz_s)
-                                                                                                                                    if al_truthy(xac_pos_uint_str(gcsz_s))
-                                                                                                                                    else cons(True, "")
-                                                                                                                                ))
-                                                                                                                    )(opts.get("gc-size"))))))[-1]
-                                                                                                            )(nth(2, ex))
-                                                                                                    )(nth(1, ex))
-                                                                                            )(nth(0, ex))
-                                                                                    )(sys_exec(cmd, ""))
-                                                                            )(reverse(xac_push_opt_flag(r2, "--verify-ir", opts.get("verify-ir"))))
+                                                                                                                                lambda err:
+                                                                                                                                    (xac_rm_temp_dir(tmp_dir), (-2 if ((not al_num_eq(rc, 0)) and
+                                                                                                                                        al_truthy(opts.get("xao-nan-fallback")) and
+                                                                                                                                        (man_opt is None) and
+                                                                                                                                        (string_find((out + err), "Cannot serialize f64 NaN as Alien source", 0) >= 0)) else (xac_emit_build_fail(opts, out, err, rc, "xao linker failed", t0) if (not al_num_eq(rc, 0)) else ((
+                                                                                                                                        xac_emit_json_err(
+                                                                                                                                            "compile",
+                                                                                                                                            xac_pick_err_msg(out, err, ("xao linker produced no output: " + bin_path)),
+                                                                                                                                            1,
+                                                                                                                                            t0
+                                                                                                                                        )
+                                                                                                                                        if al_truthy(opts.get("json"))
+                                                                                                                                        else (xac_forward_io(out, err), xac_err(("xao linker produced no output: " + bin_path)))[-1]
+                                                                                                                                    ) if (not al_truthy(xac_regular_file_p(bin_path))) else (
+                                                                                                                                        lambda gcsz_s:
+                                                                                                                                            (
+                                                                                                                                                lambda pr:
+                                                                                                                                                    (
+                                                                                                                                                        xac_err_opts(opts, "compile", tail(pr), 1, t0)
+                                                                                                                                                        if (head(pr) is None)
+                                                                                                                                                        else ((xac_emit_build_ok(opts, bin_path, "xao", err, t0) if al_truthy(emit_ok) else None), 0)[-1]
+                                                                                                                                                    )
+                                                                                                                                            )((
+                                                                                                                                                    xac_patch_elf_gc_size(bin_path, gcsz_s)
+                                                                                                                                                    if al_truthy(xac_pos_uint_str(gcsz_s))
+                                                                                                                                                    else cons(True, "")
+                                                                                                                                                ))
+                                                                                                                                    )(opts.get("gc-size"))))))[-1]
+                                                                                                                            )(nth(2, ex))
+                                                                                                                    )(nth(1, ex))
+                                                                                                            )(nth(0, ex))
+                                                                                                    )(sys_exec(cmd, ""))
+                                                                                            )(reverse((r3 if (fpc is None) else cons(("--fp-contract=" + fpc), r3))))
+                                                                                    )(opts.get("fp-contract"))
+                                                                            )(xac_push_opt_flag(r2, "--verify-ir", opts.get("verify-ir")))
                                                                     )((xac_push_opt_kv(r1, "--target", "aarch64-linux") if al_truthy(xac_a64_target_p(opts)) else r1))
                                                             )((xac_push_opt_kv(r0, "--workers", workers_s) if al_truthy(xac_pos_uint_str(workers_s)) else r0))
                                                     )(reverse(
@@ -545,7 +551,12 @@ def xac_run_elf_compile(opts: XacOpts, compiler: str, bin_path: str) -> list[Any
         tail1 = (append(tail0, ["--no-typecheck"]) if al_truthy(opts.get("no-typecheck")) else (append(tail0, ["--strict-types"]) if al_truthy(opts.get("strict-types")) else tail0))
         lse_f = (xac_a64_lse_flag(opts) if al_truthy(is_a64) else None)
         verify_ir = opts.get("verify-ir")
-        extra = append((["--verify-ir"] if al_truthy(verify_ir) else None), ([lse_f] if al_truthy(lse_f) else None))
+        fpc = opts.get("fp-contract")
+        extra = append(
+            (["--verify-ir"] if al_truthy(verify_ir) else None),
+            ([lse_f] if al_truthy(lse_f) else None),
+            (None if (fpc is None) else [("--fp-contract=" + fpc)])
+        )
         tail_2 = (append(tail1, cons("--", extra)) if al_truthy(extra) else tail1)
         cmd = ((
             lambda coop:

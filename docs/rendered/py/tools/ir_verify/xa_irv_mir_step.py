@@ -3161,32 +3161,39 @@ def xav_amir_pre_fns(fents, code_lbls: XaiStrSet, owners: XaiStrStrMap, dup_err,
                 else:
                     return xav_amir_pre_fns(tail(fents), cl1, own1, dup1, cons(ll, lls))
 
-# Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it, fused with the
-# MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or the diagnostic
-# for a wrong element count or a malformed MIR function entry / instruction stream, dup-err nil or the first label
+# Structural pre-check of an (xa-air-mir-dump[-v2] mode air-h air-l mir-fns [rt-air]) form before any pass reads it,
+# fused with the MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or
+# the diagnostic for a wrong element count (5, or 6 for `-v2`), a `-v2` entry without its evidence element, or a
+# malformed MIR function entry / instruction stream, dup-err nil or the first label
 # defined twice (xav-amir-dup-jtbl-fns records every metadata jump table first; a dotted function list, which
 # xav-verify-air-form-rt rejects before any duplicate is reported, skips it). Every label of a dump must name
 # exactly one place: the direct ELF assembler keeps one label table for the whole program and lets a later definition
 # silently overwrite an earlier one (xa-lbl-put), so a label defined twice would send direct calls, jumps and table
 # words to code this verifier only checked elsewhere or never.
 def xav_amir_dump_pre(form):
-    if (not al_num_eq(xav_list_len(form), 5)):
-        return ("malformed xa-air-mir-dump (expected 5 elements)", {}, None, None)
+    if (not al_truthy(xav_mir_dump_len_ok_p(xav_mir_dump_root_of(form, "x64"), form))):
+        return ("malformed xa-air-mir-dump (expected 5 elements, or 6 for -v2)", {}, None, None)
     elif ((nth(2, form) is None) and (nth(3, form) is None) and (nth(4, form) is None)):
         return ("empty xa-air-mir-dump (no AIR or MIR input)", {}, None, None)
+    elif (not (xav_mir_dump_form_ev_err(form, "x64") is None)):
+        return (("[" + str(nth(1, form)) + " MIR] " + str(xav_mir_dump_form_ev_err(form, "x64"))), {}, None, None)
     else:
-        owners0, jerr = (({}, None) if (xav_list_len(nth(4, form)) < 0) else xav_amir_dup_jtbl_fns(nth(4, form), {}))
-        e, code_lbls, dup_err, llmaps = xav_amir_pre_fns(nth(4, form), {}, owners0, jerr, None)
+        owners0, jerr = (
+    ({}, None)
+    if (xav_list_len(nth(4, form)) < 0)
+    else xav_amir_dup_jtbl_fns(xav_mir_dump_strip_ev_fns(nth(4, form)), {})
+)
+        e, code_lbls, dup_err, llmaps = xav_amir_pre_fns(xav_mir_dump_strip_ev_fns(nth(4, form)), {}, owners0, jerr, None)
         return ((None if (e is None) else ("[" + str(nth(1, form)) + " MIR] " + e)), code_lbls, dup_err, llmaps)
 
-# Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+# Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
 def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
     if (not pairp(form)):
         return (None, "AIR dump root must be a list", 0, 0, 0)
     elif al_equal(xav_air_id(head(form)), "air-module"):
         ok, msg, nf = xav_air_verify_mod(form)
         return (ok, msg, nf, 0, 0)
-    elif al_equal(xav_air_id(head(form)), "xa-air-mir-dump"):
+    elif pairp(xav_mir_dump_root_of(form, "x64")):
         serr, code_lbls, dup_err, llmaps = xav_amir_dump_pre(form)
         if (not (serr is None)):
             return (None, serr, 0, 0, 0)
@@ -3194,7 +3201,7 @@ def xav_verify_air_form_rt(form, rt_tbls: list[Any]):
             mode = nth(1, form)
             hmod = nth(2, form)
             lmod = nth(3, form)
-            mir_fns = nth(4, form)
+            mir_fns = xav_mir_dump_strip_ev_fns(nth(4, form))
             ok_h, msg_h, nf_h = (
     (True, "OK", 0)
     if (hmod is None)

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 172 fns, 0 structs | 52 effectful]
+# [Alien pure view (python) | 173 fns, 0 structs | 52 effectful]
 # effects: sys-exec=7
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1653,6 +1653,13 @@ def xac_take_gc_size(flag: str, rest: XacStrList, opts: XacOpts) -> XacResult[An
         else:
             return xac_parse_args_loop(tail(rest), map_put(opts, "gc-size", raw))
 
+# Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
+def xac_set_fp_contract(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
+    if (al_equal(val, "fast") or al_equal(val, "off")):
+        return xac_parse_args_loop(rest, map_put(opts, "fp-contract", val))
+    else:
+        return cons(None, ("invalid --fp-contract value: " + val + " (expected fast or off)"))
+
 # Validate and store a --runtime value ("stock" or "acr") into opts.
 def xac_set_runtime(val: str, rest: XacStrList, opts: XacOpts) -> XacResult[Any]:
     if al_equal(val, "acr"):
@@ -2350,6 +2357,8 @@ def xac_parse_args_loop(args: XacStrList, opts: XacOpts) -> XacResult[Any]:
             return xac_take_runtime(rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--runtime=")):
             return xac_set_runtime(al_sub(a, 10, al_len(a)), rest, opts)
+        elif al_truthy(xac_starts_with_p(a, "--fp-contract=")):
+            return xac_set_fp_contract(al_sub(a, 14, al_len(a)), rest, opts)
         elif al_equal(a, "--acr-workers"):
             return xac_take_acr_workers(rest, opts)
         elif al_truthy(xac_starts_with_p(a, "--acr-workers=")):

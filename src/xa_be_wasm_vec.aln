@@ -1,0 +1,7 @@
+;;; src/xa_be_wasm_vec.aln -- wasm32 Backend SIMD128 Vector Lowering (W13-0 stub)
+;;; Shard of the wasm32 backend (src/xa_be_wasm.aln holds the module overview). Track W13-D moves the existing `v.*`
+;;; SIMD128 lowering here from src/xa_be_wasm_isel.aln and adds `v.sdot` and the FP16 conversion ops; until then the
+;;; shard only registers the module, and every SIMD op is still lowered by src/xa_be_wasm_isel.aln.
+
+;; True once this shard owns the wasm32 SIMD128 vector lowering; nil while src/xa_be_wasm_isel.aln still lowers it.
+(def xa-be-wasm-vec-ready-p () nil)

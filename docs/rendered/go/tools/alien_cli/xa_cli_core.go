@@ -1,4 +1,4 @@
-// [Alien pure view (go) | 172 fns, 0 structs | 52 effectful]
+// [Alien pure view (go) | 173 fns, 0 structs | 52 effectful]
 // effects: sys-exec=7
 package alien
 
@@ -2094,6 +2094,15 @@ func xacTakeGcSize(flag string, rest XacStrList, opts XacOpts) XacResult[any] {
 	}
 }
 
+// Record the hidden `--fp-contract=fast|off` float-contraction mode (forwarded to the compiler, inert until W13-D).
+func xacSetFpContract(val string, rest XacStrList, opts XacOpts) XacResult[any] {
+	if (alEqual(val, "fast") || alEqual(val, "off")) {
+		return xacParseArgsLoop(rest, alPut(opts, "fp-contract", val))
+	} else {
+		return alCons(nil, alCat("invalid --fp-contract value: ", val, " (expected fast or off)"))
+	}
+}
+
 // Validate and store a --runtime value ("stock" or "acr") into opts.
 func xacSetRuntime(val string, rest XacStrList, opts XacOpts) XacResult[any] {
 	if alEqual(val, "acr") {
@@ -2775,6 +2784,8 @@ func xacParseArgsLoop(args XacStrList, opts XacOpts) XacResult[any] {
 			return xacTakeRuntime(rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--runtime=")) {
 			return xacSetRuntime(alSub(a, 10, alLen(a)), rest, opts)
+		} else if alTruthy(xacStartsWithP(a, "--fp-contract=")) {
+			return xacSetFpContract(alSub(a, 14, alLen(a)), rest, opts)
 		} else if alEqual(a, "--acr-workers") {
 			return xacTakeAcrWorkers(rest, opts)
 		} else if alTruthy(xacStartsWithP(a, "--acr-workers=")) {

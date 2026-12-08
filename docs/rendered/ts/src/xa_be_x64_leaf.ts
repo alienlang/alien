@@ -1,4 +1,4 @@
-// [Alien pure view (ts) | 103 fns, 0 structs | 0 effectful]
+// [Alien pure view (ts) | 107 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -2832,5 +2832,31 @@ export function xaBeX64VsfInsts(insts: unknown, i: unknown, n: unknown, fm: unkn
       return xaBeX64VsfInsts(insts, al_wrap((i + 1n)), n, fm, cons(ins, acc));
     }
   }
+}
+
+/**
+ * Bytes of the outgoing Tier-2 argument area reserved at the bottom of the frame of AIR function `x`: the 16-byte
+ * rounded maximum over its Tier-2 call sites, stored in the frame record (`fr-tier2-out-bytes`). None yet, so 0.
+ */
+export function xaBeX64Tier2OutBytes(x: unknown): unknown {
+  return 0n;
+}
+
+/** True when `x` (an AIR function or its IR) has incoming Tier-2 parameters and so must stay framed; none yet. */
+export function xaBeX64Tier2InP(x: unknown): unknown {
+  return null;
+}
+
+/** Root symbol of x86-64 MIR dumps: `xa-air-mir-dump` until W13-B switches to the `-v2` root with mandatory evidence. */
+export function xaBeX64MirDumpRoot(): unknown {
+  return "xa-air-mir-dump";
+}
+
+/**
+ * Text of the evidence element of one x86-64 dump entry for AIR function `afn` and its final MIR `ninsts` (the
+ * `imap` / `def` / `use` / `calls` binding and `tier2-v1` records); "" while dumps stay `-v1`.
+ */
+export function xaBeX64Tier2DumpEv(afn: unknown, ninsts: unknown): unknown {
+  return "";
 }
 

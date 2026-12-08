@@ -2148,7 +2148,13 @@ export function xaAcrFront(forms: unknown, o2P: unknown, preemptP: unknown, jitM
   const nF0 = al_wrap((xaListLen(xaCmodXcmfunord(cmod0)) + xaListLen(xaCmodXcmtops(cmod0))));
   const fnLblMap0 = xaAirBuildFnLblMap(cmod0, topFn);
   const sb = xaCmodSandboxP(cmod0);
-  const parP = (al_bool((sb === null)) && (al_bool((xaCmodCaps(cmod0) === null)) && al_bool((nF0 >= 160n))));
+  const parP = (
+    al_bool((sb === null)) &&
+    (
+      al_bool((xaCmodCaps(cmod0) === null)) &&
+      (al_bool((nF0 >= 160n)) && al_bool((xaAirWproofModuleProposalsP(cmod0) === null)))
+    )
+  );
   if ((!al_truthy(parP))) {
     return xaAcrFrSeq(cmod0, topFn, fnLblMap0, null, preemptP, jitMsg);
   } else {

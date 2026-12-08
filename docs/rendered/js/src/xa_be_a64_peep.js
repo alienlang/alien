@@ -1134,6 +1134,7 @@ function xaBeA64ElidePureLeafFrame(ir, noTcP, noguardP, countedP, hasFp) {
     al_truthy(noguardP) &&
     (!al_truthy(countedP)) &&
     (!al_truthy(hasFp)) &&
+    (!al_truthy(xaBeA64Tier2InP(ir))) &&
     al_truthy(xaBeA64PureLeafScan(ir, 0n)))) {
     return xaBeA64PureLeafStrip(ir, null);
   } else {

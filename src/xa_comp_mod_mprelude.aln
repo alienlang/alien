@@ -1668,9 +1668,13 @@
     (reverse acc-rev)
     (xa-air-opt-hl-merge-loop res-vec (fx+ idx 1) n (xa-rev-prepend (at res-vec idx) acc-rev))))
 
-;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions.
-(def xa-air-opt-hl-fns (fns data-kinds)
-  (let ((n (xa-list-len fns)))
+;; Run fused AIR-H opt -> H-to-L -> AIR-L opt across functions, using 8-way `pmap-vec` for >=24 functions; the
+;; module-wide W13-C certifier runs first, before any split.
+(def xa-air-opt-hl-fns (fns0 data-kinds0)
+  (let* ((wcr (xa-air-wproof-certify-fns fns0 data-kinds0))
+         (fns (car wcr))
+         (data-kinds (cdr wcr))
+         (n (xa-list-len fns)))
     (if (fx>= n 24)
       (let* ((nw 8)
              (tasks (xa-air-opt-hl-split-loop fns 0 nw (fx/ n nw) (fxmod n nw) data-kinds nil))
@@ -2011,7 +2015,7 @@
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-ir-sexp-list ninsts)
-                        (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (xa-be-x64-tier2-dump-ev afn ninsts) ")\n"))))
           (xa-dump-air-mir-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod facts
             (xa-be-x64-ipra-record ipra afn ir-list) (cons entry acc)))))))
 
@@ -2048,11 +2052,11 @@
              (o2 "\"air-o2\"")
              (t "\"air\""))))
     (xa-cat5
-      (xa-cat4 "(xa-air-mir-dump " mode-str "\n" sh)
+      (xa-cat5 "(" (xa-be-x64-mir-dump-root) " " mode-str (cat "\n" sh))
       "\n"
       sl
       "\n"
-      (cat smir ")\n"))))
+      (xa-cat3 smir (xa-be-x64-mir-dump-rt-air lmod) ")\n"))))
 
 ;; Dump default `-O1` AIR-H/AIR-L/MIR verification S-expressions to `out-path` (used by `alien-ir-verify`).
 (def xa-dump-air-mir-to (forms out-path) (!fs-rw !jit !io !try)
@@ -2119,7 +2123,7 @@
                         (str tot-bytes)
                         (if noguard-p " t\n" " nil\n")
                         (xa-dump-air-a64-insts ir-list)
-                        (xa-cat3 " " (xa-dump-air-mir-jtbls-sexp jtbls) ")\n"))))
+                        (xa-cat4 " " (xa-dump-air-mir-jtbls-sexp jtbls) (xa-be-a64-mir-dump-ev afn ir-list) ")\n"))))
           (xa-dump-air-a64-fns-loop (cdr funcs) fn-lbl-map data-map new-cmod target sv-m nhr (cons entry acc)))))))
 
 ;; Lower and optimize a module through AIR-H, AIR-L, and AArch64 MIR, serializing all three stages into one
@@ -2143,7 +2147,7 @@
                  (xa-be-a64-user-nhr-fns lfuncs cmod0b) (cons "(\n" nil)))
          (mode-str (if o2 "\"a64-o2\"" "\"a64\"")))
     (xa-cat5
-      (xa-cat4 "(xa-air-a64-mir-dump " mode-str "\n" sh)
+      (xa-cat5 "(" (xa-be-a64-mir-dump-root) " " mode-str (cat "\n" sh))
       "\n"
       sl
       "\n"
@@ -2181,6 +2185,190 @@
          (lfuncs (xa-air-mod-funcs lmod))
          (fn-lbl-map (xa-dump-air-a64-s-lbls routines (map)))
          (smir (xa-dump-air-a64-fns-loop lfuncs fn-lbl-map (map) (xa-cmod-new) (xa-air-ra-target-a64) nil nil (cons "(\n" nil)))
-         (src (xa-cat3 "(xa-air-a64-mir-dump \"a64-alien-s\" nil nil\n" smir ")\n"))
+         (src (xa-cat3 (xa-be-a64-mir-dump-head "a64-alien-s" nil lmod) smir ")\n"))
          (_ (write-file out-path src)))
     "OK"))
+
+;;; ============================================================================
+;;; Wave 13 scaffolding selftest (`--call xa-w13-scaffold-selftest`, run by tests/compiler/w13_x64_edge_table_test.aln)
+;;; ============================================================================
+
+;; AIR-L fixture typing each reserved W13-D op once, plus a reserved trailing clause, attr key or function attribute
+;; selected by `variant` (0: clean, 3: mistyped `v.sdot`, others: see `xa-w13-st-fn-attrs` / `xa-w13-st-ret-line`).
+(def xa-w13-st-src (variant)
+  (cat "(air-module w13st (attrs privileged)\n"
+       "  (func w13_ops ((p ptr) (h i64) (x f32)) -> (i64)\n"
+       "    (attrs (effects read write) noguard" (xa-w13-st-fn-attrs variant) ")\n"
+       "    (block b0 ((p ptr) (h i64) (x f32))\n"
+       "      (= (acc (vec i32 4)) (v.load (type (vec i32 4)) p (i 0)))\n"
+       "      (= (a (vec i16 8)) (v.load (type (vec i16 8)) p (i 16)))\n"
+       "      (= (b (vec i8 16)) (v.load (type (vec i8 16)) p (i 32)))\n"
+       (if (fx= variant 3) "      (= (d (vec i32 4)) (v.sdot acc a b))\n" "      (= (d (vec i32 4)) (v.sdot acc a a))\n")
+       "      (= (w (vec f32 4)) (v.f16.widen a (i 1)))\n"
+       "      (= (n (vec i16 8)) (v.f16.narrow w w))\n"
+       "      (v.store (type (vec i32 4)) p (i 48) d)\n"
+       "      (v.store (type (vec i16 8)) p (i 64) n)\n"
+       "      (= (s f32) (l.f16.widen h))\n"
+       "      (= (r i64) (l.f16.narrow s)" (xa-w13-st-ret-line variant) ")\n"
+       "      (ret r))))\n"))
+
+;; Reserved function attribute appended to the fixture's `(attrs ...)` (2: `h-final`, 6: `(h-final)`, 7: `fpre`,
+;; 8: `wproof-body`), else none.
+(def xa-w13-st-fn-attrs (variant)
+  (cond
+    ((fx= variant 2) " h-final")
+    ((fx= variant 6) " (h-final)")
+    ((fx= variant 7) " fpre")
+    ((fx= variant 8) " wproof-body")
+    (t "")))
+
+;; Reserved trailing clause on the `l.f16.narrow` line (1: `(abi ...)`, 4: `(attr wproof (1))`, 5: `(attr fma3 t)`).
+(def xa-w13-st-ret-line (variant)
+  (cond
+    ((fx= variant 1) " (abi (raw-mv))")
+    ((fx= variant 4) " (attr wproof (1))")
+    ((fx= variant 5) " (attr fma3 t)")
+    (t "")))
+
+;; Failing labels of the reserved-input fixtures `cases` (`(variant needle label)`) that parse or miss `needle`.
+(def xa-w13-st-reject-checks (cases bad)
+  (cond
+    ((null cases) bad)
+    (t (let* ((c (car cases))
+              (p (xa-air-parse-str (xa-w13-st-src (nth 0 c)))))
+         (xa-w13-st-reject-checks (cdr cases)
+                                  (if (and (xa-air-err-p p) (xa-w13-st-has-p (str (cdr p)) (nth 1 c)))
+                                    bad
+                                    (cons (nth 2 c) bad)))))))
+
+;; Failing check labels of the W13-0 op table, fact schema, reserved parser clauses and verifier typing, onto `bad`.
+(def xa-w13-st-air-checks (bad)
+  (let* ((ops (list (cons "v.sdot" 3) (cons "v.f16.widen" 2) (cons "v.f16.narrow" 2) (cons "l.f16.widen" 1)
+                    (cons "l.f16.narrow" 1)))
+         (b0 (if (xa-w13-st-ops-ok-p ops) bad (cons 'op-table bad)))
+         (good (list (list "len-lin" 3) (list "len-lin" -4 (list 2 "n") (list 1 "m")) (list "shape" "pt")))
+         (badf (list (list "len-lin" -1) (list "len-lin" 1099511627776) (list "len-lin" 0 (list 0 "n"))
+                     (list "len-lin" 0 (list 1 "a") (list 1 "b") (list 1 "c") (list 1 "d") (list 1 "e")) (list "shape" "")))
+         (b1 (if (and (xa-w13-st-all-p good t) (xa-w13-st-all-p badf nil)) b0 (cons 'fact-schema b0)))
+         (b2 (if (and (xa-air-fact-dyn-p (list "shape" "pt")) (not (xa-air-fact-dyn-p (list "len-lin" 3)))
+                      (xa-air-fact-peer-p (list "len-lin" 0 (list 1 "n"))) (not (xa-air-fact-peer-p (list "len-lin" 3))))
+               b1 (cons 'fact-dyn-peer b1)))
+         (p0 (xa-air-parse-str (xa-w13-st-src 0)))
+         (b3 (if (and (car p0) (car (xa-air-verify-mod-opts (cdr p0) t))) b2 (cons 'clean-fixture b2)))
+         (b5 (xa-w13-st-reject-checks
+              (list (list 1 "reserved (abi ...) clause" 'abi-clause) (list 2 "reserved (h-final ...) clause" 'h-final)
+                    (list 4 "reserved attr key wproof" 'attr-wproof) (list 5 "reserved attr key fma3" 'attr-fma3)
+                    (list 6 "reserved (h-final ...) clause" 'h-final-list) (list 7 "reserved (fpre ...) clause" 'fpre-atom)
+                    (list 8 "reserved (wproof-body ...) clause" 'wproof-body-atom))
+              b3))
+         (p3 (xa-air-parse-str (xa-w13-st-src 3))))
+    (if (and (car p3) (not (car (xa-air-verify-mod-opts (cdr p3) t)))) b5 (cons 'sdot-typing b5))))
+
+;; True when every reserved op of `ops` has its op-table arity.
+(def xa-w13-st-ops-ok-p (ops)
+  (cond
+    ((null ops) t)
+    ((let ((oi (xa-air-op-info (car (car ops))))) (and (pairp oi) (equal (nth 2 oi) (cdr (car ops)))))
+     (xa-w13-st-ops-ok-p (cdr ops)))
+    (t nil)))
+
+;; True when every fact of `fs` has validity `want`.
+(def xa-w13-st-all-p (fs want)
+  (cond
+    ((null fs) t)
+    ((eq (not (null (xa-air-fact-valid-p (car fs)))) want) (xa-w13-st-all-p (cdr fs) want))
+    (t nil)))
+
+;; True when `s` contains `needle`.
+(def xa-w13-st-has-p ((s str) (needle str)) -> bool
+  (fx>= (string-find s needle 0) 0))
+
+;; True when thunk `f` raises an error whose text contains `needle` (the fail-closed backend and encoder stubs).
+(def xa-w13-st-raises-p (f (needle str)) (!try)
+  (let ((r (xa-try f)))
+    (and (not (eq (at r 0) 'ok)) (xa-w13-st-has-p (str (at r 1)) needle))))
+
+;; Failing check labels of the backend rejections, MIR opcode reservation and the ABI layout stub, onto `bad`.
+(def xa-w13-st-be-checks (bad) (!io !try)
+  (let* ((lmod (cdr (xa-air-parse-str (xa-w13-st-src 0))))
+         (b0 (if (xa-w13-st-raises-p (lambda () (xa-be-x64-compile-mod-opts lmod (map) (xa-cmod-new) nil t))
+                   "Unsupported AIR-L instruction") bad (cons 'x64-reject bad)))
+         (b1 (if (xa-w13-st-raises-p (lambda () (xa-be-a64-compile-mod-opts lmod (map) (xa-cmod-new) nil t))
+                   "Unsupported AIR-L instruction") b0 (cons 'a64-reject b0)))
+         (b2 (if (and (equal (xa-op-id "vfnmadd231sd-xxx") 215) (equal (xa-op-id "pmaddwd-xx") 217)
+                      (equal (xa-op-id "shufps-xxi") 221) (equal (xa-op-id "cmpps-xxi") 223)
+                      (equal (xa-op-id "vcvtps2ph-xxi") 226))
+               b1 (cons 'mir-names b1)))
+         (b3 (if (and (xa-w13-st-raises-p (lambda () (xa-inst-size (list 217 0 1) 0)) "reserved for W13-D")
+                      (xa-w13-st-raises-p (lambda () (xa-enc-inst-raw (list 226 0 1 0) 0 (map) nil)) "reserved for W13-D")
+                      (xa-w13-st-raises-p (lambda () (xa-gas-inst (list 215 0 1 2))) "reserved for W13-D"))
+               b2 (cons 'mir-reject b2))))
+    (xa-w13-st-hook-checks (xa-w13-st-layout-checks b3))))
+
+;; Failing check labels of the legacy argument and result layouts (GPR, FP and SIMD overflow, mixed order) onto `bad`.
+(def xa-w13-st-layout-checks (bad)
+  (let* ((a64 (xa-air-ra-target-a64))
+         (x64 (xa-air-ra-target-x64))
+         (reps (list "val" "f64" "i64" "simd" "f64" "f64" "f64" "f64" "f64" "f64" "simd" "f64" "val" "val" "val" "val"
+                     "val" "val" "val"))
+         (la (xa-air-int-arg-layout a64 'legacy reps (list "val" "f64" "i64")))
+         (lx (xa-air-int-arg-layout x64 'raw-f64-v2 reps (list "val" "val" "val" "val" "val" "f64")))
+         (ok (and (equal (xa-air-int-arg-slot la 0) (list 'gpr 0)) (equal (xa-air-int-arg-slot la 1) (list 'fp "d0"))
+                  (equal (xa-air-int-arg-slot la 3) (list 'fp "d1")) (equal (xa-air-int-arg-slot la 9) (list 'fp "d7"))
+                  (equal (xa-air-int-arg-slot la 10) (list 'extra 0 'simd)) (equal (xa-air-int-arg-slot la 11) (list 'extra 2 'fp))
+                  (equal (xa-air-int-arg-slot la 17) (list 'gpr 7)) (equal (xa-air-int-arg-slot la 18) (list 'extra 3 'gpr))
+                  (equal (xa-air-int-arg-slot lx 16) (list 'extra 3 'gpr)) (equal (xa-air-int-arg-slot lx 18) (list 'extra 5 'gpr))
+                  (equal (xa-air-int-ret-slot la 1) (list 'fp "d0")) (equal (xa-air-int-ret-slot la 2) (list 'gpr "x1"))
+                  (equal (xa-air-int-ret-slot lx 4) (list 'mv-root 0)) (equal (xa-air-int-ret-slot lx 5) (list 'fp "xmm0"))
+                  (xa-air-int-fp-arg-reg-p nil 7) (not (xa-air-int-fp-arg-reg-p nil 8)) (xa-air-int-fp-arg-reg-p la 7)
+                  (not (xa-air-int-fp-ret-reg-p la 8)) (null (xa-air-int-call-layout nil a64)))))
+    (if ok bad (cons 'legacy-layout bad))))
+
+;; Failing check labels of the R1 hook plumbing (function and terminator layouts, the Win64 FP bound, frame Tier-2
+;; slots, the `--fp-contract` cmod record and the XAO descriptor / stale-record hooks) onto `bad`.
+(def xa-w13-st-hook-checks (bad) (!io !try)
+  (let* ((a64 (xa-air-ra-target-a64))
+         (fn (car (xa-air-mod-funcs (cdr (xa-air-parse-str (xa-w13-st-src 0))))))
+         (fl (xa-air-int-fn-layout fn a64))
+         (w7 (xa-air-int-arg-layout (xa-air-ra-target-win64) 'legacy (list "f64" "f64" "f64" "f64" "f64" "f64" "f64") nil))
+         (fr26 (xa-air-list-to-vec (cons 'x64-frame (xa-w13-st-nils 25 nil))))
+         (frs (xa-be-x64-fr-with-scratch fr26 (xa-air-ra-target-x64)))
+         (ok (and (equal (xa-air-int-arg-slot fl 0) (list 'gpr 0)) (equal (xa-air-int-arg-slot fl 2) (list 'fp "d0"))
+                  (equal (xa-air-int-ret-slot fl 0) (list 'gpr "x0")) (null (xa-air-int-fn-layout fn nil))
+                  (eq (xa-air-int-term-layout nil "ret" fl a64) fl) (null (xa-air-int-term-layout nil "tailcall.rt" fl a64))
+                  (equal (xa-air-int-arg-slot w7 5) (list 'fp "xmm5")) (equal (xa-air-int-arg-slot w7 6) (list 'extra 0 'fp))
+                  (fx= (xa-be-x64-fr-tier2-out-bytes fr26) 0) (fx= (vec-len frs) 29) (fx= (vec-ref frs 27) 0)
+                  (fx= (xa-be-a64-fr-tier2-out-bytes fr26) 0)
+                  (equal (xa-cmod-fp-contract-key (xa-xao-cmod-fp-contract (xa-cmod-new))) "")
+                  (equal (xa-nth-safe 11 (xa-xao-cflags-put11 (list 1 2) 0 "fp-contract=fast" nil)) "fp-contract=fast")
+                  (equal (xa-xao-abi-desc-emit nil nil t "obj") "obj")
+                  (equal (xa-xao-abi-entry-stale-rebuild (list 1 2)) (list 1 2)))))
+    (xa-w13-st-cflags-checks (if ok bad (cons 'hook-plumbing bad)))))
+
+;; Failing check label when a `cflags` rebuilder (declared return counts, pending contracts, type-check, multi-target,
+;; strict-drop or ACR preemption slots) drops the slot 11 `fp-contract=fast` key, or grows a default flag list, onto `bad`.
+(def xa-w13-st-cflags-checks (bad)
+  (let* ((fk "fp-contract=fast")
+         (cf (xa-xao-cflags-put11 nil 0 fk nil))
+         (mf (xa-cmod-set-cflags (xa-cmod-new) cf))
+         (ok (and (equal (xa-cmod-fp-contract-key (xa-scan-record-declared-retcnt "f" t 'f64 mf)) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-scan-record-pending-contract "f" (list nil nil) mf)) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-tc cf t nil))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-tc cf nil t))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-with-mt cf (list nil)))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-set-cflags mf (xa-cflags-drop-strict cf))) fk)
+                  (equal (xa-cmod-fp-contract-key (xa-cmod-with-acr-preempt mf)) fk)
+                  (fx= (xa-list-len (xa-cflags-with-tc nil t nil)) 7)
+                  (fx= (xa-list-len (xa-cflags-drop-strict (list 1 2))) 8))))
+    (if ok bad (cons 'cflags-slot11 bad))))
+
+;; `acc` with `n` nil elements prepended.
+(def xa-w13-st-nils (n acc)
+  (if (fx<= n 0) acc (xa-w13-st-nils (fx- n 1) (cons nil acc))))
+
+;; W13-0 scaffolding selftest: the five reserved AIR ops are typed and rejected by every native backend, the reserved
+;; clauses and attributes fail to parse, x86-64 MIR 215..226 is named but never encoded, and the ABI layout stub
+;; reproduces today's conventions. Returns t or raises with the failing labels.
+(def xa-w13-scaffold-selftest () (!io !try)
+  (let ((bad (xa-w13-st-be-checks (xa-w13-st-air-checks nil))))
+    (if (null bad) t (error (cat "W13-0 scaffold selftest failed: " (format-sexp (reverse bad)))))))

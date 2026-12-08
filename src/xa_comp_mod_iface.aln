@@ -141,7 +141,7 @@
          (strict-tc (if (equal objid "std_") nil (xa-cli-strict-types-p)))
          (mod0a (xa-cmod-new))
          (mod0b (if (or no-tc strict-tc) (xa-cmod-upd mod0a :o2 (list nil nil nil (xa-cflags-with-tc nil no-tc strict-tc))) mod0a))
-         (mod0 (xa-cmod-upd mod0b :objpfx objid))
+         (mod0 (xa-xao-cmod-fp-contract (xa-cmod-upd mod0b :objpfx objid)))
          (mod0e (xa-xao-seed-externs extalist mod0))
          (mod1a (xa-xif-scan-unit mforms objid (xa-tgx-ext-items ifitems) ifm privmap mod0e))
          (_ffi (xa-ffi-validate-mod mod1a))
@@ -214,9 +214,10 @@
          (c5 (xa-emit-data-fnclos (xa-cmod-xcmfunord mod5) mod5 c4))
          (cres (if xao7-p (xa-xao-enc-data-bin (reverse c5)) (xa-xao-enc-data (reverse c5))))
          (expnames (xa-export-names-for mod5)))
-    (if xao7-p
-      (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
-      (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end))))
+    (xa-xao-abi-desc-emit mod5 lmod xao7-p
+      (if xao7-p
+        (xa-xao7-format objid initlbl nil tres gres mres cres expnames mod5 nil user-text-end)
+        (xa-xao-format objid initlbl tres gres mres cres expnames mod5 user-text-end)))))
 
 ;; Compile one x86-64 AIR module into text-format `XAO1`.
 (def xa-compile-xao-air-x64-core (forms0 objid extalist forcehooks ifitems) (!jit !io !try)
@@ -2125,3 +2126,12 @@
          (tbl1 (nth 1 rel))
          (rcode (nth 2 rel)))
     (xa-check-enc-sizes-loop rcode codeoff codeend tbl1 0)))
+
+;;; ============================================================================
+;;; Wave 13 track C hook (stub): stale XIF1 `abi-entry` records
+;;; ============================================================================
+
+;; Interface items of an XAO unit without its stale XIF1 `abi-entry` records (a record whose provider object, symbol,
+;; ABI version, target or options no longer match), so the importer is rebuilt once with the record disabled and calls
+;; the checked entry. No `abi-entry` record exists yet, so the items are returned unchanged.
+(def xa-xif-abi-entry-stale-items (items) items)

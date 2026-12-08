@@ -84,7 +84,7 @@
   (let ((pos-prof (xa-be-a64-fr-pos-after-prof fr))
         (old-tot (xa-be-a64-fr-tot-below fr)))
     (if (or (xa-be-a64-fr-frameless-p fr)
-            (fx< (xa-be-a64-fr-alloca-base fr) 0)
+            (fx< (xa-be-a64-fr-alloca-base fr) 0) (fx> (xa-be-a64-fr-tier2-out-bytes fr) 0)
             (null pos-prof) (fx> old-tot 4095))
       ir-list
       (let ((new-tot (xa-be-a64-align-up pos-prof 16)))
@@ -827,6 +827,7 @@
     seen-pro
     (let ((ins (car xs)))
       (cond
+        ((and (not seen-pro) (xa-be-a64-tier2-in-p xs)) nil)
         ((equal ins '(cmp-sp 31 16)) (xa-be-a64-rcs-can-strip-frame-p (cdr xs) seen-pro))
         ((and (not seen-pro) (equal ins '(stp-pre 29 30 31 -2))
               (pairp (cdr xs)) (equal (nth 1 xs) '(mov-rr 29 31)))

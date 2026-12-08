@@ -4531,32 +4531,36 @@ end, Cl1, Dup1, nil};
             end
     end.
 
-%% Structural pre-check of an (xa-air-mir-dump mode air-h air-l mir-fns) form before any pass reads it, fused with the
-%% MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or the diagnostic
-%% for a wrong element count or a malformed MIR function entry / instruction stream, dup-err nil or the first label
+%% Structural pre-check of an (xa-air-mir-dump[-v2] mode air-h air-l mir-fns [rt-air]) form before any pass reads it,
+%% fused with the MIR label pre-passes (xav-amir-pre-fns): (values shape-err code-lbls dup-err llmaps), shape-err nil or
+%% the diagnostic for a wrong element count (5, or 6 for `-v2`), a `-v2` entry without its evidence element, or a
+%% malformed MIR function entry / instruction stream, dup-err nil or the first label
 %% defined twice (xav-amir-dup-jtbl-fns records every metadata jump table first; a dotted function list, which
 %% xav-verify-air-form-rt rejects before any duplicate is reported, skips it). Every label of a dump must name
 %% exactly one place: the direct ELF assembler keeps one label table for the whole program and lets a later definition
 %% silently overwrite an earlier one (xa-lbl-put), so a label defined twice would send direct calls, jumps and table
 %% words to code this verifier only checked elsewhere or never.
 xav_amir_dump_pre(Form) ->
-    case (not (xav_list_len(Form) =:= 5)) of
-        true -> {values, "malformed xa-air-mir-dump (expected 5 elements)", #{}, nil, nil};
+    case (not al_truthy(xav_mir_dump_len_ok_p(xav_mir_dump_root_of(Form, "x64"), Form))) of
+        true -> {values, "malformed xa-air-mir-dump (expected 5 elements, or 6 for -v2)", #{}, nil, nil};
         false -> case (al_null(al_nth(2, Form)) andalso al_null(al_nth(3, Form)) andalso al_null(al_nth(4, Form))) of
             true -> {values, "empty xa-air-mir-dump (no AIR or MIR input)", #{}, nil, nil};
-            false -> {values, Owners0, Jerr} = case (xav_list_len(al_nth(4, Form)) < 0) of
-                true -> {values, #{}, nil};
-                false -> xav_amir_dup_jtbl_fns(al_nth(4, Form), #{})
-            end,
-            {values, E, CodeLbls, DupErr, Llmaps} = xav_amir_pre_fns(al_nth(4, Form), #{}, Owners0, Jerr, nil),
-            {values, case (E =:= nil orelse E =:= []) of
+            false -> case (not al_null(xav_mir_dump_form_ev_err(Form, "x64"))) of
+                true -> {values, ("[" ++ al_str(al_nth(1, Form)) ++ " MIR] " ++ al_str(xav_mir_dump_form_ev_err(Form, "x64"))), #{}, nil, nil};
+                false -> {values, Owners0, Jerr} = case (xav_list_len(al_nth(4, Form)) < 0) of
+                    true -> {values, #{}, nil};
+                    false -> xav_amir_dup_jtbl_fns(xav_mir_dump_strip_ev_fns(al_nth(4, Form)), #{})
+                end,
+                {values, E, CodeLbls, DupErr, Llmaps} = xav_amir_pre_fns(xav_mir_dump_strip_ev_fns(al_nth(4, Form)), #{}, Owners0, Jerr, nil),
+                {values, case (E =:= nil orelse E =:= []) of
     true -> nil;
     false -> ("[" ++ al_str(al_nth(1, Form)) ++ " MIR] " ++ E)
 end, CodeLbls, DupErr, Llmaps}
+            end
         end
     end.
 
-%% Verify either an (air-module ...) OR a full (xa-air-mir-dump ...) using pre-built runtime tables.
+%% Verify either an (air-module ...) OR a full (xa-air-mir-dump[-v2] ...) using pre-built runtime tables.
 % -spec xav_verify_air_form_rt(any(), list()) -> any().
 xav_verify_air_form_rt(Form, RtTbls) ->
     case (not (is_list(Form) andalso Form =/= [])) of
@@ -4564,7 +4568,7 @@ xav_verify_air_form_rt(Form, RtTbls) ->
         false -> case (xav_air_id(al_car(Form)) =:= "air-module") of
             true -> {values, Ok, Msg, Nf} = xav_air_verify_mod(Form),
             {values, Ok, Msg, Nf, 0, 0};
-            false -> case (xav_air_id(al_car(Form)) =:= "xa-air-mir-dump") of
+            false -> case al_pairp(xav_mir_dump_root_of(Form, "x64")) of
                 true -> {values, Serr, CodeLbls, DupErr, Llmaps} = xav_amir_dump_pre(Form),
                 case (not (Serr =:= nil orelse Serr =:= [])) of
                     true -> {values, nil, Serr, 0, 0, 0};
@@ -4572,7 +4576,7 @@ xav_verify_air_form_rt(Form, RtTbls) ->
                         Mode = al_nth(1, Form),
                         Hmod = al_nth(2, Form),
                         Lmod = al_nth(3, Form),
-                        MirFns = al_nth(4, Form),
+                        MirFns = xav_mir_dump_strip_ev_fns(al_nth(4, Form)),
                         {values, OkH, MsgH, NfH} = case (Hmod =:= nil orelse Hmod =:= []) of
                             true -> {values, true, "OK", 0};
                             false -> xav_air_verify_mod_opts(Hmod, (MirFns =:= nil orelse MirFns =:= []))

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 193 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 194 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -1656,6 +1656,14 @@ def xa_builtin_info_under(name):
         return [1, "rt_b_future", "rt_clo_future"]
     else:
         return None
+
+# Exact float builtin names reserved for W13-D (`f64-fma`, `f32-fma`, `f16-bits->f32`, `f32->f16-bits`): until their
+# runtime lands they are not builtins, and a call that resolves to no user function reports them as unavailable.
+def xa_w13_fp_builtin_reserved_p(nm) -> bool:
+    return (
+        al_equal(nm, "f64-fma") or
+        (al_equal(nm, "f32-fma") or (al_equal(nm, "f16-bits->f32") or al_equal(nm, "f32->f16-bits")))
+    )
 
 # First-character indexed lookup for the 142+ runtime builtins returning `(arity direct-label closure-label)` or nil.
 def xa_builtin_info(name):
