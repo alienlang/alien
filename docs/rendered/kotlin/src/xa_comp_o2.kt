@@ -4811,22 +4811,22 @@ fun xaTypPredRefineFact(tp: Any?, tgt: Any?): Any? {
 // denotes: a failed `f64p` leaves `int`, a failed `numberp` / `integerp` leaves `f64`, and a held `numberp` proves the
 // exact `int`, as `integerp` already does. Every other type, closed unions included (`xa-gtyp-or-refine-mem` refines
 // their `num` members the same way), goes to `xa-gtyp-narrow-pred-type` in its `xa-gtyp-narrow-canon` form.
-fun xaGtypNarrowPredNum(bn: Any?, cur0: Any?, truth: Any?): Any? {
+fun xaGtypNarrowPredNum(bn: Any?, cur0: Any?, truth: Any?, st0: Any?): Any? {
     val cur = xaGtypNarrowCanon(cur0, null)
     val isopt = (pairp(cur) && cur.first == "?")
     val inner = if (isopt != null) nth(1L, cur) else cur
     when {
         (!(inner == "num") || xaGtypNarrowPredBnP(bn) == null) -> {
-            return xaGtypNarrowPredType(bn, cur, truth)
+            return xaGtypNarrowPredType(bn, cur, truth, st0)
         }
         truth == null -> {
-            return xaGtypNarrowOrPred(bn, listOf("int", "f64"), isopt, null)
+            return xaGtypNarrowOrPred(bn, listOf("int", "f64"), isopt, null, st0)
         }
         bn == "numberp" -> {
             return Pair(true, "int")
         }
         else -> {
-            return xaGtypNarrowPredType(bn, cur, truth)
+            return xaGtypNarrowPredType(bn, cur, truth, st0)
         }
     }
 }
@@ -4851,8 +4851,9 @@ fun xaGtypNarrowCanon(cur: Any?, opt: Any?): Any? {
 }
 
 // Classifies a held `f64p` on a local of generic type `tp0` for `xa-gtyp-f64-refine`: `'f64` refines it to `f64`,
-// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions), and `'dead` prunes
-// the branch, only for a type with no f64 value. `nil` is never an f64, so a nullable `(? T)` is dead exactly when `T` is.
+// `'keep` leaves it to `xa-gtyp-narrow-pred-num` (type parameters, unresolved variables, unions, newtypes, which it
+// reads through their erased base), and `'dead` prunes the branch, only for a type with no f64 value. `nil` is never
+// an f64, so a nullable `(? T)` is dead exactly when `T` is.
 fun xaGtypF64pKind(tp0: Any?, subst: Any?): Any? {
     val tp = xaGtypDeref(tp0, subst)
     val isopt = (pairp(tp) && tp.first == "?")
@@ -4860,6 +4861,9 @@ fun xaGtypF64pKind(tp0: Any?, subst: Any?): Any? {
     when {
         (isopt != null && pairp(`in`) && `in`.first == "?") -> {
             return xaGtypF64pKind(`in`, subst)
+        }
+        xaMtyNtMemberP(`in`, xaSbGetVal(" ?st0", subst)) != null -> {
+            return "keep"
         }
         (`in` == null || `in` == 0L || xaStrIn(`in`, "f64", "float", "any", "__err__", "num") != null) -> {
             return "f64"
