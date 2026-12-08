@@ -266835,7 +266835,7 @@ NG U2 ^ !NG0 xA8w
         ((and nt (xa-gtyp-adt-of-tag-p rm dstr)) nil)
         ((xa-gtyp-adt-of-tag-p m dstr)
          (if (null hit) (xa-gtyp-adt-tag-member-loop (cdr ms) dstr subst m st0) nil))
-        ((if nt (or (equal rm 1) (and (stringp rm) (xa-gtyp-adt-tag-other-safe-p rm))) (xa-gtyp-adt-tag-other-safe-p m))
+        ((if nt (xa-gtyp-adt-tag-other-safe-p (xa-mty-nt-base-str rm)) (xa-gtyp-adt-tag-other-safe-p m))
          (xa-gtyp-adt-tag-member-loop (cdr ms) dstr subst hit st0))
         (t nil)))))
 
@@ -266933,29 +266933,27 @@ NG U2 ^ !NG0 xA8w
 (def xa-gtyp-builtin-head-p (hs env state)
   (and (null (xa-sb-has-p hs (car env))) (null (xa-sb-has-p hs (vec-ref state 1)))))
 
-;; Maps a canonical union member type to the runtime kind name predicate narrowing reasons about, or `nil`
-;; when the member's runtime kind is not statically known (rigid type parameters, unification variables).
+;; Maps a canonical union member type to the runtime kind name predicate narrowing reasons about (a record is a
+;; `map`), or `nil` when the member's runtime kind is not statically known (rigid type parameters, unification variables).
 (def xa-gtyp-member-kind (m)
   (cond
     ((stringp m) (cond ((xa-typ-is-struct-p m) "struct") ((xa-sym-lit-p m) "sym") (t m)))
     ((null (pairp m)) nil)
     ((equal (car m) "fn") "fn")
     ((equal (car m) "vn") (nth 1 m))
+    ((xa-gtrec-term-p m) "map")
     ((or (equal (car m) "g") (equal (car m) "m") (equal (car m) "h"))
      (let ((c (nth 1 m)))
        (if (xa-str-in c "list" "vec" "pvec" "map" "pair" "future" "pid" "tuple") c "struct")))
     (t nil)))
 
 ;; `xa-gtyp-member-kind` as the runtime tests see a member: a newtype member (`xa-mty-nt-member-p`) has the kind of
-;; its erased base (resolved through `st0`; `nil` when the base is not known), since every test of the base passes
-;; the newtype's values exactly as it passes the base's own.
+;; its erased base (resolved through `st0`, a record base a `map` and a tuple a `tuple` by `xa-mty-nt-base-str`; `nil`
+;; when the base is not known), since every test of the base passes the newtype's values as it passes the base's own.
 (def xa-gtyp-member-kind-st (m st0)
   (if (xa-mty-nt-member-p m st0)
-    (let ((b (xa-mty-nt-rt-member m st0)))
-      (cond
-        ((equal b 1) "i64")
-        ((stringp b) (xa-gtyp-member-kind b))
-        (t nil)))
+    (let ((s (xa-mty-nt-base-str (xa-mty-nt-rt-member m st0))))
+      (if (null s) nil (xa-gtyp-member-kind s)))
     (xa-gtyp-member-kind m)))
 
 ;; Tests whether 1-arg builtin predicate `bn` is GUARANTEED true for every value of runtime kind `k`; the
@@ -292098,9 +292096,16 @@ NG U2 ^ !NG0 xA8w
 
 ;; The claiming side `d` a join with `any` keeps, once message 18 admits the unknown side flowing into it
 ;; (`xa-nt-gchk-refined-in`): the joined value may be the unknown one, so `(if c x use2)`, with `use2` taking and
-;; returning a `Port`, must not read `x`'s result as a `Port`.
+;; returning a `Port`, must not read `x`'s result as a `Port`. A `d` that also makes a positive effect claim or holds
+;; bottom (`xa-gtyp-eff-cast-bad-p`, a `(Router !pure)` field beside a `Port`-taking one) is refused: keeping it would
+;; cast the unknown side into that claim, and widening it to `any` would drop the obligation.
 (def xa-gtyp-join-any-keep (d subst)
-  (let ((_r (xa-nt-gchk-refined-in nil d (xa-sb-get-val " ?st0" subst) subst))) d))
+  (let ((_r (xa-nt-gchk-refined-in nil d (xa-sb-get-val " ?st0" subst) subst)))
+    (if (xa-gtyp-eff-cast-bad-p d subst)
+      (error
+        (cat "Type error: a value of type any cannot be joined with " (cat (xa-gtyp-fmt-eval d subst nil)
+          ", which owes an effect obligation and makes an effect claim (give the unknown side a precise type)")))
+      d)))
 
 ;; Result of a fold (`map-fold`, `pfold`) whose initial value or step result `d` meets an unknown other side: `d` when
 ;; it owes a negative effect obligation (the join with `any` keeps it, `xa-gtyp-join-any-claim`), `any` when it makes a
@@ -302037,7 +302042,8 @@ NG U2 ^ !NG0 xA8w
   (let ((spec (xa-mty-marker-spec args)))
     (and (pairp spec) (xa-str-in (str (car spec)) "__xa_mexh" "__xa_mdflt"))))
 
-;; Explicit-stack flattening of a type into its members: `or` and `?` are spread, `?` adds `"nil"`; `any` is nil.
+;; Explicit-stack flattening of a type into its members: `or`, `?` and the two-sided fold union `("u" init ret)` (whose
+;; value is either side) are spread, `?` adds `"nil"`; `any` is nil.
 (def xa-mty-members-loop (stk subst acc)
   (if (null stk)
     (reverse acc)
@@ -302046,6 +302052,7 @@ NG U2 ^ !NG0 xA8w
       (cond
         ((and (pairp d) (equal (car d) "?")) (xa-mty-members-loop (cons (nth 1 d) (cons "nil" rem)) subst acc))
         ((and (pairp d) (equal (car d) "or") (pairp (nth 1 d))) (xa-mty-members-loop (xa-append-fast (nth 1 d) rem) subst acc))
+        ((and (pairp d) (equal (car d) "u")) (xa-mty-members-loop (cons (nth 1 d) (cons (nth 2 d) rem)) subst acc))
         ((xa-gtyp-or-member-p d acc) (xa-mty-members-loop rem subst acc))
         (t (xa-mty-members-loop rem subst (cons d acc)))))))
 
@@ -302096,25 +302103,49 @@ NG U2 ^ !NG0 xA8w
     ((xa-typ-is-struct-p m) (xa-mty-nom-classes (sub m 7 (len m)) st0))
     (t (list (cat "K:" m)))))
 
-;; Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own).
+;; Classes of a newtype member: those of its erased base (a newtype has no runtime identity of its own), member by
+;; member (`xa-nt-members` spreads a nullable or union base), so a newtype over a record is a map.
 (def xa-mty-nt-classes (n st0)
-  (let ((c (xa-nte-name-code n st0)))
-    (cond
-      ((equal c 0) (list "ANY"))
-      ((equal c 1) (xa-mty-base-classes "i64" st0))
-      ((stringp c) (xa-mty-base-classes c st0))
-      (t (list "ANY")))))
+  (xa-mty-nt-cls-loop (xa-nt-members (xa-nte-name-code n st0)) st0 nil))
+
+;; Classes of erased base member codes `cs`; an unknown, parametric or compound member is `"ANY"`.
+(def xa-mty-nt-cls-loop (cs st0 acc)
+  (if (null cs)
+    acc
+    (let ((s (xa-mty-nt-base-str (car cs))))
+      (xa-mty-nt-cls-loop (cdr cs) st0 (if (null s) (cons "ANY" acc) (xa-append-fast (xa-mty-base-classes s st0) acc))))))
+
+;; Base-type string the class and kind tables read for one erased newtype base member (a mono code): `i64` for the
+;; fixnum code, `map` for a record, `tuple` for a tuple, the kind of a length-indexed vector; nil when unknown,
+;; parametric, nullable or compound.
+(def xa-mty-nt-base-str (c)
+  (cond
+    ((equal c 1) "i64")
+    ((null (stringp c)) nil)
+    ((xa-typ-rec-code-p c) "map")
+    ((xa-typ-is-tup-p c) "tuple")
+    ((xa-typ-is-vecn-p c) (xa-typ-vecn-kind c))
+    ((xa-typ-is-opt-p c) nil)
+    (t c)))
 
 ;; Whether newtype pattern member `n` may accept class `cls`: exactly when its erased base's test does. The base test
-;; sees the member's runtime value, so a newtype member is read through its own erased base.
+;; sees the member's runtime value, so a newtype member is read through its own erased base; a base the runtime test
+;; cannot check (`xa-mty-nt-test-all-p`) passes every value.
 (def xa-mty-nt-may-p (n m cls cx)
   (let ((c (xa-nte-name-code n (nth 1 cx)))
         (rm (xa-mty-nt-rt-member m (nth 1 cx))))
     (cond
-      ((equal c 0) t)
+      ((xa-mty-nt-test-all-p c) t)
       ((equal c 1) (xa-mty-str-may-p "i64" rm cls cx))
-      ((stringp c) (xa-mty-str-may-p c rm cls cx))
-      (t t))))
+      (t (xa-mty-str-may-p c rm cls cx)))))
+
+;; True when the runtime test of a newtype over erased base code `c` (`xa-nt-rep-test`) is `t`: the base has no
+;; primitive guard and is no struct or ADT (a record, tuple, `bool`, nullable, union or parametric base).
+(def xa-mty-nt-test-all-p (c)
+  (cond
+    ((equal c 1) nil)
+    ((stringp c) (and (null (xa-air-l-cmod-prim-guard-expr 'v c)) (null (xa-typ-is-struct-p c))))
+    (t t)))
 
 ;; Runtime view of a member for a base test: a newtype member (nominal code or generic term) carries no identity of
 ;; its own, so it reads as its erased base code (`P2` over struct `Pt` reads as `struct:pt`); other members are kept.
@@ -302134,7 +302165,7 @@ NG U2 ^ !NG0 xA8w
   (cond
     ((null m) (list "ANY"))
     ((stringp m) (xa-mty-base-classes m st0))
-    ((and (pairp m) (equal (car m) "g"))
+    ((and (pairp m) (or (equal (car m) "g") (equal (car m) "m")))
      (let ((nm (nth 1 m)))
        (cond
          ((not (null (xa-nt-rep nm st0))) (xa-mty-nt-classes nm st0))
@@ -302194,20 +302225,21 @@ NG U2 ^ !NG0 xA8w
     ((xa-mty-holes-p (list m) (nth 0 cx) 0) nil)
     (t (not (null (car (xa-gtyp-unify-one m tm (nth 3 cx))))))))
 
-;; True when a type term holds an `any` (nil) or unresolved variable slot below its top level, or is a bare container
-;; (`vec`, `list`, `map`, `fn`, ...) whose elements are unknown.
+;; True when a type term holds an `any` (nil), heterogeneous (`"__het__"`) or unresolved variable slot below its top
+;; level, or is a bare container (`vec`, `list`, `map`, `fn`, ...) whose elements are unknown.
 (def xa-mty-holes-p (stk subst n)
   (if (or (null stk) (> n 4096))
     nil
     (let ((d (xa-gtyp-deref (car stk) subst))
           (rem (cdr stk)))
       (cond
-        ((and (pairp d) (xa-str-in (car d) "g" "h") (pairp (cdr d)) (pairp (cdr (cdr d))))
-         (if (xa-mpat-member-equal-p nil (nth 2 d)) t (xa-mty-holes-p (xa-append-fast (nth 2 d) rem) subst (+ n 1))))
+        ((and (pairp d) (xa-str-in (car d) "g" "h" "m") (pairp (cdr d)) (pairp (cdr (cdr d))))
+         (if (or (xa-mpat-member-equal-p nil (nth 2 d)) (xa-mpat-member-equal-p "__het__" (nth 2 d))) t
+           (xa-mty-holes-p (xa-append-fast (nth 2 d) rem) subst (+ n 1))))
         ((and (pairp d) (equal (car d) "fn"))
          (if (or (xa-mpat-member-equal-p nil (nth 1 d)) (null (nth 2 d))) t
            (xa-mty-holes-p (cons (nth 2 d) (xa-append-fast (nth 1 d) rem)) subst (+ n 1))))
-        ((and (pairp d) (xa-str-in (car d) "?" "or"))
+        ((and (pairp d) (xa-str-in (car d) "?" "or" "u"))
          (xa-mty-holes-p (xa-append-fast (xa-mty-members d subst) rem) subst (+ n 1)))
         ((and (pairp d) (equal (car d) "uv")) t)
         ((and (stringp d) (xa-str-in d "vec" "list" "map" "pvec" "pair" "tuple" "fn" "pid" "future")) t)
@@ -302228,7 +302260,7 @@ NG U2 ^ !NG0 xA8w
           (rem (cdr stk)))
       (cond
         ((null d) (xa-mty-exact-loop rem cx))
-        ((and (pairp d) (or (equal (car d) "?") (equal (car d) "or")))
+        ((and (pairp d) (xa-str-in (car d) "?" "or" "u"))
          (xa-mty-exact-loop (xa-append-fast (xa-mty-members d (nth 0 cx)) rem) cx))
         ((xa-nt-code-p d) nil)
         ((and (pairp d) (equal (car d) "g") (not (null (xa-nt-rep (nth 1 d) (nth 1 cx))))) nil)
@@ -302612,9 +302644,10 @@ NG U2 ^ !NG0 xA8w
     ((and (xa-mty-nt-member-p (car tms) (nth 1 cx)) (xa-mty-tm-may-p (car tms) m cls cx)) t)
     (t (xa-mty-nt-tms-may-p (cdr tms) m cls cx))))
 
-;; Admissibility of a struct or variant arm (summary `s`, an `or` of them included) against the residual atoms
-;; `res`: a newtype member over that nominal (`(or P2 Pt)` for `(Pt a b)`, `(or Sh Shape)` for `(Circle r)`) passes the
-;; arm's test exactly as the base's own values do, so the arm could neither tell them apart nor keep its identity.
+;; Admissibility of a struct, variant or record arm (summary `s`, an `or` of them included) against the residual atoms
+;; `res`: a newtype member over that nominal (`(or P2 Pt)` for `(Pt a b)`, `(or Sh Shape)` for `(Circle r)`), or over a
+;; map, record or unknown base for a record arm (`(or FakeRec (record (:f Port)))`), passes the arm's test exactly as
+;; the base's own values do, so the arm could neither tell them apart nor keep its identity.
 (def xa-mty-chk-nom-adm (s pat res ms st cx)
   (let ((m (xa-mty-nom-nt-hit (list s) res ms cx)))
     (if (null m)
@@ -302623,17 +302656,27 @@ NG U2 ^ !NG0 xA8w
         (cat "pattern " (cat (format-sexp pat) (cat " cannot be decided against " (cat (xa-mty-fmt st cx)
           (cat ": " (cat (xa-mty-fmt m cx) (cat " passes the same runtime test" (xa-mty-adm-hint m t cx))))))))))))
 
-;; First residual newtype member a struct or variant summary on the worklist `stk` (an `or` spread) matches through
-;; its erased base, else nil.
+;; First residual newtype member a struct, variant or record summary on the worklist `stk` (an `or` spread) matches
+;; through its erased base, else nil.
 (def xa-mty-nom-nt-hit (stk res ms cx)
   (cond
     ((null stk) nil)
     ((and (equal (car (car stk)) "or") (pairp (nth 1 (car stk))))
      (xa-mty-nom-nt-hit (xa-append-fast (nth 1 (car stk)) (cdr stk)) res ms cx))
-    ((xa-str-in (car (car stk)) "struct" "var")
-     (let ((m (xa-mty-nom-nt-atom (car stk) res ms cx)))
+    ((xa-str-in (car (car stk)) "struct" "var" "rec")
+     (let ((m (if (equal (car (car stk)) "rec") (xa-mty-rec-nt-atom (car stk) res ms cx) (xa-mty-nom-nt-atom (car stk) res ms cx))))
        (if (null m) (xa-mty-nom-nt-hit (cdr stk) res ms cx) m)))
     (t (xa-mty-nom-nt-hit (cdr stk) res ms cx))))
+
+;; First newtype member of the atoms `res` that record summary `s` may match (its erased base is a map, a record or
+;; unknown, `xa-mty-nt-classes`), else nil.
+(def xa-mty-rec-nt-atom (s res ms cx)
+  (if (null res)
+    nil
+    (let ((m (nth (car (car res)) ms)))
+      (if (and (xa-mty-nt-member-p m (nth 1 cx)) (xa-mty-sum-may-p s m (cdr (car res)) cx))
+        m
+        (xa-mty-rec-nt-atom s (cdr res) ms cx)))))
 
 ;; First newtype member of the atoms `res` whose erased base is the nominal of struct or variant summary `s` at the
 ;; atom class `s` tests (`"S"`, or `"D:<variant>"`), else nil.
@@ -302728,7 +302771,7 @@ NG U2 ^ !NG0 xA8w
            (pat (nth 0 a))
            (s (nth 1 a))
            (_adm (if (equal (car s) "ty") (xa-mty-chk-admissible s res ms st cx) t))
-           (_nom (if (xa-str-in (car s) "struct" "var" "or") (xa-mty-chk-nom-adm s pat res ms st cx) t))
+           (_nom (if (xa-str-in (car s) "struct" "var" "or" "rec") (xa-mty-chk-nom-adm s pat res ms st cx) t))
            (_rec (if (equal (car s) "rec") (xa-mty-chk-rec-arm s pat i atoms ms st cx) t))
            (_reach (if (nth 3 a) t (xa-mty-chk-reach s pat i res atoms ms st cx)))
            (nres (if (nth 2 a) res (xa-mty-uncovered res (list s) ms cx nil))))
@@ -302876,9 +302919,9 @@ NG U2 ^ !NG0 xA8w
 (def xa-mty-nils (n acc)
   (if (> n 0) (xa-mty-nils (- n 1) (cons nil acc)) acc))
 
-;; Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when it contributes
-;; nothing (a closed record lacking the key under `req`/`dflt`, a non-map member); under `opt` such a record
-;; contributes `nil`, the value an absent key binds.
+;; Field type of key `k` (mode `req`, `opt`, `dflt`) contributed by one member, or `'none` when no value of it reaches
+;; the read (a closed record lacking the key under `req`/`dflt`, a member never a map); under `opt` such a record adds
+;; `nil`. A typed or inferred map gives its value type; a member a map may hide in without one is `any` or refused.
 (def xa-mty-member-field (m k mode cx)
   (cond
     ((null m) nil)
@@ -302889,10 +302932,58 @@ NG U2 ^ !NG0 xA8w
          ((null rf) (cond ((xa-gtrec-f-open fv) nil) ((equal mode "opt") "nil") (t 'none)))
          ((and (equal mode "opt") (null (nth 1 rf))) (xa-gtyp-mk-opt (nth 2 rf)))
          (t (nth 2 rf)))))
-    ((and (pairp m) (equal (car m) "g") (equal (nth 1 m) "map") (pairp (cdr (nth 2 m))))
-     (let ((v (nth 1 (nth 2 m)))) (if (equal mode "opt") (xa-gtyp-mk-opt v) v)))
+    ((and (pairp m) (xa-str-in (car m) "g" "m") (equal (nth 1 m) "map") (pairp (cdr (nth 2 m))))
+     (let ((v (nth 1 (nth 2 m))))
+       (cond
+         ((equal (xa-gtyp-deref v (nth 0 cx)) "__het__") (xa-mty-unk-field m cx))
+         ((equal mode "opt") (xa-gtyp-mk-opt v))
+         (t v))))
     ((equal m "map") nil)
+    ((xa-mty-nt-member-p m (nth 1 cx)) (xa-mty-nt-field m cx))
+    ((and (pairp m) (equal (car m) "tp")) (xa-mty-tp-field m mode cx))
+    ((xa-mty-may-map-p m cx) (xa-mty-unk-field m cx))
     (t 'none)))
+
+;; True when a value of member `m` may pass a record pattern's `mapp` test: a runtime class of it is a map, a record
+;; or unknown (a length-indexed vector, which `xa-mty-classes` leaves unknown, is always a vector).
+(def xa-mty-may-map-p (m cx)
+  (and (null (and (pairp m) (equal (car m) "vn")))
+       (xa-mty-cls-map-p (xa-mty-classes m (nth 1 cx)))))
+
+;; True when class list `cs` holds a map, record or unknown class.
+(def xa-mty-cls-map-p (cs)
+  (cond
+    ((null cs) nil)
+    ((xa-str-in (car cs) "MAP" "R" "ANY") t)
+    (t (xa-mty-cls-map-p (cdr cs)))))
+
+;; Field type `any` of member `m`, a map whose value type is unknown (a `"__het__"` slot, a type parameter, an unknown
+;; member); refused when `m` owes a negative effect obligation, as `xa-gtyp-vecref-neg-chk` refuses an `any` element.
+(def xa-mty-unk-field (m cx)
+  (if (xa-gtyp-eff-claim-neg-p m (nth 0 cx))
+    (xa-mty-err cx
+      (cat "record pattern cannot type a field of " (cat (xa-mty-fmt m cx)
+        ", which holds a value owing an effect obligation (give it a precise record or map type)")))
+    nil))
+
+;; Field type a type parameter contributes: none once a predicate refined it to a kind never a map; under
+;; `--strict-types` the opaque element `get` reads (`<a#v>`, nullable under `opt`); else `any` (`xa-mty-unk-field`).
+(def xa-mty-tp-field (m mode cx)
+  (let ((rk (xa-gtyp-tp-ref-kind m)))
+    (cond
+      ((and (stringp rk) (not (equal rk "map"))) 'none)
+      ((xa-gtyp-subst-strict-p (nth 0 cx))
+       (let ((e (xa-gtyp-tp-elem m "#v"))) (if (equal mode "opt") (xa-gtyp-mk-opt e) e)))
+      (t (xa-mty-unk-field m cx)))))
+
+;; A newtype member a record pattern may match (its erased base is a map, a record or unknown) is refused: the pattern
+;; would read its representation without its accessor, stripping its identity; one never a map contributes nothing.
+(def xa-mty-nt-field (m cx)
+  (if (xa-mty-may-map-p m cx)
+    (xa-mty-err cx
+      (cat "record pattern cannot read a field of " (cat (xa-mty-fmt m cx)
+        " (a newtype is erased to its base representation; unwrap it with its accessor first)")))
+    'none))
 
 ;; Field types of the residual members (distinct indices) of a record position.
 (def xa-mty-field-cands (atoms ms k mode cx seen acc)
