@@ -236,6 +236,23 @@
          (res/err-p (s/pearson (f64-vec-make 1000 0.1) (f64-vec-make 1000 123.456)))
          (check "Pearson 1e15 offset ramp" (unwrap (s/pearson r1k-off r1k)) 1.0 1e-12))))
 
+;; Verifies lgamma sign and accuracy near zeros x=1,2 and negative subnormals, plus deep-tail erfc/normal-cdf precision.
+(def- dist-accuracy-regress? () -> bool
+  (let ((lg1m (unwrap (s/lgamma 0.9999999999999998)))
+        (lg1p (unwrap (s/lgamma 1.0000000000000002)))
+        (lg2m (unwrap (s/lgamma 1.9999999999999998)))
+        (lg2p (unwrap (s/lgamma 2.0000000000000004)))
+        (lgsub (unwrap (s/lgamma -5e-324))))
+    (and (f64> lg1m 0.0) (f64< lg1p 0.0) (f64< lg2m 0.0) (f64> lg2p 0.0)
+         (f64= (unwrap (s/lgamma 1.0)) 0.0) (f64= (unwrap (s/lgamma 2.0)) 0.0)
+         (check "lgamma(1-2e-16)" lg1m 1.2816762426960017e-16 1e-30)
+         (check "lgamma(1+2e-16)" lg1p -1.2816762426960008e-16 1e-30)
+         (check "lgamma(2-2e-16)" lg2m -9.387698065543117e-17 1e-30)
+         (check "lgamma(2+4e-16)" lg2p 1.8775396131086244e-16 1e-30)
+         (check "lgamma(-5e-324)" lgsub 744.4400719213812 1e-12)
+         (check "erfc(10.0)" (unwrap (s/erfc 10.0)) 2.088487583762545e-45 1e-59)
+         (check "normal-cdf(-27.3)" (unwrap (s/normal-cdf -27.3)) 2.1207986243198492e-164 1e-178))))
+
 ;; Runs the strict zero-capabilities statistics and optimizer checks.
 (def main () -> str
   (let ((x (f64-vec-from-list (list 1.0 4.0 2.0 1.0 8.0 3.0 0.0 7.0)))
@@ -246,4 +263,5 @@
       ((not (optimizers)) (error "optimizers")) ((not (linear-programs)) (error "linear programs"))
       ((not (rejects)) (error "rejections"))
       ((not (pearson-constant-regress?)) (error "pearson constant regressions"))
+      ((not (dist-accuracy-regress?)) (error "distribution accuracy regressions"))
       (t "ALL_TESTS_PASSED"))))

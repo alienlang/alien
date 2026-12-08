@@ -372,7 +372,7 @@
   (def- ellipe ((p f64)) -> f64
     (cond
       ((f64= p 1.0) 1.0)
-      ((f64< p -1e16) (f64sqrt (f64- 1.0 p)))
+      ((f64< p -1e19) (f64sqrt (f64- 1.0 p)))
       (t (f64- (ellipk p) (f64* (f64/ p 3.0) (rd 0.0 (f64- 1.0 p) 1.0))))))
 
   ;; Checks the complete first-kind domain, including the logarithmic pole.
@@ -423,15 +423,20 @@
     (if (or (not (f64< x 4503599627370496.0)) (f64< x 0.0)) x (f64 (f64->int x))))
 
   ;; Restores half-period contributions after a principal-amplitude evaluation.
+  ;; Uses cosine sign consistency to align turns with exact trig reduction at odd half-multiples of pi.
   (def- legendre-inc ((phi f64) (p f64) (h f64) (kind i64)) -> f64
     (let* ((a (fabs phi))
            (s (m/sin a))
            (c (m/cos a))
-           (turns (if (f64< a 1.5707963267948966) 0.0 (floor-nonneg (f64+ 0.5 (f64/ a 3.141592653589793)))))
-           (even (or (f64= turns 0.0) (f64= turns (f64* 2.0 (floor-nonneg (f64* 0.5 turns))))))
-           (sg (if even 1.0 -1.0))
-           (sr (f64* sg s))
-           (cr (f64* sg c))
+           (t0 (if (not (f64> a 1.5707963267948966)) 0.0 (floor-nonneg (f64+ 0.5 (f64/ a 3.141592653589793)))))
+           (e0 (or (f64= t0 0.0) (f64= t0 (f64* 2.0 (floor-nonneg (f64* 0.5 t0))))))
+           (sg0 (if e0 1.0 -1.0))
+           (sr0 (f64* sg0 s))
+           (cr0 (f64* sg0 c))
+           (flip (and (f64< cr0 0.0) (f64< t0 4503599627370496.0)))
+           (turns (if flip (f64+ t0 (if (f64< sr0 0.0) -1.0 1.0)) t0))
+           (sr (if flip (f64- 0.0 sr0) sr0))
+           (cr (if flip (f64- 0.0 cr0) cr0))
            (local
              (cond
                ((and (fx= kind 1) (f64= p 1.0)) sr)

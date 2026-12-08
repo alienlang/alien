@@ -2050,9 +2050,16 @@
       (require-close (ok (b/specfn-ive -4096.0 10000000.0)) 5.452522188873026e-05 1e-13 "scaled I above old iteration cap -4096 10000000.0")
       (require-close (ok (o/specfn-jacobi 2 -0.9999999999999999 -0.9999999999999999 0.5)) -0.1875 1e-13 "Jacobi large coefficient ratio -0.9999999999999999")
       (require-close (ok (o/specfn-jacobi 2 1e+100 1e+100 100000000.0)) 5e+215 1e-13 "Jacobi large coefficient ratio 1e+100")
+      (require-close (ok (e/specfn-ellipkinc 1.5707963267948966 1.0)) 38.025003373828868 1e-13 "F(float(pi/2), 1.0) finite below pi/2")
+      (require-close (ok (e/specfn-ellipkinc 1.5707963267948966 0.99999999999999)) 17.504789810180782 1e-13 "F(float(pi/2), 1-1e-14) < K(m)")
+      (require-close (ok (e/specfn-ellipkinc 1.5707963267948968 0.99999999999999)) 17.504789812402116 1e-13 "F(pi/2+, 1-1e-14) > K(m)")
+      (require-close (ok (e/specfn-ellipkinc 4.712388980384689 0.999999999999)) 45.605447939138474 1e-13 "F(3pi/2-, 1-1e-12)")
+      (require-close (ok (e/specfn-ellipkinc 4.71238898038469 0.999999999999)) 45.60544794002666 1e-13 "F(3pi/2+, 1-1e-12)")
+      (require-close (ok (e/specfn-ellippi 1.0 1.5707963267948966 0.5)) 23095860183650104.0 1e-13 "Pi(1, float(pi/2), 0.5)")
+      (require-close (ok (e/specfn-ellipe -1.0000000000000002e16)) 100000000.0000001 1e-15 "E(-1e16-) smooth across threshold")
     ) out))
 
 ;; Returns a deterministic numerical transcript for the four-mode harness.
 (def main () -> str
   (let ((raw (review-checks (certificates (fixture-transcript)))))
-    (cat "SPECFN_OK references=1600 review=29 sha256=" (hash/sha256-hex (strbuf-to-str raw)) " ALL_TESTS_PASSED")))
+    (cat "SPECFN_OK references=1600 review=36 sha256=" (hash/sha256-hex (strbuf-to-str raw)) " ALL_TESTS_PASSED")))
