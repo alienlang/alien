@@ -199,6 +199,19 @@
             (set! i (+ i 1))))
         (return acc)))
 
+    ;; A literal misaligned offset (the guard always traps) and locals the AIR-L optimizer folds to a constant offset
+    ;; must still pass the AIR verifier's atomic alignment rule pre- and post-opt on both targets.
+    (def s2_atomic_lit4 ((buf (slice u8)) (off i64)) -> i64
+      (return (atomic-load-acq-u64 buf 4)))
+
+    (def s2_atomic_fold4 ((buf (slice u8 mut)) (off i64) (delta i64)) -> i64
+      (let* ((o i64 (+ 2 2)))
+        (return (atomic-xadd-u64! buf o delta))))
+
+    (def s2_atomic_fold8 ((buf (slice u8 mut)) (off i64) (exp i64) (des i64)) -> i64
+      (let* ((o i64 (+ 4 4)))
+        (return (atomic-cas-u64! buf o exp des))))
+
     (def s2_e2e ((buf (slice u8 mut))) -> i64
       (atomic-store-rel-u64! buf 0 100)
       (if (!= (atomic-load-acq-u64 buf 0) 100) (return 1))

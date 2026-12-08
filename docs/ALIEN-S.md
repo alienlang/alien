@@ -61,7 +61,7 @@ Typed Alien-S S2 adds checked, naturally 8-byte-aligned 64-bit atomic operations
 - `(atomic-cas-u64! s off expected desired)` -> `(slice u8 mut)`: seq-cst compare-and-swap returning the previous 64-bit word (`lock cmpxchg` on x86-64; baseline ARMv8.0 `ldaxr`/`stlxr` retry loop on AArch64).
 - `(atomic-xadd-u64! s off delta)` -> `(slice u8 mut)`: seq-cst atomic fetch-add returning the previous 64-bit word (`lock xadd` on x86-64; baseline ARMv8.0 `ldaxr`/`add`/`stlxr` retry loop on AArch64).
 
-Every atomic slice operation checks that both the slice base and `off` are 8-byte aligned and that `len >= 8` and `0 <= off <= len - 8`, trapping with `bounds` fail-closed on misalignment or OOB. Proven difference-constraint bounds and 8-byte alignment facts are reused across subsequent accesses. All four operations carry synchronization effects (propagated transitively across `call-leaf`), remain `noguard` with zero GC safepoints, and retain `rt_prim_oob` in the shaker.
+Every atomic slice operation checks that both the slice base and `off` are 8-byte aligned and that `len >= 8` and `0 <= off <= len - 8`, trapping with `bounds` fail-closed on misalignment or OOB; a literal or constant-folded misaligned `off` compiles and traps the same way (an unproven access uses a computed `base + off` address). Proven difference-constraint bounds and 8-byte alignment facts are reused across subsequent accesses. All four operations carry synchronization effects (propagated transitively across `call-leaf`), remain `noguard` with zero GC safepoints, and retain `rt_prim_oob` in the shaker.
 
 Interrupt-safe leaves declare `(attrs isr)` directly after `-> i64`:
 

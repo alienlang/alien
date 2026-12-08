@@ -41,7 +41,7 @@
     (and (run-driver-ok st-bin "xa-s2-emit-trap-probe" args)
          (run-elf-expect elf runner (cat arch " " desc) want))))
 
-;; Run S2 e2e + 16 alignment/OOB trap probes for one target architecture (`x86-64` or `aarch64`).
+;; Run S2 e2e + 19 alignment/OOB trap probes for one target architecture (`x86-64` or `aarch64`).
 (def run-arch-probes (st-bin work arch runner) (!io !exec)
   (let* ((elf (cat work "/s2_e2e_" arch ".elf"))
          (qelf (cat "\"" elf "\"")))
@@ -67,7 +67,11 @@
          ;; atomic-xadd-u64!: unaligned base, unaligned off, short len
          (run-trap-probe st-bin work arch runner "s2_atomic_xadd" 4 16 0 99 "xadd unaligned base")
          (run-trap-probe st-bin work arch runner "s2_atomic_xadd" 0 16 4 99 "xadd unaligned off=4")
-         (run-trap-probe st-bin work arch runner "s2_atomic_xadd" 0 4 0 99 "xadd short len=4"))))
+         (run-trap-probe st-bin work arch runner "s2_atomic_xadd" 0 4 0 99 "xadd short len=4")
+         ;; literal misaligned and constant-folded offsets: compile, then trap or run like runtime offsets
+         (run-trap-probe st-bin work arch runner "s2_atomic_lit4" 0 16 0 99 "load-acq literal off=4")
+         (run-trap-probe st-bin work arch runner "s2_atomic_fold4" 0 16 0 99 "xadd folded off=4")
+         (run-trap-probe st-bin work arch runner "s2_atomic_fold8" 0 16 0 42 "cas folded off=8"))))
 
 ;; Run `alien-ir-verify --strict-unpriv --air-file` on one dumped MIR file.
 (def run-mir-verify (verifier path desc) (!io !exec)
