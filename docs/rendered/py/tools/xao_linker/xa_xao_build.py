@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 138 fns, 0 structs | 54 effectful]
+# [Alien pure view (python) | 141 fns, 0 structs | 54 effectful]
 # effects: sys-exec=8, spawn=2
 from __future__ import annotations
 # Alien semantics helpers used below
@@ -1862,14 +1862,18 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
                     nw
                 )
             ),
+            sovr(xal_stdlib_overrides(sums, gmap0, {})),
             ictx(
                 xal_xif_with_pins(
-                    xal_xif_context(imap, n_user, xal_stdlib_overrides(sums, gmap0, {})),
+                    xal_xif_context(imap, n_user, xal_sig_stdlib_overrides(0, n_user, imap, gmap0, sovr)),
                     xal_dbase_pins(imap0, n_user)
                 )
             ),
-            gmap(xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1)),
-            cmap2(xal_xif_seed_impl_caps(map_keys(al_at(ictx, 2)), al_at(ictx, 2), cmap)),
+            (
+                lambda gmap, umap2, cmap1:
+                    None
+            )(*(xal_sig_override_sigs(map_keys(al_at(ictx, 2)), al_at(ictx, 2), al_at(ictx, 4), sovr, xal_xif_seed_gmap(map_keys(al_at(ictx, 2)), al_at(ictx, 2), gmap1), umap, cmap))),
+            cmap2(xal_xif_seed_impl_caps(map_keys(al_at(ictx, 2)), al_at(ictx, 2), cmap1)),
             raws0(
                 (
                     lambda m0:
@@ -1879,7 +1883,7 @@ def xal_incr_pipeline(user_paths, fstats, src_map, rt_x2, rt_hit, rt_raw, rt_seq
             (
                 lambda user_x2s, comp_jobs, uhits, umisses, raws_map:
                     None
-            )(*(xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, [compiler_bin, comp_key, cache_dir, gmap, umap, cmap2, secret, ictx, cons(target, tc_mode)], raws0))),
+            )(*(xal_plan_all_objs(user_paths, eff_paths, hashes, sizes, sums, [compiler_bin, comp_key, cache_dir, gmap, umap2, cmap2, secret, ictx, cons(target, tc_mode)], raws0))),
             fail_if(xal_run_compile_jobs(comp_jobs, nw)),
             all_x2s(cons(rt_x2, (cons(std_x2, user_x2s) if al_truthy(include_stdlib) else user_x2s))),
             btot(al_wrap((1 + (1 if al_truthy(include_stdlib) else 0)))),
@@ -2702,4 +2706,35 @@ def xal_xif_seed_impl_caps(names: XalStrlist, smap: XalVecmap, cmap: XalIntmap) 
             if (al_truthy(string_eq_at(nm, 0, "__xat_impl_")) and (not (nm in cmap)))
             else cmap
         ))
+
+# Stdlib-override set `acc` plus every XIF1 signature name that user units `i..n-1` publish over a stdlib export. A
+# generated struct, ADT or newtype helper (`get-or` of `(newtype Get i64 or)`) overrides the stdlib function at link
+# time like a top-level `def`, but only the `def` reaches the source scan's override set.
+def xal_sig_stdlib_overrides(i: int, n: int, imap: XalIdxvecmap, std: XalIntmap, acc: XalStrset) -> XalStrset:
+    if (i >= n):
+        return acc
+    else:
+        return xal_sig_stdlib_overrides(al_wrap((i + 1)), n, imap, std, xal_sig_overrides_of(al_at(imap.get(i), 2), std, acc))
+
+# One unit's signature loop of `xal-sig-stdlib-overrides`.
+def xal_sig_overrides_of(sigs: XalVeclist, std: XalIntmap, acc: XalStrset) -> XalStrset:
+    if (sigs is None):
+        return acc
+    else:
+        low = string_downcase(al_at(head(sigs), 0))
+        return xal_sig_overrides_of(tail(sigs), std, (map_put(acc, low, True) if (low in std) else acc))
+
+# Gives each signature of `smap` that overrides a stdlib function without a scanned `def` (in `ovr`, not in `sovr`) its
+# own arity and drops the stdlib's unique, capability and borrow masks, as `xal-merge-top-ord-bin` does for a `def`,
+# so a caller's extern for such a helper is checked against the helper it links to, not the stdlib function.
+def xal_sig_override_sigs(names: XalStrlist, smap: XalVecmap, ovr: XalStrset, sovr: XalStrset, gmap: XalIntmap, umap: XalIntmap, cmap: XalIntmap):
+    if (names is None):
+        return (gmap, umap, cmap)
+    else:
+        nm = head(names)
+        low = string_downcase(nm)
+        if ((low in ovr) and (not (low in sovr))):
+            return xal_sig_override_sigs(tail(names), smap, ovr, sovr, map_put(gmap, nm, al_at(smap.get(nm), 1)), (map_del(umap, nm) if (nm in umap) else umap), xal_t18c_del_bor((map_del(cmap, nm) if (nm in cmap) else cmap), nm))
+        else:
+            return xal_sig_override_sigs(tail(names), smap, ovr, sovr, gmap, umap, cmap)
 
