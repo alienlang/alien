@@ -1595,7 +1595,7 @@ def xa_acr_verify_mod_par(mod, allow_priv_p):
         dm_res = xa_air_v_build_data_map_opts(xa_air_mod_data(mod), {}, mod_priv_p, ep)
         data_map = head(dm_res)
         fm_res = xa_air_v_build_fn_map(funcs, {}, tail(dm_res))
-        fn_map = head(fm_res)
+        fn_map = xa_air_v_attach_eff_caps(funcs, head(fm_res), mod_priv_p)
         e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, {}, tail(fm_res))
         tasks = xa_acr_mk_verify_tasks(xa_acr_pg_fn_groups(funcs, xa_acr_pg_ntasks()), mod_attrs, fn_map, data_map, allow_priv_p, None)
         res_vec = pmap_vec(xa_acr_verify_chunk, tasks)

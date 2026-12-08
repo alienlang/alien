@@ -1810,7 +1810,7 @@ function xaAcrVerifyModPar(mod, allowPrivP) {
     const dmRes = xaAirVBuildDataMapOpts(xaAirModData(mod), new Map(), modPrivP, ep);
     const dataMap = head(dmRes);
     const fmRes = xaAirVBuildFnMap(funcs, new Map(), tail(dmRes));
-    const fnMap = head(fmRes);
+    const fnMap = xaAirVAttachEffCaps(funcs, head(fmRes), modPrivP);
     const e1b = xaAirVCheckAllEntryAliases(funcs, fnMap, new Map(), tail(fmRes));
     const tasks = xaAcrMkVerifyTasks(xaAcrPgFnGroups(funcs, xaAcrPgNtasks()), modAttrs, fnMap, dataMap, allowPrivP, null);
     const resVec = pmapVec(xaAcrVerifyChunk, tasks);

@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 134 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 139 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3285,6 +3285,150 @@ def xa_air_m4a_tailcall_stage(errs):
     ]
     return xa_air_m4a_check_pass_all(good, None, xa_air_m4a_check_reject_msg(bad, None, errs))
 
+# Effective capability masks: a call or closure of a module function charges what its body transitively uses (the
+# frontend's rule), so an over-declared pure helper verifies, while a transitive or mutually recursive print, a closure
+# of a printing function, a declared !dyn and a call out of the module still charge their callers.
+def xa_air_m4a_eff_caps_stage(errs):
+    e = "(attrs (effects read write alloc move hp trap div) (caps io))"
+    pr = "(= (r0 val) (call.rt (sym rt_b_print) x) (cap io))"
+    gp = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) " + pr + " (ret x)))")
+    gq = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) (ret x)))")
+    gm = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) (= (r val) (call (sym f) x)) (ret r)))")
+    gmp = ("(func g ((x val)) -> (val) " + e + " (block entry ((x val)) " + pr + " (= (r val) (call (sym f) x)) (ret r)))")
+    f = ("(func f ((x val)) -> (val) " + e + " (block entry ((x val)) (tailcall (sym g) x)))")
+    m0 = "(func main () -> (val) (attrs (effects read write alloc move hp trap div) (caps)) (block entry () "
+    cf = (m0 + "(= (v val) (h.const (i 3))) (tailcall (sym f) v)))")
+    cg = (m0 + "(= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))")
+    fd = "(func f ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) (caps io dyn)) (block entry ((x val)) (ret x)))"
+    fx = ("(func f ((x val)) -> (val) " + e + " (block entry ((x val)) (= (r val) (call (sym ext_fn) x)) (ret r)))")
+    return xa_air_m4a_check_pass_all([
+        ["effcap-overdeclared-call", ("(air-module m " + gq + " " + f + " " + cf + ")")],
+        ["effcap-overdeclared-closure", ("(air-module m " + gq + " " + cg + ")")],
+        ["effcap-overdeclared-mutual", ("(air-module m " + gm + " " + f + " " + cf + ")")]
+    ], None, xa_air_m4a_check_reject_msg([
+        [
+            "effcap-transitive-print",
+            ("(air-module m " + gp + " " + f + " " + cf + ")"),
+            "tailcall f: requires 1"
+        ],
+        ["effcap-closure-print", ("(air-module m " + gp + " " + cg + ")"), "h.clo.new g: requires 1"],
+        [
+            "effcap-mutual-print",
+            ("(air-module m " + gmp + " " + f + " " + cf + ")"),
+            "tailcall f: requires 1"
+        ],
+        ["effcap-declared-dyn", ("(air-module m " + fd + " " + cf + ")"), "tailcall f: requires 256"],
+        ["effcap-outside-call", ("(air-module m " + fx + " " + cf + ")"), "tailcall f: requires 1"]
+    ], None, errs))
+
+# Verify AIR text as an unprivileged module given the compiler's sibling closure signatures `ext` (name -> sig).
+def xa_air_m4a_verify_ext(src, ext):
+    pr = xa_air_parse_str(src)
+    if al_truthy(head(pr)):
+        return xa_air_verify_mod_ext_opts(tail(pr), None, ext)
+    else:
+        return [None, ["parse failed"]]
+
+# Effective-mask closures stay sealed: a `__xa_b_*` or `__acr_b_*` closure is the builtin's even beside a same-named
+# decoy (pure, or declaring the cap it never uses), the caps attrs of a module function's closure may only name valid
+# caps the creator holds or the target declares (bits beyond the target's are charged to the creator's own mask), and a
+# sibling (dyn Trait) thunk charges nothing.
+def xa_air_m4a_eff_caps_clo_stage(errs):
+    e = "(attrs (effects read write alloc move hp trap div) (caps"
+    xp = (" ((a val) (b val)) -> (val) " + e + " exec)) (block entry ((a val) (b val)) (ret a)))")
+    dp = ("(func __xa_b_print ((x val)) -> (val) " + e + ")) (block entry ((x val)) (ret x)))")
+    m2 = ("(func main ((a val) (b val)) -> (val) " + e + ")) (block entry ((a val) (b val)) " + "(= (c val) (h.clo.new (sym ")
+    m2e = ")) (cap exec)) (= (r val) (call.clo c a b) (attr pure t)) (ret r)))"
+    g0 = ("(func g ((x val)) -> (val) " + e + ")) (block entry ((x val)) (ret x)))")
+    gq = ("(func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) (ret x)))")
+    m0 = ("(func main () -> (val) " + e + ")) (block entry () (= (c val) (h.clo.new (sym ")
+    cn = "(= (c val) (h.clo.new (sym g)) (cap net)) (ret c)))"
+    mn = ("(func main () -> (val) " + e + " net)) (block entry () " + cn)
+    mk = ("(func mk () -> (val) " + e + " io)) (block entry () (= (c val) (h.clo.new (sym g)) (cap io)) (ret c)))")
+    mkn = ("(func mk () -> (val) " + e + " net)) (block entry () " + cn)
+    mm = ("(func main () -> (val) " + e + ")) (block entry () (= (r val) (call (sym mk))) (ret r)))")
+    sigs = xa_sb_put("__xat_dyn_t_u", [0, 1, 1], xa_sb_put("sib_io", [0, 1, 1], {}))
+    vt = xa_air_m4a_verify_ext(("(air-module m (func mk () -> (val) " + e + ")) (block entry () (= (c val) " + "(h.clo.new (sym __xat_dyn_t_u))) (ret c))) " + mm + ")"), sigs)
+    vs = xa_air_m4a_verify_ext(("(air-module m (func mk () -> (val) " + e + " io)) (block entry () (= (c val) " + "(h.clo.new (sym sib_io))) (ret c))) " + mm + ")"), sigs)
+    e1 = (cons(("effcap-ext-dyn-thunk: expected pass, got " + str(nth(1, vt))), errs) if (not al_truthy(head(vt))) else (cons(("effcap-ext-sibling: expected call mk: requires 1, got " + str(nth(1, vs))), errs) if (al_truthy(head(vs)) or
+        (not al_truthy(xa_air_m4a_errs_have_p(nth(1, vs), "call mk: requires 1")))) else errs))
+    return xa_air_m4a_check_pass_all([
+        ["effcap-clo-attr-held", ("(air-module m " + g0 + " " + mn + ")")],
+        ["effcap-clo-attr-forgiven", ("(air-module m " + gq + " " + mk + " " + mm + ")")]
+    ], None, xa_air_m4a_check_reject_msg([
+        [
+            "effcap-alias-decoy-exec",
+            ("(air-module m (func __xa_b_sys-exec" + xp + " " + m2 + "__xa_b_sys-exec" + m2e + ")"),
+            "h.clo.new: requires exec"
+        ],
+        [
+            "effcap-acr-decoy-exec",
+            ("(air-module m (func __acr_b_sys_exec" + xp + " " + m2 + "__acr_b_sys_exec" + m2e + ")"),
+            "h.clo.new: requires exec"
+        ],
+        [
+            "effcap-alias-decoy-print",
+            ("(air-module m " + dp + " " + m0 + "__xa_b_print)) (cap io)) (ret c)))" + ")"),
+            "h.clo.new: requires io"
+        ],
+        [
+            "effcap-clo-attr-excess",
+            ("(air-module m " + g0 + " " + m0 + "g)) (cap net)) (ret c))))"),
+            "h.clo.new: requires net"
+        ],
+        [
+            "effcap-clo-attr-unknown",
+            ("(air-module m " + g0 + " " + m0 + "g)) (attr caps bogus)) (ret c))))"),
+            "Unknown capability bogus"
+        ],
+        [
+            "effcap-clo-attr-unknown-forgiven",
+            ("(air-module m " + gq + " " + m0 + "g)) (cap io) (attr caps bogus)) (ret c))))"),
+            "Unknown capability bogus"
+        ],
+        [
+            "effcap-clo-attr-beyond-target",
+            ("(air-module m " + gq + " " + m0 + "g)) (attr caps 9)) (ret c))))"),
+            "h.clo.new: requires (9)"
+        ],
+        [
+            "effcap-clo-attr-charged",
+            ("(air-module m " + g0 + " " + mkn + " " + mm + ")"),
+            "call mk: requires 8"
+        ]
+    ], None, e1))
+
+# AIR text of trivial pure filler functions f_<i>..f_<n-1>, padding a module to the parallel verifier's size.
+def xa_air_m4a_air_fill(i, n, acc):
+    if (i >= n):
+        return acc
+    else:
+        return xa_air_m4a_air_fill(al_wrap((i + 1)), n, (acc + " (func f_" + number_to_string(i) + " ((x val)) -> (val) (attrs (effects read write alloc move hp trap div) " + "(caps)) (block entry ((x val)) (ret x)))"))
+
+# The ACR pass's parallel module verifier (xa-acr-verify-mod-par) returns exactly the sequential result, effective
+# masks included: at its parallel size a pure caller of an over-declared helper passes, and a printing one fails alike.
+def xa_air_m4a_eff_caps_par_stage(errs):
+    e = "(attrs (effects read write alloc move hp trap div) (caps"
+    fill = xa_air_m4a_air_fill(0, xa_acr_pg_min_fns(), "")
+    main = ("(func main () -> (val) " + e + ")) (block entry () (= (v val) (h.const (i 3))) (tailcall (sym g) v)))")
+    pq = xa_air_parse_str(("(air-module m" + fill + " (func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) " + "(ret x))) " + main + ")"))
+    pp = xa_air_parse_str(("(air-module m" + fill + " (func g ((x val)) -> (val) " + e + " io)) (block entry ((x val)) " + "(= (r val) (call.rt (sym rt_b_print) x) (cap io)) (ret x))) " + main + ")"))
+    ok = (
+        (xa_acr_pg_p(xa_air_mod_funcs(tail(pq))) if al_truthy(head(pp)) else None)
+        if al_truthy(head(pq))
+        else None
+    )
+    vq = (xa_acr_verify_mod_par(tail(pq), None) if al_truthy(ok) else None)
+    vp = (xa_acr_verify_mod_par(tail(pp), None) if al_truthy(ok) else None)
+    if (not al_truthy(ok)):
+        return cons("effcap-par: parity modules did not parse at the parallel size", errs)
+    elif (not (al_equal(vq, [True, None]) and al_equal(vq, xa_air_verify_mod_opts(tail(pq), None)))):
+        return cons(("effcap-par-overdeclared: expected (t nil), got " + str(vq)), errs)
+    elif (not ((head(vp) is None) and al_equal(vp, xa_air_verify_mod_opts(tail(pp), None)))):
+        return cons(("effcap-par-print: parallel and sequential results differ: " + str(vp)), errs)
+    else:
+        return errs
+
 # End-to-end M4a self-test covering privileged ops, round-trip printing, negative privilege/P1/TC/data/entry cases
 # and tail-call return signatures.
 def xa_air_m4a_selftest():
@@ -3307,7 +3451,7 @@ def xa_air_m4a_selftest():
         ["efw", 66560]
     ], None)
     e8 = xa_air_m4a_ow_stage(xa_air_m4a_r1_stage(xa_air_m4a_data_stage(xa_air_m4a_priv_neg_stage(xa_air_m4a_unpriv_stage(xa_air_m4a_priv_stage(e0))))))
-    e9 = xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(e8))
+    e9 = xa_air_m4a_eff_caps_par_stage(xa_air_m4a_eff_caps_clo_stage(xa_air_m4a_eff_caps_stage(xa_air_m4a_tailcall_stage(xa_air_m4a_mmio_stage(e8)))))
     if (e9 is None):
         return [True, "xa-air-m4a-selftest"]
     else:

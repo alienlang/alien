@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 123 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 124 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -3411,11 +3411,6 @@ def xa_air_v_operands_typed_p(args, ty, valtbl, data_map):
     else:
         return None
 
-# Look up a validated sibling signature supplied by the incremental compiler, not by textual AIR.
-# local
-def xa_air_v_extern_clo_sig(name, fn_map):
-    return xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
-
 # Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass.
 # local
 def xa_air_v_acr_clo_target_p(name):
@@ -3561,14 +3556,14 @@ def xa_air_v_boxed_clo_target_p(args, fn_map):
         return None
     else:
         alias = string_eq_at(name, 0, "__xa_b_")
-        fn = (None if al_truthy(alias) else xa_sb_get_val(name, fn_map))
+        fn = xa_air_v_clo_local(name, fn_map)
         if (fn is None):
             return (
                 al_or(
                     xa_air_v_acr_clo_target_p(name),
                     lambda: (
                         True
-                        if ((alias is None) and (not (xa_air_v_extern_clo_sig(name, fn_map) is None)))
+                        if (not (xa_air_v_clo_ext(name, fn_map) is None))
                         else (
                             lambda bi:
                                 (pairp(bi) and al_bool((not (nth(2, bi) is None))))
@@ -4884,10 +4879,58 @@ def xa_air_v_check_attr_caps(attrs, allowed, fn_name, blk_name, src, opstr, errs
         else:
             return xa_air_v_check_attr_caps(tail(attrs), allowed, fn_name, blk_name, src, opstr, errs, has_cap)
 
-# True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
-# and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
-def xa_air_v_dyn_thunk_p(nm):
-    return (stringp(nm) and (al_bool((al_len(nm) > 10)) and al_equal(al_sub(nm, 0, 10), "__xat_dyn_")))
+# `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+# target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+# no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
+def xa_air_v_eff_add(acc, op, args, attrs, fn_map):
+    if al_eq(acc, sym("unk")):
+        return acc
+    else:
+        opstr = str(op)
+        cn = xa_air_v_callee_name(args)
+        dep = xa_air_v_eff_dep(opstr, args, fn_map)
+        pa = xa_air_v_get_attr(attrs, "pure")
+        am = xa_air_v_cap_minus(xa_air_v_attrs_req_mask(attrs, 0), xa_air_v_clo_decl_mask(opstr, args, fn_map))
+        ext = (
+            xa_air_v_clo_ext(cn, fn_map)
+            if (al_equal(opstr, "h.clo.new") and (not al_truthy(xa_air_v_dyn_thunk_p(cn))))
+            else None
+        )
+        if ((dep is None) and al_truthy(xa_air_v_call_op_p(opstr)) and stringp(cn)):
+            return sym("unk")
+        else:
+            return cons(
+                ((head(acc) | xa_air_v_req_mask(xa_air_v_op_extra_cap(xa_air_op_info(op)), 0)) | ((am | xa_air_v_req_mask((None if (ext is None) else nth(2, ext)), 0)) | (
+                    256
+                    if ((al_equal(opstr, "call.clo") or al_equal(opstr, "tailcall.clo") or al_equal(opstr, "h.mv.call")) and
+                        ((pa is None) or (tail(pa) is None)))
+                    else 0
+                ))),
+                (tail(acc) if (dep is None) else cons(dep, tail(acc)))
+            )
+
+# `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add).
+def xa_air_v_eff_insts(insts, i, n, fn_map, acc):
+    if (al_eq(acc, sym("unk")) or (i >= n)):
+        return acc
+    else:
+        ins = xa_air_v_inst_at(insts, i)
+        return xa_air_v_eff_insts(insts, al_wrap((i + 1)), n, fn_map, xa_air_v_eff_add(acc, xa_air_inst_op(ins), xa_air_inst_args(ins), xa_air_inst_attrs(ins), fn_map))
+
+# `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk.
+def xa_air_v_eff_blks(blocks, b, nb, fn_map, acc):
+    if (al_eq(acc, sym("unk")) or (b >= nb)):
+        return acc
+    else:
+        blk = xa_air_v_blk_at(blocks, b)
+        insts = xa_air_blk_insts(blk)
+        a1 = xa_air_v_eff_insts(insts, 0, xa_air_v_ninsts(insts), fn_map, acc)
+        tm = xa_air_blk_term(blk)
+        return xa_air_v_eff_blks(blocks, al_wrap((b + 1)), nb, fn_map, (
+            a1
+            if (tm is None)
+            else xa_air_v_eff_add(a1, xa_air_term_op(tm), xa_air_term_args(tm), xa_air_term_attrs(tm), fn_map)
+        ))
 
 # Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask.
 def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn_name, blk_name, used_eff, errs):
@@ -4945,12 +4988,12 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
                                                                 (
                                                                     lambda ext:
                                                                         (
-                                                                            xa_air_v_check_cap_allowed((xa_air_fn_caps(local) if al_truthy(local) else nth(2, ext)), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)
+                                                                            xa_air_v_check_cap_allowed((xa_air_v_fn_eff_caps(cname, local, fn_map) if al_truthy(local) else nth(2, ext)), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), ec)
                                                                             if ((al_truthy(local) or al_truthy(ext)) and (not al_truthy(xa_air_v_dyn_thunk_p(cname))))
                                                                             else ec
                                                                         )
-                                                                )((xa_air_v_extern_clo_sig(cname, fn_map) if (al_truthy(cname) and (local is None)) else None))
-                                                        )((xa_sb_get_val(cname, fn_map) if al_truthy(cname) else None))
+                                                                )(xa_air_v_clo_ext(cname, fn_map))
+                                                        )(xa_air_v_clo_local(cname, fn_map))
                                                 )(xa_air_v_callee_name(args)) if al_equal(opstr, "h.clo.new") else ec))
                                         )((
                                                 xa_air_v_push_err(
@@ -4965,7 +5008,7 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
                                             ))
                                 )(tail(cr))
                         )(head(cr))
-                )(xa_air_v_check_attr_caps(attrs, fn_caps, fn_name, blk_name, src, opstr, ea, None))
+                )(xa_air_v_check_attr_caps(attrs, xa_air_v_attr_allowed(opstr, args, fn_caps, fn_map), fn_name, blk_name, src, opstr, ea, None))
         )(xa_air_v_check_cap_allowed(extra_cap, fn_caps, fn_name, blk_name, src, opstr, e0))
     )
     rg_a = xa_air_v_get_attr(attrs, "ret-guard")
@@ -4984,7 +5027,7 @@ def xa_air_v_check_op_caps_eff(op, args, attrs, src, priv_p, fn_caps, fn_map, fn
             e2 = (
                 e1
                 if al_truthy(priv_p)
-                else xa_air_v_check_cap_allowed(xa_air_fn_caps(callee), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1)
+                else xa_air_v_check_cap_allowed(xa_air_v_fn_eff_caps(cname, callee, fn_map), fn_caps, fn_name, blk_name, src, xa_cat3(opstr, " ", cname), e1)
             )
             return cons(u2, e2)
     elif (al_equal(opstr, "call.rt") or al_equal(opstr, "tailcall.rt")):
@@ -5377,11 +5420,12 @@ def xa_air_verify_mod_ext_opts(mod, allow_priv_p, ext_sigs):
     data_map = head(dm_res)
     e0 = tail(dm_res)
     fm_res = xa_air_v_build_fn_map(funcs, {}, e0)
-    fn_map = (
+    fn_map0 = (
         map_put(head(fm_res), sym("xa-verify-extern-sigs"), ext_sigs)
         if al_truthy(ext_sigs)
         else head(fm_res)
     )
+    fn_map = xa_air_v_attach_eff_caps(funcs, fn_map0, mod_priv_p)
     e1 = tail(fm_res)
     e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, {}, e1)
     e2 = xa_air_v_verify_funcs_loop(funcs, mod_attrs, fn_map, data_map, allow_priv_p, e1b)

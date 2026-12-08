@@ -1723,7 +1723,7 @@ pub fn xa_acr_verify_mod_par(mod_: Val, allow_priv_p: Val) -> Val {
         let dm_res = xa_air_v_build_data_map_opts(xa_air_mod_data(mod_), HashMap::new(), mod_priv_p, ep);
         let data_map = head(dm_res);
         let fm_res = xa_air_v_build_fn_map(funcs, HashMap::new(), tail(dm_res));
-        let fn_map = head(fm_res);
+        let fn_map = xa_air_v_attach_eff_caps(funcs, head(fm_res), mod_priv_p);
         let e1b = xa_air_v_check_all_entry_aliases(funcs, fn_map, HashMap::new(), tail(fm_res));
         let tasks = xa_acr_mk_verify_tasks(xa_acr_pg_fn_groups(funcs, xa_acr_pg_ntasks()), mod_attrs, fn_map, data_map, allow_priv_p, None);
         let res_vec = pmap_vec(xa_acr_verify_chunk, tasks);

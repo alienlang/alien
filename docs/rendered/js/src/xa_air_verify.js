@@ -1,4 +1,4 @@
-// [Alien pure view (js) | 123 fns, 0 structs | 0 effectful]
+// [Alien pure view (js) | 124 fns, 0 structs | 0 effectful]
 // integer model: every Alien integer is a BigInt (123n; exact, arbitrary precision); f64 values are Numbers;
 // mixing the two throws TypeError as in Alien. String(x) prints an integer without the n suffix.
 // Alien semantics helpers used below
@@ -3548,12 +3548,6 @@ function xaAirVOperandsTypedP(args, ty, valtbl, dataMap) {
   }
 }
 
-/** Look up a validated sibling signature supplied by the incremental compiler, not by textual AIR. */
-// local
-function xaAirVExternCloSig(name, fnMap) {
-  return xaSbGetVal(name, xaSbGetVal(sym("xa-verify-extern-sigs"), fnMap));
-}
-
 /** Match the 45 canonical __acr_b_* builtin closure symbols emitted by xa-acr-pass. */
 // local
 function xaAirVAcrCloTargetP(name) {
@@ -3700,14 +3694,14 @@ function xaAirVBoxedCloTargetP(args, fnMap) {
     return null;
   } else {
     const alias = stringEqAt(name, 0n, "__xa_b_");
-    const fn = (al_truthy(alias) ? null : xaSbGetVal(name, fnMap));
+    const fn = xaAirVCloLocal(name, fnMap);
     if ((fn === null)) {
       return (
         (tail(args) === null)
           ? al_or(
             xaAirVAcrCloTargetP(name),
             () => (
-              ((alias === null) && (!(xaAirVExternCloSig(name, fnMap) === null)))
+              (!(xaAirVCloExt(name, fnMap) === null))
                 ? true
                 : (() => {
                   const bi = xaBuiltinInfo((al_truthy(alias) ? al_sub(name, 7n, al_len(name)) : name));
@@ -5021,11 +5015,65 @@ function xaAirVCheckAttrCaps(attrs, allowed, fnName, blkName, src, opstr, errs, 
 }
 
 /**
- * True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
- * and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+ * `(own . deps)` plus one op's charges (what xa-air-v-check-op-caps-eff requires of it, a module callee or closure
+ * target counted as a dependency instead of by its caps, its declared caps forgiven on the closure's caps attrs, and
+ * no (dyn Trait) thunk charged), or 'unk once a direct call leaves the module.
  */
-function xaAirVDynThunkP(nm) {
-  return (stringp(nm) && (al_bool((al_len(nm) > 10n)) && al_equal(al_sub(nm, 0n, 10n), "__xat_dyn_")));
+function xaAirVEffAdd(acc, op, args, attrs, fnMap) {
+  if (al_eq(acc, sym("unk"))) {
+    return acc;
+  } else {
+    const opstr = al_str(op);
+    const cn = xaAirVCalleeName(args);
+    const dep = xaAirVEffDep(opstr, args, fnMap);
+    const pa = xaAirVGetAttr(attrs, "pure");
+    const am = xaAirVCapMinus(xaAirVAttrsReqMask(attrs, 0n), xaAirVCloDeclMask(opstr, args, fnMap));
+    const ext = (
+      (al_equal(opstr, "h.clo.new") && (!al_truthy(xaAirVDynThunkP(cn))))
+        ? xaAirVCloExt(cn, fnMap)
+        : null
+    );
+    if (((dep === null) && al_truthy(xaAirVCallOpP(opstr)) && stringp(cn))) {
+      return sym("unk");
+    } else {
+      return cons(
+        ((head(acc) | xaAirVReqMask(xaAirVOpExtraCap(xaAirOpInfo(op)), 0n)) | ((am | xaAirVReqMask(((ext === null) ? null : nth(2n, ext)), 0n)) | (
+          ((al_equal(opstr, "call.clo") || al_equal(opstr, "tailcall.clo") || al_equal(opstr, "h.mv.call")) &&
+            ((pa === null) || (tail(pa) === null)))
+            ? 256n
+            : 0n
+        ))),
+        ((dep === null) ? tail(acc) : cons(dep, tail(acc)))
+      );
+    }
+  }
+}
+
+/** `(own . deps)` charges of insts[i..n) onto `acc` (xa-air-v-eff-add). */
+function xaAirVEffInsts(insts, i, n, fnMap, acc) {
+  if ((al_eq(acc, sym("unk")) || (i >= n))) {
+    return acc;
+  } else {
+    const ins = xaAirVInstAt(insts, i);
+    return xaAirVEffInsts(insts, al_wrap((i + 1n)), n, fnMap, xaAirVEffAdd(acc, xaAirInstOp(ins), xaAirInstArgs(ins), xaAirInstAttrs(ins), fnMap));
+  }
+}
+
+/** `(own . deps)` charges of the instructions and terminators of blocks[b..) onto `acc`, or 'unk. */
+function xaAirVEffBlks(blocks, b, nb, fnMap, acc) {
+  if ((al_eq(acc, sym("unk")) || (b >= nb))) {
+    return acc;
+  } else {
+    const blk = xaAirVBlkAt(blocks, b);
+    const insts = xaAirBlkInsts(blk);
+    const a1 = xaAirVEffInsts(insts, 0n, xaAirVNinsts(insts), fnMap, acc);
+    const tm = xaAirBlkTerm(blk);
+    return xaAirVEffBlks(blocks, al_wrap((b + 1n)), nb, fnMap, (
+      (tm === null)
+        ? a1
+        : xaAirVEffAdd(a1, xaAirTermOp(tm), xaAirTermArgs(tm), xaAirTermAttrs(tm), fnMap)
+    ));
+  }
 }
 
 /** Checks privilege/capability constraints for one op or terminator and accumulates its effect bitmask. */
@@ -5062,7 +5110,7 @@ function xaAirVCheckOpCapsEff(op, args, attrs, src, privP, fnCaps, fnMap, fnName
       ? e0
       : (() => {
         const ea = xaAirVCheckCapAllowed(extraCap, fnCaps, fnName, blkName, src, opstr, e0);
-        const cr = xaAirVCheckAttrCaps(attrs, fnCaps, fnName, blkName, src, opstr, ea, null);
+        const cr = xaAirVCheckAttrCaps(attrs, xaAirVAttrAllowed(opstr, args, fnCaps, fnMap), fnName, blkName, src, opstr, ea, null);
         const hasCap = head(cr);
         const eb = tail(cr);
         const ec = (
@@ -5085,10 +5133,10 @@ function xaAirVCheckOpCapsEff(op, args, attrs, src, privP, fnCaps, fnMap, fnName
           }
         } else if (al_equal(opstr, "h.clo.new")) {
           const cname = xaAirVCalleeName(args);
-          const local = (al_truthy(cname) ? xaSbGetVal(cname, fnMap) : null);
-          const ext = ((al_truthy(cname) && (local === null)) ? xaAirVExternCloSig(cname, fnMap) : null);
+          const local = xaAirVCloLocal(cname, fnMap);
+          const ext = xaAirVCloExt(cname, fnMap);
           if (((al_truthy(local) || al_truthy(ext)) && (!al_truthy(xaAirVDynThunkP(cname))))) {
-            return xaAirVCheckCapAllowed((al_truthy(local) ? xaAirFnCaps(local) : nth(2n, ext)), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), ec);
+            return xaAirVCheckCapAllowed((al_truthy(local) ? xaAirVFnEffCaps(cname, local, fnMap) : nth(2n, ext)), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), ec);
           } else {
             return ec;
           }
@@ -5120,7 +5168,7 @@ function xaAirVCheckOpCapsEff(op, args, attrs, src, privP, fnCaps, fnMap, fnName
       const e2 = (
         al_truthy(privP)
           ? e1
-          : xaAirVCheckCapAllowed(xaAirFnCaps(callee), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), e1)
+          : xaAirVCheckCapAllowed(xaAirVFnEffCaps(cname, callee, fnMap), fnCaps, fnName, blkName, src, xaCat3(opstr, " ", cname), e1)
       );
       return cons(u2, e2);
     }
@@ -5515,7 +5563,8 @@ function xaAirVerifyModExtOpts(mod, allowPrivP, extSigs) {
   const dataMap = head(dmRes);
   const e0 = tail(dmRes);
   const fmRes = xaAirVBuildFnMap(funcs, new Map(), e0);
-  const fnMap = (al_truthy(extSigs) ? mapPut(head(fmRes), sym("xa-verify-extern-sigs"), extSigs) : head(fmRes));
+  const fnMap0 = (al_truthy(extSigs) ? mapPut(head(fmRes), sym("xa-verify-extern-sigs"), extSigs) : head(fmRes));
+  const fnMap = xaAirVAttachEffCaps(funcs, fnMap0, modPrivP);
   const e1 = tail(fmRes);
   const e1b = xaAirVCheckAllEntryAliases(funcs, fnMap, new Map(), e1);
   const e2 = xaAirVVerifyFuncsLoop(funcs, modAttrs, fnMap, dataMap, allowPrivP, e1b);

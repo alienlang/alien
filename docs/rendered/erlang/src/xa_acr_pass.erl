@@ -1901,7 +1901,7 @@ xa_acr_verify_mod_par(Mod, AllowPrivP) ->
             DmRes = xa_air_v_build_data_map_opts(xa_air_mod_data(Mod), #{}, ModPrivP, Ep),
             DataMap = al_car(DmRes),
             FmRes = xa_air_v_build_fn_map(Funcs, #{}, al_cdr(DmRes)),
-            FnMap = al_car(FmRes),
+            FnMap = xa_air_v_attach_eff_caps(Funcs, al_car(FmRes), ModPrivP),
             E1b = xa_air_v_check_all_entry_aliases(Funcs, FnMap, #{}, al_cdr(FmRes)),
             Tasks = xa_acr_mk_verify_tasks(
                 xa_acr_pg_fn_groups(Funcs, xa_acr_pg_ntasks()),

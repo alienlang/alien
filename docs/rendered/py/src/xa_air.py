@@ -1,4 +1,4 @@
-# [Alien pure view (python) | 235 fns, 0 structs | 0 effectful]
+# [Alien pure view (python) | 255 fns, 0 structs | 0 effectful]
 from __future__ import annotations
 # Alien semantics helpers used below
 class _AlSym:  # an Alien symbol: interned by name, so == / is / case compare symbols by name (never equal to a string)
@@ -34,6 +34,9 @@ def al_at(v, i):  # at: string -> byte code; negative i counts from the end (out
     return v.encode("utf-8", "surrogateescape")[i] if isinstance(v, str) else v[i]
 def al_len(v):  # len: strings are byte strings (UTF-8 length), vectors/lists by element count
     return len(v.encode("utf-8", "surrogateescape")) if isinstance(v, str) else len(v)
+def al_sub(s, i, j):  # sub: byte-string slice; bytes that are not valid UTF-8 are kept as surrogate escapes
+    if not isinstance(s, str): return s[i:j]
+    return s.encode("utf-8", "surrogateescape")[i:j].decode("utf-8", "surrogateescape")
 def al_vec_ref(v, i): return v[i]  # negative i counts from the end; out of range is an error
 def al_wrap(x): return ((x + (1 << 60)) & ((1 << 61) - 1)) - (1 << 60)  # fixnum ops wrap at 61 bits
 
@@ -2427,6 +2430,189 @@ def xa_air_v_call_op_p(opstr):
         al_equal(opstr, "call") or
         (al_equal(opstr, "call.u") or (al_equal(opstr, "tailcall") or al_equal(opstr, "tailcall.u")))
     )
+
+# Module function an op charges at its effective mask: a direct call's callee, or the module function an h.clo.new
+# packs (xa-air-v-clo-local) other than a (dyn Trait) thunk (whose packing charges nothing); nil for anything else.
+def xa_air_v_eff_dep(opstr, args, fn_map):
+    clo = al_equal(opstr, "h.clo.new")
+    cn = (
+        xa_air_v_callee_name(args)
+        if (al_truthy(clo) or al_truthy(xa_air_v_call_op_p(opstr)))
+        else None
+    )
+    if (stringp(cn) and
+        (not (al_truthy(clo) and al_truthy(xa_air_v_dyn_thunk_p(cn)))) and
+        (not ((xa_air_v_clo_local(cn, fn_map) if al_truthy(clo) else xa_sb_get_val(cn, fn_map)) is None))):
+        return cn
+    else:
+        return None
+
+# True for an h.clo.new target name that never denotes a module function: a `__xa_b_*` builtin alias, which every
+# backend resolves to the builtin's closure first, or an `__acr_b_*` ACR builtin closure, which the ACR backends' label
+# map (xa-acr-all-bclo-fn-lbls) binds over any module function of that name.
+def xa_air_v_clo_builtin_name_p(name):
+    return al_or(string_eq_at(name, 0, "__xa_b_"), lambda: string_eq_at(name, 0, "__acr_b_"))
+
+# Module function record an h.clo.new of `name` packs, resolved as the backends' closure labels are: nil for a builtin
+# closure name (xa-air-v-clo-builtin-name-p), even when a module function has that name.
+def xa_air_v_clo_local(name, fn_map):
+    if (stringp(name) and (not al_truthy(xa_air_v_clo_builtin_name_p(name)))):
+        return xa_sb_get_val(name, fn_map)
+    else:
+        return None
+
+# Compiler-validated sibling signature `(arity rets caps)` an h.clo.new of `name` packs when it names neither a module
+# function nor a builtin closure, or nil.
+def xa_air_v_clo_ext(name, fn_map):
+    if (stringp(name) and
+        (not al_truthy(xa_air_v_clo_builtin_name_p(name))) and
+        (xa_sb_get_val(name, fn_map) is None)):
+        return xa_sb_get_val(name, xa_sb_get_val(sym("xa-verify-extern-sigs"), fn_map))
+    else:
+        return None
+
+# True when `nm` is a compiler-generated `(dyn Trait)` vtable thunk (`__xat_dyn_*`): user source cannot name it,
+# and packing a dyn value does not charge the thunk's capabilities (each dyn method call charges its own effects).
+def xa_air_v_dyn_thunk_p(nm):
+    return (stringp(nm) and (al_bool((al_len(nm) > 10)) and al_equal(al_sub(nm, 0, 10), "__xat_dyn_")))
+
+# True for a capability mask, a fixnum in 0..1023.
+def xa_air_v_cap_mask_p(m):
+    return (numberp(m) and (al_bool((m >= 0)) and al_bool((m <= 1023))))
+
+# Declared caps of the module function an h.clo.new charges at its effective mask (xa-air-v-eff-dep): the lowering
+# copies them onto the op's (cap ...) / (caps ...) attrs, so those attrs may name them too; 0 for any other op.
+def xa_air_v_clo_decl_mask(opstr, args, fn_map):
+    dep = (xa_air_v_eff_dep(opstr, args, fn_map) if al_equal(opstr, "h.clo.new") else None)
+    d = (None if (dep is None) else xa_air_fn_caps(xa_sb_get_val(dep, fn_map)))
+    if al_truthy(xa_air_v_cap_mask_p(d)):
+        return d
+    else:
+        return 0
+
+# Capabilities an op's (cap ...) / (caps ...) attrs may name: the function's own, plus, once the module's effective
+# masks are attached to `fn-map`, the declared caps of the module function an h.clo.new packs (xa-air-v-clo-decl-mask).
+# Unknown names and bits beyond both still fail, and the target's effective mask is charged separately.
+def xa_air_v_attr_allowed(opstr, args, fn_caps, fn_map):
+    if (al_equal(opstr, "h.clo.new") and
+        al_truthy(xa_air_v_cap_mask_p(fn_caps)) and
+        (not (xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map) is None))):
+        return (fn_caps | xa_air_v_clo_decl_mask(opstr, args, fn_map))
+    else:
+        return fn_caps
+
+# Bits of the mask `req` that `allowed` does not grant (fs-rw also granting fs-ro, as xa-air-cap-allowed-p reads it).
+def xa_air_v_cap_minus(req, allowed):
+    return al_wrap((req - (req & (allowed if al_num_eq((allowed & 4), 0) else (allowed | 2)))))
+
+# The function map a module's functions are verified against, with an unprivileged module's effective capability masks
+# (xa-air-v-eff-caps-map) attached; every module-level verifier entry builds it this way, so they agree.
+def xa_air_v_attach_eff_caps(funcs, fn_map, priv_p):
+    if al_truthy(priv_p):
+        return fn_map
+    else:
+        return map_put(fn_map, sym("xa-verify-eff-caps"), xa_air_v_eff_caps_map(funcs, fn_map))
+
+# Mask a capability requirement charges (nil, a mask, a name or a list of them) OR'ed onto `acc`.
+def xa_air_v_req_mask(req, acc):
+    if (req is None):
+        return acc
+    elif pairp(req):
+        return xa_air_v_req_mask(tail(req), (acc | xa_air_v_cap_atom_mask(head(req))))
+    else:
+        return (acc | xa_air_v_cap_atom_mask(req))
+
+# Mask one capability (a mask or a name) charges; an unknown name or a nested list, which the verifier's own check
+# rejects, charges all 10 bits.
+def xa_air_v_cap_atom_mask(r):
+    if numberp(r):
+        return r
+    elif pairp(r):
+        return 1023
+    else:
+        b = xa_air_cap_bit(str(r))
+        if al_num_eq(b, 0):
+            return 1023
+        else:
+            return b
+
+# Mask of the (cap ...) / (caps ...) attrs of an op, as the AIR verifier checks them, OR'ed onto `acc`.
+def xa_air_v_attrs_req_mask(attrs, acc):
+    if (attrs is None):
+        return acc
+    else:
+        a = head(attrs)
+        return xa_air_v_attrs_req_mask(tail(attrs), (acc if (not pairp(a)) else (xa_air_v_req_mask(nth(1, a), acc) if (al_equal(str(head(a)), "cap") and pairp(tail(a))) else (xa_air_v_req_mask(tail(a), acc) if al_equal(str(head(a)), "caps") else acc))))
+
+# Seed map of xa-air-v-eff-fp: the name of each `(name own . deps)` summary of `ss` to its own mask (OR'ed when a
+# name repeats).
+def xa_air_v_eff_seed(ss, em):
+    if (ss is None):
+        return em
+    else:
+        s = head(ss)
+        return xa_air_v_eff_seed(tail(ss), map_put(em, head(s), ((em.get(head(s)) if (head(s) in em) else 0) | nth(1, s))))
+
+# Least fixpoint of the capability summaries `ss` from the seed `em`: each mask grows by its dependencies' masks until a
+# sweep changes none (masks only grow, so it ends); an unknown dependency charges all 10 bits.
+def xa_air_v_eff_fp(ss, em):
+    r = xa_air_v_eff_sweep(ss, em, None)
+    if al_truthy(tail(r)):
+        return xa_air_v_eff_fp(ss, head(r))
+    else:
+        return head(r)
+
+# One sweep of xa-air-v-eff-fp over `ss`, returning `(em . changed)`.
+def xa_air_v_eff_sweep(ss, em, chg):
+    if (ss is None):
+        return cons(em, chg)
+    else:
+        s = head(ss)
+        old = em.get(head(s))
+        new = xa_air_v_eff_deps_or(tail(tail(s)), em, old)
+        if al_num_eq(new, old):
+            return xa_air_v_eff_sweep(tail(ss), em, chg)
+        else:
+            return xa_air_v_eff_sweep(tail(ss), map_put(em, head(s), new), True)
+
+# `acc` OR'ed with the masks in `em` of the names `deps`.
+def xa_air_v_eff_deps_or(deps, em, acc):
+    if (deps is None):
+        return acc
+    else:
+        return xa_air_v_eff_deps_or(tail(deps), em, (acc | (em.get(head(deps)) if (head(deps) in em) else 1023)))
+
+# `(name own . deps)` summaries of `funcs` onto `acc`: own is the body's charges plus the declared !dyn, or the declared
+# caps alone (every bit when not a mask) for a body with a direct call out of the module.
+def xa_air_v_eff_summs(funcs, fn_map, acc):
+    if (funcs is None):
+        return acc
+    else:
+        f = head(funcs)
+        d = xa_air_fn_caps(f)
+        bs = xa_air_fn_blocks(f)
+        s = (
+            xa_air_v_eff_blks(bs, 0, xa_air_v_nblks(bs), fn_map, cons((d & 256), None))
+            if numberp(d)
+            else sym("unk")
+        )
+        return xa_air_v_eff_summs(tail(funcs), fn_map, cons(cons(xa_air_fn_name(f), ([(d if numberp(d) else 1023)] if al_eq(s, sym("unk")) else s)), acc))
+
+# Effective capability masks (name -> mask) of `funcs`, the least fixpoint the frontend's transitive inference
+# (xa-fncap-fp-loop) computes: calling or packing a function that declares more than it uses needs only what it uses.
+def xa_air_v_eff_caps_map(funcs, fn_map):
+    ss = xa_air_v_eff_summs(funcs, fn_map, None)
+    return xa_air_v_eff_fp(ss, xa_air_v_eff_seed(ss, {}))
+
+# Capability mask a call or closure of module function `name` (record `f`) needs: its effective mask when the module's
+# xa-air-v-eff-caps-map is attached to `fn-map`, else its declared caps.
+def xa_air_v_fn_eff_caps(name, f, fn_map):
+    em = xa_sb_get_val(sym("xa-verify-eff-caps"), fn_map)
+    m = (em.get(name) if ((not (em is None)) and (name in em)) else None)
+    if numberp(m):
+        return m
+    else:
+        return xa_air_fn_caps(f)
 
 # Tests whether an instruction opcode is any non-tail call (call, call.u, call.clo, call.rt, call.ext, call.ext.raw, h.mv.call).
 def xa_air_v_any_call_op_p(opstr):
